@@ -33,6 +33,13 @@ struct adt_function_smc_pw8 {
     u32 hi;
 };
 
+/*
+ * How long a legacy-mailbox DCP may take to report IOP power after its endpoint map. Working DCPs
+ * report it well inside this; the margin follows the 6 s an M4 ANS needed (rtkit.c), and it is far
+ * inside the 178 s boot watchdog.
+ */
+#define DCP_IOP_POWER_TIMEOUT_US (6 * USEC_PER_SEC)
+
 /* T8152 PMGR2 PSD service blocks (as in t8152-j873-gpu.dtsi): request at
  * +0x90, acknowledge bit 0 at +0xbc, state at +0x80 (read after the ACK)
  * with the current power state in bits 2:0, 0 when powered and 6 idle. */
@@ -420,9 +427,14 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         goto out_iovad;
     }
 
-    /* Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. */
-    bool booted =
-        asc_is_v8(dcp->asc) ? rtkit_boot_timed(dcp->rtkit, 2000000) : rtkit_boot(dcp->rtkit);
+    /*
+     * Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. On the legacy mailbox
+     * bound the IOP power report too: a DCP that never sends it (T6050 J775c, aura#584) would
+     * otherwise hold Stage 1 there until a reset. Giving up leaves the display off and the boot
+     * continues to Stage 2.
+     */
+    bool booted = asc_is_v8(dcp->asc) ? rtkit_boot_timed(dcp->rtkit, 2000000)
+                                      : rtkit_boot_bounded(dcp->rtkit, DCP_IOP_POWER_TIMEOUT_US);
     if (!booted) {
         printf("dcp: failed to boot RTKit\n");
         if (rtkit_has_owned_buffers(dcp->rtkit))
