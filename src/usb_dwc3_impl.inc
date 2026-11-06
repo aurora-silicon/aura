@@ -2423,3 +2423,5 @@ void usb_dwc3_flush(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 #endif
     }
 }
+
+#include "usb_dwc3_vuart.inc"
