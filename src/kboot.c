@@ -14145,6 +14145,30 @@ static int dt_set_dcp_state_t8152(void)
     return 0;
 }
 
+/*
+ * Touch ID: the SEP reservation and boot manifests, as dt_set_sep() publishes them on every
+ * other chip. Only a tree that names the SEP (alias "sep") takes them; any other tree, a J804
+ * tree without the alias included, is left exactly as it was and logs nothing. Aura still sends
+ * nothing to the SEP here: iBoot booted sepOS, and Linux registers with it once.
+ *
+ * Never fatal, like the other optional J804 handoffs. dt_set_sep() publishes the manifests
+ * only after the carve-out is reserved and named on the node, so a refusal leaves at most an
+ * unused reservation and a SEP node without manifests, which the driver will not attach to.
+ */
+static void dt_set_sep_t8152(void)
+{
+    const char *path = fdt_get_alias(dt, "sep");
+
+    if (!path)
+        return;
+    if (fdt_path_offset(dt, path) < 0) {
+        printf("FDT: sep alias names no node, SEP not published\n");
+        return;
+    }
+    if (dt_set_sep())
+        printf("FDT: T8152 SEP not published\n");
+}
+
 static int dt_prepare_t8152(void)
 {
     if (dt_set_speaker_safety())
@@ -14192,6 +14216,8 @@ static int dt_prepare_t8152(void)
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
      * resulting RAM bounds. No-map log nodes do not alter /memory.
      */
+    /* The SEP carve-out and boot manifests, for a tree with a sep alias. Never fatal. */
+    dt_set_sep_t8152();
     if (dt_set_memory())
         return -1;
     dt_reserve_rtbuddyseg_logs();

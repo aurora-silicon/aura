@@ -13,6 +13,7 @@ def test_sep_fdt_handoff(tmp_path):
     helper = source[start:end]
     harness = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
