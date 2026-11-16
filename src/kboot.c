@@ -14238,7 +14238,8 @@ static int dt_prepare_t8152(void)
 {
     if (dt_set_speaker_safety())
         return -1;
-    kboot_audio_amp_config(dt, adt);
+    /* Staged per group: all of a group's amps get their values or none does. */
+    kboot_audio_amp_config_staged(dt, adt);
     kboot_audio_speaker_id(dt, adt);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {
         int aic = fdt_path_offset(dt, "/soc/interrupt-controller@301000000");
