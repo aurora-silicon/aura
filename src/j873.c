@@ -450,3 +450,13 @@ int j873_sdreader_power(void)
            fn.key >> 16, fn.key >> 8, fn.key, ret);
     return ret ? -1 : 0;
 }
+
+int j804_usb_prep(void)
+{
+    return j873_usb_prep();
+}
+
+int j804_sdreader_power(void)
+{
+    return j873_sdreader_power();
+}

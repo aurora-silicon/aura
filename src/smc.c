@@ -291,6 +291,25 @@ int smc_adt_function_write(smc_dev_t *smc, const struct smc_adt_function *fn, u3
                     : smc_write_u32(smc, fn->key, fn->lo | level);
 }
 
+int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms)
+{
+    struct smc_adt_function fn;
+    int ret = smc_adt_function_get(path, name, &fn);
+
+    if (ret)
+        return ret;
+
+    smc_dev_t *smc = smc_init();
+    if (!smc)
+        return -1;
+    ret = smc_adt_function_write(smc, &fn, level);
+    mdelay(settle_ms);
+    smc_shutdown(smc);
+    printf("SMC: %s %s %c%c%c%c -> %u: %d\n", path, name, fn.key >> 24, fn.key >> 16, fn.key >> 8,
+           fn.key, level, ret);
+    return ret ? -1 : 0;
+}
+
 int smc_adt_function_reset(const char *path, u32 settle_ms)
 {
     struct smc_adt_function fn;
