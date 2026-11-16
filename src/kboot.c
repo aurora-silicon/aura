@@ -14160,6 +14160,9 @@ static int dt_prepare_t8152(void)
             dt_set_gpu(dt))
             return -1;
         dt_set_dcpext_t8152();
+        /* The video encoder's preloaded firmware: reserve it and export its CRCs. */
+        if (dt_set_ave())
+            return -1;
     }
     if (dt_set_dcp_state_t8152())
         return -1;
