@@ -494,7 +494,8 @@ static bool smp_old_vector_owned_t8152(u64 locked)
         read64(locked + CHAINLOAD_HDR_OFFSET) == CHAINLOAD_HDR_MAGIC &&
         read32(locked + CHAINLOAD_HDR_OFFSET + 8) == CHAINLOAD_HDR_VERSION)
         return true;
-    for (u64 p = locked + 0x200; p <= limit - (sizeof("STACKBOT") - 1); p += 8)
+    /* The marker is not always 8-byte aligned (seen on J804): scan byte by byte. */
+    for (u64 p = locked + 0x200; p <= limit - (sizeof("STACKBOT") - 1); p++)
         if (!memcmp((const void *)p, "STACKBOT", sizeof("STACKBOT") - 1))
             return true;
     return false;
