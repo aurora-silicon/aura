@@ -16616,8 +16616,13 @@ static void dt_set_j804_aop(void)
         printf("FDT: J804 AOP could not be disabled\n");
 }
 
+int kboot_t8152_gpu_session_check(void); /* kboot_gpu_t8152.c */
+
 static int dt_prepare_t8152(void)
 {
+    /* After a Windows-carrier GPU session in this boot: no kernel until the M6 reboots. */
+    if (kboot_t8152_gpu_session_check())
+        return -1;
     if (dt_set_speaker_safety())
         return -1;
     kboot_audio_amp_config(dt, adt);
