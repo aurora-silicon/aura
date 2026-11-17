@@ -126,7 +126,7 @@ class HV(Reloadable):
         self.windows_guest_ram = None    # T8152: (base, top) of the only guest RAM
         self.windows_ipi = "poll"        # T8152: "fast" only after Phase 3 measurement (c)
         self.windows_gic_cpuif = "carrier"  # T8152: "software" only after measurement (f)
-        self.windows_wfi = "poll"        # T8152: "wfi" only after Phase 3 measurement (a)
+        self.windows_wfi = "poll"        # T8152: "wfi" refused (measurement (a): WFI_WIPES)
         self.windows_hidden = []
         self.pac_mask = self.PAC_MASK
         self.user_pac_mask = self.PAC_MASK
@@ -1587,7 +1587,7 @@ class HV(Reloadable):
                                    MTP_DISABLED_PROPERTY, MTP_PROFILES, MTP_RESERVED_SIZE,
                                    ecpu_boot_state_khz, mtp_reserved_base,
                                    CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC, CONFIG_T8152_WFI,
-                                   T8152_CHIP,
+                                   T8152_CHIP, T8152_CPUS,
                                    validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
             if self.windows_t8152:
@@ -1607,6 +1607,18 @@ class HV(Reloadable):
                                          tso=self.windows_tso,
                                          t8152=self.windows_t8152, ipi=self.windows_ipi,
                                          gic_cpuif=self.windows_gic_cpuif)
+            if self.windows_t8152:
+                if self.windows_wfi != "poll":
+                    raise ValueError("T8152: WFI does not preserve state (measurement (a): "
+                                     "WFI_WIPES); use --windows-wfi poll")
+                # The resident refuses too (hv_t8152_preflight); this only says it earlier.
+                # Read-only: P_SMP_IS_ALIVE reads the spin table and starts nothing.
+                dead = [cpu for cpu in range(T8152_CPUS) if not self.p.smp_is_alive(cpu)]
+                if dead:
+                    raise RuntimeError(
+                        f"T8152: only {T8152_CPUS - len(dead)} of {T8152_CPUS} CPUs are live in "
+                        f"the resident's dispatch loop (not live: {dead}); start the "
+                        "secondaries first, the guest needs all 12")
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
                 mtp_base = mtp_reserved_base(self.windows_mtp)
@@ -1684,7 +1696,8 @@ class HV(Reloadable):
         else:
             result = self.p.hv_init()
         if self.windows and result != 0:
-            raise RuntimeError(f"Windows hypervisor initialization failed: {result}")
+            raise RuntimeError(f"Windows hypervisor initialization failed: {result} (the "
+                               "resident printed the reason on its console, TTY> HV: ...)")
         if self.windows and self.windows_mtp in MTP_PROFILES:
             # The producer returns success only after preparation and initial
             # stage-2 mapping. Its final remap is also required before entry.
