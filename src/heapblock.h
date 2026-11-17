@@ -16,6 +16,7 @@ void heapblock_set_limit(void *limit);
 uintptr_t heapblock_start(void);
 #endif
 uintptr_t heapblock_high_water(void);
+/* The limit set by heapblock_set_limit(), or 0 if none. */
 uintptr_t heapblock_limit(void);
 bool heapblock_malloc_fits(size_t size);
 bool heapblock_raise_base(uintptr_t base);
