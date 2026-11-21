@@ -8317,25 +8317,39 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
     return 0;
 }
 
+static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
+
 /*
- * Publish the inherited DCP firmware mapping without starting a display driver: on the J713
- * on any firmware as before, and on any other M4 Mac with a panel on 26.6.2.
+ * Firmware 27 DCPs are given their firmware clocks by the OS: the one rule by which dcp's are
+ * published (dt_set_dcp_fw27_clocks()) and the external processors' handoff is chosen.
  */
-static int dt_set_m4_dcp_handoff(void)
+static bool dt_dcp_fw_clocks(void)
 {
+    return os_firmware.version >= V27_0;
+}
+
+/*
+ * Publish the inherited DCP firmware mapping without starting a display driver, on any M4 Mac
+ * whose ADT describes an internal panel on disp0, whatever its firmware. The kernel picks the
+ * display backend from the firmware the DCP runs. *internal says what was done, for the
+ * external display processors (dt_set_dcpext_handoff()).
+ */
+static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
+{
+    *internal = DCP_INTERNAL_NONE;
     int dcp_node = fdt_path_offset(dt, "dcp");
     if (dcp_node < 0)
         return 0; /* Older DT with simple-framebuffer only. */
-    bool j713 = !fdt_node_check_compatible(dt, 0, "apple,j713");
-    if (chip_id != T8132 || (!j713 && os_firmware.version != V26_6_2) ||
-        fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
-        bail("FDT: unsupported native DCP handoff target\n");
-    /* The Mac mini's disp0 is external: its DCP drives a port, not a panel. */
-    if (!j713) {
-        int disp0 = adt_path_offset(adt, "/arm-io/disp0");
-        if (disp0 < 0 || adt_getprop(adt, disp0, "external", NULL))
-            bail("FDT: no internal panel, no native DCP handoff\n");
+    /* A Mac mini's disp0 is external: its DCP drives a port, not a panel. */
+    int disp0 = adt_path_offset(adt, "/arm-io/disp0");
+    if (disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL)) {
+        *internal = DCP_INTERNAL_NO_PANEL;
+        bail("FDT: no internal panel, no native DCP handoff\n");
     }
+    if (chip_id != T8132 || fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
+        bail("FDT: unsupported native DCP handoff target\n");
+    if (disp0 < 0)
+        bail("FDT: no internal panel, no native DCP handoff\n");
 
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
     if (nub < 0)
@@ -8381,13 +8395,34 @@ static int dt_set_m4_dcp_handoff(void)
     if (ret)
         return ret;
 
+    bool maps = false;
     dcp_node = fdt_path_offset(dt, "dcp");
     if (fdt_getprop(dt, dcp_node, "apple,j713-native-piodma", NULL)) {
-        /* The DCP image is per firmware, the same on every M4 Mac. */
-        if (os_firmware.version != V26_6_2 ||
-            dt_set_j713_display_maps(segments, count, dram_start, dram_size))
+        /*
+         * The walk checks every inherited SID0/SID16 page against the segments of the image
+         * the DCP runs and publishes nothing unless all of them match, so it needs no list of
+         * firmware versions.
+         */
+        if (dt_set_j713_display_maps(segments, count, dram_start, dram_size))
             printf("FDT: M4 PIODMA handoff unqualified; retaining disabled device\n");
+        else
+            maps = true;
     }
+
+    /*
+     * Firmware 27 is given its clocks by the OS (/arm-io/disp0 clock-ids); without them it
+     * does not start, but the rest of the boot does. Nothing is published on 26.6.2.
+     * The kernel admits a firmware-27 DCP on apple,clock-ids, so they go out only together
+     * with the inherited display maps: a DCP adopted without them faults on its DART.
+     */
+    if (maps && dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0"))
+        printf("FDT: M4 DCP firmware clocks not published\n");
+
+    /* Complete: the maps, and the clocks firmware 27 needs (the kernel admits on them). */
+    dcp_node = fdt_path_offset(dt, "dcp");
+    if (maps && (!dt_dcp_fw_clocks() ||
+                 (dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL))))
+        *internal = DCP_INTERNAL_COMPLETE;
 
     printf("FDT: M4 DCP firmware mappings published; display device status unchanged\n");
     return 0;
@@ -8408,7 +8443,7 @@ static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)
         return 0;
     strcpy(path, alias_path);
     int node = fdt_path_offset(dt, path);
-    if (node < 0 || os_firmware.version < V27_0 || fdt_getprop(dt, node, "apple,clock-ids", NULL))
+    if (node < 0 || !dt_dcp_fw_clocks() || fdt_getprop(dt, node, "apple,clock-ids", NULL))
         return 0;
 
     int disp = adt_path_offset(adt, adt_engine);
@@ -8422,17 +8457,26 @@ static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)
         return 0;
     }
 
+    /*
+     * A tree written for older firmware has the display clock alone; one written for a
+     * processor that only ever ran firmware-27-style interfaces (T8132) has no clocks at all.
+     */
     int clen = 0;
     const fdt32_t *display = fdt_getprop(dt, node, "clocks", &clen);
-    if (!display || clen != sizeof(fdt32_t) || fdt_getprop(dt, node, "clock-names", NULL)) {
+    if ((display && clen != sizeof(fdt32_t)) || fdt_getprop(dt, node, "clock-names", NULL)) {
         printf("FDT: %s: unexpected clock properties; firmware clocks not published\n", alias);
         return 0;
     }
 
     fdt32_t clocks[9], ids[8];
     char names[9 * 12];
-    int names_len = snprintf(names, sizeof(names), "display") + 1;
-    clocks[0] = *display;
+    u32 first = 0;
+    int names_len = 0;
+    if (display) {
+        names_len = snprintf(names, sizeof(names), "display") + 1;
+        clocks[0] = *display;
+        first = 1;
+    }
     for (u32 i = 0; i < nclk; i++) {
         u32 id, hz;
         memcpy(&id, raw_ids + i * sizeof(u32), sizeof(id));
@@ -8461,7 +8505,7 @@ static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)
         ret = ret ?: fdt_setprop_u32(dt, clk, "phandle", ph);
         if (ret)
             return ret;
-        clocks[i + 1] = cpu_to_fdt32(ph);
+        clocks[i + first] = cpu_to_fdt32(ph);
         ids[i] = cpu_to_fdt32(id);
         names_len += snprintf(names + names_len, sizeof(names) - names_len, "firmware-%u", i) + 1;
     }
@@ -8469,7 +8513,7 @@ static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)
     node = fdt_path_offset(dt, path);
     if (node < 0)
         return node;
-    int ret = fdt_setprop(dt, node, "clocks", clocks, (nclk + 1) * sizeof(*clocks));
+    int ret = fdt_setprop(dt, node, "clocks", clocks, (nclk + first) * sizeof(*clocks));
     node = fdt_path_offset(dt, path);
     ret = ret ?: fdt_setprop(dt, node, "clock-names", names, names_len);
     node = fdt_path_offset(dt, path);
@@ -8504,9 +8548,16 @@ static int dt_set_display(void)
         disp0_piodma_alias = compat_piodma_alias;
 
     if (chip_id == T8132) {
-        if (dt_set_m4_dcp_handoff())
+        enum dcp_internal internal;
+        int refused = dt_set_m4_dcp_handoff(&internal);
+        if (refused && internal != DCP_INTERNAL_NO_PANEL)
             printf("FDT: M4 DCP handoff refused; keeping the boot framebuffer\n");
-        else
+        /*
+         * The external processors of firmware the OS gives clocks (firmware 27) are handed over
+         * from the ADT by kboot_display_handoff.c, beside a complete internal handoff or with no
+         * panel; those of older firmware keep the firmware-ready path.
+         */
+        if (!dt_set_dcpext_handoff(dt, internal, dt_dcp_fw_clocks()) && !refused)
             dt_reserve_j713_dcpext();
         return 0;
     }
