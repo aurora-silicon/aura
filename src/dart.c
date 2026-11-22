@@ -966,8 +966,9 @@ int dart_collect_native_t8110(uintptr_t base, u8 sid, u64 dram_base, u64 dram_si
  * promised the processor behind it. Unlocked with every stream idle, the kernel programs it
  * itself: nothing to keep (*count = 0); an unlocked stream that still translates, bypasses or
  * remaps refuses. Locked, every enabled stream must translate through tables in DRAM,
- * which are collected for a reservation; a locked stream that bypasses, remaps or has no valid
- * root, or tables that cannot all be collected, refuse (nonzero).
+ * which are collected for a reservation, or translate through no valid root at all (every
+ * access faults, nothing to keep); a locked stream that bypasses or remaps, or tables that
+ * cannot all be collected, refuse (nonzero).
  */
 int dart_collect_inherited_t8110(uintptr_t base, u64 dram_base, u64 dram_size, u64 *pages,
                                  size_t capacity, size_t *count, char *detail, size_t detail_size)
@@ -998,8 +999,18 @@ int dart_collect_inherited_t8110(uintptr_t base, u64 dram_base, u64 dram_size, u
         return 0;
     }
     for (u32 sid = 0; sid < sids; sid++) {
-        if (!read32(base + DART_T8110_TCR_OFF + 4 * sid))
+        u32 tcr = read32(base + DART_T8110_TCR_OFF + 4 * sid);
+        if (!tcr)
             continue;
+        u32 ttbr = read32(base + DART_T8110_TTBR_OFF + 4 * sid);
+        /* Translating through no valid root: every access faults, there is nothing to keep. */
+        if ((tcr & DART_T8110_TCR_TRANSLATE_ENABLE) &&
+            !(tcr & (DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_REMAP_EN)) &&
+            !(ttbr & DART_T8110_TTBR_VALID)) {
+            printf("dart: locked sid=%u tcr=%x ttbr=%x: no valid root, faults, nothing to keep\n",
+                   sid, tcr, ttbr);
+            continue;
+        }
         size_t found = 0;
         int ret = dart_collect_native_t8110(base, sid, dram_base, dram_size, pages + *count,
                                             capacity - *count, &found, detail, detail_size);

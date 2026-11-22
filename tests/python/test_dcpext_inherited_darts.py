@@ -168,8 +168,18 @@ int main(void) {
  /* Locked, an enabled stream that bypasses or remaps, or has no root: refused. */
  world(); protect[1] = 1; tcr[1][5] = DART_T8110_TCR_BYPASS_DART; assert(dt_dcpext_inherited_darts("dcpext"));
  world(); lock_stream(1, 5); tcr[1][5] |= DART_T8110_TCR_REMAP_EN; assert(dt_dcpext_inherited_darts("dcpext"));
- world(); lock_stream(1, 5); ttbr[1][5] = 0; assert(dt_dcpext_inherited_darts("dcpext"));
- world(); lock_stream(1, 5); tcr[1][9] = 1; /* a second live stream without tables */
+ /* Locked, translating through no valid root (TTBR valid clear, as iBoot leaves the M3 Air's
+  * dcpext stream 0): every access faults, nothing to keep, accepted. */
+ world(); lock_stream(1, 5); ttbr[1][5] = 0; assert(!dt_dcpext_inherited_darts("dcpext") && !reserved);
+ world(); protect[0] = 1; tcr[0][0] = 0x401; ttbr[0][0] = 0x28d448cc;
+ assert(!dt_dcpext_inherited_darts("dcpext") && !reserved);
+ world(); lock_stream(1, 5); tcr[1][9] = 1; /* a second stream without a root, next to one with tables */
+ assert(!dt_dcpext_inherited_darts("dcpext") && reserved == 2);
+ /* ... but a stream without a root that bypasses or remaps still refuses. */
+ world(); protect[0] = 1; tcr[0][0] = 1 | DART_T8110_TCR_BYPASS_DART; assert(dt_dcpext_inherited_darts("dcpext"));
+ world(); protect[0] = 1; tcr[0][0] = 1 | DART_T8110_TCR_REMAP_EN; assert(dt_dcpext_inherited_darts("dcpext"));
+ /* A valid root outside DRAM still refuses. */
+ world(); protect[0] = 1; tcr[0][0] = 1; ttbr[0][0] = FIELD_PREP(DART_T8110_TTBR_ADDR, (dram_base + 8 * SZ_16K) >> 14) | 1;
  assert(dt_dcpext_inherited_darts("dcpext"));
  /* Locked without a stream count, an MMIO fault, a table outside DRAM: refused. */
  world(); protect[0] = 1; sids = 0; assert(dt_dcpext_inherited_darts("dcpext"));
