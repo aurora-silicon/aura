@@ -2,6 +2,11 @@
 /* Pinned G18G identities per firmware build; tools/g18g_firmware_identity.py
  * prints each entry. 26A428 (macOS 27.0, 27.0.1), 26B123 (macOS 27.2), and
  * 26B7124/26B7131 (macOS 27.2/27.2.1 on J804/J833ct). */
+/* Optional build-time J804 private profile override: when
+ * $(J804_PRIVATE_DATA)/aura/g18g-j804-gpu-profile.h is supplied, the Makefile emits
+ * J804_GPU_PROFILES into build/j804_gpu_profile.h. Without it, J804_GPU_PROFILES_AVAILABLE is 0. */
+#include "../build/j804_gpu_profile.h"
+
 static const struct gpu_build builds[] = {
     {"G18G-RTKit-3514.0.15.release",
      {
@@ -54,6 +59,9 @@ static const struct gpu_build builds[] = {
            0xd0, 0x62, 0x2a, 0xd2, 0xe1, 0x08, 0x09, 0xb5, 0x62, 0x2d, 0xb7,
            0xfd, 0x47, 0x2b, 0x0a, 0xd9, 0x37, 0x59, 0x05, 0xd7, 0x7c}},
      }},
+#if J804_GPU_PROFILES_AVAILABLE
+    {"G18G-RTKit-3514.41.1.release", {J804_GPU_PROFILES}},
+#endif
 };
 static const struct gpu_tlv tlvs[] = {
     {"GKTS", 8, true},  {"BPxG", 8, false}, {"SPxG", 8, false}, {"DILS", 8, true},
