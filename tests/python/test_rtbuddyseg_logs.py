@@ -21,7 +21,7 @@ def test_rtbuddyseg_logs_named_from_the_adt(tmp_path):
     named_record = source[named_start:source.index(";\n", source.index("}", named_start)) + 2]
     named_record += source[source.index("static unsigned fw_log_named_count"):].split("\n", 1)[0]
     for signature in ("static void dt_reserve_rtbuddyseg_logs(", "static int dt_fw_log_check(",
-                      "static void dt_reserve_fw_logs_of(", "static int dt_reserve_retained_extent(",
+                      "static void dt_reserve_fw_logs_of(", "static int dt_reserve_retained_span(",
                       "static bool dt_fw_log_ours(", "static int dt_fw_log_merge(",
                       "static u32 adt_count_fw_logs("):
         assert "chip_id" not in definition(source, signature)
@@ -32,6 +32,8 @@ def test_rtbuddyseg_logs_named_from_the_adt(tmp_path):
 #define SZ_16K 0x4000UL
 #define ALIGN_DOWN(x, a) ((x) & ~((u64)(a) - 1))
 #define ALIGN_UP(x, a) ALIGN_DOWN((x) + (a) - 1, a)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 ''' + layout + "\n" + foreach + r'''
 /* The last message, to check the counts the summary gives, and all of them */
@@ -180,7 +182,7 @@ static void reset(void)
     retained_rsv_count = 0;
     logbuf[0] = 0;
     /* The image/high-water envelope retained from the boot objects below aura */
-    assert(!dt_reserve_retained_extent(RAM, image_base - RAM));
+    assert(!dt_reserve_retained_span(RAM, image_base));
 }
 /* The os-log node at @base, or -1; it must be no-map and of @size */
 static int named(u64 base, u64 size)
@@ -270,6 +272,20 @@ int main(void)
     assert(named(AOP, 0x2c000) >= 0 && named(MTP, 0x4000) >= 0 && named(DCP, 0x24000) >= 0);
     assert(fdt_num_mem_rsv(tree) == 0 && count() == 3);
     summary(3, 3, 0); cases++;
+    /* The live-DCP retained span keeps existing memreserve entries separate. Logs may acquire
+     * no-map names in new fragments only; the pre-existing AOP range is never reclassified. */
+    reset();
+    assert(!fdt_del_mem_rsv(tree, 0));
+    retained_rsv_count = 0;
+    assert(!fdt_add_mem_rsv(tree, AOP, 0x2c000));
+    assert(!dt_reserve_retained_span(RAM, image_base));
+    assert(fdt_num_mem_rsv(tree) == 3 && retained_rsv_count == 2);
+    assert(retained_rsv[0].base == RAM && retained_rsv[0].size == AOP - RAM);
+    assert(retained_rsv[1].base == AOP + 0x2c000 &&
+           retained_rsv[1].size == image_base - (AOP + 0x2c000));
+    dt_reserve_rtbuddyseg_logs();
+    assert(named(AOP, 0x2c000) < 0 && named(DCP, 0x24000) >= 0);
+    summary(2, 2, 2); cases++;
     /* A disabled node already named os-log@<base> is neither rewritten nor removed. */
     reset();
     held = node_at("/reserved-memory", "os-log@10004600000");
@@ -426,7 +442,7 @@ int main(void)
     return 0;
 }
 '''
-    run(tmp_path, "rtbuddyseg", code, "PASS rtbuddyseg logs 22 cases")
+    run(tmp_path, "rtbuddyseg", code, "PASS rtbuddyseg logs 23 cases")
 
 
 def test_rtbuddyseg_pass_runs_on_every_preparation_path():
