@@ -267,6 +267,14 @@ static int t6050_adt_reg(const char *path, int idx, u64 *addr, u64 *size)
         definition(source, "static T6050_TEXT bool t6050_available(") + \
         definition(source, "static T6050_INIT bool t6050_identity_reg(") + \
         definition(source, "static T6050_TEXT bool t6050_ext_display_dart(") + r'''
+#define T6050_ENGINES 8
+#define dlog(...) printf(__VA_ARGS__)
+static bool t6050_tree_ext_is_safe(void *dt, int node)
+{
+    return !fdt_getprop(dt, node, "fixture,refuse", NULL);
+}
+''' + definition(source, "static T6050_TEXT void t6050_drop_ext_scanout(") + \
+        definition(source, "static T6050_TEXT void t6050_refuse_tree_ext(") + r'''
 enum { PH_EXT = 1, PH_DCP, PH_DISP0, PH_OTHER };
 static void dart(const char *name, u64 base, u32 ph, u32 cells, const char *status)
 {
@@ -332,11 +340,33 @@ int main(void)
     assert(!fdt_setprop(tree, n, "status", "okay", 4) && !t6050_available(tree, n)); cases++;
     assert(!fdt_setprop(tree, n, "status", "okay\0x", 6) && !t6050_available(tree, n)); cases++;
     assert(!fdt_setprop_string(tree, n, "status", "fail") && !t6050_available(tree, n)); cases++;
+    /* A refused engine and its piodma cannot probe, even on a packed DT. Keep the other
+     * enabled engine and drop only the refused engine's scanout reference. */
+    world(PH_EXT, 16, "okay", 1, "okay");
+    int bad = fdt_path_offset(tree, "/dcp@2b2e00000");
+    assert(!fdt_setprop(tree, bad, "fixture,refuse", "", 0));
+    int good = node_at("/", "good-dcp");
+    assert(!fdt_setprop_string(tree, good, "compatible", "apple,t6050-dcpext"));
+    int disp = node_at("/", "display");
+    assert(!fdt_setprop_string(tree, disp, "compatible", "apple,display-subsystem"));
+    fdt32_t iommus[] = {cpu_to_fdt32(PH_DISP0), 0, cpu_to_fdt32(PH_EXT), 0,
+                       cpu_to_fdt32(PH_OTHER), 0};
+    assert(!fdt_setprop(tree, disp, "iommus", iommus, sizeof(iommus)));
+    assert(!fdt_pack(tree));
+    t6050_refuse_tree_ext(tree);
+    assert(fdt_path_offset(tree, "/dcp@2b2e00000") == -FDT_ERR_NOTFOUND);
+    assert(fdt_path_offset(tree, "/dcp@2b2e00000/piodma") == -FDT_ERR_NOTFOUND);
+    assert(fdt_path_offset(tree, "/good-dcp") >= 0);
+    int len;
+    const fdt32_t *filtered = fdt_getprop(tree, disp, "iommus", &len);
+    assert(filtered && len == 16 && fdt32_ld(&filtered[0]) == PH_DISP0 &&
+           !fdt32_ld(&filtered[1]) && fdt32_ld(&filtered[2]) == PH_OTHER &&
+           !fdt32_ld(&filtered[3])); cases++;
     printf("PASS external scanout darts %d cases\n", cases);
     return 0;
 }
 '''
-    run(tmp_path, "ext-darts", code, "PASS external scanout darts 15 cases")
+    run(tmp_path, "ext-darts", code, "PASS external scanout darts 16 cases")
 
 
 def test_t6050_rx_clock_groups_pass_whole(tmp_path):

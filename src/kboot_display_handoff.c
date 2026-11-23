@@ -3446,6 +3446,7 @@ static const struct {
      * image the ADT reports below. The J775D's (M5 Ultra) dcpext engines run it too */
     {V27_2, "C51FB0C8-C45D-39B0-85BC-520E600FC950", true},
 };
+#define T6050_ENGINES   8       /* dcpext0..7 */
 #define T6050_NDISP     5       /* disp0 reg[0..4] are the dcp's disp-0..disp-4 */
 #define T6050_BW_BASE   0x20000 /* bandwidth agent 0's scratch in the PMC metadata */
 #define T6050_BW_STRIDE 0x4000
@@ -4205,6 +4206,28 @@ static T6050_TEXT int t6050_ext_node(void *dt, u64 coproc)
     return t6050_node_at(dt, "apple,t6050-dcpext", coproc);
 }
 
+/* The external engine's boot-time state and memory placement come from its own ADT nodes. */
+static T6050_TEXT int t6050_ext_check_adt(int n, const char *expected_uuid, int expected_len)
+{
+    char nub_path[40], dart_path[2][32];
+    const char *darts[] = {dart_path[0], dart_path[1]};
+    static const u8 sids[] = {23, 16};
+    u32 len = 0, running;
+
+    snprintf(nub_path, sizeof(nub_path), "/arm-io/dcpext%d/iop-dcpext%d-nub", n, n);
+    int nub = adt_path_offset(adt, nub_path);
+    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+    if (!dcp6_is_uuid(uuid, len) || dcp6_adt_u32(nub, "running", &running) || running != 1)
+        bail("dcpext%d: no valid running firmware image\n", n);
+    if (expected_uuid &&
+        (!dcp6_is_uuid(expected_uuid, expected_len) || strcmp(uuid, expected_uuid)))
+        bail("dcpext%d: not running the expected firmware image\n", n);
+
+    snprintf(dart_path[0], sizeof(dart_path[0]), "/arm-io/dart-dcpext%d", n);
+    snprintf(dart_path[1], sizeof(dart_path[1]), "/arm-io/dart-dispext%d", n);
+    return t6050_check_placement(nub_path, darts, sids, ARRAY_SIZE(sids), 0, 0, NULL);
+}
+
 /*
  * The external display engines iBoot leaves running beside the internal display (J714s:
  * dcpext0..3), so that a driver can take each over and stop it for a sleep. A disabled
@@ -4218,23 +4241,11 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
 {
     char a[40], b[40];
     u64 coproc, base[2], l1, cnt, vm_base, vm_size;
-    u32 len = 0, val = 0, fn[3];
+    u32 len = 0, fn[3];
     int node = -1, dart[2];
 
-    snprintf(a, sizeof(a), "/arm-io/dcpext%d/iop-dcpext%d-nub", n, n);
-    int nub = adt_path_offset(adt, a);
-    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
-    if (!dcp6_is_uuid(uuid, len) || strcmp(uuid, t6050.uuid) ||
-        dcp6_adt_u32(nub, "running", &val) || val != 1)
-        bail("dcpext%d: not running the pinned image\n", n);
-    /* Its firmware and both streams' page tables stay out of the OS's RAM, as the internal DCP's */
-    char dd[2][32];
-    const char *darts[2] = {dd[0], dd[1]};
-    static const u8 sids[2] = {23, 16};
-    snprintf(dd[0], sizeof(dd[0]), "/arm-io/dart-dcpext%d", n);
-    snprintf(dd[1], sizeof(dd[1]), "/arm-io/dart-dispext%d", n);
-    if (t6050_check_placement(a, darts, sids, 2, 0, 0, NULL))
-        bail("dcpext%d: its memory is not outside the OS's RAM\n", n);
+    if (t6050_ext_check_adt(n, t6050.uuid, strlen(t6050.uuid) + 1))
+        return -1;
     snprintf(a, sizeof(a), "/arm-io/dcpext%d", n);
     if (t6050_adt_reg(a, 0, &coproc, NULL))
         bail("dcpext%d: no ADT reg\n", n);
@@ -4394,6 +4405,81 @@ static T6050_TEXT void t6050_ext_handoff(void *dt, int engines, int skip)
     }
 }
 
+static T6050_TEXT bool t6050_tree_ext_is_safe(void *dt, int node)
+{
+    int len;
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+    char path[32];
+
+    if (!reg || len < 16 || !t6050_identity_reg(dt, node))
+        return false;
+    u64 coproc = fdt64_ld(reg);
+    for (int n = 0; n < T6050_ENGINES; n++) {
+        u64 base;
+        snprintf(path, sizeof(path), "/arm-io/dcpext%d", n);
+        if (!t6050_adt_reg(path, 0, &base, NULL) && coproc == base) {
+            const char *uuid = fdt_getprop(dt, node, "apple,firmware-uuid", &len);
+            return !t6050_ext_check_adt(n, uuid, len);
+        }
+    }
+    return false;
+}
+
+/* Keep the first (boot scanout) stream and drop only references to refused external engines. */
+static T6050_TEXT void t6050_drop_ext_scanout(void *dt, const u32 *rejected, int count)
+{
+    for (int at = -1;
+         (at = fdt_node_offset_by_compatible(dt, at, "apple,display-subsystem")) >= 0;) {
+        fdt32_t kept[2 * (T6050_ENGINES + 1)];
+        int len;
+        const fdt32_t *io = fdt_getprop(dt, at, "iommus", &len);
+        if (!io || len <= 8 || len % 8 || len > (int)sizeof(kept))
+            continue;
+        kept[0] = io[0];
+        kept[1] = io[1];
+        int cells = 2;
+        for (int i = 2; i < len / 4; i += 2) {
+            bool drop = false;
+            for (int j = 0; j < count; j++)
+                drop |= fdt32_ld(&io[i]) == rejected[j] && !fdt32_ld(&io[i + 1]);
+            if (!drop) {
+                kept[cells++] = io[i];
+                kept[cells++] = io[i + 1];
+            }
+        }
+        if (cells * 4 != len && fdt_setprop(dt, at, "iommus", kept, cells * 4))
+            dlog("could not remove a refused external display scanout stream\n");
+    }
+}
+
+/*
+ * The tree can enable an engine before aura sees it. Remove a refused engine and its children
+ * even in a packed tree. Version stamping and scanout validation then see only surviving engines.
+ */
+static T6050_TEXT void t6050_refuse_tree_ext(void *dt)
+{
+    static const char compat[] = "apple,t6050-dcpext";
+    u32 rejected[T6050_ENGINES];
+    int count = 0;
+
+    for (int at = fdt_node_offset_by_compatible(dt, -1, compat), next; at >= 0; at = next) {
+        next = fdt_node_offset_by_compatible(dt, at, compat);
+        if (!t6050_available(dt, at) || t6050_tree_ext_is_safe(dt, at))
+            continue;
+
+        int pio = fdt_subnode_offset(dt, at, "piodma"), len;
+        const fdt32_t *io = pio < 0 ? NULL : fdt_getprop(dt, pio, "iommus", &len);
+        if (io && len == 8 && count < T6050_ENGINES && t6050_ext_display_dart(dt, fdt32_ld(io)))
+            rejected[count++] = fdt32_ld(io);
+        dlog("%s stays with iBoot: external display state or placement check failed\n",
+             fdt_get_name(dt, at, NULL));
+        if (fdt_nop_node(dt, at))
+            dlog("could not remove the refused external display node\n");
+    }
+    if (count)
+        t6050_drop_ext_scanout(dt, rejected, count);
+}
+
 /*
  * External engines the device tree enables itself (the J716c's) run this boot's firmware, but
  * the tree names the build it was written for in their apple,firmware-compat, from which the
@@ -4467,8 +4553,6 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
         dlog("could not set /chosen/" T6050_STATUS "\n");
     dlog("internal display handoff refused; the boot framebuffer keeps the panel\n");
 }
-
-#define T6050_ENGINES 8 /* dcpext0..7 */
 
 /*
  * A board without a panel (the J775D, Mac Studio, M5 Ultra): its device tree has no dcp or disp0
@@ -4605,6 +4689,7 @@ int dt_set_display_handoff(void *dt)
             return 0;
         dcp6_find_nubs();
         dcp6_reserve_oslogs(dt);
+        t6050_refuse_tree_ext(dt);
         t6050_ext_version(dt);
         int engine;
         if (fdt_get_alias(dt, "dcp") && fdt_get_alias(dt, "disp0"))
