@@ -269,11 +269,14 @@ static int t6050_adt_reg(const char *path, int idx, u64 *addr, u64 *size)
         definition(source, "static T6050_TEXT bool t6050_ext_display_dart(") + r'''
 #define T6050_ENGINES 8
 #define dlog(...) printf(__VA_ARGS__)
-static bool t6050_tree_ext_is_safe(void *dt, int node)
+static bool t6050_tree_ext_is_safe(void *dt, int node, int *engine)
 {
+    *engine = 0;
     return !fdt_getprop(dt, node, "fixture,refuse", NULL);
 }
-''' + definition(source, "static T6050_TEXT void t6050_drop_ext_scanout(") + \
+''' + definition(source, "static T6050_TEXT u32 t6050_ext_scanout_dart(") + \
+        definition(source, "static T6050_TEXT bool t6050_scanout_refused(") + \
+        definition(source, "static T6050_TEXT void t6050_drop_ext_scanout(") + \
         definition(source, "static T6050_TEXT void t6050_refuse_tree_ext(") + r'''
 enum { PH_EXT = 1, PH_DCP, PH_DISP0, PH_OTHER };
 static void dart(const char *name, u64 base, u32 ph, u32 cells, const char *status)
@@ -362,11 +365,32 @@ int main(void)
     assert(filtered && len == 16 && fdt32_ld(&filtered[0]) == PH_DISP0 &&
            !fdt32_ld(&filtered[1]) && fdt32_ld(&filtered[2]) == PH_OTHER &&
            !fdt32_ld(&filtered[3])); cases++;
+    /* A subtree can already enable a headless scanout. If its primary engine is refused,
+     * leaving the subsystem visible would still let Linux attach to the rejected DART. */
+    world(PH_EXT, 16, "okay", 1, "okay");
+    bad = fdt_path_offset(tree, "/dcp@2b2e00000");
+    assert(!fdt_setprop(tree, bad, "fixture,refuse", "", 0));
+    disp = node_at("/", "display");
+    assert(!fdt_setprop_string(tree, disp, "compatible", "apple,display-subsystem"));
+    assert(!fdt_setprop(tree, disp, "iommus", &iommus[2], 8));
+    assert(!fdt_pack(tree));
+    t6050_refuse_tree_ext(tree);
+    assert(fdt_path_offset(tree, "/display") == -FDT_ERR_NOTFOUND); cases++;
+    /* A partial tuple does not turn the rejected DART into a valid scanout stream. */
+    world(PH_EXT, 16, "okay", 1, "okay");
+    bad = fdt_path_offset(tree, "/dcp@2b2e00000");
+    assert(!fdt_setprop(tree, bad, "fixture,refuse", "", 0));
+    disp = node_at("/", "display");
+    assert(!fdt_setprop_string(tree, disp, "compatible", "apple,display-subsystem"));
+    assert(!fdt_setprop(tree, disp, "iommus", iommus, 12));
+    assert(!fdt_pack(tree));
+    t6050_refuse_tree_ext(tree);
+    assert(fdt_path_offset(tree, "/display") == -FDT_ERR_NOTFOUND); cases++;
     printf("PASS external scanout darts %d cases\n", cases);
     return 0;
 }
 '''
-    run(tmp_path, "ext-darts", code, "PASS external scanout darts 16 cases")
+    run(tmp_path, "ext-darts", code, "PASS external scanout darts 18 cases")
 
 
 def test_t6050_rx_clock_groups_pass_whole(tmp_path):

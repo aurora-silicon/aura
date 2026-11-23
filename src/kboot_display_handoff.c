@@ -4228,6 +4228,45 @@ static T6050_TEXT int t6050_ext_check_adt(int n, const char *expected_uuid, int 
     return t6050_check_placement(nub_path, darts, sids, ARRAY_SIZE(sids), 0, 0, NULL);
 }
 
+/* The active roots must be the same ones whose placement the ADT check validated. */
+static T6050_TEXT int t6050_ext_live(int n, const char *path, u64 coproc, const u64 *base)
+{
+    /*
+     * The engine's power words and their parents' (its DARTs' domains). dispextN has no ADT
+     * gates, and iBoot leaves the CPU idling under AUTO_ENABLE (DISPEXTn_CPU 0x1404024f).
+     */
+    u64 ps[12];
+    int nps = pmgr_adt_collect_psregs(path, ps, NULL, ARRAY_SIZE(ps));
+    if (nps <= 0)
+        bail("dcpext%d: no power words\n", n);
+    for (int i = 0; i < nps; i++)
+        if (!dcp6_ps_on(read32(ps[i])))
+            bail("dcpext%d: not powered: 0x%lx = 0x%x\n", n, ps[i], read32(ps[i]));
+    int before = dcp6_guard_begin();
+    u64 l1, count;
+    u32 bad = read32(coproc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN ? 0 : BIT(2);
+    for (int i = 0; i < 2; i++) {
+        u32 sid = i ? 16 : 23;
+        char d[32], t[16];
+        snprintf(d, sizeof(d), i ? "/arm-io/dart-dispext%d" : "/arm-io/dart-dcpext%d", n);
+        snprintf(t, sizeof(t), "l1-tt-%u", sid);
+        if (dcp6_adt_u64_pair(adt_path_offset(adt, d), t, &l1, &count) || !l1) {
+            bad |= BIT(i);
+            continue;
+        }
+        u32 tcr = read32(base[i] + DART_T8110_TCR(sid)),
+            ttbr = read32(base[i] + DART_T8110_TTBR(sid));
+        if (!(read32(base[i] + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR) ||
+            (tcr & T6050_TCR_MASK) != T6050_TCR_WANT || !(ttbr & DART_T8110_TTBR_VALID) ||
+            ((u64)FIELD_GET(DART_T8110_TTBR_ADDR, ttbr) << DART_T8110_TTBR_SHIFT) != l1)
+            bad |= BIT(i);
+    }
+    if (dcp6_guard_end(before) || bad)
+        bail("dcpext%d: not live (mask 0x%x: bit 2 stopped, 0-1 a stream not locked)\n", n, bad);
+
+    return 0;
+}
+
 /*
  * The external display engines iBoot leaves running beside the internal display (J714s:
  * dcpext0..3), so that a driver can take each over and stop it for a sleep. A disabled
@@ -4240,7 +4279,7 @@ static T6050_TEXT int t6050_ext_check_adt(int n, const char *expected_uuid, int 
 static T6050_TEXT int t6050_ext_one(void *dt, int n)
 {
     char a[40], b[40];
-    u64 coproc, base[2], l1, cnt, vm_base, vm_size;
+    u64 coproc, base[2], vm_base, vm_size;
     u32 len = 0, fn[3];
     int node = -1, dart[2];
 
@@ -4271,37 +4310,8 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
             return -1;
     }
 
-    /*
-     * The engine's power words and their parents' (its DARTs' domains). dispextN has no ADT
-     * gates, and iBoot leaves the CPU idling under AUTO_ENABLE (DISPEXTn_CPU 0x1404024f).
-     */
-    u64 ps[12];
-    int nps = pmgr_adt_collect_psregs(a, ps, NULL, ARRAY_SIZE(ps));
-    if (nps <= 0)
-        bail("dcpext%d: no power words\n", n);
-    for (int i = 0; i < nps; i++)
-        if (!dcp6_ps_on(read32(ps[i])))
-            bail("dcpext%d: not powered: 0x%lx = 0x%x\n", n, ps[i], read32(ps[i]));
-    int before = dcp6_guard_begin();
-    u32 bad = read32(coproc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN ? 0 : BIT(2);
-    for (int i = 0; i < 2; i++) {
-        u32 sid = i ? 16 : 23;
-        char d[32], t[16];
-        snprintf(d, sizeof(d), i ? "/arm-io/dart-dispext%d" : "/arm-io/dart-dcpext%d", n);
-        snprintf(t, sizeof(t), "l1-tt-%u", sid);
-        if (dcp6_adt_u64_pair(adt_path_offset(adt, d), t, &l1, &cnt) || !l1) {
-            bad |= BIT(i);
-            continue;
-        }
-        u32 tcr = read32(base[i] + DART_T8110_TCR(sid)),
-            ttbr = read32(base[i] + DART_T8110_TTBR(sid));
-        if (!(read32(base[i] + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR) ||
-            (tcr & T6050_TCR_MASK) != T6050_TCR_WANT || !(ttbr & DART_T8110_TTBR_VALID) ||
-            ((u64)FIELD_GET(DART_T8110_TTBR_ADDR, ttbr) << DART_T8110_TTBR_SHIFT) != l1)
-            bad |= BIT(i);
-    }
-    if (dcp6_guard_end(before) || bad)
-        bail("dcpext%d: not live (mask 0x%x: bit 2 stopped, 0-1 a stream not locked)\n", n, bad);
+    if (t6050_ext_live(n, a, coproc, base))
+        return -1;
 
     /* Its bandwidth agent: the one dispextN's bw_req interrupt names */
     snprintf(b, sizeof(b), "/arm-io/dispext%d", n);
@@ -4405,27 +4415,60 @@ static T6050_TEXT void t6050_ext_handoff(void *dt, int engines, int skip)
     }
 }
 
-static T6050_TEXT bool t6050_tree_ext_is_safe(void *dt, int node)
+static T6050_TEXT bool t6050_tree_ext_is_safe(void *dt, int node, int *engine)
 {
     int len;
     const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
     char path[32];
 
-    if (!reg || len < 16 || !t6050_identity_reg(dt, node))
+    *engine = -1;
+    if (!reg || len < 16)
         return false;
     u64 coproc = fdt64_ld(reg);
     for (int n = 0; n < T6050_ENGINES; n++) {
-        u64 base;
+        u64 asc_base;
         snprintf(path, sizeof(path), "/arm-io/dcpext%d", n);
-        if (!t6050_adt_reg(path, 0, &base, NULL) && coproc == base) {
-            const char *uuid = fdt_getprop(dt, node, "apple,firmware-uuid", &len);
-            return !t6050_ext_check_adt(n, uuid, len);
-        }
+        if (t6050_adt_reg(path, 0, &asc_base, NULL) || coproc != asc_base)
+            continue;
+        *engine = n;
+        const char *uuid = fdt_getprop(dt, node, "apple,firmware-uuid", &len);
+        if (!t6050_identity_reg(dt, node) || t6050_ext_check_adt(n, uuid, len))
+            return false;
+
+        u64 base[2];
+        char dart[32];
+        snprintf(dart, sizeof(dart), "/arm-io/dart-dcpext%d", n);
+        if (t6050_adt_reg(dart, 0, &base[0], NULL))
+            return false;
+        snprintf(dart, sizeof(dart), "/arm-io/dart-dispext%d", n);
+        return !t6050_adt_reg(dart, 0, &base[1], NULL) && !t6050_ext_live(n, path, coproc, base);
     }
     return false;
 }
 
-/* Keep the first (boot scanout) stream and drop only references to refused external engines. */
+/* Find a refused engine's scanout DART independently of its possibly malformed piodma node. */
+static T6050_TEXT u32 t6050_ext_scanout_dart(void *dt, int n)
+{
+    char path[32];
+    u64 base;
+
+    snprintf(path, sizeof(path), "/arm-io/dart-dispext%d", n);
+    if (t6050_adt_reg(path, 0, &base, NULL))
+        return 0;
+    int dart = t6050_node_at(dt, "apple,t8110-dart", base);
+    return dart >= 0 && t6050_identity_reg(dt, dart) ? fdt_get_phandle(dt, dart) : 0;
+}
+
+static T6050_TEXT bool t6050_scanout_refused(const fdt32_t *io, const u32 *rejected, int count)
+{
+    u32 ph = fdt32_ld(io);
+    for (int i = 0; i < count; i++)
+        if (ph == rejected[i])
+            return true;
+    return false;
+}
+
+/* Remove refused streams. Losing the primary leaves the boot framebuffer in charge. */
 static T6050_TEXT void t6050_drop_ext_scanout(void *dt, const u32 *rejected, int count)
 {
     for (int at = -1;
@@ -4433,20 +4476,30 @@ static T6050_TEXT void t6050_drop_ext_scanout(void *dt, const u32 *rejected, int
         fdt32_t kept[2 * (T6050_ENGINES + 1)];
         int len;
         const fdt32_t *io = fdt_getprop(dt, at, "iommus", &len);
-        if (!io || len <= 8 || len % 8 || len > (int)sizeof(kept))
+        if (!io)
             continue;
+        bool malformed = len < 8 || len % 8 || len > (int)sizeof(kept);
+        if ((!malformed && t6050_scanout_refused(io, rejected, count)) ||
+            (malformed && t6050_available(dt, at))) {
+            dlog("%s stays with iBoot: refused primary or malformed scanout streams\n",
+                 fdt_get_name(dt, at, NULL));
+            if (fdt_nop_node(dt, at))
+                dlog("could not remove the refused display subsystem\n");
+            else
+                at = -1;
+            continue;
+        }
+        if (malformed)
+            continue;
+
         kept[0] = io[0];
         kept[1] = io[1];
         int cells = 2;
-        for (int i = 2; i < len / 4; i += 2) {
-            bool drop = false;
-            for (int j = 0; j < count; j++)
-                drop |= fdt32_ld(&io[i]) == rejected[j] && !fdt32_ld(&io[i + 1]);
-            if (!drop) {
+        for (int i = 2; i < len / 4; i += 2)
+            if (!t6050_scanout_refused(&io[i], rejected, count)) {
                 kept[cells++] = io[i];
                 kept[cells++] = io[i + 1];
             }
-        }
         if (cells * 4 != len && fdt_setprop(dt, at, "iommus", kept, cells * 4))
             dlog("could not remove a refused external display scanout stream\n");
     }
@@ -4464,13 +4517,15 @@ static T6050_TEXT void t6050_refuse_tree_ext(void *dt)
 
     for (int at = fdt_node_offset_by_compatible(dt, -1, compat), next; at >= 0; at = next) {
         next = fdt_node_offset_by_compatible(dt, at, compat);
-        if (!t6050_available(dt, at) || t6050_tree_ext_is_safe(dt, at))
+        int engine;
+        if (!t6050_available(dt, at) || t6050_tree_ext_is_safe(dt, at, &engine))
             continue;
 
-        int pio = fdt_subnode_offset(dt, at, "piodma"), len;
-        const fdt32_t *io = pio < 0 ? NULL : fdt_getprop(dt, pio, "iommus", &len);
-        if (io && len == 8 && count < T6050_ENGINES && t6050_ext_display_dart(dt, fdt32_ld(io)))
-            rejected[count++] = fdt32_ld(io);
+        if (engine >= 0 && count < T6050_ENGINES) {
+            u32 ph = t6050_ext_scanout_dart(dt, engine);
+            if (ph)
+                rejected[count++] = ph;
+        }
         dlog("%s stays with iBoot: external display state or placement check failed\n",
              fdt_get_name(dt, at, NULL));
         if (fdt_nop_node(dt, at))
