@@ -103,6 +103,8 @@
  * step succeeded. The __OS_LOG reservations and the armed handoff are separate transactions.
  */
 
+#include <stdarg.h>
+
 #include "kboot.h"
 #include "adt.h"
 #include "exception.h"
@@ -114,11 +116,12 @@
 #include "string.h"
 #include "t8122_25g83.h"
 #include "utils.h"
+#include "vsprintf.h"
 #include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
 
-#define dlog(fmt, ...) printf("DCP: %s: " fmt, dcp6.soc->name, ##__VA_ARGS__)
+static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2), noinline));
 /*
  * Routine details of a handoff that went as expected (registers, segments, mappings). They
  * are printed only in DEBUG builds: on a boot console they cost about a second.
@@ -572,6 +575,21 @@ static struct {
     struct dcp6_sid sid[3]; /* dcp SID 5, display SID 0, piodma SID 4 */
     char uuid[40];          /* the DCP image the handoff publishes, once checked */
 } dcp6;
+
+/*
+ * Render the SoC prefix here so every caller has the same logging path. The final
+ * debug_printf buffer is at most 512 bytes, so its body always fits in this buffer.
+ */
+static void dlog(const char *fmt, ...)
+{
+    char text[512];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    printf("DCP: %s: %s", dcp6.soc->name, text);
+}
 
 static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
 {
@@ -3553,9 +3571,8 @@ static T6050_TEXT int t6050_node_at(void *dt, const char *compat, u64 coproc)
 static T6050_TEXT bool t6050_prewired(void *dt)
 {
     u64 coproc;
-    int dcp = t6050_adt_reg("/arm-io/dcp", 0, &coproc, NULL)
-                  ? -1
-                  : t6050_node_at(dt, "apple,t6050-dcp", coproc);
+    int dcp =
+        dcp6_adt_reg("/arm-io/dcp", 0, &coproc) ? -1 : t6050_node_at(dt, "apple,t6050-dcp", coproc);
     return dcp >= 0 && fdt_getprop(dt, dcp, "clocks", NULL) &&
            fdt_getprop(dt, dcp, "apple,clock-ids", NULL) &&
            fdt_getprop(dt, dcp, "apple,bw-scratch", NULL);
@@ -3578,16 +3595,30 @@ static T6050_TEXT bool t6050_pick_image(const char *uuid, u32 len)
     return false;
 }
 
+static T6050_TEXT int t6050_check_pt_region(int node, const char *path, u32 sid, u64 l1)
+{
+    u64 lo, hi;
+    char name[16];
+
+    snprintf(name, sizeof(name), "pt-region-%u", sid);
+    if (dcp6_adt_u64_pair(node, name, &lo, &hi) || hi <= lo || ((lo | hi | l1) & (DART_PAGE - 1)) ||
+        l1 < lo || l1 > hi - DART_PAGE ||
+        dcp6_overlaps(lo, hi - lo, cur_boot_args.phys_base, cur_boot_args.mem_size))
+        bail("%s: %s is missing, does not hold l1-tt-%u or lies in the OS's RAM\n", path, name,
+             sid);
+    return 0;
+}
+
 /*
  * An engine's memory stays out of the OS's RAM [phys_base, +mem_size): every segment of the nub at
  * `nub_path` but __OS_LOG (dcp6_reserve_oslogs() reserves those) and, for each of the `nstreams`
  * streams (ADT DART darts[i], stream sids[i]), its ADT page-table region pt-region-<sid>, which
  * must be page-aligned and hold the stream's l1-tt root page. With `vram_seg`, it says whether
- * [vram, +vram_size) is one of the segments.
+ * [vram, +vram_size) is one of the segments. Return the validated root addresses in roots.
  */
 static T6050_TEXT int t6050_check_placement(const char *nub_path, const char *const *darts,
                                             const u8 *sids, int nstreams, u64 vram, u64 vram_size,
-                                            bool *vram_seg)
+                                            bool *vram_seg, u64 *roots)
 {
     u64 ram = cur_boot_args.phys_base, ram_size = cur_boot_args.mem_size;
     u32 len = 0;
@@ -3611,17 +3642,14 @@ static T6050_TEXT int t6050_check_placement(const char *nub_path, const char *co
 
     for (int i = 0; i < nstreams; i++) {
         char name[16];
-        u64 lo, hi, l1, count;
+        u64 l1, count;
         int node = adt_path_offset(adt, darts[i]);
         snprintf(name, sizeof(name), "l1-tt-%u", sids[i]);
-        if (node < 0 || dcp6_adt_u64_pair(node, name, &l1, &count))
+        if (node < 0 || dcp6_adt_u64_pair(node, name, &l1, &count) || !l1)
             bail("%s: no %s\n", darts[i], name);
-        snprintf(name, sizeof(name), "pt-region-%u", sids[i]);
-        if (dcp6_adt_u64_pair(node, name, &lo, &hi) || hi <= lo ||
-            ((lo | hi | l1) & (DART_PAGE - 1)) || l1 < lo || l1 > hi - DART_PAGE ||
-            dcp6_overlaps(lo, hi - lo, ram, ram_size))
-            bail("%s: %s is missing, does not hold l1-tt-%u or lies in the OS's RAM\n", darts[i],
-                 name, sids[i]);
+        if (t6050_check_pt_region(node, darts[i], sids[i], l1))
+            return -1;
+        roots[i] = l1;
     }
     return 0;
 }
@@ -3649,7 +3677,8 @@ static T6050_INIT int t6050_check_adt(void)
         ((t6050.vram | t6050.vram_size) & (SZ_16K - 1)) || !fb || fb < t6050.vram ||
         fb - t6050.vram >= t6050.vram_size || fb_size > t6050.vram + t6050.vram_size - fb)
         bail("no /vram holding the boot framebuffer\n");
-    if (t6050_check_placement(DCP6_NUB, NULL, NULL, 0, t6050.vram, t6050.vram_size, &vram_seg))
+    if (t6050_check_placement(DCP6_NUB, NULL, NULL, 0, t6050.vram, t6050.vram_size, &vram_seg,
+                              NULL))
         return -1;
     if (!vram_seg)
         bail("/vram is not a DCP segment\n");
@@ -3658,7 +3687,7 @@ static T6050_INIT int t6050_check_adt(void)
     u32 fn[3];
     int pmgr = adt_path_offset(adt, "/arm-io/pmgr");
     const u8 *agents = pmgr < 0 ? NULL : adt_getprop(adt, pmgr, "bwr-agent", &len);
-    if (t6050_adt_reg("/arm-io/dcp", 0, &t6050.coproc, NULL) ||
+    if (dcp6_adt_reg("/arm-io/dcp", 0, &t6050.coproc) ||
         t6050_adt_reg("/arm-io/disp0", 4, &t6050.pmc, &t6050.pmc_size) || t6050.pmc_size < 4 ||
         !agents || dcp6_adt_u32(pmgr, "AAPL,phandle", &val) ||
         adt_getprop_copy(adt, disp0, "function-bw_req_interrupt0", fn, sizeof(fn)) != sizeof(fn) ||
@@ -3870,6 +3899,25 @@ static T6050_INIT int t6050_check_dt(void *dt)
     return 0;
 }
 
+static T6050_TEXT int t6050_ext_dart_reg(int n, bool scanout, u64 *base)
+{
+    char path[32];
+
+    snprintf(path, sizeof(path), scanout ? "/arm-io/dart-dispext%d" : "/arm-io/dart-dcpext%d", n);
+    return dcp6_adt_reg(path, 0, base);
+}
+
+/* Find the external display engine owning the display DART at this CPU address. */
+static T6050_TEXT int t6050_ext_display_engine(u64 base)
+{
+    for (int n = 0; n < T6050_ENGINES; n++) {
+        u64 adt_base;
+        if (!t6050_ext_dart_reg(n, true, &adt_base) && adt_base == base)
+            return n;
+    }
+    return -1;
+}
+
 /*
  * Whether phandle `ph` is the display DART of an apple,t6050-dcpext engine the tree enables: an
  * available t8110 DART with one iommu cell at the ADT's dart-dispextN of engine dcpextN, that
@@ -3889,23 +3937,18 @@ static T6050_TEXT bool t6050_ext_display_dart(void *dt, u32 ph)
         !t6050_identity_reg(dt, dart))
         return false;
     base = fdt64_ld(&reg[0]);
-    if ((!t6050_adt_reg("/arm-io/dart-dcp", 0, &adt_base, NULL) && adt_base == base) ||
-        (!t6050_adt_reg("/arm-io/dart-disp0", 0, &adt_base, NULL) && adt_base == base))
+    if ((!dcp6_adt_reg("/arm-io/dart-dcp", 0, &adt_base) && adt_base == base) ||
+        (!dcp6_adt_reg("/arm-io/dart-disp0", 0, &adt_base) && adt_base == base))
         return false;
-    for (int n = 0; n < 8; n++) { /* dcpext0..7 */
-        snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", n);
-        if (t6050_adt_reg(a, 0, &adt_base, NULL) || adt_base != base)
-            continue;
-        snprintf(a, sizeof(a), "/arm-io/dcpext%d", n);
-        int ext = t6050_adt_reg(a, 0, &coproc, NULL)
-                      ? -1
-                      : t6050_node_at(dt, "apple,t6050-dcpext", coproc);
-        int pio = ext < 0 ? -1 : fdt_subnode_offset(dt, ext, "piodma"), plen = 0;
-        const fdt32_t *p = pio < 0 ? NULL : fdt_getprop(dt, pio, "iommus", &plen);
-        return t6050_available(dt, ext) && t6050_identity_reg(dt, ext) && p && plen == 8 &&
-               fdt32_ld(&p[0]) == ph && fdt32_ld(&p[1]) == 16;
-    }
-    return false;
+    int n = t6050_ext_display_engine(base);
+    if (n < 0)
+        return false;
+    snprintf(a, sizeof(a), "/arm-io/dcpext%d", n);
+    int ext = dcp6_adt_reg(a, 0, &coproc) ? -1 : t6050_node_at(dt, "apple,t6050-dcpext", coproc);
+    int pio = ext < 0 ? -1 : fdt_subnode_offset(dt, ext, "piodma"), plen = 0;
+    const fdt32_t *p = pio < 0 ? NULL : fdt_getprop(dt, pio, "iommus", &plen);
+    return t6050_available(dt, ext) && t6050_identity_reg(dt, ext) && p && plen == 8 &&
+           fdt32_ld(&p[0]) == ph && fdt32_ld(&p[1]) == 16;
 }
 
 /*
@@ -3936,7 +3979,7 @@ static T6050_TEXT int t6050_check_darts(void *dt)
     for (int i = 0; i < 3; i++) {
         int node = adt_path_offset(adt, t6050_streams[i].adt);
         snprintf(name, sizeof(name), "l1-tt-%u", t6050_streams[i].sid);
-        if (node < 0 || t6050_adt_reg(t6050_streams[i].adt, 0, &base[i], NULL) ||
+        if (node < 0 || dcp6_adt_reg(t6050_streams[i].adt, 0, &base[i]) ||
             dcp6_adt_u64(node, "vm-base", &vm_base) || dcp6_adt_u64(node, "vm-size", &vm_size) ||
             dcp6_adt_u64_pair(node, name, &l1[i], &count) || !l1[i])
             bail("%s: no reg, DVA window or %s\n", t6050_streams[i].adt, name);
@@ -3961,14 +4004,9 @@ static T6050_TEXT int t6050_check_darts(void *dt)
          * A prewired tree's handoff reserves no page tables: the stream's ADT table region must
          * be page-aligned, hold its whole root page and lie outside the OS's RAM.
          */
-        u64 lo, hi;
-        snprintf(name, sizeof(name), "pt-region-%u", t6050_streams[i].sid);
         if (t6050.prewired &&
-            (dcp6_adt_u64_pair(node, name, &lo, &hi) || hi <= lo ||
-             ((lo | hi | l1[i]) & (DART_PAGE - 1)) || l1[i] < lo || l1[i] > hi - DART_PAGE ||
-             dcp6_overlaps(lo, hi - lo, cur_boot_args.phys_base, cur_boot_args.mem_size)))
-            bail("%s: %s is missing, does not hold l1-tt-%u or lies in the OS's RAM\n",
-                 t6050_streams[i].adt, name, t6050_streams[i].sid);
+            t6050_check_pt_region(node, t6050_streams[i].adt, t6050_streams[i].sid, l1[i]))
+            return -1;
     }
 
     if (pmgr_adt_is_powered("/arm-io/dcp") != 1 || pmgr_adt_is_powered("/arm-io/disp0") != 1)
@@ -4207,7 +4245,8 @@ static T6050_TEXT int t6050_ext_node(void *dt, u64 coproc)
 }
 
 /* The external engine's boot-time state and memory placement come from its own ADT nodes. */
-static T6050_TEXT int t6050_ext_check_adt(int n, const char *expected_uuid, int expected_len)
+static T6050_TEXT int t6050_ext_check_adt(int n, const char *expected_uuid, int expected_len,
+                                          u64 *roots)
 {
     char nub_path[40], dart_path[2][32];
     const char *darts[] = {dart_path[0], dart_path[1]};
@@ -4225,11 +4264,12 @@ static T6050_TEXT int t6050_ext_check_adt(int n, const char *expected_uuid, int 
 
     snprintf(dart_path[0], sizeof(dart_path[0]), "/arm-io/dart-dcpext%d", n);
     snprintf(dart_path[1], sizeof(dart_path[1]), "/arm-io/dart-dispext%d", n);
-    return t6050_check_placement(nub_path, darts, sids, ARRAY_SIZE(sids), 0, 0, NULL);
+    return t6050_check_placement(nub_path, darts, sids, ARRAY_SIZE(sids), 0, 0, NULL, roots);
 }
 
 /* The active roots must be the same ones whose placement the ADT check validated. */
-static T6050_TEXT int t6050_ext_live(int n, const char *path, u64 coproc, const u64 *base)
+static T6050_TEXT int t6050_ext_live(int n, const char *path, u64 coproc, const u64 *base,
+                                     const u64 *roots)
 {
     /*
      * The engine's power words and their parents' (its DARTs' domains). dispextN has no ADT
@@ -4243,22 +4283,14 @@ static T6050_TEXT int t6050_ext_live(int n, const char *path, u64 coproc, const 
         if (!dcp6_ps_on(read32(ps[i])))
             bail("dcpext%d: not powered: 0x%lx = 0x%x\n", n, ps[i], read32(ps[i]));
     int before = dcp6_guard_begin();
-    u64 l1, count;
     u32 bad = read32(coproc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN ? 0 : BIT(2);
     for (int i = 0; i < 2; i++) {
         u32 sid = i ? 16 : 23;
-        char d[32], t[16];
-        snprintf(d, sizeof(d), i ? "/arm-io/dart-dispext%d" : "/arm-io/dart-dcpext%d", n);
-        snprintf(t, sizeof(t), "l1-tt-%u", sid);
-        if (dcp6_adt_u64_pair(adt_path_offset(adt, d), t, &l1, &count) || !l1) {
-            bad |= BIT(i);
-            continue;
-        }
         u32 tcr = read32(base[i] + DART_T8110_TCR(sid)),
             ttbr = read32(base[i] + DART_T8110_TTBR(sid));
         if (!(read32(base[i] + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR) ||
             (tcr & T6050_TCR_MASK) != T6050_TCR_WANT || !(ttbr & DART_T8110_TTBR_VALID) ||
-            ((u64)FIELD_GET(DART_T8110_TTBR_ADDR, ttbr) << DART_T8110_TTBR_SHIFT) != l1)
+            ((u64)FIELD_GET(DART_T8110_TTBR_ADDR, ttbr) << DART_T8110_TTBR_SHIFT) != roots[i])
             bad |= BIT(i);
     }
     if (dcp6_guard_end(before) || bad)
@@ -4279,14 +4311,14 @@ static T6050_TEXT int t6050_ext_live(int n, const char *path, u64 coproc, const 
 static T6050_TEXT int t6050_ext_one(void *dt, int n)
 {
     char a[40], b[40];
-    u64 coproc, base[2], vm_base, vm_size;
+    u64 coproc, base[2], roots[2], vm_base, vm_size;
     u32 len = 0, fn[3];
     int node = -1, dart[2];
 
-    if (t6050_ext_check_adt(n, t6050.uuid, strlen(t6050.uuid) + 1))
+    if (t6050_ext_check_adt(n, t6050.uuid, strlen(t6050.uuid) + 1, roots))
         return -1;
     snprintf(a, sizeof(a), "/arm-io/dcpext%d", n);
-    if (t6050_adt_reg(a, 0, &coproc, NULL))
+    if (dcp6_adt_reg(a, 0, &coproc))
         bail("dcpext%d: no ADT reg\n", n);
     node = t6050_ext_node(dt, coproc);
     if (node >= 0 && t6050_available(dt, node)) {
@@ -4300,8 +4332,8 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     for (int i = 0; i < 2; i++) {
         snprintf(b, sizeof(b), i ? "/arm-io/dart-dispext%d" : "/arm-io/dart-dcpext%d", n);
         int dn = adt_path_offset(adt, b);
-        if (dn < 0 || t6050_adt_reg(b, 0, &base[i], NULL) ||
-            dcp6_adt_u64(dn, "vm-base", &vm_base) || dcp6_adt_u64(dn, "vm-size", &vm_size))
+        if (dn < 0 || dcp6_adt_reg(b, 0, &base[i]) || dcp6_adt_u64(dn, "vm-base", &vm_base) ||
+            dcp6_adt_u64(dn, "vm-size", &vm_size))
             bail("dcpext%d: no %s\n", n, b);
         int user = i ? fdt_subnode_offset(dt, node, "piodma") : node;
         dart[i] =
@@ -4310,7 +4342,7 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
             return -1;
     }
 
-    if (t6050_ext_live(n, a, coproc, base))
+    if (t6050_ext_live(n, a, coproc, base, roots))
         return -1;
 
     /* Its bandwidth agent: the one dispextN's bw_req interrupt names */
@@ -4428,20 +4460,17 @@ static T6050_TEXT bool t6050_tree_ext_is_safe(void *dt, int node, int *engine)
     for (int n = 0; n < T6050_ENGINES; n++) {
         u64 asc_base;
         snprintf(path, sizeof(path), "/arm-io/dcpext%d", n);
-        if (t6050_adt_reg(path, 0, &asc_base, NULL) || coproc != asc_base)
+        if (dcp6_adt_reg(path, 0, &asc_base) || coproc != asc_base)
             continue;
         *engine = n;
         const char *uuid = fdt_getprop(dt, node, "apple,firmware-uuid", &len);
-        if (!t6050_identity_reg(dt, node) || t6050_ext_check_adt(n, uuid, len))
+        u64 roots[2];
+        if (!t6050_identity_reg(dt, node) || t6050_ext_check_adt(n, uuid, len, roots))
             return false;
 
         u64 base[2];
-        char dart[32];
-        snprintf(dart, sizeof(dart), "/arm-io/dart-dcpext%d", n);
-        if (t6050_adt_reg(dart, 0, &base[0], NULL))
-            return false;
-        snprintf(dart, sizeof(dart), "/arm-io/dart-dispext%d", n);
-        return !t6050_adt_reg(dart, 0, &base[1], NULL) && !t6050_ext_live(n, path, coproc, base);
+        return !t6050_ext_dart_reg(n, false, &base[0]) && !t6050_ext_dart_reg(n, true, &base[1]) &&
+               !t6050_ext_live(n, path, coproc, base, roots);
     }
     return false;
 }
@@ -4449,11 +4478,9 @@ static T6050_TEXT bool t6050_tree_ext_is_safe(void *dt, int node, int *engine)
 /* Find a refused engine's scanout DART independently of its possibly malformed piodma node. */
 static T6050_TEXT u32 t6050_ext_scanout_dart(void *dt, int n)
 {
-    char path[32];
     u64 base;
 
-    snprintf(path, sizeof(path), "/arm-io/dart-dispext%d", n);
-    if (t6050_adt_reg(path, 0, &base, NULL))
+    if (t6050_ext_dart_reg(n, true, &base))
         return 0;
     int dart = t6050_node_at(dt, "apple,t8110-dart", base);
     return dart >= 0 && t6050_identity_reg(dt, dart) ? fdt_get_phandle(dt, dart) : 0;
@@ -4627,22 +4654,13 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
 static T6050_TEXT int t6050_headless_engine(void *dt)
 {
     u32 len = 0;
-    char a[40];
 
     int disp = fdt_node_offset_by_compatible(dt, -1, "apple,display-subsystem");
     const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", (int *)&len);
     int dart =
         io && len == 8 && !fdt32_ld(&io[1]) ? fdt_node_offset_by_phandle(dt, fdt32_ld(io)) : -1;
     const fdt64_t *reg = dart < 0 ? NULL : fdt_getprop(dt, dart, "reg", (int *)&len);
-    if (!reg || len < 16)
-        return -1;
-    for (int n = 0; n < T6050_ENGINES; n++) {
-        u64 base;
-        snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", n);
-        if (!t6050_adt_reg(a, 0, &base, NULL) && base == fdt64_ld(&reg[0]))
-            return n;
-    }
-    return -1;
+    return reg && len >= 16 ? t6050_ext_display_engine(fdt64_ld(reg)) : -1;
 }
 
 /* The display subsystem, that engine's image, /vram: the engine */
@@ -4684,7 +4702,7 @@ static T6050_TEXT int t6050_headless_publish(void *dt, int engine, u64 vram, u64
     u64 coproc;
 
     snprintf(a, sizeof(a), "/arm-io/dcpext%d", engine);
-    int node = t6050_adt_reg(a, 0, &coproc, NULL) ? -1 : t6050_ext_node(dt, coproc);
+    int node = dcp6_adt_reg(a, 0, &coproc) ? -1 : t6050_ext_node(dt, coproc);
     if (node < 0 || fdt_getprop(dt, node, "memory-region", NULL) ||
         fdt_get_path(dt, node, path, sizeof(path)))
         return -1;

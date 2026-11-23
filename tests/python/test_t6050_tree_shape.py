@@ -16,9 +16,9 @@ def test_t6050_display_selected_by_tree_shape(tmp_path):
 #define T6050_TEXT
 #define ADT_DCP 0x48ae00000UL
 static bool adt_has_dcp = true;
-static int t6050_adt_reg(const char *path, int idx, u64 *addr, u64 *size)
+static int dcp6_adt_reg(const char *path, int idx, u64 *addr)
 {
-    assert(!strcmp(path, "/arm-io/dcp") && !idx && !size);
+    assert(!strcmp(path, "/arm-io/dcp") && !idx);
     if (!adt_has_dcp)
         return -1;
     *addr = ADT_DCP;
@@ -248,14 +248,15 @@ def test_t6050_external_scanout_darts_resolved(tmp_path):
     code = PRELUDE + r'''
 #define T6050_TEXT
 #define T6050_INIT
+#define T6050_ENGINES 8
 #define DART_DCP 0x48a340000UL
 #define DART_DISP0 0x48a300000UL
 #define EXT0 0x2b2e00000UL
 #define DART_DISPEXT0 0x2b2300000UL
 /* The ADT: the internal DARTs, dcpext0 and its display DART; nothing else */
-static int t6050_adt_reg(const char *path, int idx, u64 *addr, u64 *size)
+static int dcp6_adt_reg(const char *path, int idx, u64 *addr)
 {
-    (void)idx; (void)size;
+    (void)idx;
     if (!strcmp(path, "/arm-io/dart-dcp")) *addr = DART_DCP;
     else if (!strcmp(path, "/arm-io/dart-disp0")) *addr = DART_DISP0;
     else if (!strcmp(path, "/arm-io/dcpext0")) *addr = EXT0;
@@ -266,8 +267,9 @@ static int t6050_adt_reg(const char *path, int idx, u64 *addr, u64 *size)
 ''' + definition(source, "static T6050_TEXT int t6050_node_at(") + \
         definition(source, "static T6050_TEXT bool t6050_available(") + \
         definition(source, "static T6050_INIT bool t6050_identity_reg(") + \
+        definition(source, "static T6050_TEXT int t6050_ext_dart_reg(") + \
+        definition(source, "static T6050_TEXT int t6050_ext_display_engine(") + \
         definition(source, "static T6050_TEXT bool t6050_ext_display_dart(") + r'''
-#define T6050_ENGINES 8
 #define dlog(...) printf(__VA_ARGS__)
 static bool t6050_tree_ext_is_safe(void *dt, int node, int *engine)
 {
