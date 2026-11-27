@@ -238,9 +238,35 @@ int boot_cpu_idx SMP_SHARED = -1;
 u64 boot_cpu_mpidr SMP_SHARED = 0;
 static u64 installed_relay SMP_SHARED;
 
-/* Absolute reset-vector relay for a relocated T8152 image. */
+/* Absolute reset-vector relay: ldr x16, 1f; br x16; 1: .quad target */
 #define SMP_VENEER_LDR 0x58000050u
 #define SMP_VENEER_BR  0xd61f0200u
+
+/* Write the absolute relay over the 16 bytes at a locked RVBAR and read it back. */
+static int smp_write_veneer(u64 locked, u64 target)
+{
+    u64 page = ALIGN_DOWN(locked, get_page_size());
+    if (mmu_active())
+        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RW);
+    write64(locked + 8, target);
+    write32(locked + 4, SMP_VENEER_BR);
+    write32(locked, SMP_VENEER_LDR);
+    dc_cvac_range((void *)locked, 16);
+    sysop("dsb sy");
+    ic_ivau_range((void *)locked, 16);
+    sysop("dsb sy");
+    sysop("isb");
+    if (mmu_active())
+        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RX);
+    if (read64(locked + 8) != target || read32(locked + 4) != SMP_VENEER_BR ||
+        read32(locked) != SMP_VENEER_LDR) {
+        printf("SMP: RVBAR veneer read-back failed at 0x%lx\n", locked);
+        return -1;
+    }
+    installed_relay = locked;
+    printf("SMP: installed RVBAR veneer at 0x%lx -> 0x%lx\n", locked, target);
+    return 0;
+}
 
 static bool smp_old_vector_owned(u64 locked)
 {
@@ -386,27 +412,7 @@ static int smp_prepare_rvbar_t8152(const struct cpu_info *cpu)
         printf("SMP: RVBAR 0x%lx is not a verified earlier image vector\n", locked);
         return -1;
     }
-    u64 page = ALIGN_DOWN(locked, get_page_size());
-    if (mmu_active())
-        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RW);
-    write64(locked + 8, target);
-    write32(locked + 4, SMP_VENEER_BR);
-    write32(locked, SMP_VENEER_LDR);
-    dc_cvac_range((void *)locked, 16);
-    sysop("dsb sy");
-    ic_ivau_range((void *)locked, 16);
-    sysop("dsb sy");
-    sysop("isb");
-    if (mmu_active())
-        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RX);
-    if (read64(locked + 8) != target || read32(locked + 4) != SMP_VENEER_BR ||
-        read32(locked) != SMP_VENEER_LDR) {
-        printf("SMP: RVBAR veneer read-back failed at 0x%lx\n", locked);
-        return -1;
-    }
-    installed_relay = locked;
-    printf("SMP: installed RVBAR veneer at 0x%lx -> 0x%lx\n", locked, target);
-    return 0;
+    return smp_write_veneer(locked, target);
 }
 
 /* Whether a core whose RVBAR iBoot locked at @locked resets into this image. */
