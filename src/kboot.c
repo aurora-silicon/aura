@@ -14177,6 +14177,14 @@ int kboot_prepare_dt(void *fdt)
     if (relocated_from && fdt_add_mem_rsv(dt, relocated_from, SZ_16K))
         bail("FDT: couldn't add reservation for aura's old reset vector\n");
 
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    // smp.c rewrote the locked reset vector below this image to reach it. A core that resets
+    // later (power-down, sleep) runs that relay again, so the OS must not take its page.
+    u64 rvbar_relay = smp_rvbar_relay();
+    if (rvbar_relay && fdt_add_mem_rsv(dt, ALIGN_DOWN(rvbar_relay, SZ_16K), SZ_16K))
+        bail("FDT: couldn't add reservation for the reset vector relay\n");
+#endif
+
     /*
      * The OS owns its window in CTXR_D. Keep the rest of the windows out of its
      * allocator, because EL0 cannot execute in them on a confined core.

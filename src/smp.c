@@ -5,6 +5,7 @@
 #include "aic.h"
 #include "aic_regs.h"
 #include "cpu_regs.h"
+#include "ctxr_exec.h"
 #include "dockchannel_uart.h"
 #include "iodev.h"
 #include "malloc.h"
@@ -312,6 +313,45 @@ static u64 old_vectors_start(void)
     return relocated_from ? relocated_from + ((u64)_vectors_start - (u64)_base) : 0;
 }
 
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+/* A Stage 1 runs where iBoot loaded it: its cores reset into it or its boot object's header. */
+#define smp_forward_rvbar(locked, target) (-1)
+#else
+/*
+ * A stage 1 that is not aura can place this image far above the base iBoot locked the cores'
+ * RVBAR to, its own: the table there is not a retired aura image, and this image can be out of a
+ * branch's reach. That stage has handed over and nothing else runs from its base, so forward it
+ * with the absolute veneer, once, where only that stage can be: RAM below this image and below
+ * the inherited top, outside the firmware RO range and outside an armed CTRR range (a store
+ * there faults), at EL2. Every later core finds the veneer and writes nothing.
+ */
+static int smp_forward_rvbar(u64 locked, u64 target)
+{
+    u64 ram = cur_boot_args.phys_base, ram_size = cur_boot_args.mem_size;
+    u64 ro_start = UINT64_MAX, ro_end, start, end;
+
+    if (installed_relay)
+        return installed_relay == locked && read64(locked + 8) == target &&
+                       read32(locked + 4) == SMP_VENEER_BR && read32(locked) == SMP_VENEER_LDR
+                   ? 0
+                   : -1;
+    int ro_status = memory_fw_ro_range(&ro_start, &ro_end);
+    if (!in_el2() || ro_status < 0 || !ram_size || ram > UINT64_MAX - ram_size || locked < ram ||
+        locked >= ram + ram_size || locked >= cur_boot_args.top_of_kernel_data ||
+        locked >= (u64)_base || (ro_status > 0 && locked + 16 > ro_start)) {
+        printf("SMP: RVBAR 0x%lx is not an earlier stage's base below this image\n", locked);
+        return -1;
+    }
+    if ((ctxr_range(CTRR_RANGE_C, &start, &end) && locked < end && locked + 16 > start) ||
+        (ctxr_range(CTRR_RANGE_D, &start, &end) && locked < end && locked + 16 > start)) {
+        printf("SMP: RVBAR 0x%lx is in an armed CTRR range\n", locked);
+        return -1;
+    }
+    printf("SMP: RVBAR 0x%lx: forwarding an earlier stage's base\n", locked);
+    return smp_write_veneer(locked, target);
+}
+#endif
+
 static int smp_prepare_rvbar(const struct cpu_info *cpu)
 {
     u64 rvbar = read64(cpu->impl_reg);
@@ -336,18 +376,19 @@ static int smp_prepare_rvbar(const struct cpu_info *cpu)
      */
     int64_t distance = (int64_t)target - (int64_t)locked;
     if ((distance & 3) || distance < -0x8000000 || distance > 0x7fffffc)
-        return -1;
+        return smp_forward_rvbar(locked, target);
 
     u32 branch = 0x14000000 | ((distance / 4) & 0x03ffffff);
     /* The boot object's header starts with MH_MAGIC_64, 64K below the raw image. */
     bool header = distance == 0x10000;
     /* An earlier stage at this base may have forwarded the header already. */
     if (installed_relay == locked || (header && read32(locked) == branch))
-        return read32(locked) == branch ? 0 : -1;
+        return read32(locked) == branch ? 0 : smp_forward_rvbar(locked, target);
     if (!(header && read32(locked) == 0xfeedfacf) && !smp_old_vector_owned(locked)) {
         printf("SMP: RVBAR 0x%lx is neither the boot object header nor a retired image vector\n",
                locked);
-        return -1;
+        /* At the header's place iBoot loaded this image itself: no earlier stage ran there. */
+        return header ? -1 : smp_forward_rvbar(locked, target);
     }
     u64 page = ALIGN_DOWN(locked, get_page_size());
     if (mmu_active())
@@ -413,6 +454,12 @@ static int smp_prepare_rvbar_t8152(const struct cpu_info *cpu)
         return -1;
     }
     return smp_write_veneer(locked, target);
+}
+
+/* The locked reset vector rewritten to reach this image, or 0. */
+u64 smp_rvbar_relay(void)
+{
+    return installed_relay;
 }
 
 /* Whether a core whose RVBAR iBoot locked at @locked resets into this image. */
