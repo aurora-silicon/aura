@@ -32,7 +32,7 @@
 
 #include "libfdt/libfdt.h"
 
-#define MAX_GROUP_AMPS 16
+#define MAX_GROUP_AMPS    16
 #define TAS5770_DT_COMPAT "ti,tas5770l"
 #define DT_SPEAKER_CONFIG "apple,speaker-config"
 
