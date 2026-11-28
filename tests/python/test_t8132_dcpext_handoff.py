@@ -94,6 +94,8 @@ REASONS = {
     "j773g-headless": [H0, "dcpext1: no text, data and heap memory-region placeholders",
                        "no panel: display subsystem and its DART enabled for the external processors"],
     "j773g-both": [H0, H1, "no panel: display subsystem and its DART enabled"],
+    "j773g-disp-existing-fb": [H0, H1, "no panel: display subsystem and its DART enabled"],
+    "j773g-disp-misaligned-mr": [H0, H1, "no panel: display subsystem and its DART enabled"],
     "j773g-disp-dart-unlocked": ["the display subsystem: DART 0x30a300000 is not locked (PROTECT 0x1e0)",
                                  "no panel, and the display subsystem's DART is not as iBoot leaves it"],
     "j773g-disp-unpowered": ["dcp: DISP0_CPU is not requested (0x0)",

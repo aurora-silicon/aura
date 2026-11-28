@@ -3489,8 +3489,12 @@ DCPEXT_ENTRY static int dcp6_headless_display_fb(void *dt, const char *compat, b
         return -1;
     fdt32_t region = cpu_to_fdt32(dcp6_add_resv(dt, name, fb, fb_size, "framebuffer"));
     display = fdt_path_offset(dt, "disp0");
-    if (!region || display < 0 || fdt_appendprop(dt, display, "memory-region", &region, 4) ||
-        fdt_appendprop_string(dt, display, "memory-region-names", "framebuffer"))
+    if (!region || display < 0)
+        return -1;
+    if (enable ? fdt_setprop(dt, display, "memory-region", &region, 4) ||
+                     fdt_setprop_string(dt, display, "memory-region-names", "framebuffer")
+               : fdt_appendprop(dt, display, "memory-region", &region, 4) ||
+                     fdt_appendprop_string(dt, display, "memory-region-names", "framebuffer"))
         return -1;
     if (!enable)
         return 0;

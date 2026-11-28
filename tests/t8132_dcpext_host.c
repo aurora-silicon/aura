@@ -644,7 +644,9 @@ static void check_display(const void *in, const void *dt, bool enabled)
     int r = region_at(dt, disp, 0);
     check(status_is(dt, disp, "okay") &&
               status_is(dt, fdt_path_offset(dt, "/soc/iommu@30a300000"), "okay") && r >= 0 &&
-              !strcmp(fdt_get_name(dt, r, NULL), fb),
+              !strcmp(fdt_get_name(dt, r, NULL), fb) && region_count(dt, disp) == 1 &&
+              fdt_stringlist_count(dt, disp, "memory-region-names") == 1 &&
+              fdt_stringlist_search(dt, disp, "memory-region-names", "framebuffer") == 0,
           "no panel: the display subsystem and its DART are enabled on the boot framebuffer");
 }
 
@@ -688,6 +690,8 @@ static const struct t8132_scenario t8132_scenarios[] = {
     {"j713-dt-full", "J713: no room in the device tree"},
     {"j773g-headless", "J773g 27.2, no panel: dcpext0 and the display subsystem, same code"},
     {"j773g-both", "J773g with both placeholders: both processors"},
+    {"j773g-disp-existing-fb", "J773g: disp0 existing framebuffer memory-region: replaced"},
+    {"j773g-disp-misaligned-mr", "J773g: disp0 stale unnamed memory-region: replaced cleanly"},
     {"j773g-enabled", "J773g: an enabled processor is refused with no panel"},
     {"j773g-disp-dart-unlocked", "J773g: disp0's DART is not locked: nothing handed over"},
     {"j773g-disp-unpowered", "J773g: the internal DCP is not powered: nothing handed over"},
@@ -1159,6 +1163,18 @@ int main(int argc, char **argv)
             if (fdevs[i].id == cpu)
                 fdevs[i].parent[1] = cpu;
     }
+    if (is(s, "j773g-disp-existing-fb") || is(s, "j773g-disp-misaligned-mr")) {
+        int old_fb =
+            OK(fdt_add_subnode(dt, fdt_path_offset(dt, "/reserved-memory"), "framebuffer-old@0"));
+        reg2(dt, old_fb, 0, 0x4000);
+        OK(fdt_setprop_empty(dt, old_fb, "no-map"));
+        OK(fdt_setprop_string(dt, old_fb, "status", "disabled"));
+        OK(fdt_setprop_u32(dt, old_fb, "phandle", PH_EXTRA_DART + 1));
+        int disp = alias_node(dt, "disp0");
+        OK(fdt_setprop_u32(dt, disp, "memory-region", PH_EXTRA_DART + 1));
+        if (is(s, "j773g-disp-existing-fb"))
+            OK(fdt_setprop_string(dt, disp, "memory-region-names", "framebuffer"));
+    }
     if (is(s, "j773g-tables-display-fails")) {
         region_add(RAM_TABLES, 0x10000);
         poke32(M4_DART_DISP + 0x1400 + 4 * 16, dart_tables(RAM_TABLES));
@@ -1374,7 +1390,8 @@ int main(int argc, char **argv)
         check_oslogs(dt, true, true, true);
         check_display(in, dt, true);
         check(node_same(in, dt, "/soc/dcp@30ae00000"), "the internal DCP node is untouched");
-    } else if (is(s, "j773g-both") || later) {
+    } else if (is(s, "j773g-both") || is(s, "j773g-disp-existing-fb") ||
+               is(s, "j773g-disp-misaligned-mr") || later) {
         check_ext(in, dt, 0, j773g);
         check_ext(in, dt, 1, j773g);
         check_display(in, dt, j773g);
