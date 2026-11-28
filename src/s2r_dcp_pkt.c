@@ -73,7 +73,7 @@ struct s2r_dcp_walk {
     u64 first, last, n; /* every mapping the walk saw, for the miss report */
 };
 
-static int s2r_dcp_visit(u64 iova, u64 pa, void *opaque)
+AURA_XTEXT static int s2r_dcp_visit(u64 iova, u64 pa, void *opaque)
 {
     struct s2r_dcp_walk *w = opaque;
     if (!w->n++)
@@ -93,12 +93,13 @@ static int s2r_dcp_visit(u64 iova, u64 pa, void *opaque)
  * K114s guest 11-29: sid 23's top table holds one entry, at index 16 = 0x1000xxxxxxx >> 36.
  * Fills d->pa page by page; returns the number of pages found.
  */
-static int s2r_dcp_lookup3(struct s2r_dcp *d, u8 sid)
+AURA_XTEXT static int s2r_dcp_lookup3(struct s2r_dcp *d, u8 sid, u64 ram, u64 ram_end)
 {
     if (d->dart_size < 0x1400 + 4 * ((u64)sid + 1))
         return 0;
-    u32 ttbr = read32(d->dart + 0x1400 + 4 * sid);
-    if (!(ttbr & 1))
+    /* as dart_walk_locked_t8110(): a translating stream only, not bypassed or remapped */
+    u32 tcr = read32(d->dart + 0x1000 + 4 * sid), ttbr = read32(d->dart + 0x1400 + 4 * sid);
+    if (!(tcr & BIT(0)) || (tcr & (BIT(1) | BIT(7))) || !(ttbr & 1))
         return 0;
     u64 l0 = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
     int found = 0;
@@ -106,13 +107,15 @@ static int s2r_dcp_lookup3(struct s2r_dcp *d, u8 sid)
         u64 dva = d->lo + i * 0x4000UL, t = l0, pte = 0;
         static const u8 shift[3] = {36, 25, 14};
         for (int lv = 0; lv < 3; lv++) {
-            if (!sptm_virt_peek64(t + 8 * ((dva >> shift[lv]) & 0x7ff), &pte) || !(pte & 1)) {
+            /* every table, and the page, must be DRAM: never MMIO or an arbitrary PA */
+            if (t < ram || t > ram_end - 0x4000 ||
+                !sptm_virt_peek64(t + 8 * ((dva >> shift[lv]) & 0x7ff), &pte) || !(pte & 1)) {
                 pte = 0;
                 break;
             }
             t = ((pte >> 10) & GENMASK(29, 0)) << 14;
         }
-        if (pte) {
+        if (pte && t >= ram && t <= ram_end - 0x4000) {
             d->pa[i] = t;
             found++;
         }
@@ -120,7 +123,7 @@ static int s2r_dcp_lookup3(struct s2r_dcp *d, u8 sid)
     return found;
 }
 
-static int s2r_dcp_resolve(struct s2r_dcp *d)
+AURA_XTEXT static int s2r_dcp_resolve(struct s2r_dcp *d)
 {
     u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32));
     memset(d->pa, 0, sizeof(d->pa));
@@ -142,20 +145,6 @@ static int s2r_dcp_resolve(struct s2r_dcp *d)
             printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx not within vm-base 0x%lx + 2^%u; "
                    "comparing the low %u bits\n",
                    d->dva, d->vm_base, S2R_DCP_T8110_IOVA_BITS, S2R_DCP_T8110_IOVA_BITS);
-    }
-    if (d->lo >= BIT(S2R_DCP_T8110_IOVA_BITS)) {
-        for (int n = -1; n < d->nsid; n++) {
-            if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
-                continue;
-            u8 sid = n < 0 ? d->sid : n;
-            int got = s2r_dcp_lookup3(d, sid);
-            if (got) {
-                printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, 3-level, %d of %lu pages\n",
-                       d->dva, sid, got, S2R_DCP_PAGES);
-                return 1;
-            }
-            memset(d->pa, 0, sizeof(d->pa));
-        }
     }
     u32 walked = 0;
     for (int n = -1; n < d->nsid; n++) {
@@ -186,11 +175,26 @@ static int s2r_dcp_resolve(struct s2r_dcp *d)
             return 1;
         }
     }
+    /* two levels found nothing: a DVA past the 36-bit walk may sit behind a third (T6050) */
+    if (d->lo >= BIT(S2R_DCP_T8110_IOVA_BITS)) {
+        for (int n = -1; n < d->nsid; n++) {
+            if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
+                continue;
+            u8 sid = n < 0 ? d->sid : n;
+            int got = s2r_dcp_lookup3(d, sid, ram, ram + mem_size_actual);
+            if (got) {
+                printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, 3-level, %d of %lu pages\n",
+                       d->dva, sid, got, S2R_DCP_PAGES);
+                return 1;
+            }
+            memset(d->pa, 0, sizeof(d->pa));
+        }
+    }
     printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx not found (walkable sids 0x%x)\n", d->dva, walked);
     return -1;
 }
 
-static u64 s2r_dcp_pa(struct s2r_dcp *d, u64 off)
+AURA_XTEXT static u64 s2r_dcp_pa(struct s2r_dcp *d, u64 off)
 {
     u64 a = d->dva + off;
     u64 i = (a - d->lo) / 0x4000;
@@ -204,7 +208,7 @@ static void s2r_pkt_rec(int idx, int kind, int word, u64 pa, u64 v, bool a2i)
 }
 
 /* A packet whose tag the host named, on its turn (one in pkt_every): copied whole. */
-static bool s2r_dcp_full(u32 tag)
+AURA_XTEXT static bool s2r_dcp_full(u32 tag)
 {
     for (int i = 0; i < S2R_PKT_NFULL; i++)
         if (sptm_virt_s2r_dcp_pkt_full[i] && sptm_virt_s2r_dcp_pkt_full[i] == tag) {
@@ -218,7 +222,8 @@ static bool s2r_dcp_full(u32 tag)
  * kind 0: an AP call, 1: a DCP callback, 2: an AP call's output, 3: a callback's output.
  * Returns whether the packet was copied whole (a call's output then is too).
  */
-static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kind, bool a2i, bool full)
+AURA_XTEXT static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kind, bool a2i,
+                                    bool full)
 {
     u64 h0, h1, pa0 = s2r_dcp_pa(d, off), pa1 = s2r_dcp_pa(d, off + 8);
     if (!pa0 || !pa1 || !sptm_virt_peek64(pa0, &h0) || !sptm_virt_peek64(pa1, &h1))
@@ -242,7 +247,7 @@ static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kind, bool a2i
     return full;
 }
 
-static void s2r_dcp_msg(int idx, u64 m0, u64 m1, int dir)
+AURA_XTEXT static void s2r_dcp_msg(int idx, u64 m0, u64 m1, int dir)
 {
     struct s2r_dcp *d = &s2r_dcp[idx];
     u16 ctl = m0;
@@ -279,10 +284,10 @@ static void s2r_dcp_msg(int idx, u64 m0, u64 m1, int dir)
         d->open[dir][d->nopen[dir]++] = off | (full ? S2R_PKT_FULL : 0);
 }
 
-static void s2r_dcp_watch_one(int i, u64 off, const u64 *val, int width);
+AURA_XTEXT static void s2r_dcp_watch_one(int i, u64 off, const u64 *val, int width);
 
 /* Called for every access to a hooked mailbox page; assembles the message pairs of the DCPs. */
-void s2r_dcp_watch(u64 addr, const u64 *val, int width)
+AURA_XTEXT void s2r_dcp_watch(u64 addr, const u64 *val, int width)
 {
     if (!sptm_virt_s2r_dcp_pkt)
         return;
@@ -298,7 +303,7 @@ void s2r_dcp_watch(u64 addr, const u64 *val, int width)
     }
 }
 
-static void s2r_dcp_watch_one(int i, u64 off, const u64 *val, int width)
+AURA_XTEXT static void s2r_dcp_watch_one(int i, u64 off, const u64 *val, int width)
 {
     int dir = off >= 0x830 ? 1 : 0;
     u64 base = dir ? 0x830 : 0x800;
@@ -317,7 +322,7 @@ static void s2r_dcp_watch_one(int i, u64 off, const u64 *val, int width)
 }
 
 /* A DCP or DCPEXT and its mailbox page: its DART is /arm-io/dart-<name>. */
-void s2r_dcp_add(const char *name, u64 mbox)
+AURA_XTEXT void s2r_dcp_add(const char *name, u64 mbox)
 {
     char path[48];
     int p[8];
