@@ -55,6 +55,7 @@
 #include "malloc.h"
 #include "memory.h"
 #include "sptm_virt.h"
+#include "s2r_dcp_pkt.h"
 #include "sptm_virt_priv.h"
 #include "string.h"
 #include "utils.h"
@@ -424,6 +425,9 @@ AURA_XTEXT static bool dafk_hook(struct exc_info *ctx, u64 addr, u64 *val, bool 
         sptm_virt_mmio_rw(addr, val, write, width);
     }
 
+    /* The IOMFB packet copy (AURA_S2R_DCP_PKT) follows the same mailbox: this hook owns it. */
+    s2r_dcp_watch(addr, val, width);
+
     /* After the access: a send has happened (A2I), a message has been taken (I2A). */
     u64 off = addr & (DAFK_PG - 1);
     int dir = off >= I2A_RECV0 ? 1 : 0;
@@ -505,7 +509,8 @@ AURA_XTEXT static void dafk_add(const char *name)
         printf("SPTM-virt[dcp-afk]: %s: DART tables may sit in pt-region-%d [0x%lx, 0x%lx)\n", name,
                sid, lo, hi);
     }
-    dafk_n++; /* before the hook: its lookup must find it */
+    s2r_dcp_add(name, mbox); /* for AURA_S2R_DCP_PKT; inert unless that is on */
+    dafk_n++;                /* before the hook: its lookup must find it */
     if (hv_map_hook(mbox, dafk_hook, DAFK_PG) < 0) {
         dafk_n--;
         printf("SPTM-virt[dcp-afk]: %s: cannot hook the mailbox 0x%lx\n", name, mbox);
