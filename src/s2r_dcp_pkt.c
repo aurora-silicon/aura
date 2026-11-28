@@ -90,11 +90,15 @@ static int s2r_dcp_resolve(struct s2r_dcp *d)
     d->lo = d->dva & ~0x3fffUL;
     u64 iova = d->lo & GENMASK(S2R_DCP_T8110_IOVA_BITS - 1, 0);
     /*
-     * With a vm-base that the DVA sits above, the IOVA is the difference, bounded by the walk's
-     * width. A DVA outside it keeps the width-only compare (and says so): the J613 value this was
-     * written against has not been read from its ADT yet.
+     * Past the walk's width, with a vm-base that the DVA sits above, the IOVA is the difference,
+     * bounded by the walk's width. A DVA outside it keeps the width-only compare (and says so): the
+     * J613 value this was written against has not been read from its ADT yet.
      */
-    if (d->have_vm_base) {
+    /*
+     * A DVA within the walk's width is the IOVA itself: T8112's dart-dcp has vm-base 0x800000000
+     * and its IOMFB memory at 0x80003c000 is mapped at that full IOVA, not at 0x3c000.
+     */
+    if (d->have_vm_base && d->lo >= BIT(S2R_DCP_T8110_IOVA_BITS)) {
         if (d->lo >= d->vm_base && d->lo - d->vm_base < BIT(S2R_DCP_T8110_IOVA_BITS))
             iova = d->lo - d->vm_base;
         else
