@@ -207,6 +207,33 @@ struct atc_t8103_phy {
     int link_rate_idx;
 };
 
+static int t8103_probe_hpm_once(tps6598x_dev_t *tps, bool *swap, bool *two_lane, bool *done)
+{
+    u32 status = 0, ds = 0;
+
+    if (tps6598x_read_status(tps, &status, &ds) < 0) {
+        *done = true;
+        return -1;
+    }
+    if (!(status & TPS6598X_STATUS_PLUG_PRESENT)) {
+        *done = true;
+        return -1;
+    }
+    if (ds & (TPS6598X_DATA_USB4_CONNECTION | TPS6598X_DATA_TBT_CONNECTION | CD321X_DATA_DP_SINK)) {
+        *done = true;
+        return -1;
+    }
+    if (ds & TPS6598X_DATA_DP_CONNECTION) {
+        if (swap)
+            *swap = !!(status & TPS6598X_STATUS_PLUG_UPSIDE_DOWN);
+        if (two_lane)
+            *two_lane = !!(ds & TPS6598X_DATA_USB3_CONNECTION);
+        *done = true;
+        return 0;
+    }
+    return -1;
+}
+
 static int t8103_probe_hpm(u32 port, bool *swap, bool *two_lane)
 {
     char hpm_path[48];
@@ -226,25 +253,11 @@ static int t8103_probe_hpm(u32 port, bool *swap, bool *two_lane)
 
     (void)tps6598x_powerup(tps);
 
-    u32 status = 0, ds = 0;
     int ret = -1;
-    for (int attempt = 0; attempt < 20; attempt++) {
-        if (tps6598x_read_status(tps, &status, &ds) < 0)
-            break;
-        if (!(status & TPS6598X_STATUS_PLUG_PRESENT))
-            break;
-        if (ds &
-            (TPS6598X_DATA_USB4_CONNECTION | TPS6598X_DATA_TBT_CONNECTION | CD321X_DATA_DP_SINK))
-            break;
-        if (ds & TPS6598X_DATA_DP_CONNECTION) {
-            if (swap)
-                *swap = !!(status & TPS6598X_STATUS_PLUG_UPSIDE_DOWN);
-            if (two_lane)
-                *two_lane = !!(ds & TPS6598X_DATA_USB3_CONNECTION);
-            ret = 0;
-            break;
-        }
-        if (ds & TPS6598X_DATA_USB3_CONNECTION)
+    for (int attempt = 0; attempt < 80; attempt++) {
+        bool done = false;
+        ret = t8103_probe_hpm_once(tps, swap, two_lane, &done);
+        if (ret == 0 || done)
             break;
         mdelay(25);
     }
@@ -256,15 +269,52 @@ static int t8103_probe_hpm(u32 port, bool *swap, bool *two_lane)
 
 int atc_t8103_find_dp_port(void)
 {
+    i2c_dev_t *i2c = i2c_init("/arm-io/i2c0");
+    if (!i2c)
+        return -1;
+
+    tps6598x_dev_t *tps[2] = {NULL, NULL};
+    bool done[2] = {true, true};
     for (u32 port = 0; port < 2; port++) {
-        bool swap = false, two_lane = false;
-        if (!t8103_probe_hpm(port, &swap, &two_lane)) {
-            printf("ATC%u: USB-C DP Alt Mode detected (%u-lane, reversed=%d)\n", port,
-                   two_lane ? 2 : 4, swap);
-            return (int)port;
+        char hpm_path[48];
+        snprintf(hpm_path, sizeof(hpm_path), "/arm-io/i2c0/hpmBusManager/hpm%u", port);
+        if (adt_path_offset(adt, hpm_path) < 0)
+            continue;
+        tps[port] = tps6598x_init_i2c(hpm_path, i2c);
+        if (tps[port]) {
+            (void)tps6598x_powerup(tps[port]);
+            done[port] = false;
         }
     }
-    return -1;
+
+    int found = -1;
+    bool swap = false, two_lane = false;
+    for (int attempt = 0; attempt < 80 && found < 0; attempt++) {
+        bool any_pending = false;
+        for (u32 port = 0; port < 2; port++) {
+            if (done[port] || !tps[port])
+                continue;
+            if (!t8103_probe_hpm_once(tps[port], &swap, &two_lane, &done[port])) {
+                found = (int)port;
+                break;
+            }
+            if (!done[port])
+                any_pending = true;
+        }
+        if (found >= 0 || !any_pending)
+            break;
+        mdelay(25);
+    }
+
+    for (u32 port = 0; port < 2; port++)
+        if (tps[port])
+            tps6598x_shutdown(tps[port]);
+    i2c_shutdown(i2c);
+
+    if (found >= 0)
+        printf("ATC%d: USB-C DP Alt Mode detected (%u-lane, reversed=%d)\n", found,
+               two_lane ? 2 : 4, swap);
+    return found;
 }
 
 static bool dp_lane_active(const atc_t8103_phy_t *phy, int lane)
@@ -601,10 +651,14 @@ int atc_t8103_phy_activate(atc_t8103_phy_t *phy)
     if (phy->active)
         return 0;
 
-    if (pmgr_adt_power_enable(phy->path) < 0) {
-        printf("ATC%u: failed to power on %s\n", phy->port, phy->path);
+    char drd_path[32], xbar_path[32];
+    snprintf(drd_path, sizeof(drd_path), "/arm-io/usb-drd%u", phy->port);
+    snprintf(xbar_path, sizeof(xbar_path), "/arm-io/atc%u-dpxbar", phy->port);
+    if (pmgr_adt_power_enable(phy->path) < 0 || pmgr_adt_power_enable(drd_path) < 0) {
+        printf("ATC%u: failed to power on %s / %s\n", phy->port, phy->path, drd_path);
         return -1;
     }
+    (void)pmgr_adt_power_enable(xbar_path);
 
     /* Power on ATC PHY core */
     set32(phy->core + ATCPHY_MISC, ATCPHY_MISC_RESET_N);
