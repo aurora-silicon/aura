@@ -879,11 +879,10 @@ static void dt_record_retained_rsv(int first)
 static int dt_reserve_live_rtkit_buffer(const char *path, const char *alias,
                                         const struct rtkit_live_buffer *b);
 
-static int dt_publish_live_rtkit(u64 lo, u64 hi)
+static int dt_publish_one_live_rtkit(const struct rtkit_live_state *st, const char *alias, u64 lo,
+                                     u64 hi)
 {
-    const char *alias = NULL;
-    const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
-    if (!st) {
+    if (!st || !alias) {
         printf("FDT: live RTKit: the running DCP's session cannot be described\n");
         return -1;
     }
@@ -946,6 +945,26 @@ static int dt_publish_live_rtkit(u64 lo, u64 hi)
     printf("FDT: %s: live RTKit session v%u, %u system buffer(s), epmap %08x %08x\n", alias,
            st->version, st->n_buffers, st->epmap[0], st->epmap[1]);
     return 0;
+}
+
+static int dt_publish_live_rtkit(u64 lo, u64 hi)
+{
+    bool has_inh = display_inherited_live_heap(NULL);
+    bool has_loc = display_handed_on_live();
+
+    if (has_inh && has_loc) {
+        const char *alias = NULL;
+        const struct rtkit_live_state *st = display_inherited_live_rtkit_state(&alias);
+        if (dt_publish_one_live_rtkit(st, alias, lo, hi))
+            return -1;
+        alias = NULL;
+        st = display_local_live_rtkit_state(&alias);
+        return dt_publish_one_live_rtkit(st, alias, lo, hi);
+    }
+
+    const char *alias = NULL;
+    const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
+    return dt_publish_one_live_rtkit(st, alias, lo, hi);
 }
 /* Windows A to C. One inside the firmware RO range (T8140) is reserved with that range. */
 static int dt_reserve_ctxr_low_windows(void)
@@ -4152,14 +4171,36 @@ static dart_dev_t *dt_init_dart_by_node(int node, u32 num)
     int len;
     assert(num < 32);
     const void *prop = fdt_getprop(dt, node, "iommus", &len);
-    if (!prop || len < 0 || (u32)len < 8 * (num + 1)) {
+    if (!prop || len < 8) {
         printf("FDT: unexpected 'iommus' prop / len %d\n", len);
         return NULL;
     }
 
     const fdt32_t *iommus = prop;
-    u32 iommu_phandle = fdt32_ld(&iommus[num * 2]);
-    u32 iommu_stream = fdt32_ld(&iommus[num * 2 + 1]);
+    u32 cells = (u32)len / 4;
+    u32 off = 0;
+    for (u32 i = 0; i < num; i++) {
+        if (off >= cells) {
+            printf("FDT: 'iommus' index %u out of range (len %d)\n", num, len);
+            return NULL;
+        }
+        int dnode = fdt_node_offset_by_phandle(dt, fdt32_ld(&iommus[off]));
+        u32 icells = 1;
+        if (dnode >= 0) {
+            int clen;
+            const fdt32_t *cp = fdt_getprop(dt, dnode, "#iommu-cells", &clen);
+            if (cp && clen == 4)
+                icells = fdt32_ld(cp);
+        }
+        off += 1 + icells;
+    }
+    if (off + 2 > cells) {
+        printf("FDT: unexpected 'iommus' prop / len %d for index %u\n", len, num);
+        return NULL;
+    }
+
+    u32 iommu_phandle = fdt32_ld(&iommus[off]);
+    u32 iommu_stream = fdt32_ld(&iommus[off + 1]);
 
     printf("FDT: iommu phande:%u stream:%u\n", iommu_phandle, iommu_stream);
 
@@ -4480,6 +4521,7 @@ struct disp_mapping {
     bool map_dcp;
     bool map_disp;
     bool map_piodma;
+    u32 disp_iommu_idx;
 };
 
 struct mem_region {
@@ -4534,7 +4576,8 @@ static int dt_add_reserved_regions(const char *dcp_alias, const char *disp_alias
             ret = dt_display_node_unresolved(disp_alias);
             goto err; // cleanup
         }
-        dart_disp = dt_init_dart_by_node(disp_node, 0);
+        u32 disp_iommu_idx = num_maps ? maps[0].disp_iommu_idx : 0;
+        dart_disp = dt_init_dart_by_node(disp_node, disp_iommu_idx);
         if (!dart_disp)
             bail_cleanup("FDT: failed to init DART for '%s'\n", disp_alias);
         disp_phandle = fdt_get_phandle(dt, disp_node);
@@ -4715,8 +4758,13 @@ static int dt_vram_reserved_region(const char *dcp_alias, const char *disp_alias
     if (ret < 0)
         bail("ADT: failed to read /vram/reg\n");
 
-    return dt_add_reserved_regions(dcp_alias, disp_alias, NULL, "framebuffer",
-                                   disp_reserved_regions_vram, &region, 1);
+    struct disp_mapping vram_map = disp_reserved_regions_vram[0];
+    if (dcp_alias && !strcmp(dcp_alias, "dcpext") &&
+        !fdt_node_check_compatible(dt, 0, "apple,t8103"))
+        vram_map.disp_iommu_idx = 1;
+
+    return dt_add_reserved_regions(dcp_alias, disp_alias, NULL, "framebuffer", &vram_map, &region,
+                                   1);
 }
 
 #define DART_T8110_PARAMS3          0x08
@@ -9892,6 +9940,27 @@ static int dt_set_display(void)
 
     /* lock dart-disp0 to prevent old software from resetting it */
     dart_lock_adt("/arm-io/dart-disp0", 0);
+    const char *inh_alias = NULL, *loc_alias = NULL;
+    const display_config_t *active_disp_cfg = display_get_config();
+    bool t8103_dcp_live = false, t8103_dcpext_live = false;
+    if (chip_id == T8103) {
+        if (display_inherited_live_rtkit_state(&inh_alias) && inh_alias) {
+            if (!strcmp(inh_alias, "dcp"))
+                t8103_dcp_live = true;
+            else if (!strcmp(inh_alias, "dcpext"))
+                t8103_dcpext_live = true;
+        }
+        if (display_local_live_rtkit_state(&loc_alias) && loc_alias) {
+            if (!strcmp(loc_alias, "dcp"))
+                t8103_dcp_live = true;
+            else if (!strcmp(loc_alias, "dcpext"))
+                t8103_dcpext_live = true;
+        }
+        if (active_disp_cfg && !strcmp(active_disp_cfg->dcp_alias, "dcpext"))
+            t8103_dcpext_live = true;
+        if (t8103_dcpext_live)
+            dart_lock_adt("/arm-io/dart-dispext0", 0);
+    }
     const char compat_piodma_alias[] = "disp0_piodma";
     const char piodma_alias[] = "disp0-piodma";
     const char *disp0_piodma_alias = piodma_alias;
@@ -10042,8 +10111,17 @@ static int dt_set_display(void)
         dt_reserve_dcpext_firmware(true);
 
     const display_config_t *disp_cfg = display_get_config();
-
-    ret = dt_vram_reserved_region(disp_cfg ? disp_cfg->dcp_alias : "dcp", "disp0");
+    if (chip_id == T8103 && t8103_dcp_live && t8103_dcpext_live) {
+        ret = dt_vram_reserved_region("dcp", "disp0");
+        if (ret)
+            return ret;
+        ret = dt_vram_reserved_region("dcpext", NULL);
+    } else {
+        const char *vram_dcp = (chip_id == T8103 && t8103_dcpext_live)
+                                   ? "dcpext"
+                                   : (disp_cfg ? disp_cfg->dcp_alias : "dcp");
+        ret = dt_vram_reserved_region(vram_dcp, "disp0");
+    }
     if (ret)
         return ret;
     if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {

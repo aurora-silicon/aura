@@ -501,6 +501,24 @@ static u32 read_fuse(const struct atc_fuse_info *fuse)
     return FIELD_PREP(fuse->reg_mask, fuse_data.dword);
 }
 
+void kboot_atc_apply_t8103_fuses(int port, u64 core_base)
+{
+    const struct atc_fuse_info *fuses = NULL;
+    size_t n_fuses = 0;
+
+    if (port == 0) {
+        fuses = atc_fuses_t8103_port0;
+        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port0);
+    } else if (port == 1) {
+        fuses = atc_fuses_t8103_port1;
+        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port1);
+    }
+    for (size_t i = 0; i < n_fuses; ++i) {
+        u64 addr = core_base + fuses[i].reg_offset;
+        write32(addr, (read32(addr) & ~fuses[i].reg_mask) | read_fuse(&fuses[i]));
+    }
+}
+
 static int dt_append_atc_fuses_helper(void *dt, int fdt_node, const struct atc_fuse_info *fuses,
                                       size_t n_fuses)
 {
