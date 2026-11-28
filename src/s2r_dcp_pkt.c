@@ -70,11 +70,15 @@ struct s2r_dcp_walk {
     struct s2r_dcp *d;
     u64 lo; /* the DVA within the walk's IOVA width: J613's DVA carries bit 40 above it */
     int found;
+    u64 first, last, n; /* every mapping the walk saw, for the miss report */
 };
 
 static int s2r_dcp_visit(u64 iova, u64 pa, void *opaque)
 {
     struct s2r_dcp_walk *w = opaque;
+    if (!w->n++)
+        w->first = iova;
+    w->last = iova;
     if (iova >= w->lo && iova < w->lo + S2R_DCP_PAGES * 0x4000UL) {
         w->d->pa[(iova - w->lo) / 0x4000] = pa;
         if (++w->found == S2R_DCP_PAGES)
@@ -116,8 +120,14 @@ static int s2r_dcp_resolve(struct s2r_dcp *d)
         struct s2r_dcp_walk w = {d, iova, 0};
         int ret = dart_walk_locked_t8110(d->dart, d->dart_size, sid, ram, mem_size_actual,
                                          s2r_dcp_visit, &w);
-        if (ret >= 0)
+        if (ret >= 0) {
             walked |= BIT(sid);
+            if (!w.found)
+                printf(
+                    "SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u maps %lu pages, IOVA 0x%lx..0x%lx "
+                    "(looked for 0x%lx)\n",
+                    d->dva, sid, w.n, w.first, w.last, iova);
+        }
         if (ret >= 0 && w.found) {
             printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, %d of %lu pages\n", d->dva, sid,
                    w.found, S2R_DCP_PAGES);
