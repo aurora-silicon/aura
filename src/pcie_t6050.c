@@ -40,13 +40,14 @@ static const struct t6050_port {
     u32 endpoint_id[2]; /* function 0's vendor/device; the second, if set, an alternative */
     const char *endpoint;
     bool required;
+    bool fdt_opt_in; /* train only when the DT has pci@<port>,0 without pwren-gpios */
 } ports[] = {
-    {2, {0x812710ec}, "RTL8127A", true},
-    {3, {0x21421b21}, "ASM3142 xHCI", false},
+    {2, {0x812710ec}, "RTL8127A", true, false},
+    {3, {0x21421b21}, "ASM3142 xHCI", false, false},
     /* The N1's control function: 1900 in its ROM personality, 1901 once its firmware runs */
-    {0, {0x1900106b, 0x1901106b}, "N1 Wi-Fi/Bluetooth", false},
+    {0, {0x1900106b, 0x1901106b}, "N1 Wi-Fi/Bluetooth", false, false},
     /* Existing links must reserve their buses before this newly trained port. */
-    {1, {0x975517a0}, "GL9755 SD reader", false},
+    {1, {0x975517a0}, "GL9755 SD reader", false, true},
 };
 
 /* apcie0 "reg": shared windows, then six per port */
@@ -119,6 +120,7 @@ struct port_regs {
     u32 speed; /* its root port's Target Link Speed, read back (F) */
     bool up;
     bool absent; /* no bridge for it in this board's ADT */
+    bool skip;   /* FDT opted out (missing node or kernel-owned via pwren-gpios) */
 };
 static struct port_regs pr[ARRAY_SIZE(ports)];
 
@@ -780,6 +782,12 @@ int pcie_t6050_init(void)
         char bridge[40];
 
         pr[i].p = &ports[i];
+        if (pr[i].skip) {
+            printf("pcie-t6050: port %d (%s): left for DT/kernel\n", ports[i].port,
+                   ports[i].endpoint);
+            pr[i].ctl = 0;
+            continue;
+        }
         snprintf(bridge, sizeof(bridge), "%s/pci-bridge%d", apcie_path, ports[i].port);
         pr[i].absent = adt_path_offset(adt, bridge) < 0;
         if (pr[i].absent) {
@@ -895,6 +903,22 @@ static int t6050_port_node(void *dt, int port)
     return host < 0 ? host : fdt_subnode_offset(dt, host, name);
 }
 
+/*
+ * Decide which optional bootloader-powered ports (port 1, the GL9755 SD reader) this boot should
+ * bring up. An fdt_opt_in port is trained only when the handed-over DT has its root port node
+ * (otherwise the trained endpoint would have no DART or iommu-map entry) and does not give it
+ * pwren-gpios (which marks a kernel-trained port, as on J714s and the other T6050 laptops).
+ */
+void pcie_t6050_prepare_fdt(void *dt)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (!ports[i].fdt_opt_in)
+            continue;
+        int rp = t6050_port_node(dt, ports[i].port);
+        pr[i].skip = rp < 0 || fdt_getprop(dt, rp, "pwren-gpios", NULL) != NULL;
+    }
+}
+
 /* Set the status of port `i`'s root port node and of the DART with phandle `dart` */
 static int t6050_port_status(void *dt, size_t i, u32 dart, const char *status)
 {
@@ -997,6 +1021,8 @@ int pcie_t6050_handoff_fdt(void *dt)
     int n = len / 16;
 
     for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (pr[i].skip)
+            continue;
         int rp = t6050_port_node(dt, ports[i].port);
         if (rp == -FDT_ERR_NOTFOUND) {
             printf("pcie-t6050: port %d %s and not in the tree\n", ports[i].port,

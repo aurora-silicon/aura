@@ -183,3 +183,68 @@ int main(void)
     subprocess.run([*host_cc(), "-std=c11", "-Wall", "-Wextra", "-Werror",
                     "-x", "c", "-", "-o", str(binary)], input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_t6050_fdt_opt_in(tmp_path):
+    pcie = (ROOT / "src/pcie_t6050.c").read_text()
+    start = pcie.index("void pcie_t6050_prepare_fdt(")
+    end = pcie.index("\n/* Set the status of port", start)
+    prepare_fn = pcie[start:end]
+    init_fn = pcie[pcie.index("int pcie_t6050_init("):pcie.index("/* The ADT's local tunable")]
+    handoff_fn = pcie[pcie.index("int pcie_t6050_handoff_fdt("):]
+    assert "if (pr[i].skip) {" in init_fn
+    assert "if (pr[i].skip)\n            continue;" in handoff_fn
+
+    harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+struct t6050_port { int port; bool fdt_opt_in; };
+struct port_regs { bool skip; };
+static const struct t6050_port ports[] = {
+    {2, false}, {3, false}, {0, false}, {1, true},
+};
+static struct port_regs pr[ARRAY_SIZE(ports)];
+static bool has_port1_node, port1_has_pwren;
+static int t6050_port_node(void *dt, int port)
+{
+    (void)dt;
+    return (port == 1 && has_port1_node) ? 11 : -1;
+}
+static const void *fdt_getprop(const void *dt, int node, const char *name, int *lenp)
+{
+    (void)dt;
+    if (lenp) *lenp = 0;
+    assert(node == 11 && !strcmp(name, "pwren-gpios"));
+    return port1_has_pwren ? (const void *)1 : NULL;
+}
+''' + prepare_fn + r'''
+int main(void)
+{
+    /* No pci@1,0 node in DT: leave port 1 skipped/unpowered. */
+    has_port1_node = false;
+    port1_has_pwren = false;
+    pcie_t6050_prepare_fdt(NULL);
+    assert(!pr[0].skip && !pr[1].skip && !pr[2].skip && pr[3].skip);
+
+    /* Kernel-owned pci@1,0 with pwren-gpios (e.g. J714s): leave port 1 skipped. */
+    has_port1_node = true;
+    port1_has_pwren = true;
+    pcie_t6050_prepare_fdt(NULL);
+    assert(!pr[0].skip && !pr[1].skip && !pr[2].skip && pr[3].skip);
+
+    /* Bootloader-owned pci@1,0 without pwren-gpios (J775c/J775d): train port 1. */
+    has_port1_node = true;
+    port1_has_pwren = false;
+    pcie_t6050_prepare_fdt(NULL);
+    assert(!pr[0].skip && !pr[1].skip && !pr[2].skip && !pr[3].skip);
+    return 0;
+}
+'''
+    binary = tmp_path / "fdt-opt-in"
+    subprocess.run([*host_cc(), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-x", "c", "-", "-o", str(binary)], input=harness, text=True, check=True)
+    subprocess.run([str(binary)], check=True)

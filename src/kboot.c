@@ -14571,6 +14571,8 @@ int kboot_boot(void *kernel)
         printf("kboot: normal USB init skipped on T8140\n");
     else
         usb_init();
+    if (chip_id == T6050)
+        pcie_t6050_prepare_fdt(dt);
     int described = chip_id == T8132 ? pcie_prepare_fdt(dt) : 0;
     bool radio = chip_id == T8132 && pcie_radio_board_fdt(dt);
     if (described < 0) {
