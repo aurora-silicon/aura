@@ -3376,7 +3376,7 @@ DCPEXT_XTEXT static int t6041_ext_fill(void *dt, const struct t6041_ext *ext)
     if (dcp6.fw && dcp6.fw->uuid &&
         (!ext_uuid || uuid_len != strlen(dcp6.fw->uuid) + 1 ||
          memcmp(ext_uuid, dcp6.fw->uuid, uuid_len)))
-        return -1;
+        bail("%s: ADT image uuid is not %s\n", ext->name, dcp6.fw->uuid);
     struct dcp6_seg segs[DCPEXT6_SEGS];
     if (dcpext_nub_segs(ext->name, nub, DCP6_DART_VM_BASE, DCP6_DART_VM_SIZE, segs))
         return -1;
@@ -3391,7 +3391,9 @@ DCPEXT_XTEXT static int t6041_ext_fill(void *dt, const struct t6041_ext *ext)
     }
     if (!shared_text || segs[SEG_TEXT].phys != shared_text->phys ||
         segs[SEG_TEXT].size != shared_text->size)
-        return -1;
+        bail("%s: __TEXT 0x%lx+0x%lx is not the shared 0x%lx+0x%lx\n", ext->name,
+             segs[SEG_TEXT].phys, segs[SEG_TEXT].size, shared_text ? shared_text->phys : 0,
+             shared_text ? shared_text->size : 0);
 
     /*
      * TEXT is the panel's own region: give it this processor's mapping and
