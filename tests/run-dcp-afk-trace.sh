@@ -27,7 +27,7 @@ command -v "$cc" >/dev/null || { echo "SKIP: no $cc"; exit 77; }
 mkdir -p "$tmp/src" "$tmp/build"
 cp src/sptm_virt_dcp_afk.c "$tmp/src/"
 : >"$tmp/build/build_cfg.h"
-for h in adt exception hv malloc memory sptm_virt sptm_virt_priv string utils xnuboot; do
+for h in adt exception hv malloc memory s2r_dcp_pkt sptm_virt sptm_virt_priv string utils xnuboot; do
     printf '#include "%s/tests/dcp_afk_host/shim.h"\n' "$root" >"$tmp/src/$h.h"
 done
 $cc -static -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -DAURACTL \

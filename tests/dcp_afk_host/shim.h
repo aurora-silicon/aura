@@ -86,6 +86,36 @@ int adt_path_offset_trace(const void *adt, const char *path, int *offsets);
 int adt_get_reg(const void *adt, int *path, const char *prop, int idx, u64 *pa, u64 *size);
 bool adt_is_compatible(const void *adt, int nodeoffset, const char *compat);
 const void *adt_getprop(const void *adt, int nodeoffset, const char *name, u32 *lenp);
+static inline int adt_getprop_copy(const void *adt, int nodeoffset, const char *name, void *out,
+                                   size_t len)
+{
+    u32 plen = 0;
+    const void *p = adt_getprop(adt, nodeoffset, name, &plen);
+    if (!p || plen != len)
+        return -1;
+    memcpy(out, p, len);
+    return len;
+}
+#define ADT_GETPROP(adt, nodeoffset, name, val)                                                    \
+    adt_getprop_copy(adt, nodeoffset, name, (val), sizeof(*(val)))
+/* the guest PA reads through a fault-safe window in aura; plain reads in the host model */
+static inline bool sptm_virt_peek64(u64 phys, u64 *out)
+{
+    *out = *(const volatile u64 *)phys;
+    return true;
+}
+/* s2r_dcp_pkt.c: the IOMFB packet copy the hook also feeds (not modelled here) */
+static inline void s2r_dcp_add(const char *name, u64 mbox)
+{
+    (void)name;
+    (void)mbox;
+}
+static inline void s2r_dcp_watch(u64 addr, const u64 *val, int width)
+{
+    (void)addr;
+    (void)val;
+    (void)width;
+}
 const char *adt_get_name(const void *adt, int nodeoffset);
 int adt_get_child_count(const void *adt, int nodeoffset);
 int adt_first_child_offset(const void *adt, int nodeoffset);

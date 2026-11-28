@@ -54,8 +54,8 @@
 #include "hv.h"
 #include "malloc.h"
 #include "memory.h"
-#include "sptm_virt.h"
 #include "s2r_dcp_pkt.h"
+#include "sptm_virt.h"
 #include "sptm_virt_priv.h"
 #include "string.h"
 #include "utils.h"
@@ -122,6 +122,7 @@ struct dafk_dcp {
     u64 m0[2]; /* word 0 of a pair not yet complete: 0 A2I, 1 I2A */
     bool have_m0[2];
     int sid;               /* the stream that last translated, or -1 */
+    int nsid;              /* the DART's ADT sid-count (T6050 dart-dcp: 32) */
     u64 ptr[DAFK_NPTR][2]; /* the DART's ADT pt-region-<sid> windows [start, end) */
     int nptr;
     u64 bad_table; /* the last table PA refused, said once */
@@ -170,36 +171,40 @@ AURA_XTEXT static bool dafk_table_ok(struct dafk_dcp *d, u64 pa)
     return false;
 }
 
-AURA_XTEXT static u64 dafk_walk(struct dafk_dcp *d, u32 sid, u64 iova)
+/*
+ * One DVA through a stream's tables. Two levels (32 MiB, 16 KiB) for a 36-bit IOVA; a DVA past that
+ * goes through a top level of 64 GiB entries first (T6050 dart-dcp, vm-size 3 TB: the K114s DCP's
+ * buffers sit at 0x1000xxxxxxx, top index 16).
+ */
+AURA_XTEXT static u64 dafk_walk(struct dafk_dcp *d, u32 sid, u64 dva)
 {
     u32 tcr = read32(d->dart + T8110_TCR + 4 * sid);
     u32 ttbr = read32(d->dart + T8110_TTBR + 4 * sid);
     /* a bypass stream would hand back the IOVA itself: not the DCP's view */
     if (!(tcr & T8110_TCR_XLATE) || (tcr & (T8110_TCR_BYPASS | T8110_TCR_REMAP)) || !(ttbr & 1))
         return 0;
-    u64 l1 = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
-    if (!dafk_table_ok(d, l1))
-        return 0;
-    u64 pte = ((const volatile u64 *)l1)[(iova >> 25) & 0x7ff];
-    if (!(pte & 1))
-        return 0;
-    u64 l2 = ((pte >> 10) & GENMASK(29, 0)) << 14;
-    if (!dafk_table_ok(d, l2))
-        return 0;
-    pte = ((const volatile u64 *)l2)[(iova >> 14) & 0x7ff];
-    if (!(pte & 1))
-        return 0;
-    return (((pte >> 10) & GENMASK(29, 0)) << 14) | (iova & (DAFK_PG - 1));
+    u64 t = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
+    static const u8 shift[3] = {36, 25, 14};
+    for (int lv = dva >> 36 ? 0 : 1; lv < 3; lv++) {
+        if (!dafk_table_ok(d, t))
+            return 0;
+        u64 pte = ((const volatile u64 *)t)[(dva >> shift[lv]) & 0x7ff];
+        if (!(pte & 1))
+            return 0;
+        t = ((pte >> 10) & GENMASK(29, 0)) << 14;
+    }
+    return t | (dva & (DAFK_PG - 1));
 }
 
 /* One DVA through the DCP's live DART tables, the stream that worked last first. */
 AURA_XTEXT static u64 dafk_translate(struct dafk_dcp *d, u64 dva)
 {
-    u64 iova = dva & DART_IOVA_MASK, pa;
-    if (d->sid >= 0 && (pa = dafk_walk(d, d->sid, iova)))
+    u64 pa;
+    dva &= GENMASK(46, 0);
+    if (d->sid >= 0 && (pa = dafk_walk(d, d->sid, dva)))
         return pa;
-    for (u32 sid = 0; sid < 16; sid++)
-        if ((int)sid != d->sid && (pa = dafk_walk(d, sid, iova))) {
+    for (int sid = 0; sid < d->nsid; sid++)
+        if (sid != d->sid && (pa = dafk_walk(d, sid, dva))) {
             d->sid = sid;
             return pa;
         }
@@ -487,7 +492,15 @@ AURA_XTEXT static void dafk_add(const char *name)
     d->mbox = mbox;
     d->dart = dpa;
     d->sid = -1;
-    for (int sid = 0; sid < 16 && d->nptr < DAFK_NPTR; sid++) {
+    d->nsid = 16;
+    u32 v32;
+    if (ADT_GETPROP(adt, dnode, "sid-count", &v32) >= 0 && v32 && v32 <= 32)
+        d->nsid = v32;
+    if (ADT_GETPROP(adt, dnode, "sid", &v32) >= 0 && (int)v32 < d->nsid)
+        d->sid = v32; /* the DCP's own stream, walked first */
+    if (dsz < T8110_TTBR + 4 * (u64)d->nsid)
+        d->nsid = (dsz - T8110_TTBR) / 4;
+    for (int sid = 0; sid < d->nsid && d->nptr < DAFK_NPTR; sid++) {
         u32 len = 0;
         snprintf(path, sizeof(path), "pt-region-%d", sid);
         const u8 *pr = adt_getprop(adt, dnode, path, &len);
