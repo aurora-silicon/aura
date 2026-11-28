@@ -9337,26 +9337,51 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
 static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
 
 /*
- * Mark the internal DCP ready for the kernel to adopt its inherited display DARTs, as
- * dt_reserve_j713_dcpext() marks each external one, so the kernel can key the adoption on this
- * handoff instead of on a firmware version. Called once its firmware memory is reserved.
- * Firmware 27 also needs its clocks and the inherited display maps (adopted without them it
- * faults on its DART), so it is marked only when both went out. A stale mark from an earlier
- * pass is withdrawn first. A marker that cannot be written leaves the gate closed and costs
- * nothing else: the handoff itself already succeeded.
+ * The internal DCP's handoff marker, the counterpart of each external DCP's: the kernel can key
+ * the adoption of its inherited display DARTs on it instead of on a firmware version. It is
+ * withdrawn before anything else in the handoff, so no early exit leaves a marker that this pass
+ * did not earn. Failures only leave the kernel gate closed: they never fail the handoff.
  */
-static void dt_mark_m4_dcp_ready(bool maps)
+static void dt_clear_m4_dcp_ready(void)
 {
     int dcp_node = fdt_path_offset(dt, "dcp");
-    int ret = dcp_node < 0 ? -FDT_ERR_BADOFFSET : fdt_delprop(dt, dcp_node, T8132_DCP_READY);
-    bool fw27 = os_firmware.version >= V27_0;
+    int ret = dcp_node < 0 ? 0 : fdt_delprop(dt, dcp_node, T8132_DCP_READY);
 
     if (ret && ret != -FDT_ERR_NOTFOUND)
-        printf("FDT: cannot clear the M4 DCP firmware marker; kernel display DART gate remains "
-               "closed\n");
-    else if (fw27 && !(maps && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL)))
+        printf("FDT: cannot clear the M4 DCP firmware marker; kernel display DART gate may be "
+               "stale\n");
+}
+
+/*
+ * Publish the firmware-27 clocks with the inherited display maps, and say whether THIS pass
+ * published them: a property the tree already carried, or a failed publication, does not count.
+ */
+static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
+{
+    if (!maps)
+        return false;
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    bool had = dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+    if (dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0")) {
+        printf("FDT: M4 DCP firmware clocks not published\n");
+        return false;
+    }
+    dcp_node = fdt_path_offset(dt, "dcp");
+    return !had && dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+}
+
+/*
+ * Mark the internal DCP ready, once its firmware memory is reserved. Firmware 27 also needs the
+ * inherited display maps and the clocks this pass published (adopted without them it faults on
+ * its DART).
+ */
+static void dt_mark_m4_dcp_ready(bool fw27_clocks)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+
+    if (os_firmware.version >= V27_0 && !fw27_clocks)
         printf("FDT: M4 DCP firmware not marked ready; kernel display DART gate remains closed\n");
-    else if (fdt_setprop_u32(dt, dcp_node, T8132_DCP_READY, 1))
+    else if (dcp_node < 0 || fdt_setprop_u32(dt, dcp_node, T8132_DCP_READY, 1))
         printf("FDT: cannot publish the M4 DCP firmware marker; kernel display DART gate remains "
                "closed\n");
     else
@@ -9375,6 +9400,7 @@ static int dt_set_m4_dcp_handoff(void)
         return 0; /* Older DT with simple-framebuffer only. */
     if (chip_id != T8132 || fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
         bail("FDT: unsupported native DCP handoff target\n");
+    dt_clear_m4_dcp_ready();
     /* A Mac mini's disp0 is external: its DCP drives a port, not a panel. */
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
     if (disp0 < 0 || adt_getprop(adt, disp0, "external", NULL))
@@ -9444,10 +9470,7 @@ static int dt_set_m4_dcp_handoff(void)
      * The kernel admits a firmware-27 DCP on apple,clock-ids, so they go out only together
      * with the inherited display maps: a DCP adopted without them faults on its DART.
      */
-    if (maps && dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0"))
-        printf("FDT: M4 DCP firmware clocks not published\n");
-
-    dt_mark_m4_dcp_ready(maps);
+    dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));
 
     printf("FDT: M4 DCP firmware mappings published; display device status unchanged\n");
     return 0;
