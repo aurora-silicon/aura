@@ -87,6 +87,39 @@ static int s2r_dcp_visit(u64 iova, u64 pa, void *opaque)
     return 0;
 }
 
+/*
+ * A DVA past the 36-bit two-level walk on a three-level DART: T6050's dart-dcp (vm-size 3 TB)
+ * has a top table of 64 GiB entries (DVA bits 46:36), then the usual 32 MiB and 16 KiB levels.
+ * K114s guest 11-29: sid 23's top table holds one entry, at index 16 = 0x1000xxxxxxx >> 36.
+ * Fills d->pa page by page; returns the number of pages found.
+ */
+static int s2r_dcp_lookup3(struct s2r_dcp *d, u8 sid)
+{
+    if (d->dart_size < 0x1400 + 4 * ((u64)sid + 1))
+        return 0;
+    u32 ttbr = read32(d->dart + 0x1400 + 4 * sid);
+    if (!(ttbr & 1))
+        return 0;
+    u64 l0 = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
+    int found = 0;
+    for (unsigned i = 0; i < S2R_DCP_PAGES; i++) {
+        u64 dva = d->lo + i * 0x4000UL, t = l0, pte = 0;
+        static const u8 shift[3] = {36, 25, 14};
+        for (int lv = 0; lv < 3; lv++) {
+            if (!sptm_virt_peek64(t + 8 * ((dva >> shift[lv]) & 0x7ff), &pte) || !(pte & 1)) {
+                pte = 0;
+                break;
+            }
+            t = ((pte >> 10) & GENMASK(29, 0)) << 14;
+        }
+        if (pte) {
+            d->pa[i] = t;
+            found++;
+        }
+    }
+    return found;
+}
+
 static int s2r_dcp_resolve(struct s2r_dcp *d)
 {
     u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32));
@@ -109,6 +142,20 @@ static int s2r_dcp_resolve(struct s2r_dcp *d)
             printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx not within vm-base 0x%lx + 2^%u; "
                    "comparing the low %u bits\n",
                    d->dva, d->vm_base, S2R_DCP_T8110_IOVA_BITS, S2R_DCP_T8110_IOVA_BITS);
+    }
+    if (d->lo >= BIT(S2R_DCP_T8110_IOVA_BITS)) {
+        for (int n = -1; n < d->nsid; n++) {
+            if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
+                continue;
+            u8 sid = n < 0 ? d->sid : n;
+            int got = s2r_dcp_lookup3(d, sid);
+            if (got) {
+                printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, 3-level, %d of %lu pages\n",
+                       d->dva, sid, got, S2R_DCP_PAGES);
+                return 1;
+            }
+            memset(d->pa, 0, sizeof(d->pa));
+        }
     }
     u32 walked = 0;
     for (int n = -1; n < d->nsid; n++) {
