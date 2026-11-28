@@ -26,6 +26,7 @@ def test_m4_dcp_handoff_follows_the_firmware_and_the_panel(tmp_path):
     # The clock publisher is declared ahead of the handoff; take its definition.
     start = kboot.index("static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)\n{")
     clocks = kboot[start:kboot.index("\n}", start) + 2] + "\n"
+    ready_define = re.search(r'#define T8132_DCP_READY\s+"[^"]+"\n', kboot).group(0)
     start = kboot.index("struct j713_display_maps {")
     maps = kboot[start:kboot.index("\n};", start) + 3] + "\n"
     production = (
@@ -34,7 +35,10 @@ def test_m4_dcp_handoff_follows_the_firmware_and_the_panel(tmp_path):
         function(kboot, "dt_device_add_mem_region") + function(kboot, "dt_set_dcp_firmware") +
         function(kboot, "dt_reserve_asc_segments_at") + function(kboot, "dt_reserve_asc_segments") + function(kboot, "dt_reserve_asc_firmware") +
         maps + function(kboot, "j713_display_page") + function(kboot, "dt_set_j713_display_maps") +
-        clocks + function(kboot, "dt_set_m4_dcp_handoff"))
+        clocks + ready_define + function(kboot, "dt_clear_m4_dcp_ready", "static void ") +
+        function(kboot, "dt_publish_m4_dcp_fw27_clocks", "static bool ") +
+        function(kboot, "dt_mark_m4_dcp_ready", "static void ") +
+        function(kboot, "dt_set_m4_dcp_handoff"))
     production = function(firmware, "firmware_set_fdt", "int ") + production
     assert not re.search(r"\bdt_set_j713_dcp_handoff\b", kboot)
 
@@ -304,6 +308,12 @@ static void published(bool piodma)
      * Firmware 27 is given /arm-io/disp0's clocks, only with the inherited display maps (the
      * kernel admits the DCP on apple,clock-ids); 26.x trees are not touched.
      */
+    /* The handoff marker: firmware 26.x once the memory is reserved; 27 only with maps + clocks. */
+    const fdt32_t *ready = fdt_getprop(dt, dcp, "apple,t8132-dcp-firmware-ready", &len);
+    if (os_firmware.version < V27_0 || piodma)
+        assert(ready && len == 4 && fdt32_ld(ready) == 1);
+    else
+        assert(!ready);
     const fdt32_t *ids = fdt_getprop(dt, dcp, "apple,clock-ids", &len);
     if (os_firmware.version < V27_0 || !piodma) {
         assert(!ids && !fdt_getprop(dt, dcp, "clocks", NULL) &&

@@ -9342,7 +9342,7 @@ static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
  * withdrawn before anything else in the handoff, so no early exit leaves a marker that this pass
  * did not earn. Failures only leave the kernel gate closed: they never fail the handoff.
  */
-static void dt_clear_m4_dcp_ready(void)
+AURA_XTEXT static void dt_clear_m4_dcp_ready(void)
 {
     int dcp_node = fdt_path_offset(dt, "dcp");
     int ret = dcp_node < 0 ? 0 : fdt_delprop(dt, dcp_node, T8132_DCP_READY);
@@ -9356,7 +9356,7 @@ static void dt_clear_m4_dcp_ready(void)
  * Publish the firmware-27 clocks with the inherited display maps, and say whether THIS pass
  * published them: a property the tree already carried, or a failed publication, does not count.
  */
-static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
+AURA_XTEXT static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
 {
     if (!maps)
         return false;
@@ -9375,7 +9375,7 @@ static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
  * inherited display maps and the clocks this pass published (adopted without them it faults on
  * its DART).
  */
-static void dt_mark_m4_dcp_ready(bool fw27_clocks)
+AURA_XTEXT static void dt_mark_m4_dcp_ready(bool fw27_clocks)
 {
     int dcp_node = fdt_path_offset(dt, "dcp");
 
