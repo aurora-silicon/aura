@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Run production dt_copy_atc_tunables() on four atc-phy,t8132 PHYs under several board trees.
 
-The calibration groups are those of /arm-io/atc-phy0..3 in a J773g ADT on the macOS 27.2
-(26B123) stub (tests/data/j773g-atc-usb3.json). What this can catch:
+The fixture contains deterministic synthetic register records for four PHYs. It is not a
+board or firmware capture. What this can catch:
 
 - the copy depending on the board, the chip id or the OS firmware again: no
   apple,tunable-usb3-* on a tree it should serve;
