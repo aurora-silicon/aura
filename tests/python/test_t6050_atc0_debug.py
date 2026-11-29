@@ -67,6 +67,8 @@ static int add_phy(void *dt, const char *name, u32 port, const char *status, boo
     assert(node >= 0);
     assert(!fdt_setprop_string(dt, node, "compatible", "apple,t6050-combo-phy"));
     assert(!fdt_setprop_u32(dt, node, "apple,port-index", port));
+    /* Every port here is one the tree hands to the OS */
+    assert(!fdt_setprop_empty(dt, node, "apple,guest-port-reserved"));
     if (status)
         assert(!fdt_setprop_string(dt, node, "status", status));
     /* A static property outside the 14 tables, as the RX_TOP CIO lists */
