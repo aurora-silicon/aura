@@ -708,8 +708,12 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
  * Warm: after a power cycle under kept firmware state. The firmware says HELLO by itself, the
  * endpoint map is answered as macOS does after a wake (bit 1 added to every part but the last,
  * the last masked by warm_last_mask) and no endpoint is started again.
+ *
+ * iop_timeout_usec bounds the wait for the IOP's power-on report (0: none). timeout_usec also
+ * bounds it when set, and then the AP power acknowledgement is waited for as well.
  */
-static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask)
+static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, u32 iop_timeout_usec, bool warm,
+                                u32 warm_last_mask)
 {
     struct asc_message msg;
 
@@ -860,7 +864,8 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
                   (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))))
         return false;
 
-    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP"))
+    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON,
+                              timeout_usec ? timeout_usec : iop_timeout_usec, "IOP"))
         return false;
 
     /* this enables syslog */
@@ -910,7 +915,7 @@ bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st)
 
 bool rtkit_boot(rtkit_dev_t *rtk)
 {
-    return rtkit_boot_internal(rtk, 0, false, 0);
+    return rtkit_boot_internal(rtk, 0, 0, false, 0);
 }
 
 /*
@@ -923,7 +928,7 @@ bool rtkit_boot(rtkit_dev_t *rtk)
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask)
 {
     rtk->inherited = true;
-    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask);
+    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, 0, true, last_mask);
 }
 
 /* Boot the IOP, or adopt the session of one a previous stage left running. Such
@@ -954,7 +959,19 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
     }
 
     rtk->timeout_usec = timeout_usec;
-    return rtkit_boot_internal(rtk, timeout_usec, false, 0);
+    return rtkit_boot_internal(rtk, timeout_usec, 0, false, 0);
+}
+
+/*
+ * rtkit_boot() for a coprocessor the boot can go on without: the start fails if the IOP has not
+ * reported power on within RTKIT_IOP_POWER_TIMEOUT, instead of waiting for it forever. Nothing
+ * else changes, so a firmware that answers in time sees exactly the rtkit_boot() exchange. A
+ * DCP's firmware can stop after its endpoint map without ever reporting IOP power (aura#584),
+ * and the boot must then go on without the display.
+ */
+bool rtkit_boot_bounded(rtkit_dev_t *rtk)
+{
+    return rtkit_boot_internal(rtk, 0, RTKIT_IOP_POWER_TIMEOUT, false, 0);
 }
 
 u32 rtkit_get_timeout(rtkit_dev_t *rtk)

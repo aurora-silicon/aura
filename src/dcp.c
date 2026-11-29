@@ -420,9 +420,13 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         goto out_iovad;
     }
 
-    /* Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. */
-    bool booted =
-        asc_is_v8(dcp->asc) ? rtkit_boot_timed(dcp->rtkit, 2000000) : rtkit_boot(dcp->rtkit);
+    /*
+     * Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. A DCP on the legacy
+     * mailbox keeps the untimed exchange, but its IOP power wait is bounded: the boot goes on
+     * without a display rather than stopping for good when the firmware never reports it.
+     */
+    bool booted = asc_is_v8(dcp->asc) ? rtkit_boot_timed(dcp->rtkit, 2000000)
+                                      : rtkit_boot_bounded(dcp->rtkit);
     if (!booted) {
         printf("dcp: failed to boot RTKit\n");
         if (rtkit_has_owned_buffers(dcp->rtkit))
