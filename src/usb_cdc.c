@@ -19,7 +19,8 @@ static bool carrier_owned;
 
 static bool usb2_target(void)
 {
-    return ((chip_id == T8142 || chip_id == T8152) && board_id == 0x24) || usb_cdc_deferred_usb2();
+    return ((chip_id == T8142 || chip_id == T8152) && board_id == 0x24) ||
+           usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
 }
 
 static bool cdc_usb2_hpm(char *path, void *unused)
@@ -173,6 +174,8 @@ int usb_cdc_cancel(void)
     if (carrier_owned || cdc.state != USB_CDC_SCHEDULED)
         return -1;
     cdc.state = USB_CDC_IDLE;
+    /* The full-speed request belongs to this session only. */
+    usb_dwc3_usb2_full_speed = false;
     if (watchdog_armed) {
         wdt_disable();
         watchdog_armed = false;
@@ -186,6 +189,7 @@ void usb_cdc_cleanup(void)
     /* USB is down: a transition still scheduled must not run from a later usb_cdc_poll(). */
     if (cdc.state == USB_CDC_SCHEDULED)
         cdc.state = USB_CDC_IDLE;
+    usb_dwc3_usb2_full_speed = false;
     if (watchdog_armed) {
         wdt_disable();
         watchdog_armed = false;

@@ -153,8 +153,15 @@ static bool usb_atc0_phy_is_t6040(void)
     return node >= 0 && adt_is_compatible(adt, node, "atc-phy,t6040");
 }
 
-/* The T6050 and T6040 ATC PHYs have a different PIPE clock field. Never run the older automatic
- * gadget initialization on them, including when the explicit setup is refused. */
+bool usb_cdc_t6040_usb2(void)
+{
+    return usb_atc0_phy_is_t6040();
+}
+
+/* The T6050 ATC PHY has a different PIPE clock field. Never run the older automatic gadget
+ * initialization on it, including when the explicit setup is refused. The T6040 keeps the generic
+ * gadget and proxy on boots without the inherited debug carrier; only the explicit USB2 CDC handoff
+ * (usb_cdc_link_start()) selects usb_t6040_init(), by usb_cdc_t6040_usb2(). */
 bool usb_cdc_deferred_usb2(void)
 {
     static int deferred = -1;
@@ -167,9 +174,8 @@ bool usb_cdc_deferred_usb2(void)
          * The J714c (M5 Max) enumerates through the generic gadget path on every port, as the
          * omacom m1n1 Stage 1 does there; the explicit port-0 setup never comes up on it.
          */
-        deferred = node >= 0 && ((adt_is_compatible(adt, node, "atc-phy,t6050") &&
-                                  !adt_is_compatible(adt, 0, "J714cAP")) ||
-                                 adt_is_compatible(adt, node, "atc-phy,t6040"));
+        deferred = node >= 0 && adt_is_compatible(adt, node, "atc-phy,t6050") &&
+                   !adt_is_compatible(adt, 0, "J714cAP");
     }
     return deferred;
 }
@@ -1039,17 +1045,20 @@ int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
          * its live controller or DART during the carrier transition. */
         return !force_swapped && board_id == 0x24 && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
     }
-    if (chip_id == T8152 || usb_cdc_deferred_usb2()) {
+    bool t6040 = usb_cdc_t6040_usb2();
+    if (chip_id == T8152 || usb_cdc_deferred_usb2() || t6040) {
+        /* On the T6040 a live generic gadget owns USB0 when there was no debug carrier to keep:
+         * refuse the explicit handoff and leave that gadget running. */
         if (force_swapped || iodev_get_opaque(IODEV_USB0))
             return -1;
         struct iodev *device = memalign(SPINLOCK_ALIGN, sizeof(*device));
         if (!device)
             return -1;
         dwc3_dev_t *dwc;
-        if (!usb_cdc_deferred_usb2())
-            dwc = usb_t8152_init(set_step);
-        else if (usb_atc0_phy_is_t6040())
+        if (t6040)
             dwc = usb_t6040_init(set_step);
+        else if (!usb_cdc_deferred_usb2())
+            dwc = usb_t8152_init(set_step);
         else
             dwc = usb_t6050_init(set_step);
         if (!dwc) {
