@@ -165,6 +165,11 @@ int dcp_ib_shutdown(dcp_iboot_if_t *iboot)
     return 0;
 }
 
+bool dcp_ib_is_afkv2(const dcp_iboot_if_t *iboot)
+{
+    return iboot && afk_epic_is_v2(iboot->epic);
+}
+
 static int dcp_ib_cmd(dcp_iboot_if_t *iboot, int op, size_t in_size)
 {
     size_t rxsize = RXBUF_LEN;
