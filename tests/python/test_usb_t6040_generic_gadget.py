@@ -60,3 +60,18 @@ def test_carrier_window_leaves_usb0_to_the_explicit_handoff():
     assert skip < wait.index("usb_iodev_init();")
     branch = wait[skip:wait.index("} else {", skip)]
     assert "usb_init" not in branch and "usb_iodev_init" not in branch
+
+
+def test_t6040_released_pipe_in_reset_is_retired():
+    usb = (REPO / "src/usb.c").read_text()
+    start = usb.index("static dwc3_dev_t *usb_t6040_init(")
+    body = usb[start:usb.index("\n}\n", start)]
+    # J616s row 2026-11-30 (0x203): the installed Stage 1 leaves mux 0x22 with the DWC3 in reset;
+    # that state must be accepted before any DWC3 register read (a core in reset can't be read).
+    held = body.index("!(aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) && mux == 0x22")
+    assert held < body.index("read32(regs.dwc + DWC3_GCTL)")
+    # A core out of reset must still prove it is stopped.
+    assert "bool retired" in body[held:]
+    # T6050 is unchanged (no row covers it).
+    t6050 = usb[usb.index("static dwc3_dev_t *usb_t6050_init("):start]
+    assert "already retired" not in t6050

@@ -398,8 +398,13 @@ static dwc3_dev_t *usb_t6040_init(void (*set_step)(unsigned step))
     }
     /* A chainload over the DockChannel/KIS proxy leaves usb-drd0 cold (mux 0, no DWC3 reset). An
      * in-place raw chainload past a USB Stage 1 leaves its dummy PIPE released (0x22); accept only
-     * a fully stopped device, never a live or native PIPE producer. */
-    if ((aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) || mux == 0x22) {
+     * a fully stopped device, never a live or native PIPE producer. The installed Stage 1 also
+     * leaves the released PIPE with the DWC3 still held in reset (aon 0, mux 0x22): a core in
+     * reset produces nothing, and its registers can't be read to prove it, so that state is
+     * taken as retired as it is. */
+    if (!(aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) && mux == 0x22) {
+        printf("CDC USB2: released PIPE with the DWC3 held in reset; already retired\n");
+    } else if ((aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) || mux == 0x22) {
         u32 gctl = read32(regs.dwc + DWC3_GCTL);
         bool retired = (mux == 0x22 || mux == 0x42) &&
                        (gctl & DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_OTG)) ==
