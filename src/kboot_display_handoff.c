@@ -104,6 +104,7 @@
 #include "adt.h"
 #include "exception.h"
 #include "firmware.h"
+#include "kboot_display_routes.h"
 #include "malloc.h"
 #include "mcc.h"
 #include "pmgr.h"
@@ -536,6 +537,7 @@ struct dcp6_sid {
     bool ok;
     int nruns;
     struct dcp6_run runs[DCP6_MAX_RUNS];
+    u32 fb_pages; /* no panel: display pages in iBoot's dummy framebuffer, not handed over */
 };
 
 enum { VM_DCP, VM_DISP }; /* dart-dcp, dart-disp0 */
@@ -551,7 +553,9 @@ static struct {
     bool vm_ok;
     int nnubs;
     const char *nubs[DCP6_NUBS_MAX];
-    int nsegs, seg_text, seg_oslog, seg_vram;
+    int nsegs, seg_text, seg_oslog, seg_vram; /* seg_vram -1: no panel, no framebuffer segment */
+    bool no_panel;       /* headless T6041 sleep host: internal DCP runs with no panel */
+    u64 vram, vram_size; /* ADT /vram, iBoot's boot framebuffer */
     struct dcp6_seg_def derived[DCP6_SEGS_MAX];
     char derived_names[DCP6_SEGS_MAX][2][DCP6_DEF_LEN]; /* heap segments' names */
     bool mmio_ok;     /* display domain on and the register reads below did not fault */
@@ -1755,6 +1759,10 @@ static int dcp6_derive_segs(const struct adt_segment_ranges *seg, int n, const c
 
     if (dcp6_adt_reg("/vram", 0, &vram))
         bail("no /vram\n");
+    int vram_path[8];
+    if (adt_path_offset_trace(adt, "/vram", vram_path) < 0 ||
+        adt_get_reg(adt, vram_path, "reg", 0, &dcp6.vram, &dcp6.vram_size))
+        bail("no /vram size\n");
 
     for (int i = 0; i < n; i++) {
         struct adt_segment_ranges r;
@@ -1812,8 +1820,16 @@ static int dcp6_derive_segs(const struct adt_segment_ranges *seg, int n, const c
             d->name = name;
         }
     }
-    if (text < 0 || data < 0 || oslog < 0 || vram_seg < 0)
-        bail("dcp segments lack text, __DATA, __OS_LOG or /vram\n");
+    if (text < 0 || data < 0 || oslog < 0)
+        bail("dcp segments lack text, __DATA or __OS_LOG\n");
+    /*
+     * With no panel, iBoot runs the internal DCP without scanning anything out: its boot
+     * framebuffer at /vram is a dummy outside the firmware's segments.
+     */
+    if (vram_seg < 0 && !dcp6.no_panel)
+        bail("no dcp segment is /vram\n");
+    if (vram_seg < 0)
+        dlog("no panel: no dcp segment is /vram; the boot framebuffer stays the display's\n");
 
     dcp6.nsegs = n;
     dcp6.seg_text = text;
@@ -1931,6 +1947,8 @@ static int dcp6_get_segs(void)
 
     /* The framebuffer segment is /vram, where iBoot's boot framebuffer lives */
     u64 vram;
+    if (dcp6.seg_vram < 0)
+        return 0;
     const struct dcp6_seg *fb = &dcp6.segs[dcp6.seg_vram];
     if (dcp6_adt_reg("/vram", 0, &vram) || vram != fb->phys || kboot_fb_base() < fb->phys ||
         kboot_fb_base() >= fb->phys + fb->size)
@@ -1953,6 +1971,12 @@ static int dcp6_seg_of(u64 phys)
 static int dcp6_run_add(struct dcp6_sid *s, u64 dva, u64 pa)
 {
     int seg = dcp6_seg_of(pa);
+    /* No panel: the display stream may map iBoot's dummy boot framebuffer; it is not handed over */
+    if (seg < 0 && dcp6.seg_vram < 0 && s == &dcp6.sid[1] && pa >= dcp6.vram &&
+        pa - dcp6.vram < dcp6.vram_size) {
+        s->fb_pages++;
+        return 0;
+    }
     if (seg < 0)
         bail("%s SID %d maps DVA 0x%lx to 0x%lx, outside the firmware segments\n", s->what, s->sid,
              dva, pa);
@@ -2017,6 +2041,7 @@ static int dcp6_walk(struct dcp6_sid *s, const char *adt_dart, int vm, u64 base)
     u64 pt_lo, pt_hi, vm_base, vm_size;
 
     s->nruns = 0;
+    s->fb_pages = 0;
     int node = adt_path_offset(adt, adt_dart);
     snprintf(prop, sizeof(prop), "pt-region-%d", s->sid);
     if (node < 0 || dcp6_adt_u64_pair(node, prop, &pt_lo, &pt_hi))
@@ -2078,7 +2103,7 @@ static int dcp6_check_sid(struct dcp6_sid *s)
         for (int i = 0; i < dcp6.nsegs; i++)
             if (i != dcp6.seg_oslog && !seen[i])
                 bail("dcp SID %d does not map dcp segment %d\n", s->sid, i);
-    } else if (s == &dcp6.sid[1] && !seen[dcp6.seg_vram]) {
+    } else if (s == &dcp6.sid[1] && dcp6.seg_vram >= 0 && !seen[dcp6.seg_vram]) {
         bail("display SID %d does not map the framebuffer\n", s->sid);
     }
     return 0;
@@ -2107,6 +2132,9 @@ static void dcp6_dry_run(void)
         s->what = sids[i].what;
         s->sid = sids[i].sid;
         s->ok = !dcp6_walk(s, sids[i].dart, sids[i].vm, sids[i].base) && !dcp6_check_sid(s);
+        if (s->fb_pages)
+            dlog("%s SID %d maps %u page(s) of the dummy boot framebuffer; not handed over\n",
+                 s->what, s->sid, s->fb_pages);
         if (!s->ok)
             continue;
 #ifdef DEBUG
@@ -3134,6 +3162,18 @@ static bool t6041_headless(void *dt)
     return dcp6.soc == &dcp_soc_t6041_max && !fdt_node_check_compatible(dt, 0, "apple,j575c");
 }
 
+/*
+ * A headless T6041 DT asks for the internal DCP handoff by marking the dcp node as a sleep host
+ * (apple,sleep-host-stop). Older DTs without that property keep the external-only path.
+ */
+static bool t6041_headless_sleep_host(void *dt)
+{
+    if (!t6041_headless(dt))
+        return false;
+    int dcp = fdt_path_offset(dt, "dcp");
+    return dcp >= 0 && fdt_getprop(dt, dcp, "apple,sleep-host-stop", NULL);
+}
+
 static struct dcp6_seg t6041_headless_text;
 
 static int t6041_ext_fill(void *dt, const struct t6041_ext *ext)
@@ -3238,14 +3278,14 @@ static int t6041_ext_fill(void *dt, const struct t6041_ext *ext)
                  dcp6_overlaps(s->remap, s->size, segs[j].remap, segs[j].size)))
                 return -1;
     }
-    /* The two external processors and the panel share immutable TEXT. */
+    /* The external processors and the internal DCP share immutable TEXT. */
     const struct dcp6_seg *shared_text = NULL;
-    if (t6041_headless(dt)) {
+    if (dcp6.seg_text >= 0 && dcp6.seg_text < dcp6.nsegs) {
+        shared_text = &dcp6.segs[dcp6.seg_text];
+    } else if (t6041_headless(dt)) {
         if (!t6041_headless_text.phys)
             t6041_headless_text = segs[SEG_TEXT];
         shared_text = &t6041_headless_text;
-    } else if (dcp6.seg_text >= 0 && dcp6.seg_text < dcp6.nsegs) {
-        shared_text = &dcp6.segs[dcp6.seg_text];
     }
     if (!shared_text || segs[SEG_TEXT].phys != shared_text->phys ||
         segs[SEG_TEXT].size != shared_text->size)
@@ -3319,8 +3359,10 @@ static int t6041_ext_fill(void *dt, const struct t6041_ext *ext)
  * Headless: with no internal handoff, nothing else enables the display subsystem the external
  * chains join, nor its own DART (disp0's, which iBoot leaves locked). Enable both once an external
  * processor has its firmware memory; the kernel's gate then enables that processor's chain.
+ * After an internal handoff (`enable` false) the kernel's gate enables them with the DCP, and only
+ * the framebuffer region is added here.
  */
-static int t6041_headless_display(void *dt)
+static int t6041_headless_display_fb(void *dt, bool enable)
 {
     int display = fdt_path_offset(dt, "disp0");
     int len;
@@ -3331,8 +3373,10 @@ static int t6041_headless_display(void *dt)
     int dart = fdt_node_offset_by_phandle(dt, fdt32_ld(iommu));
     if (dart < 0 || fdt_node_check_compatible(dt, dart, "apple,t8110-dart") ||
         dcp6_status_disabled(dt, dart, "display subsystem DART") ||
-        fdt_setprop_string(dt, dart, "status", "okay"))
+        (enable && fdt_setprop_string(dt, dart, "status", "okay")))
         return -1;
+    if (!enable && fdt_stringlist_search(dt, display, "memory-region-names", "framebuffer") >= 0)
+        return 0;
 
     /*
      * The DRM aperture: iBoot's dummy boot framebuffer, as the other handoffs give /vram. There
@@ -3346,11 +3390,18 @@ static int t6041_headless_display(void *dt)
         return -1;
     fdt32_t region = cpu_to_fdt32(dcp6_add_resv(dt, name, fb, fb_size, "framebuffer"));
     display = fdt_path_offset(dt, "disp0");
-    if (!region || display < 0 || fdt_setprop(dt, display, "memory-region", &region, 4) ||
-        fdt_setprop(dt, display, "memory-region-names", "framebuffer", sizeof("framebuffer")))
+    if (!region || display < 0 || fdt_appendprop(dt, display, "memory-region", &region, 4) ||
+        fdt_appendprop_string(dt, display, "memory-region-names", "framebuffer"))
         return -1;
+    if (!enable)
+        return 0;
     display = fdt_path_offset(dt, "disp0");
     return display < 0 ? -1 : fdt_setprop_string(dt, display, "status", "okay");
+}
+
+static int t6041_headless_display(void *dt)
+{
+    return t6041_headless_display_fb(dt, true);
 }
 
 static void t6041_ext_handoffs(void *dt)
@@ -3358,6 +3409,7 @@ static void t6041_ext_handoffs(void *dt)
     int panel = fdt_path_offset(dt, "dcp");
     bool panel_handoff = panel >= 0 && fdt_getprop(dt, panel, dcp6.soc->marker, NULL);
     bool published = false;
+    t6041_headless_text = (struct dcp6_seg){0};
     if (!panel_handoff) {
         if (!t6041_headless(dt))
             return;
@@ -3380,16 +3432,20 @@ static void t6041_ext_handoffs(void *dt)
             published = true;
         }
     }
-    if (!published || !t6041_headless(dt) || panel_handoff)
+    if (!t6041_headless(dt) || (!published && !panel_handoff))
         return;
     void *scratch = dcp6_scratch(dt);
     if (!scratch)
         return;
-    if (t6041_headless_display(scratch)) {
-        dlog("display subsystem not enabled; the external processors stay disabled\n");
+    if (t6041_headless_display_fb(scratch, !panel_handoff)) {
+        dlog("display subsystem %s\n", panel_handoff ? "framebuffer not added"
+                                                     : "not enabled; the external processors "
+                                                       "stay disabled");
         free(scratch);
     } else if (!dcp6_commit(dt, scratch)) {
-        dlog("display subsystem and its DART enabled for the external processors\n");
+        dlog("%s\n", panel_handoff ? "no panel: display subsystem framebuffer added"
+                                   : "display subsystem and its DART enabled for the external "
+                                     "processors");
     }
 }
 
@@ -3423,8 +3479,8 @@ static const struct {
     bool ext; /* also hand off the external display engines running this image */
 } t6050_images[] = {
     {V27_0, "64863924-B56B-3E32-87FE-038677F52709", true},
-    /* K116s (16" M5 Pro, OLED), 26B8125: the internal panel only */
-    {V27_2, "3D6C8857-E6F1-3D2E-9DFF-587028AE0C6E", false},
+    /* K116s (16" M5 Pro, OLED), 26B8125 */
+    {V27_2, "3D6C8857-E6F1-3D2E-9DFF-587028AE0C6E", true},
     /* J775c (Mac Studio M5 Max) on 27.2 (26B123): its own DCP image, measured on that
      * machine; the image id is not shared across T6050 boards, so the rows pair with the
      * image the ADT reports below. The J775D's (M5 Ultra) dcpext engines run it too */
@@ -3534,7 +3590,32 @@ static T6050_TEXT bool t6050_pick_image(const char *uuid, u32 len)
     return false;
 }
 
-/* The ADT side: firmware, VRAM and segments, bandwidth agent, clocks, panel */
+/*
+ * The scratch offset of the PMGR bandwidth requester that `disp`'s bw_req interrupt names (ADT
+ * /arm-io/pmgr bwr-agent), or 0; if `die` is non-NULL, *die is that interrupt's die.
+ */
+static T6050_TEXT u32 t6050_bw_agent(const char *disp, u32 *die)
+{
+    u32 len = 0, val = 0, fn[3];
+    int node = adt_path_offset(adt, disp), pmgr = adt_path_offset(adt, "/arm-io/pmgr");
+    const u8 *agents = pmgr < 0 ? NULL : adt_getprop(adt, pmgr, "bwr-agent", &len);
+    if (!agents || node < 0 || dcp6_adt_u32(pmgr, "AAPL,phandle", &val) ||
+        adt_getprop_copy(adt, node, "function-bw_req_interrupt0", fn, sizeof(fn)) != sizeof(fn) ||
+        fn[0] != val)
+        return 0;
+    for (u32 off = 0; off + 24 <= len; off += 24) {
+        u32 birq;
+        memcpy(&birq, agents + off + 4, sizeof(birq));
+        if (agents[off] == 1 && birq == fn[2]) {
+            if (die)
+                *die = birq >> 28;
+            return T6050_BW_BASE + agents[off + 2] * T6050_BW_STRIDE;
+        }
+    }
+    return 0;
+}
+
+/* The ADT side: firmware, VRAM and segments, bandwidth scratch, clocks, panel */
 static T6050_INIT int t6050_check_adt(void)
 {
     u32 len = 0, val = 0;
@@ -3568,24 +3649,13 @@ static T6050_INIT int t6050_check_adt(void)
     if (!vram_seg)
         bail("/vram is not a DCP segment\n");
 
-    /* The scratch of the PMGR bandwidth agent disp0's bw_req interrupt names */
-    u32 fn[3];
-    int pmgr = adt_path_offset(adt, "/arm-io/pmgr");
-    const u8 *agents = pmgr < 0 ? NULL : adt_getprop(adt, pmgr, "bwr-agent", &len);
+    /* The scratch of the PMGR bandwidth requester disp0's bw_req interrupt names */
     if (t6050_adt_reg("/arm-io/dcp", 0, &t6050.coproc, NULL) ||
-        t6050_adt_reg("/arm-io/disp0", 4, &t6050.pmc, &t6050.pmc_size) || t6050.pmc_size < 4 ||
-        !agents || dcp6_adt_u32(pmgr, "AAPL,phandle", &val) ||
-        adt_getprop_copy(adt, disp0, "function-bw_req_interrupt0", fn, sizeof(fn)) != sizeof(fn) ||
-        fn[0] != val)
-        bail("no dcp registers, PMC metadata or PMGR bandwidth interrupt\n");
-    for (u32 off = 0; off + 24 <= len && !t6050.bw_offset; off += 24) {
-        u32 birq;
-        memcpy(&birq, agents + off + 4, sizeof(birq));
-        if (agents[off] == 1 && birq == fn[2])
-            t6050.bw_offset = T6050_BW_BASE + agents[off + 2] * T6050_BW_STRIDE;
-    }
+        t6050_adt_reg("/arm-io/disp0", 4, &t6050.pmc, &t6050.pmc_size) || t6050.pmc_size < 4)
+        bail("no dcp registers or PMC metadata\n");
+    t6050.bw_offset = t6050_bw_agent("/arm-io/disp0", NULL);
     if (!t6050_bw_valid(t6050.bw_offset, t6050.pmc_size))
-        bail("no bandwidth agent scratch for BIRQ 0x%x\n", fn[2]);
+        bail("no bandwidth scratch for disp0\n");
 
     /* The firmware's clocks: clock-ids index /arm-io clock-frequencies from 256 */
     int arm = adt_path_offset(adt, "/arm-io");
@@ -3780,46 +3850,13 @@ static T6050_TEXT int t6050_publish(void *dt)
 
 /*
  * Headless, the device tree keeps what an engine's output needs disabled until that engine is
- * handed off. A Type-C route (typec-routes: dcpext0's on J775D): the PHYs (phys) with their
- * mailboxes and the crossbar (mux-controls), each with its power domains, and the HPM its route@0
- * endpoint leads to, with the bus it sits on. A fixed route (die 1's dcpext4, the HDMI port): the
- * PHY with its power domains, and the GPIO controllers of the converter's hotplug input and power
- * enables. The walk finds the first of them still disabled, or with `all` checks the whole route.
+ * handed off. A Type-C route (typec-routes): the PHYs (phys) with their mailboxes and the
+ * crossbars (mux-controls), each with its power domains, and the HPM each route's endpoint leads
+ * to, with the bus it sits on. A fixed route (die 1's dcpext4, the HDMI port): the PHY with its
+ * power domains, and the GPIO controllers of the converter's hotplug input and power enables.
+ * The walk finds the first of them still disabled, or with `all` checks the whole route.
  */
-enum { T6050_ROUTE_DONE = -1, T6050_ROUTE_BAD = -2 };
-
-static T6050_TEXT int t6050_route_refs(void *dt, int node, const char *prop, const char *cells,
-                                       int depth, bool all);
-
-/* `target`, then its power domains */
-static T6050_TEXT int t6050_route_node(void *dt, int target, int depth, bool all)
-{
-    const char *status = target < 0 ? NULL : fdt_getprop(dt, target, "status", NULL);
-    if (target < 0 || depth > 4)
-        return T6050_ROUTE_BAD;
-    if (!all && status && !strcmp(status, "disabled"))
-        return target;
-    return t6050_route_refs(dt, target, "power-domains", "#power-domain-cells", depth + 1, all);
-}
-
-/* Each target of a phandle list, its arguments counted by the target's `cells` property */
-static T6050_TEXT int t6050_route_refs(void *dt, int node, const char *prop, const char *cells,
-                                       int depth, bool all)
-{
-    int len;
-    const fdt32_t *v = fdt_getprop(dt, node, prop, &len);
-    for (int i = 0; v && i < len / 4;) {
-        int target = fdt_node_offset_by_phandle(dt, fdt32_ld(&v[i]));
-        const fdt32_t *n = target < 0 ? NULL : fdt_getprop(dt, target, cells, NULL);
-        int r = t6050_route_node(dt, target, depth, all);
-        if (r != T6050_ROUTE_DONE)
-            return r;
-        i += 1 + (n ? fdt32_ld(n) : 0);
-        if (i > len / 4)
-            return T6050_ROUTE_BAD;
-    }
-    return T6050_ROUTE_DONE;
-}
+enum { T6050_ROUTE_DONE = DCP_TYPEC_ROUTE_DONE, T6050_ROUTE_BAD = DCP_TYPEC_ROUTE_BAD };
 
 static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
 {
@@ -3830,45 +3867,62 @@ static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
 
     if (!phys)
         return T6050_ROUTE_DONE;
-    r = t6050_route_refs(dt, node, "phys", "#phy-cells", 0, all);
+    r = dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
     for (size_t i = 0; ep < 0 && r == T6050_ROUTE_DONE && i < ARRAY_SIZE(gpios); i++)
-        r = t6050_route_refs(dt, node, gpios[i], "#gpio-cells", 0, all);
+        r = dcp_typec_route_refs(dt, node, gpios[i], "#gpio-cells", 0, all);
     if (ep < 0 || r != T6050_ROUTE_DONE)
         return r;
-    r = t6050_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
+    r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     for (int i = 0; r == T6050_ROUTE_DONE && i < len / 4; i++) {
         int phy = fdt_node_offset_by_phandle(dt, fdt32_ld(&phys[i]));
         const fdt32_t *n = phy < 0 ? NULL : fdt_getprop(dt, phy, "#phy-cells", NULL);
-        r = phy < 0 ? T6050_ROUTE_BAD : t6050_route_refs(dt, phy, "mboxes", "#mbox-cells", 0, all);
+        r = phy < 0 ? T6050_ROUTE_BAD
+                    : dcp_typec_route_refs(dt, phy, "mboxes", "#mbox-cells", 0, all);
         i += n ? fdt32_ld(n) : 0;
     }
     if (r != T6050_ROUTE_DONE)
         return r;
 
-    static const char *const hops[] = {"route@0", "port", "endpoint"};
-    for (size_t i = 0; ep >= 0 && i < ARRAY_SIZE(hops); i++)
-        ep = fdt_subnode_offset(dt, ep, hops[i]);
-    const fdt32_t *remote = ep < 0 ? NULL : fdt_getprop(dt, ep, "remote-endpoint", NULL);
-    int hpm = remote ? fdt_node_offset_by_phandle(dt, fdt32_ld(remote)) : -1;
-    for (int up = 0; hpm >= 0 && up < 5 && fdt_node_check_compatible(dt, hpm, "apple,sn201202x");
-         up++)
-        hpm = fdt_parent_offset(dt, hpm);
-    if (hpm < 0 || fdt_node_check_compatible(dt, hpm, "apple,sn201202x"))
-        return T6050_ROUTE_BAD;
-    r = t6050_route_node(dt, hpm, 0, all);
-    return r == T6050_ROUTE_DONE ? t6050_route_node(dt, fdt_parent_offset(dt, hpm), 0, all) : r;
+    /* Every route's PD controller, and the bus it sits on */
+    int rt, routes = 0;
+    fdt_for_each_subnode(rt, dt, ep)
+    {
+        const char *status = fdt_getprop(dt, rt, "status", NULL);
+        if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+            continue;
+        int e = fdt_subnode_offset(dt, rt, "port");
+        e = e < 0 ? e : fdt_subnode_offset(dt, e, "endpoint");
+        const fdt32_t *remote = e < 0 ? NULL : fdt_getprop(dt, e, "remote-endpoint", NULL);
+        int rnode = remote ? fdt_node_offset_by_phandle(dt, fdt32_ld(remote)) : -1;
+        int hpm = dcp_typec_route_controller(dt, rnode);
+        if (hpm < 0)
+            return T6050_ROUTE_BAD;
+        r = dcp_typec_route_node(dt, hpm, 0, all);
+        if (r == T6050_ROUTE_DONE)
+            r = dcp_typec_route_node(dt, fdt_parent_offset(dt, hpm), 0, all);
+        if (r != T6050_ROUTE_DONE)
+            return r;
+        routes++;
+    }
+    return routes ? T6050_ROUTE_DONE : T6050_ROUTE_BAD;
 }
 
-/* Enable an engine's route, node by node (each write moves the offsets); one not fully described
- * is left disabled */
+/*
+ * Enable an engine's routes, node by node (each write moves the offsets); routes not fully
+ * described are left disabled. Each step enables one disabled node, so the tree's node count
+ * bounds the walk.
+ */
 static T6050_TEXT int t6050_route(void *dt, const char *path, int n)
 {
-    int count = 0, r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), true);
+    int count = 0, nodes = 0, r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), true);
     if (r == T6050_ROUTE_BAD) {
         dlog("dcpext%d: its route is not fully described: handed off without it\n", n);
         return 0;
     }
-    while ((r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), false)) >= 0 && count < 16) {
+    for (int o = fdt_next_node(dt, -1, NULL); o >= 0; o = fdt_next_node(dt, o, NULL))
+        nodes++;
+    while ((r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), false)) >= 0 &&
+           count < nodes) {
         if (fdt_setprop_string(dt, r, "status", "okay"))
             return -1;
         count++;
@@ -3905,7 +3959,7 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
 {
     char a[40], b[40];
     u64 coproc, base[2], l1, cnt, vm_base, vm_size;
-    u32 len = 0, val = 0, fn[3];
+    u32 len = 0, val = 0;
     int node = -1, dart[2];
 
     snprintf(a, sizeof(a), "/arm-io/dcpext%d/iop-dcpext%d-nub", n, n);
@@ -3969,11 +4023,16 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
 
     /* Its bandwidth agent: the one dispextN's bw_req interrupt names */
     snprintf(b, sizeof(b), "/arm-io/dispext%d", n);
-    u32 bw = 0;
+    u32 die = 0, bw = 0, agent = t6050_bw_agent(b, &die);
     int pmc = -1;
     fdt32_t v[4] = {0};
     if (t6050.headless) {
-        /* No panel's PMC node: the scratch the node names, in the PMC metadata of dispextN */
+        /*
+         * No panel's PMC node: the scratch the node names, in the PMC metadata of dispextN, at
+         * the ADT's bandwidth agent. Agents are numbered across both dies; how a die-1 agent's
+         * number maps into its die's PMC metadata is not known yet, so a die-1 engine keeps
+         * the offset its node names.
+         */
         u64 meta, meta_size;
         const fdt32_t *s = fdt_getprop(dt, node, "apple,bw-scratch", (int *)&len);
         if (s && len == sizeof(v)) {
@@ -3982,22 +4041,20 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
         }
         const fdt64_t *r = pmc < 0 ? NULL : fdt_getprop(dt, pmc, "reg", (int *)&len);
         bw = fdt32_ld(&v[3]);
+        if (agent && !die) {
+            if (bw && bw != agent)
+                dlog("dcpext%d: apple,bw-scratch names 0x%x, the ADT's agent is at 0x%x: the "
+                     "ADT's is used\n",
+                     n, bw, agent);
+            bw = agent;
+            v[3] = cpu_to_fdt32(bw);
+        }
         if (!r || len != 16 || t6050_adt_reg(b, 4, &meta, &meta_size) || fdt64_ld(&r[0]) != meta ||
             fdt64_ld(&r[1]) != meta_size || fdt32_ld(&v[1]) || fdt32_ld(&v[2]) != T6050_NDISP ||
             !t6050_bw_valid(bw, meta_size))
             bail("dcpext%d: apple,bw-scratch is not in %s's PMC metadata\n", n, b);
     } else {
-        int disp = adt_path_offset(adt, b), pmgr = adt_path_offset(adt, "/arm-io/pmgr");
-        const u8 *agents = pmgr < 0 ? NULL : adt_getprop(adt, pmgr, "bwr-agent", &len);
-        if (!agents || disp < 0 ||
-            adt_getprop_copy(adt, disp, "function-bw_req_interrupt0", fn, sizeof(fn)) != sizeof(fn))
-            bail("dcpext%d: no bandwidth interrupt\n", n);
-        for (u32 off = 0; off + 24 <= len && !bw; off += 24) {
-            u32 birq;
-            memcpy(&birq, agents + off + 4, sizeof(birq));
-            if (agents[off] == 1 && birq == fn[2])
-                bw = T6050_BW_BASE + agents[off + 2] * T6050_BW_STRIDE;
-        }
+        bw = agent;
         v[0] = cpu_to_fdt32(t6050.pmc_ph);
         v[1] = 0;
         v[2] = cpu_to_fdt32(T6050_NDISP);
@@ -4043,7 +4100,11 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     for (int i = 0; i < ntargets; i++)
         if (fdt_setprop_string(dt, kboot_fdt_path_exact(dt, path[i]), "status", "okay"))
             return -1;
-    if (t6050.headless && t6050_route(dt, path[0], n))
+    /* The Type-C display routes the tree asks for (an empty typec-routes), from the ADT */
+    int routes = kboot_dcp_typec_routes(dt, path[0], a);
+    if (routes < 0)
+        return -1;
+    if ((t6050.headless || routes) && t6050_route(dt, path[0], n))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
@@ -4270,9 +4331,10 @@ int dt_set_display_handoff(void *dt)
     dcp6_find_nubs();
     dcp6_reserve_oslogs(dt);
     dcp6_check_hw();
+    dcp6.no_panel = t6041_headless_sleep_host(dt);
     dcp6_dry_run();
 
-    if (armed && t6041_headless(dt))
+    if (armed && t6041_headless(dt) && !dcp6.no_panel)
         dlog("no panel: the internal DCP is not handed over\n");
     else if (armed)
         dcp6_handoff(dt);
