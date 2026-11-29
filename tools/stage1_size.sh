@@ -59,8 +59,9 @@ check() {
 # warns below WARN.
 check stage1 4096 yes stage1 "$@"
 # The secure flavour that aurora-secboot fills with the owner's key.
-check stage1-secure-audit 8192 yes stage1 "$@" SECBOOT=audit SECBOOT_FLAVOUR=secure
-check stage1-secure-enforce 8192 yes stage1 "$@" SECBOOT=enforce SECBOOT_FLAVOUR=secure
+# Built with the test key: only the size matters here (distributions build in a key of their own).
+check stage1-secure-audit 8192 yes stage1 "$@" SECBOOT=audit SECBOOT_FLAVOUR=secure SECBOOT_TEST_KEY=1
+check stage1-secure-enforce 8192 yes stage1 "$@" SECBOOT=enforce SECBOOT_FLAVOUR=secure SECBOOT_TEST_KEY=1
 # Lab builds: signature checks with the USB host windows kept.
 check stage1-dev-audit 0 no stage1 "$@" SECBOOT=audit
 # The Linux ESP Stage 2 that ships: it has the code Stage 1 has no room for, below the same limit.
