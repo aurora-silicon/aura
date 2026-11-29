@@ -277,7 +277,10 @@ AURA_XTEXT static bool dafk_word(struct dafk_dcp *d, u64 dva, u64 *v)
         mmu_add_mapping(DAFK_WIN, pa & ~(DAFK_PG - 1), DAFK_PG, MAIR_IDX_NORMAL_NC, PERM_RW);
         dafk_mapped = pa & ~(DAFK_PG - 1);
     }
-    *v = *(const volatile u64 *)(DAFK_WIN + (pa & (DAFK_PG - 1)));
+    u64 va = DAFK_WIN + (pa & (DAFK_PG - 1));
+    if (d->sio_shm) /* SIO is coherent: the guest's lines may still be dirty in a CPU cache */
+        __asm__ volatile("dc civac, %0\n\tdsb sy" ::"r"(va) : "memory");
+    *v = *(const volatile u64 *)va;
     return true;
 }
 
