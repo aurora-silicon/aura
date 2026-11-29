@@ -33,6 +33,7 @@
 #include "libfdt/libfdt.h"
 
 #define MAX_GROUP_AMPS    16
+#define MAX_AMP_PROPS     4
 #define TAS5770_DT_COMPAT "ti,tas5770l"
 #define DT_SPEAKER_CONFIG "apple,speaker-config"
 
@@ -78,6 +79,9 @@ static const struct amp_family amp_families[] = {
         .require_member_compatible = true,
     },
 };
+
+_Static_assert(ARRAY_SIZE(sn012776_props) <= MAX_AMP_PROPS, "raise MAX_AMP_PROPS");
+_Static_assert(ARRAY_SIZE(tas5770_props) <= MAX_AMP_PROPS, "raise MAX_AMP_PROPS");
 
 /* The I2C address of an ADT amp node: the first word of its reg */
 static int adt_amp_addr(const void *adt, int node, u32 *addr)
@@ -133,16 +137,12 @@ static int dt_amp_by_addr(const void *dt, const char *compat, u32 addr)
     return found;
 }
 
-/* Set @name on the DT amp at @addr to @val (remove it when @val is NULL) */
-static int dt_amp_setprop(void *dt, const char *compat, u32 addr, const char *name, const void *val,
-                          u32 len)
+/* Set @name on the DT amp node @node (at I2C @addr) to @val (remove when @val is NULL) */
+static int dt_amp_node_setprop(void *dt, int node, u32 addr, const char *name, const void *val,
+                               u32 len)
 {
-    /* Offsets move with every change to the tree: look the amp up each time */
-    int node = dt_amp_by_addr(dt, compat, addr);
     int ret;
 
-    if (node < 0)
-        return -1;
     if (val)
         ret = fdt_setprop(dt, node, name, val, len);
     else
@@ -206,6 +206,9 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
         }
     }
 
+    const void *vals[MAX_AMP_PROPS];
+    u32 lens[MAX_AMP_PROPS];
+
     for (size_t p = 0; p < family->nr_props; p++) {
         u32 len = 0;
         u32 row = family->props[p].row;
@@ -219,12 +222,25 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
                    family->props[p].adt, len, n);
             val = NULL;
         }
-        for (int i = 0; i < n; i++) {
-            const void *amp_val = val && row ? val + i * row : val;
-            u32 amp_len = row ? row : len;
+        vals[p] = val;
+        lens[p] = row ? row : len;
+    }
 
-            if (dt_amp_setprop(dt, family->dt_compat, addrs[i], family->props[p].dt, amp_val,
-                               amp_len))
+    /*
+     * Modifying properties of @node only shifts bytes after @node, so one
+     * lookup per amp suffices for all of its properties.
+     */
+    for (int i = 0; i < n; i++) {
+        int node = dt_amp_by_addr(dt, family->dt_compat, addrs[i]);
+
+        if (node < 0)
+            return -1;
+        for (size_t p = 0; p < family->nr_props; p++) {
+            u32 row = family->props[p].row;
+            const u8 *val = vals[p];
+
+            if (dt_amp_node_setprop(dt, node, addrs[i], family->props[p].dt,
+                                    val && row ? val + i * row : val, lens[p]))
                 return -1;
         }
     }
