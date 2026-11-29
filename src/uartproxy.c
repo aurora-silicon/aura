@@ -2,6 +2,7 @@
 
 #include "uartproxy.h"
 #include "assert.h"
+#include "dockchannel_uart.h"
 #include "exception.h"
 #include "iodev.h"
 #include "proxy.h"
@@ -96,6 +97,13 @@ enum stage1_proxy_result uartproxy_wait_stage1(unsigned int timeout_ms)
     bool schedule_failed = false;
     if (chip_id == T8140) {
         schedule_failed = usb_cdc_schedule(1000, 0, BIT(1) | BIT(2));
+    } else if (usb_cdc_t6040_usb2() && dockchannel_uart_host_seen()) {
+        /*
+         * T6040 with the inherited DockChannel (KIS) carrier: that carrier is the window's
+         * transport. A generic gadget here would own USB0, and the explicit USB2 CDC handoff
+         * (usb_cdc_link_start()) refuses while it does. Window boots without that carrier keep
+         * the generic gadget.
+         */
     } else {
         usb_init();
         usb_iodev_init();

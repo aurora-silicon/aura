@@ -6,7 +6,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def function(source, name):
-    match = re.search(r"^(?:static )?(?:bool|void|int) " + name + r"\([^;]*?\)\s*\{", source, re.M | re.S)
+    match = re.search(r"^(?:static )?(?:bool|void|int|enum \w+) " + name + r"\([^;]*?\)\s*\{", source, re.M | re.S)
     assert match, name
     end, depth = match.end(), 1
     while depth:
@@ -49,3 +49,14 @@ def test_full_speed_request_consumed_by_the_explicit_start():
     clear = poll.index("usb_dwc3_usb2_full_speed = false;", start)
     # Cleared on success and on every failure exit, including a refused start (USB0 owned).
     assert clear < poll.index("goto usb2_failed", start)
+
+
+def test_carrier_window_leaves_usb0_to_the_explicit_handoff():
+    proxy = (REPO / "src/uartproxy.c").read_text()
+    wait = function(proxy, "uartproxy_wait_stage1")
+    # A T6040 window boot on the inherited DockChannel carrier must not bring the generic gadget
+    # up on USB0: usb_cdc_link_start() refuses while it owns USB0 (J616s row 2026-11-30, 0x103).
+    skip = wait.index("usb_cdc_t6040_usb2() && dockchannel_uart_host_seen()")
+    assert skip < wait.index("usb_iodev_init();")
+    branch = wait[skip:wait.index("} else {", skip)]
+    assert "usb_init" not in branch and "usb_iodev_init" not in branch
