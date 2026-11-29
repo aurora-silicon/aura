@@ -76,14 +76,14 @@ def test_dt_fuzz_regress(adt_lib, tmp_path):
     src.mkdir()
     subprocess.run([sys.executable, "-I", str(FUZZ / "src_copy.py"), str(src / "src_copy.c")],
                    check=True)
-    for name in ("kboot_audio.c", "devicetree.c"):
+    for name in ("kboot_audio.c", "adt_gpio.c", "devicetree.c"):
         shutil.copy(ROOT / "src" / name, src / name)
     libfdt = [ROOT / "src/libfdt" / name for name in (
         "fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_wip.c", "fdt_sw.c", "fdt_strerror.c", "fdt_check.c",
         "fdt_empty_tree.c", "fdt_addresses.c")]
     binary = build(adt_lib, "dt-replay",
                    [FUZZ / "dt_fuzz.c", src / "src_copy.c", src / "devicetree.c",
-                    src / "kboot_audio.c", *libfdt],
+                    src / "kboot_audio.c", src / "adt_gpio.c", *libfdt],
                    incs=["-I", str(FUZZ / "host")])
     replay(binary, sorted(seeds.iterdir()) + sorted((FUZZ / "regress/dt").glob("*")))
 
