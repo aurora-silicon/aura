@@ -28,13 +28,18 @@ typedef uint32_t u32;
 #define PACKED __attribute__((packed))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 void *adt;
-static const char *omit, *malform;
+static const char *omit, *malform, *empty;
 static const u32 good_row[] = {0x20000004, 0x000000ff, 0x000000a5};
 static const u32 bad_row[] = {0x20000400, 0x000000ff, 0x000000a5};
 const void *adt_getprop(const void *tree, int node, const char *name, u32 *len)
 {
     if (node != 7 || (omit && !strcmp(name, omit)))
         return NULL;
+    if (empty && !strcmp(name, empty)) {
+        if (len)
+            *len = 0;
+        return good_row;
+    }
     if (malform && !strcmp(name, malform)) {
         if (len)
             *len = sizeof(bad_row);
@@ -104,6 +109,17 @@ int main(void)
     assert(fdt_getprop(dt, node, "apple,tunable-lane0-usb", NULL));
     assert(fdt_getprop(dt, node, "apple,tunable-lane1-usb", NULL));
     malform = "tunable_LN0_TXSEQ_REGS_USB";
+    dt_copy_t8152_cio_usb3_tunables(dt, 7, node, "/arm-io/atc-phy1");
+    expect_common_and_cio(dt, node);
+    assert(!fdt_getprop(dt, node, "apple,tunable-lane0-usb", NULL));
+    assert(!fdt_getprop(dt, node, "apple,tunable-lane1-usb", NULL));
+    malform = NULL;
+
+    /* Re-populate, then fail on a present-but-empty required group: both USB3 lists cleared, CIO intact. */
+    dt_copy_t8152_cio_usb3_tunables(dt, 7, node, "/arm-io/atc-phy1");
+    assert(fdt_getprop(dt, node, "apple,tunable-lane0-usb", NULL));
+    assert(fdt_getprop(dt, node, "apple,tunable-lane1-usb", NULL));
+    empty = "tunable_ACIOPHY_USBC0_USB";
     dt_copy_t8152_cio_usb3_tunables(dt, 7, node, "/arm-io/atc-phy1");
     expect_common_and_cio(dt, node);
     assert(!fdt_getprop(dt, node, "apple,tunable-lane0-usb", NULL));

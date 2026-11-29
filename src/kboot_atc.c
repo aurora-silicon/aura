@@ -934,6 +934,10 @@ static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node
             entry.fdt_name = lane_names[lane];
             if (is_lane0)
                 entry.reg_offset += lane_bias;
+            u32 len;
+            const void *raw = adt_getprop(adt, adt_node, entry.adt_name, &len);
+            if (entry.required && (!raw || !len))
+                goto cleanup;
             if (dt_append_atc_tunable(dt, adt_node, fdt_node, &entry))
                 goto cleanup;
         }
