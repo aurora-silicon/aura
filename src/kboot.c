@@ -26,6 +26,7 @@
 #include "kboot_atc.h"
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
+#include "kboot_display_t8142.h"
 #include "kboot_gpu_t8122.h"
 #include "kboot_mte.h"
 #include "kboot_pmp.h"
@@ -966,7 +967,8 @@ static int dt_publish_live_rtkit(u64 lo, u64 hi)
     const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
     return dt_publish_one_live_rtkit(st, alias, lo, hi);
 }
-/* Windows A to C. One inside the firmware RO range (T8140) is reserved with that range. */
+
+/* Windows A to C. One inside the firmware RO range is reserved with that range. */
 static int dt_reserve_ctxr_low_windows(void)
 {
     static const enum ctxr_range windows[] = {CTXR_RANGE_A, CTXR_RANGE_B, CTXR_RANGE_C};
@@ -989,7 +991,7 @@ static int dt_reserve_ctxr_low_windows(void)
 }
 
 /*
- * What the secondaries can't write. T8140's firmware RO range is reserved, and kept out of
+ * What the secondaries can't write. The firmware RO range is reserved, and kept out of
  * the linear map, at either EL. On M4 and later the secondaries also enforce CTRR_C and
  * CTRR_D, and Linux crashes writing there from one. Where aura knows the firmware RO range,
  * CTRR_C is that range. CTRR_D: on J813 (M5) it covers the ~1 MiB below the iBoot-loaded image.
@@ -8441,41 +8443,6 @@ static struct disp_mapping *const dcpext_reserved_regions_t8142[ARRAY_SIZE(dcpex
 
 static const char *t8142_dcpext_result;
 
-/*
- * Reserve the page tables of a locked stream. A two-level 16K T8110 stream has
- * one root and at most 2048 L2 tables. With !required, a stream that is not
- * locked or has no translating root is idle and has nothing to keep (0). Once
- * a translating root is seen, every failure returns -1: the DART may still be
- * walking a table that would otherwise be left to the kernel.
- */
-static int dt_reserve_t8142_stream_tables(u32 provider, u32 sid, bool required)
-{
-    int chosen = adt_path_offset(adt, "/chosen");
-    u64 dram, size;
-    if (chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram) != sizeof(dram) ||
-        ADT_GETPROP(adt, chosen, "dram-size", &size) != sizeof(size))
-        return -1;
-    /* Read before a DART view is made, so a view that fails is not taken as idle. */
-    int translating = dart_fdt_t8110_translating(dt, provider, sid);
-    if (translating <= 0)
-        return translating < 0 || required ? -1 : 0;
-    dart_dev_t *dart = dart_init_fdt_locked(dt, provider, sid);
-    if (!dart)
-        return -1;
-    const size_t capacity = 1 + SZ_16K / sizeof(u64);
-    u64 *pages = malloc(capacity * sizeof(*pages));
-    size_t count = 0;
-    int ret = pages ? dart_collect_locked_tables(dart, dram, size, pages, capacity, &count) : -1;
-    dart_shutdown(dart);
-    /* Tables remain CPU-mapped: the kernel may extend an inherited root. */
-    for (size_t i = 0; !ret && i < count; i++)
-        if (fdt_add_mem_rsv(dt, pages[i], SZ_16K))
-            ret = -1;
-    if (pages)
-        free(pages);
-    return ret;
-}
-
 struct t8142_stream_pages {
     u64 mapped, outside;
     u64 first_iova, first_paddr;
@@ -8598,8 +8565,11 @@ static int dt_set_t8142_dcpext(unsigned int n)
 
     /* The PIODMA stream of the external display's frontend DART. */
     u32 pio_dart = 0, pio_sid = 0;
-    int piodma = fdt_subnode_offset(dt, node, "piodma");
-    prop = piodma < 0 ? NULL : fdt_getprop(dt, piodma, "iommus", &len);
+    char pio_path[160];
+    int piodma = node < 0 ? node : kboot_t8142_dcpext_piodma(dt, alias);
+    if (piodma < 0 || fdt_get_path(dt, piodma, pio_path, sizeof(pio_path)))
+        return -1;
+    prop = fdt_getprop(dt, piodma, "iommus", &len);
     if (prop && len == 8) {
         pio_dart = fdt32_ld(&prop[0]);
         pio_sid = fdt32_ld(&prop[1]);
@@ -8623,12 +8593,15 @@ static int dt_set_t8142_dcpext(unsigned int n)
         return -1;
 
     t8142_dcpext_result = "firmware DART not locked or not translating";
-    if (dt_reserve_t8142_stream_tables(fw_dart, fw_sid, true))
+    if (dart_fdt_t8110_translating(dt, fw_dart, fw_sid) != 1)
         return -1;
-    /* Idle scanout and PIODMA roots have no mappings yet; keep what exists. */
-    t8142_dcpext_result = "scanout or PIODMA tables not reserved";
-    if (dt_reserve_t8142_stream_tables(pio_dart, pio_sid, false) ||
-        dt_reserve_t8142_stream_tables(pio_dart, 0, false))
+
+    /*
+     * Every page the three streams map and their page tables, so a port iBoot lit keeps its
+     * scanout buffer. Idle scanout and PIODMA streams have nothing to keep yet.
+     */
+    t8142_dcpext_result = "live display mappings not preserved";
+    if (kboot_t8142_dcpext_preserve(dt, alias, pio_path))
         return -1;
 
     t8142_dcpext_result = "carveout reservation failed";
@@ -9933,6 +9906,138 @@ static void dt_reserve_rtbuddyseg_logs(void)
            count[0], count[1], count[2]);
 }
 
+/* Withdraw native consumers and their mapper/mailbox suppliers together. */
+static int dt_refuse_t8142_display(void)
+{
+    static const char *const compats[] = {
+        "apple,t8142-dcp",
+        "apple,t8142-dcpext",
+        "apple,display-subsystem",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(compats); i++) {
+        int node = -1;
+        while ((node = fdt_node_offset_by_compatible(dt, node, compats[i])) >= 0) {
+            char path[256];
+            if (fdt_get_path(dt, node, path, sizeof(path)) ||
+                dt_t8140_disable_refs(node, "iommus", "#iommu-cells"))
+                return -1;
+            node = fdt_path_offset(dt, path);
+            if (node < 0 || dt_t8140_disable_refs(node, "mboxes", "#mbox-cells"))
+                return -1;
+            node = fdt_path_offset(dt, path);
+            if (node < 0 || fdt_setprop_string(dt, node, "status", "disabled") ||
+                dt_t8140_disable_typec_routes(path))
+                return -1;
+            node = fdt_path_offset(dt, path);
+        }
+    }
+    /* The internal scanout/PIODMA mapper can otherwise reset a live stream. */
+    static const char *const aliases[] = {"disp0", "disp0-piodma", "disp0_piodma"};
+    for (size_t i = 0; i < ARRAY_SIZE(aliases); i++) {
+        int node = fdt_path_offset(dt, aliases[i]);
+        if (node < 0)
+            continue;
+        if (dt_t8140_disable_refs(node, "iommus", "#iommu-cells"))
+            return -1;
+        node = fdt_path_offset(dt, aliases[i]);
+        if (node < 0 || fdt_setprop_string(dt, node, "status", "disabled"))
+            return -1;
+    }
+    return 0;
+}
+
+static const char *t8142_dcp_result;
+
+/* T8142: the internal DCP iBoot left running, with its carveouts, framebuffer and segments. */
+static int dt_set_t8142_dcp(unsigned int unused)
+{
+    UNUSED(unused);
+
+    const char *piodma = kboot_t8142_disp0_piodma_alias(dt);
+    t8142_dcp_result = "carveout reservation failed";
+    if (dt_carveout_reserved_regions("dcp", "disp0", piodma, disp_reserved_regions_t8142,
+                                     ARRAY_SIZE(disp_reserved_regions_t8142)))
+        return -1;
+    t8142_dcp_result = "framebuffer reservation failed";
+    if (dt_vram_reserved_region("dcp", "disp0"))
+        return -1;
+    t8142_dcp_result = "firmware segment reservation failed";
+    if (dt_reserve_m5_display_segments("dcp", "/arm-io/dcp/iop-dcp-nub", false))
+        return -1;
+    t8142_dcp_result = "device tree update failed";
+    if (kboot_t8142_display_enable(dt))
+        return -1;
+    t8142_dcp_result = "okay";
+    return 0;
+}
+
+/* Keep a result visible after a boot without a serial console; never fatal. */
+static void dt_t8142_handoff_result(const char *alias, const char *result)
+{
+    char property[40];
+    printf("FDT: %s handoff: %s\n", alias, result);
+    snprintf(property, sizeof(property), "aurora,%s-handoff", alias);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (chosen < 0 || fdt_setprop_string(dt, chosen, property, result))
+        printf("FDT: could not record the %s handoff result in /chosen\n", alias);
+}
+
+/* For the hardware row: the handoff's /memreserve/ entries and the FDT room left after it. */
+static void dt_t8142_log_fdt_space(void)
+{
+    int used = fdt_off_dt_strings(dt) + fdt_size_dt_strings(dt);
+    printf("FDT: T8142 display handoff: %d /memreserve/ entries, %d bytes of FDT space left\n",
+           fdt_num_mem_rsv(dt), (int)fdt_totalsize(dt) - used);
+}
+
+/*
+ * Every part of the T8142 display handoff is optional: a refused internal DCP
+ * leaves the boot framebuffer to the OS, a refused external DCP stays disabled.
+ * An external DCP scans out through disp0, so it is handed over only together
+ * with the internal one. Only a tree whose display consumers cannot be
+ * withdrawn again fails the boot.
+ */
+static int dt_set_display_t8142(void)
+{
+    if (!fdt_get_alias(dt, "dcp"))
+        return 0;
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    /*
+     * A Stage 1 chains the Stage 2 that hands the display over, and has no room
+     * for the handoff below the DCP log buffer. A kernel it boots itself keeps
+     * the boot framebuffer, as after a refused handoff.
+     */
+    dt_t8142_handoff_result("dcp", "not in Stage 1");
+    if (dt_refuse_t8142_display())
+        bail("FDT: cannot withdraw the T8142 display nodes\n");
+    return 0;
+#endif
+    /* A refused session may still DMA; its proven RAM/table reservations stay. */
+    const char *result = "translation reservation failed";
+    if (kboot_t8142_display_reserve(dt) == 0) {
+        result = "refused";
+        if (!dt_display_transaction(dt_set_t8142_dcp, 0))
+            result = "okay";
+        else if (t8142_dcp_result && strcmp(t8142_dcp_result, "okay"))
+            result = t8142_dcp_result;
+    }
+    if (strcmp(result, "okay")) {
+        dt_t8142_handoff_result("dcp", result);
+        printf("FDT: T8142 display handoff refused; keeping the boot framebuffer\n");
+        if (dt_refuse_t8142_display())
+            bail("FDT: cannot withdraw the T8142 display nodes\n");
+        dt_t8142_log_fdt_space();
+        return 0;
+    }
+    dt_t8142_handoff_result("dcp", result);
+
+    dt_set_t8142_dcpexts();
+    if (kboot_t8142_display_prune(dt))
+        printf("FDT: disp0: could not drop the external DARTs that stay disabled\n");
+    dt_t8142_log_fdt_space();
+    return 0;
+}
+
 static int dt_set_display(void)
 {
     if (chip_id == T8140)
@@ -10085,11 +10190,8 @@ static int dt_set_display(void)
         /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel. */
         return dt_set_display_handoff(dt);
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
-        ret = dt_carveout_reserved_regions("dcp", "disp0", "disp0_piodma",
-                                           disp_reserved_regions_t8142,
-                                           ARRAY_SIZE(disp_reserved_regions_t8142));
-        if (ret)
-            return ret;
+        /* Fail-soft: internal DCP, then each external DCP in its own transaction. */
+        return dt_set_display_t8142();
     } else {
         printf("FDT: unknown compatible, skip display reserved-memory setup\n");
         return 0;
@@ -10115,23 +10217,12 @@ static int dt_set_display(void)
         ret = dt_vram_reserved_region("dcp", "disp0");
         if (ret)
             return ret;
-        ret = dt_vram_reserved_region("dcpext", NULL);
-    } else {
-        const char *vram_dcp = (chip_id == T8103 && t8103_dcpext_live)
-                                   ? "dcpext"
-                                   : (disp_cfg ? disp_cfg->dcp_alias : "dcp");
-        ret = dt_vram_reserved_region(vram_dcp, "disp0");
+        return dt_vram_reserved_region("dcpext", NULL);
     }
-    if (ret)
-        return ret;
-    if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
-        ret = dt_reserve_m5_display_segments("dcp", "/arm-io/dcp/iop-dcp-nub", false);
-        if (ret)
-            return ret;
-        /* Never fatal: a refused external DCP only stays disabled. */
-        dt_set_t8142_dcpexts();
-    }
-    return 0;
+    const char *vram_dcp = (chip_id == T8103 && t8103_dcpext_live)
+                               ? "dcpext"
+                               : (disp_cfg ? disp_cfg->dcp_alias : "dcp");
+    return dt_vram_reserved_region(vram_dcp, "disp0");
 }
 
 /* PMP DEVICE DVFS START */
@@ -11107,7 +11198,7 @@ static int dt_setup_sio(void)
 #define T8132_AOP_DAPF_WINDOWS 16
 
 /*
- * The J713 AOP firmware reaches its DAPF windows (MMIO) through its DART at
+ * The T8132 AOP firmware reaches its DAPF windows (MMIO) through its DART at
  * their physical addresses: reserve them there, so that the OS maps them in
  * the AOP's DART before it starts the firmware.
  */
@@ -11145,22 +11236,22 @@ static int dt_reserve_t8132_aop_windows(const char *path)
 }
 
 /*
- * J713 and J604: iBoot leaves the AOP halted, its DART's DAPF empty, its
- * external code (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at
- * a new one every boot. When the OS asks for the AOP's handoff, program the
- * DAPF, then reserve both segments at the IOVAs the firmware uses (their remap
- * addresses: EC0p for __ETEXT, the physical address for __OS_LOG) and the
- * DAPF windows. Without all of it the firmware cannot run, so on any failure
- * the AOP is disabled.
+ * T8132: iBoot leaves the AOP halted, its DART's DAPF empty, its external code
+ * (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at a new one
+ * every boot; the 27.2 firmware adds its external data (__EDATA) after
+ * __ETEXT. When the OS tree asks for the AOP's handoff, program the DAPF, then
+ * reserve the DRAM segments at the IOVAs the firmware uses (their remap
+ * addresses: EC0p for __ETEXT and the address after it for __EDATA, the
+ * physical address for __OS_LOG) and the DAPF windows. The board does not
+ * matter, only the tree's request, the halted AOP and the ADT's segments and
+ * DAPF instance; the J713, J604 and J773g (whose headphone jack and speaker
+ * run on the AOP) all state the same contract. Without all of it the firmware
+ * cannot run, so on any failure the AOP is disabled.
  */
 static int dt_set_t8132_aop(const char *path)
 {
     const char *why;
     int node;
-
-    if (fdt_node_check_compatible(dt, 0, "apple,j713") &&
-        fdt_node_check_compatible(dt, 0, "apple,j604"))
-        return 0; /* No other M4 board's AOP handoff is qualified. */
 
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen < 0 ||
@@ -12240,7 +12331,8 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
 
     int acnt = 0, phcnt = 0;
     u64 *addrs = calloc(max_devs, sizeof(u64));
-    u32 *phandles = calloc(max_devs * 5, sizeof(u32)); // Allow up to 5 extra nodes per device
+    int max_phandles = max_devs * 5; // Allow up to 5 extra nodes per device
+    u32 *phandles = calloc(max_phandles, sizeof(u32));
     if (!addrs || !phandles)
         bail_cleanup("FDT: out of memory\n");
 
@@ -12267,7 +12359,7 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
     ADT_FOREACH_CHILD(adt, node)
     {
         const char *name = adt_get_name(adt, node);
-        if (strncmp(name, adt_prefix, adt_prefix_len))
+        if (!name || strncmp(name, adt_prefix, adt_prefix_len))
             continue;
 
         if (name[adt_prefix_len] && (name[adt_prefix_len] < '0' || name[adt_prefix_len] > '9'))
@@ -12321,11 +12413,10 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (status && !strcmp(status, "disabled"))
                 continue;
 
-            const fdt64_t *reg = fdt_getprop(dt, node, "reg", NULL);
-            if (!reg)
+            u64 addr;
+            if (!dt_reg_address(dt, soc, node, &addr))
                 bail_cleanup("FDT: failed to get reg property of %s\n", name);
-
-            u64 addr = dt_translate(ranges, reg);
+            addr = dt_translate_address(ranges, addr);
 
             int i;
             for (i = 0; i < acnt; i++)
@@ -12334,25 +12425,31 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (i < acnt)
                 continue;
 
-            int iommus_size;
-            const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &iommus_size);
-            if (iommus) {
-                if (iommus_size & 7 || iommus_size > 4 * 8) {
-                    printf("FDT: bad iommus property for %s/%s\n", path, name);
-                } else {
-                    for (int i = 0; i < iommus_size / 8; i++)
-                        phandles[phcnt++] = fdt32_ld(&iommus[i * 2]);
+            /*
+             * Its DARTs and PHYs, once each: devices share them, and the payload's tree decides
+             * how many missing devices there are, so the list must not outgrow its allocation.
+             */
+            static const char *const supplier_props[] = {"iommus", "phys"};
+            for (size_t p = 0; p < ARRAY_SIZE(supplier_props); p++) {
+                int refs_size;
+                const fdt32_t *refs = fdt_getprop(dt, node, supplier_props[p], &refs_size);
+                if (!refs)
+                    continue;
+                if (refs_size & 7 || refs_size > 4 * 8) {
+                    printf("FDT: bad %s property for %s/%s\n", supplier_props[p], path, name);
+                    continue;
                 }
-            }
-
-            int phys_size;
-            const fdt32_t *phys = fdt_getprop(dt, node, "phys", &phys_size);
-            if (phys) {
-                if (phys_size & 7 || phys_size > 4 * 8) {
-                    printf("FDT: bad phys property for %s/%s\n", path, name);
-                } else {
-                    for (int i = 0; i < phys_size / 8; i++)
-                        phandles[phcnt++] = fdt32_ld(&phys[i * 2]);
+                for (int i = 0; i < refs_size / 8; i++) {
+                    u32 supplier = fdt32_ld(&refs[i * 2]);
+                    int j = 0;
+                    while (j < phcnt && phandles[j] != supplier)
+                        j++;
+                    if (j < phcnt)
+                        continue;
+                    if (phcnt >= max_phandles)
+                        bail_cleanup("FDT: too many suppliers of missing %s/%s* devices\n", path,
+                                     dt_prefix);
+                    phandles[phcnt++] = supplier;
                 }
             }
 
@@ -12758,7 +12855,7 @@ static int dt_set_t8132_lifecycle(void)
     ADT_FOREACH_CHILD(adt, bus)
     {
         const char *name = adt_get_name(adt, bus);
-        if (strncmp(name, "nub-spmi", 8) && strncmp(name, "spmi", 4))
+        if (!name || (strncmp(name, "nub-spmi", 8) && strncmp(name, "spmi", 4)))
             continue;
 
         int dev = bus;
