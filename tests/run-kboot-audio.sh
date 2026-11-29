@@ -80,6 +80,20 @@ expect() { # expect <scenario>: the amp lines that scenario must give (tree orde
         amp 40 $BOP $DCB $R0 $Z0
         amp 42 $BOP $DCB $R2 $Z2
         amp 41 $BOP $DCB $R1 $Z1 ;;
+    card-masks-agree|card-masks-agree-t8122|card-codecs-not-bare|card-mask-not-zero-mode)
+        expect group ;;
+    card-mask-short-rows) expect short-speaker-config ;;
+    # One amp's row contradicting the card (or two dai-links disagreeing on its mask) costs the
+    # whole group its rows, stale copies included: the card's masks apply to every amp
+    card-mask-contradicts|card-mask-contradicts-t8122|card-masks-two-links-disagree|card-codec-unit-address|j613)
+        amp 40 $BOP $DCB $R0 -
+        amp 42 $BOP $DCB $R2 -
+        amp 41 $BOP $DCB $R1 - ;;
+    j613-four-amps) # tree order 0x40 0x42 0x41 0x43; the unmasked tweeters lose their rows too
+        amp 40 $BOP $DCB $R0 -
+        amp 42 $BOP $DCB $R2 -
+        amp 41 $BOP $DCB $R1 -
+        amp 43 $BOP $DCB f0f1f2f3 - ;;
     no-dcblocker) # as on the 14"/16" M1 Pro/Max, whose ADT has no DC blocker setting
         amp 40 $BOP - $R0 $Z0
         amp 42 $BOP - $R2 $Z2
