@@ -22,6 +22,7 @@ Failure model recorded before changing src/kboot_atc.c:
 """
 
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -511,9 +512,10 @@ def host_atc(tmp_path_factory):
     # as long/unsigned long, colliding with src/types.h's u64/s64 typedefs. Pre-include a host-safe
     # copy so TYPES_H is set before src/kboot_atc.h pulls in src/types.h.
     types_h = (REPO / "src/types.h").read_text()
-    for line in ("typedef u64 uintptr_t;\n", "typedef s64 ptrdiff_t;\n", "typedef s64 ssize_t;\n"):
-        assert line in types_h
-        types_h = types_h.replace(line, "")
+    # Accept either spelling (u64/s64 or the compiler's __UINTPTR_TYPE__/__PTRDIFF_TYPE__).
+    for name in ("uintptr_t", "ptrdiff_t", "ssize_t"):
+        types_h, count = re.subn(rf"^typedef [A-Za-z0-9_]+ {name};\n", "", types_h, flags=re.M)
+        assert count == 1, name
     types_h = types_h.replace("#include <stdint.h>\n", "#include <stdint.h>\n#include <sys/types.h>\n", 1)
     (src / "types.h").write_text(types_h)
     (src / "harness.c").write_text(HARNESS)
