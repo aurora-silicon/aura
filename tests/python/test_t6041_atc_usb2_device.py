@@ -61,6 +61,17 @@ void *adt = (void *)1;
 u32 chip_id;
 u32 board_id;
 
+/* kboot_atc.c's T6050 ATC0 policy asks whether this is a debug boot: never here. */
+bool aura_debug_enabled(void)
+{
+    return false;
+}
+
+bool aura_console_enabled(void)
+{
+    return false;
+}
+
 void host_mmio(u64 addr)
 {
     fprintf(stderr, "unexpected MMIO access at 0x%llx\n", (unsigned long long)addr);
