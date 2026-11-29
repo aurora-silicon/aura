@@ -40,3 +40,12 @@ def test_full_speed_request_is_session_scoped():
     cdc = (REPO / "src/usb_cdc.c").read_text()
     for name in ("usb_cdc_cancel", "usb_cdc_cleanup"):
         assert "usb_dwc3_usb2_full_speed = false;" in function(cdc, name), name
+
+
+def test_full_speed_request_consumed_by_the_explicit_start():
+    cdc = (REPO / "src/usb_cdc.c").read_text()
+    poll = function(cdc, "usb_cdc_poll")
+    start = poll.index("usb_cdc_link_start(cdc_set_step, false)")
+    clear = poll.index("usb_dwc3_usb2_full_speed = false;", start)
+    # Cleared on success and on every failure exit, including a refused start (USB0 owned).
+    assert clear < poll.index("goto usb2_failed", start)

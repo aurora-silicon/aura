@@ -103,7 +103,11 @@ void usb_cdc_poll(void)
         /* Consume once before touching hardware. Never retry failed setup. */
         cdc.state = USB_CDC_FAILED;
         cdc.step = 1;
-        if (usb_cdc_link_start(cdc_set_step, false))
+        int started = usb_cdc_link_start(cdc_set_step, false);
+        /* usb_dwc3_init() has consumed the speed request, or the start was refused (USB0
+         * already owned) and it never ran: either way it must not reach a later init. */
+        usb_dwc3_usb2_full_speed = false;
+        if (started)
             goto usb2_failed;
         cdc.step = 5;
         if (tps6598x_foreach_hpm(cdc_usb2_hpm, cdc_usb2_route, NULL) != HPM_ACTION_STOP)
