@@ -1,0 +1,308 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * A scripted RTKit firmware behind a host ASC mailbox, for src/rtkit.c compiled on the host
+ * (tests/python/test_rtkit_boot_firmware.py). Time only moves when aura polls the mailbox, so a
+ * wait that never ends is caught by a step budget instead of hanging the test.
+ */
+#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+#include "fw.h"
+#include "stubs.h"
+
+void *adt;
+u32 chip_id = 0x6050;
+
+/* Message fields as the firmware sees them (the RTKit management protocol). */
+#define TYPE(v)       (((u64)(v)) << 52)
+#define MSG_TYPE(m)   (((m) >> 52) & 0xff)
+#define HELLO         1
+#define HELLO_ACK     2
+#define START_EP      5
+#define IOP_PWR       6
+#define IOP_PWR_ACK   7
+#define EPMAP         8
+#define AP_PWR        0xb
+#define EPMAP_DONE    BIT(51)
+#define PWR_ON        0x20
+#define PWR_QUIESCED  0x10
+#define EP_OSLOG      8
+#define OSLOG_TYPE(m) ((m) >> 56)
+
+struct fw fw;
+
+static u64 now_us;
+static unsigned long steps;
+
+static struct asc_message queue[64];
+static unsigned q_head, q_tail;
+
+static void fw_post(u32 ep, u64 msg)
+{
+    assert(q_tail - q_head < 64);
+    queue[q_tail++ % 64] = (struct asc_message){.msg0 = msg, .msg1 = ep};
+}
+
+u64 fw_now_us(void)
+{
+    return now_us;
+}
+
+void fw_reset(void)
+{
+    memset(&fw, 0, sizeof(fw));
+    q_head = q_tail = 0;
+    now_us = 0;
+    steps = 0;
+}
+
+/* Every endpoint the firmware asked to start was started: it may report IOP power now. */
+static void fw_maybe_power_on(void)
+{
+    if (fw.iop_on || (fw.started_eps | BIT(0)) != fw.epmap)
+        return;
+    if ((fw.mode & FW_OSLOG_REQUEST) && !fw.oslog_answered)
+        return;
+    fw.iop_on = true;
+    fw_post(0, TYPE(IOP_PWR_ACK) | PWR_ON);
+}
+
+static void fw_receive(const struct asc_message *m)
+{
+    assert(fw.n_sent < FW_MAX_LOG);
+    fw.sent[fw.n_sent].ep = m->msg1;
+    fw.sent[fw.n_sent++].msg = m->msg0;
+
+    if (m->msg1 == EP_OSLOG) {
+        if (OSLOG_TYPE(m->msg0) == 1) {
+            fw.oslog_answered = true;
+            fw_maybe_power_on();
+        } else if (OSLOG_TYPE(m->msg0) == 2) {
+            if (m->msg0 == fw.oslog_counter_msg)
+                fw.counter_echoed = true;
+        }
+        return;
+    }
+    if (m->msg1 != 0)
+        return;
+
+    switch (MSG_TYPE(m->msg0)) {
+        case IOP_PWR:
+            if ((m->msg0 & 0xffff) == 0x220)
+                fw_post(0, TYPE(HELLO) | (12UL << 16) | 11);
+            else
+                fw_post(0, TYPE(IOP_PWR_ACK) | (m->msg0 & 0xffff));
+            break;
+        case HELLO_ACK:
+            fw_post(0, TYPE(EPMAP) | EPMAP_DONE | fw.epmap);
+            break;
+        case START_EP: {
+            unsigned ep = (m->msg0 >> 32) & 0xff;
+            fw.started_eps |= BIT(ep);
+            if (ep == EP_OSLOG && (fw.mode & FW_OSLOG_REQUEST))
+                fw_post(EP_OSLOG, (1UL << 56) | (4UL << 36));
+            fw_maybe_power_on();
+            break;
+        }
+        case AP_PWR: {
+            u32 state = m->msg0 & 0xffff;
+            if (state == PWR_ON && (fw.mode & FW_OSLOG_COUNTER)) {
+                /* One cumulative channel-zero log counter, as a DCP sends after its start. */
+                fw.oslog_counter_msg = (2UL << 56) | 0x1234;
+                if (fw.mode & FW_OSLOG_OTHER_CHANNEL)
+                    fw.oslog_counter_msg |= 1UL << 32;
+                fw_post(EP_OSLOG, fw.oslog_counter_msg);
+            }
+            /* A firmware with a counter outstanding takes no AP quiesce notice. */
+            if (state == PWR_QUIESCED && (fw.mode & FW_OSLOG_COUNTER) &&
+                !(fw.mode & FW_OSLOG_OTHER_CHANNEL) && !fw.counter_echoed)
+                break;
+            fw.ap_state = state;
+            fw_post(0, TYPE(AP_PWR) | state);
+            break;
+        }
+    }
+}
+
+/* aura's side of the mailbox. */
+static void tick(void)
+{
+    now_us += 10;
+    if (++steps > 10000000UL) {
+        fprintf(stderr, "wait never ended (%lu polls, %lu us)\n", steps, (unsigned long)now_us);
+        exit(3);
+    }
+}
+
+bool asc_recv(asc_dev_t *asc, struct asc_message *msg)
+{
+    (void)asc;
+    tick();
+    if (q_head == q_tail)
+        return false;
+    *msg = queue[q_head++ % 64];
+    return true;
+}
+
+bool asc_recv_timeout(asc_dev_t *asc, struct asc_message *msg, u32 delay_usec)
+{
+    u64 end = now_us + delay_usec;
+    while (now_us < end)
+        if (asc_recv(asc, msg))
+            return true;
+    return false;
+}
+
+bool asc_send(asc_dev_t *asc, const struct asc_message *msg)
+{
+    (void)asc;
+    fw_receive(msg);
+    return true;
+}
+
+bool asc_can_recv(asc_dev_t *asc)
+{
+    (void)asc;
+    return q_head != q_tail;
+}
+
+bool asc_is_v8(asc_dev_t *asc)
+{
+    (void)asc;
+    return fw.mode & FW_V8_MAILBOX;
+}
+
+void asc_cpu_start(asc_dev_t *asc)
+{
+    (void)asc;
+    fw.cpu_running = true;
+}
+void asc_cpu_stop(asc_dev_t *asc)
+{
+    (void)asc;
+    fw.cpu_running = false;
+}
+bool asc_cpu_running(asc_dev_t *asc)
+{
+    (void)asc;
+    return fw.cpu_running;
+}
+bool asc_cpu_idle(asc_dev_t *asc)
+{
+    (void)asc;
+    return false;
+}
+void asc_i2a_enable(asc_dev_t *asc, bool on)
+{
+    (void)asc;
+    (void)on;
+}
+int asc_get_iop_node(asc_dev_t *asc)
+{
+    (void)asc;
+    return -1;
+}
+
+u64 timeout_calculate(u32 usec)
+{
+    return now_us + usec;
+}
+bool timeout_expired(u64 timeout)
+{
+    tick();
+    return now_us >= timeout;
+}
+void udelay(u32 usec)
+{
+    now_us += usec;
+}
+
+int debug_printf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(fw.log + fw.log_len, sizeof(fw.log) - fw.log_len, fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        fw.log_len = min(fw.log_len + (size_t)n, sizeof(fw.log) - 1);
+    return n;
+}
+
+int adt_path_offset(const void *a, const char *path)
+{
+    (void)a;
+    (void)path;
+    return -1;
+}
+bool adt_is_compatible(const void *a, int node, const char *c)
+{
+    (void)a;
+    (void)node;
+    (void)c;
+    return false;
+}
+
+/* The DCP's buffers: one host page per request, mapped 1:1 at a fixed I/O address. */
+static u8 dma_pool[8][SZ_16K] __attribute__((aligned(SZ_16K)));
+static unsigned dma_next;
+
+void *memalign(size_t align, size_t size)
+{
+    (void)align;
+    assert(size <= SZ_16K && dma_next < 8);
+    return dma_pool[dma_next++];
+}
+bool dart_has_failed(dart_dev_t *d)
+{
+    (void)d;
+    return false;
+}
+int dart_map(dart_dev_t *d, uintptr_t iova, void *b, size_t l)
+{
+    (void)d;
+    (void)iova;
+    (void)b;
+    (void)l;
+    return 0;
+}
+bool dart_unmap_checked(dart_dev_t *d, uintptr_t iova, size_t l)
+{
+    (void)d;
+    (void)iova;
+    (void)l;
+    return true;
+}
+void *dart_translate_range(dart_dev_t *d, uintptr_t iova, size_t l)
+{
+    (void)d;
+    (void)iova;
+    (void)l;
+    return NULL;
+}
+u64 iova_alloc(iova_domain_t *i, size_t sz)
+{
+    (void)i;
+    (void)sz;
+    return 0x100000UL * (dma_next + 1);
+}
+void iova_free(iova_domain_t *i, u64 a, size_t sz)
+{
+    (void)i;
+    (void)a;
+    (void)sz;
+}
+bool sart_add_allowed_region(sart_dev_t *s, void *p, size_t sz)
+{
+    (void)s;
+    (void)p;
+    (void)sz;
+    return true;
+}
+bool sart_remove_allowed_region(sart_dev_t *s, void *p, size_t sz)
+{
+    (void)s;
+    (void)p;
+    (void)sz;
+    return true;
+}
