@@ -544,7 +544,19 @@ next_stage:
     if (aura_trial_enabled() && wdt_arm_trial())
         printf("WDT: could not arm the trial watchdog\n");
 #if defined(CHAINLOADING) && defined(ESP_STAGE2)
-    /* A plain boot's next stage brings its own watchdog: leave the hardware as Stage 2 found it. */
+    /*
+     * A resume from hibernation (hib=1) hands to a kernel that must unfreeze its own devices
+     * before it can pet a watchdog; a step that wedges there would otherwise wait for the power
+     * button. Keep WD2 armed in reset mode across the hand-off, as a trial boot does: the kernel's
+     * driver finds it running and keeps it fed on a good resume, and a wedged one resets instead.
+     */
+    else if (kboot_hibernate_layout_requested() && wdt_arm_seconds(WDT_BOOT_SECONDS))
+        printf("WDT: could not arm the hibernation-resume watchdog\n");
+    else if (kboot_hibernate_layout_requested())
+        printf("WDT: hibernation-resume watchdog armed until the kernel takes it (%u s)\n",
+               WDT_BOOT_SECONDS);
+    /* A plain boot without hib=1 brings its own watchdog: leave the hardware as Stage 2 found it.
+     */
     else if (!aura_trial_enabled())
         wdt_disarm_boot();
 #endif
