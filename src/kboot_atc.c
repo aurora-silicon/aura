@@ -4,7 +4,9 @@
 
 #include "kboot_atc.h"
 #include "adt.h"
+#include "boot_options.h"
 #include "devicetree.h"
+#include "dockchannel_uart.h"
 #include "malloc.h"
 #include "pmgr.h"
 #include "utils.h"
@@ -1492,6 +1494,29 @@ static T6050_ATC_INIT void t6050_clear_atc(void *dt, int node)
         fdt_delprop(dt, node, t6050_atc_tunables[i].fdt_name);
 }
 
+/*
+ * Port 0 (the left-back port) is also the debug link: the DockChannel console a debug host reads
+ * and aura's USB proxy. Its tables are exported only when the device tree enables its PHY (the
+ * K boards; J714s leaves it disabled for its handoff group) and this is not a debug boot (the
+ * cases in which kboot keeps the console on the debug UART). On a debug boot the PHY gets no
+ * tables, so the Linux PHY driver does not bind and the port stays as the debug host left it.
+ */
+static T6050_ATC_INIT bool t6050_atc0_for_host(void *dt, int node)
+{
+    int len;
+    const char *status = fdt_getprop(dt, node, "status", &len);
+
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return false;
+    if (aura_debug_enabled() || aura_console_enabled())
+        return false;
+#ifdef DEBUGUSB_PROXY
+    if (dockchannel_uart_host_seen())
+        return false;
+#endif
+    return true;
+}
+
 /* All or nothing per port; on failure the PHY is left without tunables, as before. */
 static T6050_ATC_INIT void t6050_setup_atc(void *dt)
 {
@@ -1502,9 +1527,12 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
         const fdt32_t *index = fdt_getprop(dt, node, "apple,port-index", &len);
         u32 port = index && len == 4 ? fdt32_ld(index) : 0;
 
-        /* Port 0 carries aura's debug link: never describe it */
-        if (!port || port > 5)
+        if (!index || len != 4 || port > 5)
             continue;
+        if (!port && !t6050_atc0_for_host(dt, node)) {
+            printf("FDT: T6050 ATC0 kept for the debug link (disabled or a debug boot)\n");
+            continue;
+        }
         t6050_clear_atc(dt, node);
         bool ok = !t6050_export_atc(dt, node, port);
         if (!ok)
