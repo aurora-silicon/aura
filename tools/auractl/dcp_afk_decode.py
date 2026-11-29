@@ -32,7 +32,7 @@ PROBLEM = {1: "DVA not mapped", 2: "ring pointer out of range", 3: "bad entry ma
            4: "entry budget used up", 5: "bad ring header",
            6: "DART table outside guest RAM and pt-regions (val = PA)",
            7: "buffer page outside guest RAM (val = PA)"}
-KIND = {0: "qe", 1: "OOB-rx", 2: "OOB-tx"}
+KIND = {0: "qe", 1: "OOB-rx", 2: "OOB-tx", 3: "sio-setup", 4: "sio-shm", 5: "sio-issue"}
 QE_MAGIC = 0x20504F49
 HEXMAX = 4096  # payload bytes printed per line
 
