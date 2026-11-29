@@ -226,7 +226,7 @@ def t6050_host(tmp_path_factory):
     return build_host(tmp_path_factory.mktemp("t6050"), host_source="t6050_display_host.c")
 
 
-T6050_SCENARIOS = re.findall(r'^    \{"(t6050-[a-z0-9.-]+)", "',
+T6050_SCENARIOS = re.findall(r'^    \{"(t6050-[a-z0-9.-]+)",\s+"',
                              (ROOT / "tests/t6050_display_host.c").read_text(), re.M)
 T6050_ADOPTED = "dcp and disp0 are enabled already: the kernel adopts the internal DCP"
 T6050_REFUSED = "internal display handoff refused; the boot framebuffer keeps the panel"
