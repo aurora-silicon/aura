@@ -496,12 +496,12 @@ def host_atc(tmp_path_factory):
     (src / "kboot_atc.c").write_text(code)
     shutil.copy(REPO / "tests/t6030_host/utils.h", src / "utils.h")
     shutil.copy(REPO / "tests/t8122_display_host/malloc.h", src / "malloc.h")
-    # Host libc headers (especially macOS SDK) already define uintptr_t, ptrdiff_t, and ssize_t
-    # as long/unsigned long, colliding with src/types.h's u64/s64 typedefs. Pre-include a host-safe
-    # copy so TYPES_H is set before src/kboot_atc.h pulls in src/types.h.
+    # Pre-include a host-safe copy of src/types.h so TYPES_H is set before src/kboot_atc.h pulls in
+    # src/types.h. src/types.h now takes uintptr_t, ptrdiff_t and ssize_t from the compiler, which
+    # matches the host libc. Older trees spelled them as u64/s64, which collides with the host
+    # (macOS SDK) definitions, so drop those lines if they are still there.
     types_h = (REPO / "src/types.h").read_text()
     for line in ("typedef u64 uintptr_t;\n", "typedef s64 ptrdiff_t;\n", "typedef s64 ssize_t;\n"):
-        assert line in types_h
         types_h = types_h.replace(line, "")
     types_h = types_h.replace("#include <stdint.h>\n", "#include <stdint.h>\n#include <sys/types.h>\n", 1)
     (src / "types.h").write_text(types_h)
