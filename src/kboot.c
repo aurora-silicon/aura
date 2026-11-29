@@ -11121,7 +11121,7 @@ static int dt_setup_sio(void)
 #define T8132_AOP_DAPF_WINDOWS 16
 
 /*
- * The J713 AOP firmware reaches its DAPF windows (MMIO) through its DART at
+ * The T8132 AOP firmware reaches its DAPF windows (MMIO) through its DART at
  * their physical addresses: reserve them there, so that the OS maps them in
  * the AOP's DART before it starts the firmware.
  */
@@ -11180,14 +11180,18 @@ static int dt_set_t8132_aop_one(unsigned int unused)
 }
 
 /*
- * T8132: iBoot leaves the AOP halted, its DART's DAPF empty, its
- * external code (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at
- * a new one every boot. When the OS asks for the AOP's handoff, reserve both
+ * T8132: iBoot leaves the AOP halted, its DART's DAPF empty, its external code
+ * (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at a new one
+ * every boot; the 27.2 firmware adds its external data (__EDATA) after
+ * __ETEXT. When the OS tree asks for the AOP's handoff, reserve the DRAM
  * segments at the IOVAs the firmware uses (their remap addresses: EC0p for
- * __ETEXT, the physical address for __OS_LOG) and the DAPF windows, then
- * program the DAPF. Without all of it the firmware cannot run, so on any
- * failure the AOP is disabled, as it is when the tree enables the AOP without
- * asking for the handoff. Nothing here depends on the board.
+ * __ETEXT and the address after it for __EDATA, the physical address for
+ * __OS_LOG) and the DAPF windows, then program the DAPF. The board does not
+ * matter, only the tree's request, the halted AOP and the ADT's segments and
+ * DAPF instance; the J713, J604 and J773g (whose headphone jack and speaker
+ * run on the AOP) all state the same contract. Without all of it the firmware
+ * cannot run, so on any failure the AOP is disabled, as it is when the tree
+ * enables the AOP without asking for the handoff.
  */
 static int dt_set_t8132_aop(const char *path)
 {
