@@ -5659,7 +5659,9 @@ static int dt_set_ave(void)
  * its own CPU DART, dart-<ADT name>:
  *  - dart-ave0 (encoder 0 of the M1 Pro and later multi-encoder SoCs) is one of dapf.c's
  *    dapf_entries: one dapf_init_fdt() programmed is done, one it failed leaves its encoder off,
- *    and one it skipped (a tree without the "ave" alias, as on T6041) is programmed here;
+ *    and one it skipped (a tree without the "ave" alias, as on T6041, or the tree-less pass,
+ *    dapf_init_all_but_encoders(), which leaves every encoder's filter to this) is programmed
+ *    here;
  *  - dart-ave (the one encoder of the M2 through M5 and T8152) keeps the filter iBoot left
  *    (dapf_ave_filter_inherited());
  *  - every further encoder's (the M1 Max's second, the M1 Ultra's three more) is programmed here;
@@ -14875,7 +14877,7 @@ int kboot_boot(void *kernel)
             printf("FDT: free dt buffer space low, %u bytes left\n", dt_remain);
     }
     ret = (chip_id == T8142 || chip_id == T6041 || chip_id == T8132) ? dapf_init_fdt(dt)
-                                                                     : dapf_init_all();
+                                                                     : dapf_init_all_but_encoders();
     int ave_off = dt_set_ave_dapf();
     if (ave_off < 0) {
         printf("kboot: refusing handoff: a video encoder whose DART filter failed could not be "
