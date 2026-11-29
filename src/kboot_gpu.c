@@ -8,6 +8,7 @@
 #include "exception.h"
 #include "firmware.h"
 #include "gfx_fw_image_info.h"
+#include "heapblock.h"
 #include "kboot_gpu_t6031.h"
 #include "kboot_gpu_t8122_power.h"
 #include "kboot_t6031.h"
@@ -1245,7 +1246,8 @@ static int g15_set_opps(void *dt, u32 opps_ph, u32 count, u32 table_count, u32 c
  * microvolts, equal to the GPU's SRAM floor, taken as the CS/AFR SRAM floor. Only one die is
  * supported. Each becomes an OPP table (opp-hz, one opp-microvolt cell per die, no power) behind
  * the gpu node's apple,cs-opp or apple,afr-opp phandle, rebuilt like g15_set_opps() does the main
- * one.
+ * one. The T6050 G17C fill reads the same tables; on that part state 0 is an off state below the
+ * voltage floor (@off_state).
  */
 #define G15_AUX_MAX    16
 #define G15_AUX_MIN_HZ 10000000u /* CS and AFR idle at 24 MHz */
@@ -1260,7 +1262,8 @@ struct g15_aux {
     u64 sram_uv; /* the trailing value, 0 if the ADT has none */
 };
 
-static int g15_get_aux(void *dt, int gpu, int sgx, u32 dies, struct g15_aux *a)
+static AURA_XTEXT int g15_get_aux(void *dt, int gpu, int sgx, u32 dies, bool off_state,
+                                  struct g15_aux *a)
 {
     u64 hdr[2];
     u32 len = 0;
@@ -1282,8 +1285,9 @@ static int g15_get_aux(void *dt, int gpu, int sgx, u32 dies, struct g15_aux *a)
     for (u32 i = 0; i < a->count; i++) {
         memcpy(&a->uv[i], p + sizeof(hdr) + 16 * i, sizeof(u64));
         memcpy(&a->hz[i], p + sizeof(hdr) + 16 * i + 8, sizeof(u64));
-        if (a->uv[i] < G15_PS_MIN_MV * 1000 || a->uv[i] > G15_PS_MAX_MV * 1000 ||
-            a->hz[i] < G15_AUX_MIN_HZ || a->hz[i] > G15_PS_MAX_HZ)
+        if (((i || !off_state) && a->uv[i] < G15_PS_MIN_MV * 1000) ||
+            a->uv[i] > G15_PS_MAX_MV * 1000 || a->hz[i] < G15_AUX_MIN_HZ ||
+            a->hz[i] > G15_PS_MAX_HZ)
             bail("ADT: GPU: %s state %u has bad values (%lu Hz, %lu uV)\n", a->adt, i, a->hz[i],
                  a->uv[i]);
     }
@@ -1301,8 +1305,12 @@ static int g15_get_aux(void *dt, int gpu, int sgx, u32 dies, struct g15_aux *a)
     return 0;
 }
 
-/* The CS and AFR SRAM floor: the one both ADT tables end with, else the GPU's SRAM floor */
-static int g15_csafr_sram(const struct g15_aux aux[2], u32 gpu_floor_uv, u32 *out)
+/*
+ * The CS and AFR SRAM floor: the one both ADT tables end with, else, where @gpu_floor says the
+ * part's layout allows it (G15C: the tables' floor equals the GPU's), the GPU's SRAM floor
+ */
+static AURA_XTEXT int g15_csafr_sram(const struct g15_aux aux[2], bool gpu_floor, u32 gpu_floor_uv,
+                                     u32 *out)
 {
     if (aux[0].sram_uv && aux[1].sram_uv) {
         if (aux[0].sram_uv != aux[1].sram_uv)
@@ -1310,6 +1318,8 @@ static int g15_csafr_sram(const struct g15_aux aux[2], u32 gpu_floor_uv, u32 *ou
                  aux[1].sram_uv);
         *out = aux[0].sram_uv;
     } else if (!aux[0].sram_uv && !aux[1].sram_uv) {
+        if (!gpu_floor)
+            bail("ADT: GPU: neither the CS nor the AFR table has an SRAM floor\n");
         *out = gpu_floor_uv;
     } else {
         bail("ADT: GPU: only one of the CS and AFR tables has an SRAM floor\n");
@@ -2376,9 +2386,9 @@ static int dt_set_gpu_g15_inner(void *dt, const struct g15_soc *soc, bool armed)
     struct g15_aux aux[2] = {{.adt = "cs-perf-states", .dt = "apple,cs-opp"},
                              {.adt = "afr-perf-states", .dt = "apple,afr-opp"}};
     u32 csafr_sram_uv = 0;
-    if (soc->csafr && (!soc->power_props || g15_get_aux(dt, gpu, sgx, soc->dies, &aux[0]) ||
-                       g15_get_aux(dt, gpu, sgx, soc->dies, &aux[1]) ||
-                       g15_csafr_sram(aux, power_values.min_sram_uv, &csafr_sram_uv)))
+    if (soc->csafr && (!soc->power_props || g15_get_aux(dt, gpu, sgx, soc->dies, false, &aux[0]) ||
+                       g15_get_aux(dt, gpu, sgx, soc->dies, false, &aux[1]) ||
+                       g15_csafr_sram(aux, true, power_values.min_sram_uv, &csafr_sram_uv)))
         return -1;
 
     struct g15_region regions[G15_NUM_REGIONS];
@@ -3114,7 +3124,6 @@ struct g17_soc {
     const char *compat;           /* Linux compatible */
     const char *adt_compat;       /* the ADT's own compatible, also accepted */
     const char *name;             /* for the log */
-    u32 tables;                   /* perf-state-table-count, 0 for 1; OPPs from the first */
     bool firmware_data;           /* also hand over gfx-data/gfx1-data (the firmware __DATA) */
     bool data_span;               /* gfx-data..gfx1-data end as /reserved-memory/gpu-fw-data */
     bool (*firmware_known)(void); /* when true, /chosen gets firmware_profile_prop */
@@ -3189,14 +3198,6 @@ static const struct g17_soc g17_soc_t8142 = {
     .firmware_known = t8142_gpu_firmware_known,
     .firmware_profile_prop = "aurora,m5-gpu-firmware-profile",
     .firmware_profile = T8142_GPU_FIRMWARE_PROFILE,
-};
-
-/* M5 Max (G17C): four perf-state tables, the OPPs from the first, as m1n1 hands it over. */
-static const struct g17_soc g17_soc_t6050 = {
-    .compat = "apple,agx-t6050",
-    .adt_compat = "gpu,t6050",
-    .name = "T6050",
-    .tables = 4,
 };
 
 /*
@@ -3337,15 +3338,14 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     if (sgx < 0 || ADT_GETPROP(adt, sgx, "perf-state-count", &count) != sizeof(count) ||
         ADT_GETPROP(adt, sgx, "gpu-num-perf-states", &num_states) != sizeof(num_states) ||
         ADT_GETPROP(adt, sgx, "perf-state-table-count", &tables) != sizeof(tables) || count < 2 ||
-        count > G17_MAX_PERF_STATES || num_states != count - 1 ||
-        tables != (soc->tables ? soc->tables : 1))
+        count > G17_MAX_PERF_STATES || num_states != count - 1 || tables != 1)
         goto disable;
     /* The ADT's perf-state-count is the number of OPP entries the DT must have. */
     states = adt_getprop(adt, sgx, "perf-states", &len);
-    if (!states || len != tables * count * sizeof(*states))
+    if (!states || len != count * sizeof(*states))
         goto disable;
     sram = adt_getprop(adt, sgx, "perf-states-sram", &len);
-    if (!sram || len != tables * count * sizeof(*sram))
+    if (!sram || len != count * sizeof(*sram))
         goto disable;
     for (u32 i = 0; i < count; i++)
         if (states[i].volt > UINT32_MAX / 1000)
@@ -3602,7 +3602,7 @@ static u32 t6040_cluster_mw(u32 mv, u32 f_mhz, float leak, float active)
     return (u32)p;
 }
 
-static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
+static u32 t604x_cs_mw(u32 mv, u32 f_mhz, float leak, u64 cs_dyn_bits)
 {
     s32 m;
     float v = t6040_volts(mv, &m);
@@ -3617,7 +3617,7 @@ static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
     T6040_ROUND(i_static);
 
     double d = t6040_exp(t6040_f64(T6040_D_EXPONENT) * t6040_log((double)v));
-    d = d * t6040_f64(T6040_D_CS_DYN);
+    d = d * t6040_f64(cs_dyn_bits);
     T6040_ROUND(d);
     d = d * (double)f_mhz;
     T6040_ROUND(d);
@@ -3630,6 +3630,11 @@ static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
     float p = v * i;
     T6040_ROUND(p);
     return (u32)p;
+}
+
+static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
+{
+    return t604x_cs_mw(mv, f_mhz, leak, T6040_D_CS_DYN);
 }
 
 static int t6040_read32(u64 addr, u32 *val)
@@ -4011,28 +4016,114 @@ int dt_set_gpu_m4(void *dt);
 /*
  * T6041 (M4 Max).
  *
- * Publishes all verified per-unit and per-boot GPU handoff data (apple,t6041-handoff-version = 1):
+ * Publishes per-unit and per-boot GPU calibration handoff data (apple,t6041-handoff-version = 2):
  * - Operating points (16 OPPs, one voltage per cluster), CS and AFR tables, the six UAT/firmware
  *   regions (including optional 27.2 __DATA_SHARED_RO tail) and OS firmware version.
  * - Verified ADT hardware properties: /arm-io/sgx active-mcc-bit-vector (0x3f for 6 MCCs on J616C;
  *   accepts any nonzero 8-bit mask), gpu-perf-base-pstate (default 1), and the five GPU/SoC
  *   temperature-source rows (g0TR..g3TR, r0TR) from /arm-io/aon-ptd ptd_data_table.
+ * - Efuse leakage coefficients from 0x508374000 (verified live on J616C): four packed 14-bit
+ *   per-cluster core fields across 0xc10..0xc14 (bits 1..56, (raw + 1) * 1.5), shared 10-bit SRAM
+ *   across 0xc20..0xc24 (bits 24..33, (raw + 1) * 3.0, replicated across all four clusters),
+ *   13-bit CS at 0xc1c (bits 9..21, raw + 1), and 12-bit AFR at 0xc28 (bits 4..15, (raw + 1) *
+ *   1.5).
  * - Verified SGX registers (powering /arm-io/sgx around the reads and restoring every PMGR mode):
  *   the 40-bit enabled core mask (sgx+0xe01500..0xe01508, published as a u64 apple,core-mask on
- *   T6041 vs u32 on T6040), both 11-state performance maps (sgx+0xe01400 and sgx+0xe01480), and
- *   the relative frequency ladder computed from perf-states.
- *
- * Efuse leakage (apple,{core,sram,cs,afr}-leak-coef), apple,max-power-mw and apple,perf-relative-a
- * are intentionally NOT emitted yet (reserved for handoff version 2): while /arm-io/pmgr reg[46]
- * on J616C maps the same 0x508374000 efuse page as T6040, T6041 has four GPU clusters rather than
- * two so the exact bit offsets inside 0x508374c00..0x508374c40 and the T6041 CS dynamic power
- * constant must be read-verified on live J616C hardware rather than guessed from T6040.
+ *   T6041 vs u32 on T6040) and both 11-state performance maps (sgx+0xe01400 and sgx+0xe01480).
+ * - Computed power ceiling (apple,max-power-mw) and both relative performance ladders
+ *   (apple,perf-relative-a and apple,perf-relative-b) from the T6040 cluster power model and the
+ *   T6041 CS dynamic coefficient.
  *
  * The fill runs only when the device tree enables the GPU. Anything unexpected disables the GPU
  * node again, and the regions and handoff version stay unpublished unless everything succeeded.
  */
-#define T6041_CLUSTERS 4
-#define T6041_AON_ROWS 5
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+/*
+ * Stage 1 only chains Stage 2 to boot the OS and has no room below the DCP log buffer
+ * (aura-raw.ld) for the T6041 GPU calibration handoff. Leave an enabled T6041 GPU node disabled
+ * (and strip any stale handoff version) so a kernel booted without Stage 2 keeps the GPU off
+ * rather than running on an unfilled table.
+ */
+static int dt_set_gpu_t6041(void *dt)
+{
+    int gpu = fdt_path_offset(dt, "gpu");
+    if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6041"))
+        return 0;
+
+    const char *status = fdt_getprop(dt, gpu, "status", NULL);
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return 0;
+
+    int ret = fdt_delprop(dt, gpu, "apple,t6041-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
+    return fdt_setprop_string(dt, gpu, "status", "disabled") ? -1 : 0;
+}
+#else
+#define T6041_CLUSTERS     4
+#define T6041_AON_ROWS     5
+#define T6041_MAX_POWER_MW 250000U
+/*
+ * T6041 CS dynamic current coefficient (binary32 11.263f, 0x4134353f, widened to binary64),
+ * solved from the public 40-core T6041 reference (hw/t6041.rs + t6041-j575c.dts: 129,702 mW) and
+ * live 32-core J616C black-box measurements (113,169 mW); reproduces both power ceilings and full
+ * relative-A ladders exactly (exact-match binary32 interval [11.2619276, 11.2646637]).
+ */
+#define T6041_D_CS_DYN     0x402686a7e0000000ULL
+
+static int t6041_leakage_valid(float val)
+{
+    u32 bits;
+
+    memcpy(&bits, &val, sizeof(bits));
+    /*
+     * Positive finite binary32 in [1.0, 65536.0); mirrors the kernel calibration check as
+     * defense-in-depth alongside the zero/all-ones fuse rejection.
+     */
+    return bits >= 0x3f800000U && bits < 0x47800000U;
+}
+
+static int t6041_read_efuse(float core_leak[T6041_CLUSTERS], float sram_leak[T6041_CLUSTERS],
+                            float *cs_leak, float *afr_leak)
+{
+    static const u32 ef_off[6] = {0xc10, 0xc14, 0xc1c, 0xc20, 0xc24, 0xc28};
+    u32 ef[6];
+
+    for (int i = 0; i < 6; i++)
+        if (t6040_read32(T6040_EFUSE + ef_off[i], &ef[i]))
+            return -1;
+
+    u64 core_word = ((u64)ef[1] << 32) | ef[0];
+    u64 sram_word = ((u64)ef[4] << 32) | ef[3];
+    const u32 raw[7] = {
+        (u32)((core_word >> 1) & 0x3fff),
+        (u32)((core_word >> 15) & 0x3fff),
+        (u32)((core_word >> 29) & 0x3fff),
+        (u32)((core_word >> 43) & 0x3fff),
+        (u32)((sram_word >> 24) & 0x3ff),
+        (ef[2] >> 9) & 0x1fff,
+        (ef[5] >> 4) & 0xfff,
+    };
+    static const u32 raw_max[7] = {0x3fff, 0x3fff, 0x3fff, 0x3fff, 0x3ff, 0x1fff, 0xfff};
+    for (int i = 0; i < 7; i++)
+        if (raw[i] == 0 || raw[i] == raw_max[i])
+            return -1;
+
+    float sram = (float)(raw[4] + 1) * 3.0f;
+    float cs = (float)(raw[5] + 1);
+    float afr = (float)(raw[6] + 1) * 1.5f;
+    if (!t6041_leakage_valid(sram) || !t6041_leakage_valid(cs) || !t6041_leakage_valid(afr))
+        return -1;
+    for (int c = 0; c < T6041_CLUSTERS; c++) {
+        core_leak[c] = (float)(raw[c] + 1) * 1.5f;
+        if (!t6041_leakage_valid(core_leak[c]))
+            return -1;
+        sram_leak[c] = sram;
+    }
+    *cs_leak = cs;
+    *afr_leak = afr;
+    return 0;
+}
 
 static int t6041_aon_table(u32 out[T6041_AON_ROWS * 3])
 {
@@ -4069,7 +4160,7 @@ static int t6041_aon_table(u32 out[T6041_AON_ROWS * 3])
     return found == ((1U << T6041_AON_ROWS) - 1) ? 0 : -1;
 }
 
-static int dt_set_gpu_t6041(void *dt)
+static __attribute__((noinline)) int dt_set_gpu_t6041(void *dt)
 {
     int gpu = fdt_path_offset(dt, "gpu");
     if (gpu < 0)
@@ -4163,6 +4254,11 @@ static int dt_set_gpu_t6041(void *dt)
         t6040_opp_table(dt, gpu, "apple,afr-opp", aux[1]->count, sizeof(u32)) < 0)
         goto disable;
 
+    /* Read and validate efuse leakage before powering SGX. */
+    float core_leak[T6041_CLUSTERS], sram_leak[T6041_CLUSTERS], cs_leak, afr_leak;
+    if (t6041_read_efuse(core_leak, sram_leak, &cs_leak, &afr_leak))
+        goto disable;
+
     /*
      * The 40-bit core mask and A/B performance-state maps live in SGX MMIO (verified identical
      * offsets to T6040). Power /arm-io/sgx only around the reads and restore every PMGR mode.
@@ -4194,6 +4290,32 @@ static int dt_set_gpu_t6041(void *dt)
     if (!t6040_relative_frequencies(states, index_a, index_b, n, base_pstate, rel_b))
         goto disable;
 
+    /* Maximum power of each logical A state. State 0 stays at 0. */
+    u32 power[T6040_MAP_STATES] = {0};
+    for (int i = 1; i < n; i++) {
+        const struct perf_state *s = &states[index_a[i]];
+        u32 c = min((u32)i, (u32)aux[0]->count - 1);
+        u32 cs = t604x_cs_mw(aux[0]->states[c].volt / 1000, aux[0]->states[c].freq / 1000000,
+                             cs_leak, T6041_D_CS_DYN);
+        for (int j = 0; j < T6041_CLUSTERS; j++) {
+            /* A quarter of the CS power per cluster, truncated as in the reference tables. */
+            float r = (float)active[j] / 10.0f;
+            power[i] += t6040_cluster_mw(s[j * count].volt, s->freq / 1000000, core_leak[j], r) +
+                        cs / T6041_CLUSTERS;
+        }
+        /* A power ladder that falls would put the relative-A table above 100. */
+        if (power[i] < power[i - 1])
+            goto disable;
+    }
+
+    /* Keep the unpopulated selector slots explicit and zero in the handoff. */
+    u32 rel_a[T6040_OPPS] = {0};
+    u64 span_p = power[n - 1] - power[0];
+    if (!span_p || power[n - 1] > T6041_MAX_POWER_MW)
+        goto disable;
+    for (int i = 0; i < n; i++)
+        rel_a[i] = (u32)(100ULL * (power[i] - power[0]) / span_p);
+
     /* Everything is validated. Fill the GPU node, then publish the reserved regions last. */
     int opp;
     u32 i = 0;
@@ -4214,10 +4336,16 @@ static int dt_set_gpu_t6041(void *dt)
     if (gpu < 0 || firmware_set_fdt(dt, gpu, "apple,firmware-version", &os_firmware) ||
         fdt_setprop_u32(dt, gpu, "apple,active-mcc-bit-vector", active_mcc) ||
         t6040_set_u32s(dt, gpu, "apple,aon-table", aon_table, ARRAY_SIZE(aon_table)) ||
+        t6040_set_floats(dt, gpu, "apple,core-leak-coef", core_leak, T6041_CLUSTERS) ||
+        t6040_set_floats(dt, gpu, "apple,sram-leak-coef", sram_leak, T6041_CLUSTERS) ||
+        t6040_set_floats(dt, gpu, "apple,cs-leak-coef", &cs_leak, 1) ||
+        t6040_set_floats(dt, gpu, "apple,afr-leak-coef", &afr_leak, 1) ||
         t6040_set_u32s(dt, gpu, "apple,perf-map-a", index_a, count) ||
         t6040_set_u32s(dt, gpu, "apple,perf-map-b", index_b, count) ||
+        t6040_set_u32s(dt, gpu, "apple,perf-relative-a", rel_a, count) ||
         t6040_set_u32s(dt, gpu, "apple,perf-relative-b", rel_b, count) ||
         fdt_setprop_u32(dt, gpu, "apple,perf-base-pstate", base_pstate) ||
+        fdt_setprop_u32(dt, gpu, "apple,max-power-mw", power[n - 1]) ||
         fdt_setprop_u64(dt, gpu, "apple,core-mask", core_mask))
         goto disable;
 
@@ -4228,11 +4356,11 @@ static int dt_set_gpu_t6041(void *dt)
     }
 
     gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,t6041-handoff-version", 1))
+    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,t6041-handoff-version", 2))
         goto disable;
 
-    printf("FDT: GPU: T6041 cores %u+%u+%u+%u, MCC mask %#x, top state %u MHz, OS firmware %s\n",
-           active[0], active[1], active[2], active[3], active_mcc, states[count - 1].freq / 1000000,
+    printf("FDT: GPU: T6041 cores %u+%u+%u+%u, MCC mask %#x, max power %u mW, OS firmware %s\n",
+           active[0], active[1], active[2], active[3], active_mcc, power[n - 1],
            os_firmware.string);
     return 0;
 
@@ -4246,9 +4374,10 @@ disable:
     gpu = fdt_path_offset(dt, "gpu");
     if (gpu >= 0 && fdt_setprop_string(dt, gpu, "status", "disabled"))
         return -1;
-    printf("FDT: GPU: invalid T6041 ADT or SGX data, disabling GPU\n");
+    printf("FDT: GPU: invalid T6041 ADT, fuse or SGX data, disabling GPU\n");
     return 0;
 }
+#endif
 
 /*
  * T6050 G17S (M5 Pro: J714s on the 27.0 firmware, K116s on 27.2). iBoot loads both roles' __TEXT
@@ -4269,11 +4398,9 @@ disable:
  * builds are tried as before. The G17D build is tried only when the ADT puts GFX1's __TEXT right
  * after GFX's and the two reach 0xa8000, so its check reads no further than the loaded TEXT.
  */
-#define T6050_GPU_INIT    __attribute__((minsize, noinline, section(".init.t6050gpu")))
-#define T6050_GPU_TEXT_FN __attribute__((minsize, noinline))
-#define T6050_GPU_TEXT    0xa4000 /* G17S */
-#define T6050_GPU_TEXT_D  0xa8000 /* G17D, the largest */
-#define T6050_GPU_DATA    0x184000
+#define T6050_GPU_TEXT   0xa4000 /* G17S */
+#define T6050_GPU_TEXT_D 0xa8000 /* G17D, the largest */
+#define T6050_GPU_DATA   0x184000
 
 static const struct {
     const char *props[11], *resv[6], *on[7];
@@ -4371,7 +4498,7 @@ extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
  * this GPU, 0 if the ADT does not have the ranges, 1 if fw-text is none of the builds (normalized
  * as Linux's fwid does), and 2 plus the build's index if it is one of them.
  */
-static T6050_GPU_TEXT_FN int t6050_gpu_check(void *dt, u64 r[12])
+static AURA_XTEXT int t6050_gpu_check(void *dt, u64 r[12])
 {
     int gpu = kboot_fdt_path_exact(dt, "gpu");
     if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-g17s"))
@@ -4421,7 +4548,7 @@ static T6050_GPU_TEXT_FN int t6050_gpu_check(void *dt, u64 r[12])
 }
 
 /* Enables every node of t6050_gpu.on, in order, if they all exist */
-static T6050_GPU_INIT bool t6050_gpu_enable(void *dt)
+static AURA_XTEXT bool t6050_gpu_enable(void *dt)
 {
     for (int pass = 0; pass < 2; pass++)
         for (size_t i = 0; i < ARRAY_SIZE(t6050_gpu.on); i++) {
@@ -4436,19 +4563,22 @@ static T6050_GPU_INIT bool t6050_gpu_enable(void *dt)
  * This part's leakage calibration fuses: three words at 0x74198 in the PMGR window that starts at
  * 0x88300000 on the GPU's die (die 1 on J714s). Linux's driver applies a board's controller
  * configuration (J714s, J716c) only when they match the part it was made for, so they come from
- * the part.
+ * the part. Returns 0 once the words are written, 1 when the part's words are not available (no
+ * such window in the ADT, or the read faulted), and a negative value when the write failed.
  */
 #define T6050_GPU_LEAK_WINDOW 0x88300000
 #define T6050_GPU_LEAK_OFFSET 0x74198
 
-static T6050_GPU_TEXT_FN int t6050_gpu_leakage(void *dt)
+static AURA_XTEXT int t6050_gpu_leakage(void *dt, int gpu)
 {
     int path[8];
     u64 die, base, size;
+    if (gpu < 0)
+        return -1;
     if (adt_path_offset_trace(adt, "/arm-io/sgx", path) < 0 ||
         adt_get_reg(adt, path, "reg", 0, &die, NULL) ||
         adt_path_offset_trace(adt, "/arm-io/pmgr", path) < 0)
-        return -1;
+        return 1;
     for (int i = 0; !adt_get_reg(adt, path, "reg", i, &base, &size); i++) {
         if ((u32)base != T6050_GPU_LEAK_WINDOW || base >> 32 != die >> 32 ||
             size < T6050_GPU_LEAK_OFFSET + 12)
@@ -4458,13 +4588,13 @@ static T6050_GPU_TEXT_FN int t6050_gpu_leakage(void *dt)
         for (int j = 0; j < 3; j++)
             w[j] = read32(base + T6050_GPU_LEAK_OFFSET + 4 * j);
         if (g15_guard_end(before))
-            return -1;
+            return 1;
         printf("FDT: GPU: leakage calibration words %08x %08x %08x\n", w[0], w[1], w[2]);
         fdt32_t cells[3] = {cpu_to_fdt32(w[0]), cpu_to_fdt32(w[1]), cpu_to_fdt32(w[2])};
-        return fdt_setprop(dt, kboot_fdt_path_exact(dt, "gpu"), "apple,leakage-calibration-words",
-                           cells, sizeof(cells));
+        return fdt_setprop(dt, gpu, "apple,leakage-calibration-words", cells, sizeof(cells)) ? -1
+                                                                                             : 0;
     }
-    return -1;
+    return 1;
 }
 
 #ifdef ESP_STAGE2
@@ -4487,7 +4617,7 @@ static T6050_GPU_TEXT_FN int t6050_gpu_leakage(void *dt)
  */
 #define T6050_GPU_TABLES 2
 
-static T6050_GPU_TEXT_FN int t6050_gpu_opps(void *dt)
+static AURA_XTEXT int t6050_gpu_opps(void *dt)
 {
     int gpu = kboot_fdt_path_exact(dt, "gpu"), len;
     if (gpu < 0 || !fdt_getprop(dt, gpu, "operating-points-v2", NULL))
@@ -4567,7 +4697,7 @@ static T6050_GPU_TEXT_FN int t6050_gpu_opps(void *dt)
 }
 #endif
 
-static T6050_GPU_INIT int dt_set_gpu_t6050(void *dt)
+static AURA_XTEXT int dt_set_gpu_t6050(void *dt)
 {
     if (chip_id != T6050) {
         printf("ADT: GPU: unsupported chip!\n");
@@ -4595,7 +4725,7 @@ static T6050_GPU_INIT int dt_set_gpu_t6050(void *dt)
     int gpu = kboot_fdt_path_exact(dt, "gpu");
     if (gpu < 0 || firmware_set_fdt(dt, gpu, "apple,firmware-version", &os_firmware))
         printf("FDT: GPU: T6050: no apple,firmware-version for the driver\n");
-    if (t6050_gpu_leakage(dt))
+    if (t6050_gpu_leakage(dt, gpu))
         printf("FDT: GPU: no leakage calibration words; the driver's generic configuration\n");
 #ifdef ESP_STAGE2
     int opps = t6050_gpu_opps(dt);
@@ -4605,13 +4735,477 @@ static T6050_GPU_INIT int dt_set_gpu_t6050(void *dt)
     return 0;
 }
 
-/* M5 Max (G17C): the handoff as on the other G17 parts, then this part's leakage words */
-static T6050_GPU_INIT int dt_set_gpu_g17c(void *dt)
+/*
+ * T6050 G17C (M5 Max, one die). iBoot preloads both roles (gfx-asc GFX, gfx1-asc GFX1) and leaves
+ * the UAT ranges empty; each role publishes its own kernel root while it boots. The device tree
+ * describes the GPU as an apple,agx-g17c node, found through the "gpu" alias or, in a tree without
+ * the alias, by that compatible. This fills the six reservations from the ADT, and the hardware
+ * data the firmware's InitData takes from it: the OPP table (core and SRAM voltage per cluster),
+ * the AFR and CS tables, the CS/AFR SRAM floor and the AON power-telemetry records. The ADT gives
+ * the number of states and clusters, and every DT table must have that shape. It names the boot
+ * firmware, sets the leakage calibration words and enables what the GPU node names: its power
+ * domains (each after the domains it depends on), its mailboxes and the GPU, the GPU last.
+ *
+ * The GPU node is marked disabled first, so no later failure needs room in the tree. Everything
+ * else is checked before anything is written, and the writes go to a copy of the tree that
+ * replaces it only when every one succeeded: a mismatch or a failed write leaves the GPU disabled
+ * and the rest of the tree as it was. The leakage calibration words are the one optional
+ * property: where the part's fuse window is not in the ADT or cannot be read, the fill goes on
+ * without them, removes any the tree carries, and the driver uses its generic configuration. The
+ * GPU, CS and AFR OPP tables must be three separate tables.
+ */
+#define T6050_G17C_CLUSTERS_MAX 8 /* bounds the per-cluster cells; the ADT gives the count */
+#define T6050_G17C_AON          3
+#define T6050_G17C_DEPS         8
+
+/* Every OPP of an OPP table: opp-hz and an opp-microvolt of `cells` cells, `count` of them. */
+static AURA_XTEXT int t6050_g17c_opp_shape(void *dt, int table, u32 count, u32 cells, bool sram)
 {
-    int ret = dt_set_gpu_g17(dt, &g17_soc_t6050);
-    if (!ret && t6050_gpu_leakage(dt))
+    int opp, opps = 0, len;
+    if (table < 0)
+        return -1;
+    fdt_for_each_subnode(opp, dt, table)
+    {
+        if (++opps > (int)count || !fdt_getprop(dt, opp, "opp-hz", &len) || len != sizeof(u64) ||
+            !fdt_getprop(dt, opp, "opp-microvolt", &len) || len != (int)(cells * sizeof(u32)))
+            return -1;
+        if (sram && (!fdt_getprop(dt, opp, "opp-microvolt-sram", &len) ||
+                     len != (int)(cells * sizeof(u32))))
+            return -1;
+    }
+    return opps == (int)count ? 0 : -1;
+}
+
+static const struct {
+    const char *name; /* /arm-io/sgx <name>-base and <name>-size */
+    const char *path;
+} t6050_g17c_uat[] = {
+    {"gfx-handoff", "/reserved-memory/uat-handoff"},
+    {"gfx-shared-l2-region", "/reserved-memory/uat-l2-pagetables"},
+    {"gfx-shared-region", "/reserved-memory/uat-pagetables"},
+    {"gpu-region", "/reserved-memory/uat-ttbs"},
+};
+
+static AURA_XTEXT int t6050_g17c_sgx_range(int sgx, const char *name, u64 *base, u64 *size)
+{
+    char prop[64];
+    snprintf(prop, sizeof(prop), "%s-base", name);
+    if (ADT_GETPROP(adt, sgx, prop, base) != sizeof(u64))
+        return -1;
+    snprintf(prop, sizeof(prop), "%s-size", name);
+    if (ADT_GETPROP(adt, sgx, prop, size) != sizeof(u64))
+        return -1;
+    if (!*base || !*size || (*base & (SZ_16K - 1)) || (*size & (SZ_16K - 1)) ||
+        *base > UINT64_MAX - *size)
+        return -1;
+    return 0;
+}
+
+/* A role's three segments (__TEXT, __DATA, __DATA_SHARED_RO), which must match its sgx data
+ * properties. */
+static AURA_XTEXT const struct adt_segment_ranges *t6050_g17c_segments(const char *asc_path,
+                                                                       int sgx, const char *role)
+{
+    u32 len;
+    int asc = adt_path_offset(adt, asc_path);
+    if (asc < 0)
+        return NULL;
+    const struct adt_segment_ranges *seg = adt_getprop(adt, asc, "segment-ranges", &len);
+    if (!seg || len != 3 * sizeof(*seg))
+        return NULL;
+    char name[48];
+    u64 base, size;
+    snprintf(name, sizeof(name), "%s-data", role);
+    if (t6050_g17c_sgx_range(sgx, name, &base, &size) || seg[1].phys != base || seg[1].size != size)
+        return NULL;
+    snprintf(name, sizeof(name), "%s-data-shared-ro", role);
+    if (t6050_g17c_sgx_range(sgx, name, &base, &size) || seg[2].phys != base || seg[2].size != size)
+        return NULL;
+    /* __DATA runs straight into __DATA_SHARED_RO; __TEXT sits elsewhere, with the other role's. */
+    if (seg[1].phys + seg[1].size != seg[2].phys || !seg[0].phys || !seg[0].size ||
+        (seg[0].phys & (SZ_16K - 1)) || (seg[0].size & (SZ_16K - 1)) ||
+        seg[0].phys > UINT64_MAX - seg[0].size)
+        return NULL;
+    return seg;
+}
+
+/*
+ * The AON power-telemetry records the GPU firmware is given, two GPU and one AFR identifier, looked
+ * up in /arm-io/aon-ptd's ptd_data_table: 12-byte records, a FourCC stored little-endian then two
+ * words. out[] gets FourCC, word 1, word 2 for each, in this order.
+ */
+static AURA_XTEXT int t6050_g17c_aon(u32 out[T6050_G17C_AON * 3])
+{
+    static const char names[T6050_G17C_AON][5] = {"g0TR", "g1TR", "r0TR"};
+    u32 len;
+    int node = adt_path_offset(adt, "/arm-io/aon-ptd");
+    const u8 *table = node < 0 ? NULL : adt_getprop(adt, node, "ptd_data_table", &len);
+    if (!table || !len || len % 12)
+        bail("ADT: GPU: T6050 aon-ptd ptd_data_table missing or not 12-byte records\n");
+    for (u32 n = 0; n < T6050_G17C_AON; n++) {
+        const char *name = names[n];
+        u32 fourcc = (u32)name[0] << 24 | (u32)name[1] << 16 | (u32)name[2] << 8 | (u32)name[3];
+        bool found = false;
+        for (u32 r = 0; r < len / 12; r++) {
+            u32 rec[3];
+            memcpy(rec, table + 12 * r, sizeof(rec));
+            if (rec[0] != fourcc)
+                continue;
+            if (found)
+                bail("ADT: GPU: T6050 AON record %s appears twice\n", name);
+            found = true;
+            memcpy(&out[3 * n], rec, sizeof(rec));
+        }
+        if (!found)
+            bail("ADT: GPU: T6050 AON record %s missing\n", name);
+    }
+    return 0;
+}
+
+/*
+ * Appends to ph[], once each, the providers that node's `prop` names (each entry a phandle and as
+ * many argument cells as the provider's `cells` property says), each after the power domains it
+ * names itself.
+ */
+static AURA_XTEXT int t6050_g17c_deps(void *dt, int node, const char *prop, const char *cells,
+                                      u32 ph[T6050_G17C_DEPS], u32 *n, int depth)
+{
+    int len, clen;
+    const fdt32_t *list = fdt_getprop(dt, node, prop, &len);
+    if (!list)
+        return 0;
+    if (depth > 4 || len % sizeof(*list))
+        return -1;
+    for (int i = 0; i < len / (int)sizeof(*list); i++) {
+        u32 p = fdt32_ld(&list[i]);
+        int provider = fdt_node_offset_by_phandle(dt, p);
+        const fdt32_t *args = provider < 0 ? NULL : fdt_getprop(dt, provider, cells, &clen);
+        if (!args || clen != sizeof(*args) ||
+            fdt32_ld(args) >= (u32)(len / (int)sizeof(*list) - i) ||
+            t6050_g17c_deps(dt, provider, "power-domains", "#power-domain-cells", ph, n, depth + 1))
+            return -1;
+        i += fdt32_ld(args);
+        u32 j = 0;
+        while (j < *n && ph[j] != p)
+            j++;
+        if (j == *n) {
+            if (*n == T6050_G17C_DEPS)
+                return -1;
+            ph[(*n)++] = p;
+        }
+    }
+    return 0;
+}
+
+/*
+ * The "gpu" alias's node if the tree has the alias, else the one apple,agx-g17c node. Either one
+ * takes this fill and its node shape. The alias is resolved by exact node names, so a sibling
+ * that shares a node's base name (soc@... next to soc) does not hide it. For aliased nodes, the
+ * one-table fill that came before took a G17C node only if it was also apple,agx-t6050 or
+ * gpu,t6050, which the binding does not allow (apple,agx-g17c comes only with apple,agx-g17s) and
+ * no aliased G17C node carries.
+ */
+static AURA_XTEXT int t6050_g17c_node(void *dt)
+{
+    int gpu;
+    if (fdt_get_alias(dt, "gpu")) {
+        gpu = kboot_fdt_path_exact(dt, "gpu");
+        return gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-g17c") ? -1 : gpu;
+    }
+    gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-g17c");
+    return gpu < 0 || fdt_node_offset_by_compatible(dt, gpu, "apple,agx-g17c") >= 0 ? -1 : gpu;
+}
+
+static AURA_XTEXT bool t6050_g17c_applies(void *dt)
+{
+    return t6050_g17c_node(dt) >= 0 ||
+           (!fdt_get_alias(dt, "gpu") &&
+            fdt_node_offset_by_compatible(dt, -1, "apple,agx-g17c") >= 0);
+}
+
+/*
+ * Keeps the GPU node from the OS until the fill has succeeded: marks it disabled in the tree before
+ * anything else, so that no later failure needs room. A node already disabled needs no write. In
+ * a tree without room even for that, the node is removed: the OS must not take a G17C node with
+ * the tree's placeholder operating points. Returns 1 when the node is gone.
+ */
+static AURA_XTEXT int t6050_g17c_hold(void *dt, int gpu)
+{
+    int len;
+    const char *status = fdt_getprop(dt, gpu, "status", &len);
+    if (status && len == sizeof("disabled") && !memcmp(status, "disabled", len))
+        return 0;
+    if (!fdt_setprop_string(dt, gpu, "status", "disabled"))
+        return 0;
+    printf("FDT: GPU: T6050 no room to mark the G17C node disabled: removed it\n");
+    return fdt_del_node(dt, gpu) ? -1 : 1;
+}
+
+static AURA_XTEXT int dt_set_gpu_g17c(void *dt)
+{
+    int gpu = t6050_g17c_node(dt);
+    if (gpu < 0) {
+        /* An unaliased tree with multiple G17C nodes is ambiguous: keep every candidate off. */
+        if (!fdt_get_alias(dt, "gpu")) {
+            bool any = false;
+            for (int off = -1;
+                 (off = fdt_node_offset_by_compatible(dt, off, "apple,agx-g17c")) >= 0;) {
+                int r = t6050_g17c_hold(dt, off);
+                if (r < 0)
+                    return -1;
+                any = true;
+                if (r > 0)
+                    off = -1;
+            }
+            if (any)
+                printf("FDT: GPU: T6050 multiple apple,agx-g17c nodes without gpu alias: left "
+                       "disabled\n");
+        }
+        return 0;
+    }
+    int held = t6050_g17c_hold(dt, gpu);
+    if (held)
+        return held < 0 ? -1 : 0;
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    u32 count, tables, len, dies = 1;
+    /* One die; a two-die part is not described here. The ADT sizes the tables, within bounds. */
+    if (arm_io >= 0 && ADT_GETPROP(adt, arm_io, "die-count", &dies) < 0)
+        dies = 1;
+    if (dies != 1 || sgx < 0 ||
+        ADT_GETPROP(adt, sgx, "perf-state-count", &count) != sizeof(count) ||
+        ADT_GETPROP(adt, sgx, "perf-state-table-count", &tables) != sizeof(tables) || count < 2 ||
+        count > G17_MAX_PERF_STATES || !tables || tables > T6050_G17C_CLUSTERS_MAX) {
+        printf("FDT: GPU: T6050 G17C is not one die with 2 to %d sgx perf states in 1 to %d "
+               "cluster tables\n",
+               G17_MAX_PERF_STATES, T6050_G17C_CLUSTERS_MAX);
+        goto disable;
+    }
+    /*
+     * perf-states holds every cluster's table, one after another; their frequencies must agree.
+     * State 0 is the off state (125 mV on T6050), so only the active states have a voltage floor.
+     */
+    const struct perf_state *states = adt_getprop(adt, sgx, "perf-states", &len);
+    if (!states || len != count * tables * sizeof(*states))
+        goto disable;
+    for (u32 j = 0; j < tables; j++)
+        for (u32 i = 0; i < count; i++) {
+            u32 freq = states[j * count + i].freq;
+            u32 volt = states[j * count + i].volt;
+            if (freq != states[i].freq || (!i && freq) ||
+                (i && (freq < G15_PS_MIN_HZ || freq > G15_PS_MAX_HZ ||
+                       freq > states[count - 1].freq || volt < G15_PS_MIN_MV)) ||
+                volt > G15_PS_MAX_MV) {
+                printf("FDT: GPU: T6050 sgx perf state %u of cluster %u has bad values (%u Hz, "
+                       "%u mV)\n",
+                       i, j, freq, volt);
+                goto disable;
+            }
+        }
+
+    int table;
+    {
+        int ph_len;
+        const fdt32_t *opp_ph = fdt_getprop(dt, gpu, "operating-points-v2", &ph_len);
+        if (!opp_ph || ph_len != sizeof(*opp_ph))
+            goto disable;
+        table = fdt_node_offset_by_phandle(dt, fdt32_ld(opp_ph));
+        if (t6050_g17c_opp_shape(dt, table, count, tables, true)) {
+            printf("FDT: GPU: T6050 GPU OPP table is not %u states of %u core and SRAM voltages\n",
+                   count, tables);
+            goto disable;
+        }
+    }
+
+    /* perf-states-sram has perf-states' shape, one table per cluster at the same frequencies (the
+     * kernel takes lane j's SRAM voltage from table j). perf-states-sram1..3 are separate tables
+     * nothing consumes. The active states have the voltage floor, as in perf-states. */
+    const struct perf_state *sram = adt_getprop(adt, sgx, "perf-states-sram", &len);
+    if (!sram || len != count * tables * sizeof(*sram)) {
+        printf("FDT: GPU: T6050 sgx perf-states-sram missing or not %u x %u states\n", count,
+               tables);
+        goto disable;
+    }
+    for (u32 j = 0; j < count * tables; j++)
+        if (sram[j].freq != states[j].freq || !sram[j].volt ||
+            (j % count && sram[j].volt < G15_PS_MIN_MV) || sram[j].volt > G15_PS_MAX_MV) {
+            printf("FDT: GPU: T6050 sgx SRAM perf state %u of cluster %u has bad values (%u Hz, "
+                   "%u mV)\n",
+                   j % count, j / count, sram[j].freq, sram[j].volt);
+            goto disable;
+        }
+    /*
+     * The CS and AFR tables, as on G15C, with state 0 the off state. Their SRAM floor must come
+     * from the tables themselves: no T6050 layout establishes another table's value as theirs.
+     */
+    struct g15_aux aux[2] = {{.adt = "cs-perf-states", .dt = "apple,cs-opp"},
+                             {.adt = "afr-perf-states", .dt = "apple,afr-opp"}};
+    u32 csafr_sram_uv, aon[T6050_G17C_AON * 3];
+    if (g15_get_aux(dt, gpu, sgx, 1, true, &aux[0]) || g15_get_aux(dt, gpu, sgx, 1, true, &aux[1]))
+        goto disable;
+    for (int a = 0; a < 2; a++)
+        if (t6050_g17c_opp_shape(dt, fdt_node_offset_by_phandle(dt, aux[a].phandle), aux[a].count,
+                                 1, false)) {
+            printf("FDT: GPU: %s is not an OPP table of %u one-voltage states\n", aux[a].dt,
+                   aux[a].count);
+            goto disable;
+        }
+    /* Three separate tables: a table named twice would take one table's values over another's. */
+    {
+        int cs = fdt_node_offset_by_phandle(dt, aux[0].phandle);
+        int afr = fdt_node_offset_by_phandle(dt, aux[1].phandle);
+        if (cs == afr || cs == table || afr == table) {
+            printf("FDT: GPU: the GPU, CS and AFR OPP tables are not three separate tables\n");
+            goto disable;
+        }
+    }
+    if (g15_csafr_sram(aux, false, 0, &csafr_sram_uv) || t6050_g17c_aon(aon))
+        goto disable;
+    {
+        int plen;
+        const void *ph = fdt_getprop(dt, gpu, "apple,aon-ptd", &plen);
+        if (!ph || plen != (int)sizeof(aon) ||
+            !fdt_getprop(dt, gpu, "apple,csafr-min-sram-microvolt", &plen) || plen != sizeof(u32))
+            goto disable;
+    }
+
+    u64 base[ARRAY_SIZE(t6050_g17c_uat) + 2], size[ARRAY_SIZE(t6050_g17c_uat) + 2];
+    for (size_t i = 0; i < ARRAY_SIZE(t6050_g17c_uat); i++)
+        if (t6050_g17c_sgx_range(sgx, t6050_g17c_uat[i].name, &base[i], &size[i]) ||
+            fdt_path_offset(dt, t6050_g17c_uat[i].path) < 0) {
+            printf("FDT: GPU: T6050 sgx %s missing or unaligned\n", t6050_g17c_uat[i].name);
+            goto disable;
+        }
+    if (fdt_path_offset(dt, "/reserved-memory/gpu-fw-text") < 0 ||
+        fdt_path_offset(dt, "/reserved-memory/gpu-fw-data") < 0) {
+        printf("FDT: GPU: T6050 gpu-fw-text or gpu-fw-data reservation missing\n");
+        goto disable;
+    }
+
+    /* fw-text: GFX's __TEXT then GFX1's; fw-data: both roles' __DATA and __DATA_SHARED_RO, in that
+     * order. */
+    const struct adt_segment_ranges *gfx = t6050_g17c_segments("/arm-io/gfx-asc", sgx, "gfx");
+    const struct adt_segment_ranges *gfx1 = t6050_g17c_segments("/arm-io/gfx1-asc", sgx, "gfx1");
+    if (!gfx || !gfx1 || gfx[0].phys + gfx[0].size != gfx1[0].phys ||
+        gfx[2].phys + gfx[2].size != gfx1[1].phys) {
+        printf("FDT: GPU: T6050 firmware segments are not where the reservations expect\n");
+        goto disable;
+    }
+    const size_t text = ARRAY_SIZE(t6050_g17c_uat), data = text + 1;
+    base[text] = gfx[0].phys;
+    size[text] = gfx1[0].phys + gfx1[0].size - gfx[0].phys;
+    base[data] = gfx[1].phys;
+    size[data] = gfx1[2].phys + gfx1[2].size - gfx[1].phys;
+    for (size_t i = 0; i < ARRAY_SIZE(base); i++)
+        for (size_t j = 0; j < i; j++)
+            if (base[i] < base[j] + size[j] && base[j] < base[i] + size[i])
+                goto disable;
+
+    /* What the GPU node names: its power domains, then its mailboxes (after theirs). */
+    u32 deps[T6050_G17C_DEPS], ndeps = 0;
+    int bad = t6050_g17c_deps(dt, gpu, "power-domains", "#power-domain-cells", deps, &ndeps, 0);
+    u32 domains = ndeps;
+    if (bad || !domains || t6050_g17c_deps(dt, gpu, "mboxes", "#mbox-cells", deps, &ndeps, 0) ||
+        ndeps == domains) {
+        printf("FDT: GPU: T6050 GPU power-domains or mboxes missing or malformed\n");
+        goto disable;
+    }
+
+    /*
+     * Checked; now write, on a copy of the tree, so that a write that fails (a tree with too
+     * little room for the properties this adds) changes nothing and leaves the GPU disabled.
+     * The copy is taken only where it cannot run the heap into its limit. In-place fills first
+     * (they keep every offset), then the resizing ones.
+     */
+    void *live = dt;
+    int dt_size = fdt_totalsize(live);
+    dt = heapblock_malloc_fits(dt_size) ? malloc(dt_size) : NULL;
+    if (!dt) {
+        dt = live;
+        printf("FDT: GPU: T6050 no memory for a copy of the device tree\n");
+        goto disable;
+    }
+    memcpy(dt, live, dt_size);
+    int opp, i = 0;
+    fdt_for_each_subnode(opp, dt, table)
+    {
+        fdt32_t volts[T6050_G17C_CLUSTERS_MAX], sram_volts[T6050_G17C_CLUSTERS_MAX];
+        for (u32 j = 0; j < tables; j++) {
+            volts[j] = cpu_to_fdt32(states[j * count + i].volt * 1000);
+            sram_volts[j] = cpu_to_fdt32(sram[j * count + i].volt * 1000);
+        }
+        if (fdt_setprop_inplace(dt, opp, "opp-microvolt", volts, tables * sizeof(*volts)) ||
+            fdt_setprop_inplace(dt, opp, "opp-microvolt-sram", sram_volts,
+                                tables * sizeof(*sram_volts)) ||
+            fdt_setprop_inplace_u64(dt, opp, "opp-hz", states[i].freq))
+            goto unwind;
+        i++;
+    }
+    for (int a = 0; a < 2; a++) {
+        i = 0;
+        fdt_for_each_subnode(opp, dt, fdt_node_offset_by_phandle(dt, aux[a].phandle))
+        {
+            if (fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", aux[a].uv[i]) ||
+                fdt_setprop_inplace_u64(dt, opp, "opp-hz", aux[a].hz[i]))
+                goto unwind;
+            i++;
+        }
+    }
+    {
+        fdt32_t cells[T6050_G17C_AON * 3];
+        for (u32 c = 0; c < ARRAY_SIZE(cells); c++)
+            cells[c] = cpu_to_fdt32(aon[c]);
+        if (fdt_setprop_inplace(dt, gpu, "apple,aon-ptd", cells, sizeof(cells)) ||
+            fdt_setprop_inplace_u32(dt, gpu, "apple,csafr-min-sram-microvolt", csafr_sram_uv))
+            goto unwind;
+    }
+    for (size_t r = 0; r < ARRAY_SIZE(t6050_g17c_uat); r++)
+        if (dt_set_resvmem(dt, t6050_g17c_uat[r].path, base[r], size[r]))
+            goto unwind;
+    if (dt_set_resvmem(dt, "/reserved-memory/gpu-fw-text", base[text], size[text]) ||
+        dt_set_resvmem(dt, "/reserved-memory/gpu-fw-data", base[data], size[data]))
+        goto unwind;
+    gpu = t6050_g17c_node(dt);
+    if (gpu < 0 || firmware_set_fdt(dt, gpu, "apple,firmware-version", &os_firmware))
+        goto unwind;
+    /*
+     * Optional: the part's words, or none, and then none from the input tree either: words the
+     * tree carries were not read from this part. A failed write is a failed fill.
+     */
+    int leak = t6050_gpu_leakage(dt, gpu);
+    if (leak < 0)
+        goto unwind;
+    if (leak) {
+        int del = fdt_delprop(dt, gpu, "apple,leakage-calibration-words");
+        if (del && del != -FDT_ERR_NOTFOUND)
+            goto unwind;
         printf("FDT: GPU: no leakage calibration words; the driver's generic configuration\n");
-    return ret;
+    }
+    for (u32 e = 0; e < ndeps; e++) {
+        int node = fdt_node_offset_by_phandle(dt, deps[e]);
+        if (node < 0 || fdt_setprop_string(dt, node, "status", "okay"))
+            goto unwind;
+    }
+    gpu = t6050_g17c_node(dt);
+    if (gpu < 0 || fdt_setprop_string(dt, gpu, "status", "okay"))
+        goto unwind;
+    memcpy(live, dt, dt_size);
+    free(dt);
+    dt = live;
+    printf("FDT: GPU: T6050 G17C enabled: TTBAT %#lx, fw-text %#lx+%#lx, fw-data %#lx+%#lx, "
+           "%u OPPs of %u clusters up to %u MHz, CS/AFR SRAM %u uV\n",
+           base[3], base[text], size[text], base[data], size[data], count, tables,
+           states[count - 1].freq / 1000000, csafr_sram_uv);
+    return 0;
+
+unwind:
+    free(dt);
+    dt = live;
+    printf("FDT: GPU: T6050 G17C fill could not be written (no room?): nothing changed\n");
+disable:
+    /* The node was marked disabled before the checks; nothing else was written. */
+    printf("FDT: GPU: invalid T6050 G17C ADT or DT data, GPU left disabled\n");
+    return 0;
 }
 
 /* The firmware version whose initdata layout the G13/G14 path builds. */
@@ -4656,6 +5250,10 @@ static void gpu_log_leakage(const char *label, const float *values, u32 count)
 
 int dt_set_gpu(void *dt)
 {
+    /* Select G17C by its block compatible; dt_set_gpu_g17c() validates the ADT layout. */
+    if (t6050_g17c_applies(dt))
+        return dt_set_gpu_g17c(dt);
+
     if (chip_id == T8152) {
         extern int dt_set_gpu_t8152(void *dt);
         return dt_set_gpu_t8152(dt);
@@ -4668,10 +5266,6 @@ int dt_set_gpu(void *dt)
         return dt_set_gpu_g17(dt, &g17_soc_t8140);
     if (chip_id == T8142)
         return dt_set_gpu_g17(dt, &g17_soc_t8142);
-
-    if (chip_id == T6050 &&
-        !fdt_node_check_compatible(dt, fdt_path_offset(dt, "gpu"), "apple,agx-g17c"))
-        return dt_set_gpu_g17c(dt);
 
     if (chip_id == T6040)
         return dt_set_gpu_t6040(dt);
