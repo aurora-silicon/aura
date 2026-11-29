@@ -61,6 +61,7 @@ Environment (all optional; 1 enables a switch):
   AURA_DCP_AFK_TRACE       record the DCPs' AFK/EPIC ring entries on chosen endpoints into the ring
                            (AURACTL=1 build, debug only; tools/auractl/dcp_afk_decode.py)
   AURA_DCP_AFK_EPS=<mask>  endpoints followed, bit n = endpoint 0x20 + n (default 0x800 = 0x2b)
+  AURA_DCP_AFK_SIO=1       also record the SIO coprocessor's mailbox words (all endpoints, no rings)
   AURA_DCP_AFK_MAXB=<n>    bytes copied per ring entry and per OOB buffer at most (default 4096)
   AURA_SAMPLE              sample the guest's PC until each core's XNU entry (pre-XNU hangs)
   AURA_SAMPLE_HZ=<n>       samples per second (default 4)
@@ -174,6 +175,7 @@ KNOWN_ENV = {
     "AURA_SEP_MAXB",
     "AURA_DCP_AFK_EPS",
     "AURA_DCP_AFK_MAXB",
+    "AURA_DCP_AFK_SIO",
     "AURA_SAMPLE_HZ",
     "AURA_SAMPLE_MAX",
     "AURA_XNU_ENTRY",
@@ -818,7 +820,8 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
     if os.environ.get("AURA_SEP_MAXB"):
         p.write32(sym["sptm_virt_sep_maxb"], env_int("AURA_SEP_MAXB"))
     for env, symbol in (("AURA_DCP_AFK_EPS", "sptm_virt_dcp_afk_eps"),
-                        ("AURA_DCP_AFK_MAXB", "sptm_virt_dcp_afk_maxb")):
+                        ("AURA_DCP_AFK_MAXB", "sptm_virt_dcp_afk_maxb"),
+                        ("AURA_DCP_AFK_SIO", "sptm_virt_dcp_afk_sio")):
         if os.environ.get(env):
             p.write32(sym[symbol], env_int(env))
     if env_on("AURA_DCP_AFK_TRACE"):

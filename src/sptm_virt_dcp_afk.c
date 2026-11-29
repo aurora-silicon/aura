@@ -64,6 +64,9 @@
 /* Host: endpoints followed, bit n = 0x20 + n (default 0x2b); bytes copied per entry/buffer. */
 u32 sptm_virt_dcp_afk_eps = BIT(0x2b - 0x20);
 u32 sptm_virt_dcp_afk_maxb = 4096;
+/* Host: nonzero = also record the SIO coprocessor's mailbox words (/arm-io/sio), every endpoint.
+ * SIO keeps no AFK rings: only the words are kept (DAFM records, its index named by DAFN "sio"). */
+u32 sptm_virt_dcp_afk_sio;
 
 #ifdef AURACTL
 
@@ -127,6 +130,7 @@ struct dafk_dcp {
     int nptr;
     u64 bad_table; /* the last table PA refused, said once */
     u64 bad_page;  /* the last buffer page refused, said once */
+    bool words_only; /* SIO: mailbox words of every endpoint, no ring following, no DART */
     struct dafk_ep ep[DAFK_NEP];
 };
 
@@ -384,6 +388,11 @@ AURA_XTEXT static void dafk_place(struct dafk_dcp *d, u8 ep, int ring, u64 msg)
 AURA_XTEXT static void dafk_msg(struct exc_info *ctx, struct dafk_dcp *d, u64 m0, u64 m1, int i2a)
 {
     u8 ep = m1 & 0xff;
+    if (d->words_only) {
+        sptm_virt_s2r_rec_raw(ctx ? ctx->elr & GENMASK(47, 0) : 0, m0,
+                              TAG_M | (u64)(d - dafk) << 32 | (u64)i2a << 36 | (u64)ep << 40, !i2a);
+        return;
+    }
     if (ep < DAFK_EP0 || ep >= DAFK_EP0 + DAFK_NEP || !(sptm_virt_dcp_afk_eps & BIT(ep - DAFK_EP0)))
         return;
     struct dafk_ep *e = &d->ep[ep - DAFK_EP0];
@@ -462,7 +471,7 @@ AURA_XTEXT static bool dafk_compat(int node, const char *prefix)
 }
 
 /* A DCP by its ADT node name: its mailbox page and its T8110 DART /arm-io/dart-<name>. */
-AURA_XTEXT static void dafk_add(const char *name)
+AURA_XTEXT static void dafk_add(const char *name, bool words_only)
 {
     char path[48];
     int p[8];
@@ -474,9 +483,9 @@ AURA_XTEXT static void dafk_add(const char *name)
     if (adt_path_offset_trace(adt, path, p) < 0 || adt_get_reg(adt, p, "reg", 0, &pa, &sz) < 0)
         return;
     snprintf(path, sizeof(path), "/arm-io/dart-%s", name);
-    int dnode = adt_path_offset_trace(adt, path, p);
-    if (dnode < 0 || adt_get_reg(adt, p, "reg", 0, &dpa, &dsz) < 0 ||
-        !adt_is_compatible(adt, dnode, "dart,t8110") || dsz < T8110_TTBR + 4 * 16) {
+    int dnode = words_only ? -1 : adt_path_offset_trace(adt, path, p);
+    if (!words_only && (dnode < 0 || adt_get_reg(adt, p, "reg", 0, &dpa, &dsz) < 0 ||
+        !adt_is_compatible(adt, dnode, "dart,t8110") || dsz < T8110_TTBR + 4 * 16)) {
         printf("SPTM-virt[dcp-afk]: %s: no T8110 %s; not traced\n", name, path);
         return;
     }
@@ -490,6 +499,9 @@ AURA_XTEXT static void dafk_add(const char *name)
     memset(d, 0, sizeof(*d));
     strncpy(d->name, name, sizeof(d->name) - 1);
     d->mbox = mbox;
+    d->words_only = words_only;
+    if (words_only)
+        goto hook;
     d->dart = dpa;
     d->sid = -1;
     d->nsid = 16;
@@ -523,6 +535,7 @@ AURA_XTEXT static void dafk_add(const char *name)
                sid, lo, hi);
     }
     s2r_dcp_add(name, mbox); /* for AURA_S2R_DCP_PKT; inert unless that is on */
+hook:
     dafk_n++;                /* before the hook: its lookup must find it */
     if (hv_map_hook(mbox, dafk_hook, DAFK_PG) < 0) {
         dafk_n--;
@@ -563,8 +576,15 @@ AURA_XTEXT void sptm_virt_dcp_afk_setup(void)
         {
             const char *name = adt_get_name(adt, bus);
             if (!strncmp(name, "dcp", 3) && dafk_compat(bus, "iop,ascwrap"))
-                dafk_add(name);
+                dafk_add(name, false);
         }
+    if (sptm_virt_dcp_afk_sio) {
+        int sio = adt_path_offset(adt, "/arm-io/sio");
+        if (sio >= 0 && dafk_compat(sio, "iop,ascwrap"))
+            dafk_add("sio", true);
+        else
+            printf("SPTM-virt[dcp-afk]: no /arm-io/sio ASC; SIO words not traced\n");
+    }
     printf("SPTM-virt[dcp-afk]: %d DCPs, endpoints mask 0x%x (bit n = 0x%x + n), %u bytes per "
            "entry/buffer, guest RAM [0x%lx, 0x%lx), ring %lu records\n",
            dafk_n, sptm_virt_dcp_afk_eps, DAFK_EP0, sptm_virt_dcp_afk_maxb, dafk_ram_base,
