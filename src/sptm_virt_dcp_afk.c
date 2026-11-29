@@ -124,12 +124,19 @@ struct dafk_dcp {
     u64 mbox, dart;
     u64 m0[2]; /* word 0 of a pair not yet complete: 0 A2I, 1 I2A */
     bool have_m0[2];
-    int sid;               /* the stream that last translated, or -1 */
-    int nsid;              /* the DART's ADT sid-count (T6050 dart-dcp: 32) */
+    int sid;  /* the stream that last translated, or -1 */
+    int nsid; /* the DART's ADT sid-count (T6050 dart-dcp: 32) */
+    /*
+     * From the DART's ADT: three table levels when vm-size spans more than 2^36 (T8132, T8140,
+     * T6050 dart-dcp: 3 TB, DVA = the full 47-bit address); else two, a DVA past 2^36 being
+     * vm-base + IOVA (T8122, T6041: vm-base 2^40, 64 GiB). T8112: no vm-size, DVA = IOVA.
+     */
+    u8 levels;
+    u64 vm_base;
     u64 ptr[DAFK_NPTR][2]; /* the DART's ADT pt-region-<sid> windows [start, end) */
     int nptr;
-    u64 bad_table; /* the last table PA refused, said once */
-    u64 bad_page;  /* the last buffer page refused, said once */
+    u64 bad_table;   /* the last table PA refused, said once */
+    u64 bad_page;    /* the last buffer page refused, said once */
     bool words_only; /* SIO: mailbox words of every endpoint, no ring following, no DART */
     struct dafk_ep ep[DAFK_NEP];
 };
@@ -180,16 +187,10 @@ AURA_XTEXT static bool dafk_table_ok(struct dafk_dcp *d, u64 pa)
  * goes through a top level of 64 GiB entries first (T6050 dart-dcp, vm-size 3 TB: the K114s DCP's
  * buffers sit at 0x1000xxxxxxx, top index 16).
  */
-AURA_XTEXT static u64 dafk_walk(struct dafk_dcp *d, u32 sid, u64 dva)
+AURA_XTEXT static u64 dafk_walk_from(struct dafk_dcp *d, u64 t, int top, u64 dva)
 {
-    u32 tcr = read32(d->dart + T8110_TCR + 4 * sid);
-    u32 ttbr = read32(d->dart + T8110_TTBR + 4 * sid);
-    /* a bypass stream would hand back the IOVA itself: not the DCP's view */
-    if (!(tcr & T8110_TCR_XLATE) || (tcr & (T8110_TCR_BYPASS | T8110_TCR_REMAP)) || !(ttbr & 1))
-        return 0;
-    u64 t = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
     static const u8 shift[3] = {36, 25, 14};
-    for (int lv = dva >> 36 ? 0 : 1; lv < 3; lv++) {
+    for (int lv = top; lv < 3; lv++) {
         if (!dafk_table_ok(d, t))
             return 0;
         u64 pte = ((const volatile u64 *)t)[(dva >> shift[lv]) & 0x7ff];
@@ -198,6 +199,28 @@ AURA_XTEXT static u64 dafk_walk(struct dafk_dcp *d, u32 sid, u64 dva)
         t = ((pte >> 10) & GENMASK(29, 0)) << 14;
     }
     return t | (dva & (DAFK_PG - 1));
+}
+
+AURA_XTEXT static u64 dafk_walk(struct dafk_dcp *d, u32 sid, u64 dva)
+{
+    u32 tcr = read32(d->dart + T8110_TCR + 4 * sid);
+    u32 ttbr = read32(d->dart + T8110_TTBR + 4 * sid);
+    /* a bypass stream would hand back the IOVA itself: not the DCP's view */
+    if (!(tcr & T8110_TCR_XLATE) || (tcr & (T8110_TCR_BYPASS | T8110_TCR_REMAP)) || !(ttbr & 1))
+        return 0;
+    u64 t = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
+    if (!(dva >> 36))
+        return dafk_walk_from(d, t, 1, dva);
+    /* past 2^36: the ADT's form first (TCR bit 3 = four-level forces three), then the other */
+    bool three = d->levels == 3 || (tcr & BIT(3));
+    bool rebase = d->vm_base && dva >= d->vm_base && dva - d->vm_base < BIT(36);
+    u64 pa = three    ? dafk_walk_from(d, t, 0, dva)
+             : rebase ? dafk_walk_from(d, t, 1, dva - d->vm_base)
+                      : 0;
+    if (!pa)
+        pa = three ? (rebase ? dafk_walk_from(d, t, 1, dva - d->vm_base) : 0)
+                   : dafk_walk_from(d, t, 0, dva);
+    return pa;
 }
 
 /* One DVA through the DCP's live DART tables, the stream that worked last first. */
@@ -484,8 +507,9 @@ AURA_XTEXT static void dafk_add(const char *name, bool words_only)
         return;
     snprintf(path, sizeof(path), "/arm-io/dart-%s", name);
     int dnode = words_only ? -1 : adt_path_offset_trace(adt, path, p);
-    if (!words_only && (dnode < 0 || adt_get_reg(adt, p, "reg", 0, &dpa, &dsz) < 0 ||
-        !adt_is_compatible(adt, dnode, "dart,t8110") || dsz < T8110_TTBR + 4 * 16)) {
+    if (!words_only &&
+        (dnode < 0 || adt_get_reg(adt, p, "reg", 0, &dpa, &dsz) < 0 ||
+         !adt_is_compatible(adt, dnode, "dart,t8110") || dsz < T8110_TTBR + 4 * 16)) {
         printf("SPTM-virt[dcp-afk]: %s: no T8110 %s; not traced\n", name, path);
         return;
     }
@@ -510,6 +534,24 @@ AURA_XTEXT static void dafk_add(const char *name, bool words_only)
         d->nsid = v32;
     if (ADT_GETPROP(adt, dnode, "sid", &v32) >= 0 && (int)v32 < d->nsid)
         d->sid = v32; /* the DCP's own stream, walked first */
+    d->levels = 2;
+    d->vm_base = 0;
+    {
+        u32 plen = 0;
+        u64 v = 0;
+        const void *pv = adt_getprop(adt, dnode, "vm-size", &plen);
+        if (pv && (plen == 4 || plen == 8)) {
+            memcpy(&v, pv, plen);
+            if (v > BIT(36))
+                d->levels = 3;
+        }
+        v = 0;
+        pv = adt_getprop(adt, dnode, "vm-base", &plen);
+        if (pv && (plen == 4 || plen == 8)) {
+            memcpy(&v, pv, plen);
+            d->vm_base = v;
+        }
+    }
     if (dsz < T8110_TTBR + 4 * (u64)d->nsid)
         d->nsid = (dsz - T8110_TTBR) / 4;
     for (int sid = 0; sid < d->nsid && d->nptr < DAFK_NPTR; sid++) {
@@ -536,7 +578,7 @@ AURA_XTEXT static void dafk_add(const char *name, bool words_only)
     }
     s2r_dcp_add(name, mbox); /* for AURA_S2R_DCP_PKT; inert unless that is on */
 hook:
-    dafk_n++;                /* before the hook: its lookup must find it */
+    dafk_n++; /* before the hook: its lookup must find it */
     if (hv_map_hook(mbox, dafk_hook, DAFK_PG) < 0) {
         dafk_n--;
         printf("SPTM-virt[dcp-afk]: %s: cannot hook the mailbox 0x%lx\n", name, mbox);
@@ -545,8 +587,9 @@ hook:
     u64 tag = 0;
     memcpy(&tag, d->name, min(strlen(d->name), sizeof(tag)));
     sptm_virt_s2r_rec_raw(mbox, tag, TAG_N | (u64)(dafk_n - 1) << 32, false);
-    printf("SPTM-virt[dcp-afk]: %d %s: hooked mailbox 0x%lx, dart 0x%lx\n", dafk_n - 1, name, mbox,
-           dpa);
+    printf("SPTM-virt[dcp-afk]: %d %s: hooked mailbox 0x%lx, dart 0x%lx, sid %d of %d, %u levels, "
+           "vm-base 0x%lx\n",
+           dafk_n - 1, name, mbox, dpa, d->sid, d->nsid, d->levels, d->vm_base);
 }
 
 AURA_XTEXT void sptm_virt_dcp_afk_setup(void)

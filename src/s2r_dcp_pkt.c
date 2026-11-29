@@ -41,6 +41,13 @@ static struct s2r_dcp {
     u64 mbox, dart, dart_size;
     u64 vm_base;
     bool have_vm_base;
+    /*
+     * Table levels the DART's ADT implies: three when its vm-size spans more than the two-level
+     * 36-bit walk (T8132/T8140/T6050 dart-dcp: 3 TB, DVA 0x1000xxxxxxx through a 64 GiB top
+     * level), else two (T8112: no vm-size; T8122/T6041: 64 GiB at vm-base 2^40, DVA minus
+     * vm-base). The other form is still tried on a miss; the stream's TCR four-level bit wins.
+     */
+    u8 levels;
     u8 nsid; /* the DART's ADT sid-count (T6050's DCP DARTs have 32; the DCP's stream is 23) */
     int sid; /* the ADT's sid property, walked first, or -1 */
     u64 dva, lo;
@@ -123,6 +130,59 @@ AURA_XTEXT static int s2r_dcp_lookup3(struct s2r_dcp *d, u8 sid, u64 ram, u64 ra
     return found;
 }
 
+AURA_XTEXT static int s2r_dcp_resolve2(struct s2r_dcp *d, u64 ram, u64 iova, u32 *walked)
+{
+    for (int n = -1; n < d->nsid; n++) {
+        if (n >= 0 && n == d->sid)
+            continue;
+        if (n < 0 && d->sid < 0)
+            continue;
+        u8 sid = n < 0 ? d->sid : n;
+        struct s2r_dcp_walk w = {d, iova, 0};
+        int ret = dart_walk_locked_t8110(d->dart, d->dart_size, sid, ram, mem_size_actual,
+                                         s2r_dcp_visit, &w);
+        if (ret >= 0) {
+            *walked |= BIT(sid);
+            if (!w.found)
+                printf(
+                    "SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u maps %lu pages, IOVA 0x%lx..0x%lx "
+                    "(looked for 0x%lx)\n",
+                    d->dva, sid, w.n, w.first, w.last, iova);
+        }
+        if (ret >= 0 && w.found) {
+            printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, %d of %lu pages\n", d->dva, sid,
+                   w.found, S2R_DCP_PAGES);
+            for (unsigned i = 0; i < S2R_DCP_PAGES; i++)
+                if (!d->pa[i])
+                    printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: page %u (+0x%x) not mapped; its "
+                           "records are dropped\n",
+                           d->dva, i, i * 0x4000);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A DVA past the 36-bit two-level walk behind a third level (see levels in struct s2r_dcp). */
+AURA_XTEXT static int s2r_dcp_resolve3(struct s2r_dcp *d, u64 ram)
+{
+    if (d->lo >= BIT(S2R_DCP_T8110_IOVA_BITS)) {
+        for (int n = -1; n < d->nsid; n++) {
+            if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
+                continue;
+            u8 sid = n < 0 ? d->sid : n;
+            int got = s2r_dcp_lookup3(d, sid, ram, ram + mem_size_actual);
+            if (got) {
+                printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, 3-level, %d of %lu pages\n",
+                       d->dva, sid, got, S2R_DCP_PAGES);
+                return 1;
+            }
+            memset(d->pa, 0, sizeof(d->pa));
+        }
+    }
+    return 0;
+}
+
 AURA_XTEXT static int s2r_dcp_resolve(struct s2r_dcp *d)
 {
     u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32));
@@ -147,48 +207,16 @@ AURA_XTEXT static int s2r_dcp_resolve(struct s2r_dcp *d)
                    d->dva, d->vm_base, S2R_DCP_T8110_IOVA_BITS, S2R_DCP_T8110_IOVA_BITS);
     }
     u32 walked = 0;
-    for (int n = -1; n < d->nsid; n++) {
-        if (n >= 0 && n == d->sid)
-            continue;
-        if (n < 0 && d->sid < 0)
-            continue;
-        u8 sid = n < 0 ? d->sid : n;
-        struct s2r_dcp_walk w = {d, iova, 0};
-        int ret = dart_walk_locked_t8110(d->dart, d->dart_size, sid, ram, mem_size_actual,
-                                         s2r_dcp_visit, &w);
-        if (ret >= 0) {
-            walked |= BIT(sid);
-            if (!w.found)
-                printf(
-                    "SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u maps %lu pages, IOVA 0x%lx..0x%lx "
-                    "(looked for 0x%lx)\n",
-                    d->dva, sid, w.n, w.first, w.last, iova);
-        }
-        if (ret >= 0 && w.found) {
-            printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, %d of %lu pages\n", d->dva, sid,
-                   w.found, S2R_DCP_PAGES);
-            for (unsigned i = 0; i < S2R_DCP_PAGES; i++)
-                if (!d->pa[i])
-                    printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: page %u (+0x%x) not mapped; its "
-                           "records are dropped\n",
-                           d->dva, i, i * 0x4000);
+    bool three = d->levels == 3;
+    /* DART_T8110_TCR_FOUR_LEVEL on the DCP's own stream overrides the ADT's hint */
+    if (d->sid >= 0 && d->dart_size >= 0x1000 + 4 * ((u64)d->sid + 1) &&
+        (read32(d->dart + 0x1000 + 4 * d->sid) & BIT(3)))
+        three = true;
+    /* the ADT's form first, then the other one */
+    for (int pass = 0; pass < 2; pass++) {
+        if ((pass == 0) == three ? s2r_dcp_resolve3(d, ram)
+                                 : s2r_dcp_resolve2(d, ram, iova, &walked))
             return 1;
-        }
-    }
-    /* two levels found nothing: a DVA past the 36-bit walk may sit behind a third (T6050) */
-    if (d->lo >= BIT(S2R_DCP_T8110_IOVA_BITS)) {
-        for (int n = -1; n < d->nsid; n++) {
-            if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
-                continue;
-            u8 sid = n < 0 ? d->sid : n;
-            int got = s2r_dcp_lookup3(d, sid, ram, ram + mem_size_actual);
-            if (got) {
-                printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx: sid %u, 3-level, %d of %lu pages\n",
-                       d->dva, sid, got, S2R_DCP_PAGES);
-                return 1;
-            }
-            memset(d->pa, 0, sizeof(d->pa));
-        }
     }
     printf("SPTM-virt[s2r]: dcp-pkt dva 0x%lx not found (walkable sids 0x%x)\n", d->dva, walked);
     return -1;
@@ -351,9 +379,18 @@ AURA_XTEXT void s2r_dcp_add(const char *name, u64 mbox)
         s2r_dcp[s2r_n_dcp].vm_base = v;
         s2r_dcp[s2r_n_dcp].have_vm_base = true;
     }
-    printf(
-        "SPTM-virt[s2r]: dcp-pkt %d %s mbox 0x%lx dart 0x%lx vm-base %s0x%lx sids %u (first %d)\n",
-        s2r_n_dcp, name, mbox, base, s2r_dcp[s2r_n_dcp].have_vm_base ? "" : "(none) ",
-        s2r_dcp[s2r_n_dcp].vm_base, s2r_dcp[s2r_n_dcp].nsid, s2r_dcp[s2r_n_dcp].sid);
+    s2r_dcp[s2r_n_dcp].levels = 2;
+    const void *vs = adt_getprop(adt, node, "vm-size", &len);
+    if (vs && (len == 4 || len == 8)) {
+        u64 v = 0;
+        memcpy(&v, vs, len);
+        if (v > BIT(S2R_DCP_T8110_IOVA_BITS))
+            s2r_dcp[s2r_n_dcp].levels = 3;
+    }
+    printf("SPTM-virt[s2r]: dcp-pkt %d %s mbox 0x%lx dart 0x%lx vm-base %s0x%lx sids %u (first %d) "
+           "levels %u\n",
+           s2r_n_dcp, name, mbox, base, s2r_dcp[s2r_n_dcp].have_vm_base ? "" : "(none) ",
+           s2r_dcp[s2r_n_dcp].vm_base, s2r_dcp[s2r_n_dcp].nsid, s2r_dcp[s2r_n_dcp].sid,
+           s2r_dcp[s2r_n_dcp].levels);
     s2r_n_dcp++;
 }

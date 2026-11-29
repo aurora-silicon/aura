@@ -848,7 +848,8 @@ bool sptm_virt_s2r_wfi(u64 *regs, u64 esr)
     /* whole classes, newest first: the proxy read-out fails with ten cores */
     sptm_virt_s2r_dump_prio(6000, 60000);
     struct uartproxy_msg_start start = {
-        .reason = START_HV, .code = 0x53325221, /* 'S2R!' */
+        .reason = START_HV,
+        .code = 0x53325221, /* 'S2R!' */
     };
     sptm_virt_park_others();
     uartproxy_run(&start);
@@ -1810,15 +1811,26 @@ void sptm_virt_s2r_setup(bool cdc)
         /* These go through s2r_hook, not the generic coprocessor trace: register the DCP for
          * the RPC record copy here (s2r_hook calls s2r_dcp_watch). */
         /* Registered whatever the switch: s2r_dcp_watch reads it at each access. */
-        for (unsigned i = 0; i < 2; i++) {
-            static const char *const dcps[] = {"dcp", "dcpext"};
-            char path[24];
-            int dp[8];
-            u64 dpa, dsz;
-            snprintf(path, sizeof(path), "/arm-io/%s", dcps[i]);
-            if (adt_path_offset_trace(adt, path, dp) >= 0 &&
-                adt_get_reg(adt, dp, "reg", 0, &dpa, &dsz) >= 0)
-                s2r_dcp_add(dcps[i], dpa + 0x8000);
+        /* Every DCP the ADT names (T8112/T8122 dcp + dcpext; T6041/T6050/T8132 dcp + dcpext0..n):
+         * the two the list above hooks, and the mailbox of any other dcp* ASC here. */
+        int dio = adt_path_offset(adt, "/arm-io"), dn = dio;
+        if (dio >= 0) {
+            ADT_FOREACH_CHILD(adt, dn)
+            {
+                const char *name = adt_get_name(adt, dn);
+                char path[40];
+                int dp[8];
+                u64 dpa, dsz;
+                if (!name || strncmp(name, "dcp", 3) || !s2r_cp_compat(dn, "iop,ascwrap"))
+                    continue;
+                snprintf(path, sizeof(path), "/arm-io/%s", name);
+                if (adt_path_offset_trace(adt, path, dp) < 0 ||
+                    adt_get_reg(adt, dp, "reg", 0, &dpa, &dsz) < 0)
+                    continue;
+                if (strcmp(name, "dcp") && strcmp(name, "dcpext"))
+                    s2r_hook_range(name, dpa + 0x8000, 0x4000);
+                s2r_dcp_add(name, dpa + 0x8000);
+            }
         }
         /* Without stage 2 in the secure kernel's world these see XNU's side only. */
         s2r_hook_adt("/arm-io/aop-exclave-mailbox", 0, "aopx-mbox", 0, 0);
