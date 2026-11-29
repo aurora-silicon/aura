@@ -41,7 +41,7 @@ jobs:
         env:
           WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install aarch64-linux-gnu- toolchain
         run: |
