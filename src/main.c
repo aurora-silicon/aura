@@ -382,12 +382,17 @@ static void j873g_run_proxy(void)
         }
         printf("No valid payload found\n");
     }
-#ifdef SECBOOT_SECURE_FLAVOUR
-    printf("\nSecure boot: no verified next stage could be started, and this build gives\n"
-           "  no USB host a proxy. Rebooting in 10 s.\n");
-    mdelay(10000);
-    flush_and_reboot();
-#else
+    /*
+     * The secure flavour, an enforcing stage and a Stage 2 loaded by an enforcing stage give no
+     * USB host the proxy (secboot_host_proxy_allowed()).
+     */
+    if (!secboot_host_proxy_allowed()) {
+        printf("\nSecure boot: no verified next stage could be started, and this build gives\n"
+               "  no USB host a proxy. Rebooting in 10 s.\n");
+        mdelay(10000);
+        flush_and_reboot();
+    }
+#ifndef SECBOOT_SECURE_FLAVOUR
     j873g_debugport_check();
     printf("Running proxy...\n");
     uartproxy_run(NULL);

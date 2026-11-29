@@ -376,7 +376,12 @@ u8 *secboot_payload_next(u8 *p)
 #ifndef SECBOOT_SECURE_FLAVOUR
 bool secboot_host_proxy_allowed(void)
 {
-    return !secboot_enforcing();
+    /*
+     * Nor when the stage that loaded this one enforced: a policy-off Stage 2 that cannot start
+     * its payload, or whose NVMe or display hand-off fails, reboots instead of giving a host
+     * the proxy, as the enforcing stage would.
+     */
+    return !secboot_enforcing() && !inherited_enforce;
 }
 #endif
 

@@ -59,9 +59,9 @@ bool secboot_enforcing(void);
 
 /*
  * Whether a USB host may get the proxy (any window, or the no-payload / failed hand-off
- * fallbacks): never in the secure flavour, and not while enforcing. The secure flavour answers
- * at compile time, so the windows, the proxy and what only the proxy reaches (the hypervisor)
- * are left out of its image.
+ * fallbacks): never in the secure flavour, and not while this stage or the stage that loaded it
+ * enforces. The secure flavour answers at compile time, so the windows, the proxy and what only
+ * the proxy reaches (the hypervisor) are left out of its image.
  */
 #ifdef SECBOOT_SECURE_FLAVOUR
 static inline bool secboot_host_proxy_allowed(void)
