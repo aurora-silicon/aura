@@ -7,6 +7,7 @@
 #include "assert.h"
 #include "dcp.h"
 #include "dcp_iboot.h"
+#include "display_route.h"
 #include "fb.h"
 #include "firmware.h"
 #include "memory.h"
@@ -380,6 +381,41 @@ static uintptr_t display_map_fb(uintptr_t iova, u64 paddr, u64 size)
     return iova;
 }
 
+_Static_assert(sizeof(((display_config_t *)0)->dcp) == DISPLAY_ROUTE_PATH &&
+                   sizeof(((display_config_t *)0)->dcp_alias) == DISPLAY_ROUTE_ALIAS,
+               "display_route fields must fit display_config_t");
+
+/*
+ * The HDMI port's engine as the ADT routes it (display_route_hdmi()), worked out once: the
+ * power state it depends on is the boot loader's, which a DCP start changes.
+ */
+static const display_config_t *display_hdmi_route_config(void)
+{
+    static display_config_t route_config;
+    static int state; /* 0: not looked up yet, 1: found, -1: none */
+
+    if (!state) {
+        struct display_route route;
+
+        state = -1;
+        if (display_route_hdmi(&route) == DISPLAY_ROUTE_FOUND) {
+            memcpy(route_config.dcp, route.dcp, sizeof(route.dcp));
+            memcpy(route_config.dcp_dart, route.dcp_dart, sizeof(route.dcp_dart));
+            memcpy(route_config.disp_dart, route.disp_dart, sizeof(route.disp_dart));
+            memcpy(route_config.dptx_phy, route.dptx_phy, sizeof(route.dptx_phy));
+            memcpy(route_config.dp2hdmi_gpio, route.dp2hdmi_gpio, sizeof(route.dp2hdmi_gpio));
+            memcpy(route_config.pmgr_dev, route.pmgr_dev, sizeof(route.pmgr_dev));
+            memcpy(route_config.dcp_alias, route.dcp_alias, sizeof(route.dcp_alias));
+            route_config.dcp_index = route.source;
+            /* The dptx-port service's two ports, as every external-engine config opens it */
+            route_config.num_dptxports = 2;
+            route_config.die = route.die;
+            state = 1;
+        }
+    }
+    return state > 0 ? &route_config : NULL;
+}
+
 const display_config_t *display_get_config(void)
 {
     const display_config_t *conf = NULL;
@@ -394,7 +430,7 @@ const display_config_t *display_get_config(void)
         conf = t8152_config;
     else if (chip_id == T8103)
         conf = t8103_config;
-    else
+    else if (!(conf = display_hdmi_route_config()))
         conf = &display_config_m1;
 
     has_dcp = adt_path_offset(adt, conf->dcp) > 0;
