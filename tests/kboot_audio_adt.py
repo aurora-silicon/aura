@@ -240,6 +240,10 @@ def scenario(name):
                  "\t\t\tdai-tdm-idle-mode-1 = \"zero\";\n\t\t\tdai-tdm-slot-tx-idle-mask-1 = <0x%x>;\n"
                  "\t\t\tcodec { sound-dai = <&amp_1_41>, <&amp_0_40>; };\n\t\t};\n\t};\n" % (z0 & 0xffff))
         return adt(group), tree.replace("\tsound {", extra + "\tsound {", 1)
+    if name == "card-codec-unit-address":
+        # The binding allows the codec subnode a unit address: codec@0 is matched like codec
+        tree = dts(three, card=([0x40, 0x41, 0x42], {0: z0, 1: z1 ^ 0x100}))
+        return adt(group), tree.replace("\t\t\tcodec { sound-dai", "\t\t\tcodec@0 { reg = <0>; sound-dai", 1)
     if name == "card-mask-not-zero-mode":
         # A mask without the "zero" idle mode is one macaudio does not apply: rows go on
         tree = dts(three, card=([0x40, 0x41, 0x42], {0: z0, 1: z1 ^ 0x100}))
@@ -269,6 +273,23 @@ def scenario(name):
                                    amp("audio-speaker-b", 0x42, 0x12)]),
                 Node("i2c1", {}, [amp("audio-speaker-a", 0x41, 0x11)])]
         return adt(j613), dts(three, card=([0x40, 0x41, 0x42, ], {0: 0x0f0f, 2: 0xf0f0}))
+    if name == "j613-four-amps":
+        # The 13" M3 Air's layout: woofers 0x40 (codec 0) and 0x42 (codec 2) have card masks,
+        # tweeters 0x41 (codec 1) and 0x43 (codec 3) none. The woofer rows contradict their masks
+        # and the tweeter rows have the same complement shape, so they would zero the woofers'
+        # sense slots: no amp of the group gets its row
+        g = dict(GROUP3)
+        g["speaker-config"] = ROWS + bytes([0xF0, 0xF1, 0xF2, 0xF3])
+        g["amp-tx-zd-config"] = bytes.fromhex("f0f0f0ff00000000" "0f0f0fff00000000"
+                                              "0f0f0fff00000000" "f0f0f0ff00000000")
+        g["speaker3"] = u32(0x13)
+        four = [Node("i2c0", {}, [amp("audio-speaker", 0x40, 0x10, g),
+                                   amp("audio-speaker-b", 0x42, 0x12)]),
+                Node("i2c1", {}, [amp("audio-speaker-a", 0x41, 0x11),
+                                   amp("audio-speaker-c", 0x43, 0x13)])]
+        amps4 = three + [(1, 0x43)]
+        return adt(four), dts(amps4, {(1, 0x43): STALE},
+                              card=([0x40, 0x41, 0x42, 0x43], {0: 0x0f0f, 2: 0xf0f0}))
     if name == "no-dcblocker":
         g = dict(GROUP3)
         del g["amp-dcblocker-config"]
@@ -317,7 +338,7 @@ def scenario(name):
 
 
 SCENARIOS = ["group", "card-masks-agree", "card-mask-contradicts", "card-mask-contradicts-t8122",
-             "card-masks-agree-t8122", "card-masks-two-links-disagree", "card-codecs-not-bare", "card-mask-not-zero-mode", "card-mask-short-rows", "j613", "no-dcblocker", "six-amps", "short-speaker-config", "single-amp", "amp-missing-in-dt", "amp-not-unique-in-dt",
+             "card-masks-agree-t8122", "card-masks-two-links-disagree", "card-codecs-not-bare", "card-codec-unit-address", "card-mask-not-zero-mode", "card-mask-short-rows", "j613", "j613-four-amps", "no-dcblocker", "six-amps", "short-speaker-config", "single-amp", "amp-missing-in-dt", "amp-not-unique-in-dt",
              "dangling-phandle", "no-amps"] + list(SPEAKER_ID_SCENARIOS) + list(HPD_SCENARIOS)
 
 

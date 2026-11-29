@@ -22,11 +22,11 @@
  * bytes, slot 0 in bit 0), and the kernel's amp driver uses it in place of the sound card's idle
  * mask for that amp: dai-tdm-slot-tx-idle-mask-<n>, with dai-tdm-idle-mode-<n> "zero", on the
  * dai-link that lists the amp n-th. On most Macs the row and the mask are the same slots. Where
- * the card has a mask for the amp and the row disagrees with it on the slots the mask spans, the
- * row is not passed on and the card's mask stays in charge, as before the rows were passed on.
- * The 13" M3 Air (J613) is such a Mac: its rows are the complement of the masks its speakers
- * work with, and with the rows speakersafetyd reports bad IV sense (no speaker protection,
- * silent speakers).
+ * the card has a mask for an amp and the row disagrees with it on the slots the mask spans, no
+ * amp of that group gets its row and the card's masks stay in charge, as before the rows were
+ * passed on. The 13" M3 Air (J613) is such a Mac: its rows are the complement of the masks its
+ * speakers work with, and with the rows the speaker daemon reads bad IV sense (no speaker
+ * protection, silent speakers).
  *
  * A property the group does not have (or one without a row for every amp) is
  * removed from its amps, so the kernel never sees a value that did not come from this Mac. Amps
@@ -121,9 +121,9 @@ static int dt_amp_by_addr(const void *dt, u32 addr)
 
 /*
  * The sound card's TDM idle mask for the DT amp @amp: dai-tdm-slot-tx-idle-mask-<n>, in idle
- * mode "zero", of each dai-link whose codec list names the amp as its n-th codec. 1 with *mask set when the card has
- * one, 0 when it has none or its codec list is not one phandle per amp, -1 when two dai-links
- * give the amp different masks.
+ * mode "zero", of each dai-link whose codec list names the amp as its n-th codec. 1 with *mask set
+ * when the card has one, 0 when it has none or its codec list is not one phandle per amp, -1 when
+ * two dai-links give the amp different masks.
  */
 static int dt_card_idle_mask(const void *dt, int amp, u32 *mask)
 {
@@ -138,7 +138,8 @@ static int dt_card_idle_mask(const void *dt, int amp, u32 *mask)
         int len, n;
         const fdt32_t *dais;
 
-        if (!name || strcmp(name, "codec"))
+        /* "codec", or "codec@<n>" as the binding allows */
+        if (!name || strncmp(name, "codec", 5) || (name[5] && name[5] != '@'))
             continue;
         dais = fdt_getprop(dt, codec, "sound-dai", &len);
         if (!dais || len <= 0 || len % (int)sizeof(*dais))
@@ -285,14 +286,25 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group)
         }
     }
 
-    /* The amp-tx-zd-config rows the card's idle masks allow, decided before any row is written */
-    bool zd_ok[MAX_GROUP_AMPS];
+    /*
+     * Whether the group's amp-tx-zd-config rows may go on, decided before any row is written. If
+     * the card's idle masks contradict the row of any amp in the group, no amp of the group gets
+     * its row: the rows of one group are one layout, and an amp without a card mask (a tweeter)
+     * could otherwise zero the sense slots the masked amps carry. The card's masks then apply to
+     * the whole group, as before the rows were passed on.
+     */
+    bool zd_ok = true;
     {
         u32 len = 0;
         const u8 *zd = adt_getprop(adt, group, "amp-tx-zd-config", &len);
 
-        for (int i = 0; i < n; i++)
-            zd_ok[i] = !zd || len < (u32)n * 8 || tx_zd_row_ok(dt, name, addrs[i], zd + i * 8);
+        for (int i = 0; zd && len >= (u32)n * 8 && i < n; i++) {
+            if (!tx_zd_row_ok(dt, name, addrs[i], zd + i * 8))
+                zd_ok = false;
+        }
+        if (!zd_ok)
+            printf("kboot: audio: %s: amp-tx-zd-config not passed on for any of its %d amps\n",
+                   name, n);
     }
 
     /* One row per amp, in the group's order */
@@ -308,7 +320,7 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group)
         }
         bool zd = !strcmp(amp_row_props[p].adt, "amp-tx-zd-config");
         for (int i = 0; i < n; i++) {
-            const u8 *val = rows && (!zd || zd_ok[i]) ? rows + i * row : NULL;
+            const u8 *val = rows && (!zd || zd_ok) ? rows + i * row : NULL;
 
             if (dt_amp_setprop(dt, addrs[i], amp_row_props[p].dt, val, row))
                 return -1;
