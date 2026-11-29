@@ -45,6 +45,9 @@
 #define T8110_PROTECT 0x100
 
 u32 sptm_virt_sep_maxb = SEP_MAXB; /* set by the host before entry (AURA_SEP_MAXB) */
+/* Host: nonzero = also print each mailbox word to the console as it passes (AURA_SEP_STREAM), so a
+ * host session keeps the words when the guest powers the machine off (hibernation). Words only. */
+u32 sptm_virt_sep_stream;
 
 static u64 sep_mbox, sep_dart;
 static u64 sep_ram_base, sep_ram_end;
@@ -170,6 +173,9 @@ AURA_XTEXT static void sep_msg(struct exc_info *ctx, u64 addr, u64 msg0, bool re
         sep_copy(ep, 1, reply);
     }
     spin_unlock(&sep_lock);
+    if (sptm_virt_sep_stream)
+        printf("SPTM-virt[sep] %c ep %02x ty %02x par %02x data %08x\n", reply ? '<' : '>', ep, ty,
+               param, data);
 }
 
 AURA_XTEXT static bool sep_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)

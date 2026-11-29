@@ -173,6 +173,7 @@ KNOWN_ENV = {
     "AURA_GPU_STOP_MSG",
     "AURA_GPU_PRINT_MAX",
     "AURA_SEP_MAXB",
+    "AURA_SEP_STREAM",
     "AURA_DCP_AFK_EPS",
     "AURA_DCP_AFK_MAXB",
     "AURA_DCP_AFK_SIO",
@@ -827,6 +828,9 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
             print(f"PEEK extra range {st:#x}..{st + ln:#x}")
     if os.environ.get("AURA_SEP_MAXB"):
         p.write32(sym["sptm_virt_sep_maxb"], env_int("AURA_SEP_MAXB"))
+    if env_on("AURA_SEP_STREAM"):
+        p.write32(sym["sptm_virt_sep_stream"], 1)
+        print("SEP trace: mailbox words also streamed to the console")
     for env, symbol in (("AURA_DCP_AFK_EPS", "sptm_virt_dcp_afk_eps"),
                         ("AURA_DCP_AFK_MAXB", "sptm_virt_dcp_afk_maxb"),
                         ("AURA_DCP_AFK_SIO", "sptm_virt_dcp_afk_sio")):
