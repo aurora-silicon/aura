@@ -119,6 +119,15 @@ struct rtkit_dev {
     bool crashed;
     /* The last boot attempt got no HELLO after the wakeup. */
     bool no_hello;
+    /*
+     * The last boot attempt got HELLO, then its IOP power wait timed out with no message of any
+     * kind read during the wait and no crash.
+     */
+    bool iop_wait_silent;
+    /* An IOP power report came during the current boot attempt. */
+    bool iop_power_reported;
+    /* Messages read from the mailbox, of any kind. */
+    u32 rx_count;
     /* Started warm: the firmware keeps the buffers an earlier owner gave it. */
     bool inherited;
 
@@ -555,6 +564,7 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
         return -1;
 
     while (asc_recv(rtk->asc, &asc_msg)) {
+        rtk->rx_count++;
         if (asc_msg.msg1 >= 0x100) {
             rtkit_printf("WARNING: received message for invalid endpoint %x >= 0x100\n",
                          asc_msg.msg1);
@@ -574,6 +584,7 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                 switch (msgtype) {
                     case MGMT_MSG_IOP_PWR_STATE_ACK:
                         rtk->iop_power = FIELD_GET(MGMT_PWR_STATE, msg->msg);
+                        rtk->iop_power_reported = true;
                         /* A warm start's only progress report: say what came and when. */
                         if (rtk->inherited)
                             rtkit_printf("IOP power state %#x\n", rtk->iop_power);
@@ -680,9 +691,13 @@ bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep)
 }
 
 static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state,
-                                 enum rtkit_power_state target, u32 timeout_usec, const char *name)
+                                 enum rtkit_power_state target, u32 timeout_usec, const char *name,
+                                 bool *timed_out)
 {
     u64 timeout = timeout_usec ? timeout_calculate(timeout_usec) : 0;
+
+    if (timed_out)
+        *timed_out = false;
 
     while (*state != target) {
         struct rtkit_message rtk_msg;
@@ -697,11 +712,19 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
         if (timeout && timeout_expired(timeout)) {
             rtkit_printf("timed out waiting for %s power state %#x (last %#x)\n", name, target,
                          *state);
+            if (timed_out)
+                *timed_out = true;
             return false;
         }
     }
 
     return true;
+}
+
+/* The IOP power wait gave up on its timeout, with nothing read since it began. */
+static bool rtkit_iop_wait_was_silent(const rtkit_dev_t *rtk, bool timed_out, u32 rx_before)
+{
+    return timed_out && !rtk->iop_power_reported && !rtk->crashed && rtk->rx_count == rx_before;
 }
 
 /*
@@ -714,6 +737,8 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     struct asc_message msg;
 
     rtk->no_hello = false;
+    rtk->iop_wait_silent = false;
+    rtk->iop_power_reported = false;
 
     /* After a power loss macOS turns the receive side on before the run bit (T6050 cp9d). */
     if (warm)
@@ -860,8 +885,13 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
                   (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))))
         return false;
 
-    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP"))
+    u32 rx_before = rtk->rx_count;
+    bool timed_out;
+    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP",
+                              &timed_out)) {
+        rtk->iop_wait_silent = rtkit_iop_wait_was_silent(rtk, timed_out, rx_before);
         return false;
+    }
 
     /* this enables syslog */
     msg.msg0 =
@@ -873,7 +903,7 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     }
 
     if (timeout_usec &&
-        !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP"))
+        !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP", NULL))
         return false;
 
     return true;
@@ -961,6 +991,31 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
 bool rtkit_no_hello(const rtkit_dev_t *rtk)
 {
     return rtk->no_hello;
+}
+
+#define RTKIT_SILENT_GRACE_US (500 * 1000)
+
+/*
+ * For a caller that would restart an IOP that went quiet: the last start got HELLO, then its IOP
+ * power wait timed out with nothing at all read during it, and nothing arrives in the mailbox for
+ * another 0.5 s either. The mailbox is only looked at, never read, so a late message stays queued
+ * and nothing is handled (no buffer granted) on the way to a restart. Only the caller that asks
+ * pays for the wait; a failed boot itself is unchanged.
+ */
+bool rtkit_silent_after_power_wait(rtkit_dev_t *rtk)
+{
+    if (!rtk->iop_wait_silent)
+        return false;
+
+    u64 timeout = timeout_calculate(RTKIT_SILENT_GRACE_US);
+    while (!timeout_expired(timeout)) {
+        if (rtkit_can_recv(rtk)) {
+            rtkit_printf("IOP sent a message after its power wait; not silent\n");
+            rtk->iop_wait_silent = false;
+            return false;
+        }
+    }
+    return !rtk->crashed;
 }
 
 u32 rtkit_get_timeout(rtkit_dev_t *rtk)

@@ -595,6 +595,9 @@ static bool nvme_ans_start_cold(void)
     return true;
 }
 
+/* The last failed start said HELLO and then went quiet (nvme_ans_silent()). */
+static bool nvme_ans_went_quiet;
+
 /*
  * Stop ANS's CPU and reset ANS alone through PMGR, after a power cycle of ANS and its PCIe block
  * when asked, then put the SART entries back and take a fresh RTKit instance for the next start.
@@ -605,6 +608,11 @@ static bool nvme_ans_reset_for_start(bool power_cycle)
 {
     if (rtkit_has_owned_buffers(nvme_rtkit)) {
         printf("nvme: the failed start granted ANS buffers; not starting it again\n");
+        return false;
+    }
+    /* Last look before the stop discards the mailbox: a quiet firmware that spoke isn't reset. */
+    if (nvme_ans_went_quiet && rtkit_can_recv(nvme_rtkit)) {
+        printf("nvme: ANS sent a message before its reset; not resetting it\n");
         return false;
     }
     rtkit_stop(nvme_rtkit);
@@ -635,12 +643,19 @@ static bool nvme_ans_reset_for_start(bool power_cycle)
 }
 
 /*
- * A failed start that got no HELLO at all. A firmware that answered may be resuming (NAND work
- * around these transitions, a slow power report) and isn't reset under it.
+ * A failed start that got no HELLO at all, or HELLO and then nothing at all: no message of any
+ * kind during its IOP power wait, nor in the short grace after it (seen on the J713 with CPU
+ * status 0x6e). A firmware that reported a power state, sent anything, or got as far as
+ * BOOT_STATUS may be resuming (NAND work around these transitions, a slow power report) and isn't
+ * reset under it.
  */
 static bool nvme_ans_silent(void)
 {
-    return nvme_rtkit && rtkit_no_hello(nvme_rtkit);
+    if (!nvme_rtkit)
+        return false;
+    bool no_hello = rtkit_no_hello(nvme_rtkit);
+    nvme_ans_went_quiet = !no_hello && rtkit_silent_after_power_wait(nvme_rtkit);
+    return no_hello || nvme_ans_went_quiet;
 }
 
 /*
@@ -650,7 +665,8 @@ static bool nvme_ans_silent(void)
  * that the SoC reset caught halfway, a watchdog reset with ANS stopped for sleep) sends no HELLO
  * after the run bit, then or later, and the state survives warm reboots. Such a start is made
  * again from a reset ANS, warm and then cold: first after a reset of ANS alone, then after a
- * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO is made again.
+ * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO, or HELLO and no
+ * power report at all, is made again.
  */
 static bool nvme_ans_power_on(void)
 {
