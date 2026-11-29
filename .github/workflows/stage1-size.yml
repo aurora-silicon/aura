@@ -38,7 +38,7 @@ jobs:
         env:
           WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install the aarch64-linux-gnu- toolchain and Rust target
         run: |
@@ -66,7 +66,7 @@ jobs:
         env:
           WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install LLVM, LLD, GNU make and the Rust target
         run: |
@@ -98,7 +98,7 @@ jobs:
         env:
           WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Stage 1 room
         # rpmbuild's %build exports Fedora's RUSTFLAGS (%build_rustflags); aura must link the
@@ -123,7 +123,7 @@ jobs:
         env:
           WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Arch Linux ARM root filesystem
         run: |
@@ -164,7 +164,7 @@ jobs:
         env:
           WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
       - name: Stage 1 room
