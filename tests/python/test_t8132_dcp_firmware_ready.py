@@ -23,11 +23,10 @@ def function(source, signature):
 
 def test_clear_runs_before_every_early_exit():
     kboot = (ROOT / "src/kboot.c").read_text()
-    body = function(kboot, "static int dt_set_m4_dcp_handoff(void)")
+    body = function(kboot, "static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)")
     clear = body.index("dt_clear_m4_dcp_ready();")
     bails = [m.start() for m in re.finditer(r"\bbail\(|\breturn ret;", body)]
-    # Only the unsupported-target bail (not a T8132 dcp: the marker is not ours) comes first.
-    assert [b for b in bails if b < clear] == [body.index('bail("FDT: unsupported native DCP')]
+    assert all(clear < bail for bail in bails)
     assert body.index("dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));") > bails[-1]
 
 
@@ -35,6 +34,7 @@ def test_t8132_dcp_firmware_ready(tmp_path):
     kboot = (ROOT / "src/kboot.c").read_text()
     define = re.search(r'#define T8132_DCP_READY\s+"[^"]+"\n', kboot).group(0)
     production = "".join(function(kboot, sig) for sig in (
+        "static bool dt_dcp_fw_clocks(void)",
         "static void dt_clear_m4_dcp_ready(void)",
         "static bool dt_publish_m4_dcp_fw27_clocks(bool maps)",
         "static void dt_mark_m4_dcp_ready(bool fw27_clocks)"))
