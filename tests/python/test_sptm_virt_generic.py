@@ -40,9 +40,10 @@ NOP = 0xD503201F
 J700_PORT = ("/arm-io/nub-spmi-a0/hpm0", "/arm-io/usb-drd", "/arm-io/dart-usb", "/arm-io/atc-phy0",
              "/arm-io/atc0-dpxbar", "/arm-io/atc0-dpphy", "/arm-io/i2c2/usb-repeater-i2c",
              "/arm-io/i2c2/usb-hub-i2c")
-J700_PATCHES = [(0x3258, NOP), (0x129ec, 0x14000056), (0x128c0, 0x140000A1), (0x12B1C, NOP),
-                (0x12B28, NOP), (0x12B34, NOP), (0x12B40, NOP), (0x39164, NOP), (0x39170, NOP),
-                (0x391AC, NOP), (0x391B8, NOP)]
+# Since aura#298 the APSTS matcher also finds the secondary entry's poll (-0xC2C4).
+J700_PATCHES = [(-0xC2C4, NOP), (0x3258, NOP), (0x129ec, 0x14000056), (0x128c0, 0x140000A1),
+                (0x12B1C, NOP), (0x12B28, NOP), (0x12B34, NOP), (0x12B40, NOP), (0x39164, NOP),
+                (0x39170, NOP), (0x391AC, NOP), (0x391B8, NOP)]
 # The sleep path's old table: pmgr reg indices, PMC pages, wake status, AMCC, link, report-off.
 S2R_OLD = {
     "j700-25G83": dict(soc_ps=21, cluster_ctl=28, pwrgate=22, cllt=27, nub_ap=4, aon=1, clkgen=2,

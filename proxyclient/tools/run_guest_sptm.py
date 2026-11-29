@@ -447,6 +447,45 @@ XNU_QUIRKS = (
                     0x1400000f),
                    ("task PAC key reprogramming (4)", "BootKC-rx", 0x2f288c4, 0x540001e0,
                     0x1400000f))),
+    # T8122's xnu-13432.41.4 (macOS 27.2, 26B123, kernelcache.release.mac15g; J615, J613). The
+    # T8112 entry above, ported the same way (each site's 48-instruction window, PC-relative
+    # immediates masked, matches exactly once here; the twin PAC-key guards twice, paired in order;
+    # every PAC site sits 0x58000 below T8112's). The mix-and-match skip keeps its b +0x22: the
+    # 0x24 words from the site on match T8112's under the same masks. The RO-zone branch, the
+    # mix-and-match question and the NVRAM write land on the same words when ported from T8132's
+    # mac16g as well; the trust-cache result comes from that port (T8112's entry has none). rorgn
+    # globals from the matched function's adrp/str pairs. Nothing hidden, as on T8112 and T8132.
+    # Fingerprint: the RO-zone branch.
+    dict(release=b"xnu-13432.41.4~", fingerprint=("__TEXT_EXEC", 0x3a13aec, 0x540002a9),
+         hide=(),
+         ro_relax=(("zalloc_ro_mut RO-zone check", "BootKC-rx", 0x3a13aec, 0x540002a9,
+                    0x14000015),),
+         rorgn=(("rorgn register read", "BootKC-rx", 0x3266694, 0x370001a8, 0x1400000d),),
+         rorgn_globals=(0xeac020, 0xeac028),
+         nvram_mutable=(("Image4 storageInit mix-and-match question", "BootKC-rx",
+                         0x2b0b444, 0x34000080, 0x14000022),),
+         tc_force=(("trust-cache load result", "BootKC-rx",
+                    0x36d5204, 0x340000e0, 0x14000007),),
+         nvram_ro=(("AppleARMNORNVRAM::write", "BootKC-rx", 0x1dc79c, 0xaa0003e8, 0x52800000),
+                   ("AppleARMNORNVRAM::write return", "BootKC-rx", 0x1dc7a0, 0x52805840,
+                    0xd65f03c0)),
+         pac_keys=(("task PAC key reprogramming (switch)", "BootKC-rx", 0x3083d10, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (2)", "BootKC-rx", 0x3083dd4, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (3)", "BootKC-rx", 0x3083fdc, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (4)", "BootKC-rx", 0x3084288, 0x540001e0,
+                    0x1400000f))),
+    # T6041's xnu-13432.1.9 (macOS 27.0, 26A428, kernelcache.release.mac16j; J616s). Only the NVRAM
+    # write, as T6041's 26B131 entry above, ported from it (each word's 48-instruction window
+    # matches once). Not yet run as a guest: whether 26A428 also needs the rorgn/PAC sites of the
+    # J813 entry is open. Fingerprint: the NVRAM write.
+    dict(release=b"xnu-13432.1.9~", fingerprint=("__TEXT_EXEC", 0x1bb60c, 0xaa0003e8),
+         hide=(), ro_relax=(),
+         nvram_ro=(("AppleARMNORNVRAM::write", "BootKC-rx", 0x1bb60c, 0xaa0003e8, 0x52800000),
+                   ("AppleARMNORNVRAM::write return", "BootKC-rx", 0x1bb610, 0x52805840,
+                    0xd65f03c0))),
 )
 
 
