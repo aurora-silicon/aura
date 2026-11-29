@@ -646,7 +646,7 @@ static void s2r_rtc_setup(void)
         {
             const char *name = adt_get_name(adt, bus);
             int pmu = bus;
-            if (strncmp(name, "nub-spmi", 8))
+            if (!name || strncmp(name, "nub-spmi", 8))
                 continue;
             ADT_FOREACH_CHILD(adt, pmu)
             {
@@ -1362,6 +1362,8 @@ static void s2r_hook_full(void)
             ADT_FOREACH_CHILD(adt, node)
             {
                 const char *name = adt_get_name(adt, node);
+                if (!name)
+                    continue;
                 const char *what =
                     (sptm_virt_s2r_extra & 0x10) && !strcmp(name, "aic")         ? "aic"
                     : (sptm_virt_s2r_extra & 0x20) && !strncmp(name, "dart-", 5) ? "dart"
@@ -1598,7 +1600,7 @@ static void s2r_t6050_coproc(bool mem)
     ADT_FOREACH_CHILD(adt, node)
     {
         const char *name = adt_get_name(adt, node);
-        if (sptm_virt_s2r_cp_skip_ans && !strcmp(name, "ans"))
+        if (!name || (sptm_virt_s2r_cp_skip_ans && !strcmp(name, "ans")))
             continue;
         if (s2r_cp_compat(node, "iop,ascwrap") || s2r_cp_compat(node, "iop-sep,ascwrap")) {
             s2r_cp_reg(name, 0, "asc", 0, 0x4000);
@@ -1662,6 +1664,12 @@ static bool s2r_ring_alloc(u64 ring_bytes)
     sptm_virt_s2r_nrec = ring_bytes / sizeof(struct s2r_rec);
     sptm_virt_s2r_head = 0;
     return true;
+}
+
+/* A ring for a tracer that has no sleep path (the SEP trace): the big one, if none exists. */
+bool sptm_virt_s2r_ring_ensure(void)
+{
+    return sptm_virt_s2r_ring || s2r_ring_alloc(S2R_RING_BYTES_BIG);
 }
 
 /* A missing sleep profile must not disable link keeping or passive live recording. */
