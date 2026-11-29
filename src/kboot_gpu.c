@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "kboot.h"
 #include "adt.h"
 #include "assert.h"
@@ -1124,8 +1126,8 @@ static void calc_power_t6030(u32 count, const struct perf_state *core, float lea
 #define G15G_STANDIN_LEAK 6412.0f
 
 /*
- * T8122 (G15G) leakage fuse. On either M3 Air, every boot reads the two fuse words
- * (T8122_LEAK_FUSE_WORD0/1, t8122_leak_fuse_export() below) and decodes two fields:
+ * T8122 (G15G) leakage fuse. On every T8122 boot, whichever Mac the die is in, aura reads the
+ * two fuse words (T8122_LEAK_FUSE_WORD0/1, t8122_leak_fuse_export() below) and decodes two fields:
  * - field A, 14 bits: bits 31:29 of word 0 are its low 3 bits, bits 10:0 of word 1 its high 11;
  * - field B, 10 bits: bits 20:11 of word 1.
  * The other bits are not used. The values are 2 x (A + 1) and B + 1. Both are logged and
@@ -2599,9 +2601,11 @@ static int dt_set_gpu_g15(void *dt, const struct g15_soc *soc)
 static int dt_set_gpu_t8122(void *dt);
 
 /*
- * On a J613 or J615, read the same T8122 leakage fuse words under the
- * exception guard, before anything powers the GPU, then log and export the decoded values (see
- * t8122_leak_fuse_decode()). It changes nothing else: the GPU setup uses them only with
+ * On every T8122, read the leakage fuse words under the exception guard, before anything powers
+ * the GPU, then log and export the decoded values (see t8122_leak_fuse_decode()). The words are
+ * in the T8122 die's own fuse block at a fixed address, so every Mac built on this chip (the M3
+ * Airs J613/J615, the 14" MacBook Pro J504, the iMacs J433/J434) has them; nothing about them is
+ * a board's. It changes nothing else: the GPU setup uses them only with
  * chosen.asahi,t8122-gpu-fuse-leakage=1. A fault or a full device tree is logged, and the boot
  * goes on without the property.
  */
@@ -2609,8 +2613,7 @@ static void t8122_leak_fuse_export(void *dt)
 {
     t8122_fuse_valid = false;
     t8122_fuse_use = g15_optin(dt, T8122_LEAK_FUSE_OPTIN);
-    if (chip_id != T8122 || (fdt_node_check_compatible(dt, 0, "apple,j613") &&
-                             fdt_node_check_compatible(dt, 0, "apple,j615")))
+    if (chip_id != T8122)
         return;
 
     int before = g15_guard_begin();
@@ -3095,6 +3098,17 @@ static int dt_set_gpu_t8122(void *dt)
  */
 #define G17_MAX_PERF_STATES 16
 
+/*
+ * A Stage 1 only chains the Stage 2 that boots the OS, and has no room below the DCP log
+ * buffer for the SRAM fill: there a node's apple,sram-microvolt stays 0, which the kernel
+ * refuses, so the GPU stays off rather than running on an unfilled table.
+ */
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+#define G17_FILL_SRAM 0
+#else
+#define G17_FILL_SRAM 1
+#endif
+
 /* G17 SoCs whose firmware iBoot loads and whose UAT it sets up for a raw boot object */
 struct g17_soc {
     const char *compat;           /* Linux compatible */
@@ -3338,6 +3352,18 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
             goto disable;
 
     int ph_len;
+    /*
+     * A DT that states each OPP's SRAM voltage (T8142) gets the machine's own, from
+     * perf-states-sram, as its core voltages come from perf-states: the SRAM table
+     * tracks the chip's bin, so a board-wide one would not hold on every Mac. Only
+     * such a node's SRAM table is checked; the others do not use it.
+     */
+    bool sram_uv = G17_FILL_SRAM && fdt_getprop(dt, gpu, "apple,sram-microvolt", &ph_len);
+    if (sram_uv && ph_len != (int)(count * sizeof(fdt32_t)))
+        goto disable;
+    for (u32 i = 0; sram_uv && i < count; i++)
+        if (sram[i].volt > UINT32_MAX / 1000)
+            goto disable;
     const fdt32_t *opp_ph = fdt_getprop(dt, gpu, "operating-points-v2", &ph_len);
     if (!opp_ph || ph_len != sizeof(*opp_ph))
         goto disable;
@@ -3389,6 +3415,13 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
             fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", states[opp_count].volt * 1000))
             goto disable;
         opp_count++;
+    }
+    if (sram_uv) {
+        fdt32_t cells[G17_MAX_PERF_STATES];
+        for (u32 i = 0; i < count; i++)
+            cells[i] = cpu_to_fdt32(sram[i].volt * 1000);
+        if (fdt_setprop_inplace(dt, gpu, "apple,sram-microvolt", cells, count * sizeof(*cells)))
+            goto disable;
     }
     for (size_t i = 0; i < nregions; i++)
         if (dt_set_resvmem(dt, regions[i].path, base[i], size[i]))
@@ -4091,7 +4124,7 @@ static int dt_set_gpu_t6041(void *dt)
             goto disable;
         memcpy(&base_pstate, base_prop, sizeof(base_pstate));
     }
-    if (base_pstate != 1) {
+    if (base_pstate < 1 || base_pstate >= count - 1) {
         printf("FDT: GPU: invalid T6041 gpu-perf-base-pstate\n");
         goto disable;
     }
@@ -4144,7 +4177,7 @@ static int dt_set_gpu_t6041(void *dt)
     int n = read_failed ? -1 : t6040_perf_map(sgx_base + 0xe01400, index_a);
     int n_b = n < 0 ? -1 : t6040_perf_map(sgx_base + 0xe01480, index_b);
     pmgr_restore_modes(&sgx_power);
-    if (n < 0 || n_b != n)
+    if (n < 2 || n_b != n || base_pstate >= (u32)(n - 1))
         goto disable;
 
     if (masks[2] || (masks[1] >> (T6041_CLUSTERS * T6040_CORES - 32)))
