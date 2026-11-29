@@ -20,7 +20,9 @@ def test_no_chip_or_aperture_numbers_in_reader():
     for token in ("T8122", "0x220000000", "0x222000000", "0x690", "0x1c00", "25G83", "J613"):
         assert token not in source
     full = (REPO / "src/sptm_virt_s2.c").read_text()
-    assert "return amcc_uses_plane_offsets() || amcc_lockregs_parse(&lr);" in full
+    # lab hvfleet: an unusable node (K114s T6050: aperture 0 disagrees with the MCC planes) no longer
+    # refuses entry; the AMCC stays unhooked as before the shadow. A hook that fails part way still panics.
+    assert "lock-regs not usable here; AMCC left unhooked" in full
     assert 'panic("SPTM-virt[amcc]: lock-regs shadow setup failed' in full
 
 
