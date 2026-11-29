@@ -282,7 +282,7 @@ OBJECTS := \
 	dcp_iboot.o \
 	debugport.o \
 	devicetree.o \
-	display.o \
+	display.o display_route.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
