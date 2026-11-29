@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "../build/build_cfg.h"
+
 #include "adt.h"
 #include "pcie.h"
 #include "pmgr.h"
@@ -46,8 +48,10 @@ static const struct t6050_port {
     {3, {0x21421b21}, "ASM3142 xHCI", false, false},
     /* The N1's control function: 1900 in its ROM personality, 1901 once its firmware runs */
     {0, {0x1900106b, 0x1901106b}, "N1 Wi-Fi/Bluetooth", false, false},
+#if !(defined(CHAINLOADING) && !defined(ESP_STAGE2))
     /* Existing links must reserve their buses before this newly trained port. */
     {1, {0x975517a0}, "GL9755 SD reader", false, true},
+#endif
 };
 
 /* apcie0 "reg": shared windows, then six per port */
@@ -688,6 +692,10 @@ static int stage_g(const struct port_regs *pp)
 /* Leave the optional reader powered through the Linux handoff. */
 static int sdreader_power(const struct port_regs *pp)
 {
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    (void)pp;
+    return 1;
+#else
     const char *property = "function-sd_pwr_en";
     int node = adt_path_offset(adt, pp->bridge);
     if (node < 0)
@@ -712,6 +720,7 @@ static int sdreader_power(const struct port_regs *pp)
         return 0;
     }
     return 1;
+#endif
 }
 
 /* B-G for one port, after the shared A and S */
@@ -782,12 +791,14 @@ int pcie_t6050_init(void)
         char bridge[40];
 
         pr[i].p = &ports[i];
+#if !(defined(CHAINLOADING) && !defined(ESP_STAGE2))
         if (pr[i].skip) {
             printf("pcie-t6050: port %d (%s): left for DT/kernel\n", ports[i].port,
                    ports[i].endpoint);
             pr[i].ctl = 0;
             continue;
         }
+#endif
         snprintf(bridge, sizeof(bridge), "%s/pci-bridge%d", apcie_path, ports[i].port);
         pr[i].absent = adt_path_offset(adt, bridge) < 0;
         if (pr[i].absent) {
@@ -911,12 +922,16 @@ static int t6050_port_node(void *dt, int port)
  */
 void pcie_t6050_prepare_fdt(void *dt)
 {
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    (void)dt;
+#else
     for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
         if (!ports[i].fdt_opt_in)
             continue;
         int rp = t6050_port_node(dt, ports[i].port);
         pr[i].skip = rp < 0 || fdt_getprop(dt, rp, "pwren-gpios", NULL) != NULL;
     }
+#endif
 }
 
 /* Set the status of port `i`'s root port node and of the DART with phandle `dart` */
@@ -1021,8 +1036,10 @@ int pcie_t6050_handoff_fdt(void *dt)
     int n = len / 16;
 
     for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+#if !(defined(CHAINLOADING) && !defined(ESP_STAGE2))
         if (pr[i].skip)
             continue;
+#endif
         int rp = t6050_port_node(dt, ports[i].port);
         if (rp == -FDT_ERR_NOTFOUND) {
             printf("pcie-t6050: port %d %s and not in the tree\n", ports[i].port,

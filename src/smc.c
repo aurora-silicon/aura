@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "adt.h"
 #include "assert.h"
 #include "malloc.h"
@@ -293,6 +295,12 @@ int smc_adt_function_write(smc_dev_t *smc, const struct smc_adt_function *fn, u3
 
 int smc_adt_function_set(const char *path, const char *prop, u32 level)
 {
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    (void)path;
+    (void)prop;
+    (void)level;
+    return 1;
+#else
     struct smc_adt_function fn;
     int ret = smc_adt_function_get(path, prop, &fn);
 
@@ -305,6 +313,7 @@ int smc_adt_function_set(const char *path, const char *prop, u32 level)
     ret = smc_adt_function_write(smc, &fn, level);
     smc_shutdown(smc);
     return ret ? -1 : 0;
+#endif
 }
 
 int smc_adt_function_reset(const char *path, u32 settle_ms)

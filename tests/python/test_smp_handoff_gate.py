@@ -64,6 +64,7 @@ static bool pcie_radio_board_fdt(void *p) { return false; }
 static int pcie_prepare_fdt(void *p) { return 0; }
 static int pcie_handoff_fdt(void *p) { return 0; }
 /* No modelled chip takes the T6050 PCIe handoff. */
+static void pcie_t6050_prepare_fdt(void *p) { abort(); }
 static int pcie_t6050_handoff_fdt(void *p) { abort(); }
 static int pcie_apcie_tables_fdt(void *p, int capacity) { return 0; }
 static void pcie_set_os_restores_apcie(bool restores) {}
