@@ -285,54 +285,6 @@ static const struct adt_tunable_info atc_tunables_t8152_cio[] = {
     {"tunable_LN0_RXAEQ_TOP_REGS_CIO", "apple,tunable-lane1-cio", 0x109c0, 0x200, true},
     {"tunable_LN0_RXTX_TXD_CFG_CIO", "apple,tunable-lane1-cio", 0x11af0, 0x100, true},
     {"tunable_LN0_RXTX_TXD_CFG_CIO", "apple,tunable-lane1-cio", 0xde90, 0x100, true},
-    {"tunable_ACIOPHY_USBC0_DFLT", "apple,tunable-lane0-usb", 0x15c00, 0x100, true},
-    {"tunable_ACIOPHY_USBC0_USB", "apple,tunable-lane0-usb", 0x15c00, 0x100, true},
-    {"tunable_LN0_ARBITER_REGS_DFLT", "apple,tunable-lane0-usb", 0x8280, 0x100, true},
-    {"tunable_LN0_RX_TOP_REGS_DFLT", "apple,tunable-lane0-usb", 0x8cf0, 0x100, true},
-    {"tunable_LN0_RX_DFE_REGS_DFLT", "apple,tunable-lane0-usb", 0x77c0, 0x100, true},
-    {"tunable_LN0_SMGR_REGS_DFLT", "apple,tunable-lane0-usb", 0x7d80, 0x100, true},
-    {"tunable_LN0_RXAEQ_TOP_REGS_DFLT", "apple,tunable-lane0-usb", 0x79c0, 0x400, true},
-    {"tunable_LN0_RX_SHM_REGS_DFLT", "apple,tunable-lane0-usb", 0x8700, 0x100, true},
-    {"tunable_LN0_TXSEQ_REGS_DFLT", "apple,tunable-lane0-usb", 0x4c80, 0x100, true},
-    {"tunable_LN0_TX_SHM_AHB_DFLT", "apple,tunable-lane0-usb", 0x4f90, 0x100, true},
-    {"tunable_LN0_ASDC_TXSPL_CM_DFLT", "apple,tunable-lane0-usb", 0x4e20, 0x100, true},
-    {"tunable_LN0_ASDC_TXSPL_CM_DFLT", "apple,tunable-lane0-usb", 0x8980, 0x100, true},
-    {"tunable_LN0_DIV40_REGS_DFLT", "apple,tunable-lane0-usb", 0x8580, 0x100, true},
-    {"tunable_LN0_RX_PCTRL_REGS_DFLT", "apple,tunable-lane0-usb", 0x8600, 0x100, true},
-    {"tunable_LN0_CTLE_EQ_REGS_DFLT", "apple,tunable-lane0-usb", 0x7f80, 0x100, true},
-    {"tunable_L0_RXCALACC_HALFUI_DFLT", "apple,tunable-lane0-usb", 0x7300, 0x100, true},
-    {"tunable_L0_RXCALACC_EDSKEW_DFLT", "apple,tunable-lane0-usb", 0x7280, 0x100, true},
-    {"tunable_LN0_TXSPL_TXDCC_DFLT", "apple,tunable-lane0-usb", 0x4d80, 0x100, true},
-    {"tunable_LN0_SMGR_REGS_USB", "apple,tunable-lane0-usb", 0x7d80, 0x100, true},
-    {"tunable_LN0_DETECTOR_REGS_USB", "apple,tunable-lane0-usb", 0x8480, 0x100, true},
-    {"tunable_LN0_DIV40_REGS_USB", "apple,tunable-lane0-usb", 0x8580, 0x100, true},
-    {"tunable_LN0_CTLE_EQ_REGS_USB", "apple,tunable-lane0-usb", 0x7f80, 0x100, true},
-    {"tunable_LN0_RXAEQ_TOP_REGS_USB", "apple,tunable-lane0-usb", 0x79c0, 0x200, true},
-    {"tunable_LN0_TXSEQ_REGS_USB", "apple,tunable-lane0-usb", 0x4c80, 0x100, true},
-    {"tunable_ACIOPHY_USBC0_DFLT", "apple,tunable-lane1-usb", 0x15c00, 0x100, true},
-    {"tunable_ACIOPHY_USBC0_USB", "apple,tunable-lane1-usb", 0x15c00, 0x100, true},
-    {"tunable_LN0_ARBITER_REGS_DFLT", "apple,tunable-lane1-usb", 0x11280, 0x100, true},
-    {"tunable_LN0_RX_TOP_REGS_DFLT", "apple,tunable-lane1-usb", 0x11cf0, 0x100, true},
-    {"tunable_LN0_RX_DFE_REGS_DFLT", "apple,tunable-lane1-usb", 0x107c0, 0x100, true},
-    {"tunable_LN0_SMGR_REGS_DFLT", "apple,tunable-lane1-usb", 0x10d80, 0x100, true},
-    {"tunable_LN0_RXAEQ_TOP_REGS_DFLT", "apple,tunable-lane1-usb", 0x109c0, 0x400, true},
-    {"tunable_LN0_RX_SHM_REGS_DFLT", "apple,tunable-lane1-usb", 0x11700, 0x100, true},
-    {"tunable_LN0_TXSEQ_REGS_DFLT", "apple,tunable-lane1-usb", 0xdc80, 0x100, true},
-    {"tunable_LN0_TX_SHM_AHB_DFLT", "apple,tunable-lane1-usb", 0xdf90, 0x100, true},
-    {"tunable_LN0_ASDC_TXSPL_CM_DFLT", "apple,tunable-lane1-usb", 0xde20, 0x100, true},
-    {"tunable_LN0_ASDC_TXSPL_CM_DFLT", "apple,tunable-lane1-usb", 0x11980, 0x100, true},
-    {"tunable_LN0_DIV40_REGS_DFLT", "apple,tunable-lane1-usb", 0x11580, 0x100, true},
-    {"tunable_LN0_RX_PCTRL_REGS_DFLT", "apple,tunable-lane1-usb", 0x11600, 0x100, true},
-    {"tunable_LN0_CTLE_EQ_REGS_DFLT", "apple,tunable-lane1-usb", 0x10f80, 0x100, true},
-    {"tunable_L0_RXCALACC_HALFUI_DFLT", "apple,tunable-lane1-usb", 0x10300, 0x100, true},
-    {"tunable_L0_RXCALACC_EDSKEW_DFLT", "apple,tunable-lane1-usb", 0x10280, 0x100, true},
-    {"tunable_LN0_TXSPL_TXDCC_DFLT", "apple,tunable-lane1-usb", 0xdd80, 0x100, true},
-    {"tunable_LN0_SMGR_REGS_USB", "apple,tunable-lane1-usb", 0x10d80, 0x100, true},
-    {"tunable_LN0_DETECTOR_REGS_USB", "apple,tunable-lane1-usb", 0x11480, 0x100, true},
-    {"tunable_LN0_DIV40_REGS_USB", "apple,tunable-lane1-usb", 0x11580, 0x100, true},
-    {"tunable_LN0_CTLE_EQ_REGS_USB", "apple,tunable-lane1-usb", 0x10f80, 0x100, true},
-    {"tunable_LN0_RXAEQ_TOP_REGS_USB", "apple,tunable-lane1-usb", 0x109c0, 0x200, true},
-    {"tunable_LN0_TXSEQ_REGS_USB", "apple,tunable-lane1-usb", 0xdc80, 0x100, true},
 };
 static const struct adt_tunable_info atc_tunables_t8152_usb3[] = {
     {"tunable_ACIOPHY_CMN_DFLT", "apple,tunable-common-a", 0x800, 0x100, true},
@@ -954,6 +906,47 @@ static void dt_copy_atc_t6030_dp_tunables(void *dt, int adt_node, int fdt_node,
 }
 
 /*
+ * T8152 Type-C ports run both CIO and USB3 (either lane by plug orientation). Publish both USB3
+ * lane lists together from the shared T8152 USB3 group table so missing or malformed USB3
+ * calibration clears only the two USB3 properties and leaves valid common/CIO tuning intact.
+ */
+static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node,
+                                            const char *adt_path)
+{
+    static const char *const lane_names[] = {
+        "apple,tunable-lane0-usb",
+        "apple,tunable-lane1-usb",
+    };
+
+    for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++)
+        fdt_delprop(dt, fdt_node, lane_names[lane]);
+
+    for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++) {
+        u32 lane_bias = lane ? 0x9000 : 0;
+
+        for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8152_usb3); i++) {
+            struct adt_tunable_info entry = atc_tunables_t8152_usb3[i];
+            bool is_usbc0 = entry.reg_offset == 0x15c00;
+            bool is_lane0 = !strcmp(entry.fdt_name, "apple,tunable-lane0-usb");
+
+            if (!is_usbc0 && !is_lane0)
+                continue;
+            entry.fdt_name = lane_names[lane];
+            if (is_lane0)
+                entry.reg_offset += lane_bias;
+            if (dt_append_atc_tunable(dt, adt_node, fdt_node, &entry))
+                goto cleanup;
+        }
+    }
+    return;
+
+cleanup:
+    for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++)
+        fdt_delprop(dt, fdt_node, lane_names[lane]);
+    printf("FDT: %s: T8152 USB3 lane tunables unavailable; keeping CIO tuning\n", adt_path);
+}
+
+/*
  * The controller tunables macOS applies in either role (usb-drdN in the ADT), for the dwc3 node
  * driven by that ATC PHY. dwc3-apple applies them after each core reset. Without them a controller
  * in device mode enumerates but never finishes SET_CONFIGURATION for a function that queues an
@@ -1193,6 +1186,10 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
                adt_path);
         goto cleanup;
     }
+
+    if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8152", 0) &&
+        !fdt_getprop(dt, fdt_node, "apple,fixed-usb3", NULL))
+        dt_copy_t8152_cio_usb3_tunables(dt, adt_node, fdt_node, adt_path);
 
     dt_copy_drd_default_tunables(dt, port, dt_alias);
     return;
