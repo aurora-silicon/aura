@@ -483,6 +483,39 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /*
+     * Table levels from the ADT (lab hvfleet): T8122/T6041 dart-dcp = two levels at vm-base 2^40
+     * (DVA minus vm-base), T8132/T8140/T6050 = three levels on the full DVA (top index 16).
+     */
+    {
+        struct dafk_dcp *e = &dafk[1];
+        u64 pg = page_alloc(), dva = (1UL << 40) + 0x123c000UL;
+        dart_map(&dart[1], 0x123c000UL, pg);
+        e->sid = 0;
+        e->levels = 2;
+        e->vm_base = 1UL << 40;
+        if (dafk_translate(e, dva + 0x10) != pg + 0x10) {
+            fprintf(stderr, "two levels at vm-base 2^40: DVA minus vm-base not walked\n");
+            return 1;
+        }
+        e->vm_base = 0; /* no vm-base: a two-level table is not read as three for that DVA */
+        if (dafk_translate(e, dva)) {
+            fprintf(stderr, "a DVA past 2^36 without vm-base translated through two levels\n");
+            return 1;
+        }
+        u64 l0 = page_alloc();
+        ((u64 *)l0)[16] = ((dart[1].l1 >> 14) << 10) | 1;
+        u32 ttbr = *(u32 *)(dart[1].regs + 0x1400);
+        *(u32 *)(dart[1].regs + 0x1400) = (u32)((l0 >> 14) << 2) | 1;
+        e->levels = 3;
+        e->vm_base = 1UL << 40;
+        if (dafk_translate(e, dva + 0x20) != pg + 0x20) {
+            fprintf(stderr, "three levels: the full DVA not walked from the top level\n");
+            return 1;
+        }
+        *(u32 *)(dart[1].regs + 0x1400) = ttbr;
+    }
+
     FILE *f = fopen(argv[1], "wb");
     struct {
         char magic[8] __attribute__((nonstring));

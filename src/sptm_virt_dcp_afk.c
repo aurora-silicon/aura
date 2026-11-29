@@ -498,7 +498,7 @@ AURA_XTEXT static void dafk_add(const char *name, bool words_only)
 {
     char path[48];
     int p[8];
-    u64 pa, sz, dpa = 0, dsz;
+    u64 pa, sz, dpa = 0, dsz = 0;
 
     if (dafk_n >= DAFK_NDCP)
         return;
