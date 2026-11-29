@@ -41,13 +41,13 @@ libfdt="src/libfdt/fdt.c src/libfdt/fdt_ro.c src/libfdt/fdt_rw.c src/libfdt/fdt_
 # The C files under test go next to nothing but themselves, so that their #include "utils.h"
 # finds the host stand-in in tests/fuzz/host instead of src/utils.h
 python3 -I tests/fuzz/src_copy.py "$out/src_copy.c"
-cp src/kboot_audio.c src/devicetree.c "$out/"
+cp src/kboot_audio.c src/adt_gpio.c src/devicetree.c "$out/"
 
 # shellcheck disable=SC2086
 $CC $cflags $incs tests/fuzz/adt_fuzz.c "$out/libadt_fuzz.a" -lpthread -ldl -lm -o "$out/adt-fuzz"
 # shellcheck disable=SC2086
 $CC $cflags -I"$root/tests/fuzz/host" $incs tests/fuzz/dt_fuzz.c "$out/src_copy.c" "$out/devicetree.c" \
-    "$out/kboot_audio.c" $libfdt "$out/libadt_fuzz.a" -lpthread -ldl -lm -o "$out/dt-fuzz"
+    "$out/kboot_audio.c" "$out/adt_gpio.c" $libfdt "$out/libadt_fuzz.a" -lpthread -ldl -lm -o "$out/dt-fuzz"
 # pmgr.c includes ../build/build_cfg.h, which only a firmware build generates
 mkdir -p "$out/src" "$out/build"
 : >"$out/build/build_cfg.h"
