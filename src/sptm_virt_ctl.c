@@ -556,12 +556,30 @@ AURA_XTEXT static u32 ctl_read32(u64 pa)
 /* PEEK: words from one catalogue range of plain PMGR registers (the power states, the clock
  * generator, the AP nub), never a mailbox, a FIFO or a page aura will not hook, and only on a
  * chip whose never-read words aura knows. */
+/*
+ * Host: extra PEEK ranges [start, end), debug only (AURA_PEEK_EXTRA in run_guest_sptm.py). Lets a
+ * lab run read chosen register words (e.g. clock muxes, DVFS state) on a chip whose catalogue lacks
+ * them. Reads only; a range is the host operator's call, as are the AFK/packet traces.
+ */
+u64 sptm_virt_peek_extra[8][2];
+
 AURA_XTEXT static int ctl_peek(struct auractl_req *r)
 {
     static const char *const ok[] = {"pmgr-", "clkgen", "nub-ap-ctrl"};
     u64 pa = r->arg0, n = r->arg1 ? r->arg1 : 1;
     if ((pa & 3) || n > AURACTL_MAX_PEEK || !r->buf || r->buf_len < n * 4)
         return AURACTL_EINVAL;
+    for (u32 i = 0; i < ARRAY_SIZE(sptm_virt_peek_extra); i++) {
+        u64 s = sptm_virt_peek_extra[i][0], e = sptm_virt_peek_extra[i][1];
+        if (!s || pa < s || pa + n * 4 > e)
+            continue;
+        u32 v[AURACTL_MAX_PEEK];
+        for (u64 k = 0; k < n; k++)
+            v[k] = ctl_read32(pa + 4 * k);
+        r->ret0 = v[0];
+        r->buf_used = n * 4;
+        return ctl_copy(r->buf, v, n * 4, true);
+    }
     u32 nnever;
     if (!ctl_never(&nnever))
         return AURACTL_EACCES;

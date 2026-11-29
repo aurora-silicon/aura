@@ -176,6 +176,7 @@ KNOWN_ENV = {
     "AURA_DCP_AFK_EPS",
     "AURA_DCP_AFK_MAXB",
     "AURA_DCP_AFK_SIO",
+    "AURA_PEEK_EXTRA",
     "AURA_SAMPLE_HZ",
     "AURA_SAMPLE_MAX",
     "AURA_XNU_ENTRY",
@@ -817,6 +818,13 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
         p.write64(sym["sptm_virt_gpu_stop_msg"], env_int("AURA_GPU_STOP_MSG"))
     if os.environ.get("AURA_GPU_PRINT_MAX"):
         p.write32(sym["sptm_virt_gpu_print_max"], env_int("AURA_GPU_PRINT_MAX"))
+    if os.environ.get("AURA_PEEK_EXTRA"):
+        # "0xstart:0xlen,..." -> sptm_virt_peek_extra[i] = {start, start + len}; read-only PEEK ranges
+        for i, ent in enumerate(os.environ["AURA_PEEK_EXTRA"].split(",")[:8]):
+            st, ln = (int(x, 0) for x in ent.split(":"))
+            p.write64(sym["sptm_virt_peek_extra"] + 16 * i, st)
+            p.write64(sym["sptm_virt_peek_extra"] + 16 * i + 8, st + ln)
+            print(f"PEEK extra range {st:#x}..{st + ln:#x}")
     if os.environ.get("AURA_SEP_MAXB"):
         p.write32(sym["sptm_virt_sep_maxb"], env_int("AURA_SEP_MAXB"))
     for env, symbol in (("AURA_DCP_AFK_EPS", "sptm_virt_dcp_afk_eps"),
