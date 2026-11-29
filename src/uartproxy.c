@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "uartproxy.h"
 #include "assert.h"
 #include "dockchannel_uart.h"

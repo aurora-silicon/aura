@@ -1317,8 +1317,15 @@ static void usb_dwc3_cdc_start_bulk_out_xfer(dwc3_dev_t *dev, u8 endpoint_number
 
 #if !USB_DWC3_SUPERSPEED
     memset(dev->endpoints[endpoint_number].xfer_buffer, 0xaa, XFER_SIZE);
-#endif
+    /* An OUT TRB completes on a short packet or when it is full. At full speed a 64-byte proxy
+     * request is one full packet, and a host need not follow it with a ZLP (Linux cdc_acm does
+     * not), so a 16 KiB TRB would wait forever: take one packet per TRB there. */
+    usb_dwc3_start_bulk_transfer(dev, endpoint_number,
+                                 dev->bulk_mps == CDC_FS_BULK_PACKET_SIZE ? CDC_FS_BULK_PACKET_SIZE
+                                                                          : XFER_SIZE);
+#else
     usb_dwc3_start_bulk_transfer(dev, endpoint_number, XFER_SIZE);
+#endif
 }
 
 static void usb_dwc3_cdc_start_bulk_in_xfer(dwc3_dev_t *dev, u8 endpoint_number)
@@ -1362,9 +1369,9 @@ static bool usb_dwc3_cdc_copy_bulk_out_progress(dwc3_dev_t *dev, u8 ep)
     dma_rmb();
 #if !USB_DWC3_SUPERSPEED
     u32 remaining = dev->endpoints[ep].trb->size & DWC3_TRB_SIZE_MASK;
-    if (remaining > XFER_SIZE)
+    if (remaining > dev->endpoints[ep].transfer_length)
         return false;
-    size_t bytes = XFER_SIZE - remaining;
+    size_t bytes = dev->endpoints[ep].transfer_length - remaining;
     return bytes <= ringbuffer_get_free(host2device) &&
            ringbuffer_write(dev->endpoints[ep].xfer_buffer, bytes, host2device) == bytes;
 #else

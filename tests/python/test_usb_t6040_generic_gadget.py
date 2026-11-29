@@ -75,3 +75,25 @@ def test_t6040_released_pipe_in_reset_is_retired():
     # T6050 is unchanged (no row covers it).
     t6050 = usb[usb.index("static dwc3_dev_t *usb_t6050_init("):start]
     assert "already retired" not in t6050
+
+
+def test_uartproxy_sees_the_build_config():
+    # The carrier-window skip is under #ifdef DEBUGUSB_PROXY, which build_cfg.h defines. Without
+    # the include the skip was compiled out of the debug build too (J616s row 2026-11-30, 0x103).
+    proxy = (REPO / "src/uartproxy.c").read_text()
+    include = proxy.index('#include "../build/build_cfg.h"')
+    assert include < proxy.index("#ifdef DEBUGUSB_PROXY")
+
+
+def test_full_speed_bulk_out_takes_one_packet_per_trb():
+    # A 64-byte full-speed request is one full packet and Linux cdc_acm sends no ZLP after it, so
+    # a 16 KiB OUT TRB never completes (J616s fs row 2026-11-30): one packet per TRB at full speed.
+    impl = (REPO / "src/usb_dwc3_impl.inc").read_text()
+    start = impl.index("static void usb_dwc3_cdc_start_bulk_out_xfer(")
+    body = impl[start:impl.index("\n}\n", start)]
+    assert "dev->bulk_mps == CDC_FS_BULK_PACKET_SIZE ? CDC_FS_BULK_PACKET_SIZE" in body
+    start = impl.index("static bool usb_dwc3_cdc_copy_bulk_out_progress(")
+    body = impl[start:impl.index("\n}\n", start)]
+    usb2 = body[:body.index("#else")]
+    assert "dev->endpoints[ep].transfer_length - remaining" in usb2
+    assert "XFER_SIZE - remaining" not in usb2
