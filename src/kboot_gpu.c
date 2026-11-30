@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "kboot.h"
 #include "adt.h"
 #include "assert.h"
@@ -1125,8 +1127,8 @@ static void calc_power_t6030(u32 count, const struct perf_state *core, float lea
 #define G15G_STANDIN_LEAK 6412.0f
 
 /*
- * T8122 (G15G) leakage fuse. On either M3 Air, every boot reads the two fuse words
- * (T8122_LEAK_FUSE_WORD0/1, t8122_leak_fuse_export() below) and decodes two fields:
+ * T8122 (G15G) leakage fuse. On every T8122 boot, whichever Mac the die is in, aura reads the
+ * two fuse words (T8122_LEAK_FUSE_WORD0/1, t8122_leak_fuse_export() below) and decodes two fields:
  * - field A, 14 bits: bits 31:29 of word 0 are its low 3 bits, bits 10:0 of word 1 its high 11;
  * - field B, 10 bits: bits 20:11 of word 1.
  * The other bits are not used. The values are 2 x (A + 1) and B + 1. Both are logged and
@@ -2609,9 +2611,11 @@ static int dt_set_gpu_g15(void *dt, const struct g15_soc *soc)
 static int dt_set_gpu_t8122(void *dt);
 
 /*
- * On a J613 or J615, read the same T8122 leakage fuse words under the
- * exception guard, before anything powers the GPU, then log and export the decoded values (see
- * t8122_leak_fuse_decode()). It changes nothing else: the GPU setup uses them only with
+ * On every T8122, read the leakage fuse words under the exception guard, before anything powers
+ * the GPU, then log and export the decoded values (see t8122_leak_fuse_decode()). The words are
+ * in the T8122 die's own fuse block at a fixed address, so every Mac built on this chip (the M3
+ * Airs J613/J615, the 14" MacBook Pro J504, the iMacs J433/J434) has them; nothing about them is
+ * a board's. It changes nothing else: the GPU setup uses them only with
  * chosen.asahi,t8122-gpu-fuse-leakage=1. A fault or a full device tree is logged, and the boot
  * goes on without the property.
  */
@@ -2619,8 +2623,7 @@ static void t8122_leak_fuse_export(void *dt)
 {
     t8122_fuse_valid = false;
     t8122_fuse_use = g15_optin(dt, T8122_LEAK_FUSE_OPTIN);
-    if (chip_id != T8122 || (fdt_node_check_compatible(dt, 0, "apple,j613") &&
-                             fdt_node_check_compatible(dt, 0, "apple,j615")))
+    if (chip_id != T8122)
         return;
 
     int before = g15_guard_begin();
@@ -3105,6 +3108,17 @@ static int dt_set_gpu_t8122(void *dt)
  */
 #define G17_MAX_PERF_STATES 16
 
+/*
+ * A Stage 1 only chains the Stage 2 that boots the OS, and has no room below the DCP log
+ * buffer for the SRAM fill: there a node's apple,sram-microvolt stays 0, which the kernel
+ * refuses, so the GPU stays off rather than running on an unfilled table.
+ */
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+#define G17_FILL_SRAM 0
+#else
+#define G17_FILL_SRAM 1
+#endif
+
 /* G17 SoCs whose firmware iBoot loads and whose UAT it sets up for a raw boot object */
 struct g17_soc {
     const char *compat;           /* Linux compatible */
@@ -3338,6 +3352,18 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
             goto disable;
 
     int ph_len;
+    /*
+     * A DT that states each OPP's SRAM voltage (T8142) gets the machine's own, from
+     * perf-states-sram, as its core voltages come from perf-states: the SRAM table
+     * tracks the chip's bin, so a board-wide one would not hold on every Mac. Only
+     * such a node's SRAM table is checked; the others do not use it.
+     */
+    bool sram_uv = G17_FILL_SRAM && fdt_getprop(dt, gpu, "apple,sram-microvolt", &ph_len);
+    if (sram_uv && ph_len != (int)(count * sizeof(fdt32_t)))
+        goto disable;
+    for (u32 i = 0; sram_uv && i < count; i++)
+        if (sram[i].volt > UINT32_MAX / 1000)
+            goto disable;
     const fdt32_t *opp_ph = fdt_getprop(dt, gpu, "operating-points-v2", &ph_len);
     if (!opp_ph || ph_len != sizeof(*opp_ph))
         goto disable;
@@ -3389,6 +3415,13 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
             fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", states[opp_count].volt * 1000))
             goto disable;
         opp_count++;
+    }
+    if (sram_uv) {
+        fdt32_t cells[G17_MAX_PERF_STATES];
+        for (u32 i = 0; i < count; i++)
+            cells[i] = cpu_to_fdt32(sram[i].volt * 1000);
+        if (fdt_setprop_inplace(dt, gpu, "apple,sram-microvolt", cells, count * sizeof(*cells)))
+            goto disable;
     }
     for (size_t i = 0; i < nregions; i++)
         if (dt_set_resvmem(dt, regions[i].path, base[i], size[i]))
@@ -3569,7 +3602,7 @@ static u32 t6040_cluster_mw(u32 mv, u32 f_mhz, float leak, float active)
     return (u32)p;
 }
 
-static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
+static u32 t604x_cs_mw(u32 mv, u32 f_mhz, float leak, u64 cs_dyn_bits)
 {
     s32 m;
     float v = t6040_volts(mv, &m);
@@ -3584,7 +3617,7 @@ static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
     T6040_ROUND(i_static);
 
     double d = t6040_exp(t6040_f64(T6040_D_EXPONENT) * t6040_log((double)v));
-    d = d * t6040_f64(T6040_D_CS_DYN);
+    d = d * t6040_f64(cs_dyn_bits);
     T6040_ROUND(d);
     d = d * (double)f_mhz;
     T6040_ROUND(d);
@@ -3597,6 +3630,11 @@ static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
     float p = v * i;
     T6040_ROUND(p);
     return (u32)p;
+}
+
+static u32 t6040_cs_mw(u32 mv, u32 f_mhz, float leak)
+{
+    return t604x_cs_mw(mv, f_mhz, leak, T6040_D_CS_DYN);
 }
 
 static int t6040_read32(u64 addr, u32 *val)
@@ -3978,28 +4016,114 @@ int dt_set_gpu_m4(void *dt);
 /*
  * T6041 (M4 Max).
  *
- * Publishes all verified per-unit and per-boot GPU handoff data (apple,t6041-handoff-version = 1):
+ * Publishes per-unit and per-boot GPU calibration handoff data (apple,t6041-handoff-version = 2):
  * - Operating points (16 OPPs, one voltage per cluster), CS and AFR tables, the six UAT/firmware
  *   regions (including optional 27.2 __DATA_SHARED_RO tail) and OS firmware version.
  * - Verified ADT hardware properties: /arm-io/sgx active-mcc-bit-vector (0x3f for 6 MCCs on J616C;
  *   accepts any nonzero 8-bit mask), gpu-perf-base-pstate (default 1), and the five GPU/SoC
  *   temperature-source rows (g0TR..g3TR, r0TR) from /arm-io/aon-ptd ptd_data_table.
+ * - Efuse leakage coefficients from 0x508374000 (verified live on J616C): four packed 14-bit
+ *   per-cluster core fields across 0xc10..0xc14 (bits 1..56, (raw + 1) * 1.5), shared 10-bit SRAM
+ *   across 0xc20..0xc24 (bits 24..33, (raw + 1) * 3.0, replicated across all four clusters),
+ *   13-bit CS at 0xc1c (bits 9..21, raw + 1), and 12-bit AFR at 0xc28 (bits 4..15, (raw + 1) *
+ *   1.5).
  * - Verified SGX registers (powering /arm-io/sgx around the reads and restoring every PMGR mode):
  *   the 40-bit enabled core mask (sgx+0xe01500..0xe01508, published as a u64 apple,core-mask on
- *   T6041 vs u32 on T6040), both 11-state performance maps (sgx+0xe01400 and sgx+0xe01480), and
- *   the relative frequency ladder computed from perf-states.
- *
- * Efuse leakage (apple,{core,sram,cs,afr}-leak-coef), apple,max-power-mw and apple,perf-relative-a
- * are intentionally NOT emitted yet (reserved for handoff version 2): while /arm-io/pmgr reg[46]
- * on J616C maps the same 0x508374000 efuse page as T6040, T6041 has four GPU clusters rather than
- * two so the exact bit offsets inside 0x508374c00..0x508374c40 and the T6041 CS dynamic power
- * constant must be read-verified on live J616C hardware rather than guessed from T6040.
+ *   T6041 vs u32 on T6040) and both 11-state performance maps (sgx+0xe01400 and sgx+0xe01480).
+ * - Computed power ceiling (apple,max-power-mw) and both relative performance ladders
+ *   (apple,perf-relative-a and apple,perf-relative-b) from the T6040 cluster power model and the
+ *   T6041 CS dynamic coefficient.
  *
  * The fill runs only when the device tree enables the GPU. Anything unexpected disables the GPU
  * node again, and the regions and handoff version stay unpublished unless everything succeeded.
  */
-#define T6041_CLUSTERS 4
-#define T6041_AON_ROWS 5
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+/*
+ * Stage 1 only chains Stage 2 to boot the OS and has no room below the DCP log buffer
+ * (aura-raw.ld) for the T6041 GPU calibration handoff. Leave an enabled T6041 GPU node disabled
+ * (and strip any stale handoff version) so a kernel booted without Stage 2 keeps the GPU off
+ * rather than running on an unfilled table.
+ */
+static int dt_set_gpu_t6041(void *dt)
+{
+    int gpu = fdt_path_offset(dt, "gpu");
+    if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6041"))
+        return 0;
+
+    const char *status = fdt_getprop(dt, gpu, "status", NULL);
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return 0;
+
+    int ret = fdt_delprop(dt, gpu, "apple,t6041-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
+    return fdt_setprop_string(dt, gpu, "status", "disabled") ? -1 : 0;
+}
+#else
+#define T6041_CLUSTERS     4
+#define T6041_AON_ROWS     5
+#define T6041_MAX_POWER_MW 250000U
+/*
+ * T6041 CS dynamic current coefficient (binary32 11.263f, 0x4134353f, widened to binary64),
+ * solved from the public 40-core T6041 reference (hw/t6041.rs + t6041-j575c.dts: 129,702 mW) and
+ * live 32-core J616C black-box measurements (113,169 mW); reproduces both power ceilings and full
+ * relative-A ladders exactly (exact-match binary32 interval [11.2619276, 11.2646637]).
+ */
+#define T6041_D_CS_DYN     0x402686a7e0000000ULL
+
+static int t6041_leakage_valid(float val)
+{
+    u32 bits;
+
+    memcpy(&bits, &val, sizeof(bits));
+    /*
+     * Positive finite binary32 in [1.0, 65536.0); mirrors the kernel calibration check as
+     * defense-in-depth alongside the zero/all-ones fuse rejection.
+     */
+    return bits >= 0x3f800000U && bits < 0x47800000U;
+}
+
+static int t6041_read_efuse(float core_leak[T6041_CLUSTERS], float sram_leak[T6041_CLUSTERS],
+                            float *cs_leak, float *afr_leak)
+{
+    static const u32 ef_off[6] = {0xc10, 0xc14, 0xc1c, 0xc20, 0xc24, 0xc28};
+    u32 ef[6];
+
+    for (int i = 0; i < 6; i++)
+        if (t6040_read32(T6040_EFUSE + ef_off[i], &ef[i]))
+            return -1;
+
+    u64 core_word = ((u64)ef[1] << 32) | ef[0];
+    u64 sram_word = ((u64)ef[4] << 32) | ef[3];
+    const u32 raw[7] = {
+        (u32)((core_word >> 1) & 0x3fff),
+        (u32)((core_word >> 15) & 0x3fff),
+        (u32)((core_word >> 29) & 0x3fff),
+        (u32)((core_word >> 43) & 0x3fff),
+        (u32)((sram_word >> 24) & 0x3ff),
+        (ef[2] >> 9) & 0x1fff,
+        (ef[5] >> 4) & 0xfff,
+    };
+    static const u32 raw_max[7] = {0x3fff, 0x3fff, 0x3fff, 0x3fff, 0x3ff, 0x1fff, 0xfff};
+    for (int i = 0; i < 7; i++)
+        if (raw[i] == 0 || raw[i] == raw_max[i])
+            return -1;
+
+    float sram = (float)(raw[4] + 1) * 3.0f;
+    float cs = (float)(raw[5] + 1);
+    float afr = (float)(raw[6] + 1) * 1.5f;
+    if (!t6041_leakage_valid(sram) || !t6041_leakage_valid(cs) || !t6041_leakage_valid(afr))
+        return -1;
+    for (int c = 0; c < T6041_CLUSTERS; c++) {
+        core_leak[c] = (float)(raw[c] + 1) * 1.5f;
+        if (!t6041_leakage_valid(core_leak[c]))
+            return -1;
+        sram_leak[c] = sram;
+    }
+    *cs_leak = cs;
+    *afr_leak = afr;
+    return 0;
+}
 
 static int t6041_aon_table(u32 out[T6041_AON_ROWS * 3])
 {
@@ -4036,7 +4160,7 @@ static int t6041_aon_table(u32 out[T6041_AON_ROWS * 3])
     return found == ((1U << T6041_AON_ROWS) - 1) ? 0 : -1;
 }
 
-static int dt_set_gpu_t6041(void *dt)
+static __attribute__((noinline)) int dt_set_gpu_t6041(void *dt)
 {
     int gpu = fdt_path_offset(dt, "gpu");
     if (gpu < 0)
@@ -4091,7 +4215,7 @@ static int dt_set_gpu_t6041(void *dt)
             goto disable;
         memcpy(&base_pstate, base_prop, sizeof(base_pstate));
     }
-    if (base_pstate != 1) {
+    if (base_pstate < 1 || base_pstate >= count - 1) {
         printf("FDT: GPU: invalid T6041 gpu-perf-base-pstate\n");
         goto disable;
     }
@@ -4130,6 +4254,11 @@ static int dt_set_gpu_t6041(void *dt)
         t6040_opp_table(dt, gpu, "apple,afr-opp", aux[1]->count, sizeof(u32)) < 0)
         goto disable;
 
+    /* Read and validate efuse leakage before powering SGX. */
+    float core_leak[T6041_CLUSTERS], sram_leak[T6041_CLUSTERS], cs_leak, afr_leak;
+    if (t6041_read_efuse(core_leak, sram_leak, &cs_leak, &afr_leak))
+        goto disable;
+
     /*
      * The 40-bit core mask and A/B performance-state maps live in SGX MMIO (verified identical
      * offsets to T6040). Power /arm-io/sgx only around the reads and restore every PMGR mode.
@@ -4144,7 +4273,7 @@ static int dt_set_gpu_t6041(void *dt)
     int n = read_failed ? -1 : t6040_perf_map(sgx_base + 0xe01400, index_a);
     int n_b = n < 0 ? -1 : t6040_perf_map(sgx_base + 0xe01480, index_b);
     pmgr_restore_modes(&sgx_power);
-    if (n < 0 || n_b != n)
+    if (n < 2 || n_b != n || base_pstate >= (u32)(n - 1))
         goto disable;
 
     if (masks[2] || (masks[1] >> (T6041_CLUSTERS * T6040_CORES - 32)))
@@ -4160,6 +4289,32 @@ static int dt_set_gpu_t6041(void *dt)
     u32 rel_b[T6040_OPPS] = {0};
     if (!t6040_relative_frequencies(states, index_a, index_b, n, base_pstate, rel_b))
         goto disable;
+
+    /* Maximum power of each logical A state. State 0 stays at 0. */
+    u32 power[T6040_MAP_STATES] = {0};
+    for (int i = 1; i < n; i++) {
+        const struct perf_state *s = &states[index_a[i]];
+        u32 c = min((u32)i, (u32)aux[0]->count - 1);
+        u32 cs = t604x_cs_mw(aux[0]->states[c].volt / 1000, aux[0]->states[c].freq / 1000000,
+                             cs_leak, T6041_D_CS_DYN);
+        for (int j = 0; j < T6041_CLUSTERS; j++) {
+            /* A quarter of the CS power per cluster, truncated as in the reference tables. */
+            float r = (float)active[j] / 10.0f;
+            power[i] += t6040_cluster_mw(s[j * count].volt, s->freq / 1000000, core_leak[j], r) +
+                        cs / T6041_CLUSTERS;
+        }
+        /* A power ladder that falls would put the relative-A table above 100. */
+        if (power[i] < power[i - 1])
+            goto disable;
+    }
+
+    /* Keep the unpopulated selector slots explicit and zero in the handoff. */
+    u32 rel_a[T6040_OPPS] = {0};
+    u64 span_p = power[n - 1] - power[0];
+    if (!span_p || power[n - 1] > T6041_MAX_POWER_MW)
+        goto disable;
+    for (int i = 0; i < n; i++)
+        rel_a[i] = (u32)(100ULL * (power[i] - power[0]) / span_p);
 
     /* Everything is validated. Fill the GPU node, then publish the reserved regions last. */
     int opp;
@@ -4181,10 +4336,16 @@ static int dt_set_gpu_t6041(void *dt)
     if (gpu < 0 || firmware_set_fdt(dt, gpu, "apple,firmware-version", &os_firmware) ||
         fdt_setprop_u32(dt, gpu, "apple,active-mcc-bit-vector", active_mcc) ||
         t6040_set_u32s(dt, gpu, "apple,aon-table", aon_table, ARRAY_SIZE(aon_table)) ||
+        t6040_set_floats(dt, gpu, "apple,core-leak-coef", core_leak, T6041_CLUSTERS) ||
+        t6040_set_floats(dt, gpu, "apple,sram-leak-coef", sram_leak, T6041_CLUSTERS) ||
+        t6040_set_floats(dt, gpu, "apple,cs-leak-coef", &cs_leak, 1) ||
+        t6040_set_floats(dt, gpu, "apple,afr-leak-coef", &afr_leak, 1) ||
         t6040_set_u32s(dt, gpu, "apple,perf-map-a", index_a, count) ||
         t6040_set_u32s(dt, gpu, "apple,perf-map-b", index_b, count) ||
+        t6040_set_u32s(dt, gpu, "apple,perf-relative-a", rel_a, count) ||
         t6040_set_u32s(dt, gpu, "apple,perf-relative-b", rel_b, count) ||
         fdt_setprop_u32(dt, gpu, "apple,perf-base-pstate", base_pstate) ||
+        fdt_setprop_u32(dt, gpu, "apple,max-power-mw", power[n - 1]) ||
         fdt_setprop_u64(dt, gpu, "apple,core-mask", core_mask))
         goto disable;
 
@@ -4195,11 +4356,11 @@ static int dt_set_gpu_t6041(void *dt)
     }
 
     gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,t6041-handoff-version", 1))
+    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,t6041-handoff-version", 2))
         goto disable;
 
-    printf("FDT: GPU: T6041 cores %u+%u+%u+%u, MCC mask %#x, top state %u MHz, OS firmware %s\n",
-           active[0], active[1], active[2], active[3], active_mcc, states[count - 1].freq / 1000000,
+    printf("FDT: GPU: T6041 cores %u+%u+%u+%u, MCC mask %#x, max power %u mW, OS firmware %s\n",
+           active[0], active[1], active[2], active[3], active_mcc, power[n - 1],
            os_firmware.string);
     return 0;
 
@@ -4213,9 +4374,10 @@ disable:
     gpu = fdt_path_offset(dt, "gpu");
     if (gpu >= 0 && fdt_setprop_string(dt, gpu, "status", "disabled"))
         return -1;
-    printf("FDT: GPU: invalid T6041 ADT or SGX data, disabling GPU\n");
+    printf("FDT: GPU: invalid T6041 ADT, fuse or SGX data, disabling GPU\n");
     return 0;
 }
+#endif
 
 /*
  * T6050 G17S (M5 Pro: J714s on the 27.0 firmware, K116s on 27.2). iBoot loads both roles' __TEXT
@@ -4435,6 +4597,106 @@ static AURA_XTEXT int t6050_gpu_leakage(void *dt, int gpu)
     return 1;
 }
 
+#ifdef ESP_STAGE2
+/*
+ * M5 Pro (G17S) operating points, filled in place where the DT has their tables on the GPU node:
+ * operating-points-v2 (opp-hz, then opp-microvolt and opp-microvolt-sram, one cell per voltage
+ * table), apple,afr-opp and apple,cs-opp (one cell), and apple,csafr-min-sram-microvolt.
+ *
+ * sgx perf-states and perf-states-sram are perf-state-table-count tables of perf-state-count
+ * {Hz, mV} states. afr-perf-states, which cs-perf-states must equal, is {u64 dies, u64 count}, then
+ * count {u64 uV, u64 Hz}, then the SRAM floor in uV.
+ *
+ * These are the part's own voltages; the driver keeps its board's states and takes them only where
+ * every frequency is its own. The shapes are checked before the first write. Returns 0 when filled,
+ * 1 for a DT without the tables, and a negative step when the ADT or the DT does not fit; the DT is
+ * then left as it is.
+ *
+ * Stage 2 only: Stage 1 has no room for it, and on these Macs Stage 1 loads the ESP's Stage 2,
+ * which boots Linux.
+ */
+#define T6050_GPU_TABLES 2
+
+static AURA_XTEXT int t6050_gpu_opps(void *dt)
+{
+    int gpu = kboot_fdt_path_exact(dt, "gpu"), len;
+    if (gpu < 0 || !fdt_getprop(dt, gpu, "operating-points-v2", NULL))
+        return 1;
+
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    u32 count, tables, clen, slen, alen, cslen;
+    if (sgx < 0 || ADT_GETPROP(adt, sgx, "perf-state-count", &count) != sizeof(count) ||
+        ADT_GETPROP(adt, sgx, "perf-state-table-count", &tables) != sizeof(tables) || count < 2 ||
+        count > MAX_PSTATES || tables != T6050_GPU_TABLES)
+        return -2;
+    const struct perf_state *core = adt_getprop(adt, sgx, "perf-states", &clen);
+    const struct perf_state *sram = adt_getprop(adt, sgx, "perf-states-sram", &slen);
+    if (!core || !sram || clen != tables * count * sizeof(*core) || slen != clen)
+        return -3;
+    /*
+     * State 0 is off. The tables share one rising frequency ladder. Linux checks every state and
+     * voltage against its board's, so only the shape is checked here.
+     */
+    for (u32 k = 0; k < tables * count; k++) {
+        u32 i = k % count;
+        if (core[k].freq != core[i].freq || sram[k].freq != core[i].freq ||
+            (i ? core[i].freq <= core[i - 1].freq : core[i].freq))
+            return -4;
+    }
+
+    /* {dies, count}, count {uV, Hz}, the SRAM floor */
+    const u64 *aux = adt_getprop(adt, sgx, "afr-perf-states", &alen);
+    const void *cs = adt_getprop(adt, sgx, "cs-perf-states", &cslen);
+    if (!aux || !cs || alen < 3 * sizeof(u64) || aux[0] != 1 || aux[1] < 2 ||
+        aux[1] > MAX_PSTATES || alen != (3 + 2 * aux[1]) * sizeof(u64) || cslen != alen ||
+        memcmp(aux, cs, alen))
+        return -5;
+    u32 n = aux[1];
+    const u64 *st = aux + 2, sram_uv = aux[2 + 2 * n];
+
+    /*
+     * Pass 0 checks the DT tables' shape and pass 1 fills them, so nothing is written unless
+     * everything fits. In-place writes move no offset.
+     */
+    static const char *const props[3] = {"operating-points-v2", "apple,afr-opp", "apple,cs-opp"};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int t = 0; t < 3; t++) {
+            int cells = t ? 1 : tables, opp;
+            int table = t6040_opp_table(dt, gpu, props[t], t ? n : count, cells * sizeof(u32));
+            if (table < 0)
+                return -7;
+            u32 i = 0;
+            fdt_for_each_subnode(opp, dt, table)
+            {
+                const void *p = fdt_getprop(dt, opp, "opp-microvolt-sram", &len);
+                if (t ? p != NULL : !p || len != cells * (int)sizeof(u32))
+                    return -7;
+                if (!pass)
+                    continue;
+                fdt32_t volts[2 * T6050_GPU_TABLES];
+                for (int j = 0; j < cells; j++) {
+                    volts[j] = cpu_to_fdt32(t ? st[2 * i] : core[j * count + i].volt * 1000);
+                    if (!t)
+                        volts[cells + j] = cpu_to_fdt32(sram[j * count + i].volt * 1000);
+                }
+                if (fdt_setprop_inplace_u64(dt, opp, "opp-hz", t ? st[2 * i + 1] : core[i].freq) ||
+                    fdt_setprop_inplace(dt, opp, "opp-microvolt", volts, cells * sizeof(u32)) ||
+                    (!t && fdt_setprop_inplace(dt, opp, "opp-microvolt-sram", volts + cells,
+                                               cells * sizeof(u32))))
+                    return -8;
+                i++;
+            }
+        }
+        const void *floor = fdt_getprop(dt, gpu, "apple,csafr-min-sram-microvolt", &len);
+        if (!floor || len != sizeof(u32))
+            return -7;
+    }
+    if (fdt_setprop_inplace_u32(dt, gpu, "apple,csafr-min-sram-microvolt", sram_uv))
+        return -8;
+    return 0;
+}
+#endif
+
 static AURA_XTEXT int dt_set_gpu_t6050(void *dt)
 {
     if (chip_id != T6050) {
@@ -4465,6 +4727,11 @@ static AURA_XTEXT int dt_set_gpu_t6050(void *dt)
         printf("FDT: GPU: T6050: no apple,firmware-version for the driver\n");
     if (t6050_gpu_leakage(dt, gpu))
         printf("FDT: GPU: no leakage calibration words; the driver's generic configuration\n");
+#ifdef ESP_STAGE2
+    int opps = t6050_gpu_opps(dt);
+    if (opps <= 0)
+        printf("FDT: GPU: T6050 operating points: %s (%d)\n", opps ? "not filled" : "filled", opps);
+#endif
     return 0;
 }
 

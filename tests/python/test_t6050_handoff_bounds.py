@@ -193,32 +193,59 @@ int adt_get_property_count(const void *a, int n)
     return n < 1 || n > nnodes ? -1 : nodes[n - 1].nprops;
 }
 
+/* The tree walk: a node's children are the nodes whose path is its path plus one component. */
+static bool child_of(int parent, int n)
+{
+    const char *p = parent ? nodes[parent - 1].path : "";
+    size_t len = strlen(p);
+    const char *c = nodes[n - 1].path;
+    return !strncmp(c, p, len) && c[len] == '/' && c[len + 1] && !strchr(c + len + 1, '/');
+}
+
+static int parent_of(int n)
+{
+    const char *c = nodes[n - 1].path;
+    const char *slash = strrchr(c, '/');
+    for (int i = 1; i <= nnodes; i++)
+        if (strlen(nodes[i - 1].path) == (size_t)(slash - c) &&
+            !strncmp(nodes[i - 1].path, c, slash - c))
+            return i;
+    return 0;
+}
+
+static int child_after(int parent, int after)
+{
+    for (int i = after + 1; i <= nnodes; i++)
+        if (child_of(parent, i))
+            return i;
+    return -1;
+}
+
 int adt_get_child_count(const void *a, int n)
 {
     UNUSED(a);
-    UNUSED(n);
-    return 0;
+    int count = 0;
+    for (int i = 1; i <= nnodes; i++)
+        count += child_of(n, i);
+    return count;
 }
 
 int adt_first_child_offset(const void *a, int n)
 {
     UNUSED(a);
-    UNUSED(n);
-    return -1;
+    return child_after(n, 0);
 }
 
 int adt_next_sibling_offset(const void *a, int n)
 {
     UNUSED(a);
-    UNUSED(n);
-    return -1;
+    return n < 1 || n > nnodes ? -1 : child_after(parent_of(n), n);
 }
 
 const char *adt_get_name(const void *a, int n)
 {
     UNUSED(a);
-    UNUSED(n);
-    return "";
+    return n < 1 || n > nnodes ? NULL : strrchr(nodes[n - 1].path, '/') + 1;
 }
 
 int host_adt_nprops(int n)
@@ -236,11 +263,18 @@ const struct adt_property *host_adt_prop(int n, int i)
 static struct {
     u64 addr;
     u32 val;
-} words[32];
+} words[64];
 static int nwords;
 
 static void word(u64 addr, u32 val)
 {
+    for (int i = 0; i < nwords; i++)
+        if (words[i].addr == addr) {
+            words[i].val = val;
+            return;
+        }
+    if (nwords == (int)ARRAY_SIZE(words))
+        DIE("too many MMIO words\n");
     words[nwords].addr = addr;
     words[nwords++].val = val;
 }
@@ -282,9 +316,10 @@ int firmware_set_fdt(void *fdt, int n, const char *name, const struct fw_version
 int pmgr_adt_collect_psregs(const char *path, u64 *out, u8 *flags, int max)
 {
     UNUSED(flags);
-    if (strcmp(path, "/arm-io/dcpext0") || max < 1)
+    if (strncmp(path, "/arm-io/dcpext", 14) || path[14] < '0' || path[14] > '7' || path[15] ||
+        max < 1)
         return -1;
-    out[0] = PS_WORD;
+    out[0] = PS_WORD + 4 * (u64)(path[14] - '0');
     return 1;
 }
 
@@ -555,7 +590,7 @@ static int panel(int argc, char **argv)
     u8 agent[24] = {1, 0, 3};
     u32 fn[3] = {0x77, 0, 0x2a5}, clock = 256 + 7, freq[8] = {0};
 
-    prop(DCP6_NUB, "uuid", image(false), 37);
+    prop(DCP6_NUB, "uuid", image(true), 37);
     prop_u32(DCP6_NUB, "running", 1);
     segments(DCP6_NUB, vram, (u32)vram_size == vram_size ? vram_size : 0);
     reg("/arm-io/dcp", 0, COPROC, 0x4000);
@@ -700,6 +735,24 @@ static int prewired(int argc, char **argv)
         u64 pt16_lo = (e == 1 && fail == 4) ? ram + 0x200000 : l1 + 0x100000;
         prop_u64s(ddispp, "l1-tt-16", pt16_lo, 1, 2);
         prop_u64s(ddispp, "pt-region-16", pt16_lo, pt16_lo + 0x40000, 2);
+        u64 live_23 = (e == 1 && fail == 6) ? ram + 0x300000 : l1;
+        u64 live_16 = (e == 1 && fail == 5) ? ram + 0x200000 : pt16_lo;
+        word(PS_WORD + 4 * (u64)e,
+             (e == 1 && fail == 7)
+                 ? 0
+                 : (FIELD_PREP(PMGR_PS_ACTUAL, PMGR_PS_ACTIVE) |
+                    FIELD_PREP(PMGR_PS_TARGET, PMGR_PS_ACTIVE)));
+        word(ext_coproc[e] + ASC_CPU_CONTROL, (e == 1 && fail == 8) ? 0 : ASC_CPU_CONTROL_RUN);
+        word(ext_ddcp[e] + DART_T8110_PROTECT, DART_T8110_PROTECT_TTBR_TCR);
+        word(ext_ddcp[e] + DART_T8110_TCR(23), T6050_TCR_WANT);
+        word(ext_ddcp[e] + DART_T8110_TTBR(23),
+             DART_T8110_TTBR_VALID |
+                 FIELD_PREP(DART_T8110_TTBR_ADDR, live_23 >> DART_T8110_TTBR_SHIFT));
+        word(ext_ddisp[e] + DART_T8110_PROTECT, DART_T8110_PROTECT_TTBR_TCR);
+        word(ext_ddisp[e] + DART_T8110_TCR(16), T6050_TCR_WANT);
+        word(ext_ddisp[e] + DART_T8110_TTBR(16),
+             DART_T8110_TTBR_VALID |
+                 FIELD_PREP(DART_T8110_TTBR_ADDR, live_16 >> DART_T8110_TTBR_SHIFT));
     }
 
     enum { PH_CLK = 10, PH_EXT0_DISP, PH_EXT1_DISP };
@@ -928,7 +981,7 @@ static int t6041_headless_fb(void)
 
     memset(&dcp6, 0, sizeof(dcp6));
     dcp6.soc = &dcp_soc_t6041_max;
-    int rc = t6041_headless_display(dt);
+    int rc = dcp6_headless_display(dt, dcp6.soc->disp_compat);
     printf("result rc=%d\n", rc);
     int len = 0, n, count = 0;
     fdt_for_each_subnode(n, dt, fdt_path_offset(dt, "/reserved-memory"))
@@ -1165,7 +1218,7 @@ def test_headless_duplicate_ext_node_refused(host, no_pt_region):
     assert not r.said("handed off")
 
 
-@pytest.mark.parametrize("fail", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("fail", [0, 1, 2, 3, 4, 5, 6, 7, 8])
 def test_prewired_panel_keeps_rejected_external_engines_out_of_handoff(host, fail):
     r = run(host, "prewired", fail=fail, meta=META_SIZE, vram=VRAM, vsize=VRAM_SIZE,
             **framebuffer(VRAM, VRAM_SIZE))
@@ -1184,7 +1237,17 @@ def test_prewired_panel_keeps_rejected_external_engines_out_of_handoff(host, fai
 
 def test_prewired_panel_rejects_external_engines_on_unknown_stub_and_packed_dt(host):
     # Unknown stub: dt_set_display_handoff() refuses the internal panel, keeps healthy ext0 at
-    # the tree's version, and still disables stopped ext1 and removes its display DART.
+    # the tree's version, and still disables ext1 whose live DART root differs from the ADT (and
+    # removes its display DART).
+    r = run(host, "prewired", unknown=1, fail=5, meta=META_SIZE, vram=VRAM, vsize=VRAM_SIZE,
+            **framebuffer(VRAM, VRAM_SIZE))
+    assert r.state["chosen"] == "refused", r.log
+    assert r.state["dcp"] == "disabled" and r.state["subsystem"] == "disabled"
+    assert r.state["ext0"] == "okay" and r.state["ext0_fw"] == "27.0.0"
+    assert r.state["ext1"] == "disabled"
+    assert r.state["ext1_fw"] == "27.0.0" and r.state["ext1_ver"] == "27.0.0"
+    assert r.iommus == [2, 0, 11, 0]
+
     r = run(host, "prewired", unknown=1, fail=1, meta=META_SIZE, vram=VRAM, vsize=VRAM_SIZE,
             **framebuffer(VRAM, VRAM_SIZE))
     assert r.state["chosen"] == "refused", r.log
