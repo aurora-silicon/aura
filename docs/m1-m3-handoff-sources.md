@@ -68,8 +68,9 @@ Repository links for these source revisions are
 * T6034 (J514M, J516M, any T6034 board) has one profile and one namespace,
   `asahi,t6034-*` and `apple,t6034-*`, with no board list: the display handoff
   takes every address, DVA window and segment from the ADT and admits the board
-  by its DCP image (14.7: the image measured on a J514M; 27.2: the running
-  image's ADT uuid, for the kernel to decide), the PMP values are passed only
+  by its DCP image (14.7: the image measured on a J514M; 27.2 has no measured
+  image yet, so there the handoff is a dry run that leaves `dart-dcp` unlocked),
+  the PMP values are passed only
   when the ADT's PMP interrupts and `dart-pmp` reg are where the kernel puts
   them, and the GPU identity probe reads the ADT's `/arm-io/sgx` window, which
   the device tree's `gpu` reg must match. `dt_set_m3_defaults()` sets

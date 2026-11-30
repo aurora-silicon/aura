@@ -101,7 +101,8 @@ if [ -z "${J613_25G83:-}" ]; then
         done
     done
 fi
-# T6034 (J514M, J516M, any T6034 board): the same ADT-driven handoff with the T6034 names
+# T6034 (J514M, J516M, any T6034 board): the same ADT-driven handoff with the T6034 names.
+# 27.2 has no measured T6034 image: publish-27_2 must refuse and leave dart-dcp unlocked.
 sed -e 's/t8122/t6034/g' -e 's/j613/j514m/g' tests/t8122-j613-display.dts |
     ${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j514m.dtb" -
 for s in t6034-publish t6034-publish-unlisted-board t6034-unarmed t6034-wrong-image \

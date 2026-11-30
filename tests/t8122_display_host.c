@@ -428,7 +428,7 @@ static u32 ttbr_of(u64 l1)
 static bool fw25;
 static bool fw27;
 static bool t6034_world; /* t6034-* scenarios: the nub names a T6034 image */
-/* T6034: the 14.7 DCP image measured on a J514M, and a made-up 27.2 one (no 27.2 pin) */
+/* T6034: the 14.7 DCP image measured on a J514M, and a made-up 27.2 one (27.2 has no row) */
 #define T6034_UUID_14_7    "F493F03E-CC40-3D89-9A08-5F259BA2B246"
 #define T6034_UUID_27_TEST "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
 #define J613_UUID                                                                                  \
@@ -1205,6 +1205,11 @@ int main(int argc, char **argv)
         const fdt32_t *marker = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,t6034-handoff", &len);
         const char *uuid = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,firmware-uuid", NULL);
         const char *want = fw27 ? T6034_UUID_27_TEST : T6034_UUID_14_7;
+        if (fw27) {
+            /* No measured 27.2 image: a dry run, and dart-dcp is never locked */
+            publish = false;
+            check(mmio_writes == 0, "T6034 27.2: no MMIO write (dart-dcp left unlocked)");
+        }
         if (publish) {
             check(marker && len == 4 && fdt32_ld(marker) == 1, "T6034 handoff published");
             check(uuid && !strcmp(uuid, want), "T6034 dcp apple,firmware-uuid is %s", want);

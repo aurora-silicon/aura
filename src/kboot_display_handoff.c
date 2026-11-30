@@ -78,7 +78,7 @@
  * address, DVA window and segment from the ADT, no board list, armed by chosen.asahi,t6034-dcp=1
  * (a dt_set_m3_defaults() default) and published with marker apple,t6034-handoff on
  * apple,t6034-dcp / apple,t6034-display-subsystem nodes. The 14.7 row pins the DCP image measured
- * on a J514M; the 27.2 row publishes the running image's ADT uuid for the kernel to decide.
+ * on a J514M; 27.2 has no measured image yet, so there it is a dry run with dart-dcp unlocked.
  *
  * T6041 display block of the M4 Pro (chip T6040, J616s and J614s) and of the M4 Max (chip T6041,
  * J616C and J614C, the same block at the same addresses), with the desktop 26.6.2 DCP firmware: the
@@ -449,15 +449,16 @@ static const struct dcp_soc dcp_soc_t6031 = {
  * display block is T6031's, but nothing here is fixed: dcp, dart-dcp and dart-disp0 are taken
  * from the ADT, both DARTs' DVA windows from their ADT vm-base/vm-size, the segments from the
  * iop-dcp-nub and the display power state from /arm-io/dcp's clock-gates. A board is admitted by
- * its ADT's DCP image: on 14.7 it must be the image measured on a J514M (F493F03E-...); on 27.2
- * no T6034 image has been measured yet, so the running image's ADT uuid is published and the
- * kernel's board record decides, as for T6031 on 14.7. Armed by chosen.asahi,t6034-dcp=1
+ * its ADT's DCP image: on 14.7 it must be the image measured on a J514M (F493F03E-..., the J516C
+ * image). No T6034 27.2 image has been measured yet, so 27.2 has no row: there the handoff is a
+ * dry run that leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses
+ * the image could not undo it), until a measured 27.2 uuid is pinned. Armed by
+ * chosen.asahi,t6034-dcp=1
  * (dt_set_m3_defaults() sets it unless a config line set it); marker apple,t6034-handoff, and
  * the kernel device tree must use apple,t6034-dcp and apple,t6034-display-subsystem.
  */
 static const struct dcp_fw dcp_fws_t6034[] = {
     {.os_fw = V14_7, .os_fw_name = "14.7", .uuid = "F493F03E-CC40-3D89-9A08-5F259BA2B246"},
-    {.os_fw = V27_2, .os_fw_name = "27.2", .any_uuid = true},
 };
 
 static const struct dcp_soc dcp_soc_t6034 = {
