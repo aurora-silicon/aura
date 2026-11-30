@@ -331,12 +331,15 @@ fail:
 
 void hv_windows_mtp_poll(void)
 {
-    if (!__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) || !mtp.rtkit ||
-        __atomic_exchange_n(&mtp.busy, 1, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) || !mtp.rtkit)
         return;
     u64 now = hv_host_counter();
-    if (now >= mtp.next_poll) {
-        mtp.next_poll = now + mrs(CNTFRQ_EL0) / 100;
+    if (now < __atomic_load_n(&mtp.next_poll, __ATOMIC_RELAXED))
+        return;
+    if (__atomic_exchange_n(&mtp.busy, 1, __ATOMIC_ACQUIRE))
+        return;
+    if (now >= __atomic_load_n(&mtp.next_poll, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&mtp.next_poll, now + mrs(CNTFRQ_EL0) / 100, __ATOMIC_RELAXED);
         if (rtkit_service_quiet(mtp.rtkit, 4) < 0) {
             __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&mtp.failed, true, __ATOMIC_RELEASE);

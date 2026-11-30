@@ -1091,9 +1091,25 @@ static bool hv_fb_init(struct boot_args *gba)
  * guest that never idles keeps refreshing. The cursor is shared and advanced
  * atomically, so several cores just take different bands.
  */
+static u32 hv_fb_paused;
+
+u64 hv_fb_shadow_ctl(u64 action)
+{
+    u32 prev = __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
+
+    if (action == HV_FB_SHADOW_CTL_PAUSE) {
+        if (__atomic_exchange_n(&hv_fb_paused, 1, __ATOMIC_RELAXED) == 0)
+            printf("HV: fb shadow conversion paused (DCP direct scanout active)\n");
+    } else if (action == HV_FB_SHADOW_CTL_RESUME) {
+        if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0)
+            printf("HV: fb shadow conversion resumed\n");
+    }
+    return prev;
+}
+
 void hv_fb_convert_slice(u32 lines)
 {
-    if (!hv_fb_shadow)
+    if (!hv_fb_shadow || __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
         return;
 
     struct hv_fb_cost *cost = &hv_fb_cost[smp_id()];
@@ -1121,8 +1137,16 @@ void hv_fb_convert_slice(u32 lines)
     for (u32 y = start; y < end; y++) {
         const u32 *src = hv_fb_source + (size_t)y * hv_fb_stride_px;
         u32 *dst = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
+        u32 x = 0;
 
-        for (u32 x = 0; x < hv_fb_stride_px; x++) {
+        for (; x + 1 < hv_fb_stride_px; x += 2) {
+            u64 pair = *(const u64 *)(src + x);
+            u64 b = (pair & 0x000000ff000000ffULL) << 2;
+            u64 g = ((pair >> 8) & 0x000000ff000000ffULL) << 12;
+            u64 r = ((pair >> 16) & 0x000000ff000000ffULL) << 22;
+            *(u64 *)(dst + x) = b | g | r;
+        }
+        if (x < hv_fb_stride_px) {
             u32 p = src[x];
             dst[x] = ((p & 0xff) << 2) | (((p >> 8) & 0xff) << 12) | (((p >> 16) & 0xff) << 22);
         }
@@ -1168,7 +1192,7 @@ static bool hv_fb_idle_due(void)
  */
 void hv_fb_convert_idle(void)
 {
-    if (!hv_fb_shadow)
+    if (!hv_fb_shadow || __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
         return;
 
     for (u32 done = 0; done < HV_FB_SLICE_IDLE; done += HV_FB_SLICE_STEP) {
@@ -1959,6 +1983,8 @@ bool hv_mask_pending_tick(void)
         msr(SYS_CNTHP_CTL_EL2, ctl);
     else
         msr(CNTP_CTL_EL0, ctl);
+    /* Synchronize the IMASK write so ISR_EL1.F reflects the cleared timer FIQ immediately. */
+    sysop("isb");
 
     return true;
 }

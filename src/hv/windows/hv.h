@@ -183,9 +183,16 @@ void hv_arm_wfi_wake(void);
 /* Full passes a second the idle conversion is paced to; docs/windows-fb-cached-read.md. */
 #define HV_FB_IDLE_FPS   60
 
+/* Vendor HVC to pause/resume the BGRA->X2R10G10B10 shadow FB copy once DCP direct scanout owns the panel. */
+#define HV_FB_SHADOW_CTL_MAGIC 0x4155524146424354ULL /* "AURAFBCT" */
+#define HV_FB_SHADOW_CTL_RESUME 0ULL
+#define HV_FB_SHADOW_CTL_PAUSE  1ULL
+#define HV_FB_SHADOW_CTL_QUERY  2ULL
+
 void hv_fb_convert_slice(u32 lines);
 void hv_fb_convert_idle(void);
 void hv_fb_report(void);
+u64 hv_fb_shadow_ctl(u64 action);
 bool hv_mask_pending_tick(void);
 void hv_rearm(void);
 void hv_maybe_exit(void);
