@@ -5092,7 +5092,10 @@ static bool dcp6_dt_describes(void *dt)
  * iBoot leaves the DCP running and both of its DARTs locked on four-level roots. The kernel adopts
  * that session and resolves firmware DVAs through the live tables, so this publishes no
  * iommu-addresses: only what the ADT says, checked against the device tree and the registers.
- * The image is pinned per OS firmware because 27.0 and 27.0.1 report the same iBoot version.
+ * A row is picked by the image id the nub reports (ADT uuid). A row without dcp_fw gives the DCP
+ * nodes the OS firmware's version, so it also pins that OS firmware (27.0 and 27.0.1 report the
+ * same iBoot version). A row with dcp_fw names the image's DCP ABI itself and is picked by its
+ * image id alone: no other handoff step reads the OS firmware.
  */
 #ifdef ESP_STAGE2
 /*
@@ -5104,7 +5107,7 @@ static const struct fw_version_info t6050_fw_27_3 = {V27_3B, "27.3", {27, 3, 0},
 #endif
 
 static const struct {
-    u32 os_fw;
+    u32 os_fw; /* the OS firmware the image was measured on; matched only without dcp_fw */
     char uuid[37];
     bool ext; /* also hand off the external display engines running this image */
     /* The firmware version the DCP nodes get, if not the OS firmware's (see t6050_fw_27_3) */
@@ -5269,15 +5272,16 @@ static T6050_TEXT bool t6050_prewired(void *dt)
 }
 
 /*
- * Picks the row of the running OS firmware and the image a nub reports: the internal DCP's, or on
- * a board without a panel the engine the display subsystem scans out through. False if no row
- * pairs the two.
+ * Picks the row of the image a nub reports: the internal DCP's, or on a board without a panel the
+ * engine the display subsystem scans out through. A row whose DCP nodes take the OS firmware's
+ * version must also be the running OS firmware's; one with its own dcp_fw is picked by the image
+ * alone. False if no row matches.
  */
 static T6050_TEXT bool t6050_pick_image(const char *uuid, u32 len)
 {
     for (size_t i = 0; i < ARRAY_SIZE(t6050_images); i++)
-        if (os_firmware.version == t6050_images[i].os_fw && dcp6_is_uuid(uuid, len) &&
-            !strcmp(uuid, t6050_images[i].uuid)) {
+        if (dcp6_is_uuid(uuid, len) && !strcmp(uuid, t6050_images[i].uuid) &&
+            (t6050_images[i].dcp_fw || os_firmware.version == t6050_images[i].os_fw)) {
             t6050.uuid = t6050_images[i].uuid;
             t6050.ext = t6050_images[i].ext;
             t6050.dcp_fw = t6050_images[i].dcp_fw ? t6050_images[i].dcp_fw : &os_firmware;
@@ -6508,11 +6512,11 @@ static T6050_TEXT void t6050_ext_reject(void *dt)
 }
 
 /*
- * Write `os_firmware` to `apple,firmware-compat` and any existing `apple,firmware-version` on
- * `at` in one scratch transaction. Returns 0 on success, -1 if scratch allocation, any FDT
- * property write, or commit failed (leaving `dt` untouched and `scratch` freed).
+ * Write `fw` to `apple,firmware-compat` and any existing `apple,firmware-version` on `at` in one
+ * scratch transaction. Returns 0 on success, -1 if scratch allocation, any FDT property write, or
+ * commit failed (leaving `dt` untouched and `scratch` freed).
  */
-static T6050_TEXT int t6050_ext_version_one(void *dt, int at)
+static T6050_TEXT int t6050_ext_version_one(void *dt, int at, const struct fw_version_info *fw)
 {
     static const char *const props[] = {"apple,firmware-compat", "apple,firmware-version"};
     void *scratch = dcp6_scratch(dt);
@@ -6524,7 +6528,7 @@ static T6050_TEXT int t6050_ext_version_one(void *dt, int at)
         /* apple,firmware-compat (props[0]) always; apple,firmware-version only if present */
         if (i && !fdt_getprop(scratch, at, props[i], NULL))
             continue;
-        err = firmware_set_fdt(scratch, at, props[i], &os_firmware);
+        err = firmware_set_fdt(scratch, at, props[i], fw);
     }
     if (err || dcp6_commit(dt, scratch)) {
         if (err)
@@ -6547,18 +6551,20 @@ static T6050_TEXT int t6050_ext_version_one(void *dt, int at)
  * Each surviving engine's version edit runs in its own scratch transaction; if the live/ADT check
  * fails during versioning or if allocation, writing, or commit fails, that engine is disabled (or
  * deleted on a packed DT) and stripped from scanout rather than leaving stale apple,firmware-compat
- * enabled.
+ * enabled. The version is the DCP ABI of the image row this boot picked (t6050_pick_image(); the
+ * engines must run that image), or the OS firmware's when no row was picked.
  */
 static T6050_TEXT void t6050_ext_version(void *dt)
 {
+    const struct fw_version_info *fw = t6050.dcp_fw ? t6050.dcp_fw : &os_firmware;
     u32 done = 0;
     int count = 0, err = 0, at = -1;
 
     t6050_ext_reject(dt);
 
-    if (os_firmware.version == V_UNKNOWN || !os_firmware.num_length) {
+    if (fw->version == V_UNKNOWN || !fw->num_length) {
         dlog("firmware %s is unknown: the external engines keep the tree's version\n",
-             os_firmware.string ? os_firmware.string : "");
+             fw->string ? fw->string : "");
         return;
     }
     while ((at = fdt_node_offset_by_compatible(dt, at, "apple,t6050-dcpext")) >= 0) {
@@ -6571,7 +6577,7 @@ static T6050_TEXT void t6050_ext_version(void *dt)
         const char *why = NULL;
         if (t6050_check_ext_adt(n)) {
             why = "rejected";
-        } else if (t6050_ext_version_one(dt, at)) {
+        } else if (t6050_ext_version_one(dt, at, fw)) {
             why = "could not take firmware version";
         } else {
             done |= 1u << n;
@@ -6590,8 +6596,7 @@ static T6050_TEXT void t6050_ext_version(void *dt)
     if (err || at != -FDT_ERR_NOTFOUND)
         dlog("could not give the external engines the firmware version\n");
     if (count)
-        dlog("firmware %s on %d external engine(s) the device tree enables\n", os_firmware.string,
-             count);
+        dlog("firmware %s on %d external engine(s) the device tree enables\n", fw->string, count);
 }
 
 /* Any failure leaves the display nodes disabled: the boot framebuffer keeps the panel */

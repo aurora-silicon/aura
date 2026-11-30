@@ -373,6 +373,7 @@ static const struct {
     const char *name, *what;
 } t50_scenarios[] = {
     {"t6050-27.3", "the 27.3 beta image: the DCP nodes get 27.3.0, not the OS firmware numbers"},
+    {"t6050-27.3-any-os", "the 27.3 beta image on an unknown OS firmware: picked by its image id"},
     {"t6050-adopted", "dcp and disp0 enabled already: PMC metadata published, dcpext0 handed off"},
     {"t6050-adopted-existing-pmc", "a matching PMC metadata node is reused and gets a phandle"},
     {"t6050-adopted-pmc-other-bus", "a matching PMC metadata node on another bus is reused"},
@@ -410,8 +411,10 @@ int main(int argc, char **argv)
 #else
     const bool stage2 = false;
 #endif
-    bool internal = is(s, "t6050-27.3");
+    bool internal = is(s, "t6050-27.3") || is(s, "t6050-27.3-any-os");
     world_t6050();
+    if (is(s, "t6050-27.3-any-os"))
+        os_firmware = (struct fw_version_info){V_UNKNOWN, "unknown", {0, 0, 0}, 3, NULL};
     build_t6050(dt, internal ? "disabled" : "okay",
                 internal || is(s, "t6050-adopted-dcp-only") ? "disabled" : "okay");
     if (is(s, "t6050-adopted-existing-pmc"))
