@@ -94,6 +94,8 @@ static int dt_set_display_t8152(void) { return leaf("display"); }
 static int dt_set_live_afk_t8152(void) { return leaf("afk"); }
 static int dt_set_gpu(void *tree) { assert(tree == dt); return leaf("gpu"); }
 static void dt_set_dcpext_t8152(void) { leaf("dcpext"); }
+static void dt_set_t8152_isp(void) { leaf("isp"); }
+static int dt_set_ave(void) { return leaf("ave"); }
 static int dt_set_dcp_state_t8152(void) { return leaf("dcp_state"); }
 static int dt_set_cpus(void) { return leaf("cpus"); }
 static int dt_set_mac_addresses(void) { return leaf("mac"); }
@@ -191,7 +193,7 @@ int main(void)
     const u8 *cfg = fdt_getprop(dt, amp, "apple,speaker-config", &len);
     assert(cfg && len == 4 && cfg[1] == 0x0f);
     assert(!strcmp(calls,
-                   "amp speaker_id serial display afk gpu dcpext dcp_state cpus mac "
+                   "amp speaker_id serial display afk gpu dcpext isp ave dcp_state cpus mac "
                    "atc acio pcie dart fb2 legacy memory logs "));
 
     /* 2. No CPMS profile, non-minimal mode: same audio setup, skips minimal-only steps. */

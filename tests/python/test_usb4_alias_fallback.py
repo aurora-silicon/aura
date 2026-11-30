@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """dt_set_acio_tunables() and dt_set_pcie_tunables() find each USB4 node under either alias spelling.
 
+dt_set_acio_tunables() skips a port whose router has no alias (usb4_N_rc or usb4-N-acio).
+
 Runs the production function against real FDTs. The tunable copies themselves are recorded,
 not performed, so this checks which alias each lookup hands on.
 """
@@ -72,24 +74,46 @@ static void tree(const char *const *aliases)
 
 int main(void)
 {
-    /* Mac Studio style: only the hyphenated spelling. */
-    static const char *const hyphen[] = {"usb4-0-pcie-adapter", "usb4-1-pcie-adapter", NULL};
+    /* Mac Studio style: only the hyphenated spelling, every router described. */
+    static const char *const hyphen[] = {"usb4-0-acio", "usb4-1-acio", "usb4-2-acio", "usb4-3-acio",
+                                         "usb4-4-acio", "usb4-5-acio", "usb4-6-acio", "usb4-7-acio",
+                                         "usb4-0-pcie-adapter", "usb4-1-pcie-adapter", NULL};
     tree(hyphen);
     assert(dt_set_acio_tunables() == 0);
     assert(nseen == MAX_CIO_DEVS);
     assert(!strcmp(seen[0], "usb4-0-pcie-adapter") && !strcmp(seen[1], "usb4-1-pcie-adapter"));
 
     /* Both spellings, as the M1 Pro tree has them: the underscored one stays first. */
-    static const char *const both[] = {"usb4_0_pcie_adapter", "usb4-0-pcie-adapter", NULL};
+    static const char *const both[] = {"usb4_0_rc", "usb4_0_pcie_adapter", "usb4-0-pcie-adapter",
+                                       NULL};
     tree(both);
     assert(dt_set_acio_tunables() == 0);
+    assert(nseen == 1);
     assert(!strcmp(seen[0], "usb4_0_pcie_adapter"));
 
-    /* Neither: the lookup keeps the hyphenated name, which finds no node, as before. */
+    /* A described router without an adapter alias keeps the hyphenated name, as before. */
+    static const char *const rc_only[] = {"usb4-0-acio", NULL};
+    tree(rc_only);
+    assert(dt_set_acio_tunables() == 0);
+    assert(nseen == 1);
+    assert(!strcmp(seen[0], "usb4-0-pcie-adapter"));
+
+    /*
+     * T8152 J804 style: only the right port's router is described. Every other port, and one
+     * with only an adapter alias, is skipped: nothing is copied for it.
+     */
+    static const char *const one_port[] = {"usb4-3-acio", "usb4-3-pcie-adapter",
+                                           "usb4-5-pcie-adapter", NULL};
+    tree(one_port);
+    assert(dt_set_acio_tunables() == 0);
+    assert(nseen == 1);
+    assert(!strcmp(seen[0], "usb4-3-pcie-adapter"));
+
+    /* No router alias at all: nothing is copied. */
     static const char *const none[] = {NULL};
     tree(none);
     assert(dt_set_acio_tunables() == 0);
-    assert(!strcmp(seen[0], "usb4-0-pcie-adapter"));
+    assert(nseen == 0);
     puts("PASS usb4 alias fallback");
     return 0;
 }
