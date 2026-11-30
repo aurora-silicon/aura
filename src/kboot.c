@@ -11467,47 +11467,65 @@ static int dt_set_pmp_t8122(void)
     return 0;
 }
 
-/* J614s warm SEP shares physical ranges with live DCP logs. Retain the
- * entire firmware descriptor while leaving the DCP no-map nodes intact.
- * This runs after the other firmware reservations have been published. */
+/*
+ * On some boots iBoot puts the RTKit buddy segment (the ADT's /chosen/memory-map RTBuddySeg, which
+ * holds the DCP __OS_LOG buffers and other coprocessors' live firmware such as an AOP segment)
+ * inside the SEP firmware range it reports (SEPFW), after it has booted the SEP from that range.
+ * The kernel then sees sep-firmware overlap those no-map reservations. When the ADT shows both
+ * (RTBuddySeg inside SEPFW, and /arm-io/sep sepfw-booted), retain the whole warm SEP range as
+ * plain reservations around the no-map coprocessor reservations inside it (apple,asc-mem or a DCP
+ * OS log, apple,dcp-os-log) and leave their nodes intact. Otherwise sep-firmware stays as
+ * dt_set_sep made it: the SEP may still need its firmware there. No board or SoC list: this runs
+ * on every tree, after the other firmware reservations have been published.
+ */
 struct sep_interval {
     u64 start, end;
 };
 
-static int dt_split_j614s_sep_reservations(void)
+static int dt_split_sep_reservations(void)
 {
     struct sep_interval spans[64], tmp;
-    u64 start, end, cursor;
+    u64 start, end, cursor, buddy[2];
     const fdt64_t *reg;
     const fdt32_t *ref;
-    const char *name;
-    u32 phandle;
-    int parent, sep, fw, node, len, count = 0, i, j, ret;
+    const char *name, *alias, *why;
+    char sep_path[256];
+    u32 phandle, booted = 0;
+    int parent, sep, fw, node, len, count = 0, logs = 0, i, j, ret;
 
     parent = fdt_path_offset(dt, "/reserved-memory");
-    if (parent < 0 || fdt_address_cells(dt, parent) != 2 || fdt_size_cells(dt, parent) != 2)
-        return -1;
-    sep = fdt_path_offset(dt, "/sep@406600000");
-    fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
-    if (fw == -FDT_ERR_NOTFOUND)
+    fw = parent < 0 ? parent : fdt_subnode_offset(dt, parent, "sep-firmware");
+    if (fw < 0)
         return 0;
-    if (sep < 0 || fw < 0 || fdt_node_check_compatible(dt, sep, "apple,sep") ||
-        fdt_node_check_compatible(dt, fw, "apple,asc-mem") || fdt_getprop(dt, fw, "no-map", NULL))
-        return -1;
+    why = "unexpected sep-firmware reservation";
+    if (fdt_address_cells(dt, parent) != 2 || fdt_size_cells(dt, parent) != 2)
+        goto refuse;
     reg = fdt_getprop(dt, fw, "reg", &len);
     if (!reg || len != 16)
-        return -1;
+        goto refuse;
     start = fdt64_ld(reg);
     end = start + fdt64_ld(reg + 1);
-    if (!start || end <= start || (start & 0x3fff) || (end & 0x3fff))
-        return -1;
-    phandle = fdt_get_phandle(dt, fw);
-    ref = fdt_getprop(dt, sep, "memory-region", &len);
-    if (!phandle || !ref || len != 4 || fdt32_ld(ref) != phandle)
-        return -1;
-    name = fdt_getprop(dt, sep, "memory-region-names", &len);
-    if (!name || len != 6 || memcmp(name, "sepfw", 6))
-        return -1;
+    if (!start || end <= start)
+        goto refuse;
+
+    /* The ADT says whether the range is shared (RTBuddySeg inside it) and whether the SEP still
+     * needs its firmware there (not booted): either way the reservation stays whole. */
+    node = adt_path_offset(adt, "/chosen/memory-map");
+    if (node < 0 || ADT_GETPROP_ARRAY(adt, node, "RTBuddySeg", buddy) != sizeof(buddy) ||
+        !buddy[1] || buddy[0] > UINT64_MAX - buddy[1] || buddy[0] >= end ||
+        buddy[0] + buddy[1] <= start) {
+        printf("FDT: SEP reservation left whole (ADT RTBuddySeg not inside SEPFW)\n");
+        return 0;
+    }
+    node = adt_path_offset(adt, "/arm-io/sep");
+    if (node < 0 || ADT_GETPROP(adt, node, "sepfw-booted", &booted) != sizeof(booted) || !booted) {
+        printf("FDT: SEP reservation left whole (ADT: SEP firmware not booted)\n");
+        return 0;
+    }
+
+    /* A reservation this code cannot place, or one inside the SEP range that is not a no-map
+     * coprocessor region, refuses the split. */
+    why = NULL;
     fdt_for_each_subnode(node, dt, parent)
     {
         u64 a, b;
@@ -11516,26 +11534,62 @@ static int dt_split_j614s_sep_reservations(void)
         reg = fdt_getprop(dt, node, "reg", &len);
         if (!reg)
             continue;
-        if (len != 16)
-            return -1;
+        if (len != 16) {
+            why = "a reservation has an unexpected reg";
+            continue;
+        }
         a = fdt64_ld(reg);
         b = a + fdt64_ld(reg + 1);
-        if (b < a)
-            return -1;
+        if (b < a) {
+            why = "a reservation has an unexpected reg";
+            continue;
+        }
         /* Empty placeholders reserve no physical memory. */
         if (a == b)
             continue;
         if (a >= end || b <= start)
             continue;
+        bool log = fdt_getprop(dt, node, "apple,dcp-os-log", NULL);
+        logs += log;
         if (!fdt_getprop(dt, node, "no-map", NULL) ||
-            (fdt_node_check_compatible(dt, node, "apple,asc-mem") &&
-             !fdt_getprop(dt, node, "apple,dcp-os-log", NULL)) ||
-            count == 64)
-            return -1;
+            (!log && fdt_node_check_compatible(dt, node, "apple,asc-mem")) || count == 64) {
+            why = "a reservation inside the SEP range is not a no-map coprocessor reservation";
+            continue;
+        }
         spans[count++] = (struct sep_interval){a < start ? start : a, b > end ? end : b};
     }
-    if (!count)
+    if (why)
+        goto refuse;
+    /* Nothing reserved inside the range: the kernel sees no overlap, and the SEP keeps it. */
+    if (!count) {
+        printf("FDT: SEP reservation left whole (nothing reserved inside it)\n");
         return 0;
+    }
+    /* The retained ranges must stay page-aligned. */
+    why = "unexpected sep-firmware reservation";
+    if ((start & 0x3fff) || (end & 0x3fff))
+        goto refuse;
+
+    /* The SEP node is the one the sep alias names, as in dt_set_sep. */
+    why = "the SEP node does not reference sep-firmware as sepfw";
+    node = fdt_path_offset(dt, "/aliases");
+    alias = node < 0 ? NULL : fdt_getprop(dt, node, "sep", &len);
+    if (!alias || len < 2 || len > (int)sizeof(sep_path) || alias[0] != '/' ||
+        memchr(alias, '\0', len) != alias + len - 1)
+        goto refuse;
+    memcpy(sep_path, alias, len);
+    sep = fdt_path_offset(dt, sep_path);
+    if (sep < 0 || fdt_node_check_compatible(dt, sep, "apple,sep") ||
+        fdt_node_check_compatible(dt, fw, "apple,asc-mem") || fdt_getprop(dt, fw, "no-map", NULL))
+        goto refuse;
+    phandle = fdt_get_phandle(dt, fw);
+    ref = fdt_getprop(dt, sep, "memory-region", &len);
+    if (!phandle || !ref || len != 4 || fdt32_ld(ref) != phandle)
+        goto refuse;
+    name = fdt_getprop(dt, sep, "memory-region-names", &len);
+    if (!name || len != 6 || memcmp(name, "sepfw", 6))
+        goto refuse;
+
     for (i = 1; i < count; i++)
         for (j = i; j > 0 && spans[j].start < spans[j - 1].start; j--) {
             tmp = spans[j];
@@ -11543,12 +11597,14 @@ static int dt_split_j614s_sep_reservations(void)
             spans[j - 1] = tmp;
         }
     /* Existing reservations must themselves be disjoint. */
+    why = "the reservations inside the SEP range overlap each other";
     for (i = 1; i < count; i++)
         if (spans[i].start < spans[i - 1].end)
-            return -1;
+            goto refuse;
+    /* From here on the tree is being changed: a failure fails the handoff. */
     if (fdt_delprop(dt, sep, "memory-region"))
         return -1;
-    sep = fdt_path_offset(dt, "/sep@406600000");
+    sep = fdt_path_offset(dt, sep_path);
     if (fdt_delprop(dt, sep, "memory-region-names"))
         return -1;
     fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
@@ -11571,8 +11627,14 @@ static int dt_split_j614s_sep_reservations(void)
         if (i < count)
             cursor = spans[i].end;
     }
-    printf("J614s: retained warm SEP range around %d existing no-map regions\n", count);
+    printf("FDT: retained warm SEP range around %d existing no-map regions (%d DCP OS logs)\n",
+           count, logs);
     return 0;
+
+refuse:
+    /* Refused before any change, and the handoff fails: a tree this code does not expect is not
+     * booted with its SEP reservation either split or whole. */
+    bail("FDT: SEP reservation not split (%s)\n", why);
 }
 
 static int dt_set_sep(void)
@@ -12198,6 +12260,33 @@ static bool dt_isp_has_placeholders(void)
 }
 
 /*
+ * The ISP node: the one the isp alias names or, on a tree with firmware placeholders but no isp
+ * alias (the M4 Pro MacBooks' t604x-j614-j616.dtsi), the one node whose first memory region is
+ * the isp-firmware-text placeholder.
+ */
+static int dt_isp_node(void)
+{
+    int node = fdt_path_offset(dt, "isp");
+    if (node >= 0 || !dt_isp_has_placeholders())
+        return node;
+    int resv = fdt_path_offset(dt, "/reserved-memory");
+    u32 text = fdt_get_phandle(dt, fdt_subnode_offset(dt, resv, "isp-firmware-text"));
+    int found = -FDT_ERR_NOTFOUND;
+    if (!text)
+        return found;
+    for (node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+        int len;
+        const fdt32_t *mr = fdt_getprop(dt, node, "memory-region", &len);
+        if (!mr || len < (int)sizeof(*mr) || fdt32_ld(mr) != text)
+            continue;
+        if (found >= 0)
+            return -FDT_ERR_NOTFOUND;
+        found = node;
+    }
+    return found;
+}
+
+/*
  * Placeholder-driven ISP handoff (T6040/T6041 and any tree with /reserved-memory/isp-firmware-text
  * and isp-firmware-data): iBoot loads the firmware and Linux starts it as iBoot left it. Fill the
  * kernel DT's placeholders from this boot's ADT segment-ranges within dart-isp vm-base + isp-heap,
@@ -12380,7 +12469,7 @@ static int dt_set_isp_fwdata(void)
 
     u64 phys, iova, size;
 
-    int fdt_node = fdt_path_offset(dt, fdt_path);
+    int fdt_node = dt_isp_node();
     if (fdt_node < 0) {
         printf("FDT: '%s' not found\n", fdt_path);
         return 0;
@@ -12631,7 +12720,7 @@ static int dt_set_isp(void)
         return 0;
     }
 
-    int node = fdt_path_offset(dt, "isp");
+    int node = dt_isp_node();
     if (node < 0)
         return -1;
     printf("FDT: ISP firmware or heap not reserved, disabling the ISP\n");
@@ -15605,9 +15694,8 @@ int kboot_prepare_dt(void *fdt)
         dt_t6031_fw_uuids(dt);
     }
 
-    if (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP") &&
-        !fdt_node_check_compatible(dt, 0, "apple,j614s") && dt_split_j614s_sep_reservations())
-        bail("FDT: could not split J614s SEP reservations\n");
+    if (dt_split_sep_reservations())
+        bail("FDT: could not split the warm SEP reservation\n");
 
     /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
     if (j813_n1_prepare(dt))
