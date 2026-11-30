@@ -105,13 +105,15 @@ def test_t6050_combo_phy_ports_selected_by_tree(tmp_path):
 static u32 exported[8];
 static int nexported;
 static void t6050_clear_atc(void *t, int node) { (void)t; (void)node; }
-static int t6050_export_atc(void *t, int node, u32 port)
+static int t6050_export_atc(void *t, int node, u32 port, bool dp)
 {
-    (void)t; (void)node;
+    (void)t; (void)node; (void)dp;
     exported[nexported++] = port;
     return 0;
 }
-''' + definition(source, "static T6050_ATC_INIT void t6050_setup_atc(void *dt)") + r'''
+/* A release boot: no debug link to keep */
+static bool t6050_debug_boot(void) { return false; }
+''' + definition(source, "static T6050_ATC_INIT bool t6050_phy_enabled(void *dt, int node)") + definition(source, "static T6050_ATC_INIT void t6050_setup_atc(void *dt)") + r'''
 enum { RESERVED = 1, NO_INDEX = 2 };
 static void phy(const char *name, u32 port, int flags)
 {
@@ -763,7 +765,7 @@ struct fw_version_info {
 ''' + layout + r'''
 static struct fw_version_info os_firmware;
 static struct { u64 phys_base, mem_size; } cur_boot_args = {0x10000000000UL, 0x200000000UL};
-static struct { const char *uuid; u32 ext_aura; } t6050;
+static struct { const char *uuid; u32 ext_aura; const struct fw_version_info *dcp_fw; } t6050;
 static struct { const char *name; } soc = {"t6050"};
 static struct { const typeof(soc) *soc; } dcp6 = {&soc};
 static void *adt;
@@ -1126,6 +1128,23 @@ int main(void)
     assert(is_disabled("/dcpext1") && is("/dcpext1", "apple,firmware-compat", &old));
     assert(has_scanout_dart(PH_DISP0) && !has_scanout_dart(PH_DART0) &&
            !has_scanout_dart(PH_DART1)); cases++;
+    /* An image row with its own DCP ABI (27.3 beta 1's 27.3.0): the engines take that, not the
+     * OS firmware's numbers, even when the OS firmware is unknown. */
+    {
+        static const struct fw_version_info abi = {V27_3, "27.3", {27, 3, 0}, 3, NULL};
+        static const struct fw_version_info beta = {V27_3, "27.3 beta", {27, 2, 98, 1}, 4, NULL};
+        for (int unknown = 0; unknown < 2; unknown++) {
+            world();
+            os_firmware = unknown ? (struct fw_version_info){V_UNKNOWN, NULL, {0}, 0, NULL} : beta;
+            t6050.dcp_fw = &abi;
+            t6050_ext_version(tree);
+            t6050.dcp_fw = NULL;
+            assert(is("/dcpext0", "apple,firmware-compat", &abi));
+            assert(is("/dcpext0", "apple,firmware-version", &abi));
+            assert(is("/dcpext1", "apple,firmware-compat", &abi));
+            assert(is("/dcpext2", "apple,firmware-compat", &old)); cases++;
+        }
+    }
     /* An unknown firmware: nothing changes. */
     world();
     os_firmware = (struct fw_version_info){V_UNKNOWN, NULL, {0}, 0, NULL};
@@ -1473,4 +1492,4 @@ int main(void)
     return 0;
 }
 '''
-    run(tmp_path, "ext-version", code, "PASS dcpext version 34 cases")
+    run(tmp_path, "ext-version", code, "PASS dcpext version 36 cases")

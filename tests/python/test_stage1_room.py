@@ -100,6 +100,8 @@ def test_built_stage1():
     assert s["_data_start"] == s["_rodata_end"] == stage1_room.to_step(s["_rodata_content_end"], step)
     for name in ("_smp_shared_start", "_smp_shared_end", "_file_end", "_stack_top", "_end"):
         assert s[name] % step == 0, name
+    # The SMP_SHARED pages are .bss: past the file, so they take none of its room.
+    assert s["_file_end"] <= s["_bss_start"] == s["_smp_shared_start"] < s["_smp_shared_end"]
 
 
 def test_symbol_problems():
