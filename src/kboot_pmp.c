@@ -53,12 +53,11 @@ static AURA_XTEXT int adt_find_pmp_nub(int pmp_anode, const char *name)
 
 /*
  * The ADT node of device_type "pmp" that has a register window at @address, with its name in
- * @name and the window's size in @window: -1 if none has it, -2 if more than one does. The window joins the two trees, as for the
- * DARTs: names need not match (T6050's DT has pmp@284e00000, whose first reg, the PMP window
- * 0x284500000, is the ADT pmp0's third).
+ * @name and the window's size in @window: -1 if none has it, -2 if more than one does. The window
+ * joins the two trees, as for the DARTs: names need not match (T6050's DT has pmp@284e00000, whose
+ * first reg, the PMP window 0x284500000, is the ADT pmp0's third).
  */
-static AURA_XTEXT int adt_find_pmp_by_window(u64 address, u64 *window, char *name,
-                                             size_t name_size)
+static AURA_XTEXT int adt_find_pmp_by_window(u64 address, u64 *window, char *name, size_t name_size)
 {
     int path[8];
     int arm_io = adt_path_offset_trace(adt, "/arm-io", path);
@@ -119,8 +118,9 @@ static AURA_XTEXT u64 dt_first_reg_size(void *dt, int node)
  * The SRAM a system sleep must keep for the PMP whose SRAM window, at @base, is @size bytes: its
  * firmware's __DATA segment, as an offset into the window and a length in @keep. ADT @anode's
  * segment-names gives one non-empty name per segment-ranges entry, separated by ';' and ended by
- * at most one NUL as its last byte, and exactly one of them is __DATA. Linux keeps the range a 32-bit word at a time, so both ends are word
- * aligned. 0 when all of that holds and the segment lies inside the window, -1 otherwise.
+ * at most one NUL as its last byte, and exactly one of them is __DATA. Linux keeps the range a
+ * 32-bit word at a time, so both ends are word aligned. 0 when all of that holds and the segment
+ * lies inside the window, -1 otherwise.
  */
 static AURA_XTEXT int adt_pmp_sram_keep(int anode, u64 base, u64 size, u32 keep[2])
 {
@@ -211,8 +211,9 @@ AURA_XTEXT int kboot_pmp_set_by_window(void *dt, int dt_bufsize,
                 printf("FDT: %s: keeping 0x%x bytes at 0x%x of SRAM over a sleep (ADT %s __DATA)\n",
                        path, keep[1], keep[0], name);
             else
-                printf("FDT: %s: no usable __DATA range in ADT %s; keeping the DT's apple,sram-keep\n",
-                       path, name);
+                printf(
+                    "FDT: %s: no usable __DATA range in ADT %s; keeping the DT's apple,sram-keep\n",
+                    path, name);
             const fdt32_t *bdid = fdt_getprop(dt, node, "apple,board-id", NULL);
             const fdt32_t *dvid = fdt_getprop(dt, node, "apple,dram-vendor-id", NULL);
             printf("FDT: %s: this Mac's PMP values from ADT %s (board-id %u, dram-vendor-id %u)\n",
