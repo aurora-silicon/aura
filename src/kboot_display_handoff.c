@@ -6684,8 +6684,8 @@ void dt_set_display_scanout(const char *adt_dcp)
 /*
  * The external engine this stage's own completed modeset scanned out on (the HDMI port's
  * engine, display_route.h), or -1. It takes the boot framebuffer over whichever engine's display
- * DART the device tree gave the display subsystem: on the J775c that is dcpext0's (rear USB-C),
- * while HDMI scans out on dcpext1.
+ * DART the device tree gave the display subsystem when the two differ. On the J775c they are the
+ * same engine: the HDMI route takes dcpext0, whose display DART the tree gives the subsystem.
  */
 static T6050_TEXT int t6050_scanout_engine(void)
 {
