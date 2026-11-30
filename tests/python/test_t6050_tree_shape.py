@@ -111,7 +111,9 @@ static int t6050_export_atc(void *t, int node, u32 port)
     exported[nexported++] = port;
     return 0;
 }
-''' + definition(source, "static T6050_ATC_INIT void t6050_setup_atc(void *dt)") + r'''
+/* A release boot: no debug link to keep */
+static bool t6050_debug_boot(void) { return false; }
+''' + definition(source, "static T6050_ATC_INIT bool t6050_phy_enabled(void *dt, int node)") + definition(source, "static T6050_ATC_INIT void t6050_setup_atc(void *dt)") + r'''
 enum { RESERVED = 1, NO_INDEX = 2 };
 static void phy(const char *name, u32 port, int flags)
 {
