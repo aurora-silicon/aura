@@ -708,8 +708,13 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
  * Warm: after a power cycle under kept firmware state. The firmware says HELLO by itself, the
  * endpoint map is answered as macOS does after a wake (bit 1 added to every part but the last,
  * the last masked by warm_last_mask) and no endpoint is started again.
+ *
+ * timeout_usec bounds every wait of the start, including AP power. iop_timeout_usec, used only when
+ * timeout_usec is 0, bounds just the IOP power wait and keeps the untimed start otherwise
+ * unchanged.
  */
-static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask)
+static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask,
+                                u32 iop_timeout_usec)
 {
     struct asc_message msg;
 
@@ -860,7 +865,8 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
                   (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))))
         return false;
 
-    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP"))
+    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON,
+                              timeout_usec ? timeout_usec : iop_timeout_usec, "IOP"))
         return false;
 
     /* this enables syslog */
@@ -910,7 +916,7 @@ bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st)
 
 bool rtkit_boot(rtkit_dev_t *rtk)
 {
-    return rtkit_boot_internal(rtk, 0, false, 0);
+    return rtkit_boot_internal(rtk, 0, false, 0, 0);
 }
 
 /*
@@ -923,7 +929,7 @@ bool rtkit_boot(rtkit_dev_t *rtk)
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask)
 {
     rtk->inherited = true;
-    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask);
+    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask, 0);
 }
 
 /* Boot the IOP, or adopt the session of one a previous stage left running. Such
@@ -954,7 +960,23 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
     }
 
     rtk->timeout_usec = timeout_usec;
-    return rtkit_boot_internal(rtk, timeout_usec, false, 0);
+    return rtkit_boot_internal(rtk, timeout_usec, false, 0, 0);
+}
+
+/*
+ * rtkit_boot() with its one untimed wait, the IOP power report, bounded. HELLO and the endpoint map
+ * already have their own timeouts. Everything else is unchanged: no AP power wait is added and the
+ * session keeps no timeout for later requests, so firmware that reports IOP power starts exactly as
+ * with rtkit_boot().
+ */
+bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec)
+{
+    if (!iop_timeout_usec) {
+        rtkit_printf("bounded boot requires a nonzero timeout\n");
+        return false;
+    }
+
+    return rtkit_boot_internal(rtk, 0, false, 0, iop_timeout_usec);
 }
 
 u32 rtkit_get_timeout(rtkit_dev_t *rtk)
