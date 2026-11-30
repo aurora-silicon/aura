@@ -115,7 +115,8 @@
  * same handoff checks those against the ADT instead of adding them. A board without a panel (the
  * J775D, Mac Studio, M5 Ultra), whose display subsystem scans out through one external engine's
  * display DART: t6050_headless_handoff() hands its external engines over with the display
- * subsystem.
+ * subsystem. The ESP Stage 2 also hands off the external engines beside a panel the device tree
+ * enables itself (t6050_adopted()) and pins the images whose DCP ABI is not the OS firmware's.
  *
  * Fail-soft: dt_set_display_handoff() always returns 0; a failed check is logged and changes
  * nothing. Transactional: DT edits are made on a scratch copy that replaces the DT only if every
@@ -5093,11 +5094,14 @@ static bool dcp6_dt_describes(void *dt)
  * iommu-addresses: only what the ADT says, checked against the device tree and the registers.
  * The image is pinned per OS firmware because 27.0 and 27.0.1 report the same iBoot version.
  */
+#ifdef ESP_STAGE2
 /*
  * The DCP image of 27.3 beta 1 takes the 27.3 method table: its nodes get 27.3.0, which the kernel
- * maps to that table, rather than the beta's OS firmware numbers (27.2.98.1).
+ * maps to that table, rather than the beta's OS firmware numbers (27.2.98.1). Its row is built
+ * into the ESP Stage 2 only: a Stage 1 booting Linux directly keeps the boot framebuffer on it.
  */
 static const struct fw_version_info t6050_fw_27_3 = {V27_3B, "27.3", {27, 3, 0}, 3, NULL};
+#endif
 
 static const struct {
     u32 os_fw;
@@ -5113,8 +5117,10 @@ static const struct {
      * machine; the image id is not shared across T6050 boards, so the rows pair with the
      * image the ADT reports below. The J775D's (M5 Ultra) dcpext engines run it too */
     {V27_2, "C51FB0C8-C45D-39B0-85BC-520E600FC950", true},
+#ifdef ESP_STAGE2
     /* J714c (14" M5 Max) on 27.3 beta 1 (26C5035, mBoot-20457.60.65.0.1) */
     {V27_3B, "58CB3FFC-B2BA-352E-B20B-71A91B15FA9F", true, &t6050_fw_27_3},
+#endif
 };
 #define T6050_NDISP     5       /* disp0 reg[0..4] are the dcp's disp-0..disp-4 */
 #define T6050_BW_BASE   0x20000 /* bandwidth agent 0's scratch in the PMC metadata */
@@ -6187,6 +6193,7 @@ static T6050_TEXT void t6050_ext_handoff(void *dt, int engines, int skip)
     }
 }
 
+#ifdef ESP_STAGE2
 /*
  * Node `n` is the PMC metadata: reg <pmc size>, 3 cells, and that window reaching the CPU at the
  * ADT's address through every bus above it (t6050_identity_reg()), as the OS resolves
@@ -6209,6 +6216,8 @@ static T6050_TEXT bool t6050_pmc_matches(void *dt, int n)
  * metadata node their bandwidth scratch points into, which only the internal handoff publishes:
  * published here beside the dcp, or a matching node already there or on another bus reused. Returns
  * 0 with t6050.pmc_ph set; nonzero, with the device tree unchanged, if it is not that case.
+ * Built into the ESP Stage 2 only: a Stage 1 booting Linux directly leaves such a tree's external
+ * engines with iBoot.
  */
 static T6050_TEXT int t6050_adopted(void *dt)
 {
@@ -6268,6 +6277,7 @@ static T6050_TEXT int t6050_adopted(void *dt)
     t6050.pmc_ph = ph;
     return 0;
 }
+#endif /* ESP_STAGE2 */
 
 /*
  * The ADT dcpextN index whose coprocessor is at `node`'s identity-mapped reg[0], or -1.
@@ -6609,12 +6619,14 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
     }
     if (t6050_setprop(dt, -1, T6050_STATUS, "refused", sizeof("refused")))
         dlog("could not set /chosen/" T6050_STATUS "\n");
+#ifdef ESP_STAGE2
     if (adt_ok && t6050.ext && !t6050_adopted(dt)) {
         dlog("dcp and disp0 are enabled already: the kernel adopts the internal DCP; handing off "
              "the external engines\n");
         t6050_ext_handoff(dt, 4, -1);
         return;
     }
+#endif
     dlog("internal display handoff refused; the boot framebuffer keeps the panel\n");
 }
 

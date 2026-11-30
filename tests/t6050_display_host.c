@@ -6,6 +6,10 @@
  * external engines are handed off and the PMC metadata node they point into is published or
  * reused.
  *
+ * Built as the ESP Stage 2 (-DESP_STAGE2), every scenario takes its path. Built as Stage 1, which
+ * can boot Linux directly, the 27.3 beta row and the adopted-panel path are absent: every scenario
+ * is refused and leaves the device tree unchanged.
+ *
  * Reuses the fake ADT, MMIO and libfdt harness of t6041_display_host.c. This file models the T6050
  * helpers that t6050_unmodelled.h makes abort. Every address and value is synthetic; the image id
  * is the one the T6050 image table pins.
@@ -401,6 +405,11 @@ int main(int argc, char **argv)
     }
 
     static u8 dt[DT_SIZE], in[DT_SIZE];
+#ifdef ESP_STAGE2
+    const bool stage2 = true;
+#else
+    const bool stage2 = false;
+#endif
     bool internal = is(s, "t6050-27.3");
     world_t6050();
     build_t6050(dt, internal ? "disabled" : "okay",
@@ -451,7 +460,11 @@ int main(int argc, char **argv)
 
     const char *status = t50_status(dt);
     int dcp = fdt_path_offset(dt, T50_DCP_PATH);
-    if (internal) {
+    if (!stage2) {
+        check(status && !strcmp(status, "refused"),
+              "Stage 1: /chosen/" T50_STATUS " = \"refused\"");
+        t50_unchanged_check(in, dt);
+    } else if (internal) {
         check(status && !strcmp(status, "published"), "/chosen/" T50_STATUS " = \"published\"");
         check(status_is(dt, dcp, "okay") && status_is(dt, alias_node(dt, "disp0"), "okay"),
               "dcp and disp0 are enabled");

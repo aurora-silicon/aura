@@ -223,7 +223,13 @@ def test_unknown_profile_does_not_match_unknown_firmware(tmp_path):
 
 @pytest.fixture(scope="module")
 def t6050_host(tmp_path_factory):
-    return build_host(tmp_path_factory.mktemp("t6050"), host_source="t6050_display_host.c")
+    return build_host(tmp_path_factory.mktemp("t6050"), host_source="t6050_display_host.c",
+                      defines=("ESP_STAGE2",))
+
+
+@pytest.fixture(scope="module")
+def t6050_stage1_host(tmp_path_factory):
+    return build_host(tmp_path_factory.mktemp("t6050s1"), host_source="t6050_display_host.c")
 
 
 T6050_SCENARIOS = re.findall(r'^    \{"(t6050-[a-z0-9.-]+)",\s+"',
@@ -265,3 +271,14 @@ def test_t6050_scenario(t6050_host, scenario):
     assert ("dcpext0 handed off: bw-scratch" in result.stdout) == handed_off, result.stdout
     assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
     assert "FAIL" not in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("scenario", T6050_SCENARIOS)
+def test_t6050_stage1_scenario(t6050_stage1_host, scenario):
+    """A Stage 1 can boot Linux directly: the 27.3 beta row and the adopted path are not in it."""
+    result = run(t6050_stage1_host, scenario)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert T6050_REFUSED in result.stdout, result.stdout
+    assert T6050_ADOPTED not in result.stdout, result.stdout
+    assert "dcpext0 handed off" not in result.stdout, result.stdout
+    assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
