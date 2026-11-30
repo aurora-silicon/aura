@@ -611,21 +611,16 @@ static bool amcc_uses_plane_offsets(void)
     return chip_id == T8142;
 }
 
-/*
- * A /chosen/lock-regs/amcc node that parses and matches the MCC planes is shadowed. One that
- * doesn't (an aperture that disagrees with the MCC planes) leaves the AMCC unhooked, as before the
- * shadow existed, which is how earlier guests ran. Entry is never refused for it (lab hvfleet).
- */
 bool sptm_virt_s2_admit(void)
 {
-    return true;
+    struct amcc_lockregs lr;
+    return amcc_uses_plane_offsets() || amcc_lockregs_parse(&lr);
 }
 
-/* 1 shadowed, 0 node unusable (nothing hooked), -1 a hook failed part way */
-static int sptm_virt_amcc_watch_lockregs(void)
+static bool sptm_virt_amcc_watch_lockregs(void)
 {
     if (!amcc_lockregs_parse(&amcc_lr))
-        return 0;
+        return false;
 
     memset(amcc_lock_shadow, 0, sizeof(amcc_lock_shadow));
     amcc_lr_ready = true;
@@ -635,14 +630,14 @@ static int sptm_virt_amcc_watch_lockregs(void)
             if (hv_map_hook(page, amcc_hook, AMCC_LR_PAGE) < 0) {
                 amcc_lr_ready = false;
                 printf("SPTM-virt[amcc]: cannot hook aperture %u plane %u at 0x%lx\n", i, p, page);
-                return -1;
+                return false;
             }
         }
     }
     printf("SPTM-virt[amcc]: lock-regs bank%s shadowed: %u bank(s) on %u aperture(s) x %u "
            "plane(s); host protection unchanged\n",
            amcc_lr.nbanks == 1 ? "" : "s", amcc_lr.nbanks, amcc_lr.napertures, amcc_lr.nplanes);
-    return 1;
+    return true;
 }
 
 static void sptm_virt_amcc_watch(void)
@@ -650,11 +645,8 @@ static void sptm_virt_amcc_watch(void)
     u64 base, stride;
     int count;
     if (!amcc_uses_plane_offsets()) {
-        int r = sptm_virt_amcc_watch_lockregs();
-        if (r < 0)
+        if (!sptm_virt_amcc_watch_lockregs())
             panic("SPTM-virt[amcc]: lock-regs shadow setup failed before guest entry\n");
-        if (!r)
-            printf("SPTM-virt[amcc]: lock-regs not usable here; AMCC left unhooked\n");
         return;
     }
     /* The plane offsets above are T8142's. */
