@@ -2182,16 +2182,6 @@ static bool hv_gic_bitmap_test(const u32 *map, u32 intid)
     return (__atomic_load_n(&map[intid / 32], __ATOMIC_ACQUIRE) & BIT(intid % 32)) != 0;
 }
 
-static void hv_gic_bitmap_set(u32 *map, u32 intid)
-{
-    __atomic_fetch_or(&map[intid / 32], (u32)BIT(intid % 32), __ATOMIC_ACQ_REL);
-}
-
-static void hv_gic_bitmap_clear(u32 *map, u32 intid)
-{
-    __atomic_fetch_and(&map[intid / 32], ~(u32)BIT(intid % 32), __ATOMIC_ACQ_REL);
-}
-
 /* Lowest INTID set in the map, or -1 when it is empty.  Diagnostics only. */
 static int hv_gic_bitmap_first_set(const u32 *map)
 {
@@ -2228,8 +2218,9 @@ struct hv_gic_cpuif {
      */
     u32 pending[HV_GIC_INTID_WORDS];
     u32 active[HV_GIC_INTID_WORDS];
-    /* Non-zero word summary of pending[] (HV_GIC_INTID_WORDS == 32). */
+    /* Non-zero word summaries of pending[] and active[] (HV_GIC_INTID_WORDS == 32). */
     u32 pending_words;
+    u32 active_words;
     /*
      * Firmware residue.  Mu's TimerDxe drives the virtual timer and leaves its
      * last deadline expired when it exits, so an already-asserted CNTx sits
@@ -2357,6 +2348,42 @@ static inline void hv_gic_pending_clear(struct hv_gic_cpuif *s, u32 intid)
         if (__atomic_load_n(&s->pending[w], __ATOMIC_SEQ_CST) != 0)
             __atomic_fetch_or(&s->pending_words, (u32)BIT(w), __ATOMIC_RELEASE);
     }
+}
+
+static inline void hv_gic_active_set(struct hv_gic_cpuif *s, u32 intid)
+{
+    u32 w = intid / 32;
+    __atomic_fetch_or(&s->active[w], (u32)BIT(intid % 32), __ATOMIC_RELEASE);
+    s->active_words |= (u32)BIT(w);
+}
+
+static inline void hv_gic_active_clear(struct hv_gic_cpuif *s, u32 intid)
+{
+    u32 w = intid / 32;
+    u32 after = __atomic_and_fetch(&s->active[w], ~(u32)BIT(intid % 32), __ATOMIC_RELEASE);
+    if (after == 0)
+        s->active_words &= ~(u32)BIT(w);
+}
+
+static inline u8 hv_gic_cpuif_recompute_running(struct hv_gic_cpuif *s)
+{
+    u32 aw = s->active_words;
+    if (!aw)
+        return 0xff;
+    u8 running = 0xff;
+    while (aw) {
+        u32 w = __builtin_ctz(aw);
+        aw &= ~((u32)BIT(w));
+        u32 bits = __atomic_load_n(&s->active[w], __ATOMIC_ACQUIRE);
+        while (bits) {
+            u32 idx = __builtin_ctz(bits);
+            bits &= ~((u32)BIT(idx));
+            u8 prio = hv_gic_cpuif_priority((w * 32) + idx);
+            if (prio < running)
+                running = prio;
+        }
+    }
+    return running;
 }
 
 static int hv_gic_cpuif_select(struct hv_gic_cpuif *s)
@@ -2700,6 +2727,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
         memset(s->pending, 0, sizeof(s->pending));
         memset(s->active, 0, sizeof(s->active));
         s->pending_words = 0;
+        s->active_words = 0;
         s->running = 0xff;
         s->valid = true;
     }
@@ -2757,6 +2785,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
                     memset(s->pending, 0, sizeof(s->pending));
                     memset(s->active, 0, sizeof(s->active));
                     s->pending_words = 0;
+                    s->active_words = 0;
                     __atomic_thread_fence(__ATOMIC_RELEASE);
                     s->running = 0xff;
 
@@ -2839,7 +2868,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
              */
             if (!probe) {
                 hv_gic_pending_clear(s, intid);
-                hv_gic_bitmap_set(s->active, intid);
+                hv_gic_active_set(s, intid);
                 s->running = hv_gic_cpuif_priority(intid);
                 gic_cpuif_ack_count[cpu]++;
                 hv_gic_cpuif_sync_vi();
@@ -2884,8 +2913,8 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
 
             u32 intid = regs[rt] & 0xffffff;
             if (intid < HV_GIC_MAX_INTID && !probe) {
-                hv_gic_bitmap_clear(s->active, intid);
-                s->running = 0xff;
+                hv_gic_active_clear(s, intid);
+                s->running = hv_gic_cpuif_recompute_running(s);
                 gic_cpuif_eoi_count[cpu]++;
                 if (!gic_cpuif_eoi_logged[cpu]) {
                     gic_cpuif_eoi_logged[cpu] = true;

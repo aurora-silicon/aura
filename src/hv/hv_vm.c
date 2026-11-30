@@ -1295,12 +1295,12 @@ bool hv_handle_dabort(struct exc_info *ctx)
     bool is_write = esr & ESR_ISS_DABORT_WnR;
 
     u64 far = hv_get_far();
-    u64 par;
+    u64 par = 0;
     u64 ipa = hv_translate(far, true, is_write, &par);
 
     dprintf("hv_handle_abort(): stage 1 0x%0lx -> 0x%lx\n", far, ipa);
 
-    if (!ipa) {
+    if (par & PAR_F) {
         printf("HV: stage 1 translation failed at VA 0x%0lx\n", far);
         return false;
     }
@@ -1441,9 +1441,9 @@ bool hv_handle_dabort(struct exc_info *ctx)
             vaddr2 = vaddr;
         }
 
-        u64 par2;
+        u64 par2 = 0;
         u64 ipa2 = hv_translate(vaddr2, true, esr & ESR_ISS_DABORT_WnR, &par2);
-        if (!ipa2) {
+        if (par2 & PAR_F) {
             printf("HV: %s half stage 1 translation failed at VA 0x%0lx\n", other, vaddr2);
             return false;
         }
