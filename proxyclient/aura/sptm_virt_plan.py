@@ -406,6 +406,36 @@ def adt_set_serial_device(root, node_path, notes):
     notes.append("serial: no /defaults/serial-device or phandle")
 
 
+XNU_SERIAL_FALLBACK = "/arm-io/uart0"
+
+
+def adt_phandles(node, out=None):
+    """Every AAPL,phandle value in the tree under ``node``."""
+    out = set() if out is None else out
+    for n, v, _f in node.props:
+        if n == "AAPL,phandle":
+            out.add(bytes(v))
+    for kid in node.kids:
+        adt_phandles(kid, out)
+    return out
+
+
+def adt_fix_dangling_serial(root, notes, fallback=XNU_SERIAL_FALLBACK):
+    """XNU's console (/defaults/serial-device) must name a node the guest still has. On a Mac whose
+    default console is the DockChannel that carries the KIS proxy (the J616s), hiding that node
+    without retargeting the console left XNU with no console at all: it went silent right after
+    its entry. If the phandle is gone, point the console at ``fallback`` (aura's vuart)."""
+    try:
+        defaults = adt_find(root, "defaults")
+    except KeyError:
+        return
+    prop = next((p for p in defaults.props if p[0] == "serial-device"), None)
+    if prop is None or bytes(prop[1]) in adt_phandles(root):
+        return
+    notes.append(f"serial: /defaults/serial-device {bytes(prop[1]).hex()} names a hidden node")
+    adt_set_serial_device(root, fallback, notes)
+
+
 def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_actual,
               cmdline="serial=3 -v", trustcache=b"", boot_flags=0, ramdisk_size=0,
               placement_shift=None, blob_base=None, hide_nodes=(), xnu_serial=None,
@@ -450,6 +480,8 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     adt_drop_props(root, drop_props, notes)
     if xnu_serial:
         adt_set_serial_device(root, xnu_serial, notes)
+    else:
+        adt_fix_dangling_serial(root, notes)
     if chosen_props:
         adt_set_chosen(root, chosen_props, notes)
 

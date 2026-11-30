@@ -249,3 +249,62 @@ def test_exclave_layout():
     assert any(ld.what == "CL4-ro (data-window copy)" and ld.pa == le[0] + 0x4000
                for ld in plan.loads)
     assert "ExclaveOSIntegrityCatalog" in r and "ExclaveOSTrustCache" in r
+
+
+def _serial_adt(with_uart0=True):
+    """adt_blob() plus a J616s-like console: /defaults/serial-device names the DockChannel."""
+    root, _ = plan_mod.adt_parse(adt_blob())
+
+    def node(props):
+        n = plan_mod.RawNode()
+        n.props = [[k, v, 0] for k, v in props]
+        return n
+
+    kids = [node([("name", b"dockchannel-uart\0"), ("AAPL,phandle", struct.pack("<I", 0x20))])]
+    if with_uart0:
+        kids.append(node([("name", b"uart0\0"), ("AAPL,phandle", struct.pack("<I", 0x21))]))
+    io = node([("name", b"arm-io\0")])
+    io.kids = kids
+    root.kids += [io, node([("name", b"defaults\0"),
+                            ("serial-device", struct.pack("<I", 0x20))])]
+    return plan_mod.adt_build(root)
+
+
+def _serial_device(plan):
+    root, _ = plan_mod.adt_parse(plan.adt)
+    d = plan_mod.adt_find(root, "defaults")
+    return struct.unpack("<I", next(v for n, v, _f in d.props if n == "serial-device"))[0]
+
+
+def _plan(adt, **kw):
+    sptm, txm, xnu = images()
+    return plan_mod.plan_boot(sptm, txm, xnu, adt, dram_base=DRAM, phys_base=PHYS,
+                              mem_size=END - PHYS, mem_size_actual=0x200000000, **kw)
+
+
+def test_hidden_console_falls_back_to_uart0():
+    # The 11-30 J616s hang: the DockChannel hidden, no AURA_XNU_SERIAL -> XNU had no console.
+    plan = _plan(_serial_adt(), hide_nodes=("/arm-io/dockchannel-uart",))
+    assert _serial_device(plan) == 0x21
+    assert any("names a hidden node" in n for n in plan.notes)
+    assert any("-> 21000000 (/arm-io/uart0)" in n for n in plan.notes)
+
+
+def test_visible_console_is_left_alone():
+    plan = _plan(_serial_adt())
+    assert _serial_device(plan) == 0x20
+    assert not any(n.startswith("serial:") for n in plan.notes)
+
+
+def test_explicit_console_wins():
+    plan = _plan(_serial_adt(), hide_nodes=("/arm-io/dockchannel-uart",),
+                 xnu_serial="/arm-io/uart0")
+    assert _serial_device(plan) == 0x21
+    assert not any("names a hidden node" in n for n in plan.notes)
+
+
+def test_hidden_console_without_uart0_is_reported():
+    plan = _plan(_serial_adt(with_uart0=False), hide_nodes=("/arm-io/dockchannel-uart",))
+    assert _serial_device(plan) == 0x20
+    assert any("names a hidden node" in n for n in plan.notes)
+    assert any("uart0 or /defaults absent" in n for n in plan.notes)
