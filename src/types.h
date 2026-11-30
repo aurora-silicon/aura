@@ -20,10 +20,15 @@ typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
 
-typedef u64 uintptr_t;
-typedef s64 ptrdiff_t;
+/*
+ * The compiler's own types, as <stdint.h> and <stddef.h> declare them: on LLP64-style hosts
+ * (macOS) uint64_t is unsigned long long but uintptr_t is unsigned long, so spelling them as
+ * u64/s64 is a conflicting redefinition when host tests build this code against the host libc.
+ */
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
 
-typedef s64 ssize_t;
+typedef __PTRDIFF_TYPE__ ssize_t;
 
 #endif
 
@@ -65,6 +70,17 @@ typedef s64 ssize_t;
 
 #define ULONG(x)                         ((unsigned long)(x))
 #define sys_reg(op0, op1, CRn, CRm, op2) , _S, op0, op1, CRn, CRm, op2
+
+/*
+ * Code kept with the read-only data. aura maps [_base, _rodata_end) executable (memory.c), so
+ * .rodata can hold it on freestanding ELF builds; aura-raw.ld links .text and .rodata as one
+ * region, so this only groups the code there.
+ */
+#if defined(__ELF__) && !__STDC_HOSTED__
+#define AURA_XTEXT __attribute__((section(".rodata.xtext"), noinline))
+#else
+#define AURA_XTEXT
+#endif
 
 #endif
 

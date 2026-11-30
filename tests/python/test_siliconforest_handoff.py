@@ -24,7 +24,7 @@ def run_c(tmp_path, name, source):
          "-Wno-unused-parameter", "-I", str(lib), "-x", "c", "-",
          *map(str, (lib / f for f in (
              "fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_sw.c", "fdt_wip.c",
-             "fdt_empty_tree.c", "fdt_strerror.c"))), "-o", str(binary)],
+             "fdt_empty_tree.c", "fdt_strerror.c", "fdt_addresses.c"))), "-o", str(binary)],
         input=source, text=True, check=True,
     )
     subprocess.run([str(binary)], check=True)
@@ -154,8 +154,8 @@ def test_max_probe_requires_exact_opt_in(tmp_path):
 enum { T8122_ID_NOT_RUN };
 struct t8122_powered_identity { int result; };
 struct fw_version_info { int unused; };
-static const struct fw_version_info *g15_t6031_fw;
-static struct t8122_powered_identity g15_t6031_id;
+static __attribute__((unused)) const struct fw_version_info *g15_g15c_fw;
+static __attribute__((unused)) struct t8122_powered_identity g15_g15c_id;
 static const struct { const char *optin; } g15_soc_t6031 = {"asahi,t6031-gpu"};
 static int board = 1, reads, probes, setups, disabled;
 static bool t6031_board(void *dt) { return board; }
