@@ -81,6 +81,19 @@ static u32 s2r_pkt_seen[S2R_PKT_NFULL];
  */
 u32 sptm_virt_s2r_dcp_pkt_buftag;
 u32 sptm_virt_s2r_dcp_pkt_bufobj;
+/*
+ * Lab (with PKT_BUF): the AP-allocated buffers (D451 allocate_buffer replies: DVA + capacity) of
+ * each DCP are remembered; at every PKT_BUF call the first 32 bytes of each of their 16 KiB pages
+ * (up to S2R_SAMP_PAGES per call) are copied as kind 4 records: word 0 = 'P' | page << 8 |
+ * buffer << 24, word 1 = the page's DVA, words 2..5 = the bytes. Read-only 3-level walk of the
+ * DCP's own DART (the one its IOMFB memory resolved through), never another DART.
+ */
+#define S2R_NBUF       24
+#define S2R_SAMP_PAGES 192
+static struct {
+    u64 dva, cap;
+} s2r_abuf[S2R_DCP_N][S2R_NBUF];
+static int s2r_nabuf[S2R_DCP_N];
 
 struct s2r_dcp_walk {
     struct s2r_dcp *d;
@@ -244,6 +257,43 @@ static void s2r_pkt_rec(int idx, int kind, int word, u64 pa, u64 v, bool a2i)
         pa, v, S2R_PKT_TAG | ((u64)idx << 32) | ((u64)kind << 36) | ((u64)word << 40), a2i);
 }
 
+
+AURA_XTEXT static u64 s2r_samp_pa(struct s2r_dcp *d, u64 dva)
+{
+    u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32)), ram_end = ram + mem_size_actual;
+    int sid = d->sid >= 0 ? d->sid : 23;
+    if (d->dart_size < 0x1400 + 4 * ((u64)sid + 1))
+        return 0;
+    u32 tcr = read32(d->dart + 0x1000 + 4 * sid), ttbr = read32(d->dart + 0x1400 + 4 * sid);
+    if (!(tcr & BIT(0)) || (tcr & (BIT(1) | BIT(7))) || !(ttbr & 1))
+        return 0;
+    u64 t = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14, pte = 0;
+    static const u8 shift[3] = {36, 25, 14};
+    for (int lv = 0; lv < 3; lv++) {
+        if (t < ram || t > ram_end - 0x4000 ||
+            !sptm_virt_peek64(t + 8 * ((dva >> shift[lv]) & 0x7ff), &pte) || !(pte & 1))
+            return 0;
+        t = ((pte >> 10) & GENMASK(29, 0)) << 14;
+    }
+    return t >= ram && t <= ram_end - 0x4000 ? t : 0;
+}
+
+AURA_XTEXT static void s2r_samp(int idx, struct s2r_dcp *d, bool a2i)
+{
+    int n = 0;
+    for (int b = 0; b < s2r_nabuf[idx]; b++)
+        for (u64 o = 0; o < s2r_abuf[idx][b].cap && n < S2R_SAMP_PAGES; o += 0x4000, n++) {
+            u64 dva = s2r_abuf[idx][b].dva + o, pa = s2r_samp_pa(d, dva), v;
+            if (!pa)
+                continue;
+            s2r_pkt_rec(idx, 4, 0, 0, 'P' | ((o / 0x4000) << 8) | ((u64)b << 24), a2i);
+            s2r_pkt_rec(idx, 4, 1, 0, dva, a2i);
+            for (int w = 0; w < 4; w++)
+                if (sptm_virt_peek64(pa + 8 * w, &v))
+                    s2r_pkt_rec(idx, 4, 2 + w, pa + 8 * w, v, a2i);
+        }
+}
+
 /* A packet whose tag the host named, on its turn (one in pkt_every): copied whole. */
 AURA_XTEXT static bool s2r_dcp_full(u32 tag)
 {
@@ -271,6 +321,18 @@ AURA_XTEXT static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kin
     if (kind == 0 && !full && sptm_virt_s2r_dcp_pkt_buftag && (u32)h0 == sptm_virt_s2r_dcp_pkt_buftag) {
         u64 w2, pa2 = s2r_dcp_pa(d, off + 16);
         full = pa2 && sptm_virt_peek64(pa2, &w2) && (w2 >> 32) == sptm_virt_s2r_dcp_pkt_bufobj;
+        if (full)
+            s2r_samp(idx, d, a2i);
+    }
+    /* D451 allocate_buffer reply (in 0x14): DVA + capacity at the output */
+    if (kind == 3 && sptm_virt_s2r_dcp_pkt_buftag && (u32)h0 == 0x44343531 /* "D451" */ &&
+        (h0 >> 32) == 0x14 && s2r_nabuf[idx] < S2R_NBUF) {
+        u64 dva, cap, pa3 = s2r_dcp_pa(d, off + 12 + 0x14), pa4 = s2r_dcp_pa(d, off + 12 + 0x1c);
+        if (pa3 && pa4 && sptm_virt_peek64(pa3, &dva) && sptm_virt_peek64(pa4, &cap) && dva &&
+            cap && cap <= 0x200000) {
+            s2r_abuf[idx][s2r_nabuf[idx]].dva = dva;
+            s2r_abuf[idx][s2r_nabuf[idx]++].cap = cap;
+        }
     }
     s2r_pkt_rec(idx, kind, 0, pa0, h0, a2i);
     s2r_pkt_rec(idx, kind, 1, pa1, h1, a2i);
