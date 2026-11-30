@@ -216,6 +216,7 @@ void _start_c(void *boot_args, void *base)
     u32 cpu_id = 0;
 
     memset64(_bss_start, 0, _bss_end - _bss_start);
+    smp_shared_init();
     boot_args_addr = (u64)boot_args;
     memcpy(&cur_boot_args, boot_args, sizeof(cur_boot_args));
     size_t command_capacity = cur_boot_args.revision == 1   ? CMDLINE_LENGTH_RV1
