@@ -18,7 +18,7 @@ HOST = ROOT / "tests/rtkit_boot_host"
 OSLOG_REQUEST = 1 << 1
 OSLOG_COUNTER = 1 << 2
 
-AURA_HEADERS = ("adt.h", "asc.h", "dart.h", "iova.h", "malloc.h", "sart.h", "soc.h",
+AURA_HEADERS = ("adt.h", "asc.h", "dart.h", "iova.h", "malloc.h", "memory.h", "sart.h", "soc.h",
                 "string.h", "types.h", "utils.h")
 
 

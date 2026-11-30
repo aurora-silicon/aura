@@ -75,6 +75,15 @@ bool dart_has_failed(dart_dev_t *dart);
 int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len);
 bool dart_unmap_checked(dart_dev_t *dart, uintptr_t iova, size_t len);
 void *dart_translate_range(dart_dev_t *dart, uintptr_t iova, size_t len);
+void *dart_translate_silent(dart_dev_t *dart, uintptr_t iova);
+u64 dart_iova_mask(dart_dev_t *dart);
+
+/* memory.h, utils.h: RAM and cache maintenance for rtkit_access_remote() */
+extern uint64_t ram_base;
+extern u64 mem_size_actual;
+void dc_ivac_range(void *addr, size_t length);
+void dc_cvac_range(void *addr, size_t length);
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 u64 iova_alloc(iova_domain_t *iovad, size_t sz);
 void iova_free(iova_domain_t *iovad, u64 addr, size_t sz);
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
