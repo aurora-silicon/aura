@@ -11468,14 +11468,15 @@ static int dt_set_pmp_t8122(void)
 }
 
 /*
- * On some boots iBoot places the DCP __OS_LOG buffers inside the SEP firmware range it reports:
- * the M4 Pro MacBooks (J614s, J616s) do, and other coprocessors' live firmware (an AOP segment on
- * a J616s) can sit in it too. The kernel then sees sep-firmware overlap those no-map
- * reservations. Where a DCP OS log (apple,dcp-os-log, from the display handoff) lies inside the
- * range, retain the whole warm SEP range as plain reservations around it and around the other
- * no-map coprocessor reservations there (apple,asc-mem), and leave their nodes intact. Without an
- * OS log inside the range, or with any other reservation in it, sep-firmware stays as
- * dt_set_sep() made it. This runs after the other firmware reservations have been published.
+ * On some boots iBoot puts the RTKit buddy segment (the ADT's /chosen/memory-map RTBuddySeg, which
+ * holds the DCP __OS_LOG buffers and other coprocessors' live firmware such as an AOP segment)
+ * inside the SEP firmware range it reports (SEPFW), after it has booted the SEP from that range.
+ * The kernel then sees sep-firmware overlap those no-map reservations. When the ADT shows both
+ * (RTBuddySeg inside SEPFW, and /arm-io/sep sepfw-booted), retain the whole warm SEP range as
+ * plain reservations around the no-map coprocessor reservations inside it (apple,asc-mem or a DCP
+ * OS log, apple,dcp-os-log) and leave their nodes intact. Otherwise sep-firmware stays as
+ * dt_set_sep() made it: the SEP may still need its firmware there. No board or SoC list: this runs
+ * on every tree, after the other firmware reservations have been published.
  */
 struct sep_interval {
     u64 start, end;
@@ -11484,12 +11485,12 @@ struct sep_interval {
 static int dt_split_sep_reservations(void)
 {
     struct sep_interval spans[64], tmp;
-    u64 start, end, cursor;
+    u64 start, end, cursor, buddy[2];
     const fdt64_t *reg;
     const fdt32_t *ref;
     const char *name, *alias, *why;
     char sep_path[256];
-    u32 phandle;
+    u32 phandle, booted = 0;
     int parent, sep, fw, node, len, count = 0, logs = 0, i, j, ret;
 
     parent = fdt_path_offset(dt, "/reserved-memory");
@@ -11507,8 +11508,23 @@ static int dt_split_sep_reservations(void)
     if (!start || end <= start)
         goto refuse;
 
+    /* The ADT says whether the range is shared (RTBuddySeg inside it) and whether the SEP still
+     * needs its firmware there (not booted): either way the reservation stays whole. */
+    node = adt_path_offset(adt, "/chosen/memory-map");
+    if (node < 0 || ADT_GETPROP_ARRAY(adt, node, "RTBuddySeg", buddy) != sizeof(buddy) ||
+        !buddy[1] || buddy[0] > UINT64_MAX - buddy[1] || buddy[0] >= end ||
+        buddy[0] + buddy[1] <= start) {
+        printf("FDT: SEP reservation left whole (ADT RTBuddySeg not inside SEPFW)\n");
+        return 0;
+    }
+    node = adt_path_offset(adt, "/arm-io/sep");
+    if (node < 0 || ADT_GETPROP(adt, node, "sepfw-booted", &booted) != sizeof(booted) || !booted) {
+        printf("FDT: SEP reservation left whole (ADT: SEP firmware not booted)\n");
+        return 0;
+    }
+
     /* A reservation this code cannot place, or one inside the SEP range that is not a no-map
-     * coprocessor region, refuses the split; it only matters when there is a split to do. */
+     * coprocessor region, refuses the split. */
     why = NULL;
     fdt_for_each_subnode(node, dt, parent)
     {
@@ -11542,15 +11558,13 @@ static int dt_split_sep_reservations(void)
         }
         spans[count++] = (struct sep_interval){a < start ? start : a, b > end ? end : b};
     }
-    /* Only the DCP OS logs show the warm SEP range is shared. With none inside it there is
-     * nothing to split: the reservation stands as dt_set_sep() made it. */
-    if (!logs) {
-        if (count || why)
-            printf("FDT: SEP reservation left whole (no DCP OS log inside the SEP range)\n");
-        return 0;
-    }
     if (why)
         goto refuse;
+    /* Nothing reserved inside the range: the kernel sees no overlap, and the SEP keeps it. */
+    if (!count) {
+        printf("FDT: SEP reservation left whole (nothing reserved inside it)\n");
+        return 0;
+    }
     /* The retained ranges must stay page-aligned. */
     why = "unexpected sep-firmware reservation";
     if ((start & 0x3fff) || (end & 0x3fff))
@@ -15671,7 +15685,7 @@ int kboot_prepare_dt(void *fdt)
     }
 
     if (dt_split_sep_reservations())
-        bail("FDT: could not split the SEP reservation around DCP logs\n");
+        bail("FDT: could not split the warm SEP reservation\n");
 
     /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
     if (j813_n1_prepare(dt))

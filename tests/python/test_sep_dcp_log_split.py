@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""The SEP firmware reservation is split around DCP logs wherever they fall inside it.
+"""The SEP firmware reservation is split around coprocessor buffers when the ADT says so.
 
 Runs kboot.c's dt_split_sep_reservations() and its call in kboot_prepare_dt() as they are, on
-FDTs built here in the shape the loader leaves them: an M4 Pro (J616s) tree whose DCP OS logs lie
-inside the SEP range, a tree whose SEP node sits at another path, and trees on which the split
-does not apply and which must come out unchanged.
+FDTs built here in the shape the loader leaves them, each with the ADT facts the split reads
+(/chosen/memory-map RTBuddySeg and SEPFW, /arm-io/sep sepfw-booted): an M4 Pro (J616s) tree whose
+DCP OS logs lie inside the SEP range, a tree whose SEP node sits at another path, and trees on
+which the split does not apply and which must come out unchanged. No board or SoC is given.
 """
 
 from pathlib import Path
@@ -28,6 +29,7 @@ def test_sep_split_follows_the_reservations(tmp_path):
     run_c(tmp_path, "sep-dcp-log-split", r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,6 +40,36 @@ typedef uint32_t u32;
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 static void *dt;
 static void *adt __attribute__((unused));
+/* The ADT facts the split may read: RTBuddySeg (absent when !adt_buddy_len) and sepfw-booted. */
+static u64 adt_buddy[2];
+static int adt_buddy_len;
+static u32 adt_booted;
+static int adt_booted_len;
+__attribute__((unused)) static int adt_path_offset(const void *tree, const char *path)
+{
+    (void)tree;
+    return !strcmp(path, "/chosen/memory-map") ? 1 : !strcmp(path, "/arm-io/sep") ? 2 : -1;
+}
+__attribute__((unused)) static int adt_getprop_copy(const void *tree, int node, const char *name,
+                                                    void *out, size_t len)
+{
+    (void)tree;
+    if (node == 1 && !strcmp(name, "RTBuddySeg") && adt_buddy_len) {
+        if (len != (size_t)adt_buddy_len)
+            return -1;
+        memcpy(out, adt_buddy, len);
+        return adt_buddy_len;
+    }
+    if (node == 2 && !strcmp(name, "sepfw-booted") && adt_booted_len) {
+        if (len != (size_t)adt_booted_len)
+            return -1;
+        memcpy(out, &adt_booted, len);
+        return adt_booted_len;
+    }
+    return -1;
+}
+#define ADT_GETPROP(t, n, name, val) adt_getprop_copy(t, n, name, (val), sizeof(*(val)))
+#define ADT_GETPROP_ARRAY(t, n, name, arr) adt_getprop_copy(t, n, name, (arr), sizeof(arr))
 /* The machine is a J616s: what a board-keyed call would look at. */
 static u32 chip_id __attribute__((unused)) = T6040;
 static u32 board_id __attribute__((unused)) = 6;
@@ -68,10 +100,21 @@ static int reserve(const char *name, u64 base, u64 size, bool no_map, const char
     return node;
 }
 
-/* A tree as dt_set_sep() leaves it, with the SEP node at sep_path. */
+static void adt_set(u64 buddy_base, u64 buddy_size, u32 booted)
+{
+    adt_buddy[0] = buddy_base;
+    adt_buddy[1] = buddy_size;
+    adt_buddy_len = sizeof(adt_buddy);
+    adt_booted = booted;
+    adt_booted_len = sizeof(adt_booted);
+}
+
+/* A tree as dt_set_sep() leaves it, with the SEP node at sep_path, on an ADT whose RTBuddySeg
+ * covers the start of the SEP range and whose SEP firmware is booted (the warm, shared range). */
 static void tree_at(const char *sep_path, u64 base, u64 size)
 {
     int root, resv, aliases, sep, fw;
+    adt_set(base - 0x40000, 0x80000, 1);
     const char *leaf = strrchr(sep_path, '/') + 1;
     dt = blob;
     assert(!fdt_create_empty_tree(dt, sizeof(blob)));
@@ -183,8 +226,10 @@ int main(void)
 
     /* The J616s layout of a 26.6.2 boot, read from the Mac: sep-firmware 0x10005f5c000-
      * 0x100064d0000; the first DCP OS log 0x10005f3c000-0x10005f60000 starts below it, two more
-     * follow inside, and the AOP's firmware segment (no-map asc-mem) comes right after them. */
+     * follow inside, and the AOP's firmware segment (no-map asc-mem) comes right after them, all
+     * in an RTBuddySeg that starts with the first log and runs into SEPFW. */
     tree_at("/sep@406600000", 0x10005f5c000ULL, 0x574000);
+    adt_set(0x10005f3c000ULL, 0x98000, 1);
     oslog("dcp-oslog@10005f3c000", 0x10005f3c000ULL, 0x24000);
     oslog("dcp-oslog@10005f60000", 0x10005f60000ULL, 0x24000);
     oslog("dcp-oslog@10005f84000", 0x10005f84000ULL, 0x24000);
@@ -198,10 +243,32 @@ int main(void)
     /* A Mac whose SEP range overlaps nothing keeps its tree as it is. */
     KEPT(tree("/arm-io/sep"); oslog("dcp-oslog@20000000", 0x20000000, 0x100000));
 
-    /* Another coprocessor's no-map firmware inside the range, with no DCP OS log there: nothing
-     * shows the warm SEP range is shared, so it stays whole. */
-    KEPT(tree("/arm-io/sep");
-            reserve("asc-firmware@10100000", SEP_BASE + 0x100000, 0x100000, true, "apple,asc-mem"));
+    /* Another coprocessor's no-map firmware alone inside the range: the ADT shows the warm range
+     * shared, so it is split out like a DCP OS log. */
+    tree("/arm-io/sep");
+    reserve("asc-firmware@10100000", SEP_BASE + 0x100000, 0x100000, true, "apple,asc-mem");
+    assert(!prepare());
+    expect_sep_unlinked("/arm-io/sep");
+    assert(count_retained() == 2);
+    assert(retained(SEP_BASE) == 0x100000);
+    assert(retained(SEP_BASE + 0x200000) == SEP_SIZE - 0x200000);
+
+    /* The ADT decides, not the tree: the same DCP OS logs inside the range stay unsplit when the
+     * ADT's RTBuddySeg ends where SEPFW starts (a 27.0 J616s boot), when there is no RTBuddySeg
+     * (absent, or the all-ones "not present" value), or when the SEP firmware is not booted. */
+#define LOGS_INSIDE tree("/arm-io/sep"); oslog("dcp-oslog@10100000", SEP_BASE + 0x100000, 0x100000)
+    KEPT(LOGS_INSIDE; adt_set(SEP_BASE - 0x9c000, 0x9c000, 1));
+    KEPT(LOGS_INSIDE; adt_set(SEP_BASE + SEP_SIZE, 0x9c000, 1));
+    KEPT(LOGS_INSIDE; adt_buddy_len = 0);
+    KEPT(LOGS_INSIDE; adt_set(~0ULL, ~0ULL, 1));
+    KEPT(LOGS_INSIDE; adt_set(SEP_BASE - 0x40000, 0x80000, 0));
+    KEPT(LOGS_INSIDE; adt_booted_len = 0);
+    /* An RTBuddySeg that only reaches into the end of the range is enough. */
+    LOGS_INSIDE;
+    adt_set(SEP_BASE + SEP_SIZE - 0x4000, 0x100000, 1);
+    assert(!prepare());
+    expect_sep_unlinked("/arm-io/sep");
+    assert(count_retained() == 2);
     /* The same firmware beside a DCP OS log is split out with it. */
     tree("/arm-io/sep");
     oslog("dcp-oslog@10100000", SEP_BASE + 0x100000, 0x100000);
@@ -244,14 +311,20 @@ int main(void)
     REFUSED(tree("/arm-io/sep"); oslog("dcp-oslog@10100000", SEP_BASE + 0x100000, 0x100000);
             assert(!fdt_setprop_u64(dt, reserve("other@20000000", 0x20000000, 0x100000, true, NULL),
                                     "reg", 0x20000000)));
-    /* An unaligned sep-firmware with no DCP OS log inside it: nothing to split, and the
-     * handoff goes on. */
+    /* A DCP OS log whose reg cannot be read, on a shared range: it may lie inside, so refused. */
+    REFUSED(tree("/arm-io/sep");
+            assert(!fdt_setprop_u64(dt, reserve("dcp-oslog@10100000", SEP_BASE + 0x100000,
+                                                0x100000, true, NULL), "reg", SEP_BASE));
+            assert(!fdt_setprop_empty(dt, reserved("dcp-oslog@10100000"), "apple,dcp-os-log")));
+    /* An unaligned sep-firmware with nothing inside it: nothing to split, and the handoff goes
+     * on. */
     KEPT(tree_at("/arm-io/sep", SEP_BASE + 0x1000, SEP_SIZE));
-    /* The same reservation with no DCP OS log inside the range: nothing to split, and the
+    /* An unreadable reg where the ADT does not show the range shared: nothing to split, and the
      * handoff goes on. */
     KEPT(tree("/arm-io/sep");
          assert(!fdt_setprop_u64(dt, reserve("other@20000000", 0x20000000, 0x100000, true, NULL),
-                                 "reg", 0x20000000)));
+                                 "reg", 0x20000000));
+         adt_buddy_len = 0);
 
     /* No SEP reservation at all. */
     dt = blob;
