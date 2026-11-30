@@ -252,7 +252,8 @@ DCP_OBJECTS := $(patsubst %,dcp/%, \
 	dptx_phy.o \
 	dptx_port_ep.o \
 	parser.o \
-	system_ep.o)
+	system_ep.o \
+	t6050_dptx.o)
 
 HV_OBJECTS := $(patsubst %,hv/%, \
 	hv.o \
