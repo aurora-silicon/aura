@@ -132,11 +132,13 @@ int main(void)
 
     dt = blob;
     assert(fdt_create_empty_tree(dt, sizeof(blob)) == 0);
-    /* Every router described: dt_set_acio_tunables() skips a port without its alias. */
+    /* Every port's router and NHI described: dt_set_acio_tunables() skips a node without an alias. */
     assert(fdt_add_subnode(dt, 0, "aliases") >= 0);
     for (int r = 0; r < MAX_CIO_DEVS; r++) {
         char alias[16];
         snprintf(alias, sizeof(alias), "usb4-%d-acio", r);
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), alias, "/soc/x"));
+        snprintf(alias, sizeof(alias), "usb4-%d-nhi", r);
         assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), alias, "/soc/x"));
     }
 
