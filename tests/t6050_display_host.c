@@ -95,35 +95,6 @@ int adt_getprop_copy(const void *tree, int node, const char *name, void *out, si
     return len;
 }
 
-/* This fixture does not model ADT child traversal for Type-C routes. */
-int adt_get_child_count(const void *tree, int offset)
-{
-    UNUSED(tree);
-    UNUSED(offset);
-    abort();
-}
-
-int adt_first_child_offset(const void *tree, int offset)
-{
-    UNUSED(tree);
-    UNUSED(offset);
-    abort();
-}
-
-int adt_next_sibling_offset(const void *tree, int offset)
-{
-    UNUSED(tree);
-    UNUSED(offset);
-    abort();
-}
-
-const char *adt_get_name(const void *tree, int nodeoffset)
-{
-    UNUSED(tree);
-    UNUSED(nodeoffset);
-    abort();
-}
-
 int pmgr_adt_is_powered(const char *path)
 {
     return adt_path_offset(adt, path) < 0 ? -1 : 1;
