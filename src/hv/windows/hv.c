@@ -270,26 +270,33 @@ static const struct hv_ctxr_desc hv_ctxr_all[] = {
     {CTXR_RANGE_D, "CTXR_D"}, {CTRR_RANGE_C, "CTRR_C"}, {CTRR_RANGE_D, "CTRR_D"},
 };
 
-/*
- * Verify EL2 code confinement under a kcbz=0 Mach-O Stage 1 before bringing up
- * secondary CPUs. When CTXR_D is armed, secondary cores can fetch EL2
- * instructions only inside CTXR_D.
- */
-static bool hv_windows_check_el2_ctxr(void)
-{
-    bool ctxr_d_armed = false;
-    u64 ctxr_d_lo = 0, ctxr_d_hi = 0;
+static bool hv_ctxr_d_enforced;
 
+/* Runs on a secondary CPU (MMU off) to read its actual CTXR_D_CTL_EL1 state:
+ * iBoot leaves the boot CPU's CTXR_D_CTL_EL1 zero even when secondaries are
+ * confined, and leaves non-zero CTXR_D_LWR/UPR bounds in RAW mode even when
+ * secondary enforcement is off. */
+static u64 hv_secondary_read_ctxr_d_ctl(void)
+{
+    u64 ctl = 0;
+    int before = exc_count;
+    enum exc_guard_t saved = exc_guard;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    ctl = mrs(SYS_IMP_APL_CTXR_D_CTL_EL1);
+    exc_guard = saved;
+    if (exc_count != before)
+        return 0;
+    return ctl;
+}
+
+static void hv_windows_log_boot_ctxr(void)
+{
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
         u64 lo = 0, hi = 0;
         if (!ctxr_range(hv_ctxr_all[i].kind, &lo, &hi))
             continue;
-        printf("HV: %s armed [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
-        if (hv_ctxr_all[i].kind == CTXR_RANGE_D) {
-            ctxr_d_armed = true;
-            ctxr_d_lo = lo;
-            ctxr_d_hi = hi;
-        }
+        printf("HV: %s bounds [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
     }
 
     if (chip_id == T8142) {
@@ -308,15 +315,53 @@ static bool hv_windows_check_el2_ctxr(void)
             printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=<locked>\n",
                    actlr_el2, actlr_el12);
     }
+}
 
-    if (!hv_ctxr_el2_code_confined((u64)_base, (u64)_rodata_end, ctxr_d_armed, ctxr_d_lo,
+/*
+ * Check on a running secondary CPU whether CTXR_D enforcement is actually
+ * enabled (kcbz=0 Mach-O) vs disabled (RAW Stage 1). When enforced, verify
+ * all EL2 code lies inside CTXR_D.
+ */
+static bool hv_windows_check_el2_ctxr(void)
+{
+    u64 ctxr_d_lo = 0, ctxr_d_hi = 0;
+    bool has_ctxr_d = ctxr_range(CTXR_RANGE_D, &ctxr_d_lo, &ctxr_d_hi);
+    hv_ctxr_d_enforced = false;
+
+    if (!has_ctxr_d)
+        return true;
+
+    int probe_cpu = -1;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu != boot_cpu_idx && smp_is_alive(cpu)) {
+            probe_cpu = cpu;
+            break;
+        }
+    }
+    if (probe_cpu < 0)
+        return true;
+
+    u64 sec_ctl = 0;
+    int rc = smp_call4(probe_cpu, hv_secondary_read_ctxr_d_ctl, 0, 0, 0, 0);
+    if (!rc)
+        rc = smp_wait_timed(probe_cpu, &sec_ctl, 1000);
+    if (rc) {
+        printf("HV: secondary CPU %d CTXR_D_CTL_EL1 query failed (%d)\n", probe_cpu, rc);
+        return false;
+    }
+
+    hv_ctxr_d_enforced = sec_ctl != 0;
+    printf("HV: secondary CPU %d CTXR_D_CTL_EL1=0x%lx (%s)\n", probe_cpu, sec_ctl,
+           hv_ctxr_d_enforced ? "enforced" : "unconfined");
+
+    if (!hv_ctxr_el2_code_confined((u64)_base, (u64)_rodata_end, hv_ctxr_d_enforced, ctxr_d_lo,
                                    ctxr_d_hi)) {
-        printf("HV: EL2 code [0x%lx, 0x%lx) lies outside armed CTXR_D [0x%lx, 0x%lx); "
+        printf("HV: EL2 code [0x%lx, 0x%lx) lies outside enforced CTXR_D [0x%lx, 0x%lx); "
                "enroll a Stage 1 Mach-O with >=16 MiB __TEXT_EXEC\n",
                (u64)_base, (u64)_rodata_end, ctxr_d_lo, ctxr_d_hi);
         return false;
     }
-    if (ctxr_d_armed && (u64)_end > ctxr_d_hi)
+    if (hv_ctxr_d_enforced && (u64)_end > ctxr_d_hi)
         printf("HV: note: EL2 image data/bss end 0x%lx extends past CTXR_D 0x%lx (code fits)\n",
                (u64)_end, ctxr_d_hi);
     return true;
@@ -324,8 +369,8 @@ static bool hv_windows_check_el2_ctxr(void)
 
 /*
  * Verify the Windows EL1/EL0 guest RAM window stays strictly clear of armed
- * CTXR_A..D (where EL1/EL0 instruction fetches trap to EL2 with ESR 0x8200000c)
- * and armed CTRR_C..D (where secondary stores fault).
+ * CTRR_C..D (secondary read-only ranges) and, when CTXR_D is enforced, clear
+ * of CTXR_A..D (where EL1/EL0 instruction fetches trap with ESR 0x8200000c).
  */
 static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
 {
@@ -334,10 +379,14 @@ static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
         return false;
     }
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
+        bool is_ctrr =
+            hv_ctxr_all[i].kind == CTRR_RANGE_C || hv_ctxr_all[i].kind == CTRR_RANGE_D;
+        if (!is_ctrr && !hv_ctxr_d_enforced)
+            continue;
         u64 lo = 0, hi = 0;
         bool armed = ctxr_range(hv_ctxr_all[i].kind, &lo, &hi);
         if (!hv_ctxr_guest_ram_clear(gba->phys_base, gba->mem_size, armed, lo, hi)) {
-            printf("HV: guest RAM [0x%lx, 0x%lx) overlaps armed %s [0x%lx, 0x%lx); "
+            printf("HV: guest RAM [0x%lx, 0x%lx) overlaps %s [0x%lx, 0x%lx); "
                    "refusing guest entry\n",
                    gba->phys_base, gba->phys_base + gba->mem_size, hv_ctxr_all[i].name, lo, hi);
             return false;
@@ -382,12 +431,13 @@ int hv_init(void)
         display_shutdown(DCP_QUIESCED);
     // reenable hpm interrupts for the guest for unused iodevs
     usb_hpm_restore_irqs(0);
+    hv_windows_log_boot_ctxr();
+    if (smp_start_secondaries() < 0)
+        return -1;
     if (!hv_windows_check_el2_ctxr()) {
         hv_windows_quarantine();
         return -1;
     }
-    if (smp_start_secondaries() < 0)
-        return -1;
     smp_set_wfe_mode(true);
     hv_wdt_init();
 
