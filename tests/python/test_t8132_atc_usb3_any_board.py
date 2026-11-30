@@ -73,6 +73,7 @@ static const char *hide_name;
 static char adt_blob;
 static void *adt = &adt_blob;
 static u32 read32(u64 addr) { (void)addr; abort(); } /* T8132 PHYs take no fuses from here */
+static void write32(u64 addr, u32 val) { (void)addr; (void)val; abort(); } /* nor fuse writes */
 struct property { const char *name; const u8 *data; u32 len; };
 ''' + "\n".join(declarations) + "\n" + "\n".join(tables) + r'''
 static const struct { const struct property *props; size_t count; } phys[] = {
