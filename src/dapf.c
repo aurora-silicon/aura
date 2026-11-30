@@ -150,22 +150,33 @@ struct dapf_t8110b_config {
     u32 pad;
 } PACKED;
 
-static int dapf_init_t8110a(u64 base, u64 size, struct dapf_t8110_config *config, u32 length)
+/*
+ * Each T8110 entry consumes 0x40 bytes of register space. The ADT property's length and the
+ * register window are independent, and a mis-sized property walks straight off the end of the
+ * window into unmapped MMIO: an external abort, reported as an asynchronous SError at whatever PC
+ * the CPU is at by then. Returns how many of @count entries the window holds, or -1 when it holds
+ * none (a zero or sub-entry span): nothing is programmed then.
+ */
+static int dapf_t8110_fit(u64 base, u64 size, int count)
 {
-    int count = length / sizeof(*config);
-
-    /*
-     * Each entry consumes 0x40 bytes of register space. The ADT property's length and the
-     * register window are independent, and a mis-sized property walks straight off the end of the
-     * window into unmapped MMIO: an external abort, reported as an asynchronous SError at
-     * whatever PC the CPU is at by then.
-     */
-    if (size && (u64)count * 0x40 > size) {
+    if (size < 0x40) {
+        printf("dapf: refusing %d entries: window 0x%lx at 0x%lx holds none\n", count, size, base);
+        return -1;
+    }
+    if ((u64)count * 0x40 > size) {
         printf("dapf: clamping %d entries to %ld (window 0x%lx at 0x%lx)\n", count, size / 0x40,
                size, base);
         count = size / 0x40;
     }
+    return count;
+}
 
+static int dapf_init_t8110a(u64 base, u64 size, struct dapf_t8110_config *config, u32 length)
+{
+    int count = dapf_t8110_fit(base, size, length / sizeof(*config));
+
+    if (count < 0)
+        return -1;
     for (int i = 0; i < count; i++) {
         write32(base + 0x04, config[i].r4);
         write64(base + 0x08, config[i].start);
@@ -179,20 +190,10 @@ static int dapf_init_t8110a(u64 base, u64 size, struct dapf_t8110_config *config
 
 static int dapf_init_t8110b(u64 base, u64 size, struct dapf_t8110b_config *config, u32 length)
 {
-    int count = length / sizeof(*config);
+    int count = dapf_t8110_fit(base, size, length / sizeof(*config));
 
-    /*
-     * Each entry consumes 0x40 bytes of register space. The ADT property's length and the
-     * register window are independent, and a mis-sized property walks straight off the end of the
-     * window into unmapped MMIO: an external abort, reported as an asynchronous SError at
-     * whatever PC the CPU is at by then.
-     */
-    if (size && (u64)count * 0x40 > size) {
-        printf("dapf: clamping %d entries to %ld (window 0x%lx at 0x%lx)\n", count, size / 0x40,
-               size, base);
-        count = size / 0x40;
-    }
-
+    if (count < 0)
+        return -1;
     for (int i = 0; i < count; i++) {
         write32(base + 0x04, config[i].r4);
         write64(base + 0x08, config[i].start);
