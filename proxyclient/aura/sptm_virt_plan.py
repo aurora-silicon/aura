@@ -411,7 +411,8 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
               placement_shift=None, blob_base=None, hide_nodes=(), xnu_serial=None,
               drop_props=(), cl4_regions=None, cl4_entry=0, cl4_virt=0,
               exclave_integrity=b"", exclave_trustcache=b"", iboot_copies=(),
-              diag_record=False, os_long_version=None, video=None, chosen_props=None):
+              diag_record=False, os_long_version=None, video=None, chosen_props=None,
+              ramdisk=b""):
     """Compute the whole iBoot->SPTM handoff.
 
     sptm/txm/xnu are the raw Mach-O files, ``adt`` the live device tree,
@@ -662,7 +663,16 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
         diag_pa = head[0]
         head[0] += round_page(BOOT_ARGS_DIAG_SIZE)
         end_entry("SPTMDebug")
+    # RAMDisk: a root ramdisk (recoveryOS's arm64eBaseSystem.dmg) is loaded into the window and
+    # published as /chosen/memory-map/RAMDisk, exactly as iBoot does; XNU's md driver roots from
+    # it with boot-arg rd=md0. ``ramdisk`` (bytes) sets the region's contents and size; the older
+    # ``ramdisk_size`` keyword still reserves an empty region when no bytes are given.
+    if ramdisk:
+        ramdisk_size = len(ramdisk)
     rd_pa = head[0]
+    if ramdisk:
+        loads.append(Load("RAMDisk", rd_pa, "bytes", total=round_page(ramdisk_size),
+                          payload=ramdisk))
     head[0] += round_page(ramdisk_size)
     end_entry("RAMDisk")
 

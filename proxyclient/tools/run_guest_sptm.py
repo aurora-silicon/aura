@@ -524,6 +524,49 @@ def env_int(name, default=0):
     return int(value, 0) if value else default
 
 
+def _tc_modules(blob):
+    """The individual trust caches in one trust-cache file: the modules of a
+    {num_caches, offsets[num]} container, or the whole file as a single cache."""
+    if len(blob) >= 8:
+        num = struct.unpack_from("<I", blob, 0)[0]
+        if 1 <= num <= 15 and len(blob) >= 4 + 4 * num:
+            offs = [struct.unpack_from("<I", blob, 4 + 4 * i)[0] for i in range(num)]
+            if offs[0] == 4 + 4 * num and offs == sorted(offs) and offs[-1] <= len(blob):
+                bounds = offs + [len(blob)]
+                return [blob[bounds[i]:bounds[i + 1]] for i in range(num)]
+    return [blob]
+
+
+def merge_trustcaches(paths):
+    """Merge one or more trust-cache files into a single iBoot-style container
+    ({num_caches:u32, offsets[num]:u32} + caches). A single file is returned verbatim so the
+    existing one-cache path is unchanged; several (recoveryOS: StaticTrustCache plus
+    BaseSystemTrustCache, which covers the ramdisk's binaries) become one multi-module container."""
+    if not paths:
+        return b""
+    if len(paths) == 1:
+        return paths[0].read_bytes()
+    caches = [m for p in paths for m in _tc_modules(p.read_bytes())]
+    header_len = 4 + 4 * len(caches)
+    offs, off = [], header_len
+    for c in caches:
+        offs.append(off)
+        off += len(c)
+    header = struct.pack("<I", len(caches)) + b"".join(struct.pack("<I", o) for o in offs)
+    return header + b"".join(caches)
+
+
+def ramdisk_bootargs(bootargs):
+    """Boot-args for a root ramdisk: XNU's md driver roots from /chosen/memory-map/RAMDisk when
+    rd=md0 is set, and -nobsdmgroot (which tells XNU *not* to root from a media-graph/disk image)
+    must be dropped. The caller may still add -rootdmg-ramdisk / root-dmg via --bootargs for a
+    UDIF image."""
+    tokens = [t for t in bootargs.split() if t != "-nobsdmgroot"]
+    if not any(t == "rd=md0" or t.startswith("rd=") for t in tokens):
+        tokens.append("rd=md0")
+    return " ".join(tokens)
+
+
 def aura_heap_size(adt):
     override = os.environ.get("AURA_AURA_HEAP_MIB")
     if override is not None:
@@ -551,8 +594,14 @@ def parse_args():
     ap.add_argument("--os-long-version", default=os.environ.get("AURA_OS_LONG_VERSION"),
                     help="the guest's Ap,OSLongVersion from its BuildIdentity, for TXM's cryptex "
                          "check when the live tree has none (AURA_OS_LONG_VERSION)")
-    ap.add_argument("--trustcache", type=pathlib.Path, default=None,
-                    help="iBoot's trust cache container, or one raw trust cache (default: empty)")
+    ap.add_argument("--trustcache", type=pathlib.Path, action="append", default=None,
+                    help="iBoot's trust cache container, or one raw trust cache (default: empty); "
+                         "repeat to load several (recoveryOS: StaticTrustCache + "
+                         "BaseSystemTrustCache), merged into one container")
+    ap.add_argument("--ramdisk", type=pathlib.Path, default=None,
+                    help="a root ramdisk image (recoveryOS's arm64eBaseSystem.dmg): loaded into "
+                         "the guest window and published as /chosen/memory-map/RAMDisk, the way "
+                         "iBoot does; adds rd=md0 to boot-args and drops -nobsdmgroot")
     ap.add_argument("--bootargs", default=os.environ.get("XNU_BOOTARGS", DEFAULT_BOOTARGS),
                     help="XNU's command line (env XNU_BOOTARGS)")
     ap.add_argument("--elf", type=pathlib.Path, default=pathlib.Path("build/aura-raw.elf"),
@@ -1249,11 +1298,17 @@ def main():
         ctl_cookie = secrets.randbits(64) or 1
         args.bootargs = f"{args.bootargs} aura-actl-ck={ctl_cookie:016x}"
 
+    # A root ramdisk (recoveryOS): load the image into the window, publish RAMDisk, root from md0.
+    ramdisk = args.ramdisk.read_bytes() if args.ramdisk else b""
+    if ramdisk:
+        args.bootargs = ramdisk_bootargs(args.bootargs)
+        print(f"ramdisk: {args.ramdisk} ({len(ramdisk)} bytes) -> RAMDisk, rd=md0")
+
     plan = plan_mod.plan_boot(
         images["sptm"], images["txm"], images["xnu"], live_adt,
         dram_base=dram_base, phys_base=phys_base, mem_size=managed_end - phys_base,
         mem_size_actual=ba.mem_size_actual, cmdline=args.bootargs, blob_base=phys_base,
-        trustcache=args.trustcache.read_bytes() if args.trustcache else b"",
+        trustcache=merge_trustcaches(args.trustcache), ramdisk=ramdisk,
         iboot_copies=copies, hide_nodes=hide, diag_record=env_on("AURA_SPTM_DIAG"),
         drop_props=(() if keep_exclaves else ROUTES_PROPS) + ans_drop_props() +
         (ANS_QUIESCED if ans_cold != "off" else ()),

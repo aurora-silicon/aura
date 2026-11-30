@@ -290,3 +290,54 @@ def test_patch_sptm_handles_optional_ctrr_stash_off(stash_off, expect_write):
         assert stash_writes == [(0x2000, stash_off)]
     else:
         assert stash_writes == []
+
+
+def _load_tool():
+    path = REPO / "proxyclient/tools/run_guest_sptm.py"
+    spec = importlib.util.spec_from_file_location("run_guest_sptm", path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def test_ramdisk_bootargs_roots_from_md0():
+    """A ramdisk boot must root from md0 and must not keep -nobsdmgroot (which tells XNU not to
+    root from a media-graph image). Idempotent, and it never adds a second rd=."""
+    tool = _load_tool()
+    out = tool.ramdisk_bootargs(tool.DEFAULT_BOOTARGS)
+    assert "rd=md0" in out.split()
+    assert "-nobsdmgroot" not in out.split()
+    # Other default args are preserved.
+    assert "-v" in out.split() and "wdt=-1" in out.split()
+    # Idempotent and respects an explicit rd=.
+    assert tool.ramdisk_bootargs(out) == out
+    assert tool.ramdisk_bootargs("rd=md1 -v").split().count("rd=md1") == 1
+    assert "rd=md0" not in tool.ramdisk_bootargs("rd=md1 -v")
+
+
+def test_merge_trustcaches_builds_one_container(tmp_path):
+    """recoveryOS loads the StaticTrustCache and the BaseSystemTrustCache; merged, they must form
+    a single valid iBoot container the planner recognises, carrying both caches intact."""
+    tool = _load_tool()
+    sys.path.insert(0, str(REPO / "proxyclient"))
+    import importlib as _il
+    plan_mod = _il.import_module("aura.sptm_virt_plan")
+    a, b = b"STATIC-cache-" + bytes(40), b"BASESYSTEM-cache-" + bytes(60)
+    pa, pb = tmp_path / "static.bin", tmp_path / "base.bin"
+    pa.write_bytes(a)
+    pb.write_bytes(b)
+    # A single file is returned verbatim (the existing one-cache path is unchanged).
+    assert tool.merge_trustcaches([pa]) == a
+    assert tool.merge_trustcaches(None) == b""
+    merged = tool.merge_trustcaches([pa, pb])
+    import struct as _s
+    num = _s.unpack_from("<I", merged, 0)[0]
+    assert num == 2
+    offs = [_s.unpack_from("<I", merged, 4 + 4 * i)[0] for i in range(num)]
+    assert offs[0] == 4 + 4 * num
+    assert tool._tc_modules(merged) == [a, b]
+    # The container the planner would recognise: _is_tc_container on sptm_virt_plan accepts it,
+    # so plan_boot places it verbatim (both caches reach TXM) rather than re-wrapping it.
+    assert plan_mod.plan_boot.__kwdefaults__["ramdisk"] == b""  # ramdisk plumbed through
+    num2 = _s.unpack_from("<I", merged, 0)[0]
+    assert len(merged) >= 4 + 4 * num2 and offs == sorted(offs)

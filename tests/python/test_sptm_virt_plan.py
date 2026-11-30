@@ -249,3 +249,52 @@ def test_exclave_layout():
     assert any(ld.what == "CL4-ro (data-window copy)" and ld.pa == le[0] + 0x4000
                for ld in plan.loads)
     assert "ExclaveOSIntegrityCatalog" in r and "ExclaveOSTrustCache" in r
+
+
+def test_ramdisk_loaded_published_and_rooted():
+    """A recoveryOS root ramdisk is written into the window and published as the RAMDisk
+    region, so XNU's md driver (rd=md0) finds it. Failure modes covered: the region reserved
+    but left empty, a zero-size/misplaced RAMDisk memory-map entry, and overlap with the blob."""
+    sptm, txm, xnu = images()
+    rd = (b"RDSK" + bytes(range(256))) * 1000  # ~0x3fa74 bytes, crosses a page boundary
+    plan = plan_mod.plan_boot(sptm, txm, xnu, adt_blob(), dram_base=DRAM, phys_base=PHYS,
+                              mem_size=END - PHYS, mem_size_actual=0x200000000, ramdisk=rd)
+    check(plan, sptm, adt_blob())  # page aligned, inside the window, no overlap, top covers it
+    # The bytes are actually written at the RAMDisk region's base, zero-filled to a page.
+    rd_loads = [ld for ld in plan.loads if ld.what == "RAMDisk"]
+    assert len(rd_loads) == 1
+    ld = rd_loads[0]
+    assert ld.image == "bytes" and ld.payload == rd
+    assert ld.total == PAGE * ((len(rd) + PAGE - 1) // PAGE)
+    assert plan.regions["RAMDisk"] == (ld.pa, ld.total)
+    assert ld.total >= len(rd) > 0
+    # top_of_kernel_data (what XNU keeps) covers the ramdisk's end.
+    assert plan.top_of_kernel_data >= ld.pa + ld.total
+    # Published in the guest's /chosen/memory-map for the md driver.
+    root, _ = plan_mod.adt_parse(plan.adt)
+    mm = plan_mod.adt_find(root, "chosen/memory-map")
+    got = {n: struct.unpack("<QQ", v) for n, v, _f in mm.props if len(v) == 16}
+    assert got["RAMDisk"] == (ld.pa, ld.total)
+
+
+def test_no_ramdisk_keeps_region_empty():
+    """Backward compatibility: without a ramdisk no RAMDisk load is emitted and the published
+    region stays zero-sized, exactly as before the feature."""
+    sptm, txm, xnu = images()
+    plan = run(sptm, txm, xnu, adt_blob())
+    assert not any(ld.what == "RAMDisk" for ld in plan.loads)
+    assert plan.regions["RAMDisk"][1] == 0
+
+
+def test_multimodule_trustcache_placed_verbatim():
+    """A merged StaticTrustCache+BaseSystemTrustCache container (recoveryOS) is a valid iBoot
+    container, so the planner places it unchanged instead of wrapping it as a single raw cache."""
+    sptm, txm, xnu = images()
+    a, b = b"AAAA" + bytes(40), b"BBBB" + bytes(60)
+    offs = [12, 12 + len(a)]
+    container = struct.pack("<I", 2) + struct.pack("<II", *offs) + a + b
+    plan = plan_mod.plan_boot(sptm, txm, xnu, adt_blob(), dram_base=DRAM, phys_base=PHYS,
+                              mem_size=END - PHYS, mem_size_actual=0x200000000,
+                              trustcache=container)
+    tc = [ld for ld in plan.loads if ld.what == "TrustCache"]
+    assert len(tc) == 1 and tc[0].payload.startswith(container)
