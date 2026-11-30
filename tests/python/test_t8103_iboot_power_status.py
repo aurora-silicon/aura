@@ -161,8 +161,8 @@ HOST_LEAVES = r'''
 static dcp_dev_t dcp_storage, *dcp = &dcp_storage;
 static struct dcp_iboot_if iboot_storage, *iboot = &iboot_storage;
 static u64 fb_dva, fb_size;
-static bool display_is_external, display_is_dptx, display_needs_power_cycle;
-static bool display_mode_max, fb_dva_allocated;
+static bool display_is_external, display_is_dptx, display_needs_power_cycle, display_external_lit;
+static bool display_mode_max, fb_dva_allocated, display_mirroring_vram;
 static struct { struct { u64 base, stride, width, height, depth; } video; } cur_boot_args;
 static u64 boot_args_addr;
 static void *adt;

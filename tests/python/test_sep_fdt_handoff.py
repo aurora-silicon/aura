@@ -13,6 +13,7 @@ def test_sep_fdt_handoff(tmp_path):
     helper = source[start:end]
     harness = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -129,6 +130,13 @@ static void expect_region(void)
 
 int main(void)
 {
+    /* A tree without a sep alias (J873g's): dt_set_sep() returns 0 and leaves it untouched. */
+    setup();
+    assert(fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "sep") == 0);
+    memcpy(new_blob, old_blob, sizeof(old_blob));
+    assert(dt_set_sep() == 0 && reservations == 0);
+    assert(!memcmp(new_blob, old_blob, sizeof(old_blob)));
+
     setup();
     manifest_present = 1;
     assert(dt_set_sep() == 0);
