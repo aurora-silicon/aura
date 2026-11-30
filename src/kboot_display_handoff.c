@@ -5159,7 +5159,7 @@ static struct {
     u32 ext_aura;     /* external engines Aura enabled itself (bit n for dcpextN) */
     bool ext;
     const struct fw_version_info *dcp_fw; /* the version the DCP nodes get */
-    bool headless; /* no panel: t6050_headless_handoff() */
+    bool headless;                        /* no panel: t6050_headless_handoff() */
     bool prewired; /* clocks and bandwidth scratch prewired: t6050_prewired() */
 } t6050;
 
@@ -6187,21 +6187,17 @@ static T6050_TEXT void t6050_ext_handoff(void *dt, int engines, int skip)
     }
 }
 
-/* A status that is not "disabled": absent or "okay" */
-static T6050_TEXT bool t6050_enabled(void *dt, int node)
-{
-    const char *status = fdt_getprop(dt, node, "status", NULL);
-    return !status || !strcmp(status, "okay");
-}
-
-/* Node `n` is the PMC metadata: reg <pmc size> on an identity-mapped 2/2-cell bus, 3 cells */
+/*
+ * Node `n` is the PMC metadata: reg <pmc size>, 3 cells, and that window reaching the CPU at the
+ * ADT's address through every bus above it (t6050_identity_reg()), as the OS resolves
+ * apple,bw-scratch: an identity bus below a translating one does not match.
+ */
 static T6050_TEXT bool t6050_pmc_matches(void *dt, int n)
 {
-    int len, bus = fdt_parent_offset(dt, n);
+    int len;
     const fdt64_t *reg = fdt_getprop(dt, n, "reg", &len);
-    if (bus < 0 || fdt_address_cells(dt, bus) != 2 || fdt_size_cells(dt, bus) != 2 || !reg ||
-        len != 16 || fdt64_ld(&reg[0]) != t6050.pmc || fdt64_ld(&reg[1]) != t6050.pmc_size ||
-        !fdt_getprop(dt, bus, "ranges", &len) || len)
+    if (!reg || len != 16 || fdt64_ld(&reg[0]) != t6050.pmc ||
+        fdt64_ld(&reg[1]) != t6050.pmc_size || !t6050_identity_reg(dt, n))
         return false;
     const fdt32_t *cells = fdt_getprop(dt, n, "#apple,bw-scratch-cells", &len);
     return cells && len == 4 && fdt32_ld(cells) == 3;
@@ -6219,18 +6215,16 @@ static T6050_TEXT int t6050_adopted(void *dt)
     char name[40], parent[T6050_PATH], node[T6050_PATH + 40];
     int dcp = kboot_fdt_path_exact(dt, "dcp");
     int disp = kboot_fdt_path_exact(dt, "disp0");
-    int len;
     u32 ph = 0;
 
     if (dcp < 0 || disp < 0 || fdt_node_check_compatible(dt, dcp, dcp6.soc->dcp_compat) ||
-        fdt_node_check_compatible(dt, disp, dcp6.soc->disp_compat) || !t6050_enabled(dt, dcp) ||
-        !t6050_enabled(dt, disp) || !t6050.pmc || !t6050.pmc_size ||
+        fdt_node_check_compatible(dt, disp, dcp6.soc->disp_compat) || !t6050_available(dt, dcp) ||
+        !t6050_available(dt, disp) || !t6050.pmc || !t6050.pmc_size ||
         fdt_get_path(dt, dcp, t6050.path[T6050_DCP], T6050_PATH) ||
         fdt_get_path(dt, disp, t6050.path[T6050_DISP], T6050_PATH))
         return -1;
-    /* As t6050_check_dt(): the metadata's reg is a physical address on the dcp's bus */
-    int bus = fdt_parent_offset(dt, dcp);
-    if (bus < 0 || dcp6_cells_2_2(dt, dcp, "dcp") || !fdt_getprop(dt, bus, "ranges", &len) || len)
+    /* As t6050_check_dt(): the dcp's windows reach the CPU at their own addresses */
+    if (dcp6_cells_2_2(dt, dcp, "dcp") || !t6050_identity_reg(dt, dcp))
         bail("dcp is not on an identity-mapped bus: external engines not handed off\n");
 
     strcpy(parent, t6050.path[T6050_DCP]);
@@ -6241,7 +6235,10 @@ static T6050_TEXT int t6050_adopted(void *dt)
     void *scratch = dcp6_scratch(dt);
     if (!scratch)
         return -1;
-    /* One beside the dcp decides; otherwise a matching one on another identity-mapped bus */
+    /*
+     * One beside the dcp decides; otherwise a matching one elsewhere. Either, and a new one, must
+     * reach the CPU at the ADT's address through every bus above it (t6050_pmc_matches()).
+     */
     int n = kboot_fdt_path_exact(scratch, node);
     for (int o = 0; n < 0 && (o = fdt_next_node(scratch, o, NULL)) >= 0;)
         if (!strcmp(fdt_get_name(scratch, o, NULL), name) && t6050_pmc_matches(scratch, o))
@@ -6258,7 +6255,8 @@ static T6050_TEXT int t6050_adopted(void *dt)
         ph = t6050_add_node(scratch, parent[0] ? parent : "/", name);
         n = kboot_fdt_path_exact(scratch, node);
         if (!ph || fdt_setprop(scratch, n, "reg", reg, sizeof(reg)) ||
-            fdt_setprop_u32(scratch, n, "#apple,bw-scratch-cells", 3))
+            fdt_setprop_u32(scratch, n, "#apple,bw-scratch-cells", 3) ||
+            !t6050_pmc_matches(scratch, kboot_fdt_path_exact(scratch, node)))
             ph = 0;
     }
     if (!ph) {

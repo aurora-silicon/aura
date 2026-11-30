@@ -236,6 +236,7 @@ T6050_REASONS = {
     "t6050-adopted": T6050_ADOPTED,
     "t6050-adopted-existing-pmc": T6050_ADOPTED,
     "t6050-adopted-pmc-other-bus": T6050_ADOPTED,
+    "t6050-adopted-pmc-nested-bus": T6050_ADOPTED,
     "t6050-adopted-pmc-mismatch": "could not publish the PMC metadata for the external engines",
     "t6050-adopted-no-status": T6050_ADOPTED,
     "t6050-adopted-dcp-only": T6050_REFUSED,
@@ -259,7 +260,8 @@ def test_t6050_scenario(t6050_host, scenario):
     if T6050_REASONS[scenario] != T6050_ADOPTED:
         assert T6050_ADOPTED not in result.stdout, result.stdout
     handed_off = scenario in ("t6050-27.3", "t6050-adopted", "t6050-adopted-existing-pmc",
-                              "t6050-adopted-pmc-other-bus", "t6050-adopted-no-status")
+                              "t6050-adopted-pmc-other-bus", "t6050-adopted-pmc-nested-bus",
+                              "t6050-adopted-no-status")
     assert ("dcpext0 handed off: bw-scratch" in result.stdout) == handed_off, result.stdout
     assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
     assert "FAIL" not in result.stdout, result.stdout

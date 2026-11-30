@@ -305,14 +305,15 @@ static int t50_pmc_count(const void *dt)
     return count;
 }
 
-/* The one PMC metadata node, at `path`: reg, cells and a phandle. Returns the phandle */
-static u32 t50_pmc_check(const void *dt, const char *path)
+/* The PMC metadata node at `path`, one of `count`: reg, cells and a phandle. Returns the phandle */
+static u32 t50_pmc_check(const void *dt, const char *path, int count)
 {
     int node = fdt_path_offset(dt, path);
     u64 base = 0, size = 0;
     const u32 three = 3;
     u32 ph = node < 0 ? 0 : fdt_get_phandle(dt, node);
-    check(node >= 0 && t50_pmc_count(dt) == 1, "one PMC metadata node, at %s", path);
+    check(node >= 0 && t50_pmc_count(dt) == count, "%d PMC metadata node(s), one at %s", count,
+          path);
     check(node >= 0 && reg_of(dt, node, &base, &size) && base == T50_PMC && size == T50_PMC_SIZE &&
               u32s_are(dt, node, "#apple,bw-scratch-cells", &three, 1) && ph,
           "it has reg <pmc size>, #apple,bw-scratch-cells = <3> and a phandle");
@@ -371,6 +372,8 @@ static const struct {
     {"t6050-adopted", "dcp and disp0 enabled already: PMC metadata published, dcpext0 handed off"},
     {"t6050-adopted-existing-pmc", "a matching PMC metadata node is reused and gets a phandle"},
     {"t6050-adopted-pmc-other-bus", "a matching PMC metadata node on another bus is reused"},
+    {"t6050-adopted-pmc-nested-bus",
+     "a PMC metadata node on an identity bus below a translating one is not reused"},
     {"t6050-adopted-pmc-mismatch", "a PMC metadata node of another size: nothing handed off"},
     {"t6050-adopted-no-status",
      "dcp and disp0 without a status are enabled: handed off as adopted"},
@@ -412,6 +415,17 @@ int main(int argc, char **argv)
         OK(fdt_setprop_empty(dt, bus, "ranges"));
         t50_pmc(dt, "/bus@200000000", T50_PMC_SIZE);
     }
+    if (is(s, "t6050-adopted-pmc-nested-bus")) {
+        /* bus@300000000 moves 0x5_0000_0000.. to 0x6_0000_0000..; bus@0 below it is identity */
+        const fdt32_t ranges[6] = {cpu_to_fdt32(5), 0, cpu_to_fdt32(6), 0, cpu_to_fdt32(1), 0};
+        int bus = OK(fdt_add_subnode(dt, 0, "bus@300000000"));
+        cells(dt, bus);
+        OK(fdt_setprop(dt, bus, "ranges", ranges, sizeof(ranges)));
+        bus = OK(fdt_add_subnode(dt, bus, "bus@0"));
+        cells(dt, bus);
+        OK(fdt_setprop_empty(dt, bus, "ranges"));
+        t50_pmc(dt, "/bus@300000000/bus@0", T50_PMC_SIZE);
+    }
     if (is(s, "t6050-adopted-no-status")) {
         OK(fdt_delprop(dt, fdt_path_offset(dt, T50_DCP_PATH), "status"));
         OK(fdt_delprop(dt, fdt_path_offset(dt, "/display-subsystem"), "status"));
@@ -444,21 +458,30 @@ int main(int argc, char **argv)
         check(u32s_are(dt, dcp, "apple,firmware-version", t50_ver, 3) &&
                   u32s_are(dt, dcp, "apple,firmware-compat", t50_ver, 3),
               "dcp apple,firmware-version and -compat are exactly <27 3 0>");
-        const u32 scratch[4] = {t50_pmc_check(dt, T50_PMC_PATH), 0, 5, T50_BW};
+        const u32 scratch[4] = {t50_pmc_check(dt, T50_PMC_PATH, 1), 0, 5, T50_BW};
         check(u32s_are(dt, dcp, "apple,bw-scratch", scratch, 4),
               "dcp apple,bw-scratch points at the PMC metadata node, agent 2");
         t50_ext_check(dt, true, scratch[0]);
     } else if (is(s, "t6050-adopted") || is(s, "t6050-adopted-existing-pmc") ||
-               is(s, "t6050-adopted-pmc-other-bus") || is(s, "t6050-adopted-no-status")) {
+               is(s, "t6050-adopted-pmc-other-bus") || is(s, "t6050-adopted-pmc-nested-bus") ||
+               is(s, "t6050-adopted-no-status")) {
+        bool nested = is(s, "t6050-adopted-pmc-nested-bus");
         check(status && !strcmp(status, "refused"), "/chosen/" T50_STATUS " = \"refused\"");
         check(!fdt_getprop(dt, dcp, "apple,firmware-version", NULL) &&
                   !fdt_getprop(dt, dcp, "apple,bw-scratch", NULL) &&
                   !fdt_getprop(dt, dcp, "memory-region", NULL),
               "the internal dcp gets nothing: the kernel adopts it");
         t50_ext_check(dt, true,
-                      t50_pmc_check(dt, is(s, "t6050-adopted-pmc-other-bus")
-                                            ? "/bus@200000000/" T50_PMC_NAME
-                                            : T50_PMC_PATH));
+                      t50_pmc_check(dt,
+                                    is(s, "t6050-adopted-pmc-other-bus")
+                                        ? "/bus@200000000/" T50_PMC_NAME
+                                        : T50_PMC_PATH,
+                                    nested ? 2 : 1));
+        if (nested) {
+            int stale = fdt_path_offset(dt, "/bus@300000000/bus@0/" T50_PMC_NAME);
+            check(stale >= 0 && !fdt_get_phandle(dt, stale),
+                  "the translated PMC metadata node is left as it was, without a phandle");
+        }
     } else {
         check(status && !strcmp(status, "refused"), "/chosen/" T50_STATUS " = \"refused\"");
         t50_unchanged_check(in, dt);
