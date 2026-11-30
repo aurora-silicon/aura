@@ -71,6 +71,8 @@ u32 sptm_virt_s2r_dcp_pkt_max = S2R_PKT_MAX;
 u32 sptm_virt_s2r_dcp_pkt_full[S2R_PKT_NFULL];
 u32 sptm_virt_s2r_dcp_pkt_fullmax = 0x1000;
 u32 sptm_virt_s2r_dcp_pkt_every = 1;
+/* lab: nonzero = whole copies only on these DCPs (bit n = the n-th DCP added); 0 = every DCP */
+u32 sptm_virt_s2r_dcp_pkt_fulldcp;
 static u32 s2r_pkt_seen[S2R_PKT_NFULL];
 
 struct s2r_dcp_walk {
@@ -256,8 +258,9 @@ AURA_XTEXT static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kin
     u64 h0, h1, pa0 = s2r_dcp_pa(d, off), pa1 = s2r_dcp_pa(d, off + 8);
     if (!pa0 || !pa1 || !sptm_virt_peek64(pa0, &h0) || !sptm_virt_peek64(pa1, &h1))
         return false;
-    if (kind < 2)
-        full = s2r_dcp_full(h0);
+    if (kind < 2) /* the DCP mask first, so other DCPs never use up a tag's one-in-N turns */
+        full = (!sptm_virt_s2r_dcp_pkt_fulldcp || (sptm_virt_s2r_dcp_pkt_fulldcp & BIT(idx))) &&
+               s2r_dcp_full(h0);
     s2r_pkt_rec(idx, kind, 0, pa0, h0, a2i);
     s2r_pkt_rec(idx, kind, 1, pa1, h1, a2i);
     u64 in = h0 >> 32, out = h1 & 0xffffffff;
