@@ -5929,6 +5929,7 @@ static int dt_display_transaction(int (*apply)(unsigned int), unsigned int index
 
 #define T8122_DCPEXT_READY "apple,t8122-dcpext-firmware-ready"
 #define T8132_DCPEXT_READY "apple,t8132-dcpext-firmware-ready"
+#define T8132_DCP_READY    "apple,t8132-dcp-firmware-ready"
 
 /* Native26 validates the inherited stream using the public locked-DART walker. */
 static const char *ext26_step = "not-started";
@@ -9435,6 +9436,58 @@ static bool dt_dcp_fw_clocks(void)
 }
 
 /*
+ * The internal DCP's handoff marker, the counterpart of each external DCP's: the kernel can key
+ * the adoption of its inherited display DARTs on it instead of on a firmware version. It is
+ * withdrawn before anything else in the handoff, so no early exit leaves a marker that this pass
+ * did not earn. Failures only leave the kernel gate closed: they never fail the handoff.
+ */
+AURA_XTEXT static void dt_clear_m4_dcp_ready(void)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    int ret = dcp_node < 0 ? 0 : fdt_delprop(dt, dcp_node, T8132_DCP_READY);
+
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        printf("FDT: cannot clear the M4 DCP firmware marker; kernel display DART gate may be "
+               "stale\n");
+}
+
+/*
+ * Publish the firmware-27 clocks with the inherited display maps, and say whether THIS pass
+ * published them: a property the tree already carried, or a failed publication, does not count.
+ */
+AURA_XTEXT static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
+{
+    if (!maps)
+        return false;
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    bool had = dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+    if (dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0")) {
+        printf("FDT: M4 DCP firmware clocks not published\n");
+        return false;
+    }
+    dcp_node = fdt_path_offset(dt, "dcp");
+    return !had && dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+}
+
+/*
+ * Mark the internal DCP ready, once its firmware memory is reserved. Firmware 27 also needs the
+ * inherited display maps and the clocks this pass published (adopted without them it faults on
+ * its DART).
+ */
+AURA_XTEXT static void dt_mark_m4_dcp_ready(bool fw27_clocks)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+
+    if (dt_dcp_fw_clocks() && !fw27_clocks)
+        printf("FDT: M4 DCP firmware not marked ready; kernel display DART gate remains closed\n");
+    else if (dcp_node < 0 || fdt_setprop_u32(dt, dcp_node, T8132_DCP_READY, 1))
+        printf("FDT: cannot publish the M4 DCP firmware marker; kernel display DART gate remains "
+               "closed\n");
+    else
+        printf("FDT: M4 DCP firmware marked ready for display DART adoption\n");
+}
+
+/*
  * Publish the inherited DCP firmware mapping without starting a display driver, on any M4 Mac
  * whose ADT describes an internal panel on disp0, whatever its firmware. The kernel picks the
  * display backend from the firmware the DCP runs. *internal says what was done, for the
@@ -9446,6 +9499,7 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
     int dcp_node = fdt_path_offset(dt, "dcp");
     if (dcp_node < 0)
         return 0; /* Older DT with simple-framebuffer only. */
+    dt_clear_m4_dcp_ready();
     /* A Mac mini's disp0 is external: its DCP drives a port, not a panel. */
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
     if (disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL)) {
@@ -9521,8 +9575,7 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
      * The kernel admits a firmware-27 DCP on apple,clock-ids, so they go out only together
      * with the inherited display maps: a DCP adopted without them faults on its DART.
      */
-    if (maps && dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0"))
-        printf("FDT: M4 DCP firmware clocks not published\n");
+    dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));
 
     /* Complete: the maps, and the clocks firmware 27 needs (the kernel admits on them). */
     dcp_node = fdt_path_offset(dt, "dcp");
