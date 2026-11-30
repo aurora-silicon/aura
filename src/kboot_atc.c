@@ -4,7 +4,9 @@
 
 #include "kboot_atc.h"
 #include "adt.h"
+#include "boot_options.h"
 #include "devicetree.h"
+#include "dockchannel_uart.h"
 #include "malloc.h"
 #include "pmgr.h"
 #include "utils.h"
@@ -1523,7 +1525,7 @@ static const struct t6050_atc_tunable t6050_atc_tunables[] = {
 #define T6050_ATC_DP_TUNABLES 9
 
 /* In .rodata.xtext (types.h): Stage 1's .text has no room left */
-static T6050_ATC AURA_XTEXT int t6050_export_atc(void *dt, int node, u32 port, bool dp)
+static T6050_ATC int t6050_export_atc(void *dt, int node, u32 port, bool dp)
 {
     char path[24];
     int trace[2][8], src[2], len, parent = fdt_parent_offset(dt, node);
@@ -1575,6 +1577,30 @@ static T6050_ATC_INIT void t6050_clear_atc(void *dt, int node)
 }
 
 /*
+ * Port 0 (the left-back port) is also the debug link: the DockChannel console a debug host reads
+ * and aura's USB proxy. A debug boot is one in which kboot keeps the console on the debug UART
+ * (aura-debug, aura-console, or a debugusb host on the DockChannel console).
+ */
+static T6050_ATC_INIT bool t6050_debug_boot(void)
+{
+    if (aura_debug_enabled() || aura_console_enabled())
+        return true;
+#ifdef DEBUGUSB_PROXY
+    if (dockchannel_uart_host_seen())
+        return true;
+#endif
+    return false;
+}
+
+static T6050_ATC_INIT bool t6050_phy_enabled(void *dt, int node)
+{
+    int len;
+    const char *status = fdt_getprop(dt, node, "status", &len);
+
+    return !status || !strcmp(status, "okay") || !strcmp(status, "ok");
+}
+
+/*
  * All or nothing per port; on failure the PHY is left without tunables, as before. In
  * .rodata.xtext (types.h, via T6050_ATC), as t6050_export_atc: Stage 1's .init ends just under
  * the 2 KiB step that would move .text up.
@@ -1599,6 +1625,19 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
             if (!index || len != 4 || port > 5 ||
                 (c ? !port : !fdt_getprop(dt, node, "apple,guest-port-reserved", NULL)))
                 continue;
+            /*
+             * Port 0's tables only go to a PHY the device tree enables (the K boards; J714s keeps
+             * it disabled for its handoff group and is not touched). On a debug boot the PHY is
+             * left without tables, including any the input carried, so the OS PHY driver does not
+             * bind and the port stays as the debug host left it.
+             */
+            if (!port && !t6050_phy_enabled(dt, node))
+                continue;
+            if (!port && t6050_debug_boot()) {
+                t6050_clear_atc(dt, node);
+                printf("FDT: T6050 ATC0 kept for the debug link: no tunables\n");
+                continue;
+            }
             t6050_clear_atc(dt, node);
             bool ok = !t6050_export_atc(dt, node, port, c);
             if (!ok)
