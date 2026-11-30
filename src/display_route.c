@@ -69,9 +69,10 @@ static int route_dart(int arm_io, int node, char *out)
 
 /*
  * The engine's processor: the device its first power gate names or, for a virtual gate, the
- * first non-virtual device up its first-parent chain. @on gets whether that device is on.
+ * first non-virtual device up its first-parent chain. dcp_init() powers the engine and resets
+ * this device, so whether the boot loader left it on does not matter.
  */
-static int route_engine_power(const char *path, char *name, int *on)
+static int route_engine_processor(const char *path, char *name)
 {
     struct pmgr_gate gate;
 
@@ -89,8 +90,7 @@ static int route_engine_power(const char *path, char *name, int *on)
         return -1;
     memcpy(name, gate.name, len);
     name[len] = 0;
-    *on = pmgr_power_is_on(gate.die, name);
-    return *on < 0 ? -1 : 0;
+    return 0;
 }
 
 static bool route_is_dcp(int node)
@@ -129,8 +129,9 @@ int display_route_hdmi(struct display_route *route)
     node = arm_io;
     ADT_FOREACH_CHILD(adt, node)
     {
+        /* Only a PHY this stage can bring the link up on: otherwise the internal engine stays */
         if (adt_getprop(adt, node, "dp2hdmi-gpio-parent", NULL) &&
-            adt_getprop(adt, node, "dp-switch-parent", NULL)) {
+            adt_getprop(adt, node, "dp-switch-parent", NULL) && dptx_phy_drives(node)) {
             phy = node;
             phys++;
         }
@@ -165,23 +166,15 @@ int display_route_hdmi(struct display_route *route)
     }
 
     /*
-     * The engine the boot loader drove the port from: the one on the crossbar input the PHY
-     * was left selecting. Every external engine may have been left running (J775c's are), so
-     * that the engine is on does not tell them apart.
+     * The engine: the DCP on the crossbar input with the lowest number that the crossbar routes
+     * to the PHY. The crossbar can route any of its inputs to the PHY (the PHY's source select
+     * picks one), and nothing in the ADT ties the port to one engine; the boot loader may not
+     * have driven the port at all (on the J775c it can leave only a dummy framebuffer and the
+     * PHY on source 0), so what the PHY was left selecting and which engine was left on do not
+     * decide it either. The lowest input is the same engine on every boot.
      */
-    u32 source;
-    if (dptx_phy_inherited_source(route->dptx_phy, &source) < 0) {
-        ROUTE_LOG("%s does not respond: the boot loader did not drive it\n", route->dptx_phy);
-        return DISPLAY_ROUTE_UNPOWERED;
-    }
-    if (source < offset) {
-        ROUTE_LOG("%s selects source %u, below its source-select-offset %u\n", route->dptx_phy,
-                  source, offset);
-        return DISPLAY_ROUTE_UNROUTED;
-    }
-    u32 input = source - offset;
-
     int engine = -1, engines = 0;
+    u32 input = 0;
     node = arm_io;
     ADT_FOREACH_CHILD(adt, node)
     {
@@ -189,18 +182,22 @@ int display_route_hdmi(struct display_route *route)
 
         /* The crossbar's inputs also carry DPTX AUX engines: only a DCP drives the output */
         if (!route_is_dcp(node) || route_u32(node, "dp-switch-parent", &parent) ||
-            parent != xbar_ph || route_u32(node, "dp-switch-ufp-endpoint", &ep) || ep != input ||
+            parent != xbar_ph || route_u32(node, "dp-switch-ufp-endpoint", &ep) ||
             !route_list_entry(inputs, inputs_len, ep))
             continue;
         adt_getprop_copy(adt, node, "dp-switch-ufp-domain", &ep_die, sizeof(ep_die));
-        if (ep_die != phy_die)
+        if (ep_die != phy_die || (engines && ep > input))
             continue;
+        if (engines && ep == input) {
+            engines++;
+            continue;
+        }
         engine = node;
-        engines++;
+        input = ep;
+        engines = 1;
     }
     if (!engines) {
-        ROUTE_LOG("%s selects source %u: no DCP on %s input %u\n", route->dptx_phy, source,
-                  adt_get_name(adt, xbar), input);
+        ROUTE_LOG("no DCP on a %s input\n", adt_get_name(adt, xbar));
         return DISPLAY_ROUTE_UNROUTED;
     }
     if (engines > 1) {
@@ -209,14 +206,9 @@ int display_route_hdmi(struct display_route *route)
     }
 
     char path[DISPLAY_ROUTE_PATH], reset[DISPLAY_ROUTE_PATH];
-    int on;
-    if (route_path(path, adt_get_name(adt, engine)) || route_engine_power(path, reset, &on) < 0) {
-        ROUTE_LOG("%s: power state unknown\n", adt_get_name(adt, engine));
+    if (route_path(path, adt_get_name(adt, engine)) || route_engine_processor(path, reset) < 0) {
+        ROUTE_LOG("%s: processor not found\n", adt_get_name(adt, engine));
         return DISPLAY_ROUTE_MALFORMED;
-    }
-    if (!on) {
-        ROUTE_LOG("%s is on source %u but was not left powered\n", path, source);
-        return DISPLAY_ROUTE_UNPOWERED;
     }
     u32 engine_ep = input;
 

@@ -24,21 +24,22 @@ struct display_route {
 
 enum display_route_result {
     DISPLAY_ROUTE_FOUND = 0,
-    DISPLAY_ROUTE_NONE = -1,      /* no HDMI PHY, or the internal engine drives a panel */
+    DISPLAY_ROUTE_NONE = -1,      /* no HDMI PHY it drives, or the internal engine has a panel */
     DISPLAY_ROUTE_MALFORMED = -2, /* the ADT's description is incomplete or too long */
-    DISPLAY_ROUTE_UNPOWERED = -3, /* the PHY, or the engine on its source, was not left powered */
-    DISPLAY_ROUTE_AMBIGUOUS = -4, /* more than one HDMI PHY, or DCP on the PHY's source */
-    DISPLAY_ROUTE_UNROUTED = -5,  /* the PHY's source is no DCP's crossbar input */
+    DISPLAY_ROUTE_AMBIGUOUS = -4, /* more than one HDMI PHY, or DCP on the lowest input */
+    DISPLAY_ROUTE_UNROUTED = -5,  /* no DCP on any of the crossbar's inputs */
 };
 
 /*
- * Which display engine drives the dedicated HDMI port, from the ADT and the PHY's state: the
- * DPTX PHY that has a DP-to-HDMI converter (dp2hdmi-gpio-parent), the display crossbar in front
- * of it (dp-switch-parent), and the DCP (device_type "dcp") on the crossbar input
- * (dp-switch-ufp-endpoint into its ufp-endpoints) that the PHY was left selecting, less its
- * source-select-offset: the engine the boot loader drove the port from. That engine must still
- * be on. Only machines whose internal engine has no panel (/arm-io/disp0 carries "external") are
- * routed this way.
+ * Which display engine drives the dedicated HDMI port, from the ADT alone: the DPTX PHY that has
+ * a DP-to-HDMI converter (dp2hdmi-gpio-parent) and that dptx_phy_init() drives (its
+ * compatible), the display crossbar in front of it
+ * (dp-switch-parent), and the DCP (device_type "dcp") on the lowest-numbered crossbar input
+ * (dp-switch-ufp-endpoint into its ufp-endpoints) of the PHY's domain. The route's source is
+ * that input plus the PHY's source-select-offset; the PHY driver selects it when it brings the
+ * link up. Nothing the boot loader left (the PHY's source select, which engines are on) is used.
+ * Only machines whose internal engine has no panel (/arm-io/disp0 carries "external") are routed
+ * this way.
  */
 int display_route_hdmi(struct display_route *route);
 

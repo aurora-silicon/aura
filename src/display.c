@@ -386,8 +386,8 @@ _Static_assert(sizeof(((display_config_t *)0)->dcp) == DISPLAY_ROUTE_PATH &&
                "display_route fields must fit display_config_t");
 
 /*
- * The HDMI port's engine as the ADT routes it (display_route_hdmi()), worked out once: the
- * power state it depends on is the boot loader's, which a DCP start changes.
+ * The HDMI port's engine as the ADT routes it (display_route_hdmi()), worked out once per stage:
+ * it depends on the ADT alone, so every lookup gives the same engine.
  */
 static const display_config_t *display_hdmi_route_config(void)
 {
