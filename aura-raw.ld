@@ -15,7 +15,7 @@ PHDRS
 
 /*
  * The step every region below starts and ends on: 16 KiB, the MMU page on Apple SoCs and a
- * multiple of the 4 KiB page. memory.c maps [_base, _rodata_end) RX, the .data.smp_shared pages
+ * multiple of the 4 KiB page. memory.c maps [_base, _rodata_end) RX, the .bss.smp_shared pages
  * uncached and leaves a guard page at _stack_top, and chainload.c takes a load header footprint
  * (_end - _base) only in 16 KiB units. tools/stage1_room.py reads this symbol; a link without it
  * used 64 KiB steps.
@@ -85,10 +85,6 @@ SECTIONS {
     _rodata_end = .;
     _data_start = .;
     .data : ALIGN(_layout_step) {
-        _smp_shared_start = .;
-        *(.data.smp_shared)
-        . = ALIGN(_layout_step);
-        _smp_shared_end = .;
         *(EXCLUDE_FILE(*_48.o *_128.o *_256.o *font.o *font_retina.o) .data)
         *(.data.*)
         . = ALIGN(8);
@@ -111,6 +107,15 @@ SECTIONS {
     } :data
     .bss : ALIGN(_layout_step) {
         _bss_start = .;
+        /*
+         * smp.c's SMP_SHARED state, on pages of its own: memory.c maps them uncached. It is
+         * .bss, so it takes no room in the file; smp_shared_init() sets the values that do not
+         * start as zero.
+         */
+        _smp_shared_start = .;
+        *(.bss.smp_shared)
+        . = ALIGN(_layout_step);
+        _smp_shared_end = .;
         *(.bss)
         *(.bss.*)
         *(.dynbss)

@@ -24,6 +24,7 @@ bool smp_secondary_block(u64 *base, u64 *size);
 int smp_secondary_prepare(void);
 void smp_secondary_prep_el3(void);
 
+void smp_shared_init(void);
 int smp_init(void);
 int smp_start_secondaries(void);
 int smp_prepare_guest_resets(void);
