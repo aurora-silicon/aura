@@ -15399,6 +15399,16 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_chosen())
         return -1;
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * smp.c rewrote the locked reset vector below this image to reach it. A core that resets
+     * later (power-down, sleep) runs that relay again, so the OS must not take its page. After
+     * dt_set_chosen(): with the secondaries left off, its S2R mailbox is what installs the relay.
+     */
+    u64 rvbar_relay = smp_rvbar_relay();
+    if (rvbar_relay && fdt_add_mem_rsv(dt, ALIGN_DOWN(rvbar_relay, SZ_16K), SZ_16K))
+        bail("FDT: couldn't add reservation for the reset vector relay\n");
+#endif
     dt_set_trial_watchdog();
     dt_set_wdt_reconfig();
     if (dt_check_trial_esp())
