@@ -74,6 +74,22 @@ u32 sptm_virt_s2r_dcp_pkt_every = 1;
 /* lab: nonzero = whole copies only on these DCPs (bit n = the n-th DCP added); 0 = every DCP */
 u32 sptm_virt_s2r_dcp_pkt_fulldcp;
 static u32 s2r_pkt_seen[S2R_PKT_NFULL];
+/*
+ * Lab (AURA_S2R_DCP_PKT_BUF=TAG:OBJ): a call with this tag whose input names this object at +8
+ * carries a buffer descriptor (u64 size at input +0x64, u64 DVA at +0x6c, fw27 A491). The buffer
+ * behind it, up to pkt_bufmax bytes, is copied into the ring as a kind 4 record run: word 0 =
+ * 'B' | obj << 8 | size << 32, word 1 = the DVA, then the bytes. The DVA's pages are found by a
+ * read-only walk of the DCP's DART (3-level, then 2-level) and cached.
+ */
+u32 sptm_virt_s2r_dcp_pkt_buftag;
+u32 sptm_virt_s2r_dcp_pkt_bufobj;
+u32 sptm_virt_s2r_dcp_pkt_bufmax = 0x4000;
+#define S2R_BUF_CACHE 8
+static struct {
+    u64 dva, pa;
+    int idx;
+} s2r_buf_cache[S2R_BUF_CACHE];
+static int s2r_buf_ncache;
 
 struct s2r_dcp_walk {
     struct s2r_dcp *d;
@@ -237,6 +253,86 @@ static void s2r_pkt_rec(int idx, int kind, int word, u64 pa, u64 v, bool a2i)
         pa, v, S2R_PKT_TAG | ((u64)idx << 32) | ((u64)kind << 36) | ((u64)word << 40), a2i);
 }
 
+/* One 16 KiB DVA page of a DCP's DART -> PA (DRAM only), or 0. Read-only, cached. */
+struct s2r_buf_walk {
+    u64 want, pa;
+};
+
+AURA_XTEXT static int s2r_buf_visit(u64 iova, u64 pa, void *opaque)
+{
+    struct s2r_buf_walk *w = opaque;
+    if (iova == w->want) {
+        w->pa = pa;
+        return 1;
+    }
+    return 0;
+}
+
+AURA_XTEXT static u64 s2r_buf_page(int idx, struct s2r_dcp *d, u64 dva)
+{
+    u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32)), ram_end = ram + mem_size_actual;
+    dva &= ~0x3fffUL;
+    for (int i = 0; i < s2r_buf_ncache; i++)
+        if (s2r_buf_cache[i].idx == idx && s2r_buf_cache[i].dva == dva)
+            return s2r_buf_cache[i].pa;
+    u64 found = 0;
+    for (int n = -1; n < d->nsid && !found; n++) {
+        if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
+            continue;
+        u8 sid = n < 0 ? d->sid : n;
+        /* 3-level, as s2r_dcp_lookup3() */
+        if (d->dart_size >= 0x1400 + 4 * ((u64)sid + 1)) {
+            u32 tcr = read32(d->dart + 0x1000 + 4 * sid), ttbr = read32(d->dart + 0x1400 + 4 * sid);
+            if ((tcr & BIT(0)) && !(tcr & (BIT(1) | BIT(7))) && (ttbr & 1)) {
+                u64 t = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14, pte = 0;
+                static const u8 shift[3] = {36, 25, 14};
+                for (int lv = 0; lv < 3; lv++) {
+                    if (t < ram || t > ram_end - 0x4000 ||
+                        !sptm_virt_peek64(t + 8 * ((dva >> shift[lv]) & 0x7ff), &pte) ||
+                        !(pte & 1)) {
+                        pte = 0;
+                        break;
+                    }
+                    t = ((pte >> 10) & GENMASK(29, 0)) << 14;
+                }
+                if (pte && t >= ram && t <= ram_end - 0x4000)
+                    found = t;
+            }
+        }
+        if (!found && dva < BIT(S2R_DCP_T8110_IOVA_BITS)) {
+            struct s2r_buf_walk w = {dva, 0};
+            if (dart_walk_locked_t8110(d->dart, d->dart_size, sid, ram, mem_size_actual,
+                                       s2r_buf_visit, &w) >= 0 &&
+                w.pa >= ram && w.pa <= ram_end - 0x4000)
+                found = w.pa;
+        }
+    }
+    printf("SPTM-virt[s2r]: dcp-pkt buf dcp%d dva 0x%lx -> pa 0x%lx\n", idx, dva, found);
+    if (s2r_buf_ncache < S2R_BUF_CACHE)
+        s2r_buf_cache[s2r_buf_ncache++] = (typeof(s2r_buf_cache[0])){dva, found, idx};
+    return found;
+}
+
+AURA_XTEXT static void s2r_dcp_buf(int idx, struct s2r_dcp *d, u64 off, u64 in, bool a2i)
+{
+    u64 w2, sz, dva, pa;
+    if (in < 0x74 || !(pa = s2r_dcp_pa(d, off + 16)) || !sptm_virt_peek64(pa, &w2) ||
+        (w2 >> 32) != sptm_virt_s2r_dcp_pkt_bufobj)
+        return;
+    if (!(pa = s2r_dcp_pa(d, off + 12 + 0x64)) || !sptm_virt_peek64(pa, &sz) ||
+        !(pa = s2r_dcp_pa(d, off + 12 + 0x6c)) || !sptm_virt_peek64(pa, &dva))
+        return;
+    u64 n = min(sz, (u64)sptm_virt_s2r_dcp_pkt_bufmax);
+    s2r_pkt_rec(idx, 4, 0, 0, 'B' | ((u64)sptm_virt_s2r_dcp_pkt_bufobj << 8) | (sz << 32), a2i);
+    s2r_pkt_rec(idx, 4, 1, 0, dva, a2i);
+    for (u64 o = 0, w = 2; o + 8 <= n && w < BIT(24); o += 8, w++) {
+        u64 page = s2r_buf_page(idx, d, dva + o), v;
+        if (!page || !sptm_virt_peek64(page + ((dva + o) & 0x3fff), &v))
+            return;
+        s2r_pkt_rec(idx, 4, w, page + ((dva + o) & 0x3fff), v, a2i);
+    }
+}
+
 /* A packet whose tag the host named, on its turn (one in pkt_every): copied whole. */
 AURA_XTEXT static bool s2r_dcp_full(u32 tag)
 {
@@ -264,6 +360,8 @@ AURA_XTEXT static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kin
     s2r_pkt_rec(idx, kind, 0, pa0, h0, a2i);
     s2r_pkt_rec(idx, kind, 1, pa1, h1, a2i);
     u64 in = h0 >> 32, out = h1 & 0xffffffff;
+    if (kind == 0 && sptm_virt_s2r_dcp_pkt_buftag && (u32)h0 == sptm_virt_s2r_dcp_pkt_buftag)
+        s2r_dcp_buf(idx, d, off, in, a2i);
     u64 imax = full ? sptm_virt_s2r_dcp_pkt_fullmax : sptm_virt_s2r_dcp_pkt_max;
     u64 omax = full ? sptm_virt_s2r_dcp_pkt_fullmax : 56;
     u64 from = kind < 2 ? off + 16 : ALIGN_DOWN(off + 12 + min(in, (u64)S2R_DCP_RPC), 8);
