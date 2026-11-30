@@ -369,7 +369,8 @@ def test_t8152_gpu_perf_states(tmp_path):
 #define N 14
 static struct t8152_perf_state ps[N], sram[N];
 static u32 count = N - 1;
-static const u64 wide_count = N - 1;
+static const u64 wide_count = N - 1, huge_count = ~0ULL;
+static const u32 max_count = ~0U;
 static void world(void)
 {
     load(GOOD);
@@ -413,8 +414,11 @@ int main(void)
     world(); put(4, "gpu-num-perf-states", &wide_count, 8);
     assert(dt_set_gpu_perf_states_t8152(dt) == 0 && table("apple,perf-states", NULL));
 
-    /* Every refusal leaves the tree's own tables as they were. */
+    /* Every refusal leaves the tree's own pair exactly as it was. */
     world(); count = N; refused();
+    /* A count whose + 1 would wrap: refused, not read past the tables. */
+    world(); put(4, "gpu-num-perf-states", &huge_count, 8); refused();
+    world(); put(4, "gpu-num-perf-states", &max_count, 4); refused();
     world(); count = 0; refused();
     world(); drop(4, "gpu-num-perf-states"); refused();
     world(); put(4, "perf-states", ps, sizeof(ps) - 8); refused();
@@ -430,15 +434,25 @@ int main(void)
     assert(dt_set_gpu_perf_states_t8152(dt) == 0 && table("apple,perf-states", &len) &&
            len == N * 8 && table("apple,perf-states-sram", &len) && len == N * 4);
     /*
-     * Room for the core table but not for the SRAM table: the core table was written, so both
-     * are removed rather than leave one without the other.
+     * The tree already carries a pair, and has room for the core table but not for the SRAM
+     * table: the second write fails, and the tree's pair stays byte for byte as it was.
      */
     world();
     assert(!fdt_pack(blob));
     assert(!fdt_open_into(blob, blob, fdt_totalsize(blob) + (N - 1) * 8 + 8));
-    assert(dt_set_gpu_perf_states_t8152(dt) == 0);
-    assert(!table("apple,perf-states", NULL) && !table("apple,perf-states-sram", NULL));
-    assert(!strcmp(dtprop("/soc/gpu@580000000", "status", NULL), "okay"));
+    assert(table("apple,perf-states", NULL) && table("apple,perf-states-sram", NULL));
+    snapshot();
+    assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
+    v = table("apple,perf-states", &len);
+    assert(v && len == 8 && fdt32_to_cpu(v[0]) == 0xee && fdt32_to_cpu(v[1]) == 0xee);
+    v = table("apple,perf-states-sram", &len);
+    assert(v && len == 4 && fdt32_to_cpu(v[0]) == 0xee);
+    /* No room even for the core table: the same. */
+    world();
+    assert(!fdt_pack(blob));
+    assert(!fdt_open_into(blob, blob, fdt_totalsize(blob)));
+    snapshot();
+    assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
     /* Not T8152: not touched. */
     world(); chip_id = 0x8122; snapshot();
     assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
