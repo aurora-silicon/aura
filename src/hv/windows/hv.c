@@ -19,10 +19,10 @@
 #include "serial_capture.h"
 #include "smp.h"
 #include "string.h"
+#include "tick_deadline.h"
 #include "usb.h"
 #include "utils.h"
 #include "xnuboot.h"
-#include "tick_deadline.h"
 
 #define HV_TICK_RATE      5000
 #define HV_SLOW_TICK_RATE 1
@@ -301,7 +301,8 @@ static void hv_windows_log_boot_ctxr(void)
 
     if (chip_id == T8142) {
         u64 actlr_el2 = mrs(ACTLR_EL2);
-        u64 actlr_el12 = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+        u64 actlr_el12 =
+            cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
         u64 hacr = 0;
         int before = exc_count;
         enum exc_guard_t saved = exc_guard;
@@ -317,13 +318,29 @@ static void hv_windows_log_boot_ctxr(void)
     }
 }
 
+extern char _data_start[], _bss_end[];
+
 /*
- * Check on a running secondary CPU whether CTXR_D enforcement is actually
- * enabled (kcbz=0 Mach-O) vs disabled (RAW Stage 1). When enforced, verify
- * all EL2 code lies inside CTXR_D.
+ * Check whether CTRR_D locks EL2 writable data/bss and whether CTXR_D
+ * confinement is active on secondaries (kcbz=0 Mach-O vs RAW Stage 1).
+ *
+ * When CTXR_D covers _base (kcbz=0 Mach-O), check code confinement before
+ * issuing any secondary call so an unpadded Stage 1 fails cleanly without
+ * risking a secondary fault or hang on out-of-window fetches. When CTXR_D
+ * excludes _base (RAW Stage 1, where iBoot leaves [ADT, _base) in CTXR_D),
+ * read CTXR_D_CTL_EL1 on a running secondary and check the active rule bits.
  */
 static bool hv_windows_check_el2_ctxr(void)
 {
+    u64 ctrr_d_lo = 0, ctrr_d_hi = 0;
+    if (ctxr_range(CTRR_RANGE_D, &ctrr_d_lo, &ctrr_d_hi) &&
+        !hv_ctxr_el2_data_writable((u64)_data_start, (u64)_bss_end, true, ctrr_d_lo, ctrr_d_hi)) {
+        printf("HV: CTRR_D [0x%lx, 0x%lx) covers EL2 writable data/bss [0x%lx, 0x%lx); "
+               "secondary stores will fault -- run 'bputil -nc' in 1TR Recovery and re-enroll\n",
+               ctrr_d_lo, ctrr_d_hi, (u64)_data_start, (u64)_bss_end);
+        return false;
+    }
+
     u64 ctxr_d_lo = 0, ctxr_d_hi = 0;
     bool has_ctxr_d = ctxr_range(CTXR_RANGE_D, &ctxr_d_lo, &ctxr_d_hi);
     hv_ctxr_d_enforced = false;
@@ -338,6 +355,33 @@ static bool hv_windows_check_el2_ctxr(void)
             break;
         }
     }
+
+    bool base_in_ctxr_d = hv_ctxr_addr_in_range((u64)_base, true, ctxr_d_lo, ctxr_d_hi);
+    if (base_in_ctxr_d) {
+        hv_ctxr_d_enforced = true;
+        if (!hv_ctxr_el2_code_confined((u64)_base, (u64)_rodata_end, true, ctxr_d_lo, ctxr_d_hi)) {
+            printf("HV: EL2 code [0x%lx, 0x%lx) lies outside enforced CTXR_D [0x%lx, 0x%lx); "
+                   "enroll a Stage 1 Mach-O with >=16 MiB __TEXT_EXEC\n",
+                   (u64)_base, (u64)_rodata_end, ctxr_d_lo, ctxr_d_hi);
+            return false;
+        }
+        if (probe_cpu >= 0) {
+            u64 sec_ctl = 0;
+            int rc = smp_call4(probe_cpu, hv_secondary_read_ctxr_d_ctl, 0, 0, 0, 0);
+            if (!rc)
+                rc = smp_wait_timed(probe_cpu, &sec_ctl, 1000);
+            if (!rc)
+                printf("HV: secondary CPU %d CTXR_D_CTL_EL1=0x%lx (enforced)\n", probe_cpu,
+                       sec_ctl);
+            else
+                printf("HV: secondary CPU %d CTXR_D_CTL_EL1 query failed (%d)\n", probe_cpu, rc);
+        }
+        if ((u64)_end > ctxr_d_hi)
+            printf("HV: note: EL2 image data/bss end 0x%lx extends past CTXR_D 0x%lx (code fits)\n",
+                   (u64)_end, ctxr_d_hi);
+        return true;
+    }
+
     if (probe_cpu < 0)
         return true;
 
@@ -350,7 +394,7 @@ static bool hv_windows_check_el2_ctxr(void)
         return false;
     }
 
-    hv_ctxr_d_enforced = sec_ctl != 0;
+    hv_ctxr_d_enforced = hv_ctxr_d_is_enforced((u64)_base, true, ctxr_d_lo, ctxr_d_hi, sec_ctl);
     printf("HV: secondary CPU %d CTXR_D_CTL_EL1=0x%lx (%s)\n", probe_cpu, sec_ctl,
            hv_ctxr_d_enforced ? "enforced" : "unconfined");
 
@@ -361,9 +405,6 @@ static bool hv_windows_check_el2_ctxr(void)
                (u64)_base, (u64)_rodata_end, ctxr_d_lo, ctxr_d_hi);
         return false;
     }
-    if (hv_ctxr_d_enforced && (u64)_end > ctxr_d_hi)
-        printf("HV: note: EL2 image data/bss end 0x%lx extends past CTXR_D 0x%lx (code fits)\n",
-               (u64)_end, ctxr_d_hi);
     return true;
 }
 
@@ -379,8 +420,7 @@ static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
         return false;
     }
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
-        bool is_ctrr =
-            hv_ctxr_all[i].kind == CTRR_RANGE_C || hv_ctxr_all[i].kind == CTRR_RANGE_D;
+        bool is_ctrr = hv_ctxr_all[i].kind == CTRR_RANGE_C || hv_ctxr_all[i].kind == CTRR_RANGE_D;
         if (!is_ctrr && !hv_ctxr_d_enforced)
             continue;
         u64 lo = 0, hi = 0;
