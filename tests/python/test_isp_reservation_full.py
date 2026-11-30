@@ -33,7 +33,7 @@ typedef uint32_t u32;
 #define T8132 0x8132
 /* Only the dram_only segment filter reads properties this way. */
 #define ADT_GETPROP(a, n, k, v) ((size_t)0)
-static u32 chip_id;
+__attribute__((unused)) static u32 chip_id;
 static unsigned int mappings, links;
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 /* Stub: placeholder-based ISP handoff isn't exercised here. */
