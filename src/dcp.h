@@ -42,6 +42,7 @@ typedef struct dcp_dev {
     u32 dp2hdmi_pwr_gpio;
     u32 hdmi_pwr_gpio;
     bool hpd_on_ap; /* the converter's HPD reaches an AP gpio (ADT function-hdmi_hpd) */
+    bool dp2hdmi;   /* the dptx-phy feeds a DP-to-HDMI converter (cfg->dp2hdmi_gpio) */
     struct adt_gpio_pin hpd_pin; /* that gpio, reg 0 when it is not an AP-visible pin */
     bool hdmi_5v_was_on;         /* the connector's 5 V was on before this stage switched it */
 } dcp_dev_t;
