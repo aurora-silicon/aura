@@ -26,6 +26,8 @@ bool dptx_phy_single_rate(dptx_phy_t *phy);
 u32 dptx_phy_dcp_output(dptx_phy_t *phy);
 
 dptx_phy_t *dptx_phy_init(const char *phy_path, u32 dcp_index);
+/* Whether dptx_phy_init() drives the PHY at ADT node @node (its compatible) */
+bool dptx_phy_drives(int node);
 
 /*
  * The display crossbar source a dedicated DPTX PHY was left set to by an earlier owner (the boot

@@ -874,6 +874,31 @@ static int dptx_t6050_init(dptx_phy_t *phy, int node)
     return 0;
 }
 
+/* The PHY type dptx_phy_init() drives for ADT node @node, by its compatible */
+static int dptx_phy_type(int node, enum dptx_type *type)
+{
+    if (adt_is_compatible(adt, node, "dptx-phy,t8112"))
+        *type = DPTX_PHY_T8112;
+    else if (adt_is_compatible(adt, node, "dptx-phy,t602x"))
+        *type = DPTX_PHY_T602X;
+    else if (adt_is_compatible(adt, node, "atc-phy,t8152"))
+        *type = DPTX_PHY_T8152_ATC;
+    else if (adt_is_compatible(adt, node, "dptx-phy,t8152"))
+        *type = DPTX_PHY_T8152_HDMI;
+    else if (adt_is_compatible(adt, node, "dptx-phy,t6050"))
+        *type = DPTX_PHY_T6050;
+    else
+        return -1;
+    return 0;
+}
+
+bool dptx_phy_drives(int node)
+{
+    enum dptx_type type;
+
+    return dptx_phy_type(node, &type) == 0;
+}
+
 dptx_phy_t *dptx_phy_init(const char *phy_node, u32 dcp_index)
 {
     enum dptx_type type;
@@ -885,17 +910,7 @@ dptx_phy_t *dptx_phy_init(const char *phy_node, u32 dcp_index)
         return NULL;
     }
 
-    if (adt_is_compatible(adt, node, "dptx-phy,t8112"))
-        type = DPTX_PHY_T8112;
-    else if (adt_is_compatible(adt, node, "dptx-phy,t602x"))
-        type = DPTX_PHY_T602X;
-    else if (adt_is_compatible(adt, node, "atc-phy,t8152"))
-        type = DPTX_PHY_T8152_ATC;
-    else if (adt_is_compatible(adt, node, "dptx-phy,t8152"))
-        type = DPTX_PHY_T8152_HDMI;
-    else if (adt_is_compatible(adt, node, "dptx-phy,t6050"))
-        type = DPTX_PHY_T6050;
-    else {
+    if (dptx_phy_type(node, &type) < 0) {
         printf("DPtx-phy: dptx-phy node %s is not compatible\n", phy_node);
         return NULL;
     }

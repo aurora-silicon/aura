@@ -7,11 +7,15 @@ converter (lpdptx-phy0) behind display-crossbar0, whose inputs are dispext0..7 a
 internal DCP, whose crossbar endpoint is not one of those inputs, and four external engines,
 dcpext0..3, each behind a virtual power gate whose parent is its processor, and the DPTX AUX
 engines, which sit on crossbar inputs too. PMGR is a model: the devices the ADT names and which
-of them are on. The PHY's inherited source select (dptx_phy_inherited_source()) is a model too.
+of them are on.
 
-Set AURA_TEST_HDMI_ADT to a raw ADT dump, AURA_TEST_HDMI_POWERED to the processor names left on
-(comma separated) and AURA_TEST_HDMI_SOURCE to the PHY's source to run the same lookup against
-a real machine's tree as well.
+The route comes from the ADT alone. On the J775c the boot loader may leave only a dummy
+framebuffer, the HDMI PHY selecting source 0 and any engine off, so neither what the PHY was left
+selecting nor which engine is on may decide it. The harness links no PHY access at all; whether
+dptx_phy_init() drives the PHY (dptx_phy_drives()) is modelled from its compatible.
+
+Set AURA_TEST_HDMI_ADT to a raw ADT dump (and AURA_TEST_HDMI_EXPECT to the DCP path expected) to
+run the same lookup against a real machine's tree as well.
 """
 
 import os
@@ -40,7 +44,8 @@ for n, (gate, cpu) in enumerate(((610, 69), (611, 82), (612, 76), (613, 79))):
     PMGR[cpu] = (f"DISPEXT{n}_CPU", False, 0)
 
 
-def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, twin=False):
+def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, twin=None,
+          domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050"):
     arm_io = []
     disp0 = {"compatible": strs("disp0,t605x")}
     if external:
@@ -52,7 +57,7 @@ def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, 
     arm_io.append({"name": "dp2hdmi-gpio0", "props": {"AAPL,phandle": u32(GPIO)}})
     for p in range(hdmi_phys):
         arm_io.append({"name": f"lpdptx-phy{p}", "props": {
-            "compatible": strs("dptx-phy,t6050"), "AAPL,phandle": u32(666 + p),
+            "compatible": strs(phy_compat), "AAPL,phandle": u32(666 + p),
             "dp2hdmi-gpio-parent": u32(GPIO), "dp-switch-parent": u32(XBAR),
             "dp-switch-dfp-endpoint": u32(4), "dp-switch-dfp-domain": u32(0),
             "source-select-offset": u32(1), "power-gates": u32(229)}})
@@ -64,16 +69,17 @@ def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, 
     # A PHY without a converter (a Type-C one) is not the HDMI output
     arm_io.append({"name": "atc0-dpphy", "props": {
         "dp-switch-parent": u32(XBAR), "dp-switch-dfp-endpoint": u32(0)}})
-    engines = [("dcp", dcp_ep, 606, 724, None)] + [
-        (f"dcpext{n}", n, 610 + n, 737 + 15 * n, f"dispext{n}") for n in range(4)]
-    if twin:
-        engines.append(("dcpext9", 1, 611, 900, None))
-    for name, ep, gate, ph, disp in engines:
+    engines = [("dcp", dcp_ep, 606, 724, None, 0)] + [
+        (f"dcpext{n}", n, 610 + n, 737 + 15 * n, f"dispext{n}", domains[n])
+        for n in range(first, 4)]
+    if twin is not None:
+        engines.append(("dcpext9", twin, 611, 900, None, 0))
+    for name, ep, gate, ph, disp, domain in engines:
         arm_io.append({"name": name, "props": {
             "AAPL,phandle": u32(ph), "device_type": strs("dcp"),
             "compatible": strs("iop,ascwrap-v6"), "dp-switch-parent": u32(XBAR),
             "dp-switch-ufp-endpoint": u32(ep), "dp-switch-ufp-port": u32(0),
-            "power-gates": u32(gate), "clock-gates": u32(gate),
+            "dp-switch-ufp-domain": u32(domain), "power-gates": u32(gate), "clock-gates": u32(gate),
             "iommu-parent": u32(ph + 3, ph + 4)},
             "children": [{"name": f"iop-{name}-nub", "props": {"running": u32(1)}}]})
         arm_io.append({"name": f"dart-{name}", "props": {"AAPL,phandle": u32(ph + 2)},
@@ -147,12 +153,11 @@ int pmgr_device_gate(u8 die, u16 id, struct pmgr_gate *g)
     return 0;
 }
 
-int dptx_phy_inherited_source(const char *path, u32 *source)
+/* The PHYs dptx_phy_init() drives, by compatible, and nothing else of it */
+bool dptx_phy_drives(int node)
 {
-    if (strcmp(path, "/arm-io/lpdptx-phy0") || SOURCE < 0)
-        return -1;
-    *source = SOURCE;
-    return 0;
+    return adt_is_compatible(adt, node, "dptx-phy,t6050") ||
+           adt_is_compatible(adt, node, "dptx-phy,t602x");
 }
 
 int pmgr_power_is_on(int die, const char *name)
@@ -184,7 +189,7 @@ int main(int argc, char **argv)
 '''
 
 
-def build(tmp_path, pmgr, powered, source):
+def build(tmp_path, pmgr, powered):
     src = tmp_path / "src"
     src.mkdir(exist_ok=True)
     for f in ("adt.h", "types.h", "pmgr.h", "display_route.c", "display_route.h",
@@ -200,7 +205,6 @@ def build(tmp_path, pmgr, powered, source):
                     for i, (name, virt, parent) in pmgr.items())
     on = "".join('"%s",' % p for p in powered)
     program = HARNESS.replace("PMGR_DEVS", devs).replace("POWERED", on)
-    program = program.replace("SOURCE", f"({source})")
     (src / "main.c").write_text(program)
     lib = adt_library(tmp_path)
     exe = tmp_path / "route"
@@ -214,8 +218,8 @@ def build(tmp_path, pmgr, powered, source):
 ALL_ON = ["DISP0_CPU", "DPTX0_AUX", "DPTX1_AUX"] + [f"DISPEXT{n}_CPU" for n in range(4)]
 
 
-def route(tmp_path, tree, powered=ALL_ON, source=2, pmgr=PMGR, raw=None):
-    exe = build(tmp_path, pmgr, powered, source)
+def route(tmp_path, tree, powered=ALL_ON, pmgr=PMGR, raw=None):
+    exe = build(tmp_path, pmgr, powered)
     adt = tmp_path / "adt.bin"
     adt.write_bytes(raw if raw is not None else adt_blob(tree))
     out = subprocess.run([str(exe), str(adt)], check=True, capture_output=True, text=True).stdout
@@ -224,64 +228,67 @@ def route(tmp_path, tree, powered=ALL_ON, source=2, pmgr=PMGR, raw=None):
     return out, lines
 
 
-def test_the_engine_on_the_phys_source(tmp_path):
-    """Every engine is on, as the J775c's boot loader leaves them: the PHY's source decides."""
+def test_the_lowest_engine_the_crossbar_routes_to_the_phy(tmp_path):
+    """As on the J775c's HDMI boot: dummy framebuffer, PHY left on source 0, engines on."""
     out, r = route(tmp_path, model())
     assert r["result"] == "0", out
-    assert r["dcp"] == "/arm-io/dcpext1"
-    assert r["dcp_dart"] == "/arm-io/dart-dcpext1"
-    assert r["disp_dart"] == "/arm-io/dart-dispext1"
+    assert r["dcp"] == "/arm-io/dcpext0"
+    assert r["dcp_dart"] == "/arm-io/dart-dcpext0"
+    assert r["disp_dart"] == "/arm-io/dart-dispext0"
     assert r["phy"] == "/arm-io/lpdptx-phy0"
     assert r["gpio"] == "/arm-io/dp2hdmi-gpio0"
-    assert r["pmgr"] == "DISPEXT1_CPU"
-    assert r["alias"] == "dcpext1"
-    # crossbar input 1, plus the PHY's source-select-offset of 1
-    assert r["source"] == "2"
+    assert r["pmgr"] == "DISPEXT0_CPU"
+    assert r["alias"] == "dcpext0"
+    # crossbar input 0, plus the PHY's source-select-offset of 1
+    assert r["source"] == "1"
     assert r["die"] == "0"
 
 
-def test_another_source(tmp_path):
-    out, r = route(tmp_path, model(), source=4)
+def test_engines_left_off(tmp_path):
+    """The engine need not have been left on: dcp_init() powers it."""
+    out, r = route(tmp_path, model(), powered=[])
     assert r["result"] == "0", out
-    assert r["dcp"] == "/arm-io/dcpext3" and r["source"] == "4" and r["pmgr"] == "DISPEXT3_CPU"
+    assert r["dcp"] == "/arm-io/dcpext0" and r["pmgr"] == "DISPEXT0_CPU", out
 
 
-def test_phy_not_driven(tmp_path):
-    """A PHY that does not respond was not driven: no route, the internal engine stays."""
-    out, r = route(tmp_path, model(), source=-1)
-    assert r["result"] == "-3", out
+def test_an_engine_on_another_domain_is_skipped(tmp_path):
+    out, r = route(tmp_path, model(domains=(1, 0, 0, 0)))
+    assert r["result"] == "0", out
+    assert r["dcp"] == "/arm-io/dcpext1" and r["source"] == "2" and r["pmgr"] == "DISPEXT1_CPU"
 
 
-def test_engine_on_the_source_is_off(tmp_path):
-    out, r = route(tmp_path, model(), powered=["DISPEXT0_CPU", "DISPEXT2_CPU"])
-    assert r["result"] == "-3", out
-
-
-def test_source_below_the_offset(tmp_path):
-    out, r = route(tmp_path, model(), source=0)
-    assert r["result"] == "-5", out
+def test_the_lowest_input_present(tmp_path):
+    out, r = route(tmp_path, model(first=2))
+    assert r["result"] == "0", out
+    assert r["dcp"] == "/arm-io/dcpext2" and r["source"] == "3", out
 
 
 def test_aux_engines_are_not_display_engines(tmp_path):
-    """A source on a DPTX AUX engine's input is no display engine's."""
-    out, r = route(tmp_path, model(), source=6)
+    """Only the DPTX AUX engines and the internal DCP left: no display engine on the crossbar."""
+    out, r = route(tmp_path, model(first=4))
     assert r["result"] == "-5", out
 
 
-def test_the_internal_engine_is_not_on_the_crossbar(tmp_path):
-    """The internal DCP's endpoint (15) is none of the crossbar's inputs."""
-    out, r = route(tmp_path, model(), source=16)
-    assert r["result"] == "-5", out
-
-
-def test_two_engines_on_one_input(tmp_path):
-    out, r = route(tmp_path, model(twin=True))
+def test_two_engines_on_the_lowest_input(tmp_path):
+    out, r = route(tmp_path, model(twin=0))
     assert r["result"] == "-4", out
+
+
+def test_a_second_engine_on_a_higher_input_is_no_ambiguity(tmp_path):
+    out, r = route(tmp_path, model(twin=1))
+    assert r["result"] == "0", out
+    assert r["dcp"] == "/arm-io/dcpext0", out
 
 
 def test_internal_panel_keeps_the_internal_engine(tmp_path):
     """A laptop's disp0 has no "external": its panel stays on the internal engine."""
     out, r = route(tmp_path, model(external=False))
+    assert r["result"] == "-1", out
+
+
+def test_a_phy_the_driver_does_not_drive(tmp_path):
+    """A converter PHY dptx_phy_init() refuses (a T8132 one) keeps the internal engine."""
+    out, r = route(tmp_path, model(phy_compat="dptx-phy,t8132"))
     assert r["result"] == "-1", out
 
 
@@ -303,6 +310,9 @@ def test_display_subsystem_without_dart(tmp_path):
 def test_unterminated_crossbar_inputs(tmp_path):
     """An engine whose input entry runs off the end of the list is not on the crossbar."""
     out, r = route(tmp_path, model(inputs=INPUTS[:12]))
+    assert r["result"] == "0", out
+    assert r["dcp"] == "/arm-io/dcpext0", out
+    out, r = route(tmp_path, model(inputs=INPUTS[:3]))
     assert r["result"] == "-5", out
 
 
@@ -327,9 +337,7 @@ def test_real_adt(tmp_path):
     for d in tree["/arm-io/pmgr"].devices:
         parents = list(d.parents_un.u16id.parents)
         pmgr[d.id2] = (d.name, int(bool(d.flags.no_ps)), parents[0])
-    powered = os.environ.get("AURA_TEST_HDMI_POWERED", "").split(",")
-    source = int(os.environ.get("AURA_TEST_HDMI_SOURCE", "-1"))
-    out, r = route(tmp_path, None, [p for p in powered if p], source=source, pmgr=pmgr, raw=raw)
+    out, r = route(tmp_path, None, [], pmgr=pmgr, raw=raw)
     print(out)
     expect = os.environ.get("AURA_TEST_HDMI_EXPECT")
     if expect:
