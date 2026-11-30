@@ -235,3 +235,13 @@ int main(void)
 }
 '''
     compile_and_run(tmp_path, "smp-forward-rvbar", harness)
+
+
+def test_relay_reserved_after_the_chosen_node():
+    """dt_set_chosen() can install the relay (the S2R mailbox with the secondaries left off), so
+    kboot_prepare_dt() reserves the relay's page only after it."""
+    source = (REPO / "src/kboot.c").read_text()
+    start = source.index("int kboot_prepare_dt(void *fdt)")
+    body = source[start:source.index("\n}\n", start)]
+    assert body.index("if (dt_set_chosen())") < body.index("smp_rvbar_relay()")
+    assert body.index("smp_rvbar_relay()") < body.index("return dt_prepare_t8152()")
