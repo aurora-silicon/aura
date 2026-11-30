@@ -320,7 +320,10 @@ AURA_XTEXT static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kin
                s2r_dcp_full(h0);
     if (kind == 0 && !full && sptm_virt_s2r_dcp_pkt_buftag && (u32)h0 == sptm_virt_s2r_dcp_pkt_buftag) {
         u64 w2, pa2 = s2r_dcp_pa(d, off + 16);
-        full = pa2 && sptm_virt_peek64(pa2, &w2) && (w2 >> 32) == sptm_virt_s2r_dcp_pkt_bufobj;
+        /* OBJ 0xffffffff: every object except 0x0e (fw27 BICS history, 18k chunks) */
+        full = pa2 && sptm_virt_peek64(pa2, &w2) &&
+               ((w2 >> 32) == sptm_virt_s2r_dcp_pkt_bufobj ||
+                (sptm_virt_s2r_dcp_pkt_bufobj == 0xffffffff && (w2 >> 32) != 0x0e));
         if (full)
             s2r_samp(idx, d, a2i);
     }
