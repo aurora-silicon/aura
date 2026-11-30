@@ -152,7 +152,6 @@ def test_apply_relr_matches_unpacked_relocations(tmp_path, kind):
     image = raw(tmp_path, elf, "packed")
     assert len(image) >= sym["unaligned"] + 8
 
-    base = 0x40000000
     words = ",".join(f"{{{off:#x}u, {addend:#x}u}}" for off, addend in sorted(expected.items()))
     harness = r'''
 #include <assert.h>
@@ -165,11 +164,10 @@ static void debug_putc(char c) { (void)c; abort(); }
 ''' + production() + r'''
 static const unsigned char file[] = {''' + ",".join(str(b) for b in image) + r'''};
 static const struct { uint64_t off, addend; } expected[] = {''' + words + r'''};
-#define BASE ''' + f"{base:#x}" + r'''ULL
 int main(void)
 {
-    /* Run the image at BASE: the buffer holds it at its offsets, and the relocations write
-       BASE + addend; the buffer's own address is added back for the host. */
+    /* The buffer holds the image at its offsets and is its base: each relocated word must hold
+       the buffer's address + addend. */
     unsigned char *mem = aligned_alloc(0x4000, (sizeof(file) + 0x3fff) & ~0x3fffUL);
     assert(mem);
     memcpy(mem, file, sizeof(file));
@@ -194,8 +192,51 @@ int main(void)
             fprintf(stderr, "byte %#zx changed\n", i);
             return 1;
         }
-    (void)BASE;
     return 0;
 }
 '''
     compile_and_run(tmp_path, f"relr-{kind}", harness)
+
+
+def identity_image(addend):
+    return IMAGE.replace("    .quad target + 0x40\n", f"    .quad target + {addend:#x}\n")
+
+
+@pytest.mark.skipif(not (NM and READELF and OBJCOPY), reason="needs nm, readelf and objcopy")
+@pytest.mark.parametrize("kind", ["gnu", "lld"])
+def test_proxyclient_tells_builds_with_other_addends_apart(tmp_path, kind):
+    """proxyclient's loadobjs.py must refuse an ELF that is not the running image even when the
+    relocation tables match: two links that differ only in one packed pointer's addend."""
+    from proxyclient.aura.loadobjs import image_mismatch
+
+    linker = LINKERS[kind]
+    if not linker:
+        pytest.skip(f"no {kind} AArch64 linker")
+    links = {}
+    for addend in (0x40, 0x44):
+        work = tmp_path / f"a{addend:x}"
+        work.mkdir()
+        saved, test_rela_layout.IMAGE = test_rela_layout.IMAGE, identity_image(addend)
+        try:
+            obj = test_rela_layout.assemble(work)
+        finally:
+            test_rela_layout.IMAGE = saved
+        elf = work / "image.elf"
+        result = subprocess.run([linker, "-T", str(REPO / "aura-raw.ld"), *ldflags(), "-o", str(elf), str(obj)],
+                                cwd=REPO, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        links[addend] = (elf, symbols(elf), raw(work, elf, "image"), IGNORED not in result.stderr)
+
+    (elf, sym, image, packs), (other_elf, other_sym, other_image, _) = links[0x40], links[0x44]
+    assert sym == other_sym and sym["_build_id_end"] - sym["_build_id_start"] >= 36
+
+    def reader(data):
+        return lambda addr, size: data[addr:addr + size]
+
+    if packs:
+        # The case: the slot is packed, so both relocation tables are the same bytes.
+        for start, end in (("_rela_start", "_rela_end"), ("_relr_start", "_relr_end")):
+            assert image[sym[start]:sym[end]] == other_image[sym[start]:sym[end]]
+    assert image_mismatch(str(elf), sym, reader(image), OBJCOPY) is None
+    assert image_mismatch(str(elf), sym, reader(other_image), OBJCOPY) == \
+        (".note.gnu.build-id" if packs else ".rela.dyn")

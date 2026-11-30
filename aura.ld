@@ -154,6 +154,17 @@ SECTIONS {
         *(.rodata.*)
         . = ALIGN(8);
     } :rodata
+    /*
+     * The linker's build ID (--build-id): proxyclient/aura/loadobjs.py checks with it that the
+     * ELF it was given is the image that runs. A packed relocation keeps its addend in the word it
+     * relocates, which the image may change at run time, so two builds can have the same
+     * relocation tables and different pointers.
+     */
+    .note.gnu.build-id : {
+        _build_id_start = .;
+        *(.note.gnu.build-id)
+        _build_id_end = .;
+    } :rodata
     .rela.dyn : {
         _rela_start = .;
         *(.rela)
