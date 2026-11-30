@@ -105,6 +105,7 @@ extern u64 relocated_from;
 
 int dt_set_gpu(void *dt);
 int dt_set_display_handoff(void *dt);
+void dt_set_display_scanout(const char *adt_dcp);
 
 u64 kboot_ram_base(void)
 {
@@ -10637,7 +10638,9 @@ static int dt_set_display(void)
                os_firmware.string);
         return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6050")) {
-        /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel. */
+        /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel,
+         * or the external engine this stage scanned out on. */
+        dt_set_display_scanout(display_scanout_dcp());
         return dt_set_display_handoff(dt);
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
         /* Fail-soft: internal DCP, then each external DCP in its own transaction. */

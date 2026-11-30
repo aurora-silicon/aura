@@ -5169,6 +5169,7 @@ static struct {
     bool ext;
     const struct fw_version_info *dcp_fw; /* the version the DCP nodes get */
     bool headless;                        /* no panel: t6050_headless_handoff() */
+    bool scanout;  /* the headless engine is the one this stage scanned out on */
     bool prewired; /* clocks and bandwidth scratch prewired: t6050_prewired() */
 } t6050;
 
@@ -6648,7 +6649,8 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
  * that image too.
  *
  * The board is chosen by that property, not by name: this returns the engine whose display DART
- * (by the ADT's dart-dispextN) is the display subsystem's only one, or -1.
+ * (by the ADT's dart-dispextN) is the display subsystem's only one, or -1. An engine this stage
+ * scanned out on itself comes first (t6050_scanout_engine()).
  */
 static T6050_TEXT int t6050_headless_engine(void *dt)
 {
@@ -6669,6 +6671,77 @@ static T6050_TEXT int t6050_headless_engine(void *dt)
             return n;
     }
     return -1;
+}
+
+/* The ADT path of the DCP this stage's own modeset scanned out on (dt_set_display_scanout()) */
+static const char *t6050_scanout_dcp;
+
+void dt_set_display_scanout(const char *adt_dcp)
+{
+    t6050_scanout_dcp = adt_dcp;
+}
+
+/*
+ * The external engine this stage's own completed modeset scanned out on (the HDMI port's
+ * engine, display_route.h), or -1. It takes the boot framebuffer over whichever engine's display
+ * DART the device tree gave the display subsystem: on the J775c that is dcpext0's (rear USB-C),
+ * while HDMI scans out on dcpext1.
+ */
+static T6050_TEXT int t6050_scanout_engine(void)
+{
+    char a[24];
+
+    if (!t6050_scanout_dcp)
+        return -1;
+    for (int n = 0; n < T6050_ENGINES; n++) {
+        snprintf(a, sizeof(a), "/arm-io/dcpext%d", n);
+        if (!strcmp(a, t6050_scanout_dcp))
+            return n;
+    }
+    return -1;
+}
+
+/*
+ * The scanout engine's display DART (ADT dart-dispextN) in the display subsystem's iommus, added
+ * with stream 0 when the device tree gave the subsystem another engine's, so that the subsystem's
+ * DMA view is the pipe that scans the framebuffer out.
+ */
+static T6050_TEXT int t6050_scanout_iommu(void *dt, int engine)
+{
+    char a[40];
+    u64 base;
+    int len = 0;
+
+    snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", engine);
+    int disp = kboot_fdt_path_exact(dt, t6050.path[T6050_DISP]);
+    int dart = t6050_adt_reg(a, 0, &base, NULL) ? -1 : t6050_node_at(dt, "apple,t8110-dart", base);
+    u32 ph = dart < 0 ? 0 : fdt_get_phandle(dt, dart);
+    const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", &len);
+    if (!ph || !io || len % 8)
+        bail("dcpext%d: no %s node, or no display subsystem iommus\n", engine, a);
+    for (int i = 0; i < len / 4; i += 2)
+        if (fdt32_ld(&io[i]) == ph)
+            return 0;
+    fdt32_t add[2] = {cpu_to_fdt32(ph), 0};
+    if (fdt_appendprop(dt, disp, "iommus", add, sizeof(add)))
+        return -1;
+    dlog("dcpext%d: its display DART added to the display subsystem\n", engine);
+    return 0;
+}
+
+/* The boot framebuffer's simple-framebuffer node names the engine that scans it out */
+static T6050_TEXT int t6050_scanout_simplefb(void *dt, int node)
+{
+    char path[48];
+    u32 ph = fdt_get_phandle(dt, node);
+
+    if (!ph && (fdt_generate_phandle(dt, &ph) || fdt_setprop_u32(dt, node, "phandle", ph)))
+        return -1;
+    snprintf(path, sizeof(path), "/chosen/framebuffer@%lx", kboot_fb_base());
+    int fb = kboot_fdt_path_exact(dt, path);
+    if (fb < 0 || fdt_node_check_compatible(dt, fb, "simple-framebuffer"))
+        bail("no %s simple-framebuffer\n", path);
+    return fdt_setprop_u32(dt, fb, "display", ph);
 }
 
 /* The display subsystem, that engine's image, /vram: the engine */
@@ -6716,18 +6789,22 @@ static T6050_TEXT int t6050_headless_publish(void *dt, int engine, u64 vram, u64
             fdt_setprop(dt, kboot_fdt_path_exact(dt, users[i]), "memory-region-names",
                         "framebuffer", sizeof("framebuffer")))
             return -1;
+    if (t6050.scanout && (t6050_scanout_iommu(dt, engine) ||
+                          t6050_scanout_simplefb(dt, kboot_fdt_path_exact(dt, path))))
+        return -1;
     if (t6050_setprop(dt, T6050_DISP, "status", "okay", sizeof("okay")))
         return -1;
     return t6050_setprop(dt, -1, T6050_STATUS, "published", sizeof("published"));
 }
 
 /* Any failure leaves every display node disabled: the boot framebuffer keeps the display */
-static T6050_TEXT void t6050_headless_handoff(void *dt, int engine)
+static T6050_TEXT void t6050_headless_handoff(void *dt, int engine, bool scanout)
 {
     u64 vram, vram_size;
 
     memset(&t6050, 0, sizeof(t6050));
     t6050.headless = true;
+    t6050.scanout = scanout;
     engine = t6050_headless_check(dt, engine, &vram, &vram_size);
     void *scratch = engine < 0 ? NULL : dcp6_scratch(dt);
     if (scratch && (t6050_ext_one(scratch, engine) ||
@@ -6769,8 +6846,10 @@ int dt_set_display_handoff(void *dt)
         int engine;
         if (fdt_get_alias(dt, "dcp") && fdt_get_alias(dt, "disp0"))
             t6050_handoff(dt, false);
+        else if ((engine = t6050_scanout_engine()) >= 0)
+            t6050_headless_handoff(dt, engine, true);
         else if ((engine = t6050_headless_engine(dt)) >= 0)
-            t6050_headless_handoff(dt, engine);
+            t6050_headless_handoff(dt, engine, false);
         else if (t6050_prewired(dt))
             t6050_handoff(dt, true);
         else
