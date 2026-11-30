@@ -1003,23 +1003,25 @@ static void sc_publish_dump(void *dt)
 
 static void sc_t6034(void *dt)
 {
-    static u8 before[1 << 21];
     world(&(struct opts){0});
     chip_id = T6034;
-    /* J514M and J516M are admitted; an unknown T6034 board must stay untouched */
+    /*
+     * No board list: a T6034 board no table names gets the T6034 profile (t6034_tree()). With no
+     * switch set nothing is armed: no register is written, the GPU is neither read nor measured
+     * and its node is disabled, and nothing is published under the T6031 names.
+     */
     static const char compat[] = "apple,j999\0apple,t6034\0apple,arm-platform";
     assert(!fdt_setprop(dt, 0, "compatible", compat, sizeof(compat)));
-    memcpy(before, dt, fdt_totalsize(dt));
     assert(pmgr_init() == 0);
     memcpy(snap, regs, sizeof(regs));
     nsnap = nregs;
-    /* kboot.c sends no apple,t6034 tree to the handoff; it is called here to show it does nothing
-     */
     boot(dt);
-    check(!memcmp(before, dt, fdt_totalsize(before)), "T6034: the device tree is unchanged");
     check(!nwrites && !gpu_reads, "T6034: no register written, no GPU register read");
-    check(!log_has("ADT: GPU: unsupported chip!") && !log_has("FDT: GPU: T6034"),
-          "T6034: an unknown board returns quietly from the J514M/J516M GPU path");
+    check(strcmp(status_of(dt, GPU), "okay"), "T6034: the gpu node is not enabled");
+    check(!log_has("ADT: GPU: unsupported chip!") && !log_has("FDT: GPU: T6034 identity"),
+          "T6034: an unarmed board is not measured");
+    check(!marked(dt, DCP) && !marked(dt, DISP), "T6034: nothing under the T6031 marker");
+    check(node_at(dt, ID_NODE) < 0 && node_at(dt, IMG) < 0, "T6034: no T6031 GPU nodes");
 }
 
 static void sc_other_board(void *dt)

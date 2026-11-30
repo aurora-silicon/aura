@@ -18,18 +18,15 @@ bool t6031_board(const void *dt)
             !fdt_node_check_compatible(dt, 0, "apple,j516c"));
 }
 
-/* T6034 support is scoped to J514M, independently of T6031. */
-bool t6034_board(const void *dt)
+/*
+ * T6034 (M3 Max with the 14-core CPU and 30-core GPU: J514M, J516M): chip T6034 by the ADT and a
+ * T6034 device tree. No board list: everything behind this is checked against the ADT (the DCP
+ * image and segments, the PMP interrupts and DART, the GPU's /arm-io/sgx window and its powered
+ * identity), and every T6034 board publishes under the one asahi,t6034-* namespace.
+ */
+bool t6034_tree(const void *dt)
 {
-    return chip_id == T6034 && !fdt_node_check_compatible(dt, 0, "apple,t6034") &&
-           !fdt_node_check_compatible(dt, 0, "apple,j514m");
-}
-
-/* Keep J516M's tested display/PMP namespace separate from J514M's. */
-bool j516m_board(const void *dt)
-{
-    return chip_id == T6034 && !fdt_node_check_compatible(dt, 0, "apple,t6034") &&
-           !fdt_node_check_compatible(dt, 0, "apple,j516m");
+    return chip_id == T6034 && !fdt_node_check_compatible(dt, 0, "apple,t6034");
 }
 
 /*
@@ -75,12 +72,12 @@ void dt_t6031_fw_uuids(void *dt)
 {
     char list[ARRAY_SIZE(fw_nubs) * 48];
     int len = 0, found = 0;
-    bool t6031 = t6031_board(dt), t6034 = t6034_board(dt);
+    bool t6031 = t6031_board(dt), t6034 = t6034_tree(dt);
     const char *property = t6034 ? "asahi,t6034-fw-uuids" : FW_UUIDS_PROP;
 
-    if (!t6031 && !t6034 && !j516m_board(dt) && !t6032_board(dt))
+    if (!t6031 && !t6034 && !t6032_board(dt))
         return;
-    const char *tag = (t6034 || j516m_board(dt)) ? "T6034" : t6031 ? "T6031" : "T6032";
+    const char *tag = t6034 ? "T6034" : t6031 ? "T6031" : "T6032";
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen < 0 || fdt_getprop(dt, chosen, property, NULL))
         return;
@@ -122,7 +119,7 @@ void dt_t6031_fw_uuids(void *dt)
  * No T6032 (J575D) board check here: its 27.0.1 ADT has 20 /arm-io/mcc reg entries (3 header
  * windows, then 8 MCC instances per die), so the 16-entry mcc-reg cap would silently drop the
  * last four die-1 windows, and /arm-io/disp0 does not exist on the Studio (no clock facts).
- * The T6031 ADT's 11 and T6034 ADT's 9 entries fit; a T6034 gets a separate facts node.
+ * The T6031 ADT's 11 and the J514M T6034 ADT's 9 entries fit; a T6034 gets asahi,t6034-facts.
  */
 
 /* disp0's clock ids and the frequency of each in /arm-io clock-frequencies (0: not there) */
@@ -152,9 +149,9 @@ void dt_t6031_facts(void *dt)
     u32 id[FACTS_CLOCKS], freq[FACTS_CLOCKS];
     int path[8], nmcc = 0;
 
-    bool t6034 = t6034_board(dt);
+    bool t6034 = t6034_tree(dt);
     const char *node_name = t6034 ? "asahi,t6034-facts" : FACTS_NODE;
-    if (!t6031_board(dt) && !t6034 && !j516m_board(dt))
+    if (!t6031_board(dt) && !t6034)
         return;
     int nclk = facts_clocks(id, freq);
     for (int i = 0; i < nclk; i++) {

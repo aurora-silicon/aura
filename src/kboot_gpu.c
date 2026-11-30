@@ -2151,7 +2151,10 @@ static const struct g15_soc g15_soc_t6031 = {
     .calc_power = calc_power_t6031_standin,
 };
 
-/* J514M/J516M: four physical G15C clusters, with enabled cores read from the fuses. */
+/*
+ * T6034 (every board: J514M, J516M): four physical G15C clusters; the enabled cores come from the
+ * bounded powered identity probe (dt_measure_gpu_t6034()), not from the fuses.
+ */
 static const struct g15_soc g15_soc_t6034 = {
     .chip = T6034,
     .name = "T6034",
@@ -2870,22 +2873,21 @@ static int dt_measure_gpu_t6034(void *dt)
     struct t6031_probe p;
     int path[8], gpu;
     u64 size;
-    if (!t6034_board(dt) && !j516m_board(dt))
-        return 0;
     gpu = fdt_path_offset(dt, "gpu");
     if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6034"))
         return 0;
     /*
-     * Only the GPU switch decides, as on T6031: chosen.asahi,m3-defaults=0 withholds the default
-     * but keeps an owner's own asahi,t6034-gpu=1. kboot.c handles a lost config line.
+     * The caller, dt_set_gpu_t6034(), has already required chosen.asahi,t6034-gpu=1 (g15_optin();
+     * after a lost config line dt_set_m3_defaults() has dropped every asahi,t6034- line).
+     * The probe reads the GPU at the ADT's own /arm-io/sgx window (no other chip's base), and
+     * only when the device tree's gpu "sgx" reg is that same window, before anything is powered.
      */
-    int chosen = fdt_path_offset(dt, "/chosen"), len;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t6034-gpu", &len);
-    if (opt && (len != 2 || opt[0] != '1' || opt[1]))
-        return 0;
+    int chosen;
+    u64 dt_sgx;
     if (adt_path_offset_trace(adt, "/arm-io/sgx", path) < 0 ||
-        adt_get_reg(adt, path, "reg", 0, &p.sgx_base, &size) < 0 || p.sgx_base != T6031_SGX_BASE ||
-        size < G15_SGX_CORE_MASK + 12 || t6031_closure_get("/arm-io/sgx", &p.closure) ||
+        adt_get_reg(adt, path, "reg", 0, &p.sgx_base, &size) < 0 || !p.sgx_base ||
+        size < G15_SGX_CORE_MASK + 12 || g15_dt_reg_by_name(dt, gpu, "sgx", &dt_sgx) ||
+        dt_sgx != p.sgx_base || t6031_closure_get("/arm-io/sgx", &p.closure) ||
         t6031_identity_node_named(dt, p.closure.n, node_name) < 0) {
         printf("FDT: GPU: T6034 measurement prerequisites failed; no power-on\n");
         return 0;
@@ -2917,12 +2919,12 @@ static int dt_measure_gpu_t6034(void *dt)
     return 0;
 }
 
-/* Exact T6034 board and owner choice, then the measured G15C handoff. */
+/* Any T6034 tree (no board list) and the owner's choice, then the measured G15C handoff. */
 static int dt_set_gpu_t6034(void *dt)
 {
     g15_g15c_fw = NULL;
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
-    if (!t6034_board(dt) && !j516m_board(dt))
+    if (!t6034_tree(dt))
         return 0;
     if (!g15_optin(dt, g15_soc_t6034.optin)) {
         g15_disable(dt);

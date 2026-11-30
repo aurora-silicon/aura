@@ -427,8 +427,13 @@ static u32 ttbr_of(u64 l1)
 #define TB         0x10000000000ULL
 static bool fw25;
 static bool fw27;
+static bool t6034_world; /* t6034-* scenarios: the nub names a T6034 image */
+/* T6034: the 14.7 DCP image measured on a J514M, and a made-up 27.2 one (no 27.2 pin) */
+#define T6034_UUID_14_7    "F493F03E-CC40-3D89-9A08-5F259BA2B246"
+#define T6034_UUID_27_TEST "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
 #define J613_UUID                                                                                  \
-    (fw25   ? "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"                                                \
+    (t6034_world ? (fw27 ? T6034_UUID_27_TEST : T6034_UUID_14_7)                                   \
+     : fw25      ? "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"                                          \
      : fw27 ? "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"                                                \
             : "90F849E1-B422-367E-B389-50246F8DEC47")
 #define HANDOFF (fw25 ? "apple,j613-25g83-mapping-handoff" : "apple,t8122-handoff")
@@ -1032,6 +1037,16 @@ int main(int argc, char **argv)
     bool t6030 = !strncmp(sc, "t6030-", 6);
     if (t6030)
         sc += 6;
+    /*
+     * t6034-<scenario>: the T6034 profile on the J613-shaped ADT (it takes every address, DVA
+     * window and segment from the ADT, so this ADT serves) with chip T6034 and a T6034 tree.
+     */
+    bool t6034 = !strncmp(sc, "t6034-", 6);
+    if (t6034)
+        sc += 6;
+    bool t6034_unlisted = t6034 && !strcmp(sc, "publish-unlisted-board");
+    if (t6034_unlisted)
+        sc = "publish";
     fw27 = !strcmp(sc, "publish-27_2") || !strcmp(sc, "publish-27_2-unlisted-board") ||
            !strcmp(sc, "27_2-owner-disabled") || !strcmp(sc, "27_2-m3-defaults-off") ||
            !strcmp(sc, "27_2-config-lost");
@@ -1039,7 +1054,7 @@ int main(int argc, char **argv)
     bool owner_disabled = !strcmp(sc, "27_2-owner-disabled");
     bool m3_defaults_off = !strcmp(sc, "27_2-m3-defaults-off");
     bool lost_cfg = !strcmp(sc, "27_2-config-lost");
-    fw25 = !t6030 && !fw27 && getenv("J613_25G83") != NULL;
+    fw25 = !t6030 && !t6034 && !fw27 && getenv("J613_25G83") != NULL;
     struct opts o = {0};
     bool publish = true;
     config_lost = lost_cfg;
@@ -1073,10 +1088,6 @@ int main(int argc, char **argv)
     } else if (!strcmp(sc, "power-off")) {
         o.armed = o.power_off = true;
         publish = false;
-    } else if (!strcmp(sc, "other-board")) {
-        /* armed on a T8122 board outside dcp_boards_t8122 (the fixture's root says which) */
-        o.armed = true;
-        publish = false;
     } else if (!strcmp(sc, "missing-clock") || !strcmp(sc, "wrong-os") ||
                !strcmp(sc, "missing-profile")) {
         o.armed = true;
@@ -1094,10 +1105,18 @@ int main(int argc, char **argv)
     if (fdt_open_into(in, dt, fdt_totalsize(in) + 128 * 1024))
         return 2;
 
+    /* 14.7: the image measured on a J514M; 27.2: none pinned, any well-formed ADT uuid */
+    t6034_world = t6034;
     if (t6030)
         world_t6030(&o);
     else
         world_j613(&o);
+    if (t6034)
+        chip_id = T6034;
+    if (t6034_unlisted) {
+        const char compat[] = "apple,j999\0apple,t6034";
+        fdt_setprop(dt, 0, "compatible", compat, sizeof(compat));
+    }
     if (fw25) {
         os_firmware = (struct fw_version_info){V26_6_2, "26.6.2", {26, 6, 2}, 3, "mBoot-18000.161.10"};
         int dcp = fdt_path_offset(dt, "dcp");
@@ -1154,12 +1173,11 @@ int main(int argc, char **argv)
         fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcpext0", "/soc/dcp@2d2c00000");
         fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t6030-dcpext", "1");
     }
+    const char *optin = t6030 ? "asahi,t6030-dcp" : t6034 ? "asahi,t6034-dcp" : "asahi,t8122-dcp";
     if (o.armed)
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"),
-                           t6030 ? "asahi,t6030-dcp" : "asahi,t8122-dcp", "1");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), optin, "1");
     if (owner_disabled)
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"),
-                           t6030 ? "asahi,t6030-dcp" : "asahi,t8122-dcp", "0");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), optin, "0");
     if (m3_defaults_off)
         fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,m3-defaults", "0");
 
@@ -1179,10 +1197,29 @@ int main(int argc, char **argv)
     fflush(stdout);
     check(ret == 0, "dt_set_display_handoff() returns 0");
     check(exc_count == 0, "no MMIO access faulted");
-    if (!o.armed && !t6030)
+    if (!o.armed && !t6030 && !(t6034 && fw27))
         check(mmio_writes == 0, "unarmed: no MMIO write");
 
-    if (t6030) {
+    if (t6034) {
+        int dcp = fdt_path_offset(dt, "dcp"), disp = fdt_path_offset(dt, "disp0"), len;
+        const fdt32_t *marker = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,t6034-handoff", &len);
+        const char *uuid = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,firmware-uuid", NULL);
+        const char *want = fw27 ? T6034_UUID_27_TEST : T6034_UUID_14_7;
+        if (publish) {
+            check(marker && len == 4 && fdt32_ld(marker) == 1, "T6034 handoff published");
+            check(uuid && !strcmp(uuid, want), "T6034 dcp apple,firmware-uuid is %s", want);
+            check(fdt_getprop(dt, dcp, "memory-region", NULL) != NULL, "T6034 dcp memory-region");
+        } else {
+            check(!marker && (dcp < 0 || !fdt_getprop(dt, dcp, "memory-region", NULL)),
+                  "T6034 refused: no marker, no memory-region");
+        }
+        check(dcp >= 0 && disp >= 0 && status_is(dt, dcp, "disabled") &&
+                  status_is(dt, disp, "disabled"),
+              "T6034 dcp and display still disabled");
+        check(!fdt_getprop(dt, dcp, "apple,t6031-handoff", NULL) &&
+                  !fdt_getprop(dt, dcp, "apple,t8122-handoff", NULL),
+              "T6034: no T6031 or T8122 marker");
+    } else if (t6030) {
         /* The 14.7 output is compared separately by tests/run-t6031-unchanged.sh. */
         if (fw27 && publish) {
             int dcp = fdt_path_offset(dt, "dcp"), len;

@@ -165,25 +165,28 @@ int main(void)
     assert(entries() == 2 && defaults() == 2 && chosen_is_default[0] && chosen_is_default[1]);
     assert(slot("asahi,t6031-dcp") == 0 && slot("asahi,t6031-gpu") == 1);
 
-    /* J514C, J514M and J516M get the display default only (their GPU power inputs are
-       stand-ins); other Maxes, mismatched roots, unknown boards, a board without its SoC,
+    /* Every other T8122, T6031 and T6034 board gets its SoC's display default only (no board
+       list: the display handoff admits it from the ADT; the GPU power inputs would be
+       stand-ins): the J514C, J514M, J516M, the J433 iMac and boards no table names. The SoC is
+       the tree's root compatible. A T6030 board outside the Pro list, a board without its SoC,
        M1/M2: untouched */
     RESET(J514C); assert(!run()); expect_only(max, 1); assert(entries() == 1);
     RESET(J514M); assert(!run()); expect_only(max14, 1); assert(entries() == 1);
     RESET(J516M); assert(!run()); expect_only(max14, 1); assert(entries() == 1);
-    UNTOUCHED(J433);
+    RESET(J433); assert(!run()); expect_only(air, 1); assert(entries() == 1);
+    RESET("apple,j999\0apple,t8122\0apple,arm-platform"); assert(!run()); expect_only(air, 1);
+    RESET("apple,j516s\0apple,t8122\0apple,arm-platform"); assert(!run()); expect_only(air, 1);
+    RESET("apple,j999\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);
+    RESET("apple,j516m\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);
+    RESET("apple,j516s\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);
+    RESET("apple,j516c\0apple,t6034\0apple,arm-platform"); assert(!run()); expect_only(max14, 1);
+    RESET("apple,j999\0apple,t6034\0apple,arm-platform"); assert(!run()); expect_only(max14, 1);
     UNTOUCHED("apple,j504\0apple,arm-platform");
     UNTOUCHED("apple,j504\0apple,t6030\0apple,arm-platform");
-    UNTOUCHED("apple,j516m\0apple,t6031\0apple,arm-platform");
     UNTOUCHED("apple,j516m\0apple,arm-platform");
-    UNTOUCHED("apple,j516c\0apple,t6034\0apple,arm-platform");
     UNTOUCHED("apple,j516c\0apple,arm-platform");
-    UNTOUCHED("apple,j516s\0apple,t6031\0apple,arm-platform");
-    UNTOUCHED("apple,j999\0apple,t6031\0apple,arm-platform");
     UNTOUCHED("apple,j999\0apple,t6030\0apple,arm-platform");
-    UNTOUCHED("apple,j999\0apple,t8122\0apple,arm-platform");
     UNTOUCHED("apple,j613\0apple,arm-platform");
-    UNTOUCHED("apple,j516s\0apple,t8122\0apple,arm-platform");
     UNTOUCHED(J293);
     UNTOUCHED("apple,j413\0apple,t8112\0apple,arm-platform");
 
@@ -626,11 +629,12 @@ def test_the_j516c_defaults_are_the_switches_the_t6031_entries_read():
     assert '"apple,j516c"' in boards
     assert '"apple,j514c"' not in boards
     assert "#ifdef" not in boards
-    j514c = between(kboot, "static const char *const m3_max_j514c_boards[]", "NULL};")
-    assert '"apple,j514c"' in j514c
+    # every other T6031 board (the J514C): the display default only, no board list
+    assert "m3_max_j514c_boards" not in kboot
     assert 'm3_max_display_switches[] = {"asahi,t6031-dcp", NULL};' in kboot
-    assert ('{"apple,t6031", m3_max_j514c_boards, m3_max_display_switches, false, '
-            'm3_max_graphics},') in kboot
+    assert '{"apple,t6031", NULL, m3_max_display_switches, false, m3_max_graphics},' in kboot
+    assert (kboot.index('{"apple,t6031", m3_max_boards, m3_max_switches') <
+            kboot.index('{"apple,t6031", NULL, m3_max_display_switches'))
     assert "J514C_BRINGUP" not in (ROOT / "Makefile").read_text()
     assert 'm3_max_switches[] = {"asahi,t6031-dcp", "asahi,t6031-gpu", NULL};' in kboot
     display = between(handoff, "static const struct dcp_soc dcp_soc_t6031 = {", "};")
@@ -650,7 +654,8 @@ def test_the_defaults_path_only_edits_the_chosen_table():
     compatible and edit the chosen table"""
     source = (ROOT / "src/kboot.c").read_text()
     allowed = {"dt_drop_m3_defaults", "dt_drop_m3_graphics", "kboot_chosen_param",
-               "kboot_set_chosen", "kboot_delete_chosen", "fdt_node_check_compatible", "printf",
+               "kboot_set_chosen", "kboot_delete_chosen", "fdt_node_check_compatible", "fdt_getprop",
+               "printf",
                "strcmp", "strncmp", "strlen", "sizeof", "while", "for", "if"}
     for name, signature in (("dt_set_m3_defaults", "static int dt_set_m3_defaults(void)\n{"),
                             ("dt_drop_m3_defaults", "static void dt_drop_m3_defaults(void)\n{"),
@@ -672,8 +677,8 @@ int main(void) {
     RESET(J516C); assert(!run()); expect_only(max, N(max));
     RESET(J514M); assert(!run()); expect_only(max14, 1);
     RESET(J516M); assert(!run()); expect_only(max14, 1);
-    RESET("apple,j514c\0apple,t6034\0apple,arm-platform");
-    assert(!run()); expect_none();
+    RESET("apple,j514c\0apple,t6034\0apple,arm-platform");    /* the tree's SoC decides */
+    assert(!run()); expect_only(max14, 1);
     RESET(J514C); assert(!kboot_set_chosen("asahi,t6031-gpu", "0"));
     assert(!run()); assert(armed("asahi,t6031-dcp"));
     assert(!armed("asahi,t6031-gpu"));
@@ -702,8 +707,8 @@ def test_j514m_j516m_normal_build_and_independent_owner_optouts(tmp_path):
 int main(void) {
     RESET(J514M); assert(!run()); expect_only(max14, 1);
     RESET(J516M); assert(!run()); expect_only(max14, 1);
-    RESET("apple,j514m\0apple,t6031\0apple,arm-platform");
-    assert(!run()); expect_none();
+    RESET("apple,j514m\0apple,t6031\0apple,arm-platform");    /* the tree's SoC decides */
+    assert(!run()); expect_only(max, 1);
     RESET(J514M); assert(!kboot_set_chosen("asahi,t6034-gpu", "0"));
     assert(!run()); assert(armed("asahi,t6034-dcp") && !armed("asahi,t6034-gpu"));
     RESET(J514M); assert(!kboot_set_chosen("asahi,t6034-dcp", "0"));

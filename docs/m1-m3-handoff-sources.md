@@ -65,6 +65,16 @@ Repository links for these source revisions are
   display over is the kernel's decision; one that does not leaves the boot
   framebuffer. Its `__OS_LOG` reservations are made on every J514C or J516C
   boot without it.
+* T6034 (J514M, J516M, any T6034 board) has one profile and one namespace,
+  `asahi,t6034-*` and `apple,t6034-*`, with no board list: the display handoff
+  takes every address, DVA window and segment from the ADT and admits the board
+  by its DCP image (14.7: the image measured on a J514M; 27.2: the running
+  image's ADT uuid, for the kernel to decide), the PMP values are passed only
+  when the ADT's PMP interrupts and `dart-pmp` reg are where the kernel puts
+  them, and the GPU identity probe reads the ADT's `/arm-io/sgx` window, which
+  the device tree's `gpu` reg must match. `dt_set_m3_defaults()` sets
+  `asahi,t6034-dcp=1` only; the GPU stays off unless the owner writes
+  `chosen.asahi,t6034-gpu=1`.
 * The T8122 external marker is u32 equal to 1, published last after reservations
   and firmware version. Suppliers and routes stay disabled for the kernel gate.
   The known external-display kernel contract requires firmware-compat 14,7,0.

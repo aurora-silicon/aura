@@ -39,18 +39,22 @@ BOARDS = {
     "j514c": ("J514C", "apple,j514c;apple,t6031;apple,arm-platform"),
     "j514m": ("J514M", "apple,j514m;apple,t6034;apple,arm-platform"),
     "j516m": ("J516M", "apple,j516m;apple,t6034;apple,arm-platform"),
+    # No board list: a T6034 board no table names gets the same T6034 profile
+    "t6034x": ("J999", "apple,j999;apple,t6034;apple,arm-platform"),
     "j293": ("J293", "apple,j293;apple,t8103;apple,arm-platform"),
 }
 CHIP = {"j613": "8122", "j615": "8122", "j504": "8122", "j433": "8122", "j514s": "6030", "j516s": "6030", "j516c": "6031",
-        "j514c": "6031", "j514m": "6034", "j516m": "6034", "j293": "8103"}
+        "j514c": "6031", "j514m": "6034", "j516m": "6034", "t6034x": "6034", "j293": "8103"}
 FAMILY = {"j613": ("asahi,t8122-", "asahi,j613-", "asahi,j615-"),
           "j615": ("asahi,t8122-", "asahi,j613-", "asahi,j615-"),
           "j504": ("asahi,t8122-", "asahi,j613-", "asahi,j615-"),
+          "j433": ("asahi,t8122-", "asahi,j613-", "asahi,j615-"),
           "j514s": ("asahi,t6030-",),
           "j516s": ("asahi,t6030-",),
           "j516c": ("asahi,t6031-",),
           "j514m": ("asahi,t6034-",),
-          "j516m": ("asahi,t6034-",)}
+          "j516m": ("asahi,t6034-",),
+          "t6034x": ("asahi,t6034-",)}
 M3_LINES = ("asahi,t8122-", "asahi,t6030-", "asahi,t6031-", "asahi,t6034-")
 MAX_GPU = "asahi,t6031-gpu"
 MAX_DCP = "asahi,t6031-dcp"
@@ -201,8 +205,7 @@ static int dt_measure_gpu_t6034(void *d)
     return 0;
 }
 ''' + function(t6031, "bool t6031_board(const void *dt)\n{") + \
-        function(t6031, "bool t6034_board(const void *dt)\n{") + \
-        function(t6031, "bool j516m_board(const void *dt)\n{") + \
+        function(t6031, "bool t6034_tree(const void *dt)\n{") + \
         function(gpu, "static bool g15_optin(") + \
         function(gpu, "static int dt_set_gpu_t8122_select(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6031(void *dt)\n{") + \
@@ -488,7 +491,7 @@ def graphics_off(r, board="j613"):
         assert r.select == "reservation-only", r.stdout
     if board == "j516c":                      # no image read, no identity probe, GPU node disabled
         assert r.select == "t6031-disabled" and not r.probes, r.stdout
-    if board in ("j514m", "j516m"):           # no measurement, GPU node disabled
+    if board in ("j514m", "j516m", "t6034x"):  # no measurement, GPU node disabled
         assert r.select == "t6034-disabled" and not r.probes, r.stdout
 
 
@@ -506,10 +509,12 @@ def test_no_config_gets_the_whole_air_recipe(tools, build, board):
     assert set(AIR) <= b.armed and b.select == "g15-standin"
 
 
+@pytest.mark.parametrize("board", ["j504", "j433"])
 @pytest.mark.parametrize("build", STAGE2)
-def test_the_j504_gets_the_display_default_only(tools, build):
-    """Its GPU power inputs are the J613's stand-ins, so no GPU line goes in by default"""
-    b = boot(tools, build, b"", board="j504")
+def test_the_j504_gets_the_display_default_only(tools, build, board):
+    """Any T8122 board but the Airs (no board list; the handoff admits it by its ADT): the display
+    default only, since its GPU power inputs would be the J613's stand-ins"""
+    b = boot(tools, build, b"", board=board)
     booted(b)
     assert b.armed & set(AIR) == {"asahi,t8122-dcp"}
     assert not any(n.startswith("asahi,t8122-gpu") for n in b.chosen), b.stdout
@@ -618,15 +623,14 @@ def test_j514c_owner_lines_are_kept(tools, build, config, lines, select):
     assert bool(b.probes) == (select == "t6031-g15")
 
 
-@pytest.mark.parametrize("board", ["j293", "j433"])
+@pytest.mark.parametrize("board", ["j293"])
 @pytest.mark.parametrize("build", STAGE2)
 def test_other_maxes_and_macs_get_no_default(tools, build, board):
     b = boot(tools, build, b"", board=board)
     booted(b)
     assert not any(n.startswith(M3_LINES) for n in b.chosen), b.stdout
     assert not b.probes
-    # these boards have no admitted GPU path; the J433 (M3 iMac) reaches only the T8122 reservations
-    assert b.select == {"j433": "reservation-only"}.get(board, "none")
+    assert b.select == "none"
 
 
 @pytest.mark.parametrize("config,lines", [
@@ -734,7 +738,7 @@ def test_a_lost_line_drops_the_owners_max_lines_and_keeps_the_rest(tools, build)
     assert b.chosen["asahi,m3-defaults"] == "0" and b.chosen["test,filler"] == "1"
 
 
-@pytest.mark.parametrize("board", ["j514m", "j516m"])
+@pytest.mark.parametrize("board", ["j514m", "j516m", "t6034x"])
 @pytest.mark.parametrize("build", STAGE2)
 def test_a_lost_line_disables_the_t6034_gpu_and_boots(tools, build, board):
     """The owner's own GPU line is dropped too, and the GPU node is disabled before any measurement"""
@@ -1100,7 +1104,7 @@ def test_pre_m4_ignores_sart_entries(tools, build):
     (b"chosen.asahi,m3-defaults=0\nchosen.asahi,t6034-dcp=1\n", False, True),
     (LOST, False, False),
 ])
-@pytest.mark.parametrize("board", ["j514m", "j516m"])
+@pytest.mark.parametrize("board", ["j514m", "j516m", "t6034x"])
 def test_t6034_defaults_and_owner_choices(tools, build, board, config, gpu, display):
     b = boot(tools, build, config, board=board)
     booted(b)

@@ -127,14 +127,16 @@ entry of its SoC table. On the M3 MacBook Airs (J613, J615), a normal build
 sets it by default, together with `asahi,t8122-dcp`, the stand-in power model
 (`asahi,t8122-gpu-power-standin`) and the leakage fuse
 (`asahi,t8122-gpu-fuse-leakage`), unless a config line set it
-(`dt_set_m3_defaults()` in `src/kboot.c`). The 14" M3 MacBook Pro (J504) gets
-only the `asahi,t8122-dcp` default: the stand-in power model was worked out on
-the J613, not measured on it, so its GPU stays off unless the owner writes
+(`dt_set_m3_defaults()` in `src/kboot.c`). Every other T8122 board, the 14"
+M3 MacBook Pro (J504) and the J433/J434 iMacs included, gets only the
+`asahi,t8122-dcp` default, with no board list: the display handoff admits a
+board by the DCP image its ADT names. The stand-in power model was worked out on
+the J613, not measured on those boards, so their GPU stays off unless the owner writes
 `chosen.asahi,t8122-gpu=1` and `chosen.asahi,t8122-gpu-power-standin=1`
 (the GPU line alone has no power model). `chosen.asahi,t8122-gpu=0` keeps
 the GPU off; `chosen.asahi,t8122-dcp=0` or `chosen.asahi,m3-defaults=0` keeps
 the default GPU switches off too, while an owner's own GPU line still counts.
-Other T8122 boards (the J433/J434 iMacs) get no default. Without the switch a
+Without the switch a
 T8122 boot does not run the setup at all (there is no dry run), and only the
 diagnostic switches above apply. With it, `asahi,t8122-gpu-handoff-diag` is
 ignored.

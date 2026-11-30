@@ -444,10 +444,14 @@ static int dt_set_t8140_wfx_args(int node)
 /*
  * M3 graphics on by default, with no boot.bin config line. The M3 Airs (J613, J615), the M3 Pros
  * (J514S, J516S) and the 16-inch M3 Max with the 40-core GPU (J516C) hand the internal display and
- * the GPU to the OS on every boot, as M1 and M2 Macs do. The J504, the 14-inch M3 Max with the
- * 40-core GPU (J514C) and the T6034 Maxes (J514M, J516M) get the display default only: their GPU
- * power inputs are stand-ins taken from other machines, not read from this one, so the GPU stays
- * off unless the owner turns it on with their own line. Each switch below
+ * the GPU to the OS on every boot, as M1 and M2 Macs do. Every other T8122, T6031 and T6034 board
+ * (the J504, the 14-inch M3 Max with the 40-core GPU J514C, the T6034 Maxes J514M and J516M, and
+ * any other board of those chips) gets the display default only, with no board list: whether the
+ * display is handed over is decided by the handoff from the ADT (the running DCP image and its
+ * segments, kboot_display_handoff.c). Their GPU power inputs would be stand-ins taken from other
+ * machines, not read from this one, so the GPU stays off unless the owner turns it on with their
+ * own line. The full Air and J516C recipes keep their board lists for that reason only: the
+ * stand-in GPU power model was run on those boards. Each switch below
  * is put in /chosen as "1" unless a config line set it
  * already, so chosen.<switch>=0 in /etc/m1n1.conf (update-m1n1 copies it into boot.bin) still
  * turns that one off, and chosen.asahi,m3-defaults=0 adds none of them (an owner's own lines,
@@ -464,21 +468,21 @@ static int dt_set_t8140_wfx_args(int node)
  * Mac's leakage fuse. It wrote the GPU lines only beside a display line of 1, so an owner's
  * chosen.asahi,t8122-dcp=0 keeps the default GPU switches off as well; an owner's own GPU line
  * still counts. chosen.asahi,t8122-dcpext gets no default here (dt_t8122_dcpext_armed() decides).
- * The J504 (the 14" M3 MacBook Pro, the same T8122 and the same 14.x DCP and GPU images) gets
- * the Air's display switch only; an owner who wants its GPU writes the GPU lines themselves.
+ * Any other T8122 board (the J504, the 14" M3 MacBook Pro, runs the Airs' 14.x DCP and GPU images)
+ * gets the Air's display switch only; an owner who wants its GPU writes the GPU lines themselves.
  * The Pro switches are its display handoff and GPU; its external display handoffs (t6030-dcpext,
  * t6030-dispext) keep their own lines.
  *
  * The J516C switches are its display handoff and GPU, each on its own as on the Pro: an owner's
  * chosen.asahi,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
  * chosen.asahi,t6031-dcp=0 the other way round. The kernel decides whether it takes the display
- * over; one that does not leaves it on the boot framebuffer. J514C gets the display default
- * only. The T6034 Maxes (J514M, J516M) get the display default only; their external displays
- * (t6034-dcpext, t6034-dispext) stay off. On these three an owner's chosen.asahi,t6031-gpu=1 or
- * chosen.asahi,t6034-gpu=1 still turns the GPU on. Other boards are untouched.
+ * over; one that does not leaves it on the boot framebuffer. Any other T6031 board (the J514C)
+ * and every T6034 board get the display default only; T6034 external displays get no handoff.
+ * There an owner's chosen.asahi,t6031-gpu=1 or chosen.asahi,t6034-gpu=1 still turns the GPU on.
  */
 struct m3_default_board {
     const char *soc;
+    /* NULL: every board of the SoC (an earlier entry with a list takes its boards first) */
     const char *const *boards;
     const char *const *switches;
     /* The switches after the first get a default only while the first is 1 or unset */
@@ -492,18 +496,15 @@ static const char *const m3_air_boards[] = {"apple,j613", "apple,j615", NULL};
 static const char *const m3_air_switches[] = {"asahi,t8122-dcp", "asahi,t8122-gpu",
                                               "asahi,t8122-gpu-power-standin",
                                               "asahi,t8122-gpu-fuse-leakage", NULL};
-/* The J504: the Air's display default only; its GPU power inputs are the J613's stand-ins */
-static const char *const m3_j504_boards[] = {"apple,j504", NULL};
+/* Any other T8122 (the J504): the display default only; its GPU power inputs would be stand-ins */
 static const char *const m3_t8122_display_switches[] = {"asahi,t8122-dcp", NULL};
 static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
 static const char *const m3_pro_switches[] = {"asahi,t6030-dcp", "asahi,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
 static const char *const m3_max_switches[] = {"asahi,t6031-dcp", "asahi,t6031-gpu", NULL};
-/* The J514C: the display default only; its GPU power inputs are stand-ins */
-static const char *const m3_max_j514c_boards[] = {"apple,j514c", NULL};
+/* Any other T6031 (the J514C): the display default only; its GPU power inputs are stand-ins */
 static const char *const m3_max_display_switches[] = {"asahi,t6031-dcp", NULL};
-/* The T6034 Maxes: the display default only; their GPU power inputs are stand-ins */
-static const char *const m3_max14_boards[] = {"apple,j514m", "apple,j516m", NULL};
+/* Every T6034 (J514M, J516M): the display default only; its GPU power inputs are stand-ins */
 static const char *const m3_max14_switches[] = {"asahi,t6034-dcp", NULL};
 static const char *const m3_air_graphics[] = {"asahi,t8122-", "asahi,j613-", "asahi,j615-", NULL};
 static const char *const m3_pro_graphics[] = {"asahi,t6030-", NULL};
@@ -512,11 +513,11 @@ static const char *const m3_max14_graphics[] = {"asahi,t6034-", NULL};
 
 static const struct m3_default_board m3_default_boards[] = {
     {"apple,t8122", m3_air_boards, m3_air_switches, true, m3_air_graphics},
-    {"apple,t8122", m3_j504_boards, m3_t8122_display_switches, true, m3_air_graphics},
+    {"apple,t8122", NULL, m3_t8122_display_switches, true, m3_air_graphics},
     {"apple,t6030", m3_pro_boards, m3_pro_switches, false, m3_pro_graphics},
     {"apple,t6031", m3_max_boards, m3_max_switches, false, m3_max_graphics},
-    {"apple,t6031", m3_max_j514c_boards, m3_max_display_switches, false, m3_max_graphics},
-    {"apple,t6034", m3_max14_boards, m3_max14_switches, false, m3_max14_graphics},
+    {"apple,t6031", NULL, m3_max_display_switches, false, m3_max_graphics},
+    {"apple,t6034", NULL, m3_max14_switches, false, m3_max14_graphics},
 };
 
 #define M3_DEFAULTS_SWITCH "asahi,m3-defaults"
@@ -570,7 +571,13 @@ static int dt_set_m3_defaults(void)
 
         if (fdt_node_check_compatible(dt, 0, e->soc))
             continue;
-        for (const char *const *b = e->boards; *b; b++) {
+        if (!e->boards) {
+            /* The root's first compatible names the board in the log */
+            board = fdt_getprop(dt, 0, "compatible", NULL);
+            if (!board)
+                board = e->soc;
+        }
+        for (const char *const *b = e->boards; b && *b; b++) {
             if (!fdt_node_check_compatible(dt, 0, *b)) {
                 board = *b;
                 break;
@@ -10382,8 +10389,7 @@ static int dt_set_display(void)
         return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6030") ||
                !fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-               !fdt_node_check_compatible(dt, 0, "apple,t6031") ||
-               (t6034_board(dt) || j516m_board(dt))) {
+               !fdt_node_check_compatible(dt, 0, "apple,t6031") || t6034_tree(dt)) {
         /*
          * Fail-soft handoff (kboot_display_handoff.c): it always returns 0, never uses the
          * helpers above (they bail out of kboot or enable nodes) and never enables a node.
@@ -10391,8 +10397,8 @@ static int dt_set_display(void)
          * reserved only after that handoff (dt_t8122_dcpext_armed()). On T6031 it does nothing
          * unless the board is a J514C or J516C, and reserves only __OS_LOG unless
          * chosen.asahi,t6031-dcp=1. dt_set_m3_defaults() supplies it on J514C and J516C;
-         * an owner's explicit value always wins. The T6034 Maxes (J514M, J516M) use their own
-         * handoffs and defaults with the same independent owner choices.
+         * an owner's explicit value always wins. Every T6034 tree (J514M, J516M) gets the T6034
+         * profile, chosen.asahi,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
         if (!fdt_node_check_compatible(dt, 0, "apple,t8122"))
@@ -11123,28 +11129,26 @@ static int dt_set_pmp_t6031(void)
     return 0;
 }
 
-/* Fresh J514M ADT: the same PMP interrupt/DART layout, with a separate handoff. */
+/*
+ * T6034 (every board: J514M, J516M): the PMP values in /chosen/asahi,t6034-pmp. No board list:
+ * dt_pass_pmp() passes them only when the ADT's /arm-io/pmp interrupts and dart-pmp reg are where
+ * the kernel puts the PMP (the T6031 layout, as on the J514M's ADT), and leaves an empty node
+ * otherwise.
+ */
 static const struct pmp_values_soc pmp_values_t6034 = {
     "apple,t6034", "asahi,t6034-pmp", "T6034", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
 };
 
-/* J516M uses the same measured layout and its established T6031 namespace. */
-static const struct pmp_values_soc pmp_values_j516m = {
-    "apple,t6034", "asahi,t6031-pmp", "T6034", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
-};
-
 static int dt_set_pmp_t6034(void)
 {
-    if (t6034_board(dt))
+    if (t6034_tree(dt))
         dt_pass_pmp(&pmp_values_t6034);
-    else if (j516m_board(dt))
-        dt_pass_pmp(&pmp_values_j516m);
     return 0;
 }
 
 /*
- * T8122: pass this Mac's PMP values on either M3 Air with the display
- * handoff switch, chosen.asahi,t8122-dcp=1.
+ * T8122: pass this Mac's PMP values with the display handoff switch, chosen.asahi,t8122-dcp=1,
+ * on any T8122 board: dt_pass_pmp() checks the ADT's /arm-io/pmp interrupts and dart-pmp reg.
  */
 static int dt_set_pmp_t8122(void)
 {
@@ -11152,10 +11156,7 @@ static int dt_set_pmp_t8122(void)
     int len = 0;
     const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-dcp", &len);
 
-    if (!opt || len != 2 || opt[0] != '1' || opt[1] != '\0' ||
-        (fdt_node_check_compatible(dt, 0, "apple,j613") &&
-         fdt_node_check_compatible(dt, 0, "apple,j615") &&
-         fdt_node_check_compatible(dt, 0, "apple,j504")))
+    if (!opt || len != 2 || opt[0] != '1' || opt[1] != '\0')
         return 0;
     dt_pass_pmp(&pmp_values_t8122);
     return 0;

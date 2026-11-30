@@ -144,11 +144,13 @@ int main(int argc, char **argv)
     tree(dt, sizeof(dt), "apple,j504", "1");
     assert(!fdt_setprop_string(dt, 0, "compatible", "apple,j504"));
     assert(t8122_full_identity_prepare(dt) < 0); /* Exact chip is mandatory. */
-    /* Other base-M3 boards (the J433/J434 iMacs) stay refused. */
+    /* No board list: another T8122 board (the J433 iMac) prepares too; the measured identity
+       (t8122_full_identity_valid()) is what admits a result */
     tree(dt, sizeof(dt), "apple,j433", "1");
     static const char j433[] = "apple,j433\0apple,t8122";
     assert(!fdt_setprop(dt, 0, "compatible", j433, sizeof(j433)));
-    assert(t8122_full_identity_prepare(dt) < 0);
+    assert(t8122_full_identity_prepare(dt) >= 0);
+    t8122_full_identity_invalidate(dt);
 
     const u32 masks[] = {0x3ff, 0x37e, 0xff};
     for (unsigned i = 0; i < sizeof(masks) / sizeof(masks[0]); i++) {
