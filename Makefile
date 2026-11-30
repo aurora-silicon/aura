@@ -121,6 +121,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
+# Keep the ESP Stage 2 below the DCP log buffer with GNU ld 2.42 too.
+export CARGO_PROFILE_RELEASE_LTO ?= thin
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
@@ -411,6 +413,10 @@ build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+ifeq ($(ESP_STAGE2),1)
+$(BUILD_ALL_OBJS): Makefile
+endif
 
 # special target for usage by aura.loadobjs
 invoke_cc:
