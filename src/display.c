@@ -412,6 +412,21 @@ const display_config_t *display_get_config(void)
     return conf;
 }
 
+/* display_scanout_dcp() */
+static const char *display_scanout;
+
+/* The DCP a modeset just completed on scanned the framebuffer out */
+static void display_note_scanout(void)
+{
+    const display_config_t *conf = display_get_config();
+    display_scanout = conf ? conf->dcp : NULL;
+}
+
+const char *display_scanout_dcp(void)
+{
+    return display_scanout;
+}
+
 /*
  * Whether this stage or an earlier one may have mapped into the inherited tables
  * of a locked display DART (dart_init_adt_display()). T8140 and T8132 never get
@@ -873,6 +888,8 @@ int display_configure(const char *config)
     u64 msecs = ticks_to_msecs(get_ticks() - start_time);
     printf("display: Modeset took %ld ms\n", msecs);
 
+    /* Published only now: the swap, the boot-args update and the temporary mapping are done */
+    display_note_scanout();
     return 1;
 }
 
