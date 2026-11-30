@@ -866,7 +866,13 @@ static void dt_record_retained_rsv(int first)
  *                                    are stopped at handoff)
  * Each loader-allocated buffer also gets a no-map reserved-memory region with iommu-addresses
  * (dt_reserve_live_rtkit_buffer()), so its IOVA stays mapped when the kernel rebuilds the
- * display DART from those regions. The DCP is already running and DMAs into these buffers, so
+ * display DART from those regions. So does a firmware-placed buffer that no no-map region the
+ * DCP's memory-region names already holds (dt_live_rtkit_covered()): the binding puts every
+ * buffer in one, and the T6050 external DCPs' firmware places its OSLog buffer in memory the DT
+ * does not describe. Such a region is the whole 16K pages the buffer touches, at the IOVA of
+ * their start: the firmware DMAs into those pages, so they are never the kernel's to use. The
+ * buffer itself is published as the firmware gave it. The DCP is already running and DMAs into
+ * these buffers, so
  * this is fail-hard: a loader-allocated buffer outside the reserved range [@lo, @hi), or any
  * failure to describe it, stops the Linux boot instead of handing over unmapped live DMA.
  * Called after dt_set_display(), whose handoff paths treat a DCP node that already has a
@@ -880,6 +886,25 @@ static void dt_record_retained_rsv(int first)
  */
 static int dt_reserve_live_rtkit_buffer(const char *path, const char *alias,
                                         const struct rtkit_live_buffer *b);
+
+/* Whether a no-map region the node at @path names in memory-region holds [@phys, @phys + @size). */
+static bool dt_live_rtkit_covered(const char *path, u64 phys, u64 size)
+{
+    int len = 0, node = fdt_path_offset(dt, path);
+    const fdt32_t *refs = node < 0 ? NULL : fdt_getprop(dt, node, "memory-region", &len);
+
+    for (int i = 0; refs && i < len / (int)sizeof(*refs); i++) {
+        int rlen = 0, mem = fdt_node_offset_by_phandle(dt, fdt32_ld(&refs[i]));
+        const fdt64_t *reg = mem < 0 ? NULL : fdt_getprop(dt, mem, "reg", &rlen);
+        if (!reg || rlen != 2 * sizeof(*reg) || !fdt_getprop(dt, mem, "no-map", NULL) ||
+            fdt_getprop(dt, mem, "reusable", NULL))
+            continue;
+        u64 base = fdt64_ld(&reg[0]), rsize = fdt64_ld(&reg[1]);
+        if (phys >= base && size <= rsize && phys - base <= rsize - size)
+            return true;
+    }
+    return false;
+}
 
 static int dt_publish_live_rtkit(u64 lo, u64 hi)
 {
@@ -900,12 +925,30 @@ static int dt_publish_live_rtkit(u64 lo, u64 hi)
     strcpy(path, apath);
 
     fdt32_t bufs[RTKIT_LIVE_MAX_BUFFERS * 5];
+    struct rtkit_live_buffer regions[RTKIT_LIVE_MAX_BUFFERS];
+    u32 n_regions = 0;
     for (u32 i = 0; i < st->n_buffers; i++) {
         const struct rtkit_live_buffer *b = &st->buffers[i];
         bool owned = b->flags & RTKIT_LIVE_BUFFER_OWNED;
         if (!b->size || b->size > UINT32_MAX) {
             printf("FDT: live RTKit: %s buffer ep %u size 0x%lx\n", alias, b->ep, b->size);
             return -1;
+        }
+        if (!owned && !dt_live_rtkit_covered(path, b->phys, b->size)) {
+            /* Its pages map at the IOVA of their start only if both share an offset in them */
+            u64 off = b->phys & (SZ_16K - 1);
+            if (!b->phys || ((b->phys ^ b->iova) & (SZ_16K - 1)) || b->iova < off ||
+                b->phys > UINT64_MAX - (b->size + off + SZ_16K)) {
+                printf("FDT: live RTKit: %s buffer ep %u [0x%lx+0x%lx) at IOVA 0x%lx cannot "
+                       "be given a region\n",
+                       alias, b->ep, b->phys, b->size, b->iova);
+                return -1;
+            }
+            struct rtkit_live_buffer *r = &regions[n_regions++];
+            *r = *b;
+            r->phys -= off;
+            r->iova -= off;
+            r->size = ALIGN_UP(b->size + off, SZ_16K);
         }
         if (owned && (b->phys < lo || b->size > hi - lo || b->phys - lo > hi - lo - b->size)) {
             printf("FDT: live RTKit: %s buffer ep %u [0x%lx+0x%lx) outside [0x%lx, 0x%lx)\n", alias,
@@ -931,6 +974,9 @@ static int dt_publish_live_rtkit(u64 lo, u64 hi)
     for (u32 i = 0; i < st->n_buffers; i++)
         if ((st->buffers[i].flags & RTKIT_LIVE_BUFFER_OWNED) &&
             dt_reserve_live_rtkit_buffer(path, alias, &st->buffers[i]))
+            return -1;
+    for (u32 i = 0; i < n_regions; i++)
+        if (dt_reserve_live_rtkit_buffer(path, alias, &regions[i]))
             return -1;
 
     fdt32_t epmap[8];
