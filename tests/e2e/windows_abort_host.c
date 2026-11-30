@@ -62,6 +62,7 @@ static bool hv_windows_mtp_stop(void) {
     return !mtp_fail;
 }
 static void hv_windows_quarantine(void) { ++quarantined; hv_shutdown_failed = true; }
+static void hv_report_tlbi_traps(void) {}
 #include "production_abort.inc"
 
 static void reset_state(void) {

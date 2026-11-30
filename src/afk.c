@@ -713,9 +713,11 @@ static int afkv2_handle_command(afk_epic_ep_t *epic, const struct afkv2_hdr *hdr
     rmsg->category = AFKV2_RESPONSE;
     rcmd->id = cmd->id;
     memcpy(rcall, call, body_size);
+    memset(rcall + 1, 0, sizeof(u32));
     u32 status = service->ops->call_v2(service, call->group, call->command, call + 1, call->length,
                                        rcall + 1, call->length);
-    memcpy(rcall + 1, &status, sizeof(status));
+    if (status)
+        memcpy(rcall + 1, &status, sizeof(status));
     if (status)
         printf("AFKV2: service callback group %u command %u status %#x\n", call->group,
                call->command, status);
@@ -1008,6 +1010,18 @@ int afk_epic_shutdown_ep(afk_epic_ep_t *epic)
 
     free(epic);
     return 0;
+}
+
+/* The endpoints whose sessions run, as bits from endpoint 0x20. */
+u32 afk_epic_live_endpoints(const afk_epic_t *afk)
+{
+    u32 mask = 0;
+
+    for (int i = 0; afk && i < 0x10; i++)
+        if (afk->endpoint[i] && afk->endpoint[i]->started)
+            mask |= BIT(i);
+
+    return mask;
 }
 
 static const afk_epic_service_ops_t *afk_match_service(afk_epic_ep_t *ep, const char *name)

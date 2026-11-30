@@ -32,6 +32,7 @@ typedef int64_t s64;
 #define min(a, b)        ((a) < (b) ? (a) : (b))
 #define max(a, b)        ((a) > (b) ? (a) : (b))
 #define ARRAY_SIZE(a)    (sizeof(a) / sizeof((a)[0]))
+#define sysop(op)        do { (void)(op); } while (0)
 #define SPINLOCK_INIT    0
 typedef int spinlock_t;
 #define DECLARE_SPINLOCK(name) spinlock_t name = SPINLOCK_INIT
@@ -102,11 +103,13 @@ void hv_windows_serial_putc(u8 byte)
 #define CDC_LOOP_READY(dev, pipe) true
 #endif
 #define CDC_IO_TIMEOUT_MS      3000
+#define CDC_FS_BULK_PACKET_SIZE 64
 #define USB_LEP_CDC_BULK_OUT   4
 #define USB_LEP_CDC_BULK_OUT_2 8
 typedef int cdc_acm_pipe_id_t;
 typedef struct {
     bool failed;
+    u16 bulk_mps;
     struct {
         bool ready;
         ringbuffer_t *device2host, *host2device;
@@ -117,6 +120,11 @@ typedef struct {
         u8 *xfer_buffer;
     } endpoints[16];
 } dwc3_dev_t;
+static inline bool usb_dwc3_in_events(dwc3_dev_t *dev)
+{
+    (void)dev;
+    return false;
+}
 static unsigned out_starts, not_ready_events, received_bytes;
 static bool out_trb_available = true, pending_not_ready, pending_host_byte;
 static size_t pending_host_length = 1;
@@ -300,14 +308,12 @@ static bool check_receive_rearm(dwc3_dev_t *dev)
     assert(out_starts == starts);
     dev->failed = false;
 
-    u8 fill[XFER_SIZE + 1];
+    u8 fill[XFER_SIZE];
     memset(fill, 'A', sizeof(fill));
     assert(ringbuffer_write(fill, sizeof(fill), rx) == sizeof(fill));
     assert(ringbuffer_get_free(rx) == XFER_SIZE - 1);
     usb_dwc3_vuart_poll(dev);
     assert(out_starts == starts); /* RX queue cannot hold a complete transfer. */
-    assert(read_reg(URXH) == 'A');
-    assert(out_starts == starts); /* Exactly XFER_SIZE free includes the reserved slot. */
     assert(read_reg(URXH) == 'A');
     assert(out_starts == starts + 1); /* XFER_SIZE usable slots now exist. */
     for (size_t i = 0; i < XFER_SIZE; ++i)

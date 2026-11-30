@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Failure-first RTKit -> fixed DART pool -> mailbox protocol replay. */
 #include <assert.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -206,6 +207,11 @@ int dart_map(dart_dev_t *d, uintptr_t v, void *p, size_t n)
     maps++;
     return fail_map ? -1 : 0;
 }
+void asc_i2a_enable(asc_dev_t *a, bool on)
+{
+    (void)a;
+    (void)on;
+}
 void dart_unmap(dart_dev_t *d, uintptr_t v, size_t n)
 {
     (void)d;
@@ -214,12 +220,27 @@ void dart_unmap(dart_dev_t *d, uintptr_t v, size_t n)
     assert(!quiet_boundary);
     unmaps++;
 }
+bool dart_unmap_checked(dart_dev_t *d, uintptr_t v, size_t n)
+{
+    dart_unmap(d, v, n);
+    return true;
+}
 void *dart_translate(dart_dev_t *d, uintptr_t v)
 {
     (void)d;
     (void)v;
     assert(!quiet_boundary);
     return NULL;
+}
+void *dart_translate_range(dart_dev_t *d, uintptr_t v, size_t n)
+{
+    (void)n;
+    return dart_translate(d, v);
+}
+bool dart_has_failed(dart_dev_t *d)
+{
+    (void)d;
+    return false;
 }
 bool sart_add_allowed_region(sart_dev_t *s, void *p, size_t n)
 {

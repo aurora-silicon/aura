@@ -1,11 +1,14 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT AND GPL-2.0-only
 # Host test of the G15 GPU setup (src/kboot_gpu.c) on T6030 and T8122.
 #
 #   sh tests/run-kboot-gpu-g15.sh [BASE_REF]
 #
 # Runs every scenario of tests/kboot_gpu_g15_host.c against this tree. With BASE_REF (a git ref
 # of this repository, e.g. aurora7), the T6030 scenarios are also built against that ref's
-# kboot_gpu.c and firmware.c, and their DT, bus/PMGR traces and logs must be identical. If that
+# kboot_gpu.c and firmware.c, and their DT, bus/PMGR traces and logs must be identical.
+# An unknown T6030 image or a missing GPU alias now requires the reservation fallback.
+# If that
 # ref has the T8122 setup (e.g. aurora12), so are the T8122 scenarios without the stand-in switch.
 # If that ref also has the T8122 stand-in experiment's own test (aurora12-air-gpu and later), its
 # stand-in scenarios, built from that ref's own test file, must give the same DT and traces as
@@ -28,7 +31,9 @@ build() { # build <tree> <out> [extra cflags]; the test file is this tree's, or 
     tree=$1 out=$2
     shift 2
     tests=${TESTS:-$root}
-    mkdir -p "$out/src" || return 1
+    mkdir -p "$out/src" "$out/build" || return 1
+    # kboot_gpu.c includes ../build/build_cfg.h; a host build sets none of its options.
+    : > "$out/build/build_cfg.h" || return 1
     cp "$tree/src/kboot_gpu.c" "$tree/src/firmware.c" "$out/src/" || return 1
     cp "$tests"/tests/g15_host/*.h "$tests/tests/kboot_gpu_g15_host.c" "$out/src/" || return 1
     extra=
@@ -89,6 +94,7 @@ if [ -n "$base" ]; then
     scenarios=$("$tmp/base/kboot-gpu-g15" list) || fail "baseline scenario discovery ($base)"
     same=0
     for s in $scenarios; do
+        case "$s" in t6030-unknown-fw|t6030-no-alias) continue ;; esac
         "$tmp/base/kboot-gpu-g15" "$s" > "$tmp/base/$s.out" 2>&1 || {
             cat "$tmp/base/$s.out"
             echo "FAIL: $s on $base"

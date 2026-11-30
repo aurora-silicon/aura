@@ -184,6 +184,8 @@ def main():
                 self.iface = UartInterface(Stream(b""))
                 self.iface.tty_log = log
                 self.serial_capture = None
+                self.xfer_receipt = None
+                self.hv = None
             def capabilities(self): return 0x4157494e000101ff
             def identity(self): return {"chip_id": 0x8142, "model": "Mac17,3"}
             def prepare(self, plan):
@@ -192,6 +194,7 @@ def main():
                 self.hv = HV.__new__(HV)
                 self.hv.windows, self.hv.windows_serial = True, "capture"
                 self.hv.windows_serial_recorder = self.serial_capture
+                self.hv.xfer_dev = None
                 self.iface.set_event_handler(EVENT.WINDOWS_SERIAL, self.hv.handle_windows_serial)
             def load(self, plan): return {"model": True}
             def start(self):

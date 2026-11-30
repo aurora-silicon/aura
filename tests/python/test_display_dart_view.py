@@ -123,6 +123,16 @@ const char *fdt_get_name(const void *fdt, int nodeoffset, int *len);
 int fdt_node_check_compatible(const void *fdt, int nodeoffset, const char *compatible);
 u64 dt_get_address(void *dt, int node);
 int fdt_add_mem_rsv(void *fdt, uint64_t address, uint64_t size);
+typedef uint32_t fdt32_t;
+static inline uint32_t fdt32_ld(const fdt32_t *p)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+}
+int fdt_parent_offset(const void *fdt, int nodeoffset);
+const void *fdt_getprop(const void *fdt, int nodeoffset, const char *name, int *lenp);
+int fdt_address_cells(const void *fdt, int nodeoffset);
+int fdt_size_cells(const void *fdt, int nodeoffset);
 '''
 
 HARNESS = r'''
@@ -314,6 +324,24 @@ int fdt_node_check_compatible(const void *fdt, int nodeoffset, const char *compa
     return strcmp(fdt_compat, compatible) ? 1 : 0;
 }
 u64 dt_get_address(void *dt, int node) { (void)dt; assert(node == 7); return REGS; }
+/* Its parent is a bus with two address and two size cells; reg is REGS + 0x20000. */
+static const uint8_t fdt_reg[16] = {0, 0, 0, 0x02, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0};
+int fdt_parent_offset(const void *fdt, int nodeoffset) { (void)fdt; assert(nodeoffset == 7); return 0; }
+int fdt_address_cells(const void *fdt, int nodeoffset) { (void)fdt; (void)nodeoffset; return 2; }
+int fdt_size_cells(const void *fdt, int nodeoffset) { (void)fdt; (void)nodeoffset; return 2; }
+const void *fdt_getprop(const void *fdt, int nodeoffset, const char *name, int *lenp)
+{
+    (void)fdt;
+    assert(nodeoffset == 7);
+    if (strcmp(name, "reg")) {
+        if (lenp)
+            *lenp = -1;
+        return NULL;
+    }
+    if (lenp)
+        *lenp = sizeof(fdt_reg);
+    return fdt_reg;
+}
 int fdt_add_mem_rsv(void *fdt, uint64_t address, uint64_t size)
 {
     (void)fdt; (void)address; (void)size;
@@ -809,6 +837,42 @@ static void t6000_locked_dcp(void)
     dart_shutdown(dart);
     assert(!live_objects && !heap_frees && legacy_l2_count == 1);
 }
+/* ---- T8110-format display DART: locked by firmware with only the DAPF stage bypassed ---- */
+static void t8110_view(u32 tcr)
+{
+    /* As dart-dispext0 on an M2 desktop with the 27.2 firmware: PROTECT set, TCR 0x5. */
+    reset(false, 0, 0, false);
+    chip_id = T8112;
+    nodes[DART_NODE].compat = "dart,t8110";
+    *reg(REGS + DART_T8110_PROTECT) = DART_T8110_PROTECT_TTBR_TCR;
+    *reg(REGS + DART_T8110_ENABLE_STREAMS) = BIT(SID);
+    *reg(REGS + DART_T8110_TCR_OFF + 4 * SID) = tcr;
+    *reg(REGS + DART_T8110_TTBR_OFF + 4 * SID) =
+        DART_T8110_TTBR_VALID | FIELD_PREP(DART_T8110_TTBR_ADDR, PAGE(ROOT) >> DART_T8110_TTBR_SHIFT);
+}
+static void t8110_dapf_bypass_translates(void)
+{
+    t8110_view(DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_BYPASS_DAPF);
+    dart_dev_t *dart = dart_init_adt_display(DCP_PATH, 0, SID);
+    assert(dart && dart->type == DART_T8110 && dart->locked && dart->l1[0] == at(ROOT));
+    assert(!protected_writes() && !heap_used);
+    dart_shutdown(dart);
+    assert(!live_objects);
+}
+static void t8110_untranslated_refused(void)
+{
+    static const u32 tcrs[] = {
+        0,
+        DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_BYPASS_DART,
+        DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_REMAP_EN,
+        DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART,
+    };
+    for (unsigned int i = 0; i < ARRAY_SIZE(tcrs); i++) {
+        t8110_view(tcrs[i]);
+        assert(!dart_init_adt_display(DCP_PATH, 0, SID));
+        assert(!heap_used && !live_objects);
+    }
+}
 static void t6000_device_range(void)
 {
     /* A T6000-format DART has 32 streams: an out-of-range stream gets no handle,
@@ -867,6 +931,49 @@ static void record_list_full(void)
     assert(at(L2 + 2)[7] == leaf(DATA + 1) && heap_used == 1);
     dart_shutdown(dart);
 }
+/* The T8110 stream state the T8142 display walk keys on: only "no valid root" is idle. */
+static void t8110_stream_state(void)
+{
+    reset(false, 0, 0, false);
+    memset(regs, 0, sizeof(regs));
+    const u64 protect = REGS + DART_T8110_PROTECT;
+    const u64 tcr = REGS + DART_T8110_TCR_OFF + 4 * SID, ttbr = REGS + DART_T8110_TTBR_OFF + 4 * SID;
+    const u64 span = sizeof(regs);
+    /* Unlocked or locked, with no valid root: idle. */
+    assert(dart_t8110_stream_state(REGS, span, SID) == 0);
+    *reg(tcr) = DART_T8110_TCR_TRANSLATE_ENABLE;
+    assert(dart_t8110_stream_state(REGS, span, SID) == 0);
+    *reg(protect) = DART_T8110_PROTECT_TTBR_TCR;
+    assert(dart_t8110_stream_state(REGS, span, SID) == 0);
+    *reg(tcr) = 0;
+    *reg(ttbr) = DART_T8110_TTBR_VALID;
+    assert(dart_t8110_stream_state(REGS, span, SID) == 0);
+    /* Locked and translating, also with DAPF bypass and a remap selector alone. */
+    *reg(tcr) = DART_T8110_TCR_TRANSLATE_ENABLE;
+    assert(dart_t8110_stream_state(REGS, span, SID) == 1);
+    *reg(tcr) |= DART_T8110_TCR_BYPASS_DAPF | FIELD_PREP(DART_T8110_TCR_REMAP, 3);
+    assert(dart_t8110_stream_state(REGS, span, SID) == 1);
+    /* Bypassed or remapping, with or without a root: live and not walkable. */
+    *reg(tcr) = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_BYPASS_DART;
+    assert(dart_t8110_stream_state(REGS, span, SID) == -1);
+    *reg(tcr) = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_REMAP_EN;
+    assert(dart_t8110_stream_state(REGS, span, SID) == -1);
+    *reg(tcr) = DART_T8110_TCR_BYPASS_DART;
+    *reg(ttbr) = 0;
+    assert(dart_t8110_stream_state(REGS, span, SID) == -1);
+    /* A valid root on a DART that is not locked. */
+    *reg(protect) = 0;
+    *reg(tcr) = DART_T8110_TCR_TRANSLATE_ENABLE;
+    *reg(ttbr) = DART_T8110_TTBR_VALID;
+    assert(dart_t8110_stream_state(REGS, span, SID) == -1);
+    /* A SID past the 256 streams or a window short of its TTBR, before any read. */
+    *reg(protect) = DART_T8110_PROTECT_TTBR_TCR;
+    unsigned int reads = reg_reads;
+    assert(dart_t8110_stream_state(REGS, span, 256) == -1);
+    assert(dart_t8110_stream_state(REGS, DART_T8110_TTBR_OFF + 4 * SID, SID) == -1);
+    assert(reg_reads == reads && !nwrites);
+}
+
 static void record_unencodable_refused(void)
 {
     /* A page the PTE cannot encode is released before it is cleared or published. */
@@ -891,6 +998,8 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t6000-locked-dcp", t6000_locked_dcp},
     {"t6000-locked-refusals", t6000_locked_refusals},
     {"t6000-device-range", t6000_device_range},
+    {"t8110-dapf-bypass-translates", t8110_dapf_bypass_translates},
+    {"t8110-untranslated-refused", t8110_untranslated_refused},
     {"generic-locked-immutable", generic_locked_immutable},
     {"fdt-locked-immutable", fdt_locked_immutable},
     {"map-selected-root", map_selected_root},
@@ -907,6 +1016,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"gen3-other-chip-immutable", gen3_other_chip_immutable},
     {"record-list-full", record_list_full},
     {"record-unencodable-refused", record_unencodable_refused},
+    {"t8110-stream-state", t8110_stream_state},
 };
 
 int main(int argc, char **argv)
@@ -951,13 +1061,13 @@ CASES = (
     "admit-locked-translating", "refuse-device-range", "refuse-disabled-stream",
     "refuse-untranslated-stream", "stock-unlocked-view", "other-chip-same-rule",
     "gen3-unchanged", "disp-path-same-rule", "t6000-locked-dcp", "t6000-locked-refusals",
-    "t6000-device-range",
+    "t6000-device-range", "t8110-dapf-bypass-translates", "t8110-untranslated-refused",
     "generic-locked-immutable", "fdt-locked-immutable",
     "map-selected-root", "unmap-selected-root", "unmap-absent-allocates-nothing",
     "map-absent-root-refused", "map-new-l2-in-present-root", "map-conflict-rolls-back",
     "map-misaligned-refused", "shutdown-retains-roots", "setup-refused-on-locked-view",
     "setup-stock-unlocked", "gen3-t8152-tables-writable", "gen3-other-chip-immutable",
-    "record-list-full", "record-unencodable-refused",
+    "record-list-full", "record-unencodable-refused", "t8110-stream-state",
 )
 
 

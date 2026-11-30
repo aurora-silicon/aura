@@ -2,6 +2,7 @@
 
 #include "dptx_phy.h"
 #include "atc_phy.h"
+#include "atc_phy_t8103.h"
 #include "malloc.h"
 
 #include "../adt.h"
@@ -17,6 +18,7 @@
 #define DPTX_T8152_LANE_STRIDE  0x2800
 
 enum dptx_type {
+    DPTX_PHY_T8103_ATC,
     DPTX_PHY_T8112,
     DPTX_PHY_T602X,
     DPTX_PHY_T8152_ATC,
@@ -30,6 +32,7 @@ typedef struct dptx_phy {
     u32 active_lanes;
     const char *path;
     atc_phy_t *atc;
+    atc_t8103_phy_t *atc_t8103;
 } dptx_phy_t;
 
 /* Read-modify-write of a field in the core register block (regs[0]). */
@@ -266,6 +269,12 @@ static int dptx_t8152_activate(dptx_phy_t *phy)
 
 int dptx_phy_activate(dptx_phy_t *phy)
 {
+    if (phy->type == DPTX_PHY_T8103_ATC) {
+        if (atc_t8103_phy_activate(phy->atc_t8103))
+            return -1;
+        phy->active_lanes = 0;
+        return 0;
+    }
     if (phy->type == DPTX_PHY_T8152_ATC) {
         if (atc_phy_activate(phy->atc) || atc_phy_set_link_rate(phy->atc, 0x0a))
             return -1;
@@ -456,8 +465,8 @@ int dptx_phy_activate(dptx_phy_t *phy)
 
 int dptx_phy_set_active_lane_count(dptx_phy_t *phy, u32 num_lanes)
 {
-    if (phy->type == DPTX_PHY_T8152_ATC) {
-        if (num_lanes == 3 || num_lanes > 4)
+    if (phy->type == DPTX_PHY_T8103_ATC || phy->type == DPTX_PHY_T8152_ATC) {
+        if (num_lanes == 3 || num_lanes > dptx_phy_max_lane_count(phy))
             return -1;
         /* Setting the active lane count does nothing to the PHY on macOS;
          * the ATC port records the logical count after success. The physical
@@ -527,17 +536,19 @@ u32 dptx_phy_get_active_lane_count(dptx_phy_t *phy)
 
 int dptx_phy_set_drive_settings(dptx_phy_t *phy, const dptx_drive_settings_t *settings, u32 count)
 {
-    /* The HDMI phy is not reprogrammed for drive settings; the request is
-     * only accepted. */
-    if (phy && phy->type == DPTX_PHY_T8152_HDMI)
-        return 0;
-    if (!phy || phy->type != DPTX_PHY_T8152_ATC)
+    if (!phy)
         return -1;
+    /* Only the ATC phy is reprogrammed. A dedicated dptx-phy only accepts the request, as the
+     * pre-AFKv2 dptx-port handler does for every phy. */
+    if (phy->type != DPTX_PHY_T8152_ATC)
+        return 0;
     return atc_phy_set_drive_settings(phy->atc, settings, count);
 }
 
 int dptx_phy_set_link_rate(dptx_phy_t *phy, u32 link_rate)
 {
+    if (phy->type == DPTX_PHY_T8103_ATC)
+        return atc_t8103_phy_set_link_rate(phy->atc_t8103, link_rate);
     if (phy->type == DPTX_PHY_T8152_ATC)
         return link_rate % 270 ? -1 : atc_phy_set_link_rate(phy->atc, link_rate / 270);
     if (phy->type == DPTX_PHY_T8152_HDMI)
@@ -739,8 +750,20 @@ int dptx_phy_set_link_rate(dptx_phy_t *phy, u32 link_rate)
 
 int dptx_phy_deactivate(dptx_phy_t *phy)
 {
-    if (!phy || phy->type != DPTX_PHY_T8152_ATC)
+    if (!phy)
         return -1;
+    if (phy->type == DPTX_PHY_T8103_ATC) {
+        int ret = atc_t8103_phy_deactivate(phy->atc_t8103);
+        if (!ret)
+            phy->active_lanes = 0;
+        return ret;
+    }
+    /* Only the ATC phy is powered down per link. A dedicated dptx-phy stays set up for its
+     * display-crossbar slot; the request is only accepted, as the pre-AFKv2 handler does. */
+    if (phy->type != DPTX_PHY_T8152_ATC) {
+        phy->active_lanes = 0;
+        return 0;
+    }
     int ret = atc_phy_deactivate(phy->atc);
     if (!ret)
         phy->active_lanes = 0;
@@ -749,24 +772,51 @@ int dptx_phy_deactivate(dptx_phy_t *phy)
 
 int dptx_phy_set_route(dptx_phy_t *phy, bool enable)
 {
-    /* The dedicated HDMI phy has no per-link route to switch. */
-    if (phy && phy->type == DPTX_PHY_T8152_HDMI)
-        return 0;
-    if (!phy || phy->type != DPTX_PHY_T8152_ATC)
+    if (!phy)
         return -1;
+    if (phy->type == DPTX_PHY_T8103_ATC)
+        return atc_t8103_phy_set_route(phy->atc_t8103, enable);
+    /* Only a phy behind an ATC port switches its route per link. A dedicated dptx-phy is wired to
+     * its display-crossbar slot once, when it is set up. */
+    if (phy->type != DPTX_PHY_T8152_ATC)
+        return 0;
     return atc_phy_set_route(phy->atc, enable);
 }
 
-/* Highest link rate in MHz: the HDMI phy has PLL configurations up to HBR3
- * (macOS trains the PS190 at HBR3); everything else is qualified at HBR. */
+/*
+ * Highest link rate in MHz. The T8152 HDMI phy and T8103 ATC phy have PLL configurations up to
+ * HBR3 (macOS trains the PS190 at HBR3). The T8112 dptx-phy runs the one setup
+ * dptx_phy_set_link_rate() replays from a macOS trace, which trains at HBR2 (macOS trains the M2
+ * Mac mini's HDMI converter at HBR2; HBR fails clock recovery on every lane). Everything else is
+ * qualified at HBR.
+ */
 u32 dptx_phy_max_link_rate(dptx_phy_t *phy)
 {
-    return phy && phy->type == DPTX_PHY_T8152_HDMI ? 8100 : 2700;
+    if (phy && (phy->type == DPTX_PHY_T8152_HDMI || phy->type == DPTX_PHY_T8103_ATC))
+        return 8100;
+    if (phy && phy->type == DPTX_PHY_T8112)
+        return 5400;
+    return 2700;
+}
+
+u32 dptx_phy_max_lane_count(dptx_phy_t *phy)
+{
+    if (phy && phy->type == DPTX_PHY_T8103_ATC)
+        return atc_t8103_phy_max_lanes(phy->atc_t8103);
+    return DPTX_MAX_LANES;
+}
+
+/* Whether the phy runs at its highest rate only (every phy without its own PLL configurations). */
+bool dptx_phy_single_rate(dptx_phy_t *phy)
+{
+    return !phy || (phy->type != DPTX_PHY_T8152_HDMI && phy->type != DPTX_PHY_T8103_ATC);
 }
 
 u32 dptx_phy_dcp_output(dptx_phy_t *phy)
 {
     switch (phy->type) {
+        case DPTX_PHY_T8103_ATC:
+            return atc_t8103_phy_dcp_output(phy->atc_t8103);
         case DPTX_PHY_T8112:
             return 5;
         case DPTX_PHY_T602X:
@@ -810,7 +860,9 @@ dptx_phy_t *dptx_phy_init(const char *phy_node, u32 dcp_index)
         return NULL;
     }
 
-    if (adt_is_compatible(adt, node, "dptx-phy,t8112"))
+    if (adt_is_compatible(adt, node, "atc-phy,t8103"))
+        type = DPTX_PHY_T8103_ATC;
+    else if (adt_is_compatible(adt, node, "dptx-phy,t8112"))
         type = DPTX_PHY_T8112;
     else if (adt_is_compatible(adt, node, "dptx-phy,t602x"))
         type = DPTX_PHY_T602X;
@@ -830,6 +882,13 @@ dptx_phy_t *dptx_phy_init(const char *phy_node, u32 dcp_index)
     phy->type = type;
     phy->dcp_index = dcp_index;
     phy->path = phy_node;
+
+    if (type == DPTX_PHY_T8103_ATC) {
+        phy->atc_t8103 = atc_t8103_phy_init(phy_node);
+        if (!phy->atc_t8103)
+            goto out_err;
+        return phy;
+    }
 
     if (type == DPTX_PHY_T8152_ATC) {
         if (dcp_index != 0)
@@ -866,6 +925,8 @@ void dptx_phy_shutdown(dptx_phy_t *phy)
 {
     if (!phy)
         return;
+    if (phy->type == DPTX_PHY_T8103_ATC)
+        atc_t8103_phy_shutdown(phy->atc_t8103);
     if (phy->type == DPTX_PHY_T8152_ATC)
         atc_phy_shutdown(phy->atc);
     free(phy);
