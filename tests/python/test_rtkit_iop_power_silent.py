@@ -24,6 +24,8 @@ def function(source, signature):
 CASES = {
     "silent": ("- - - - - - - - -", "wait=0 timed_out=1 silent=1 left=0"),
     "power-on": ("- on", "wait=1 timed_out=0 silent=0 left=0"),
+    # A report read by the call that reaches the deadline counts.
+    "power-on-at-deadline": ("- - - on", "wait=1 timed_out=0 silent=0 left=0"),
     "report-of-0-in-wait": ("- ack0 - - - - - - -", "wait=0 timed_out=1 silent=0 left=0"),
     "system-message-at-end-of-wait": ("- - - sys - - - -", "wait=0 timed_out=1 silent=0 left=0"),
     "app-message-in-wait": ("- app - - - - - -", "wait=0 timed_out=1 silent=0 left=0"),

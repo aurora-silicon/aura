@@ -709,6 +709,9 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
         else if (ret < 0)
             return false;
 
+        /* A report read just before the deadline counts. */
+        if (*state == target)
+            break;
         if (timeout && timeout_expired(timeout)) {
             rtkit_printf("timed out waiting for %s power state %#x (last %#x)\n", name, target,
                          *state);
