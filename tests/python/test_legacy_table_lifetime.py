@@ -91,6 +91,15 @@ def extract_if_block(path, if_marker):
 BODY_UNTRACK = extract_func(DART_C, r"static void dart_untrack_legacy_l2\s*\(")
 BODY_IS_TRACKED = extract_func(DART_C, r"static bool dart_is_tracked_legacy_l2\s*\(")
 BODY_GET_L2 = extract_func(DART_C, r"static u64 \*dart_get_l2\s*\(")
+# The table under a top-level entry; placed after dart_get_l2() so the
+# mutants below, which change the first match, still land in dart_get_l2().
+BODY_L1_AT = extract_func(DART_C, r"static u64 \*dart_l1_at\s*\(")
+BODY_TOP_COUNT = extract_func(DART_C, r"static u32 dart_top_count\s*\(")
+L1_AT_DECLS = r"""
+#define DART_THREE_TABLE_ROOT_ENTRIES 64
+#define dma_wmb() ((void)0)
+static u64 *dart_l1_at(struct dart_dev *dart, u32 top, bool create);
+"""
 BODY_RELEASE_LOCKED = extract_func(DART_C, r"static bool dart_release_locked_l2\s*\(")
 BODY_SHUTDOWN_CHECKED = extract_func(DART_C, r"bool dart_shutdown_checked\s*\(")
 BODY_RESERVE = extract_func(DART_C, r"int dart_reserve_legacy_tables\s*\(")
@@ -263,7 +272,7 @@ C_GET_L2 = PRE + r"""
 struct dart_dev;
 struct dart_params { int ttbr_count; u64 offset_mask; void (*tlb_invalidate)(struct dart_dev *); };
 typedef struct dart_dev {
-    bool locked; bool keep; bool legacy_mutable;
+    bool locked; bool keep; bool legacy_mutable; bool three_tables;
     uintptr_t regs;
     u8 device;
     struct dart_params *params;
@@ -290,7 +299,7 @@ static void *mock_memset(void *d, int v, size_t n) { (void)v; (void)n; return d;
 #define free      mock_free
 #define memset    mock_memset
 
-""" + BODY_GET_L2 + r"""
+""" + L1_AT_DECLS + BODY_GET_L2 + "\n" + BODY_L1_AT + r"""
 #undef memalign
 #undef free
 #undef memset
@@ -673,6 +682,7 @@ typedef struct dart_dev {
     bool locked;
     bool keep;
     bool legacy_mutable;
+    bool three_tables;
     uintptr_t regs;
     u8 device;
     const struct dart_params *params;
@@ -713,7 +723,7 @@ static void write32(u64 a, u32 v) { (void)a; (void)v; }
 #define memalign mock_memalign
 #define free     mock_free
 
-""" + BODY_UNTRACK + "\n" + BODY_IS_TRACKED + "\n" + BODY_GET_L2 + "\n" + BODY_RELEASE_LOCKED + "\n" + BODY_SHUTDOWN_CHECKED + "\n" + BODY_RESERVE + r"""
+""" + L1_AT_DECLS + BODY_UNTRACK + "\n" + BODY_IS_TRACKED + "\n" + BODY_GET_L2 + "\n" + BODY_L1_AT + "\n" + BODY_TOP_COUNT + "\n" + BODY_RELEASE_LOCKED + "\n" + BODY_SHUTDOWN_CHECKED + "\n" + BODY_RESERVE + r"""
 
 #undef memalign
 #undef free
