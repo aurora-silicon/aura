@@ -60,10 +60,10 @@
  * nodes stay "disabled": only a kernel that sees apple,t8122-handoff may enable them, and a T8122
  * kernel device tree without display nodes is normal. No T8122 PMP is handed off here.
  *
- * T6031 (M3 Max, J514C/J516C only; nothing at all on another board or chip, so not on a T6034):
+ * T6031 (M3 Max, J514C/J516C only; a T6034 has its own profile, below):
  * the T8122 handoff with T6031 values, armed by chosen.asahi,t6031-dcp=1, as on T6030 and T8122.
- * On a J516C dt_set_m3_defaults() (kboot.c) sets it unless a config line set it; a J514C still
- * needs the boot.bin config line. The kernel decides whether to take the display over (a kernel
+ * dt_set_m3_defaults() (kboot.c) sets it on J514C and J516C unless a config line set it.
+ * The kernel decides whether to take the display over (a kernel
  * may leave that to its command line), so the handoff must be harmless when ignored: the nodes
  * stay disabled and only the marker and the memory description are added. On every boot, armed or
  * not, the __OS_LOG buffers of dcp and dcpext0..3, taken from the ADT, are reserved. Armed, the
@@ -73,6 +73,12 @@
  * apple,firmware-uuid is the running image's ADT uuid, and the kernel's board record decides
  * whether it knows that image. No ADT description is logged (the ADT reaches Linux whole, and the
  * log ring is 16K); the DART stream registers are.
+ *
+ * T6034 (M3 Max with the 30-core GPU, every board: J514M, J516M): the T6031 handoff with every
+ * address, DVA window and segment from the ADT, no board list, armed by chosen.asahi,t6034-dcp=1
+ * (a dt_set_m3_defaults() default) and published with marker apple,t6034-handoff on
+ * apple,t6034-dcp / apple,t6034-display-subsystem nodes. The 14.7 row pins the DCP image measured
+ * on a J514M; 27.2 has no measured image yet, so there it is a dry run with dart-dcp unlocked.
  *
  * T6041 display block of the M4 Pro (chip T6040, J616s and J614s) and of the M4 Max (chip T6041,
  * J616C and J614C, the same block at the same addresses), with the desktop 26.6.2 DCP firmware: the
@@ -250,7 +256,8 @@ struct dcp_soc {
     const char *name;          /* log prefix */
     u32 chip;                  /* chip_id */
     const char *compat;        /* root compatible of the device trees this entry serves */
-    const char *const *boards; /* root compatibles the handoff is written for, NULL-terminated */
+    const char *const *boards; /* root compatibles the handoff is written for, NULL-terminated;
+                                  NULL: every board of the SoC, admitted by the ADT checks */
     const char *boards_desc;
     const char *dcp_compat;
     const char *disp_compat;
@@ -264,7 +271,8 @@ struct dcp_soc {
     bool adt_psreg;     /* the display power state is what /arm-io/dcp's ADT clock-gates name */
     bool fw25;          /* exact J613 25G83 profile */
     bool ext;           /* T6030 dcpextN memory and dispextN DART handoffs */
-    bool board_gate;    /* nothing at all unless chip_id is .chip and the root is one of .boards */
+    bool board_gate;    /* nothing at all unless chip_id is .chip and the root is one of .boards
+                           (any root with .boards NULL) */
     bool any_uuid;      /* no image pinned: the running image's ADT uuid is published */
     bool log_streams;   /* log the DART stream registers, without the ADT description */
     bool sids;          /* the stream IDs and stream count below; otherwise SIDs 5/0/4 of 16 */
@@ -318,13 +326,14 @@ static const struct dcp_soc dcp_soc_t6030 = {
 };
 
 /*
- * T8122 (M3 MacBook Air J613/J615). Addresses, segments, DART windows and the display power state
- * come from the ADT. pmgr_disp_cpu is ps_disp_cpu of the open T8122 PMGR device tree (pmgr
- * 0x2d0700000, state 0x10000); it is only compared with the ADT's, for the device tree. The DCP
- * image iBoot leaves running is pinned (DCP8_UUID), so the generalised handoff publishes when
- * armed and every check passes; otherwise it publishes nothing and the Mac keeps the framebuffer.
+ * T8122 (M3 MacBook Air J613/J615, 14" M3 MacBook Pro J504, any T8122 board). No board list: a
+ * board is admitted by its ADT, which must name the DCP image this profile was checked against
+ * (the per-OS pinned uuid below; the J504's names DCP8_UUID on 14.x, as the Airs' do). Addresses,
+ * segments, DART windows and the display power state come from the ADT. pmgr_disp_cpu is
+ * ps_disp_cpu of the open T8122 PMGR device tree (pmgr 0x2d0700000, state 0x10000); it is only
+ * compared with the ADT's, for the device tree. The generalised handoff publishes when armed and
+ * every check passes; otherwise it publishes nothing and the Mac keeps the framebuffer.
  */
-static const char *const dcp_boards_t8122[] = {"apple,j613", "apple,j615", NULL};
 
 /*
  * T8122 (M3 MacBook Air J613/J615) DCP images by OS. The 14.7 native image stays pinned; 27.2
@@ -340,8 +349,7 @@ static const struct dcp_soc dcp_soc_t8122 = {
     .name = "T8122",
     .chip = T8122,
     .compat = "apple,t8122",
-    .boards = dcp_boards_t8122,
-    .boards_desc = "J613/J615",
+    .boards_desc = "T8122",
     .dcp_compat = "apple,t8122-dcp",
     .disp_compat = "apple,t8122-display-subsystem",
     .marker = "apple,t8122-handoff",
@@ -434,6 +442,40 @@ static const struct dcp_soc dcp_soc_t6031 = {
     .vm_base = DCP6_DART_VM_BASE,
     .vm_size = DCP6_DART_VM_SIZE,
     .pmgr_disp_cpu = 0x2922802a0UL,
+};
+
+/*
+ * T6034 (M3 Max with the 30-core GPU: J514M, J516M; every T6034 board, one T6034 namespace). The
+ * display block is T6031's, but nothing here is fixed: dcp, dart-dcp and dart-disp0 are taken
+ * from the ADT, both DARTs' DVA windows from their ADT vm-base/vm-size, the segments from the
+ * iop-dcp-nub and the display power state from /arm-io/dcp's clock-gates. A board is admitted by
+ * its ADT's DCP image: on 14.7 it must be the image measured on a J514M (F493F03E-..., the J516C
+ * image). No T6034 27.2 image has been measured yet, so 27.2 has no row: there the handoff is a
+ * dry run that leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses
+ * the image could not undo it), until a measured 27.2 uuid is pinned. Armed by
+ * chosen.asahi,t6034-dcp=1
+ * (dt_set_m3_defaults() sets it unless a config line set it); marker apple,t6034-handoff, and
+ * the kernel device tree must use apple,t6034-dcp and apple,t6034-display-subsystem.
+ */
+static const struct dcp_fw dcp_fws_t6034[] = {
+    {.os_fw = V14_7, .os_fw_name = "14.7", .uuid = "F493F03E-CC40-3D89-9A08-5F259BA2B246"},
+};
+
+static const struct dcp_soc dcp_soc_t6034 = {
+    .name = "T6034",
+    .chip = T6034,
+    .compat = "apple,t6034",
+    .boards_desc = "T6034",
+    .dcp_compat = "apple,t6034-dcp",
+    .disp_compat = "apple,t6034-display-subsystem",
+    .marker = "apple,t6034-handoff",
+    .optin = "asahi,t6034-dcp",
+    .oslog_always = true,
+    .adt_psreg = true,
+    .board_gate = true,
+    .log_streams = true,
+    .fws = dcp_fws_t6034,
+    .nfws = ARRAY_SIZE(dcp_fws_t6034),
 };
 
 /*
@@ -534,9 +576,9 @@ static const struct dcp_soc dcp_soc_t6050 = {
     .t6050 = true,
 };
 
-static const struct dcp_soc *const dcp_socs[] = {&dcp_soc_t6030,     &dcp_soc_t8122,
-                                                 &dcp_soc_t6031,     &dcp_soc_t6041,
-                                                 &dcp_soc_t6041_max, &dcp_soc_t6050};
+static const struct dcp_soc *const dcp_socs[] = {&dcp_soc_t6030, &dcp_soc_t8122, &dcp_soc_t6031,
+                                                 &dcp_soc_t6034, &dcp_soc_t6041, &dcp_soc_t6041_max,
+                                                 &dcp_soc_t6050};
 
 struct dcp6_seg {
     u64 phys;
@@ -2256,8 +2298,11 @@ static int dcp6_alias_path(void *dt, const char *name, char *path, size_t len)
     return node;
 }
 
+/* No board list (.boards NULL): every board of the SoC, admitted by the ADT checks */
 static bool dcp6_board_ok(void *dt)
 {
+    if (!dcp6.soc->boards)
+        return true;
     for (const char *const *b = dcp6.soc->boards; *b; b++)
         if (!fdt_node_check_compatible(dt, 0, *b))
             return true;

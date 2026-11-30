@@ -444,7 +444,14 @@ static int dt_set_t8140_wfx_args(int node)
 /*
  * M3 graphics on by default, with no boot.bin config line. The M3 Airs (J613, J615), the M3 Pros
  * (J514S, J516S) and the 16-inch M3 Max with the 40-core GPU (J516C) hand the internal display and
- * the GPU to the OS on every boot, as M1 and M2 Macs do. Each switch below
+ * the GPU to the OS on every boot, as M1 and M2 Macs do. Every other T8122, T6031 and T6034 board
+ * (the J504, the 14-inch M3 Max with the 40-core GPU J514C, the T6034 Maxes J514M and J516M, and
+ * any other board of those chips) gets the display default only, with no board list: whether the
+ * display is handed over is decided by the handoff from the ADT (the running DCP image and its
+ * segments, kboot_display_handoff.c). Their GPU power inputs would be stand-ins taken from other
+ * machines, not read from this one, so the GPU stays off unless the owner turns it on with their
+ * own line. The full Air and J516C recipes keep their board lists for that reason only: the
+ * stand-in GPU power model was run on those boards. Each switch below
  * is put in /chosen as "1" unless a config line set it
  * already, so chosen.<switch>=0 in /etc/m1n1.conf (update-m1n1 copies it into boot.bin) still
  * turns that one off, and chosen.asahi,m3-defaults=0 adds none of them (an owner's own lines,
@@ -456,23 +463,26 @@ static int dt_set_t8140_wfx_args(int node)
  * changes: every check behind it (board, firmware, identity, reservations, PMP values, resources)
  * still runs, and a failed check still leaves the boot framebuffer and a disabled GPU node.
  *
- * The Air switches are the recipe the boot package wrote on these Macs: the display handoff
- * (which also passes the PMP values), the GPU, and the stand-in power model with this Mac's
- * leakage fuse. It wrote the GPU lines only beside a display line of 1, so an owner's
+ * The Air switches are the recipe the boot package wrote on these Macs: the display
+ * handoff (which also passes the PMP values), the GPU, and the stand-in power model with this
+ * Mac's leakage fuse. It wrote the GPU lines only beside a display line of 1, so an owner's
  * chosen.asahi,t8122-dcp=0 keeps the default GPU switches off as well; an owner's own GPU line
  * still counts. chosen.asahi,t8122-dcpext gets no default here (dt_t8122_dcpext_armed() decides).
+ * Any other T8122 board (the J504, the 14" M3 MacBook Pro, runs the Airs' 14.x DCP and GPU images)
+ * gets the Air's display switch only; an owner who wants its GPU writes the GPU lines themselves.
  * The Pro switches are its display handoff and GPU; its external display handoffs (t6030-dcpext,
  * t6030-dispext) keep their own lines.
  *
  * The J516C switches are its display handoff and GPU, each on its own as on the Pro: an owner's
  * chosen.asahi,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
  * chosen.asahi,t6031-dcp=0 the other way round. The kernel decides whether it takes the display
- * over; one that does not leaves it on the boot framebuffer. The J514C (a T6031 board the
- * kernel's GPU driver refuses) and the T6034 Maxes (J514M, J516M) are not touched, nor is any
- * other board.
+ * over; one that does not leaves it on the boot framebuffer. Any other T6031 board (the J514C)
+ * and every T6034 board get the display default only; T6034 external displays get no handoff.
+ * There an owner's chosen.asahi,t6031-gpu=1 or chosen.asahi,t6034-gpu=1 still turns the GPU on.
  */
 struct m3_default_board {
     const char *soc;
+    /* NULL: every board of the SoC (an earlier entry with a list takes its boards first) */
     const char *const *boards;
     const char *const *switches;
     /* The switches after the first get a default only while the first is 1 or unset */
@@ -481,22 +491,33 @@ struct m3_default_board {
     const char *const *graphics;
 };
 
+/* The M3 MacBook Airs (J613, J615): one T8122 recipe. */
 static const char *const m3_air_boards[] = {"apple,j613", "apple,j615", NULL};
 static const char *const m3_air_switches[] = {"asahi,t8122-dcp", "asahi,t8122-gpu",
                                               "asahi,t8122-gpu-power-standin",
                                               "asahi,t8122-gpu-fuse-leakage", NULL};
+/* Any other T8122 (the J504): the display default only; its GPU power inputs would be stand-ins */
+static const char *const m3_t8122_display_switches[] = {"asahi,t8122-dcp", NULL};
 static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
 static const char *const m3_pro_switches[] = {"asahi,t6030-dcp", "asahi,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
 static const char *const m3_max_switches[] = {"asahi,t6031-dcp", "asahi,t6031-gpu", NULL};
+/* Any other T6031 (the J514C): the display default only; its GPU power inputs are stand-ins */
+static const char *const m3_max_display_switches[] = {"asahi,t6031-dcp", NULL};
+/* Every T6034 (J514M, J516M): the display default only; its GPU power inputs are stand-ins */
+static const char *const m3_max14_switches[] = {"asahi,t6034-dcp", NULL};
 static const char *const m3_air_graphics[] = {"asahi,t8122-", "asahi,j613-", "asahi,j615-", NULL};
 static const char *const m3_pro_graphics[] = {"asahi,t6030-", NULL};
 static const char *const m3_max_graphics[] = {"asahi,t6031-", NULL};
+static const char *const m3_max14_graphics[] = {"asahi,t6034-", NULL};
 
 static const struct m3_default_board m3_default_boards[] = {
     {"apple,t8122", m3_air_boards, m3_air_switches, true, m3_air_graphics},
+    {"apple,t8122", NULL, m3_t8122_display_switches, true, m3_air_graphics},
     {"apple,t6030", m3_pro_boards, m3_pro_switches, false, m3_pro_graphics},
     {"apple,t6031", m3_max_boards, m3_max_switches, false, m3_max_graphics},
+    {"apple,t6031", NULL, m3_max_display_switches, false, m3_max_graphics},
+    {"apple,t6034", NULL, m3_max14_switches, false, m3_max14_graphics},
 };
 
 #define M3_DEFAULTS_SWITCH "asahi,m3-defaults"
@@ -550,7 +571,13 @@ static int dt_set_m3_defaults(void)
 
         if (fdt_node_check_compatible(dt, 0, e->soc))
             continue;
-        for (const char *const *b = e->boards; *b; b++) {
+        if (!e->boards) {
+            /* The root's first compatible names the board in the log */
+            board = fdt_getprop(dt, 0, "compatible", NULL);
+            if (!board)
+                board = e->soc;
+        }
+        for (const char *const *b = e->boards; b && *b; b++) {
             if (!fdt_node_check_compatible(dt, 0, *b)) {
                 board = *b;
                 break;
@@ -5109,13 +5136,15 @@ static int dt_reserve_asc_segments_at(int fdt_node, const char *adt_path, const 
         uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
 
         /*
-         * The OS log segment (flags 0xa) of a T6030 or T8132 display coprocessor,
-         * internal or external, runs at its physical address and is not reached
-         * through the DART: reserve its RAM, marked as such, without an IOMMU
-         * mapping.
+         * The OS log segment (flags 0xa) of a display coprocessor, internal or
+         * external, whose descriptor says it runs at its physical address (remap
+         * equal to phys) is not reached through the DART: reserve its RAM, marked
+         * as such, without an IOMMU mapping. The segment itself selects this, on
+         * every chip. A flags-0xa segment with a real remap keeps its mapping (a
+         * T8142 __OS_LOG can have a live DART alias, see
+         * dt_reserve_m5_display_segments()).
          */
-        if ((chip_id == T6030 || chip_id == T8132) && !strncmp(fdt_path, "dcp", 3) &&
-            seg->unk == 0xa)
+        if (!strncmp(fdt_path, "dcp", 3) && seg->unk == 0xa && seg->remap == seg->phys)
             ret = fdt_setprop_empty(dt, mem_node, "apple,dcp-os-log");
         else
             ret = dt_device_set_reserved_mem(mem_node, node_name, dev_phandle, iova, seg_size);
@@ -6659,9 +6688,9 @@ static bool dt_t8122_dcpext_shares_image(const char *alias)
  * With the boot.bin config line chosen.asahi,t8122-dcpext=1 it is armed; any other value turns it
  * off. Without a line it is on by default where the external processor runs the image the
  * internal handoff pinned (dt_t8122_dcpext_shares_image()), unless a config line was lost (an
- * owner's =0 may be among them). Otherwise it stays off without the line: on an M3 Air with 14.x
- * firmware a published marker lets the kernel enable dcpext, and the internal DCP then crashes
- * after disp0 DART faults, leaving the panel dark.
+ * owner's =0 may be among them). Otherwise it stays off without the line: an external DCP that
+ * does not run the image the internal handoff pinned is not known to work. (Pre-aurora15 kernels
+ * crashed the internal DCP after disp0 DART faults with dcpext enabled.)
  */
 static bool dt_t8122_dcpext_armed(const char *alias)
 {
@@ -9476,6 +9505,200 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
     return 0;
 }
 
+/*
+ * T8152 internal display handoff for Linux's DCP driver, on every T8152 tree whose "dcp" alias is
+ * an apple,t8152-dcp node (the J804's). If any check or later step fails, nothing is published
+ * (the tree is edited in a dt_display_transaction()) and the display nodes stay disabled (the
+ * panel keeps the simple-framebuffer). A tree with the apple,t8152-dcp-iboot contract (J873g) is
+ * not a target.
+ *
+ * iBoot leaves the DCP running with its firmware mapped through locked DART tables. The ADT
+ * iop-dcp-nub segment-ranges give each segment's physical address and, in "remap", its DVA in the
+ * DARTs' 1 TiB window, except __OS_LOG (flags 0xa), whose remap repeats the physical address. Every
+ * dart-dcp DCP-stream page and every dart-disp0 SID 0 / SID 16 page is checked against those
+ * segments before anything is published: dcp gets one reserved region per segment, display (SID 0)
+ * and disp0_piodma (SID 16) get the flags-2 segments their tables map, with iommu-addresses. The
+ * coprocessor and both DARTs are found by their ADT reg.
+ *
+ * The DCP stays as iBoot started it, so apple,dcp-rtkit-running stays absent:
+ * dt_set_dcp_state_t8152() publishes it only for a DCP aura itself started.
+ */
+/* The DCP's stream on dart-dcp. */
+#define T8152_DCP_SID 23
+/* remap[63:36]: the DARTs' 1 TiB DVA window (0x10 << 36) the firmware segments run in. */
+#define T8152_DCP_DVA_SHIFT  36
+#define T8152_DCP_DVA_WINDOW 0x10
+
+static int t8152_dcp_page(u64 iova, u64 physical, void *opaque)
+{
+    struct j713_display_maps *maps = opaque;
+    for (u32 i = 0; i < maps->count; i++) {
+        const struct adt_segment_ranges *seg = &maps->segments[i];
+        u64 start = seg->remap & ((1ULL << T8152_DCP_DVA_SHIFT) - 1);
+        u64 size = ALIGN_UP((u64)seg->size, SZ_16K);
+        if (seg->unk == 0xa || iova < start || iova - start >= size)
+            continue;
+        if ((seg->remap >> T8152_DCP_DVA_SHIFT) != T8152_DCP_DVA_WINDOW ||
+            physical != seg->phys + iova - start)
+            return -1;
+        maps->bytes[i] += SZ_16K;
+        return 0;
+    }
+    return -1;
+}
+
+/* The register window of an ADT DART, by its reg; -1 when the ADT has none. */
+static int t8152_dcp_dart(const char *path, u64 *base, u64 *size)
+{
+    int trace[8];
+
+    if (adt_path_offset_trace(adt, path, trace) < 0 ||
+        adt_get_reg(adt, trace, "reg", 0, base, size) < 0 || !*base || !*size)
+        return -1;
+    return 0;
+}
+
+static int dt_set_status_okay_iommu(const char *alias)
+{
+    int node = fdt_path_offset(dt, alias);
+    int dart = node < 0 ? -1 : dt_get_iommu_node(node, 0);
+    if (dart < 0 || fdt_setprop_string(dt, dart, "status", "okay"))
+        return -1;
+    node = fdt_path_offset(dt, alias);
+    if (node < 0 || fdt_setprop_string(dt, node, "status", "okay"))
+        return -1;
+    return 0;
+}
+
+static int dt_t8152_dram(u64 *dram, u64 *size);
+
+/*
+ * Every firmware segment whole inside DRAM [dram_start, dram_start + dram_size), 16K-aligned at
+ * both its physical and its remap address, with neither end wrapping. Returns the index of the
+ * first segment that is not, or -1 when all are.
+ */
+static int t8152_dcp_bad_segment(const struct adt_segment_ranges *segments, u32 count,
+                                 u64 dram_start, u64 dram_size)
+{
+    for (u32 i = 0; i < count; i++) {
+        u64 phys = segments[i].phys, remap = segments[i].remap;
+        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
+        if (!size || (phys | remap) & (SZ_16K - 1) || phys > UINT64_MAX - size ||
+            remap > UINT64_MAX - size || phys < dram_start || size > dram_size ||
+            phys - dram_start > dram_size - size)
+            return i;
+    }
+    return -1;
+}
+
+/* Runs in dt_display_transaction(): a failure at any step discards every edit it made. */
+static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
+{
+    (void)unused;
+    int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
+    u64 dram_start, dram_size;
+    u32 len;
+    if (nub < 0)
+        bail("FDT: T8152 DCP: missing ADT nub\n");
+    /* Exact u64 dram-base and dram-size, non-zero, not wrapping. */
+    if (dt_t8152_dram(&dram_start, &dram_size))
+        return -1;
+    const struct adt_segment_ranges *segments = adt_getprop(adt, nub, "segment-ranges", &len);
+    if (!segments || !len || len % sizeof(*segments) || len / sizeof(*segments) > 32)
+        bail("FDT: T8152 DCP: invalid segment-ranges\n");
+    u32 count = len / sizeof(*segments);
+    int bad = t8152_dcp_bad_segment(segments, count, dram_start, dram_size);
+    if (bad >= 0)
+        bail("FDT: T8152 DCP: invalid segment %d\n", bad);
+
+    u64 dart_dcp, dart_dcp_size, dart_disp0, dart_disp0_size;
+    if (t8152_dcp_dart("/arm-io/dart-dcp", &dart_dcp, &dart_dcp_size) ||
+        t8152_dcp_dart("/arm-io/dart-disp0", &dart_disp0, &dart_disp0_size))
+        bail("FDT: T8152 DCP: no ADT reg for dart-dcp or dart-disp0\n");
+
+    asc_dev_t *asc = asc_init("/arm-io/dcp");
+    bool running = asc && asc_cpu_running(asc);
+    asc_free(asc);
+    if (!running)
+        bail("FDT: T8152 DCP: coprocessor is not running\n");
+
+    /* Every page the running firmware maps must belong to a segment. */
+    struct j713_display_maps dcpmap = {.segments = segments, .count = count};
+    if (dart_walk_locked_t8110(dart_dcp, dart_dcp_size, T8152_DCP_SID, dram_start, dram_size,
+                               t8152_dcp_page, &dcpmap))
+        bail("FDT: T8152 DCP: dart-dcp SID %u maps outside the firmware segments\n", T8152_DCP_SID);
+
+    const char *aliases[] = {"disp0", "disp0_piodma"};
+    const u8 streams[] = {0, 16};
+    struct j713_display_maps maps[2] = {
+        {.segments = segments, .count = count},
+        {.segments = segments, .count = count},
+    };
+    for (u32 n = 0; n < 2; n++) {
+        if (dart_walk_locked_t8110(dart_disp0, dart_disp0_size, streams[n], dram_start, dram_size,
+                                   j713_display_page, &maps[n]))
+            bail("FDT: T8152 DCP: dart-disp0 SID %u maps outside the firmware segments\n",
+                 streams[n]);
+        for (u32 i = 0; i < count; i++)
+            if (maps[n].bytes[i] && maps[n].bytes[i] != ALIGN_UP((u64)segments[i].size, SZ_16K))
+                bail("FDT: T8152 DCP: SID %u maps segment %u partially\n", streams[n], i);
+    }
+
+    const char *uuid = adt_getprop(adt, nub, "uuid", &len);
+    if (!uuid || len != 37 || uuid[len - 1] ||
+        fdt_setprop_string(dt, fdt_path_offset(dt, "dcp"), "apple,firmware-uuid", uuid))
+        bail("FDT: T8152 DCP: cannot publish the firmware UUID\n");
+
+    if (dt_reserve_asc_firmware("/arm-io/dcp/iop-dcp-nub", NULL, "dcp", true, 0))
+        bail("FDT: T8152 DCP: firmware reservation failed\n");
+
+    u32 phandles[2];
+    for (u32 n = 0; n < 2; n++) {
+        int node = fdt_path_offset(dt, aliases[n]);
+        if (node < 0)
+            bail("FDT: T8152 DCP: no %s alias\n", aliases[n]);
+        phandles[n] = fdt_get_phandle(dt, node);
+        if (!phandles[n] && (fdt_generate_phandle(dt, &phandles[n]) ||
+                             fdt_setprop_u32(dt, node, "phandle", phandles[n])))
+            bail("FDT: T8152 DCP: no phandle for %s\n", aliases[n]);
+    }
+    for (u32 i = 0; i < count; i++) {
+        if (!maps[0].bytes[i] && !maps[1].bytes[i])
+            continue;
+        char name[64];
+        snprintf(name, sizeof(name), "asc-firmware@%lx", segments[i].phys);
+        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
+        int node = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, segments[i].phys, size);
+        if (node < 0)
+            return -1;
+        u32 phandle = fdt_get_phandle(dt, node);
+        for (u32 n = 0; n < 2; n++) {
+            if (!maps[n].bytes[i])
+                continue;
+            node = fdt_subnode_offset(dt, fdt_path_offset(dt, "/reserved-memory"), name);
+            if (node < 0 ||
+                dt_device_set_reserved_mem(node, name, phandles[n], segments[i].remap, size) ||
+                dt_device_add_mem_region(aliases[n], phandle, NULL))
+                return -1;
+        }
+    }
+
+    if (dt_set_status_okay_iommu("dcp") || dt_set_status_okay_iommu("disp0") ||
+        dt_set_status_okay_iommu("disp0_piodma"))
+        bail("FDT: T8152 DCP: could not enable the display nodes\n");
+    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s)\n", count, uuid);
+    return 0;
+}
+
+/* The hardware selects the handoff: a "dcp" alias naming an apple,t8152-dcp node. */
+static int dt_set_t8152_dcp_handoff(void)
+{
+    int dcp = fdt_path_offset(dt, "dcp");
+    if (dcp < 0 || fdt_node_check_compatible(dt, dcp, "apple,t8152-dcp"))
+        return 0;
+    return dt_display_transaction(dt_set_t8152_dcp_handoff_one, 0);
+}
+
 static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
 
 /*
@@ -10372,15 +10595,16 @@ static int dt_set_display(void)
         return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6030") ||
                !fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-               !fdt_node_check_compatible(dt, 0, "apple,t6031")) {
+               !fdt_node_check_compatible(dt, 0, "apple,t6031") || t6034_tree(dt)) {
         /*
          * Fail-soft handoff (kboot_display_handoff.c): it always returns 0, never uses the
          * helpers above (they bail out of kboot or enable nodes) and never enables a node.
          * On T8122 it does nothing unless chosen.asahi,t8122-dcp=1; the external DCP firmware is
          * reserved only after that handoff (dt_t8122_dcpext_armed()). On T6031 it does nothing
          * unless the board is a J514C or J516C, and reserves only __OS_LOG unless
-         * chosen.asahi,t6031-dcp=1 (on a J516C, dt_set_m3_defaults() sets it unless a config line
-         * set it).
+         * chosen.asahi,t6031-dcp=1. dt_set_m3_defaults() supplies it on J514C and J516C;
+         * an owner's explicit value always wins. Every T6034 tree (J514M, J516M) gets the T6034
+         * profile, chosen.asahi,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
         if (!fdt_node_check_compatible(dt, 0, "apple,t8122"))
@@ -11112,8 +11336,25 @@ static int dt_set_pmp_t6031(void)
 }
 
 /*
- * T8122: pass this Mac's PMP values on either M3 Air with the display
- * handoff switch, chosen.asahi,t8122-dcp=1.
+ * T6034 (every board: J514M, J516M): the PMP values in /chosen/asahi,t6034-pmp. No board list:
+ * dt_pass_pmp() passes them only when the ADT's /arm-io/pmp interrupts and dart-pmp reg are where
+ * the kernel puts the PMP (the T6031 layout, as on the J514M's ADT), and leaves an empty node
+ * otherwise.
+ */
+static const struct pmp_values_soc pmp_values_t6034 = {
+    "apple,t6034", "asahi,t6034-pmp", "T6034", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
+};
+
+static int dt_set_pmp_t6034(void)
+{
+    if (t6034_tree(dt))
+        dt_pass_pmp(&pmp_values_t6034);
+    return 0;
+}
+
+/*
+ * T8122: pass this Mac's PMP values with the display handoff switch, chosen.asahi,t8122-dcp=1,
+ * on any T8122 board: dt_pass_pmp() checks the ADT's /arm-io/pmp interrupts and dart-pmp reg.
  */
 static int dt_set_pmp_t8122(void)
 {
@@ -11121,9 +11362,7 @@ static int dt_set_pmp_t8122(void)
     int len = 0;
     const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-dcp", &len);
 
-    if (!opt || len != 2 || opt[0] != '1' || opt[1] != '\0' ||
-        (fdt_node_check_compatible(dt, 0, "apple,j613") &&
-         fdt_node_check_compatible(dt, 0, "apple,j615")))
+    if (!opt || len != 2 || opt[0] != '1' || opt[1] != '\0')
         return 0;
     dt_pass_pmp(&pmp_values_t8122);
     return 0;
@@ -14684,6 +14923,9 @@ static int dt_prepare_t8152(void)
         if (dt_set_serial_number() || dt_set_display_t8152() || dt_set_live_afk_t8152() ||
             dt_set_gpu(dt))
             return -1;
+        /* Fail-soft: a refused handoff leaves the display nodes disabled. */
+        if (dt_set_t8152_dcp_handoff())
+            printf("FDT: T8152 DCP handoff not published\n");
         dt_set_dcpext_t8152();
         /* The camera's preloaded firmware: keep it and export its CRCs; never fatal. */
         dt_set_t8152_isp();
@@ -15130,6 +15372,11 @@ int kboot_prepare_dt(void *fdt)
     if (chip_id == T6040 || chip_id == T6041)
         set32(0x50282c040, BIT(31));
 
+    /*
+     * A config line lost before the defaults run also covers the T6034: dt_set_m3_defaults()
+     * dropped its graphics lines, so dt_set_gpu_t6034() finds no opt-in and disables the GPU
+     * node before any measurement.
+     */
     if (dt_set_gpu(dt))
         return -1;
     if (dt_set_multitouch())
@@ -15249,6 +15496,10 @@ int kboot_prepare_dt(void *fdt)
      */
     if (chip_id == T6031) {
         dt_set_pmp_t6031();
+        dt_t6031_fw_uuids(dt);
+        dt_t6031_facts(dt);
+    } else if (chip_id == T6034) {
+        dt_set_pmp_t6034();
         dt_t6031_fw_uuids(dt);
         dt_t6031_facts(dt);
     } else if (chip_id == T6032) {
