@@ -78,7 +78,7 @@ typedef uint8_t u8;
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
-enum fw_version { V12_3, V12_3_1, V12_4, V13_5B4, V13_5, V13_6_1, V14_7, V26_5, V26_6, V26_6_2,
+enum fw_version { V_UNKNOWN, V12_3, V12_3_1, V12_4, V13_5B4, V13_5, V13_6_1, V14_7, V26_5, V26_6, V26_6_2,
                   V27_0, V27_2 };
 struct fw_version_info {
     enum fw_version version;
@@ -88,6 +88,7 @@ struct fw_version_info {
     const char *iboot;
 };
 static const struct fw_version_info fw_versions[] = {
+    [V_UNKNOWN] = {V_UNKNOWN, "unknown", {0, 0, 0}, 0, ""},
     [V12_3] = {V12_3, "12.3", {12, 3, 0}, 2, ""},
     [V13_5] = {V13_5, "13.5", {13, 5, 0}, 2, ""},
     [V14_7] = {V14_7, "14.7", {14, 7, 0}, 2, ""},
@@ -587,6 +588,9 @@ int main(int argc, char **argv)
     handed_over(&mini, V26_6_2, false);
     handed_over(&mini, V26_6, false);
     handed_over(&mini, V26_5, false);
+    /* Unrecognized firmware is neither the firmware-27 route nor a known older release. */
+    world(&mini, V_UNKNOWN);
+    refused();
     deferred_hdmi(&mini272, V27_2);
     save("j773g-27.2-deferred-to-dcpext");
     deferred_hdmi(&mini272, V27_0);
@@ -748,6 +752,7 @@ int main(int argc, char **argv)
     assert result.stdout.count("M4 HDMI display frontend regions refused; DCP mappings kept") == 15
     assert result.stdout.count("M4 HDMI DISP0 SID0/SID16 mappings and framebuffer") == 7
     assert result.stdout.count("HDMI DCP on firmware 27: deferring to the external processors") == 4
+    assert result.stdout.count("HDMI DCP on unrecognized firmware, no native DCP handoff") == 1
     # Firmware 27 is told apart by the one firmware-27 rule, with no version pin and no board name.
     handoff = function(kboot, "dt_set_m4_dcp_handoff")
     assert not re.search(r"check_compatible\(dt, 0,", handoff)

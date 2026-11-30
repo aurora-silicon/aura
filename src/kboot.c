@@ -9871,6 +9871,9 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
         printf("FDT: HDMI DCP on firmware 27: deferring to the external processors\n");
         return 0;
     }
+    /* The main-DCP route is for firmware positively known to be older than 27. */
+    if (hdmi && os_firmware.version == V_UNKNOWN)
+        bail("FDT: HDMI DCP on unrecognized firmware, no native DCP handoff\n");
 
     if (hdmi && fdt_getprop(dt, dcp_node, "memory-region", NULL))
         bail("FDT: HDMI DCP already has memory-region in the tree, no native DCP handoff\n");
