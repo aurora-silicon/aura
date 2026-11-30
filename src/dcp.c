@@ -124,71 +124,76 @@ int dcp_hdmi_hpd_level(dcp_dev_t *dcp)
 
 static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
 {
-    int node = adt_path_offset(adt, cfg->dp2hdmi_gpio);
-    if (node < 0) {
-        printf("dcp: failed to find dp2hdmi-gpio node '%s'\n", cfg->dp2hdmi_gpio);
-        return -1;
-    }
-    int hpd = adt_gpio_function_pin(adt, node, "function-hdmi_hpd", &dcp->hpd_pin);
-    dcp->hpd_on_ap = hpd <= 0;
-    if (hpd)
-        dcp->hpd_pin.reg = 0;
-    if (hpd < 0)
-        printf("dcp: function-hdmi_hpd is not an AP gpio pin, its level stays unread\n");
     dcp->hdmi_5v_was_on = false;
-    struct adt_function_smc_gpio dp2hdmi_pwr, hdmi_pwr;
-    u32 pw8_size;
-    const struct adt_function_smc_pw8 *pw8_dp2hdmi =
-        adt_getprop(adt, node, "function-dp2hdmi_pwr_en", &pw8_size);
-
-    if (chip_id == T8152 && pw8_dp2hdmi && pw8_size == sizeof(*pw8_dp2hdmi)) {
-        u32 hdmi_size;
-        const struct adt_function_smc_pw8 *pw8_hdmi =
-            adt_getprop(adt, node, "function-hdmi_pwr_en", &hdmi_size);
-        smc_dev_t *smc = smc_init();
-        if (smc) {
-            int r1 = smc_write_u64(smc, pw8_dp2hdmi->key,
-                                   ((u64)pw8_dp2hdmi->hi << 32) | pw8_dp2hdmi->lo | 1);
-            int r2 = -1;
-            if (pw8_hdmi && hdmi_size == sizeof(*pw8_hdmi))
-                r2 =
-                    smc_write_u64(smc, pw8_hdmi->key, ((u64)pw8_hdmi->hi << 32) | pw8_hdmi->lo | 1);
-            if (r1 || r2)
-                printf("dcp: pcon power failed: dp2hdmi=%d hdmi=%d\n", r1, r2);
-            smc_shutdown(smc);
-        } else {
-            printf("dcp: failed to initialize SMC for pcon power\n");
+    if (cfg->dp2hdmi_gpio[0]) {
+        int node = adt_path_offset(adt, cfg->dp2hdmi_gpio);
+        if (node < 0) {
+            printf("dcp: failed to find dp2hdmi-gpio node '%s'\n", cfg->dp2hdmi_gpio);
+            return -1;
         }
-    } else {
-        int err = adt_getprop_copy(adt, node, "function-dp2hdmi_pwr_en", &dp2hdmi_pwr,
-                                   sizeof(dp2hdmi_pwr));
-        if (err < 0)
-            printf("dcp: failed to get dp2hdmi_pwr_en gpio\n");
-        else
-            dcp->dp2hdmi_pwr_gpio = dp2hdmi_pwr.gpio;
-        err = adt_getprop_copy(adt, node, "function-hdmi_pwr_en", &hdmi_pwr, sizeof(hdmi_pwr));
-        if (err < 0)
-            printf("dcp: failed to get hdmi_pwr_en gpio\n");
-        else
-            dcp->hdmi_pwr_gpio = hdmi_pwr.gpio;
+        int hpd = adt_gpio_function_pin(adt, node, "function-hdmi_hpd", &dcp->hpd_pin);
+        dcp->hpd_on_ap = hpd <= 0;
+        if (hpd)
+            dcp->hpd_pin.reg = 0;
+        if (hpd < 0)
+            printf("dcp: function-hdmi_hpd is not an AP gpio pin, its level stays unread\n");
+        struct adt_function_smc_gpio dp2hdmi_pwr, hdmi_pwr;
+        u32 pw8_size;
+        const struct adt_function_smc_pw8 *pw8_dp2hdmi =
+            adt_getprop(adt, node, "function-dp2hdmi_pwr_en", &pw8_size);
 
-        if (dcp->dp2hdmi_pwr_gpio && dcp->hdmi_pwr_gpio) {
+        if (chip_id == T8152 && pw8_dp2hdmi && pw8_size == sizeof(*pw8_dp2hdmi)) {
+            u32 hdmi_size;
+            const struct adt_function_smc_pw8 *pw8_hdmi =
+                adt_getprop(adt, node, "function-hdmi_pwr_en", &hdmi_size);
             smc_dev_t *smc = smc_init();
             if (smc) {
-                /* Whether the connector's 5 V was already on decides what the HPD pin means: its
-                 * SMC gpio's output latch, queried without changing it */
-                u32 was;
-                int r = smc_rw_u32(smc, dcp->hdmi_pwr_gpio, SMC_GPIO_CMD_OUTPUT, &was);
-                dcp->hdmi_5v_was_on = !r && (was & 1);
-                if (r)
-                    printf("dcp: HDMI 5 V state unknown (%d)\n", r);
-                else
-                    printf("dcp: HDMI 5 V before this stage: 0x%x\n", was);
-                smc_write_u32(smc, dcp->dp2hdmi_pwr_gpio, 0x800001);
-                smc_write_u32(smc, dcp->hdmi_pwr_gpio, 0x800001);
+                int r1 = smc_write_u64(smc, pw8_dp2hdmi->key,
+                                       ((u64)pw8_dp2hdmi->hi << 32) | pw8_dp2hdmi->lo | 1);
+                int r2 = -1;
+                if (pw8_hdmi && hdmi_size == sizeof(*pw8_hdmi))
+                    r2 = smc_write_u64(smc, pw8_hdmi->key,
+                                       ((u64)pw8_hdmi->hi << 32) | pw8_hdmi->lo | 1);
+                if (r1 || r2)
+                    printf("dcp: pcon power failed: dp2hdmi=%d hdmi=%d\n", r1, r2);
                 smc_shutdown(smc);
+            } else {
+                printf("dcp: failed to initialize SMC for pcon power\n");
+            }
+        } else {
+            int err = adt_getprop_copy(adt, node, "function-dp2hdmi_pwr_en", &dp2hdmi_pwr,
+                                       sizeof(dp2hdmi_pwr));
+            if (err < 0)
+                printf("dcp: failed to get dp2hdmi_pwr_en gpio\n");
+            else
+                dcp->dp2hdmi_pwr_gpio = dp2hdmi_pwr.gpio;
+            err = adt_getprop_copy(adt, node, "function-hdmi_pwr_en", &hdmi_pwr, sizeof(hdmi_pwr));
+            if (err < 0)
+                printf("dcp: failed to get hdmi_pwr_en gpio\n");
+            else
+                dcp->hdmi_pwr_gpio = hdmi_pwr.gpio;
+
+            if (dcp->dp2hdmi_pwr_gpio && dcp->hdmi_pwr_gpio) {
+                smc_dev_t *smc = smc_init();
+                if (smc) {
+                    /* Whether the connector's 5 V was already on decides what the HPD pin means:
+                     * its SMC gpio's output latch, queried without changing it */
+                    u32 was;
+                    int r = smc_rw_u32(smc, dcp->hdmi_pwr_gpio, SMC_GPIO_CMD_OUTPUT, &was);
+                    dcp->hdmi_5v_was_on = !r && (was & 1);
+                    if (r)
+                        printf("dcp: HDMI 5 V state unknown (%d)\n", r);
+                    else
+                        printf("dcp: HDMI 5 V before this stage: 0x%x\n", was);
+                    smc_write_u32(smc, dcp->dp2hdmi_pwr_gpio, 0x800001);
+                    smc_write_u32(smc, dcp->hdmi_pwr_gpio, 0x800001);
+                    smc_shutdown(smc);
+                }
             }
         }
+    } else {
+        dcp->hpd_on_ap = true;
+        dcp->hpd_pin.reg = 0;
     }
 
     dcp->die = cfg->die;
@@ -341,7 +346,11 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
     if (cfg && cfg->dptx_phy[0]) {
         strncpy(dcp_pmgr_dev, cfg->pmgr_dev, sizeof(dcp_pmgr_dev));
         dcp_die = cfg->die;
-        pmgr_adt_power_enable(cfg->dcp);
+        if (pmgr_adt_power_enable(cfg->dcp) < 0) {
+            pmgr_power_on(dcp_die, cfg->pmgr_dev);
+            if (!strcmp(cfg->dcp, "/arm-io/dcpext"))
+                pmgr_adt_power_enable("/arm-io/dispext0");
+        }
         int phy_node = adt_path_offset(adt, cfg->dptx_phy);
         if (phy_node >= 0 && adt_is_compatible(adt, phy_node, "dptx-phy,t8152")) {
             /* The T8152 dptx-phy node lists gate 5 in power-gates, which is
@@ -552,7 +561,7 @@ int dcp_shutdown(dcp_dev_t *dcp, bool sleep)
         dcp->dpav_ep = NULL;
     /* The DPTX ports use the PHY until their endpoint has stopped. */
     if (!dcp->dptx_ep) {
-        free(dcp->phy);
+        dptx_phy_shutdown(dcp->phy);
         dcp->phy = NULL;
     }
     /* The firmware may still use every buffer and mapping below until it has
