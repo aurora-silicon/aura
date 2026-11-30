@@ -194,10 +194,6 @@ SECTIONS {
     _rodata_end = .;
     _data_start = .;
     .data : ALIGN(0x10000) {
-        _smp_shared_start = .;
-        *(.data.smp_shared)
-        . = ALIGN(0x10000);
-        _smp_shared_end = .;
         *(.data)
         *(.data.*)
         . = ALIGN(8);
@@ -209,6 +205,15 @@ SECTIONS {
     } :data
     .bss : ALIGN(0x10000) {
         _bss_start = .;
+        /*
+         * smp.c's SMP_SHARED state, on pages of its own: memory.c maps them uncached. It is
+         * .bss, so it takes no room in the file; smp_shared_init() sets the values that do not
+         * start as zero.
+         */
+        _smp_shared_start = .;
+        *(.bss.smp_shared)
+        . = ALIGN(0x10000);
+        _smp_shared_end = .;
         *(.bss)
         *(.bss.*)
         *(.dynbss)
