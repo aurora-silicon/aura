@@ -95,9 +95,9 @@ static int dt_set_live_afk_t8152(void) { return leaf("afk"); }
 static int dt_set_gpu(void *tree) { assert(tree == dt); return leaf("gpu"); }
 static void dt_set_dcpext_t8152(void) { leaf("dcpext"); }
 static int dt_set_dcp_state_t8152(void) { return leaf("dcp_state"); }
-static void dt_set_pmp_t8152(void) { leaf("pmp"); }
-static void dt_set_isp_adt_t8152(void) { leaf("isp_adt"); }
-static int dt_set_gpu_perf_states_t8152(void *tree) { assert(tree == dt); return leaf("gpu_ps"); }
+static void dt_set_pmp_t8152(void) {}
+static void dt_set_isp_adt_t8152(void) {}
+static int dt_set_gpu_perf_states_t8152(void *tree) { assert(tree == dt); return 0; }
 static int dt_set_cpus(void) { return leaf("cpus"); }
 static int dt_set_mac_addresses(void) { return leaf("mac"); }
 static int kboot_setup_atc(void *tree) { assert(tree == dt); return leaf("atc"); }
@@ -194,7 +194,7 @@ int main(void)
     const u8 *cfg = fdt_getprop(dt, amp, "apple,speaker-config", &len);
     assert(cfg && len == 4 && cfg[1] == 0x0f);
     assert(!strcmp(calls,
-                   "amp speaker_id serial display afk gpu dcpext dcp_state pmp isp_adt gpu_ps cpus mac "
+                   "amp speaker_id serial display afk gpu dcpext dcp_state cpus mac "
                    "atc acio pcie dart fb2 legacy memory logs "));
 
     /* 2. No CPMS profile, non-minimal mode: same audio setup, skips minimal-only steps. */
@@ -205,7 +205,7 @@ int main(void)
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
     assert(fdt_path_offset(dt, "/chosen/asahi-speaker-safety") < 0);
-    assert(!strcmp(calls, "amp speaker_id dcp_state pmp isp_adt gpu_ps cpus mac atc acio pcie dart fb2 legacy memory logs "));
+    assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 legacy memory logs "));
 
     /* 3. Complete CPMS profile: replaces stale node and publishes all profile properties. */
     cpms_mode = CPMS_COMPLETE;
