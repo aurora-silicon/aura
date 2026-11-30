@@ -108,6 +108,14 @@ static void dt_copy_dart_tunables(const char *const *darts)
     leaf("dart");
 }
 static int dt_set_fb2_t8152(void) { return leaf("fb2"); }
+static struct {
+    u64 phys_base, mem_size;
+} cur_boot_args = {0x10000000000, 0x200000000};
+static int dart_reserve_legacy_tables(void *tree, u64 base, u64 size)
+{
+    assert(tree == dt && base == cur_boot_args.phys_base && size == cur_boot_args.mem_size);
+    return leaf("legacy");
+}
 static int dt_set_memory(void) { return leaf("memory"); }
 static void dt_reserve_rtbuddyseg_logs(void) { leaf("logs"); }
 
@@ -184,7 +192,7 @@ int main(void)
     assert(cfg && len == 4 && cfg[1] == 0x0f);
     assert(!strcmp(calls,
                    "amp speaker_id serial display afk gpu dcpext dcp_state cpus mac "
-                   "atc acio pcie dart fb2 memory logs "));
+                   "atc acio pcie dart fb2 legacy memory logs "));
 
     /* 2. No CPMS profile, non-minimal mode: same audio setup, skips minimal-only steps. */
     cpms_mode = CPMS_NONE;
@@ -194,7 +202,7 @@ int main(void)
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
     assert(fdt_path_offset(dt, "/chosen/asahi-speaker-safety") < 0);
-    assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 memory logs "));
+    assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 legacy memory logs "));
 
     /* 3. Complete CPMS profile: replaces stale node and publishes all profile properties. */
     cpms_mode = CPMS_COMPLETE;

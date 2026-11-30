@@ -37,6 +37,7 @@ bool has_dcp;
 bool display_is_external;
 bool display_is_dptx;
 bool display_needs_power_cycle;
+static bool display_external_lit;
 
 static const display_config_t display_config_m1 = {
     .dcp = "/arm-io/dcp",
@@ -137,24 +138,17 @@ static void display_afk_restart(const char *adt_path)
             display_afk_restarted[i] = true;
 }
 
+/*
+ * J473: HDMI (the DP to HDMI converter behind dptx-phy) on the primary DCP, as
+ * macOS does; dcpext serves the USB-C ports, where it offers DSC.
+ */
 static const display_config_t display_config_m2 = {
-#if USE_DCPEXT
-    .dcp = "/arm-io/dcpext",
-    .dcp_dart = "/arm-io/dart-dcpext",
-    .disp_dart = "/arm-io/dart-dispext0",
-    .pmgr_dev = "DISPEXT_CPU0",
-    .dcp_alias = "dcpext",
-    .dcp_index = 1,
-#else
     .dcp = "/arm-io/dcp",
     .dcp_dart = "/arm-io/dart-dcp",
     .disp_dart = "/arm-io/dart-disp0",
-    .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio",
-    .dptx_phy = "/arm-io/dptx-phy",
     .pmgr_dev = "DISP0_CPU0",
     .dcp_alias = "dcp",
     .dcp_index = 0,
-#endif
     .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio",
     .dptx_phy = "/arm-io/dptx-phy",
     .num_dptxports = 2,
@@ -456,6 +450,7 @@ int display_start_dcp(void)
     }
 
     display_is_dptx = !!disp_cfg->dptx_phy[0];
+    display_external_lit = false;
 
     display_afk_restart(disp_cfg->dcp);
     dcp = dcp_init(disp_cfg);
@@ -669,6 +664,8 @@ int display_configure(const char *config)
         printf("display: failed to set power\n");
         return ret;
     }
+    if (display_is_external)
+        display_external_lit = true;
 
     // Sonoma bug workaround
     mdelay(100);
@@ -1250,27 +1247,35 @@ static int display_handoff_t8152(void)
 }
 
 /*
- * Once a dptx-port that speaks AFKv2 has been connected, its DCP acknowledges no power request:
- * on the M2 Mac mini with the 27.2 firmware neither AP QUIESCED or IDLE nor IOP SLEEP is answered,
- * even after the display is released and powered off. It cannot be slept or quiesced, so it is
- * handed on running, as the T8152 and T8132 displays are, with the display left lit: the next
- * stage keeps showing the framebuffer.
+ * Once a dptx-port that speaks AFKv2 has been connected (M2 Mac mini on 27.2 firmware), or an
+ * external display on an AFKv2 iBoot interface has been powered on (M1 Mac mini J274 HDMI on 27.2
+ * firmware), its DCP acknowledges no power request: neither AP QUIESCED or IDLE nor IOP SLEEP is
+ * answered. It cannot be slept or quiesced, so it is handed on running, as the T8152 and T8132
+ * displays are, with the display left lit: the next stage keeps showing the framebuffer and Linux
+ * adopts the live RTKit session via apple,rtkit-handoff ("dcp-live-v1").
+ *
+ * Without an attached display (headless), a direct external AFKv2 DCP never powers on or modesets
+ * and still sleeps cleanly, so it keeps the sleep path.
  */
-static bool display_dptx_hands_on(void)
+static bool display_dcp_hands_on(void)
 {
-    return display_is_dptx && dcp && dcp_dptx_is_afkv2(dcp->dptx_ep);
+    if (!dcp)
+        return false;
+    if (display_is_dptx && dcp_dptx_is_afkv2(dcp->dptx_ep))
+        return true;
+    return display_is_external && display_external_lit && dcp_ib_is_afkv2(iboot);
 }
 
 bool display_needs_live_receiver(void)
 {
     return dcp_handed_on_live() || display_inherited_live_heap(NULL) ||
-           (iboot && display_dptx_hands_on() && !display_hands_on_live());
+           (iboot && display_dcp_hands_on() && !display_hands_on_live());
 }
 
 /* Stop the endpoints before callers lay out the next image or measure its reservations. */
 int display_prepare_live_handoff(void)
 {
-    if (!iboot || !display_dptx_hands_on())
+    if (!iboot || !display_dcp_hands_on())
         return 0;
 
     return display_shutdown(DCP_SLEEP_IF_EXTERNAL);
@@ -1382,11 +1387,14 @@ int display_shutdown(dcp_shutdown_mode mode)
         return 0;
 
     if (iboot) {
+        bool hands_on = display_dcp_hands_on();
         /* An endpoint that does not stop stays registered, so dcp_shutdown()
          * retries it with the rest and reports the DCP as still running. */
         dcp_ib_shutdown(iboot);
-        if (display_dptx_hands_on()) {
-            printf("display: handing the DCP on running (its dptx-port speaks AFKv2)\n");
+        display_external_lit = false;
+        if (hands_on) {
+            printf("display: handing the DCP on running (%s)\n",
+                   display_is_dptx ? "its dptx-port speaks AFKv2" : "external AFKv2 display");
             iboot = NULL;
             return dcp_hand_on(dcp) < 0 ? -1 : 0;
         }
