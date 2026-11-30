@@ -26,6 +26,7 @@ Environment (all optional; 1 enables a switch):
   AURA_S2R_COPROC          also hook the coprocessor and exclave mailboxes
   AURA_S2R_MEM             T6050: also hook the MCC, AMCC, DCS and coprocessor DARTs
   AURA_S2R_CP_NO_ANS       T6050 COPROC: leave ANS's own pages unhooked
+  AURA_S2R_CP_ONLY=<list>  lab: T6050 COPROC only on these coprocessors (e.g. pmp,dcp), no SPMI
   AURA_S2R_DCP_PKT         T6050 COPROC: copy the DCPs' IOMFB packets into the ring
   AURA_S2R_DCP_PKT_MAX     input bytes copied per packet (default 128)
   AURA_S2R_DCP_PKT_FULL    up to 4 tags (e.g. A407,A408) copied whole, input and output
@@ -171,6 +172,7 @@ KNOWN_ENV = {
     "AURA_S2R_WAKE_S",
     "AURA_S2R_GO_COUNT",
     "AURA_S2R_CP_NO_ANS",
+    "AURA_S2R_CP_ONLY",
     "AURA_S2R_CP_ANSX",
     "AURA_S2R_DCP_PKT",
     "AURA_S2R_DCP_PKT_MAX",
@@ -1017,6 +1019,15 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
     if env_on("AURA_S2R_CP_NO_ANS"):
         p.write32(sym["sptm_virt_s2r_cp_skip_ans"], 1)
         print("coprocessor trace: ANS's pages left unhooked")
+    cponly = os.environ.get("AURA_S2R_CP_ONLY")
+    if cponly:
+        raw = cponly.encode()
+        if len(raw) > 63:
+            raise SystemExit("AURA_S2R_CP_ONLY: at most 63 characters")
+        raw += bytes(64 - len(raw))
+        for i in range(0, 64, 4):
+            p.write32(sym["sptm_virt_s2r_cp_only"] + i, int.from_bytes(raw[i:i + 4], "little"))
+        print("coprocessor trace: only %s" % cponly)
     if os.environ.get("AURA_S2R_CP_ANSX"):
         p.write32(sym["sptm_virt_s2r_cp_ansx"], env_int("AURA_S2R_CP_ANSX"))
         print("coprocessor trace: ANS storage-side pages, mask", os.environ["AURA_S2R_CP_ANSX"])

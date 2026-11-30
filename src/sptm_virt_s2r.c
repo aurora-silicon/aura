@@ -121,6 +121,8 @@ u64 sptm_virt_s2r_probe_at;
 u32 sptm_virt_s2r_usb_retake;   /* 1: re-take the link after a wake; n > 1: also drop it n s in */
 u32 sptm_virt_s2r_usb_delay_ms; /* delay from XNU's return to the re-take, 0 = default */
 u32 sptm_virt_s2r_cp_skip_ans;  /* T6050 COPROC: leave ANS's own pages unhooked */
+/* lab: T6050 COPROC only on these /arm-io coprocessors (comma list, e.g. "pmp,dcp"), no SPMI; empty = all */
+char sptm_virt_s2r_cp_only[64];
 u32 sptm_virt_s2r_cp_ansx;      /* T6050 COPROC: S2R_CP_ANSX_* pages around ANS too */
 /* S2R_CP_ANSX_QUIET: XNU's NVMe registers (sart-ans reg[2]); per-I/O writes are only counted */
 static u64 s2r_nvme_quiet_page, s2r_nvme_quiet_n;
@@ -1595,6 +1597,24 @@ static bool s2r_cp_compat(int node, const char *prefix)
     return c && len && !strncmp(c, prefix, strlen(prefix));
 }
 
+/* AURA_S2R_CP_ONLY: is this coprocessor named in the list (all are when the list is empty)? */
+static bool s2r_cp_only_ok(const char *name)
+{
+    const char *s = sptm_virt_s2r_cp_only;
+    size_t n = strlen(name);
+    if (!s[0])
+        return true;
+    while (*s) {
+        const char *e = s;
+        while (*e && *e != ',')
+            e++;
+        if ((size_t)(e - s) == n && !strncmp(s, name, n))
+            return true;
+        s = *e ? e + 1 : e;
+    }
+    return false;
+}
+
 static void s2r_t6050_coproc(bool mem)
 {
     static const char *const spmi[] = {"nub-spmi2", "nub-spmi3", "nub-spmi-a0", "nub-spmi-a1",
@@ -1616,7 +1636,7 @@ static void s2r_t6050_coproc(bool mem)
     ADT_FOREACH_CHILD(adt, node)
     {
         const char *name = adt_get_name(adt, node);
-        if (!name || (sptm_virt_s2r_cp_skip_ans && !strcmp(name, "ans")))
+        if (!name || (sptm_virt_s2r_cp_skip_ans && !strcmp(name, "ans")) || !s2r_cp_only_ok(name))
             continue;
         if (s2r_cp_compat(node, "iop,ascwrap") || s2r_cp_compat(node, "iop-sep,ascwrap")) {
             s2r_cp_reg(name, 0, "asc", 0, 0x4000);
@@ -1637,7 +1657,8 @@ static void s2r_t6050_coproc(bool mem)
             s2r_cp_reg(name, 0, "mbox", 0, 0x4000);
         }
     }
-    for (unsigned i = 0; i < ARRAY_SIZE(spmi); i++)
+    sptm_virt_s2r_cp_only[sizeof(sptm_virt_s2r_cp_only) - 1] = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(spmi) && !sptm_virt_s2r_cp_only[0]; i++)
         for (int r = 0; r < 3; r++)
             s2r_cp_reg(spmi[i], r, "regs", 0, 0x4000);
     /* ANS's storage side: its SART, the NVMe BAR's registers, the AUS5 PHY windows. */
