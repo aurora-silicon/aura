@@ -172,6 +172,12 @@ SECTIONS {
         /* The load header's footprint (start.S) leaves an R_AARCH64_NONE here; keep it inside the
          * padding and out of the range apply_rela() walks, which only accepts relative entries. */
         *(.rela.init)
+    } :rodata
+    /* The packed relative relocations (-z pack-relative-relocs, see aura-raw.ld). */
+    .relr.dyn : {
+        _relr_start = .;
+        *(.relr.dyn)
+        _relr_end = .;
         . = ALIGN(0x10000);
     } :rodata
     _rodata_end = .;

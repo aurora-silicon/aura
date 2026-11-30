@@ -44,8 +44,8 @@ SECTIONS {
         _init_content_end = .; /* tools/stage1_room.py */
     } :text
     /*
-     * .init, .text, .rodata and .rela.dyn follow each other with no step between them: memory.c
-     * maps [_base, _rodata_end) RX as one region and smp.c cleans it as one range, so a step only
+     * .init, .text, .rodata and the relocations follow each other with no step between them:
+     * memory.c maps [_base, _rodata_end) RX as one region and smp.c cleans it as one range, so a step only
      * left part of a slot unused and made code move between slots by hand to fit.
      */
     .text : {
@@ -79,6 +79,19 @@ SECTIONS {
         /* The load header's footprint (start.S) leaves an R_AARCH64_NONE here; keep it inside the
          * padding and out of the range apply_rela() walks, which only accepts relative entries. */
         *(.rela.init)
+    } :text
+    /*
+     * The relative relocations of aligned pointers, packed (-z pack-relative-relocs): an address
+     * entry relocates one word, a bitmap entry up to 63 words after it, and each word holds its
+     * link-time value (base 0) in the file. Stored as one 24-byte .rela.dyn entry per pointer
+     * they took about 74 KiB of the ESP Stage 2 and pushed it close to _file_limit; packed they
+     * take about 10 KiB. apply_relr() (startup.c) applies them after apply_rela(), once per run;
+     * .rela.dyn keeps the relocations a linker does not pack (unaligned words).
+     */
+    .relr.dyn : {
+        _relr_start = .;
+        *(.relr.dyn)
+        _relr_end = .;
         _rodata_content_end = .;
         . = ALIGN(_layout_step);
     } :text

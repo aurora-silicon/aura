@@ -44,18 +44,21 @@ class LinkedProgram:
 
         addrs = self._load_elf_symbols(self.base_object, self.u.proxy.get_base())
 
-        # sanity check: compare the .rela table between ELF and aura image on target
-        rela_base = addrs["_rela_start"]
-        rela_length = addrs["_rela_end"] - rela_base
-        rela_target = self.u.iface.readmem(rela_base, rela_length)
-
-        tmp = os.path.join(tempfile.mkdtemp(), "bin")
+        # sanity check: compare the relocation tables (.rela.dyn, and .relr.dyn where the image
+        # has one) between ELF and aura image on target
         path = os.path.join(self.SOURCE_ROOT, self.base_object)
-        run_tool(_toolchain.OBJCOPY, "-O", "binary", path, tmp, "--only-section=.rela.dyn")
-        rela_objfile = open(tmp, "rb").read()
+        for section, start, end in ((".rela.dyn", "_rela_start", "_rela_end"),
+                                    (".relr.dyn", "_relr_start", "_relr_end")):
+            if start not in addrs:
+                continue
+            table_target = self.u.iface.readmem(addrs[start], addrs[end] - addrs[start])
 
-        if rela_objfile[:len(rela_target)] != rela_target:
-            raise Exception(f"Mismatch between {self.base_object} and image on target")
+            tmp = os.path.join(tempfile.mkdtemp(), "bin")
+            run_tool(_toolchain.OBJCOPY, "-O", "binary", path, tmp, f"--only-section={section}")
+            table_objfile = open(tmp, "rb").read()
+
+            if table_objfile[:len(table_target)] != table_target:
+                raise Exception(f"Mismatch between {self.base_object} and image on target")
 
     def aura_is_macho(self):
         p = self.u.proxy
