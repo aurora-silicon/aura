@@ -164,6 +164,8 @@ int main(int argc, char **argv)
     dptx_phy_t *phy = dptx_phy_init("/arm-io/lpdptx-phy0", 2);
     if (!strcmp(mode, "refused")) {
         printf("phy=%s\n", phy ? "made" : "none");
+        if (phy)
+            dptx_phy_shutdown(phy);
         return 0;
     }
     assert(phy);
@@ -178,6 +180,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "calfail")) {
         fail_cal = 1;
         printf("activate=%d\n", dptx_phy_activate(phy));
+        dptx_phy_shutdown(phy);
         return 0;
     }
     assert(!dptx_phy_activate(phy));
@@ -213,6 +216,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "pllfail")) {
         fail_lock = 1;
         printf("rate=%d\n", dptx_phy_set_link_rate(phy, 2700));
+        dptx_phy_shutdown(phy);
         return 0;
     }
     assert(!dptx_phy_deactivate(phy));
