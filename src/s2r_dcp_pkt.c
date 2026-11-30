@@ -324,7 +324,7 @@ AURA_XTEXT static bool s2r_dcp_copy(int idx, struct s2r_dcp *d, u64 off, int kin
         full = pa2 && sptm_virt_peek64(pa2, &w2) &&
                ((w2 >> 32) == sptm_virt_s2r_dcp_pkt_bufobj ||
                 (sptm_virt_s2r_dcp_pkt_bufobj == 0xffffffff && (w2 >> 32) != 0x0e));
-        if (full)
+        if (full && sptm_virt_s2r_dcp_pkt_bufobj != 0xffffffff)
             s2r_samp(idx, d, a2i);
     }
     /* D451 allocate_buffer reply (in 0x14): DVA + capacity at the output */
