@@ -69,6 +69,10 @@ u32 t8152_psd_state(u32 service)
 static char dcp_pmgr_dev[16] = "DISP0_CPU0";
 static u32 dcp_die;
 
+/* Set when the last dcp_init() found its DCP's CPU domain left under hardware control: the boot
+ * loader started that DCP, so its power state is not written and it is not reset. */
+static bool dcp_power_inherited;
+
 /* Set when a DCP did not stop. Its buffers and mappings are kept, and the next
  * stage must not be entered while the firmware may still use them. */
 static bool dcp_running;
@@ -342,11 +346,19 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
     u32 sid;
 
     dcp_init_quiesced = false;
+    dcp_power_inherited = false;
 
     if (cfg && cfg->dptx_phy[0]) {
         strncpy(dcp_pmgr_dev, cfg->pmgr_dev, sizeof(dcp_pmgr_dev));
         dcp_die = cfg->die;
-        if (pmgr_adt_power_enable(cfg->dcp) < 0) {
+        /* A DCP the boot loader started has its CPU domain targeted on with AUTO_ENABLE, the
+         * hardware gating it while the controller idles. Taking that domain over (clearing
+         * AUTO_ENABLE, or a reset) raises an asynchronous SError, so leave it as it is. */
+        dcp_power_inherited = pmgr_power_is_auto(dcp_die, dcp_pmgr_dev) == 1;
+        if (dcp_power_inherited) {
+            printf("dcp: %s: %s left on under hardware control; keeping its power state\n",
+                   cfg->dcp, dcp_pmgr_dev);
+        } else if (pmgr_adt_power_enable(cfg->dcp) < 0) {
             pmgr_power_on(dcp_die, cfg->pmgr_dev);
             if (!strcmp(cfg->dcp, "/arm-io/dcpext"))
                 pmgr_adt_power_enable("/arm-io/dispext0");
@@ -413,7 +425,7 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         printf("dcp: failed to create firmware mappings\n");
         goto out_iovad;
     }
-    if (ret > 0) {
+    if (ret > 0 && !dcp_power_inherited) {
         pmgr_reset(dcp_die, dcp_pmgr_dev);
     }
 
@@ -574,7 +586,7 @@ int dcp_shutdown(dcp_dev_t *dcp, bool sleep)
         dcp_mark_running();
         return -1;
     }
-    if (sleep)
+    if (sleep && !dcp_power_inherited)
         pmgr_reset(dcp_die, dcp_pmgr_dev);
     rtkit_free(dcp->rtkit);
     dart_shutdown(dcp->dart_disp);
