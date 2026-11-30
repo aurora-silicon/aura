@@ -116,6 +116,7 @@ static int dart_reserve_legacy_tables(void *tree, u64 base, u64 size)
     assert(tree == dt && base == cur_boot_args.phys_base && size == cur_boot_args.mem_size);
     return leaf("legacy");
 }
+static int dt_set_sep(void) { return 0; }
 static int dt_set_memory(void) { return leaf("memory"); }
 static void dt_reserve_rtbuddyseg_logs(void) { leaf("logs"); }
 

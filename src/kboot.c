@@ -14267,6 +14267,13 @@ static int dt_prepare_t8152(void)
     if (dart_reserve_legacy_tables(dt, cur_boot_args.phys_base, cur_boot_args.mem_size))
         bail("FDT: couldn't reserve inherited display translation tables\n");
     /*
+     * The SEP carve-out and boot manifests, as on every other chip: a tree without a sep alias is
+     * left as it is, and a refusal once the alias resolves stops the boot, because the SEP node
+     * would otherwise stay enabled without its no-map sep-firmware reservation.
+     */
+    if (dt_set_sep())
+        return -1;
+    /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
      * resulting RAM bounds. No-map log nodes do not alter /memory.
      */
