@@ -58,6 +58,9 @@ static struct s2r_dcp {
     u64 open[2][S2R_DCP_OPEN]; /* outstanding packets per direction, for their replies */
     int nopen[2];
     u8 busy; /* one core at a time; a contended access is not followed */
+    /* lab (PKT_BUF): the display pipe's DARTs (dart-disp0 + -isoc for dcp, dispextN for dcpextN) */
+    u64 xdart[2], xdart_size[2];
+    u8 xnsid[2];
 } s2r_dcp[S2R_DCP_N];
 static int s2r_n_dcp;
 u32 sptm_virt_s2r_dcp_pkt; /* host: copy the DCPs' IOMFB packets into the ring */
@@ -268,21 +271,13 @@ AURA_XTEXT static int s2r_buf_visit(u64 iova, u64 pa, void *opaque)
     return 0;
 }
 
-AURA_XTEXT static u64 s2r_buf_page(int idx, struct s2r_dcp *d, u64 dva)
+/* One DART (base, size, sid count): the PA of a 16 KiB DVA page, 3-level then 2-level, or 0. */
+AURA_XTEXT static u64 s2r_buf_walk1(u64 dart, u64 dart_size, u8 nsid, u64 dva, u64 ram, u64 ram_end,
+                                    int *hit_sid)
 {
-    u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32)), ram_end = ram + mem_size_actual;
-    dva &= ~0x3fffUL;
-    for (int i = 0; i < s2r_buf_ncache; i++)
-        if (s2r_buf_cache[i].idx == idx && s2r_buf_cache[i].dva == dva)
-            return s2r_buf_cache[i].pa;
-    u64 found = 0;
-    for (int n = -1; n < d->nsid && !found; n++) {
-        if ((n >= 0 && n == d->sid) || (n < 0 && d->sid < 0))
-            continue;
-        u8 sid = n < 0 ? d->sid : n;
-        /* 3-level, as s2r_dcp_lookup3() */
-        if (d->dart_size >= 0x1400 + 4 * ((u64)sid + 1)) {
-            u32 tcr = read32(d->dart + 0x1000 + 4 * sid), ttbr = read32(d->dart + 0x1400 + 4 * sid);
+    for (int sid = 0; sid < nsid; sid++) {
+        if (dart_size >= 0x1400 + 4 * ((u64)sid + 1)) {
+            u32 tcr = read32(dart + 0x1000 + 4 * sid), ttbr = read32(dart + 0x1400 + 4 * sid);
             if ((tcr & BIT(0)) && !(tcr & (BIT(1) | BIT(7))) && (ttbr & 1)) {
                 u64 t = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14, pte = 0;
                 static const u8 shift[3] = {36, 25, 14};
@@ -295,19 +290,43 @@ AURA_XTEXT static u64 s2r_buf_page(int idx, struct s2r_dcp *d, u64 dva)
                     }
                     t = ((pte >> 10) & GENMASK(29, 0)) << 14;
                 }
-                if (pte && t >= ram && t <= ram_end - 0x4000)
-                    found = t;
+                if (pte && t >= ram && t <= ram_end - 0x4000) {
+                    *hit_sid = sid;
+                    return t;
+                }
             }
         }
-        if (!found && dva < BIT(S2R_DCP_T8110_IOVA_BITS)) {
+        if (dva < BIT(S2R_DCP_T8110_IOVA_BITS)) {
             struct s2r_buf_walk w = {dva, 0};
-            if (dart_walk_locked_t8110(d->dart, d->dart_size, sid, ram, mem_size_actual,
-                                       s2r_buf_visit, &w) >= 0 &&
-                w.pa >= ram && w.pa <= ram_end - 0x4000)
-                found = w.pa;
+            if (dart_walk_locked_t8110(dart, dart_size, sid, ram, ram_end - ram, s2r_buf_visit,
+                                       &w) >= 0 &&
+                w.pa >= ram && w.pa <= ram_end - 0x4000) {
+                *hit_sid = 0x100 | sid;
+                return w.pa;
+            }
         }
     }
-    printf("SPTM-virt[s2r]: dcp-pkt buf dcp%d dva 0x%lx -> pa 0x%lx\n", idx, dva, found);
+    return 0;
+}
+
+AURA_XTEXT static u64 s2r_buf_page(int idx, struct s2r_dcp *d, u64 dva)
+{
+    u64 ram = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32)), ram_end = ram + mem_size_actual;
+    dva &= ~0x3fffUL;
+    for (int i = 0; i < s2r_buf_ncache; i++)
+        if (s2r_buf_cache[i].idx == idx && s2r_buf_cache[i].dva == dva)
+            return s2r_buf_cache[i].pa;
+    int sid = -1, which = 0;
+    u64 found = s2r_buf_walk1(d->dart, d->dart_size, d->nsid, dva, ram, ram_end, &sid);
+    if (!found && d->have_vm_base && dva < d->vm_base &&
+        (found = s2r_buf_walk1(d->dart, d->dart_size, d->nsid, d->vm_base + dva, ram, ram_end, &sid)))
+        which = 3; /* the descriptor held the IOVA: DVA = vm-base + it */
+    for (int x = 0; x < 2 && !found; x++)
+        if (d->xdart[x] && (found = s2r_buf_walk1(d->xdart[x], d->xdart_size[x], d->xnsid[x], dva,
+                                                  ram, ram_end, &sid)))
+            which = 1 + x;
+    printf("SPTM-virt[s2r]: dcp-pkt buf dcp%d dva 0x%lx -> pa 0x%lx (dart %d sid 0x%x)\n", idx,
+           dva, found, which, sid);
     if (s2r_buf_ncache < S2R_BUF_CACHE)
         s2r_buf_cache[s2r_buf_ncache++] = (typeof(s2r_buf_cache[0])){dva, found, idx};
     return found;
@@ -493,5 +512,26 @@ AURA_XTEXT void s2r_dcp_add(const char *name, u64 mbox)
            s2r_n_dcp, name, mbox, base, s2r_dcp[s2r_n_dcp].have_vm_base ? "" : "(none) ",
            s2r_dcp[s2r_n_dcp].vm_base, s2r_dcp[s2r_n_dcp].nsid, s2r_dcp[s2r_n_dcp].sid,
            s2r_dcp[s2r_n_dcp].levels);
+    /* lab (PKT_BUF): dcp -> dart-disp0(-isoc), dcpextN -> dart-dispextN(-isoc) */
+    char disp[24];
+    if (!strcmp(name, "dcp"))
+        snprintf(disp, sizeof(disp), "disp0");
+    else if (!strncmp(name, "dcpext", 6))
+        snprintf(disp, sizeof(disp), "dispext%s", name + 6);
+    else
+        disp[0] = 0;
+    for (int x = 0; x < 2 && disp[0]; x++) {
+        snprintf(path, sizeof(path), x ? "/arm-io/dart-%s-isoc" : "/arm-io/dart-%s", disp);
+        int xn = adt_path_offset_trace(adt, path, p);
+        if (xn < 0 || adt_get_reg(adt, p, "reg", 0, &base, &size) < 0)
+            continue;
+        s2r_dcp[s2r_n_dcp].xdart[x] = base;
+        s2r_dcp[s2r_n_dcp].xdart_size[x] = size;
+        s2r_dcp[s2r_n_dcp].xnsid[x] = 16;
+        if (ADT_GETPROP(adt, xn, "sid-count", &v32) >= 0 && v32 && v32 <= 32)
+            s2r_dcp[s2r_n_dcp].xnsid[x] = v32;
+        printf("SPTM-virt[s2r]: dcp-pkt %d buf dart %s 0x%lx sids %u\n", s2r_n_dcp, path, base,
+               s2r_dcp[s2r_n_dcp].xnsid[x]);
+    }
     s2r_n_dcp++;
 }
