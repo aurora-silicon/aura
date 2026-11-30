@@ -11,7 +11,9 @@ tree first, with the RTKit handoff properties other handed-over co-processors us
 (apple,rtkit-handoff "dcp-live-v1", apple,rtkit-buffers in <ep dva_hi dva_lo size is_mapped>
 tuples) plus apple,rtkit-version and apple,rtkit-epmap; every loader-owned buffer gets a
 no-map reserved-memory region whose iommu-addresses name the DCP and the buffer's IOVA, referenced from
-the DCP's memory-region; a firmware-placed buffer gets none and is_mapped 1; and a loader-owned
+the DCP's memory-region; a firmware-placed buffer has is_mapped 1 and gets a region only when no
+no-map region the DCP's memory-region names holds it (then the whole 16K pages it touches, as for
+the T6050 external DCPs' OSLog buffer of 0x5ff8 bytes); and a loader-owned
 buffer outside the reserved range, or not in whole 16K pages, fails the boot (the DCP is already
 running and DMAs into it) without describing anything.
 
@@ -42,6 +44,7 @@ FUNCTIONS = (
     "static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat, bool nomap,",
     "static int dt_device_add_mem_region(const char *alias, uint32_t phandle, const char *name)",
     "static int dt_reserve_live_rtkit_buffer(const char *path, const char *alias,",
+    "static bool dt_live_rtkit_covered(const char *path, u64 phys, u64 size)",
     "static int dt_publish_one_live_rtkit(const struct rtkit_live_state *st, const char *alias,",
     "static int dt_publish_live_rtkit(u64 lo, u64 hi)",
 )
@@ -69,6 +72,7 @@ typedef uint64_t u64;
 #define SZ_16K 0x4000
 #define T8103 0x8103
 static u32 chip_id;
+#define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 @LAYOUT@
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 static void *dt;
@@ -179,6 +183,13 @@ int main(int argc, char **argv)
         session.buffers[1].phys = strtoull(argv[5], NULL, 0);
     if (!strcmp(argv[6], "local"))
         handed_on = true;
+    else if (!strncmp(argv[6], "local-oslog", 11)) {
+        /* T6050 dcpext: the firmware places its OSLog buffer, sized in bytes, outside the DT */
+        handed_on = true;
+        session.buffers[session.n_buffers++] = (struct rtkit_live_buffer){
+            8, 0, 0x8039b4000, !strcmp(argv[6], "local-oslog-skew") ? 0x9fd71dd000 : 0x9fd71dc000,
+            0x5ff8};
+    }
     else if (!strcmp(argv[6], "local-undescribed"))
         handed_on = true, described = false;
     else if (chain(argv[6]) < 0)
@@ -309,9 +320,9 @@ def test_description_and_buffer_regions(harness):
     assert _fdt_cells(out, dcp, "apple,rtkit-live-buffers") is None
     phandle = _fdt_cells(out, dcp, "phandle")
     assert phandle and phandle[0]
-    assert _fdt_strings(out, dcp, "memory-region-names") == ["rtkit-ep2", "rtkit-ep4"]
+    assert _fdt_strings(out, dcp, "memory-region-names") == ["rtkit-ep2", "rtkit-ep4", "rtkit-ep1"]
     regions = _fdt_cells(out, dcp, "memory-region")
-    assert regions and len(regions) == 2
+    assert regions and len(regions) == 3
     for ep, iova, phys in ((2, 0x810004000, 0x80696c000), (4, 0x810000000, 0x80695c000)):
         node = "/reserved-memory/dcpext-rtkit-ep%d@%x" % (ep, phys)
         assert _fdt_cells(out, node, "reg") == [phys >> 32, phys & 0xffffffff, 0, 0x4000]
@@ -320,8 +331,62 @@ def test_description_and_buffer_regions(harness):
         assert _fdt_cells(out, node, "phandle")[0] in regions
         # no-map: the kernel maps the pages write-combined, never also in its linear map
         assert _fdt_cells(out, node, "no-map") == []
-    # The firmware-placed crashlog lives in a carveout the DT already describes
+    # The DT here has no carveout for the firmware-placed crashlog: it gets one of its own
+    node = "/reserved-memory/dcpext-rtkit-ep1@9e5010000"
+    assert _fdt_cells(out, node, "reg") == [0x9, 0xe5010000, 0, 0x10000]
+    assert _fdt_cells(out, node, "iommu-addresses") == [phandle[0], 0x8, 0x02424000, 0, 0x10000]
+    assert _fdt_cells(out, node, "no-map") == []
+    assert _fdt_cells(out, node, "phandle")[0] in regions
+
+
+def _carveout_dtb(harness):
+    # A DT that describes the firmware's dcp_data carveout holding the crashlog
+    exe, dtb, tmp = harness
+    dts = tmp / "carveout.dts"
+    dts.write_text(DTS.replace("ranges;\n", "ranges;\n\t\tdcp_data: dcp-data@9e5000000 {\n"
+                               "\t\t\treg = <0x9 0xe5000000 0x0 0x300000>;\n\t\t\tno-map;\n"
+                               "\t\t};\n")
+                   .replace("iommus = <&dart 5>;",
+                            "iommus = <&dart 5>;\n\t\t\tmemory-region = <&dcp_data>;\n"
+                            "\t\t\tmemory-region-names = \"dcp_data\";"))
+    out = tmp / "carveout.dtb.in"
+    subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(out), str(dts)], check=True)
+    return out
+
+
+def test_firmware_buffer_in_a_carveout_gets_no_region(harness):
+    run, out = _publish(harness, "carveout", "local", dtb=_carveout_dtb(harness))
+    assert run.returncode == 0, run.stdout
+    dcp = "/soc/dcp@271c00000"
+    assert _fdt_cells(out, dcp, "apple,rtkit-buffers")[:5] == [1, 0x8, 0x02424000, 0x10000, 1]
+    assert _fdt_strings(out, dcp, "memory-region-names") == ["dcp_data", "rtkit-ep2", "rtkit-ep4"]
     assert _fdt_cells(out, "/reserved-memory/dcpext-rtkit-ep1@9e5010000", "reg") is None
+
+
+def test_firmware_oslog_outside_the_dt_gets_its_pages(harness):
+    run, out = _publish(harness, "oslog", "local-oslog", dtb=_carveout_dtb(harness))
+    assert run.returncode == 0, run.stdout
+    dcp = "/soc/dcp@271c00000"
+    # Published as the firmware gave it: OSLog states its size in bytes
+    assert _fdt_cells(out, dcp, "apple,rtkit-buffers")[15:] == [8, 0x8, 0x039b4000, 0x5ff8, 1]
+    assert _fdt_strings(out, dcp, "memory-region-names") == [
+        "dcp_data", "rtkit-ep2", "rtkit-ep4", "rtkit-ep8"]
+    phandle = _fdt_cells(out, dcp, "phandle")[0]
+    node = "/reserved-memory/dcpext-rtkit-ep8@9fd71dc000"
+    assert _fdt_cells(out, node, "reg") == [0x9f, 0xd71dc000, 0, 0x8000]
+    assert _fdt_cells(out, node, "iommu-addresses") == [phandle, 0x8, 0x039b4000, 0, 0x8000]
+    assert _fdt_cells(out, node, "no-map") == []
+    assert _fdt_cells(out, node, "phandle")[0] in _fdt_cells(out, dcp, "memory-region")
+
+
+def test_firmware_buffer_its_pages_cannot_map_fails_the_boot(harness):
+    # The buffer's pages would not start at the IOVA of the page that holds its IOVA
+    run, out = _publish(harness, "oslog-skew", "local-oslog-skew", dtb=_carveout_dtb(harness))
+    assert run.returncode == 1, run.stdout
+    assert ("buffer ep 8 [0x9fd71dd000+0x5ff8) at IOVA 0x8039b4000 cannot be given a region"
+            in run.stdout)
+    assert _fdt_cells(out, "/soc/dcp@271c00000", "apple,rtkit-handoff") is None
+    assert _fdt_strings(out, "/soc/dcp@271c00000", "memory-region-names") == ["dcp_data"]
 
 
 def test_unreserved_owned_buffer_fails_the_boot(harness):
@@ -360,7 +425,7 @@ def test_chained_stage_publishes_the_record_like_the_handing_stage(harness):
     assert local.returncode == 0 and chain.returncode == 0, local.stdout + chain.stdout
     assert _fdt_strings(chain_out, "/soc/dcp@271c00000", "apple,rtkit-handoff") == ["dcp-live-v1"]
     assert _fdt_strings(chain_out, "/soc/dcp@271c00000",
-                        "memory-region-names") == ["rtkit-ep2", "rtkit-ep4"]
+                        "memory-region-names") == ["rtkit-ep2", "rtkit-ep4", "rtkit-ep1"]
     assert _fdt_cells(chain_out, "/reserved-memory/dcpext-rtkit-ep2@80696c000",
                       "iommu-addresses")[1:] == [0x8, 0x10004000, 0, 0x4000]
     assert chain_out.read_bytes() == local_out.read_bytes()
