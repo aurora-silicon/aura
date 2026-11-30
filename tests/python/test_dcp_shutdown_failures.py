@@ -143,6 +143,7 @@ static void rtkit_free(void *rtk) { released++; }
 static void dart_shutdown(void *dart) { darts++; }
 static void iovad_shutdown(void *iovad, void *dart) { iovads++; }
 static void record_free(void *p) { freed++; }
+static void dptx_phy_shutdown(void *p) { record_free(p); }
 #define free(p) record_free(p)
 ''' + bodies + r'''
 #undef free
@@ -311,6 +312,7 @@ static void pmgr_reset(u32 die, const char *name) {}
 static void rtkit_free(void *rtk) {}
 static void dart_shutdown(void *dart) {}
 static void iovad_shutdown(void *iovad, void *dart) {}
+static void dptx_phy_shutdown(void *p) { record_free(p); }
 #define free(p) record_free(p)
 ''' + bodies + r'''
 #undef free

@@ -23,6 +23,7 @@
 #include "iodev.h"
 #include "isp.h"
 #include "j813_n1.h"
+#include "j873.h"
 #include "kboot_atc.h"
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
@@ -880,11 +881,10 @@ static void dt_record_retained_rsv(int first)
 static int dt_reserve_live_rtkit_buffer(const char *path, const char *alias,
                                         const struct rtkit_live_buffer *b);
 
-static int dt_publish_live_rtkit(u64 lo, u64 hi)
+static int dt_publish_one_live_rtkit(const struct rtkit_live_state *st, const char *alias, u64 lo,
+                                     u64 hi)
 {
-    const char *alias = NULL;
-    const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
-    if (!st) {
+    if (!st || !alias) {
         printf("FDT: live RTKit: the running DCP's session cannot be described\n");
         return -1;
     }
@@ -947,6 +947,26 @@ static int dt_publish_live_rtkit(u64 lo, u64 hi)
     printf("FDT: %s: live RTKit session v%u, %u system buffer(s), epmap %08x %08x\n", alias,
            st->version, st->n_buffers, st->epmap[0], st->epmap[1]);
     return 0;
+}
+
+static int dt_publish_live_rtkit(u64 lo, u64 hi)
+{
+    bool has_inh = display_inherited_live_heap(NULL);
+    bool has_loc = display_handed_on_live();
+
+    if (has_inh && has_loc) {
+        const char *alias = NULL;
+        const struct rtkit_live_state *st = display_inherited_live_rtkit_state(&alias);
+        if (dt_publish_one_live_rtkit(st, alias, lo, hi))
+            return -1;
+        alias = NULL;
+        st = display_local_live_rtkit_state(&alias);
+        return dt_publish_one_live_rtkit(st, alias, lo, hi);
+    }
+
+    const char *alias = NULL;
+    const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
+    return dt_publish_one_live_rtkit(st, alias, lo, hi);
 }
 
 /* Windows A to C. One inside the firmware RO range is reserved with that range. */
@@ -4262,14 +4282,36 @@ static dart_dev_t *dt_init_dart_by_node(int node, u32 num)
     int len;
     assert(num < 32);
     const void *prop = fdt_getprop(dt, node, "iommus", &len);
-    if (!prop || len < 0 || (u32)len < 8 * (num + 1)) {
+    if (!prop || len < 8) {
         printf("FDT: unexpected 'iommus' prop / len %d\n", len);
         return NULL;
     }
 
     const fdt32_t *iommus = prop;
-    u32 iommu_phandle = fdt32_ld(&iommus[num * 2]);
-    u32 iommu_stream = fdt32_ld(&iommus[num * 2 + 1]);
+    u32 cells = (u32)len / 4;
+    u32 off = 0;
+    for (u32 i = 0; i < num; i++) {
+        if (off >= cells) {
+            printf("FDT: 'iommus' index %u out of range (len %d)\n", num, len);
+            return NULL;
+        }
+        int dnode = fdt_node_offset_by_phandle(dt, fdt32_ld(&iommus[off]));
+        u32 icells = 1;
+        if (dnode >= 0) {
+            int clen;
+            const fdt32_t *cp = fdt_getprop(dt, dnode, "#iommu-cells", &clen);
+            if (cp && clen == 4)
+                icells = fdt32_ld(cp);
+        }
+        off += 1 + icells;
+    }
+    if (off + 2 > cells) {
+        printf("FDT: unexpected 'iommus' prop / len %d for index %u\n", len, num);
+        return NULL;
+    }
+
+    u32 iommu_phandle = fdt32_ld(&iommus[off]);
+    u32 iommu_stream = fdt32_ld(&iommus[off + 1]);
 
     printf("FDT: iommu phande:%u stream:%u\n", iommu_phandle, iommu_stream);
 
@@ -4590,6 +4632,7 @@ struct disp_mapping {
     bool map_dcp;
     bool map_disp;
     bool map_piodma;
+    u32 disp_iommu_idx;
 };
 
 struct mem_region {
@@ -4644,7 +4687,8 @@ static int dt_add_reserved_regions(const char *dcp_alias, const char *disp_alias
             ret = dt_display_node_unresolved(disp_alias);
             goto err; // cleanup
         }
-        dart_disp = dt_init_dart_by_node(disp_node, 0);
+        u32 disp_iommu_idx = num_maps ? maps[0].disp_iommu_idx : 0;
+        dart_disp = dt_init_dart_by_node(disp_node, disp_iommu_idx);
         if (!dart_disp)
             bail_cleanup("FDT: failed to init DART for '%s'\n", disp_alias);
         disp_phandle = fdt_get_phandle(dt, disp_node);
@@ -4825,8 +4869,13 @@ static int dt_vram_reserved_region(const char *dcp_alias, const char *disp_alias
     if (ret < 0)
         bail("ADT: failed to read /vram/reg\n");
 
-    return dt_add_reserved_regions(dcp_alias, disp_alias, NULL, "framebuffer",
-                                   disp_reserved_regions_vram, &region, 1);
+    struct disp_mapping vram_map = disp_reserved_regions_vram[0];
+    if (dcp_alias && !strcmp(dcp_alias, "dcpext") &&
+        !fdt_node_check_compatible(dt, 0, "apple,t8103"))
+        vram_map.disp_iommu_idx = 1;
+
+    return dt_add_reserved_regions(dcp_alias, disp_alias, NULL, "framebuffer", &vram_map, &region,
+                                   1);
 }
 
 #define DART_T8110_PARAMS3          0x08
@@ -5659,7 +5708,9 @@ static int dt_set_ave(void)
  * its own CPU DART, dart-<ADT name>:
  *  - dart-ave0 (encoder 0 of the M1 Pro and later multi-encoder SoCs) is one of dapf.c's
  *    dapf_entries: one dapf_init_fdt() programmed is done, one it failed leaves its encoder off,
- *    and one it skipped (a tree without the "ave" alias, as on T6041) is programmed here;
+ *    and one it skipped (a tree without the "ave" alias, as on T6041, or the tree-less pass,
+ *    dapf_init_all_but_encoders(), which leaves every encoder's filter to this) is programmed
+ *    here;
  *  - dart-ave (the one encoder of the M2 through M5 and T8152) keeps the filter iBoot left
  *    (dapf_ave_filter_inherited());
  *  - every further encoder's (the M1 Max's second, the M1 Ultra's three more) is programmed here;
@@ -5927,6 +5978,7 @@ static int dt_display_transaction(int (*apply)(unsigned int), unsigned int index
 
 #define T8122_DCPEXT_READY "apple,t8122-dcpext-firmware-ready"
 #define T8132_DCPEXT_READY "apple,t8132-dcpext-firmware-ready"
+#define T8132_DCP_READY    "apple,t8132-dcp-firmware-ready"
 
 /* Native26 validates the inherited stream using the public locked-DART walker. */
 static const char *ext26_step = "not-started";
@@ -9433,6 +9485,58 @@ static bool dt_dcp_fw_clocks(void)
 }
 
 /*
+ * The internal DCP's handoff marker, the counterpart of each external DCP's: the kernel can key
+ * the adoption of its inherited display DARTs on it instead of on a firmware version. It is
+ * withdrawn before anything else in the handoff, so no early exit leaves a marker that this pass
+ * did not earn. Failures only leave the kernel gate closed: they never fail the handoff.
+ */
+AURA_XTEXT static void dt_clear_m4_dcp_ready(void)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    int ret = dcp_node < 0 ? 0 : fdt_delprop(dt, dcp_node, T8132_DCP_READY);
+
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        printf("FDT: cannot clear the M4 DCP firmware marker; kernel display DART gate may be "
+               "stale\n");
+}
+
+/*
+ * Publish the firmware-27 clocks with the inherited display maps, and say whether THIS pass
+ * published them: a property the tree already carried, or a failed publication, does not count.
+ */
+AURA_XTEXT static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
+{
+    if (!maps)
+        return false;
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    bool had = dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+    if (dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0")) {
+        printf("FDT: M4 DCP firmware clocks not published\n");
+        return false;
+    }
+    dcp_node = fdt_path_offset(dt, "dcp");
+    return !had && dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+}
+
+/*
+ * Mark the internal DCP ready, once its firmware memory is reserved. Firmware 27 also needs the
+ * inherited display maps and the clocks this pass published (adopted without them it faults on
+ * its DART).
+ */
+AURA_XTEXT static void dt_mark_m4_dcp_ready(bool fw27_clocks)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+
+    if (dt_dcp_fw_clocks() && !fw27_clocks)
+        printf("FDT: M4 DCP firmware not marked ready; kernel display DART gate remains closed\n");
+    else if (dcp_node < 0 || fdt_setprop_u32(dt, dcp_node, T8132_DCP_READY, 1))
+        printf("FDT: cannot publish the M4 DCP firmware marker; kernel display DART gate remains "
+               "closed\n");
+    else
+        printf("FDT: M4 DCP firmware marked ready for display DART adoption\n");
+}
+
+/*
  * Publish the inherited DCP firmware mapping without starting a display driver, on any M4 Mac
  * whose ADT describes an internal panel on disp0, whatever its firmware. The kernel picks the
  * display backend from the firmware the DCP runs. *internal says what was done, for the
@@ -9444,6 +9548,7 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
     int dcp_node = fdt_path_offset(dt, "dcp");
     if (dcp_node < 0)
         return 0; /* Older DT with simple-framebuffer only. */
+    dt_clear_m4_dcp_ready();
     /* A Mac mini's disp0 is external: its DCP drives a port, not a panel. */
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
     if (disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL)) {
@@ -9519,8 +9624,7 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
      * The kernel admits a firmware-27 DCP on apple,clock-ids, so they go out only together
      * with the inherited display maps: a DCP adopted without them faults on its DART.
      */
-    if (maps && dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0"))
-        printf("FDT: M4 DCP firmware clocks not published\n");
+    dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));
 
     /* Complete: the maps, and the clocks firmware 27 needs (the kernel admits on them). */
     dcp_node = fdt_path_offset(dt, "dcp");
@@ -10133,6 +10237,27 @@ static int dt_set_display(void)
 
     /* lock dart-disp0 to prevent old software from resetting it */
     dart_lock_adt("/arm-io/dart-disp0", 0);
+    const char *inh_alias = NULL, *loc_alias = NULL;
+    const display_config_t *active_disp_cfg = display_get_config();
+    bool t8103_dcp_live = false, t8103_dcpext_live = false;
+    if (chip_id == T8103) {
+        if (display_inherited_live_rtkit_state(&inh_alias) && inh_alias) {
+            if (!strcmp(inh_alias, "dcp"))
+                t8103_dcp_live = true;
+            else if (!strcmp(inh_alias, "dcpext"))
+                t8103_dcpext_live = true;
+        }
+        if (display_local_live_rtkit_state(&loc_alias) && loc_alias) {
+            if (!strcmp(loc_alias, "dcp"))
+                t8103_dcp_live = true;
+            else if (!strcmp(loc_alias, "dcpext"))
+                t8103_dcpext_live = true;
+        }
+        if (active_disp_cfg && !strcmp(active_disp_cfg->dcp_alias, "dcpext"))
+            t8103_dcpext_live = true;
+        if (t8103_dcpext_live)
+            dart_lock_adt("/arm-io/dart-dispext0", 0);
+    }
     const char compat_piodma_alias[] = "disp0_piodma";
     const char piodma_alias[] = "disp0-piodma";
     const char *disp0_piodma_alias = piodma_alias;
@@ -10304,8 +10429,16 @@ static int dt_set_display(void)
         dt_reserve_dcpext_firmware(true);
 
     const display_config_t *disp_cfg = display_get_config();
-
-    return dt_vram_reserved_region(disp_cfg ? disp_cfg->dcp_alias : "dcp", "disp0");
+    if (chip_id == T8103 && t8103_dcp_live && t8103_dcpext_live) {
+        ret = dt_vram_reserved_region("dcp", "disp0");
+        if (ret)
+            return ret;
+        return dt_vram_reserved_region("dcpext", NULL);
+    }
+    const char *vram_dcp = (chip_id == T8103 && t8103_dcpext_live)
+                               ? "dcpext"
+                               : (disp_cfg ? disp_cfg->dcp_alias : "dcp");
+    return dt_vram_reserved_region(vram_dcp, "disp0");
 }
 
 /* PMP DEVICE DVFS START */
@@ -14206,6 +14339,7 @@ static int kboot_boot_t8152(void *kernel)
     }
     if (kboot_move_to_exec_window(&kernel))
         return -1;
+    j873_usb_prep_host0();
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;
@@ -14875,7 +15009,7 @@ int kboot_boot(void *kernel)
             printf("FDT: free dt buffer space low, %u bytes left\n", dt_remain);
     }
     ret = (chip_id == T8142 || chip_id == T6041 || chip_id == T8132) ? dapf_init_fdt(dt)
-                                                                     : dapf_init_all();
+                                                                     : dapf_init_all_but_encoders();
     int ave_off = dt_set_ave_dapf();
     if (ave_off < 0) {
         printf("kboot: refusing handoff: a video encoder whose DART filter failed could not be "
