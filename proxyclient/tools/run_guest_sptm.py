@@ -757,6 +757,9 @@ def exclave_files(plan_mod):
     return exclave_report(bundle, entry, virt, *blobs)
 
 
+WRITE_SLICE = 16 << 20  # bytes per compressed_writemem (the proxy heap holds one gzip payload)
+
+
 def write_plan(p, u, iface, sym, plan, images):
     # Device-side copies first (iBoot's data regions), refusing any whose source a load overwrites.
     copies = [ld for ld in plan.loads if ld.image == "copy"]
@@ -779,7 +782,11 @@ def write_plan(p, u, iface, sym, plan, images):
         data = ld.payload if ld.image == "bytes" else images[ld.image][ld.fileoff:ld.fileoff + ld.size]
         data = data.ljust(ld.total, b"\0")
         print(f"writing {ld.what:22s} -> 0x{ld.pa:x} (0x{len(data):x})")
-        u.compressed_writemem(ld.pa, data, True)
+        # Big loads (the 1.8 GB recoveryOS ramdisk) go in slices: compressed_writemem stages the whole
+        # gzip payload in the proxy heap, which ran out on the J473 (ros1, 11-30).
+        step = WRITE_SLICE
+        for off in range(0, len(data), step):
+            u.compressed_writemem(ld.pa + off, data[off:off + step], True)
         p.call(sym["sptm_virt_flush"], ld.pa, len(data))
 
     print(f"writing device tree -> 0x{plan.adt_pa:x}")
