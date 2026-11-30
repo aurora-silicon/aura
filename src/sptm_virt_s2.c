@@ -374,7 +374,7 @@ static void sptm_virt_reset_guard_setup(void)
  * wrote, the hardware keeps them open. On by default; AURA_AMCC_NOLOCK=0 lets SPTM lock them.
  */
 u32 sptm_virt_amcc_nolock = 1;
-static u64 amcc_lock_shadow[640][2]; /* {pa, value} */
+static u64 amcc_lock_shadow[16][2]; /* {pa, value}: T8142's plane-offset locks */
 
 /*
  * Where stock SPTM finds the AMCC protection registers: /chosen/lock-regs/amcc. Its properties
@@ -384,13 +384,15 @@ static u64 amcc_lock_shadow[640][2]; /* {pa, value} */
  * Stage 1 has already protected its own image in the real AMCC when the volatile guest starts,
  * while SPTM requires an unlocked bank for the image it boots: the guest gets a zero-initialized
  * shadow of exactly the described bank registers, and the host's bounds and locks stay intact.
- * A missing or malformed node, or one that disagrees with the MCC driver's planes, is refused
- * before any page is hooked.
+ * A missing or malformed node, or one whose apertures are not the memory controller's AMCC
+ * windows (amcc_lr_match below), is refused before any page is hooked.
  */
 #define AMCC_LR_MAX_APERTURES 8
 #define AMCC_LR_MAX_BANKS     4
 #define AMCC_LR_BANK_REGS     5
 #define AMCC_LR_PAGE          0x4000UL
+#define AMCC_LR_MAX_AMCCS     32  /* bits in amcc-enable-mask */
+#define AMCC_LR_SHADOW_REGS   640 /* e.g. 8 apertures x 4 planes x 4 banks x 5 registers */
 
 struct amcc_lockregs {
     u32 napertures, nplanes, nbanks;
@@ -402,6 +404,17 @@ struct amcc_lockregs {
 };
 static struct amcc_lockregs amcc_lr;
 static bool amcc_lr_ready;
+
+/*
+ * The guest's view of every bank register on every plane, filled in before the guest runs: a hook
+ * only looks an address up and stores or loads its value, so guest cores racing on the shadow
+ * never claim a slot, and no address can miss the table.
+ */
+static struct {
+    u64 pa;
+    u32 value;
+} amcc_lr_shadow[AMCC_LR_SHADOW_REGS];
+static u32 amcc_lr_nshadow;
 
 static const char *const amcc_lr_bank_props[AMCC_LR_BANK_REGS] = {
     "lower-limit-reg-offset", "upper-limit-reg-offset",   "enable-reg-offset",
@@ -433,6 +446,103 @@ static bool amcc_lr_reg_ok(u32 off)
     return !(off & 3) && off < AMCC_LR_PAGE;
 }
 
+/* The lock-regs aperture at @base that no earlier AMCC claimed, or -1. */
+static int amcc_lr_claim(const struct amcc_lockregs *lr, u64 base, u32 *claimed)
+{
+    for (u32 j = 0; j < lr->napertures; j++) {
+        if (lr->aperture[j] == base && !(*claimed & BIT(j))) {
+            *claimed |= BIT(j);
+            return j;
+        }
+    }
+    return -1;
+}
+
+/*
+ * The MCC driver's AMCCs, matched to the apertures by address (its order is amcc-enable-mask's
+ * compacted one, not necessarily lock-regs'): 1 if every instance is exactly one aperture with
+ * lock-regs' planes and the counts agree, 0 if they disagree, -1 without a driver.
+ */
+static int amcc_lr_match_driver(const struct amcc_lockregs *lr)
+{
+    u32 claimed = 0;
+    int n;
+
+    for (n = 0;; n++) {
+        u64 base, stride;
+        int planes;
+        if (mcc_plane_info(n, &base, &stride, &planes) < 0)
+            break;
+        if ((u32)n >= lr->napertures || amcc_lr_claim(lr, base, &claimed) < 0 ||
+            stride != lr->plane_stride || planes < 0 || (u32)planes != lr->nplanes)
+            return 0;
+    }
+    if (!n)
+        return -1;
+    return (u32)n == lr->napertures;
+}
+
+/*
+ * The AMCC windows /arm-io/mcc itself names: reg[amcc-reg-idx + i] for each AMCC i of amcc-count
+ * that amcc-enable-mask enables (a fused-off AMCC has no aperture either). Matched by address, each
+ * the size lock-regs gives: 1 if the enabled AMCCs and the apertures are the same set, 0 if not,
+ * -1 if the MCC node does not index its AMCC windows.
+ */
+static int amcc_lr_match_adt(const struct amcc_lockregs *lr)
+{
+    int path[8];
+    int node = adt_path_offset_trace(adt, "/arm-io/mcc", path);
+    u32 reg_idx, count = 1, mask, claimed = 0, enabled = 0;
+
+    if (node < 0 || !adt_getprop(adt, node, "amcc-reg-idx", NULL))
+        return -1;
+    if (!amcc_lr_u32(node, "amcc-reg-idx", &reg_idx) ||
+        (adt_getprop(adt, node, "amcc-count", NULL) && !amcc_lr_u32(node, "amcc-count", &count)) ||
+        !count || count > AMCC_LR_MAX_AMCCS || reg_idx > INT32_MAX - count)
+        return 0;
+    mask = count == 32 ? ~0U : (u32)BIT(count) - 1;
+    if (adt_getprop(adt, node, "amcc-enable-mask", NULL)) {
+        u32 en;
+        if (!amcc_lr_u32(node, "amcc-enable-mask", &en) || !en || (en & ~mask))
+            return 0;
+        mask = en;
+    }
+    for (u32 i = 0; i < count; i++) {
+        u64 base, size;
+        if (!(mask & BIT(i)))
+            continue;
+        if (adt_get_reg(adt, path, "reg", reg_idx + i, &base, &size) < 0 ||
+            size != lr->aperture_size || amcc_lr_claim(lr, base, &claimed) < 0)
+            return 0;
+        enabled++;
+    }
+    return enabled == lr->napertures;
+}
+
+/*
+ * The apertures must be the memory controller's AMCC windows. The MCC driver says so when it
+ * drives this MCC; where it has no driver (mcc,t6050), or its planes are not lock-regs' ones, the
+ * ADT's own AMCC windows decide. Nothing here names a SoC.
+ */
+static bool amcc_lr_match(const struct amcc_lockregs *lr)
+{
+    int drv = amcc_lr_match_driver(lr), adtm;
+
+    if (drv > 0)
+        return true;
+    adtm = amcc_lr_match_adt(lr);
+    if (adtm > 0) {
+        printf("SPTM-virt[amcc]: lock-regs apertures matched to /arm-io/mcc's AMCC windows%s\n",
+               drv < 0 ? " (no MCC driver planes)" : "; the MCC driver's planes differ");
+        return true;
+    }
+    printf("SPTM-virt[amcc]: lock-regs apertures %s; not admitted\n",
+           adtm == 0  ? "are not /arm-io/mcc's enabled AMCC windows"
+           : drv == 0 ? "disagree with the MCC driver's planes"
+                      : "cannot be checked (no MCC driver, no amcc-reg-idx)");
+    return false;
+}
+
 static bool amcc_lockregs_parse(struct amcc_lockregs *lr)
 {
     int node = adt_path_offset(adt, "/chosen/lock-regs/amcc"), bank;
@@ -457,9 +567,13 @@ static bool amcc_lockregs_parse(struct amcc_lockregs *lr)
     lr->aperture_size = size;
     lr->plane_stride = stride;
     memcpy(lr->aperture, ap, len);
-    for (u32 i = 0; i < lr->napertures; i++)
+    for (u32 i = 0; i < lr->napertures; i++) {
         if (!lr->aperture[i] || (lr->aperture[i] % AMCC_LR_PAGE))
             goto malformed;
+        for (u32 j = 0; j < i; j++)
+            if (lr->aperture[j] == lr->aperture[i])
+                goto malformed;
+    }
 
     /* The cache status is all three properties or none. */
     has = !!adt_getprop(adt, node, "cache-status-reg-offset", NULL) +
@@ -502,55 +616,42 @@ static bool amcc_lockregs_parse(struct amcc_lockregs *lr)
         lr->nbanks++;
     }
     if (!lr->nbanks || (u64)lr->napertures * lr->nplanes * lr->nbanks * AMCC_LR_BANK_REGS >
-                           ARRAY_SIZE(amcc_lock_shadow))
+                           ARRAY_SIZE(amcc_lr_shadow))
         goto malformed;
 
     /* The memory controller aura drives must be the one the node describes. */
-    for (u32 i = 0; i < lr->napertures; i++) {
-        u64 base, pstride;
-        int planes;
-        if (mcc_plane_info(i, &base, &pstride, &planes) < 0 || base != lr->aperture[i] ||
-            pstride != lr->plane_stride || planes < 0 || (u32)planes != lr->nplanes) {
-            printf("SPTM-virt[amcc]: lock-regs aperture %u disagrees with the MCC planes; "
-                   "not admitted\n",
-                   i);
-            return false;
-        }
-    }
-    {
-        u64 base, pstride;
-        int planes;
-        if (mcc_plane_info(lr->napertures, &base, &pstride, &planes) >= 0) {
-            printf("SPTM-virt[amcc]: MCC has more instances than lock-regs apertures; "
-                   "not admitted\n");
-            return false;
-        }
-    }
-    return true;
+    return amcc_lr_match(lr);
 
 malformed:
     printf("SPTM-virt[amcc]: malformed /chosen/lock-regs/amcc; not admitted\n");
     return false;
 }
 
+/* Every bank register of every plane of every aperture, at zero (unlocked, disabled). */
+static void amcc_lr_shadow_fill(void)
+{
+    amcc_lr_nshadow = 0;
+    for (u32 i = 0; i < amcc_lr.napertures; i++)
+        for (u32 p = 0; p < amcc_lr.nplanes; p++)
+            for (u32 b = 0; b < amcc_lr.nbanks; b++)
+                for (int r = 0; r < AMCC_LR_BANK_REGS; r++) {
+                    amcc_lr_shadow[amcc_lr_nshadow].pa =
+                        amcc_lr.aperture[i] + p * amcc_lr.plane_stride + amcc_lr.bank_reg[b][r];
+                    amcc_lr_shadow[amcc_lr_nshadow++].value = 0;
+                }
+}
+
+/* A 32-bit access to a shadowed bank register: false only for an address that has no entry. */
 static bool amcc_shadow_rw(u64 addr, u64 *val, bool write)
 {
-    for (unsigned i = 0; i < ARRAY_SIZE(amcc_lock_shadow); i++) {
-        if (amcc_lock_shadow[i][0] == addr || !amcc_lock_shadow[i][0]) {
-            if (write) {
-                amcc_lock_shadow[i][0] = addr;
-                amcc_lock_shadow[i][1] = *val;
-                return true;
-            }
-            if (amcc_lock_shadow[i][0] == addr)
-                *val = amcc_lock_shadow[i][1];
-            else {
-                amcc_lock_shadow[i][0] = addr;
-                amcc_lock_shadow[i][1] = 0;
-                *val = 0;
-            }
-            return true;
-        }
+    for (u32 i = 0; i < amcc_lr_nshadow; i++) {
+        if (amcc_lr_shadow[i].pa != addr)
+            continue;
+        if (write)
+            __atomic_store_n(&amcc_lr_shadow[i].value, (u32)*val, __ATOMIC_RELAXED);
+        else
+            *val = __atomic_load_n(&amcc_lr_shadow[i].value, __ATOMIC_RELAXED);
+        return true;
     }
     return false;
 }
@@ -576,6 +677,25 @@ static bool amcc_is_lock(u64 addr)
     return bit >= 0 && (sptm_virt_amcc_nolock & BIT(bit));
 }
 
+/* A 32-bit word the guest only ever sees through the shadow (or the faked cache status). */
+static bool amcc_word_shadowed(u64 word)
+{
+    if (!amcc_lr_ready)
+        return sptm_virt_amcc_nolock && amcc_is_lock(word);
+    return amcc_lr_is_shadow(word) ||
+           (amcc_lr.has_cache_status && (word & (AMCC_LR_PAGE - 1)) == amcc_lr.cache_status);
+}
+
+/* Whether the 1 << width bytes at addr touch any shadowed word. */
+static bool amcc_access_touches_shadow(u64 addr, int width)
+{
+    u64 end = addr + (1UL << width);
+    for (u64 word = addr & ~3UL; word < end; word += 4)
+        if (amcc_word_shadowed(word))
+            return true;
+    return false;
+}
+
 static bool amcc_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     static u32 logs;
@@ -584,6 +704,19 @@ static bool amcc_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
     if (write && logs++ < 256)
         printf("SPTM-virt[amcc]: guest wrote 0x%lx -> 0x%lx (w%d) at pc 0x%lx%s\n", *val, addr,
                width, ctx->elr, shadowed ? " -- range lock shadowed" : "");
+    /*
+     * The shadow is per 32-bit register. Any other access that reaches a shadowed register (a
+     * 64-bit or pair access, a byte or halfword, a misaligned word) would read or change the real
+     * one: the guest faults on it instead. T8142's plane-offset locks read through to the
+     * hardware until written (below), so only a write is refused there.
+     */
+    if ((width != 2 || (addr & 3)) && (amcc_lr_ready || write) &&
+        amcc_access_touches_shadow(addr, width)) {
+        printf("SPTM-virt[amcc]: refused a %lu-byte %s at 0x%lx (pc 0x%lx): it reaches a shadowed "
+               "AMCC register\n",
+               1UL << width, write ? "write" : "read", addr, ctx->elr);
+        return false;
+    }
     if (width == 2 && amcc_lr_ready) {
         if (amcc_lr_is_shadow(addr))
             return amcc_shadow_rw(addr, val, write);
@@ -595,9 +728,24 @@ static bool amcc_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
             return true;
         }
     }
-    /* The plane-offset locks are T8142's; a lock-regs shadow covers only what the node names. */
-    if (!amcc_lr_ready && sptm_virt_amcc_nolock && amcc_is_lock(addr) && width == 2)
-        return amcc_shadow_rw(addr, val, write);
+    /* The plane-offset locks are T8142's; a lock-regs shadow covers only what the node names.
+     * As before lock-regs: a lock not yet written reads through to the hardware. */
+    if (!amcc_lr_ready && sptm_virt_amcc_nolock && amcc_is_lock(addr) && width == 2) {
+        for (unsigned i = 0; i < ARRAY_SIZE(amcc_lock_shadow); i++) {
+            if (amcc_lock_shadow[i][0] == addr || !amcc_lock_shadow[i][0]) {
+                if (write) {
+                    amcc_lock_shadow[i][0] = addr;
+                    amcc_lock_shadow[i][1] = *val;
+                    return true;
+                }
+                if (amcc_lock_shadow[i][0] == addr) {
+                    *val = amcc_lock_shadow[i][1];
+                    return true;
+                }
+                break;
+            }
+        }
+    }
     sptm_virt_mmio_rw(addr, val, write, width);
     return true;
 }
@@ -622,7 +770,7 @@ static bool sptm_virt_amcc_watch_lockregs(void)
     if (!amcc_lockregs_parse(&amcc_lr))
         return false;
 
-    memset(amcc_lock_shadow, 0, sizeof(amcc_lock_shadow));
+    amcc_lr_shadow_fill();
     amcc_lr_ready = true;
     for (u32 i = 0; i < amcc_lr.napertures; i++) {
         for (u32 p = 0; p < amcc_lr.nplanes; p++) {
