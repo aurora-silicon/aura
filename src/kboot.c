@@ -23,9 +23,11 @@
 #include "iodev.h"
 #include "isp.h"
 #include "j813_n1.h"
+#include "j873.h"
 #include "kboot_atc.h"
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
+#include "kboot_display_t8142.h"
 #include "kboot_gpu_t8122.h"
 #include "kboot_mte.h"
 #include "kboot_pmp.h"
@@ -879,11 +881,10 @@ static void dt_record_retained_rsv(int first)
 static int dt_reserve_live_rtkit_buffer(const char *path, const char *alias,
                                         const struct rtkit_live_buffer *b);
 
-static int dt_publish_live_rtkit(u64 lo, u64 hi)
+static int dt_publish_one_live_rtkit(const struct rtkit_live_state *st, const char *alias, u64 lo,
+                                     u64 hi)
 {
-    const char *alias = NULL;
-    const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
-    if (!st) {
+    if (!st || !alias) {
         printf("FDT: live RTKit: the running DCP's session cannot be described\n");
         return -1;
     }
@@ -947,7 +948,28 @@ static int dt_publish_live_rtkit(u64 lo, u64 hi)
            st->version, st->n_buffers, st->epmap[0], st->epmap[1]);
     return 0;
 }
-/* Windows A to C. One inside the firmware RO range (T8140) is reserved with that range. */
+
+static int dt_publish_live_rtkit(u64 lo, u64 hi)
+{
+    bool has_inh = display_inherited_live_heap(NULL);
+    bool has_loc = display_handed_on_live();
+
+    if (has_inh && has_loc) {
+        const char *alias = NULL;
+        const struct rtkit_live_state *st = display_inherited_live_rtkit_state(&alias);
+        if (dt_publish_one_live_rtkit(st, alias, lo, hi))
+            return -1;
+        alias = NULL;
+        st = display_local_live_rtkit_state(&alias);
+        return dt_publish_one_live_rtkit(st, alias, lo, hi);
+    }
+
+    const char *alias = NULL;
+    const struct rtkit_live_state *st = display_live_rtkit_state(&alias);
+    return dt_publish_one_live_rtkit(st, alias, lo, hi);
+}
+
+/* Windows A to C. One inside the firmware RO range is reserved with that range. */
 static int dt_reserve_ctxr_low_windows(void)
 {
     static const enum ctxr_range windows[] = {CTXR_RANGE_A, CTXR_RANGE_B, CTXR_RANGE_C};
@@ -970,7 +992,7 @@ static int dt_reserve_ctxr_low_windows(void)
 }
 
 /*
- * What the secondaries can't write. T8140's firmware RO range is reserved, and kept out of
+ * What the secondaries can't write. The firmware RO range is reserved, and kept out of
  * the linear map, at either EL. On M4 and later the secondaries also enforce CTRR_C and
  * CTRR_D, and Linux crashes writing there from one. Where aura knows the firmware RO range,
  * CTRR_C is that range. CTRR_D: on J813 (M5) it covers the ~1 MiB below the iBoot-loaded image.
@@ -3380,6 +3402,13 @@ static int dt_append_acio_tunable(int adt_node, int fdt_node,
     }
 
     u32 n_tunables = tunables_len / sizeof(*tunable_adt);
+    if (!n_tunables)
+        return 0;
+
+    fdt32_t *cells = malloc(n_tunables * 3 * sizeof(*cells));
+    if (!cells)
+        return -1;
+
     for (size_t j = 0; j < n_tunables; j++) {
         const struct acio_tunable *tunable = &tunable_adt[j];
 
@@ -3392,11 +3421,13 @@ static int dt_append_acio_tunable(int adt_node, int fdt_node,
 
         if (tunable->size != 4) {
             printf("kboot: ACIO tunable has invalid size %d\n", tunable->size);
+            free(cells);
             return -1;
         }
 
         if (tunable->offset % tunable->size) {
             printf("kboot: ACIO tunable has unaligned offset %x\n", tunable->offset);
+            free(cells);
             return -1;
         }
 
@@ -3404,23 +3435,27 @@ static int dt_append_acio_tunable(int adt_node, int fdt_node,
             tunable->offset > tunable_info->reg_size - tunable->size ||
             tunable_info->reg_offset > UINT32_MAX - tunable->offset) {
             printf("kboot: ACIO tunable has invalid offset %x\n", tunable->offset);
+            free(cells);
             return -1;
         }
 
         if (tunable->mask > UINT32_MAX || tunable->value > UINT32_MAX) {
             printf("kboot: ACIO tunable does not fit a 32-bit register\n");
+            free(cells);
             return -1;
         }
-        if (fdt_appendprop_u32(dt, fdt_node, tunable_info->fdt_name,
-                               tunable->offset + tunable_info->reg_offset) < 0)
-            return -1;
-        if (fdt_appendprop_u32(dt, fdt_node, tunable_info->fdt_name, tunable->mask) < 0)
-            return -1;
-        if (fdt_appendprop_u32(dt, fdt_node, tunable_info->fdt_name, tunable->value) < 0)
-            return -1;
+
+        cells[3 * j] = cpu_to_fdt32(tunable->offset + tunable_info->reg_offset);
+        cells[3 * j + 1] = cpu_to_fdt32(tunable->mask);
+        cells[3 * j + 2] = cpu_to_fdt32(tunable->value);
     }
 
-    return 0;
+    int ret = 0;
+    if (n_tunables)
+        ret = fdt_appendprop(dt, fdt_node, tunable_info->fdt_name, cells,
+                             n_tunables * 3 * sizeof(*cells));
+    free(cells);
+    return ret < 0 ? -1 : 0;
 }
 
 static int dt_append_dart_tunable(int adt_node, int fdt_node,
@@ -3456,6 +3491,19 @@ static bool dt_node_is_apple_dart(int node)
 
     return false;
 }
+
+struct dt_dart_entry {
+    u64 address;
+    int node;
+    bool duplicate;
+};
+
+struct dt_dart_index {
+    struct dt_dart_entry *entries;
+    size_t count;
+    size_t cap;
+    bool valid;
+};
 
 /* A physical register window is the only stable join key between the two trees. */
 static int dt_find_dart_by_address(u64 address)
@@ -3497,7 +3545,76 @@ static u64 dt_dart_window(int dart)
     return ((u64)fdt32_ld(&reg[ac]) << 32) | fdt32_ld(&reg[ac + 1]);
 }
 
-static int dt_copy_dart_tunable(int adt_node, const char *adt_name, u64 address)
+static void dt_dart_index_init(struct dt_dart_index *idx)
+{
+    memset(idx, 0, sizeof(*idx));
+    idx->valid = true;
+
+    for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+        const char *status;
+
+        if (!dt_node_is_apple_dart(node))
+            continue;
+        status = fdt_getprop(dt, node, "status", NULL);
+        if (status && !strcmp(status, "disabled"))
+            continue;
+
+        u64 address = dt_get_address(dt, node);
+        bool matched = false;
+        for (size_t i = 0; i < idx->count; i++) {
+            if (idx->entries[i].address == address) {
+                idx->entries[i].duplicate = true;
+                matched = true;
+                break;
+            }
+        }
+        if (matched)
+            continue;
+
+        if (idx->count == idx->cap) {
+            size_t new_cap = idx->cap ? idx->cap * 2 : 64;
+            struct dt_dart_entry *grown = realloc(idx->entries, new_cap * sizeof(*grown));
+            if (!grown) {
+                free(idx->entries);
+                memset(idx, 0, sizeof(*idx));
+                return;
+            }
+            idx->entries = grown;
+            idx->cap = new_cap;
+        }
+        idx->entries[idx->count++] = (struct dt_dart_entry){
+            .address = address,
+            .node = node,
+            .duplicate = false,
+        };
+    }
+}
+
+static int dt_dart_index_find(const struct dt_dart_index *idx, u64 address)
+{
+    if (!idx || !idx->valid)
+        return dt_find_dart_by_address(address);
+
+    for (size_t i = 0; i < idx->count; i++) {
+        if (idx->entries[i].address == address)
+            return idx->entries[i].duplicate ? -FDT_ERR_EXISTS : idx->entries[i].node;
+    }
+    return -FDT_ERR_NOTFOUND;
+}
+
+static void dt_dart_index_adjust(struct dt_dart_index *idx, int edited_node, int delta)
+{
+    if (!idx || !idx->valid || !delta)
+        return;
+
+    for (size_t i = 0; i < idx->count; i++) {
+        if (idx->entries[i].node > edited_node)
+            idx->entries[i].node += delta;
+    }
+}
+
+static int dt_copy_dart_tunable(struct dt_dart_index *idx, int adt_node, const char *adt_name,
+                                u64 address)
 {
     struct adt_tunable_info tunable = {
         .adt_name = adt_name,
@@ -3505,7 +3622,7 @@ static int dt_copy_dart_tunable(int adt_node, const char *adt_name, u64 address)
         .reg_size = 0x4000,
         .required = true,
     };
-    int dart = dt_find_dart_by_address(address);
+    int dart = dt_dart_index_find(idx, address);
 
     if (dart < 0) {
         printf("FDT: no unique enabled DART at 0x%lx for ADT %s\n", address, adt_name);
@@ -3520,12 +3637,17 @@ static int dt_copy_dart_tunable(int adt_node, const char *adt_name, u64 address)
     u64 window = dt_dart_window(dart);
     if (window)
         tunable.reg_size = window;
-    if (dt_append_dart_tunable(adt_node, dart, &tunable)) {
+
+    u32 before = fdt_size_dt_struct(dt);
+    int ret = dt_append_dart_tunable(adt_node, dart, &tunable);
+    if (ret) {
         /* The converter can have appended valid rows before rejecting one. */
         fdt_delprop(dt, dart, tunable.fdt_name);
+        dt_dart_index_adjust(idx, dart, (int)fdt_size_dt_struct(dt) - (int)before);
         printf("FDT: rejected ADT DART table %s at 0x%lx\n", adt_name, address);
         return -1;
     }
+    dt_dart_index_adjust(idx, dart, (int)fdt_size_dt_struct(dt) - (int)before);
 
     printf("FDT: copied ADT DART table %s to 0x%lx\n", adt_name, address);
     return 0;
@@ -3558,6 +3680,9 @@ static void dt_copy_dart_tunables(const char *const *only)
     }
     path[depth + 1] = 0;
 
+    struct dt_dart_index dart_idx;
+    dt_dart_index_init(&dart_idx);
+
     int node = arm_io;
     ADT_FOREACH_CHILD(adt, node)
     {
@@ -3589,23 +3714,28 @@ static void dt_copy_dart_tunables(const char *const *only)
                  * writes. The old PCIe-C-only path emitted this marker too.
                  */
                 if (!instance && !strncmp(name, "dart-apciec", 11)) {
-                    int dart = dt_find_dart_by_address(address);
+                    int dart = dt_dart_index_find(&dart_idx, address);
 
                     if (dart >= 0 && !fdt_getprop(dt, dart, "apple,tunable", NULL)) {
+                        u32 before = fdt_size_dt_struct(dt);
                         if (fdt_setprop_empty(dt, dart, "apple,tunable") < 0)
                             printf("FDT: could not mark empty PCIe-C DART table at 0x%lx\n",
                                    address);
                         else
                             printf("FDT: ADT PCIe-C DART at 0x%lx requests no tunables\n", address);
+                        dt_dart_index_adjust(&dart_idx, dart,
+                                             (int)fdt_size_dt_struct(dt) - (int)before);
                     }
                 }
                 continue;
             }
 
             /* Fail soft and continue with every other DART instance. */
-            dt_copy_dart_tunable(node, prop, address);
+            dt_copy_dart_tunable(&dart_idx, node, prop, address);
         }
     }
+
+    free(dart_idx.entries);
 }
 
 static u8 crc8(u8 *b, size_t len)
@@ -3864,25 +3994,35 @@ static int dt_set_acio_tunables(void)
             n_nhi_tunables = ARRAY_SIZE(usb4_v2_nhi_tunables);
         }
 
+        /*
+         * Each of the port's three nodes is looked up by its own alias. A node the device tree
+         * does not describe (neither spelling of its alias, as on a T8152 tree that names only
+         * usb4-3-acio) is left alone without a log line; the others are handled as before.
+         */
         snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_rc", i);
         if (!fdt_get_alias(dt, fdt_alias))
             snprintf(fdt_alias, sizeof(fdt_alias), "usb4-%d-acio", i);
-        dt_copy_acio_tunables(adt_path, fdt_alias, usb4_rc_tunables,
-                              sizeof(usb4_rc_tunables) / sizeof(*usb4_rc_tunables));
-        dt_copy_router_ap_fw_tunable(adt_node, fdt_alias);
+        if (fdt_get_alias(dt, fdt_alias)) {
+            dt_copy_acio_tunables(adt_path, fdt_alias, usb4_rc_tunables,
+                                  sizeof(usb4_rc_tunables) / sizeof(*usb4_rc_tunables));
+            dt_copy_router_ap_fw_tunable(adt_node, fdt_alias);
+        }
 
         snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_pcie_adapter", i);
         if (!fdt_get_alias(dt, fdt_alias))
             snprintf(fdt_alias, sizeof(fdt_alias), "usb4-%d-pcie-adapter", i);
-        dt_copy_acio_tunables(adt_path, fdt_alias, usb4_pcie_adapter_tunables,
-                              sizeof(usb4_pcie_adapter_tunables) /
-                                  sizeof(*usb4_pcie_adapter_tunables));
+        if (fdt_get_alias(dt, fdt_alias))
+            dt_copy_acio_tunables(adt_path, fdt_alias, usb4_pcie_adapter_tunables,
+                                  sizeof(usb4_pcie_adapter_tunables) /
+                                      sizeof(*usb4_pcie_adapter_tunables));
 
         snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_nhi", i);
         if (!fdt_get_alias(dt, fdt_alias))
             snprintf(fdt_alias, sizeof(fdt_alias), "usb4-%d-nhi", i);
-        dt_copy_acio_tunables(adt_path, fdt_alias, nhi_tunables, n_nhi_tunables);
-        dt_copy_usb4_drom(adt_path, fdt_alias, router_uuid | i);
+        if (fdt_get_alias(dt, fdt_alias)) {
+            dt_copy_acio_tunables(adt_path, fdt_alias, nhi_tunables, n_nhi_tunables);
+            dt_copy_usb4_drom(adt_path, fdt_alias, router_uuid | i);
+        }
     }
 
     return 0;
@@ -4152,14 +4292,36 @@ static dart_dev_t *dt_init_dart_by_node(int node, u32 num)
     int len;
     assert(num < 32);
     const void *prop = fdt_getprop(dt, node, "iommus", &len);
-    if (!prop || len < 0 || (u32)len < 8 * (num + 1)) {
+    if (!prop || len < 8) {
         printf("FDT: unexpected 'iommus' prop / len %d\n", len);
         return NULL;
     }
 
     const fdt32_t *iommus = prop;
-    u32 iommu_phandle = fdt32_ld(&iommus[num * 2]);
-    u32 iommu_stream = fdt32_ld(&iommus[num * 2 + 1]);
+    u32 cells = (u32)len / 4;
+    u32 off = 0;
+    for (u32 i = 0; i < num; i++) {
+        if (off >= cells) {
+            printf("FDT: 'iommus' index %u out of range (len %d)\n", num, len);
+            return NULL;
+        }
+        int dnode = fdt_node_offset_by_phandle(dt, fdt32_ld(&iommus[off]));
+        u32 icells = 1;
+        if (dnode >= 0) {
+            int clen;
+            const fdt32_t *cp = fdt_getprop(dt, dnode, "#iommu-cells", &clen);
+            if (cp && clen == 4)
+                icells = fdt32_ld(cp);
+        }
+        off += 1 + icells;
+    }
+    if (off + 2 > cells) {
+        printf("FDT: unexpected 'iommus' prop / len %d for index %u\n", len, num);
+        return NULL;
+    }
+
+    u32 iommu_phandle = fdt32_ld(&iommus[off]);
+    u32 iommu_stream = fdt32_ld(&iommus[off + 1]);
 
     printf("FDT: iommu phande:%u stream:%u\n", iommu_phandle, iommu_stream);
 
@@ -4480,6 +4642,7 @@ struct disp_mapping {
     bool map_dcp;
     bool map_disp;
     bool map_piodma;
+    u32 disp_iommu_idx;
 };
 
 struct mem_region {
@@ -4534,7 +4697,8 @@ static int dt_add_reserved_regions(const char *dcp_alias, const char *disp_alias
             ret = dt_display_node_unresolved(disp_alias);
             goto err; // cleanup
         }
-        dart_disp = dt_init_dart_by_node(disp_node, 0);
+        u32 disp_iommu_idx = num_maps ? maps[0].disp_iommu_idx : 0;
+        dart_disp = dt_init_dart_by_node(disp_node, disp_iommu_idx);
         if (!dart_disp)
             bail_cleanup("FDT: failed to init DART for '%s'\n", disp_alias);
         disp_phandle = fdt_get_phandle(dt, disp_node);
@@ -4715,8 +4879,13 @@ static int dt_vram_reserved_region(const char *dcp_alias, const char *disp_alias
     if (ret < 0)
         bail("ADT: failed to read /vram/reg\n");
 
-    return dt_add_reserved_regions(dcp_alias, disp_alias, NULL, "framebuffer",
-                                   disp_reserved_regions_vram, &region, 1);
+    struct disp_mapping vram_map = disp_reserved_regions_vram[0];
+    if (dcp_alias && !strcmp(dcp_alias, "dcpext") &&
+        !fdt_node_check_compatible(dt, 0, "apple,t8103"))
+        vram_map.disp_iommu_idx = 1;
+
+    return dt_add_reserved_regions(dcp_alias, disp_alias, NULL, "framebuffer", &vram_map, &region,
+                                   1);
 }
 
 #define DART_T8110_PARAMS3          0x08
@@ -5549,7 +5718,9 @@ static int dt_set_ave(void)
  * its own CPU DART, dart-<ADT name>:
  *  - dart-ave0 (encoder 0 of the M1 Pro and later multi-encoder SoCs) is one of dapf.c's
  *    dapf_entries: one dapf_init_fdt() programmed is done, one it failed leaves its encoder off,
- *    and one it skipped (a tree without the "ave" alias, as on T6041) is programmed here;
+ *    and one it skipped (a tree without the "ave" alias, as on T6041, or the tree-less pass,
+ *    dapf_init_all_but_encoders(), which leaves every encoder's filter to this) is programmed
+ *    here;
  *  - dart-ave (the one encoder of the M2 through M5 and T8152) keeps the filter iBoot left
  *    (dapf_ave_filter_inherited());
  *  - every further encoder's (the M1 Max's second, the M1 Ultra's three more) is programmed here;
@@ -5817,6 +5988,7 @@ static int dt_display_transaction(int (*apply)(unsigned int), unsigned int index
 
 #define T8122_DCPEXT_READY "apple,t8122-dcpext-firmware-ready"
 #define T8132_DCPEXT_READY "apple,t8132-dcpext-firmware-ready"
+#define T8132_DCP_READY    "apple,t8132-dcp-firmware-ready"
 
 /* Native26 validates the inherited stream using the public locked-DART walker. */
 static const char *ext26_step = "not-started";
@@ -8393,41 +8565,6 @@ static struct disp_mapping *const dcpext_reserved_regions_t8142[ARRAY_SIZE(dcpex
 
 static const char *t8142_dcpext_result;
 
-/*
- * Reserve the page tables of a locked stream. A two-level 16K T8110 stream has
- * one root and at most 2048 L2 tables. With !required, a stream that is not
- * locked or has no translating root is idle and has nothing to keep (0). Once
- * a translating root is seen, every failure returns -1: the DART may still be
- * walking a table that would otherwise be left to the kernel.
- */
-static int dt_reserve_t8142_stream_tables(u32 provider, u32 sid, bool required)
-{
-    int chosen = adt_path_offset(adt, "/chosen");
-    u64 dram, size;
-    if (chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram) != sizeof(dram) ||
-        ADT_GETPROP(adt, chosen, "dram-size", &size) != sizeof(size))
-        return -1;
-    /* Read before a DART view is made, so a view that fails is not taken as idle. */
-    int translating = dart_fdt_t8110_translating(dt, provider, sid);
-    if (translating <= 0)
-        return translating < 0 || required ? -1 : 0;
-    dart_dev_t *dart = dart_init_fdt_locked(dt, provider, sid);
-    if (!dart)
-        return -1;
-    const size_t capacity = 1 + SZ_16K / sizeof(u64);
-    u64 *pages = malloc(capacity * sizeof(*pages));
-    size_t count = 0;
-    int ret = pages ? dart_collect_locked_tables(dart, dram, size, pages, capacity, &count) : -1;
-    dart_shutdown(dart);
-    /* Tables remain CPU-mapped: the kernel may extend an inherited root. */
-    for (size_t i = 0; !ret && i < count; i++)
-        if (fdt_add_mem_rsv(dt, pages[i], SZ_16K))
-            ret = -1;
-    if (pages)
-        free(pages);
-    return ret;
-}
-
 struct t8142_stream_pages {
     u64 mapped, outside;
     u64 first_iova, first_paddr;
@@ -8550,8 +8687,11 @@ static int dt_set_t8142_dcpext(unsigned int n)
 
     /* The PIODMA stream of the external display's frontend DART. */
     u32 pio_dart = 0, pio_sid = 0;
-    int piodma = fdt_subnode_offset(dt, node, "piodma");
-    prop = piodma < 0 ? NULL : fdt_getprop(dt, piodma, "iommus", &len);
+    char pio_path[160];
+    int piodma = node < 0 ? node : kboot_t8142_dcpext_piodma(dt, alias);
+    if (piodma < 0 || fdt_get_path(dt, piodma, pio_path, sizeof(pio_path)))
+        return -1;
+    prop = fdt_getprop(dt, piodma, "iommus", &len);
     if (prop && len == 8) {
         pio_dart = fdt32_ld(&prop[0]);
         pio_sid = fdt32_ld(&prop[1]);
@@ -8575,12 +8715,15 @@ static int dt_set_t8142_dcpext(unsigned int n)
         return -1;
 
     t8142_dcpext_result = "firmware DART not locked or not translating";
-    if (dt_reserve_t8142_stream_tables(fw_dart, fw_sid, true))
+    if (dart_fdt_t8110_translating(dt, fw_dart, fw_sid) != 1)
         return -1;
-    /* Idle scanout and PIODMA roots have no mappings yet; keep what exists. */
-    t8142_dcpext_result = "scanout or PIODMA tables not reserved";
-    if (dt_reserve_t8142_stream_tables(pio_dart, pio_sid, false) ||
-        dt_reserve_t8142_stream_tables(pio_dart, 0, false))
+
+    /*
+     * Every page the three streams map and their page tables, so a port iBoot lit keeps its
+     * scanout buffer. Idle scanout and PIODMA streams have nothing to keep yet.
+     */
+    t8142_dcpext_result = "live display mappings not preserved";
+    if (kboot_t8142_dcpext_preserve(dt, alias, pio_path))
         return -1;
 
     t8142_dcpext_result = "carveout reservation failed";
@@ -9336,20 +9479,95 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
 static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
 
 /*
+ * Firmware 27 DCPs are given their firmware clocks by the OS: the one rule by which dcp's are
+ * published (dt_set_dcp_fw27_clocks()) and the external processors' handoff is chosen.
+ *
+ * This is a release test because no ADT property separates the two interfaces: on the 26.5.1
+ * J713 and 26.6.2 J773 ADTs the external processors already run dcp's uuid and share its __TEXT
+ * (same address and size), as on 27.2, yet they take the firmware-ready path there. Any firmware
+ * 27 boot takes this path and publishes each processor with its own uuid, firmware-version and
+ * memory; the kernel decides which releases it drives, and such a boot never gets the 26.6.2
+ * ready marker.
+ */
+static bool dt_dcp_fw_clocks(void)
+{
+    return os_firmware.version >= V27_0;
+}
+
+/*
+ * The internal DCP's handoff marker, the counterpart of each external DCP's: the kernel can key
+ * the adoption of its inherited display DARTs on it instead of on a firmware version. It is
+ * withdrawn before anything else in the handoff, so no early exit leaves a marker that this pass
+ * did not earn. Failures only leave the kernel gate closed: they never fail the handoff.
+ */
+AURA_XTEXT static void dt_clear_m4_dcp_ready(void)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    int ret = dcp_node < 0 ? 0 : fdt_delprop(dt, dcp_node, T8132_DCP_READY);
+
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        printf("FDT: cannot clear the M4 DCP firmware marker; kernel display DART gate may be "
+               "stale\n");
+}
+
+/*
+ * Publish the firmware-27 clocks with the inherited display maps, and say whether THIS pass
+ * published them: a property the tree already carried, or a failed publication, does not count.
+ */
+AURA_XTEXT static bool dt_publish_m4_dcp_fw27_clocks(bool maps)
+{
+    if (!maps)
+        return false;
+    int dcp_node = fdt_path_offset(dt, "dcp");
+    bool had = dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+    if (dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0")) {
+        printf("FDT: M4 DCP firmware clocks not published\n");
+        return false;
+    }
+    dcp_node = fdt_path_offset(dt, "dcp");
+    return !had && dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL);
+}
+
+/*
+ * Mark the internal DCP ready, once its firmware memory is reserved. Firmware 27 also needs the
+ * inherited display maps and the clocks this pass published (adopted without them it faults on
+ * its DART).
+ */
+AURA_XTEXT static void dt_mark_m4_dcp_ready(bool fw27_clocks)
+{
+    int dcp_node = fdt_path_offset(dt, "dcp");
+
+    if (dt_dcp_fw_clocks() && !fw27_clocks)
+        printf("FDT: M4 DCP firmware not marked ready; kernel display DART gate remains closed\n");
+    else if (dcp_node < 0 || fdt_setprop_u32(dt, dcp_node, T8132_DCP_READY, 1))
+        printf("FDT: cannot publish the M4 DCP firmware marker; kernel display DART gate remains "
+               "closed\n");
+    else
+        printf("FDT: M4 DCP firmware marked ready for display DART adoption\n");
+}
+
+/*
  * Publish the inherited DCP firmware mapping without starting a display driver, on any M4 Mac
  * whose ADT describes an internal panel on disp0, whatever its firmware. The kernel picks the
- * display backend from the firmware the DCP runs.
+ * display backend from the firmware the DCP runs. *internal says what was done, for the
+ * external display processors (dt_set_dcpext_handoff()).
  */
-static int dt_set_m4_dcp_handoff(void)
+static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
 {
+    *internal = DCP_INTERNAL_NONE;
     int dcp_node = fdt_path_offset(dt, "dcp");
     if (dcp_node < 0)
         return 0; /* Older DT with simple-framebuffer only. */
-    if (chip_id != T8132 || fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
-        bail("FDT: unsupported native DCP handoff target\n");
+    dt_clear_m4_dcp_ready();
     /* A Mac mini's disp0 is external: its DCP drives a port, not a panel. */
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
-    if (disp0 < 0 || adt_getprop(adt, disp0, "external", NULL))
+    if (disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL)) {
+        *internal = DCP_INTERNAL_NO_PANEL;
+        bail("FDT: no internal panel, no native DCP handoff\n");
+    }
+    if (chip_id != T8132 || fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
+        bail("FDT: unsupported native DCP handoff target\n");
+    if (disp0 < 0)
         bail("FDT: no internal panel, no native DCP handoff\n");
 
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
@@ -9416,8 +9634,13 @@ static int dt_set_m4_dcp_handoff(void)
      * The kernel admits a firmware-27 DCP on apple,clock-ids, so they go out only together
      * with the inherited display maps: a DCP adopted without them faults on its DART.
      */
-    if (maps && dt_set_dcp_fw27_clocks("dcp", "/arm-io/disp0"))
-        printf("FDT: M4 DCP firmware clocks not published\n");
+    dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));
+
+    /* Complete: the maps, and the clocks firmware 27 needs (the kernel admits on them). */
+    dcp_node = fdt_path_offset(dt, "dcp");
+    if (maps && (!dt_dcp_fw_clocks() ||
+                 (dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL))))
+        *internal = DCP_INTERNAL_COMPLETE;
 
     printf("FDT: M4 DCP firmware mappings published; display device status unchanged\n");
     return 0;
@@ -9438,7 +9661,7 @@ static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)
         return 0;
     strcpy(path, alias_path);
     int node = fdt_path_offset(dt, path);
-    if (node < 0 || os_firmware.version < V27_0 || fdt_getprop(dt, node, "apple,clock-ids", NULL))
+    if (node < 0 || !dt_dcp_fw_clocks() || fdt_getprop(dt, node, "apple,clock-ids", NULL))
         return 0;
 
     int disp = adt_path_offset(adt, adt_engine);
@@ -9885,6 +10108,138 @@ static void dt_reserve_rtbuddyseg_logs(void)
            count[0], count[1], count[2]);
 }
 
+/* Withdraw native consumers and their mapper/mailbox suppliers together. */
+static int dt_refuse_t8142_display(void)
+{
+    static const char *const compats[] = {
+        "apple,t8142-dcp",
+        "apple,t8142-dcpext",
+        "apple,display-subsystem",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(compats); i++) {
+        int node = -1;
+        while ((node = fdt_node_offset_by_compatible(dt, node, compats[i])) >= 0) {
+            char path[256];
+            if (fdt_get_path(dt, node, path, sizeof(path)) ||
+                dt_t8140_disable_refs(node, "iommus", "#iommu-cells"))
+                return -1;
+            node = fdt_path_offset(dt, path);
+            if (node < 0 || dt_t8140_disable_refs(node, "mboxes", "#mbox-cells"))
+                return -1;
+            node = fdt_path_offset(dt, path);
+            if (node < 0 || fdt_setprop_string(dt, node, "status", "disabled") ||
+                dt_t8140_disable_typec_routes(path))
+                return -1;
+            node = fdt_path_offset(dt, path);
+        }
+    }
+    /* The internal scanout/PIODMA mapper can otherwise reset a live stream. */
+    static const char *const aliases[] = {"disp0", "disp0-piodma", "disp0_piodma"};
+    for (size_t i = 0; i < ARRAY_SIZE(aliases); i++) {
+        int node = fdt_path_offset(dt, aliases[i]);
+        if (node < 0)
+            continue;
+        if (dt_t8140_disable_refs(node, "iommus", "#iommu-cells"))
+            return -1;
+        node = fdt_path_offset(dt, aliases[i]);
+        if (node < 0 || fdt_setprop_string(dt, node, "status", "disabled"))
+            return -1;
+    }
+    return 0;
+}
+
+static const char *t8142_dcp_result;
+
+/* T8142: the internal DCP iBoot left running, with its carveouts, framebuffer and segments. */
+static int dt_set_t8142_dcp(unsigned int unused)
+{
+    UNUSED(unused);
+
+    const char *piodma = kboot_t8142_disp0_piodma_alias(dt);
+    t8142_dcp_result = "carveout reservation failed";
+    if (dt_carveout_reserved_regions("dcp", "disp0", piodma, disp_reserved_regions_t8142,
+                                     ARRAY_SIZE(disp_reserved_regions_t8142)))
+        return -1;
+    t8142_dcp_result = "framebuffer reservation failed";
+    if (dt_vram_reserved_region("dcp", "disp0"))
+        return -1;
+    t8142_dcp_result = "firmware segment reservation failed";
+    if (dt_reserve_m5_display_segments("dcp", "/arm-io/dcp/iop-dcp-nub", false))
+        return -1;
+    t8142_dcp_result = "device tree update failed";
+    if (kboot_t8142_display_enable(dt))
+        return -1;
+    t8142_dcp_result = "okay";
+    return 0;
+}
+
+/* Keep a result visible after a boot without a serial console; never fatal. */
+static void dt_t8142_handoff_result(const char *alias, const char *result)
+{
+    char property[40];
+    printf("FDT: %s handoff: %s\n", alias, result);
+    snprintf(property, sizeof(property), "aurora,%s-handoff", alias);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (chosen < 0 || fdt_setprop_string(dt, chosen, property, result))
+        printf("FDT: could not record the %s handoff result in /chosen\n", alias);
+}
+
+/* For the hardware row: the handoff's /memreserve/ entries and the FDT room left after it. */
+static void dt_t8142_log_fdt_space(void)
+{
+    int used = fdt_off_dt_strings(dt) + fdt_size_dt_strings(dt);
+    printf("FDT: T8142 display handoff: %d /memreserve/ entries, %d bytes of FDT space left\n",
+           fdt_num_mem_rsv(dt), (int)fdt_totalsize(dt) - used);
+}
+
+/*
+ * Every part of the T8142 display handoff is optional: a refused internal DCP
+ * leaves the boot framebuffer to the OS, a refused external DCP stays disabled.
+ * An external DCP scans out through disp0, so it is handed over only together
+ * with the internal one. Only a tree whose display consumers cannot be
+ * withdrawn again fails the boot.
+ */
+static int dt_set_display_t8142(void)
+{
+    if (!fdt_get_alias(dt, "dcp"))
+        return 0;
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    /*
+     * A Stage 1 chains the Stage 2 that hands the display over, and has no room
+     * for the handoff below the DCP log buffer. A kernel it boots itself keeps
+     * the boot framebuffer, as after a refused handoff.
+     */
+    dt_t8142_handoff_result("dcp", "not in Stage 1");
+    if (dt_refuse_t8142_display())
+        bail("FDT: cannot withdraw the T8142 display nodes\n");
+    return 0;
+#endif
+    /* A refused session may still DMA; its proven RAM/table reservations stay. */
+    const char *result = "translation reservation failed";
+    if (kboot_t8142_display_reserve(dt) == 0) {
+        result = "refused";
+        if (!dt_display_transaction(dt_set_t8142_dcp, 0))
+            result = "okay";
+        else if (t8142_dcp_result && strcmp(t8142_dcp_result, "okay"))
+            result = t8142_dcp_result;
+    }
+    if (strcmp(result, "okay")) {
+        dt_t8142_handoff_result("dcp", result);
+        printf("FDT: T8142 display handoff refused; keeping the boot framebuffer\n");
+        if (dt_refuse_t8142_display())
+            bail("FDT: cannot withdraw the T8142 display nodes\n");
+        dt_t8142_log_fdt_space();
+        return 0;
+    }
+    dt_t8142_handoff_result("dcp", result);
+
+    dt_set_t8142_dcpexts();
+    if (kboot_t8142_display_prune(dt))
+        printf("FDT: disp0: could not drop the external DARTs that stay disabled\n");
+    dt_t8142_log_fdt_space();
+    return 0;
+}
+
 static int dt_set_display(void)
 {
     if (chip_id == T8140)
@@ -9892,6 +10247,27 @@ static int dt_set_display(void)
 
     /* lock dart-disp0 to prevent old software from resetting it */
     dart_lock_adt("/arm-io/dart-disp0", 0);
+    const char *inh_alias = NULL, *loc_alias = NULL;
+    const display_config_t *active_disp_cfg = display_get_config();
+    bool t8103_dcp_live = false, t8103_dcpext_live = false;
+    if (chip_id == T8103) {
+        if (display_inherited_live_rtkit_state(&inh_alias) && inh_alias) {
+            if (!strcmp(inh_alias, "dcp"))
+                t8103_dcp_live = true;
+            else if (!strcmp(inh_alias, "dcpext"))
+                t8103_dcpext_live = true;
+        }
+        if (display_local_live_rtkit_state(&loc_alias) && loc_alias) {
+            if (!strcmp(loc_alias, "dcp"))
+                t8103_dcp_live = true;
+            else if (!strcmp(loc_alias, "dcpext"))
+                t8103_dcpext_live = true;
+        }
+        if (active_disp_cfg && !strcmp(active_disp_cfg->dcp_alias, "dcpext"))
+            t8103_dcpext_live = true;
+        if (t8103_dcpext_live)
+            dart_lock_adt("/arm-io/dart-dispext0", 0);
+    }
     const char compat_piodma_alias[] = "disp0_piodma";
     const char piodma_alias[] = "disp0-piodma";
     const char *disp0_piodma_alias = piodma_alias;
@@ -9910,9 +10286,33 @@ static int dt_set_display(void)
         disp0_piodma_alias = compat_piodma_alias;
 
     if (chip_id == T8132) {
-        if (dt_set_m4_dcp_handoff())
+        enum dcp_internal internal;
+        int refused = dt_set_m4_dcp_handoff(&internal);
+        if (refused && internal != DCP_INTERNAL_NO_PANEL)
             printf("FDT: M4 DCP handoff refused; keeping the boot framebuffer\n");
-        else
+        /*
+         * The external processors of firmware the OS gives clocks (firmware 27) are handed over
+         * from the ADT by kboot_display_handoff.c in the ESP Stage 2, beside a complete internal
+         * handoff or with no panel, and the ESP Stage 2 keeps the memory of those it does not
+         * hand over (dt_keep_dcpext()). A Stage 1 has no such handoff (kboot.h) and no room for
+         * the keep: it boots only if none may still run. Both withdraw what the input tree
+         * promised of those not handed over. Those of older firmware keep the firmware-ready
+         * path.
+         */
+        bool fw_clocks = dt_dcp_fw_clocks();
+        int claimed = dt_set_dcpext_handoff(dt, internal, fw_clocks);
+        if (!claimed && fw_clocks)
+            claimed = dt_keep_dcpext(dt) ? -1 : 1;
+        if (claimed < 0) {
+            /*
+             * Fail closed: a processor or pipe that may still run uses its firmware segments and
+             * DART tables as iBoot left them, and the OS must not get that memory.
+             */
+            printf("FDT: external display memory that may still be in use could not all be kept "
+                   "from the OS (reasons in the DCP: dcpext lines above): not booting\n");
+            return -1;
+        }
+        if (!claimed && !refused)
             dt_reserve_j713_dcpext();
         return 0;
     }
@@ -10016,11 +10416,8 @@ static int dt_set_display(void)
         /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel. */
         return dt_set_display_handoff(dt);
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
-        ret = dt_carveout_reserved_regions("dcp", "disp0", "disp0_piodma",
-                                           disp_reserved_regions_t8142,
-                                           ARRAY_SIZE(disp_reserved_regions_t8142));
-        if (ret)
-            return ret;
+        /* Fail-soft: internal DCP, then each external DCP in its own transaction. */
+        return dt_set_display_t8142();
     } else {
         printf("FDT: unknown compatible, skip display reserved-memory setup\n");
         return 0;
@@ -10042,18 +10439,16 @@ static int dt_set_display(void)
         dt_reserve_dcpext_firmware(true);
 
     const display_config_t *disp_cfg = display_get_config();
-
-    ret = dt_vram_reserved_region(disp_cfg ? disp_cfg->dcp_alias : "dcp", "disp0");
-    if (ret)
-        return ret;
-    if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
-        ret = dt_reserve_m5_display_segments("dcp", "/arm-io/dcp/iop-dcp-nub", false);
+    if (chip_id == T8103 && t8103_dcp_live && t8103_dcpext_live) {
+        ret = dt_vram_reserved_region("dcp", "disp0");
         if (ret)
             return ret;
-        /* Never fatal: a refused external DCP only stays disabled. */
-        dt_set_t8142_dcpexts();
+        return dt_vram_reserved_region("dcpext", NULL);
     }
-    return 0;
+    const char *vram_dcp = (chip_id == T8103 && t8103_dcpext_live)
+                               ? "dcpext"
+                               : (disp_cfg ? disp_cfg->dcp_alias : "dcp");
+    return dt_vram_reserved_region(vram_dcp, "disp0");
 }
 
 /* PMP DEVICE DVFS START */
@@ -11029,7 +11424,7 @@ static int dt_setup_sio(void)
 #define T8132_AOP_DAPF_WINDOWS 16
 
 /*
- * The J713 AOP firmware reaches its DAPF windows (MMIO) through its DART at
+ * The T8132 AOP firmware reaches its DAPF windows (MMIO) through its DART at
  * their physical addresses: reserve them there, so that the OS maps them in
  * the AOP's DART before it starts the firmware.
  */
@@ -11066,23 +11461,45 @@ static int dt_reserve_t8132_aop_windows(const char *path)
     return 0;
 }
 
+/* dt_display_transaction has an integer-only callback; the handoff is single-threaded. */
+static const char *t8132_aop_path;
+
 /*
- * J713 and J604: iBoot leaves the AOP halted, its DART's DAPF empty, its
- * external code (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at
- * a new one every boot. When the OS asks for the AOP's handoff, program the
- * DAPF, then reserve both segments at the IOVAs the firmware uses (their remap
- * addresses: EC0p for __ETEXT, the physical address for __OS_LOG) and the
- * DAPF windows. Without all of it the firmware cannot run, so on any failure
- * the AOP is disabled.
+ * Every FDT edit of the AOP handoff, then the one hardware write, last: the DAPF is programmed
+ * only once the segments and windows are reserved, and dapf_init_t8132_halted() puts every
+ * slice back if its own read-back fails. Run as a transaction, so a failure at any step leaves
+ * neither the tree nor the DAPF half done.
+ */
+static int dt_set_t8132_aop_one(unsigned int unused)
+{
+    UNUSED(unused);
+    if (dt_reserve_asc_segments("/arm-io/aop/iop-aop-nub", NULL, t8132_aop_path, true, 0, true))
+        bail("FDT: %s: AOP firmware segments are not reserved\n", t8132_aop_path);
+    if (dt_reserve_t8132_aop_windows(t8132_aop_path))
+        bail("FDT: %s: AOP DAPF windows are not reserved\n", t8132_aop_path);
+    if (dapf_init_t8132_halted("/arm-io/dart-aop", 1))
+        bail("FDT: %s: AOP DAPF is not programmed\n", t8132_aop_path);
+    return 0;
+}
+
+/*
+ * T8132: iBoot leaves the AOP halted, its DART's DAPF empty, its external code
+ * (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at a new one
+ * every boot; the 27.2 firmware adds its external data (__EDATA) after
+ * __ETEXT. When the OS tree asks for the AOP's handoff, reserve the DRAM
+ * segments at the IOVAs the firmware uses (their remap addresses: EC0p for
+ * __ETEXT and the address after it for __EDATA, the physical address for
+ * __OS_LOG) and the DAPF windows, then program the DAPF. The board does not
+ * matter, only the tree's request, the halted AOP and the ADT's segments and
+ * DAPF instance; the J713, J604 and J773g (whose headphone jack and speaker
+ * run on the AOP) all state the same contract. Without all of it the firmware
+ * cannot run, so on any failure the AOP is disabled, as it is when the tree
+ * enables the AOP without asking for the handoff.
  */
 static int dt_set_t8132_aop(const char *path)
 {
     const char *why;
     int node;
-
-    if (fdt_node_check_compatible(dt, 0, "apple,j713") &&
-        fdt_node_check_compatible(dt, 0, "apple,j604"))
-        return 0; /* No other M4 board's AOP handoff is qualified. */
 
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen < 0 ||
@@ -11103,16 +11520,11 @@ static int dt_set_t8132_aop(const char *path)
         goto disable;
     }
 
-    if (dapf_init_t8132_halted("/arm-io/dart-aop", 1)) {
-        why = "its DAPF is not programmed";
-        goto disable;
-    }
-    if (dt_reserve_asc_segments("/arm-io/aop/iop-aop-nub", NULL, path, true, 0, true)) {
-        why = "its firmware segments are not reserved";
-        goto disable;
-    }
-    if (dt_reserve_t8132_aop_windows(path)) {
-        why = "its DAPF windows are not reserved";
+    t8132_aop_path = path;
+    int ret = dt_display_transaction(dt_set_t8132_aop_one, 0);
+    t8132_aop_path = NULL;
+    if (ret) {
+        why = "its handoff is incomplete";
         goto disable;
     }
 
@@ -11740,23 +12152,6 @@ __attribute__((section(".init.t6050_isp"))) static int t6050_isp_add_mem_region(
     return 0;
 }
 
-static const struct {
-    const char *compat;
-    u32 sensor_type;
-    enum fw_version fw;
-} t6050_isp_boards[] = {
-    {"apple,j716c", 0x75, V27_0},
-    {"apple,j714s", 0x74, V27_0},
-    /* K114c: sensor type and segment ranges identify the hand-off; any
-     * firmware version is accepted (V_UNKNOWN = no gate). */
-    {"apple,k114c", 0xb9, V_UNKNOWN},
-    /*
-     * K116s: ADT isp0 of 27.2 (26B8125). Firmware uuid 980F533B-34EA-3FBA-878C-809F6AF57345,
-     * the IPSW's isp_bni/adc-nyx-sck11pm; its K116 connection table has one FrontRGB IMX958.
-     */
-    {"apple,k116s", 0xbc, V27_2},
-};
-
 static int dt_set_t6050_isp(const char **why)
 {
     /* Exact paths: "/soc/isp@..." must not resolve "soc" to "soc@200000000". */
@@ -11765,16 +12160,15 @@ static int dt_set_t6050_isp(const char **why)
     if (node < 0)
         return 0;
 
-    u32 want = 0;
-    *why = "board or firmware not in the table";
-    for (unsigned int i = 0; i < ARRAY_SIZE(t6050_isp_boards); i++) {
-        if (fdt_node_check_compatible(dt, 0, t6050_isp_boards[i].compat))
-            continue;
-        if (t6050_isp_boards[i].fw != V_UNKNOWN && os_firmware.version != t6050_isp_boards[i].fw)
-            return -1;
-        want = t6050_isp_boards[i].sensor_type;
-    }
-    if (!want)
+    /*
+     * Any board whose device tree describes the ISP. The camera module is the board's: the OS
+     * passes the ADT isp0 sensor-type to the firmware as its platform id, as macOS does. The
+     * firmware layout is checked below, segment by segment; the OS's driver selects its interface
+     * by apple,firmware-version. An OS release newer than the loader knows (V_UNKNOWN) is taken
+     * on that layout check alone, as the K114c's row did.
+     */
+    *why = "OS firmware older than 27.0";
+    if (os_firmware.version != V_UNKNOWN && os_firmware.version < V27_0)
         return -1;
 
     int chosen = adt_path_offset(adt, "/chosen");
@@ -11787,7 +12181,7 @@ static int dt_set_t6050_isp(const char **why)
     const struct adt_segment_ranges *seg = adt_getprop(adt, isp, "segment-ranges", &len);
     if (ADT_GETPROP(adt, chosen, "dram-base", &ram) != sizeof(ram) ||
         ADT_GETPROP(adt, chosen, "dram-size", &ram_size) != sizeof(ram_size) ||
-        ADT_GETPROP(adt, isp, "sensor-type", &platform) != sizeof(platform) || platform != want ||
+        ADT_GETPROP(adt, isp, "sensor-type", &platform) != sizeof(platform) || !platform ||
         !t6050_isp_segments_valid(seg, len, ram, ram_size) || len != 2 * sizeof(*seg) ||
         seg[0].iova != 0 || seg[0].size != 0xc1c000 || seg[1].iova != 0xc1c000 ||
         seg[1].size != 0x13d0000 || seg[0].remap != 0x10000000000 || seg[1].remap != 0x10000c1c000)
@@ -12125,6 +12519,123 @@ static void dt_set_j713_isp(void)
         printf("FDT: J713 ISP handoff refused; keeping the camera disabled\n");
 }
 
+/*
+ * T8152 camera: keep the firmware iBoot preloaded and tell the kernel where it is. Nothing is
+ * powered, mapped or started here; the ISP node and its DARTs keep the status the device tree
+ * gave them (disabled until the kernel has an RTKit transport for this coprocessor).
+ *
+ * The tree asks for it the way the J614s and the other placeholder trees do: an apple,t8152-isp
+ * node whose text, data and heap memory regions are /reserved-memory/isp-firmware-text,
+ * isp-firmware-data and the isp-heap window. dt_fill_isp_placeholders(), shared with them, fills
+ * the two placeholders from this boot's ADT (reg, no-map, and iommu-addresses at each segment's
+ * remap address inside the dart-isp vm-base window). Around it, what is particular to this
+ * firmware: the ADT must describe it preloaded (iop-isp-nub pre-loaded = 1, the nub's
+ * segment-ranges the same as the ISP's, exactly __TEXT;__DATA) and in DRAM below the memory the
+ * OS is given; and the CRC-32 of each reserved range (aurora,isp-text-crc32 and
+ * aurora,isp-data-crc32 in /chosen, as the AVE ones), the ADT sensor-type as apple,platform-id and
+ * the nub's firmware UUID as apple,firmware-uuid are published with it.
+ */
+static const char *t8152_isp_why;
+
+static int dt_set_t8152_isp_one(unsigned int unused)
+{
+    static const char adt_names[] = "__TEXT;__DATA";
+    static const char *const paths[] = {"/reserved-memory/isp-firmware-text",
+                                        "/reserved-memory/isp-firmware-data"};
+    static const char *const crc_props[] = {"aurora,isp-text-crc32", "aurora,isp-data-crc32"};
+    const struct adt_segment_ranges *segments, *nub_segments;
+    u32 isp_phandle, sensor, preloaded, len, nub_len;
+    int isp, node, bytes;
+
+    UNUSED(unused);
+
+    /* The boot firmware's side: a preloaded RTKit image of exactly __TEXT and __DATA. */
+    t8152_isp_why = "the ADT does not describe a preloaded __TEXT;__DATA ISP firmware";
+    int adt_isp = adt_path_offset(adt, "/arm-io/isp");
+    int adt_nub = adt_path_offset(adt, "/arm-io/isp/iop-isp-nub");
+    if (adt_isp < 0 || adt_nub < 0 || adt_path_offset(adt, "/arm-io/isp0") >= 0)
+        return -1;
+    if (ADT_GETPROP(adt, adt_nub, "pre-loaded", &preloaded) != sizeof(preloaded) || preloaded != 1)
+        return -1;
+    const char *segment_names = adt_getprop(adt, adt_isp, "segment-names", &len);
+    if (!segment_names || len != sizeof(adt_names) || memcmp(segment_names, adt_names, len))
+        return -1;
+    segments = adt_getprop(adt, adt_isp, "segment-ranges", &len);
+    nub_segments = adt_getprop(adt, adt_nub, "segment-ranges", &nub_len);
+    if (!segments || len != 2 * sizeof(*segments) || !nub_segments || nub_len != len ||
+        memcmp(segments, nub_segments, len))
+        return -1;
+    if (ADT_GETPROP(adt, adt_isp, "sensor-type", &sensor) != sizeof(sensor) || !sensor)
+        return -1;
+    /* The firmware's identity is published when the nub carries it; it is not required. */
+    const char *uuid = adt_getprop(adt, adt_nub, "uuid", &len);
+    if (uuid && (len != 37 || uuid[len - 1]))
+        uuid = NULL;
+
+    /* Below the memory the OS is given: iBoot's own area, nothing aura or the kernel allocates. */
+    t8152_isp_why = "a firmware segment is not below the OS memory";
+    for (int i = 0; i < 2; i++) {
+        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
+        if (segments[i].phys > UINT64_MAX - size ||
+            segments[i].phys + size > cur_boot_args.phys_base)
+            return -1;
+    }
+
+    /* The shared placeholder fill; it logs its own reason when it refuses. */
+    t8152_isp_why = "the placeholder handoff refused it";
+    isp = fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp");
+    isp_phandle = isp < 0 ? 0 : fdt_get_phandle(dt, isp);
+    if (!isp_phandle || dt_fill_isp_placeholders(isp, false))
+        return -1;
+
+    t8152_isp_why = "the device tree could not be updated";
+    for (int i = 0; i < 2; i++) {
+        char value[9];
+
+        /* The CRC covers exactly the bytes of the node's reg, as filled above. */
+        node = fdt_path_offset(dt, paths[i]);
+        const fdt64_t *reg = node < 0 ? NULL : fdt_getprop(dt, node, "reg", &bytes);
+        if (!reg || bytes != 2 * sizeof(*reg))
+            return -1;
+        u64 phys = fdt64_ld(reg), size = fdt64_ld(reg + 1);
+        snprintf(value, sizeof(value), "%08x", tinf_crc32((void *)phys, size));
+        node = fdt_path_offset(dt, "/chosen");
+        if (node < 0 || fdt_setprop_string(dt, node, crc_props[i], value))
+            return -1;
+        printf("FDT: T8152 ISP %s at 0x%lx (+0x%lx), CRC-32 %s\n", i ? "DATA" : "TEXT", phys, size,
+               value);
+    }
+    isp = fdt_node_offset_by_phandle(dt, isp_phandle);
+    if (isp < 0 || fdt_setprop_u32(dt, isp, "apple,platform-id", sensor))
+        return -1;
+    isp = fdt_node_offset_by_phandle(dt, isp_phandle);
+    if (isp < 0 || (uuid && fdt_setprop_string(dt, isp, "apple,firmware-uuid", uuid)))
+        return -1;
+    printf("FDT: T8152 ISP firmware %s kept, platform ID 0x%x; the ISP is not started\n",
+           uuid ? uuid : "(no UUID)", sensor);
+    return 0;
+}
+
+/*
+ * Any T8152 tree with an apple,t8152-isp node and the placeholders is a target; any other tree is
+ * left as it is. A refused handoff leaves the placeholders empty and makes sure the ISP node is
+ * disabled: a kernel must not start a camera coprocessor whose firmware was not kept.
+ */
+static void dt_set_t8152_isp(void)
+{
+    if (fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp") < 0 || !dt_isp_has_placeholders())
+        return;
+    t8152_isp_why = "out of memory";
+    if (!dt_display_transaction(dt_set_t8152_isp_one, 0))
+        return;
+    printf("FDT: T8152 ISP firmware not handed over: %s\n", t8152_isp_why);
+    int isp = fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp");
+    const char *status = isp < 0 ? NULL : fdt_getprop(dt, isp, "status", NULL);
+    if (isp >= 0 && (!status || strcmp(status, "disabled")) &&
+        fdt_setprop_string(dt, isp, "status", "disabled"))
+        printf("FDT: T8152 ISP could not be disabled\n");
+}
+
 /* J700 is sold both with and without a built-in Touch ID sensor.  A paired
  * external keyboard is not evidence of the SPI sensor: iBoot omits spi2 from
  * the ADT on the sensorless variant.  Leave every other machine unchanged. */
@@ -12162,7 +12673,8 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
 
     int acnt = 0, phcnt = 0;
     u64 *addrs = calloc(max_devs, sizeof(u64));
-    u32 *phandles = calloc(max_devs * 5, sizeof(u32)); // Allow up to 5 extra nodes per device
+    int max_phandles = max_devs * 5; // Allow up to 5 extra nodes per device
+    u32 *phandles = calloc(max_phandles, sizeof(u32));
     if (!addrs || !phandles)
         bail_cleanup("FDT: out of memory\n");
 
@@ -12189,7 +12701,7 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
     ADT_FOREACH_CHILD(adt, node)
     {
         const char *name = adt_get_name(adt, node);
-        if (strncmp(name, adt_prefix, adt_prefix_len))
+        if (!name || strncmp(name, adt_prefix, adt_prefix_len))
             continue;
 
         if (name[adt_prefix_len] && (name[adt_prefix_len] < '0' || name[adt_prefix_len] > '9'))
@@ -12243,11 +12755,10 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (status && !strcmp(status, "disabled"))
                 continue;
 
-            const fdt64_t *reg = fdt_getprop(dt, node, "reg", NULL);
-            if (!reg)
+            u64 addr;
+            if (!dt_reg_address(dt, soc, node, &addr))
                 bail_cleanup("FDT: failed to get reg property of %s\n", name);
-
-            u64 addr = dt_translate(ranges, reg);
+            addr = dt_translate_address(ranges, addr);
 
             int i;
             for (i = 0; i < acnt; i++)
@@ -12256,25 +12767,31 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (i < acnt)
                 continue;
 
-            int iommus_size;
-            const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &iommus_size);
-            if (iommus) {
-                if (iommus_size & 7 || iommus_size > 4 * 8) {
-                    printf("FDT: bad iommus property for %s/%s\n", path, name);
-                } else {
-                    for (int i = 0; i < iommus_size / 8; i++)
-                        phandles[phcnt++] = fdt32_ld(&iommus[i * 2]);
+            /*
+             * Its DARTs and PHYs, once each: devices share them, and the payload's tree decides
+             * how many missing devices there are, so the list must not outgrow its allocation.
+             */
+            static const char *const supplier_props[] = {"iommus", "phys"};
+            for (size_t p = 0; p < ARRAY_SIZE(supplier_props); p++) {
+                int refs_size;
+                const fdt32_t *refs = fdt_getprop(dt, node, supplier_props[p], &refs_size);
+                if (!refs)
+                    continue;
+                if (refs_size & 7 || refs_size > 4 * 8) {
+                    printf("FDT: bad %s property for %s/%s\n", supplier_props[p], path, name);
+                    continue;
                 }
-            }
-
-            int phys_size;
-            const fdt32_t *phys = fdt_getprop(dt, node, "phys", &phys_size);
-            if (phys) {
-                if (phys_size & 7 || phys_size > 4 * 8) {
-                    printf("FDT: bad phys property for %s/%s\n", path, name);
-                } else {
-                    for (int i = 0; i < phys_size / 8; i++)
-                        phandles[phcnt++] = fdt32_ld(&phys[i * 2]);
+                for (int i = 0; i < refs_size / 8; i++) {
+                    u32 supplier = fdt32_ld(&refs[i * 2]);
+                    int j = 0;
+                    while (j < phcnt && phandles[j] != supplier)
+                        j++;
+                    if (j < phcnt)
+                        continue;
+                    if (phcnt >= max_phandles)
+                        bail_cleanup("FDT: too many suppliers of missing %s/%s* devices\n", path,
+                                     dt_prefix);
+                    phandles[phcnt++] = supplier;
                 }
             }
 
@@ -12680,7 +13197,7 @@ static int dt_set_t8132_lifecycle(void)
     ADT_FOREACH_CHILD(adt, bus)
     {
         const char *name = adt_get_name(adt, bus);
-        if (strncmp(name, "nub-spmi", 8) && strncmp(name, "spmi", 4))
+        if (!name || (strncmp(name, "nub-spmi", 8) && strncmp(name, "spmi", 4)))
             continue;
 
         int dev = bus;
@@ -13372,6 +13889,309 @@ T6050_SLEEP_INIT static void dt_set_t6050_sleep(void)
     dt_set_t6050_sleep_prop(node, "apple,pinctrl-skip-pins", pins, npins);
 }
 
+#ifdef ESP_STAGE2
+/*
+ * Single-die T6050 system cache handoff (apple,t6050-mcc).
+ *
+ * Single-die T6050 boards (M5 Pro and both 460 GB/s and 614 GB/s M5 Max SKUs) share a disabled
+ * apple,t6050-mcc node because fused-off AMCC apertures cannot be probed safely from Linux.
+ * Populate reg with one 16 KiB aperture per plane of every enabled AMCC from the live ADT
+ * (/arm-io/mcc and /chosen/lock-regs/amcc), verified against the parent bus ranges, and set
+ * status = "okay". Already-enabled nodes (such as two-die M5 Ultra) are left alone; any missing
+ * or inconsistent ADT or DT property leaves the node disabled with its original reg intact.
+ *
+ * Built into the ESP Stage 2 only: Stage 1 has no room for it (#511). A direct Stage 1 boot
+ * leaves the node disabled, so the system level cache stays off there.
+ */
+#define T6050_MCC_PLANE_SIZE 0x4000ULL
+#define T6050_MCC_MAX_PLANES 64U
+
+/* Return 1 if present and decoded (4 or 8 bytes), 0 if absent, -1 on wrong width. */
+static int dt_adt_get_u64(int node, const char *name, u64 *out)
+{
+    u32 len = 0;
+    const void *p = adt_getprop(adt, node, name, &len);
+
+    if (!p)
+        return 0;
+    if (len == sizeof(u32)) {
+        u32 v;
+        memcpy(&v, p, sizeof(v));
+        *out = v;
+        return 1;
+    }
+    if (len == sizeof(u64)) {
+        memcpy(out, p, sizeof(*out));
+        return 1;
+    }
+    return -1;
+}
+
+static u64 dt_fdt_read_cells(const fdt32_t *cells, int count)
+{
+    u64 v = 0;
+
+    while (count--)
+        v = (v << 32) | fdt32_ld(cells++);
+    return v;
+}
+
+static int dt_explicit_cells(const void *fdt, int node, const char *name)
+{
+    int len = 0;
+    const fdt32_t *prop = fdt_getprop(fdt, node, name, &len);
+
+    if (!prop || len != (int)sizeof(*prop))
+        return -1;
+    u32 val = fdt32_ld(prop);
+    if (val < 1 || val > 2)
+        return -1;
+    return (int)val;
+}
+
+static int dt_ranges_step(const void *fdt, int bus, int parent, u64 *addr, u64 size, bool forward)
+{
+    int len = 0;
+    const fdt32_t *ranges = fdt_getprop(fdt, bus, "ranges", &len);
+    int child_ac = dt_explicit_cells(fdt, bus, "#address-cells");
+    int child_sc = dt_explicit_cells(fdt, bus, "#size-cells");
+    int parent_ac = dt_explicit_cells(fdt, parent, "#address-cells");
+
+    if (!ranges || child_ac < 0 || child_sc < 0 || parent_ac < 0)
+        return -1;
+    int src_ac = forward ? child_ac : parent_ac;
+    int dst_ac = forward ? parent_ac : child_ac;
+    if (src_ac == 1 && (*addr > UINT32_MAX || size - 1 > UINT32_MAX - *addr))
+        return -1;
+    if (!len) {
+        if (dst_ac == 1 && (*addr > UINT32_MAX || size - 1 > UINT32_MAX - *addr))
+            return -1;
+        return 0;
+    }
+
+    int stride = child_ac + parent_ac + child_sc;
+    if (len % (int)(stride * sizeof(*ranges)))
+        return -1;
+
+    int entries = len / (int)(stride * sizeof(*ranges));
+    for (int i = 0; i < entries; i++, ranges += stride) {
+        u64 rchild = dt_fdt_read_cells(ranges, child_ac);
+        u64 rparent = dt_fdt_read_cells(ranges + child_ac, parent_ac);
+        u64 rsize = dt_fdt_read_cells(ranges + child_ac + parent_ac, child_sc);
+
+        if (!rsize || rchild > UINT64_MAX - rsize || rparent > UINT64_MAX - rsize)
+            return -1;
+        u64 rsrc = forward ? rchild : rparent;
+        u64 rdst = forward ? rparent : rchild;
+        if (*addr < rsrc || *addr - rsrc >= rsize)
+            continue;
+        u64 off = *addr - rsrc;
+        if (size > rsize - off) {
+            if (forward)
+                return -1;
+            continue;
+        }
+        u64 mapped = rdst + off;
+        if (dst_ac == 1 && (mapped > UINT32_MAX || size - 1 > UINT32_MAX - mapped))
+            return -1;
+        *addr = mapped;
+        return 0;
+    }
+    return -1;
+}
+
+static int dt_untranslate_range(const void *fdt, int bus, u64 phys, u64 size, u64 *out)
+{
+    int chain[8];
+    int depth = 0;
+
+    if (!size || phys > UINT64_MAX - size)
+        return -1;
+
+    for (int cur = bus; cur > 0;) {
+        if (depth >= (int)ARRAY_SIZE(chain))
+            return -1;
+        chain[depth++] = cur;
+        cur = fdt_parent_offset(fdt, cur);
+        if (cur < 0)
+            return -1;
+    }
+
+    u64 addr = phys;
+    for (int d = depth - 1; d >= 0; d--) {
+        int p = d + 1 < depth ? chain[d + 1] : 0;
+        if (dt_ranges_step(fdt, chain[d], p, &addr, size, false))
+            return -1;
+    }
+
+    /* Confirm Linux's forward child-first ranges walk maps addr back to phys. */
+    u64 roundtrip = addr;
+    for (int d = 0; d < depth; d++) {
+        int p = d + 1 < depth ? chain[d + 1] : 0;
+        if (dt_ranges_step(fdt, chain[d], p, &roundtrip, size, true))
+            return -1;
+    }
+    if (roundtrip != phys)
+        return -1;
+
+    *out = addr;
+    return 0;
+}
+
+static void dt_set_t6050_mcc(void)
+{
+    int node = fdt_node_offset_by_compatible(dt, -1, "apple,t6050-mcc");
+    if (node < 0)
+        return;
+
+    const char *why = "DT";
+    u64 *buf = NULL;
+
+    if (fdt_node_offset_by_compatible(dt, node, "apple,t6050-mcc") >= 0)
+        goto err;
+
+    int slen = 0;
+    const char *status = fdt_getprop(dt, node, "status", &slen);
+    if (!status || slen != (int)sizeof("disabled") ||
+        memcmp(status, "disabled", sizeof("disabled")))
+        return;
+
+    int parent = fdt_parent_offset(dt, node);
+    if (parent < 0 || dt_explicit_cells(dt, parent, "#address-cells") != 2 ||
+        dt_explicit_cells(dt, parent, "#size-cells") != 2)
+        goto err;
+
+    why = "ADT";
+    int armio = adt_path_offset(adt, "/arm-io");
+    u64 dies = 0, die_mask = 0;
+    int r_dies = armio >= 0 ? dt_adt_get_u64(armio, "die-count", &dies) : 0;
+    int path[8];
+    int anode = adt_path_offset_trace(adt, "/arm-io/mcc", path);
+    if (r_dies < 0 || (r_dies > 0 && dies != 1) || anode < 0 ||
+        !adt_is_compatible(adt, anode, "mcc,t6050"))
+        goto err;
+
+    int r_dmask = dt_adt_get_u64(anode, "die-enable-mask", &die_mask);
+    if (r_dmask < 0 || (r_dmask > 0 && die_mask != 1) || (!r_dies && !r_dmask))
+        goto err;
+
+    u64 reg_idx = 0, amcc_count = 0, amcc_mask = 0;
+    if (dt_adt_get_u64(anode, "amcc-reg-idx", &reg_idx) <= 0 || reg_idx > INT32_MAX ||
+        dt_adt_get_u64(anode, "amcc-count", &amcc_count) <= 0 || !amcc_count || amcc_count > 64 ||
+        dt_adt_get_u64(anode, "amcc-enable-mask", &amcc_mask) <= 0)
+        goto err;
+
+    u64 all_amccs = amcc_count == 64 ? ~0ULL : (1ULL << amcc_count) - 1;
+    if (!amcc_mask || (amcc_mask & ~all_amccs))
+        goto err;
+
+    u64 ch_mask = 0, channels = 0;
+    int r = dt_adt_get_u64(anode, "dcs-channel-enable-mask", &ch_mask);
+    if (r < 0)
+        goto err;
+    if (r > 0) {
+        if (dt_adt_get_u64(anode, "dcs-count-per-amcc", &channels) <= 0 || !channels ||
+            channels > 64 / amcc_count)
+            goto err;
+        u64 all_ch = amcc_count * channels == 64 ? ~0ULL : (1ULL << (amcc_count * channels)) - 1;
+        if (!ch_mask || (ch_mask & ~all_ch))
+            goto err;
+        for (u64 b = 0; b < amcc_count * channels; b++) {
+            if ((ch_mask & (1ULL << b)) && !(amcc_mask & (1ULL << (b / channels))))
+                goto err;
+        }
+    }
+
+    why = "lock-regs";
+    int lnode = adt_path_offset(adt, "/chosen/lock-regs/amcc");
+    u64 planes = 0, stride = 0;
+    if (lnode < 0 || dt_adt_get_u64(lnode, "plane-count", &planes) <= 0 || !planes ||
+        planes > T6050_MCC_MAX_PLANES || dt_adt_get_u64(lnode, "plane-stride", &stride) <= 0 ||
+        stride < T6050_MCC_PLANE_SIZE || (stride & (T6050_MCC_PLANE_SIZE - 1)))
+        goto err;
+
+    u64 pmask = 0;
+    u64 expect = planes == 64 ? ~0ULL : (1ULL << planes) - 1;
+    r = dt_adt_get_u64(anode, "amcc-plane-enable-mask", &pmask);
+    if (r < 0 || (r > 0 && pmask != expect))
+        goto err;
+
+    unsigned int enabled_amccs = __builtin_popcountll(amcc_mask);
+    if (planes > T6050_MCC_MAX_PLANES / enabled_amccs ||
+        (planes - 1) > (UINT64_MAX - T6050_MCC_PLANE_SIZE) / stride)
+        goto err;
+    unsigned int total_planes = enabled_amccs * (unsigned int)planes;
+    u64 reach = (planes - 1) * stride + T6050_MCC_PLANE_SIZE;
+
+    u32 ap_len = 0;
+    const u8 *apertures = adt_getprop(adt, lnode, "aperture-phys-addr", &ap_len);
+    if (!apertures || !ap_len || (ap_len % sizeof(u64)))
+        goto err;
+    u32 ap_count = ap_len / sizeof(u64);
+    u64 listed_aps = 0, aperture_size = 0;
+    r = dt_adt_get_u64(lnode, "aperture-count", &listed_aps);
+    if (r < 0 || (r > 0 && listed_aps != ap_count))
+        goto err;
+    r = dt_adt_get_u64(lnode, "aperture-size", &aperture_size);
+    if (r < 0 || (r > 0 && aperture_size < reach))
+        goto err;
+
+    buf = malloc(total_planes * 3 * sizeof(*buf));
+    if (!buf) {
+        why = "OOM";
+        goto err;
+    }
+    fdt64_t *reg = (fdt64_t *)buf;
+    u64 *seen = buf + total_planes * 2;
+
+    why = "ranges";
+    unsigned int out_idx = 0;
+    for (u64 i = 0; i < amcc_count; i++) {
+        if (!(amcc_mask & (1ULL << i)))
+            continue;
+        u64 base = 0, size = 0;
+        if (reg_idx > (u64)INT32_MAX - i ||
+            adt_get_reg(adt, path, "reg", (int)(reg_idx + i), &base, &size) < 0 || !base ||
+            (base & (T6050_MCC_PLANE_SIZE - 1)) || size < reach || base > UINT64_MAX - size)
+            goto err;
+        bool listed = false;
+        for (u32 j = 0; j < ap_count && !listed; j++) {
+            u64 ap;
+            memcpy(&ap, apertures + j * sizeof(u64), sizeof(ap));
+            listed = ap == base;
+        }
+        if (!listed || (aperture_size && size != aperture_size))
+            goto err;
+        for (u64 p = 0; p < planes; p++) {
+            u64 phys = base + p * stride;
+            for (unsigned int k = 0; k < out_idx; k++)
+                if (phys < seen[k] + T6050_MCC_PLANE_SIZE && seen[k] < phys + T6050_MCC_PLANE_SIZE)
+                    goto err;
+            u64 bus_addr = 0;
+            if (dt_untranslate_range(dt, parent, phys, T6050_MCC_PLANE_SIZE, &bus_addr))
+                goto err;
+            seen[out_idx] = phys;
+            reg[out_idx * 2] = cpu_to_fdt64(bus_addr);
+            reg[out_idx * 2 + 1] = cpu_to_fdt64(T6050_MCC_PLANE_SIZE);
+            out_idx++;
+        }
+    }
+
+    why = "FDT write";
+    if (fdt_setprop(dt, node, "reg", reg, total_planes * 2 * sizeof(*reg)) ||
+        fdt_setprop_string(dt, node, "status", "okay"))
+        goto err;
+
+    free(buf);
+    printf("FDT: T6050 MCC: enabled (%u AMCCs, %u planes)\n", enabled_amccs, total_planes);
+    return;
+
+err:
+    free(buf);
+    printf("FDT: T6050 MCC: %s; leaving disabled\n", why);
+}
+#endif /* ESP_STAGE2 */
+
 void kboot_set_initrd(void *start, size_t size)
 {
     initrd_start = start;
@@ -13852,6 +14672,10 @@ static int dt_set_dcp_state_t8152(void)
 
 static int dt_prepare_t8152(void)
 {
+    if (dt_set_speaker_safety())
+        return -1;
+    kboot_audio_amp_config(dt, adt);
+    kboot_audio_speaker_id(dt, adt);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {
         int aic = fdt_path_offset(dt, "/soc/interrupt-controller@301000000");
         if (aic < 0 || fdt_node_check_compatible(dt, aic, "apple,t8152-aic3") ||
@@ -13861,6 +14685,11 @@ static int dt_prepare_t8152(void)
             dt_set_gpu(dt))
             return -1;
         dt_set_dcpext_t8152();
+        /* The camera's preloaded firmware: keep it and export its CRCs; never fatal. */
+        dt_set_t8152_isp();
+        /* The video encoder's preloaded firmware: reserve it and export its CRCs. */
+        if (dt_set_ave())
+            return -1;
     }
     if (dt_set_dcp_state_t8152())
         return -1;
@@ -13886,6 +14715,15 @@ static int dt_prepare_t8152(void)
     static const char *const usb4_darts[] = {"dart-acio", "dart-apciec", NULL};
     dt_copy_dart_tunables(usb4_darts);
     if (dt_set_fb2_t8152())
+        return -1;
+    if (dart_reserve_legacy_tables(dt, cur_boot_args.phys_base, cur_boot_args.mem_size))
+        bail("FDT: couldn't reserve inherited display translation tables\n");
+    /*
+     * The SEP carve-out and boot manifests, as on every other chip: a tree without a sep alias is
+     * left as it is, and a refusal once the alias resolves stops the boot, because the SEP node
+     * would otherwise stay enabled without its no-map sep-firmware reservation.
+     */
+    if (dt_set_sep())
         return -1;
     /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
@@ -13960,6 +14798,7 @@ static int kboot_boot_t8152(void *kernel)
     }
     if (kboot_move_to_exec_window(&kernel))
         return -1;
+    j873_usb_prep_host0();
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;
@@ -13989,6 +14828,7 @@ static int dt_ans_nvme_node(void)
 
 int kboot_prepare_dt(void *fdt)
 {
+    dt_ready = false; /* until this preparation succeeds */
     if (smp_has_pending_calls()) {
         next_stage.entry = NULL;
         bail("FDT: refusing preparation while secondary callbacks are pending\n");
@@ -13998,7 +14838,6 @@ int kboot_prepare_dt(void *fdt)
         dt = NULL;
     }
 
-    dt_ready = false;
     dt_retained_live_dcp = false;
     retained_rsv_count = 0;
 
@@ -14048,9 +14887,6 @@ int kboot_prepare_dt(void *fdt)
 
     if (fdt_add_mem_rsv(dt, (u64)dt, dt_bufsize))
         bail("FDT: couldn't add reservation for the devtree\n");
-
-    if (dart_reserve_legacy_tables(dt, cur_boot_args.phys_base, cur_boot_args.mem_size))
-        bail("FDT: couldn't reserve inherited display translation tables\n");
 
     u64 image_start = (u64)_base, image_end = (u64)_end;
     u64 inherited_dcp_heap;
@@ -14320,6 +15156,12 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_mtp_dma_window())
         return -1;
+    /*
+     * Before dt_set_isp(): on a Mac with no ISP in its ADT that disables the ISP but not its
+     * DARTs, and this rule leaves an ISP that is already disabled as it is.
+     */
+    if (dt_disable_t8132_absent_isp(dt))
+        printf("FDT: T8132 absent-ISP rule failed; the ISP nodes stay as the tree has them\n");
     if (dt_set_isp())
         return -1;
     dt_set_j713_isp();
@@ -14338,6 +15180,9 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_t6040_sleep_dcpext())
         return -1;
     dt_set_t6050_sleep();
+#ifdef ESP_STAGE2
+    dt_set_t6050_mcc();
+#endif
 #ifndef RELEASE
     if (dt_transfer_virtios())
         return 1;
@@ -14352,6 +15197,13 @@ int kboot_prepare_dt(void *fdt)
         fdt_node_check_compatible(dt, 0, "apple,t6021") == 0 ||
         fdt_node_check_compatible(dt, 0, "apple,t6022") == 0)
         dt_fixup_t6020_compat(dt);
+
+    /*
+     * Emit reservations for any heap L2 tables kept in locked DARTs after all
+     * dt_set_*() handoffs have released or retained their display DARTs.
+     */
+    if (dart_reserve_legacy_tables(dt, cur_boot_args.phys_base, cur_boot_args.mem_size))
+        bail("FDT: couldn't reserve inherited display translation tables\n");
 
     /*
      * Set the /memory node late since we might be allocating from the top of memory
@@ -14427,6 +15279,7 @@ int kboot_prepare_dt(void *fdt)
         return -1;
 
     dt_retained_live_dcp = local_dcp || inherited_dcp;
+    dt_ready = true;
     printf("FDT prepared at %p\n", dt);
 
     return 0;
@@ -14552,6 +15405,14 @@ int kboot_boot(void *kernel)
     if (chip_id == T8152)
         return kboot_boot_t8152(kernel);
 
+    /*
+     * Only a tree kboot_prepare_dt() finished: one it gave up on part way (a refused display
+     * handoff, say) is incomplete, and booting it would undo the refusal.
+     */
+    if (!dt_ready) {
+        next_stage.entry = NULL;
+        bail("kboot: no successfully prepared device tree: prepare it again\n");
+    }
     if (smp_has_pending_calls()) {
         next_stage.entry = NULL;
         bail("kboot: refusing handoff while secondary callbacks are pending\n");
@@ -14624,7 +15485,7 @@ int kboot_boot(void *kernel)
             printf("FDT: free dt buffer space low, %u bytes left\n", dt_remain);
     }
     ret = (chip_id == T8142 || chip_id == T6041 || chip_id == T8132) ? dapf_init_fdt(dt)
-                                                                     : dapf_init_all();
+                                                                     : dapf_init_all_but_encoders();
     int ave_off = dt_set_ave_dapf();
     if (ave_off < 0) {
         printf("kboot: refusing handoff: a video encoder whose DART filter failed could not be "

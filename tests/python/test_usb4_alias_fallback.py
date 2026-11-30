@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 """dt_set_acio_tunables() and dt_set_pcie_tunables() find each USB4 node under either alias spelling.
 
+dt_set_acio_tunables() handles each of a port's router, PCIe-adapter and NHI nodes by its own alias
+and leaves a node without one (under either spelling) alone, whatever the port's other nodes have.
+
 Runs the production function against real FDTs. The tunable copies themselves are recorded,
 not performed, so this checks which alias each lookup hands on.
 """
@@ -42,20 +45,39 @@ static void *dt = blob;
 static char seen[64][32];
 static int nseen;
 static u64 rust_usb4_router_uuid(void) { return 0x1000; }
+/* Every copy is recorded as "<kind>:<alias>": rc, ap (router AP firmware), pcie, nhi, drom. */
+static void record(const char *kind, const char *alias)
+{
+    assert(nseen < 64);
+    snprintf(seen[nseen++], sizeof(seen[0]), "%s:%s", kind, alias);
+}
 static void dt_copy_acio_tunables(const char *adt_path, const char *alias,
                                   const struct adt_tunable_info *tunables, size_t count)
 {
     (void)adt_path; (void)count;
-    if (tunables == usb4_pcie_adapter_tunables)
-        snprintf(seen[nseen++], sizeof(seen[0]), "%s", alias);
+    record(tunables == usb4_rc_tunables ? "rc" : tunables == usb4_pcie_adapter_tunables ? "pcie"
+                                                                                      : "nhi",
+           alias);
 }
 static void dt_copy_usb4_drom(const char *adt_path, const char *alias, u64 uuid)
 {
-    (void)adt_path; (void)alias; (void)uuid;
+    (void)adt_path; (void)uuid;
+    record("drom", alias);
 }
 static void dt_copy_router_ap_fw_tunable(int adt_node, const char *alias)
 {
-    (void)adt_node; (void)alias;
+    (void)adt_node;
+    record("ap", alias);
+}
+/* How many recorded copies are of @kind; with @alias, of exactly that "<kind>:<alias>". */
+static int count(const char *kind, const char *alias)
+{
+    char want[64];
+    int n = 0;
+    snprintf(want, sizeof(want), "%s:%s", kind, alias ? alias : "");
+    for (int i = 0; i < nseen; i++)
+        n += alias ? !strcmp(seen[i], want) : !strncmp(seen[i], want, strlen(kind) + 1);
+    return n;
 }
 '''
 
@@ -72,24 +94,63 @@ static void tree(const char *const *aliases)
 
 int main(void)
 {
-    /* Mac Studio style: only the hyphenated spelling. */
-    static const char *const hyphen[] = {"usb4-0-pcie-adapter", "usb4-1-pcie-adapter", NULL};
+    /* Mac Studio style: only the hyphenated spellings, every node of every port described. */
+    static const char *hyphen[3 * MAX_CIO_DEVS + 1];
+    static char names[3 * MAX_CIO_DEVS][32];
+    for (int i = 0; i < MAX_CIO_DEVS; i++) {
+        snprintf(names[3 * i], 32, "usb4-%d-acio", i);
+        snprintf(names[3 * i + 1], 32, "usb4-%d-pcie-adapter", i);
+        snprintf(names[3 * i + 2], 32, "usb4-%d-nhi", i);
+    }
+    for (int i = 0; i < 3 * MAX_CIO_DEVS; i++)
+        hyphen[i] = names[i];
     tree(hyphen);
     assert(dt_set_acio_tunables() == 0);
-    assert(nseen == MAX_CIO_DEVS);
-    assert(!strcmp(seen[0], "usb4-0-pcie-adapter") && !strcmp(seen[1], "usb4-1-pcie-adapter"));
+    assert(nseen == 5 * MAX_CIO_DEVS);
+    assert(count("rc", "usb4-0-acio") == 1 && count("ap", "usb4-0-acio") == 1);
+    assert(count("pcie", "usb4-1-pcie-adapter") == 1);
+    assert(count("nhi", "usb4-7-nhi") == 1 && count("drom", "usb4-7-nhi") == 1);
 
     /* Both spellings, as the M1 Pro tree has them: the underscored one stays first. */
-    static const char *const both[] = {"usb4_0_pcie_adapter", "usb4-0-pcie-adapter", NULL};
+    static const char *const both[] = {"usb4_0_rc", "usb4_0_pcie_adapter", "usb4-0-pcie-adapter",
+                                       "usb4_0_nhi", NULL};
     tree(both);
     assert(dt_set_acio_tunables() == 0);
-    assert(!strcmp(seen[0], "usb4_0_pcie_adapter"));
+    assert(nseen == 5);
+    assert(count("rc", "usb4_0_rc") == 1 && count("pcie", "usb4_0_pcie_adapter") == 1);
+    assert(count("nhi", "usb4_0_nhi") == 1 && count("drom", "usb4_0_nhi") == 1);
 
-    /* Neither: the lookup keeps the hyphenated name, which finds no node, as before. */
+    /* A described router without adapter or NHI aliases: only the router's copies. */
+    static const char *const rc_only[] = {"usb4-0-acio", NULL};
+    tree(rc_only);
+    assert(dt_set_acio_tunables() == 0);
+    assert(nseen == 2 && count("rc", "usb4-0-acio") == 1 && count("ap", "usb4-0-acio") == 1);
+
+    /*
+     * Child aliases without a router alias: the adapter and the NHI (and its DROM) are still
+     * handled by their own aliases; only the router-dependent copies are skipped.
+     */
+    static const char *const child_only[] = {"usb4-5-pcie-adapter", "usb4_6_nhi", NULL};
+    tree(child_only);
+    assert(dt_set_acio_tunables() == 0);
+    assert(nseen == 3);
+    assert(count("rc", NULL) == 0 && count("ap", NULL) == 0);
+    assert(count("pcie", "usb4-5-pcie-adapter") == 1);
+    assert(count("nhi", "usb4_6_nhi") == 1 && count("drom", "usb4_6_nhi") == 1);
+
+    /* T8152 J804 style: only the right port's nodes are described; nothing else is copied. */
+    static const char *const one_port[] = {"usb4-3-acio", "usb4-3-pcie-adapter", "usb4-3-nhi",
+                                           NULL};
+    tree(one_port);
+    assert(dt_set_acio_tunables() == 0);
+    assert(nseen == 5);
+    assert(count("rc", "usb4-3-acio") == 1 && count("drom", "usb4-3-nhi") == 1);
+
+    /* No alias at all: nothing is copied, nothing is looked up under a missing name. */
     static const char *const none[] = {NULL};
     tree(none);
     assert(dt_set_acio_tunables() == 0);
-    assert(!strcmp(seen[0], "usb4-0-pcie-adapter"));
+    assert(nseen == 0);
     puts("PASS usb4 alias fallback");
     return 0;
 }
