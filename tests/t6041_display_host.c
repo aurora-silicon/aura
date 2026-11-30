@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 /*
  * Host test of the T6041 (M4 Pro J616s) internal display handoff in src/kboot_display_handoff.c.
  *
@@ -48,7 +48,7 @@ u32 chip_id;
 volatile enum exc_guard_t exc_guard;
 volatile int exc_count;
 struct fw_version_info os_firmware;
-const struct fw_version_info fw_versions[V27_2 + 1] = {
+const struct fw_version_info fw_versions[V27_3B + 1] = {
     [V14_7] = {V14_7, "14.7", {14, 7, 0}, 3, "iBoot"},
     [V26_6_2] = {V26_6_2, "26.6.2", {26, 6, 2}, 3, "mBoot-18000.161.10"},
     [V27_0] = {V27_0, "27.0", {27, 0, 0}, 3, "mBoot-20457.1.29"},
@@ -69,6 +69,11 @@ enum fw_version firmware_os_components(void)
 size_t mcc_carveout_count;
 struct mcc_carveout mcc_carveouts[8];
 static u64 ram_base, ram_size, fb_base;
+
+bool kboot_config_lost(void)
+{
+    return false;
+}
 
 u64 kboot_ram_base(void)
 {
@@ -267,6 +272,8 @@ int adt_get_property_count(const void *a, int node)
     UNUSED(a);
     return host_adt_nprops(node);
 }
+
+#include "adt_tree.h"
 
 /* ---- fake PMGR table: device id -> name, virtual or power state register, parent ---- */
 

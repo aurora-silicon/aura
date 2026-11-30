@@ -37,6 +37,8 @@ static u32 read32(u64 address) { assert(address == locked); return word; }
 static void write32(u64 address, u32 value) { assert(address == locked); word = value; writes++; }
 static u64 old_vectors_start(void) { return 0; }
 static bool smp_old_vector_owned(u64 address) { (void)address; owned_asks++; return false; }
+/* The forward of an earlier stage's base is test_smp_forward_rvbar.py's. */
+static int smp_forward_rvbar(u64 a, u64 t) { (void)a; (void)t; return -1; }
 static bool mmu_active(void) { return active; }
 static u64 get_page_size(void) { return 0x4000; }
 static void mmu_add_mapping(u64 a, u64 b, u64 size, int attr, int perm)
@@ -72,7 +74,10 @@ int main(void)
     nmap = 0;
     assert(smp_prepare_rvbar(&cpu) == -1 && writes == 1 && !nmap && owned_asks == 1);
 
-    /* Another distance needs a retired image there, which this model never has. */
+    /*
+     * Another distance needs a retired image there, which this model never has, or an earlier
+     * stage's base that smp_forward_rvbar() admits, which its stub here never does.
+     */
     locked = (u64)_vectors_start - 0x20000;
     rvbar = locked | RVBAR_LOCK;
     word = 0xfeedfacf;

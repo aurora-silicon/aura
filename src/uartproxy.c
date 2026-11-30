@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "uartproxy.h"
 #include "assert.h"
+#include "dockchannel_uart.h"
 #include "exception.h"
 #include "iodev.h"
 #include "proxy.h"
@@ -96,6 +99,15 @@ enum stage1_proxy_result uartproxy_wait_stage1(unsigned int timeout_ms)
     bool schedule_failed = false;
     if (chip_id == T8140) {
         schedule_failed = usb_cdc_schedule(1000, 0, BIT(1) | BIT(2));
+#ifdef DEBUGUSB_PROXY
+    } else if (usb_cdc_t6040_usb2() && dockchannel_uart_host_seen()) {
+        /*
+         * T6040 with the inherited DockChannel (KIS) carrier: that carrier is the window's
+         * transport. A generic gadget here would own USB0, and the explicit USB2 CDC handoff
+         * (usb_cdc_link_start()) refuses while it does. Window boots without that carrier keep
+         * the generic gadget. The carrier check exists in DEBUGUSB_PROXY builds only.
+         */
+#endif
     } else {
         usb_init();
         usb_iodev_init();
@@ -148,6 +160,31 @@ enum stage1_proxy_result uartproxy_wait_stage1(unsigned int timeout_ms)
             return result;
         mdelay(1);
     }
+}
+
+/*
+ * A bounded wait for a host on any proxy iodev, for a stage that would otherwise stop in the proxy
+ * with nobody to drive it (proxy_fallback.c). A host's sync word ends it early, and the proxy then
+ * runs presynced on that iodev.
+ */
+bool uartproxy_wait_host(unsigned int timeout_ms)
+{
+    u64 start = ticks_to_msecs(get_ticks());
+
+    while (ticks_to_msecs(get_ticks()) - start < timeout_ms) {
+        usb_cdc_poll();
+        for (iodev_id_t i = 0; i < IODEV_MAX; i++) {
+            if (i == IODEV_DOCKCHANNEL_UART && usb_cdc_owns_carrier())
+                continue;
+            if (uartproxy_sync_iodev(i)) {
+                presynced_iodev = i;
+                wdt_host_attached();
+                return true;
+            }
+        }
+        mdelay(1);
+    }
+    return false;
 }
 
 int uartproxy_run_presynced(void)
