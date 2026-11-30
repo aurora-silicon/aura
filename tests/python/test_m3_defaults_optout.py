@@ -100,9 +100,9 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(s) (sizeof(s) / sizeof((s)[0]))
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 ''' + between(header, "struct kernel_header {", "void kboot_set_initrd(") + r'''
-enum { V26_6_2 = 1 };
+enum fw_version { V26_6_2 = 1, V27_0 = 2 };
 /* The release whose coprocessor firmware the OS iBoot loads (firmware.c) */
-static int firmware_os_components(void) { return V26_6_2; }
+static enum fw_version firmware_os_components(void) { return V26_6_2; }
 #include "payload_profile.h"
 static int XzDecode(void *in, uint32_t *in_len, void *out, uint32_t *out_len) { return 0; }
 
@@ -111,6 +111,7 @@ enum secboot_verdict { SECBOOT_MEASURED = 6 };
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v) {}
 static int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 static u8 *secboot_payload_next(u8 *p) { return p; }
+static void secboot_note_chosen(const char *line) {}
 
 /* heapblock: one bump allocator */
 /* Aligned at run time: the macOS linker caps a section's alignment at 16 KiB, and the kernel
