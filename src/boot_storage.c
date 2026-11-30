@@ -119,35 +119,76 @@ static int boot_check_dtb(const void *data, size_t size)
 
 #ifdef CHAINLOADING
 /*
+ * Hand Linux the n initramfs pieces in files[] as one initrd, each piece on a 4-byte boundary
+ * (boot_initrd_layout()). One piece goes as loaded. More are copied into one buffer sized from
+ * them, each freed as soon as it is copied. Returns 0 with *initrd and *size set; the pieces are
+ * then all freed (one piece becomes the initrd itself).
+ */
+static int boot_storage_join_initrd(void **files, size_t *sizes, size_t n, void **initrd,
+                                    size_t *size)
+{
+    size_t offsets[BOOT_INITRD_MAX], total;
+
+    if (n == 1) {
+        *initrd = files[0];
+        *size = sizes[0];
+        files[0] = NULL;
+        return 0;
+    }
+    if (boot_initrd_layout(sizes, n, offsets, &total)) {
+        printf("boot: the %lu initramfs pieces do not fit in memory together\n", n);
+        return -1;
+    }
+    void *joined = malloc(total);
+    if (!joined) {
+        printf("boot: no room for one %lu-byte initrd of %lu pieces\n", total, n);
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        boot_initrd_place(joined, total, i, files[i], sizes[i], offsets, n);
+        rust_free_image(files[i], sizes[i]);
+        files[i] = NULL;
+    }
+    printf("boot: joined %lu initramfs pieces into one %lu-byte initrd\n", n, total);
+    *initrd = joined;
+    *size = total;
+    return 0;
+}
+
+/*
  * Load and check the files spec names from the partition uuid; on success the kernel is prepared
  * and *kernel and *fdt are set. Each refusal says why.
  */
 static int boot_storage_files(const char *uuid, const struct boot_spec *spec,
                               struct kernel_header **kernel, void **fdt)
 {
-    bool have_initrd = spec->initrds != 0;
-    const char *names[3] = {spec->kernel, spec->dtb, spec->initrd[0]};
-    static const char *const what[3] = {"kernel", "dtb", "initramfs"};
+    size_t count = 2 + spec->initrds;
+    const char *names[2 + BOOT_INITRD_MAX] = {spec->kernel, spec->dtb};
     size_t cap = strlen(uuid) + 2 * BOOT_SPEC_MAX + 2;
     char *file_spec = malloc(cap);
-    void *files[3] = {0};
-    size_t sizes[3] = {0};
+    void *files[2 + BOOT_INITRD_MAX] = {0};
+    size_t sizes[2 + BOOT_INITRD_MAX] = {0};
+    void *initrd = NULL;
+    size_t initrd_size = 0;
     int ret = -1;
 
+    for (size_t i = 0; i < spec->initrds; i++)
+        names[2 + i] = spec->initrd[i];
     if (!file_spec)
         return -1;
-    for (size_t i = 0; i < (have_initrd ? 3 : 2); i++) {
+    for (size_t i = 0; i < count; i++) {
+        const char *what = i == 0 ? "kernel" : i == 1 ? "dtb" : "initramfs";
         int len = snprintf(file_spec, cap, "%s;%s", uuid, names[i]);
         if (len < 0 || (size_t)len >= cap) {
-            printf("boot: %s name %s is too long\n", what[i], names[i]);
+            printf("boot: %s name %s is too long\n", what, names[i]);
             goto out;
         }
         if (rust_load_image(file_spec, &files[i], &sizes[i], NULL, NULL, 0) || !files[i]) {
-            printf("boot: could not read the %s %s\n", what[i], names[i]);
+            printf("boot: could not read the %s %s\n", what, names[i]);
             goto out;
         }
         if (!sizes[i]) {
-            printf("boot: the %s %s is empty\n", what[i], names[i]);
+            printf("boot: the %s %s is empty\n", what, names[i]);
             goto out;
         }
     }
@@ -161,39 +202,49 @@ static int boot_storage_files(const char *uuid, const struct boot_spec *spec,
         goto out;
     secboot_measure("esp-kernel", files[0], sizes[0], SECBOOT_UNSIGNED);
     secboot_measure("esp-dtb", files[1], sizes[1], SECBOOT_UNSIGNED);
-    if (have_initrd)
-        secboot_measure("esp-initramfs", files[2], sizes[2], SECBOOT_UNSIGNED);
-    if (have_initrd) {
-        const char *bad = boot_initrd_check(files[2], sizes[2]);
+    for (size_t i = 2; i < count; i++) {
+        const char *bad = boot_initrd_check(files[i], sizes[i]);
         if (bad) {
-            printf("boot: initramfs %s is %s\n", names[2], bad);
+            printf("boot: initramfs %s is %s\n", names[i], bad);
             goto out;
         }
     }
+    if (spec->initrds &&
+        boot_storage_join_initrd(&files[2], &sizes[2], spec->initrds, &initrd, &initrd_size))
+        goto out;
+    /* What Linux gets: one piece as before, or the joined initrd. */
+    if (initrd)
+        secboot_measure("esp-initramfs", initrd, initrd_size, SECBOOT_UNSIGNED);
 
     struct kernel_header *prepared = boot_prepare_image(files[0], sizes[0]);
     if (!prepared) {
         printf("boot: kernel %s is not an arm64 Image or Image.gz that fits in RAM\n", names[0]);
         goto out;
     }
-    kboot_set_initrd(files[2], sizes[2]);
+    kboot_set_initrd(initrd, initrd_size);
     *kernel = prepared;
     *fdt = files[1];
-    files[1] = files[2] = NULL;
+    files[1] = initrd = NULL;
     printf("boot: ESP image and DTB validated%s\n",
-           have_initrd ? " with initramfs" : " without initramfs");
+           spec->initrds ? " with initramfs" : " without initramfs");
     ret = 0;
 
 out:
-    for (size_t i = 0; i < 3; i++)
+    for (size_t i = 0; i < count; i++)
         rust_free_image(files[i], sizes[i]);
+    if (initrd) {
+        if (spec->initrds == 1)
+            rust_free_image(initrd, initrd_size);
+        else
+            free(initrd);
+    }
     free(file_spec);
     return ret;
 }
 
 /*
- * aura-try for boot=: an armed marker at the ESP root naming "<kernel>;<dtb>;<initramfs>" boots
- * those files once instead of the configured ones (trial.rs). The marker is spent before they
+ * aura-try for boot=: an armed marker at the ESP root naming "<kernel>;<dtb>;<initramfs>[;...]"
+ * boots those files once instead of the configured ones (trial.rs). The marker is spent before they
  * are read, so if the trial never comes up, the next boot takes the configured files again.
  * Linux finds the line in chosen/aurora,trial.
  */
