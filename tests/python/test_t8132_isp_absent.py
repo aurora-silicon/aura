@@ -149,7 +149,8 @@ ORDER = r'''
 #define T8142 0x8142
 typedef unsigned long u64;
 static u32 chip_id = T8132, board_id;
-static int generic_ran;
+static int generic_ran, mtp_result;
+static int dt_set_mtp_dma_window(void) { return mtp_result; }
 static bool adt_is_compatible(const void *tree, int node, const char *c) { return false; }
 static int dt_t6050_isp_transaction(void) { return -1; }
 static int isp_get_heap(u64 *phys, u64 *iova, u64 *size) { return -1; }
@@ -183,6 +184,12 @@ def test_t8132_isp_absent_in_handoff_order(tmp_path):
           + "static int handoff(void)\n{\n" + steps + "    return 0;\n}\n" + r'''
 int main(void)
 {
+    /* The MTP prerequisite must succeed before either ISP step can change the tree. */
+    tree(true, false);
+    mtp_result = -1;
+    assert(handoff() == -1 && generic_ran == 0);
+    assert(!off("/isp@48c000000") && !off("/iommu@48e8c0000"));
+    mtp_result = 0;
     /* No ISP in the ADT: whichever step disables the ISP, its DARTs end disabled. */
     tree(true, false);
     assert(!handoff() && generic_ran == 1);

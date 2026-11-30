@@ -129,9 +129,27 @@ endif
 ifneq ($(filter audit enforce,$(SECBOOT)),)
 CFG += SECBOOT_$(shell echo $(SECBOOT) | tr a-z A-Z)
 endif
-SECBOOT_PUBKEY ?= data/secboot/test-ed25519.pub
-# SECBOOT_FLAVOUR=dev (default) keeps the USB host windows a lab needs (recovery window, aura-proxy,
-# DebugUSB) unless the stage enforces; SECBOOT_FLAVOUR=secure never opens one and needs SECBOOT.
+SECBOOT_TEST_PUBKEY := data/secboot/test-ed25519.pub
+SECBOOT_PUBKEY ?= $(SECBOOT_TEST_PUBKEY)
+# Anyone can sign with the test key (its private half is in data/secboot), so a build that
+# enforces or is the secure flavour refuses it unless SECBOOT_TEST_KEY=1 says this is a test build.
+# A stage that enforces (by its build, or by its key block at run time) runs what the test key
+# signed only in such a test build.
+ifeq ($(SECBOOT_TEST_KEY),1)
+ifneq ($(filter audit enforce,$(SECBOOT)),)
+CFG += SECBOOT_ALLOW_TEST_KEY
+endif
+endif
+ifneq ($(filter enforce,$(SECBOOT))$(filter secure,$(SECBOOT_FLAVOUR)),)
+ifneq ($(SECBOOT_TEST_KEY),1)
+ifeq ($(shell cmp -s $(SECBOOT_PUBKEY) $(SECBOOT_TEST_PUBKEY) && echo same),same)
+$(error SECBOOT=enforce or SECBOOT_FLAVOUR=secure needs SECBOOT_PUBKEY=<your key>: $(SECBOOT_PUBKEY) is the published test key (SECBOOT_TEST_KEY=1 builds with it anyway, for tests))
+endif
+endif
+endif
+# SECBOOT_FLAVOUR=dev (default) keeps the USB host windows someone asks for (aura-proxy, the
+# configured window, DebugUSB) unless the stage enforces; SECBOOT_FLAVOUR=secure never opens one and
+# needs SECBOOT.
 SECBOOT_FLAVOUR ?= dev
 ifeq ($(SECBOOT_FLAVOUR),secure)
 ifeq ($(filter audit enforce,$(SECBOOT)),)
@@ -143,6 +161,16 @@ endif
 CFG += SECBOOT_SECURE_FLAVOUR
 else ifneq ($(SECBOOT_FLAVOUR),dev)
 $(error SECBOOT_FLAVOUR must be dev or secure)
+endif
+
+# Lab Stage 1 builds only: also give the proxy to a USB host nobody asked for, in the recovery
+# window after a failed boot and when no payload starts or a hand-off fails (docs/secure-boot.md).
+# Without it a Stage 1 reboots instead.
+ifeq ($(LAB_PROXY),1)
+ifeq ($(SECBOOT_FLAVOUR),secure)
+$(error SECBOOT_FLAVOUR=secure cannot have LAB_PROXY=1)
+endif
+CFG += LAB_PROXY
 endif
 
 # Development builds only: a boot started by a VDM `reboot debugusb` with a host reading the
@@ -217,6 +245,7 @@ CHICKENS_OBJECTS := $(patsubst %,chickens/%, \
 
 DCP_OBJECTS := $(patsubst %,dcp/%, \
 	atc_phy.o \
+	atc_phy_t8103.o \
 	dpav_ep.o \
 	dptx_phy.o \
 	dptx_port_ep.o \
@@ -257,6 +286,7 @@ OBJECTS := \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
+	fdt_disable.o \
 	firmware.o \
 	gxf.o gxf_asm.o \
 	heapblock.o \
@@ -265,9 +295,9 @@ OBJECTS := \
 	iova.o \
 	isp.o \
 	j873.o \
-	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp_t8122.o \
+	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
 	kboot_t6020_compat.o kboot_t8132.o \
-	kboot_display_handoff.o kboot_display_facts.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
+	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
 	mitigations.o \
 	mcc.o \
@@ -306,7 +336,7 @@ OBJECTS := \
 	$(MINILZLIB_OBJECTS) $(TINF_OBJECTS) $(DLMALLOC_OBJECTS) $(LIBFDT_OBJECTS)
 
 ifeq ($(SPTM_VIRT),1)
-OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o s2r_dcp_pkt.o
+OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o sptm_virt_sep.o s2r_dcp_pkt.o
 endif
 ifeq ($(AURACTL),1)
 OBJECTS += sptm_virt_ctl.o
@@ -361,14 +391,14 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-$(BUILD_FP_OBJS): build/%.o: src/%.c
+$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)echo "  CC FP $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-# Size matters more than speed in these, for the 64 KiB steps below _file_limit (aura-raw.ld).
-# The virtualized SPTM's objects, a development tool, share the read-only segment with .rodata.
+# Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
+# The virtualized SPTM's objects are a development tool.
 build/sptm_virt.o: CFLAGS += -Oz
 build/sptm_virt_%.o: CFLAGS += -Oz
 # Run-once OS handoff code. kboot_gpu.o, kboot_gpu_t8152.o and kboot_gpu_m4.o use BASE_CFLAGS.
@@ -427,7 +457,7 @@ build-tag src/../build/build_tag.h &:
 
 build-cfg src/../build/build_cfg.h &:
 	$(QUIET)mkdir -p build
-	$(QUIET)python3 tools/secboot_sign.py c-header $(SECBOOT_PUBKEY) > build/secboot_key.tmp
+	$(QUIET)python3 tools/secboot_sign.py c-header $(SECBOOT_PUBKEY) --test-pub $(SECBOOT_TEST_PUBKEY) > build/secboot_key.tmp
 	$(QUIET)cmp -s build/secboot_key.h build/secboot_key.tmp 2>/dev/null || \
 	( mv -f build/secboot_key.tmp build/secboot_key.h && echo "  KEY   build/secboot_key.h" )
 	$(QUIET)python3 tools/execute_window.py c-header > build/execute_window.tmp

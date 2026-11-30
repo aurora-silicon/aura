@@ -5,9 +5,9 @@ Each board's DCP segment list is the one its ADT carries (the J713 on 26.5.1, th
 the J773g on 26.6.2, the J715 on 27.0, the J773g again on the 27.2 stub). The handed-over trees
 are written out as DTBs.
 
-The Mac mini has no panel. Its handoff is decided by two properties, not by its name: the
-tree's DCP says apple,connector-type = "HDMI-A" and the ADT's disp0 is external. The test gives
-those two properties to trees of other names and takes them away from the J773g's.
+The Mac mini has no panel. The older HDMI handoff needs a fixed HDMI connector in the DT,
+an external disp0 in the ADT, and qualified firmware. The test gives the two properties
+to trees of other names and takes them away from the J773g's.
 """
 
 import re
@@ -31,6 +31,7 @@ def test_m4_dcp_handoff_follows_the_firmware_and_the_panel(tmp_path):
     # The clock publisher is declared ahead of the handoff; take its definition.
     start = kboot.index("static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine)\n{")
     clocks = kboot[start:kboot.index("\n}", start) + 2] + "\n"
+    ready_define = re.search(r'#define T8132_DCP_READY\s+"[^"]+"\n', kboot).group(0)
     start = kboot.index("struct j713_display_maps {")
     maps = kboot[start:kboot.index("\n};", start) + 3] + "\n"
     start = kboot.index("static struct {", kboot.index("/* The display transaction callback"))
@@ -44,8 +45,15 @@ def test_m4_dcp_handoff_follows_the_firmware_and_the_panel(tmp_path):
         function(kboot, "dt_dcp_is_hdmi", "static bool ") +
         hdmi_maps + function(kboot, "dt_set_hdmi_display_maps") +
         function(kboot, "dt_display_transaction") +
-        clocks + function(kboot, "dt_set_m4_dcp_handoff"))
+        function(kboot, "dt_dcp_fw_clocks", "static bool ") + clocks + ready_define +
+        function(kboot, "dt_clear_m4_dcp_ready", "static void ") +
+        function(kboot, "dt_publish_m4_dcp_fw27_clocks", "static bool ") +
+        function(kboot, "dt_mark_m4_dcp_ready", "static void ") +
+        function(kboot, "dt_set_m4_dcp_handoff"))
     production = function(firmware, "firmware_set_fdt", "int ") + production
+    header = (ROOT / "src/kboot.h").read_text()
+    start = header.index("enum dcp_internal {")
+    enum = header[start:header.index("\n};", start) + 3] + "\n"
     assert not re.search(r"\bdt_set_j713_dcp_handoff\b", kboot)
 
     source = r'''
@@ -90,7 +98,8 @@ static const struct fw_version_info fw_versions[] = {
     [V27_2] = {V27_2, "27.2", {27, 2, 0}, 3, ""},
 };
 static struct fw_version_info os_firmware;
-''' + layout + r'''
+''' + enum + layout + r'''
+static enum dcp_internal internal;
 static void *dt, *adt;
 static u32 chip_id = T8132;
 
@@ -303,7 +312,8 @@ static void world(const struct board *board, enum fw_version fw)
     iommus[0] = cpu_to_fdt32(2); iommus[1] = cpu_to_fdt32(16);
     assert(!fdt_setprop(dt, piodma, "iommus", iommus, sizeof(iommus)));
     assert(!fdt_setprop_string(dt, piodma, "status", "disabled"));
-    int display = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "display-subsystem");
+    int display = fdt_add_subnode(dt, b.hdmi ? 0 : fdt_path_offset(dt, "/soc"),
+                                  "display-subsystem");
     static const char display_compat[] =
         "apple,t8132-display-subsystem\0apple,t8132-display-diagnostics";
     assert(!fdt_setprop(dt, display, "compatible", display_compat, sizeof(display_compat)));
@@ -312,7 +322,8 @@ static void world(const struct board *board, enum fw_version fw)
     assert(!fdt_setprop_string(dt, display, "status", "disabled"));
     int aliases = fdt_add_subnode(dt, 0, "aliases");
     assert(!fdt_setprop_string(dt, aliases, "dcp", "/soc/dcp@30ae00000"));
-    assert(!fdt_setprop_string(dt, aliases, "disp0", "/soc/display-subsystem"));
+    assert(!fdt_setprop_string(dt, aliases, "disp0", b.hdmi ? "/display-subsystem" :
+                                                           "/soc/display-subsystem"));
     assert(!fdt_setprop_string(dt, aliases, "disp0_piodma", "/soc/dcp@30ae00000/piodma"));
 }
 static void save(const char *name)
@@ -353,12 +364,13 @@ static void owns(int owner, u32 phandle, unsigned seg)
 static void frontend_published(void)
 {
     int disp0 = fdt_path_offset(dt, "disp0"), len;
+    assert(disp0 == fdt_path_offset(dt, "/display-subsystem"));
     const fdt32_t *mr = fdt_getprop(dt, disp0, "memory-region", &len);
     assert(mr && len == 8);
-    assert(fdt_stringlist_count(dt, disp0, "memory-region-names") == 2);
-    assert(!strcmp(fdt_stringlist_get(dt, disp0, "memory-region-names", 1, NULL), "framebuffer"));
-    owns(disp0, fdt32_ld(&mr[0]), 4);
-    int fb = fdt_node_offset_by_phandle(dt, fdt32_ld(&mr[1]));
+    assert(fdt_stringlist_count(dt, disp0, "memory-region-names") == 1);
+    assert(fdt_stringlist_search(dt, disp0, "memory-region-names", "framebuffer") == 0);
+    owns(disp0, fdt32_ld(&mr[1]), 4);
+    int fb = fdt_node_offset_by_phandle(dt, fdt32_ld(&mr[0]));
     const fdt64_t *reg = fdt_getprop(dt, fb, "reg", &len);
     assert(reg && fdt64_ld(&reg[0]) == vram_base && fdt64_ld(&reg[1]) == vram_size);
     assert(fdt_getprop(dt, fb, "no-map", NULL) && !fdt_getprop(dt, fb, "iommu-addresses", NULL));
@@ -367,12 +379,15 @@ static void frontend_published(void)
     mr = fdt_getprop(dt, piodma, "memory-region", &len);
     assert(mr && len == 4);
     owns(piodma, fdt32_ld(&mr[0]), 5);
-    assert(status_is("/soc/display-subsystem", "disabled")); /* the kernel DT enables it */
+    assert(!fdt_getprop(dt, piodma, "memory-region-names", NULL));
+    assert(status_is("disp0", "disabled")); /* the kernel DT enables it */
 }
 /* The DCP's own regions are there and the frontend is left undescribed. */
 static void frontend_refused(void)
 {
-    assert(!dt_set_m4_dcp_handoff());
+    assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, 1));
+    assert(!dt_set_m4_dcp_handoff(&internal));
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, NULL));
     assert(!fdt_getprop(dt, fdt_path_offset(dt, "disp0"), "memory-region", NULL));
     assert(!fdt_getprop(dt, fdt_path_offset(dt, "disp0_piodma"), "memory-region", NULL));
     int len;
@@ -415,7 +430,7 @@ static void published(bool piodma)
     assert(inherited == piodma);
     assert(status_is("/soc/dcp@30ae00000/piodma", piodma ? "okay" : "disabled"));
     assert(status_is("/soc/iommu@30a300000", piodma ? "okay" : "disabled"));
-    assert(status_is("/soc/display-subsystem", piodma ? "okay" : "disabled"));
+    assert(status_is("disp0", piodma ? "okay" : "disabled"));
     assert(!!fdt_getprop(dt, fdt_path_offset(dt, "disp0"), "apple,j713-inherited-mappings",
                          NULL) == piodma);
     assert(!!fdt_getprop(dt, fdt_path_offset(dt, "disp0"), "memory-region", NULL) ==
@@ -427,6 +442,12 @@ static void published(bool piodma)
      * Firmware 27 is given /arm-io/disp0's clocks, only with the inherited display maps (the
      * kernel admits the DCP on apple,clock-ids); 26.x trees are not touched.
      */
+    /* The handoff marker: firmware 26.x once the memory is reserved; 27 only with maps + clocks. */
+    const fdt32_t *ready = fdt_getprop(dt, dcp, "apple,t8132-dcp-firmware-ready", &len);
+    if (os_firmware.version < V27_0 || piodma)
+        assert(ready && len == 4 && fdt32_ld(ready) == 1);
+    else
+        assert(!ready);
     const fdt32_t *ids = fdt_getprop(dt, dcp, "apple,clock-ids", &len);
     if (os_firmware.version < V27_0 || !piodma) {
         assert(!ids && !fdt_getprop(dt, dcp, "clocks", NULL) &&
@@ -451,19 +472,46 @@ static void published(bool piodma)
 static void handed_over(const struct board *board, enum fw_version fw, bool piodma)
 {
     world(board, fw);
-    assert(!dt_set_m4_dcp_handoff());
+    assert(!dt_set_m4_dcp_handoff(&internal));
     published(piodma);
+    /* Complete only with the maps (and on firmware 27 the clocks the kernel admits on). */
+    assert(internal == (piodma ? DCP_INTERNAL_COMPLETE : DCP_INTERNAL_NONE));
+    const fdt32_t *ready = fdt_getprop(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, NULL);
+    if (fw < V27_0 || piodma)
+        assert(ready && fdt32_ld(ready) == 1);
+    else
+        assert(!ready);
     char name[64];
     snprintf(name, sizeof(name), "%s-%s", board->name, fw_versions[fw].string);
     save(name);
 }
+static void deferred_hdmi(const struct board *board, enum fw_version fw)
+{
+    world(board, fw);
+    static unsigned char before[sizeof(blob)];
+    memcpy(before, blob, sizeof(blob));
+    assert(!dt_set_m4_dcp_handoff(&internal));
+    assert(internal == DCP_INTERNAL_NO_PANEL && !walks);
+    assert(!memcmp(before, blob, sizeof(blob)));
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcp"), "apple,firmware-uuid", NULL));
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "disp0"), "memory-region", NULL));
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "disp0_piodma"), "memory-region", NULL));
+    assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, 1));
+    assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_NO_PANEL);
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, NULL));
+}
 /* A refusal leaves the tree byte for byte as it was. */
-static void refused(void)
+static void refused_with(enum dcp_internal expected)
 {
     static unsigned char before[sizeof(blob)];
     memcpy(before, blob, sizeof(blob));
-    assert(dt_set_m4_dcp_handoff() == -1);
+    assert(dt_set_m4_dcp_handoff(&internal) == -1);
     assert(!memcmp(before, blob, sizeof(blob)) && !walks);
+    assert(internal == expected);
+}
+static void refused(void)
+{
+    refused_with(b.external > 0 && !b.hdmi ? DCP_INTERNAL_NO_PANEL : DCP_INTERNAL_NONE);
 }
 int main(int argc, char **argv)
 {
@@ -492,7 +540,7 @@ int main(int argc, char **argv)
      */
     world(&stub, V27_2);
     dart_skew = SZ_16K;
-    assert(!dt_set_m4_dcp_handoff());
+    assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_NONE);
     assert(walks == 1 && status_is("/soc/display-subsystem", "disabled") &&
            status_is("/soc/dcp@30ae00000/piodma", "disabled") &&
            status_is("/soc/iommu@30a300000", "disabled"));
@@ -503,7 +551,7 @@ int main(int argc, char **argv)
     /* The same pages on 26.6.2 are refused the same way. */
     world(&j713, V26_6_2);
     dart_skew = SZ_16K;
-    assert(!dt_set_m4_dcp_handoff());
+    assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_NONE);
     assert(walks == 1 && status_is("/soc/display-subsystem", "disabled"));
 
     /*
@@ -530,28 +578,16 @@ int main(int argc, char **argv)
         for (unsigned k = 0; k < ARRAY_SIZE(panels); k++)
             handed_over(panels[k], others[i], panels[k]->native);
 
-    /*
-     * An HDMI DCP in the tree and an external disp0 in the ADT: handed over through the same
-     * path, on any firmware and under any board name, followed by the display frontend step.
-     */
+    /* Main-DCP HDMI is qualified only on 26.6.2; firmware 27 defers to #536. */
     struct board mini = j773g, mini272 = j773g_272;
     mini.hdmi = mini272.hdmi = true;
     handed_over(&mini, V26_6_2, false);
-    handed_over(&mini272, V27_2, false);
-    handed_over(&mini272, V27_0, false);
-    /* The 27.2 OS log is not a 16K multiple: its reservation is rounded up to 0x28000. */
-    world(&mini272, V27_2);
-    assert(!dt_set_m4_dcp_handoff());
-    {
-        int len, node = fdt_subnode_offset(dt, fdt_path_offset(dt, "/reserved-memory"),
-                                           "asc-firmware@1000de0c000");
-        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-        assert(reg && len == 16 && fdt64_ld(&reg[1]) == 0x28000);
-        assert(fdt_getprop(dt, node, "apple,dcp-os-log", NULL));
-    }
-    struct board renamed = mini272;
+    deferred_hdmi(&mini272, V27_2);
+    save("j773g-27.2-deferred-to-dcpext");
+    deferred_hdmi(&mini272, V27_0);
+    struct board renamed = mini;
     renamed.name = "j999";
-    handed_over(&renamed, V27_2, false);
+    handed_over(&renamed, V26_6_2, false);
 
     /* Still scanning out of /vram: the same publication. */
     hdmi_scanout = true;
@@ -587,46 +623,56 @@ int main(int argc, char **argv)
 
     /* A page outside the segment and /vram, or a segment only partly mapped: the DCP mappings
      * stay and the frontend is left undescribed. */
-    world(&mini272, V27_2); hdmi_stray = true; frontend_refused();
-    world(&mini272, V27_2); hdmi_partial = true; frontend_refused();
+    world(&mini, V26_6_2); hdmi_stray = true; frontend_refused();
+    world(&mini, V26_6_2); hdmi_partial = true; frontend_refused();
     /* SID0 mapping two whole segments; SID16 mapping a framebuffer page; a page of a segment
      * at the wrong physical address; a /vram that is not page aligned. */
-    world(&mini272, V27_2); hdmi_two = true; frontend_refused();
-    world(&mini272, V27_2); hdmi_fb16 = true; frontend_refused();
-    world(&mini272, V27_2); hdmi_wrongphys = true; frontend_refused();
-    world(&mini272, V27_2); vram_base += 0x1000; frontend_refused();
+    world(&mini, V26_6_2); hdmi_two = true; frontend_refused();
+    world(&mini, V26_6_2); hdmi_fb16 = true; frontend_refused();
+    world(&mini, V26_6_2); hdmi_wrongphys = true; frontend_refused();
+    world(&mini, V26_6_2); vram_base += 0x1000; frontend_refused();
     /* Publication has already assigned a disp0 phandle when PIODMA lookup fails. */
-    world(&mini272, V27_2);
+    world(&mini, V26_6_2);
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "disp0_piodma"));
-    assert(!phandle_of("/soc/display-subsystem"));
+    assert(!phandle_of("disp0"));
     frontend_refused();
-    assert(walks == 2 && !phandle_of("/soc/display-subsystem"));
+    assert(walks == 2 && !phandle_of("disp0"));
 
     /* The schema-safe alias works without the legacy spelling. */
-    world(&mini272, V27_2);
+    world(&mini, V26_6_2);
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "disp0_piodma"));
     assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "disp0-piodma",
                                "/soc/dcp@30ae00000/piodma"));
-    assert(!dt_set_m4_dcp_handoff());
+    assert(!dt_set_m4_dcp_handoff(&internal));
     frontend_published();
 
-    /* A tree that already describes disp0 is left as it is. */
-    world(&mini272, V27_2);
-    assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "disp0"), "memory-region", 77));
-    assert(!dt_set_m4_dcp_handoff());
-    {
-        int len;
-        const fdt32_t *mr = fdt_getprop(dt, fdt_path_offset(dt, "disp0"), "memory-region", &len);
-        assert(mr && len == 4 && fdt32_ld(mr) == 77);
-        assert(!fdt_getprop(dt, fdt_path_offset(dt, "disp0_piodma"), "memory-region", NULL));
+    /* Do not append mappings or set readiness when either frontend has reservations or names. */
+    const char *frontends[] = {"disp0", "disp0_piodma"};
+    for (unsigned i = 0; i < ARRAY_SIZE(frontends); i++) {
+        for (unsigned n = 0; n < 2; n++) {
+            world(&mini, V26_6_2);
+            int node = fdt_path_offset(dt, frontends[i]);
+            const char *prop = n ? "memory-region-names" : "memory-region";
+            const fdt32_t phandle = cpu_to_fdt32(77);
+            const char name[] = "existing";
+            const void *value = n ? (const void *)name : (const void *)&phandle;
+            int len = n ? sizeof(name) : sizeof(phandle);
+            assert(!fdt_setprop(dt, node, prop, value, len));
+            assert(!dt_set_m4_dcp_handoff(&internal) && !walks);
+            int actual;
+            const void *saved = fdt_getprop(dt, fdt_path_offset(dt, frontends[i]), prop, &actual);
+            assert(saved && actual == len && !memcmp(saved, value, len));
+            assert(!fdt_getprop(dt, fdt_path_offset(dt, frontends[1 - i]), prop, NULL));
+            assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, NULL));
+        }
     }
 
     /* Either property missing, or the two disagreeing: refused, tree untouched. */
     world(&j773g, V26_6_2); refused(); save("j773g-no-connector-type"); /* tree does not say HDMI */
     world(&j773g_272, V27_2); refused();
-    world(&mini272, V27_2);
+    world(&mini, V26_6_2);
     assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "dcp"), "apple,connector-type", "DP"));
-    refused();
+    refused_with(DCP_INTERNAL_NO_PANEL);
     struct board panel_hdmi = j604; /* HDMI tree, but the ADT has a panel */
     panel_hdmi.hdmi = true;
     world(&panel_hdmi, V26_6_2); refused();
@@ -638,18 +684,18 @@ int main(int argc, char **argv)
     world(&bare, V27_2); refused();
 
     /* An HDMI tree that already lists DCP regions would have them doubled: refused. */
-    world(&mini272, V27_2);
+    world(&mini, V26_6_2);
     assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "dcp"), "memory-region", 99));
     refused();
 
     /* The ADT side incomplete: no image UUID, an empty list, a segment outside DRAM. */
-    struct board broken = mini272;
+    struct board broken = mini;
     broken.uuid = "";
-    world(&broken, V27_2); refused();
-    broken = mini272; broken.count = 0;
-    world(&broken, V27_2); refused();
-    broken = mini272; broken.segs[5].phys = 0x20000000000UL;
-    world(&broken, V27_2); refused();
+    world(&broken, V26_6_2); refused();
+    broken = mini; broken.count = 0;
+    world(&broken, V26_6_2); refused();
+    broken = mini; broken.segs[5].phys = 0x20000000000UL;
+    world(&broken, V26_6_2); refused();
 
     /* Not a T8132, or not its DCP. */
     world(&j713, V26_6_2); chip_id = T8122; refused();
@@ -663,7 +709,13 @@ int main(int argc, char **argv)
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "dcp"));
     static unsigned char before[sizeof(blob)];
     memcpy(before, blob, sizeof(blob));
-    assert(!dt_set_m4_dcp_handoff() && !memcmp(before, blob, sizeof(blob)));
+    assert(!dt_set_m4_dcp_handoff(&internal) && !memcmp(before, blob, sizeof(blob)));
+    assert(internal == DCP_INTERNAL_NONE);
+    /* The Mac mini on 27.2 too: no panel, whatever the firmware (the external processors'). */
+    world(&j773g, V27_2); refused();
+    assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, 1));
+    assert(dt_set_m4_dcp_handoff(&internal) == -1 && internal == DCP_INTERNAL_NO_PANEL);
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcp"), T8132_DCP_READY, NULL));
     return 0;
 }
 '''
@@ -681,16 +733,17 @@ int main(int argc, char **argv)
     result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     for name in ("j713-26.6.2", "j604-26.6.2", "j715-26.6.2", "j624-26.6.2", "j773g-26.6.2",
-                 "j773g-27.2", "j999-27.2", "j773g-no-connector-type"):
+                 "j773g-27.2-deferred-to-dcpext", "j999-26.6.2", "j773g-no-connector-type"):
         assert (tmp_path / f"{name}.dtb").stat().st_size > 0
     # The refusals say why.
     assert "device tree and ADT disagree" in result.stdout
     assert "HDMI DCP already has memory-region" in result.stdout
     # The line a hardware boot is judged by: once per HDMI handoff, never for a panel Mac.
     assert result.stdout.count("published (HDMI DCP, external disp0)") == 20
-    assert result.stdout.count("M4 HDMI display frontend regions refused; DCP mappings kept") == 11
-    assert result.stdout.count("M4 HDMI DISP0 SID0/SID16 mappings and framebuffer") == 8
-    # No board name decides the handoff.
+    assert result.stdout.count("M4 HDMI display frontend regions refused; DCP mappings kept") == 15
+    assert result.stdout.count("M4 HDMI DISP0 SID0/SID16 mappings and framebuffer") == 5
+    assert result.stdout.count("HDMI main-DCP path requires firmware 26.6.2") == 4
+    # The firmware pin is intentional; no board name decides the handoff.
     handoff = function(kboot, "dt_set_m4_dcp_handoff")
     assert not re.search(r"check_compatible\(dt, 0,", handoff)
-    assert "V26_6_2" not in handoff and "V27_2" not in handoff
+    assert "os_firmware.version != V26_6_2" in handoff

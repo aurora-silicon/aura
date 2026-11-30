@@ -150,6 +150,30 @@ struct dart_dev {
 static u64 legacy_l2_pages[LEGACY_L2_MAX_PAGES];
 static size_t legacy_l2_count;
 
+static void dart_untrack_legacy_l2(u64 *l2)
+{
+    u64 addr = (u64)l2;
+
+    for (size_t i = 0; i < legacy_l2_count; i++) {
+        if (legacy_l2_pages[i] == addr) {
+            legacy_l2_pages[i] = legacy_l2_pages[--legacy_l2_count];
+            legacy_l2_pages[legacy_l2_count] = 0;
+            return;
+        }
+    }
+}
+
+static bool dart_is_tracked_legacy_l2(const u64 *l2)
+{
+    u64 addr = (u64)l2;
+
+    for (size_t i = 0; i < legacy_l2_count; i++) {
+        if (legacy_l2_pages[i] == addr)
+            return true;
+    }
+    return false;
+}
+
 /* On T8152 a locked Gen3 stream keeps its configuration (TTBR/TCR/stream
  * select) out of reach, but its page tables are ordinary memory and firmware
  * expects the AP side to add translations (RTKit buffers, __OS_LOG): on 26A434
@@ -831,6 +855,48 @@ static bool dart_table_in_dram(u64 page, u64 base, u64 size)
            page >= base && page - base <= size - SZ_16K;
 }
 
+/*
+ * The register window of a T8110 DART node: its translated base and the size of
+ * its first reg entry. The parent must use two address and two size cells.
+ */
+int dart_fdt_t8110_window(void *dt, u32 phandle, u64 *base, u64 *size)
+{
+    int node = fdt_node_offset_by_phandle(dt, phandle), len;
+    if (node < 0 || fdt_node_check_compatible(dt, node, "apple,t8110-dart"))
+        return -1;
+    int parent = fdt_parent_offset(dt, node);
+    const fdt32_t *reg = fdt_getprop(dt, node, "reg", &len);
+    if (parent < 0 || fdt_address_cells(dt, parent) != 2 || fdt_size_cells(dt, parent) != 2 ||
+        !reg || len < 16)
+        return -1;
+    *base = dt_get_address(dt, node);
+    *size = ((u64)fdt32_ld(&reg[2]) << 32) | fdt32_ld(&reg[3]);
+    return *base ? 0 : -1;
+}
+
+/*
+ * A T8110 stream's state, read from its registers before any DART view is made:
+ * 1 if the DART is locked and the stream translates through a valid root, 0 if
+ * it is not locked or the stream has no root, -1 if the node cannot be read.
+ */
+int dart_fdt_t8110_translating(void *dt, u32 phandle, u32 sid)
+{
+    u64 base, size;
+    /* The stream's TTBR is the highest register read; the window must cover it. */
+    if (sid >= (u32)dart_t8110.sid_count || dart_fdt_t8110_window(dt, phandle, &base, &size) ||
+        size < DART_T8110_TTBR_OFF + 4 * ((u64)sid + 1))
+        return -1;
+    int node = fdt_node_offset_by_phandle(dt, phandle);
+    u32 protect = read32(base + DART_T8110_PROTECT);
+    u32 tcr = read32(base + DART_T8110_TCR_OFF + 4 * sid);
+    u32 ttbr = read32(base + DART_T8110_TTBR_OFF + 4 * sid);
+    printf("dart: %s at 0x%lx sid %u: protect %x tcr %x ttbr %x\n", fdt_get_name(dt, node, NULL),
+           base, sid, protect, tcr, ttbr);
+    if (!(protect & DART_T8110_PROTECT_TTBR_TCR))
+        return 0;
+    return (tcr & DART_T8110_TCR_TRANSLATE_ENABLE) && (ttbr & DART_T8110_TTBR_VALID);
+}
+
 int dart_collect_locked_tables(dart_dev_t *dart, u64 dram_base, u64 dram_size, u64 *pages,
                                size_t capacity, size_t *count)
 {
@@ -1141,22 +1207,27 @@ static u64 *dart_get_l2(dart_dev_t *dart, u32 idx)
         return (u64 *)off;
     }
 
-    if (dart->legacy_mutable && legacy_l2_count >= LEGACY_L2_MAX_PAGES)
+    bool track_l2 = dart->legacy_mutable || dart->locked;
+
+    if (track_l2 && legacy_l2_count >= LEGACY_L2_MAX_PAGES) {
+        printf("dart[%lx %u]: legacy L2 reservation pool full (%zu/%d); refusing L1[%d][%u]\n",
+               dart->regs, dart->device, legacy_l2_count, LEGACY_L2_MAX_PAGES, ttbr, idx);
         return NULL;
+    }
 
     u64 *tbl = memalign(SZ_16K, SZ_16K);
     if (!tbl)
         return NULL;
 
     u64 offset = FIELD_PREP(dart->params->offset_mask, ((u64)tbl) >> DART_PTE_OFFSET_SHIFT);
-    if (dart->legacy_mutable &&
+    if (track_l2 &&
         (FIELD_GET(dart->params->offset_mask, offset) << DART_PTE_OFFSET_SHIFT) != (u64)tbl) {
         free(tbl);
         return NULL;
     }
     memset(tbl, 0, SZ_16K);
 
-    if (dart->legacy_mutable)
+    if (track_l2)
         legacy_l2_pages[legacy_l2_count++] = (u64)tbl;
     dart->l1[ttbr][idx] = offset | DART_PTE_VALID;
 
@@ -1302,6 +1373,7 @@ void dart_free_l2(dart_dev_t *dart, uintptr_t iova)
     if (dart->locked && !is_heap(l2))
         return;
     dart->l1[ttbr][l1_index] = 0;
+    dart_untrack_legacy_l2(l2);
     free(l2);
 }
 
@@ -1310,13 +1382,15 @@ static void *dart_translate_internal(dart_dev_t *dart, uintptr_t iova, int silen
     u32 ttbr = (iova >> 36) & 0x3;
     u32 l1_index = (iova >> 25) & 0x7ff;
 
-    if ((int)ttbr >= dart->params->ttbr_count) {
-        printf("dart[%lx %u]: ttbr out of range: %d\n", dart->regs, dart->device, ttbr);
+    if (!dart->params || (int)ttbr >= dart->params->ttbr_count) {
+        if (!silent)
+            printf("dart[%lx %u]: ttbr out of range: %d\n", dart->regs, dart->device, ttbr);
         return NULL;
     }
 
     if (!dart->l1[ttbr]) {
-        printf("dart[%lx %u]: l1[%u] is not set\n", dart->regs, dart->device, ttbr);
+        if (!silent)
+            printf("dart[%lx %u]: l1[%u] is not set\n", dart->regs, dart->device, ttbr);
         return NULL;
     }
 
@@ -1359,6 +1433,61 @@ bool dart_is_locked(dart_dev_t *dart)
 void *dart_translate_silent(dart_dev_t *dart, uintptr_t iova)
 {
     return dart_translate_internal(dart, iova, 1);
+}
+
+/*
+ * A T8110 stream's state for a walk that must not miss a live mapping. Read
+ * only. 1: the DART is locked and the stream translates through a valid root,
+ * which dart_walk_locked_t8110() can walk. 0: idle, the stream has no valid
+ * translating root. -1: neither, which a caller must treat as live and
+ * unwalkable: a SID past the T8110's streams, a window that does not cover the
+ * stream's registers, a bypassed or remapping stream, or a valid root on a
+ * DART that is not locked. DAPF bypass and a remap selector without remap
+ * enable do not change the translation, as for the walk.
+ */
+int dart_t8110_stream_state(uintptr_t base, u64 size, u32 sid)
+{
+    if (sid >= (u32)dart_t8110.sid_count || size < DART_T8110_TTBR_OFF + 4 * ((u64)sid + 1))
+        return -1;
+    u32 protect = read32(base + DART_T8110_PROTECT);
+    u32 tcr = read32(base + DART_T8110_TCR_OFF + 4 * sid);
+    u32 ttbr = read32(base + DART_T8110_TTBR_OFF + 4 * sid);
+    bool root = (tcr & DART_T8110_TCR_TRANSLATE_ENABLE) && (ttbr & DART_T8110_TTBR_VALID);
+    if (!(tcr & (DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_REMAP_EN)) &&
+        (!root || (protect & DART_T8110_PROTECT_TTBR_TCR)))
+        return root;
+    printf("dart: 0x%lx sid %u: protect %x tcr %x ttbr %x: not idle and not walkable\n", base, sid,
+           protect, tcr, ttbr);
+    return -1;
+}
+
+/*
+ * The host address of a buffer a device names by its DVA, when every DART page it
+ * touches (the tables' 16 KiB pages) translates to one contiguous range, else NULL.
+ * The buffer need not start on a page boundary, so every page from the one holding
+ * its first byte to the one holding its last is checked.
+ */
+void *dart_translate_range(dart_dev_t *dart, uintptr_t iova, size_t size)
+{
+    if (!dart || !size || iova > UINTPTR_MAX - (size - 1))
+        return NULL;
+
+    uintptr_t last = iova + (size - 1);
+    /* High bits (>= 38) carry a window tag on some callers (e.g. Gen3 vm_base); a contiguous
+     * range cannot cross a 256 GiB window boundary and alias into TTBR 0. */
+    if ((iova >> 38) != (last >> 38))
+        return NULL;
+
+    void *start = dart_translate_silent(dart, iova);
+
+    if (!start || (uintptr_t)start > UINTPTR_MAX - size)
+        return NULL;
+    uintptr_t next = (iova & ~(uintptr_t)(SZ_16K - 1)) + SZ_16K;
+    for (uintptr_t page = next; page && page <= last; page += SZ_16K) {
+        if (dart_translate_silent(dart, page) != (u8 *)start + (page - iova))
+            return NULL;
+    }
+    return start;
 }
 
 /*
@@ -1447,10 +1576,9 @@ u64 dart_search(dart_dev_t *dart, void *paddr)
 
 u64 dart_search_range(dart_dev_t *dart, u64 paddr, size_t len)
 {
-    if (!len || (paddr & (SZ_16K - 1)) || paddr > UINT64_MAX - len || len > SIZE_MAX - (SZ_16K - 1))
+    if (!len || (paddr & (SZ_16K - 1)) || paddr > UINT64_MAX - len)
         return DART_PTR_ERR;
 
-    size_t pages = ALIGN_UP(len, SZ_16K) / SZ_16K;
     for (int ttbr = 0; ttbr < dart->params->ttbr_count; ttbr++) {
         if (!dart->l1[ttbr])
             continue;
@@ -1466,15 +1594,7 @@ u64 dart_search_range(dart_dev_t *dart, u64 paddr, size_t len)
                 if (first != paddr)
                     continue;
                 u64 iova = ((u64)ttbr << 36) | ((u64)l1 << 25) | ((u64)page << 14);
-                bool contiguous = true;
-                for (size_t n = 1; n < pages; n++) {
-                    if (n > (UINT64_MAX - iova) / SZ_16K ||
-                        (u64)dart_translate_silent(dart, iova + n * SZ_16K) != paddr + n * SZ_16K) {
-                        contiguous = false;
-                        break;
-                    }
-                }
-                if (contiguous) {
+                if (dart_translate_range(dart, iova, len) == (void *)paddr) {
                     if (dart->type == DART_GEN3)
                         iova |= dart->vm_base & ~GENMASK(35, 0);
                     return iova;
@@ -1516,6 +1636,88 @@ u64 dart_find_iova(dart_dev_t *dart, s64 start, size_t len)
 }
 
 /*
+ * A locked DART's tables are the bootloader's, but the L2 tables dart_get_l2() added under its
+ * roots are aura's heap, which the OS gets back as RAM. Unlink all empty heap L2s, invalidate once
+ * per batch, and free/untrack them only if the invalidation succeeded. Any heap L2 that still maps
+ * pages is kept; if it is not tracked in legacy_l2_pages for reservation, fail closed so the
+ * caller does not hand unreserved heap back.
+ */
+static bool dart_release_locked_l2(dart_dev_t *dart)
+{
+    u64 *batch[64];
+    size_t nbatch = 0;
+    bool unlinked = false;
+    bool kept_untracked = false;
+
+    for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
+        if (!dart->l1[ttbr])
+            continue;
+        for (int i = 0; i < SZ_16K / 8; ++i) {
+            u64 entry = dart->l1[ttbr][i];
+            if (!(entry & DART_PTE_VALID))
+                continue;
+            u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT);
+            if (!is_heap(l2))
+                continue;
+            int mapped = 0;
+            for (int j = 0; j < SZ_16K / 8; ++j) {
+                if (!(l2[j] & DART_PTE_VALID))
+                    continue;
+                if (mapped++ < 4)
+                    printf("dart[%lx %u]: L1[%d][%d] keeps dva %lx -> %lx\n", dart->regs,
+                           dart->device, ttbr, i,
+                           ((u64)ttbr << 36) | ((u64)i << 25) | ((u64)j << 14),
+                           FIELD_GET(dart->params->offset_mask, l2[j]) << DART_PTE_OFFSET_SHIFT);
+            }
+            if (mapped) {
+                printf("dart[%lx %u]: L1[%d][%d] heap L2 %p still maps %d pages; kept\n",
+                       dart->regs, dart->device, ttbr, i, l2, mapped);
+                if (!dart_is_tracked_legacy_l2(l2)) {
+                    if (legacy_l2_count < LEGACY_L2_MAX_PAGES)
+                        legacy_l2_pages[legacy_l2_count++] = (u64)l2;
+                    else
+                        printf("dart[%lx %u]: legacy L2 reservation pool full (%zu/%d); "
+                               "kept L1[%d][%d] heap L2 %p is unreserved\n",
+                               dart->regs, dart->device, legacy_l2_count, LEGACY_L2_MAX_PAGES, ttbr,
+                               i, l2);
+                    kept_untracked = true;
+                }
+                continue;
+            }
+            dart->l1[ttbr][i] = 0;
+            batch[nbatch++] = l2;
+            if (nbatch == sizeof(batch) / sizeof(batch[0])) {
+                dart->params->tlb_invalidate(dart);
+                if (dart->failed)
+                    return false;
+                for (size_t k = 0; k < nbatch; k++) {
+                    dart_untrack_legacy_l2(batch[k]);
+                    free(batch[k]);
+                }
+                nbatch = 0;
+                unlinked = true;
+            }
+        }
+    }
+    if (nbatch) {
+        dart->params->tlb_invalidate(dart);
+        if (dart->failed)
+            return false;
+        for (size_t k = 0; k < nbatch; k++) {
+            dart_untrack_legacy_l2(batch[k]);
+            free(batch[k]);
+        }
+        unlinked = true;
+    }
+    if (unlinked)
+        printf("dart[%lx %u]: released aura's empty L2 tables from the locked DART\n", dart->regs,
+               dart->device);
+    if (kept_untracked)
+        return false;
+    return true;
+}
+
+/*
  * Disable the stream, then free its tables only once the invalidation that
  * retires them has completed. On failure the domain and every table stay
  * allocated, because the DART may still walk them.
@@ -1525,6 +1727,9 @@ bool dart_shutdown_checked(dart_dev_t *dart)
     if (!dart || dart->failed)
         return false;
     if (dart->locked || dart->keep) {
+        /* Display DARTs are opened with keep set; a locked one's heap L2s are still ours. */
+        if (dart->locked && !dart_release_locked_l2(dart))
+            return false;
         free(dart);
         return true;
     }
