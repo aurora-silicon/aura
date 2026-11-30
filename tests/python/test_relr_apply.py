@@ -17,7 +17,7 @@ import subprocess
 import pytest
 
 import test_rela_layout
-from test_rela_layout import LINKERS, NM, OBJCOPY, READELF, ldflags
+from test_rela_layout import IGNORED, LINKERS, NM, OBJCOPY, READELF, ldflags
 from test_smp_timeouts import REPO, compile_and_run
 
 IMAGE = r'''
@@ -85,7 +85,7 @@ def link(tmp_path, linker, name, flags):
     result = subprocess.run([linker, "-T", str(REPO / "aura-raw.ld"), *flags, "-o", str(elf), str(obj)],
                             cwd=REPO, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    return elf
+    return elf, IGNORED not in result.stderr
 
 
 def section(elf, name):
@@ -107,7 +107,7 @@ def reference(tmp_path, linker):
     at = packed.index("pack-relative-relocs")
     assert packed[at - 1] == "-z"
     flags = packed[:at - 1] + packed[at + 1:]
-    elf = link(tmp_path, linker, "unpacked", flags)
+    elf, _ = link(tmp_path, linker, "unpacked", flags)
     sym = symbols(elf)
     assert sym["_relr_end"] == sym["_relr_start"]
     vma, _ = section(elf, ".rela.dyn")
@@ -135,7 +135,7 @@ def test_apply_relr_matches_unpacked_relocations(tmp_path, kind):
     # 140 run words + sparse pointers + bitmap-gap pointers + the unaligned one.
     assert len(expected) == 140 + 2 + 2 + 1, len(expected)
 
-    elf = link(tmp_path, linker, "packed", ldflags())
+    elf, packs = link(tmp_path, linker, "packed", ldflags())
     sym = symbols(elf)
     assert {k: sym[k] for k in ("run", "sparse", "unaligned")} == \
         {k: ref_sym[k] for k in ("run", "sparse", "unaligned")}
@@ -143,7 +143,12 @@ def test_apply_relr_matches_unpacked_relocations(tmp_path, kind):
     rela_count = (sym["_rela_end"] - sym["_rela_start"]) // 24
     # Packed: the unaligned pointer alone stays a RELA entry; 144 aligned words take a handful
     # of RELR entries (address + bitmaps), not 144.
-    assert rela_count == 1 and 3 <= relr_count <= 8, (rela_count, relr_count)
+    # GNU ld before 2.43 ignores the option on AArch64: then every pointer stays in .rela.dyn, and
+    # the image must still come out right.
+    if packs:
+        assert rela_count == 1 and 3 <= relr_count <= 8, (rela_count, relr_count)
+    else:
+        assert rela_count == len(expected) and relr_count == 0, (rela_count, relr_count)
     image = raw(tmp_path, elf, "packed")
     assert len(image) >= sym["unaligned"] + 8
 

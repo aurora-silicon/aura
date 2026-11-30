@@ -24,6 +24,8 @@ from test_smp_timeouts import REPO
 
 R_AARCH64_RELATIVE = 1027
 FIX_LINE = "        *(.rela.init)\n"
+# GNU ld's warning when it does not support -z pack-relative-relocs for AArch64 (before 2.43).
+IGNORED = "-z pack-relative-relocs ignored"
 
 IMAGE = r'''
     .section .init, "ax"
@@ -108,7 +110,10 @@ def layout(tmp_path, linker, script, name):
     relr = re.search(r"\] \.relr\.dyn\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)", sections)
     assert relr, sections
     relr_vma, relr_size = int(relr.group(1), 16), int(relr.group(2), 16)
-    assert relr_vma >= vma + size and sym["_relr_end"] - sym["_relr_start"] > 0
+    # GNU ld before 2.43 ignores the option on AArch64 (with a warning) and leaves every pointer
+    # in .rela.dyn; apply_relr() then has nothing to do.
+    packed = sym["_relr_end"] - sym["_relr_start"]
+    assert relr_vma >= vma + size and (packed > 0 or IGNORED in result.stderr), result.stderr
     assert relr_vma <= sym["_relr_start"] and sym["_relr_end"] <= relr_vma + relr_size
     raw = tmp_path / f"{name}.rela"
     subprocess.run([OBJCOPY, "-O", "binary", "--only-section=.rela.dyn", str(elf), str(raw)], check=True)
