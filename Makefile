@@ -68,7 +68,7 @@ endif
 endif
 
 # Keep boot images below the DCP log-buffer boundary enforced by aura-raw.ld.
-# EXTRA_CFLAGS can still override the optimization level for development builds.
+# The ESP Stage 2 needs -Oz even when a build supplies -Os in EXTRA_CFLAGS.
 BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-PIE \
 	-Werror=implicit-function-declaration -Werror=implicit-int \
 	-Wsign-compare -Wunused-parameter -Wno-multichar \
@@ -76,7 +76,7 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 	-nostdinc -isystem $(shell $(CC) -print-file-name=include) -isystem sysinc \
 	-Isrc -Isrc/hv \
 	-fno-stack-protector -mstrict-align -march=armv8.2-a \
-	$(EXTRA_CFLAGS)
+	$(EXTRA_CFLAGS) $(if $(filter 1,$(ESP_STAGE2)),-Oz)
 
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
@@ -121,6 +121,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
+# Keep the ESP Stage 2 below the DCP log buffer with GNU ld 2.42 too.
+export CARGO_PROFILE_RELEASE_LTO ?= thin
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
@@ -411,6 +413,10 @@ build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+ifeq ($(ESP_STAGE2),1)
+$(BUILD_ALL_OBJS): Makefile
+endif
 
 # special target for usage by aura.loadobjs
 invoke_cc:
