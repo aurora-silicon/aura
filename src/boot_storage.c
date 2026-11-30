@@ -5,6 +5,7 @@
 #include "boot_storage.h"
 #include "adt.h"
 #include "boot_options.h"
+#include "boot_spec.h"
 #include "heapblock.h"
 #include "kboot.h"
 #include "malloc.h"
@@ -17,9 +18,8 @@
 #include "libfdt/libfdt.h"
 #include "tinf/tinf.h"
 
-#define BOOT_SPEC_MAX 1024
-#define IMAGE_CAP     (512 * SZ_1M)
-#define IMAGE_ALIGN   (2 * SZ_1M)
+#define IMAGE_CAP   (512 * SZ_1M)
+#define IMAGE_ALIGN (2 * SZ_1M)
 
 #ifdef CHAINLOADING
 int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
@@ -119,13 +119,15 @@ static int boot_check_dtb(const void *data, size_t size)
 
 #ifdef CHAINLOADING
 /*
- * Load and check <kernel>;<dtb>;<initramfs> (names[0..2], the initramfs "-" for none) from the
- * partition uuid; on success the kernel is prepared and *kernel and *fdt are set.
+ * Load and check the files spec names from the partition uuid; on success the kernel is prepared
+ * and *kernel and *fdt are set. Each refusal says why.
  */
-static int boot_storage_files(const char *uuid, char *const names[3], struct kernel_header **kernel,
-                              void **fdt)
+static int boot_storage_files(const char *uuid, const struct boot_spec *spec,
+                              struct kernel_header **kernel, void **fdt)
 {
-    bool have_initrd = strcmp(names[2], "-") != 0;
+    bool have_initrd = spec->initrds != 0;
+    const char *names[3] = {spec->kernel, spec->dtb, spec->initrd[0]};
+    static const char *const what[3] = {"kernel", "dtb", "initramfs"};
     size_t cap = strlen(uuid) + 2 * BOOT_SPEC_MAX + 2;
     char *file_spec = malloc(cap);
     void *files[3] = {0};
@@ -136,14 +138,24 @@ static int boot_storage_files(const char *uuid, char *const names[3], struct ker
         return -1;
     for (size_t i = 0; i < (have_initrd ? 3 : 2); i++) {
         int len = snprintf(file_spec, cap, "%s;%s", uuid, names[i]);
-        if (len < 0 || (size_t)len >= cap ||
-            rust_load_image(file_spec, &files[i], &sizes[i], NULL, NULL, 0) || !files[i] ||
-            !sizes[i])
+        if (len < 0 || (size_t)len >= cap) {
+            printf("boot: %s name %s is too long\n", what[i], names[i]);
             goto out;
+        }
+        if (rust_load_image(file_spec, &files[i], &sizes[i], NULL, NULL, 0) || !files[i]) {
+            printf("boot: could not read the %s %s\n", what[i], names[i]);
+            goto out;
+        }
+        if (!sizes[i]) {
+            printf("boot: the %s %s is empty\n", what[i], names[i]);
+            goto out;
+        }
     }
 
-    if (boot_check_dtb(files[1], sizes[1]))
+    if (boot_check_dtb(files[1], sizes[1])) {
+        printf("boot: dtb %s is not a valid devicetree for this machine's target-type\n", names[1]);
         goto out;
+    }
     /* ESP files carry no signature: an enforcing stage does not boot them. */
     if (!secboot_allow_unverified("an ESP boot= kernel"))
         goto out;
@@ -151,14 +163,19 @@ static int boot_storage_files(const char *uuid, char *const names[3], struct ker
     secboot_measure("esp-dtb", files[1], sizes[1], SECBOOT_UNSIGNED);
     if (have_initrd)
         secboot_measure("esp-initramfs", files[2], sizes[2], SECBOOT_UNSIGNED);
-    if (have_initrd &&
-        !((sizes[2] >= 18 && ((u8 *)files[2])[0] == 0x1f && ((u8 *)files[2])[1] == 0x8b) ||
-          (sizes[2] >= 6 && (!memcmp(files[2], "070701", 6) || !memcmp(files[2], "070702", 6)))))
-        goto out;
+    if (have_initrd) {
+        const char *bad = boot_initrd_check(files[2], sizes[2]);
+        if (bad) {
+            printf("boot: initramfs %s is %s\n", names[2], bad);
+            goto out;
+        }
+    }
 
     struct kernel_header *prepared = boot_prepare_image(files[0], sizes[0]);
-    if (!prepared)
+    if (!prepared) {
+        printf("boot: kernel %s is not an arm64 Image or Image.gz that fits in RAM\n", names[0]);
         goto out;
+    }
     kboot_set_initrd(files[2], sizes[2]);
     *kernel = prepared;
     *fdt = files[1];
@@ -184,20 +201,18 @@ static bool boot_storage_trial(const char *uuid, struct kernel_header **kernel, 
 {
     if (aura_trial_enabled())
         return false;
-    /* The line as taken, then a copy split into its three names. */
+    /* The line as taken, then a copy split into its names. */
     char *trial = malloc(2 * (BOOT_SPEC_MAX + 1));
-    char *names[3];
+    struct boot_spec spec;
+    char why[BOOT_SPEC_WHY_MAX];
     if (!trial || rust_take_boot_trial(uuid, trial, BOOT_SPEC_MAX + 1))
         goto none;
-    names[0] = strcpy(trial + BOOT_SPEC_MAX + 1, trial);
-    names[1] = strchr(names[0], ';');
-    names[2] = names[1] ? strchr(names[1] + 1, ';') : NULL;
-    if (!names[2])
+    if (boot_spec_split(strcpy(trial + BOOT_SPEC_MAX + 1, trial), false, &spec, why, sizeof(why))) {
+        printf("boot: aura-try line %s refused: %s; booting the configured files\n", trial, why);
         goto none;
-    *names[1]++ = 0;
-    *names[2]++ = 0;
+    }
     printf("boot: aura-try: booting %s once\n", trial);
-    if (boot_storage_files(uuid, names, kernel, fdt)) {
+    if (boot_storage_files(uuid, &spec, kernel, fdt)) {
         printf("boot: aura-try files failed; booting the configured files\n");
         goto none;
     }
@@ -224,33 +239,33 @@ int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fd
     if (!spec || !kernel || !fdt)
         return -1;
     size_t spec_len = strnlen(spec, BOOT_SPEC_MAX + 1);
-    if (!spec_len || spec_len > BOOT_SPEC_MAX)
+    if (!spec_len || spec_len > BOOT_SPEC_MAX) {
+        if (spec_len)
+            printf("boot: boot= is longer than %d bytes; not booting from storage\n",
+                   BOOT_SPEC_MAX);
+        else
+            printf("boot: boot= is empty; not booting from storage\n");
         return -1;
+    }
 
     char *fields = malloc(spec_len + 1);
     if (!fields)
         return -1;
     memcpy(fields, spec, spec_len + 1);
-    char *part[4];
-    char *cursor = fields;
-    for (size_t i = 0; i < 4; i++) {
-        part[i] = cursor;
-        char *sep = strchr(cursor, ';');
-        if (i < 3) {
-            if (!sep || sep == cursor)
-                goto fail_specs;
-            *sep = 0;
-            cursor = sep + 1;
-        } else if (sep || !*cursor) {
-            goto fail_specs;
-        }
+    struct boot_spec parsed;
+    char why[BOOT_SPEC_WHY_MAX];
+    if (boot_spec_split(fields, true, &parsed, why, sizeof(why))) {
+        printf("boot: boot=%s refused: %s\n", spec, why);
+        goto fail_specs;
     }
 
     /* EFI payloads such as U-Boot let the selected OS supply its initramfs ("-"). */
-    if (!nvme_init())
+    if (!nvme_init()) {
+        printf("boot: NVMe did not start; not booting from storage\n");
         goto fail_specs;
-    if (!boot_storage_trial(part[0], kernel, fdt) &&
-        boot_storage_files(part[0], &part[1], kernel, fdt))
+    }
+    if (!boot_storage_trial(parsed.uuid, kernel, fdt) &&
+        boot_storage_files(parsed.uuid, &parsed, kernel, fdt))
         goto fail;
     free(fields);
     return 0;

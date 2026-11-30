@@ -91,6 +91,9 @@ jobs:
       - name: Test RTKit placed-buffer DART range check and bounded crash log parse
         run: sh tests/run-rtkit-placed-buffer.sh
 
+      - name: Test boot= splitting and initramfs checks
+        run: sh tests/run-boot-spec.sh
+
       - name: Run pytest with clang
         if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'llvm'
         env:

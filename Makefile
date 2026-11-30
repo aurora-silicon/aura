@@ -264,6 +264,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 OBJECTS := \
 	boot_storage.o \
+	boot_spec.o \
 	adt.o \
 	adt_gpio.o \
 	afk.o \
