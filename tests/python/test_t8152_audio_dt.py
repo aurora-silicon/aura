@@ -94,6 +94,8 @@ static int dt_set_display_t8152(void) { return leaf("display"); }
 static int dt_set_live_afk_t8152(void) { return leaf("afk"); }
 static int dt_set_gpu(void *tree) { assert(tree == dt); return leaf("gpu"); }
 static void dt_set_dcpext_t8152(void) { leaf("dcpext"); }
+static void dt_set_t8152_isp(void) {}
+static int dt_set_ave(void) { return 0; }
 static int dt_set_dcp_state_t8152(void) { return leaf("dcp_state"); }
 static int dt_set_cpus(void) { return leaf("cpus"); }
 static int dt_set_mac_addresses(void) { return leaf("mac"); }

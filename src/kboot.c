@@ -3994,25 +3994,35 @@ static int dt_set_acio_tunables(void)
             n_nhi_tunables = ARRAY_SIZE(usb4_v2_nhi_tunables);
         }
 
+        /*
+         * Each of the port's three nodes is looked up by its own alias. A node the device tree
+         * does not describe (neither spelling of its alias, as on a T8152 tree that names only
+         * usb4-3-acio) is left alone without a log line; the others are handled as before.
+         */
         snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_rc", i);
         if (!fdt_get_alias(dt, fdt_alias))
             snprintf(fdt_alias, sizeof(fdt_alias), "usb4-%d-acio", i);
-        dt_copy_acio_tunables(adt_path, fdt_alias, usb4_rc_tunables,
-                              sizeof(usb4_rc_tunables) / sizeof(*usb4_rc_tunables));
-        dt_copy_router_ap_fw_tunable(adt_node, fdt_alias);
+        if (fdt_get_alias(dt, fdt_alias)) {
+            dt_copy_acio_tunables(adt_path, fdt_alias, usb4_rc_tunables,
+                                  sizeof(usb4_rc_tunables) / sizeof(*usb4_rc_tunables));
+            dt_copy_router_ap_fw_tunable(adt_node, fdt_alias);
+        }
 
         snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_pcie_adapter", i);
         if (!fdt_get_alias(dt, fdt_alias))
             snprintf(fdt_alias, sizeof(fdt_alias), "usb4-%d-pcie-adapter", i);
-        dt_copy_acio_tunables(adt_path, fdt_alias, usb4_pcie_adapter_tunables,
-                              sizeof(usb4_pcie_adapter_tunables) /
-                                  sizeof(*usb4_pcie_adapter_tunables));
+        if (fdt_get_alias(dt, fdt_alias))
+            dt_copy_acio_tunables(adt_path, fdt_alias, usb4_pcie_adapter_tunables,
+                                  sizeof(usb4_pcie_adapter_tunables) /
+                                      sizeof(*usb4_pcie_adapter_tunables));
 
         snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_nhi", i);
         if (!fdt_get_alias(dt, fdt_alias))
             snprintf(fdt_alias, sizeof(fdt_alias), "usb4-%d-nhi", i);
-        dt_copy_acio_tunables(adt_path, fdt_alias, nhi_tunables, n_nhi_tunables);
-        dt_copy_usb4_drom(adt_path, fdt_alias, router_uuid | i);
+        if (fdt_get_alias(dt, fdt_alias)) {
+            dt_copy_acio_tunables(adt_path, fdt_alias, nhi_tunables, n_nhi_tunables);
+            dt_copy_usb4_drom(adt_path, fdt_alias, router_uuid | i);
+        }
     }
 
     return 0;
@@ -12492,6 +12502,123 @@ static void dt_set_j713_isp(void)
         printf("FDT: J713 ISP handoff refused; keeping the camera disabled\n");
 }
 
+/*
+ * T8152 camera: keep the firmware iBoot preloaded and tell the kernel where it is. Nothing is
+ * powered, mapped or started here; the ISP node and its DARTs keep the status the device tree
+ * gave them (disabled until the kernel has an RTKit transport for this coprocessor).
+ *
+ * The tree asks for it the way the J614s and the other placeholder trees do: an apple,t8152-isp
+ * node whose text, data and heap memory regions are /reserved-memory/isp-firmware-text,
+ * isp-firmware-data and the isp-heap window. dt_fill_isp_placeholders(), shared with them, fills
+ * the two placeholders from this boot's ADT (reg, no-map, and iommu-addresses at each segment's
+ * remap address inside the dart-isp vm-base window). Around it, what is particular to this
+ * firmware: the ADT must describe it preloaded (iop-isp-nub pre-loaded = 1, the nub's
+ * segment-ranges the same as the ISP's, exactly __TEXT;__DATA) and in DRAM below the memory the
+ * OS is given; and the CRC-32 of each reserved range (aurora,isp-text-crc32 and
+ * aurora,isp-data-crc32 in /chosen, as the AVE ones), the ADT sensor-type as apple,platform-id and
+ * the nub's firmware UUID as apple,firmware-uuid are published with it.
+ */
+static const char *t8152_isp_why;
+
+static int dt_set_t8152_isp_one(unsigned int unused)
+{
+    static const char adt_names[] = "__TEXT;__DATA";
+    static const char *const paths[] = {"/reserved-memory/isp-firmware-text",
+                                        "/reserved-memory/isp-firmware-data"};
+    static const char *const crc_props[] = {"aurora,isp-text-crc32", "aurora,isp-data-crc32"};
+    const struct adt_segment_ranges *segments, *nub_segments;
+    u32 isp_phandle, sensor, preloaded, len, nub_len;
+    int isp, node, bytes;
+
+    UNUSED(unused);
+
+    /* The boot firmware's side: a preloaded RTKit image of exactly __TEXT and __DATA. */
+    t8152_isp_why = "the ADT does not describe a preloaded __TEXT;__DATA ISP firmware";
+    int adt_isp = adt_path_offset(adt, "/arm-io/isp");
+    int adt_nub = adt_path_offset(adt, "/arm-io/isp/iop-isp-nub");
+    if (adt_isp < 0 || adt_nub < 0 || adt_path_offset(adt, "/arm-io/isp0") >= 0)
+        return -1;
+    if (ADT_GETPROP(adt, adt_nub, "pre-loaded", &preloaded) != sizeof(preloaded) || preloaded != 1)
+        return -1;
+    const char *segment_names = adt_getprop(adt, adt_isp, "segment-names", &len);
+    if (!segment_names || len != sizeof(adt_names) || memcmp(segment_names, adt_names, len))
+        return -1;
+    segments = adt_getprop(adt, adt_isp, "segment-ranges", &len);
+    nub_segments = adt_getprop(adt, adt_nub, "segment-ranges", &nub_len);
+    if (!segments || len != 2 * sizeof(*segments) || !nub_segments || nub_len != len ||
+        memcmp(segments, nub_segments, len))
+        return -1;
+    if (ADT_GETPROP(adt, adt_isp, "sensor-type", &sensor) != sizeof(sensor) || !sensor)
+        return -1;
+    /* The firmware's identity is published when the nub carries it; it is not required. */
+    const char *uuid = adt_getprop(adt, adt_nub, "uuid", &len);
+    if (uuid && (len != 37 || uuid[len - 1]))
+        uuid = NULL;
+
+    /* Below the memory the OS is given: iBoot's own area, nothing aura or the kernel allocates. */
+    t8152_isp_why = "a firmware segment is not below the OS memory";
+    for (int i = 0; i < 2; i++) {
+        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
+        if (segments[i].phys > UINT64_MAX - size ||
+            segments[i].phys + size > cur_boot_args.phys_base)
+            return -1;
+    }
+
+    /* The shared placeholder fill; it logs its own reason when it refuses. */
+    t8152_isp_why = "the placeholder handoff refused it";
+    isp = fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp");
+    isp_phandle = isp < 0 ? 0 : fdt_get_phandle(dt, isp);
+    if (!isp_phandle || dt_fill_isp_placeholders(isp, false))
+        return -1;
+
+    t8152_isp_why = "the device tree could not be updated";
+    for (int i = 0; i < 2; i++) {
+        char value[9];
+
+        /* The CRC covers exactly the bytes of the node's reg, as filled above. */
+        node = fdt_path_offset(dt, paths[i]);
+        const fdt64_t *reg = node < 0 ? NULL : fdt_getprop(dt, node, "reg", &bytes);
+        if (!reg || bytes != 2 * sizeof(*reg))
+            return -1;
+        u64 phys = fdt64_ld(reg), size = fdt64_ld(reg + 1);
+        snprintf(value, sizeof(value), "%08x", tinf_crc32((void *)phys, size));
+        node = fdt_path_offset(dt, "/chosen");
+        if (node < 0 || fdt_setprop_string(dt, node, crc_props[i], value))
+            return -1;
+        printf("FDT: T8152 ISP %s at 0x%lx (+0x%lx), CRC-32 %s\n", i ? "DATA" : "TEXT", phys, size,
+               value);
+    }
+    isp = fdt_node_offset_by_phandle(dt, isp_phandle);
+    if (isp < 0 || fdt_setprop_u32(dt, isp, "apple,platform-id", sensor))
+        return -1;
+    isp = fdt_node_offset_by_phandle(dt, isp_phandle);
+    if (isp < 0 || (uuid && fdt_setprop_string(dt, isp, "apple,firmware-uuid", uuid)))
+        return -1;
+    printf("FDT: T8152 ISP firmware %s kept, platform ID 0x%x; the ISP is not started\n",
+           uuid ? uuid : "(no UUID)", sensor);
+    return 0;
+}
+
+/*
+ * Any T8152 tree with an apple,t8152-isp node and the placeholders is a target; any other tree is
+ * left as it is. A refused handoff leaves the placeholders empty and makes sure the ISP node is
+ * disabled: a kernel must not start a camera coprocessor whose firmware was not kept.
+ */
+static void dt_set_t8152_isp(void)
+{
+    if (fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp") < 0 || !dt_isp_has_placeholders())
+        return;
+    t8152_isp_why = "out of memory";
+    if (!dt_display_transaction(dt_set_t8152_isp_one, 0))
+        return;
+    printf("FDT: T8152 ISP firmware not handed over: %s\n", t8152_isp_why);
+    int isp = fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp");
+    const char *status = isp < 0 ? NULL : fdt_getprop(dt, isp, "status", NULL);
+    if (isp >= 0 && (!status || strcmp(status, "disabled")) &&
+        fdt_setprop_string(dt, isp, "status", "disabled"))
+        printf("FDT: T8152 ISP could not be disabled\n");
+}
+
 /* J700 is sold both with and without a built-in Touch ID sensor.  A paired
  * external keyboard is not evidence of the SPI sensor: iBoot omits spi2 from
  * the ADT on the sensorless variant.  Leave every other machine unchanged. */
@@ -14238,6 +14365,11 @@ static int dt_prepare_t8152(void)
             dt_set_gpu(dt))
             return -1;
         dt_set_dcpext_t8152();
+        /* The camera's preloaded firmware: keep it and export its CRCs; never fatal. */
+        dt_set_t8152_isp();
+        /* The video encoder's preloaded firmware: reserve it and export its CRCs. */
+        if (dt_set_ave())
+            return -1;
     }
     if (dt_set_dcp_state_t8152())
         return -1;
