@@ -179,6 +179,7 @@ def test_t8132_isp_absent_in_handoff_order(tmp_path):
     assert "    if (dt_disable_t8132_absent_isp(dt))\n        printf(" in steps
     run_c(tmp_path, "t8132-isp-absent-order", HEADER + rule() + ORDER
           + block(kboot, "static bool dt_isp_has_placeholders(void)") + "\n"
+          + block(kboot, "static int dt_isp_node(void)") + "\n"
           + block(isp, "bool isp_is_isp17a(void)") + "\n"
           + block(kboot, "static int dt_set_isp(void)") + TREE
           + "static int handoff(void)\n{\n" + steps + "    return 0;\n}\n" + r'''

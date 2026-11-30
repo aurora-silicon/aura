@@ -11475,7 +11475,7 @@ static int dt_set_pmp_t8122(void)
  * (RTBuddySeg inside SEPFW, and /arm-io/sep sepfw-booted), retain the whole warm SEP range as
  * plain reservations around the no-map coprocessor reservations inside it (apple,asc-mem or a DCP
  * OS log, apple,dcp-os-log) and leave their nodes intact. Otherwise sep-firmware stays as
- * dt_set_sep() made it: the SEP may still need its firmware there. No board or SoC list: this runs
+ * dt_set_sep made it: the SEP may still need its firmware there. No board or SoC list: this runs
  * on every tree, after the other firmware reservations have been published.
  */
 struct sep_interval {
@@ -11570,7 +11570,7 @@ static int dt_split_sep_reservations(void)
     if ((start & 0x3fff) || (end & 0x3fff))
         goto refuse;
 
-    /* The SEP node is the one the sep alias names, as in dt_set_sep(). */
+    /* The SEP node is the one the sep alias names, as in dt_set_sep. */
     why = "the SEP node does not reference sep-firmware as sepfw";
     node = fdt_path_offset(dt, "/aliases");
     alias = node < 0 ? NULL : fdt_getprop(dt, node, "sep", &len);
