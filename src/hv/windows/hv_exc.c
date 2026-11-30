@@ -483,30 +483,60 @@ struct hv_native_aic_timer_diag {
  * Locked Apple system registers cannot service the timer reflection path.
  * Use the architectural timer mask unless this CPU exposes the legacy bank.
  */
-static inline void vm_tmr_fiq_set(u64 bits)
+static inline bool vm_tmr_fiq_set(u64 bits)
 {
     if (cpu_features->apple_sysregs_unlocked) {
-        reg_set(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, bits);
-        return;
+        u64 v = mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
+        if ((v & bits) == bits)
+            return false;
+        msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, v | bits);
+        return true;
     }
 
-    if (bits & VM_TMR_FIQ_ENA_ENA_P)
-        reg_clr(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
-    if (bits & VM_TMR_FIQ_ENA_ENA_V)
-        reg_clr(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+    bool changed = false;
+    if (bits & VM_TMR_FIQ_ENA_ENA_P) {
+        u64 v = mrs(CNTP_CTL_EL02);
+        if (v & CNTx_CTL_IMASK) {
+            msr(CNTP_CTL_EL02, v & ~CNTx_CTL_IMASK);
+            changed = true;
+        }
+    }
+    if (bits & VM_TMR_FIQ_ENA_ENA_V) {
+        u64 v = mrs(CNTV_CTL_EL02);
+        if (v & CNTx_CTL_IMASK) {
+            msr(CNTV_CTL_EL02, v & ~CNTx_CTL_IMASK);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
-static inline void vm_tmr_fiq_clr(u64 bits)
+static inline bool vm_tmr_fiq_clr(u64 bits)
 {
     if (cpu_features->apple_sysregs_unlocked) {
-        reg_clr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, bits);
-        return;
+        u64 v = mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
+        if ((v & bits) == 0)
+            return false;
+        msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, v & ~bits);
+        return true;
     }
 
-    if (bits & VM_TMR_FIQ_ENA_ENA_P)
-        reg_set(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
-    if (bits & VM_TMR_FIQ_ENA_ENA_V)
-        reg_set(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+    bool changed = false;
+    if (bits & VM_TMR_FIQ_ENA_ENA_P) {
+        u64 v = mrs(CNTP_CTL_EL02);
+        if (!(v & CNTx_CTL_IMASK)) {
+            msr(CNTP_CTL_EL02, v | CNTx_CTL_IMASK);
+            changed = true;
+        }
+    }
+    if (bits & VM_TMR_FIQ_ENA_ENA_V) {
+        u64 v = mrs(CNTV_CTL_EL02);
+        if (!(v & CNTx_CTL_IMASK)) {
+            msr(CNTV_CTL_EL02, v | CNTx_CTL_IMASK);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 static inline bool hv_timer_firing(u64 ctl)
@@ -1490,6 +1520,34 @@ static void hv_gic_cpuif_sync_vi(void);
 
 static void hv_update_fiq(struct exc_info *ctx)
 {
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    /*
+     * Fast path for T8142 emulated GICv3 CPU interface: avoid redundant
+     * HCR_EL2 reads, carrier checks, and unconditional ISB when neither timer
+     * mask changed.
+     */
+    if (hv_gic_cpuif_active() && !hv_native_aic_windows_ready()) {
+        bool tmr_changed = false;
+        if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
+            tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
+            hv_gic_cpuif_timer_pend(true);
+        } else {
+            tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+            hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_P_INTID);
+        }
+        if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
+            tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
+            hv_gic_cpuif_timer_pend(false);
+        } else {
+            tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+            hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_V_INTID);
+        }
+        if (tmr_changed)
+            sysop("isb");
+        hv_gic_cpuif_sync_vi();
+        return;
+    }
+#endif
     u64 hcr = mrs(HCR_EL2);
     bool fiq_pending = false;
 
@@ -4076,9 +4134,9 @@ static bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
  * is affordable, so keep them apart: `emul` is work only EL2 can do, `pass` is
  * pure overhead paid to see it.
  */
-static u64 el0_sync_pass;
+static u64 el0_sync_pass_cpu[MAX_CPUS];
 static u64 el0_sync_emul;
-static u64 el1_sync_pass;
+static u64 el1_sync_pass_cpu[MAX_CPUS];
 static u64 el1_sync_emul;
 
 /*
@@ -4172,9 +4230,9 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     if (orig && hv_replay_vector_insn(ctx, vec_va, orig, true)) {
         hv_el2_cause(HV_EL2_VEC);
         if (from_el0)
-            el0_sync_pass++;
+            el0_sync_pass_cpu[smp_id()]++;
         else
-            el1_sync_pass++;
+            el1_sync_pass_cpu[smp_id()]++;
         return true;
     }
 
@@ -4267,12 +4325,19 @@ static void hv_report_t8142_wfi_traps(void)
 
 static void hv_report_t8142_el0_vector(void)
 {
-    if (!el0_sync_pass && !el0_sync_emul && !el1_sync_pass && !el1_sync_emul)
+    u64 el0_pass = 0;
+    u64 el1_pass = 0;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        el0_pass += el0_sync_pass_cpu[cpu];
+        el1_pass += el1_sync_pass_cpu[cpu];
+    }
+
+    if (!el0_pass && !el0_sync_emul && !el1_pass && !el1_sync_emul)
         return;
 
     printf("HV: T8142: redirected sync vectors: EL0 %ld emulated / %ld passed, "
            "EL1 %ld emulated / %ld passed\n",
-           el0_sync_emul, el0_sync_pass, el1_sync_emul, el1_sync_pass);
+           el0_sync_emul, el0_pass, el1_sync_emul, el1_pass);
 }
 
 /*
@@ -6443,6 +6508,56 @@ void hv_exc_sync(struct exc_info *ctx)
     hv_native_aic_exception_entry();
 #endif
     hv_wdt_breadcrumb('S');
+
+    /*
+     * T8142 HVC ultra-fast path: bypass hv_get_context() (9 MRS + ISB),
+     * VBAR tracking, and redundant ELR/SPSR/SP writebacks for the two hottest
+     * Windows traps:
+     *   1. Redirected EL0/EL1 sync vector pass-through (syscalls & page faults,
+     *      500k+/s): replays SUB SP, SP, #imm12 directly on SP_EL1 with zero
+     *      hv_update_fiq() since no timer or GIC state changed.
+     *   2. Rewritten GICv3/PMU site HVCs (ICC_IAR1/EOIR1/SGI1R/PMR, 200k+/s):
+     *      dispatches directly with ctx->elr and runs the lightweight GIC
+     *      hv_update_fiq(NULL).
+     * Falls through to the full path whenever a rendezvous is pending, on an
+     * actual UNDEF (ESR_EL12 == 0x02000000), or on any unrecognized opcode.
+     */
+    if (chip_id == T8142 && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested()) {
+        u64 esr = hv_get_esr();
+        if (FIELD_GET(ESR_EC, esr) == ESR_EC_HVC) {
+            u32 imm = esr & 0xffff;
+            if (imm == HV_T8142_UNDEF_HVC_IMM && t8142_undef_vec_count &&
+                mrs(ESR_EL12) != 0x02000000) {
+                u64 vec_va = hv_get_elr() - sizeof(u32);
+                u32 orig = 0;
+                for (u32 i = 0; i < t8142_undef_vec_count; i++) {
+                    if (t8142_undef_vec[i].va == vec_va && !t8142_undef_vec[i].refused) {
+                        orig = t8142_undef_vec[i].orig;
+                        break;
+                    }
+                }
+                if ((orig & 0xffc003ffU) == 0xd10003ffU && (hv_get_spsr() & 1)) {
+                    u64 imm12 = (orig >> 10) & 0xfff;
+                    msr(SP_EL1, mrs(SP_EL1) - imm12);
+                    hv_el2_cause(HV_EL2_VEC);
+                    if ((vec_va & 0x7ff) == 0x400)
+                        el0_sync_pass_cpu[smp_id()]++;
+                    else
+                        el1_sync_pass_cpu[smp_id()]++;
+                    hv_wdt_breadcrumb('s');
+                    return;
+                }
+            } else if (imm >= HV_T8142_SITE_HVC_IMM_BASE && hv_gic_cpuif_active()) {
+                ctx->elr = hv_get_elr();
+                if (hv_handle_t8142_pmu_site(ctx, imm)) {
+                    hv_update_fiq(NULL);
+                    hv_wdt_breadcrumb('s');
+                    return;
+                }
+            }
+        }
+    }
+
     hv_get_context(ctx);
 
     /*
@@ -6764,10 +6879,9 @@ void hv_exc_irq(struct exc_info *ctx)
     }
 #endif
 
-    u64 misr = mrs(ICH_MISR_EL2);
-    u64 eisr = mrs(ICH_EISR_EL2);
-
     if (type == 0) { // maintenance IRQ?
+        u64 misr = mrs(ICH_MISR_EL2);
+        u64 eisr = mrs(ICH_EISR_EL2);
         if (misr != 0 && eisr != 0) {
             for (int lr = 0; lr < (int)hv_vgic3_num_lrs(); lr++) {
                 if (eisr & BIT(lr)) {
