@@ -6,9 +6,12 @@
 #include "assert.h"
 #include "cpu_regs.h"
 #include "cpufreq.h"
+#include "ctxr_exec.h"
 #include "display.h"
+#include "exception.h"
 #include "fb_capture.h"
 #include "gxf.h"
+#include "hv_ctxr.h"
 #include "malloc.h"
 #include "memory.h"
 #include "mtp_handoff.h"
@@ -257,6 +260,92 @@ static int hv_join_cpus(void)
     return ret;
 }
 
+struct hv_ctxr_desc {
+    enum ctxr_range kind;
+    const char *name;
+};
+
+static const struct hv_ctxr_desc hv_ctxr_all[] = {
+    {CTXR_RANGE_A, "CTXR_A"}, {CTXR_RANGE_B, "CTXR_B"}, {CTXR_RANGE_C, "CTXR_C"},
+    {CTXR_RANGE_D, "CTXR_D"}, {CTRR_RANGE_C, "CTRR_C"}, {CTRR_RANGE_D, "CTRR_D"},
+};
+
+/*
+ * Verify EL2 code confinement under a kcbz=0 Mach-O Stage 1 before bringing up
+ * secondary CPUs. When CTXR_D is armed, secondary cores can fetch EL2
+ * instructions only inside CTXR_D.
+ */
+static bool hv_windows_check_el2_ctxr(void)
+{
+    bool ctxr_d_armed = false;
+    u64 ctxr_d_lo = 0, ctxr_d_hi = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
+        u64 lo = 0, hi = 0;
+        if (!ctxr_range(hv_ctxr_all[i].kind, &lo, &hi))
+            continue;
+        printf("HV: %s armed [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
+        if (hv_ctxr_all[i].kind == CTXR_RANGE_D) {
+            ctxr_d_armed = true;
+            ctxr_d_lo = lo;
+            ctxr_d_hi = hi;
+        }
+    }
+
+    if (chip_id == T8142) {
+        u64 actlr_el2 = mrs(ACTLR_EL2);
+        u64 actlr_el12 = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+        u64 hacr = 0;
+        int before = exc_count;
+        enum exc_guard_t saved = exc_guard;
+        exc_guard = GUARD_MARK | GUARD_SILENT;
+        hacr = mrs(HACR_EL2);
+        exc_guard = saved;
+        if (exc_count == before)
+            printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=0x%lx\n",
+                   actlr_el2, actlr_el12, hacr);
+        else
+            printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=<locked>\n",
+                   actlr_el2, actlr_el12);
+    }
+
+    if (!hv_ctxr_el2_code_confined((u64)_base, (u64)_rodata_end, ctxr_d_armed, ctxr_d_lo,
+                                   ctxr_d_hi)) {
+        printf("HV: EL2 code [0x%lx, 0x%lx) lies outside armed CTXR_D [0x%lx, 0x%lx); "
+               "enroll a Stage 1 Mach-O with >=16 MiB __TEXT_EXEC\n",
+               (u64)_base, (u64)_rodata_end, ctxr_d_lo, ctxr_d_hi);
+        return false;
+    }
+    if (ctxr_d_armed && (u64)_end > ctxr_d_hi)
+        printf("HV: note: EL2 image data/bss end 0x%lx extends past CTXR_D 0x%lx (code fits)\n",
+               (u64)_end, ctxr_d_hi);
+    return true;
+}
+
+/*
+ * Verify the Windows EL1/EL0 guest RAM window stays strictly clear of armed
+ * CTXR_A..D (where EL1/EL0 instruction fetches trap to EL2 with ESR 0x8200000c)
+ * and armed CTRR_C..D (where secondary stores fault).
+ */
+static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
+{
+    if (!gba || !gba->mem_size || gba->phys_base > UINT64_MAX - gba->mem_size) {
+        printf("HV: invalid guest boot_args RAM bounds\n");
+        return false;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
+        u64 lo = 0, hi = 0;
+        bool armed = ctxr_range(hv_ctxr_all[i].kind, &lo, &hi);
+        if (!hv_ctxr_guest_ram_clear(gba->phys_base, gba->mem_size, armed, lo, hi)) {
+            printf("HV: guest RAM [0x%lx, 0x%lx) overlaps armed %s [0x%lx, 0x%lx); "
+                   "refusing guest entry\n",
+                   gba->phys_base, gba->phys_base + gba->mem_size, hv_ctxr_all[i].name, lo, hi);
+            return false;
+        }
+    }
+    return true;
+}
+
 int hv_init(void)
 {
     if (!is_mac || !cpu_features->fast_ipi || !aic) {
@@ -293,6 +382,10 @@ int hv_init(void)
         display_shutdown(DCP_QUIESCED);
     // reenable hpm interrupts for the guest for unused iodevs
     usb_hpm_restore_irqs(0);
+    if (!hv_windows_check_el2_ctxr()) {
+        hv_windows_quarantine();
+        return -1;
+    }
     if (smp_start_secondaries() < 0)
         return -1;
     smp_set_wfe_mode(true);
@@ -1082,7 +1175,8 @@ int hv_start(void *entry, u64 regs[4])
      * framebuffer before the guest sees it.
      */
     hv_windows_entered = true;
-    if (!hv_windows_mtp_map_guest() || !hv_fb_init((struct boot_args *)regs[0])) {
+    if (!hv_windows_check_guest_ctxr((const struct boot_args *)regs[0]) ||
+        !hv_windows_mtp_map_guest() || !hv_fb_init((struct boot_args *)regs[0])) {
         hv_windows_mtp_stop();
         hv_windows_quarantine();
         return -1;
@@ -1364,7 +1458,14 @@ static void hv_prepare_secondary_stack(int cpu)
 
     u8 *stack = memalign(SZ_16K, HV_SECONDARY_STACK_SIZE);
     u64 start = (u64)stack, end = start + HV_SECONDARY_STACK_SIZE;
-    if (!stack || (start < (u64)_end && end > (u64)_base) ||
+    bool ctrr_overlap = false;
+    static const enum ctxr_range ro_ranges[] = {CTRR_RANGE_C, CTRR_RANGE_D};
+    for (size_t i = 0; stack && i < ARRAY_SIZE(ro_ranges); i++) {
+        u64 lo = 0, hi = 0;
+        if (ctxr_range(ro_ranges[i], &lo, &hi) && hv_ctxr_ranges_overlap(start, end, lo, hi))
+            ctrr_overlap = true;
+    }
+    if (!stack || ctrr_overlap || (start < (u64)_end && end > (u64)_base) ||
         (start < smp_base + smp_size && end > smp_base)) {
         printf("HV: CPU %d keeps its uncached SMP stack (no usable heap stack)\n", cpu);
         return;
