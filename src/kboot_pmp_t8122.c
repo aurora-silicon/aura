@@ -45,10 +45,11 @@
  * Nothing is written to the hardware. SRAM is read with aligned 32-bit loads and the PTD with
  * aligned 64-bit loads, under an exception guard, and only after every PMGR power state of the
  * /arm-io/pmp clock-gates read as actually on. The PTD update page is never accessed. After a
- * guarded fault, or once the node cannot be published, nothing more is read. Only on a J613
- * with chosen.asahi,t8122-dcp=1; the caller selects T8122. Each node is built on a copy of the
- * FDT and published only if complete. Failure is non-fatal to kboot, and an existing node is
- * never replaced.
+ * guarded fault, or once the node cannot be published, nothing more is read. Only with
+ * chosen.asahi,t8122-dcp=1 on a T8122 tree, any board (the values are read from this Mac's ADT
+ * and PMP; no board list); the caller selects T8122. Each node is built on a copy of the FDT and
+ * published only if complete. Failure is non-fatal to kboot, and an existing node is never
+ * replaced.
  */
 
 #define FACTS_PMP    "asahi,t8122-pmp-facts"
@@ -293,7 +294,7 @@ static u64 le64(const u8 *p)
     return le32(p) | ((u64)le32(p + 4) << 32);
 }
 
-/* ---- the switch and the board ---- */
+/* ---- the switch ---- */
 
 static bool facts_wanted(void *dt)
 {
@@ -302,9 +303,7 @@ static bool facts_wanted(void *dt)
     const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-dcp", &len);
 
     return opt && len == 2 && opt[0] == '1' && opt[1] == '\0' &&
-           !fdt_node_check_compatible(dt, 0, "apple,t8122") &&
-           (!fdt_node_check_compatible(dt, 0, "apple,j613") ||
-            !fdt_node_check_compatible(dt, 0, "apple,j615"));
+           !fdt_node_check_compatible(dt, 0, "apple,t8122");
 }
 
 /* ---- asahi,t8122-pmp-facts ---- */
