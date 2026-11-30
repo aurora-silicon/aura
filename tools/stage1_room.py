@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """How much a Stage 1 image can still grow before it reaches the DCP log buffer.
 
-aura-raw.ld puts the code and read-only data (.init, .text, .rodata and .rela.dyn: one
+aura-raw.ld puts the code and read-only data (.init, .text, .rodata, .rela.dyn and .relr.dyn: one
 read-execute region) and .data on steps of _layout_step (16 KiB), and everything up to
 _file_vital_end must end below _file_limit (0x120000, see aura-raw.ld). The link fails once it
 does not. This reports how close a build is, so a change or a toolchain that eats the last few KiB
@@ -80,7 +80,7 @@ def room(syms):
     step = syms.get("_layout_step")
     r = {}
     if step:
-        # .init, .text, .rodata and .rela.dyn are one region ending on a step (_rodata_end).
+        # .init, .text, .rodata and the relocations are one region ending on a step (_rodata_end).
         r["code"] = to_step(syms["_rodata_content_end"], step) - syms["_rodata_content_end"]
     else:
         step = OLD_STEP
