@@ -128,7 +128,20 @@ int main(void) {
     assert(!t8142_prepare_reset_vector(MEM_BASE | 1));
     assert(!t8142_prepare_reset_vector((MEM_BASE + 0x11000) | 1));
 
-    /* 8. hv_ctxr_el2_code_confined checks. */
+    /* 8. hv_ctxr_d_is_enforced & hv_ctxr_el2_code_confined checks. */
+    /* M1-M3 / unarmed CTXR_D: not enforced. */
+    assert(!hv_ctxr_d_is_enforced(0x100048b8000ULL, false, 0, 0, 0));
+    /* T8142 RAW Stage 1: CTXR_D=[ADT,_base), lock-only sec_ctl=0xc000000000000000 -> unconfined. */
+    assert(!hv_ctxr_d_is_enforced(0x100048b8000ULL, true, 0x100047dc000ULL, 0x100048b8000ULL,
+                                  0xc000000000000000ULL));
+    /* Hypothetical RAW Stage 1 with active CTXR rule bits -> enforced (caught). */
+    assert(hv_ctxr_d_is_enforced(0x100048b8000ULL, true, 0x100047dc000ULL, 0x100048b8000ULL,
+                                 0xc000000000aa02a9ULL));
+    /* kcbz=0 Mach-O Stage 1 (padded or unpadded): _base inside CTXR_D -> always enforced. */
+    assert(hv_ctxr_d_is_enforced(0x10004b2c000ULL, true, 0x10004a50000ULL, 0x10005b28000ULL,
+                                 0xc000000000aa02a9ULL));
+    assert(hv_ctxr_d_is_enforced(0x10004b2c000ULL, true, 0x10004a50000ULL, 0x10004ee0000ULL, 0));
+
     assert(hv_ctxr_el2_code_confined(0x10004b2c000ULL, 0x10004c28000ULL, false, 0, 0));
     assert(hv_ctxr_el2_code_confined(0x10004b2c000ULL, 0x10004c28000ULL, true,
                                      0x10004a50000ULL, 0x10005b28000ULL));
@@ -137,6 +150,14 @@ int main(void) {
     assert(!hv_ctxr_el2_code_confined(0x10004a00000ULL, 0x10004c28000ULL, true,
                                       0x10004a50000ULL, 0x10005b28000ULL));
     assert(!hv_ctxr_el2_code_confined(0x1000, 0x1000, false, 0, 0));
+
+    /* 8b. hv_ctxr_el2_data_writable checks (CTRR_D vs .data/.bss). */
+    assert(hv_ctxr_el2_data_writable(0x100049e8000ULL, 0x10004d08000ULL, false, 0, 0));
+    assert(hv_ctxr_el2_data_writable(0x100049e8000ULL, 0x10004d08000ULL, true,
+                                     0x100047dc000ULL, 0x100049e8000ULL));
+    assert(!hv_ctxr_el2_data_writable(0x100049e8000ULL, 0x10004d08000ULL, true,
+                                      0x100047dc000ULL, 0x10005b28000ULL));
+    assert(!hv_ctxr_el2_data_writable(0x1000, 0x1000, false, 0, 0));
 
     /* 9. hv_ctxr_guest_ram_clear checks (EL1/EL0 exclusion). */
     /* Guest RAM starts above CTXR_D: allowed. */
