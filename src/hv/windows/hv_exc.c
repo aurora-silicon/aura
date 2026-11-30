@@ -1484,6 +1484,7 @@ static bool hv_carrier_irq_pending(void)
 static bool hv_gic_cpuif_active(void);
 static void hv_gic_cpuif_set_pending(u32 intid);
 static void hv_gic_cpuif_timer_pend(bool physical);
+static void hv_gic_cpuif_clear_pending(u32 intid);
 static void hv_gic_cpuif_send_sgi(u64 val);
 static void hv_gic_cpuif_sync_vi(void);
 
@@ -1645,6 +1646,7 @@ static void hv_update_fiq(struct exc_info *ctx)
             hv_gic_cpuif_timer_pend(true);
         } else {
             vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+            hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_P_INTID);
         }
 
         if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
@@ -1652,6 +1654,7 @@ static void hv_update_fiq(struct exc_info *ctx)
             hv_gic_cpuif_timer_pend(false);
         } else {
             vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+            hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_V_INTID);
         }
     } else if (hv_native_aic_mu_timer_active()) {
         /*
@@ -2225,6 +2228,8 @@ struct hv_gic_cpuif {
      */
     u32 pending[HV_GIC_INTID_WORDS];
     u32 active[HV_GIC_INTID_WORDS];
+    /* Non-zero word summary of pending[] (HV_GIC_INTID_WORDS == 32). */
+    u32 pending_words;
     /*
      * Firmware residue.  Mu's TimerDxe drives the virtual timer and leaves its
      * last deadline expired when it exits, so an already-asserted CNTx sits
@@ -2335,15 +2340,41 @@ static u8 hv_gic_cpuif_priority(u32 intid)
  * PMR resets to 0, which masks everything.  That is also why nothing can be
  * delivered before the guest has configured its own interface.
  */
+static inline void hv_gic_pending_set(struct hv_gic_cpuif *s, u32 intid)
+{
+    u32 w = intid / 32;
+    __atomic_fetch_or(&s->pending[w], (u32)BIT(intid % 32), __ATOMIC_SEQ_CST);
+    __atomic_fetch_or(&s->pending_words, (u32)BIT(w), __ATOMIC_SEQ_CST);
+}
+
+static inline void hv_gic_pending_clear(struct hv_gic_cpuif *s, u32 intid)
+{
+    u32 w = intid / 32;
+    u32 after = __atomic_and_fetch(&s->pending[w], ~(u32)BIT(intid % 32), __ATOMIC_SEQ_CST);
+    if (after == 0) {
+        __atomic_fetch_and(&s->pending_words, ~(u32)BIT(w), __ATOMIC_SEQ_CST);
+        /* Dekker re-check against concurrent remote SGI pending_set on word w. */
+        if (__atomic_load_n(&s->pending[w], __ATOMIC_SEQ_CST) != 0)
+            __atomic_fetch_or(&s->pending_words, (u32)BIT(w), __ATOMIC_RELEASE);
+    }
+}
+
 static int hv_gic_cpuif_select(struct hv_gic_cpuif *s)
 {
     if (!s->igrpen1)
         return -1;
 
+    u32 words = __atomic_load_n(&s->pending_words, __ATOMIC_ACQUIRE);
+    if (!words)
+        return -1;
+
     int best = -1;
     u32 best_prio = 0x100;
 
-    for (u32 word = 0; word < HV_GIC_INTID_WORDS; word++) {
+    while (words) {
+        u32 word = __builtin_ctz(words);
+        words &= ~((u32)BIT(word));
+
         u32 candidates = __atomic_load_n(&s->pending[word], __ATOMIC_ACQUIRE) &
                          ~__atomic_load_n(&s->active[word], __ATOMIC_ACQUIRE);
 
@@ -2435,8 +2466,18 @@ static void hv_gic_cpuif_set_pending(u32 intid)
                intid, (int)smp_id());
     }
 
-    hv_gic_bitmap_set(s->pending, intid);
+    hv_gic_pending_set(s, intid);
     hv_gic_cpuif_sync_vi();
+}
+
+static void hv_gic_cpuif_clear_pending(u32 intid)
+{
+    struct hv_gic_cpuif *s = hv_gic_cpuif_this();
+    if (s == NULL || !s->valid || intid >= HV_GIC_MAX_INTID)
+        return;
+
+    if (hv_gic_bitmap_test(s->pending, intid))
+        hv_gic_pending_clear(s, intid);
 }
 
 /*
@@ -2496,7 +2537,7 @@ static void hv_gic_cpuif_send_sgi(u64 val)
         if (!t->valid)
             continue;
 
-        hv_gic_bitmap_set(t->pending, intid);
+        hv_gic_pending_set(t, intid);
 
         if (cpu == self)
             hv_gic_cpuif_sync_vi();
@@ -2658,6 +2699,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
         s->ctlr = 0;
         memset(s->pending, 0, sizeof(s->pending));
         memset(s->active, 0, sizeof(s->active));
+        s->pending_words = 0;
         s->running = 0xff;
         s->valid = true;
     }
@@ -2714,6 +2756,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
                      */
                     memset(s->pending, 0, sizeof(s->pending));
                     memset(s->active, 0, sizeof(s->active));
+                    s->pending_words = 0;
                     __atomic_thread_fence(__ATOMIC_RELEASE);
                     s->running = 0xff;
 
@@ -2795,7 +2838,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
              * it on the floor before the guest ever ran.
              */
             if (!probe) {
-                hv_gic_bitmap_clear(s->pending, intid);
+                hv_gic_pending_clear(s, intid);
                 hv_gic_bitmap_set(s->active, intid);
                 s->running = hv_gic_cpuif_priority(intid);
                 gic_cpuif_ack_count[cpu]++;
@@ -2866,7 +2909,7 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
                  * interrupt the hardware never repeated.
                  */
                 if (intid >= 32) {
-                    hv_gic_bitmap_clear(s->pending, intid);
+                    hv_gic_pending_clear(s, intid);
                     /*
                      * Only re-arm a line m1n1 owns.  A purely virtual SPI has
                      * no AIC line behind it, and unmasking the same-numbered
@@ -2875,6 +2918,12 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
                      */
                     if (hv_aic_alias_is_owned(intid))
                         aic_set_mask(hv_aic_alias_to_physical(intid), false);
+                } else if (intid == HV_VGIC_TIMER_P_INTID &&
+                           !hv_timer_firing(mrs(CNTP_CTL_EL02))) {
+                    hv_gic_pending_clear(s, intid);
+                } else if (intid == HV_VGIC_TIMER_V_INTID &&
+                           !hv_timer_firing(mrs(CNTV_CTL_EL02))) {
+                    hv_gic_pending_clear(s, intid);
                 }
                 hv_gic_cpuif_sync_vi();
             }
@@ -3555,8 +3604,20 @@ static bool hv_patch_t8142_pmu_site_quiet(u64 va, u32 insn, bool verbose)
     if (read32(pa) != insn)
         return false;
 
-    /* Encodes the slot it is about to occupy; see HV_T8142_SITE_HVC_INSN. */
-    u32 trap = HV_T8142_SITE_HVC_INSN(t8142_pmu_site_count);
+    /*
+     * Fast path for kernel MRS Xt, PMCCNTR_EL0 on T8142: rewrite directly to
+     * MRS Xt, CNTVCT_EL0 (1 GHz advancing architectural virtual counter at EL1)
+     * so every Windows context switch, ISR, DPC, and idle transition avoids an
+     * EL2 trap. Keep the site recorded for dedup without consuming an HVC path.
+     */
+    u32 trap;
+    if (chip_id == T8142 && !cpu_features->apple_sysregs_unlocked &&
+        (insn & 0xffffffe0U) == 0xd53b9d00U) {
+        trap = 0xd53be040U | (insn & 0x1fU); /* MRS Xt, CNTVCT_EL0 */
+    } else {
+        /* Encodes the slot it is about to occupy; see HV_T8142_SITE_HVC_INSN. */
+        trap = HV_T8142_SITE_HVC_INSN(t8142_pmu_site_count);
+    }
 
     hv_write_guest_insn(pa, trap);
     if (read32(pa) != trap)
@@ -4309,6 +4370,7 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
            ctx->elr - t8142_kernel_base);
     hv_report_t8142_dead_process(code, read64(pa + 8));
     reported = true;
+    hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
 }
 
 bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
@@ -4560,6 +4622,7 @@ void hv_check_t8142_bugcheck(void)
         return;
 
     reported = true;
+    hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
     printf("HV: T8142: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", code,
            read64(pa + 8), read64(pa + 16), read64(pa + 24), read64(pa + 32));
 #if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
@@ -5974,6 +6037,10 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 }
 
 static bool hv_handle_smc(struct exc_info *ctx) {
+    if (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC) {
+        ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
+        return true;
+    }
     if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && chip_id == T8142) {
         u64 output = 0;
         bool handled = hv_handle_t8142_sysreg_assist((u32)ctx->regs[1], ctx->regs[2],
@@ -6887,12 +6954,27 @@ void hv_exc_fiq(struct exc_info *ctx)
      * hv_update_fiq() twice, and the extra work is only ever paid while another
      * CPU is already stopped waiting for us.  Cost when idle: one acquire load.
      */
+    /*
+     * Fast-path GICv3 SGI Fast-IPI delivery on secondary CPUs without taking the
+     * global big hypervisor lock: acknowledge the physical IPI edge, synchronize
+     * with isb, then re-verify no rendezvous or hv_want_cpu arrived concurrently.
+     */
+    if (smp_id() != interruptible_cpu && hv_gic_cpuif_active() && cpu_features->fast_ipi &&
+        hv_want_cpu == -1 && !hv_rendezvous_requested()) {
+        if (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING) {
+            msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+            sysop("isb");
+            hv_el2_cause(HV_EL2_IRQ);
+        }
+    }
+
     if (smp_id() != interruptible_cpu && !(mrs(ISR_EL1) & 0x40) && hv_want_cpu == -1 &&
         !hv_rendezvous_requested()) {
-        // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
+        // Non-interruptible CPU and it was just a timer tick / GIC SGI (or spurious), so just update FIQs
         hv_get_context(ctx);
         hv_update_fiq(ctx);
-        hv_arm_tick(true);
+        if (tick)
+            hv_arm_tick(true);
         return;
     }
 
