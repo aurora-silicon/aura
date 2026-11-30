@@ -75,9 +75,11 @@ int t8122_full_identity_prepare(void *dt)
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
     const char *armed = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-gpu", &len);
-    if ((fdt_node_check_compatible(dt, 0, "apple,j613") &&
-         fdt_node_check_compatible(dt, 0, "apple,j615")) ||
-        fdt_node_check_compatible(dt, 0, "apple,t8122") || !armed || len != 2 || armed[0] != '1' ||
+    /*
+     * Any T8122 board with the GPU switch: no board list. What admits the result is the measured
+     * identity itself (t8122_full_identity_valid(): G15G, one cluster of 8 or 10 cores).
+     */
+    if (fdt_node_check_compatible(dt, 0, "apple,t8122") || !armed || len != 2 || armed[0] != '1' ||
         armed[1] != '\0')
         return -1;
     return t8122_identity_node(dt);

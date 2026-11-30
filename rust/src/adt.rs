@@ -157,19 +157,18 @@ fn check_ptr(ptr: usize) -> Result<(), AdtError> {
     }
 }
 
-/// Determine if an ADT node's name is equal to some string bounded by a length.
-/// This is required to match the semantics expected when doing a full ADT path
-/// trace.
-fn node_names_equal(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
+/// Determine if an ADT node's name matches one element of a lookup path.
+///
+/// The names must be equal, except that a path element without a unit
+/// address ("dcp") also matches a node name that carries one ("dcp@0").
+/// Lookups take the first matching child in ADT order, so if a node has
+/// both "dcp" and "dcp@0" children, "dcp" resolves to whichever comes first.
+fn node_names_equal(name: &str, query: &str) -> bool {
+    match name.strip_prefix(query) {
+        Some("") => true,
+        Some(rest) => !query.contains('@') && rest.starts_with('@'),
+        None => false,
     }
-
-    if b.contains('@') && a.as_bytes().get(b.len()) == Some(&b'@') {
-        return true;
-    }
-
-    false
 }
 
 fn get_cells(src: &[u32]) -> u64 {
@@ -246,8 +245,17 @@ pub fn get_reg_container(
     }
 
     // Check that the reg property is big enough to contain a reg
-    // container at index i.
-    if reg.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
+    // container at index i. A huge index must not wrap the check.
+    let cells = addr_cells + size_cells;
+    let first_cell = u32::try_from(i)
+        .ok()
+        .and_then(|i| i.checked_mul(cells))
+        .ok_or(AdtError::BadValue)?;
+    let end = first_cell
+        .checked_add(cells)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(AdtError::BadValue)?;
+    if reg.size < end {
         return Err(AdtError::BadValue);
     }
 
@@ -257,8 +265,7 @@ pub fn get_reg_container(
     // SAFETY: For a reg property, this pointer arithmetic is always true,
     // as we check above that i is within bounds.
     unsafe {
-        let aref_ptr: *const u32 =
-            (reg.value.as_ptr() as *const u32).add((i as u32 * (addr_cells + size_cells)) as usize);
+        let aref_ptr: *const u32 = (reg.value.as_ptr() as *const u32).add(first_cell as usize);
 
         let sref_ptr = aref_ptr.add((addr_cells) as usize);
 
@@ -304,8 +311,13 @@ pub fn get_reg_container(
             let parent_addr = get_cells_u8(pa_ref);
             let child_size = get_cells_u8(cs_ref);
 
-            if addr >= child_addr && (addr + size) <= (child_addr + child_size) {
-                addr = addr - child_addr + parent_addr;
+            // The entry must hold all of [addr, addr + size). Compare offsets
+            // into it rather than end addresses, which can pass 2^64.
+            let Some(offset) = addr.checked_sub(child_addr) else {
+                continue;
+            };
+            if offset <= child_size && size <= child_size - offset {
+                addr = parent_addr.checked_add(offset).ok_or(AdtError::BadValue)?;
                 break;
             }
         }
@@ -533,12 +545,19 @@ impl ADTNode {
     pub fn subnode_by_name(&self, name: &str) -> Result<&'static ADTNode, AdtError> {
         let mut c = self.first_child()?;
 
-        for _ in 0..self.child_count {
-            let prop = c.named_prop("name")?;
-            if node_names_equal(prop.str()?, name) {
-                return Ok(c);
+        for idx in 0..self.child_count {
+            // A child without a readable name cannot match; skip it as the C walkers do
+            // (adt_get_name() is NULL for it), so that later siblings stay reachable.
+            if let Ok(child_name) = c.name() {
+                if node_names_equal(child_name, name) {
+                    return Ok(c);
+                }
             }
-            c = c.next_sibling()?;
+            // Do not step past the last child: for the last node in the ADT
+            // there is nothing after it, and a miss must stay NotFound.
+            if idx + 1 < self.child_count {
+                c = c.next_sibling()?;
+            }
         }
         Err(AdtError::NotFound)
     }
@@ -576,17 +595,16 @@ impl ADTProperty {
     /// Create a Rust fat pointer to the ADTProperty at ptr.
     ///
     /// We need to do this manually since we do not know the size of
-    /// ADTProperty.value beforehand.
+    /// ADTProperty.value beforehand. The metadata of a pointer to a struct
+    /// whose last field is a slice is the length of that slice, so it is the
+    /// size of the value alone, not of the whole property.
     fn fat_ptr(ptr: *const u8) -> *mut ADTProperty {
         // SAFETY: This function is only ever called when we can guarantee that
         // ptr points to a valid ADTProperty.
         unsafe {
-            let sp: *const [u8] = core::slice::from_raw_parts(
+            let sp: *const [u8] = core::ptr::slice_from_raw_parts(
                 ptr,
-                // Size of name, size of size, size of value
-                size_of::<[c_char; 32]>()
-                    + size_of::<u32>()
-                    + core::ptr::read_unaligned(ptr.add(32) as *const u32) as usize,
+                core::ptr::read_unaligned(ptr.add(32) as *const u32) as usize,
             );
 
             sp as *mut ADTProperty
@@ -745,78 +763,95 @@ unsafe extern "C" {
     unsafe fn adt_get_size() -> c_uint;
 }
 
+/// The node at an offset the C API hands in.
+///
+/// Offsets come from C callers and may be error codes or point anywhere, so the
+/// pointer is formed with wrapping arithmetic and checked by ADTNode::from_ptr().
+fn node_at(offset: c_int) -> Result<&'static ADTNode, AdtError> {
+    let offset = usize::try_from(offset).map_err(|_| AdtError::BadOffset)?;
+    ADTNode::from_ptr(unsafe { adt }.wrapping_byte_add(offset) as *const ADTNode)
+}
+
+/// The property at an offset the C API hands in; see node_at().
+fn property_at(offset: c_int) -> Result<&'static ADTProperty, AdtError> {
+    let offset = usize::try_from(offset).map_err(|_| AdtError::BadOffset)?;
+    ADTProperty::from_ptr((unsafe { adt } as usize).wrapping_add(offset))
+}
+
+/// The C API offset of something inside the ADT.
+fn offset_of(ptr: *const u8) -> c_int {
+    (ptr as usize).wrapping_sub(unsafe { adt } as usize) as c_int
+}
+
+fn offset_or_error(res: Result<*const u8, AdtError>) -> c_int {
+    match res {
+        Ok(ptr) => offset_of(ptr),
+        Err(e) => e as c_int,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn adt_check_header(_dt: *const c_void) -> c_int {
-    unsafe {
-        match ADTNode::from_ptr(adt as *const ADTNode) {
-            Ok(_) => 0,
-            Err(e) => e as c_int,
-        }
+    match ADTNode::root() {
+        Ok(_) => 0,
+        Err(e) => e as c_int,
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn adt_first_property_offset(_dt: *const c_void, offset: c_int) -> c_int {
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-
-    let p: *const u8 = ADTNode::from_ptr(ptr)
-        .unwrap()
-        .first_property()
-        .unwrap()
-        .as_ptr();
-
-    unsafe { p.sub(adt as usize) as c_int }
+    offset_or_error(
+        node_at(offset)
+            .and_then(|n| n.first_property())
+            .map(|p| p.as_ptr()),
+    )
 }
 
-// This function has load-bearing UB on the C side... The sound Rust equivalent
-// breaks this. Recreate the UB here rather than call the new Rust function.
+/// The property after the one at `offset`. Past a node's last property this
+/// reads whatever follows (a child node header) as a property, and returns an
+/// error if that does not look like one; ADT_FOREACH_PROPERTY calls it there but
+/// does not use what it returns.
 #[no_mangle]
 pub unsafe extern "C" fn adt_next_property_offset(_dt: *const c_void, offset: c_int) -> c_int {
-    let ptr: usize = unsafe { adt.add(offset as usize) as usize };
-    let p = ADTProperty::from_ptr(ptr).unwrap();
-    unsafe {
-        p.as_ptr()
-            .add(size_of::<[c_char; 32]>())
-            .add(size_of::<u32>())
-            .add((p.size as usize + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1))
-            .sub(adt as usize) as c_int
-    }
+    offset_or_error(
+        property_at(offset)
+            .and_then(|p| p.next_property())
+            .map(|p| p.as_ptr()),
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn adt_first_child_offset(_dt: *const c_void, offset: c_int) -> c_int {
-    if offset < 0 {
-        return AdtError::BadOffset as c_int;
-    }
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    match ADTNode::from_ptr(ptr).and_then(|n| n.first_child()) {
-        Ok(child) => unsafe { child.as_ptr().sub(adt as usize) as c_int },
-        Err(e) => e as c_int,
-    }
+    offset_or_error(
+        node_at(offset)
+            .and_then(|n| n.first_child())
+            .map(|c| c.as_ptr()),
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn adt_next_sibling_offset(_dt: *const c_void, offset: c_int) -> c_int {
-    if offset < 0 {
-        return AdtError::BadOffset as c_int;
-    }
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    match ADTNode::from_ptr(ptr).and_then(|n| n.next_sibling()) {
-        Ok(sibling) => unsafe { sibling.as_ptr().sub(adt as usize) as c_int },
+    offset_or_error(
+        node_at(offset)
+            .and_then(|n| n.next_sibling())
+            .map(|s| s.as_ptr()),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn adt_get_child_count(_dt: *const c_void, offset: c_int) -> c_int {
+    match node_at(offset) {
+        Ok(n) => n.child_count as c_int,
         Err(e) => e as c_int,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn adt_get_child_count(_dt: *const c_void, offset: c_int) -> c_int {
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    ADTNode::from_ptr(ptr).unwrap().child_count as c_int
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn adt_get_property_count(_dt: *const c_void, offset: c_int) -> c_int {
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    ADTNode::from_ptr(ptr).unwrap().property_count as c_int
+    match node_at(offset) {
+        Ok(n) => n.property_count as c_int,
+        Err(e) => e as c_int,
+    }
 }
 
 #[no_mangle]
@@ -824,8 +859,7 @@ pub unsafe extern "C" fn adt_get_property_by_offset(
     _dt: *const c_void,
     offset: c_int,
 ) -> *const c_void {
-    let ptr: usize = unsafe { adt.add(offset as usize) as usize };
-    match ADTProperty::from_ptr(ptr) {
+    match property_at(offset) {
         Ok(p) => p as *const ADTProperty as *const c_void,
         Err(_) => core::ptr::null(),
     }
@@ -838,10 +872,8 @@ pub unsafe extern "C" fn adt_get_property(
     name: *const c_char,
 ) -> *const c_void {
     let strname: &str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    let n = ADTNode::from_ptr(ptr).unwrap();
 
-    match n.named_prop(strname) {
+    match node_at(offset).and_then(|n| n.named_prop(strname)) {
         Ok(p) => p.as_ptr() as *const c_void,
         Err(_) => core::ptr::null(),
     }
@@ -855,9 +887,8 @@ pub unsafe extern "C" fn adt_getprop(
     lenp: *mut c_uint,
 ) -> *const c_void {
     let strname: &str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
 
-    let p = match ADTNode::from_ptr(ptr).unwrap().named_prop(strname) {
+    let p = match node_at(offset).and_then(|n| n.named_prop(strname)) {
         Ok(prop) => prop,
         Err(_) => return core::ptr::null(),
     };
@@ -876,8 +907,7 @@ pub unsafe extern "C" fn adt_getprop_by_offset(
     namep: *mut *const c_char,
     lenp: *mut c_uint,
 ) -> *const c_void {
-    let ptr: usize = unsafe { adt.add(offset as usize) as usize };
-    let p = match ADTProperty::from_ptr(ptr) {
+    let p = match property_at(offset) {
         Ok(prop) => prop,
         Err(_) => return core::ptr::null(),
     };
@@ -903,19 +933,12 @@ pub unsafe extern "C" fn adt_setprop(
 ) -> c_int {
     let buf: &[u8];
     let strname: &str;
-    let ptr: *const ADTNode;
     unsafe {
         buf = core::slice::from_raw_parts(val as *const u8, len as usize);
         strname = CStr::from_ptr(name).to_str().unwrap();
-        ptr = adt.add(offset as usize) as *const ADTNode;
     };
 
-    let n = match ADTNode::from_ptr(ptr) {
-        Ok(node) => node,
-        Err(e) => return e as c_int,
-    };
-
-    let p = match n.named_prop_mut(strname) {
+    let p = match node_at(offset).and_then(|n| n.named_prop_mut(strname)) {
         Ok(prop) => prop,
         Err(e) => return e as c_int,
     };
@@ -933,19 +956,15 @@ pub unsafe extern "C" fn adt_subnode_offset(
     name: *const c_char,
 ) -> c_int {
     let strname: &str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
 
-    let n = match ADTNode::from_ptr(ptr) {
-        Ok(node) => node,
-        Err(e) => return e as c_int,
-    };
-
-    match n.subnode_by_name(strname) {
-        Ok(s) => unsafe { s.as_ptr().sub(adt as usize) as c_int },
-        Err(e) => e as c_int,
-    }
+    offset_or_error(
+        node_at(offset)
+            .and_then(|n| n.subnode_by_name(strname))
+            .map(|s| s.as_ptr()),
+    )
 }
 
+/// A node that cannot be read, or whose compatible list cannot, is not compatible.
 #[no_mangle]
 pub unsafe extern "C" fn adt_is_compatible(
     _dt: *const c_void,
@@ -953,11 +972,9 @@ pub unsafe extern "C" fn adt_is_compatible(
     compat: *const c_char,
 ) -> bool {
     let strcompat: &str = unsafe { CStr::from_ptr(compat).to_str().unwrap() };
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    ADTNode::from_ptr(ptr)
-        .unwrap()
-        .is_compatible(strcompat)
-        .unwrap()
+    node_at(offset)
+        .and_then(|n| n.is_compatible(strcompat))
+        .unwrap_or(false)
 }
 
 #[no_mangle]
@@ -968,14 +985,17 @@ pub unsafe extern "C" fn adt_is_compatible_at(
     index: usize,
 ) -> bool {
     let strcompat: &str = unsafe { CStr::from_ptr(compat).to_str().unwrap() };
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    ADTNode::from_ptr(ptr).unwrap().compatible(index).unwrap() == strcompat
+    // A node without that many compatible entries is simply not compatible.
+    node_at(offset).ok().and_then(|n| n.compatible(index)) == Some(strcompat)
 }
 
+/// NULL for a node that cannot be read or has no valid "name", as libfdt's fdt_get_name().
 #[no_mangle]
 pub unsafe extern "C" fn adt_get_name(_dt: *const c_void, offset: c_int) -> *const c_char {
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
-    ADTNode::from_ptr(ptr).unwrap().name().unwrap().as_ptr() as *const c_char
+    match node_at(offset).and_then(|n| n.name()) {
+        Ok(name) => name.as_ptr() as *const c_char,
+        Err(_) => core::ptr::null(),
+    }
 }
 
 #[no_mangle]
@@ -986,18 +1006,9 @@ pub unsafe extern "C" fn adt_getprop_copy(
     out: *mut c_void,
     len: c_size_t,
 ) -> c_int {
-    if offset < 0 {
-        return AdtError::BadOffset as c_int;
-    }
     let strname: &str = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-    let ptr: *const ADTNode = unsafe { adt.add(offset as usize) as *const ADTNode };
 
-    let n = match ADTNode::from_ptr(ptr) {
-        Ok(node) => node,
-        Err(e) => return e as c_int,
-    };
-
-    let p = match n.named_prop(strname) {
+    let p = match node_at(offset).and_then(|n| n.named_prop(strname)) {
         Ok(prop) => prop,
         Err(e) => return e as c_int,
     };

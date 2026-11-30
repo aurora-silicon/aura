@@ -161,8 +161,8 @@ HOST_LEAVES = r'''
 static dcp_dev_t dcp_storage, *dcp = &dcp_storage;
 static struct dcp_iboot_if iboot_storage, *iboot = &iboot_storage;
 static u64 fb_dva, fb_size;
-static bool display_is_external, display_is_dptx, display_needs_power_cycle;
-static bool display_mode_max, fb_dva_allocated;
+static bool display_is_external, display_is_dptx, display_needs_power_cycle, display_external_lit;
+static bool display_mode_max, fb_dva_allocated, display_mirroring_vram;
 static struct { struct { u64 base, stride, width, height, depth; } video; } cur_boot_args;
 static u64 boot_args_addr;
 static void *adt;
@@ -170,6 +170,8 @@ static unsigned delays;
 static int display_start_dcp(void) { return 0; }
 static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
 static int dcp_dptx_hpd(void *dptx, u32 port, bool hpd) { (void)dptx; (void)port; (void)hpd; assert(!"no DPTX on the internal panel"); return -1; }
+static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return false; }
+static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
 static int dcp_work(dcp_dev_t *d) { (void)d; return 0; }
 static void mdelay(unsigned ms) { (void)ms; delays++; }
 static u64 get_ticks(void) { return 0; }

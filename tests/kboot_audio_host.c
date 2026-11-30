@@ -5,22 +5,27 @@
  *
  *   kboot-audio-host <in.adt> <in.dtb>
  *
- * Runs kboot_audio_amp_config() and prints, for every ti,sn012776 node of the result in tree
+ * Runs kboot_audio_amp_config() and prints, for every supported amp node of the result in tree
  * order, its I2C address and its apple,bop-config, apple,amp-dcblocker-config,
  * apple,speaker-config and apple,amp-tx-zd-config ("-" when absent), one line each ("amp ..."),
  * after aura's own log lines.
  *
  * Then runs kboot_audio_speaker_id() and prints "speaker-id <value>" (/chosen/asahi,speaker-id,
  * "-" when absent) and, for every modelled GPIO pin, "gpio <address> <register>" with the
- * register as the code left it. The pins come from KBOOT_AUDIO_GPIO, a comma-separated list of
- * <address>:<register>:<pad level>. A pin's data bit reads as its pad level only while the pin
- * is an input with its input stage on; any other address is a test failure.
+ * register as the code left it.
+ *
+ * When the ADT has /arm-io/dp2hdmi-gpio0, its function-hdmi_hpd is resolved and sampled the way
+ * the display code reads it (src/adt_gpio.c) and "hpd <level>" is printed before the pins: 1, 0,
+ * -1 (not a readable input), "absent" or "unresolved". The pins come from KBOOT_AUDIO_GPIO, a
+ * comma-separated list of <address>:<register>:<pad level>. A pin's data bit reads as its pad level
+ * only while the pin is an input with its input stage on; any other address is a test failure.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "adt.h"
+#include "adt_gpio.h"
 #include "kboot_audio.h"
 #include "types.h"
 
@@ -132,6 +137,21 @@ static void print_prop(const void *dt, int node, const char *name)
         printf("%02x", v[i]);
 }
 
+static void print_amps(const void *dt, const char *compat)
+{
+    for (int node = fdt_node_offset_by_compatible(dt, -1, compat); node >= 0;
+         node = fdt_node_offset_by_compatible(dt, node, compat)) {
+        const fdt32_t *reg = fdt_getprop(dt, node, "reg", NULL);
+
+        printf("amp 0x%x", reg ? fdt32_to_cpu(reg[0]) : 0);
+        print_prop(dt, node, "apple,bop-config");
+        print_prop(dt, node, "apple,amp-dcblocker-config");
+        print_prop(dt, node, "apple,speaker-config");
+        print_prop(dt, node, "apple,amp-tx-zd-config");
+        printf("\n");
+    }
+}
+
 int main(int argc, char **argv)
 {
     size_t asz, dsz;
@@ -159,17 +179,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    for (int node = fdt_node_offset_by_compatible(dt, -1, "ti,sn012776"); node >= 0;
-         node = fdt_node_offset_by_compatible(dt, node, "ti,sn012776")) {
-        const fdt32_t *reg = fdt_getprop(dt, node, "reg", NULL);
-
-        printf("amp 0x%x", reg ? fdt32_to_cpu(reg[0]) : 0);
-        print_prop(dt, node, "apple,bop-config");
-        print_prop(dt, node, "apple,amp-dcblocker-config");
-        print_prop(dt, node, "apple,speaker-config");
-        print_prop(dt, node, "apple,amp-tx-zd-config");
-        printf("\n");
-    }
+    print_amps(dt, "ti,sn012776");
+    print_amps(dt, "ti,tas5770l");
 
     if (kboot_audio_speaker_id(dt, adt)) {
         printf("kboot_audio_speaker_id failed\n");
@@ -188,6 +199,19 @@ int main(int argc, char **argv)
         printf("speaker-id bad-length-%d\n", len);
     else
         printf("speaker-id %u\n", fdt32_to_cpu(*id));
+    int hdmi = adt_path_offset(adt, "/arm-io/dp2hdmi-gpio0");
+    if (hdmi >= 0) {
+        struct adt_gpio_pin hpd;
+        u32 cfg;
+        int r = adt_gpio_function_pin(adt, hdmi, "function-hdmi_hpd", &hpd);
+
+        if (r > 0)
+            printf("hpd absent\n");
+        else if (r < 0)
+            printf("hpd unresolved\n");
+        else
+            printf("hpd %d\n", adt_gpio_pin_sample(&hpd, &cfg));
+    }
     for (int i = 0; i < npins; i++)
         printf("gpio 0x%llx 0x%08x\n", (unsigned long long)pins[i].addr, pins[i].reg);
     return 0;
