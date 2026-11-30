@@ -8,7 +8,8 @@ Each part is built from the real source against small stand-ins:
  - afk.c's AFKv2 peer-command handling (afkv2_handle_command() and the out-of-band and reject
    paths it uses): the firmware's own service call names its request and reply buffers, which
    are in its DART;
- - dptx_port_ep.c's endpoint choice and the v27 calls whose layout differs.
+ - dptx_port_ep.c's candidate endpoints and the v27 calls whose layout differs (which candidate
+   is bound: test_dptx_port_endpoint_select.py).
 """
 
 from pathlib import Path
@@ -321,15 +322,18 @@ enum { DPTX_APCALL_SET_DRIVE_SETTINGS = 3, DPTX_APCALL_GET_DRIVE_SETTINGS = 4,
 DPTX_MAIN = r'''
 int main(void)
 {
-    bool v27;
+    u32 eps[DCP_DPTX_MAX_ENDPOINTS];
     rtkit_dev_t r = {0};
-    /* every machine that announces 0x2a keeps it, whatever else it announces */
+    /* both advertised: both are candidates, and the announcements decide */
     r.epmap[1] = BIT(0x2a - 32) | BIT(0x2c - 32);
-    assert(dcp_dptx_endpoint(&r, &v27) == 0x2a && !v27);
+    assert(dcp_dptx_endpoints(&r, eps) == 2 && eps[0] == 0x2a && eps[1] == 0x2c);
     r.epmap[1] = BIT(0x2c - 32);
-    assert(dcp_dptx_endpoint(&r, &v27) == 0x2c && v27);
+    assert(dcp_dptx_endpoints(&r, eps) == 1 && eps[0] == 0x2c);
+    r.epmap[1] = BIT(0x2a - 32);
+    assert(dcp_dptx_endpoints(&r, eps) == 1 && eps[0] == 0x2a);
+    /* neither, or no endpoint map: 0x2a, as before */
     r.epmap[1] = 0;
-    assert(dcp_dptx_endpoint(&r, &v27) == 0x2a && !v27);
+    assert(dcp_dptx_endpoints(&r, eps) == 1 && eps[0] == 0x2a);
 
     dptx_phy_t phy;
     dptx_port_t port = {.phy = &phy};
@@ -390,11 +394,11 @@ int main(void)
 
 def test_dptx_v27(tmp_path):
     source = PRELUDE + DPTX + "#define DCP_DPTX_PORT_ENDPOINT 0x2a\n" \
-        "#define DCP_DPTX_PORT_ENDPOINT_V27 0x2c\n"
-    for sig in ("static u32 dcp_dptx_endpoint(", "static u64 dptxport_call_v27("):
+        "#define DCP_DPTX_PORT_ENDPOINT_V27 0x2c\n#define DCP_DPTX_MAX_ENDPOINTS 2\n"
+    for sig in ("static int dcp_dptx_endpoints(", "static u64 dptxport_call_v27("):
         source += function("src/dcp/dptx_port_ep.c", sig)
     out = run(tmp_path, "dptx", source + DPTX_MAIN)
-    assert out.splitlines() == ["dcp-dptx: dptx-port on endpoint 0x2c (v27 layout)", "ok"], out
+    assert out.splitlines() == ["ok"], out
 
 
 def test_v27_connection_layout():
