@@ -11461,18 +11461,40 @@ static int dt_reserve_t8132_aop_windows(const char *path)
     return 0;
 }
 
+/* dt_display_transaction has an integer-only callback; the handoff is single-threaded. */
+static const char *t8132_aop_path;
+
+/*
+ * Every FDT edit of the AOP handoff, then the one hardware write, last: the DAPF is programmed
+ * only once the segments and windows are reserved, and dapf_init_t8132_halted() puts every
+ * slice back if its own read-back fails. Run as a transaction, so a failure at any step leaves
+ * neither the tree nor the DAPF half done.
+ */
+static int dt_set_t8132_aop_one(unsigned int unused)
+{
+    UNUSED(unused);
+    if (dt_reserve_asc_segments("/arm-io/aop/iop-aop-nub", NULL, t8132_aop_path, true, 0, true))
+        bail("FDT: %s: AOP firmware segments are not reserved\n", t8132_aop_path);
+    if (dt_reserve_t8132_aop_windows(t8132_aop_path))
+        bail("FDT: %s: AOP DAPF windows are not reserved\n", t8132_aop_path);
+    if (dapf_init_t8132_halted("/arm-io/dart-aop", 1))
+        bail("FDT: %s: AOP DAPF is not programmed\n", t8132_aop_path);
+    return 0;
+}
+
 /*
  * T8132: iBoot leaves the AOP halted, its DART's DAPF empty, its external code
  * (__ETEXT) in DRAM at a fixed address and its log (__OS_LOG) at a new one
  * every boot; the 27.2 firmware adds its external data (__EDATA) after
- * __ETEXT. When the OS tree asks for the AOP's handoff, program the DAPF, then
- * reserve the DRAM segments at the IOVAs the firmware uses (their remap
- * addresses: EC0p for __ETEXT and the address after it for __EDATA, the
- * physical address for __OS_LOG) and the DAPF windows. The board does not
+ * __ETEXT. When the OS tree asks for the AOP's handoff, reserve the DRAM
+ * segments at the IOVAs the firmware uses (their remap addresses: EC0p for
+ * __ETEXT and the address after it for __EDATA, the physical address for
+ * __OS_LOG) and the DAPF windows, then program the DAPF. The board does not
  * matter, only the tree's request, the halted AOP and the ADT's segments and
  * DAPF instance; the J713, J604 and J773g (whose headphone jack and speaker
  * run on the AOP) all state the same contract. Without all of it the firmware
- * cannot run, so on any failure the AOP is disabled.
+ * cannot run, so on any failure the AOP is disabled, as it is when the tree
+ * enables the AOP without asking for the handoff.
  */
 static int dt_set_t8132_aop(const char *path)
 {
@@ -11498,16 +11520,11 @@ static int dt_set_t8132_aop(const char *path)
         goto disable;
     }
 
-    if (dapf_init_t8132_halted("/arm-io/dart-aop", 1)) {
-        why = "its DAPF is not programmed";
-        goto disable;
-    }
-    if (dt_reserve_asc_segments("/arm-io/aop/iop-aop-nub", NULL, path, true, 0, true)) {
-        why = "its firmware segments are not reserved";
-        goto disable;
-    }
-    if (dt_reserve_t8132_aop_windows(path)) {
-        why = "its DAPF windows are not reserved";
+    t8132_aop_path = path;
+    int ret = dt_display_transaction(dt_set_t8132_aop_one, 0);
+    t8132_aop_path = NULL;
+    if (ret) {
+        why = "its handoff is incomplete";
         goto disable;
     }
 
@@ -14828,6 +14845,12 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_mtp_dma_window())
         return -1;
+    /*
+     * Before dt_set_isp(): on a Mac with no ISP in its ADT that disables the ISP but not its
+     * DARTs, and this rule leaves an ISP that is already disabled as it is.
+     */
+    if (dt_disable_t8132_absent_isp(dt))
+        printf("FDT: T8132 absent-ISP rule failed; the ISP nodes stay as the tree has them\n");
     if (dt_set_isp())
         return -1;
     dt_set_j713_isp();
