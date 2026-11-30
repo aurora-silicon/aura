@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import re
+import subprocess
 
 SOURCE = (Path(__file__).resolve().parents[2] / "src/kboot.c").read_text()
 
@@ -56,3 +57,77 @@ def test_os_log_rule_keyed_on_the_segment_flag():
     rule = at[at.rindex("if (", 0, at.index('"apple,dcp-os-log"')):at.index('"apple,dcp-os-log"')]
     assert "chip_id" not in rule
     assert '!strncmp(fdt_path, "dcp", 3) && seg->unk == 0xa' in rule
+
+
+def test_os_log_rule_needs_the_log_to_run_at_its_physical_address():
+    at = definition("static int dt_reserve_asc_segments_at(")
+    assert "seg->unk == 0xa && seg->remap == seg->phys" in at
+
+
+def test_dram_bounds_are_exact_and_checked():
+    one = definition("static int dt_set_t8152_dcp_handoff_one(unsigned int unused)")
+    # dt_t8152_dram(): exact u64 widths, non-zero size, no wrap.
+    assert "dt_t8152_dram(&dram_start, &dram_size)" in one
+    assert '"dram-base"' not in one and "dram_start + dram_size" not in one
+    assert "t8152_dcp_bad_segment(segments, count, dram_start, dram_size)" in one
+    dram = definition("static int dt_t8152_dram(u64 *dram, u64 *size)\n{")
+    assert '"dram-base", dram) != 8' in dram and '"dram-size", size) != 8' in dram
+    assert "*dram > UINT64_MAX - *size" in dram
+
+
+def test_segment_extents(tmp_path):
+    header = (Path(__file__).resolve().parents[2] / "src/adt.h").read_text()
+    start = header.index("struct adt_segment_ranges {")
+    layout = header[start:header.index("} PACKED;", start) + len("} PACKED;")]
+    helper = SOURCE[SOURCE.index("static int t8152_dcp_bad_segment("):]
+    helper = helper[:helper.index("\n}\n") + 3]
+    harness = r'''
+#include <assert.h>
+#include <stdint.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+#define PACKED __attribute__((packed))
+#define SZ_16K 0x4000ULL
+#define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((u64)(a) - 1))
+''' + layout + "\n" + helper + r'''
+#define TB 0x10000000000ULL
+#define SEG(p, r, s) ((struct adt_segment_ranges){.phys = (p), .remap = (r), .size = (s)})
+int main(void)
+{
+    struct adt_segment_ranges s[2];
+    u64 base = TB, size = 0x100000000ULL;
+    /* Whole segments inside DRAM, including one that ends exactly at its top. */
+    s[0] = SEG(TB, TB, 0x8000);
+    s[1] = SEG(TB + size - 0x4000, 0x10000000000ULL, 0x4000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == -1);
+    /* Past the end, by one page. */
+    s[1] = SEG(TB + size - 0x4000, TB, 0x8000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 1);
+    /* Below the start. */
+    s[1] = SEG(TB - 0x4000, TB, 0x4000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 1);
+    /* Larger than DRAM. */
+    s[1] = SEG(TB, TB, 0xffffc000u);
+    assert(t8152_dcp_bad_segment(&s[1], 1, base, 0x4000) == 0);
+    /* phys + size and remap + size wrap. */
+    s[1] = SEG(0xffffffffffffc000ULL, TB, 0x8000);
+    assert(t8152_dcp_bad_segment(s, 2, 0, UINT64_MAX) == 1);
+    s[1] = SEG(TB, 0xffffffffffffc000ULL, 0x8000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 1);
+    /* Unaligned, and empty. */
+    s[1] = SEG(TB + 0x1000, TB, 0x4000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 1);
+    s[1] = SEG(TB, TB + 0x1000, 0x4000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 1);
+    s[1] = SEG(TB, TB, 0);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 1);
+    /* The first bad one is reported. */
+    s[0] = SEG(TB - 0x4000, TB, 0x4000);
+    assert(t8152_dcp_bad_segment(s, 2, base, size) == 0);
+    return 0;
+}
+'''
+    binary = tmp_path / "t8152-dcp-segments"
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-",
+                    "-o", str(binary)], input=harness, text=True, check=True)
+    subprocess.run([str(binary)], check=True)

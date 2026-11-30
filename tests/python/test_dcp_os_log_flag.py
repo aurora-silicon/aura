@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The DCP OS-log rule is keyed on the segment's own flag (0xa), on every chip."""
+"""The DCP OS-log rule is keyed on the segment itself (flag 0xa, remap == phys), on every chip."""
 
 from pathlib import Path
 import subprocess
@@ -70,25 +70,35 @@ static int fdt_setprop_empty(void *tree, int node, const char *name)
 ''' + firmware + r'''
 int main(void)
 {
-    /* The flags-0xa segment of any DCP, on a chip no list names: RAM only, marked, no IOVA. */
     static const u32 chips[] = {0x8103, 0x8112, 0x6020, 0x8122, T6030, T8132, 0x8152};
     for (unsigned int i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
         chip_id = chips[i];
+        /* A flags-0xa DCP segment that runs at its physical address: RAM only, marked, no IOVA. */
         segment.unk = 0xa;
+        segment.remap = segment.phys;
         mappings = links = os_logs = 0;
-        assert(!dt_reserve_asc_firmware("/arm-io/dcp", NULL, "dcp", false, 0));
+        assert(!dt_reserve_asc_firmware("/arm-io/dcp", NULL, "dcp", true, 0));
         assert(os_logs == 1 && !mappings && links == 1);
         mappings = links = os_logs = 0;
-        assert(!dt_reserve_asc_firmware("/arm-io/dcpext0", NULL, "dcpext0", false, 0));
+        assert(!dt_reserve_asc_firmware("/arm-io/dcpext0", NULL, "dcpext0", true, 0));
         assert(os_logs == 1 && !mappings && links == 1);
+        /* A flags-0xa DCP segment with a real remap keeps its mapping. */
+        segment.remap = 0x20000000;
+        mappings = links = os_logs = 0;
+        assert(!dt_reserve_asc_firmware("/arm-io/dcp", NULL, "dcp", true, 0));
+        assert(!os_logs && mappings == 1 && links == 1);
+        mappings = links = os_logs = 0;
+        assert(!dt_reserve_asc_firmware("/arm-io/dcpext0", NULL, "dcpext0", true, 0));
+        assert(!os_logs && mappings == 1 && links == 1);
         /* Any other DCP segment, and a flags-0xa segment of another coprocessor, is mapped. */
+        segment.remap = segment.phys;
         segment.unk = 2;
         mappings = links = os_logs = 0;
-        assert(!dt_reserve_asc_firmware("/arm-io/dcp", NULL, "dcp", false, 0));
+        assert(!dt_reserve_asc_firmware("/arm-io/dcp", NULL, "dcp", true, 0));
         assert(!os_logs && mappings == 1 && links == 1);
         segment.unk = 0xa;
         mappings = links = os_logs = 0;
-        assert(!dt_reserve_asc_firmware("/arm-io/isp", NULL, "isp", false, 0));
+        assert(!dt_reserve_asc_firmware("/arm-io/isp", NULL, "isp", true, 0));
         assert(!os_logs && mappings == 1 && links == 1);
     }
     return 0;

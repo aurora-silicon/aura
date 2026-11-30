@@ -5051,11 +5051,14 @@ static int dt_reserve_asc_segments_at(int fdt_node, const char *adt_path, const 
 
         /*
          * The OS log segment (flags 0xa) of a display coprocessor, internal or
-         * external, runs at its physical address and is not reached through the
-         * DART: reserve its RAM, marked as such, without an IOMMU mapping. The
-         * segment's own flag selects this, on every chip.
+         * external, whose descriptor says it runs at its physical address (remap
+         * equal to phys) is not reached through the DART: reserve its RAM, marked
+         * as such, without an IOMMU mapping. The segment itself selects this, on
+         * every chip. A flags-0xa segment with a real remap keeps its mapping (a
+         * T8142 __OS_LOG can have a live DART alias, see
+         * dt_reserve_m5_display_segments()).
          */
-        if (!strncmp(fdt_path, "dcp", 3) && seg->unk == 0xa)
+        if (!strncmp(fdt_path, "dcp", 3) && seg->unk == 0xa && seg->remap == seg->phys)
             ret = fdt_setprop_empty(dt, mem_node, "apple,dcp-os-log");
         else
             ret = dt_device_set_reserved_mem(mem_node, node_name, dev_phandle, iova, seg_size);
@@ -9481,27 +9484,46 @@ static int dt_set_status_okay_iommu(const char *alias)
     return 0;
 }
 
+static int dt_t8152_dram(u64 *dram, u64 *size);
+
+/*
+ * Every firmware segment whole inside DRAM [dram_start, dram_start + dram_size), 16K-aligned at
+ * both its physical and its remap address, with neither end wrapping. Returns the index of the
+ * first segment that is not, or -1 when all are.
+ */
+static int t8152_dcp_bad_segment(const struct adt_segment_ranges *segments, u32 count,
+                                 u64 dram_start, u64 dram_size)
+{
+    for (u32 i = 0; i < count; i++) {
+        u64 phys = segments[i].phys, remap = segments[i].remap;
+        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
+        if (!size || (phys | remap) & (SZ_16K - 1) || phys > UINT64_MAX - size ||
+            remap > UINT64_MAX - size || phys < dram_start || size > dram_size ||
+            phys - dram_start > dram_size - size)
+            return i;
+    }
+    return -1;
+}
+
 /* Runs in dt_display_transaction(): a failure at any step discards every edit it made. */
 static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
 {
     (void)unused;
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
-    int chosen = adt_path_offset(adt, "/chosen");
     u64 dram_start, dram_size;
     u32 len;
-    if (nub < 0 || chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram_start) < 0 ||
-        ADT_GETPROP(adt, chosen, "dram-size", &dram_size) < 0 || !dram_size)
-        bail("FDT: T8152 DCP: missing ADT nub or DRAM bounds\n");
+    if (nub < 0)
+        bail("FDT: T8152 DCP: missing ADT nub\n");
+    /* Exact u64 dram-base and dram-size, non-zero, not wrapping. */
+    if (dt_t8152_dram(&dram_start, &dram_size))
+        return -1;
     const struct adt_segment_ranges *segments = adt_getprop(adt, nub, "segment-ranges", &len);
     if (!segments || !len || len % sizeof(*segments) || len / sizeof(*segments) > 32)
         bail("FDT: T8152 DCP: invalid segment-ranges\n");
     u32 count = len / sizeof(*segments);
-    for (u32 i = 0; i < count; i++) {
-        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
-        if (!size || (segments[i].phys | segments[i].remap) & (SZ_16K - 1) ||
-            segments[i].phys < dram_start || segments[i].phys + size > dram_start + dram_size)
-            bail("FDT: T8152 DCP: invalid segment %u\n", i);
-    }
+    int bad = t8152_dcp_bad_segment(segments, count, dram_start, dram_size);
+    if (bad >= 0)
+        bail("FDT: T8152 DCP: invalid segment %d\n", bad);
 
     u64 dart_dcp, dart_dcp_size, dart_disp0, dart_disp0_size;
     if (t8152_dcp_dart("/arm-io/dart-dcp", &dart_dcp, &dart_dcp_size) ||
