@@ -735,7 +735,8 @@ static bool rtkit_iop_wait_was_silent(const rtkit_dev_t *rtk, bool timed_out, u3
  * endpoint map is answered as macOS does after a wake (bit 1 added to every part but the last,
  * the last masked by warm_last_mask) and no endpoint is started again.
  */
-static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask)
+static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask,
+                                bool wait_ap)
 {
     struct asc_message msg;
 
@@ -905,7 +906,7 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         return false;
     }
 
-    if (timeout_usec &&
+    if (wait_ap &&
         !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP", NULL))
         return false;
 
@@ -943,7 +944,21 @@ bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st)
 
 bool rtkit_boot(rtkit_dev_t *rtk)
 {
-    return rtkit_boot_internal(rtk, 0, false, 0);
+    return rtkit_boot_internal(rtk, 0, false, 0, false);
+}
+
+/*
+ * rtkit_boot() with the IOP power report bounded: a firmware that says HELLO and then nothing
+ * fails the start rather than hanging it. Nothing else changes: the AP power state isn't waited
+ * for, and later calls keep their default timeouts.
+ */
+bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec)
+{
+    if (!iop_timeout_usec) {
+        rtkit_printf("bounded boot requires a nonzero timeout\n");
+        return false;
+    }
+    return rtkit_boot_internal(rtk, iop_timeout_usec, false, 0, false);
 }
 
 /*
@@ -956,7 +971,7 @@ bool rtkit_boot(rtkit_dev_t *rtk)
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask)
 {
     rtk->inherited = true;
-    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask);
+    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask, true);
 }
 
 /* Boot the IOP, or adopt the session of one a previous stage left running. Such
@@ -987,7 +1002,7 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
     }
 
     rtk->timeout_usec = timeout_usec;
-    return rtkit_boot_internal(rtk, timeout_usec, false, 0);
+    return rtkit_boot_internal(rtk, timeout_usec, false, 0, true);
 }
 
 /* The last start failed because the firmware sent no HELLO: it never answered at all. */

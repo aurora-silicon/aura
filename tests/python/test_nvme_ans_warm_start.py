@@ -135,7 +135,10 @@ static bool rtkit_no_hello(const rtkit_dev_t *r) { return no_hello; }
 static bool rtkit_silent_after_power_wait(rtkit_dev_t *r) { return no_report; }
 static bool rtkit_can_recv(rtkit_dev_t *r) { return late_message; }
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { if (@OWN@) why = "buffers"; return @OWN@; }
-static void rtkit_stop(rtkit_dev_t *r) {}
+/* Order of the stop: the CPU first, then the drain (rtkit_stop()). */
+static bool cpu_stopped, drained_before_stop;
+static void asc_cpu_stop(asc_dev_t *a) { cpu_stopped = true; }
+static void rtkit_stop(rtkit_dev_t *r) { drained_before_stop |= !cpu_stopped; }
 static void rtkit_free(rtkit_dev_t *r) {}
 static rtkit_dev_t *rtkit_init(const char *n, asc_dev_t *a, void *m, void *h, sart_dev_t *s, bool f)
 { return &rtkit; }
@@ -152,8 +155,9 @@ static int poll32(u64 a, u32 m, u32 v, unsigned t)
 int main(void)
 {
     bool ok = nvme_ans_power_on();
-    printf("%s drained=%d boots=%d resets=%d cycles=%d%s%s\n", ok ? "ok" : "fail", drained, boots,
-           resets, cycles, ok ? "" : " why=", ok ? "" : why);
+    printf("%s drained=%d boots=%d resets=%d cycles=%d%s%s%s\n", ok ? "ok" : "fail", drained, boots,
+           resets, cycles, ok ? "" : " why=", ok ? "" : why,
+           drained_before_stop ? " DRAINED-BEFORE-STOP" : "");
     return 0;
 }
 '''

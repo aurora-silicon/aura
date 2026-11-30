@@ -597,6 +597,8 @@ static bool nvme_ans_start_cold(void)
 
 /* The last failed start said HELLO and then went quiet (nvme_ans_silent()). */
 static bool nvme_ans_went_quiet;
+/* nvme_ans_reset_for_start() got as far as stopping ANS's CPU. */
+static bool nvme_ans_stopped_for_reset;
 
 /*
  * Stop ANS's CPU and reset ANS alone through PMGR, after a power cycle of ANS and its PCIe block
@@ -615,6 +617,14 @@ static bool nvme_ans_reset_for_start(bool power_cycle)
         printf("nvme: ANS sent a message before its reset; not resetting it\n");
         return false;
     }
+    /*
+     * The CPU is stopped right after that look, and only then is the mailbox drained
+     * (rtkit_stop()): nothing it sent before the stop is dropped without being looked at.
+     */
+    asc_cpu_stop(nvme_asc);
+    nvme_ans_stopped_for_reset = true;
+    if (rtkit_can_recv(nvme_rtkit))
+        printf("nvme: ANS sent a message as it was stopped; resetting it\n");
     rtkit_stop(nvme_rtkit);
     rtkit_free(nvme_rtkit);
     nvme_rtkit = NULL;
@@ -731,6 +741,118 @@ static bool nvme_exec_io_write(struct nvme_command *cmd, const char *what)
 bool nvme_io_failed(void)
 {
     return nvme_reboot_required || ioq.failed || adminq.failed;
+}
+
+/* Nothing at all arrives in ANS's mailbox for this long; it is only looked at, never read. */
+static bool nvme_ans_mailbox_stays_empty(u32 usec)
+{
+    u64 timeout = timeout_calculate(usec);
+
+    while (!timeout_expired(timeout))
+        if (rtkit_can_recv(nvme_rtkit))
+            return false;
+    return true;
+}
+
+#define NVME_ANS_RESET_GRACE_US (500 * 1000)
+
+/*
+ * One failed start of ANS running from iBoot, made again from a reset: only when the firmware sent
+ * no HELLO, or HELLO and then nothing at all, the start granted it no buffers, and nothing arrives
+ * in the mailbox for another 0.5 s (a late HELLO stays queued and stops the reset; a start that
+ * went quiet already had that grace in rtkit_silent_after_power_wait()). Without this the boot
+ * stops with NVMe down, and the reboot that follows resets ANS as well.
+ */
+static bool nvme_ans_running_may_reset(void)
+{
+    if (!nvme_ans_silent()) {
+        printf("nvme: ANS answered but didn't finish its start; not resetting it\n");
+        return false;
+    }
+    if (rtkit_has_owned_buffers(nvme_rtkit)) {
+        printf("nvme: the failed start granted ANS buffers; not starting it again\n");
+        return false;
+    }
+    if (!nvme_ans_went_quiet && !nvme_ans_mailbox_stays_empty(NVME_ANS_RESET_GRACE_US)) {
+        printf("nvme: ANS sent a message after its failed start; not resetting it\n");
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Post-M4, ANS running from iBoot: its one RTKit handshake, with the IOP power report bounded as a
+ * start from off has it, so a firmware that says HELLO and then nothing fails rather than hangs.
+ *
+ * A start that nvme_ans_running_may_reset() lets go again is made from a reset of ANS alone, cold,
+ * as iBoot starts it at every boot, then once more after a power cycle of ANS and its PCIe block
+ * (nvme_ans_reset_for_start(), with iBoot's SART entries put back). A cold start asks this stage
+ * for new buffers, so nothing iBoot gave the firmware is used after the reset. *reset_taken says
+ * whether ANS's CPU was stopped for a reset: a failure after that keeps the queues and needs a
+ * reboot. A session that started from a reset is handed on as one that came running, like
+ * iBoot's, which was also started cold.
+ */
+static bool nvme_ans_boot_running(bool *reset_taken)
+{
+    *reset_taken = false;
+#ifdef NVME_TEST_RUNNING_FALLBACK
+    /*
+     * Test builds only: the reset path on a healthy ANS. No handshake; iBoot's session is idled
+     * instead, and reset only once the firmware acknowledged the idle.
+     */
+    printf("nvme: test build: idling running ANS instead of its handshake\n");
+    if (!rtkit_idle(nvme_rtkit)) {
+        printf("nvme: test build: ANS didn't acknowledge idle; not resetting it\n");
+        return false;
+    }
+    bool started = false;
+#else
+    bool started = rtkit_boot_bounded(nvme_rtkit, NVME_ANS_COLD_TIMEOUT_US);
+#endif
+    if (started) {
+        nvme_boot_ticks = get_ticks();
+        if (poll32(nvme_base + NVME_BOOT_STATUS, 0xffffffff, NVME_BOOT_STATUS_OK, USEC_PER_SEC) <
+            0) {
+            printf("nvme: ANS did not boot correctly.\n");
+            return false;
+        }
+        return true;
+    }
+#ifndef NVME_TEST_RUNNING_FALLBACK
+    if (!nvme_ans_running_may_reset())
+        return false;
+#endif
+
+    /* iBoot's entries, put back after each reset; never reported as ANS powered off. */
+    nvme_sart_saved_cnt = sart_get_entries(nvme_sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
+    for (int attempt = 0; attempt < 2; attempt++) {
+        printf("nvme: running ANS didn't start (CPU status 0x%x); %s\n", asc_cpu_status(nvme_asc),
+               attempt ? "power-cycling and resetting it" : "resetting it");
+        if (attempt && !nvme_ans_running_may_reset())
+            break;
+        /* Last look just before the stop, which would discard a late HELLO. */
+        if (rtkit_can_recv(nvme_rtkit)) {
+            printf("nvme: ANS sent a message before its reset; not resetting it\n");
+            break;
+        }
+        /* nvme_ans_reset_for_start() looks once more, right before its stop, for both cases. */
+        nvme_ans_went_quiet = true;
+        nvme_ans_stopped_for_reset = false;
+        bool reset = nvme_ans_reset_for_start(attempt > 0);
+        *reset_taken = *reset_taken || nvme_ans_stopped_for_reset;
+        if (!reset)
+            break;
+        if (nvme_ans_start_cold()) {
+            nvme_boot_ticks = get_ticks();
+            /* The snapshot was for the resets only: ANS runs, and only a power-off saves it. */
+            nvme_sart_saved_cnt = 0;
+            printf("nvme: ANS started from a reset\n");
+            return true;
+        }
+    }
+    nvme_sart_saved_cnt = 0;
+    printf("nvme: ANS didn't start from a reset; reboot required\n");
+    return false;
 }
 
 bool nvme_init(void)
@@ -911,6 +1033,13 @@ bool nvme_init(void)
         /* An older stage's running session is shut down first, as that stage should have. */
         if ((earlier && !nvme_ans_power_off()) || !nvme_ans_power_on())
             goto out_preserve;
+    } else if (nvme_type == NVME_T8132 && !nvme_secure_regs) {
+        bool reset_taken;
+        if (!nvme_ans_boot_running(&reset_taken)) {
+            if (reset_taken)
+                goto out_preserve;
+            goto out_shutdown;
+        }
     } else {
         if (!rtkit_boot(nvme_rtkit))
             goto out_rtkit;
