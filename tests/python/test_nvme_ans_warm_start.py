@@ -140,8 +140,9 @@ static bool cpu_stopped, drained_before_stop;
 static void asc_cpu_stop(asc_dev_t *a) { cpu_stopped = true; }
 static void rtkit_stop(rtkit_dev_t *r) { drained_before_stop |= !cpu_stopped; }
 static void rtkit_free(rtkit_dev_t *r) {}
+/* A fresh RTKit instance is a fresh start: the stop order is checked again for it. */
 static rtkit_dev_t *rtkit_init(const char *n, asc_dev_t *a, void *m, void *h, sart_dev_t *s, bool f)
-{ return &rtkit; }
+{ cpu_stopped = false; return &rtkit; }
 static int pmgr_reset_held(int die, const char *name)
 { if (!strcmp(name, "ANS2")) return -1; resets++; if (@RST@) why = "reset"; return @RST@; }
 static int poll32(u64 a, u32 m, u32 v, unsigned t)
