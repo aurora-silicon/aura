@@ -94,6 +94,8 @@ bool sptm_virt_heap_window(u64 *base, u64 *limit);
 
 /* Host entry points, called over the proxy. */
 int sptm_virt_place(struct sptm_virt_placement *out);
+/* sptm_virt_place's floor above the ranges armed on the secondaries (pure, host-tested) */
+u64 sptm_virt_secondary_floor(u64 base, u64 end, const u64 ranges[][2], unsigned n);
 /* iBoot's end of managed RAM (the carve-out map's region-id-24), or 0 */
 u64 sptm_virt_iboot_end(void);
 int sptm_virt_load(u64 sptm_entry, u64 handoff);

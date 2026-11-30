@@ -8,6 +8,7 @@
 #include "sptm_virt.h"
 #include "adt.h"
 #include "cpu_regs.h"
+#include "ctxr_exec.h"
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "fb.h"
@@ -262,16 +263,57 @@ bool sptm_virt_heap_window(u64 *base, u64 *limit)
     return true;
 }
 
+/*
+ * The guest's RAM starts above every range iBoot left armed on the secondaries for this boot
+ * object. At EL1 a secondary takes an instruction abort to EL2 (ESR 0x8200000c) on any fetch
+ * inside a CTXR window (docs/macho-boot-object.md), and it can't write inside CTRR_C or CTRR_D.
+ * CTXR_D spans the whole padded boot object, ~150 MiB on the J616s. Enrolled, iBoot's
+ * top_of_kernel_data lifted the floor past it. A chainloaded aura inherits a top in Stage 1's high
+ * heap, which the floor ignores, and the guest landed inside: SPTM's reset vector faulted on every
+ * secondary and XNU panicked "cpu 0 failed to boot" (J616s, 2026-11-30).
+ * ranges: n [start, end) pairs, end 0 if unarmed. Returns the raised base (32 MiB aligned, as
+ * SPTM maps its window), base itself if no range reaches above it, 0 if too little is left.
+ */
+u64 sptm_virt_secondary_floor(u64 base, u64 end, const u64 ranges[][2], unsigned n)
+{
+    u64 floor = base;
+
+    for (unsigned i = 0; i < n; i++)
+        if (ranges[i][1] > ranges[i][0] && ranges[i][1] > floor && ranges[i][0] < end)
+            floor = ranges[i][1];
+    if (floor == base)
+        return base;
+    floor = ALIGN_UP(floor, SZ_32M);
+    if (floor >= end || end - floor <= (64UL << 20))
+        return 0; /* nothing sensible left to manage */
+    return floor;
+}
+
 __attribute__((used, retain)) int sptm_virt_place(struct sptm_virt_placement *out)
 {
     struct sptm_virt_layout l;
+    static const enum ctxr_range armed[] = {CTXR_RANGE_A, CTXR_RANGE_B, CTXR_RANGE_C,
+                                            CTXR_RANGE_D, CTRR_RANGE_C, CTRR_RANGE_D};
+    u64 ranges[ARRAY_SIZE(armed)][2];
 
     if (!out || !sptm_virt_requested())
         return -1;
     memset(out, 0, sizeof(*out));
     if (sptm_virt_layout(&l) < 0 || sptm_virt_gl_alloc() < 0)
         return -1;
-    out->managed_base = l.managed_base;
+    for (unsigned i = 0; i < ARRAY_SIZE(armed); i++)
+        if (!ctxr_range(armed[i], &ranges[i][0], &ranges[i][1]))
+            ranges[i][0] = ranges[i][1] = 0;
+    u64 base = sptm_virt_secondary_floor(l.managed_base, l.managed_end, ranges, ARRAY_SIZE(armed));
+    if (!base) {
+        printf("SPTM-virt: the secondaries' CTXR/CTRR ranges leave no room to manage\n");
+        return -1;
+    }
+    if (base != l.managed_base)
+        printf("SPTM-virt: managed window raised 0x%lx -> 0x%lx, above the secondaries' "
+               "CTXR/CTRR ranges\n",
+               l.managed_base, base);
+    out->managed_base = base;
     out->managed_end = l.managed_end;
     return 0;
 }
