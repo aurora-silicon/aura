@@ -9832,7 +9832,7 @@ AURA_XTEXT static void dt_mark_m4_dcp_ready(bool fw27_clocks)
         printf("FDT: M4 DCP firmware marked ready for display DART adoption\n");
 }
 
-/* A headless T8132's fixed HDMI port is connected to the main DCP on qualified older firmware. */
+/* A headless T8132's fixed HDMI port: the tree's DCP connector says HDMI-A. */
 static bool dt_dcp_is_hdmi(int dcp_node)
 {
     int len;
@@ -9861,10 +9861,14 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
     if (disp0 < 0 || hdmi != external)
         bail("FDT: device tree and ADT disagree about the native DCP output\n");
 
-    /* The old main-DCP HDMI contract is qualified on 26.6.2 only. */
-    if (hdmi && os_firmware.version != V26_6_2) {
+    /*
+     * Firmware 27 drives the HDMI port from the external processors (dt_set_dcpext_handoff()),
+     * chosen by the one firmware-27 rule (dt_dcp_fw_clocks()); the main DCP drives it only on
+     * older firmware. The tree is left as it is for the external handoff.
+     */
+    if (hdmi && dt_dcp_fw_clocks()) {
         *internal = DCP_INTERNAL_NO_PANEL;
-        printf("FDT: HDMI main-DCP path requires firmware 26.6.2; deferring to external processors\n");
+        printf("FDT: HDMI DCP on firmware 27: deferring to the external processors\n");
         return 0;
     }
 
@@ -9951,8 +9955,9 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
 
     /* Complete: the maps, and the clocks firmware 27 needs (the kernel admits on them). */
     dcp_node = fdt_path_offset(dt, "dcp");
-    if (!hdmi && maps && (!dt_dcp_fw_clocks() ||
-                          (dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL))))
+    if (!hdmi && maps &&
+        (!dt_dcp_fw_clocks() ||
+         (dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL))))
         *internal = DCP_INTERNAL_COMPLETE;
 
     printf("FDT: M4 DCP firmware mappings published%s; display device status unchanged\n",

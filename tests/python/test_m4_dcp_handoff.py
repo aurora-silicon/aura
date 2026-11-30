@@ -578,10 +578,15 @@ int main(int argc, char **argv)
         for (unsigned k = 0; k < ARRAY_SIZE(panels); k++)
             handed_over(panels[k], others[i], panels[k]->native);
 
-    /* Main-DCP HDMI is qualified only on 26.6.2; firmware 27 defers to #536. */
+    /*
+     * Main-DCP HDMI on firmware before 27 (the dt_dcp_fw_clocks() rule, no version list);
+     * firmware 27 defers to the external processors and leaves the tree as it was.
+     */
     struct board mini = j773g, mini272 = j773g_272;
     mini.hdmi = mini272.hdmi = true;
     handed_over(&mini, V26_6_2, false);
+    handed_over(&mini, V26_6, false);
+    handed_over(&mini, V26_5, false);
     deferred_hdmi(&mini272, V27_2);
     save("j773g-27.2-deferred-to-dcpext");
     deferred_hdmi(&mini272, V27_0);
@@ -739,11 +744,12 @@ int main(int argc, char **argv)
     assert "device tree and ADT disagree" in result.stdout
     assert "HDMI DCP already has memory-region" in result.stdout
     # The line a hardware boot is judged by: once per HDMI handoff, never for a panel Mac.
-    assert result.stdout.count("published (HDMI DCP, external disp0)") == 20
+    assert result.stdout.count("published (HDMI DCP, external disp0)") == 22
     assert result.stdout.count("M4 HDMI display frontend regions refused; DCP mappings kept") == 15
-    assert result.stdout.count("M4 HDMI DISP0 SID0/SID16 mappings and framebuffer") == 5
-    assert result.stdout.count("HDMI main-DCP path requires firmware 26.6.2") == 4
-    # The firmware pin is intentional; no board name decides the handoff.
+    assert result.stdout.count("M4 HDMI DISP0 SID0/SID16 mappings and framebuffer") == 7
+    assert result.stdout.count("HDMI DCP on firmware 27: deferring to the external processors") == 4
+    # Firmware 27 is told apart by the one firmware-27 rule, with no version pin and no board name.
     handoff = function(kboot, "dt_set_m4_dcp_handoff")
     assert not re.search(r"check_compatible\(dt, 0,", handoff)
-    assert "os_firmware.version != V26_6_2" in handoff
+    assert "hdmi && dt_dcp_fw_clocks()" in handoff
+    assert not re.search(r"\bV2[67]_\w+", handoff)
