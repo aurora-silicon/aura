@@ -29,7 +29,12 @@
 #define CPU_REG_CLUSTER GENMASK(10, 8)
 #define CPU_REG_DIE     GENMASK(14, 11)
 
-#define SMP_SHARED __attribute__((section(".data.smp_shared")))
+/*
+ * State a core reads with its MMU off or uncached (start.S, the spin table, the S2R mailbox):
+ * its own 16 KiB pages, mapped uncached (memory.c), in .bss and not in the file. Everything here
+ * starts as zero (_start_c clears .bss) except what smp_shared_init() sets.
+ */
+#define SMP_SHARED __attribute__((section(".bss.smp_shared")))
 
 #define RVBAR_LOCK BIT(0)
 #define RVBAR_ADDR GENMASK(47, 12)
@@ -91,13 +96,13 @@ static int smp_alloc_stacks(void)
 }
 #endif
 
-static bool wfe_mode SMP_SHARED = false;
+static bool wfe_mode SMP_SHARED;
 
 static int target_cpu SMP_SHARED;
 static int cpu_nodes[MAX_CPUS];
 static struct spin_table spin_table_image[MAX_CPUS] SMP_SHARED;
 /* T8142 moves it out of the boot object (smp_t8142_block_init) */
-static struct spin_table *spin_table SMP_SHARED = spin_table_image;
+static struct spin_table *spin_table SMP_SHARED;
 
 struct cpu_info {
     bool valid;
@@ -147,9 +152,7 @@ struct smp_reset_stack {
     u64 stack;
 };
 
-struct smp_reset_stack smp_reset_stacks[MAX_CPUS] SMP_SHARED = {
-    [0 ... MAX_CPUS - 1] = {.mpidr = ~0ULL, .stack = 0},
-};
+struct smp_reset_stack smp_reset_stacks[MAX_CPUS] SMP_SHARED;
 
 extern u8 _vectors_start[0];
 
@@ -157,7 +160,7 @@ extern u8 _vectors_start[0];
  * macOS 27.0 iBoot locks CTRR_D over the whole boot object for the T8142 secondaries: they may
  * run aura's code there, but every store of theirs into it faults, with the MMU on or off. Their
  * stacks and the spin table live in one heap block above it instead, uncached like
- * .data.smp_shared, and kboot keeps that block from the OS (smp_secondary_block()).
+ * the SMP_SHARED pages, and kboot keeps that block from the OS (smp_secondary_block()).
  */
 static u8 *t8142_block SMP_SHARED;
 static size_t t8142_block_size;
@@ -234,9 +237,22 @@ static int smp_t8142_block_init(int cpus)
 
 extern u8 _stack_bot[0];
 extern char _stack_top[], _data_start[], _bss_end[];
-int boot_cpu_idx SMP_SHARED = -1;
-u64 boot_cpu_mpidr SMP_SHARED = 0;
+int boot_cpu_idx SMP_SHARED;
+u64 boot_cpu_mpidr SMP_SHARED;
 static u64 installed_relay SMP_SHARED;
+
+/*
+ * The SMP_SHARED values that do not start as zero. _start_c calls this right after it clears
+ * .bss, before anything reads them: no boot CPU yet, the spin table in this image (T8142 moves it
+ * later), and no reset stack entry (an MPIDR of zero is a real core's, ~0 is none).
+ */
+void smp_shared_init(void)
+{
+    boot_cpu_idx = -1;
+    spin_table = spin_table_image;
+    for (int i = 0; i < MAX_CPUS; i++)
+        smp_reset_stacks[i].mpidr = ~0ULL;
+}
 
 /* Absolute reset-vector relay for a relocated T8152 image. */
 #define SMP_VENEER_LDR 0x58000050u
