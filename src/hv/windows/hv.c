@@ -46,7 +46,7 @@
  * fast path in hv_exc_sync(), which does not take the big hypervisor lock, so
  * nine idle cores re-checking at 1 kHz contend with nothing.
  */
-#define HV_WFI_WAKE_RATE 1000
+#define HV_WFI_WAKE_RATE 250
 
 DECLARE_SPINLOCK(bhl);
 
@@ -435,6 +435,26 @@ static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
     return true;
 }
 
+static bool handle_zero_page_read(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    if (write || addr >= 0x1000)
+        return false;
+    /*
+     * Windows GetSystemFirmwareTable('ACPI', 'FACS', ...) maps physical
+     * address 0 via MmMapIoSpace when HW-reduced ARM64 FADT sets
+     * FIRMWARE_CTRL = 0 and probes the 4-byte signature. Return zero on reads
+     * in page 0 (never matching "FACS") while continuing to trap writes and
+     * higher offsets so NULL-PA bugs still surface.
+     */
+    static u32 logged = 0;
+    if (logged < 4) {
+        logged++;
+        printf("HV: RAZ read at IPA 0x%lx (ELR=0x%lx, width=%d)\n", addr, ctx->elr, 1 << width);
+    }
+    memset(val, 0, 1UL << width);
+    return true;
+}
+
 int hv_init(void)
 {
     if (!is_mac || !cpu_features->fast_ipi || !aic) {
@@ -482,6 +502,10 @@ int hv_init(void)
     hv_wdt_init();
 
     hv_pt_init();
+    if (hv_map_hook(0, handle_zero_page_read, 0x4000) < 0) {
+        printf("HV: failed to map Windows zero-page probe hook\n");
+        return -1;
+    }
 
     // Configure hypervisor defaults
 
