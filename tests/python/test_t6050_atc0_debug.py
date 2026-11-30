@@ -53,8 +53,9 @@ static bool dockchannel_uart_host_seen(void) { return host_seen; }
 static int exported[6];
 TABLE
 /* Stub: the real export validates the ADT and appends every list; here it appends one cell each. */
-static int t6050_export_atc(void *dt, int node, u32 port)
+static int t6050_export_atc(void *dt, int node, u32 port, bool dp)
 {
+    (void)dp;
     exported[port]++;
     for (size_t i = 0; i < ARRAY_SIZE(t6050_atc_tunables); i++)
         assert(!fdt_appendprop_u32(dt, node, t6050_atc_tunables[i].fdt_name, 0x60500000 + port));

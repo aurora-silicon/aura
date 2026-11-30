@@ -105,9 +105,9 @@ def test_t6050_combo_phy_ports_selected_by_tree(tmp_path):
 static u32 exported[8];
 static int nexported;
 static void t6050_clear_atc(void *t, int node) { (void)t; (void)node; }
-static int t6050_export_atc(void *t, int node, u32 port)
+static int t6050_export_atc(void *t, int node, u32 port, bool dp)
 {
-    (void)t; (void)node;
+    (void)t; (void)node; (void)dp;
     exported[nexported++] = port;
     return 0;
 }
