@@ -254,3 +254,16 @@ int main(void)
     return 0;
 }
 ''')
+
+
+def test_t8152_isp_and_ave_call_site():
+    kboot = (ROOT / "src/kboot.c").read_text()
+    start = kboot.index("static int dt_prepare_t8152(void)\n{")
+    body = kboot[start:kboot.index("\n}\n", start)]
+    minimal = body[body.index('"aurora,minimal-boot"'):body.index("if (dt_set_dcp_state_t8152())")]
+    # Both run in the minimal-boot branch, after the display and dcpext hand-offs: the ISP one
+    # never fatal, the AVE one fatal only where dt_set_ave() is fatal on every other chip.
+    dcpext = minimal.index("dt_set_dcpext_t8152();")
+    assert dcpext < minimal.index("    dt_set_t8152_isp();\n") < minimal.index(
+        "if (dt_set_ave())\n            return -1;")
+    assert body.count("dt_set_t8152_isp();") == 1 and body.count("dt_set_ave()") == 1
