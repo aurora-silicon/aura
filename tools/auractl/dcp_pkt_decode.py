@@ -25,7 +25,7 @@ HDR = struct.Struct("<8sIIQQQQQ48s")
 REC = struct.Struct("<QQQQ")
 MAGIC = b"AURATRC1"
 CPKT = 0x544B5043
-KINDS = ("call", "cb", "call-out", "cb-out", "buf")
+KINDS = ("call", "cb", "call-out", "cb-out")
 
 
 def tag_name(h0):
@@ -62,9 +62,6 @@ class Packet:
         n = 0
         while n in self.words:
             n += 1
-        if self.kind == 4:  # lab buffer copy: word 0 'B'|obj<<8|size<<32, word 1 DVA, then bytes
-            stream = b"".join(self.words[i].to_bytes(8, "little") for i in range(2, n))
-            return stream[: self.in_len]
         if self.kind < 2:
             stream = b"".join(self.words[i].to_bytes(8, "little") for i in range(n))
             return stream[12 : 12 + self.in_len]
@@ -120,11 +117,11 @@ def main(argv=None):
         if want and p.tag not in want:
             continue
         data = p.payload()
-        print(f"{p.t:14.6f} {p.step:8s} dcp{p.idx} {KINDS[p.kind] if p.kind < 5 else p.kind:8s} "
+        print(f"{p.t:14.6f} {p.step:8s} dcp{p.idx} {KINDS[p.kind] if p.kind < 4 else p.kind:8s} "
               f"{p.tag} in {p.in_len:#x} out {p.out_len:#x} copied {len(data):#x} "
               f"{data[: a.hex].hex()}")
         if out:
-            (out / f"{n:06d}-{p.tag}-{KINDS[p.kind] if p.kind < 5 else p.kind}.bin").write_bytes(data)
+            (out / f"{n:06d}-{p.tag}-{KINDS[p.kind] if p.kind < 4 else p.kind}.bin").write_bytes(data)
             tsv.write(f"{n}\t{p.t:.6f}\t{p.step}\tdcp{p.idx}\t{p.kind}\t{p.tag}\t{p.in_len}\t"
                       f"{p.out_len}\t{len(data)}\n")
     return 0
