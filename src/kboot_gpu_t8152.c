@@ -292,10 +292,14 @@ refused:
  *   apple,perf-states       = <hz mV> for each state, from perf-states {u32 freq, u32 volt}
  *   apple,perf-states-sram  = <mV> for each state, from perf-states-sram {u32 freq, u32 volt}
  *
- * Both tables must have exactly gpu-num-perf-states + 1 rows, state 0 at frequency 0, the other
- * states at strictly increasing frequencies, and the SRAM table must list the same frequencies.
- * Anything else publishes neither property (and removes any the tree had), logs why, and the
- * boot goes on: never fatal. The values are passed on as they are; the kernel judges them.
+ * The selector is the hardware: an apple,agx-t8152 node in the tree and a gpu,t8152 /arm-io/sgx
+ * in the ADT, on any T8152 board. Both tables must have exactly gpu-num-perf-states + 1 rows,
+ * state 0 at frequency 0, the other states at strictly increasing frequencies, and the SRAM table
+ * must list the same frequencies. A table that fails a check is not published, the tree keeps
+ * whatever perf-states it already had, and the boot goes on: never fatal. Only a write that
+ * fails after the first table was written removes both, so the kernel never gets a core table
+ * without its SRAM table (it then uses its own table). The values are passed on as they are;
+ * the kernel judges them.
  */
 #define T8152_MAX_PERF_STATES 32
 
@@ -313,8 +317,7 @@ int dt_set_gpu_perf_states_t8152(void *dt)
     u64 n;
     int gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
 
-    /* Tested on J804 only; J873g trees keep what they have. */
-    if (gpu < 0 || chip_id != T8152 || board_id != 0x22)
+    if (gpu < 0 || chip_id != T8152)
         return 0;
     int sgx = adt_path_offset(adt, "/arm-io/sgx");
     if (sgx < 0 || !string_is(sgx, "compatible", "gpu,t8152"))
@@ -347,21 +350,26 @@ int dt_set_gpu_perf_states_t8152(void *dt)
 
     why = "the device tree could not be updated";
     if (fdt_setprop(dt, gpu, "apple,perf-states", out, n * 2 * sizeof(*out)))
-        goto refused;
+        goto failed;
     gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
     if (gpu < 0 || fdt_setprop(dt, gpu, "apple,perf-states-sram", out_sram, n * sizeof(*out_sram)))
-        goto refused;
+        goto failed;
     printf("FDT: G18G %u performance states copied from the ADT\n", (u32)n);
     return 0;
 
-refused:
-    /* Both or neither: never a table the ADT did not give whole. */
+failed:
+    /* Both or neither: never a core table without the SRAM table that goes with it. */
     gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
     if (gpu >= 0)
         fdt_delprop(dt, gpu, "apple,perf-states");
     gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
     if (gpu >= 0)
         fdt_delprop(dt, gpu, "apple,perf-states-sram");
-    printf("FDT: G18G performance states not published: %s\n", why);
+    printf("FDT: G18G performance states not published: %s; tables removed\n", why);
+    return 0;
+
+refused:
+    printf("FDT: G18G performance states not published: %s; the tree's own left as they were\n",
+           why);
     return 0;
 }

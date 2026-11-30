@@ -6,18 +6,20 @@ device tree (every value made up):
 
 - a copy runs only in the minimal-boot branch, after /memory is written or after the tree is
   packed, so an installed J804 boot never gets it, or it lands in a tree that has no room;
-- the tree has no room: no T8152 dt_bufsize branch;
+- the tree has no room: the shared DT_EDIT_MARGIN is gone or a chip-specific term is back;
 - a missing or odd ADT value (absent, 8 bytes instead of 4, wrong row count, state 0 not at
   0 Hz, mismatched SRAM table) still writes something, or writes part of a set (one or two
   of the three receiver words, a core table without its SRAM table, half the PMP tunables);
 - a refusal stops the boot, or changes a node's status (PMP, ISP);
-- the copy reaches a tree it is not for (another board, a node with another compatible);
+- the copy reaches a tree it is not for (a node with another compatible, an ADT without the
+  hardware), or is held back by a board check where the hardware says it applies;
+- a refused GPU table removes the perf states the tree already had;
 - the cells come out in the wrong order or byte order (fuse76, fuse532, fuse549; <hz mV>).
 
-The amp copy itself (kboot_audio_amp_config_staged() on T8152, six amps matched by I2C address
+The amp copy itself (kboot_audio_amp_config(), on every chip: six amps matched by I2C address
 0x38-0x3d in the ADT's group order, all of a group's amps or none of them) is covered by
 tests/run-kboot-audio.sh, scenarios six-amps and nospace; here only its call sites are checked:
-T8152 takes the staged copy, every other chip keeps kboot_audio_amp_config().
+one implementation, called once on T8152 and once on every other chip.
 """
 
 from pathlib import Path
@@ -77,6 +79,7 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T8152 0x8152
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define UNUSED(x) (void)(x)
+#define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 static void *dt, *adt;
 static u32 chip_id = T8152, board_id = 0x22;
@@ -143,7 +146,7 @@ def test_t8152_call_sites_and_room():
     source = (ROOT / "src/kboot.c").read_text()
     body = extract(source, "static int dt_prepare_t8152(void)\n{", "\n}\n")
     minimal = extract(body, 'if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {', "\n    }\n")
-    calls = ("kboot_audio_amp_config_staged(dt, adt);", "dt_set_pmp_t8152();",
+    calls = ("kboot_audio_amp_config(dt, adt);", "dt_set_pmp_t8152();",
              "dt_set_isp_adt_t8152();", "dt_set_gpu_perf_states_t8152(dt);")
     for call in calls:
         # Once, outside the minimal-boot branch, never as a condition that can end the boot,
@@ -152,14 +155,19 @@ def test_t8152_call_sites_and_room():
         assert body.count(call) == 1, call
         assert re.search(r"\n    " + re.escape(call) + r"\n", body), call
         assert body.index(call) < body.index("dt_set_memory()") < body.index("fdt_pack(dt)")
-    # The staged amp copy is T8152's alone; every other chip keeps the direct one, once.
-    assert "kboot_audio_amp_config(dt, adt);" not in body
-    assert source.count("kboot_audio_amp_config_staged(dt, adt);") == 1
-    assert source.count("kboot_audio_amp_config(dt, adt);") == 1
+    # One amp implementation, all-or-none per group, for every chip: T8152 and the generic path
+    # each call it once.
+    audio = (ROOT / "src/kboot_audio.c").read_text()
+    header = (ROOT / "src/kboot_audio.h").read_text()
+    assert "staged" not in header and "kboot_audio_amp_config_staged" not in source + audio
+    assert audio.count("setup_amp_group_staged(dt, adt, arm_io, dev, family);") == 1
+    assert "setup_amp_group(dt, adt, arm_io, dev, family);" not in audio
+    assert source.count("kboot_audio_amp_config(dt, adt);") == 2
     other = extract(source, "        return dt_prepare_t8152();", "if (dt_set_cpus())")
     assert re.search(r"\n    kboot_audio_amp_config\(dt, adt\);\n", other)
+    # The room is the one margin every Mac gets, no T8152 term.
     prepare = extract(source, "int kboot_prepare_dt(void *fdt)", "dt = memalign(")
-    assert re.search(r"if \(chip_id == T8152\)\s*\n\s*dt_bufsize \+= 4 \* SZ_16K;", prepare)
+    assert "dt_bufsize += DT_EDIT_MARGIN;" in prepare and "chip_id == T8152" not in prepare
     # The pmp copy writes values only.
     pmp = extract(source, "static int dt_set_pmp_t8152_one(", "static void dt_set_isp_adt_t8152(")
     assert '"status"' not in pmp
@@ -184,10 +192,12 @@ ISP_TREE = r'''/dts-v1/;
 '''
 
 
-def test_j804_isp_values(tmp_path):
+def test_t8152_isp_values(tmp_path):
     kboot = (ROOT / "src/kboot.c").read_text()
     j804 = dtb(tmp_path, "isp", ISP_TREE)
-    other = dtb(tmp_path, "isp-other", ISP_TREE.replace('"apple,j804", ', '"apple,j873", '))
+    # Another T8152 board's tree with the same ISP gets the same copy: no board check.
+    j873 = dtb(tmp_path, "isp-j873", ISP_TREE.replace('"apple,j804", ', '"apple,j873", '))
+    other = dtb(tmp_path, "isp-other", ISP_TREE.replace('"apple,t8152-isp", ', ''))
     run_c(tmp_path, "isp-values", PREFIX + function(kboot, "static int adt_get_u32_exact(")
           + function(kboot, "static void dt_set_isp_adt_t8152(void)") + r'''
 static const u32 f76 = 0x11223344, f532 = 0x55667788, f549 = 0x99aabbcc, cil = 0x13572468;
@@ -231,11 +241,13 @@ int main(void)
     world(J804); drop(3, "cil-gpio-config"); dt_set_isp_adt_t8152(); expect(1, 0);
     world(J804); put(3, "cil-gpio-config", &f76, 2); dt_set_isp_adt_t8152(); expect(1, 0);
     world(J804); paths[3] = NULL; dt_set_isp_adt_t8152(); expect(1, 0);
-    /* Another board's tree: not touched at all. */
+    world(J873); dt_set_isp_adt_t8152(); expect(1, 1);
+    /* No apple,t8152-isp node: not touched at all. */
     world(OTHER); snapshot(); dt_set_isp_adt_t8152(); assert(unchanged());
     return 0;
 }
-'''.replace("J804)", '"%s")' % j804).replace("OTHER)", '"%s")' % other))
+'''.replace("J804)", '"%s")' % j804).replace("J873)", '"%s")' % j873)
+          .replace("OTHER)", '"%s")' % other))
 
 
 PMP_TREE = r'''/dts-v1/;
@@ -266,10 +278,10 @@ static struct adt_property nub[8];
 static int nnub;
 #define ADT_FOREACH_PROPERTY(a, node, prop) \
     for (const struct adt_property *prop = nub; prop < nub + nnub; prop++)
-''' + extract(kboot, "static const char *excluded_pmp_props[]", "/*\n * Copies this Mac")
+''' + extract(kboot, "static const char *excluded_pmp_props[]", "/* T6000/T8112, and dt_pass_pmp()")
           + function(kboot, "static int dt_fill_pmp(int pmp_node)")
           + function(kboot, "static int dt_display_transaction(")
-          + extract(kboot, "#define T8152_PMP_PATH", "/*\n * J804 camera") + r'''
+          + extract(kboot, "#define T8152_PMP_COMPAT", "/*\n * T8152 camera") + r'''
 static const u32 board = 0x22, vendor = 0x5a, capacity = 0x77;
 static const u64 wide = 3;
 static const u8 alpha[] = {1, 2, 3}, beta[] = {4, 5, 6, 7, 8};
@@ -378,9 +390,9 @@ static const fdt32_t *table(const char *name, int *len)
 }
 static void refused(void)
 {
-    assert(dt_set_gpu_perf_states_t8152(dt) == 0); /* never fatal */
-    assert(!table("apple,perf-states", NULL) && !table("apple,perf-states-sram", NULL));
-    assert(!strcmp(dtprop("/soc/gpu@580000000", "status", NULL), "okay"));
+    /* Never fatal, and the tree's own tables stay exactly as they were. */
+    snapshot();
+    assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
 }
 int main(void)
 {
@@ -401,7 +413,7 @@ int main(void)
     world(); put(4, "gpu-num-perf-states", &wide_count, 8);
     assert(dt_set_gpu_perf_states_t8152(dt) == 0 && table("apple,perf-states", NULL));
 
-    /* Every refusal removes both tables, even the tree's own. */
+    /* Every refusal leaves the tree's own tables as they were. */
     world(); count = N; refused();
     world(); count = 0; refused();
     world(); drop(4, "gpu-num-perf-states"); refused();
@@ -413,11 +425,21 @@ int main(void)
     world(); sram[7].freq++; refused();
     world(); put(4, "compatible", "gpu,t8122", 10); refused();
     world(); paths[4] = NULL; refused();
-    /* Not a J804 (J873g included) or not T8152: not touched. */
-    world(); board_id = 0x24; snapshot();
-    assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
-    world(); board_id = 0x30; snapshot();
-    assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
+    /* Any T8152 board whose ADT has the tables gets them (J873g included): no board check. */
+    world(); board_id = 0x24;
+    assert(dt_set_gpu_perf_states_t8152(dt) == 0 && table("apple,perf-states", &len) &&
+           len == N * 8 && table("apple,perf-states-sram", &len) && len == N * 4);
+    /*
+     * Room for the core table but not for the SRAM table: the core table was written, so both
+     * are removed rather than leave one without the other.
+     */
+    world();
+    assert(!fdt_pack(blob));
+    assert(!fdt_open_into(blob, blob, fdt_totalsize(blob) + (N - 1) * 8 + 8));
+    assert(dt_set_gpu_perf_states_t8152(dt) == 0);
+    assert(!table("apple,perf-states", NULL) && !table("apple,perf-states-sram", NULL));
+    assert(!strcmp(dtprop("/soc/gpu@580000000", "status", NULL), "okay"));
+    /* Not T8152: not touched. */
     world(); chip_id = 0x8122; snapshot();
     assert(dt_set_gpu_perf_states_t8152(dt) == 0 && unchanged());
     return 0;

@@ -22,12 +22,11 @@
  * I2C address, which must identify exactly one node. The loader validates the group before writing
  * its rows.
  *
- * kboot_audio_amp_config() writes straight into the tree, one property on one amp at a time. If
- * the tree runs out of room partway through a group (the only write that can fail once the amps
- * are matched), the amps already written keep the new values and the rest keep the tree's.
- * kboot_audio_amp_config_staged() (T8152) does the same work for each group on a copy of the
- * tree and writes the copy back only when every property of every amp of the group was set, so
- * the kernel gets either the whole group's configuration or none of it.
+ * Each group is written on a copy of the tree, and the copy replaces the tree only when every
+ * property of every amp of the group was set. A tree that runs out of room partway through a
+ * group (the only write that can fail once the amps are matched) therefore keeps every amp of
+ * that group as it gave it: the kernel gets the whole group's configuration or none of it, on
+ * every chip.
  */
 
 #include "kboot_audio.h"
@@ -260,6 +259,7 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
 /*
  * setup_amp_group() on a copy of the tree: the copy replaces the tree only when the whole group
  * was set, so a write that fails partway (no room left) leaves every amp as the tree gave it.
+ * This is the only way a group is written.
  */
 static int setup_amp_group_staged(void *dt, const void *adt, int arm_io, int group,
                                   const struct amp_family *family)
@@ -281,7 +281,7 @@ static int setup_amp_group_staged(void *dt, const void *adt, int arm_io, int gro
     return ret;
 }
 
-static int amp_config(void *dt, const void *adt, bool staged)
+int kboot_audio_amp_config(void *dt, const void *adt)
 {
     int arm_io = adt_path_offset(adt, "/arm-io");
     int bus = arm_io;
@@ -315,25 +315,13 @@ static int amp_config(void *dt, const void *adt, bool staged)
                 /* Only a group's first amp has speakerN or group configuration */
                 for (size_t p = 0; !configured && p < family->nr_props; p++)
                     configured = adt_getprop(adt, dev, family->props[p].adt, NULL);
-                if (configured && staged)
+                if (configured)
                     setup_amp_group_staged(dt, adt, arm_io, dev, family);
-                else if (configured)
-                    setup_amp_group(dt, adt, arm_io, dev, family);
                 break;
             }
         }
     }
     return 0;
-}
-
-int kboot_audio_amp_config(void *dt, const void *adt)
-{
-    return amp_config(dt, adt, false);
-}
-
-int kboot_audio_amp_config_staged(void *dt, const void *adt)
-{
-    return amp_config(dt, adt, true);
 }
 
 /*

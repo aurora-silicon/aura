@@ -14148,16 +14148,16 @@ static int dt_set_dcp_state_t8152(void)
 
 /*
  * T8152 PMP: this Mac's PMP values (board-id, dram-vendor-id, dram-capacity and every
- * iop-pmp-nub tunable), copied from the ADT onto the J804 tree's pmp node by dt_fill_pmp(), as
- * dt_pass_pmp() does for T6030 and T8122. Values only: the node's status is the tree's (or its
- * overlay's) to set, never this loader's. All or nothing: a refused copy leaves the node exactly
- * as the tree gave it, logs why, and the boot goes on.
+ * iop-pmp-nub tunable), copied from the ADT by dt_fill_pmp() onto the tree's pmp node, found by
+ * its apple,t8152-pmp-v2 compatible, as dt_pass_pmp() does for T6030 and T8122. Values only: the
+ * node's status is the tree's (or its overlay's) to set, never this loader's. All or nothing: a
+ * refused copy leaves the node exactly as the tree gave it, logs why, and the boot goes on.
  */
-#define T8152_PMP_PATH "/soc/pmp@300500000"
+#define T8152_PMP_COMPAT "apple,t8152-pmp-v2"
 
 static int dt_set_pmp_t8152_one(unsigned int unused)
 {
-    int node = fdt_path_offset(dt, T8152_PMP_PATH);
+    int node = fdt_node_offset_by_compatible(dt, -1, T8152_PMP_COMPAT);
 
     UNUSED(unused);
     if (node < 0)
@@ -14167,19 +14167,22 @@ static int dt_set_pmp_t8152_one(unsigned int unused)
 
 static void dt_set_pmp_t8152(void)
 {
-    int node = fdt_path_offset(dt, T8152_PMP_PATH);
+    int node = fdt_node_offset_by_compatible(dt, -1, T8152_PMP_COMPAT);
+    char path[64];
 
-    if (node < 0 || fdt_node_check_compatible(dt, node, "apple,t8152-pmp-v2"))
+    if (node < 0)
         return;
+    if (fdt_get_path(dt, node, path, sizeof(path)))
+        strcpy(path, T8152_PMP_COMPAT);
     if (dt_display_transaction(dt_set_pmp_t8152_one, 0))
-        printf("FDT: T8152 PMP values not copied from the ADT; %s left as it was\n",
-               T8152_PMP_PATH);
+        printf("FDT: T8152 PMP values not copied from the ADT; %s left as it was\n", path);
     else
-        printf("FDT: T8152 PMP values copied from the ADT to %s\n", T8152_PMP_PATH);
+        printf("FDT: T8152 PMP values copied from the ADT to %s\n", path);
 }
 
 /*
- * J804 camera: two ADT values the kernel's ISP driver reads from its node.
+ * T8152 camera: two ADT values the kernel's ISP driver reads from its node, on any tree with an
+ * apple,t8152-isp node; the ADT properties below are the other half of the selector.
  *
  *   apple,lpdprx-cfg-fuses = <fuse76 fuse532 fuse549>   /arm-io/isp lpdprx_cfg_fuse76,
  *                                                       lpdprx_cfg_fuse532, lpdprx_cfg_fuse549
@@ -14197,8 +14200,6 @@ static void dt_set_isp_adt_t8152(void)
     u32 value;
     int isp, anode;
 
-    if (fdt_node_check_compatible(dt, 0, "apple,j804"))
-        return;
     isp = fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp");
     if (isp < 0)
         return;
@@ -14206,7 +14207,7 @@ static void dt_set_isp_adt_t8152(void)
     anode = adt_path_offset(adt, "/arm-io/isp");
     for (size_t i = 0; i < ARRAY_SIZE(fuses); i++) {
         if (anode < 0 || adt_get_u32_exact(anode, fuses[i], &value)) {
-            printf("FDT: J804 ISP: ADT %s is missing or not a u32; "
+            printf("FDT: T8152 ISP: ADT %s is missing or not a u32; "
                    "apple,lpdprx-cfg-fuses not copied\n",
                    fuses[i]);
             anode = -1;
@@ -14216,30 +14217,29 @@ static void dt_set_isp_adt_t8152(void)
     }
     if (anode >= 0) {
         if (fdt_setprop(dt, isp, "apple,lpdprx-cfg-fuses", cells, sizeof(cells)))
-            printf("FDT: J804 ISP: apple,lpdprx-cfg-fuses could not be set\n");
+            printf("FDT: T8152 ISP: apple,lpdprx-cfg-fuses could not be set\n");
         else
-            printf("FDT: J804 ISP: receiver calibration copied from the ADT\n");
+            printf("FDT: T8152 ISP: receiver calibration copied from the ADT\n");
     }
 
     anode = adt_path_offset(adt, "/arm-io/eic");
     if (anode < 0 || adt_get_u32_exact(anode, "cil-gpio-config", &value)) {
-        printf("FDT: J804 ISP: ADT eic cil-gpio-config is missing or not a u32; "
+        printf("FDT: T8152 ISP: ADT eic cil-gpio-config is missing or not a u32; "
                "apple,cil-config not copied\n");
         return;
     }
     isp = fdt_node_offset_by_compatible(dt, -1, "apple,t8152-isp");
     if (isp < 0 || fdt_setprop_u32(dt, isp, "apple,cil-config", value))
-        printf("FDT: J804 ISP: apple,cil-config could not be set\n");
+        printf("FDT: T8152 ISP: apple,cil-config could not be set\n");
     else
-        printf("FDT: J804 ISP: CIL configuration copied from the ADT\n");
+        printf("FDT: T8152 ISP: CIL configuration copied from the ADT\n");
 }
 
 static int dt_prepare_t8152(void)
 {
     if (dt_set_speaker_safety())
         return -1;
-    /* Staged per group: all of a group's amps get their values or none does. */
-    kboot_audio_amp_config_staged(dt, adt);
+    kboot_audio_amp_config(dt, adt);
     kboot_audio_speaker_id(dt, adt);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {
         int aic = fdt_path_offset(dt, "/soc/interrupt-controller@301000000");
