@@ -3497,28 +3497,44 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     bool sram_uv = G17_FILL_SRAM && fdt_getprop(dt, gpu, "apple,sram-microvolt", &ph_len);
     if (sram_uv && ph_len != (int)(count * sizeof(fdt32_t)))
         goto disable;
-    for (u32 i = 0; sram_uv && i < count; i++)
-        if (sram[i].volt > UINT32_MAX / 1000)
-            goto disable;
     const fdt32_t *opp_ph = fdt_getprop(dt, gpu, "operating-points-v2", &ph_len);
     if (!opp_ph || ph_len != sizeof(*opp_ph))
         goto disable;
     int table = fdt_node_offset_by_phandle(dt, fdt32_ld(opp_ph));
     if (table < 0)
         goto disable;
-    int opp, opp_count = 0;
+    /*
+     * OPPs that carry opp-microvolt-sram (T8142) get the same perf-states-sram voltages, one
+     * cell each, which is where the driver reads a part's SRAM voltages from. Every OPP has the
+     * property or none does.
+     */
+    int opp, opp_count = 0, opp_sram = 0;
     fdt_for_each_subnode(opp, dt, table)
     {
         if ((u32)++opp_count > count || !fdt_getprop(dt, opp, "opp-hz", &ph_len) ||
             ph_len != sizeof(u64) || !fdt_getprop(dt, opp, "opp-microvolt", &ph_len) ||
             ph_len != sizeof(u32))
             goto disable;
+        if (fdt_getprop(dt, opp, "opp-microvolt-sram", &ph_len)) {
+            if (ph_len != sizeof(u32))
+                goto disable;
+            opp_sram++;
+        }
     }
     if ((u32)opp_count != count) {
         printf("FDT: GPU: %s ADT has %u perf states, the DT %d OPPs\n", soc->name, count,
                opp_count);
         goto disable;
     }
+    if (opp_sram && opp_sram != opp_count) {
+        printf("FDT: GPU: %s %d of %d OPPs have opp-microvolt-sram\n", soc->name, opp_sram,
+               opp_count);
+        goto disable;
+    }
+    bool sram_opp = G17_FILL_SRAM && opp_sram;
+    for (u32 i = 0; (sram_uv || sram_opp) && i < count; i++)
+        if (sram[i].volt > UINT32_MAX / 1000)
+            goto disable;
 
     static const struct {
         const char *name;
@@ -3548,7 +3564,9 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     fdt_for_each_subnode(opp, dt, table)
     {
         if (fdt_setprop_inplace_u64(dt, opp, "opp-hz", states[opp_count].freq) ||
-            fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", states[opp_count].volt * 1000))
+            fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", states[opp_count].volt * 1000) ||
+            (sram_opp &&
+             fdt_setprop_inplace_u32(dt, opp, "opp-microvolt-sram", sram[opp_count].volt * 1000)))
             goto disable;
         opp_count++;
     }
