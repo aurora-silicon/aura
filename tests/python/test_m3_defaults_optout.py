@@ -15,6 +15,7 @@ import gzip
 import importlib.util
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -54,6 +55,10 @@ AIR = ("asahi,t8122-dcp", "asahi,t8122-gpu", "asahi,t8122-gpu-power-standin",
 GPU_ON = b"chosen.asahi,t8122-gpu=1\n"
 GPU_OFF = b"chosen.asahi,t8122-gpu=0\n"
 LOST = b"m1n1.config-lost=1\n"
+# A v17 devicetree header whose structure block lies outside its 0x48 bytes: magic, totalsize,
+# off_dt_struct, off_dt_strings, off_mem_rsvmap, version, last_comp_version, boot_cpuid_phys,
+# size_dt_strings, size_dt_struct, then an empty reserve map
+BAD_DTB = struct.pack(">10I", 0xd00dfeed, 0x48, 0x1000, 0x38, 0x28, 17, 16, 0, 0, 0x10) + bytes(32)
 STAGE2 = ["plain", "stage2"]               # stage2: CHAINLOADING + ESP_STAGE2, as packaged
 
 
@@ -95,9 +100,9 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(s) (sizeof(s) / sizeof((s)[0]))
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 ''' + between(header, "struct kernel_header {", "void kboot_set_initrd(") + r'''
-enum { V26_6_2 = 1 };
+enum fw_version { V26_6_2 = 1, V27_0 = 2 };
 /* The release whose coprocessor firmware the OS iBoot loads (firmware.c) */
-static int firmware_os_components(void) { return V26_6_2; }
+static enum fw_version firmware_os_components(void) { return V26_6_2; }
 #include "payload_profile.h"
 static int XzDecode(void *in, uint32_t *in_len, void *out, uint32_t *out_len) { return 0; }
 
@@ -106,6 +111,7 @@ enum secboot_verdict { SECBOOT_MEASURED = 6 };
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v) {}
 static int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 static u8 *secboot_payload_next(u8 *p) { return p; }
+static void secboot_note_chosen(const char *line) {}
 
 /* heapblock: one bump allocator */
 /* Aligned at run time: the macOS linker caps a section's alignment at 16 KiB, and the kernel
@@ -620,6 +626,8 @@ LOSSES = {
     "swallowed-line": lambda build: GPU_ON + b"junk\n" + GPU_OFF,
     "unknown-after-config": lambda build: GPU_ON + b"\x01\x02\x03\x04unknown\x00" + GPU_OFF,
     "unknown-after-kernel": lambda build: b"\x01\x02\x03\x04unknown\x00" + GPU_OFF,
+    "bad-devicetree-after-config": lambda build: GPU_ON + BAD_DTB + GPU_OFF,
+    "bad-devicetree-after-kernel": lambda build: BAD_DTB + GPU_OFF,
     "marker-line": lambda build: GPU_ON + LOST,
 }
 
