@@ -249,6 +249,7 @@ struct interface {
     dcp_dev_t *dcp;
     void *sys_service;
     bool enabled;
+    bool v27;
 };
 typedef struct interface dcp_system_if_t, dcp_dptx_if_t, dcp_dpav_if_t, dcp_iboot_if_t;
 struct dcp_dev {
@@ -314,6 +315,11 @@ static int afk_epic_shutdown_ep(afk_epic_ep_t *epic)
     return 0;
 }
 static int afk_epic_shutdown(afk_epic_t *afk) { return 0; }
+static u32 dcp_dptx_endpoint(void *rtk, bool *v27)
+{
+    *v27 = false;
+    return DCP_DPTX_PORT_ENDPOINT;
+}
 static bool asc_is_v8(void *asc) { return false; }
 static bool rtkit_sleep(void *rtk) { return true; }
 static bool rtkit_quiesce(void *rtk) { return true; }

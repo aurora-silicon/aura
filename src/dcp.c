@@ -133,6 +133,7 @@ static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
         printf("dcp: failed to find dp2hdmi-gpio node '%s'\n", cfg->dp2hdmi_gpio);
         return -1;
     }
+    dcp->dp2hdmi = true;
     int hpd = adt_gpio_function_pin(adt, node, "function-hdmi_hpd", &dcp->hpd_pin);
     dcp->hpd_on_ap = hpd <= 0;
     if (hpd)

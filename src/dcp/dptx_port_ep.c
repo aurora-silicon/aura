@@ -15,6 +15,14 @@
 #include "../utils.h"
 
 #define DCP_DPTX_PORT_ENDPOINT 0x2a
+/*
+ * Firmware that announces no 0x2a hosts the dptx-port service on 0x2c instead (the T6050 DCP's
+ * firmware 27 does), and speaks a later message layout there: connection and hotplug replies
+ * carry no status word, the requested display comes back without one, and the firmware's own
+ * calls include its link record calls (group 1), drive settings in a longer record and
+ * single-pipe tiling hints. The endpoint the firmware announced is what selects it.
+ */
+#define DCP_DPTX_PORT_ENDPOINT_V27 0x2c
 
 #define TXBUF_LEN 0x4000
 #define RXBUF_LEN 0x4000
@@ -92,15 +100,22 @@ typedef struct dptx_port {
     afk_epic_service_t *service;
     dptx_phy_t *phy;
     u32 link_rate, pending_link_rate;
+    dptx_drive_settings_t drive[4]; /* v27: the lanes' settings as last set */
 } dptx_port_t;
 
 typedef struct dcp_dptx_if {
     afk_epic_ep_t *epic;
     dcp_dev_t *dcp;
     dptx_phy_t *phy;
+    bool v27; /* the service runs on DCP_DPTX_PORT_ENDPOINT_V27 */
 
     struct dptx_port port[2];
 } dcp_dptx_if_t;
+
+static bool dptx_v27(afk_epic_service_t *service)
+{
+    return ((dcp_dptx_if_t *)service->intf)->v27;
+}
 
 static int afk_service_call(afk_epic_service_t *service, u16 group, u32 command, const void *data,
                             size_t data_len, size_t data_pad, void *output, size_t output_len,
@@ -161,10 +176,13 @@ int dptxport_validate_connection(afk_epic_service_t *service, u8 core, u8 atc, u
 
     cmd.target = target;
     cmd.unk = 0x100;
-    ret = afk_service_call(service, 0, 12, &cmd, sizeof(cmd), 40, &resp, sizeof(resp), 16);
+    if (dptx_v27(service))
+        ret = afk_service_call(service, 0, 12, &cmd, sizeof(cmd), 40, &resp, 8, 40);
+    else
+        ret = afk_service_call(service, 0, 12, &cmd, sizeof(cmd), 40, &resp, sizeof(resp), 16);
     if (ret)
         return ret;
-    if (afk_epic_is_v2(service->epic) && resp.status)
+    if (afk_epic_is_v2(service->epic) && !dptx_v27(service) && resp.status)
         return (s32)resp.status;
 
     if (resp.target != target)
@@ -185,17 +203,24 @@ int dptxport_connect(afk_epic_service_t *service, u8 core, u8 atc, u8 die)
                  FIELD_PREP(DCPDPTX_REMOTE_PORT_DIE, die) | DCPDPTX_REMOTE_PORT_CONNECTED;
 
     cmd.target = target;
-    if (afk_epic_is_v2(service->epic))
-        cmd.unk = 0x100; /* IODPTXPortAttributes supportsHPD */
-    ret = afk_service_call(service, 0, 11, &cmd, sizeof(cmd), 24, &resp, sizeof(resp), 0);
+    /* IODPTXPortAttributes supportsHPD. On v27 a port behind a DP-to-HDMI converter does not
+     * claim it: the AP reports the converter's HPD (dcp_dptx_needs_ap_hpd()). */
+    if (afk_epic_is_v2(service->epic) &&
+        !(dptx_v27(service) && ((dcp_dptx_if_t *)service->intf)->dcp->dp2hdmi))
+        cmd.unk = 0x100;
+    if (dptx_v27(service))
+        ret = afk_service_call(service, 0, 11, &cmd, sizeof(cmd), 24, &resp, 8, 24);
+    else
+        ret = afk_service_call(service, 0, 11, &cmd, sizeof(cmd), 24, &resp, sizeof(resp), 0);
     if (ret)
         return ret;
-    if (afk_epic_is_v2(service->epic) && resp.status)
+    if (afk_epic_is_v2(service->epic) && !dptx_v27(service) && resp.status)
         return (s32)resp.status;
 
     if (resp.target != target)
         return -1;
-    if (resp.unk != 0x100)
+    /* the firmware echoes the attributes it took */
+    if (resp.unk != (afk_epic_is_v2(service->epic) ? cmd.unk : 0x100))
         return -1;
 
     return 0;
@@ -203,7 +228,7 @@ int dptxport_connect(afk_epic_service_t *service, u8 core, u8 atc, u8 die)
 
 int dptxport_request_display(afk_epic_service_t *service)
 {
-    if (afk_epic_is_v2(service->epic)) {
+    if (afk_epic_is_v2(service->epic) && !dptx_v27(service)) {
         u32 status = 0;
         int ret = afk_service_call(service, 0, 6, NULL, 0, 16, &status, sizeof(status), 12);
         return ret ? ret : (s32)status;
@@ -234,6 +259,9 @@ int dptxport_set_hpd(afk_epic_service_t *service, bool hpd)
     ret = afk_service_call(service, 8, 8, &cmd, sizeof(cmd), 12, &resp, sizeof(resp), 12);
     if (ret)
         return ret;
+    /* v27 echoes the state it took, with no status word */
+    if (dptx_v27(service))
+        return resp.unk == cmd.unk ? 0 : -1;
     if (afk_epic_is_v2(service->epic)) {
         u32 status;
         memcpy(&status, resp._pad0, sizeof(status));
@@ -533,9 +561,82 @@ static void dptxport_init(afk_epic_service_t *service, const char *name, const c
     }
 }
 
+/*
+ * The v27 firmware's calls whose layout differs (DCP_DPTX_PORT_ENDPOINT_V27). Returns 1 for a
+ * call this does not take, which the common handler then answers.
+ */
+static u64 dptxport_call_v27(afk_epic_service_t *service, u16 group, u32 command, const void *data,
+                             size_t data_size, void *reply, size_t reply_size)
+{
+    dptx_port_t *port = service->cookie;
+
+    /* Group 1, commands 3 and 4: link records that carry the firmware's own pointers, not lane
+     * settings. Returned as given, with their result word (at 0 and at 16) and everything past
+     * the first 32 bytes cleared. */
+    if (group == 1 && (command == 3 || command == 4)) {
+        size_t n = min(data_size, reply_size);
+        size_t result = command == 3 ? 0 : 16;
+        if (n < result + 4)
+            return 0xe00002c2; /* kIOReturnBadArgument */
+        memcpy(reply, data, n);
+        memset(reply + result, 0, 4);
+        if (n > 32)
+            memset(reply + 32, 0, n - 32);
+        return 0;
+    }
+    if (group)
+        return 1;
+
+    switch (command) {
+        case DPTX_APCALL_SET_TILED_DISPLAY_HINTS:
+            /* A 160-byte record: the hint flags at 0, the status at 0x90. One pipe, no tiling. */
+            if (data_size != 160 || reply_size < 160)
+                return 0xe00002c2;
+            memcpy(reply, data, 160);
+            memset(reply + 0x90, 0, 4);
+            return 0;
+        case DPTX_APCALL_SET_DRIVE_SETTINGS:
+        case DPTX_APCALL_GET_DRIVE_SETTINGS: {
+            /* The lane count at 16 (set) or 0 (get), the lanes' settings from 32. */
+            bool set = command == DPTX_APCALL_SET_DRIVE_SETTINGS;
+            u32 count;
+            if (!port || !port->phy || data_size < 32 || reply_size < 32)
+                return 0xe00002c2;
+            memcpy(&count, data + (set ? 16 : 0), sizeof(count));
+            if (count > ARRAY_SIZE(port->drive) ||
+                (set ? data_size : reply_size) < 32 + count * sizeof(*port->drive))
+                return 0xe00002c2;
+            if (set) {
+                dptx_drive_settings_t settings[ARRAY_SIZE(port->drive)];
+                memcpy(settings, data + 32, count * sizeof(*settings));
+                /* DisplayPort levels: voltage swing and pre-emphasis 0..3, their sum at most 3 */
+                for (u32 i = 0; i < count; i++)
+                    if (settings[i].format || settings[i].voltage > 3 ||
+                        settings[i].pre_emphasis > 3 ||
+                        settings[i].voltage + settings[i].pre_emphasis > 3)
+                        return 0xe00002c2;
+                if (count && dptx_phy_set_drive_settings(port->phy, settings, count))
+                    return 0xe00002bc; /* kIOReturnError */
+                memcpy(port->drive, settings, count * sizeof(*settings));
+            }
+            memset(reply, 0, reply_size);
+            memcpy(reply + (set ? 16 : 0), &count, sizeof(count));
+            memcpy(reply + 32, port->drive, count * sizeof(*port->drive));
+            return 0;
+        }
+        default:
+            return 1;
+    }
+}
+
 static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command, const void *data,
                             size_t data_size, void *reply, size_t reply_size)
 {
+    if (dptx_v27(service)) {
+        u64 ret = dptxport_call_v27(service, group, command, data, data_size, reply, reply_size);
+        if (ret != 1)
+            return ret;
+    }
     if (group && !(group == 1 && command == DPTX_APCALL_SET_DRIVE_SETTINGS))
         return 0xe00002c7; /* kIOReturnUnsupported */
 
@@ -647,9 +748,10 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
         case DPTX_APCALL_DEVICE_BUSY_TIMEOUT:
         case DPTX_APCALL_DEVICE_NOT_STARTED:
             /* Link fault reports: the native T8152 client acknowledges them
-             * with a zeroed retcode; they are not requests we can answer.
-             * Other machines keep answering them as unsupported. */
-            if (chip_id != T8152)
+             * with a zeroed retcode, and so does the v27 firmware's; they are
+             * not requests we can answer. Other machines keep answering them
+             * as unsupported. */
+            if (chip_id != T8152 && !dptx_v27(service))
                 return 0xe00002c7;
             dprintf("DPTXPort: firmware reports link fault %u\n", command);
             memcpy(reply, data, min(reply_size, data_size));
@@ -694,7 +796,17 @@ int dcp_dptx_connect(dcp_dptx_if_t *dptx, dptx_phy_t *phy, u32 die, u32 port)
 
     dptx->port[port].phy = dptx->phy = phy;
 
-    int ret = dptxport_connect(dptx->port[port].service, 0, dptx_phy_dcp_output(phy), die);
+    int ret;
+    /* v27 checks the route before it takes the connection */
+    if (dptx->v27) {
+        ret = dptxport_validate_connection(dptx->port[port].service, 0, dptx_phy_dcp_output(phy),
+                                           die);
+        if (ret) {
+            printf("DPTXPort: v27 route to output %u refused: %d\n", dptx_phy_dcp_output(phy), ret);
+            return ret;
+        }
+    }
+    ret = dptxport_connect(dptx->port[port].service, 0, dptx_phy_dcp_output(phy), die);
     if (ret)
         return ret;
     return dptxport_request_display(dptx->port[port].service);
@@ -723,6 +835,17 @@ bool dcp_dptx_is_afkv2(const dcp_dptx_if_t *dptx)
     return dptx && afk_epic_is_v2(dptx->epic);
 }
 
+/* The dptx-port service's endpoint: 0x2a unless the firmware announced only 0x2c. */
+static u32 dcp_dptx_endpoint(rtkit_dev_t *rtk, bool *v27)
+{
+    *v27 = !rtkit_has_endpoint(rtk, DCP_DPTX_PORT_ENDPOINT) &&
+           rtkit_has_endpoint(rtk, DCP_DPTX_PORT_ENDPOINT_V27);
+    if (!*v27)
+        return DCP_DPTX_PORT_ENDPOINT;
+    printf("dcp-dptx: dptx-port on endpoint %#x (v27 layout)\n", DCP_DPTX_PORT_ENDPOINT_V27);
+    return DCP_DPTX_PORT_ENDPOINT_V27;
+}
+
 dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *dcp, u32 num_dptxports)
 {
     dcp_dptx_if_t *dptx = calloc(1, sizeof(dcp_dptx_if_t));
@@ -730,7 +853,8 @@ dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *dcp, u32 num_dptxports)
         return NULL;
 
     dptx->dcp = dcp;
-    dptx->epic = afk_epic_start_ep(dcp->afk, DCP_DPTX_PORT_ENDPOINT, dcp_dptx_ops, true);
+    u32 ep = dcp_dptx_endpoint(dcp->rtkit, &dptx->v27);
+    dptx->epic = afk_epic_start_ep(dcp->afk, ep, dcp_dptx_ops, true);
     if (!dptx->epic) {
         printf("dcp-dptx: failed to initialize EPIC\n");
         goto err_free;
