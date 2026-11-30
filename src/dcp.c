@@ -164,6 +164,8 @@ static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
                 if (pw8_hdmi)
                     r2 = smc_write_u64(smc, pw8_hdmi->key,
                                        ((u64)pw8_hdmi->hi << 32) | pw8_hdmi->lo | 1);
+                else
+                    printf("dcp: function-hdmi_pwr_en is not a pKW8 like dp2hdmi_pwr_en\n");
                 if (r1 || r2)
                     printf("dcp: pcon power failed: dp2hdmi=%d hdmi=%d\n", r1, r2);
                 smc_shutdown(smc);
