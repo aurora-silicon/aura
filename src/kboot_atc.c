@@ -4,7 +4,9 @@
 
 #include "kboot_atc.h"
 #include "adt.h"
+#include "boot_options.h"
 #include "devicetree.h"
+#include "dockchannel_uart.h"
 #include "malloc.h"
 #include "pmgr.h"
 #include "utils.h"
@@ -229,10 +231,11 @@ static const struct adt_tunable_info atc_tunables_t6030_dp[] = {
 /*
  * T8152 (J873g): the ADT's groups by name, at the PHY window offsets they apply to, in the order
  * the Linux PHY applies each list. A port that runs only USB3 on lane 0 (apple,fixed-usb3: the
- * front hub's) takes the USBC0 groups and lane 0's USB list; every other port runs CIO on both
- * lanes, lane 1 at lane 0 + 0x9000. The ADT has lane 0's groups only. One ACIOPHY_CMN_DFLT row
- * differs between the four PHYs of the same Mac, so it is calibration: it has to come from each
- * Mac's own ADT.
+ * front hub's) takes the USBC0 groups and lane 0's USB list; every other port runs both CIO
+ * (both lanes) and USB3 (either lane by plug orientation), lane 1 at lane 0 + 0x9000. On those
+ * Type-C ports the USBC0 groups sit at the front of each lane's USB list so CIO mode never
+ * writes them. The ADT has lane 0's groups only. One ACIOPHY_CMN_DFLT row differs between the
+ * four PHYs of the same Mac, so it is calibration: it has to come from each Mac's own ADT.
  */
 static const struct adt_tunable_info atc_tunables_t8152_cio[] = {
     {"tunable_ACIOPHY_CMN_DFLT", "apple,tunable-common-a", 0x800, 0x100, true},
@@ -499,6 +502,24 @@ static u32 read_fuse(const struct atc_fuse_info *fuse)
     fuse_data.dword >>= fuse->fuse_bit;
     fuse_data.dword &= (1ULL << fuse->fuse_len) - 1;
     return FIELD_PREP(fuse->reg_mask, fuse_data.dword);
+}
+
+void kboot_atc_apply_t8103_fuses(int port, u64 core_base)
+{
+    const struct atc_fuse_info *fuses = NULL;
+    size_t n_fuses = 0;
+
+    if (port == 0) {
+        fuses = atc_fuses_t8103_port0;
+        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port0);
+    } else if (port == 1) {
+        fuses = atc_fuses_t8103_port1;
+        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port1);
+    }
+    for (size_t i = 0; i < n_fuses; ++i) {
+        u64 addr = core_base + fuses[i].reg_offset;
+        write32(addr, (read32(addr) & ~fuses[i].reg_mask) | read_fuse(&fuses[i]));
+    }
 }
 
 static int dt_append_atc_fuses_helper(void *dt, int fdt_node, const struct atc_fuse_info *fuses,
@@ -905,6 +926,51 @@ static void dt_copy_atc_t6030_dp_tunables(void *dt, int adt_node, int fdt_node,
 }
 
 /*
+ * T8152 Type-C ports run both CIO and USB3 (either lane by plug orientation). Publish both USB3
+ * lane lists together from the shared T8152 USB3 group table so missing or malformed USB3
+ * calibration clears only the two USB3 properties and leaves valid common/CIO tuning intact.
+ */
+static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node,
+                                            const char *adt_path)
+{
+    static const char *const lane_names[] = {
+        "apple,tunable-lane0-usb",
+        "apple,tunable-lane1-usb",
+    };
+
+    for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++)
+        fdt_delprop(dt, fdt_node, lane_names[lane]);
+
+    for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++) {
+        u32 lane_bias = lane ? 0x9000 : 0;
+
+        for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8152_usb3); i++) {
+            struct adt_tunable_info entry = atc_tunables_t8152_usb3[i];
+            bool is_usbc0 = entry.reg_offset == 0x15c00;
+            bool is_lane0 = !strcmp(entry.fdt_name, "apple,tunable-lane0-usb");
+
+            if (!is_usbc0 && !is_lane0)
+                continue;
+            entry.fdt_name = lane_names[lane];
+            if (is_lane0)
+                entry.reg_offset += lane_bias;
+            u32 len;
+            const void *raw = adt_getprop(adt, adt_node, entry.adt_name, &len);
+            if (entry.required && (!raw || !len))
+                goto cleanup;
+            if (dt_append_atc_tunable(dt, adt_node, fdt_node, &entry))
+                goto cleanup;
+        }
+    }
+    return;
+
+cleanup:
+    for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++)
+        fdt_delprop(dt, fdt_node, lane_names[lane]);
+    printf("FDT: %s: T8152 USB3 lane tunables unavailable; keeping CIO tuning\n", adt_path);
+}
+
+/*
  * The controller tunables macOS applies in either role (usb-drdN in the ADT), for the dwc3 node
  * driven by that ATC PHY. dwc3-apple applies them after each core reset. Without them a controller
  * in device mode enumerates but never finishes SET_CONFIGURATION for a function that queues an
@@ -1145,6 +1211,10 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
                adt_path);
         goto cleanup;
     }
+
+    if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8152", 0) &&
+        !fdt_getprop(dt, fdt_node, "apple,fixed-usb3", NULL))
+        dt_copy_t8152_cio_usb3_tunables(dt, adt_node, fdt_node, adt_path);
 
     dt_copy_drd_default_tunables(dt, port, dt_alias);
     return;
@@ -1498,6 +1568,30 @@ static T6050_ATC_INIT void t6050_clear_atc(void *dt, int node)
         fdt_delprop(dt, node, t6050_atc_tunables[i].fdt_name);
 }
 
+/*
+ * Port 0 (the left-back port) is also the debug link: the DockChannel console a debug host reads
+ * and aura's USB proxy. A debug boot is one in which kboot keeps the console on the debug UART
+ * (aura-debug, aura-console, or a debugusb host on the DockChannel console).
+ */
+static T6050_ATC_INIT bool t6050_debug_boot(void)
+{
+    if (aura_debug_enabled() || aura_console_enabled())
+        return true;
+#ifdef DEBUGUSB_PROXY
+    if (dockchannel_uart_host_seen())
+        return true;
+#endif
+    return false;
+}
+
+static T6050_ATC_INIT bool t6050_phy_enabled(void *dt, int node)
+{
+    int len;
+    const char *status = fdt_getprop(dt, node, "status", &len);
+
+    return !status || !strcmp(status, "okay") || !strcmp(status, "ok");
+}
+
 /* All or nothing per port; on failure the PHY is left without tunables, as before. */
 static T6050_ATC_INIT void t6050_setup_atc(void *dt)
 {
@@ -1515,6 +1609,19 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
         if (!index || len != 4 || port > 5 ||
             !fdt_getprop(dt, node, "apple,guest-port-reserved", NULL))
             continue;
+        /*
+         * Port 0's tables only go to a PHY the device tree enables (the K boards; J714s keeps it
+         * disabled for its handoff group and is not touched). On a debug boot the PHY is left
+         * without tables, including any the input carried, so the OS PHY driver does not bind
+         * and the port stays as the debug host left it.
+         */
+        if (!port && !t6050_phy_enabled(dt, node))
+            continue;
+        if (!port && t6050_debug_boot()) {
+            t6050_clear_atc(dt, node);
+            printf("FDT: T6050 ATC0 kept for the debug link: no tunables\n");
+            continue;
+        }
         t6050_clear_atc(dt, node);
         bool ok = !t6050_export_atc(dt, node, port);
         if (!ok)

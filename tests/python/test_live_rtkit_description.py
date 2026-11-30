@@ -42,12 +42,15 @@ FUNCTIONS = (
     "static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat, bool nomap,",
     "static int dt_device_add_mem_region(const char *alias, uint32_t phandle, const char *name)",
     "static int dt_reserve_live_rtkit_buffer(const char *path, const char *alias,",
+    "static int dt_publish_one_live_rtkit(const struct rtkit_live_state *st, const char *alias,",
     "static int dt_publish_live_rtkit(u64 lo, u64 hi)",
 )
 
 DISPLAY_FUNCTIONS = (
     "int display_live_rtkit_record(struct display_live_rtkit_record *rec)",
     "static int display_parse_live_rtkit_record(const void *prop, u32 len,",
+    "const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias)",
+    "const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias)",
     "const struct rtkit_live_state *display_live_rtkit_state(const char **alias)",
 )
 
@@ -64,6 +67,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define BIT(x) (1UL << (x))
 #define SZ_16K 0x4000
+#define T8103 0x8103
+static u32 chip_id;
 @LAYOUT@
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 static void *dt;
@@ -83,6 +88,7 @@ static bool have_prop;
 static void *adt = chosen_prop;
 static const display_config_t *display_get_config(void) { return &config; }
 static bool dcp_handed_on_live(void) { return handed_on; }
+static bool display_handed_on_live(void) { return handed_on; }
 static const struct rtkit_live_state *dcp_live_rtkit_state(void)
 {
     return handed_on && described ? &session : NULL;

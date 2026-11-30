@@ -60,6 +60,8 @@ struct display_live_rtkit_record {
 
 int display_live_rtkit_record(struct display_live_rtkit_record *rec);
 const struct rtkit_live_state *display_live_rtkit_state(const char **alias);
+const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias);
+const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias);
 
 /* The second display's framebuffer (J873g HDMI next to USB-C), base 0 if none. */
 extern struct boot_video display_second_video;
