@@ -5050,13 +5050,12 @@ static int dt_reserve_asc_segments_at(int fdt_node, const char *adt_path, const 
         uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
 
         /*
-         * The OS log segment (flags 0xa) of a T6030, T8132 or T8152 display coprocessor,
-         * internal or external, runs at its physical address and is not reached
-         * through the DART: reserve its RAM, marked as such, without an IOMMU
-         * mapping.
+         * The OS log segment (flags 0xa) of a display coprocessor, internal or
+         * external, runs at its physical address and is not reached through the
+         * DART: reserve its RAM, marked as such, without an IOMMU mapping. The
+         * segment's own flag selects this, on every chip.
          */
-        if ((chip_id == T6030 || chip_id == T8132 || chip_id == T8152) &&
-            !strncmp(fdt_path, "dcp", 3) && seg->unk == 0xa)
+        if (!strncmp(fdt_path, "dcp", 3) && seg->unk == 0xa)
             ret = fdt_setprop_empty(dt, mem_node, "apple,dcp-os-log");
         else
             ret = dt_device_set_reserved_mem(mem_node, node_name, dev_phandle, iova, seg_size);
@@ -9418,33 +9417,40 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
 }
 
 /*
- * J804 (T8152) internal display handoff for Linux's DCP driver. Opt-in with the kernel argument
- * j804.dcp=1; without it, or if any check or later step fails, nothing is published (the tree is
- * edited in a dt_display_transaction()) and the display nodes stay disabled (the panel keeps the
- * simple-framebuffer).
+ * T8152 internal display handoff for Linux's DCP driver, on every T8152 tree whose "dcp" alias is
+ * an apple,t8152-dcp node (the J804's). If any check or later step fails, nothing is published
+ * (the tree is edited in a dt_display_transaction()) and the display nodes stay disabled (the
+ * panel keeps the simple-framebuffer). A tree with the apple,t8152-dcp-iboot contract (J873g) is
+ * not a target.
  *
  * iBoot leaves the DCP running with its firmware mapped through locked DART tables. The ADT
  * iop-dcp-nub segment-ranges give each segment's physical address and, in "remap", its DVA in the
  * DARTs' 1 TiB window, except __OS_LOG (flags 0xa), whose remap repeats the physical address. Every
- * dart-dcp SID 23 page and every dart-disp0 SID 0 / SID 16 page is checked against those segments
- * before anything is published: dcp gets one reserved region per segment, display (SID 0) and
- * disp0_piodma (SID 16) get the flags-2 segments their tables map, with iommu-addresses.
+ * dart-dcp DCP-stream page and every dart-disp0 SID 0 / SID 16 page is checked against those
+ * segments before anything is published: dcp gets one reserved region per segment, display (SID 0)
+ * and disp0_piodma (SID 16) get the flags-2 segments their tables map, with iommu-addresses. The
+ * coprocessor and both DARTs are found by their ADT reg.
+ *
+ * The DCP stays as iBoot started it, so apple,dcp-rtkit-running stays absent:
+ * dt_set_dcp_state_t8152() publishes it only for a DCP aura itself started.
  */
-#define J804_DCP_COPROC 0x286e00000UL
-#define J804_DART_DCP   0x286340000UL
-#define J804_DART_DISP0 0x286300000UL
-#define J804_DCP_SID    23
+/* The DCP's stream on dart-dcp. */
+#define T8152_DCP_SID 23
+/* remap[63:36]: the DARTs' 1 TiB DVA window (0x10 << 36) the firmware segments run in. */
+#define T8152_DCP_DVA_SHIFT  36
+#define T8152_DCP_DVA_WINDOW 0x10
 
-static int j804_dcp_page(u64 iova, u64 physical, void *opaque)
+static int t8152_dcp_page(u64 iova, u64 physical, void *opaque)
 {
     struct j713_display_maps *maps = opaque;
     for (u32 i = 0; i < maps->count; i++) {
         const struct adt_segment_ranges *seg = &maps->segments[i];
-        u64 start = seg->remap & ((1ULL << 36) - 1);
+        u64 start = seg->remap & ((1ULL << T8152_DCP_DVA_SHIFT) - 1);
         u64 size = ALIGN_UP((u64)seg->size, SZ_16K);
         if (seg->unk == 0xa || iova < start || iova - start >= size)
             continue;
-        if ((seg->remap >> 36) != 0x10 || physical != seg->phys + iova - start)
+        if ((seg->remap >> T8152_DCP_DVA_SHIFT) != T8152_DCP_DVA_WINDOW ||
+            physical != seg->phys + iova - start)
             return -1;
         maps->bytes[i] += SZ_16K;
         return 0;
@@ -9452,18 +9458,15 @@ static int j804_dcp_page(u64 iova, u64 physical, void *opaque)
     return -1;
 }
 
-static bool dt_bootargs_have(const char *token)
+/* The register window of an ADT DART, by its reg; -1 when the ADT has none. */
+static int t8152_dcp_dart(const char *path, u64 *base, u64 *size)
 {
-    int node = fdt_path_offset(dt, "/chosen"), len = 0;
-    const char *args = node < 0 ? NULL : fdt_getprop(dt, node, "bootargs", &len);
-    size_t n = strlen(token);
+    int trace[8];
 
-    if (!args || len <= 0)
-        return false;
-    for (const char *p = args; (p = strstr(p, token)); p += n)
-        if ((p == args || dt_bootarg_space(p[-1])) && (!p[n] || dt_bootarg_space(p[n])))
-            return true;
-    return false;
+    if (adt_path_offset_trace(adt, path, trace) < 0 ||
+        adt_get_reg(adt, trace, "reg", 0, base, size) < 0 || !*base || !*size)
+        return -1;
+    return 0;
 }
 
 static int dt_set_status_okay_iommu(const char *alias)
@@ -9479,7 +9482,7 @@ static int dt_set_status_okay_iommu(const char *alias)
 }
 
 /* Runs in dt_display_transaction(): a failure at any step discards every edit it made. */
-static int dt_set_j804_dcp_handoff_one(unsigned int unused)
+static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
 {
     (void)unused;
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
@@ -9488,27 +9491,34 @@ static int dt_set_j804_dcp_handoff_one(unsigned int unused)
     u32 len;
     if (nub < 0 || chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram_start) < 0 ||
         ADT_GETPROP(adt, chosen, "dram-size", &dram_size) < 0 || !dram_size)
-        bail("FDT: J804 DCP: missing ADT nub or DRAM bounds\n");
+        bail("FDT: T8152 DCP: missing ADT nub or DRAM bounds\n");
     const struct adt_segment_ranges *segments = adt_getprop(adt, nub, "segment-ranges", &len);
     if (!segments || !len || len % sizeof(*segments) || len / sizeof(*segments) > 32)
-        bail("FDT: J804 DCP: invalid segment-ranges\n");
+        bail("FDT: T8152 DCP: invalid segment-ranges\n");
     u32 count = len / sizeof(*segments);
     for (u32 i = 0; i < count; i++) {
         u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
         if (!size || (segments[i].phys | segments[i].remap) & (SZ_16K - 1) ||
             segments[i].phys < dram_start || segments[i].phys + size > dram_start + dram_size)
-            bail("FDT: J804 DCP: invalid segment %u\n", i);
+            bail("FDT: T8152 DCP: invalid segment %u\n", i);
     }
 
-    u32 cpu = read32(J804_DCP_COPROC + 0x44);
-    if (!(cpu & BIT(4)))
-        bail("FDT: J804 DCP: coprocessor is not running (CPU_CONTROL 0x%x)\n", cpu);
+    u64 dart_dcp, dart_dcp_size, dart_disp0, dart_disp0_size;
+    if (t8152_dcp_dart("/arm-io/dart-dcp", &dart_dcp, &dart_dcp_size) ||
+        t8152_dcp_dart("/arm-io/dart-disp0", &dart_disp0, &dart_disp0_size))
+        bail("FDT: T8152 DCP: no ADT reg for dart-dcp or dart-disp0\n");
+
+    asc_dev_t *asc = asc_init("/arm-io/dcp");
+    bool running = asc && asc_cpu_running(asc);
+    asc_free(asc);
+    if (!running)
+        bail("FDT: T8152 DCP: coprocessor is not running\n");
 
     /* Every page the running firmware maps must belong to a segment. */
     struct j713_display_maps dcpmap = {.segments = segments, .count = count};
-    if (dart_walk_locked_t8110(J804_DART_DCP, 0x20000, J804_DCP_SID, dram_start, dram_size,
-                               j804_dcp_page, &dcpmap))
-        bail("FDT: J804 DCP: dart-dcp SID %u maps outside the firmware segments\n", J804_DCP_SID);
+    if (dart_walk_locked_t8110(dart_dcp, dart_dcp_size, T8152_DCP_SID, dram_start, dram_size,
+                               t8152_dcp_page, &dcpmap))
+        bail("FDT: T8152 DCP: dart-dcp SID %u maps outside the firmware segments\n", T8152_DCP_SID);
 
     const char *aliases[] = {"disp0", "disp0_piodma"};
     const u8 streams[] = {0, 16};
@@ -9517,32 +9527,32 @@ static int dt_set_j804_dcp_handoff_one(unsigned int unused)
         {.segments = segments, .count = count},
     };
     for (u32 n = 0; n < 2; n++) {
-        if (dart_walk_locked_t8110(J804_DART_DISP0, 0xc000, streams[n], dram_start, dram_size,
+        if (dart_walk_locked_t8110(dart_disp0, dart_disp0_size, streams[n], dram_start, dram_size,
                                    j713_display_page, &maps[n]))
-            bail("FDT: J804 DCP: dart-disp0 SID %u maps outside the firmware segments\n",
+            bail("FDT: T8152 DCP: dart-disp0 SID %u maps outside the firmware segments\n",
                  streams[n]);
         for (u32 i = 0; i < count; i++)
             if (maps[n].bytes[i] && maps[n].bytes[i] != ALIGN_UP((u64)segments[i].size, SZ_16K))
-                bail("FDT: J804 DCP: SID %u maps segment %u partially\n", streams[n], i);
+                bail("FDT: T8152 DCP: SID %u maps segment %u partially\n", streams[n], i);
     }
 
     const char *uuid = adt_getprop(adt, nub, "uuid", &len);
     if (!uuid || len != 37 || uuid[len - 1] ||
         fdt_setprop_string(dt, fdt_path_offset(dt, "dcp"), "apple,firmware-uuid", uuid))
-        bail("FDT: J804 DCP: cannot publish the firmware UUID\n");
+        bail("FDT: T8152 DCP: cannot publish the firmware UUID\n");
 
     if (dt_reserve_asc_firmware("/arm-io/dcp/iop-dcp-nub", NULL, "dcp", true, 0))
-        bail("FDT: J804 DCP: firmware reservation failed\n");
+        bail("FDT: T8152 DCP: firmware reservation failed\n");
 
     u32 phandles[2];
     for (u32 n = 0; n < 2; n++) {
         int node = fdt_path_offset(dt, aliases[n]);
         if (node < 0)
-            bail("FDT: J804 DCP: no %s alias\n", aliases[n]);
+            bail("FDT: T8152 DCP: no %s alias\n", aliases[n]);
         phandles[n] = fdt_get_phandle(dt, node);
         if (!phandles[n] && (fdt_generate_phandle(dt, &phandles[n]) ||
                              fdt_setprop_u32(dt, node, "phandle", phandles[n])))
-            bail("FDT: J804 DCP: no phandle for %s\n", aliases[n]);
+            bail("FDT: T8152 DCP: no phandle for %s\n", aliases[n]);
     }
     for (u32 i = 0; i < count; i++) {
         if (!maps[0].bytes[i] && !maps[1].bytes[i])
@@ -9567,21 +9577,18 @@ static int dt_set_j804_dcp_handoff_one(unsigned int unused)
 
     if (dt_set_status_okay_iommu("dcp") || dt_set_status_okay_iommu("disp0") ||
         dt_set_status_okay_iommu("disp0_piodma"))
-        bail("FDT: J804 DCP: could not enable the display nodes\n");
-    printf("FDT: J804 DCP handoff published (%u segments, firmware %s)\n", count, uuid);
+        bail("FDT: T8152 DCP: could not enable the display nodes\n");
+    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s)\n", count, uuid);
     return 0;
 }
 
-static int dt_set_j804_dcp_handoff(void)
+/* The hardware selects the handoff: a "dcp" alias naming an apple,t8152-dcp node. */
+static int dt_set_t8152_dcp_handoff(void)
 {
     int dcp = fdt_path_offset(dt, "dcp");
-    if (board_id != 0x22 || dcp < 0 || fdt_node_check_compatible(dt, dcp, "apple,t8152-dcp"))
+    if (dcp < 0 || fdt_node_check_compatible(dt, dcp, "apple,t8152-dcp"))
         return 0;
-    if (!dt_bootargs_have("j804.dcp=1")) {
-        printf("FDT: J804 DCP handoff not requested (j804.dcp=1)\n");
-        return 0;
-    }
-    return dt_display_transaction(dt_set_j804_dcp_handoff_one, 0);
+    return dt_display_transaction(dt_set_t8152_dcp_handoff_one, 0);
 }
 
 static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
@@ -14327,8 +14334,8 @@ static int dt_prepare_t8152(void)
             dt_set_gpu(dt))
             return -1;
         /* Fail-soft: a refused handoff leaves the display nodes disabled. */
-        if (dt_set_j804_dcp_handoff())
-            printf("FDT: J804 DCP handoff not published\n");
+        if (dt_set_t8152_dcp_handoff())
+            printf("FDT: T8152 DCP handoff not published\n");
         dt_set_dcpext_t8152();
     }
     if (dt_set_dcp_state_t8152())
