@@ -30,7 +30,13 @@ need their own flags, and each overwrites `build/`:
 | Image | Flags |
 |---|---|
 | Stage 1 | `RELEASE=1 CHAINLOADING=1` |
+| Stage 1 with its own display | `RELEASE=1 CHAINLOADING=1 STAGE1_DISPLAY=1` |
 | ESP Stage 2 | `RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1` |
+
+Stage 1 starts no DCP by default on any Mac; the ESP Stage 2 brings up the
+display, so the first aura picture comes from Stage 2. `STAGE1_DISPLAY=1`
+opts a Stage 1 build into starting the DCP itself; its legacy-mailbox start
+gives up after 6 s without IOP power and boots on without a picture.
 
 Only an `ESP_STAGE2=1` image may be used as the ESP Stage 2;
 `tools/compose_stage2.py` rejects any other. See
