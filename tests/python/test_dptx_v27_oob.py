@@ -54,12 +54,28 @@ typedef int32_t s32;
 #define SZ_16K (1 << 14)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+#define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 #define dprintf(...) do { } while (0)
 static void dma_rmb(void) {}
 static void dma_wmb(void) {}
 static int flushed, invalidated;
-static void dc_cvac_range(void *a, size_t n) { flushed++; }
-static void dc_ivac_range(void *a, size_t n) { invalidated++; }
+static u64 last_flush_addr, last_inv_addr;
+static size_t last_flush_len, last_inv_len;
+static void dc_cvac_range(void *a, size_t n)
+{
+    assert(((u64)a & 63) == 0 && (n & 63) == 0 && n > 0);
+    last_flush_addr = (u64)a;
+    last_flush_len = n;
+    flushed++;
+}
+static void dc_civac_range(void *a, size_t n)
+{
+    assert(((u64)a & 63) == 0 && (n & 63) == 0 && n > 0);
+    last_inv_addr = (u64)a;
+    last_inv_len = n;
+    invalidated++;
+}
 '''
 
 
@@ -117,6 +133,15 @@ int main(void)
     assert(flushed == 2);
     assert(rtkit_access_remote(&rtk, dva, in, sizeof(in), false) && !memcmp(in, out, 64));
     assert(invalidated == 2);
+    /* an unaligned span crossing a 64-byte boundary covers both cache lines */
+    u8 unaligned_out[24], unaligned_in[24];
+    for (int i = 0; i < 24; i++)
+        unaligned_out[i] = 0xa0 + i;
+    assert(rtkit_access_remote(&rtk, DVA(0, 0x30), unaligned_out, sizeof(unaligned_out), true));
+    assert(last_flush_addr == dart.map[0] && last_flush_len == 128);
+    assert(rtkit_access_remote(&rtk, DVA(0, 0x30), unaligned_in, sizeof(unaligned_in), false));
+    assert(last_inv_addr == dart.map[0] && last_inv_len == 128);
+    assert(!memcmp(unaligned_in, unaligned_out, sizeof(unaligned_out)));
     /* the check alone */
     assert(rtkit_access_remote(&rtk, dva, NULL, 64, true));
 
@@ -386,6 +411,9 @@ int main(void)
     memcpy(data + 16, &two, 4);
     assert(dptxport_call_v27(&s, 0, DPTX_APCALL_SET_DRIVE_SETTINGS, data, 40, reply, 64) ==
            0xe00002c2);
+    /* a SET_DRIVE_SETTINGS reply too short for the lanes is refused without touching the PHY */
+    assert(dptxport_call_v27(&s, 0, DPTX_APCALL_SET_DRIVE_SETTINGS, data, 64, reply, 32) ==
+           0xe00002c2 && drive_calls == 1);
     puts("ok");
     return 0;
 }

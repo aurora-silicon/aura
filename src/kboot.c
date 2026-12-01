@@ -13451,6 +13451,12 @@ __attribute__((unused)) static int dt_transfer_virtios(void)
  * performance-controller node ("apple,<soc>-clpc") as
  * apple,low-power-frequency-max-mhz, in the same unit. Without either,
  * nothing is done.
+ *
+ * With the ceiling, the package power target of Low Power mode
+ * (pkg-lpm-power-target, watts in 8.24 fixed point; 255.0 means none) goes
+ * to the same node as apple,low-power-mw, in milliwatts, where the node names
+ * the SMC power reading the OS holds at it (apple,power-key-id). Other nodes
+ * keep their own target, if any.
  */
 static int dt_set_clpc_low_power(void)
 {
@@ -13461,6 +13467,11 @@ static int dt_set_clpc_low_power(void)
     u32 mhz;
     if (ADT_GETPROP(adt, anode, "cpu-low-power-frequency-max", &mhz) < 0 || !mhz)
         return 0;
+
+    u32 target, mw = 0;
+    if (ADT_GETPROP(adt, anode, "pkg-lpm-power-target", &target) >= 0 && target &&
+        target < (255U << 24))
+        mw = (u32)(((u64)target * 1000) >> 24);
 
     for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
         int count = fdt_stringlist_count(dt, node, "compatible");
@@ -13482,6 +13493,11 @@ static int dt_set_clpc_low_power(void)
         if (fdt_setprop_u32(dt, node, "apple,low-power-frequency-max-mhz", mhz))
             bail("FDT: CLPC: cannot set apple,low-power-frequency-max-mhz\n");
         printf("FDT: CLPC: Low Power mode CPU ceiling %u MHz\n", mhz);
+        if (mw && fdt_getprop(dt, node, "apple,power-key-id", NULL)) {
+            if (fdt_setprop_u32(dt, node, "apple,low-power-mw", mw))
+                bail("FDT: CLPC: cannot set apple,low-power-mw\n");
+            printf("FDT: CLPC: Low Power mode power target %u mW\n", mw);
+        }
         return 0;
     }
 
