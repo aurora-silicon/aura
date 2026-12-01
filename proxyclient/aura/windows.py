@@ -27,12 +27,14 @@ MTP_HANDOFF = 0x0400
 CPUFREQ_OWNERSHIP = 0x0800
 XFER = 0x2000  # HvXfer bulk channel: P_HV_MAP_XFER + HV_XFER events (src/hv/windows/hv_xfer.c)
 ECPU_BOOT_STATE = 0x4000  # P_HV_WINDOWS_ECPU_BOOT_STATE (docs/t8142-ecpu-stepup.md)
+TSO = 0x8000  # Hardware TSO enable: HV_WINDOWS_TSO (ACTLR_EL12.EnTSO)
 CONFIG_T8142_EXPERIMENTAL = 0x0001
 CONFIG_FRAMEBUFFER_SHADOW = 0x0002
 CONFIG_SERIAL_CAPTURE = 0x0004
 CONFIG_SERIAL_CDC = 0x0008
 CONFIG_MTP = 0x0010
 CONFIG_CPUFREQ = 0x0020
+CONFIG_TSO = 0x0040
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
 MTP_RESERVED_BASE = 0x10020000000
 MTP_RESERVED_SIZE = 0x200000
@@ -75,7 +77,7 @@ def number(value, label):
 
 def validate_capabilities(value, framebuffer="native", guest_compatibility="none", n1="disabled",
                           reserved_memory=False, serial="disabled", mtp="disabled", cpufreq="disabled",
-                          xfer=False, ecpu_boot_state=0):
+                          xfer=False, ecpu_boot_state=0, tso=False):
     require(isinstance(value, int) and value >> 32 == CAPS_MAGIC >> 32,
             "resident is not an explicit Windows Aura personality")
     require((value >> 16) & 0xffff == CAPS_ABI, "unsupported Windows Aura capability ABI")
@@ -83,7 +85,7 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if framebuffer == "bgra-shadow":
         require(value & FRAMEBUFFER_SHADOW, "resident lacks the framebuffer conversion backend")
     if (framebuffer != "native" or guest_compatibility != "none" or serial in ("capture", "cdc")
-            or mtp != "disabled"):
+            or mtp != "disabled" or tso):
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
     if n1 != "disabled":
         require(value & N1_HANDOFF, "resident lacks the N1 handoff producer")
@@ -106,6 +108,9 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if ecpu_boot_state:
         require(value & ECPU_BOOT_STATE and value & CONFIGURATION,
                 "resident lacks the explicit E-cluster boot state")
+    if tso:
+        require(value & TSO and value & CONFIGURATION,
+                "resident lacks explicit hardware TSO support")
     return value & 0xffff
 
 
@@ -132,6 +137,7 @@ class LaunchPlan:
     xfer: object = None
     ecpu_boot_state: int = 0  # 0: keep the firmware handoff state (key absent)
     unified_display: str = "disabled"  # key absent: Mu keeps the legacy GPU and display pair
+    tso: bool = False
 
 
 XFER_FIELDS = {"doorbell", "window_bytes", "serve_dir", "inbox", "compress"}
@@ -254,7 +260,7 @@ def plan_profile(filename):
     require(profile.get("schema") == "aura.windows.boot.v1", "unsupported Windows boot profile")
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
-                             "xfer", "ecpu_boot_state", "unified_display"},
+                             "xfer", "ecpu_boot_state", "unified_display", "tso"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -361,6 +367,8 @@ def plan_profile(filename):
         require("aura-mtp-handoff" not in names, "aura-mtp-handoff is an automatic reservation")
         reserved.append({"name": "aura-mtp-handoff", "base": MTP_RESERVED_BASE,
                          "size": MTP_RESERVED_SIZE})
+    tso = profile.get("tso", False)
+    require(isinstance(tso, bool), "tso must be a boolean")
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
             "boot_args must be at most 255 ASCII bytes without NUL")
@@ -376,7 +384,7 @@ def plan_profile(filename):
     return LaunchPlan(filename, profile, raw, hashlib.sha256(raw).hexdigest(), b"".join(composed),
                       tuple(images), entry, chip, model, framebuffer, compatibility, usb, n1,
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
-                      ecpu_boot_state=ecpu_boot_state, unified_display=unified_display)
+                      ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso)
 
 
 def _aligned(value, alignment):
@@ -627,9 +635,11 @@ class HardwareSession:
                 "framebuffer_depth": args.video.depth & 255}
 
     def prepare(self, plan):
+        tso = getattr(plan, "tso", False)
         validate_capabilities(self.capabilities(), plan.framebuffer, plan.guest_compatibility, plan.n1,
                               bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
-                              xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state)
+                              xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
+                              tso=tso)
         self.validate_serial_transport(plan)
         if plan.serial == "capture":
             from .windows_serial import WindowsSerialRecorder
@@ -681,6 +691,7 @@ class HardwareSession:
         self.hv.windows_cpufreq = plan.cpufreq
         self.hv.windows_ecpu_boot_state = plan.ecpu_boot_state
         self.hv.windows_unified_display = plan.unified_display
+        self.hv.windows_tso = getattr(plan, "tso", False)
         self.hv.windows_serial = plan.serial
         self.hv.windows_serial_recorder = self.serial_capture
         self.hv.windows_xfer = plan.xfer is not None
@@ -772,7 +783,8 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             caps = session.capabilities()
             validate_capabilities(caps, plan.framebuffer, plan.guest_compatibility, plan.n1,
                                   bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
-                                  xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state)
+                                  xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
+                                  tso=plan.tso)
             identity = session.identity()
             require(identity["chip_id"] == plan.chip_id and identity["model"] == plan.model,
                     "target identity does not match the Windows profile")

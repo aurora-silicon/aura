@@ -107,6 +107,7 @@ class HV(Reloadable):
         self.windows_cpufreq = "disabled"
         self.windows_ecpu_boot_state = 0
         self.windows_unified_display = "disabled"
+        self.windows_tso = False
         self.windows_mtp_ready = False
         self.windows_mtp_attempted = False
         self.windows_initialized = False
@@ -1548,15 +1549,16 @@ class HV(Reloadable):
         if self.windows:
             from ..windows import (CONFIGURATION, CONFIG_FRAMEBUFFER_SHADOW,
                                    CONFIG_T8142_EXPERIMENTAL, CONFIG_SERIAL_CAPTURE,
-                                   CONFIG_SERIAL_CDC, CONFIG_MTP, CONFIG_CPUFREQ, MTP_DISABLED_PROPERTY,
-                                   MTP_RESERVED_BASE, MTP_RESERVED_SIZE, ecpu_boot_state_khz,
-                                   validate_capabilities)
+                                   CONFIG_SERIAL_CDC, CONFIG_MTP, CONFIG_CPUFREQ, CONFIG_TSO,
+                                   MTP_DISABLED_PROPERTY, MTP_RESERVED_BASE, MTP_RESERVED_SIZE,
+                                   ecpu_boot_state_khz, validate_capabilities)
             caps = validate_capabilities(self.p.hv_windows_capabilities(), self.windows_framebuffer,
                                          self.windows_guest_compatibility, self.windows_n1,
                                          self.windows_memory_guard is not None, self.windows_serial,
                                          self.windows_mtp, self.windows_cpufreq,
                                          xfer=self.windows_xfer,
-                                         ecpu_boot_state=self.windows_ecpu_boot_state)
+                                         ecpu_boot_state=self.windows_ecpu_boot_state,
+                                         tso=self.windows_tso)
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
                 if not guard or not any(r["base"] == MTP_RESERVED_BASE and
@@ -1594,6 +1596,8 @@ class HV(Reloadable):
                     flags |= CONFIG_MTP
                 if self.windows_cpufreq == "j813-manual-v1":
                     flags |= CONFIG_CPUFREQ
+                if self.windows_tso:
+                    flags |= CONFIG_TSO
                 khz = None
                 if self.windows_ecpu_boot_state:
                     # Before any mutation: the C side re-checks this ADT entry.
