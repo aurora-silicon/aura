@@ -21,11 +21,18 @@
  * Missing properties and incomplete row arrays are omitted. Amps are matched by compatible and
  * I2C address, which must identify exactly one node. The loader validates the group before writing
  * its rows.
+ *
+ * Each group is written on a copy of the tree, and the copy replaces the tree only when every
+ * property of every amp of the group was set. A tree that runs out of room partway through a
+ * group (the only write that can fail once the amps are matched) therefore keeps every amp of
+ * that group as it gave it: the kernel gets the whole group's configuration or none of it, on
+ * every chip.
  */
 
 #include "kboot_audio.h"
 #include "adt.h"
 #include "adt_gpio.h"
+#include "malloc.h"
 #include "string.h"
 #include "types.h"
 #include "utils.h"
@@ -249,6 +256,31 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
     return 0;
 }
 
+/*
+ * setup_amp_group() on a copy of the tree: the copy replaces the tree only when the whole group
+ * was set, so a write that fails partway (no room left) leaves every amp as the tree gave it.
+ * This is the only way a group is written.
+ */
+static int setup_amp_group_staged(void *dt, const void *adt, int arm_io, int group,
+                                  const struct amp_family *family)
+{
+    size_t size = fdt_totalsize(dt);
+    void *scratch = malloc(size);
+    int ret;
+
+    if (!scratch) {
+        printf("kboot: audio: %s: no memory for a copy of the tree, group left alone\n",
+               adt_get_name(adt, group));
+        return -1;
+    }
+    memcpy(scratch, dt, size);
+    ret = setup_amp_group(scratch, adt, arm_io, group, family);
+    if (!ret)
+        memcpy(dt, scratch, size);
+    free(scratch);
+    return ret;
+}
+
 int kboot_audio_amp_config(void *dt, const void *adt)
 {
     int arm_io = adt_path_offset(adt, "/arm-io");
@@ -284,7 +316,7 @@ int kboot_audio_amp_config(void *dt, const void *adt)
                 for (size_t p = 0; !configured && p < family->nr_props; p++)
                     configured = adt_getprop(adt, dev, family->props[p].adt, NULL);
                 if (configured)
-                    setup_amp_group(dt, adt, arm_io, dev, family);
+                    setup_amp_group_staged(dt, adt, arm_io, dev, family);
                 break;
             }
         }
