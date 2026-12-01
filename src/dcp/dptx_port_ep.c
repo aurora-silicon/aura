@@ -609,7 +609,8 @@ static u64 dptxport_call_v27(afk_epic_service_t *service, u16 group, u32 command
                 return 0xe00002c2;
             memcpy(&count, data + (set ? 16 : 0), sizeof(count));
             if (count > ARRAY_SIZE(port->drive) ||
-                (set ? data_size : reply_size) < 32 + count * sizeof(*port->drive))
+                (set && data_size < 32 + count * sizeof(*port->drive)) ||
+                reply_size < 32 + count * sizeof(*port->drive))
                 return 0xe00002c2;
             if (set) {
                 dptx_drive_settings_t settings[ARRAY_SIZE(port->drive)];
