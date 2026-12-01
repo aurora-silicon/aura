@@ -25,16 +25,13 @@ chainload = ["dep:fatfs", "dep:uuid"]
 sptm_virt_esp = ["chainload"]
 
 # One codegen unit: with the default 16, functions are ordered differently from build to
-# build, and the same tree gives a different image.
+# build, and the same tree gives a different image. Optimize every crate for size so Stage 1
+# and the ESP Stage 2 stay below the DCP log buffer (aura-raw.ld); fatfs, sha1_smol, uuid and
+# versions are setup/boot code, not hot paths.
 [profile.release]
 codegen-units = 1
-
-# Signature checks run once per boot: size matters more than speed (aura-raw.ld file limit).
-[profile.release.package.ed25519-compact]
 opt-level = "z"
 
-# So is aura's own Rust: setup code (ADT lookups, GPU init data, the ESP and chainload paths),
-# none of it in an exception or I/O path. sha2 keeps the default: it hashes every kernel that
-# aura measures.
-[profile.release.package.rust]
-opt-level = "z"
+# sha2 keeps the default: it hashes every kernel that aura measures.
+[profile.release.package.sha2]
+opt-level = 3
