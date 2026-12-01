@@ -201,8 +201,8 @@ static u64 *dart_l1_at(dart_dev_t *dart, u32 top, bool create)
     if (!create)
         return NULL;
     if (legacy_l2_count >= LEGACY_L2_MAX_PAGES) {
-        printf("dart[%lx %u]: table pool full (%zu/%d) root[%u]\n",
-               dart->regs, dart->device, legacy_l2_count, LEGACY_L2_MAX_PAGES, top);
+        printf("dart[%lx %u]: table pool full (%zu/%d) root[%u]\n", dart->regs, dart->device,
+               legacy_l2_count, LEGACY_L2_MAX_PAGES, top);
         return NULL;
     }
     u64 *tbl = memalign(SZ_16K, SZ_16K);
