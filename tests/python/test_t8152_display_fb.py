@@ -244,6 +244,7 @@ static bool dcp_init_left_quiesced(void) { return has_dcp_init_left_quiesced; }
 /* display.c: the AFK hand-off bookkeeping (test_display_afk_live.py) is out of scope here. */
 static void display_afk_restart(const char *path) { (void)path; }
 static const display_config_t *display_get_config(void) { has_dcp = true; return t8152_config; }
+static void display_note_scanout(void) {}
 static bool fail_dcp_init, dcp_init_leaves_running;
 static dcp_dev_t *dcp_init(const display_config_t *cfg)
 {

@@ -543,6 +543,9 @@ static int headless(int argc, char **argv)
     u64 meta_size = arg(argc, argv, "meta", 0), bw = arg(argc, argv, "bw", 0);
     u64 no_pt_region = arg(argc, argv, "no_pt_region", 0);
     u64 dup_ext = arg(argc, argv, "dup_ext", 0);
+    /* scanout=1: this stage scanned out on dcpext0; other=1: the device tree gave the display
+     * subsystem another engine's display DART (iommu@38a308000) */
+    u64 scanout = arg(argc, argv, "scanout", 0), other = arg(argc, argv, "other", 0);
     const char *nub = "/arm-io/dcpext0/iop-dcpext0-nub";
 
     bool fw272 = arg(argc, argv, "fw272", 0);
@@ -581,7 +584,18 @@ static int headless(int argc, char **argv)
     OK(fdt_setprop_string(dt, 0, "compatible", "apple,t6050"));
     OK(fdt_setprop_u32(dt, 0, "#address-cells", 2));
     OK(fdt_setprop_u32(dt, 0, "#size-cells", 2));
-    OK(fdt_add_subnode(dt, 0, "chosen"));
+    int chosen_node = fdt_add_subnode(dt, 0, "chosen");
+    OK(chosen_node);
+    if (scanout) {
+        char fbname[48];
+        snprintf(fbname, sizeof(fbname), "framebuffer@%lx", (unsigned long)kboot_fb_base());
+        int fbn = fdt_add_subnode(dt, chosen_node, fbname);
+        OK(fbn);
+        OK(fdt_setprop_string(dt, fbn, "compatible", "simple-framebuffer"));
+        dt_set_display_scanout("/arm-io/dcpext0");
+    } else {
+        dt_set_display_scanout(NULL);
+    }
     OK(fdt_add_subnode(dt, 0, "reserved-memory"));
     int soc = fdt_add_subnode(dt, 0, "soc");
     OK(soc);
@@ -595,6 +609,10 @@ static int headless(int argc, char **argv)
         OK(fdt_setprop_u32(dt, d, "#iommu-cells", 1));
         fdt_u32s(dt, d, "apple,dma-range", 4, VM_BASE >> 32, (u32)VM_BASE, VM_SIZE >> 32,
                  (u32)VM_SIZE);
+    }
+    if (other) {
+        int d = fdt_dev(dt, soc, "iommu@38a308000", 0x38a308000UL, 9);
+        OK(fdt_setprop_string(dt, d, "compatible", "apple,t8110-dart"));
     }
     fdt_dev(dt, soc, "mbox@389c08000", COPROC + T6050_MBOX, PH_MBOX);
     int pmc = fdt_dev(dt, soc, "pmc-metadata@510f00000", PMC, PH_PMC);
@@ -620,7 +638,7 @@ static int headless(int argc, char **argv)
     OK(disp);
     OK(fdt_setprop_string(dt, disp, "compatible", "apple,display-subsystem"));
     OK(fdt_setprop_string(dt, disp, "status", "disabled"));
-    fdt_u32s(dt, disp, "iommus", 2, PH_DART_DISP, 0, 0, 0);
+    fdt_u32s(dt, disp, "iommus", 2, other ? 9 : PH_DART_DISP, 0, 0, 0);
 
     bool typec = arg(argc, argv, "typec", 0);
     if (typec)
@@ -644,6 +662,20 @@ static int headless(int argc, char **argv)
     if (dup_ext)
         printf(" dup=%s", status(dt, "/soc/dcpext-dup@389c00000"));
     printf("\n");
+    if (scanout) {
+        int ilen = 0;
+        const fdt32_t *io =
+            fdt_getprop(dt, fdt_path_offset(dt, "/soc/display-subsystem"), "iommus", &ilen);
+        printf("iommus");
+        for (int i = 0; io && i < ilen / 4; i++)
+            printf(" %u", fdt32_ld(&io[i]));
+        char fbpath[64];
+        snprintf(fbpath, sizeof(fbpath), "/chosen/framebuffer@%lx", (unsigned long)kboot_fb_base());
+        const fdt32_t *ph = fdt_getprop(dt, fdt_path_offset(dt, fbpath), "display", NULL);
+        u32 ext_ph = fdt_get_phandle(dt, fdt_path_offset(dt, "/soc/dcpext@389c00000"));
+        printf("\nsimplefb display=%s\n",
+               !ph ? "none" : fdt32_ld(ph) == ext_ph && ext_ph ? "engine" : "other");
+    }
     int len = 0, n, count = 0;
     const fdt32_t *s = fdt_getprop(dt, fdt_path_offset(dt, "/soc/dcpext@389c00000"),
                                    "apple,bw-scratch", &len);
@@ -1165,6 +1197,8 @@ class Result:
                 assert int(rest) == len(self.reserved)
             elif kind == "iommus":
                 self.iommus = [int(x) for x in rest.split()]
+            elif kind == "simplefb":
+                self.simplefb = rest.partition("=")[2]
             else:
                 raise AssertionError(line)
 
@@ -1547,6 +1581,26 @@ FB_GEOMETRIES = [
     ((1 << 62) + 1, 4, False),
     (U64 - 1, 2, False),
 ]
+
+
+def test_scanout_engine_takes_the_framebuffer(host):
+    """The engine this stage scanned out on takes the boot framebuffer although the device tree
+    gave the display subsystem another engine's display DART; that DART stays, the scanout
+    engine's is added, and the simple-framebuffer names the engine."""
+    r = headless(host, scanout=1, other=1)
+    handed_off(r)
+    assert r.iommus == [9, 0, 2, 0], r.log
+    assert r.simplefb == "engine", r.log
+    assert r.said("dcpext0: its display DART added to the display subsystem")
+    # without a scanout of its own the device tree's pick decides, and there is none here
+    r = headless(host, other=1)
+    assert r.state["engine"] == "disabled" and r.state["chosen"] == "none", r.log
+
+
+def test_scanout_engine_already_in_the_subsystem(host):
+    r = headless(host, scanout=1)
+    handed_off(r)
+    assert r.iommus == [2, 0] and r.simplefb == "engine", r.log
 
 
 @pytest.mark.parametrize("stride,height,taken", FB_GEOMETRIES)
