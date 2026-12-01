@@ -1645,19 +1645,19 @@ u64 dart_search(dart_dev_t *dart, void *paddr)
         u64 *l1 = dart_l1_at(dart, ttbr, false);
         if (!l1)
             continue;
-        for (u32 l1_index = 0; l1_index < 0x7ff; l1_index++) {
+        for (u32 l1_index = 0; l1_index < 2048; l1_index++) {
             if (!(l1[l1_index] & DART_PTE_VALID))
                 continue;
 
             u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, l1[l1_index])
                               << DART_PTE_OFFSET_SHIFT);
-            for (u32 l2_index = 0; l2_index < 0x7ff; l2_index++) {
+            for (u32 l2_index = 0; l2_index < 2048; l2_index++) {
                 if (!(l2[l2_index] & DART_PTE_VALID))
                     continue;
                 u64 *dst = (u64 *)(FIELD_GET(dart->params->offset_mask, l2[l2_index])
                                    << DART_PTE_OFFSET_SHIFT);
                 if (dst == paddr) {
-                    u64 iova = ((u64)ttbr << 36) | ((u64)l1_index << 25) | (l2_index << 14);
+                    u64 iova = ((u64)ttbr << 36) | ((u64)l1_index << 25) | ((u64)l2_index << 14);
                     if (dart->type == DART_GEN3)
                         iova |= dart->vm_base & ~GENMASK(35, 0);
                     return iova;

@@ -299,6 +299,22 @@ static void out_of_range(void)
     assert(unchanged_except(~0u, 0) && !heap_used);
 }
 
+/* Reverse lookup finds the last valid slot (0x7ff) in both L1 and L2 tables. */
+static void search_boundary(void)
+{
+    dart_dev_t *dart = open_stream(DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL);
+    u64 l2_last = (1ULL << 40) | (0x7ffULL << 14);
+    u64 both_last = (1ULL << 40) | (0x7ffULL << 25) | (0x7ffULL << 14);
+    assert(dart_map(dart, l2_last, (void *)PAGE(BUF), SZ_16K) == 0);
+    assert(dart_map(dart, both_last, (void *)PAGE(BUF2), SZ_16K) == 0);
+    assert(dart_translate_silent(dart, l2_last) == (void *)PAGE(BUF));
+    assert(dart_translate_silent(dart, both_last) == (void *)PAGE(BUF2));
+    assert(dart_search(dart, (void *)PAGE(BUF)) == l2_last);
+    assert(dart_search(dart, (void *)PAGE(BUF2)) == both_last);
+    assert(dart_search_range(dart, PAGE(BUF), SZ_16K) == l2_last);
+    assert(dart_search_range(dart, PAGE(BUF2), SZ_16K) == both_last);
+}
+
 /* A two-table stream is walked as before. */
 static void two_tables(void)
 {
@@ -336,7 +352,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } cases[] = {
         {"inherited", inherited}, {"map-in-window", map_in_window},
         {"map-new-root-entry", map_new_root_entry}, {"out-of-range", out_of_range},
-        {"two-tables", two_tables},
+        {"search-boundary", search_boundary}, {"two-tables", two_tables},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (!strcmp(argv[1], cases[i].name)) {
@@ -349,7 +365,7 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES = ["inherited", "map-in-window", "map-new-root-entry", "out-of-range", "two-tables"]
+CASES = ["inherited", "map-in-window", "map-new-root-entry", "out-of-range", "search-boundary", "two-tables"]
 
 
 @pytest.fixture(scope="module")
