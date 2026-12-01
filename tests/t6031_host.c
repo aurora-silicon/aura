@@ -1024,17 +1024,20 @@ static void sc_t6034(void *dt)
     check(node_at(dt, ID_NODE) < 0 && node_at(dt, IMG) < 0, "T6034: no T6031 GPU nodes");
 }
 
+/*
+ * No display board list: another T6031 board whose ADT describes the display block gets the same
+ * display handoff as the J516C. The GPU keeps its own board list (t6031_board()): not read.
+ */
 static void sc_other_board(void *dt)
 {
-    static u8 before[1 << 21];
     world(&(struct opts){0});
     static const char compat[] = "apple,j999c\0apple,t6031\0apple,arm-platform";
     assert(!fdt_setprop(dt, 0, "compatible", compat, sizeof(compat)));
-    memcpy(before, dt, fdt_totalsize(dt));
     run(dt);
-    check(!memcmp(before, dt, fdt_totalsize(before)),
-          "another T6031 board: the device tree is unchanged");
-    check(!nwrites && !gpu_reads, "another T6031 board: no register written or GPU register read");
+    check_oslogs(dt, true);
+    check_display_published(dt);
+    check(!gpu_reads && strcmp(status_of(dt, GPU), "okay"),
+          "another T6031 board: no GPU register read, the gpu node is not enabled");
 }
 
 /* Only chosen.asahi,t6031-dcp=1 arms the display handoff; __OS_LOG is reserved regardless */
