@@ -4,11 +4,13 @@
  * J873g (Mac mini M6) hardware that iBoot leaves half set up and that Linux
  * cannot finish yet (no T8152 PMGR, eUSB2 PHY or Type-C driver).
  *
- * USB: usb-drd1 (back-left USB-C, HPM hpm1) and usb-drd2 (VL822 hub behind
- * the front USB-C ports) are powered and their eUSB2 PHYs put into host mode
- * with both DARTs still disabled; Linux describes them as plain DWC3 hosts.
- * Every step checks its precondition first, so a controller is either left
- * as iBoot left it or fully set up.
+ * USB: usb-drd1 (back-left USB-C, HPM hpm1), usb-drd2 (VL822 hub behind
+ * the front USB-C ports) and usb-drd3 (back-right USB-C, HPM hpm3) are powered
+ * and their eUSB2 PHYs put into host mode with both DARTs still disabled;
+ * usb-drd0 (back-middle USB-C, HPM hpm0) is brought up the same way on Linux
+ * handoff so the USB CDC proxy still gets it cold if entered. Linux describes
+ * them as plain DWC3 hosts. Every step checks its precondition first, so a
+ * controller is either left as iBoot left it or fully set up.
  */
 
 #include "j873.h"
@@ -36,13 +38,34 @@
 #define EUSB2_MODE_SETTLE_MS  5
 
 struct j873_usb {
+    unsigned id;
     u64 aon, bank, gate, dart0, dart1, pipe, phy, evt, dwc;
     const char *hpm;
     u64 hub_reset;
 };
 
+/*
+ * usb-drd0 (back-middle) is also the USB CDC console port if the proxy runs,
+ * so it is left cold here and only brought up in host mode on Linux handoff
+ * (j873_usb_prep_host0()).
+ */
+static const struct j873_usb j873_usb0 = {
+    .id = 0,
+    .aon = 0x308290100,
+    .bank = 0x303a14700,
+    .gate = 0x308290120,
+    .dart0 = 0x403020000,
+    .dart1 = 0x403040000,
+    .pipe = 0x402414000,
+    .phy = 0x402418000,
+    .evt = 0x402448000,
+    .dwc = 0x402430000,
+    .hpm = "/arm-io/nub-spmi-a0/hpm0",
+};
+
 static const struct j873_usb j873_usb[] = {
     {
+        .id = 1,
         .aon = 0x308290140,
         .bank = 0x303a14800,
         .gate = 0x308290160,
@@ -55,6 +78,7 @@ static const struct j873_usb j873_usb[] = {
         .hpm = "/arm-io/nub-spmi-a0/hpm1",
     },
     {
+        .id = 2,
         .aon = 0x308290180,
         .bank = 0x303a14900,
         .gate = 0x3082901a0,
@@ -67,6 +91,19 @@ static const struct j873_usb j873_usb[] = {
         /* ADT usb3hub-fw function-usb3hub_rst = nub-gpio GPIO(0x27): iBoot
          * leaves the VL822 RESET# driven low. */
         .hub_reset = 0x3081f0000 + 0x27 * 4,
+    },
+    {
+        .id = 3,
+        .aon = 0x3082901c0,
+        .bank = 0x303a14a00,
+        .gate = 0x3082901e0,
+        .dart0 = 0x413020000,
+        .dart1 = 0x413040000,
+        .pipe = 0x412414000,
+        .phy = 0x412418000,
+        .evt = 0x412448000,
+        .dwc = 0x412430000,
+        .hpm = "/arm-io/nub-spmi-a0/hpm3",
     },
 };
 
@@ -108,14 +145,21 @@ static int j873_usb_power(const struct j873_usb *u)
 {
     u32 aon = read32(u->aon), psd = read32(u->bank + 0x80), gate = read32(u->gate);
 
-    if (aon != 768 || (psd & 7) != 6 || gate != 768) {
+    /*
+     * A USB-C display on ATC3 may already have powered ATC3_USB_AON (0x3ff)
+     * during display_init(); accept either cold (0x300) or already-on AON,
+     * while still requiring PSD and gate to be cold.
+     */
+    if ((aon != 768 && aon != 1023) || (psd & 7) != 6 || gate != 768) {
         printf("j873: USB power state 0x%x 0x%x 0x%x is not iBoot's, not touching it\n", aon, psd,
                gate);
         return -1;
     }
-    write32(u->aon, (aon & 0xfffffcf0) | 15);
-    if (wait32(u->aon, 0xf0, 0xf0, "AON"))
-        return -1;
+    if (aon != 1023) {
+        write32(u->aon, (aon & 0xfffffcf0) | 15);
+        if (wait32(u->aon, 0xf0, 0xf0, "AON"))
+            return -1;
+    }
     write32(u->bank + 0x90, 0);
     if (wait32(u->bank + 0xbc, 1, 1, "PSD ack") || wait32(u->bank + 0x80, 7, 0, "PSD state"))
         return -1;
@@ -180,6 +224,30 @@ static bool j873_usb_is_up(const struct j873_usb *u)
            (read32(u->dwc + 0xc110) & 0x3000) == 0x1000;
 }
 
+static int j873_usb_prep_one(const struct j873_usb *u)
+{
+    int ret = 0;
+
+    if (j873_usb_is_up(u)) {
+        printf("j873: usb-drd%u already in host mode\n", u->id);
+        return 0;
+    }
+    if (u->hpm && j873_hpm_wake(u->hpm))
+        ret = -1;
+    if (j873_usb_power(u) || j873_usb_phy_host(u)) {
+        printf("j873: usb-drd%u setup failed\n", u->id);
+        return -1;
+    }
+    if (u->hub_reset) {
+        /* Output mode (bits 3:1 = 1); set the data bit to release RESET#. */
+        if (expect(u->hub_reset, 2, 0xf, "hub reset GPIO"))
+            return -1;
+        set32(u->hub_reset, 1);
+    }
+    printf("j873: usb-drd%u in host mode\n", u->id);
+    return ret;
+}
+
 int j873_usb_prep(void)
 {
     int ret = 0;
@@ -187,31 +255,17 @@ int j873_usb_prep(void)
     if (chip_id != T8152 || board_id != 0x24)
         return -1;
 
-    for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++) {
-        const struct j873_usb *u = &j873_usb[i];
-
-        if (j873_usb_is_up(u)) {
-            printf("j873: usb-drd%zu already in host mode\n", i + 1);
-            continue;
-        }
-        if (u->hpm && j873_hpm_wake(u->hpm))
+    for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
+        if (j873_usb_prep_one(&j873_usb[i]))
             ret = -1;
-        if (j873_usb_power(u) || j873_usb_phy_host(u)) {
-            printf("j873: usb-drd%zu setup failed\n", i + 1);
-            ret = -1;
-            continue;
-        }
-        if (u->hub_reset) {
-            /* Output mode (bits 3:1 = 1); set the data bit to release RESET#. */
-            if (expect(u->hub_reset, 2, 0xf, "hub reset GPIO")) {
-                ret = -1;
-                continue;
-            }
-            set32(u->hub_reset, 1);
-        }
-        printf("j873: usb-drd%zu in host mode\n", i + 1);
-    }
     return ret;
+}
+
+int j873_usb_prep_host0(void)
+{
+    if (chip_id != T8152 || board_id != 0x24)
+        return -1;
+    return j873_usb_prep_one(&j873_usb0);
 }
 
 /* Wake the USB hosts' port controllers again after something sent them back to sleep. */
@@ -219,6 +273,8 @@ void j873_usb_wake_hpms(void)
 {
     if (chip_id != T8152 || board_id != 0x24)
         return;
+    if (j873_usb_is_up(&j873_usb0))
+        j873_hpm_wake(j873_usb0.hpm);
     for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
         if (j873_usb[i].hpm)
             j873_hpm_wake(j873_usb[i].hpm);

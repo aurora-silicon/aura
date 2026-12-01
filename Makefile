@@ -68,7 +68,7 @@ endif
 endif
 
 # Keep boot images below the DCP log-buffer boundary enforced by aura-raw.ld.
-# EXTRA_CFLAGS can still override the optimization level for development builds.
+# The ESP Stage 2 needs -Oz even when a build supplies -Os in EXTRA_CFLAGS.
 BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-PIE \
 	-Werror=implicit-function-declaration -Werror=implicit-int \
 	-Wsign-compare -Wunused-parameter -Wno-multichar \
@@ -76,7 +76,7 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 	-nostdinc -isystem $(shell $(CC) -print-file-name=include) -isystem sysinc \
 	-Isrc -Isrc/hv \
 	-fno-stack-protector -mstrict-align -march=armv8.2-a \
-	$(EXTRA_CFLAGS)
+	$(EXTRA_CFLAGS) $(if $(filter 1,$(ESP_STAGE2)),-Oz)
 
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
@@ -121,6 +121,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
+# Keep the ESP Stage 2 below the DCP log buffer with GNU ld 2.42 too.
+export CARGO_PROFILE_RELEASE_LTO ?= thin
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
@@ -129,9 +131,27 @@ endif
 ifneq ($(filter audit enforce,$(SECBOOT)),)
 CFG += SECBOOT_$(shell echo $(SECBOOT) | tr a-z A-Z)
 endif
-SECBOOT_PUBKEY ?= data/secboot/test-ed25519.pub
-# SECBOOT_FLAVOUR=dev (default) keeps the USB host windows a lab needs (recovery window, aura-proxy,
-# DebugUSB) unless the stage enforces; SECBOOT_FLAVOUR=secure never opens one and needs SECBOOT.
+SECBOOT_TEST_PUBKEY := data/secboot/test-ed25519.pub
+SECBOOT_PUBKEY ?= $(SECBOOT_TEST_PUBKEY)
+# Anyone can sign with the test key (its private half is in data/secboot), so a build that
+# enforces or is the secure flavour refuses it unless SECBOOT_TEST_KEY=1 says this is a test build.
+# A stage that enforces (by its build, or by its key block at run time) runs what the test key
+# signed only in such a test build.
+ifeq ($(SECBOOT_TEST_KEY),1)
+ifneq ($(filter audit enforce,$(SECBOOT)),)
+CFG += SECBOOT_ALLOW_TEST_KEY
+endif
+endif
+ifneq ($(filter enforce,$(SECBOOT))$(filter secure,$(SECBOOT_FLAVOUR)),)
+ifneq ($(SECBOOT_TEST_KEY),1)
+ifeq ($(shell cmp -s $(SECBOOT_PUBKEY) $(SECBOOT_TEST_PUBKEY) && echo same),same)
+$(error SECBOOT=enforce or SECBOOT_FLAVOUR=secure needs SECBOOT_PUBKEY=<your key>: $(SECBOOT_PUBKEY) is the published test key (SECBOOT_TEST_KEY=1 builds with it anyway, for tests))
+endif
+endif
+endif
+# SECBOOT_FLAVOUR=dev (default) keeps the USB host windows someone asks for (aura-proxy, the
+# configured window, DebugUSB) unless the stage enforces; SECBOOT_FLAVOUR=secure never opens one and
+# needs SECBOOT.
 SECBOOT_FLAVOUR ?= dev
 ifeq ($(SECBOOT_FLAVOUR),secure)
 ifeq ($(filter audit enforce,$(SECBOOT)),)
@@ -143,6 +163,16 @@ endif
 CFG += SECBOOT_SECURE_FLAVOUR
 else ifneq ($(SECBOOT_FLAVOUR),dev)
 $(error SECBOOT_FLAVOUR must be dev or secure)
+endif
+
+# Lab Stage 1 builds only: also give the proxy to a USB host nobody asked for, in the recovery
+# window after a failed boot and when no payload starts or a hand-off fails (docs/secure-boot.md).
+# Without it a Stage 1 reboots instead.
+ifeq ($(LAB_PROXY),1)
+ifeq ($(SECBOOT_FLAVOUR),secure)
+$(error SECBOOT_FLAVOUR=secure cannot have LAB_PROXY=1)
+endif
+CFG += LAB_PROXY
 endif
 
 # Development builds only: a boot started by a VDM `reboot debugusb` with a host reading the
@@ -189,7 +219,7 @@ endif
 
 LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
-	-z nocopyreloc --gc-sections -pie
+	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
 
 MINILZLIB_OBJECTS := $(patsubst %,minilzlib/%, \
 	dictbuf.o inputbuf.o lzma2dec.o lzmadec.o rangedec.o xzstream.o)
@@ -217,11 +247,13 @@ CHICKENS_OBJECTS := $(patsubst %,chickens/%, \
 
 DCP_OBJECTS := $(patsubst %,dcp/%, \
 	atc_phy.o \
+	atc_phy_t8103.o \
 	dpav_ep.o \
 	dptx_phy.o \
 	dptx_port_ep.o \
 	parser.o \
-	system_ep.o)
+	system_ep.o \
+	t6050_dptx.o)
 
 HV_OBJECTS := $(patsubst %,hv/%, \
 	hv.o \
@@ -267,7 +299,7 @@ OBJECTS := \
 	isp.o \
 	j873.o \
 	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
-	kboot_t6020_compat.o \
+	kboot_t6020_compat.o kboot_t8132.o \
 	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
 	mitigations.o \
@@ -383,6 +415,10 @@ build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
+ifeq ($(ESP_STAGE2),1)
+$(BUILD_ALL_OBJS): Makefile
+endif
+
 # special target for usage by aura.loadobjs
 invoke_cc:
 	$(QUIET)$(CC) -c $(CFLAGS) -Isrc -Isrc/hv -o $(OBJFILE) $(CFILE)
@@ -428,7 +464,7 @@ build-tag src/../build/build_tag.h &:
 
 build-cfg src/../build/build_cfg.h &:
 	$(QUIET)mkdir -p build
-	$(QUIET)python3 tools/secboot_sign.py c-header $(SECBOOT_PUBKEY) > build/secboot_key.tmp
+	$(QUIET)python3 tools/secboot_sign.py c-header $(SECBOOT_PUBKEY) --test-pub $(SECBOOT_TEST_PUBKEY) > build/secboot_key.tmp
 	$(QUIET)cmp -s build/secboot_key.h build/secboot_key.tmp 2>/dev/null || \
 	( mv -f build/secboot_key.tmp build/secboot_key.h && echo "  KEY   build/secboot_key.h" )
 	$(QUIET)python3 tools/execute_window.py c-header > build/execute_window.tmp

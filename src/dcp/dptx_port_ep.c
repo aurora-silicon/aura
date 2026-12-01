@@ -99,6 +99,7 @@ typedef struct dptx_port {
     afk_epic_service_t *service;
     dptx_phy_t *phy;
     u32 link_rate, pending_link_rate;
+    dptx_drive_settings_t drive[4];
 } dptx_port_t;
 
 typedef struct dcp_dptx_if {
@@ -543,7 +544,8 @@ static void dptxport_init(afk_epic_service_t *service, const char *name, const c
 static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command, const void *data,
                             size_t data_size, void *reply, size_t reply_size)
 {
-    if (group && !(group == 1 && command == DPTX_APCALL_SET_DRIVE_SETTINGS))
+    if (group && !(group == 1 && (command == DPTX_APCALL_SET_DRIVE_SETTINGS ||
+                                  command == DPTX_APCALL_GET_DRIVE_SETTINGS)))
         return IORETURN_UNSUPPORTED;
 
     dptx_port_t *port = service->cookie;
@@ -564,20 +566,25 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
         case DPTX_APCALL_ACTIVATE:
             if (dptx_phy_activate(port->phy))
                 return IORETURN_ERROR;
+            memset(port->drive, 0, sizeof(port->drive));
             port->link_rate = port->pending_link_rate =
                 dptx_phy_single_rate(port->phy) ? dptx_phy_max_link_rate(port->phy) / 270
-                                                : LINK_RATE_HBR;
+                                                : (chip_id == T8103 ? 0 : LINK_RATE_HBR);
             return 0;
         case DPTX_APCALL_DEACTIVATE:
             if (dptx_phy_deactivate(port->phy))
                 return IORETURN_ERROR;
+            memset(port->drive, 0, sizeof(port->drive));
             port->link_rate = port->pending_link_rate = 0;
             return 0;
         case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
+            memset(reply, 0, reply_size);
+            return dptx_phy_set_route(port->phy, false) ? IORETURN_ERROR : 0;
         case DPTX_APCALL_DID_CHANGE_LINK_CONFIG:
-            return dptx_phy_set_route(port->phy, command == DPTX_APCALL_DID_CHANGE_LINK_CONFIG)
-                       ? IORETURN_ERROR
-                       : 0;
+            memset(reply, 0, reply_size);
+            if (!port->link_rate)
+                return 0;
+            return dptx_phy_set_route(port->phy, true) ? IORETURN_ERROR : 0;
         case DPTX_APCALL_GET_MAX_LINK_RATE:
             value = port->phy ? dptx_phy_max_link_rate(port->phy) / 270 : LINK_RATE_HBR;
             break;
@@ -601,7 +608,7 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
             return 0;
         }
         case DPTX_APCALL_GET_MAX_LANE_COUNT:
-            value = 4;
+            value = port->phy ? dptx_phy_max_lane_count(port->phy) : 4;
             break;
         case DPTX_APCALL_GET_ACTIVE_LANE_COUNT:
             value = dptx_phy_get_active_lane_count(port->phy);
@@ -618,6 +625,7 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
             const dptx_drive_settings_t maximum = {0, 3, 3};
             if (reply_size < 32)
                 return IORETURN_BAD_ARGUMENT;
+            memset(reply, 0, reply_size);
             memcpy(reply + 16, &maximum, sizeof(maximum));
             return 0;
         }
@@ -626,13 +634,39 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
             dptx_drive_settings_t settings[4];
             if (group != 1)
                 return IORETURN_UNSUPPORTED;
-            if (!data || data_size < 32)
+            if (!data || data_size < 32 || reply_size < 32)
                 return IORETURN_BAD_ARGUMENT;
             memcpy(&count, data + 16, sizeof(count));
-            if (count > 4 || data_size < 32 + count * sizeof(*settings))
+            if (count > 4 || data_size < 32 + count * sizeof(*settings) ||
+                reply_size < 32 + count * sizeof(*settings))
                 return IORETURN_BAD_ARGUMENT;
             memcpy(settings, data + 32, count * sizeof(*settings));
-            return dptx_phy_set_drive_settings(port->phy, settings, count) ? IORETURN_ERROR : 0;
+            for (u32 i = 0; i < count; i++) {
+                if (settings[i].format || settings[i].voltage > 3 || settings[i].pre_emphasis > 3 ||
+                    settings[i].voltage + settings[i].pre_emphasis > 3)
+                    return IORETURN_BAD_ARGUMENT;
+            }
+            if (dptx_phy_set_drive_settings(port->phy, settings, count))
+                return IORETURN_ERROR;
+            memcpy(port->drive, settings, count * sizeof(*settings));
+            memset(reply, 0, reply_size);
+            memcpy(reply + 16, &count, sizeof(count));
+            memcpy(reply + 32, port->drive, count * sizeof(*settings));
+            return 0;
+        }
+        case DPTX_APCALL_GET_DRIVE_SETTINGS: {
+            u32 count;
+            if (group != 1)
+                return IORETURN_UNSUPPORTED;
+            if (!data || data_size < 32 || reply_size < 32)
+                return IORETURN_BAD_ARGUMENT;
+            memcpy(&count, data, sizeof(count));
+            if (count > 4 || reply_size < 32 + count * sizeof(port->drive[0]))
+                return IORETURN_BAD_ARGUMENT;
+            memset(reply, 0, reply_size);
+            memcpy(reply, &count, sizeof(count));
+            memcpy(reply + 32, port->drive, count * sizeof(port->drive[0]));
+            return 0;
         }
         case DPTX_APCALL_SET_DOWN_SPREAD:
             if (!data || data_size < 17)
@@ -653,10 +687,10 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
         case DPTX_APCALL_DEVICE_NOT_RESPONDING:
         case DPTX_APCALL_DEVICE_BUSY_TIMEOUT:
         case DPTX_APCALL_DEVICE_NOT_STARTED:
-            /* Link fault reports: the native T8152 client acknowledges them
+            /* Link fault reports: the native T8152/T8103 client acknowledges them
              * with a zeroed retcode; they are not requests we can answer.
              * Other machines keep answering them as unsupported. */
-            if (chip_id != T8152)
+            if (chip_id != T8152 && chip_id != T8103)
                 return IORETURN_UNSUPPORTED;
             dprintf("DPTXPort: firmware reports link fault %u\n", command);
             memcpy(reply, data, min(reply_size, data_size));
@@ -664,7 +698,7 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
                 memset(reply, 0, 4);
             return 0;
         case DPTX_APCALL_SET_TILED_DISPLAY_HINTS: {
-            if (chip_id != T8152)
+            if (chip_id != T8152 && chip_id != T8103)
                 return IORETURN_UNSUPPORTED;
             u32 retcode = 1;
             memcpy(reply, data, min(reply_size, data_size));
@@ -672,10 +706,12 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
             return 0;
         }
         default:
+            printf("DPTXV2: unhandled group %u cmd %u size %zu\n", group, command, data_size);
             return IORETURN_UNSUPPORTED;
     }
     if (reply_size < 32)
         return IORETURN_BAD_ARGUMENT;
+    memset(reply, 0, reply_size);
     memcpy(reply + 16, &value, sizeof(value));
     return 0;
 }

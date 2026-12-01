@@ -347,14 +347,15 @@ int tps6598x_restore_irqs(tps6598x_dev_t *dev, tps6598x_irq_state_t *state)
 
 int tps6598x_read_status(tps6598x_dev_t *dev, u32 *status, u32 *data_status)
 {
-    u8 buf[4];
+    u8 buf[5];
+    size_t ds_len = dev->i2c ? 5 : 4;
 
-    if (tps6598x_read_reg(dev, TPS_REG_STATUS, buf, sizeof(buf)) != sizeof(buf))
+    if (tps6598x_read_reg(dev, TPS_REG_STATUS, buf, 4) != 4)
         return -1;
-    memcpy(status, buf, sizeof(buf));
-    if (tps6598x_read_reg(dev, TPS6598X_REG_DATA_STATUS, buf, sizeof(buf)) != sizeof(buf))
+    memcpy(status, buf, 4);
+    if (tps6598x_read_reg(dev, TPS6598X_REG_DATA_STATUS, buf, ds_len) < 4)
         return -1;
-    memcpy(data_status, buf, sizeof(buf));
+    memcpy(data_status, buf, 4);
     return 0;
 }
 
