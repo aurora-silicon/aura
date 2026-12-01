@@ -158,7 +158,7 @@ int hv_windows_configure(u64 flags)
     if (hv_windows_initialized ||
         ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && !(flags & HV_WINDOWS_CPUFREQ)) ||
         flags & ~(HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_FB_SHADOW | HV_WINDOWS_SERIAL_CAPTURE |
-                  HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ))
+                  HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ | HV_WINDOWS_TSO))
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CDC) &&
         ((flags & HV_WINDOWS_SERIAL_CAPTURE) || uartproxy_iodev < IODEV_USB0 ||
@@ -211,6 +211,11 @@ bool hv_windows_cpufreq_owned(void)
     // through debug pauses and terminal drain; a fresh resident releases it.
     // An explicit E boot state closes host requests too, so nothing undoes it.
     return (hv_windows_flags & HV_WINDOWS_CPUFREQ) != 0 || hv_windows_ecpu_state != 0;
+}
+
+bool hv_windows_tso_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_TSO) != 0 || chip_id == T6031 || chip_id == T6034;
 }
 
 bool hv_windows_can_prepare_device(void)
@@ -290,6 +295,41 @@ static u64 hv_secondary_read_ctxr_d_ctl(void)
     return ctl;
 }
 
+#define ACTLR_EL1_EnTSO BIT(1)
+
+static void hv_windows_enable_tso(void)
+{
+    if (!hv_windows_tso_enabled())
+        return;
+
+    u64 aidr = mrs(AIDR_EL1);
+    if (!(aidr & AIDR_EL1_TSO)) {
+        printf("HV: TSO requested but AIDR_EL1=0x%lx lacks TSO bit\n", aidr);
+        return;
+    }
+
+    u64 before = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+    u64 target = before | ACTLR_EL1_EnTSO;
+
+    if (target != before) {
+        if (cpu_features->actlr_el2)
+            msr(SYS_ACTLR_EL12, target);
+        else
+            msr(SYS_IMP_APL_ACTLR_EL12, target);
+        sysop("dsb sy");
+        sysop("isb");
+    }
+
+    u64 after = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+    if (after & ACTLR_EL1_EnTSO) {
+        printf("HV: TSO enabled (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx)\n", aidr, before, after);
+    } else {
+        printf("HV: WARNING: TSO bit did not stick (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx); "
+               "enroll a kcbz=0 Mach-O Stage 1 to unlock ACTLR_EL1\n",
+               aidr, before, after);
+    }
+}
+
 static void hv_windows_log_boot_ctxr(void)
 {
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
@@ -299,7 +339,9 @@ static void hv_windows_log_boot_ctxr(void)
         printf("HV: %s bounds [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
     }
 
-    if (chip_id == T8142) {
+    if (chip_id == T8142 || chip_id == T6030 || chip_id == T6031 || chip_id == T6032 ||
+        chip_id == T6034) {
+        u64 aidr = mrs(AIDR_EL1);
         u64 actlr_el2 = mrs(ACTLR_EL2);
         u64 actlr_el12 =
             cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
@@ -310,11 +352,15 @@ static void hv_windows_log_boot_ctxr(void)
         hacr = mrs(HACR_EL2);
         exc_guard = saved;
         if (exc_count == before)
-            printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=0x%lx\n",
-                   actlr_el2, actlr_el12, hacr);
+            printf("HV: chip 0x%x boot sysregs: AIDR_EL1=0x%lx(TSO=%d) ACTLR_EL2=0x%lx "
+                   "ACTLR_EL12=0x%lx(EnTSO=%d) HACR_EL2=0x%lx\n",
+                   chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
+                   (int)!!(actlr_el12 & ACTLR_EL1_EnTSO), hacr);
         else
-            printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=<locked>\n",
-                   actlr_el2, actlr_el12);
+            printf("HV: chip 0x%x boot sysregs: AIDR_EL1=0x%lx(TSO=%d) ACTLR_EL2=0x%lx "
+                   "ACTLR_EL12=0x%lx(EnTSO=%d) HACR_EL2=<locked>\n",
+                   chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
+                   (int)!!(actlr_el12 & ACTLR_EL1_EnTSO));
     }
 }
 
@@ -1402,6 +1448,8 @@ int hv_start(void *entry, u64 regs[4])
         hv_secondary_info.apvmkeyhi = mrs(SYS_IMP_APL_APVMKEYHI_EL2);
         hv_secondary_info.apsts = mrs(SYS_IMP_APL_APSTS_EL12);
     }
+    hv_windows_enable_tso();
+
     hv_secondary_info.actlr_el2 = mrs(ACTLR_EL2);
     if (cpu_features->actlr_el2)
         hv_secondary_info.actlr_el1 = mrs(SYS_ACTLR_EL12);
@@ -1433,7 +1481,8 @@ int hv_start(void *entry, u64 regs[4])
         msr(SYS_IMP_APL_AGTCNTRDIR_EL1, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         sysop("isb");
-        printf("HV: T8142: architectural counter redirect selected for raw Mu guest\n");
+        printf("HV: chip 0x%x: architectural counter redirect selected for raw Mu guest\n",
+               chip_id);
     }
 
     if (cpu_features->counter_redirect) {

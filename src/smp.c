@@ -701,6 +701,16 @@ static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
     if (chip_id == T8142)
         return BIT(index);
 
+    /*
+     * T6031/T6034 (M3 Max) have 4 E + 6 P + 6 P cores (16 per die); the live
+     * ADT function-enable_core masks are BIT(0)..BIT(15) (not 4 * cluster + core,
+     * which collides cluster 1 cores 4..5 with cluster 2 cores 0..1).
+     */
+    if (chip_id == T6031 || chip_id == T6034)
+        return BIT(index);
+    if (chip_id == T6032)
+        return BIT(index - cpu->die * 16);
+
     /* T6050 has three six-core clusters; XNU's stop bits are 6 * cluster + core (MEAS). */
     return BIT((chip_id == T6050 ? 6 : 4) * cpu->cluster + cpu->core);
 }
