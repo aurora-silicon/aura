@@ -27,6 +27,10 @@ Environment (all optional; 1 enables a switch):
   AURA_S2R_MEM             T6050: also hook the MCC, AMCC, DCS and coprocessor DARTs
   AURA_S2R_CP_NO_ANS       T6050 COPROC: leave ANS's own pages unhooked
   AURA_S2R_DCP_PKT         T6050 COPROC: copy the DCPs' IOMFB packets into the ring
+  AURA_S2R_DCP_PKT_MAX     input bytes copied per packet (default 128)
+  AURA_S2R_DCP_PKT_FULL    up to 4 tags (e.g. A407,A408) copied whole, input and output
+  AURA_S2R_DCP_PKT_FULLMAX bytes copied each way for those (default 4096)
+  AURA_S2R_DCP_PKT_EVERY   copy one in N of each such tag whole (default 1)
   AURA_S2R_CP_ANSX=<mask>  T6050 COPROC: also hook 1 the ANS SART, 2 the NVMe BAR page, 4 AUS5
   AURA_S2R_DROP_USB        tear down aura's USB gadget at the sleep commit
   AURA_S2R_WAKE_S=<s>      GO, timer-only sleep: arm the PMU RTC alarm s seconds after the commit
@@ -149,6 +153,10 @@ KNOWN_ENV = {
     "AURA_S2R_CP_NO_ANS",
     "AURA_S2R_CP_ANSX",
     "AURA_S2R_DCP_PKT",
+    "AURA_S2R_DCP_PKT_MAX",
+    "AURA_S2R_DCP_PKT_FULL",
+    "AURA_S2R_DCP_PKT_FULLMAX",
+    "AURA_S2R_DCP_PKT_EVERY",
     "AURA_S2R_USB_RETAKE",
     "AURA_S2R_USB_RETAKE_MS",
     "AURA_TAIL_SECS",
@@ -345,6 +353,35 @@ XNU_QUIRKS = (
                    ("task PAC key reprogramming (3)", "BootKC-rx", 0x3170614, 0x540001e0,
                     0x1400000f),
                    ("task PAC key reprogramming (4)", "BootKC-rx", 0x31708c4, 0x540001e0,
+                    0x1400000f))),
+    # T6050's xnu-13432.41.4 (macOS 27.2.1 26B8132, kernelcache.release.mac17j; K114s). The
+    # T8142 26B131 entry above, ported the same way: each site's 48-instruction window
+    # (PC-relative immediates masked) matches exactly once in this kernelcache, the twin PAC-key
+    # guards twice, paired in order. The mix-and-match skip keeps its b +0x22: the 0x24 words from
+    # the site on match the reference under the same masks. rorgn globals from the matched
+    # function's adrp/str pairs. Hides as on the J815. Fingerprint: the RO-zone branch.
+    dict(release=b"xnu-13432.41.4~", fingerprint=("__TEXT_EXEC", 0x3912cfc, 0x540002a9),
+         hide=("/arm-io/apcie", "/arm-io/dart-apcie0", "/arm-io/apcie0-piodma",
+               "/arm-io/apciec0", "/arm-io/dart-apciec0", "/arm-io/apciec0-piodma",
+               "/arm-io/centauri", "/arm-io/bluetooth", "/arm-io/aop-spmi0/spmi-wifibt"),
+         ro_relax=(("zalloc_ro_mut RO-zone check", "BootKC-rx", 0x3912cfc, 0x540002a9,
+                    0x14000015),),
+         rorgn=(("rorgn register read", "BootKC-rx", 0x31572a0, 0x370001a8, 0x1400000d),),
+         rorgn_globals=(0xe88010, 0xe88018),
+         nvram_mutable=(("Image4 storageInit mix-and-match question", "BootKC-rx",
+                         0x29a2294, 0x34000080, 0x14000022),),
+         tc_force=(("trust-cache load result", "BootKC-rx",
+                    0x35ce958, 0x340000e0, 0x14000007),),
+         nvram_ro=(("AppleARMNORNVRAM::write", "BootKC-rx", 0x1c7b1c, 0xaa0003e8, 0x52800000),
+                   ("AppleARMNORNVRAM::write return", "BootKC-rx", 0x1c7b20, 0x52805840,
+                    0xd65f03c0)),
+         pac_keys=(("task PAC key reprogramming (switch)", "BootKC-rx", 0x2f2834c, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (2)", "BootKC-rx", 0x2f28414, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (3)", "BootKC-rx", 0x2f28614, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (4)", "BootKC-rx", 0x2f288c4, 0x540001e0,
                     0x1400000f))),
 )
 
@@ -776,6 +813,22 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
     if env_on("AURA_S2R_DCP_PKT"):
         p.write32(sym["sptm_virt_s2r_dcp_pkt"], 1)
         print("coprocessor trace: DCP IOMFB packets copied into the ring")
+    if os.environ.get("AURA_S2R_DCP_PKT_MAX"):
+        p.write32(sym["sptm_virt_s2r_dcp_pkt_max"], env_int("AURA_S2R_DCP_PKT_MAX"))
+        print("DCP packets: %s input bytes each" % os.environ["AURA_S2R_DCP_PKT_MAX"])
+    if os.environ.get("AURA_S2R_DCP_PKT_FULL"):
+        tags = [t.strip() for t in os.environ["AURA_S2R_DCP_PKT_FULL"].split(",") if t.strip()][:4]
+        for i, t in enumerate(tags):
+            if len(t) != 4:
+                raise SystemExit("AURA_S2R_DCP_PKT_FULL: a tag is 4 characters (e.g. A407): %r" % t)
+            # the packet header stores the tag reversed ("A407" as '7' '0' '4' 'A')
+            p.write32(sym["sptm_virt_s2r_dcp_pkt_full"] + 4 * i, int.from_bytes(t[::-1].encode(), "little"))
+        if os.environ.get("AURA_S2R_DCP_PKT_FULLMAX"):
+            p.write32(sym["sptm_virt_s2r_dcp_pkt_fullmax"], env_int("AURA_S2R_DCP_PKT_FULLMAX"))
+        if os.environ.get("AURA_S2R_DCP_PKT_EVERY"):
+            p.write32(sym["sptm_virt_s2r_dcp_pkt_every"], env_int("AURA_S2R_DCP_PKT_EVERY"))
+        print("DCP packets copied whole: %s (up to %s bytes, one in %s)" % (",".join(tags),
+              os.environ.get("AURA_S2R_DCP_PKT_FULLMAX", "4096"), os.environ.get("AURA_S2R_DCP_PKT_EVERY", "1")))
     if env_on("AURA_S2R_CP_NO_ANS"):
         p.write32(sym["sptm_virt_s2r_cp_skip_ans"], 1)
         print("coprocessor trace: ANS's pages left unhooked")

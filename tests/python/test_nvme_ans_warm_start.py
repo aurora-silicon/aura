@@ -29,12 +29,36 @@ CASES = {
     "never": (0, 0, 0, 99, 0, 99, 0, 0, 0, 0, "fail drained=0 boots=5 resets=4 cycles=1 why=cold"),
     "reset-fails": (0, 0, 0, 1, 0, 0, 1, 0, 0, 0, "fail drained=0 boots=1 resets=1 cycles=0 why=reset"),
     "buffers-granted": (0, 0, 0, 1, 0, 0, 0, 1, 0, 0, "fail drained=0 boots=1 resets=0 cycles=0 why=buffers"),
+    # HELLO, then no IOP power report of any kind: made again like a start with no HELLO.
+    "no-power-report": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "ok drained=0 boots=2 resets=1 cycles=0"),
+    "no-power-report-then-cold": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "ok drained=0 boots=3 resets=2 cycles=0"),
+    "no-power-report-cold-too": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "ok drained=0 boots=5 resets=4 cycles=1"),
+    "no-power-report-never": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "fail drained=0 boots=5 resets=4 cycles=1 why=cold_no_report"),
+    "no-power-report-buffers": (0, 0, 0, 0, 0, 0, 0, 1, 0, 0, "fail drained=0 boots=1 resets=0 cycles=0 why=buffers"),
+    # A quiet start whose firmware has a message queued by the time of the reset isn't reset; a
+    # start with no HELLO is reset as before.
+    "no-power-report-late-message": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "fail drained=0 boots=1 resets=0 cycles=0 why=no_report"),
+    "no-hello-late-message": (0, 0, 0, 1, 0, 0, 0, 0, 0, 0, "ok drained=0 boots=2 resets=1 cycles=0"),
+}
+
+# Cases with a message queued in the mailbox when the reset is about to stop ANS.
+LATE_MESSAGE = {"no-power-report-late-message", "no-hello-late-message"}
+
+# name: (warm starts with HELLO and no power report, cold starts with HELLO and no power report)
+NO_REPORT = {
+    "no-power-report": (1, 0),
+    "no-power-report-then-cold": (99, 0),
+    "no-power-report-cold-too": (99, 1),
+    "no-power-report-never": (99, 99),
+    "no-power-report-buffers": (1, 0),
+    "no-power-report-late-message": (1, 0),
 }
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_ans_warm_start(tmp_path, case):
     stale, pwr, sart, hs, bs, cs, rst, own, hh, ch, expected = CASES[case]
+    wnr, cnr = NO_REPORT.get(case, (0, 0))
     source = Path(os.environ.get("NVME_SOURCE", Path(__file__).resolve().parents[2] / "src/nvme.c")).read_text()
     start = source.index("/*\n * Discard what an earlier owner left in the receive mailbox")
     body = source[start:source.index("/* A write or flush, timed:")]
@@ -67,7 +91,8 @@ static u64 nvme_base, nvme_boot_ticks;
 static u8 nvme_die;
 static int stale = @STALE@, drained, boots, resets, cycles;
 static int warm_fails = @HS@, poll_fails = @BS@, cold_fails = @CS@, warm_late = @HH@, cold_late = @CH@;
-static bool no_hello;
+static int warm_no_report = @WNR@, cold_no_report = @CNR@;
+static bool no_hello, no_report, late_message = @LATE@;
 static const char *why = "";
 static u64 get_ticks(void) { return 1; }
 static u32 read32(u64 a) { return 0; }
@@ -89,7 +114,9 @@ static bool rtkit_boot_warm(rtkit_dev_t *r, u32 mask)
     boots++;
     /* A queued message is read in place of HELLO. */
     no_hello = !stale && warm_fails;
+    no_report = false;
     if (stale || warm_fails) { warm_fails -= !stale; why = "handshake"; return false; }
+    if (warm_no_report) { warm_no_report--; no_report = true; why = "no_report"; return false; }
     if (warm_late) { warm_late--; why = "power_report"; return false; }
     return true;
 }
@@ -97,17 +124,25 @@ static bool rtkit_boot_timed(rtkit_dev_t *r, u32 timeout)
 {
     boots++;
     no_hello = cold_fails;
+    no_report = false;
     if (!timeout) { why = "untimed"; return false; }
     if (cold_fails) { cold_fails--; why = "cold"; return false; }
+    if (cold_no_report) { cold_no_report--; no_report = true; why = "cold_no_report"; return false; }
     if (cold_late) { cold_late--; why = "cold_power_report"; return false; }
     return true;
 }
 static bool rtkit_no_hello(const rtkit_dev_t *r) { return no_hello; }
+static bool rtkit_silent_after_power_wait(rtkit_dev_t *r) { return no_report; }
+static bool rtkit_can_recv(rtkit_dev_t *r) { return late_message; }
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { if (@OWN@) why = "buffers"; return @OWN@; }
-static void rtkit_stop(rtkit_dev_t *r) {}
+/* Order of the stop: the CPU first, then the drain (rtkit_stop()). */
+static bool cpu_stopped, drained_before_stop;
+static void asc_cpu_stop(asc_dev_t *a) { cpu_stopped = true; }
+static void rtkit_stop(rtkit_dev_t *r) { drained_before_stop |= !cpu_stopped; }
 static void rtkit_free(rtkit_dev_t *r) {}
+/* A fresh RTKit instance is a fresh start: the stop order is checked again for it. */
 static rtkit_dev_t *rtkit_init(const char *n, asc_dev_t *a, void *m, void *h, sart_dev_t *s, bool f)
-{ return &rtkit; }
+{ cpu_stopped = false; return &rtkit; }
 static int pmgr_reset_held(int die, const char *name)
 { if (!strcmp(name, "ANS2")) return -1; resets++; if (@RST@) why = "reset"; return @RST@; }
 static int poll32(u64 a, u32 m, u32 v, unsigned t)
@@ -121,13 +156,15 @@ static int poll32(u64 a, u32 m, u32 v, unsigned t)
 int main(void)
 {
     bool ok = nvme_ans_power_on();
-    printf("%s drained=%d boots=%d resets=%d cycles=%d%s%s\n", ok ? "ok" : "fail", drained, boots,
-           resets, cycles, ok ? "" : " why=", ok ? "" : why);
+    printf("%s drained=%d boots=%d resets=%d cycles=%d%s%s%s\n", ok ? "ok" : "fail", drained, boots,
+           resets, cycles, ok ? "" : " why=", ok ? "" : why,
+           drained_before_stop ? " DRAINED-BEFORE-STOP" : "");
     return 0;
 }
 '''
     for k, v in (("@STALE@", stale), ("@PWR@", pwr), ("@SART@", sart), ("@HS@", hs), ("@BS@", bs),
-                 ("@CS@", cs), ("@RST@", rst), ("@OWN@", own), ("@HH@", hh), ("@CH@", ch)):
+                 ("@CS@", cs), ("@RST@", rst), ("@OWN@", own), ("@HH@", hh), ("@CH@", ch),
+                 ("@WNR@", wnr), ("@CNR@", cnr), ("@LATE@", int(case in LATE_MESSAGE))):
         harness = harness.replace(k, str(v))
     c = tmp_path / "t.c"
     c.write_text(harness)
