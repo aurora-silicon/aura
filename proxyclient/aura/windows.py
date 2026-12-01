@@ -37,7 +37,17 @@ CONFIG_CPUFREQ = 0x0020
 CONFIG_TSO = 0x0040
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
 MTP_RESERVED_BASE = 0x10020000000
+MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_SIZE = 0x200000
+MTP_PROFILES = {
+    "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
+    "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
+}
+
+
+def mtp_reserved_base(profile):
+    require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
+    return MTP_PROFILES[profile]["reserved_base"]
 MAX_IMAGE = 1024 * 1024 * 1024
 N1_PROPERTY = "aura,windows-n1-v1"
 N1_BYTES = 128
@@ -317,9 +327,11 @@ def plan_profile(filename):
     require(n1 == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
             "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
     mtp = profile.get("mtp", "disabled")
-    require(mtp in ("disabled", "j813-v1"), "unsupported MTP handoff profile")
-    require(mtp == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
-            "j813-v1 MTP handoff requires chip 0x8142 and model Mac17,3")
+    require(mtp == "disabled" or mtp in MTP_PROFILES, "unsupported MTP handoff profile")
+    if mtp != "disabled":
+        expected = MTP_PROFILES[mtp]
+        require(chip == expected["chip_id"] and model == expected["model"],
+                f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     require(cpufreq in ("disabled", "j813-manual-v1"), "unsupported CPU frequency policy")
     require(cpufreq == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
@@ -365,7 +377,7 @@ def plan_profile(filename):
     if mtp != "disabled":
         # This reservation is owned by the device ABI, not an optional hint.
         require("aura-mtp-handoff" not in names, "aura-mtp-handoff is an automatic reservation")
-        reserved.append({"name": "aura-mtp-handoff", "base": MTP_RESERVED_BASE,
+        reserved.append({"name": "aura-mtp-handoff", "base": mtp_reserved_base(mtp),
                          "size": MTP_RESERVED_SIZE})
     tso = profile.get("tso", False)
     require(isinstance(tso, bool), "tso must be a boolean")

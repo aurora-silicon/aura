@@ -22,13 +22,9 @@
 #define MTP_PATH         "/arm-io/mtp"
 #define DART_PATH        "/arm-io/dart-mtp"
 #define DOCK_PATH        "/arm-io/dockchannel-mtp"
-#define MTP_STAGE_PA     0x10020000000ULL
 #define MTP_STAGE_DVA    0x1800000ULL
 #define MTP_STAGE_SIZE   0x100000ULL
 #define MTP_RESERVE_SIZE 0x200000ULL
-#define MTP_SRAM         0x394c00000ULL
-#define MTP_SRAM_SIZE    0x100000ULL
-#define MTP_DATA         0x394b34000ULL
 #define MTP_TIMEOUT      (3 * USEC_PER_SEC)
 #define DART_PROTECT     0x200
 #define DART_ENABLE      0xc00
@@ -37,7 +33,76 @@
 #define DART_TTBR        0x1400
 #define DART_TLBI        0x80
 
+#ifndef T6031
+#define T6031 0x6031
+#endif
+
+struct mtp_board_profile {
+    const char *name;
+    const char *model;
+    size_t model_len;
+    u32 chip_id;
+    u32 board_id;
+    u32 dart_sid;
+    u64 stage_pa;
+    u64 sram_base;
+    u64 sram_size;
+    u64 dock_irq;
+    u64 dock_cfg;
+    u64 dock_data;
+    u64 dart_base;
+    u64 dart_size;
+    u64 dapf_base;
+    u64 dapf_size;
+    u64 mtp_base;
+    u64 mtp_size;
+};
+
+static const struct mtp_board_profile mtp_boards[] = {
+    {
+        .name = "J813",
+        .model = "Mac17,3",
+        .model_len = sizeof("Mac17,3"),
+        .chip_id = T8142,
+        .board_id = 0x24,
+        .dart_sid = 0,
+        .stage_pa = 0x10020000000ULL,
+        .sram_base = 0x394c00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x394b14000ULL,
+        .dock_cfg = 0x394b30000ULL,
+        .dock_data = 0x394b34000ULL,
+        .dart_base = 0x394800000ULL,
+        .dart_size = 0xc000,
+        .dapf_base = 0x394810000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x394600000ULL,
+        .mtp_size = 0x88000,
+    },
+    {
+        .name = "J516c",
+        .model = "Mac15,9",
+        .model_len = sizeof("Mac15,9"),
+        .chip_id = T6031,
+        .board_id = 0x46,
+        .dart_sid = 1,
+        .stage_pa = 0x10100000000ULL,
+        .sram_base = 0x2acc00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x2acb14000ULL,
+        .dock_cfg = 0x2acb30000ULL,
+        .dock_data = 0x2acb34000ULL,
+        .dart_base = 0x2ac808000ULL,
+        .dart_size = 0x4000,
+        .dapf_base = 0x2ac80c000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x2ac400000ULL,
+        .mtp_size = 0x6c000,
+    },
+};
+
 static struct {
+    const struct mtp_board_profile *board;
     asc_dev_t *asc;
     dart_dev_t *dart;
     iova_domain_t *iovad;
@@ -47,6 +112,19 @@ static struct {
     u32 busy;
     u64 next_poll;
 } mtp;
+
+static const struct mtp_board_profile *select_board(const char *model, u32 model_len)
+{
+    if (!model)
+        return NULL;
+    for (unsigned i = 0; i < ARRAY_SIZE(mtp_boards); i++) {
+        const struct mtp_board_profile *b = &mtp_boards[i];
+        if (chip_id == b->chip_id && board_id == b->board_id && model_len == b->model_len &&
+            !memcmp(model, b->model, b->model_len))
+            return b;
+    }
+    return NULL;
+}
 
 static bool prop32(int node, const char *name, u32 *value)
 {
@@ -71,19 +149,20 @@ static bool overlaps(u64 base, u64 size, u64 other, u64 length)
     return size && length && base < other + length && other < base + size;
 }
 
-static bool memory_valid(void)
+static bool memory_valid(const struct mtp_board_profile *b)
 {
-    u64 end = MTP_STAGE_PA + MTP_RESERVE_SIZE;
+    u64 stage_pa = b->stage_pa;
+    u64 end = stage_pa + MTP_RESERVE_SIZE;
     if (cur_boot_args.mem_size < MTP_RESERVE_SIZE ||
         cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size ||
-        MTP_STAGE_PA < cur_boot_args.phys_base ||
+        stage_pa < cur_boot_args.phys_base ||
         end > cur_boot_args.phys_base + cur_boot_args.mem_size ||
-        heapblock_high_water() > MTP_STAGE_PA)
+        heapblock_high_water() > stage_pa)
         return false;
     u64 adt_pa =
         (uintptr_t)cur_boot_args.devtree - cur_boot_args.virt_base + cur_boot_args.phys_base;
     if (adt_pa > UINT64_MAX - cur_boot_args.devtree_size ||
-        overlaps(MTP_STAGE_PA, MTP_RESERVE_SIZE, adt_pa, cur_boot_args.devtree_size))
+        overlaps(stage_pa, MTP_RESERVE_SIZE, adt_pa, cur_boot_args.devtree_size))
         return false;
     int mm = adt_path_offset(adt, "/chosen/memory-map");
     if (mm < 0)
@@ -99,7 +178,7 @@ static bool memory_valid(void)
             return false;
         memcpy(range, p, sizeof(range));
         if (range[0] > UINT64_MAX - range[1] ||
-            overlaps(MTP_STAGE_PA, MTP_RESERVE_SIZE, range[0], range[1]))
+            overlaps(stage_pa, MTP_RESERVE_SIZE, range[0], range[1]))
             return false;
     }
     return true;
@@ -109,30 +188,30 @@ static bool resources_valid(void)
 {
     u32 length, value, phandle;
     const char *model = adt_getprop(adt, 0, "model", &length);
+    const struct mtp_board_profile *b = select_board(model, length);
     int chosen = adt_path_offset(adt, "/chosen");
     int node = adt_path_offset(adt, MTP_PATH);
     int dart = adt_path_offset(adt, DART_PATH);
     int mapper = adt_path_offset(adt, DART_PATH "/mapper-mtp");
     int transport = adt_path_offset(adt, DOCK_PATH "/mtp-transport");
-    if (chip_id != T8142 || board_id != 0x24 || !model || length != sizeof("Mac17,3") ||
-        memcmp(model, "Mac17,3", length) || chosen < 0 || node < 0 || dart < 0 || mapper < 0 ||
-        transport < 0 || !prop32(chosen, "chip-id", &value) || value != T8142 ||
-        !prop32(chosen, "board-id", &value) || value != 0x24 ||
+    if (!b || b->dart_sid >= 32 || chosen < 0 || node < 0 || dart < 0 || mapper < 0 ||
+        transport < 0 || !prop32(chosen, "chip-id", &value) || value != b->chip_id ||
+        !prop32(chosen, "board-id", &value) || value != b->board_id ||
         !adt_is_compatible(adt, dart, "dart,t8110") ||
         !adt_is_compatible(adt, node, "iop,ascwrap-v6") ||
         !adt_is_compatible(adt, mapper, "iommu-mapper") || !prop32(mapper, "reg", &value) ||
-        value != 0 || !prop32(mapper, "AAPL,phandle", &phandle) ||
+        value != b->dart_sid || !prop32(mapper, "AAPL,phandle", &phandle) ||
         !prop32(node, "iommu-parent", &value) || value != phandle ||
         !prop32(transport, "iommu-parent", &value) || value != phandle)
         return false;
     u64 base, size;
-    if (!reg(DOCK_PATH, 1, &base, &size) || base != 0x394b14000ULL || size < 0x1000 ||
-        !reg(DOCK_PATH, 2, &base, &size) || base != 0x394b30000ULL || size < 0x1000 ||
-        !reg(DOCK_PATH, 3, &base, &size) || base != MTP_DATA || size != 0x1000 ||
-        !reg(DART_PATH, 0, &mtp.dart_base, &size) || mtp.dart_base != 0x394800000ULL ||
-        size != 0xc000 || !reg(DART_PATH, 1, &base, &size) || base != 0x394810000ULL ||
-        size != 0x4000 || !reg(MTP_PATH, 0, &base, &size) || base != 0x394600000ULL ||
-        size != 0x88000)
+    if (!reg(DOCK_PATH, 1, &base, &size) || base != b->dock_irq || size < 0x1000 ||
+        !reg(DOCK_PATH, 2, &base, &size) || base != b->dock_cfg || size < 0x1000 ||
+        !reg(DOCK_PATH, 3, &base, &size) || base != b->dock_data || size != 0x1000 ||
+        !reg(DART_PATH, 0, &mtp.dart_base, &size) || mtp.dart_base != b->dart_base ||
+        size != b->dart_size || !reg(DART_PATH, 1, &base, &size) || base != b->dapf_base ||
+        size != b->dapf_size || !reg(MTP_PATH, 0, &base, &size) || base != b->mtp_base ||
+        size != b->mtp_size)
         return false;
     /* The public pin documents two live firmware segments in this SRAM.
      * Reject a changed/malformed carveout instead of only printing a warning. */
@@ -154,23 +233,26 @@ static bool resources_valid(void)
         memcpy(&remap, segments + offset + 16, 8);
         memcpy(&bytes, segments + offset + 24, 4);
         if (!bytes || remap != physical || iova < last_iova || iova > UINT64_MAX - bytes ||
-            physical > UINT64_MAX - bytes || (!offset && physical != MTP_SRAM))
+            physical > UINT64_MAX - bytes || (!offset && physical != b->sram_base))
             return false;
-        if (physical >= MTP_SRAM && physical - MTP_SRAM < MTP_SRAM_SIZE) {
-            if (bytes > MTP_SRAM_SIZE - (physical - MTP_SRAM))
+        if (physical >= b->sram_base && physical - b->sram_base < b->sram_size) {
+            if (bytes > b->sram_size - (physical - b->sram_base))
                 return false;
             found_sram = true;
         } else {
-            /* The captured J813 tree also has a small IOP metadata segment
+            /* The captured tree also has a small IOP metadata segment
              * backed by iBoot-owned DRAM. It is not part of the SRAM window. */
             if (physical < cur_boot_args.phys_base ||
                 physical + bytes > cur_boot_args.top_of_kernel_data ||
-                overlaps(MTP_STAGE_PA, MTP_RESERVE_SIZE, physical, bytes))
+                overlaps(b->stage_pa, MTP_RESERVE_SIZE, physical, bytes))
                 return false;
         }
         last_iova = iova + bytes;
     }
-    return found_sram && memory_valid();
+    if (!found_sram || !memory_valid(b))
+        return false;
+    mtp.board = b;
+    return true;
 }
 
 static bool power(const char *path)
@@ -186,12 +268,12 @@ bool hv_windows_mtp_map_guest(void)
 {
     if (!hv_windows_mtp_enabled())
         return true;
-    if (!__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
+    if (!mtp.board || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE) ||
-        hv_map_hw(MTP_STAGE_DVA, MTP_STAGE_PA, MTP_STAGE_SIZE) < 0)
+        hv_map_hw(MTP_STAGE_DVA, mtp.board->stage_pa, MTP_STAGE_SIZE) < 0)
         return false;
     printf("mtp-handoff: stage2 IPA %#lx -> %#lx/+%#lx\n", (unsigned long)MTP_STAGE_DVA,
-           (unsigned long)MTP_STAGE_PA, (unsigned long)MTP_STAGE_SIZE);
+           (unsigned long)mtp.board->stage_pa, (unsigned long)MTP_STAGE_SIZE);
     return true;
 }
 
@@ -206,15 +288,16 @@ bool hv_windows_mtp_stop(void)
      * allocations in this single-session resident, even on a clean stop. */
     if (__atomic_load_n(&mtp.busy, __ATOMIC_ACQUIRE))
         return false;
+    u32 sid = mtp.board->dart_sid;
     int before = exc_count;
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
     asc_cpu_stop(mtp.asc);
-    write32(mtp.dart_base + DART_TCR, 0);
-    write32(mtp.dart_base + DART_DISABLE, 1);
-    write32(mtp.dart_base + DART_TLBI, 1 << 8);
+    write32(mtp.dart_base + DART_TCR + 4 * sid, 0);
+    write32(mtp.dart_base + DART_DISABLE, (u32)BIT(sid));
+    write32(mtp.dart_base + DART_TLBI, (1U << 8) | sid);
     bool failed = poll32(mtp.dart_base + DART_TLBI, BIT(31), 0, 100) || asc_cpu_running(mtp.asc) ||
-                  read32(mtp.dart_base + DART_TCR) != 0;
+                  read32(mtp.dart_base + DART_TCR + 4 * sid) != 0;
     sysop("dsb sy");
     exc_guard = saved;
     if (failed || exc_count != before)
@@ -235,6 +318,9 @@ bool hv_windows_mtp_prepare(void)
         printf("mtp-handoff: resource or reserved-memory admission failed\n");
         return false;
     }
+    const struct mtp_board_profile *b = mtp.board;
+    u32 sid = b->dart_sid;
+    u64 stage_pa = b->stage_pa;
     int before = exc_count;
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
@@ -244,8 +330,10 @@ bool hv_windows_mtp_prepare(void)
     printf("mtp-handoff: phase3 inherited ASC/DART state\n");
     mtp.asc = asc_init(MTP_PATH);
     if (!mtp.asc || asc_cpu_running(mtp.asc) || exc_count != before ||
-        read32(mtp.dart_base + DART_PROTECT) & 1 || read32(mtp.dart_base + DART_TTBR) & 1 ||
-        read32(mtp.dart_base + DART_ENABLE) & 1 || (read32(mtp.dart_base + DART_TCR) & ~1U) ||
+        read32(mtp.dart_base + DART_PROTECT) & 1 ||
+        read32(mtp.dart_base + DART_TTBR + 4 * sid) & 1 ||
+        read32(mtp.dart_base + DART_ENABLE) & (u32)BIT(sid) ||
+        (read32(mtp.dart_base + DART_TCR + 4 * sid) & ~1U) ||
         (read32(mtp.dart_base + DART_TLBI) & BIT(31)) || exc_count != before) {
         printf("mtp-handoff: inherited ASC/DART is active, locked or unreadable\n");
         goto fail;
@@ -254,27 +342,28 @@ bool hv_windows_mtp_prepare(void)
     printf("mtp-handoff: phase4 DAPF and DART setup\n");
     if (dapf_init(DART_PATH, 1) < 0 || !power(DART_PATH) || exc_count != before)
         goto fail;
-    mtp.dart = dart_init_adt(DART_PATH, 0, 0, false);
+    mtp.dart = dart_init_adt(DART_PATH, 0, sid, false);
     if (!mtp.dart || dart_is_locked(mtp.dart) || exc_count != before ||
-        read32(mtp.dart_base + DART_TCR) != 1 || !(read32(mtp.dart_base + DART_TTBR) & 1) ||
+        read32(mtp.dart_base + DART_TCR + 4 * sid) != 1 ||
+        !(read32(mtp.dart_base + DART_TTBR + 4 * sid) & 1) ||
         (read32(mtp.dart_base + DART_TLBI) & BIT(31)))
         goto fail;
     mtp.iovad = iovad_init(SZ_32M, SZ_32M + 0x10000000ULL);
     if (!mtp.iovad)
         goto fail;
     printf("mtp-handoff: phase5 reserved staging and DMA mapping\n");
-    memset((void *)MTP_STAGE_PA, 0, MTP_RESERVE_SIZE);
-    dc_cvac_range((void *)MTP_STAGE_PA, MTP_RESERVE_SIZE);
-    if (dart_map(mtp.dart, MTP_STAGE_DVA, (void *)MTP_STAGE_PA, MTP_STAGE_SIZE) < 0 ||
+    memset((void *)stage_pa, 0, MTP_RESERVE_SIZE);
+    dc_cvac_range((void *)stage_pa, MTP_RESERVE_SIZE);
+    if (dart_map(mtp.dart, MTP_STAGE_DVA, (void *)stage_pa, MTP_STAGE_SIZE) < 0 ||
         exc_count != before || (read32(mtp.dart_base + DART_TLBI) & BIT(31)))
         goto fail;
     for (u64 offset = 0; offset < MTP_STAGE_SIZE; offset += SZ_16K)
-        if ((u64)dart_translate_silent(mtp.dart, MTP_STAGE_DVA + offset) != MTP_STAGE_PA + offset)
+        if ((u64)dart_translate_silent(mtp.dart, MTP_STAGE_DVA + offset) != stage_pa + offset)
             goto fail;
     printf("mtp-handoff: phase6 fixed-pool RTKit boot\n");
     mtp.rtkit = rtkit_init("mtp-handoff", mtp.asc, mtp.dart, mtp.iovad, NULL, false);
-    if (!mtp.rtkit || !rtkit_set_phys_window(mtp.rtkit, MTP_SRAM, MTP_SRAM_SIZE) ||
-        !rtkit_set_buffer_pool(mtp.rtkit, MTP_STAGE_PA + MTP_STAGE_SIZE, MTP_STAGE_SIZE) ||
+    if (!mtp.rtkit || !rtkit_set_phys_window(mtp.rtkit, b->sram_base, b->sram_size) ||
+        !rtkit_set_buffer_pool(mtp.rtkit, stage_pa + MTP_STAGE_SIZE, MTP_STAGE_SIZE) ||
         !rtkit_set_early_ap_power(mtp.rtkit, true) || !rtkit_boot_timed(mtp.rtkit, MTP_TIMEOUT) ||
         exc_count != before)
         goto fail;
@@ -297,7 +386,7 @@ bool hv_windows_mtp_prepare(void)
                 printf("mtp-handoff: phase7 RTKit service state failure\n");
             goto fail;
         }
-        count = read32(MTP_DATA + 0x2c); /* RX_COUNT only; never consume INIT. */
+        count = read32(b->dock_data + 0x2c); /* RX_COUNT only; never consume INIT. */
         if (exc_count != before) {
             printf("mtp-handoff: phase7 DockChannel MMIO fault\n");
             goto fail;
@@ -318,8 +407,9 @@ bool hv_windows_mtp_prepare(void)
     printf("mtp-handoff: phase7 notifications app=%lu debug=%lu oslog=%lu\n",
            (unsigned long)notifications.app, (unsigned long)notifications.debug,
            (unsigned long)notifications.oslog_notifications);
-    printf("mtp-handoff: J813 ready, preserved DockChannel RX=%u, DART SID0, pool %#lx/+%#lx\n",
-           count, (unsigned long)(MTP_STAGE_PA + MTP_STAGE_SIZE), (unsigned long)MTP_STAGE_SIZE);
+    printf("mtp-handoff: %s ready, preserved DockChannel RX=%u, DART SID%u, pool %#lx/+%#lx\n",
+           b->name, count, sid, (unsigned long)(stage_pa + MTP_STAGE_SIZE),
+           (unsigned long)MTP_STAGE_SIZE);
     return true;
 fail:
     exc_guard = saved;
