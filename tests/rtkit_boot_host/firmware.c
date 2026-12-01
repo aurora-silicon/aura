@@ -273,6 +273,25 @@ bool dart_unmap_checked(dart_dev_t *d, uintptr_t iova, size_t l)
     (void)l;
     return true;
 }
+/* No firmware address is translated in these cases: rtkit_access_remote() refuses them */
+uint64_t ram_base;
+u64 mem_size_actual;
+void *dart_translate_silent(dart_dev_t *d, uintptr_t iova)
+{
+    (void)d;
+    (void)iova;
+    return NULL;
+}
+void dc_civac_range(void *addr, size_t length)
+{
+    (void)addr;
+    (void)length;
+}
+void dc_cvac_range(void *addr, size_t length)
+{
+    (void)addr;
+    (void)length;
+}
 void *dart_translate_range(dart_dev_t *d, uintptr_t iova, size_t l)
 {
     (void)d;
