@@ -924,7 +924,7 @@ dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *dcp, u32 num_dptxports)
     for (int i = 0; i < n; i++) {
         epics[i] = afk_epic_start_ep(dcp->afk, eps[i], dcp_dptx_ops, false);
         if (!epics[i]) {
-            printf("dcp-dptx: failed to initialize EPIC on endpoint %#x\n", eps[i]);
+            printf("dcp-dptx: EPIC init failed (%#x)\n", eps[i]);
             goto err_stop;
         }
     }
@@ -932,7 +932,7 @@ dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *dcp, u32 num_dptxports)
     if (n > 1) {
         sel = afk_epic_select_interface(epics, n);
         if (sel < 0) {
-            printf("dcp-dptx: no endpoint announced the dptx-port service\n");
+            printf("dcp-dptx: no dptx-port service\n");
             goto err_stop;
         }
         printf("dcp-dptx: endpoint %#x announces the dptx-port service\n", eps[sel]);
@@ -946,13 +946,13 @@ dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *dcp, u32 num_dptxports)
 
     /* The endpoints that do not serve it */
     if (!dcp_dptx_stop(epics, n)) {
-        printf("dcp-dptx: an endpoint without the dptx-port service did not stop\n");
+        printf("dcp-dptx: unused ep did not stop\n");
         goto err_shutdown;
     }
 
     int err = afk_epic_start_interface(dptx->epic, dptx, num_dptxports, TXBUF_LEN, RXBUF_LEN);
     if (err < 0) {
-        printf("dcp-dptx: failed to initialize DPTXRemotePort interface\n");
+        printf("dcp-dptx: DPTXRemotePort init failed\n");
         goto err_shutdown;
     }
     afk_epic_set_notify(dptx->epic);

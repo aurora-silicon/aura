@@ -1236,14 +1236,13 @@ static int afk_epic_decode_announce(afk_epic_ep_t *epic, struct afk_qe *msg,
 
         int ret = parse(announce->props, props_size, &ctx);
         if (ret) {
-            printf("AFK[ep:%02x]: Failed to parse service init props (len=%zu) for %s\n", epic->ep,
-                   props_size, announce->name);
+            printf("AFK[ep:%02x]: bad init props (%zu) for %s\n", epic->ep, props_size,
+                   announce->name);
             return 0;
         }
         ret = parse_epic_service_init(&ctx, &an->epic_name, &an->epic_class, &an->unit);
         if (ret && !an->v2) {
-            printf("AFK[ep:%02x]: failed to extract init props (len=%zu): %d\n", epic->ep,
-                   props_size, ret);
+            printf("AFK[ep:%02x]: init props err (%zu): %d\n", epic->ep, props_size, ret);
             hexdump(announce->props, props_size);
             afk_announce_free(an);
             return 0;
@@ -1271,6 +1270,14 @@ void afk_epic_set_notify(afk_epic_ep_t *epic)
  * matching announcement stays queued for afk_epic_start_interface(). Waits as long as that
  * does for its first announcement, and says so while it waits.
  */
+static void afk_wait_report_print(u32 seconds, afk_epic_ep_t *const *eps, int n)
+{
+    printf("EPIC: still waiting after %us for a service announcement on endpoint", seconds);
+    for (int i = 0; i < n; i++)
+        printf(" 0x%02x", eps[i]->ep);
+    printf("\n");
+}
+
 int afk_epic_select_interface(afk_epic_ep_t *const *eps, int n)
 {
     afk_epic_t *afk = eps[0]->afk;
@@ -1304,15 +1311,11 @@ int afk_epic_select_interface(afk_epic_ep_t *const *eps, int n)
         }
 
         if (timeout && timeout_expired(timeout)) {
-            printf("EPIC: timed out waiting for service announcement\n");
+            printf("EPIC: service announce timeout\n");
             return -1;
         }
-        if (!timeout && afk_wait_report_due(&report, &seconds)) {
-            printf("EPIC: still waiting after %us for a service announcement on endpoint", seconds);
-            for (int i = 0; i < n; i++)
-                printf(" 0x%02x", eps[i]->ep);
-            printf("\n");
-        }
+        if (!timeout && afk_wait_report_due(&report, &seconds))
+            afk_wait_report_print(seconds, eps, n);
 
         /* Endpoint 0 is none of them: a ring message for one leaves its entries queued. */
         int ret = afk_epic_poll(afk, 0, false);
@@ -1341,12 +1344,11 @@ int afk_epic_start_interface(afk_epic_ep_t *epic, void *intf, int expected, size
         if (ret == EPIC_DATA_READY)
             break;
         if (first_timeout && timeout_expired(first_timeout)) {
-            printf("EPIC: timed out waiting for service announcement\n");
+            printf("EPIC: service announce timeout\n");
             return -1;
         }
         if (!first_timeout && afk_wait_report_due(&report, &seconds))
-            printf("EPIC: still waiting after %us for a service announcement on endpoint 0x%02x\n",
-                   seconds, epic->ep);
+            afk_wait_report_print(seconds, &epic, 1);
     }
 
     u64 timeout = timeout_calculate(500000);
