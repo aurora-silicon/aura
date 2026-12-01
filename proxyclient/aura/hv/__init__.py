@@ -1071,6 +1071,32 @@ class HV(Reloadable):
 
     def _abort_windows_guest(self, reason, code, info):
         event = {"reason": int(reason), "code": int(code), "info": hex(info)}
+        if info:
+            try:
+                ctx = self.iface.readstruct(info, ExcInfo)
+                esr_val = int(ctx.esr)
+                ec = (esr_val >> 26) & 0x3f
+                iss = esr_val & 0x1ffffff
+                detail = {
+                    "elr": hex(ctx.elr),
+                    "esr": hex(esr_val),
+                    "ec": hex(ec),
+                    "iss": hex(iss),
+                    "far": hex(ctx.far),
+                    "spsr": hex(int(ctx.spsr)),
+                }
+                if ec == 0x18:
+                    op0 = (iss >> 20) & 3
+                    op2 = (iss >> 17) & 7
+                    op1 = (iss >> 14) & 7
+                    crn = (iss >> 10) & 0xf
+                    rt = (iss >> 5) & 0x1f
+                    crm = (iss >> 1) & 0xf
+                    rw = iss & 1
+                    detail["sysreg"] = f"{'MRS' if rw else 'MSR'} S{op0}_{op1}_C{crn}_C{crm}_{op2} x{rt}"
+                event["ctx"] = detail
+            except Exception as err:
+                event["ctx_error"] = str(err)
         if self.windows_abort_reason is None:
             self.windows_abort_reason = event
         self.log(f"Windows guest forwarded an exception to Python: {event}")
