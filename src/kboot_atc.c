@@ -51,10 +51,10 @@ struct atc_tunable {
 static_assert(sizeof(struct atc_tunable) == 12, "Invalid atc_tunable size");
 
 struct adt_tunable_info {
-    const char *adt_name;
-    const char *fdt_name;
-    size_t reg_offset;
-    size_t reg_size;
+    char adt_name[32];
+    char fdt_name[31];
+    u32 reg_offset;
+    u32 reg_size;
     bool required;
 };
 
@@ -933,7 +933,7 @@ static void dt_copy_atc_t6030_dp_tunables(void *dt, int adt_node, int fdt_node,
 static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node,
                                             const char *adt_path)
 {
-    static const char *const lane_names[] = {
+    static const char lane_names[][24] = {
         "apple,tunable-lane0-usb",
         "apple,tunable-lane1-usb",
     };
@@ -951,7 +951,8 @@ static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node
 
             if (!is_usbc0 && !is_lane0)
                 continue;
-            entry.fdt_name = lane_names[lane];
+            strncpy(entry.fdt_name, lane_names[lane], sizeof(entry.fdt_name) - 1);
+            entry.fdt_name[sizeof(entry.fdt_name) - 1] = '\0';
             if (is_lane0)
                 entry.reg_offset += lane_bias;
             u32 len;
@@ -1245,7 +1246,7 @@ cleanup:
 
 /* T6040 uses separate register resources for these tables. */
 struct j614s_atc_tunable {
-    const char *adt_name, *fdt_name, *resource;
+    char adt_name[31], fdt_name[27], resource[12];
     u32 bias, window, limit;
     bool controller_source, controller_target;
 };
@@ -1303,7 +1304,7 @@ static int j614s_resource_size(void *dt, int node, const char *name, u64 *size)
  */
 static int j614s_export_usb2_device_pair(void *dt, int port, int src, const char *phy_path)
 {
-    static const char *const names[][2] = {
+    static const char names[][2][27] = {
         {"tunable_USB2PHY_DFLT", "apple,tunable-usb2-default"},
         {"tunable_USB2PHY_DEV", "apple,tunable-usb2-device"},
     };
@@ -1338,7 +1339,13 @@ static int j614s_export_usb2_device_pair(void *dt, int port, int src, const char
     }
 
     for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
-        struct adt_tunable_info info = {names[i][0], names[i][1], 0, size, true};
+        struct adt_tunable_info info = {
+            .reg_offset = 0,
+            .reg_size = size > 0xffffffffu ? 0xffffffffu : (u32)size,
+            .required = true,
+        };
+        strncpy(info.adt_name, names[i][0], sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, names[i][1], sizeof(info.fdt_name) - 1);
         phy = fdt_path_offset(dt, phy_path);
         if (phy < 0 || dt_append_atc_tunable(dt, src, phy, &info))
             return -1;
@@ -1383,9 +1390,14 @@ static int j614s_export_atc(void *dt, int port)
             item->bias >= (item->limit ? item->limit : size - item->window) ||
             !adt_getprop(adt, src, item->adt_name, &len) || !len)
             return -1;
+        u64 span = (item->limit ? item->limit : size - item->window) - item->bias;
         struct adt_tunable_info info = {
-            item->adt_name, item->fdt_name, item->bias,
-            (item->limit ? item->limit : size - item->window) - item->bias, true};
+            .reg_offset = item->bias,
+            .reg_size = span > 0xffffffffu ? 0xffffffffu : (u32)span,
+            .required = true,
+        };
+        strncpy(info.adt_name, item->adt_name, sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, item->fdt_name, sizeof(info.fdt_name) - 1);
         int ret = fdt_delprop(dt, target, item->fdt_name);
         if ((ret && ret != -FDT_ERR_NOTFOUND) || dt_append_atc_tunable(dt, src, target, &info))
             return -1;
@@ -1410,7 +1422,7 @@ static int j614s_export_atc(void *dt, int port)
  */
 static void t6040_export_usb2_device_tunables(void *dt)
 {
-    static const char *const names[][2] = {
+    static const char names[][2][27] = {
         {"tunable_USB2PHY_DFLT", "apple,tunable-usb2-default"},
         {"tunable_USB2PHY_DEV", "apple,tunable-usb2-device"},
     };
@@ -1467,7 +1479,13 @@ static void t6040_export_usb2_device_tunables(void *dt)
 
         int ret = 0;
         for (size_t i = 0; i < ARRAY_SIZE(names) && !ret; i++) {
-            struct adt_tunable_info info = {names[i][0], names[i][1], 0, size, true};
+            struct adt_tunable_info info = {
+                .reg_offset = 0,
+                .reg_size = size > 0xffffffffu ? 0xffffffffu : (u32)size,
+                .required = true,
+            };
+            strncpy(info.adt_name, names[i][0], sizeof(info.adt_name) - 1);
+            strncpy(info.fdt_name, names[i][1], sizeof(info.fdt_name) - 1);
             ret = fdt_delprop(dt, phy, names[i][1]);
             if (!ret || ret == -FDT_ERR_NOTFOUND)
                 ret = dt_append_atc_tunable(dt, src, phy, &info);
@@ -1563,8 +1581,14 @@ static T6050_ATC int t6050_export_atc(void *dt, int node, u32 port, bool dp)
         if (adt_get_reg(adt, trace[drd], "reg", t->reg, &base, &size) || base != bank ||
             t->offset >= end)
             return -1;
-        struct adt_tunable_info info = {t->adt_name, t->fdt_name, 0, min(size, end - t->offset),
-                                        true};
+        u64 span = min(size, end - t->offset);
+        struct adt_tunable_info info = {
+            .reg_offset = 0,
+            .reg_size = span > 0xffffffffu ? 0xffffffffu : (u32)span,
+            .required = true,
+        };
+        strncpy(info.adt_name, t->adt_name, sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, t->fdt_name, sizeof(info.fdt_name) - 1);
         if (dt_append_atc_tunable(dt, src[drd], node, &info))
             return -1;
     }
