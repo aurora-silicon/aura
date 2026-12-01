@@ -57,7 +57,6 @@ bool adt_is_compatible(const void *adt, int node, const char *compat);
 int fake_getprop(int node, const char *name, void *out, u32 size);
 ''',
     "malloc.h": "#pragma once\n#include <stdlib.h>\n",
-    "string.h": "#pragma once\n#include_next <string.h>\n",
     "smc.h": "#pragma once\nint smc_adt_function_reset(const char *path, u32 settle_ms);\n",
     "spmi.h": "#pragma once\ntypedef struct spmi_dev spmi_dev_t;\n"
               "spmi_dev_t *spmi_init(const char *node);\nvoid spmi_shutdown(spmi_dev_t *dev);\n",
