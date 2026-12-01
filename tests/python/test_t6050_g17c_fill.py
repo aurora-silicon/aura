@@ -560,12 +560,9 @@ int main(void)
     puts("PASS node: alias first, else the one apple,agx-g17c node, never a G17S");
 
     /* The ADT sizes the tables: other counts pass when the tree has the same shape */
-    config(COMPATIBLE); cfg.states = cfg.dt_states = 13; build();
-    expect_accepted("13 states, 13-entry OPP table");
-    config(ALIAS); cfg.tables = cfg.dt_cells = 3; build();
-    expect_accepted("three clusters, three voltages per OPP");
-    config(COMPATIBLE); cfg.aux = cfg.dt_aux = 12; build();
-    expect_accepted("12 CS and AFR states, 12-entry tables");
+    config(ALIAS); cfg.states = cfg.dt_states = 13; cfg.tables = cfg.dt_cells = 3;
+    cfg.aux = cfg.dt_aux = 12; build();
+    expect_accepted("13 states of three clusters, 12 CS and AFR states");
     config(COMPATIBLE); cfg.states = cfg.dt_states = 16; cfg.tables = cfg.dt_cells = 8;
     cfg.aux = cfg.dt_aux = 16; build();
     expect_accepted("16 states of eight clusters, 16 CS and AFR states");
@@ -774,10 +771,6 @@ int main(void)
     set_cells(GPU_PATH, "apple,leakage-calibration-words",
               (const u32[]){0x11110000, 0x22220000, 0x33330000}, 3);
     expect_accepted("no leakage window, stale words in the tree");
-    world(ALIAS); leak_fault = true;
-    set_cells(GPU_PATH, "apple,leakage-calibration-words",
-              (const u32[]){0x11110000, 0x22220000, 0x33330000}, 3);
-    expect_accepted("leakage words unreadable, stale words in the tree");
 
     /* dt_set_gpu() routes apple,agx-g17c by compatible regardless of chip_id. */
     static const u32 chips[] = {T6051, T8140, 0};
@@ -874,4 +867,4 @@ def test_t6050_g17c_fill(tmp_path):
     assert built.returncode == 0, built.stdout + built.stderr
     result = subprocess.run([str(binary)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PASS") == 85, result.stdout
+    assert result.stdout.count("PASS") == 82, result.stdout

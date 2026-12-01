@@ -121,8 +121,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
-# Keep the ESP Stage 2 below the DCP log buffer with GNU ld 2.42 too.
-export CARGO_PROFILE_RELEASE_LTO ?= thin
+# Save room in ESP Stage 2 when GNU ld 2.42 leaves the relocations unpacked.
+export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
