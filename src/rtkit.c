@@ -49,6 +49,8 @@
 
 #define OSLOG_TYPE                GENMASK(63, 56)
 #define OSLOG_TYPE_BUFFER_REQUEST 1
+#define OSLOG_TYPE_LOG            2
+#define OSLOG_LOG_RESERVED        GENMASK(55, 32)
 #define OSLOG_SIZE                GENMASK(55, 36)
 #define OSLOG_IOVA                GENMASK(35, 0)
 
@@ -653,9 +655,28 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                 }
                 break;
             case RTKIT_EP_OSLOG:
-                if (asc_is_v8(rtk->asc) &&
+                /*
+                 * A firmware that asks for an OSLog buffer waits for the answer, on either
+                 * mailbox. Without ASCWrap-v8 it is only answered through a DART, where the
+                 * buffer is mapped like the other system buffers.
+                 */
+                if ((asc_is_v8(rtk->asc) || rtk->dart) &&
                     FIELD_GET(OSLOG_TYPE, msg->msg) == OSLOG_TYPE_BUFFER_REQUEST) {
                     ok = ok && rtkit_handle_oslog_request(rtk, msg);
+                    break;
+                }
+                /*
+                 * Channel zero reports a cumulative 32-bit count of log writes (bits 55:32
+                 * clear), not a buffer offset. The firmware holds its next one until that count
+                 * is echoed, and with one outstanding takes no AP power notice: a DCP then never
+                 * acknowledges the quiesce of a hand-off or a stop. Echo it, as Linux's RTKit
+                 * driver does, once this session has admitted the log's buffer through a DART.
+                 * The log itself is not read.
+                 */
+                if (rtk->dart && rtk->oslog_bfr.sz &&
+                    FIELD_GET(OSLOG_TYPE, msg->msg) == OSLOG_TYPE_LOG &&
+                    !(msg->msg & OSLOG_LOG_RESERVED)) {
+                    ok = ok && rtkit_send(rtk, msg);
                     break;
                 }
                 rtkit_printf("unknown oslog message %lx\n", msg->msg);
@@ -954,11 +975,13 @@ bool rtkit_access_remote(rtkit_dev_t *rtk, u64 dva, void *buffer, size_t size, b
         u64 addr = dva + offset;
         size_t chunk = min(size - offset, SZ_16K - (addr & (SZ_16K - 1)));
         u8 *pa = rtkit_remote_page(rtk, addr);
+        u64 cache_start = ALIGN_DOWN((u64)pa, 64ULL);
+        size_t cache_len = ALIGN_UP((u64)pa + chunk, 64ULL) - cache_start;
         if (to_iop) {
             memcpy(pa, (u8 *)buffer + offset, chunk);
-            dc_cvac_range(pa, chunk);
+            dc_cvac_range((void *)cache_start, cache_len);
         } else {
-            dc_ivac_range(pa, chunk);
+            dc_civac_range((void *)cache_start, cache_len);
             dma_rmb();
             memcpy((u8 *)buffer + offset, pa, chunk);
         }
