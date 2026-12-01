@@ -874,6 +874,21 @@ int pmgr_reset_held(int die, const char *name)
 }
 #endif /* SPTM_VIRT */
 
+/*
+ * Whether the named device is targeted on with AUTO_ENABLE set: left under hardware control by
+ * whoever configured it, which gates it while it idles. The actual state is not looked at, as it
+ * follows the device's activity. Read only.
+ */
+int pmgr_power_is_auto(int die, const char *name)
+{
+    uintptr_t addr = pmgr_psreg_by_name(die, name);
+
+    if (!addr)
+        return -1;
+    u32 reg = read32(addr);
+    return FIELD_GET(PMGR_PS_TARGET, reg) == PMGR_PS_ACTIVE && (reg & PMGR_AUTO_ENABLE);
+}
+
 uintptr_t pmgr_psreg_by_name(int die, const char *name)
 {
     if (die < 0 || die >= pmgr_dies)

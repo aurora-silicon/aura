@@ -13,14 +13,15 @@
 #include "dcp/dptx_port_ep.h"
 #include "dcp/system_ep.h"
 
+/* The fixed configurations are const; display.c fills one from the ADT (display_route.h). */
 typedef struct {
-    const char dcp[24];
-    const char dcp_dart[24];
-    const char disp_dart[24];
-    const char dptx_phy[24];
-    const char dp2hdmi_gpio[24];
-    const char pmgr_dev[24];
-    const char dcp_alias[8];
+    char dcp[24];
+    char dcp_dart[24];
+    char disp_dart[24];
+    char dptx_phy[24];
+    char dp2hdmi_gpio[24];
+    char pmgr_dev[24];
+    char dcp_alias[8];
     u32 dcp_index;
     u8 num_dptxports;
     u8 die;
