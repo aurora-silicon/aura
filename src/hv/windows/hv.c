@@ -719,10 +719,24 @@ int hv_init(void)
 
     if (hv_has_ecv) {
         printf("HV: ECV enabled\n");
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+        /*
+         * Native-AIC timer reflection relies on EL1 CNTP_{CTL,CVAL,TVAL}_EL0
+         * accesses trapping to EL2 (SYSREG_MAP_REFLECT ->
+         * hv_timer_reflect_guest_rearm()) so m1n1 observes TimerDxe's final
+         * unmasked ENABLE write (latching mu_timer_ready) and every subsequent
+         * Mu/Windows deadline rearm. Keep EL1PCTEN set so CNTPCT_EL0 reads run
+         * natively, and explicitly clear EL1PTEN so an iBoot-inherited bit
+         * cannot bypass reflection. Under VHE (E2H=1), EL2's own host tick
+         * accesses CNTHP_EL2 via CNTP_EL0 and is unaffected by EL1PTEN.
+         */
+        msr(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT | CNTHCTL_EL1PCTEN);
+#else
         // VHE uses the EL1 physical-timer view for the host tick.  Do not
         // depend on EL1PTEN being inherited from iBoot across a soft reboot.
         reg_set(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT |
                                  CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
+#endif
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
     } else {
         printf("HV: No ECV supported\n");
@@ -1471,16 +1485,15 @@ int hv_start(void *entry, u64 regs[4])
     hv_vgicv3_init_list_registers();
 #endif
 
-    if (cpu_features->counter_redirect) {
+    if (chip_id == T8142 && cpu_features->counter_redirect) {
         /*
          * The J813 launcher supplies Mu as a raw FD, so run_guest.py does not
-         * apply its Mach-O counter-redirect setup.  Mu still expects the
-         * architectural counter view rather than Apple's scaled redirect.
-         * Program both the host and guest aliases before the first EL1 read.
-         *
-         * On M3 and up, writing AGTCNTRDIR clobbers CNTHCTL_EL2, so restore
-         * the saved CNTHCTL_EL2 value immediately afterwards (matching
-         * hv_start_secondary()).
+         * apply its Mach-O counter-redirect setup.  T8142 still needs the
+         * architectural counter redirect disabled here.  M3-class chips (such
+         * as T6031) advertise CNTFRQ_EL0 = 1 GHz and run with AGTCNTRDIR = 0
+         * from chickens.c so CNTPCT/CNTP match CNTFRQ_EL0; setting
+         * AGTCNTRDIR_DISABLE on M3 drops the counter to 24 MHz (41.67x slower
+         * than CNTFRQ_EL0).
          */
         msr(SYS_IMP_APL_AGTCNTRDIR_EL1, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
