@@ -929,11 +929,13 @@ bool rtkit_access_remote(rtkit_dev_t *rtk, u64 dva, void *buffer, size_t size, b
         u64 addr = dva + offset;
         size_t chunk = min(size - offset, SZ_16K - (addr & (SZ_16K - 1)));
         u8 *pa = rtkit_remote_page(rtk, addr);
+        u64 cache_start = ALIGN_DOWN((u64)pa, 64ULL);
+        size_t cache_len = ALIGN_UP((u64)pa + chunk, 64ULL) - cache_start;
         if (to_iop) {
             memcpy(pa, (u8 *)buffer + offset, chunk);
-            dc_cvac_range(pa, chunk);
+            dc_cvac_range((void *)cache_start, cache_len);
         } else {
-            dc_ivac_range(pa, chunk);
+            dc_civac_range((void *)cache_start, cache_len);
             dma_rmb();
             memcpy((u8 *)buffer + offset, pa, chunk);
         }
