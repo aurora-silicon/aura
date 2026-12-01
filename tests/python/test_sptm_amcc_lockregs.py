@@ -20,7 +20,7 @@ def test_no_chip_or_aperture_numbers_in_reader():
     for token in ("T8122", "0x220000000", "0x222000000", "0x690", "0x1c00", "25G83", "J613"):
         assert token not in source
     full = (REPO / "src/sptm_virt_s2.c").read_text()
-    assert "return amcc_uses_plane_offsets() || amcc_lockregs_parse(&lr);" in full
+    assert "return amcc_uses_plane_offsets() || amcc_undriven() || amcc_lockregs_parse(&lr);" in full
     assert 'panic("SPTM-virt[amcc]: lock-regs shadow setup failed' in full
 
 
@@ -278,3 +278,73 @@ int main(void)
 }
 '''
     compile_and_run(tmp_path, "amcc-lockregs-shadow", harness)
+
+
+def wide_source():
+    source = (REPO / "src/sptm_virt_s2.c").read_text()
+    start = source.index("/* Does [addr, addr + size)")
+    end = source.index("static bool amcc_hook(")
+    return source[start:end]
+
+
+def undriven_source():
+    source = (REPO / "src/sptm_virt_s2.c").read_text()
+    start = source.index("static bool amcc_undriven(void)")
+    end = source.index("bool sptm_virt_s2_admit(void)")
+    return source[start:end]
+
+
+def test_chip_without_mcc_driver_stays_unhooked():
+    """T6050 has no MCC driver: it is admitted and its AMCC left unhooked, as on main."""
+    full = (REPO / "src/sptm_virt_s2.c").read_text()
+    watch = full[full.index("static void sptm_virt_amcc_watch(void)"):]
+    assert watch.index("if (amcc_undriven())") < watch.index("sptm_virt_amcc_watch_lockregs()")
+
+
+WIDE_MAIN = r"""
+int main(void)
+{
+    geometry_a();
+    assert(amcc_lockregs_parse(&amcc_lr));
+    amcc_lr_ready = true;
+    const u64 page = 0x200040000ULL;
+    /* 64-bit at the lock register and at offset - 4, a pair, a byte, a halfword: refused. */
+    assert(amcc_wide_touches_shadow(page + 0x60c, 3));
+    assert(amcc_wide_touches_shadow(page + 0x608, 3));
+    assert(amcc_wide_touches_shadow(page + 0x5fc, 3));
+    assert(amcc_wide_touches_shadow(page + 0x600, 4));
+    assert(amcc_wide_touches_shadow(page + 0x5f0, 5));
+    assert(amcc_wide_touches_shadow(page + 0x60f, 0));
+    assert(amcc_wide_touches_shadow(page + 0x612, 1));
+    /* The faked cache-status register too. */
+    assert(amcc_wide_touches_shadow(page + 0x1800, 3));
+    assert(amcc_wide_touches_shadow(page + 0x17fc, 3));
+    /* Wide accesses elsewhere in the page pass through. */
+    assert(!amcc_wide_touches_shadow(page + 0x5f8, 3));
+    assert(!amcc_wide_touches_shadow(page + 0x614, 3));
+    assert(!amcc_wide_touches_shadow(page + 0x5e0, 4));
+    assert(!amcc_wide_touches_shadow(page + 0x1808, 3));
+
+    /* T8142 plane-offset locks (no lock-regs node): the masked locks only. */
+    amcc_lr_ready = false;
+    sptm_virt_amcc_nolock = 1;
+    assert(amcc_wide_touches_shadow(0x200000ac8ULL, 3));
+    assert(amcc_wide_touches_shadow(0x200000accULL, 0));
+    assert(!amcc_wide_touches_shadow(0x200000ad8ULL, 3)); /* +0xadc not in the mask */
+    sptm_virt_amcc_nolock = 0;
+    assert(!amcc_wide_touches_shadow(0x200000ac8ULL, 3));
+
+    /* No MCC driver -> undriven; with one, the node must still match. */
+    mcc_n = 0;
+    assert(amcc_undriven());
+    geometry_a();
+    assert(!amcc_undriven());
+    return 0;
+}
+"""
+
+
+def test_wide_access_over_shadow_refused(tmp_path):
+    harness = (HARNESS + "static u32 sptm_virt_amcc_nolock;\n#define BIT(n) (1UL << (n))\n" +
+               reader_source() + wide_source() + undriven_source() + WIDE_MAIN)
+    compile_and_run(tmp_path, "amcc-wide-access", harness)

@@ -576,6 +576,39 @@ static bool amcc_is_lock(u64 addr)
     return bit >= 0 && (sptm_virt_amcc_nolock & BIT(bit));
 }
 
+/* Does [addr, addr + size) overlap the 32-bit register at page offset reg? */
+static bool amcc_overlaps(u64 addr, u64 size, u32 reg)
+{
+    u64 off = addr & (AMCC_LR_PAGE - 1);
+    return off < (u64)reg + 4 && (u64)reg < off + size;
+}
+
+/*
+ * The shadow and the cache-status fake only model 32-bit accesses. Any other width (byte,
+ * halfword, 64-bit, pair) that touches one of those registers would reach the real AMCC lock,
+ * limit, enable or write-disable registers, so it is refused and the guest takes the fault.
+ */
+static bool amcc_wide_touches_shadow(u64 addr, int width)
+{
+    u64 size = 1ULL << width;
+    if (amcc_lr_ready) {
+        for (u32 b = 0; b < amcc_lr.nbanks; b++)
+            for (int r = 0; r < AMCC_LR_BANK_REGS; r++)
+                if (amcc_overlaps(addr, size, amcc_lr.bank_reg[b][r]))
+                    return true;
+        return amcc_lr.has_cache_status && amcc_overlaps(addr, size, amcc_lr.cache_status);
+    }
+    if (!sptm_virt_amcc_nolock)
+        return false;
+    static const u32 lock_off[] = {0xacc, 0xadc, 0xaec};
+    u64 off = addr & 0x3ffff;
+    for (int bit = 0; bit < 3; bit++)
+        if ((sptm_virt_amcc_nolock & BIT(bit)) && off < (u64)lock_off[bit] + 4 &&
+            (u64)lock_off[bit] < off + size)
+            return true;
+    return false;
+}
+
 static bool amcc_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     static u32 logs;
@@ -584,6 +617,12 @@ static bool amcc_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
     if (write && logs++ < 256)
         printf("SPTM-virt[amcc]: guest wrote 0x%lx -> 0x%lx (w%d) at pc 0x%lx%s\n", *val, addr,
                width, ctx->elr, shadowed ? " -- range lock shadowed" : "");
+    if (width != 2 && amcc_wide_touches_shadow(addr, width)) {
+        printf("SPTM-virt[amcc]: refused a %s of width %d at 0x%lx over a shadowed register "
+               "(pc 0x%lx)\n",
+               write ? "write" : "read", width, addr, ctx->elr);
+        return false;
+    }
     if (width == 2 && amcc_lr_ready) {
         if (amcc_lr_is_shadow(addr))
             return amcc_shadow_rw(addr, val, write);
@@ -611,10 +650,21 @@ static bool amcc_uses_plane_offsets(void)
     return chip_id == T8142;
 }
 
+/*
+ * aura has no MCC driver for some chips (T6050). Their AMCC stays unhooked, as before the
+ * lock-regs shadow: there are no planes to check the node against, and nothing to hook.
+ */
+static bool amcc_undriven(void)
+{
+    u64 base, stride;
+    int count;
+    return mcc_plane_info(0, &base, &stride, &count) < 0;
+}
+
 bool sptm_virt_s2_admit(void)
 {
     struct amcc_lockregs lr;
-    return amcc_uses_plane_offsets() || amcc_lockregs_parse(&lr);
+    return amcc_uses_plane_offsets() || amcc_undriven() || amcc_lockregs_parse(&lr);
 }
 
 static bool sptm_virt_amcc_watch_lockregs(void)
@@ -645,6 +695,10 @@ static void sptm_virt_amcc_watch(void)
     u64 base, stride;
     int count;
     if (!amcc_uses_plane_offsets()) {
+        if (amcc_undriven()) {
+            printf("SPTM-virt[amcc]: no MCC driver for this chip; AMCC left unhooked\n");
+            return;
+        }
         if (!sptm_virt_amcc_watch_lockregs())
             panic("SPTM-virt[amcc]: lock-regs shadow setup failed before guest entry\n");
         return;
