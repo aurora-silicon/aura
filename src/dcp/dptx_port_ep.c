@@ -780,20 +780,16 @@ static u32 dptxport_call_v2(afk_epic_service_t *service, u16 group, u32 command,
         case DPTX_APCALL_DEVICE_NOT_RESPONDING:
         case DPTX_APCALL_DEVICE_BUSY_TIMEOUT:
         case DPTX_APCALL_DEVICE_NOT_STARTED:
-            /* Link fault reports: the native T8152/T8103 client acknowledges them
-             * with a zeroed retcode, and so does the v27 firmware's; they are
-             * not requests we can answer. Other machines keep answering them
-             * as unsupported. */
-            if (chip_id != T8152 && chip_id != T8103 && !dptx_v27(service))
-                return 0xe00002c7;
+            /* Link fault reports: acknowledged with a zeroed retcode, as the
+             * AFKv1 handler (dptxport_call()) acknowledges them on every
+             * machine; they are not requests we can answer. */
             dprintf("DPTXPort: firmware reports link fault %u\n", command);
             memcpy(reply, data, min(reply_size, data_size));
             if (reply_size > 4)
                 memset(reply, 0, 4);
             return 0;
         case DPTX_APCALL_SET_TILED_DISPLAY_HINTS: {
-            if (chip_id != T8152 && chip_id != T8103)
-                return 0xe00002c7;
+            /* The AFKv1 answer (dptxport_call_set_tiled_display_hint()): retcode 1. */
             u32 retcode = 1;
             memcpy(reply, data, min(reply_size, data_size));
             memcpy(reply, &retcode, min(reply_size, sizeof(retcode)));
