@@ -20,7 +20,9 @@
  * before applying the current ADT so a rejected or absent group cannot retain a previous gain.
  * Missing properties and incomplete row arrays are omitted. Amps are matched by compatible and
  * I2C address, which must identify exactly one node. The loader validates the group before writing
- * its rows.
+ * its rows. A group whose DT update fails part way has every one of its family's properties
+ * removed from all of its amps again: the kernel gets either the whole group's configuration or
+ * none of it. Nothing here stops the boot.
  */
 
 #include "kboot_audio.h"
@@ -154,6 +156,23 @@ static int dt_amp_node_setprop(void *dt, int node, u32 addr, const char *name, c
     return 0;
 }
 
+/*
+ * Remove every property of @family from the group's amps. Used when a DT update fails part way,
+ * so that no amp keeps a configuration its group-mates did not get. Removing a property never
+ * needs space in the tree, so this cannot fail the way the update did.
+ */
+static void amp_group_clear(void *dt, const struct amp_family *family, const u32 *addrs, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int node = dt_amp_by_addr(dt, family->dt_compat, addrs[i]);
+
+        if (node < 0)
+            continue;
+        for (size_t p = 0; p < family->nr_props; p++)
+            dt_amp_node_setprop(dt, node, addrs[i], family->props[p].dt, NULL, 0);
+    }
+}
+
 static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
                            const struct amp_family *family)
 {
@@ -234,19 +253,25 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
         int node = dt_amp_by_addr(dt, family->dt_compat, addrs[i]);
 
         if (node < 0)
-            return -1;
+            goto fail;
         for (size_t p = 0; p < family->nr_props; p++) {
             u32 row = family->props[p].row;
             const u8 *val = vals[p];
 
             if (dt_amp_node_setprop(dt, node, addrs[i], family->props[p].dt,
                                     val && row ? val + i * row : val, lens[p]))
-                return -1;
+                goto fail;
         }
     }
 
     printf("kboot: audio: %s: amp configuration for %d amps\n", name, n);
     return 0;
+
+fail:
+    amp_group_clear(dt, family, addrs, n);
+    printf("kboot: audio: %s: DT update failed, amp configuration removed from all %d amps\n", name,
+           n);
+    return -1;
 }
 
 int kboot_audio_amp_config(void *dt, const void *adt)
