@@ -21,6 +21,7 @@ typedef uint64_t uintptr64_t;
 #define FIELD_PREP(m, v) ((((u64)(v)) << __builtin_ctzl(m)) & (m))
 #define FIELD_GET(m, v)  ((((u64)(v)) & (m)) >> __builtin_ctzl(m))
 #define ALIGN_UP(x, a)   (((x) + (a) - 1) & ~((a) - 1))
+#define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 #define SZ_16K           0x4000UL
 #define USEC_PER_SEC     1000000UL
 #define UNUSED(x)        (void)(x)
@@ -75,6 +76,14 @@ bool dart_has_failed(dart_dev_t *dart);
 int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len);
 bool dart_unmap_checked(dart_dev_t *dart, uintptr_t iova, size_t len);
 void *dart_translate_range(dart_dev_t *dart, uintptr_t iova, size_t len);
+void *dart_translate_silent(dart_dev_t *dart, uintptr_t iova);
+
+/* memory.h, utils.h: RAM and cache maintenance for rtkit_access_remote() */
+extern uint64_t ram_base;
+extern u64 mem_size_actual;
+void dc_civac_range(void *addr, size_t length);
+void dc_cvac_range(void *addr, size_t length);
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 u64 iova_alloc(iova_domain_t *iovad, size_t sz);
 void iova_free(iova_domain_t *iovad, u64 addr, size_t sz);
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);

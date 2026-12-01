@@ -3,6 +3,7 @@
 #include "afk.h"
 #include "assert.h"
 #include "malloc.h"
+#include "memory.h"
 #include "string.h"
 #include "utils.h"
 
@@ -631,6 +632,8 @@ static int afkv2_copy_response(afk_epic_ep_t *epic, void *payload, size_t size, 
                 return -1;
             payload = epic->rxbuf.bfr;
             size = oob->rxlen;
+            /* The IOP wrote it: drop any stale cached copy before reading */
+            dc_ivac_range(payload, size);
             dma_rmb();
         }
     }
@@ -643,10 +646,9 @@ static int afkv2_copy_response(afk_epic_ep_t *epic, void *payload, size_t size, 
     return 0;
 }
 
-/* Until the native PHY callbacks are implemented, complete peer commands with
- * kIOReturnUnsupported. The firmware accepts an empty response; for OOB
- * commands retain the descriptor addresses but return zero bytes. Never map or
- * dereference a firmware-supplied address merely to reject an operation. */
+/* Complete a peer command this side does not take with kIOReturnUnsupported. The firmware
+ * accepts an empty response; for OOB commands retain the descriptor addresses but return zero
+ * bytes. Never map or dereference a firmware-supplied address merely to reject an operation. */
 static int afkv2_reject_command(afk_epic_ep_t *epic, const struct afkv2_hdr *hdr,
                                 const struct afkv2_msg *msg, const void *payload, size_t size)
 {
@@ -679,6 +681,80 @@ static int afkv2_reject_command(afk_epic_ep_t *epic, const struct afkv2_hdr *hdr
     return afk_epic_tx(epic, 0, 0, &reply, length);
 }
 
+/*
+ * The IOP's own service call to us with its request and reply in its buffers (flags bit 0): the
+ * request at txbuf, the reply to rxbuf, each named with its length and bounded by the command's
+ * capacity (value). Both buffers are the IOP's, mapped in its DART; each is used only when every
+ * page of it lands in RAM, and nothing is mapped for it. The status goes back in the response's
+ * value, with the descriptor; a failed call returns no bytes.
+ */
+#define AFKV2_OOB_MAX SZ_16K
+
+static int afkv2_handle_oob_command(afk_epic_ep_t *epic, const struct afkv2_hdr *hdr,
+                                    const struct afkv2_msg *msg, const void *payload, size_t size,
+                                    afk_epic_service_t *service)
+{
+    const struct afkv2_cmd *cmd = payload;
+    if (size != sizeof(*cmd) + sizeof(struct afkv2_oob))
+        return afkv2_reject_command(epic, hdr, msg, payload, size);
+    const struct afkv2_oob *oob = (const void *)(cmd + 1);
+    rtkit_dev_t *rtk = epic->afk->rtk;
+
+    if (oob->txlen < sizeof(struct afkv2_service_call) ||
+        oob->rxlen < sizeof(struct afkv2_service_call) || oob->txlen > AFKV2_OOB_MAX ||
+        oob->rxlen > AFKV2_OOB_MAX || oob->rxlen > cmd->value ||
+        !rtkit_access_remote(rtk, oob->rxbuf, NULL, oob->rxlen, true))
+        return afkv2_reject_command(epic, hdr, msg, payload, size);
+
+    u8 *request = malloc(oob->txlen), *response = calloc(1, oob->rxlen);
+    if (!request || !response) {
+        free(request);
+        free(response);
+        return -1;
+    }
+
+    u32 status = 0xe00002c7; /* kIOReturnUnsupported */
+    const struct afkv2_service_call *call = (const void *)request;
+    if (!rtkit_access_remote(rtk, oob->txbuf, request, oob->txlen, false) ||
+        call->magic != 0x69706378 || call->length != oob->txlen - sizeof(*call))
+        goto reply;
+
+    struct afkv2_service_call *rcall = (void *)response;
+    memcpy(rcall, call, sizeof(*call));
+    rcall->length = oob->rxlen - sizeof(*call);
+    status = service->ops->call_v2(service, call->group, call->command, call + 1, call->length,
+                                   rcall + 1, rcall->length);
+    if (status)
+        printf("AFKV2: service callback group %u command %u status %#x\n", call->group,
+               call->command, status);
+    else
+        dprintf("AFKV2: service callback group %u command %u succeeded\n", call->group,
+                call->command);
+    if (!status && !rtkit_access_remote(rtk, oob->rxbuf, response, oob->rxlen, true))
+        status = 0xe00002bc; /* kIOReturnError */
+
+reply:;
+    struct {
+        struct afkv2_hdr hdr;
+        struct afkv2_msg msg;
+        struct afkv2_cmd cmd;
+        struct afkv2_oob oob;
+    } PACKED packet = {
+        .hdr = {.seq = epic->seq++,
+                .interface = hdr->interface,
+                .length = sizeof(struct afkv2_msg) + sizeof(struct afkv2_cmd) + sizeof(*oob)},
+        .msg = {.token = msg->token, .type = msg->type, .category = AFKV2_RESPONSE},
+        .cmd = {.flags = 1, .id = cmd->id, .value = status},
+        .oob = *oob,
+    };
+    if (status)
+        packet.oob.rxlen = 0;
+    int ret = afk_epic_tx(epic, 0, 0, &packet, sizeof(packet));
+    free(request);
+    free(response);
+    return ret;
+}
+
 static int afkv2_handle_command(afk_epic_ep_t *epic, const struct afkv2_hdr *hdr,
                                 const struct afkv2_msg *msg, const void *payload, size_t size)
 {
@@ -686,7 +762,11 @@ static int afkv2_handle_command(afk_epic_ep_t *epic, const struct afkv2_hdr *hdr
         return -1;
     const struct afkv2_cmd *cmd = payload;
     afk_epic_service_t *service = afk_epic_find_service(epic, hdr->interface);
-    if (msg->type != SUBTYPE_STD_SERVICE || cmd->flags || !service || !service->ops->call_v2)
+    if (msg->type != SUBTYPE_STD_SERVICE || !service || !service->ops->call_v2)
+        return afkv2_reject_command(epic, hdr, msg, payload, size);
+    if (cmd->flags == 1)
+        return afkv2_handle_oob_command(epic, hdr, msg, payload, size, service);
+    if (cmd->flags)
         return afkv2_reject_command(epic, hdr, msg, payload, size);
 
     /* Only the observed inline callback form is supported. Validate both
@@ -753,6 +833,8 @@ static int afkv2_command(afk_epic_ep_t *epic, int channel, u16 type, void *txbuf
                 .txlen = txsize},
     };
     memcpy(epic->txbuf.bfr, txbuf, txsize);
+    /* The IOP reads it from memory, not from this CPU's cache */
+    dc_cvac_range(epic->txbuf.bfr, txsize);
     if (afk_epic_tx(epic, 0, 0, &packet, sizeof(packet)) < 0)
         return -1;
     u32 usec = rtkit_get_timeout(epic->afk->rtk);

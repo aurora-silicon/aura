@@ -10,6 +10,7 @@
 #include "dart.h"
 #include "iova.h"
 #include "malloc.h"
+#include "memory.h"
 #include "sart.h"
 #include "soc.h"
 #include "string.h"
@@ -911,6 +912,58 @@ static void rtkit_live_add(struct rtkit_live_state *st, u32 ep, const struct rtk
     b->iova = bfr->dva;
     b->phys = (u64)bfr->bfr;
     b->size = bfr->sz;
+}
+
+bool rtkit_has_endpoint(rtkit_dev_t *rtk, u32 ep)
+{
+    return rtk && rtk->have_epmap && ep < 32 * ARRAY_SIZE(rtk->epmap) &&
+           (rtk->epmap[ep / 32] & BIT(ep % 32));
+}
+
+/* Where the IOP address @dva lands, or NULL unless the DART maps it into RAM. */
+static void *rtkit_remote_page(rtkit_dev_t *rtk, u64 dva)
+{
+    u64 pa = (u64)dart_translate_silent(rtk->dart, dva & ~rtk->dva_base);
+
+    if (!pa || pa < ram_base || pa - ram_base >= mem_size_actual)
+        return NULL;
+    return (void *)pa;
+}
+
+bool rtkit_access_remote(rtkit_dev_t *rtk, u64 dva, void *buffer, size_t size, bool to_iop)
+{
+    if (!rtk || !rtk->dart || !size || dva > UINT64_MAX - size)
+        return false;
+
+    for (size_t offset = 0; offset < size;) {
+        u64 addr = dva + offset;
+        size_t chunk = min(size - offset, SZ_16K - (addr & (SZ_16K - 1)));
+        u8 *pa = rtkit_remote_page(rtk, addr);
+        if (!pa || (u64)pa > UINT64_MAX - chunk || (u64)pa + chunk - ram_base > mem_size_actual)
+            return false;
+        offset += chunk;
+    }
+    if (!buffer)
+        return true;
+
+    for (size_t offset = 0; offset < size;) {
+        u64 addr = dva + offset;
+        size_t chunk = min(size - offset, SZ_16K - (addr & (SZ_16K - 1)));
+        u8 *pa = rtkit_remote_page(rtk, addr);
+        u64 cache_start = ALIGN_DOWN((u64)pa, 64ULL);
+        size_t cache_len = ALIGN_UP((u64)pa + chunk, 64ULL) - cache_start;
+        if (to_iop) {
+            memcpy(pa, (u8 *)buffer + offset, chunk);
+            dc_cvac_range((void *)cache_start, cache_len);
+        } else {
+            dc_civac_range((void *)cache_start, cache_len);
+            dma_rmb();
+            memcpy((u8 *)buffer + offset, pa, chunk);
+        }
+        offset += chunk;
+    }
+    dma_wmb();
+    return true;
 }
 
 /* Only a session whose endpoint map this owner received completely can be described. */
