@@ -166,7 +166,10 @@ int hv_windows_configure(u64 flags)
         return -1;
     if ((flags & HV_WINDOWS_GUEST_COMPAT) && chip_id != T8142)
         return -1;
-    if ((flags & (HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ)) && (chip_id != T8142 || board_id != 0x24))
+    if ((flags & HV_WINDOWS_CPUFREQ) && (chip_id != T8142 || board_id != 0x24))
+        return -1;
+    if ((flags & HV_WINDOWS_MTP) &&
+        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
         return -1;

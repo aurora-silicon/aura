@@ -1576,8 +1576,8 @@ class HV(Reloadable):
             from ..windows import (CONFIGURATION, CONFIG_FRAMEBUFFER_SHADOW,
                                    CONFIG_T8142_EXPERIMENTAL, CONFIG_SERIAL_CAPTURE,
                                    CONFIG_SERIAL_CDC, CONFIG_MTP, CONFIG_CPUFREQ, CONFIG_TSO,
-                                   MTP_DISABLED_PROPERTY, MTP_RESERVED_BASE, MTP_RESERVED_SIZE,
-                                   ecpu_boot_state_khz, validate_capabilities)
+                                   MTP_DISABLED_PROPERTY, MTP_PROFILES, MTP_RESERVED_SIZE,
+                                   ecpu_boot_state_khz, mtp_reserved_base, validate_capabilities)
             caps = validate_capabilities(self.p.hv_windows_capabilities(), self.windows_framebuffer,
                                          self.windows_guest_compatibility, self.windows_n1,
                                          self.windows_memory_guard is not None, self.windows_serial,
@@ -1587,7 +1587,8 @@ class HV(Reloadable):
                                          tso=self.windows_tso)
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
-                if not guard or not any(r["base"] == MTP_RESERVED_BASE and
+                mtp_base = mtp_reserved_base(self.windows_mtp)
+                if not guard or not any(r["base"] == mtp_base and
                                         r["size"] == MTP_RESERVED_SIZE
                                         for r in guard["reservations"]):
                     raise ValueError("MTP requires its complete guarded physical reservation")
@@ -1618,7 +1619,7 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CAPTURE
                 elif self.windows_serial == "cdc":
                     flags |= CONFIG_SERIAL_CDC
-                if self.windows_mtp == "j813-v1":
+                if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
                 if self.windows_cpufreq == "j813-manual-v1":
                     flags |= CONFIG_CPUFREQ
@@ -1657,7 +1658,7 @@ class HV(Reloadable):
             result = self.p.hv_init()
         if self.windows and result != 0:
             raise RuntimeError(f"Windows hypervisor initialization failed: {result}")
-        if self.windows and self.windows_mtp == "j813-v1":
+        if self.windows and self.windows_mtp in MTP_PROFILES:
             # The producer returns success only after preparation and initial
             # stage-2 mapping. Its final remap is also required before entry.
             self.windows_mtp_ready = True
@@ -1949,7 +1950,7 @@ class HV(Reloadable):
     def setup_adt(self):
         if self.windows:
             self._disable_windows_usb()
-            from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY,
+            from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY, MTP_PROFILES,
                                    CPUFREQ_PROPERTY, cpufreq_handoff_marker,
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
@@ -1977,10 +1978,12 @@ class HV(Reloadable):
             if unified is not None:
                 chosen._properties[UNIFIED_DISPLAY_PROPERTY] = unified
                 chosen._types[UNIFIED_DISPLAY_PROPERTY] = (Bytes(4), False)
-            if self.windows_mtp not in ("disabled", "j813-v1") or (
-                    self.windows_mtp == "j813-v1" and
-                    (chosen.chip_id != 0x8142 or self.adt.model != "Mac17,3")):
-                raise ValueError("MTP handoff requires the explicit J813 profile")
+            if self.windows_mtp != "disabled":
+                expected_mtp = MTP_PROFILES.get(self.windows_mtp)
+                if not expected_mtp or (
+                        chosen.chip_id != expected_mtp["chip_id"] or
+                        self.adt.model != expected_mtp["model"]):
+                    raise ValueError(f"MTP handoff profile {self.windows_mtp!r} does not match target")
             chosen._properties[MTP_DISABLED_PROPERTY] = 1
             chosen._types[MTP_DISABLED_PROPERTY] = (Int32ul, False)
             if self.windows_n1 in ("j813-v1", "j813-acquire-v1"):
