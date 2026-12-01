@@ -87,7 +87,7 @@ SCENARIOS = re.findall(r'^    \{"([a-z0-9-]+)", (?:PUBLISH|NOTHING|REFUSE|REFUSE
 def test_scenario_list_matches(host):
     assert scenarios(host) == SCENARIOS
     assert sorted(REASONS) == sorted(SCENARIOS)
-    for required in ("publish", "wrong-chip", "wrong-board", "no-display-dt", "no-adt-nub",
+    for required in ("publish", "wrong-chip", "other-board", "no-display-dt", "no-adt-nub",
                      "no-adt-dart-dcp", "wrong-os", "not-running", "outside-segment"):
         assert required in SCENARIOS
 
@@ -104,21 +104,22 @@ REASONS = {
     "repeat": "handoff already published",
     "oslog-in-memreserve": "lies inside /memreserve/",
     "os-26-7-train": PUBLISHED,
-    "wrong-chip": "not a J616s/J614s (chip 0x6041): nothing done",
-    "wrong-board": "not a J616s/J614s (chip 0x6040): nothing done",
+    "wrong-chip": "not a T6040 (chip 0x6041): nothing done",
+    "other-board": PUBLISHED,
+    "no-adt-disp0": "the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done",
     "j614-no-optin": PUBLISHED,
     "j614-optin": PUBLISHED,
     "j616c": PUBLISHED,
     "j616c-external": PUBLISHED,
-    "j616c-on-t6040": "not a J616C/J614C/J575C (chip 0x6040): nothing done",
+    "j616c-on-t6040": "not a T6041 (chip 0x6040): nothing done",
     "j614c": PUBLISHED,
     "j614c-external": PUBLISHED,
-    "j614c-on-t6040": "not a J616C/J614C/J575C (chip 0x6040): nothing done",
+    "j614c-on-t6040": "not a T6041 (chip 0x6040): nothing done",
     "no-display-dt": NOT_DESCRIBED,
     "no-dcp-alias": NOT_DESCRIBED,
     "wrong-dcp-compat": NOT_DESCRIBED,
     "wrong-disp-compat": NOT_DESCRIBED,
-    "no-adt-nub": "no /arm-io/dcp/iop-dcp-nub",
+    "no-adt-nub": "the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done",
     "no-adt-dart-dcp": "ADT dcp/dart-dcp/dart-disp0 not as expected",
     "no-adt-dart-disp0": "ADT dcp/dart-dcp/dart-disp0 not as expected",
     "no-adt-dcp-reg": "ADT dcp/dart-dcp/dart-disp0 not as expected",

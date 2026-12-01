@@ -60,8 +60,9 @@
  * nodes stay "disabled": only a kernel that sees apple,t8122-handoff may enable them, and a T8122
  * kernel device tree without display nodes is normal. No T8122 PMP is handed off here.
  *
- * T6031 (M3 Max, J514C/J516C only; a T6034 has its own profile, below):
- * the T8122 handoff with T6031 values, armed by chosen.asahi,t6031-dcp=1, as on T6030 and T8122.
+ * T6031 (M3 Max, every board whose ADT describes the display block; a T6034 has its own profile,
+ * below): the T8122 handoff with T6031 values, armed by chosen.asahi,t6031-dcp=1, as on T6030 and
+ * T8122.
  * dt_set_m3_defaults() (kboot.c) sets it on J514C and J516C unless a config line set it.
  * The kernel decides whether to take the display over (a kernel
  * may leave that to its command line), so the handoff must be harmless when ignored: the nodes
@@ -80,19 +81,20 @@
  * apple,t6034-dcp / apple,t6034-display-subsystem nodes. The 14.7 row pins the DCP image measured
  * on a J514M; 27.2 has no measured image yet, so there it is a dry run with dart-dcp unlocked.
  *
- * T6041 display block of the M4 Pro (chip T6040, J616s and J614s) and of the M4 Max (chip T6041,
- * J616C and J614C, the same block at the same addresses), with the desktop 26.6.2 DCP firmware: the
- * T6031 handoff with T6041 values. There is no /chosen opt-in: the handoff is attempted on every
- * J616s and J614s boot (chip T6040) and every J616C and J614C boot (chip T6041) whose OS firmware
- * matches the known profile, and whose device tree describes the T6041 display block (aliases dcp
- * and disp0, compatible apple,t6041-dcp and apple,display-subsystem). Anything else gets nothing at
- * all: no __OS_LOG reservation, no register access, no DT edit. On a supported boot the __OS_LOG
- * reservation and every check below run as on T6031, and the handoff is published only if all of
- * them pass. The DCP maps through dart-dcp SID 23 and the display and its piodma through dart-disp0
- * SIDs 0 and 16, of 32 streams each, so these SIDs are per SoC (struct dcp_soc .sids). Marker
- * apple,t6041-handoff; the nodes stay disabled. On T6041 running macOS 27.2 (26B123), the 27.2
- * firmware row pins the DCP image on dcp and dcpext, publishes the /arm-io/disp0 firmware clocks
- * on dcp, and publishes empty apple,clock-ids on dcpext.
+ * T6041 display block of the M4 Pro (chip T6040) and of the M4 Max (chip T6041, the same block at
+ * the same addresses), with the desktop 26.6.2 DCP firmware: the T6031 handoff with T6041 values.
+ * There is no /chosen opt-in and no board list: the handoff is attempted on every T6040 and T6041
+ * boot whose ADT describes the display block (/arm-io/dcp, its iop-dcp-nub and /arm-io/disp0),
+ * whose OS firmware matches the known profile, and whose device tree describes the T6041 display
+ * block (aliases dcp and disp0, compatible apple,t6041-dcp and apple,display-subsystem). A board
+ * whose ADT disp0 is "external" has no panel and gets the external-only path (t6041_headless()).
+ * Anything else gets nothing at all: no __OS_LOG reservation, no register access, no DT edit. On a
+ * supported boot the __OS_LOG reservation and every check below run as on T6031, and the handoff is
+ * published only if all of them pass. The DCP maps through dart-dcp SID 23 and the display and its
+ * piodma through dart-disp0 SIDs 0 and 16, of 32 streams each, so these SIDs are per SoC (struct
+ * dcp_soc .sids). Marker apple,t6041-handoff; the nodes stay disabled. On T6041 running macOS 27.2
+ * (26B123), the 27.2 firmware row pins the DCP image on dcp and dcpext, publishes the /arm-io/disp0
+ * firmware clocks on dcp, and publishes empty apple,clock-ids on dcpext.
  *
  * External display processors the ADT describes (dt_set_dcpext_handoff(), called by kboot.c's
  * T8132 path after its internal M4 DCP handoff): no board, chip or OS release is tested. A device
@@ -272,8 +274,8 @@ struct dcp_soc {
     bool adt_psreg;     /* the display power state is what /arm-io/dcp's ADT clock-gates name */
     bool fw25;          /* exact J613 25G83 profile */
     bool ext;           /* T6030 dcpextN memory and dispextN DART handoffs */
-    bool board_gate;    /* nothing at all unless chip_id is .chip and the root is one of .boards
-                           (any root with .boards NULL) */
+    bool chip_gate;     /* nothing at all unless chip_id is .chip and the ADT describes the
+                           display block (dcp6_adt_describes()) */
     bool any_uuid;      /* no image pinned: the running image's ADT uuid is published */
     bool log_streams;   /* log the DART stream registers, without the ADT description */
     bool sids;          /* the stream IDs and stream count below; otherwise SIDs 5/0/4 of 16 */
@@ -403,13 +405,12 @@ static bool dcp25_selected(void *dt)
 }
 
 /*
- * T6031 (M3 Max J514C/J516C). The display block is T6030's moved to 0x3_8400_0000: dcp, dart-dcp
- * and dart-disp0 are checked against these addresses, both DARTs' DVA window against T6030's.
- * pmgr_disp_cpu is ps_disp_cpu of t6031-pmgr.dtsi; the display power state itself is read from
- * the PMGR devices /arm-io/dcp's ADT clock-gates name. Segments come from the ADT, as on T8122.
+ * T6031 (M3 Max: J514C, J516C; no board list, the ADT admits a board). The display block is
+ * T6030's moved to 0x3_8400_0000: dcp, dart-dcp and dart-disp0 are checked against these addresses,
+ * both DARTs' DVA window against T6030's. pmgr_disp_cpu is ps_disp_cpu of t6031-pmgr.dtsi; the
+ * display power state itself is read from the PMGR devices /arm-io/dcp's ADT clock-gates name.
+ * Segments come from the ADT, as on T8122.
  */
-static const char *const dcp_boards_t6031[] = {"apple,j514c", "apple,j516c", NULL};
-
 /*
  * T6031 (M3 Max J514C/J516C) DCP images by OS. The 14.7 arm keeps the long-standing unpinned
  * behaviour (any_uuid: the running ADT image is published); 27.2 (T603x high-core) pins the
@@ -424,15 +425,14 @@ static const struct dcp_soc dcp_soc_t6031 = {
     .name = "T6031",
     .chip = T6031,
     .compat = "apple,t6031",
-    .boards = dcp_boards_t6031,
-    .boards_desc = "J514C/J516C",
+    .boards_desc = "T6031",
     .dcp_compat = "apple,t6031-dcp",
     .disp_compat = "apple,t6031-display-subsystem",
     .marker = "apple,t6031-handoff",
     .optin = "asahi,t6031-dcp",
     .oslog_always = true,
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .any_uuid = true,
     .log_streams = true,
     .fws = dcp_fws_t6031,
@@ -473,7 +473,7 @@ static const struct dcp_soc dcp_soc_t6034 = {
     .optin = "asahi,t6034-dcp",
     .oslog_always = true,
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .log_streams = true,
     .fws = dcp_fws_t6034,
     .nfws = ARRAY_SIZE(dcp_fws_t6034),
@@ -484,22 +484,20 @@ static const struct dcp_soc dcp_soc_t6034 = {
  * maps through dart-dcp SID 23 and the display and its piodma through dart-disp0 SIDs 0 and 16, of
  * 32 streams each (ADT sid, sid-count, l2-tt-N). The addresses are this ADT's, after the arm-io
  * ranges; segments and the display power state come from the ADT. The DCP image is not pinned:
- * the kernel accepts only the 26.6.2 firmware. No opt-in: nothing happens unless the device tree
- * describes this display block (dcp6_dt_describes()), and the display nodes stay disabled.
+ * the kernel accepts only the 26.6.2 firmware. No opt-in and no board list: nothing happens unless
+ * the ADT (dcp6_adt_describes()) and the device tree (dcp6_dt_describes()) describe this display
+ * block, and the display nodes stay disabled.
  */
-static const char *const dcp_boards_t6041[] = {"apple,j616s", "apple,j614s", NULL};
-
 static const struct dcp_soc dcp_soc_t6041 = {
     .name = "T6041",
     .chip = T6040,
     .compat = "apple,t6040",
-    .boards = dcp_boards_t6041,
-    .boards_desc = "J616s/J614s",
+    .boards_desc = "T6040",
     .dcp_compat = "apple,t6041-dcp",
     .disp_compat = "apple,display-subsystem",
     .marker = "apple,t6041-handoff",
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .any_uuid = true,
     .log_streams = true,
     .sids = true,
@@ -517,16 +515,13 @@ static const struct dcp_soc dcp_soc_t6041 = {
 };
 
 /*
- * The same T6041 display block on the M4 Max itself (T6041, J616C and J614C). Their ADTs have the
- * J616s's addresses and streams: dcp at 0x402e00000 through dart-dcp SID 23, disp0 and its piodma
- * through dart-disp0 SIDs 0 and 16, of 32 streams each; the iop-dcp-nub segments come from the ADT
- * as on the J616s. Keyed by OS firmware: 26.6.2 leaves UUID selection to the kernel board record,
- * while 27.2 (26B123) pins the DCP image on dcp and dcpext and publishes /arm-io/disp0's firmware
- * clocks on dcp. Display nodes stay disabled.
+ * The same T6041 display block on the M4 Max itself (T6041: J616C, J614C, J575C; no board list).
+ * Their ADTs have the J616s's addresses and streams: dcp at 0x402e00000 through dart-dcp SID 23,
+ * disp0 and its piodma through dart-disp0 SIDs 0 and 16, of 32 streams each; the iop-dcp-nub
+ * segments come from the ADT as on the J616s. Keyed by OS firmware: 26.6.2 leaves UUID selection
+ * to the kernel board record, while 27.2 (26B123) pins the DCP image on dcp and dcpext and
+ * publishes /arm-io/disp0's firmware clocks on dcp. Display nodes stay disabled.
  */
-static const char *const dcp_boards_t6041_max[] = {"apple,j616c", "apple,j614c", "apple,j575c",
-                                                   NULL};
-
 static const struct dcp_fw dcp_fws_t6041_max[] = {
     {.os_fw = V26_6_2, .os_fw_name = "26.6.2", .any_uuid = true},
     {.os_fw = V27_2,
@@ -539,13 +534,12 @@ static const struct dcp_soc dcp_soc_t6041_max = {
     .name = "T6041",
     .chip = T6041,
     .compat = "apple,t6041",
-    .boards = dcp_boards_t6041_max,
-    .boards_desc = "J616C/J614C/J575C",
+    .boards_desc = "T6041",
     .dcp_compat = "apple,t6041-dcp",
     .disp_compat = "apple,display-subsystem",
     .marker = "apple,t6041-handoff",
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .log_streams = true,
     .sids = true,
     .sid_dcp = 23,
@@ -2299,6 +2293,18 @@ static int dcp6_alias_path(void *dt, const char *name, char *path, size_t len)
     return node;
 }
 
+/*
+ * A chip_gate SoC has no board list: a board is eligible when its ADT describes the display block
+ * the handoff reads (the DCP, its firmware nub and the display pipe). Every address, segment,
+ * stream and power state is then read from the ADT and checked by dcp6_check_hw() and the rest.
+ */
+static bool dcp6_adt_describes(void)
+{
+    return adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
+           adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub") >= 0 &&
+           adt_path_offset(adt, "/arm-io/disp0") >= 0;
+}
+
 /* No board list (.boards NULL): every board of the SoC, admitted by the ADT checks */
 static bool dcp6_board_ok(void *dt)
 {
@@ -3245,7 +3251,8 @@ static const struct t6041_ext t6041_exts[] = {
 };
 
 /*
- * J575c (Mac Studio): no panel. The internal DCP is never handed over: an older Stage 1 starts it,
+ * No panel (J575c Mac Studio; any T6040/T6041 board whose ADT /arm-io/disp0 is "external", as on
+ * every desktop and no laptop). The internal DCP is never handed over: an older Stage 1 starts it,
  * finds nothing connected and puts it to sleep, and a kernel has no panel to drive with it anyway.
  * The external processors are left as iBoot started them, so they are handed over on their own:
  * the first one's ADT __TEXT stands in for the panel's, and its reservation is made here instead
@@ -3253,7 +3260,10 @@ static const struct t6041_ext t6041_exts[] = {
  */
 static bool t6041_headless(void *dt)
 {
-    return dcp6.soc == &dcp_soc_t6041_max && !fdt_node_check_compatible(dt, 0, "apple,j575c");
+    (void)dt;
+    int disp = adt_path_offset(adt, "/arm-io/disp0");
+    return (dcp6.soc == &dcp_soc_t6041 || dcp6.soc == &dcp_soc_t6041_max) && disp >= 0 &&
+           adt_getprop(adt, disp, "external", NULL);
 }
 
 /*
@@ -6781,9 +6791,12 @@ int dt_set_display_handoff(void *dt)
 
     dcp6.fw = dcp6_select_fw(dcp6.soc);
 
-    if (dcp6.soc->board_gate && (chip_id != dcp6.soc->chip ||
-                                 ((!dcp6.fw || dcp6.fw->os_fw != V27_2) && !dcp6_board_ok(dt)))) {
+    if (dcp6.soc->chip_gate && chip_id != dcp6.soc->chip) {
         dlog("not a %s (chip 0x%x): nothing done\n", dcp6.soc->boards_desc, chip_id);
+        return 0;
+    }
+    if (dcp6.soc->chip_gate && !dcp6_adt_describes()) {
+        dlog("the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done\n");
         return 0;
     }
 
