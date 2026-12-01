@@ -23,7 +23,7 @@ STUBS = {
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long u64;
 #define PACKED __attribute__((packed))
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) (((~0U) << (l)) & (~0U >> (31 - (h))))
