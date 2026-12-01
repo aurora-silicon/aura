@@ -1477,9 +1477,15 @@ int hv_start(void *entry, u64 regs[4])
          * apply its Mach-O counter-redirect setup.  Mu still expects the
          * architectural counter view rather than Apple's scaled redirect.
          * Program both the host and guest aliases before the first EL1 read.
+         *
+         * On M3 and up, writing AGTCNTRDIR clobbers CNTHCTL_EL2, so restore
+         * the saved CNTHCTL_EL2 value immediately afterwards (matching
+         * hv_start_secondary()).
          */
         msr(SYS_IMP_APL_AGTCNTRDIR_EL1, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
+        sysop("isb");
+        msr(CNTHCTL_EL2, hv_secondary_info.cnthctl);
         sysop("isb");
         printf("HV: chip 0x%x: architectural counter redirect selected for raw Mu guest\n",
                chip_id);
