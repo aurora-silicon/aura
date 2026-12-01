@@ -6207,6 +6207,12 @@ static bool hv_handle_smc(struct exc_info *ctx) {
             ctx->regs[0] = HV_TIMER_REFLECT_READY_IGNORED;
         return true;
     }
+    if (ctx->regs[0] == 0x46514943 || ctx->regs[0] == 0x46514948 || ctx->regs[0] == 0x46514953) {
+        /* Optional native FIQ-HAL SMCs ("FIQC"/"FIQH"/"FIQS"): unsupported on
+         * reflection builds; return NOT_SUPPORTED silently without flooding CDC. */
+        ctx->regs[0] = (u64)-1;
+        return true;
+    }
 #endif
     printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
     bool handled_smc = hv_handle_psci_smc(ctx);

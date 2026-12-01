@@ -673,11 +673,17 @@ int hv_init(void)
     // No guest vectors initially
     msr(VBAR_EL12, 0);
 
-    // set up a HACR bit (56)
+    // Trap Apple IMPDEF PMUv3 accesses (bit 56) and, on Fast-IPI targets,
+    // trap EL1 IPI_RR/IPI_SR/IPI_CR accesses (bit 16 = HACR_TRAP_IPI) so EL2
+    // can tag guest-originated Fast-IPIs before the target core takes the FIQ.
+    // The generic Python HV.init() path sets hacr.TRAP_IPI=1, whereas
+    // boot_windows.py returns early to preserve C-owned HCR/HACR policy.
     printf("DEBUG: setting up HACR\n");
     if (cpu_features->apple_sysregs_unlocked) {
-        uint64_t hacr_val = mrs(HACR_EL2);
-        msr(HACR_EL2, hacr_val | BIT(56));
+        uint64_t hacr_val = mrs(HACR_EL2) | BIT(56);
+        if (cpu_features->fast_ipi)
+            hacr_val |= BIT(16);
+        msr(HACR_EL2, hacr_val);
     }
 
     //
