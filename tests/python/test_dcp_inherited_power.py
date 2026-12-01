@@ -154,6 +154,8 @@ static void *rtkit_init(const char *name, void *asc, void *dart, void *iovad, vo
     return &dummy;
 }
 static bool asc_is_v8(void *asc) { return false; }
+static bool asc_cpu_running(void *asc) { return true; }
+static u32 asc_cpu_status(void *asc) { return 0; }
 static bool rtkit_boot(void *rtk) { return true; }
 static bool rtkit_boot_timed(void *rtk, u64 us) { return true; }
 static bool rtkit_has_owned_buffers(void *rtk) { return false; }

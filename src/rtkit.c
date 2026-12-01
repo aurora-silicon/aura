@@ -81,8 +81,6 @@
 #define RTKIT_MIN_VERSION 11
 #define RTKIT_MAX_VERSION 12
 
-#define IOVA_MASK GENMASK(35, 0)
-
 /* Bound on an IOP power state change, for a firmware that has stopped answering. */
 #define RTKIT_IOP_POWER_TIMEOUT 5000000
 
@@ -129,7 +127,17 @@ struct rtkit_dev {
     u32 version;
     u32 epmap[8];
     bool have_epmap;
+
+    /* What the mailbox delivered, for the report of a wait that drags on. */
+    u32 rx_count;
+    struct asc_message last_rx;
 };
+
+/* The IOVA bits the session's DART translates: its buffer addresses are never cut below them. */
+static u64 rtkit_iova_mask(const rtkit_dev_t *rtk)
+{
+    return dart_iova_mask(rtk->dart);
+}
 
 struct syslog_log {
     u32 hdr;
@@ -297,7 +305,7 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
         return true;
     } else if (rtk->dart) {
         dva &= ~rtk->dva_base;
-        if (!dart_unmap_checked(rtk->dart, dva & IOVA_MASK, sz))
+        if (!dart_unmap_checked(rtk->dart, dva & rtkit_iova_mask(rtk), sz))
             return false;
         iova_free(rtk->dart_iovad, dva, sz);
         return true;
@@ -380,7 +388,7 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
         if (!rtk->dart)
             return false;
         u64 dva = addr & ~rtk->dva_base;
-        void *phys = dart_translate_range(rtk->dart, dva & IOVA_MASK, sz);
+        void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
         if (!phys) {
             rtkit_printf("pre-allocated buffer (ep 0x%x) isn't mapped contiguously\n", msg->ep);
             return false;
@@ -440,7 +448,7 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
         if (rtk->dart && sz) {
             u64 dva = addr & ~rtk->dva_base;
             /* The RTKit buffer API requires one contiguous host mapping. */
-            void *phys = dart_translate_range(rtk->dart, dva & IOVA_MASK, sz);
+            void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
             if (!phys) {
                 rtkit_printf("oslog DART buffer is not mapped contiguously\n");
                 return false;
@@ -558,6 +566,8 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
         return -1;
 
     while (asc_recv(rtk->asc, &asc_msg)) {
+        rtk->rx_count++;
+        rtk->last_rx = asc_msg;
         if (asc_msg.msg1 >= 0x100) {
             rtkit_printf("WARNING: received message for invalid endpoint %x >= 0x100\n",
                          asc_msg.msg1);
@@ -701,12 +711,27 @@ bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep)
     return true;
 }
 
+/* A power wait that has not ended after a second says so, then every five seconds. */
+#define RTKIT_WAIT_REPORT_FIRST_US (1 * USEC_PER_SEC)
+#define RTKIT_WAIT_REPORT_EVERY_US (5 * USEC_PER_SEC)
+
 static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state,
                                  enum rtkit_power_state target, u32 timeout_usec, const char *name)
 {
     u64 timeout = timeout_usec ? timeout_calculate(timeout_usec) : 0;
+    u64 report = timeout_calculate(RTKIT_WAIT_REPORT_FIRST_US);
+    u32 rx_start = rtk->rx_count;
 
     while (*state != target) {
+        if (timeout_expired(report)) {
+            /* Only says where the start is: the wait itself is unchanged. */
+            rtkit_printf("still waiting for %s power state %#x (now %#x): endpoints %#x, %u "
+                         "messages since, last EP 0x%02x %lx\n",
+                         name, target, *state, rtk->epmap[0], rtk->rx_count - rx_start,
+                         rtk->last_rx.msg1, rtk->last_rx.msg0);
+            report = timeout_calculate(RTKIT_WAIT_REPORT_EVERY_US);
+        }
+
         struct rtkit_message rtk_msg;
         int ret = rtkit_recv(rtk, &rtk_msg);
         if (ret == 1)

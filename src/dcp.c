@@ -454,6 +454,9 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         goto out_iovad;
     }
 
+    printf("dcp: starting RTKit on %s (CPU %s, status 0x%x)\n", cfg->dcp,
+           asc_cpu_running(dcp->asc) ? "started" : "stopped", asc_cpu_status(dcp->asc));
+
     /* Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. */
     bool booted =
         asc_is_v8(dcp->asc) ? rtkit_boot_timed(dcp->rtkit, 2000000) : rtkit_boot(dcp->rtkit);
