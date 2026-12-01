@@ -2602,12 +2602,12 @@ static int dt_set_smbios_firmware(void)
     if (inv < 0)
         bail("FDT: failed to add node 'firmware-inventory' to  '/smbios'\n");
 
-    if (system_firmware.string && system_firmware.iboot) {
+    if (system_firmware.string[0] && system_firmware.iboot[0]) {
         snprintf(buf, sizeof(buf), "%s (%s)", system_firmware.string, system_firmware.iboot);
         if (dt_smbios_firmware(&inv, "system", "Apple System Firmware", buf, manuf, 0))
             return -1;
     }
-    if (os_firmware.string && os_firmware.iboot) {
+    if (os_firmware.string[0] && os_firmware.iboot[0]) {
         snprintf(buf, sizeof(buf), "%s (%s)", os_firmware.string, os_firmware.iboot);
         if (dt_smbios_firmware(&inv, "os", "Apple OS Firmware", buf, manuf, 0))
             return -1;

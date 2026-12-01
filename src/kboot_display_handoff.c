@@ -5113,7 +5113,7 @@ static bool dcp6_dt_describes(void *dt)
  * maps to that table, rather than the beta's OS firmware numbers (27.2.98.1). Its row is built
  * into the ESP Stage 2 only: a Stage 1 booting Linux directly keeps the boot framebuffer on it.
  */
-static const struct fw_version_info t6050_fw_27_3 = {V27_3B, "27.3", {27, 3, 0}, 3, NULL};
+static const struct fw_version_info t6050_fw_27_3 = {V27_3B, "27.3", {27, 3, 0}, 3, ""};
 #endif
 
 static const struct {
@@ -6573,8 +6573,7 @@ static T6050_TEXT void t6050_ext_version(void *dt)
     t6050_ext_reject(dt);
 
     if (fw->version == V_UNKNOWN || !fw->num_length) {
-        dlog("firmware %s is unknown: the external engines keep the tree's version\n",
-             fw->string ? fw->string : "");
+        dlog("firmware %s is unknown: the external engines keep the tree's version\n", fw->string);
         return;
     }
     while ((at = fdt_node_offset_by_compatible(dt, at, "apple,t6050-dcpext")) >= 0) {
