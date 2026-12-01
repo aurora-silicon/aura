@@ -77,6 +77,7 @@ int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len);
 bool dart_unmap_checked(dart_dev_t *dart, uintptr_t iova, size_t len);
 void *dart_translate_range(dart_dev_t *dart, uintptr_t iova, size_t len);
 void *dart_translate_silent(dart_dev_t *dart, uintptr_t iova);
+u64 dart_iova_mask(dart_dev_t *dart);
 
 /* memory.h, utils.h: RAM and cache maintenance for rtkit_access_remote() */
 extern uint64_t ram_base;

@@ -43,7 +43,8 @@ CASES = {
 def test_iop_power_silent(tmp_path, case):
     script, expected = CASES[case]
     rtkit = (ROOT / "src/rtkit.c").read_text()
-    body = (function(rtkit, "static bool rtkit_wait_for_power(") +
+    body = (rtkit[rtkit.index("#define RTKIT_WAIT_REPORT_FIRST_US"):rtkit.index("static bool rtkit_wait_for_power(")] +
+            function(rtkit, "static bool rtkit_wait_for_power(") +
             function(rtkit, "static bool rtkit_iop_wait_was_silent(") +
             rtkit[rtkit.index("#define RTKIT_SILENT_GRACE_US"):rtkit.index("bool rtkit_silent_after_power_wait(")] +
             function(rtkit, "bool rtkit_silent_after_power_wait("))
@@ -56,13 +57,18 @@ def test_iop_power_silent(tmp_path, case):
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
-#define rtkit_printf(...) ((void)0)
+#define USEC_PER_SEC 1000000U
+static void rtkit_discard(const char *fmt, ...) { (void)fmt; }
+#define rtkit_printf(...) rtkit_discard(__VA_ARGS__)
 enum rtkit_power_state { RTKIT_POWER_OFF = 0x00, RTKIT_POWER_ON = 0x20 };
 struct rtkit_message { u8 ep; u64 msg; };
+struct asc_message { u64 msg0, msg1; };
 typedef struct {
     enum rtkit_power_state iop_power;
     bool iop_power_reported, crashed, iop_wait_silent;
     u32 rx_count;
+    u32 epmap[8];
+    struct asc_message last_rx;
 } rtkit_dev_t;
 static const char *events[] = {@EVENTS@};
 static unsigned next_event, now;
