@@ -16,6 +16,7 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
 #define DISPLAY_STATUS_DELAY         100
@@ -120,6 +121,33 @@ static bool fb_dva_allocated;
 
 #define USE_DCPEXT 1
 
+static const display_config_t display_config_t8103_dcpext[2] = {
+    {
+        .dcp = "/arm-io/dcpext",
+        .dcp_dart = "/arm-io/dart-dcpext",
+        .disp_dart = "/arm-io/dart-dispext0",
+        .dptx_phy = "/arm-io/atc-phy0",
+        .pmgr_dev = "DISPEXT_CPU0",
+        .dcp_alias = "dcpext",
+        .dcp_index = 0,
+        .num_dptxports = 2,
+    },
+    {
+        .dcp = "/arm-io/dcpext",
+        .dcp_dart = "/arm-io/dart-dcpext",
+        .disp_dart = "/arm-io/dart-dispext0",
+        .dptx_phy = "/arm-io/atc-phy1",
+        .pmgr_dev = "DISPEXT_CPU0",
+        .dcp_alias = "dcpext",
+        .dcp_index = 0,
+        .num_dptxports = 2,
+    },
+};
+
+static const display_config_t *t8103_config = &display_config_m1;
+/* True while bringing up T8103 USB-C DP alongside an already-live HDMI display on /vram. */
+static bool display_mirroring_vram;
+
 /* The controllers whose live AFK endpoints are passed on (dcp.afk-live=). */
 static const char *const display_afk_paths[2] = {"/arm-io/dcp", "/arm-io/dcpext0"};
 /* Endpoints an earlier aura stage left running on them (dcp.afk-live=). */
@@ -222,13 +250,12 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
                     display_mode_fb_size(best) <= fb_size);
         }
 
+        /* Skip modes a converter adds on its own (see above); the
+         * sink's EDID modes have byte 0 bit 6 clear. */
+        COMPARE(!(modes[i].pad[0] & 0x40), !(best->pad[0] & 0x40));
         if (!display_mode_max) {
             COMPARE(modes[i].width <= 1920, best->width <= 1920);
             COMPARE(modes[i].height <= 1200, best->height <= 1200);
-        } else {
-            /* Skip modes a converter adds on its own (see above); the
-             * sink's EDID modes have byte 0 bit 6 clear. */
-            COMPARE(!(modes[i].pad[0] & 0x40), !(best->pad[0] & 0x40));
         }
         COMPARE(modes[i].fps <= 60 << 16, best->fps <= 60 << 16);
         COMPARE(modes[i].width, best->width);
@@ -365,6 +392,8 @@ const display_config_t *display_get_config(void)
         conf = &display_config_m2_ultra;
     else if (chip_id == T8152)
         conf = t8152_config;
+    else if (chip_id == T8103)
+        conf = t8103_config;
     else
         conf = &display_config_m1;
 
@@ -429,7 +458,7 @@ int display_start_dcp(void)
     if (iboot)
         return 0;
 
-    if (dcp_left_running() || display_inherited_live_heap(NULL)) {
+    if (dcp_left_running() || (display_inherited_live_heap(NULL) && !display_mirroring_vram)) {
         printf("display: a DCP is still running; not starting it again\n");
         return -1;
     }
@@ -485,8 +514,23 @@ int display_start_dcp(void)
     fb_dva_allocated = false;
     fb_dva = dart_search(dcp->dart_disp, (void *)cur_boot_args.video.base);
     // framebuffer is not mapped on the M1 Ultra Mac Studio
-    if (DART_IS_ERR(fb_dva) || !fb_dva)
-        fb_dva = display_map_fb(0, pa, size);
+    if (DART_IS_ERR(fb_dva) || !fb_dva) {
+        uintptr_t target_iova = 0;
+        if (display_mirroring_vram) {
+            /* Match dart-disp0's existing /vram IOVA so Linux's shared &display
+             * iommu-addresses reservation covers both disp0 and dispext0 DARTs. */
+            dart_dev_t *dart_disp0 = dart_init_adt("/arm-io/dart-disp0", 0, 0, true);
+            if (dart_disp0) {
+                u64 disp0_iova = dart_search(dart_disp0, (void *)cur_boot_args.video.base);
+                if (!DART_IS_ERR(disp0_iova) && disp0_iova)
+                    target_iova = disp0_iova;
+                dart_shutdown(dart_disp0);
+            }
+        }
+        fb_dva = display_map_fb(target_iova, pa, size);
+        if (DART_IS_ERR(fb_dva) && target_iova)
+            fb_dva = display_map_fb(0, pa, size);
+    }
     if (DART_IS_ERR(fb_dva)) {
         printf("display: failed to find display DVA\n");
         fb_dva = 0;
@@ -705,6 +749,10 @@ int display_configure(const char *config)
         ALIGN_UP(tbest.width * tbest.height * ((cbest.bpp + 7) / 8) + 24 * SZ_16K, SZ_16K);
 
     if (fb_size < size) {
+        if (display_mirroring_vram) {
+            printf("display: mirrored framebuffer is too small for new mode\n");
+            return -1;
+        }
         printf("display: current framebuffer is too small for new mode\n");
 
         /* rtkit uses 0x10000000 as DVA offset, FB starts in the first page */
@@ -784,7 +832,13 @@ int display_configure(const char *config)
     }
 
     // Swap!
-    u32 stride = tbest.width * 4;
+    u32 stride = display_mirroring_vram ? cur_boot_args.video.stride : tbest.width * 4;
+    if (display_mirroring_vram &&
+        (tbest.width != cur_boot_args.video.width || tbest.height != cur_boot_args.video.height)) {
+        printf("display: USB-C mode %dx%d does not match active framebuffer %ldx%ld\n", tbest.width,
+               tbest.height, cur_boot_args.video.width, cur_boot_args.video.height);
+        return -1;
+    }
     /* A reused framebuffer still holds the previous console at another
      * stride (the stage before left 640x1136 text there). */
     if (chip_id == T8152 && !swapped)
@@ -802,9 +856,10 @@ int display_configure(const char *config)
     }
 
     bool reinit = false;
-    if (fb_pa != cur_boot_args.video.base || cur_boot_args.video.stride != stride ||
-        cur_boot_args.video.width != tbest.width || cur_boot_args.video.height != tbest.height ||
-        (cur_boot_args.video.depth & FB_DEPTH_MASK) != (chip_id == T8152 ? 32 : 30)) {
+    if (!display_mirroring_vram &&
+        (fb_pa != cur_boot_args.video.base || cur_boot_args.video.stride != stride ||
+         cur_boot_args.video.width != tbest.width || cur_boot_args.video.height != tbest.height ||
+         (cur_boot_args.video.depth & FB_DEPTH_MASK) != (chip_id == T8152 ? 32 : 30))) {
         cur_boot_args.video.base = fb_pa;
         cur_boot_args.video.stride = stride;
         cur_boot_args.video.width = tbest.width;
@@ -1107,6 +1162,46 @@ static bool display_internal_panel_absent(int node, int product)
     return !adt_getprop(adt, product, "raw-panel-serial-number", NULL);
 }
 
+static int display_init_t8103_dp(bool mirror_existing)
+{
+    int port = atc_t8103_find_dp_port();
+    if (port < 0)
+        return 0;
+
+    printf("display: %s, trying USB-C DP Alt Mode on port %d\n",
+           mirror_existing ? "HDMI active" : "no HDMI display", port);
+    if (!mirror_existing && dcp) {
+        display_shutdown(DCP_SLEEP_IF_EXTERNAL);
+        dcp = NULL;
+        iboot = NULL;
+    }
+
+    char mode_buf[32];
+    const char *mode_cfg = "max";
+    if (mirror_existing && cur_boot_args.video.width && cur_boot_args.video.height) {
+        snprintf(mode_buf, sizeof(mode_buf), "%lux%lu", cur_boot_args.video.width,
+                 cur_boot_args.video.height);
+        mode_cfg = mode_buf;
+    }
+
+    display_mirroring_vram = mirror_existing;
+    t8103_config = &display_config_t8103_dcpext[port];
+    int ret = display_configure(mode_cfg);
+    display_mirroring_vram = false;
+    if (ret <= 0) {
+        printf("display: USB-C DP Alt Mode initialization failed (%d)\n", ret);
+        if (dcp)
+            display_shutdown(DCP_QUIESCED);
+        dcp = NULL;
+        iboot = NULL;
+        if (!dcp_handed_on_live())
+            t8103_config = &display_config_m1;
+        return ret;
+    }
+
+    return ret;
+}
+
 int display_init(void)
 {
 #ifdef SPTM_VIRT
@@ -1161,6 +1256,11 @@ int display_init(void)
     if (display_inherited_live_heap(NULL)) {
         printf("display: preserving live display from the previous stage (%ldx%ld)\n",
                cur_boot_args.video.width, cur_boot_args.video.height);
+        const char *inh_alias = NULL;
+        if (chip_id == T8103 && display_is_external &&
+            display_inherited_live_rtkit_state(&inh_alias) && inh_alias &&
+            !strcmp(inh_alias, "dcp"))
+            (void)display_init_t8103_dp(true);
         return 0;
     }
 
@@ -1183,10 +1283,16 @@ int display_init(void)
     if ((cur_boot_args.video.width == 640 && cur_boot_args.video.height == 1136) &&
         chip_id != S5L8960X) {
         printf("display: Dummy framebuffer found, initializing display\n");
-        return display_configure(NULL);
+        int ret = display_configure(NULL);
+        if (!ret && chip_id == T8103 && display_is_external)
+            return display_init_t8103_dp(false);
+        return ret;
     } else if (display_is_external && is_mac) {
         printf("display: External display found, reconfiguring\n");
-        return display_configure(NULL);
+        int ret = display_configure(NULL);
+        if (!ret && chip_id == T8103)
+            return display_init_t8103_dp(false);
+        return ret;
     } else if ((!(cur_boot_args.video.depth & FB_DEPTH_FLAG_RETINA)) && is_mac) {
         printf("display: Internal display with non-retina flag, assuming Sonoma bug and "
                "reconfiguring\n");
@@ -1327,9 +1433,13 @@ static int display_parse_live_rtkit_record(const void *prop, u32 len,
     if (!prop || len != sizeof(*rec) || !conf)
         return -1;
     memcpy(rec, prop, sizeof(*rec));
+    bool alias_ok =
+        !memcmp(rec->alias, conf->dcp_alias, sizeof(rec->alias)) ||
+        (chip_id == T8103 &&
+         ((!strcmp(rec->alias, "dcpext") && adt_path_offset(adt, "/arm-io/dcpext") > 0) ||
+          (!strcmp(rec->alias, "dcp") && adt_path_offset(adt, "/arm-io/dcp") > 0)));
     if (rec->version != DISPLAY_LIVE_RTKIT_VERSION || rec->size != sizeof(*rec) ||
-        rec->reserved[0] || rec->reserved[1] || rec->alias[sizeof(rec->alias) - 1] ||
-        memcmp(rec->alias, conf->dcp_alias, sizeof(rec->alias)) ||
+        rec->reserved[0] || rec->reserved[1] || rec->alias[sizeof(rec->alias) - 1] || !alias_ok ||
         rec->rtkit.n_buffers > RTKIT_LIVE_MAX_BUFFERS)
         return -1;
     for (u32 i = 0; i < RTKIT_LIVE_MAX_BUFFERS; i++) {
@@ -1352,24 +1462,35 @@ static int display_parse_live_rtkit_record(const void *prop, u32 len,
  * or the earlier stage's record is missing, names another DCP or is not one this stage
  * understands.
  */
-const struct rtkit_live_state *display_live_rtkit_state(const char **alias)
+const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias)
 {
     static struct display_live_rtkit_record rec;
 
-    if (dcp_handed_on_live()) {
-        if (display_live_rtkit_record(&rec) < 0)
-            return NULL;
-    } else {
-        u32 len = 0;
-        int chosen = adt_path_offset(adt, "/chosen");
-        const void *prop =
-            chosen < 0 ? NULL : adt_getprop(adt, chosen, DISPLAY_LIVE_RTKIT_ADT_PROP, &len);
-        if (!display_inherited_live_heap(NULL) ||
-            display_parse_live_rtkit_record(prop, len, &rec) < 0)
-            return NULL;
-    }
+    if (!dcp_handed_on_live() || display_live_rtkit_record(&rec) < 0)
+        return NULL;
     *alias = rec.alias;
     return &rec.rtkit;
+}
+
+const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias)
+{
+    static struct display_live_rtkit_record rec;
+    u32 len = 0;
+    int chosen = adt_path_offset(adt, "/chosen");
+    const void *prop =
+        chosen < 0 ? NULL : adt_getprop(adt, chosen, DISPLAY_LIVE_RTKIT_ADT_PROP, &len);
+
+    if (!display_inherited_live_heap(NULL) || display_parse_live_rtkit_record(prop, len, &rec) < 0)
+        return NULL;
+    *alias = rec.alias;
+    return &rec.rtkit;
+}
+
+const struct rtkit_live_state *display_live_rtkit_state(const char **alias)
+{
+    if (dcp_handed_on_live())
+        return display_local_live_rtkit_state(alias);
+    return display_inherited_live_rtkit_state(alias);
 }
 
 int display_shutdown(dcp_shutdown_mode mode)

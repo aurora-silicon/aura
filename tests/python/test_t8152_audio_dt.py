@@ -93,7 +93,10 @@ static int dt_set_serial_number(void) { return leaf("serial"); }
 static int dt_set_display_t8152(void) { return leaf("display"); }
 static int dt_set_live_afk_t8152(void) { return leaf("afk"); }
 static int dt_set_gpu(void *tree) { assert(tree == dt); return leaf("gpu"); }
+static int dt_set_t8152_dcp_handoff(void) { return 0; }
 static void dt_set_dcpext_t8152(void) { leaf("dcpext"); }
+static void dt_set_t8152_isp(void) {}
+static int dt_set_ave(void) { return 0; }
 static int dt_set_dcp_state_t8152(void) { return leaf("dcp_state"); }
 static void dt_set_pmp_t8152(void) {}
 static void dt_set_isp_adt_t8152(void) {}
@@ -119,6 +122,7 @@ static int dart_reserve_legacy_tables(void *tree, u64 base, u64 size)
     assert(tree == dt && base == cur_boot_args.phys_base && size == cur_boot_args.mem_size);
     return leaf("legacy");
 }
+static int dt_set_sep(void) { return 0; }
 static int dt_set_memory(void) { return leaf("memory"); }
 static void dt_reserve_rtbuddyseg_logs(void) { leaf("logs"); }
 

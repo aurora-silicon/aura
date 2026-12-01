@@ -50,6 +50,15 @@ ${DTC:-dtc} -q -I dts -O dtb -o "$tmp/fixture.dtb" "$root/tests/t8122-j613-displ
 dtbs="$tmp/fixture.dtb"
 [ -n "${J613_DTB:-}" ] && dtbs="$dtbs $J613_DTB"
 
+# No board list: a T8122 board is admitted by its ADT's DCP image. The J504 (14" M3 MacBook Pro)
+# runs the same DCP image, and so does this fixture with a J433 (M3 iMac) root: the same scenarios
+# on the fixture with each root, including the refusals (wrong image, not running, ...).
+sed '14s/"apple,j613"/"apple,j504"/' "$root/tests/t8122-j613-display.dts" > "$tmp/j504.dts"
+sed '14s/"apple,j613"/"apple,j433"/' "$root/tests/t8122-j613-display.dts" > "$tmp/j433.dts"
+grep -q '"apple,j504", "apple,t8122"' "$tmp/j504.dts" && grep -q '"apple,j433", "apple,t8122"' "$tmp/j433.dts"
+${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j504.dtb" "$tmp/j504.dts"
+${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j433.dtb" "$tmp/j433.dts"
+
 fail=0
 extra=""
 [ -n "${J613_25G83:-}" ] && extra="missing-clock wrong-os missing-profile"
@@ -71,6 +80,35 @@ sed -e 's/t8122/t6030/g' -e 's/j613/j516s/g' tests/t8122-j613-display.dts |
 for s in t6030-publish-27_2 t6030-publish-27_2-unlisted-board t6030-27_2-owner-disabled \
     t6030-27_2-m3-defaults-off t6030-27_2-config-lost t6030-14_7-panel-dcpext t6030-reordered-text-dcpext; do
     if ! "$tmp/t8122-display-host" "$tmp/j516s.dtb" "$s" > "$tmp/$s.log" 2>&1; then
+        fail=1
+        cat "$tmp/$s.log"
+    else
+        grep -E '^(ok|FAIL) ' "$tmp/$s.log" | sed "s/^/$s: /"
+    fi
+done
+if [ -z "${J613_25G83:-}" ]; then
+    for board in j504 j433; do
+        echo "### $board.dtb"
+        for s in unarmed publish repeat wrong-image not-running outside-segment power-off \
+            contract-selftest; do
+            if ! T8122_BOARD=apple,$board "$tmp/t8122-display-host" "$tmp/$board.dtb" "$s" \
+                > "$tmp/$board-$s.log" 2>&1; then
+                fail=1
+                cat "$tmp/$board-$s.log"
+            else
+                tail -n 1 "$tmp/$board-$s.log" | sed "s/^/$board $s: /"
+            fi
+        done
+    done
+fi
+# T6034 (J514M, J516M, any T6034 board): the same ADT-driven handoff with the T6034 names.
+# 27.2 has no measured T6034 image: publish-27_2 must refuse and leave dart-dcp unlocked.
+sed -e 's/t8122/t6034/g' -e 's/j613/j514m/g' tests/t8122-j613-display.dts |
+    ${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j514m.dtb" -
+for s in t6034-publish t6034-publish-unlisted-board t6034-unarmed t6034-wrong-image \
+    t6034-not-running t6034-outside-segment t6034-power-off t6034-publish-27_2 \
+    t6034-27_2-owner-disabled t6034-27_2-m3-defaults-off t6034-27_2-config-lost; do
+    if ! "$tmp/t8122-display-host" "$tmp/j514m.dtb" "$s" > "$tmp/$s.log" 2>&1; then
         fail=1
         cat "$tmp/$s.log"
     else
