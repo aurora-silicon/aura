@@ -16,11 +16,16 @@
 
 #define DCP_DPTX_PORT_ENDPOINT 0x2a
 /*
- * Firmware that announces no 0x2a hosts the dptx-port service on 0x2c instead (the T6050 DCP's
- * firmware 27 does), and speaks a later message layout there: connection and hotplug replies
- * carry no status word, the requested display comes back without one, and the firmware's own
- * calls include its link record calls (group 1), drive settings in a longer record and
- * single-pipe tiling hints. The endpoint the firmware announced is what selects it.
+ * Firmware 27 can serve the dptx-port service on 0x2c instead, and speaks a later message
+ * layout there: connection and hotplug replies carry no status word, the requested display comes
+ * back without one, and the firmware's own calls include its link record calls (group 1), drive
+ * settings in a longer record and single-pipe tiling hints. The endpoint that announces the
+ * service is what selects it.
+ *
+ * Such firmware can advertise both endpoints and serve the service on either: the J775c dcpext0's
+ * firmware 27 serves its DCPDPService on 0x2a, which announces nothing while the AP starts the
+ * ports, and the RemotePort service on 0x2c. So where both are advertised, both are started and
+ * the one that announces the RemotePort service is kept.
  */
 #define DCP_DPTX_PORT_ENDPOINT_V27 0x2c
 
@@ -867,36 +872,90 @@ bool dcp_dptx_is_afkv2(const dcp_dptx_if_t *dptx)
     return dptx && afk_epic_is_v2(dptx->epic);
 }
 
-/* The dptx-port service's endpoint: 0x2a unless the firmware announced only 0x2c. */
-static u32 dcp_dptx_endpoint(rtkit_dev_t *rtk, bool *v27)
+#define DCP_DPTX_MAX_ENDPOINTS 2
+
+/*
+ * The endpoints the dptx-port service can be on, from the endpoint map the IOP sent: 0x2a, 0x2c
+ * or both. Without either (or without a map), 0x2a.
+ */
+static int dcp_dptx_endpoints(rtkit_dev_t *rtk, u32 eps[DCP_DPTX_MAX_ENDPOINTS])
 {
-    *v27 = !rtkit_has_endpoint(rtk, DCP_DPTX_PORT_ENDPOINT) &&
-           rtkit_has_endpoint(rtk, DCP_DPTX_PORT_ENDPOINT_V27);
-    if (!*v27)
-        return DCP_DPTX_PORT_ENDPOINT;
-    printf("dcp-dptx: dptx-port on endpoint %#x (v27 layout)\n", DCP_DPTX_PORT_ENDPOINT_V27);
-    return DCP_DPTX_PORT_ENDPOINT_V27;
+    int n = 0;
+
+    if (rtkit_has_endpoint(rtk, DCP_DPTX_PORT_ENDPOINT))
+        eps[n++] = DCP_DPTX_PORT_ENDPOINT;
+    if (rtkit_has_endpoint(rtk, DCP_DPTX_PORT_ENDPOINT_V27))
+        eps[n++] = DCP_DPTX_PORT_ENDPOINT_V27;
+    if (!n)
+        eps[n++] = DCP_DPTX_PORT_ENDPOINT;
+    return n;
+}
+
+/* Stop the started endpoints in @epics; false if one did not stop. */
+static bool dcp_dptx_stop(afk_epic_ep_t **epics, int n)
+{
+    bool stopped = true;
+
+    for (int i = 0; i < n; i++) {
+        /* One that did not stop keeps its rings, and the AFK context reports it live. */
+        if (epics[i] && afk_epic_shutdown_ep(epics[i]) < 0)
+            stopped = false;
+        epics[i] = NULL;
+    }
+    return stopped;
 }
 
 dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *dcp, u32 num_dptxports)
 {
+    u32 eps[DCP_DPTX_MAX_ENDPOINTS];
+    afk_epic_ep_t *epics[DCP_DPTX_MAX_ENDPOINTS] = {NULL};
+    int n, sel = 0;
+
     dcp_dptx_if_t *dptx = calloc(1, sizeof(dcp_dptx_if_t));
     if (!dptx)
         return NULL;
 
     dptx->dcp = dcp;
-    u32 ep = dcp_dptx_endpoint(dcp->rtkit, &dptx->v27);
-    dptx->epic = afk_epic_start_ep(dcp->afk, ep, dcp_dptx_ops, true);
-    if (!dptx->epic) {
-        printf("dcp-dptx: failed to initialize EPIC\n");
-        goto err_free;
+    n = dcp_dptx_endpoints(dcp->rtkit, eps);
+    if (n > 1)
+        printf("dcp-dptx: firmware advertises endpoints %#x and %#x; starting both\n", eps[0],
+               eps[1]);
+    /* Notification handlers would take the announcements: they go on once the ports are open. */
+    for (int i = 0; i < n; i++) {
+        epics[i] = afk_epic_start_ep(dcp->afk, eps[i], dcp_dptx_ops, false);
+        if (!epics[i]) {
+            printf("dcp-dptx: EPIC init failed (%#x)\n", eps[i]);
+            goto err_stop;
+        }
+    }
+
+    if (n > 1) {
+        sel = afk_epic_select_interface(epics, n);
+        if (sel < 0) {
+            printf("dcp-dptx: no dptx-port service\n");
+            goto err_stop;
+        }
+        printf("dcp-dptx: endpoint %#x announces the dptx-port service\n", eps[sel]);
+    }
+
+    dptx->epic = epics[sel];
+    epics[sel] = NULL;
+    dptx->v27 = eps[sel] == DCP_DPTX_PORT_ENDPOINT_V27;
+    if (dptx->v27)
+        printf("dcp-dptx: dptx-port on endpoint %#x (v27 layout)\n", eps[sel]);
+
+    /* The endpoints that do not serve it */
+    if (!dcp_dptx_stop(epics, n)) {
+        printf("dcp-dptx: unused ep did not stop\n");
+        goto err_shutdown;
     }
 
     int err = afk_epic_start_interface(dptx->epic, dptx, num_dptxports, TXBUF_LEN, RXBUF_LEN);
     if (err < 0) {
-        printf("dcp-dptx: failed to initialize DPTXRemotePort interface\n");
+        printf("dcp-dptx: DPTXRemotePort init failed\n");
         goto err_shutdown;
     }
+    afk_epic_set_notify(dptx->epic);
 
     return dptx;
 
@@ -904,7 +963,12 @@ err_shutdown:
     /* Callbacks from an endpoint that did not stop can still reach this. */
     if (afk_epic_shutdown_ep(dptx->epic) < 0)
         return NULL;
-err_free:
+    free(dptx);
+    return NULL;
+
+err_stop:
+    if (!dcp_dptx_stop(epics, n))
+        return NULL;
     free(dptx);
     return NULL;
 }
