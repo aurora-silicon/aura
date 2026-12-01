@@ -214,7 +214,8 @@ def definition(source, name):
 def test_interface_of_an_endpoint_that_does_not_stop_stays_allocated(tmp_path):
     files = {
         "src/dcp/system_ep.c": ("dcp_system_init", "dcp_system_shutdown"),
-        "src/dcp/dptx_port_ep.c": ("dcp_dptx_init", "dcp_dptx_shutdown"),
+        "src/dcp/dptx_port_ep.c": ("dcp_dptx_endpoints", "dcp_dptx_stop", "dcp_dptx_init",
+                                   "dcp_dptx_shutdown"),
         "src/dcp/dpav_ep.c": ("dcp_dpav_init", "dcp_dpav_shutdown"),
         "src/dcp_iboot.c": ("dcp_ib_init", "dcp_ib_shutdown"),
         "src/dcp.c": ("dcp_mark_running", "dcp_left_running", "dcp_shutdown"),
@@ -234,6 +235,8 @@ typedef uint32_t u32;
 #define DCP_IBOOT_ENDPOINT 0x23
 #define DCP_DPAV_ENDPOINT 0x24
 #define DCP_DPTX_PORT_ENDPOINT 0x2a
+#define DCP_DPTX_PORT_ENDPOINT_V27 0x2c
+#define DCP_DPTX_MAX_ENDPOINTS 2
 #define DCP_SYSTEM_NUM_SERVICES 2
 #define DCP_IBOOT_NUM_SERVICES 1
 #define DCP_DPAV_NUM_SERVICES 4
@@ -316,11 +319,11 @@ static int afk_epic_shutdown_ep(afk_epic_ep_t *epic)
     return 0;
 }
 static int afk_epic_shutdown(afk_epic_t *afk) { return 0; }
-static u32 dcp_dptx_endpoint(void *rtk, bool *v27)
-{
-    *v27 = false;
-    return DCP_DPTX_PORT_ENDPOINT;
-}
+typedef void rtkit_dev_t;
+/* The firmware advertises neither dptx-port endpoint: 0x2a, alone. */
+static bool rtkit_has_endpoint(rtkit_dev_t *rtk, u32 ep) { return false; }
+static int afk_epic_select_interface(afk_epic_ep_t *const *eps, int n) { abort(); }
+static void afk_epic_set_notify(afk_epic_ep_t *epic) {}
 static bool asc_is_v8(void *asc) { return false; }
 static bool rtkit_sleep(void *rtk) { return true; }
 static bool rtkit_quiesce(void *rtk) { return true; }
