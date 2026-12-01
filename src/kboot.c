@@ -9840,6 +9840,15 @@ static bool dt_dcp_is_hdmi(int dcp_node)
     return type && len == sizeof("HDMI-A") && !memcmp(type, "HDMI-A", len);
 }
 
+/* The tree names the display PIODMA device (either alias spelling) and the node exists. */
+static bool dt_has_piodma_alias(void)
+{
+    const char *path = fdt_get_alias(dt, "disp0-piodma");
+    if (!path)
+        path = fdt_get_alias(dt, "disp0_piodma");
+    return path && fdt_path_offset(dt, path) >= 0;
+}
+
 /* Publish inherited DCP mappings only when its DT connector agrees with the ADT route. */
 static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
 {
@@ -9848,7 +9857,7 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
     if (dcp_node < 0)
         return 0; /* Older DT with simple-framebuffer only. */
     dt_clear_m4_dcp_ready();
-    if (chip_id != T8132 || fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
+    if (fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
         bail("FDT: unsupported native DCP handoff target\n");
 
     bool hdmi = dt_dcp_is_hdmi(dcp_node);
@@ -9924,7 +9933,8 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
 
     bool maps = false;
     dcp_node = fdt_path_offset(dt, "dcp");
-    if (!hdmi && fdt_getprop(dt, dcp_node, "apple,j713-native-piodma", NULL)) {
+    /* The panel's PIODMA stream, where the tree describes the PIODMA device (t8132-laptop.dtsi). */
+    if (!hdmi && dt_has_piodma_alias()) {
         /*
          * The walk checks every inherited SID0/SID16 page against the segments of the image
          * the DCP runs and publishes nothing unless all of them match, so it needs no list of
