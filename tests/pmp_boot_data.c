@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,6 +13,7 @@ typedef uint64_t u64;
 #define SZ_16K         (1 << 14)
 #define TREE_SIZE      (2 * SZ_16K)
 #define ARRAY_SIZE(s)  (sizeof(s) / sizeof((s)[0]))
+#define min(a, b)      (((a) < (b)) ? (a) : (b))
 #define T6000          0x6000
 #define T8112          0x8112
 #define T8122          0x8122
@@ -52,6 +53,18 @@ static const u64 pmp0_regs[] = {0x284e00000, 0x284850000, 0x284500000, 0x2842500
 static const u64 pmp1_regs[] = {0x2284e00000, 0x2284500000};
 static const u64 dart_regs[] = {0x284500000};
 static bool nub0_present, nub1_present, pmp0_moved, pmp1_claims_pmp0, fail_malloc;
+/* adt.h's segment-ranges entry, and pmp0's and pmp1's firmware segments: __TEXT, __DATA, __ETEXT */
+struct adt_segment_ranges {
+    u64 phys;
+    u64 iova;
+    u64 remap;
+    u32 size;
+    u32 unk;
+} __attribute__((packed));
+static struct adt_segment_ranges pmp_segments[2][3];
+static const char *segment_names;
+static u32 segment_names_len, segment_count;
+static u64 window_size;
 static int pmp0_bad_name;
 static void *test_malloc(size_t size)
 {
@@ -119,7 +132,7 @@ static int adt_get_reg(void *tree, int *trace, const char *prop, int index, u64 
 {
     (void)tree;
     adt_reads++;
-    assert(trace[0] == ARM_IO && !trace[2] && !strcmp(prop, "reg") && !size);
+    assert(trace[0] == ARM_IO && !trace[2] && !strcmp(prop, "reg"));
     const u64 *regs = trace[1] == PMP0 ? pmp0_regs : trace[1] == PMP1 ? pmp1_regs : dart_regs;
     int count = trace[1] == PMP0   ? (int)ARRAY_SIZE(pmp0_regs)
                 : trace[1] == PMP1 ? (int)ARRAY_SIZE(pmp1_regs)
@@ -128,6 +141,8 @@ static int adt_get_reg(void *tree, int *trace, const char *prop, int index, u64 
     if (index < 0 || index >= count)
         return -1;
     *addr = regs[index];
+    if (size)
+        *size = window_size;
     if (trace[1] == PMP0 && pmp0_moved)
         *addr += 0x100000000;
     if (trace[1] == PMP1 && pmp1_claims_pmp0 && index == 1)
@@ -201,6 +216,14 @@ static const void *adt_getprop(void *tree, int node, const char *name, u32 *len)
         p = "iop-pmp1-nub";
         size = 13;
     }
+    if ((node == PMP0 || node == PMP1) && segment_names && !strcmp(name, "segment-names")) {
+        p = segment_names;
+        size = segment_names_len;
+    }
+    if ((node == PMP0 || node == PMP1) && segment_count && !strcmp(name, "segment-ranges")) {
+        p = pmp_segments[node == PMP1];
+        size = segment_count * sizeof(struct adt_segment_ranges);
+    }
     if (node == BADNAME_PMP && !strcmp(name, "name")) {
         p = "bad";
         size = 3; /* missing NUL terminator */
@@ -235,6 +258,18 @@ static int setup(char *tree, u32 chip, bool alias, const char *status)
     nub0_present = nub1_present = true;
     pmp0_moved = pmp1_claims_pmp0 = fail_malloc = false;
     pmp0_bad_name = 0;
+    window_size = 0x100000;
+    segment_names = "__TEXT;__DATA;__ETEXT";
+    segment_names_len = sizeof("__TEXT;__DATA;__ETEXT");
+    segment_count = 3;
+    for (int i = 0; i < 2; i++) {
+        u64 sram = i ? 0x2284500000 : 0x284500000;
+        pmp_segments[i][0] = (struct adt_segment_ranges){sram, 0x1000000, sram, 0x56000, 3};
+        pmp_segments[i][1] =
+            (struct adt_segment_ranges){sram + 0x56000, 0x1056000, sram + 0x56000, 0x9b000, 6};
+        pmp_segments[i][2] =
+            (struct adt_segment_ranges){0x10001e7c000, 0x1100000, 0x10000000000, 0x12000, 1};
+    }
     arm_io_child_count = ARRAY_SIZE(arm_io_children);
     variant[0] = 0;
     variant[1] = 0x2;
@@ -339,6 +374,98 @@ static void check_t6050(const char *path, u32 chip_variant)
     assert(!fdt_getprop(dt, pmp, "apple,tunable-stale-only", NULL));
     assert(!fdt_getprop(dt, pmp, "apple,dram-channel-disable", NULL));
     assert(!fdt_getprop(dt, pmp, "apple,pmc-msg-disabled", NULL));
+}
+static void check_sram_keep(const char *path, u32 offset, u32 size)
+{
+    int len;
+    const fdt32_t *v = fdt_getprop(dt, fdt_path_offset(dt, path), "apple,sram-keep", &len);
+    assert(v && len == 8 && fdt32_ld(&v[0]) == offset && fdt32_ld(&v[1]) == size);
+}
+/* apple,sram-keep from the ADT's __DATA segment; without a usable one, the DT's value stays */
+static void t6050_sram_keep_cases(void)
+{
+    char tree[TREE_SIZE];
+    setup_t6050(tree, "okay", true);
+    assert(!dt_set_pmp());
+    check_sram_keep("/soc/pmp@284e00000", 0x56000, 0x9b000);
+    check_sram_keep("/soc/pmp@2284e00000", 0x56000, 0x9b000);
+    /* Another firmware's layout replaces a board DT's value */
+    setup_t6050(tree, "okay", false);
+    fdt32_t dt_keep[2] = {cpu_to_fdt32(0x58000), cpu_to_fdt32(0x9b000)};
+    int pmp0 = fdt_path_offset(dt, "/soc/pmp@284e00000");
+    assert(!fdt_setprop(dt, pmp0, "apple,sram-keep", dt_keep, sizeof(dt_keep)));
+    pmp_segments[0][1].phys = 0x284500000 + 0x60000;
+    pmp_segments[0][1].size = 0x90000;
+    assert(!dt_set_pmp());
+    check_sram_keep("/soc/pmp@284e00000", 0x60000, 0x90000);
+    /* No usable __DATA: the DT's value (here 0x58000) stays, the other values are still copied */
+    for (int bad = 0; bad < 13; bad++) {
+        setup_t6050(tree, "okay", false);
+        pmp0 = fdt_path_offset(dt, "/soc/pmp@284e00000");
+        assert(!fdt_setprop(dt, pmp0, "apple,sram-keep", dt_keep, sizeof(dt_keep)));
+        if (bad == 0)
+            segment_names = NULL;
+        else if (bad == 1)
+            segment_count = 1; /* __DATA names a segment that is not there */
+        else if (bad == 2)
+            pmp_segments[0][1].phys = 0x284400000; /* below the window */
+        else if (bad == 3)
+            pmp_segments[0][1].size = 0xab000; /* runs past the window's end */
+        else if (bad == 4)
+            pmp_segments[0][1].size = 0;
+        else if (bad == 5) {
+            segment_names = "__TEXT;__DATAX;__ETEXT";
+            segment_names_len = sizeof("__TEXT;__DATAX;__ETEXT");
+        } else if (bad == 6) {
+            segment_names = "__DATA;__DATA;__ETEXT"; /* two of them */
+            segment_names_len = sizeof("__DATA;__DATA;__ETEXT");
+        } else if (bad == 7) {
+            segment_names = "__TEXT;__DATA"; /* fewer names than segments */
+            segment_names_len = sizeof("__TEXT;__DATA");
+        } else if (bad == 8) {
+            segment_names = "__TEXT;;__DATA"; /* an empty name */
+            segment_names_len = sizeof("__TEXT;;__DATA");
+        } else if (bad == 12) {
+            static const char trailing[] = "__TEXT;__DATA;__ETEXT\0;__DATA";
+            segment_names = trailing; /* data after an inner NUL */
+            segment_names_len = sizeof(trailing);
+        } else if (bad == 9)
+            pmp_segments[0][1].size = 0x9b001; /* not whole words */
+        else if (bad == 10)
+            pmp_segments[0][1].phys += 2;
+        else {
+            /* The DT's pmp window is smaller than the ADT's */
+            fdt64_t reg[4] = {cpu_to_fdt64(0x284500000), cpu_to_fdt64(0x80000),
+                              cpu_to_fdt64(0x284e00000), cpu_to_fdt64(0x4000)};
+            assert(!fdt_setprop(dt, pmp0, "reg", reg, sizeof(reg)));
+        }
+        assert(!dt_set_pmp());
+        check_t6050("/soc/pmp@284e00000", 0);
+        check_sram_keep("/soc/pmp@284e00000", 0x58000, 0x9b000);
+    }
+    /* Room for every value but apple,sram-keep: the whole DT comes back */
+    setup_t6050(tree, "okay", false);
+    segment_names = NULL;
+    assert(!dt_set_pmp());
+    assert(!fdt_pack(dt));
+    int filled = fdt_totalsize(dt);
+    setup_t6050(tree, "okay", false);
+    segment_names = NULL;
+    assert(!fdt_pack(dt));
+    assert(!fdt_open_into(dt, dt, filled));
+    static char before[TREE_SIZE];
+    memcpy(before, dt, sizeof(before));
+    assert(!dt_set_pmp());
+    assert(memcmp(before, dt, sizeof(before))); /* the other values fit */
+    setup_t6050(tree, "okay", false);
+    assert(!fdt_pack(dt));
+    assert(!fdt_open_into(dt, dt, filled));
+    check_unchanged("no room for apple,sram-keep");
+    /* Unterminated names still parse within their length */
+    setup_t6050(tree, "okay", false);
+    segment_names_len = sizeof("__TEXT;__DATA;__ETEXT") - 1;
+    assert(!dt_set_pmp());
+    check_sram_keep("/soc/pmp@284e00000", 0x56000, 0x9b000);
 }
 static void t6050_cases(void)
 {
@@ -596,6 +723,7 @@ int main(void)
     setup(tree, T8122, true, "disabled");
     assert(!dt_set_pmp() && !adt_reads);
     t6050_cases();
+    t6050_sram_keep_cases();
     puts("PMP boot data: T6000/T8112 aliases, status, byte order, missing/malformed ADT, FDT "
-         "capacity, other-SoC regression and T6050 pmp0 pairing by window PASS");
+         "capacity, other-SoC regression, T6050 pmp0 pairing by window and SRAM keep property handoff PASS");
 }

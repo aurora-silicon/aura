@@ -9401,6 +9401,7 @@ struct j713_display_maps {
     const struct adt_segment_ranges *segments;
     u32 count;
     u64 bytes[32];
+    u64 fb_base, fb_size; /* the retained framebuffer a stream may also map; none when 0 */
 };
 
 static int j713_display_page(u64 iova, u64 physical, void *opaque)
@@ -9417,13 +9418,23 @@ static int j713_display_page(u64 iova, u64 physical, void *opaque)
         maps->bytes[i] += SZ_16K;
         return 0;
     }
+    if (physical >= maps->fb_base && physical - maps->fb_base < maps->fb_size)
+        return 0;
     return -1; /* Never drop an inherited mapping that we cannot describe. */
 }
 
+/*
+ * Describe the display frontend's inherited mappings: SID0 (disp0) and SID16 (PIODMA) of the
+ * display DART. With a panel SID0 maps two DCP segments, and the devices are enabled. With an
+ * HDMI DCP (hdmi) SID0 maps one segment and may still map pages of the retained framebuffer
+ * (/vram), which disp0 is given as a "framebuffer" region; the devices are left as the tree
+ * has them, and a tree that already has frontend reservations is not changed.
+ */
 static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u32 count,
-                                    u64 dram_start, u64 dram_size)
+                                    u64 dram_start, u64 dram_size, bool hdmi)
 {
-    const char *aliases[] = {"disp0", "disp0_piodma"};
+    const char *piodma_alias = fdt_get_alias(dt, "disp0-piodma") ? "disp0-piodma" : "disp0_piodma";
+    const char *aliases[] = {"disp0", piodma_alias};
     const u8 streams[] = {0, 16};
     struct j713_display_maps maps[2] = {
         {.segments = segments, .count = count},
@@ -9431,9 +9442,30 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
     };
     u32 phandles[2];
 
-    /* The T8132 disp0 DART (every M4 ADT); reading tables must not enable/reset streams. */
+    if (hdmi) {
+        for (u32 n = 0; n < ARRAY_SIZE(aliases); n++) {
+            int frontend = fdt_path_offset(dt, aliases[n]);
+            if (frontend >= 0 && (fdt_getprop(dt, frontend, "memory-region", NULL) ||
+                                  fdt_getprop(dt, frontend, "memory-region-names", NULL)))
+                return -1;
+        }
+        int vram_path[8];
+        if (adt_path_offset_trace(adt, "/vram", vram_path) < 0 ||
+            adt_get_reg(adt, vram_path, "reg", 0, &maps[0].fb_base, &maps[0].fb_size) < 0 ||
+            !maps[0].fb_size || (maps[0].fb_base | maps[0].fb_size) & (SZ_16K - 1))
+            return -1;
+    }
+
+    /* Read the inherited tables without enabling or resetting the streams. */
+    int dart_path[8];
+    u64 dart_base, dart_size;
+    if (adt_path_offset_trace(adt, "/arm-io/dart-disp0", dart_path) < 0 ||
+        adt_get_reg(adt, dart_path, "reg", 0, &dart_base, &dart_size) < 0 || !dart_base ||
+        (dart_base & (sizeof(u32) - 1)) || !dart_size || dart_size > UINT64_MAX - dart_base)
+        return -1;
+
     for (u32 n = 0; n < 2; n++) {
-        if (dart_walk_locked_t8110(0x30a300000, 0xc000, streams[n], dram_start, dram_size,
+        if (dart_walk_locked_t8110(dart_base, dart_size, streams[n], dram_start, dram_size,
                                    j713_display_page, &maps[n]))
             return -1;
         u32 regions = 0;
@@ -9444,7 +9476,7 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
                 return -1;
             regions++;
         }
-        if (regions != (n == 0 ? 2 : 1))
+        if (regions != (n == 0 && !hdmi ? 2 : 1))
             return -1;
     }
 
@@ -9459,6 +9491,15 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
                 fdt_setprop_u32(dt, node, "phandle", phandles[n]))
                 return -1;
         }
+    }
+    /* The display binding names only the first region: the retained framebuffer. */
+    if (hdmi) {
+        char name[64];
+        snprintf(name, sizeof(name), "framebuffer@%lx", maps[0].fb_base);
+        int node = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, maps[0].fb_base,
+                                              maps[0].fb_size);
+        if (node < 0 || dt_device_add_mem_region("disp0", fdt_get_phandle(dt, node), "framebuffer"))
+            return -1;
     }
     for (u32 i = 0; i < count; i++) {
         if (!maps[0].bytes[i] && !maps[1].bytes[i])
@@ -9480,11 +9521,17 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
                 return -1;
         }
     }
-    int piodma = fdt_path_offset(dt, "disp0_piodma");
+    if (hdmi) {
+        printf("FDT: M4 HDMI DISP0 SID0/SID16 mappings and framebuffer [0x%lx, +0x%lx) "
+               "published\n",
+               maps[0].fb_base, maps[0].fb_size);
+        return 0;
+    }
+    int piodma = fdt_path_offset(dt, piodma_alias);
     int dart = dt_get_iommu_node(piodma, 0);
     if (dart < 0 || fdt_setprop_string(dt, dart, "status", "okay"))
         return -1;
-    piodma = fdt_path_offset(dt, "disp0_piodma");
+    piodma = fdt_path_offset(dt, piodma_alias);
     if (fdt_setprop_empty(dt, piodma, "apple,j713-inherited-mappings"))
         return -1;
     if (fdt_setprop_string(dt, piodma, "status", "okay"))
@@ -9699,6 +9746,22 @@ static int dt_set_t8152_dcp_handoff(void)
     return dt_display_transaction(dt_set_t8152_dcp_handoff_one, 0);
 }
 
+/* The display transaction callback takes an index; handoff runs single-threaded. */
+static struct {
+    const struct adt_segment_ranges *segments;
+    u32 count;
+    u64 dram_start;
+    u64 dram_size;
+} hdmi_display_maps;
+
+static int dt_set_hdmi_display_maps(unsigned int index)
+{
+    (void)index;
+    return dt_set_j713_display_maps(hdmi_display_maps.segments, hdmi_display_maps.count,
+                                    hdmi_display_maps.dram_start, hdmi_display_maps.dram_size,
+                                    true);
+}
+
 static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
 
 /*
@@ -9769,12 +9832,24 @@ AURA_XTEXT static void dt_mark_m4_dcp_ready(bool fw27_clocks)
         printf("FDT: M4 DCP firmware marked ready for display DART adoption\n");
 }
 
-/*
- * Publish the inherited DCP firmware mapping without starting a display driver, on any M4 Mac
- * whose ADT describes an internal panel on disp0, whatever its firmware. The kernel picks the
- * display backend from the firmware the DCP runs. *internal says what was done, for the
- * external display processors (dt_set_dcpext_handoff()).
- */
+/* A headless T8132's fixed HDMI port: the tree's DCP connector says HDMI-A. */
+static bool dt_dcp_is_hdmi(int dcp_node)
+{
+    int len;
+    const char *type = fdt_getprop(dt, dcp_node, "apple,connector-type", &len);
+    return type && len == sizeof("HDMI-A") && !memcmp(type, "HDMI-A", len);
+}
+
+/* The tree names the display PIODMA device (either alias spelling) and the node exists. */
+static bool dt_has_piodma_alias(void)
+{
+    const char *path = fdt_get_alias(dt, "disp0-piodma");
+    if (!path)
+        path = fdt_get_alias(dt, "disp0_piodma");
+    return path && fdt_path_offset(dt, path) >= 0;
+}
+
+/* Publish inherited DCP mappings only when its DT connector agrees with the ADT route. */
 static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
 {
     *internal = DCP_INTERNAL_NONE;
@@ -9782,16 +9857,35 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
     if (dcp_node < 0)
         return 0; /* Older DT with simple-framebuffer only. */
     dt_clear_m4_dcp_ready();
-    /* A Mac mini's disp0 is external: its DCP drives a port, not a panel. */
+    if (fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
+        bail("FDT: unsupported native DCP handoff target\n");
+
+    bool hdmi = dt_dcp_is_hdmi(dcp_node);
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
-    if (disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL)) {
+    bool external = disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL);
+    if (!hdmi && external) {
         *internal = DCP_INTERNAL_NO_PANEL;
         bail("FDT: no internal panel, no native DCP handoff\n");
     }
-    if (chip_id != T8132 || fdt_node_check_compatible(dt, dcp_node, "apple,t8132-dcp"))
-        bail("FDT: unsupported native DCP handoff target\n");
-    if (disp0 < 0)
-        bail("FDT: no internal panel, no native DCP handoff\n");
+    if (disp0 < 0 || hdmi != external)
+        bail("FDT: device tree and ADT disagree about the native DCP output\n");
+
+    /*
+     * Firmware 27 drives the HDMI port from the external processors (dt_set_dcpext_handoff()),
+     * chosen by the one firmware-27 rule (dt_dcp_fw_clocks()); the main DCP drives it only on
+     * older firmware. The tree is left as it is for the external handoff.
+     */
+    if (hdmi && dt_dcp_fw_clocks()) {
+        *internal = DCP_INTERNAL_NO_PANEL;
+        printf("FDT: HDMI DCP on firmware 27: deferring to the external processors\n");
+        return 0;
+    }
+    /* The main-DCP route is for firmware positively known to be older than 27. */
+    if (hdmi && os_firmware.version == V_UNKNOWN)
+        bail("FDT: HDMI DCP on unrecognized firmware, no native DCP handoff\n");
+
+    if (hdmi && fdt_getprop(dt, dcp_node, "memory-region", NULL))
+        bail("FDT: HDMI DCP already has memory-region in the tree, no native DCP handoff\n");
 
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
     if (nub < 0)
@@ -9839,16 +9933,28 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
 
     bool maps = false;
     dcp_node = fdt_path_offset(dt, "dcp");
-    if (fdt_getprop(dt, dcp_node, "apple,j713-native-piodma", NULL)) {
+    /* The panel's PIODMA stream, where the tree describes the PIODMA device (t8132-laptop.dtsi). */
+    if (!hdmi && dt_has_piodma_alias()) {
         /*
          * The walk checks every inherited SID0/SID16 page against the segments of the image
          * the DCP runs and publishes nothing unless all of them match, so it needs no list of
          * firmware versions.
          */
-        if (dt_set_j713_display_maps(segments, count, dram_start, dram_size))
+        if (dt_set_j713_display_maps(segments, count, dram_start, dram_size, false))
             printf("FDT: M4 PIODMA handoff unqualified; retaining disabled device\n");
         else
             maps = true;
+    }
+    /* Fail-soft: without it the kernel only leaves the display frontend alone. */
+    if (hdmi) {
+        hdmi_display_maps.segments = segments;
+        hdmi_display_maps.count = count;
+        hdmi_display_maps.dram_start = dram_start;
+        hdmi_display_maps.dram_size = dram_size;
+        if (dt_display_transaction(dt_set_hdmi_display_maps, 0))
+            printf("FDT: M4 HDMI display frontend regions refused; DCP mappings kept\n");
+        else
+            dt_mark_m4_dcp_ready(false);
     }
 
     /*
@@ -9857,15 +9963,18 @@ static int dt_set_m4_dcp_handoff(enum dcp_internal *internal)
      * The kernel admits a firmware-27 DCP on apple,clock-ids, so they go out only together
      * with the inherited display maps: a DCP adopted without them faults on its DART.
      */
-    dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));
+    if (!hdmi)
+        dt_mark_m4_dcp_ready(dt_publish_m4_dcp_fw27_clocks(maps));
 
     /* Complete: the maps, and the clocks firmware 27 needs (the kernel admits on them). */
     dcp_node = fdt_path_offset(dt, "dcp");
-    if (maps && (!dt_dcp_fw_clocks() ||
-                 (dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL))))
+    if (!hdmi && maps &&
+        (!dt_dcp_fw_clocks() ||
+         (dcp_node >= 0 && fdt_getprop(dt, dcp_node, "apple,clock-ids", NULL))))
         *internal = DCP_INTERNAL_COMPLETE;
 
-    printf("FDT: M4 DCP firmware mappings published; display device status unchanged\n");
+    printf("FDT: M4 DCP firmware mappings published%s; display device status unchanged\n",
+           hdmi ? " (HDMI DCP, external disp0)" : "");
     return 0;
 }
 
@@ -11368,47 +11477,65 @@ static int dt_set_pmp_t8122(void)
     return 0;
 }
 
-/* J614s warm SEP shares physical ranges with live DCP logs. Retain the
- * entire firmware descriptor while leaving the DCP no-map nodes intact.
- * This runs after the other firmware reservations have been published. */
+/*
+ * On some boots iBoot puts the RTKit buddy segment (the ADT's /chosen/memory-map RTBuddySeg, which
+ * holds the DCP __OS_LOG buffers and other coprocessors' live firmware such as an AOP segment)
+ * inside the SEP firmware range it reports (SEPFW), after it has booted the SEP from that range.
+ * The kernel then sees sep-firmware overlap those no-map reservations. When the ADT shows both
+ * (RTBuddySeg inside SEPFW, and /arm-io/sep sepfw-booted), retain the whole warm SEP range as
+ * plain reservations around the no-map coprocessor reservations inside it (apple,asc-mem or a DCP
+ * OS log, apple,dcp-os-log) and leave their nodes intact. Otherwise sep-firmware stays as
+ * dt_set_sep made it: the SEP may still need its firmware there. No board or SoC list: this runs
+ * on every tree, after the other firmware reservations have been published.
+ */
 struct sep_interval {
     u64 start, end;
 };
 
-static int dt_split_j614s_sep_reservations(void)
+static int dt_split_sep_reservations(void)
 {
     struct sep_interval spans[64], tmp;
-    u64 start, end, cursor;
+    u64 start, end, cursor, buddy[2];
     const fdt64_t *reg;
     const fdt32_t *ref;
-    const char *name;
-    u32 phandle;
-    int parent, sep, fw, node, len, count = 0, i, j, ret;
+    const char *name, *alias, *why;
+    char sep_path[256];
+    u32 phandle, booted = 0;
+    int parent, sep, fw, node, len, count = 0, logs = 0, i, j, ret;
 
     parent = fdt_path_offset(dt, "/reserved-memory");
-    if (parent < 0 || fdt_address_cells(dt, parent) != 2 || fdt_size_cells(dt, parent) != 2)
-        return -1;
-    sep = fdt_path_offset(dt, "/sep@406600000");
-    fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
-    if (fw == -FDT_ERR_NOTFOUND)
+    fw = parent < 0 ? parent : fdt_subnode_offset(dt, parent, "sep-firmware");
+    if (fw < 0)
         return 0;
-    if (sep < 0 || fw < 0 || fdt_node_check_compatible(dt, sep, "apple,sep") ||
-        fdt_node_check_compatible(dt, fw, "apple,asc-mem") || fdt_getprop(dt, fw, "no-map", NULL))
-        return -1;
+    why = "unexpected sep-firmware reservation";
+    if (fdt_address_cells(dt, parent) != 2 || fdt_size_cells(dt, parent) != 2)
+        goto refuse;
     reg = fdt_getprop(dt, fw, "reg", &len);
     if (!reg || len != 16)
-        return -1;
+        goto refuse;
     start = fdt64_ld(reg);
     end = start + fdt64_ld(reg + 1);
-    if (!start || end <= start || (start & 0x3fff) || (end & 0x3fff))
-        return -1;
-    phandle = fdt_get_phandle(dt, fw);
-    ref = fdt_getprop(dt, sep, "memory-region", &len);
-    if (!phandle || !ref || len != 4 || fdt32_ld(ref) != phandle)
-        return -1;
-    name = fdt_getprop(dt, sep, "memory-region-names", &len);
-    if (!name || len != 6 || memcmp(name, "sepfw", 6))
-        return -1;
+    if (!start || end <= start)
+        goto refuse;
+
+    /* The ADT says whether the range is shared (RTBuddySeg inside it) and whether the SEP still
+     * needs its firmware there (not booted): either way the reservation stays whole. */
+    node = adt_path_offset(adt, "/chosen/memory-map");
+    if (node < 0 || ADT_GETPROP_ARRAY(adt, node, "RTBuddySeg", buddy) != sizeof(buddy) ||
+        !buddy[1] || buddy[0] > UINT64_MAX - buddy[1] || buddy[0] >= end ||
+        buddy[0] + buddy[1] <= start) {
+        printf("FDT: SEP reservation left whole (ADT RTBuddySeg not inside SEPFW)\n");
+        return 0;
+    }
+    node = adt_path_offset(adt, "/arm-io/sep");
+    if (node < 0 || ADT_GETPROP(adt, node, "sepfw-booted", &booted) != sizeof(booted) || !booted) {
+        printf("FDT: SEP reservation left whole (ADT: SEP firmware not booted)\n");
+        return 0;
+    }
+
+    /* A reservation this code cannot place, or one inside the SEP range that is not a no-map
+     * coprocessor region, refuses the split. */
+    why = NULL;
     fdt_for_each_subnode(node, dt, parent)
     {
         u64 a, b;
@@ -11417,26 +11544,62 @@ static int dt_split_j614s_sep_reservations(void)
         reg = fdt_getprop(dt, node, "reg", &len);
         if (!reg)
             continue;
-        if (len != 16)
-            return -1;
+        if (len != 16) {
+            why = "a reservation has an unexpected reg";
+            continue;
+        }
         a = fdt64_ld(reg);
         b = a + fdt64_ld(reg + 1);
-        if (b < a)
-            return -1;
+        if (b < a) {
+            why = "a reservation has an unexpected reg";
+            continue;
+        }
         /* Empty placeholders reserve no physical memory. */
         if (a == b)
             continue;
         if (a >= end || b <= start)
             continue;
+        bool log = fdt_getprop(dt, node, "apple,dcp-os-log", NULL);
+        logs += log;
         if (!fdt_getprop(dt, node, "no-map", NULL) ||
-            (fdt_node_check_compatible(dt, node, "apple,asc-mem") &&
-             !fdt_getprop(dt, node, "apple,dcp-os-log", NULL)) ||
-            count == 64)
-            return -1;
+            (!log && fdt_node_check_compatible(dt, node, "apple,asc-mem")) || count == 64) {
+            why = "a reservation inside the SEP range is not a no-map coprocessor reservation";
+            continue;
+        }
         spans[count++] = (struct sep_interval){a < start ? start : a, b > end ? end : b};
     }
-    if (!count)
+    if (why)
+        goto refuse;
+    /* Nothing reserved inside the range: the kernel sees no overlap, and the SEP keeps it. */
+    if (!count) {
+        printf("FDT: SEP reservation left whole (nothing reserved inside it)\n");
         return 0;
+    }
+    /* The retained ranges must stay page-aligned. */
+    why = "unexpected sep-firmware reservation";
+    if ((start & 0x3fff) || (end & 0x3fff))
+        goto refuse;
+
+    /* The SEP node is the one the sep alias names, as in dt_set_sep. */
+    why = "the SEP node does not reference sep-firmware as sepfw";
+    node = fdt_path_offset(dt, "/aliases");
+    alias = node < 0 ? NULL : fdt_getprop(dt, node, "sep", &len);
+    if (!alias || len < 2 || len > (int)sizeof(sep_path) || alias[0] != '/' ||
+        memchr(alias, '\0', len) != alias + len - 1)
+        goto refuse;
+    memcpy(sep_path, alias, len);
+    sep = fdt_path_offset(dt, sep_path);
+    if (sep < 0 || fdt_node_check_compatible(dt, sep, "apple,sep") ||
+        fdt_node_check_compatible(dt, fw, "apple,asc-mem") || fdt_getprop(dt, fw, "no-map", NULL))
+        goto refuse;
+    phandle = fdt_get_phandle(dt, fw);
+    ref = fdt_getprop(dt, sep, "memory-region", &len);
+    if (!phandle || !ref || len != 4 || fdt32_ld(ref) != phandle)
+        goto refuse;
+    name = fdt_getprop(dt, sep, "memory-region-names", &len);
+    if (!name || len != 6 || memcmp(name, "sepfw", 6))
+        goto refuse;
+
     for (i = 1; i < count; i++)
         for (j = i; j > 0 && spans[j].start < spans[j - 1].start; j--) {
             tmp = spans[j];
@@ -11444,12 +11607,14 @@ static int dt_split_j614s_sep_reservations(void)
             spans[j - 1] = tmp;
         }
     /* Existing reservations must themselves be disjoint. */
+    why = "the reservations inside the SEP range overlap each other";
     for (i = 1; i < count; i++)
         if (spans[i].start < spans[i - 1].end)
-            return -1;
+            goto refuse;
+    /* From here on the tree is being changed: a failure fails the handoff. */
     if (fdt_delprop(dt, sep, "memory-region"))
         return -1;
-    sep = fdt_path_offset(dt, "/sep@406600000");
+    sep = fdt_path_offset(dt, sep_path);
     if (fdt_delprop(dt, sep, "memory-region-names"))
         return -1;
     fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
@@ -11472,8 +11637,14 @@ static int dt_split_j614s_sep_reservations(void)
         if (i < count)
             cursor = spans[i].end;
     }
-    printf("J614s: retained warm SEP range around %d existing no-map regions\n", count);
+    printf("FDT: retained warm SEP range around %d existing no-map regions (%d DCP OS logs)\n",
+           count, logs);
     return 0;
+
+refuse:
+    /* Refused before any change, and the handoff fails: a tree this code does not expect is not
+     * booted with its SEP reservation either split or whole. */
+    bail("FDT: SEP reservation not split (%s)\n", why);
 }
 
 static int dt_set_sep(void)
@@ -12099,6 +12270,33 @@ static bool dt_isp_has_placeholders(void)
 }
 
 /*
+ * The ISP node: the one the isp alias names or, on a tree with firmware placeholders but no isp
+ * alias (the M4 Pro MacBooks' t604x-j614-j616.dtsi), the one node whose first memory region is
+ * the isp-firmware-text placeholder.
+ */
+static int dt_isp_node(void)
+{
+    int node = fdt_path_offset(dt, "isp");
+    if (node >= 0 || !dt_isp_has_placeholders())
+        return node;
+    int resv = fdt_path_offset(dt, "/reserved-memory");
+    u32 text = fdt_get_phandle(dt, fdt_subnode_offset(dt, resv, "isp-firmware-text"));
+    int found = -FDT_ERR_NOTFOUND;
+    if (!text)
+        return found;
+    for (node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+        int len;
+        const fdt32_t *mr = fdt_getprop(dt, node, "memory-region", &len);
+        if (!mr || len < (int)sizeof(*mr) || fdt32_ld(mr) != text)
+            continue;
+        if (found >= 0)
+            return -FDT_ERR_NOTFOUND;
+        found = node;
+    }
+    return found;
+}
+
+/*
  * Placeholder-driven ISP handoff (T6040/T6041 and any tree with /reserved-memory/isp-firmware-text
  * and isp-firmware-data): iBoot loads the firmware and Linux starts it as iBoot left it. Fill the
  * kernel DT's placeholders from this boot's ADT segment-ranges within dart-isp vm-base + isp-heap,
@@ -12281,7 +12479,7 @@ static int dt_set_isp_fwdata(void)
 
     u64 phys, iova, size;
 
-    int fdt_node = fdt_path_offset(dt, fdt_path);
+    int fdt_node = dt_isp_node();
     if (fdt_node < 0) {
         printf("FDT: '%s' not found\n", fdt_path);
         return 0;
@@ -12532,7 +12730,7 @@ static int dt_set_isp(void)
         return 0;
     }
 
-    int node = fdt_path_offset(dt, "isp");
+    int node = dt_isp_node();
     if (node < 0)
         return -1;
     printf("FDT: ISP firmware or heap not reserved, disabling the ISP\n");
@@ -15300,6 +15498,16 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_chosen())
         return -1;
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * smp.c rewrote the locked reset vector below this image to reach it. A core that resets
+     * later (power-down, sleep) runs that relay again, so the OS must not take its page. After
+     * dt_set_chosen(): with the secondaries left off, its S2R mailbox is what installs the relay.
+     */
+    u64 rvbar_relay = smp_rvbar_relay();
+    if (rvbar_relay && fdt_add_mem_rsv(dt, ALIGN_DOWN(rvbar_relay, SZ_16K), SZ_16K))
+        bail("FDT: couldn't add reservation for the reset vector relay\n");
+#endif
     dt_set_trial_watchdog();
     dt_set_wdt_reconfig();
     if (dt_check_trial_esp())
@@ -15496,9 +15704,8 @@ int kboot_prepare_dt(void *fdt)
         dt_t6031_fw_uuids(dt);
     }
 
-    if (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP") &&
-        !fdt_node_check_compatible(dt, 0, "apple,j614s") && dt_split_j614s_sep_reservations())
-        bail("FDT: could not split J614s SEP reservations\n");
+    if (dt_split_sep_reservations())
+        bail("FDT: could not split the warm SEP reservation\n");
 
     /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
     if (j813_n1_prepare(dt))
