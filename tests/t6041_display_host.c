@@ -63,7 +63,7 @@ enum fw_version firmware_os_components(void)
 
     if (os_firmware.version == V26_6_2)
         return V26_6_2;
-    if (os_firmware.iboot && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
+    if (os_firmware.iboot[0] && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
         return V26_6_2;
     return os_firmware.version;
 }

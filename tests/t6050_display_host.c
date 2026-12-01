@@ -144,7 +144,7 @@ static void t50_agent(u8 *rec, u8 index, u32 birq)
 static void world_t6050(void)
 {
     chip_id = T6050;
-    os_firmware = (struct fw_version_info){V27_3B, "27.3b1", {27, 2, 98, 1}, 4, NULL};
+    os_firmware = (struct fw_version_info){V27_3B, "27.3b1", {27, 2, 98, 1}, 4, ""};
     ram_base = TB + 0x800000;
     ram_size = 0x200000000ULL - 0x800000;
     cur_boot_args.phys_base = ram_base;
@@ -414,7 +414,7 @@ int main(int argc, char **argv)
     bool internal = is(s, "t6050-27.3") || is(s, "t6050-27.3-any-os");
     world_t6050();
     if (is(s, "t6050-27.3-any-os"))
-        os_firmware = (struct fw_version_info){V_UNKNOWN, "unknown", {0, 0, 0}, 3, NULL};
+        os_firmware = (struct fw_version_info){V_UNKNOWN, "unknown", {0, 0, 0}, 3, ""};
     build_t6050(dt, internal ? "disabled" : "okay",
                 internal || is(s, "t6050-adopted-dcp-only") ? "disabled" : "okay");
     if (is(s, "t6050-adopted-existing-pmc"))
