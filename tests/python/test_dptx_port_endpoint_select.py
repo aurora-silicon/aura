@@ -401,6 +401,8 @@ int main(int argc, char **argv)
         frees += bufs[i].freed;
     assert(frees == nfw - 1);
     printf("bound %#x\n", bound->ep);
+    assert(dcp_dptx_shutdown(dptx) == 0);
+    assert(afk_epic_shutdown(dcp.afk) == 0);
     return 0;
 }
 '''
@@ -416,7 +418,7 @@ def build(tmp_path):
     max_eps = re.search(r"^#define DCP_DPTX_MAX_ENDPOINTS .*$", dptx, re.M).group(0)
     program = (ROOT / "src/afk.c").read_text() + MODEL + DCP + max_eps + "\n" + "".join(
         definition(dptx, name)
-        for name in ("dcp_dptx_endpoints", "dcp_dptx_stop", "dcp_dptx_init")) + MAIN
+        for name in ("dcp_dptx_endpoints", "dcp_dptx_stop", "dcp_dptx_init", "dcp_dptx_shutdown")) + MAIN
     src = tmp_path / "select.c"
     src.write_text(program)
     exe = tmp_path / "select"
