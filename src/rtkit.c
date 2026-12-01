@@ -738,9 +738,9 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
     while (*state != target) {
         if (timeout_expired(report)) {
             /* Only says where the start is: the wait itself is unchanged. */
-            rtkit_printf("%s power wait %#x (now %#x): eps %#x, +%u msgs, last %#02x %lx\n",
-                         name, target, *state, rtk->epmap[0], rtk->rx_count - rx_start,
-                         rtk->last_rx.msg1, rtk->last_rx.msg0);
+            rtkit_printf("%s power wait %#x (now %#x): eps %#x, +%u msgs, last %#02x %lx\n", name,
+                         target, *state, rtk->epmap[0], rtk->rx_count - rx_start, rtk->last_rx.msg1,
+                         rtk->last_rx.msg0);
             report = timeout_calculate(RTKIT_WAIT_REPORT_EVERY_US);
         }
 
