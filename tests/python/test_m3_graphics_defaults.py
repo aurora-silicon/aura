@@ -638,8 +638,9 @@ def test_the_j516c_defaults_are_the_switches_the_t6031_entries_read():
     assert "J514C_BRINGUP" not in (ROOT / "Makefile").read_text()
     assert 'm3_max_switches[] = {"asahi,t6031-dcp", "asahi,t6031-gpu", NULL};' in kboot
     display = between(handoff, "static const struct dcp_soc dcp_soc_t6031 = {", "};")
-    assert '.optin = "asahi,t6031-dcp",' in display and ".board_gate = true," in display
-    assert 'dcp_boards_t6031[] = {"apple,j514c", "apple,j516c", NULL};' in handoff
+    assert '.optin = "asahi,t6031-dcp",' in display and ".chip_gate = true," in display
+    # no board list: every T6031 board whose ADT describes the display block is admitted
+    assert ".boards =" not in display and "dcp_boards_t6031" not in handoff
     assert '{"apple,t6031", m3_max_boards, m3_max_switches, false, m3_max_graphics},' in kboot
     soc = between(gpu, "static const struct g15_soc g15_soc_t6031 = {", "};")
     assert '.optin = "asahi,t6031-gpu",' in soc
