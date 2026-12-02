@@ -1136,6 +1136,21 @@ static void s2r_hook_range(const char *what, u64 base, u64 size)
 /* Validated, aligned discovery apertures only. Unlike the legacy block mapper, this preserves
  * a partial last page using hv_map_hook's 4-byte L4 granularity. No access outside the ADT range
  * is routed to our hook, and mapping a range does not read its registers. */
+/* lab M2-ANE-272: the ANE trace hooks windows that overlap s2r's pages and hands those accesses here,
+ * so the debug-link domains stay on (KEEPDBG) while the access is also traced. */
+bool sptm_virt_s2r_owns_page(u64 page)
+{
+    for (u32 i = 0; i < sptm_virt_s2r_pages; i++)
+        if (s2r_pages[i].page == page)
+            return true;
+    return false;
+}
+
+bool sptm_virt_s2r_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    return s2r_hook(ctx, addr, val, write, width);
+}
+
 static bool s2r_hook_capture(const struct s2r_trace_blk *b)
 {
     for (u64 page = b->base; page < b->base + b->size; page += 0x4000) {

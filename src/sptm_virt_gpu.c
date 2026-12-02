@@ -198,6 +198,14 @@ static bool gpu_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
 {
     if ((sptm_virt_flags & SPTM_VIRT_ANE_TRACE) && sptm_virt_gpu_head + 2 >= sptm_virt_gpu_nrec)
         gpu_park(ctx, "the bounded ANE trace ring is full");
+    /* lab M2-ANE-272: a page s2r owns (the debug-link PMGR page) keeps its s2r handling. */
+    if ((sptm_virt_flags & SPTM_VIRT_ANE_TRACE) && width < 4 &&
+        sptm_virt_s2r_owns_page(addr & ~0x3fffUL)) {
+        if (!sptm_virt_s2r_hook(ctx, addr, val, write, width))
+            return false;
+        gpu_note(ctx, addr, *val, write, width);
+        return true;
+    }
     u64 now = mrs(CNTPCT_EL0);
 
     if (!gpu_first_t) {

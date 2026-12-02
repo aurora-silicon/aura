@@ -178,4 +178,8 @@ static inline bool sptm_virt_s2r_usb_yield(u32 us)
 
 #endif
 
+struct exc_info;
+bool sptm_virt_s2r_owns_page(u64 page);
+bool sptm_virt_s2r_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
+
 #endif
