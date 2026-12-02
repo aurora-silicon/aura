@@ -19,7 +19,7 @@ def test_optional_initramfs(tmp_path):
 typedef uint8_t u8;
 #define CHAINLOADING 1
 #define T8140 0x8140
-#define BOOT_SPEC_MAX 1024
+#include "boot_spec.c"
 struct kernel_header { int unused; };
 static struct kernel_header image;
 static char tree, trial_tree, archive[] = "070701";
@@ -103,6 +103,7 @@ int main(void)
     loaded = 0;
     assert(boot_storage_load("esp;image;dtb;", &kernel, &dtb) == -1);
     assert(boot_storage_load("esp;image;dtb;-;extra", &kernel, &dtb) == -1);
+    assert(boot_storage_load("esp;image;dtb;initrd;vendorfw.cpio", &kernel, &dtb) == -1);
     assert(loaded == 0);
 
     /* A trial boots its files once and is recorded in chosen. */
@@ -133,7 +134,8 @@ int main(void)
 }
 '''
     binary = tmp_path / "boot-storage-initrd"
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                    "-x", "c", "-", "-o", str(binary)],
+    src = Path(__file__).resolve().parents[2] / "src"
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DBOOT_SPEC_HOST",
+                    f"-I{src}", "-x", "c", "-", "-o", str(binary)],
                    input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)
