@@ -864,6 +864,54 @@ int cpufreq_t8142_raise_ecpu(u32 state)
     }
     return 0;
 }
+
+/*
+ * J516c (T6031 / Mac15,9) Windows boot frequency setup: iBoot hands off all three
+ * clusters (ECPU0, PCPU0, PCPU1) at P1 (~1.02 / 1.09 GHz). Initialize cluster
+ * features (including hardware ppt-thrtl / llc-thrtl / amx-thrtl) via cpufreq_init()
+ * (ECPU0 -> P5 2484 MHz, PCPU0/1 -> P6 2172 MHz), then step PCPU0 and PCPU1 smoothly
+ * to P14 (3516 MHz, 1080 mV nominal tier, well below the 1200 mV 4.05 GHz turbo tier).
+ */
+#define T6031_WINDOWS_PCPU_TARGET 14u
+
+int cpufreq_t6031_windows_boot(void)
+{
+    if (chip_id != T6031)
+        return -1;
+
+    if (cpufreq_init()) {
+        printf("cpufreq: T6031 cpufreq_init() failed\n");
+        return -1;
+    }
+
+    for (unsigned int i = 0; t6031_clusters[i].base; i++) {
+        const struct cluster_t *c = &t6031_clusters[i];
+        if (!c->pcluster)
+            continue;
+        for (u32 ps = c->default_pstate + 1u; ps <= T6031_WINDOWS_PCPU_TARGET; ps++) {
+            if (set_pstate(c, ps)) {
+                printf("cpufreq: T6031 %s failed stepping to P%u\n", c->name, ps);
+                return -1;
+            }
+        }
+        u64 after = read64(c->base + CLUSTER_PSTATE);
+        if (pstate_reg_to_pstate(after) != T6031_WINDOWS_PCPU_TARGET ||
+            (after & CLUSTER_PSTATE_BUSY)) {
+            printf("cpufreq: T6031 %s command 0x%lx after raising to P%u\n", c->name, after,
+                   T6031_WINDOWS_PCPU_TARGET);
+            return -1;
+        }
+    }
+
+    printf("cpufreq: T6031 Windows boot states: ECPU0=P%u (0x%lx) PCPU0=P%u (0x%lx) PCPU1=P%u (0x%lx)\n",
+           pstate_reg_to_pstate(read64(t6031_clusters[0].base + CLUSTER_PSTATE)),
+           read64(t6031_clusters[0].base + CLUSTER_PSTATE),
+           pstate_reg_to_pstate(read64(t6031_clusters[1].base + CLUSTER_PSTATE)),
+           read64(t6031_clusters[1].base + CLUSTER_PSTATE),
+           pstate_reg_to_pstate(read64(t6031_clusters[2].base + CLUSTER_PSTATE)),
+           read64(t6031_clusters[2].base + CLUSTER_PSTATE));
+    return 0;
+}
 #endif
 
 /*
