@@ -639,7 +639,18 @@ static void smp_s2r_pcie_reinit(void)
 
     if (wdt_s2r_guard_enter(&guard, S2R_PCIE_WDT_SECONDS))
         reboot();
-    int ret = pmgr_adt_power_enable("/arm-io/ans");
+    int ret = 0;
+    if (chip_id == T6020) {
+        /*
+         * After SLP_S2R, power-gate /arm-io/apcie domains in reverse ADT order before
+         * pcie_reinit_after_sleep() brings them back up cleanly. Skip /arm-io/ans here:
+         * Linux's nvme-apple driver handles ANS2 reset and cold start on resume.
+         */
+        pmgr_adt_power_off_reverse("/arm-io/apcie");
+        udelay(2000);
+    } else {
+        ret = pmgr_adt_power_enable("/arm-io/ans");
+    }
     if (!ret)
         ret = pcie_reinit_after_sleep();
     if (ret)
@@ -674,15 +685,34 @@ void smp_s2r_return_to_os(void)
 
     smp_s2r_pcie_reinit();
 
+    /*
+     * On unlocked-RVBAR SoCs (e.g. T6020), SLP_S2R resets secondary RVBARs to
+     * their power-on defaults: point them back at _vectors_start before the OS
+     * brings secondary CPUs online again.
+     */
+    if (cpu_features->apple_sysregs_unlocked) {
+        u64 target = (u64)_vectors_start;
+        for (int i = 0; i < MAX_CPUS; i++) {
+            const struct cpu_info *cpu = &cpu_info[i];
+            if (i == boot_cpu_idx || !cpu->valid)
+                continue;
+            if (!(read64(cpu->impl_reg) & RVBAR_LOCK))
+                write64(cpu->impl_reg, target);
+        }
+        sysop("dsb sy");
+    }
+
     s2r_mailbox.resume_pa = 0;
     s2r_mailbox.resumes++;
     sysop("dsb sy");
 
-    /* cpu_reset enabled I-cache; restore MMU+caches-off handoff state for the OS. */
-    if (in_el2())
+    /* Restore MMU+caches-off and clean EL2 handoff state (API|APK|E2H|RW) for the OS. */
+    if (in_el2()) {
         msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
-    else
+        msr(HCR_EL2, BIT(41) | BIT(40) | BIT(34) | BIT(31));
+    } else {
         msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+    }
     sysop("isb");
 
     ((void (*)(void))entry)();
