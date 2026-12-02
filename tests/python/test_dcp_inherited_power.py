@@ -158,6 +158,8 @@ static bool asc_cpu_running(void *asc) { return true; }
 static u32 asc_cpu_status(void *asc) { return 0; }
 static bool rtkit_boot(void *rtk) { return true; }
 static bool rtkit_boot_timed(void *rtk, u64 us) { return true; }
+static bool rtkit_boot_bounded(void *rtk, u64 us) { return true; }
+#define DCP_IOP_POWER_TIMEOUT_US 6000000
 static bool rtkit_has_owned_buffers(void *rtk) { return false; }
 static void *afk_epic_init(void *rtk) { return &dummy; }
 static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg) { return 0; }
