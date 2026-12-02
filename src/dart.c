@@ -93,6 +93,11 @@
 
 #define DART_MAX_TTBR_COUNT 4
 
+/* A three-table stream translates 42 bits, as Linux's io-pgtable-dart walks a 42-bit input space:
+ * root index bits 41:36, then 35:25 and 35:14 as on a two-table stream. */
+#define DART_THREE_TABLE_IOVA_MASK    GENMASK(41, 0)
+#define DART_THREE_TABLE_ROOT_ENTRIES 64
+
 #define DART_GEN3_PTE_OFFSET GENMASK(37, 10)
 #define DART_GEN3_ROUTE      0x4604
 
@@ -132,6 +137,9 @@ struct dart_dev {
     bool locked;
     bool keep;
     bool legacy_mutable;
+    /* The stream walks three tables (T8110 TCR four-level, counting the TTBR level): the root is
+     * indexed by IOVA bits 41:36 and points to tables indexed by bits 35:25. */
+    bool three_tables;
     uintptr_t regs;
     u8 device;
     enum dart_type_t type;
@@ -172,6 +180,69 @@ static bool dart_is_tracked_legacy_l2(const u64 *l2)
             return true;
     }
     return false;
+}
+
+/*
+ * The table indexed by IOVA bits 35:25 under top-level entry @top: the TTBR's root for a
+ * two-table stream, or the table the root's entry @top points to for a three-table one. With
+ * @create, a missing one under a three-table root is allocated, recorded for reservation (the root
+ * outlives this handle) and published. NULL if there is none.
+ */
+static u64 *dart_l1_at(dart_dev_t *dart, u32 top, bool create)
+{
+    if (!dart->three_tables)
+        return (int)top < dart->params->ttbr_count ? dart->l1[top] : NULL;
+    if (top >= DART_THREE_TABLE_ROOT_ENTRIES || !dart->l1[0])
+        return NULL;
+
+    u64 *entry = &dart->l1[0][top];
+    if (*entry & DART_PTE_VALID)
+        return (u64 *)(FIELD_GET(dart->params->offset_mask, *entry) << DART_PTE_OFFSET_SHIFT);
+    if (!create)
+        return NULL;
+    if (legacy_l2_count >= LEGACY_L2_MAX_PAGES) {
+        printf("dart[%lx %u]: table pool full (%zu/%d) root[%u]\n", dart->regs, dart->device,
+               legacy_l2_count, LEGACY_L2_MAX_PAGES, top);
+        return NULL;
+    }
+    u64 *tbl = memalign(SZ_16K, SZ_16K);
+    if (!tbl)
+        return NULL;
+    u64 offset = FIELD_PREP(dart->params->offset_mask, ((u64)tbl) >> DART_PTE_OFFSET_SHIFT);
+    if ((FIELD_GET(dart->params->offset_mask, offset) << DART_PTE_OFFSET_SHIFT) != (u64)tbl) {
+        free(tbl);
+        return NULL;
+    }
+    memset(tbl, 0, SZ_16K);
+    legacy_l2_pages[legacy_l2_count++] = (u64)tbl;
+    dma_wmb();
+    *entry = offset | DART_PTE_VALID;
+    return tbl;
+}
+
+/* The top-level entry for @iova: its TTBR on a two-table stream (bits 37:36), its root index on a
+ * three-table one (bits 41:36; nothing above them). */
+static bool dart_top_index(dart_dev_t *dart, uintptr_t iova, u32 *top)
+{
+    if (dart->three_tables) {
+        if (iova & ~DART_THREE_TABLE_IOVA_MASK)
+            return false;
+        *top = iova >> 36;
+        return true;
+    }
+    *top = (iova >> 36) & 0x3;
+    return true;
+}
+
+static u32 dart_top_count(dart_dev_t *dart)
+{
+    return dart->three_tables ? DART_THREE_TABLE_ROOT_ENTRIES : (u32)dart->params->ttbr_count;
+}
+
+/* The IOVA bits this stream's tables translate. */
+u64 dart_iova_mask(dart_dev_t *dart)
+{
+    return dart && dart->three_tables ? DART_THREE_TABLE_IOVA_MASK : GENMASK(35, 0);
 }
 
 /* On T8152 a locked Gen3 stream keeps its configuration (TTBR/TCR/stream
@@ -533,6 +604,9 @@ dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t
                 dart->l1[i] =
                     (u64 *)(FIELD_GET(dart->params->ttbr_addr, ttbr) << dart->params->ttbr_shift);
         }
+        /* Tables taken over as they are are walked the way the stream's TCR says. */
+        dart->three_tables =
+            type == DART_T8110 && (read32(DART_TCR(dart)) & DART_T8110_TCR_FOUR_LEVEL);
     }
 
     for (int i = 0; i < dart->params->ttbr_count; i++) {
@@ -630,8 +704,18 @@ dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_
             printf("dart: unexpected length of vm-base property: %u\n", len);
         }
     }
-    if (dart->locked)
+    /* A two-table walk covers 36 bits; a high vm-base is a tag the tables never see. A
+     * three-table stream translates the whole 42-bit address. */
+    if (dart->locked && !dart->three_tables)
         dart->vm_base &= (1LLU << 36) - 1;
+    if (dart->three_tables) {
+        dart->vm_base &= DART_THREE_TABLE_IOVA_MASK;
+        int valid = 0;
+        for (u32 i = 0; i < DART_THREE_TABLE_ROOT_ENTRIES; i++)
+            valid += !!(dart->l1[0] && (dart->l1[0][i] & DART_PTE_VALID));
+        printf("dart: %s: three-table stream, vm-base 0x%lx, %d root entr%s\n", path, dart->vm_base,
+               valid, valid == 1 ? "y" : "ies");
+    }
 
     return dart;
 }
@@ -1106,7 +1190,8 @@ int dart_collect_inherited_t8110(uintptr_t base, u64 dram_base, u64 dram_size, u
 
 int dart_setup_pt_region(dart_dev_t *dart, const char *path, int device, u64 vm_base)
 {
-    if (dart->failed || (dart->locked && !dart_locked_pt_writable(dart)))
+    /* The pt-region preallocation describes tables under a two-table root. */
+    if (dart->failed || dart->three_tables || (dart->locked && !dart_locked_pt_writable(dart)))
         return -1;
 
     int node = adt_path_offset(adt, path);
@@ -1193,17 +1278,18 @@ int dart_setup_pt_region(dart_dev_t *dart, const char *path, int device, u64 vm_
     return 0;
 }
 
+/* @idx: the top-level entry above bit 11, the index for IOVA bits 35:25 below it. */
 static u64 *dart_get_l2(dart_dev_t *dart, u32 idx)
 {
-    int ttbr = idx >> 11;
+    u32 ttbr = idx >> 11;
     idx &= 0x7ff;
 
-    if (ttbr >= dart->params->ttbr_count || !dart->l1[ttbr])
+    u64 *l1 = dart_l1_at(dart, ttbr, true);
+    if (!l1)
         return NULL;
 
-    if (dart->l1[ttbr][idx] & DART_PTE_VALID) {
-        u64 off = FIELD_GET(dart->params->offset_mask, dart->l1[ttbr][idx])
-                  << DART_PTE_OFFSET_SHIFT;
+    if (l1[idx] & DART_PTE_VALID) {
+        u64 off = FIELD_GET(dart->params->offset_mask, l1[idx]) << DART_PTE_OFFSET_SHIFT;
         return (u64 *)off;
     }
 
@@ -1229,17 +1315,19 @@ static u64 *dart_get_l2(dart_dev_t *dart, u32 idx)
 
     if (track_l2)
         legacy_l2_pages[legacy_l2_count++] = (u64)tbl;
-    dart->l1[ttbr][idx] = offset | DART_PTE_VALID;
+    l1[idx] = offset | DART_PTE_VALID;
 
     return tbl;
 }
 
 static int dart_map_page(dart_dev_t *dart, uintptr_t iova, uintptr_t paddr, u32 flags)
 {
-    u32 l1_index = (iova >> 25) & 0x1fff;
+    u32 top;
     u32 l2_index = (iova >> 14) & 0x7ff;
 
-    u64 *l2 = dart_get_l2(dart, l1_index);
+    u64 *l2 = dart_top_index(dart, iova, &top)
+                  ? dart_get_l2(dart, (top << 11) | ((iova >> 25) & 0x7ff))
+                  : NULL;
     if (!l2) {
         printf("dart: couldn't create l2 for iova %lx\n", iova);
         return -1;
@@ -1295,13 +1383,16 @@ int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
 
 static void dart_unmap_page(dart_dev_t *dart, uintptr_t iova)
 {
-    u32 ttbr = (iova >> 36) & 0x3;
+    u32 ttbr;
     u32 l1_index = (iova >> 25) & 0x7ff;
     u32 l2_index = (iova >> 14) & 0x7ff;
 
-    if (ttbr >= (u32)dart->params->ttbr_count || !dart->l1[ttbr])
+    if (!dart_top_index(dart, iova, &ttbr))
         return;
-    u64 entry = dart->l1[ttbr][l1_index];
+    u64 *l1 = dart_l1_at(dart, ttbr, false);
+    if (!l1)
+        return;
+    u64 entry = l1[l1_index];
     if (!(entry & DART_PTE_VALID))
         return;
 
@@ -1349,12 +1440,15 @@ void dart_free_l2(dart_dev_t *dart, uintptr_t iova)
         return;
     }
 
-    u32 ttbr = (iova >> 36) & 0x3;
+    u32 ttbr;
     u32 l1_index = (iova >> 25) & 0x7ff;
 
-    if (ttbr >= (u32)dart->params->ttbr_count || !dart->l1[ttbr])
+    if (!dart_top_index(dart, iova, &ttbr))
         return;
-    u64 entry = dart->l1[ttbr][l1_index];
+    u64 *l1 = dart_l1_at(dart, ttbr, false);
+    if (!l1)
+        return;
+    u64 entry = l1[l1_index];
     if (!(entry & DART_PTE_VALID))
         return;
 
@@ -1372,29 +1466,30 @@ void dart_free_l2(dart_dev_t *dart, uintptr_t iova)
      * the ones dart_get_l2() allocated are ours to release. */
     if (dart->locked && !is_heap(l2))
         return;
-    dart->l1[ttbr][l1_index] = 0;
+    l1[l1_index] = 0;
     dart_untrack_legacy_l2(l2);
     free(l2);
 }
 
 static void *dart_translate_internal(dart_dev_t *dart, uintptr_t iova, int silent)
 {
-    u32 ttbr = (iova >> 36) & 0x3;
+    u32 ttbr;
     u32 l1_index = (iova >> 25) & 0x7ff;
 
-    if (!dart->params || (int)ttbr >= dart->params->ttbr_count) {
+    if (!dart->params || !dart_top_index(dart, iova, &ttbr) || ttbr >= dart_top_count(dart)) {
         if (!silent)
-            printf("dart[%lx %u]: ttbr out of range: %d\n", dart->regs, dart->device, ttbr);
+            printf("dart[%lx %u]: iova %lx is out of range\n", dart->regs, dart->device, iova);
         return NULL;
     }
 
-    if (!dart->l1[ttbr]) {
+    u64 *l1 = dart_l1_at(dart, ttbr, false);
+    if (!l1) {
         if (!silent)
             printf("dart[%lx %u]: l1[%u] is not set\n", dart->regs, dart->device, ttbr);
         return NULL;
     }
 
-    if (!(dart->l1[ttbr][l1_index] & DART_PTE_VALID)) {
+    if (!(l1[l1_index] & DART_PTE_VALID)) {
         if (!silent)
             printf("dart[%lx %u]: l1 translation failure %x %lx\n", dart->regs, dart->device,
                    l1_index, iova);
@@ -1402,8 +1497,7 @@ static void *dart_translate_internal(dart_dev_t *dart, uintptr_t iova, int silen
     }
 
     u32 l2_index = (iova >> 14) & 0x7ff;
-    u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, dart->l1[ttbr][l1_index])
-                      << DART_PTE_OFFSET_SHIFT);
+    u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, l1[l1_index]) << DART_PTE_OFFSET_SHIFT);
 
     if (!(l2[l2_index] & DART_PTE_VALID)) {
         if (!silent)
@@ -1547,22 +1641,23 @@ int dart_walk_locked_t8110(uintptr_t base, u64 size, u8 sid, u64 dram_base, u64 
 
 u64 dart_search(dart_dev_t *dart, void *paddr)
 {
-    for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
-        if (!dart->l1[ttbr])
+    for (u32 ttbr = 0; ttbr < dart_top_count(dart); ++ttbr) {
+        u64 *l1 = dart_l1_at(dart, ttbr, false);
+        if (!l1)
             continue;
-        for (u32 l1_index = 0; l1_index < 0x7ff; l1_index++) {
-            if (!(dart->l1[ttbr][l1_index] & DART_PTE_VALID))
+        for (u32 l1_index = 0; l1_index < 2048; l1_index++) {
+            if (!(l1[l1_index] & DART_PTE_VALID))
                 continue;
 
-            u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, dart->l1[ttbr][l1_index])
+            u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, l1[l1_index])
                               << DART_PTE_OFFSET_SHIFT);
-            for (u32 l2_index = 0; l2_index < 0x7ff; l2_index++) {
+            for (u32 l2_index = 0; l2_index < 2048; l2_index++) {
                 if (!(l2[l2_index] & DART_PTE_VALID))
                     continue;
                 u64 *dst = (u64 *)(FIELD_GET(dart->params->offset_mask, l2[l2_index])
                                    << DART_PTE_OFFSET_SHIFT);
                 if (dst == paddr) {
-                    u64 iova = ((u64)ttbr << 36) | ((u64)l1_index << 25) | (l2_index << 14);
+                    u64 iova = ((u64)ttbr << 36) | ((u64)l1_index << 25) | ((u64)l2_index << 14);
                     if (dart->type == DART_GEN3)
                         iova |= dart->vm_base & ~GENMASK(35, 0);
                     return iova;
@@ -1579,14 +1674,15 @@ u64 dart_search_range(dart_dev_t *dart, u64 paddr, size_t len)
     if (!len || (paddr & (SZ_16K - 1)) || paddr > UINT64_MAX - len)
         return DART_PTR_ERR;
 
-    for (int ttbr = 0; ttbr < dart->params->ttbr_count; ttbr++) {
-        if (!dart->l1[ttbr])
+    for (u32 ttbr = 0; ttbr < dart_top_count(dart); ttbr++) {
+        u64 *table = dart_l1_at(dart, ttbr, false);
+        if (!table)
             continue;
         for (u32 l1 = 0; l1 < 2048; l1++) {
-            if (!(dart->l1[ttbr][l1] & DART_PTE_VALID))
+            if (!(table[l1] & DART_PTE_VALID))
                 continue;
-            u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, dart->l1[ttbr][l1])
-                              << DART_PTE_OFFSET_SHIFT);
+            u64 *l2 =
+                (u64 *)(FIELD_GET(dart->params->offset_mask, table[l1]) << DART_PTE_OFFSET_SHIFT);
             for (u32 page = 0; page < 2048; page++) {
                 if (!(l2[page] & DART_PTE_VALID))
                     continue;
@@ -1649,11 +1745,12 @@ static bool dart_release_locked_l2(dart_dev_t *dart)
     bool unlinked = false;
     bool kept_untracked = false;
 
-    for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
-        if (!dart->l1[ttbr])
+    for (u32 ttbr = 0; ttbr < dart_top_count(dart); ++ttbr) {
+        u64 *l1 = dart_l1_at(dart, ttbr, false);
+        if (!l1)
             continue;
         for (int i = 0; i < SZ_16K / 8; ++i) {
-            u64 entry = dart->l1[ttbr][i];
+            u64 entry = l1[i];
             if (!(entry & DART_PTE_VALID))
                 continue;
             u64 *l2 = (u64 *)(FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT);
@@ -1684,7 +1781,7 @@ static bool dart_release_locked_l2(dart_dev_t *dart)
                 }
                 continue;
             }
-            dart->l1[ttbr][i] = 0;
+            l1[i] = 0;
             batch[nbatch++] = l2;
             if (nbatch == sizeof(batch) / sizeof(batch[0])) {
                 dart->params->tlb_invalidate(dart);

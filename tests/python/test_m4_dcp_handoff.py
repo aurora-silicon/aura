@@ -43,6 +43,7 @@ def test_m4_dcp_handoff_follows_the_firmware_and_the_panel(tmp_path):
         function(kboot, "dt_reserve_asc_segments_at") + function(kboot, "dt_reserve_asc_segments") + function(kboot, "dt_reserve_asc_firmware") +
         maps + function(kboot, "j713_display_page") + function(kboot, "dt_set_j713_display_maps") +
         function(kboot, "dt_dcp_is_hdmi", "static bool ") +
+        function(kboot, "dt_has_piodma_alias", "static bool ") +
         hdmi_maps + function(kboot, "dt_set_hdmi_display_maps") +
         function(kboot, "dt_display_transaction") +
         function(kboot, "dt_dcp_fw_clocks", "static bool ") + clocks + ready_define +
@@ -109,7 +110,7 @@ struct board {
     const char *name, *uuid;
     u64 dram_size;
     int external; /* /arm-io/disp0: 0 internal, 1 "external" present, -1 no node */
-    bool native;  /* the DT asks for PIODMA and scanout (t8132-laptop.dtsi) */
+    bool native;  /* the DT names PIODMA and asks for scanout (t8132-laptop.dtsi) */
     unsigned count;
     struct adt_segment_ranges segs[7];
     bool hdmi;    /* the DT's DCP has apple,connector-type = "HDMI-A" */
@@ -325,7 +326,9 @@ static void world(const struct board *board, enum fw_version fw)
     assert(!fdt_setprop_string(dt, aliases, "dcp", "/soc/dcp@30ae00000"));
     assert(!fdt_setprop_string(dt, aliases, "disp0", b.hdmi ? "/display-subsystem" :
                                                            "/soc/display-subsystem"));
-    assert(!fdt_setprop_string(dt, aliases, "disp0_piodma", "/soc/dcp@30ae00000/piodma"));
+    /* t8132-laptop.dtsi names PIODMA; the HDMI frontend cases keep the alias as before. */
+    if (b.native || b.hdmi)
+        assert(!fdt_setprop_string(dt, aliases, "disp0_piodma", "/soc/dcp@30ae00000/piodma"));
 }
 static void save(const char *name)
 {
@@ -569,6 +572,18 @@ int main(int argc, char **argv)
     imac.name = "j624";
     imac.native = false;
     handed_over(&imac, V26_6_2, false);
+    /* PIODMA follows the tree's PIODMA device, not a board-named request property. */
+    world(&j604, V26_6_2);
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "dcp"), "apple,j713-native-piodma"));
+    assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_COMPLETE);
+    assert(walks == 2 && status_is("/soc/dcp@30ae00000/piodma", "okay") &&
+           fdt_getprop(dt, fdt_path_offset(dt, "disp0_piodma"), "apple,j713-inherited-mappings",
+                       NULL));
+    world(&j604, V26_6_2);
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "disp0_piodma"));
+    assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_NONE);
+    assert(!walks && status_is("/soc/dcp@30ae00000/piodma", "disabled") &&
+           status_is("/soc/iommu@30a300000", "disabled"));
     struct board pro = j604;
     pro.name = "j604-27.2";
     pro.uuid = stub.uuid;
@@ -706,9 +721,7 @@ int main(int argc, char **argv)
     broken = mini; broken.segs[5].phys = 0x20000000000UL;
     world(&broken, V26_6_2); refused();
 
-    /* Not a T8132, or not its DCP. */
-    world(&j713, V26_6_2); chip_id = T8122; refused();
-    world(&j604, V26_6_2); chip_id = T8122; refused();
+    /* Not a T8132 DCP: the tree's compatible decides (the caller dispatches on the SoC). */
     world(&j715, V26_6_2);
     assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "dcp"), "compatible", "apple,t8122-dcp"));
     refused();

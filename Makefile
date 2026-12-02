@@ -108,6 +108,12 @@ ifeq ($(BRINGUP),1)
 CFG += BRINGUP
 endif
 
+# Proxy-only Stage 1 images can run headless. This selects display.c's existing
+# NO_DISPLAY path without changing the default or any installed boot image.
+ifeq ($(NO_DISPLAY),1)
+CFG += NO_DISPLAY
+endif
+
 ifeq ($(CHAINLOADING),1)
 CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
@@ -121,8 +127,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
-# Keep the ESP Stage 2 below the DCP log buffer with GNU ld 2.42 too.
-export CARGO_PROFILE_RELEASE_LTO ?= thin
+# Save room in ESP Stage 2 when GNU ld 2.42 leaves the relocations unpacked.
+export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
 # Stage 1 (a CHAINLOADING=1 image without ESP_STAGE2=1) starts no DCP by
@@ -280,6 +286,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 OBJECTS := \
 	boot_storage.o \
+	boot_spec.o \
 	adt.o \
 	adt_gpio.o \
 	afk.o \
@@ -297,7 +304,7 @@ OBJECTS := \
 	dcp_iboot.o \
 	debugport.o \
 	devicetree.o \
-	display.o \
+	display.o display_route.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \

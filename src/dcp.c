@@ -23,8 +23,9 @@ struct adt_function_smc_gpio {
     u32 unk;
 };
 
-/* T8152 encodes the pcon power enable as pKW8("pcIO", lo, hi): an eight-byte
- * SMC write of (hi << 32) | lo | level. */
+/* The pcon power enable can also be pKW8("pcIO", lo, hi): an eight-byte SMC
+ * write of (hi << 32) | lo | level (t8152 J873, t6050 J873s ADTs). The pKW4
+ * form above (t8132, t6040, t6041 ADTs) names an SMC GPIO key instead. */
 struct adt_function_smc_pw8 {
     u32 phandle;
     char four_cc[4];
@@ -39,6 +40,17 @@ struct adt_function_smc_pw8 {
  * inside the 178 s boot watchdog.
  */
 #define DCP_IOP_POWER_TIMEOUT_US (6 * USEC_PER_SEC)
+
+/* The ADT stores the function name byte-reversed: "pKW8" reads "8WKp". */
+static const struct adt_function_smc_pw8 *dcp_adt_pw8(int node, const char *name)
+{
+    u32 size;
+    const struct adt_function_smc_pw8 *fn = adt_getprop(adt, node, name, &size);
+
+    if (!fn || size != sizeof(*fn) || memcmp(fn->four_cc, "8WKp", 4))
+        return NULL;
+    return fn;
+}
 
 /* T8152 PMGR2 PSD service blocks (as in t8152-j873-gpu.dtsi): request at
  * +0x90, acknowledge bit 0 at +0xbc, state at +0x80 (read after the ACK)
@@ -75,6 +87,10 @@ u32 t8152_psd_state(u32 service)
 
 static char dcp_pmgr_dev[16] = "DISP0_CPU0";
 static u32 dcp_die;
+
+/* Set when the last dcp_init() found its DCP's CPU domain left under hardware control: the boot
+ * loader started that DCP, so its power state is not written and it is not reset. */
+static bool dcp_power_inherited;
 
 /* Set when a DCP did not stop. Its buffers and mappings are kept, and the next
  * stage must not be entered while the firmware may still use them. */
@@ -138,6 +154,7 @@ static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
             printf("dcp: failed to find dp2hdmi-gpio node '%s'\n", cfg->dp2hdmi_gpio);
             return -1;
         }
+        dcp->dp2hdmi = true;
         int hpd = adt_gpio_function_pin(adt, node, "function-hdmi_hpd", &dcp->hpd_pin);
         dcp->hpd_on_ap = hpd <= 0;
         if (hpd)
@@ -145,22 +162,22 @@ static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
         if (hpd < 0)
             printf("dcp: function-hdmi_hpd is not an AP gpio pin, its level stays unread\n");
         struct adt_function_smc_gpio dp2hdmi_pwr, hdmi_pwr;
-        u32 pw8_size;
+        /* Take the SMC key-write path when the ADT function says pKW8, on any chip. */
         const struct adt_function_smc_pw8 *pw8_dp2hdmi =
-            adt_getprop(adt, node, "function-dp2hdmi_pwr_en", &pw8_size);
+            dcp_adt_pw8(node, "function-dp2hdmi_pwr_en");
 
-        if (chip_id == T8152 && pw8_dp2hdmi && pw8_size == sizeof(*pw8_dp2hdmi)) {
-            u32 hdmi_size;
-            const struct adt_function_smc_pw8 *pw8_hdmi =
-                adt_getprop(adt, node, "function-hdmi_pwr_en", &hdmi_size);
+        if (pw8_dp2hdmi) {
+            const struct adt_function_smc_pw8 *pw8_hdmi = dcp_adt_pw8(node, "function-hdmi_pwr_en");
             smc_dev_t *smc = smc_init();
             if (smc) {
                 int r1 = smc_write_u64(smc, pw8_dp2hdmi->key,
                                        ((u64)pw8_dp2hdmi->hi << 32) | pw8_dp2hdmi->lo | 1);
                 int r2 = -1;
-                if (pw8_hdmi && hdmi_size == sizeof(*pw8_hdmi))
+                if (pw8_hdmi)
                     r2 = smc_write_u64(smc, pw8_hdmi->key,
                                        ((u64)pw8_hdmi->hi << 32) | pw8_hdmi->lo | 1);
+                else
+                    printf("dcp: function-hdmi_pwr_en is not a pKW8 like dp2hdmi_pwr_en\n");
                 if (r1 || r2)
                     printf("dcp: pcon power failed: dp2hdmi=%d hdmi=%d\n", r1, r2);
                 smc_shutdown(smc);
@@ -349,11 +366,19 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
     u32 sid;
 
     dcp_init_quiesced = false;
+    dcp_power_inherited = false;
 
     if (cfg && cfg->dptx_phy[0]) {
         strncpy(dcp_pmgr_dev, cfg->pmgr_dev, sizeof(dcp_pmgr_dev));
         dcp_die = cfg->die;
-        if (pmgr_adt_power_enable(cfg->dcp) < 0) {
+        /* A DCP the boot loader started has its CPU domain targeted on with AUTO_ENABLE, the
+         * hardware gating it while the controller idles. Taking that domain over (clearing
+         * AUTO_ENABLE, or a reset) raises an asynchronous SError, so leave it as it is. */
+        dcp_power_inherited = pmgr_power_is_auto(dcp_die, dcp_pmgr_dev) == 1;
+        if (dcp_power_inherited) {
+            printf("dcp: %s: %s left on under hardware control; keeping its power state\n",
+                   cfg->dcp, dcp_pmgr_dev);
+        } else if (pmgr_adt_power_enable(cfg->dcp) < 0) {
             pmgr_power_on(dcp_die, cfg->pmgr_dev);
             if (!strcmp(cfg->dcp, "/arm-io/dcpext"))
                 pmgr_adt_power_enable("/arm-io/dispext0");
@@ -420,7 +445,7 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         printf("dcp: failed to create firmware mappings\n");
         goto out_iovad;
     }
-    if (ret > 0) {
+    if (ret > 0 && !dcp_power_inherited) {
         pmgr_reset(dcp_die, dcp_pmgr_dev);
     }
 
@@ -435,6 +460,9 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         printf("dcp: failed to initialize RTKit\n");
         goto out_iovad;
     }
+
+    printf("dcp: starting RTKit on %s (CPU %s, status 0x%x)\n", cfg->dcp,
+           asc_cpu_running(dcp->asc) ? "started" : "stopped", asc_cpu_status(dcp->asc));
 
     /*
      * Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. On the legacy mailbox
@@ -586,7 +614,7 @@ int dcp_shutdown(dcp_dev_t *dcp, bool sleep)
         dcp_mark_running();
         return -1;
     }
-    if (sleep)
+    if (sleep && !dcp_power_inherited)
         pmgr_reset(dcp_die, dcp_pmgr_dev);
     rtkit_free(dcp->rtkit);
     dart_shutdown(dcp->dart_disp);
