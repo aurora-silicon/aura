@@ -5842,11 +5842,11 @@ static int dt_set_ave_dapf(void)
 /*
  * Neural Engines run firmware that iBoot preloads into DRAM below the OS: /arm-io/ane0 or
  * /arm-io/ane is pre-loaded, with exactly a __TEXT and a __DATA segment range. Reserve both
- * segments no-map and give them to the ANE node as its "firmware-text" and "firmware-data" memory regions, with the
- * device addresses the firmware runs them at (their remap addresses) as apple,firmware-iovas. A DT
- * that describes the two regions as placeholders gets them filled in place, renamed to their
- * physical addresses and enabled; a DT without them gets them added. The node's status is left as
- * the DT has it, except that a node whose preload cannot be handed over is
+ * segments no-map and give them to the ANE node as its "firmware-text" and "firmware-data" memory
+ * regions, with the device addresses the firmware runs them at (their remap addresses) as
+ * apple,firmware-iovas. A DT that describes the two regions as placeholders gets them filled in
+ * place, renamed to their physical addresses and enabled; a DT without them gets them added. The
+ * node's status is left as the DT has it, except that a node whose preload cannot be handed over is
  * disabled. The M2 (T8112) ANE also has a disk-loaded path for the macOS 13.5 firmware, so its
  * handoff is optional: it is published only on bare metal, together with the cold-boot marker
  * and apple,firmware-preloaded on the node, and otherwise leaves the FDT untouched.
