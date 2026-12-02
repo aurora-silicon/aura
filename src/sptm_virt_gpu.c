@@ -309,7 +309,7 @@ static void ane_trace_setup(void)
     } nodes[] = {
         {"/arm-io/ane", "ane", ANE_TRACE_MAX_REGS},
         {"/arm-io/dart-ane", "dart-ane", ANE_TRACE_MAX_REGS},
-        {"/arm-io/aic", "aic", 1},
+        /* lab M2-ANE-272: no AIC, its per-interrupt reads would fill the ring during boot. */
     };
     static struct {
         u64 base, size;
