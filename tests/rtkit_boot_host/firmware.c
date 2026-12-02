@@ -29,7 +29,7 @@ u32 chip_id = 0x6050;
 #define PWR_QUIESCED  0x10
 #define EP_OSLOG      8
 #define EP_CRASHLOG   1
-#define BUFFER_REQUEST 1
+#define BUFFER_REQ    1
 #define OSLOG_TYPE(m) ((m) >> 56)
 
 struct fw fw;
@@ -104,8 +104,8 @@ static void fw_receive(const struct asc_message *m)
             if (!(fw.mode & FW_WARM) || !(m->msg0 & EPMAP_DONE))
                 break;
             if (fw.mode & FW_WARM_CRASH) {
-                fw_post(EP_CRASHLOG, TYPE(BUFFER_REQUEST) | ((fw.crashlog_size >> 12) << 44) |
-                                         fw.crashlog);
+                fw_post(EP_CRASHLOG,
+                        TYPE(BUFFER_REQ) | ((fw.crashlog_size >> 12) << 44) | fw.crashlog);
             } else {
                 fw.iop_on = true;
                 fw_post(0, TYPE(IOP_PWR_ACK) | PWR_ON);
