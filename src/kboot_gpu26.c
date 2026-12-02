@@ -91,6 +91,7 @@ struct gpu26_target {
     const char *tag;
     const char *sgx_compat;
     const char *gpu_compat;
+    const char *nub_path;
     u64 fw_va;
     const char *mbox_compat, *mbox_fallback;
     const char *handoff_version;
@@ -100,6 +101,11 @@ struct gpu26_target {
     bool zero_data_flag_3seg; /* __DATA flags in the 3-segment layout (0 on G13, 0x10 on G14/G15) */
     bool sram_optional;
 };
+
+static const char *gpu26_nub_path(const struct gpu26_target *t)
+{
+    return t->nub_path ? t->nub_path : "/arm-io/gfx-asc/iop-gfx-nub";
+}
 
 static const struct gpu26_target t8122_target = {
     .tag = "T8122",
@@ -193,7 +199,7 @@ static int gpu26_read_adt(const struct gpu26_target *t, struct t8122_gpu_fw *fw)
     }
 
     int asc = adt_path_offset(adt, "/arm-io/gfx-asc");
-    int nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub");
+    int nub = adt_path_offset(adt, gpu26_nub_path(t));
     if (asc < 0 || nub < 0)
         bail("ADT: GPU: %s gfx-asc or iop-gfx-nub missing\n", t->tag);
 
@@ -498,7 +504,7 @@ static const struct {
     const char *path, *adt, *dt;
 } gpu26_values[] = {
     {"/arm-io/sgx", "gpu-fast-die0-target", "apple,fast-die0-target"},
-    {"/arm-io/gfx-asc/iop-gfx-nub", "coredump-copy-buffer", "apple,coredump-copy-buffer"},
+    {NULL, "coredump-copy-buffer", "apple,coredump-copy-buffer"},
 };
 
 /*
@@ -520,7 +526,8 @@ static int gpu26_enable(void *dt, void *arg)
     u32 values[ARRAY_SIZE(gpu26_values)];
     size_t first = t->fast_die ? 0 : 1;
     for (size_t i = first; i < ARRAY_SIZE(gpu26_values); i++) {
-        int node = adt_path_offset(adt, gpu26_values[i].path);
+        const char *path = gpu26_values[i].path ? gpu26_values[i].path : gpu26_nub_path(t);
+        int node = adt_path_offset(adt, path);
         u32 len = 0;
         const void *value = node < 0 ? NULL : adt_getprop(adt, node, gpu26_values[i].adt, &len);
         if (!value)
@@ -782,7 +789,7 @@ static int gpu26_reserve_all(void *dt, const struct gpu26_target *t)
     }
 
     /* Both copies of the segment list, in case they disagree. */
-    const char *paths[] = {"/arm-io/gfx-asc", "/arm-io/gfx-asc/iop-gfx-nub"};
+    const char *paths[] = {"/arm-io/gfx-asc", gpu26_nub_path(t)};
     const void *first = NULL;
     u32 first_len = 0;
     for (int p = 0; p < 2; p++) {
@@ -907,6 +914,14 @@ static const struct gpu26_target g14g_target = {
     .mbox_compat = "apple,asc-mailbox-v4",
 };
 
+static const struct gpu26_target g14s_target = {
+    .tag = "G14S",
+    .sgx_compat = "gpu,t6020",
+    .gpu_compat = "apple,agx-t6020",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .mbox_compat = "apple,asc-mailbox-v4",
+};
+
 struct g14g_handoff {
     struct t8122_gpu_fw fw;
     const struct fw_version_info *image;
@@ -968,6 +983,8 @@ int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image)
         target = &g13g_target;
     else if (adt_is_compatible(adt, sgx, g14g_target.sgx_compat))
         target = &g14g_target;
+    else if (adt_is_compatible(adt, sgx, g14s_target.sgx_compat))
+        target = &g14s_target;
     else
         return -1;
 
