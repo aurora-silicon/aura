@@ -337,9 +337,12 @@ def plan_profile(filename):
         require(chip == expected["chip_id"] and model == expected["model"],
                 f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
-    require(cpufreq in ("disabled", "j813-manual-v1"), "unsupported CPU frequency policy")
-    require(cpufreq == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
+    require(cpufreq in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+            "unsupported CPU frequency policy")
+    require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
+    require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
+            "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -485,8 +488,13 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1"), "unsupported CPU frequency policy")
+    require(policy in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+            "unsupported CPU frequency policy")
     if policy == "disabled":
+        return None
+    if policy == "j516c-boot-v1":
+        require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
+                "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
         return None
     require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
             "CPU frequency ownership requires the exact J813 target")

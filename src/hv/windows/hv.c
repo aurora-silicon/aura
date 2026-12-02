@@ -166,7 +166,8 @@ int hv_windows_configure(u64 flags)
         return -1;
     if ((flags & HV_WINDOWS_GUEST_COMPAT) && chip_id != T8142)
         return -1;
-    if ((flags & HV_WINDOWS_CPUFREQ) && (chip_id != T8142 || board_id != 0x24))
+    if ((flags & HV_WINDOWS_CPUFREQ) &&
+        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
         return -1;
     if ((flags & HV_WINDOWS_MTP) &&
         !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
@@ -1343,6 +1344,16 @@ void hv_fb_report(void)
 /* Apply the explicit E boot state once, before any device handoff of guest entry. */
 static bool hv_windows_apply_ecpu(void)
 {
+    if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && chip_id == T6031 && board_id == 0x46) {
+        if (hv_windows_ecpu_attempted)
+            return false;
+        hv_windows_ecpu_attempted = true;
+        if (cpufreq_t6031_windows_boot()) {
+            printf("HV: T6031 boot cpufreq not applied; reset before another session\n");
+            return false;
+        }
+        return true;
+    }
     if (!hv_windows_ecpu_state)
         return true;
     if (hv_windows_ecpu_attempted)
