@@ -78,6 +78,13 @@ void get_device_info(void)
         printf("No chosen node!\n");
     }
 
+    /*
+     * A production boot must publish the layout so Linux can hibernate, without
+     * a test payload line. hib=0 in the payload turns it off. The layout is
+     * still refused later if this chip or this placement cannot have it.
+     */
+    kboot_request_hibernate_layout(true);
+
     printf("\n");
 }
 
@@ -549,10 +556,11 @@ next_stage:
      * before it can pet a watchdog; a step that wedges there would otherwise wait for the power
      * button. Keep WD2 armed in reset mode across the hand-off, as a trial boot does: the kernel's
      * driver finds it running and keeps it fed on a good resume, and a wedged one resets instead.
+     * The layout is on by default and is not itself a resume; only hib=1 keeps the watchdog.
      */
-    else if (kboot_hibernate_layout_requested() && wdt_arm_seconds(WDT_BOOT_SECONDS))
+    else if (kboot_hibernate_resume_boot() && wdt_arm_seconds(WDT_BOOT_SECONDS))
         printf("WDT: could not arm the hibernation-resume watchdog\n");
-    else if (kboot_hibernate_layout_requested())
+    else if (kboot_hibernate_resume_boot())
         printf("WDT: hibernation-resume watchdog armed until the kernel takes it (%u s)\n",
                WDT_BOOT_SECONDS);
     /* A plain boot without hib=1 brings its own watchdog: leave the hardware as Stage 2 found it.

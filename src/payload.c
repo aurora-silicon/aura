@@ -354,7 +354,10 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("tso=")) {
         enable_tso = val[0] == '1';
     } else if (IS_VAR("hib=")) {
-        kboot_request_hibernate_layout(val[0] == '1');
+        bool on = val[0] == '1';
+
+        kboot_request_hibernate_layout(on);
+        kboot_request_hibernate_resume_boot(on);
     } else {
         printf("Unknown variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
     }
