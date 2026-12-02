@@ -84,7 +84,9 @@ static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
  * - dockchannel-mtp uses physical line 676 (< 1020): identity entry for ownership.
  * - ans (NVMe) uses interrupts[4] = 2366 (< 2400 SWIRQ base): aliased to 996.
  * - usb-drd0/1/2 DWC3 lines 1362/1390/1418: aliased to 997/995/994.
- * - dcp (1030), gfx-asc (1244), uart0 (1303): aliased to 993/992/991.
+ * - dcp recv-not-empty (1032), gfx-asc recv-not-empty (1246), uart0 (1303): aliased to 993/992/991.
+ *   Note: T6031 mailbox ADT interrupts are listed [send-not-empty, send-empty, recv-not-empty, recv-empty],
+ *   so recv-not-empty is index 2 (1032 for dcp_mbox, 1246 for agx_mbox), matching t6031-{dcp,gpu}.dtsi.
  */
 static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {676, 676},  /* dockchannel-mtp: keyboard + trackpad (below 1020 ceiling) */
@@ -92,8 +94,8 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {997, 1362}, /* usb-drd0: Type-C port 0 xHCI host */
     {995, 1390}, /* usb-drd1: Type-C port 1 xHCI host */
     {994, 1418}, /* usb-drd2: Type-C port 2 xHCI host */
-    {993, 1030}, /* dcp: display coprocessor ASC */
-    {992, 1244}, /* gfx-asc: G15X GPU ASC */
+    {993, 1032}, /* dcp: display coprocessor ASC recv-not-empty */
+    {992, 1246}, /* gfx-asc: G15C GPU ASC recv-not-empty */
     {991, 1303}, /* uart0: serial console */
 };
 
