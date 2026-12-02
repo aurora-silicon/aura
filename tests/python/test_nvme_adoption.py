@@ -196,6 +196,8 @@ static int pmgr_reset_held(u8 die, const char *name) { assert(0); return -1; }
 static bool rtkit_boot_timed(rtkit_dev_t *r, u32 t) { assert(0); return false; }
 static bool rtkit_no_hello(const rtkit_dev_t *r) { assert(failure == 8); return false; }
 static bool rtkit_silent_after_power_wait(rtkit_dev_t *r) { assert(failure == 8); return false; }
+/* No warm start crashes here (the crash case is test_rtkit_boot_firmware.py's). */
+static bool rtkit_crashed_in_warm_start(const rtkit_dev_t *r) { return false; }
 static bool rtkit_can_recv(rtkit_dev_t *r) { assert(0); return false; }
 /* Only the grace before a reset of a running ANS waits on time, and no case here reaches it. */
 static u64 timeout_calculate(u32 usec) { assert(0); return 0; }

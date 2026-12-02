@@ -28,6 +28,8 @@ u32 chip_id = 0x6050;
 #define PWR_ON        0x20
 #define PWR_QUIESCED  0x10
 #define EP_OSLOG      8
+#define EP_CRASHLOG   1
+#define BUFFER_REQ    1
 #define OSLOG_TYPE(m) ((m) >> 56)
 
 struct fw fw;
@@ -96,6 +98,18 @@ static void fw_receive(const struct asc_message *m)
             break;
         case HELLO_ACK:
             fw_post(0, TYPE(EPMAP) | EPMAP_DONE | fw.epmap);
+            break;
+        case EPMAP:
+            /* A warm firmware's endpoints still run: power on, or crash with its log's address. */
+            if (!(fw.mode & FW_WARM) || !(m->msg0 & EPMAP_DONE))
+                break;
+            if (fw.mode & FW_WARM_CRASH) {
+                fw_post(EP_CRASHLOG,
+                        TYPE(BUFFER_REQ) | ((fw.crashlog_size >> 12) << 44) | fw.crashlog);
+            } else {
+                fw.iop_on = true;
+                fw_post(0, TYPE(IOP_PWR_ACK) | PWR_ON);
+            }
             break;
         case START_EP: {
             unsigned ep = (m->msg0 >> 32) & 0xff;
@@ -176,6 +190,8 @@ bool asc_is_v8(asc_dev_t *asc)
 void asc_cpu_start(asc_dev_t *asc)
 {
     (void)asc;
+    if ((fw.mode & FW_WARM) && !fw.cpu_running)
+        fw_post(0, TYPE(HELLO) | (12UL << 16) | 11);
     fw.cpu_running = true;
 }
 void asc_cpu_stop(asc_dev_t *asc)
@@ -276,6 +292,11 @@ bool dart_unmap_checked(dart_dev_t *d, uintptr_t iova, size_t l)
 /* No firmware address is translated in these cases: rtkit_access_remote() refuses them */
 uint64_t ram_base;
 u64 mem_size_actual;
+u64 dart_iova_mask(dart_dev_t *d)
+{
+    (void)d;
+    return ((u64)1 << 36) - 1;
+}
 void *dart_translate_silent(dart_dev_t *d, uintptr_t iova)
 {
     (void)d;
@@ -324,4 +345,9 @@ bool sart_remove_allowed_region(sart_dev_t *s, void *p, size_t sz)
     (void)p;
     (void)sz;
     return true;
+}
+bool sart_covers(sart_dev_t *s, u64 p, size_t sz)
+{
+    (void)s;
+    return p >= fw.sart_base && sz <= fw.sart_size && p - fw.sart_base <= fw.sart_size - sz;
 }

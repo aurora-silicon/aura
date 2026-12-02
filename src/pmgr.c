@@ -541,6 +541,32 @@ int pmgr_adt_power_disable(const char *path)
     return pmgr_adt_devices_set_mode(path, PMGR_PS_PWRGATE, false, false);
 }
 
+int pmgr_adt_power_off_reverse(const char *path)
+{
+    const u32 *devices;
+    u32 n_devices;
+    int ret = 0;
+
+    if (pmgr_adt_find_devices(path, &devices, &n_devices) < 0)
+        return -1;
+    for (int i = (int)n_devices - 1; i >= 0; --i) {
+        const struct pmgr_device *device;
+        u16 id = FIELD_GET(PMGR_DEVICE_ID, devices[i]);
+        u8 die = FIELD_GET(PMGR_DIE_ID, devices[i]);
+
+        if (pmgr_find_device(id, &device) || pmgr_protected_device(device)) {
+            ret = -1;
+            continue;
+        }
+        uintptr_t addr = pmgr_device_get_addr(die, device);
+        if (!addr || pmgr_set_mode(addr, PMGR_PS_PWRGATE)) {
+            ret = -1;
+            continue;
+        }
+    }
+    return ret;
+}
+
 int pmgr_adt_power_enable_traced(const char *path)
 {
     return pmgr_adt_devices_set_mode(path, PMGR_PS_ACTIVE, true, true);

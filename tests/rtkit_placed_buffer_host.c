@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
@@ -20,6 +21,17 @@ typedef uint64_t u64;
 #define DART_PTE_VALID         1ULL
 #define DART_PTE_OFFSET_SHIFT  12
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctzll(mask))
+#define FIELD_PREP(mask, value) (((u64)(value) << __builtin_ctzll(mask)) & (mask))
+#define GENMASK(h, l)           (((~0ULL) << (l)) & (~0ULL >> (63 - (h))))
+#define dma_wmb()               do { } while (0)
+#define memalign(a, s)          aligned_alloc(a, s)
+
+/* As in src/dart.c: the three-table root and the pool its tables are reserved from */
+#define DART_THREE_TABLE_IOVA_MASK    GENMASK(41, 0)
+#define DART_THREE_TABLE_ROOT_ENTRIES 64
+#define LEGACY_L2_MAX_PAGES           32
+static u64 legacy_l2_pages[LEGACY_L2_MAX_PAGES];
+static size_t legacy_l2_count;
 
 typedef struct {
     int ttbr_count;
@@ -31,6 +43,7 @@ typedef struct {
     u32 device;
     const dart_params_t *params;
     u64 *l1[4];
+    bool three_tables;
 } dart_dev_t;
 
 struct rtkit_buffer {

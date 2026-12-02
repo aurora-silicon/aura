@@ -81,8 +81,6 @@
 #define RTKIT_MIN_VERSION 11
 #define RTKIT_MAX_VERSION 12
 
-#define IOVA_MASK GENMASK(35, 0)
-
 /* Bound on an IOP power state change, for a firmware that has stopped answering. */
 #define RTKIT_IOP_POWER_TIMEOUT 5000000
 
@@ -138,7 +136,16 @@ struct rtkit_dev {
     u32 version;
     u32 epmap[8];
     bool have_epmap;
+
+    /* Last message the mailbox delivered, for the report of a wait that drags on. */
+    struct asc_message last_rx;
 };
+
+/* The IOVA bits the session's DART translates: its buffer addresses are never cut below them. */
+static u64 rtkit_iova_mask(const rtkit_dev_t *rtk)
+{
+    return dart_iova_mask(rtk->dart);
+}
 
 struct syslog_log {
     u32 hdr;
@@ -306,7 +313,7 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
         return true;
     } else if (rtk->dart) {
         dva &= ~rtk->dva_base;
-        if (!dart_unmap_checked(rtk->dart, dva & IOVA_MASK, sz))
+        if (!dart_unmap_checked(rtk->dart, dva & rtkit_iova_mask(rtk), sz))
             return false;
         iova_free(rtk->dart_iovad, dva, sz);
         return true;
@@ -389,7 +396,7 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
         if (!rtk->dart)
             return false;
         u64 dva = addr & ~rtk->dva_base;
-        void *phys = dart_translate_range(rtk->dart, dva & IOVA_MASK, sz);
+        void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
         if (!phys) {
             rtkit_printf("pre-allocated buffer (ep 0x%x) isn't mapped contiguously\n", msg->ep);
             return false;
@@ -449,7 +456,7 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
         if (rtk->dart && sz) {
             u64 dva = addr & ~rtk->dva_base;
             /* The RTKit buffer API requires one contiguous host mapping. */
-            void *phys = dart_translate_range(rtk->dart, dva & IOVA_MASK, sz);
+            void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
             if (!phys) {
                 rtkit_printf("oslog DART buffer is not mapped contiguously\n");
                 return false;
@@ -490,6 +497,29 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
     return true;
 }
 
+/*
+ * A warm-started firmware keeps the crash log buffer an earlier owner gave it, and its crash
+ * message names that buffer. Under SART the address is physical: the log is read from it only
+ * when the whole buffer lies inside one SART entry (memory an earlier stage granted this
+ * firmware, put back before the start), and the buffer is never freed, as it isn't ours.
+ */
+static void rtkit_adopt_crashlog(rtkit_dev_t *rtk, const struct rtkit_message *msg)
+{
+    u64 pa = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg->msg) & ~rtk->dva_base;
+    size_t sz = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg->msg) << 12;
+
+    rtkit_printf("crash message %#lx\n", (unsigned long)msg->msg);
+    if (rtk->crashlog_bfr.bfr || !rtk->sart || !pa || !sz)
+        return;
+    if (!sart_covers(rtk->sart, pa, sz)) {
+        rtkit_printf("crash log %#lx+%#zx is outside the SART entries; not read\n",
+                     (unsigned long)pa, sz);
+        return;
+    }
+    dc_civac_range((void *)pa, sz);
+    rtk->crashlog_bfr = (struct rtkit_buffer){.bfr = (void *)pa, .dva = pa, .sz = sz};
+}
+
 static void rtkit_crashed(rtkit_dev_t *rtk)
 {
     const u8 *base = rtk->crashlog_bfr.bfr;
@@ -497,7 +527,7 @@ static void rtkit_crashed(rtkit_dev_t *rtk)
 
     rtkit_printf("IOP crashed!\n");
 
-    /* A warm-started session's crash log is in a buffer an earlier owner gave. */
+    /* No buffer: a warm start whose crash message named none under SART (see above). */
     if (!base)
         return;
 
@@ -568,6 +598,7 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
 
     while (asc_recv(rtk->asc, &asc_msg)) {
         rtk->rx_count++;
+        rtk->last_rx = asc_msg;
         if (asc_msg.msg1 >= 0x100) {
             rtkit_printf("WARNING: received message for invalid endpoint %x >= 0x100\n",
                          asc_msg.msg1);
@@ -632,6 +663,8 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                         if (!rtk->crashlog_bfr.bfr && !rtk->inherited) {
                             ok = ok && rtkit_handle_buffer_request(rtk, msg, &rtk->crashlog_bfr);
                         } else {
+                            if (rtk->inherited)
+                                rtkit_adopt_crashlog(rtk, msg);
                             rtkit_crashed(rtk);
                             return -1;
                         }
@@ -712,16 +745,30 @@ bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep)
     return true;
 }
 
+/* A power wait that has not ended after a second says so, then every five seconds. */
+#define RTKIT_WAIT_REPORT_FIRST_US (1 * USEC_PER_SEC)
+#define RTKIT_WAIT_REPORT_EVERY_US (5 * USEC_PER_SEC)
+
 static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state,
                                  enum rtkit_power_state target, u32 timeout_usec, const char *name,
                                  bool *timed_out)
 {
     u64 timeout = timeout_usec ? timeout_calculate(timeout_usec) : 0;
+    u64 report = timeout_calculate(RTKIT_WAIT_REPORT_FIRST_US);
+    u32 rx_start = rtk->rx_count;
 
     if (timed_out)
         *timed_out = false;
 
     while (*state != target) {
+        if (timeout_expired(report)) {
+            /* Only says where the start is: the wait itself is unchanged. */
+            rtkit_printf("%s power wait %#x (now %#x): eps %#x, +%u msgs, last %#02x %lx\n", name,
+                         target, *state, rtk->epmap[0], rtk->rx_count - rx_start, rtk->last_rx.msg1,
+                         rtk->last_rx.msg0);
+            report = timeout_calculate(RTKIT_WAIT_REPORT_EVERY_US);
+        }
+
         struct rtkit_message rtk_msg;
         int ret = rtkit_recv(rtk, &rtk_msg);
         if (ret == 1)
@@ -1077,6 +1124,16 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
 
     rtk->timeout_usec = timeout_usec;
     return rtkit_boot_internal(rtk, timeout_usec, false, 0, true);
+}
+
+/*
+ * The last start was warm and ended in a firmware crash before any IOP power report, with no
+ * buffer granted by this start: nothing of this session is lost if the IOP is reset.
+ */
+bool rtkit_crashed_in_warm_start(const rtkit_dev_t *rtk)
+{
+    return rtk->crashed && rtk->inherited && !rtk->iop_power_reported &&
+           !rtkit_has_owned_buffers(rtk);
 }
 
 /* The last start failed because the firmware sent no HELLO: it never answered at all. */

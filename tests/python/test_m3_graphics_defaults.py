@@ -157,8 +157,8 @@ int main(void)
     /* supported boards get their own recipe and nothing else */
     RESET(J613); assert(!run()); expect_only(air, 4);
     RESET(J615); assert(!run()); expect_only(air, 4);
-    RESET(J504); assert(!run()); expect_only(air, 1);     /* display default only */
-    assert(entries() == 1 && defaults() == 1);
+    RESET(J504); assert(!run()); expect_only(air, 4);     /* the whole T8122 recipe */
+    assert(entries() == 4 && defaults() == 4);
     RESET(J516S); assert(!run()); expect_only(pro, 2);
     RESET(J514S); assert(!run()); expect_only(pro, 2);
     RESET(J516C); assert(!run()); expect_only(max, 2);
@@ -173,9 +173,9 @@ int main(void)
     RESET(J514C); assert(!run()); expect_only(max, 1); assert(entries() == 1);
     RESET(J514M); assert(!run()); expect_only(max14, 1); assert(entries() == 1);
     RESET(J516M); assert(!run()); expect_only(max14, 1); assert(entries() == 1);
-    RESET(J433); assert(!run()); expect_only(air, 1); assert(entries() == 1);
-    RESET("apple,j999\0apple,t8122\0apple,arm-platform"); assert(!run()); expect_only(air, 1);
-    RESET("apple,j516s\0apple,t8122\0apple,arm-platform"); assert(!run()); expect_only(air, 1);
+    RESET(J433); assert(!run()); expect_only(air, 4); assert(entries() == 4);
+    RESET("apple,j999\0apple,t8122\0apple,arm-platform"); assert(!run()); expect_only(air, 4);
+    RESET("apple,j516s\0apple,t8122\0apple,arm-platform"); assert(!run()); expect_only(air, 4);
     RESET("apple,j999\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);
     RESET("apple,j516m\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);
     RESET("apple,j516s\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);

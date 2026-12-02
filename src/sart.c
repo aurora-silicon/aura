@@ -290,6 +290,20 @@ bool sart_get_allowed(sart_dev_t *sart, int index, u64 *paddr, size_t *sz)
     return e_flags && *sz;
 }
 
+/* paddr..paddr+sz lies inside one allowed entry (one that an earlier owner set counts too). */
+bool sart_covers(sart_dev_t *sart, u64 paddr, size_t sz)
+{
+    for (int i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
+        u64 base;
+        size_t size;
+
+        if (sart_get_allowed(sart, i, &base, &size) && paddr >= base && sz <= size &&
+            paddr - base <= size - sz)
+            return true;
+    }
+    return false;
+}
+
 bool sart_set_allowed(sart_dev_t *sart, int index, u64 paddr, size_t sz)
 {
     if (index < 0 || index >= APPLE_SART_MAX_ENTRIES)
