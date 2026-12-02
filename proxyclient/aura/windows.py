@@ -52,8 +52,12 @@ MAX_IMAGE = 1024 * 1024 * 1024
 N1_PROPERTY = "aura,windows-n1-v1"
 N1_BYTES = 128
 CPUFREQ_PROPERTY = "aura,windows-cpufreq-v1"
-# Mu codex/j813-mu-quiet-unified Docs/j813-unified-display-marker.md: 4 bytes, LE 1 selects AURA8171.
+# Mu Docs/j813-unified-display-marker.md: 4 bytes, LE 1 selects unified GPU+panel device.
 UNIFIED_DISPLAY_PROPERTY = "aura,windows-unified-display-v1"
+UNIFIED_DISPLAY_PROFILES = {
+    "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
+    "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
+}
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
 PROXY_HEAP_SIZE = 128 * 1024 * 1024
 N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
@@ -350,12 +354,14 @@ def plan_profile(filename):
         # AppleCpuFreq 0.2.0.3 then fails D0 on a raised E state after reads alone.
     unified_display = "disabled"
     if "unified_display" in profile:
-        # One spelling for on, none for off: absent is the only way to keep the legacy pair.
-        require(profile["unified_display"] == "j813-v1" and type(profile["unified_display"]) is str,
+        # Explicit profile name for on, none for off: absent is the only way to keep the legacy pair.
+        sel = profile["unified_display"]
+        require(type(sel) is str and sel in UNIFIED_DISPLAY_PROFILES,
                 "unsupported unified display selection")
-        require(chip == 0x8142 and model == "Mac17,3",
-                "j813-v1 unified display requires chip 0x8142 and model Mac17,3")
-        unified_display = "j813-v1"
+        expected = UNIFIED_DISPLAY_PROFILES[sel]
+        require(chip == expected["chip_id"] and model == expected["model"],
+                f"{sel} unified display requires chip {expected['chip_id']:#x} and model {expected['model']}")
+        unified_display = sel
     declarations = profile.get("reserved_memory", [])
     require(isinstance(declarations, list) and len(declarations) <= 16,
             "reserved_memory must be a list of at most 16 ranges")
@@ -493,11 +499,13 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
 
 def unified_display_marker(selection, chip, board, model):
     """The /chosen marker that makes Mu publish the unified GPU+panel device, or None."""
-    require(selection in ("disabled", "j813-v1"), "unsupported unified display selection")
+    require(selection == "disabled" or selection in UNIFIED_DISPLAY_PROFILES,
+            "unsupported unified display selection")
     if selection == "disabled":
         return None
-    require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
-            "the unified display device requires the exact J813 target")
+    expected = UNIFIED_DISPLAY_PROFILES[selection]
+    require((chip, board, model) == (expected["chip_id"], expected["board_id"], expected["model"]),
+            f"the {selection} unified display device requires the exact target")
     return struct.pack("<I", 1)
 
 

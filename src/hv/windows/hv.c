@@ -218,7 +218,7 @@ bool hv_windows_cpufreq_owned(void)
 
 bool hv_windows_tso_enabled(void)
 {
-    return (hv_windows_flags & HV_WINDOWS_TSO) != 0 || chip_id == T6031 || chip_id == T6034;
+    return (hv_windows_flags & HV_WINDOWS_TSO) != 0;
 }
 
 bool hv_windows_can_prepare_device(void)
