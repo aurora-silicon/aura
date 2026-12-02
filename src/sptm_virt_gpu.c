@@ -318,7 +318,8 @@ static void ane_trace_setup(void)
     int n = 0;
 
     sptm_virt_gpu_print_max = 0; /* export the ring; no per-access console timing noise */
-    if (sptm_virt_flags & ~SPTM_VIRT_ANE_TRACE)
+    /* lab M2-ANE-272: auractl's DCC transport is not a capture mode. */
+    if (sptm_virt_flags & ~(SPTM_VIRT_ANE_TRACE | BIT(10)))
         panic("ANE trace: conflicting capture modes\n");
     for (size_t i = 0; i < ARRAY_SIZE(nodes); i++) {
         int p[8], idx;
