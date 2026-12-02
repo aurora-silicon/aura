@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND GPL-2.0-only
 """On a confined machine the OS runs at EL2 inside the armed window, or not at all."""
 
 from test_locked_dart_tables import function
@@ -35,17 +35,20 @@ static bool in_el2(void) { return !at_el1; }
 static void ctxr_exec_check_expected(bool confined) { (void)confined; }
 /* The register whose read faults, as an undefined one would under the guard. */
 static const u64 *fault_reg;
+static u64 fault_value = 0xacce5515abad1deaUL;
 static u64 read_register(const u64 *reg)
 {
     register_reads++;
-    if (reg == fault_reg && exc_guard == (GUARD_MARK | GUARD_SILENT)) { exc_count++; return 0xacce5515abad1dea; }
+    if (reg == fault_reg && exc_guard == (GUARD_MARK | GUARD_SILENT)) { exc_count++; return fault_value; }
     return *reg;
 }
 #define mrs(reg) read_register(&(reg))
 static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
     SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1,
-    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_CTRR_C_LWR_EL1,
-    SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1, SYS_IMP_APL_CTRR_D_UPR_EL1;
+    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
 static struct { bool apple_sysregs_unlocked; } features, *cpu_features = &features;
 static int confined, ro_status, fb_active;
 static u64 _base, _end, boot_args_addr, ro_start_v, ro_end_v;
@@ -70,6 +73,8 @@ static void place_low_windows(u64 at)
     SYS_IMP_APL_CTXR_B_UPR_EL1 = at + 2 * SZ_16K - SZ_4K;
     SYS_IMP_APL_CTXR_C_LWR_EL1 = at + 2 * SZ_16K;
     SYS_IMP_APL_CTXR_C_UPR_EL1 = SYS_IMP_APL_CTRR_C_UPR_EL1 = at + 3 * SZ_16K - SZ_4K;
+    SYS_IMP_APL_ACC_CTXR_A_CTL_EL2 = SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 =
+        SYS_IMP_APL_ACC_CTXR_C_CTL_EL2 = 0xc000000000aa02aaUL;
 }
 /* A fresh boot on the layout of an object from aurora-installer's expandExecuteWindow, on a J700. */
 static void expanded(void)
@@ -81,6 +86,7 @@ static void expanded(void)
     _base = BASE; _end = BASE + 0x3d0000;
     SYS_IMP_APL_CTXR_D_LWR_EL1 = BASE - 0xd8000;
     SYS_IMP_APL_CTXR_D_UPR_EL1 = BASE + 16 * MIB + 2 * MIB - SZ_16K + WINDOW - SZ_4K;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199UL;
     u64 above = BASE + 16 * MIB + 2 * MIB + WINDOW;
     ro_start_v = above + 0x6c0000; ro_end_v = ro_start_v + 3 * SZ_16K;
     boot_args_addr = above + 0x800000;
@@ -173,6 +179,11 @@ int main(void)
     other_chip();
     SYS_IMP_APL_CTXR_B_LWR_EL1 = 0; SYS_IMP_APL_CTXR_B_UPR_EL1 = start + 8 * MIB;
     assert(usable());
+    /* A CTXR range with lock-only CTL (no policy bits) is not armed either. */
+    other_chip();
+    SYS_IMP_APL_CTXR_B_LWR_EL1 = start + 8 * MIB; SYS_IMP_APL_CTXR_B_UPR_EL1 = start + 8 * MIB;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0xc000000000000000UL;
+    assert(usable());
     other_chip();
     SYS_IMP_APL_CTRR_D_LWR_EL1 = 0; SYS_IMP_APL_CTRR_D_UPR_EL1 = start + 8 * MIB;
     assert(usable());
@@ -185,6 +196,22 @@ int main(void)
     expanded();
     fault_reg = &SYS_IMP_APL_CTXR_D_UPR_EL1;
     assert(refused("reads as empty") && exc_guard == GUARD_OFF);
+    /* A fault reading ACC_CTXR_D_CTL_EL2 after valid bounds fails safe as armed (poison and 0). */
+    expanded();
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_D_CTL_EL2;
+    fault_value = 0xacce5515abad1deaUL;
+    assert(usable() && exc_guard == GUARD_OFF);
+    expanded();
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_D_CTL_EL2;
+    fault_value = 0;
+    assert(usable() && exc_guard == GUARD_OFF);
+    fault_value = 0xacce5515abad1deaUL;
+    /* Lock-only ACC_CTXR_D_CTL_EL2 (no policy bits) reads as empty. */
+    expanded();
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000000000UL;
+    assert(refused("reads as empty"));
     /* A chip with a firmware RO range is checked against the same registers as well. */
     expanded();
     SYS_IMP_APL_CTXR_C_LWR_EL1 = start; SYS_IMP_APL_CTXR_C_UPR_EL1 = start;
@@ -337,18 +364,23 @@ typedef uint64_t u64;
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
-    SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1;
-enum ctxr_range { CTXR_RANGE_A, CTXR_RANGE_B, CTXR_RANGE_C };
-/* As src/ctxr_exec.c reads them, which test_window_decision covers. */
-static bool ctxr_range(enum ctxr_range r, u64 *s, u64 *e)
+enum exc_guard_t { GUARD_OFF = 0, GUARD_MARK = 2, GUARD_SILENT = 0x100 };
+static volatile int exc_guard, exc_count;
+static bool in_el2(void) { return true; }
+static const u64 *fault_reg;
+static u64 fault_value = 0xacce5515abad1deaULL;
+static u64 read_register(const u64 *reg)
 {
-    u64 l = r == CTXR_RANGE_A ? SYS_IMP_APL_CTXR_A_LWR_EL1 : r == CTXR_RANGE_B ? SYS_IMP_APL_CTXR_B_LWR_EL1 : SYS_IMP_APL_CTXR_C_LWR_EL1;
-    u64 u = r == CTXR_RANGE_A ? SYS_IMP_APL_CTXR_A_UPR_EL1 : r == CTXR_RANGE_B ? SYS_IMP_APL_CTXR_B_UPR_EL1 : SYS_IMP_APL_CTXR_C_UPR_EL1;
-    if (!l || u < l) return false;
-    *s = l; *e = u + SZ_4K;
-    return true;
+    if (reg == fault_reg && exc_guard == (GUARD_MARK | GUARD_SILENT)) { exc_count++; return fault_value; }
+    return *reg;
 }
+#define mrs(reg) read_register(&(reg))
+static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
+    SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1,
+    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
 static void *dt;
 static u64 rsv[4][2], ro_start_v, ro_end_v;
 static int nrsv, fail_at = -1, ro_status;
@@ -368,16 +400,31 @@ int main(void)
     /* Disarmed windows read as zero and reserve nothing. */
     assert(!dt_reserve_ctxr_low_windows() && !nrsv);
 
-    /* Each window on its own, whole 16K pages, wherever the three of them are. */
+    /* Each armed window on its own, whole 16K pages, wherever the three of them are. */
     SYS_IMP_APL_CTXR_A_LWR_EL1 = 0x100000; SYS_IMP_APL_CTXR_A_UPR_EL1 = 0x103000;
+    SYS_IMP_APL_ACC_CTXR_A_CTL_EL2 = 0xc000000000aa02aaULL;
     SYS_IMP_APL_CTXR_C_LWR_EL1 = 0x204000; SYS_IMP_APL_CTXR_C_UPR_EL1 = 0x204fff;
+    SYS_IMP_APL_ACC_CTXR_C_CTL_EL2 = 0xc000000000aa02aaULL;
     assert(!dt_reserve_ctxr_low_windows() && nrsv == 2);
     assert(rsv[0][0] == 0x100000 && rsv[0][1] == SZ_16K);
     assert(rsv[1][0] == 0x204000 && rsv[1][1] == SZ_16K);
 
+    /* Mixed controls: lock-only B is left alone; a CTL fault (even returning 0) fails safe armed. */
+    nrsv = 0;
+    SYS_IMP_APL_CTXR_B_LWR_EL1 = 0x180000; SYS_IMP_APL_CTXR_B_UPR_EL1 = 0x183000;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0xc000000000000000ULL;
+    assert(!dt_reserve_ctxr_low_windows() && nrsv == 2);
+    nrsv = 0;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_B_CTL_EL2; fault_value = 0;
+    assert(!dt_reserve_ctxr_low_windows() && nrsv == 3);
+    assert(rsv[1][0] == 0x180000 && rsv[1][1] == SZ_16K);
+    fault_reg = NULL; fault_value = 0xacce5515abad1deaULL;
+
     /* A window whose bounds make no sense is left alone. */
     nrsv = 0;
     SYS_IMP_APL_CTXR_B_LWR_EL1 = 0x180000; SYS_IMP_APL_CTXR_B_UPR_EL1 = 0x17c000;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0xc000000000aa02aaULL;
     assert(!dt_reserve_ctxr_low_windows() && nrsv == 2);
 
     /* A window inside the firmware RO range (T8140) is reserved with that range. */
@@ -407,8 +454,100 @@ int main(void)
 
 
 def test_every_chip_reserves_windows_a_to_c(tmp_path):
-    body = function(kboot_source(), "dt_reserve_ctxr_low_windows")
+    ctxr = (REPO / "src/ctxr_exec.c").read_text()
+    header = (REPO / "src/ctxr_exec.h").read_text()
+    ranges = header[header.index("enum ctxr_range {"):header.index("};", header.index("enum ctxr_range {")) + 2]
+    body = ranges + "\n" + function(ctxr, "ctxr_range") + "\n" + function(kboot_source(), "dt_reserve_ctxr_low_windows")
     compile_and_run(tmp_path, "ctxr-low-windows", LOW_WINDOWS_HARNESS % body)
+
+
+S2R_MAILBOX_HARNESS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint64_t u64;
+#define SZ_4K 0x1000UL
+#define bail(...) do { return -1; } while (0)
+#define printf(...) ((void)0)
+enum exc_guard_t { GUARD_OFF = 0, GUARD_MARK = 2, GUARD_SILENT = 0x100 };
+static volatile int exc_guard, exc_count;
+static bool in_el2(void) { return true; }
+static const u64 *fault_reg;
+static u64 fault_value = 0xacce5515abad1deaULL;
+static u64 read_register(const u64 *reg)
+{
+    if (reg == fault_reg && exc_guard == (GUARD_MARK | GUARD_SILENT)) { exc_count++; return fault_value; }
+    return *reg;
+}
+#define mrs(reg) read_register(&(reg))
+static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
+    SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1,
+    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
+static void *dt;
+static bool has_window;
+static int mailbox_published;
+static char unavailable[128];
+static bool smp_resets_return_here(void) { return true; }
+static const char *smp_s2r_why(void) { return "none"; }
+static bool pcie_sleep_reinit_possible(void) { return false; }
+static bool wdt_s2r_guard_supported(void) { return true; }
+static u64 smp_s2r_publish(void) { return 0x10008000000ULL; }
+static bool ctxr_exec_window(u64 *b, u64 *s) { (void)b; (void)s; return has_window; }
+static int fdt_setprop_string(void *p, int node, const char *name, const char *val)
+{
+    (void)p; (void)node;
+    if (!strcmp(name, "aurora,s2r-unavailable"))
+        snprintf(unavailable, sizeof(unavailable), "%%s", val);
+    return 0;
+}
+static int fdt_setprop_u64(void *p, int node, const char *name, u64 val)
+{
+    (void)p; (void)node;
+    if (!strcmp(name, "aurora,s2r-mailbox") && val == 0x10008000000ULL)
+        mailbox_published++;
+    return 0;
+}
+''' + "%s" + r'''
+#undef printf
+int main(void)
+{
+    SYS_IMP_APL_CTXR_D_LWR_EL1 = 0x10004c68000ULL;
+    SYS_IMP_APL_CTXR_D_UPR_EL1 = 0x10004d2f000ULL;
+
+    /* Armed CTXR_D without an OS window suppresses the S2R mailbox. */
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199ULL;
+    mailbox_published = 0; unavailable[0] = 0;
+    assert(!dt_set_s2r_mailbox(0) && !mailbox_published && strstr(unavailable, "CTXR_D armed"));
+
+    /* CTL read fault (even returning 0) fails safe as armed and suppresses the mailbox. */
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_D_CTL_EL2; fault_value = 0;
+    mailbox_published = 0; unavailable[0] = 0;
+    assert(!dt_set_s2r_mailbox(0) && !mailbox_published && strstr(unavailable, "CTXR_D armed"));
+    fault_reg = NULL; fault_value = 0xacce5515abad1deaULL;
+
+    /* Lock-only CTXR_D (raw Stage 1 on T8140) is unarmed, so the mailbox is permitted. */
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000000000ULL;
+    mailbox_published = 0; unavailable[0] = 0;
+    assert(!dt_set_s2r_mailbox(0) && mailbox_published == 1 && !unavailable[0]);
+
+    puts("ctxr s2r mailbox OK");
+    return 0;
+}
+'''
+
+
+def test_s2r_mailbox_follows_ctxr_d_ctl(tmp_path):
+    ctxr = (REPO / "src/ctxr_exec.c").read_text()
+    header = (REPO / "src/ctxr_exec.h").read_text()
+    ranges = header[header.index("enum ctxr_range {"):header.index("};", header.index("enum ctxr_range {")) + 2]
+    body = ranges + "\n" + function(ctxr, "ctxr_range") + "\n" + function(kboot_source(), "dt_set_s2r_mailbox")
+    compile_and_run(tmp_path, "ctxr-s2r-mailbox", S2R_MAILBOX_HARNESS % body)
 
 
 EMIT_HARNESS = r'''
