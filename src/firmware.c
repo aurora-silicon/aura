@@ -269,7 +269,7 @@ enum fw_version firmware_os_components(void)
 
     if (os_firmware.version == V26_6_2)
         return V26_6_2;
-    if (os_firmware.iboot && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
+    if (os_firmware.iboot[0] && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
         return V26_6_2;
     return os_firmware.version;
 }
@@ -277,14 +277,15 @@ enum fw_version firmware_os_components(void)
 static void detect_firmware(struct fw_version_info *info, const char *ver)
 {
     for (size_t i = 0; i < ARRAY_SIZE(fw_versions); i++) {
-        if (fw_versions[i].iboot && !strcmp(fw_versions[i].iboot, ver)) {
+        if (fw_versions[i].iboot[0] && !strcmp(fw_versions[i].iboot, ver)) {
             *info = fw_versions[i];
             return;
         }
     }
 
     *info = fw_versions[V_UNKNOWN];
-    info->iboot = ver;
+    strncpy(info->iboot, ver, sizeof(info->iboot) - 1);
+    info->iboot[sizeof(info->iboot) - 1] = '\0';
 }
 
 bool firmware_iboot_in_range(u32 min[IBOOT_VER_COMP], u32 max[IBOOT_VER_COMP],
@@ -637,8 +638,7 @@ int firmware_init(void)
         printf("System FW version: %s (%s)\n", system_firmware.string, system_firmware.iboot);
     } else {
         printf("ADT: failed to find system-firmware-version\n");
-        system_firmware.string = "unknown";
-        system_firmware.iboot = "unknown";
+        system_firmware = fw_versions[V_UNKNOWN];
         return -1;
     }
 

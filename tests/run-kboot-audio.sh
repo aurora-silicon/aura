@@ -211,4 +211,10 @@ for s in $(python3 -I tests/kboot_audio_adt.py scenarios); do
     n=$((n + 1))
 done
 [ "$n" -gt 0 ] || fail "no scenarios ran"
-echo "kboot audio: $n scenarios pass"
+
+# A tree that runs out of room partway through the six-amp group: the copy must leave every amp
+# all written or all as it was
+"$tmp/kboot-audio-host" nospace "$tmp/six-amps.adt" "$tmp/six-amps.dtb" > "$tmp/nospace.out" 2>&1 ||
+    { tail -n 20 "$tmp/nospace.out"; fail "nospace"; }
+echo "ok $(grep '^nospace:' "$tmp/nospace.out")"
+echo "kboot audio: $n scenarios pass; nospace passes"

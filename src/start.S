@@ -330,6 +330,12 @@ _start:
     adrp x2, _rela_end
     add x2, x2, :lo12:_rela_end
     bl apply_rela
+    mov x0, x20
+    adrp x1, _relr_start
+    add x1, x1, :lo12:_relr_start
+    adrp x2, _relr_end
+    add x2, x2, :lo12:_relr_end
+    bl apply_relr
 
     mov w0, '1'
     bl debug_putc

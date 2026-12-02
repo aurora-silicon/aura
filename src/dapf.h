@@ -6,6 +6,7 @@
 #include "types.h"
 
 int dapf_init_all(void);
+int dapf_init_all_but_encoders(void);
 int dapf_init_fdt(const void *fdt);
 bool dapf_keeps_inherited(const char *path);
 bool dapf_programmed(const char *path);
