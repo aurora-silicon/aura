@@ -1431,53 +1431,57 @@ static int g15_set_status(void *dt, const char *path, const char *status)
  * - apple,min-sram-microvolt, the lowest SRAM voltage of the ADT pstates,
  * - apple,idleoff-standby-timer, only when the ADT has gpu-idleoff-standby-timer.
  */
-static const struct {
-    const char *adt;
-    const char *dt;
-} g15_power_props[] = {
-    {"gpu-perf-base-pstate", "apple,perf-base-pstate"},
-    {"gpu-avg-power-filter-tc-ms", "apple,avg-power-filter-tc-ms"},
-    {"gpu-avg-power-ki-only", "apple,avg-power-ki-only"},
-    {"gpu-avg-power-kp", "apple,avg-power-kp"},
-    {"gpu-avg-power-min-duty-cycle", "apple,avg-power-min-duty-cycle"},
-    {"gpu-avg-power-target-filter-tc", "apple,avg-power-target-filter-tc"},
-    {"gpu-fast-die0-integral-gain", "apple,fast-die0-integral-gain"},
-    {"gpu-fast-die0-proportional-gain", "apple,fast-die0-proportional-gain"},
-    {"gpu-perf-boost-ce-step", "apple,perf-boost-ce-step"},
-    {"gpu-perf-boost-min-util", "apple,perf-boost-min-util"},
-    {"gpu-perf-filter-drop-threshold", "apple,perf-filter-drop-threshold"},
-    {"gpu-perf-filter-time-constant", "apple,perf-filter-time-constant"},
-    {"gpu-perf-filter-time-constant2", "apple,perf-filter-time-constant2"},
-    {"gpu-perf-integral-gain", "apple,perf-integral-gain"},
-    {"gpu-perf-integral-gain2", "apple,perf-integral-gain2"},
-    {"gpu-perf-integral-min-clamp", "apple,perf-integral-min-clamp"},
-    {"gpu-perf-proportional-gain", "apple,perf-proportional-gain"},
-    {"gpu-perf-proportional-gain2", "apple,perf-proportional-gain2"},
-    {"gpu-perf-tgt-utilization", "apple,perf-tgt-utilization"},
-    {"gpu-power-sample-period", "apple,power-sample-period"},
-    {"gpu-ppm-filter-time-constant-ms", "apple,ppm-filter-time-constant-ms"},
-    {"gpu-ppm-ki", "apple,ppm-ki"},
-    {"gpu-ppm-kp", "apple,ppm-kp"},
-    {"gpu-pwr-filter-time-constant", "apple,pwr-filter-time-constant"},
-    {"gpu-pwr-integral-gain", "apple,pwr-integral-gain"},
-    {"gpu-pwr-integral-min-clamp", "apple,pwr-integral-min-clamp"},
-    {"gpu-pwr-min-duty-cycle", "apple,pwr-min-duty-cycle"},
-    {"gpu-pwr-proportional-gain", "apple,pwr-proportional-gain"},
-    {"gpu-pwr-sample-period-aic-clks", "apple,pwr-sample-period-aic-clks"},
-    {"gpu-se-engagement-criteria", "apple,se-engagement-criteria"},
-    {"gpu-se-filter-time-constant", "apple,se-filter-time-constant"},
-    {"gpu-se-filter-time-constant-1", "apple,se-filter-time-constant-1"},
-    {"gpu-se-inactive-threshold", "apple,se-inactive-threshold"},
-    {"gpu-se-ki", "apple,se-ki"},
-    {"gpu-se-ki-1", "apple,se-ki-1"},
-    {"gpu-se-kp", "apple,se-kp"},
-    {"gpu-se-kp-1", "apple,se-kp-1"},
-    {"gpu-se-reset-criteria", "apple,se-reset-criteria"},
-    {"gpu-se-tgt", "apple,se-target"},
-};
+#define G15_POWER_PROP_COUNT 39
+/* Suffixes after "gpu-" (ADT) and "apple," (DT); "se-tgt" maps to "apple,se-target". */
+static const char g15_power_props[] = "perf-base-pstate\0"
+                                      "avg-power-filter-tc-ms\0"
+                                      "avg-power-ki-only\0"
+                                      "avg-power-kp\0"
+                                      "avg-power-min-duty-cycle\0"
+                                      "avg-power-target-filter-tc\0"
+                                      "fast-die0-integral-gain\0"
+                                      "fast-die0-proportional-gain\0"
+                                      "perf-boost-ce-step\0"
+                                      "perf-boost-min-util\0"
+                                      "perf-filter-drop-threshold\0"
+                                      "perf-filter-time-constant\0"
+                                      "perf-filter-time-constant2\0"
+                                      "perf-integral-gain\0"
+                                      "perf-integral-gain2\0"
+                                      "perf-integral-min-clamp\0"
+                                      "perf-proportional-gain\0"
+                                      "perf-proportional-gain2\0"
+                                      "perf-tgt-utilization\0"
+                                      "power-sample-period\0"
+                                      "ppm-filter-time-constant-ms\0"
+                                      "ppm-ki\0"
+                                      "ppm-kp\0"
+                                      "pwr-filter-time-constant\0"
+                                      "pwr-integral-gain\0"
+                                      "pwr-integral-min-clamp\0"
+                                      "pwr-min-duty-cycle\0"
+                                      "pwr-proportional-gain\0"
+                                      "pwr-sample-period-aic-clks\0"
+                                      "se-engagement-criteria\0"
+                                      "se-filter-time-constant\0"
+                                      "se-filter-time-constant-1\0"
+                                      "se-inactive-threshold\0"
+                                      "se-ki\0"
+                                      "se-ki-1\0"
+                                      "se-kp\0"
+                                      "se-kp-1\0"
+                                      "se-reset-criteria\0"
+                                      "se-tgt\0";
+
+static void g15_power_prop_name(const char *prefix, const char *suffix, char *out, size_t len)
+{
+    if (prefix[0] == 'a' && !strcmp(suffix, "se-tgt"))
+        suffix = "se-target";
+    snprintf(out, len, "%s%s", prefix, suffix);
+}
 
 struct g15_power_values {
-    u32 val[ARRAY_SIZE(g15_power_props)];
+    u32 val[G15_POWER_PROP_COUNT];
     u32 fast_die_mask;
     u32 min_sram_uv;
     bool have_idleoff;
@@ -1491,9 +1495,13 @@ struct g15_power_values {
 static int g15_get_power_props(int sgx, u32 count, u32 table_count, const struct perf_state *core,
                                struct g15_power_values *pv)
 {
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props); i++)
-        if (g15_adt_u32(sgx, g15_power_props[i].adt, &pv->val[i]))
-            bail("ADT: GPU: missing or invalid %s\n", g15_power_props[i].adt);
+    size_t idx = 0;
+    for (const char *suf = g15_power_props; *suf; suf += strlen(suf) + 1, idx++) {
+        char name[48];
+        g15_power_prop_name("gpu-", suf, name, sizeof(name));
+        if (g15_adt_u32(sgx, name, &pv->val[idx]))
+            bail("ADT: GPU: missing or invalid %s\n", name);
+    }
 
     if (g15_adt_u32(sgx, "gpu-fast-die0-sensor-mask", &pv->fast_die_mask))
         bail("ADT: GPU: missing or invalid gpu-fast-die0-sensor-mask\n");
@@ -1540,7 +1548,7 @@ static int g15_get_power_props(int sgx, u32 count, u32 table_count, const struct
 
     printf("ADT: GPU: %u power-management values, fast-die sensor mask 0x%x, SRAM floor %u mV, "
            "idle-off standby timer %s\n",
-           (u32)ARRAY_SIZE(g15_power_props), pv->fast_die_mask, min_mv,
+           (u32)G15_POWER_PROP_COUNT, pv->fast_die_mask, min_mv,
            pv->have_idleoff ? "present" : "absent (kernel default)");
     return 0;
 }
@@ -1552,8 +1560,12 @@ static int g15_set_power_props(void *dt, const struct g15_power_values *pv)
         bail("FDT: GPU: gpu alias lost\n");
 
     int err = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props) && !err; i++)
-        err = fdt_setprop_u32(dt, gpu, g15_power_props[i].dt, pv->val[i]);
+    size_t idx = 0;
+    for (const char *suf = g15_power_props; *suf && !err; suf += strlen(suf) + 1, idx++) {
+        char name[48];
+        g15_power_prop_name("apple,", suf, name, sizeof(name));
+        err = fdt_setprop_u32(dt, gpu, name, pv->val[idx]);
+    }
     if (!err)
         err = fdt_setprop_u64(dt, gpu, "apple,fast-die0-sensor-mask", pv->fast_die_mask);
     if (!err)
@@ -1564,7 +1576,7 @@ static int g15_set_power_props(void *dt, const struct g15_power_values *pv)
         bail("FDT: GPU: failed to add the power-management properties (%d)\n", err);
 
     printf("FDT: GPU: %u power-management properties added from the ADT\n",
-           (u32)ARRAY_SIZE(g15_power_props) + 2 + pv->have_idleoff);
+           (u32)G15_POWER_PROP_COUNT + 2 + pv->have_idleoff);
     return 0;
 }
 
