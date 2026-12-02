@@ -663,9 +663,10 @@ static bool nvme_ans_reset_for_start(bool power_cycle)
 /*
  * A failed start that got no HELLO at all, or HELLO and then nothing at all: no message of any
  * kind during its IOP power wait, nor in the short grace after it (seen on the J713 with CPU
- * status 0x6e). A firmware that reported a power state, sent anything, or got as far as
- * BOOT_STATUS may be resuming (NAND work around these transitions, a slow power report) and isn't
- * reset under it.
+ * status 0x6e), or a warm start that crashed before its power report with nothing granted
+ * (rtkit_crashed_in_warm_start()): a crashed firmware isn't resuming. A firmware that reported a
+ * power state, sent anything else, or got as far as BOOT_STATUS may be resuming (NAND work around
+ * these transitions, a slow power report) and isn't reset under it.
  */
 static bool nvme_ans_silent(void)
 {
@@ -673,7 +674,18 @@ static bool nvme_ans_silent(void)
         return false;
     bool no_hello = rtkit_no_hello(nvme_rtkit);
     nvme_ans_went_quiet = !no_hello && rtkit_silent_after_power_wait(nvme_rtkit);
-    return no_hello || nvme_ans_went_quiet;
+    if (no_hello || nvme_ans_went_quiet)
+        return true;
+    /*
+     * A warm start that crashed before its power report (J773g, 1 boot in 7: HELLO, the endpoint
+     * map, then an IOP crash with CPU status 0x68) never comes back by itself, and nothing of the
+     * session is lost by a reset: it holds no queue and no buffer this start granted.
+     */
+    if (rtkit_crashed_in_warm_start(nvme_rtkit)) {
+        printf("nvme: ANS crashed in its warm start, before reporting power\n");
+        return true;
+    }
+    return false;
 }
 
 /*

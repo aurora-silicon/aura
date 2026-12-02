@@ -119,6 +119,8 @@ static bool rtkit_boot_timed(rtkit_dev_t *r, u32 timeout)
 }
 static bool rtkit_no_hello(const rtkit_dev_t *r) { return no_hello; }
 static bool rtkit_silent_after_power_wait(rtkit_dev_t *r) { return no_report; }
+/* No warm start crashes here (the crash case is test_rtkit_boot_firmware.py's). */
+static bool rtkit_crashed_in_warm_start(const rtkit_dev_t *r) { return false; }
 static bool rtkit_can_recv(rtkit_dev_t *r) { now++; return late_from && ++looks >= late_from; }
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { return @OWN@; }
 /* Order of the stop: the CPU first, then the drain (rtkit_stop()). */
