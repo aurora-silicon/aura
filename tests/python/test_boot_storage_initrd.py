@@ -162,3 +162,37 @@ int main(void)
                     f"-I{src}", "-x", "c", "-", "-o", str(binary)],
                    input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_rust_boot_trial_parser_matches_boot_spec_sentinel(tmp_path):
+    source = (Path(__file__).resolve().parents[2] / "rust/src/chainload.rs").read_text()
+    path_start = source.index("fn valid_fat_path(")
+    path_end = source.index("#[cfg(test)]", path_start)
+    trial_start = source.index("fn valid_boot_trial(")
+    trial_end = source.index("\n}\n", trial_start) + 3
+    harness = source[path_start:path_end] + source[trial_start:trial_end] + r'''
+fn main() {
+    for good in [
+        "Image;x.dtb;-",
+        "Image;x.dtb;initrd",
+        "Image;x.dtb;initrd;fw.cpio",
+        "Image;x.dtb;a;b;c;d;e;f;g;h",
+    ] {
+        assert!(valid_boot_trial(good), "rejected {good:?}");
+    }
+    for bad in [
+        "Image;x.dtb",
+        "Image;x.dtb;",
+        "Image;x.dtb;-;fw.cpio",
+        "Image;x.dtb;initrd;-",
+        "Image;x.dtb;initrd;-;fw.cpio",
+        "Image;x.dtb;a;b;c;d;e;f;g;h;i",
+    ] {
+        assert!(!valid_boot_trial(bad), "accepted {bad:?}");
+    }
+}
+'''
+    binary = tmp_path / "rust-boot-trial"
+    subprocess.run(["rustc", "--edition=2021", "-Dwarnings", "-o", str(binary), "-"],
+                   input=harness, text=True, check=True)
+    subprocess.run([str(binary)], check=True)

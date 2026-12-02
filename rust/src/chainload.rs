@@ -198,6 +198,9 @@ fn valid_boot_trial(line: &str) -> bool {
     if fields.len() == 3 && fields[2] == "-" {
         return valid_fat_path(fields[0]) && valid_fat_path(fields[1]);
     }
+    if fields[2..].iter().any(|&f| f == "-") {
+        return false;
+    }
     fields.iter().all(|f| valid_fat_path(f))
 }
 
