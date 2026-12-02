@@ -28,6 +28,8 @@ bool display_set_afk_live(const char *val);
 char *display_afk_var(void);
 int display_shutdown(dcp_shutdown_mode mode);
 const display_config_t *display_get_config(void);
+/* The ADT path of the DCP this stage's last completed modeset scanned out on, or NULL */
+const char *display_scanout_dcp(void);
 bool display_dart_tables_inherited(void);
 bool display_needs_live_receiver(void);
 int display_prepare_live_handoff(void);
@@ -60,6 +62,8 @@ struct display_live_rtkit_record {
 
 int display_live_rtkit_record(struct display_live_rtkit_record *rec);
 const struct rtkit_live_state *display_live_rtkit_state(const char **alias);
+const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias);
+const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias);
 
 /* The second display's framebuffer (J873g HDMI next to USB-C), base 0 if none. */
 extern struct boot_video display_second_video;
