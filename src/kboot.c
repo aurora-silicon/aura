@@ -1322,7 +1322,22 @@ void kboot_request_hibernate_layout(bool on)
     ctxr_exec_request_fixed_window(on && chip_id == T6040);
 }
 
-/* Whether this boot was told it may resume from hibernation (the hib=1 payload line). */
+/* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
+static bool hib_resume_boot;
+
+void kboot_request_hibernate_resume_boot(bool on)
+{
+    hib_resume_boot = on;
+    if (on)
+        kboot_request_hibernate_layout(true);
+}
+
+bool kboot_hibernate_resume_boot(void)
+{
+    return hib_resume_boot;
+}
+
+/* Whether this boot publishes the fixed hibernation layout to Linux. */
 bool kboot_hibernate_layout_requested(void)
 {
     return hib_requested;

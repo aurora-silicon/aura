@@ -213,6 +213,7 @@ static int dt_measure_gpu_t6034(void *d)
 /* kboot's handoff: /chosen as dt_set_chosen() writes it, then what the GPU code would see */
 static void kboot_set_initrd(void *start, size_t size) {}
 static void kboot_request_hibernate_layout(bool on) { printf("HIB %d\n", on); }
+static void kboot_request_hibernate_resume_boot(bool on) { printf("HIBRESUME %d\n", on); }
 static int kboot_prepare_dt(void *fdt)
 {
     assert(!fdt_open_into(fdt, dt, sizeof(blob)));
@@ -1029,9 +1030,11 @@ def test_hib_line_asks_for_the_layout_and_is_no_loss(tools, build):
     b = boot(tools, build, b"hib=1\n")
     booted(b)
     assert hib_requests(b) == ["1"] and set(AIR) <= b.armed
+    assert [line[10:] for line in b.stdout.splitlines() if line.startswith("HIBRESUME ")] == ["1"]
     b = boot(tools, build, b"hib=1\nhib=0\n")
     booted(b)
     assert hib_requests(b) == ["1", "0"]
+    assert [line[10:] for line in b.stdout.splitlines() if line.startswith("HIBRESUME ")] == ["1", "0"]
 
 
 @pytest.mark.parametrize("build", STAGE2)
