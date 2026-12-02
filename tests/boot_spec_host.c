@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Host check of the boot= splitter and initramfs check (src/boot_spec.c): every refusal names
- * what was wrong, and the accepted forms split as boot_storage.c reads them.
+ * Host check of the boot= splitter and initramfs checks (src/boot_spec.c): every refusal names
+ * what was wrong, the accepted forms split as boot_storage.c reads them, and several initramfs
+ * pieces join into one initrd with each piece on a 4-byte boundary.
  */
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "boot_spec.h"
@@ -44,10 +47,21 @@ int main(void)
     assert(!split("Image;x.dtb;initramfs", false, &spec, why));
     assert(!spec.uuid && !strcmp(spec.kernel, "Image") && spec.initrds == 1);
 
-    /* A field count other than four says how many there were and what is expected. */
-    refused("U;Image;x.dtb", true, "3 fields, expected 4");
-    refused("U;Image;x.dtb;initramfs;extra", true, "fields, expected");
-    refused("Image;x.dtb", false, "2 fields, expected 3");
+    /* Initramfs pieces after the first: an initramfs and a vendor firmware archive. */
+    assert(!split("U;Image;x.dtb;initramfs.cpio.gz;vendorfw.cpio", true, &spec, why));
+    assert(spec.initrds == 2 && !strcmp(spec.initrd[0], "initramfs.cpio.gz"));
+    assert(!strcmp(spec.initrd[1], "vendorfw.cpio"));
+    assert(!split("Image;x.dtb;a;b;c", false, &spec, why));
+    assert(spec.initrds == 3 && !strcmp(spec.initrd[2], "c"));
+    assert(!split("U;K;D;1;2;3;4;5;6;7;8", true, &spec, why) && spec.initrds == BOOT_INITRD_MAX);
+
+    /* Too few or too many fields say how many there were and what is expected. */
+    refused("U;Image;x.dtb", true, "3 fields, expected 4 to 11");
+    refused("U;K;D;1;2;3;4;5;6;7;8;9", true, "12 fields, expected 4 to 11");
+    refused("Image;x.dtb", false, "2 fields, expected 3 to 10");
+    refused("U;Image;x.dtb;-;vendorfw.cpio", true, "field 4 is -, for no initramfs");
+    refused("U;Image;x.dtb;initramfs;-", true, "field 5 is -");
+    refused("U;Image;x.dtb;initramfs;", true, "field 5 (initramfs) is empty");
     refused("U;Image;;initramfs", true, "field 3 (dtb) is empty");
     refused(";Image;x.dtb;-", true, "field 1 (PARTUUID) is empty");
     refused("U;Image;x.dtb;", true, "field 4 (initramfs) is empty");
@@ -60,6 +74,41 @@ int main(void)
     assert(strstr(boot_initrd_check("070707", 6), "newc"));
     assert(boot_initrd_check("\0\0\0\0\0\0", 6));
 
-    printf("PASS: boot= refusals name the field, accepted forms split\n");
+    /*
+     * An unaligned first piece (660203 bytes, as an initramfs.cpio.gz was) puts the next on the
+     * following 4-byte boundary, with zeros between; an aligned one leaves no gap.
+     */
+    size_t sizes[3] = {660203, 1000, 7}, offsets[3], total;
+    assert(!boot_initrd_layout(sizes, 3, offsets, &total));
+    assert(offsets[0] == 0 && offsets[1] == 660204 && offsets[2] == 661204);
+    assert(total == 661211);
+    unsigned char *pieces[3], *joined = malloc(total);
+    memset(joined, 0xaa, total);
+    for (int i = 0; i < 3; i++) {
+        pieces[i] = malloc(sizes[i]);
+        memset(pieces[i], 0x11 * (i + 1), sizes[i]);
+        boot_initrd_place(joined, total, i, pieces[i], sizes[i], offsets, 3);
+    }
+    for (int i = 0; i < 3; i++) {
+        assert(!memcmp(joined + offsets[i], pieces[i], sizes[i]));
+        size_t end = i < 2 ? offsets[i + 1] : total;
+        for (size_t at = offsets[i] + sizes[i]; at < end; at++)
+            assert(joined[at] == 0);
+        assert(offsets[i] % 4 == 0);
+        free(pieces[i]);
+    }
+    free(joined);
+
+    size_t aligned[2] = {8, 4};
+    assert(!boot_initrd_layout(aligned, 2, offsets, &total) && offsets[1] == 8 && total == 12);
+    size_t one[1] = {5};
+    assert(!boot_initrd_layout(one, 1, offsets, &total) && offsets[0] == 0 && total == 5);
+    assert(boot_initrd_layout(one, 0, offsets, &total) == -1);
+    size_t huge[2] = {SIZE_MAX - 4, 4};
+    assert(boot_initrd_layout(huge, 2, offsets, &total) == -1);
+    size_t huge2[2] = {SIZE_MAX - 1, 0};
+    assert(boot_initrd_layout(huge2, 2, offsets, &total) == -1);
+
+    printf("PASS: boot= refusals name the field, several initramfs pieces join 4-byte aligned\n");
     return 0;
 }
