@@ -295,6 +295,28 @@ XNU_QUIRKS = (
                     0x1400000f),
                    ("task PAC key reprogramming (4)", "BootKC-rx", 0x31488c4, 0x540001e0,
                     0x1400000f))),
+    # T6020's xnu-13432.41.4 (macOS 27.2.1, 26B131, kernelcache.release.mac14j; J414s).
+    # Keeps PCIe/Wi-Fi visible (hide=()) so networking and SSH stay up; patches NVRAM writes
+    # (nvram_ro), rorgn, Image4 mix-and-match, and EL1 PAC keys.
+    dict(release=b"xnu-13432.41.4~", fingerprint=("__TEXT_EXEC", 0x1d1b6c, 0xaa0003e8),
+         hide=(),
+         ro_relax=(("zalloc_ro_mut RO-zone check", "BootKC-rx", 0x3ab065c, 0x540002a9,
+                    0x14000015),),
+         rorgn=(("rorgn register read", "BootKC-rx", 0x33039c4, 0x370001a8, 0x1400000d),),
+         rorgn_globals=(0xebc020, 0xebc028),
+         nvram_mutable=(("Image4 storageInit mix-and-match question", "BootKC-rx",
+                         0x2ba96b4, 0x34000080, 0x14000022),),
+         nvram_ro=(("AppleARMNORNVRAM::write", "BootKC-rx", 0x1d1b6c, 0xaa0003e8, 0x52800000),
+                   ("AppleARMNORNVRAM::write return", "BootKC-rx", 0x1d1b70, 0x52805840,
+                    0xd65f03c0)),
+         pac_keys=(("task PAC key reprogramming (switch)", "BootKC-rx", 0x311fd10, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (2)", "BootKC-rx", 0x311fdd4, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (3)", "BootKC-rx", 0x311ffdc, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (4)", "BootKC-rx", 0x3120288, 0x540001e0,
+                    0x1400000f))),
     # T8112's xnu-13432.41.4 (macOS 27.2, 26B123, kernelcache.release.mac14g).
     # Keeps PCIe/Wi-Fi/Ethernet visible (hide=()) so networking and SSH stay up;
     # patches NVRAM writes (nvram_ro), rorgn, Image4 mix-and-match, and EL1 PAC keys.
@@ -507,7 +529,7 @@ def check_oslog(adt, aura_base, aura_end):
     coprocessors log into __OS_LOG buffers iBoot placed right after stage 1. aura's .bss and stacks
     must end below them, or the DCP overwrites aura's state."""
     overlap = False
-    for owner in ("dcp", "dcpext", "dcpext0", "dcpext1"):
+    for owner in ("dcp", "dcp0", "dcpext", "dcpext0", "dcpext1"):
         try:
             raw = adt[f"/arm-io/{owner}/iop-{owner}-nub"]._properties.get("segment-ranges")
         except KeyError:
