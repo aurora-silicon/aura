@@ -61,6 +61,9 @@ static u64 chainload_run_footprint(const void *image, size_t size, u32 *flags)
  */
 static bool chainload_meets_live_log(u64 start, u64 end)
 {
+    if (start >= end)
+        return false;
+
     int dev = adt_path_offset(adt, "/arm-io");
     if (dev < 0)
         return false;
