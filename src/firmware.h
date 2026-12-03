@@ -243,6 +243,8 @@ struct gfx_fw_image_info {
     u32 text_size;
 };
 bool firmware_gfx_image_info(struct gfx_fw_image_info *out);
+/* The same for a 27.2 image, which has its header elsewhere in __TEXT */
+bool firmware_gfx_image_info_27(struct gfx_fw_image_info *out);
 bool firmware_gfx_rtkit_version(char out[64]);
 
 #endif
