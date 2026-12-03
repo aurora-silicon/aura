@@ -640,7 +640,7 @@ static void smp_s2r_pcie_reinit(void)
     if (wdt_s2r_guard_enter(&guard, S2R_PCIE_WDT_SECONDS))
         reboot();
     int ret = 0;
-    if (chip_id == T6020) {
+    if (chip_id == T6020 || chip_id == T6021) {
         /*
          * After SLP_S2R, power-gate /arm-io/apcie domains in reverse ADT order before
          * pcie_reinit_after_sleep() brings them back up cleanly. Skip /arm-io/ans here:
@@ -686,15 +686,15 @@ void smp_s2r_return_to_os(void)
     smp_s2r_pcie_reinit();
 
     /*
-     * On T6020, SLP_S2R resets secondary RVBARs to their power-on defaults while
-     * leaving cpu->impl_reg accessible at wake: point them back at _vectors_start
+     * On T6020 and T6021, SLP_S2R resets secondary RVBARs to their power-on defaults
+     * while leaving cpu->impl_reg accessible at wake: point them back at _vectors_start
      * before the OS brings secondary CPUs online again. Do not touch secondary
      * cpu->impl_reg on other unlocked-RVBAR SoCs (e.g. T8103/T8112/T8122): Linux
      * power-gates the non-boot CPU cluster(s) during SLP_S2R commit and only
      * powers them back on in its wake path after smp_s2r_return_to_os(), so
      * reading a power-gated cluster's impl_reg faults/hangs the bus.
      */
-    if (chip_id == T6020 && cpu_features->apple_sysregs_unlocked) {
+    if ((chip_id == T6020 || chip_id == T6021) && cpu_features->apple_sysregs_unlocked) {
         u64 target = (u64)_vectors_start;
         for (int i = 0; i < MAX_CPUS; i++) {
             const struct cpu_info *cpu = &cpu_info[i];
