@@ -58,7 +58,7 @@ static int closure_add(struct t6031_closure *c, const struct pmgr_gate *g, u32 d
     return 0;
 }
 
-int t6031_closure_get(const char *path, struct t6031_closure *c)
+AURA_XTEXT int t6031_closure_get(const char *path, struct t6031_closure *c)
 {
     struct {
         u8 die;
@@ -303,7 +303,7 @@ int t6031_identity_publish(void *dt, const struct t8122_powered_identity *id,
  * the __TEXT size the ADT gives are those of one of this chip's images in firmware.c, and the
  * header gives the same UUID and text size. The kernel hashes the image before it starts it.
  */
-const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *node_name)
+AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *node_name)
 {
     const struct fw_version_info *ver = NULL;
     struct gfx_fw_image_info image;

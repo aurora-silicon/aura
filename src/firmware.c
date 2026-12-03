@@ -445,7 +445,7 @@ static int gfx_fw_read_header(u64 addr, u32 *hdr)
  * The __TEXT segment iBoot loaded the GFX image into: the first of the ADT's segments, however
  * many there are (two on 14.x, three on 27.2).
  */
-static bool gfx_fw_text_segment(struct adt_segment_ranges *text)
+static AURA_XTEXT bool gfx_fw_text_segment(struct adt_segment_ranges *text)
 {
     int node = adt_path_offset(adt, "/arm-io/gfx-asc");
     if (node < 0)
@@ -463,61 +463,46 @@ static bool gfx_fw_text_segment(struct adt_segment_ranges *text)
 }
 
 /*
- * Return only the fixed image-info identity of the already-loaded GFX image.
+ * Return only the fixed image-info identity of the already-loaded GFX image: of a 14.x one, or of
+ * a 27.2 one, whose header is elsewhere and whose absence is logged.
  * This diagnostic is not an ABI allowlist and does not start the GPU. The
  * address and length come from iBoot's ADT; reject MMIO, carveouts, malformed
  * extents and any read that faults before copying fields to the caller.
  */
-bool firmware_gfx_image_info(struct gfx_fw_image_info *out)
+static AURA_XTEXT bool gfx_fw_loaded_image_info(bool v27, struct gfx_fw_image_info *out)
 {
+    const u64 offset = v27 ? GFX_FW_HDR_OFFSET_27 : GFX_FW_HDR_OFFSET;
+    u32 hdr[GFX_FW_HDR_SIZE / 4] = {0};
     struct adt_segment_ranges text;
     if (!out || !gfx_fw_text_segment(&text))
         return false;
 
-    u64 phys = text.phys;
-    u32 size = text.size;
-    if (!phys || size < GFX_FW_HDR_OFFSET + GFX_FW_HDR_SIZE || (phys & 3) ||
-        phys + GFX_FW_HDR_OFFSET < phys)
+    u64 addr = text.phys + offset;
+    if (!text.phys || text.size < offset + GFX_FW_HDR_SIZE || (text.phys & 3) || addr < text.phys)
         return false;
-    u64 addr = phys + GFX_FW_HDR_OFFSET;
-    if (!gfx_fw_range_is_dram(addr, GFX_FW_HDR_SIZE) ||
-        gfx_fw_range_is_carveout(addr, GFX_FW_HDR_SIZE))
-        return false;
-
-    u32 hdr[GFX_FW_HDR_SIZE / 4];
-    if (gfx_fw_read_header(addr, hdr))
-        return false;
-    return gfx_fw_parse_image_info(hdr, size, out);
+    bool safe = gfx_fw_range_is_dram(addr, GFX_FW_HDR_SIZE) &&
+                !gfx_fw_range_is_carveout(addr, GFX_FW_HDR_SIZE);
+    bool read = safe && !gfx_fw_read_header(addr, hdr);
+    if (!v27)
+        return read && gfx_fw_parse_image_info(hdr, text.size, out);
+    if (read && gfx_fw_parse_image_info_27(hdr, text.size, out))
+        return true;
+    printf("FW: GFX: no 27.2 header at 0x%lx: %s (%08x %08x %08x)\n", addr,
+           read   ? "other words"
+           : safe ? "fault"
+                  : "not plain DRAM",
+           hdr[0], hdr[1], hdr[2]);
+    return false;
 }
 
-/* The same for a 27.2 image, whose header is elsewhere; says why there is none. */
+bool firmware_gfx_image_info(struct gfx_fw_image_info *out)
+{
+    return gfx_fw_loaded_image_info(false, out);
+}
+
 bool firmware_gfx_image_info_27(struct gfx_fw_image_info *out)
 {
-    struct adt_segment_ranges text;
-    if (!out || !gfx_fw_text_segment(&text))
-        return false;
-
-    u64 addr = text.phys + GFX_FW_HDR_OFFSET_27;
-    if (!text.phys || text.size < GFX_FW_HDR_OFFSET_27 + GFX_FW_HDR_SIZE || (addr & 3) ||
-        addr < text.phys)
-        return false;
-    bool dram = gfx_fw_range_is_dram(addr, GFX_FW_HDR_SIZE);
-    if (!dram || gfx_fw_range_is_carveout(addr, GFX_FW_HDR_SIZE)) {
-        printf("FW: GFX: 27.2 image header at 0x%lx is %s, not reading it\n", addr,
-               dram ? "in a carveout" : "not in DRAM");
-        return false;
-    }
-
-    u32 hdr[GFX_FW_HDR_SIZE / 4];
-    if (gfx_fw_read_header(addr, hdr)) {
-        printf("FW: GFX: fault reading the 27.2 image header at 0x%lx\n", addr);
-        return false;
-    }
-    if (gfx_fw_parse_image_info_27(hdr, text.size, out))
-        return true;
-    printf("FW: GFX: no 27.2 image header at 0x%lx (0x%08x 0x%08x 0x%08x)\n", addr, hdr[0], hdr[1],
-           hdr[2]);
-    return false;
+    return gfx_fw_loaded_image_info(true, out);
 }
 
 bool firmware_gfx_rtkit_version(char out[GFX_FW_VERSION_MAX])

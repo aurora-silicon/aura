@@ -2194,7 +2194,7 @@ static const struct fw_version_info *g15_g15c_fw;
 static struct t8122_powered_identity g15_g15c_id;
 
 /* The device tree's GPU windows are the ADT's, and the bounded identity probe passed. */
-static int g15_probed_check(void *dt, int gpu, const struct g15_soc *soc)
+static AURA_XTEXT int g15_probed_check(void *dt, int gpu, const struct g15_soc *soc)
 {
     int sgx_path[8], asc_path[8];
     u64 sgx_base, asc_base, dt_sgx, dt_asc;
@@ -2812,7 +2812,7 @@ static void t6031_log_closure(const char *when, const struct t6031_closure *c, b
     printf("\n");
 }
 
-static void t6031_gpu_probe(void *dt)
+static AURA_XTEXT void t6031_gpu_probe(void *dt)
 {
     static const struct t6031_probe_ops ops = {
         .enable = t6031_probe_enable,

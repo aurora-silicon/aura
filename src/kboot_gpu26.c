@@ -910,7 +910,7 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
  * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled, as
  * without this handoff.
  */
-int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
+AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
     struct t6030_handoff h = {.image = image};
 

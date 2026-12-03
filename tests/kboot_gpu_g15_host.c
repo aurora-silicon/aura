@@ -2560,7 +2560,7 @@ static void t6031_27_header_branch(void)
     fw_hdr[0] = 0xd503201f; /* not a branch */
     t31_run();
     check_t6031_27_refused();
-    assert(log_has("no 27.2 image header at 0x100009f0200 (0xd503201f 0x64697575 0x00000005)"));
+    assert(log_has("no 27.2 header at 0x100009f0200: other words (d503201f 64697575 00000005)"));
     assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
 }
 
@@ -2573,7 +2573,7 @@ static void t6031_27_header_carveout(void)
     t31_run();
     check_t6031_27_refused();
     assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
-    assert(log_has("27.2 image header at 0x100009f0200 is in a carveout, not reading it"));
+    assert(log_has("no 27.2 header at 0x100009f0200: not plain DRAM"));
     assert(!strstr(trace_buf, "read32 fw+"));
 }
 
