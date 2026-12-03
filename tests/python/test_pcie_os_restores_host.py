@@ -126,6 +126,27 @@ int main(void)
     assert(other >= 0 && !fdt_setprop_u32(dt, other, "apple,pcie-host", 0x73));
     assert(pcie_os_restores_host_fdt(dt, apcie));
 
+    /*
+     * An enabled claimant below a disabled bus: Linux doesn't populate what is under that bus,
+     * so no driver restores the host. A disabled grandparent counts as a disabled parent does.
+     */
+    j516s(dt);
+    assert(!fdt_delprop(dt, node(dt, SLEEP), "apple,pcie-host"));
+    int bus = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "bus");
+    assert(bus >= 0 && !fdt_setprop_string(dt, bus, "compatible", "simple-bus"));
+    assert(!fdt_setprop_string(dt, bus, "status", "disabled"));
+    int group = fdt_add_subnode(dt, bus, "group");
+    int claim = group < 0 ? group : fdt_add_subnode(dt, group, "sleep-controller");
+    assert(claim >= 0 && !fdt_setprop_u32(dt, claim, "apple,pcie-host", 0x73));
+    assert(!fdt_setprop_string(dt, claim, "status", "okay"));
+    assert(!pcie_os_restores_host_fdt(dt, apcie));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/bus"), "status", "okay"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/bus/group"), "status", "disabled"));
+    assert(!pcie_os_restores_host_fdt(dt, apcie));
+    /* ... and it counts once every node above it is enabled. */
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/bus/group"), "status"));
+    assert(pcie_os_restores_host_fdt(dt, apcie));
+
     /* No claim anywhere (J313). */
     j516s(dt);
     assert(!fdt_delprop(dt, node(dt, SLEEP), "apple,pcie-host"));
