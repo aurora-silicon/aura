@@ -92,6 +92,8 @@ struct gpu26_target {
     const char *sgx_compat;
     const char *gpu_compat;
     const char *nub_path;
+    /* The PMP report entry (DT label) that powers the GPU on this firmware, see gpu26_pmp_domain */
+    const char *pmp_label;
     u64 fw_va;
     const char *mbox_compat, *mbox_fallback;
     const char *handoff_version;
@@ -487,6 +489,39 @@ static int gpu26_phandle_node(void *dt, const struct gpu26_target *t, const char
         return -1;
     int node = fdt_node_offset_by_phandle(dt, fdt32_ld(ref));
     return node < 0 ? -1 : node;
+}
+
+/*
+ * T6020 (M2 Pro) GPU firmware 27.2 waits for the GPU clusters, which the PMP grants only while the
+ * soc-device GFX_ is requested. The DT keeps the GPU on ps_gfx, all that firmware 13.5 needs: put
+ * the GPU on the PMP report entry of GFX_, which sits on the GPU's own domain, before that domain
+ * is marked. A DT without the entry comes from a kernel that cannot start this firmware.
+ */
+static int gpu26_pmp_domain(void *dt, const struct gpu26_target *t)
+{
+    if (!t->pmp_label)
+        return 0;
+
+    int len = strlen(t->pmp_label) + 1, plen = 0;
+    int entry = fdt_node_offset_by_prop_value(dt, -1, "label", t->pmp_label, len);
+    if (entry < 0 || fdt_node_offset_by_prop_value(dt, entry, "label", t->pmp_label, len) >= 0)
+        bail("FDT: GPU: %s 27.2: no single %s report entry\n", t->tag, t->pmp_label);
+
+    int domain = gpu26_phandle_node(dt, t, "power-domains");
+    const fdt32_t *parent = fdt_getprop(dt, entry, "power-domains", &plen);
+    if (domain < 0 || !parent || plen != sizeof(*parent) ||
+        (domain != entry && fdt32_ld(parent) != fdt_get_phandle(dt, domain)))
+        bail("FDT: GPU: %s 27.2: %s is not on the GPU's power domain\n", t->tag, t->pmp_label);
+
+    u32 phandle = fdt_get_phandle(dt, entry);
+    if (!phandle &&
+        (fdt_generate_phandle(dt, &phandle) || fdt_setprop_u32(dt, entry, "phandle", phandle)))
+        bail("FDT: GPU: %s 27.2: cannot refer to %s\n", t->tag, t->pmp_label);
+
+    int gpu = gpu26_node(dt, t);
+    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "power-domains", phandle))
+        bail("FDT: GPU: %s 27.2: cannot set the GPU power domain\n", t->tag);
+    return 0;
 }
 
 static int gpu26_publish_version(void *dt, const struct gpu26_target *t,
@@ -919,6 +954,7 @@ static const struct gpu26_target g14s_target = {
     .sgx_compat = "gpu,t6020",
     .gpu_compat = "apple,agx-t6020",
     .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .pmp_label = "pmp-gfx",
     .mbox_compat = "apple,asc-mailbox-v4",
 };
 
@@ -954,7 +990,8 @@ static int g14g_gpu_publish(void *dt, void *arg)
             bail("FDT: GPU: %s cannot publish /chosen/aurora-gpu-resources/sgx\n", tag);
     }
 
-    if (gpu26_publish_version(dt, h->fw.t, h->image) || gpu26_enable(dt, (void *)h->fw.t))
+    if (gpu26_pmp_domain(dt, h->fw.t) || gpu26_publish_version(dt, h->fw.t, h->image) ||
+        gpu26_enable(dt, (void *)h->fw.t))
         return -1;
 
     /*

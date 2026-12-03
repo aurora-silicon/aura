@@ -2774,6 +2774,51 @@ static void t8122_27_restore_failure(void)
     assert(!gpu_prop("apple,m3-handoff-version", NULL));
 }
 
+#ifdef G15_NEW
+/* A T6020 tree as the kernel ships it: the GPU and the PMP's GFX_ entry both on ps_gfx. */
+static int g14s_tree(u32 entry_parent, int entries)
+{
+    CHK(fdt_create_empty_tree(dtbuf, sizeof(dtbuf)));
+    int soc = fdt_add_subnode(dtbuf, 0, "soc"), node;
+    CHK(soc);
+    CHK(node = fdt_add_subnode(dtbuf, soc, "ps-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, node, "phandle", 1));
+    for (int i = entries; i > 0; i--) {
+        char name[16];
+        snprintf(name, sizeof(name), "report@%x", 9 + i);
+        CHK(node = fdt_add_subnode(dtbuf, soc, name));
+        CHK(fdt_setprop_string(dtbuf, node, "label", "pmp-gfx"));
+        CHK(fdt_setprop_u32(dtbuf, node, "power-domains", entry_parent));
+    }
+    CHK(node = fdt_add_subnode(dtbuf, soc, "gpu"));
+    CHK(fdt_setprop_string(dtbuf, node, "compatible", "apple,agx-t6020"));
+    CHK(fdt_setprop_u32(dtbuf, node, "power-domains", 1));
+    return gpu26_pmp_domain(dtbuf, &g14s_target);
+}
+static void g14s_27_pmp_domain(void)
+{
+    /* The GPU moves to the entry, whose own domain stays ps_gfx; a second run changes nothing. */
+    for (int run = 0; run < 2; run++) {
+        CHK(run ? gpu26_pmp_domain(dtbuf, &g14s_target) : g14s_tree(1, 1));
+        int entry = fdt_path_offset(dtbuf, "/soc/report@a");
+        CHK(entry);
+        assert(gpu26_phandle_node(dtbuf, &g14s_target, "power-domains") == entry);
+        assert(fdt32_ld(fdt_getprop(dtbuf, entry, "power-domains", NULL)) == 1);
+    }
+    /* No entry, two of them, or one on another domain: refused, and the GPU stays on ps_gfx. */
+    const struct {
+        u32 parent;
+        int entries;
+    } bad[] = {{1, 0}, {1, 2}, {7, 1}};
+    for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+        assert(g14s_tree(bad[i].parent, bad[i].entries) < 0);
+        assert(gpu26_phandle_node(dtbuf, &g14s_target, "power-domains") ==
+               fdt_path_offset(dtbuf, "/soc/ps-gfx"));
+    }
+    /* The other families keep the domain their DT gives them. */
+    assert(!g13g_target.pmp_label && !g14g_target.pmp_label && !t8122_target.pmp_label);
+}
+#endif
 static void t8122_27_start_refused_diag(void)
 {
     /* A refused start keeps chosen.asahi,t8122-gpu-power-diag=1 as before. */
@@ -3387,6 +3432,7 @@ static const struct {
     {"t8122-27-start-identity-mismatch", t8122_27_start_identity_mismatch},
     {"t8122-27-restore-failure", t8122_27_restore_failure},
     {"t8122-27-start-refused-diag", t8122_27_start_refused_diag},
+    {"g14s-27-pmp-domain", g14s_27_pmp_domain},
 #endif
     {"t6030-dry", t6030_dry},
     {"t6030-armed", t6030_armed},
