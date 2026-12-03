@@ -401,6 +401,11 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * MacBook Air (J413). Linux's g14_v27_2 backend starts it.
      */
     {T8112, V27_2, "g14g 27.2", {0}, 0, 0, 0x60000, false, "EEFD8A47-3273-3387-868A-F1E0585A978E"},
+    /*
+     * T6020 (M2 Pro, G14S): the headerless image iBoot loads on macOS 27.2 (26B123/26B131), seen
+     * on the MacBook Pro 14-inch (J414s). Linux's g14_v27_2 backend starts it.
+     */
+    {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
 };
 // clang-format on
 
