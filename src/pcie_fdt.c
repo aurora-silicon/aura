@@ -333,18 +333,18 @@ static int pcie_apcie_table_node(void *dt, int host, size_t i)
     return pcie_apcie_tables[i].port ? fdt_subnode_offset(dt, host, "pci@0,0") : host;
 }
 
-/* One table, whole or not at all. */
-static int pcie_apcie_table_fdt(void *dt, int host, int adt_node, int *path, size_t i)
+/* One ADT table onto a DT node as <offset mask value> records, whole or not at all. */
+static int pcie_adt_table_fdt(void *dt, int node, int adt_node, int *path, const char *adt_name,
+                              const char *fdt_name, int reg)
 {
     const struct pcie_adt_tunable *t;
-    int node = pcie_apcie_table_node(dt, host, i);
     u64 base, size;
     u32 len;
 
-    t = adt_getprop(adt, adt_node, pcie_apcie_tables[i].adt, &len);
-    if (!t || !len || len % sizeof(*t) ||
-        adt_get_reg(adt, path, "reg", pcie_apcie_tables[i].reg, &base, &size) < 0 || size < 4) {
-        printf("FDT: %s missing or malformed\n", pcie_apcie_tables[i].adt);
+    t = adt_getprop(adt, adt_node, adt_name, &len);
+    if (!t || !len || len % sizeof(*t) || adt_get_reg(adt, path, "reg", reg, &base, &size) < 0 ||
+        size < 4) {
+        printf("FDT: %s missing or malformed\n", adt_name);
         return -1;
     }
 
@@ -355,7 +355,7 @@ static int pcie_apcie_table_fdt(void *dt, int host, int adt_node, int *path, siz
     for (u32 j = 0; j < n; j++) {
         if (t[j].size != 4 || t[j].offset % 4 || t[j].offset > size - 4 || t[j].mask >> 32 ||
             t[j].value >> 32) {
-            printf("FDT: %s record %u unsupported\n", pcie_apcie_tables[i].adt, j);
+            printf("FDT: %s record %u unsupported\n", adt_name, j);
             free(cells);
             return -1;
         }
@@ -364,13 +364,20 @@ static int pcie_apcie_table_fdt(void *dt, int host, int adt_node, int *path, siz
         cells[3 * j + 2] = cpu_to_fdt32(t[j].value);
     }
 
-    int ret = fdt_setprop(dt, node, pcie_apcie_tables[i].fdt, cells, n * 3 * sizeof(*cells));
+    int ret = fdt_setprop(dt, node, fdt_name, cells, n * 3 * sizeof(*cells));
     free(cells);
     if (ret < 0) {
-        printf("FDT: couldn't add %s: %s\n", pcie_apcie_tables[i].fdt, fdt_strerror(ret));
+        printf("FDT: couldn't add %s: %s\n", fdt_name, fdt_strerror(ret));
         return -1;
     }
     return n;
+}
+
+static int pcie_apcie_table_fdt(void *dt, int host, int adt_node, int *path, size_t i)
+{
+    return pcie_adt_table_fdt(dt, pcie_apcie_table_node(dt, host, i), adt_node, path,
+                              pcie_apcie_tables[i].adt, pcie_apcie_tables[i].fdt,
+                              pcie_apcie_tables[i].reg);
 }
 
 /* The DT PCIe host whose "rc" window is the ADT controller's reg[1]. */
@@ -431,6 +438,106 @@ static int pcie_apcie_tables_publish(void *dt, const char *apcie)
     return records;
 }
 
+/*
+ * M3 Pro: the general-purpose host's own APCIe block, which ANS doesn't run on, loses its
+ * power in a deep sleep, and Linux's sleep driver brings it back for the GP ports. It programs
+ * the same tables this image applies at boot (pcie_init_controller()), from the same ADT
+ * windows, so they go on the DT host under the same names as the post-M4 ones. The DT names
+ * each window; one that is missing or at another address than the ADT's means a tree this
+ * contract doesn't describe, and nothing is published (the driver then refuses a deep sleep).
+ * Older ADTs call the CIO3 PLL's table apcie-cio3pllcore-tunables.
+ */
+static const struct {
+    const char *adt;
+    const char *adt_alt;
+    const char *fdt;
+    const char *window;
+    int reg;
+} pcie_gp_tables[] = {
+    {"apcie-axi2af-tunables", NULL, "apple,tunable-axi2af", "axi2af", 4},
+    {"apcie-cio3pll-tunables", "apcie-cio3pllcore-tunables", "apple,tunable-cio3pll", "cio3pll", 5},
+    {"apcie-pcieclkgen-tunables", NULL, "apple,tunable-clkgen", "clkgen", 6},
+    {"apcie-phy-tunables", NULL, "apple,tunable-phy", "phy-block", 2},
+    {"apcie-phy-ip-pll-tunables", NULL, "apple,tunable-phy-ip-pll", "phy-ip", 3},
+    {"apcie-phy-ip-auspma-tunables", NULL, "apple,tunable-phy-ip-auspma", "phy-ip", 3},
+};
+
+/* The DT host's window called name, which must be the ADT's reg[reg]. */
+static bool pcie_gp_window_ok(void *dt, int host, int *path, const char *name, int reg)
+{
+    int idx = fdt_stringlist_search(dt, host, "reg-names", name), len;
+    const fdt32_t *cells = fdt_getprop(dt, host, "reg", &len);
+    u64 base, size;
+
+    if (idx < 0 || !cells || len < (idx + 1) * 16 ||
+        adt_get_reg(adt, path, "reg", reg, &base, &size) < 0)
+        return false;
+    return ((u64)fdt32_to_cpu(cells[4 * idx]) << 32 | fdt32_to_cpu(cells[4 * idx + 1])) == base &&
+           ((u64)fdt32_to_cpu(cells[4 * idx + 2]) << 32 | fdt32_to_cpu(cells[4 * idx + 3])) == size;
+}
+
+static int pcie_gp_tables_publish(void *dt)
+{
+    int path[8];
+    int adt_node = adt_path_offset_trace(adt, "/arm-io/apcie", path);
+    int host = adt_node < 0 ? -1 : pcie_apcie_host(dt, path);
+    int records = 0;
+
+    if (host < 0) {
+        printf("FDT: no PCIe host in the DT for /arm-io/apcie's tables\n");
+        return -1;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(pcie_gp_tables); i++)
+        if (!pcie_gp_window_ok(dt, host, path, pcie_gp_tables[i].window, pcie_gp_tables[i].reg)) {
+            printf("FDT: PCIe host has no %s window at the ADT's reg[%d]\n",
+                   pcie_gp_tables[i].window, pcie_gp_tables[i].reg);
+            return -1;
+        }
+
+    /* Properties added to the host leave its offset as it is. */
+    for (size_t i = 0; i < ARRAY_SIZE(pcie_gp_tables); i++) {
+        const char *name = pcie_gp_tables[i].adt;
+
+        if (pcie_gp_tables[i].adt_alt && !adt_getprop(adt, adt_node, name, NULL))
+            name = pcie_gp_tables[i].adt_alt;
+        int n = pcie_adt_table_fdt(dt, host, adt_node, path, name, pcie_gp_tables[i].fdt,
+                                   pcie_gp_tables[i].reg);
+        if (n < 0)
+            return -1;
+        records += n;
+    }
+    return records;
+}
+
+/* Like pcie_apcie_tables_fdt(), for the GP host's tables: 0 on other SoCs. */
+static int pcie_gp_tables_fdt(void *dt, int capacity)
+{
+    int apcie = adt_path_offset(adt, "/arm-io/apcie");
+
+    /* T6030 only: no other M3 sleep driver reads these tables yet. */
+    if (apcie < 0 || !adt_is_compatible(adt, apcie, "apcie,t6030"))
+        return 0;
+    if (capacity <= 0 || (u32)capacity < fdt_totalsize(dt))
+        return -1;
+
+    void *staged = malloc(capacity);
+    if (!staged)
+        return -1;
+    int ret = fdt_open_into(dt, staged, capacity);
+    if (!ret)
+        ret = pcie_gp_tables_publish(staged);
+    if (ret >= 0) {
+        if (fdt_pack(staged))
+            ret = -1;
+        else {
+            memcpy(dt, staged, fdt_totalsize(staged));
+            printf("FDT: /arm-io/apcie GP tables published, %d records\n", ret);
+        }
+    }
+    free(staged);
+    return ret;
+}
+
 /* Use the already reserved buffer size, even if the caller packed the tree.
  * Commit all ten properties together; an error preserves the original DT,
  * including any properties that were present before this export attempt.
@@ -438,8 +545,12 @@ static int pcie_apcie_tables_publish(void *dt, const char *apcie)
 int pcie_apcie_tables_fdt(void *dt, int capacity)
 {
     int ans = adt_path_offset(adt, "/arm-io/ans");
-    if (ans < 0 || !adt_get_property(adt, ans, "nvme-secure-bar"))
+    if (ans < 0 || !adt_get_property(adt, ans, "nvme-secure-bar")) {
+        /* The OS restores no ANS block here: aura's own sleep handling is unchanged. */
+        if (pcie_gp_tables_fdt(dt, capacity) < 0)
+            printf("FDT: GP PCIe tables not published; deep sleep stays refused\n");
         return 0;
+    }
     if (capacity <= 0 || (u32)capacity < fdt_totalsize(dt))
         return -1;
 
