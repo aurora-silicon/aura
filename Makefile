@@ -68,7 +68,7 @@ endif
 endif
 
 # Keep boot images below the DCP log-buffer boundary enforced by aura-raw.ld.
-# EXTRA_CFLAGS can still override the optimization level for development builds.
+# The ESP Stage 2 needs -Oz even when a build supplies -Os in EXTRA_CFLAGS.
 BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-PIE \
 	-Werror=implicit-function-declaration -Werror=implicit-int \
 	-Wsign-compare -Wunused-parameter -Wno-multichar \
@@ -76,7 +76,7 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 	-nostdinc -isystem $(shell $(CC) -print-file-name=include) -isystem sysinc \
 	-Isrc -Isrc/hv \
 	-fno-stack-protector -mstrict-align -march=armv8.2-a \
-	$(EXTRA_CFLAGS)
+	$(EXTRA_CFLAGS) $(if $(filter 1,$(ESP_STAGE2)),-Oz)
 
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
@@ -108,6 +108,12 @@ ifeq ($(BRINGUP),1)
 CFG += BRINGUP
 endif
 
+# Proxy-only Stage 1 images can run headless. This selects display.c's existing
+# NO_DISPLAY path without changing the default or any installed boot image.
+ifeq ($(NO_DISPLAY),1)
+CFG += NO_DISPLAY
+endif
+
 ifeq ($(CHAINLOADING),1)
 CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
@@ -121,6 +127,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
+# Save room in ESP Stage 2 when GNU ld 2.42 leaves the relocations unpacked.
+export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
@@ -217,7 +225,7 @@ endif
 
 LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
-	-z nocopyreloc --gc-sections -pie
+	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
 
 MINILZLIB_OBJECTS := $(patsubst %,minilzlib/%, \
 	dictbuf.o inputbuf.o lzma2dec.o lzmadec.o rangedec.o xzstream.o)
@@ -245,11 +253,13 @@ CHICKENS_OBJECTS := $(patsubst %,chickens/%, \
 
 DCP_OBJECTS := $(patsubst %,dcp/%, \
 	atc_phy.o \
+	atc_phy_t8103.o \
 	dpav_ep.o \
 	dptx_phy.o \
 	dptx_port_ep.o \
 	parser.o \
-	system_ep.o)
+	system_ep.o \
+	t6050_dptx.o)
 
 HV_OBJECTS := $(patsubst %,hv/%, \
 	hv.o \
@@ -264,6 +274,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 OBJECTS := \
 	boot_storage.o \
+	boot_spec.o \
 	adt.o \
 	adt_gpio.o \
 	afk.o \
@@ -281,7 +292,7 @@ OBJECTS := \
 	dcp_iboot.o \
 	debugport.o \
 	devicetree.o \
-	display.o \
+	display.o display_route.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
@@ -295,7 +306,7 @@ OBJECTS := \
 	isp.o \
 	j873.o \
 	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
-	kboot_t6020_compat.o \
+	kboot_t6020_compat.o kboot_t8132.o \
 	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
 	mitigations.o \
@@ -410,6 +421,10 @@ build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+ifeq ($(ESP_STAGE2),1)
+$(BUILD_ALL_OBJS): Makefile
+endif
 
 # special target for usage by aura.loadobjs
 invoke_cc:

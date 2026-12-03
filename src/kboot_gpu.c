@@ -1376,14 +1376,15 @@ static int g15_set_csafr(void *dt, const struct g15_aux aux[2], u32 sram_uv, u32
     return 0;
 }
 
-/* The gpu node properties that hold stand-ins, not this Mac's values (T6031) */
-static int g15_set_standins(void *dt)
+/* The G15C gpu-node properties that hold stand-ins, not measured power values. */
+static int g15_set_standins(void *dt, const struct g15_soc *soc)
 {
     static const char list[] = "apple,core-leak-coef\0apple,sram-leak-coef\0apple,cs-leak-coef\0"
                                "apple,afr-leak-coef\0opp-microwatt";
     int gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop(dt, gpu, "asahi,t6031-gpu-standin", list, sizeof(list)))
-        bail("FDT: GPU: failed to set asahi,t6031-gpu-standin\n");
+    const char *prop = soc->chip == T6034 ? "asahi,t6034-gpu-standin" : "asahi,t6031-gpu-standin";
+    if (gpu < 0 || fdt_setprop(dt, gpu, prop, list, sizeof(list)))
+        bail("FDT: GPU: failed to set %s\n", prop);
     return 0;
 }
 
@@ -1430,53 +1431,57 @@ static int g15_set_status(void *dt, const char *path, const char *status)
  * - apple,min-sram-microvolt, the lowest SRAM voltage of the ADT pstates,
  * - apple,idleoff-standby-timer, only when the ADT has gpu-idleoff-standby-timer.
  */
-static const struct {
-    const char *adt;
-    const char *dt;
-} g15_power_props[] = {
-    {"gpu-perf-base-pstate", "apple,perf-base-pstate"},
-    {"gpu-avg-power-filter-tc-ms", "apple,avg-power-filter-tc-ms"},
-    {"gpu-avg-power-ki-only", "apple,avg-power-ki-only"},
-    {"gpu-avg-power-kp", "apple,avg-power-kp"},
-    {"gpu-avg-power-min-duty-cycle", "apple,avg-power-min-duty-cycle"},
-    {"gpu-avg-power-target-filter-tc", "apple,avg-power-target-filter-tc"},
-    {"gpu-fast-die0-integral-gain", "apple,fast-die0-integral-gain"},
-    {"gpu-fast-die0-proportional-gain", "apple,fast-die0-proportional-gain"},
-    {"gpu-perf-boost-ce-step", "apple,perf-boost-ce-step"},
-    {"gpu-perf-boost-min-util", "apple,perf-boost-min-util"},
-    {"gpu-perf-filter-drop-threshold", "apple,perf-filter-drop-threshold"},
-    {"gpu-perf-filter-time-constant", "apple,perf-filter-time-constant"},
-    {"gpu-perf-filter-time-constant2", "apple,perf-filter-time-constant2"},
-    {"gpu-perf-integral-gain", "apple,perf-integral-gain"},
-    {"gpu-perf-integral-gain2", "apple,perf-integral-gain2"},
-    {"gpu-perf-integral-min-clamp", "apple,perf-integral-min-clamp"},
-    {"gpu-perf-proportional-gain", "apple,perf-proportional-gain"},
-    {"gpu-perf-proportional-gain2", "apple,perf-proportional-gain2"},
-    {"gpu-perf-tgt-utilization", "apple,perf-tgt-utilization"},
-    {"gpu-power-sample-period", "apple,power-sample-period"},
-    {"gpu-ppm-filter-time-constant-ms", "apple,ppm-filter-time-constant-ms"},
-    {"gpu-ppm-ki", "apple,ppm-ki"},
-    {"gpu-ppm-kp", "apple,ppm-kp"},
-    {"gpu-pwr-filter-time-constant", "apple,pwr-filter-time-constant"},
-    {"gpu-pwr-integral-gain", "apple,pwr-integral-gain"},
-    {"gpu-pwr-integral-min-clamp", "apple,pwr-integral-min-clamp"},
-    {"gpu-pwr-min-duty-cycle", "apple,pwr-min-duty-cycle"},
-    {"gpu-pwr-proportional-gain", "apple,pwr-proportional-gain"},
-    {"gpu-pwr-sample-period-aic-clks", "apple,pwr-sample-period-aic-clks"},
-    {"gpu-se-engagement-criteria", "apple,se-engagement-criteria"},
-    {"gpu-se-filter-time-constant", "apple,se-filter-time-constant"},
-    {"gpu-se-filter-time-constant-1", "apple,se-filter-time-constant-1"},
-    {"gpu-se-inactive-threshold", "apple,se-inactive-threshold"},
-    {"gpu-se-ki", "apple,se-ki"},
-    {"gpu-se-ki-1", "apple,se-ki-1"},
-    {"gpu-se-kp", "apple,se-kp"},
-    {"gpu-se-kp-1", "apple,se-kp-1"},
-    {"gpu-se-reset-criteria", "apple,se-reset-criteria"},
-    {"gpu-se-tgt", "apple,se-target"},
-};
+#define G15_POWER_PROP_COUNT 39
+/* Suffixes after "gpu-" (ADT) and "apple," (DT); "se-tgt" maps to "apple,se-target". */
+static const char g15_power_props[] = "perf-base-pstate\0"
+                                      "avg-power-filter-tc-ms\0"
+                                      "avg-power-ki-only\0"
+                                      "avg-power-kp\0"
+                                      "avg-power-min-duty-cycle\0"
+                                      "avg-power-target-filter-tc\0"
+                                      "fast-die0-integral-gain\0"
+                                      "fast-die0-proportional-gain\0"
+                                      "perf-boost-ce-step\0"
+                                      "perf-boost-min-util\0"
+                                      "perf-filter-drop-threshold\0"
+                                      "perf-filter-time-constant\0"
+                                      "perf-filter-time-constant2\0"
+                                      "perf-integral-gain\0"
+                                      "perf-integral-gain2\0"
+                                      "perf-integral-min-clamp\0"
+                                      "perf-proportional-gain\0"
+                                      "perf-proportional-gain2\0"
+                                      "perf-tgt-utilization\0"
+                                      "power-sample-period\0"
+                                      "ppm-filter-time-constant-ms\0"
+                                      "ppm-ki\0"
+                                      "ppm-kp\0"
+                                      "pwr-filter-time-constant\0"
+                                      "pwr-integral-gain\0"
+                                      "pwr-integral-min-clamp\0"
+                                      "pwr-min-duty-cycle\0"
+                                      "pwr-proportional-gain\0"
+                                      "pwr-sample-period-aic-clks\0"
+                                      "se-engagement-criteria\0"
+                                      "se-filter-time-constant\0"
+                                      "se-filter-time-constant-1\0"
+                                      "se-inactive-threshold\0"
+                                      "se-ki\0"
+                                      "se-ki-1\0"
+                                      "se-kp\0"
+                                      "se-kp-1\0"
+                                      "se-reset-criteria\0"
+                                      "se-tgt\0";
+
+static void g15_power_prop_name(const char *prefix, const char *suffix, char *out, size_t len)
+{
+    if (prefix[0] == 'a' && !strcmp(suffix, "se-tgt"))
+        suffix = "se-target";
+    snprintf(out, len, "%s%s", prefix, suffix);
+}
 
 struct g15_power_values {
-    u32 val[ARRAY_SIZE(g15_power_props)];
+    u32 val[G15_POWER_PROP_COUNT];
     u32 fast_die_mask;
     u32 min_sram_uv;
     bool have_idleoff;
@@ -1490,9 +1495,13 @@ struct g15_power_values {
 static int g15_get_power_props(int sgx, u32 count, u32 table_count, const struct perf_state *core,
                                struct g15_power_values *pv)
 {
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props); i++)
-        if (g15_adt_u32(sgx, g15_power_props[i].adt, &pv->val[i]))
-            bail("ADT: GPU: missing or invalid %s\n", g15_power_props[i].adt);
+    size_t idx = 0;
+    for (const char *suf = g15_power_props; *suf; suf += strlen(suf) + 1, idx++) {
+        char name[48];
+        g15_power_prop_name("gpu-", suf, name, sizeof(name));
+        if (g15_adt_u32(sgx, name, &pv->val[idx]))
+            bail("ADT: GPU: missing or invalid %s\n", name);
+    }
 
     if (g15_adt_u32(sgx, "gpu-fast-die0-sensor-mask", &pv->fast_die_mask))
         bail("ADT: GPU: missing or invalid gpu-fast-die0-sensor-mask\n");
@@ -1539,7 +1548,7 @@ static int g15_get_power_props(int sgx, u32 count, u32 table_count, const struct
 
     printf("ADT: GPU: %u power-management values, fast-die sensor mask 0x%x, SRAM floor %u mV, "
            "idle-off standby timer %s\n",
-           (u32)ARRAY_SIZE(g15_power_props), pv->fast_die_mask, min_mv,
+           (u32)G15_POWER_PROP_COUNT, pv->fast_die_mask, min_mv,
            pv->have_idleoff ? "present" : "absent (kernel default)");
     return 0;
 }
@@ -1551,8 +1560,12 @@ static int g15_set_power_props(void *dt, const struct g15_power_values *pv)
         bail("FDT: GPU: gpu alias lost\n");
 
     int err = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props) && !err; i++)
-        err = fdt_setprop_u32(dt, gpu, g15_power_props[i].dt, pv->val[i]);
+    size_t idx = 0;
+    for (const char *suf = g15_power_props; *suf && !err; suf += strlen(suf) + 1, idx++) {
+        char name[48];
+        g15_power_prop_name("apple,", suf, name, sizeof(name));
+        err = fdt_setprop_u32(dt, gpu, name, pv->val[idx]);
+    }
     if (!err)
         err = fdt_setprop_u64(dt, gpu, "apple,fast-die0-sensor-mask", pv->fast_die_mask);
     if (!err)
@@ -1563,7 +1576,7 @@ static int g15_set_power_props(void *dt, const struct g15_power_values *pv)
         bail("FDT: GPU: failed to add the power-management properties (%d)\n", err);
 
     printf("FDT: GPU: %u power-management properties added from the ADT\n",
-           (u32)ARRAY_SIZE(g15_power_props) + 2 + pv->have_idleoff);
+           (u32)G15_POWER_PROP_COUNT + 2 + pv->have_idleoff);
     return 0;
 }
 
@@ -2094,9 +2107,9 @@ static const struct g15_soc g15_soc_t8122_standin = {
 };
 
 /*
- * T6031 (M3 Max, G15C), J514C/J516C only, requires chosen.asahi,t6031-gpu=1 (on a J516C,
- * dt_set_m3_defaults() sets it unless a config line set it): the J613 14.x setup with T6031
- * values, with these differences.
+ * T6031 (M3 Max, G15C), J514C/J516C only, requires chosen.asahi,t6031-gpu=1. Defaults supply
+ * it on the J516C only; an explicit config line always wins.
+ * This is the J613 14.x setup with T6031 values, with these differences.
  * - The identity, topology and core masks come from the bounded powered identity read that runs
  *   first (t6031_gpu_probe()), which puts the GPU power closure back exactly as iBoot left it. The
  *   setup itself touches no GPU hardware and leaves the GPU unpowered: the kernel's power domain
@@ -2113,10 +2126,9 @@ static const struct g15_soc g15_soc_t8122_standin = {
 
 static int g15c_standin_read_leak(const struct g15_soc *soc, float *leak)
 {
-    UNUSED(soc);
-    printf("FDT: GPU: T6031 leakage: stand-in %u per cluster (no G15C leakage source); SRAM, CS "
+    printf("FDT: GPU: %s leakage: stand-in %u per cluster (no G15C leakage source); SRAM, CS "
            "and AFR 0\n",
-           (u32)G15C_STANDIN_LEAK);
+           soc->name, (u32)G15C_STANDIN_LEAK);
     *leak = G15C_STANDIN_LEAK;
     return 0;
 }
@@ -2124,7 +2136,7 @@ static int g15c_standin_read_leak(const struct g15_soc *soc, float *leak)
 static void calc_power_t6031_standin(u32 count, const struct perf_state *core, float leak,
                                      u32 enabled_cores, u32 *max_pwr)
 {
-    printf("FDT: GPU: T6031 power model: stand-in, the G15S model for %u cores (not measured; "
+    printf("FDT: GPU: G15C power model: stand-in, the G15S model for %u cores (not measured; "
            "does not limit clocks)\n",
            enabled_cores);
     calc_power_t6030(count, core, leak, enabled_cores, max_pwr);
@@ -2151,17 +2163,38 @@ static const struct g15_soc g15_soc_t6031 = {
     .calc_power = calc_power_t6031_standin,
 };
 
-/* This boot's T6031 firmware family (NULL: not admitted) and powered identity, set before the setup
- */
-static const struct fw_version_info *g15_t6031_fw;
-static struct t8122_powered_identity g15_t6031_id;
-
 /*
- * T6031: the identity of the bounded probe that ran before this setup, instead of g15_read_hw()'s
- * power-on and reads. The device tree's GPU windows must still be the ADT's.
+ * T6034 (every board: J514M, J516M): four physical G15C clusters; the enabled cores come from the
+ * bounded powered identity probe (dt_measure_gpu_t6034()), not from the fuses.
  */
-static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core_count,
-                         u32 *clusters_out, u32 *enabled_cores, float *leak)
+static const struct g15_soc g15_soc_t6034 = {
+    .chip = T6034,
+    .name = "T6034",
+    .gpu_name = "G15C",
+    .compatible = "apple,agx-t6034",
+    .optin = "asahi,t6034-gpu",
+    .id_gen = 7,
+    .id_variant = 4, // drm/asahi hw/agx3.rs T6031: family 7, variant 4 = C
+    .cores_per_cluster = T6031_CORES_PER_CLUSTER,
+    .clusters = T6031_GPU_CLUSTERS,
+    .dies = 1,
+    .mask2_bits = 32,
+    .power_props = true,
+    .family_fw = true,
+    .probed = true,
+    .csafr = true,
+    .fw_nub = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .read_leak = g15c_standin_read_leak,
+    .calc_power = calc_power_t6031_standin,
+};
+
+/* This boot's G15C firmware family (NULL: not admitted) and powered identity, set before the setup
+ */
+static const struct fw_version_info *g15_g15c_fw;
+static struct t8122_powered_identity g15_g15c_id;
+
+/* The device tree's GPU windows are the ADT's, and the bounded identity probe passed. */
+static AURA_XTEXT int g15_probed_check(void *dt, int gpu, const struct g15_soc *soc)
 {
     int sgx_path[8], asc_path[8];
     u64 sgx_base, asc_base, dt_sgx, dt_asc;
@@ -2176,17 +2209,36 @@ static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core
     if (dt_sgx != sgx_base || dt_asc != asc_base)
         bail("FDT: GPU: DT sgx/asc 0x%lx/0x%lx do not match ADT 0x%lx/0x%lx\n", dt_sgx, dt_asc,
              sgx_base, asc_base);
-    if (g15_t6031_id.result != T8122_ID_PASS)
+    if (g15_g15c_id.result != T8122_ID_PASS)
         bail("FDT: GPU: %s powered identity result %u, not 1 (pass): GPU node not filled\n",
-             soc->name, g15_t6031_id.result);
+             soc->name, g15_g15c_id.result);
+    return 0;
+}
+
+/*
+ * G15C: the identity of the bounded probe that ran before this setup, instead of g15_read_hw()'s
+ * power-on and reads. The device tree's GPU windows must still be the ADT's.
+ */
+static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core_count,
+                         u32 *clusters_out, u32 *enabled_cores, float *leak)
+{
+    if (g15_probed_check(dt, gpu, soc))
+        return -1;
 
     *clusters_out = soc->clusters;
-    *enabled_cores = t6031_core_counts(&g15_t6031_id, core_count);
+    *enabled_cores = t6031_core_counts(&g15_g15c_id, core_count);
     printf("FDT: GPU: Core counts: ");
     for (u32 i = 0; i < soc->clusters; i++)
         printf("%d ", core_count[i]);
     printf("\n");
     return soc->read_leak(soc, leak);
+}
+
+/* kboot_gpu26.c's T6031 target: what must hold before the 27.2 handoff enables the GPU */
+int dt_gpu_t6031_27_check(void *dt)
+{
+    int gpu = fdt_path_offset(dt, "gpu");
+    return gpu < 0 ? -1 : g15_probed_check(dt, gpu, &g15_soc_t6031);
 }
 
 /*
@@ -2357,7 +2409,7 @@ static int dt_set_gpu_g15_inner(void *dt, const struct g15_soc *soc, bool armed)
      * register) is touched unless it is positively the 14.8.3 G15 ABI drm/asahi supports.
      */
     const struct fw_version_info *gfx_fw =
-        soc->family_fw ? g15_t6031_fw : firmware_gfx_version_ex(soc->chip, soc->fw_experimental);
+        soc->family_fw ? g15_g15c_fw : firmware_gfx_version_ex(soc->chip, soc->fw_experimental);
     if (soc->handoff && (!gfx_fw || gfx_fw->version != V14_8_3))
         return soc->handoff(dt, gfx_fw);
 
@@ -2498,7 +2550,7 @@ static int dt_set_gpu_g15_inner(void *dt, const struct g15_soc *soc, bool armed)
         return -1;
     if (soc->csafr && g15_set_csafr(dt, aux, csafr_sram_uv, soc->dies))
         return -1;
-    if (soc->probed && g15_set_standins(dt))
+    if (soc->probed && g15_set_standins(dt, soc))
         return -1;
 
     for (int i = 0; i < G15_NUM_REGIONS; i++) {
@@ -2760,7 +2812,7 @@ static void t6031_log_closure(const char *when, const struct t6031_closure *c, b
     printf("\n");
 }
 
-static void t6031_gpu_probe(void *dt)
+static AURA_XTEXT void t6031_gpu_probe(void *dt)
 {
     static const struct t6031_probe_ops ops = {
         .enable = t6031_probe_enable,
@@ -2772,7 +2824,7 @@ static void t6031_gpu_probe(void *dt)
     int sgx_path[8];
     u64 sgx_size;
 
-    g15_t6031_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
+    g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path) < 0 ||
         adt_get_reg(adt, sgx_path, "reg", 0, &p.sgx_base, &sgx_size) < 0 ||
         p.sgx_base != T6031_SGX_BASE || sgx_size < G15_SGX_CORE_MASK + 12) {
@@ -2790,17 +2842,17 @@ static void t6031_gpu_probe(void *dt)
         return;
     }
     t6031_log_closure("before", &p.closure, false);
-    g15_t6031_id = t6031_probe_run(&ops, &p);
+    g15_g15c_id = t6031_probe_run(&ops, &p);
     t6031_log_closure("after", &p.closure, true);
-    if (g15_t6031_id.result == T8122_ID_POWER_OFF_FAILED)
+    if (g15_g15c_id.result == T8122_ID_POWER_OFF_FAILED)
         printf("FDT: GPU: T6031 WARNING: the power closure is not as iBoot left it\n");
-    if (t6031_identity_publish(dt, &g15_t6031_id, &p.closure))
+    if (t6031_identity_publish(dt, &g15_g15c_id, &p.closure))
         printf("FDT: GPU: T6031 could not publish the powered identity\n");
     printf("FDT: GPU: T6031 powered identity result %u: ID_VERSION 0x%08x ID_COUNTS_1 0x%08x "
            "ID_COUNTS_2 0x%08x core masks 0x%x 0x%x 0x%x\n",
-           g15_t6031_id.result, g15_t6031_id.id_version, g15_t6031_id.id_counts_1,
-           g15_t6031_id.id_counts_2, g15_t6031_id.core_mask[0], g15_t6031_id.core_mask[1],
-           g15_t6031_id.core_mask[2]);
+           g15_g15c_id.result, g15_g15c_id.id_version, g15_g15c_id.id_counts_1,
+           g15_g15c_id.id_counts_2, g15_g15c_id.core_mask[0], g15_g15c_id.core_mask[1],
+           g15_g15c_id.core_mask[2]);
 }
 
 /*
@@ -2808,12 +2860,13 @@ static void t6031_gpu_probe(void *dt)
  * setup (which itself touches no GPU hardware). Each part is fail-soft; all three
  * require chosen.asahi,t6031-gpu=1 because this profile uses unmeasured power stand-ins. On a
  * J516C dt_set_m3_defaults() sets it unless a config line set it (=0 keeps all three off); a
- * J514C still needs the line.
+ * J514C owner sets it with their own line. A known 27.2 image gets the 27.2 handoff instead of
+ * the GPU setup (dt_set_gpu_t6031_27(): no stand-ins, the same switch).
  */
 static int dt_set_gpu_t6031(void *dt)
 {
-    g15_t6031_fw = NULL;
-    g15_t6031_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
+    g15_g15c_fw = NULL;
+    g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6031_board(dt)) {
         printf("FDT: GPU: T6031: not a J514C/J516C device tree, nothing done\n");
         return 0;
@@ -2824,9 +2877,92 @@ static int dt_set_gpu_t6031(void *dt)
                g15_soc_t6031.optin);
         return 0;
     }
-    g15_t6031_fw = dt_t6031_gpu_image(dt);
+    g15_g15c_fw = dt_t6031_gpu_image(dt);
     t6031_gpu_probe(dt);
+    /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
+    if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
+        return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6031);
+}
+
+/*
+ * J514M/T6034 identity measurement: normal boot, no enable parameter. Reuse the
+ * bounded G15C identity probe and exact power restoration; never enable the GPU
+ * or mailbox, allocate GPU regions, or start firmware itself. The subsequent
+ * handoff uses this result; Linux separately admits the full firmware digest.
+ * Only normalized identity and firmware-header facts leave this measurement.
+ */
+static int dt_measure_gpu_t6034(void *dt)
+{
+    static const char *node_name = "asahi,t6034-gpu-powered-identity";
+    static const struct t6031_probe_ops ops = {
+        .enable = t6031_probe_enable,
+        .active = t6031_probe_active,
+        .read = t6031_probe_read,
+        .restore = t6031_probe_restore,
+    };
+    struct t6031_probe p;
+    int path[8], gpu;
+    u64 size;
+    gpu = fdt_path_offset(dt, "gpu");
+    if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6034"))
+        return 0;
+    /*
+     * The caller, dt_set_gpu_t6034(), has already required chosen.asahi,t6034-gpu=1 (g15_optin();
+     * after a lost config line dt_set_m3_defaults() has dropped every asahi,t6034- line).
+     * The probe reads the GPU at the ADT's own /arm-io/sgx window (no other chip's base), and
+     * only when the device tree's gpu "sgx" reg is that same window, before anything is powered.
+     */
+    int chosen;
+    u64 dt_sgx;
+    if (adt_path_offset_trace(adt, "/arm-io/sgx", path) < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &p.sgx_base, &size) < 0 || !p.sgx_base ||
+        size < G15_SGX_CORE_MASK + 12 || g15_dt_reg_by_name(dt, gpu, "sgx", &dt_sgx) ||
+        dt_sgx != p.sgx_base || t6031_closure_get("/arm-io/sgx", &p.closure) ||
+        t6031_identity_node_named(dt, p.closure.n, node_name) < 0) {
+        printf("FDT: GPU: T6034 measurement prerequisites failed; no power-on\n");
+        return 0;
+    }
+    struct t8122_powered_identity id = t6031_probe_run(&ops, &p);
+    g15_g15c_id = id;
+    if (t6031_identity_publish_named(dt, &id, &p.closure, node_name))
+        printf("FDT: GPU: T6034 identity publication failed\n");
+    printf("FDT: GPU: T6034 identity result %u, version 0x%x counts 0x%x/0x%x "
+           "masks 0x%x/0x%x/0x%x\n",
+           id.result, id.id_version, id.id_counts_1, id.id_counts_2, id.core_mask[0],
+           id.core_mask[1], id.core_mask[2]);
+    if (id.result == T8122_ID_POWER_OFF_FAILED) {
+        printf("FDT: GPU: T6034 WARNING: power closure restoration failed\n");
+        return 0;
+    }
+    g15_g15c_fw = dt_t6031_gpu_image_named(dt, "asahi,t6034-gpu-image");
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    const char *props[] = {"perf-state-count", "gpu-num-perf-states", "perf-state-table-count"};
+    for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
+        u32 value;
+        if (!g15_adt_u32(sgx, props[i], &value)) {
+            chosen = fdt_path_offset(dt, "/chosen");
+            int node = chosen < 0 ? chosen : fdt_subnode_offset(dt, chosen, node_name);
+            if (node >= 0)
+                fdt_setprop_u32(dt, node, props[i], value);
+        }
+    }
+    return 0;
+}
+
+/* Any T6034 tree (no board list) and the owner's choice, then the measured G15C handoff. */
+static int dt_set_gpu_t6034(void *dt)
+{
+    g15_g15c_fw = NULL;
+    g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
+    if (!t6034_tree(dt))
+        return 0;
+    if (!g15_optin(dt, g15_soc_t6034.optin)) {
+        g15_disable(dt);
+        return 0;
+    }
+    dt_measure_gpu_t6034(dt);
+    return dt_set_gpu_g15(dt, &g15_soc_t6034);
 }
 
 /*
@@ -5308,6 +5444,8 @@ int dt_set_gpu(void *dt)
             return dt_set_gpu_g15(dt, &g15_soc_t6030);
         case T6031:
             return dt_set_gpu_t6031(dt);
+        case T6034:
+            return dt_set_gpu_t6034(dt);
         case T6032:
             /*
              * T6032 (J575D): refused until the firmware ABI exists. Missing pieces, each one a

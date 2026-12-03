@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""The M3, M4, M4 Pro, M5 Pro and A18 Pro ANE preload handoff: reservations, memory regions and
-firmware IOVAs.
+"""The M2, M3, M4, M4 Pro, M5 Pro and A18 Pro ANE preload handoff: reservations, memory regions
+and firmware IOVAs.
 
 Runs kboot.c's dt_set_ane_firmware(), dt_set_ane_node(), dt_ane_fill_region() and
 dt_get_or_add_reserved_mem() as they are, on real FDTs built with aura's libfdt, against a
 fake ADT. Segment values are the J615 27.2 /arm-io/ane, J616s 26.6.2 /arm-io/ane0, the Neo (J700)
 26.6.2 /arm-io/ane, the J713 26.6.2 /arm-io/ane and the J714s and J716c 27.0 /arm-io/ane0
-segment-ranges. The T6050 DTs also have a soc@200000000 ahead of the /soc that holds the ANE,
+segment-ranges, and the J473 27.2 /arm-io/ane (M2, optional: its 13.5 disk path stays). The T6050 DTs also have a soc@200000000 ahead of the /soc that holds the ANE,
 which libfdt resolves "/soc" to.
 """
 
@@ -39,6 +39,10 @@ BOARDS = {
                   adt="/arm-io/ane0", text=0x10000DC0000, data=0x10002268000, text_sz=0xC0000,
                   data_sz=0x2AC000, data_iova=0x100000C0000, phys_base=0x10003DC8000,
                   sibling=1, nub_preload=0),
+    "j473": dict(compat="apple,t8112-ane", node="ane@26a000000", adt="/arm-io/ane",
+                 text=0x80093C000, data=0x800BE8000, text_sz=0xD8000, data_sz=0x614000,
+                 data_iova=0x8000D8000, phys_base=0x802000000, sibling=0, nub_preload=0,
+                 dram=0x800000000, optional=1),
 }
 
 
@@ -51,7 +55,7 @@ def test_ane_preload_handoff(tmp_path, board):
         start = source.index("static int " + name + "(")
         return source[start:source.index("\n}", start) + 2] + "\n"
 
-    start = source.rindex("/*\n", 0, source.index("Neural Engines run firmware that iBoot preloads"))
+    start = source.index("static const char *const ane_compatibles[]")
     end = source.index("\n}", source.index("static int dt_set_ane_firmware(void)")) + 2
     production = function("dt_get_or_add_reserved_mem") + source[start:end] + "\n"
     header = (ROOT / "src/adt.h").read_text()
@@ -145,8 +149,8 @@ static void reset_adt(void)
     have_nub = @NUB_PRELOAD@;
     have_nub_preloaded = @NUB_PRELOAD@;
     nub_preloaded = @NUB_PRELOAD@ ? 1 : 0;
-    dram_base = 0x10000000000UL;
-    segments[0] = (struct adt_segment_ranges){@TEXT@UL, 0, 0x10000000000UL, @TEXT_SZ@, 1};
+    dram_base = @DRAM@UL;
+    segments[0] = (struct adt_segment_ranges){@TEXT@UL, 0, @DRAM@UL, @TEXT_SZ@, 1};
     segments[1] = (struct adt_segment_ranges){@DATA@UL, @TEXT_SZ@, @DATA_IOVA@UL,
                                               @DATA_SZ@, 0};
     segments_len = sizeof(segments);
@@ -244,17 +248,28 @@ static void check_handoff(const char *want_status)
     assert(names && len == 28 && !memcmp(names, "firmware-text\0firmware-data", 28));
     const fdt64_t *iovas = fdt_getprop(dt, ane, "apple,firmware-iovas", &len);
     assert(iovas && len == 16);
-    assert(fdt64_ld(&iovas[0]) == 0x10000000000UL && fdt64_ld(&iovas[1]) == @DATA_IOVA@UL);
+    assert(fdt64_ld(&iovas[0]) == @DRAM@UL && fdt64_ld(&iovas[1]) == @DATA_IOVA@UL);
+    /* Only the optional (M2) handoff says that a disk image must not be used. */
+    assert(!fdt_getprop(dt, ane, "apple,firmware-preloaded", NULL) == !@OPTIONAL@);
 }
 
-/* A refused handoff disables the node and never reserves anything. */
+/*
+ * A refused handoff disables the node and never reserves anything. An optional
+ * (M2) handoff leaves the FDT byte for byte as it was: the disk loader stays.
+ */
 static void check_refused(void (*fault)(void), const char *what)
 {
     for (int form = 0; form < 2; form++) {
         reset_adt();
         fault();
         build(form, "okay", true);
+        memcpy(before, blob, sizeof(blob));
         assert(dt_set_ane_firmware() == 0);
+        if (@OPTIONAL@) {
+            assert(!memcmp(before, blob, sizeof(blob)));
+            printf("optional skipped (%s, %s DT): ok\n", what, form ? "placeholder" : "older");
+            continue;
+        }
         assert(!strcmp(status(), "disabled"));
         int resv = fdt_path_offset(dt, "/reserved-memory");
         int count = 0, child;
@@ -323,14 +338,28 @@ int main(void)
     assert(!memcmp(before, blob, sizeof(blob)));
     printf("no ANE node, DT unchanged: ok\n");
 
-    /* Under a hypervisor (EL1 guest) the regions are handed over without the marker. */
-    reset_adt();
-    el2 = false;
-    build(true, "okay", true);
-    assert(dt_set_ane_firmware() == 0);
-    assert(!marker());
-    assert(fdt_getprop(dt, ane_node(), "apple,firmware-iovas", NULL));
-    printf("EL1 guest: regions handed over, no cold-boot marker: ok\n");
+    /*
+     * Under a hypervisor (EL1 guest) the regions are handed over without the marker. An
+     * optional handoff has no cold ownership there, so a valid native-size ADT leaves the
+     * FDT exactly as it was (no apple,firmware-preloaded: the legacy loader stays usable).
+     */
+    for (int form = 0; form < 2; form++) {
+        reset_adt();
+        el2 = false;
+        build(form, "okay", true);
+        memcpy(before, blob, sizeof(blob));
+        assert(dt_set_ane_firmware() == 0);
+        assert(!marker());
+        assert(!strcmp(status(), "okay"));
+        if (@OPTIONAL@) {
+            assert(!memcmp(before, blob, sizeof(blob)));
+            assert(!fdt_getprop(dt, ane_node(), "apple,firmware-preloaded", NULL));
+            assert(!fdt_getprop(dt, ane_node(), "apple,firmware-iovas", NULL));
+        } else {
+            assert(fdt_getprop(dt, ane_node(), "apple,firmware-iovas", NULL));
+        }
+    }
+    printf("EL1 guest: no cold-boot marker, optional handoff leaves the FDT: ok\n");
 
     check_refused(no_ane0, "no ADT node");
     check_refused(not_preloaded, "not preloaded");
@@ -354,8 +383,12 @@ int main(void)
     assert(stray >= 0 && !fdt_setprop_u32(dt, stray, "phandle", 0x20));
     fdt32_t regions[2] = {cpu_to_fdt32(0x10), cpu_to_fdt32(0x20)};
     assert(!fdt_setprop(dt, ane_node(), "memory-region", regions, sizeof(regions)));
+    memcpy(before, blob, sizeof(blob));
     assert(dt_set_ane_firmware() == 0);
-    assert(!strcmp(status(), "disabled"));
+    if (@OPTIONAL@)
+        assert(!memcmp(before, blob, sizeof(blob)));
+    else
+        assert(!strcmp(status(), "disabled"));
     printf("stray placeholder refused: ok\n");
     return 0;
 }
@@ -366,6 +399,8 @@ int main(void)
                        ("@TEXT_SZ@", "0x%x" % b["text_sz"]), ("@DATA_SZ@", "0x%x" % b["data_sz"]),
                        ("@DATA_IOVA@", "0x%x" % b["data_iova"]),
                        ("@PHYS_BASE@", "0x%x" % b["phys_base"]), ("@SIBLING@", str(b["sibling"])),
-                       ("@NUB_PRELOAD@", str(b["nub_preload"]))):
+                       ("@NUB_PRELOAD@", str(b["nub_preload"])),
+                       ("@DRAM@", "0x%x" % b.get("dram", 0x10000000000)),
+                       ("@OPTIONAL@", str(b.get("optional", 0)))):
         program = program.replace(key, value)
     run_c(tmp_path, "ane-preload-" + board, program)
