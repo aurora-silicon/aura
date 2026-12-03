@@ -28,6 +28,12 @@ SECTIONS {
     _text_start = .;
     .init : ALIGN(_layout_step) {
         *(.init)
+        /*
+         * The exception vector tables, 2 KiB each on a 2 KiB boundary, next to each other and to
+         * start.S's: anywhere else each one costs up to 2 KiB of padding, a different amount
+         * whenever the code in front of it changes size.
+         */
+        *(.text.vectors)
         *(.init.*)
         /*
          * Run-once OS preparation. .text follows .init directly, so where an object goes no

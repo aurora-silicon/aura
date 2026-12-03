@@ -2,6 +2,9 @@
 
 #include "exception.h"
 
+/* The vector tables are sections of their own (aura-raw.ld). */
+.section .text.vectors, "ax"
+
 .align 11
 .globl _hv_vectors_start
 _hv_vectors_start:
@@ -53,6 +56,8 @@ _hv_vectors_start:
     mov x9, 's'
     b exc_unk
     .align 7
+
+.text
 
 .globl _hv_entry
 .type _hv_entry, @function
