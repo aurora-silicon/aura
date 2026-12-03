@@ -17,7 +17,7 @@ def test_poisoned_session_refuses_io_before_buffer_changes(tmp_path):
                      source.index("/* The ADT describes a post-M4 ANS")]
     # The ANS power helpers between these fragments need physical firmware state.
     execute += source[source.index("/* A write or flush, timed:"):
-                      source.index("bool nvme_init(void)")]
+                      source.index("/* Nothing at all arrives in ANS's mailbox")]
     read = source[source.index("bool nvme_flush("):]
     read_limit = next(line for line in (root / "src/nvme.h").read_text().splitlines()
                       if line.startswith("#define NVME_MAX_READ_BLOCKS "))

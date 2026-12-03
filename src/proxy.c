@@ -107,6 +107,11 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                                      request->args[3], request->args[4]);
             break;
         case P_VECTOR:
+            if (display_needs_live_receiver()) {
+                printf("proxy: raw vector cannot hand over the running DCP\n");
+                reply->status = S_ERROR;
+                break;
+            }
             /* A chainload is not a Linux kboot; clear any stale prepare_dt request. */
             nvme_keep_for_kboot(false);
             // forcefully restore tps6598x IRQs
@@ -433,13 +438,14 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_KBOOT_BOOT:
-#ifdef SPTM_VIRT_ESP
-            /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT_ESP builds (see
-             * payload.c); a macOS-only ESP stage 2 never services this proxy command. */
-            panic("proxy: P_KBOOT_BOOT is gated out of SPTM_VIRT_ESP builds\n");
+#ifdef SPTM_VIRT
+            /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT builds (see
+             * payload.c); an SPTM-virt image never services this proxy command. */
+            panic("proxy: P_KBOOT_BOOT is gated out of SPTM_VIRT builds\n");
 #else
             if (kboot_boot((void *)request->args[0]) == 0)
                 return 1;
+            reply->status = S_ERROR; /* refused: the caller sees it */
             nvme_keep_for_kboot(false);
 #endif
             break;
@@ -450,8 +456,8 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             kboot_set_initrd((void *)request->args[0], request->args[1]);
             break;
         case P_KBOOT_PREPARE_DT:
-#ifdef SPTM_VIRT_ESP
-            panic("proxy: P_KBOOT_PREPARE_DT is gated out of SPTM_VIRT_ESP builds\n");
+#ifdef SPTM_VIRT
+            panic("proxy: P_KBOOT_PREPARE_DT is gated out of SPTM_VIRT builds\n");
 #else
             /* Decided before the tree is built: it describes ANS as running or as powered off. */
             if (nvme_keep_for_kboot(true))
@@ -512,7 +518,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_CDC_SCHEDULE:
-            if (request->args[0] > 15000 || request->args[1] || request->args[2] > 7 ||
+            if (request->args[0] > 15000 || request->args[1] || request->args[2] > 0xf ||
                 usb_cdc_schedule(request->args[0], request->args[1], request->args[2]))
                 reply->status = S_ERROR;
             break;
