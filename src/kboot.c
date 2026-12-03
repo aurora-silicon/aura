@@ -11185,6 +11185,7 @@ static size_t pmp_alias_space(int pmp_iop_anode)
     size_t need = pmp_fdt_prop_space(strlen("apple,board-id"), sizeof(u32)) +
                   pmp_fdt_prop_space(strlen("apple,dram-vendor-id"), sizeof(u32)) +
                   pmp_fdt_prop_space(strlen("apple,dram-capacity"), sizeof(u32)) +
+                  pmp_fdt_prop_space(strlen("apple,sram-keep"), 2 * sizeof(u32)) +
                   pmp_fdt_prop_space(strlen("status"), sizeof("okay"));
 
     for (size_t i = 0; i < ARRAY_SIZE(pmp_bootargs); i++)
@@ -11453,6 +11454,9 @@ static int dt_set_pmp(void)
 
     if (dt_set_pmp_bootargs(fdt_path_offset(dt, "pmp"), pmp_iop_anode, false))
         return -1;
+
+    if (kboot_pmp_set_sram_keep(dt, fdt_path_offset(dt, "pmp")))
+        bail("FDT: failed to set pmp sram-keep\n");
 
     pmp_node = fdt_path_offset(dt, "pmp");
     if (fdt_setprop_string(dt, pmp_node, "status", "okay"))
