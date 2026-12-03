@@ -2193,12 +2193,8 @@ static const struct g15_soc g15_soc_t6034 = {
 static const struct fw_version_info *g15_g15c_fw;
 static struct t8122_powered_identity g15_g15c_id;
 
-/*
- * G15C: the identity of the bounded probe that ran before this setup, instead of g15_read_hw()'s
- * power-on and reads. The device tree's GPU windows must still be the ADT's.
- */
-static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core_count,
-                         u32 *clusters_out, u32 *enabled_cores, float *leak)
+/* The device tree's GPU windows are the ADT's, and the bounded identity probe passed. */
+static AURA_XTEXT int g15_probed_check(void *dt, int gpu, const struct g15_soc *soc)
 {
     int sgx_path[8], asc_path[8];
     u64 sgx_base, asc_base, dt_sgx, dt_asc;
@@ -2216,6 +2212,18 @@ static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core
     if (g15_g15c_id.result != T8122_ID_PASS)
         bail("FDT: GPU: %s powered identity result %u, not 1 (pass): GPU node not filled\n",
              soc->name, g15_g15c_id.result);
+    return 0;
+}
+
+/*
+ * G15C: the identity of the bounded probe that ran before this setup, instead of g15_read_hw()'s
+ * power-on and reads. The device tree's GPU windows must still be the ADT's.
+ */
+static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core_count,
+                         u32 *clusters_out, u32 *enabled_cores, float *leak)
+{
+    if (g15_probed_check(dt, gpu, soc))
+        return -1;
 
     *clusters_out = soc->clusters;
     *enabled_cores = t6031_core_counts(&g15_g15c_id, core_count);
@@ -2224,6 +2232,13 @@ static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core
         printf("%d ", core_count[i]);
     printf("\n");
     return soc->read_leak(soc, leak);
+}
+
+/* kboot_gpu26.c's T6031 target: what must hold before the 27.2 handoff enables the GPU */
+int dt_gpu_t6031_27_check(void *dt)
+{
+    int gpu = fdt_path_offset(dt, "gpu");
+    return gpu < 0 ? -1 : g15_probed_check(dt, gpu, &g15_soc_t6031);
 }
 
 /*
@@ -2797,7 +2812,7 @@ static void t6031_log_closure(const char *when, const struct t6031_closure *c, b
     printf("\n");
 }
 
-static void t6031_gpu_probe(void *dt)
+static AURA_XTEXT void t6031_gpu_probe(void *dt)
 {
     static const struct t6031_probe_ops ops = {
         .enable = t6031_probe_enable,
@@ -2845,7 +2860,8 @@ static void t6031_gpu_probe(void *dt)
  * setup (which itself touches no GPU hardware). Each part is fail-soft; all three
  * require chosen.asahi,t6031-gpu=1 because this profile uses unmeasured power stand-ins. On a
  * J516C dt_set_m3_defaults() sets it unless a config line set it (=0 keeps all three off); a
- * J514C owner sets it with their own line.
+ * J514C owner sets it with their own line. A known 27.2 image gets the 27.2 handoff instead of
+ * the GPU setup (dt_set_gpu_t6031_27(): no stand-ins, the same switch).
  */
 static int dt_set_gpu_t6031(void *dt)
 {
@@ -2863,6 +2879,9 @@ static int dt_set_gpu_t6031(void *dt)
     }
     g15_g15c_fw = dt_t6031_gpu_image(dt);
     t6031_gpu_probe(dt);
+    /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
+    if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
+        return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6031);
 }
 

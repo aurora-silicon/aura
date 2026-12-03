@@ -343,9 +343,10 @@ bool firmware_sfw_in_range(enum fw_version lower_bound, enum fw_version upper_bo
  * patchbay offset/size, text size) against the table below counts as a positive identification.
  *
  * Images without that header (G14G on 27.2) are identified by the ADT instead: the uuid string
- * iBoot publishes in /arm-io/gfx-asc/iop-gfx-nub for the image it loaded, together with the size
- * of the image's __TEXT segment. Such rows have nub_uuid set and are matched only when no
- * segment carries a header.
+ * iBoot publishes in /arm-io/gfx-asc/iop-gfx-nub (iop-gfx-nub0 where the ADT numbers it) for the
+ * image it loaded, together with the size of the image's __TEXT segment. Such rows have nub_uuid
+ * set and are matched only when no segment carries a header. (The 27.2 images have the header at
+ * text+0x200 instead; firmware_gfx_image_info_27() reads it.)
  *
  * Anything else (no header and no matching nub uuid, unknown image, read fault, odd ADT) makes
  * firmware_gfx_version() return NULL, and the caller must then leave the GPU disabled.
@@ -375,6 +376,12 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     /* 27.2 (26B123) G15S images, identified by the loaded TEXT size and the nub UUID. */
     {T6030, V27_2, "g15s 27.2 a000", {0}, 0, 0, 0x60000, false, "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"},
     {T6030, V27_2, "g15s 27.2 b000", {0}, 0, 0, 0x60000, false, "A0EA5119-604D-3372-B38F-528F9E967970"},
+    /*
+     * 27.2 (26B123) G15C images (T6031, M3 Max): the two builds of armfw_g15c.im4p in Apple's
+     * restore image. A J516c reports b000.
+     */
+    {T6031, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
+    {T6031, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
     /*
      * T8122 (M3, G15G): the image iBoot loads on the M3 Air (J613, chip revision C0, RTKit
      * 2419.140.12). Experimental: its ABI is taken to be the 14.8.3 G15S one and is not validated,
@@ -435,41 +442,67 @@ static int gfx_fw_read_header(u64 addr, u32 *hdr)
 }
 
 /*
- * Return only the fixed image-info identity of the already-loaded GFX image.
- * This diagnostic is not an ABI allowlist and does not start the GPU. The
- * address and length come from iBoot's ADT; reject MMIO, carveouts, malformed
- * extents and any read that faults before copying fields to the caller.
+ * The __TEXT segment iBoot loaded the GFX image into: the first of the ADT's segments, however
+ * many there are (two on 14.x, three on 27.2).
  */
-bool firmware_gfx_image_info(struct gfx_fw_image_info *out)
+static AURA_XTEXT bool gfx_fw_text_segment(struct adt_segment_ranges *text)
 {
-    if (!out)
-        return false;
     int node = adt_path_offset(adt, "/arm-io/gfx-asc");
     if (node < 0)
         return false;
 
     u32 len = 0;
     const struct adt_segment_ranges *seg = adt_getprop(adt, node, "segment-ranges", &len);
-    if (!seg || len != 2 * sizeof(*seg))
+    if (!seg || !len || len % sizeof(*seg))
         return false;
     const char *names = adt_getprop(adt, node, "segment-names", &len);
     if (!names || len < sizeof("__TEXT;") - 1 || memcmp(names, "__TEXT;", sizeof("__TEXT;") - 1))
         return false;
+    memcpy(text, seg, sizeof(*text));
+    return true;
+}
 
-    u64 phys = seg[0].phys;
-    u32 size = seg[0].size;
-    if (!phys || size < GFX_FW_HDR_OFFSET + GFX_FW_HDR_SIZE || (phys & 3) ||
-        phys + GFX_FW_HDR_OFFSET < phys)
-        return false;
-    u64 addr = phys + GFX_FW_HDR_OFFSET;
-    if (!gfx_fw_range_is_dram(addr, GFX_FW_HDR_SIZE) ||
-        gfx_fw_range_is_carveout(addr, GFX_FW_HDR_SIZE))
+/*
+ * Return only the fixed image-info identity of the already-loaded GFX image: of a 14.x one, or of
+ * a 27.2 one, whose header is elsewhere and whose absence is logged.
+ * This diagnostic is not an ABI allowlist and does not start the GPU. The
+ * address and length come from iBoot's ADT; reject MMIO, carveouts, malformed
+ * extents and any read that faults before copying fields to the caller.
+ */
+static AURA_XTEXT bool gfx_fw_loaded_image_info(bool v27, struct gfx_fw_image_info *out)
+{
+    const u64 offset = v27 ? GFX_FW_HDR_OFFSET_27 : GFX_FW_HDR_OFFSET;
+    u32 hdr[GFX_FW_HDR_SIZE / 4] = {0};
+    struct adt_segment_ranges text;
+    if (!out || !gfx_fw_text_segment(&text))
         return false;
 
-    u32 hdr[GFX_FW_HDR_SIZE / 4];
-    if (gfx_fw_read_header(addr, hdr))
+    u64 addr = text.phys + offset;
+    if (!text.phys || text.size < offset + GFX_FW_HDR_SIZE || (text.phys & 3) || addr < text.phys)
         return false;
-    return gfx_fw_parse_image_info(hdr, size, out);
+    bool safe = gfx_fw_range_is_dram(addr, GFX_FW_HDR_SIZE) &&
+                !gfx_fw_range_is_carveout(addr, GFX_FW_HDR_SIZE);
+    bool read = safe && !gfx_fw_read_header(addr, hdr);
+    if (!v27)
+        return read && gfx_fw_parse_image_info(hdr, text.size, out);
+    if (read && gfx_fw_parse_image_info_27(hdr, text.size, out))
+        return true;
+    printf("FW: GFX: no 27.2 header at 0x%lx: %s (%08x %08x %08x)\n", addr,
+           read   ? "other words"
+           : safe ? "fault"
+                  : "not plain DRAM",
+           hdr[0], hdr[1], hdr[2]);
+    return false;
+}
+
+bool firmware_gfx_image_info(struct gfx_fw_image_info *out)
+{
+    return gfx_fw_loaded_image_info(false, out);
+}
+
+bool firmware_gfx_image_info_27(struct gfx_fw_image_info *out)
+{
+    return gfx_fw_loaded_image_info(true, out);
 }
 
 bool firmware_gfx_rtkit_version(char out[GFX_FW_VERSION_MAX])
@@ -483,14 +516,10 @@ bool firmware_gfx_rtkit_version(char out[GFX_FW_VERSION_MAX])
         GFX_FW_VERSION_MAX > image.text_size - image.rtkit_version_offset)
         return false;
 
-    int node = adt_path_offset(adt, "/arm-io/gfx-asc");
-    if (node < 0)
+    struct adt_segment_ranges text;
+    if (!gfx_fw_text_segment(&text) || text.phys + image.rtkit_version_offset < text.phys)
         return false;
-    u32 len = 0;
-    const struct adt_segment_ranges *seg = adt_getprop(adt, node, "segment-ranges", &len);
-    if (!seg || len != 2 * sizeof(*seg) || seg[0].phys + image.rtkit_version_offset < seg[0].phys)
-        return false;
-    u64 addr = seg[0].phys + image.rtkit_version_offset;
+    u64 addr = text.phys + image.rtkit_version_offset;
     if (!gfx_fw_range_is_dram(addr, GFX_FW_VERSION_MAX) ||
         gfx_fw_range_is_carveout(addr, GFX_FW_VERSION_MAX))
         return false;
@@ -587,6 +616,8 @@ const struct fw_version_info *firmware_gfx_version_ex(u32 chip, bool experimenta
 
     /* No header in any segment: a headerless image, named by the uuid in the ADT. */
     int nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub");
+    if (nub < 0)
+        nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub0");
     u32 uuid_len = 0;
     const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &uuid_len);
     for (size_t j = 0; uuid && j < ARRAY_SIZE(gfx_fw_images); j++) {
