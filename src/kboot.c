@@ -6119,6 +6119,7 @@ static int dt_display_transaction(int (*apply)(unsigned int), unsigned int index
 }
 
 #define T8122_DCPEXT_READY "apple,t8122-dcpext-firmware-ready"
+#define T6031_DCPEXT_READY "apple,t6031-dcpext-firmware-ready"
 #define T8132_DCPEXT_READY "apple,t8132-dcpext-firmware-ready"
 #define T8132_DCP_READY    "apple,t8132-dcp-firmware-ready"
 
@@ -6589,14 +6590,15 @@ static int dt_t8122_dcpext_reserve(const char *nub_path, const char *alias)
     return dt_set_dcp_firmware(alias);
 }
 
-static int dt_reserve_dcpext_ready(unsigned int n, const char *marker, bool native26)
+static int dt_reserve_dcpext_ready(unsigned int n, const char *marker, bool shared_image)
 {
     if (n >= ARRAY_SIZE(dcpext_aliases))
         return -1;
     const char *alias = dcpext_aliases[n];
+    bool ext26 = shared_image && chip_id == T8122;
     char path[48];
     snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
-    if (native26)
+    if (ext26)
         dt_ext26_step("segment-DRAM-bounds");
     int nub = adt_path_offset(adt, path);
     int chosen = adt_path_offset(adt, "/chosen");
@@ -6616,16 +6618,16 @@ static int dt_reserve_dcpext_ready(unsigned int n, const char *marker, bool nati
             segments[i].remap > UINT64_MAX - size)
             return -1;
     }
-    /* Only T8122 can take the J613 native26 path; J713 keeps the shared reservation. */
-    if (native26 && dt_ext26_snapshot(alias))
+    /* Only T8122 can take the J613 native26 path; T6031 and J713 keep shared reservation. */
+    if (ext26 && dt_ext26_snapshot(alias))
         return -1;
     int ext = fdt_path_offset(dt, alias);
     bool native =
-        native26 && ext >= 0 && fdt_getprop(dt, ext, "apple,j613-25g83-dcpext-handoff", NULL);
+        ext26 && ext >= 0 && fdt_getprop(dt, ext, "apple,j613-25g83-dcpext-handoff", NULL);
     if (native)
         dt_ext26_step("firmware-memory-reservations");
     if (native ? dt_ext26_reserve(alias)
-        : native26
+        : shared_image
             ? dt_dcpext_inherited_darts(alias) || dt_t8122_dcpext_reserve(path, alias)
             : (dt_reserve_asc_firmware(path, NULL, alias, true, 0) || dt_set_dcp_firmware(alias)))
         return -1;
@@ -6642,6 +6644,11 @@ static int dt_reserve_dcpext_ready(unsigned int n, const char *marker, bool nati
 static int dt_reserve_t8122_dcpext_one(unsigned int n)
 {
     return dt_reserve_dcpext_ready(n, T8122_DCPEXT_READY, true);
+}
+
+static int dt_reserve_t6031_dcpext_one(unsigned int n)
+{
+    return dt_reserve_dcpext_ready(n, T6031_DCPEXT_READY, true);
 }
 
 static int dt_reserve_j713_dcpext_one(unsigned int n)
@@ -6815,16 +6822,42 @@ static bool dt_t8122_dcpext_armed(const char *alias)
 }
 
 /*
+ * T6031: reserve an external DCP's firmware for the kernel's gate only when the internal display
+ * was handed over (apple,t6031-handoff on dcp) and the external processor shares the internal
+ * image's ADT text range and UUID (dt_t8122_dcpext_shares_image()). With
+ * chosen.asahi,t6031-dcpext=1 it is armed; any other value turns it off. Without a line it is on
+ * by default unless a config line was lost.
+ */
+static bool dt_t6031_dcpext_armed(const char *alias)
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int len = 0;
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t6031-dcpext", &len);
+    int panel = fdt_path_offset(dt, "dcp");
+
+    if (panel < 0 || !fdt_getprop(dt, panel, "apple,t6031-handoff", NULL))
+        return false;
+    if (!dt_t8122_dcpext_shares_image(alias))
+        return false;
+    if (opt)
+        return len == 2 && opt[0] == '1' && opt[1] == '\0';
+    return !chosen_lost;
+}
+
+/*
  * T8122 firmware-ready handoff adapted from Marius Gehrmann's public patch.
  * Copyright (c) 2026 Marius Gehrmann; additional MIT notice:
  * 3rdparty_licenses/LICENSE.Marius-Gehrmann.
  *
  * With enable=false, leave the controller disabled for the kernel's gate, and reserve its
- * firmware only when dt_t8122_dcpext_armed(). A previous promise is withdrawn either way.
+ * firmware only when armed (dt_t8122_dcpext_armed() / dt_t6031_dcpext_armed()). A previous
+ * promise is withdrawn either way.
  */
 static int dt_reserve_dcpext_firmware(bool enable)
 {
-    if (!enable && (chip_id != T8122 || fdt_node_check_compatible(dt, 0, "apple,t8122")))
+    bool is_t8122 = chip_id == T8122 && !fdt_node_check_compatible(dt, 0, "apple,t8122");
+    bool is_t6031 = chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031");
+    if (!enable && !is_t8122 && !is_t6031)
         return 0;
     /* reserve asc for all  */
     for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
@@ -6843,35 +6876,40 @@ static int dt_reserve_dcpext_firmware(bool enable)
             continue;
 
         if (!enable) {
+            const char *ready_prop = is_t6031 ? T6031_DCPEXT_READY : T8122_DCPEXT_READY;
+            const char *ext_compat = is_t6031 ? "apple,t6031-dcpext" : "apple,t8122-dcpext";
             /* Withdraw a previous promise before attempting a fresh transaction. */
-            int ret = fdt_delprop(dt, dcpext_node, T8122_DCPEXT_READY);
+            int ret = fdt_delprop(dt, dcpext_node, ready_prop);
             if (ret && ret != -FDT_ERR_NOTFOUND)
                 return ret;
-            bool native26 =
-                os_firmware.version == V26_6_2 && !fdt_node_check_compatible(dt, 0, "apple,j613");
+            bool native26 = is_t8122 && os_firmware.version == V26_6_2 &&
+                            !fdt_node_check_compatible(dt, 0, "apple,j613");
             if (native26)
                 dt_ext26_step("native-switch-and-internal-handoff");
-            if (!dt_t8122_dcpext_armed(dcpext_alias)) {
+            bool armed = is_t6031 ? dt_t6031_dcpext_armed(dcpext_alias)
+                                  : dt_t8122_dcpext_armed(dcpext_alias);
+            if (!armed) {
                 if (native26)
                     dt_ext26_result(-1);
                 printf("FDT: '%s' firmware not reserved (needs the internal display handoff, and "
-                       "chosen.asahi,t8122-dcpext=1 unless it runs the handed-over image); "
+                       "chosen.asahi,%s-dcpext=1 unless it runs the handed-over image); "
                        "kernel gate remains closed\n",
-                       dcpext_alias);
+                       dcpext_alias, is_t6031 ? "t6031" : "t8122");
                 continue;
             }
             dcpext_node = fdt_path_offset(dt, dcpext_alias);
             int len = 0;
             const char *status = fdt_getprop(dt, dcpext_node, "status", &len);
             if (!status || len != sizeof("disabled") || strcmp(status, "disabled") ||
-                fdt_node_check_compatible(dt, dcpext_node, "apple,t8122-dcpext")) {
+                fdt_node_check_compatible(dt, dcpext_node, ext_compat)) {
                 if (native26) {
                     dt_ext26_step("external-disabled-compatible");
                     dt_ext26_result(-1);
                 }
                 continue;
             }
-            int result = dt_display_transaction(dt_reserve_t8122_dcpext_one, n);
+            int result = dt_display_transaction(
+                is_t6031 ? dt_reserve_t6031_dcpext_one : dt_reserve_t8122_dcpext_one, n);
             if (native26)
                 dt_ext26_result(result);
             if (result)
@@ -10819,7 +10857,8 @@ static int dt_set_display(void)
          * profile, chosen.asahi,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
-        if (!fdt_node_check_compatible(dt, 0, "apple,t8122"))
+        if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
+            !fdt_node_check_compatible(dt, 0, "apple,t6031"))
             dt_reserve_dcpext_firmware(false);
         return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6040")) {
