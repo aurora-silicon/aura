@@ -65,7 +65,7 @@ static const struct {
     {"dcpext1", {"/arm-io/dcpext1/iop-dcpext1-nub", NULL}},
     {"dcpext2", {"/arm-io/dcpext2/iop-dcpext2-nub", NULL}},
     {"dcpext3", {"/arm-io/dcpext3/iop-dcpext3-nub", NULL}},
-    {"pmp", {"/arm-io/pmp/iop-pmp-nub", NULL}},
+    {"pmp", {"/arm-io/pmp/iop-pmp-nub", "/arm-io/pmp0/iop-pmp0-nub"}},
 };
 
 void dt_t6031_fw_uuids(void *dt)

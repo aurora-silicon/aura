@@ -69,7 +69,7 @@ int t6031_identity_publish(void *dt, const struct t8122_powered_identity *id,
 
 /*
  * /chosen/asahi,t6031-gpu-image: the loaded GPU image's header facts, DRAM reads only. Returns the
- * 14.8.3 firmware version if the image is of the 14.8.3 family (see the .c file), else NULL.
+ * 14.8.3 or 27.2 firmware version if the image is of that family (see the .c file), else NULL.
  */
 const struct fw_version_info *dt_t6031_gpu_image(void *dt);
 

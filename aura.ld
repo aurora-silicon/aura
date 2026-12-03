@@ -141,6 +141,7 @@ SECTIONS {
         *librust.a:*ed25519_compact*(.text .text.*)
     } :text
     .text : ALIGN(0x10000) {
+        *(.text.vectors)
         *(EXCLUDE_FILE(*sptm_virt*.o) .text .text.*)
         . = ALIGN(8);
         *(.got.plt)

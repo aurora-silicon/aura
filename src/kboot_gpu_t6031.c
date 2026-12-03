@@ -58,7 +58,7 @@ static int closure_add(struct t6031_closure *c, const struct pmgr_gate *g, u32 d
     return 0;
 }
 
-int t6031_closure_get(const char *path, struct t6031_closure *c)
+AURA_XTEXT int t6031_closure_get(const char *path, struct t6031_closure *c)
 {
     struct {
         u8 die;
@@ -297,35 +297,54 @@ int t6031_identity_publish(void *dt, const struct t8122_powered_identity *id,
  * size, its RTKit version string is the one the 14.8.3 images of T6030 and T8122 carry, and iBoot
  * is the one of the 14.8.3 stub that loads them (it reports itself as 14.7). The image itself is
  * not pinned: the kernel identifies it by UUID and contents before it starts anything.
+ *
+ * macOS 27.2 loads three segments instead of two, and its images have the image-info header at
+ * another __TEXT offset. An image with its header there is of the 27.2 family when the UUID and
+ * the __TEXT size the ADT gives are those of one of this chip's images in firmware.c, and the
+ * header gives the same UUID and text size. The kernel hashes the image before it starts it.
  */
-const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *node_name)
+AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *node_name)
 {
+    const struct fw_version_info *ver = NULL;
     struct gfx_fw_image_info image;
     char rtkit[GFX_FW_VERSION_MAX] = "";
-    u32 adt_text = 0, len = 0;
+    u32 adt_text = 0, len = 0, uuid_len = 0;
     const char *why = NULL;
 
     int asc = adt_path_offset(adt, "/arm-io/gfx-asc");
     const struct adt_segment_ranges *seg =
         asc < 0 ? NULL : adt_getprop(adt, asc, "segment-ranges", &len);
-    if (seg && len == 2 * sizeof(*seg)) {
+    if (seg && len && !(len % sizeof(*seg))) {
         struct adt_segment_ranges r;
         memcpy(&r, seg, sizeof(r));
         adt_text = r.size;
     }
+    int nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub0");
+    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &uuid_len);
 
     bool have_image = firmware_gfx_image_info(&image);
     bool have_rtkit = have_image && firmware_gfx_rtkit_version(rtkit);
+    bool v27 = !have_image && firmware_gfx_image_info_27(&image);
+    have_image |= v27;
     if (!have_image)
         why = "no readable image-info header";
     else if (!adt_text || image.text_size != adt_text)
         why = "the header's text size is not the ADT's";
+    else if (v27 && !gfx_fw_uuid_is(image.uuid, uuid, uuid_len))
+        why = "the header's UUID is not the ADT's";
+    else if (v27 && (!(ver = firmware_gfx_version(chip_id)) || ver->version != V27_2))
+        why = "not a known 27.2 image of this chip";
+    else if (v27)
+        why = NULL;
     else if (!have_rtkit)
         why = "no readable RTKit version";
     else if (strcmp(rtkit, G15_RTKIT_14_8_3))
         why = "not the 14.8.3 family's RTKit";
     else if (os_firmware.version != V14_7 || strcmp(os_firmware.iboot, STUB_IBOOT_14_8_3))
         why = "not the 14.8.3 stub's iBoot";
+    if (!v27)
+        ver = &fw_versions[V14_8_3];
+    const char *family = why ? "unknown" : v27 ? "27.2" : "14.8.3";
 
     if (have_image) {
         const u8 *u = image.uuid;
@@ -333,7 +352,10 @@ const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *nod
                "%02X%02X%02X%02X%02X%02X, %s, text 0x%x (ADT 0x%x): %s\n",
                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12],
                u[13], u[14], u[15], have_rtkit ? rtkit : "no RTKit version", image.text_size,
-               adt_text, why ? why : "14.8.3 family, image not pinned");
+               adt_text,
+               why   ? why
+               : v27 ? "27.2 family"
+                     : "14.8.3 family, image not pinned");
     } else {
         printf("FDT: GPU: T6031 image: %s\n", why);
     }
@@ -342,7 +364,7 @@ const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *nod
     int node = chosen < 0 ? chosen : fdt_add_subnode(dt, chosen, node_name);
     if (node < 0) {
         printf("FDT: GPU: could not add /chosen/%s (%d)\n", node_name, node);
-        return why ? NULL : &fw_versions[V14_8_3];
+        return why ? NULL : ver;
     }
     int err = 0;
     if (have_image)
@@ -354,7 +376,7 @@ const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *nod
         err = fdt_setprop_string(dt, node, "image-rtkit-version", rtkit);
     if (!err)
         err = fdt_setprop_u32(dt, node, "adt-text-size", adt_text) ||
-              fdt_setprop_string(dt, node, "firmware-family", why ? "unknown" : "14.8.3") ||
+              fdt_setprop_string(dt, node, "firmware-family", family) ||
               fdt_setprop_string(dt, node, "family-check", why ? why : "passed");
     if (err) {
         /* All or nothing: remove the node this call added */
@@ -364,7 +386,7 @@ const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *nod
         if (node >= 0)
             fdt_del_node(dt, node);
     }
-    return why ? NULL : &fw_versions[V14_8_3];
+    return why ? NULL : ver;
 }
 
 const struct fw_version_info *dt_t6031_gpu_image(void *dt)

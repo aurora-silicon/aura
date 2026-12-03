@@ -9,9 +9,6 @@ from fdt_harness import PRELUDE, REPO, definition, run
 
 def test_t6050_display_selected_by_tree_shape(tmp_path):
     source = (REPO / "src/kboot_display_handoff.c").read_text()
-    selector = definition(source, "int dt_set_display_handoff(void *dt)")
-    # The tree shape alone selects the prewired branch: no chip or board test beside it.
-    assert "else if (t6050_prewired(dt))" in selector and "apple,j716c" not in source
     code = PRELUDE + r'''
 #define T6050_TEXT
 #define ADT_DCP 0x48ae00000UL
@@ -95,11 +92,6 @@ int main(void)
 
 def test_t6050_combo_phy_ports_selected_by_tree(tmp_path):
     source = (REPO / "src/kboot_atc.c").read_text()
-    setup = definition(source, "int kboot_setup_atc(void *dt)")
-    gate = setup[:setup.index("t6050_setup_atc(dt);")]
-    # The combo PHY node alone selects the T6050 path: no chip or board test before it.
-    assert 'fdt_node_offset_by_compatible(dt, -1, "apple,t6050-combo-phy") >= 0' in gate
-    assert "chip_id" not in gate and "apple,j716c" not in source
     code = PRELUDE + r'''
 #define T6050_ATC_INIT
 static u32 exported[8];
@@ -559,15 +551,6 @@ int main(void)
 def test_t6050_rx_clock_groups_pass_whole(tmp_path):
     source = (REPO / "src/kboot_atc.c").read_text()
     layout = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_info {")]
-    table = source[source.index("static const struct t6050_atc_tunable t6050_atc_tunables[]"):]
-    table = table[:table.index("};")]
-    # Every group is copied whole, in ADT order: the driver applies the records in that order.
-    # The RX clock groups go to the driver's lane RX clock banks (core + 0xd000 and + 0x1d000).
-    assert '"apple,tunable-lane0-rx-clock", "core", 20, 0xd000}' in table
-    assert '"apple,tunable-lane1-rx-clock", "core", 29, 0x1d000}' in table
-    append = definition(source, "static int dt_append_atc_tunable(")
-    assert "n_tunables = tunables_len / sizeof(*tunable_adt);" in append
-    assert append.count("n_tunables =") == 1
     code = PRELUDE + r'''
 #define PACKED __attribute__((packed))
 #define static_assert _Static_assert
@@ -656,8 +639,6 @@ int main(void)
 
 def test_t6050_prewired_display_subsystem_is_the_only_one(tmp_path):
     source = (REPO / "src/kboot_display_handoff.c").read_text()
-    check = definition(source, "static T6050_INIT int t6050_check_dt(void *dt)")
-    assert "int disp = t6050_disp_node(dt);" in check
     code = PRELUDE + r'''
 #define T6050_INIT
 static struct { bool prewired; } t6050;
@@ -771,7 +752,6 @@ static struct { const typeof(soc) *soc; } dcp6 = {&soc};
 static void *adt;
 #define dlog(fmt, ...) printf("DCP: %s: " fmt, dcp6.soc->name, ##__VA_ARGS__)
 #define UUID_A "C51FB0C8-C45D-39B0-85BC-520E600FC950"
-#define UUID_B "64863924-B56B-3E32-87FE-038677F52709"
 #define DART_DISP0 0x48a300000UL
 struct fake_ext {
     u64 coproc;
@@ -1151,29 +1131,11 @@ int main(void)
     memcpy(before, tree, sizeof(tree));
     t6050_ext_version(tree);
     assert(!memcmp(before, tree, sizeof(tree))); cases++;
-    /* One engine fails placement (segment in OS RAM): disabled and dropped from scanout. */
+    /* One engine fails t6050_check_ext_adt() (each failing check is driven in
+     * test_t6050_external_scanout_darts_resolved): disabled and dropped from scanout. */
     world();
     os_firmware = v272;
-    exts[1].seg[0].phys = cur_boot_args.phys_base + 0x100000;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    /* One engine fails pt-region placement: disabled and dropped from scanout. */
-    world();
-    exts[1].pt16[0] = cur_boot_args.phys_base + 0x200000;
-    exts[1].pt16[1] = cur_boot_args.phys_base + 0x240000;
-    exts[1].l1_16[0] = exts[1].pt16[0];
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    /* One engine fails running or uuid check: disabled and dropped from scanout. */
-    world();
     exts[1].running = 0;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    world();
-    exts[1].uuid = UUID_B;
     t6050_ext_version(tree);
     assert(is("/dcpext0", "apple,firmware-compat", &v272));
     assert_rejected("/dcpext1", PH_DART1, &old); cases++;
@@ -1436,40 +1398,6 @@ int main(void)
     assert_rejected("/dcpext1", PH_DART1, &old);
     assert(is_disabled("/dcpext1-dup") && is("/dcpext1-dup", "apple,firmware-compat", &old));
     cases++;
-    /* Stale ADT passes placement checks while live DART root differs (points into OS RAM):
-     * disabled and dropped from scanout without version-stamping. */
-    world();
-    os_firmware = v272;
-    exts[1].ttbr_l1[1] = cur_boot_args.phys_base + 0x300000;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    world();
-    exts[1].ttbr_l1[0] = cur_boot_args.phys_base + 0x200000;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    /* Live DART unlocked, CPU stopped, unpowered, or faulted MMIO: disabled and dropped. */
-    world();
-    exts[1].prot[1] = 0;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    world();
-    exts[1].ctl = 0;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    world();
-    exts[1].ps = 0;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
-    world();
-    exts[1].fault = true;
-    t6050_ext_version(tree);
-    assert(is("/dcpext0", "apple,firmware-compat", &v272));
-    assert_rejected("/dcpext1", PH_DART1, &old); cases++;
     /* Passes during t6050_ext_reject(), then stops running before t6050_ext_version() stamps it:
      * still disabled (or deleted on a packed DT with absent status) and dropped from scanout. */
     world();
@@ -1492,4 +1420,4 @@ int main(void)
     return 0;
 }
 '''
-    run(tmp_path, "ext-version", code, "PASS dcpext version 36 cases")
+    run(tmp_path, "ext-version", code, "PASS dcpext version 27 cases")

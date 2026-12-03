@@ -10,7 +10,7 @@ import re, sys
 from pathlib import Path
 
 def func(src, name):
-    m = re.search(r"^(?:static )?(?:void \*|void |bool |int )" + name + r"\(", src, re.M)
+    m = re.search(r"^(?:static )?(?:void \*|u64 \*|void |bool |int |u32 )" + name + r"\(", src, re.M)
     assert m, name
     i = src.index("{", m.end())
     d = 1
@@ -25,6 +25,12 @@ rtkit = Path("src/rtkit.c").read_text()
 structs = re.search(r"struct crashlog_hdr \{.*?\};\n\nstruct crashlog_entry \{.*?\};\n", rtkit, re.S).group(0)
 blocks = (
     structs
+    + "\n"
+    + func(dart, "dart_l1_at")
+    + "\n"
+    + func(dart, "dart_top_index")
+    + "\n"
+    + func(dart, "dart_top_count")
     + "\n"
     + func(dart, "dart_translate_internal")
     + "\n"
