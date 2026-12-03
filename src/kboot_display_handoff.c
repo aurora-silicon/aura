@@ -1426,7 +1426,7 @@ static void dcp6_describe_panel(void)
  */
 static void dcp6_describe_pmp(void)
 {
-    static const char path[] = "/arm-io/pmp/iop-pmp-nub";
+    const char *path = "/arm-io/pmp/iop-pmp-nub";
 
     int chosen = adt_path_offset(adt, "/chosen");
     if (chosen >= 0) {
@@ -1434,6 +1434,11 @@ static void dcp6_describe_pmp(void)
         dcp6_describe_value(chosen, "/chosen", "dram-vendor-id", DCP6_PMP_VALUE);
     }
     int nub = adt_path_offset(adt, path);
+    if (nub < 0) {
+        nub = adt_path_offset(adt, "/arm-io/pmp0/iop-pmp0-nub");
+        if (nub >= 0)
+            path = "/arm-io/pmp0/iop-pmp0-nub";
+    }
     if (nub < 0) {
         dlog("ADT %s: absent\n", path);
         return;
@@ -1508,17 +1513,19 @@ static __attribute__((noinline)) void dcp6_describe(void)
 {
     static const char *const nodes[] = {
         "/arm-io/dcp",      "/arm-io/disp0", "/arm-io/dcpext", "/arm-io/dcpext0",
-        "/arm-io/dispext0", "/arm-io/pmp",   "/arm-io/smc",
+        "/arm-io/dispext0", "/arm-io/pmp",   "/arm-io/pmp0",   "/arm-io/smc",
     };
     static const char *const darts[] = {
         "/arm-io/dart-dcp",     "/arm-io/dart-disp0",    "/arm-io/dart-dcpext",
         "/arm-io/dart-dcpext0", "/arm-io/dart-dispext0", "/arm-io/dart-pmp",
+        "/arm-io/dart-pmp0",
     };
     static const char *const nubs[] = {
         DCP6_NUB,
         "/arm-io/dcpext/iop-dcpext-nub",
         "/arm-io/dcpext0/iop-dcpext0-nub",
         "/arm-io/pmp/iop-pmp-nub",
+        "/arm-io/pmp0/iop-pmp0-nub",
     };
 
     dlog("dry run: ADT description follows\n");
