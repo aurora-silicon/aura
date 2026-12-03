@@ -178,7 +178,7 @@ static u64 FOOTPRINT = 0x410000UL;
 #define STUB_SIZE     64
 
 static struct boot_args cur_boot_args;
-static int chip_id, ro_status, adt_node = 1, setprop_ret;
+static int ro_status, adt_node = 1, setprop_ret;
 static u64 ram, home, ro_start, ro_end, live_heap, heap_next, sepfw[2];
 static u64 force_alloc, alloc_fail, allocs, frees, last_alloc;
 static u8 adt_buf[128];
@@ -370,7 +370,6 @@ static void map_ram(void)
 static void setup(int chip, u64 heap_used)
 {
     map_ram();
-    chip_id = chip;
     memset(&cur_boot_args, 0, sizeof(cur_boot_args));
     memset(&next_stage, 0, sizeof(next_stage));
     cur_boot_args.revision = 3;
