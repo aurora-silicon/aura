@@ -403,6 +403,32 @@ static int pcie_apcie_host(void *dt, int *path)
     return -1;
 }
 
+/*
+ * Whether an enabled node of the tree names the DT host of ADT controller path in
+ * apple,pcie-host: an OS driver that takes that host's bring-up itself. Linux's T6030 sleep
+ * controller names that way the general-purpose host it parks and restores across a sleep, in
+ * macOS's order, from its own wake (apple,t6030-sleep.yaml).
+ */
+bool pcie_os_restores_host_fdt(void *dt, const char *path)
+{
+    int adt_path[8];
+
+    if (adt_path_offset_trace(adt, path, adt_path) < 0)
+        return false;
+    int host = pcie_apcie_host(dt, adt_path);
+    u32 phandle = host < 0 ? 0 : fdt_get_phandle(dt, host);
+    if (!phandle)
+        return false;
+
+    fdt32_t cell = cpu_to_fdt32(phandle);
+    for (int node = fdt_node_offset_by_prop_value(dt, -1, "apple,pcie-host", &cell, sizeof(cell));
+         node >= 0;
+         node = fdt_node_offset_by_prop_value(dt, node, "apple,pcie-host", &cell, sizeof(cell)))
+        if (pcie_fdt_node_enabled(dt, node))
+            return true;
+    return false;
+}
+
 /* 0 on a Mac whose ANS doesn't run on the APCIe block: nothing to publish. */
 static int pcie_apcie_tables_publish(void *dt, const char *apcie)
 {

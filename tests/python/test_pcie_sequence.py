@@ -144,6 +144,18 @@ static int pmgr_power_steps(int die, const char *name, bool on)
     snprintf(steps + strlen(steps), sizeof(steps) - strlen(steps), "%s%c ", name, on ? '+' : '-');
     return fail_step && !strcmp(name, fail_step) ? -1 : 0;
 }
+/*
+ * pcie_fdt.c's answer for the tree kboot hands over: the ADT controller whose host the OS says it
+ * brings back after a sleep (Linux's T6030 sleep controller, apple,pcie-host), and the paths asked.
+ */
+static const char *os_restored_path;
+static char asked[256];
+static bool pcie_os_restores_host_fdt(void *dt, const char *path)
+{
+    assert(dt == &asked);
+    snprintf(asked + strlen(asked), sizeof(asked) - strlen(asked), "%s ", path);
+    return os_restored_path && !strcmp(path, os_restored_path);
+}
 static int pmgr_adt_power_disable_index(const char *path, int i) { assert(0); return -1; }
 static int pmgr_adt_power_disable_under(const char *path, const char *name) { assert(0); return -1; }
 static void access_mmio(u64 addr)
@@ -258,6 +270,8 @@ static void reset_model(void)
     rc_misc = 0;
     rc_misc_reads = rc_misc_writes = 0;
     pcie_set_os_restores_apcie(false);
+    os_restored_path = NULL;
+    asked[0] = 0;
 }
 /* A system sleep: the hardware loses its state, aura's memory keeps controllers[]. */
 static void power_cycle(void)
@@ -361,6 +375,52 @@ int main(void)
     power_cycle();
     fail_poll = polls + 1;
     assert(pcie_reinit_after_sleep() == -1 && !pcie_initialized);
+    /*
+     * A host the OS brings back itself (J516s: Linux's T6030 sleep controller names it in
+     * apple,pcie-host and restores the complex in its own wake) is not replayed: no power, no
+     * MMIO, so the OS finds it as its sleep left it. Only controllers that came up are asked
+     * about; the answer is the tree's, taken again each time kboot hands one over. With the host
+     * the OS's, nothing is left to replay, and the wake step doesn't run.
+     */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,t8132";
+    assert(pcie_init() == 0);
+    os_restored_path = "/arm-io/apcie";
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie "));
+    assert(pcie_sleep_reinit_possible() && !pcie_needs_sleep_reinit());
+    power_cycle();
+    boot_accesses = accesses;
+    boot_polls = polls;
+    assert(pcie_reinit_after_sleep() == -1);
+    assert(accesses == boot_accesses && polls == boot_polls && powered == 0);
+    /* Another tree, with no such claim (J313): replayed again, as before. */
+    os_restored_path = NULL;
+    asked[0] = 0;
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie ") && pcie_needs_sleep_reinit());
+    assert(pcie_reinit_after_sleep() == 0 && powered == 1 && port_run);
+    /* A claim on a host that didn't come up here changes nothing. */
+    os_restored_path = "/arm-io/apcie-ge0";
+    asked[0] = 0;
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie ") && pcie_needs_sleep_reinit());
+    /*
+     * Two controllers up, the OS's claim on one: the other is still replayed, alone. (This model
+     * has no /arm-io/apcie-ge0 node, so its replay stops before any MMIO and fails.)
+     */
+    controllers[APCIE_GE0].up_path = "/arm-io/apcie-ge0";
+    os_restored_path = "/arm-io/apcie";
+    asked[0] = 0;
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie /arm-io/apcie-ge0 "));
+    assert(pcie_needs_sleep_reinit());
+    power_cycle();
+    boot_accesses = accesses;
+    assert(pcie_reinit_after_sleep() == -1 && accesses == boot_accesses && powered == 0);
+    assert(!pcie_initialized);
+
     reset_model();
     assert(pcie_reinit_after_sleep() == -1 && accesses == 0);
     /*
