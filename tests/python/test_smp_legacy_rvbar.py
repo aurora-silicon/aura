@@ -10,7 +10,8 @@ from test_locked_dart_tables import function
 def test_legacy_rvbar_lock_does_not_prune_cpus(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
-        "smp_prepare_rvbar", "smp_start_cpu", "smp_start_secondaries"))
+        "smp_relay_locked_rvbar", "smp_prepare_rvbar", "smp_start_cpu",
+        "smp_start_secondaries"))
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -203,6 +204,7 @@ int main(void) {
 
 def test_t8140_owned_relay_and_m3_relocation_keep_existing_behavior(tmp_path):
     source = (REPO / "src/smp.c").read_text()
+    relay = function(source, "smp_relay_locked_rvbar")
     current = function(source, "smp_prepare_rvbar")
     # Reconstruct just the old admission expression to compare both production
     # tails under identical inputs, without requiring git history in CI.
@@ -292,7 +294,7 @@ static void ic_ivau_range(void *address, u64 size)
     assert((u64)address == locked_vector && size == 4);
     event("ic_ivau", (u64)address, size);
 }
-''' + current + "\n" + old + r'''
+''' + relay + "\n" + current + "\n" + old + r'''
 static void reset(void)
 {
     chip_id = T8140;
