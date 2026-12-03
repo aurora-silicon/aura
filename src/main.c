@@ -78,12 +78,15 @@ void get_device_info(void)
         printf("No chosen node!\n");
     }
 
+#ifdef ESP_STAGE2
     /*
-     * A production boot must publish the layout so Linux can hibernate, without
-     * a test payload line. hib=0 in the payload turns it off. The layout is
-     * still refused later if this chip or this placement cannot have it.
+     * A production ESP Stage 2 boot must publish the layout so Linux can
+     * hibernate, without a test payload line. hib=0 in the payload turns it
+     * off. The layout is still refused later if this chip or this placement
+     * cannot have it. Stage 1 keeps its policy: no layout unless asked.
      */
     kboot_request_hibernate_layout(true);
+#endif
 
     printf("\n");
 }
