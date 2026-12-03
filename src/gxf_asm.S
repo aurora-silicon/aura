@@ -93,6 +93,9 @@ _gxf_entry:
     isb
     gexit
 
+/* The vector tables are sections of their own (aura-raw.ld). */
+.section .text.vectors, "ax"
+
 .align 11
 _gxf_vectors:
     mov x9, '0'
@@ -137,6 +140,8 @@ _gxf_vectors:
     mov x9, 'f'
     b _gxf_exc_unk
     .align 7
+
+.text
 
 _gxf_exc_sync:
     msr pan, #0

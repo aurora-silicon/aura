@@ -132,6 +132,22 @@ static const struct gpu26_target t6030_target = {
     .exact_regions = true,
 };
 
+/*
+ * G15C. No calibration: the 27.2 runtime takes its operating points and controller values from
+ * the original ADT, so nothing of the 14.x setup's power stand-ins is published. The GPU must have
+ * passed the bounded identity read that ran before (dt_gpu_t6031_27_check()).
+ */
+static const struct gpu26_target t6031_target = {
+    .tag = "T6031",
+    .sgx_compat = "gpu,t6031",
+    .gpu_compat = "apple,agx-t6031",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .fw_va = T8122_GPU_FW_VA,
+    .mbox_compat = "apple,t6031-agx-asc-mailbox",
+    .handoff_version = "apple,g16-handoff-version",
+    .calibrate = dt_gpu_t6031_27_check,
+};
+
 struct t8122_gpu_fw {
     const struct gpu26_target *t;
     u64 base[T8122_GPU_REGIONS], size[T8122_GPU_REGIONS];
@@ -921,6 +937,27 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
                pub_ret == GPU26_ERR_FATAL ? -1 : 0, dis_ret, resv_ret);
         return GPU26_ERR_FATAL;
     }
+    return 0;
+}
+
+/*
+ * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled, powered or reserved
+ * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled, as
+ * without this handoff.
+ */
+AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
+{
+    struct t6030_handoff h = {.image = image};
+
+    if (image && image->version == V27_2 && !gpu26_read_adt(&t6031_target, &h.fw) &&
+        h.fw.segments == 3 && !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
+        printf("FDT: GPU: T6031 firmware %s handoff published, GPU enabled\n", image->string);
+        return 0;
+    }
+
+    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled\n");
+    if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
+        printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
     return 0;
 }
 

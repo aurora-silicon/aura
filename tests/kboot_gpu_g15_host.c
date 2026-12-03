@@ -91,6 +91,11 @@ u64 top_of_memory_alloc(size_t size)
     (void)size;
     abort();
 }
+bool heapblock_malloc_fits(size_t size)
+{
+    (void)size;
+    abort();
+}
 int32_t rust_gpu_initdata_size(uint32_t a, uint32_t b, size_t *c, size_t *d, size_t *e)
 {
     (void)a, (void)b, (void)c, (void)d, (void)e;
@@ -365,6 +370,7 @@ int adt_get_reg(const void *tree, int *path, const char *prop, int idx, u64 *add
 static u32 fw_hdr[0x38 / 4];
 static char fw_version_str[64] = "RTKit-test";
 static u64 fw_text = FW_TEXT; /* where the bus serves the firmware text (header, version) */
+static u64 fw_hdr_off = 0x4200; /* the image-info header's place in it */
 
 struct mmio {
     u64 addr;
@@ -401,10 +407,13 @@ u32 host_read32(u64 addr)
         return gfx_ps;
     if (mock_pmgr_gates && addr == afr_psreg)
         return afr_ps;
-    if (addr >= fw_text + 0x4200 && addr < fw_text + 0x4200 + sizeof(fw_hdr)) {
+    if (addr >= fw_text + fw_hdr_off && addr < fw_text + fw_hdr_off + sizeof(fw_hdr)) {
         trace("read32 fw+0x%lx\n", addr - fw_text);
-        return fw_hdr[(addr - fw_text - 0x4200) / 4];
+        return fw_hdr[(addr - fw_text - fw_hdr_off) / 4];
     }
+    /* Firmware text outside the header: zeroes, where a scenario serves a 27.2 image */
+    if (fw_hdr_off != 0x4200 && addr >= fw_text && addr < fw_text + 0x60000)
+        return 0;
     for (int i = 0; i < n_mmio; i++)
         if (mmio[i].addr == addr) {
             trace("read32 0x%lx%s\n", addr, mmio[i].fault ? " (faults)" : "");
@@ -726,6 +735,7 @@ static void prepare(const struct fixture *f)
     exc_count = 0;
     os_firmware = fw_versions[V14_7];
     fw_text = FW_TEXT;
+    fw_hdr_off = 0x4200;
     ram_min = 0x10000000000;
     ram_size = 0x1e0000000;
     setup_adt(&fx);
@@ -2310,6 +2320,406 @@ static void check_t6030_27_handoff(void)
     assert(pmgr_enables == 1 && pmgr_disables == 0 && gfx_ps == 0 && !unguarded_faults);
 }
 
+/*
+ * T6031 (J516c) on 26B123: the G15C image as three segments, the numbered firmware nub, four
+ * voltage tables and no power-management values at all (the 27.2 runtime reads the ADT itself).
+ * The physical layout is synthetic; the segment sizes and the image identities are those of the
+ * two builds of armfw_g15c.im4p in Apple's restore image.
+ */
+#ifdef G15_NEW
+#define T31_SGX 0x408000000UL
+#define T31_ASC 0x40a400000UL
+static const char t6031_27_b000[] = "72FEEEBD-EBEE-3556-99FE-9CF5922235F2";
+static const char t6031_27_a000[] = "87E2E970-B383-304E-BE0A-9D6888A8379B";
+#define T31_TEXT 0x100009f0000UL
+#define T31_NUB  "/arm-io/gfx-asc/iop-gfx-nub0"
+static struct adt_segment_ranges t31_seg[3];
+
+static void t31_set_header(const char *uuid)
+{
+    memset(fw_hdr, 0, sizeof(fw_hdr));
+    fw_hdr_off = 0x200;
+    fw_hdr[0] = 0x1400021a;
+    fw_hdr[1] = 0x64697575;
+    fw_hdr[2] = 5;
+    u8 *bytes = (u8 *)&fw_hdr[5];
+    for (int i = 0, n = 0; uuid[i]; i++) {
+        int digit = gfx_fw_hex_digit(uuid[i]);
+        if (digit < 0)
+            continue;
+        bytes[n / 2] = bytes[n / 2] << 4 | digit;
+        n++;
+    }
+    fw_hdr[11] = 0x5c30a;
+    fw_hdr[12] = 0x231;
+    fw_hdr[13] = 0x60000;
+}
+
+static void t31_set_segments(int count)
+{
+    hset("/arm-io/gfx-asc", "segment-ranges", t31_seg, count * sizeof(t31_seg[0]));
+    hset(T31_NUB, "segment-ranges", t31_seg, count * sizeof(t31_seg[0]));
+}
+
+static void prepare_t6031_27(const char *uuid)
+{
+    static const struct fixture f = {T6031, "apple,agx-t6031", "asahi,t6031-gpu", 4, 1, 65536};
+    /* As T6030's image: the same segment sizes and the same UAT regions */
+    prepare_t6030_27(t6030_27_unknown);
+    fx = f;
+    chip_id = T6031;
+    mem_size_actual = 0x480000000;
+    os_firmware = fw_versions[V27_2];
+    log_len = trace_len = 0;
+
+    static const char board[] = "apple,j516c\0apple,t6031\0apple,arm-platform";
+    CHK(fdt_setprop(dtbuf, 0, "compatible", board, sizeof(board)));
+    int chosen = fdt_path_offset(dtbuf, "/chosen");
+    CHK(fdt_delprop(dtbuf, chosen, "asahi,t6030-gpu"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t6031-gpu", "1"));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6031"));
+    fdt64_t reg[4] = {cpu_to_fdt64(T31_ASC), cpu_to_fdt64(0x6c000), cpu_to_fdt64(T31_SGX),
+                      cpu_to_fdt64(0x3fdc000)};
+    CHK(fdt_setprop(dtbuf, gpu, "reg", reg, sizeof(reg)));
+    fdt32_t mr[4] = {cpu_to_fdt32(12), cpu_to_fdt32(11), cpu_to_fdt32(10), cpu_to_fdt32(13)};
+    static const char mrn[] = "ttbs\0pagetables\0handoff\0pagetables-l2";
+    CHK(fdt_setprop(dtbuf, gpu, "memory-region", mr, sizeof(mr)));
+    CHK(fdt_setprop(dtbuf, gpu, "memory-region-names", mrn, sizeof(mrn)));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,t6031-agx-asc-mailbox"));
+
+    /* The ADT numbers the nub: iop-gfx-nub does not exist */
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = "/arm-io/gfx-asc/renamed";
+    hset("/arm-io/sgx", "compatible", "gpu,t6031", sizeof("gpu,t6031"));
+    const u64 sgx_reg[] = {T31_SGX, 0x3fdc000, T31_SGX + 0xd00000, 0x16c000};
+    const u64 asc_reg[] = {T31_ASC, 0x6c000, 0x40a050000, 0x60000};
+    hset("/arm-io/sgx", "reg", sgx_reg, sizeof(sgx_reg));
+    hset("/arm-io/gfx-asc", "reg", asc_reg, sizeof(asc_reg));
+    t31_seg[0] = (struct adt_segment_ranges){T31_TEXT, FW_VA, T31_TEXT, 0x60000, 1};
+    t31_seg[1] = (struct adt_segment_ranges){0x10001918000, FW_VA + 0x60000, 0x10001918000,
+                                             0x12c000, 0x10};
+    t31_seg[2] = (struct adt_segment_ranges){0x10001a44000, FW_VA + 0x18c000, 0x10001a44000,
+                                             0x8000, 0};
+    t31_set_segments(3);
+    hset(T31_NUB, "uuid", uuid, strlen(uuid) + 1);
+    hset_u32(T31_NUB, "pre-loaded", 1);
+    hset_u32(T31_NUB, "coredump-copy-buffer", 0x8000);
+    t31_set_header(uuid);
+
+    mmio_set(T31_SGX + 0xd04000, 0x07041100, 0);
+    mmio_set(T31_SGX + 0xd04010, 0x0021040a, 0);
+    mmio_set(T31_SGX + 0xd04014, 0x00040404, 0);
+    mmio_set(T31_SGX + 0xe01500, 0xffffffff, 0);
+    mmio_set(T31_SGX + 0xe01504, 0xff, 0);
+    mmio_set(T31_SGX + 0xe01508, 0, 0);
+    afr_ps = ps_active | ps_auto; /* AFR is always on */
+}
+
+static const char *t31_image_str(const char *name)
+{
+    int node = fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-image");
+    assert(node >= 0);
+    const char *s = fdt_getprop(dtbuf, node, name, NULL);
+    return s ? s : "";
+}
+
+static u32 t31_identity_result(void)
+{
+    int node = fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-powered-identity"), len;
+    assert(node >= 0);
+    const fdt32_t *v = fdt_getprop(dtbuf, node, "probe-result", &len);
+    assert(v && len == 4);
+    return fdt32_ld(v);
+}
+
+/* The GPU's power closure is as it was found, whatever happened */
+static void t31_closure_as_found(void)
+{
+    assert(gfx_ps == 0 && afr_ps == (ps_active | ps_auto) && !unguarded_faults);
+}
+
+static char *t31_opps, *t31_resv; /* the OPP table and the reservations as the DT had them */
+static void t31_run(void)
+{
+    t31_opps = dump_path(dtbuf, "/opp-table-gpu");
+    t31_resv = dump_path(dtbuf, "/reserved-memory");
+    assert(run() == 0);
+    /* Nothing of the 14.x setup: no operating points, no stand-ins, no power values */
+    assert(!strcmp(t31_opps, dump_path(dtbuf, "/opp-table-gpu")));
+    assert(!log_has("stand-in"));
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "asahi,t6031-gpu-standin") < 0);
+    t31_closure_as_found();
+}
+
+static void check_t6031_27_handoff(void)
+{
+    const char *gpu_path = "/soc/gpu@292400000";
+    assert(!strcmp(status_of(dtbuf, gpu_path), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,m3-handoff-version") < 0);
+    assert(gpu_u32("apple,g16-handoff-version") == 2);
+    assert(gpu_u32("apple,coredump-copy-buffer") == 0x8000);
+    assert(!strcmp(t31_image_str("firmware-family"), "27.2"));
+    assert(!strcmp(t31_image_str("family-check"), "passed"));
+    assert(t31_identity_result() == T8122_ID_PASS);
+
+    /* The DT's pagetables-l2 entry stays first, as an alias of shared-l2 */
+    int gpu = fdt_path_offset(dtbuf, "gpu"), len;
+    static const char names[] =
+        "pagetables-l2\0ttbs\0pagetables\0handoff\0shared-l2\0fw-text\0fw-data";
+    const char *actual = fdt_getprop(dtbuf, gpu, "memory-region-names", &len);
+    assert(actual && len == sizeof(names) && !memcmp(actual, names, sizeof(names)));
+    const fdt32_t *regions = gpu_prop("memory-region", &len);
+    assert(regions && len == 7 * 4 && regions[0] == regions[4]);
+    for (size_t i = 0; i < ARRAY_SIZE(t6030_27_ranges); i++) {
+        int node = fdt_node_offset_by_phandle(dtbuf, fdt32_ld(regions + 1 + i));
+        CHK(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+        const fdt64_t *reg = fdt_getprop(dtbuf, node, "reg", &len);
+        assert(reg && len == 16 && fdt64_ld(reg) == t6030_27_ranges[i].base &&
+               fdt64_ld(reg + 1) == t6030_27_ranges[i].size);
+    }
+    const fdt64_t *vas = fdt_getprop(dtbuf, gpu, "apple,firmware-segment-vas", &len);
+    assert(vas && len == 24 && fdt64_ld(vas) == FW_VA && fdt64_ld(vas + 1) == FW_VA + 0x60000 &&
+           fdt64_ld(vas + 2) == FW_VA + 0x18c000);
+    const char *const versions[] = {"apple,firmware-compat", "apple,firmware-version"};
+    for (size_t i = 0; i < ARRAY_SIZE(versions); i++) {
+        const fdt32_t *v = fdt_getprop(dtbuf, gpu, versions[i], &len);
+        assert(v && len == 12 && fdt32_ld(v) == 27 && fdt32_ld(v + 1) == 2 && !fdt32_ld(v + 2));
+    }
+    assert(log_has("T6031 firmware 27.2 handoff published, GPU enabled"));
+}
+
+/* As without the handoff: nothing enabled, nothing reserved, nothing marked */
+static void check_t6031_27_refused(void)
+{
+    const char *gpu_path = "/soc/gpu@292400000";
+    assert(!strcmp(status_of(dtbuf, gpu_path), "disabled"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,g16-handoff-version") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,firmware-segment-vas") < 0);
+    assert(!strcmp(t31_resv, dump_path(dtbuf, "/reserved-memory")));
+    int len;
+    const fdt32_t *compat = gpu_prop("apple,firmware-compat", &len);
+    assert(!compat || (len == 12 && !fdt32_ld(compat)));
+}
+
+static void t6031_27_handoff(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_run();
+    check_t6031_27_handoff();
+    assert(log_has("identified image g15c 27.2 b000"));
+    assert(pmgr_enables == 1);
+}
+
+static void t6031_27_handoff_a000(void)
+{
+    prepare_t6031_27(t6031_27_a000);
+    t31_run();
+    check_t6031_27_handoff();
+    assert(log_has("identified image g15c 27.2 a000"));
+}
+
+/* An image this chip does not list, its own header and the ADT agreeing on it */
+static void t6031_27_unknown_image(void)
+{
+    prepare_t6031_27(t6030_27_b000);
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "unknown"));
+    assert(!strcmp(t31_image_str("family-check"), "not a known 27.2 image of this chip"));
+}
+
+/* The loaded image is not the one the ADT names */
+static void t6031_27_header_uuid(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_set_header(t6031_27_a000);
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "the header's UUID is not the ADT's"));
+}
+
+static void t6031_27_header_text_size(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    fw_hdr[13] = 0x5c000;
+    fw_hdr[11] = 0x5b000;
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "the header's text size is not the ADT's"));
+}
+
+static void t6031_27_header_branch(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    fw_hdr[0] = 0xd503201f; /* not a branch */
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("no 27.2 header at 0x100009f0200: other words (d503201f 64697575 00000005)"));
+    assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
+}
+
+/* A __TEXT inside a TrustZone carveout is never read */
+static void t6031_27_header_carveout(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    mcc_carveouts[0].base = T31_TEXT;
+    mcc_carveouts[0].size = 0x4000;
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
+    assert(log_has("no 27.2 header at 0x100009f0200: not plain DRAM"));
+    assert(!strstr(trace_buf, "read32 fw+"));
+}
+
+/* The image is identified whatever the segment count, but two are not the 27.2 runtime's layout */
+static void t6031_27_two_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_seg[1].unk = 0;
+    t31_set_segments(2);
+    static const char names[] = "__TEXT;__DATA";
+    hset("/arm-io/gfx-asc", "segment-names", names, sizeof(names));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "27.2"));
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/* Nor four, whatever they are */
+static void t6031_27_four_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    struct adt_segment_ranges seg[4] = {t31_seg[0], t31_seg[1], t31_seg[2], t31_seg[2]};
+    hset("/arm-io/gfx-asc", "segment-ranges", seg, sizeof(seg));
+    hset(T31_NUB, "segment-ranges", seg, sizeof(seg));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "27.2"));
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/* A segment list that is not whole segments is not read */
+static void t6031_27_odd_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    hset("/arm-io/gfx-asc", "segment-ranges", t31_seg, sizeof(t31_seg) - 4);
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
+}
+
+static void t6031_27_nub_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_seg[1].phys += 0x4000;
+    hset(T31_NUB, "segment-ranges", t31_seg, sizeof(t31_seg));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("segment-ranges missing or unlike iop-gfx-nub"));
+}
+
+static void t6031_27_identity_mismatch(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    mmio_set(T31_SGX + 0xd04000, 0x07031100, 0);
+    t31_run();
+    check_t6031_27_refused();
+    assert(t31_identity_result() == T8122_ID_MISMATCH);
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+static void t6031_27_identity_fault(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    mmio_set(T31_SGX + 0xe01504, 0, 1);
+    t31_run();
+    check_t6031_27_refused();
+    assert(t31_identity_result() == T8122_ID_READ_FAULT);
+}
+
+static void t6031_27_coredump_absent(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    hdel(T31_NUB, "coredump-copy-buffer");
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("coredump-copy-buffer absent, GPU left disabled"));
+}
+
+static void t6031_27_other_mailbox(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,asc-mailbox-v4"));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("not an AGX ASC mailbox"));
+}
+
+static void t6031_27_dt_window(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    fdt64_t reg[4] = {cpu_to_fdt64(T31_ASC), cpu_to_fdt64(0x6c000), cpu_to_fdt64(T31_SGX + 0x4000),
+                      cpu_to_fdt64(0x3fd8000)};
+    CHK(fdt_setprop(dtbuf, fdt_path_offset(dtbuf, "gpu"), "reg", reg, sizeof(reg)));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("do not match ADT"));
+}
+
+/* Without the opt-in nothing is read, powered or published, as on 14.x */
+static void t6031_27_not_armed(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t6031-gpu", "0"));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!pmgr_enables && !trace_len);
+    assert(fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-image") < 0);
+}
+
+/* A handoff that does not fit in the device tree leaves it as it was, and boots */
+static void t6031_27_small_dt(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_pack(dtbuf));
+    CHK(fdt_open_into(dtbuf, dtbuf, fdt_totalsize(dtbuf) + 0x400));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/*
+ * A 14.8.3 image on T6031: the 14.x arm as before (its image facts, the bounded identity read, then
+ * the 14.x setup, which stops here at this fixture's missing power values) and no 27.2 handoff.
+ */
+static void t6031_14_image(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    os_firmware = fw_versions[V14_7];
+    fw_hdr_off = 0x4200;
+    fw_hdr[0] = 0x14000011;
+    fw_hdr[3] = 0x4800;
+    snprintf(fw_version_str, sizeof(fw_version_str), "RTKit-2419.140.12.release");
+    t31_seg[1].unk = 0;
+    t31_set_segments(2);
+    static const char names[] = "__TEXT;__DATA";
+    hset("/arm-io/gfx-asc", "segment-names", names, sizeof(names));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "14.8.3"));
+    assert(t31_identity_result() == T8122_ID_PASS);
+    assert(!log_has("27.2"));
+    assert(log_has("T6031 GPU setup failed, leaving the gpu node disabled"));
+}
+#endif
+
 static void t6030_27_handoff(void)
 {
     prepare_t6030_27(t6030_27_b000);
@@ -3397,6 +3807,25 @@ static const struct {
     {"t8122-27-diag-release-failure", t8122_27_diag_release_failure},
     {"t8122-27-reserve-failure", t8122_27_reserve_failure},
     {"t6030-27-reserve-failure", t6030_27_reserve_failure},
+    {"t6031-27-handoff", t6031_27_handoff},
+    {"t6031-27-handoff-a000", t6031_27_handoff_a000},
+    {"t6031-27-unknown-image", t6031_27_unknown_image},
+    {"t6031-27-header-uuid", t6031_27_header_uuid},
+    {"t6031-27-header-text-size", t6031_27_header_text_size},
+    {"t6031-27-header-branch", t6031_27_header_branch},
+    {"t6031-27-header-carveout", t6031_27_header_carveout},
+    {"t6031-27-two-segments", t6031_27_two_segments},
+    {"t6031-27-four-segments", t6031_27_four_segments},
+    {"t6031-27-odd-segments", t6031_27_odd_segments},
+    {"t6031-27-nub-segments", t6031_27_nub_segments},
+    {"t6031-27-identity-mismatch", t6031_27_identity_mismatch},
+    {"t6031-27-identity-fault", t6031_27_identity_fault},
+    {"t6031-27-coredump-absent", t6031_27_coredump_absent},
+    {"t6031-27-other-mailbox", t6031_27_other_mailbox},
+    {"t6031-27-dt-window", t6031_27_dt_window},
+    {"t6031-27-not-armed", t6031_27_not_armed},
+    {"t6031-27-small-dt", t6031_27_small_dt},
+    {"t6031-14-image", t6031_14_image},
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},
     {"t8122-25-wrong-input-compat", t8122_25_wrong_input_compat},

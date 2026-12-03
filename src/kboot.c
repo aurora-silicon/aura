@@ -444,16 +444,18 @@ static int dt_set_t8140_wfx_args(int node)
 }
 
 /*
- * M3 graphics on by default, with no boot.bin config line. The M3 Airs (J613, J615), the M3 Pros
- * (J514S, J516S) and the 16-inch M3 Max with the 40-core GPU (J516C) hand the internal display and
- * the GPU to the OS on every boot, as M1 and M2 Macs do. Every other T8122, T6031 and T6034 board
- * (the J504, the 14-inch M3 Max with the 40-core GPU J514C, the T6034 Maxes J514M and J516M, and
- * any other board of those chips) gets the display default only, with no board list: whether the
- * display is handed over is decided by the handoff from the ADT (the running DCP image and its
- * segments, kboot_display_handoff.c). Their GPU power inputs would be stand-ins taken from other
- * machines, not read from this one, so the GPU stays off unless the owner turns it on with their
- * own line. The full Air and J516C recipes keep their board lists for that reason only: the
- * stand-in GPU power model was run on those boards. Each switch below
+ * M3 graphics on by default, with no boot.bin config line. Every T8122 board (the M3 Airs J613,
+ * J615, the 14" MacBook Pro J504, the iMacs), the M3 Pros (J514S, J516S) and the 16-inch M3 Max
+ * with the 40-core GPU (J516C) hand the internal display and the GPU to the OS on every boot, as
+ * M1 and M2 Macs do. Every other T6031 and T6034 board (the 14-inch M3 Max with the 40-core GPU
+ * J514C, the T6034 Maxes J514M and J516M, and any other board of those chips) gets the display
+ * default only, with no board list: whether the display is handed over is decided by the handoff
+ * from the ADT (the running DCP image and its segments, kboot_display_handoff.c). Their GPU power
+ * inputs would be stand-ins taken from other machines, not read from this one, so the GPU stays
+ * off unless the owner turns it on with their own line. The J516C recipe keeps its board list for
+ * that reason only: the stand-in GPU power model was run on that board. On T8122 the power inputs
+ * that matter are this Mac's own (its ADT perf states and power values, its leakage fuse, its
+ * powered identity), the same on every T8122 board, so T8122 has no board list. Each switch below
  * is put in /chosen as "1" unless a config line set it
  * already, so chosen.<switch>=0 in /etc/m1n1.conf (update-m1n1 copies it into boot.bin) still
  * turns that one off, and chosen.asahi,m3-defaults=0 adds none of them (an owner's own lines,
@@ -470,8 +472,8 @@ static int dt_set_t8140_wfx_args(int node)
  * Mac's leakage fuse. It wrote the GPU lines only beside a display line of 1, so an owner's
  * chosen.asahi,t8122-dcp=0 keeps the default GPU switches off as well; an owner's own GPU line
  * still counts. chosen.asahi,t8122-dcpext gets no default here (dt_t8122_dcpext_armed() decides).
- * Any other T8122 board (the J504, the 14" M3 MacBook Pro, runs the Airs' 14.x DCP and GPU images)
- * gets the Air's display switch only; an owner who wants its GPU writes the GPU lines themselves.
+ * Every T8122 board gets this recipe (the J504, the 14" M3 MacBook Pro, runs the Airs' 14.x and
+ * 27.2 DCP and GPU images; its ADT describes the same sgx and gfx-asc values).
  * The Pro switches are its display handoff and GPU; its external display handoffs (t6030-dcpext,
  * t6030-dispext) keep their own lines.
  *
@@ -493,13 +495,15 @@ struct m3_default_board {
     const char *const *graphics;
 };
 
-/* The M3 MacBook Airs (J613, J615): one T8122 recipe. */
-static const char *const m3_air_boards[] = {"apple,j613", "apple,j615", NULL};
+/*
+ * Every T8122 board (the Airs J613/J615, the J504, the iMacs, any other): one recipe, no board
+ * list. The GPU switches only arm the checks: the firmware image, this Mac's ADT perf states and
+ * power values, its leakage fuse, the powered identity (G15G, one cluster of 8 or 10 cores) and,
+ * on 27.2, the ADT start values decide whether the GPU is handed over.
+ */
 static const char *const m3_air_switches[] = {"asahi,t8122-dcp", "asahi,t8122-gpu",
                                               "asahi,t8122-gpu-power-standin",
                                               "asahi,t8122-gpu-fuse-leakage", NULL};
-/* Any other T8122 (the J504): the display default only; its GPU power inputs would be stand-ins */
-static const char *const m3_t8122_display_switches[] = {"asahi,t8122-dcp", NULL};
 static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
 static const char *const m3_pro_switches[] = {"asahi,t6030-dcp", "asahi,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
@@ -514,8 +518,7 @@ static const char *const m3_max_graphics[] = {"asahi,t6031-", NULL};
 static const char *const m3_max14_graphics[] = {"asahi,t6034-", NULL};
 
 static const struct m3_default_board m3_default_boards[] = {
-    {"apple,t8122", m3_air_boards, m3_air_switches, true, m3_air_graphics},
-    {"apple,t8122", NULL, m3_t8122_display_switches, true, m3_air_graphics},
+    {"apple,t8122", NULL, m3_air_switches, true, m3_air_graphics},
     {"apple,t6030", m3_pro_boards, m3_pro_switches, false, m3_pro_graphics},
     {"apple,t6031", m3_max_boards, m3_max_switches, false, m3_max_graphics},
     {"apple,t6031", NULL, m3_max_display_switches, false, m3_max_graphics},
@@ -5840,15 +5843,16 @@ static int dt_set_ave_dapf(void)
 }
 
 /*
- * The M4, M4 Pro, M5 Pro and A18 Pro Neural Engines run firmware that iBoot preloads into
- * DRAM below the OS: /arm-io/ane0 (M4 Pro, M5 Pro) or /arm-io/ane (M4, A18 Pro) is
- * pre-loaded, with exactly a __TEXT and a __DATA segment range. Reserve both segments no-map and
- * give them to the ANE node as its "firmware-text" and "firmware-data" memory regions, with the
- * device addresses the firmware runs them at (their remap addresses) as apple,firmware-iovas. A DT
- * that describes the two regions as placeholders gets them filled in place, renamed to their
- * physical addresses and enabled; a DT without them gets them added. The node's status is left as
- * the DT has it, except that a node whose preload cannot be handed over is
- * disabled.
+ * Neural Engines run firmware that iBoot preloads into DRAM below the OS: /arm-io/ane0 or
+ * /arm-io/ane is pre-loaded, with exactly a __TEXT and a __DATA segment range. Reserve both
+ * segments no-map and give them to the ANE node as its "firmware-text" and "firmware-data" memory
+ * regions, with the device addresses the firmware runs them at (their remap addresses) as
+ * apple,firmware-iovas. A DT that describes the two regions as placeholders gets them filled in
+ * place, renamed to their physical addresses and enabled; a DT without them gets them added. The
+ * node's status is left as the DT has it, except that a node whose preload cannot be handed over is
+ * disabled. The M2 (T8112) ANE also has a disk-loaded path for the macOS 13.5 firmware, so its
+ * handoff is optional: it is published only on bare metal, together with the cold-boot marker
+ * and apple,firmware-preloaded on the node, and otherwise leaves the FDT untouched.
  *
  * When aura runs on bare metal (EL2, booted from iBoot, not a guest of a
  * hypervisor that may have run another OS first) and the hand-off succeeds,
@@ -5896,7 +5900,7 @@ static int dt_ane_fill_region(int resv, uint32_t phandle, const char *kind, u64 
  * The node is looked up again by its compatible after each edit, never by its path: "/soc" can
  * resolve to a sibling soc@ node (libfdt matches a name without a unit address to the first one).
  */
-static int dt_set_ane_node(int node, const char *compat)
+static int dt_set_ane_node(int node, const char *compat, bool optional)
 {
     static const char names_expected[] = "__TEXT;__DATA";
     static const char *const kinds[2] = {"text", "data"};
@@ -5906,12 +5910,23 @@ static int dt_set_ane_node(int node, const char *compat)
         bail("FDT: ANE node path too long\n");
 
     const char *reason = "invalid ADT firmware segments";
+    /*
+     * An optional handoff is only useful with cold ownership: the driver starts preloaded
+     * firmware only with the bare-metal marker. Without it (a guest of a hypervisor that may
+     * have run another OS first), leave the node and the FDT as they are so the legacy loader
+     * keeps working.
+     */
+    if (optional && !in_el2()) {
+        reason = "no cold-boot ownership (not bare metal)";
+        goto unavailable;
+    }
+
     int anode = adt_path_offset(adt, "/arm-io/ane0");
     if (anode < 0)
         anode = adt_path_offset(adt, "/arm-io/ane");
     if (anode < 0) {
         reason = "ADT node absent";
-        goto disable;
+        goto unavailable;
     }
 
     u32 preloaded = 0;
@@ -5925,7 +5940,7 @@ static int dt_set_ane_node(int node, const char *compat)
     }
     if (!is_preloaded) {
         reason = "firmware not preloaded";
-        goto disable;
+        goto unavailable;
     }
 
     u32 seg_len, names_len;
@@ -5935,13 +5950,13 @@ static int dt_set_ane_node(int node, const char *compat)
         names_len > sizeof(names_expected) ||
         memcmp(names, names_expected, sizeof(names_expected) - 1) ||
         (names_len == sizeof(names_expected) && names[names_len - 1]))
-        goto disable;
+        goto unavailable;
 
     int chosen = adt_path_offset(adt, "/chosen");
     u64 dram_base;
     if (chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram_base) != sizeof(dram_base) ||
         dram_base > cur_boot_args.phys_base)
-        goto disable;
+        goto unavailable;
 
     u64 span[2];
     for (int i = 0; i < 2; i++) {
@@ -5950,18 +5965,18 @@ static int dt_set_ane_node(int node, const char *compat)
             (seg[i].remap & (SZ_16K - 1)) || seg[i].phys < dram_base ||
             seg[i].phys > cur_boot_args.phys_base ||
             span[i] > cur_boot_args.phys_base - seg[i].phys || seg[i].remap > UINT64_MAX - span[i])
-            goto disable;
+            goto unavailable;
     }
     if ((seg[0].phys < seg[1].phys + span[1] && seg[1].phys < seg[0].phys + span[0]) ||
         (seg[0].remap < seg[1].remap + span[1] && seg[1].remap < seg[0].remap + span[0]))
-        goto disable;
+        goto unavailable;
 
     int resv = fdt_path_offset(dt, "/reserved-memory");
     const fdt32_t *ac = resv < 0 ? NULL : fdt_getprop(dt, resv, "#address-cells", NULL);
     const fdt32_t *sc = resv < 0 ? NULL : fdt_getprop(dt, resv, "#size-cells", NULL);
     if (!ac || !sc || fdt32_ld(ac) != 2 || fdt32_ld(sc) != 2) {
         reason = "no 64-bit /reserved-memory";
-        goto disable;
+        goto unavailable;
     }
 
     reason = "firmware reservation failed";
@@ -5972,13 +5987,13 @@ static int dt_set_ane_node(int node, const char *compat)
     if (regions) {
         /* Placeholders from the DT: fill them where they are. */
         if (len != sizeof(phandles))
-            goto disable;
+            goto unavailable;
         phandles[0] = fdt32_ld(&regions[0]);
         phandles[1] = fdt32_ld(&regions[1]);
         for (int i = 0; i < 2; i++) {
             resv = fdt_path_offset(dt, "/reserved-memory");
             if (dt_ane_fill_region(resv, phandles[i], kinds[i], seg[i].phys, span[i]))
-                goto disable;
+                goto unavailable;
         }
     } else {
         for (int i = 0; i < 2; i++) {
@@ -5986,10 +6001,10 @@ static int dt_set_ane_node(int node, const char *compat)
             snprintf(name, sizeof(name), "ane-firmware-%s@%lx", kinds[i], seg[i].phys);
             int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, seg[i].phys, span[i]);
             if (mem < 0)
-                goto disable;
+                goto unavailable;
             phandles[i] = fdt_get_phandle(dt, mem);
             if (!phandles[i])
-                goto disable;
+                goto unavailable;
         }
     }
 
@@ -5998,28 +6013,44 @@ static int dt_set_ane_node(int node, const char *compat)
     fdt64_t iovas[2] = {cpu_to_fdt64(seg[0].remap), cpu_to_fdt64(seg[1].remap)};
     node = fdt_node_offset_by_compatible(dt, -1, compat);
     if (node < 0 || fdt_setprop(dt, node, "memory-region", region_cells, sizeof(region_cells)))
-        goto disable;
+        goto unavailable;
     node = fdt_node_offset_by_compatible(dt, -1, compat);
     if (node < 0 ||
         fdt_setprop(dt, node, "memory-region-names", region_names, sizeof(region_names)))
-        goto disable;
+        goto unavailable;
     node = fdt_node_offset_by_compatible(dt, -1, compat);
     if (node < 0 || fdt_setprop(dt, node, "apple,firmware-iovas", iovas, sizeof(iovas)))
-        goto disable;
-
-    printf("FDT: %s: ANE firmware TEXT 0x%lx DATA 0x%lx reserved\n", path, seg[0].phys,
-           seg[1].phys);
+        goto unavailable;
 
     if (in_el2()) {
         static const char marker[] = "raw-no-xnu-ane-untouched-v1";
         int chosen_dt = fdt_path_offset(dt, "/chosen");
         if (chosen_dt < 0 ||
-            fdt_setprop(dt, chosen_dt, "apple,ane-cold-boot", marker, sizeof(marker)))
+            fdt_setprop(dt, chosen_dt, "apple,ane-cold-boot", marker, sizeof(marker))) {
+            if (optional) {
+                reason = "cold-boot marker publication failed";
+                goto unavailable;
+            }
             printf("FDT: ANE cold-boot marker not set\n");
+        }
     }
+
+    if (optional) {
+        node = fdt_node_offset_by_compatible(dt, -1, compat);
+        if (node < 0 || fdt_setprop_empty(dt, node, "apple,firmware-preloaded")) {
+            reason = "preload marker publication failed";
+            goto unavailable;
+        }
+    }
+    printf("FDT: %s: ANE firmware TEXT 0x%lx DATA 0x%lx reserved\n", path, seg[0].phys,
+           seg[1].phys);
     return 0;
 
-disable:
+unavailable:
+    if (optional) {
+        printf("FDT: optional ANE handoff skipped: %s\n", reason);
+        return -1;
+    }
     printf("FDT: ANE disabled: %s\n", reason);
     node = fdt_node_offset_by_compatible(dt, -1, compat);
     int ret = node < 0 ? node : fdt_setprop_string(dt, node, "status", "disabled");
@@ -6030,13 +6061,37 @@ disable:
     return 0;
 }
 
+/* Keep the legacy device and its reservations intact if the handoff fails. */
+static void dt_ane_optional_handoff(int node, const char *compat)
+{
+    void *original = dt;
+    size_t capacity = fdt_totalsize(original);
+    void *scratch = malloc(capacity);
+    if (!scratch) {
+        printf("FDT: optional ANE handoff skipped: no FDT scratch space\n");
+        return;
+    }
+    memcpy(scratch, original, capacity);
+    dt = scratch;
+    int ret = dt_set_ane_node(node, compat, true);
+    dt = original;
+    if (!ret)
+        memcpy(original, scratch, capacity);
+    free(scratch);
+}
+
 static int dt_set_ane_firmware(void)
 {
     for (size_t i = 0; i < ARRAY_SIZE(ane_compatibles); i++) {
         int node = fdt_node_offset_by_compatible(dt, -1, ane_compatibles[i]);
         if (node >= 0)
-            return dt_set_ane_node(node, ane_compatibles[i]);
+            return dt_set_ane_node(node, ane_compatibles[i], false);
     }
+
+    const char *legacy_compat = "apple,t8112-ane";
+    int node = fdt_node_offset_by_compatible(dt, -1, legacy_compat);
+    if (node >= 0)
+        dt_ane_optional_handoff(node, legacy_compat);
     return 0;
 }
 
@@ -10948,6 +11003,8 @@ static int pmp_request_class(const u8 *record, u32 *request_class)
 static int adt_pmp_dvfs_entry(u32 device_id, struct pmp_device_dvfs *dvfs)
 {
     int nub = adt_path_offset(adt, "/arm-io/pmp/iop-pmp-nub");
+    if (nub < 0)
+        nub = adt_path_offset(adt, "/arm-io/pmp0/iop-pmp0-nub");
     const u8 *ranges, *devices;
     u32 ranges_len = 0, devices_len = 0, base = 0, count = 0, ordinal = 0;
     bool seen_range = false, found_range = false, found_device = false;
@@ -11203,7 +11260,7 @@ static int dt_fill_pmp_from(int pmp_node, const char *nub_path)
     return dt_fill_pmp_from_node(pmp_node, pmp_iop_anode);
 }
 
-/* T6000/T8112, and dt_pass_pmp() on T6030 and T8122: the ADT's one PMP */
+/* T6000/T8112: the ADT's one PMP */
 static int dt_fill_pmp(int pmp_node)
 {
     return dt_fill_pmp_from(pmp_node, "/arm-io/pmp/iop-pmp-nub");
@@ -11430,12 +11487,19 @@ static const struct pmp_values_soc pmp_values_t8122 = {
 
 static void dt_pass_pmp(const struct pmp_values_soc *soc)
 {
+    static const struct {
+        const char *pmp, *nub, *dart;
+    } pmp_paths[] = {
+        {"/arm-io/pmp", "/arm-io/pmp/iop-pmp-nub", "/arm-io/dart-pmp"},
+        {"/arm-io/pmp0", "/arm-io/pmp0/iop-pmp0-nub", "/arm-io/dart-pmp0"},
+    };
     int dart_path[8];
     const void *irqs;
+    const char *nub_path = NULL;
     u64 dart_addr = 0, dart_size = 0;
     u32 len = 0;
     int pmp_anode, chosen, node;
-    bool where;
+    bool where = false;
     char path[40];
 
     if (fdt_node_check_compatible(dt, 0, soc->compat) ||
@@ -11451,19 +11515,28 @@ static void dt_pass_pmp(const struct pmp_values_soc *soc)
         return;
     }
 
-    pmp_anode = adt_path_offset(adt, "/arm-io/pmp");
-    irqs = pmp_anode < 0 ? NULL : adt_getprop(adt, pmp_anode, "interrupts", &len);
-    where = irqs && len == sizeof(soc->irqs) && !memcmp(irqs, soc->irqs, sizeof(soc->irqs)) &&
-            adt_path_offset_trace(adt, "/arm-io/dart-pmp", dart_path) >= 0 &&
-            !adt_get_reg(adt, dart_path, "reg", 0, &dart_addr, &dart_size) &&
-            dart_addr == soc->dart_addr && dart_size == soc->dart_size;
+    for (size_t i = 0; i < ARRAY_SIZE(pmp_paths); i++) {
+        pmp_anode = adt_path_offset(adt, pmp_paths[i].pmp);
+        if (pmp_anode < 0)
+            continue;
+        irqs = adt_getprop(adt, pmp_anode, "interrupts", &len);
+        where = irqs && len == sizeof(soc->irqs) && !memcmp(irqs, soc->irqs, sizeof(soc->irqs)) &&
+                adt_path_offset(adt, pmp_paths[i].nub) >= 0 &&
+                adt_path_offset_trace(adt, pmp_paths[i].dart, dart_path) >= 0 &&
+                !adt_get_reg(adt, dart_path, "reg", 0, &dart_addr, &dart_size) &&
+                dart_addr == soc->dart_addr && dart_size == soc->dart_size;
+        if (where) {
+            nub_path = pmp_paths[i].nub;
+            break;
+        }
+    }
     if (!where) {
         /* An empty node: the kernel refuses the PMP rather than using built-in values. */
         printf("FDT: %s PMP is not where the kernel expects it; no PMP values passed\n", soc->name);
         return;
     }
     snprintf(path, sizeof(path), "/chosen/%s", soc->node);
-    if (dt_fill_pmp(node)) {
+    if (dt_fill_pmp_from(node, nub_path)) {
         node = fdt_path_offset(dt, path);
         if (node >= 0)
             fdt_del_node(dt, node);

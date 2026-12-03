@@ -34,6 +34,7 @@ int kboot_set_uboot(const char *name, const char *value);
 #define GPU26_ERR_FATAL (-2)
 int dt_gpu_t8122_26_calibrate(void *dt);
 int dt_gpu_t6030_27_calibrate(void *dt);
+int dt_gpu_t6031_27_check(void *dt);
 int t8122_read_powered_identity(void *dt, int gpu);
 int dt_set_gpu_t8122_26(void *dt);
 
@@ -54,6 +55,7 @@ struct gpu_fw_layout {
 int gpu_fw_layout(int sgx, struct gpu_fw_layout *fw);
 struct fw_version_info;
 int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image);
+int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image);
 int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image);
 int kboot_prepare_dt(void *fdt);
 int kboot_boot(void *kernel);

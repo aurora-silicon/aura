@@ -10,7 +10,10 @@ enum {
     FW_OSLOG_REQUEST = BIT(1), /* asks for an OSLog buffer, powers on once it is answered */
     FW_OSLOG_COUNTER = BIT(2), /* sends a log counter, takes no AP quiesce until it is echoed */
     FW_V8_MAILBOX = BIT(3),
-    FW_OSLOG_OTHER_CHANNEL = BIT(4), /* the counter it sends is not channel zero's */
+    FW_OSLOG_OTHER_CHANNEL = BIT(4),   /* the counter it sends is not channel zero's */
+    FW_WARM = BIT(5),                  /* kept state: HELLO after the run bit, no wakeup message */
+    FW_WARM_CRASH = BIT(6),            /* warm: crashes after the endpoint map (aura#613) */
+    FW_CRASHLOG_OUTSIDE_SART = BIT(7), /* the crash names a log no SART entry covers */
 };
 
 struct fw_sent {
@@ -27,6 +30,8 @@ struct fw {
     u64 oslog_counter_msg;
     struct fw_sent sent[FW_MAX_LOG];
     unsigned n_sent;
+    /* The crash log an earlier owner granted (FW_WARM_CRASH), and the one SART entry. */
+    u64 crashlog, crashlog_size, sart_base, sart_size;
     char log[8192];
     size_t log_len;
 };

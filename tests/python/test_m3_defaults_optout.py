@@ -182,7 +182,8 @@ static int dt_set_gpu_g15(void *d, const struct g15_soc *soc)
 #define T6031 0x6031
 #define T6034 0x6034
 static int chip_id = 0x8122, boot_cpu_idx;
-struct fw_version_info { const char *string; };
+enum { V14_8_3, V27_2 };
+struct fw_version_info { const char *string; int version; };
 enum { T8122_ID_NOT_RUN };
 struct t8122_powered_identity { int result; };
 static const struct fw_version_info *g15_g15c_fw;
@@ -198,6 +199,11 @@ static void t6031_gpu_probe(void *d)
     printf("PROBE t6031-identity %d\n", g15_g15c_id.result);
     if (g15_g15c_fw)
         printf("%s\n", g15_g15c_fw->string);
+}
+static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *image)
+{
+    selected = "t6031-27";
+    return 0;
 }
 static int dt_measure_gpu_t6034(void *d)
 {
@@ -511,25 +517,18 @@ def test_no_config_gets_the_whole_air_recipe(tools, build, board):
 
 @pytest.mark.parametrize("board", ["j504", "j433"])
 @pytest.mark.parametrize("build", STAGE2)
-def test_the_j504_gets_the_display_default_only(tools, build, board):
-    """Any T8122 board but the Airs (no board list; the handoff admits it by its ADT): the display
-    default only, since its GPU power inputs would be the J613's stand-ins"""
+def test_every_t8122_gets_the_whole_recipe(tools, build, board):
+    """No board list: every T8122 tree gets the Air recipe; the ADT, fuse and powered identity decide"""
     b = boot(tools, build, b"", board=board)
     booted(b)
-    assert b.armed & set(AIR) == {"asahi,t8122-dcp"}
-    assert not any(n.startswith("asahi,t8122-gpu") for n in b.chosen), b.stdout
-    assert b.select == "reservation-only" and not b.probes
+    assert set(AIR) <= b.armed and b.select == "g15-standin", b.stdout
 
 
 @pytest.mark.parametrize("build", STAGE2)
-def test_a_j504_owner_can_turn_its_gpu_on(tools, build):
-    # The T8122 GPU needs the stand-in power model as well as the GPU line: without it
-    # g15_soc_t8122 has no power model and the GPU stays off.
-    b = boot(tools, build, GPU_ON + b"chosen.asahi,t8122-gpu-power-standin=1\n", board="j504")
+def test_a_j504_owner_can_turn_its_gpu_off(tools, build):
+    b = boot(tools, build, b"chosen.asahi,t8122-gpu=0\n", board="j504")
     booted(b)
-    assert b.armed & set(AIR) == {"asahi,t8122-dcp", "asahi,t8122-gpu",
-                                  "asahi,t8122-gpu-power-standin"}
-    assert b.select == "g15-standin", b.stdout
+    assert "asahi,t8122-gpu" not in b.armed and b.select == "reservation-only", b.stdout
 
 
 @pytest.mark.parametrize("board", ["j514s", "j516s"])

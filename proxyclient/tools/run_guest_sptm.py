@@ -11,11 +11,14 @@ layout is aura/sptm_virt_plan.py; see docs/sptm-nv2-virt.md.
 Needs aura built with SPTM_VIRT=1 CHAINLOADING=1 and chainloaded, with its proxy up.
 
 Environment (all optional; 1 enables a switch):
-  AURA_KEEP_EXCLAVES       keep the exclave nodes; with AURA_EXCLAVE_FW, run cL4 and ExclaveOS
   AURA_EXCLAVE_FW=<dir>    extracted exclave firmware (exclavecore_bundle.<soc>.RELEASE and
-                           <build>__MacOS/Firmware)
+                           <build>__MacOS/Firmware); with it (or AURA_EXCLAVE_BUNDLE) exclaves
+                           run by default, so the camera and the internal mics work in the guest
   AURA_EXCLAVE_BUNDLE=<f>  the IPSW's ExclaveCore bundle (Ap,cL4), instead of AURA_EXCLAVE_FW
   AURA_EXCLAVE_INTEGRITY=<f>, AURA_EXCLAVE_TRUSTCACHE=<f>   the ExclaveOS catalogs beside it
+  AURA_HIDE_EXCLAVES       hide the exclave nodes even when the firmware is present (tracing;
+                           the guest then has no webcam or built-in mic). AURA_KEEP_EXCLAVES is
+                           now the default and accepted for compatibility (ignored)
   AURA_XNU_SERIAL=<node>   XNU's console device under /arm-io, e.g. uart0 (aura's vuart)
   AURA_HIDE_DOCKCHANNEL    hide the DockChannel that carries aura's console and proxy
   AURA_KEEP_ERRH           keep the platform error handler visible to XNU
@@ -140,6 +143,7 @@ KNOWN_ENV = {
     "AURA_S2R_EXTRA",
     "AURA_AURA_HEAP_MIB",
     "AURA_KEEP_EXCLAVES",
+    "AURA_HIDE_EXCLAVES",
     "AURA_OS_LONG_VERSION",
     "AURA_KEEP_BOOT_VIDEO",
     "AURA_EXCLAVE_FW",
@@ -294,6 +298,28 @@ XNU_QUIRKS = (
                    ("task PAC key reprogramming (3)", "BootKC-rx", 0x3148614, 0x540001e0,
                     0x1400000f),
                    ("task PAC key reprogramming (4)", "BootKC-rx", 0x31488c4, 0x540001e0,
+                    0x1400000f))),
+    # T6020's xnu-13432.41.4 (macOS 27.2.1, 26B131, kernelcache.release.mac14j; J414s).
+    # Keeps PCIe/Wi-Fi visible (hide=()) so networking and SSH stay up; patches NVRAM writes
+    # (nvram_ro), rorgn, Image4 mix-and-match, and EL1 PAC keys.
+    dict(release=b"xnu-13432.41.4~", fingerprint=("__TEXT_EXEC", 0x1d1b6c, 0xaa0003e8),
+         hide=(),
+         ro_relax=(("zalloc_ro_mut RO-zone check", "BootKC-rx", 0x3ab065c, 0x540002a9,
+                    0x14000015),),
+         rorgn=(("rorgn register read", "BootKC-rx", 0x33039c4, 0x370001a8, 0x1400000d),),
+         rorgn_globals=(0xebc020, 0xebc028),
+         nvram_mutable=(("Image4 storageInit mix-and-match question", "BootKC-rx",
+                         0x2ba96b4, 0x34000080, 0x14000022),),
+         nvram_ro=(("AppleARMNORNVRAM::write", "BootKC-rx", 0x1d1b6c, 0xaa0003e8, 0x52800000),
+                   ("AppleARMNORNVRAM::write return", "BootKC-rx", 0x1d1b70, 0x52805840,
+                    0xd65f03c0)),
+         pac_keys=(("task PAC key reprogramming (switch)", "BootKC-rx", 0x311fd10, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (2)", "BootKC-rx", 0x311fdd4, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (3)", "BootKC-rx", 0x311ffdc, 0x540001e0,
+                    0x1400000f),
+                   ("task PAC key reprogramming (4)", "BootKC-rx", 0x3120288, 0x540001e0,
                     0x1400000f))),
     # T8112's xnu-13432.41.4 (macOS 27.2, 26B123, kernelcache.release.mac14g).
     # Keeps PCIe/Wi-Fi/Ethernet visible (hide=()) so networking and SSH stay up;
@@ -507,7 +533,7 @@ def check_oslog(adt, aura_base, aura_end):
     coprocessors log into __OS_LOG buffers iBoot placed right after stage 1. aura's .bss and stacks
     must end below them, or the DCP overwrites aura's state."""
     overlap = False
-    for owner in ("dcp", "dcpext", "dcpext0", "dcpext1"):
+    for owner in ("dcp", "dcp0", "dcpext", "dcpext0", "dcpext1"):
         try:
             raw = adt[f"/arm-io/{owner}/iop-{owner}-nub"]._properties.get("segment-ranges")
         except KeyError:
@@ -1047,7 +1073,20 @@ def main():
     if not phys:
         raise SystemExit("no debug-link USB port found in the ADT")
     print("debug-link port" + ("s" if len(phys) > 1 else "") + " hidden:", " ".join(port_nodes))
-    keep_exclaves = env_on("AURA_KEEP_EXCLAVES")
+    # Exclaves run by default: the camera ISP, the internal mics' AOP/LEAP path and SEP all reach
+    # XNU through exclave services, so a guest without them has no webcam or built-in mic. They need
+    # the cL4 bundle + the two ExclaveOS catalogs (AURA_EXCLAVE_BUNDLE or AURA_EXCLAVE_FW); without
+    # that firmware the nodes would wait forever in IOKit, so a boot that has no firmware falls back
+    # to hiding them. AURA_HIDE_EXCLAVES forces them off even when the firmware is present (tracing:
+    # the DCP sleep path and the RTBuddy routes are simpler without the exclave worlds in the way).
+    have_exclave_fw = bool(os.environ.get("AURA_EXCLAVE_BUNDLE")
+                           or os.environ.get("AURA_EXCLAVE_FW"))
+    keep_exclaves = have_exclave_fw and not env_on("AURA_HIDE_EXCLAVES")
+    if env_on("AURA_HIDE_EXCLAVES"):
+        print("exclaves hidden (AURA_HIDE_EXCLAVES): no camera/internal mic in the guest")
+    elif not have_exclave_fw:
+        print("exclaves hidden: no AURA_EXCLAVE_BUNDLE/AURA_EXCLAVE_FW firmware to run cL4; "
+              "the guest has no camera/internal mic")
     # The NVRAM device stays visible (the guest's IOKit stalls without it and its Image4 nonce
     # slots live there); its writes are patched out instead, unless AURA_SHARE_NVRAM lets them
     # through at the price of a failed boot leaving recovery-boot-mode behind.

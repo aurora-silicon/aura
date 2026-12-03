@@ -89,5 +89,6 @@ u64 iova_alloc(iova_domain_t *iovad, size_t sz);
 void iova_free(iova_domain_t *iovad, u64 addr, size_t sz);
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
 bool sart_remove_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
+bool sart_covers(sart_dev_t *sart, u64 paddr, size_t sz);
 
 #endif

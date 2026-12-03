@@ -95,3 +95,38 @@ def test_no_counter_echo_without_an_admitted_buffer(host):
     code, out = run(host, "boot", OSLOG_COUNTER)
     assert "quiesce=0" in out, out
     assert not any(l.strip().startswith("ep08 02") for l in transcript(out)), out
+
+
+WARM_CRASH = 1 << 6
+CRASHLOG_OUTSIDE_SART = 1 << 7
+
+
+def test_warm_start_without_crash_is_not_a_crash(host):
+    """ANS after a power cycle under kept state: HELLO, endpoint map, power report, AP on."""
+    code, out = run(host, "warm", 0)
+    assert code == 0, out
+    assert "crashed_in_warm_start=0" in out, out
+
+
+def test_warm_start_crash_reads_the_inherited_crash_log(host):
+    """aura#613: a warm start that crashes after the endpoint map.
+
+    The crash message names the log buffer an earlier stage granted; it lies inside a SART
+    entry, so the log is decoded, and the start counts as a crash in the warm start (which the
+    NVMe start may reset).
+    """
+    code, out = run(host, "warm", WARM_CRASH)
+    assert code == 1, out
+    assert "IOP crashed!" in out, out
+    assert "== CRASH INFO ==" in out, out
+    assert "host test panic" in out, out
+    assert "crashed_in_warm_start=1" in out, out
+
+
+def test_warm_start_crash_log_outside_sart_is_not_read(host):
+    """A crash log address no SART entry covers is reported and never read."""
+    code, out = run(host, "warm", WARM_CRASH | CRASHLOG_OUTSIDE_SART)
+    assert code == 1, out
+    assert "outside the SART entries; not read" in out, out
+    assert "== CRASH INFO ==" not in out, out
+    assert "crashed_in_warm_start=1" in out, out
