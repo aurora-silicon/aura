@@ -11003,6 +11003,8 @@ static int pmp_request_class(const u8 *record, u32 *request_class)
 static int adt_pmp_dvfs_entry(u32 device_id, struct pmp_device_dvfs *dvfs)
 {
     int nub = adt_path_offset(adt, "/arm-io/pmp/iop-pmp-nub");
+    if (nub < 0)
+        nub = adt_path_offset(adt, "/arm-io/pmp0/iop-pmp0-nub");
     const u8 *ranges, *devices;
     u32 ranges_len = 0, devices_len = 0, base = 0, count = 0, ordinal = 0;
     bool seen_range = false, found_range = false, found_device = false;
@@ -11258,7 +11260,7 @@ static int dt_fill_pmp_from(int pmp_node, const char *nub_path)
     return dt_fill_pmp_from_node(pmp_node, pmp_iop_anode);
 }
 
-/* T6000/T8112, and dt_pass_pmp() on T6030 and T8122: the ADT's one PMP */
+/* T6000/T8112: the ADT's one PMP */
 static int dt_fill_pmp(int pmp_node)
 {
     return dt_fill_pmp_from(pmp_node, "/arm-io/pmp/iop-pmp-nub");
@@ -11485,12 +11487,19 @@ static const struct pmp_values_soc pmp_values_t8122 = {
 
 static void dt_pass_pmp(const struct pmp_values_soc *soc)
 {
+    static const struct {
+        const char *pmp, *nub, *dart;
+    } pmp_paths[] = {
+        {"/arm-io/pmp", "/arm-io/pmp/iop-pmp-nub", "/arm-io/dart-pmp"},
+        {"/arm-io/pmp0", "/arm-io/pmp0/iop-pmp0-nub", "/arm-io/dart-pmp0"},
+    };
     int dart_path[8];
     const void *irqs;
+    const char *nub_path = NULL;
     u64 dart_addr = 0, dart_size = 0;
     u32 len = 0;
     int pmp_anode, chosen, node;
-    bool where;
+    bool where = false;
     char path[40];
 
     if (fdt_node_check_compatible(dt, 0, soc->compat) ||
@@ -11506,19 +11515,28 @@ static void dt_pass_pmp(const struct pmp_values_soc *soc)
         return;
     }
 
-    pmp_anode = adt_path_offset(adt, "/arm-io/pmp");
-    irqs = pmp_anode < 0 ? NULL : adt_getprop(adt, pmp_anode, "interrupts", &len);
-    where = irqs && len == sizeof(soc->irqs) && !memcmp(irqs, soc->irqs, sizeof(soc->irqs)) &&
-            adt_path_offset_trace(adt, "/arm-io/dart-pmp", dart_path) >= 0 &&
-            !adt_get_reg(adt, dart_path, "reg", 0, &dart_addr, &dart_size) &&
-            dart_addr == soc->dart_addr && dart_size == soc->dart_size;
+    for (size_t i = 0; i < ARRAY_SIZE(pmp_paths); i++) {
+        pmp_anode = adt_path_offset(adt, pmp_paths[i].pmp);
+        if (pmp_anode < 0)
+            continue;
+        irqs = adt_getprop(adt, pmp_anode, "interrupts", &len);
+        where = irqs && len == sizeof(soc->irqs) && !memcmp(irqs, soc->irqs, sizeof(soc->irqs)) &&
+                adt_path_offset(adt, pmp_paths[i].nub) >= 0 &&
+                adt_path_offset_trace(adt, pmp_paths[i].dart, dart_path) >= 0 &&
+                !adt_get_reg(adt, dart_path, "reg", 0, &dart_addr, &dart_size) &&
+                dart_addr == soc->dart_addr && dart_size == soc->dart_size;
+        if (where) {
+            nub_path = pmp_paths[i].nub;
+            break;
+        }
+    }
     if (!where) {
         /* An empty node: the kernel refuses the PMP rather than using built-in values. */
         printf("FDT: %s PMP is not where the kernel expects it; no PMP values passed\n", soc->name);
         return;
     }
     snprintf(path, sizeof(path), "/chosen/%s", soc->node);
-    if (dt_fill_pmp(node)) {
+    if (dt_fill_pmp_from(node, nub_path)) {
         node = fdt_path_offset(dt, path);
         if (node >= 0)
             fdt_del_node(dt, node);
