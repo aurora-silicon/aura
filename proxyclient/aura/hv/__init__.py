@@ -114,6 +114,8 @@ class HV(Reloadable):
         self.windows_n1_attempted = False
         self.windows_n1_ready = False
         self.windows_n1_handoff = None
+        self.windows_pcie = "disabled"
+        self.windows_pcie_handoff = None
         self.windows_memory_guard = None
         self.windows_serial = "disabled"
         self.windows_serial_recorder = None
