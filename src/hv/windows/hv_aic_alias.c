@@ -64,6 +64,11 @@ struct hv_aic_alias {
  * dcp-mbox (0x286e08000) carries recv-not-empty level-high line 779 in
  * t8142-j813-display.dtsi, already below 1020; an identity entry grants
  * ownership in hv_aic_alias_is_owned() without consuming an extra alias slot.
+ *
+ * isp (0x4a0000000, ISP17a IPC mailbox 425; dart-isp0..2 fault 443) and ane
+ * (0x420000000, H17 ANE engine 751/764; dart-ane0..2 fault 752) are likewise
+ * below 1020 in t8142-j813-isp.dtsi and t8142-peripherals.dtsi, so identity
+ * entries grant AIC routing ownership without consuming any alias slot.
  */
 static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {995, 1277}, /* dockchannel-mtp: keyboard + trackpad */
@@ -72,6 +77,11 @@ static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {998, 1126}, /* gfx-mbox: primary G17G GPU ASC recv-not-empty */
     {999, 1130}, /* gfx1-mbox: secondary G17G GPU ASC recv-not-empty */
     {779, 779},  /* dcp-mbox: display coprocessor ASC recv-not-empty */
+    {425, 425},  /* isp: ISP17a IPC mailbox */
+    {443, 443},  /* dart-isp0..2: ISP DART fault */
+    {751, 751},  /* ane: H17 Neural Engine primary IRQ */
+    {764, 764},  /* ane: H17 Neural Engine secondary IRQ */
+    {752, 752},  /* dart-ane0..2: ANE DART fault */
 };
 
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
