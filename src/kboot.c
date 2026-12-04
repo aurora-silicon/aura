@@ -16153,6 +16153,7 @@ int kboot_boot(void *kernel)
     if (apcie_tables < 0)
         printf("kboot: APCIe tables not published; deep sleep stays refused\n");
     pcie_set_os_restores_apcie(apcie_tables > 0);
+    pcie_set_os_restores_hosts(dt);
     if (chip_id == T8140) {
         if (ret < 0) {
             printf("kboot: refusing T8140 handoff after partial PCIe setup\n");
