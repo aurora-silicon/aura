@@ -779,6 +779,18 @@ static int dt_set_s2r_mailbox(int node)
     }
 
     /*
+     * Execute-window chips (data/execute-window.json: M4, A18 Pro, M5 and later) are qualified
+     * for S2R only behind a padded Mach-O Stage 1 with an active CTXR execute window. Under an
+     * unconfined raw Stage 1 on those chips, stay bootable and leave Linux on s2idle.
+     */
+    if (ctxr_exec_expected() && !ctxr_exec_window(NULL, NULL)) {
+        printf("FDT: no S2R mailbox: raw boot of an execute-window chip\n");
+        fdt_setprop_string(dt, node, "aurora,s2r-unavailable",
+                           "raw boot of an execute-window chip: S2R requires Mach-O Stage 1");
+        return 0;
+    }
+
+    /*
      * A wake may have to set PCIe up again before the OS runs (smp_s2r_pcie_reinit()), which it
      * does only under a watchdog that can still reset the SoC. kboot sets PCIe up after this, so
      * decide from the ADT alone whether that step can come up at all.
