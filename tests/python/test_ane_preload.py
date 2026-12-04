@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""The M2, M3, M4, M4 Pro, M5 Pro and A18 Pro ANE preload handoff: reservations, memory regions
+"""The M2, M3, M3 Pro, M4, M4 Pro, M5 Pro and A18 Pro ANE preload handoff: reservations, memory regions
 and firmware IOVAs.
 
 Runs kboot.c's dt_set_ane_firmware(), dt_set_ane_node(), dt_ane_fill_region() and
 dt_get_or_add_reserved_mem() as they are, on real FDTs built with aura's libfdt, against a
-fake ADT. Segment values are the J615 27.2 /arm-io/ane, J616s 26.6.2 /arm-io/ane0, the Neo (J700)
+fake ADT. Segment values are the J516s and J615 27.2 /arm-io/ane, J616s 26.6.2 /arm-io/ane0, the Neo (J700)
 26.6.2 /arm-io/ane, the J713 26.6.2 /arm-io/ane and the J714s and J716c 27.0 /arm-io/ane0
 segment-ranges, and the J473 27.2 /arm-io/ane (M2, optional: its 13.5 disk path stays). The T6050 DTs also have a soc@200000000 ahead of the /soc that holds the ANE,
 which libfdt resolves "/soc" to.
@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 BOARDS = {
+    "j516s": dict(compat="apple,t6030-ane", node="ane@308000000", adt="/arm-io/ane",
+                  text=0x1000090C000, data=0x1000157C000, text_sz=0xC8000, data_sz=0x2A4000,
+                  data_iova=0x100000C8000, phys_base=0x10002000000, sibling=0, nub_preload=1),
     "j615": dict(compat="apple,t8122-ane", node="ane@310000000", adt="/arm-io/ane",
                  text=0x100009C4000, data=0x100015D0000, text_sz=0xC8000, data_sz=0x2A4000,
                  data_iova=0x100000C8000, phys_base=0x10002000000, sibling=0, nub_preload=1),
