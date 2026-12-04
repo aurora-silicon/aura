@@ -5860,7 +5860,7 @@ static int dt_set_ave_dapf(void)
  * since iBoot loaded it, so it may start the preloaded firmware itself.
  */
 static const char *const ane_compatibles[] = {
-    "apple,t6041-ane", "apple,t6050-ane", "apple,t8122-ane",
+    "apple,t6030-ane", "apple,t6041-ane", "apple,t6050-ane", "apple,t8122-ane",
     "apple,t8132-ane", "apple,t8140-ane", "apple,t8142-ane",
 };
 
