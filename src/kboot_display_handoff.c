@@ -274,7 +274,7 @@ struct dcp_soc {
     bool describe;      /* log the ADT values the handoff and the device tree need */
     bool adt_psreg;     /* the display power state is what /arm-io/dcp's ADT clock-gates name */
     bool fw25;          /* exact J613 25G83 profile */
-    bool ext;           /* T6030 dcpextN memory and dispextN DART handoffs */
+    bool ext;           /* dcpextN memory and dispextN DART handoffs (see dcpext6_socs[]) */
     bool chip_gate;     /* nothing at all unless chip_id is .chip and the ADT describes the
                            display block (dcp6_adt_describes()) */
     bool any_uuid;      /* no image pinned: the running image's ADT uuid is published */
@@ -481,6 +481,7 @@ static const struct dcp_soc dcp_soc_t6034 = {
     .log_streams = true,
     .fws = dcp_fws_t6034,
     .nfws = ARRAY_SIZE(dcp_fws_t6034),
+    .ext = true, /* dcpext0/1, opt-in by aurora,t6034-dcpext / -dispext */
 };
 
 /*
@@ -2822,11 +2823,15 @@ static __attribute__((noinline)) void dcp6_handoff(void *dt)
  * only if the ADT has it and the device tree describes it (alias dcpext1); otherwise it is
  * skipped and nothing changes. Each
  * handoff is its own transaction, so a refused dcpext1 leaves dcpext0's in place.
+ *
+ * T6034 (M3 Max 14-core: J514M, J516M): the same handoff for dcpext0 and dcpext1 at the T6034
+ * addresses, armed by aurora,t6034-dcpext / aurora,t6034-dispext (see dcpext6_socs[]). Each ADT
+ * nub has the T6030 four-segment layout and shares the panel's __TEXT. The marker and scanout
+ * names stay the T6030 ones: they name the handoff protocol the kernel checks, not the SoC.
  */
 #define DCPEXT6_MARKER  "apple,t6030-dcpext-memory-ready"
 #define DCPEXT6_SEGS    4
 #define DISPEXT6_MARKER "apple,t6030-dispext-handoff"
-#define DISPEXT6_PMGR   0x350700000UL /* PMGR base of the dispextN_cpu power states */
 
 struct dcpext6_inst {
     const char *name;     /* log name */
@@ -2904,6 +2909,104 @@ static const struct dcpext6_inst dcpext6_insts[] = {
     },
 };
 
+/*
+ * T6034 (J514M/J516M) external display processors from the ADT (arm-io ranges applied): dcpext0
+ * sits 0x8000_0000 below the panel's DCP and dcpext1 sits at 0x4_4ac0_0000. Each dart-dispextN
+ * shares its interrupt with dart-dcpextN, as on T6030. DISPEXTn-CPU-V is a virtual ADT gate; the
+ * real CPU power state is DISPEXTn_CPU in the second PMGR (0x2_9280_0000).
+ */
+static const struct dcpext6_inst dcpext6_insts_t6034[] = {
+    {
+        .name = "dcpext",
+        .alias = "dcpext0",
+        .adt_dcp = "/arm-io/dcpext0",
+        .adt_nub = "/arm-io/dcpext0/iop-dcpext0-nub",
+        .adt_dart = "/arm-io/dart-dcpext0",
+        .adt_disp = "/arm-io/dart-dispext0",
+        .adt_pipe = "/arm-io/dispext0",
+        .resv = "dcpext0",
+        .coproc = 0x306c00000UL,
+        .dart = 0x30530c000UL,
+        .dcp_path = "/soc/dcp@306c00000",
+        .disp = "dispext0",
+        .disp_dart = 0x305304000UL,
+        .disp_reg1 = 0x305300000UL,
+        .disp_irq = 1047,
+        .dart_name = "iommu@305304000",
+        .dart_path = "/soc/iommu@305304000",
+        .scanout_path = "/soc/dcp@306c00000/scanout",
+        .ps_reg = 0x4a8,
+        .ps_path = "/soc/power-management@292800000/power-controller@4a8",
+        .ps_label = "dispext0_cpu",
+        .log = "",
+    },
+    {
+        .name = "dcpext1",
+        .alias = "dcpext1",
+        .optional = true,
+        .adt_dcp = "/arm-io/dcpext1",
+        .adt_nub = "/arm-io/dcpext1/iop-dcpext1-nub",
+        .adt_dart = "/arm-io/dart-dcpext1",
+        .adt_disp = "/arm-io/dart-dispext1",
+        .adt_pipe = "/arm-io/dispext1",
+        .resv = "dcpext1",
+        .coproc = 0x44ac00000UL,
+        .dart = 0x44930c000UL,
+        .dcp_path = "/soc/dcp@44ac00000",
+        .disp = "dispext1",
+        .disp_dart = 0x449304000UL,
+        .disp_reg1 = 0x449300000UL,
+        .disp_irq = 1083,
+        .dart_name = "iommu@449304000",
+        .dart_path = "/soc/iommu@449304000",
+        .scanout_path = "/soc/dcp@44ac00000/scanout",
+        .ps_reg = 0x4f8,
+        .ps_path = "/soc/power-management@292800000/power-controller@4f8",
+        .ps_label = "dispext1_cpu",
+        .log = "dispext1: ",
+    },
+};
+
+/* What differs between the SoCs whose external processors are handed off */
+struct dcpext6_soc {
+    u32 chip;
+    const char *mem_flag, *disp_flag; /* /chosen flags arming the handoffs */
+    u64 pmgr;                         /* PMGR base of the dispextN_cpu power states */
+    const char *pwrstate_compat;
+    const char *dart_compat; /* the display DART's first compatible, before apple,t8110-dart */
+    u32 aic_cells;           /* #interrupt-cells of the AIC */
+    const struct dcpext6_inst *insts;
+    size_t ninsts;
+};
+
+static const struct dcpext6_soc dcpext6_socs[] = {
+    {
+        .chip = T6030,
+        .mem_flag = "aurora,t6030-dcpext",
+        .disp_flag = "aurora,t6030-dispext",
+        .pmgr = 0x350700000UL,
+        .pwrstate_compat = "apple,t6030-pmgr-pwrstate",
+        .dart_compat = "apple,t6030-dart",
+        .aic_cells = 3,
+        .insts = dcpext6_insts,
+        .ninsts = ARRAY_SIZE(dcpext6_insts),
+    },
+    {
+        .chip = T6034,
+        .mem_flag = "aurora,t6034-dcpext",
+        .disp_flag = "aurora,t6034-dispext",
+        .pmgr = 0x292800000UL,
+        .pwrstate_compat = "apple,t6031-pmgr-pwrstate",
+        .dart_compat = "apple,t6031-dart",
+        .aic_cells = 4,
+        .insts = dcpext6_insts_t6034,
+        .ninsts = ARRAY_SIZE(dcpext6_insts_t6034),
+    },
+};
+
+/* This boot's entry of dcpext6_socs[], set by dcpext6_handoffs() */
+static const struct dcpext6_soc *dcpext6;
+
 #define DCPEXT6_DISP_WINDOWS 6
 
 /* The ADT display pipe supplies disp-0..5. Keep the coprocessor window from the kernel DT. */
@@ -2937,6 +3040,8 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
     const fdt32_t *ready = panel < 0 ? NULL : fdt_getprop(dt, panel, dcp6.soc->marker, &len);
     if (!dcp6.fw || !dcp6.uuid[0] || !ready || len != sizeof(*ready) || fdt32_ld(ready) != 1)
         bail("%s needs the validated panel handoff first\n", inst->name);
+    if (!dcpext6 || chip_id != dcpext6->chip)
+        return -1;
     if (fdt_getprop(dt, node, "memory-region", NULL) || fdt_getprop(dt, node, DCPEXT6_MARKER, NULL))
         bail("%s already has memory metadata\n", inst->name);
 
@@ -3092,7 +3197,7 @@ static int dispext6_check_inner(const struct dcpext6_inst *inst, struct dispext6
 {
     const u32 sid[2] = {0, 4};
     /* Do not access the external display aperture unless its CPU domain is on. */
-    if ((read32(DISPEXT6_PMGR + inst->ps_reg) & 0xf0) != 0xf0)
+    if ((read32(dcpext6->pmgr + inst->ps_reg) & 0xf0) != 0xf0)
         return -1;
     if (!(read32(inst->disp_dart + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR))
         return -1;
@@ -3125,8 +3230,8 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     int a = adt_path_offset(adt, adt_path);
     int ext = fdt_path_offset(dt, ext_path), len;
     const fdt32_t *ready = ext < 0 ? NULL : fdt_getprop(dt, ext, DCPEXT6_MARKER, &len);
-    if (a < 0 || ext < 0 || !ready || len != 4 || fdt32_ld(ready) != 1 ||
-        dcp6_status_disabled(dt, ext, inst->alias) ||
+    if (!dcpext6 || chip_id != dcpext6->chip || a < 0 || ext < 0 || !ready || len != 4 ||
+        fdt32_ld(ready) != 1 || dcp6_status_disabled(dt, ext, inst->alias) ||
         fdt_path_offset(dt, inst->dart_path) != -FDT_ERR_NOTFOUND ||
         fdt_path_offset(dt, inst->scanout_path) != -FDT_ERR_NOTFOUND)
         return -1;
@@ -3162,7 +3267,7 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     if (parent < 0 || !fdt_getprop(dt, parent, "interrupt-controller", NULL))
         return -1;
     prop = fdt_getprop(dt, parent, "#interrupt-cells", &len);
-    if (!prop || len != 4 || fdt32_ld(prop) != 3)
+    if (!prop || len != 4 || fdt32_ld(prop) != dcpext6->aic_cells)
         return -1;
     prop = fdt_getprop(dt, fw, "power-domains", &len);
     if (!prop || len != 4)
@@ -3174,7 +3279,7 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
         memcmp(label, inst->ps_label, len))
         return -1;
     if (parent != fdt_path_offset(dt, inst->ps_path) ||
-        fdt_node_check_compatible(dt, parent, "apple,t6030-pmgr-pwrstate"))
+        fdt_node_check_compatible(dt, parent, dcpext6->pwrstate_compat))
         return -1;
     prop = fdt_getprop(dt, parent, "#power-domain-cells", &len);
     if (!prop || len != 4 || fdt32_ld(prop))
@@ -3202,18 +3307,28 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     }
     int soc = fdt_path_offset(dt, "/soc");
     int dart = fdt_add_subnode(dt, soc, inst->dart_name);
-    const char compat[] = "apple,t6030-dart\0apple,t8110-dart";
+    char compat[48];
+    size_t compat_len = strlen(dcpext6->dart_compat) + 1;
+    memcpy(compat, dcpext6->dart_compat, compat_len);
+    memcpy(compat + compat_len, "apple,t8110-dart", sizeof("apple,t8110-dart"));
+    compat_len += sizeof("apple,t8110-dart");
     const char names[] = "sid0-page-tables\0sid4-page-tables";
     fdt64_t reg[] = {cpu_to_fdt64(inst->disp_dart), cpu_to_fdt64(0x4000)};
     fdt64_t range[] = {cpu_to_fdt64(vm_base), cpu_to_fdt64(vm_size)};
-    fdt32_t interrupts[] = {cpu_to_fdt32(0), cpu_to_fdt32(irq), cpu_to_fdt32(4)};
-    if (dart < 0 || fdt_setprop(dt, dart, "compatible", compat, sizeof(compat)) ||
+    /* AIC_IRQ, then the die (T6034's four cells), the number and IRQ_TYPE_LEVEL_HIGH */
+    fdt32_t interrupts[4] = {cpu_to_fdt32(0), cpu_to_fdt32(0), cpu_to_fdt32(irq), cpu_to_fdt32(4)};
+    size_t irq_cells = dcpext6->aic_cells;
+    if (irq_cells == 3) {
+        interrupts[1] = cpu_to_fdt32(irq);
+        interrupts[2] = cpu_to_fdt32(4);
+    }
+    if (dart < 0 || fdt_setprop(dt, dart, "compatible", compat, compat_len) ||
         fdt_setprop_string(dt, dart, "status", "disabled") ||
         fdt_setprop_u32(dt, dart, "#iommu-cells", 1) ||
         fdt_setprop(dt, dart, "reg", reg, sizeof(reg)) ||
         fdt_setprop(dt, dart, "apple,dma-range", range, sizeof(range)) ||
         fdt_setprop_u32(dt, dart, "interrupt-parent", aic) ||
-        fdt_setprop(dt, dart, "interrupts", interrupts, sizeof(interrupts)) ||
+        fdt_setprop(dt, dart, "interrupts", interrupts, irq_cells * sizeof(*interrupts)) ||
         fdt_setprop_u32(dt, dart, "power-domains", pd) ||
         fdt_setprop(dt, dart, "memory-region", mr, sizeof(mr)) ||
         fdt_setprop(dt, dart, "memory-region-names", names, sizeof(names)) ||
@@ -3282,16 +3397,23 @@ static bool dcpext6_present(void *dt, const struct dcpext6_inst *inst)
     return true;
 }
 
-/* dcpext0, then dcpext1; each processor's memory handoff before its display DART handoff */
+/* dcpext0, dcpext1, ...; each processor's memory handoff before its display DART handoff */
 static void dcpext6_handoffs(void *dt)
 {
-    bool disp = dcpext6_flag(dt, "aurora,t6030-dispext");
-    bool mem = disp || dcpext6_flag(dt, "aurora,t6030-dcpext");
-
-    if ((!mem && !disp) || chip_id != T6030)
+    dcpext6 = NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(dcpext6_socs) && !dcpext6; i++)
+        if (dcpext6_socs[i].chip == dcp6.soc->chip)
+            dcpext6 = &dcpext6_socs[i];
+    if (!dcpext6 || chip_id != dcpext6->chip)
         return;
-    for (size_t i = 0; i < ARRAY_SIZE(dcpext6_insts); i++) {
-        const struct dcpext6_inst *inst = &dcpext6_insts[i];
+
+    bool disp = dcpext6_flag(dt, dcpext6->disp_flag);
+    bool mem = disp || dcpext6_flag(dt, dcpext6->mem_flag);
+
+    if (!mem && !disp)
+        return;
+    for (size_t i = 0; i < dcpext6->ninsts; i++) {
+        const struct dcpext6_inst *inst = &dcpext6->insts[i];
         if (inst->optional && !dcpext6_present(dt, inst))
             continue;
         if (mem)
