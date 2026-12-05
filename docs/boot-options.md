@@ -60,7 +60,10 @@ and a guest at EL1 gets nothing.
 
 A hibernation image restores every page the OS saved to the frame it came from, so the
 boot that resumes it must give the OS the same RAM and keep the same ranges from it.
-The payload line `hib=1`, in Stage 2's own lines (Stage 1 does not hand it on), asks
+The hibernation layout is on by default on a production Stage 2, so Linux can
+hibernate without a test payload line. `hib=0` turns it off. `hib=1`, in Stage 2's
+own lines (Stage 1 does not hand it on), also keeps the boot watchdog armed
+across the hand-off of a resume boot, and still asks
 kboot for a fixed layout on T6040:
 
 - the CTXR exec window is the part of CTXR_D that every placement of the boot object
@@ -86,8 +89,8 @@ tree in the slot.
 kboot refuses the layout, says why, and boots without it when the window is not the
 fixed one or is not below the slot, or when aura, the boot arguments, what iBoot and
 Stage 1 placed, or the heap reach the slot, or when the fixed range meets a carveout or
-a firmware range. Without the properties Linux refuses to hibernate. Without `hib=1`
-nothing changes, the window included.
+a firmware range. Without the properties Linux refuses to hibernate. `hib=0` turns the layout
+off and leaves the window as it was without a fixed layout.
 
 ## DebugUSB interception (development builds)
 
