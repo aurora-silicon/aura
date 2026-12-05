@@ -1067,6 +1067,87 @@ bool usb_iodev_shutdown_except(iodev_id_t keep)
     return stopped;
 }
 
+/*
+ * Release every non-proxy USB-C port on T8142 for Mu/Windows host ownership:
+ * 1. Shut down Aura's device-mode DWC3 gadget and unregister its iodev so
+ *    usb_hpm_restore_irqs(0) restores its Ace3 HPM interrupts while keeping
+ *    the active proxy port untouched.
+ * 2. Hold DWC3 in reset+clamped (AON_GEN), park T8142 PIPEHANDLER on DUMMY
+ *    (0x42 = CLK_DUMMY<<4 | DATA_DUMMY), clear BOOT_HOLD (BIT(16)), and keep
+ *    DUMMY_PHY_EN (BIT(15)) set so AppleDartIoMmuDxe can reprogram dart-usbN
+ *    safely before AppleUsbTypeCBringupDxe releases DWC3.
+ * 3. Put the USB2 PHY into quiescent off + HOST role with live ADT DFLT/HOST
+ *    tunables applied, matching Mu's AtcPhyPowerOnUsb2AfterDwc3Release()
+ *    precondition.
+ */
+void usb_release_non_proxy_for_guest(iodev_id_t keep)
+{
+    usb_iodev_shutdown_except(keep);
+
+    for (u32 idx = FIRST_USB_IODEV; idx < USB_IODEV_COUNT; idx++) {
+        if ((iodev_id_t)(IODEV_USB0 + idx) == keep)
+            continue;
+
+        struct usb_drd_regs regs;
+        if (usb_drd_get_regs(idx, &regs) < 0)
+            continue;
+
+        char phy_path[sizeof(FMT_ATC_PATH)];
+        char dart_path[sizeof(FMT_DART_PATH)];
+        char drd_path[sizeof(FMT_DRD_PATH)];
+        snprintf(phy_path, sizeof(phy_path), FMT_ATC_PATH, idx);
+        usb_adt_node_path(dart_path, sizeof(dart_path), FMT_DART_PATH, "/arm-io/dart-usb", idx);
+        usb_adt_node_path(drd_path, sizeof(drd_path), FMT_DRD_PATH, "/arm-io/usb-drd", idx);
+
+        if (pmgr_adt_power_enable(phy_path) < 0 || pmgr_adt_power_enable(dart_path) < 0 ||
+            pmgr_adt_power_enable(drd_path) < 0) {
+            printf("USB%u: failed to enable power domains for guest handoff\n", idx);
+            continue;
+        }
+
+        u64 pipe = regs.drd_regs_unk3;
+        u64 usb2 = regs.atc;
+
+        /* Hold DWC3 reset and clamp before Mu reprograms dart-usbN. */
+        set32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+        clear32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+        poll32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N, 0, 1000);
+        udelay(10);
+
+        /* Park PIPEHANDLER on DUMMY (T8142: CLK[6:4]=4, DATA[1:0]=2 -> 0x42). */
+        if (chip_id == T8142) {
+            mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0);
+            udelay(10);
+            mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x3, 2);
+            udelay(10);
+            mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0x40);
+            udelay(10);
+            clear32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, BIT(16)); /* BOOT_HOLD */
+            set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
+        } else {
+            write32(pipe + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DUMMY);
+            udelay(10);
+        }
+
+        /* Power down USB2 PHY cleanly and configure HOST role + live ADT tunables. */
+        mask32(usb2 + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_ISOLATION);
+        udelay(10);
+        set32(usb2 + USB2PHY_CTL,
+              USB2PHY_CTL_RESET | USB2PHY_CTL_PORT_RESET | USB2PHY_CTL_SIDDQ);
+        clear32(usb2 + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+        clear32(usb2 + USB2PHY_SIG,
+                USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
+                    USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
+        tunables_apply_compact_addr(phy_path, "tunable_USB2PHY_DFLT", usb2, 0x4000);
+        tunables_apply_compact_addr(phy_path, "tunable_USB2PHY_HOST", usb2, 0x4000);
+        set32(usb2 + USB2PHY_SIG, USB2PHY_SIG_HOST);
+
+        printf("USB%u: releasing controller for guest (AON_GEN=0x%x MUX=0x%x NSO=0x%x SIG=0x%x)\n",
+               idx, read32(pipe + PIPEHANDLER_AON_GEN), read32(pipe + PIPEHANDLER_MUX_CTRL),
+               read32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE), read32(usb2 + USB2PHY_SIG));
+    }
+}
+
 void usb_iodev_vuart_setup(iodev_id_t iodev)
 {
     if (iodev < IODEV_USB0 || iodev >= IODEV_USB0 + USB_IODEV_COUNT)

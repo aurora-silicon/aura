@@ -52,6 +52,7 @@ T8152_ACTLR_ARCH = CAPS2_T8152_ACTLR_ARCH
 # GIC_CPUIF_UNDEF in the hardware-interface configuration). Without it, never run one.
 CAPS2_T8152_GIC_TRAPALL = 0x1000
 T8152_GIC_TRAPALL = CAPS2_T8152_GIC_TRAPALL
+CAPS2_NESTED_EL2 = 0x2000
 T8152_RULES = (T8152_POLICY | T8152_LIVE_CPUS | T8152_WFE_PLACEMENT | T8152_ACTLR_ARCH |
                T8152_GIC_TRAPALL)
 T8152_CPUS = 12
@@ -67,6 +68,8 @@ CONFIG_SERIAL_CDC = 0x0008
 CONFIG_MTP = 0x0010
 CONFIG_CPUFREQ = 0x0020
 CONFIG_TSO = 0x0040
+CONFIG_NESTED_EL2 = 0x0080
+CONFIG_SOFT_GIC_TRAPALL = 0x0100
 CONFIG_T8152_FAST_IPI = 0x10000
 CONFIG_T8152_SOFT_GIC = 0x20000
 CONFIG_T8152_WFI = 0x40000  # real WFI at EL2, only after Phase 3 measurement (a)
@@ -133,7 +136,7 @@ def number(value, label):
 def validate_capabilities(value, framebuffer="native", guest_compatibility="none", n1="disabled",
                           reserved_memory=False, serial="disabled", mtp="disabled", cpufreq="disabled",
                           xfer=False, ecpu_boot_state=0, tso=False, t8152=False, ipi="poll",
-                          gic_cpuif=None, caps2=None):
+                          gic_cpuif=None, caps2=None, nested_el2=False):
     """CAPS (P_HV_WINDOWS_CAPS) against the launch; a T8152 launch also needs CAPS2
     (P_HV_WINDOWS_CAPS2) with the T8152 carrier rules (bits 8-12)."""
     require(isinstance(value, int) and value >> 32 == CAPS_MAGIC >> 32,
@@ -174,7 +177,13 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if t8152:
         require(gic_cpuif == "software", "T8152: gic_cpuif carrier is refused (measurement (f): "
                 "GIC_CPUIF_UNDEF); the software CPU interface is required")
-    if t8152 or ipi != "poll" or gic_cpuif != "carrier":
+    if nested_el2 or gic_cpuif != "carrier":
+        rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
+        require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
+        require(rules & T8152_GIC_TRAPALL, "resident lacks the trapped software GIC CPU interface")
+        if nested_el2:
+            require(rules & CAPS2_NESTED_EL2, "resident lacks FEAT_NV2 nested virtualization support")
+    if t8152 or ipi != "poll":
         rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
         require(rules & T8152_POLICY, "resident lacks the T8152 stage-2 policy; "
                 "never run a J804 guest on it")
@@ -220,6 +229,7 @@ class LaunchPlan:
     on_reset: str = "stay"
     gic_cpuif: str = "carrier"
     wfi: str = "poll"
+    nested_el2: bool = False
 
 
 XFER_FIELDS = {"doorbell", "window_bytes", "serve_dir", "inbox", "compress"}
@@ -343,7 +353,7 @@ def plan_profile(filename):
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
                              "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie",
-                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi"},
+                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi", "nested_el2"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -394,9 +404,13 @@ def plan_profile(filename):
     require(compatibility != T8152_PMU_UNDEF or chip == T8152_CHIP,
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
-    require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-            "(--windows-usb on T8152); a profile takes usb disabled or off")
-    usb = "disabled"
+    if usb == "j813-v1":
+        require(chip == 0x8142 and model == "Mac17,3",
+                "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
+    else:
+        require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
+                "(--windows-usb on T8152); a profile takes usb disabled, off, or j813-v1")
+        usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
@@ -470,6 +484,11 @@ def plan_profile(filename):
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
     wfi = t8152_wfi_field(profile, chip)
+    nested_el2 = profile.get("nested_el2", False)
+    require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
+    require(not nested_el2 or chip == 0x8142, "nested_el2 requires chip 0x8142")
+    if nested_el2:
+        gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
             "boot_args must be at most 255 ASCII bytes without NUL")
@@ -487,7 +506,7 @@ def plan_profile(filename):
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
                       ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
                       pcie=pcie, guest_ram=guest_ram, ipi=ipi, on_reset=on_reset,
-                      gic_cpuif=gic_cpuif, wfi=wfi)
+                      gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
 
 
 T8152_CHIP = 0x8152
@@ -513,8 +532,10 @@ def t8152_profile_fields(profile, chip, framebuffer, compatibility, n1, mtp, res
     on_reset = profile.get("on_reset", "stay")
     require(on_reset in ("stay", "reboot"), "on_reset must be stay or reboot")
     if chip != T8152_CHIP:
-        require("guest_ram" not in profile and ipi == "poll" and gic_cpuif == "carrier",
-                "guest_ram, ipi and gic_cpuif are T8152 profile fields")
+        require("guest_ram" not in profile and ipi == "poll",
+                "guest_ram and ipi are T8152 profile fields")
+        require(gic_cpuif == "carrier" or chip == 0x8142,
+                "gic_cpuif software is only supported on T8152 and T8142")
         return None, ipi, on_reset, gic_cpuif
     ram = profile.get("guest_ram")
     require(isinstance(ram, dict) and set(ram) == {"base", "top"},
@@ -2559,13 +2580,17 @@ class HardwareSession:
 
     def prepare(self, plan):
         tso = getattr(plan, "tso", False)
+        nested_el2 = getattr(plan, "nested_el2", False)
+        gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
+        need_caps2 = plan.chip_id == T8152_CHIP or nested_el2 or gic_cpuif != "carrier"
         validate_capabilities(self.capabilities(), plan.framebuffer, plan.guest_compatibility, plan.n1,
                               bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
                               xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
                               tso=tso, t8152=plan.chip_id == T8152_CHIP,
                               ipi=getattr(plan, "ipi", "poll"),
-                              gic_cpuif=getattr(plan, "gic_cpuif", "carrier"),
-                              caps2=self.capabilities2() if plan.chip_id == T8152_CHIP else None)
+                              gic_cpuif=gic_cpuif,
+                              caps2=self.capabilities2() if need_caps2 else None,
+                              nested_el2=nested_el2)
         self.validate_serial_transport(plan)
         if plan.serial == "capture":
             from .windows_serial import WindowsSerialRecorder
@@ -2591,6 +2616,7 @@ class HardwareSession:
         preflight.windows_ipi = getattr(plan, "ipi", "poll")
         preflight.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
         preflight.windows_wfi = getattr(plan, "wfi", "poll")
+        preflight.windows_nested_el2 = getattr(plan, "nested_el2", False)
         preflight.setup_adt()
         if guest_ram is not None:
             args = self._identity_bootargs
@@ -2640,6 +2666,7 @@ class HardwareSession:
         self.hv.windows_ipi = getattr(plan, "ipi", "poll")
         self.hv.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
         self.hv.windows_wfi = getattr(plan, "wfi", "poll")
+        self.hv.windows_nested_el2 = getattr(plan, "nested_el2", False)
         prepare_j516c_pcie_power(self.hv)
         self.hv.init()
         self.hv.set_logfile(self.iface.tty_log)
@@ -2733,16 +2760,20 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
         with (output / "console.log").open("w") as log:
             session = session_factory(device, log)
             caps = session.capabilities()
+            nested_el2 = getattr(plan, "nested_el2", False)
+            gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
+            need_caps2 = plan.chip_id == T8152_CHIP or nested_el2 or gic_cpuif != "carrier"
             validate_capabilities(caps, plan.framebuffer, plan.guest_compatibility, plan.n1,
                                   bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
                                   xfer=plan.xfer is not None,
                                   ecpu_boot_state=plan.ecpu_boot_state, tso=plan.tso,
                                   t8152=plan.chip_id == T8152_CHIP,
                                   ipi=getattr(plan, "ipi", "poll"),
-                                  gic_cpuif=getattr(plan, "gic_cpuif", "carrier"),
+                                  gic_cpuif=gic_cpuif,
                                   caps2=(session.capabilities2()
-                                         if plan.chip_id == T8152_CHIP and
-                                         hasattr(session, "capabilities2") else None))
+                                         if need_caps2 and
+                                         hasattr(session, "capabilities2") else None),
+                                  nested_el2=nested_el2)
             identity = session.identity()
             require(identity["chip_id"] == plan.chip_id and identity["model"] == plan.model,
                     "target identity does not match the Windows profile")

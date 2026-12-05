@@ -154,6 +154,7 @@ class HV(Reloadable):
         # T8152: "software" (required since measurement (f)); None picks it there, "carrier" elsewhere
         self.windows_gic_cpuif = None
         self.windows_wfi = "poll"        # T8152: "wfi" refused (measurement (a): WFI_WIPES)
+        self.windows_nested_el2 = False
         # T8152 D1: {"plan": windows.AhciPlan, "boot": "disk"|"ramdisk"} when the carrier
         # emulates the AHCI disk; windows_guest_ram must then end at plan.store_base.
         self.windows_ahci = None
@@ -1750,12 +1751,15 @@ class HV(Reloadable):
             from ..windows import (CONFIGURATION, CONFIG_FRAMEBUFFER_SHADOW,
                                    CONFIG_T8142_EXPERIMENTAL, CONFIG_GUEST_COMPAT,
                                    CONFIG_SERIAL_CAPTURE, CONFIG_SERIAL_CDC, CONFIG_MTP,
-                                   CONFIG_CPUFREQ, CONFIG_TSO, MTP_DISABLED_PROPERTY,
+                                   CONFIG_CPUFREQ, CONFIG_TSO, CONFIG_NESTED_EL2,
+                                   CONFIG_SOFT_GIC_TRAPALL, MTP_DISABLED_PROPERTY,
                                    MTP_PROFILES, MTP_RESERVED_SIZE, ecpu_boot_state_khz,
                                    mtp_reserved_base, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
                                    CONFIG_T8152_WFI, T8152_CHIP, T8152_CPUS, T8152_PMU_UNDEF,
                                    WindowsLaunchRefused, validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
+            if self.windows_nested_el2:
+                self.windows_gic_cpuif = "software"
             if self.windows_gic_cpuif is None:
                 self.windows_gic_cpuif = "software" if self.windows_t8152 else "carrier"
             if self.windows_t8152:
@@ -1768,8 +1772,10 @@ class HV(Reloadable):
             elif self.windows_guest_compatibility == T8152_PMU_UNDEF:
                 raise ValueError("t8152-pmu-undef is a T8152 guest compatibility")
             elif (self.windows_guest_ram is not None or self.windows_ipi != "poll" or
-                  self.windows_gic_cpuif != "carrier" or self.windows_wfi != "poll" or
-                  self.windows_ahci is not None or self.windows_usb != "disabled" or
+                  (self.windows_gic_cpuif != "carrier" and self.adt["/chosen"].chip_id != 0x8142) or
+                  self.windows_wfi != "poll" or
+                  self.windows_ahci is not None or
+                  self.windows_usb not in ("disabled", "j813-v1") or
                   self.windows_input != "off" or self.windows_scanout):
                 raise ValueError("guest RAM window, IPI mode, GIC cpuif, the AHCI disk, USB "
                                  "passthrough and the input device are T8152 options")
@@ -1791,7 +1797,7 @@ class HV(Reloadable):
                                      "CPU interface")
                 if self.windows_framebuffer != "bgra-shadow":
                     raise ValueError("T8152 scanout: flips need the BGRA shadow framebuffer")
-            if self.windows_usb != "disabled":
+            if self.windows_usb not in ("disabled", "j813-v1"):
                 from ..windows import parse_windows_usb
                 if not parse_windows_usb(self.windows_usb):
                     raise ValueError("windows_usb must be disabled or name drd1/drd3")
@@ -1805,6 +1811,8 @@ class HV(Reloadable):
                 if self.windows_gic_cpuif != "software":
                     raise ValueError("T8152 AHCI: the disk interrupt needs the software GIC "
                                      "CPU interface")
+            need_caps2 = (self.windows_t8152 or self.windows_nested_el2 or
+                          self.windows_gic_cpuif != "carrier")
             caps = validate_capabilities(self.p.hv_windows_capabilities(), self.windows_framebuffer,
                                          self.windows_guest_compatibility, self.windows_n1,
                                          self.windows_memory_guard is not None, self.windows_serial,
@@ -1815,7 +1823,8 @@ class HV(Reloadable):
                                          t8152=self.windows_t8152, ipi=self.windows_ipi,
                                          gic_cpuif=self.windows_gic_cpuif,
                                          caps2=(self.p.hv_windows_capabilities2()
-                                                if self.windows_t8152 else None))
+                                                if need_caps2 else None),
+                                         nested_el2=self.windows_nested_el2)
             if self.windows_t8152:
                 if self.windows_wfi != "poll":
                     raise ValueError("T8152: WFI does not preserve state (measurement (a): "
@@ -1877,14 +1886,18 @@ class HV(Reloadable):
                                               self.adt["/arm-io/pmgr"].getprop("voltage-states1-sram"))
                 if self.windows_ipi == "fast":
                     flags |= CONFIG_T8152_FAST_IPI
-                if self.windows_gic_cpuif == "software":
+                if self.windows_nested_el2:
+                    flags |= CONFIG_NESTED_EL2 | CONFIG_SOFT_GIC_TRAPALL
+                elif self.windows_t8152 and self.windows_gic_cpuif == "software":
                     flags |= CONFIG_T8152_SOFT_GIC
+                elif self.windows_gic_cpuif == "software":
+                    flags |= CONFIG_SOFT_GIC_TRAPALL
                 if self.windows_wfi == "wfi":
                     flags |= CONFIG_T8152_WFI
                 if self.windows_ahci is not None:
                     from ..windows import CONFIG_T8152_AHCI
                     flags |= CONFIG_T8152_AHCI
-                if self.windows_usb != "disabled":
+                if self.windows_usb not in ("disabled", "j813-v1"):
                     from ..windows import CONFIG_T8152_USB
                     flags |= CONFIG_T8152_USB
                 if self.windows_input != "off":
@@ -2177,6 +2190,18 @@ class HV(Reloadable):
         import re
         from ..windows import (USB_DISABLED_PROPERTY, USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
                                parse_windows_usb, usb_port_mask)
+        if self.windows_usb == "j813-v1":
+            # J813 keeps all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
+            # (the proxy port itself is stripped below in setup_adt() via self.iodev - IODEV.USB0).
+            chosen = self.adt["/chosen"]
+            for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
+                chosen._properties.pop(marker, None)
+                chosen._types.pop(marker, None)
+            chosen._properties["aura,windows-usb-j813-v1"] = 1
+            chosen._types["aura,windows-usb-j813-v1"] = (Int32ul, False)
+            self.windows_usb_removed = []
+            print("Windows USB j813-v1: preserving non-proxy USB-C/USB4 ADT nodes for guest")
+            return
         mask = usb_port_mask(parse_windows_usb(self.windows_usb))
         removed = set()
         for node in list(self.adt["/arm-io"]):

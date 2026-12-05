@@ -41,6 +41,7 @@
 #define HV_WINDOWS_CAPS2_T8152_WFE_PLACEMENT BIT(10) /* guest WFE trapped, code below CTXR */
 #define HV_WINDOWS_CAPS2_T8152_ACTLR_ARCH    BIT(11) /* ACTLR_EL12 only, never the Apple alias */
 #define HV_WINDOWS_CAPS2_T8152_GIC_TRAPALL   BIT(12) /* every ICC_* trapped, software cpuif */
+#define HV_WINDOWS_CAPS2_NESTED_EL2          BIT(13) /* FEAT_NV2 virtual EL2 + 4K shadow Stage-2 */
 #define HV_WINDOWS_CAPS2_AHCI  BIT(0) /* AHCI RAM store v1 (this file) */
 /*
  * D5: the AHCI disk on an internal NVMe partition (hv_ahci_nvme.c), v1: ops 5-8, the backend

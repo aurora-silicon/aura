@@ -19,6 +19,7 @@ void usb_hpm_fresh_attach(void);
 void usb_iodev_init(void);
 bool usb_iodev_shutdown(void);
 bool usb_iodev_shutdown_except(iodev_id_t keep);
+void usb_release_non_proxy_for_guest(iodev_id_t keep);
 void usb_iodev_vuart_setup(iodev_id_t iodev);
 int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped);
 bool usb_cdc_deferred_usb2(void);

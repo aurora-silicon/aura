@@ -73,7 +73,7 @@ struct hv_aic_alias {
 static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {995, 1277}, /* dockchannel-mtp: keyboard + trackpad */
     {996, 1155}, /* ans: internal NVMe storage */
-    {997, 1511}, /* usb-drd0: left Type-C port, xHCI host */
+    {997, 1511}, /* usb-drd0: left-front Type-C port, xHCI host */
     {998, 1126}, /* gfx-mbox: primary G17G GPU ASC recv-not-empty */
     {999, 1130}, /* gfx1-mbox: secondary G17G GPU ASC recv-not-empty */
     {779, 779},  /* dcp-mbox: display coprocessor ASC recv-not-empty */
@@ -82,6 +82,36 @@ static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {751, 751},  /* ane: H17 Neural Engine primary IRQ */
     {764, 764},  /* ane: H17 Neural Engine secondary IRQ */
     {752, 752},  /* dart-ane0..2: ANE DART fault */
+    /* USB-C / Ace3 SPMI / USB4 ACIO / TBT PCIe (all published GSIVs verified free in live J813 ADT) */
+    {591, 591},  /* nub-spmi-a0: Ace3 SPMI controller IRQ (< 1020 identity) */
+    {994, 1574}, /* usb-drd1: left-rear Type-C port, xHCI host */
+    {993, 1515}, /* dart-usb0: USB0 DART fault */
+    {992, 1578}, /* dart-usb1: USB1 DART fault */
+    {991, 1550}, /* acio-cpu0: ACIO0 RTKit mailbox recv-not-empty */
+    {976, 1551}, /* acio-cpu0: ACIO0 RTKit mailbox recv-empty */
+    {990, 1531}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {989, 1519}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {978, 1532}, /* acio0: USB4/TBT NHI RX ring 1 */
+    {977, 1520}, /* acio0: USB4/TBT NHI TX ring 1 */
+    {988, 1546}, /* dart-acio0: ACIO0 DART fault */
+    {987, 1500}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {986, 1499}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {985, 1613}, /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty */
+    {975, 1614}, /* acio-cpu1: ACIO1 RTKit mailbox recv-empty */
+    {983, 1594}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {982, 1582}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {981, 1609}, /* dart-acio1: ACIO1 DART fault */
+    {980, 1563}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {979, 1562}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    /* apciec0 PCIe MSI vectors (live J813 ADT msi-vector-offset = 1741) */
+    {950, 1741},
+    {951, 1742},
+    {952, 1743},
+    {953, 1744},
+    {954, 1745},
+    {955, 1746},
+    {956, 1747},
+    {957, 1748},
 };
 
 /*
