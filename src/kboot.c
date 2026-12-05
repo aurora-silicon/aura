@@ -11924,18 +11924,20 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
 
         int mem_node = dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", true, mapping->phys,
                                                   mapping->size);
-        if (mem_node < 0)
-            return -1;
+        if (mem_node < 0) {
+            ret = -1;
+            goto err;
+        }
         uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
 
-        int ret =
+        ret =
             dt_device_set_reserved_mem(mem_node, node_name, phandle, mapping->iova, mapping->size);
         if (ret < 0)
-            return ret;
+            goto err;
 
         ret = dt_device_add_mem_region(fdt_alias, mem_phandle, NULL);
         if (ret < 0)
-            return ret;
+            goto err;
     }
 
     node = fdt_path_offset(dt, fdt_alias);
@@ -11963,9 +11965,10 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
             bail_cleanup("FDT: couldn't append to SIO parameters\n");
     }
 
+    ret = 0;
 err:
     free(siodata);
-    return 0;
+    return ret;
 }
 
 static int dt_setup_sio(void)
