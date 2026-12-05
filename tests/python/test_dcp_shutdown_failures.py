@@ -127,6 +127,7 @@ typedef struct {
     void *dart_disp, *iovad_dcp, *dart_dcp;
 } dcp_dev_t;
 static char dcp_pmgr_dev[16] = "DISP0_CPU0";
+static bool dcp_power_inherited;
 static u32 dcp_die;
 static bool dcp_running;
 static int endpoint_result, afk_result, resets, released, darts, iovads, freed;
@@ -143,6 +144,7 @@ static void rtkit_free(void *rtk) { released++; }
 static void dart_shutdown(void *dart) { darts++; }
 static void iovad_shutdown(void *iovad, void *dart) { iovads++; }
 static void record_free(void *p) { freed++; }
+static void dptx_phy_shutdown(void *p) { record_free(p); }
 #define free(p) record_free(p)
 ''' + bodies + r'''
 #undef free
@@ -184,6 +186,14 @@ int main(void)
     assert(dcp_shutdown(&dcp, true) == 0 && slept && resets == 1);
     assert(released == 1 && darts == 2 && iovads == 1 && freed == 2);
     assert(!dcp_left_running());
+
+    /* A DCP the boot loader started is put to sleep but never reset: its CPU domain stays
+     * under hardware control. */
+    reset(0, 0, true);
+    dcp_power_inherited = true;
+    assert(dcp_shutdown(&dcp, true) == 0 && slept && resets == 0);
+    assert(released == 1 && darts == 2 && iovads == 1 && freed == 2);
+    dcp_power_inherited = false;
     return 0;
 }
 '''
@@ -204,7 +214,8 @@ def definition(source, name):
 def test_interface_of_an_endpoint_that_does_not_stop_stays_allocated(tmp_path):
     files = {
         "src/dcp/system_ep.c": ("dcp_system_init", "dcp_system_shutdown"),
-        "src/dcp/dptx_port_ep.c": ("dcp_dptx_init", "dcp_dptx_shutdown"),
+        "src/dcp/dptx_port_ep.c": ("dcp_dptx_endpoints", "dcp_dptx_stop", "dcp_dptx_init",
+                                   "dcp_dptx_shutdown"),
         "src/dcp/dpav_ep.c": ("dcp_dpav_init", "dcp_dpav_shutdown"),
         "src/dcp_iboot.c": ("dcp_ib_init", "dcp_ib_shutdown"),
         "src/dcp.c": ("dcp_mark_running", "dcp_left_running", "dcp_shutdown"),
@@ -224,6 +235,8 @@ typedef uint32_t u32;
 #define DCP_IBOOT_ENDPOINT 0x23
 #define DCP_DPAV_ENDPOINT 0x24
 #define DCP_DPTX_PORT_ENDPOINT 0x2a
+#define DCP_DPTX_PORT_ENDPOINT_V27 0x2c
+#define DCP_DPTX_MAX_ENDPOINTS 2
 #define DCP_SYSTEM_NUM_SERVICES 2
 #define DCP_IBOOT_NUM_SERVICES 1
 #define DCP_DPAV_NUM_SERVICES 4
@@ -240,6 +253,7 @@ struct interface {
     dcp_dev_t *dcp;
     void *sys_service;
     bool enabled;
+    bool v27;
 };
 typedef struct interface dcp_system_if_t, dcp_dptx_if_t, dcp_dpav_if_t, dcp_iboot_if_t;
 struct dcp_dev {
@@ -252,6 +266,7 @@ struct dcp_dev {
 static const afk_epic_service_ops_t dcp_system_ops[1], dcp_dptx_ops[1], dcp_dpav_ops[1],
     iboot_service_ops[1];
 static char dcp_pmgr_dev[16] = "DISP0_CPU0";
+static bool dcp_power_inherited;
 static u32 dcp_die;
 static bool dcp_running;
 
@@ -304,6 +319,11 @@ static int afk_epic_shutdown_ep(afk_epic_ep_t *epic)
     return 0;
 }
 static int afk_epic_shutdown(afk_epic_t *afk) { return 0; }
+typedef void rtkit_dev_t;
+/* The firmware advertises neither dptx-port endpoint: 0x2a, alone. */
+static bool rtkit_has_endpoint(rtkit_dev_t *rtk, u32 ep) { return false; }
+static int afk_epic_select_interface(afk_epic_ep_t *const *eps, int n) { abort(); }
+static void afk_epic_set_notify(afk_epic_ep_t *epic) {}
 static bool asc_is_v8(void *asc) { return false; }
 static bool rtkit_sleep(void *rtk) { return true; }
 static bool rtkit_quiesce(void *rtk) { return true; }
@@ -311,6 +331,7 @@ static void pmgr_reset(u32 die, const char *name) {}
 static void rtkit_free(void *rtk) {}
 static void dart_shutdown(void *dart) {}
 static void iovad_shutdown(void *iovad, void *dart) {}
+static void dptx_phy_shutdown(void *p) { record_free(p); }
 #define free(p) record_free(p)
 ''' + bodies + r'''
 #undef free

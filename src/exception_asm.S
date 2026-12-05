@@ -225,6 +225,9 @@ el1_ret:
     ldp x29, x30, [sp], #16
     ret
 
+/* The vector tables are sections of their own (aura-raw.ld). */
+.section .text.vectors, "ax"
+
 .align 11
 .globl _el1_vectors_start
 _el1_vectors_start:

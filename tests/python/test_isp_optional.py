@@ -20,6 +20,8 @@ def test_isp_without_usable_firmware_is_disabled_and_boot_continues(tmp_path):
 
     start = source.index("static bool dt_isp_has_placeholders(void)")
     has_placeholders = source[start:source.index("\n}", start) + 2] + "\n"
+    start = source.index("static int dt_isp_node(void)")
+    has_placeholders += source[start:source.index("\n}", start) + 2] + "\n"
     start = source.index("/*\n * The camera is optional.")
     set_isp = source[start:source.index("\n}", start) + 2] + "\n"
     header = (ROOT / "src/adt.h").read_text()
@@ -46,6 +48,7 @@ typedef uint32_t u32;
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
+static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
 /* Only the dram_only segment filter reads properties this way; ISP reservations do not. */
 #define ADT_GETPROP(a, n, k, v) ((size_t)0)
 static void *dt, *adt;

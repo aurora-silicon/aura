@@ -7,6 +7,9 @@ name: esp-stage2-size
 
 on:
   pull_request:
+    paths-ignore: [ 'docs/**', '**.md', 'tests/**', 'proxyclient/**' ]
+  pull_request_target:
+    paths-ignore: [ 'docs/**', '**.md', 'tests/**', 'proxyclient/**' ]
   push:
     branches: [ main, 'feat/sptm-hv' ]
   workflow_dispatch:
@@ -14,17 +17,19 @@ on:
 permissions:
   contents: read
 
-# A newer push to main supersedes the run for the older main head. PR heads, tags and manual
-# runs get a group of their own and are never cancelled: the merge train needs CI on the exact
-# PR head.
+# A newer push to a pull request cancels the run for its older head; the group is per event, so
+# the pull_request run whose jobs skip never cancels the pull_request_target run that does the
+# work (and the reverse). A newer push to main supersedes the run for the older main head. Other
+# pushes, tags and manual runs get a group of their own and are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr{0}-{1}', github.event.pull_request.number, github.event_name) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push') || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   esp-stage2-size:
     name: ESP stage 2 vital size
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: z
       # Shared flags. BUILDSTD builds core/alloc from source (the Makefile exports RUSTC_BOOTSTRAP=1),
@@ -32,7 +37,17 @@ jobs:
       COMMON: USE_CLANG=1 BUILDSTD=1 BUILTIN_LOGO=aurora RELEASE=1 CHAINLOADING=1 EXTRA_CFLAGS=-Oz
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
 
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
