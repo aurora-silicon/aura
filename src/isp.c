@@ -444,7 +444,7 @@ heap:;
 out:
     if (err)
         printf("isp: disabled: revision 0x%x firmware %s aligned end 0x%lx: %s\n", ver_rev,
-               os_firmware.string ? os_firmware.string : "unknown", selected_iova, reason);
+               os_firmware.string[0] ? os_firmware.string : "unknown", selected_iova, reason);
     while (global_attempted) {
         unsigned int i = --global_attempted;
         uintptr_t addr = global_base + isp_t8140_domains[i].offset;

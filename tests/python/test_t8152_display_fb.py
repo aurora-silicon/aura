@@ -245,6 +245,7 @@ static bool dcp_init_left_quiesced(void) { return has_dcp_init_left_quiesced; }
 /* display.c: the AFK hand-off bookkeeping (test_display_afk_live.py) is out of scope here. */
 static void display_afk_restart(const char *path) { (void)path; }
 static const display_config_t *display_get_config(void) { has_dcp = true; return t8152_config; }
+static void display_note_scanout(void) {}
 static bool fail_dcp_init, dcp_init_leaves_running;
 static dcp_dev_t *dcp_init(const display_config_t *cfg)
 {
@@ -293,6 +294,10 @@ static u64 get_ticks(void) { return current_tick; }
 static u64 ticks_to_msecs(u64 t) { return t; }
 static void mmu_map_framebuffer(u64 a, u64 s) { (void)a; (void)s; }
 static bool display_inherited_live_heap(u64 *start) { (void)start; return false; }
+static bool display_mirroring_vram;
+static dart_dev_t *dart_init_adt(const char *p, int i, int d, bool k)
+{ (void)p; (void)i; (void)d; (void)k; return NULL; }
+static void dart_shutdown(dart_dev_t *d) { (void)d; }
 static int adt_path_offset(void *a, const char *p) { (void)a; (void)p; return -1; }
 static int adt_setprop(void *a, int n, const char *p, void *v, size_t s) { (void)a; (void)n; (void)p; (void)v; (void)s; assert(0); return -1; }
 static bool adt_is_compatible(void *a, int n, const char *c) { (void)a; assert(!n && !strcmp(c, "J873gAP")); return is_j873g; }

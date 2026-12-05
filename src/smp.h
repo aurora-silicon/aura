@@ -24,6 +24,7 @@ bool smp_secondary_block(u64 *base, u64 *size);
 int smp_secondary_prepare(void);
 void smp_secondary_prep_el3(void);
 
+void smp_shared_init(void);
 int smp_init(void);
 int smp_start_secondaries(void);
 int smp_prepare_guest_resets(void);
@@ -47,6 +48,8 @@ int smp_wait(int cpu, u64 *retval);
 /* Join even a timed-out or busy dispatch; never treat an ACK timeout as cancellation. */
 int smp_call_sync0(int cpu, void *func);
 bool smp_has_pending_calls(void);
+/* The locked reset vector rewritten to reach this image, or 0 */
+u64 smp_rvbar_relay(void);
 
 bool smp_is_alive(int cpu);
 uint64_t smp_get_mpidr(int cpu);
