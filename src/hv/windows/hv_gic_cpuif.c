@@ -79,6 +79,14 @@ bool gicv3_cpuif_is_active(const struct gicv3_cpuif *c, u32 intid)
     return intid < GICV3_CPUIF_NR_INTID && bitmap_test(c->active, intid);
 }
 
+bool gicv3_cpuif_deactivate(struct gicv3_cpuif *c, u32 intid)
+{
+    if (intid >= GICV3_CPUIF_NR_INTID || !bitmap_test(c->active, intid))
+        return false;
+    bitmap_clear(c->active, intid);
+    return true;
+}
+
 static u8 cpuif_priority(gicv3_cpuif_priority_fn prio, void *opaque, u32 intid)
 {
     return prio(opaque, intid) & GICV3_CPUIF_PRI_MASK;

@@ -1568,20 +1568,27 @@ static void hv_gic_cpuif_timer_pend(bool physical);
 static void hv_gic_cpuif_clear_pending(u32 intid);
 static void hv_gic_cpuif_send_sgi(u64 val);
 static void hv_gic_cpuif_sync_vi(void);
+static bool hv_t8152_gic(void);
 static void hv_t8152_gic_timer_update(bool physical);
+static bool hv_t8152_gic_timer_gate_eval(bool physical);
+static void hv_t8152_gic_timer_clear_held(bool physical);
 static bool hv_t8152_gic_timer_guest_write(bool physical, bool control_write);
 static u64 hv_t8152_gic_timer_guest_read(bool physical, bool control, u64 value);
 
 static void hv_update_fiq(struct exc_info *ctx)
 {
+    /* Never clobber an active L2 VM's HCR_EL2.VI or L2 timer gates. */
+    if (hv_nv2_cpu_in_vm())
+        return;
+
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * Fast path for T8142 emulated GICv3 CPU interface: avoid redundant
      * HCR_EL2 reads, carrier checks, and unconditional ISB when neither timer
-     * mask changed.  T8152 has no VM_TMR_FIQ_ENA gate and takes the level-
-     * sensitive hv_t8152_gic_timer_update() path below.
+     * mask changed.  T8152 (and T8142 trap-all) takes the level-sensitive
+     * hv_t8152_gic_timer_update() path below.
      */
-    if (chip_id != T8152 && hv_gic_cpuif_active() && !hv_native_aic_windows_ready()) {
+    if (!hv_t8152_gic() && hv_gic_cpuif_active() && !hv_native_aic_windows_ready()) {
         bool tmr_changed = false;
         if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
@@ -1757,9 +1764,11 @@ static void hv_update_fiq(struct exc_info *ctx)
          * T8152 has no VM_TMR_FIQ_ENA gate and shares IMASK with the guest, so
          * it takes the level-sensitive route in hv_t8152_gic_timer_update().
          */
-        if (chip_id == T8152) {
+        if (hv_t8152_gic()) {
             hv_t8152_gic_timer_update(true);
             hv_t8152_gic_timer_update(false);
+            if (hv_nv2_cpu_in_vel2())
+                hv_nv2_l1_gic_refresh();
         } else {
             if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
                 vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
@@ -1778,6 +1787,52 @@ static void hv_update_fiq(struct exc_info *ctx)
             }
         }
     } else if (hv_native_aic_mu_timer_active()) {
+        if (hv_nv2_cpu_in_vel2() || hv_nv2_was_disarmed()) {
+            /*
+             * Mu at virtual EL2 sees CurrentEL == EL2, so AppleAicV2Dxe takes
+             * architectural timers via native FIQ instead of AIC software IRQs.
+             * Reflect unmasked timer expiry as a Virtual FIQ (HCR_EL2.VF), but
+             * only while Mu's own VBAR_EL2 is installed: Windows bootmgfw.efi
+             * swaps VBAR_EL2 to its own table which has no Apple FIQ timer
+             * handler and recurses if VF is asserted while it is active.
+             */
+            static u64 mu_vel2_vbar;
+            static u64 mu_vel2_ttbr0;
+            u64 cur_vbar = mrs(VBAR_EL12);
+            u64 cur_ttbr0 = mrs(TTBR0_EL12);
+            if (!mu_vel2_vbar && cur_vbar)
+                mu_vel2_vbar = cur_vbar;
+            if (!mu_vel2_ttbr0 && cur_vbar && cur_ttbr0)
+                mu_vel2_ttbr0 = cur_ttbr0;
+
+            u64 cpu = smp_id();
+            bool p_fire = false, v_fire = false;
+            if (cpu_features->apple_sysregs_unlocked) {
+                u64 pctl = mrs(CNTP_CTL_EL02);
+                u64 vctl = mrs(CNTV_CTL_EL02);
+                bool p_firing = hv_timer_firing(pctl);
+                bool v_firing = hv_timer_firing(vctl);
+                p_fire = p_firing && !(pctl & CNTx_CTL_IMASK);
+                v_fire = v_firing && !(vctl & CNTx_CTL_IMASK);
+                if (p_firing)
+                    vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
+                else
+                    vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+                if (v_firing)
+                    vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
+                else
+                    vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+                sysop("isb");
+            } else if (cpu < MAX_CPUS) {
+                p_fire = hv_t8152_gic_timer_gate_eval(true);
+                v_fire = hv_t8152_gic_timer_gate_eval(false);
+            }
+            bool allow_vf = (cur_vbar == mu_vel2_vbar && cur_ttbr0 == mu_vel2_ttbr0);
+            u64 want = (allow_vf && (p_fire || v_fire)) ? (hcr | HCR_VF) : (hcr & ~HCR_VF);
+            if (want != hcr)
+                hv_write_hcr(want);
+            return;
+        }
         /*
          * Mu's native FIQ exception return corrupts its exception frame on
          * J414s.  Keep FIQ at EL2 and post the timer through Mu's reserved
@@ -2079,7 +2134,13 @@ static void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 
          */
         if (control_write && (value & HV_TIMER_CTL_ENABLE) && !(value & HV_TIMER_CTL_IMASK)) {
             hv_native_aic_timer_ready();
-        } else if (hv_native_aic_mu_timer_active()) {
+        }
+        if (hv_nv2_cpu_in_vel2() || hv_nv2_was_disarmed()) {
+            if (control_write)
+                hv_t8152_gic_timer_clear_held(physical);
+            return;
+        }
+        if (hv_native_aic_mu_timer_active()) {
             if (physical) {
                 if (PERCPU(timer_p_reflection_pending))
                     HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 0, value);
@@ -2262,45 +2323,56 @@ static u64 hv_timer_reflect_guest_repost(bool physical)
  * is equivalent to the instruction-level compatibility contract previously
  * proven with patched binaries, but keeps every Microsoft image untouched.
  */
+static u64 hv_sw_pmcr[MAX_CPUS];
+
 static bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, u64 regs[32])
 {
     if (cpu_features->apple_sysregs_unlocked)
         return false;
 
-    switch (reg) {
-        case SYSREG_ISS(SYS_PMCCNTR_EL0):
-            if (is_read) {
-                struct hv_guest_diag *d = &hv_guest_diag[smp_id()];
+    u32 op0 = FIELD_GET(ESR_ISS_MSR_OP0, reg);
+    u32 op1 = FIELD_GET(ESR_ISS_MSR_OP1, reg);
+    u32 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
+    u32 crm = FIELD_GET(ESR_ISS_MSR_CRm, reg);
 
-                regs[rt] = hv_host_counter();
-                d->pmc_reads++;
-                d->pmc_last = regs[rt];
-            }
-            break;
+    if (reg == SYSREG_ISS(SYS_PMCCNTR_EL0)) {
+        if (is_read) {
+            struct hv_guest_diag *d = &hv_guest_diag[smp_id()];
 
-        case SYSREG_ISS(SYS_PMCR_EL0):
-        case SYSREG_ISS(SYS_PMCCFILTR_EL0):
-        case SYSREG_ISS(SYS_PMCEID0_EL0):
-        case SYSREG_ISS(SYS_PMCEID1_EL0):
-        case SYSREG_ISS(SYS_PMCNTENCLR_EL0):
-        case SYSREG_ISS(SYS_PMCNTENSET_EL0):
-        case SYSREG_ISS(SYS_PMEVCNTR0_EL0):
-        case SYSREG_ISS(SYS_PMINTENCLR_EL1):
-        case SYSREG_ISS(SYS_PMINTENSET_EL1):
-        case SYSREG_ISS(SYS_PMMIR_EL1):
-        case SYSREG_ISS(SYS_PMOVSCLR_EL0):
-        case SYSREG_ISS(SYS_PMOVSSET_EL0):
-        case SYSREG_ISS(SYS_PMSELR_EL0):
-        case SYSREG_ISS(SYS_PMUSERENR_EL0):
-            if (is_read)
-                regs[rt] = 0;
-            break;
-
-        default:
-            return false;
+            regs[rt] = hv_host_counter();
+            d->pmc_reads++;
+            d->pmc_last = regs[rt];
+        }
+        return true;
     }
 
-    return true;
+    if (reg == SYSREG_ISS(SYS_PMCR_EL0)) {
+        u64 cpu = smp_id();
+        /*
+         * When FEAT_NV2 nested virtualization is enabled, Windows Hyper-V
+         * (hvaa64.exe) requires PMCR_EL0.N >= 2 event counters. Keep LC=1
+         * and N=2 while preserving guest-writable enable/divider bits.
+         */
+        u64 base = hv_windows_nested_el2_enabled() ? ((2ULL << 11) | BIT(6)) : 0ULL;
+        if (is_read) {
+            regs[rt] = base | (cpu < MAX_CPUS ? hv_sw_pmcr[cpu] : 0ULL);
+        } else if (cpu < MAX_CPUS) {
+            hv_sw_pmcr[cpu] = regs[rt] & (BIT(0) | BIT(3) | BIT(4) | BIT(5) | BIT(6));
+        }
+        return true;
+    }
+
+    /* Architectural PMUv3 control/event/interrupt registers: RAZ/WI. */
+    if (op0 == 3 &&
+        ((op1 == 3 && crn == 9 && crm >= 12 && crm <= 14) ||
+         (op1 == 3 && crn == 14 && crm >= 8 && crm <= 15) ||
+         (op1 == 0 && crn == 9 && crm == 14))) {
+        if (is_read)
+            regs[rt] = 0;
+        return true;
+    }
+
+    return false;
 }
 
 /*
@@ -2526,7 +2598,8 @@ static bool t8152_mu_icc_logged[MAX_CPUS];
 
 static bool hv_t8152_gic(void)
 {
-    return chip_id == T8152 && hv_soft_gic_cpuif();
+    return (chip_id == T8152 && hv_soft_gic_cpuif()) ||
+           (chip_id == T8142 && hv_windows_soft_gic_trapall_enabled());
 }
 
 /*
@@ -2567,8 +2640,107 @@ static void hv_t8152_gic_route_cpu(void)
     msr(ICH_HCR_EL2, HV_T8152_ICH_HCR_TRAPALL);
     sysop("isb");
     u64 hcr = mrs(HCR_EL2);
-    if ((hcr & (HCR_IMO | HCR_FMO)) != (HCR_IMO | HCR_FMO))
-        hv_write_hcr(hcr | HCR_IMO | HCR_FMO);
+    u64 want = (hcr | HCR_IMO | HCR_FMO) & ~HCR_VF;
+    if (want != hcr)
+        hv_write_hcr(want);
+}
+
+void hv_t8152_gic_route_cpu_pub(void)
+{
+    if (hv_t8152_gic_owned())
+        hv_t8152_gic_route_cpu();
+}
+
+static void hv_t8152_vspi_reapply(u32 intid);
+
+/*
+ * ARM GICv3 (IHI 0069): SPI active state lives in the shared distributor, so
+ * any PE writing ICC_DIR_EL1, ICC_EOIR1_EL1 (EOImode=0), or deactivating a
+ * hardware-mapped ICH_LR may deactivate an SPI originally acknowledged on a
+ * different PE (standard under Hyper-V / FEAT_NV2 vCPU routing).
+ */
+static bool hv_t8152_gic_deactivate_spi_global(u32 intid)
+{
+    if (intid < 32 || intid >= GICV3_CPUIF_NR_INTID)
+        return false;
+    bool was_active = false;
+    for (u32 i = 0; i < MAX_CPUS; i++) {
+        if (gicv3_cpuif_deactivate(&t8152_cpuif[i], intid))
+            was_active = true;
+        gicv3_cpuif_clear_pending(&t8152_cpuif[i], intid);
+    }
+    if (was_active) {
+        if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
+            aic_set_mask(hv_aic_alias_to_physical(intid), false);
+        if (vdev_spi_is_virtual(intid))
+            hv_t8152_vspi_reapply(intid);
+    }
+    return was_active;
+}
+
+bool hv_t8152_gic_deactivate_hw(u32 intid)
+{
+    u64 cpu = smp_id();
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return false;
+    if (intid >= 32)
+        return hv_t8152_gic_deactivate_spi_global(intid);
+    return gicv3_cpuif_deactivate(&t8152_cpuif[cpu], intid);
+}
+
+bool hv_t8152_gic_ppi_enabled_pub(u64 cpu, u32 intid)
+{
+#ifdef ENABLE_VGIC_MODULE
+    return intid < 32 && (hv_vgic3_redist_enabled0((int)cpu) & BIT(intid)) != 0;
+#else
+    (void)cpu;
+    (void)intid;
+    return true;
+#endif
+}
+
+bool hv_t8152_gic_ppi_active_pub(u64 cpu, u32 intid)
+{
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS || intid >= 32)
+        return false;
+    return gicv3_cpuif_is_active(&t8152_cpuif[cpu], intid);
+}
+
+void hv_t8152_gic_set_ppi_level(u32 intid, bool asserted)
+{
+    u64 cpu = smp_id();
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS || intid >= 32)
+        return;
+    if (asserted && hv_t8152_gic_ppi_enabled_pub(cpu, intid))
+        gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
+    else
+        gicv3_cpuif_clear_pending(&t8152_cpuif[cpu], intid);
+}
+
+bool hv_t8152_gic_has_deliverable(void)
+{
+    u64 cpu = smp_id();
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return false;
+    return gicv3_cpuif_deliverable(&t8152_cpuif[cpu], hv_t8152_gic_priority,
+                                   (void *)(uintptr_t)cpu) >= 0;
+}
+
+void hv_t8152_gic_timer_guest_write_pub(bool physical, bool control_write)
+{
+    (void)hv_t8152_gic_timer_guest_write(physical, control_write);
+    if (cpu_features->apple_sysregs_unlocked) {
+        if (physical)
+            vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+        else
+            vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+        sysop("isb");
+    }
+}
+
+u64 hv_t8152_gic_timer_guest_read_pub(bool physical, bool control, u64 value)
+{
+    return hv_t8152_gic_timer_guest_read(physical, control, value);
 }
 
 void hv_t8152_gic_claim(const char *why)
@@ -2634,7 +2806,7 @@ static void hv_t8152_gic_sync_vi(void)
     u64 hcr = mrs(HCR_EL2);
     int selected = gicv3_cpuif_deliverable(&t8152_cpuif[cpu], hv_t8152_gic_priority,
                                            (void *)(uintptr_t)cpu);
-    u64 want = hcr | HCR_IMO | HCR_FMO;
+    u64 want = (hcr | HCR_IMO | HCR_FMO) & ~HCR_VF;
     want = selected >= 0 ? (want | HCR_VI) : (want & ~HCR_VI);
     if (want == hcr)
         return;
@@ -2671,7 +2843,7 @@ static void hv_t8152_gic_set_pending(u32 intid)
 }
 
 /* Pend a timer PPI unless the deadline is the one inherited from firmware (as T8142). */
-static void hv_t8152_gic_timer_pend(bool physical)
+static void hv_t8152_gic_timer_pend(bool physical, u32 intid)
 {
     u64 cpu = smp_id();
 
@@ -2687,7 +2859,7 @@ static void hv_t8152_gic_timer_pend(bool physical)
             return;
         *stale = false;
     }
-    hv_t8152_gic_set_pending(physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID);
+    hv_t8152_gic_set_pending(intid);
 }
 
 /* The guest's GICR_ISENABLER0 bit for an SGI/PPI on this CPU's redistributor. */
@@ -2722,6 +2894,40 @@ static bool hv_t8152_gic_ppi_enabled(u64 cpu, u32 intid)
  * hv_update_fiq() ends with hv_gic_cpuif_sync_vi(), which drops HCR_EL2.VI when
  * nothing is left to signal.
  */
+static bool hv_t8152_gic_timer_gate_eval(bool physical)
+{
+    u64 cpu = smp_id();
+    if (cpu >= MAX_CPUS)
+        return false;
+    unsigned int t = physical ? 0 : 1;
+    u64 ctl = physical ? mrs(CNTP_CTL_EL02) : mrs(CNTV_CTL_EL02);
+    bool *held = &t8152_cpuif_aux[cpu].timer_held[t];
+    struct gicv3_timer_gate g = gicv3_timer_gate(ctl, *held);
+
+    if (g.set_imask) {
+        if (physical)
+            reg_set(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
+        else
+            reg_set(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+        sysop("isb");
+    } else if (g.clear_imask) {
+        if (physical)
+            reg_clr(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
+        else
+            reg_clr(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+        sysop("isb");
+    }
+    *held = g.held;
+    return g.asserted;
+}
+
+static void hv_t8152_gic_timer_clear_held(bool physical)
+{
+    u64 cpu = smp_id();
+    if (cpu < MAX_CPUS)
+        t8152_cpuif_aux[cpu].timer_held[physical ? 0 : 1] = false;
+}
+
 static void hv_t8152_gic_timer_update(bool physical)
 {
     u64 cpu = smp_id();
@@ -2730,27 +2936,55 @@ static void hv_t8152_gic_timer_update(bool physical)
         return;
 
     u32 intid = physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID;
-    unsigned int t = physical ? 0 : 1;
-    bool *held = &t8152_cpuif_aux[cpu].timer_held[t];
-    u64 ctl = physical ? mrs(CNTP_CTL_EL02) : mrs(CNTV_CTL_EL02);
-    struct gicv3_timer_gate g = gicv3_timer_gate(ctl, *held);
-
-    if (g.set_imask) {
-        if (physical)
-            reg_set(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
-        else
-            reg_set(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
-    } else if (g.clear_imask) {
-        if (physical)
-            reg_clr(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
-        else
-            reg_clr(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+    if (hv_nv2_cpu_in_vel2()) {
+        u32 hyp_intid = physical ? 26 : 28;
+        if (hv_nv2_cpu_has_vm_state() || hv_t8152_gic_ppi_enabled(cpu, hyp_intid))
+            intid = hyp_intid;
     }
-    *held = g.held;
 
-    if (g.asserted) {
+    unsigned int t = physical ? 0 : 1;
+    u64 ctl = physical ? mrs(CNTP_CTL_EL02) : mrs(CNTV_CTL_EL02);
+    bool asserted;
+
+    if (cpu_features->apple_sysregs_unlocked) {
+        /*
+         * Cores with unlocked Apple per-timer FIQ gates (VM_TMR_FIQ_ENA_EL2)
+         * can silence the physical wire without touching guest IMASK.
+         */
+        u64 bit = physical ? VM_TMR_FIQ_ENA_ENA_P : VM_TMR_FIQ_ENA_ENA_V;
+        bool firing = hv_timer_firing(ctl);
+        if (firing) {
+            if (vm_tmr_fiq_clr(bit))
+                sysop("isb");
+        } else {
+            if (vm_tmr_fiq_set(bit))
+                sysop("isb");
+        }
+        asserted = firing && !(ctl & CNTx_CTL_IMASK);
+    } else {
+        bool *held = &t8152_cpuif_aux[cpu].timer_held[t];
+        struct gicv3_timer_gate g = gicv3_timer_gate(ctl, *held);
+
+        if (g.set_imask) {
+            if (physical)
+                reg_set(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
+            else
+                reg_set(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+            sysop("isb");
+        } else if (g.clear_imask) {
+            if (physical)
+                reg_clr(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
+            else
+                reg_clr(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+            sysop("isb");
+        }
+        *held = g.held;
+        asserted = g.asserted;
+    }
+
+    if (asserted) {
         if (hv_t8152_gic_ppi_enabled(cpu, intid)) {
-            hv_t8152_gic_timer_pend(physical);
+            hv_t8152_gic_timer_pend(physical, intid);
             return;
         }
         if (!t8152_cpuif_aux[cpu].timer_disabled_logged[t]) {
@@ -2785,7 +3019,7 @@ static u64 hv_t8152_gic_timer_guest_read(bool physical, bool control, u64 value)
 {
     u64 cpu = smp_id();
 
-    if (control && hv_t8152_gic_owned() && cpu < MAX_CPUS &&
+    if (control && (hv_t8152_gic_owned() || hv_nv2_cpu_in_vel2() || hv_nv2_was_disarmed()) && cpu < MAX_CPUS &&
         t8152_cpuif_aux[cpu].timer_held[physical ? 0 : 1])
         value &= ~(u64)CNTx_CTL_IMASK;
     return value;
@@ -3012,17 +3246,25 @@ static bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
          * As on T8142: a PPI's level comes from the timer and is re-asserted by
          * hv_update_fiq() while CNTx_CTL.ISTATUS holds; an SPI's level lives in
          * the AIC, whose EVENT read auto-masked the line, so completing it
-         * clears the software pending state and unmasks the line again (only a
-         * line aura owns: hv_aic_alias_is_owned()).
+         * clears software active/pending state globally and unmasks the line
+         * again (only a line aura owns: hv_aic_alias_is_owned()).
          */
         if (intid >= 32) {
-            gicv3_cpuif_clear_pending(c, intid);
-            if (hv_aic_alias_is_owned(intid))
+            for (u32 i = 0; i < MAX_CPUS; i++) {
+                gicv3_cpuif_deactivate(&t8152_cpuif[i], intid);
+                gicv3_cpuif_clear_pending(&t8152_cpuif[i], intid);
+            }
+            if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
                 aic_set_mask(hv_aic_alias_to_physical(intid), false);
             /* D1: a carrier-emulated SPI still asserted is pending again (level-sensitive). */
             if (vdev_spi_is_virtual(intid))
                 hv_t8152_vspi_reapply(intid);
         }
+    } else if (!is_read && (key == GICV3_ICC_DIR || (key == GICV3_ICC_EOIR1 && !c->eoimode))) {
+        /* Cross-PE SPI deactivation (acknowledged on another PE). */
+        u32 intid = (u32)(value & 0xffffff);
+        if (intid >= 32 && hv_t8152_gic_deactivate_spi_global(intid))
+            gic_cpuif_eoi_count[cpu]++;
     }
 
     if (fx.igrpen1_enabled && !t8152_cpuif_aux[cpu].brought_up) {
@@ -3035,6 +3277,10 @@ static bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
          */
         gicv3_cpuif_clear_pending(c, HV_VGIC_TIMER_P_INTID);
         gicv3_cpuif_clear_pending(c, HV_VGIC_TIMER_V_INTID);
+        if (hv_nv2_cpu_in_vel2()) {
+            gicv3_cpuif_clear_pending(c, 26);
+            gicv3_cpuif_clear_pending(c, 28);
+        }
         t8152_cpuif_aux[cpu].stale_p = hv_timer_firing(mrs(CNTP_CTL_EL02));
         t8152_cpuif_aux[cpu].stale_v = hv_timer_firing(mrs(CNTV_CTL_EL02));
         t8152_cpuif_aux[cpu].stale_cval_p = mrs(CNTP_CVAL_EL02);
@@ -3046,6 +3292,9 @@ static bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
 
     if (fx.sgi1r)
         hv_t8152_gic_send_sgi(fx.sgi1r_value);
+
+    if (hv_nv2_cpu_in_vel2())
+        hv_nv2_l1_gic_refresh();
 
     /* PMR, EOI, IGRPEN1 and ack all change what may be signalled. */
     hv_t8152_gic_sync_vi();
@@ -3072,8 +3321,8 @@ static struct hv_gic_cpuif *hv_gic_cpuif_this(void)
  */
 static bool hv_gic_cpuif_active(void)
 {
-    /* T8152: live from the moment the guest OS owns the GIC (hv_t8152_gic_claim). */
-    if (chip_id == T8152)
+    /* Trap-all GICv3 CPUIF: live from the moment the guest OS owns the GIC. */
+    if (hv_t8152_gic())
         return hv_t8152_gic_owned();
 
     struct hv_gic_cpuif *s = hv_gic_cpuif_this();
@@ -3221,7 +3470,7 @@ static int hv_gic_cpuif_select(struct hv_gic_cpuif *s)
 
 static void hv_gic_cpuif_sync_vi(void)
 {
-    if (chip_id == T8152) {
+    if (hv_t8152_gic()) {
         hv_t8152_gic_sync_vi();
         return;
     }
@@ -3276,7 +3525,7 @@ static void hv_gic_cpuif_sync_vi(void)
 
 static void hv_gic_cpuif_set_pending(u32 intid)
 {
-    if (chip_id == T8152) {
+    if (hv_t8152_gic()) {
         hv_t8152_gic_set_pending(intid);
         return;
     }
@@ -3385,8 +3634,9 @@ static void hv_gic_cpuif_send_sgi(u64 val)
  */
 static void hv_gic_cpuif_timer_pend(bool physical)
 {
-    if (chip_id == T8152) {
-        hv_t8152_gic_timer_pend(physical);
+    if (hv_t8152_gic()) {
+        hv_t8152_gic_timer_pend(physical,
+                                physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID);
         return;
     }
 
@@ -3515,8 +3765,8 @@ static bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u6
 
 static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool probe)
 {
-    /* T8152 has its own model (hv_handle_t8152_gic_cpuif). */
-    if (!hv_soft_gic_cpuif() || chip_id == T8152)
+    /* Trap-all GICv3 CPUIF uses hv_handle_t8152_gic_cpuif(). */
+    if (!hv_soft_gic_cpuif() || hv_t8152_gic())
         return false;
 
     u64 cpu = smp_id();
@@ -3811,10 +4061,16 @@ static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)
      * interrupted; when that was EL0, an EL0-regime walk of a kernel VA fails the permission
      * check and the work was silently skipped.  User VAs keep the trapped EL's regime.
      */
-    if (chip_id == T8152 && (va & BIT(55)))
+    if ((chip_id == T8152 || hv_nv2_cpu_in_vm()) && (va & BIT(55)))
         pa = hv_translate_el(va, false, w, 1, NULL);
     else
         pa = hv_translate(va, false, w, NULL);
+
+    if (!pa && hv_nv2_cpu_in_vm())
+        pa = hv_nv2_translate_l2_va(va, w);
+
+    if (pa && !hv_pt_is_ram(pa))
+        return 0;
 
     if (pa && chip_id == T8152) {
         u64 base, size;
@@ -3995,9 +4251,11 @@ static bool hv_t8142_insn_is_absent_reg(u32 instruction)
  * to it, which reintroduces the hang it was meant to prevent.  The tables are
  * independent memory, so simply keep them all redirected.
  */
-#define HV_T8142_MAX_UNDEF_VECTORS 16
+#define HV_T8142_MAX_UNDEF_VECTORS 64
 
+static DECLARE_SPINLOCK(t8142_vec_lock);
 static struct {
+    u64 vttbr;    /* L1 VTTBR_EL2 for L2 VMs (0 for L1/bare-metal) */
     u64 va;       /* vbar + slot */
     u64 pa;       /* where the redirect was actually written */
     u32 orig;     /* instruction displaced there, if redirected */
@@ -4019,13 +4277,50 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, u32 *insn_out, 
     if (!hv_windows_guest_compat_enabled())
         return false;
 
-    if (mrs(ESR_EL12) != 0x02000000) /* EC 0, "unknown reason" == UNDEF */
+    u64 esr12 = mrs(ESR_EL12);
+    if (esr12 != 0x02000000) { /* EC 0, "unknown reason" == UNDEF */
+        /*
+         * Apple M5 (T8142) delivers EC=0x18 directly to EL1 when CCSIDR_EL1
+         * (S3_1_C0_C0_0) is read with CSSELR_EL1 selecting an absent cache
+         * level (e.g., L2 I-cache on unified L2). Emulate safely here.
+         */
+        if (hv_nv2_cpu_armed() && FIELD_GET(ESR_EC, esr12) == ESR_EC_MSR &&
+            (esr12 & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 |
+                      ESR_ISS_MSR_CRn | ESR_ISS_MSR_CRm | ESR_ISS_MSR_DIR)) ==
+                (SYSREG_ISS(sys_reg(3, 1, 0, 0, 0)) | ESR_ISS_MSR_DIR)) {
+            u64 rt = FIELD_GET(ESR_ISS_MSR_Rt, esr12);
+            u64 fault_pc = mrs(ELR_EL12);
+            if (rt < 31)
+                ctx->regs[rt] = hv_nv2_read_ccsidr_pub(true);
+            ctx->elr = fault_pc + 4;
+            u64 spsr = mrs(SPSR_EL12);
+            if (hv_nv2_cpu_in_vel2() && !(spsr & 0x10) && ((spsr & 0xf) == 8 || (spsr & 0xf) == 9))
+                spsr -= 4;
+            ctx->spsr = spsr;
+            if (insn_out)
+                *insn_out = 0xd5390000U | (u32)rt;
+            if (pc_out)
+                *pc_out = fault_pc;
+            return true;
+        }
         return false;
+    }
 
     u64 fault_pc = mrs(ELR_EL12);
     u64 insn_pa = hv_absent_pmu_translate(fault_pc, false, 4);
-    if (!insn_pa)
+    if (!insn_pa && hv_nv2_cpu_in_vm())
+        insn_pa = hv_nv2_translate_l2_insn_sw(fault_pc, (mrs(SPSR_EL12) & 0xf) == 0);
+    if (!insn_pa) {
+        static u32 fail_log;
+        if (fail_log < 8) {
+            fail_log++;
+            printf("HV: %s[c%d]: UNDEF translate failed pc=0x%lx spsr=0x%lx ttbr0=0x%lx "
+                   "ttbr1=0x%lx tcr=0x%lx vm=%d\n",
+                   hv_absent_pmu_chip(), smp_id(), fault_pc, mrs(SPSR_EL12), mrs(TTBR0_EL12),
+                   mrs(TTBR1_EL12), mrs(TCR_EL12), (int)hv_nv2_cpu_in_vm());
+        }
         return false;
+    }
 
     u32 insn = read32(insn_pa);
     u64 rt = insn & 0x1f;
@@ -4046,7 +4341,10 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, u32 *insn_out, 
      * addresses before it republishes SPSR.  Changing the register early makes
      * those kernel translations run as EL0 and fail.
      */
-    ctx->spsr = mrs(SPSR_EL12);
+    u64 spsr = mrs(SPSR_EL12);
+    if (hv_nv2_cpu_in_vel2() && !(spsr & 0x10) && ((spsr & 0xf) == 8 || (spsr & 0xf) == 9))
+        spsr -= 4;
+    ctx->spsr = spsr;
 
     if (insn_out)
         *insn_out = insn;
@@ -4094,6 +4392,41 @@ static bool hv_replay_vector_insn(struct exc_info *ctx, u64 vec_va, u32 insn, bo
 {
     u64 rt = insn & 0x1f;
     u64 val;
+
+    /* NOP / BTI hints -- common landing-pad openers in Linux/UEFI vectors. */
+    if (insn == 0xd503201fU || (insn & 0xffffff3fU) == 0xd503241fU) {
+        if (perform)
+            ctx->elr = vec_va + sizeof(u32);
+        return true;
+    }
+
+    /* MSR SPSel, #0 -- switch to SP_EL0. */
+    if (insn == 0xd50040bfU) {
+        if (perform) {
+            ctx->spsr &= ~1ULL;
+            ctx->elr = vec_va + sizeof(u32);
+        }
+        return true;
+    }
+
+    /* MSR SPSel, #1 -- Hyper-V's EL2t sync vector switches to SP_EL2. */
+    if (insn == 0xd50041bfU) {
+        if (perform) {
+            ctx->spsr |= 1ULL;
+            ctx->elr = vec_va + sizeof(u32);
+        }
+        return true;
+    }
+
+    /* ADD SP, SP, #imm12 (unshifted) */
+    if ((insn & 0xffc003ffU) == 0x910003ffU) {
+        if (perform) {
+            u64 imm12 = (insn >> 10) & 0xfff;
+            ctx->sp[ctx->spsr & 1] += imm12;
+            ctx->elr = vec_va + sizeof(u32);
+        }
+        return true;
+    }
 
     /* B #imm26 -- vector slots commonly just branch to the real handler. */
     if ((insn & 0xfc000000U) == 0x14000000U) {
@@ -4220,14 +4553,23 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
         return false;
 
     u64 va = vbar + slot;
+    u64 vttbr = hv_nv2_current_vttbr();
+
+    spin_lock(&t8142_vec_lock);
 
     /* Already decided about this one, either way; do not look at it again. */
-    for (u32 i = 0; i < t8142_undef_vec_count; i++)
-        if (t8142_undef_vec[i].va == va)
-            return !t8142_undef_vec[i].refused;
+    for (u32 i = 0; i < t8142_undef_vec_count; i++) {
+        if (t8142_undef_vec[i].vttbr == vttbr && t8142_undef_vec[i].va == va) {
+            bool ok = !t8142_undef_vec[i].refused;
+            spin_unlock(&t8142_vec_lock);
+            return ok;
+        }
+    }
 
-    if (t8142_undef_vec_count >= HV_T8142_MAX_UNDEF_VECTORS)
+    if (t8142_undef_vec_count >= HV_T8142_MAX_UNDEF_VECTORS) {
+        spin_unlock(&t8142_vec_lock);
         return false;
+    }
 
     /*
      * Translate for read, not for write, even though we are about to write.
@@ -4253,12 +4595,38 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
             printf("HV: %s: guest undef vector 0x%lx not translatable (#%ld)\n",
                    hv_absent_pmu_chip(), va, untranslatable);
         untranslatable++;
+        spin_unlock(&t8142_vec_lock);
         return false;
     }
 
     u32 orig = read32(pa);
-    if (orig == HV_T8142_UNDEF_HVC_INSN) /* somehow already ours; nothing to record */
+    if (orig == HV_T8142_UNDEF_HVC_INSN) { /* somehow already ours; nothing to record */
+        spin_unlock(&t8142_vec_lock);
         return true;
+    }
+
+    /*
+     * If this vector slot is just an unconditional branch to another vector we
+     * already redirected (e.g. NT's KVASHADOW trampoline jumping to its main
+     * EL1 vector table), leave this page untouched so VTL1 HVCI never flags a
+     * late modification while exceptions still hit the redirected target.
+     */
+    if ((orig & 0xfc000000U) == 0x14000000U) {
+        s64 off = ((s64)((u64)(orig & 0x03ffffffU) << 38)) >> 36;
+        u64 target_va = va + off;
+        for (u32 i = 0; i < t8142_undef_vec_count; i++) {
+            if (t8142_undef_vec[i].vttbr == vttbr && t8142_undef_vec[i].va == target_va &&
+                !t8142_undef_vec[i].refused) {
+                u32 idx = t8142_undef_vec_count;
+                t8142_undef_vec[idx].vttbr = vttbr;
+                t8142_undef_vec[idx].va = va;
+                t8142_undef_vec[idx].refused = true;
+                __atomic_store_n(&t8142_undef_vec_count, idx + 1, __ATOMIC_RELEASE);
+                spin_unlock(&t8142_vec_lock);
+                return false;
+            }
+        }
+    }
 
     /*
      * Only displace an instruction we can reproduce exactly, since the redirect
@@ -4279,11 +4647,22 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
          */
         printf("HV: %s: leaving guest undef vector 0x%lx alone, cannot replay 0x%08x\n",
                hv_absent_pmu_chip(), va, orig);
-        t8142_undef_vec[t8142_undef_vec_count].va = va;
-        t8142_undef_vec[t8142_undef_vec_count].refused = true;
-        t8142_undef_vec_count++;
+        u32 idx = t8142_undef_vec_count;
+        t8142_undef_vec[idx].vttbr = vttbr;
+        t8142_undef_vec[idx].va = va;
+        t8142_undef_vec[idx].refused = true;
+        __atomic_store_n(&t8142_undef_vec_count, idx + 1, __ATOMIC_RELEASE);
+        spin_unlock(&t8142_vec_lock);
         return false;
     }
+
+    u32 idx = t8142_undef_vec_count;
+    t8142_undef_vec[idx].vttbr = vttbr;
+    t8142_undef_vec[idx].va = va;
+    t8142_undef_vec[idx].pa = pa;
+    t8142_undef_vec[idx].orig = orig;
+    t8142_undef_vec[idx].refused = false;
+    __atomic_store_n(&t8142_undef_vec_count, idx + 1, __ATOMIC_RELEASE);
 
     hv_write_guest_insn(pa, HV_T8142_UNDEF_HVC_INSN);
 
@@ -4299,13 +4678,12 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
         printf("HV: %s: guest undef vector 0x%lx write did not stick at pa 0x%lx "
                "(read back 0x%08x)\n",
                hv_absent_pmu_chip(), va, pa, back);
+        __atomic_store_n(&t8142_undef_vec_count, idx, __ATOMIC_RELEASE);
+        spin_unlock(&t8142_vec_lock);
         return false;
     }
 
-    t8142_undef_vec[t8142_undef_vec_count].va = va;
-    t8142_undef_vec[t8142_undef_vec_count].pa = pa;
-    t8142_undef_vec[t8142_undef_vec_count].orig = orig;
-    t8142_undef_vec_count++;
+    spin_unlock(&t8142_vec_lock);
 
     printf("HV: %s: guest undef vector 0x%lx (+0x%lx) redirected to EL2 at pa 0x%lx "
            "(displaced 0x%08x)\n",
@@ -4335,8 +4713,13 @@ void hv_verify_t8142_undef_vectors(void)
     if (!hv_absent_pmuv3())
         return;
 
+    if (hv_nv2_cpu_in_vel2() && hv_nv2_cpu_has_vm_state())
+        return;
+
+    u64 cur_vttbr = hv_nv2_current_vttbr();
+    spin_lock(&t8142_vec_lock);
     for (u32 i = 0; i < t8142_undef_vec_count; i++) {
-        if (t8142_undef_vec[i].refused)
+        if (t8142_undef_vec[i].refused || t8142_undef_vec[i].vttbr != cur_vttbr)
             continue;
 
         u64 va = t8142_undef_vec[i].va;
@@ -4406,6 +4789,7 @@ void hv_verify_t8142_undef_vectors(void)
         printf("HV: %s: redirect at 0x%lx reinstated at pa 0x%lx (displaced 0x%08x)\n",
                hv_absent_pmu_chip(), va, pa, cur);
     }
+    spin_unlock(&t8142_vec_lock);
 }
 
 /*
@@ -4420,8 +4804,11 @@ static bool hv_unpatch_t8142_undef_vector(u64 va)
     if (!hv_windows_guest_compat_enabled())
         return false;
 
+    u64 cur_vttbr = hv_nv2_current_vttbr();
+    spin_lock(&t8142_vec_lock);
     for (u32 i = 0; i < t8142_undef_vec_count; i++) {
-        if (t8142_undef_vec[i].va != va || t8142_undef_vec[i].refused)
+        if (t8142_undef_vec[i].vttbr != cur_vttbr || t8142_undef_vec[i].va != va ||
+            t8142_undef_vec[i].refused)
             continue;
 
         u64 pa = hv_absent_pmu_translate(va, true, 4);
@@ -4438,9 +4825,11 @@ static bool hv_unpatch_t8142_undef_vector(u64 va)
             hv_write_guest_insn(stale, t8142_undef_vec[i].orig);
 
         t8142_undef_vec[i] = t8142_undef_vec[--t8142_undef_vec_count];
+        spin_unlock(&t8142_vec_lock);
         return pa != 0;
     }
 
+    spin_unlock(&t8142_vec_lock);
     return false;
 }
 
@@ -4458,8 +4847,9 @@ static bool hv_unpatch_t8142_undef_vector(u64 va)
  * The cost is that each site has to fault once to be found, which the tick
  * recovery already does.  Guests touch a small fixed set of these.
  */
-#define HV_T8142_MAX_PMU_SITES 1024
+#define HV_T8142_MAX_PMU_SITES 4096
 
+static DECLARE_SPINLOCK(t8142_scan_lock);
 static struct {
     u64 va;   /* guest VA of an absent-register access we replaced */
     u64 pa;   /* where the replacement was actually written */
@@ -4467,16 +4857,50 @@ static struct {
 } t8142_pmu_site[HV_T8142_MAX_PMU_SITES];
 static u32 t8142_pmu_site_count;
 
-static bool hv_patch_t8142_pmu_site_quiet(u64 va, u32 insn, bool verbose)
+static bool hv_t8142_pmu_inline_replacement(u32 insn, u32 *repl_out)
 {
-    if (!hv_windows_guest_compat_enabled())
+    if (chip_id != T8142 || cpu_features->apple_sysregs_unlocked)
         return false;
 
-    for (u32 i = 0; i < t8142_pmu_site_count; i++)
-        if (t8142_pmu_site[i].va == va)
-            return true;
+    u32 op = insn & 0xffe00000U;
+    if (op != 0xd5200000U && op != 0xd5000000U)
+        return false;
 
-    if (t8142_pmu_site_count >= HV_T8142_MAX_PMU_SITES)
+    bool is_read = (op == 0xd5200000U);
+    u32 op0 = (insn >> 19) & 0x3U;
+    u32 op1 = (insn >> 16) & 0x7U;
+    u32 crn = (insn >> 12) & 0xfU;
+    u32 crm = (insn >> 8) & 0xfU;
+    u32 op2 = (insn >> 5) & 0x7U;
+    u32 rt = insn & 0x1fU;
+
+    if (op0 != 3U)
+        return false;
+
+    /* PMCCNTR_EL0: MRS -> MRS CNTVCT_EL0 (1 GHz advancing counter); MSR -> NOP. */
+    if (op1 == 3U && crn == 9U && crm == 13U && op2 == 0U) {
+        *repl_out = is_read ? (rt < 31U ? (0xd53be040U | rt) : 0xd503201fU) : 0xd503201fU;
+        return true;
+    }
+
+    /* PMCR_EL0 is stateful (hv_sw_pmcr + N=2/LC=1 under NV2) and must trap. */
+    if (op1 == 3U && crn == 9U && crm == 12U && op2 == 0U)
+        return false;
+
+    /* All other architectural PMUv3 regs are RAZ/WI in hv_handle_software_pmu(). */
+    if ((op1 == 3U && crn == 9U && crm >= 12U && crm <= 14U) ||
+        (op1 == 3U && crn == 14U && crm >= 8U && crm <= 15U) ||
+        (op1 == 0U && crn == 9U && crm == 14U)) {
+        *repl_out = is_read ? (rt < 31U ? (0xd2800000U | rt) : 0xd503201fU) : 0xd503201fU;
+        return true;
+    }
+
+    return false;
+}
+
+static bool hv_patch_t8142_pmu_site_locked(u64 va, u32 insn, bool verbose)
+{
+    if (!hv_windows_guest_compat_enabled())
         return false;
 
     u64 pa = hv_absent_pmu_translate(va, false, 4);
@@ -4488,33 +4912,51 @@ static bool hv_patch_t8142_pmu_site_quiet(u64 va, u32 insn, bool verbose)
         return false;
 
     /*
-     * Fast path for kernel MRS Xt, PMCCNTR_EL0 on T8142: rewrite directly to
-     * MRS Xt, CNTVCT_EL0 (1 GHz advancing architectural virtual counter at EL1)
-     * so every Windows context switch, ISR, DPC, and idle transition avoids an
-     * EL2 trap. Keep the site recorded for dedup without consuming an HVC path.
+     * Zero-trap inline replacement for T8142 PMCCNTR_EL0 and RAZ/WI PMUv3
+     * accesses: rewrites directly to MRS CNTVCT_EL0, MOV Xd, #0, or NOP so
+     * Windows, Hyper-V (hvaa64.exe), and VTL1 avoid millions of EL2 traps
+     * without consuming any HVC site slots.
      */
-    u32 trap;
-    if (chip_id == T8142 && !cpu_features->apple_sysregs_unlocked &&
-        (insn & 0xffffffe0U) == 0xd53b9d00U) {
-        trap = 0xd53be040U | (insn & 0x1fU); /* MRS Xt, CNTVCT_EL0 */
-    } else {
-        /* Encodes the slot it is about to occupy; see HV_T8142_SITE_HVC_INSN. */
-        trap = HV_T8142_SITE_HVC_INSN(t8142_pmu_site_count);
+    u32 inline_insn = 0;
+    if (hv_t8142_pmu_inline_replacement(insn, &inline_insn)) {
+        hv_write_guest_insn(pa, inline_insn);
+        return read32(pa) == inline_insn;
     }
 
-    hv_write_guest_insn(pa, trap);
-    if (read32(pa) != trap)
+    for (u32 i = 0; i < t8142_pmu_site_count; i++)
+        if (t8142_pmu_site[i].va == va)
+            return true;
+
+    if (t8142_pmu_site_count >= HV_T8142_MAX_PMU_SITES)
         return false;
 
-    t8142_pmu_site[t8142_pmu_site_count].va = va;
-    t8142_pmu_site[t8142_pmu_site_count].pa = pa;
-    t8142_pmu_site[t8142_pmu_site_count].orig = insn;
-    t8142_pmu_site_count++;
+    /* Encodes the slot it is about to occupy; see HV_T8142_SITE_HVC_INSN. */
+    u32 trap = HV_T8142_SITE_HVC_INSN(t8142_pmu_site_count);
+
+    u32 idx = t8142_pmu_site_count;
+    t8142_pmu_site[idx].va = va;
+    t8142_pmu_site[idx].pa = pa;
+    t8142_pmu_site[idx].orig = insn;
+    __atomic_store_n(&t8142_pmu_site_count, idx + 1, __ATOMIC_RELEASE);
+
+    hv_write_guest_insn(pa, trap);
+    if (read32(pa) != trap) {
+        __atomic_store_n(&t8142_pmu_site_count, idx, __ATOMIC_RELEASE);
+        return false;
+    }
 
     if (verbose)
         printf("HV: %s: absent-register site 0x%lx (0x%08x) redirected to EL2 at pa 0x%lx\n",
                hv_absent_pmu_chip(), va, insn, pa);
     return true;
+}
+
+static bool hv_patch_t8142_pmu_site_quiet(u64 va, u32 insn, bool verbose)
+{
+    spin_lock(&t8142_scan_lock);
+    bool ok = hv_patch_t8142_pmu_site_locked(va, insn, verbose);
+    spin_unlock(&t8142_scan_lock);
+    return ok;
 }
 
 static bool hv_patch_t8142_pmu_site(u64 va, u32 insn)
@@ -4657,49 +5099,26 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
     if (!hv_windows_guest_compat_enabled())
         return;
 
-    /*
-     * Every image ever scanned, so the per-tick module walk skips the ones it
-     * has already done.
-     *
-     * This table is not an optimisation, it is what stops the walk becoming the
-     * boot's bottleneck.  A base that does not fit is never recorded, so the
-     * image is rescanned on *every* tick from then on -- a full two-pass
-     * instruction scan of its text plus two console lines, with the guest paused
-     * for all of it.  At 64 entries that started the moment WinPE's 65th driver
-     * loaded: measured at 142 images, so 78 of them rescanned once a second,
-     * ~156 log lines per tick against a UART that cannot carry them.  Windows
-     * stopped loading drivers and idled for 27000 log lines, which read exactly
-     * like a hang and was not one.
-     */
-    static u64 scanned[512];
-    static u32 scanned_count;
-
     u64 base = hv_find_guest_pe_base(va_in_image);
     if (!base)
         return;
 
-    /*
-     * The first image scanned is the one the guest's vectors belong to, i.e.
-     * the kernel.  Later calls scan individual driver images, and must not
-     * retarget this: the bugcheck reporter resolves KiBugCheckData relative to
-     * it, and the vector gate uses it to mean "the kernel image is covered".
-     */
+    spin_lock(&t8142_scan_lock);
+
+    static u64 scanned[512];
+    static u32 scanned_count;
+
     if (!t8142_kernel_base)
         t8142_kernel_base = base;
 
-    for (u32 i = 0; i < scanned_count; i++)
-        if (scanned[i] == base)
+    for (u32 i = 0; i < scanned_count; i++) {
+        if (scanned[i] == base) {
+            spin_unlock(&t8142_scan_lock);
             return;
+        }
+    }
 
     if (scanned_count >= ARRAY_SIZE(scanned)) {
-        /*
-         * Out of room.  Skip the image rather than scan it, because scanning
-         * one we cannot record means scanning it again on every tick forever,
-         * and that starves the guest far more surely than a missed site hurts
-         * it.  Missing it is survivable now: the redirected +0x000 vector
-         * catches an absent-register access in unscanned code before NT's
-         * handler runs, which is the whole reason it is redirected.
-         */
         static bool full_logged;
 
         if (!full_logged) {
@@ -4708,17 +5127,22 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
                    "vector redirect\n",
                    hv_absent_pmu_chip(), (int)scanned_count);
         }
+        spin_unlock(&t8142_scan_lock);
         return;
     }
     scanned[scanned_count++] = base;
 
     u32 lfanew, coff, opt;
-    if (!hv_read_guest32(base + 0x3c, &lfanew))
+    if (!hv_read_guest32(base + 0x3c, &lfanew)) {
+        spin_unlock(&t8142_scan_lock);
         return;
+    }
 
     u64 nt = base + lfanew;
-    if (!hv_read_guest32(nt + 4, &coff) || !hv_read_guest32(nt + 20, &opt))
+    if (!hv_read_guest32(nt + 4, &coff) || !hv_read_guest32(nt + 20, &opt)) {
+        spin_unlock(&t8142_scan_lock);
         return;
+    }
 
     u32 nsec = (coff >> 16) & 0xffff;
     u64 sechdr = nt + 24 + (opt & 0xffff);
@@ -4814,11 +5238,24 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
                 literals++;
                 continue;
             }
-            if (hv_patch_t8142_pmu_site_quiet(scan_cand_va[i], scan_cand_insn[i], false))
+            if (hv_patch_t8142_pmu_site_locked(scan_cand_va[i], scan_cand_insn[i], false))
                 patched++;
         }
         cand_count = 0;
     }
+
+    if (words > 1000000)
+        t8142_kernel_base = base;
+
+    u32 rt_callee_saved = 0;
+    u32 total_sites = t8142_pmu_site_count;
+    for (u32 i = 0; i < total_sites; i++) {
+        u32 rt = t8142_pmu_site[i].orig & 0x1f;
+
+        if (rt >= 19 && rt <= 28)
+            rt_callee_saved++;
+    }
+    spin_unlock(&t8142_scan_lock);
 
     if (literals || overflow)
         printf("HV: %s: image at 0x%lx: %ld candidate(s) left alone as literal data, "
@@ -4827,23 +5264,9 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
 
     printf("HV: %s: image at 0x%lx: scanned %ld words, redirected %ld absent-register "
            "accesses (%ld sites total)\n",
-           hv_absent_pmu_chip(), base, (u64)words, (u64)patched, (u64)t8142_pmu_site_count);
-
-    /*
-     * How many rewritten sites can write a callee-saved register at all.  The
-     * individual addresses were dumped once and answered their question (58 of
-     * 581, six of them into x26); what matters now is which ones execute, and
-     * that is reported from the emulation path instead.
-     */
-    u32 rt_callee_saved = 0;
-    for (u32 i = 0; i < t8142_pmu_site_count; i++) {
-        u32 rt = t8142_pmu_site[i].orig & 0x1f;
-
-        if (rt >= 19 && rt <= 28)
-            rt_callee_saved++;
-    }
+           hv_absent_pmu_chip(), base, (u64)words, (u64)patched, (u64)total_sites);
     printf("HV: %s: absent-register sites writing x19-x28: %u of %ld\n", hv_absent_pmu_chip(),
-           rt_callee_saved, (u64)t8142_pmu_site_count);
+           rt_callee_saved, (u64)total_sites);
 }
 
 /*
@@ -4861,7 +5284,7 @@ static bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
         return false;
 
     u32 idx = imm - HV_T8142_SITE_HVC_IMM_BASE;
-    if (idx >= t8142_pmu_site_count)
+    if (idx >= __atomic_load_n(&t8142_pmu_site_count, __ATOMIC_ACQUIRE))
         return false;
 
     u64 site = ctx->elr - sizeof(u32);
@@ -5017,10 +5440,29 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
                        hv_absent_pmu_chip(), insn, fault_pc, el1_sync_emul);
         }
 
-        if (emulated < 8 || (emulated % 4096) == 0)
+        /*
+         * Patch L1 hypervisor (hvaa64.exe) absent-PMU and ICC_* sites on first
+         * hit so subsequent VM-exits/entries execute inline (NOP/MOV/CNTVCT) or
+         * via direct HVC instead of taking hardware UNDEF vector round-trips.
+         * Also inline-patch RAZ/WI PMUv3 sites hit during MMU-off L2 boot (e.g.
+         * Linux __cpu_setup's MSR PMUSERENR_EL0, xzr on CPU0 while UEFI's VBAR
+         * is active) so secondary CPUs starting via PSCI CPU_ON with VBAR_EL1=0
+         * never take an unhandled UNDEF to 0x200.
+         */
+        if (!from_el0 && hv_t8142_insn_is_absent_reg(insn)) {
+            if (hv_nv2_cpu_in_vel2() && fault_pc >= 0xf00000000000ULL) {
+                hv_patch_t8142_pmu_site_quiet(fault_pc, insn, false);
+            } else if (hv_nv2_cpu_in_vm() && !(mrs(SCTLR_EL12) & SCTLR_M)) {
+                u32 repl = 0;
+                if (hv_t8142_pmu_inline_replacement(insn, &repl))
+                    hv_patch_t8142_pmu_site_quiet(fault_pc, insn, false);
+            }
+        }
+
+        u64 em = __atomic_fetch_add(&emulated, 1, __ATOMIC_RELAXED);
+        if (em < 8)
             printf("HV: %s: trampoline emulated 0x%08x at 0x%lx (#%ld)\n", hv_absent_pmu_chip(),
-                   insn, fault_pc, emulated);
-        emulated++;
+                   insn, fault_pc, em);
         return true;
     }
 
@@ -5034,11 +5476,17 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
      * the word before it; no need to guess which tracked entry this is.
      */
     u64 vec_va = ctx->elr - sizeof(u32);
+    u64 cur_vttbr = hv_nv2_current_vttbr();
     u32 orig = 0;
+    u32 vec_count = __atomic_load_n(&t8142_undef_vec_count, __ATOMIC_ACQUIRE);
 
-    for (u32 i = 0; i < t8142_undef_vec_count; i++)
-        if (t8142_undef_vec[i].va == vec_va && !t8142_undef_vec[i].refused)
+    for (u32 i = 0; i < vec_count; i++) {
+        if (t8142_undef_vec[i].vttbr == cur_vttbr && t8142_undef_vec[i].va == vec_va &&
+            !t8142_undef_vec[i].refused) {
             orig = t8142_undef_vec[i].orig;
+            break;
+        }
+    }
 
     if (orig && hv_replay_vector_insn(ctx, vec_va, orig, true)) {
         hv_el2_cause(HV_EL2_VEC);
@@ -5769,8 +6217,8 @@ void hv_report_t8142_gic_activity(void)
          * which interrupt, because "stuck in the clock" and "stuck in an IPI"
          * point at completely different faults.
          */
-        int stuck = chip_id == T8152 ? hv_t8152_first_set(t8152_cpuif[cpu].active)
-                                     : hv_gic_bitmap_first_set(gic_cpuif[cpu].active);
+        int stuck = hv_t8152_gic() ? hv_t8152_first_set(t8152_cpuif[cpu].active)
+                                   : hv_gic_bitmap_first_set(gic_cpuif[cpu].active);
         if (stuck >= 0)
             printf("(act=%d)", stuck);
         last_ack[cpu] = gic_cpuif_ack_count[cpu];
@@ -5817,88 +6265,120 @@ void hv_track_t8142_undef_vector(struct exc_info *ctx)
      * page tables or touches guest memory per trap is far too expensive to sit
      * here; that is a measured statement, not a precaution.
      */
-    static u64 last_vbar = ~0UL;
+    static u64 last_vbar[MAX_CPUS];
+    static u64 last_vttbr[MAX_CPUS];
+    static bool last_vbar_valid[MAX_CPUS];
+    static DECLARE_SPINLOCK(t8142_vbar_track_lock);
+    static struct {
+        u64 vttbr;
+        u64 vbar;
+    } tracked_vbars[64];
+    static u32 tracked_vbar_count;
+    u64 cpu = smp_id();
     u64 vbar = mrs(VBAR_EL12);
+    u64 cur_vttbr = hv_nv2_current_vttbr();
 
-    if (vbar == last_vbar)
+    if (cpu < MAX_CPUS && last_vbar_valid[cpu] && vbar == last_vbar[cpu] &&
+        cur_vttbr == last_vttbr[cpu])
         return;
-    last_vbar = vbar;
 
     /*
-     * A kernel-range vector base means the guest is no longer firmware, and
-     * firmware is the only guest that survives discovering these lazily -- it
-     * services the fault itself.  Scan the image the vectors belong to before
-     * it can execute an access we would then have to recover from.  Restricted
-     * to the kernel range deliberately: UEFI and the boot manager already work
-     * through the vector redirect, and this is a much larger intervention.
+     * Under FEAT_NV2 nested virtualization, CPUs constantly alternate between
+     * L1 (hvaa64.exe) and L2 (VTL0/VTL1/WSL2) vector tables. Fast-hit any
+     * (vttbr, vbar) already processed so we never re-run hv_find_guest_pe_base()
+     * (which walks up to 16 MiB backwards) on VM-entry/VM-exit transitions.
      */
-    if (vbar >= 0xffff000000000000UL) {
-        hv_scan_guest_image_absent_regs(vbar);
-
-        /*
-         * The kernel's own current-EL slots stay untouched, but not for the
-         * reason recorded here previously.
-         *
-         * NT's table was disassembled to settle it.  Slot +0x000 is the live
-         * synchronous EL1t vector and opens "mrs x18, sp_el0 / and sp, x18,
-         * #~0xf" -- it recovers the interrupted kernel stack and installs it.
-         * Redirecting that slot used to produce bugcheck 0x2B, which was
-         * attributed to a virtual IRQ taken from EL1h landing in +0x280's
-         * hard-wired PANIC_STACK_SWITCH branch.  That explanation was wrong:
-         * the replay table listed 0xd5384100 as SP_EL1 when it is SP_EL0, so
-         * m1n1 displaced the mrs and handed x18 the value of SP_EL1.  NT then
-         * ran on a stack that was never one and faulted through it until it
-         * reached PANIC_STACK_SWITCH by itself.  See hv_replay_vector_insn().
-         *
-         * With that fixed, +0x000 is redirected, because the pre-emptive image
-         * scan cannot be relied on alone: it is a race it sometimes loses.  A
-         * driver that loads after the sweep and reads an absent register before
-         * the next module walk finds it takes the UNDEF for real -- measured as
-         * bugcheck 0x1E with param4 0xd53b9d08, the "mrs x8, pmccntr_el0" word
-         * itself, at an address 0x48 million bytes above the ntoskrnl base,
-         * i.e. in a module the sweep had never seen.
-         *
-         * The old objection to lazy discovery does not apply to a redirect.  It
-         * was that NT's undefined-instruction path ends in a bugcheck, so the
-         * first access to reach it is already fatal -- true, but the whole point
-         * of the redirect is that the access never reaches that path: the HVC is
-         * the vector's first instruction, so EL2 sees the fault before any of
-         * NT's handler has run.  The scan stays as the cheaper path for images
-         * it does catch; the vector is what makes coverage total.
-         *
-         * +0x400 is the other half and must be redirected.  It is the slot
-         * every synchronous exception *from EL0* takes, and user-mode absent-
-         * register accesses cannot be reached any other way -- HVC is UNDEFINED
-         * at EL0, so an instruction-site replacement has nothing to replace the
-         * instruction with, and the images are demand-paged from per-process
-         * ASLR bases the module walk does not cover.  Without this, the first
-         * user-mode process dies on its own startup code: smss.exe's single
-         * "mrs x8, pmccntr_el0" (from the /GS cookie init every MSVC ARM64
-         * binary carries) UNDEFs, NT raises STATUS_ILLEGAL_INSTRUCTION, and the
-         * session manager exiting is bugcheck 0xC000021A.
-         */
-        if (t8142_kernel_base) {
-            static bool swept;
-
-            if (!swept) {
-                swept = true;
-                hv_sweep_guest_images(t8142_kernel_base);
+    u32 n_tracked = __atomic_load_n(&tracked_vbar_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < n_tracked; i++) {
+        if (tracked_vbars[i].vttbr == cur_vttbr && tracked_vbars[i].vbar == vbar) {
+            if (cpu < MAX_CPUS) {
+                last_vbar[cpu] = vbar;
+                last_vttbr[cpu] = cur_vttbr;
+                last_vbar_valid[cpu] = true;
             }
-            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
-            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_LOWER_A64);
             return;
         }
     }
 
+    if (!vbar || !hv_absent_pmu_translate(vbar, false, 4))
+        return;
+
     /*
-     * Redirect both synchronous "current EL" slots, not just the one matching
-     * the guest's PSTATE right now: which slot a future fault uses depends on
-     * the stack mode it faults in, which we cannot know ahead of time.  The NT
-     * kernel runs EL1t and the boot manager EL1h, and either can take the
-     * fault we are here to intercept.
+     * At Virtual EL2 (Mu / winload / hvaa64.exe), only redirect current-EL
+     * sync vectors (+0x000/+0x200) and never touch +0x400 (L2 VM-exit vector)
+     * or misidentify hvaa64.exe as t8142_kernel_base.
      */
-    hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
-    hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SPX);
+    if (hv_nv2_cpu_in_vel2()) {
+        hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
+        hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SPX);
+    } else if (vbar >= 0xffff000000000000UL) {
+        u64 pe_base = hv_find_guest_pe_base(vbar);
+        u32 arm64_magic = 0;
+        bool is_linux = pe_base && hv_read_guest32(pe_base + 0x38, &arm64_magic) &&
+                        arm64_magic == 0x644d5241U; /* "ARM\x64" Linux Image header */
+        if (pe_base && !is_linux) {
+            hv_scan_guest_image_absent_regs(vbar);
+
+            static DECLARE_SPINLOCK(t8142_sweep_lock);
+            static u64 swept_bases[4];
+            static u32 swept_count;
+            bool do_sweep = false;
+
+            spin_lock(&t8142_sweep_lock);
+            bool already = false;
+            for (u32 i = 0; i < swept_count; i++)
+                if (swept_bases[i] == pe_base)
+                    already = true;
+            if (!already && swept_count < ARRAY_SIZE(swept_bases)) {
+                swept_bases[swept_count++] = pe_base;
+                do_sweep = true;
+            }
+            spin_unlock(&t8142_sweep_lock);
+
+            if (do_sweep)
+                hv_sweep_guest_images(pe_base);
+
+            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
+            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_LOWER_A64);
+        } else {
+            /* Non-Windows EL1 kernel (e.g. WSL2 Linux): redirect EL1t, EL1h, and EL0 sync slots. */
+            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
+            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SPX);
+            hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_LOWER_A64);
+        }
+    } else {
+        /*
+         * Redirect both synchronous "current EL" slots, not just the one matching
+         * the guest's PSTATE right now: which slot a future fault uses depends on
+         * the stack mode it faults in, which we cannot know ahead of time.  The NT
+         * kernel runs EL1t and the boot manager EL1h, and either can take the
+         * fault we are here to intercept.
+         */
+        hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
+        hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SPX);
+    }
+
+    spin_lock(&t8142_vbar_track_lock);
+    bool seen = false;
+    for (u32 i = 0; i < tracked_vbar_count; i++) {
+        if (tracked_vbars[i].vttbr == cur_vttbr && tracked_vbars[i].vbar == vbar) {
+            seen = true;
+            break;
+        }
+    }
+    if (!seen && tracked_vbar_count < ARRAY_SIZE(tracked_vbars)) {
+        u32 idx = tracked_vbar_count;
+        tracked_vbars[idx].vttbr = cur_vttbr;
+        tracked_vbars[idx].vbar = vbar;
+        __atomic_store_n(&tracked_vbar_count, idx + 1, __ATOMIC_RELEASE);
+    }
+    spin_unlock(&t8142_vbar_track_lock);
+
+    if (cpu < MAX_CPUS) {
+        last_vbar[cpu] = vbar;
+        last_vttbr[cpu] = cur_vttbr;
+        last_vbar_valid[cpu] = true;
+    }
 }
 
 /*
@@ -5996,9 +6476,46 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     if (hv_handle_software_pmu(reg, is_read, rt, regs))
         return true;
 
-    /* T8152: every ICC_* access traps (trap-all) and is answered by its own model. */
+    /* Trap-all GICv3 CPU interface (T8152 and T8142 nested/soft-trapall). */
     if (hv_handle_t8152_gic_cpuif(reg, is_read, rt, regs))
         return true;
+
+    /* FEAT_NV2 Virtual EL2 sysregs, TLBIs, ATs, ID regs, ICH_*, CNTHP/V. */
+    if (hv_nv2_handle_l1_sysreg(ctx, ctx->esr))
+        return true;
+
+    /* Keep non-VM EL1 children (winload/hvloader) consistent with NV2 ID regs
+     * and service HFGWTR_EL2 VBAR_EL1/SCTLR_EL1 vector-tracking traps. */
+    if (hv_nv2_cpu_armed()) {
+        if (is_read && reg == SYSREG_ISS(sys_reg(3, 1, 0, 0, 0))) {
+            if (rt < 31)
+                regs[rt] = hv_nv2_read_ccsidr_pub(false);
+            return true;
+        }
+        if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 12, 0, 0))) {
+            msr(VBAR_EL12, rt < 31 ? regs[rt] : 0);
+            sysop("isb");
+            hv_track_t8142_undef_vector(ctx);
+            return true;
+        }
+        if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 1, 0, 0))) {
+            msr(SCTLR_EL12, rt < 31 ? regs[rt] : 0);
+            sysop("isb");
+            hv_track_t8142_undef_vector(ctx);
+            return true;
+        }
+        if (is_read &&
+            FIELD_GET(ESR_ISS_MSR_OP0, reg) == 3 &&
+            FIELD_GET(ESR_ISS_MSR_OP1, reg) == 0 &&
+            FIELD_GET(ESR_ISS_MSR_CRn, reg) == 0 &&
+            FIELD_GET(ESR_ISS_MSR_CRm, reg) >= 1 &&
+            FIELD_GET(ESR_ISS_MSR_CRm, reg) <= 7) {
+            if (rt < 31)
+                regs[rt] = hv_nv2_idreg((unsigned)FIELD_GET(ESR_ISS_MSR_CRm, reg),
+                                        (unsigned)FIELD_GET(ESR_ISS_MSR_OP2, reg));
+            return true;
+        }
+    }
 
     /*
      * Direct TALL1 traps and pre-rewritten HVC sites must reach the same
@@ -7036,10 +7553,23 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     return false;
 }
 
-static bool hv_handle_smc(struct exc_info *ctx) {
+static bool hv_handle_aura_call(struct exc_info *ctx) {
     if (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
+    }
+    if (ctx->regs[0] == HV_NV2_CTL_MAGIC) {
+        if (ctx->regs[1] == HV_NV2_CTL_OP_QUERY) {
+            ctx->regs[0] = HV_NV2_CTL_ACK;
+            ctx->regs[1] = hv_nv2_query_caps();
+            return true;
+        }
+        if (ctx->regs[1] == HV_NV2_CTL_OP_DISARM) {
+            bool ok = hv_nv2_cpu_disarm();
+            ctx->regs[0] = HV_NV2_CTL_ACK;
+            ctx->regs[1] = ok ? 0 : 1;
+            return true;
+        }
     }
     if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()) {
         u64 output = 0;
@@ -7120,6 +7650,12 @@ static bool hv_handle_smc(struct exc_info *ctx) {
         return true;
     }
 #endif
+    return false;
+}
+
+static bool hv_handle_smc(struct exc_info *ctx) {
+    if (hv_handle_aura_call(ctx))
+        return true;
     printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
     bool handled_smc = hv_handle_psci_smc(ctx);
     return handled_smc;
@@ -7517,11 +8053,11 @@ void hv_guest_diag_report(void)
                HV_GDIAG_DELTA(timer_reflect), HV_GDIAG_DELTA(timer_unrouted_mask),
                HV_GDIAG_DELTA(virq_exit), cur.cntp_ctl, late >= 0 ? "late" : "due",
                (u64)(late >= 0 ? late : -late) / freq_ms, cur.cntv_ctl);
-        if (chip_id == T8152)
+        if (hv_t8152_gic())
             hv_t8152_gdiag_line(cpu, &cur, last, freq_ms);
         *last = cur;
     }
-    if (chip_id == T8152)
+    if (hv_t8152_gic())
         hv_t8152_gdiag_global();
 }
 
@@ -7645,7 +8181,8 @@ static void hv_exc_exit(struct exc_info *ctx)
     /* reenable PMU counters */
     if (cpu_features->apple_sysregs_unlocked)
         reg_set(SYS_IMP_APL_PMCR0, PERCPU(exc_entry_pmcr0_cnt));
-    msr(CNTVOFF_EL2, stolen_time);
+    if (!hv_nv2_cpu_in_vm())
+        msr(CNTVOFF_EL2, stolen_time);
     hv_el2_lock_released();
     spin_unlock(&bhl);
     hv_maybe_exit();
@@ -7718,6 +8255,8 @@ static bool hv_handle_wfx(struct exc_info *ctx)
     hv_windows_mtp_poll();
     /* I1: the T8152 MTP keyboard, the same way (1 ms floor, one servicer, no SPI driven here). */
     hv_input_idle_poll();
+    if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
+        return true;
     if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF))) {
         /*
          * Bound the wait.  A virtual interrupt does not end a WFI executed at
@@ -7744,6 +8283,8 @@ static bool hv_handle_wfx(struct exc_info *ctx)
          * the change detection actually happens, because an idle guest exits
          * here constantly and a busy one does not need watching as closely. */
         hv_arm_wfi_wake();
+        if (hv_nv2_cpu_in_vm())
+            hv_nv2_child_sync_tick();
         cpu_wfi_stateless();
     }
 
@@ -7776,12 +8317,14 @@ void hv_exc_sync(struct exc_info *ctx)
      * Falls through to the full path whenever a rendezvous is pending, on an
      * actual UNDEF (ESR_EL12 == 0x02000000), or on any unrecognized opcode.
      */
-    if (chip_id == T8142 && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested()) {
+    if (chip_id == T8142 && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested() &&
+        !hv_nv2_cpu_in_vm()) {
         u64 esr = hv_get_esr();
         if (FIELD_GET(ESR_EC, esr) == ESR_EC_HVC) {
             u32 imm = esr & 0xffff;
-            if (imm == HV_T8142_UNDEF_HVC_IMM && t8142_undef_vec_count &&
-                mrs(ESR_EL12) != 0x02000000) {
+            if (imm == HV_T8142_UNDEF_HVC_IMM && t8142_undef_vec_count) {
+                u64 esr12 = mrs(ESR_EL12);
+                if (esr12 != 0x02000000 && FIELD_GET(ESR_EC, esr12) != ESR_EC_MSR) {
                 u64 vec_va = hv_get_elr() - sizeof(u32);
                 u32 orig = 0;
                 for (u32 i = 0; i < t8142_undef_vec_count; i++) {
@@ -7800,6 +8343,7 @@ void hv_exc_sync(struct exc_info *ctx)
                         el1_sync_pass_cpu[smp_id()]++;
                     hv_wdt_breadcrumb('s');
                     return;
+                }
                 }
             } else if (imm >= HV_T8142_SITE_HVC_IMM_BASE && hv_gic_cpuif_active()) {
                 ctx->elr = hv_get_elr();
@@ -7827,12 +8371,72 @@ void hv_exc_sync(struct exc_info *ctx)
      */
     hv_track_t8142_undef_vector(ctx);
 
+    if (hv_nv2_cpu_in_vm()) {
+        u64 l1_ipa = 0;
+        enum hv_nv2_child_res nres = hv_nv2_handle_child_sync(ctx, &l1_ipa);
+        if (nres == HV_NV2_RESUME_NOADV || nres == HV_NV2_RESUME_ADV) {
+            if (nres == HV_NV2_RESUME_ADV)
+                ctx->elr += 4;
+            hv_set_elr(ctx->elr);
+            hv_set_spsr(ctx->spsr);
+            msr(SP_EL0, ctx->sp[0]);
+            msr(SP_EL1, ctx->sp[1]);
+            if (hv_nv2_cpu_in_vm() &&
+                (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq()))
+                hv_nv2_child_exit_async(ctx, 1);
+            if (hv_rendezvous_requested()) {
+                hv_exc_entry();
+                hv_exc_exit(ctx);
+                return;
+            }
+            hv_update_fiq(ctx);
+            hv_wdt_breadcrumb('s');
+            return;
+        }
+        if (nres == HV_NV2_EMULATE_L0) {
+            hv_exc_entry();
+            hv_wdt_breadcrumb('D');
+            bool emul_ok = hv_handle_dabort_ipa(ctx, l1_ipa);
+            if (emul_ok) {
+                hv_wdt_breadcrumb('+');
+                ctx->elr += 4;
+            } else {
+                hv_wdt_breadcrumb('-');
+                hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SYNC, NULL);
+            }
+            hv_exc_exit(ctx);
+            if (emul_ok && hv_nv2_cpu_in_vm() &&
+                (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq())) {
+                hv_nv2_child_exit_async(ctx, 1);
+                hv_update_fiq(ctx);
+            }
+            hv_wdt_breadcrumb('s');
+            return;
+        }
+    }
+
     bool handled = false;
     u32 ec = FIELD_GET(ESR_EC, ctx->esr);
 
     hv_guest_diag_note_sync(ctx, ec);
 
     switch (ec) {
+        case 0x1a: /* ESR_EC_ERET (FEAT_NV2 Virtual EL2 ERET trap) */
+            if (hv_nv2_cpu_in_vel2() && hv_nv2_handle_l1_eret(ctx)) {
+                hv_set_elr(ctx->elr);
+                hv_set_spsr(ctx->spsr);
+                msr(SP_EL0, ctx->sp[0]);
+                msr(SP_EL1, ctx->sp[1]);
+                if (hv_rendezvous_requested()) {
+                    hv_exc_entry();
+                    hv_exc_exit(ctx);
+                    return;
+                }
+                hv_update_fiq(ctx);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+            break;
         case ESR_EC_MSR:
             hv_wdt_breadcrumb('m');
             handled = hv_handle_msr_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr));
@@ -7866,7 +8470,9 @@ void hv_exc_sync(struct exc_info *ctx)
             if (FIELD_GET(ESR_ISS, ctx->esr) == 0 && (ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
                                                       ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL))
                 break;
-            handled = hv_handle_t8142_undef_trampoline(ctx) || hv_handle_smc(ctx);
+            handled = hv_handle_t8142_undef_trampoline(ctx) || hv_handle_aura_call(ctx) ||
+                      hv_nv2_handle_l1_hvc(ctx) ||
+                      (!hv_nv2_cpu_armed() && hv_handle_smc(ctx));
             break;
         case ESR_EC_IMPDEF:
             hv_wdt_breadcrumb('a');
@@ -7903,6 +8509,11 @@ void hv_exc_sync(struct exc_info *ctx)
         if (ec != ESR_EC_HVC)
             ctx->elr += 4;
         hv_set_elr(ctx->elr);
+        if (hv_nv2_cpu_in_vm() && ec == ESR_EC_WFI &&
+            (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq())) {
+            hv_nv2_child_exit_async(ctx, 1);
+            hv_set_elr(ctx->elr);
+        }
         /*
          * Republish the rest of the return state, not just ELR.
          *
@@ -7927,6 +8538,9 @@ void hv_exc_sync(struct exc_info *ctx)
         hv_set_spsr(ctx->spsr);
         msr(SP_EL0, ctx->sp[0]);
         msr(SP_EL1, ctx->sp[1]);
+        if (hv_nv2_cpu_in_vm() &&
+            (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq()))
+            hv_nv2_child_exit_async(ctx, 1);
         /*
          * This return path is invisible to hv_rendezvous(): hv_cpus_in_guest is
          * cleared only by hv_exc_entry() below, which we are about to skip.  A
@@ -8144,12 +8758,48 @@ void hv_exc_irq(struct exc_info *ctx)
 #endif
 
     /*
-     * T8152: a device line the AIC routed to this CPU becomes pending on this
-     * CPU's software interface; EVENT already acknowledged and auto-masked it,
-     * and the guest's completion unmasks it (hv_handle_t8152_gic_cpuif).  No
-     * list register and no ICH_MISR/EISR access: nothing on T8152 uses them.
+     * L2 VM active under FEAT_NV2: hardware GICv3 maintenance IRQs (type == 0)
+     * belong to L2's hardware LRs (handle stripped-HW deactivations silently,
+     * else exit L2 to L1 for PPI 25); physical AIC device IRQs raise on L1's
+     * software GICv3 CPUIF and exit L2 to L1's IRQ vector.
      */
-    if (chip_id == T8152 && hv_t8152_gic_owned()) {
+    if (hv_nv2_cpu_in_vm()) {
+        if (type == 0) {
+            if (hv_nv2_handle_child_maint_irq())
+                return;
+            hv_nv2_child_exit_async(NULL, 1);
+            hv_update_fiq(NULL);
+            return;
+        }
+        if (type == AIC_EVENT_TYPE_HW) {
+            u32 guest_irq;
+            if (!hv_usb_enabled()) {
+                guest_irq = hv_aic_alias_to_published(irq);
+            } else if (!hv_aic_alias_lookup_physical(irq, &guest_irq)) {
+                aic_set_mask(irq, true);
+                t8152_unowned_irq(irq);
+                return;
+            } else {
+                hv_usb_note_irq(irq);
+            }
+            if (!hv_vgic3_spi_enabled(guest_irq)) {
+                aic_set_mask(irq, true);
+                return;
+            }
+            hv_t8152_gic_raise(smp_id(), guest_irq);
+            hv_nv2_child_exit_async(NULL, 1);
+            hv_update_fiq(NULL);
+        }
+        return;
+    }
+
+    /*
+     * Trap-all software GICv3 CPU interface (T8152 and T8142 trap-all/NV2): a
+     * device line the AIC routed to this CPU becomes pending on this CPU's
+     * software interface; EVENT already acknowledged and auto-masked it, and
+     * the guest's completion unmasks it (hv_handle_t8152_gic_cpuif).
+     */
+    if (hv_t8152_gic_owned()) {
         if (type == AIC_EVENT_TYPE_HW) {
             /*
              * D4 (launches with --windows-usb only, hv_usb_enabled): only a line the carrier
@@ -8170,6 +8820,10 @@ void hv_exc_irq(struct exc_info *ctx)
                 return;
             } else {
                 hv_usb_note_irq(irq);
+            }
+            if (!hv_vgic3_spi_enabled(guest_irq)) {
+                aic_set_mask(irq, true);
+                return;
             }
             if (!gic_cpuif_aic_logged[smp_id()]) {
                 gic_cpuif_aic_logged[smp_id()] = true;
@@ -8338,19 +8992,37 @@ void hv_exc_fiq(struct exc_info *ctx)
     hv_guest_diag_note_fiq();
     hv_maybe_exit();
 
-    //
-    // windows-native-aic: the stale TODO that used to sit here ("inject the FIQ to the
-    // guest as an IRQ if vGIC is enabled") is done, but NOT in this function -- the
-    // CNTP_CTL_EL0/CNTV_CTL_EL0 reads immediately below are m1n1's OWN internal
-    // periodic tick (hv_arm_tick(), HV_TICK_RATE/HV_SLOW_TICK_RATE in hv.c) and the
-    // host-debugger HV_VTIMER proxy event, not the guest's virtualized timer. The
-    // guest's virtualized CNTP/CNTV (CNTx_CTL_EL02) FIQ-to-synthetic-EVENT reflection
-    // lives in hv_update_fiq() (called via hv_exc_exit() at the bottom of this
-    // function, and directly for the non-interruptible-CPU fast path below) -- see
-    // docs/windows-native-aic.md "Timer re-arm handshake".
-    //
+    /*
+     * L2 VM active under FEAT_NV2: check L1's multiplexed EL2 timer, L2's EL1
+     * timers, and pending L1 SGIs/IRQs BEFORE touching Aura's host tick.
+     */
+    if (hv_nv2_cpu_in_vm()) {
+        if (cpu_features->fast_ipi && !hv_rendezvous_requested() &&
+            (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING)) {
+            msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+            sysop("isb");
+            hv_el2_cause(HV_EL2_IRQ);
+        }
+        bool maint_handled = false;
+        bool maint_exit = hv_nv2_child_check_maint_fiq(&maint_handled);
+        if (maint_exit || hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()) {
+            hv_nv2_child_exit_async(NULL, 1);
+            hv_update_fiq(NULL);
+            /* If Aura's restored host tick is not due and no rendezvous/switch, return to L1. */
+            if (!hv_mask_pending_tick()) {
+                if (!hv_rendezvous_requested() && hv_want_cpu == -1 && !(mrs(ISR_EL1) & 0x40))
+                    return;
+            } else {
+                tick = true;
+                hv_el2_cause(HV_EL2_TICK);
+            }
+        } else if (maint_handled && !hv_mask_pending_tick() && !hv_rendezvous_requested() &&
+                   hv_want_cpu == -1 && !(mrs(ISR_EL1) & 0x40)) {
+            return;
+        }
+    }
 
-    if (hv_mask_pending_tick()) {
+    if (!tick && hv_mask_pending_tick()) {
         tick = true;
         hv_el2_cause(HV_EL2_TICK);
     }
@@ -8421,8 +9093,10 @@ void hv_exc_fiq(struct exc_info *ctx)
         hv_update_fiq(ctx);
         /* G6-S: one bounded band of a flip in flight, unlocked (two loads when there is none). */
         hv_scanout_work(HV_SCANOUT_FAST_ROWS);
-        if (tick)
+        if (tick) {
             hv_arm_tick(true);
+            hv_nv2_child_sync_tick();
+        }
         return;
     }
 
@@ -8441,6 +9115,7 @@ void hv_exc_fiq(struct exc_info *ctx)
         } else {
             hv_arm_tick(true);
         }
+        hv_nv2_child_sync_tick();
     }
 
     if (mrs(CNTV_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
@@ -8546,6 +9221,10 @@ void hv_exc_serr(struct exc_info *ctx)
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     hv_native_aic_exception_entry();
 #endif
+    if (hv_nv2_cpu_in_vm()) {
+        hv_nv2_child_exit_async(NULL, 3);
+        return;
+    }
     hv_wdt_breadcrumb('E');
     HV_GUEST_DIAG_INC(serror);
     /*

@@ -725,7 +725,8 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                             HV_WINDOWS_CAPS2_GPU_G2 | HV_WINDOWS_CAPS2_SCANOUT |
                             HV_WINDOWS_CAPS2_T8152_POLICY | HV_WINDOWS_CAPS2_T8152_LIVE_CPUS |
                             HV_WINDOWS_CAPS2_T8152_WFE_PLACEMENT |
-                            HV_WINDOWS_CAPS2_T8152_ACTLR_ARCH | HV_WINDOWS_CAPS2_T8152_GIC_TRAPALL;
+                            HV_WINDOWS_CAPS2_T8152_ACTLR_ARCH | HV_WINDOWS_CAPS2_T8152_GIC_TRAPALL |
+                            HV_WINDOWS_CAPS2_NESTED_EL2;
 #else
             reply->retval = 0;
 #endif

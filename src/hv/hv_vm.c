@@ -14,6 +14,9 @@
 #include "types.h"
 #include "uartproxy.h"
 #include "utils.h"
+#ifdef AURA_WINDOWS
+#include "windows/hv_nv2.h"
+#endif
 
 extern uint64_t ram_base;
 
@@ -509,6 +512,71 @@ bool hv_pt_is_ram(u64 ipa)
     return ipa < BIT(vaddr_bits) && IS_HW(hv_pt_walk(ipa));
 }
 
+bool hv_pt_is_hw_writable(u64 ipa)
+{
+    if (ipa >= BIT(vaddr_bits))
+        return false;
+    u64 idx = ipa >> VADDR_L1_OFFSET_BITS;
+    u64 *l2;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_Ltop[idx];
+        if (!L1_IS_TABLE(l1d))
+            return false;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    } else {
+        l2 = hv_Ltop;
+    }
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_TABLE(l2d))
+        return IS_HW(l2d) && ((l2d & PTE_S2AP_RW) == PTE_S2AP_RW);
+    u64 l3d = ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
+    return IS_HW(l3d) && ((l3d & PTE_S2AP_RW) == PTE_S2AP_RW);
+}
+
+bool hv_pt_l2_is_hw_block(u64 ipa, bool *writable_out)
+{
+    if (ipa >= BIT(vaddr_bits))
+        return false;
+    u64 idx = ipa >> VADDR_L1_OFFSET_BITS;
+    u64 *l2;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_Ltop[idx];
+        if (!L1_IS_TABLE(l1d))
+            return false;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    } else {
+        l2 = hv_Ltop;
+    }
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_HW_BLOCK(l2d))
+        return false;
+    if (writable_out)
+        *writable_out = (l2d & PTE_S2AP_RW) == PTE_S2AP_RW;
+    return true;
+}
+
+u32 hv_pt_hw_memattr(u64 ipa)
+{
+    if (ipa >= BIT(vaddr_bits))
+        return 0xfU;
+    u64 idx = ipa >> VADDR_L1_OFFSET_BITS;
+    u64 *l2;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_Ltop[idx];
+        if (!L1_IS_TABLE(l1d))
+            return 0xfU;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    } else {
+        l2 = hv_Ltop;
+    }
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_TABLE(l2d))
+        return IS_HW(l2d) ? (u32)((l2d >> 2) & 0xfU) : 0xfU;
+    u64 l3d =
+        ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
+    return IS_HW(l3d) ? (u32)((l3d >> 2) & 0xfU) : 0xfU;
+}
+
 int hv_pt_set_writable(u64 ipa, bool writable)
 {
     ipa &= ~MASK(VADDR_L3_OFFSET_BITS);
@@ -534,9 +602,6 @@ int hv_pt_set_writable(u64 ipa, bool writable)
 
 u64 hv_translate(u64 addr, bool s1, bool w, u64 *par_out)
 {
-    if (!(mrs(SCTLR_EL12) & SCTLR_M))
-        return addr; // MMU off
-
     return hv_translate_el(addr, s1, w, FIELD_GET(SPSR_M, hv_get_spsr()) >> 2, par_out);
 }
 
@@ -548,8 +613,22 @@ u64 hv_translate(u64 addr, bool s1, bool w, u64 *par_out)
  */
 u64 hv_translate_el(u64 addr, bool s1, bool w, u64 el, u64 *par_out)
 {
-    if (!(mrs(SCTLR_EL12) & SCTLR_M))
-        return addr; // MMU off
+    if (!(mrs(SCTLR_EL12) & SCTLR_M)) {
+#ifdef AURA_WINDOWS
+        if (!s1 && hv_nv2_cpu_in_vm()) {
+            u64 sw_out = 0;
+            if (hv_nv2_translate_l2_va_sw(addr, false, w, (int)el, &sw_out)) {
+                if (par_out)
+                    *par_out = sw_out & PAR_PA;
+                return sw_out;
+            }
+            if (par_out)
+                *par_out = PAR_F;
+            return 0;
+        }
+#endif
+        return addr; // MMU off (identity-mapped L1 or Stage-1-only request)
+    }
 
     u64 save = mrs(PAR_EL1);
 
@@ -591,7 +670,7 @@ u64 hv_translate_el(u64 addr, bool s1, bool w, u64 el, u64 *par_out)
     }
 
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152)
+    if (chip_id == T8152 || chip_id == T8142)
         sysop("isb");
 #endif
     u64 par = mrs(PAR_EL1);
@@ -600,6 +679,16 @@ u64 hv_translate_el(u64 addr, bool s1, bool w, u64 el, u64 *par_out)
     msr(PAR_EL1, save);
 
     if (par & PAR_F) {
+#ifdef AURA_WINDOWS
+        if (hv_nv2_cpu_in_vm()) {
+            u64 sw_out = 0;
+            if (hv_nv2_translate_l2_va_sw(addr, s1, w, el, &sw_out)) {
+                if (par_out)
+                    *par_out = sw_out & PAR_PA;
+                return sw_out;
+            }
+        }
+#endif
         dprintf("hv_translate(0x%lx, %d, %d): fault 0x%lx\n", addr, s1, w, par);
         return 0; // fault
     } else {
@@ -1377,7 +1466,7 @@ bool hv_emulate_pt_store(struct exc_info *ctx, u64 far, u64 ipa, u64 *bytes)
     return true;
 }
 
-bool hv_handle_dabort(struct exc_info *ctx)
+bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
 {
     hv_wdt_breadcrumb('0');
     u64 esr = hv_get_esr();
@@ -1389,7 +1478,10 @@ bool hv_handle_dabort(struct exc_info *ctx)
 
     dprintf("hv_handle_abort(): stage 1 0x%0lx -> 0x%lx\n", far, ipa);
 
-    if (par & PAR_F) {
+    if (ipa_override != ~0ULL) {
+        ipa = ipa_override;
+        par &= ~PAR_F;
+    } else if (par & PAR_F) {
         printf("HV: stage 1 translation failed at VA 0x%0lx\n", far);
         return false;
     }
@@ -1584,4 +1676,9 @@ bool hv_handle_dabort(struct exc_info *ctx)
     hv_wdt_breadcrumb('9');
 
     return true;
+}
+
+bool hv_handle_dabort(struct exc_info *ctx)
+{
+    return hv_handle_dabort_ipa(ctx, ~0ULL);
 }

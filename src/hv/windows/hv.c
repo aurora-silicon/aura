@@ -287,16 +287,26 @@ void hv_safe_reset(const char *why)
     flush_and_reboot();
 }
 
+static bool hv_windows_soft_gic_auto;
+
 int hv_windows_configure(u64 flags)
 {
     if (hv_windows_initialized ||
         ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && !(flags & HV_WINDOWS_CPUFREQ)) ||
         flags & ~(HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_FB_SHADOW | HV_WINDOWS_SERIAL_CAPTURE |
                   HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ | HV_WINDOWS_TSO |
+                  HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL |
                   HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
                   HV_WINDOWS_T8152_AHCI |
                   HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT | HV_WINDOWS_T8152_SCANOUT))
         return -1;
+    if ((flags & (HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL)) && chip_id != T8142)
+        return -1;
+    bool soft_gic_auto = false;
+    if ((flags & HV_WINDOWS_NESTED_EL2) && !(flags & HV_WINDOWS_SOFT_GIC_TRAPALL)) {
+        flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
+        soft_gic_auto = true;
+    }
     if ((flags & (HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
                   HV_WINDOWS_T8152_AHCI | HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT |
                   HV_WINDOWS_T8152_SCANOUT)) &&
@@ -349,6 +359,7 @@ int hv_windows_configure(u64 flags)
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
         return -1;
     hv_windows_flags = flags;
+    hv_windows_soft_gic_auto = soft_gic_auto;
     hv_t8152_fast_ipi = flags & HV_WINDOWS_T8152_FAST_IPI;
     hv_t8152_wfi = flags & HV_WINDOWS_T8152_WFI;
     if (flags & HV_WINDOWS_T8152_AHCI)
@@ -416,6 +427,25 @@ bool hv_windows_cpufreq_owned(void)
 bool hv_windows_tso_enabled(void)
 {
     return (hv_windows_flags & HV_WINDOWS_TSO) != 0;
+}
+
+bool hv_windows_nested_el2_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_NESTED_EL2) != 0;
+}
+
+void hv_windows_disable_nested_el2(void)
+{
+    hv_windows_flags &= ~HV_WINDOWS_NESTED_EL2;
+    if (hv_windows_soft_gic_auto) {
+        hv_windows_flags &= ~HV_WINDOWS_SOFT_GIC_TRAPALL;
+        hv_windows_soft_gic_auto = false;
+    }
+}
+
+bool hv_windows_soft_gic_trapall_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_SOFT_GIC_TRAPALL) != 0;
 }
 
 bool hv_windows_guest_entered(void)
@@ -745,6 +775,11 @@ int hv_init(void)
     // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
     if (display_is_external && display_start_dcp() >= 0)
         display_shutdown(DCP_QUIESCED);
+    // On T8142, cleanly stop any non-proxy USB CDC gadget and park its DWC3
+    // reset+clamped on DUMMY in host USB2 state before restoring HPM IRQs and
+    // handing control to Mu/Windows.
+    if (chip_id == T8142)
+        usb_release_non_proxy_for_guest(uartproxy_iodev);
     // reenable hpm interrupts for the guest for unused iodevs.  Not on T8152:
     // USB is withheld from the guest there, and nothing may write to the
     // USB-C port controllers.
@@ -761,6 +796,7 @@ int hv_init(void)
     hv_wdt_init();
 
     hv_pt_init();
+    hv_nv2_init();
     if (hv_map_hook(0, handle_zero_page_read, 0x4000) < 0) {
         printf("HV: failed to map Windows zero-page probe hook\n");
         return -1;
@@ -1958,6 +1994,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     printf("HV: Entering guest at %p (x0=0x%lx)\n", entry, regs[0]);
     /* G5b: the once-a-minute status (GPU SUM) counts guest-run time from here. */
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
+    hv_nv2_cpu_arm();
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
@@ -1987,7 +2024,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     return status;
 }
 
-static void hv_init_secondary(struct hv_secondary_info_t *info)
+static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
 {
     if (cpu_features->apple_sysregs_unlocked)
         gxf_init();
@@ -2053,6 +2090,8 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
         printf("HV: T8142: deferring secondary EL2 host tick during Mu/NVMe bring-up\n");
     else
         hv_arm_tick(true);
+    if (arm_nv2)
+        hv_nv2_cpu_arm();
 }
 
 /*
@@ -2152,7 +2191,8 @@ int hv_start_secondary(int cpu, void *entry, u64 regs[4])
     if (ret)
         goto setup_failed;
     iodev_console_flush();
-    ret = smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);
+    ret = smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info,
+                    (u64)hv_nv2_cpu_in_vel2(), 0, 0);
     if (!ret)
         ret = smp_wait(cpu, NULL);
     if (ret)
@@ -2762,6 +2802,7 @@ void hv_tick(struct exc_info *ctx)
     hv_report_t8142_process(ctx);
     hv_report_t8142_gic_activity();
     hv_report_t8142_el2_acct();
+    hv_nv2_report();
     /* Bounded, non-allocating mailbox fallback for a guest that never idles.
      * The primary servicer runs in the unlocked WFI path. */
     hv_fatal_stage(HV_FATAL_STAGE_MTP);

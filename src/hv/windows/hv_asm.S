@@ -120,6 +120,40 @@ _hv_return:
 .type _v_hv_sync, @function
 _v_hv_sync:
     msr pan, #0
+    /*
+     * FEAT_NV2 fast-path ERET gate: when L1 at virtual EL2 executes a plain
+     * ERET (ESR_EL2 == 0x6a000000) returning to itself (EL2t/EL2h -> EL1t/EL1h)
+     * or its own VHE userspace (EL0t with vHCR.{E2H,TGE}), complete in
+     * registers without spilling the full exception frame. Child/L2 entries
+     * fall through to hv_exc_sync -> hv_nv2_handle_l1_eret.
+     * Non-NV2 boots never produce EC 0x1a, so cost is one MRS + CMP + B.NE.
+     */
+    stp x0, x1, [sp, #-16]!
+    mrs x0, esr_el2
+    mov x1, #0x6a000000
+    cmp x0, x1
+    b.ne 9f
+    mrs x0, S3_5_C4_C0_0            // SPSR_EL12
+    tst x0, #0x10                   // AArch32 target: slow path
+    b.ne 9f
+    and x1, x0, #0xf
+    cbz x1, 2f                      // EL0t
+    cmp x1, #8                      // EL2t/EL2h: local return
+    b.lo 9f
+    cmp x1, #9
+    b.hi 9f
+    sub x0, x0, #4
+    b 3f
+2:  mrs x1, S3_4_C2_C2_0            // VNCR_EL2
+    ldr x1, [x1, #0x78]             // V_HCR
+    tbz x1, #27, 9f                 // TGE
+    tbz x1, #34, 9f                 // E2H
+3:  msr spsr_el2, x0
+    mrs x0, S3_5_C4_C0_1            // ELR_EL12
+    msr elr_el2, x0
+    ldp x0, x1, [sp], #16
+    eret
+9:  ldp x0, x1, [sp], #16
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!
     bl _hv_entry
