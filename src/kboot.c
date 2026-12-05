@@ -12883,7 +12883,7 @@ static int dt_t6050_isp_transaction(void)
 static int dt_set_isp_dapf(void)
 {
     int isp = dt_isp_node();
-    if (isp < 0)
+    if (isp < 0 || fdt_getprop(dt, isp, "apple,dapf-ranges", NULL))
         return 0;
     const char *status = fdt_getprop(dt, isp, "status", NULL);
     if (status && strcmp(status, "okay") && strcmp(status, "ok"))
@@ -12954,7 +12954,7 @@ static int dt_set_isp(void)
     /* Trees with firmware placeholders fill them in dt_set_isp_fwdata() without asc-firmware. */
     if (dt_isp_has_placeholders()) {
         if (!dt_set_isp_fwdata())
-            return 0;
+            goto replay;
         int resv = fdt_path_offset(dt, "/reserved-memory");
         static const char *const placeholders[] = {"isp-firmware-text", "isp-firmware-data"};
         for (unsigned int i = 0; resv >= 0 && i < ARRAY_SIZE(placeholders); i++) {
@@ -12966,11 +12966,11 @@ static int dt_set_isp(void)
     } else if (isp_is_isp17a() && isp_get_heap(&heap_phys, &heap_iova, &heap_size)) {
         /* An ISP17a that isp_init() did not bring up has no firmware to reserve. */
         if (!dt_set_isp_fwdata())
-            return 0;
+            goto replay;
     } else if (!dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false,
                                         isp_iova_base()) &&
                !dt_set_isp_fwdata()) {
-        return 0;
+        goto replay;
     }
 
     int node = dt_isp_node();
@@ -12979,6 +12979,11 @@ static int dt_set_isp(void)
     printf("FDT: ISP firmware or heap not reserved, disabling the ISP\n");
     if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
         return -1;
+    return 0;
+
+replay:
+    if (dt_set_isp_dapf())
+        printf("FDT: ISP DART address filter handoff failed\n");
     return 0;
 }
 
@@ -15966,8 +15971,6 @@ int kboot_prepare_dt(void *fdt)
      */
     if (dt_disable_t8132_absent_isp(dt))
         printf("FDT: T8132 absent-ISP rule failed; the ISP nodes stay as the tree has them\n");
-    if (dt_set_isp_dapf())
-        printf("FDT: ISP DART address filter handoff failed\n");
     if (dt_set_isp())
         return -1;
     dt_set_j713_isp();
