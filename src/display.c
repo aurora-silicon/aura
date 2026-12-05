@@ -1325,9 +1325,11 @@ int display_init(void)
 
     if (chip_id == T8140 || chip_id == T8132 ||
         (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP")) ||
-        /* J575c: iBoot leaves the internal DCP running with no panel and a dummy framebuffer;
-         * the T6041 display handoff gives it to the kernel as iBoot left it. */
-        (chip_id == T6041 && adt_is_compatible(adt, 0, "J575cAP"))) {
+        /* The M4 Pro/Max display block (ADT disp0 "disp0,t604x") without a panel (disp0
+         * external: J575c, J773s): iBoot leaves the internal DCP running with no panel and a dummy
+         * framebuffer, and aura's DCP code has no interface for this block's firmware; the T6041
+         * display handoff gives the external processors to the kernel as iBoot left them. */
+        (display_is_external && adt_is_compatible(adt, node, "disp0,t604x"))) {
         printf("display: preserving inherited display (%ldx%ld)\n", cur_boot_args.video.width,
                cur_boot_args.video.height);
         return 0;
