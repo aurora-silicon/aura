@@ -51,18 +51,14 @@ struct sptm_virt_placement {
 #define SPTM_VIRT_SAMPLE       BIT(7) /* sample the guest's PC until its XNU entry */
 #define SPTM_VIRT_S2R_MEM      BIT(8) /* T6050: also hook the MCC and the coprocessor DARTs */
 /* bit 9 is AURA_AURACTL in the feat/auractl runner; left free here so the two never clash */
-#define SPTM_VIRT_CTL_DCC BIT(10) /* arm auractl's DCC transport (MDCR_EL2.TDCC) at boot */
+#define SPTM_VIRT_CTL_DCC   BIT(10) /* arm auractl's DCC transport (MDCR_EL2.TDCC) at boot */
+#define SPTM_VIRT_SEP       BIT(11) /* record the SEP mailbox and its OOL buffers (debug only) */
+#define SPTM_VIRT_ANE_TRACE BIT(12) /* bounded ANE, ANE DART and AIC trace from the ADT */
 /* sptm_virt_s2r_cp_ansx, with COPROC on T6050 */
 #define S2R_CP_ANSX_SART  BIT(0) /* sart-ans reg[0-2], first page each */
 #define S2R_CP_ANSX_NVME  BIT(1) /* the NVMe BAR's first page (reg[9]) */
 #define S2R_CP_ANSX_AUS5  BIT(2) /* apcie0 reg[10-13], the AUS5 TOP/AON windows */
 #define S2R_CP_ANSX_QUIET BIT(3) /* with SART: don't record the NVMe per-I/O writes */
-
-/*
- * Code with no room left in .text or .init (each sits just under its next 64 KiB step). aura maps
- * [_base, _rodata_end) executable (memory.c), so .rodata can hold it.
- */
-#define AURA_XTEXT __attribute__((section(".rodata.xtext"), noinline))
 
 #ifdef SPTM_VIRT
 
@@ -105,6 +101,13 @@ void sptm_virt_enter(void) __attribute__((noreturn));
 
 /* A core coming out of reset while the guest is live (startup.c). */
 void sptm_virt_cpu_reset(void) __attribute__((noreturn));
+/* T8142 SMP bring-up: a reset core's progress marks, and the park before the proxy. */
+extern volatile u8 *sptm_smp_crumbs;
+void sptm_virt_crumb(u8 stage);
+void sptm_virt_crumb_fault(void);
+extern volatile int sptm_virt_parking_cpu;
+void sptm_virt_park_others(void);
+void sptm_virt_park_check(void);
 
 /* nv2.c: the last step of every guest entry on a core. */
 void sptm_virt_cpu_arm(void);

@@ -1,13 +1,14 @@
-# Virtualized SPTM under aura (M4 and later)
+# Virtualized SPTM under aura (M2 and later)
 
 aura can run macOS's own stock SPTM, TXM, the cL4 secure kernel with its exclaves, and XNU as a
 FEAT_NV2 guest at virtual EL2, with their guarded world (GXF and SPRR) running natively one
-level below aura's own GL2. macOS boots to the desktop this way on all six cores of a J700, and
-it suspends to RAM and wakes as it does natively. It is a development tool: aura sees every
-power-management access macOS makes, which is how the sleep sequence for Linux was recorded.
+level below aura's own GL2. macOS boots to the desktop this way on all cores (proven on J473 M2,
+J700, J713, J616c, and J815), and on supported SoCs it suspends to RAM and wakes as it does
+natively. For a step-by-step replication guide and host tether helper scripts, see
+[sptm-virt-macos-guest.md](sptm-virt-macos-guest.md).
 
 It is built only with `SPTM_VIRT=1` (which needs `CHAINLOADING=1`) and only does anything on a CPU
-with FEAT_NV2 and GXF (M4 and later), booted as a kcbz=0 Mach-O boot object
+with FEAT_NV2 and GXF (M2 and later), booted as a kcbz=0 Mach-O boot object
 (`docs/macho-boot-object.md`): iBoot then skips its
 own SPTM loader, leaves GXF and SPRR writable, and jumps to aura at EL2. aura's NV2 support is
 built only with `SPTM_VIRT=1` as well: other images, the Linux boot included, carry none of it.
@@ -66,6 +67,28 @@ the NVRAM writes. What differs from the J700:
 - TXM fails selector 45 with errno 78 on every boot (`AppleImage4: failed to set boot uuid in
   supervisor: 78`): this TXM has no handler for that request type. AppleImage4 logs it and carries
   on; it is not why a boot stops.
+
+### T8142 (J815, MacBook Air 15" M5) with macOS 27.2.1
+
+27.2.1 (26B131) boots to the login window on a J815 with exclaves (`AURA_KEEP_EXCLAVES`), the kernel
+`kernelcache.release.mac17g`. Its `XNU_QUIRKS` entry carries every J813 26A428 workaround, ported:
+each site's 48-instruction window, PC-relative immediates masked, matches exactly once in this
+kernelcache; the two twin PAC-key guards match twice and are paired in order. The fingerprint is
+the RO-zone branch, which T6041's kernelcache of the same release does not have. The workarounds
+were not taken out one by one as on the J616c; all of them were applied on every boot.
+
+### T6050 (K114s, MacBook Pro 14" M5 Pro) with macOS 27.2.1
+
+27.2.1 (26B8132, a K-board build) runs on a K114s to its desktop, with exclaves
+(`AURA_KEEP_EXCLAVES` and the IPSW's `Ap,cL4` bundle and ExclaveOS catalogs), the kernel
+`kernelcache.release.mac17j`. Its `XNU_QUIRKS` entry is the T8142 one ported the same way: every
+site's window matches exactly once (the PAC-key twins twice, paired in order), and the
+mix-and-match skip keeps its `b +0x22`, since the 0x24 words from the site on match too. The
+hides are the J815's. The proxy runs on KIS from the left-back port (`AURA_DEBUG_PORT=1`);
+XNU's console reaches it only with `AURA_XNU_SERIAL=uart0`, so set it or a booting guest looks
+silent. Without exclaves launchd dies with SIGILL after "Early boot complete" (`initproc exited
+-- exit reason namespace 2 subcode 0x4`). With `AURA_KEEP_WIFI` Wi-Fi comes up, and a USB NCM
+Ethernet on a visible port takes the same address as the K114s's Linux.
 
 The code:
 
@@ -129,6 +152,9 @@ the host's plan and the sleep path's discovery on real image sets (`SPTM_VIRT_IM
   managed window, below the fixed high-firmware regions (SAPT, the GPU handoff). SPTM's
   `region-id-24` is shortened to end below it and the carve-out is declared as a reserved region
   of its own (`sptm_virt_compute_layout`, unit-tested).
+  The host reserves 112 MiB for aura's own heap on J813 (`Mac17,3`, T8142) because the
+  padded EL2 boot object leaves a tighter carve-out. The default stays 128 MiB elsewhere.
+  `AURA_AURA_HEAP_MIB` can override either default.
 - SPTM's window starts above everything aura and iBoot left low (`sptm_virt_low_floor`). This is
   the native layout: physBase is the window's base, the images follow a 32 MiB phys slide that
   XNU frees to its VM, and iBoot's data regions (RTBuddySeg, SEPFW, SEPPatches, uStuff, preoslog)

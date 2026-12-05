@@ -66,6 +66,32 @@ void apply_rela(uint64_t base, struct rela_entry *rela_start, struct rela_entry 
     }
 }
 
+/*
+ * The packed relative relocations (SHT_RELR, aura-raw.ld). An even entry is the offset of a word
+ * to relocate; an odd one is a bitmap whose bits 1 to 63 select, in order, which of the 63 words
+ * from where the previous entry left off to relocate. Each word holds its link-time value, so the
+ * base is added once: start.S calls this once, after the image has moved to where it runs. Like
+ * apply_rela() it runs before the image is relocated, so it touches no globals.
+ */
+void apply_relr(uint64_t base, const uint64_t *relr_start, const uint64_t *relr_end)
+{
+    uint64_t *where = NULL;
+
+    for (const uint64_t *e = relr_start; e < relr_end; e++) {
+        if (!(*e & 1)) {
+            where = (uint64_t *)(base + *e);
+            *where++ += base;
+            continue;
+        }
+        uint64_t *word = where;
+        for (uint64_t bits = *e >> 1; bits; bits >>= 1, word++) {
+            if (bits & 1)
+                *word += base;
+        }
+        where += 63;
+    }
+}
+
 extern uint32_t _v_sp0_sync[], _v_sp0_irq[], _v_sp0_fiq[], _v_sp0_serr[];
 #ifdef SPTM_VIRT
 extern uint32_t _v_lower_sync[]; /* nv2_asm.S */
@@ -190,6 +216,7 @@ void _start_c(void *boot_args, void *base)
     u32 cpu_id = 0;
 
     memset64(_bss_start, 0, _bss_end - _bss_start);
+    smp_shared_init();
     boot_args_addr = (u64)boot_args;
     memcpy(&cur_boot_args, boot_args, sizeof(cur_boot_args));
     size_t command_capacity = cur_boot_args.revision == 1   ? CMDLINE_LENGTH_RV1
@@ -269,17 +296,24 @@ void _cpu_reset_c(void *stack)
     /* Under the virtualized SPTM a reset of any core (XNU's CPUSTART, idle power-down, sleep),
      * the boot core included, re-enters the guest through SPTM's reset vector. */
     if (sptm_virt_guest_live) {
+        sptm_virt_crumb(1);
         init_cpu();
+        sptm_virt_crumb(2);
         exception_initialize();
+        sptm_virt_crumb(3);
         sptm_virt_cpu_reset();
     }
 #endif
-    bool quiet = (chip_id == T8142 && !is_boot_cpu()) || smp_s2r_published();
+    /*
+     * A secondary comes through here with its MMU off, so its console writes skip the
+     * console lock and land in the middle of the boot CPU's "Starting CPU n..." line.
+     * The boot CPU reports each start (and the MPIDR it saw) once the core checks in,
+     * so secondaries stay off the console. Once the S2R mailbox is out, the OS owns
+     * the UART and the display, so the boot CPU stays quiet too.
+     */
+    bool quiet = !is_boot_cpu() || smp_s2r_published();
     if (!quiet) {
-        if (!is_boot_cpu())
-            uart_puts("RVBAR entry on secondary CPU");
-        else
-            uart_puts("RVBAR entry on primary CPU");
+        uart_puts("RVBAR entry on primary CPU");
 
         printf("\n  Stack base: %p\n", stack);
         printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));

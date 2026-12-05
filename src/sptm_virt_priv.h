@@ -18,7 +18,9 @@ extern volatile u64 sptm_virt_bss_canary;
 extern u64 sptm_virt_flags;
 extern u32 sptm_virt_cpu_entries[MAX_CPUS];
 int sptm_virt_layout(struct sptm_virt_layout *out);
+u64 sptm_virt_image_va_offset(void);
 void sptm_virt_cpu_enters_xnu(int cpu);
+void sptm_virt_usb_pump(void);
 extern u32 sptm_virt_wfi_watch;
 
 /* sptm_virt_gl.c */
@@ -83,6 +85,7 @@ bool sptm_virt_cl4_reflect(u64 *regs, u64 esr);
 /* sptm_virt_s2.c */
 extern volatile bool sptm_virt_rg_passthrough;
 void sptm_virt_s2_setup(void);
+bool sptm_virt_s2_admit(void);
 void sptm_virt_s2_enter_xnu(int cpu);
 void sptm_virt_ctrr_publish_rorgn(void);
 void sptm_virt_gpu_deadline(struct exc_info *ctx);
@@ -103,14 +106,21 @@ void sptm_virt_mmio_rw(u64 addr, u64 *val, bool write, int width);
 extern volatile bool sptm_virt_s2r_quiet;
 void sptm_virt_s2r_setup(bool cdc);
 void sptm_virt_s2r_wake(int cpu);
+bool sptm_virt_s2r_restarted_in_sleep(int cpu);
+extern u32 sptm_virt_s2r_early_s2;
+void sptm_virt_s2r_early_release(void);
 void sptm_virt_s2r_xnu_entry(int cpu, u64 target);
 void sptm_virt_s2r_note(struct exc_info *ctx, u64 addr, u64 val, bool write, int width);
 void sptm_virt_s2r_dump_tail(u64 n);
+void sptm_virt_s2r_dump_prio(u64 near, u64 far);
 void sptm_virt_s2r_wd_stopped(void);
 bool sptm_virt_s2r_wfi(u64 *regs, u64 esr);
 
 /* sptm_virt_gpu.c */
 void sptm_virt_gpu_setup(void);
+void sptm_virt_sep_setup(void);       /* sptm_virt_sep.c */
+bool sptm_virt_s2r_ring_ensure(void); /* sptm_virt_s2r.c */
+void sptm_virt_s2r_rec_raw(u64 pa, u64 val, u64 tag, bool write);
 
 #ifdef AURACTL
 /* auractl (sptm_virt_ctl.c, src/auractl_abi.h) */
