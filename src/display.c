@@ -1272,6 +1272,12 @@ int display_init(void)
 #endif
 
     if (chip_id == T8152) {
+        int disp = adt_path_offset(adt, "/arm-io/disp0");
+        if (disp >= 0 && !adt_getprop(adt, disp, "external", NULL)) {
+            display_is_external = false;
+            printf("display: T8152 internal panel, keeping iBoot framebuffer\n");
+            return 0;
+        }
         display_is_external = true;
         return display_init_t8152();
     }
