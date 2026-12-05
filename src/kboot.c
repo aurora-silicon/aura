@@ -9859,7 +9859,11 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
                                t8152_dcp_page, &dcpmap))
         bail("FDT: T8152 DCP: dart-dcp SID %u maps outside the firmware segments\n", T8152_DCP_SID);
 
-    const char *aliases[] = {"disp0", "disp0_piodma"};
+    const char *piodma_alias = kboot_t8142_disp0_piodma_alias(dt);
+    if (!piodma_alias)
+        bail("FDT: T8152 DCP: no disp0-piodma alias\n");
+
+    const char *aliases[] = {"disp0", piodma_alias};
     const u8 streams[] = {0, 16};
     struct j713_display_maps maps[2] = {
         {.segments = segments, .count = count},
@@ -9875,10 +9879,22 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
                 bail("FDT: T8152 DCP: SID %u maps segment %u partially\n", streams[n], i);
     }
 
+    enum fw_version fw = firmware_os_components();
+    if (fw == V_UNKNOWN || !fw_versions[fw].num_length)
+        bail("FDT: T8152 DCP: unknown OS firmware version (%s)\n", os_firmware.iboot);
+    const struct fw_version_info *ver = &fw_versions[fw];
+
     const char *uuid = adt_getprop(adt, nub, "uuid", &len);
-    if (!uuid || len != 37 || uuid[len - 1] ||
-        fdt_setprop_string(dt, fdt_path_offset(dt, "dcp"), "apple,firmware-uuid", uuid))
+    int dcp = fdt_path_offset(dt, "dcp");
+    if (!uuid || len != 37 || uuid[len - 1] || dcp < 0 ||
+        fdt_setprop_string(dt, dcp, "apple,firmware-uuid", uuid))
         bail("FDT: T8152 DCP: cannot publish the firmware UUID\n");
+    dcp = fdt_path_offset(dt, "dcp");
+    if (dcp < 0 || firmware_set_fdt(dt, dcp, "apple,firmware-version", ver))
+        bail("FDT: T8152 DCP: cannot publish the firmware version\n");
+    dcp = fdt_path_offset(dt, "dcp");
+    if (dcp < 0 || firmware_set_fdt(dt, dcp, "apple,firmware-compat", ver))
+        bail("FDT: T8152 DCP: cannot publish the firmware compat\n");
 
     if (dt_reserve_asc_firmware("/arm-io/dcp/iop-dcp-nub", NULL, "dcp", true, 0))
         bail("FDT: T8152 DCP: firmware reservation failed\n");
@@ -9915,9 +9931,10 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
     }
 
     if (dt_set_status_okay_iommu("dcp") || dt_set_status_okay_iommu("disp0") ||
-        dt_set_status_okay_iommu("disp0_piodma"))
+        dt_set_status_okay_iommu(piodma_alias))
         bail("FDT: T8152 DCP: could not enable the display nodes\n");
-    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s)\n", count, uuid);
+    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s, compat %s)\n", count, uuid,
+           ver->string);
     return 0;
 }
 
