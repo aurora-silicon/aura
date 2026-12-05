@@ -64,7 +64,10 @@ static void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
 
 def j873g_source():
     start = MAIN.index("static void j873g_debugport_check(void)")
-    return MAIN[start:MAIN.index("void aura_main(void)", start)]
+    end = MAIN.find("static bool j804_is_target(void)", start)
+    if end < 0:
+        end = MAIN.index("void aura_main(void)", start)
+    return MAIN[start:end]
 
 
 def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):

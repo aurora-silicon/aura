@@ -160,6 +160,14 @@ typedef enum {
     P_HV_WINDOWS_N1_ACQUIRE = 0xc84,
     /* 0xc85 is P_HV_WINDOWS_EXIT_SNAPSHOT on the capture-kit branch. */
     P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86,
+    P_HV_WINDOWS_GUEST_RAM = 0xc8c,
+    P_HV_WINDOWS_CAPS2 = 0xc8d,
+    P_HV_WINDOWS_AHCI = 0xc8e,
+    P_HV_WINDOWS_USB = 0xc87,
+    P_HV_WINDOWS_GPU = 0xc88,
+    P_HV_WINDOWS_INPUT = 0xc89,
+    P_HV_WINDOWS_TICK_CPU = 0xc8a,
+    P_HV_WINDOWS_SCANOUT = 0xc8b,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,
@@ -201,6 +209,9 @@ typedef enum {
      * opcode as m1n1's j813 tree. Keep in sync with proxyclient/aura/proxy.py. */
     P_HV_MAP_XFER = 0x1700,
 } ProxyOp;
+
+/* D5: P_REBOOT args[0] that resets even after an unconfirmed NVMe close ("FORCE"). */
+#define P_REBOOT_FORCE 0x4543524f46ULL
 
 #define S_OK     0
 #define S_BADCMD -1

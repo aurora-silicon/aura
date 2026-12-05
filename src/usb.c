@@ -790,11 +790,22 @@ static void usb_1_flush(void *dev)
 }
 #endif
 
+#ifdef AURA_WINDOWS
+/* G5b C-3: console output never waits for the host (iodev_console_write's only device write). */
+static ssize_t usb_0_write_nonblocking(void *dev, const void *buf, size_t count)
+{
+    return usb_dwc3_console_write(dev, CDC_ACM_PIPE_0, buf, count);
+}
+#endif
+
 struct iodev_ops iodev_usb_ops = {
     .can_read = usb_0_can_read,
     .can_write = usb_0_can_write,
     .read = usb_0_read,
     .write = usb_0_write,
+#ifdef AURA_WINDOWS
+    .write_nonblocking = usb_0_write_nonblocking,
+#endif
     .queue = usb_0_queue,
     .flush = usb_0_flush,
     .handle_events = usb_0_handle_events,
@@ -838,6 +849,10 @@ struct iodev iodev_usb_vuart = {
     .ops = &iodev_usb_sec_ops,
     .usage = 0,
     .lock = SPINLOCK_INIT,
+#ifdef AURA_WINDOWS
+    /* The vUART is the second CDC interface of the console's DWC3 (usb_iodev_vuart_setup). */
+    .console_controller = true,
+#endif
 };
 
 static int hpm_idx(char *hpm_path)

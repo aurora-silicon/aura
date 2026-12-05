@@ -18,7 +18,7 @@
 #define AIC_H
 #define UART_H
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
-typedef int32_t s32; typedef int64_t s64;
+typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
 #define UNUSED(x) ((void)(x))
 #define PACKED __attribute__((packed))
 #define BIT(x) (1ULL << (x))
@@ -42,6 +42,14 @@ static void usb_init(void) {}
 static void usb_iodev_init(void) {}
 static u64 get_ticks(void) { return 0; }
 static u64 ticks_to_msecs(u64 ticks) { return ticks; }
+static u64 ticks_to_usecs(u64 ticks) { return ticks; }
+static u64 timeout_calculate(u32 us) { return us; }
+static bool timeout_expired(u64 deadline) { (void)deadline; return true; }
+#define __SMP_H__
+#define MAX_CPUS 16
+static inline int smp_id(void) { return 0; }
+static inline bool hv_input_owns_vuart_rx(void) { return false; }
+#define mrs(reg) 0ULL
 static void write8(u64 address, u8 value) { (void)address; (void)value; }
 static bool model_enabled = true, model_ready = true, model_cdc;
 static bool hv_windows_serial_capture_enabled(void) { return model_enabled; }
@@ -96,6 +104,8 @@ static int hv_map_hook(u64 base, bool (*fn)(struct exc_info *,u64,u64*,bool,int)
     (void)base; (void)fn; (void)size; return 0;
 }
 #include "../../src/hv/hv_vuart.c"
+struct hv_guest_diag hv_guest_diag[MAX_CPUS];
+struct hv_vuart_diag hv_vuart_diag;
 
 int main(int argc, char **argv) {
     assert(argc == 4 || argc == 5);

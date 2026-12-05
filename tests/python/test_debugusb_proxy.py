@@ -345,6 +345,8 @@ def test_stage1_tells_the_next_stage_about_its_window(tmp_path):
 #include <stdio.h>
 #include <string.h>
 #define DEBUGUSB_PROXY
+#define T8152 0x8152
+static unsigned int chip_id;
 static struct { void *entry; } next_stage;
 static char image[16];
 static bool offered, stage1_chained;
@@ -405,7 +407,6 @@ static char *display_afk_var(void) { return NULL; }
 #endif
 typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
 static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
-static int chip_id;
 static bool stage1_recovery_window(void) { return false; }
 /* secboot.c: no image trailer, nothing enforced */
 static int secboot_check_chainload(void *data, size_t *size, char **vars, size_t *var_cnt,

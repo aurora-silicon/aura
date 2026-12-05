@@ -8,26 +8,36 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#include "hv/windows/gpu_t8152_admit.h"
+#include "hv/windows/hv_gpu.h"
 #include "libfdt/libfdt.h"
 
 extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
 
-struct gpu_profile {
-    const char *role, *uuid;
-    u32 text_size, patchbay;
-    u8 digest[32];
-};
+/* struct gpu_profile and struct gpu_tlv are shared with the carrier's admission port. */
 struct gpu_build {
     /* /chosen receipt the Linux driver maps to this build's InitData layout. */
     const char *receipt;
     struct gpu_profile profiles[2];
 };
-struct gpu_tlv {
-    char tag[5];
-    u32 size;
-    bool exclude;
-};
 #include "kboot_gpu_t8152_profile.h"
+
+/* The carrier's G0 admission (hv/windows/hv_gpu.c) checks the same J804 identities. */
+const struct gpu_profile *gpu_t8152_j804_profiles(void)
+{
+#if J804_GPU_PROFILES_AVAILABLE
+    static const struct gpu_profile profiles_j804[2] = {J804_GPU_PROFILES};
+    return profiles_j804;
+#else
+    return NULL; /* no private J804 profile in this build: the carrier's ADMIT refuses */
+#endif
+}
+
+const struct gpu_tlv *gpu_t8152_tlvs(u32 *count)
+{
+    *count = ARRAY_SIZE(tlvs);
+    return tlvs;
+}
 
 static const struct {
     const char *adt, *fdt, *name;
@@ -132,6 +142,38 @@ out:
     return valid;
 }
 
+/*
+ * The Windows carrier's G1 POWER claims two /chosen/memory-map slots of the live ADT for the rest
+ * of the boot (hv/windows/hv_gpu.h): the boot marker (the GPU firmware was started this boot) and
+ * the GPU-reachable pool its UAT context still points at.  iBoot leaves both zero, and only a
+ * reboot clears them.  A kernel booted from the same boot would start the GPU firmware a second
+ * time and could hand the pool out as normal RAM, so kboot refuses on T8152 while either is set,
+ * whether or not the device tree has a GPU node (dt_prepare_t8152() asks first).
+ */
+static bool gpu_session_slot_set(const char *name)
+{
+    int mm = adt_path_offset(adt, "/chosen/memory-map");
+    u32 len = 0;
+    const u64 *v = mm < 0 ? NULL : adt_getprop(adt, mm, name, &len);
+    if (!v || len != 16)
+        return false;
+    u64 w[2];
+    memcpy(w, v, sizeof(w));
+    return w[0] || w[1];
+}
+
+int kboot_t8152_gpu_session_check(void)
+{
+    if (gpu_session_slot_set(HV_GPU_BOOT_MARKER) || gpu_session_slot_set(HV_GPU_POOL_SLOT)) {
+        printf("FDT: the Windows carrier used this boot's GPU session (/chosen/memory-map/%s or "
+               "%s is set): the GPU firmware is running and its pool is reserved; reboot before "
+               "booting a kernel\n",
+               HV_GPU_BOOT_MARKER, HV_GPU_POOL_SLOT);
+        return -1;
+    }
+    return 0;
+}
+
 int dt_set_gpu_t8152(void *dt)
 {
     int gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
@@ -142,8 +184,9 @@ int dt_set_gpu_t8152(void *dt)
     int defaults = adt_path_offset(adt, "/defaults");
     int reserved = fdt_path_offset(dt, "/reserved-memory");
     u64 dram, dram_size, width, mode, vm;
+    /* J873g (0x24) and J804 (0x22): builds[] still has to name the images iBoot loaded. */
     if (gpu < 0 || chosen < 0 || sgx < 0 || defaults < 0 || reserved < 0 || chip_id != T8152 ||
-        board_id != 0x24 || !string_is(sgx, "compatible", "gpu,t8152") ||
+        (board_id != 0x24 && board_id != 0x22) || !string_is(sgx, "compatible", "gpu,t8152") ||
         !number(chosen, "dram-base", &dram) || !number(chosen, "dram-size", &dram_size) ||
         !dram_size || dram > UINT64_MAX - dram_size ||
         !number(defaults, "uat-vaddr-size", &width) || width != 43 ||

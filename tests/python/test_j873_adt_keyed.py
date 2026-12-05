@@ -35,6 +35,8 @@ typedef unsigned long u64;
 #pragma once
 #include "types.h"
 #include <stdio.h>
+#define T8152 0x8152
+extern u32 chip_id, board_id;
 u32 read32(u64 addr);
 void write32(u64 addr, u32 val);
 u32 mask32(u64 addr, u32 clear, u32 set);
@@ -57,7 +59,8 @@ bool adt_is_compatible(const void *adt, int node, const char *compat);
 int fake_getprop(int node, const char *name, void *out, u32 size);
 ''',
     "malloc.h": "#pragma once\n#include <stdlib.h>\n",
-    "smc.h": "#pragma once\nint smc_adt_function_reset(const char *path, u32 settle_ms);\n",
+    "smc.h": "#pragma once\nint smc_adt_function_reset(const char *path, u32 settle_ms);\n"
+             "int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms);\n",
     "spmi.h": "#pragma once\ntypedef struct spmi_dev spmi_dev_t;\n"
               "spmi_dev_t *spmi_init(const char *node);\nvoid spmi_shutdown(spmi_dev_t *dev);\n",
     "tps6598x.h": "#pragma once\n#include \"spmi.h\"\ntypedef struct tps tps6598x_dev_t;\n"
@@ -78,6 +81,7 @@ HARNESS = r'''
 #include "utils.h"
 
 void *adt = (void *)1;
+u32 chip_id = T8152, board_id = 0x24;
 
 /* Sparse MMIO: unset addresses read as 0; every access is counted. */
 #define NREG 512
@@ -195,6 +199,11 @@ int smc_adt_function_reset(const char *path, u32 settle_ms)
 {
     (void)path; (void)settle_ms;
     smc_resets++;
+    return 0;
+}
+int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms)
+{
+    (void)path; (void)name; (void)level; (void)settle_ms;
     return 0;
 }
 int tunables_apply_local(const char *path, const char *prop, u32 idx)

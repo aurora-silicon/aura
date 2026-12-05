@@ -107,8 +107,8 @@ def source_checks(exc, hv, hv_h, sources):
     need(uses == {EXC: 2}, 'the counter exists only in hv_exc.c: its definition and that one call')
     reports = {p: t.count('hv_report_tlbi_traps(') for p, t in sources.items() if 'hv_report_tlbi_traps(' in t}
     need(reports == {EXC: 1, HV: 1, 'src/hv/windows/hv.h': 1}, 'one definition, one declaration, one call')
-    start = function(hv, 'hv_start')
-    site = re.search(r'\n    \}\n(?:    /\*[^\n]*\*/\n)?    hv_report_tlbi_traps\(\);\n    return result \? result :', start)
+    start = function(hv, 'hv_start_session') if 'int hv_start_session(' in hv else function(hv, 'hv_start')
+    site = re.search(r'\n    \}\n(?:    /\*[^\n]*\*/\n)?    hv_report_tlbi_traps\(\);\n    (?:return result \? result :|int status = result \? result :)', start)
     need(start.count('hv_report_tlbi_traps();') == 1 and site is not None and
          start.index('int result = hv_join_cpus();') < start.index('printf("HV: All CPUs exited\\n");') < site.start(),
          'printed by the boot CPU in hv_start, after the join and after "HV: All CPUs exited", drained or not')

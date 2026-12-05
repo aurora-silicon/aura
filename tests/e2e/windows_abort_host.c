@@ -37,6 +37,9 @@ static u64 hv_translate(u64 a, bool b, bool c, void *d) { (void)b; (void)c; (voi
 static int uartproxy_run(struct uartproxy_msg_start *msg) { assert(bhl); (void)msg; return proxy_result; }
 static void print_regs(u64 *regs, int n) { (void)regs; (void)n; }
 static void flush_and_reboot(void) { abort(); }
+/* The carrier resets only through hv_safe_reset() (NVMe shutdown first). */
+static void hv_safe_reset(const char *why) __attribute__((noreturn));
+static void hv_safe_reset(const char *why) { (void)why; abort(); }
 static void hv_exit_guest(void) __attribute__((noreturn));
 static void hv_exit_guest(void) {
     assert(!bhl);
@@ -63,6 +66,16 @@ static bool hv_windows_mtp_stop(void) {
 }
 static void hv_windows_quarantine(void) { ++quarantined; hv_shutdown_failed = true; }
 static void hv_report_tlbi_traps(void) {}
+static void iodev_console_must_deliver(u32 ms) { (void)ms; }
+static bool hv_fatal_armed;
+static void hv_ahci_guest_exited(int status) { (void)status; }
+static void hv_input_guest_exited(int status) { (void)status; }
+static void hv_scanout_guest_exited(int status) { (void)status; }
+#define mrs(reg) 0ULL
+static void hv_windows_fatal_report(u64 *regs, const char *why, u64 par, const char *par_when)
+{
+    (void)regs; (void)why; (void)par; (void)par_when;
+}
 #include "production_abort.inc"
 
 static void reset_state(void) {

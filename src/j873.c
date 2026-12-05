@@ -12,10 +12,14 @@
  * them as plain DWC3 hosts. Every step checks its precondition first, so a
  * controller is either left as iBoot left it or fully set up.
  *
- * Nothing here is keyed on the board: each step runs only where the ADT describes the hardware it
- * drives (a T8152 usb-drd node at the controller's address, the port controller's node, the hub's
- * reset pin, the apcie layout), so a sibling T8152 board with the same blocks gets the same setup
- * and anything else is left alone.
+ * Nothing in the J873 path is keyed on the board: each step runs only where the ADT describes the
+ * hardware it drives (a T8152 usb-drd node at the controller's address, the port controller's node,
+ * the hub's reset pin, the apcie layout), so a sibling T8152 board with the same blocks gets the
+ * same setup and anything else is left alone.
+ *
+ * J804 (14-inch MacBook Pro M6) shares the SoC and this preparation: its
+ * left-rear (usb-drd1) and right (usb-drd3 on nub-spmi-a1) USB-C ports, N1,
+ * SD reader and internal PCIe are set up the same way.
  */
 
 #include "j873.h"
@@ -35,7 +39,9 @@ struct j873_usb {
     unsigned id;
     u64 aon, bank, gate, dart0, dart1, pipe, phy, evt, dwc;
     const char *hpm;
-    const char *hub; /* ADT node whose function-usb3hub_rst holds a hub behind this port in reset */
+    const char *spmi; /* the HPM's SPMI bus (default nub-spmi-a0) */
+    const char *hub;  /* ADT node whose function-usb3hub_rst holds a hub behind this port in reset */
+    const char *name;
 };
 
 /*
@@ -55,6 +61,7 @@ static const struct j873_usb j873_usb0 = {
     .evt = 0x402448000,
     .dwc = 0x402430000,
     .hpm = "/arm-io/nub-spmi-a0/hpm0",
+    .name = "usb-drd0",
 };
 
 static const struct j873_usb j873_usb[] = {
@@ -70,6 +77,7 @@ static const struct j873_usb j873_usb[] = {
         .evt = 0x40a448000,
         .dwc = 0x40a430000,
         .hpm = "/arm-io/nub-spmi-a0/hpm1",
+        .name = "usb-drd1",
     },
     {
         .id = 2,
@@ -85,6 +93,7 @@ static const struct j873_usb j873_usb[] = {
         /* J873g: function-usb3hub_rst = nub-gpio GPIO(0x27); iBoot leaves the
          * VL822 RESET# driven low. */
         .hub = "/arm-io/spi3/usb3hub-flash/usb3hub-fw",
+        .name = "usb-drd2",
     },
     {
         .id = 3,
@@ -98,6 +107,46 @@ static const struct j873_usb j873_usb[] = {
         .evt = 0x412448000,
         .dwc = 0x412430000,
         .hpm = "/arm-io/nub-spmi-a0/hpm3",
+        .name = "usb-drd3",
+    },
+};
+
+/*
+ * J804 (14-inch MacBook Pro M6): the left-rear port (usb-drd1, hpm1 on
+ * nub-spmi-a0) has J873's usb-drd1 registers (same SoC, ADT checked); the
+ * right port is usb-drd3 (hpm3 on nub-spmi-a1). ATC n power: AON 0x308290100
+ * + 0x40 n, gate AON + 0x20, PSD bank 0x303a14700 + 0x100 n (n = 0 is USB0,
+ * usb_t8152.c). USB0 stays the gadget console.
+ */
+static const struct j873_usb j804_usb[] = {
+    {
+        .id = 1,
+        .aon = 0x308290140,
+        .bank = 0x303a14800,
+        .gate = 0x308290160,
+        .dart0 = 0x40b020000,
+        .dart1 = 0x40b040000,
+        .pipe = 0x40a414000,
+        .phy = 0x40a418000,
+        .evt = 0x40a448000,
+        .dwc = 0x40a430000,
+        .hpm = "/arm-io/nub-spmi-a0/hpm1",
+        .name = "usb-drd1",
+    },
+    {
+        .id = 3,
+        .aon = 0x3082901c0,
+        .bank = 0x303a14a00,
+        .gate = 0x3082901e0,
+        .dart0 = 0x413020000,
+        .dart1 = 0x413040000,
+        .pipe = 0x412414000,
+        .phy = 0x412418000,
+        .evt = 0x412448000,
+        .dwc = 0x412430000,
+        .hpm = "/arm-io/nub-spmi-a1/hpm3",
+        .spmi = "/arm-io/nub-spmi-a1",
+        .name = "usb-drd3",
     },
 };
 
@@ -144,9 +193,9 @@ static int wait32(u64 addr, u32 mask, u32 want, const char *what)
 
 /* iBoot leaves the port controller in power state 7, where it does not
  * detect a plug; wake it the way usb_init() does on other machines. */
-static int j873_hpm_wake(const char *path)
+static int j873_hpm_wake(const char *path, const char *bus)
 {
-    spmi_dev_t *spmi = spmi_init("/arm-io/nub-spmi-a0");
+    spmi_dev_t *spmi = spmi_init(bus ? bus : "/arm-io/nub-spmi-a0");
     if (!spmi)
         return -1;
     tps6598x_dev_t *tps = tps6598x_init_spmi(path, spmi);
@@ -247,7 +296,7 @@ static int j873_usb_prep_one(const struct j873_usb *u)
         printf("j873: usb-drd%u already in host mode\n", u->id);
         return 0;
     }
-    if (j873_hpm_described(u) && j873_hpm_wake(u->hpm))
+    if (j873_hpm_described(u) && j873_hpm_wake(u->hpm, u->spmi))
         ret = -1;
     if (j873_usb_power(u) || j873_usb_phy_host(u)) {
         printf("j873: usb-drd%u setup failed\n", u->id);
@@ -291,15 +340,48 @@ int j873_usb_prep_host0(void)
     return j873_usb_prep_one(&j873_usb0);
 }
 
+int j804_usb_prep(void)
+{
+    int ret = 0;
+
+    if (chip_id != T8152 || board_id != 0x22)
+        return -1;
+    for (size_t i = 0; i < ARRAY_SIZE(j804_usb); i++)
+        if (j873_usb_prep_one(&j804_usb[i]))
+            ret = -1;
+    return ret;
+}
+
 /* Wake the USB hosts' port controllers again after something sent them back to sleep. */
 void j873_usb_wake_hpms(void)
 {
     if (j873_usb_described(&j873_usb0) && j873_hpm_described(&j873_usb0) &&
         j873_usb_is_up(&j873_usb0))
-        j873_hpm_wake(j873_usb0.hpm);
+        j873_hpm_wake(j873_usb0.hpm, j873_usb0.spmi);
     for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
         if (j873_usb_described(&j873_usb[i]) && j873_hpm_described(&j873_usb[i]))
-            j873_hpm_wake(j873_usb[i].hpm);
+            j873_hpm_wake(j873_usb[i].hpm, j873_usb[i].spmi);
+    if (j873_usb_described(&j804_usb[1]) && j873_hpm_described(&j804_usb[1]))
+        j873_hpm_wake(j804_usb[1].hpm, j804_usb[1].spmi);
+}
+
+/*
+ * D4 (the Windows carrier's hv_usb.c): the fixed J804 bases of usb-drd1 (port 1) or usb-drd3
+ * (port 3) and whether j804_usb_prep() left that port in host mode.  Read only; usb-drd0, the
+ * proxy's port, is not in j804_usb[] and is refused.
+ */
+int j804_usb_port_state(int port, struct j804_usb_port *out)
+{
+    if (chip_id != T8152 || board_id != 0x22 || (port != 1 && port != 3) || !out)
+        return -1;
+    const struct j873_usb *u = &j804_usb[port == 1 ? 0 : 1];
+    out->dwc = u->dwc;
+    out->evt = u->evt;
+    out->dart0 = u->dart0;
+    out->dart1 = u->dart1;
+    out->name = u->name;
+    out->up = j873_usb_is_up(u);
+    return 0;
 }
 
 /*
@@ -397,5 +479,22 @@ int j873_n1_power(void)
     int ret = smc_adt_function_reset("/arm-io/apcie/pci-bridge0", 10);
     if (ret > 0)
         printf("j873: N1: no SMC function-reset in the ADT\n");
+    return ret ? -1 : 0;
+}
+
+/*
+ * J804: the SD reader on apcie port 2 is powered by the SMC (ADT
+ * pci-bridge2/pcie-sdreader function-sd_pwr_en). Write level 1 so the port
+ * can train; without it the link stays in detect.
+ */
+int j804_sdreader_power(void)
+{
+    if (chip_id != T8152 || board_id != 0x22)
+        return -1;
+
+    int ret = smc_adt_function_set("/arm-io/apcie/pci-bridge2/pcie-sdreader", "function-sd_pwr_en",
+                                   1, 10);
+    if (ret > 0)
+        printf("j804: SD reader: no SMC function-sd_pwr_en in the ADT\n");
     return ret ? -1 : 0;
 }

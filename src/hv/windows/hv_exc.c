@@ -7,8 +7,15 @@
 #include "assert.h"
 #include "cpu_regs.h"
 #include "exception.h"
+#include "guest_diag.h"
 #include "hv_aic_alias.h"
 #include "hv_el2_acct.h"
+#include "hv_fatal.h"
+#include "hv_gic_cpuif.h"
+#include "hv_usb.h"
+#include "hv_vdev_spi.h"
+#include "hv_input.h"
+#include "hv_scanout.h"
 #include "hv_vgic.h"
 #include "mtp_handoff.h"
 #include "smp.h"
@@ -92,9 +99,21 @@ static bool t8142_sysreg_assist_logged;
  * cleanup still need stable, implementation-private line numbers.
  */
 //
-#define HV_TIMER_SWIRQ_BASE            (aic->nr_irq - (2 * MAX_CPUS))
+/*
+ * Slots per bank are a guest ABI, not this build's CPU count.  Mu's AppleAicDxe
+ * reserves AIC_TIMER_REFLECT_CPU_SLOTS = 24 per bank (AppleAicLib.h): it unmasks
+ * [N - 48, N - 24) for CNTP and [N - 24, N) for CNTV and classifies its EVENT reads
+ * by the same ranges (its comment: keep in sync with MAX_CPUS).  This tree's
+ * MAX_CPUS is 32 (since 1a0e3685, M3 Ultra), so sizing the block by MAX_CPUS moved
+ * every line down by 8 per bank: CPU 6's CNTP tick landed on N - 58, a line Mu
+ * never unmasks, and its CNTV tick on N - 26, inside Mu's CNTP range.  Keep the two
+ * sides on one number.
+ */
+#define HV_TIMER_REFLECT_SLOTS         24
+#define HV_TIMER_SWIRQ_BASE            (aic->nr_irq - (2 * HV_TIMER_REFLECT_SLOTS))
+#define HV_TIMER_SWIRQ_COUNT           (2 * HV_TIMER_REFLECT_SLOTS)
 #define HV_TIMER_P_SWIRQ(cpu)          (HV_TIMER_SWIRQ_BASE + (cpu))
-#define HV_TIMER_V_SWIRQ(cpu)          (HV_TIMER_SWIRQ_BASE + MAX_CPUS + (cpu))
+#define HV_TIMER_V_SWIRQ(cpu)          (HV_TIMER_SWIRQ_BASE + HV_TIMER_REFLECT_SLOTS + (cpu))
 #define HV_TIMER_REFLECT_CALL_MAGIC    0x4e54414943ULL /* "NTAIC" */
 #define HV_SYSREG_ASSIST_CALL_MAGIC    0x4e54535247ULL /* "NTSRG" */
 #define HV_TIMER_REFLECT_CALL_REPOST_P 0x100
@@ -132,8 +151,8 @@ static bool t8142_sysreg_assist_logged;
  * PPIs (30/27) matching HalExtAppleInterruptController's
  * NTASI_GIC_GTDT_VIRTUAL_LINE == 27.
  */
-#define HV_GIC_TIMER_P_INTID (chip_id == T8142 ? 17u : 30u)
-#define HV_GIC_TIMER_V_INTID (chip_id == T8142 ? 18u : 27u)
+#define HV_GIC_TIMER_P_INTID (chip_id == T8142 || chip_id == T8152 ? 17u : 30u)
+#define HV_GIC_TIMER_V_INTID (chip_id == T8142 || chip_id == T8152 ? 18u : 27u)
 
 /*
  * Windows ARM64 uses KPCR+0x24d8 (KPRCB.PanicStackBase) for synchronous
@@ -360,11 +379,13 @@ void hv_report_t8142_el2_acct(void)
     u64 freq = mrs(CNTFRQ_EL0);
     u64 now = hv_host_counter();
 
-    if (chip_id != T8142 || !freq)
+    if ((chip_id != T8142 && chip_id != T8152) || !freq)
         return;
-    /* Housekeeping is 1 Hz on T8142; never let a faster caller flood the console. */
+    /* Housekeeping is 1 Hz on T8142 (5 kHz on T8152); never let a faster caller flood the console. */
     bool baseline = !have_baseline;
     if (!baseline && now - last_report < freq / 2)
+        return;
+    if (!baseline && chip_id == T8152 && now - last_report < freq)
         return;
     u64 window = now - last_report;
     last_report = now;
@@ -715,7 +736,7 @@ static bool hv_guest_ipi_queue_pre_config_carrier(int cpu)
     };
 
     if (hv_sgi_queue_push(cpu, &pending))
-        smp_send_ipi(cpu);
+        hv_kick_cpu(cpu);
     return true;
 }
 #endif
@@ -734,6 +755,25 @@ static bool hv_sgi_queue_pop(virq_t *pending)
 #endif
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+/*
+ * The reserved block has HV_TIMER_REFLECT_SLOTS lines per bank, fewer than
+ * MAX_CPUS: a CPU index past the block owns no line (none exists on a SoC this
+ * carrier runs a guest on), and must not reach into the other bank or past the
+ * top of the AIC.
+ */
+static void hv_timer_swirq_set(bool physical, int cpu, bool on)
+{
+    if (cpu < 0 || cpu >= HV_TIMER_REFLECT_SLOTS)
+        return;
+    aic_set_sw(physical ? HV_TIMER_P_SWIRQ(cpu) : HV_TIMER_V_SWIRQ(cpu), on);
+}
+
+static void hv_timer_swirq_clear(int cpu)
+{
+    hv_timer_swirq_set(true, cpu, false);
+    hv_timer_swirq_set(false, cpu, false);
+}
+
 //
 // windows-native-aic: initialize per-CPU timer reflection state and clear any
 // stale Mu-only AIC software events.  The reserved lines are not configured as
@@ -781,11 +821,15 @@ void hv_timer_reflect_init(void)
         native_irq_rearm_last_captured_event[cpu] = 0;
         native_irq_rearm_replay_valid[cpu] = false;
         native_irq_rearm_replay_event[cpu] = 0;
-        aic_set_sw(HV_TIMER_P_SWIRQ(cpu), false);
-        aic_set_sw(HV_TIMER_V_SWIRQ(cpu), false);
+        hv_timer_swirq_clear(cpu);
     }
     vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P | VM_TMR_FIQ_ENA_ENA_V);
     printf("HV: windows-native-aic: holding timer FIQ until Mu AIC is ready\n");
+    printf("HV: windows-native-aic: timer SW IRQs CNTP [%u, %u) CNTV [%u, %u), %u per bank "
+           "(Mu AIC_TIMER_REFLECT_CPU_SLOTS)\n",
+           HV_TIMER_SWIRQ_BASE, HV_TIMER_SWIRQ_BASE + HV_TIMER_REFLECT_SLOTS,
+           HV_TIMER_SWIRQ_BASE + HV_TIMER_REFLECT_SLOTS, HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT,
+           HV_TIMER_REFLECT_SLOTS);
 }
 
 void hv_timer_native_enable(void)
@@ -801,8 +845,7 @@ void hv_timer_native_enable(void)
 void hv_timer_reflect_enable(void)
 {
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        aic_set_sw(HV_TIMER_P_SWIRQ(cpu), false);
-        aic_set_sw(HV_TIMER_V_SWIRQ(cpu), false);
+        hv_timer_swirq_clear(cpu);
         PERCPU_N(cpu, carrier_timer_ready) = false;
         PERCPU_N(cpu, carrier_stack_ready) = false;
         PERCPU_N(cpu, carrier_delivery_proven) = false;
@@ -821,8 +864,7 @@ void hv_timer_reflect_enable(void)
 void hv_timer_reflect_hold(void)
 {
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        aic_set_sw(HV_TIMER_P_SWIRQ(cpu), false);
-        aic_set_sw(HV_TIMER_V_SWIRQ(cpu), false);
+        hv_timer_swirq_clear(cpu);
         PERCPU_N(cpu, timer_p_reflection_pending) = false;
         PERCPU_N(cpu, timer_v_reflection_pending) = false;
         PERCPU_N(cpu, timer_p_event_unread) = false;
@@ -1056,7 +1098,7 @@ static void hv_native_aic_progress_deferred_irq(void)
         irq = FIELD_GET(AIC_EVENT_NUM, raw_event);
         flat_irq = die * aic->max_irq + irq;
         if (type == AIC_EVENT_TYPE_HW && flat_irq >= HV_TIMER_SWIRQ_BASE &&
-            flat_irq < HV_TIMER_SWIRQ_BASE + (2 * MAX_CPUS)) {
+            flat_irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
             aic_set_sw(flat_irq, false);
             aic_set_mask(flat_irq, true);
             HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, flat_irq, raw_event);
@@ -1170,6 +1212,10 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
 
     u64 entry_time = hv_host_counter();
 
+    /* For the fatal report on the reset path below: the translations just after this, and
+     * anything uartproxy_run() translates, overwrite PAR_EL1. */
+    u64 par_before = mrs(PAR_EL1);
+
     ctx->elr_phys = hv_translate(ctx->elr, false, false, NULL);
     ctx->far_phys = hv_translate(ctx->far, false, false, NULL);
     ctx->sp_phys = hv_translate(from_el == 0 ? ctx->sp[0] : ctx->sp[1], false, false, NULL);
@@ -1199,9 +1245,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
             spin_unlock(&bhl);
             hv_exit_guest(); // does not return
         default:
-            printf("Guest exception not handled, rebooting.\n");
+            printf("Guest exception not handled, resetting.\n");
             print_regs(ctx->regs, 0);
-            flush_and_reboot(); // does not return
+            /* NULL frame: these are guest registers, there is no EL2 chain to walk. */
+            iodev_console_must_deliver(2000); /* G5b C-3: bounded, then the reset path */
+            hv_windows_fatal_report(NULL, "unhandled guest exception", par_before,
+                                    "before the proxy's translations");
+            iodev_console_must_deliver(0);
+            hv_safe_reset("unhandled guest exception"); // does not return
     }
 }
 
@@ -1517,6 +1568,9 @@ static void hv_gic_cpuif_timer_pend(bool physical);
 static void hv_gic_cpuif_clear_pending(u32 intid);
 static void hv_gic_cpuif_send_sgi(u64 val);
 static void hv_gic_cpuif_sync_vi(void);
+static void hv_t8152_gic_timer_update(bool physical);
+static bool hv_t8152_gic_timer_guest_write(bool physical, bool control_write);
+static u64 hv_t8152_gic_timer_guest_read(bool physical, bool control, u64 value);
 
 static void hv_update_fiq(struct exc_info *ctx)
 {
@@ -1524,9 +1578,10 @@ static void hv_update_fiq(struct exc_info *ctx)
     /*
      * Fast path for T8142 emulated GICv3 CPU interface: avoid redundant
      * HCR_EL2 reads, carrier checks, and unconditional ISB when neither timer
-     * mask changed.
+     * mask changed.  T8152 has no VM_TMR_FIQ_ENA gate and takes the level-
+     * sensitive hv_t8152_gic_timer_update() path below.
      */
-    if (hv_gic_cpuif_active() && !hv_native_aic_windows_ready()) {
+    if (chip_id != T8152 && hv_gic_cpuif_active() && !hv_native_aic_windows_ready()) {
         bool tmr_changed = false;
         if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
@@ -1698,21 +1753,29 @@ static void hv_update_fiq(struct exc_info *ctx)
          * Mask the Apple FIQ source and mark the matching GTDT PPI pending;
          * hv_gic_cpuif_sync_vi() raises HCR.VI and the guest acknowledges
          * through ICC_IAR1_EL1 exactly as it would on real GICv3 hardware.
+         *
+         * T8152 has no VM_TMR_FIQ_ENA gate and shares IMASK with the guest, so
+         * it takes the level-sensitive route in hv_t8152_gic_timer_update().
          */
-        if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
-            vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
-            hv_gic_cpuif_timer_pend(true);
+        if (chip_id == T8152) {
+            hv_t8152_gic_timer_update(true);
+            hv_t8152_gic_timer_update(false);
         } else {
-            vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
-            hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_P_INTID);
-        }
+            if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
+                vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
+                hv_gic_cpuif_timer_pend(true);
+            } else {
+                vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+                hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_P_INTID);
+            }
 
-        if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
-            vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
-            hv_gic_cpuif_timer_pend(false);
-        } else {
-            vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
-            hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_V_INTID);
+            if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
+                vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
+                hv_gic_cpuif_timer_pend(false);
+            } else {
+                vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+                hv_gic_cpuif_clear_pending(HV_VGIC_TIMER_V_INTID);
+            }
         }
     } else if (hv_native_aic_mu_timer_active()) {
         /*
@@ -1727,7 +1790,8 @@ static void hv_update_fiq(struct exc_info *ctx)
             if (!PERCPU(timer_p_reflection_pending)) {
                 PERCPU(timer_p_fiq_count)++;
                 PERCPU(timer_p_reflection_pending) = true;
-                aic_set_sw(HV_TIMER_P_SWIRQ(smp_id()), true);
+                hv_timer_swirq_set(true, smp_id(), true);
+                HV_GUEST_DIAG_INC(timer_reflect);
                 HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 0,
                                         PERCPU(timer_p_fiq_count));
             }
@@ -1741,12 +1805,36 @@ static void hv_update_fiq(struct exc_info *ctx)
             if (!PERCPU(timer_v_reflection_pending)) {
                 PERCPU(timer_v_fiq_count)++;
                 PERCPU(timer_v_reflection_pending) = true;
-                aic_set_sw(HV_TIMER_V_SWIRQ(smp_id()), true);
+                hv_timer_swirq_set(false, smp_id(), true);
+                HV_GUEST_DIAG_INC(timer_reflect);
                 HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 1,
                                         PERCPU(timer_v_fiq_count));
             }
         } else if (!PERCPU(timer_v_reflection_pending)) {
             vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+        }
+    } else {
+        /*
+         * No route owns the guest timers yet: Mu has not configured AIC2, or
+         * TimerDxe's final ENABLE write has not been seen.  HCR_EL2.FMO sends
+         * an asserted timer to EL2 whatever the guest's PSTATE.F says, and
+         * nothing here can deliver it, so leaving it unmasked re-takes the same
+         * FIQ on every return: a permanent EL2 FIQ storm that freezes the guest
+         * mid-instruction-stream.  This is the inferred, not observed, cause of
+         * the first T8152 M2 run's stop: its serial ended mid line after
+         * TimerDxe armed CNTP (10 ms period).  Hold it.  On
+         * T8152 the hold is the guest-visible IMASK (no Apple VM timer FIQ
+         * gate); the guest's EL1 CNTP accesses trap (hv_init()), so its next
+         * control write still reaches hv_timer_reflect_guest_rearm() and
+         * latches readiness.  Never unmask here: that is the guest's choice.
+         */
+        if (hv_timer_firing(mrs(CNTP_CTL_EL02)) && !(mrs(CNTP_CTL_EL02) & CNTx_CTL_IMASK)) {
+            vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
+            HV_GUEST_DIAG_INC(timer_unrouted_mask);
+        }
+        if (hv_timer_firing(mrs(CNTV_CTL_EL02)) && !(mrs(CNTV_CTL_EL02) & CNTx_CTL_IMASK)) {
+            vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
+            HV_GUEST_DIAG_INC(timer_unrouted_mask);
         }
     }
 #else
@@ -1854,6 +1942,9 @@ static void hv_update_fiq(struct exc_info *ctx)
         hv_write_hcr(hcr | HCR_VF);
     }
 #endif
+    /* Returning with a virtual IRQ/FIQ asserted: an injection the guest will take. */
+    if (mrs(HCR_EL2) & (HCR_VI | HCR_VF))
+        HV_GUEST_DIAG_INC(virq_exit);
 }
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -1887,7 +1978,7 @@ bool hv_native_aic_event_read(u64 raw_event, u64 *event)
     u32 flat_irq = die * aic->max_irq + irq;
     u32 ipi_event_token;
     bool reserved = type == AIC_EVENT_TYPE_HW && flat_irq >= HV_TIMER_SWIRQ_BASE &&
-                    flat_irq < HV_TIMER_SWIRQ_BASE + (2 * MAX_CPUS);
+                    flat_irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT;
 
     if (!hv_native_aic_windows_ready() || event == NULL)
         return false;
@@ -1977,6 +2068,9 @@ static void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 
 
     hv_timer_diag_note_rearm(physical);
 
+    if (hv_t8152_gic_timer_guest_write(physical, control_write))
+        return;
+
     if (!hv_native_aic_windows_active()) {
         /*
          * TimerDxe first writes CTL to disable/mask the timer, then registers
@@ -1990,13 +2084,13 @@ static void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 
                 if (PERCPU(timer_p_reflection_pending))
                     HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 0, value);
                 PERCPU(timer_p_reflection_pending) = false;
-                aic_set_sw(HV_TIMER_P_SWIRQ(smp_id()), false);
+                hv_timer_swirq_set(true, smp_id(), false);
                 vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
             } else {
                 if (PERCPU(timer_v_reflection_pending))
                     HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 1, value);
                 PERCPU(timer_v_reflection_pending) = false;
-                aic_set_sw(HV_TIMER_V_SWIRQ(smp_id()), false);
+                hv_timer_swirq_set(false, smp_id(), false);
                 vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
             }
         }
@@ -2175,8 +2269,13 @@ static bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, u64 regs[32])
 
     switch (reg) {
         case SYSREG_ISS(SYS_PMCCNTR_EL0):
-            if (is_read)
+            if (is_read) {
+                struct hv_guest_diag *d = &hv_guest_diag[smp_id()];
+
                 regs[rt] = hv_host_counter();
+                d->pmc_reads++;
+                d->pmc_last = regs[rt];
+            }
             break;
 
         case SYSREG_ISS(SYS_PMCR_EL0):
@@ -2314,14 +2413,648 @@ static bool gic_cpuif_eoi_logged[MAX_CPUS];
 static bool gic_cpuif_brought_up[MAX_CPUS];
 static bool gic_cpuif_vi_logged[MAX_CPUS];
 static bool gic_cpuif_aic_logged[MAX_CPUS];
+
+/*
+ * T8152: hardware lines that reached EL2 without an owned alias (hv_exc_irq).  Each is masked;
+ * the first occurrence of each line is logged, and the total is in the USB report.
+ */
+#define T8152_UNOWNED_LINES 4096
+static u32 t8152_unowned_seen[T8152_UNOWNED_LINES / 32];
+static u64 t8152_unowned_count;
+
+static void t8152_unowned_irq(u32 irq)
+{
+    __atomic_fetch_add(&t8152_unowned_count, 1, __ATOMIC_RELAXED);
+    if (irq >= T8152_UNOWNED_LINES)
+        return;
+    u32 bit = BIT(irq % 32);
+    if (__atomic_fetch_or(&t8152_unowned_seen[irq / 32], bit, __ATOMIC_RELAXED) & bit)
+        return;
+    printf("HV: T8152: AIC line %u reached EL2 on CPU %d with no owned alias; masked, not "
+           "delivered\n",
+           irq, (int)smp_id());
+}
+
+u64 hv_t8152_unowned_irqs(void)
+{
+    return __atomic_load_n(&t8152_unowned_count, __ATOMIC_RELAXED);
+}
 static u32 gic_cpuif_ack_count[MAX_CPUS];
 static u32 gic_cpuif_eoi_count[MAX_CPUS];
 
 #define GIC_SPURIOUS_INTID 1023
 
+/*
+ * T8152 (J804): the software GICv3 CPU interface of hv_gic_cpuif.c, fed by
+ * direct ICC_* traps.
+ *
+ * Phase 3 measurement (f) on the M6, every core type and the boot CPU:
+ *  - with ICH_HCR_EL2 = 0 and HCR_EL2.IMO clear, ICC_IAR1_EL1 and
+ *    ICC_IGRPEN1_EL1 are UNDEFINED at EL1 (ESR_EL1 0x2000000): with IMO clear
+ *    the Group 1 registers are the physical CPU interface, and this SoC has
+ *    none (ID_AA64PFR0_EL1.GIC = 0);
+ *  - with ICH_HCR_EL2 = En | TC | TALL0 | TALL1 (0x1c01), ICH_VMCR_EL2.VENG1 and
+ *    HCR_EL2.IMO/FMO set, every measured ICC_* access (PMR, CTLR, IAR1,
+ *    IGRPEN1) traps to EL2 with EC 0x18 and ICC_SRE_EL1 does not.
+ * So once the guest OS owns the emulated GIC, every vCPU runs in exactly that
+ * second configuration and EL2 answers every ICC_* register from
+ * struct gicv3_cpuif.  Per IHI 0069 the trap set is TALL1: IAR1, EOIR1,
+ * HPPIR1, BPR1, AP1Rn, IGRPEN1; TALL0: their Group 0 twins and IGRPEN0; TC:
+ * CTLR, PMR, RPR, DIR; and with IMO and FMO set the SGI generation registers
+ * (SGI1R, ASGI1R, SGI0R) trap as well.  Only PMR, CTLR, IAR1 and IGRPEN1 of
+ * those were in the measurement; the rest are trapped by the same bits.
+ *
+ * Delivery is HCR_EL2.VI, not list registers.  With TALL1 every acknowledge
+ * and EOI traps, so the hardware virtual CPU interface never sees one: a list
+ * register would hold state only this model can retire, and an LR left pending
+ * with En = 1 would keep a virtual IRQ asserted that no guest read can clear.
+ * The configuration in which the hardware would retire LRs by itself (IMO set,
+ * no TALL1) was never measured on T8152 -- the only measured untrapped Group 1
+ * access UNDEFs -- and LR delivery was already unreliable on the Apple cores of
+ * J414s (hv_aic.c).  HCR_EL2.VI is architectural (Arm ARM, HCR_EL2.VI: a
+ * virtual IRQ is pending while VI = 1 and IMO = 1) and needs nothing from the
+ * GIC.  The list registers stay zero, so ICH_HCR_EL2.En = 1 signals nothing on
+ * its own (no maintenance interrupt is enabled either).
+ *
+ * The Mu phase keeps the measured "mu" configuration (ICH_HCR_EL2 0, IMO
+ * clear) because Mu takes its own AIC interrupts natively: the J804 FD is an
+ * AIC build (AIC_BUILD = TRUE, AppleAicDxe, no ArmGicDxe) and never executes an
+ * ICC_* instruction.  The guest OS takes the GIC at Mu's ExitBootServices
+ * (AppleAicDxe clears AIC CONFIG, observed by hv_aic.c) or, if that write is
+ * not seen, at the first guest write to the emulated distributor or a
+ * redistributor (an OS initialising the GIC: IHI 0069 requires the
+ * redistributor to be woken through GICR_WAKER before its CPU interface is
+ * used).  From then on traps stay on for the rest of the guest's life.
+ */
+static struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
+static struct {
+    u64 stale_cval_p;
+    u64 stale_cval_v;
+    bool stale_p;
+    bool stale_v;
+    bool brought_up;
+    bool unknown_logged;
+    /* Index 0 CNTP, 1 CNTV: the carrier, not the guest, set that timer's IMASK (gicv3_timer_gate). */
+    bool timer_held[2];
+    bool timer_disabled_logged[2];
+} t8152_cpuif_aux[MAX_CPUS];
+/*
+ * 1 Hz report counters (hv_t8152_gic_report).  Owner-written except the
+ * per-INTID arrays and raise counts, which an SGI sender updates for its
+ * target: those use relaxed atomics.  Read by the reporter without a lock.
+ */
+static u32 t8152_raise_by_intid[GICV3_CPUIF_NR_INTID];
+static u32 t8152_ack_by_intid[GICV3_CPUIF_NR_INTID];
+static u64 t8152_raise_count[MAX_CPUS];
+
+/* Lowest INTID set in a CPU-interface bitmap, or -1. */
+static int hv_t8152_first_set(const u32 *map)
+{
+    for (u32 word = 0; word < GICV3_CPUIF_WORDS; word++) {
+        u32 bits = __atomic_load_n(&map[word], __ATOMIC_RELAXED);
+        if (bits)
+            return (int)(word * 32 + __builtin_ctz(bits));
+    }
+    return -1;
+}
+static bool t8152_gic_claimed;
+static bool t8152_gic_owned;
+static bool t8152_mu_icc_logged[MAX_CPUS];
+
+#define HV_T8152_ICH_HCR_TRAPALL 0x1c01 /* ICH_HCR_EL2 En | TC | TALL0 | TALL1 (IHI 0069) */
+#define HV_T8152_ICH_VMCR_VENG1  BIT(1)
+
+static bool hv_t8152_gic(void)
+{
+    return chip_id == T8152 && hv_soft_gic_cpuif();
+}
+
+/*
+ * Another CPU won the claim but has not published t8152_gic_owned yet: wait
+ * for it, so that no CPU ever falls back to a Mu-phase (ICH_HCR_EL2 0) or
+ * T8142 startup-carrier (0x1001) setup once the GIC is claimed.  The window is
+ * a few instructions long; no WFE (B6).
+ */
+static void hv_t8152_gic_wait_owned(void)
+{
+    if (!__atomic_load_n(&t8152_gic_claimed, __ATOMIC_ACQUIRE))
+        return;
+    while (!__atomic_load_n(&t8152_gic_owned, __ATOMIC_ACQUIRE))
+        ;
+}
+
+bool hv_t8152_gic_owned(void)
+{
+    return hv_t8152_gic() && __atomic_load_n(&t8152_gic_owned, __ATOMIC_ACQUIRE);
+}
+
+static u8 hv_t8152_gic_priority(void *opaque, u32 intid)
+{
+#ifdef ENABLE_VGIC_MODULE
+    /* The guest's own GICR/GICD_IPRIORITYR value for that PE's bank. */
+    return hv_vgic3_get_priority_cpu((int)(uintptr_t)opaque, intid);
+#else
+    (void)opaque;
+    (void)intid;
+    return 0;
+#endif
+}
+
+/* The measured trap-all configuration on this CPU (see above). */
+static void hv_t8152_gic_route_cpu(void)
+{
+    msr(ICH_VMCR_EL2, HV_T8152_ICH_VMCR_VENG1);
+    msr(ICH_HCR_EL2, HV_T8152_ICH_HCR_TRAPALL);
+    sysop("isb");
+    u64 hcr = mrs(HCR_EL2);
+    if ((hcr & (HCR_IMO | HCR_FMO)) != (HCR_IMO | HCR_FMO))
+        hv_write_hcr(hcr | HCR_IMO | HCR_FMO);
+}
+
+void hv_t8152_gic_claim(const char *why)
+{
+    bool expected = false;
+
+    if (!hv_t8152_gic() || __atomic_load_n(&t8152_gic_owned, __ATOMIC_ACQUIRE))
+        return;
+    if (!__atomic_compare_exchange_n(&t8152_gic_claimed, &expected, true, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+        hv_t8152_gic_wait_owned();
+        return;
+    }
+
+    /* Only the boot vCPU runs the guest before this point; the others are parked. */
+    for (u32 cpu = 0; cpu < MAX_CPUS; cpu++)
+        gicv3_cpuif_reset(&t8152_cpuif[cpu]);
+    memset(t8152_cpuif_aux, 0, sizeof(t8152_cpuif_aux));
+    __atomic_store_n(&t8152_gic_owned, true, __ATOMIC_RELEASE);
+    hv_t8152_gic_route_cpu();
+    printf("HV: T8152: guest OS owns the emulated GICv3 (%s) on CPU %d; ICC_* trapped "
+           "(ICH_HCR_EL2 0x%x), delivery by HCR_EL2.VI\n",
+           why, (int)smp_id(), HV_T8152_ICH_HCR_TRAPALL);
+    /* D1: a carrier-emulated SPI asserted during the Mu phase is delivered now if enabled. */
+    hv_t8152_vspi_refresh();
+}
+
+bool hv_t8152_gic_enter_cpu(bool os_phase)
+{
+    if (!hv_t8152_gic())
+        return false;
+    if (os_phase)
+        hv_t8152_gic_claim("Mu ExitBootServices");
+    hv_t8152_gic_wait_owned();
+    if (!hv_t8152_gic_owned())
+        return false;
+    hv_t8152_gic_route_cpu();
+    return true;
+}
+
+/* PSCI CPU_ON of a guest CPU: its CPU interface starts from reset, its pending SGIs stay. */
+void hv_t8152_gic_cpu_start(void)
+{
+    u64 cpu = smp_id();
+
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return;
+    gicv3_cpuif_power_on(&t8152_cpuif[cpu]);
+    t8152_cpuif_aux[cpu].brought_up = false;
+    t8152_cpuif_aux[cpu].stale_p = false;
+    t8152_cpuif_aux[cpu].stale_v = false;
+    t8152_cpuif_aux[cpu].timer_held[0] = false;
+    t8152_cpuif_aux[cpu].timer_held[1] = false;
+}
+
+static void hv_t8152_gic_sync_vi(void)
+{
+    u64 cpu = smp_id();
+
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return;
+
+    u64 hcr = mrs(HCR_EL2);
+    int selected = gicv3_cpuif_deliverable(&t8152_cpuif[cpu], hv_t8152_gic_priority,
+                                           (void *)(uintptr_t)cpu);
+    u64 want = hcr | HCR_IMO | HCR_FMO;
+    want = selected >= 0 ? (want | HCR_VI) : (want & ~HCR_VI);
+    if (want == hcr)
+        return;
+
+    if ((want & HCR_VI) && !gic_cpuif_vi_logged[cpu]) {
+        gic_cpuif_vi_logged[cpu] = true;
+        printf("HV: T8152: raising virtual IRQ %d on CPU %d at guest pc 0x%lx spsr 0x%lx "
+               "pmr 0x%x\n",
+               selected, (int)cpu, mrs(ELR_EL2), mrs(SPSR_EL2), t8152_cpuif[cpu].pmr);
+    }
+    hv_write_hcr(want);
+}
+
+/* Mark INTID pending on CPU's interface; count a not-pending -> pending edge for the report. */
+static void hv_t8152_gic_raise(u64 cpu, u32 intid)
+{
+    if (intid >= GICV3_CPUIF_NR_INTID)
+        return;
+    if (!gicv3_cpuif_is_pending(&t8152_cpuif[cpu], intid)) {
+        __atomic_fetch_add(&t8152_raise_by_intid[intid], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&t8152_raise_count[cpu], 1, __ATOMIC_RELAXED);
+    }
+    gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
+}
+
+static void hv_t8152_gic_set_pending(u32 intid)
+{
+    u64 cpu = smp_id();
+
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return;
+    hv_t8152_gic_raise(cpu, intid);
+    hv_t8152_gic_sync_vi();
+}
+
+/* Pend a timer PPI unless the deadline is the one inherited from firmware (as T8142). */
+static void hv_t8152_gic_timer_pend(bool physical)
+{
+    u64 cpu = smp_id();
+
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return;
+
+    bool *stale = physical ? &t8152_cpuif_aux[cpu].stale_p : &t8152_cpuif_aux[cpu].stale_v;
+    if (*stale) {
+        u64 armed = physical ? mrs(CNTP_CVAL_EL02) : mrs(CNTV_CVAL_EL02);
+        u64 residue = physical ? t8152_cpuif_aux[cpu].stale_cval_p
+                               : t8152_cpuif_aux[cpu].stale_cval_v;
+        if (armed == residue)
+            return;
+        *stale = false;
+    }
+    hv_t8152_gic_set_pending(physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID);
+}
+
+/* The guest's GICR_ISENABLER0 bit for an SGI/PPI on this CPU's redistributor. */
+static bool hv_t8152_gic_ppi_enabled(u64 cpu, u32 intid)
+{
+#ifdef ENABLE_VGIC_MODULE
+    return intid < 32 && (hv_vgic3_redist_enabled0((int)cpu) & BIT(intid)) != 0;
+#else
+    (void)cpu;
+    (void)intid;
+    return true;
+#endif
+}
+
+/*
+ * T8152, guest OS phase: drive timer PPI 17 / 18 from the timer's real output, as a
+ * level-sensitive input.  Runs on every EL2 exit (hv_update_fiq()).
+ *
+ * M3 run 2 (2026-11-17): the guest wrote CNTV_CTL_EL0 = ENABLE | IMASK before it
+ * programmed CVAL, and the carrier had left the firmware's long-expired CVAL in place,
+ * so CNTV_CTL read 7 for 200 s.  The old route asked hv_timer_firing(), which ignores
+ * IMASK, so INTID 18 was pended on every exit from the moment the guest configured
+ * the PPI, re-pended after every EOI, and never cleared: ~8.4k interrupts/s on the
+ * boot CPU, ELR_EL1 the same in every sample, no forward progress.  On real hardware
+ * IMASK = 1 keeps the timer's interrupt deasserted.
+ *
+ * Here the level is ENABLE && ISTATUS && !guest-IMASK (gicv3_timer_gate(), which also
+ * tells the carrier's own silencing IMASK from the guest's), and the PPI is pending
+ * exactly while that level is high and the guest has enabled the PPI at its
+ * redistributor.  A low or disabled line clears the pending state, so a tick whose
+ * CVAL the ISR already moved forward is not delivered a second time after EOI.
+ * hv_update_fiq() ends with hv_gic_cpuif_sync_vi(), which drops HCR_EL2.VI when
+ * nothing is left to signal.
+ */
+static void hv_t8152_gic_timer_update(bool physical)
+{
+    u64 cpu = smp_id();
+
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return;
+
+    u32 intid = physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID;
+    unsigned int t = physical ? 0 : 1;
+    bool *held = &t8152_cpuif_aux[cpu].timer_held[t];
+    u64 ctl = physical ? mrs(CNTP_CTL_EL02) : mrs(CNTV_CTL_EL02);
+    struct gicv3_timer_gate g = gicv3_timer_gate(ctl, *held);
+
+    if (g.set_imask) {
+        if (physical)
+            reg_set(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
+        else
+            reg_set(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+    } else if (g.clear_imask) {
+        if (physical)
+            reg_clr(SYS_CNTP_CTL_EL02, CNTx_CTL_IMASK);
+        else
+            reg_clr(SYS_CNTV_CTL_EL02, CNTx_CTL_IMASK);
+    }
+    *held = g.held;
+
+    if (g.asserted) {
+        if (hv_t8152_gic_ppi_enabled(cpu, intid)) {
+            hv_t8152_gic_timer_pend(physical);
+            return;
+        }
+        if (!t8152_cpuif_aux[cpu].timer_disabled_logged[t]) {
+            t8152_cpuif_aux[cpu].timer_disabled_logged[t] = true;
+            printf("HV: T8152: timer INTID %u asserted on CPU %d while disabled at its "
+                   "redistributor; not signalled until the guest enables it\n",
+                   intid, (int)cpu);
+        }
+    }
+    gicv3_cpuif_clear_pending(&t8152_cpuif[cpu], intid);
+}
+
+/*
+ * A trapped guest CNTP access on T8152 once the OS owns the GIC (CNTV is not trapped
+ * there).  A control write replaces whatever IMASK the carrier held, and the next
+ * hv_update_fiq() re-evaluates the level, so nothing else is done here: the Mu-phase
+ * reflection handshake in hv_timer_reflect_guest_rearm() would clear the guest's
+ * own IMASK.  A control read does not show the carrier's hold.
+ */
+static bool hv_t8152_gic_timer_guest_write(bool physical, bool control_write)
+{
+    u64 cpu = smp_id();
+
+    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+        return false;
+    if (control_write)
+        t8152_cpuif_aux[cpu].timer_held[physical ? 0 : 1] = false;
+    return true;
+}
+
+static u64 hv_t8152_gic_timer_guest_read(bool physical, bool control, u64 value)
+{
+    u64 cpu = smp_id();
+
+    if (control && hv_t8152_gic_owned() && cpu < MAX_CPUS &&
+        t8152_cpuif_aux[cpu].timer_held[physical ? 0 : 1])
+        value &= ~(u64)CNTx_CTL_IMASK;
+    return value;
+}
+
+/* ICC_SGI1R_EL1: mark the SGI pending on every target, kick the other CPUs. */
+static void hv_t8152_gic_send_sgi(u64 val)
+{
+    u32 intid = gicv3_sgi1r_intid(val);
+    int self = smp_id();
+
+    for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
+        int cpu = hv_vgic3_cpu_for_frame(frame);
+        if (cpu < 0 || cpu >= MAX_CPUS)
+            continue;
+        if (!gicv3_sgi1r_targets(val, smp_get_mpidr(cpu), cpu == self))
+            continue;
+        /* The boot CPU never sets the spin-table alive flag (see hv_gic_cpuif_send_sgi). */
+        if (cpu != self && cpu != boot_cpu_idx && !smp_is_alive(cpu))
+            continue;
+        hv_t8152_gic_raise(cpu, intid);
+        if (cpu != self)
+            hv_kick_cpu(cpu);
+    }
+}
+
+/*
+ * D1: shared peripheral interrupts of devices the carrier emulates (hv_vdev_spi.h; the AHCI
+ * disk's 990 and, I0, the input device's 991).  No AIC line is behind them: the device model
+ * reports its line level and the interrupt is pending on exactly one CPU interface while that
+ * level is high and the guest has enabled it at the distributor (Arm IHI 0069,
+ * level-sensitive interrupts).
+ *  - routing: GICD_IROUTER<n> (vdev_spi_route: IRM 1 = the CPU whose access changed the
+ *    level, else the CPU with that affinity, else the boot CPU);
+ *  - one state machine (vdev_spi_plan): raising it on the routing target clears any pending
+ *    copy on the other interfaces, and while it is active on one CPU it is pending nowhere
+ *    else, so an IRM = 1 re-apply from another CPU cannot run the ISR twice;
+ *  - level low: the pending state is cleared on every CPU interface (active state stays);
+ *  - deactivation (the EOI path below) clears the pending bit as for every SPI and then
+ *    re-applies the level, so a line still high is delivered again;
+ *  - before the guest OS owns the GIC (Mu phase) the level is only remembered: Mu's AHCI
+ *    driver polls.  hv_t8152_gic_claim() and every distributor write re-apply it.
+ * The model's MMIO hook runs under bhl, the EOI path does not: t8152_vspi_lock orders
+ * both.  It is a leaf lock (nothing here takes another).
+ * Every entry point returns at once unless the INTID's own device is configured
+ * (hv_t8152_vspi_live: 990 needs the AHCI flag, 991 the input flag), so a T8152 launch
+ * without either runs exactly the pre-D1 GIC code, and an AHCI-only launch runs exactly the
+ * D1 code (991 never becomes live).
+ */
+static DECLARE_SPINLOCK(t8152_vspi_lock);
+static u32 t8152_vspi_level[GICV3_CPUIF_WORDS];
+
+static bool hv_t8152_vspi_live(u32 intid)
+{
+    u32 devices = (hv_ahci_enabled() ? VDEV_SPI_DEV_AHCI : 0) |
+                  (hv_input_enabled() ? VDEV_SPI_DEV_INPUT : 0) |
+                  (hv_scanout_enabled() ? VDEV_SPI_DEV_SCANOUT : 0);
+    return vdev_spi_live(intid, devices);
+}
+
+static void hv_t8152_vspi_apply(u32 intid)
+{
+    u64 self = smp_id();
+    bool level = t8152_vspi_level[intid / 32] & BIT(intid % 32);
+    bool pend = vdev_spi_should_pend(level, hv_vgic3_spi_enabled(intid));
+    u64 pending = 0, active = 0;
+    int target = -1;
+
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (gicv3_cpuif_is_pending(&t8152_cpuif[cpu], intid))
+            pending |= BIT(cpu);
+        if (gicv3_cpuif_is_active(&t8152_cpuif[cpu], intid))
+            active |= BIT(cpu);
+    }
+    if (pend && !active) {
+        u64 mpidr[MAX_CPUS] = {0};
+        u64 candidates = 0;
+        for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
+            int cpu = hv_vgic3_cpu_for_frame(frame);
+            if (cpu < 0 || cpu >= MAX_CPUS)
+                continue;
+            mpidr[cpu] = smp_get_mpidr(cpu);
+            candidates |= BIT(cpu);
+        }
+        target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
+                                candidates, MAX_CPUS);
+    }
+
+    /* One pending copy at most, none while active anywhere (hv_vdev_spi.h). */
+    struct vdev_spi_plan plan = vdev_spi_plan(pend, target, pending, active);
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (!(plan.clear & BIT(cpu)))
+            continue;
+        gicv3_cpuif_clear_pending(&t8152_cpuif[cpu], intid);
+        if ((u64)cpu != self)
+            hv_kick_cpu(cpu);
+    }
+    if (plan.raise >= 0) {
+        hv_t8152_gic_raise((u64)plan.raise, intid);
+        if ((u64)plan.raise != self)
+            hv_kick_cpu(plan.raise);
+    }
+    hv_t8152_gic_sync_vi();
+}
+
+void hv_t8152_gic_spi_level(u32 intid, bool level)
+{
+    if (!hv_t8152_vspi_live(intid) || !hv_t8152_gic() || intid >= GICV3_CPUIF_NR_INTID)
+        return;
+    spin_lock(&t8152_vspi_lock);
+    if (level)
+        t8152_vspi_level[intid / 32] |= BIT(intid % 32);
+    else
+        t8152_vspi_level[intid / 32] &= ~(u32)BIT(intid % 32);
+    if (hv_t8152_gic_owned() && smp_id() < MAX_CPUS)
+        hv_t8152_vspi_apply(intid);
+    spin_unlock(&t8152_vspi_lock);
+}
+
+/* Re-apply every carrier-emulated SPI's level: a GICD write, the claim, or its deactivation. */
+static void hv_t8152_vspi_reapply(u32 intid)
+{
+    /* Without its device's configure flag the SPI does not exist: the pre-D1 path, untouched. */
+    if (!hv_t8152_vspi_live(intid) || !hv_t8152_gic_owned() || smp_id() >= MAX_CPUS)
+        return;
+    spin_lock(&t8152_vspi_lock);
+    hv_t8152_vspi_apply(intid);
+    spin_unlock(&t8152_vspi_lock);
+}
+
+void hv_t8152_vspi_refresh(void)
+{
+    for (int i = 0; i < VDEV_SPI_COUNT; i++)
+        hv_t8152_vspi_reapply(vdev_spi_intids[i]);
+}
+
+/*
+ * One trapped ICC_* access on T8152.  Every ICC_* encoding (op0 3, op1 0, CRn
+ * 12, CRm 8-12, and ICC_PMR_EL1; Arm DDI 0487 system-register encodings) is
+ * answered here and never reaches the proxy.  Other CRn 12 registers (VBAR_EL1,
+ * RVBAR/RMR_EL1, ISR_EL1, DISR_EL1) are not GIC registers and are left to the
+ * normal paths.
+ */
+static bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32])
+{
+    if (!hv_t8152_gic())
+        return false;
+
+    u32 op0 = FIELD_GET(ESR_ISS_MSR_OP0, reg);
+    u32 op1 = FIELD_GET(ESR_ISS_MSR_OP1, reg);
+    u32 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
+    u32 crm = FIELD_GET(ESR_ISS_MSR_CRm, reg);
+    u32 op2 = FIELD_GET(ESR_ISS_MSR_OP2, reg);
+    u32 key = GICV3_CPUIF_REG(crn, crm, op2);
+    u64 cpu = smp_id();
+
+    bool icc = key == GICV3_ICC_PMR || (crn == 12 && crm >= 8 && crm <= 12);
+    if (op0 != 3 || op1 != 0 || !icc || cpu >= MAX_CPUS)
+        return false;
+
+    hv_el2_cause(HV_EL2_IRQ);
+
+    /*
+     * Not owned yet: the Mu phase (ICH_HCR_EL2 0, HCR_EL2.IMO clear, FMO set).
+     * There the Group 1 registers UNDEF at EL1 (measurement (f)) and only the
+     * SGI generation registers can trap, because IHI 0069 traps EL1 writes to
+     * ICC_SGI0R/SGI1R/ASGI1R_EL1 whenever HCR_EL2.IMO or FMO is 1.  Such a
+     * write from firmware or a boot application must not hand the GIC to the
+     * OS model: that would set IMO and take Mu's AIC interrupts away from it.
+     * So it is ignored (no SGI is generated; Mu is an AIC build and has no GIC
+     * SGIs to send), reads return 0 or the spurious INTID, and the GIC is
+     * claimed only by the OS-phase hooks (ExitBootServices, a guest write to
+     * the emulated distributor or a redistributor).
+     */
+    if (!hv_t8152_gic_owned()) {
+        bool ack = key == GICV3_ICC_IAR0 || key == GICV3_ICC_IAR1 || key == GICV3_ICC_NMIAR1 ||
+                   key == GICV3_ICC_HPPIR0 || key == GICV3_ICC_HPPIR1;
+        if (is_read)
+            regs[rt] = ack ? GIC_SPURIOUS_INTID : 0;
+        if (!t8152_mu_icc_logged[cpu]) {
+            t8152_mu_icc_logged[cpu] = true;
+            printf("HV: T8152: ICC_* S3_0_C%u_C%u_%u %s on CPU %d before the OS owns the GIC; "
+                   "ignored\n",
+                   crn, crm, op2, is_read ? "read" : "write", (int)cpu);
+        }
+        return true;
+    }
+
+    struct gicv3_cpuif *c = &t8152_cpuif[cpu];
+    struct gicv3_cpuif_effect fx;
+    u64 value = is_read ? 0 : regs[rt];
+
+    if (!gicv3_cpuif_access(c, hv_t8152_gic_priority, (void *)(uintptr_t)cpu, key, is_read, &value,
+                            &fx)) {
+        /* An ICC_* encoding outside the model (none is allocated in CRm 8-12 today): RAZ/WI. */
+        if (!t8152_cpuif_aux[cpu].unknown_logged) {
+            t8152_cpuif_aux[cpu].unknown_logged = true;
+            printf("HV: T8152: ICC_* S3_0_C%u_C%u_%u %s on CPU %d is RAZ/WI\n", crn, crm, op2,
+                   is_read ? "read" : "write", (int)cpu);
+        }
+        value = 0;
+        fx.acknowledged = fx.deactivated = -1;
+        fx.sgi1r = fx.igrpen1_enabled = false;
+    }
+    if (is_read)
+        regs[rt] = value;
+
+    if (fx.acknowledged >= 0) {
+        gic_cpuif_ack_count[cpu]++;
+        if (fx.acknowledged < GICV3_CPUIF_NR_INTID)
+            __atomic_fetch_add(&t8152_ack_by_intid[fx.acknowledged], 1, __ATOMIC_RELAXED);
+        if (!gic_cpuif_acked[cpu]) {
+            gic_cpuif_acked[cpu] = true;
+            printf("HV: T8152: guest acknowledged emulated INTID %d on CPU %d from pc 0x%lx\n",
+                   fx.acknowledged, (int)cpu, mrs(ELR_EL2));
+        }
+    }
+
+    if (fx.deactivated >= 0) {
+        u32 intid = (u32)fx.deactivated;
+
+        gic_cpuif_eoi_count[cpu]++;
+        /*
+         * As on T8142: a PPI's level comes from the timer and is re-asserted by
+         * hv_update_fiq() while CNTx_CTL.ISTATUS holds; an SPI's level lives in
+         * the AIC, whose EVENT read auto-masked the line, so completing it
+         * clears the software pending state and unmasks the line again (only a
+         * line aura owns: hv_aic_alias_is_owned()).
+         */
+        if (intid >= 32) {
+            gicv3_cpuif_clear_pending(c, intid);
+            if (hv_aic_alias_is_owned(intid))
+                aic_set_mask(hv_aic_alias_to_physical(intid), false);
+            /* D1: a carrier-emulated SPI still asserted is pending again (level-sensitive). */
+            if (vdev_spi_is_virtual(intid))
+                hv_t8152_vspi_reapply(intid);
+        }
+    }
+
+    if (fx.igrpen1_enabled && !t8152_cpuif_aux[cpu].brought_up) {
+        t8152_cpuif_aux[cpu].brought_up = true;
+        /*
+         * Firmware residue: an expired Mu timer deadline must not become the
+         * OS's first tick (see stale_cval_* in struct hv_gic_cpuif).  Device
+         * SPIs already pending stay pending: their AIC lines are masked until
+         * the guest completes them.
+         */
+        gicv3_cpuif_clear_pending(c, HV_VGIC_TIMER_P_INTID);
+        gicv3_cpuif_clear_pending(c, HV_VGIC_TIMER_V_INTID);
+        t8152_cpuif_aux[cpu].stale_p = hv_timer_firing(mrs(CNTP_CTL_EL02));
+        t8152_cpuif_aux[cpu].stale_v = hv_timer_firing(mrs(CNTV_CTL_EL02));
+        t8152_cpuif_aux[cpu].stale_cval_p = mrs(CNTP_CVAL_EL02);
+        t8152_cpuif_aux[cpu].stale_cval_v = mrs(CNTV_CVAL_EL02);
+        printf("HV: T8152: guest enabled emulated GIC group 1 on CPU %d (inherited timer "
+               "expiry p=%d v=%d)\n",
+               (int)cpu, t8152_cpuif_aux[cpu].stale_p, t8152_cpuif_aux[cpu].stale_v);
+    }
+
+    if (fx.sgi1r)
+        hv_t8152_gic_send_sgi(fx.sgi1r_value);
+
+    /* PMR, EOI, IGRPEN1 and ack all change what may be signalled. */
+    hv_t8152_gic_sync_vi();
+    return true;
+}
+
 static struct hv_gic_cpuif *hv_gic_cpuif_this(void)
 {
-    if (chip_id != T8142)
+    if (!hv_soft_gic_cpuif())
         return NULL;
 
     u64 cpu = smp_id();
@@ -2339,6 +3072,10 @@ static struct hv_gic_cpuif *hv_gic_cpuif_this(void)
  */
 static bool hv_gic_cpuif_active(void)
 {
+    /* T8152: live from the moment the guest OS owns the GIC (hv_t8152_gic_claim). */
+    if (chip_id == T8152)
+        return hv_t8152_gic_owned();
+
     struct hv_gic_cpuif *s = hv_gic_cpuif_this();
 
     return s != NULL && s->valid && s->igrpen1 != 0;
@@ -2484,6 +3221,11 @@ static int hv_gic_cpuif_select(struct hv_gic_cpuif *s)
 
 static void hv_gic_cpuif_sync_vi(void)
 {
+    if (chip_id == T8152) {
+        hv_t8152_gic_sync_vi();
+        return;
+    }
+
     struct hv_gic_cpuif *s = hv_gic_cpuif_this();
     if (s == NULL || !s->valid)
         return;
@@ -2534,6 +3276,11 @@ static void hv_gic_cpuif_sync_vi(void)
 
 static void hv_gic_cpuif_set_pending(u32 intid)
 {
+    if (chip_id == T8152) {
+        hv_t8152_gic_set_pending(intid);
+        return;
+    }
+
     struct hv_gic_cpuif *s = hv_gic_cpuif_this();
     if (s == NULL || !s->valid || intid >= HV_GIC_MAX_INTID)
         return;
@@ -2627,7 +3374,7 @@ static void hv_gic_cpuif_send_sgi(u64 val)
         if (cpu == self)
             hv_gic_cpuif_sync_vi();
         else
-            smp_send_ipi(cpu);
+            hv_kick_cpu(cpu);
     }
 }
 
@@ -2638,6 +3385,11 @@ static void hv_gic_cpuif_send_sgi(u64 val)
  */
 static void hv_gic_cpuif_timer_pend(bool physical)
 {
+    if (chip_id == T8152) {
+        hv_t8152_gic_timer_pend(physical);
+        return;
+    }
+
     struct hv_gic_cpuif *s = hv_gic_cpuif_this();
     if (s == NULL || !s->valid)
         return;
@@ -2763,7 +3515,8 @@ static bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u6
 
 static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool probe)
 {
-    if (chip_id != T8142)
+    /* T8152 has its own model (hv_handle_t8152_gic_cpuif). */
+    if (!hv_soft_gic_cpuif() || chip_id == T8152)
         return false;
 
     u64 cpu = smp_id();
@@ -3030,6 +3783,49 @@ static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32
 }
 
 /*
+ * Chip tag for the absent-PMUv3 recovery's console lines.  The recovery started on T8142
+ * and keeps its "HV: T8142: ..." lines there byte for byte; on T8152 the same lines say
+ * T8152, so a J804 log never claims to come from J813.
+ */
+static const char *hv_absent_pmu_chip(void)
+{
+    return chip_id == T8152 ? "T8152" : "T8142";
+}
+
+/*
+ * Stage-1 + stage-2 translate for the absent-PMUv3 recovery, which reads and writes guest
+ * text through EL2's own mapping of the result.  On T8152 the result must also lie inside
+ * the guest RAM window with `len` bytes to spare: the only other things stage 2 maps there
+ * are device pages (the AIC, Device-nGnRnE), and an EL2 read of one of those is not a
+ * harmless probe -- reading AIC EVENT acknowledges an interrupt.  The image sweep and the
+ * module walk probe guest VAs they have only guessed at, so this is not hypothetical.
+ * Other chips keep the plain translation they had.
+ */
+static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)
+{
+    u64 pa;
+
+    /*
+     * T8152: a TTBR1 (kernel) VA is walked with EL1 permissions whatever EL the guest was in.
+     * The tick reads kernel structures (vectors, module list) from whichever context it
+     * interrupted; when that was EL0, an EL0-regime walk of a kernel VA fails the permission
+     * check and the work was silently skipped.  User VAs keep the trapped EL's regime.
+     */
+    if (chip_id == T8152 && (va & BIT(55)))
+        pa = hv_translate_el(va, false, w, 1, NULL);
+    else
+        pa = hv_translate(va, false, w, NULL);
+
+    if (pa && chip_id == T8152) {
+        u64 base, size;
+
+        if (!hv_t8152_guest_ram(&base, &size) || pa < base || len > size || pa - base > size - len)
+            return 0;
+    }
+    return pa;
+}
+
+/*
  * T8142 reports accesses to its absent architectural PMUv3 register bank as
  * an EL1 undefined instruction instead of producing an MDCR_EL2 sysreg trap.
  * Mu's exception vector therefore forwards the raw architectural system-
@@ -3227,7 +4023,7 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, u32 *insn_out, 
         return false;
 
     u64 fault_pc = mrs(ELR_EL12);
-    u64 insn_pa = hv_translate(fault_pc, false, false, NULL);
+    u64 insn_pa = hv_absent_pmu_translate(fault_pc, false, 4);
     if (!insn_pa)
         return false;
 
@@ -3444,7 +4240,7 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
      * we resolve the address and store to the physical page through EL2's own,
      * where the guest's permissions do not apply.
      */
-    u64 pa = hv_translate(va, false, false, NULL);
+    u64 pa = hv_absent_pmu_translate(va, false, 4);
     if (!pa) {
         /*
          * Not necessarily an error: a guest may publish VBAR_EL1 before the
@@ -3454,8 +4250,8 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
         static u64 untranslatable;
 
         if (untranslatable < 4 || (untranslatable % 4096) == 0)
-            printf("HV: T8142: guest undef vector 0x%lx not translatable (#%ld)\n", va,
-                   untranslatable);
+            printf("HV: %s: guest undef vector 0x%lx not translatable (#%ld)\n",
+                   hv_absent_pmu_chip(), va, untranslatable);
         untranslatable++;
         return false;
     }
@@ -3481,8 +4277,8 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
          * reached.  Firmware needs no redirect anyway -- it services these
          * faults itself through the sysreg assist.
          */
-        printf("HV: T8142: leaving guest undef vector 0x%lx alone, cannot replay 0x%08x\n", va,
-               orig);
+        printf("HV: %s: leaving guest undef vector 0x%lx alone, cannot replay 0x%08x\n",
+               hv_absent_pmu_chip(), va, orig);
         t8142_undef_vec[t8142_undef_vec_count].va = va;
         t8142_undef_vec[t8142_undef_vec_count].refused = true;
         t8142_undef_vec_count++;
@@ -3500,9 +4296,9 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
      */
     u32 back = read32(pa);
     if (back != HV_T8142_UNDEF_HVC_INSN) {
-        printf("HV: T8142: guest undef vector 0x%lx write did not stick at pa 0x%lx "
+        printf("HV: %s: guest undef vector 0x%lx write did not stick at pa 0x%lx "
                "(read back 0x%08x)\n",
-               va, pa, back);
+               hv_absent_pmu_chip(), va, pa, back);
         return false;
     }
 
@@ -3511,9 +4307,9 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
     t8142_undef_vec[t8142_undef_vec_count].orig = orig;
     t8142_undef_vec_count++;
 
-    printf("HV: T8142: guest undef vector 0x%lx (+0x%lx) redirected to EL2 at pa 0x%lx "
+    printf("HV: %s: guest undef vector 0x%lx (+0x%lx) redirected to EL2 at pa 0x%lx "
            "(displaced 0x%08x)\n",
-           va, slot, pa, orig);
+           hv_absent_pmu_chip(), va, slot, pa, orig);
     return true;
 }
 
@@ -3536,7 +4332,7 @@ void hv_verify_t8142_undef_vectors(void)
     if (!hv_windows_guest_compat_enabled())
         return;
 
-    if (chip_id != T8142)
+    if (!hv_absent_pmuv3())
         return;
 
     for (u32 i = 0; i < t8142_undef_vec_count; i++) {
@@ -3544,7 +4340,7 @@ void hv_verify_t8142_undef_vectors(void)
             continue;
 
         u64 va = t8142_undef_vec[i].va;
-        u64 pa = hv_translate(va, false, false, NULL);
+        u64 pa = hv_absent_pmu_translate(va, false, 4);
         if (!pa)
             continue; /* not mapped right now; nothing useful to do */
 
@@ -3561,9 +4357,9 @@ void hv_verify_t8142_undef_vectors(void)
 
             if (read32(stale) == HV_T8142_UNDEF_HVC_INSN) {
                 hv_write_guest_insn(stale, t8142_undef_vec[i].orig);
-                printf("HV: T8142: redirect for 0x%lx moved pa 0x%lx -> 0x%lx, restored "
+                printf("HV: %s: redirect for 0x%lx moved pa 0x%lx -> 0x%lx, restored "
                        "0x%08x at the old page\n",
-                       va, stale, pa, t8142_undef_vec[i].orig);
+                       hv_absent_pmu_chip(), va, stale, pa, t8142_undef_vec[i].orig);
             }
             t8142_undef_vec[i].pa = 0;
         }
@@ -3593,9 +4389,9 @@ void hv_verify_t8142_undef_vectors(void)
          * has to be replayable and recorded.
          */
         if (!hv_can_displace_vector_insn(cur)) {
-            printf("HV: T8142: redirect at 0x%lx lost, and 0x%08x cannot be replayed; "
+            printf("HV: %s: redirect at 0x%lx lost, and 0x%08x cannot be replayed; "
                    "dropping it\n",
-                   va, cur);
+                   hv_absent_pmu_chip(), va, cur);
             t8142_undef_vec[i] = t8142_undef_vec[--t8142_undef_vec_count];
             i--;
             continue;
@@ -3607,8 +4403,8 @@ void hv_verify_t8142_undef_vectors(void)
 
         t8142_undef_vec[i].pa = pa;
         t8142_undef_vec[i].orig = cur;
-        printf("HV: T8142: redirect at 0x%lx reinstated at pa 0x%lx (displaced 0x%08x)\n", va, pa,
-               cur);
+        printf("HV: %s: redirect at 0x%lx reinstated at pa 0x%lx (displaced 0x%08x)\n",
+               hv_absent_pmu_chip(), va, pa, cur);
     }
 }
 
@@ -3628,7 +4424,7 @@ static bool hv_unpatch_t8142_undef_vector(u64 va)
         if (t8142_undef_vec[i].va != va || t8142_undef_vec[i].refused)
             continue;
 
-        u64 pa = hv_translate(va, false, true, NULL);
+        u64 pa = hv_absent_pmu_translate(va, true, 4);
         if (pa)
             hv_write_guest_insn(pa, t8142_undef_vec[i].orig);
 
@@ -3683,7 +4479,7 @@ static bool hv_patch_t8142_pmu_site_quiet(u64 va, u32 insn, bool verbose)
     if (t8142_pmu_site_count >= HV_T8142_MAX_PMU_SITES)
         return false;
 
-    u64 pa = hv_translate(va, false, false, NULL);
+    u64 pa = hv_absent_pmu_translate(va, false, 4);
     if (!pa)
         return false;
 
@@ -3716,8 +4512,8 @@ static bool hv_patch_t8142_pmu_site_quiet(u64 va, u32 insn, bool verbose)
     t8142_pmu_site_count++;
 
     if (verbose)
-        printf("HV: T8142: absent-register site 0x%lx (0x%08x) redirected to EL2 at pa 0x%lx\n", va,
-               insn, pa);
+        printf("HV: %s: absent-register site 0x%lx (0x%08x) redirected to EL2 at pa 0x%lx\n",
+               hv_absent_pmu_chip(), va, insn, pa);
     return true;
 }
 
@@ -3749,7 +4545,7 @@ static bool hv_patch_t8142_pmu_site(u64 va, u32 insn)
 
 static bool hv_read_guest32(u64 va, u32 *out)
 {
-    u64 pa = hv_translate(va, false, false, NULL);
+    u64 pa = hv_absent_pmu_translate(va, false, 4);
 
     if (!pa)
         return false;
@@ -3908,9 +4704,9 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
 
         if (!full_logged) {
             full_logged = true;
-            printf("HV: T8142: image scan table full at %d images; further images rely on the "
+            printf("HV: %s: image scan table full at %d images; further images rely on the "
                    "vector redirect\n",
-                   (int)scanned_count);
+                   hv_absent_pmu_chip(), (int)scanned_count);
         }
         return;
     }
@@ -3950,7 +4746,7 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
              * watchdog conclude the hypervisor has hung. */
             hv_wdt_pet();
 
-            u64 pa = hv_translate(v, false, false, NULL);
+            u64 pa = hv_absent_pmu_translate(v, false, page_end - v);
             if (!pa) {
                 v = page_end;
                 continue;
@@ -3991,7 +4787,7 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
 
             hv_wdt_pet();
 
-            u64 pa = hv_translate(v, false, false, NULL);
+            u64 pa = hv_absent_pmu_translate(v, false, page_end - v);
             if (!pa) {
                 v = page_end;
                 continue;
@@ -4025,13 +4821,13 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
     }
 
     if (literals || overflow)
-        printf("HV: T8142: image at 0x%lx: %ld candidate(s) left alone as literal data, "
+        printf("HV: %s: image at 0x%lx: %ld candidate(s) left alone as literal data, "
                "%ld unchecked past the cap\n",
-               base, (u64)literals, (u64)overflow);
+               hv_absent_pmu_chip(), base, (u64)literals, (u64)overflow);
 
-    printf("HV: T8142: image at 0x%lx: scanned %ld words, redirected %ld absent-register "
+    printf("HV: %s: image at 0x%lx: scanned %ld words, redirected %ld absent-register "
            "accesses (%ld sites total)\n",
-           base, (u64)words, (u64)patched, (u64)t8142_pmu_site_count);
+           hv_absent_pmu_chip(), base, (u64)words, (u64)patched, (u64)t8142_pmu_site_count);
 
     /*
      * How many rewritten sites can write a callee-saved register at all.  The
@@ -4046,8 +4842,8 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
         if (rt >= 19 && rt <= 28)
             rt_callee_saved++;
     }
-    printf("HV: T8142: absent-register sites writing x19-x28: %u of %ld\n", rt_callee_saved,
-           (u64)t8142_pmu_site_count);
+    printf("HV: %s: absent-register sites writing x19-x28: %u of %ld\n", hv_absent_pmu_chip(),
+           rt_callee_saved, (u64)t8142_pmu_site_count);
 }
 
 /*
@@ -4091,8 +4887,8 @@ static bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
      */
     if (site != t8142_pmu_site[idx].va) {
         if (relocated < 8 || (relocated % 4096) == 0)
-            printf("HV: T8142: site %d (0x%lx) relocated to 0x%lx, emulated 0x%08x (#%ld)\n",
-                   (int)idx, t8142_pmu_site[idx].va, site, insn, relocated);
+            printf("HV: %s: site %d (0x%lx) relocated to 0x%lx, emulated 0x%08x (#%ld)\n",
+                   hv_absent_pmu_chip(), (int)idx, t8142_pmu_site[idx].va, site, insn, relocated);
         relocated++;
     }
 
@@ -4105,10 +4901,12 @@ static bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
      */
     if (((insn & 0xffe00000U) == 0xd5200000U) && rt >= 19 && rt <= 28) {
         if (callee_saved_emulated < 64)
-            printf("HV: T8142: CALLEE-SAVED WRITE x%ld = 0x%lx at 0x%lx (insn 0x%08x)\n", rt, out,
-                   site, insn);
+            printf("HV: %s: CALLEE-SAVED WRITE x%ld = 0x%lx at 0x%lx (insn 0x%08x)\n",
+                   hv_absent_pmu_chip(), rt, out, site, insn);
         callee_saved_emulated++;
-    } else if (__atomic_load_n(&site_emulated, __ATOMIC_RELAXED) < 8) {
+    } else if (chip_id != T8152) {
+        if (__atomic_load_n(&site_emulated, __ATOMIC_RELAXED) >= 8)
+            return true;
         /*
          * The first few only.  The old every-4096th line was a console write
          * (console_lock, then USB) from this unlocked path on whichever guest
@@ -4120,8 +4918,23 @@ static bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
          */
         u64 n = __atomic_fetch_add(&site_emulated, 1, __ATOMIC_RELAXED);
         if (n < 8)
-            printf("HV: T8142: site emulated 0x%08x at 0x%lx (#%ld)\n", insn, site, n);
+            printf("HV: %s: site emulated 0x%08x at 0x%lx (#%ld)\n", hv_absent_pmu_chip(), insn,
+                   site, n);
+    } else {
+        /*
+         * G6 r3: this runs on the unlocked fast path on every CPU.  A G6 desktop emulates about
+         * 600k sites a second, so "every 4096th" was ~150 console lines a second from CPUs that
+         * hold no hypervisor lock (a G6 session).  Every 2^20th (about one every 2 s there),
+         * counted atomically so two CPUs never print the same number.
+         */
+        u64 n = __atomic_fetch_add(&site_emulated, 1, __ATOMIC_RELAXED);
+        if (n < 8 || (n & (BIT(20) - 1)) == 0)
+            printf("HV: %s: site emulated 0x%08x at 0x%lx (#%ld)\n", hv_absent_pmu_chip(), insn,
+                   site, n);
+        return true;
     }
+    if (chip_id == T8152)
+        __atomic_fetch_add(&site_emulated, 1, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -4149,7 +4962,7 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     if (!hv_windows_guest_compat_enabled())
         return false;
 
-    if (chip_id != T8142)
+    if (!hv_absent_pmuv3())
         return false;
     u32 imm = ctx->esr & 0xffff;
 
@@ -4189,8 +5002,8 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
              * and the addresses say which image it came out of.
              */
             if (el0_sync_emul <= 8)
-                printf("HV: T8142: EL0 emulated 0x%08x at user pc 0x%lx (#%ld)\n", insn, fault_pc,
-                       el0_sync_emul);
+                printf("HV: %s: EL0 emulated 0x%08x at user pc 0x%lx (#%ld)\n",
+                       hv_absent_pmu_chip(), insn, fault_pc, el0_sync_emul);
         } else {
             el1_sync_emul++;
             /*
@@ -4200,13 +5013,13 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
              * absorbed silently by the vector.
              */
             if (el1_sync_emul <= 8)
-                printf("HV: T8142: EL1 emulated 0x%08x at unscanned pc 0x%lx (#%ld)\n", insn,
-                       fault_pc, el1_sync_emul);
+                printf("HV: %s: EL1 emulated 0x%08x at unscanned pc 0x%lx (#%ld)\n",
+                       hv_absent_pmu_chip(), insn, fault_pc, el1_sync_emul);
         }
 
         if (emulated < 8 || (emulated % 4096) == 0)
-            printf("HV: T8142: trampoline emulated 0x%08x at 0x%lx (#%ld)\n", insn, fault_pc,
-                   emulated);
+            printf("HV: %s: trampoline emulated 0x%08x at 0x%lx (#%ld)\n", hv_absent_pmu_chip(),
+                   insn, fault_pc, emulated);
         emulated++;
         return true;
     }
@@ -4253,8 +5066,8 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     static u64 lost;
 
     if (lost < 8 || (lost % 4096) == 0)
-        printf("HV: T8142: trampoline lost vector 0x%lx (orig 0x%08x) (#%ld)\n", vec_va, orig,
-               lost);
+        printf("HV: %s: trampoline lost vector 0x%lx (orig 0x%08x) (#%ld)\n", hv_absent_pmu_chip(),
+               vec_va, orig, lost);
     lost++;
 
     if (hv_unpatch_t8142_undef_vector(vec_va))
@@ -4314,7 +5127,7 @@ static bool wfi_trap_logged;
 
 static void hv_report_t8142_wfi_traps(void)
 {
-    printf("HV: T8142: guest WFIs held at EL2:");
+    printf("HV: %s: guest WFIs held at EL2:", hv_absent_pmu_chip());
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (cpu > 0 && !smp_is_alive(cpu))
             continue;
@@ -4335,9 +5148,9 @@ static void hv_report_t8142_el0_vector(void)
     if (!el0_pass && !el0_sync_emul && !el1_pass && !el1_sync_emul)
         return;
 
-    printf("HV: T8142: redirected sync vectors: EL0 %ld emulated / %ld passed, "
+    printf("HV: %s: redirected sync vectors: EL0 %ld emulated / %ld passed, "
            "EL1 %ld emulated / %ld passed\n",
-           el0_sync_emul, el0_pass, el1_sync_emul, el1_pass);
+           hv_absent_pmu_chip(), el0_sync_emul, el0_pass, el1_sync_emul, el1_pass);
 }
 
 /*
@@ -4408,8 +5221,8 @@ static void hv_report_t8142_current_process(struct exc_info *ctx)
         seen[seen_count][j] = name[j];
     seen_count++;
 
-    printf("HV: T8142: guest process now running: \"%s\" (pid %ld, EPROCESS 0x%lx)\n", name,
-           read64(pa + HV_NT_EPROCESS_PID_OFF), process);
+    printf("HV: %s: guest process now running: \"%s\" (pid %ld, EPROCESS 0x%lx)\n",
+           hv_absent_pmu_chip(), name, read64(pa + HV_NT_EPROCESS_PID_OFF), process);
 }
 
 static void hv_report_t8142_dead_process(u64 code, u64 param1)
@@ -4417,7 +5230,7 @@ static void hv_report_t8142_dead_process(u64 code, u64 param1)
     if (code != 0xef || !param1)
         return;
 
-    u64 pa = hv_translate(param1, false, false, NULL);
+    u64 pa = hv_absent_pmu_translate(param1, false, HV_NT_EPROCESS_STATUS_OFF + 4);
     if (!pa)
         return;
 
@@ -4429,9 +5242,9 @@ static void hv_report_t8142_dead_process(u64 code, u64 param1)
         name[i] = c;
     }
 
-    printf("HV: T8142:   dead process: pid %ld \"%s\" exit status 0x%08x (EPROCESS 0x%lx)\n",
-           read64(pa + HV_NT_EPROCESS_PID_OFF), name, read32(pa + HV_NT_EPROCESS_STATUS_OFF),
-           param1);
+    printf("HV: %s:   dead process: pid %ld \"%s\" exit status 0x%08x (EPROCESS 0x%lx)\n",
+           hv_absent_pmu_chip(), read64(pa + HV_NT_EPROCESS_PID_OFF), name,
+           read32(pa + HV_NT_EPROCESS_STATUS_OFF), param1);
 }
 
 static void hv_report_t8142_bugcheck(struct exc_info *ctx)
@@ -4440,7 +5253,12 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
     static u32 stuck;
     static bool reported;
 
-    if (reported || !t8142_kernel_base)
+    /*
+     * KiBugCheckData's RVA and the EPROCESS offsets come from the one ntoskrnl
+     * build measured on T8142; nothing here checks the build, so on any other
+     * chip a nonzero word at that RVA would print a fabricated bugcheck.
+     */
+    if (chip_id != T8142 || reported || !t8142_kernel_base)
         return;
 
     if (ctx->elr != prev_pc) {
@@ -4451,7 +5269,7 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
     if (++stuck < 3) /* a few ticks at the same PC, not a momentary sample */
         return;
 
-    u64 pa = hv_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, false, NULL);
+    u64 pa = hv_absent_pmu_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, 40);
     if (!pa)
         return;
 
@@ -4459,9 +5277,9 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
     if (!code) /* halted somewhere that is not a bugcheck */
         return;
 
-    printf("HV: T8142: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) at pc 0x%lx (rva 0x%lx)\n", code,
-           read64(pa + 8), read64(pa + 16), read64(pa + 24), read64(pa + 32), ctx->elr,
-           ctx->elr - t8142_kernel_base);
+    printf("HV: %s: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) at pc 0x%lx (rva 0x%lx)\n",
+           hv_absent_pmu_chip(), code, read64(pa + 8), read64(pa + 16), read64(pa + 24),
+           read64(pa + 32), ctx->elr, ctx->elr - t8142_kernel_base);
     hv_report_t8142_dead_process(code, read64(pa + 8));
     reported = true;
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
@@ -4477,7 +5295,20 @@ bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
     u32 insn = 0;
     u64 fault_pc = 0;
 
-    if (chip_id != T8142)
+    if (!hv_absent_pmuv3())
+        return false;
+
+    /*
+     * T8152: the wedge this recovers is an EL1 handler spinning on itself; a tick that
+     * interrupted guest EL0 cannot be looking at one.  Skip before translating anything, so
+     * the tick never walks an arbitrary user PC through the current process's TTBR0.  This is
+     * hygiene, not a confirmed fix: D3 run 1's SError (cpu6, 388 s after entry) was taken
+     * right after such a walk ("at s12e0r" of the interrupted user PC, from this function),
+     * but that walk uses the regime the guest's own fetch had just used, and an SError pending
+     * from earlier in the tick (the converter's scanout stores) is taken at the same place.
+     * It also keeps a stale ESR_EL12 plus a user-mode branch-to-self from looking like a wedge.
+     */
+    if (chip_id == T8152 && !(FIELD_GET(SPSR_M, ctx->spsr) >> 2))
         return false;
 
     /*
@@ -4486,15 +5317,15 @@ bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
      * handler has dealt with it, so acting on that alone would corrupt a
      * healthy guest.  A PC sitting on a branch-to-self is exact.
      */
-    u64 pc_pa = hv_translate(ctx->elr, false, false, NULL);
+    u64 pc_pa = hv_absent_pmu_translate(ctx->elr, false, 4);
     if (!pc_pa || read32(pc_pa) != 0x14000000) /* B .   (branch to self) */
         return false;
 
     if (!hv_emulate_t8142_pending_undef(ctx, &insn, &fault_pc))
         return false;
 
-    printf("HV: T8142: recovered guest from undefined sysreg access 0x%08x at 0x%lx\n", insn,
-           fault_pc);
+    printf("HV: %s: recovered guest from undefined sysreg access 0x%08x at 0x%lx\n",
+           hv_absent_pmu_chip(), insn, fault_pc);
 
     /*
      * Replace the access that faulted, so this site never reaches the guest's
@@ -4620,7 +5451,8 @@ static void hv_sweep_guest_images(u64 anchor)
         hv_scan_guest_image_absent_regs(page);
     }
 
-    printf("HV: T8142: swept 0x%lx..0x%lx for guest images, found %u\n", lo, hi, found);
+    printf("HV: %s: swept 0x%lx..0x%lx for guest images, found %u\n", hv_absent_pmu_chip(), lo, hi,
+           found);
 }
 
 static void hv_scan_guest_modules(void)
@@ -4628,7 +5460,7 @@ static void hv_scan_guest_modules(void)
     if (!hv_windows_guest_compat_enabled())
         return;
 
-    if (chip_id != T8142 || !t8142_kernel_base)
+    if (!hv_absent_pmuv3() || !t8142_kernel_base)
         return;
 
     u64 head = t8142_kernel_base + HV_NT_PSLOADEDMODULELIST_RVA;
@@ -4638,9 +5470,9 @@ static void hv_scan_guest_modules(void)
     if (!hv_read_guest64(head, &entry) || !entry || entry == head) {
         if (!reported) {
             reported = true;
-            printf("HV: T8142: module list head 0x%lx unreadable or empty "
+            printf("HV: %s: module list head 0x%lx unreadable or empty "
                    "(flink 0x%lx)\n",
-                   head, entry);
+                   hv_absent_pmu_chip(), head, entry);
         }
         return;
     }
@@ -4650,16 +5482,16 @@ static void hv_scan_guest_modules(void)
         first_base != t8142_kernel_base) {
         if (!reported) {
             reported = true;
-            printf("HV: T8142: module list at 0x%lx rejected: first entry 0x%lx "
+            printf("HV: %s: module list at 0x%lx rejected: first entry 0x%lx "
                    "DllBase 0x%lx != kernel 0x%lx\n",
-                   head, entry, first_base, t8142_kernel_base);
+                   hv_absent_pmu_chip(), head, entry, first_base, t8142_kernel_base);
         }
         return; /* not the list we think it is -- do nothing */
     }
 
     if (!reported) {
         reported = true;
-        printf("HV: T8142: walking guest module list at 0x%lx\n", head);
+        printf("HV: %s: walking guest module list at 0x%lx\n", hv_absent_pmu_chip(), head);
     }
 
     for (u32 i = 0; i < HV_NT_MAX_MODULES && entry && entry != head; i++) {
@@ -4707,7 +5539,7 @@ void hv_check_t8142_bugcheck(void)
     if (chip_id != T8142 || reported || !t8142_kernel_base)
         return;
 
-    u64 pa = hv_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, false, NULL);
+    u64 pa = hv_absent_pmu_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, 40);
     if (!pa)
         return;
 
@@ -4717,8 +5549,8 @@ void hv_check_t8142_bugcheck(void)
 
     reported = true;
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
-    printf("HV: T8142: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", code,
-           read64(pa + 8), read64(pa + 16), read64(pa + 24), read64(pa + 32));
+    printf("HV: %s: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", hv_absent_pmu_chip(),
+           code, read64(pa + 8), read64(pa + 16), read64(pa + 24), read64(pa + 32));
 #if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     if (hv_native_aic_windows_active()) {
         u32 cpu = smp_id();
@@ -4887,9 +5719,10 @@ void hv_report_t8142_gic_activity(void)
 {
     static u32 last_ack[MAX_CPUS];
     static u32 last_eoi[MAX_CPUS];
+    static u64 t8152_next;
     bool changed = false;
 
-    if (chip_id != T8142)
+    if (!hv_soft_gic_cpuif())
         return;
 
     /*
@@ -4898,9 +5731,20 @@ void hv_report_t8142_gic_activity(void)
      * samples beyond the health gate's ten-second progress buckets at 1 Hz.
      * Keep the real counters visible even if IRQ counts did not change; WFI
      * progress distinguishes a repeatedly waking idle core from a stuck wait.
+     *
+     * T8152: at most once a second.  Printed on every host tick (~100 Hz) with EL2
+     * console output, it was part of the per-interrupt cost during M3 run 2's storm,
+     * and a healthy 12-CPU clock would change the counts on every tick.
      */
-    hv_report_t8142_wfi_traps();
-    hv_report_t8142_el0_vector();
+    if (chip_id == T8152) {
+        u64 now = get_ticks();
+        if (now < t8152_next)
+            return;
+        t8152_next = now + mrs(CNTFRQ_EL0);
+    } else {
+        hv_report_t8142_wfi_traps();
+        hv_report_t8142_el0_vector();
+    }
 
     for (u32 cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (gic_cpuif_ack_count[cpu] != last_ack[cpu] ||
@@ -4913,7 +5757,7 @@ void hv_report_t8142_gic_activity(void)
     if (!changed)
         return;
 
-    printf("HV: T8142: emulated IRQ traffic (ack/eoi):");
+    printf("HV: %s: emulated IRQ traffic (ack/eoi):", chip_id == T8152 ? "T8152" : "T8142");
     for (u32 cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (!gic_cpuif_ack_count[cpu] && !gic_cpuif_eoi_count[cpu])
             continue;
@@ -4925,7 +5769,8 @@ void hv_report_t8142_gic_activity(void)
          * which interrupt, because "stuck in the clock" and "stuck in an IPI"
          * point at completely different faults.
          */
-        int stuck = hv_gic_bitmap_first_set(gic_cpuif[cpu].active);
+        int stuck = chip_id == T8152 ? hv_t8152_first_set(t8152_cpuif[cpu].active)
+                                     : hv_gic_bitmap_first_set(gic_cpuif[cpu].active);
         if (stuck >= 0)
             printf("(act=%d)", stuck);
         last_ack[cpu] = gic_cpuif_ack_count[cpu];
@@ -4933,6 +5778,16 @@ void hv_report_t8142_gic_activity(void)
     }
     printf("\n");
 
+    /*
+     * T8152: the WFI and sync-vector counters every 32nd report that changed, as before the
+     * T8142 housekeeping split (one console line a second costs more on J804's USB console).
+     */
+    static u32 periodic;
+
+    if (chip_id == T8152 && (periodic++ % 32) == 0) {
+        hv_report_t8142_wfi_traps();
+        hv_report_t8142_el0_vector();
+    }
 }
 
 void hv_scan_t8142_guest_modules(void)
@@ -4952,7 +5807,7 @@ void hv_track_t8142_undef_vector(struct exc_info *ctx)
 
     UNUSED(ctx);
 
-    if (chip_id != T8142)
+    if (!hv_absent_pmuv3())
         return;
 
     /*
@@ -5117,6 +5972,14 @@ void hv_report_tlbi_traps(void)
     printf("HV TLBI TRAPS os=%lu is=%lu other=%lu\n", os, is, other);
 }
 
+/* ID_AA64PFR0_EL1.EL0 and .EL1 both 0b0001: no AArch32 at EL0 or EL1 (Arm ARM). */
+static bool hv_t8152_aarch64_only(void)
+{
+    u64 pfr0 = _mrs(sr_tkn(ID_AA64PFR0_EL1));
+
+    return (pfr0 & 0xf) == 1 && ((pfr0 >> 4) & 0xf) == 1;
+}
+
 static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 {
     u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
@@ -5131,6 +5994,10 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     hv_count_tlbi_trap(reg);
 
     if (hv_handle_software_pmu(reg, is_read, rt, regs))
+        return true;
+
+    /* T8152: every ICC_* access traps (trap-all) and is answered by its own model. */
+    if (hv_handle_t8152_gic_cpuif(reg, is_read, rt, regs))
         return true;
 
     /*
@@ -5159,7 +6026,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 #define SYSREG_MAP_REFLECT(sr, to, physical, control)                                              \
     case SYSREG_ISS(sr):                                                                           \
         if (is_read) {                                                                             \
-            regs[rt] = _mrs(sr_tkn(to));                                                           \
+            regs[rt] = hv_t8152_gic_timer_guest_read(physical, control, _mrs(sr_tkn(to)));         \
         } else {                                                                                   \
             _msr(sr_tkn(to), regs[rt]);                                                            \
             hv_timer_reflect_guest_rearm(physical, control, regs[rt], regs[18] != 0);              \
@@ -5450,7 +6317,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                         .hw_irq = 0,
                     };
                     if (hv_sgi_queue_push(cpu, &pending))
-                        smp_send_ipi(cpu);
+                        hv_kick_cpu(cpu);
                 }
             }
             return true;
@@ -5951,6 +6818,13 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 // the (1 << 24) here makes the guest see that the MSR is reporting the GICv3 sysreg
                 // interface
                 //
+                // T8152: this is reported from the first read, also during the Mu phase, when
+                // the guest runs ICH_HCR_EL2 0 with HCR_EL2.IMO clear and ICC_IAR1_EL1 /
+                // ICC_IGRPEN1_EL1 UNDEF at EL1 (measurement (f)) without EL2 seeing it.  The value
+                // is not switched at the OS-phase claim because an ID register must not change
+                // under a running guest.  Assumed, not verified: no pre-ExitBootServices client
+                // (Mu's AIC FD, bootmgfw.efi, winload.efi) executes a Group 1 ICC_* instruction.
+                //
                 regs[rt] = _mrs(sr_tkn(ID_AA64PFR0_EL1)) | (1 << 24);
             } else {
                 //
@@ -6018,19 +6892,13 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             SYSREG_MAP(sys_reg(1, 0, 8, 5, 1), sys_reg(1, 0, 8, 2, 1)) // RVAE1OS -> RVAE1IS
 
         case SYSREG_ISS(SYS_ACTLR_EL1):
-            if (!cpu_features->actlr_el2 && !cpu_features->apple_sysregs_unlocked)
+            if (!cpu_features->actlr_el2 && !cpu_features->apple_sysregs_unlocked &&
+                chip_id != T8152)
                 return false;
-            if (is_read) {
-                if (cpu_features->actlr_el2)
-                    regs[rt] = mrs(SYS_ACTLR_EL12);
-                else
-                    regs[rt] = mrs(SYS_IMP_APL_ACTLR_EL12);
-            } else {
-                if (cpu_features->actlr_el2)
-                    msr(SYS_ACTLR_EL12, regs[rt]);
-                else
-                    msr(SYS_IMP_APL_ACTLR_EL12, regs[rt]);
-            }
+            if (is_read)
+                regs[rt] = hv_guest_actlr_read();
+            else
+                hv_guest_actlr_write(regs[rt]);
             return true;
 
         case SYSREG_ISS(SYS_IMP_APL_IPI_SR_EL1):
@@ -6119,13 +6987,51 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             return true;
             /* clang-format off */
         /* IPI handling */
-        SYSREG_MAP_IF(SYS_IMP_APL_IPI_CR_EL1, SYS_IMP_APL_IPI_CR_EL1,
-                      cpu_features->fast_ipi)
+        case SYSREG_ISS(SYS_IMP_APL_IPI_CR_EL1):
+            if (hv_fast_ipi()) {
+                if (is_read)
+                    regs[rt] = mrs(SYS_IMP_APL_IPI_CR_EL1);
+                else
+                    msr(SYS_IMP_APL_IPI_CR_EL1, regs[rt]);
+                return true;
+            }
+            /* T8152 polling path: no deferred-IPI countdown; reads 0, writes ignored. */
+            if (chip_id == T8152) {
+                if (is_read)
+                    regs[rt] = 0;
+                return true;
+            }
+            return false;
         /* M1RACLES reg, handle here due to silly 12.0 "mitigation" */
         case SYSREG_ISS(sys_reg(3, 5, 15, 10, 1)):
             if (is_read)
                 regs[rt] = 0;
             return true;
+    }
+
+    /*
+     * T8152: the rest of the ID group 3 space.  HCR_EL2.TID3 traps reads of
+     * every op0 3, op1 0, CRn 0, CRm 1-7 encoding (Arm ARM, HCR_EL2.TID3).  The
+     * AArch64 ID registers are answered above (ID_AA64PFR0_EL1 with GIC = 1, the
+     * system-register CPU interface hv_handle_t8152_gic_cpuif() emulates; the
+     * hardware reads 0 there, measurement (f)).  What is left is the AArch32 ID
+     * block (CRm 1-3) and unallocated encodings, which read as zero;
+     * ID_AA64FPFR0_EL1 (CRm 4, op2 7) reads 0 too (no FP8 features advertised).
+     * The AArch32 ID registers are UNKNOWN on an implementation without AArch32
+     * at any Exception level (Arm ARM, ID_PFR0_EL1 and the other AArch32 ID
+     * registers), so 0 is a permitted value -- but only on such a core.  That
+     * T8152 has no AArch32 was not measured (measurement (f) recorded only the
+     * GIC field), so it is checked here at run time: ID_AA64PFR0_EL1.EL0 [3:0]
+     * and .EL1 [7:4] must both read 0b0001, "AArch64 only" (Arm ARM,
+     * ID_AA64PFR0_EL1).  Otherwise these reads keep the old path (the proxy).
+     * EL2 never executes one of these encodings itself.
+     */
+    if (chip_id == T8152 && is_read && hv_t8152_aarch64_only() &&
+        FIELD_GET(ESR_ISS_MSR_OP0, reg) == 3 &&
+        FIELD_GET(ESR_ISS_MSR_OP1, reg) == 0 && FIELD_GET(ESR_ISS_MSR_CRn, reg) == 0 &&
+        FIELD_GET(ESR_ISS_MSR_CRm, reg) >= 1 && FIELD_GET(ESR_ISS_MSR_CRm, reg) <= 7) {
+        regs[rt] = 0;
+        return true;
     }
     return false;
 }
@@ -6135,13 +7041,13 @@ static bool hv_handle_smc(struct exc_info *ctx) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
     }
-    if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && chip_id == T8142) {
+    if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()) {
         u64 output = 0;
         bool handled = hv_handle_t8142_sysreg_assist((u32)ctx->regs[1], ctx->regs[2],
                                                      &output);
         if (handled && !t8142_sysreg_assist_logged) {
-            printf("HV: T8142: handled forwarded EL1 sysreg instruction 0x%08x at EL2\n",
-                   (u32)ctx->regs[1]);
+            printf("HV: %s: handled forwarded EL1 sysreg instruction 0x%08x at EL2\n",
+                   hv_absent_pmu_chip(), (u32)ctx->regs[1]);
             t8142_sysreg_assist_logged = true;
         }
         ctx->regs[0] = handled;
@@ -6233,7 +7139,8 @@ static bool hv_handle_msr(struct exc_info *ctx, u64 iss)
     switch (reg) {
         /* clang-format on */
         case SYSREG_ISS(SYS_IMP_APL_IPI_RR_LOCAL_EL1): {
-            if (!cpu_features->fast_ipi || is_read)
+            /* T8152 without Fast IPI: queue the tag; the target's 1 kHz tick delivers it. */
+            if (is_read || !(hv_fast_ipi() || chip_id == T8152))
                 return false;
             u64 mpidr = (regs[rt] & 0xff) | (mrs(MPIDR_EL1) & 0xffff00);
             for (int i = 0; i < MAX_CPUS; i++)
@@ -6253,13 +7160,16 @@ static bool hv_handle_msr(struct exc_info *ctx, u64 iss)
                      * Windows IPI as an EL2-only rendezvous.
                      */
                     sysop("dsb sy");
-                    msr(SYS_IMP_APL_IPI_RR_LOCAL_EL1, regs[rt]);
+                    if (hv_fast_ipi())
+                        msr(SYS_IMP_APL_IPI_RR_LOCAL_EL1, regs[rt]);
+                    else
+                        hv_kick_cpu(i);
                     return true;
                 }
             return false;
         }
         case SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1):
-            if (!cpu_features->fast_ipi || is_read)
+            if (is_read || !(hv_fast_ipi() || chip_id == T8152))
                 return false;
             u64 mpidr = (regs[rt] & 0xff) | ((regs[rt] & 0xff0000) >> 8);
             for (int i = 0; i < MAX_CPUS; i++) {
@@ -6272,7 +7182,10 @@ static bool hv_handle_msr(struct exc_info *ctx, u64 iss)
 #endif
                     __atomic_store_n(&pcpu[i].ipi_queued, true, __ATOMIC_RELEASE);
                     sysop("dsb sy");
-                    msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, regs[rt]);
+                    if (hv_fast_ipi())
+                        msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, regs[rt]);
+                    else
+                        hv_kick_cpu(i);
                     return true;
                 }
             }
@@ -6295,6 +7208,325 @@ static bool hv_handle_msr(struct exc_info *ctx, u64 iss)
     return false;
 }
 
+/*
+ * Where each guest CPU is, once a second (see guest_diag.h).  The counters are
+ * owner-written and read here without a lock; the snapshot is refreshed on every
+ * exit by hv_get_context(), so it is at most one exit old when printed.
+ */
+struct hv_guest_diag hv_guest_diag[MAX_CPUS];
+struct hv_vuart_diag hv_vuart_diag;
+static struct hv_guest_diag hv_guest_diag_last[MAX_CPUS];
+static u64 hv_vuart_diag_full_printed;
+static u64 hv_vuart_diag_recover_printed;
+
+static void hv_guest_diag_snapshot(struct exc_info *ctx)
+{
+    struct hv_guest_diag *d = &hv_guest_diag[ctx->cpu_id];
+
+    d->exits++;
+    d->elr = ctx->elr;
+    d->spsr = ctx->spsr;
+    /* _EL12: under E2H the plain _EL1 names reach this EL2's own registers. */
+    d->elr_el1 = mrs(ELR_EL12);
+    d->esr_el1 = mrs(ESR_EL12);
+    d->cntp_ctl = mrs(CNTP_CTL_EL02);
+    d->cntp_cval = mrs(CNTP_CVAL_EL02);
+    d->cntv_ctl = mrs(CNTV_CTL_EL02);
+    d->cntv_cval = mrs(CNTV_CVAL_EL02);
+    d->cntvoff = mrs(CNTVOFF_EL2);
+    d->cntpct = mrs(CNTPCT_EL0);
+}
+
+static void hv_guest_diag_note_sync(struct exc_info *ctx, u32 ec)
+{
+    struct hv_guest_diag *d = &hv_guest_diag[ctx->cpu_id];
+
+    switch (ec) {
+        case ESR_EC_MSR:
+            d->sysreg++;
+            break;
+        case ESR_EC_IMPDEF:
+            if (ctx->afsr1 == 0x1c00000)
+                d->smc++;
+            else
+                d->sysreg++;
+            break;
+        case ESR_EC_WFI:
+            d->wfx++;
+            break;
+        case ESR_EC_HVC:
+            d->hvc++;
+            break;
+        case ESR_EC_SMC:
+            d->smc++;
+            break;
+        case ESR_EC_DABORT_LOWER: {
+            /* HPFAR_EL2.FIPA, bits [47:4], holds IPA[55:12] of a stage-2 fault. */
+            u64 ipa = (((mrs(HPFAR_EL2) >> 4) & GENMASK(43, 0)) << 12) | (ctx->far & 0xfff);
+
+            d->dabort++;
+            if (hv_fb_shadow_contains(ipa))
+                d->dabort_fb++;
+            break;
+        }
+        default:
+            d->other_sync++;
+            break;
+    }
+}
+
+/* A FIQ taken while a guest timer is asserted and unmasked: the storm signature. */
+static void hv_guest_diag_note_fiq(void)
+{
+    struct hv_guest_diag *d = &hv_guest_diag[smp_id()];
+    u64 p = mrs(CNTP_CTL_EL02) & 7, v = mrs(CNTV_CTL_EL02) & 7;
+    const u64 asserted = CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE;
+
+    d->fiq++;
+    if (p == asserted || v == asserted)
+        d->fiq_guest_timer++;
+}
+
+static const char *hv_guest_diag_route(void)
+{
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    if (!hv_native_aic_active())
+        return "none";
+    if (hv_native_aic_windows_ready())
+        return "win";
+    if (hv_gic_cpuif_active())
+        return "gic";
+    if (hv_native_aic_windows_active())
+        return "win-carrier";
+    if (hv_native_aic_mu_timer_active())
+        return "mu";
+    if (hv_native_aic_mu_aic_ready())
+        return "wait-timer";
+    return "wait-aic";
+#else
+    return "vgic";
+#endif
+}
+
+static const char *hv_guest_diag_mode(u64 spsr)
+{
+    switch (spsr & 0xf) {
+        case 0x0:
+            return "EL0t";
+        case 0x4:
+            return "EL1t";
+        case 0x5:
+            return "EL1h";
+        default:
+            return "EL?";
+    }
+}
+
+#define HV_GDIAG_DELTA(f) (cur.f - last->f)
+
+/* "+1.250ms" (compare value ahead of the counter: due in), "-75000.000ms" (behind), "never". */
+static void hv_gdiag_due(char *buf, size_t n, u64 cval, u64 now, u64 freq_ms)
+{
+    if (cval == ~0UL) {
+        snprintf(buf, n, "never");
+        return;
+    }
+    s64 d = (s64)(cval - now);
+    u64 mag = d >= 0 ? (u64)d : (u64)-d;
+    snprintf(buf, n, "%c%lu.%03lums", d >= 0 ? '+' : '-', mag / freq_ms,
+             (mag % freq_ms) * 1000 / freq_ms);
+}
+
+/*
+ * T8152, second line per reported vCPU: the timers as the guest sees them, the
+ * carrier's IMASK holds, the emulated PMCCNTR, and (OS phase) the CPU interface.
+ *   v= / p=   CNTV / CNTP CTL, then CVAL minus the guest's counter (CNTPCT - CNTVOFF for
+ *             CNTV; CNTPCT for CNTP), as of this CPU's last exit
+ *   held=VP   1 where the carrier holds that timer's IMASK (gicv3_timer_gate())
+ *   pmc=N/Tus emulated PMCCNTR reads in the last second / advance of the value read
+ *   en=       GICR_ISENABLER0 of this CPU's redistributor
+ *   pmr= rpr= g1=  ICC_PMR_EL1, running priority, ICC_IGRPEN1_EL1
+ *   ack= raise=    acknowledges / not-pending->pending edges in the last second
+ *   pend= act=     lowest pending / active INTID now (-1: none)
+ */
+static void hv_t8152_gdiag_line(int cpu, const struct hv_guest_diag *cur,
+                                const struct hv_guest_diag *last, u64 freq_ms)
+{
+    static u32 last_ack[MAX_CPUS];
+    static u64 last_raise[MAX_CPUS];
+    char v[24], p[24];
+
+    hv_gdiag_due(v, sizeof(v), cur->cntv_cval, cur->cntpct - cur->cntvoff, freq_ms);
+    hv_gdiag_due(p, sizeof(p), cur->cntp_cval, cur->cntpct, freq_ms);
+    u64 pmc_us = (cur->pmc_last - last->pmc_last) * 1000 / freq_ms;
+
+    if (!hv_t8152_gic_owned()) {
+        printf("HV: g%d t: v=%lx %s p=%lx %s pmc=%lu/%luus\n", cpu, cur->cntv_ctl, v,
+               cur->cntp_ctl, p, cur->pmc_reads - last->pmc_reads, pmc_us);
+        return;
+    }
+
+    const struct gicv3_cpuif *c = &t8152_cpuif[cpu];
+    u32 ack = gic_cpuif_ack_count[cpu];
+    u64 raise = __atomic_load_n(&t8152_raise_count[cpu], __ATOMIC_RELAXED);
+#ifdef ENABLE_VGIC_MODULE
+    u32 en = hv_vgic3_redist_enabled0(cpu);
+#else
+    u32 en = 0;
+#endif
+
+    printf("HV: g%d t: v=%lx %s p=%lx %s held=%d%d pmc=%lu/%luus | en=0x%x pmr=0x%x rpr=0x%x "
+           "g1=%d ack=%u raise=%lu pend=%d act=%d\n",
+           cpu, cur->cntv_ctl, v, cur->cntp_ctl, p, t8152_cpuif_aux[cpu].timer_held[1],
+           t8152_cpuif_aux[cpu].timer_held[0], cur->pmc_reads - last->pmc_reads, pmc_us, en,
+           c->pmr, gicv3_cpuif_running_priority(c), c->igrpen1, ack - last_ack[cpu],
+           raise - last_raise[cpu], hv_t8152_first_set(c->pending),
+           hv_t8152_first_set(c->active));
+    last_ack[cpu] = ack;
+    last_raise[cpu] = raise;
+}
+
+/* The four INTIDs with the largest delta of `now` against `prev`, then prev := now. */
+static void hv_t8152_top4(const char *what, const u32 *now, u32 *prev)
+{
+    u32 id[4] = {0}, n[4] = {0};
+    u32 total = 0;
+
+    for (u32 intid = 0; intid < GICV3_CPUIF_NR_INTID; intid++) {
+        u32 cur = __atomic_load_n(&now[intid], __ATOMIC_RELAXED);
+        u32 d = cur - prev[intid];
+
+        prev[intid] = cur;
+        total += d;
+        for (int slot = 0; slot < 4 && d; slot++) {
+            if (d <= n[slot])
+                continue;
+            for (int k = 3; k > slot; k--) {
+                id[k] = id[k - 1];
+                n[k] = n[k - 1];
+            }
+            id[slot] = intid;
+            n[slot] = d;
+            break;
+        }
+    }
+    printf(" %s=%u", what, total);
+    for (int slot = 0; slot < 4 && n[slot]; slot++)
+        printf("%s%u:%u", slot ? "," : "[", id[slot], n[slot]);
+    if (n[0])
+        printf("]");
+}
+
+/*
+ * T8152, one global line a second: interrupts raised and acknowledged per INTID
+ * (all CPUs, top four), SPIs enabled at the emulated distributor, and PSCI calls by
+ * function number.  Silent when nothing changed.
+ */
+static void hv_t8152_gdiag_global(void)
+{
+    static u32 last_raise[GICV3_CPUIF_NR_INTID];
+    static u32 last_ack[GICV3_CPUIF_NR_INTID];
+    static u32 last_psci[HV_PSCI_CALL_SLOTS];
+    static u32 last_spis = ~0u;
+    bool psci_changed = false;
+
+    for (int i = 0; i < HV_PSCI_CALL_SLOTS; i++)
+        psci_changed |= __atomic_load_n(&hv_psci_calls[i], __ATOMIC_RELAXED) != last_psci[i];
+
+    u32 spi[4] = {0};
+#ifdef ENABLE_VGIC_MODULE
+    u32 spis = hv_vgic3_dist_enabled_spis(spi, 4);
+#else
+    u32 spis = 0;
+#endif
+    if (!hv_t8152_gic_owned() && !psci_changed)
+        return;
+
+    printf("HV: gic/s:");
+    if (hv_t8152_gic_owned()) {
+        hv_t8152_top4("raise", t8152_raise_by_intid, last_raise);
+        hv_t8152_top4("ack", t8152_ack_by_intid, last_ack);
+        printf(" spi-en=%u", spis);
+        for (u32 i = 0; i < spis && i < 4; i++)
+            printf("%s%u", i ? "," : "[", spi[i]);
+        if (spis)
+            printf("%s]", spis > 4 ? ",..." : "");
+        if (spis != last_spis)
+            printf("(changed)");
+        last_spis = spis;
+    }
+    printf(" psci:");
+    for (int i = 0; i < HV_PSCI_CALL_SLOTS; i++) {
+        u32 now = __atomic_load_n(&hv_psci_calls[i], __ATOMIC_RELAXED);
+        if (now != last_psci[i])
+            printf(" %x=%u", i, now - last_psci[i]);
+        last_psci[i] = now;
+    }
+    printf("\n");
+}
+
+void hv_guest_diag_report(void)
+{
+    u64 freq_ms = mrs(CNTFRQ_EL0) / 1000;
+    const char *route = hv_guest_diag_route();
+
+    if (!freq_ms)
+        freq_ms = 1;
+
+    u64 full_edges = __atomic_load_n(&hv_vuart_diag.full_edges, __ATOMIC_RELAXED);
+    if (full_edges != hv_vuart_diag_full_printed) {
+        hv_vuart_diag_full_printed = full_edges;
+        printf("HV: vuart: TX full (guest reads TXBE=0) for %lu ms now; %lu full edge(s) so far\n",
+               (mrs(CNTPCT_EL0) - hv_vuart_diag.full_at) / freq_ms, full_edges);
+    }
+    u64 recover_edges = __atomic_load_n(&hv_vuart_diag.recover_edges, __ATOMIC_RELAXED);
+    if (recover_edges != hv_vuart_diag_recover_printed) {
+        hv_vuart_diag_recover_printed = recover_edges;
+        printf("HV: vuart: TX has space again %lu ms ago, after %lu ms full\n",
+               (mrs(CNTPCT_EL0) - hv_vuart_diag.recover_at) / freq_ms,
+               (hv_vuart_diag.recover_at - hv_vuart_diag.full_at) / freq_ms);
+    }
+
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        struct hv_guest_diag cur = hv_guest_diag[cpu];
+        struct hv_guest_diag *last = &hv_guest_diag_last[cpu];
+
+        /* Only a CPU that took an exit since the last report has been in the guest. */
+        if (cur.exits == last->exits && cur.irq == last->irq)
+            continue;
+
+        char daif[5] = {
+            (cur.spsr & BIT(9)) ? 'D' : '-',
+            (cur.spsr & BIT(8)) ? 'A' : '-',
+            (cur.spsr & BIT(7)) ? 'I' : '-',
+            (cur.spsr & BIT(6)) ? 'F' : '-',
+            0,
+        };
+        s64 late = (s64)(cur.cntpct - cur.cntp_cval);
+
+        printf("HV: g%d %s pc=0x%lx%s %s %s elr1=0x%lx esr1=0x%lx | ex=%lu sr=%lu da=%lu fb=%lu "
+               "vu=%lu/%lu tx=%lu full=%lu wfx=%lu hvc=%lu smc=%lu o=%lu fiq=%lu gt=%lu irq=%lu "
+               "refl=%lu hold=%lu vi=%lu | cntp=%lx %s=%lums cntv=%lx\n",
+               cpu, route, cur.elr, cur.elr == last->elr ? "(same)" : "",
+               hv_guest_diag_mode(cur.spsr), daif, cur.elr_el1, cur.esr_el1, HV_GDIAG_DELTA(exits),
+               HV_GDIAG_DELTA(sysreg), HV_GDIAG_DELTA(dabort), HV_GDIAG_DELTA(dabort_fb),
+               HV_GDIAG_DELTA(vuart_rd), HV_GDIAG_DELTA(vuart_wr), HV_GDIAG_DELTA(vuart_tx),
+               HV_GDIAG_DELTA(vuart_txfull), HV_GDIAG_DELTA(wfx), HV_GDIAG_DELTA(hvc),
+               HV_GDIAG_DELTA(smc), HV_GDIAG_DELTA(other_sync) + HV_GDIAG_DELTA(serror),
+               HV_GDIAG_DELTA(fiq), HV_GDIAG_DELTA(fiq_guest_timer), HV_GDIAG_DELTA(irq),
+               HV_GDIAG_DELTA(timer_reflect), HV_GDIAG_DELTA(timer_unrouted_mask),
+               HV_GDIAG_DELTA(virq_exit), cur.cntp_ctl, late >= 0 ? "late" : "due",
+               (u64)(late >= 0 ? late : -late) / freq_ms, cur.cntv_ctl);
+        if (chip_id == T8152)
+            hv_t8152_gdiag_line(cpu, &cur, last, freq_ms);
+        *last = cur;
+    }
+    if (chip_id == T8152)
+        hv_t8152_gdiag_global();
+}
+
+#undef HV_GDIAG_DELTA
+
 static void hv_get_context(struct exc_info *ctx)
 {
     ctx->spsr = hv_get_spsr();
@@ -6309,6 +7541,7 @@ static void hv_get_context(struct exc_info *ctx)
     ctx->mpidr = mrs(MPIDR_EL1);
 
     sysop("isb");
+    hv_guest_diag_snapshot(ctx);
 }
 
 /*
@@ -6448,8 +7681,14 @@ static void hv_exc_exit(struct exc_info *ctx)
 static bool hv_handle_wfx(struct exc_info *ctx)
 {
     /* ISS[1:0] "TI": 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET. */
-    if (FIELD_GET(ESR_ISS, ctx->esr) & 1)
-        return false; // WFE is not trapped (HCR_EL2.TWE is clear) and has no handler here
+    if (FIELD_GET(ESR_ISS, ctx->esr) & 1) {
+        /*
+         * Only T8152 sets HCR_EL2.TWE (see hv_init()).  WFE and WFET may complete at any
+         * time (Arm ARM, wait for event), so finish it at once without sleeping: the guest
+         * loops and re-checks.  Elsewhere TWE is clear and this is never reached.
+         */
+        return chip_id == T8152;
+    }
 
     wfi_trap_count[smp_id()]++;
     hv_el2_cause(HV_EL2_WFI);
@@ -6477,6 +7716,8 @@ static bool hv_handle_wfx(struct exc_info *ctx)
      * so waiting on one would stall until the next physical tick.
      */
     hv_windows_mtp_poll();
+    /* I1: the T8152 MTP keyboard, the same way (1 ms floor, one servicer, no SPI driven here). */
+    hv_input_idle_poll();
     if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF))) {
         /*
          * Bound the wait.  A virtual interrupt does not end a WFI executed at
@@ -6491,7 +7732,14 @@ static bool hv_handle_wfx(struct exc_info *ctx)
          * a whole frame, under the lock -- cut guest interrupt throughput by
          * more than an order of magnitude.
          */
-        hv_fb_convert_idle();
+        if (chip_id == T8152) {
+            /* G6-S: a flip in flight first (interrupt-aware bands), else the shadow sweep (which
+             * stands down while flips own the panel and also stops on a pending interrupt). */
+            if (!hv_scanout_work_idle())
+                hv_fb_convert_idle();
+        } else {
+            hv_fb_convert_idle();
+        }
         /* Unlocked idle path, same as the slice above: this is where most of
          * the change detection actually happens, because an idle guest exits
          * here constantly and a busy one does not need watching as closely. */
@@ -6565,6 +7813,7 @@ void hv_exc_sync(struct exc_info *ctx)
     }
 
     hv_get_context(ctx);
+    hv_fatal_note_trap(HV_FATAL_TRAP_SYNC, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
 
     /*
      * Keep the absent-register redirect current from here rather than only
@@ -6580,6 +7829,8 @@ void hv_exc_sync(struct exc_info *ctx)
 
     bool handled = false;
     u32 ec = FIELD_GET(ESR_EC, ctx->esr);
+
+    hv_guest_diag_note_sync(ctx, ec);
 
     switch (ec) {
         case ESR_EC_MSR:
@@ -6772,6 +8023,13 @@ void hv_exc_irq(struct exc_info *ctx)
      * with 'I', means the CPU was in this vector rather than out in the guest.
      */
     hv_wdt_breadcrumb('I');
+    HV_GUEST_DIAG_INC(irq);
+    /*
+     * Record the exit here, outside the #ifdef below, so the shipped ENABLE_VGIC_MODULE build
+     * records it too.  That path never calls hv_get_context(): read ELR/SPSR directly.  An IRQ
+     * has no syndrome and no fault address, so ESR and FAR are recorded as 0.
+     */
+    hv_fatal_note_trap(HV_FATAL_TRAP_IRQ, 0, mrs(ELR_EL2), mrs(SPSR_EL2), 0);
 
     /*
      * Answer an outstanding rendezvous before touching any AIC, carrier or HCR
@@ -6877,7 +8135,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * be acknowledged and injected forever.
      */
     if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && irq >= HV_TIMER_SWIRQ_BASE &&
-        irq < HV_TIMER_SWIRQ_BASE + (2 * MAX_CPUS)) {
+        irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
         aic_set_mask(irq, true);
         aic_set_sw(irq, false);
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);
@@ -6885,6 +8143,43 @@ void hv_exc_irq(struct exc_info *ctx)
     }
 #endif
 
+    /*
+     * T8152: a device line the AIC routed to this CPU becomes pending on this
+     * CPU's software interface; EVENT already acknowledged and auto-masked it,
+     * and the guest's completion unmasks it (hv_handle_t8152_gic_cpuif).  No
+     * list register and no ICH_MISR/EISR access: nothing on T8152 uses them.
+     */
+    if (chip_id == T8152 && hv_t8152_gic_owned()) {
+        if (type == AIC_EVENT_TYPE_HW) {
+            /*
+             * D4 (launches with --windows-usb only, hv_usb_enabled): only a line the carrier
+             * owns on the guest's behalf (an attached port's alias,
+             * hv_aic_alias_lookup_physical) becomes a guest INTID.  Any other hardware line
+             * stays masked (EVENT already auto-masked it; mask it again in case it was
+             * unmasked elsewhere), is counted and logged once: identity injection would hand
+             * the guest an unknown device's interrupt, or an INTID at or above 1020.
+             * Launches without USB keep the D3-validated path unchanged: the line is pended
+             * under hv_aic_alias_to_published() (its own number when not aliased).
+             */
+            u32 guest_irq;
+            if (!hv_usb_enabled()) {
+                guest_irq = hv_aic_alias_to_published(irq);
+            } else if (!hv_aic_alias_lookup_physical(irq, &guest_irq)) {
+                aic_set_mask(irq, true);
+                t8152_unowned_irq(irq);
+                return;
+            } else {
+                hv_usb_note_irq(irq);
+            }
+            if (!gic_cpuif_aic_logged[smp_id()]) {
+                gic_cpuif_aic_logged[smp_id()] = true;
+                printf("HV: T8152: AIC line %u -> INTID %u at EL2 on CPU %d\n", irq, guest_irq,
+                       (int)smp_id());
+            }
+            hv_gic_cpuif_set_pending(guest_irq);
+        }
+        return;
+    }
     if (type == 0) { // maintenance IRQ?
         u64 misr = mrs(ICH_MISR_EL2);
         u64 eisr = mrs(ICH_EISR_EL2);
@@ -6967,7 +8262,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * auto-masked the physical source -- the guest's EOIR trap is what unmasks
      * it again.
      */
-    if (chip_id == T8142) {
+    if (hv_soft_gic_cpuif()) {
         /*
          * One line per core the first time a real device interrupt makes it to
          * EL2.  Without it, "the AIC never presented it" and "EL2 never took
@@ -6977,7 +8272,7 @@ void hv_exc_irq(struct exc_info *ctx)
          */
         if (!gic_cpuif_aic_logged[smp_id()]) {
             gic_cpuif_aic_logged[smp_id()] = true;
-            printf("HV: T8142: AIC line %u -> INTID %u at EL2 on CPU %d "
+            printf("HV: soft GIC cpuif: AIC line %u -> INTID %u at EL2 on CPU %d "
                    "(hcr 0x%lx)\n",
                    irq, guest_irq, (int)smp_id(), mrs(HCR_EL2));
         }
@@ -7025,7 +8320,7 @@ void hv_exc_irq(struct exc_info *ctx)
     }
 #else
     /* The 'I' breadcrumb is now emitted at function entry, for every build. */
-    hv_get_context(ctx);
+    hv_get_context(ctx); /* the exit was recorded at entry, above */
     hv_exc_entry();
     hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_IRQ, NULL);
     hv_exc_exit(ctx);
@@ -7040,6 +8335,7 @@ void hv_exc_fiq(struct exc_info *ctx)
 #endif
     bool tick = false;
 
+    hv_guest_diag_note_fiq();
     hv_maybe_exit();
 
     //
@@ -7061,7 +8357,7 @@ void hv_exc_fiq(struct exc_info *ctx)
 
     int interruptible_cpu = hv_pinned_cpu;
     if (interruptible_cpu == -1)
-        interruptible_cpu = boot_cpu_idx;
+        interruptible_cpu = hv_tick_owner(); /* the boot CPU unless --windows-tick-cpu moved it */
 
     /*
      * Recover a guest-origin Fast-IPI tag even when its physical IPI latch was
@@ -7121,7 +8417,10 @@ void hv_exc_fiq(struct exc_info *ctx)
         !hv_rendezvous_requested()) {
         // Non-interruptible CPU and it was just a timer tick / GIC SGI (or spurious), so just update FIQs
         hv_get_context(ctx);
+        hv_fatal_note_trap(HV_FATAL_TRAP_FIQ_FAST, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
         hv_update_fiq(ctx);
+        /* G6-S: one bounded band of a flip in flight, unlocked (two loads when there is none). */
+        hv_scanout_work(HV_SCANOUT_FAST_ROWS);
         if (tick)
             hv_arm_tick(true);
         return;
@@ -7130,6 +8429,7 @@ void hv_exc_fiq(struct exc_info *ctx)
     // Slow (single threaded) path
     hv_wdt_breadcrumb('F');
     hv_get_context(ctx);
+    hv_fatal_note_trap(HV_FATAL_TRAP_FIQ, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
     hv_windows_update_carrier_readiness(ctx);
     hv_exc_entry();
 
@@ -7196,8 +8496,12 @@ void hv_exc_fiq(struct exc_info *ctx)
      * controller EOI commits it. A local-tick retry can re-emit an uncommitted
      * EVENT without consuming a newer DELIVERABLE generation.
      */
-    u64 ipi_status = cpu_features->fast_ipi ? mrs(SYS_IMP_APL_IPI_SR_EL1) : 0;
-    if (ipi_status & IPI_SR_PENDING) {
+    u64 ipi_status = hv_fast_ipi() ? mrs(SYS_IMP_APL_IPI_SR_EL1) : 0;
+    /*
+     * T8152 without Fast IPI has no physical edge: every FIQ (the 1 kHz tick
+     * included) is the delivery point, so drain the queues unconditionally.
+     */
+    if ((ipi_status & IPI_SR_PENDING) || (chip_id == T8152 && !hv_fast_ipi())) {
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
         HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_FIQ, ipi_status, PERCPU(ipi_queued));
 #endif
@@ -7208,8 +8512,10 @@ void hv_exc_fiq(struct exc_info *ctx)
          * exchange below.  The previous consume-then-ack order could clear a
          * newly-arrived edge while stranding its tag forever.
          */
-        msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
-        sysop("isb");
+        if (ipi_status & IPI_SR_PENDING) {
+            msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+            sysop("isb");
+        }
 #ifdef ENABLE_VGIC_MODULE
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
         if (!hv_native_aic_windows_active()) {
@@ -7241,8 +8547,31 @@ void hv_exc_serr(struct exc_info *ctx)
     hv_native_aic_exception_entry();
 #endif
     hv_wdt_breadcrumb('E');
+    HV_GUEST_DIAG_INC(serror);
+    /*
+     * T8152 (i0 session 2): keep the exit before this one; the note below overwrites it, and
+     * it is what says whether the SError was pending when EL2 last returned to the guest.
+     */
+    struct hv_fatal_trap prev;
+    hv_fatal_trap_snapshot(&prev);
     hv_get_context(ctx);
+    hv_fatal_note_trap(HV_FATAL_TRAP_SERROR, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
     hv_exc_entry();
+    /*
+     * G5b C-3: the console never waits for the host, except for this report: up to 2 s in all
+     * for the device to take it (under bhl, as the proxy forward below has always been), so it
+     * reaches the host ahead of the forward when the Mac is reading; after that it drops too.
+     */
+    if (chip_id == T8152) {
+        iodev_console_must_deliver(2000);
+        printf("HV: fatal: guest SError on cpu %d: host tick on cpu %d, boot CPU %d\n", smp_id(),
+               hv_tick_owner(), boot_cpu_idx);
+    }
+    /* Before the proxy: the host ends the session on a guest SError and reads nothing else. */
+    hv_windows_guest_serror_report(ctx->regs, ctx->sp, ctx->esr, ctx->elr, ctx->spsr, ctx->far,
+                                   ctx->afsr1, &prev, mrs(PAR_EL1));
+    if (chip_id == T8152)
+        iodev_console_must_deliver(0);
     hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SERROR, NULL);
     hv_exc_exit(ctx);
     hv_wdt_breadcrumb('e');

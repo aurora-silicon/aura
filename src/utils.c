@@ -12,6 +12,12 @@
 #include "utils.h"
 #include "vsprintf.h"
 #include "xnuboot.h"
+#ifdef AURA_WINDOWS
+#include "hv/windows/hv_ahci_nvme.h"
+#include "hv/windows/hv_gpu.h"
+#include "hv/windows/hv_usb.h"
+#include "nvme.h"
+#endif
 
 bool is_mac;
 
@@ -231,8 +237,44 @@ void flush_and_reboot(void)
             sysop("wfe");
     }
 #endif
+#ifdef AURA_WINDOWS
+    /*
+     * The Windows personality's one reset path (PLAN 0.5): panic(), assert,
+     * unhandled EL2 exceptions and hv_safe_reset() all end here.  A WD1 reset
+     * must never follow writes NVMe has not committed, so shut aura's NVMe
+     * session down first (a no-op without one); if that fails, or this is
+     * re-entered (a panic inside the shutdown, a second CPU), park instead.
+     */
+    static int entered;
+    if (__atomic_fetch_add(&entered, 1, __ATOMIC_ACQ_REL)) {
+        printf("reset re-entered; parking this CPU\n");
+        goto park;
+    }
+    /* D4: an attached xHCI must not keep DMA-ing into guest RAM through a live DART. */
+    hv_usb_emergency_stop();
+    /* G1: no guest access reaches the GPU from here on (the GPU itself is not touched). */
+    hv_gpu_emergency_stop();
+    /*
+     * D5: with the AHCI disk on the internal NVMe, its backend closes here: a bounded wait for
+     * the controller lock, then the normal shutdown, or CC.SHN directly.  Without the backend
+     * this is nvme_shutdown() as before.  Reset only once the controller confirmed it.
+     */
+    if (!hv_ahci_nvme_reset_close()) {
+        printf("NVMe shutdown not confirmed: not resetting. Parking. Holding power to exit is a "
+               "hard reset: the NVMe writes of this session may be lost or reordered, so restore "
+               "the Windows partition from the image or check it (chkdsk from WinPE) before the "
+               "next read-write session\n");
+        goto park;
+    }
+#endif
     iodev_console_flush();
     reboot();
+#ifdef AURA_WINDOWS
+park:
+    iodev_console_flush();
+    while (1)
+        sysop("wfe");
+#endif
 }
 
 void spin_init(spinlock_t *lock)
@@ -250,6 +292,18 @@ void spin_lock(spinlock_t *lock)
         return;
     }
 
+#ifdef AURA_WINDOWS
+    /*
+     * T8152 carrier: wait without WFE. The hypervisor lock is taken while a guest's
+     * SIMD/FP registers are live in hardware, a timer-woken WFI wipes them there
+     * (Phase 3 measurement (a)), and a WFE that really sleeps is not measured yet.
+     * Re-reading the lock is always a correct wait (Arm ARM: WFE is only a hint).
+     */
+    u64 no_wfe = chip_id == T8152;
+#else
+    u64 no_wfe = 0;
+#endif
+
     __asm__ volatile("1:\n"
                      "mov\t%0, -1\n"
                      "2:\n"
@@ -259,13 +313,14 @@ void spin_lock(spinlock_t *lock)
                      "\tldxr\t%0, %1\n"
                      "\tcmn\t%0, 1\n"
                      "\tbeq\t2b\n"
+                     "\tcbnz\t%3, 1b\n"
                      "\twfe\n"
                      "\tb\t1b\n"
                      "3:"
                      "\tstxr\t%w0, %2, %1\n"
                      "\tcbnz\t%w0, 2b\n"
                      : "=&r"(tmp), "+m"(lock->lock)
-                     : "r"(me)
+                     : "r"(me), "r"(no_wfe)
                      : "cc", "memory");
 
     assert(__atomic_load_n(&lock->lock, __ATOMIC_RELAXED) == me);

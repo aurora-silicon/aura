@@ -294,6 +294,8 @@ def harness_source():
         between(memory, "#define VADDR_L3_INDEX_BITS", "/*\n * aura supports 4K and 16K paging"),
         # mmu_pt_get_l1() to mmu_rm_mapping(): the table builder, the CTRR ranges and mmu_map()
         between(memory, "static u64 *mmu_pt_get_l1(u64 from, bool alloc)",
+                "/*\n * Make this side's own page-table changes"),
+        between(memory, "void mmu_rm_mapping(u64 from, size_t size)",
                 "static void mmu_map_mmio(void)"),
         HARNESS_TAIL,
     ))

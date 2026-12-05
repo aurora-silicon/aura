@@ -3,11 +3,14 @@
 #include "hv.h"
 #include "aic.h"
 #include "iodev.h"
+#include "soc.h"
 #include "sptm_virt.h"
 #include "uart.h"
 #include "uart_regs.h"
 #include "usb.h"
 #ifdef AURA_WINDOWS
+#include "windows/guest_diag.h"
+#include "windows/hv_input.h"
 #include "windows/serial_capture.h"
 #endif
 
@@ -19,6 +22,20 @@ u32 ufstat = 0;
 
 int vuart_irq = 0;
 #ifdef AURA_WINDOWS
+/*
+ * T8152 (J804) carrier: guest serial goes only to the USB CDC vUART interface
+ * (IODEV_USB_VUART) and, when enabled, the framed capture. The emulation never
+ * writes the physical uart0 or the AIC there: no uart0 interrupt line is kept
+ * (hv_map_vuart), so update_irq(), which runs on every trapped access and every
+ * poll tick, neither clears UTRSTAT on uart0 nor drives an AIC software line,
+ * and the HVLOG passthrough (a console printf, which reaches uart0) is off. Nothing
+ * shows uart0 is clocked when a guest runs on this route. The guest still reads
+ * the emulated UTRSTAT/UFSTAT and polls them.
+ */
+static bool vuart_physical_uart(void)
+{
+    return chip_id != T8152;
+}
 /* Rejected raw-CDC TX bytes when a guest ignores an attached full FIFO.
  * Independent from framed-capture loss accounting; inspect via the ELF symbol. */
 u64 vuart_tx_overruns;
@@ -35,6 +52,22 @@ static bool vuart_hw_off = false;
  * the CDC link goes away, `macvdmtool debugusb` brings XNU's console back on KIS. */
 static iodev_id_t vuart_tx_mirror = IODEV_MAX;
 
+/*
+ * Bytes the guest may read from the vUART.  I0 (hv_input.h): once the input device is
+ * attached with the host source, the RX direction is the host feed's (parsed on the tick), so
+ * the guest's UART sees an empty receiver: no RXD, no RX count, URXH reads 0.
+ */
+static ssize_t vuart_rx_queued(void)
+{
+#ifdef AURA_WINDOWS
+    if (hv_input_owns_vuart_rx())
+        return 0;
+#endif
+    if (vuart_tx_only)
+        return 0;
+    return iodev_can_read(IODEV_USB_VUART);
+}
+
 static void update_irq(void)
 {
     ssize_t rx_queued;
@@ -42,7 +75,9 @@ static void update_irq(void)
     if (!vuart_tx_only) {
 #ifdef AURA_WINDOWS
         /* Generic I/O event dispatch also flushes every console, which can block
-         * on an unrelated transport. Poll only the guest debug controller here. */
+         * on an unrelated transport. Poll only the guest debug controller here.
+         * G6 r3: iodev_lock() on the vUART also takes console_lock, because the controller
+         * is the proxy console's DWC3 and printf reaches it from unlocked CPUs (iodev.c). */
         iodev_lock(IODEV_USB_VUART);
         usb_dwc3_vuart_poll(iodev_get_opaque(IODEV_USB_VUART));
         iodev_unlock(IODEV_USB_VUART);
@@ -56,6 +91,19 @@ static void update_irq(void)
     if (!vuart_tx_only)
         tx_ready = iodev_can_write(IODEV_USB_VUART);
 #endif
+#ifdef AURA_WINDOWS
+    /* Edges only; the 1 Hz report prints them (never print from here). */
+    if (tx_ready == hv_vuart_diag.full) {
+        if (tx_ready) {
+            hv_vuart_diag.recover_at = mrs(CNTPCT_EL0);
+            hv_vuart_diag.recover_edges++;
+        } else {
+            hv_vuart_diag.full_at = mrs(CNTPCT_EL0);
+            hv_vuart_diag.full_edges++;
+        }
+        hv_vuart_diag.full = !tx_ready;
+    }
+#endif
     if (tx_ready)
         utrstat |= UTRSTAT_TXBE | UTRSTAT_TXE;
     else
@@ -64,7 +112,7 @@ static void update_irq(void)
 
     u32 tx_status = tx_ready ? 0 : UFSTAT_TXFULL | FIELD_PREP(UFSTAT_TXCNT, 15);
     ufstat = tx_status;
-    if (!vuart_tx_only && (rx_queued = iodev_can_read(IODEV_USB_VUART))) {
+    if ((rx_queued = vuart_rx_queued())) {
         utrstat |= UTRSTAT_RXD;
         if (rx_queued > 15)
             ufstat = tx_status | FIELD_PREP(UFSTAT_RXCNT, 15) | UFSTAT_RXFULL;
@@ -127,6 +175,13 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
 
     update_irq();
 
+#ifdef AURA_WINDOWS
+    if (write)
+        HV_GUEST_DIAG_INC(vuart_wr);
+    else
+        HV_GUEST_DIAG_INC(vuart_rd);
+#endif
+
     if (write) {
         //         printf("HV: vuart W 0x%lx <- 0x%lx (%d)\n", addr, *val, width);
         switch (addr) {
@@ -136,6 +191,7 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
             case UTXH: {
                 uint8_t b = *val;
 #ifdef AURA_WINDOWS
+                HV_GUEST_DIAG_INC(vuart_tx);
                 hv_windows_serial_putc(b);
                 /* The Windows secondary CDC callback only enqueues once.
                  * Unbound/closed consoles consume and discard, as before.
@@ -154,7 +210,8 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
                     iodev_write(vuart_tx_mirror, &b, 1);
 #endif
 #ifdef AURA_WINDOWS
-                if (!hv_windows_serial_capture_enabled() && !hv_windows_serial_cdc_enabled())
+                if (!hv_windows_serial_capture_enabled() && !hv_windows_serial_cdc_enabled() &&
+                    vuart_physical_uart())
 #endif
                     handle_vuart_passthrough(b);
                 break;
@@ -169,7 +226,7 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
                 *val = ucon;
                 break;
             case URXH:
-                if (!vuart_tx_only && iodev_can_read(IODEV_USB_VUART)) {
+                if (vuart_rx_queued()) {
                     uint8_t c;
                     iodev_read(IODEV_USB_VUART, &c, 1);
                     *val = c;
@@ -179,9 +236,17 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
                 break;
             case UTRSTAT:
                 *val = utrstat;
+#ifdef AURA_WINDOWS
+                if (!(utrstat & UTRSTAT_TXBE))
+                    HV_GUEST_DIAG_INC(vuart_txfull);
+#endif
                 break;
             case UFSTAT:
                 *val = ufstat;
+#ifdef AURA_WINDOWS
+                if (ufstat & UFSTAT_TXFULL)
+                    HV_GUEST_DIAG_INC(vuart_txfull);
+#endif
                 break;
             default:
                 *val = 0;
@@ -207,6 +272,14 @@ void hv_map_vuart(u64 base, int irq, iodev_id_t iodev)
     vuart_tx_overruns = 0;
 #endif
     hv_map_hook(base, handle_vuart, 0x1000);
+#ifdef AURA_WINDOWS
+    /* Windows keeps its qualified secondary-CDC routing: no DockChannel mirror,
+     * no tx-only proxy fallback, and no console printf that would reach uart0 on T8152. */
+    usb_iodev_vuart_setup(iodev);
+    vuart_tx_iodev = IODEV_USB_VUART;
+    vuart_tx_only = false;
+    vuart_tx_mirror = IODEV_MAX;
+#else
     if (iodev >= IODEV_USB0 && iodev < IODEV_USB0 + USB_IODEV_COUNT) {
         usb_iodev_vuart_setup(iodev);
         vuart_tx_iodev = IODEV_USB_VUART;
@@ -217,7 +290,12 @@ void hv_map_vuart(u64 base, int irq, iodev_id_t iodev)
         vuart_tx_only = true;
         printf("HV: VUART TX mirrored to iodev %d (RX reserved for proxy)\n", iodev);
     }
+#endif
     vuart_irq = irq;
+#ifdef AURA_WINDOWS
+    if (!vuart_physical_uart())
+        vuart_irq = 0;
+#endif
     active = true;
 }
 

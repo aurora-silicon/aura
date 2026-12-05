@@ -12,10 +12,11 @@
  *     m1n1 in hypervisor mode.
  *
  * License:
- *     SPDX-License-Identifier: (BSD-2-Clause-Patent OR MIT)
+ *     SPDX-License-Identifier: GPL-2.0-only AND (BSD-2-Clause-Patent OR MIT)
  *
- *     Inspiration borrowed from the KVM vGIC driver in the Linux source tree. Original copyright
- * notice below.
+ *     Design and portions inspired by the Linux KVM ARM vGIC driver (arch/arm64/kvm/vgic),
+ *     Copyright (C) ARM Ltd. and Linux KVM contributors, licensed under GPL-2.0-only
+ *     (see LICENSES/GPL-2.0-only.txt).
  *
  */
 
@@ -54,13 +55,18 @@
  * owns its own interrupts and must not have them redirected to EL2.
  *
  * SGIs and PPIs deliberately do not arm it.  They are not AIC lines.
+ *
+ * T8152 (J804) takes the same path: its Mu profile derives from the J873 one,
+ * whose ExitBootServices clears the enable, and aura never sets it there.
+ * Whether delivery then works on J804 is an M2 hardware check.
  */
 static bool hv_vgic_aic_armed = false;
 
 static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
+    /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8142 && chip_id != T6031 && chip_id != T6034))
+        (chip_id != T8142 && chip_id != T8152 && chip_id != T6031 && chip_id != T6034))
         return;
 
     hv_vgic_aic_armed = true;
@@ -237,6 +243,13 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
     relative_addr = addr - dist_base;
     register_handled = false;
     unimplemented_reg_accessed = false;
+    /*
+     * T8152: Mu (an AIC build) never touches the emulated GIC, so a guest write
+     * here is an OS initialising it.  The guest OS then owns the GIC: trap-all
+     * and the software CPU interface (hv_t8152_gic_claim; no-op elsewhere).
+     */
+    if (write)
+        hv_t8152_gic_claim("guest write to the emulated distributor");
     if (write) {
         //
         // The guest attempted to write a register.
@@ -976,6 +989,9 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
     } else {
         vgic_log("\n");
     }
+    /* D1: an enable or routing change re-evaluates the carrier-emulated SPIs (hv_exc.c). */
+    if (write)
+        hv_t8152_vspi_refresh();
     return register_handled;
 }
 
@@ -987,6 +1003,113 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
 //   true - access has been handled successfully, even if the access itself is either bad or not
 //   permitted. false - access was not handled successfully.
 //
+/*
+ * T8152 (J804) redistributor SGI-frame registers the Windows HAL relies on, modelled per
+ * Arm IHI 0069.  The shared code below them is kept for the other chips:
+ *  - GICR_ISENABLER0 / GICR_ICENABLER0 are one enable word: a write of 1 sets / clears
+ *    that INTID's enable, a write of 0 has no effect, both read the enable state.  The
+ *    shared path stored an ISENABLER0 write verbatim (dropping earlier enables), never
+ *    cleared on ICENABLER0, and edited the active state instead.  The T8152 carrier
+ *    signals a timer PPI only while it is enabled here (hv_t8152_gic_timer_update()).
+ *  - GICR_IPRIORITYR0-7 are a byte array (INTID N at byte N).  An access of 1 << width
+ *    bytes reads or writes exactly those bytes.  The shared read path for IPRIORITYR4-7
+ *    stored the (zeroed) read buffer into the register, and a byte write at a word-
+ *    aligned INTID zeroed its three neighbours.  Windows programs priorities with
+ *    single-byte stores.
+ */
+_Static_assert(offsetof(vgicv3_redistributor_sgi_region_t, gicr_ppi_ipriority_reg) ==
+                   offsetof(vgicv3_redistributor_sgi_region_t, gicr_sgi_ipriority_reg) + 16,
+               "GICR_IPRIORITYR0-7 must be contiguous");
+
+static bool hv_vgic_t8152_redist_sgi_access(int cpu, u64 relative_addr, u64 *val, bool write,
+                                            int width)
+{
+    vgicv3_redistributor_sgi_region_t *sgi = &redistributors[cpu].sgi_region;
+
+    if (chip_id != T8152)
+        return false;
+
+    switch (relative_addr) {
+        case GIC_REDIST_ISENABLER0:
+        case GIC_REDIST_ICENABLER0:
+            if (write) {
+                u32 enabled = __atomic_load_n(&sgi->gicr_isenabler0, __ATOMIC_RELAXED);
+                if (relative_addr == GIC_REDIST_ISENABLER0)
+                    enabled |= (u32)*val;
+                else
+                    enabled &= ~(u32)*val;
+                __atomic_store_n(&sgi->gicr_isenabler0, enabled, __ATOMIC_RELAXED);
+                sgi->gicr_icenabler0 = enabled;
+            } else {
+                *val = __atomic_load_n(&sgi->gicr_isenabler0, __ATOMIC_RELAXED);
+            }
+            return true;
+        default:
+            break;
+    }
+
+    if (relative_addr >= GIC_REDIST_IPRIORITYR0 && relative_addr <= GIC_REDIST_IPRIORITYR7 + 3) {
+        u32 first = (u32)(relative_addr - GIC_REDIST_IPRIORITYR0);
+        u32 nbytes = 1u << width;
+        u8 *prio = (u8 *)sgi->gicr_sgi_ipriority_reg;
+        u64 out = 0;
+
+        for (u32 i = 0; i < nbytes && first + i < 32; i++) {
+            if (write)
+                prio[first + i] = (u8)(*val >> (8 * i));
+            else
+                out |= (u64)prio[first + i] << (8 * i);
+        }
+        if (!write)
+            *val = out;
+        return true;
+    }
+    return false;
+}
+
+u32 hv_vgic3_redist_enabled0(int cpu)
+{
+    if (redistributors == NULL || cpu < 0 || cpu >= MAX_CPUS)
+        return 0;
+    return __atomic_load_n(&redistributors[cpu].sgi_region.gicr_isenabler0, __ATOMIC_RELAXED);
+}
+
+u32 hv_vgic3_dist_enabled_spis(u32 *first, u32 max)
+{
+    u32 count = 0;
+
+    if (distributor == NULL)
+        return 0;
+    for (u32 reg = 1; reg < 32; reg++) {
+        u32 word = __atomic_load_n(&distributor->gicd_interrupt_set_enable_regs[reg],
+                                   __ATOMIC_RELAXED);
+        while (word) {
+            u32 bit = (u32)__builtin_ctz(word);
+            word &= word - 1;
+            if (count < max)
+                first[count] = reg * 32 + bit;
+            count++;
+        }
+    }
+    return count;
+}
+
+bool hv_vgic3_spi_enabled(u32 intid)
+{
+    if (distributor == NULL || intid < 32 || intid >= 1020)
+        return false;
+    u32 word =
+        __atomic_load_n(&distributor->gicd_interrupt_set_enable_regs[intid / 32], __ATOMIC_RELAXED);
+    return (word & BIT(intid % 32)) != 0;
+}
+
+u64 hv_vgic3_spi_route(u32 intid)
+{
+    if (distributor == NULL || intid < 32 || intid >= 1020)
+        return 0;
+    return __atomic_load_n(&distributor->gicd_interrupt_router_regs[intid - 32], __ATOMIC_RELAXED);
+}
+
 static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, bool write,
                                       int width)
 {
@@ -1018,7 +1141,12 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
     cpu_num = redist_cpu_ids[frame];
     if (cpu_num >= MAX_CPUS)
         return false;
-    if (write) {
+    /* T8152: as for the distributor (GICR_WAKER is written before a CPU interface is used). */
+    if (write)
+        hv_t8152_gic_claim("guest write to an emulated redistributor");
+    if (hv_vgic_t8152_redist_sgi_access(cpu_num, relative_addr, val, write, width)) {
+        register_handled = true;
+    } else if (write) {
         //
         // The guest attempted to write a register.
         // Handle it based on what they're trying to write, and preserve the value if
@@ -2174,6 +2302,22 @@ void hv_vgicv3_init(void)
              * MMIO hook -- must describe frames that actually exist.  Sizing
              * from the ADT instead publishes a frame with nothing behind it.
              */
+            num_cpus = hv_vgic_live_cpu_count();
+            if (num_cpus != (u16)smp_cpu_count())
+                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
+                       smp_cpu_count());
+            break;
+        case T8152:
+            /*
+             * J804 (M6).  The Mu J804 platform reuses the J873 (T8142 family)
+             * PCDs, so the carrier answers at the same 36-bit IPAs.  Nothing on
+             * J804 lives there (no ADT node at 0xF00000000..0xF40000000), and
+             * the vGIC is hooked MMIO, never mapped hardware.  Live cores, for
+             * the same reason as T8142.
+             */
+            dist_base = DIST_BASE_36_BIT;
+            redist_base = REDIST_BASE_36_BIT;
+            its_base = ITS_BASE_36_BIT;
             num_cpus = hv_vgic_live_cpu_count();
             if (num_cpus != (u16)smp_cpu_count())
                 printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,

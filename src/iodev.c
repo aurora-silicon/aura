@@ -41,6 +41,59 @@ char con_buf[CONSOLE_BUFFER_SIZE];
 size_t con_wp;
 size_t con_rp[IODEV_NUM];
 
+int in_iodev = 0;
+
+static DECLARE_SPINLOCK(console_lock);
+
+/*
+ * G6 r3: a device with console_controller set drives the same controller as a console (the
+ * Windows vUART is the second CDC interface of the proxy link's DWC3).  console_lock is what
+ * serializes the console's users of that controller: every console write, and every
+ * iodev_handle_events().  The console writes run on any CPU and need not hold the hypervisor
+ * lock (printf from an unlocked fast path), so the device's own lock alone let a vUART poll on one
+ * CPU run the DWC3 event loop and endpoint commands while another CPU's printf started a
+ * transfer on the same controller (the EL2 SError of G6 session 230552).  Such a device's
+ * accessors therefore take console_lock first, then the device lock, and mark the console busy
+ * (in_iodev) as iodev_handle_events() does, so a nested printf cannot re-enter the controller.
+ * Order: console_lock, then the device lock; nothing takes them the other way round.
+ */
+static void iodev_take(iodev_id_t id)
+{
+    if (!mmu_active())
+        return;
+    if (iodevs[id]->console_controller) {
+        spin_lock(&console_lock);
+        in_iodev++;
+    }
+    spin_lock(&iodevs[id]->lock);
+}
+
+static void iodev_drop(iodev_id_t id)
+{
+    if (!mmu_active())
+        return;
+    spin_unlock(&iodevs[id]->lock);
+    if (iodevs[id]->console_controller) {
+        in_iodev--;
+        spin_unlock(&console_lock);
+    }
+}
+
+/*
+ * G5b C-3: what a console output that cannot keep up costs, per device.  A device whose
+ * write_nonblocking takes fewer bytes than offered keeps the rest in con_buf (its backlog); once
+ * con_buf wraps past it, the oldest bytes are dropped and counted here instead of the writer
+ * waiting for the host.  A stall is a period with a backlog; longest_us its longest duration.
+ */
+static u64 con_dropped[IODEV_NUM], con_stalls[IODEV_NUM], con_stall_since[IODEV_NUM];
+static u64 con_stall_longest[IODEV_NUM], con_call_longest[IODEV_NUM];
+/*
+ * Must-deliver (iodev_console_must_deliver()): until this tick, a device that takes nothing is
+ * polled (its handle_events) and offered the rest again, instead of being left with a backlog.
+ * Only the fatal report and the guest-exit lines set it, with a bounded deadline.
+ */
+static u64 con_must_until;
+
 void iodev_register_device(iodev_id_t id, struct iodev *dev)
 {
     if (id >= IODEV_MAX)
@@ -64,11 +117,9 @@ ssize_t iodev_can_read(iodev_id_t id)
     if (!iodevs[id] || !iodevs[id]->ops->can_read)
         return 0;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->can_read(iodevs[id]->opaque);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -77,11 +128,9 @@ bool iodev_can_write(iodev_id_t id)
     if (!iodevs[id] || !iodevs[id]->ops->can_write)
         return false;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     bool ret = iodevs[id]->ops->can_write(iodevs[id]->opaque);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -90,11 +139,9 @@ ssize_t iodev_read(iodev_id_t id, void *buf, size_t length)
     if (!iodevs[id] || !iodevs[id]->ops->read)
         return -1;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->read(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -103,11 +150,9 @@ ssize_t iodev_write(iodev_id_t id, const void *buf, size_t length)
     if (!iodevs[id] || !iodevs[id]->ops->write)
         return -1;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->write(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -116,13 +161,11 @@ ssize_t iodev_write_nonblocking(iodev_id_t id, const void *buf, size_t length)
     if (!iodevs[id] || !iodevs[id]->ops->write)
         return -1;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->write_nonblocking
                       ? iodevs[id]->ops->write_nonblocking(iodevs[id]->opaque, buf, length)
                       : iodevs[id]->ops->write(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -131,13 +174,11 @@ ssize_t iodev_write_atomic(iodev_id_t id, const void *buf, size_t length)
     if (!iodevs[id] || !iodevs[id]->ops->write)
         return -1;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->write_atomic
                       ? iodevs[id]->ops->write_atomic(iodevs[id]->opaque, buf, length)
                       : iodevs[id]->ops->write(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -152,11 +193,9 @@ ssize_t iodev_try_write_atomic(iodev_id_t id, const void *buf, size_t length)
 {
     if (!iodev_has_atomic_write(id))
         return -1;
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->write_atomic(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -165,11 +204,9 @@ ssize_t iodev_queue(iodev_id_t id, const void *buf, size_t length)
     if (!iodevs[id] || !iodevs[id]->ops->queue)
         return iodev_write(id, buf, length);
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     ssize_t ret = iodevs[id]->ops->queue(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
     return ret;
 }
 
@@ -178,11 +215,9 @@ void iodev_flush(iodev_id_t id)
     if (!iodevs[id] || !iodevs[id]->ops->flush)
         return;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
     iodevs[id]->ops->flush(iodevs[id]->opaque);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
 }
 
 void iodev_lock(iodev_id_t id)
@@ -190,8 +225,7 @@ void iodev_lock(iodev_id_t id)
     if (!iodevs[id])
         return;
 
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
+    iodev_take(id);
 }
 
 void iodev_unlock(iodev_id_t id)
@@ -199,13 +233,14 @@ void iodev_unlock(iodev_id_t id)
     if (!iodevs[id])
         return;
 
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
+    iodev_drop(id);
 }
 
-int in_iodev = 0;
+void iodev_console_must_deliver(u32 ms)
+{
+    __atomic_store_n(&con_must_until, ms ? timeout_calculate(ms * 1000) : 0, __ATOMIC_RELEASE);
+}
 
-static DECLARE_SPINLOCK(console_lock);
 #ifdef SPTM_VIRT
 static int console_nolock[MAX_CPUS];
 
@@ -225,6 +260,53 @@ void iodev_console_leave_nolock(void)
         console_nolock[cpu]--;
 }
 #endif
+
+static bool con_must_deliver(void)
+{
+    u64 until = __atomic_load_n(&con_must_until, __ATOMIC_ACQUIRE);
+    return until && !timeout_expired(until);
+}
+
+/* One device write; in must-deliver mode, poll the device and retry until the deadline. */
+static ssize_t con_dev_write(iodev_id_t id, const void *buf, size_t length)
+{
+    ssize_t ret = iodev_write_nonblocking(id, buf, length);
+    while (ret <= 0 && con_must_deliver() && iodevs[id]->ops->handle_events) {
+        if (mmu_active())
+            spin_lock(&iodevs[id]->lock);
+        iodevs[id]->ops->handle_events(iodevs[id]->opaque);
+        if (mmu_active())
+            spin_unlock(&iodevs[id]->lock);
+        ret = iodev_write_nonblocking(id, buf, length);
+    }
+    return ret;
+}
+
+static void con_backlog_note(iodev_id_t id, bool backlog, u64 now)
+{
+    if (backlog && !con_stall_since[id]) {
+        con_stall_since[id] = now ? now : 1;
+        con_stalls[id]++;
+    } else if (!backlog && con_stall_since[id]) {
+        u64 us = ticks_to_usecs(now - con_stall_since[id]);
+        if (us > con_stall_longest[id])
+            con_stall_longest[id] = us;
+        con_stall_since[id] = 0;
+    }
+}
+
+void iodev_console_stats(iodev_id_t id, struct iodev_console_stats *st)
+{
+    memset(st, 0, sizeof(*st));
+    if ((unsigned)id >= IODEV_NUM)
+        return;
+    st->dropped = __atomic_load_n(&con_dropped[id], __ATOMIC_RELAXED);
+    st->stalls = __atomic_load_n(&con_stalls[id], __ATOMIC_RELAXED);
+    st->longest_stall_us = __atomic_load_n(&con_stall_longest[id], __ATOMIC_RELAXED);
+    st->longest_call_us = __atomic_load_n(&con_call_longest[id], __ATOMIC_RELAXED);
+    u64 since = __atomic_load_n(&con_stall_since[id], __ATOMIC_RELAXED);
+    st->stalled_now_us = since ? ticks_to_usecs(get_ticks() - since) : 0;
+}
 
 static void _iodev_console_write_helper(iodev_id_t iod, char prefix, const void *buf, size_t length)
 {
@@ -286,9 +368,13 @@ void iodev_console_write(const void *buf, size_t length)
         if (!iodev_can_write(id))
             continue;
 
-        if (con_wp > CONSOLE_BUFFER_SIZE)
-            con_rp[id] = max(con_wp - CONSOLE_BUFFER_SIZE, con_rp[id]);
+        if (con_wp > CONSOLE_BUFFER_SIZE && con_rp[id] < con_wp - CONSOLE_BUFFER_SIZE) {
+            /* C-3: con_buf wrapped past this device's backlog: those bytes are gone. */
+            con_dropped[id] += con_wp - CONSOLE_BUFFER_SIZE - con_rp[id];
+            con_rp[id] = con_wp - CONSOLE_BUFFER_SIZE;
+        }
 
+        u64 t0 = get_ticks();
         dprintf("  rp=%d\n", con_rp[id]);
         // Flush existing buffer to device if possible
         while (con_rp[id] < con_wp) {
@@ -296,7 +382,7 @@ void iodev_console_write(const void *buf, size_t length)
             size_t block = min(con_wp - con_rp[id], CONSOLE_BUFFER_SIZE - buf_rp);
 
             dprintf("  write buf %d\n", block);
-            ssize_t ret = iodev_write_nonblocking(id, &con_buf[buf_rp], block);
+            ssize_t ret = con_dev_write(id, &con_buf[buf_rp], block);
 
             if (ret <= 0)
                 goto next_dev;
@@ -309,7 +395,7 @@ void iodev_console_write(const void *buf, size_t length)
 
         // Write the current buffer
         while (wrote < length) {
-            ssize_t ret = iodev_write_nonblocking(id, p, length - wrote);
+            ssize_t ret = con_dev_write(id, p, length - wrote);
 
             if (ret <= 0)
                 goto next_dev;
@@ -320,6 +406,12 @@ void iodev_console_write(const void *buf, size_t length)
         }
 
     next_dev:;
+        u64 t1 = get_ticks();
+        u64 us = ticks_to_usecs(t1 - t0);
+        if (us > con_call_longest[id])
+            con_call_longest[id] = us;
+        /* After the update below this device is level with con_wp + length, or behind it. */
+        con_backlog_note(id, con_rp[id] < con_wp + length, t1);
     }
 
     // Update console buffer

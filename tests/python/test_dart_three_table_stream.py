@@ -89,6 +89,12 @@ static int poll32(u64 addr, u32 mask, u32 target, u32 timeout)
     return (read32(addr) & mask) == target ? 0 : -1;
 }
 
+static void dc_cvac_range(void *addr, size_t size)
+{
+    (void)addr;
+    (void)size;
+}
+
 /* ---- ADT: one DART node ---- */
 static const char *dart_path = "/arm-io/dart-dcpext0";
 static u64 vm_base_prop;

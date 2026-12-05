@@ -77,7 +77,11 @@ void hv_wdt_bark(void)
     };
 
     uartproxy_run(&start);
+#ifdef AURA_WINDOWS
+    hv_safe_reset("HV watchdog bark");
+#else
     reboot();
+#endif
 }
 
 void hv_wdt_main(void)
@@ -126,6 +130,11 @@ void hv_wdt_breadcrumb(char c)
     tmp |= c;
     hv_wdt_breadcrumbs[cpu] = tmp;
     sysop("dmb ish");
+}
+
+u64 hv_wdt_breadcrumbs_read(int cpu)
+{
+    return cpu >= 0 && cpu < MAX_CPUS ? hv_wdt_breadcrumbs[cpu] : 0;
 }
 
 void hv_wdt_init(void)

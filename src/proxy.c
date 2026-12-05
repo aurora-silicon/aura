@@ -32,6 +32,10 @@
 #include "wdt.h"
 #include "xnuboot.h"
 
+#ifdef AURA_WINDOWS
+#include "hv/windows/hv_ahci_nvme.h"
+#endif
+
 #include "minilzlib/minlzma.h"
 #include "tinf/tinf.h"
 
@@ -147,7 +151,24 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             wdt_disable();
             break;
         case P_REBOOT:
+#ifdef AURA_WINDOWS
+            /*
+             * D5: the Windows personality resets only through flush_and_reboot(), which closes
+             * an NVMe-backed AHCI disk with the controller shutdown first.  Refused while a guest
+             * session owns the disk, or after a close that was not confirmed (FAILED) unless
+             * args[0] is P_REBOOT_FORCE: then one more shutdown attempt, and the reset even
+             * without its confirmation (never a park with no proxy left).
+             */
+            if (!hv_ahci_nvme_reboot_allowed(request->args[0] == P_REBOOT_FORCE)) {
+                reply->status = S_ERROR;
+                break;
+            }
+            if (request->args[0] == P_REBOOT_FORCE)
+                hv_ahci_nvme_force_reset();
+            flush_and_reboot();
+#else
             reboot();
+#endif
             break;
         case P_SLEEP:
             cpu_sleep(request->args[0]);
@@ -564,7 +585,13 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 reply->status = S_ERROR;
             break;
         case P_HV_MAP:
+#ifdef AURA_WINDOWS
+            /* A refused mapping (T8152 stage-2 policy) must not look like success to the host. */
+            if (hv_map(request->args[0], request->args[1], request->args[2], request->args[3]) < 0)
+                reply->status = S_ERROR;
+#else
             hv_map(request->args[0], request->args[1], request->args[2], request->args[3]);
+#endif
             break;
         case P_HV_START:
 #ifdef AURA_WINDOWS
@@ -635,7 +662,8 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
 #ifdef AURA_WINDOWS
             /* Bit 13 (0x2000): HvXfer bulk channel, P_HV_MAP_XFER.
              * Bit 14 (0x4000): explicit J813 E boot state, P_HV_WINDOWS_ECPU_BOOT_STATE.
-             * Bit 15 (0x8000): hardware TSO enable via HV_WINDOWS_TSO. */
+             * Bit 15 (0x8000): hardware TSO enable via HV_WINDOWS_TSO.
+             * The T8152 carrier rules are P_HV_WINDOWS_CAPS2 bits 8-12. */
             reply->retval = 0x4157494e0001ffffULL;
 #else
             reply->retval = 0;
@@ -662,6 +690,95 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = -1;
 #endif
             break;
+        case P_HV_WINDOWS_GUEST_RAM:
+#ifdef AURA_WINDOWS
+            reply->retval =
+                hv_t8152_set_guest_ram(request->args[0], request->args[1], request->args[2]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_CAPS2:
+            /*
+             * Read-only.  'AWI2' and feature bits, so P_HV_WINDOWS_CAPS keeps its ABI 1 value
+             * (its free bit 5 means the N1 handoff to every older launcher).  Bit 0: the D1
+             * AHCI RAM-store disk (hv_ahci.c, P_HV_WINDOWS_AHCI, configure flag BIT(19)).
+             * Bit 1: D4 USB passthrough v1 (hv_usb.c, P_HV_WINDOWS_USB, configure BIT(20)).
+             * Bit 2: G0 GPU admission and logging hooks (hv_gpu.c, P_HV_WINDOWS_GPU).
+             * Bit 3: I0 input v1 (hv_input.c, P_HV_WINDOWS_INPUT, configure BIT(21)).
+             * Bit 4: G1 GPU power-on, boot marker and mediated forwarding (hv_gpu.c POWER,
+             * PROBE, STOP); the recipe itself may be absent (STATUS HV_GPU_S_POWER_RECIPE).
+             * Bit 5: D5 AHCI disk on an NVMe partition (hv_ahci_nvme.c; P_HV_WINDOWS_AHCI ops
+             * 5-8, NVMe closed on every exit).
+             * Bit 6: G2 guards, grants and the UAT audit (hv_gpu.c G2); the private G2 recipe may
+             * be absent (STATUS HV_GPU_S_G2_RECIPE).  An earlier build had G2 on bit 5.
+             * Bit 7: G6-S scanout service v1 (hv_scanout.c, P_HV_WINDOWS_SCANOUT, configure
+             * BIT(22)).
+             * Bits 8-12: the T8152 carrier rules (hv_ahci.h HV_WINDOWS_CAPS2_T8152_*): stage-2
+             * policy, 12 live CPUs, guest WFE and code placement, ACTLR_EL12, trapped ICC_*.
+             * Every bit has one meaning: tests/python/test_windows_t8152_caps2.py.
+             */
+#ifdef AURA_WINDOWS
+            reply->retval = HV_WINDOWS_CAPS2_MAGIC | HV_WINDOWS_CAPS2_AHCI | HV_WINDOWS_CAPS2_USB |
+                            HV_WINDOWS_CAPS2_GPU | HV_WINDOWS_CAPS2_INPUT |
+                            HV_WINDOWS_CAPS2_GPU_PROBE | HV_WINDOWS_CAPS2_AHCI_NVME |
+                            HV_WINDOWS_CAPS2_GPU_G2 | HV_WINDOWS_CAPS2_SCANOUT |
+                            HV_WINDOWS_CAPS2_T8152_POLICY | HV_WINDOWS_CAPS2_T8152_LIVE_CPUS |
+                            HV_WINDOWS_CAPS2_T8152_WFE_PLACEMENT |
+                            HV_WINDOWS_CAPS2_T8152_ACTLR_ARCH | HV_WINDOWS_CAPS2_T8152_GIC_TRAPALL;
+#else
+            reply->retval = 0;
+#endif
+            break;
+        case P_HV_WINDOWS_AHCI:
+#ifdef AURA_WINDOWS
+            reply->retval = hv_ahci_proxy(request->args[0], request->args[1], request->args[2],
+                                          request->args[3], request->args[4]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_USB:
+#ifdef AURA_WINDOWS
+            reply->retval = hv_usb_proxy(request->args[0], request->args[1], request->args[2]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_GPU:
+#ifdef AURA_WINDOWS
+            reply->retval = hv_gpu_proxy(request->args[0], request->args[1], request->args[2]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_INPUT:
+#ifdef AURA_WINDOWS
+            reply->retval = hv_input_proxy(request->args[0], request->args[1], request->args[2],
+                                           request->args[3]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_SCANOUT:
+#ifdef AURA_WINDOWS
+            reply->retval = hv_scanout_proxy(request->args[0], request->args[1], request->args[2],
+                                             request->args[3]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_TICK_CPU:
+            /*
+             * SError A/B (windows-m6/SERROR-INVESTIGATION.md): the CPU that runs hv_tick() once
+             * it is in the guest; -1 = the boot CPU (the default).  Before entry only.
+             */
+#ifdef AURA_WINDOWS
+            reply->retval = hv_windows_set_tick_cpu(request->args[0]);
+#else
+            reply->retval = -1;
+#endif
+            break;
         case P_HV_WINDOWS_N1_ACQUIRE:
         case P_HV_WINDOWS_N1_PREPARE:
 #ifdef AURA_WINDOWS
@@ -676,7 +793,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
 #else
             reply->retval = -1;
 #endif
-        break;
+            break;
 
         case P_FB_INIT:
             fb_init(request->args[0]);
@@ -718,17 +835,29 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_NVME_INIT:
-            reply->retval = nvme_init();
-            break;
         case P_NVME_SHUTDOWN:
-            if (!nvme_shutdown())
-                reply->status = S_ERROR;
-            break;
         case P_NVME_READ:
-            reply->retval = nvme_read(request->args[0], request->args[1], (void *)request->args[2]);
-            break;
         case P_NVME_FLUSH:
-            reply->retval = nvme_flush(request->args[0]);
+#ifdef AURA_WINDOWS
+            /* D5: while the AHCI backend owns the controller, the proxy may not drive it. */
+            if (hv_ahci_nvme_owns_controller()) {
+                printf("NVMe proxy op refused: the Windows AHCI disk owns the controller (DETACH "
+                       "it first)\n");
+                reply->status = S_ERROR;
+                break;
+            }
+#endif
+            if (request->opcode == P_NVME_INIT) {
+                reply->retval = nvme_init();
+            } else if (request->opcode == P_NVME_SHUTDOWN) {
+                if (!nvme_shutdown())
+                    reply->status = S_ERROR;
+            } else if (request->opcode == P_NVME_READ) {
+                reply->retval =
+                    nvme_read(request->args[0], request->args[1], (void *)request->args[2]);
+            } else {
+                reply->retval = nvme_flush(request->args[0]);
+            }
             break;
 
         case P_MCC_GET_CARVEOUTS:

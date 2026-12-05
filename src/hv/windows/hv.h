@@ -8,6 +8,13 @@
 #include "../../../config.h"
 
 #include "exception.h"
+#include "hv_ahci.h"
+#include "hv_gpu.h"
+#include "hv_input.h"
+#include "hv_scanout.h"
+#include "hv_status.h"
+#include "hv_t8152.h"
+#include "hv_usb.h"
 #include "iodev.h"
 #include "types.h"
 #include "uartproxy.h"
@@ -19,13 +26,23 @@ void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
+/* The SoC has no architectural PMUv3 bank: EL1 accesses UNDEF (T8142, T8152). */
+bool hv_absent_pmuv3(void);
 bool hv_windows_serial_capture_enabled(void);
 bool hv_windows_serial_cdc_enabled(void);
 bool hv_windows_mtp_enabled(void);
 bool hv_windows_cpufreq_owned(void);
 bool hv_windows_tso_enabled(void);
 bool hv_windows_can_prepare_device(void);
+/* The guest session has started (hv_start passed its readiness check); stays set after. */
+bool hv_windows_guest_entered(void);
 void hv_windows_quarantine(void);
+/*
+ * Guest compatibility: the absent-PMUv3 UNDEF recovery (vector redirect, access-site
+ * replacement, wedge recovery; hv_exc.c).  T8142 ("t8142-experimental") and, since M3
+ * run 1 on J804, T8152 ("t8152-pmu-undef"), where an EL1 PMUv3 access also UNDEFs
+ * before MDCR_EL2.TPM can trap it.  hv_windows_configure() refuses it on other chips.
+ */
 #define HV_WINDOWS_GUEST_COMPAT   BIT(0)
 #define HV_WINDOWS_FB_SHADOW      BIT(1)
 #define HV_WINDOWS_SERIAL_CAPTURE BIT(2)
@@ -33,6 +50,50 @@ void hv_windows_quarantine(void);
 #define HV_WINDOWS_MTP            BIT(4)
 #define HV_WINDOWS_CPUFREQ        BIT(5)
 #define HV_WINDOWS_TSO            BIT(6)
+/* T8152 only, after Phase 3 measurement (c): kick guest CPUs with Apple Fast IPIs. */
+#define HV_WINDOWS_T8152_FAST_IPI BIT(16)
+/*
+ * T8152: the software GIC CPU interface with every ICC_* access trapped.  Required on
+ * T8152 since Phase 3 measurement (f) (GIC_CPUIF_UNDEF in the carrier configuration,
+ * trap-all clean on every core): hv_windows_configure() refuses T8152 without it.
+ */
+#define HV_WINDOWS_T8152_SOFT_GIC BIT(17)
+/*
+ * T8152: idle with a real WFI at EL2.  Refused by hv_windows_configure(): measurement (a)
+ * returned WFI_WIPES on all three core types (2026-11-16), and the guest's SIMD/FP state
+ * is live in the registers across the carrier's idle wait.  Kept as an ABI bit only.
+ */
+#define HV_WINDOWS_T8152_WFI BIT(18)
+/* D1: the carrier-emulated AHCI disk (hv_ahci.c); T8152 with the software GIC only. */
+#define HV_WINDOWS_T8152_AHCI BIT(19)
+/* D4: usb-drd1/3 xHCI passthrough with the carrier's DART map (hv_usb.c); T8152, soft GIC. */
+#define HV_WINDOWS_T8152_USB BIT(20)
+/* I0: the input device fed from the host over the vUART RX (hv_input.c); T8152 J804, soft GIC. */
+#define HV_WINDOWS_T8152_INPUT BIT(21)
+/* G6-S: the scanout service (vblank, flips) on the BGRA shadow (hv_scanout.c); T8152 J804. */
+#define HV_WINDOWS_T8152_SCANOUT BIT(22)
+bool hv_t8152_native_wfi(void);
+/* The guest's ACTLR_EL1 from EL2. T8152 never touches the implementation-defined alias. */
+u64 hv_guest_actlr_read(void);
+void hv_guest_actlr_write(u64 value);
+bool hv_fast_ipi(void);
+bool hv_soft_gic_cpuif(void);
+/*
+ * T8152 software GICv3 CPU interface (hv_exc.c): the guest OS takes the emulated GIC
+ * (claim), after which every CPU runs ICH_HCR_EL2 = En | TC | TALL0 | TALL1 with
+ * HCR_EL2.IMO/FMO set and EL2 answers every ICC_* access.  enter_cpu returns true when
+ * it programmed this CPU (owned GIC); false leaves the caller's Mu-phase routing.
+ */
+bool hv_t8152_gic_owned(void);
+void hv_t8152_gic_claim(const char *why);
+bool hv_t8152_gic_enter_cpu(bool os_phase);
+void hv_t8152_gic_cpu_start(void);
+/* D1: level of a carrier-emulated SPI (hv_vdev_spi.h); re-evaluate them after GICD writes. */
+void hv_t8152_gic_spi_level(u32 intid, bool level);
+void hv_t8152_vspi_refresh(void);
+void hv_kick_cpu(int cpu);
+/* Reset the machine only after NVMe is shut down; otherwise park (see hv.c). */
+void hv_safe_reset(const char *why) __attribute__((noreturn));
 
 typedef bool(hv_hook_t)(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
 
@@ -90,8 +151,11 @@ int hv_map_hw_ro(u64 from, u64 to, u64 size);
 int hv_map_sw(u64 from, u64 to, u64 size);
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size);
 bool hv_pt_is_ram(u64 ipa);
+typedef bool(hv_pt_leaf_fn)(void *ctx, u64 ipa, u64 size, u64 pte, int level);
+void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx);
 int hv_pt_set_writable(u64 ipa, bool writable);
 u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
+u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);
 u64 hv_pt_walk(u64 addr);
 bool hv_handle_dabort(struct exc_info *ctx);
 bool hv_pa_write(struct exc_info *ctx, u64 addr, u64 *val, int width);
@@ -121,13 +185,14 @@ void hv_wdt_init(void);
 int hv_wdt_start(int cpu);
 int hv_wdt_stop(void);
 void hv_wdt_breadcrumb(char c);
+u64 hv_wdt_breadcrumbs_read(int cpu);
 void hv_do_panic(void);
 
 #define hv_panic(fmt, ...)                                                                         \
     do {                                                                                           \
         debug_printf("HV panic:" fmt, ##__VA_ARGS__);                                              \
         hv_do_panic();                                                                             \
-        flush_and_reboot();                                                                        \
+        hv_safe_reset("HV panic");                                                                 \
     } while (0)
 
 /* Utilities */
@@ -148,6 +213,9 @@ void hv_exit_cpu(int cpu);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);
 void hv_pin_cpu(int cpu);
+/* SError A/B: the host tick's CPU (hv.c).  set: before entry; owner: the CPU that ticks now. */
+int hv_windows_set_tick_cpu(s64 cpu);
+int hv_tick_owner(void);
 u64 hv_host_counter(void);
 void hv_arm_tick(bool secondary);
 void hv_arm_wfi_wake(void);
@@ -195,6 +263,7 @@ void hv_fb_convert_slice(u32 lines);
 void hv_fb_convert_idle(void);
 void hv_fb_report(void);
 u64 hv_fb_shadow_ctl(u64 action);
+bool hv_fb_shadow_contains(u64 pa);
 bool hv_mask_pending_tick(void);
 void hv_rearm(void);
 void hv_maybe_exit(void);
@@ -220,6 +289,7 @@ void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx);
 //
 
 void hv_psci_init(void);
+void hv_psci_cpu_parked(int cpu);
 #ifdef ENABLE_VGIC_MODULE
 void hv_vgicv3_init(void);
 // Bounded vGIC trace counters -- see hv_vgic.c VGIC_TRACE_LIMIT.
@@ -254,6 +324,7 @@ bool hv_native_aic_active(void);
 bool hv_native_aic_windows_active(void);
 bool hv_native_aic_windows_ready(void);
 bool hv_native_aic_mu_timer_active(void);
+bool hv_native_aic_mu_aic_ready(void);
 void hv_native_aic_timer_ready(void);
 void hv_native_aic_enter_cpu(void);
 /*

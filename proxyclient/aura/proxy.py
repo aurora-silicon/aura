@@ -177,6 +177,10 @@ class UartInterface(Reloadable):
         self.dev.flushInput()
         self.pted = False
         self.tty_log = None
+        # Optional: called with each complete console line (bytes, no newline) that arrives
+        # between replies.  run_guest's T8152 path keeps the carrier's fatal report with it.
+        self.tty_line_hook = None
+        self._tty_line = bytearray()
         #d = self.dev.read(1)
         #while d != "":
             #d = self.dev.read(1)
@@ -237,6 +241,13 @@ class UartInterface(Reloadable):
             if self.tty_log:
                 self.tty_log.write(chr(c))
                 self.tty_log.flush()
+            hook = getattr(self, "tty_line_hook", None)
+            if hook is not None:
+                if c == 10:
+                    line, self._tty_line = bytes(self._tty_line), bytearray()
+                    hook(line)
+                elif len(self._tty_line) < 4096:
+                    self._tty_line.append(c)
 
     def ttymode(self, dev=None):
         if dev is None:
@@ -801,6 +812,14 @@ class AuraProxy(Reloadable):
     P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86  # 0xc85: capture-kit EXIT_SNAPSHOT
     # Windows-only HvXfer bulk channel (src/hv/windows/hv_xfer.c); same opcode as m1n1 j813.
     P_HV_MAP_XFER = 0x1700
+    P_HV_WINDOWS_GUEST_RAM = 0xc8c
+    P_HV_WINDOWS_CAPS2 = 0xc8d
+    P_HV_WINDOWS_AHCI = 0xc8e
+    P_HV_WINDOWS_USB = 0xc87
+    P_HV_WINDOWS_GPU = 0xc88
+    P_HV_WINDOWS_INPUT = 0xc89
+    P_HV_WINDOWS_TICK_CPU = 0xc8a
+    P_HV_WINDOWS_SCANOUT = 0xc8b
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -853,6 +872,21 @@ class AuraProxy(Reloadable):
         reply = self.iface.proxyreq(req, reboot=reboot, no_reply=no_reply, pre_reply=None)
         if no_reply or reboot and reply is None:
             return
+        return self._decode_reply(opcode, reply, reboot=reboot, signed=signed)
+
+    def resume_reply(self, opcode, skip=(), signed=False):
+        """Go on waiting for the reply to an `opcode` request whose wait ended in UartTimeout
+        (the request itself was sent).  Replies to the opcodes in `skip` (a nested request
+        whose own wait timed out, answered late) are read and dropped.  Exceptions and events
+        that arrive meanwhile go to their handlers, as during the original wait."""
+        while True:
+            reply = self.iface.reply(self.iface.REQ_PROXY)
+            rop = struct.unpack("<Q", reply[:8])[0]
+            if rop in skip and rop != opcode:
+                continue
+            return self._decode_reply(opcode, reply, signed=signed)
+
+    def _decode_reply(self, opcode, reply, reboot=False, signed=False):
         ret_fmt = "q" if signed else "Q"
         rop, status, retval = struct.unpack("<Qq" + ret_fmt, reply)
         if self.debug:
@@ -1332,6 +1366,44 @@ class AuraProxy(Reloadable):
         `win`/`win_size` (16 KiB aligned, from the proxy heap). Returns 0 or a
         negative refusal; nothing is mapped on refusal."""
         return self.request(self.P_HV_MAP_XFER, base, win, win_size, signed=True)
+
+    def hv_windows_guest_ram(self, base, size, host_top):
+        # host_top: top of this launcher's heap (ProxyUtils.heap_top), above aura's heap limit.
+        return self.request(self.P_HV_WINDOWS_GUEST_RAM, base, size, host_top, signed=True)
+
+    def hv_windows_capabilities2(self):
+        # Read-only: 'AWI2' magic and feature bits (bit 0: D1 AHCI RAM store; bits 8-12: the
+        # T8152 carrier rules).  An older resident answers Bad Command (ProxyCommandError).
+        return self.request(self.P_HV_WINDOWS_CAPS2)
+
+    def hv_windows_ahci(self, op, a1=0, a2=0, a3=0, a4=0):
+        # D1 AHCI store ops (src/hv/windows/hv_ahci.h): 0 QUERY, 1 ATTACH, 2 SEAL_UPLOAD,
+        # 3 SEAL_EXIT, 4 STATUS.  2**64 - 1 is a refusal; the resident's console says why.
+        return self.request(self.P_HV_WINDOWS_AHCI, op, a1, a2, a3, a4)
+
+    def hv_windows_usb(self, op, a1=0, a2=0):
+        """D4 USB passthrough (src/hv/windows/hv_usb.h): ATTACH(port mask), STATUS(port,
+        index), DETACH.  ATTACH returns 0 or a negative reason (signed)."""
+        return self.request(self.P_HV_WINDOWS_USB, op, a1, a2, signed=op == 1)
+
+    def hv_windows_gpu(self, op, a1=0, a2=0):
+        """G0 GPU (src/hv/windows/hv_gpu.h): ADMIT(pool base, pool size), HOOK, STATUS(index).
+        ADMIT and HOOK return 0 or a negative reason (signed)."""
+        return self.request(self.P_HV_WINDOWS_GPU, op, a1, a2, signed=op in (1, 2))
+    def hv_windows_input(self, op, a1=0, a2=0, a3=0):
+        return self.request(self.P_HV_WINDOWS_INPUT, op, a1, a2, a3, signed=op == 1)
+
+    def hv_windows_tick_cpu(self, cpu):
+        """SError A/B: the CPU that runs the host tick while it is in the guest (the boot CPU
+        before that and by default).  Before hv.start() only; 0 or -1 (refused: the resident's
+        console says why).  An older resident answers Bad Command."""
+        return self.request(self.P_HV_WINDOWS_TICK_CPU, cpu, signed=True)
+
+    def hv_windows_scanout(self, op, a1=0, a2=0, a3=0):
+        """G6-S scanout service (src/hv/windows/hv_scanout.h): QUERY(index), ATTACH(refresh
+        mHz), STATUS(index), DETACH.  ATTACH returns 0 or a negative reason (signed); other
+        refusals are 2**64 - 1."""
+        return self.request(self.P_HV_WINDOWS_SCANOUT, op, a1, a2, a3, signed=op == 1)
 
     def fb_init(self):
         return self.request(self.P_FB_INIT)

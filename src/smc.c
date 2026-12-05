@@ -42,6 +42,7 @@ struct smc_dev {
 
     bool outstanding[SMC_NUM_IDS];
     u64 ret[SMC_NUM_IDS];
+    u32 timeout_usec;
 };
 
 static void smc_handle_msg(smc_dev_t *smc, u64 msg)
@@ -100,9 +101,14 @@ static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
     message |= FIELD_PREP(SMC_MSG_ID, id);
 
     smc_send(smc, message);
+    u64 timeout = smc->timeout_usec ? timeout_calculate(smc->timeout_usec) : 0;
     while (smc->outstanding[id]) {
         if (smc_work(smc) < 0)
             return -1;
+        if (timeout && timeout_expired(timeout)) {
+            printf("SMC: smc_cmd[0x%x] timed out\n", id);
+            return -1;
+        }
     }
 
     u64 result = smc->ret[id];
@@ -117,6 +123,11 @@ static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
     return 0;
 }
 
+void smc_set_timeout(smc_dev_t *smc, u32 usec)
+{
+    smc->timeout_usec = usec;
+}
+
 void smc_shutdown(smc_dev_t *smc)
 {
     rtkit_quiesce(smc->rtkit);
@@ -126,6 +137,16 @@ void smc_shutdown(smc_dev_t *smc)
 }
 
 smc_dev_t *smc_init(void)
+{
+    return smc_init_timed(0);
+}
+
+/*
+ * As smc_init(), with every wait bounded when `timeout_usec` is not 0: the RTKit boot's waits
+ * (HELLO and the endpoint map are bounded at 1 s each already; the IOP and AP power states by
+ * `timeout_usec`) and the SMC_INITIALIZE answer (the shared memory) by `timeout_usec`.
+ */
+smc_dev_t *smc_init_timed(u32 timeout_usec)
 {
     smc_dev_t *smc = calloc(1, sizeof(smc_dev_t));
     if (!smc)
@@ -146,8 +167,12 @@ smc_dev_t *smc_init(void)
     /* On T8152 (J873g) a previous stage leaves the SMC running with its RTKit
      * session established; every other machine boots it as before. */
     bool adopted = false;
-    bool booted =
-        chip_id == T8152 ? rtkit_boot_or_adopt(smc->rtkit, &adopted) : rtkit_boot(smc->rtkit);
+    bool booted;
+    if (chip_id == T8152)
+        booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted);
+    else
+        booted = timeout_usec ? rtkit_boot_timed(smc->rtkit, timeout_usec)
+                              : rtkit_boot(smc->rtkit);
     if (!booted) {
         printf("SMC: failed to boot RTKit\n");
         goto out_rtkit;
@@ -164,13 +189,14 @@ smc_dev_t *smc_init(void)
     smc_send(smc, initialize);
 
     /* An adopted session is confirmed only by the SMC endpoint answering. */
-    u64 timeout = timeout_calculate(2 * USEC_PER_SEC);
+    u64 timeout = timeout_calculate(timeout_usec ? timeout_usec : 2 * USEC_PER_SEC);
     while (!smc->shmem) {
         int ret = smc_work(smc);
         if (ret < 0)
             goto out_rtkit;
-        if (adopted && timeout_expired(timeout)) {
-            printf("SMC: adopted session did not answer, giving up\n");
+        if ((adopted || timeout_usec) && timeout_expired(timeout)) {
+            printf("SMC: %s did not answer SMC_INITIALIZE, giving up\n",
+                   adopted ? "adopted session" : "SMC");
             goto out_rtkit;
         }
     }
@@ -309,5 +335,25 @@ int smc_adt_function_reset(const char *path, u32 settle_ms)
     smc_shutdown(smc);
     printf("SMC: %s function-reset %c%c%c%c released: %d\n", path, fn.key >> 24, fn.key >> 16,
            fn.key >> 8, fn.key, ret);
+    return ret ? -1 : 0;
+}
+
+/* Set an ADT SMC function (pKW4/pKW8) other than function-reset to one level. */
+int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms)
+{
+    struct smc_adt_function fn;
+    int ret = smc_adt_function_get(path, name, &fn);
+
+    if (ret)
+        return ret;
+
+    smc_dev_t *smc = smc_init();
+    if (!smc)
+        return -1;
+    ret = smc_adt_function_write(smc, &fn, level);
+    smc_shutdown(smc);
+    mdelay(settle_ms);
+    printf("SMC: %s %s %c%c%c%c = %u: %d\n", path, name, fn.key >> 24, fn.key >> 16, fn.key >> 8,
+           fn.key, level, ret);
     return ret ? -1 : 0;
 }
