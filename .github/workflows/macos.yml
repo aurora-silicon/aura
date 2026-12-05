@@ -1,7 +1,7 @@
 name: macos
 
 # The jobs that need a macOS runner: link Stage 1 and the ESP Stage 2 with Homebrew clang as a
-# Mac builds aura, check Stage 1 room with that toolchain, and run pytest on macOS.
+# Mac builds aura, check Stage 1 and ESP Stage 2 room with that toolchain, and run pytest on macOS.
 #
 # The organisation has few macOS runners, and running these on every pull request push left
 # pull requests queued for hours. They run on every push to main and on demand. On a pull
@@ -42,14 +42,10 @@ jobs:
         run: |
           brew install llvm lld make
           rustup target install aarch64-unknown-none-softfloat
-      - name: Stage 1 room
+      - name: Stage 1 and ESP Stage 2 room
         run: |
           export MAKE=gmake NM="$(brew --prefix llvm)/bin/llvm-nm"
           sh tools/stage1_size.sh clang-macos BUILTIN_LOGO=aurora
-      - name: Link the ESP Stage 2
-        run: |
-          gmake clean
-          gmake -j3 RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 BUILTIN_LOGO=aurora
 
   pytest:
     name: Pytest (${{ matrix.os }} + llvm-brew)
@@ -93,6 +89,9 @@ jobs:
 
       - name: Test RTKit placed-buffer DART range check and bounded crash log parse
         run: sh tests/run-rtkit-placed-buffer.sh
+
+      - name: Test boot= splitting and initramfs checks
+        run: sh tests/run-boot-spec.sh
 
       - name: Run pytest
         run: pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py

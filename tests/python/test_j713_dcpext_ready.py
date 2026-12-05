@@ -213,9 +213,12 @@ static void world(void)
         u64 at = dram_base + 0x40000 * n;
         segments[n][0] = (struct adt_segment_ranges){.phys = at + 0x4000,
             .remap = 0x10000000, .size = 0x4000};
-        /* The OS log segment, reserved by physical address. */
+        /*
+         * The OS log segment, reserved by physical address: as in the real J713 ADTs
+         * (tests/t8132_dcpext_host.c), its descriptor's remap repeats phys.
+         */
         segments[n][1] = (struct adt_segment_ranges){.phys = at + 0x10000,
-            .remap = 0x20000000, .size = 0x8000, .unk = 0xa};
+            .remap = at + 0x10000, .size = 0x8000, .unk = 0xa};
     }
     for (unsigned i = 0; i < ARRAY_SIZE(devices); i++)
         ps[i] = strstr(devices[i].name, "_CPU") ? GATED : ON;

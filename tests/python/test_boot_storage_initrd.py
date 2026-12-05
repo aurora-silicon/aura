@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise the production ESP loader with and without an OS initramfs, and its aura-try trial."""
+"""Exercise the production ESP loader with and without an OS initramfs, with several initramfs
+pieces, and its aura-try trial."""
 
 from pathlib import Path
 import subprocess
@@ -8,7 +9,7 @@ import subprocess
 def test_optional_initramfs(tmp_path):
     source = (Path(__file__).resolve().parents[2] / "src/boot_storage.c").read_text()
     # The files loader and the trial sit in their own #ifdef CHAINLOADING block.
-    loader = "#ifdef CHAINLOADING\n" + source[source.index("static int boot_storage_files("):]
+    loader = "#ifdef CHAINLOADING\n" + source[source.index("static int boot_storage_join_initrd("):]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -19,10 +20,10 @@ def test_optional_initramfs(tmp_path):
 typedef uint8_t u8;
 #define CHAINLOADING 1
 #define T8140 0x8140
-#define BOOT_SPEC_MAX 1024
+#include "boot_spec.c"
 struct kernel_header { int unused; };
 static struct kernel_header image;
-static char tree, trial_tree, archive[] = "070701";
+static char tree, trial_tree, archive[] = "070701", fw[] = "070701fw";
 static int loaded, shutdowns;
 static bool invalid_initrd, missing_initrd;
 static const char *armed, *chosen;
@@ -41,6 +42,7 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
     else if (!strcmp(spec, "esp;trial-dtb")) { *data = &trial_tree; *size = 1; }
     else if (!strcmp(spec, "esp;bad-dtb")) { *data = archive; *size = 1; }
     else if (!strcmp(spec, "esp;bad-initrd")) { *data = archive; *size = 1; }
+    else if (!strcmp(spec, "esp;fw")) { *data = fw; *size = sizeof(fw); }
     else if (!strcmp(spec, "esp;initrd") && !missing_initrd) {
         *data = archive; *size = invalid_initrd ? 1 : sizeof(archive);
     } else return -1;
@@ -103,10 +105,24 @@ int main(void)
     loaded = 0;
     assert(boot_storage_load("esp;image;dtb;", &kernel, &dtb) == -1);
     assert(boot_storage_load("esp;image;dtb;-;extra", &kernel, &dtb) == -1);
+    assert(boot_storage_load("esp;image;dtb;initrd;-", &kernel, &dtb) == -1);
     assert(loaded == 0);
 
-    /* A trial boots its files once and is recorded in chosen. */
+    /* More pieces join into one initrd, each on a 4-byte boundary: the 7-byte first piece is
+     * padded with one zero. */
     missing_initrd = false;
+    assert(boot_storage_load("esp;image;dtb;initrd;fw", &kernel, &dtb) == 0);
+    assert(loaded == 4 && kernel == &image && dtb == &tree);
+    assert(initrd != archive && initrd_size == 8 + sizeof(fw));
+    assert(!memcmp(initrd, archive, sizeof(archive)) && ((char *)initrd)[7] == 0);
+    assert(!memcmp((char *)initrd + 8, fw, sizeof(fw)));
+    free(initrd);
+    /* A bad later piece fails the boot like a bad first one. */
+    assert(boot_storage_load("esp;image;dtb;initrd;bad-initrd", &kernel, &dtb) == -1);
+    assert(shutdowns == 3);
+    loaded = 0;
+
+    /* A trial boots its files once and is recorded in chosen. */
     armed = "image;trial-dtb;initrd";
     assert(boot_storage_load("esp;image;dtb;initrd", &kernel, &dtb) == 0);
     assert(loaded == 3 && dtb == &trial_tree && initrd == archive);
@@ -128,12 +144,55 @@ int main(void)
     armed = "image;trial-dtb";
     assert(boot_storage_load("esp;image;dtb;-", &kernel, &dtb) == 0);
     assert(loaded == 2 && dtb == &tree && !chosen);
-    assert(shutdowns == 2);
+
+    /* A trial may carry more pieces too. */
+    loaded = 0;
+    armed = "image;trial-dtb;initrd;fw";
+    assert(boot_storage_load("esp;image;dtb;-", &kernel, &dtb) == 0);
+    assert(loaded == 4 && dtb == &trial_tree && initrd_size == 8 + sizeof(fw));
+    assert(!strcmp(chosen, "image;trial-dtb;initrd;fw"));
+    free(initrd);
+    assert(shutdowns == 3);
     return 0;
 }
 '''
     binary = tmp_path / "boot-storage-initrd"
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                    "-x", "c", "-", "-o", str(binary)],
+    src = Path(__file__).resolve().parents[2] / "src"
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DBOOT_SPEC_HOST",
+                    f"-I{src}", "-x", "c", "-", "-o", str(binary)],
+                   input=harness, text=True, check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_rust_boot_trial_parser_matches_boot_spec_sentinel(tmp_path):
+    source = (Path(__file__).resolve().parents[2] / "rust/src/chainload.rs").read_text()
+    path_start = source.index("fn valid_fat_path(")
+    path_end = source.index("#[cfg(test)]", path_start)
+    trial_start = source.index("fn valid_boot_trial(")
+    trial_end = source.index("\n}\n", trial_start) + 3
+    harness = source[path_start:path_end] + source[trial_start:trial_end] + r'''
+fn main() {
+    for good in [
+        "Image;x.dtb;-",
+        "Image;x.dtb;initrd",
+        "Image;x.dtb;initrd;fw.cpio",
+        "Image;x.dtb;a;b;c;d;e;f;g;h",
+    ] {
+        assert!(valid_boot_trial(good), "rejected {good:?}");
+    }
+    for bad in [
+        "Image;x.dtb",
+        "Image;x.dtb;",
+        "Image;x.dtb;-;fw.cpio",
+        "Image;x.dtb;initrd;-",
+        "Image;x.dtb;initrd;-;fw.cpio",
+        "Image;x.dtb;a;b;c;d;e;f;g;h;i",
+    ] {
+        assert!(!valid_boot_trial(bad), "accepted {bad:?}");
+    }
+}
+'''
+    binary = tmp_path / "rust-boot-trial"
+    subprocess.run(["rustc", "--edition=2021", "-Dwarnings", "-o", str(binary), "-"],
                    input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)

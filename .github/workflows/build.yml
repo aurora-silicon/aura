@@ -9,6 +9,10 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    paths-ignore: [ 'docs/**', '**.md', 'tests/**', 'proxyclient/**' ]
+  pull_request_target:
+    branches: [ main ]
+    paths-ignore: [ 'docs/**', '**.md', 'tests/**', 'proxyclient/**' ]
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
@@ -16,28 +20,53 @@ on:
 permissions:
   contents: read
 
-# A newer push to main supersedes the run for the older main head. PR heads, tags and manual
-# runs get a group of their own and are never cancelled: the merge train needs CI on the exact
-# PR head.
+# A newer push to a pull request cancels the run for its older head; the group is per event, so
+# the pull_request run whose jobs skip never cancels the pull_request_target run that does the
+# work (and the reverse). A newer push to main supersedes the run for the older main head. Other
+# pushes, tags and manual runs get a group of their own and are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr{0}-{1}', github.event.pull_request.number, github.event_name) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push') || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
 
-      - name: Install aarch64-linux-gnu- toolchain
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
         run: |
+          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+      # The format check was a job of its own (main.yml, "format-check"). It needs the same
+      # toolchain and checkout, so it runs here, before the builds.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install aarch64-linux-gnu- toolchain and format tools
+        run: |
+          python -m pip install clang-format==20.1.8
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu
 
       - name: Install aarch64-unknown-none-softfloat rust target
         run: |
           rustup target install aarch64-unknown-none-softfloat
+          rustup component add rustfmt
+
+      - name: Check formatting
+        run: |
+          make format-check CLANG_FORMAT=clang-format
+          make rustfmt-check
 
       # Each stage is uploaded under its own name. tools/compose_stage2.py accepts only the
       # ESP_STAGE2=1 image; the Stage 1 aura.bin must not be composed into an ESP Stage 2.
