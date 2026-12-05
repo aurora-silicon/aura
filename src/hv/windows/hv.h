@@ -11,6 +11,7 @@
 #include "hv_ahci.h"
 #include "hv_gpu.h"
 #include "hv_input.h"
+#include "hv_nv2.h"
 #include "hv_scanout.h"
 #include "hv_status.h"
 #include "hv_t8152.h"
@@ -33,6 +34,9 @@ bool hv_windows_serial_cdc_enabled(void);
 bool hv_windows_mtp_enabled(void);
 bool hv_windows_cpufreq_owned(void);
 bool hv_windows_tso_enabled(void);
+bool hv_windows_nested_el2_enabled(void);
+void hv_windows_disable_nested_el2(void);
+bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
 bool hv_windows_guest_entered(void);
@@ -48,8 +52,10 @@ void hv_windows_quarantine(void);
 #define HV_WINDOWS_SERIAL_CAPTURE BIT(2)
 #define HV_WINDOWS_SERIAL_CDC     BIT(3)
 #define HV_WINDOWS_MTP            BIT(4)
-#define HV_WINDOWS_CPUFREQ        BIT(5)
-#define HV_WINDOWS_TSO            BIT(6)
+#define HV_WINDOWS_CPUFREQ          BIT(5)
+#define HV_WINDOWS_TSO              BIT(6)
+#define HV_WINDOWS_NESTED_EL2       BIT(7)
+#define HV_WINDOWS_SOFT_GIC_TRAPALL BIT(8)
 /* T8152 only, after Phase 3 measurement (c): kick guest CPUs with Apple Fast IPIs. */
 #define HV_WINDOWS_T8152_FAST_IPI BIT(16)
 /*
@@ -151,6 +157,9 @@ int hv_map_hw_ro(u64 from, u64 to, u64 size);
 int hv_map_sw(u64 from, u64 to, u64 size);
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size);
 bool hv_pt_is_ram(u64 ipa);
+bool hv_pt_is_hw_writable(u64 ipa);
+bool hv_pt_l2_is_hw_block(u64 ipa, bool *writable_out);
+u32 hv_pt_hw_memattr(u64 ipa);
 typedef bool(hv_pt_leaf_fn)(void *ctx, u64 ipa, u64 size, u64 pte, int level);
 void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx);
 int hv_pt_set_writable(u64 ipa, bool writable);
@@ -158,6 +167,7 @@ u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
 u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);
 u64 hv_pt_walk(u64 addr);
 bool hv_handle_dabort(struct exc_info *ctx);
+bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override);
 bool hv_pa_write(struct exc_info *ctx, u64 addr, u64 *val, int width);
 bool hv_pa_read(struct exc_info *ctx, u64 addr, u64 *val, int width);
 bool hv_pa_rw(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
@@ -258,6 +268,14 @@ void hv_arm_wfi_wake(void);
 #define HV_FB_SHADOW_CTL_RESUME 0ULL
 #define HV_FB_SHADOW_CTL_PAUSE  1ULL
 #define HV_FB_SHADOW_CTL_QUERY  2ULL
+
+/* Vendor HVC to query or disarm FEAT_NV2 Virtual EL2 from UEFI Setup before OS launch. */
+#define HV_NV2_CTL_MAGIC         0x415552414E563243ULL /* "AURANV2C" */
+#define HV_NV2_CTL_ACK           0x415552414E563241ULL /* "AURANV2A" */
+#define HV_NV2_CTL_OP_QUERY      0ULL
+#define HV_NV2_CTL_OP_DISARM     1ULL
+#define HV_NV2_CTL_CAP_SUPPORTED BIT(0)
+#define HV_NV2_CTL_CAP_ARMED     BIT(1)
 
 void hv_fb_convert_slice(u32 lines);
 void hv_fb_convert_idle(void);

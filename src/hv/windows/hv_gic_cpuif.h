@@ -135,6 +135,7 @@ bool gicv3_cpuif_set_pending(struct gicv3_cpuif *c, u32 intid);
 void gicv3_cpuif_clear_pending(struct gicv3_cpuif *c, u32 intid);
 bool gicv3_cpuif_is_pending(const struct gicv3_cpuif *c, u32 intid);
 bool gicv3_cpuif_is_active(const struct gicv3_cpuif *c, u32 intid);
+bool gicv3_cpuif_deactivate(struct gicv3_cpuif *c, u32 intid);
 
 /* Highest-priority interrupt that is pending and not active, or -1. */
 int gicv3_cpuif_hppi(const struct gicv3_cpuif *c, gicv3_cpuif_priority_fn prio, void *opaque);

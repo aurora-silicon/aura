@@ -4,6 +4,7 @@
 #include "adt.h"
 #include "exception.h"
 #include "hv.h"
+#include "hv_nv2.h"
 #include "j813_n1.h"
 #include "pmgr.h"
 #include "smp.h"
@@ -582,8 +583,10 @@ bool hv_windows_n1_relink_hvc(u64 regs[4])
     int status = HV_WINDOWS_N1_RELINK_UNAVAILABLE;
     u32 detail = 0;
     /* Same rules as the census: under the HV lock, BSP only, guard free and
-     * no pending or masked SError that could be misattributed. */
-    if (!n1_prepared || smp_id() != boot_cpu_idx || exc_guard != GUARD_OFF ||
+     * no pending or masked SError that could be misattributed. Under nested
+     * EL2 (Hyper-V), refuse immediately rather than holding the global HV lock
+     * across an SMC RTKit timeout (~1 s) that trips Hyper-V's IPI watchdog. */
+    if (hv_nv2_cpu_armed() || !n1_prepared || smp_id() != boot_cpu_idx || exc_guard != GUARD_OFF ||
         (mrs(DAIF) & BIT(8)) || (mrs(ISR_EL1) & BIT(8)))
         goto out;
     status = HV_WINDOWS_N1_RELINK_INVALID;

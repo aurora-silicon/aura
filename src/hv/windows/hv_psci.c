@@ -1439,6 +1439,8 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
         case PSCI_SYSTEM_POWEROFF_FUNCTION_ID:
         case PSCI_SYSTEM_RESET_FUNCTION_ID:
             hv_windows_system_exit(function_id == PSCI_SYSTEM_RESET_FUNCTION_ID);
+        default:
+            break;
     }
     ctx->regs[0] = result;
     return true;

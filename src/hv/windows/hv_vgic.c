@@ -338,23 +338,12 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 }
 
                 //
-                // RWP (Register Write Pending bit) - this bit is a tad bit special - it's RO, but
-                // it has to be set if bits 0 or 1 are transitioning from 1 to 0.
+                // RWP (Register Write Pending bit) is RO and clears once
+                // changes take effect; in synchronous emulation that is immediate.
                 //
-                if (is_rwp_to_be_set == true) {
-                    //
-                    // set RWP here - then start propagating the effects immediately after.
-                    //
-                    gicd_ctlr_new_val |= BIT(31);
-                }
-
+                (void)is_rwp_to_be_set;
+                gicd_ctlr_new_val &= ~BIT(31);
                 distributor->gicd_ctl_reg = gicd_ctlr_new_val;
-                if (is_rwp_to_be_set == true) {
-                    //
-                    // TODO: start the changes signaled by RWP.
-                    //
-                    // hv_vgicv3_apply_gic_dist_changes(gicd_ctlr_new_val);
-                }
                 register_handled = true;
                 break;
             case GIC_DIST_TYPER:
@@ -486,10 +475,25 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             // There has to be a way more efficient way of doing this...
             //
 
+            /*
+             * Publish GICD_ISENABLER before unmasking the physical AIC line or
+             * enabling AIC globally: another CPU may immediately take the
+             * physical IRQ into hv_exc_irq(), which checks hv_vgic3_spi_enabled()
+             * and permanently re-masks the line if the enable bit is not yet
+             * visible.
+             */
+            u32 newly_enabled = current_val & ~value_is_enabler;
+            value_is_enabler |= newly_enabled;
+            value_ic_enabler |= newly_enabled;
+            if (reg_num != 0) {
+                __atomic_store_n(&distributor->gicd_interrupt_set_enable_regs[reg_num],
+                                 value_is_enabler, __ATOMIC_RELEASE);
+                __atomic_store_n(&distributor->gicd_interrupt_clear_enable_regs[reg_num],
+                                 value_ic_enabler, __ATOMIC_RELEASE);
+            }
+
             for (u32 i = 0; i < 32; i++) {
-                if (((current_val & BIT(i)) != 0) && ((value_is_enabler & BIT(i)) == 0)) {
-                    value_is_enabler |= BIT(i);
-                    value_ic_enabler |= BIT(i);
+                if ((newly_enabled & BIT(i)) != 0) {
                     irq_num = (32 * reg_num) + i;
 
                     /*
@@ -506,12 +510,6 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                                  irq_num, hv_aic_alias_to_physical(irq_num));
                     }
                 }
-            }
-            if (reg_num == 0) {
-
-            } else {
-                distributor->gicd_interrupt_set_enable_regs[reg_num] = value_is_enabler;
-                distributor->gicd_interrupt_clear_enable_regs[reg_num] = value_ic_enabler;
             }
 
             register_handled = true;
@@ -565,13 +563,7 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 distributor->gicd_interrupt_clear_enable_regs[reg_num] = value_ic_enabler;
             }
             register_handled = true;
-            //
-            // ICENABLER register writes require RWP dependent things to be updated, set the bit.
-            //
-            distributor->gicd_ctl_reg |= BIT(31);
-            //
-            // TODO: propagate the changes
-            //
+            /* Synchronous emulation completes ICENABLER immediately; keep RWP clear. */
 
         } else if ((register_handled == false) && (relative_addr >= GIC_DIST_ISPENDR0) &&
                    (relative_addr <= GIC_DIST_ISPENDR31)) {
@@ -712,15 +704,14 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             // There has to be a way more efficient way of doing this...
             //
             for (u32 i = 0; i < 32; i++) {
-                if (((current_val & BIT(i)) != 0) && ((value_ic_enabler & BIT(i)) != 0)) {
-                    value_is_enabler &= ~BIT(i);
-                    value_ic_enabler &= ~BIT(i);
+                if ((current_val & BIT(i)) != 0) {
                     irq_num = (32 * reg_num) + i;
-                    //
-                    // TODO: do this
-                    //
-                    vgic_log("HV vGIC DEBUG [ERROR]: ICACTIVER not implemented for irq %d\n",
-                             irq_num);
+                    if (reg_num > 0)
+                        hv_t8152_gic_deactivate_hw(irq_num);
+                    if ((value_ic_enabler & BIT(i)) != 0) {
+                        value_is_enabler &= ~BIT(i);
+                        value_ic_enabler &= ~BIT(i);
+                    }
                 }
             }
             if (reg_num == 0) {
@@ -832,8 +823,8 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 *val = 0; // these registers are write only so force return 0 to the guest.
                 register_handled = true;
                 break;
-            case 0xffe8: // make Hal happy
-                *val = 0xff;
+            case 0xffe8: // GICD_PIDR2 (ArchRev = 3 for GICv3, JEDEC bit set)
+                *val = 0x3b;
                 register_handled = true;
                 break;
             case GIC_DIST_IROUTER32 ... GIC_DIST_IROUTER1019:
@@ -1026,7 +1017,7 @@ static bool hv_vgic_t8152_redist_sgi_access(int cpu, u64 relative_addr, u64 *val
 {
     vgicv3_redistributor_sgi_region_t *sgi = &redistributors[cpu].sgi_region;
 
-    if (chip_id != T8152)
+    if (chip_id != T8152 && !(chip_id == T8142 && hv_windows_soft_gic_trapall_enabled()))
         return false;
 
     switch (relative_addr) {
@@ -1099,7 +1090,7 @@ bool hv_vgic3_spi_enabled(u32 intid)
     if (distributor == NULL || intid < 32 || intid >= 1020)
         return false;
     u32 word =
-        __atomic_load_n(&distributor->gicd_interrupt_set_enable_regs[intid / 32], __ATOMIC_RELAXED);
+        __atomic_load_n(&distributor->gicd_interrupt_set_enable_regs[intid / 32], __ATOMIC_ACQUIRE);
     return (word & BIT(intid % 32)) != 0;
 }
 
@@ -1227,23 +1218,10 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 }
 
                 //
-                // start propagating the effects of the RWP changes.
+                // Synchronous emulation completes immediately; keep RWP (bit 31) clear.
                 //
-                if (is_rwp_to_be_set == true) {
-                    //
-                    // set RWP here - then start propagating the effects immediately after.
-                    //
-                    gicr_ctlr_new_val |= BIT(31);
-                }
-
-                redistributors[cpu_num].rd_region.gicr_ctl_reg = gicr_ctlr_new_val;
-                if (is_rwp_to_be_set == true) {
-                    //
-                    // TODO: start the changes signaled by RWP.
-                    //
-                    // hv_vgicv3_apply_gic_redist_changes(gicr_ctlr_new_val);
-                }
-
+                (void)is_rwp_to_be_set;
+                gicr_ctlr_new_val &= ~BIT(31);
                 redistributors[cpu_num].rd_region.gicr_ctl_reg = gicr_ctlr_new_val;
                 register_handled = true;
                 break;
@@ -1293,10 +1271,13 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 redistributors[cpu_num].rd_region.gicr_status_reg = gicr_statusr_current_val;
                 register_handled = true;
                 break;
-            case GIC_REDIST_WAKER:
-                redistributors[cpu_num].rd_region.gicr_wake_reg = *val;
+            case GIC_REDIST_WAKER: {
+                /* Bit 1 is RW ProcessorSleep; bit 2 is RO ChildrenAsleep (mirrors bit 1). */
+                u32 sleep = (*val & BIT(1)) ? (BIT(2) | BIT(1)) : 0;
+                redistributors[cpu_num].rd_region.gicr_wake_reg = sleep;
                 register_handled = true;
                 break;
+            }
             case GIC_REDIST_PARTIDR:
                 redistributors[cpu_num].rd_region.gicr_partidr = *val;
                 register_handled = true;
@@ -1576,7 +1557,7 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 reg_num = (relative_addr - GIC_REDIST_IPRIORITYR4) / 4;
                 reg_offset = (relative_addr - GIC_REDIST_IPRIORITYR4) % 4;
                 if (reg_offset == 0)
-                    redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num] = *val;
+                    *val = redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num];
                 else {
                     // TODO: handle width
                     u8 *reg_u8 =
@@ -1614,6 +1595,14 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 break;
             case GIC_REDIST_TYPER:
                 *val = redistributors[cpu_num].rd_region.gicr_type_reg;
+                register_handled = true;
+                break;
+            case GIC_REDIST_TYPER + 4:
+                *val = redistributors[cpu_num].rd_region.gicr_type_reg >> 32;
+                register_handled = true;
+                break;
+            case 0xffe8: // GICR_PIDR2 (ArchRev = 3 for GICv3, JEDEC bit set)
+                *val = 0x3b;
                 register_handled = true;
                 break;
             case GIC_REDIST_STATUSR:
@@ -1722,7 +1711,7 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 reg_num = (relative_addr - GIC_REDIST_IPRIORITYR4) / 4;
                 reg_offset = (relative_addr - GIC_REDIST_IPRIORITYR4) % 4;
                 if (reg_offset == 0)
-                    redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num] = *val;
+                    *val = redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num];
                 else {
                     // TODO: handle width
                     u8 *reg_u8 =
