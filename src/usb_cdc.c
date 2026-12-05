@@ -8,6 +8,7 @@
 #include "usb.h"
 #include "usb_cdc.h"
 #include "usb_cdc_state.h"
+#include "usb_dwc3.h"
 #include "utils.h"
 #include "wdt.h"
 
@@ -18,12 +19,13 @@ static bool carrier_owned;
 
 /*
  * The chips whose CDC transition is the explicit USB2 one (hpm0 routes the AP's USB2 to USB0),
- * on every board: T8142 and T8152 have no other. A board whose hpm0 refuses the route (J804) fails
- * the transition at step 5, reported, instead of having it refused up front.
+ * on every board: T8142 and T8152 have no other. A board where a step does not work fails the
+ * transition at that step, reported, instead of having it refused up front: a J804 whose USB0 is
+ * already the proxy console (#285) fails at step 1; one whose hpm0 refuses the route, at step 5.
  */
 static bool usb2_target(void)
 {
-    return chip_id == T8142 || chip_id == T8152 || usb_cdc_deferred_usb2();
+    return chip_id == T8142 || chip_id == T8152 || usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
 }
 
 static bool cdc_usb2_hpm(char *path, void *unused)
@@ -71,9 +73,12 @@ static void cdc_set_step(unsigned step)
 int usb_cdc_schedule(u32 delay_ms, u32 reserved, u32 flags)
 {
     if (usb2_target()) {
-        /* Explicit USB2 transition only: no HPM reset, lane swap or watchdog. */
-        if (flags || reserved || cdc.state != USB_CDC_IDLE || delay_ms < 1000 || delay_ms > 15000)
+        /* Explicit USB2 transition only: no HPM reset, lane swap or watchdog. The one
+         * accepted flag advertises full speed (12 Mb/s) instead of high speed. */
+        if ((flags & ~USB_CDC_USB2_FULL_SPEED) || reserved || cdc.state != USB_CDC_IDLE ||
+            delay_ms < 1000 || delay_ms > 15000)
             return -1;
+        usb_dwc3_usb2_full_speed = !!(flags & USB_CDC_USB2_FULL_SPEED);
         cdc.deadline_ms = ticks_to_msecs(get_ticks()) + delay_ms;
         cdc.state = USB_CDC_SCHEDULED;
         return 0;
@@ -103,7 +108,11 @@ void usb_cdc_poll(void)
         /* Consume once before touching hardware. Never retry failed setup. */
         cdc.state = USB_CDC_FAILED;
         cdc.step = 1;
-        if (usb_cdc_link_start(cdc_set_step, false))
+        int started = usb_cdc_link_start(cdc_set_step, false);
+        /* usb_dwc3_init() has consumed the speed request, or the start was refused (USB0
+         * already owned) and it never ran: either way it must not reach a later init. */
+        usb_dwc3_usb2_full_speed = false;
+        if (started)
             goto usb2_failed;
         cdc.step = 5;
         if (tps6598x_foreach_hpm(cdc_usb2_hpm, cdc_usb2_route, NULL) != HPM_ACTION_STOP)
@@ -174,6 +183,8 @@ int usb_cdc_cancel(void)
     if (carrier_owned || cdc.state != USB_CDC_SCHEDULED)
         return -1;
     cdc.state = USB_CDC_IDLE;
+    /* The full-speed request belongs to this session only. */
+    usb_dwc3_usb2_full_speed = false;
     if (watchdog_armed) {
         wdt_disable();
         watchdog_armed = false;
@@ -184,6 +195,10 @@ int usb_cdc_cancel(void)
 void usb_cdc_cleanup(void)
 {
     usb_iodev_shutdown();
+    /* USB is down: a transition still scheduled must not run from a later usb_cdc_poll(). */
+    if (cdc.state == USB_CDC_SCHEDULED)
+        cdc.state = USB_CDC_IDLE;
+    usb_dwc3_usb2_full_speed = false;
     if (watchdog_armed) {
         wdt_disable();
         watchdog_armed = false;

@@ -187,13 +187,21 @@ fn open_esp(uuid: Uuid) -> Result<(FileSystem<nvme::NVMEStorage>, u64, u64), Err
     Ok((FileSystem::new(storage, opts)?, offset, sectors))
 }
 
-/// A boot= trial names "<kernel>;<dtb>;<initramfs>", the initramfs `-` for none.
+/// A boot= trial names "<kernel>;<dtb>;<initramfs>[;<initramfs>...]", the initramfs `-` for none
+/// (a lone field only), with at most BOOT_INITRD_MAX (boot_spec.h) initramfs pieces.
 fn valid_boot_trial(line: &str) -> bool {
+    const BOOT_INITRD_MAX: usize = 8;
     let fields: Vec<&str> = line.split(';').collect();
-    fields.len() == 3
-        && valid_fat_path(fields[0])
-        && valid_fat_path(fields[1])
-        && (fields[2] == "-" || valid_fat_path(fields[2]))
+    if fields.len() < 3 || fields.len() > 2 + BOOT_INITRD_MAX {
+        return false;
+    }
+    if fields.len() == 3 && fields[2] == "-" {
+        return valid_fat_path(fields[0]) && valid_fat_path(fields[1]);
+    }
+    if fields[2..].iter().any(|&f| f == "-") {
+        return false;
+    }
+    fields.iter().all(|f| valid_fat_path(f))
 }
 
 /*
@@ -378,7 +386,7 @@ fn read_into(spec: &str, dst: &mut [u8]) -> Result<usize, Error> {
 }
 
 /// boot= trials (boot_storage.c): spend an armed aura-try marker on the ESP `raw_uuid` and copy
-/// the "<kernel>;<dtb>;<initramfs>" line it names, NUL-terminated, into `buf`. 0 once one is taken.
+/// the "<kernel>;<dtb>;<initramfs>[;...]" line it names, NUL-terminated, into `buf`. 0 once one is taken.
 #[no_mangle]
 pub unsafe extern "C" fn rust_take_boot_trial(
     raw_uuid: *const c_char,
