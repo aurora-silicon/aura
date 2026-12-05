@@ -12876,6 +12876,7 @@ static int dt_t6050_isp_transaction(void)
     return 0;
 }
 
+#ifdef ESP_STAGE2
 /*
  * Match the ISP's DART through both trees. The named filter bank lets Linux
  * replay the loader's filter after sleep, without changing existing tables.
@@ -12934,6 +12935,7 @@ static int dt_set_isp_dapf(void)
     printf("FDT: %s: %d address filter entries for sleep replay\n", path, count);
     return 0;
 }
+#endif
 
 /*
  * The camera is optional. Without a valid ADT firmware description, or if its firmware or heap
@@ -12982,8 +12984,10 @@ static int dt_set_isp(void)
     return 0;
 
 replay:
+#ifdef ESP_STAGE2
     if (dt_set_isp_dapf())
         printf("FDT: ISP DART address filter handoff failed\n");
+#endif
     return 0;
 }
 

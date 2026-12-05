@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "dapf.h"
 #include "adt.h"
 #include "asc.h"
@@ -564,6 +566,7 @@ int dapf_t8110_ranges(const char *path, u32 instance, struct dapf_window *out, i
     return (int)count;
 }
 
+#ifdef ESP_STAGE2
 /* Export the exact filter for a kernel DART that can replay it after power loss. */
 int dapf_t8110_replay_ranges(const char *path, u64 base, u64 size, struct dapf_window *ranges,
                              u32 *ctrl, u32 *r20, unsigned int max)
@@ -596,6 +599,7 @@ int dapf_t8110_replay_ranges(const char *path, u64 base, u64 size, struct dapf_w
 
     return (int)count;
 }
+#endif
 
 static bool dapf_is_j614s(void)
 {
