@@ -927,12 +927,8 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
         report_amcc(p, adt, env_on("AURA_AMCC_CLEAR"))
 
 
-def vuart_port_for_proxy(proxy, sys_tty_root="/sys/class/tty", retries=25, sleep_fn=time.sleep):
-    """Find aura's CDC Pipe 1 (*-if02) virtual UART beside the proxy's CDC port via sysfs.
-
-    Returns the /dev/<tty> path, or None if the proxy is not a USB CDC ACM interface with a
-    sibling control interface two indices higher (data interface sits between them).
-    """
+def vuart_sysfs_dir_for_proxy(proxy, sys_tty_root="/sys/class/tty"):
+    """Return the sysfs tty directory of CDC Pipe 1 (*-if02) beside the proxy's CDC port, or None."""
     if not proxy:
         return None
     tty = os.path.basename(os.path.realpath(proxy))
@@ -943,16 +939,47 @@ def vuart_port_for_proxy(proxy, sys_tty_root="/sys/class/tty", retries=25, sleep
     usbdev, sep, num = os.path.basename(intf).rpartition(".")
     if not sep or ":" not in usbdev or not num.isdigit():
         return None
-    want = os.path.join(os.path.dirname(intf), f"{usbdev}.{int(num) + 2}", "tty")
+    return os.path.join(os.path.dirname(intf), f"{usbdev}.{int(num) + 2}", "tty")
+
+
+def _tty_from_sysfs_dir(tty_dir):
+    if tty_dir and os.path.isdir(tty_dir):
+        entries = sorted(os.listdir(tty_dir))
+        if entries:
+            return "/dev/" + entries[0]
+    return None
+
+
+def vuart_port_for_proxy(proxy, sys_tty_root="/sys/class/tty", retries=25, sleep_fn=time.sleep):
+    """Find aura's CDC Pipe 1 (*-if02) virtual UART beside the proxy's CDC port via sysfs.
+
+    Returns the /dev/<tty> path, or None if the proxy is not a USB CDC ACM interface with a
+    sibling control interface two indices higher (data interface sits between them).
+    """
+    want = vuart_sysfs_dir_for_proxy(proxy, sys_tty_root=sys_tty_root)
+    if not want:
+        return None
     attempts = max(1, retries + 1)
     for i in range(attempts):
-        if os.path.isdir(want):
-            entries = sorted(os.listdir(want))
-            if entries:
-                return "/dev/" + entries[0]
+        dev = _tty_from_sysfs_dir(want)
+        if dev:
+            return dev
         if i + 1 < attempts:
             sleep_fn(0.2)
     return None
+
+
+def make_vuart_port_resolver(proxy, sys_tty_root="/sys/class/tty"):
+    """Build a reconnect resolver that follows CDC Pipe 1 across USB tty re-enumeration."""
+    sib_dir = vuart_sysfs_dir_for_proxy(proxy, sys_tty_root=sys_tty_root)
+
+    def _resolve():
+        dev = vuart_port_for_proxy(proxy, sys_tty_root=sys_tty_root, retries=0)
+        if dev:
+            return dev
+        return _tty_from_sysfs_dir(sib_dir)
+
+    return _resolve
 
 
 def cdc_vuart_notice(serial_node, vuart_log, iface, sys_tty_root="/sys/class/tty"):
@@ -968,8 +995,15 @@ def cdc_vuart_notice(serial_node, vuart_log, iface, sys_tty_root="/sys/class/tty
             f"capture XNU output")
 
 
-def log_vuart(port, log_path, stop_event, serial_cls=None, sleep_fn=time.sleep, out_fn=print):
-    """Stream aura's CDC Pipe 1 (*-if02) vuart with DTR=1 to a file or stdout until stop_event."""
+def log_vuart(port, log_path, stop_event, serial_cls=None, sleep_fn=time.sleep, out_fn=print,
+              ready_event=None, port_resolver=None, ready_error=None):
+    """Stream aura's CDC Pipe 1 (*-if02) vuart with DTR=1 to a file or stdout until stop_event.
+
+    When ready_event is provided, it is set once the initial serial port open and DTR/RTS assertion
+    have completed (or failed, storing the exception in ready_error[0]). When port_resolver is
+    provided, reconnects after a disconnect re-resolve the sibling CDC tty path so USB
+    re-enumeration to a new /dev/ttyACM* name is followed automatically.
+    """
     if serial_cls is None:
         import serial
         serial_cls = serial.Serial
@@ -980,17 +1014,34 @@ def log_vuart(port, log_path, stop_event, serial_cls=None, sleep_fn=time.sleep, 
     to_stdout = str(log_path) == "-"
     buf = b""
     ser = None
-    out_file = None if to_stdout else open(log_path, "ab", buffering=0)
+    out_file = None
+    initial = True
     try:
+        out_file = None if to_stdout else open(log_path, "ab", buffering=0)
         while not stop_event.is_set():
             try:
                 if ser is None or not getattr(ser, "is_open", True):
-                    ser = serial_cls(port, 115200, timeout=0.5, dsrdtr=False, rtscts=False)
+                    cur_port = port if initial or port_resolver is None else port_resolver()
+                    if not cur_port:
+                        if not stop_event.is_set():
+                            sleep_fn(0.2)
+                        continue
+                    ser = serial_cls(cur_port, 115200, timeout=0.5, dsrdtr=False, rtscts=False)
                     ser.dtr = True
                     ser.rts = True
+                    if initial:
+                        initial = False
+                        if ready_event is not None:
+                            ready_event.set()
                 n = getattr(ser, "in_waiting", 0)
                 chunk = ser.read(max(1, min(4096, n)))
-            except serial_err:
+            except serial_err as exc:
+                if initial:
+                    if ready_error is not None:
+                        ready_error.append(exc)
+                    if ready_event is not None:
+                        ready_event.set()
+                    return
                 if ser is not None:
                     try:
                         ser.close()
@@ -1011,7 +1062,17 @@ def log_vuart(port, log_path, stop_event, serial_cls=None, sleep_fn=time.sleep, 
                 out_file.write(chunk)
         if to_stdout and buf:
             out_fn("VUART> " + buf.decode("latin1", "replace").rstrip("\r"), flush=True)
+    except Exception as exc:
+        if initial:
+            if ready_error is not None:
+                ready_error.append(exc)
+            if ready_event is not None:
+                ready_event.set()
+            return
+        raise
     finally:
+        if ready_event is not None and not ready_event.is_set():
+            ready_event.set()
         if ser is not None:
             try:
                 ser.close()
@@ -1019,6 +1080,69 @@ def log_vuart(port, log_path, stop_event, serial_cls=None, sleep_fn=time.sleep, 
                 pass
         if out_file is not None:
             out_file.close()
+
+
+def start_vuart_capture(vuart_dev, log_path, port_resolver=None, serial_cls=None,
+                        sleep_fn=time.sleep, out_fn=print, ready_timeout=5.0):
+    """Start the vuart reader thread and wait until Pipe 1 is open with DTR=1."""
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+    ready_error = []
+    thread = threading.Thread(
+        target=log_vuart,
+        args=(vuart_dev, log_path, stop_event),
+        kwargs=dict(
+            serial_cls=serial_cls,
+            sleep_fn=sleep_fn,
+            out_fn=out_fn,
+            ready_event=ready_event,
+            port_resolver=port_resolver,
+            ready_error=ready_error,
+        ),
+        daemon=True,
+    )
+    thread.start()
+    if not ready_event.wait(timeout=ready_timeout):
+        stop_event.set()
+        thread.join(timeout=2)
+        raise SystemExit(f"timed out opening CDC virtual UART {vuart_dev}")
+    if ready_error:
+        stop_event.set()
+        thread.join(timeout=2)
+        raise SystemExit(f"failed to open CDC virtual UART {vuart_dev}: {ready_error[0]}")
+    return stop_event, thread
+
+
+def enter_and_tail_guest(p, sym, iface, secs, idle, vuart_stop=None, vuart_thread=None,
+                         tail_fn=None):
+    """Enter SPTM, flush if needed, tail console/vuart, and always stop/join the vuart worker."""
+    if tail_fn is None:
+        tail_fn = tail_console
+    try:
+        print("entering SPTM at virtual EL2 (the result is on aura's console)")
+        # sptm_virt_enter does not return. Waiting for a reply or a boot banner would eat the
+        # guest's first console output and reopen the link.
+        p.request(p.P_CALL, sym["sptm_virt_enter"], no_reply=True)
+        # Once a USB target enters the guest it can stop consuming host OUT immediately.  The
+        # enter request is already queued by write(); tcdrain here can then block forever and
+        # prevent the console tail from reading the guest's first output.  Real UARTs retain the
+        # drain.
+        if post_entry_drain_needed(iface):
+            iface.dev.flush()
+        if secs > 0:
+            tail_fn(iface, secs, idle)
+        elif vuart_thread is not None:
+            print("--- capturing vuart until interrupted (set AURA_TAIL_SECS to bound) ---",
+                  flush=True)
+            try:
+                while vuart_thread.is_alive():
+                    vuart_thread.join(timeout=0.5)
+            except KeyboardInterrupt:
+                print("--- vuart capture interrupted ---", flush=True)
+    finally:
+        if vuart_thread is not None and vuart_stop is not None:
+            vuart_stop.set()
+            vuart_thread.join(timeout=2)
 
 
 def tail_console(iface, secs, idle):
@@ -1298,41 +1422,33 @@ def main():
         print(f"AMCC range locks shadowed: mask {env_int('AURA_AMCC_NOLOCK'):#x}")
     if os.environ.get("AURA_RG_XWDT"):
         p.write32(sym["sptm_virt_rg_xwdt"], env_int("AURA_RG_XWDT"))
-    vuart_stop = threading.Event()
+    vuart_stop = None
     vuart_thread = None
     if args.vuart_log:
         proxy_dev = getattr(iface, "devpath", None) or getattr(iface.dev, "port", None)
-        vuart_dev = args.vuart_port or vuart_port_for_proxy(proxy_dev)
-        if not vuart_dev:
-            raise SystemExit(
-                f"no CDC virtual UART found beside {proxy_dev}; pass --vuart-port / AURA_VUART_PORT"
-            )
+        if args.vuart_port:
+            vuart_dev = args.vuart_port
+            port_resolver = None
+        else:
+            vuart_dev = vuart_port_for_proxy(proxy_dev)
+            if not vuart_dev:
+                raise SystemExit(
+                    f"no CDC virtual UART found beside {proxy_dev}; "
+                    f"pass --vuart-port / AURA_VUART_PORT"
+                )
+            port_resolver = make_vuart_port_resolver(proxy_dev)
         print(f"guest vuart: {vuart_dev} -> {args.vuart_log} (DTR=1)", flush=True)
-        vuart_thread = threading.Thread(
-            target=log_vuart, args=(vuart_dev, args.vuart_log, vuart_stop), daemon=True
+        vuart_stop, vuart_thread = start_vuart_capture(
+            vuart_dev, args.vuart_log, port_resolver=port_resolver
         )
-        vuart_thread.start()
     else:
         notice = cdc_vuart_notice(serial, args.vuart_log, iface)
         if notice:
             print(notice, flush=True)
-    print("entering SPTM at virtual EL2 (the result is on aura's console)")
-    # sptm_virt_enter does not return. Waiting for a reply or a boot banner would eat the guest's
-    # first console output and reopen the link.
-    p.request(p.P_CALL, sym["sptm_virt_enter"], no_reply=True)
-    # Once a USB target enters the guest it can stop consuming host OUT immediately.  The enter
-    # request is already queued by write(); tcdrain here can then block forever and prevent the
-    # console tail from reading the guest's first output.  Real UARTs retain the drain.
-    if post_entry_drain_needed(iface):
-        iface.dev.flush()
     secs = env_int("AURA_TAIL_SECS")
-    try:
-        if secs > 0:
-            tail_console(iface, secs, float(os.environ.get("AURA_TAIL_IDLE") or 10))
-    finally:
-        if vuart_thread is not None:
-            vuart_stop.set()
-            vuart_thread.join(timeout=2)
+    idle = float(os.environ.get("AURA_TAIL_IDLE") or 10)
+    enter_and_tail_guest(p, sym, iface, secs, idle, vuart_stop=vuart_stop,
+                         vuart_thread=vuart_thread)
 
 
 if __name__ == "__main__":

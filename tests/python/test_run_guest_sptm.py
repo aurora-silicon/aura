@@ -418,3 +418,176 @@ def test_log_vuart_stdout_prefixes_lines_and_flushes_tail():
     assert "AURA_VUART_LOG" in runner.KNOWN_ENV
     assert "AURA_VUART_PORT" in runner.KNOWN_ENV
 
+
+def test_start_vuart_capture_waits_for_dtr_ready_and_fails_on_initial_open_error(tmp_path):
+    import threading
+    runner = load_runner()
+    gate = threading.Event()
+    opened = []
+
+    class DelayedSerial:
+        def __init__(self, port, *_args, **_kwargs):
+            gate.wait(timeout=2)
+            self.port = port
+            self.dtr = False
+            self.rts = False
+            self.is_open = True
+            opened.append(self)
+
+        @property
+        def in_waiting(self):
+            return 0
+
+        def read(self, _size=1):
+            return b""
+
+        def close(self):
+            self.is_open = False
+
+    def release():
+        gate.set()
+
+    timer = threading.Timer(0.05, release)
+    timer.start()
+    try:
+        stop, thread = runner.start_vuart_capture(
+            "/dev/ttyACM1", tmp_path / "v.log", serial_cls=DelayedSerial, sleep_fn=lambda _: None
+        )
+        # Returning from start_vuart_capture guarantees open + DTR=1 already ran.
+        assert len(opened) == 1
+        assert opened[0].dtr is True and opened[0].rts is True
+        stop.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    finally:
+        timer.cancel()
+
+    class FailingSerial:
+        def __init__(self, *_args, **_kwargs):
+            raise OSError("busy")
+
+    with pytest.raises(SystemExit, match="failed to open CDC virtual UART"):
+        runner.start_vuart_capture(
+            "/dev/ttyACM1", tmp_path / "v2.log", serial_cls=FailingSerial, sleep_fn=lambda _: None
+        )
+
+
+def test_log_vuart_reconnect_follows_reenumerated_cdc_tty_and_respects_override(tmp_path):
+    import threading
+    runner = load_runner()
+    usb_dev = tmp_path / "devices" / "usb1" / "1-1"
+    if0 = usb_dev / "1-1:1.0"
+    if2_tty = usb_dev / "1-1:1.2" / "tty"
+    if0.mkdir(parents=True)
+    (if2_tty / "ttyACM1").mkdir(parents=True)
+    sys_tty = tmp_path / "sys_class_tty"
+    (sys_tty / "ttyACM0").mkdir(parents=True)
+    (sys_tty / "ttyACM0" / "device").symlink_to(if0)
+
+    resolver = runner.make_vuart_port_resolver("/dev/ttyACM0", sys_tty_root=str(sys_tty))
+    stop = threading.Event()
+    ports_opened = []
+    calls = {"n": 0}
+
+    class ReenumSerial:
+        def __init__(self, port, *_args, **_kwargs):
+            ports_opened.append(port)
+            self.dtr = False
+            self.rts = False
+            self.is_open = True
+
+        @property
+        def in_waiting(self):
+            return 16
+
+        def read(self, _size=1):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Simulate USB re-enumeration: old ttyACM0/ttyACM1 vanish, new ttyACM3 appears.
+                (sys_tty / "ttyACM0" / "device").unlink()
+                (if2_tty / "ttyACM1").rmdir()
+                (if2_tty / "ttyACM3").mkdir()
+                raise OSError("usb disconnect")
+            stop.set()
+            return b"after reenum\n"
+
+        def close(self):
+            self.is_open = False
+
+    out_path = tmp_path / "reenum.log"
+    runner.log_vuart("/dev/ttyACM1", out_path, stop, serial_cls=ReenumSerial,
+                     sleep_fn=lambda _: None, port_resolver=resolver)
+    assert ports_opened == ["/dev/ttyACM1", "/dev/ttyACM3"]
+    assert out_path.read_bytes() == b"after reenum\n"
+
+    # Explicit port override (port_resolver=None) must keep retrying the explicit path.
+    stop2 = threading.Event()
+    override_ports = []
+    calls2 = {"n": 0}
+
+    class OverrideSerial:
+        def __init__(self, port, *_args, **_kwargs):
+            override_ports.append(port)
+            self.dtr = False
+            self.rts = False
+            self.is_open = True
+
+        @property
+        def in_waiting(self):
+            return 8
+
+        def read(self, _size=1):
+            calls2["n"] += 1
+            if calls2["n"] == 1:
+                raise OSError("blip")
+            stop2.set()
+            return b"ok\n"
+
+        def close(self):
+            self.is_open = False
+
+    runner.log_vuart("/dev/ttyUSB9", tmp_path / "override.log", stop2, serial_cls=OverrideSerial,
+                     sleep_fn=lambda _: None, port_resolver=None)
+    assert override_ports == ["/dev/ttyUSB9", "/dev/ttyUSB9"]
+
+
+def test_enter_and_tail_guest_stops_vuart_on_flush_error_and_waits_when_tail_zero():
+    import threading
+    runner = load_runner()
+
+    # 1. A failing post-entry flush must still stop and join the vuart worker.
+    stop = threading.Event()
+    worker = threading.Thread(target=lambda: stop.wait(timeout=5), daemon=True)
+    worker.start()
+    proxy = MagicMock()
+    proxy.P_CALL = 1
+    bad_dev = SimpleNamespace(port="/dev/ttyAMA0", flush=MagicMock(side_effect=OSError("flush failed")))
+    iface = SimpleNamespace(devpath="/dev/ttyAMA0", dev=bad_dev, is_kis=False)
+
+    with pytest.raises(OSError, match="flush failed"):
+        runner.enter_and_tail_guest(proxy, {"sptm_virt_enter": 0x1000}, iface, secs=0, idle=10,
+                                    vuart_stop=stop, vuart_thread=worker)
+    assert stop.is_set()
+    assert not worker.is_alive()
+
+    # 2. With secs=0 and vuart_thread active, enter_and_tail_guest waits for capture rather than
+    #    stopping immediately before the guest emits anything.
+    stop2 = threading.Event()
+    captured = []
+
+    def short_worker():
+        captured.append("started")
+        stop2.wait(timeout=0.1)
+        captured.append("done")
+
+    worker2 = threading.Thread(target=short_worker, daemon=True)
+    worker2.start()
+    usb_iface = SimpleNamespace(devpath="/dev/ttyACM0", dev=SimpleNamespace(port="/dev/ttyACM0"),
+                                is_kis=False)
+    runner.enter_and_tail_guest(proxy, {"sptm_virt_enter": 0x1000}, usb_iface, secs=0, idle=10,
+                                vuart_stop=stop2, vuart_thread=worker2)
+    assert captured == ["started", "done"]
+    assert stop2.is_set()
+    assert not worker2.is_alive()
+
+
