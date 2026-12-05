@@ -1322,6 +1322,27 @@ void kboot_request_hibernate_layout(bool on)
     ctxr_exec_request_fixed_window(on && chip_id == T6040);
 }
 
+/* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
+static bool hib_resume_boot;
+
+void kboot_request_hibernate_resume_boot(bool on)
+{
+    hib_resume_boot = on;
+    if (on)
+        kboot_request_hibernate_layout(true);
+}
+
+bool kboot_hibernate_resume_boot(void)
+{
+    return hib_resume_boot;
+}
+
+/* Whether this boot publishes the fixed hibernation layout to Linux. */
+bool kboot_hibernate_layout_requested(void)
+{
+    return hib_requested;
+}
+
 /* Whether [start, end) meets a range iBoot or the firmware owns, saying which. */
 static bool hib_fixed_range_taken(u64 start, u64 end)
 {
