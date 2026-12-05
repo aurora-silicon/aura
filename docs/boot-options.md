@@ -56,7 +56,7 @@ and the display. The mailbox sits in aura's image, which kboot reserves anyway, 
 takes no memory of its own. On A7 to M3 RVBAR isn't locked, so nothing is published,
 and a guest at EL1 gets nothing.
 
-## Hibernation layout (`hib=1`, T6040)
+## Hibernation layout (`hib=1`, T6040 and T8142)
 
 A hibernation image restores every page the OS saved to the frame it came from, so the
 boot that resumes it must give the OS the same RAM and keep the same ranges from it.
@@ -64,15 +64,17 @@ The hibernation layout is on by default on a production Stage 2, so Linux can
 hibernate without a test payload line. `hib=0` turns it off. `hib=1`, in Stage 2's
 own lines (Stage 1 does not hand it on), also keeps the boot watchdog armed
 across the hand-off of a resume boot, and still asks
-kboot for a fixed layout on T6040:
+kboot for a fixed layout on T6040 and T8142:
 
 - the CTXR exec window is the part of CTXR_D that every placement of the boot object
-  arms above aura's slot, at the same address on every boot (on the J616s with the
-  installer's padding: 96 MiB at 0x10008200000);
+  arms above aura's slot, at the same address on every boot (on the J616s and J815 with
+  the installer's padding: 96 MiB at 0x10008200000);
 - everything from the start of RAM up to a fixed end is kept from the OS, except that
   window;
 - the device tree the OS is started with is copied, last, into a 2 MiB slot 320 MiB
-  above the 32 MiB aligned start of RAM, and the heap restarts right above the slot;
+  above the 32 MiB aligned start of RAM on T6040 (128 MiB slot-and-heap span, ending at
+  +448 MiB), or 432 MiB above it on T8142 (80 MiB slot-and-heap span, ending at +512 MiB
+  at the upper bound of ADT `region-id-45`), and the heap restarts right above the slot;
 - `/chosen/aura,hibernate-layout` holds the start of RAM and the fixed end,
   `/chosen/aura,hibernate-dt` the slot.
 
