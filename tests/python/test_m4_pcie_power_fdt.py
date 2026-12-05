@@ -27,6 +27,7 @@ typedef int smc_dev_t;
 static void *adt;
 static int adt_path_offset(const void *a, const char *path) { return -1; }
 static const void *adt_get_property(const void *a, int node, const char *name) { return NULL; }
+static bool adt_is_compatible(const void *a, int node, const char *c) { return false; }
 static int adt_path_offset_trace(const void *a, const char *path, int *offsets) { return -1; }
 static const void *adt_getprop(const void *a, int node, const char *name, u32 *len) { return NULL; }
 static int adt_get_reg(const void *a, int *path, const char *prop, int idx, u64 *addr, u64 *size)

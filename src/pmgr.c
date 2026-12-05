@@ -386,7 +386,7 @@ static int pmgr_adt_find_devices(const char *path, const u32 **devices, u32 *n_d
 }
 
 /*
- * PS register addresses (die 0) of a node's clock-gates and all their ancestors, with their ADT
+ * PS register addresses (per die) of a node's clock-gates and all their ancestors, with their ADT
  * flags if asked, for a caller that must keep a device powered (the virtualized SPTM keeps its
  * debug link up under macOS).
  */
@@ -394,22 +394,23 @@ int pmgr_adt_collect_psregs(const char *path, u64 *out, u8 *flags, int max)
 {
     const u32 *devices;
     u32 n_devices;
-    u16 stack[64];
+    u32 stack[64]; /* die and device id, as in the ADT */
     int sp = 0, cnt = 0;
 
     if (!pmgr_devices || pmgr_adt_find_devices(path, &devices, &n_devices) < 0)
         return -1;
     for (u32 i = 0; i < n_devices && sp < (int)ARRAY_SIZE(stack); i++)
-        stack[sp++] = FIELD_GET(PMGR_DEVICE_ID, devices[i]);
+        stack[sp++] = devices[i] & (PMGR_DIE_ID | PMGR_DEVICE_ID);
     while (sp) {
         const struct pmgr_device *device;
-        u16 id = stack[--sp], parents[2];
+        u8 die = FIELD_GET(PMGR_DIE_ID, stack[--sp]);
+        u16 id = FIELD_GET(PMGR_DEVICE_ID, stack[sp]), parents[2];
         if (!id || pmgr_find_device(id, &device))
             continue;
         /* A virtual device has no PS word: its address computes to the group base, which is the
          * first real domain's (ECPU_0). Follow its parents, but don't list it. */
         if (!(device->flags & PMGR_FLAG_VIRTUAL)) {
-            u64 addr = pmgr_device_get_addr(0, device);
+            u64 addr = pmgr_device_get_addr(die, device);
             bool dup = !addr;
             for (int i = 0; i < cnt; i++)
                 dup |= out[i] == addr;
@@ -424,7 +425,7 @@ int pmgr_adt_collect_psregs(const char *path, u64 *out, u8 *flags, int max)
         pmgr_adt_get_parents(device, parents);
         for (int i = 0; i < 2 && sp < (int)ARRAY_SIZE(stack); i++)
             if (parents[i])
-                stack[sp++] = parents[i];
+                stack[sp++] = FIELD_PREP(PMGR_DIE_ID, die) | parents[i];
     }
     return cnt;
 }
@@ -538,6 +539,32 @@ int pmgr_adt_power_enable(const char *path)
 int pmgr_adt_power_disable(const char *path)
 {
     return pmgr_adt_devices_set_mode(path, PMGR_PS_PWRGATE, false, false);
+}
+
+int pmgr_adt_power_off_reverse(const char *path)
+{
+    const u32 *devices;
+    u32 n_devices;
+    int ret = 0;
+
+    if (pmgr_adt_find_devices(path, &devices, &n_devices) < 0)
+        return -1;
+    for (int i = (int)n_devices - 1; i >= 0; --i) {
+        const struct pmgr_device *device;
+        u16 id = FIELD_GET(PMGR_DEVICE_ID, devices[i]);
+        u8 die = FIELD_GET(PMGR_DIE_ID, devices[i]);
+
+        if (pmgr_find_device(id, &device) || pmgr_protected_device(device)) {
+            ret = -1;
+            continue;
+        }
+        uintptr_t addr = pmgr_device_get_addr(die, device);
+        if (!addr || pmgr_set_mode(addr, PMGR_PS_PWRGATE)) {
+            ret = -1;
+            continue;
+        }
+    }
+    return ret;
 }
 
 int pmgr_adt_power_enable_traced(const char *path)
@@ -841,7 +868,6 @@ int pmgr_reset(int die, const char *name)
     return pmgr_reset_device(die, dev);
 }
 
-#ifdef SPTM_VIRT
 /*
  * A device's reset, with the device held on for it (an idle one won't take a reset), then its
  * target and auto-enable as they were.
@@ -867,11 +893,25 @@ int pmgr_reset_held(int die, const char *name)
     if (!ret)
         ret = pmgr_reset_device(die, dev);
     mask32(addr, PMGR_AUTO_ENABLE | PMGR_PS_TARGET, was & (PMGR_AUTO_ENABLE | PMGR_PS_TARGET));
-    printf("pmgr: %d.%s 0x%x before, 0x%x after%s\n", die, dev->name, was, read32(addr),
+    printf("pmgr: %d.%.16s 0x%x before, 0x%x after%s\n", die, dev->name, was, read32(addr),
            ret ? ", NOT reset" : "");
     return ret;
 }
-#endif /* SPTM_VIRT */
+
+/*
+ * Whether the named device is targeted on with AUTO_ENABLE set: left under hardware control by
+ * whoever configured it, which gates it while it idles. The actual state is not looked at, as it
+ * follows the device's activity. Read only.
+ */
+int pmgr_power_is_auto(int die, const char *name)
+{
+    uintptr_t addr = pmgr_psreg_by_name(die, name);
+
+    if (!addr)
+        return -1;
+    u32 reg = read32(addr);
+    return FIELD_GET(PMGR_PS_TARGET, reg) == PMGR_PS_ACTIVE && (reg & PMGR_AUTO_ENABLE);
+}
 
 uintptr_t pmgr_psreg_by_name(int die, const char *name)
 {
