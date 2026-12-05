@@ -48,8 +48,14 @@ struct dcpdptx_connection_reply {
     u32 unk; u32 target; u64 reserved; u32 status; u8 padding[12];
 } __attribute__((packed));
 typedef struct { bool v2; } afk_epic_ep_t;
-typedef struct { afk_epic_ep_t *epic; } afk_epic_service_t;
+typedef struct { afk_epic_ep_t *epic; void *intf; } afk_epic_service_t;
 static bool afk_epic_is_v2(const afk_epic_ep_t *epic) { return epic->v2; }
+typedef struct { bool dp2hdmi; } dcp_dev_t;
+typedef struct { dcp_dev_t *dcp; bool v27; } dcp_dptx_if_t;
+static bool dptx_v27(afk_epic_service_t *service)
+{
+    return ((dcp_dptx_if_t *)service->intf)->v27;
+}
 
 static u32 sent_unk, reply_unk, reply_target_xor;
 static int afk_service_call(afk_epic_service_t *service, u16 group, u32 command, const void *in,
@@ -67,19 +73,28 @@ static int afk_service_call(afk_epic_service_t *service, u16 group, u32 command,
 '''
 
 MAIN = r'''
-static int connect(bool v2, u32 unk, u32 target_xor)
+static int connect_on(bool v2, bool v27, bool dp2hdmi, u32 unk, u32 target_xor)
 {
     afk_epic_ep_t ep = {.v2 = v2};
-    afk_epic_service_t svc = {.epic = &ep};
+    dcp_dev_t dcp = {.dp2hdmi = dp2hdmi};
+    dcp_dptx_if_t intf = {.dcp = &dcp, .v27 = v27};
+    afk_epic_service_t svc = {.epic = &ep, .intf = &intf};
     reply_unk = unk;
     reply_target_xor = target_xor;
     return dptxport_connect(&svc, 0, 1, 0);
 }
 
+static int connect(bool v2, u32 unk, u32 target_xor)
+{
+    return connect_on(v2, false, false, unk, target_xor);
+}
+
 static int validate(u32 unk)
 {
     afk_epic_ep_t ep = {.v2 = true};
-    afk_epic_service_t svc = {.epic = &ep};
+    dcp_dev_t dcp = {0};
+    dcp_dptx_if_t intf = {.dcp = &dcp};
+    afk_epic_service_t svc = {.epic = &ep, .intf = &intf};
     reply_unk = unk;
     reply_target_xor = 0;
     return dptxport_validate_connection(&svc, 0, 1, 0);
@@ -98,6 +113,10 @@ int main(void)
     /* A reply for another port is still refused */
     assert(connect(false, 0, 0x1) == -1);
     assert(connect(true, 0x100, 0x1) == -1);
+    /* v27 behind a DP-to-HDMI converter sends 0 and gets it back */
+    assert(connect_on(true, true, true, 0, 0) == 0 && sent_unk == 0);
+    /* v27 with native DP sends 0x100 */
+    assert(connect_on(true, true, false, 0x100, 0) == 0 && sent_unk == 0x100);
     /* validate_connection always sends 0x100 and keeps its check */
     assert(validate(0x100) == 0 && sent_unk == 0x100);
     assert(validate(0) == -1);
