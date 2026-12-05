@@ -20,6 +20,7 @@ void sart_free(sart_dev_t *asc);
 
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
 bool sart_get_allowed(sart_dev_t *sart, int index, u64 *paddr, size_t *sz);
+bool sart_covers(sart_dev_t *sart, u64 paddr, size_t sz);
 bool sart_clear_entry(sart_dev_t *sart, int index);
 bool sart_set_allowed(sart_dev_t *sart, int index, u64 paddr, size_t sz);
 void sart_release(sart_dev_t *sart);

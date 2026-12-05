@@ -27,6 +27,7 @@
 #include "pcie.h"
 #include "pmgr.h"
 #include "pmu_counter.h"
+#include "proxy_fallback.h"
 #include "secboot.h"
 #include "sep.h"
 #include "smp.h"
@@ -161,7 +162,7 @@ static void stage1_read_boot_record(void)
 bool stage1_recovery_window(void)
 {
     if (stage1_window_done || stage1_chained || !stage1_boot_record_valid ||
-        !secboot_host_proxy_allowed() ||
+        !secboot_unrequested_proxy_allowed() ||
         !stage1_previous_boot_stopped_early(stage1_boot_counts, stage1_boot_error_stage))
         return false;
     stage1_window_done = true;
@@ -267,48 +268,49 @@ void run_actions(void)
     fb_set_active(true);
 
     printf("No valid payload found\n");
-    /*
-     * An aura-try trial that cannot start its payload must not stop here: nobody may be at the
-     * Mac, and the proxy below is not guaranteed to keep the trial watchdog running. The trial
-     * marker was spent before this image was read, so a reboot lands on the configured Stage 2.
-     * Leave the error on the panel for a few seconds first.
-     */
-    if (aura_trial_enabled()) {
-        printf("\naura-try: the trial could not start its payload; rebooting to the configured "
-               "Stage 2 in 10 s\n");
-        mdelay(10000);
-        flush_and_reboot();
-    }
     if (stage1_config_target())
         /* Shown on the panel: this is where a user without a USB host ends up. */
         printf("\nStage 1: could not start the configured Stage 2 from the EFI partition.\n"
                "  Check that the file this Stage 1 names exists on its EFI partition.\n"
                "  Hold the power button to shut down, then hold it again to choose another "
                "system.\n");
-    if (stage1_config_target() && wdt_boot_watchdog_armed())
+    if (stage1_config_target() && wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
         printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
                WDT_BOOT_SECONDS);
 
     if (payload_action == STAGE1_PAYLOAD_HALT)
         panic("Stage 1: no safe proxy carrier after CDC failure\n");
 
-    if (!secboot_host_proxy_allowed()) {
-        /* Shown on the panel. No proxy: a host could run anything through it. */
+    if (!secboot_unrequested_proxy_allowed()) {
         /*
-         * Shown on the panel. Never stop here: nobody may be at the Mac. A Stage 1 reboots into
-         * the same check (the owner can choose another system at startup); a Stage 2 reboots to
-         * Stage 1, which boots its configured image.
+         * Shown on the panel. No proxy: a host could run anything through it. Never stop here:
+         * nobody may be at the Mac. A Stage 1 reboots into the same check (the owner can choose
+         * another system at startup); a Stage 2 reboots to Stage 1, which boots its configured
+         * image.
          */
-        printf("\nSecure boot: no verified next stage could be started, and this build gives\n"
-               "  no USB host a proxy. Rebooting in 10 s. To stop, hold the power button and\n"
-               "  choose another system; then reinstall a signed Stage 2.\n");
+        printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
+               "  Rebooting in 10 s. To stop, hold the power button and choose another\n"
+               "  system; then reinstall %sStage 2.\n",
+               secboot_enforcing() ? "a signed " : "");
         mdelay(10000);
         flush_and_reboot();
     }
 
+    /*
+     * An aura-try trial reboots after a bounded wait for a host instead of stopping here
+     * (proxy_fallback.c). It listens on the carriers already up and decides before USB is brought
+     * up below: that bring-up may reset a port controller and arm a watchdog of its own, which a
+     * stage on its way to a reboot must not do.
+     */
+    bool host_attached = proxy_fallback("no payload could be started");
+
 #ifndef BRINGUP
-    /* A proxy window brought USB up already; a second bring-up would register its ports twice. */
-    if (!usb_up && !aura_debug_enabled() && !(stage1_window_done && chip_id != T8140)) {
+    /*
+     * A proxy window brought USB up already; a second bring-up would register its ports twice. A
+     * host that attached in the fallback window has its carrier: bringing USB up could drop it.
+     */
+    if (!host_attached && !usb_up && !aura_debug_enabled() &&
+        !(stage1_window_done && chip_id != T8140)) {
         usb_init();
         usb_iodev_init();
     }
@@ -365,14 +367,12 @@ static void j873g_run_proxy(void)
     j873_pcie_prep();
     printf("Initialization complete.\n");
 
-    /* An appended payload (or boot= from storage) boots directly. */
-#ifdef SECBOOT_SECURE_FLAVOUR
-    /* The secure flavour has no proxy (secboot_host_proxy_allowed()): always boot the payload. */
-    const bool check_payloads = true;
-#else
-    const bool check_payloads = !aura_proxy_enabled();
-#endif
-    if (check_payloads) {
+    /*
+     * An appended payload (or boot= from storage) boots directly, unless aura-proxy asks for the
+     * proxy first and this stage may give one: never in the secure flavour or while enforcing.
+     */
+    const bool proxy_request = aura_proxy_enabled() && secboot_host_proxy_allowed();
+    if (!proxy_request) {
         printf("Checking for payloads...\n");
         if (payload_run() == 0) {
             printf("Valid payload found\n");
@@ -381,16 +381,15 @@ static void j873g_run_proxy(void)
         }
         printf("No valid payload found\n");
     }
-#ifdef SECBOOT_SECURE_FLAVOUR
-    printf("\nSecure boot: no verified next stage could be started, and this build gives\n"
-           "  no USB host a proxy. Rebooting in 10 s.\n");
-    mdelay(10000);
-    flush_and_reboot();
-#else
+    if (!proxy_request && !secboot_unrequested_proxy_allowed()) {
+        printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
+               "  Rebooting in 10 s.\n");
+        mdelay(10000);
+        flush_and_reboot();
+    }
     j873g_debugport_check();
     printf("Running proxy...\n");
     uartproxy_run(NULL);
-#endif
 }
 
 void aura_main(void)
@@ -436,6 +435,18 @@ void aura_main(void)
         printf("WDT: could not arm the boot watchdog\n");
     else if (!aura_trial_enabled())
         printf("WDT: boot watchdog armed (%u s)\n", WDT_BOOT_SECONDS);
+#elif defined(CHAINLOADING) && !defined(BRINGUP)
+    /*
+     * Stage 2 on a plain boot takes Stage 1's boot watchdog over with a fresh period: a stop
+     * anywhere before the hand-off (storage that never answers, a display or payload step that
+     * never returns) would otherwise wait for the power button. The hand-off disarms it again
+     * (U-Boot and GRUB menus may wait for a person; U-Boot runs its own watchdog), and so does
+     * the first host request. A debug boot has someone at the Mac.
+     */
+    else if (!aura_trial_enabled() && !aura_debug_enabled() && wdt_arm_boot())
+        printf("WDT: could not arm the boot watchdog\n");
+    else if (!aura_trial_enabled() && !aura_debug_enabled())
+        printf("WDT: boot watchdog armed until the hand-off (%u s)\n", WDT_BOOT_SECONDS);
 #endif
 #ifndef BRINGUP
     if (pmgr_init() && chip_id == T8140)
@@ -492,9 +503,12 @@ next_stage:
     printf("Preparing to run next stage at %p...\n", next_stage.entry);
 
     if (!nvme_shutdown()) {
+        /* Shown on the panel, like the other proxy stops */
+        fb_set_active(true);
         printf("NVMe handoff failed; returning to proxy\n");
-        if (!secboot_host_proxy_allowed())
+        if (!secboot_unrequested_proxy_allowed())
             flush_and_reboot();
+        proxy_fallback("NVMe handoff failed");
         uartproxy_run(NULL);
         panic("NVMe handoff failed\n");
     }
@@ -511,9 +525,11 @@ next_stage:
             printf("USB: retained DMA not fully reserved; booting on\n");
         /* Its firmware may still use memory the next stage will reuse. */
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
+            fb_set_active(true);
             printf("Display handoff failed; returning to proxy\n");
-            if (!secboot_host_proxy_allowed())
+            if (!secboot_unrequested_proxy_allowed())
                 flush_and_reboot();
+            proxy_fallback("Display handoff failed");
             uartproxy_run(NULL);
             panic("Display handoff failed\n");
         }
@@ -527,6 +543,11 @@ next_stage:
     /* Give the next stage of a trial boot the whole watchdog period. */
     if (aura_trial_enabled() && wdt_arm_trial())
         printf("WDT: could not arm the trial watchdog\n");
+#if defined(CHAINLOADING) && defined(ESP_STAGE2)
+    /* A plain boot's next stage brings its own watchdog: leave the hardware as Stage 2 found it. */
+    else if (!aura_trial_enabled())
+        wdt_disarm_boot();
+#endif
     printf("Vectoring to next stage...\n");
 #if defined(CHAINLOADING) && !defined(ESP_STAGE2)
     stage1_log_flush();
