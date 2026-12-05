@@ -61,6 +61,7 @@ class EXC(IntEnum):
 class EVENT(IntEnum):
     MMIOTRACE = 1
     IRQTRACE = 2
+    WINDOWS_SERIAL = 0x80
 
 class EXC_RET(IntEnum):
     UNHANDLED = 1
@@ -790,6 +791,16 @@ class AuraProxy(Reloadable):
     P_HV_EXIT_CPU = 0xc0f
     P_HV_ADD_TIME = 0xc10
     P_HV_SPRR_SET_ACTIVE = 0xc11
+    # Dedicated namespace: legacy m1n1 uses c11..c18 for mutating PSCI ops.
+    # Never probe those opcodes to detect a Windows Aura personality.
+    P_HV_WINDOWS_CAPS = 0xc80
+    P_HV_WINDOWS_CONFIG = 0xc81
+    P_HV_WINDOWS_N1_PREPARE = 0xc82
+    P_HV_WINDOWS_HEAP_HIGH_WATER = 0xc83
+    P_HV_WINDOWS_N1_ACQUIRE = 0xc84
+    P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86  # 0xc85: capture-kit EXIT_SNAPSHOT
+    # Windows-only HvXfer bulk channel (src/hv/windows/hv_xfer.c); same opcode as m1n1 j813.
+    P_HV_MAP_XFER = 0x1700
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1296,6 +1307,31 @@ class AuraProxy(Reloadable):
         return self.request(self.P_HV_ADD_TIME, time)
     def hv_sprr_set_active(self, active):
         return self.request(self.P_HV_SPRR_SET_ACTIVE, int(bool(active)))
+    def hv_windows_capabilities(self):
+        """Read-only Windows personality and raw-Mu ABI query; no legacy fallback."""
+        return self.request(self.P_HV_WINDOWS_CAPS)
+
+    def hv_windows_configure(self, flags):
+        return self.request(self.P_HV_WINDOWS_CONFIG, flags, signed=True)
+
+    def hv_windows_configure_ecpu(self, state, khz):
+        """Select the J813 E boot state applied once before guest entry (capability 0x4000)."""
+        return self.request(self.P_HV_WINDOWS_ECPU_BOOT_STATE, state, khz, signed=True)
+
+    def hv_windows_prepare_n1(self, address, size):
+        return self.request(self.P_HV_WINDOWS_N1_PREPARE, address, size, signed=True)
+
+    def hv_windows_acquire_n1(self, address, size):
+        return self.request(self.P_HV_WINDOWS_N1_ACQUIRE, address, size, signed=True)
+
+    def hv_windows_heap_high_water(self):
+        return self.request(self.P_HV_WINDOWS_HEAP_HIGH_WATER)
+
+    def hv_map_xfer(self, base, win, win_size):
+        """Map the HvXfer doorbell at `base` and the Aura-owned window
+        `win`/`win_size` (16 KiB aligned, from the proxy heap). Returns 0 or a
+        negative refusal; nothing is mapped on refusal."""
+        return self.request(self.P_HV_MAP_XFER, base, win, win_size, signed=True)
 
     def fb_init(self):
         return self.request(self.P_FB_INIT)

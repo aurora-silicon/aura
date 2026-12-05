@@ -845,31 +845,57 @@ static bool t8142_prepare_reset_vector(u64 rvbar)
         return true;
 
     /*
-     * Resident images can lock RVBAR at the load base or old header padding.
-     * The Mach-O header has already been consumed; reset needs executable
-     * code here. Only patch this image's header, never live code or arbitrary
-     * firmware memory. The relay disappears on the next reboot.
+     * Resident images can lock RVBAR at the load base, old header padding, or
+     * (for a kcbz=0 Mach-O boot object whose iBoot ignores kcev) the outer
+     * Mach-O header 64 KiB below the raw image. The Mach-O header has already
+     * been consumed; reset needs executable code here. Only patch this image's
+     * header or that Mach-O header, never live code or arbitrary firmware
+     * memory. The relay disappears on the next reboot.
      */
-    if ((vector & 0x3fff) || vector < (u64)_base || vector >= (u64)_vectors_start) {
+    bool macho_header = (u64)_base >= 0x10000 && vector == (u64)_base - 0x10000;
+    if ((vector & 0x3fff) ||
+        (!macho_header && (vector < (u64)_base || vector >= (u64)_vectors_start))) {
         printf("Unsupported T8142 reset vector 0x%lx\n", vector);
         return false;
     }
 
-    u32 branch = 0x14000000 | (((u64)_vectors_start - vector) >> 2);
-    if (read32(vector) == branch)
+    u64 distance = (u64)_vectors_start - vector;
+    if ((distance & 3) || distance > 0x7fffffc) {
+        printf("Unsupported T8142 reset vector distance 0x%lx\n", distance);
+        return false;
+    }
+
+    u32 branch = 0x14000000 | ((u32)(distance >> 2) & 0x03ffffff);
+    u32 current = read32(vector);
+    if (current == branch)
         return true;
 
-    if (vector == (u64)_base && read32(vector) != 0xfeedfacf)
+    if (macho_header) {
+        /* Fresh Mach-O header, or an earlier Stage 1 branch to _base (when Stage 2 is aura.macho). */
+        u32 stage1_branch = 0x14000000 | ((u32)(((u64)_base - vector) >> 2) & 0x03ffffff);
+        if (current != 0xfeedfacf && current != stage1_branch) {
+            printf("Unexpected word 0x%x at T8142 Mach-O reset vector 0x%lx\n", current, vector);
+            return false;
+        }
+    } else if (vector == (u64)_base && current != 0xfeedfacf) {
         return false;
+    }
 
-    mmu_add_mapping(vector, vector, 0x4000, MAIR_IDX_NORMAL, PERM_RWX);
+    if (mmu_active())
+        mmu_add_mapping(vector, vector, 0x4000, MAIR_IDX_NORMAL, PERM_RW);
     write32(vector, branch);
     dc_cvac_range((void *)vector, sizeof(branch));
+    sysop("dsb sy");
     ic_ivau_range((void *)vector, sizeof(branch));
     sysop("dsb sy");
     sysop("isb");
-    mmu_add_mapping(vector, vector, 0x4000, MAIR_IDX_NORMAL, PERM_RX_EL0);
-    return read32(vector) == branch;
+    if (mmu_active())
+        mmu_add_mapping(vector, vector, 0x4000, MAIR_IDX_NORMAL, PERM_RX);
+    if (read32(vector) != branch)
+        return false;
+    printf("SMP: installed T8142 RVBAR relay at 0x%lx -> 0x%lx (0x%x)\n", vector,
+           (u64)_vectors_start, branch);
+    return true;
 }
 
 static int smp_start_cpu(int index, const struct cpu_info *cpu)

@@ -35,6 +35,11 @@
 #include "minilzlib/minlzma.h"
 #include "tinf/tinf.h"
 
+#ifdef AURA_WINDOWS
+#include "hv/windows/hv_xfer.h"
+#include "hv/windows/windows_n1.h"
+#endif
+
 void *rust_read_gigalocker(size_t *);
 void rust_free_gigalocker(void *, size_t);
 
@@ -562,9 +567,19 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             hv_map(request->args[0], request->args[1], request->args[2], request->args[3]);
             break;
         case P_HV_START:
+#ifdef AURA_WINDOWS
+        {
+            int result = hv_start((void *)request->args[0], &request->args[1]);
+            if (result < 0)
+                reply->status = S_ERROR;
+            else
+                reply->retval = result;
+        }
+#else
             if (hv_start((void *)request->args[0], &request->args[1]))
                 reply->status = S_ERROR;
-            break;
+#endif
+        break;
         case P_HV_TRANSLATE:
             reply->retval = hv_translate(request->args[0], request->args[1], request->args[2],
                                          (void *)request->args[3]);
@@ -615,6 +630,52 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_HV_SPRR_SET_ACTIVE:
             hv_sprr_set_active(request->args[0]);
             break;
+        case P_HV_WINDOWS_CAPS:
+            /* Read-only personality/ABI probe; never initializes hardware. */
+#ifdef AURA_WINDOWS
+            /* Bit 13 (0x2000): HvXfer bulk channel, P_HV_MAP_XFER.
+             * Bit 14 (0x4000): explicit J813 E boot state, P_HV_WINDOWS_ECPU_BOOT_STATE. */
+            reply->retval = 0x4157494e00017fffULL;
+#else
+            reply->retval = 0;
+#endif
+            break;
+        case P_HV_WINDOWS_CONFIG:
+#ifdef AURA_WINDOWS
+            reply->retval = hv_windows_configure(request->args[0]);
+#else
+            reply->retval = -1;
+#endif
+            break;
+#ifdef AURA_WINDOWS
+        /* Not handled by the default image: hosts only send it after capability bit 14. */
+        case P_HV_WINDOWS_ECPU_BOOT_STATE:
+            reply->retval = hv_windows_configure_ecpu(request->args[0], request->args[1]);
+            break;
+#endif
+        case P_HV_WINDOWS_HEAP_HIGH_WATER:
+#ifdef AURA_WINDOWS
+            /* Unlike heapblock_alloc(0), this query does not align or advance the heap. */
+            reply->retval = heapblock_high_water();
+#else
+            reply->retval = -1;
+#endif
+            break;
+        case P_HV_WINDOWS_N1_ACQUIRE:
+        case P_HV_WINDOWS_N1_PREPARE:
+#ifdef AURA_WINDOWS
+        {
+            int result = request->opcode == P_HV_WINDOWS_N1_ACQUIRE
+                             ? hv_windows_n1_acquire((void *)request->args[0], request->args[1])
+                             : hv_windows_n1_prepare((void *)request->args[0], request->args[1]);
+            if (result)
+                hv_windows_quarantine();
+            reply->retval = result;
+        }
+#else
+            reply->retval = -1;
+#endif
+        break;
 
         case P_FB_INIT:
             fb_init(request->args[0]);
@@ -697,6 +758,12 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_CPUFREQ_INIT:
+#ifdef AURA_WINDOWS
+            if (hv_windows_cpufreq_owned()) {
+                reply->retval = -1;
+                break;
+            }
+#endif
             reply->retval = cpufreq_init();
             break;
         case P_CPUFREQ_GET_CLUSTER_HZ:
@@ -704,6 +771,12 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 request->args[0] > UINT32_MAX ? 0 : cpufreq_get_cluster_hz(request->args[0]);
             break;
         case P_CPUFREQ_SET_CLUSTER_PSTATE:
+#ifdef AURA_WINDOWS
+            if (hv_windows_cpufreq_owned()) {
+                reply->retval = -1;
+                break;
+            }
+#endif
             reply->retval = request->args[0] > UINT32_MAX || request->args[1] > UINT32_MAX
                                 ? -1
                                 : cpufreq_set_cluster_pstate(request->args[0], request->args[1]);
@@ -723,6 +796,15 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             rust_free_gigalocker((void *)cmd_buf[0], cmd_buf[1]);
             break;
         }
+
+#ifdef AURA_WINDOWS
+        case P_HV_MAP_XFER:
+            /* Doorbell base, Aura-owned window base and size. The window comes
+             * from the proxy heap, which the guest's memory map never covers;
+             * hv_map_xfer() refuses anything it would have to replace. */
+            reply->retval = hv_map_xfer(request->args[0], request->args[1], request->args[2]);
+            break;
+#endif
 
         default:
             reply->status = S_BADCMD;

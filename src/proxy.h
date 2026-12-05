@@ -152,6 +152,14 @@ typedef enum {
     P_HV_EXIT_CPU,
     P_HV_ADD_TIME,
     P_HV_SPRR_SET_ACTIVE,
+    /* Keep clear of legacy m1n1's destructive PSCI proxy commands at c11..c18. */
+    P_HV_WINDOWS_CAPS = 0xc80,
+    P_HV_WINDOWS_CONFIG = 0xc81,
+    P_HV_WINDOWS_N1_PREPARE = 0xc82,
+    P_HV_WINDOWS_HEAP_HIGH_WATER = 0xc83,
+    P_HV_WINDOWS_N1_ACQUIRE = 0xc84,
+    /* 0xc85 is P_HV_WINDOWS_EXIT_SNAPSHOT on the capture-kit branch. */
+    P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,
@@ -188,6 +196,10 @@ typedef enum {
 
     P_READ_GIGALOCKER = 0x1400,
     P_FREE_GIGALOCKER,
+
+    /* Windows-only bulk host<->guest channel (src/hv/windows/hv_xfer.c); same
+     * opcode as m1n1's j813 tree. Keep in sync with proxyclient/aura/proxy.py. */
+    P_HV_MAP_XFER = 0x1700,
 } ProxyOp;
 
 #define S_OK     0

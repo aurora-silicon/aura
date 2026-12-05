@@ -14,6 +14,7 @@
 
 #include "j813_n1.h"
 #include "adt.h"
+#include "exception.h"
 #include "pmgr.h"
 #include "smc.h"
 #include "tunables.h"
@@ -143,25 +144,30 @@ static int j813_endpoint_reset(const struct j813_endpoint *ep)
     return ret;
 }
 
-static int j813_n1_link(void)
-{
-    int path[8];
+struct j813_n1_regs {
     u64 ecam, rc, phy, phyphy, phyip, axi, port, lane;
     struct j813_endpoint ep;
+};
 
+static int j813_n1_regs(struct j813_n1_regs *r)
+{
+    int path[8];
     if (adt_path_offset_trace(adt, APCIE, path) < 0)
         return -1;
-    if (j813_reg(path, 0, &ecam) || j813_reg(path, 1, &rc) || j813_reg(path, 2, &phy) ||
-        j813_reg(path, 3, &phyphy) || j813_reg(path, 4, &phyip) || j813_reg(path, 5, &axi) ||
-        j813_reg(path, 8, &port) || j813_reg(path, 10, &lane))
+    if (j813_reg(path, 0, &r->ecam) || j813_reg(path, 1, &r->rc) || j813_reg(path, 2, &r->phy) ||
+        j813_reg(path, 3, &r->phyphy) || j813_reg(path, 4, &r->phyip) ||
+        j813_reg(path, 5, &r->axi) || j813_reg(path, 8, &r->port) || j813_reg(path, 10, &r->lane))
         return -1;
     /* Before touching the hardware: what the ADT says drives the endpoint. */
-    if (j813_port0_endpoint(&ep))
+    if (j813_port0_endpoint(&r->ep))
         return -1;
-    u64 phycommon = phy + PHY_COMMON_OFF;
+    return 0;
+}
 
-    if (pmgr_adt_power_enable(APCIE))
-        return -1;
+static int j813_n1_fabric(const struct j813_n1_regs *r)
+{
+    u64 rc = r->rc, phy = r->phy, phyphy = r->phyphy, phyip = r->phyip, axi = r->axi;
+    u64 phycommon = phy + PHY_COMMON_OFF;
 
     /* _apcieGPInit: PHY tunables, reference PLL. */
     if (j813_tunables(APCIE, "apcie-phy-tunables", phy) ||
@@ -198,7 +204,14 @@ static int j813_n1_link(void)
     if (j813_wait(rc + 0x58, BIT(0), BIT(0), 250000, "gtb_initialized"))
         return -1;
 
-    if (j813_endpoint_reset(&ep)) {
+    return 0;
+}
+
+static int j813_n1_finish(const struct j813_n1_regs *r, bool *port_ready)
+{
+    int before = exc_count;
+    u64 ecam = r->ecam, port = r->port, lane = r->lane;
+    if (j813_endpoint_reset(&r->ep)) {
         printf("j813-n1: SMC radio reset release failed\n");
         return -1;
     }
@@ -231,7 +244,7 @@ static int j813_n1_link(void)
     udelay(1000); /* t-refclk-to-perst */
 
     set32(port + PORT_PERST, BIT(0));
-    mask32(ep.perst, 0xf, 0x3);
+    mask32(r->ep.perst, 0xf, 0x3);
     if (j813_wait(port + PORT_PIPE_STS, BIT(0), BIT(0), 100000, "lane pipe reset") ||
         j813_wait(port + PORT_STATUS, BIT(0), BIT(0), 250000, "port RUN") ||
         j813_wait(port + PORT_LINKSTS, BIT(2), 0, 500000, "port idle"))
@@ -244,6 +257,13 @@ static int j813_n1_link(void)
         j813_tunables(APCIE_PORT, "pcie-rc-gen4-shadow-tunables", ecam))
         return -1;
     clear32(ecam + DBI_RO_WR, BIT(0));
+    if (port_ready) {
+        sysop("dsb sy");
+        sysop("isb");
+        if (exc_count != before)
+            return -1;
+        *port_ready = true;
+    }
     write32(port + PORT_LTSSMCTL, 1);
     if (j813_wait(port + PORT_LINKSTS, BIT(0), BIT(0), 1000000, "link up"))
         return -1;
@@ -259,6 +279,14 @@ static int j813_n1_link(void)
     u16 vendor = ident & 0xffff;
     printf("j813-n1: link up (0x%x), endpoint %04x:%04x\n", linksts, vendor, ident >> 16);
     return ((linksts & BIT(0)) && vendor != 0xffff && vendor != 0x0000) ? 0 : -1;
+}
+
+static int j813_n1_link(void)
+{
+    struct j813_n1_regs r;
+    if (j813_n1_regs(&r) || pmgr_adt_power_enable(APCIE) || j813_n1_fabric(&r))
+        return -1;
+    return j813_n1_finish(&r, NULL);
 }
 
 int j813_n1_prepare(void *dt)
@@ -281,4 +309,99 @@ int j813_n1_prepare(void *dt)
     /* An untrained link would hang Linux's first config access. */
     printf("j813-n1: radio PCIe bring-up failed; disabling the ECAM host\n");
     return fdt_setprop_string(dt, node, "status", "disabled") ? -1 : 0;
+}
+
+/* The producer owns admission and PERST; these stages never run by default. */
+static bool windows_fabric_ready, windows_finish_attempted;
+
+int j813_n1_validate_windows(void)
+{
+    struct j813_n1_regs r;
+    if (chip_id != T8142 || board_id != 0x24 || j813_n1_regs(&r))
+        return -1;
+    return tunables_validate_local(APCIE, "apcie-phy-tunables", 0x40000) ||
+                   tunables_validate_local(APCIE, "apcie-phy-ip-pll-tunables", 0x20000) ||
+                   tunables_validate_local(APCIE, "apcie-phy-ip-auspma-tunables", 0x20000) ||
+                   tunables_validate_local(APCIE, "apcie-axi2af-tunables", 0x1000000) ||
+                   tunables_validate_local(APCIE_PORT, "apcie-config-tunables", 0x8000) ||
+                   tunables_validate_local(APCIE_PORT, "pcie-rc-tunables", 0x1000) ||
+                   tunables_validate_local(APCIE_PORT, "pcie-rc-gen3-shadow-tunables", 0x1000) ||
+                   tunables_validate_local(APCIE_PORT, "pcie-rc-gen4-shadow-tunables", 0x1000)
+               ? -1
+               : 0;
+}
+
+static int j813_n1_prepare_fabric_windows_mode(bool acquired)
+{
+    static bool attempted;
+    struct j813_n1_regs r;
+    if (attempted || j813_n1_validate_windows() || j813_n1_regs(&r))
+        return -1;
+    attempted = true;
+    if (!acquired && (pmgr_adt_power_enable(APCIE) || pmgr_adt_is_powered(APCIE) != 1))
+        return -1;
+    printf("Windows N1: power active; starting Linux PHY/root prefix\n");
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    int result = j813_n1_fabric(&r);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    if (result || exc_count != before)
+        return -1;
+    windows_fabric_ready = true;
+    printf("Windows N1: Linux PHY/root prefix complete; endpoint still clamped\n");
+    return 0;
+}
+
+int j813_n1_prepare_fabric_windows(void)
+{
+    return j813_n1_prepare_fabric_windows_mode(false);
+}
+
+/* Caller proved the whole ownership graph and activated only its seven gates. */
+int j813_n1_prepare_fabric_acquired_windows(void)
+{
+    return j813_n1_prepare_fabric_windows_mode(true);
+}
+
+/* Guest-requested re-link under Windows (hv_windows_n1_relink_hvc). Only after
+ * the one-shot handoff ran: repeats the port sequence, including the SMC N1
+ * reset, on a port/PHY whose prefix is already programmed. */
+int j813_n1_relink_windows(bool *port_ready)
+{
+    struct j813_n1_regs r;
+    if (!port_ready)
+        return -1;
+    *port_ready = false;
+    if (!windows_fabric_ready || !windows_finish_attempted || j813_n1_regs(&r))
+        return -1;
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    int result = j813_n1_finish(&r, port_ready);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    return result || exc_count != before ? -1 : 0;
+}
+
+int j813_n1_finish_windows(bool *port_ready)
+{
+    struct j813_n1_regs r;
+    if (!port_ready)
+        return -1;
+    *port_ready = false;
+    if (!windows_fabric_ready || windows_finish_attempted || j813_n1_regs(&r))
+        return -1;
+    windows_finish_attempted = true;
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    int result = j813_n1_finish(&r, port_ready);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    return result || exc_count != before ? -1 : 0;
 }
