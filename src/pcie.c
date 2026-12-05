@@ -270,6 +270,10 @@ struct state {
     bool initialized;
     bool dirty;
     u32 active_ports;
+    /* The ADT node this controller last came up from, for pcie_reinit_after_sleep() */
+    const char *up_path;
+    /* The OS brings its host back from a sleep itself (pcie_set_os_restores_hosts()) */
+    bool os_restores;
 };
 
 static struct state controllers[NUM_CONTROLLERS];
@@ -361,6 +365,36 @@ static int pcie_t8140_preflight(const char *path, int *adt_path, u32 ports, u32 
     return 0;
 }
 
+/*
+ * The link speed the ADT sets for the port behind bridge node `bridge`, as a Target Link Speed
+ * value (1: 2.5 GT/s, 2: 5 GT/s, 3: 8 GT/s, ...), in *speed. -1 when the bridge has no
+ * "maximum-link-speed": the ADT sets no limit.
+ *
+ * Some devices override "maximum-link-speed" in the device child nodes.
+ * The property used for the link speed seems to be ad-hoc made up.
+ * The 10 GB ethernet adapter uses "target-link-speed" and the SD card
+ * reader uses "expected-link-speed". Assume that PCIe link speed override
+ * resides in the first (only?) child node.
+ */
+int pcie_adt_link_speed(int bridge, u32 *speed)
+{
+    if (ADT_GETPROP(adt, bridge, "maximum-link-speed", speed) < 0)
+        return -1;
+    if (*speed == 1) {
+        int np = adt_first_child_offset(adt, bridge);
+        if (np >= 0) {
+            int target_speed;
+            if (ADT_GETPROP(adt, np, "target-link-speed", &target_speed) >= 0 && target_speed > 0) {
+                *speed = target_speed;
+            } else if (ADT_GETPROP(adt, np, "expected-link-speed", &target_speed) >= 0 &&
+                       target_speed > 0) {
+                *speed = target_speed;
+            }
+        }
+    }
+    return 0;
+}
+
 /* What PHY control gets once the PHY is ready. */
 static u32 pcie_phy_up(const struct state *state)
 {
@@ -371,8 +405,11 @@ static u32 pcie_phy_up(const struct state *state)
     return BIT(27);
 }
 
-/* With ans_off, only read the windows, stop the shared PHY and power ANS's gates off. */
-static int pcie_init_controller(int controller, const char *path, bool ans_off)
+/*
+ * With ans_off, only read the windows, stop the shared PHY and power ANS's gates off. With wake,
+ * the controller comes up again after a system sleep (pcie_reinit_after_sleep()).
+ */
+static int pcie_init_controller(int controller, const char *path, bool ans_off, bool wake)
 {
     struct state *state = &controllers[controller];
     int adt_path[8];
@@ -627,7 +664,8 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off)
     /* ??? */
     if (state->pcie_regs->type == APCIE_T8140)
         printf("pcie: T8140 RC reg[1] setup\n");
-    if (controller == APCIE)
+    /* On the way back from a sleep, read first: written only if the sleep left it set. */
+    if (controller == APCIE && (!wake || read32(state->rc_base + 0x4)))
         write32(state->rc_base + 0x4, 0);
 
     if (!adt_getprop(adt, adt_offset, "apcie-common-tunables", NULL)) {
@@ -1038,27 +1076,7 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off)
         }
 
         u32 max_speed;
-        if (ADT_GETPROP(adt, bridge_offset, "maximum-link-speed", &max_speed) >= 0) {
-            /* Some devices override "maximum-link-speed" in the device child nodes.
-             * The property used for the link speed seems to be ad-hoc made up.
-             * The 10 GB ethernet adapter uses "target-link-speed" and the SD card
-             * reader uses "expected-link-speed". Assume that PCIe link speed override
-             * resides in the first (only?) child node.
-             */
-            if (max_speed == 1) {
-                int np = adt_first_child_offset(adt, bridge_offset);
-                if (np >= 0) {
-                    int target_speed;
-                    if (ADT_GETPROP(adt, np, "target-link-speed", &target_speed) >= 0 &&
-                        target_speed > 0) {
-                        max_speed = target_speed;
-                    } else if (ADT_GETPROP(adt, np, "expected-link-speed", &target_speed) >= 0 &&
-                               target_speed > 0) {
-                        max_speed = target_speed;
-                    }
-                }
-            }
-
+        if (pcie_adt_link_speed(bridge_offset, &max_speed) >= 0) {
             printf("pcie: Port %d max speed = %d\n", port, max_speed);
 
             if (max_speed == 0) {
@@ -1110,8 +1128,28 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off)
     printf("pcie: Initialized controller %d\n", controller);
     state->initialized = true;
     state->dirty = false;
+    state->up_path = path;
 
     return 0;
+}
+
+/* For a stage done with a post-M4 ANS, which runs on the APCIe PHY: the PHY and ANS powered off. */
+static const char *pcie_ans_path(void)
+{
+    return adt_path_offset(adt, "/arm-io/apcie") >= 0 ? "/arm-io/apcie" : "/arm-io/apcie0";
+}
+
+/*
+ * Controllers whose storage half is cycled through PMGR gates (pcie_ans_ps())
+ * and whose GP/radio bring-up and sleep tables live on dedicated paths
+ * (j813_n1_prepare(), dt_set_t8142_sleep_apcie()) do not use the generic
+ * whole-block pcie_init_controller() sequence.
+ */
+static bool pcie_block_skips_generic_init(const char *path)
+{
+    int node = adt_path_offset(adt, path);
+
+    return node >= 0 && adt_is_compatible(adt, node, "apcie,t8142");
 }
 
 int pcie_init(void)
@@ -1134,7 +1172,7 @@ int pcie_init(void)
             printf("pcie: T8140 controller absent\n");
             return 1;
         }
-        int ret = pcie_init_controller(APCIE, path, false);
+        int ret = pcie_init_controller(APCIE, path, false, false);
         if (!ret) {
             pcie_initialized = true;
             return 0;
@@ -1153,10 +1191,18 @@ int pcie_init(void)
         return ret;
     }
 
-    success |= pcie_init_controller(APCIE, "/arm-io/apcie", false) == 0;
-    success |= pcie_init_controller(APCIE, "/arm-io/apcie0", false) == 0;
-    success |= pcie_init_controller(APCIE_GE0, "/arm-io/apcie-ge0", false) == 0;
-    success |= pcie_init_controller(APCIE_GE1, "/arm-io/apcie-ge1", false) == 0;
+    const char *primary = pcie_ans_path();
+    if (pcie_block_skips_generic_init(primary)) {
+        printf("pcie: %s (apcie,t8142) uses storage-gate and kernel handoff; skipping generic "
+               "init\n",
+               primary);
+        return 1;
+    }
+
+    success |= pcie_init_controller(APCIE, "/arm-io/apcie", false, false) == 0;
+    success |= pcie_init_controller(APCIE, "/arm-io/apcie0", false, false) == 0;
+    success |= pcie_init_controller(APCIE_GE0, "/arm-io/apcie-ge0", false, false) == 0;
+    success |= pcie_init_controller(APCIE_GE1, "/arm-io/apcie-ge1", false, false) == 0;
 
     if (success)
         pcie_initialized = true;
@@ -1164,10 +1210,85 @@ int pcie_init(void)
     return success ? 0 : -1;
 }
 
-/* For a stage done with a post-M4 ANS, which runs on the APCIe PHY: the PHY and ANS powered off. */
-static const char *pcie_ans_path(void)
+/* Set by kboot once it has handed the OS the APCIe tables (pcie_apcie_tables_fdt()). */
+static bool pcie_os_restores_apcie;
+
+void pcie_set_os_restores_apcie(bool restores)
 {
-    return adt_path_offset(adt, "/arm-io/apcie") >= 0 ? "/arm-io/apcie" : "/arm-io/apcie0";
+    pcie_os_restores_apcie = restores;
+}
+
+/*
+ * A host the OS parks and restores across a sleep itself (pcie_os_restores_host_fdt(): Linux's
+ * T6030 sleep controller names it in apple,pcie-host) is the OS's on the way back. Replaying this
+ * image's boot setup ahead of the OS's own wake gives it a complex in a state its sleep didn't
+ * leave, and on J516s the Mac cold-booted on every deep wake.
+ */
+void pcie_set_os_restores_hosts(void *dt)
+{
+    for (int i = 0; i < NUM_CONTROLLERS; i++) {
+        struct state *state = &controllers[i];
+
+        state->os_restores = state->up_path && pcie_os_restores_host_fdt(dt, state->up_path);
+        if (state->os_restores)
+            printf("pcie: the OS brings %s's host back from a sleep itself\n", state->up_path);
+    }
+}
+
+/*
+ * Whether the ADT leaves a system sleep's PCIe bring-up to aura at all: an ANS without
+ * nvme-secure-bar does not run on the APCIe block (before M4), so the OS is never handed the
+ * APCIe tables for it. Known before kboot sets PCIe up, for the S2R mailbox's own check.
+ */
+bool pcie_sleep_reinit_possible(void)
+{
+    int ans = adt_path_offset(adt, "/arm-io/ans");
+
+    return ans >= 0 && !adt_get_property(adt, ans, "nvme-secure-bar");
+}
+
+/*
+ * A system sleep takes the PCIe complex's power with the rest of the SoC. An OS that was handed
+ * the APCIe tables brings the block back itself. Without them, only this image's boot setup
+ * describes the complex, so if that setup brought a controller up, it has to run again before
+ * the OS does: ANS's power domains first (pcie_init() runs at boot with them already on), then
+ * the complex. Only controllers set up by pcie_init_controller() can be replayed; a SoC whose
+ * PCIe came up another way (T6050) or whose ANS runs on the APCIe block never is, and neither is
+ * a controller whose host the OS brings back itself (pcie_set_os_restores_hosts()).
+ */
+bool pcie_needs_sleep_reinit(void)
+{
+    bool up = false;
+
+    for (int i = 0; i < NUM_CONTROLLERS; i++)
+        up |= controllers[i].up_path && !controllers[i].os_restores;
+    return up && pcie_initialized && !pcie_os_restores_apcie && pcie_sleep_reinit_possible();
+}
+
+/*
+ * pcie_needs_sleep_reinit()'s step: each controller that came up at boot and isn't the OS's to
+ * bring back, from the ADT node it came up from, and nothing else. Every one of them must come up
+ * again.
+ */
+int pcie_reinit_after_sleep(void)
+{
+    int count = 0;
+
+    for (int i = 0; i < NUM_CONTROLLERS; i++) {
+        struct state *state = &controllers[i];
+
+        if (!state->up_path || state->os_restores)
+            continue;
+        count++;
+        if (pcie_init_controller(i, state->up_path, false, true)) {
+            pcie_initialized = false;
+            return -1;
+        }
+    }
+    if (!count)
+        return -1;
+    pcie_initialized = true;
+    return 0;
 }
 
 /*
@@ -1246,7 +1367,7 @@ int pcie_ans_power_off(void)
         return 0;
     }
     pcie_initialized = false;
-    return pcie_init_controller(APCIE, pcie_ans_path(), true);
+    return pcie_init_controller(APCIE, pcie_ans_path(), true, false);
 }
 
 int pcie_ans_power_on(void)

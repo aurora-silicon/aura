@@ -4,18 +4,25 @@
  * J873g (Mac mini M6) hardware that iBoot leaves half set up and that Linux
  * cannot finish yet (no T8152 PMGR, eUSB2 PHY or Type-C driver).
  *
- * USB: usb-drd1 (back-left USB-C, HPM hpm1) and usb-drd2 (VL822 hub behind
- * the front USB-C ports) are powered and their eUSB2 PHYs put into host mode
- * with both DARTs still disabled; Linux describes them as plain DWC3 hosts.
- * Every step checks its precondition first, so a controller is either left
- * as iBoot left it or fully set up.
+ * USB: usb-drd1 (back-left USB-C, HPM hpm1), usb-drd2 (VL822 hub behind
+ * the front USB-C ports) and usb-drd3 (back-right USB-C, HPM hpm3) are powered
+ * and their eUSB2 PHYs put into host mode with both DARTs still disabled;
+ * usb-drd0 (back-middle USB-C, HPM hpm0) is brought up the same way on Linux
+ * handoff so the USB CDC proxy still gets it cold if entered. Linux describes
+ * them as plain DWC3 hosts. Every step checks its precondition first, so a
+ * controller is either left as iBoot left it or fully set up.
+ *
+ * Nothing here is keyed on the board: each step runs only where the ADT describes the hardware it
+ * drives (a T8152 usb-drd node at the controller's address, the port controller's node, the hub's
+ * reset pin, the apcie layout), so a sibling T8152 board with the same blocks gets the same setup
+ * and anything else is left alone.
  */
 
 #include "j873.h"
 #include "adt.h"
+#include "adt_gpio.h"
 #include "malloc.h"
 #include "smc.h"
-#include "soc.h"
 #include "spmi.h"
 #include "string.h"
 #include "tps6598x.h"
@@ -25,13 +32,34 @@
 #define POLL_US 1000000
 
 struct j873_usb {
+    unsigned id;
     u64 aon, bank, gate, dart0, dart1, pipe, phy, evt, dwc;
     const char *hpm;
-    u64 hub_reset;
+    const char *hub; /* ADT node whose function-usb3hub_rst holds a hub behind this port in reset */
+};
+
+/*
+ * usb-drd0 (back-middle) is also the USB CDC console port if the proxy runs,
+ * so it is left cold here and only brought up in host mode on Linux handoff
+ * (j873_usb_prep_host0()).
+ */
+static const struct j873_usb j873_usb0 = {
+    .id = 0,
+    .aon = 0x308290100,
+    .bank = 0x303a14700,
+    .gate = 0x308290120,
+    .dart0 = 0x403020000,
+    .dart1 = 0x403040000,
+    .pipe = 0x402414000,
+    .phy = 0x402418000,
+    .evt = 0x402448000,
+    .dwc = 0x402430000,
+    .hpm = "/arm-io/nub-spmi-a0/hpm0",
 };
 
 static const struct j873_usb j873_usb[] = {
     {
+        .id = 1,
         .aon = 0x308290140,
         .bank = 0x303a14800,
         .gate = 0x308290160,
@@ -44,6 +72,7 @@ static const struct j873_usb j873_usb[] = {
         .hpm = "/arm-io/nub-spmi-a0/hpm1",
     },
     {
+        .id = 2,
         .aon = 0x308290180,
         .bank = 0x303a14900,
         .gate = 0x3082901a0,
@@ -53,11 +82,48 @@ static const struct j873_usb j873_usb[] = {
         .phy = 0x382418000,
         .evt = 0x382448000,
         .dwc = 0x382430000,
-        /* ADT usb3hub-fw function-usb3hub_rst = nub-gpio GPIO(0x27): iBoot
-         * leaves the VL822 RESET# driven low. */
-        .hub_reset = 0x3081f0000 + 0x27 * 4,
+        /* J873g: function-usb3hub_rst = nub-gpio GPIO(0x27); iBoot leaves the
+         * VL822 RESET# driven low. */
+        .hub = "/arm-io/spi3/usb3hub-flash/usb3hub-fw",
+    },
+    {
+        .id = 3,
+        .aon = 0x3082901c0,
+        .bank = 0x303a14a00,
+        .gate = 0x3082901e0,
+        .dart0 = 0x413020000,
+        .dart1 = 0x413040000,
+        .pipe = 0x412414000,
+        .phy = 0x412418000,
+        .evt = 0x412448000,
+        .dwc = 0x412430000,
+        .hpm = "/arm-io/nub-spmi-a0/hpm3",
     },
 };
+
+/*
+ * The controller this table entry drives is the one the ADT describes: a T8152 usb-drd node whose
+ * DWC3 and PIPE handler registers are at the addresses below. The power, DART and PHY registers
+ * are the same block's on this chip.
+ */
+static bool j873_usb_described(const struct j873_usb *u)
+{
+    char path[24];
+    int trace[8];
+    u64 dwc, pipe;
+
+    snprintf(path, sizeof(path), "/arm-io/usb-drd%u", u->id);
+    int node = adt_path_offset_trace(adt, path, trace);
+    return node >= 0 && adt_is_compatible(adt, node, "usb-drd,t8152") &&
+           !adt_get_reg(adt, trace, "reg", 0, &dwc, NULL) && dwc == u->dwc &&
+           !adt_get_reg(adt, trace, "reg", 3, &pipe, NULL) && pipe == u->pipe;
+}
+
+/* The port controller is woken only where the ADT has it. */
+static bool j873_hpm_described(const struct j873_usb *u)
+{
+    return u->hpm && adt_path_offset(adt, u->hpm) >= 0;
+}
 
 static int expect(u64 addr, u32 want, u32 mask, const char *what)
 {
@@ -97,14 +163,21 @@ static int j873_usb_power(const struct j873_usb *u)
 {
     u32 aon = read32(u->aon), psd = read32(u->bank + 0x80), gate = read32(u->gate);
 
-    if (aon != 768 || (psd & 7) != 6 || gate != 768) {
+    /*
+     * A USB-C display on ATC3 may already have powered ATC3_USB_AON (0x3ff)
+     * during display_init(); accept either cold (0x300) or already-on AON,
+     * while still requiring PSD and gate to be cold.
+     */
+    if ((aon != 768 && aon != 1023) || (psd & 7) != 6 || gate != 768) {
         printf("j873: USB power state 0x%x 0x%x 0x%x is not iBoot's, not touching it\n", aon, psd,
                gate);
         return -1;
     }
-    write32(u->aon, (aon & 0xfffffcf0) | 15);
-    if (wait32(u->aon, 0xf0, 0xf0, "AON"))
-        return -1;
+    if (aon != 1023) {
+        write32(u->aon, (aon & 0xfffffcf0) | 15);
+        if (wait32(u->aon, 0xf0, 0xf0, "AON"))
+            return -1;
+    }
     write32(u->bank + 0x90, 0);
     if (wait32(u->bank + 0xbc, 1, 1, "PSD ack") || wait32(u->bank + 0x80, 7, 0, "PSD state"))
         return -1;
@@ -166,47 +239,66 @@ static bool j873_usb_is_up(const struct j873_usb *u)
            (read32(u->dwc + 0xc110) & 0x3000) == 0x1000;
 }
 
+static int j873_usb_prep_one(const struct j873_usb *u)
+{
+    int ret = 0;
+
+    if (j873_usb_is_up(u)) {
+        printf("j873: usb-drd%u already in host mode\n", u->id);
+        return 0;
+    }
+    if (j873_hpm_described(u) && j873_hpm_wake(u->hpm))
+        ret = -1;
+    if (j873_usb_power(u) || j873_usb_phy_host(u)) {
+        printf("j873: usb-drd%u setup failed\n", u->id);
+        return -1;
+    }
+    int hub = u->hub ? adt_path_offset(adt, u->hub) : -1;
+    if (hub >= 0) {
+        struct adt_gpio_pin rst;
+        int found = adt_gpio_function_pin(adt, hub, "function-usb3hub_rst", &rst);
+        if (found < 0) {
+            printf("j873: usb-drd%u: hub reset pin not usable\n", u->id);
+            return -1;
+        }
+        if (!found) {
+            /* An output (mode 1) driving the asserted level; drive the other one to release. */
+            u32 out = FIELD_PREP(ADT_GPIO_PIN_MODE, ADT_GPIO_PIN_MODE_OUT);
+            if (expect(rst.reg, out | (rst.active_high ? ADT_GPIO_PIN_DATA : 0), 0xf,
+                       "hub reset GPIO"))
+                return -1;
+            mask32(rst.reg, ADT_GPIO_PIN_DATA, rst.active_high ? 0 : ADT_GPIO_PIN_DATA);
+        }
+    }
+    printf("j873: usb-drd%u in host mode\n", u->id);
+    return ret;
+}
+
 int j873_usb_prep(void)
 {
     int ret = 0;
 
-    if (chip_id != T8152 || board_id != 0x24)
-        return -1;
-
-    for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++) {
-        const struct j873_usb *u = &j873_usb[i];
-
-        if (j873_usb_is_up(u)) {
-            printf("j873: usb-drd%zu already in host mode\n", i + 1);
-            continue;
-        }
-        if (u->hpm && j873_hpm_wake(u->hpm))
+    for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
+        if (j873_usb_described(&j873_usb[i]) && j873_usb_prep_one(&j873_usb[i]))
             ret = -1;
-        if (j873_usb_power(u) || j873_usb_phy_host(u)) {
-            printf("j873: usb-drd%zu setup failed\n", i + 1);
-            ret = -1;
-            continue;
-        }
-        if (u->hub_reset) {
-            /* Output mode (bits 3:1 = 1); set the data bit to release RESET#. */
-            if (expect(u->hub_reset, 2, 0xf, "hub reset GPIO")) {
-                ret = -1;
-                continue;
-            }
-            set32(u->hub_reset, 1);
-        }
-        printf("j873: usb-drd%zu in host mode\n", i + 1);
-    }
     return ret;
+}
+
+int j873_usb_prep_host0(void)
+{
+    if (!j873_usb_described(&j873_usb0))
+        return -1;
+    return j873_usb_prep_one(&j873_usb0);
 }
 
 /* Wake the USB hosts' port controllers again after something sent them back to sleep. */
 void j873_usb_wake_hpms(void)
 {
-    if (chip_id != T8152 || board_id != 0x24)
-        return;
+    if (j873_usb_described(&j873_usb0) && j873_hpm_described(&j873_usb0) &&
+        j873_usb_is_up(&j873_usb0))
+        j873_hpm_wake(j873_usb0.hpm);
     for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
-        if (j873_usb[i].hpm)
+        if (j873_usb_described(&j873_usb[i]) && j873_hpm_described(&j873_usb[i]))
             j873_hpm_wake(j873_usb[i].hpm);
 }
 
@@ -218,27 +310,42 @@ void j873_usb_wake_hpms(void)
  * tunables while those DARTs are still unused (writing them under live DMA
  * faults the DART). Port bring-up is left to Linux pcie-apple.
  */
-int j873_pcie_prep(void)
+/* The ADT's apcie, when it is the T8152 block at the addresses this file programs. */
+static int j873_apcie_described(u64 *rc, u64 *phy, u64 *phyphy, u32 *lane_cfg)
 {
     int path[8];
-    u64 rc, phy, phyphy, size;
-    u32 lane_cfg;
-
-    if (chip_id != T8152 || board_id != 0x24)
-        return -1;
+    u64 size;
 
     int node = adt_path_offset_trace(adt, "/arm-io/apcie", path);
-    if (node < 0 || adt_get_reg(adt, path, "reg", 1, &rc, &size) < 0 ||
-        adt_get_reg(adt, path, "reg", 2, &phy, &size) < 0 ||
-        adt_get_reg(adt, path, "reg", 3, &phyphy, &size) < 0 ||
-        ADT_GETPROP(adt, node, "lane-cfg", &lane_cfg) < 0) {
+    if (node < 0 || adt_get_reg(adt, path, "reg", 1, rc, &size) < 0 ||
+        adt_get_reg(adt, path, "reg", 2, phy, &size) < 0 ||
+        adt_get_reg(adt, path, "reg", 3, phyphy, &size) < 0 ||
+        ADT_GETPROP(adt, node, "lane-cfg", lane_cfg) < 0) {
         printf("j873: apcie: ADT node incomplete\n");
         return -1;
     }
-    if (rc != 0x38c000000 || phy != 0x38f000000 || phyphy != 0x38f020000) {
+    if (*rc != 0x38c000000 || *phy != 0x38f000000 || *phyphy != 0x38f020000) {
         printf("j873: apcie: unexpected layout\n");
         return -1;
     }
+    return 0;
+}
+
+/* A port's DART tunables, where the ADT has that port's DART. */
+static int j873_apcie_dart_tunables(const char *dart)
+{
+    if (adt_path_offset(adt, dart) < 0)
+        return 0;
+    return tunables_apply_local(dart, "dart-tunables-instance-0", 0);
+}
+
+int j873_pcie_prep(void)
+{
+    u64 rc, phy, phyphy;
+    u32 lane_cfg;
+
+    if (j873_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
+        return -1;
     if (!(read32(rc + 0x50) & 1)) {
         printf("j873: apcie: root complex not enabled by iBoot, not touching it\n");
         return -1;
@@ -264,8 +371,8 @@ int j873_pcie_prep(void)
     set32(phy + 0x4000, 1);
     write32(rc + 4, lane_cfg);
 
-    if (tunables_apply_local("/arm-io/dart-apcie0", "dart-tunables-instance-0", 0) < 0 ||
-        tunables_apply_local("/arm-io/dart-apcie2", "dart-tunables-instance-0", 0) < 0) {
+    if (j873_apcie_dart_tunables("/arm-io/dart-apcie0") < 0 ||
+        j873_apcie_dart_tunables("/arm-io/dart-apcie2") < 0) {
         printf("j873: apcie: DART tunables failed\n");
         return -1;
     }
@@ -276,11 +383,15 @@ int j873_pcie_prep(void)
 /*
  * The SMC holds the N1 (Wi-Fi/Bluetooth on apcie port 0) in reset: ADT
  * pci-bridge0 function-reset = pKW8('pcIO', 0x800000, 0x130000). Write
- * level 0, then 1; without it the port 0 link stays in detect.
+ * level 0, then 1; without it the port 0 link stays in detect. Only on the
+ * apcie this file brings up; the reset itself is whatever the ADT names.
  */
 int j873_n1_power(void)
 {
-    if (chip_id != T8152 || board_id != 0x24)
+    u64 rc, phy, phyphy;
+    u32 lane_cfg;
+
+    if (j873_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
         return -1;
 
     int ret = smc_adt_function_reset("/arm-io/apcie/pci-bridge0", 10);

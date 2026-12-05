@@ -64,11 +64,23 @@ static u32 reg_len_override;
 /* pci-bridge0's apcie-port and reg (phys.hi first), each with its length; 0 is absent. */
 static u32 bridge_port, bridge_port_len, bridge_reg[5], bridge_reg_len;
 static u32 phy_ctrl, port_ctrl, appclk;
+/* /arm-io/ans, and whether it has nvme-secure-bar (an ANS on the APCIe block) */
+static int ans_present, ans_secure_bar;
+/* The RC window's word at +4, and how often it was read and written */
+#define RC_MISC 0x394000004ULL
+static u32 rc_misc;
+static int rc_misc_reads, rc_misc_writes;
 static int adt_path_offset(const void *a, const char *path)
 {
     if (!strcmp(path, "/arm-io/apcie")) return 1;
     if (!strcmp(path, "/arm-io/apcie/pci-bridge0")) return 2;
+    if (!strcmp(path, "/arm-io/ans") && ans_present) return 3;
     return -1;
+}
+static const void *adt_get_property(const void *a, int node, const char *prop)
+{
+    return node == 3 && !strcmp(prop, "nvme-secure-bar") && ans_secure_bar ? &ans_secure_bar
+                                                                           : NULL;
 }
 static int adt_path_offset_trace(const void *a, const char *path, int *trace)
 {
@@ -81,6 +93,10 @@ static bool adt_is_compatible(const void *a, int node, const char *compat)
 }
 static const void *adt_getprop(const void *a, int node, const char *prop, u32 *len)
 {
+    if (node == 1 && !strcmp(prop, "compatible")) {
+        if (len) *len = strlen(controller_compat) + 1;
+        return controller_compat;
+    }
     if (node == 2 && !strcmp(prop, "reg")) {
         if (len) *len = bridge_reg_len;
         return bridge_reg_len ? bridge_reg : NULL;
@@ -128,6 +144,18 @@ static int pmgr_power_steps(int die, const char *name, bool on)
     snprintf(steps + strlen(steps), sizeof(steps) - strlen(steps), "%s%c ", name, on ? '+' : '-');
     return fail_step && !strcmp(name, fail_step) ? -1 : 0;
 }
+/*
+ * pcie_fdt.c's answer for the tree kboot hands over: the ADT controller whose host the OS says it
+ * brings back after a sleep (Linux's T6030 sleep controller, apple,pcie-host), and the paths asked.
+ */
+static const char *os_restored_path;
+static char asked[256];
+static bool pcie_os_restores_host_fdt(void *dt, const char *path)
+{
+    assert(dt == &asked);
+    snprintf(asked + strlen(asked), sizeof(asked) - strlen(asked), "%s ", path);
+    return os_restored_path && !strcmp(path, os_restored_path);
+}
 static int pmgr_adt_power_disable_index(const char *path, int i) { assert(0); return -1; }
 static int pmgr_adt_power_disable_under(const char *path, const char *name) { assert(0); return -1; }
 static void access_mmio(u64 addr)
@@ -146,11 +174,19 @@ static u32 read32(u64 addr)
     if (addr == PHY + 4) return 0x11;
     if (addr == PORT_PHY) return port_ctrl;
     if (addr == PORT + 0x800) return appclk;
+    if (addr == RC_MISC) {
+        rc_misc_reads++;
+        return rc_misc;
+    }
     return 0;
 }
 static void write32(u64 addr, u32 val)
 {
     access_mmio(addr);
+    if (addr == RC_MISC) {
+        rc_misc_writes++;
+        rc_misc = val;
+    }
     if (addr == PHY || addr == PORT_PHY) {
         u32 *ctrl = addr == PHY ? &phy_ctrl : &port_ctrl;
         if ((*ctrl & 0x10) && !(val & 0x10)) assert((*ctrl & 0xf) == 0xf);
@@ -229,6 +265,21 @@ static void reset_model(void)
     regs[7][1] = 0x8000;
     phy_ctrl = port_ctrl = 0x10;
     appclk = 0;
+    ans_present = 1;
+    ans_secure_bar = 0;
+    rc_misc = 0;
+    rc_misc_reads = rc_misc_writes = 0;
+    pcie_set_os_restores_apcie(false);
+    os_restored_path = NULL;
+    asked[0] = 0;
+}
+/* A system sleep: the hardware loses its state, aura's memory keeps controllers[]. */
+static void power_cycle(void)
+{
+    powered = common_mode = rc_ready = port_tunables = 0;
+    reset_delay = pll = auspma = port_run = 0;
+    phy_ctrl = port_ctrl = 0x10;
+    appclk = 0;
 }
 static void expect_failure(void)
 {
@@ -284,6 +335,102 @@ int main(void)
     assert(pcie_init() == -1 && pll == 1 && auspma == 0 && !port_run);
 
     /*
+     * After a system sleep: the controller that came up at boot comes up again from the node it
+     * came up from, with the same MMIO accesses and polls, and nothing else is tried. A step that
+     * fails fails the whole bring-up; with nothing up at boot there is nothing to bring back.
+     */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,t8132";
+    rc_misc = 0x5;
+    assert(pcie_init() == 0 && !strcmp(controllers[APCIE].up_path, "/arm-io/apcie"));
+    assert(!controllers[APCIE_GE0].up_path && !controllers[APCIE_GE1].up_path);
+    /* Boot writes the RC word without reading it, as it always has. */
+    assert(rc_misc == 0 && rc_misc_reads == 0 && rc_misc_writes == 1);
+    /* Replayed: no tables for the OS and an ANS off the APCIe block (T8103). */
+    assert(pcie_needs_sleep_reinit());
+    int boot_accesses = accesses, boot_polls = polls;
+    power_cycle();
+    /* Left clear by the sleep: read, not written. */
+    assert(pcie_reinit_after_sleep() == 0 && pcie_initialized && port_run);
+    assert(controllers[APCIE].initialized && controllers[APCIE].active_ports == 1);
+    assert(rc_misc_reads == 1 && rc_misc_writes == 1);
+    assert(accesses == 2 * boot_accesses && polls == 2 * boot_polls);
+    /* Left set: read, then cleared. */
+    power_cycle();
+    rc_misc = 0x5;
+    assert(pcie_reinit_after_sleep() == 0 && rc_misc == 0);
+    assert(rc_misc_reads == 2 && rc_misc_writes == 2);
+    /* Not replayed: an OS that got the tables, an ANS on the APCIe block, or no ANS. */
+    pcie_set_os_restores_apcie(true);
+    assert(!pcie_needs_sleep_reinit());
+    pcie_set_os_restores_apcie(false);
+    ans_secure_bar = 1;
+    assert(!pcie_needs_sleep_reinit() && !pcie_sleep_reinit_possible());
+    ans_secure_bar = 0;
+    ans_present = 0;
+    assert(!pcie_needs_sleep_reinit() && !pcie_sleep_reinit_possible());
+    ans_present = 1;
+    assert(pcie_needs_sleep_reinit());
+    power_cycle();
+    fail_poll = polls + 1;
+    assert(pcie_reinit_after_sleep() == -1 && !pcie_initialized);
+    /*
+     * A host the OS brings back itself (J516s: Linux's T6030 sleep controller names it in
+     * apple,pcie-host and restores the complex in its own wake) is not replayed: no power, no
+     * MMIO, so the OS finds it as its sleep left it. Only controllers that came up are asked
+     * about; the answer is the tree's, taken again each time kboot hands one over. With the host
+     * the OS's, nothing is left to replay, and the wake step doesn't run.
+     */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,t8132";
+    assert(pcie_init() == 0);
+    os_restored_path = "/arm-io/apcie";
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie "));
+    assert(pcie_sleep_reinit_possible() && !pcie_needs_sleep_reinit());
+    power_cycle();
+    boot_accesses = accesses;
+    boot_polls = polls;
+    assert(pcie_reinit_after_sleep() == -1);
+    assert(accesses == boot_accesses && polls == boot_polls && powered == 0);
+    /* Another tree, with no such claim (J313): replayed again, as before. */
+    os_restored_path = NULL;
+    asked[0] = 0;
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie ") && pcie_needs_sleep_reinit());
+    assert(pcie_reinit_after_sleep() == 0 && powered == 1 && port_run);
+    /* A claim on a host that didn't come up here changes nothing. */
+    os_restored_path = "/arm-io/apcie-ge0";
+    asked[0] = 0;
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie ") && pcie_needs_sleep_reinit());
+    /*
+     * Two controllers up, the OS's claim on one: the other is still replayed, alone. (This model
+     * has no /arm-io/apcie-ge0 node, so its replay stops before any MMIO and fails.)
+     */
+    controllers[APCIE_GE0].up_path = "/arm-io/apcie-ge0";
+    os_restored_path = "/arm-io/apcie";
+    asked[0] = 0;
+    pcie_set_os_restores_hosts(&asked);
+    assert(!strcmp(asked, "/arm-io/apcie /arm-io/apcie-ge0 "));
+    assert(pcie_needs_sleep_reinit());
+    power_cycle();
+    boot_accesses = accesses;
+    assert(pcie_reinit_after_sleep() == -1 && accesses == boot_accesses && powered == 0);
+    assert(!pcie_initialized);
+
+    reset_model();
+    assert(pcie_reinit_after_sleep() == -1 && accesses == 0);
+    /*
+     * PCIe up without a controller set up here (T6050's own bring-up): nothing to replay, even
+     * with no tables handed over and an ANS off the APCIe block.
+     */
+    pcie_initialized = true;
+    assert(pcie_sleep_reinit_possible() && !pcie_needs_sleep_reinit());
+
+    /*
      * ANS through its storage gates alone: no APCIe block power or MMIO, so the GP ports (N1 on
      * T8142) stay as they are. T8142: AppleT8142PCIe's storage half, on in ADT order.
      */
@@ -312,6 +459,33 @@ int main(void)
     assert(!strcmp(steps, "ANS+ APCIE_SYS_ST0+ APCIE_SYS_ST1+ APHY_ST0_AUS5_A+ APHY_ST1_AUS5_A+ "
                           "APHY_ST0_AUS5+ APHY_ST1_AUS5+ "));
     assert(powered == 0 && accesses == 0);
+
+    /*
+     * Stage 2 kernel handoff on apcie,t8142: selected by the enumerated block
+     * compatible (not chip_id), skips generic whole-block init without logging
+     * "Unsupported compatible" or probing absent apcie0/ge0/ge1 nodes, and
+     * leaves pcie_initialized false and hardware untouched.
+     */
+    reset_model();
+    chip_id = T8142;
+    controller_compat = "apcie,t8142";
+    ans_present = 1;
+    ans_secure_bar = 1;
+    printf("t8142 case 0\n");
+    assert(pcie_init() == 1 && !pcie_initialized && powered == 0 && accesses == 0);
+    assert(!pcie_needs_sleep_reinit());
+    /* Same block compatible under another chip_id proves no chip_id gating. */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,t8142";
+    printf("t8142 case 1\n");
+    assert(pcie_init() == 1 && !pcie_initialized && powered == 0 && accesses == 0);
+    /* A genuinely unknown compatible still logs Unsupported compatible and fails. */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,unknown";
+    printf("t8142 case 2\n");
+    assert(pcie_init() == -1 && !pcie_initialized && powered == 0 && accesses == 0);
 
     /*
      * The bridge check: apcie-port first, else reg's device number, else one "has neither"
@@ -371,4 +545,28 @@ int main(void)
         "bridge case 5", neither,
         "bridge case 6", neither,
         "bridge case 7", neither,
+    ]
+    t8142_lines = []
+    in_t8142 = False
+    for line in out.splitlines():
+        if line == "t8142 case 0":
+            in_t8142 = True
+        elif line == "bridge case 0":
+            in_t8142 = False
+        if in_t8142:
+            t8142_lines.append(line)
+    skip_msg = (
+        "pcie: /arm-io/apcie (apcie,t8142) uses storage-gate and kernel handoff; "
+        "skipping generic init"
+    )
+    assert t8142_lines == [
+        "t8142 case 0",
+        skip_msg,
+        "t8142 case 1",
+        skip_msg,
+        "t8142 case 2",
+        'pcie: Unsupported compatible: "apcie,unknown"',
+        "pcie: Error getting node /arm-io/apcie0",
+        "pcie: Error getting node /arm-io/apcie-ge0",
+        "pcie: Error getting node /arm-io/apcie-ge1",
     ]

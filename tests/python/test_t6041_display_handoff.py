@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 import pytest
-from host_compiler import host_cc
+from host_compiler import display_handoff_sources, host_cc
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBFDT = ["fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_wip.c", "fdt_sw.c", "fdt_empty_tree.c",
@@ -26,7 +26,7 @@ def host(tmp_path_factory):
     return build_host(tmp_path_factory.mktemp("t6041"))
 
 
-def build_host(tmp, unknown_profile=False, host_source="t6041_display_host.c"):
+def build_host(tmp, unknown_profile=False, host_source="t6041_display_host.c", defines=()):
     cc = host_cc()
     if not shutil.which(cc[0]):
         pytest.skip("no host C compiler")
@@ -45,6 +45,13 @@ def build_host(tmp, unknown_profile=False, host_source="t6041_display_host.c"):
         assert ".os_fw = V26_6_2," in record
         code = code[:start] + record.replace(".os_fw = V26_6_2,", ".os_fw = V_UNKNOWN,") + code[end:]
     (src / "kboot_display_handoff.c").write_text(code)
+    handoff_srcs = display_handoff_sources(ROOT)
+    for name in handoff_srcs:
+        if name != "kboot_display_handoff.c":
+            shutil.copy(ROOT / "src" / name, src)
+        hdr = ROOT / "src" / name.replace(".c", ".h")
+        if hdr.exists():
+            shutil.copy(hdr, src)
     shutil.copy(ROOT / "tests/t6041_display_host.c", src)
     if host_source != "t6041_display_host.c":
         shutil.copy(ROOT / "tests" / host_source, src)
@@ -55,8 +62,8 @@ def build_host(tmp, unknown_profile=False, host_source="t6041_display_host.c"):
         [*cc, "-std=gnu11", "-D_GNU_SOURCE", "-O1", "-g", "-Wall", "-Wno-unused-function",
          "-Wno-format", "-Wno-format-truncation", "-fsanitize=address,undefined",
          "-fno-omit-frame-pointer", "-fno-sanitize-recover=undefined",
-         "-I", str(src), "-I", str(ROOT / "src"),
-         str(src / host_source), str(src / "kboot_display_handoff.c"),
+         *(f"-D{d}" for d in defines), "-I", str(src), "-I", str(ROOT / "src"),
+         str(src / host_source), *(str(src / name) for name in handoff_srcs),
          *(str(ROOT / "src/libfdt" / f) for f in LIBFDT), "-o", str(binary)],
         check=True,
     )
@@ -80,7 +87,7 @@ SCENARIOS = re.findall(r'^    \{"([a-z0-9-]+)", (?:PUBLISH|NOTHING|REFUSE|REFUSE
 def test_scenario_list_matches(host):
     assert scenarios(host) == SCENARIOS
     assert sorted(REASONS) == sorted(SCENARIOS)
-    for required in ("publish", "wrong-chip", "wrong-board", "no-display-dt", "no-adt-nub",
+    for required in ("publish", "wrong-chip", "other-board", "no-display-dt", "no-adt-nub",
                      "no-adt-dart-dcp", "wrong-os", "not-running", "outside-segment"):
         assert required in SCENARIOS
 
@@ -97,21 +104,22 @@ REASONS = {
     "repeat": "handoff already published",
     "oslog-in-memreserve": "lies inside /memreserve/",
     "os-26-7-train": PUBLISHED,
-    "wrong-chip": "not a J616s/J614s (chip 0x6041): nothing done",
-    "wrong-board": "not a J616s/J614s (chip 0x6040): nothing done",
+    "wrong-chip": "not a T6040 (chip 0x6041): nothing done",
+    "other-board": PUBLISHED,
+    "no-adt-disp0": "the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done",
     "j614-no-optin": PUBLISHED,
     "j614-optin": PUBLISHED,
     "j616c": PUBLISHED,
     "j616c-external": PUBLISHED,
-    "j616c-on-t6040": "not a J616C/J614C/J575C (chip 0x6040): nothing done",
+    "j616c-on-t6040": "not a T6041 (chip 0x6040): nothing done",
     "j614c": PUBLISHED,
     "j614c-external": PUBLISHED,
-    "j614c-on-t6040": "not a J616C/J614C/J575C (chip 0x6040): nothing done",
+    "j614c-on-t6040": "not a T6041 (chip 0x6040): nothing done",
     "no-display-dt": NOT_DESCRIBED,
     "no-dcp-alias": NOT_DESCRIBED,
     "wrong-dcp-compat": NOT_DESCRIBED,
     "wrong-disp-compat": NOT_DESCRIBED,
-    "no-adt-nub": "no /arm-io/dcp/iop-dcp-nub",
+    "no-adt-nub": "the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done",
     "no-adt-dart-dcp": "ADT dcp/dart-dcp/dart-disp0 not as expected",
     "no-adt-dart-disp0": "ADT dcp/dart-dcp/dart-disp0 not as expected",
     "no-adt-dcp-reg": "ADT dcp/dart-dcp/dart-disp0 not as expected",
@@ -212,3 +220,67 @@ def test_unknown_profile_does_not_match_unknown_firmware(tmp_path):
     assert "no qualified OS firmware for apple,t6041-dcp: nothing done" in result.stdout
     assert "nothing done: the device tree is byte for byte unchanged" in result.stdout
     assert "nothing done: no MMIO access at all" in result.stdout
+
+
+@pytest.fixture(scope="module")
+def t6050_host(tmp_path_factory):
+    return build_host(tmp_path_factory.mktemp("t6050"), host_source="t6050_display_host.c",
+                      defines=("ESP_STAGE2",))
+
+
+@pytest.fixture(scope="module")
+def t6050_stage1_host(tmp_path_factory):
+    return build_host(tmp_path_factory.mktemp("t6050s1"), host_source="t6050_display_host.c")
+
+
+T6050_SCENARIOS = re.findall(r'^    \{"(t6050-[a-z0-9.-]+)",\s+"',
+                             (ROOT / "tests/t6050_display_host.c").read_text(), re.M)
+T6050_ADOPTED = "dcp and disp0 are enabled already: the kernel adopts the internal DCP"
+T6050_REFUSED = "internal display handoff refused; the boot framebuffer keeps the panel"
+# As REASONS: the log line of the path each T6050 scenario is meant to take
+T6050_REASONS = {
+    "t6050-27.3": "internal display handed off: firmware ",
+    "t6050-27.3-any-os": "internal display handed off: firmware ",
+    "t6050-adopted": T6050_ADOPTED,
+    "t6050-adopted-existing-pmc": T6050_ADOPTED,
+    "t6050-adopted-pmc-other-bus": T6050_ADOPTED,
+    "t6050-adopted-pmc-nested-bus": T6050_ADOPTED,
+    "t6050-adopted-pmc-mismatch": "could not publish the PMC metadata for the external engines",
+    "t6050-adopted-no-status": T6050_ADOPTED,
+    "t6050-adopted-dcp-only": T6050_REFUSED,
+    "t6050-adopted-reserved": T6050_REFUSED,
+    "t6050-adopted-wrong-compat": T6050_REFUSED,
+    "t6050-adopted-dangling-alias": T6050_REFUSED,
+    "t6050-adopted-mapped-bus": "dcp is not on an identity-mapped bus: external engines not handed off",
+}
+
+
+def test_t6050_scenario_list_matches(t6050_host):
+    assert scenarios(t6050_host) == T6050_SCENARIOS
+    assert sorted(T6050_REASONS) == sorted(T6050_SCENARIOS)
+
+
+@pytest.mark.parametrize("scenario", T6050_SCENARIOS)
+def test_t6050_scenario(t6050_host, scenario):
+    result = run(t6050_host, scenario)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert T6050_REASONS[scenario] in result.stdout, result.stdout
+    if T6050_REASONS[scenario] != T6050_ADOPTED:
+        assert T6050_ADOPTED not in result.stdout, result.stdout
+    handed_off = scenario in ("t6050-27.3", "t6050-27.3-any-os", "t6050-adopted", "t6050-adopted-existing-pmc",
+                              "t6050-adopted-pmc-other-bus", "t6050-adopted-pmc-nested-bus",
+                              "t6050-adopted-no-status")
+    assert ("dcpext0 handed off: bw-scratch" in result.stdout) == handed_off, result.stdout
+    assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
+    assert "FAIL" not in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("scenario", T6050_SCENARIOS)
+def test_t6050_stage1_scenario(t6050_stage1_host, scenario):
+    """A Stage 1 can boot Linux directly: the 27.3 beta row and the adopted path are not in it."""
+    result = run(t6050_stage1_host, scenario)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert T6050_REFUSED in result.stdout, result.stdout
+    assert T6050_ADOPTED not in result.stdout, result.stdout
+    assert "dcpext0 handed off" not in result.stdout, result.stdout
+    assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout

@@ -1,11 +1,12 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 /*
  * Host test of the T6041 (M4 Pro J616s) internal display handoff in src/kboot_display_handoff.c.
  *
- * The T6041 handoff has no /chosen opt-in: the chip (T6040), the board (apple,j616s) and the
- * device tree (aliases dcp and disp0 naming apple,t6041-dcp and apple,display-subsystem nodes)
- * decide whether it is attempted. This checks that a boot with no chosen property publishes, that
- * an unsupported chip, board or device tree gets nothing at all (no register access, the device
+ * The T6041 handoff has no /chosen opt-in and no board list: the chip (T6040), the ADT (dcp, its
+ * iop-dcp-nub and disp0) and the device tree (aliases dcp and disp0 naming apple,t6041-dcp and
+ * apple,display-subsystem nodes) decide whether it is attempted. This checks that a boot with no
+ * chosen property publishes, that a board no list names publishes from its ADT, that an
+ * unsupported chip, ADT or device tree gets nothing at all (no register access, the device
  * tree byte for byte unchanged), and that every failed validation publishes nothing: no marker, no
  * memory-region, no firmware property and no reserved-memory node other than the __OS_LOG one,
  * which is its own transaction and is kept from the OS on every supported boot.
@@ -48,7 +49,7 @@ u32 chip_id;
 volatile enum exc_guard_t exc_guard;
 volatile int exc_count;
 struct fw_version_info os_firmware;
-const struct fw_version_info fw_versions[V27_2 + 1] = {
+const struct fw_version_info fw_versions[V27_3B + 1] = {
     [V14_7] = {V14_7, "14.7", {14, 7, 0}, 3, "iBoot"},
     [V26_6_2] = {V26_6_2, "26.6.2", {26, 6, 2}, 3, "mBoot-18000.161.10"},
     [V27_0] = {V27_0, "27.0", {27, 0, 0}, 3, "mBoot-20457.1.29"},
@@ -62,13 +63,18 @@ enum fw_version firmware_os_components(void)
 
     if (os_firmware.version == V26_6_2)
         return V26_6_2;
-    if (os_firmware.iboot && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
+    if (os_firmware.iboot[0] && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
         return V26_6_2;
     return os_firmware.version;
 }
 size_t mcc_carveout_count;
 struct mcc_carveout mcc_carveouts[8];
 static u64 ram_base, ram_size, fb_base;
+
+bool kboot_config_lost(void)
+{
+    return false;
+}
 
 u64 kboot_ram_base(void)
 {
@@ -267,6 +273,8 @@ int adt_get_property_count(const void *a, int node)
     UNUSED(a);
     return host_adt_nprops(node);
 }
+
+#include "adt_tree.h"
 
 /* ---- fake PMGR table: device id -> name, virtual or power state register, parent ---- */
 
@@ -1013,7 +1021,8 @@ static const struct scenario scenarios[] = {
      "26.7.1 booted by an 18000.161.10 train iBoot publishes the 26.6.2 images"},
     /* chip, board and device tree */
     {"wrong-chip", NOTHING, "chip T6041 with a T6040 device tree"},
-    {"wrong-board", NOTHING, "an unsupported T6040 board"},
+    {"other-board", PUBLISH, "a T6040 board no list names publishes from its ADT"},
+    {"no-adt-disp0", NOTHING, "no ADT /arm-io/disp0"},
     {"j614-no-optin", PUBLISH, "J614s publishes without an explicit opt-in"},
     {"j614-optin", PUBLISH, "J614s ignores a stale explicit opt-in"},
     {"j616c", PUBLISH, "a J616C (chip T6041) boot publishes"},
@@ -1033,7 +1042,7 @@ static const struct scenario scenarios[] = {
     {"unknown-os", NOTHING, "OS firmware is unknown"},
     {"stale-optin-wrong-os", NOTHING, "a stale chosen flag cannot qualify OS firmware"},
     /* missing ADT nodes */
-    {"no-adt-nub", REFUSE_NO_OSLOG, "no ADT iop-dcp-nub"},
+    {"no-adt-nub", NOTHING, "no ADT iop-dcp-nub"},
     {"no-adt-dart-dcp", REFUSE, "no ADT dart-dcp"},
     {"no-adt-dart-disp0", REFUSE, "no ADT dart-disp0"},
     {"no-adt-dcp-reg", REFUSE, "no ADT /arm-io/dcp register block"},
@@ -1098,7 +1107,7 @@ int main(int argc, char **argv)
     bool j616c = !strncmp(s, "j616c", 5), j614c = !strncmp(s, "j614c", 5);
     _Static_assert(sizeof(J616C) == sizeof(J616S), "root compatibles of equal length");
     _Static_assert(sizeof(J614C) == sizeof(J616S), "root compatibles of equal length");
-    const char *board = is(s, "wrong-board")                              ? OTHER
+    const char *board = is(s, "other-board")                              ? OTHER
                         : (is(s, "j614-no-optin") || is(s, "j614-optin")) ? J614S
                         : j616c                                           ? J616C
                         : j614c                                           ? J614C
@@ -1120,6 +1129,8 @@ int main(int argc, char **argv)
         chip_id = T6041;
     if (is(s, "no-adt-nub"))
         node_drop("/arm-io/dcp/iop-dcp-nub");
+    if (is(s, "no-adt-disp0"))
+        node_drop("/arm-io/disp0");
     if (is(s, "no-adt-dart-dcp"))
         node_drop("/arm-io/dart-dcp");
     if (is(s, "no-adt-dart-disp0"))
