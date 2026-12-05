@@ -6,6 +6,7 @@
 #include "assert.h"
 #include "malloc.h"
 #include "nvme.h"
+#include "payload.h"
 #include "pcie.h"
 #include "pmgr.h"
 #include "rtkit.h"
@@ -13,6 +14,8 @@
 #include "string.h"
 #include "utils.h"
 #include "xnuboot.h"
+
+#include "libfdt/libfdt.h"
 
 #define NVME_TIMEOUT 1000000
 /*
@@ -706,23 +709,85 @@ static bool nvme_ans_silent(void)
 }
 
 /*
+ * The ANS types that take a PMGR reset before a cold firmware start, by the compatible Linux's
+ * apple-nvme driver keys cold_reset on. The type is read from the ANS node, never from the chip:
+ * the ADT's /arm-io/ans when it names one, else the ANS node of the payload's device tree. The
+ * ADT node names only its ASC wrapper ("iop,ascwrap-v6" on M4, as AOP and DCP do), so today the
+ * type comes from the payload's tree, which a Stage 2 has picked before it starts ANS. Without a
+ * node naming such a type, there is no cold start.
+ */
+static const char *const nvme_ans_cold_reset_types[] = {
+    "apple,t8132-nvme-ans2",
+};
+
+static bool nvme_ans_cold_reset(void)
+{
+    int node = adt_path_offset(adt, "/arm-io/ans");
+    const void *dt = payload_fdt();
+
+    for (size_t i = 0; i < ARRAY_SIZE(nvme_ans_cold_reset_types); i++) {
+        const char *type = nvme_ans_cold_reset_types[i];
+
+        if ((node >= 0 && adt_is_compatible(adt, node, type)) ||
+            (dt && fdt_node_offset_by_compatible(dt, -1, type) >= 0))
+            return true;
+    }
+    return false;
+}
+
+static bool nvme_ans_cold_started;
+
+static void nvme_ans_log_state(const char *when)
+{
+    printf("nvme: %s: RUN=%d CC=0x%x CSTS=0x%x BOOT_STATUS=0x%x\n", when, asc_cpu_running(nvme_asc),
+           read32(nvme_base + NVME_CC), read32(nvme_base + NVME_CSTS),
+           read32(nvme_base + NVME_BOOT_STATUS));
+}
+
+static bool nvme_ans_started(void)
+{
+    nvme_boot_ticks = get_ticks();
+    printf("nvme: ANS started from off%s\n", nvme_ans_cold_started ? ", cold after a reset" : "");
+    /* Before any write to CC: whether the controller reports a fault already. */
+    nvme_ans_log_state("started from off");
+    return true;
+}
+
+/*
  * Post-M4, ANS off: power, the SART entries back, then the firmware's start after a power loss.
  *
- * A firmware whose CPU was stopped without a reset since it last ran (an earlier owner's idle
- * that the SoC reset caught halfway, a watchdog reset with ANS stopped for sleep) sends no HELLO
- * after the run bit, then or later, and the state survives warm reboots. Such a start is made
- * again from a reset ANS, warm and then cold: first after a reset of ANS alone, then after a
- * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO, or HELLO and no
- * power report at all, is made again.
+ * Read RUN and CSTS.CFS once right after power-on, before the firmware runs: a stopped ANS with a
+ * fatal controller on an ANS type that takes a cold reset (a J604 Stage 2 after a warm reboot read
+ * CSTS 0x2 with RUN=0) goes straight to a cold start after a PMGR reset. Otherwise, start warm and
+ * fall back to main's guarded reset/power-cycle path: a firmware whose CPU was stopped without a
+ * reset since it last ran sends no HELLO after the run bit, then or later, and the state survives
+ * warm reboots. Such a start is made again from a reset ANS, warm and then cold: first after a
+ * reset of ANS alone, then after a power cycle of ANS and its PCIe block as well. Only a start
+ * that got no HELLO, HELLO and no power report at all, or crashed in its warm start before
+ * reporting power is made again.
  */
 static bool nvme_ans_power_on(void)
 {
     bool ok = !pcie_ans_power_on();
 
+    nvme_ans_cold_started = false;
+    nvme_ans_went_quiet = false;
     if (!ok)
         printf("nvme: couldn't power ANS on\n");
-    if (ok)
+    if (ok) {
+        bool fatal = !asc_cpu_running(nvme_asc) && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS);
+
+        if (fatal && nvme_ans_cold_reset()) {
+            nvme_ans_log_state("stopped and fatal at power-on, cold start after a PMGR reset");
+            nvme_ans_cold_started = true;
+            if (nvme_ans_reset_for_start(false) && nvme_ans_start_cold())
+                return nvme_ans_started();
+            nvme_ans_log_state("start failed");
+            printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
+            return false;
+        }
         nvme_ans_drain();
+    }
     if (ok && !(ok = sart_set_entries(nvme_sart, nvme_sart_saved, nvme_sart_saved_cnt)))
         printf("nvme: couldn't restore the %d SART entries\n", nvme_sart_saved_cnt);
     if (!ok) {
@@ -750,17 +815,18 @@ static bool nvme_ans_power_on(void)
             if (!nvme_ans_reset_for_start(false))
                 break;
             started = nvme_ans_start_cold();
+            if (started)
+                nvme_ans_cold_started = true;
         }
         if (started)
             printf("nvme: ANS started from a reset\n");
     }
     if (!started) {
+        nvme_ans_log_state("start failed");
         printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
         return false;
     }
-    nvme_boot_ticks = get_ticks();
-    printf("nvme: ANS started from off\n");
-    return true;
+    return nvme_ans_started();
 }
 
 /* A write or flush, timed: the Stage 1 log then shows how close a marker spend came. */
@@ -1141,6 +1207,24 @@ setup_controller:
                 goto out_preserve;
             earlier = adopted = false;
             from_off = true;
+            goto setup_controller;
+        }
+        /*
+         * After a warm start from off the firmware can report BOOT_STATUS OK and still never bring
+         * the controller ready, with CSTS.CFS set (J604 Stage 2 parked with CC 0x470000, CSTS 0x2).
+         * That is the fatal state read late: on an ANS that takes a cold reset, act on it once
+         * with a power cycle, PMGR reset, and cold start, unless this start was already cold.
+         * Nothing was queued yet.
+         */
+        if (from_off && nvme_type == NVME_T8132 && !nvme_secure_regs && !nvme_ans_cold_started &&
+            nvme_ans_cold_reset() && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS)) {
+            nvme_ctrl_disable();
+            nvme_ans_log_state("controller fatal after a start from off");
+            nvme_ans_went_quiet = false;
+            nvme_ans_cold_started = true;
+            if (!nvme_ans_reset_for_start(true) || !nvme_ans_start_cold())
+                goto out_preserve;
+            nvme_ans_started();
             goto setup_controller;
         }
         goto out_disable_ctrl;

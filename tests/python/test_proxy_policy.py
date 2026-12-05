@@ -131,8 +131,11 @@ static bool aura_debug_enabled(void) { return false; }
 static bool aura_trial_enabled(void) { return false; }
 static bool usb_cdc_ready(void) { return true; }
 static bool usb_cdc_owns_carrier(void) { return true; }
+#define WDT_NVME_RESTART_SECONDS 20
 static const char *stage1_config_target(void) { return "uuid;aurora/stage2.bin"; }
 static bool wdt_boot_watchdog_armed(void) { return true; }
+static bool nvme_io_failed(void) { return false; }
+static int wdt_boot_watchdog_shorten(unsigned seconds) { (void)seconds; return 0; }
 /* The aura-try trial fallback (proxy_fallback.c): no trial here, so no host attaches. */
 static bool proxy_fallback(const char *why) { (void)why; return false; }
 
