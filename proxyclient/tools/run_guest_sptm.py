@@ -20,6 +20,8 @@ Environment (all optional; 1 enables a switch):
                            the guest then has no webcam or built-in mic). AURA_KEEP_EXCLAVES is
                            now the default and accepted for compatibility (ignored)
   AURA_XNU_SERIAL=<node>   XNU's console device under /arm-io, e.g. uart0 (aura's vuart)
+  AURA_VUART_LOG=<path|->  copy the CDC virtual UART (Pipe 1, *-if02) to a file, or '-' for stdout
+  AURA_VUART_PORT=<dev>    override the virtual UART serial device (default: sibling of proxy TTY)
   AURA_HIDE_DOCKCHANNEL    hide the DockChannel that carries aura's console and proxy
   AURA_KEEP_ERRH           keep the platform error handler visible to XNU
   AURA_AMCC_CLEAR          clear the AMCC error latches stage 1 left, before entry
@@ -106,6 +108,7 @@ import secrets
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 # wdt=-1 keeps XNU from arming the SoC watchdog. -vm_compressor_wk_sw avoids the SVE WKdm
@@ -151,6 +154,8 @@ KNOWN_ENV = {
     "AURA_EXCLAVE_INTEGRITY",
     "AURA_EXCLAVE_TRUSTCACHE",
     "AURA_XNU_SERIAL",
+    "AURA_VUART_LOG",
+    "AURA_VUART_PORT",
     "AURA_HIDE_DOCKCHANNEL",
     "AURA_KEEP_ERRH",
     "AURA_AMCC_CLEAR",
@@ -486,6 +491,12 @@ def parse_args():
     ap.add_argument("--nm", default="llvm-nm", help="an nm that reads the ELF")
     ap.add_argument("--dry-run", action="store_true", help="plan and print only; write nothing")
     ap.add_argument("--no-enter", action="store_true", help="load and record; do not enter")
+    ap.add_argument("--vuart-log", default=os.environ.get("AURA_VUART_LOG"),
+                    help="copy the CDC virtual UART (XNU console) to a file, or '-' for stdout "
+                         "(AURA_VUART_LOG)")
+    ap.add_argument("--vuart-port", default=os.environ.get("AURA_VUART_PORT"),
+                    help="virtual UART serial port (default: CDC sibling of the proxy port; "
+                         "AURA_VUART_PORT)")
     # Older launchers pass it; SPTM's window always stays mapped in aura.
     ap.add_argument("--no-unmap", action="store_true", help=argparse.SUPPRESS)
     return ap.parse_args()
@@ -916,6 +927,100 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
         report_amcc(p, adt, env_on("AURA_AMCC_CLEAR"))
 
 
+def vuart_port_for_proxy(proxy, sys_tty_root="/sys/class/tty", retries=25, sleep_fn=time.sleep):
+    """Find aura's CDC Pipe 1 (*-if02) virtual UART beside the proxy's CDC port via sysfs.
+
+    Returns the /dev/<tty> path, or None if the proxy is not a USB CDC ACM interface with a
+    sibling control interface two indices higher (data interface sits between them).
+    """
+    if not proxy:
+        return None
+    tty = os.path.basename(os.path.realpath(proxy))
+    dev_link = os.path.join(sys_tty_root, tty, "device")
+    if not os.path.exists(dev_link):
+        return None
+    intf = os.path.realpath(dev_link)
+    usbdev, sep, num = os.path.basename(intf).rpartition(".")
+    if not sep or ":" not in usbdev or not num.isdigit():
+        return None
+    want = os.path.join(os.path.dirname(intf), f"{usbdev}.{int(num) + 2}", "tty")
+    attempts = max(1, retries + 1)
+    for i in range(attempts):
+        if os.path.isdir(want):
+            entries = sorted(os.listdir(want))
+            if entries:
+                return "/dev/" + entries[0]
+        if i + 1 < attempts:
+            sleep_fn(0.2)
+    return None
+
+
+def cdc_vuart_notice(serial_node, vuart_log, iface, sys_tty_root="/sys/class/tty"):
+    """Warn when AURA_XNU_SERIAL routes to CDC Pipe 1 without a vuart log in this runner."""
+    if not serial_node or vuart_log or getattr(iface, "is_kis", False):
+        return None
+    proxy_dev = getattr(iface, "devpath", None) or getattr(getattr(iface, "dev", None), "port", None)
+    sib = vuart_port_for_proxy(proxy_dev, sys_tty_root=sys_tty_root, retries=0)
+    if not sib:
+        return None
+    return (f"note: guest serial (/arm-io/{serial_node}) routes to CDC vuart {sib}, not the proxy "
+            f"console; pass --vuart-log <path|-> (or AURA_VUART_LOG) or tail it separately to "
+            f"capture XNU output")
+
+
+def log_vuart(port, log_path, stop_event, serial_cls=None, sleep_fn=time.sleep, out_fn=print):
+    """Stream aura's CDC Pipe 1 (*-if02) vuart with DTR=1 to a file or stdout until stop_event."""
+    if serial_cls is None:
+        import serial
+        serial_cls = serial.Serial
+        serial_err = (serial.serialutil.SerialException, OSError)
+    else:
+        serial_err = (OSError, RuntimeError)
+
+    to_stdout = str(log_path) == "-"
+    buf = b""
+    ser = None
+    out_file = None if to_stdout else open(log_path, "ab", buffering=0)
+    try:
+        while not stop_event.is_set():
+            try:
+                if ser is None or not getattr(ser, "is_open", True):
+                    ser = serial_cls(port, 115200, timeout=0.5, dsrdtr=False, rtscts=False)
+                    ser.dtr = True
+                    ser.rts = True
+                n = getattr(ser, "in_waiting", 0)
+                chunk = ser.read(max(1, min(4096, n)))
+            except serial_err:
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    ser = None
+                if not stop_event.is_set():
+                    sleep_fn(0.2)
+                continue
+            if not chunk:
+                continue
+            if to_stdout:
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    out_fn("VUART> " + line.decode("latin1", "replace").rstrip("\r"), flush=True)
+            else:
+                out_file.write(chunk)
+        if to_stdout and buf:
+            out_fn("VUART> " + buf.decode("latin1", "replace").rstrip("\r"), flush=True)
+    finally:
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        if out_file is not None:
+            out_file.close()
+
+
 def tail_console(iface, secs, idle):
     """Keep reading the console after entry, including across KIS re-enumeration.
 
@@ -1193,6 +1298,24 @@ def main():
         print(f"AMCC range locks shadowed: mask {env_int('AURA_AMCC_NOLOCK'):#x}")
     if os.environ.get("AURA_RG_XWDT"):
         p.write32(sym["sptm_virt_rg_xwdt"], env_int("AURA_RG_XWDT"))
+    vuart_stop = threading.Event()
+    vuart_thread = None
+    if args.vuart_log:
+        proxy_dev = getattr(iface, "devpath", None) or getattr(iface.dev, "port", None)
+        vuart_dev = args.vuart_port or vuart_port_for_proxy(proxy_dev)
+        if not vuart_dev:
+            raise SystemExit(
+                f"no CDC virtual UART found beside {proxy_dev}; pass --vuart-port / AURA_VUART_PORT"
+            )
+        print(f"guest vuart: {vuart_dev} -> {args.vuart_log} (DTR=1)", flush=True)
+        vuart_thread = threading.Thread(
+            target=log_vuart, args=(vuart_dev, args.vuart_log, vuart_stop), daemon=True
+        )
+        vuart_thread.start()
+    else:
+        notice = cdc_vuart_notice(serial, args.vuart_log, iface)
+        if notice:
+            print(notice, flush=True)
     print("entering SPTM at virtual EL2 (the result is on aura's console)")
     # sptm_virt_enter does not return. Waiting for a reply or a boot banner would eat the guest's
     # first console output and reopen the link.
@@ -1203,8 +1326,13 @@ def main():
     if post_entry_drain_needed(iface):
         iface.dev.flush()
     secs = env_int("AURA_TAIL_SECS")
-    if secs > 0:
-        tail_console(iface, secs, float(os.environ.get("AURA_TAIL_IDLE") or 10))
+    try:
+        if secs > 0:
+            tail_console(iface, secs, float(os.environ.get("AURA_TAIL_IDLE") or 10))
+    finally:
+        if vuart_thread is not None:
+            vuart_stop.set()
+            vuart_thread.join(timeout=2)
 
 
 if __name__ == "__main__":

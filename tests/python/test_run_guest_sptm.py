@@ -290,3 +290,131 @@ def test_patch_sptm_handles_optional_ctrr_stash_off(stash_off, expect_write):
         assert stash_writes == [(0x2000, stash_off)]
     else:
         assert stash_writes == []
+
+
+def test_vuart_port_for_proxy_finds_cdc_sibling_and_skips_non_usb(tmp_path):
+    runner = load_runner()
+    usb_dev = tmp_path / "devices" / "usb1" / "1-1"
+    if0 = usb_dev / "1-1:1.0"
+    if2_tty = usb_dev / "1-1:1.2" / "tty" / "ttyACM1"
+    if0.mkdir(parents=True)
+    if2_tty.mkdir(parents=True)
+    sys_tty = tmp_path / "sys_class_tty"
+    (sys_tty / "ttyACM0").mkdir(parents=True)
+    (sys_tty / "ttyACM0" / "device").symlink_to(if0)
+
+    # Non-USB UART has no USB interface suffix and returns None.
+    uart_dev = tmp_path / "devices" / "fe201000.serial"
+    uart_dev.mkdir(parents=True)
+    (sys_tty / "ttyAMA0").mkdir(parents=True)
+    (sys_tty / "ttyAMA0" / "device").symlink_to(uart_dev)
+
+    # Symlink to proxy TTY resolves to the same sibling CDC Pipe 1 interface.
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    real_proxy = dev_dir / "ttyACM0"
+    real_proxy.write_text("")
+    link_proxy = dev_dir / "aura"
+    link_proxy.symlink_to(real_proxy)
+
+    assert runner.vuart_port_for_proxy(str(link_proxy), sys_tty_root=str(sys_tty), retries=0) == "/dev/ttyACM1"
+    assert runner.vuart_port_for_proxy("/dev/ttyAMA0", sys_tty_root=str(sys_tty), retries=0) is None
+    assert runner.vuart_port_for_proxy("/dev/ttyACM9", sys_tty_root=str(sys_tty), retries=0) is None
+
+
+def test_cdc_vuart_notice_warns_only_on_unlogged_cdc_serial(tmp_path):
+    runner = load_runner()
+    usb_dev = tmp_path / "devices" / "usb1" / "1-1"
+    (usb_dev / "1-1:1.0").mkdir(parents=True)
+    (usb_dev / "1-1:1.2" / "tty" / "ttyACM1").mkdir(parents=True)
+    sys_tty = tmp_path / "sys_class_tty"
+    (sys_tty / "ttyACM0").mkdir(parents=True)
+    (sys_tty / "ttyACM0" / "device").symlink_to(usb_dev / "1-1:1.0")
+
+    cdc_iface = SimpleNamespace(devpath="/dev/ttyACM0", dev=SimpleNamespace(port="/dev/ttyACM0"), is_kis=False)
+    kis_iface = SimpleNamespace(devpath="/dev/ttyACM0", dev=SimpleNamespace(port="/dev/ttyACM0"), is_kis=True)
+
+    msg = runner.cdc_vuart_notice("uart0", None, cdc_iface, sys_tty_root=str(sys_tty))
+    assert msg is not None
+    assert "/dev/ttyACM1" in msg
+    assert "--vuart-log" in msg
+    assert runner.cdc_vuart_notice("uart0", "/tmp/v.log", cdc_iface, sys_tty_root=str(sys_tty)) is None
+    assert runner.cdc_vuart_notice(None, None, cdc_iface, sys_tty_root=str(sys_tty)) is None
+    assert runner.cdc_vuart_notice("uart0", None, kis_iface, sys_tty_root=str(sys_tty)) is None
+
+
+def test_log_vuart_raises_dtr_writes_file_and_recovers(tmp_path):
+    import threading
+    runner = load_runner()
+    stop = threading.Event()
+    opened = []
+    chunks = [b"panic(cpu 6 caller 0x1234): ", OSError("usb glitch"), b"test panic\n"]
+
+    class FakeSerial:
+        def __init__(self, port, baudrate, **kwargs):
+            self.port = port
+            self.baudrate = baudrate
+            self.kwargs = kwargs
+            self.dtr = False
+            self.rts = False
+            self.is_open = True
+            self.closed = False
+            opened.append(self)
+
+        @property
+        def in_waiting(self):
+            return 16
+
+        def read(self, _size=1):
+            if not chunks:
+                stop.set()
+                return b""
+            item = chunks.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        def close(self):
+            self.is_open = False
+            self.closed = True
+
+    out_path = tmp_path / "vuart.log"
+    runner.log_vuart("/dev/ttyACM1", out_path, stop, serial_cls=FakeSerial, sleep_fn=lambda _: None)
+
+    assert len(opened) == 2
+    assert all(s.dtr is True and s.rts is True and s.closed is True for s in opened)
+    assert out_path.read_bytes() == b"panic(cpu 6 caller 0x1234): test panic\n"
+
+
+def test_log_vuart_stdout_prefixes_lines_and_flushes_tail():
+    import threading
+    runner = load_runner()
+    stop = threading.Event()
+    chunks = [b"line one\r\npartial", b" two"]
+    lines = []
+
+    class FakeSerial:
+        def __init__(self, *_args, **_kwargs):
+            self.dtr = False
+            self.rts = False
+            self.is_open = True
+
+        @property
+        def in_waiting(self):
+            return 32
+
+        def read(self, _size=1):
+            if not chunks:
+                stop.set()
+                return b""
+            return chunks.pop(0)
+
+        def close(self):
+            self.is_open = False
+
+    runner.log_vuart("/dev/ttyACM1", "-", stop, serial_cls=FakeSerial, sleep_fn=lambda _: None,
+                     out_fn=lambda msg, flush=False: lines.append(msg))
+    assert lines == ["VUART> line one", "VUART> partial two"]
+    assert "AURA_VUART_LOG" in runner.KNOWN_ENV
+    assert "AURA_VUART_PORT" in runner.KNOWN_ENV
+
