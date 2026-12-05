@@ -591,3 +591,58 @@ def test_enter_and_tail_guest_stops_vuart_on_flush_error_and_waits_when_tail_zer
     assert not worker2.is_alive()
 
 
+def test_vuart_port_resolver_stays_pinned_when_proxy_tty_reassigned_to_other_usb_device(tmp_path):
+    runner = load_runner()
+    # Original target USB device on port 1-1: ttyACM0 (if0) + ttyACM1 (if2).
+    dev_a = tmp_path / "devices" / "usb1" / "1-1"
+    a_if0 = dev_a / "1-1:1.0"
+    a_if2_tty = dev_a / "1-1:1.2" / "tty"
+    a_if0.mkdir(parents=True)
+    (a_if2_tty / "ttyACM1").mkdir(parents=True)
+    (dev_a / "idVendor").write_text("1209\n")
+    (dev_a / "idProduct").write_text("316d\n")
+
+    # Unrelated USB device on port 1-2 with its own CDC interfaces.
+    dev_b = tmp_path / "devices" / "usb1" / "1-2"
+    b_if0 = dev_b / "1-2:1.0"
+    b_if2_tty = dev_b / "1-2:1.2" / "tty"
+    b_if0.mkdir(parents=True)
+    (b_if2_tty / "ttyACM4").mkdir(parents=True)
+    (dev_b / "idVendor").write_text("dead\n")
+    (dev_b / "idProduct").write_text("beef\n")
+
+    sys_tty = tmp_path / "sys_class_tty"
+    (sys_tty / "ttyACM0").mkdir(parents=True)
+    (sys_tty / "ttyACM0" / "device").symlink_to(a_if0)
+
+    resolver = runner.make_vuart_port_resolver("/dev/ttyACM0", sys_tty_root=str(sys_tty))
+    assert resolver() == "/dev/ttyACM1"
+
+    # Device A re-enumerates its sibling as ttyACM3 while Device B acquires ttyACM0 -> ttyACM4.
+    (sys_tty / "ttyACM0" / "device").unlink()
+    (sys_tty / "ttyACM0" / "device").symlink_to(b_if0)
+    (a_if2_tty / "ttyACM1").rmdir()
+    (a_if2_tty / "ttyACM3").mkdir()
+    assert resolver() == "/dev/ttyACM3"
+
+    # While Device A is absent mid-reconnect, resolver must return None rather than Device B's tty.
+    (a_if2_tty / "ttyACM3").rmdir()
+    assert resolver() is None
+
+    # If a different USB device replaces Device A on port 1-1, identity check refuses it.
+    (dev_a / "idProduct").write_text("9999\n")
+    (a_if2_tty / "ttyACM5").mkdir()
+    assert resolver() is None
+
+
+def test_parse_tail_options_ignores_unused_idle_when_tail_secs_is_zero():
+    runner = load_runner()
+    assert runner.parse_tail_options({"AURA_TAIL_SECS": "0", "AURA_TAIL_IDLE": "not-a-number"}) == (0, None)
+    assert runner.parse_tail_options({"AURA_TAIL_IDLE": "bogus"}) == (0, None)
+    assert runner.parse_tail_options({"AURA_TAIL_SECS": "15"}) == (15, 10.0)
+    assert runner.parse_tail_options({"AURA_TAIL_SECS": "15", "AURA_TAIL_IDLE": "2.5"}) == (15, 2.5)
+    with pytest.raises(ValueError):
+        runner.parse_tail_options({"AURA_TAIL_SECS": "15", "AURA_TAIL_IDLE": "not-a-number"})
+
+
+

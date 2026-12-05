@@ -969,17 +969,48 @@ def vuart_port_for_proxy(proxy, sys_tty_root="/sys/class/tty", retries=25, sleep
     return None
 
 
+def _read_usb_identity(usb_dev_dir):
+    """Read optional sysfs USB identity attributes (idVendor/idProduct/serial) when present."""
+    ident = {}
+    if not usb_dev_dir or not os.path.isdir(usb_dev_dir):
+        return ident
+    for attr in ("idVendor", "idProduct", "serial"):
+        path = os.path.join(usb_dev_dir, attr)
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="ascii", errors="replace") as f:
+                    ident[attr] = f.read().strip()
+            except OSError:
+                pass
+    return ident
+
+
 def make_vuart_port_resolver(proxy, sys_tty_root="/sys/class/tty"):
-    """Build a reconnect resolver that follows CDC Pipe 1 across USB tty re-enumeration."""
+    """Build a reconnect resolver pinned to the original USB device and CDC Pipe 1 interface."""
     sib_dir = vuart_sysfs_dir_for_proxy(proxy, sys_tty_root=sys_tty_root)
+    usb_dev_dir = os.path.dirname(os.path.dirname(sib_dir)) if sib_dir else None
+    orig_ident = _read_usb_identity(usb_dev_dir)
 
     def _resolve():
-        dev = vuart_port_for_proxy(proxy, sys_tty_root=sys_tty_root, retries=0)
-        if dev:
-            return dev
+        if not sib_dir:
+            return None
+        if orig_ident and _read_usb_identity(usb_dev_dir) != orig_ident:
+            return None
         return _tty_from_sysfs_dir(sib_dir)
 
     return _resolve
+
+
+def parse_tail_options(environ=None):
+    """Parse AURA_TAIL_SECS and, only when secs > 0, AURA_TAIL_IDLE."""
+    env = os.environ if environ is None else environ
+    raw_secs = env.get("AURA_TAIL_SECS")
+    secs = int(raw_secs, 0) if raw_secs else 0
+    if secs > 0:
+        idle = float(env.get("AURA_TAIL_IDLE") or 10)
+    else:
+        idle = None
+    return secs, idle
 
 
 def cdc_vuart_notice(serial_node, vuart_log, iface, sys_tty_root="/sys/class/tty"):
@@ -1422,6 +1453,7 @@ def main():
         print(f"AMCC range locks shadowed: mask {env_int('AURA_AMCC_NOLOCK'):#x}")
     if os.environ.get("AURA_RG_XWDT"):
         p.write32(sym["sptm_virt_rg_xwdt"], env_int("AURA_RG_XWDT"))
+    secs, idle = parse_tail_options()
     vuart_stop = None
     vuart_thread = None
     if args.vuart_log:
@@ -1445,8 +1477,6 @@ def main():
         notice = cdc_vuart_notice(serial, args.vuart_log, iface)
         if notice:
             print(notice, flush=True)
-    secs = env_int("AURA_TAIL_SECS")
-    idle = float(os.environ.get("AURA_TAIL_IDLE") or 10)
     enter_and_tail_guest(p, sym, iface, secs, idle, vuart_stop=vuart_stop,
                          vuart_thread=vuart_thread)
 
