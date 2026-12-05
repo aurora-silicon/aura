@@ -404,6 +404,20 @@ int main(void)
     }
 
     /*
+     * ESP Stage 2 default policy: T6040 gets the fixed window by default, while T6041 (J616c)
+     * stays opt-in (moving window unless hib=1 is requested).
+     */
+    boot(0x10005904000UL);
+    kboot_request_hibernate_layout_default();
+    assert(!prepare_dt() && window(&base, &size) && base == FIXED && base + size == FIXED_END &&
+           ctxr_exec_window_is_fixed());
+
+    boot_j616c(J616C_LOAD);
+    kboot_request_hibernate_layout_default();
+    moving(J616C_LOAD, &s, &e);
+    assert(window(&base, &size) && base == s && base + size == e && !ctxr_exec_window_is_fixed());
+
+    /*
      * T6041 (J616c): full 2048-slide sweep over every 16 KiB placement iBoot can choose produces
      * the identical [0x10008200000, 0x1000e200000) fixed window, layout, and FDT bytes.
      */
@@ -514,6 +528,11 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
 
     supported = body("static bool hib_chip_supported(void)\n{")
     assert "return chip_id == T6040 || chip_id == T6041;" in supported
+    default_on = body("static bool hib_chip_default_on(void)\n{")
+    assert "return chip_id == T6040;" in default_on
+    request_default = body("void kboot_request_hibernate_layout_default(void)\n{")
+    assert "if (hib_chip_default_on())" in request_default
+    assert "kboot_request_hibernate_layout(true);" in request_default
     request = body("void kboot_request_hibernate_layout(bool on)\n{")
     assert "ctxr_exec_request_fixed_window(on && hib_chip_supported());" in request
     refused = body("static const char *hib_layout_refused(")

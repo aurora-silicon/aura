@@ -318,14 +318,18 @@ static int prepare_dt(void)
 }
 
 /* The hooks in the order kboot_prepare_dt() and kboot_boot() run them; NULL: no handoff */
-static void *run(bool hib)
+static void *run_current(void)
 {
-    kboot_request_hibernate_layout(hib);
     kboot_decide_hibernate_layout();
     if (prepare_dt())
         return NULL;
     heap_base = (u8 *)heap_base + 0x200000; /* USB, PCIe and the handoffs */
     return kboot_hibernate_handoff_dt();
+}
+static void *run(bool hib)
+{
+    kboot_request_hibernate_layout(hib);
+    return run_current();
 }
 
 /* The same steps with no hibernation code at all: the boot j616s/el2-full gives */
@@ -505,10 +509,39 @@ int main(int argc, char **argv)
         assert(!memcmp(t6041_props[0], t6041_props[1], 24) &&
                !memcmp(t6041_props[0], t6041_props[2], 24));
     }
-    /* T6041 without hib=1: unchanged, no hib log. */
+    /* ESP Stage 2 default policy: T6040 enables the layout by default; T6041 and other chips stay
+     * opt-in/off until hib=1 is explicitly requested. */
+    boot(loads[0], afters[0]);
+    kboot_request_hibernate_layout_default();
+    assert(kboot_hibernate_layout_requested() && fixed_asked);
+    kboot_decide_hibernate_layout();
+    assert(hib_dt_base == SLOT && hib_heap_end == END);
+
+    run_reference(loads[0], afters[0]);
+    boot(loads[0], afters[0]);
+    kboot_request_hibernate_layout_default();
+    assert(unchanged(run(false)));
+
+    for (size_t i = 0; i < ARRAY_SIZE(unsupported_chips); i++) {
+        boot(loads[0], afters[0]);
+        chip_id = unsupported_chips[i];
+        kboot_request_hibernate_layout_default();
+        assert(!kboot_hibernate_layout_requested() && !fixed_asked);
+    }
+
+    /* T6041 without hib= (even after ESP Stage 2 default hook): unchanged, no hib log. */
     boot_j616c(J616C_LOAD, j616c_ram_sizes[0], HEAP_OFF);
     capture_reference();
     boot_j616c(J616C_LOAD, j616c_ram_sizes[0], HEAP_OFF);
+    kboot_request_hibernate_layout_default();
+    assert(!kboot_hibernate_layout_requested() && !fixed_asked);
+    assert(unchanged(run_current()) && !strstr(log_text, "hib:"));
+    /* T6041 with explicit hib=0 (after default hook or hib=1): unchanged, no hib log. */
+    boot_j616c(J616C_LOAD, j616c_ram_sizes[0], HEAP_OFF);
+    kboot_request_hibernate_layout_default();
+    assert(unchanged(run(false)) && !strstr(log_text, "hib:"));
+    boot_j616c(J616C_LOAD, j616c_ram_sizes[0], HEAP_OFF);
+    kboot_request_hibernate_layout(true);
     assert(unchanged(run(false)) && !strstr(log_text, "hib:"));
     /* T6041 with direct boot= pushing heap past SLOT: cleanly refused. */
     boot_j616c(LO + 0x3000000UL, j616c_ram_sizes[0], 0x11800000UL);
@@ -761,3 +794,8 @@ def test_hib_line_requests_the_layout():
     var = payload[payload.index('    } else if (IS_VAR("hib=")) {'):]
     assert "kboot_request_hibernate_layout(on)" in var[:500]
     assert "kboot_request_hibernate_resume_boot(on)" in var[:500]
+    main = (REPO / "src/main.c").read_text()
+    start = main.index("void get_device_info(void)\n{")
+    info = main[start:main.index("\n}\n", start)]
+    assert "kboot_request_hibernate_layout_default();" in info
+    assert "kboot_request_hibernate_layout(true);" not in info
