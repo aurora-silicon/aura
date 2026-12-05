@@ -10,6 +10,7 @@
 #include "dart.h"
 #include "iova.h"
 #include "malloc.h"
+#include "memory.h"
 #include "sart.h"
 #include "soc.h"
 #include "string.h"
@@ -48,6 +49,8 @@
 
 #define OSLOG_TYPE                GENMASK(63, 56)
 #define OSLOG_TYPE_BUFFER_REQUEST 1
+#define OSLOG_TYPE_LOG            2
+#define OSLOG_LOG_RESERVED        GENMASK(55, 32)
 #define OSLOG_SIZE                GENMASK(55, 36)
 #define OSLOG_IOVA                GENMASK(35, 0)
 
@@ -77,8 +80,6 @@
 
 #define RTKIT_MIN_VERSION 11
 #define RTKIT_MAX_VERSION 12
-
-#define IOVA_MASK GENMASK(35, 0)
 
 /* Bound on an IOP power state change, for a firmware that has stopped answering. */
 #define RTKIT_IOP_POWER_TIMEOUT 5000000
@@ -119,9 +120,32 @@ struct rtkit_dev {
     bool crashed;
     /* The last boot attempt got no HELLO after the wakeup. */
     bool no_hello;
+    /*
+     * The last boot attempt got HELLO, then its IOP power wait timed out with no message of any
+     * kind read during the wait and no crash.
+     */
+    bool iop_wait_silent;
+    /* An IOP power report came during the current boot attempt. */
+    bool iop_power_reported;
+    /* Messages read from the mailbox, of any kind. */
+    u32 rx_count;
     /* Started warm: the firmware keeps the buffers an earlier owner gave it. */
     bool inherited;
+
+    /* The negotiated session, for a later owner (rtkit_get_live_state()). */
+    u32 version;
+    u32 epmap[8];
+    bool have_epmap;
+
+    /* Last message the mailbox delivered, for the report of a wait that drags on. */
+    struct asc_message last_rx;
 };
+
+/* The IOVA bits the session's DART translates: its buffer addresses are never cut below them. */
+static u64 rtkit_iova_mask(const rtkit_dev_t *rtk)
+{
+    return dart_iova_mask(rtk->dart);
+}
 
 struct syslog_log {
     u32 hdr;
@@ -289,7 +313,7 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
         return true;
     } else if (rtk->dart) {
         dva &= ~rtk->dva_base;
-        if (!dart_unmap_checked(rtk->dart, dva & IOVA_MASK, sz))
+        if (!dart_unmap_checked(rtk->dart, dva & rtkit_iova_mask(rtk), sz))
             return false;
         iova_free(rtk->dart_iovad, dva, sz);
         return true;
@@ -371,14 +395,16 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
     } else if (addr) {
         if (!rtk->dart)
             return false;
-        bfr->dva = addr & ~rtk->dva_base;
-        bfr->sz = sz;
-        bfr->owned = false;
-        bfr->bfr = dart_translate(rtk->dart, bfr->dva & IOVA_MASK);
-        if (!bfr->bfr) {
-            rtkit_printf("failed to translate pre-allocated buffer (ep 0x%x)\n", msg->ep);
+        u64 dva = addr & ~rtk->dva_base;
+        void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
+        if (!phys) {
+            rtkit_printf("pre-allocated buffer (ep 0x%x) isn't mapped contiguously\n", msg->ep);
             return false;
         }
+        bfr->dva = dva;
+        bfr->bfr = phys;
+        bfr->sz = sz;
+        bfr->owned = false;
         return true;
 
     } else {
@@ -427,22 +453,16 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
             rtkit_printf("pre-allocated oslog buffer (phys %#lx, size %#zx)\n", addr, sz);
             return true;
         }
-        if (rtk->dart && sz && addr <= UINT64_MAX - sz) {
+        if (rtk->dart && sz) {
             u64 dva = addr & ~rtk->dva_base;
-            u64 page = ALIGN_DOWN(dva, SZ_16K);
-            u64 end = ALIGN_UP(dva + sz, SZ_16K);
-            void *phys = dart_translate(rtk->dart, page & IOVA_MASK);
-            if (!phys)
-                return false;
             /* The RTKit buffer API requires one contiguous host mapping. */
-            for (u64 next = page + SZ_16K; next < end; next += SZ_16K) {
-                if (dart_translate(rtk->dart, next & IOVA_MASK) != phys + (next - page)) {
-                    rtkit_printf("oslog DART buffer is not contiguous\n");
-                    return false;
-                }
+            void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
+            if (!phys) {
+                rtkit_printf("oslog DART buffer is not mapped contiguously\n");
+                return false;
             }
             bfr->dva = dva;
-            bfr->bfr = phys + (dva - page);
+            bfr->bfr = phys;
             bfr->sz = sz;
             rtkit_printf("pre-allocated oslog buffer (dva %#lx, phys %p, size %#zx)\n", dva,
                          bfr->bfr, sz);
@@ -477,35 +497,86 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
     return true;
 }
 
+/*
+ * A warm-started firmware keeps the crash log buffer an earlier owner gave it, and its crash
+ * message names that buffer. Under SART the address is physical: the log is read from it only
+ * when the whole buffer lies inside one SART entry (memory an earlier stage granted this
+ * firmware, put back before the start), and the buffer is never freed, as it isn't ours.
+ */
+static void rtkit_adopt_crashlog(rtkit_dev_t *rtk, const struct rtkit_message *msg)
+{
+    u64 pa = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg->msg) & ~rtk->dva_base;
+    size_t sz = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg->msg) << 12;
+
+    rtkit_printf("crash message %#lx\n", (unsigned long)msg->msg);
+    if (rtk->crashlog_bfr.bfr || !rtk->sart || !pa || !sz)
+        return;
+    if (!sart_covers(rtk->sart, pa, sz)) {
+        rtkit_printf("crash log %#lx+%#zx is outside the SART entries; not read\n",
+                     (unsigned long)pa, sz);
+        return;
+    }
+    dc_civac_range((void *)pa, sz);
+    rtk->crashlog_bfr = (struct rtkit_buffer){.bfr = (void *)pa, .dva = pa, .sz = sz};
+}
+
 static void rtkit_crashed(rtkit_dev_t *rtk)
 {
-    struct crashlog_hdr *hdr = rtk->crashlog_bfr.bfr;
+    const u8 *base = rtk->crashlog_bfr.bfr;
     rtk->crashed = true;
 
     rtkit_printf("IOP crashed!\n");
 
-    /* A warm-started session's crash log is in a buffer an earlier owner gave. */
-    if (!hdr)
+    /* No buffer: a warm start whose crash message named none under SART (see above). */
+    if (!base)
         return;
 
-    if (hdr->type != 'CLHE') {
-        rtkit_printf("bad crashlog header 0x%x @ %p\n", hdr->type, hdr);
+    /* The firmware writes the log; every read stays inside the buffer it was given. */
+    struct crashlog_hdr hdr;
+    if (rtk->crashlog_bfr.sz < sizeof(hdr)) {
+        rtkit_printf("crashlog buffer too small (%#zx)\n", rtk->crashlog_bfr.sz);
+        return;
+    }
+    memcpy(&hdr, base, sizeof(hdr));
+    if (hdr.type != 'CLHE') {
+        rtkit_printf("bad crashlog header 0x%x @ %p\n", hdr.type, base);
         return;
     }
 
-    struct crashlog_entry *p = (void *)(hdr + 1);
+    const u8 *end = base + rtk->crashlog_bfr.sz;
+    const u8 *cur = base + sizeof(hdr);
 
     rtkit_printf("== CRASH INFO ==\n");
-    while (p->type != 'CLHE') {
-        switch (p->type) {
-            case 'Cstr':
-                rtkit_printf("  Message %d: %s\n", p->payload[0], &p->payload[4]);
+    while ((size_t)(end - cur) >= sizeof(struct crashlog_entry)) {
+        struct crashlog_entry e;
+        memcpy(&e, cur, sizeof(e));
+        if (e.type == 'CLHE')
+            break;
+
+        size_t room = (size_t)(end - cur);
+        if (e.len < sizeof(e) || e.len > room) {
+            rtkit_printf("  bad crashlog entry length %#x @ %p\n", e.len, cur);
+            break;
+        }
+        switch (e.type) {
+            case 'Cstr': {
+                size_t n = e.len - sizeof(e);
+
+                if (n > 4) {
+                    size_t max_len = n - 4;
+                    if (max_len > INT_MAX)
+                        max_len = INT_MAX;
+                    rtkit_printf("  Message %d: %.*s\n", cur[sizeof(e)],
+                                 (int)strnlen((const char *)(cur + sizeof(e) + 4), max_len),
+                                 cur + sizeof(e) + 4);
+                }
                 break;
+            }
             default:
-                rtkit_printf("  0x%x\n", p->type);
+                rtkit_printf("  0x%x\n", e.type);
                 break;
         }
-        p = ((void *)p) + p->len;
+        cur += e.len;
     }
 }
 
@@ -526,6 +597,8 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
         return -1;
 
     while (asc_recv(rtk->asc, &asc_msg)) {
+        rtk->rx_count++;
+        rtk->last_rx = asc_msg;
         if (asc_msg.msg1 >= 0x100) {
             rtkit_printf("WARNING: received message for invalid endpoint %x >= 0x100\n",
                          asc_msg.msg1);
@@ -545,6 +618,10 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                 switch (msgtype) {
                     case MGMT_MSG_IOP_PWR_STATE_ACK:
                         rtk->iop_power = FIELD_GET(MGMT_PWR_STATE, msg->msg);
+                        rtk->iop_power_reported = true;
+                        /* A warm start's only progress report: say what came and when. */
+                        if (rtk->inherited)
+                            rtkit_printf("IOP power state %#x\n", rtk->iop_power);
                         break;
                     case MGMT_MSG_AP_PWR_STATE_ACK:
                         rtk->ap_power = FIELD_GET(MGMT_PWR_STATE, msg->msg);
@@ -586,6 +663,8 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                         if (!rtk->crashlog_bfr.bfr && !rtk->inherited) {
                             ok = ok && rtkit_handle_buffer_request(rtk, msg, &rtk->crashlog_bfr);
                         } else {
+                            if (rtk->inherited)
+                                rtkit_adopt_crashlog(rtk, msg);
                             rtkit_crashed(rtk);
                             return -1;
                         }
@@ -610,9 +689,28 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                 }
                 break;
             case RTKIT_EP_OSLOG:
-                if (asc_is_v8(rtk->asc) &&
+                /*
+                 * A firmware that asks for an OSLog buffer waits for the answer, on either
+                 * mailbox. Without ASCWrap-v8 it is only answered through a DART, where the
+                 * buffer is mapped like the other system buffers.
+                 */
+                if ((asc_is_v8(rtk->asc) || rtk->dart) &&
                     FIELD_GET(OSLOG_TYPE, msg->msg) == OSLOG_TYPE_BUFFER_REQUEST) {
                     ok = ok && rtkit_handle_oslog_request(rtk, msg);
+                    break;
+                }
+                /*
+                 * Channel zero reports a cumulative 32-bit count of log writes (bits 55:32
+                 * clear), not a buffer offset. The firmware holds its next one until that count
+                 * is echoed, and with one outstanding takes no AP power notice: a DCP then never
+                 * acknowledges the quiesce of a hand-off or a stop. Echo it, as Linux's RTKit
+                 * driver does, once this session has admitted the log's buffer through a DART.
+                 * The log itself is not read.
+                 */
+                if (rtk->dart && rtk->oslog_bfr.sz &&
+                    FIELD_GET(OSLOG_TYPE, msg->msg) == OSLOG_TYPE_LOG &&
+                    !(msg->msg & OSLOG_LOG_RESERVED)) {
+                    ok = ok && rtkit_send(rtk, msg);
                     break;
                 }
                 rtkit_printf("unknown oslog message %lx\n", msg->msg);
@@ -647,12 +745,30 @@ bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep)
     return true;
 }
 
+/* A power wait that has not ended after a second says so, then every five seconds. */
+#define RTKIT_WAIT_REPORT_FIRST_US (1 * USEC_PER_SEC)
+#define RTKIT_WAIT_REPORT_EVERY_US (5 * USEC_PER_SEC)
+
 static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state,
-                                 enum rtkit_power_state target, u32 timeout_usec, const char *name)
+                                 enum rtkit_power_state target, u32 timeout_usec, const char *name,
+                                 bool *timed_out)
 {
     u64 timeout = timeout_usec ? timeout_calculate(timeout_usec) : 0;
+    u64 report = timeout_calculate(RTKIT_WAIT_REPORT_FIRST_US);
+    u32 rx_start = rtk->rx_count;
+
+    if (timed_out)
+        *timed_out = false;
 
     while (*state != target) {
+        if (timeout_expired(report)) {
+            /* Only says where the start is: the wait itself is unchanged. */
+            rtkit_printf("%s power wait %#x (now %#x): eps %#x, +%u msgs, last %#02x %lx\n", name,
+                         target, *state, rtk->epmap[0], rtk->rx_count - rx_start, rtk->last_rx.msg1,
+                         rtk->last_rx.msg0);
+            report = timeout_calculate(RTKIT_WAIT_REPORT_EVERY_US);
+        }
+
         struct rtkit_message rtk_msg;
         int ret = rtkit_recv(rtk, &rtk_msg);
         if (ret == 1)
@@ -662,8 +778,14 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
         else if (ret < 0)
             return false;
 
+        /* A report read just before the deadline counts. */
+        if (*state == target)
+            break;
         if (timeout && timeout_expired(timeout)) {
-            rtkit_printf("timed out waiting for %s power state %#x\n", name, target);
+            rtkit_printf("timed out waiting for %s power state %#x (last %#x)\n", name, target,
+                         *state);
+            if (timed_out)
+                *timed_out = true;
             return false;
         }
     }
@@ -671,16 +793,25 @@ static bool rtkit_wait_for_power(rtkit_dev_t *rtk, enum rtkit_power_state *state
     return true;
 }
 
+/* The IOP power wait gave up on its timeout, with nothing read since it began. */
+static bool rtkit_iop_wait_was_silent(const rtkit_dev_t *rtk, bool timed_out, u32 rx_before)
+{
+    return timed_out && !rtk->iop_power_reported && !rtk->crashed && rtk->rx_count == rx_before;
+}
+
 /*
  * Warm: after a power cycle under kept firmware state. The firmware says HELLO by itself, the
  * endpoint map is answered as macOS does after a wake (bit 1 added to every part but the last,
  * the last masked by warm_last_mask) and no endpoint is started again.
  */
-static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask)
+static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u32 warm_last_mask,
+                                bool wait_ap)
 {
     struct asc_message msg;
 
     rtk->no_hello = false;
+    rtk->iop_wait_silent = false;
+    rtk->iop_power_reported = false;
 
     /* After a power loss macOS turns the receive side on before the run bit (T6050 cp9d). */
     if (warm)
@@ -727,6 +858,9 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     }
 
     rtkit_printf("booting with version %d\n", want_ver);
+    rtk->version = want_ver;
+    memset(rtk->epmap, 0, sizeof(rtk->epmap));
+    rtk->have_epmap = false;
 
     msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_HELLO_ACK);
     msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MINVER, want_ver);
@@ -764,6 +898,7 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
 
         u32 bitmap = FIELD_GET(MGMT_MSG_EPMAP_BITMAP, msg.msg0);
         u32 base = FIELD_GET(MGMT_MSG_EPMAP_BASE, msg.msg0);
+        rtk->epmap[base] |= bitmap;
         for (unsigned int i = 0; i < 32; i++) {
             if (bitmap & (1U << i)) {
                 u8 ep_idx = 32 * base + i;
@@ -793,8 +928,10 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
             }
         }
 
-        if (msg.msg0 & MGMT_MSG_EPMAP_DONE)
+        if (msg.msg0 & MGMT_MSG_EPMAP_DONE) {
             got_epmap = true;
+            rtk->have_epmap = true;
+        }
 
         msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_EPMAP_REPLY);
         msg.msg0 |= FIELD_PREP(MGMT_MSG_EPMAP_BASE, base);
@@ -821,8 +958,13 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
                   (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))))
         return false;
 
-    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP"))
+    u32 rx_before = rtk->rx_count;
+    bool timed_out;
+    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP",
+                              &timed_out)) {
+        rtk->iop_wait_silent = rtkit_iop_wait_was_silent(rtk, timed_out, rx_before);
         return false;
+    }
 
     /* this enables syslog */
     msg.msg0 =
@@ -833,22 +975,124 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         return false;
     }
 
-    if (timeout_usec &&
-        !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP"))
+    if (wait_ap &&
+        !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP", NULL))
         return false;
 
     return true;
 }
 
+/* The IOVA is the DART input address: asc-dram-mask is only part of what the IOP is told. */
+static void rtkit_live_add(struct rtkit_live_state *st, u32 ep, const struct rtkit_buffer *bfr)
+{
+    if (!bfr->bfr || !bfr->sz || st->n_buffers >= RTKIT_LIVE_MAX_BUFFERS)
+        return;
+    struct rtkit_live_buffer *b = &st->buffers[st->n_buffers++];
+    b->ep = ep;
+    b->flags = bfr->owned ? RTKIT_LIVE_BUFFER_OWNED : 0;
+    b->iova = bfr->dva;
+    b->phys = (u64)bfr->bfr;
+    b->size = bfr->sz;
+}
+
+bool rtkit_has_endpoint(rtkit_dev_t *rtk, u32 ep)
+{
+    return rtk && rtk->have_epmap && ep < 32 * ARRAY_SIZE(rtk->epmap) &&
+           (rtk->epmap[ep / 32] & BIT(ep % 32));
+}
+
+/* Where the IOP address @dva lands, or NULL unless the DART maps it into RAM. */
+static void *rtkit_remote_page(rtkit_dev_t *rtk, u64 dva)
+{
+    u64 pa = (u64)dart_translate_silent(rtk->dart, dva & ~rtk->dva_base);
+
+    if (!pa || pa < ram_base || pa - ram_base >= mem_size_actual)
+        return NULL;
+    return (void *)pa;
+}
+
+bool rtkit_access_remote(rtkit_dev_t *rtk, u64 dva, void *buffer, size_t size, bool to_iop)
+{
+    if (!rtk || !rtk->dart || !size || dva > UINT64_MAX - size)
+        return false;
+
+    for (size_t offset = 0; offset < size;) {
+        u64 addr = dva + offset;
+        size_t chunk = min(size - offset, SZ_16K - (addr & (SZ_16K - 1)));
+        u8 *pa = rtkit_remote_page(rtk, addr);
+        if (!pa || (u64)pa > UINT64_MAX - chunk || (u64)pa + chunk - ram_base > mem_size_actual)
+            return false;
+        offset += chunk;
+    }
+    if (!buffer)
+        return true;
+
+    for (size_t offset = 0; offset < size;) {
+        u64 addr = dva + offset;
+        size_t chunk = min(size - offset, SZ_16K - (addr & (SZ_16K - 1)));
+        u8 *pa = rtkit_remote_page(rtk, addr);
+        u64 cache_start = ALIGN_DOWN((u64)pa, 64ULL);
+        size_t cache_len = ALIGN_UP((u64)pa + chunk, 64ULL) - cache_start;
+        if (to_iop) {
+            memcpy(pa, (u8 *)buffer + offset, chunk);
+            dc_cvac_range((void *)cache_start, cache_len);
+        } else {
+            dc_civac_range((void *)cache_start, cache_len);
+            dma_rmb();
+            memcpy((u8 *)buffer + offset, pa, chunk);
+        }
+        offset += chunk;
+    }
+    dma_wmb();
+    return true;
+}
+
+/* Only a session whose endpoint map this owner received completely can be described. */
+bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st)
+{
+    memset(st, 0, sizeof(*st));
+    if (!rtk || !rtk->have_epmap || rtk->crashed)
+        return false;
+
+    st->version = rtk->version;
+    memcpy(st->epmap, rtk->epmap, sizeof(st->epmap));
+    rtkit_live_add(st, RTKIT_EP_CRASHLOG, &rtk->crashlog_bfr);
+    rtkit_live_add(st, RTKIT_EP_SYSLOG, &rtk->syslog_bfr);
+    rtkit_live_add(st, RTKIT_EP_IOREPORT, &rtk->ioreport_bfr);
+    rtkit_live_add(st, RTKIT_EP_OSLOG, &rtk->oslog_bfr);
+    return true;
+}
+
 bool rtkit_boot(rtkit_dev_t *rtk)
 {
-    return rtkit_boot_internal(rtk, 0, false, 0);
+    return rtkit_boot_internal(rtk, 0, false, 0, false);
 }
+
+/*
+ * rtkit_boot() with the IOP power report bounded: a firmware that says HELLO and then nothing
+ * fails the start rather than hanging it. Nothing else changes: the AP power state isn't waited
+ * for, and later calls keep their default timeouts.
+ */
+bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec)
+{
+    if (!iop_timeout_usec) {
+        rtkit_printf("bounded boot requires a nonzero timeout\n");
+        return false;
+    }
+    return rtkit_boot_internal(rtk, iop_timeout_usec, false, 0, false);
+}
+
+/*
+ * The J713's ANS (M4, macOS 27.2 firmware) answered HELLO and the endpoint map, then reported its
+ * IOP power state only just after a 2 s wait gave up. Give the report 6 s: it costs nothing when
+ * the firmware is quick, and a start that gives up early can't be retried cleanly.
+ */
+#define RTKIT_WARM_TIMEOUT_US (6 * USEC_PER_SEC)
 
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask)
 {
     rtk->inherited = true;
-    return rtkit_boot_internal(rtk, 2 * USEC_PER_SEC, true, last_mask);
+    return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask, true);
 }
 
 /* Boot the IOP, or adopt the session of one a previous stage left running. Such
@@ -879,7 +1123,48 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
     }
 
     rtk->timeout_usec = timeout_usec;
-    return rtkit_boot_internal(rtk, timeout_usec, false, 0);
+    return rtkit_boot_internal(rtk, timeout_usec, false, 0, true);
+}
+
+/*
+ * The last start was warm and ended in a firmware crash before any IOP power report, with no
+ * buffer granted by this start: nothing of this session is lost if the IOP is reset.
+ */
+bool rtkit_crashed_in_warm_start(const rtkit_dev_t *rtk)
+{
+    return rtk->crashed && rtk->inherited && !rtk->iop_power_reported &&
+           !rtkit_has_owned_buffers(rtk);
+}
+
+/* The last start failed because the firmware sent no HELLO: it never answered at all. */
+bool rtkit_no_hello(const rtkit_dev_t *rtk)
+{
+    return rtk->no_hello;
+}
+
+#define RTKIT_SILENT_GRACE_US (500 * 1000)
+
+/*
+ * For a caller that would restart an IOP that went quiet: the last start got HELLO, then its IOP
+ * power wait timed out with nothing at all read during it, and nothing arrives in the mailbox for
+ * another 0.5 s either. The mailbox is only looked at, never read, so a late message stays queued
+ * and nothing is handled (no buffer granted) on the way to a restart. Only the caller that asks
+ * pays for the wait; a failed boot itself is unchanged.
+ */
+bool rtkit_silent_after_power_wait(rtkit_dev_t *rtk)
+{
+    if (!rtk->iop_wait_silent)
+        return false;
+
+    u64 timeout = timeout_calculate(RTKIT_SILENT_GRACE_US);
+    while (!timeout_expired(timeout)) {
+        if (rtkit_can_recv(rtk)) {
+            rtkit_printf("IOP sent a message after its power wait; not silent\n");
+            rtk->iop_wait_silent = false;
+            return false;
+        }
+    }
+    return !rtk->crashed;
 }
 
 u32 rtkit_get_timeout(rtkit_dev_t *rtk)
@@ -963,39 +1248,6 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
             rtkit_printf("IOP died during shutdown\n");
             return false;
         }
-    }
-
-    return true;
-}
-
-/*
- * Stop the IOP sending syslog, ioreport and oslog traffic to the AP while the
- * IOP itself keeps running, for a next stage that uses the coprocessor without
- * servicing its mailbox.
- */
-bool rtkit_quiesce_ap(rtkit_dev_t *rtk)
-{
-    struct rtkit_message msg;
-    int ret;
-
-    if (rtk->crashed)
-        return false;
-
-    while ((ret = rtkit_recv(rtk, &msg)) > 0)
-        rtkit_printf("dropping message to non-system endpoint 0x%02x before AP quiesce: %lx\n",
-                     msg.ep, msg.msg);
-    if (ret < 0 || !rtkit_quiesce_ap_power(rtk, RTKIT_POWER_QUIESCED))
-        return false;
-
-    /* Acknowledge anything the IOP sent along with the transition. */
-    u64 timeout = timeout_calculate(50000);
-    while (!timeout_expired(timeout)) {
-        ret = rtkit_recv(rtk, &msg);
-        if (ret < 0)
-            return false;
-        if (ret > 0)
-            rtkit_printf("dropping message to non-system endpoint 0x%02x after AP quiesce: %lx\n",
-                         msg.ep, msg.msg);
     }
 
     return true;

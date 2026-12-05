@@ -11,6 +11,7 @@
 
 #include "sptm_virt_s2r_soc.h"
 #include "adt.h"
+#include "smp_asm.h"
 #include "string.h"
 #include "utils.h"
 
@@ -78,10 +79,10 @@ static int s2r_by_phandle(const void *adt, int parent, u32 phandle, bool grandch
 
 static void s2r_add_link(struct s2r_soc *out, const void *adt, int node)
 {
-    if (out->n_link >= S2R_LINK_NODES)
+    const char *name = adt_get_name(adt, node);
+    if (!name || out->n_link >= S2R_LINK_NODES)
         return;
     char *p = out->link_paths[out->n_link++];
-    const char *name = adt_get_name(adt, node);
     size_t n = strlen(name);
     if (n > sizeof(out->link_paths[0]) - sizeof("/arm-io/"))
         n = sizeof(out->link_paths[0]) - sizeof("/arm-io/");
@@ -164,8 +165,8 @@ static int s2r_trace_cpus(const void *adt, struct s2r_soc *out)
     {
         u32 id;
         u64 reg[2];
-        if (ADT_GETPROP(adt, node, "cpu-id", &id) != sizeof(id) || id >= 32 || (seen & BIT(id)) ||
-            ADT_GETPROP_ARRAY(adt, node, "cpu-impl-reg", reg) != sizeof(reg) ||
+        if (ADT_GETPROP(adt, node, "cpu-id", &id) != sizeof(id) || id >= MAX_CPUS ||
+            (seen & BIT(id)) || ADT_GETPROP_ARRAY(adt, node, "cpu-impl-reg", reg) != sizeof(reg) ||
             s2r_trace_add(reg[0], reg[1], "cpu-impl", false, out) < 0)
             return -1;
         seen |= BIT(id);
