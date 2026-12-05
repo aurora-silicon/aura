@@ -23,7 +23,6 @@
  * cache and background work after a warm reboot; Linux allows every I/O command 30 s.
  */
 #define NVME_WRITE_TIMEOUT    30000000
-#define NVME_ENABLE_TIMEOUT   5000000
 #define NVME_SHUTDOWN_TIMEOUT 5000000
 #define NVME_SUSPEND_TIMEOUT  35000 /* macOS's, from its console */
 #define NVME_QUEUE_SIZE       64
@@ -33,6 +32,16 @@ static u32 nvme_cmd_timeout_us = NVME_TIMEOUT;
 /* NVMe Base Specification 2.0, 3.1.4.1: CAP.MPSMIN, the smallest host memory page size. */
 #define NVME_CAP        0x00
 #define NVME_CAP_MPSMIN GENMASK(51, 48)
+/*
+ * CAP.TO: the controller's reported worst-case time to set CSTS.RDY after CC.EN transitions
+ * from 0 to 1, in 500 ms units (NVMe Base Specification 2.0, 3.1.4.1). Honor CAP.TO while
+ * keeping at least the previous 5 s floor and clamping at 60 s so an invalid value cannot hang
+ * boot.
+ */
+#define NVME_CAP_TO             GENMASK(31, 24)
+#define NVME_CAP_TO_UNIT_US     500000
+#define NVME_ENABLE_TIMEOUT_MIN 5000000
+#define NVME_ENABLE_TIMEOUT_MAX 60000000
 
 #define NVME_CC 0x14
 /* 3.1.4.5: CC.MPS, host memory page size 2^(12 + MPS); PRP entries use it (4.1.1). */
@@ -294,13 +303,21 @@ static bool nvme_ctrl_disable(void)
 
 static bool nvme_ctrl_enable(void)
 {
-    u64 timeout = timeout_calculate(NVME_ENABLE_TIMEOUT);
+    u32 cap_to = FIELD_GET(NVME_CAP_TO, nvme_read64_lo_hi(nvme_base + NVME_CAP));
+    u32 wait_us =
+        min(max(cap_to * NVME_CAP_TO_UNIT_US, NVME_ENABLE_TIMEOUT_MIN), NVME_ENABLE_TIMEOUT_MAX);
+    u64 start = get_ticks();
+    u64 timeout = timeout_calculate(wait_us);
 
     mask32(nvme_base + NVME_CC, NVME_CC_SHN, NVME_CC_EN);
     while (!(read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY) && !timeout_expired(timeout))
         nvme_poll_syslog();
 
-    return read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY;
+    bool ready = read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY;
+    printf("nvme: CAP.TO %u (%u ms): CSTS.RDY %s after %lu ms (wait up to %u ms)\n", cap_to,
+           cap_to * (NVME_CAP_TO_UNIT_US / 1000), ready ? "set" : "not set",
+           ticks_to_usecs(get_ticks() - start) / 1000, wait_us / 1000);
+    return ready;
 }
 
 static bool nvme_ctrl_shutdown(void)
@@ -510,36 +527,185 @@ static bool nvme_will_hand_on_live(void)
  * keep the SART entries, then power ANS and the PCIe block it runs on off. Every later stage that
  * needs it starts it again with nvme_ans_power_on(). The firmware resumes from what it saves at
  * the idle. On T6050 the controller step is macOS's suspend shutdown (traced); elsewhere it is
- * disabled, as M1-M3 do.
+ * the normal shutdown, then the disable, as iBoot hands ANS on and as M1-M3 do.
+ *
+ * The normal shutdown comes first even when this stage only read. Without it the firmware does
+ * its shutdown work under the idle, and the idle can find commands still open: on a J773g
+ * (T8132), 14 of 57 1.0.0b13 Stage 1 boots, which only read, had the firmware crash in the idle
+ * with commands open and no shutdown seen (4) or not acknowledge the idle within its 5 s (10;
+ * the others took up to 5.1 s), and the next stage could not start ANS again. iBoot had shut the
+ * controller down normally and disabled it on every one of those boots (CC.SHN normal, CC.EN
+ * clear at entry).
  */
 static bool nvme_ans_power_off(void)
 {
     if (!nvme_own_rtkit())
         return false;
+    u64 t_start = get_ticks();
     if (chip_id == T6050) {
         if ((read32(nvme_base + NVME_CC) & NVME_CC_EN) && !nvme_ctrl_suspend())
             printf("nvme: controller suspend timed out\n");
     } else if (read32(nvme_base + NVME_CC) & NVME_CC_EN) {
-        /*
-         * T8142: the firmware's context is saved by the normal shutdown, which an adopted
-         * session's idle (its RTKit started elsewhere) may not acknowledge before the stop.
-         */
-        if ((nvme_wrote || chip_id == T8142) && !nvme_ctrl_shutdown())
+        if (!nvme_ctrl_shutdown())
             printf("nvme: controller shutdown timed out\n");
         if (!nvme_ctrl_disable())
             printf("nvme: controller disable timed out\n");
     }
     nvme_sart_saved_cnt = sart_get_entries(nvme_sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
+    u64 t_ctrl = get_ticks();
     if (!rtkit_idle(nvme_rtkit)) {
         printf("nvme: ANS didn't acknowledge idle, stopping it anyway\n");
         asc_cpu_stop(nvme_asc);
     }
+    u64 t_idle = get_ticks();
     if (pcie_ans_power_off()) {
         printf("nvme: couldn't power ANS off; it stays down until a reboot\n");
         return false;
     }
-    printf("nvme: ANS powered off, %d SART entries kept\n", nvme_sart_saved_cnt);
+    printf("nvme: ANS powered off, %d SART entries kept (controller %lu ms, idle %lu ms)\n",
+           nvme_sart_saved_cnt, ticks_to_msecs(t_ctrl - t_start), ticks_to_msecs(t_idle - t_ctrl));
     return true;
+}
+
+/* Post-M4, ANS off: power, the SART entries back, then the firmware's start after a power loss. */
+/*
+ * Discard what an earlier owner left in the receive mailbox before the run bit: the warm start's
+ * handshake would read it in place of the firmware's HELLO.
+ */
+static void nvme_ans_drain(void)
+{
+    struct asc_message msg;
+    u32 count = 0;
+
+    asc_i2a_enable(nvme_asc, true);
+    while (count < 256 && asc_recv(nvme_asc, &msg)) {
+        if (count < 4)
+            printf("nvme: stale ANS message: 0x%lx ep 0x%x\n", msg.msg0, msg.msg1);
+        count++;
+    }
+    if (count)
+        printf("nvme: discarded %u stale ANS message%s\n", count, count == 1 ? "" : "s");
+}
+
+/* The firmware's start after a power loss: the run bit, then the HELLO it sends unasked. */
+static bool nvme_ans_start_warm(void)
+{
+    if (!rtkit_boot_warm(nvme_rtkit, BIT(0))) {
+        printf("nvme: no warm handshake (CPU status 0x%x)\n", asc_cpu_status(nvme_asc));
+        return false;
+    }
+    if (poll32(nvme_base + NVME_BOOT_STATUS, 0xffffffff, NVME_BOOT_STATUS_OK, USEC_PER_SEC) < 0) {
+        printf("nvme: BOOT_STATUS 0x%x after the handshake\n",
+               read32(nvme_base + NVME_BOOT_STATUS));
+        return false;
+    }
+    return true;
+}
+
+/*
+ * The firmware's power report may come late after a start from a reset, as after a power loss
+ * (rtkit_boot_warm()); a start that says HELLO and never reports fails rather than hanging.
+ */
+#define NVME_ANS_COLD_TIMEOUT_US (6 * USEC_PER_SEC)
+
+/* The normal RTKit start, for a reset ANS: the run bit, INIT, then HELLO. */
+static bool nvme_ans_start_cold(void)
+{
+    if (!rtkit_boot_timed(nvme_rtkit, NVME_ANS_COLD_TIMEOUT_US)) {
+        printf("nvme: no cold handshake (CPU status 0x%x)\n", asc_cpu_status(nvme_asc));
+        return false;
+    }
+    if (poll32(nvme_base + NVME_BOOT_STATUS, 0xffffffff, NVME_BOOT_STATUS_OK, USEC_PER_SEC) < 0) {
+        printf("nvme: BOOT_STATUS 0x%x after the handshake\n",
+               read32(nvme_base + NVME_BOOT_STATUS));
+        return false;
+    }
+    return true;
+}
+
+/* The last failed start said HELLO and then went quiet (nvme_ans_silent()). */
+static bool nvme_ans_went_quiet;
+/* nvme_ans_reset_for_start() got as far as stopping ANS's CPU. */
+static bool nvme_ans_stopped_for_reset;
+
+/*
+ * Stop ANS's CPU and reset ANS alone through PMGR, after a power cycle of ANS and its PCIe block
+ * when asked, then put the SART entries back and take a fresh RTKit instance for the next start.
+ * A start that got far enough to grant the firmware buffers keeps them, as rtkit_free() does,
+ * and isn't retried.
+ */
+static bool nvme_ans_reset_for_start(bool power_cycle)
+{
+    if (rtkit_has_owned_buffers(nvme_rtkit)) {
+        printf("nvme: the failed start granted ANS buffers; not starting it again\n");
+        return false;
+    }
+    /* Last look before the stop discards the mailbox: a quiet firmware that spoke isn't reset. */
+    if (nvme_ans_went_quiet && rtkit_can_recv(nvme_rtkit)) {
+        printf("nvme: ANS sent a message before its reset; not resetting it\n");
+        return false;
+    }
+    /*
+     * The CPU is stopped right after that look, and only then is the mailbox drained
+     * (rtkit_stop()): nothing it sent before the stop is dropped without being looked at.
+     */
+    asc_cpu_stop(nvme_asc);
+    nvme_ans_stopped_for_reset = true;
+    if (rtkit_can_recv(nvme_rtkit))
+        printf("nvme: ANS sent a message as it was stopped; resetting it\n");
+    rtkit_stop(nvme_rtkit);
+    rtkit_free(nvme_rtkit);
+    nvme_rtkit = NULL;
+    if (power_cycle && (pcie_ans_power_off() || pcie_ans_power_on())) {
+        printf("nvme: couldn't power-cycle ANS\n");
+        return false;
+    }
+
+    u32 before = asc_cpu_status(nvme_asc);
+    int ret = pmgr_reset_held(nvme_die, "ANS");
+    /* Some machines call it ANS2, as nvme_ans_sleep_and_reset() notes. */
+    if (ret)
+        ret = pmgr_reset_held(nvme_die, "ANS2");
+    printf("nvme: ANS reset%s: CPU status 0x%x before, 0x%x after\n", ret ? " FAILED" : "", before,
+           asc_cpu_status(nvme_asc));
+    if (ret)
+        return false;
+    nvme_ans_drain();
+    if (!sart_set_entries(nvme_sart, nvme_sart_saved, nvme_sart_saved_cnt)) {
+        printf("nvme: couldn't restore the %d SART entries\n", nvme_sart_saved_cnt);
+        return false;
+    }
+
+    nvme_rtkit = rtkit_init("nvme", nvme_asc, NULL, NULL, nvme_sart, false);
+    return nvme_rtkit != NULL;
+}
+
+/*
+ * A failed start that got no HELLO at all, or HELLO and then nothing at all: no message of any
+ * kind during its IOP power wait, nor in the short grace after it (seen on the J713 with CPU
+ * status 0x6e), or a warm start that crashed before its power report with nothing granted
+ * (rtkit_crashed_in_warm_start()): a crashed firmware isn't resuming. A firmware that reported a
+ * power state, sent anything else, or got as far as BOOT_STATUS may be resuming (NAND work around
+ * these transitions, a slow power report) and isn't reset under it.
+ */
+static bool nvme_ans_silent(void)
+{
+    if (!nvme_rtkit)
+        return false;
+    bool no_hello = rtkit_no_hello(nvme_rtkit);
+    nvme_ans_went_quiet = !no_hello && rtkit_silent_after_power_wait(nvme_rtkit);
+    if (no_hello || nvme_ans_went_quiet)
+        return true;
+    /*
+     * A warm start that crashed before its power report (J773g, 1 boot in 7: HELLO, the endpoint
+     * map, then an IOP crash with CPU status 0x68) never comes back by itself, and nothing of the
+     * session is lost by a reset: it holds no queue and no buffer this start granted.
+     */
+    if (rtkit_crashed_in_warm_start(nvme_rtkit)) {
+        printf("nvme: ANS crashed in its warm start, before reporting power\n");
+        return true;
+    }
+    return false;
 }
 
 /*
@@ -569,15 +735,6 @@ static bool nvme_ans_cold_reset(void)
     return false;
 }
 
-/*
- * Post-M4, ANS off: power and the SART entries back, then ONE start chosen from the state the last
- * owner left, read once with the block powered and before the firmware runs: RUN and CSTS.CFS.
- * A stopped ANS with a fatal controller (a J604 Stage 2 after a warm reboot read CSTS 0x2 with
- * RUN=0, and a warm start then got no HELLO) goes straight to the cold start after a PMGR reset
- * when its type takes one. Anything else gets the warm start every good boot took, with its 1 s
- * HELLO wait. No HELLO there is the same state seen through the handshake: on an ANS that takes a
- * cold reset the warm start is undone and the cold start follows once. Nothing else is retried.
- */
 static bool nvme_ans_cold_started;
 
 static void nvme_ans_log_state(const char *when)
@@ -585,72 +742,6 @@ static void nvme_ans_log_state(const char *when)
     printf("nvme: %s: RUN=%d CC=0x%x CSTS=0x%x BOOT_STATUS=0x%x\n", when, asc_cpu_running(nvme_asc),
            read32(nvme_base + NVME_CC), read32(nvme_base + NVME_CSTS),
            read32(nvme_base + NVME_BOOT_STATUS));
-}
-
-/*
- * Discard what an earlier owner left in the receive mailbox before the run bit: the warm start's
- * handshake would read it in place of the firmware's HELLO.
- */
-static void nvme_ans_drain(void)
-{
-    struct asc_message msg;
-    u32 count = 0;
-
-    asc_i2a_enable(nvme_asc, true);
-    while (count < 256 && asc_recv(nvme_asc, &msg)) {
-        if (count < 4)
-            printf("nvme: stale ANS message: 0x%lx ep 0x%x\n", msg.msg0, msg.msg1);
-        count++;
-    }
-    if (count)
-        printf("nvme: discarded %u stale ANS message%s\n", count, count == 1 ? "" : "s");
-}
-
-/* After power-on: the firmware's start, cold after a PMGR reset or warm, then its boot status. */
-static bool nvme_ans_boot(bool cold)
-{
-    if (cold) {
-        /* Linux's ps_ans; the ADT may call the device ANS2. */
-        pmgr_reset(nvme_die, "ANS");
-        pmgr_reset(nvme_die, "ANS2");
-    }
-    nvme_ans_drain();
-    if (!sart_set_entries(nvme_sart, nvme_sart_saved, nvme_sart_saved_cnt)) {
-        printf("nvme: couldn't restore the %d SART entries\n", nvme_sart_saved_cnt);
-        return false;
-    }
-    if (!nvme_rtkit && !(nvme_rtkit = rtkit_init("nvme", nvme_asc, NULL, NULL, nvme_sart, false)))
-        return false;
-    if (!(cold ? rtkit_boot_wait(nvme_rtkit) : rtkit_boot_warm(nvme_rtkit, BIT(0)))) {
-        printf("nvme: no %s handshake (CPU status 0x%x)\n", cold ? "cold" : "warm",
-               asc_cpu_status(nvme_asc));
-        return false;
-    }
-    if (poll32(nvme_base + NVME_BOOT_STATUS, 0xffffffff, NVME_BOOT_STATUS_OK, USEC_PER_SEC) < 0) {
-        printf("nvme: BOOT_STATUS 0x%x after the handshake\n",
-               read32(nvme_base + NVME_BOOT_STATUS));
-        return false;
-    }
-    return true;
-}
-
-/* Undo a start that failed (CPU stopped, its mail dropped, power off), then the cold start. */
-static bool nvme_ans_restart_cold(const char *why)
-{
-    nvme_ans_log_state(why);
-    if (nvme_rtkit) {
-        /* A failed handshake can own buffers: rtkit_free() keeps those, and they stay. */
-        rtkit_stop(nvme_rtkit);
-        rtkit_free(nvme_rtkit);
-        nvme_rtkit = NULL;
-    } else {
-        asc_cpu_stop(nvme_asc);
-    }
-    if (pcie_ans_power_off())
-        printf("nvme: couldn't power ANS off before the cold start\n");
-    printf("nvme: ANS cold start after a PMGR reset\n");
-    nvme_ans_cold_started = true;
-    return !pcie_ans_power_on() && nvme_ans_boot(true);
 }
 
 static bool nvme_ans_started(void)
@@ -662,31 +753,80 @@ static bool nvme_ans_started(void)
     return true;
 }
 
+/*
+ * Post-M4, ANS off: power, the SART entries back, then the firmware's start after a power loss.
+ *
+ * Read RUN and CSTS.CFS once right after power-on, before the firmware runs: a stopped ANS with a
+ * fatal controller on an ANS type that takes a cold reset (a J604 Stage 2 after a warm reboot read
+ * CSTS 0x2 with RUN=0) goes straight to a cold start after a PMGR reset. Otherwise, start warm and
+ * fall back to main's guarded reset/power-cycle path: a firmware whose CPU was stopped without a
+ * reset since it last ran sends no HELLO after the run bit, then or later, and the state survives
+ * warm reboots. Such a start is made again from a reset ANS, warm and then cold: first after a
+ * reset of ANS alone, then after a power cycle of ANS and its PCIe block as well. Only a start
+ * that got no HELLO, HELLO and no power report at all, or crashed in its warm start before
+ * reporting power is made again.
+ */
 static bool nvme_ans_power_on(void)
 {
-    bool cold_reset = nvme_ans_cold_reset(), fatal, ok;
+    bool ok = !pcie_ans_power_on();
 
     nvme_ans_cold_started = false;
-    if (pcie_ans_power_on()) {
+    nvme_ans_went_quiet = false;
+    if (!ok)
         printf("nvme: couldn't power ANS on\n");
-        goto failed;
+    if (ok) {
+        bool fatal = !asc_cpu_running(nvme_asc) && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS);
+
+        if (fatal && nvme_ans_cold_reset()) {
+            nvme_ans_log_state("stopped and fatal at power-on, cold start after a PMGR reset");
+            nvme_ans_cold_started = true;
+            if (nvme_ans_reset_for_start(false) && nvme_ans_start_cold())
+                return nvme_ans_started();
+            nvme_ans_log_state("start failed");
+            printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
+            return false;
+        }
+        nvme_ans_drain();
     }
-    fatal = !asc_cpu_running(nvme_asc) && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS);
-    if (cold_reset && fatal) {
-        nvme_ans_log_state("stopped and fatal at power-on, cold start after a PMGR reset");
-        nvme_ans_cold_started = true;
-        ok = nvme_ans_boot(true);
-    } else {
-        ok = nvme_ans_boot(false);
-        if (!ok && cold_reset)
-            ok = nvme_ans_restart_cold("warm start failed");
+    if (ok && !(ok = sart_set_entries(nvme_sart, nvme_sart_saved, nvme_sart_saved_cnt)))
+        printf("nvme: couldn't restore the %d SART entries\n", nvme_sart_saved_cnt);
+    if (!ok) {
+        printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
+        return false;
     }
-    if (ok)
-        return nvme_ans_started();
-failed:
-    nvme_ans_log_state("start failed");
-    printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
-    return false;
+
+    bool started = nvme_ans_start_warm();
+    for (int attempt = 0; !started && attempt < 2; attempt++) {
+        if (!nvme_ans_silent()) {
+            printf("nvme: ANS answered but didn't finish its start; not resetting it\n");
+            break;
+        }
+        printf("nvme: ANS didn't start from off (CPU status 0x%x); %s\n", asc_cpu_status(nvme_asc),
+               attempt ? "power-cycling and resetting it" : "resetting it");
+        if (!nvme_ans_reset_for_start(attempt > 0))
+            break;
+        started = nvme_ans_start_warm();
+        if (!started) {
+            if (!nvme_ans_silent()) {
+                printf("nvme: ANS answered but didn't finish its start; not resetting it\n");
+                break;
+            }
+            printf("nvme: no warm start after the reset; starting ANS cold\n");
+            if (!nvme_ans_reset_for_start(false))
+                break;
+            started = nvme_ans_start_cold();
+            if (started)
+                nvme_ans_cold_started = true;
+        }
+        if (started)
+            printf("nvme: ANS started from a reset\n");
+    }
+    if (!started) {
+        nvme_ans_log_state("start failed");
+        printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
+        return false;
+    }
+    return nvme_ans_started();
 }
 
 /* A write or flush, timed: the Stage 1 log then shows how close a marker spend came. */
@@ -704,6 +844,118 @@ static bool nvme_exec_io_write(struct nvme_command *cmd, const char *what)
 bool nvme_io_failed(void)
 {
     return nvme_reboot_required || ioq.failed || adminq.failed;
+}
+
+/* Nothing at all arrives in ANS's mailbox for this long; it is only looked at, never read. */
+static bool nvme_ans_mailbox_stays_empty(u32 usec)
+{
+    u64 timeout = timeout_calculate(usec);
+
+    while (!timeout_expired(timeout))
+        if (rtkit_can_recv(nvme_rtkit))
+            return false;
+    return true;
+}
+
+#define NVME_ANS_RESET_GRACE_US (500 * 1000)
+
+/*
+ * One failed start of ANS running from iBoot, made again from a reset: only when the firmware sent
+ * no HELLO, or HELLO and then nothing at all, the start granted it no buffers, and nothing arrives
+ * in the mailbox for another 0.5 s (a late HELLO stays queued and stops the reset; a start that
+ * went quiet already had that grace in rtkit_silent_after_power_wait()). Without this the boot
+ * stops with NVMe down, and the reboot that follows resets ANS as well.
+ */
+static bool nvme_ans_running_may_reset(void)
+{
+    if (!nvme_ans_silent()) {
+        printf("nvme: ANS answered but didn't finish its start; not resetting it\n");
+        return false;
+    }
+    if (rtkit_has_owned_buffers(nvme_rtkit)) {
+        printf("nvme: the failed start granted ANS buffers; not starting it again\n");
+        return false;
+    }
+    if (!nvme_ans_went_quiet && !nvme_ans_mailbox_stays_empty(NVME_ANS_RESET_GRACE_US)) {
+        printf("nvme: ANS sent a message after its failed start; not resetting it\n");
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Post-M4, ANS running from iBoot: its one RTKit handshake, with the IOP power report bounded as a
+ * start from off has it, so a firmware that says HELLO and then nothing fails rather than hangs.
+ *
+ * A start that nvme_ans_running_may_reset() lets go again is made from a reset of ANS alone, cold,
+ * as iBoot starts it at every boot, then once more after a power cycle of ANS and its PCIe block
+ * (nvme_ans_reset_for_start(), with iBoot's SART entries put back). A cold start asks this stage
+ * for new buffers, so nothing iBoot gave the firmware is used after the reset. *reset_taken says
+ * whether ANS's CPU was stopped for a reset: a failure after that keeps the queues and needs a
+ * reboot. A session that started from a reset is handed on as one that came running, like
+ * iBoot's, which was also started cold.
+ */
+static bool nvme_ans_boot_running(bool *reset_taken)
+{
+    *reset_taken = false;
+#ifdef NVME_TEST_RUNNING_FALLBACK
+    /*
+     * Test builds only: the reset path on a healthy ANS. No handshake; iBoot's session is idled
+     * instead, and reset only once the firmware acknowledged the idle.
+     */
+    printf("nvme: test build: idling running ANS instead of its handshake\n");
+    if (!rtkit_idle(nvme_rtkit)) {
+        printf("nvme: test build: ANS didn't acknowledge idle; not resetting it\n");
+        return false;
+    }
+    bool started = false;
+#else
+    bool started = rtkit_boot_bounded(nvme_rtkit, NVME_ANS_COLD_TIMEOUT_US);
+#endif
+    if (started) {
+        nvme_boot_ticks = get_ticks();
+        if (poll32(nvme_base + NVME_BOOT_STATUS, 0xffffffff, NVME_BOOT_STATUS_OK, USEC_PER_SEC) <
+            0) {
+            printf("nvme: ANS did not boot correctly.\n");
+            return false;
+        }
+        return true;
+    }
+#ifndef NVME_TEST_RUNNING_FALLBACK
+    if (!nvme_ans_running_may_reset())
+        return false;
+#endif
+
+    /* iBoot's entries, put back after each reset; never reported as ANS powered off. */
+    nvme_sart_saved_cnt = sart_get_entries(nvme_sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
+    for (int attempt = 0; attempt < 2; attempt++) {
+        printf("nvme: running ANS didn't start (CPU status 0x%x); %s\n", asc_cpu_status(nvme_asc),
+               attempt ? "power-cycling and resetting it" : "resetting it");
+        if (attempt && !nvme_ans_running_may_reset())
+            break;
+        /* Last look just before the stop, which would discard a late HELLO. */
+        if (rtkit_can_recv(nvme_rtkit)) {
+            printf("nvme: ANS sent a message before its reset; not resetting it\n");
+            break;
+        }
+        /* nvme_ans_reset_for_start() looks once more, right before its stop, for both cases. */
+        nvme_ans_went_quiet = true;
+        nvme_ans_stopped_for_reset = false;
+        bool reset = nvme_ans_reset_for_start(attempt > 0);
+        *reset_taken = *reset_taken || nvme_ans_stopped_for_reset;
+        if (!reset)
+            break;
+        if (nvme_ans_start_cold()) {
+            nvme_boot_ticks = get_ticks();
+            /* The snapshot was for the resets only: ANS runs, and only a power-off saves it. */
+            nvme_sart_saved_cnt = 0;
+            printf("nvme: ANS started from a reset\n");
+            return true;
+        }
+    }
+    nvme_sart_saved_cnt = 0;
+    printf("nvme: ANS didn't start from a reset; reboot required\n");
+    return false;
 }
 
 bool nvme_init(void)
@@ -884,6 +1136,13 @@ bool nvme_init(void)
         /* An older stage's running session is shut down first, as that stage should have. */
         if ((earlier && !nvme_ans_power_off()) || !nvme_ans_power_on())
             goto out_preserve;
+    } else if (nvme_type == NVME_T8132 && !nvme_secure_regs) {
+        bool reset_taken;
+        if (!nvme_ans_boot_running(&reset_taken)) {
+            if (reset_taken)
+                goto out_preserve;
+            goto out_shutdown;
+        }
     } else {
         if (!rtkit_boot(nvme_rtkit))
             goto out_rtkit;
@@ -954,13 +1213,16 @@ setup_controller:
          * After a warm start from off the firmware can report BOOT_STATUS OK and still never bring
          * the controller ready, with CSTS.CFS set (J604 Stage 2 parked with CC 0x470000, CSTS 0x2).
          * That is the fatal state read late: on an ANS that takes a cold reset, act on it once
-         * with the cold start after a PMGR reset, unless this start was already cold. Nothing
-         * was queued yet.
+         * with a power cycle, PMGR reset, and cold start, unless this start was already cold.
+         * Nothing was queued yet.
          */
         if (from_off && nvme_type == NVME_T8132 && !nvme_secure_regs && !nvme_ans_cold_started &&
             nvme_ans_cold_reset() && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS)) {
             nvme_ctrl_disable();
-            if (!nvme_ans_restart_cold("controller fatal after a start from off"))
+            nvme_ans_log_state("controller fatal after a start from off");
+            nvme_ans_went_quiet = false;
+            nvme_ans_cold_started = true;
+            if (!nvme_ans_reset_for_start(true) || !nvme_ans_start_cold())
                 goto out_preserve;
             nvme_ans_started();
             goto setup_controller;

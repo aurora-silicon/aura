@@ -18,7 +18,7 @@ def test_isp_reservation_no_space(tmp_path):
     firmware = definition("static int dt_reserve_asc_segments_at(") + "\n" + \
         definition("static int dt_reserve_asc_segments(") + "\n" + \
         definition("static int dt_reserve_asc_firmware(")
-    heap = definition("static int dt_set_isp_fwdata(void)")
+    heap = "/* Without placeholders the ISP node is the one the isp alias names. */\nstatic int dt_isp_node(void) { return fdt_path_offset(dt, \"isp\"); }\n" + definition("static int dt_set_isp_fwdata(void)")
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -33,7 +33,7 @@ typedef uint32_t u32;
 #define T8132 0x8132
 /* Only the dram_only segment filter reads properties this way. */
 #define ADT_GETPROP(a, n, k, v) ((size_t)0)
-static u32 chip_id;
+__attribute__((unused)) static u32 chip_id;
 static unsigned int mappings, links;
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 /* Stub: placeholder-based ISP handoff isn't exercised here. */
@@ -43,6 +43,7 @@ __attribute__((unused)) static int dt_fill_isp_placeholders(int node, bool req)
 #define V13_5 0
 #define V13_6_1 1
 #define bail(...) do { return -1; } while (0)
+static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
 struct fw_version_info { int version; };
 static struct fw_version_info os_firmware = {0}, fw_versions[2];
 #define PACKED __attribute__((packed))

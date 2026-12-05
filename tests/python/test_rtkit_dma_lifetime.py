@@ -59,6 +59,8 @@ typedef struct {
     u64 dva_base;
     struct rtkit_buffer syslog_bfr, crashlog_bfr, ioreport_bfr, oslog_bfr;
 } rtkit_dev_t;
+/* The session's DART translates 36 bits here, as a two-table stream does. */
+static u64 rtkit_iova_mask(const rtkit_dev_t *rtk) { return IOVA_MASK; }
 static bool fail_tlbi, reject_map, fail_iova, fail_sart_add, fail_sart_remove;
 static unsigned allocations, physical_frees, owner_frees, iova_allocs, iova_frees;
 static unsigned writes, polls, published, unmapped, sart_adds, sart_removes;
