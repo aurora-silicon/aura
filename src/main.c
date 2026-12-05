@@ -78,6 +78,16 @@ void get_device_info(void)
         printf("No chosen node!\n");
     }
 
+#ifdef ESP_STAGE2
+    /*
+     * A production ESP Stage 2 boot must publish the layout so Linux can
+     * hibernate, without a test payload line. hib=0 in the payload turns it
+     * off. The layout is still refused later if this chip or this placement
+     * cannot have it. Stage 1 keeps its policy: no layout unless asked.
+     */
+    kboot_request_hibernate_layout(true);
+#endif
+
     printf("\n");
 }
 
@@ -333,18 +343,9 @@ static void j873g_debugport_check(void)
 
 static void j873g_run_proxy(void)
 {
-    u32 model_len = 0, target_len = 0;
-    const char *model = adt_getprop(adt, 0, "model", &model_len);
-    const char *target = adt_getprop(adt, 0, "target-type", &target_len);
-
-    if (board_id != 0x24 || !model || model_len != sizeof("Mac18,5") ||
-        memcmp(model, "Mac18,5", sizeof("Mac18,5")) || !target || target_len != sizeof("J873g") ||
-        memcmp(target, "J873g", sizeof("J873g")))
-        panic("Unsupported T8152 board\n");
-
     /* Adopt firmware power and USB state. Only the qualified display route
      * may be initialized here; secondary CPUs remain parked for the proxy. */
-    printf("J873g: KIS bring-up with native SMP\n");
+    printf("T8152: bring-up with native SMP (board 0x%x)\n", board_id);
     mmu_init();
     wdt_disable();
     if (smp_init() < 0)
@@ -361,9 +362,10 @@ static void j873g_run_proxy(void)
     fb_display_logo();
     fb_set_active(true);
 #endif
-    /* What the J873 Linux device trees expect the loader to have done. */
+    /* What the T8152 Linux device trees expect the loader to have done. */
     j873_usb_prep();
     j873_n1_power();
+    j873_sdreader_power();
     j873_pcie_prep();
     printf("Initialization complete.\n");
 
@@ -541,10 +543,31 @@ next_stage:
 #endif
 
     /* Give the next stage of a trial boot the whole watchdog period. */
-    if (aura_trial_enabled() && wdt_arm_trial())
-        printf("WDT: could not arm the trial watchdog\n");
+    bool trial_armed = false;
+    if (aura_trial_enabled()) {
+        trial_armed = !wdt_arm_trial();
+        if (!trial_armed)
+            printf("WDT: could not arm the trial watchdog\n");
+    }
 #if defined(CHAINLOADING) && defined(ESP_STAGE2)
-    /* A plain boot's next stage brings its own watchdog: leave the hardware as Stage 2 found it. */
+    /*
+     * A resume from hibernation (hib=1) hands to a kernel that must unfreeze its own devices
+     * before it can pet a watchdog; a step that wedges there would otherwise wait for the power
+     * button. Keep WD2 armed in reset mode across the hand-off, as a trial boot does: the kernel's
+     * driver finds it running and keeps it fed on a good resume, and a wedged one resets instead.
+     * The layout is on by default and is not itself a resume; only hib=1 keeps the watchdog.
+     * A trial watchdog armed above already covers the hand-off: it is kept as it is, since a
+     * second arm that fails its readback would leave the watchdog disabled.
+     */
+    if (!trial_armed && kboot_hibernate_resume_boot()) {
+        if (wdt_arm_seconds(WDT_BOOT_SECONDS))
+            printf("WDT: could not arm the hibernation-resume watchdog\n");
+        else
+            printf("WDT: hibernation-resume watchdog armed until the kernel takes it (%u s)\n",
+                   WDT_BOOT_SECONDS);
+    }
+    /* A plain boot without hib=1 brings its own watchdog: leave the hardware as Stage 2 found it.
+     */
     else if (!aura_trial_enabled())
         wdt_disarm_boot();
 #endif

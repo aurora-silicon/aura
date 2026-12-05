@@ -97,25 +97,29 @@ int main(void)
         CHAINLOAD_HDR_MAGIC, CHAINLOAD_HDR_VERSION, CHAINLOAD_HDR_F_RUN_BASE, 0x4000, 0
     };
     memcpy(image + CHAINLOAD_HDR_OFFSET, &hdr, sizeof(hdr));
-    assert(chainload_run_footprint(image, sizeof(image), NULL) == sizeof(image));
+    assert(chainload_run_footprint(image, sizeof(image), CHAINLOAD_HDR_OFFSET, NULL) == sizeof(image));
     /* Even a complete header cannot describe bytes beyond the supplied file. */
-    assert(chainload_run_footprint(image, sizeof(image) - 1, NULL) == 0);
-    assert(chainload_run_footprint(image, CHAINLOAD_HDR_OFFSET + sizeof(hdr) - 1, NULL) == 0);
+    assert(chainload_run_footprint(image, sizeof(image) - 1, CHAINLOAD_HDR_OFFSET, NULL) == 0);
+    assert(chainload_run_footprint(image, CHAINLOAD_HDR_OFFSET + sizeof(hdr) - 1, CHAINLOAD_HDR_OFFSET, NULL) == 0);
     return 0;
 }
 '''
     compile_and_run(tmp_path, "chainload-header-file-bounds", harness)
 
 
-def test_chainload_places_images_around_t8140_firmware_ro(tmp_path):
+def placement_harness():
+    """The production chainload_image() in a modelled memory map, with the helpers its tests
+    share: everything but main()."""
     source = (REPO / "src/chainload.c").read_text()
     adt_h = (REPO / "src/adt.h").read_text()
     adt_defs = _between(adt_h, "#define ADT_FOREACH_CHILD", "#define ADT_FOREACH_PROPERTY") + \
         _between(adt_h, "struct adt_segment_ranges {", "#endif")
     bodies = function(source, "chainload_run_footprint") + "\n" + \
+        _between(source, "#define MH_MAGIC_64", "/*\n * A Mach-O aura") + \
+        function(source, "chainload_macho") + "\n" + \
         function(source, "chainload_meets_live_log") + "\n" + \
         function(source, "chainload_set_adt_range") + "\n" + function(source, "chainload_image")
-    harness = r'''
+    return r'''
 #define _GNU_SOURCE
 #include <assert.h>
 #include <stdarg.h>
@@ -134,6 +138,7 @@ typedef uint16_t u16;
 typedef uint8_t u8;
 _Static_assert(sizeof(u64) == 8, "production u64 ABI");
 #define SZ_16K (1 << 14)
+#define SZ_1M (1 << 20)
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 #define min(a, b) (((a) < (b)) ? (a) : (b))
 #define max(a, b) (((a) > (b)) ? (a) : (b))
@@ -173,7 +178,7 @@ static u64 FOOTPRINT = 0x410000UL;
 #define STUB_SIZE     64
 
 static struct boot_args cur_boot_args;
-static int chip_id, ro_status, adt_node = 1, setprop_ret;
+static int ro_status, adt_node = 1, setprop_ret;
 static u64 ram, home, ro_start, ro_end, live_heap, heap_next, sepfw[2];
 static u64 force_alloc, alloc_fail, allocs, frees, last_alloc;
 static u8 adt_buf[128];
@@ -365,7 +370,6 @@ static void map_ram(void)
 static void setup(int chip, u64 heap_used)
 {
     map_ram();
-    chip_id = chip;
     memset(&cur_boot_args, 0, sizeof(cur_boot_args));
     memset(&next_stage, 0, sizeof(next_stage));
     cur_boot_args.revision = 3;
@@ -892,7 +896,10 @@ static void inherited_dcp_needs_a_record_receiver(void)
     memcpy(image + CHAINLOAD_HDR_OFFSET, &hdr, sizeof(hdr));
     assert(chainload_image(image, sizeof(image), NULL, 0) == 0 && next_stage.entry);
 }
+'''
 
+def test_chainload_places_images_around_t8140_firmware_ro(tmp_path):
+    harness = placement_harness() + r'''
 /*
  * M3 (T8122, T6030, T6031): the panel DCP's __OS_LOG 0x120000 above stage 1's base and the next
  * coprocessor's right after it, both below top_of_kernel_data, as iBoot leaves them.
