@@ -272,6 +272,8 @@ struct state {
     u32 active_ports;
     /* The ADT node this controller last came up from, for pcie_reinit_after_sleep() */
     const char *up_path;
+    /* The OS brings its host back from a sleep itself (pcie_set_os_restores_hosts()) */
+    bool os_restores;
 };
 
 static struct state controllers[NUM_CONTROLLERS];
@@ -1131,6 +1133,25 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
     return 0;
 }
 
+/* For a stage done with a post-M4 ANS, which runs on the APCIe PHY: the PHY and ANS powered off. */
+static const char *pcie_ans_path(void)
+{
+    return adt_path_offset(adt, "/arm-io/apcie") >= 0 ? "/arm-io/apcie" : "/arm-io/apcie0";
+}
+
+/*
+ * Controllers whose storage half is cycled through PMGR gates (pcie_ans_ps())
+ * and whose GP/radio bring-up and sleep tables live on dedicated paths
+ * (j813_n1_prepare(), dt_set_t8142_sleep_apcie()) do not use the generic
+ * whole-block pcie_init_controller() sequence.
+ */
+static bool pcie_block_skips_generic_init(const char *path)
+{
+    int node = adt_path_offset(adt, path);
+
+    return node >= 0 && adt_is_compatible(adt, node, "apcie,t8142");
+}
+
 int pcie_init(void)
 {
     bool success = false;
@@ -1170,6 +1191,14 @@ int pcie_init(void)
         return ret;
     }
 
+    const char *primary = pcie_ans_path();
+    if (pcie_block_skips_generic_init(primary)) {
+        printf("pcie: %s (apcie,t8142) uses storage-gate and kernel handoff; skipping generic "
+               "init\n",
+               primary);
+        return 1;
+    }
+
     success |= pcie_init_controller(APCIE, "/arm-io/apcie", false, false) == 0;
     success |= pcie_init_controller(APCIE, "/arm-io/apcie0", false, false) == 0;
     success |= pcie_init_controller(APCIE_GE0, "/arm-io/apcie-ge0", false, false) == 0;
@@ -1190,6 +1219,23 @@ void pcie_set_os_restores_apcie(bool restores)
 }
 
 /*
+ * A host the OS parks and restores across a sleep itself (pcie_os_restores_host_fdt(): Linux's
+ * T6030 sleep controller names it in apple,pcie-host) is the OS's on the way back. Replaying this
+ * image's boot setup ahead of the OS's own wake gives it a complex in a state its sleep didn't
+ * leave, and on J516s the Mac cold-booted on every deep wake.
+ */
+void pcie_set_os_restores_hosts(void *dt)
+{
+    for (int i = 0; i < NUM_CONTROLLERS; i++) {
+        struct state *state = &controllers[i];
+
+        state->os_restores = state->up_path && pcie_os_restores_host_fdt(dt, state->up_path);
+        if (state->os_restores)
+            printf("pcie: the OS brings %s's host back from a sleep itself\n", state->up_path);
+    }
+}
+
+/*
  * Whether the ADT leaves a system sleep's PCIe bring-up to aura at all: an ANS without
  * nvme-secure-bar does not run on the APCIe block (before M4), so the OS is never handed the
  * APCIe tables for it. Known before kboot sets PCIe up, for the S2R mailbox's own check.
@@ -1207,20 +1253,22 @@ bool pcie_sleep_reinit_possible(void)
  * describes the complex, so if that setup brought a controller up, it has to run again before
  * the OS does: ANS's power domains first (pcie_init() runs at boot with them already on), then
  * the complex. Only controllers set up by pcie_init_controller() can be replayed; a SoC whose
- * PCIe came up another way (T6050) or whose ANS runs on the APCIe block never is.
+ * PCIe came up another way (T6050) or whose ANS runs on the APCIe block never is, and neither is
+ * a controller whose host the OS brings back itself (pcie_set_os_restores_hosts()).
  */
 bool pcie_needs_sleep_reinit(void)
 {
     bool up = false;
 
     for (int i = 0; i < NUM_CONTROLLERS; i++)
-        up |= controllers[i].up_path != NULL;
+        up |= controllers[i].up_path && !controllers[i].os_restores;
     return up && pcie_initialized && !pcie_os_restores_apcie && pcie_sleep_reinit_possible();
 }
 
 /*
- * pcie_needs_sleep_reinit()'s step: each controller that came up at boot, from the ADT node it
- * came up from, and nothing else. Every one of them must come up again.
+ * pcie_needs_sleep_reinit()'s step: each controller that came up at boot and isn't the OS's to
+ * bring back, from the ADT node it came up from, and nothing else. Every one of them must come up
+ * again.
  */
 int pcie_reinit_after_sleep(void)
 {
@@ -1229,7 +1277,7 @@ int pcie_reinit_after_sleep(void)
     for (int i = 0; i < NUM_CONTROLLERS; i++) {
         struct state *state = &controllers[i];
 
-        if (!state->up_path)
+        if (!state->up_path || state->os_restores)
             continue;
         count++;
         if (pcie_init_controller(i, state->up_path, false, true)) {
@@ -1241,12 +1289,6 @@ int pcie_reinit_after_sleep(void)
         return -1;
     pcie_initialized = true;
     return 0;
-}
-
-/* For a stage done with a post-M4 ANS, which runs on the APCIe PHY: the PHY and ANS powered off. */
-static const char *pcie_ans_path(void)
-{
-    return adt_path_offset(adt, "/arm-io/apcie") >= 0 ? "/arm-io/apcie" : "/arm-io/apcie0";
 }
 
 /*

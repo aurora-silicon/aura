@@ -4,7 +4,9 @@
 #include "adt.h"
 #include "aic.h"
 #include "aic_regs.h"
+#include "chainload.h"
 #include "cpu_regs.h"
+#include "ctxr_exec.h"
 #include "dockchannel_uart.h"
 #include "iodev.h"
 #include "malloc.h"
@@ -29,7 +31,12 @@
 #define CPU_REG_CLUSTER GENMASK(10, 8)
 #define CPU_REG_DIE     GENMASK(14, 11)
 
-#define SMP_SHARED __attribute__((section(".data.smp_shared")))
+/*
+ * State a core reads with its MMU off or uncached (start.S, the spin table, the S2R mailbox):
+ * its own 16 KiB pages, mapped uncached (memory.c), in .bss and not in the file. Everything here
+ * starts as zero (_start_c clears .bss) except what smp_shared_init() sets.
+ */
+#define SMP_SHARED __attribute__((section(".bss.smp_shared")))
 
 #define RVBAR_LOCK BIT(0)
 #define RVBAR_ADDR GENMASK(47, 12)
@@ -91,13 +98,13 @@ static int smp_alloc_stacks(void)
 }
 #endif
 
-static bool wfe_mode SMP_SHARED = false;
+static bool wfe_mode SMP_SHARED;
 
 static int target_cpu SMP_SHARED;
 static int cpu_nodes[MAX_CPUS];
 static struct spin_table spin_table_image[MAX_CPUS] SMP_SHARED;
 /* T8142 moves it out of the boot object (smp_t8142_block_init) */
-static struct spin_table *spin_table SMP_SHARED = spin_table_image;
+static struct spin_table *spin_table SMP_SHARED;
 
 struct cpu_info {
     bool valid;
@@ -147,9 +154,7 @@ struct smp_reset_stack {
     u64 stack;
 };
 
-struct smp_reset_stack smp_reset_stacks[MAX_CPUS] SMP_SHARED = {
-    [0 ... MAX_CPUS - 1] = {.mpidr = ~0ULL, .stack = 0},
-};
+struct smp_reset_stack smp_reset_stacks[MAX_CPUS] SMP_SHARED;
 
 extern u8 _vectors_start[0];
 
@@ -157,7 +162,7 @@ extern u8 _vectors_start[0];
  * macOS 27.0 iBoot locks CTRR_D over the whole boot object for the T8142 secondaries: they may
  * run aura's code there, but every store of theirs into it faults, with the MMU on or off. Their
  * stacks and the spin table live in one heap block above it instead, uncached like
- * .data.smp_shared, and kboot keeps that block from the OS (smp_secondary_block()).
+ * the SMP_SHARED pages, and kboot keeps that block from the OS (smp_secondary_block()).
  */
 static u8 *t8142_block SMP_SHARED;
 static size_t t8142_block_size;
@@ -234,13 +239,52 @@ static int smp_t8142_block_init(int cpus)
 
 extern u8 _stack_bot[0];
 extern char _stack_top[], _data_start[], _bss_end[];
-int boot_cpu_idx SMP_SHARED = -1;
-u64 boot_cpu_mpidr SMP_SHARED = 0;
+int boot_cpu_idx SMP_SHARED;
+u64 boot_cpu_mpidr SMP_SHARED;
 static u64 installed_relay SMP_SHARED;
 
-/* Absolute reset-vector relay for a relocated T8152 image. */
+/*
+ * The SMP_SHARED values that do not start as zero. _start_c calls this right after it clears
+ * .bss, before anything reads them: no boot CPU yet, the spin table in this image (T8142 moves it
+ * later), and no reset stack entry (an MPIDR of zero is a real core's, ~0 is none).
+ */
+void smp_shared_init(void)
+{
+    boot_cpu_idx = -1;
+    spin_table = spin_table_image;
+    for (int i = 0; i < MAX_CPUS; i++)
+        smp_reset_stacks[i].mpidr = ~0ULL;
+}
+
+/* Absolute reset-vector relay: ldr x16, 1f; br x16; 1: .quad target */
 #define SMP_VENEER_LDR 0x58000050u
 #define SMP_VENEER_BR  0xd61f0200u
+
+/* Write the absolute relay over the 16 bytes at a locked RVBAR and read it back. */
+static int smp_write_veneer(u64 locked, u64 target)
+{
+    u64 page = ALIGN_DOWN(locked, get_page_size());
+    if (mmu_active())
+        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RW);
+    write64(locked + 8, target);
+    write32(locked + 4, SMP_VENEER_BR);
+    write32(locked, SMP_VENEER_LDR);
+    dc_cvac_range((void *)locked, 16);
+    sysop("dsb sy");
+    ic_ivau_range((void *)locked, 16);
+    sysop("dsb sy");
+    sysop("isb");
+    if (mmu_active())
+        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RX);
+    if (read64(locked + 8) != target || read32(locked + 4) != SMP_VENEER_BR ||
+        read32(locked) != SMP_VENEER_LDR) {
+        printf("SMP: RVBAR veneer read-back failed at 0x%lx\n", locked);
+        return -1;
+    }
+    installed_relay = locked;
+    printf("SMP: installed RVBAR veneer at 0x%lx -> 0x%lx\n", locked, target);
+    return 0;
+}
 
 static bool smp_old_vector_owned(u64 locked)
 {
@@ -260,7 +304,12 @@ static bool smp_old_vector_owned(u64 locked)
         locked >= inherited_top || (locked >= image_start && locked < image_end))
         return false;
 
-    /* A retired aura image has the same four vector slot tags and bare tail. */
+    /*
+     * A retired aura image has the same four vector slot tags, followed by either the
+     * immutable load header at CHAINLOAD_HDR_OFFSET (a stage that ran overwrote its own
+     * _stack_bot STACKBOT marker with its first stack frame) or, for older images without
+     * a load header, a bare STACKBOT tail.
+     */
     u64 limit = min(ro_start, inherited_top);
     limit = min(limit, locked + min((u64)16 * SZ_1M, UINT64_MAX - locked));
     if (image_start > locked)
@@ -271,6 +320,10 @@ static bool smp_old_vector_owned(u64 locked)
         if (read32(locked + off) != read32((u64)_vectors_start + off))
             return false;
     }
+    if (limit - locked >= CHAINLOAD_HDR_OFFSET + CHAINLOAD_HDR_SIZE &&
+        read64(locked + CHAINLOAD_HDR_OFFSET) == CHAINLOAD_HDR_MAGIC &&
+        read32(locked + CHAINLOAD_HDR_OFFSET + 8) == CHAINLOAD_HDR_VERSION)
+        return true;
     for (u64 p = locked + 0x200; p <= limit - (sizeof("STACKBOT") - 1); p += 8) {
         if (!memcmp((const void *)p, "STACKBOT", sizeof("STACKBOT") - 1))
             return true;
@@ -286,22 +339,51 @@ static u64 old_vectors_start(void)
     return relocated_from ? relocated_from + ((u64)_vectors_start - (u64)_base) : 0;
 }
 
-static int smp_prepare_rvbar(const struct cpu_info *cpu)
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+/* A Stage 1 runs where iBoot loaded it: its cores reset into it or its boot object's header. */
+#define smp_forward_rvbar(locked, target) (-1)
+#else
+/*
+ * A stage 1 that is not aura can place this image far above the base iBoot locked the cores'
+ * RVBAR to, its own: the table there is not a retired aura image, and this image can be out of a
+ * branch's reach. That stage has handed over and nothing else runs from its base, so forward it
+ * with the absolute veneer, once, where only that stage can be: RAM below this image and below
+ * the inherited top, outside the firmware RO range and outside an armed CTRR range (a store
+ * there faults), at EL2. Every later core finds the veneer and writes nothing.
+ */
+static int smp_forward_rvbar(u64 locked, u64 target)
 {
-    u64 rvbar = read64(cpu->impl_reg);
-    u64 locked = rvbar & RVBAR_ADDR;
-    u64 target = (u64)_vectors_start;
+    u64 ram = cur_boot_args.phys_base, ram_size = cur_boot_args.mem_size;
+    u64 ro_start = UINT64_MAX, ro_end, start, end;
 
-    /* A7 to M3: RVBAR is not locked, and smp_start_cpu() sets it. */
-    if (locked == target || cpu_features->apple_sysregs_unlocked)
-        return 0;
-    /* A stage that moved above the chainloaded image keeps entry at its old base. */
-    if (relocated_from && locked == old_vectors_start())
-        return 0;
-    if (!(rvbar & RVBAR_LOCK)) {
-        printf("SMP: RVBAR 0x%lx differs from vector 0x%lx; refusing start\n", locked, target);
+    if (installed_relay)
+        return installed_relay == locked && read64(locked + 8) == target &&
+                       read32(locked + 4) == SMP_VENEER_BR && read32(locked) == SMP_VENEER_LDR
+                   ? 0
+                   : -1;
+    int ro_status = memory_fw_ro_range(&ro_start, &ro_end);
+    if (!in_el2() || ro_status < 0 || !ram_size || ram > UINT64_MAX - ram_size || locked < ram ||
+        locked >= ram + ram_size || locked >= cur_boot_args.top_of_kernel_data ||
+        locked >= (u64)_base || (ro_status > 0 && locked + 16 > ro_start)) {
+        printf("SMP: RVBAR 0x%lx is not an earlier stage's base below this image\n", locked);
         return -1;
     }
+    if ((ctxr_range(CTRR_RANGE_C, &start, &end) && locked < end && locked + 16 > start) ||
+        (ctxr_range(CTRR_RANGE_D, &start, &end) && locked < end && locked + 16 > start)) {
+        printf("SMP: RVBAR 0x%lx is in an armed CTRR range\n", locked);
+        return -1;
+    }
+    printf("SMP: RVBAR 0x%lx: forwarding an earlier stage's base\n", locked);
+    return smp_write_veneer(locked, target);
+}
+#endif
+
+static int smp_relay_locked_rvbar(u64 locked, bool allow_unverified_forward)
+{
+    u64 target = (u64)_vectors_start;
+
+    if (installed_relay && installed_relay != locked)
+        return -1;
 
     /*
      * iBoot locked RVBAR somewhere else. Forward it with a branch when it is the boot object's
@@ -309,19 +391,23 @@ static int smp_prepare_rvbar(const struct cpu_info *cpu)
      * load base), or the vector table of an earlier aura image.
      */
     int64_t distance = (int64_t)target - (int64_t)locked;
-    if ((distance & 3) || distance < -0x8000000 || distance > 0x7fffffc)
-        return -1;
+    if ((distance & 3) || distance < -0x8000000 || distance > 0x7fffffc) {
+        if (!allow_unverified_forward && !smp_old_vector_owned(locked))
+            return -1;
+        return smp_forward_rvbar(locked, target);
+    }
 
     u32 branch = 0x14000000 | ((distance / 4) & 0x03ffffff);
     /* The boot object's header starts with MH_MAGIC_64, 64K below the raw image. */
-    bool header = distance == 0x10000;
+    bool header = allow_unverified_forward && distance == 0x10000;
     /* An earlier stage at this base may have forwarded the header already. */
     if (installed_relay == locked || (header && read32(locked) == branch))
-        return read32(locked) == branch ? 0 : -1;
+        return read32(locked) == branch ? 0 : smp_forward_rvbar(locked, target);
     if (!(header && read32(locked) == 0xfeedfacf) && !smp_old_vector_owned(locked)) {
         printf("SMP: RVBAR 0x%lx is neither the boot object header nor a retired image vector\n",
                locked);
-        return -1;
+        /* At the header's place iBoot loaded this image itself: no earlier stage ran there. */
+        return (header || !allow_unverified_forward) ? -1 : smp_forward_rvbar(locked, target);
     }
     u64 page = ALIGN_DOWN(locked, get_page_size());
     if (mmu_active())
@@ -344,12 +430,39 @@ static int smp_prepare_rvbar(const struct cpu_info *cpu)
     return 0;
 }
 
+static int smp_prepare_rvbar(const struct cpu_info *cpu)
+{
+    u64 rvbar = read64(cpu->impl_reg);
+    u64 locked = rvbar & RVBAR_ADDR;
+    u64 target = (u64)_vectors_start;
+
+    /* A7 to M3: RVBAR is not locked, and smp_start_cpu() sets it. */
+    if (locked == target || cpu_features->apple_sysregs_unlocked)
+        return 0;
+    /* A stage that moved above the chainloaded image keeps entry at its old base. */
+    if (relocated_from && locked == old_vectors_start())
+        return 0;
+    if (!(rvbar & RVBAR_LOCK)) {
+        printf("SMP: RVBAR 0x%lx differs from vector 0x%lx; refusing start\n", locked, target);
+        return -1;
+    }
+
+    return smp_relay_locked_rvbar(locked, true);
+}
+
 /* T8152 does not expose T8140's CTRR aperture. Admit only an earlier
  * Aura image in inherited RAM, below the active image and its heap. */
 static bool smp_old_vector_owned_t8152(u64 locked)
 {
     u64 low = cur_boot_args.phys_base, size = cur_boot_args.mem_size;
     u64 top = cur_boot_args.top_of_kernel_data;
+    /*
+     * Some T8152 Mach-O boot objects (e.g. J804) are loaded above top_of_kernel_data, so the
+     * vector iBoot locked RVBAR to lies there; bound it by this image instead while keeping the
+     * vector and image marker checks below.
+     */
+    if (locked >= top && locked < (u64)_base && (u64)_base <= low + size)
+        top = (u64)_base;
     if (!size || low > UINT64_MAX - size || top > low + size || locked < low || locked >= top ||
         locked >= (u64)_base)
         return false;
@@ -362,6 +475,10 @@ static bool smp_old_vector_owned_t8152(u64 locked)
             !(off == 0 && read32(locked) == SMP_VENEER_LDR && read32(locked + 4) == SMP_VENEER_BR))
             return false;
     }
+    if (limit - locked >= CHAINLOAD_HDR_OFFSET + CHAINLOAD_HDR_SIZE &&
+        read64(locked + CHAINLOAD_HDR_OFFSET) == CHAINLOAD_HDR_MAGIC &&
+        read32(locked + CHAINLOAD_HDR_OFFSET + 8) == CHAINLOAD_HDR_VERSION)
+        return true;
     for (u64 p = locked + 0x200; p <= limit - (sizeof("STACKBOT") - 1); p += 8)
         if (!memcmp((const void *)p, "STACKBOT", sizeof("STACKBOT") - 1))
             return true;
@@ -373,7 +490,7 @@ static int smp_prepare_rvbar_t8152(const struct cpu_info *cpu)
     u64 rvbar = read64(cpu->impl_reg);
     u64 locked = rvbar & RVBAR_ADDR;
     u64 target = (u64)_vectors_start;
-    if (chip_id != T8152 || board_id != 0x24 || !(rvbar & RVBAR_LOCK))
+    if (chip_id != T8152 || !(rvbar & RVBAR_LOCK))
         return -1;
     if (locked == target)
         return 0;
@@ -386,27 +503,13 @@ static int smp_prepare_rvbar_t8152(const struct cpu_info *cpu)
         printf("SMP: RVBAR 0x%lx is not a verified earlier image vector\n", locked);
         return -1;
     }
-    u64 page = ALIGN_DOWN(locked, get_page_size());
-    if (mmu_active())
-        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RW);
-    write64(locked + 8, target);
-    write32(locked + 4, SMP_VENEER_BR);
-    write32(locked, SMP_VENEER_LDR);
-    dc_cvac_range((void *)locked, 16);
-    sysop("dsb sy");
-    ic_ivau_range((void *)locked, 16);
-    sysop("dsb sy");
-    sysop("isb");
-    if (mmu_active())
-        mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RX);
-    if (read64(locked + 8) != target || read32(locked + 4) != SMP_VENEER_BR ||
-        read32(locked) != SMP_VENEER_LDR) {
-        printf("SMP: RVBAR veneer read-back failed at 0x%lx\n", locked);
-        return -1;
-    }
-    installed_relay = locked;
-    printf("SMP: installed RVBAR veneer at 0x%lx -> 0x%lx\n", locked, target);
-    return 0;
+    return smp_write_veneer(locked, target);
+}
+
+/* The locked reset vector rewritten to reach this image, or 0. */
+u64 smp_rvbar_relay(void)
+{
+    return installed_relay;
 }
 
 /* Whether a core whose RVBAR iBoot locked at @locked resets into this image. */
@@ -460,14 +563,20 @@ static bool smp_point_rvbar_here(void)
         /*
          * A core's own lock bit is set even where iBoot leaves the rest unlocked (a running
          * boot core, as smp_start_secondaries() already allows). A store to a locked RVBAR
-         * takes an SError (T8122), so never write one: accept it only if it already resets
-         * into this image.
+         * takes an SError (T8122), so never write one: accept it if it already resets into this
+         * image, or (in builds that reserve smp_rvbar_relay() for the OS) install a reset-vector
+         * relay over a verified retired aura image at the locked base.
          */
         if (rvbar & RVBAR_LOCK) {
-            if (smp_rvbar_reaches_here(rvbar & RVBAR_ADDR_UNLOCKED))
+            u64 locked = rvbar & RVBAR_ADDR_UNLOCKED;
+            if (smp_rvbar_reaches_here(locked))
                 continue;
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+            if (!smp_relay_locked_rvbar(locked, false))
+                continue;
+#endif
             snprintf(smp_s2r_why_buf, sizeof(smp_s2r_why_buf), "CPU %d RVBAR is locked at 0x%lx", i,
-                     rvbar & RVBAR_ADDR_UNLOCKED);
+                     locked);
             printf("SMP: %s\n", smp_s2r_why_buf);
             return false;
         }
@@ -570,7 +679,18 @@ static void smp_s2r_pcie_reinit(void)
 
     if (wdt_s2r_guard_enter(&guard, S2R_PCIE_WDT_SECONDS))
         reboot();
-    int ret = pmgr_adt_power_enable("/arm-io/ans");
+    int ret = 0;
+    if (chip_id == T6020 || chip_id == T6021) {
+        /*
+         * After SLP_S2R, power-gate /arm-io/apcie domains in reverse ADT order before
+         * pcie_reinit_after_sleep() brings them back up cleanly. Skip /arm-io/ans here:
+         * Linux's nvme-apple driver handles ANS2 reset and cold start on resume.
+         */
+        pmgr_adt_power_off_reverse("/arm-io/apcie");
+        udelay(2000);
+    } else {
+        ret = pmgr_adt_power_enable("/arm-io/ans");
+    }
     if (!ret)
         ret = pcie_reinit_after_sleep();
     if (ret)
@@ -605,9 +725,39 @@ void smp_s2r_return_to_os(void)
 
     smp_s2r_pcie_reinit();
 
+    /*
+     * On T6020 and T6021, SLP_S2R resets secondary RVBARs to their power-on defaults
+     * while leaving cpu->impl_reg accessible at wake: point them back at _vectors_start
+     * before the OS brings secondary CPUs online again. Do not touch secondary
+     * cpu->impl_reg on other unlocked-RVBAR SoCs (e.g. T8103/T8112/T8122): Linux
+     * power-gates the non-boot CPU cluster(s) during SLP_S2R commit and only
+     * powers them back on in its wake path after smp_s2r_return_to_os(), so
+     * reading a power-gated cluster's impl_reg faults/hangs the bus.
+     */
+    if ((chip_id == T6020 || chip_id == T6021) && cpu_features->apple_sysregs_unlocked) {
+        u64 target = (u64)_vectors_start;
+        for (int i = 0; i < MAX_CPUS; i++) {
+            const struct cpu_info *cpu = &cpu_info[i];
+            if (i == boot_cpu_idx || !cpu->valid)
+                continue;
+            if (!(read64(cpu->impl_reg) & RVBAR_LOCK))
+                write64(cpu->impl_reg, target);
+        }
+        sysop("dsb sy");
+    }
+
     s2r_mailbox.resume_pa = 0;
     s2r_mailbox.resumes++;
     sysop("dsb sy");
+
+    /* Restore MMU+caches-off and clean EL2 handoff state (API|APK|E2H|RW) for the OS. */
+    if (in_el2()) {
+        msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+        msr(HCR_EL2, BIT(41) | BIT(40) | BIT(34) | BIT(31));
+    } else {
+        msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+    }
+    sysop("isb");
 
     ((void (*)(void))entry)();
     reboot();
@@ -780,14 +930,14 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     // Actually start the core
     write32(start_base + 0x8 + 4 * cpu->cluster, 1 << cpu->core);
 
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 2000; i++) {
         sysop("dmb ld");
         if (spin_table[index].flag)
             break;
-        udelay(1000);
+        udelay(50);
     }
 
-    if (i >= 100) {
+    if (i >= 2000) {
         printf("Failed!\n");
     } else {
         sysop("dmb ld");
@@ -796,7 +946,7 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
 
     _reset_stack = dummy_stack + DUMMY_STACK_SIZE;
     _reset_stack_el1 = dummy_stack_el1 + DUMMY_STACK_SIZE;
-    return i >= 100 ? -1 : 0;
+    return i >= 2000 ? -1 : 0;
 }
 
 static int smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
@@ -885,8 +1035,7 @@ static int smp_init_t8152(void)
     int path[8];
     int pmgr = adt_path_offset_trace(adt, "/arm-io/pmgr-child", path);
     int cpus = adt_path_offset(adt, "/cpus");
-    if (!in_el2() || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP") || pmgr < 0 ||
-        cpus < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152"))
+    if (!in_el2() || pmgr < 0 || cpus < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152"))
         return -1;
 
     u32 len;
@@ -1459,7 +1608,7 @@ u64 smp_get_kernel_release_addr(int cpu)
 int smp_park_for_kernel(void)
 {
     extern void smp_kernel_park(void);
-    if (chip_id != T8152 || board_id != 0x24 || smp_has_pending_calls())
+    if (chip_id != T8152 || smp_has_pending_calls())
         return -1;
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (!smp_is_alive(cpu) || smp_get_mpidr(cpu) == (mrs(MPIDR_EL1) & 0xffffff))
@@ -1509,6 +1658,33 @@ static u64 smp_guest_mpidr(int i)
 }
 
 /*
+ * The stock-SPTM guest's reset contract. A7 to M3 leave RVBAR writable on a powered-off secondary
+ * core (and writing it clears RVBAR_LOCK, as smp_start_cpu() does); the ordinary SMP path writes
+ * it only in smp_start_cpu() just before releasing a core, whereas here the guest performs
+ * CPUSTART itself. Publish this image's vector now and read it back. A running core's locked RVBAR
+ * is never written (a store to a running locked core takes an SError on T8122); on M4+,
+ * smp_prepare_rvbar() checks or installs the locked-RVBAR relay.
+ */
+static int smp_prepare_guest_rvbar(const struct cpu_info *cpu)
+{
+    u64 target = (u64)_vectors_start;
+    u64 rvbar = read64(cpu->impl_reg);
+
+    if (!cpu_features->apple_sysregs_unlocked)
+        return smp_prepare_rvbar(cpu);
+    if ((rvbar & RVBAR_ADDR_UNLOCKED) == target && !(rvbar & RVBAR_LOCK))
+        return 0;
+    if ((rvbar & RVBAR_LOCK) && (read64(cpu->impl_reg + 0x100) & 0xff))
+        return (rvbar & RVBAR_ADDR_UNLOCKED) == target ? 0 : -1;
+    if (target & ~RVBAR_ADDR_UNLOCKED)
+        return -1;
+    write64(cpu->impl_reg, target);
+    sysop("dsb sy");
+    rvbar = read64(cpu->impl_reg);
+    return !(rvbar & RVBAR_LOCK) && (rvbar & RVBAR_ADDR_UNLOCKED) == target ? 0 : -1;
+}
+
+/*
  * Under the virtualized SPTM every core enters the guest through a hardware reset, as natively:
  * XNU starts a core with PMGR CPUSTART, and a core that power-gates in idle or sleep comes back
  * the same way, at its iBoot-locked RVBAR, which must reach aura (sptm_virt_cpu_reset). So nothing
@@ -1541,7 +1717,8 @@ int smp_prepare_guest_resets(void)
             }
             smp_reset_stacks[i].mpidr = mpidr;
             smp_reset_stacks[i].stack = (u64)cpu_stack(i) + SECONDARY_STACK_SIZE;
-            rc = smp_prepare_rvbar(cpu);
+            rc = smp_prepare_guest_rvbar(cpu);
+            rvbar = read64(cpu->impl_reg);
         }
         /* A secondary must be powered off here: XNU's CPUSTART only resets a core that is
          * off, and one left running (an earlier stage's park loop) never reaches SPTM. */

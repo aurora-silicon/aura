@@ -36,6 +36,7 @@ def test_acio_generation_handoff(tmp_path):
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "libfdt.h"
 typedef uint8_t u8;
@@ -131,6 +132,15 @@ int main(void)
 
     dt = blob;
     assert(fdt_create_empty_tree(dt, sizeof(blob)) == 0);
+    /* Every port's router and NHI described: dt_set_acio_tunables() skips a node without an alias. */
+    assert(fdt_add_subnode(dt, 0, "aliases") >= 0);
+    for (int r = 0; r < MAX_CIO_DEVS; r++) {
+        char alias[16];
+        snprintf(alias, sizeof(alias), "usb4-%d-acio", r);
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), alias, "/soc/x"));
+        snprintf(alias, sizeof(alias), "usb4-%d-nhi", r);
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), alias, "/soc/x"));
+    }
 
     /* v1 (M1/M2/M3/M4 T8132): RC is ADT reg 2, all NHI tables required. */
     nodes = v1;

@@ -161,8 +161,10 @@ def test_optional_external_enable_failure_keeps_later_controllers(tmp_path):
 #define T6000 0x6000
 #define T6001 0x6001
 #define T6002 0x6002
+#define T6031 0x6031
 #define T8122 0x8122
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define T6031_DCPEXT_READY "apple,t6031-dcpext-firmware-ready"
 #define T8122_DCPEXT_READY "apple,t8122-dcpext-firmware-ready"
 #define bail(...) do { return -1; } while (0)
 static unsigned char blob[8192];
@@ -178,6 +180,8 @@ static int dt_reserve_asc_firmware(const char *path, const char *alt,
                                   const char *alias, bool remap, uint64_t base)
 { reservations++; return 0; }
 static int dt_set_dcp_firmware(const char *alias) { versions++; return 0; }
+static int dt_reserve_t6031_dcpext_one(unsigned int n) { assert(0); return -1; }
+static bool dt_t6031_dcpext_armed(const char *alias) { (void)alias; assert(0); return false; }
 static int dt_reserve_t8122_dcpext_one(unsigned int n) { assert(0); return -1; }
 static bool dt_t8122_dcpext_armed(const char *alias) { (void)alias; assert(0); return false; }
 static int dt_display_transaction(int (*apply)(unsigned int), unsigned int n)

@@ -27,6 +27,10 @@ int pcie_disable_j713_fdt(void *dt);
 int pcie_apcie_tables_fdt(void *dt, int capacity);
 /* Whether the OS was handed those tables, so that it brings the APCIe block back itself */
 void pcie_set_os_restores_apcie(bool restores);
+/* Whether the tree says the OS brings ADT controller path's PCIe host back from a sleep itself */
+bool pcie_os_restores_host_fdt(void *dt, const char *path);
+/* With the tree the OS gets: note each controller up here whose host the OS brings back itself */
+void pcie_set_os_restores_hosts(void *dt);
 /* Whether the ADT can leave a system sleep's PCIe bring-up to aura (before M4) */
 bool pcie_sleep_reinit_possible(void);
 /* After a system sleep, before the OS runs again: whether the complex is aura's to set up */

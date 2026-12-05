@@ -759,4 +759,5 @@ def test_hib_line_requests_the_layout():
     names = payload[payload.index("static const char *const config_names[]"):]
     assert '"hib="' in names[:names.index("};")]
     var = payload[payload.index('    } else if (IS_VAR("hib=")) {'):]
-    assert var.split("\n")[1].strip() == "kboot_request_hibernate_layout(val[0] == '1');"
+    assert "kboot_request_hibernate_layout(on)" in var[:500]
+    assert "kboot_request_hibernate_resume_boot(on)" in var[:500]

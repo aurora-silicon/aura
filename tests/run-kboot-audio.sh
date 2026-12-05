@@ -110,6 +110,12 @@ expect() { # expect <scenario>: the amp lines that scenario must give (tree orde
         amp 42 - - - -
         amp 41 $STALE_BOP $STALE_DCB $STALE_ROW $STALE_ZD ;;
     speaker-id-*|hpd-*) expect group ;;
+    tas-group)
+        amp 51 - - 06032224 -
+        amp 54 - - 08042628 - ;;
+    tas-no-speaker-config|tas-short-speaker-config|tas-long-speaker-config|tas-wrong-member|tas-wrong-member-stale|tas-no-adt-group-stale)
+        amp 51 - - - -
+        amp 54 - - - - ;;
     *) fail "no expected result for $1" ;;
     esac
 }
@@ -205,4 +211,10 @@ for s in $(python3 -I tests/kboot_audio_adt.py scenarios); do
     n=$((n + 1))
 done
 [ "$n" -gt 0 ] || fail "no scenarios ran"
-echo "kboot audio: $n scenarios pass"
+
+# A tree that runs out of room partway through the six-amp group: the copy must leave every amp
+# all written or all as it was
+"$tmp/kboot-audio-host" nospace "$tmp/six-amps.adt" "$tmp/six-amps.dtb" > "$tmp/nospace.out" 2>&1 ||
+    { tail -n 20 "$tmp/nospace.out"; fail "nospace"; }
+echo "ok $(grep '^nospace:' "$tmp/nospace.out")"
+echo "kboot audio: $n scenarios pass; nospace passes"

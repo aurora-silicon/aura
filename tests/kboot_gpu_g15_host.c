@@ -91,6 +91,11 @@ u64 top_of_memory_alloc(size_t size)
     (void)size;
     abort();
 }
+bool heapblock_malloc_fits(size_t size)
+{
+    (void)size;
+    abort();
+}
 int32_t rust_gpu_initdata_size(uint32_t a, uint32_t b, size_t *c, size_t *d, size_t *e)
 {
     (void)a, (void)b, (void)c, (void)d, (void)e;
@@ -315,6 +320,17 @@ const void *adt_getprop(const void *tree, int node, const char *name, u32 *lenp)
     return NULL;
 }
 
+/* As adt.c: whether any string of the node's NUL-separated "compatible" list is @compat. */
+bool adt_is_compatible(const void *tree, int node, const char *compat)
+{
+    u32 len;
+    const char *list = adt_getprop(tree, node, "compatible", &len);
+    for (u32 off = 0; list && off < len; off += strnlen(list + off, len - off) + 1)
+        if (!strncmp(list + off, compat, len - off))
+            return true;
+    return false;
+}
+
 int adt_getprop_copy(const void *tree, int node, const char *name, void *out, size_t len)
 {
     u32 plen;
@@ -354,6 +370,7 @@ int adt_get_reg(const void *tree, int *path, const char *prop, int idx, u64 *add
 static u32 fw_hdr[0x38 / 4];
 static char fw_version_str[64] = "RTKit-test";
 static u64 fw_text = FW_TEXT; /* where the bus serves the firmware text (header, version) */
+static u64 fw_hdr_off = 0x4200; /* the image-info header's place in it */
 
 struct mmio {
     u64 addr;
@@ -390,10 +407,13 @@ u32 host_read32(u64 addr)
         return gfx_ps;
     if (mock_pmgr_gates && addr == afr_psreg)
         return afr_ps;
-    if (addr >= fw_text + 0x4200 && addr < fw_text + 0x4200 + sizeof(fw_hdr)) {
+    if (addr >= fw_text + fw_hdr_off && addr < fw_text + fw_hdr_off + sizeof(fw_hdr)) {
         trace("read32 fw+0x%lx\n", addr - fw_text);
-        return fw_hdr[(addr - fw_text - 0x4200) / 4];
+        return fw_hdr[(addr - fw_text - fw_hdr_off) / 4];
     }
+    /* Firmware text outside the header: zeroes, where a scenario serves a 27.2 image */
+    if (fw_hdr_off != 0x4200 && addr >= fw_text && addr < fw_text + 0x60000)
+        return 0;
     for (int i = 0; i < n_mmio; i++)
         if (mmio[i].addr == addr) {
             trace("read32 0x%lx%s\n", addr, mmio[i].fault ? " (faults)" : "");
@@ -429,9 +449,9 @@ static const u8 g15s_a0_uuid[16] = {0x0c, 0xbb, 0x17, 0xaf, 0x78, 0x3d, 0x36, 0x
 struct fixture {
     u32 chip;
     const char *compatible;
-    const char *optin;  /* chosen property set to "1", NULL for none */
-    u32 clusters;       /* pstate tables, OPP microvolt cells */
-    int mbox_disabled;  /* the gpu's mailbox node starts disabled */
+    const char *optin; /* chosen property set to "1", NULL for none */
+    u32 clusters;      /* pstate tables, OPP microvolt cells */
+    int mbox_disabled; /* the gpu's mailbox node starts disabled */
     int dt_size;
 };
 
@@ -715,6 +735,7 @@ static void prepare(const struct fixture *f)
     exc_count = 0;
     os_firmware = fw_versions[V14_7];
     fw_text = FW_TEXT;
+    fw_hdr_off = 0x4200;
     ram_min = 0x10000000000;
     ram_size = 0x1e0000000;
     setup_adt(&fx);
@@ -879,6 +900,22 @@ static void t6030_standin_switch(void)
  * leakage fuse and power model are not known. These also build against an older tree with the
  * T8122 setup (G15_T8122_BASE), and their results must not have changed.
  */
+/*
+ * The only bus access of a default T8122 boot: the guarded leakage fuse read, made on every T8122.
+ * No fuse words are mapped in these fixtures, so it faults, is caught, and nothing is exported.
+ */
+static void expect_only_fuse_read(void)
+{
+    assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+    assert(strstr(trace_buf, "read32 0x2e42c8128 UNMAPPED\n"));
+    for (const char *l = trace_buf; *l;) {
+        const char *end = strchr(l, '\n');
+        assert(end && memmem(l, end - l, "0x2e42c812", 10));
+        l = end + 1;
+    }
+    assert(log_has("FDT: GPU: T8122 leakage fuse: the read faulted; nothing exported\n"));
+}
+
 static void t8122_default(void)
 {
     struct fixture f = t8122_fx;
@@ -888,7 +925,7 @@ static void t8122_default(void)
     memcpy(before, dtbuf, sizeof(dtbuf));
     run();
     assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
-    assert(!trace_len && !pmgr_enables && !mmio_reads);
+    expect_only_fuse_read();
 }
 
 static void t8122_armed_refuses(void)
@@ -1197,8 +1234,8 @@ static void prepare_powered_identity(void)
     struct fixture f = t8122_fx;
     f.optin = NULL;
     prepare(&f);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                           "asahi,t8122-gpu-handoff-diag", "1"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-handoff-diag",
+                           "1"));
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-power-diag",
                            "1"));
 }
@@ -1217,9 +1254,8 @@ static void t8122_powered_identity(void)
     assert(identity_u32("core-mask-1") == 0 && identity_u32("core-mask-2") == 0);
     assert(log_has("ID_VERSION 0x07022000 ID_COUNTS_1 0x0001010a ID_COUNTS_2 0x00040404 "
                    "core masks 0xff 0x0 0x0"));
-    assert(strstr(trace_buf,
-                  "pmgr enable /arm-io/sgx\nread32 0x290d04000\nread32 0x290d04010\n"
-                  "read32 0x290d04014\n"));
+    assert(strstr(trace_buf, "pmgr enable /arm-io/sgx\nread32 0x290d04000\nread32 0x290d04010\n"
+                             "read32 0x290d04014\n"));
     assert(pmgr_enables == 1 && pmgr_disables == 1 && pmgr_off == 1);
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
@@ -1310,8 +1346,8 @@ static void t8122_j613_image_admitted(void)
     assert(log_has("J613 exact image metadata admitted"));
     int gpu = fdt_path_offset(dtbuf, "/soc/gpu@292400000"), len = 0;
     const fdt32_t *compat = fdt_getprop(dtbuf, gpu, "apple,firmware-compat", &len);
-    assert(compat && len == 12 && fdt32_to_cpu(compat[0]) == 14 &&
-           fdt32_to_cpu(compat[1]) == 8 && fdt32_to_cpu(compat[2]) == 3);
+    assert(compat && len == 12 && fdt32_to_cpu(compat[0]) == 14 && fdt32_to_cpu(compat[1]) == 8 &&
+           fdt32_to_cpu(compat[2]) == 3);
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
     assert(unguarded_faults == 0);
@@ -1431,12 +1467,15 @@ static void expect_standin_handoff(const u32 *max_pwr)
     assert(gpu_u32("apple,sram-leak-coef") == 0);
 
     /* Every ADT power-management value under its apple,* name, as it is */
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props); i++) {
+    for (const char *suf = g15_power_props; *suf; suf += strlen(suf) + 1) {
+        char adt_name[48], dt_name[48];
+        g15_power_prop_name("gpu-", suf, adt_name, sizeof(adt_name));
+        g15_power_prop_name("apple,", suf, dt_name, sizeof(dt_name));
         u32 want = 0;
         for (size_t j = 0; j < ARRAY_SIZE(j613_power); j++)
-            if (!strcmp(j613_power[j].name, g15_power_props[i].adt))
+            if (!strcmp(j613_power[j].name, adt_name))
                 want = j613_power[j].val;
-        assert(gpu_u32(g15_power_props[i].dt) == want);
+        assert(gpu_u32(dt_name) == want);
     }
     assert(gpu_u32("apple,se-target") == 1400);
     assert(gpu_u32("apple,perf-base-pstate") == 1);
@@ -1692,12 +1731,12 @@ static void t8122_fuse_decode(void)
         /* only the unused bits set: word 0 bits 28:0, word 1 bits 31:21 */
         {0x1fffffff, 0xffe00000, 0x0000, 0x000, 2, 1},
         /* each field's lowest and highest bit on its own */
-        {0x20000000, 0x00000000, 0x0001, 0x000, 4, 1},          /* word 0 bit 29: A bit 0 */
-        {0x80000000, 0x00000000, 0x0004, 0x000, 10, 1},         /* word 0 bit 31: A bit 2 */
-        {0x00000000, 0x00000001, 0x0008, 0x000, 18, 1},         /* word 1 bit 0: A bit 3 */
-        {0x00000000, 0x00000400, 0x2000, 0x000, 16386, 1},      /* word 1 bit 10: A bit 13 */
-        {0x00000000, 0x00000800, 0x0000, 0x001, 2, 2},          /* word 1 bit 11: B bit 0 */
-        {0x00000000, 0x00100000, 0x0000, 0x200, 2, 513},        /* word 1 bit 20: B bit 9 */
+        {0x20000000, 0x00000000, 0x0001, 0x000, 4, 1},     /* word 0 bit 29: A bit 0 */
+        {0x80000000, 0x00000000, 0x0004, 0x000, 10, 1},    /* word 0 bit 31: A bit 2 */
+        {0x00000000, 0x00000001, 0x0008, 0x000, 18, 1},    /* word 1 bit 0: A bit 3 */
+        {0x00000000, 0x00000400, 0x2000, 0x000, 16386, 1}, /* word 1 bit 10: A bit 13 */
+        {0x00000000, 0x00000800, 0x0000, 0x001, 2, 2},     /* word 1 bit 11: B bit 0 */
+        {0x00000000, 0x00100000, 0x0000, 0x200, 2, 513},   /* word 1 bit 20: B bit 9 */
         /* every field bit set, and every bit set */
         {0xe0000000, 0x001fffff, 0x3fff, 0x3ff, 32768, 1024},
         {0xffffffff, 0xffffffff, 0x3fff, 0x3ff, 32768, 1024},
@@ -1732,10 +1771,11 @@ static void prepare_fuse(int j613, u32 word0, u32 word1, int fault)
 static void expect_fuse_prop(u32 v0, u32 v1)
 {
     int len = 0;
-    const fdt32_t *p = fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                                   "asahi,t8122-gpu-leak-fuse", &len);
+    const fdt32_t *p =
+        fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-leak-fuse", &len);
     assert(p && len == 8);
-    assert(fdt32_to_cpu(p[0]) == float_bits((float)v0) && fdt32_to_cpu(p[1]) == float_bits((float)v1));
+    assert(fdt32_to_cpu(p[0]) == float_bits((float)v0) &&
+           fdt32_to_cpu(p[1]) == float_bits((float)v1));
 }
 
 static void t8122_j613_fuse_export(void)
@@ -1745,7 +1785,8 @@ static void t8122_j613_fuse_export(void)
     char *before = dump_path(dtbuf, "/");
     run();
     expect_fuse_prop(10924, 342);
-    assert(log_has("FDT: GPU: T8122 leakage fuse: field A 0x1555, field B 0x155; values 10924 and 342\n"));
+    assert(log_has(
+        "FDT: GPU: T8122 leakage fuse: field A 0x1555, field B 0x155; values 10924 and 342\n"));
     assert(log_has("FDT: GPU: T8122 leakage fuse values in /chosen/asahi,t8122-gpu-leak-fuse; "
                    "the GPU setup does not use them\n"));
     assert(!strcmp(trace_buf, "read32 0x2e42c8128\nread32 0x2e42c812c\n"));
@@ -1757,15 +1798,23 @@ static void t8122_j613_fuse_export(void)
     free(after);
 }
 
-static void t8122_fuse_not_j613(void)
+static void t8122_fuse_other_board(void)
 {
-    /* Another T8122 root: the fuse is not read */
-    prepare_fuse(0, 0xa0000000, 0x000aaaaa, 0);
-    static u8 before[sizeof(dtbuf)];
-    memcpy(before, dtbuf, sizeof(dtbuf));
-    run();
-    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
-    assert(!trace_len && !mmio_reads && !log_has("leakage fuse"));
+    /*
+     * The fuse is the T8122 die's, not a board's: a 14" MacBook Pro (J504) or an iMac (J433)
+     * root reads and exports it exactly as a J613 does.
+     */
+    static const char *const roots[] = {"apple,j504", "apple,j433"};
+    for (size_t i = 0; i < ARRAY_SIZE(roots); i++) {
+        prepare_fuse(0, 0xa0000000, 0x000aaaaa, 0);
+        CHK(fdt_setprop_string(dtbuf, 0, "compatible", roots[i]));
+        run();
+        expect_fuse_prop(10924, 342);
+        assert(log_has("FDT: GPU: T8122 leakage fuse: field A 0x1555, field B 0x155; values 10924 "
+                       "and 342\n"));
+        assert(!strcmp(trace_buf, "read32 0x2e42c8128\nread32 0x2e42c812c\n"));
+        assert(mmio_reads == 2 && !pmgr_enables && !exc_count && !unguarded_faults);
+    }
 }
 
 static void t8122_j613_fuse_fault(void)
@@ -1851,16 +1900,17 @@ static void t8122_j613_standin_fuse_on_fault(void)
     assert(pmgr_enables == 1 && pmgr_disables == 1 && pmgr_off == 1);
 }
 
-static void t8122_j613_standin_fuse_not_j613(void)
+static void t8122_standin_fuse_not_air(void)
 {
-    /* A root without an Air board compatible cannot publish the identity witness. */
+    /* A non-Air T8122 root: the fuse is still read (it is the die's), but the full start
+     * cannot publish the identity witness, so the switch is refused */
     prepare_j613_setup(0x3ff, 1);
     CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,t8122"));
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-fuse-leakage",
                            "1"));
     run();
     expect_gpu_off(dtbuf);
-    assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+    assert(!pmgr_enables && mmio_reads == 2 && !unguarded_faults);
     assert(log_has("full-start T8122 identity node unavailable"));
 }
 
@@ -1871,11 +1921,11 @@ static void prepare_air_current14(bool j615, u32 mask, unsigned unit)
     static const char air13[] = "apple,j613\0apple,t8122";
     static const char air15[] = "apple,j615\0apple,t8122";
     CHK(fdt_setprop(dtbuf, 0, "compatible", j615 ? air15 : air13,
-                   j615 ? sizeof(air15) : sizeof(air13)));
+                    j615 ? sizeof(air15) : sizeof(air13)));
     mmio_set(T8122_LEAK_FUSE_WORD0, unit ? 0 : 0x80000000, 0);
     mmio_set(T8122_LEAK_FUSE_WORD1, unit ? 0x70 : 0x46, 0);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                           "asahi,t8122-gpu-fuse-leakage", "1"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-fuse-leakage",
+                           "1"));
     hset_u32("/arm-io/sgx", "gpu-se-tgt", unit ? 1421 : 1411);
     if (unit) {
         int sgx = adt_path_offset(adt, "/arm-io/sgx");
@@ -1989,9 +2039,11 @@ static void t8122_25_calibrated(void)
     assert(gpu_u32("apple,gpu-power-model") == 1);
     int len;
     const fdt32_t *compat = gpu_prop("apple,firmware-compat", &len);
-    assert(compat && len == 12 && fdt32_ld(compat) == 26 && fdt32_ld(compat+1) == 6 && fdt32_ld(compat+2) == 2);
+    assert(compat && len == 12 && fdt32_ld(compat) == 26 && fdt32_ld(compat + 1) == 6 &&
+           fdt32_ld(compat + 2) == 2);
     assert(gpu_u32("apple,m3-handoff-version") == 1);
-    assert(fdt_stringlist_search(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"), "memory-region-names", "fw-data") >= 0);
+    assert(fdt_stringlist_search(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"),
+                                 "memory-region-names", "fw-data") >= 0);
     int opp = fdt_path_offset(dtbuf, "/opp-table-gpu/opp01");
     const fdt32_t *sram = fdt_getprop(dtbuf, opp, "opp-microvolt-sram", &len);
     assert(sram && len == 4 && fdt32_ld(sram) == 790000);
@@ -2002,18 +2054,27 @@ static void t8122_25_calibrated(void)
 }
 static void t8122_25_no_intent(void)
 {
-    prepare_25(0, 0); run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    prepare_25(0, 0);
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!pmgr_enables);
 }
 static void t8122_25_no_fuse(void)
 {
-    prepare_25(1, 1); run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
-    assert(!pmgr_enables && prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
+    prepare_25(1, 1);
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    assert(!pmgr_enables &&
+           prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
 }
 static void t8122_25_wrong_os(void)
 {
-    prepare_25(1, 0); os_firmware = fw_versions[V14_7]; run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
-    assert(!pmgr_enables && prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
+    prepare_25(1, 0);
+    os_firmware = fw_versions[V14_7];
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    assert(!pmgr_enables &&
+           prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
 }
 static void t8122_25_j615_refused(void)
 {
@@ -2022,40 +2083,55 @@ static void t8122_25_j615_refused(void)
     CHK(fdt_setprop(dtbuf, 0, "compatible", air15, sizeof(air15)));
     run();
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
-    assert(!pmgr_enables && prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
+    assert(!pmgr_enables &&
+           prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
 }
 static void t8122_25_wrong_input_compat(void)
 {
     prepare_25(1, 0);
     fdt32_t compat[] = {cpu_to_fdt32(14), cpu_to_fdt32(8), cpu_to_fdt32(3)};
-    CHK(fdt_setprop(dtbuf, fdt_path_offset(dtbuf, "dcp"), "apple,firmware-compat", compat, sizeof(compat)));
-    run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
-    assert(!pmgr_enables && prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
+    CHK(fdt_setprop(dtbuf, fdt_path_offset(dtbuf, "dcp"), "apple,firmware-compat", compat,
+                    sizeof(compat)));
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    assert(!pmgr_enables &&
+           prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
 }
 static void t8122_25_missing_calibration(void)
 {
-    prepare_25(1, 0); hdel("/arm-io/sgx", "perf-states-sram"); run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
-    assert(!pmgr_enables && prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
+    prepare_25(1, 0);
+    hdel("/arm-io/sgx", "perf-states-sram");
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    assert(!pmgr_enables &&
+           prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
 }
 static void t8122_25_short_calibration(void)
 {
-    prepare_25(1, 0); u32 short_sram = 790;
+    prepare_25(1, 0);
+    u32 short_sram = 790;
     hset("/arm-io/sgx", "perf-states-sram", &short_sram, sizeof(short_sram));
-    run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!pmgr_enables);
 }
 static void t8122_25_overflow_voltage(void)
 {
-    prepare_25(1, 0); struct perf_state sram[14] = {{0}};
-    for (int i=1; i<14; i++) sram[i].volt = ~0u;
+    prepare_25(1, 0);
+    struct perf_state sram[14] = {{0}};
+    for (int i = 1; i < 14; i++)
+        sram[i].volt = ~0u;
     hset("/arm-io/sgx", "perf-states-sram", sram, sizeof(sram));
-    run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!pmgr_enables);
 }
 static void t8122_25_identity_failure(void)
 {
-    prepare_25(1, 0); mmio_set(SGX_BASE + G15_SGX_ID_VERSION, 0, 1);
-    run(); assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    prepare_25(1, 0);
+    mmio_set(SGX_BASE + G15_SGX_ID_VERSION, 0, 1);
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(pmgr_enables == 1 && pmgr_disables == 1 && pmgr_off == 1);
 }
 
@@ -2064,8 +2140,8 @@ static void t8122_25_identity_failure(void)
  * __DATA_SHARED_RO right after __DATA that /arm-io/sgx also names (gfx-data-shared-ro-*). The
  * shape below is that of a J615's ADT on 26B123. No dcp 25G83 profile: the release routes here.
  */
-#define T27_TEXT 0x10000944000UL
-#define T27_DATA 0x10001878000UL
+#define T27_TEXT      0x10000944000UL
+#define T27_DATA      0x10001878000UL
 #define T27_TEXT_SIZE 0x64000
 #define T27_DATA_SIZE 0xb4000
 #define T27_RO_SIZE   0x8000
@@ -2150,10 +2226,10 @@ static void prepare_t6030_27(const char *uuid)
     hset("/arm-io/sgx", "reg", sgx_reg, sizeof(sgx_reg));
     hset("/arm-io/gfx-asc", "reg", asc_reg, sizeof(asc_reg));
     const struct perf_state core[] = {
-        {0, 125}, {338000000, 650}, {618000000, 690}, {796000000, 710}, {832000000, 750},
-        {924000000, 750}, {952000000, 825}, {1056000000, 825}, {1064000000, 875},
-        {1182000000, 875}, {1182000000, 940}, {1312000000, 940}, {1242000000, 975},
-        {1380000000, 975},
+        {0, 125},          {338000000, 650},  {618000000, 690},  {796000000, 710},
+        {832000000, 750},  {924000000, 750},  {952000000, 825},  {1056000000, 825},
+        {1064000000, 875}, {1182000000, 875}, {1182000000, 940}, {1312000000, 940},
+        {1242000000, 975}, {1380000000, 975},
     };
     struct perf_state sram[ARRAY_SIZE(core)];
     for (size_t i = 0; i < ARRAY_SIZE(core); i++)
@@ -2243,6 +2319,406 @@ static void check_t6030_27_handoff(void)
     assert(sram && len == 8 && fdt32_ld(sram) == 810000 && fdt32_ld(sram + 1) == 810000);
     assert(pmgr_enables == 1 && pmgr_disables == 0 && gfx_ps == 0 && !unguarded_faults);
 }
+
+/*
+ * T6031 (J516c) on 26B123: the G15C image as three segments, the numbered firmware nub, four
+ * voltage tables and no power-management values at all (the 27.2 runtime reads the ADT itself).
+ * The physical layout is synthetic; the segment sizes and the image identities are those of the
+ * two builds of armfw_g15c.im4p in Apple's restore image.
+ */
+#ifdef G15_NEW
+#define T31_SGX 0x408000000UL
+#define T31_ASC 0x40a400000UL
+static const char t6031_27_b000[] = "72FEEEBD-EBEE-3556-99FE-9CF5922235F2";
+static const char t6031_27_a000[] = "87E2E970-B383-304E-BE0A-9D6888A8379B";
+#define T31_TEXT 0x100009f0000UL
+#define T31_NUB  "/arm-io/gfx-asc/iop-gfx-nub0"
+static struct adt_segment_ranges t31_seg[3];
+
+static void t31_set_header(const char *uuid)
+{
+    memset(fw_hdr, 0, sizeof(fw_hdr));
+    fw_hdr_off = 0x200;
+    fw_hdr[0] = 0x1400021a;
+    fw_hdr[1] = 0x64697575;
+    fw_hdr[2] = 5;
+    u8 *bytes = (u8 *)&fw_hdr[5];
+    for (int i = 0, n = 0; uuid[i]; i++) {
+        int digit = gfx_fw_hex_digit(uuid[i]);
+        if (digit < 0)
+            continue;
+        bytes[n / 2] = bytes[n / 2] << 4 | digit;
+        n++;
+    }
+    fw_hdr[11] = 0x5c30a;
+    fw_hdr[12] = 0x231;
+    fw_hdr[13] = 0x60000;
+}
+
+static void t31_set_segments(int count)
+{
+    hset("/arm-io/gfx-asc", "segment-ranges", t31_seg, count * sizeof(t31_seg[0]));
+    hset(T31_NUB, "segment-ranges", t31_seg, count * sizeof(t31_seg[0]));
+}
+
+static void prepare_t6031_27(const char *uuid)
+{
+    static const struct fixture f = {T6031, "apple,agx-t6031", "asahi,t6031-gpu", 4, 1, 65536};
+    /* As T6030's image: the same segment sizes and the same UAT regions */
+    prepare_t6030_27(t6030_27_unknown);
+    fx = f;
+    chip_id = T6031;
+    mem_size_actual = 0x480000000;
+    os_firmware = fw_versions[V27_2];
+    log_len = trace_len = 0;
+
+    static const char board[] = "apple,j516c\0apple,t6031\0apple,arm-platform";
+    CHK(fdt_setprop(dtbuf, 0, "compatible", board, sizeof(board)));
+    int chosen = fdt_path_offset(dtbuf, "/chosen");
+    CHK(fdt_delprop(dtbuf, chosen, "asahi,t6030-gpu"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t6031-gpu", "1"));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6031"));
+    fdt64_t reg[4] = {cpu_to_fdt64(T31_ASC), cpu_to_fdt64(0x6c000), cpu_to_fdt64(T31_SGX),
+                      cpu_to_fdt64(0x3fdc000)};
+    CHK(fdt_setprop(dtbuf, gpu, "reg", reg, sizeof(reg)));
+    fdt32_t mr[4] = {cpu_to_fdt32(12), cpu_to_fdt32(11), cpu_to_fdt32(10), cpu_to_fdt32(13)};
+    static const char mrn[] = "ttbs\0pagetables\0handoff\0pagetables-l2";
+    CHK(fdt_setprop(dtbuf, gpu, "memory-region", mr, sizeof(mr)));
+    CHK(fdt_setprop(dtbuf, gpu, "memory-region-names", mrn, sizeof(mrn)));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,t6031-agx-asc-mailbox"));
+
+    /* The ADT numbers the nub: iop-gfx-nub does not exist */
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = "/arm-io/gfx-asc/renamed";
+    hset("/arm-io/sgx", "compatible", "gpu,t6031", sizeof("gpu,t6031"));
+    const u64 sgx_reg[] = {T31_SGX, 0x3fdc000, T31_SGX + 0xd00000, 0x16c000};
+    const u64 asc_reg[] = {T31_ASC, 0x6c000, 0x40a050000, 0x60000};
+    hset("/arm-io/sgx", "reg", sgx_reg, sizeof(sgx_reg));
+    hset("/arm-io/gfx-asc", "reg", asc_reg, sizeof(asc_reg));
+    t31_seg[0] = (struct adt_segment_ranges){T31_TEXT, FW_VA, T31_TEXT, 0x60000, 1};
+    t31_seg[1] = (struct adt_segment_ranges){0x10001918000, FW_VA + 0x60000, 0x10001918000,
+                                             0x12c000, 0x10};
+    t31_seg[2] = (struct adt_segment_ranges){0x10001a44000, FW_VA + 0x18c000, 0x10001a44000,
+                                             0x8000, 0};
+    t31_set_segments(3);
+    hset(T31_NUB, "uuid", uuid, strlen(uuid) + 1);
+    hset_u32(T31_NUB, "pre-loaded", 1);
+    hset_u32(T31_NUB, "coredump-copy-buffer", 0x8000);
+    t31_set_header(uuid);
+
+    mmio_set(T31_SGX + 0xd04000, 0x07041100, 0);
+    mmio_set(T31_SGX + 0xd04010, 0x0021040a, 0);
+    mmio_set(T31_SGX + 0xd04014, 0x00040404, 0);
+    mmio_set(T31_SGX + 0xe01500, 0xffffffff, 0);
+    mmio_set(T31_SGX + 0xe01504, 0xff, 0);
+    mmio_set(T31_SGX + 0xe01508, 0, 0);
+    afr_ps = ps_active | ps_auto; /* AFR is always on */
+}
+
+static const char *t31_image_str(const char *name)
+{
+    int node = fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-image");
+    assert(node >= 0);
+    const char *s = fdt_getprop(dtbuf, node, name, NULL);
+    return s ? s : "";
+}
+
+static u32 t31_identity_result(void)
+{
+    int node = fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-powered-identity"), len;
+    assert(node >= 0);
+    const fdt32_t *v = fdt_getprop(dtbuf, node, "probe-result", &len);
+    assert(v && len == 4);
+    return fdt32_ld(v);
+}
+
+/* The GPU's power closure is as it was found, whatever happened */
+static void t31_closure_as_found(void)
+{
+    assert(gfx_ps == 0 && afr_ps == (ps_active | ps_auto) && !unguarded_faults);
+}
+
+static char *t31_opps, *t31_resv; /* the OPP table and the reservations as the DT had them */
+static void t31_run(void)
+{
+    t31_opps = dump_path(dtbuf, "/opp-table-gpu");
+    t31_resv = dump_path(dtbuf, "/reserved-memory");
+    assert(run() == 0);
+    /* Nothing of the 14.x setup: no operating points, no stand-ins, no power values */
+    assert(!strcmp(t31_opps, dump_path(dtbuf, "/opp-table-gpu")));
+    assert(!log_has("stand-in"));
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "asahi,t6031-gpu-standin") < 0);
+    t31_closure_as_found();
+}
+
+static void check_t6031_27_handoff(void)
+{
+    const char *gpu_path = "/soc/gpu@292400000";
+    assert(!strcmp(status_of(dtbuf, gpu_path), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,m3-handoff-version") < 0);
+    assert(gpu_u32("apple,g16-handoff-version") == 2);
+    assert(gpu_u32("apple,coredump-copy-buffer") == 0x8000);
+    assert(!strcmp(t31_image_str("firmware-family"), "27.2"));
+    assert(!strcmp(t31_image_str("family-check"), "passed"));
+    assert(t31_identity_result() == T8122_ID_PASS);
+
+    /* The DT's pagetables-l2 entry stays first, as an alias of shared-l2 */
+    int gpu = fdt_path_offset(dtbuf, "gpu"), len;
+    static const char names[] =
+        "pagetables-l2\0ttbs\0pagetables\0handoff\0shared-l2\0fw-text\0fw-data";
+    const char *actual = fdt_getprop(dtbuf, gpu, "memory-region-names", &len);
+    assert(actual && len == sizeof(names) && !memcmp(actual, names, sizeof(names)));
+    const fdt32_t *regions = gpu_prop("memory-region", &len);
+    assert(regions && len == 7 * 4 && regions[0] == regions[4]);
+    for (size_t i = 0; i < ARRAY_SIZE(t6030_27_ranges); i++) {
+        int node = fdt_node_offset_by_phandle(dtbuf, fdt32_ld(regions + 1 + i));
+        CHK(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+        const fdt64_t *reg = fdt_getprop(dtbuf, node, "reg", &len);
+        assert(reg && len == 16 && fdt64_ld(reg) == t6030_27_ranges[i].base &&
+               fdt64_ld(reg + 1) == t6030_27_ranges[i].size);
+    }
+    const fdt64_t *vas = fdt_getprop(dtbuf, gpu, "apple,firmware-segment-vas", &len);
+    assert(vas && len == 24 && fdt64_ld(vas) == FW_VA && fdt64_ld(vas + 1) == FW_VA + 0x60000 &&
+           fdt64_ld(vas + 2) == FW_VA + 0x18c000);
+    const char *const versions[] = {"apple,firmware-compat", "apple,firmware-version"};
+    for (size_t i = 0; i < ARRAY_SIZE(versions); i++) {
+        const fdt32_t *v = fdt_getprop(dtbuf, gpu, versions[i], &len);
+        assert(v && len == 12 && fdt32_ld(v) == 27 && fdt32_ld(v + 1) == 2 && !fdt32_ld(v + 2));
+    }
+    assert(log_has("T6031 firmware 27.2 handoff published, GPU enabled"));
+}
+
+/* As without the handoff: nothing enabled, nothing reserved, nothing marked */
+static void check_t6031_27_refused(void)
+{
+    const char *gpu_path = "/soc/gpu@292400000";
+    assert(!strcmp(status_of(dtbuf, gpu_path), "disabled"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,g16-handoff-version") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,firmware-segment-vas") < 0);
+    assert(!strcmp(t31_resv, dump_path(dtbuf, "/reserved-memory")));
+    int len;
+    const fdt32_t *compat = gpu_prop("apple,firmware-compat", &len);
+    assert(!compat || (len == 12 && !fdt32_ld(compat)));
+}
+
+static void t6031_27_handoff(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_run();
+    check_t6031_27_handoff();
+    assert(log_has("identified image g15c 27.2 b000"));
+    assert(pmgr_enables == 1);
+}
+
+static void t6031_27_handoff_a000(void)
+{
+    prepare_t6031_27(t6031_27_a000);
+    t31_run();
+    check_t6031_27_handoff();
+    assert(log_has("identified image g15c 27.2 a000"));
+}
+
+/* An image this chip does not list, its own header and the ADT agreeing on it */
+static void t6031_27_unknown_image(void)
+{
+    prepare_t6031_27(t6030_27_b000);
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "unknown"));
+    assert(!strcmp(t31_image_str("family-check"), "not a known 27.2 image of this chip"));
+}
+
+/* The loaded image is not the one the ADT names */
+static void t6031_27_header_uuid(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_set_header(t6031_27_a000);
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "the header's UUID is not the ADT's"));
+}
+
+static void t6031_27_header_text_size(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    fw_hdr[13] = 0x5c000;
+    fw_hdr[11] = 0x5b000;
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "the header's text size is not the ADT's"));
+}
+
+static void t6031_27_header_branch(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    fw_hdr[0] = 0xd503201f; /* not a branch */
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("no 27.2 header at 0x100009f0200: other words (d503201f 64697575 00000005)"));
+    assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
+}
+
+/* A __TEXT inside a TrustZone carveout is never read */
+static void t6031_27_header_carveout(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    mcc_carveouts[0].base = T31_TEXT;
+    mcc_carveouts[0].size = 0x4000;
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
+    assert(log_has("no 27.2 header at 0x100009f0200: not plain DRAM"));
+    assert(!strstr(trace_buf, "read32 fw+"));
+}
+
+/* The image is identified whatever the segment count, but two are not the 27.2 runtime's layout */
+static void t6031_27_two_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_seg[1].unk = 0;
+    t31_set_segments(2);
+    static const char names[] = "__TEXT;__DATA";
+    hset("/arm-io/gfx-asc", "segment-names", names, sizeof(names));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "27.2"));
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/* Nor four, whatever they are */
+static void t6031_27_four_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    struct adt_segment_ranges seg[4] = {t31_seg[0], t31_seg[1], t31_seg[2], t31_seg[2]};
+    hset("/arm-io/gfx-asc", "segment-ranges", seg, sizeof(seg));
+    hset(T31_NUB, "segment-ranges", seg, sizeof(seg));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "27.2"));
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/* A segment list that is not whole segments is not read */
+static void t6031_27_odd_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    hset("/arm-io/gfx-asc", "segment-ranges", t31_seg, sizeof(t31_seg) - 4);
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
+}
+
+static void t6031_27_nub_segments(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    t31_seg[1].phys += 0x4000;
+    hset(T31_NUB, "segment-ranges", t31_seg, sizeof(t31_seg));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("segment-ranges missing or unlike iop-gfx-nub"));
+}
+
+static void t6031_27_identity_mismatch(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    mmio_set(T31_SGX + 0xd04000, 0x07031100, 0);
+    t31_run();
+    check_t6031_27_refused();
+    assert(t31_identity_result() == T8122_ID_MISMATCH);
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+static void t6031_27_identity_fault(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    mmio_set(T31_SGX + 0xe01504, 0, 1);
+    t31_run();
+    check_t6031_27_refused();
+    assert(t31_identity_result() == T8122_ID_READ_FAULT);
+}
+
+static void t6031_27_coredump_absent(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    hdel(T31_NUB, "coredump-copy-buffer");
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("coredump-copy-buffer absent, GPU left disabled"));
+}
+
+static void t6031_27_other_mailbox(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,asc-mailbox-v4"));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("not an AGX ASC mailbox"));
+}
+
+static void t6031_27_dt_window(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    fdt64_t reg[4] = {cpu_to_fdt64(T31_ASC), cpu_to_fdt64(0x6c000), cpu_to_fdt64(T31_SGX + 0x4000),
+                      cpu_to_fdt64(0x3fd8000)};
+    CHK(fdt_setprop(dtbuf, fdt_path_offset(dtbuf, "gpu"), "reg", reg, sizeof(reg)));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("do not match ADT"));
+}
+
+/* Without the opt-in nothing is read, powered or published, as on 14.x */
+static void t6031_27_not_armed(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t6031-gpu", "0"));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!pmgr_enables && !trace_len);
+    assert(fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-image") < 0);
+}
+
+/* A handoff that does not fit in the device tree leaves it as it was, and boots */
+static void t6031_27_small_dt(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_pack(dtbuf));
+    CHK(fdt_open_into(dtbuf, dtbuf, fdt_totalsize(dtbuf) + 0x400));
+    t31_run();
+    check_t6031_27_refused();
+    assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/*
+ * A 14.8.3 image on T6031: the 14.x arm as before (its image facts, the bounded identity read, then
+ * the 14.x setup, which stops here at this fixture's missing power values) and no 27.2 handoff.
+ */
+static void t6031_14_image(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    os_firmware = fw_versions[V14_7];
+    fw_hdr_off = 0x4200;
+    fw_hdr[0] = 0x14000011;
+    fw_hdr[3] = 0x4800;
+    snprintf(fw_version_str, sizeof(fw_version_str), "RTKit-2419.140.12.release");
+    t31_seg[1].unk = 0;
+    t31_set_segments(2);
+    static const char names[] = "__TEXT;__DATA";
+    hset("/arm-io/gfx-asc", "segment-names", names, sizeof(names));
+    t31_run();
+    check_t6031_27_refused();
+    assert(!strcmp(t31_image_str("firmware-family"), "14.8.3"));
+    assert(t31_identity_result() == T8122_ID_PASS);
+    assert(!log_has("27.2"));
+    assert(log_has("T6031 GPU setup failed, leaving the gpu node disabled"));
+}
+#endif
 
 static void t6030_27_handoff(void)
 {
@@ -2589,14 +3065,15 @@ static void t8122_27_start(void)
     assert(gpu_u32("apple,coredump-copy-buffer") == 0x8000);
     assert(gpu_u32("apple,gpu-power-model") == 1);
     int len;
-    const fdt32_t *sram =
-        fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/opp-table-gpu/opp01"), "opp-microvolt-sram", &len);
+    const fdt32_t *sram = fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/opp-table-gpu/opp01"),
+                                      "opp-microvolt-sram", &len);
     assert(sram && len == 4 && fdt32_ld(sram) == 790000);
     assert(identity_u32("probe-result") == T8122_ID_PASS);
     assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,j613-25g83-gpu-handoff") < 0);
     /* One bounded power-on for the identity, released before Linux starts. */
     assert(pmgr_enables == 1 && pmgr_disables == 1 && pmgr_off == 1 && !unguarded_faults);
-    assert(log_has("27.2 machine values: fast-die0 target 88 C, coredump copy buffer 0x8000 bytes"));
+    assert(
+        log_has("27.2 machine values: fast-die0 target 88 C, coredump copy buffer 0x8000 bytes"));
     assert(log_has("handoff version 2 published, GPU enabled (27.2 firmware"));
 }
 static void t8122_27_start_t8122_mailbox(void)
@@ -2707,6 +3184,51 @@ static void t8122_27_restore_failure(void)
     assert(!gpu_prop("apple,m3-handoff-version", NULL));
 }
 
+#ifdef G15_NEW
+/* A T6020 tree as the kernel ships it: the GPU and the PMP's GFX_ entry both on ps_gfx. */
+static int g14s_tree(u32 entry_parent, int entries)
+{
+    CHK(fdt_create_empty_tree(dtbuf, sizeof(dtbuf)));
+    int soc = fdt_add_subnode(dtbuf, 0, "soc"), node;
+    CHK(soc);
+    CHK(node = fdt_add_subnode(dtbuf, soc, "ps-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, node, "phandle", 1));
+    for (int i = entries; i > 0; i--) {
+        char name[16];
+        snprintf(name, sizeof(name), "report@%x", 9 + i);
+        CHK(node = fdt_add_subnode(dtbuf, soc, name));
+        CHK(fdt_setprop_string(dtbuf, node, "label", "pmp-gfx"));
+        CHK(fdt_setprop_u32(dtbuf, node, "power-domains", entry_parent));
+    }
+    CHK(node = fdt_add_subnode(dtbuf, soc, "gpu"));
+    CHK(fdt_setprop_string(dtbuf, node, "compatible", "apple,agx-t6020"));
+    CHK(fdt_setprop_u32(dtbuf, node, "power-domains", 1));
+    return gpu26_pmp_domain(dtbuf, &g14s_target);
+}
+static void g14s_27_pmp_domain(void)
+{
+    /* The GPU moves to the entry, whose own domain stays ps_gfx; a second run changes nothing. */
+    for (int run = 0; run < 2; run++) {
+        CHK(run ? gpu26_pmp_domain(dtbuf, &g14s_target) : g14s_tree(1, 1));
+        int entry = fdt_path_offset(dtbuf, "/soc/report@a");
+        CHK(entry);
+        assert(gpu26_phandle_node(dtbuf, &g14s_target, "power-domains") == entry);
+        assert(fdt32_ld(fdt_getprop(dtbuf, entry, "power-domains", NULL)) == 1);
+    }
+    /* No entry, two of them, or one on another domain: refused, and the GPU stays on ps_gfx. */
+    const struct {
+        u32 parent;
+        int entries;
+    } bad[] = {{1, 0}, {1, 2}, {7, 1}};
+    for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+        assert(g14s_tree(bad[i].parent, bad[i].entries) < 0);
+        assert(gpu26_phandle_node(dtbuf, &g14s_target, "power-domains") ==
+               fdt_path_offset(dtbuf, "/soc/ps-gfx"));
+    }
+    /* The other families keep the domain their DT gives them. */
+    assert(!g13g_target.pmp_label && !g14g_target.pmp_label && !t8122_target.pmp_label);
+}
+#endif
 static void t8122_27_start_refused_diag(void)
 {
     /* A refused start keeps chosen.asahi,t8122-gpu-power-diag=1 as before. */
@@ -2738,8 +3260,8 @@ static void t8122_25_handoff_v1(void)
 /* ---------- T8142 (M5, G17): the reserved regions of the firmware's data ---------- */
 
 /* The J813's sgx regions on macOS 27.0 (26A428), from its ADT. */
-#define T8142_GFX_DATA  0x10002444000UL
-#define T8142_GFX1_DATA 0x1000250c000UL
+#define T8142_GFX_DATA   0x10002444000UL
+#define T8142_GFX1_DATA  0x1000250c000UL
 #define T8142_DT_FW_DATA 0x10002444000UL /* the kernel DT's own default */
 
 /*
@@ -2749,12 +3271,26 @@ static void t8122_25_handoff_v1(void)
  */
 static u32 t8142_count = 13, t8142_num_states = 12, t8142_opps = 13;
 static bool t8142_j704_states;
+/*
+ * apple,sram-microvolt in the GPU node: -1 leaves it out (every G17 SoC but T8142), otherwise
+ * that many 0 cells. With t8142_sram_overflow the ADT's top SRAM state cannot be given in uV.
+ */
+static int t8142_sram_cells = -1;
+static bool t8142_sram_overflow;
+/*
+ * opp-microvolt-sram in each OPP: -1 leaves it out, otherwise that many 0 cells; the OPP at
+ * t8142_opp_sram_skip (if >= 0) goes without it.
+ */
+static int t8142_opp_sram_cells = -1, t8142_opp_sram_skip = -1;
 
 /* J704 ADT perf-states (MHz, mV): 0 first, as on the J813 */
-static const u32 t8142_j704_mhz[14] = {0,   338, 486,  636,  796,  888,  988,
+static const u32 t8142_j704_mhz[14] = {0,    338,  486,  636,  796,  888,  988,
                                        1084, 1182, 1278, 1374, 1470, 1578, 1620};
-static const u32 t8142_j704_mv[14] = {0,   610, 625, 655, 700, 725, 745,
+static const u32 t8142_j704_mv[14] = {0,   610, 625, 655, 700, 725,  745,
                                       775, 805, 840, 885, 940, 1010, 1030};
+/* J704 ADT perf-states-sram (mV): a 770 mV floor, then the core voltage */
+static const u32 t8142_j704_sram_mv[14] = {770, 770, 770, 770, 770, 770,  770,
+                                           775, 805, 840, 885, 940, 1010, 1030};
 
 static void t8142_shape(u32 count, u32 num_states, u32 opps, bool j704_states)
 {
@@ -2778,14 +3314,23 @@ static void t8142_setup(bool shared_ro, u64 ro0_base, bool fw_data_node)
     struct perf_state states[G17_MAX_PERF_STATES + 1];
     assert(t8142_count <= ARRAY_SIZE(states));
     for (u32 i = 0; i < t8142_count; i++)
-        states[i] = t8142_j704_states ?
-            (struct perf_state){t8142_j704_mhz[i] * 1000000u, t8142_j704_mv[i]} :
-            (struct perf_state){i ? 300000000u + 100000000u * i : 0, i ? 600 + 20 * i : 0};
+        states[i] =
+            t8142_j704_states
+                ? (struct perf_state){t8142_j704_mhz[i] * 1000000u, t8142_j704_mv[i]}
+                : (struct perf_state){i ? 300000000u + 100000000u * i : 0, i ? 600 + 20 * i : 0};
     hset_u32(sgx, "perf-state-count", t8142_count);
     hset_u32(sgx, "gpu-num-perf-states", t8142_num_states);
     hset_u32(sgx, "perf-state-table-count", 1);
     hset(sgx, "perf-states", states, t8142_count * sizeof(states[0]));
-    hset(sgx, "perf-states-sram", states, t8142_count * sizeof(states[0]));
+    struct perf_state sram[G17_MAX_PERF_STATES + 1];
+    for (u32 i = 0; i < t8142_count; i++) {
+        sram[i] = states[i];
+        if (t8142_j704_states)
+            sram[i].volt = t8142_j704_sram_mv[i];
+    }
+    if (t8142_sram_overflow)
+        sram[t8142_count - 1].volt = UINT32_MAX / 1000 + 1;
+    hset(sgx, "perf-states-sram", sram, t8142_count * sizeof(sram[0]));
     static const struct {
         const char *name;
         u64 base, size;
@@ -2829,11 +3374,17 @@ static void t8142_setup(bool shared_ro, u64 ro0_base, bool fw_data_node)
         CHK(opp);
         CHK(fdt_setprop_u64(dt, opp, "opp-hz", 0));
         CHK(fdt_setprop_u32(dt, opp, "opp-microvolt", 0));
+        if (t8142_opp_sram_cells >= 0 && i != t8142_opp_sram_skip) {
+            static const fdt32_t zero[2];
+            assert(t8142_opp_sram_cells <= (int)ARRAY_SIZE(zero));
+            CHK(fdt_setprop(dt, opp, "opp-microvolt-sram", zero,
+                            t8142_opp_sram_cells * sizeof(zero[0])));
+        }
     }
     int resv = fdt_add_subnode(dt, 0, "reserved-memory");
     CHK(resv);
     static const char *const nodes[] = {"uat-handoff", "uat-l2-pagetables", "uat-pagetables",
-                                        "uat-ttbs", "gfx-data", "gfx1-data"};
+                                        "uat-ttbs",    "gfx-data",          "gfx1-data"};
     for (size_t i = 0; i < ARRAY_SIZE(nodes); i++)
         add_resv(dt, resv, nodes[i], 0x50 + i);
     if (fw_data_node) {
@@ -2850,6 +3401,11 @@ static void t8142_setup(bool shared_ro, u64 ro0_base, bool fw_data_node)
     CHK(gpu);
     CHK(fdt_setprop_string(dt, gpu, "compatible", "apple,agx-t8142"));
     CHK(fdt_setprop_u32(dt, gpu, "operating-points-v2", 0x40));
+    if (t8142_sram_cells >= 0) {
+        static const fdt32_t zero[G17_MAX_PERF_STATES + 1];
+        assert(t8142_sram_cells <= (int)ARRAY_SIZE(zero));
+        CHK(fdt_setprop(dt, gpu, "apple,sram-microvolt", zero, t8142_sram_cells * sizeof(zero[0])));
+    }
 }
 
 static void t8142_reg(const char *path, u64 *base, u64 *size)
@@ -2983,6 +3539,259 @@ static void t8142_one_state(void)
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@582600000"), "disabled"));
 }
 
+/* J704 with apple,sram-microvolt: every 0 cell becomes the ADT's perf-states-sram, in uV. */
+static void t8142_j704_sram(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_sram_cells = 14;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    int gpu = fdt_path_offset(dtbuf, "/soc/gpu@582600000"), len;
+    const fdt32_t *uv = fdt_getprop(dtbuf, gpu, "apple,sram-microvolt", &len);
+    assert(uv && len == 14 * 4);
+    for (int i = 0; i < 14; i++)
+        assert(fdt32_ld(&uv[i]) == t8142_j704_sram_mv[i] * 1000u);
+    assert(!log_has("disabling GPU"));
+}
+
+/*
+ * A node without apple,sram-microvolt neither gains it nor has its SRAM table checked: an
+ * ADT SRAM state that does not fit in uV leaves the GPU on.
+ */
+static void t8142_sram_absent(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_sram_overflow = true;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    assert(prop_len(dtbuf, "/soc/gpu@582600000", "apple,sram-microvolt") < 0);
+    assert(!log_has("disabling GPU"));
+}
+
+/* One cell short of the ADT's perf states: the GPU is disabled and the cells stay 0. */
+static void t8142_sram_wrong_len(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_sram_cells = 13;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@582600000"), "disabled"));
+    int gpu = fdt_path_offset(dtbuf, "/soc/gpu@582600000"), len;
+    const fdt32_t *uv = fdt_getprop(dtbuf, gpu, "apple,sram-microvolt", &len);
+    assert(uv && len == 13 * 4);
+    for (int i = 0; i < 13; i++)
+        assert(fdt32_ld(&uv[i]) == 0);
+}
+
+/* An ADT SRAM state that does not fit in uV, with the property: disabled, nothing written. */
+static void t8142_sram_overflow_refused(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_sram_cells = 14;
+    t8142_sram_overflow = true;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@582600000"), "disabled"));
+    int gpu = fdt_path_offset(dtbuf, "/soc/gpu@582600000"), len;
+    const fdt32_t *uv = fdt_getprop(dtbuf, gpu, "apple,sram-microvolt", &len);
+    assert(uv && len == 14 * 4);
+    for (int i = 0; i < 14; i++)
+        assert(fdt32_ld(&uv[i]) == 0);
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp;
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *core = fdt_getprop(dtbuf, opp, "opp-microvolt", &len);
+        assert(core && fdt32_ld(core) == 0);
+    }
+}
+
+/* Every OPP's opp-microvolt-sram cell, in uV; want == NULL expects them all still 0. */
+static void t8142_expect_opp_sram(const u32 *want_mv, int n)
+{
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp, i = 0, len;
+    assert(opps >= 0);
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *uv = fdt_getprop(dtbuf, opp, "opp-microvolt-sram", &len);
+        assert(uv && len == 4);
+        assert(fdt32_ld(uv) == (want_mv ? want_mv[i] * 1000u : 0));
+        i++;
+    }
+    assert(i == n);
+}
+
+/*
+ * J704 with opp-microvolt-sram in every OPP: each becomes its perf-states-sram voltage, next to
+ * the core voltage from perf-states, and the GPU node gains no apple,sram-microvolt.
+ */
+static void t8142_opp_sram(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_expect_opp_sram(t8142_j704_sram_mv, 14);
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp, i = 0, len;
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *uv = fdt_getprop(dtbuf, opp, "opp-microvolt", &len);
+        assert(uv && len == 4 && fdt32_ld(uv) == t8142_j704_mv[i] * 1000u);
+        i++;
+    }
+    assert(prop_len(dtbuf, "/soc/gpu@582600000", "apple,sram-microvolt") < 0);
+    assert(!log_has("disabling GPU"));
+}
+
+/* The J813 shape (13 states): the same fill. */
+static void t8142_opp_sram_j813(void)
+{
+    t8142_opp_sram_cells = 1;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    u32 want[13];
+    for (u32 i = 0; i < 13; i++)
+        want[i] = i ? 600 + 20 * i : 0;
+    t8142_expect_opp_sram(want, 13);
+}
+
+/* One OPP without the property: the GPU is disabled and no cell is written. */
+static void t8142_opp_sram_partial(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_opp_sram_skip = 5;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@582600000"), "disabled"));
+    assert(log_has("13 of 14 OPPs have opp-microvolt-sram"));
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp, len;
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *uv = fdt_getprop(dtbuf, opp, "opp-microvolt-sram", &len);
+        assert(!uv || fdt32_ld(uv) == 0);
+    }
+}
+
+/* Two cells per OPP (a two-table layout) on a one-table ADT: disabled, nothing written. */
+static void t8142_opp_sram_wrong_len(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 2;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@582600000"), "disabled"));
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp, len;
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *uv = fdt_getprop(dtbuf, opp, "opp-microvolt-sram", &len);
+        assert(uv && len == 8 && fdt32_ld(&uv[0]) == 0 && fdt32_ld(&uv[1]) == 0);
+    }
+}
+
+/* An ADT SRAM state that does not fit in uV, with the OPP property: disabled, nothing written. */
+static void t8142_opp_sram_overflow(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_sram_overflow = true;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@582600000"), "disabled"));
+    t8142_expect_opp_sram(NULL, 14);
+}
+
+/* Both layouts at once (node table and OPP cells): both get the same voltages. */
+static void t8142_opp_sram_and_node(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_sram_cells = 14;
+    t8142_opp_sram_cells = 1;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_expect_opp_sram(t8142_j704_sram_mv, 14);
+    int gpu = fdt_path_offset(dtbuf, "/soc/gpu@582600000"), len;
+    const fdt32_t *uv = fdt_getprop(dtbuf, gpu, "apple,sram-microvolt", &len);
+    assert(uv && len == 14 * 4);
+    for (int i = 0; i < 14; i++)
+        assert(fdt32_ld(&uv[i]) == t8142_j704_sram_mv[i] * 1000u);
+}
+
+#if !G17_FILL_SRAM
+/*
+ * A direct Stage 1 OS boot (CHAINLOADING without ESP_STAGE2) does not fill SRAM voltages, so it
+ * must not judge the per-OPP SRAM cells either: whatever their layout, the GPU setup goes on as
+ * before the fill existed and every cell keeps the DT's value. Ways this could fail: the width
+ * check, the all-or-none check or the ADT overflow check disables the GPU; a cell is written.
+ */
+static void t8142_stage1_opp_sram_untouched(int cells)
+{
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp, len;
+    assert(opps >= 0);
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *uv = fdt_getprop(dtbuf, opp, "opp-microvolt-sram", &len);
+        if (!uv)
+            continue;
+        assert(len == cells * 4);
+        for (int i = 0; i < cells; i++)
+            assert(fdt32_ld(&uv[i]) == 0);
+    }
+    assert(!log_has("disabling GPU"));
+    assert(!log_has("OPPs have opp-microvolt-sram"));
+}
+
+/* Every OPP has one cell: the GPU is set up, the cells stay 0. */
+static void t8142_stage1_opp_sram(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(1);
+}
+
+/* One OPP without the property: Stage 1 ignores the layout, as before. */
+static void t8142_stage1_opp_sram_partial(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_opp_sram_skip = 5;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(1);
+}
+
+/* Two cells per OPP: not checked in Stage 1. */
+static void t8142_stage1_opp_sram_wrong_len(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 2;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(2);
+}
+
+/* An ADT SRAM state that does not fit in uV: Stage 1 never converts it. */
+static void t8142_stage1_opp_sram_overflow(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_sram_overflow = true;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(1);
+}
+#endif
+
 /* ---------- T8140 (A18 Pro, G17P): both roles' __DATA as gpu-fw-data ---------- */
 
 /* The J700's sgx data regions, from its ADT: gfx-data, then gfx1-data right after it. */
@@ -2994,10 +3803,10 @@ static void t8142_one_state(void)
 
 enum t8140_case {
     T8140_CONTIGUOUS,
-    T8140_APART,        /* gfx1-data one page after the end of gfx-data */
-    T8140_NO_GFX1,      /* the ADT has no gfx1-data */
-    T8140_ON_RESERVED,  /* another enabled reserved-memory node covers part of the span */
-    T8140_UNALIGNED,    /* gfx-data-size not a multiple of 16 KiB */
+    T8140_APART,       /* gfx1-data one page after the end of gfx-data */
+    T8140_NO_GFX1,     /* the ADT has no gfx1-data */
+    T8140_ON_RESERVED, /* another enabled reserved-memory node covers part of the span */
+    T8140_UNALIGNED,   /* gfx-data-size not a multiple of 16 KiB */
 };
 
 static void t8140_setup(enum t8140_case c, bool fw_data_node)
@@ -3036,8 +3845,8 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
         hset_u64(sgx, strdup(prop), regions[i].size);
     }
     hset_u64(sgx, "gfx-data-base", T8140_GFX_DATA);
-    hset_u64(sgx, "gfx-data-size", c == T8140_UNALIGNED ? T8140_GFX_DATA_SIZE + 0x1000
-                                                        : T8140_GFX_DATA_SIZE);
+    hset_u64(sgx, "gfx-data-size",
+             c == T8140_UNALIGNED ? T8140_GFX_DATA_SIZE + 0x1000 : T8140_GFX_DATA_SIZE);
     if (c != T8140_NO_GFX1) {
         hset_u64(sgx, "gfx1-data-base", T8140_GFX1_DATA + (c == T8140_APART ? 0x4000 : 0));
         hset_u64(sgx, "gfx1-data-size", T8140_GFX1_DATA_SIZE);
@@ -3194,6 +4003,25 @@ static const struct {
     {"t8122-27-diag-release-failure", t8122_27_diag_release_failure},
     {"t8122-27-reserve-failure", t8122_27_reserve_failure},
     {"t6030-27-reserve-failure", t6030_27_reserve_failure},
+    {"t6031-27-handoff", t6031_27_handoff},
+    {"t6031-27-handoff-a000", t6031_27_handoff_a000},
+    {"t6031-27-unknown-image", t6031_27_unknown_image},
+    {"t6031-27-header-uuid", t6031_27_header_uuid},
+    {"t6031-27-header-text-size", t6031_27_header_text_size},
+    {"t6031-27-header-branch", t6031_27_header_branch},
+    {"t6031-27-header-carveout", t6031_27_header_carveout},
+    {"t6031-27-two-segments", t6031_27_two_segments},
+    {"t6031-27-four-segments", t6031_27_four_segments},
+    {"t6031-27-odd-segments", t6031_27_odd_segments},
+    {"t6031-27-nub-segments", t6031_27_nub_segments},
+    {"t6031-27-identity-mismatch", t6031_27_identity_mismatch},
+    {"t6031-27-identity-fault", t6031_27_identity_fault},
+    {"t6031-27-coredump-absent", t6031_27_coredump_absent},
+    {"t6031-27-other-mailbox", t6031_27_other_mailbox},
+    {"t6031-27-dt-window", t6031_27_dt_window},
+    {"t6031-27-not-armed", t6031_27_not_armed},
+    {"t6031-27-small-dt", t6031_27_small_dt},
+    {"t6031-14-image", t6031_14_image},
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},
     {"t8122-25-wrong-input-compat", t8122_25_wrong_input_compat},
@@ -3229,6 +4057,7 @@ static const struct {
     {"t8122-27-start-identity-mismatch", t8122_27_start_identity_mismatch},
     {"t8122-27-restore-failure", t8122_27_restore_failure},
     {"t8122-27-start-refused-diag", t8122_27_start_refused_diag},
+    {"g14s-27-pmp-domain", g14s_27_pmp_domain},
 #endif
     {"t6030-dry", t6030_dry},
     {"t6030-armed", t6030_armed},
@@ -3288,12 +4117,12 @@ static const struct {
     {"t8122-j613-standin-wrong-id", t8122_j613_standin_wrong_id},
     {"t8122-fuse-decode", t8122_fuse_decode},
     {"t8122-j613-fuse-export", t8122_j613_fuse_export},
-    {"t8122-fuse-not-j613", t8122_fuse_not_j613},
+    {"t8122-fuse-other-board", t8122_fuse_other_board},
     {"t8122-j613-fuse-fault", t8122_j613_fuse_fault},
     {"t8122-j613-standin-fuse-off", t8122_j613_standin_fuse_off},
     {"t8122-j613-standin-fuse-on", t8122_j613_standin_fuse_on},
     {"t8122-j613-standin-fuse-on-fault", t8122_j613_standin_fuse_on_fault},
-    {"t8122-j613-standin-fuse-not-j613", t8122_j613_standin_fuse_not_j613},
+    {"t8122-standin-fuse-not-air", t8122_standin_fuse_not_air},
     {"t8122-j615-full14", t8122_j615_full14},
     {"t8122-air-per-mac-power", t8122_air_per_mac_power},
     {"t8122-j615-full14-unknown-image", t8122_j615_full14_unknown_image},
@@ -3309,6 +4138,22 @@ static const struct {
     {"t8142-mixed-shape", t8142_mixed_shape},
     {"t8142-too-many-states", t8142_too_many_states},
     {"t8142-one-state", t8142_one_state},
+    {"t8142-j704-sram", t8142_j704_sram},
+    {"t8142-sram-absent", t8142_sram_absent},
+    {"t8142-sram-wrong-len", t8142_sram_wrong_len},
+    {"t8142-sram-overflow", t8142_sram_overflow_refused},
+    {"t8142-opp-sram", t8142_opp_sram},
+    {"t8142-opp-sram-j813", t8142_opp_sram_j813},
+    {"t8142-opp-sram-partial", t8142_opp_sram_partial},
+    {"t8142-opp-sram-wrong-len", t8142_opp_sram_wrong_len},
+    {"t8142-opp-sram-overflow", t8142_opp_sram_overflow},
+    {"t8142-opp-sram-and-node", t8142_opp_sram_and_node},
+#if !G17_FILL_SRAM
+    {"t8142-stage1-opp-sram", t8142_stage1_opp_sram},
+    {"t8142-stage1-opp-sram-partial", t8142_stage1_opp_sram_partial},
+    {"t8142-stage1-opp-sram-wrong-len", t8142_stage1_opp_sram_wrong_len},
+    {"t8142-stage1-opp-sram-overflow", t8142_stage1_opp_sram_overflow},
+#endif
     {"t8140-fw-data", t8140_fw_data},
     {"t8140-fw-data-apart", t8140_fw_data_apart},
     {"t8140-fw-data-no-gfx1", t8140_fw_data_no_gfx1},
