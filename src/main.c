@@ -343,18 +343,9 @@ static void j873g_debugport_check(void)
 
 static void j873g_run_proxy(void)
 {
-    u32 model_len = 0, target_len = 0;
-    const char *model = adt_getprop(adt, 0, "model", &model_len);
-    const char *target = adt_getprop(adt, 0, "target-type", &target_len);
-
-    if (board_id != 0x24 || !model || model_len != sizeof("Mac18,5") ||
-        memcmp(model, "Mac18,5", sizeof("Mac18,5")) || !target || target_len != sizeof("J873g") ||
-        memcmp(target, "J873g", sizeof("J873g")))
-        panic("Unsupported T8152 board\n");
-
     /* Adopt firmware power and USB state. Only the qualified display route
      * may be initialized here; secondary CPUs remain parked for the proxy. */
-    printf("J873g: KIS bring-up with native SMP\n");
+    printf("T8152: bring-up with native SMP (board 0x%x)\n", board_id);
     mmu_init();
     wdt_disable();
     if (smp_init() < 0)
@@ -371,9 +362,10 @@ static void j873g_run_proxy(void)
     fb_display_logo();
     fb_set_active(true);
 #endif
-    /* What the J873 Linux device trees expect the loader to have done. */
+    /* What the T8152 Linux device trees expect the loader to have done. */
     j873_usb_prep();
     j873_n1_power();
+    j873_sdreader_power();
     j873_pcie_prep();
     printf("Initialization complete.\n");
 
