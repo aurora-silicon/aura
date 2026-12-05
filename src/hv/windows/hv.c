@@ -158,7 +158,7 @@ int hv_windows_configure(u64 flags)
     if (hv_windows_initialized ||
         ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && !(flags & HV_WINDOWS_CPUFREQ)) ||
         flags & ~(HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_FB_SHADOW | HV_WINDOWS_SERIAL_CAPTURE |
-                  HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ))
+                  HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ | HV_WINDOWS_TSO))
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CDC) &&
         ((flags & HV_WINDOWS_SERIAL_CAPTURE) || uartproxy_iodev < IODEV_USB0 ||
@@ -166,7 +166,11 @@ int hv_windows_configure(u64 flags)
         return -1;
     if ((flags & HV_WINDOWS_GUEST_COMPAT) && chip_id != T8142)
         return -1;
-    if ((flags & (HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ)) && (chip_id != T8142 || board_id != 0x24))
+    if ((flags & HV_WINDOWS_CPUFREQ) &&
+        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
+        return -1;
+    if ((flags & HV_WINDOWS_MTP) &&
+        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
         return -1;
@@ -211,6 +215,11 @@ bool hv_windows_cpufreq_owned(void)
     // through debug pauses and terminal drain; a fresh resident releases it.
     // An explicit E boot state closes host requests too, so nothing undoes it.
     return (hv_windows_flags & HV_WINDOWS_CPUFREQ) != 0 || hv_windows_ecpu_state != 0;
+}
+
+bool hv_windows_tso_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_TSO) != 0;
 }
 
 bool hv_windows_can_prepare_device(void)
@@ -290,6 +299,41 @@ static u64 hv_secondary_read_ctxr_d_ctl(void)
     return ctl;
 }
 
+#define ACTLR_EL1_EnTSO BIT(1)
+
+static void hv_windows_enable_tso(void)
+{
+    if (!hv_windows_tso_enabled())
+        return;
+
+    u64 aidr = mrs(AIDR_EL1);
+    if (!(aidr & AIDR_EL1_TSO)) {
+        printf("HV: TSO requested but AIDR_EL1=0x%lx lacks TSO bit\n", aidr);
+        return;
+    }
+
+    u64 before = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+    u64 target = before | ACTLR_EL1_EnTSO;
+
+    if (target != before) {
+        if (cpu_features->actlr_el2)
+            msr(SYS_ACTLR_EL12, target);
+        else
+            msr(SYS_IMP_APL_ACTLR_EL12, target);
+        sysop("dsb sy");
+        sysop("isb");
+    }
+
+    u64 after = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+    if (after & ACTLR_EL1_EnTSO) {
+        printf("HV: TSO enabled (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx)\n", aidr, before, after);
+    } else {
+        printf("HV: WARNING: TSO bit did not stick (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx); "
+               "enroll a kcbz=0 Mach-O Stage 1 to unlock ACTLR_EL1\n",
+               aidr, before, after);
+    }
+}
+
 static void hv_windows_log_boot_ctxr(void)
 {
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
@@ -299,7 +343,9 @@ static void hv_windows_log_boot_ctxr(void)
         printf("HV: %s bounds [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
     }
 
-    if (chip_id == T8142) {
+    if (chip_id == T8142 || chip_id == T6030 || chip_id == T6031 || chip_id == T6032 ||
+        chip_id == T6034) {
+        u64 aidr = mrs(AIDR_EL1);
         u64 actlr_el2 = mrs(ACTLR_EL2);
         u64 actlr_el12 =
             cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
@@ -310,11 +356,15 @@ static void hv_windows_log_boot_ctxr(void)
         hacr = mrs(HACR_EL2);
         exc_guard = saved;
         if (exc_count == before)
-            printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=0x%lx\n",
-                   actlr_el2, actlr_el12, hacr);
+            printf("HV: chip 0x%x boot sysregs: AIDR_EL1=0x%lx(TSO=%d) ACTLR_EL2=0x%lx "
+                   "ACTLR_EL12=0x%lx(EnTSO=%d) HACR_EL2=0x%lx\n",
+                   chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
+                   (int)!!(actlr_el12 & ACTLR_EL1_EnTSO), hacr);
         else
-            printf("HV: T8142 boot sysregs: ACTLR_EL2=0x%lx ACTLR_EL12=0x%lx HACR_EL2=<locked>\n",
-                   actlr_el2, actlr_el12);
+            printf("HV: chip 0x%x boot sysregs: AIDR_EL1=0x%lx(TSO=%d) ACTLR_EL2=0x%lx "
+                   "ACTLR_EL12=0x%lx(EnTSO=%d) HACR_EL2=<locked>\n",
+                   chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
+                   (int)!!(actlr_el12 & ACTLR_EL1_EnTSO));
     }
 }
 
@@ -627,11 +677,17 @@ int hv_init(void)
     // No guest vectors initially
     msr(VBAR_EL12, 0);
 
-    // set up a HACR bit (56)
+    // Trap Apple IMPDEF PMUv3 accesses (bit 56) and, on Fast-IPI targets,
+    // trap EL1 IPI_RR/IPI_SR/IPI_CR accesses (bit 16 = HACR_TRAP_IPI) so EL2
+    // can tag guest-originated Fast-IPIs before the target core takes the FIQ.
+    // The generic Python HV.init() path sets hacr.TRAP_IPI=1, whereas
+    // boot_windows.py returns early to preserve C-owned HCR/HACR policy.
     printf("DEBUG: setting up HACR\n");
     if (cpu_features->apple_sysregs_unlocked) {
-        uint64_t hacr_val = mrs(HACR_EL2);
-        msr(HACR_EL2, hacr_val | BIT(56));
+        uint64_t hacr_val = mrs(HACR_EL2) | BIT(56);
+        if (cpu_features->fast_ipi)
+            hacr_val |= BIT(16);
+        msr(HACR_EL2, hacr_val);
     }
 
     //
@@ -673,10 +729,24 @@ int hv_init(void)
 
     if (hv_has_ecv) {
         printf("HV: ECV enabled\n");
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+        /*
+         * Native-AIC timer reflection relies on EL1 CNTP_{CTL,CVAL,TVAL}_EL0
+         * accesses trapping to EL2 (SYSREG_MAP_REFLECT ->
+         * hv_timer_reflect_guest_rearm()) so m1n1 observes TimerDxe's final
+         * unmasked ENABLE write (latching mu_timer_ready) and every subsequent
+         * Mu/Windows deadline rearm. Keep EL1PCTEN set so CNTPCT_EL0 reads run
+         * natively, and explicitly clear EL1PTEN so an iBoot-inherited bit
+         * cannot bypass reflection. Under VHE (E2H=1), EL2's own host tick
+         * accesses CNTHP_EL2 via CNTP_EL0 and is unaffected by EL1PTEN.
+         */
+        msr(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT | CNTHCTL_EL1PCTEN);
+#else
         // VHE uses the EL1 physical-timer view for the host tick.  Do not
         // depend on EL1PTEN being inherited from iBoot across a soft reboot.
         reg_set(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT |
                                  CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
+#endif
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
     } else {
         printf("HV: No ECV supported\n");
@@ -1274,6 +1344,16 @@ void hv_fb_report(void)
 /* Apply the explicit E boot state once, before any device handoff of guest entry. */
 static bool hv_windows_apply_ecpu(void)
 {
+    if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && chip_id == T6031 && board_id == 0x46) {
+        if (hv_windows_ecpu_attempted)
+            return false;
+        hv_windows_ecpu_attempted = true;
+        if (cpufreq_t6031_windows_boot()) {
+            printf("HV: T6031 boot cpufreq not applied; reset before another session\n");
+            return false;
+        }
+        return true;
+    }
     if (!hv_windows_ecpu_state)
         return true;
     if (hv_windows_ecpu_attempted)
@@ -1402,6 +1482,8 @@ int hv_start(void *entry, u64 regs[4])
         hv_secondary_info.apvmkeyhi = mrs(SYS_IMP_APL_APVMKEYHI_EL2);
         hv_secondary_info.apsts = mrs(SYS_IMP_APL_APSTS_EL12);
     }
+    hv_windows_enable_tso();
+
     hv_secondary_info.actlr_el2 = mrs(ACTLR_EL2);
     if (cpu_features->actlr_el2)
         hv_secondary_info.actlr_el1 = mrs(SYS_ACTLR_EL12);
@@ -1423,17 +1505,23 @@ int hv_start(void *entry, u64 regs[4])
     hv_vgicv3_init_list_registers();
 #endif
 
-    if (cpu_features->counter_redirect) {
+    if (chip_id == T8142 && cpu_features->counter_redirect) {
         /*
          * The J813 launcher supplies Mu as a raw FD, so run_guest.py does not
-         * apply its Mach-O counter-redirect setup.  Mu still expects the
-         * architectural counter view rather than Apple's scaled redirect.
-         * Program both the host and guest aliases before the first EL1 read.
+         * apply its Mach-O counter-redirect setup.  T8142 still needs the
+         * architectural counter redirect disabled here.  M3-class chips (such
+         * as T6031) advertise CNTFRQ_EL0 = 1 GHz and run with AGTCNTRDIR = 0
+         * from chickens.c so CNTPCT/CNTP match CNTFRQ_EL0; setting
+         * AGTCNTRDIR_DISABLE on M3 drops the counter to 24 MHz (41.67x slower
+         * than CNTFRQ_EL0).
          */
         msr(SYS_IMP_APL_AGTCNTRDIR_EL1, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         sysop("isb");
-        printf("HV: T8142: architectural counter redirect selected for raw Mu guest\n");
+        msr(CNTHCTL_EL2, hv_secondary_info.cnthctl);
+        sysop("isb");
+        printf("HV: chip 0x%x: architectural counter redirect selected for raw Mu guest\n",
+               chip_id);
     }
 
     if (cpu_features->counter_redirect) {

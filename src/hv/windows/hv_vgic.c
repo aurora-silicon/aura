@@ -59,7 +59,8 @@ static bool hv_vgic_aic_armed = false;
 
 static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
-    if (hv_vgic_aic_armed || irq_num < 32 || chip_id != T8142)
+    if (hv_vgic_aic_armed || irq_num < 32 ||
+        (chip_id != T8142 && chip_id != T6031 && chip_id != T6034))
         return;
 
     hv_vgic_aic_armed = true;
@@ -2216,10 +2217,19 @@ void hv_vgicv3_init(void)
             its_base = ITS_BASE_42_BIT;
             num_cpus = (u16)smp_cpu_count();
             break;
+        case T6031:
+        case T6034:
+            /* Match T6031FamilyPkg.dsc.inc GICD/GICR PCDs (0xf00000000 / 0xf10000000). */
+            dist_base = DIST_BASE_36_BIT;
+            redist_base = REDIST_BASE_36_BIT;
+            its_base = ITS_BASE_36_BIT;
+            num_cpus = hv_vgic_live_cpu_count();
+            if (num_cpus != (u16)smp_cpu_count())
+                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
+                       smp_cpu_count());
+            break;
         // case T6030:
-        // case T6031:
         // case 0x6032:
-        // case T6034:
         // case 0x6040:
         // case 0x6041:
         // case T8122:

@@ -27,21 +27,37 @@ MTP_HANDOFF = 0x0400
 CPUFREQ_OWNERSHIP = 0x0800
 XFER = 0x2000  # HvXfer bulk channel: P_HV_MAP_XFER + HV_XFER events (src/hv/windows/hv_xfer.c)
 ECPU_BOOT_STATE = 0x4000  # P_HV_WINDOWS_ECPU_BOOT_STATE (docs/t8142-ecpu-stepup.md)
+TSO = 0x8000  # Hardware TSO enable: HV_WINDOWS_TSO (ACTLR_EL12.EnTSO)
 CONFIG_T8142_EXPERIMENTAL = 0x0001
 CONFIG_FRAMEBUFFER_SHADOW = 0x0002
 CONFIG_SERIAL_CAPTURE = 0x0004
 CONFIG_SERIAL_CDC = 0x0008
 CONFIG_MTP = 0x0010
 CONFIG_CPUFREQ = 0x0020
+CONFIG_TSO = 0x0040
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
 MTP_RESERVED_BASE = 0x10020000000
+MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_SIZE = 0x200000
+MTP_PROFILES = {
+    "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
+    "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
+}
+
+
+def mtp_reserved_base(profile):
+    require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
+    return MTP_PROFILES[profile]["reserved_base"]
 MAX_IMAGE = 1024 * 1024 * 1024
 N1_PROPERTY = "aura,windows-n1-v1"
 N1_BYTES = 128
 CPUFREQ_PROPERTY = "aura,windows-cpufreq-v1"
-# Mu codex/j813-mu-quiet-unified Docs/j813-unified-display-marker.md: 4 bytes, LE 1 selects AURA8171.
+# Mu Docs/j813-unified-display-marker.md: 4 bytes, LE 1 selects unified GPU+panel device.
 UNIFIED_DISPLAY_PROPERTY = "aura,windows-unified-display-v1"
+UNIFIED_DISPLAY_PROFILES = {
+    "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
+    "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
+}
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
 PROXY_HEAP_SIZE = 128 * 1024 * 1024
 N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
@@ -75,7 +91,7 @@ def number(value, label):
 
 def validate_capabilities(value, framebuffer="native", guest_compatibility="none", n1="disabled",
                           reserved_memory=False, serial="disabled", mtp="disabled", cpufreq="disabled",
-                          xfer=False, ecpu_boot_state=0):
+                          xfer=False, ecpu_boot_state=0, tso=False):
     require(isinstance(value, int) and value >> 32 == CAPS_MAGIC >> 32,
             "resident is not an explicit Windows Aura personality")
     require((value >> 16) & 0xffff == CAPS_ABI, "unsupported Windows Aura capability ABI")
@@ -83,7 +99,7 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if framebuffer == "bgra-shadow":
         require(value & FRAMEBUFFER_SHADOW, "resident lacks the framebuffer conversion backend")
     if (framebuffer != "native" or guest_compatibility != "none" or serial in ("capture", "cdc")
-            or mtp != "disabled"):
+            or mtp != "disabled" or tso):
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
     if n1 != "disabled":
         require(value & N1_HANDOFF, "resident lacks the N1 handoff producer")
@@ -106,6 +122,9 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if ecpu_boot_state:
         require(value & ECPU_BOOT_STATE and value & CONFIGURATION,
                 "resident lacks the explicit E-cluster boot state")
+    if tso:
+        require(value & TSO and value & CONFIGURATION,
+                "resident lacks explicit hardware TSO support")
     return value & 0xffff
 
 
@@ -132,6 +151,8 @@ class LaunchPlan:
     xfer: object = None
     ecpu_boot_state: int = 0  # 0: keep the firmware handoff state (key absent)
     unified_display: str = "disabled"  # key absent: Mu keeps the legacy GPU and display pair
+    tso: bool = False
+    pcie: str = "disabled"
 
 
 XFER_FIELDS = {"doorbell", "window_bytes", "serve_dir", "inbox", "compress"}
@@ -254,7 +275,7 @@ def plan_profile(filename):
     require(profile.get("schema") == "aura.windows.boot.v1", "unsupported Windows boot profile")
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
-                             "xfer", "ecpu_boot_state", "unified_display"},
+                             "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -311,13 +332,18 @@ def plan_profile(filename):
     require(n1 == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
             "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
     mtp = profile.get("mtp", "disabled")
-    require(mtp in ("disabled", "j813-v1"), "unsupported MTP handoff profile")
-    require(mtp == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
-            "j813-v1 MTP handoff requires chip 0x8142 and model Mac17,3")
+    require(mtp == "disabled" or mtp in MTP_PROFILES, "unsupported MTP handoff profile")
+    if mtp != "disabled":
+        expected = MTP_PROFILES[mtp]
+        require(chip == expected["chip_id"] and model == expected["model"],
+                f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
-    require(cpufreq in ("disabled", "j813-manual-v1"), "unsupported CPU frequency policy")
-    require(cpufreq == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
+    require(cpufreq in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+            "unsupported CPU frequency policy")
+    require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
+    require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
+            "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -332,12 +358,14 @@ def plan_profile(filename):
         # AppleCpuFreq 0.2.0.3 then fails D0 on a raised E state after reads alone.
     unified_display = "disabled"
     if "unified_display" in profile:
-        # One spelling for on, none for off: absent is the only way to keep the legacy pair.
-        require(profile["unified_display"] == "j813-v1" and type(profile["unified_display"]) is str,
+        # Explicit profile name for on, none for off: absent is the only way to keep the legacy pair.
+        sel = profile["unified_display"]
+        require(type(sel) is str and sel in UNIFIED_DISPLAY_PROFILES,
                 "unsupported unified display selection")
-        require(chip == 0x8142 and model == "Mac17,3",
-                "j813-v1 unified display requires chip 0x8142 and model Mac17,3")
-        unified_display = "j813-v1"
+        expected = UNIFIED_DISPLAY_PROFILES[sel]
+        require(chip == expected["chip_id"] and model == expected["model"],
+                f"{sel} unified display requires chip {expected['chip_id']:#x} and model {expected['model']}")
+        unified_display = sel
     declarations = profile.get("reserved_memory", [])
     require(isinstance(declarations, list) and len(declarations) <= 16,
             "reserved_memory must be a list of at most 16 ranges")
@@ -359,8 +387,14 @@ def plan_profile(filename):
     if mtp != "disabled":
         # This reservation is owned by the device ABI, not an optional hint.
         require("aura-mtp-handoff" not in names, "aura-mtp-handoff is an automatic reservation")
-        reserved.append({"name": "aura-mtp-handoff", "base": MTP_RESERVED_BASE,
+        reserved.append({"name": "aura-mtp-handoff", "base": mtp_reserved_base(mtp),
                          "size": MTP_RESERVED_SIZE})
+    tso = profile.get("tso", False)
+    require(isinstance(tso, bool), "tso must be a boolean")
+    pcie = profile.get("pcie", "disabled")
+    require(pcie in ("disabled", "j516c-v1"), "unsupported PCIe handoff profile")
+    require(pcie == "disabled" or (chip == 0x6031 and model == "Mac15,9"),
+            "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
             "boot_args must be at most 255 ASCII bytes without NUL")
@@ -376,7 +410,8 @@ def plan_profile(filename):
     return LaunchPlan(filename, profile, raw, hashlib.sha256(raw).hexdigest(), b"".join(composed),
                       tuple(images), entry, chip, model, framebuffer, compatibility, usb, n1,
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
-                      ecpu_boot_state=ecpu_boot_state, unified_display=unified_display)
+                      ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
+                      pcie=pcie)
 
 
 def _aligned(value, alignment):
@@ -459,8 +494,13 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1"), "unsupported CPU frequency policy")
+    require(policy in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+            "unsupported CPU frequency policy")
     if policy == "disabled":
+        return None
+    if policy == "j516c-boot-v1":
+        require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
+                "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
         return None
     require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
             "CPU frequency ownership requires the exact J813 target")
@@ -473,11 +513,13 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
 
 def unified_display_marker(selection, chip, board, model):
     """The /chosen marker that makes Mu publish the unified GPU+panel device, or None."""
-    require(selection in ("disabled", "j813-v1"), "unsupported unified display selection")
+    require(selection == "disabled" or selection in UNIFIED_DISPLAY_PROFILES,
+            "unsupported unified display selection")
     if selection == "disabled":
         return None
-    require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
-            "the unified display device requires the exact J813 target")
+    expected = UNIFIED_DISPLAY_PROFILES[selection]
+    require((chip, board, model) == (expected["chip_id"], expected["board_id"], expected["model"]),
+            f"the {selection} unified display device requires the exact target")
     return struct.pack("<I", 1)
 
 
@@ -537,6 +579,265 @@ def prepare_n1_handoff(hv):
         return receipt
     finally:
         hv.u.free(address)
+
+
+def prepare_j516c_pcie_power(hv):
+    """Power on T6031/J516c Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
+    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+        return None
+    require(hv.windows_pcie == "j516c-v1",
+            "unsupported J516c PCIe handoff profile")
+    import time
+    from .fw.smc import SMCClient
+
+    p = hv.p
+    u = hv.u
+    adt = u.adt
+    p.get_exc_count()  # clear any benign pre-existing exception count before SMCClient MMIO
+    smc = SMCClient(u, adt["/arm-io/smc"].get_reg(0)[0])
+    smc.start()
+    try:
+        smc.start_ep(0x20)
+        for key in ("gP13", "gP19"):
+            smc.smcep.write(key, struct.pack("<I", 0x01000001))
+    finally:
+        smc.stop()
+    time.sleep(0.10)  # Tpvperl >= 100 ms
+    return True
+
+
+def prepare_j516c_pcie_handoff(hv):
+    """Bring up T6031/J516c apcie0 (BCM4388 Wi-Fi/BT + GL9755 SDXC) and install NWH2 v2 DART handoff.
+
+    Runs after hv.init() because hv_init() unconditionally calls pcie_shutdown().
+    SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
+    """
+    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+        return None
+    require(hv.windows_pcie == "j516c-v1",
+            "unsupported J516c PCIe handoff profile")
+    import time
+    import zlib
+
+    p = hv.p
+    u = hv.u
+    adt = u.adt
+    ba = u.ba
+    p.get_exc_count()
+    apcie = adt["/arm-io/apcie0"]
+    ecam = apcie.get_reg(0)[0]
+    gpio0 = adt["/arm-io/gpio0"].get_reg(0)[0]
+    port0_base, port0_phy = apcie.get_reg(8)[0], apcie.get_reg(10)[0]
+    port1_base, port1_phy = apcie.get_reg(13)[0], apcie.get_reg(15)[0]
+    dart0_base = adt["/arm-io/dart-apcie0"].get_reg(0)[0]
+    dart1_base = adt["/arm-io/dart-apcie1"].get_reg(0)[0]
+    require(dart0_base == 0x594000000 and dart1_base == 0x595000000,
+            f"unexpected T6031 DART bases: dart0={dart0_base:#x} dart1={dart1_base:#x}")
+
+    # 1. Initialize apcie0 root complex and PHYs (after hv.init()'s pcie_shutdown()).
+    require(p.pcie_init() == 0, "p.pcie_init() failed for J516c apcie0")
+
+    def _gpio_set_out(pin, level):
+        addr = gpio0 + 4 * pin
+        v = (p.read32(addr) & ~0xF) | (1 << 1) | (1 if level else 0)
+        p.write32(addr, v)
+
+    def _program_port_msi(pbase):
+        p.write32(pbase + 0x16c, 0xfffff000)
+        p.write32(pbase + 0x170, 0x0)
+        for vec in range(32):
+            p.write32(pbase + 0x3800 + 4 * vec, 0x80000000 | vec)
+        require(p.read32(pbase + 0x16c) == 0xfffff000 and p.read32(pbase + 0x170) == 0,
+                f"MSI doorbell readback mismatch on port {pbase:#x}")
+        for vec in range(32):
+            require(p.read32(pbase + 0x3800 + 4 * vec) == (0x80000000 | vec),
+                    f"MSIMAP[{vec}] readback mismatch on port {pbase:#x}")
+        p.set32(pbase + 0x124, 0x1)
+        require((p.read32(pbase + 0x124) & 0x1) != 0,
+                f"MSICFG enable readback mismatch on port {pbase:#x}")
+        p.write32(pbase + 0x100, 0x60)  # W1C MSI_ERR | MSI_BAD_DATA
+
+    # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on ports 0 and 1.
+    port_results = {}
+    for idx, pbase, pphy, pin in (
+        (0, port0_base, port0_phy, 4),
+        (1, port1_base, port1_phy, 5),
+    ):
+        _gpio_set_out(pin, False)
+        time.sleep(0.001)
+        p.set32(pbase + 0x82c, 1)  # APCIE_T602X_PORT_RESET_DIS
+        _gpio_set_out(pin, True)
+        time.sleep(0.11)  # perst-to-config >= 100 ms
+        p.set32(pphy + 0x0, 1 << 30)  # REFCLKCGEN
+        p.write32(pbase + 0x80, 1)  # LTSSMCTL_START
+        ls = 0
+        for _ in range(50):
+            ls = p.read32(pbase + 0x208)
+            if ls & 1:
+                break
+            time.sleep(0.01)
+        link_up = bool(ls & 1)
+        endpoints = []
+        if link_up:
+            rc = ecam + (idx << 15)
+            sec = idx + 1
+            bus_val = (p.read32(rc + 0x18) & 0xff000000) | (sec << 16) | (sec << 8)
+            p.write32(rc + 0x18, bus_val)
+            for fn in range(4):
+                ep = ecam + (sec << 20) + (fn << 12)
+                vid = p.read32(ep)
+                if vid != 0xffffffff:
+                    cmd = p.read32(ep + 0x04) & 0xffff
+                    endpoints.append({"bdf": f"{sec:02x}:00.{fn}", "id": hex(vid), "cmd": hex(cmd)})
+        port_results[f"port{idx}"] = {"link_up": link_up, "linksts": hex(ls), "endpoints": endpoints}
+
+    require(port_results["port0"]["link_up"],
+            f"J516c apcie0 port 0 (BCM4388) link failed to train: {port_results['port0']}")
+    ep0_id = p.read32(ecam + (1 << 20))
+    ep1_id = p.read32(ecam + (1 << 20) + (1 << 12))
+    ep0_cmd = p.read32(ecam + (1 << 20) + 4) & 0xffff
+    ep1_cmd = p.read32(ecam + (1 << 20) + (1 << 12) + 4) & 0xffff
+    require(ep0_id == 0x443414e4 and ep1_id == 0x5f7214e4,
+            f"unexpected BCM4388 endpoint IDs: fn0={ep0_id:#x} fn1={ep1_id:#x}")
+    require((ep0_cmd & 4) == 0 and (ep1_cmd & 4) == 0,
+            f"BCM4388 already bus-mastering: fn0_cmd={ep0_cmd:#x} fn1_cmd={ep1_cmd:#x}")
+
+    # 4. Port 1 (GL9755 SDXC): quiesce dart-apcie1 SID 1 (clear T6031 reset TCR=0x701),
+    #    program RID2SID[0] for 02:00.0 -> SID 1, and arm MSI decoder.
+    p.write32(dart1_base + 0xc20, 1 << 1)  # DISABLE_STREAMS SID 1
+    p.write32(dart1_base + 0x1004, 0)      # TCR(1) = 0
+    p.write32(dart1_base + 0x1404, 0)      # TTBR(1) = 0
+    p.write32(dart1_base + 0x80, 0x101)    # TLB flush SID 1
+    for _ in range(1000):
+        if (p.read32(dart1_base + 0x80) & 0x80000000) == 0:
+            break
+    require(p.read32(dart1_base + 0x1004) == 0 and p.read32(dart1_base + 0x1404) == 0,
+            "dart-apcie1 SID 1 failed to quiesce")
+    p.write32(port1_base + 0x3000, 0x80010200)  # VALID | SID=1 | RID=02:00.0
+    require(p.read32(port1_base + 0x3000) == 0x80010200, "port 1 RID2SID[0] readback mismatch")
+    _program_port_msi(port1_base)
+
+    # 5. Port 0 (BCM4388): derive canonical 64-KiB reservation at top of DRAM, verify free,
+    #    install NWH2 ABI v2 page tables + descriptor, flush to DRAM, arm dart-apcie0 SID 1,
+    #    program RID2SID[0..1], and arm port 0 MSI decoder.
+    phys_top = (ba.phys_base & ~0xffffffff) + ba.mem_size_actual
+    guest_top = ba.phys_base + ba.mem_size
+    rsv_size = 0x10000
+    rsv_base = (phys_top - rsv_size) & ~0x3fff
+    require(rsv_base >= guest_top + 0x4000 and rsv_base + rsv_size <= phys_top,
+            f"wireless reservation {rsv_base:#x}+{rsv_size:#x} out of bounds (guest_top={guest_top:#x} phys_top={phys_top:#x})")
+
+    # Verify no overlap with /defaults pmap-io-ranges.
+    pmap = getattr(adt["/defaults"], "pmap_io_ranges", None)
+    require(pmap is not None, "/defaults pmap-io-ranges missing; cannot prove reservation free")
+    if isinstance(pmap, bytes):
+        for off in range(0, len(pmap), 24):
+            rb, rs, _, _ = struct.unpack_from("<QQII", pmap, off)
+            require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
+                    f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps pmap-io-range {rb:#x}+{rs:#x}")
+    else:
+        for entry in pmap:
+            rb, rs = entry.addr, entry.size
+            require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
+                    f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps pmap-io-range {rb:#x}+{rs:#x}")
+
+    # Verify dart-apcie0 parameters and quiescence (on T6031 reset TCR1=0x701 with EN=0 and TTBR1.VALID=0).
+    p1 = p.read32(dart0_base + 0x000)
+    p3 = p.read32(dart0_base + 0x008)
+    p4 = p.read32(dart0_base + 0x00c)
+    require(((p1 >> 24) & 0xf) == 14 and 14 <= ((p3 >> 24) & 0x3f) <= 63 and (p4 & 0x1ff) > 1,
+            f"unexpected dart-apcie0 params: p1={p1:#x} p3={p3:#x} p4={p4:#x}")
+    require((p.read32(dart0_base + 0x200) & 1) == 0, "dart-apcie0 is locked")
+    require((p.read32(dart0_base + 0x080) & 0x80000000) == 0, "dart-apcie0 TLB busy")
+    require((p.read32(dart0_base + 0x1404) & 1) == 0 and (p.read32(dart0_base + 0xc00) & 2) == 0,
+            "dart-apcie0 SID 1 is already live")
+    require((p.read32(dart0_base + 0x100) & 0x80000000) == 0 and p.read32(dart0_base + 0x1c0) == 0,
+            "dart-apcie0 has pre-existing fault")
+
+    def _encode_pte(pa):
+        return (0xfff << 40) | (((pa >> 14) & 0x3fffffff) << 10) | 1
+
+    def _encode_ttbr(pa):
+        return 1 | (((pa >> 14) & 0xfffffff) << 2)
+
+    l1_phys = rsv_base + 0x0000
+    msi_l2_phys = rsv_base + 0x4000
+    desc_phys = rsv_base + 0xc000
+
+    l1_page = bytearray(0x4000)
+    msi_l2_page = bytearray(0x4000)
+    client_l2_page = bytearray(0x4000)
+    desc_page = bytearray(0x4000)
+
+    struct.pack_into("<Q", l1_page, 127 * 8, _encode_pte(msi_l2_phys))
+    struct.pack_into("<Q", msi_l2_page, 2047 * 8, _encode_pte(0xffffc000))
+
+    l1_crc = zlib.crc32(l1_page) & 0xffffffff
+    msi_l2_crc = zlib.crc32(msi_l2_page) & 0xffffffff
+    desc_zero = struct.pack(
+        "<IHHIHHQQQQQQQQIIII",
+        0x3248574e, 2, 96, 1, 1, 14,
+        rsv_base, rsv_size, guest_top, phys_top, dart0_base,
+        l1_phys, msi_l2_phys, desc_phys,
+        l1_crc, msi_l2_crc, 0, 0,
+    )
+    desc_crc = zlib.crc32(desc_zero) & 0xffffffff
+    desc_bytes = struct.pack(
+        "<IHHIHHQQQQQQQQIIII",
+        0x3248574e, 2, 96, 1, 1, 14,
+        rsv_base, rsv_size, guest_top, phys_top, dart0_base,
+        l1_phys, msi_l2_phys, desc_phys,
+        l1_crc, msi_l2_crc, desc_crc, 0,
+    )
+    desc_page[:96] = desc_bytes
+
+    carveout = bytes(l1_page + msi_l2_page + client_l2_page + desc_page)
+    hv.iface.writemem(rsv_base, carveout)
+    p.dc_civac(rsv_base, rsv_size)
+
+    # Read back descriptor from DRAM and confirm byte-for-byte match.
+    rb_desc = hv.iface.readmem(desc_phys, 96)
+    require(rb_desc == desc_bytes, "NWH2 v2 descriptor DRAM readback mismatch")
+
+    # Arm dart-apcie0 SID 1 translate mode with deny-all + MSI doorbell tables.
+    ttbr_val = _encode_ttbr(l1_phys)
+    p.write32(dart0_base + 0x1004, 0)
+    p.write32(dart0_base + 0x1404, 0)
+    p.write32(dart0_base + 0xc00, 1 << 1)
+    p.write32(dart0_base + 0x1404, ttbr_val)
+    p.write32(dart0_base + 0x1004, 1)
+    require(p.read32(dart0_base + 0x1404) == ttbr_val and p.read32(dart0_base + 0x1004) == 1,
+            "dart-apcie0 SID 1 TTBR/TCR readback mismatch")
+    p.write32(dart0_base + 0x80, 0x101)
+    tlb_ok = False
+    for _ in range(1000):
+        if (p.read32(dart0_base + 0x80) & 0x80000000) == 0:
+            tlb_ok = True
+            break
+    require(tlb_ok, "dart-apcie0 SID 1 TLB flush timed out")
+
+    # Program Port 0 RID2SID for BCM4388 fn0 (01:00.0) & fn1 (01:00.1) -> SID 1, then MSI decoder.
+    p.write32(port0_base + 0x3000, 0x80010100)
+    p.write32(port0_base + 0x3004, 0x80010101)
+    require(p.read32(port0_base + 0x3000) == 0x80010100 and p.read32(port0_base + 0x3004) == 0x80010101,
+            "port 0 RID2SID readback mismatch")
+    _program_port_msi(port0_base)
+
+    receipt = {
+        "profile": "j516c-v1",
+        "reservation_base": hex(rsv_base),
+        "reservation_size": hex(rsv_size),
+        "guest_top": hex(guest_top),
+        "phys_top": hex(phys_top),
+        "dart0_base": hex(dart0_base),
+        "dart1_base": hex(dart1_base),
+        "descriptor_crc32": hex(desc_crc),
+        "ports": port_results,
+    }
+    hv.windows_pcie_handoff = receipt
+    print(f"J516c PCIe handoff: NWH2 v2 installed @ {rsv_base:#x}+{rsv_size:#x}, "
+          f"port0={port_results['port0']['endpoints']}, port1={port_results['port1']['endpoints']}", flush=True)
+    return receipt
 
 
 def source_manifest():
@@ -627,9 +928,11 @@ class HardwareSession:
                 "framebuffer_depth": args.video.depth & 255}
 
     def prepare(self, plan):
+        tso = getattr(plan, "tso", False)
         validate_capabilities(self.capabilities(), plan.framebuffer, plan.guest_compatibility, plan.n1,
                               bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
-                              xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state)
+                              xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
+                              tso=tso)
         self.validate_serial_transport(plan)
         if plan.serial == "capture":
             from .windows_serial import WindowsSerialRecorder
@@ -681,11 +984,15 @@ class HardwareSession:
         self.hv.windows_cpufreq = plan.cpufreq
         self.hv.windows_ecpu_boot_state = plan.ecpu_boot_state
         self.hv.windows_unified_display = plan.unified_display
+        self.hv.windows_tso = getattr(plan, "tso", False)
+        self.hv.windows_pcie = getattr(plan, "pcie", "disabled")
         self.hv.windows_serial = plan.serial
         self.hv.windows_serial_recorder = self.serial_capture
         self.hv.windows_xfer = plan.xfer is not None
+        prepare_j516c_pcie_power(self.hv)
         self.hv.init()
         self.hv.set_logfile(self.iface.tty_log)
+        prepare_j516c_pcie_handoff(self.hv)
         prepare_n1_handoff(self.hv)
         if plan.xfer is not None:
             # Before load/start: start()'s pt_update() must see the RESERVED tracers.
@@ -717,6 +1024,8 @@ class HardwareSession:
                   "cpufreq": cpufreq}
         if plan.unified_display != "disabled":
             record["unified_display"] = plan.unified_display
+        if getattr(self.hv, "windows_pcie_handoff", None) is not None:
+            record["pcie"] = self.hv.windows_pcie_handoff
         return record
 
     def start(self):
@@ -772,7 +1081,8 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             caps = session.capabilities()
             validate_capabilities(caps, plan.framebuffer, plan.guest_compatibility, plan.n1,
                                   bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
-                                  xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state)
+                                  xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
+                                  tso=plan.tso)
             identity = session.identity()
             require(identity["chip_id"] == plan.chip_id and identity["model"] == plan.model,
                     "target identity does not match the Windows profile")

@@ -126,14 +126,14 @@ static bool t8142_sysreg_assist_logged;
 #define HV_TIMER_CTL_ENABLE                    BIT(0)
 #define HV_TIMER_CTL_IMASK                     BIT(1)
 /*
- * Timer IDs published by the T8142 Mu GTDT.  Apple delivers the underlying
- * sources as per-CPU FIQs, so these GSIVs are firmware-chosen compatibility
- * numbers rather than the conventional Arm GIC PPIs 30/27.  They must stay in
- * lockstep with T8142FamilyPkg.dsc.inc or Windows will acknowledge a line with
- * no clock ISR attached.
+ * Timer IDs published by the Windows GTDT.  T8142 uses its emulated GICv3
+ * compatibility numbers (17/18) matching T8142FamilyPkg.dsc.inc; native-AIC
+ * CSRT targets (T6020/J414s, T6031/J516c) publish the architected Arm GIC
+ * PPIs (30/27) matching HalExtAppleInterruptController's
+ * NTASI_GIC_GTDT_VIRTUAL_LINE == 27.
  */
-#define HV_GIC_TIMER_P_INTID 17
-#define HV_GIC_TIMER_V_INTID 18
+#define HV_GIC_TIMER_P_INTID (chip_id == T8142 ? 17u : 30u)
+#define HV_GIC_TIMER_V_INTID (chip_id == T8142 ? 18u : 27u)
 
 /*
  * Windows ARM64 uses KPCR+0x24d8 (KPRCB.PanicStackBase) for synchronous
@@ -6205,6 +6205,12 @@ static bool hv_handle_smc(struct exc_info *ctx) {
             ctx->regs[0] = HV_TIMER_REFLECT_READY_ALREADY;
         else
             ctx->regs[0] = HV_TIMER_REFLECT_READY_IGNORED;
+        return true;
+    }
+    if (ctx->regs[0] == 0x46514943 || ctx->regs[0] == 0x46514948 || ctx->regs[0] == 0x46514953) {
+        /* Optional native FIQ-HAL SMCs ("FIQC"/"FIQH"/"FIQS"): unsupported on
+         * reflection builds; return NOT_SUPPORTED silently without flooding CDC. */
+        ctx->regs[0] = (u64)-1;
         return true;
     }
 #endif

@@ -107,12 +107,15 @@ class HV(Reloadable):
         self.windows_cpufreq = "disabled"
         self.windows_ecpu_boot_state = 0
         self.windows_unified_display = "disabled"
+        self.windows_tso = False
         self.windows_mtp_ready = False
         self.windows_mtp_attempted = False
         self.windows_initialized = False
         self.windows_n1_attempted = False
         self.windows_n1_ready = False
         self.windows_n1_handoff = None
+        self.windows_pcie = "disabled"
+        self.windows_pcie_handoff = None
         self.windows_memory_guard = None
         self.windows_serial = "disabled"
         self.windows_serial_recorder = None
@@ -1070,6 +1073,32 @@ class HV(Reloadable):
 
     def _abort_windows_guest(self, reason, code, info):
         event = {"reason": int(reason), "code": int(code), "info": hex(info)}
+        if info:
+            try:
+                ctx = self.iface.readstruct(info, ExcInfo)
+                esr_val = int(ctx.esr)
+                ec = (esr_val >> 26) & 0x3f
+                iss = esr_val & 0x1ffffff
+                detail = {
+                    "elr": hex(ctx.elr),
+                    "esr": hex(esr_val),
+                    "ec": hex(ec),
+                    "iss": hex(iss),
+                    "far": hex(ctx.far),
+                    "spsr": hex(int(ctx.spsr)),
+                }
+                if ec == 0x18:
+                    op0 = (iss >> 20) & 3
+                    op2 = (iss >> 17) & 7
+                    op1 = (iss >> 14) & 7
+                    crn = (iss >> 10) & 0xf
+                    rt = (iss >> 5) & 0x1f
+                    crm = (iss >> 1) & 0xf
+                    rw = iss & 1
+                    detail["sysreg"] = f"{'MRS' if rw else 'MSR'} S{op0}_{op1}_C{crn}_C{crm}_{op2} x{rt}"
+                event["ctx"] = detail
+            except Exception as err:
+                event["ctx_error"] = str(err)
         if self.windows_abort_reason is None:
             self.windows_abort_reason = event
         self.log(f"Windows guest forwarded an exception to Python: {event}")
@@ -1548,18 +1577,20 @@ class HV(Reloadable):
         if self.windows:
             from ..windows import (CONFIGURATION, CONFIG_FRAMEBUFFER_SHADOW,
                                    CONFIG_T8142_EXPERIMENTAL, CONFIG_SERIAL_CAPTURE,
-                                   CONFIG_SERIAL_CDC, CONFIG_MTP, CONFIG_CPUFREQ, MTP_DISABLED_PROPERTY,
-                                   MTP_RESERVED_BASE, MTP_RESERVED_SIZE, ecpu_boot_state_khz,
-                                   validate_capabilities)
+                                   CONFIG_SERIAL_CDC, CONFIG_MTP, CONFIG_CPUFREQ, CONFIG_TSO,
+                                   MTP_DISABLED_PROPERTY, MTP_PROFILES, MTP_RESERVED_SIZE,
+                                   ecpu_boot_state_khz, mtp_reserved_base, validate_capabilities)
             caps = validate_capabilities(self.p.hv_windows_capabilities(), self.windows_framebuffer,
                                          self.windows_guest_compatibility, self.windows_n1,
                                          self.windows_memory_guard is not None, self.windows_serial,
                                          self.windows_mtp, self.windows_cpufreq,
                                          xfer=self.windows_xfer,
-                                         ecpu_boot_state=self.windows_ecpu_boot_state)
+                                         ecpu_boot_state=self.windows_ecpu_boot_state,
+                                         tso=self.windows_tso)
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
-                if not guard or not any(r["base"] == MTP_RESERVED_BASE and
+                mtp_base = mtp_reserved_base(self.windows_mtp)
+                if not guard or not any(r["base"] == mtp_base and
                                         r["size"] == MTP_RESERVED_SIZE
                                         for r in guard["reservations"]):
                     raise ValueError("MTP requires its complete guarded physical reservation")
@@ -1590,10 +1621,12 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CAPTURE
                 elif self.windows_serial == "cdc":
                     flags |= CONFIG_SERIAL_CDC
-                if self.windows_mtp == "j813-v1":
+                if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
-                if self.windows_cpufreq == "j813-manual-v1":
+                if self.windows_cpufreq in ("j813-manual-v1", "j516c-boot-v1"):
                     flags |= CONFIG_CPUFREQ
+                if self.windows_tso:
+                    flags |= CONFIG_TSO
                 khz = None
                 if self.windows_ecpu_boot_state:
                     # Before any mutation: the C side re-checks this ADT entry.
@@ -1627,7 +1660,7 @@ class HV(Reloadable):
             result = self.p.hv_init()
         if self.windows and result != 0:
             raise RuntimeError(f"Windows hypervisor initialization failed: {result}")
-        if self.windows and self.windows_mtp == "j813-v1":
+        if self.windows and self.windows_mtp in MTP_PROFILES:
             # The producer returns success only after preparation and initial
             # stage-2 mapping. Its final remap is also required before entry.
             self.windows_mtp_ready = True
@@ -1919,12 +1952,12 @@ class HV(Reloadable):
     def setup_adt(self):
         if self.windows:
             self._disable_windows_usb()
-            from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY,
+            from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY, MTP_PROFILES,
                                    CPUFREQ_PROPERTY, cpufreq_handoff_marker,
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
             opp_tables = None
-            if self.windows_cpufreq != "disabled":
+            if self.windows_cpufreq == "j813-manual-v1":
                 if "/arm-io/pmgr" not in self.adt:
                     raise ValueError("CPU frequency handoff requires the J813 PMGR node")
                 pmgr = self.adt["/arm-io/pmgr"]
@@ -1947,10 +1980,12 @@ class HV(Reloadable):
             if unified is not None:
                 chosen._properties[UNIFIED_DISPLAY_PROPERTY] = unified
                 chosen._types[UNIFIED_DISPLAY_PROPERTY] = (Bytes(4), False)
-            if self.windows_mtp not in ("disabled", "j813-v1") or (
-                    self.windows_mtp == "j813-v1" and
-                    (chosen.chip_id != 0x8142 or self.adt.model != "Mac17,3")):
-                raise ValueError("MTP handoff requires the explicit J813 profile")
+            if self.windows_mtp != "disabled":
+                expected_mtp = MTP_PROFILES.get(self.windows_mtp)
+                if not expected_mtp or (
+                        chosen.chip_id != expected_mtp["chip_id"] or
+                        self.adt.model != expected_mtp["model"]):
+                    raise ValueError(f"MTP handoff profile {self.windows_mtp!r} does not match target")
             chosen._properties[MTP_DISABLED_PROPERTY] = 1
             chosen._types[MTP_DISABLED_PROPERTY] = (Int32ul, False)
             if self.windows_n1 in ("j813-v1", "j813-acquire-v1"):
