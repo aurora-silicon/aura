@@ -3506,7 +3506,8 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     /*
      * OPPs that carry opp-microvolt-sram (T8142) get the same perf-states-sram voltages, one
      * cell each, which is where the driver reads a part's SRAM voltages from. Every OPP has the
-     * property or none does.
+     * property or none does. Only a build that writes them checks them: a direct Stage 1 boot
+     * leaves the cells as the DT has them, as it did before the fill.
      */
     int opp, opp_count = 0, opp_sram = 0;
     fdt_for_each_subnode(opp, dt, table)
@@ -3515,7 +3516,7 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
             ph_len != sizeof(u64) || !fdt_getprop(dt, opp, "opp-microvolt", &ph_len) ||
             ph_len != sizeof(u32))
             goto disable;
-        if (fdt_getprop(dt, opp, "opp-microvolt-sram", &ph_len)) {
+        if (G17_FILL_SRAM && fdt_getprop(dt, opp, "opp-microvolt-sram", &ph_len)) {
             if (ph_len != sizeof(u32))
                 goto disable;
             opp_sram++;
@@ -3531,7 +3532,7 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
                opp_count);
         goto disable;
     }
-    bool sram_opp = G17_FILL_SRAM && opp_sram;
+    bool sram_opp = opp_sram;
     for (u32 i = 0; (sram_uv || sram_opp) && i < count; i++)
         if (sram[i].volt > UINT32_MAX / 1000)
             goto disable;

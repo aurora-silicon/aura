@@ -80,6 +80,23 @@ done
 [ "$pass" -gt 0 ] || fail "no current-tree G15 scenarios executed"
 echo "PASS: $pass G15 scenarios"
 
+# A direct Stage 1 OS boot (CHAINLOADING, no ESP_STAGE2) fills no SRAM voltages: its own
+# scenarios check that it leaves the per-OPP SRAM cells alone and keeps the GPU setup as before.
+build "$root" "$tmp/stage1" -DG15_NEW -DCHAINLOADING || fail "current-tree Stage 1 host build"
+stage1=$("$tmp/stage1/kboot-gpu-g15" list | grep '^t8142-stage1-') ||
+    fail "current-tree Stage 1 scenario discovery"
+spass=0
+for s in $stage1; do
+    "$tmp/stage1/kboot-gpu-g15" "$s" > "$tmp/stage1/$s.out" 2>&1 || {
+        cat "$tmp/stage1/$s.out"
+        echo "FAIL: $s (Stage 1)"
+        exit 1
+    }
+    spass=$((spass + 1))
+done
+[ "$spass" -gt 0 ] || fail "no Stage 1 scenarios executed"
+echo "PASS: $spass Stage 1 scenarios"
+
 if [ -n "$base" ]; then
     mkdir -p "$tmp/base-tree"
     git archive "$base" > "$tmp/base.tar" || fail "archive $base"

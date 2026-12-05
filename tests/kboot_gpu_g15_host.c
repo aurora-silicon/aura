@@ -3721,6 +3721,77 @@ static void t8142_opp_sram_and_node(void)
         assert(fdt32_ld(&uv[i]) == t8142_j704_sram_mv[i] * 1000u);
 }
 
+#if !G17_FILL_SRAM
+/*
+ * A direct Stage 1 OS boot (CHAINLOADING without ESP_STAGE2) does not fill SRAM voltages, so it
+ * must not judge the per-OPP SRAM cells either: whatever their layout, the GPU setup goes on as
+ * before the fill existed and every cell keeps the DT's value. Ways this could fail: the width
+ * check, the all-or-none check or the ADT overflow check disables the GPU; a cell is written.
+ */
+static void t8142_stage1_opp_sram_untouched(int cells)
+{
+    int opps = fdt_path_offset(dtbuf, "/opp-table"), opp, len;
+    assert(opps >= 0);
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        const fdt32_t *uv = fdt_getprop(dtbuf, opp, "opp-microvolt-sram", &len);
+        if (!uv)
+            continue;
+        assert(len == cells * 4);
+        for (int i = 0; i < cells; i++)
+            assert(fdt32_ld(&uv[i]) == 0);
+    }
+    assert(!log_has("disabling GPU"));
+    assert(!log_has("OPPs have opp-microvolt-sram"));
+}
+
+/* Every OPP has one cell: the GPU is set up, the cells stay 0. */
+static void t8142_stage1_opp_sram(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(1);
+}
+
+/* One OPP without the property: Stage 1 ignores the layout, as before. */
+static void t8142_stage1_opp_sram_partial(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_opp_sram_skip = 5;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(1);
+}
+
+/* Two cells per OPP: not checked in Stage 1. */
+static void t8142_stage1_opp_sram_wrong_len(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 2;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(2);
+}
+
+/* An ADT SRAM state that does not fit in uV: Stage 1 never converts it. */
+static void t8142_stage1_opp_sram_overflow(void)
+{
+    t8142_shape(14, 13, 14, true);
+    t8142_opp_sram_cells = 1;
+    t8142_sram_overflow = true;
+    t8142_setup(true, T8142_GFX_DATA + 0xc0000, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8142));
+    t8142_expect_gpu_on();
+    t8142_stage1_opp_sram_untouched(1);
+}
+#endif
+
 /* ---------- T8140 (A18 Pro, G17P): both roles' __DATA as gpu-fw-data ---------- */
 
 /* The J700's sgx data regions, from its ADT: gfx-data, then gfx1-data right after it. */
@@ -4077,6 +4148,12 @@ static const struct {
     {"t8142-opp-sram-wrong-len", t8142_opp_sram_wrong_len},
     {"t8142-opp-sram-overflow", t8142_opp_sram_overflow},
     {"t8142-opp-sram-and-node", t8142_opp_sram_and_node},
+#if !G17_FILL_SRAM
+    {"t8142-stage1-opp-sram", t8142_stage1_opp_sram},
+    {"t8142-stage1-opp-sram-partial", t8142_stage1_opp_sram_partial},
+    {"t8142-stage1-opp-sram-wrong-len", t8142_stage1_opp_sram_wrong_len},
+    {"t8142-stage1-opp-sram-overflow", t8142_stage1_opp_sram_overflow},
+#endif
     {"t8140-fw-data", t8140_fw_data},
     {"t8140-fw-data-apart", t8140_fw_data_apart},
     {"t8140-fw-data-no-gfx1", t8140_fw_data_no_gfx1},
