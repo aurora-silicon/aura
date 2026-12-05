@@ -1322,6 +1322,27 @@ void kboot_request_hibernate_layout(bool on)
     ctxr_exec_request_fixed_window(on && chip_id == T6040);
 }
 
+/* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
+static bool hib_resume_boot;
+
+void kboot_request_hibernate_resume_boot(bool on)
+{
+    hib_resume_boot = on;
+    if (on)
+        kboot_request_hibernate_layout(true);
+}
+
+bool kboot_hibernate_resume_boot(void)
+{
+    return hib_resume_boot;
+}
+
+/* Whether this boot publishes the fixed hibernation layout to Linux. */
+bool kboot_hibernate_layout_requested(void)
+{
+    return hib_requested;
+}
+
 /* Whether [start, end) meets a range iBoot or the firmware owns, saying which. */
 static bool hib_fixed_range_taken(u64 start, u64 end)
 {
@@ -4000,8 +4021,8 @@ static int adt_acio_rc_regnum(void)
     return 2;
 }
 
-/* The size of node's reg entry named name, at its bus's #address-cells and #size-cells. */
-static int dt_get_named_reg_size(int node, const char *name, u64 *size)
+/* A named reg entry at its bus's #address-cells and #size-cells. */
+static int dt_get_named_reg(int node, const char *name, u64 *base, u64 *size)
 {
     int index = fdt_stringlist_search(dt, node, "reg-names", name);
     int bus = fdt_parent_offset(dt, node);
@@ -4017,7 +4038,10 @@ static int dt_get_named_reg_size(int node, const char *name, u64 *size)
         len < (int)((index + 1) * (ac + sc) * sizeof(*reg)))
         return -1;
 
-    reg += index * (ac + sc) + ac;
+    reg += index * (ac + sc);
+    if (base)
+        *base = ac == 2 ? ((u64)fdt32_ld(reg) << 32) | fdt32_ld(reg + 1) : fdt32_ld(reg);
+    reg += ac;
     *size = sc == 2 ? ((u64)fdt32_ld(reg) << 32) | fdt32_ld(reg + 1) : fdt32_ld(reg);
     return 0;
 }
@@ -4039,7 +4063,7 @@ static void dt_copy_router_ap_fw_tunable(int adt_node, const char *fdt_alias)
     u64 size;
 
     if (fdt_node < 0 || fdt_getprop(dt, fdt_node, tunable.fdt_name, NULL) ||
-        dt_get_named_reg_size(fdt_node, "router-ap-fw", &size))
+        dt_get_named_reg(fdt_node, "router-ap-fw", NULL, &size))
         return;
 
     tunable.reg_size = size;
@@ -4969,11 +4993,17 @@ static int dt_vram_reserved_region(const char *dcp_alias, const char *disp_alias
 #define DART_T8110_PARAMS3          0x08
 #define DART_T8110_PARAMS3_VA_WIDTH GENMASK(21, 16)
 
+struct dt_dart_match {
+    int adt_node;
+    u64 base;
+    u64 size;
+};
+
 /*
  * Find the T8110-style DART named by the device's first FDT iommus entry.
  * The ADT device's iommu-parent must name the same DART or one of its mappers.
  */
-static int dt_device_dart_mmio(int fdt_node, int adt_node, u64 *addr, u64 *size)
+static int dt_match_device_dart(int fdt_node, int adt_node, struct dt_dart_match *match)
 {
     int len = 0;
     const fdt32_t *iommus = fdt_getprop(dt, fdt_node, "iommus", &len);
@@ -5000,38 +5030,50 @@ static int dt_device_dart_mmio(int fdt_node, int adt_node, u64 *addr, u64 *size)
     {
         /* iommu-parent names the DART or, as on the T8112 AOP, one of its mapper children */
         u32 ph;
-        bool match = ADT_GETPROP(adt, node, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent;
+        bool linked = ADT_GETPROP(adt, node, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent;
         int mapper = node;
         ADT_FOREACH_CHILD(adt, mapper)
         {
-            if (!match && ADT_GETPROP(adt, mapper, "AAPL,phandle", &ph) == sizeof(ph) &&
+            if (!linked && ADT_GETPROP(adt, mapper, "AAPL,phandle", &ph) == sizeof(ph) &&
                 ph == parent)
-                match = true;
+                linked = true;
         }
-        if (!match || !adt_is_compatible(adt, node, "dart,t8110"))
+        if (!linked || !adt_is_compatible(adt, node, "dart,t8110"))
             continue;
 
         char path[64];
         int trace[8];
-        u64 adt_base;
+        u64 adt_base, adt_size;
         snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, node));
         if (adt_path_offset_trace(adt, path, trace) < 0 ||
-            adt_get_reg(adt, trace, "reg", 0, &adt_base, size) < 0 || adt_base != base)
+            adt_get_reg(adt, trace, "reg", 0, &adt_base, &adt_size) < 0 || adt_base != base)
             return -1;
 
-        /*
-         * The callers read the DART's registers. Leave a DART that the PMGR reports gated
-         * untouched: an access to a powered-down block can stall the bus instead of faulting.
-         */
-        if (pmgr_adt_is_powered(path) == 0) {
-            printf("FDT: %s is powered down, not reading its registers\n", path);
-            return -1;
-        }
-
-        *addr = adt_base;
-        return 0;
+        *match = (struct dt_dart_match){.adt_node = node, .base = adt_base, .size = adt_size};
+        return dart;
     }
     return -1;
+}
+
+static int dt_device_dart_mmio(int fdt_node, int adt_node, u64 *addr, u64 *size)
+{
+    struct dt_dart_match matched;
+    if (dt_match_device_dart(fdt_node, adt_node, &matched) < 0)
+        return -1;
+
+    /*
+     * These callers read the DART's registers. Leave a DART that the PMGR reports gated
+     * untouched: an access to a powered-down block can stall the bus instead of faulting.
+     */
+    char path[64];
+    snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, matched.adt_node));
+    if (pmgr_adt_is_powered(path) == 0) {
+        printf("FDT: %s is powered down, not reading its registers\n", path);
+        return -1;
+    }
+    *addr = matched.base;
+    *size = matched.size;
+    return 0;
 }
 
 static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits)
@@ -12855,6 +12897,67 @@ static int dt_t6050_isp_transaction(void)
     return 0;
 }
 
+#ifdef ESP_STAGE2
+/*
+ * Match the ISP's DART through both trees. The named filter bank lets Linux
+ * replay the loader's filter after sleep, without changing existing tables.
+ */
+static int dt_set_isp_dapf(void)
+{
+    int isp = dt_isp_node();
+    if (isp < 0 || fdt_getprop(dt, isp, "apple,dapf-ranges", NULL))
+        return 0;
+    const char *status = fdt_getprop(dt, isp, "status", NULL);
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return 0;
+
+    int adt_isp = adt_path_offset(adt, "/arm-io/isp");
+    if (adt_isp < 0)
+        adt_isp = adt_path_offset(adt, "/arm-io/isp0");
+    if (adt_isp < 0)
+        return 0;
+    struct dt_dart_match matched;
+    u64 base, size;
+    int dart = dt_match_device_dart(isp, adt_isp, &matched);
+    if (dart < 0 || fdt_getprop(dt, dart, "apple,dapf-ranges", NULL) ||
+        fdt_getprop(dt, dart, "apple,dapf-r0", NULL) ||
+        fdt_getprop(dt, dart, "apple,dapf-ctrl", NULL) ||
+        fdt_getprop(dt, dart, "apple,dapf-r20", NULL) ||
+        dt_get_named_reg(dart, "dapf", &base, &size))
+        return 0;
+    status = fdt_getprop(dt, dart, "status", NULL);
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return 0;
+
+    char path[64];
+    snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, matched.adt_node));
+    struct dapf_window ranges[DAPF_T8110_MAX_SLICES];
+    u32 ctrl[DAPF_T8110_MAX_SLICES], r20[DAPF_T8110_MAX_SLICES];
+    int count = dapf_t8110_replay_ranges(path, base, size, ranges, ctrl, r20, ARRAY_SIZE(ranges));
+    if (count < 0)
+        return -1;
+
+    fdt64_t fdt_ranges[2 * DAPF_T8110_MAX_SLICES];
+    fdt32_t fdt_ctrl[DAPF_T8110_MAX_SLICES], fdt_r20[DAPF_T8110_MAX_SLICES];
+    for (int i = 0; i < count; i++) {
+        fdt_ranges[2 * i] = cpu_to_fdt64(ranges[i].start);
+        fdt_ranges[2 * i + 1] = cpu_to_fdt64(ranges[i].end);
+        fdt_ctrl[i] = cpu_to_fdt32(ctrl[i]);
+        fdt_r20[i] = cpu_to_fdt32(r20[i]);
+    }
+    if (fdt_setprop(dt, dart, "apple,dapf-ranges", fdt_ranges, 2 * count * sizeof(*fdt_ranges)) ||
+        fdt_setprop(dt, dart, "apple,dapf-ctrl", fdt_ctrl, count * sizeof(*fdt_ctrl)) ||
+        fdt_setprop(dt, dart, "apple,dapf-r20", fdt_r20, count * sizeof(*fdt_r20))) {
+        fdt_delprop(dt, dart, "apple,dapf-ranges");
+        fdt_delprop(dt, dart, "apple,dapf-ctrl");
+        fdt_delprop(dt, dart, "apple,dapf-r20");
+        return -1;
+    }
+    printf("FDT: %s: %d address filter entries for sleep replay\n", path, count);
+    return 0;
+}
+#endif
+
 /*
  * The camera is optional. Without a valid ADT firmware description, or if its firmware or heap
  * reservation fails, disable the ISP and boot on without it instead of failing the whole handoff.
@@ -12874,7 +12977,7 @@ static int dt_set_isp(void)
     /* Trees with firmware placeholders fill them in dt_set_isp_fwdata() without asc-firmware. */
     if (dt_isp_has_placeholders()) {
         if (!dt_set_isp_fwdata())
-            return 0;
+            goto replay;
         int resv = fdt_path_offset(dt, "/reserved-memory");
         static const char *const placeholders[] = {"isp-firmware-text", "isp-firmware-data"};
         for (unsigned int i = 0; resv >= 0 && i < ARRAY_SIZE(placeholders); i++) {
@@ -12886,11 +12989,11 @@ static int dt_set_isp(void)
     } else if (isp_is_isp17a() && isp_get_heap(&heap_phys, &heap_iova, &heap_size)) {
         /* An ISP17a that isp_init() did not bring up has no firmware to reserve. */
         if (!dt_set_isp_fwdata())
-            return 0;
+            goto replay;
     } else if (!dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false,
                                         isp_iova_base()) &&
                !dt_set_isp_fwdata()) {
-        return 0;
+        goto replay;
     }
 
     int node = dt_isp_node();
@@ -12899,6 +13002,13 @@ static int dt_set_isp(void)
     printf("FDT: ISP firmware or heap not reserved, disabling the ISP\n");
     if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
         return -1;
+    return 0;
+
+replay:
+#ifdef ESP_STAGE2
+    if (dt_set_isp_dapf())
+        printf("FDT: ISP DART address filter handoff failed\n");
+#endif
     return 0;
 }
 
