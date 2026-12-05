@@ -5963,8 +5963,9 @@ static T6050_TEXT int t6050_publish(void *dt)
  * Headless, the device tree keeps what an engine's output needs disabled until that engine is
  * handed off. A Type-C route (typec-routes): the PHYs (phys) with their mailboxes and the
  * crossbars (mux-controls), each with its power domains, and the HPM each route's endpoint leads
- * to, with the bus it sits on. A fixed route (die 1's dcpext4, the HDMI port): the PHY with its
- * power domains, and the GPIO controllers of the converter's hotplug input and power enables.
+ * to, with the bus it sits on. A fixed route (the HDMI port: die 1's dcpext4, or J716s
+ * dcpext1): the PHY with its power domains, the crossbar if the engine names one, and the GPIO
+ * controllers of the converter's hotplug input and power enables.
  * The walk finds the first of them still disabled, or with `all` checks the whole route.
  */
 enum { T6050_ROUTE_DONE = DCP_TYPEC_ROUTE_DONE, T6050_ROUTE_BAD = DCP_TYPEC_ROUTE_BAD };
@@ -5981,9 +5982,10 @@ static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
     r = dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
     for (size_t i = 0; ep < 0 && r == T6050_ROUTE_DONE && i < ARRAY_SIZE(gpios); i++)
         r = dcp_typec_route_refs(dt, node, gpios[i], "#gpio-cells", 0, all);
+    if (r == T6050_ROUTE_DONE)
+        r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     if (ep < 0 || r != T6050_ROUTE_DONE)
         return r;
-    r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     for (int i = 0; r == T6050_ROUTE_DONE && i < len / 4; i++) {
         int phy = fdt_node_offset_by_phandle(dt, fdt32_ld(&phys[i]));
         const fdt32_t *n = phy < 0 ? NULL : fdt_getprop(dt, phy, "#phy-cells", NULL);
@@ -6187,7 +6189,11 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     int routes = kboot_dcp_typec_routes(dt, path[0], a);
     if (routes < 0)
         return -1;
-    if ((t6050.headless || routes) && t6050_route(dt, path[0], n))
+    /* The HDMI port's fixed route (its converter's hotplug input, no typec-routes) */
+    int self = kboot_fdt_path_exact(dt, path[0]);
+    bool fixed = fdt_getprop(dt, self, "hdmi-hpd-gpios", NULL) &&
+                 fdt_subnode_offset(dt, self, "typec-routes") < 0;
+    if ((t6050.headless || routes || fixed) && t6050_route(dt, path[0], n))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
