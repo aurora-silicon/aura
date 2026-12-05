@@ -25,6 +25,34 @@ def run_tool(progname, *args, silent=False):
                         stdout=subprocess.DEVNULL if silent else None)
 
 
+# What tells the running image apart from another build, none of which changes at run time: the
+# relocation tables apply_rela() and apply_relr() read, and the linker's build ID. The tables alone
+# are not enough: a packed (.relr.dyn) relocation keeps its addend in the word it relocates.
+IMAGE_IDENTITY = ((".rela.dyn", "_rela_start", "_rela_end"),
+                  (".relr.dyn", "_relr_start", "_relr_end"),
+                  (".note.gnu.build-id", "_build_id_start", "_build_id_end"))
+
+
+def image_mismatch(path, addrs, readmem, objcopy=None):
+    """The first IMAGE_IDENTITY section whose bytes in the ELF at path differ from the image that
+    readmem(addr, size) reads, at the addresses addrs gives its symbols; None if all match. A
+    section whose symbols the image lacks (an older link) is not compared."""
+    for section, start, end in IMAGE_IDENTITY:
+        if start not in addrs or end not in addrs:
+            continue
+        target = readmem(addrs[start], addrs[end] - addrs[start])
+
+        tmp = os.path.join(tempfile.mkdtemp(), "bin")
+        run_tool(objcopy or _toolchain.OBJCOPY, "-O", "binary", path, tmp,
+                 f"--only-section={section}")
+        with open(tmp, "rb") as f:
+            objfile = f.read()
+
+        if objfile[:len(target)] != target:
+            return section
+    return None
+
+
 class LinkedProgram:
     SOURCE_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
 
@@ -44,17 +72,9 @@ class LinkedProgram:
 
         addrs = self._load_elf_symbols(self.base_object, self.u.proxy.get_base())
 
-        # sanity check: compare the .rela table between ELF and aura image on target
-        rela_base = addrs["_rela_start"]
-        rela_length = addrs["_rela_end"] - rela_base
-        rela_target = self.u.iface.readmem(rela_base, rela_length)
-
-        tmp = os.path.join(tempfile.mkdtemp(), "bin")
+        # sanity check: the ELF must be the image running on target
         path = os.path.join(self.SOURCE_ROOT, self.base_object)
-        run_tool(_toolchain.OBJCOPY, "-O", "binary", path, tmp, "--only-section=.rela.dyn")
-        rela_objfile = open(tmp, "rb").read()
-
-        if rela_objfile[:len(rela_target)] != rela_target:
+        if image_mismatch(path, addrs, self.u.iface.readmem) is not None:
             raise Exception(f"Mismatch between {self.base_object} and image on target")
 
     def aura_is_macho(self):
