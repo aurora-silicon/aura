@@ -394,9 +394,13 @@ static void *load_one_payload(void *start, size_t size)
         memcpy(&size, p + hdr, 4);
 
         printf("Found a signature at %p, skipping 0x%x bytes\n", p, size);
-        /* An image trailer (secboot.c) ends the image: nothing after it is a payload. */
+        /*
+         * An image trailer (secboot.c) ends the signed image. A Stage 1 older than the trailer
+         * leaves it in place and appends its lines (ESP, NVMe hand-over, trial) after the footer:
+         * go on with those.
+         */
         if (!memcmp(p + size + 8, "AURSIGT1", 8))
-            return NULL;
+            return p + size + 16;
         return p + size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
         u32 size;
