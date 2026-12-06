@@ -32,8 +32,9 @@
 /* hv_vuart.c: guest serial bytes the secondary CDC could not take (the G5b status block). */
 extern u64 vuart_tx_overruns;
 
-#define HV_TICK_RATE      5000
-#define HV_SLOW_TICK_RATE 1
+#define HV_TICK_RATE              5000
+#define HV_WINDOWS_IDLE_TICK_RATE 100
+#define HV_SLOW_TICK_RATE         1
 /*
  * How often a CPU parked in the EL2 guest-WFI wait re-checks for work.
  *
@@ -111,6 +112,7 @@ u64 hv_host_counter(void)
  * so it can take the slow round trip exactly when one is outstanding.
  */
 u64 hv_rendezvous_pending;
+u64 hv_pmccntr_fastpath_enabled;
 u64 hv_saved_sp[MAX_CPUS];
 
 struct hv_secondary_info_t {
@@ -1518,11 +1520,28 @@ u64 hv_fb_shadow_ctl(u64 action)
     u32 prev = __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
 
     if (action == HV_FB_SHADOW_CTL_PAUSE) {
-        if (__atomic_exchange_n(&hv_fb_paused, 1, __ATOMIC_RELAXED) == 0)
+        if (__atomic_exchange_n(&hv_fb_paused, 1, __ATOMIC_RELAXED) == 0) {
             printf("HV: fb shadow conversion paused (DCP direct scanout active)\n");
+            if (chip_id == T6031) {
+                u64 slow = mrs(CNTFRQ_EL0) / HV_WINDOWS_IDLE_TICK_RATE;
+                __atomic_store_n(&hv_tick_interval, slow, __ATOMIC_RELEASE);
+                printf("HV: T6031: primary host tick lowered to %u Hz\n",
+                       HV_WINDOWS_IDLE_TICK_RATE);
+            }
+        }
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
-        if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0)
+        if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0) {
+            if (chip_id == T6031) {
+                __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / HV_TICK_RATE,
+                                 __ATOMIC_RELEASE);
+            }
             printf("HV: fb shadow conversion resumed\n");
+        }
+    } else if (action == HV_FB_SHADOW_CTL_QUERY_CAPS) {
+        u64 caps = HV_AURA_CAP_VALID;
+        if (chip_id == T6031 && cpu_features->apple_sysregs_unlocked)
+            caps |= HV_AURA_CAP_DEEP_WFI;
+        return caps;
     }
     return prev;
 }
@@ -2017,6 +2036,11 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_scanout_guest_entered();
     /* The EL2 fatal report (hv_fatal.h) speaks only while a T8152 guest is entered. */
     hv_fatal_armed = chip_id == T8152;
+    if (chip_id == T6031 && hv_tick_cpu_req == -1 && boot_cpu_idx != 3 && smp_is_alive(3)) {
+        hv_tick_cpu_req = 3;
+        printf("HV: T6031: offloading host tick to E-core CPU 3 once online (boot CPU %d)\n",
+               boot_cpu_idx);
+    }
     hv_tick_cpu_last = -1;
     if (hv_tick_cpu_req >= 0 && hv_tick_cpu_req != boot_cpu_idx)
         printf("HV: host tick: CPU %d while it is in the guest, the boot CPU %d until then and "
@@ -2028,7 +2052,10 @@ static int hv_start_session(void *entry, u64 regs[4])
     /* G5b: the once-a-minute status (GPU SUM) counts guest-run time from here. */
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     hv_nv2_cpu_arm();
+    hv_pmccntr_fastpath_enabled =
+        (chip_id == T6031 && cpu_features->apple_sysregs_unlocked && !hv_nv2_cpu_armed()) ? 1 : 0;
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+    hv_pmccntr_fastpath_enabled = 0;
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     spin_lock(&bhl);
@@ -2577,7 +2604,8 @@ void hv_arm_wfi_wake(void)
 
 void hv_arm_tick(bool secondary)
 {
-    u64 interval = secondary ? hv_secondary_tick_interval : hv_tick_interval;
+    u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
+    u64 interval = secondary ? hv_secondary_tick_interval : primary_interval;
 
     /*
      * T8142 faults on direct CNTP_*_EL0 accesses from the VHE host context.
@@ -2587,7 +2615,7 @@ void hv_arm_tick(bool secondary)
     if (chip_id == T8142) {
         int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
         bool is_secondary = smp_id() != primary;
-        interval = is_secondary ? hv_secondary_tick_interval : hv_tick_interval;
+        interval = is_secondary ? hv_secondary_tick_interval : primary_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
