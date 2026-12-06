@@ -841,10 +841,10 @@ def test_t8152_irq_path_pends_only_owned_lines():
         body.index("return;") < body.index("hv_usb_note_irq(irq);") < \
         body.index("hv_gic_cpuif_set_pending(guest_irq);")
     assert body.count("hv_aic_alias_to_published") == 1
-    unowned = function_body(exc, "static void t8152_unowned_irq(u32 irq)")
+    unowned = function_body(source("hv_exc_gic.c"), "void t8152_unowned_irq(u32 irq)")
     assert "__atomic_fetch_or(&t8152_unowned_seen" in unowned and "printf" in unowned
     # Deactivation unmasks only owned lines (existing rule, now load-bearing for 995).
-    eoi = function_body(exc, "static bool hv_handle_t8152_gic_cpuif(")
+    eoi = function_body(source("hv_exc_gic.c"), "bool hv_handle_t8152_gic_cpuif(")
     assert "if (hv_aic_alias_is_owned(intid))\n                aic_set_mask(" \
            "hv_aic_alias_to_physical(intid), false);" in eoi
 

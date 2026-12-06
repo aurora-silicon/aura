@@ -52,7 +52,8 @@ def test_entry_hands_over_cntv_disabled_with_unreachable_cval():
 
 def test_os_phase_route_is_level_sensitive_on_t8152_only():
     exc = source("hv_exc.c")
-    body = function_body(exc, "static void hv_update_fiq(struct exc_info *ctx)")
+    gic = source("hv_exc_gic.c")
+    body = function_body(exc, "void hv_update_fiq(struct exc_info *ctx)")
     branch = body[body.index("} else if (hv_gic_cpuif_active()) {"):
                   body.index("} else if (hv_native_aic_mu_timer_active()) {")]
     t8152 = branch[branch.index("if (chip_id == T8152) {"):branch.index("} else {")]
@@ -64,7 +65,7 @@ def test_os_phase_route_is_level_sensitive_on_t8152_only():
     assert "hv_timer_firing(mrs(CNTP_CTL_EL02))" in other
     assert "hv_gic_cpuif_timer_pend(false);" in other
 
-    upd = function_body(exc, "static void hv_t8152_gic_timer_update(bool physical)")
+    upd = function_body(gic, "void hv_t8152_gic_timer_update(bool physical)")
     assert "gicv3_timer_gate(ctl, *held)" in upd
     assert "hv_t8152_gic_ppi_enabled(cpu, intid)" in upd
     # Low or disabled: not pending (level semantics); no vm_tmr_fiq_* (they ignore the hold).
@@ -80,16 +81,18 @@ def test_os_phase_route_is_level_sensitive_on_t8152_only():
 
 def test_trapped_cntp_in_os_phase_skips_mu_handshake():
     exc = source("hv_exc.c")
-    rearm = function_body(exc, "static void hv_timer_reflect_guest_rearm(bool physical, "
+    gic = source("hv_exc_gic.c")
+    sysreg = source("hv_exc_sysreg.c")
+    rearm = function_body(exc, "void hv_timer_reflect_guest_rearm(bool physical, "
                                "bool control_write, u64 value,")
     hook = rearm.index("if (hv_t8152_gic_timer_guest_write(physical, control_write))")
     assert hook < rearm.index("if (!hv_native_aic_windows_active()) {")
-    write = function_body(exc, "static bool hv_t8152_gic_timer_guest_write(bool physical, "
+    write = function_body(gic, "bool hv_t8152_gic_timer_guest_write(bool physical, "
                                "bool control_write)")
     assert "hv_t8152_gic_owned()" in write and "vm_tmr_fiq" not in write
     assert re.search(r"regs\[rt\] = hv_t8152_gic_timer_guest_read\(physical, control, "
-                     r"_mrs\(sr_tkn\(to\)\)\);", exc)
-    start = function_body(exc, "void hv_t8152_gic_cpu_start(void)")
+                     r"_mrs\(sr_tkn\(to\)\)\);", sysreg)
+    start = function_body(gic, "void hv_t8152_gic_cpu_start(void)")
     assert "timer_held[0] = false" in start and "timer_held[1] = false" in start
 
 
@@ -120,11 +123,11 @@ def test_report_lines_are_t8152_only_lock_free_and_on_the_tick():
     snap = function_body(exc, "static void hv_guest_diag_snapshot(struct exc_info *ctx)")
     assert "d->cntv_cval = mrs(CNTV_CVAL_EL02);" in snap
     assert "d->cntvoff = mrs(CNTVOFF_EL2);" in snap
-    pmu = function_body(exc, "static bool hv_handle_software_pmu(")
+    pmu = function_body(source("hv_exc_sysreg.c"), "bool hv_handle_software_pmu(")
     assert "d->pmc_reads++;" in pmu and "d->pmc_last = regs[rt];" in pmu
     psci = function_body(source("hv_psci.c"), "bool hv_handle_psci_smc(struct exc_info *ctx)")
     assert "__atomic_fetch_add(&hv_psci_calls[slot], 1, __ATOMIC_RELAXED);" in psci
     # The ack/eoi traffic line is once a second on T8152 and says which chip it is.
-    act = function_body(exc, "void hv_report_t8142_gic_activity(void)")
+    act = function_body(source("hv_exc_undef.c"), "void hv_report_t8142_gic_activity(void)")
     assert "if (chip_id == T8152) {" in act and "t8152_next = now + mrs(CNTFRQ_EL0);" in act
     assert 'chip_id == T8152 ? "T8152" : "T8142"' in act
