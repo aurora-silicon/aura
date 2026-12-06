@@ -407,9 +407,12 @@ def plan_profile(filename):
     if usb == "j813-v1":
         require(chip == 0x8142 and model == "Mac17,3",
                 "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
+    elif usb == "j516c-v1":
+        require(chip == 0x6031 and model == "Mac15,9",
+                "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, or j813-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, j813-v1, or j516c-v1")
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")

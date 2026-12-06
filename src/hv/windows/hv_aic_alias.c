@@ -141,6 +141,33 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {984, 984},  /* dart-ane0: ANE DART fault (< 1020 identity) */
     {566, 566},  /* isp0: ISP15 IPC mailbox (below 1020 ceiling) */
     {571, 571},  /* dart-isp0..2: ISP DART fault (below 1020 ceiling) */
+    /* USB-C / Ace3 SPMI / USB4 ACIO / TBT PCIe (verified free in live J516c ADT; avoids 983/984 ANE) */
+    {763, 763},  /* nub-spmi-a0: Ace3 SPMI bus 0 (hpm0, hpm1) (< 1020 identity) */
+    {765, 765},  /* nub-spmi-a1: Ace3 SPMI bus 1 (hpm2) (< 1020 identity) */
+    {861, 861},  /* acio-cpu0: ACIO0 RTKit mailbox recv-empty (< 1020 identity) */
+    {862, 862},  /* acio-cpu0: ACIO0 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {869, 869},  /* acio-cpu1: ACIO1 RTKit mailbox recv-empty (< 1020 identity) */
+    {870, 870},  /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {877, 877},  /* acio-cpu2: ACIO2 RTKit mailbox recv-empty (< 1020 identity) */
+    {878, 878},  /* acio-cpu2: ACIO2 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {990, 1366}, /* dart-usb0: USB0 DART fault */
+    {989, 1394}, /* dart-usb1: USB1 DART fault */
+    {988, 1422}, /* dart-usb2: USB2 DART fault */
+    {987, 1540}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {986, 1552}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {985, 1567}, /* dart-acio0: ACIO0 DART fault */
+    {982, 1347}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {981, 1348}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {980, 1588}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {979, 1600}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {977, 1615}, /* dart-acio1: ACIO1 DART fault */
+    {976, 1375}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {975, 1376}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {974, 1636}, /* acio2: USB4/TBT NHI TX ring 0 */
+    {973, 1648}, /* acio2: USB4/TBT NHI RX ring 0 */
+    {972, 1663}, /* dart-acio2: ACIO2 DART fault */
+    {971, 1403}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {970, 1404}, /* dart-apciec2: TBT PCIe2 DART fault */
 };
 
 /*
