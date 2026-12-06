@@ -230,6 +230,11 @@ static void ctxr_exec_check_expected(bool confined)
         printf("CTXR exec: chip 0x%x is in data/execute-window.json but not confined\n", chip_id);
 }
 
+bool ctxr_exec_expected(void)
+{
+    return execute_window_expected(chip_id);
+}
+
 /*
  * aurora-installer pads the boot object of every chip that boots this way: 16 MiB
  * of __TEXT_EXEC for aura, then a 2 MiB aligned region of 128 MiB.

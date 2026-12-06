@@ -374,7 +374,8 @@ int isp_init(void)
             }
             break;
         case ISP_VER_T8140:
-            if (!t8140 || (os_firmware.version != V26_6_2 && os_firmware.version != V27_2)) {
+            if (!t8140 ||
+                (firmware_os_components() != V26_6_2 && firmware_os_components() != V27_2)) {
                 reason = "unsupported T8140 firmware or SoC";
                 goto out;
             }
