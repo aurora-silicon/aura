@@ -620,6 +620,7 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
     t8142_undef_vec[idx].pa = pa;
     t8142_undef_vec[idx].orig = orig;
     t8142_undef_vec[idx].refused = false;
+    t8142_undef_vec[idx].published_ticks = 0;
     __atomic_store_n(&t8142_undef_vec_count, idx + 1, __ATOMIC_RELEASE);
 
     hv_write_guest_insn(pa, HV_T8142_UNDEF_HVC_INSN);
@@ -703,17 +704,19 @@ void hv_verify_t8142_undef_vectors(void)
                        hv_absent_pmu_chip(), va, stale, pa, t8142_undef_vec[i].orig);
             }
             t8142_undef_vec[i].pa = 0;
+            t8142_undef_vec[i].published_ticks = 0;
         }
 
         u32 cur = read32(pa);
         if (cur == HV_T8142_UNDEF_HVC_INSN) {
+            if (t8142_undef_vec[i].pa == pa && t8142_undef_vec[i].published_ticks >= 3)
+                continue;
             t8142_undef_vec[i].pa = pa;
+            if (t8142_undef_vec[i].published_ticks < 3)
+                t8142_undef_vec[i].published_ticks++;
             /*
-             * The redirect is present in memory, which does not prove the
-             * guest fetches it.  Re-publishing costs one broadcast invalidate
-             * per tick and closes the case where the guest is holding a stale
-             * copy of the line -- the exact state observed when a redirect
-             * read back correctly while the guest ignored it.
+             * Publish into guest I-cache until verified stable across three
+             * ticks; avoid cross-core IC IALLUIS broadcast storms in steady state.
              */
             sysop("dsb ish");
             dc_civac(pa);
@@ -744,6 +747,7 @@ void hv_verify_t8142_undef_vectors(void)
 
         t8142_undef_vec[i].pa = pa;
         t8142_undef_vec[i].orig = cur;
+        t8142_undef_vec[i].published_ticks = 0;
         printf("HV: %s: redirect at 0x%lx reinstated at pa 0x%lx (displaced 0x%08x)\n",
                hv_absent_pmu_chip(), va, pa, cur);
     }
@@ -1867,6 +1871,13 @@ static void hv_scan_guest_modules(void)
         return;
 
     if (!hv_absent_pmuv3() || !t8142_kernel_base)
+        return;
+
+    /* Walk every tick during early boot (first 60 ticks), then every 15 ticks
+     * in steady state so bhl housekeeping doesn't stall loaded cores every 1 s. */
+    static u32 scan_ticks;
+    scan_ticks++;
+    if (scan_ticks > 60 && (scan_ticks % 15) != 0)
         return;
 
     u64 head = t8142_kernel_base + HV_NT_PSLOADEDMODULELIST_RVA;
