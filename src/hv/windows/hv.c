@@ -7,6 +7,7 @@
 #include "cpu_regs.h"
 #include "cpufreq.h"
 #include "ctxr_exec.h"
+#include "dapf.h"
 #include "display.h"
 #include "exception.h"
 #include "fb_capture.h"
@@ -780,6 +781,12 @@ int hv_init(void)
     // handing control to Mu/Windows.
     if (chip_id == T8142)
         usb_release_non_proxy_for_guest(uartproxy_iodev);
+    // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
+    // from ADT dapf-instance-0 before handing control to Mu/Windows.
+    if (chip_id == T6031 && adt_path_offset(adt, "/arm-io/dart-aop") >= 0) {
+        if (dapf_init("/arm-io/dart-aop", 1) < 0)
+            printf("HV: T6031: warning: dapf_init(/arm-io/dart-aop) failed\n");
+    }
     // reenable hpm interrupts for the guest for unused iodevs.  Not on T8152:
     // USB is withheld from the guest there, and nothing may write to the
     // USB-C port controllers.
