@@ -57,9 +57,22 @@ int main(void)
     chosen = fdt_path_offset(dt, "/chosen");
     assert(fdt_add_subnode(dt, chosen, "aurora,t8122-gpu-diagnostics") >= 0);
 
+    /* Explicit custom asahi,* outside rename inventory stays untouched */
+    chosen = fdt_path_offset(dt, "/chosen");
+    assert(!fdt_setprop_string(dt, chosen, "asahi,custom-probe", "keepme"));
+    assert(!aurora_legacy_wants_prop("aurora,custom-probe"));
+
+    /* GPU node stand-in property gets its legacy alias */
+    int gpu = fdt_add_subnode(dt, 0, "gpu");
+    assert(gpu >= 0);
+    assert(!fdt_setprop_string(dt, gpu, "aurora,t6031-gpu-standin", "apple,core-leak-coef"));
+    int aliases = fdt_add_subnode(dt, 0, "aliases");
+    assert(aliases >= 0);
+    assert(!fdt_setprop_string(dt, aliases, "gpu", "/gpu"));
+
     int n = aurora_legacy_chosen_aliases(dt);
     printf("aliases: %d\n", n);
-    assert(n == 10); /* 8 properties (show-notch kept) + 2 nodes */
+    assert(n == 11); /* 8 chosen properties + 2 chosen nodes + 1 gpu property */
 
     assert(!strcmp(str(dt, "/chosen", "asahi,os-fw-version"), "26.6.2"));
     assert(!strcmp(str(dt, "/chosen", "asahi,m1n1-stage1-version"), "s1"));
@@ -80,6 +93,8 @@ int main(void)
     assert(fdt_path_offset(dt, "/chosen/aurora,t8122-pmp") >= 0);
     assert(fdt_path_offset(dt, "/chosen/aurora,t6034-pmp") >= 0);
     assert(fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-diagnostics") < 0);
+    assert(!strcmp(str(dt, "/chosen", "asahi,custom-probe"), "keepme"));
+    assert(!strcmp(str(dt, "/gpu", "asahi,t6031-gpu-standin"), "apple,core-leak-coef"));
 
     /* A second call adds nothing new */
     assert(aurora_legacy_chosen_aliases(dt) == 0);

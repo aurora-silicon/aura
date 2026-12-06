@@ -1385,6 +1385,10 @@ static int g15_set_standins(void *dt, const struct g15_soc *soc)
     const char *prop = soc->chip == T6034 ? "aurora,t6034-gpu-standin" : "aurora,t6031-gpu-standin";
     if (gpu < 0 || fdt_setprop(dt, gpu, prop, list, sizeof(list)))
         bail("FDT: GPU: failed to set %s\n", prop);
+    /* LEGACY-ASAHI(2027-02-28): keep pre-rename standin property for existing diagnostics */
+    const char *legacy = soc->chip == T6034 ? "asahi,t6034-gpu-standin" : "asahi,t6031-gpu-standin";
+    if (fdt_setprop(dt, gpu, legacy, list, sizeof(list)))
+        printf("FDT: GPU: legacy alias %s skipped: device tree full\n", legacy);
     return 0;
 }
 

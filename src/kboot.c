@@ -15020,23 +15020,45 @@ int kboot_set_chosen(const char *name, const char *value)
         return -1;
     }
     /*
-     * LEGACY-ASAHI(2027-02-28): an owner's chosen.asahi,X line, or the version line an
-     * older Stage 1 forwards (asahi,m1n1-stage1-version), is kept as aurora,X (with
-     * m1n1-stage{1,2}-version read as aura-stage{1,2}-version). The device tree still
-     * gets the old name: aurora_legacy_chosen_aliases().
+     * LEGACY-ASAHI(2027-02-28): normalize only known renamed asahi,* properties/families to
+     * aurora,* (with m1n1-stage{1,2}-version read as aura-stage{1,2}-version); the device tree
+     * also gets the old name back from aurora_legacy_chosen_aliases(). Any explicit custom
+     * asahi,* property outside the rename inventory is preserved under its configured name.
      */
     if (!strncmp(name, "asahi,", 6)) {
+        static const char *const known_props[] = {
+            "os-fw-version",        "system-fw-version",
+            "iboot1-version",       "iboot2-version",
+            "m1n1-stage1-version",  "m1n1-stage2-version",
+            "efi-system-partition", "speaker-id",
+            "show-notch",           "m3-defaults",
+            "wifi-mac-address",     "kblang-code",
+            "aura-oslog-overlap",   NULL,
+        };
+        static const char *const known_families[] = {
+            "t6030-", "t6031-", "t6034-", "t6041-", "t6050-",
+            "t8122-", "j613-",  "j615-",  "j713-",  NULL,
+        };
         const char *rest = name + 6;
-        int n;
-        if (!strcmp(rest, "m1n1-stage1-version") || !strcmp(rest, "m1n1-stage2-version"))
-            n = snprintf(renamed, sizeof(renamed), "aurora,aura-%s", rest + 5);
-        else
-            n = snprintf(renamed, sizeof(renamed), "aurora,%s", rest);
-        if (n < 0 || n >= (int)sizeof(renamed)) {
-            chosen_lost = true;
-            return -1;
+        bool known = false;
+        for (int k = 0; known_props[k] && !known; k++)
+            if (!strcmp(rest, known_props[k]))
+                known = true;
+        for (int k = 0; known_families[k] && !known; k++)
+            if (!strncmp(rest, known_families[k], strlen(known_families[k])))
+                known = true;
+        if (known) {
+            int n;
+            if (!strcmp(rest, "m1n1-stage1-version") || !strcmp(rest, "m1n1-stage2-version"))
+                n = snprintf(renamed, sizeof(renamed), "aurora,aura-%s", rest + 5);
+            else
+                n = snprintf(renamed, sizeof(renamed), "aurora,%s", rest);
+            if (n < 0 || n >= (int)sizeof(renamed)) {
+                chosen_lost = true;
+                return -1;
+            }
+            name = renamed;
         }
-        name = renamed;
     }
     /* The new value first: a failure leaves an existing entry (an owner's =0) as it was */
     if (value) {

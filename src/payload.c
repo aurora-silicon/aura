@@ -234,8 +234,13 @@ static void *load_kernel(void *p, size_t size)
 #define IS_VAR(x) !strncmp((char *)*p, x, strlen(x))
 
 #define MAX_CHOSEN_VARS 16
-/* Passed after every other line to a chainloaded stage when a config line was lost */
-#define CONFIG_LOST_VAR "aura.config-lost=1"
+/*
+ * Passed after every other line to a chainloaded stage when a config line was lost.
+ * LEGACY-ASAHI(2027-02-28): keep the m1n1.config-lost=1 wire spelling during the transition
+ * so a new Stage 1 paired with a previous Stage 2 still signals config loss; Stage 2 accepts
+ * both aura.config-lost= and m1n1.config-lost=.
+ */
+#define CONFIG_LOST_VAR "m1n1.config-lost=1"
 
 /* The two extra slots carry CONFIG_LOST_VAR and nvme.sart without reducing the chosen limit. */
 #ifdef CHAINLOADING

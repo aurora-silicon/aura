@@ -215,5 +215,34 @@ int aurora_legacy_chosen_aliases(void *fdt)
             return -1;
         added += ret;
     }
+
+    /* GPU node stand-in lists read by pre-rename diagnostics */
+    static const char *const gpu_props[] = {
+        "aurora,t6031-gpu-standin",
+        "aurora,t6034-gpu-standin",
+        NULL,
+    };
+    for (int i = 0; gpu_props[i]; i++) {
+        int gpu = fdt_path_offset(fdt, "gpu");
+        if (gpu < 0)
+            break;
+        int len = 0;
+        const void *val = fdt_getprop(fdt, gpu, gpu_props[i], &len);
+        if (!val)
+            continue;
+        if (aurora_legacy_name(gpu_props[i], legacy, sizeof(legacy)))
+            continue;
+        if (fdt_getprop(fdt, gpu, legacy, NULL))
+            continue;
+        void *copy = malloc(len ? len : 1);
+        if (!copy)
+            return -1;
+        memcpy(copy, val, len);
+        int ret = fdt_setprop(fdt, gpu, legacy, copy, len);
+        free(copy);
+        if (ret < 0)
+            return -1;
+        added++;
+    }
     return added;
 }

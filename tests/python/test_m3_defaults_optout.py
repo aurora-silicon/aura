@@ -63,7 +63,7 @@ AIR = ("aurora,t8122-dcp", "aurora,t8122-gpu", "aurora,t8122-gpu-power-standin",
        "aurora,t8122-gpu-fuse-leakage")
 GPU_ON = b"chosen.aurora,t8122-gpu=1\n"
 GPU_OFF = b"chosen.aurora,t8122-gpu=0\n"
-LOST = b"aura.config-lost=1\n"
+LOST = b"m1n1.config-lost=1\n"
 # A v17 devicetree header whose structure block lies outside its 0x48 bytes: magic, totalsize,
 # off_dt_struct, off_dt_strings, off_mem_rsvmap, version, last_comp_version, boot_cpuid_phys,
 # size_dt_strings, size_dt_struct, then an empty reserve map
