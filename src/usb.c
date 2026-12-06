@@ -1114,7 +1114,9 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         poll32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N, 0, 1000);
         udelay(10);
 
-        /* Park PIPEHANDLER on DUMMY (T8142: CLK[6:4]=4, DATA[1:0]=2 -> 0x42). */
+        /* Park PIPEHANDLER on DUMMY:
+         * - T8142: CLK[6:4]=4, DATA[1:0]=2 -> 0x42, clear BOOT_HOLD, set DUMMY_PHY_EN
+         * - T6031/T6034 (T8122): CLK[5:3]=4, DATA[2:0]=2 -> 0x22, set DUMMY_PHY_EN */
         if (chip_id == T8142) {
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0);
             udelay(10);
@@ -1123,6 +1125,14 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0x40);
             udelay(10);
             clear32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, BIT(16)); /* BOOT_HOLD */
+            set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
+        } else if (chip_id == T6031 || chip_id == T6034) {
+            mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x38, 0);
+            udelay(10);
+            mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x7, 2);
+            udelay(10);
+            mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x38, 0x20);
+            udelay(10);
             set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
         } else {
             write32(pipe + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DUMMY);
@@ -1138,8 +1148,11 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         clear32(usb2 + USB2PHY_SIG,
                 USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
                     USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
-        tunables_apply_compact_addr(phy_path, "tunable_USB2PHY_DFLT", usb2, 0x4000);
-        tunables_apply_compact_addr(phy_path, "tunable_USB2PHY_HOST", usb2, 0x4000);
+        int phy_node = adt_path_offset(adt, phy_path);
+        if (phy_node >= 0 && adt_get_property(adt, phy_node, "tunable_USB2PHY_DFLT"))
+            tunables_apply_compact_addr(phy_path, "tunable_USB2PHY_DFLT", usb2, 0x4000);
+        if (phy_node >= 0 && adt_get_property(adt, phy_node, "tunable_USB2PHY_HOST"))
+            tunables_apply_compact_addr(phy_path, "tunable_USB2PHY_HOST", usb2, 0x4000);
         set32(usb2 + USB2PHY_SIG, USB2PHY_SIG_HOST);
 
         printf("USB%u: releasing controller for guest (AON_GEN=0x%x MUX=0x%x NSO=0x%x SIG=0x%x)\n",
