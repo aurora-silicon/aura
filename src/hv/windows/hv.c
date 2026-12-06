@@ -787,6 +787,21 @@ int hv_init(void)
         if (dapf_init("/arm-io/dart-aop", 1) < 0)
             printf("HV: T6031: warning: dapf_init(/arm-io/dart-aop) failed\n");
     }
+    // On T6031 (J516c), iBoot leaves multi-encoder dart-ave0/dart-ave1 DAPF
+    // filters uninitialized; program each preloaded encoder's DAPF from ADT
+    // before handing control to Mu/Windows.
+    if (chip_id == T6031) {
+        static const char *const ave_nodes[] = { "/arm-io/ave0", "/arm-io/ave1" };
+        static const char *const ave_darts[] = { "/arm-io/dart-ave0", "/arm-io/dart-ave1" };
+        for (size_t i = 0; i < 2; i++) {
+            int anode = adt_path_offset(adt, ave_nodes[i]);
+            u32 preloaded = 0;
+            if (anode < 0 || !ADT_GETPROP(adt, anode, "pre-loaded", &preloaded) || !preloaded)
+                continue;
+            if (adt_path_offset(adt, ave_darts[i]) >= 0 && dapf_init(ave_darts[i], 3) < 0)
+                printf("HV: T6031: warning: dapf_init(%s) failed\n", ave_darts[i]);
+        }
+    }
     // reenable hpm interrupts for the guest for unused iodevs.  Not on T8152:
     // USB is withheld from the guest there, and nothing may write to the
     // USB-C port controllers.
