@@ -5,6 +5,7 @@
 #include "cpu_regs.h"
 #include "hv.h"
 #include "hv_gic_cpuif.h"
+#include "hv_platform.h"
 #include "hv_shadow_s2.h"
 #include "hv_vgic.h"
 #include "windows_n1.h"
@@ -748,13 +749,8 @@ static void hv_nv2_timers_enter(struct hv_nv2_cpu *c)
      * Preserve Aura's own host tick on SYS_CNTHP_EL2 (T8142) / CNTP_EL0 while
      * ensuring L1's earlier deliverable EL2 timer deadline preempts L2 on time.
      */
-    if (chip_id == T8142) {
-        c->saved_host_cval = mrs(NV2_CNTHP_CVAL_EL2);
-        c->saved_host_ctl = mrs(SYS_CNTHP_CTL_EL2);
-    } else {
-        c->saved_host_cval = mrs(CNTP_CVAL_EL0);
-        c->saved_host_ctl = mrs(CNTP_CTL_EL0);
-    }
+    c->saved_host_cval = hv_host_timer_read_cval();
+    c->saved_host_ctl = hv_host_timer_read_ctl();
 
     bool p_on = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
                 !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
@@ -768,13 +764,8 @@ static void hv_nv2_timers_enter(struct hv_nv2_cpu *c)
             l1_at = c->l1_tmr[3];
         bool host_on = (c->saved_host_ctl & 3) == 1;
         if (!host_on || (s64)(l1_at - c->saved_host_cval) < 0) {
-            if (chip_id == T8142) {
-                msr(NV2_CNTHP_CVAL_EL2, l1_at);
-                msr(SYS_CNTHP_CTL_EL2, CNTx_CTL_ENABLE);
-            } else {
-                msr(CNTP_CVAL_EL0, l1_at);
-                msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
-            }
+            hv_host_timer_write_cval(l1_at);
+            hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     }
 
@@ -865,13 +856,8 @@ static void hv_nv2_timers_exit(struct hv_nv2_cpu *c)
     msr(NV2_CNTV_CTL02, 0);
 
     /* Restore Aura's host tick deadline. */
-    if (chip_id == T8142) {
-        msr(NV2_CNTHP_CVAL_EL2, c->saved_host_cval);
-        msr(SYS_CNTHP_CTL_EL2, c->saved_host_ctl);
-    } else {
-        msr(CNTP_CVAL_EL0, c->saved_host_cval);
-        msr(CNTP_CTL_EL0, c->saved_host_ctl);
-    }
+    hv_host_timer_write_cval(c->saved_host_cval);
+    hv_host_timer_write_ctl(c->saved_host_ctl);
 
     /* Restore L1's CNTVOFF=0 and EL2 physical/virtual timers. */
     msr(CNTVOFF_EL2, 0);
@@ -945,13 +931,8 @@ void hv_nv2_child_sync_tick(void)
     if (!c->armed || !c->child || !c->vm)
         return;
 
-    if (chip_id == T8142) {
-        c->saved_host_cval = mrs(NV2_CNTHP_CVAL_EL2);
-        c->saved_host_ctl = mrs(SYS_CNTHP_CTL_EL2);
-    } else {
-        c->saved_host_cval = mrs(CNTP_CVAL_EL0);
-        c->saved_host_ctl = mrs(CNTP_CTL_EL0);
-    }
+    c->saved_host_cval = hv_host_timer_read_cval();
+    c->saved_host_ctl = hv_host_timer_read_ctl();
 
     u64 cpu = smp_id();
     bool p_on = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
@@ -966,13 +947,8 @@ void hv_nv2_child_sync_tick(void)
             l1_at = c->l1_tmr[3];
         bool host_on = (c->saved_host_ctl & 3) == 1;
         if (!host_on || (s64)(l1_at - c->saved_host_cval) < 0) {
-            if (chip_id == T8142) {
-                msr(NV2_CNTHP_CVAL_EL2, l1_at);
-                msr(SYS_CNTHP_CTL_EL2, CNTx_CTL_ENABLE);
-            } else {
-                msr(CNTP_CVAL_EL0, l1_at);
-                msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
-            }
+            hv_host_timer_write_cval(l1_at);
+            hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
             sysop("isb");
         }
     }

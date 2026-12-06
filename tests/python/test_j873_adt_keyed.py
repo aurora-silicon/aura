@@ -75,7 +75,7 @@ HARNESS = r'''
 #include <string.h>
 #include "adt.h"
 #include "adt_gpio.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "spmi.h"
 #include "tps6598x.h"
 #include "utils.h"
@@ -352,13 +352,13 @@ int main(void)
 def test_j873_follows_the_adt(tmp_path):
     for name, text in STUBS.items():
         (tmp_path / name).write_text(text)
-    for name in ("j873.c", "j873.h", "adt_gpio.h"):
+    for name in ("t8152_board.c", "t8152_board.h", "adt_gpio.h"):
         shutil.copy(REPO / "src" / name, tmp_path / name)
     (tmp_path / "harness.c").write_text(HARNESS)
     exe = tmp_path / "j873_host"
     subprocess.run(host_cc() + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                                 "-fsanitize=address,undefined", "-I", str(tmp_path),
-                                str(tmp_path / "j873.c"), str(tmp_path / "harness.c"), "-o",
+                                str(tmp_path / "t8152_board.c"), str(tmp_path / "harness.c"), "-o",
                                 str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
     assert out.stdout.strip().endswith("ok")

@@ -26,7 +26,7 @@ bool hv_status_due(u64 now, u64 freq, u64 *guest_s)
 
 void hv_status_print(const struct hv_status_snapshot *s)
 {
-    char exits[HV_STATUS_CPUS * 16 + 1];
+    static char exits[HV_STATUS_CPUS * 16 + 1];
     size_t at = 0;
     exits[0] = 0;
     for (int cpu = 0; cpu < HV_STATUS_CPUS && at < sizeof(exits); cpu++)

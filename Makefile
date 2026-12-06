@@ -295,7 +295,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
-	hv.o hv_aic.o hv_asm.o hv_exc.o hv_vgic.o hv_psci.o \
+	hv.o hv_platform.o hv_aic.o hv_asm.o hv_exc.o hv_vgic.o hv_psci.o \
 	windows_n1.o hv_xfer.o \
 	hv_aic_alias.o hv_t8152.o hv_gic_cpuif.o hv_shadow_s2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o hv_serror.o hv_status.o hv_fatal_apl.o \
 	ahci_model.o hv_ahci.o hv_vdev_spi.o hv_fatal.o hv_usb.o hv_usb_dart.o \
@@ -339,7 +339,7 @@ OBJECTS := \
 	iodev.o \
 	iova.o \
 	isp.o \
-	j873.o \
+	t8152_board.o \
 	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
 	kboot_t6020_compat.o kboot_t8132.o \
 	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
