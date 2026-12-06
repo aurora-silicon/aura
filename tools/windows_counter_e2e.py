@@ -29,7 +29,7 @@ def main():
         r=subprocess.run(cmd,cwd=o,capture_output=True,text=True,timeout=30)
         (o/log).write_text(r.stdout+r.stderr);r.check_returncode();return r.stdout
     try:
-        names=['src/utils.h','src/utils.c','src/hv/windows/hv.c','src/hv/windows/hv_exc.c','src/usb_dwc3_impl.inc','tests/e2e/windows_counter_host.c','docs/windows-counter-timeouts.md','tools/windows_counter_e2e.py']
+        names=['src/utils.h','src/utils.c','src/hv/windows/hv.c','src/hv/windows/hv_exc.c','src/hv/windows/hv_exc_sysreg.c','src/usb_dwc3_impl.inc','tests/e2e/windows_counter_host.c','docs/windows-counter-timeouts.md','tools/windows_counter_e2e.py']
         for n in names:
             t=o/'source'/n;t.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/n,t);report['sources'][n]=sha(t)
         h=(o/'source/src/utils.h').read_text();c=(o/'source/src/utils.c').read_text()
@@ -43,11 +43,12 @@ def main():
         if prepared:
             parts.append(extract((o/'source/src/hv/windows/hv.c').read_text(),'hv_host_counter'))
             exc=(o/'source/src/hv/windows/hv_exc.c').read_text()
+            sysreg=(o/'source/src/hv/windows/hv_exc_sysreg.c').read_text()
             if 'static u64 hv_guest_timer_counter(' in exc:
                 parts.append(extract(exc,'hv_guest_timer_counter'))
-            begin=exc.index('        case SYSREG_ISS(sys_reg(3, 3, 14, 0, 1)):')
-            end=exc.index('            return true;',begin)+len('            return true;')
-            parts.append('static bool guest_counter_read(bool is_read, u64 regs[32]) { unsigned rt=4; switch(1) {\n'+exc[begin:end]+'\n default:return false; } }\n')
+            begin=sysreg.index('        case SYSREG_ISS(sys_reg(3, 3, 14, 0, 1)):')
+            end=sysreg.index('            return true;',begin)+len('            return true;')
+            parts.append('static bool guest_counter_read(bool is_read, u64 regs[32]) { unsigned rt=4; switch(1) {\n'+sysreg[begin:end]+'\n default:return false; } }\n')
         (o/'production_counter.inc').write_text('\n'.join(parts))
         report['production_sha256']=sha(o/'production_counter.inc')
         for mode in ['windows','linux']:

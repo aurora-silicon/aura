@@ -336,7 +336,7 @@ def test_seqlock_transcript(replay):
 
 
 def test_t1_tick_never_walks_a_user_pc_on_t8152():
-    body = code(function_body(source("src/hv/windows/hv_exc.c"),
+    body = code(function_body(source("src/hv/windows/hv_exc_undef.c"),
                               "bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)"))
     skip = body.index("if (chip_id == T8152 && !(FIELD_GET(SPSR_M, ctx->spsr) >> 2))\n"
                       "        return false;")
@@ -345,7 +345,7 @@ def test_t1_tick_never_walks_a_user_pc_on_t8152():
 
 
 def test_t2_kernel_vas_use_the_el1_regime_on_t8152():
-    body = code(function_body(source("src/hv/windows/hv_exc.c"),
+    body = code(function_body(source("src/hv/windows/hv_exc_undef.c"),
                               "static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)"))
     assert "if (chip_id == T8152 && (va & BIT(55)))\n" \
            "        pa = hv_translate_el(va, false, w, 1, NULL);\n" \

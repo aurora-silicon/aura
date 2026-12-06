@@ -95,10 +95,11 @@ def test_t8152_always_uses_the_software_interface():
     configure = function_body(hv_c, "int hv_windows_configure(u64 flags)")
     assert "chip_id == T8152 && !(flags & HV_WINDOWS_T8152_SOFT_GIC)" in configure
     # The T8142 model never runs on T8152, and T8152's handler runs before every other one.
-    exc = source("hv_exc.c")
-    t8142 = function_body(exc, "static bool hv_handle_t8142_gic_cpuif(")
+    gic = source("hv_exc_gic.c")
+    sysreg = source("hv_exc_sysreg.c")
+    t8142 = function_body(gic, "bool hv_handle_t8142_gic_cpuif(")
     assert "chip_id == T8152" in t8142.split("\n")[3]
-    unlocked = function_body(exc, "static bool hv_handle_msr_unlocked(")
+    unlocked = function_body(sysreg, "bool hv_handle_msr_unlocked(")
     assert unlocked.index("hv_handle_t8152_gic_cpuif(") < unlocked.index(
         "hv_handle_t8142_gic_cpuif(")
     assert unlocked.index("hv_handle_t8152_gic_cpuif(") < unlocked.index(
@@ -106,20 +107,21 @@ def test_t8152_always_uses_the_software_interface():
 
 
 def test_t8152_trap_all_configuration_matches_measurement_f():
+    gic = source("hv_exc_gic.c")
     exc = source("hv_exc.c")
     # En | TC | TALL0 | TALL1 (IHI 0069 ICH_HCR_EL2 bits 0, 10, 11, 12), VMCR VENG1.
-    assert re.search(r"#define HV_T8152_ICH_HCR_TRAPALL 0x1c01\b", exc)
+    assert re.search(r"#define HV_T8152_ICH_HCR_TRAPALL 0x1c01\b", gic)
     assert (1 << 0) | (1 << 10) | (1 << 11) | (1 << 12) == 0x1c01
-    assert re.search(r"#define HV_T8152_ICH_VMCR_VENG1\s+BIT\(1\)", exc)
-    route = function_body(exc, "static void hv_t8152_gic_route_cpu(void)")
+    assert re.search(r"#define HV_T8152_ICH_VMCR_VENG1\s+BIT\(1\)", gic)
+    route = function_body(gic, "static void hv_t8152_gic_route_cpu(void)")
     assert "msr(ICH_HCR_EL2, HV_T8152_ICH_HCR_TRAPALL)" in route
     assert "HCR_IMO | HCR_FMO" in route
     # Delivery is HCR_EL2.VI from the model; the T8152 paths never touch a list register.
-    t8152 = exc[exc.index("static struct gicv3_cpuif t8152_cpuif"):
-                exc.index("static struct hv_gic_cpuif *hv_gic_cpuif_this(void)")]
+    t8152 = gic[gic.index("struct gicv3_cpuif t8152_cpuif"):
+                gic.index("static struct hv_gic_cpuif *hv_gic_cpuif_this(void)")]
     for forbidden in ("ICH_LR", "hv_vgic3_inject_irq", "hv_vgic3_write_lr", "ICH_MISR", "ICH_EISR"):
         assert forbidden not in t8152, forbidden
-    sync = function_body(exc, "static void hv_t8152_gic_sync_vi(void)")
+    sync = function_body(gic, "static void hv_t8152_gic_sync_vi(void)")
     assert "gicv3_cpuif_deliverable" in sync and "HCR_VI" in sync
     # The physical IRQ path on T8152 marks the INTID pending before any ICH_MISR/EISR read.
     irq = function_body(exc, "void hv_exc_irq(struct exc_info *ctx)")
@@ -133,7 +135,7 @@ def test_mu_phase_unchanged_until_the_os_owns_the_gic():
     # OS owns the GIC; the Mu path below it (ICH_HCR_EL2 0, IMO clear) is untouched.
     assert enter.index("hv_t8152_gic_enter_cpu(startup_carrier)") < enter.index("if (startup_carrier)")
     assert "msr(ICH_HCR_EL2, 0);" in enter
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_gic.c")
     enter_cpu = function_body(exc, "bool hv_t8152_gic_enter_cpu(bool os_phase)")
     assert "if (!hv_t8152_gic_owned())\n        return false;" in enter_cpu
     # Ownership: Mu's ExitBootServices, or a guest write to the emulated GIC; never a read.
@@ -149,8 +151,8 @@ def test_mu_phase_unchanged_until_the_os_owns_the_gic():
 
 
 def test_tid3_space_answered_on_t8152():
-    exc = source("hv_exc.c")
-    unlocked = function_body(exc, "static bool hv_handle_msr_unlocked(")
+    exc = source("hv_exc_sysreg.c")
+    unlocked = function_body(exc, "bool hv_handle_msr_unlocked(")
     # GIC = 1 in ID_AA64PFR0_EL1 (bits [27:24]): the system-register interface is emulated.
     assert "regs[rt] = _mrs(sr_tkn(ID_AA64PFR0_EL1)) | (1 << 24);" in unlocked
     tail = unlocked[unlocked.rindex("chip_id == T8152 && is_read"):]
@@ -176,8 +178,8 @@ def test_model_built_into_the_windows_resident():
 
 
 def test_mu_phase_icc_trap_never_claims_the_gic():
-    exc = source("hv_exc.c")
-    handler = function_body(exc, "static bool hv_handle_t8152_gic_cpuif(")
+    exc = source("hv_exc_gic.c")
+    handler = function_body(exc, "bool hv_handle_t8152_gic_cpuif(")
     # Only the OS-phase hooks claim (ExitBootServices, guest distributor/redistributor write).
     # An SGI-register write that traps through HCR_EL2.FMO in the Mu phase is ignored instead.
     assert "hv_t8152_gic_claim(" not in handler
@@ -190,14 +192,14 @@ def test_mu_phase_icc_trap_never_claims_the_gic():
 
 
 def test_only_icc_encodings_are_taken():
-    handler = function_body(source("hv_exc.c"), "static bool hv_handle_t8152_gic_cpuif(")
+    handler = function_body(source("hv_exc_gic.c"), "bool hv_handle_t8152_gic_cpuif(")
     # ICC_* live at CRn 12, CRm 8..12 (plus PMR at C4_C6_0); VBAR/RMR/ISR/DISR_EL1 do not.
     assert "key == GICV3_ICC_PMR || (crn == 12 && crm >= 8 && crm <= 12)" in handler
     assert "crn != 12" not in handler
 
 
 def test_lost_claim_waits_for_ownership():
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_gic.c")
     wait = function_body(exc, "static void hv_t8152_gic_wait_owned(void)")
     assert "t8152_gic_claimed" in wait and "t8152_gic_owned" in wait and "wfe" not in wait
     claim = function_body(exc, "void hv_t8152_gic_claim(const char *why)")
@@ -209,11 +211,11 @@ def test_lost_claim_waits_for_ownership():
 
 
 def test_aarch32_id_block_raz_only_on_an_aarch64_only_core():
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_sysreg.c")
     helper = function_body(exc, "static bool hv_t8152_aarch64_only(void)")
     # ID_AA64PFR0_EL1.EL0 [3:0] and .EL1 [7:4] == 0b0001: AArch64 only (Arm ARM).
     assert "(pfr0 & 0xf) == 1 && ((pfr0 >> 4) & 0xf) == 1" in helper
-    unlocked = function_body(exc, "static bool hv_handle_msr_unlocked(")
+    unlocked = function_body(exc, "bool hv_handle_msr_unlocked(")
     tail = unlocked[unlocked.rindex("chip_id == T8152 && is_read"):]
     assert tail.index("hv_t8152_aarch64_only()") < tail.index("regs[rt] = 0;")
 

@@ -28,7 +28,7 @@ def function(text,name):
  raise ValueError('Unterminated '+name)
 def main():
  p=argparse.ArgumentParser();p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--expect-fast',action='store_true');p.add_argument('--baseline',type=pathlib.Path);a=p.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True)
- sources={'src/utils.h':['timer_scale_alias','get_ticks'],'src/hv/windows/hv.c':['hv_host_counter'],'src/hv/windows/hv_exc.c':['hv_handle_software_pmu','hv_t8142_sysreg_assist_impl','hv_handle_t8142_sysreg_assist','hv_t8142_insn_is_absent_reg','hv_emulate_t8142_pending_undef','hv_handle_t8142_pmu_site','hv_handle_t8142_undef_trampoline']}
+ sources={'src/utils.h':['timer_scale_alias','get_ticks'],'src/hv/windows/hv.c':['hv_host_counter'],'src/hv/windows/hv_exc_sysreg.c':['hv_handle_software_pmu'],'src/hv/windows/hv_exc_undef.c':['hv_t8142_sysreg_assist_impl','hv_handle_t8142_sysreg_assist','hv_t8142_insn_is_absent_reg','hv_emulate_t8142_pending_undef','hv_handle_t8142_pmu_site','hv_handle_t8142_undef_trampoline']}
  layout=re.search(r'struct exc_info \{.*?^\};',(R/'src/exception.h').read_text(),re.M|re.S)[0]
  code=(H/'host.h').read_text().replace('/* ACTUAL_EXC_INFO */',layout)+'\n';extracted={'exc_info':hashlib.sha256(layout.encode()).hexdigest()}
  for path,names in sources.items():
