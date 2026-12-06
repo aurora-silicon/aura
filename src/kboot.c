@@ -1265,7 +1265,7 @@ static int dt_check_trial_esp(void)
 }
 
 /*
- * Hibernation layout (T6040, config line hib=1).
+ * Hibernation layout (T6040 and T8142, config line hib=1).
  *
  * A hibernation image restores every page Linux saved to the frame it came from, so the boot that
  * resumes it must give Linux the same RAM and keep the same ranges from it. Without hib=1 they
@@ -1283,17 +1283,24 @@ static int dt_check_trial_esp(void)
  * AOP log). Linux maps at most 2 MiB of device tree. /chosen/aura,hibernate-layout holds the start
  * of RAM and the fixed end, /chosen/aura,hibernate-dt the slot.
  *
- * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM. iBoot puts the boot object
- * 16 to 48 MiB above that (ctxr_exec.c: its first virtual address is 16 MiB into a 32 MiB block,
- * and the slide moves it by less than 32 MiB); the 28 placements seen on the J616s, rover and EL2
- * objects alike, were all in that range, two of them at its lowest. The padded Stage 1 arms CTXR_D
- * 146 MiB above its base, iBoot places SEPFW, the boot arguments and the CTXR_A-C pages after it,
- * and Stage 1's heap with the staged Stage 2, then this stage's heap, follow: on the EL2 boots this
- * stage's heap was 241 MiB above the object when the tree was allocated, so at most 289 MiB above
- * the start for the highest object. The slot leaves 31 MiB above that. The heap span is the rover
- * one, which held the kernel and the initramfs as well. Anything iBoot or aura placed that is not
- * below the slot, or a fixed range that meets a range iBoot or the firmware owns, refuses the
- * layout: kboot says why and boots without it, and Linux then refuses to hibernate.
+ * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM on T6040, and
+ * HIB_T8142_OBJECT_REGION on T8142. iBoot puts the boot object 16 to 48 MiB above that
+ * (ctxr_exec.c: its first virtual address is 16 MiB into a 32 MiB block, and the slide moves it by
+ * less than 32 MiB); the 28 placements seen on the J616s, rover and EL2 objects alike, were all in
+ * that range, two of them at its lowest. The padded Stage 1 arms CTXR_D 146 MiB above its base,
+ * iBoot places SEPFW, the boot arguments and the CTXR_A-C pages after it, and Stage 1's heap with
+ * the staged Stage 2, then this stage's heap, follow: on the J616s EL2 boots this stage's heap was
+ * 241 MiB above the object when the tree was allocated, so at most 289 MiB above the start for the
+ * highest object. The T6040 slot leaves 31 MiB above that.
+ *
+ * On T8142 (J815/J813), ADT carveout region-id-45 spans [lo, lo + 512 MiB), region-id-353 wraps
+ * region-id-45 from phys_base, and region-id-46 starts at lo + 512 MiB. Placing the slot at
+ * lo + 432 MiB with an 80 MiB heap span ends the kept range flush at region-id-45's upper bound
+ * while leaving room below the slot for both the U-Boot chain and direct boot= (which stages the
+ * kernel image and initramfs in heapblock before kboot_prepare_dt()). Region 45's exact extent is
+ * checked against the ADT on every boot. Anything iBoot or aura placed that is not below the slot,
+ * or a fixed range that meets a range iBoot or the firmware owns, refuses the layout: kboot says
+ * why and boots without it, and Linux then refuses to hibernate.
  *
  * Where iBoot loads the object is not aura's to fix, and the CTXR exec window above aura's slot
  * moves with it. The restored kernel runs from the pages it was saved from, so hib=1 asks
@@ -1302,10 +1309,13 @@ static int dt_check_trial_esp(void)
  * mailbox) still moves with the object: Linux uses the release addresses only when it starts, and
  * a restored kernel reads the mailbox of the boot it runs on from the tree in the slot.
  */
-#define HIB_RAM_ALIGN     SZ_32M
-#define HIB_OBJECT_REGION (320 * SZ_1M)
-#define HIB_HEAP_SPAN     (128 * SZ_1M)
-#define HIB_DT_SLOT       (2 * SZ_1M)
+#define HIB_RAM_ALIGN           SZ_32M
+#define HIB_OBJECT_REGION       (320 * SZ_1M)
+#define HIB_HEAP_SPAN           (128 * SZ_1M)
+#define HIB_T8142_OBJECT_REGION (432 * SZ_1M)
+#define HIB_T8142_HEAP_SPAN     (80 * SZ_1M)
+#define HIB_T8142_REGION45_SIZE (512 * SZ_1M)
+#define HIB_DT_SLOT             (2 * SZ_1M)
 /* What aura may still allocate after the last check, as in the rover layout */
 #define HIB_HEAP_MARGIN (8 * SZ_1M)
 
@@ -1315,11 +1325,39 @@ static u64 hib_dt_base, hib_heap_base, hib_heap_end;
 /* The CTXR exec window inside the kept range, which the OS owns; empty without one */
 static u64 hib_window_base, hib_window_end;
 
+static bool hib_chip_supported(void)
+{
+    return chip_id == T6040 || chip_id == T8142;
+}
+
 void kboot_request_hibernate_layout(bool on)
 {
     hib_requested = on;
-    /* The layout is only known for T6040; another chip keeps the window it always had. */
-    ctxr_exec_request_fixed_window(on && chip_id == T6040);
+    /*
+     * The layout is only known for T6040 and T8142; another chip keeps the window it always had.
+     */
+    ctxr_exec_request_fixed_window(on && hib_chip_supported());
+}
+
+/* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
+static bool hib_resume_boot;
+
+void kboot_request_hibernate_resume_boot(bool on)
+{
+    hib_resume_boot = on;
+    if (on)
+        kboot_request_hibernate_layout(true);
+}
+
+bool kboot_hibernate_resume_boot(void)
+{
+    return hib_resume_boot;
+}
+
+/* Whether this boot publishes the fixed hibernation layout to Linux. */
+bool kboot_hibernate_layout_requested(void)
+{
+    return hib_requested;
 }
 
 /* Whether [start, end) meets a range iBoot or the firmware owns, saying which. */
@@ -1363,9 +1401,13 @@ static bool hib_fixed_range_taken(u64 start, u64 end)
             if (prop->size != sizeof(r))
                 continue;
             memcpy(r, prop->value, sizeof(r));
-            /* Region 24 is the usable RAM itself, region 45 the one iBoot loads the object in */
+            /*
+             * Region 24 is the usable RAM itself, region 45 the one iBoot loads the object in;
+             * on T8142 region 353 wraps region 45 from the start of RAM.
+             */
             if (!r[1] || r[0] > UINT64_MAX - r[1] ||
-                (m && (!strcmp(prop->name, "region-id-24") || !strcmp(prop->name, "region-id-45"))))
+                (m && (!strcmp(prop->name, "region-id-24") || !strcmp(prop->name, "region-id-45") ||
+                       (chip_id == T8142 && !strcmp(prop->name, "region-id-353")))))
                 continue;
             if (r[0] < end && r[0] + r[1] > start) {
                 printf("hib: the fixed range meets ADT %s/%s [0x%lx, 0x%lx)\n", maps[m], prop->name,
@@ -1377,21 +1419,50 @@ static bool hib_fixed_range_taken(u64 start, u64 end)
     return false;
 }
 
+/* Verify T8142's ADT carveout region-id-45 spans [lo, lo + 512 MiB) before using +432/+80 MiB. */
+static const char *hib_t8142_region45(u64 lo)
+{
+    int node = adt_path_offset(adt, "/chosen/carveout-memory-map");
+
+    if (node < 0)
+        return "ADT /chosen/carveout-memory-map not found";
+    ADT_FOREACH_PROPERTY(adt, node, prop)
+    {
+        u64 r[2];
+
+        if (strcmp(prop->name, "region-id-45") != 0 || prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (r[0] != lo || r[1] != HIB_T8142_REGION45_SIZE)
+            return "T8142: ADT carveout region-id-45 does not match [lo, lo + 512 MiB)";
+        return NULL;
+    }
+    return "T8142: ADT carveout region-id-45 not found";
+}
+
 /* Why this boot can't have the fixed layout, or NULL with it computed. Changes nothing. */
 static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *window_end)
 {
     u64 ram = cur_boot_args.phys_base, size = cur_boot_args.mem_size;
     u64 lo, base, top, win = 0, win_size = 0;
+    u64 region = chip_id == T8142 ? HIB_T8142_OBJECT_REGION : HIB_OBJECT_REGION;
+    u64 span = chip_id == T8142 ? HIB_T8142_HEAP_SPAN : HIB_HEAP_SPAN;
+    const char *why;
 
-    if (chip_id != T6040)
-        return "the fixed layout is only known for T6040";
+    if (!hib_chip_supported())
+        return "the fixed layout is only known for T6040 and T8142";
     if (!size || ram > UINT64_MAX - size)
         return "invalid RAM extent";
     lo = ALIGN_UP(ram, HIB_RAM_ALIGN);
-    if (lo < ram || lo - ram > size || size - (lo - ram) < HIB_OBJECT_REGION + HIB_HEAP_SPAN)
+    if (lo < ram || lo - ram > size || size - (lo - ram) < region + span)
         return "too little RAM";
-    base = lo + HIB_OBJECT_REGION;
-    top = base + HIB_HEAP_SPAN;
+    base = lo + region;
+    top = base + span;
+    if (chip_id == T8142) {
+        why = hib_t8142_region45(lo);
+        if (why)
+            return why;
+    }
     if (ctxr_exec_window(&win, &win_size) && (win <= ram || win > base || win_size > base - win))
         return "the CTXR exec window is not below the fixed slot";
     if (win_size && !ctxr_exec_window_is_fixed())
@@ -4000,8 +4071,8 @@ static int adt_acio_rc_regnum(void)
     return 2;
 }
 
-/* The size of node's reg entry named name, at its bus's #address-cells and #size-cells. */
-static int dt_get_named_reg_size(int node, const char *name, u64 *size)
+/* A named reg entry at its bus's #address-cells and #size-cells. */
+static int dt_get_named_reg(int node, const char *name, u64 *base, u64 *size)
 {
     int index = fdt_stringlist_search(dt, node, "reg-names", name);
     int bus = fdt_parent_offset(dt, node);
@@ -4017,7 +4088,10 @@ static int dt_get_named_reg_size(int node, const char *name, u64 *size)
         len < (int)((index + 1) * (ac + sc) * sizeof(*reg)))
         return -1;
 
-    reg += index * (ac + sc) + ac;
+    reg += index * (ac + sc);
+    if (base)
+        *base = ac == 2 ? ((u64)fdt32_ld(reg) << 32) | fdt32_ld(reg + 1) : fdt32_ld(reg);
+    reg += ac;
     *size = sc == 2 ? ((u64)fdt32_ld(reg) << 32) | fdt32_ld(reg + 1) : fdt32_ld(reg);
     return 0;
 }
@@ -4039,7 +4113,7 @@ static void dt_copy_router_ap_fw_tunable(int adt_node, const char *fdt_alias)
     u64 size;
 
     if (fdt_node < 0 || fdt_getprop(dt, fdt_node, tunable.fdt_name, NULL) ||
-        dt_get_named_reg_size(fdt_node, "router-ap-fw", &size))
+        dt_get_named_reg(fdt_node, "router-ap-fw", NULL, &size))
         return;
 
     tunable.reg_size = size;
@@ -4969,11 +5043,17 @@ static int dt_vram_reserved_region(const char *dcp_alias, const char *disp_alias
 #define DART_T8110_PARAMS3          0x08
 #define DART_T8110_PARAMS3_VA_WIDTH GENMASK(21, 16)
 
+struct dt_dart_match {
+    int adt_node;
+    u64 base;
+    u64 size;
+};
+
 /*
  * Find the T8110-style DART named by the device's first FDT iommus entry.
  * The ADT device's iommu-parent must name the same DART or one of its mappers.
  */
-static int dt_device_dart_mmio(int fdt_node, int adt_node, u64 *addr, u64 *size)
+static int dt_match_device_dart(int fdt_node, int adt_node, struct dt_dart_match *match)
 {
     int len = 0;
     const fdt32_t *iommus = fdt_getprop(dt, fdt_node, "iommus", &len);
@@ -5000,38 +5080,50 @@ static int dt_device_dart_mmio(int fdt_node, int adt_node, u64 *addr, u64 *size)
     {
         /* iommu-parent names the DART or, as on the T8112 AOP, one of its mapper children */
         u32 ph;
-        bool match = ADT_GETPROP(adt, node, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent;
+        bool linked = ADT_GETPROP(adt, node, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent;
         int mapper = node;
         ADT_FOREACH_CHILD(adt, mapper)
         {
-            if (!match && ADT_GETPROP(adt, mapper, "AAPL,phandle", &ph) == sizeof(ph) &&
+            if (!linked && ADT_GETPROP(adt, mapper, "AAPL,phandle", &ph) == sizeof(ph) &&
                 ph == parent)
-                match = true;
+                linked = true;
         }
-        if (!match || !adt_is_compatible(adt, node, "dart,t8110"))
+        if (!linked || !adt_is_compatible(adt, node, "dart,t8110"))
             continue;
 
         char path[64];
         int trace[8];
-        u64 adt_base;
+        u64 adt_base, adt_size;
         snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, node));
         if (adt_path_offset_trace(adt, path, trace) < 0 ||
-            adt_get_reg(adt, trace, "reg", 0, &adt_base, size) < 0 || adt_base != base)
+            adt_get_reg(adt, trace, "reg", 0, &adt_base, &adt_size) < 0 || adt_base != base)
             return -1;
 
-        /*
-         * The callers read the DART's registers. Leave a DART that the PMGR reports gated
-         * untouched: an access to a powered-down block can stall the bus instead of faulting.
-         */
-        if (pmgr_adt_is_powered(path) == 0) {
-            printf("FDT: %s is powered down, not reading its registers\n", path);
-            return -1;
-        }
-
-        *addr = adt_base;
-        return 0;
+        *match = (struct dt_dart_match){.adt_node = node, .base = adt_base, .size = adt_size};
+        return dart;
     }
     return -1;
+}
+
+static int dt_device_dart_mmio(int fdt_node, int adt_node, u64 *addr, u64 *size)
+{
+    struct dt_dart_match matched;
+    if (dt_match_device_dart(fdt_node, adt_node, &matched) < 0)
+        return -1;
+
+    /*
+     * These callers read the DART's registers. Leave a DART that the PMGR reports gated
+     * untouched: an access to a powered-down block can stall the bus instead of faulting.
+     */
+    char path[64];
+    snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, matched.adt_node));
+    if (pmgr_adt_is_powered(path) == 0) {
+        printf("FDT: %s is powered down, not reading its registers\n", path);
+        return -1;
+    }
+    *addr = matched.base;
+    *size = matched.size;
+    return 0;
 }
 
 static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits)
@@ -9817,7 +9909,11 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
                                t8152_dcp_page, &dcpmap))
         bail("FDT: T8152 DCP: dart-dcp SID %u maps outside the firmware segments\n", T8152_DCP_SID);
 
-    const char *aliases[] = {"disp0", "disp0_piodma"};
+    const char *piodma_alias = kboot_t8142_disp0_piodma_alias(dt);
+    if (!piodma_alias)
+        bail("FDT: T8152 DCP: no disp0-piodma alias\n");
+
+    const char *aliases[] = {"disp0", piodma_alias};
     const u8 streams[] = {0, 16};
     struct j713_display_maps maps[2] = {
         {.segments = segments, .count = count},
@@ -9833,10 +9929,22 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
                 bail("FDT: T8152 DCP: SID %u maps segment %u partially\n", streams[n], i);
     }
 
+    enum fw_version fw = firmware_os_components();
+    if (fw == V_UNKNOWN || !fw_versions[fw].num_length)
+        bail("FDT: T8152 DCP: unknown OS firmware version (%s)\n", os_firmware.iboot);
+    const struct fw_version_info *ver = &fw_versions[fw];
+
     const char *uuid = adt_getprop(adt, nub, "uuid", &len);
-    if (!uuid || len != 37 || uuid[len - 1] ||
-        fdt_setprop_string(dt, fdt_path_offset(dt, "dcp"), "apple,firmware-uuid", uuid))
+    int dcp = fdt_path_offset(dt, "dcp");
+    if (!uuid || len != 37 || uuid[len - 1] || dcp < 0 ||
+        fdt_setprop_string(dt, dcp, "apple,firmware-uuid", uuid))
         bail("FDT: T8152 DCP: cannot publish the firmware UUID\n");
+    dcp = fdt_path_offset(dt, "dcp");
+    if (dcp < 0 || firmware_set_fdt(dt, dcp, "apple,firmware-version", ver))
+        bail("FDT: T8152 DCP: cannot publish the firmware version\n");
+    dcp = fdt_path_offset(dt, "dcp");
+    if (dcp < 0 || firmware_set_fdt(dt, dcp, "apple,firmware-compat", ver))
+        bail("FDT: T8152 DCP: cannot publish the firmware compat\n");
 
     if (dt_reserve_asc_firmware("/arm-io/dcp/iop-dcp-nub", NULL, "dcp", true, 0))
         bail("FDT: T8152 DCP: firmware reservation failed\n");
@@ -9873,9 +9981,10 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
     }
 
     if (dt_set_status_okay_iommu("dcp") || dt_set_status_okay_iommu("disp0") ||
-        dt_set_status_okay_iommu("disp0_piodma"))
+        dt_set_status_okay_iommu(piodma_alias))
         bail("FDT: T8152 DCP: could not enable the display nodes\n");
-    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s)\n", count, uuid);
+    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s, compat %s)\n", count, uuid,
+           ver->string);
     return 0;
 }
 
@@ -12855,6 +12964,67 @@ static int dt_t6050_isp_transaction(void)
     return 0;
 }
 
+#ifdef ESP_STAGE2
+/*
+ * Match the ISP's DART through both trees. The named filter bank lets Linux
+ * replay the loader's filter after sleep, without changing existing tables.
+ */
+static int dt_set_isp_dapf(void)
+{
+    int isp = dt_isp_node();
+    if (isp < 0 || fdt_getprop(dt, isp, "apple,dapf-ranges", NULL))
+        return 0;
+    const char *status = fdt_getprop(dt, isp, "status", NULL);
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return 0;
+
+    int adt_isp = adt_path_offset(adt, "/arm-io/isp");
+    if (adt_isp < 0)
+        adt_isp = adt_path_offset(adt, "/arm-io/isp0");
+    if (adt_isp < 0)
+        return 0;
+    struct dt_dart_match matched;
+    u64 base, size;
+    int dart = dt_match_device_dart(isp, adt_isp, &matched);
+    if (dart < 0 || fdt_getprop(dt, dart, "apple,dapf-ranges", NULL) ||
+        fdt_getprop(dt, dart, "apple,dapf-r0", NULL) ||
+        fdt_getprop(dt, dart, "apple,dapf-ctrl", NULL) ||
+        fdt_getprop(dt, dart, "apple,dapf-r20", NULL) ||
+        dt_get_named_reg(dart, "dapf", &base, &size))
+        return 0;
+    status = fdt_getprop(dt, dart, "status", NULL);
+    if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+        return 0;
+
+    char path[64];
+    snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, matched.adt_node));
+    struct dapf_window ranges[DAPF_T8110_MAX_SLICES];
+    u32 ctrl[DAPF_T8110_MAX_SLICES], r20[DAPF_T8110_MAX_SLICES];
+    int count = dapf_t8110_replay_ranges(path, base, size, ranges, ctrl, r20, ARRAY_SIZE(ranges));
+    if (count < 0)
+        return -1;
+
+    fdt64_t fdt_ranges[2 * DAPF_T8110_MAX_SLICES];
+    fdt32_t fdt_ctrl[DAPF_T8110_MAX_SLICES], fdt_r20[DAPF_T8110_MAX_SLICES];
+    for (int i = 0; i < count; i++) {
+        fdt_ranges[2 * i] = cpu_to_fdt64(ranges[i].start);
+        fdt_ranges[2 * i + 1] = cpu_to_fdt64(ranges[i].end);
+        fdt_ctrl[i] = cpu_to_fdt32(ctrl[i]);
+        fdt_r20[i] = cpu_to_fdt32(r20[i]);
+    }
+    if (fdt_setprop(dt, dart, "apple,dapf-ranges", fdt_ranges, 2 * count * sizeof(*fdt_ranges)) ||
+        fdt_setprop(dt, dart, "apple,dapf-ctrl", fdt_ctrl, count * sizeof(*fdt_ctrl)) ||
+        fdt_setprop(dt, dart, "apple,dapf-r20", fdt_r20, count * sizeof(*fdt_r20))) {
+        fdt_delprop(dt, dart, "apple,dapf-ranges");
+        fdt_delprop(dt, dart, "apple,dapf-ctrl");
+        fdt_delprop(dt, dart, "apple,dapf-r20");
+        return -1;
+    }
+    printf("FDT: %s: %d address filter entries for sleep replay\n", path, count);
+    return 0;
+}
+#endif
+
 /*
  * The camera is optional. Without a valid ADT firmware description, or if its firmware or heap
  * reservation fails, disable the ISP and boot on without it instead of failing the whole handoff.
@@ -12874,7 +13044,7 @@ static int dt_set_isp(void)
     /* Trees with firmware placeholders fill them in dt_set_isp_fwdata() without asc-firmware. */
     if (dt_isp_has_placeholders()) {
         if (!dt_set_isp_fwdata())
-            return 0;
+            goto replay;
         int resv = fdt_path_offset(dt, "/reserved-memory");
         static const char *const placeholders[] = {"isp-firmware-text", "isp-firmware-data"};
         for (unsigned int i = 0; resv >= 0 && i < ARRAY_SIZE(placeholders); i++) {
@@ -12886,11 +13056,11 @@ static int dt_set_isp(void)
     } else if (isp_is_isp17a() && isp_get_heap(&heap_phys, &heap_iova, &heap_size)) {
         /* An ISP17a that isp_init() did not bring up has no firmware to reserve. */
         if (!dt_set_isp_fwdata())
-            return 0;
+            goto replay;
     } else if (!dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false,
                                         isp_iova_base()) &&
                !dt_set_isp_fwdata()) {
-        return 0;
+        goto replay;
     }
 
     int node = dt_isp_node();
@@ -12899,6 +13069,13 @@ static int dt_set_isp(void)
     printf("FDT: ISP firmware or heap not reserved, disabling the ISP\n");
     if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
         return -1;
+    return 0;
+
+replay:
+#ifdef ESP_STAGE2
+    if (dt_set_isp_dapf())
+        printf("FDT: ISP DART address filter handoff failed\n");
+#endif
     return 0;
 }
 
