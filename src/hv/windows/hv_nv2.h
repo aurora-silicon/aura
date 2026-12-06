@@ -89,6 +89,10 @@ bool hv_nv2_l1_has_pending_irq(void);
  */
 void hv_nv2_l1_gic_refresh(void);
 
+/* Fast-path helpers for top-of-hv_exc_sync() (no hv_get_context / lock). */
+bool hv_nv2_fast_cntpct_allowed(void);
+bool hv_nv2_fast_ctr_read(u64 *val_out);
+
 /*
  * Compute L1's virtual GICv3 maintenance / timer PPI status and report stats
  * once per second alongside hv_report_t8142_el2_acct().

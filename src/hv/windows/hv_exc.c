@@ -2499,33 +2499,36 @@ void hv_exc_sync(struct exc_info *ctx)
      * Falls through to the full path whenever a rendezvous is pending, on an
      * actual UNDEF (ESR_EL12 == 0x02000000), or on any unrecognized opcode.
      */
-    if (chip_id == T8142 && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested() &&
-        !hv_nv2_cpu_in_vm()) {
+    if (chip_id == T8142 && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested()) {
         u64 esr = hv_get_esr();
-        if (FIELD_GET(ESR_EC, esr) == ESR_EC_HVC) {
+        u64 ec = FIELD_GET(ESR_EC, esr);
+        if (ec == ESR_EC_HVC) {
             u32 imm = esr & 0xffff;
             if (imm == HV_T8142_UNDEF_HVC_IMM && t8142_undef_vec_count) {
                 u64 esr12 = mrs(ESR_EL12);
                 if (esr12 != 0x02000000 && FIELD_GET(ESR_EC, esr12) != ESR_EC_MSR) {
-                u64 vec_va = hv_get_elr() - sizeof(u32);
-                u32 orig = 0;
-                for (u32 i = 0; i < t8142_undef_vec_count; i++) {
-                    if (t8142_undef_vec[i].va == vec_va && !t8142_undef_vec[i].refused) {
-                        orig = t8142_undef_vec[i].orig;
-                        break;
+                    u64 vec_va = hv_get_elr() - sizeof(u32);
+                    u64 cur_vttbr = hv_nv2_current_vttbr();
+                    u32 orig = 0;
+                    u32 vec_count = __atomic_load_n(&t8142_undef_vec_count, __ATOMIC_ACQUIRE);
+                    for (u32 i = 0; i < vec_count; i++) {
+                        if (t8142_undef_vec[i].vttbr == cur_vttbr &&
+                            t8142_undef_vec[i].va == vec_va && !t8142_undef_vec[i].refused) {
+                            orig = t8142_undef_vec[i].orig;
+                            break;
+                        }
                     }
-                }
-                if ((orig & 0xffc003ffU) == 0xd10003ffU && (hv_get_spsr() & 1)) {
-                    u64 imm12 = (orig >> 10) & 0xfff;
-                    msr(SP_EL1, mrs(SP_EL1) - imm12);
-                    hv_el2_cause(HV_EL2_VEC);
-                    if ((vec_va & 0x7ff) == 0x400)
-                        el0_sync_pass_cpu[smp_id()]++;
-                    else
-                        el1_sync_pass_cpu[smp_id()]++;
-                    hv_wdt_breadcrumb('s');
-                    return;
-                }
+                    if ((orig & 0xffc003ffU) == 0xd10003ffU && (hv_get_spsr() & 1)) {
+                        u64 imm12 = (orig >> 10) & 0xfff;
+                        msr(SP_EL1, mrs(SP_EL1) - imm12);
+                        hv_el2_cause(HV_EL2_VEC);
+                        if ((vec_va & 0x7ff) == 0x400)
+                            el0_sync_pass_cpu[smp_id()]++;
+                        else
+                            el1_sync_pass_cpu[smp_id()]++;
+                        hv_wdt_breadcrumb('s');
+                        return;
+                    }
                 }
             } else if (imm >= HV_T8142_SITE_HVC_IMM_BASE && hv_gic_cpuif_active()) {
                 ctx->elr = hv_get_elr();
@@ -2534,6 +2537,29 @@ void hv_exc_sync(struct exc_info *ctx)
                     hv_wdt_breadcrumb('s');
                     return;
                 }
+            }
+        } else if (ec == ESR_EC_MSR && (esr & ESR_ISS_MSR_DIR)) {
+            /* Ultra-fast MSR read path for CNTPCT_EL0 (QueryPerformanceCounter)
+             * and lockless per-CPU cached CTR_EL0 (cache flush/JIT loops). */
+            u64 reg = esr & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 |
+                             ESR_ISS_MSR_CRn | ESR_ISS_MSR_CRm);
+            u64 rt = FIELD_GET(ESR_ISS_MSR_Rt, esr);
+            if (reg == SYSREG_ISS(sys_reg(3, 3, 14, 0, 1)) && hv_nv2_fast_cntpct_allowed()) {
+                if (rt < 31)
+                    ctx->regs[rt] = get_ticks();
+                hv_set_elr(hv_get_elr() + sizeof(u32));
+                hv_el2_cause(HV_EL2_SYNC);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+            u64 ctr_val = 0;
+            if (reg == SYSREG_ISS(sys_reg(3, 3, 0, 0, 1)) && hv_nv2_fast_ctr_read(&ctr_val)) {
+                if (rt < 31)
+                    ctx->regs[rt] = ctr_val;
+                hv_set_elr(hv_get_elr() + sizeof(u32));
+                hv_el2_cause(HV_EL2_SYNC);
+                hv_wdt_breadcrumb('s');
+                return;
             }
         }
     }
