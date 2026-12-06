@@ -137,6 +137,8 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {993, 1032}, /* dcp: display coprocessor ASC recv-not-empty */
     {992, 1246}, /* gfx-asc: G15C GPU ASC recv-not-empty */
     {991, 1303}, /* uart0: serial console */
+    {983, 983},  /* ane0: H15 Neural Engine IRQ (< 1020 identity) */
+    {984, 984},  /* dart-ane0: ANE DART fault (< 1020 identity) */
 };
 
 /*
