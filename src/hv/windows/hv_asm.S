@@ -116,6 +116,9 @@ _hv_return:
  * x19 carries the frame pointer across hv_el2_enter(): it is callee-saved,
  * and the guest's x19 is already in the frame, reloaded by _hv_return.
  */
+.extern hv_rendezvous_pending
+.extern hv_pmccntr_fastpath_enabled
+
 .globl _v_hv_sync
 .type _v_hv_sync, @function
 _v_hv_sync:
@@ -132,7 +135,7 @@ _v_hv_sync:
     mrs x0, esr_el2
     mov x1, #0x6a000000
     cmp x0, x1
-    b.ne 9f
+    b.ne 1f
     mrs x0, S3_5_C4_C0_0            // SPSR_EL12
     tst x0, #0x10                   // AArch32 target: slow path
     b.ne 9f
@@ -153,6 +156,134 @@ _v_hv_sync:
     msr elr_el2, x0
     ldp x0, x1, [sp], #16
     eret
+
+    /*
+     * T6031 non-NV2 read-only sysreg fast path:
+     *   - MRS Xt, PMCCNTR_EL0 (HACR_EL2[56] IMPDEF MSR, AFSR1 ISS = 0x30e41b)
+     *     mapped directly to SYS_IMP_APL_PMC0 (S3_2_C15_C0_0).
+     *   - MRS Xt, ID_AA64MMFR0_EL1 (HCR_EL2.TID3 MSR, ESR = 0x6030000f)
+     *     passed through directly.
+     * Completes in registers without spilling x4-x30, DSB+ISB, hv_get_context,
+     * or hv_update_fiq. Falls back to the slow path whenever hv_rendezvous_pending
+     * is non-zero so cross-CPU rendezvous never waits.
+     */
+1:  bic x0, x0, #0x02000000         // ignore ESR.IL (bit 25)
+    eor x1, x0, #0xfc000000         // ESR_EC_IMPDEF (0x3f << 26)
+    cmp x1, #0x20                   // ESR_ISS_IMPDEF_MSR
+    b.eq .Lfast_impdef_msr
+    bic x1, x0, #0x3e0              // mask Rt [9:5]
+    eor x1, x1, #0x60000000         // ESR_EC_MSR (0x18 << 26)
+    eor x1, x1, #0x00300000         // op0 = 3
+    cmp x1, #0x000f                 // op1=0, op2=0, CRn=0, CRm=7, DIR=1 (ID_AA64MMFR0_EL1)
+    b.ne 9f
+    adrp x1, hv_pmccntr_fastpath_enabled
+    ldr x1, [x1, :lo12:hv_pmccntr_fastpath_enabled]
+    cbz x1, 9f
+    adrp x1, hv_rendezvous_pending
+    ldr x1, [x1, :lo12:hv_rendezvous_pending]
+    cbnz x1, 9f
+    stp x2, x3, [sp, #-16]!
+    ubfx x0, x0, #5, #5             // Rt = (ESR >> 5) & 0x1f
+    mrs x1, id_aa64mmfr0_el1
+    b .Lfast_sr_write_rt_go
+
+.Lfast_impdef_msr:
+    adrp x1, hv_pmccntr_fastpath_enabled
+    ldr x1, [x1, :lo12:hv_pmccntr_fastpath_enabled]
+    cbz x1, 9f
+    adrp x1, hv_rendezvous_pending
+    ldr x1, [x1, :lo12:hv_rendezvous_pending]
+    cbnz x1, 9f
+    mrs x0, afsr1_el2
+    and x1, x0, #0x3fffff           // ISS [21:0]
+    bic x1, x1, #0x3e0              // mask Rt [9:5]
+    eor x1, x1, #0x00300000         // op0 = 3
+    eor x1, x1, #0x0000c000         // op1 = 3
+    eor x1, x1, #0x00002000         // CRn[3] = 1 (CRn = 9)
+    cmp x1, #0x041b                 // CRn[0]=1, CRm=13 (0x1a), DIR=1 (MRS PMCCNTR_EL0)
+    b.ne 9f
+    stp x2, x3, [sp, #-16]!
+    ubfx x0, x0, #5, #5             // Rt = (AFSR1 >> 5) & 0x1f
+    mrs x1, S3_2_C15_C0_0           // SYS_IMP_APL_PMC0
+
+.Lfast_sr_write_rt_go:
+    adr x2, .Lfast_sr_write_rt
+    add x2, x2, x0, lsl #3
+    br x2
+.Lfast_sr_write_rt:
+    str x1, [sp, #16]
+    b .Lfast_sr_done
+    str x1, [sp, #24]
+    b .Lfast_sr_done
+    str x1, [sp, #0]
+    b .Lfast_sr_done
+    str x1, [sp, #8]
+    b .Lfast_sr_done
+    mov x4, x1
+    b .Lfast_sr_done
+    mov x5, x1
+    b .Lfast_sr_done
+    mov x6, x1
+    b .Lfast_sr_done
+    mov x7, x1
+    b .Lfast_sr_done
+    mov x8, x1
+    b .Lfast_sr_done
+    mov x9, x1
+    b .Lfast_sr_done
+    mov x10, x1
+    b .Lfast_sr_done
+    mov x11, x1
+    b .Lfast_sr_done
+    mov x12, x1
+    b .Lfast_sr_done
+    mov x13, x1
+    b .Lfast_sr_done
+    mov x14, x1
+    b .Lfast_sr_done
+    mov x15, x1
+    b .Lfast_sr_done
+    mov x16, x1
+    b .Lfast_sr_done
+    mov x17, x1
+    b .Lfast_sr_done
+    mov x18, x1
+    b .Lfast_sr_done
+    mov x19, x1
+    b .Lfast_sr_done
+    mov x20, x1
+    b .Lfast_sr_done
+    mov x21, x1
+    b .Lfast_sr_done
+    mov x22, x1
+    b .Lfast_sr_done
+    mov x23, x1
+    b .Lfast_sr_done
+    mov x24, x1
+    b .Lfast_sr_done
+    mov x25, x1
+    b .Lfast_sr_done
+    mov x26, x1
+    b .Lfast_sr_done
+    mov x27, x1
+    b .Lfast_sr_done
+    mov x28, x1
+    b .Lfast_sr_done
+    mov x29, x1
+    b .Lfast_sr_done
+    mov x30, x1
+    b .Lfast_sr_done
+    nop
+    b .Lfast_sr_done
+
+.Lfast_sr_done:
+    mrs x0, elr_el2
+    add x0, x0, #4
+    msr elr_el2, x0
+    ldp x2, x3, [sp], #16
+    ldp x0, x1, [sp], #16
+    eret
+
 9:  ldp x0, x1, [sp], #16
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!

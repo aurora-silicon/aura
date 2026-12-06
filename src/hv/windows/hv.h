@@ -264,10 +264,17 @@ void hv_arm_wfi_wake(void);
 #define HV_FB_IDLE_FPS   60
 
 /* Vendor HVC to pause/resume the BGRA->X2R10G10B10 shadow FB copy once DCP direct scanout owns the panel. */
-#define HV_FB_SHADOW_CTL_MAGIC 0x4155524146424354ULL /* "AURAFBCT" */
-#define HV_FB_SHADOW_CTL_RESUME 0ULL
-#define HV_FB_SHADOW_CTL_PAUSE  1ULL
-#define HV_FB_SHADOW_CTL_QUERY  2ULL
+#define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
+#define HV_FB_SHADOW_CTL_RESUME     0ULL
+#define HV_FB_SHADOW_CTL_PAUSE      1ULL
+#define HV_FB_SHADOW_CTL_QUERY      2ULL
+#define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
+#define HV_AURA_CAP_VALID           BIT(63)
+#define HV_AURA_CAP_DEEP_WFI        BIT(0)
+
+/* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
+#define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
+#define HV_DEEP_WFI_ENTER           1ULL
 
 /* Vendor HVC to query or disarm FEAT_NV2 Virtual EL2 from UEFI Setup before OS launch. */
 #define HV_NV2_CTL_MAGIC         0x415552414E563243ULL /* "AURANV2C" */
