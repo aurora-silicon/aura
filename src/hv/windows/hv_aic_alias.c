@@ -139,6 +139,8 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {991, 1303}, /* uart0: serial console */
     {983, 983},  /* ane0: H15 Neural Engine IRQ (< 1020 identity) */
     {984, 984},  /* dart-ane0: ANE DART fault (< 1020 identity) */
+    {566, 566},  /* isp0: ISP15 IPC mailbox (below 1020 ceiling) */
+    {571, 571},  /* dart-isp0..2: ISP DART fault (below 1020 ceiling) */
 };
 
 /*
