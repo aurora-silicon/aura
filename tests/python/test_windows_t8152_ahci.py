@@ -378,8 +378,8 @@ BASE, TOP = 0x10100000000, 0x10561600000
 def test_eoi_and_distributor_writes_reapply_the_level():
     # F6: deactivation of a carrier SPI re-pends it while the level is high; enables, routing
     # and the claim re-evaluate it; nothing unmasks an AIC line for it.
-    exc = source("hv_exc.c")
-    handler = function_body(exc, "static bool hv_handle_t8152_gic_cpuif(")
+    exc = source("hv_exc_gic.c")
+    handler = function_body(exc, "bool hv_handle_t8152_gic_cpuif(")
     eoi = handler[handler.index("if (fx.deactivated >= 0)"):]
     assert eoi.index("gicv3_cpuif_clear_pending(c, intid);") < eoi.index(
         "if (vdev_spi_is_virtual(intid))\n                hv_t8152_vspi_reapply(intid);")

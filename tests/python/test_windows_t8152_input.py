@@ -425,7 +425,7 @@ def test_merged_feature_numbers_are_distinct():
 
 def test_vspi_is_gated_per_device():
     # F21 in the carrier: every vSPI entry asks for the INTID's own device.
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_gic.c")
     live = function_body(exc, "static bool hv_t8152_vspi_live(u32 intid)")
     assert "hv_ahci_enabled() ? VDEV_SPI_DEV_AHCI : 0" in live
     assert "hv_input_enabled() ? VDEV_SPI_DEV_INPUT : 0" in live

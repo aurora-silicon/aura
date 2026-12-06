@@ -295,7 +295,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
-	hv.o hv_platform.o hv_fb_shadow.o hv_aic.o hv_asm.o hv_exc.o hv_vgic.o hv_psci.o \
+	hv.o hv_platform.o hv_fb_shadow.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
 	windows_n1.o hv_xfer.o \
 	hv_aic_alias.o hv_t8152.o hv_gic_cpuif.o hv_shadow_s2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o hv_serror.o hv_status.o hv_fatal_apl.o \
 	ahci_model.o hv_ahci.o hv_vdev_spi.o hv_fatal.o hv_usb.o hv_usb_dart.o \

@@ -13,7 +13,8 @@ import argparse, hashlib, json, pathlib, re, subprocess
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-EXC = 'src/hv/windows/hv_exc.c'
+EXC = 'src/hv/windows/hv_exc_sysreg.c'
+UNDEF = 'src/hv/windows/hv_exc_undef.c'
 HV = 'src/hv/windows/hv.c'
 NAME_RULE = re.compile(r'wifi|wlan|wpa|password|passwd|psk|credential|secret', re.I)
 MUTATIONS = [
@@ -101,10 +102,10 @@ def source_checks(exc, hv, hv_h, sources):
     need(not re.search(r'\b(msr|mrs|_msr|_mrs|sysop|printf|spin_lock|spin_unlock|regs|dsb|isb|tlbi)\b', body),
          'the counter writes no system register, prints nothing, takes no lock, touches no guest register')
     need('hv_count_tlbi_trap' not in function(exc, 'hv_handle_msr') and
-         'hv_count_tlbi_trap' not in function(exc, 'hv_t8142_sysreg_assist_impl'),
+         'hv_count_tlbi_trap' not in function(sources[UNDEF], 'hv_t8142_sysreg_assist_impl'),
          'neither the locked handler nor the T8142 assist counts')
     uses = {p: t.count('hv_count_tlbi_trap(') for p, t in sources.items() if 'hv_count_tlbi_trap(' in t}
-    need(uses == {EXC: 2}, 'the counter exists only in hv_exc.c: its definition and that one call')
+    need(uses == {EXC: 2}, 'the counter exists only in hv_exc_sysreg.c: its definition and that one call')
     reports = {p: t.count('hv_report_tlbi_traps(') for p, t in sources.items() if 'hv_report_tlbi_traps(' in t}
     need(reports == {EXC: 1, HV: 1, 'src/hv/windows/hv.h': 1}, 'one definition, one declaration, one call')
     start = function(hv, 'hv_start_session') if 'int hv_start_session(' in hv else function(hv, 'hv_start')
@@ -140,7 +141,7 @@ def main():
     ap.add_argument('--output', required=True)
     out = pathlib.Path(ap.parse_args().output).resolve()
     out.mkdir(parents=True, exist_ok=False)
-    inputs = [ROOT / EXC, ROOT / HV, ROOT / 'src/hv/windows/hv.h', ROOT / 'src/types.h', ROOT / 'src/arm_cpu_regs.h',
+    inputs = [ROOT / EXC, ROOT / UNDEF, ROOT / HV, ROOT / 'src/hv/windows/hv.h', ROOT / 'src/types.h', ROOT / 'src/arm_cpu_regs.h',
               ROOT / 'src/smp_asm.h', HERE / 'host.h', HERE / 'e2e.c', pathlib.Path(__file__),
               ROOT / 'docs/windows-tlbi-trap-count.md']
     receipt = {'hardware_accessed': False,
