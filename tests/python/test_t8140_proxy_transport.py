@@ -32,7 +32,6 @@ STUBS = """
 #define USB_IODEV_COUNT 4
 
 static u32 chip_id = T8140;
-static u32 board_id;
 static struct usb_cdc_state cdc;
 static bool watchdog_armed;
 static bool carrier_owned;
