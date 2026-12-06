@@ -6788,6 +6788,9 @@ static T6050_TEXT int t6050_headless_check(void *dt, int engine, u64 *vram, u64 
 
     if (t6050_check_vram(vram, vram_size) || dcp6_resv_conflict(dt, *vram, *vram_size, "/vram"))
         bail("no /vram holding the boot framebuffer\n");
+    /* As on the internal path (t6050_check_adt()): the framebuffer stays out of the OS's RAM */
+    if (dcp6_overlaps(*vram, *vram_size, cur_boot_args.phys_base, cur_boot_args.mem_size))
+        bail("/vram 0x%lx+0x%lx lies in the OS's RAM\n", *vram, *vram_size);
     return engine;
 }
 
