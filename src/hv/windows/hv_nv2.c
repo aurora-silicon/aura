@@ -181,6 +181,11 @@ struct hv_nv2_cpu {
     u64 ctr_vttbr;
     u64 ctr_elr;
 
+    /* Per-CPU lockless cache for L2 CTR_EL0 fast path. */
+    bool cached_ctr_valid;
+    u64 cached_ctr_vttbr;
+    u64 cached_ctr_val;
+
     /* Counters for 1 Hz report. */
     u64 n_eret, n_sysreg, n_entry, n_exit;
     u64 n_s2_map, n_s2_emul, n_s2_inject, n_tlbi, n_maint_hw, n_unknown;
@@ -957,6 +962,39 @@ void hv_nv2_child_sync_tick(void)
 bool hv_nv2_l1_has_pending_irq(void)
 {
     return hv_t8152_gic_has_deliverable();
+}
+
+bool hv_nv2_fast_cntpct_allowed(void)
+{
+    struct hv_nv2_cpu *c = hv_nv2_this();
+    if (!c->armed || !c->child)
+        return true;
+    if (c->vm)
+        return (c->cnthctl & CNTHCTL_EL1PCTEN) != 0;
+    return false;
+}
+
+bool hv_nv2_fast_ctr_read(u64 *val_out)
+{
+    struct hv_nv2_cpu *c = hv_nv2_this();
+    if (!c->armed || !c->child || !c->vm)
+        return false;
+    if (!(VN(c, V_HCR) & HCR_TID2))
+        return false;
+    u64 key = VN(c, V_VTTBR) & ~1ULL;
+    if (c->cached_ctr_valid && c->cached_ctr_vttbr == key) {
+        *val_out = c->cached_ctr_val;
+        return true;
+    }
+    u64 val = 0;
+    if (hv_nv2_ctr_lookup(key, &val)) {
+        c->cached_ctr_vttbr = key;
+        c->cached_ctr_val = val;
+        c->cached_ctr_valid = true;
+        *val_out = val;
+        return true;
+    }
+    return false;
 }
 
 void hv_nv2_l1_gic_refresh(void)

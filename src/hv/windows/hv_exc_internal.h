@@ -490,6 +490,7 @@ struct hv_t8142_undef_vec {
     u64 pa;       /* where the redirect was actually written */
     u32 orig;     /* instruction displaced there, if redirected */
     bool refused; /* examined and left alone; orig is not meaningful */
+    u8 published_ticks; /* ticks verified at stable pa (skip steady-state IC IALLUIS) */
 };
 
 extern struct hv_t8142_undef_vec t8142_undef_vec[HV_T8142_MAX_UNDEF_VECTORS];
