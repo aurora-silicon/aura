@@ -57,21 +57,21 @@ def test_one_predicate_names_the_absent_pmuv3_chips():
 
 
 @pytest.mark.parametrize("signature", [
-    "static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)",
+    "bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)",
     "bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)",
     "void hv_verify_t8142_undef_vectors(void)",
     "void hv_track_t8142_undef_vector(struct exc_info *ctx)",
     "static void hv_scan_guest_modules(void)",
 ])
 def test_recovery_gates_take_t8152(signature):
-    body = function_body(source("hv_exc.c"), signature)
+    body = function_body(source("hv_exc_undef.c"), signature)
     assert "chip_id != T8142" not in body and "chip_id == T8142" not in body
     assert "!hv_absent_pmuv3()" in body
     assert "if (!hv_windows_guest_compat_enabled())" in body  # still an explicit opt-in
 
 
 def test_ntsrg_is_served_on_both_chips_without_the_opt_in():
-    body = function_body(source("hv_exc.c"), "static bool hv_handle_smc(struct exc_info *ctx)")
+    body = function_body(source("hv_exc_sysreg.c"), "bool hv_handle_smc(struct exc_info *ctx)")
     first = body[:body.index("#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH")]
     assert "ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()" in first
     assert "hv_windows_guest_compat_enabled" not in first
@@ -79,21 +79,22 @@ def test_ntsrg_is_served_on_both_chips_without_the_opt_in():
 
 
 def test_build_specific_diagnostics_and_sp_el0_repair_stay_t8142():
+    undef = source("hv_exc_undef.c")
     exc = source("hv_exc.c")
     assert "if (chip_id != T8142 || !t8142_kernel_base)" in function_body(
-        exc, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
+        undef, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
     assert "if (chip_id != T8142 || reported || !t8142_kernel_base)" in function_body(
-        exc, "void hv_check_t8142_bugcheck(void)")
+        undef, "void hv_check_t8142_bugcheck(void)")
     # The stuck-PC reporter in the wedge recovery reads the same build-specific RVA and
     # EPROCESS offsets; the recovery itself runs on T8152, so the reporter needs its own gate.
     assert "if (chip_id != T8142 || reported || !t8142_kernel_base)" in function_body(
-        exc, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
+        undef, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
     assert "hv_windows_guest_compat_enabled() && chip_id == T8142 && " \
            "hv_native_aic_mu_timer_active()" in exc
 
 
 def test_t8152_recovery_stays_inside_the_guest_ram_window():
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_undef.c")
     helper = function_body(exc, "static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)")
     assert "chip_id == T8152" in helper and "hv_t8152_guest_ram(&base, &size)" in helper
     assert "pa - base > size - len" in helper and "len > size" in helper
@@ -118,13 +119,13 @@ def test_t8152_recovery_stays_inside_the_guest_ram_window():
 
 
 def test_recovery_console_lines_name_the_chip():
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_undef.c")
     assert 'return chip_id == T8152 ? "T8152" : "T8142";' in function_body(
-        exc, "static const char *hv_absent_pmu_chip(void)")
+        exc, "const char *hv_absent_pmu_chip(void)")
     region = exc[exc.index("static u64 hv_absent_pmu_translate("):
                  exc.index("void hv_report_t8142_gic_activity(void)")]
     assert 'printf("HV: T8142: ' not in region
-    smc = function_body(exc, "static bool hv_handle_smc(struct exc_info *ctx)")
+    smc = function_body(source("hv_exc_sysreg.c"), "bool hv_handle_smc(struct exc_info *ctx)")
     assert 'printf("HV: %s: handled forwarded EL1 sysreg instruction 0x%08x at EL2\\n",' in smc
 
 
@@ -166,8 +167,8 @@ def test_bootmgr_pmu_encodings_reach_the_software_pmu(insn):
     fields, read = decode(insn)
     assert read == is_read
     assert sysreg_defs()[name] == fields
-    pmu = function_body(source("hv_exc.c"),
-                        "static bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, "
+    pmu = function_body(source("hv_exc_sysreg.c"),
+                        "bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, "
                         "u64 regs[32])")
     assert f"case SYSREG_ISS({name}):" in pmu
     # The software PMU is live only where the Apple bank is locked; the M6 profile is.
@@ -207,4 +208,4 @@ def test_mu_forwards_with_the_same_magic():
     m = re.search(r"#define AURA_SYSREG_REQUEST\s+(0x[0-9a-fA-F]+)ULL", out)
     assert m and int(m.group(1), 16) == 0x4e54535247
     assert re.search(r"#define HV_SYSREG_ASSIST_CALL_MAGIC\s+0x4e54535247ULL",
-                     source("hv_exc.c"))
+                     source("hv_exc_internal.h"))

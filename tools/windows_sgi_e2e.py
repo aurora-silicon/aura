@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FUNCTIONS = {
     "src/hv/windows/windows_compat.c": ["smp_cpu_count"],
     "src/hv/windows/hv_vgic.c": ["hv_vgic3_num_cpus", "hv_vgic3_cpu_for_frame"],
-    "src/hv/windows/hv_exc.c": ["hv_gic_bitmap_set", "hv_gic_cpuif_send_sgi"],
+    "src/hv/windows/hv_exc_gic.c": ["hv_gic_bitmap_set", "hv_gic_cpuif_send_sgi"],
 }
 def sha(data):
     return hashlib.sha256(data).hexdigest()

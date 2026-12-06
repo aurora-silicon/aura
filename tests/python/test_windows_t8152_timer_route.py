@@ -49,13 +49,13 @@ def test_t8152_traps_el1_cntp_but_not_the_counter():
     plat = source("hv_platform.c")
     assert ".chip_id = T8152," in plat and ".trap_el1_cntp_timer = true," in plat
     # The trapped accesses must land in the reflecting handler.
-    exc = source("hv_exc.c")
+    exc = source("hv_exc_sysreg.c")
     assert re.search(r"SYSREG_MAP_REFLECT\(SYS_CNTP_CTL_EL0, SYS_CNTP_CTL_EL02, true, true\)", exc)
 
 
 def test_unrouted_guest_timer_is_masked_never_unmasked():
     exc = source("hv_exc.c")
-    body = function_body(exc, "static void hv_update_fiq(struct exc_info *ctx)")
+    body = function_body(exc, "void hv_update_fiq(struct exc_info *ctx)")
     tail = body[body.index("} else if (hv_native_aic_mu_timer_active()) {"):body.index("#else")]
     fallback = tail[tail.index("    } else {"):]
     assert "vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P)" in fallback
@@ -65,11 +65,12 @@ def test_unrouted_guest_timer_is_masked_never_unmasked():
 
 
 def test_reflect_block_matches_mu_abi_and_is_bounded():
+    hdr = source("hv_exc_internal.h")
     exc = source("hv_exc.c")
-    assert re.search(r"#define HV_TIMER_REFLECT_SLOTS\s+24\b", exc)
+    assert re.search(r"#define HV_TIMER_REFLECT_SLOTS\s+24\b", hdr)
     base = r"#define HV_TIMER_SWIRQ_BASE\s+\(aic->nr_irq - \(2 \* HV_TIMER_REFLECT_SLOTS\)\)"
-    assert re.search(base, exc)
-    assert "2 * MAX_CPUS" not in exc
+    assert re.search(base, hdr)
+    assert "2 * MAX_CPUS" not in hdr and "2 * MAX_CPUS" not in exc
     # Only the bounded helper names a reflection line.
     uses = re.findall(r"aic_set_sw\(([^;]*HV_TIMER_[PV]_SWIRQ[^;]*)\);", exc)
     assert len(uses) == 1

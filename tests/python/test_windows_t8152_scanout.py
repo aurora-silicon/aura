@@ -228,7 +228,7 @@ def test_feature_numbers_are_distinct():
 
 def test_wiring():
     exc = source("hv_exc.c")
-    live = function_body(exc, "static bool hv_t8152_vspi_live(u32 intid)")
+    live = function_body(source("hv_exc_gic.c"), "static bool hv_t8152_vspi_live(u32 intid)")
     assert "hv_scanout_enabled() ? VDEV_SPI_DEV_SCANOUT : 0" in live
     # T8152's idle path uses interrupt-aware scanout bands, falling back to hv_fb_convert_idle().
     assert re.search(r"if \(chip_id == T8152\) \{\n(?:\s*/?\*.*\n)*\s*if \(!hv_scanout_work_idle\(\)"
