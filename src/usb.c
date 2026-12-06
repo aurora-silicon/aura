@@ -9,6 +9,7 @@
 #include "i2c.h"
 #include "iodev.h"
 #include "malloc.h"
+#include "memory.h"
 #include "pmgr.h"
 #include "sptm_virt.h"
 #include "string.h"
@@ -140,8 +141,27 @@ static int usb_drd_adt_offset(u32 idx, char drd_path[sizeof(FMT_DRD_PATH)], int 
     return adt_path_offset_trace(adt, drd_path, adt_drd_path);
 }
 
-/* T6050 has a different PIPE clock field. Never run the older automatic
- * gadget initialization on it, including when the explicit setup is refused. */
+/* ATC0 is the tether/debug port. Select the T6040 explicit USB2 handoff by the port's PHY IP
+ * revision in the ADT, not by board: any machine whose atc-phy0 is atc-phy,t6040 gets it (proven
+ * on the J616s, the 16-inch M4 Pro MacBook Pro), and usb_t6040_get_regs() still refuses a port
+ * whose DRD, DART or register layout does not match. */
+static bool usb_atc0_phy_is_t6040(void)
+{
+    if (!adt)
+        return false;
+    int node = adt_path_offset(adt, "/arm-io/atc-phy0");
+    return node >= 0 && adt_is_compatible(adt, node, "atc-phy,t6040");
+}
+
+bool usb_cdc_t6040_usb2(void)
+{
+    return usb_atc0_phy_is_t6040();
+}
+
+/* The T6050 ATC PHY has a different PIPE clock field. Never run the older automatic gadget
+ * initialization on it, including when the explicit setup is refused. The T6040 keeps the generic
+ * gadget and proxy on boots without the inherited debug carrier; only the explicit USB2 CDC handoff
+ * (usb_cdc_link_start()) selects usb_t6040_init(), by usb_cdc_t6040_usb2(). */
 bool usb_cdc_deferred_usb2(void)
 {
     static int deferred = -1;
@@ -310,6 +330,166 @@ static dwc3_dev_t *usb_t6050_init(void (*set_step)(unsigned step))
     return dwc;
 }
 
+/* The T6040 ATC0 tether/debug port. ATC0 USB-drd0/dart-usb0/atc-phy0 are the same roles as the
+ * M5's, so this mirrors usb_t6050_init: resolve the DWC3 core (usb-drd0 reg 0), the PIPEHANDLER
+ * (usb-drd0 reg 3), the USB2 PHY (atc-phy0 reg 0) and the T8110 DART (dart-usb0 reg 1, mapper SID)
+ * from the ADT, validate by compatible and size, then park the dummy PIPE and bring up the USB2
+ * device PHY from the ADT's own tunable_USB2PHY_DFLT/DEV. The qualified high-speed path
+ * (docs/j616s-bringup.md: 480 Mb/s + an exact 64 KiB transfer) leaves the ATC PHY in its initial
+ * state and needs neither the event-counter/"digital" bank the M5 writes (the generic bring-up that
+ * proved 480 Mb/s never touched atc-phy0 reg 1) nor the ACIO SuperSpeed PHY processor. SuperSpeed
+ * stays unqualified: it needs the CIO80 ACIOPHY processor (acio-phy-cpu0) brought to firmware
+ * tunables-done, which is not done yet; a USB2-only or forced-FS link runs at full speed. */
+static int usb_t6040_get_regs(struct usb_t6050_regs *regs)
+{
+    int phy_path[8], drd_path[8], dart_path[8];
+    int phy = adt_path_offset_trace(adt, "/arm-io/atc-phy0", phy_path);
+    int drd = adt_path_offset_trace(adt, "/arm-io/usb-drd0", drd_path);
+    int hpm = adt_path_offset(adt, "/arm-io/nub-spmi-a0/hpm0");
+    int dart = adt_path_offset_trace(adt, "/arm-io/dart-usb0", dart_path);
+    int mapper = adt_path_offset(adt, "/arm-io/dart-usb0/mapper-usb0");
+    u32 phy_port, drd_port, hpm_port, port_type, sid;
+    u64 dwc_size, dart_base, dart_size;
+
+    regs->digital = 0; /* T6040 high speed needs no event-counter bank; see usb_t6040_init. */
+    if (phy < 0 || drd < 0 || hpm < 0 || dart < 0 || mapper < 0 ||
+        !adt_is_compatible(adt, phy, "atc-phy,t6040") ||
+        !adt_is_compatible(adt, drd, "usb-drd,t6040") ||
+        !adt_is_compatible(adt, dart, "dart,t8110") ||
+        adt_get_property(adt, drd, "usb-device-disable") ||
+        ADT_GETPROP(adt, phy, "port-number", &phy_port) < 0 ||
+        ADT_GETPROP(adt, drd, "port-number", &drd_port) < 0 ||
+        ADT_GETPROP(adt, hpm, "port-number", &hpm_port) < 0 || !phy_port || phy_port != drd_port ||
+        phy_port != hpm_port || ADT_GETPROP(adt, phy, "port-type", &port_type) < 0 ||
+        port_type != 2 || ADT_GETPROP(adt, mapper, "reg", &sid) < 0 || sid >= 256 ||
+        adt_get_reg(adt, phy_path, "reg", 0, &regs->phy, &regs->phy_size) < 0 ||
+        adt_get_reg(adt, drd_path, "reg", 0, &regs->dwc, &dwc_size) < 0 ||
+        adt_get_reg(adt, drd_path, "reg", 3, &regs->pipe, &regs->pipe_size) < 0 ||
+        adt_get_reg(adt, dart_path, "reg", 1, &dart_base, &dart_size) < 0 ||
+        regs->phy_size < 0x20 || dwc_size < DWC3_DSTS + 4 || regs->pipe_size < 0x48 ||
+        dart_size < 0x1800 ||
+        tunables_validate_compact("/arm-io/atc-phy0", "tunable_USB2PHY_DFLT", regs->phy_size) ||
+        tunables_validate_compact("/arm-io/atc-phy0", "tunable_USB2PHY_DEV", regs->phy_size))
+        return -1;
+
+    return 0;
+}
+
+static dwc3_dev_t *usb_t6040_init(void (*set_step)(unsigned step))
+{
+    struct usb_t6050_regs regs;
+    if (usb_t6040_get_regs(&regs)) {
+        printf("CDC USB2: unsupported T6040 ADT layout\n");
+        return NULL;
+    }
+
+    set_step(2);
+    if (pmgr_adt_power_enable("/arm-io/atc-phy0") < 0 ||
+        pmgr_adt_power_enable("/arm-io/dart-usb0") < 0 ||
+        pmgr_adt_power_enable("/arm-io/usb-drd0") < 0)
+        return NULL;
+
+    u64 pipe = regs.pipe;
+    u32 aon = read32(pipe + PIPEHANDLER_AON_GEN);
+    u32 mux = read32(pipe + PIPEHANDLER_MUX_CTRL) & 0x73;
+    if (dart_adt_locked("/arm-io/dart-usb0", 1)) {
+        printf("CDC USB2: T6040 USB DART is locked; leaving it alone\n");
+        return NULL;
+    }
+    /* A chainload over the DockChannel/KIS proxy leaves usb-drd0 cold (mux 0, no DWC3 reset). An
+     * in-place raw chainload past a USB Stage 1 leaves its dummy PIPE released (0x22); accept only
+     * a fully stopped device, never a live or native PIPE producer. The installed Stage 1 also
+     * leaves the released PIPE with the DWC3 still held in reset (aon 0, mux 0x22): a core in
+     * reset produces nothing, and its registers can't be read to prove it, so that state is
+     * taken as retired as it is. */
+    if (!(aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) && mux == 0x22) {
+        printf("CDC USB2: released PIPE with the DWC3 held in reset; already retired\n");
+    } else if ((aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) || mux == 0x22) {
+        u32 gctl = read32(regs.dwc + DWC3_GCTL);
+        bool retired = (mux == 0x22 || mux == 0x42) &&
+                       (gctl & DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_OTG)) ==
+                           DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE) &&
+                       !(read32(regs.dwc + DWC3_DCTL) & DWC3_DCTL_RUN_STOP) &&
+                       (read32(regs.dwc + DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT) &&
+                       !read32(regs.dwc + DWC3_DEVTEN) && !read32(regs.dwc + DWC3_DALEPENA);
+        if (!retired) {
+            printf("CDC USB2: T6040 PIPE consumer is not retired (aon=%x mux=%x)\n", aon, mux);
+            return NULL;
+        }
+        set32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+        clear32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+        if (poll32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N, 0, 1000))
+            return NULL;
+        udelay(10);
+        printf("CDC USB2: retired Stage 1 gadget held in reset\n");
+    } else if (mux != 0 && mux != 2 && mux != 0x42) {
+        printf("CDC USB2: unknown T6040 PIPE producer (aon=%x mux=%x)\n", aon, mux);
+        return NULL;
+    }
+    set32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+    mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0);
+    udelay(10);
+    mask32(pipe + PIPEHANDLER_MUX_CTRL, 3, 2);
+    udelay(10);
+    /* T6040's MUX_CTRL has no bit 6: the M5's 0x42 reads back 0x02 here (J616s hardware row,
+     * 2026-11-19). The dummy USB2 route is 0x22, the value the generic port bring-up writes. */
+    mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, PIPEHANDLER_MUX_CTRL_DUMMY & 0x70);
+    udelay(10);
+    if ((read32(pipe + PIPEHANDLER_MUX_CTRL) & 0x73) != PIPEHANDLER_MUX_CTRL_DUMMY) {
+        printf("CDC USB2: T6040 PIPE mux did not latch (mux=%x)\n",
+               read32(pipe + PIPEHANDLER_MUX_CTRL));
+        return NULL;
+    }
+
+    set_step(3);
+    if (tunables_apply_compact_addr("/arm-io/atc-phy0", "tunable_USB2PHY_DFLT", regs.phy,
+                                    regs.phy_size) ||
+        tunables_apply_compact_addr("/arm-io/atc-phy0", "tunable_USB2PHY_DEV", regs.phy,
+                                    regs.phy_size))
+        return NULL;
+    /* The J616s tunables leave the PHY in host mode (SIG read 0x01c0700f after them on hardware,
+     * 2026-11-19): no device pull-up, so the host never sees a connect. Device mode clears it. */
+    clear32(regs.phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+    set32(regs.phy + USB2PHY_SIG, USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
+                                      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL |
+                                      USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
+    udelay(10000);
+    clear32(regs.phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+    udelay(10);
+    clear32(regs.phy + USB2PHY_CTL, USB2PHY_CTL_RESET | USB2PHY_CTL_PORT_RESET);
+    /* No USB2 event-counter/"digital" write: the generic bring-up that qualified 480 Mb/s on the
+     * J616s never touched atc-phy0 reg 1 (the M5 does this on its separate digital bank). */
+    set32(regs.phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+    clear32(regs.phy + USB2PHY_MISCTUNE,
+            USB2PHY_MISCTUNE_APBCLK_GATE_OFF | USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+    udelay(30);
+    udelay(5000);
+    mask32(regs.phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_RUN);
+
+    set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
+    clear32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+    set32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+    if (poll32(pipe + PIPEHANDLER_AON_GEN,
+               PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN | PIPEHANDLER_AON_GEN_DWC3_RESET_N,
+               PIPEHANDLER_AON_GEN_DWC3_RESET_N, 1000) ||
+        (read32(regs.phy + USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE) != USB2PHY_USBCTL_RUN ||
+        (read32(regs.phy + USB2PHY_CTL) & 0xf) != USB2PHY_CTL_APB_RESET_N) {
+        printf("CDC USB2: T6040 reset/clock setup did not latch\n");
+        return NULL;
+    }
+
+    set_step(4);
+    dart_dev_t *dart = usb_dart_init(0); /* ADT mapper SID, t8110 on T6040 */
+    if (!dart)
+        return NULL;
+    dwc3_dev_t *dwc = usb_dwc3_init(regs.dwc, dart);
+    if (!dwc)
+        return NULL;
+    printf("CDC USB2: T6040 controller initialized, PIPE=%x; link unverified\n",
+           read32(pipe + PIPEHANDLER_MUX_CTRL));
+    return dwc;
+}
+
 /*
  * The ADT marks ports that must never run as a USB device with usb-device-disable, for
  * example the J773 front ports, whose hub prohibits device mode. Leave those alone.
@@ -437,6 +617,122 @@ dwc3_dev_t *usb_iodev_bringup(u32 idx)
     return usb_dwc3_init_mode(usb_reg.drd_regs, usb_dart, chip_id == T8140);
 }
 
+#ifdef SPTM_VIRT
+/*
+ * IODEV_USB0 (CDC pipe 0) and IODEV_USB_VUART (CDC pipe 1) share one dwc3_dev_t with separate
+ * iodev->locks. Under SMP SPTM-virt guests, serialize all DWC3 operations across both pipes once
+ * the MMU is up, and keep console prints inside DWC3 error paths off console_lock to avoid a
+ * cross-CPU ABBA with iodev_console_write() -> USB0.
+ */
+static DECLARE_SPINLOCK(usb_dwc3_lock);
+
+static __attribute__((noinline)) bool usb_dwc3_lock_enter(void)
+{
+    if (!mmu_active())
+        return false;
+    spin_lock(&usb_dwc3_lock);
+    iodev_console_enter_nolock();
+    return true;
+}
+
+static __attribute__((noinline)) void usb_dwc3_lock_leave(bool lk)
+{
+    if (!lk)
+        return;
+    iodev_console_leave_nolock();
+    spin_unlock(&usb_dwc3_lock);
+}
+
+static ssize_t usb_pipe_can_read(void *dev, cdc_acm_pipe_id_t pipe)
+{
+    bool lk = usb_dwc3_lock_enter();
+    ssize_t r = usb_dwc3_can_read(dev, pipe);
+    usb_dwc3_lock_leave(lk);
+    return r;
+}
+
+static bool usb_pipe_can_write(void *dev, cdc_acm_pipe_id_t pipe)
+{
+    bool lk = usb_dwc3_lock_enter();
+    bool r = usb_dwc3_can_write(dev, pipe);
+    usb_dwc3_lock_leave(lk);
+    return r;
+}
+
+static ssize_t usb_pipe_read(void *dev, cdc_acm_pipe_id_t pipe, void *buf, size_t count)
+{
+    bool lk = usb_dwc3_lock_enter();
+    ssize_t r = usb_dwc3_read(dev, pipe, buf, count);
+    usb_dwc3_lock_leave(lk);
+    return r;
+}
+
+static ssize_t usb_pipe_write(void *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
+{
+    bool lk = usb_dwc3_lock_enter();
+    ssize_t r = usb_dwc3_write(dev, pipe, buf, count);
+    usb_dwc3_lock_leave(lk);
+    return r;
+}
+
+static ssize_t usb_pipe_queue(void *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
+{
+    bool lk = usb_dwc3_lock_enter();
+    ssize_t r = usb_dwc3_queue(dev, pipe, buf, count);
+    usb_dwc3_lock_leave(lk);
+    return r;
+}
+
+static void usb_pipe_handle_events(void *dev)
+{
+    bool lk = usb_dwc3_lock_enter();
+    usb_dwc3_handle_events(dev);
+    usb_dwc3_lock_leave(lk);
+}
+
+static void usb_pipe_flush(void *dev, cdc_acm_pipe_id_t pipe)
+{
+    bool lk = usb_dwc3_lock_enter();
+    usb_dwc3_flush(dev, pipe);
+    usb_dwc3_lock_leave(lk);
+}
+
+#define USB_IODEV_WRAPPER(name, pipe)                                                              \
+    static ssize_t usb_##name##_can_read(void *dev)                                                \
+    {                                                                                              \
+        return usb_pipe_can_read(dev, pipe);                                                       \
+    }                                                                                              \
+                                                                                                   \
+    static bool usb_##name##_can_write(void *dev)                                                  \
+    {                                                                                              \
+        return usb_pipe_can_write(dev, pipe);                                                      \
+    }                                                                                              \
+                                                                                                   \
+    static ssize_t usb_##name##_read(void *dev, void *buf, size_t count)                           \
+    {                                                                                              \
+        return usb_pipe_read(dev, pipe, buf, count);                                               \
+    }                                                                                              \
+                                                                                                   \
+    static ssize_t usb_##name##_write(void *dev, const void *buf, size_t count)                    \
+    {                                                                                              \
+        return usb_pipe_write(dev, pipe, buf, count);                                              \
+    }                                                                                              \
+                                                                                                   \
+    static ssize_t usb_##name##_queue(void *dev, const void *buf, size_t count)                    \
+    {                                                                                              \
+        return usb_pipe_queue(dev, pipe, buf, count);                                              \
+    }                                                                                              \
+                                                                                                   \
+    static void usb_##name##_handle_events(void *dev)                                              \
+    {                                                                                              \
+        usb_pipe_handle_events(dev);                                                               \
+    }                                                                                              \
+                                                                                                   \
+    static void usb_##name##_flush(void *dev)                                                      \
+    {                                                                                              \
+        usb_pipe_flush(dev, pipe);                                                                 \
+    }
+#else
 #define USB_IODEV_WRAPPER(name, pipe)                                                              \
     static ssize_t usb_##name##_can_read(void *dev)                                                \
     {                                                                                              \
@@ -472,6 +768,7 @@ dwc3_dev_t *usb_iodev_bringup(u32 idx)
     {                                                                                              \
         usb_dwc3_flush(dev, pipe);                                                                 \
     }
+#endif
 
 USB_IODEV_WRAPPER(0, CDC_ACM_PIPE_0)
 USB_IODEV_WRAPPER(1, CDC_ACM_PIPE_1)
@@ -551,9 +848,13 @@ void usb_init(void)
         return;
 
     /* This PHY requires a deferred carrier transition; normal boots never
-     * enter this fallback path before handing over to the OS. */
+     * enter this fallback path before handing over to the OS. The schedule
+     * takes 1 to 15 s (usb_cdc_state_schedule()); a shorter delay is refused,
+     * which left a host-less proxy here with no carrier and without the CDC
+     * watchdog (usb_cdc_arm_watchdog()) that resets a proxy nobody opens. */
     if (chip_id == T8140) {
-        if (!usb_cdc_ready() && !usb_cdc_owns_carrier() && usb_cdc_schedule(0, 0, BIT(1) | BIT(2)))
+        if (!usb_cdc_ready() && !usb_cdc_owns_carrier() &&
+            usb_cdc_schedule(1000, 0, BIT(1) | BIT(2)))
             printf("usb: unable to schedule proxy transport\n");
         return;
     }
@@ -615,6 +916,41 @@ void usb_hpm_restore_irqs(bool force)
     tps6598x_foreach_hpm(usb_hpm_restore_irqs_match, usb_hpm_restore_irqs_one, &force);
 }
 
+/*
+ * Hand a guest the USB-C ports it owns as a power-on would: cold reset each one's controller, then
+ * give back the interrupt masks usb_init() saved. A port keeps its PD contract and alternate mode
+ * across a SoC reset, so without this the guest's port is still in whatever DisplayPort state the
+ * previous OS left (mode, lanes, HPD), and macOS reconfigures it while its display coprocessor is
+ * already reading the sink. After the reset the port attaches from scratch under the guest's own
+ * driver, as on a cold boot. Ports aura still uses are skipped, like usb_hpm_restore_irqs(false).
+ */
+static int usb_hpm_fresh_attach_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
+{
+    (void)unused;
+    int idx = hpm_idx(hpm_path);
+
+    if (tps6598x_cold_reset(tps) || tps6598x_wait_app(tps, 2000)) {
+        printf("usb: %s did not come back from a cold reset\n", hpm_path);
+        return 0;
+    }
+    if (tps6598x_powerup(tps) < 0)
+        printf("usb: tps6598x_powerup failed for %s\n", hpm_path);
+    if (tps6598x_restore_irqs(tps, &tps6598x_irq_state[idx]))
+        printf("usb: unable to restore IRQ masks for %s\n", hpm_path);
+    printf("usb: %s cold reset for the guest\n", hpm_path);
+    return 0;
+}
+
+void usb_hpm_fresh_attach(void)
+{
+    if (adt_path_offset(adt, "/arm-io/otgphyctrl") > 0 &&
+        adt_path_offset(adt, "/arm-io/usb-complex") > 0)
+        return;
+
+    bool force = false;
+    tps6598x_foreach_hpm(usb_hpm_restore_irqs_match, usb_hpm_fresh_attach_one, &force);
+}
+
 void usb_iodev_init(void)
 {
     /* Preserve the debug carrier; normal USB initialization can retire it. */
@@ -650,9 +986,17 @@ void usb_iodev_init(void)
 /* False when a controller may still reach its DMA buffers (they are retained, see usb_dwc3.h). */
 bool usb_iodev_shutdown(void)
 {
+    return usb_iodev_shutdown_except(IODEV_MAX);
+}
+
+/* usb_iodev_shutdown(), but the controller behind keep stays up. */
+bool usb_iodev_shutdown_except(iodev_id_t keep)
+{
     bool stopped = true;
 
     for (int i = FIRST_USB_IODEV; i < USB_IODEV_COUNT; i++) {
+        if ((iodev_id_t)(IODEV_USB0 + i) == keep)
+            continue;
         struct iodev *usb_iodev = iodev_unregister_device(IODEV_USB0 + i);
         if (!usb_iodev)
             continue;
@@ -706,14 +1050,22 @@ int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
          * its live controller or DART during the carrier transition. */
         return !force_swapped && board_id == 0x24 && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
     }
-    if (chip_id == T8152 || usb_cdc_deferred_usb2()) {
+    bool t6040 = usb_cdc_t6040_usb2();
+    if (chip_id == T8152 || usb_cdc_deferred_usb2() || t6040) {
+        /* On the T6040 a live generic gadget owns USB0 when there was no debug carrier to keep:
+         * refuse the explicit handoff and leave that gadget running. */
         if (force_swapped || iodev_get_opaque(IODEV_USB0))
             return -1;
         struct iodev *device = memalign(SPINLOCK_ALIGN, sizeof(*device));
         if (!device)
             return -1;
-        dwc3_dev_t *dwc =
-            usb_cdc_deferred_usb2() ? usb_t6050_init(set_step) : usb_t8152_init(set_step);
+        dwc3_dev_t *dwc;
+        if (t6040)
+            dwc = usb_t6040_init(set_step);
+        else if (!usb_cdc_deferred_usb2())
+            dwc = usb_t8152_init(set_step);
+        else
+            dwc = usb_t6050_init(set_step);
         if (!dwc) {
             free(device);
             return -1;

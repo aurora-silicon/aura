@@ -31,6 +31,7 @@ int pmgr_adt_power_enable(const char *path);
 int pmgr_adt_collect_psregs(const char *path, u64 *out, u8 *flags, int max);
 extern bool pmgr_keep_configured;
 int pmgr_adt_power_disable(const char *path);
+int pmgr_adt_power_off_reverse(const char *path);
 int pmgr_adt_power_disable_recursive(const char *path);
 int pmgr_adt_power_disable_under(const char *path, const char *name);
 /* 1: all real devices in this path's parent closure are power-gated; 0: active; -1: unknown. */
@@ -72,6 +73,7 @@ int pmgr_power_on(int die, const char *name);
 int pmgr_reset_held(int die, const char *name);
 int pmgr_power_is_on(int die, const char *name);
 int pmgr_power_is_requested(int die, const char *name);
+int pmgr_power_is_auto(int die, const char *name);
 /* Power state register of the real (not virtual) device `name`, 0 if none */
 uintptr_t pmgr_psreg_by_name(int die, const char *name);
 int pmgr_power_steps(int die, const char *name, bool on);
