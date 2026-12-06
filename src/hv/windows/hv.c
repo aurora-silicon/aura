@@ -776,10 +776,10 @@ int hv_init(void)
     // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
     if (display_is_external && display_start_dcp() >= 0)
         display_shutdown(DCP_QUIESCED);
-    // On T8142, cleanly stop any non-proxy USB CDC gadget and park its DWC3
-    // reset+clamped on DUMMY in host USB2 state before restoring HPM IRQs and
-    // handing control to Mu/Windows.
-    if (chip_id == T8142)
+    // On T8142 and T6031, cleanly stop any non-proxy USB CDC gadget and park
+    // its DWC3 reset+clamped on DUMMY in host USB2 state before restoring HPM
+    // IRQs and handing control to Mu/Windows.
+    if (chip_id == T8142 || chip_id == T6031 || chip_id == T6034)
         usb_release_non_proxy_for_guest(uartproxy_iodev);
     // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
     // from ADT dapf-instance-0 before handing control to Mu/Windows.
@@ -1848,6 +1848,17 @@ static int hv_start_session(void *entry, u64 regs[4])
     printf("HV: windows-native-aic: vGIC MMIO carrier ready\n");
     init_vgic_irq_queues();
     printf("HV: windows-native-aic: virtual IRQ queues ready\n");
+    /*
+     * T6031 atc-phy2 axi2af lives at PA 0xF00000000 (+0x8000), shadowed by the
+     * 64 KiB vGIC startup-carrier distributor hook at IPA 0xF00000000..0xF00010000.
+     * Alias its 32 KiB register window to the adjacent unused IPA 0xF00100000
+     * when Port 2 is guest-owned (not carrying the Aura USB proxy) so guest
+     * AppleTypeC can apply tunable_ATC0AXI2AF without colliding with GICD.
+     */
+    if ((chip_id == T6031 || chip_id == T6034) && uartproxy_iodev != (IODEV_USB0 + 2)) {
+        if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
+            printf("HV: WARNING: failed to alias T6031 atc-phy2 axi2af at 0xF00100000\n");
+    }
 #endif
 
     /*
