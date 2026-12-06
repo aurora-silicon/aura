@@ -93,8 +93,8 @@
  * published only if all of them pass. The DCP maps through dart-dcp SID 23 and the display and its
  * piodma through dart-disp0 SIDs 0 and 16, of 32 streams each, so these SIDs are per SoC (struct
  * dcp_soc .sids). Marker apple,t6041-handoff; the nodes stay disabled. On T6041 running macOS 27.2
- * (26B123), the 27.2 firmware row pins the DCP image on dcp and dcpext, publishes the /arm-io/disp0
- * firmware clocks on dcp, and publishes empty apple,clock-ids on dcpext.
+ * (26B123) or 27.2.1 (26B131), the 27.2 firmware rows pin the DCP image on dcp and dcpext, publish
+ * the /arm-io/disp0 firmware clocks on dcp, and publish empty apple,clock-ids on dcpext.
  *
  * External display processors the ADT describes (dt_set_dcpext_handoff(), called by kboot.c's
  * T8132 path after its internal M4 DCP handoff): no board, chip or OS release is tested. A device
@@ -519,14 +519,18 @@ static const struct dcp_soc dcp_soc_t6041 = {
  * Their ADTs have the J616s's addresses and streams: dcp at 0x402e00000 through dart-dcp SID 23,
  * disp0 and its piodma through dart-disp0 SIDs 0 and 16, of 32 streams each; the iop-dcp-nub
  * segments come from the ADT as on the J616s. Keyed by OS firmware: 26.6.2 leaves UUID selection
- * to the kernel board record, while 27.2 (26B123) pins the DCP image on dcp and dcpext and
- * publishes /arm-io/disp0's firmware clocks on dcp. Display nodes stay disabled.
+ * to the kernel board record, while 27.2 (26B123) and 27.2.1 (26B131) pin the DCP image on dcp
+ * and dcpext and publish /arm-io/disp0's firmware clocks on dcp. Display nodes stay disabled.
  */
 static const struct dcp_fw dcp_fws_t6041_max[] = {
     {.os_fw = V26_6_2, .os_fw_name = "26.6.2", .any_uuid = true},
     {.os_fw = V27_2,
      .os_fw_name = "27.2",
      .uuid = "964EDE5B-8F78-38C2-A727-519CC9F0AF27",
+     .disp0_clocks = true},
+    {.os_fw = V27_2,
+     .os_fw_name = "27.2",
+     .uuid = "71F140DC-F18D-31B3-9772-537A5CC8400D",
      .disp0_clocks = true},
 };
 
@@ -638,10 +642,20 @@ static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
     if (cur == V_UNKNOWN)
         return NULL;
     if (soc->fws) {
-        for (int i = 0; i < soc->nfws; i++)
-            if (soc->fws[i].os_fw != V_UNKNOWN && soc->fws[i].os_fw == cur)
-                return &soc->fws[i];
-        return NULL;
+        const struct dcp_fw *fallback = NULL;
+        int nub = adt_path_offset(adt, DCP6_NUB);
+        u32 len = 0;
+        const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+        for (int i = 0; i < soc->nfws; i++) {
+            const struct dcp_fw *fw = &soc->fws[i];
+            if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur)
+                continue;
+            if (!fallback)
+                fallback = fw;
+            if (fw->uuid && uuid && len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
+                return fw;
+        }
+        return fallback;
     }
     if (soc->os_fw == V_UNKNOWN || soc->os_fw != cur)
         return NULL;
