@@ -475,9 +475,9 @@ def test_hv_start_and_configure():
     assert ("HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT | HV_WINDOWS_T8152_SCANOUT))\n"
             "        return -1;") in configure
     assert ("if ((flags & HV_WINDOWS_T8152_INPUT) &&\n        (!(flags & HV_WINDOWS_T8152_SOFT_GIC)"
-            " || board_id != 0x22))\n        return -1;") in configure
+            " || !caps->supports_j804_board_vdevs))\n        return -1;") in configure
     assert "if (flags & HV_WINDOWS_T8152_INPUT)\n        hv_input_enable();" in configure
-    assert "hv_input_report();" in function_body(hv_c, "void hv_fb_report(void)")
+    assert "hv_input_report();" in function_body(source("hv_fb_shadow.c"), "void hv_fb_report(void)")
     make = (REPO / "Makefile").read_text()
     assert "input_model.o hv_input.o" in make
 

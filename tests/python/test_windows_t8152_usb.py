@@ -859,7 +859,7 @@ def test_every_exit_path_tears_usb_down():
     assert hv_c.count("hv_start_session(") == 3  # declaration, call, definition
     session = function_body(hv_c, "static int hv_start_session(void *entry, u64 regs[4])\n{")
     assert "hv_usb_teardown" not in session  # one place, after every return
-    report = function_body(hv_c, "void hv_fb_report(void)")
+    report = function_body(source("hv_fb_shadow.c"), "void hv_fb_report(void)")
     assert report.index("hv_ahci_report();") < report.index("hv_usb_report();")
     utils = (REPO / "src/utils.c").read_text()
     reboot = function_body(utils, "void flush_and_reboot(void)")

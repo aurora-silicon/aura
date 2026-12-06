@@ -41,11 +41,13 @@ def function_body(text, signature):
 
 def test_t8152_traps_el1_cntp_but_not_the_counter():
     hv = source("hv.c")
-    branch = hv[hv.index("} else if (chip_id == T8152) {"):]
+    branch = hv[hv.index("} else if (caps->trap_el1_cntp_timer) {"):]
     branch = branch[:branch.index("} else {")]
     writes = re.findall(r"msr\(CNTHCTL_EL2, ([^;]+)\);", branch)
     assert writes == ["CNTHCTL_EL1PCTEN"]
     assert "trapping EL1 CNTP timer accesses for reflection" in branch
+    plat = source("hv_platform.c")
+    assert ".chip_id = T8152," in plat and ".trap_el1_cntp_timer = true," in plat
     # The trapped accesses must land in the reflecting handler.
     exc = source("hv_exc.c")
     assert re.search(r"SYSREG_MAP_REFLECT\(SYS_CNTP_CTL_EL0, SYS_CNTP_CTL_EL02, true, true\)", exc)
@@ -89,8 +91,8 @@ def test_mu_side_uses_the_same_slot_count():
 def test_guest_report_is_lock_free_and_on_the_tick():
     hdr = source("guest_diag.h")
     assert "lock" not in re.sub(r"/\*.*?\*/", "", hdr, flags=re.S)
-    hv = source("hv.c")
-    report = function_body(hv, "void hv_fb_report(void)")
+    fb = source("hv_fb_shadow.c")
+    report = function_body(fb, "void hv_fb_report(void)")
     # Printed every second even without the BGRA shadow, after the shadow block.
     assert report.index("hv_guest_diag_report();") > report.index("if (hv_fb_shadow) {")
     assert "return;" in report and report.count("return;") == 1  # only the 1 Hz gate
