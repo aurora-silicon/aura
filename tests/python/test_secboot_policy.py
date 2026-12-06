@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import pytest
 
 from host_compiler import host_cc
 
@@ -553,7 +554,9 @@ def test_an_enforcing_stage_reads_the_loader_lines_after_an_image_trailer(tmp_pa
         "handed chosen.aurora,trial=1\nend of the lines\n")
 
 
-def test_the_payload_scan_goes_on_after_an_image_trailer(tmp_path):
+@pytest.mark.parametrize("esp_stage2", [True, False])
+def test_the_payload_scan_goes_on_after_an_image_trailer(tmp_path, esp_stage2):
+    """An ESP Stage 2 reads the lines after an image trailer; Stage 1 still stops there."""
     payload = (ROOT / "src/payload.c").read_text()
     consts = payload[payload.index("#define PAYLOAD_PREFIX_LEN"):
                      payload.index("static const u8 initramfs_magic[]")]
@@ -595,14 +598,18 @@ int main(void)
     memcpy(buf + size, &off, 8);
     memcpy(buf + size + 8, "AURSIGT1", 8);
     strcpy((char *)buf + size + 16, "nvme.adopt=1\n");
+#ifdef ESP_STAGE2
     assert(sig_record(buf) == buf + size + 16);
+#else
+    assert(sig_record(buf) == NULL);
+#endif
     printf("ok\n");
     return 0;
 }
 '''.replace("CONSTS", consts).replace("RECORD", record).replace("BRANCH", branch)
     (tmp_path / "sig.c").write_text(test)
-    subprocess.run(host_cc() + ["-std=gnu11", "-w", str(tmp_path / "sig.c"), "-o",
-                                str(tmp_path / "sig")], check=True)
+    subprocess.run(host_cc() + ["-std=gnu11", "-w"] + (["-DESP_STAGE2"] if esp_stage2 else []) +
+                   [str(tmp_path / "sig.c"), "-o", str(tmp_path / "sig")], check=True)
     assert run(tmp_path / "sig").endswith("ok\n")
 
 

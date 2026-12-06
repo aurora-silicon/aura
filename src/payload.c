@@ -397,10 +397,14 @@ static void *load_one_payload(void *start, size_t size)
         /*
          * An image trailer (secboot.c) ends the signed image. A Stage 1 older than the trailer
          * leaves it in place and appends its lines (ESP, NVMe hand-over, trial) after the footer:
-         * go on with those.
+         * an ESP Stage 2 goes on with those. Stage 1 keeps stopping there.
          */
         if (!memcmp(p + size + 8, "AURSIGT1", 8))
+#ifdef ESP_STAGE2
             return p + size + 16;
+#else
+            return NULL;
+#endif
         return p + size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
         u32 size;
