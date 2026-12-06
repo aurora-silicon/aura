@@ -238,14 +238,15 @@ def test_wiring():
     assert fast.index("hv_update_fiq(ctx);") < fast.index("hv_scanout_work(HV_SCANOUT_FAST_ROWS);") \
         < fast.index("hv_arm_tick(true);")
     hv_c = source("hv.c")
-    conv = function_body(hv_c, "void hv_fb_convert_slice(u32 lines)")
+    fb_c = source("hv_fb_shadow.c")
+    conv = function_body(fb_c, "void hv_fb_convert_slice(u32 lines)")
     assert "if (!hv_fb_shadow || hv_scanout_owns_panel())\n        return;" in conv
     tick = function_body(hv_c, "void hv_tick(struct exc_info *ctx)")
     assert tick.index("hv_fatal_stage(HV_FATAL_STAGE_FB);") < tick.index("hv_scanout_tick();") < \
         tick.index("hv_fb_convert_slice(HV_FB_SLICE_TICK);")
-    init = function_body(hv_c, "static bool hv_fb_init(struct boot_args *gba)")
+    init = function_body(fb_c, "bool hv_fb_init(struct boot_args *gba)")
     assert "hv_scanout_set_panel((u64)hv_fb_shadow, hv_fb_scanout, gba->video.width" in init
-    assert "hv_scanout_report();" in function_body(hv_c, "void hv_fb_report(void)")
+    assert "hv_scanout_report();" in function_body(fb_c, "void hv_fb_report(void)")
     assert "hv_scanout_fatal_report();" in source("hv_fatal.c")
     vspi = source("hv_vdev_spi.c")
     assert "case HV_VDEV_SPI_SCANOUT:\n            return VDEV_SPI_DEV_SCANOUT;" in vspi
@@ -258,12 +259,12 @@ def test_configure_and_session():
     hv_c = source("hv.c")
     configure = function_body(hv_c, "int hv_windows_configure(u64 flags)")
     assert ("if ((flags & HV_WINDOWS_T8152_SCANOUT) &&\n        (!(flags & HV_WINDOWS_T8152_SOFT_GIC)"
-            " || !(flags & HV_WINDOWS_FB_SHADOW) ||\n         board_id != 0x22))\n        return -1;"
+            " || !(flags & HV_WINDOWS_FB_SHADOW) ||\n         !caps->supports_j804_board_vdevs))\n        return -1;"
             ) in configure
     assert "if (flags & HV_WINDOWS_T8152_SCANOUT)\n        hv_scanout_enable();" in configure
     start = hv_c[hv_c.index("static int hv_start_session(void *entry, u64 regs[4])\n{"):]
     start = start[:start.index("\n}\n")]
-    assert "hv_input_verify() < 0 ||\n                             hv_scanout_verify() < 0" in start
+    assert "hv_input_verify() < 0 || hv_scanout_verify() < 0" in start
     assert start.index("hv_fb_init(") < start.index("hv_scanout_verify()") < \
         start.index("hv_scanout_guest_entered();") < start.index("hv_enter_guest(") < \
         start.index("hv_scanout_guest_exited(status);")
