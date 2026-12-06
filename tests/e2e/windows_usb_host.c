@@ -23,7 +23,7 @@
 #include "adt.h"
 #include "hv_usb.h"
 #include "hv_usb_dart.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "utils.h"
 
 /* ---- the fake machine -------------------------------------------------------------------- */
@@ -260,7 +260,7 @@ void dc_cvac_range(void *addr, size_t length)
     (void)length;
 }
 
-int j804_usb_port_state(int port, struct j804_usb_port *out)
+int t8152_usb_port_state(int port, struct t8152_usb_port *out)
 {
     if (port != 1 && port != 3)
         return -1;

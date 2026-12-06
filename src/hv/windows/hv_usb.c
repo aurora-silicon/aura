@@ -19,7 +19,7 @@
 #include "hv_aic_alias.h"
 #include "hv_t8152.h"
 #include "hv_usb_dart.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "malloc.h"
 #include "memory.h"
 #include "soc.h"
@@ -280,11 +280,11 @@ static int probe_dart(struct usb_port *p, unsigned int inst)
 
 static int probe(struct usb_port *p)
 {
-    struct j804_usb_port st;
+    struct t8152_usb_port st;
     int offsets[8];
     u64 base, size;
 
-    if (j804_usb_port_state(p->num, &st) || !st.up) {
+    if (t8152_usb_port_state(p->num, &st) || !st.up) {
         printf("HV: USB usb-drd%d is not in host mode as aura's j804_usb_prep() leaves it (AON, "
                "PSD, gate, GCTL.PRTCAPDIR); refusing\n",
                p->num);

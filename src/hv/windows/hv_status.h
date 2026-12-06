@@ -20,7 +20,9 @@
  * "console dropped" / "vuart dropped" words are what g5watch's condrop rule reads.
  */
 #define HV_STATUS_PERIOD_S 60
-#define HV_STATUS_CPUS     12
+#ifndef HV_STATUS_CPUS
+#define HV_STATUS_CPUS     64
+#endif
 
 struct hv_status_snapshot {
     u64 guest_s, soc_s;

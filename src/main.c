@@ -18,7 +18,7 @@
 #include "firmware.h"
 #include "gxf.h"
 #include "heapblock.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "kboot.h"
 #include "malloc.h"
 #include "mcc.h"

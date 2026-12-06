@@ -28,6 +28,7 @@
 #include "exception.h"
 #include "heapblock.h"
 #include "guest_diag.h"
+#include "hv_platform.h"
 #include "hv_psci.h"
 #include "malloc.h"
 #include "memory.h"
@@ -988,10 +989,7 @@ int hv_psci_turn_off_cpu(void)
     /* A parked core must not be woken by a stale guest timer or the host tick. */
     msr(SYS_CNTV_CTL_EL02, 0);
     msr(SYS_CNTP_CTL_EL02, 0);
-    if (chip_id == T8142)
-        msr(SYS_CNTHP_CTL_EL2, 0);
-    else
-        msr(CNTP_CTL_EL0, 0);
+    hv_host_timer_write_ctl(0);
     sysop("isb");
 
     printf("PSCI: CPU %d CPU_OFF: parking in the aura spin table (no power-off)\n", cpu);

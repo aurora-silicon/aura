@@ -23,7 +23,7 @@
 #include "iodev.h"
 #include "isp.h"
 #include "j813_n1.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "kboot_atc.h"
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
