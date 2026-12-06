@@ -105,7 +105,8 @@ typedef struct dcp_iboot_if dcp_iboot_if_t;
 TRANSPORT = r'''
 /* Host AFKEPV1 transport. Setters reply with setter_bytes; GET_HPD follows hpd_script. */
 static int setter_bytes, hpd_empty, hpd_script[32], hpd_calls, setter_calls, timing_requested;
-static unsigned work_since_query, work_at_second_query;
+static unsigned work_since_query, work_at_second_query, work_total;
+static int dcp_work_fail_after;
 /* Direct command cases: any operation replies with direct_bytes and header length
  * direct_len, and the transport returns direct_error. */
 static bool direct;
@@ -178,7 +179,15 @@ static int dcp_dptx_hpd(void *dptx, u32 port, bool hpd) { (void)dptx; (void)port
 static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return false; }
 static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
 static u64 current_tick;
-static int dcp_work(dcp_dev_t *d) { (void)d; work_since_query++; current_tick += 1000; return 0; }
+static int dcp_work(dcp_dev_t *d) {
+    (void)d;
+    work_total++;
+    work_since_query++;
+    current_tick += 1000;
+    if (dcp_work_fail_after > 0 && (int)work_total >= dcp_work_fail_after)
+        return -1;
+    return 0;
+}
 static u64 timeout_calculate(u32 usec) { return current_tick + usec; }
 static void mdelay(unsigned ms) { (void)ms; delays++; }
 static u64 get_ticks(void) { return current_tick; }
@@ -214,7 +223,8 @@ static void setup(int setter_reply, int first, int rest)
     setter_bytes = setter_reply;
     hpd_empty = 0;
     hpd_calls = setter_calls = timing_requested = 0;
-    work_since_query = work_at_second_query = 0;
+    work_since_query = work_at_second_query = work_total = 0;
+    dcp_work_fail_after = 0;
     current_tick = 0;
     delays = 0;
     hpd_script[0] = first;
@@ -245,6 +255,26 @@ int main(int argc, char **argv)
         ret = display_configure(NULL);
         assert(hpd_calls == 2 && timing_requested == 1 && ret == -1);
         assert(work_at_second_query > 1);
+    } else if (!strcmp(c, "service-mailbox-error-fallback")) {
+        /* Direct check: a mailbox error ends servicing and returns -1. */
+        setup(8, 0, 1);
+        dcp_work_fail_after = 1;
+        assert(display_service_dcp(DISPLAY_STATUS_DELAY * 1000) == -1);
+        assert(work_total == 1);
+        /* Status wait: a mailbox failure after the first query stops the wait
+         * with 0 (the non-fatal fallback return) without retrying HPD or
+         * touching the inherited framebuffer. */
+        setup(8, 0, 1);
+        cur_boot_args.video.base = 0x10000000;
+        cur_boot_args.video.width = 1920;
+        cur_boot_args.video.height = 1080;
+        dcp_work_fail_after = 2;
+        ret = display_configure(NULL);
+        assert(ret == 0 && hpd_calls == 1 && !timing_requested);
+        assert(work_total == 2);
+        assert(cur_boot_args.video.base == 0x10000000 &&
+               cur_boot_args.video.width == 1920 &&
+               cur_boot_args.video.height == 1080);
     } else if (!strcmp(c, "persistent-status-error")) {
         /* Every status query fails: no modeset, as before. */
         setup(8, -1, -1);
@@ -317,7 +347,7 @@ int main(int argc, char **argv)
 '''
 
 CASES_LIST = ("observed-empty-setter-replies", "transient-status-error", "persistent-status-error",
-              "service-between-status-queries",
+              "service-between-status-queries", "service-mailbox-error-fallback",
               "not-connected", "malformed-setter-reply", "empty-status-reply", "control",
               "direct-empty-power-observed", "direct-empty-mode-surface-contract",
               "direct-empty-nonsetters-refused", "direct-transport-error-propagated",
