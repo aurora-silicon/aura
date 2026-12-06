@@ -284,6 +284,11 @@ void hv_arm_wfi_wake(void);
 #define HV_NV2_CTL_CAP_SUPPORTED BIT(0)
 #define HV_NV2_CTL_CAP_ARMED     BIT(1)
 
+#define HV_TICK_RATE              5000
+#define HV_WINDOWS_IDLE_TICK_RATE 100
+
+struct boot_args;
+bool hv_fb_init(struct boot_args *gba);
 void hv_fb_convert_slice(u32 lines);
 void hv_fb_convert_idle(void);
 void hv_fb_report(void);

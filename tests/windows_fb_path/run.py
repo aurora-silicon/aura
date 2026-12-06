@@ -6,7 +6,7 @@ import argparse, hashlib, json, pathlib, re, subprocess
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-HV = ROOT / 'src/hv/windows/hv.c'
+HV = ROOT / 'src/hv/windows/hv_fb_shadow.c'
 HV_H = ROOT / 'src/hv/windows/hv.h'
 BASE = 'c470c5404126ea95a81087d1e50fb5a27a7db088'
 SELFTEST = ['hv_fb_selftest_step', 'hv_fb_selftest_mmu_on', 'hv_fb_selftest_remote', 'hv_fb_selftest_on',

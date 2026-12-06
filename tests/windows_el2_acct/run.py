@@ -6,9 +6,11 @@ import argparse, hashlib, json, pathlib, re, shutil, subprocess
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 HV = 'src/hv/windows/hv.c'
+FB = 'src/hv/windows/hv_fb_shadow.c'
 EXC = 'src/hv/windows/hv_exc.c'
 FUNCTIONS = {
-    HV: ['hv_host_counter', 'hv_mask_pending_tick', 'hv_arm_wfi_wake', 'hv_arm_tick', 'hv_fb_convert_idle'],
+    HV: ['hv_host_counter', 'hv_mask_pending_tick', 'hv_arm_wfi_wake', 'hv_arm_tick'],
+    FB: ['hv_fb_convert_idle'],
     EXC: ['hv_el2_add', 'hv_el2_enter', 'hv_el2_exit', 'hv_el2_cause', 'hv_el2_site_cause',
           'hv_el2_lock_acquired', 'hv_el2_lock_released', 'hv_el2_us', 'hv_report_t8142_el2_acct',
           'hv_exc_entry', 'hv_exc_exit', 'hv_handle_wfx', 'hv_exc_fiq'],

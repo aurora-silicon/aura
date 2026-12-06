@@ -396,11 +396,13 @@ def test_t4_every_tick_stage_is_fenced_and_named():
     # After DONE only the T8142 tick-deadline bookkeeping (j813-windows) may follow.
     done = tick.rindex("hv_fatal_stage(HV_FATAL_STAGE_DONE);")
     assert tick[done:].replace("hv_fatal_stage(HV_FATAL_STAGE_DONE);", "").split() in (
-        [], "if (chip_id == T8142) hv_tick_deadline_complete(state, hv_host_counter());".split())
+        [],
+        "if (chip_id == T8142) hv_tick_deadline_complete(state, hv_host_counter());".split(),
+        "if (hv_host_timer_uses_cnthp()) hv_tick_deadline_complete(state, hv_host_counter());".split())
     stage = code(function_body(source("src/hv/windows/hv_fatal.c"), "void hv_fatal_stage(u64 stage)"))
     assert stage.index('sysop("dsb sy");') < stage.index("c->stage = stage;")
     assert "if (chip_id != T8152)\n        return;" in stage
-    conv = code(function_body(source("src/hv/windows/hv.c"), "void hv_fb_convert_slice(u32 lines)"))
+    conv = code(function_body(source("src/hv/windows/hv_fb_shadow.c"), "void hv_fb_convert_slice(u32 lines)"))
     assert conv.index("hv_fatal_fb_begin(start, end);") < conv.index("for (u32 y = start;") < \
         conv.index("hv_fatal_fb_end();")
     fb_end = code(function_body(source("src/hv/windows/hv_fatal.c"), "void hv_fatal_fb_end(void)"))
@@ -451,7 +453,7 @@ def test_t6_report_runs_before_every_el2_reboot_with_par_from_entry():
         report.index("__atomic_exchange_n(&hv_fatal_reporting, 1")
     start = function_body(source("src/hv/windows/hv.c"),
                           "static int hv_start_session(void *entry, u64 regs[4])\n{")
-    assert start.index("hv_fatal_armed = chip_id == T8152;") < \
+    assert start.index("hv_fatal_armed = caps->arm_hv_fatal;") < \
         start.index('printf("HV: Entering guest at %p')
     assert start.index("hv_fatal_armed = false;") < start.index("hv_ahci_guest_exited(status);")
 
