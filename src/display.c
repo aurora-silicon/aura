@@ -230,7 +230,8 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
                                        dcp_timing_mode_t *want)
 {
     /* Byte 0 bit 6 marks standard modes a converter adds on its own (the
-     * J873g PS190 lists 3840x2160 for a 2560x1440 EIZO); "max" skips them. */
+     * J873g PS190 lists 3840x2160 for a 2560x1440 EIZO, which then shows no
+     * signal); "max" skips them. */
     for (int i = 0; i < cnt; i++)
         printf("display: mode %4dx%-4d %3d.%02d Hz%s%s\n", modes[i].width, modes[i].height,
                modes[i].fps >> 16, ((modes[i].fps & 0xffff) * 100 + 0x7fff) >> 16,
@@ -251,10 +252,16 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
                     display_mode_fb_size(best) <= fb_size);
         }
 
-        /* Skip modes a converter adds on its own (see above); the
-         * sink's EDID modes have byte 0 bit 6 clear. */
-        COMPARE(!(modes[i].pad[0] & 0x40), !(best->pad[0] & 0x40));
-        if (!display_mode_max) {
+        /*
+         * "max" has no size limit, so a converter's own mode larger than the sink can show
+         * (see above) would win there: it takes the sink's modes only. The boot console's
+         * choice stays within 1920x1200 and the framebuffer, where the bit only breaks ties:
+         * the M2 Mac mini's HDMI converter sets it on every mode above 1024x768, the sink's
+         * own 1920x1080 included, and skipping them left that console at 1024x768.
+         */
+        if (display_mode_max) {
+            COMPARE(!(modes[i].pad[0] & 0x40), !(best->pad[0] & 0x40));
+        } else {
             COMPARE(modes[i].width <= 1920, best->width <= 1920);
             COMPARE(modes[i].height <= 1200, best->height <= 1200);
         }
@@ -262,6 +269,7 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
         COMPARE(modes[i].width, best->width);
         COMPARE(modes[i].height, best->height);
         COMPARE(modes[i].fps, best->fps);
+        COMPARE(!(modes[i].pad[0] & 0x40), !(best->pad[0] & 0x40));
     }
 
     printf("display: timing mode: valid=%d %dx%d %d.%02d Hz\n", best->valid, best->width,
