@@ -235,13 +235,13 @@ static void *load_kernel(void *p, size_t size)
 
 #define MAX_CHOSEN_VARS 16
 /* Passed after every other line to a chainloaded stage when a config line was lost */
-#define CONFIG_LOST_VAR "m1n1.config-lost=1"
+#define CONFIG_LOST_VAR "aura.config-lost=1"
 
 /* The two extra slots carry CONFIG_LOST_VAR and nvme.sart without reducing the chosen limit. */
 #ifdef CHAINLOADING
 static size_t chosen_cnt = 1;
 static char *chosen[MAX_CHOSEN_VARS + 2] = {
-    "chosen.asahi,m1n1-stage1-version=" BUILD_TAG,
+    "chosen.aurora,aura-stage1-version=" BUILD_TAG,
 };
 #else
 static size_t chosen_cnt = 0;
@@ -265,8 +265,10 @@ static bool config_seen = false;
 static bool config_lost_passed = false;
 
 static const char *const config_names[] = {
-    "chosen.", "chainload=",        "boot=", "nvme.sart=",    "display=", "mitigations=",
-    "tso=",    "m1n1.config-lost=", "hib=",  "dcp.afk-live=",
+    "chosen.",    "chainload=",        "boot=",
+    "nvme.sart=", "display=",          "mitigations=",
+    "tso=",       "aura.config-lost=", "m1n1.config-lost=",
+    "hib=",       "dcp.afk-live=",
 #ifdef SPTM_VIRT_ESP
     "macos=",
 #endif
@@ -317,7 +319,7 @@ static bool check_var(u8 **p)
         } else {
             chosen[chosen_cnt++] = (char *)*p;
         }
-    } else if (IS_VAR("m1n1.config-lost=")) {
+    } else if (IS_VAR("aura.config-lost=") || IS_VAR("m1n1.config-lost=")) {
         /* Any value: an earlier stage lost a line, and nothing after it can take that back */
         config_lost = true;
     } else if (IS_VAR("chainload=")) {
@@ -525,7 +527,7 @@ int payload_run(void)
             if (chosen_cnt >= MAX_CHOSEN_VARS)
                 return -1;
             snprintf(stage1_esp_chosen, sizeof(stage1_esp_chosen),
-                     "chosen.asahi,efi-system-partition=%s", stage1_config_esp_uuid());
+                     "chosen.aurora,efi-system-partition=%s", stage1_config_esp_uuid());
             chosen[chosen_cnt++] = stage1_esp_chosen;
         }
         stage1_config_applied = true;

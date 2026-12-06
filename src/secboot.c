@@ -353,7 +353,8 @@ u8 *secboot_payload_next(u8 *p)
          * its log, measurements) and the NVMe hand-over. Never a payload, chainload=, boot=,
          * display=, mitigations= or tso=: those must come from the signed bytes.
          */
-        "chosen.", "nvme.adopt=", "aura.host-window=", "m1n1.config-lost=", NULL,
+        "chosen.",           "nvme.adopt=",       "aura.host-window=",
+        "aura.config-lost=", "m1n1.config-lost=", NULL,
     };
     /*
      * Skip what is refused instead of stopping: a stop would also drop the allowed lines after
