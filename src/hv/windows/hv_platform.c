@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
+
+#include "hv_platform.h"
+#include "soc.h"
+#include "utils.h"
+
+/*
+ * Board-specific entries precede chip-wide (board_id == 0) defaults.
+ * Any unlisted Apple Silicon SoC falls back to hv_soc_caps_default.
+ */
+static const struct hv_soc_caps hv_soc_caps_table[] = {
+    {
+        /* J813 (Mac17,3 / T8142 M5) */
+        .chip_id = T8142,
+        .board_id = 0x24,
+        .name = "T8142",
+        .uses_cnthp_el2 = true,
+        .ecv_broken = true,
+        .trap_el1_cntpct = true,
+        .trap_el1_cntp_timer = true,
+        .disable_counter_redirect = true,
+        .slow_primary_tick = true,
+        .defer_secondary_tick = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_t8142_ecpu_cfg = true,
+        .supports_mtp_handoff = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* Generic T8142 fallback */
+        .chip_id = T8142,
+        .board_id = 0,
+        .name = "T8142",
+        .uses_cnthp_el2 = true,
+        .ecv_broken = true,
+        .trap_el1_cntpct = true,
+        .trap_el1_cntp_timer = true,
+        .disable_counter_redirect = true,
+        .slow_primary_tick = true,
+        .defer_secondary_tick = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
+        .supports_nv2 = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* J516c (Mac15,9 / T6031 M3 Max) */
+        .chip_id = T6031,
+        .board_id = 0x46,
+        .name = "T6031",
+        .lower_tick_when_fb_paused = true,
+        .supports_cpufreq_hvc = true,
+        .supports_t6031_boot_dvfs = true,
+        .supports_mtp_handoff = true,
+        .supports_deep_wfi_cap = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .init_t6031_dapf = true,
+        .alias_port2_axi2af = true,
+        .preferred_tick_cpu = 3,
+    },
+    {
+        /* Generic T6031 fallback */
+        .chip_id = T6031,
+        .board_id = 0,
+        .name = "T6031",
+        .lower_tick_when_fb_paused = true,
+        .supports_deep_wfi_cap = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .init_t6031_dapf = true,
+        .alias_port2_axi2af = true,
+        .preferred_tick_cpu = 3,
+    },
+    {
+        /* T6034 (M3 Max 14-core variant) */
+        .chip_id = T6034,
+        .board_id = 0,
+        .name = "T6034",
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .alias_port2_axi2af = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* T6030 / T6032 (M3 Pro / M3 Ultra) */
+        .chip_id = T6030,
+        .board_id = 0,
+        .name = "T6030",
+        .log_tso_boot_sysregs = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        .chip_id = T6032,
+        .board_id = 0,
+        .name = "T6032",
+        .log_tso_boot_sysregs = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* J804 (T8152) */
+        .chip_id = T8152,
+        .board_id = 0x22,
+        .name = "T8152",
+        .ecv_broken = true,
+        .trap_el1_cntp_timer = true,
+        .quiesce_guest_vtimer = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
+        .force_arch_actlr_el12 = true,
+        .require_wfi_wfe_trap = true,
+        .allows_no_fast_ipi = true,
+        .supports_t8152_vdevs = true,
+        .supports_j804_board_vdevs = true,
+        .arm_hv_fatal = true,
+        .needs_t8152_preflight = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* Generic T8152 fallback */
+        .chip_id = T8152,
+        .board_id = 0,
+        .name = "T8152",
+        .ecv_broken = true,
+        .trap_el1_cntp_timer = true,
+        .quiesce_guest_vtimer = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
+        .force_arch_actlr_el12 = true,
+        .require_wfi_wfe_trap = true,
+        .allows_no_fast_ipi = true,
+        .supports_t8152_vdevs = true,
+        .arm_hv_fatal = true,
+        .needs_t8152_preflight = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* T8103 (M1, 36-bit VA) */
+        .chip_id = T8103,
+        .board_id = 0,
+        .name = "T8103",
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .adt_36bit_va = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* T8112 (M2, 36-bit VA) */
+        .chip_id = T8112,
+        .board_id = 0,
+        .name = "T8112",
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .adt_36bit_va = true,
+        .preferred_tick_cpu = -1,
+    },
+};
+
+static const struct hv_soc_caps hv_soc_caps_default = {
+    .chip_id = 0,
+    .board_id = 0,
+    .name = "generic",
+    .restore_hpm_irqs = true,
+    .map_el2_adt_alias = true,
+    .preferred_tick_cpu = -1,
+};
+
+const struct hv_soc_caps *hv_soc_caps_lookup(u32 soc_chip_id, u32 soc_board_id)
+{
+    const struct hv_soc_caps *chip_fallback = NULL;
+
+    for (size_t i = 0; i < ARRAY_SIZE(hv_soc_caps_table); i++) {
+        const struct hv_soc_caps *c = &hv_soc_caps_table[i];
+        if (c->chip_id != soc_chip_id)
+            continue;
+        if (c->board_id && c->board_id == soc_board_id)
+            return c;
+        if (!c->board_id && !chip_fallback)
+            chip_fallback = c;
+    }
+
+    return chip_fallback ? chip_fallback : &hv_soc_caps_default;
+}
+
+const struct hv_soc_caps *hv_soc_caps_get(void)
+{
+    return hv_soc_caps_lookup(chip_id, board_id);
+}

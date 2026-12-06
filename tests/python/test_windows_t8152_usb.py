@@ -317,7 +317,7 @@ def glue_replay(tmp_path_factory):
         (out / name).write_text(text)
     for name in ("hv_usb.c", "hv_usb.h", "hv_usb_dart.c", "hv_usb_dart.h"):
         shutil.copy2(WIN / name, out / name)
-    shutil.copy2(REPO / "src/j873.h", out / "j873.h")
+    shutil.copy2(REPO / "src/t8152_board.h", out / "t8152_board.h")
     binary = out / "usb-glue-host"
     build = subprocess.run([cc, *CFLAGS, "-DHV_USB_HOST_TEST", "-iquote", str(out),
                             str(out / "hv_usb.c"),
@@ -893,8 +893,8 @@ def test_drd0_is_never_reachable():
         "DRD0_", "")
     assert re.search(r"#define HV_USB_PORTS\s+\(HV_USB_PORT_DRD1 \| HV_USB_PORT_DRD3\)",
                      source("hv_usb.h"))
-    j873 = (REPO / "src/j873.c").read_text()
-    state = function_body(j873, "int j804_usb_port_state(int port, struct j804_usb_port *out)")
+    t8152_board = (REPO / "src/t8152_board.c").read_text()
+    state = function_body(t8152_board, "int t8152_usb_port_state(int port, struct t8152_usb_port *out)")
     assert "(port != 1 && port != 3)" in state and "write" not in state and "mask32" not in state
     policy = source("hv_t8152.c")
     port_of = function_body(policy, "static int usb_port_of(const char *name)")
@@ -932,7 +932,9 @@ def test_configure_proxy_and_build_agree():
     # The accepted-flags mask ends with USB (I0 appends its own flag after it).
     assert re.search(r"HV_WINDOWS_T8152_USB(?: \| HV_WINDOWS_T8152_INPUT(?: \| HV_WINDOWS_T8152_SCANOUT)?)?\)\)\n        return -1;",
                      conf)
-    assert "(!(flags & HV_WINDOWS_T8152_SOFT_GIC) || board_id != 0x22)" in conf
+    assert "(!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !caps->supports_j804_board_vdevs)" in conf
+    plat = source("hv_platform.c")
+    assert ".chip_id = T8152," in plat and ".board_id = 0x22," in plat and ".supports_j804_board_vdevs = true," in plat
     assert "if (flags & HV_WINDOWS_T8152_USB)\n        hv_usb_enable();" in conf
     proxy_c = (REPO / "src/proxy.c").read_text()
     proxy_h = (REPO / "src/proxy.h").read_text()

@@ -15,6 +15,7 @@
 #include "gxf.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
+#include "hv_platform.h"
 #include "hv_scanout.h"
 #include "malloc.h"
 #include "memory.h"
@@ -215,7 +216,7 @@ bool hv_t8152_native_wfi(void)
  */
 u64 hv_guest_actlr_read(void)
 {
-    if (chip_id == T8152)
+    if (hv_soc_caps_get()->force_arch_actlr_el12)
         return hv_t8152_guest_actlr_read();
     if (cpu_features->actlr_el2)
         return mrs(SYS_ACTLR_EL12);
@@ -224,7 +225,7 @@ u64 hv_guest_actlr_read(void)
 
 void hv_guest_actlr_write(u64 value)
 {
-    if (chip_id == T8152) {
+    if (hv_soc_caps_get()->force_arch_actlr_el12) {
         hv_t8152_guest_actlr_write(value);
         return;
     }
@@ -247,7 +248,7 @@ void hv_guest_actlr_write(u64 value)
  */
 bool hv_soft_gic_cpuif(void)
 {
-    return chip_id == T8142 || chip_id == T8152;
+    return hv_soc_caps_get()->soft_gic_cpuif;
 }
 
 bool hv_fast_ipi(void)
@@ -257,7 +258,7 @@ bool hv_fast_ipi(void)
 
 void hv_kick_cpu(int cpu)
 {
-    if (chip_id == T8152 && hv_t8152_fast_ipi && cpu >= 0 && cpu < MAX_CPUS) {
+    if (hv_soc_caps_get()->allows_no_fast_ipi && hv_t8152_fast_ipi && cpu >= 0 && cpu < MAX_CPUS) {
         u64 mpidr = smp_get_mpidr(cpu);
         sysop("dsb sy");
         msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, (mpidr & 0xff) | ((mpidr & 0xff00) << 8));
@@ -294,6 +295,8 @@ static bool hv_windows_soft_gic_auto;
 
 int hv_windows_configure(u64 flags)
 {
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
     if (hv_windows_initialized ||
         ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && !(flags & HV_WINDOWS_CPUFREQ)) ||
         flags & ~(HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_FB_SHADOW | HV_WINDOWS_SERIAL_CAPTURE |
@@ -303,7 +306,7 @@ int hv_windows_configure(u64 flags)
                   HV_WINDOWS_T8152_AHCI |
                   HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT | HV_WINDOWS_T8152_SCANOUT))
         return -1;
-    if ((flags & (HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL)) && chip_id != T8142)
+    if ((flags & (HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL)) && !caps->supports_nv2)
         return -1;
     bool soft_gic_auto = false;
     if ((flags & HV_WINDOWS_NESTED_EL2) && !(flags & HV_WINDOWS_SOFT_GIC_TRAPALL)) {
@@ -313,27 +316,28 @@ int hv_windows_configure(u64 flags)
     if ((flags & (HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
                   HV_WINDOWS_T8152_AHCI | HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT |
                   HV_WINDOWS_T8152_SCANOUT)) &&
-        chip_id != T8152)
+        !caps->supports_t8152_vdevs)
         return -1;
     /* D1: the AHCI disk's SPI is delivered only by the software GIC CPU interface. */
     if ((flags & HV_WINDOWS_T8152_AHCI) && !(flags & HV_WINDOWS_T8152_SOFT_GIC))
         return -1;
-    /* D4: the USB line too, and only on J804 (the port table is J804's). */
+    /* D4: the USB line too, and only on boards with the T8152 USB vdev table. */
     if ((flags & HV_WINDOWS_T8152_USB) &&
-        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || board_id != 0x22))
+        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !caps->supports_j804_board_vdevs))
         return -1;
-    /* I0: the input SPI too, J804 only (Mu's INP0 is a J804 table). */
+    /* I0: the input SPI too, board-scoped. */
     if ((flags & HV_WINDOWS_T8152_INPUT) &&
-        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || board_id != 0x22))
+        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !caps->supports_j804_board_vdevs))
         return -1;
-    /* G6-S: its SPI needs the software GIC, its frames the BGRA shadow; J804 only (Mu's GPU0). */
+    /* G6-S: its SPI needs the software GIC, its frames the BGRA shadow; board-scoped. */
     if ((flags & HV_WINDOWS_T8152_SCANOUT) &&
         (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !(flags & HV_WINDOWS_FB_SHADOW) ||
-         board_id != 0x22))
+         !caps->supports_j804_board_vdevs))
         return -1;
-    if (chip_id == T8152 && !(flags & HV_WINDOWS_T8152_SOFT_GIC)) {
-        printf("HV: T8152: the hardware GIC CPU interface path is refused (measurement (f): "
-               "GIC_CPUIF_UNDEF); use --windows-gic-cpuif software\n");
+    if (caps->supports_t8152_vdevs && !(flags & HV_WINDOWS_T8152_SOFT_GIC)) {
+        printf("HV: %s: the hardware GIC CPU interface path is refused (measurement (f): "
+               "GIC_CPUIF_UNDEF); use --windows-gic-cpuif software\n",
+               caps->name);
         return -1;
     }
     if (flags & HV_WINDOWS_T8152_WFI) {
@@ -343,8 +347,9 @@ int hv_windows_configure(u64 flags)
          * x18-x30 around it, and the guest's SIMD/FP registers are live in hardware while
          * the carrier waits, so this mode would corrupt the guest.  Idle polls instead.
          */
-        printf("HV: T8152: real WFI at EL2 refused: WFI does not preserve state on T8152 "
-               "(measurement (a): WFI_WIPES); use --windows-wfi poll\n");
+        printf("HV: %s: real WFI at EL2 refused: WFI does not preserve state on %s "
+               "(measurement (a): WFI_WIPES); use --windows-wfi poll\n",
+               caps->name, caps->name);
         return -1;
     }
     if ((flags & HV_WINDOWS_SERIAL_CDC) &&
@@ -353,11 +358,9 @@ int hv_windows_configure(u64 flags)
         return -1;
     if ((flags & HV_WINDOWS_GUEST_COMPAT) && !hv_absent_pmuv3())
         return -1;
-    if ((flags & HV_WINDOWS_CPUFREQ) &&
-        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
+    if ((flags & HV_WINDOWS_CPUFREQ) && !caps->supports_cpufreq_hvc)
         return -1;
-    if ((flags & HV_WINDOWS_MTP) &&
-        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))
+    if ((flags & HV_WINDOWS_MTP) && !caps->supports_mtp_handoff)
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
         return -1;
@@ -379,7 +382,8 @@ int hv_windows_configure(u64 flags)
 int hv_windows_configure_ecpu(u64 state, u64 khz)
 {
     /* One request per resident, before initialization, bound to the ADT table entry. */
-    if (hv_windows_initialized || hv_windows_ecpu_state || chip_id != T8142 || board_id != 0x24 ||
+    if (hv_windows_initialized || hv_windows_ecpu_state ||
+        !hv_soc_caps_get()->supports_t8142_ecpu_cfg ||
         state > 31 || !khz || khz != cpufreq_t8142_ecpu_khz(state))
         return -1;
     hv_windows_ecpu_state = state;
@@ -396,7 +400,7 @@ int hv_windows_configure_ecpu(u64 state, u64 khz)
  */
 bool hv_absent_pmuv3(void)
 {
-    return chip_id == T8142 || chip_id == T8152;
+    return hv_soc_caps_get()->absent_pmuv3;
 }
 
 bool hv_windows_guest_compat_enabled(void)
@@ -574,8 +578,7 @@ static void hv_windows_log_boot_ctxr(void)
         printf("HV: %s bounds [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
     }
 
-    if (chip_id == T8142 || chip_id == T6030 || chip_id == T6031 || chip_id == T6032 ||
-        chip_id == T6034) {
+    if (hv_soc_caps_get()->log_tso_boot_sysregs) {
         u64 aidr = mrs(AIDR_EL1);
         u64 actlr_el2 = mrs(ACTLR_EL2);
         u64 actlr_el12 = hv_guest_actlr_read();
@@ -737,18 +740,20 @@ static bool handle_zero_page_read(struct exc_info *ctx, u64 addr, u64 *val, bool
 
 int hv_init(void)
 {
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
     /*
      * The J804 proxy path never initializes the AIC (aura-pr70 238a4432 does
      * the same in sptm_virt_enter()).  T8152 has no qualified Fast IPI yet;
      * it polls instead (see hv_kick_cpu()).
      */
-    if (chip_id == T8152 && !aic)
+    if (caps->allows_no_fast_ipi && !aic)
         aic_init();
-    if (!is_mac || !aic || !(cpu_features->fast_ipi || chip_id == T8152)) {
+    if (!is_mac || !aic || !(cpu_features->fast_ipi || caps->allows_no_fast_ipi)) {
         printf("HV: this CPU/interrupt controller lacks the Windows backend prerequisites\n");
         return -1;
     }
-    if (chip_id == T8152 && hv_t8152_preflight() < 0)
+    if (caps->needs_t8152_preflight && hv_t8152_preflight() < 0)
         return -1;
     if (hv_shutdown_failed && hv_join_cpus())
         return -1;
@@ -781,18 +786,18 @@ int hv_init(void)
     // On T8142 and T6031, cleanly stop any non-proxy USB CDC gadget and park
     // its DWC3 reset+clamped on DUMMY in host USB2 state before restoring HPM
     // IRQs and handing control to Mu/Windows.
-    if (chip_id == T8142 || chip_id == T6031 || chip_id == T6034)
+    if (caps->release_non_proxy_usb)
         usb_release_non_proxy_for_guest(uartproxy_iodev);
     // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
     // from ADT dapf-instance-0 before handing control to Mu/Windows.
-    if (chip_id == T6031 && adt_path_offset(adt, "/arm-io/dart-aop") >= 0) {
+    if (caps->init_t6031_dapf && adt_path_offset(adt, "/arm-io/dart-aop") >= 0) {
         if (dapf_init("/arm-io/dart-aop", 1) < 0)
-            printf("HV: T6031: warning: dapf_init(/arm-io/dart-aop) failed\n");
+            printf("HV: %s: warning: dapf_init(/arm-io/dart-aop) failed\n", caps->name);
     }
     // On T6031 (J516c), iBoot leaves multi-encoder dart-ave0/dart-ave1 DAPF
     // filters uninitialized; program each preloaded encoder's DAPF from ADT
     // before handing control to Mu/Windows.
-    if (chip_id == T6031) {
+    if (caps->init_t6031_dapf) {
         static const char *const ave_nodes[] = { "/arm-io/ave0", "/arm-io/ave1" };
         static const char *const ave_darts[] = { "/arm-io/dart-ave0", "/arm-io/dart-ave1" };
         for (size_t i = 0; i < 2; i++) {
@@ -801,13 +806,11 @@ int hv_init(void)
             if (anode < 0 || !ADT_GETPROP(adt, anode, "pre-loaded", &preloaded) || !preloaded)
                 continue;
             if (adt_path_offset(adt, ave_darts[i]) >= 0 && dapf_init(ave_darts[i], 3) < 0)
-                printf("HV: T6031: warning: dapf_init(%s) failed\n", ave_darts[i]);
+                printf("HV: %s: warning: dapf_init(%s) failed\n", caps->name, ave_darts[i]);
         }
     }
-    // reenable hpm interrupts for the guest for unused iodevs.  Not on T8152:
-    // USB is withheld from the guest there, and nothing may write to the
-    // USB-C port controllers.
-    if (chip_id != T8152)
+    // Re-enable HPM interrupts for the guest on platforms where USB-C is handed off.
+    if (caps->restore_hpm_irqs)
         usb_hpm_restore_irqs(0);
     hv_windows_log_boot_ctxr();
     if (smp_start_secondaries() < 0)
@@ -921,44 +924,30 @@ int hv_init(void)
      * invisible to the guest.  Cores that can set the retention policy keep
      * running WFI natively; this costs them nothing.
      */
-    if (!cpu_features->apple_sysregs_unlocked || chip_id == T8152) {
+    if (!cpu_features->apple_sysregs_unlocked || caps->require_wfi_wfe_trap) {
         hv_write_hcr(mrs(HCR_EL2) | HCR_TWI);
         printf("HV: trapping guest WFI (no CYC_OVRD on this CPU, HCR_EL2=0x%lx)\n", mrs(HCR_EL2));
     }
-    if (chip_id == T8152 && !(mrs(HCR_EL2) & HCR_TWI)) {
-        printf("HV: T8152: HCR_EL2.TWI did not stick; refusing\n");
+    if (caps->require_wfi_wfe_trap && !(mrs(HCR_EL2) & HCR_TWI)) {
+        printf("HV: %s: HCR_EL2.TWI did not stick; refusing\n", caps->name);
         return -1;
     }
-    /*
-     * T8152 also traps guest WFE (TWE).  Part A (wfi_regs) showed a sleeping WFI wipes the
-     * GPRs, NZCV and SIMD, but its WFE rows used SEVL first and never slept, so nothing yet
-     * shows that a WFE that really sleeps keeps the guest's state.  A trapped WFE completes
-     * at once (hv_handle_wfx()); the guest re-checks its condition, which the architecture
-     * already requires of any WFE loop.  Costs only trap time in guest spin-waits.
-     */
-    if (chip_id == T8152) {
+    if (caps->require_wfi_wfe_trap) {
         hv_write_hcr(mrs(HCR_EL2) | HCR_TWE);
         if (!(mrs(HCR_EL2) & HCR_TWE)) {
-            printf("HV: T8152: HCR_EL2.TWE did not stick; refusing\n");
+            printf("HV: %s: HCR_EL2.TWE did not stick; refusing\n", caps->name);
             return -1;
         }
     }
 
-    if (chip_id == T8142 || chip_id == T8152) {
-        /*
-         * T8142 does not provide the older Apple PMC register bank used by
-         * the imported architectural-PMU redirect.  Keep every architectural
-         * PMUv3 access at EL2 and advertise no directly owned counters; the
-         * synchronous handler supplies the small, deterministic interface
-         * needed by unmodified Mu and Windows binaries.
-         */
+    if (caps->absent_pmuv3) {
         u64 mdcr = mrs(MDCR_EL2);
         mdcr &= ~(MDCR_EL2_HPMN | MDCR_EL2_HPME);
         mdcr |= MDCR_EL2_TPMCR | MDCR_EL2_TPM;
         msr(MDCR_EL2, mdcr);
         sysop("isb");
         printf("HV: %s: architectural PMUv3 trapped to synthetic EL2 backend (MDCR=0x%lx)\n",
-               chip_id == T8152 ? "T8152" : "T8142", mdcr);
+               caps->name, mdcr);
     }
 
     // No guest vectors initially
@@ -998,123 +987,51 @@ int hv_init(void)
     hv_tick_interval = mrs(CNTFRQ_EL0) / HV_TICK_RATE;
     hv_wfi_wake_interval = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
 
-    printf("HV: Host tick timer: %s\n", chip_id == T8142 ? "CNTHP_EL2" : "CNTP_EL0");
+    printf("HV: Host tick timer: %s\n", hv_host_timer_name());
 
     hv_has_ecv = mrs(ID_AA64MMFR0_EL1) & (0xfULL << 60);
 
-    if (chip_id == T8142 && hv_has_ecv) {
-        /*
-         * T8142 reports ECV in ID_AA64MMFR0_EL1, but CNTPOFF_EL2 is not
-         * implemented.  Enabling the ECV aliases consequently leaves Mu's
-         * first CNTPCT_EL0 delay loop unable to observe forward progress.
-         * Use the architectural direct-counter path until the T8142 offset
-         * mechanism is understood and can be enabled safely.
-         */
-        printf("HV: T8142: ECV advertised without CNTPOFF_EL2; using direct-counter fallback\n");
-        hv_has_ecv = false;
-    }
-
-    if (chip_id == T8152 && hv_has_ecv) {
-        /*
-         * Not measured on T8152 yet (Phase 3 measurement (e): is CNTPOFF_EL2
-         * implemented?).  Until it is, take the same direct-counter path as
-         * T8142 rather than one that stalled Mu's first delay loop there.
-         */
-        printf("HV: T8152: ECV not yet qualified; using the direct-counter fallback\n");
+    if (caps->ecv_broken && hv_has_ecv) {
+        printf("HV: %s: ECV disabled; using direct-counter fallback\n", caps->name);
         hv_has_ecv = false;
     }
 
     if (hv_has_ecv) {
         printf("HV: ECV enabled\n");
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-        /*
-         * Native-AIC timer reflection relies on EL1 CNTP_{CTL,CVAL,TVAL}_EL0
-         * accesses trapping to EL2 (SYSREG_MAP_REFLECT ->
-         * hv_timer_reflect_guest_rearm()) so m1n1 observes TimerDxe's final
-         * unmasked ENABLE write (latching mu_timer_ready) and every subsequent
-         * Mu/Windows deadline rearm. Keep EL1PCTEN set so CNTPCT_EL0 reads run
-         * natively, and explicitly clear EL1PTEN so an iBoot-inherited bit
-         * cannot bypass reflection. Under VHE (E2H=1), EL2's own host tick
-         * accesses CNTHP_EL2 via CNTP_EL0 and is unaffected by EL1PTEN.
-         */
         msr(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT | CNTHCTL_EL1PCTEN);
 #else
-        // VHE uses the EL1 physical-timer view for the host tick.  Do not
-        // depend on EL1PTEN being inherited from iBoot across a soft reboot.
         reg_set(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT |
                                  CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
 #endif
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
     } else {
         printf("HV: No ECV supported\n");
-        // Enable the physical timer for EL1.
-        if (chip_id == T8142) {
-            /*
-             * The native EL1 CNTPCT view is frozen on T8142.  Keep physical
-             * timer programming available, but trap physical-counter reads so
-             * hv_exc can return the advancing EL2 architectural counter.
-             */
-            /*
-             * Trap both the physical counter and the EL1 physical-timer
-             * programming interface on T8142.  Leaving EL1PTEN set lets Mu's
-             * TimerDxe arm CNTP_CTL_EL0 without passing through
-             * hv_timer_reflect_guest_rearm().  m1n1 then never observes the
-             * final unmasked ENABLE write, mu_timer_ready remains false, and
-             * the first expired CNTP interrupt becomes a permanent EL2 FIQ
-             * storm before Mu can execute its next instruction.
-             *
-             * The trapped CNTP_{CTL,CVAL,TVAL}_EL0 cases below map to the EL02
-             * bank and complete the native-AIC software-IRQ handshake; the
-             * trapped CNTPCT_EL0 case supplies the advancing Apple counter
-             * alias.  No EL1 physical-timer permission is needed here.
-             */
+        if (caps->trap_el1_cntpct && caps->trap_el1_cntp_timer) {
             msr(CNTHCTL_EL2, 0);
-            printf("HV: T8142: trapping EL1 CNTP timer and counter accesses for reflection\n");
-        } else if (chip_id == T8152) {
-            /*
-             * Same reason as T8142 above, without the counter half: the EL1
-             * counter view advances on T8152 (Mu's delay loops ran on it in the
-             * first M2 run), so EL1PCTEN stays set and only EL1PTEN is cleared.
-             * Under HCR_EL2.E2H=1 that bit traps EL0/EL1 CNTP_CTL/CVAL/TVAL
-             * (Arm ARM, CNTHCTL_EL2).  With it set, the first M2 run's TimerDxe
-             * armed CNTP untrapped, mu_timer_ready never latched ("waiting for
-             * timer handler on CPU 6" with no "Mu timer handler ready"), and the
-             * guest's serial stopped mid line after that (10 ms timer period; an
-             * EL2 FIQ storm is the inferred cause, not observed).  The trapped
-             * accesses go to the EL02 bank through SYSREG_MAP_REFLECT in
-             * hv_handle_msr_unlocked().
-             */
+            printf("HV: %s: trapping EL1 CNTP timer and counter accesses for reflection\n",
+                   caps->name);
+        } else if (caps->trap_el1_cntp_timer) {
             msr(CNTHCTL_EL2, CNTHCTL_EL1PCTEN);
-            printf("HV: T8152: trapping EL1 CNTP timer accesses for reflection\n");
+            printf("HV: %s: trapping EL1 CNTP timer accesses for reflection\n", caps->name);
         } else {
             msr(CNTHCTL_EL2, CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
         }
 
-        /*
-         * T8142 secondaries get the one-second liveness tick that every user
-         * of this interval assumes (HV_WFI_WAKE_RATE, the Fast-IPI retry and
-         * rendezvous comments, the tick-deadline design and its replay).
-         *
-         * Copying hv_tick_interval here captured HV_TICK_RATE, because
-         * hv_start() lowers only the primary to HV_SLOW_TICK_RATE afterwards.
-         * The first held guest WFI arms CNTHP on a secondary and every expiry
-         * re-arms it, so each non-boot CPU took a host FIQ every 200 us, busy
-         * or idle -- 5000 EL2 entries a second where the boot CPU took one.
-         * A held WFI still wakes within HV_WFI_WAKE_RATE.
-         */
         hv_secondary_tick_interval =
-            chip_id == T8142 ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
+            caps->slow_primary_tick ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
     }
 
-    if (chip_id == T8152 && !hv_fast_ipi()) {
+    if (caps->allows_no_fast_ipi && !hv_fast_ipi()) {
         /* Polling IPI path: every guest CPU re-enters EL2 at least once a millisecond. */
         u64 poll = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
         if (hv_secondary_tick_interval > poll)
             hv_secondary_tick_interval = poll;
-        printf("HV: T8152: no Fast IPI; polling guest IPIs at %u Hz on every CPU\n",
-               HV_WFI_WAKE_RATE);
-    } else if (chip_id == T8152) {
-        printf("HV: T8152: kicking guest CPUs with Fast IPIs (measured, launcher opted in)\n");
+        printf("HV: %s: no Fast IPI; polling guest IPIs at %u Hz on every CPU\n",
+               caps->name, HV_WFI_WAKE_RATE);
+    } else if (caps->allows_no_fast_ipi) {
+        printf("HV: %s: kicking guest CPUs with Fast IPIs (measured, launcher opted in)\n",
+               caps->name);
     }
 
     hv_configure_guest_wfi_mode();
@@ -1517,31 +1434,32 @@ static u32 hv_fb_paused;
 
 u64 hv_fb_shadow_ctl(u64 action)
 {
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
     u32 prev = __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
 
     if (action == HV_FB_SHADOW_CTL_PAUSE) {
         if (__atomic_exchange_n(&hv_fb_paused, 1, __ATOMIC_RELAXED) == 0) {
             printf("HV: fb shadow conversion paused (DCP direct scanout active)\n");
-            if (chip_id == T6031) {
+            if (caps->lower_tick_when_fb_paused) {
                 u64 slow = mrs(CNTFRQ_EL0) / HV_WINDOWS_IDLE_TICK_RATE;
                 __atomic_store_n(&hv_tick_interval, slow, __ATOMIC_RELEASE);
-                printf("HV: T6031: primary host tick lowered to %u Hz\n",
-                       HV_WINDOWS_IDLE_TICK_RATE);
+                printf("HV: %s: primary host tick lowered to %u Hz\n",
+                       caps->name, HV_WINDOWS_IDLE_TICK_RATE);
             }
         }
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
         if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0) {
-            if (chip_id == T6031) {
+            if (caps->lower_tick_when_fb_paused) {
                 __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / HV_TICK_RATE,
                                  __ATOMIC_RELEASE);
             }
             printf("HV: fb shadow conversion resumed\n");
         }
     } else if (action == HV_FB_SHADOW_CTL_QUERY_CAPS) {
-        u64 caps = HV_AURA_CAP_VALID;
-        if (chip_id == T6031 && cpu_features->apple_sysregs_unlocked)
-            caps |= HV_AURA_CAP_DEEP_WFI;
-        return caps;
+        u64 out_caps = HV_AURA_CAP_VALID;
+        if (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked)
+            out_caps |= HV_AURA_CAP_DEEP_WFI;
+        return out_caps;
     }
     return prev;
 }
@@ -1714,7 +1632,7 @@ bool hv_fb_shadow_contains(u64 pa)
 /* Apply the explicit E boot state once, before any device handoff of guest entry. */
 static bool hv_windows_apply_ecpu(void)
 {
-    if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && chip_id == T6031 && board_id == 0x46) {
+    if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && hv_soc_caps_get()->supports_t6031_boot_dvfs) {
         if (hv_windows_ecpu_attempted)
             return false;
         hv_windows_ecpu_attempted = true;
@@ -1765,7 +1683,7 @@ static bool hv_windows_apply_ecpu(void)
  */
 static void hv_t8152_quiesce_guest_vtimer(bool primary)
 {
-    if (chip_id != T8152)
+    if (!hv_soc_caps_get()->quiesce_guest_vtimer)
         return;
     u64 was = mrs(SYS_CNTV_CTL_EL02);
     u64 was_cval = mrs(SYS_CNTV_CVAL_EL02);
@@ -1874,9 +1792,9 @@ static int hv_start_session(void *entry, u64 regs[4])
      * when Port 2 is guest-owned (not carrying the Aura USB proxy) so guest
      * AppleTypeC can apply tunable_ATC0AXI2AF without colliding with GICD.
      */
-    if ((chip_id == T6031 || chip_id == T6034) && uartproxy_iodev != (IODEV_USB0 + 2)) {
+    if (hv_soc_caps_get()->alias_port2_axi2af && uartproxy_iodev != (IODEV_USB0 + 2)) {
         if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
-            printf("HV: WARNING: failed to alias T6031 atc-phy2 axi2af at 0xF00100000\n");
+            printf("HV: WARNING: failed to alias atc-phy2 axi2af at 0xF00100000\n");
     }
 #endif
 
@@ -1943,16 +1861,9 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_vgicv3_init_list_registers();
 #endif
 
-    if (chip_id == T8142 && cpu_features->counter_redirect) {
-        /*
-         * The J813 launcher supplies Mu as a raw FD, so run_guest.py does not
-         * apply its Mach-O counter-redirect setup.  T8142 still needs the
-         * architectural counter redirect disabled here.  M3-class chips (such
-         * as T6031) advertise CNTFRQ_EL0 = 1 GHz and run with AGTCNTRDIR = 0
-         * from chickens.c so CNTPCT/CNTP match CNTFRQ_EL0; setting
-         * AGTCNTRDIR_DISABLE on M3 drops the counter to 24 MHz (41.67x slower
-         * than CNTFRQ_EL0).
-         */
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (caps->disable_counter_redirect && cpu_features->counter_redirect) {
         msr(SYS_IMP_APL_AGTCNTRDIR_EL1, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
         sysop("isb");
@@ -1968,16 +1879,9 @@ static int hv_start_session(void *entry, u64 regs[4])
     }
 
     printf("HV: Timer state CNTHCTL_EL2=0x%lx HCR_EL2=0x%lx\n", mrs(CNTHCTL_EL2), mrs(HCR_EL2));
-    if (chip_id == T8142) {
+    if (caps->slow_primary_tick) {
         hv_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
-        /*
-         * The installed USB-proxy path can leave uart0 clock-gated on J813, so
-         * hv_tick() suppresses virtual-UART/AIC polling until Mu's TimerDxe
-         * readiness edge. The remaining tick body is safe and load-bearing:
-         * it services the USB proxy and gives EL2 a bounded rendezvous point
-         * even when firmware spins without taking another exception.
-         */
-        printf("HV: T8142: arming safe primary EL2 liveness tick\n");
+        printf("HV: %s: arming safe primary EL2 liveness tick\n", caps->name);
         hv_arm_tick(false);
     } else {
         printf("HV: Arming primary host tick\n");
@@ -1987,19 +1891,11 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_want_cpu = -1;
     hv_cpus_in_guest = BIT(smp_id());
 
-    u64 adt_base;
-    if (chip_id == T8103 || chip_id == T8112)
-        adt_base = ADT_EL2_36_BIT;
-    else
-        adt_base = ADT_EL2_42_BIT;
+    u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
 
-    // map the address of the (EL2) ADT to a fixed location so EL1 can patch it.
-    // Not on T8152: that would be aura's unfiltered live ADT (QSPI, NVRAM, i2c,
-    // audio, AOP, ADMAC nodes included).  The J804 Mu reads only its own copy of
-    // the filtered guest ADT (PcdAdtPointer, from boot_args), never this alias.
     u64 adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
     int adt_mapped = 0;
-    if (chip_id != T8152)
+    if (caps->map_el2_adt_alias)
         adt_mapped = hv_map_hw(adt_base, (u64)adt, adt_size);
     if (adt_mapped < 0) {
         printf("HV: cannot map the Mu ADT alias\n");
@@ -2009,37 +1905,27 @@ static int hv_start_session(void *entry, u64 regs[4])
     }
 
     /* T8152: last check of everything the guest can reach, then enter. */
-    if (chip_id == T8152 && (hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
-                                             hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
-                             hv_ahci_verify() < 0 || hv_input_verify() < 0 ||
-                             hv_scanout_verify() < 0)) {
-        msr(CNTP_CTL_EL0, 0); /* the primary host tick armed above */
+    if (caps->needs_t8152_preflight &&
+        (hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
+                         hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
+         hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0)) {
+        hv_host_timer_write_ctl(0); /* the primary host tick armed above */
         hv_cpus_in_guest = 0;
         hv_windows_mtp_stop();
         hv_windows_quarantine();
         return -1;
     }
 
-    /*
-     * TEE ACPI Profile 4.6.3 requires a TPM's Error, Cancel and Start bits to
-     * be clear when firmware hands control to the OS. No-op unless a CRB was
-     * mapped, so this is unconditional rather than gated on a flag nobody
-     * would remember to set.
-     */
-
     hv_t8152_quiesce_guest_vtimer(true);
-    /* D1: from here the disk store is RUNNING until a PSCI exit seals it. */
     hv_ahci_guest_entered();
-    /* I0: from here the host feed is parsed on the tick (state only until the driver enables). */
     hv_input_guest_entered();
-    /* G6-S: the vblank clock starts at entry. */
     hv_scanout_guest_entered();
-    /* The EL2 fatal report (hv_fatal.h) speaks only while a T8152 guest is entered. */
-    hv_fatal_armed = chip_id == T8152;
-    if (chip_id == T6031 && hv_tick_cpu_req == -1 && boot_cpu_idx != 3 && smp_is_alive(3)) {
-        hv_tick_cpu_req = 3;
-        printf("HV: T6031: offloading host tick to E-core CPU 3 once online (boot CPU %d)\n",
-               boot_cpu_idx);
+    hv_fatal_armed = caps->arm_hv_fatal;
+    if (caps->preferred_tick_cpu >= 0 && hv_tick_cpu_req == -1 &&
+        boot_cpu_idx != caps->preferred_tick_cpu && smp_is_alive(caps->preferred_tick_cpu)) {
+        hv_tick_cpu_req = caps->preferred_tick_cpu;
+        printf("HV: %s: offloading host tick to E-core CPU %d once online (boot CPU %d)\n",
+               caps->name, hv_tick_cpu_req, boot_cpu_idx);
     }
     hv_tick_cpu_last = -1;
     if (hv_tick_cpu_req >= 0 && hv_tick_cpu_req != boot_cpu_idx)
@@ -2053,7 +1939,9 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     hv_nv2_cpu_arm();
     hv_pmccntr_fastpath_enabled =
-        (chip_id == T6031 && cpu_features->apple_sysregs_unlocked && !hv_nv2_cpu_armed()) ? 1 : 0;
+        (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked && !hv_nv2_cpu_armed())
+            ? 1
+            : 0;
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     hv_pmccntr_fastpath_enabled = 0;
 
@@ -2099,8 +1987,9 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     // this note.
     //
     hv_write_hcr(info->hcr);
-    if (chip_id == T8152 && (mrs(HCR_EL2) & (HCR_TWI | HCR_TWE)) != (HCR_TWI | HCR_TWE))
-        hv_safe_reset("T8152 secondary without HCR_EL2.TWI/TWE");
+    if (hv_soc_caps_get()->require_wfi_wfe_trap &&
+        (mrs(HCR_EL2) & (HCR_TWI | HCR_TWE)) != (HCR_TWI | HCR_TWE))
+        hv_safe_reset("secondary without HCR_EL2.TWI/TWE");
     if (cpu_features->apple_sysregs_unlocked)
         msr(HACR_EL2, info->hacr);
     msr(VTCR_EL2, info->vtcr);
@@ -2146,8 +2035,9 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     if (gxf_enabled())
         gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
 
-    if (chip_id == T8142)
-        printf("HV: T8142: deferring secondary EL2 host tick during Mu/NVMe bring-up\n");
+    if (hv_soc_caps_get()->defer_secondary_tick)
+        printf("HV: %s: deferring secondary EL2 host tick during Mu/NVMe bring-up\n",
+               hv_soc_caps_get()->name);
     else
         hv_arm_tick(true);
     if (arm_nv2)
@@ -2588,17 +2478,17 @@ void hv_set_elr(u64 val)
  */
 void hv_arm_wfi_wake(void)
 {
-    if (chip_id == T8142) {
+    if (hv_host_timer_uses_cnthp()) {
         int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
         u64 interval = smp_id() == primary ? hv_tick_interval : hv_secondary_tick_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
-        msr(SYS_CNTHP_TVAL_EL2, hv_tick_deadline_delay(state, now, hv_wfi_wake_interval));
-        msr(SYS_CNTHP_CTL_EL2, CNTx_CTL_ENABLE);
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, hv_wfi_wake_interval));
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
-        msr(CNTP_TVAL_EL0, hv_wfi_wake_interval);
-        msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
+        hv_host_timer_write_tval(hv_wfi_wake_interval);
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     }
 }
 
@@ -2607,41 +2497,32 @@ void hv_arm_tick(bool secondary)
     u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
     u64 interval = secondary ? hv_secondary_tick_interval : primary_interval;
 
-    /*
-     * T8142 faults on direct CNTP_*_EL0 accesses from the VHE host context.
-     * Keep CNTP_*_EL02 exclusively for the guest and use the EL2 physical
-     * timer for m1n1's own periodic tick on this generation.
-     */
-    if (chip_id == T8142) {
+    if (hv_host_timer_uses_cnthp()) {
         int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
         bool is_secondary = smp_id() != primary;
         interval = is_secondary ? hv_secondary_tick_interval : primary_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
-        /* Secondary ticks provide liveness only; primary completion is in hv_tick(). */
         if (is_secondary)
             hv_tick_deadline_complete(state, now);
-        msr(SYS_CNTHP_TVAL_EL2, hv_tick_deadline_delay(state, now, interval));
-        msr(SYS_CNTHP_CTL_EL2, CNTx_CTL_ENABLE);
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, interval));
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
-        msr(CNTP_TVAL_EL0, interval);
-        msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
+        hv_host_timer_write_tval(interval);
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     }
 }
 
 bool hv_mask_pending_tick(void)
 {
-    u64 ctl = chip_id == T8142 ? mrs(SYS_CNTHP_CTL_EL2) : mrs(CNTP_CTL_EL0);
+    u64 ctl = hv_host_timer_read_ctl();
 
     if (ctl != (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE))
         return false;
 
     ctl = CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE;
-    if (chip_id == T8142)
-        msr(SYS_CNTHP_CTL_EL2, ctl);
-    else
-        msr(CNTP_CTL_EL0, ctl);
+    hv_host_timer_write_ctl(ctl);
     /* Synchronize the IMASK write so ISR_EL1.F reflects the cleared timer FIQ immediately. */
     sysop("isb");
 
@@ -2754,7 +2635,8 @@ static void hv_tick_host_io(struct exc_info *ctx)
     }
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /* Preserve the existing Mu/Windows readiness condition on every I/O service. */
-    if (chip_id != T8142 || hv_native_aic_mu_timer_active() || hv_native_aic_windows_active())
+    if (!hv_host_timer_uses_cnthp() || hv_native_aic_mu_timer_active() ||
+        hv_native_aic_windows_active())
 #endif
         hv_vuart_poll();
 }
@@ -2798,7 +2680,7 @@ static void hv_status_tick(void)
 void hv_tick(struct exc_info *ctx)
 {
     struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
-    if (chip_id == T8142) {
+    if (hv_host_timer_uses_cnthp()) {
         u64 now = hv_host_counter();
         hv_tick_deadline_init(state, now, hv_tick_interval);
         if (!hv_tick_deadline_due(state, now)) {
@@ -2883,6 +2765,6 @@ void hv_tick(struct exc_info *ctx)
      */
     hv_input_poll();
     hv_fatal_stage(HV_FATAL_STAGE_DONE);
-    if (chip_id == T8142)
+    if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());
 }

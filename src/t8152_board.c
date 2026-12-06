@@ -22,7 +22,7 @@
  * SD reader and internal PCIe are set up the same way.
  */
 
-#include "j873.h"
+#include "t8152_board.h"
 #include "adt.h"
 #include "adt_gpio.h"
 #include "malloc.h"
@@ -370,7 +370,7 @@ void j873_usb_wake_hpms(void)
  * (port 3) and whether j804_usb_prep() left that port in host mode.  Read only; usb-drd0, the
  * proxy's port, is not in j804_usb[] and is refused.
  */
-int j804_usb_port_state(int port, struct j804_usb_port *out)
+int t8152_usb_port_state(int port, struct t8152_usb_port *out)
 {
     if (chip_id != T8152 || board_id != 0x22 || (port != 1 && port != 3) || !out)
         return -1;
