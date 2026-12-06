@@ -1265,7 +1265,7 @@ static int dt_check_trial_esp(void)
 }
 
 /*
- * Hibernation layout (T6040, config line hib=1).
+ * Hibernation layout (T6040 and T8142, config line hib=1).
  *
  * A hibernation image restores every page Linux saved to the frame it came from, so the boot that
  * resumes it must give Linux the same RAM and keep the same ranges from it. Without hib=1 they
@@ -1283,17 +1283,24 @@ static int dt_check_trial_esp(void)
  * AOP log). Linux maps at most 2 MiB of device tree. /chosen/aura,hibernate-layout holds the start
  * of RAM and the fixed end, /chosen/aura,hibernate-dt the slot.
  *
- * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM. iBoot puts the boot object
- * 16 to 48 MiB above that (ctxr_exec.c: its first virtual address is 16 MiB into a 32 MiB block,
- * and the slide moves it by less than 32 MiB); the 28 placements seen on the J616s, rover and EL2
- * objects alike, were all in that range, two of them at its lowest. The padded Stage 1 arms CTXR_D
- * 146 MiB above its base, iBoot places SEPFW, the boot arguments and the CTXR_A-C pages after it,
- * and Stage 1's heap with the staged Stage 2, then this stage's heap, follow: on the EL2 boots this
- * stage's heap was 241 MiB above the object when the tree was allocated, so at most 289 MiB above
- * the start for the highest object. The slot leaves 31 MiB above that. The heap span is the rover
- * one, which held the kernel and the initramfs as well. Anything iBoot or aura placed that is not
- * below the slot, or a fixed range that meets a range iBoot or the firmware owns, refuses the
- * layout: kboot says why and boots without it, and Linux then refuses to hibernate.
+ * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM on T6040, and
+ * HIB_T8142_OBJECT_REGION on T8142. iBoot puts the boot object 16 to 48 MiB above that
+ * (ctxr_exec.c: its first virtual address is 16 MiB into a 32 MiB block, and the slide moves it by
+ * less than 32 MiB); the 28 placements seen on the J616s, rover and EL2 objects alike, were all in
+ * that range, two of them at its lowest. The padded Stage 1 arms CTXR_D 146 MiB above its base,
+ * iBoot places SEPFW, the boot arguments and the CTXR_A-C pages after it, and Stage 1's heap with
+ * the staged Stage 2, then this stage's heap, follow: on the J616s EL2 boots this stage's heap was
+ * 241 MiB above the object when the tree was allocated, so at most 289 MiB above the start for the
+ * highest object. The T6040 slot leaves 31 MiB above that.
+ *
+ * On T8142 (J815/J813), ADT carveout region-id-45 spans [lo, lo + 512 MiB), region-id-353 wraps
+ * region-id-45 from phys_base, and region-id-46 starts at lo + 512 MiB. Placing the slot at
+ * lo + 432 MiB with an 80 MiB heap span ends the kept range flush at region-id-45's upper bound
+ * while leaving room below the slot for both the U-Boot chain and direct boot= (which stages the
+ * kernel image and initramfs in heapblock before kboot_prepare_dt()). Region 45's exact extent is
+ * checked against the ADT on every boot. Anything iBoot or aura placed that is not below the slot,
+ * or a fixed range that meets a range iBoot or the firmware owns, refuses the layout: kboot says
+ * why and boots without it, and Linux then refuses to hibernate.
  *
  * Where iBoot loads the object is not aura's to fix, and the CTXR exec window above aura's slot
  * moves with it. The restored kernel runs from the pages it was saved from, so hib=1 asks
@@ -1302,10 +1309,13 @@ static int dt_check_trial_esp(void)
  * mailbox) still moves with the object: Linux uses the release addresses only when it starts, and
  * a restored kernel reads the mailbox of the boot it runs on from the tree in the slot.
  */
-#define HIB_RAM_ALIGN     SZ_32M
-#define HIB_OBJECT_REGION (320 * SZ_1M)
-#define HIB_HEAP_SPAN     (128 * SZ_1M)
-#define HIB_DT_SLOT       (2 * SZ_1M)
+#define HIB_RAM_ALIGN           SZ_32M
+#define HIB_OBJECT_REGION       (320 * SZ_1M)
+#define HIB_HEAP_SPAN           (128 * SZ_1M)
+#define HIB_T8142_OBJECT_REGION (432 * SZ_1M)
+#define HIB_T8142_HEAP_SPAN     (80 * SZ_1M)
+#define HIB_T8142_REGION45_SIZE (512 * SZ_1M)
+#define HIB_DT_SLOT             (2 * SZ_1M)
 /* What aura may still allocate after the last check, as in the rover layout */
 #define HIB_HEAP_MARGIN (8 * SZ_1M)
 
@@ -1315,11 +1325,18 @@ static u64 hib_dt_base, hib_heap_base, hib_heap_end;
 /* The CTXR exec window inside the kept range, which the OS owns; empty without one */
 static u64 hib_window_base, hib_window_end;
 
+static bool hib_chip_supported(void)
+{
+    return chip_id == T6040 || chip_id == T8142;
+}
+
 void kboot_request_hibernate_layout(bool on)
 {
     hib_requested = on;
-    /* The layout is only known for T6040; another chip keeps the window it always had. */
-    ctxr_exec_request_fixed_window(on && chip_id == T6040);
+    /*
+     * The layout is only known for T6040 and T8142; another chip keeps the window it always had.
+     */
+    ctxr_exec_request_fixed_window(on && hib_chip_supported());
 }
 
 /* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
@@ -1384,9 +1401,13 @@ static bool hib_fixed_range_taken(u64 start, u64 end)
             if (prop->size != sizeof(r))
                 continue;
             memcpy(r, prop->value, sizeof(r));
-            /* Region 24 is the usable RAM itself, region 45 the one iBoot loads the object in */
+            /*
+             * Region 24 is the usable RAM itself, region 45 the one iBoot loads the object in;
+             * on T8142 region 353 wraps region 45 from the start of RAM.
+             */
             if (!r[1] || r[0] > UINT64_MAX - r[1] ||
-                (m && (!strcmp(prop->name, "region-id-24") || !strcmp(prop->name, "region-id-45"))))
+                (m && (!strcmp(prop->name, "region-id-24") || !strcmp(prop->name, "region-id-45") ||
+                       (chip_id == T8142 && !strcmp(prop->name, "region-id-353")))))
                 continue;
             if (r[0] < end && r[0] + r[1] > start) {
                 printf("hib: the fixed range meets ADT %s/%s [0x%lx, 0x%lx)\n", maps[m], prop->name,
@@ -1398,21 +1419,50 @@ static bool hib_fixed_range_taken(u64 start, u64 end)
     return false;
 }
 
+/* Verify T8142's ADT carveout region-id-45 spans [lo, lo + 512 MiB) before using +432/+80 MiB. */
+static const char *hib_t8142_region45(u64 lo)
+{
+    int node = adt_path_offset(adt, "/chosen/carveout-memory-map");
+
+    if (node < 0)
+        return "ADT /chosen/carveout-memory-map not found";
+    ADT_FOREACH_PROPERTY(adt, node, prop)
+    {
+        u64 r[2];
+
+        if (strcmp(prop->name, "region-id-45") != 0 || prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (r[0] != lo || r[1] != HIB_T8142_REGION45_SIZE)
+            return "T8142: ADT carveout region-id-45 does not match [lo, lo + 512 MiB)";
+        return NULL;
+    }
+    return "T8142: ADT carveout region-id-45 not found";
+}
+
 /* Why this boot can't have the fixed layout, or NULL with it computed. Changes nothing. */
 static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *window_end)
 {
     u64 ram = cur_boot_args.phys_base, size = cur_boot_args.mem_size;
     u64 lo, base, top, win = 0, win_size = 0;
+    u64 region = chip_id == T8142 ? HIB_T8142_OBJECT_REGION : HIB_OBJECT_REGION;
+    u64 span = chip_id == T8142 ? HIB_T8142_HEAP_SPAN : HIB_HEAP_SPAN;
+    const char *why;
 
-    if (chip_id != T6040)
-        return "the fixed layout is only known for T6040";
+    if (!hib_chip_supported())
+        return "the fixed layout is only known for T6040 and T8142";
     if (!size || ram > UINT64_MAX - size)
         return "invalid RAM extent";
     lo = ALIGN_UP(ram, HIB_RAM_ALIGN);
-    if (lo < ram || lo - ram > size || size - (lo - ram) < HIB_OBJECT_REGION + HIB_HEAP_SPAN)
+    if (lo < ram || lo - ram > size || size - (lo - ram) < region + span)
         return "too little RAM";
-    base = lo + HIB_OBJECT_REGION;
-    top = base + HIB_HEAP_SPAN;
+    base = lo + region;
+    top = base + span;
+    if (chip_id == T8142) {
+        why = hib_t8142_region45(lo);
+        if (why)
+            return why;
+    }
     if (ctxr_exec_window(&win, &win_size) && (win <= ram || win > base || win_size > base - win))
         return "the CTXR exec window is not below the fixed slot";
     if (win_size && !ctxr_exec_window_is_fixed())
