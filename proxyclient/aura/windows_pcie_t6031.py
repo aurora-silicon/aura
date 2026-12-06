@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: MIT
+"""T6031 (J516c) apcie0 PCIe rail power-on and NWH2 v2 DART handoff."""
+import struct
+import zlib
+
+from .windows import require
+
+def prepare_j516c_pcie_power(hv):
+    """Power on T6031/J516c Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
+    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+        return None
+    require(hv.windows_pcie == "j516c-v1",
+            "unsupported J516c PCIe handoff profile")
+    import time
+    from .fw.smc import SMCClient
+
+    p = hv.p
+    u = hv.u
+    adt = u.adt
+    p.get_exc_count()  # clear any benign pre-existing exception count before SMCClient MMIO
+    smc = SMCClient(u, adt["/arm-io/smc"].get_reg(0)[0])
+    smc.start()
+    try:
+        smc.start_ep(0x20)
+        for key in ("gP13", "gP19"):
+            smc.smcep.write(key, struct.pack("<I", 0x01000001))
+    finally:
+        smc.stop()
+    time.sleep(0.10)  # Tpvperl >= 100 ms
+    return True
+
+
+def prepare_j516c_pcie_handoff(hv):
+    """Bring up T6031/J516c apcie0 (BCM4388 Wi-Fi/BT + GL9755 SDXC) and install NWH2 v2 DART handoff.
+
+    Runs after hv.init() because hv_init() unconditionally calls pcie_shutdown().
+    SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
+    """
+    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+        return None
+    require(hv.windows_pcie == "j516c-v1",
+            "unsupported J516c PCIe handoff profile")
+    import time
+    import zlib
+
+    p = hv.p
+    u = hv.u
+    adt = u.adt
+    ba = u.ba
+    p.get_exc_count()
+    apcie = adt["/arm-io/apcie0"]
+    ecam = apcie.get_reg(0)[0]
+    gpio0 = adt["/arm-io/gpio0"].get_reg(0)[0]
+    port0_base, port0_phy = apcie.get_reg(8)[0], apcie.get_reg(10)[0]
+    port1_base, port1_phy = apcie.get_reg(13)[0], apcie.get_reg(15)[0]
+    dart0_base = adt["/arm-io/dart-apcie0"].get_reg(0)[0]
+    dart1_base = adt["/arm-io/dart-apcie1"].get_reg(0)[0]
+    require(dart0_base == 0x594000000 and dart1_base == 0x595000000,
+            f"unexpected T6031 DART bases: dart0={dart0_base:#x} dart1={dart1_base:#x}")
+
+    # 1. Initialize apcie0 root complex and PHYs (after hv.init()'s pcie_shutdown()).
+    require(p.pcie_init() == 0, "p.pcie_init() failed for J516c apcie0")
+
+    def _gpio_set_out(pin, level):
+        addr = gpio0 + 4 * pin
+        v = (p.read32(addr) & ~0xF) | (1 << 1) | (1 if level else 0)
+        p.write32(addr, v)
+
+    def _program_port_msi(pbase):
+        p.write32(pbase + 0x16c, 0xfffff000)
+        p.write32(pbase + 0x170, 0x0)
+        for vec in range(32):
+            p.write32(pbase + 0x3800 + 4 * vec, 0x80000000 | vec)
+        require(p.read32(pbase + 0x16c) == 0xfffff000 and p.read32(pbase + 0x170) == 0,
+                f"MSI doorbell readback mismatch on port {pbase:#x}")
+        for vec in range(32):
+            require(p.read32(pbase + 0x3800 + 4 * vec) == (0x80000000 | vec),
+                    f"MSIMAP[{vec}] readback mismatch on port {pbase:#x}")
+        p.set32(pbase + 0x124, 0x1)
+        require((p.read32(pbase + 0x124) & 0x1) != 0,
+                f"MSICFG enable readback mismatch on port {pbase:#x}")
+        p.write32(pbase + 0x100, 0x60)  # W1C MSI_ERR | MSI_BAD_DATA
+
+    # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on ports 0 and 1.
+    port_results = {}
+    for idx, pbase, pphy, pin in (
+        (0, port0_base, port0_phy, 4),
+        (1, port1_base, port1_phy, 5),
+    ):
+        _gpio_set_out(pin, False)
+        time.sleep(0.001)
+        p.set32(pbase + 0x82c, 1)  # APCIE_T602X_PORT_RESET_DIS
+        _gpio_set_out(pin, True)
+        time.sleep(0.11)  # perst-to-config >= 100 ms
+        p.set32(pphy + 0x0, 1 << 30)  # REFCLKCGEN
+        p.write32(pbase + 0x80, 1)  # LTSSMCTL_START
+        ls = 0
+        for _ in range(50):
+            ls = p.read32(pbase + 0x208)
+            if ls & 1:
+                break
+            time.sleep(0.01)
+        link_up = bool(ls & 1)
+        endpoints = []
+        if link_up:
+            rc = ecam + (idx << 15)
+            sec = idx + 1
+            bus_val = (p.read32(rc + 0x18) & 0xff000000) | (sec << 16) | (sec << 8)
+            p.write32(rc + 0x18, bus_val)
+            for fn in range(4):
+                ep = ecam + (sec << 20) + (fn << 12)
+                vid = p.read32(ep)
+                if vid != 0xffffffff:
+                    cmd = p.read32(ep + 0x04) & 0xffff
+                    endpoints.append({"bdf": f"{sec:02x}:00.{fn}", "id": hex(vid), "cmd": hex(cmd)})
+        port_results[f"port{idx}"] = {"link_up": link_up, "linksts": hex(ls), "endpoints": endpoints}
+
+    require(port_results["port0"]["link_up"],
+            f"J516c apcie0 port 0 (BCM4388) link failed to train: {port_results['port0']}")
+    ep0_id = p.read32(ecam + (1 << 20))
+    ep1_id = p.read32(ecam + (1 << 20) + (1 << 12))
+    ep0_cmd = p.read32(ecam + (1 << 20) + 4) & 0xffff
+    ep1_cmd = p.read32(ecam + (1 << 20) + (1 << 12) + 4) & 0xffff
+    require(ep0_id == 0x443414e4 and ep1_id == 0x5f7214e4,
+            f"unexpected BCM4388 endpoint IDs: fn0={ep0_id:#x} fn1={ep1_id:#x}")
+    require((ep0_cmd & 4) == 0 and (ep1_cmd & 4) == 0,
+            f"BCM4388 already bus-mastering: fn0_cmd={ep0_cmd:#x} fn1_cmd={ep1_cmd:#x}")
+
+    # 4. Port 1 (GL9755 SDXC): quiesce dart-apcie1 SID 1 (clear T6031 reset TCR=0x701),
+    #    program RID2SID[0] for 02:00.0 -> SID 1, and arm MSI decoder.
+    p.write32(dart1_base + 0xc20, 1 << 1)  # DISABLE_STREAMS SID 1
+    p.write32(dart1_base + 0x1004, 0)      # TCR(1) = 0
+    p.write32(dart1_base + 0x1404, 0)      # TTBR(1) = 0
+    p.write32(dart1_base + 0x80, 0x101)    # TLB flush SID 1
+    for _ in range(1000):
+        if (p.read32(dart1_base + 0x80) & 0x80000000) == 0:
+            break
+    require(p.read32(dart1_base + 0x1004) == 0 and p.read32(dart1_base + 0x1404) == 0,
+            "dart-apcie1 SID 1 failed to quiesce")
+    p.write32(port1_base + 0x3000, 0x80010200)  # VALID | SID=1 | RID=02:00.0
+    require(p.read32(port1_base + 0x3000) == 0x80010200, "port 1 RID2SID[0] readback mismatch")
+    _program_port_msi(port1_base)
+
+    # 5. Port 0 (BCM4388): derive canonical 64-KiB reservation at top of DRAM, verify free,
+    #    install NWH2 ABI v2 page tables + descriptor, flush to DRAM, arm dart-apcie0 SID 1,
+    #    program RID2SID[0..1], and arm port 0 MSI decoder.
+    phys_top = (ba.phys_base & ~0xffffffff) + ba.mem_size_actual
+    guest_top = ba.phys_base + ba.mem_size
+    rsv_size = 0x10000
+    rsv_base = (phys_top - rsv_size) & ~0x3fff
+    require(rsv_base >= guest_top + 0x4000 and rsv_base + rsv_size <= phys_top,
+            f"wireless reservation {rsv_base:#x}+{rsv_size:#x} out of bounds (guest_top={guest_top:#x} phys_top={phys_top:#x})")
+
+    # Verify no overlap with /defaults pmap-io-ranges.
+    pmap = getattr(adt["/defaults"], "pmap_io_ranges", None)
+    require(pmap is not None, "/defaults pmap-io-ranges missing; cannot prove reservation free")
+    if isinstance(pmap, bytes):
+        for off in range(0, len(pmap), 24):
+            rb, rs, _, _ = struct.unpack_from("<QQII", pmap, off)
+            require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
+                    f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps pmap-io-range {rb:#x}+{rs:#x}")
+    else:
+        for entry in pmap:
+            rb, rs = entry.addr, entry.size
+            require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
+                    f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps pmap-io-range {rb:#x}+{rs:#x}")
+
+    # Verify dart-apcie0 parameters and quiescence (on T6031 reset TCR1=0x701 with EN=0 and TTBR1.VALID=0).
+    p1 = p.read32(dart0_base + 0x000)
+    p3 = p.read32(dart0_base + 0x008)
+    p4 = p.read32(dart0_base + 0x00c)
+    require(((p1 >> 24) & 0xf) == 14 and 14 <= ((p3 >> 24) & 0x3f) <= 63 and (p4 & 0x1ff) > 1,
+            f"unexpected dart-apcie0 params: p1={p1:#x} p3={p3:#x} p4={p4:#x}")
+    require((p.read32(dart0_base + 0x200) & 1) == 0, "dart-apcie0 is locked")
+    require((p.read32(dart0_base + 0x080) & 0x80000000) == 0, "dart-apcie0 TLB busy")
+    require((p.read32(dart0_base + 0x1404) & 1) == 0 and (p.read32(dart0_base + 0xc00) & 2) == 0,
+            "dart-apcie0 SID 1 is already live")
+    require((p.read32(dart0_base + 0x100) & 0x80000000) == 0 and p.read32(dart0_base + 0x1c0) == 0,
+            "dart-apcie0 has pre-existing fault")
+
+    def _encode_pte(pa):
+        return (0xfff << 40) | (((pa >> 14) & 0x3fffffff) << 10) | 1
+
+    def _encode_ttbr(pa):
+        return 1 | (((pa >> 14) & 0xfffffff) << 2)
+
+    l1_phys = rsv_base + 0x0000
+    msi_l2_phys = rsv_base + 0x4000
+    desc_phys = rsv_base + 0xc000
+
+    l1_page = bytearray(0x4000)
+    msi_l2_page = bytearray(0x4000)
+    client_l2_page = bytearray(0x4000)
+    desc_page = bytearray(0x4000)
+
+    struct.pack_into("<Q", l1_page, 127 * 8, _encode_pte(msi_l2_phys))
+    struct.pack_into("<Q", msi_l2_page, 2047 * 8, _encode_pte(0xffffc000))
+
+    l1_crc = zlib.crc32(l1_page) & 0xffffffff
+    msi_l2_crc = zlib.crc32(msi_l2_page) & 0xffffffff
+    desc_zero = struct.pack(
+        "<IHHIHHQQQQQQQQIIII",
+        0x3248574e, 2, 96, 1, 1, 14,
+        rsv_base, rsv_size, guest_top, phys_top, dart0_base,
+        l1_phys, msi_l2_phys, desc_phys,
+        l1_crc, msi_l2_crc, 0, 0,
+    )
+    desc_crc = zlib.crc32(desc_zero) & 0xffffffff
+    desc_bytes = struct.pack(
+        "<IHHIHHQQQQQQQQIIII",
+        0x3248574e, 2, 96, 1, 1, 14,
+        rsv_base, rsv_size, guest_top, phys_top, dart0_base,
+        l1_phys, msi_l2_phys, desc_phys,
+        l1_crc, msi_l2_crc, desc_crc, 0,
+    )
+    desc_page[:96] = desc_bytes
+
+    carveout = bytes(l1_page + msi_l2_page + client_l2_page + desc_page)
+    hv.iface.writemem(rsv_base, carveout)
+    p.dc_civac(rsv_base, rsv_size)
+
+    # Read back descriptor from DRAM and confirm byte-for-byte match.
+    rb_desc = hv.iface.readmem(desc_phys, 96)
+    require(rb_desc == desc_bytes, "NWH2 v2 descriptor DRAM readback mismatch")
+
+    # Arm dart-apcie0 SID 1 translate mode with deny-all + MSI doorbell tables.
+    ttbr_val = _encode_ttbr(l1_phys)
+    p.write32(dart0_base + 0x1004, 0)
+    p.write32(dart0_base + 0x1404, 0)
+    p.write32(dart0_base + 0xc00, 1 << 1)
+    p.write32(dart0_base + 0x1404, ttbr_val)
+    p.write32(dart0_base + 0x1004, 1)
+    require(p.read32(dart0_base + 0x1404) == ttbr_val and p.read32(dart0_base + 0x1004) == 1,
+            "dart-apcie0 SID 1 TTBR/TCR readback mismatch")
+    p.write32(dart0_base + 0x80, 0x101)
+    tlb_ok = False
+    for _ in range(1000):
+        if (p.read32(dart0_base + 0x80) & 0x80000000) == 0:
+            tlb_ok = True
+            break
+    require(tlb_ok, "dart-apcie0 SID 1 TLB flush timed out")
+
+    # Program Port 0 RID2SID for BCM4388 fn0 (01:00.0) & fn1 (01:00.1) -> SID 1, then MSI decoder.
+    p.write32(port0_base + 0x3000, 0x80010100)
+    p.write32(port0_base + 0x3004, 0x80010101)
+    require(p.read32(port0_base + 0x3000) == 0x80010100 and p.read32(port0_base + 0x3004) == 0x80010101,
+            "port 0 RID2SID readback mismatch")
+    _program_port_msi(port0_base)
+
+    receipt = {
+        "profile": "j516c-v1",
+        "reservation_base": hex(rsv_base),
+        "reservation_size": hex(rsv_size),
+        "guest_top": hex(guest_top),
+        "phys_top": hex(phys_top),
+        "dart0_base": hex(dart0_base),
+        "dart1_base": hex(dart1_base),
+        "descriptor_crc32": hex(desc_crc),
+        "ports": port_results,
+    }
+    hv.windows_pcie_handoff = receipt
+    print(f"J516c PCIe handoff: NWH2 v2 installed @ {rsv_base:#x}+{rsv_size:#x}, "
+          f"port0={port_results['port0']['endpoints']}, port1={port_results['port1']['endpoints']}", flush=True)
+    return receipt
+
+
