@@ -55,9 +55,11 @@ check() {
 	fi
 }
 
-# The Stage 1 that ships (dev flavour, no signature checks): fails below 4 KiB of headroom, and
-# warns below WARN.
+# The Stage 1 that ships (dev flavour, no signature checks, no Stage 1 display): fails below 4 KiB
+# of headroom, and warns below WARN.
 check stage1 4096 yes stage1 "$@"
+# The opt-in Stage 1 that starts its own display (STAGE1_DISPLAY=1): same floor.
+check stage1-display 4096 yes stage1 "$@" STAGE1_DISPLAY=1
 # The secure flavour that aurora-secboot fills with the owner's key.
 # Built with the test key: only the size matters here (distributions build in a key of their own).
 check stage1-secure-audit 8192 yes stage1 "$@" SECBOOT=audit SECBOOT_FLAVOUR=secure SECBOOT_TEST_KEY=1

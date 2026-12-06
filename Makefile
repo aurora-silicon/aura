@@ -131,6 +131,18 @@ CFG += ESP_STAGE2
 export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
+# Stage 1 (a CHAINLOADING=1 image without ESP_STAGE2=1) starts no DCP by
+# default on any Mac: the ESP Stage 2 brings up the display. STAGE1_DISPLAY=1
+# opts a Stage 1 build back into its own display start (picture before
+# Stage 2). Stage 2 and plain development builds are not affected.
+ifeq ($(CHAINLOADING),1)
+ifneq ($(ESP_STAGE2),1)
+ifneq ($(STAGE1_DISPLAY),1)
+CFG += NO_DISPLAY
+endif
+endif
+endif
+
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
 # refuses anything unverified. SECBOOT_PUBKEY is the raw 32-byte Ed25519 key built in; the
 # default is the published TEST key, which proves nothing.
