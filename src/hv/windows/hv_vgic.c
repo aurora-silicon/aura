@@ -2493,8 +2493,8 @@ void hv_vgicv3_init(void)
     hv_map_hook(its_base, handle_vgic_its_access, 0x10000);
 #endif
 
-    if (chip_id == T6031 || chip_id == T6034) {
-        printf("HV vGIC DEBUG: mapping T6031 GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
+    if (chip_id == T6031 || chip_id == T6034 || chip_id == T8152) {
+        printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
                V2M_BASE_T6031, V2M_SPI_BASE_T6031,
                V2M_SPI_BASE_T6031 + V2M_SPI_COUNT_T6031 - 1);
         hv_map_hook(V2M_BASE_T6031, handle_vgic_v2m_access, 0x1000);
