@@ -144,6 +144,9 @@ int dt_set_gpu_t8152(void *dt)
     int reserved = fdt_path_offset(dt, "/reserved-memory");
     u64 dram, dram_size, width, mode, vm;
     if (gpu < 0 || chosen < 0 || sgx < 0 || defaults < 0 || reserved < 0 || chip_id != T8152 ||
+#ifndef ESP_STAGE2
+        board_id != 0x24 ||
+#endif
         !string_is(sgx, "compatible", "gpu,t8152") || !number(chosen, "dram-base", &dram) ||
         !number(chosen, "dram-size", &dram_size) || !dram_size || dram > UINT64_MAX - dram_size ||
         !number(defaults, "uat-vaddr-size", &width) || width != 43 ||
