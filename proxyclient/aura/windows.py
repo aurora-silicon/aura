@@ -88,6 +88,7 @@ MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_SIZE = 0x200000
 MTP_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
+    "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
 
@@ -103,8 +104,10 @@ CPUFREQ_PROPERTY = "aura,windows-cpufreq-v1"
 UNIFIED_DISPLAY_PROPERTY = "aura,windows-unified-display-v1"
 UNIFIED_DISPLAY_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
+    "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
 }
+T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
 PROXY_HEAP_SIZE = 128 * 1024 * 1024
 N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
@@ -162,7 +165,7 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
     if n1 != "disabled":
         require(value & N1_HANDOFF, "resident lacks the N1 handoff producer")
-    if n1 == "j813-acquire-v1":
+    if n1 in ("j813-acquire-v1", "j815-acquire-v1"):
         require(value & N1_ACQUIRE, "resident lacks explicit whole-N1 acquisition")
     if reserved_memory:
         require(value & MEMORY_PREFLIGHT, "resident lacks read-only memory reservation preflight")
@@ -420,23 +423,35 @@ def plan_profile(filename):
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
-        usb = {(0x8142, "Mac17,3"): "j813-v1", (0x6031, "Mac15,9"): "j516c-v1"}.get((chip, model), usb)
+        usb = {
+            (0x8142, "Mac17,3"): "j813-v1",
+            (0x8142, "Mac17,4"): "j815-v1",
+            (0x6031, "Mac15,9"): "j516c-v1",
+        }.get((chip, model), usb)
     if usb == "j813-v1":
         require(chip == 0x8142 and model == "Mac17,3",
                 "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
+    elif usb == "j815-v1":
+        require(chip == 0x8142 and model == "Mac17,4",
+                "j815-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,4")
     elif usb == "j516c-v1":
         require(chip == 0x6031 and model == "Mac15,9",
                 "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, or j516c-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j815-v1, or j516c-v1")
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
-    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1"), "unsupported N1 handoff profile")
-    require(n1 == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
-            "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
+    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1"),
+            "unsupported N1 handoff profile")
+    if n1 in ("j813-v1", "j813-acquire-v1"):
+        require(chip == 0x8142 and model == "Mac17,3",
+                "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
+    elif n1 in ("j815-v1", "j815-acquire-v1"):
+        require(chip == 0x8142 and model == "Mac17,4",
+                "J815 N1 handoff requires chip 0x8142 and model Mac17,4")
     mtp = profile.get("mtp", "disabled")
     if mtp == "rtkit-handoff":
         mtp = next((k for k, v in MTP_PROFILES.items()
@@ -449,10 +464,12 @@ def plan_profile(filename):
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
         cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1"}.get((chip, model), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
+    require(cpufreq != "j815-manual-v1" or (chip == 0x8142 and model == "Mac17,4"),
+            "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
     ecpu_boot_state = 0
@@ -462,8 +479,8 @@ def plan_profile(filename):
                 ECPU_HANDOFF_STATE <= ecpu_boot_state <= ECPU_LAST_STATE,
                 f"ecpu_boot_state must be an integer E command state "
                 f"{ECPU_HANDOFF_STATE}..{ECPU_LAST_STATE}")
-        require(chip == 0x8142 and model == "Mac17,3",
-                "ecpu_boot_state requires chip 0x8142 and model Mac17,3")
+        require(chip == 0x8142 and model in ("Mac17,3", "Mac17,4"),
+                "ecpu_boot_state requires chip 0x8142 and model Mac17,3 or Mac17,4")
         # Either cpufreq policy may accompany it. Mu 45087b59 double-frees the CPUF
         # SSDT when the j813-manual-v1 marker is absent (boot 145), so keep the marker;
         # AppleCpuFreq 0.2.0.3 then fails D0 on a raised E state after reads alone.
@@ -767,7 +784,7 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
@@ -775,8 +792,12 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
         require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
                 "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
         return None
-    require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
-            "CPU frequency ownership requires the exact J813 target")
+    if policy == "j815-manual-v1":
+        require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),
+                "CPU frequency ownership requires the exact J815 target")
+    else:
+        require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
+                "CPU frequency ownership requires the exact J813 target")
     require(isinstance(opp_tables, (list, tuple)) and len(opp_tables) == 2,
             "CPU frequency handoff requires both firmware OPP tables")
     for table, expected in zip(opp_tables, J813_CPU_OPP_KHZ):
@@ -810,8 +831,8 @@ def ecpu_boot_state_khz(state, chip, board, model, e_table):
     """
     require(type(state) is int and ECPU_HANDOFF_STATE <= state <= ECPU_LAST_STATE,
             "unsupported E boot state")
-    require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
-            "the E boot state requires the exact J813 target")
+    require((chip, board, model) in T8142_AIR_TARGETS,
+            "the E boot state requires the exact J813 or J815 target")
     _require_opp_table(e_table, J813_CPU_OPP_KHZ[0])
     return J813_CPU_OPP_KHZ[0][state - ECPU_HANDOFF_STATE]
 
@@ -825,6 +846,10 @@ def validate_n1_descriptor(descriptor):
                   0x100, 0x101, 0x102, 0):
         require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
         profile = "j813-v1"
+    elif header == (0x4831574e, 1, N1_BYTES, 7, 0x8142, 0x26, 0x32354776,
+                    0x100, 0x101, 0x102, 0):
+        require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
+        profile = "j815-v1"
     elif header == (0x4831574e, 1, N1_BYTES, 7, 0x8152, 0x22, 0x32354776,
                     0x100, 0x101, 0x102, 0):
         require(resources == N1_RESOURCES_J804, "N1 descriptor resource mismatch")
@@ -839,14 +864,17 @@ def validate_n1_descriptor(descriptor):
 def prepare_n1_handoff(hv):
     if hv.windows_n1 == "disabled":
         return None
-    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j804-v1") and hv.windows_initialized,
+    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1", "j804-v1") and
+            hv.windows_initialized,
             "N1 handoff requires successful Windows HV initialization")
     require(not hv.windows_n1_attempted, "N1 handoff cannot be retried; load a fresh Aura resident")
     hv.windows_n1_attempted = True
     address = hv.u.memalign(16, N1_BYTES)
     try:
         hv.iface.writemem(address, bytes(N1_BYTES))
-        producer = hv.p.hv_windows_acquire_n1 if hv.windows_n1 == "j813-acquire-v1" else hv.p.hv_windows_prepare_n1
+        producer = (hv.p.hv_windows_acquire_n1
+                    if hv.windows_n1 in ("j813-acquire-v1", "j815-acquire-v1")
+                    else hv.p.hv_windows_prepare_n1)
         result = producer(address, N1_BYTES)
         require(result == 0, f"N1 handoff producer failed: {result}; load a fresh Aura resident")
         descriptor = hv.iface.readmem(address, N1_BYTES)
