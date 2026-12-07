@@ -52,6 +52,16 @@ void nvme_set_fence(u32 nsid, u64 first, u64 last);
 void nvme_clear_fence(void);
 bool nvme_fence_active(void);
 u64 nvme_fence_refusals(void);
+/*
+ * Secondary narrow xART gigalocker fence (J804 Touch ID): authorizes ONLY
+ * single-block nvme_xart_read_block / nvme_xart_write_block calls inside the
+ * APFS-validated .gl extent. Normal nvme_read_blocks / nvme_write_blocks
+ * (AHCI guest disk) never see this fence.
+ */
+void nvme_set_xart_fence(u32 nsid, u64 first, u64 last, bool writable);
+void nvme_xart_set_writable(bool writable);
+bool nvme_xart_read_block(u64 lba, void *buffer);
+bool nvme_xart_write_block(u64 lba, const void *buffer);
 /* Allocate the PRP list and the read self-check bounce now, not during a guest session. */
 bool nvme_prepare_io(void);
 /* The heap ranges the controller may DMA to (queues, TCBs, PRP list, bounce): [start, end). */

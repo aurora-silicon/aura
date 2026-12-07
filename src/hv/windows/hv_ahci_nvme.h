@@ -102,6 +102,9 @@ struct ahci_nvme *hv_ahci_nvme_backend(void);
 bool hv_ahci_nvme_attached(void);
 bool hv_ahci_nvme_gate(void);
 bool hv_ahci_nvme_read_only(void);
+/* J804 Touch ID: locked single-block xART gigalocker I/O through nvme.c's narrow xART fence. */
+bool hv_ahci_nvme_xart_read(u64 lba, void *buf);
+bool hv_ahci_nvme_xart_write(u64 lba, const void *buf);
 enum hv_ahci_nvme_state hv_ahci_nvme_state(void);
 /* hv_ahci_verify(): the backend is ready for a guest (attached, not gate, fence set). */
 int hv_ahci_nvme_verify(void);

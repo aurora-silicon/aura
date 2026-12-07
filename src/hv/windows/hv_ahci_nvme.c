@@ -13,6 +13,7 @@
 #include "gpt_check.h"
 #include "hv.h"
 #include "hv_fatal.h"
+#include "hv_sep_j804.h"
 #include "hv_t8152.h"
 #include "malloc.h"
 #include "nvme.h"
@@ -310,6 +311,10 @@ int hv_ahci_nvme_attach(u64 req_addr, bool have_ram, u64 ram_lo, u64 ram_hi, u64
     found_first = found.first;
     found_last = found.last;
 
+    /* J804 Touch ID: locate and validate the APFS xART .gl extent in iSC before arming
+     * the AHCI partition fence (read-only by default, separate narrow xART fence). */
+    hv_sep_j804_discover_xart_nvme(gpt_read, NULL, nsze, pool + 2 * AHCI_NVME_WINDOW);
+
     /* From here no read or write can leave the partition (guard 2). */
     nvme_set_fence(NSID, found_first, found_last);
     u64 part_bytes = (found_last - found_first + 1) * AHCI_NVME_BLOCK;
@@ -393,6 +398,47 @@ bool hv_ahci_nvme_gate(void)
 bool hv_ahci_nvme_read_only(void)
 {
     return !(req.flags & HV_AHCI_NVME_RW);
+}
+
+bool hv_ahci_nvme_xart_read(u64 lba, void *buf)
+{
+    if (!hv_ahci_nvme_attached() || !buf)
+        return false;
+    if (!nvme_lock_acquire(LOCK_WAIT_US))
+        return false;
+    u64 start = mrs(CNTPCT_EL0);
+    bool ok = false;
+    if (!closing) {
+        act_begin('R', lba, 1, start);
+        ok = nvme_xart_read_block(lba, buf);
+        act_end(ok);
+    }
+    timed(start, false);
+    nvme_lock_release();
+    return ok;
+}
+
+bool hv_ahci_nvme_xart_write(u64 lba, const void *buf)
+{
+    if (!hv_ahci_nvme_attached() || hv_ahci_nvme_read_only() || !buf)
+        return false;
+    if (!nvme_lock_acquire(LOCK_WAIT_US))
+        return false;
+    u64 start = mrs(CNTPCT_EL0);
+    bool ok = false;
+    if (!closing) {
+        act_begin('W', lba, 1, start);
+        ok = nvme_xart_write_block(lba, buf);
+        if (ok) {
+            core.wrote = true;
+            nvme_request_normal_shutdown();
+            (void)nvme_flush(NSID);
+        }
+        act_end(ok);
+    }
+    timed(start, true);
+    nvme_lock_release();
+    return ok;
 }
 
 enum hv_ahci_nvme_state hv_ahci_nvme_state(void)
