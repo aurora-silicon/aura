@@ -182,14 +182,29 @@ int main(int argc, char **argv)
     )
 
     build = tmp_path_factory.mktemp("sio-fwparams")
-    binary = build / "sio-fwparams"
-    subprocess.run(
-        [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(binary)],
-        input=harness,
-        text=True,
-        check=True,
-    )
-    return binary
+    binaries = {}
+    for variant, extra in (("stage2", ["-DESP_STAGE2=1"]), ("stage1", [])):
+        binary = build / f"sio-fwparams-{variant}"
+        subprocess.run(
+            [
+                *host_cc(),
+                *extra,
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-x",
+                "c",
+                "-",
+                "-o",
+                str(binary),
+            ],
+            input=harness,
+            text=True,
+            check=True,
+        )
+        binaries[variant] = binary
+    return binaries
 
 
 @pytest.mark.parametrize(
@@ -207,9 +222,25 @@ int main(int argc, char **argv)
     ],
 )
 def test_sio_fwparams_error(sio_harness, case, args, expected_enabled, expected_appends):
-    result = subprocess.run([str(sio_harness), *args], check=True, capture_output=True, text=True)
+    result = subprocess.run(
+        [str(sio_harness["stage2"]), *args], check=True, capture_output=True, text=True
+    )
     summary = result.stdout.splitlines()[-1]
     enabled, appends, alloc_balance = map(int, summary.split())
     assert enabled == expected_enabled, f"{case}: enabled={enabled}"
     assert appends == expected_appends, f"{case}: appends={appends}"
     assert alloc_balance == 0, f"{case}: leaked siodata (balance={alloc_balance})"
+
+
+def test_sio_fwparams_stage1_unchanged(sio_harness):
+    ok = subprocess.run(
+        [str(sio_harness["stage1"]), "0", "0", "0"], check=True, capture_output=True, text=True
+    )
+    enabled, appends, alloc_balance = map(int, ok.stdout.splitlines()[-1].split())
+    assert (enabled, appends, alloc_balance) == (1, 4, 0)
+
+    err = subprocess.run(
+        [str(sio_harness["stage1"]), "1", "0", "0"], check=True, capture_output=True, text=True
+    )
+    enabled, appends, alloc_balance = map(int, err.stdout.splitlines()[-1].split())
+    assert (enabled, appends, alloc_balance) == (1, 1, 0)
