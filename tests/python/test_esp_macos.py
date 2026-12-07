@@ -339,6 +339,88 @@ def test_make_bundle_no_exclave_cli():
     assert r.returncode == 0 and "--no-exclave" in r.stdout, r.stdout
 
 
+def test_stage2_macos_aurora_and_legacy_scripts():
+    partuuid = "11111111-2222-3333-4444-555555555555"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # Stub findmnt so install_esp.sh runs on a host temp dir without needing a vfat mount.
+        bindir = root / "bin"
+        bindir.mkdir()
+        fake_findmnt = bindir / "findmnt"
+        fake_findmnt.write_text("#!/bin/sh\nif [ \"$3\" = FSTYPE ]; then echo vfat; fi\n")
+        fake_findmnt.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+
+        bundle = esp_macos.Bundle(
+            manifest="aura-macos-esp 2\nend\n",
+            files={"manifest.txt": b"aura-macos-esp 2\nend\n", "sptm.bin": b"SPTM"},
+        )
+        src = root / "src"
+        s2_path = esp_macos.write_staging(bundle, b"AURA-STAGE2", src, partuuid=partuuid)
+        assert s2_path == src / "aurora/stage2-macos.bin"
+        assert "../../aurora/stage2-macos.bin" in (src / "aurora/macos/SHA256SUMS").read_text()
+
+        # 1. Clean ESP install writes aurora/stage2-macos.bin and arms it.
+        esp1 = root / "esp1"
+        esp1.mkdir()
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp1), "--partuuid", partuuid, str(src)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "aurora/stage2-macos.bin").read_bytes() == s2_path.read_bytes()
+        assert not (esp1 / "m1n1/stage2-macos.bin").exists()
+
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/arm_trial.sh"), "--esp", str(esp1)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "aura-try").read_text() == "armed\naurora/stage2-macos.bin\n"
+
+        # 2. Existing legacy ESP: install_esp.sh also refreshes legacy m1n1/stage2-macos.bin.
+        esp2 = root / "esp2"
+        (esp2 / "m1n1").mkdir(parents=True)
+        (esp2 / "m1n1/stage2-macos.bin").write_bytes(b"OLD-LEGACY-STAGE2")
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp2), "--partuuid", partuuid, str(src)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp2 / "aurora/stage2-macos.bin").read_bytes() == s2_path.read_bytes()
+        assert (esp2 / "m1n1/stage2-macos.bin").read_bytes() == s2_path.read_bytes()
+
+        # 3. Legacy-only ESP still arms m1n1/stage2-macos.bin and accepts legacy staging trees.
+        legacy_src = root / "legacy-src"
+        (legacy_src / "aurora/macos").mkdir(parents=True)
+        (legacy_src / "m1n1").mkdir(parents=True)
+        for name, data in bundle.files.items():
+            (legacy_src / "aurora/macos" / name).write_bytes(data)
+        s2_bytes = s2_path.read_bytes()
+        (legacy_src / "m1n1/stage2-macos.bin").write_bytes(s2_bytes)
+        (legacy_src / "aurora/macos/SHA256SUMS").write_text(
+            esp_macos.sha256sums(dict(bundle.files))
+            + f"{esp_macos._sha(s2_bytes)}  ../../m1n1/stage2-macos.bin\n"
+        )
+        esp3 = root / "esp3"
+        esp3.mkdir()
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp3), "--partuuid", partuuid, str(legacy_src)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp3 / "m1n1/stage2-macos.bin").read_bytes() == s2_bytes
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/arm_trial.sh"), "--esp", str(esp3)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp3 / "aura-try").read_text() == "armed\nm1n1/stage2-macos.bin\n"
+
+
 def test_real_plan_matches_python():
     real = _real()
     if not real:
