@@ -244,8 +244,10 @@ int hv_ahci_nvme_attach(u64 req_addr, bool have_ram, u64 ram_lo, u64 ram_hi, u64
         return -1;
     }
     if (have_ram && !pool_reserved) {
-        if (hv_t8152_reserve_carrier((u64)pool, (u64)pool + POOL_ALLOC,
-                                     "AHCI NVMe bounce pool (D5)") < 0)
+        /* Only the T8152 vdevs keep a carrier denylist; elsewhere (the carrier AHCI disk)
+         * guest RAM starts above Aura's heap and outside_ram() checked the pool already. */
+        if (!hv_ahci_is_carrier() && hv_t8152_reserve_carrier((u64)pool, (u64)pool + POOL_ALLOC,
+                                                              "AHCI NVMe bounce pool (D5)") < 0)
             return -1;
         pool_reserved = true;
     }

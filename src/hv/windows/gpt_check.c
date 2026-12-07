@@ -270,12 +270,17 @@ int gpt_check_outer(gpt_read_fn read, void *opaque, u64 nsze, u32 block, u8 *scr
     for (u32 k = 0; k < GPT_NAME_UNITS; k++)
         if ((u16)(e[ENT_NAME + 2 * k] | e[ENT_NAME + 2 * k + 1] << 8) != want->name[k])
             REFUSE("the partition's name is not the configured one");
+    bool empty_name = zero(e + ENT_NAME, GPT_NAME_UNITS * 2);
     for (u32 i = 0; i < p.count; i++) {
         const u8 *o = scratch + (u64)i * p.esize;
         if (i == idx || zero(o + ENT_TYPE, 16))
             continue;
-        if (same(o + ENT_NAME, e + ENT_NAME, GPT_NAME_UNITS * 2))
+        if (empty_name) {
+            if (same(o + ENT_TYPE, e + ENT_TYPE, 16))
+                REFUSE("another GPT entry shares this unnamed partition's private type GUID");
+        } else if (same(o + ENT_NAME, e + ENT_NAME, GPT_NAME_UNITS * 2)) {
             REFUSE("another GPT entry has the same name");
+        }
     }
     u64 f = rd64(e + ENT_FIRST), l = rd64(e + ENT_LAST);
     if (f != want->first || l != want->last)

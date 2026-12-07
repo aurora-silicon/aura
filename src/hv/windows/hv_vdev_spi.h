@@ -21,6 +21,8 @@
 
 /* The AHCI disk's SPI: GSIV 990, level, active-high.  No AIC line; never an AIC alias. */
 #define HV_VDEV_SPI_AHCI 990u
+/* The carrier AHCI disk's SPI on T8142 (caps carrier_ahci_intid): GSIV 972, level. */
+#define HV_VDEV_SPI_AHCI_T8142 972u
 /* I0: the input device's SPI: GSIV 991, level, active-high.  No AIC line; never an alias. */
 #define HV_VDEV_SPI_INPUT 991u
 /* G6-S: the scanout service's SPI (vblank, flip done, flip error): GSIV 992, level. */
@@ -80,7 +82,7 @@ u32 vdev_spi_device(u32 intid);
 bool vdev_spi_live(u32 intid, u32 devices);
 
 /* The carrier-emulated SPIs, for the re-evaluation loops (claim, distributor writes). */
-#define VDEV_SPI_COUNT 3
+#define VDEV_SPI_COUNT 4
 extern const u32 vdev_spi_intids[VDEV_SPI_COUNT];
 
 #endif

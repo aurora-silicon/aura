@@ -46,6 +46,8 @@ struct hv_soc_caps {
     bool supports_nv2;              /* Supports nested EL2 / NV2 */
     bool supports_t8152_vdevs;      /* Supports T8152 soft-GIC / AHCI / USB / input / scanout */
     bool supports_j804_board_vdevs; /* Supports J804 board-specific USB/input/scanout tables */
+    u32 carrier_ahci_intid;         /* Carrier AHCI disk GSIV under the SOFT_GIC_TRAPALL
+                                     * interface (0: not offered; T8152 uses 990) */
     bool supports_cpufreq_hvc;      /* Supports Windows CPUFreq HVC/boot profile */
     bool supports_t6031_boot_dvfs;  /* Applies cpufreq_t6031_windows_boot() */
     bool supports_t8142_ecpu_cfg;   /* Supports hv_windows_configure_ecpu() */

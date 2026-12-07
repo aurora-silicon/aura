@@ -250,7 +250,8 @@ def test_wiring():
     assert "hv_scanout_fatal_report();" in source("hv_fatal.c")
     vspi = source("hv_vdev_spi.c")
     assert "case HV_VDEV_SPI_SCANOUT:\n            return VDEV_SPI_DEV_SCANOUT;" in vspi
-    assert "#define VDEV_SPI_COUNT 3" in source("hv_vdev_spi.h")
+    # 990/991/992 and the T8142 carrier AHCI line (972).
+    assert "#define VDEV_SPI_COUNT 4" in source("hv_vdev_spi.h")
     make = (REPO / "Makefile").read_text()
     assert "input_model.o hv_input.o scanout_model.o hv_scanout.o \\" in make
 

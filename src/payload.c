@@ -4,6 +4,9 @@
 #include "../build/build_tag.h"
 
 #include "payload.h"
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+#include "windows/windows_esp_boot.h"
+#endif
 #include "adt.h"
 #include "assert.h"
 #include "boot_options.h"
@@ -56,6 +59,9 @@ static const u8 payload_prefix[PAYLOAD_PREFIX_LEN] = {'a', 'u', 'r', 'a', '_'};
 static const u8 legacy_payload_prefix[PAYLOAD_PREFIX_LEN] = {'m', '1', 'n', '1', '_'};
 static const u8 sig_magic[] = {'s', 'i', 'g'};
 static const u8 initramfs_magic[] = {'i', 'n', 'i', 't', 'r', 'a', 'm', 'f', 's'};
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+static const u8 winmu_magic[] = {'w', 'i', 'n', 'm', 'u'};
+#endif
 // followed by size as little endian uint32_t
 static const u8 empty[] = {0, 0, 0, 0};
 
@@ -78,6 +84,13 @@ extern void rust_free_image(void *image, size_t size);
 #endif
 #ifdef SPTM_VIRT_ESP
 static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
+#endif
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+/* The aura_winmu record (an ESP Stage 2-W image) and the carrier partition it boots from */
+static const void *winmu_payload = NULL;
+static size_t winmu_payload_size = 0;
+/* winpart=<disk-guid>;<partition-guid>;<type-guid>;<first-lba>;<last-lba>[;<name>] */
+static char *winpart_spec = NULL;
 #endif
 static bool payload_scanned = false;
 #ifndef ESP_STAGE2
@@ -278,7 +291,7 @@ static const char *const config_names[] = {
     "chosen.", "chainload=",        "boot=", "nvme.sart=",    "display=", "mitigations=",
     "tso=",    "m1n1.config-lost=", "hib=",  "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
-    "winmu=",
+    "winmu=",  "winpart=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -342,6 +355,9 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("winmu=")) {
         if (!winmu_spec)
             winmu_spec = val;
+    } else if (IS_VAR("winpart=")) {
+        if (!winpart_spec)
+            winpart_spec = val;
 #endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {
@@ -419,6 +435,15 @@ static void *load_one_payload(void *start, size_t size)
         printf("Found an initramfs payload at %p, 0x%x bytes\n", p, size);
         p += hdr + 4;
         return load_cpio(p, size);
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+    } else if ((hdr = payload_record(p, winmu_magic, sizeof winmu_magic))) {
+        u32 sz;
+        memcpy(&sz, p + hdr, 4);
+        printf("Found a Windows Mu UEFI payload at %p, 0x%x bytes\n", p, sz);
+        winmu_payload = p + hdr + 4;
+        winmu_payload_size = sz;
+        return p + hdr + 4 + sz;
+#endif
     } else if ((hdr = payload_record(p, custom_logo_magic, sizeof custom_logo_magic))) {
         printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
                hdr + CUSTOM_LOGO_SIZE);
@@ -598,6 +623,15 @@ int payload_run(void)
         if (chainload_spec || boot_spec)
             printf("Payload: macos= takes this boot; ignoring boot= and chainload=\n");
         sptm_virt_esp_boot(macos_spec);
+        nvme_shutdown();
+        return -1;
+    }
+#endif
+
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+    if (winmu_payload && winmu_payload_size) {
+        next_stage.entry = NULL;
+        windows_esp_boot(winmu_payload, winmu_payload_size, winpart_spec);
         nvme_shutdown();
         return -1;
     }

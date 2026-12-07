@@ -133,6 +133,17 @@ _Static_assert(__builtin_offsetof(struct hv_ahci_store_desc, host_note) == 0x200
 /* hv_windows_configure(HV_WINDOWS_T8152_AHCI). */
 void hv_ahci_enable(void);
 bool hv_ahci_enabled(void);
+/*
+ * The board's carrier AHCI GSIV (hv_soc_caps.carrier_ahci_intid), from hv_windows_configure():
+ * 0 keeps the T8152 line, HV_AHCI_INTID.  hv_ahci_is_carrier(): a board other than the T8152,
+ * whose AHCI disk runs under SOFT_GIC_TRAPALL.
+ */
+void hv_ahci_set_carrier_intid(u32 intid);
+bool hv_ahci_is_carrier(void);
+u32 hv_ahci_intid(void);
+struct hv_ahci_nvme_req;
+int hv_ahci_attach_nvme_direct(const struct hv_ahci_nvme_req *req, u64 guest_ram_lo,
+                               u64 guest_ram_hi);
 
 /* P_HV_WINDOWS_AHCI. Returns the op's value, or HV_AHCI_ERROR with the reason printed. */
 u64 hv_ahci_proxy(u64 op, u64 a1, u64 a2, u64 a3, u64 a4);

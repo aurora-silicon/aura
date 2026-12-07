@@ -51,12 +51,13 @@ struct vdev_spi_plan vdev_spi_plan(bool pend, int target, u64 pending, u64 activ
 }
 
 const u32 vdev_spi_intids[VDEV_SPI_COUNT] = {HV_VDEV_SPI_AHCI, HV_VDEV_SPI_INPUT,
-                                                 HV_VDEV_SPI_SCANOUT};
+                                             HV_VDEV_SPI_SCANOUT, HV_VDEV_SPI_AHCI_T8142};
 
 u32 vdev_spi_device(u32 intid)
 {
     switch (intid) {
         case HV_VDEV_SPI_AHCI:
+        case HV_VDEV_SPI_AHCI_T8142:
             return VDEV_SPI_DEV_AHCI;
         case HV_VDEV_SPI_INPUT:
             return VDEV_SPI_DEV_INPUT;

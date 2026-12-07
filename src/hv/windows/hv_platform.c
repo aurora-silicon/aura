@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
 #include "hv_platform.h"
+#include "hv_vdev_spi.h"
 #include "soc.h"
 #include "utils.h"
 
@@ -52,6 +53,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .supports_nv2 = true,
+        .carrier_ahci_intid = HV_VDEV_SPI_AHCI_T8142,
         .supports_cpufreq_hvc = true,
         .supports_t8142_ecpu_cfg = true,
         .supports_mtp_handoff = true,
