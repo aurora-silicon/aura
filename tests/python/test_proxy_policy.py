@@ -44,6 +44,7 @@ static void debugport_powerup(void) {}
 static int pmgr_init(void) { return 0; }
 static void j873_usb_prep(void) {}
 static void j873_n1_power(void) {}
+static void j873_sdreader_power(void) {}
 static void j873_pcie_prep(void) {}
 static void debugport_check(void) {}
 static void j873_usb_wake_hpms(void) {}

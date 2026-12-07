@@ -32,8 +32,8 @@
  * publication runs on a copy of the FDT and is committed whole or not at all.
  *
  * The GPU node stays disabled unless the board is J613 (or, experimentally, a
- * J615 with chosen.asahi,j615-25g83-experimental=1) and the node carries the
- * exact profile and /chosen asahi,t8122-gpu=1 opt-in. Linux admits the loaded
+ * J615 with chosen.aurora,j615-25g83-experimental=1) and the node carries the
+ * exact profile and /chosen aurora,t8122-gpu=1 opt-in. Linux admits the loaded
  * firmware before starting it. This never fails the boot.
  *
  * The segment list decides the handoff layout, not the board or the release:
@@ -57,7 +57,7 @@
 #define T8122_GPU_MAX_SEG  0x200000UL
 #define T8122_GPU_PA_MAX   (1UL << 42)
 #define T8122_GPU_MAX_MR   32
-#define T8122_GPU_OPT_IN   "asahi,t8122-gpu"
+#define T8122_GPU_OPT_IN   "aurora,t8122-gpu"
 #define T8122_GPU_MAX_SEGS 3
 
 static const char *const t8122_gpu_names[T8122_GPU_REGIONS] = {
@@ -91,6 +91,9 @@ struct gpu26_target {
     const char *tag;
     const char *sgx_compat;
     const char *gpu_compat;
+    const char *nub_path;
+    /* The PMP report entry (DT label) that powers the GPU on this firmware, see gpu26_pmp_domain */
+    const char *pmp_label;
     u64 fw_va;
     const char *mbox_compat, *mbox_fallback;
     const char *handoff_version;
@@ -100,6 +103,11 @@ struct gpu26_target {
     bool zero_data_flag_3seg; /* __DATA flags in the 3-segment layout (0 on G13, 0x10 on G14/G15) */
     bool sram_optional;
 };
+
+static const char *gpu26_nub_path(const struct gpu26_target *t)
+{
+    return t->nub_path ? t->nub_path : "/arm-io/gfx-asc/iop-gfx-nub";
+}
 
 static const struct gpu26_target t8122_target = {
     .tag = "T8122",
@@ -122,6 +130,22 @@ static const struct gpu26_target t6030_target = {
     .handoff_version = "apple,g16-handoff-version",
     .calibrate = dt_gpu_t6030_27_calibrate,
     .exact_regions = true,
+};
+
+/*
+ * G15C. No calibration: the 27.2 runtime takes its operating points and controller values from
+ * the original ADT, so nothing of the 14.x setup's power stand-ins is published. The GPU must have
+ * passed the bounded identity read that ran before (dt_gpu_t6031_27_check()).
+ */
+static const struct gpu26_target t6031_target = {
+    .tag = "T6031",
+    .sgx_compat = "gpu,t6031",
+    .gpu_compat = "apple,agx-t6031",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .fw_va = T8122_GPU_FW_VA,
+    .mbox_compat = "apple,t6031-agx-asc-mailbox",
+    .handoff_version = "apple,g16-handoff-version",
+    .calibrate = dt_gpu_t6031_27_check,
 };
 
 struct t8122_gpu_fw {
@@ -193,7 +217,7 @@ static int gpu26_read_adt(const struct gpu26_target *t, struct t8122_gpu_fw *fw)
     }
 
     int asc = adt_path_offset(adt, "/arm-io/gfx-asc");
-    int nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub");
+    int nub = adt_path_offset(adt, gpu26_nub_path(t));
     if (asc < 0 || nub < 0)
         bail("ADT: GPU: %s gfx-asc or iop-gfx-nub missing\n", t->tag);
 
@@ -483,6 +507,39 @@ static int gpu26_phandle_node(void *dt, const struct gpu26_target *t, const char
     return node < 0 ? -1 : node;
 }
 
+/*
+ * T6020 (M2 Pro) GPU firmware 27.2 waits for the GPU clusters, which the PMP grants only while the
+ * soc-device GFX_ is requested. The DT keeps the GPU on ps_gfx, all that firmware 13.5 needs: put
+ * the GPU on the PMP report entry of GFX_, which sits on the GPU's own domain, before that domain
+ * is marked. A DT without the entry comes from a kernel that cannot start this firmware.
+ */
+static int gpu26_pmp_domain(void *dt, const struct gpu26_target *t)
+{
+    if (!t->pmp_label)
+        return 0;
+
+    int len = strlen(t->pmp_label) + 1, plen = 0;
+    int entry = fdt_node_offset_by_prop_value(dt, -1, "label", t->pmp_label, len);
+    if (entry < 0 || fdt_node_offset_by_prop_value(dt, entry, "label", t->pmp_label, len) >= 0)
+        bail("FDT: GPU: %s 27.2: no single %s report entry\n", t->tag, t->pmp_label);
+
+    int domain = gpu26_phandle_node(dt, t, "power-domains");
+    const fdt32_t *parent = fdt_getprop(dt, entry, "power-domains", &plen);
+    if (domain < 0 || !parent || plen != sizeof(*parent) ||
+        (domain != entry && fdt32_ld(parent) != fdt_get_phandle(dt, domain)))
+        bail("FDT: GPU: %s 27.2: %s is not on the GPU's power domain\n", t->tag, t->pmp_label);
+
+    u32 phandle = fdt_get_phandle(dt, entry);
+    if (!phandle &&
+        (fdt_generate_phandle(dt, &phandle) || fdt_setprop_u32(dt, entry, "phandle", phandle)))
+        bail("FDT: GPU: %s 27.2: cannot refer to %s\n", t->tag, t->pmp_label);
+
+    int gpu = gpu26_node(dt, t);
+    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "power-domains", phandle))
+        bail("FDT: GPU: %s 27.2: cannot set the GPU power domain\n", t->tag);
+    return 0;
+}
+
 static int gpu26_publish_version(void *dt, const struct gpu26_target *t,
                                  const struct fw_version_info *image)
 {
@@ -498,7 +555,7 @@ static const struct {
     const char *path, *adt, *dt;
 } gpu26_values[] = {
     {"/arm-io/sgx", "gpu-fast-die0-target", "apple,fast-die0-target"},
-    {"/arm-io/gfx-asc/iop-gfx-nub", "coredump-copy-buffer", "apple,coredump-copy-buffer"},
+    {NULL, "coredump-copy-buffer", "apple,coredump-copy-buffer"},
 };
 
 /*
@@ -520,7 +577,8 @@ static int gpu26_enable(void *dt, void *arg)
     u32 values[ARRAY_SIZE(gpu26_values)];
     size_t first = t->fast_die ? 0 : 1;
     for (size_t i = first; i < ARRAY_SIZE(gpu26_values); i++) {
-        int node = adt_path_offset(adt, gpu26_values[i].path);
+        const char *path = gpu26_values[i].path ? gpu26_values[i].path : gpu26_nub_path(t);
+        int node = adt_path_offset(adt, path);
         u32 len = 0;
         const void *value = node < 0 ? NULL : adt_getprop(adt, node, gpu26_values[i].adt, &len);
         if (!value)
@@ -567,13 +625,13 @@ static int gpu26_enable(void *dt, void *arg)
  * this Mac describes everything its start needs: the GPU's mailbox is an AGX ASC mailbox, the GPU
  * has a single power domain, and the 26.6.2 path's calibration (OPPs and SRAM
  * voltages from this Mac's ADT, the bounded powered identity the kernel's admission checks, every
- * power vote released before Linux starts) succeeds under the M3 Air's chosen.asahi,t8122-gpu
+ * power vote released before Linux starts) succeeds under the M3 Air's chosen.aurora,t8122-gpu
  * switch, and this Mac's ADT has both 27.2 start values. Then the GPU node gets them
  * through gpu26_enable(), the mailbox is enabled, the GPU's power domain gets
  * apple,no-auto-pm (the 27.2 start takes no PMP link), and the GPU node is enabled; the kernel
  * admits and starts the loaded firmware. A failed power restore aborts DT preparation. Other
  * failures leave the GPU node and the mailbox disabled,
- * as before; then only with chosen.asahi,t8122-gpu-power-diag=1 the bounded powered identity probe
+ * as before; then only with chosen.aurora,t8122-gpu-power-diag=1 the bounded powered identity probe
  * runs, with the SGX power voted off again before Linux starts; without it nothing more powers
  * the GPU.
  */
@@ -677,7 +735,7 @@ static int t8122_gpu_publish(void *dt, void *arg)
     if (!compat || len != 12 || fdt32_ld(compat) != 26 || fdt32_ld(compat + 1) != 6 ||
         fdt32_ld(compat + 2) != 2)
         return -1;
-    const char *intent = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-gpu", &len);
+    const char *intent = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t8122-gpu", &len);
     bool board = t8122_25g83_board(dt);
     bool enable = board && os_firmware.version == V26_6_2 && intent && len == 2 &&
                   intent[0] == '1' && intent[1] == 0;
@@ -782,7 +840,7 @@ static int gpu26_reserve_all(void *dt, const struct gpu26_target *t)
     }
 
     /* Both copies of the segment list, in case they disagree. */
-    const char *paths[] = {"/arm-io/gfx-asc", "/arm-io/gfx-asc/iop-gfx-nub"};
+    const char *paths[] = {"/arm-io/gfx-asc", gpu26_nub_path(t)};
     const void *first = NULL;
     u32 first_len = 0;
     for (int p = 0; p < 2; p++) {
@@ -883,6 +941,27 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
+ * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled, powered or reserved
+ * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled, as
+ * without this handoff.
+ */
+AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
+{
+    struct t6030_handoff h = {.image = image};
+
+    if (image && image->version == V27_2 && !gpu26_read_adt(&t6031_target, &h.fw) &&
+        h.fw.segments == 3 && !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
+        printf("FDT: GPU: T6031 firmware %s handoff published, GPU enabled\n", image->string);
+        return 0;
+    }
+
+    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled\n");
+    if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
+        printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
+    return 0;
+}
+
+/*
  * G13G (T8103) and G14G (T8112) on firmware whose GPU interface the kernel starts itself (on 27.2,
  * Linux's g14_v27_2 backend). The caller has identified the image iBoot loaded
  * (firmware_gfx_version()) and has no initdata layout for it, and has already published the
@@ -904,6 +983,15 @@ static const struct gpu26_target g14g_target = {
     .tag = "G14G",
     .sgx_compat = "gpu,t8112",
     .gpu_compat = "apple,agx-g14g",
+    .mbox_compat = "apple,asc-mailbox-v4",
+};
+
+static const struct gpu26_target g14s_target = {
+    .tag = "G14S",
+    .sgx_compat = "gpu,t6020",
+    .gpu_compat = "apple,agx-t6020",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .pmp_label = "pmp-gfx",
     .mbox_compat = "apple,asc-mailbox-v4",
 };
 
@@ -939,7 +1027,8 @@ static int g14g_gpu_publish(void *dt, void *arg)
             bail("FDT: GPU: %s cannot publish /chosen/aurora-gpu-resources/sgx\n", tag);
     }
 
-    if (gpu26_publish_version(dt, h->fw.t, h->image) || gpu26_enable(dt, (void *)h->fw.t))
+    if (gpu26_pmp_domain(dt, h->fw.t) || gpu26_publish_version(dt, h->fw.t, h->image) ||
+        gpu26_enable(dt, (void *)h->fw.t))
         return -1;
 
     /*
@@ -968,6 +1057,8 @@ int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image)
         target = &g13g_target;
     else if (adt_is_compatible(adt, sgx, g14g_target.sgx_compat))
         target = &g14g_target;
+    else if (adt_is_compatible(adt, sgx, g14s_target.sgx_compat))
+        target = &g14s_target;
     else
         return -1;
 

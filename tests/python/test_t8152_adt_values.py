@@ -278,7 +278,8 @@ static struct adt_property nub[8];
 static int nnub;
 #define ADT_FOREACH_PROPERTY(a, node, prop) \
     for (const struct adt_property *prop = nub; prop < nub + nnub; prop++)
-''' + extract(kboot, "static const char *excluded_pmp_props[]", "/* T6000/T8112, and dt_pass_pmp()")
+''' + extract(kboot, "static const char *excluded_pmp_props[]",
+               "static int dt_fill_pmp(int pmp_node)")
           + function(kboot, "static int dt_fill_pmp(int pmp_node)")
           + function(kboot, "static int dt_display_transaction(")
           + extract(kboot, "#define T8152_PMP_COMPAT", "/*\n * T8152 camera") + r'''

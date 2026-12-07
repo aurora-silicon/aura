@@ -20,7 +20,6 @@
  * cache and background work after a warm reboot; Linux allows every I/O command 30 s.
  */
 #define NVME_WRITE_TIMEOUT    30000000
-#define NVME_ENABLE_TIMEOUT   5000000
 #define NVME_SHUTDOWN_TIMEOUT 5000000
 #define NVME_SUSPEND_TIMEOUT  35000 /* macOS's, from its console */
 #define NVME_QUEUE_SIZE       64
@@ -30,6 +29,16 @@ static u32 nvme_cmd_timeout_us = NVME_TIMEOUT;
 /* NVMe Base Specification 2.0, 3.1.4.1: CAP.MPSMIN, the smallest host memory page size. */
 #define NVME_CAP        0x00
 #define NVME_CAP_MPSMIN GENMASK(51, 48)
+/*
+ * CAP.TO: the controller's reported worst-case time to set CSTS.RDY after CC.EN transitions
+ * from 0 to 1, in 500 ms units (NVMe Base Specification 2.0, 3.1.4.1). Honor CAP.TO while
+ * keeping at least the previous 5 s floor and clamping at 60 s so an invalid value cannot hang
+ * boot.
+ */
+#define NVME_CAP_TO             GENMASK(31, 24)
+#define NVME_CAP_TO_UNIT_US     500000
+#define NVME_ENABLE_TIMEOUT_MIN 5000000
+#define NVME_ENABLE_TIMEOUT_MAX 60000000
 
 #define NVME_CC 0x14
 /* 3.1.4.5: CC.MPS, host memory page size 2^(12 + MPS); PRP entries use it (4.1.1). */
@@ -291,13 +300,21 @@ static bool nvme_ctrl_disable(void)
 
 static bool nvme_ctrl_enable(void)
 {
-    u64 timeout = timeout_calculate(NVME_ENABLE_TIMEOUT);
+    u32 cap_to = FIELD_GET(NVME_CAP_TO, nvme_read64_lo_hi(nvme_base + NVME_CAP));
+    u32 wait_us =
+        min(max(cap_to * NVME_CAP_TO_UNIT_US, NVME_ENABLE_TIMEOUT_MIN), NVME_ENABLE_TIMEOUT_MAX);
+    u64 start = get_ticks();
+    u64 timeout = timeout_calculate(wait_us);
 
     mask32(nvme_base + NVME_CC, NVME_CC_SHN, NVME_CC_EN);
     while (!(read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY) && !timeout_expired(timeout))
         nvme_poll_syslog();
 
-    return read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY;
+    bool ready = read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY;
+    printf("nvme: CAP.TO %u (%u ms): CSTS.RDY %s after %lu ms (wait up to %u ms)\n", cap_to,
+           cap_to * (NVME_CAP_TO_UNIT_US / 1000), ready ? "set" : "not set",
+           ticks_to_usecs(get_ticks() - start) / 1000, wait_us / 1000);
+    return ready;
 }
 
 static bool nvme_ctrl_shutdown(void)
@@ -663,9 +680,10 @@ static bool nvme_ans_reset_for_start(bool power_cycle)
 /*
  * A failed start that got no HELLO at all, or HELLO and then nothing at all: no message of any
  * kind during its IOP power wait, nor in the short grace after it (seen on the J713 with CPU
- * status 0x6e). A firmware that reported a power state, sent anything, or got as far as
- * BOOT_STATUS may be resuming (NAND work around these transitions, a slow power report) and isn't
- * reset under it.
+ * status 0x6e), or a warm start that crashed before its power report with nothing granted
+ * (rtkit_crashed_in_warm_start()): a crashed firmware isn't resuming. A firmware that reported a
+ * power state, sent anything else, or got as far as BOOT_STATUS may be resuming (NAND work around
+ * these transitions, a slow power report) and isn't reset under it.
  */
 static bool nvme_ans_silent(void)
 {
@@ -673,7 +691,18 @@ static bool nvme_ans_silent(void)
         return false;
     bool no_hello = rtkit_no_hello(nvme_rtkit);
     nvme_ans_went_quiet = !no_hello && rtkit_silent_after_power_wait(nvme_rtkit);
-    return no_hello || nvme_ans_went_quiet;
+    if (no_hello || nvme_ans_went_quiet)
+        return true;
+    /*
+     * A warm start that crashed before its power report (J773g, 1 boot in 7: HELLO, the endpoint
+     * map, then an IOP crash with CPU status 0x68) never comes back by itself, and nothing of the
+     * session is lost by a reset: it holds no queue and no buffer this start granted.
+     */
+    if (rtkit_crashed_in_warm_start(nvme_rtkit)) {
+        printf("nvme: ANS crashed in its warm start, before reporting power\n");
+        return true;
+    }
+    return false;
 }
 
 /*

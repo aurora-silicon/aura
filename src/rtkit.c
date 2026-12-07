@@ -497,6 +497,29 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
     return true;
 }
 
+/*
+ * A warm-started firmware keeps the crash log buffer an earlier owner gave it, and its crash
+ * message names that buffer. Under SART the address is physical: the log is read from it only
+ * when the whole buffer lies inside one SART entry (memory an earlier stage granted this
+ * firmware, put back before the start), and the buffer is never freed, as it isn't ours.
+ */
+static void rtkit_adopt_crashlog(rtkit_dev_t *rtk, const struct rtkit_message *msg)
+{
+    u64 pa = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg->msg) & ~rtk->dva_base;
+    size_t sz = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg->msg) << 12;
+
+    rtkit_printf("crash message %#lx\n", (unsigned long)msg->msg);
+    if (rtk->crashlog_bfr.bfr || !rtk->sart || !pa || !sz)
+        return;
+    if (!sart_covers(rtk->sart, pa, sz)) {
+        rtkit_printf("crash log %#lx+%#zx is outside the SART entries; not read\n",
+                     (unsigned long)pa, sz);
+        return;
+    }
+    dc_civac_range((void *)pa, sz);
+    rtk->crashlog_bfr = (struct rtkit_buffer){.bfr = (void *)pa, .dva = pa, .sz = sz};
+}
+
 static void rtkit_crashed(rtkit_dev_t *rtk)
 {
     const u8 *base = rtk->crashlog_bfr.bfr;
@@ -504,7 +527,7 @@ static void rtkit_crashed(rtkit_dev_t *rtk)
 
     rtkit_printf("IOP crashed!\n");
 
-    /* A warm-started session's crash log is in a buffer an earlier owner gave. */
+    /* No buffer: a warm start whose crash message named none under SART (see above). */
     if (!base)
         return;
 
@@ -640,6 +663,8 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                         if (!rtk->crashlog_bfr.bfr && !rtk->inherited) {
                             ok = ok && rtkit_handle_buffer_request(rtk, msg, &rtk->crashlog_bfr);
                         } else {
+                            if (rtk->inherited)
+                                rtkit_adopt_crashlog(rtk, msg);
                             rtkit_crashed(rtk);
                             return -1;
                         }
@@ -1099,6 +1124,16 @@ bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
 
     rtk->timeout_usec = timeout_usec;
     return rtkit_boot_internal(rtk, timeout_usec, false, 0, true);
+}
+
+/*
+ * The last start was warm and ended in a firmware crash before any IOP power report, with no
+ * buffer granted by this start: nothing of this session is lost if the IOP is reset.
+ */
+bool rtkit_crashed_in_warm_start(const rtkit_dev_t *rtk)
+{
+    return rtk->crashed && rtk->inherited && !rtk->iop_power_reported &&
+           !rtkit_has_owned_buffers(rtk);
 }
 
 /* The last start failed because the firmware sent no HELLO: it never answered at all. */

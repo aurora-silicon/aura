@@ -76,6 +76,7 @@ bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec);
 bool rtkit_boot_or_adopt(rtkit_dev_t *rtk, bool *adopted);
 bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec);
 bool rtkit_no_hello(const rtkit_dev_t *rtk);
+bool rtkit_crashed_in_warm_start(const rtkit_dev_t *rtk);
 bool rtkit_silent_after_power_wait(rtkit_dev_t *rtk);
 u32 rtkit_get_timeout(rtkit_dev_t *rtk);
 

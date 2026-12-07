@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""The M2, M3, M4, M4 Pro, M5 Pro and A18 Pro ANE preload handoff: reservations, memory regions
+"""The M2, M3, M3 Pro, M3 Max, M4, M4 Pro, M5 Pro and A18 Pro ANE preload handoff: reservations, memory regions
 and firmware IOVAs.
 
 Runs kboot.c's dt_set_ane_firmware(), dt_set_ane_node(), dt_ane_fill_region() and
 dt_get_or_add_reserved_mem() as they are, on real FDTs built with aura's libfdt, against a
-fake ADT. Segment values are the J615 27.2 /arm-io/ane, J616s 26.6.2 /arm-io/ane0, the Neo (J700)
+fake ADT. Segment values are the J516s and J615 27.2 /arm-io/ane, J516c 27.2 /arm-io/ane0, J616s 26.6.2 /arm-io/ane0, the Neo (J700)
 26.6.2 /arm-io/ane, the J713 26.6.2 /arm-io/ane and the J714s and J716c 27.0 /arm-io/ane0
 segment-ranges, and the J473 27.2 /arm-io/ane (M2, optional: its 13.5 disk path stays). The T6050 DTs also have a soc@200000000 ahead of the /soc that holds the ANE,
 which libfdt resolves "/soc" to.
@@ -19,6 +19,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 BOARDS = {
+    "j516c": dict(compat="apple,t6031-ane", node="ane@3c8000000", adt="/arm-io/ane0",
+                  text=0x10000C34000, data=0x100016F0000, text_sz=0xC8000, data_sz=0x2A4000,
+                  data_iova=0x100000C8000, phys_base=0x10002000000, sibling=0, nub_preload=1,
+                  nub_name="iop-ane0-nub"),
+    "j516s": dict(compat="apple,t6030-ane", node="ane@308000000", adt="/arm-io/ane",
+                  text=0x1000090C000, data=0x1000157C000, text_sz=0xC8000, data_sz=0x2A4000,
+                  data_iova=0x100000C8000, phys_base=0x10002000000, sibling=0, nub_preload=1),
     "j615": dict(compat="apple,t8122-ane", node="ane@310000000", adt="/arm-io/ane",
                  text=0x100009C4000, data=0x100015D0000, text_sz=0xC8000, data_sz=0x2A4000,
                  data_iova=0x100000C8000, phys_base=0x10002000000, sibling=0, nub_preload=1),
@@ -83,8 +90,9 @@ static struct { u64 phys_base; } cur_boot_args = { @PHYS_BASE@UL };
 ''' + layout + r'''
 static struct adt_segment_ranges segments[2];
 static const char *segment_names;
-static u32 names_len, segments_len, preloaded, nub_preloaded;
+static u32 names_len, segments_len, preloaded, nub_preloaded, alt_nub_preloaded;
 static bool have_ane0, have_parent_preloaded, have_nub, have_nub_preloaded;
+static bool have_alt_nub, have_alt_nub_preloaded;
 static u64 dram_base;
 
 static int adt_path_offset(void *tree, const char *path)
@@ -99,8 +107,10 @@ static int adt_path_offset(void *tree, const char *path)
 static int adt_subnode_offset(void *tree, int parent, const char *name)
 {
     (void)tree;
-    if (parent == 1 && !strcmp(name, "iop-ane-nub"))
+    if (parent == 1 && !strcmp(name, "@NUB_NAME@"))
         return have_nub ? 3 : -1;
+    if (parent == 1 && !strcmp(name, "@ALT_NUB_NAME@"))
+        return have_alt_nub ? 4 : -1;
     return -1;
 }
 static const void *adt_getprop(void *tree, int node, const char *name, u32 *len)
@@ -130,6 +140,12 @@ static int adt_getprop_copy(void *tree, int node, const char *name, void *out, s
         memcpy(out, &nub_preloaded, 4);
         return 4;
     }
+    if (node == 4 && !strcmp(name, "pre-loaded") && len == 4) {
+        if (!have_alt_nub_preloaded)
+            return -1;
+        memcpy(out, &alt_nub_preloaded, 4);
+        return 4;
+    }
     if (node == 2 && !strcmp(name, "dram-base") && len == 8) {
         memcpy(out, &dram_base, 8);
         return 8;
@@ -149,6 +165,9 @@ static void reset_adt(void)
     have_nub = @NUB_PRELOAD@;
     have_nub_preloaded = @NUB_PRELOAD@;
     nub_preloaded = @NUB_PRELOAD@ ? 1 : 0;
+    have_alt_nub = false;
+    have_alt_nub_preloaded = false;
+    alt_nub_preloaded = 0;
     dram_base = @DRAM@UL;
     segments[0] = (struct adt_segment_ranges){@TEXT@UL, 0, @DRAM@UL, @TEXT_SZ@, 1};
     segments[1] = (struct adt_segment_ranges){@DATA@UL, @TEXT_SZ@, @DATA_IOVA@UL,
@@ -390,9 +409,56 @@ int main(void)
     else
         assert(!strcmp(status(), "disabled"));
     printf("stray placeholder refused: ok\n");
+    /* Two-child ADT: preserve iop-ane-nub priority and fall back only when pre-loaded!=1. */
+    reset_adt();
+    have_parent_preloaded = false;
+    preloaded = 0;
+    have_nub = true;
+    have_nub_preloaded = true;
+    nub_preloaded = 1;
+    have_alt_nub = true;
+    have_alt_nub_preloaded = false;
+    alt_nub_preloaded = 0;
+    build(true, "okay", true);
+    assert(dt_set_ane_firmware() == 0);
+    check_handoff("okay");
+
+    reset_adt();
+    have_parent_preloaded = false;
+    preloaded = 0;
+    have_nub = true;
+    have_nub_preloaded = false;
+    nub_preloaded = 0;
+    have_alt_nub = true;
+    have_alt_nub_preloaded = true;
+    alt_nub_preloaded = 1;
+    build(true, "okay", true);
+    assert(dt_set_ane_firmware() == 0);
+    check_handoff("okay");
+
+    reset_adt();
+    have_parent_preloaded = false;
+    preloaded = 0;
+    have_nub = true;
+    have_nub_preloaded = true;
+    nub_preloaded = 0;
+    have_alt_nub = true;
+    have_alt_nub_preloaded = false;
+    alt_nub_preloaded = 0;
+    build(true, "okay", true);
+    memcpy(before, blob, sizeof(blob));
+    assert(dt_set_ane_firmware() == 0);
+    if (@OPTIONAL@)
+        assert(!memcmp(before, blob, sizeof(blob)));
+    else
+        assert(!strcmp(status(), "disabled"));
+    printf("two-child nub fallback: ok\n");
+
     return 0;
 }
 '''
+    nub_name = b.get("nub_name", "iop-ane-nub")
+    alt_nub_name = "iop-ane-nub" if nub_name == "iop-ane0-nub" else "iop-ane0-nub"
     for key, value in (("@ADT@", b["adt"]), ("@COMPAT@", b["compat"]), ("@NODE@", b["node"]),
                        ("@TEXTN@", "%x" % b["text"]), ("@DATAN@", "%x" % b["data"]),
                        ("@TEXT@", "0x%x" % b["text"]), ("@DATA@", "0x%x" % b["data"]),
@@ -400,6 +466,8 @@ int main(void)
                        ("@DATA_IOVA@", "0x%x" % b["data_iova"]),
                        ("@PHYS_BASE@", "0x%x" % b["phys_base"]), ("@SIBLING@", str(b["sibling"])),
                        ("@NUB_PRELOAD@", str(b["nub_preload"])),
+                       ("@NUB_NAME@", nub_name),
+                       ("@ALT_NUB_NAME@", alt_nub_name),
                        ("@DRAM@", "0x%x" % b.get("dram", 0x10000000000)),
                        ("@OPTIONAL@", str(b.get("optional", 0)))):
         program = program.replace(key, value)

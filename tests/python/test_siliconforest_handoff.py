@@ -153,17 +153,20 @@ def test_max_probe_requires_exact_opt_in(tmp_path):
 #include "libfdt.h"
 enum { T8122_ID_NOT_RUN };
 struct t8122_powered_identity { int result; };
-struct fw_version_info { int unused; };
-static __attribute__((unused)) const struct fw_version_info *g15_g15c_fw;
+enum { V14_8_3, V27_2 };
+struct fw_version_info { int version; };
+static const struct fw_version_info *g15_g15c_fw, *image;
 static __attribute__((unused)) struct t8122_powered_identity g15_g15c_id;
-static const struct { const char *optin; } g15_soc_t6031 = {"asahi,t6031-gpu"};
-static int board = 1, reads, probes, setups, disabled;
+static const struct { const char *optin; } g15_soc_t6031 = {"aurora,t6031-gpu"};
+static int board = 1, reads, probes, setups, handoffs, disabled;
 static bool t6031_board(void *dt) { return board; }
 static void g15_disable(void *dt) { disabled++; }
 static const struct fw_version_info *dt_t6031_gpu_image(void *dt)
-{ reads++; return NULL; }
+{ reads++; return image; }
 static void t6031_gpu_probe(void *dt) { probes++; }
 static int dt_set_gpu_g15(void *dt, const void *soc) { setups++; return 0; }
+static int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *fw)
+{ assert(fw == image); handoffs++; return 0; }
 ''' + optin + function + r'''
 int main(void)
 {
@@ -175,19 +178,31 @@ int main(void)
     assert(!reads && !probes && !setups && disabled == 1);
     const char *refused[] = {"0", "", "true", "01", "1x"};
     for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
-        assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-gpu", refused[i]));
+        assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", refused[i]));
         assert(!dt_set_gpu_t6031(dt));
         assert(!reads && !probes && !setups);
     }
     char malformed[] = {'1'};
-    assert(!fdt_setprop(dt, chosen, "asahi,t6031-gpu", malformed, sizeof(malformed)));
+    assert(!fdt_setprop(dt, chosen, "aurora,t6031-gpu", malformed, sizeof(malformed)));
     assert(!dt_set_gpu_t6031(dt) && !reads && !probes);
-    assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-gpu", "1"));
+    assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", "1"));
     assert(!dt_set_gpu_t6031(dt));
-    assert(reads == 1 && probes == 1 && setups == 1);
+    assert(reads == 1 && probes == 1 && setups == 1 && !handoffs);
+    /* A 14.8.3 image goes to the 14.x setup, a 27.2 one to the 27.2 handoff, after the probe */
+    const struct fw_version_info v14 = {V14_8_3}, v27 = {V27_2};
+    image = &v14;
+    assert(!dt_set_gpu_t6031(dt));
+    assert(reads == 2 && probes == 2 && setups == 2 && !handoffs);
+    image = &v27;
+    assert(!dt_set_gpu_t6031(dt));
+    assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);
+    assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", "0"));
+    assert(!dt_set_gpu_t6031(dt));
+    assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);
+    assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", "1"));
     board = 0;
     assert(!dt_set_gpu_t6031(dt));
-    assert(reads == 1 && probes == 1 && setups == 1);
+    assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);
     return 0;
 }
 ''')

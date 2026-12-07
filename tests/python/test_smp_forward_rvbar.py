@@ -24,7 +24,8 @@ from test_locked_dart_tables import function
 def test_earlier_stage_base_is_forwarded_by_an_absolute_veneer(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
-        "smp_write_veneer", "smp_forward_rvbar", "smp_prepare_rvbar"))
+        "smp_write_veneer", "smp_forward_rvbar", "smp_relay_locked_rvbar",
+        "smp_prepare_rvbar"))
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>

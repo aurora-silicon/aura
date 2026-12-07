@@ -5,8 +5,10 @@ Stage 2 and the development proxy, for Aurora Silicon and Omarchy Mac.
 
 ## Build
 
-Install an AArch64 GCC cross compiler, or LLVM with Clang and LLD, and Rust
-with the `aarch64-unknown-none-softfloat` target.
+Install an AArch64 GCC cross compiler with GNU binutils 2.43 or newer, or LLVM
+with Clang and LLD, and Rust with the `aarch64-unknown-none-softfloat` target.
+Older binutils ignore `-z pack-relative-relocs` and leave the Linux ESP
+Stage 2 too little room below its limit.
 
 ```sh
 git clone https://github.com/aurora-silicon/aura.git

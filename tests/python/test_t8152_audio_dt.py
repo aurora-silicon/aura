@@ -164,9 +164,9 @@ static void build_tree(bool minimal, bool with_chosen, bool with_stale_safety)
     if (with_chosen) {
         int chosen = node_at("/", "chosen");
         if (with_stale_safety) {
-            int stale = fdt_add_subnode(dt, chosen, "asahi-speaker-safety");
+            int stale = fdt_add_subnode(dt, chosen, "aurora-speaker-safety");
             assert(stale >= 0);
-            assert(!fdt_setprop_u32(dt, stale, "asahi,adt-acoustic-id", 99));
+            assert(!fdt_setprop_u32(dt, stale, "aurora,adt-acoustic-id", 99));
         }
     }
 
@@ -192,7 +192,7 @@ int main(void)
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    assert(fdt_path_offset(dt, "/chosen/asahi-speaker-safety") < 0);
+    assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
     int amp = fdt_node_offset_by_compatible(dt, -1, "ti,sn012776");
     int len = 0;
     const u8 *cfg = fdt_getprop(dt, amp, "apple,speaker-config", &len);
@@ -208,7 +208,7 @@ int main(void)
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    assert(fdt_path_offset(dt, "/chosen/asahi-speaker-safety") < 0);
+    assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
     assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 legacy memory logs "));
 
     /* 3. Complete CPMS profile: replaces stale node and publishes all profile properties. */
@@ -218,11 +218,11 @@ int main(void)
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    int safety = fdt_path_offset(dt, "/chosen/asahi-speaker-safety");
+    int safety = fdt_path_offset(dt, "/chosen/aurora-speaker-safety");
     assert(safety >= 0);
-    const fdt32_t *aid = fdt_getprop(dt, safety, "asahi,adt-acoustic-id", &len);
+    const fdt32_t *aid = fdt_getprop(dt, safety, "aurora,adt-acoustic-id", &len);
     assert(aid && len == 4 && fdt32_to_cpu(*aid) == 48);
-    assert(fdt_getprop(dt, safety, "asahi,adt-speaker-cpms-instant-raw", &len) && len == 8);
+    assert(fdt_getprop(dt, safety, "aurora,adt-speaker-cpms-instant-raw", &len) && len == 8);
 
     /* 4. Partial CPMS profiles: fail closed before touching amps or marking dt_ready. */
     cpms_mode = CPMS_PARTIAL_MISSING_LONG;
