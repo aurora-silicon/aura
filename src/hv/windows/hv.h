@@ -305,8 +305,11 @@ void hv_arm_wfi_wake(void);
 
 struct boot_args;
 bool hv_fb_init(struct boot_args *gba);
+bool hv_fb_shadow_active(void);
 void hv_fb_convert_slice(u32 lines);
+void hv_fb_convert_tick(void);
 void hv_fb_convert_idle(void);
+void hv_fb_draw_bugcheck_banner(const char *line1, const char *line2, const char *line3);
 void hv_fb_report(void);
 u64 hv_fb_shadow_ctl(u64 action);
 bool hv_fb_shadow_contains(u64 pa);
