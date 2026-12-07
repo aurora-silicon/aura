@@ -16,6 +16,7 @@
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_borealis_j804.h"
+#include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
 #include "hv_cppc.h"
 #include "hv_platform.h"
@@ -1168,6 +1169,7 @@ int hv_start(void *entry, u64 regs[4])
                       ret == 2 ? "guest SYSTEM_RESET" :
                                  "guest session failed or refused";
     hv_usb_teardown(why);
+    hv_sdxc_j804_teardown(why);
     /* G1: GPU forwarding off and firmware regions unmapped; the GPU itself is left running. */
     hv_gpu_teardown(why);
     /* D5: an NVMe-backed disk closes with the controller shutdown before the proxy runs again. */
