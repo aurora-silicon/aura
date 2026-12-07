@@ -97,6 +97,9 @@ jobs:
       - name: Test boot= splitting and initramfs checks
         run: sh tests/run-boot-spec.sh
 
+      - name: Test the legacy /chosen aliases
+        run: sh tests/run-kboot-legacy.sh
+
       - name: Run pytest with clang
         if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'llvm'
         env:

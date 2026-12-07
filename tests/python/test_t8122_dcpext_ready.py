@@ -170,9 +170,9 @@ static void world(void)
     node = fdt_add_subnode(dt, 0, "aliases");
     assert(node >= 0 && !fdt_setprop_string(dt, node, "dcpext", "/soc/dcpext"));
     assert(!fdt_setprop_string(dt, node, "dcp", "/soc/dcp"));
-    /* Armed: chosen.asahi,t8122-dcpext=1 and the internal display handoff. */
+    /* Armed: chosen.aurora,t8122-dcpext=1 and the internal display handoff. */
     node = fdt_add_subnode(dt, 0, "chosen");
-    assert(node >= 0 && !fdt_setprop_string(dt, node, "asahi,t8122-dcpext", "1"));
+    assert(node >= 0 && !fdt_setprop_string(dt, node, "aurora,t8122-dcpext", "1"));
 }
 static bool ready(void)
 {
@@ -230,12 +230,12 @@ int main(void)
     assert(!dt_reserve_dcpext_firmware(false) && !ready());
     still_disabled();
     /* The reservation is opt-in. */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     unarmed();
     const char *values[] = {"0", "", "11", "yes"};
     for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
         world();
-        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext",
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext",
                                    values[i]));
         unarmed();
     }
@@ -243,27 +243,27 @@ int main(void)
      * No config line: on by default where the external processor runs the internal handoff's
      * image (its first segment is the internal DCP's text), unless a config line was lost.
      */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0];
     assert(!dt_reserve_dcpext_firmware(false) && ready() && reservations == 2);
     still_disabled();
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0]; chosen_lost = true;
     unarmed();
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0]; dcp_segments[0].size += 0x4000; /* not the same image */
     unarmed();
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0];
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t8122-handoff"));
     unarmed(); /* the shared image needs the internal handoff too */
     for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
         world(); dcp_segments[0] = segments[0]; /* =0 (any value but 1) turns the default off */
-        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext",
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext",
                                    values[i]));
         unarmed();
     }
-    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext", "1", 1));
+    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext", "1", 1));
     unarmed(); /* "1" without its NUL */
     world(); assert(!fdt_del_node(dt, fdt_path_offset(dt, "/chosen")));
     unarmed();
@@ -277,7 +277,7 @@ int main(void)
     world(); assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t8103"));
     assert(!dt_reserve_dcpext_firmware(false) && !ready() && !reservations);
     /* Default on, but a DART of the processor cannot be kept (locked, unreservable): refused. */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0]; darts_result = -1;
     { unsigned char before[sizeof(blob)]; memcpy(before, blob, sizeof(blob));
       assert(!dt_reserve_dcpext_firmware(false) && !ready() && !memcmp(before, blob, sizeof(blob))); }
@@ -285,13 +285,13 @@ int main(void)
     world(); darts_result = -1; /* the opt-in =1 path checks the DARTs too */
     assert(!dt_reserve_dcpext_firmware(false) && !ready());
     /* Same segment 0, different image (uuid), or segment 0 not the text: off by default. */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0]; ext_uuid = "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD";
     unarmed();
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     segments[0].unk = 2; dcp_segments[0] = segments[0];
     unarmed();
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0]; ext_uuid = NULL;
     unarmed();
     /*
@@ -299,7 +299,7 @@ int main(void)
      * second time: the text gets this processor's IOVA, the log stays physical.
      */
     for (int log = 0; log < 2; log++) {
-        world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+        world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
         dcp_segments[0] = segments[0];
         if (log) segments[1].unk = 0xa;
         int rm = fdt_path_offset(dt, "/reserved-memory");
@@ -323,7 +323,7 @@ int main(void)
         assert(!fdt_getprop(dt, oslog, "iommu-addresses", NULL));
     }
     /* The internal DCP's text already maps it: this processor's entry is appended to it. */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0];
     {
         int text = fdt_add_subnode(dt, fdt_path_offset(dt, "/reserved-memory"), "dcp-text");
@@ -348,7 +348,7 @@ int main(void)
     }
     /* A reused log that already has an IOVA, or a partial overlap of the text, refuses. */
     for (int bad = 0; bad < 2; bad++) {
-        world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+        world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
         dcp_segments[0] = segments[0]; segments[1].unk = 0xa;
         int rm = fdt_path_offset(dt, "/reserved-memory");
         int n2 = fdt_add_subnode(dt, rm, bad ? "dcp-text" : "dcp-oslog");
@@ -370,7 +370,7 @@ int main(void)
     assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/dcpext"), "compatible", "apple,t6031-dcpext"));
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t8122-handoff"));
     assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t6031-handoff", 1));
-    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
     dcp_segments[0] = segments[0];
     assert(!dt_reserve_dcpext_firmware(false) && reservations == 2);
     {
@@ -384,8 +384,8 @@ int main(void)
     assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/dcpext"), "compatible", "apple,t6031-dcpext"));
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t8122-handoff"));
     assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t6031-handoff", 1));
-    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
-    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t6031-dcpext", "0"));
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6031-dcpext", "0"));
     dcp_segments[0] = segments[0];
     assert(!dt_reserve_dcpext_firmware(false) && !reservations);
     assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcpext"), T6031_DCPEXT_READY, NULL));
@@ -396,8 +396,8 @@ int main(void)
     assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/dcpext"), "compatible", "apple,t6031-dcpext"));
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t8122-handoff"));
     assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t6031-handoff", 1));
-    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
-    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t6031-dcpext", "1"));
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6031-dcpext", "1"));
     dcp_segments[0] = segments[0];
     assert(!dt_reserve_dcpext_firmware(false) && reservations == 2);
     {
@@ -412,8 +412,8 @@ int main(void)
         assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/dcpext"), "compatible", "apple,t6031-dcpext"));
         assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t8122-handoff"));
         assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t6031-handoff", 1));
-        assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,t8122-dcpext"));
-        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t6031-dcpext", "1"));
+        assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8122-dcpext"));
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6031-dcpext", "1"));
         if (mismatch == 0) {
             /* Mismatched ADT text range (dcp_segments[0] differs from segments[0]). */
             dcp_segments[0].phys = segments[0].phys + 0x100000;
