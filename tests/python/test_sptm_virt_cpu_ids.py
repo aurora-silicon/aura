@@ -236,6 +236,7 @@ static void s2r_console_to_aon(void) {}
 static void iodev_console_flush(void) {}
 static void s2r_console_off(void) {}
 static void sptm_virt_s2r_dump_prio(u64 a, u64 b) {}
+static void sptm_virt_mark_parked(int cpu) { (void)cpu; }
 static void sptm_virt_park_others(void) {}
 static void uartproxy_run(struct uartproxy_msg_start *start)
 {
