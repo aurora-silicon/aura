@@ -1501,7 +1501,120 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
  * [x19]).  Wrong-but-mapped on another build, so this stays a diagnostic and
  * nothing depends on the value.
  */
-#define HV_NT_KIBUGCHECKDATA_RVA 0xdbb9a0
+#define HV_NT_KIBUGCHECKDATA_RVA     0xdbb9a0
+#define HV_NT_PSLOADEDMODULELIST_RVA 0xd6a7e0
+
+static u64 t8142_nt_resolved_base;
+static u64 t8142_nt_kibugcheckdata_rva;
+static u64 t8142_nt_psloadedmodulelist_rva;
+
+static bool hv_read_guest16(u64 va, u16 *out)
+{
+    if (va & 1)
+        return false;
+    u64 pa = hv_absent_pmu_translate(va, false, 2);
+    if (!pa)
+        return false;
+    *out = read16(pa);
+    return true;
+}
+
+static bool hv_read_guest_cstr(u64 va, char *buf, size_t cap)
+{
+    if (!cap)
+        return false;
+    for (size_t i = 0; i + 1 < cap; i++) {
+        u64 pa = hv_absent_pmu_translate(va + i, false, 1);
+        if (!pa)
+            return false;
+        char c = (char)read8(pa);
+        buf[i] = c;
+        if (!c)
+            return true;
+    }
+    buf[cap - 1] = 0;
+    return true;
+}
+
+static u64 hv_nt_find_export_rva(u64 base, const char *target)
+{
+    u32 mz = 0, lfanew = 0, sig = 0, exp_rva = 0, exp_sz = 0;
+    u16 opt_magic = 0;
+
+    if (!base || !hv_read_guest32(base, &mz) || (mz & 0xffff) != 0x5a4d)
+        return 0;
+    if (!hv_read_guest32(base + 0x3c, &lfanew) || lfanew < 0x40 || lfanew > 0x1000)
+        return 0;
+    u64 nt = base + lfanew;
+    if (!hv_read_guest32(nt, &sig) || sig != 0x00004550)
+        return 0;
+    if (!hv_read_guest16(nt + 24, &opt_magic) || opt_magic != 0x20b)
+        return 0;
+    if (!hv_read_guest32(nt + 24 + 112, &exp_rva) || !hv_read_guest32(nt + 24 + 116, &exp_sz) ||
+        !exp_rva || exp_sz < 40)
+        return 0;
+
+    u64 ed = base + exp_rva;
+    u32 n_names = 0, funcs_rva = 0, names_rva = 0, ords_rva = 0;
+    if (!hv_read_guest32(ed + 24, &n_names) || !hv_read_guest32(ed + 28, &funcs_rva) ||
+        !hv_read_guest32(ed + 32, &names_rva) || !hv_read_guest32(ed + 36, &ords_rva) ||
+        !n_names || n_names > 32768 || !funcs_rva || !names_rva || !ords_rva)
+        return 0;
+
+    /* Binary search on the sorted PE export name table. */
+    u32 lo = 0, hi = n_names;
+    char namebuf[64];
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u32 nrva = 0;
+        if (!hv_read_guest32(base + names_rva + (u64)mid * 4, &nrva) ||
+            !hv_read_guest_cstr(base + nrva, namebuf, sizeof(namebuf)))
+            break;
+        int cmp = strcmp(namebuf, target);
+        if (cmp == 0) {
+            u16 ord = 0;
+            u32 frva = 0;
+            if (hv_read_guest16(base + ords_rva + (u64)mid * 2, &ord) &&
+                hv_read_guest32(base + funcs_rva + (u64)ord * 4, &frva))
+                return frva;
+            return 0;
+        }
+        if (cmp < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+static void hv_nt_resolve_exports(void)
+{
+    if (!t8142_kernel_base || t8142_nt_resolved_base == t8142_kernel_base)
+        return;
+    u64 kbc = hv_nt_find_export_rva(t8142_kernel_base, "KiBugCheckData");
+    u64 psl = hv_nt_find_export_rva(t8142_kernel_base, "PsLoadedModuleList");
+    if (!kbc || !psl)
+        return;
+    t8142_nt_resolved_base = t8142_kernel_base;
+    t8142_nt_kibugcheckdata_rva = kbc;
+    t8142_nt_psloadedmodulelist_rva = psl;
+    printf("HV: %s: resolved ntoskrnl exports (base 0x%lx): KiBugCheckData=+0x%lx "
+           "PsLoadedModuleList=+0x%lx\n",
+           hv_absent_pmu_chip(), t8142_kernel_base, kbc, psl);
+}
+
+static u64 hv_nt_kibugcheckdata_rva(void)
+{
+    hv_nt_resolve_exports();
+    return t8142_nt_kibugcheckdata_rva ? t8142_nt_kibugcheckdata_rva : HV_NT_KIBUGCHECKDATA_RVA;
+}
+
+static u64 hv_nt_psloadedmodulelist_rva(void)
+{
+    hv_nt_resolve_exports();
+    return t8142_nt_psloadedmodulelist_rva ? t8142_nt_psloadedmodulelist_rva
+                                           : HV_NT_PSLOADEDMODULELIST_RVA;
+}
 
 /*
  * EPROCESS field offsets for the kernel under test, taken from its own exported
@@ -1679,7 +1792,7 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
     if (++stuck < 3) /* a few ticks at the same PC, not a momentary sample */
         return;
 
-    u64 pa = hv_absent_pmu_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, 40);
+    u64 pa = hv_absent_pmu_translate(t8142_kernel_base + hv_nt_kibugcheckdata_rva(), false, 40);
     if (!pa)
         return;
 
@@ -1807,7 +1920,6 @@ bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
  * independently.  A different build fails that check and simply gets no module
  * scanning, rather than having arbitrary guest memory interpreted as a list.
  */
-#define HV_NT_PSLOADEDMODULELIST_RVA 0xd6a7e0
 #define HV_NT_LDR_DLLBASE            0x30
 #define HV_NT_MAX_MODULES            256
 
@@ -1880,7 +1992,7 @@ static void hv_scan_guest_modules(void)
     if (scan_ticks > 60 && (scan_ticks % 15) != 0)
         return;
 
-    u64 head = t8142_kernel_base + HV_NT_PSLOADEDMODULELIST_RVA;
+    u64 head = t8142_kernel_base + hv_nt_psloadedmodulelist_rva();
     u64 entry;
     static bool reported;
 
@@ -1949,14 +2061,24 @@ static void hv_scan_guest_modules(void)
  */
 static bool t8142_bugcheck_seen;
 
+static void hv_bugstack_build_modules(void);
+static const char *hv_bugstack_format_addr(u64 addr, u64 *off_out);
+
 void hv_check_t8142_bugcheck(void)
 {
     static bool reported;
 
+    /* No undef trap may have named the kernel yet: find it from the guest's vectors. */
+    if (chip_id == T8142 && !reported && !t8142_kernel_base) {
+        u64 vbar = mrs(VBAR_EL12);
+        if (vbar >= 0xffff000000000000UL)
+            t8142_kernel_base = hv_find_guest_pe_base(vbar);
+    }
     if (chip_id != T8142 || reported || !t8142_kernel_base)
         return;
 
-    u64 pa = hv_absent_pmu_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, 40);
+    u64 kbc_rva = hv_nt_kibugcheckdata_rva();
+    u64 pa = hv_absent_pmu_translate(t8142_kernel_base + kbc_rva, false, 40);
     if (!pa)
         return;
 
@@ -1966,8 +2088,21 @@ void hv_check_t8142_bugcheck(void)
 
     reported = true;
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
+    u64 p1 = read64(pa + 8), p2 = read64(pa + 16), p3 = read64(pa + 24), p4 = read64(pa + 32);
     printf("HV: %s: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", hv_absent_pmu_chip(),
-           code, read64(pa + 8), read64(pa + 16), read64(pa + 24), read64(pa + 32));
+           code, p1, p2, p3, p4);
+    hv_bugstack_build_modules();
+    u32 fault_insn = 0;
+    bool have_insn = p2 >= 0xffff000000000000UL && !(p2 & 3) && hv_read_guest32(p2, &fault_insn);
+    u64 mod_off = 0;
+    const char *mod_name = hv_bugstack_format_addr(p2, &mod_off);
+    char b1[160], b2[160], b3[160];
+    snprintf(b1, sizeof(b1), "BC=0x%lx P1=%lx P2=%lx P3=%lx", code, p1, p2, p3);
+    snprintf(b2, sizeof(b2), "P4=%lx MOD=%s+0x%lx INSN=%08x(%d)", p4, mod_name ? mod_name : "?",
+             mod_off, fault_insn, have_insn ? 1 : 0);
+    snprintf(b3, sizeof(b3), "K=%lx PSL=+0x%lx KBC=+0x%lx SITES=%u VBAR=%lx", t8142_kernel_base,
+             hv_nt_psloadedmodulelist_rva(), kbc_rva, t8142_pmu_site_count, mrs(VBAR_EL12));
+    hv_fb_draw_bugcheck_banner(b1, b2, b3);
 #if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     if (hv_native_aic_windows_active()) {
         u32 cpu = smp_id();
@@ -2022,9 +2157,23 @@ static u32 bugstack_mod_count;
 static u32 bugstack_mod_state; /* 0 not built, 1 building, 2 ready */
 static u64 bugstack_done_mask;
 
+static const char *hv_bugstack_format_addr(u64 addr, u64 *off_out)
+{
+    for (u32 i = 0; i < bugstack_mod_count; i++) {
+        if (addr >= bugstack_mod[i].base && addr - bugstack_mod[i].base < bugstack_mod[i].size) {
+            if (off_out)
+                *off_out = addr - bugstack_mod[i].base;
+            return bugstack_mod[i].name;
+        }
+    }
+    if (off_out)
+        *off_out = 0;
+    return NULL;
+}
+
 static void hv_bugstack_build_modules(void)
 {
-    u64 head = t8142_kernel_base + HV_NT_PSLOADEDMODULELIST_RVA;
+    u64 head = t8142_kernel_base + hv_nt_psloadedmodulelist_rva();
     u64 entry, first_base;
     u32 n = 0;
 
@@ -2304,8 +2453,10 @@ void hv_track_t8142_undef_vector(struct exc_info *ctx)
             }
             spin_unlock(&t8142_sweep_lock);
 
-            if (do_sweep)
+            if (do_sweep) {
                 hv_sweep_guest_images(pe_base);
+                hv_scan_guest_modules();
+            }
 
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_LOWER_A64);
