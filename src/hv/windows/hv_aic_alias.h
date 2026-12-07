@@ -82,4 +82,10 @@ void hv_aic_alias_t8152_usb(u32 port_mask);
  */
 int hv_aic_alias_t8152_gpu(const u32 lines[4], bool live);
 
+/*
+ * T8152 ANE: publish the H18 Neural Engine primary IRQ line under its own number (< 1020)
+ * while live; false withdraws it.
+ */
+int hv_aic_alias_t8152_ane(u32 line, bool live);
+
 #endif
