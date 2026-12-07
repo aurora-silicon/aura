@@ -6,10 +6,13 @@ Failure model recorded before changing src/kboot_display_handoff.c:
   71F140DC-F18D-31B3-9772-537A5CC8400D (26B131) on dcp and dcpext, with /arm-io/disp0
   clock-ids indexing /arm-io clock-frequencies from DCP_CLOCK_ID_BASE (256), requiring a
   non-zero primary clock and allowing an explicit 0 Hz secondary clock.
-- Both J616c and J614c select the matching 27.2 row on dcp_soc_t6041_max by iop-dcp-nub
+- J616c, J614c and J616s select the matching 27.2 row of dcp_fws_t6041_block by iop-dcp-nub
   UUID, and clock-frequencies is indexed dynamically from the IDs read out of /arm-io/disp0
   clock-ids.
-- Wrong chip (T6040), non-T6041 boards (J616s), unsupported OS firmware (e.g. 27.0),
+- The M4 Pro (chip T6040, J616s) runs the same DCP image and publishes the same 27.2
+  handoff from its own profile (dcp_fws_t6041_block is shared by both chips).
+- A chip whose device tree is the other chip's (T6040 with a J616c tree, T6041 with a J616s
+  tree), unsupported OS firmware (e.g. 27.0),
   wrong or missing iop-dcp-nub UUID, missing DT display aliases, or
   missing/empty/excess/below-base/duplicate/out-of-range/zero-primary clock metadata must
   refuse before reserving __OS_LOG or performing any MMIO, leaving the FDT byte-for-byte
