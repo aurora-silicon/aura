@@ -305,7 +305,7 @@ HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	input_model.o hv_input.o scanout_model.o hv_scanout.o \
 	hv_cppc.o hv_power.o hv_borealis_j804.o hv_audio_j804.o hv_pmp_j804.o hv_isp_j804.o hv_sep_j804.o hv_sdxc_j804.o hv_ave_j804.o hv_ane_j804.o j804_n1.o \
 	mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o mtp_bringup.o hv_mtp_t8152.o \
-	windows_esp_boot.o) \
+	windows_esp_boot.o hv_logstrip.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
 endif
 

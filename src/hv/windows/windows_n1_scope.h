@@ -3,9 +3,9 @@
  * phandle values or raw ADT data are embedded here. Included by windows_n1.c. */
 #define N1_SCOPE_NODES 4096
 #define N1_SCOPE_PMGR  2048
-/* Qualified J813 bound, not an ADT format limit: the complete retained tree
- * has unrelated nodes with 226 and 152 properties. */
-#define N1_SCOPE_PROPS 256
+/* Qualified T8142 Air bound, not an ADT format limit: J813 (26.x) has nodes
+ * with 226 properties and J815 (27.x) carveout-memory-map has 272 properties. */
+#define N1_SCOPE_PROPS 512
 struct n1_scope_node {
     u32 offset;
     int parent;
@@ -195,7 +195,10 @@ static int n1_scope_mappers(void)
             return -1;
         u32 len;
         const void *reg = adt_getprop(adt, mapper[i], "reg", &len);
-        if (i < 3 ? reg != NULL : (!reg || len != 4 || le32(reg) != 17))
+        /* macOS 26.x leaves mapper-apcie0-{control,alpha,beta} without reg;
+         * macOS 27.x assigns static non-reserved SIDs 1, 2, 3. */
+        if (i < 3 ? (reg != NULL && (len != 4 || le32(reg) != i + 1))
+                  : (!reg || len != 4 || le32(reg) != 17))
             return -1;
     }
     if (!adt_is_compatible(adt, consumer[3], "pcie-apiodma,t6020") ||
