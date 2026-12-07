@@ -11,6 +11,9 @@
 #include "types.h"
 #include "utils.h"
 #include "vsprintf.h"
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+#include "hv/windows/hv_logstrip.h"
+#endif
 #include "xnuboot.h"
 #ifdef AURA_WINDOWS
 #include "hv/windows/hv_ahci_nvme.h"
@@ -250,6 +253,10 @@ void flush_and_reboot(void)
         printf("reset re-entered; parking this CPU\n");
         goto park;
     }
+#if defined(ESP_STAGE2)
+    /* No serial cable on the ESP launcher: leave the reason on the panel before the reset. */
+    hv_fb_logstrip_fatal(60);
+#endif
     /* D4: an attached xHCI must not keep DMA-ing into guest RAM through a live DART. */
     hv_usb_emergency_stop();
     /* G1: no guest access reaches the GPU from here on (the GPU itself is not touched). */

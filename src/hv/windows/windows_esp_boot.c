@@ -14,6 +14,7 @@
 #include "hv.h"
 #include "hv_ahci.h"
 #include "hv_ahci_nvme.h"
+#include "hv_logstrip.h"
 #include "mcc.h"
 #include "memory.h"
 #include "smc.h"
@@ -160,8 +161,10 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
 
     u8 n1_desc[HV_WINDOWS_N1_DESCRIPTOR_SIZE];
     memset(n1_desc, 0, sizeof(n1_desc));
-    bool n1_ok = (hv_windows_n1_acquire(n1_desc, sizeof(n1_desc)) == 0);
-    printf("WIN-ESP: Centauri N1 handoff: %s\n", n1_ok ? "acquired" : "skipped (non-fatal)");
+    int n1_rc = hv_windows_n1_acquire(n1_desc, sizeof(n1_desc));
+    bool n1_ok = (n1_rc == 0);
+    printf("WIN-ESP: Centauri N1 handoff: %s (rc=%d)\n",
+           n1_ok ? "acquired" : "skipped (non-fatal)", n1_rc);
 
     /* Place guest RAM cleanly above Aura's heap, BGRA FB shadow, bounce pool, and MTP staging [0x10020000000, +2M). */
     u64 hw = heapblock_high_water();
@@ -182,6 +185,10 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
     unmap_adt_node_regs("/arm-io/ans");
     unmap_adt_node_regs("/arm-io/sart-ans");
     unmap_adt_node_regs("/arm-io/dart-ans");
+
+    /* No serial cable here: show the guest's uart0 output on the panel instead (hv_logstrip.h). */
+    if (hv_logstrip_map_guest_uart() < 0)
+        printf("WIN-ESP: guest uart0 log strip unavailable\n");
 
     /* Attach carrier AHCI-over-NVMe (installs hardware LBA fence + hooks ABAR 0xF40000000). */
     if (hv_ahci_attach_nvme_direct(&carrier_req, phys_base, mem_top) < 0) {
@@ -307,7 +314,9 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
         !adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen", "aura,windows-cpufreq-v1",
                                &one, sizeof(one)) ||
         !adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen", "aura,windows-mtp-disabled",
-                               &zero, sizeof(zero))) {
+                               &zero, sizeof(zero)) ||
+        !adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen", "aura,windows-usb-disabled",
+                               &one, sizeof(one))) {
         printf("WIN-ESP: failed to insert /chosen Windows properties\n");
         return;
     }
@@ -337,6 +346,7 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
     printf("WIN-ESP: jumping to Mu UEFI at 0x%lx (boot_args=0x%lx)...\n",
            (u64)(guest_base + J815_MU_ENTRY_OFFSET), (u64)(guest_base + bootargs_off));
     fb_shutdown(false);
+    hv_logstrip_start();
 
     u64 regs[4] = {guest_base + bootargs_off, 0, 0, 0};
     int status = hv_start((void *)(guest_base + J815_MU_ENTRY_OFFSET), regs);
