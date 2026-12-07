@@ -56,7 +56,16 @@ struct adt_segment_ranges {
     u64 phys, iova, remap;
     u32 size, unk;
 } __attribute__((packed));
-struct { int version; const char *string; } os_firmware;
+struct { int version; const char *string; const char *iboot; } os_firmware;
+static int firmware_os_components(void)
+{
+    static const char train[] = "mBoot-18000.161.10.";
+    if (os_firmware.version == V26_6_2)
+        return V26_6_2;
+    if (os_firmware.iboot && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
+        return V26_6_2;
+    return os_firmware.version;
+}
 struct { u64 mem_size; } cur_boot_args;
 u32 chip_id;
 void *adt;
@@ -198,6 +207,7 @@ static void reset(void)
     segments_present = true;
     chip_id = T8140;
     os_firmware.version = V26_6_2;
+    os_firmware.iboot = NULL;
     os_firmware.string = "26.6.2";
     cur_boot_args.mem_size = 0x1000000;
     expected_heap_size = ISP_T8140_HEAP_TOP - 0x21ec000;
@@ -293,6 +303,17 @@ int main(void)
     assert(isp_get_heap(&phys, &iova, &size) == 0);
     assert(iova == 0x16ec000 && size == 0x114000);
     assert(dapf_calls == 1 && allocations == 1);
+
+    /* T8140 26.7/26.7.1 train stubs map to V26_6_2 via firmware_os_components(). */
+    reset(); chip_id = T8140; revision = ISP_VER_T8140;
+    os_firmware.version = V27_0; os_firmware.string = "26.7";
+    os_firmware.iboot = "mBoot-18000.161.10.701.1";
+    success();
+    /* Unmatched train (e.g. 27.2 without 18000.161.10. prefix) still fails closed. */
+    reset(); chip_id = T8140; revision = ISP_VER_T8140;
+    os_firmware.version = V27_2; os_firmware.string = "27.2";
+    os_firmware.iboot = "mBoot-19000.0.0";
+    failure();
 
     /* 27.2's firmware ends there too; the segment check is what admits it. */
     reset(); chip_id = T8142;

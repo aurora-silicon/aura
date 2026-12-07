@@ -47,6 +47,8 @@ typedef uint8_t u8;
 _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8132 0x8132
+#define T8142 0x8142
 #define SZ_16K 0x4000UL
 #define SZ_1M  0x100000UL
 #define SZ_32M 0x2000000UL
@@ -549,6 +551,77 @@ int main(int argc, char **argv)
 
     puts("T6040 hibernation layout PASS");
 
+    /*
+     * T8142 (J815, MacBook Air 15" M5): RAM starts at 0x10003058000, LO = 0x10004000000,
+     * region-id-45 = [LO, LO + 512 MiB), region-id-353 wraps region-id-45 from RAM,
+     * region-id-46 starts at LO + 512 MiB. Slot = LO + 432 MiB, end = LO + 512 MiB.
+     */
+    {
+        const u64 j815_ram = 0x10003058000UL;
+        const u64 j815_slot = LO + 432 * SZ_1M;
+        const u64 j815_end = LO + 512 * SZ_1M;
+        const u64 j815_sizes[] = {0x3f84a8000UL, 0x5f84a8000UL, 0x7d84a8000UL}; /* 16/24/32 GiB */
+
+        for (size_t i = 0; i < ARRAY_SIZE(j815_sizes); i++) {
+            boot_at(loads[1], TOP_OFF, 0x16000000UL); /* direct boot= heap ~+398 MiB at LOAD_MAX */
+            chip_id = T8142;
+            cur_boot_args.phys_base = j815_ram;
+            cur_boot_args.mem_size = j815_sizes[i];
+            map_move(2, "region-id-24", j815_ram, j815_sizes[i]);
+            map_move(2, "region-id-25", 0x1000232c000UL, 0xd2c000UL);
+            map_move(2, "region-id-45", LO, 512 * SZ_1M);
+            map_move(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+            map_entry(2, "region-id-353", j815_ram, (LO + 512 * SZ_1M) - j815_ram);
+
+            kboot_request_hibernate_layout(true);
+            assert(fixed_asked);
+            kboot_decide_hibernate_layout();
+            assert(hib_dt_base == j815_slot && hib_heap_base == j815_slot + 2 * SZ_1M &&
+                   hib_heap_end == j815_end);
+            assert(!prepare_dt() && has_chosen("aura,hibernate-layout") &&
+                   has_chosen("aura,hibernate-dt"));
+            assert(rsv_covers(j815_ram, FIXED) && rsv_covers(FIXED_END, j815_end));
+            assert(!rsv_meets(FIXED, FIXED_END));
+            assert(kernel_accepts(dt, j815_slot));
+        }
+
+        /* T8142: region-id-45 moved or resized must refuse. */
+        boot_at(loads[0], TOP_OFF, HEAP_OFF);
+        chip_id = T8142;
+        cur_boot_args.phys_base = j815_ram;
+        cur_boot_args.mem_size = j815_sizes[2];
+        map_move(2, "region-id-24", j815_ram, j815_sizes[2]);
+        map_move(2, "region-id-45", LO, 256 * SZ_1M);
+        map_move(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+        map_entry(2, "region-id-353", j815_ram, (LO + 512 * SZ_1M) - j815_ram);
+        kboot_request_hibernate_layout(true);
+        kboot_decide_hibernate_layout();
+        assert(!hib_heap_end && strstr(log_text, "region-id-45 does not match"));
+
+        /* T8142: heap past +432 MiB slot refuses cleanly. */
+        boot_at(loads[0], TOP_OFF, HEAP_OFF);
+        chip_id = T8142;
+        cur_boot_args.phys_base = j815_ram;
+        cur_boot_args.mem_size = j815_sizes[2];
+        map_move(2, "region-id-24", j815_ram, j815_sizes[2]);
+        map_move(2, "region-id-45", LO, 512 * SZ_1M);
+        map_move(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+        map_entry(2, "region-id-353", j815_ram, (LO + 512 * SZ_1M) - j815_ram);
+        heap_base = (void *)(j815_slot + SZ_16K);
+        kboot_request_hibernate_layout(true);
+        kboot_decide_hibernate_layout();
+        assert(!hib_heap_end && strstr(log_text, "the heap reaches the fixed slot"));
+
+        /* Negative control: T8132 is refused. */
+        boot_at(loads[0], TOP_OFF, HEAP_OFF);
+        chip_id = T8132;
+        kboot_request_hibernate_layout(true);
+        assert(!fixed_asked);
+        kboot_decide_hibernate_layout();
+        assert(!hib_heap_end && strstr(log_text, "only known for T6040 and T8142"));
+    }
+    puts("T8142 hibernation layout PASS");
+
     /* The copy into the slot, at the slot's own address: what the kernel then finds there. */
     void *slot = mmap((void *)SLOT, 2 * SZ_1M, PROT_READ | PROT_WRITE,
 #ifdef MAP_FIXED_NOREPLACE
@@ -601,6 +674,7 @@ def build(tmp_path):
 def test_t6040_hibernate_layout(tmp_path):
     result = subprocess.run([str(build(tmp_path))], capture_output=True, text=True)
     assert "T6040 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
+    assert "T8142 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
     if result.returncode == 77:
         pytest.skip(result.stdout.splitlines()[-1])
     assert result.returncode == 0, result.stdout + result.stderr
@@ -641,4 +715,5 @@ def test_hib_line_requests_the_layout():
     names = payload[payload.index("static const char *const config_names[]"):]
     assert '"hib="' in names[:names.index("};")]
     var = payload[payload.index('    } else if (IS_VAR("hib=")) {'):]
-    assert var.split("\n")[1].strip() == "kboot_request_hibernate_layout(val[0] == '1');"
+    assert "kboot_request_hibernate_layout(on)" in var[:500]
+    assert "kboot_request_hibernate_resume_boot(on)" in var[:500]

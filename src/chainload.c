@@ -35,15 +35,15 @@ _Static_assert(offsetof(struct chainload_header, run_base) == CHAINLOAD_HDR_RUN_
 
 /*
  * Return how many bytes from its base an image needs to run at a run_base below its staged copy
- * (chainload.h), or 0 if it does not support that.
+ * (chainload.h), or 0 if it does not support that. The load header is hdr_off into the image.
  */
-static u64 chainload_run_footprint(const void *image, size_t size, u32 *flags)
+static u64 chainload_run_footprint(const void *image, size_t size, u64 hdr_off, u32 *flags)
 {
     struct chainload_header hdr;
 
-    if (size < CHAINLOAD_HDR_OFFSET + sizeof(hdr))
+    if (size < sizeof(hdr) || hdr_off > size - sizeof(hdr))
         return 0;
-    memcpy(&hdr, (const u8 *)image + CHAINLOAD_HDR_OFFSET, sizeof(hdr));
+    memcpy(&hdr, (const u8 *)image + hdr_off, sizeof(hdr));
     if (hdr.magic != CHAINLOAD_HDR_MAGIC || hdr.version != CHAINLOAD_HDR_VERSION ||
         !(hdr.flags & CHAINLOAD_HDR_F_RUN_BASE) || hdr.run_base || !hdr.footprint ||
         (hdr.footprint & (SZ_16K - 1)) || hdr.footprint > size)
@@ -51,6 +51,101 @@ static u64 chainload_run_footprint(const void *image, size_t size, u32 *flags)
     if (flags)
         *flags = hdr.flags;
     return hdr.footprint;
+}
+
+#define MH_MAGIC_64        0xfeedfacf
+#define MH_CPU_TYPE_ARM64  0x0100000c
+#define LC_UNIXTHREAD      0x5
+#define LC_SEGMENT_64      0x19
+#define ARM_THREAD_STATE64 6
+/* LC_UNIXTHREAD: cmd, cmdsize, flavor, count, then x0-x28, fp, lr, sp, pc */
+#define MACHO_THREAD_PC 0x110
+/* aura.ld: the image, from its Mach-O header to _end, is a few MiB */
+#define MACHO_IMAGE_CAP (64 * SZ_1M)
+
+struct macho_segment {
+    u32 cmd, cmdsize;
+    char segname[16];
+    u64 vmaddr, vmsize, fileoff, filesize;
+    u32 maxprot, initprot, nsects, flags;
+};
+
+/*
+ * A Mach-O aura (aura.ld) as iBoot loads it: its segments, whose file offsets are their offsets
+ * from the lowest vmaddr, then zeros (.bss and the stacks) up to _end, where its payload segment
+ * PYLD starts, and there the bytes appended to the file (payloads, boot= and chosen.* lines),
+ * which start at PYLD's fileoff. Returns the size of that layout, or 0 if the file is not such an
+ * image. *split is where the appended bytes start in the file and *entry the offset of the
+ * LC_UNIXTHREAD pc; the load header and everything before *split are where the file has them.
+ */
+static u64 chainload_macho(const u8 *file, size_t size, u64 *split, u64 *entry)
+{
+    u32 hdr[8], cmd[2];
+    struct macho_segment seg, pyld = {0};
+    u64 vmin = UINT64_MAX, vmax = 0, bias = 0, file_end = 0, pc = 0;
+    size_t off = sizeof(hdr), end;
+
+    if (size < sizeof(hdr))
+        goto bad;
+    memcpy(hdr, file, sizeof(hdr));
+    if (hdr[0] != MH_MAGIC_64 || hdr[1] != MH_CPU_TYPE_ARM64 || hdr[5] > size - sizeof(hdr))
+        goto bad;
+    end = sizeof(hdr) + hdr[5];
+    for (u32 i = 0; i < hdr[4]; i++, off += cmd[1]) {
+        if (end - off < sizeof(cmd))
+            goto bad;
+        memcpy(cmd, file + off, sizeof(cmd));
+        if (cmd[1] < sizeof(cmd) || cmd[1] > end - off)
+            goto bad;
+        if (cmd[0] == LC_UNIXTHREAD) {
+            u32 flavor;
+            if (pc || cmd[1] < MACHO_THREAD_PC + sizeof(pc))
+                goto bad;
+            memcpy(&flavor, file + off + sizeof(cmd), sizeof(flavor));
+            memcpy(&pc, file + off + MACHO_THREAD_PC, sizeof(pc));
+            if (flavor != ARM_THREAD_STATE64 || !pc)
+                goto bad;
+        }
+        if (cmd[0] != LC_SEGMENT_64)
+            continue;
+        if (cmd[1] < sizeof(seg))
+            goto bad;
+        memcpy(&seg, file + off, sizeof(seg));
+        if (seg.vmaddr > UINT64_MAX - seg.vmsize)
+            goto bad;
+        if (!memcmp(seg.segname, "PYLD", 5)) {
+            if (pyld.cmd)
+                goto bad;
+            pyld = seg;
+            continue;
+        }
+        if (seg.filesize > seg.vmsize || seg.vmaddr < seg.fileoff ||
+            (vmax && seg.vmaddr - seg.fileoff != bias))
+            goto bad;
+        if (!seg.vmsize)
+            continue;
+        bias = seg.vmaddr - seg.fileoff;
+        vmin = min(vmin, seg.vmaddr);
+        vmax = max(vmax, seg.vmaddr + seg.vmsize);
+        file_end = max(file_end, seg.fileoff + seg.filesize);
+    }
+    /*
+     * The image starts with its header, and the appended bytes and their room follow it. A
+     * segment whose file bytes run past the file, or a missing PYLD, ends past PYLD's fileoff.
+     */
+    if (!vmax || vmin != bias || (vmin & (SZ_16K - 1)) || pyld.vmaddr < vmax ||
+        pyld.vmaddr - vmin > MACHO_IMAGE_CAP || pyld.fileoff > size || pyld.fileoff < file_end ||
+        pyld.fileoff > pyld.vmaddr - vmin || size - pyld.fileoff > pyld.vmsize || pc < vmin ||
+        pc >= vmax || (pc & 3) ||
+        pc - vmin + CHAINLOAD_HDR_OFFSET - CHAINLOAD_ENTRY_OFFSET + CHAINLOAD_HDR_SIZE > file_end)
+        goto bad;
+    *split = pyld.fileoff;
+    *entry = pc - vmin;
+    return pyld.vmaddr - vmin + (size - pyld.fileoff);
+
+bad:
+    printf("chainload: malformed Mach-O image\n");
+    return 0;
 }
 
 /*
@@ -112,7 +207,6 @@ static int chainload_set_adt_range(void *copy, int node, const char *name, u64 r
 int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
 {
     u64 new_base = (u64)_base;
-    u64 image_size = size;
     u64 ram_end, ro_start = 0, ro_end = 0;
     u64 live_heap;
     u64 inherited_top = cur_boot_args.top_of_kernel_data;
@@ -124,8 +218,22 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
     if (!image || !size || ro_status < 0 ||
         cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
         return -1;
+    /* A raw image runs as it is; a Mach-O one as iBoot would lay it out (chainload_macho) */
+    size_t file_size = size;
+    u64 split = size, entry = CHAINLOAD_ENTRY_OFFSET;
+    u32 magic = 0;
+    if (size >= sizeof(magic))
+        memcpy(&magic, image, sizeof(magic));
+    if (magic == MH_MAGIC_64) {
+        size = chainload_macho(image, file_size, &split, &entry);
+        if (!size)
+            return -1;
+        printf("chainload: Mach-O image 0x%lx bytes, entry +0x%lx\n", size, entry);
+    }
+    u64 hdr_off = entry + CHAINLOAD_HDR_OFFSET - CHAINLOAD_ENTRY_OFFSET;
+    u64 image_size = size;
     u32 target_flags = 0;
-    u64 target_footprint = chainload_run_footprint(image, size, &target_flags);
+    u64 target_footprint = chainload_run_footprint(image, size, hdr_off, &target_flags);
     /* A receiver built before the RTKit record advertises only F_LIVE_DCP and would ignore it */
     const u32 live_flags = CHAINLOAD_HDR_F_LIVE_DCP | CHAINLOAD_HDR_F_LIVE_RTKIT;
     if ((target_flags & live_flags) != live_flags && display_needs_live_receiver()) {
@@ -339,10 +447,10 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
         fw_base = image_end;
     }
     memset(new_image, 0, copy_size);
-    memcpy(new_image, image, size);
+    memcpy(new_image, image, split);
+    memcpy(new_image + size - (file_size - split), (u8 *)image + split, file_size - split);
     if (run_base)
-        memcpy(new_image + CHAINLOAD_HDR_OFFSET + CHAINLOAD_HDR_RUN_BASE_OFF, &run_base,
-               sizeof(run_base));
+        memcpy(new_image + hdr_off + CHAINLOAD_HDR_RUN_BASE_OFF, &run_base, sizeof(run_base));
 
     u8 *p = new_image + size;
     for (size_t i = 0; i < var_cnt; i++) {
@@ -432,7 +540,7 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
     next_stage.args[1] = (u64)new_image;
     next_stage.args[2] = new_base;
     next_stage.args[3] = copy_size;
-    next_stage.args[4] = new_base + CHAINLOAD_ENTRY_OFFSET;
+    next_stage.args[4] = new_base + entry;
     next_stage.restore_logo = false;
     return 0;
 

@@ -839,6 +839,7 @@ bool sptm_virt_s2r_wfi(u64 *regs, u64 esr)
     if (cpu != s2r_timer_cpu) {
         __atomic_or_fetch(&s2r_parked_mask, BIT(cpu), __ATOMIC_SEQ_CST);
         printf("SPTM-virt[s2r]: cpu%d parked at its last WFI (stop mode)\n", cpu);
+        sptm_virt_mark_parked(cpu);
         while (1)
             sysop("wfe");
     }

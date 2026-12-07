@@ -272,6 +272,8 @@ struct state {
     u32 active_ports;
     /* The ADT node this controller last came up from, for pcie_reinit_after_sleep() */
     const char *up_path;
+    /* The OS brings its host back from a sleep itself (pcie_set_os_restores_hosts()) */
+    bool os_restores;
 };
 
 static struct state controllers[NUM_CONTROLLERS];
@@ -1217,6 +1219,23 @@ void pcie_set_os_restores_apcie(bool restores)
 }
 
 /*
+ * A host the OS parks and restores across a sleep itself (pcie_os_restores_host_fdt(): Linux's
+ * T6030 sleep controller names it in apple,pcie-host) is the OS's on the way back. Replaying this
+ * image's boot setup ahead of the OS's own wake gives it a complex in a state its sleep didn't
+ * leave, and on J516s the Mac cold-booted on every deep wake.
+ */
+void pcie_set_os_restores_hosts(void *dt)
+{
+    for (int i = 0; i < NUM_CONTROLLERS; i++) {
+        struct state *state = &controllers[i];
+
+        state->os_restores = state->up_path && pcie_os_restores_host_fdt(dt, state->up_path);
+        if (state->os_restores)
+            printf("pcie: the OS brings %s's host back from a sleep itself\n", state->up_path);
+    }
+}
+
+/*
  * Whether the ADT leaves a system sleep's PCIe bring-up to aura at all: an ANS without
  * nvme-secure-bar does not run on the APCIe block (before M4), so the OS is never handed the
  * APCIe tables for it. Known before kboot sets PCIe up, for the S2R mailbox's own check.
@@ -1234,20 +1253,22 @@ bool pcie_sleep_reinit_possible(void)
  * describes the complex, so if that setup brought a controller up, it has to run again before
  * the OS does: ANS's power domains first (pcie_init() runs at boot with them already on), then
  * the complex. Only controllers set up by pcie_init_controller() can be replayed; a SoC whose
- * PCIe came up another way (T6050) or whose ANS runs on the APCIe block never is.
+ * PCIe came up another way (T6050) or whose ANS runs on the APCIe block never is, and neither is
+ * a controller whose host the OS brings back itself (pcie_set_os_restores_hosts()).
  */
 bool pcie_needs_sleep_reinit(void)
 {
     bool up = false;
 
     for (int i = 0; i < NUM_CONTROLLERS; i++)
-        up |= controllers[i].up_path != NULL;
+        up |= controllers[i].up_path && !controllers[i].os_restores;
     return up && pcie_initialized && !pcie_os_restores_apcie && pcie_sleep_reinit_possible();
 }
 
 /*
- * pcie_needs_sleep_reinit()'s step: each controller that came up at boot, from the ADT node it
- * came up from, and nothing else. Every one of them must come up again.
+ * pcie_needs_sleep_reinit()'s step: each controller that came up at boot and isn't the OS's to
+ * bring back, from the ADT node it came up from, and nothing else. Every one of them must come up
+ * again.
  */
 int pcie_reinit_after_sleep(void)
 {
@@ -1256,7 +1277,7 @@ int pcie_reinit_after_sleep(void)
     for (int i = 0; i < NUM_CONTROLLERS; i++) {
         struct state *state = &controllers[i];
 
-        if (!state->up_path)
+        if (!state->up_path || state->os_restores)
             continue;
         count++;
         if (pcie_init_controller(i, state->up_path, false, true)) {

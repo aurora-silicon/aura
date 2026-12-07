@@ -114,6 +114,7 @@ static void usb_hpm_restore_irqs(bool force) {}
 static void iodev_console_flush(void) {}
 static bool ctxr_exec_os_may_start(void) { return true; }
 static int kboot_move_to_exec_window(void **kernel) { return 0; }
+static void dt_add_legacy_aliases(void) {}
 static void *kboot_hibernate_handoff_dt(void) { return dt; }
 static int kboot_boot_t8152(void *kernel) { abort(); }
 static int display_prepare_live_handoff(void) { return 0; }
@@ -129,6 +130,7 @@ static int pcie_handoff_fdt(void *p) { return 0; }
 static int pcie_t6050_handoff_fdt(void *p) { abort(); }
 static int pcie_apcie_tables_fdt(void *p, int capacity) { return 0; }
 static void pcie_set_os_restores_apcie(bool restores) {}
+static void pcie_set_os_restores_hosts(void *p) {}
 static int fdt_node_check_compatible(void *p, int node, const char *compatible) { return 1; }
 static int dt_disable_j713_pcie(void) { return 0; }
 static int dt_disable_t8140_pcie(void) { return 0; }

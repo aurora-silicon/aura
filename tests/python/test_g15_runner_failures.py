@@ -17,6 +17,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = Path(os.environ.get("AURA_G15_RUNNER_SOURCE", REPO / "tests/run-kboot-gpu-g15.sh"))
 STANDINS = ["t8122-j613-standin-10", "t8122-j613-standin-8"]
+# The runner's direct Stage 1 build (role "stage1") lists its own t8142-stage1-* scenarios.
+STAGE1 = ["t8142-stage1-one", "t8142-stage1-two"]
 
 # A compiler can deliberately leave an executable and still fail. The executable
 # logs every invocation, so failed discovery must not execute partial stdout.
@@ -31,6 +33,7 @@ if mode == "compile":
 else:
     role = sys.argv[2]
 settings = config.get(role, {})
+default_list = "t8142-stage1-one\nt8142-stage1-two\n" if role == "stage1" else "one\ntwo\n"
 with open(os.environ["G15_FAKE_EVENTS"], "a") as log:
     log.write(json.dumps([mode, role] + (sys.argv[3:] if mode == "run" else [])) + "\n")
 if mode == "compile":
@@ -41,7 +44,7 @@ if mode == "compile":
     sys.exit(settings.get("build_rc", 0))
 scenario = sys.argv[3]
 if scenario == "list":
-    sys.stdout.write(settings.get("list_text", "one\ntwo\n"))
+    sys.stdout.write(settings.get("list_text", default_list))
     sys.exit(settings.get("list_rc", 0))
 print("scenario:" + scenario + settings.get("output_suffix", ""))
 sys.exit(9 if scenario == settings.get("fail_scenario") else 0)
@@ -106,7 +109,7 @@ def rejected(result):
     assert "PASS: 0" not in result.stdout, result.stdout
 
 
-@pytest.mark.parametrize("role", ["new", "base", "base-own"])
+@pytest.mark.parametrize("role", ["new", "stage1", "base", "base-own"])
 def test_compiler_failure_even_if_executable_remains(runner, role):
     result, calls = runner({role: {"build_rc": 7}}, own_fixture=role == "base-own")
     rejected(result)
@@ -114,14 +117,14 @@ def test_compiler_failure_even_if_executable_remains(runner, role):
     assert not any(call[:2] == ["run", role] for call in calls)
 
 
-@pytest.mark.parametrize("role", ["new", "base", "base-own"])
+@pytest.mark.parametrize("role", ["new", "stage1", "base", "base-own"])
 def test_successful_compiler_without_executable(runner, role):
     result, _ = runner({role: {"write_binary": False}}, own_fixture=role == "base-own")
     rejected(result)
 
 
-@pytest.mark.parametrize("role", ["new", "base"])
-@pytest.mark.parametrize("text", ["", "one\n"])
+@pytest.mark.parametrize("role", ["new", "stage1", "base"])
+@pytest.mark.parametrize("text", ["", "t8142-stage1-one\n"])
 def test_failed_discovery_never_executes_partial_stdout(runner, role, text):
     result, calls = runner({role: {"list_rc": 8, "list_text": text}})
     rejected(result)
@@ -129,7 +132,7 @@ def test_failed_discovery_never_executes_partial_stdout(runner, role, text):
     assert not any(call[:2] == ["run", role] and call[2] != "list" for call in calls)
 
 
-@pytest.mark.parametrize("role", ["new", "base"])
+@pytest.mark.parametrize("role", ["new", "stage1", "base"])
 @pytest.mark.parametrize("text", ["", " \t\n\t \n"])
 def test_empty_discovery_is_not_a_pass(runner, role, text):
     result, _ = runner({role: {"list_text": text}})
@@ -141,9 +144,9 @@ def test_whitespace_scenario_override_is_not_a_pass(runner):
     rejected(result)
 
 
-@pytest.mark.parametrize("role", ["new", "base", "base-own"])
+@pytest.mark.parametrize("role", ["new", "stage1", "base", "base-own"])
 def test_scenario_failure_is_reported(runner, role):
-    scenario = STANDINS[0] if role == "base-own" else "one"
+    scenario = {"base-own": STANDINS[0], "stage1": STAGE1[0]}.get(role, "one")
     result, calls = runner({role: {"fail_scenario": scenario}}, own_fixture=role == "base-own")
     rejected(result)
     assert ["run", role, scenario] in calls
@@ -176,6 +179,8 @@ def test_positive_counts_require_real_executions_and_comparisons(runner, compare
     current_count = 4 if own_fixture else 2
     assert f"PASS: {current_count} G15 scenarios" in result.stdout
     assert len([c for c in calls if c[:2] == ["run", "new"] and c[2] != "list"]) == current_count
+    assert f"PASS: {len(STAGE1)} Stage 1 scenarios" in result.stdout
+    assert [c[2] for c in calls if c[:2] == ["run", "stage1"] and c[2] != "list"] == STAGE1
     if compare:
         assert "PASS: 2 T6030 and T8122" in result.stdout
         assert len([c for c in calls if c[:2] == ["run", "base"] and c[2] != "list"]) == 2

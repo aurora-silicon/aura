@@ -20,6 +20,8 @@ def test_dispext_request_includes_firmware_memory(tmp_path):
 #include <string.h>
 #include "libfdt.h"
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+enum { T6030 = 0x6030, T6031 = 0x6031 };
+static int chip_id = T6030;
 struct dcpext6_inst { bool optional; const char *alias; };
 static const struct dcpext6_inst dcpext6_insts[] = {
     {false, "dcpext0"}, {true, "dcpext1"},
@@ -53,13 +55,14 @@ static void dispext6_handoff(void *tree, const struct dcpext6_inst *inst)
 }
 ''' + function("static bool dcpext6_flag(") +
         function("static void dcpext6_handoffs(") + r'''
+static const char *dispext_name = "aurora,t6030-dispext";
 static void world(const char *memory, const char *display, bool ext1, int reject)
 {
     assert(!fdt_create_empty_tree(dt, sizeof(blob)));
     int chosen = fdt_add_subnode(dt, 0, "chosen");
     assert(chosen >= 0);
-    if (memory) assert(!fdt_setprop_string(dt, chosen, "asahi,t6030-dcpext", memory));
-    if (display) assert(!fdt_setprop_string(dt, chosen, "asahi,t6030-dispext", display));
+    if (memory) assert(!fdt_setprop_string(dt, chosen, "aurora,t6030-dcpext", memory));
+    if (display) assert(!fdt_setprop_string(dt, chosen, dispext_name, display));
     assert(fdt_add_subnode(dt, 0, "dcpext0") >= 0);
     if (ext1) assert(fdt_add_subnode(dt, 0, "dcpext1") >= 0);
     int aliases = fdt_add_subnode(dt, 0, "aliases");
@@ -99,6 +102,18 @@ int main(void)
     assert(has("dcpext1", "display-ready"));
     world(NULL, "1", true, 1);
     assert(has("dcpext0", "display-ready") && !has("dcpext1", "display-ready"));
+    /* A J514S DT built before the rename names the switch asahi,t6030-dispext (LEGACY-ASAHI(2027-02-28)). */
+    dispext_name = "asahi,t6030-dispext";
+    world(NULL, "1", true, -1);
+    assert(has("dcpext0", "display-ready") && has("dcpext1", "display-ready"));
+    assert(ncalls == 4);
+    world(NULL, "0", true, -1);
+    assert(ncalls == 0);
+    /* Both flags set on another SoC: no T6030 handoff. */
+    chip_id = T6031;
+    world("1", "1", true, -1);
+    assert(ncalls == 0);
+    assert(!has("dcpext0", "memory-ready") && !has("dcpext0", "display-ready"));
     return 0;
 }
 ''')
