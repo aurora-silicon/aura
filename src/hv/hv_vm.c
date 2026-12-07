@@ -509,7 +509,84 @@ void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx)
 
 bool hv_pt_is_ram(u64 ipa)
 {
-    return ipa < BIT(vaddr_bits) && IS_HW(hv_pt_walk(ipa));
+    if (ipa >= BIT(vaddr_bits))
+        return false;
+    u64 *l2;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_Ltop[ipa >> VADDR_L1_OFFSET_BITS];
+        if (!L1_IS_TABLE(l1d))
+            return false;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    } else {
+        l2 = hv_Ltop;
+    }
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_TABLE(l2d))
+        return IS_HW(l2d);
+    u64 l3d =
+        ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
+    return IS_HW(l3d);
+}
+
+bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *out)
+{
+    out->pa = 0;
+    out->span_size = 0;
+    out->memattr = 0xfU;
+    out->writable = false;
+    out->is_hw = false;
+    out->is_mapped = false;
+
+    if (ipa >= BIT(vaddr_bits))
+        return false;
+
+    u64 *l2;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_Ltop[ipa >> VADDR_L1_OFFSET_BITS];
+        if (!L1_IS_TABLE(l1d)) {
+            out->is_mapped = (l1d != 0);
+            return false;
+        }
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    } else {
+        l2 = hv_Ltop;
+    }
+
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_TABLE(l2d)) {
+        if (!l2d)
+            return false;
+        out->is_mapped = true;
+        if (!IS_HW(l2d))
+            return false;
+        out->is_hw = true;
+        out->span_size = BIT(VADDR_L2_OFFSET_BITS);
+        out->pa = (l2d & PTE_TARGET_MASK) | (ipa & (VADDR_L2_ALIGN_MASK | VADDR_L3_ALIGN_MASK | 3ULL));
+        out->writable = (l2d & PTE_S2AP_RW) == PTE_S2AP_RW;
+        out->memattr = (u32)((l2d >> 2) & 0xfU);
+        return true;
+    }
+
+    u64 l3d =
+        ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
+    if (!L3_IS_TABLE(l3d)) {
+        if (!l3d)
+            return false;
+        out->is_mapped = true;
+        if (!IS_HW(l3d))
+            return false;
+        out->is_hw = true;
+        out->span_size = BIT(VADDR_L3_OFFSET_BITS);
+        out->pa = (l3d & PTE_TARGET_MASK) | (ipa & (VADDR_L3_ALIGN_MASK | 3ULL));
+        out->writable = (l3d & PTE_S2AP_RW) == PTE_S2AP_RW;
+        out->memattr = (u32)((l3d >> 2) & 0xfU);
+        return true;
+    }
+
+    u64 l4d =
+        ((u64 *)(l3d & PTE_TARGET_MASK))[(ipa >> VADDR_L4_OFFSET_BITS) & MASK(VADDR_L4_INDEX_BITS)];
+    out->is_mapped = (l4d != 0);
+    return false;
 }
 
 bool hv_pt_is_hw_writable(u64 ipa)

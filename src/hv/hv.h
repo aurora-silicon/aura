@@ -64,6 +64,15 @@ int hv_map_hw_ro(u64 from, u64 to, u64 size);
 int hv_map_sw(u64 from, u64 to, u64 size);
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size);
 bool hv_pt_is_ram(u64 ipa);
+struct hv_pt_hw_info {
+    u64 pa;
+    u64 span_size;
+    u32 memattr;
+    bool writable;
+    bool is_hw;
+    bool is_mapped;
+};
+bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *out);
 int hv_pt_set_writable(u64 ipa, bool writable);
 u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
 u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);

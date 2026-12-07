@@ -206,6 +206,37 @@ void hv_t8152_gic_route_cpu_pub(void)
         hv_t8152_gic_route_cpu();
 }
 
+void hv_t8152_gic_restore_ich_only(void)
+{
+    if (!hv_t8152_gic_owned())
+        return;
+    msr(ICH_VMCR_EL2, HV_T8152_ICH_VMCR_VENG1);
+    msr(ICH_HCR_EL2, HV_T8152_ICH_HCR_TRAPALL);
+}
+
+void hv_t8152_gic_reset_for_el1(void)
+{
+    u64 cpu = smp_id();
+    if (cpu < MAX_CPUS) {
+        if (t8152_cpuif_aux[cpu].timer_held[0]) {
+            t8152_cpuif_aux[cpu].timer_held[0] = false;
+            reg_clr(CNTP_CTL_EL02, CNTx_CTL_IMASK);
+        }
+        if (t8152_cpuif_aux[cpu].timer_held[1]) {
+            t8152_cpuif_aux[cpu].timer_held[1] = false;
+            reg_clr(CNTV_CTL_EL02, CNTx_CTL_IMASK);
+        }
+    }
+    if (!hv_t8152_gic_owned()) {
+        msr(ICH_HCR_EL2, 0);
+        u64 hcr = mrs(HCR_EL2);
+        u64 want = hcr & ~(HCR_IMO | HCR_VF);
+        if (want != hcr)
+            hv_write_hcr(want);
+        sysop("isb");
+    }
+}
+
 static void hv_t8152_vspi_reapply(u32 intid);
 
 /*
@@ -219,7 +250,11 @@ static bool hv_t8152_gic_deactivate_spi_global(u32 intid)
     if (intid < 32 || intid >= GICV3_CPUIF_NR_INTID)
         return false;
     bool was_active = false;
-    for (u32 i = 0; i < MAX_CPUS; i++) {
+    u16 nframes = hv_vgic3_num_cpus();
+    for (u16 frame = 0; frame < nframes; frame++) {
+        int i = hv_vgic3_cpu_for_frame(frame);
+        if (i < 0 || i >= MAX_CPUS)
+            continue;
         if (gicv3_cpuif_deactivate(&t8152_cpuif[i], intid))
             was_active = true;
         gicv3_cpuif_clear_pending(&t8152_cpuif[i], intid);
@@ -805,7 +840,11 @@ bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32])
          * again (only a line aura owns: hv_aic_alias_is_owned()).
          */
         if (intid >= 32) {
-            for (u32 i = 0; i < MAX_CPUS; i++) {
+            u16 nframes = hv_vgic3_num_cpus();
+            for (u16 frame = 0; frame < nframes; frame++) {
+                int i = hv_vgic3_cpu_for_frame(frame);
+                if (i < 0 || i >= MAX_CPUS)
+                    continue;
                 gicv3_cpuif_deactivate(&t8152_cpuif[i], intid);
                 gicv3_cpuif_clear_pending(&t8152_cpuif[i], intid);
             }
@@ -836,8 +875,10 @@ bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32])
             gicv3_cpuif_clear_pending(c, 26);
             gicv3_cpuif_clear_pending(c, 28);
         }
-        t8152_cpuif_aux[cpu].stale_p = hv_timer_firing(mrs(CNTP_CTL_EL02));
-        t8152_cpuif_aux[cpu].stale_v = hv_timer_firing(mrs(CNTV_CTL_EL02));
+        u64 pctl = mrs(CNTP_CTL_EL02);
+        u64 vctl = mrs(CNTV_CTL_EL02);
+        t8152_cpuif_aux[cpu].stale_p = (pctl & CNTx_CTL_ISTATUS) != 0;
+        t8152_cpuif_aux[cpu].stale_v = (vctl & CNTx_CTL_ISTATUS) != 0;
         t8152_cpuif_aux[cpu].stale_cval_p = mrs(CNTP_CVAL_EL02);
         t8152_cpuif_aux[cpu].stale_cval_v = mrs(CNTV_CVAL_EL02);
         printf("HV: T8152: guest enabled emulated GIC group 1 on CPU %d (inherited timer "
@@ -848,10 +889,28 @@ bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32])
     if (fx.sgi1r)
         hv_t8152_gic_send_sgi(fx.sgi1r_value);
 
-    if (hv_nv2_cpu_in_vel2())
-        hv_nv2_l1_gic_refresh();
+    /* Pure state reads (PMR, RPR, BPR, CTLR, HPPIR, etc.) never alter pending/VI. */
+    if (is_read && key != GICV3_ICC_IAR1)
+        return true;
 
-    /* PMR, EOI, IGRPEN1 and ack all change what may be signalled. */
+    /*
+     * Only timer/maintenance PPI deactivation or Group 1 enable can re-assert a
+     * level-sensitive timer or vGIC maintenance PPI; PMR/IAR1/SGI/SPI EOI only
+     * need hv_t8152_gic_sync_vi().
+     */
+    bool ppi_deact = (fx.deactivated >= 16 && fx.deactivated < 32);
+    if (ppi_deact || fx.igrpen1_enabled) {
+        if (fx.deactivated == (s32)HV_VGIC_TIMER_P_INTID || fx.deactivated == 26 ||
+            fx.igrpen1_enabled)
+            hv_t8152_gic_timer_update(true);
+        if (fx.deactivated == (s32)HV_VGIC_TIMER_V_INTID || fx.deactivated == 28 ||
+            fx.igrpen1_enabled)
+            hv_t8152_gic_timer_update(false);
+        if (hv_nv2_cpu_in_vel2())
+            hv_nv2_l1_gic_refresh();
+    }
+
+    /* PMR, EOI, IGRPEN1, SGI and ack can change what may be signalled. */
     hv_t8152_gic_sync_vi();
     return true;
 }
@@ -1424,8 +1483,10 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
                      * can be asserted while the route changes underneath it.
                      */
                     hv_write_hcr(mrs(HCR_EL2) | HCR_IMO);
-                    s->stale_p = hv_timer_firing(mrs(CNTP_CTL_EL02));
-                    s->stale_v = hv_timer_firing(mrs(CNTV_CTL_EL02));
+                    u64 pctl = mrs(CNTP_CTL_EL02);
+                    u64 vctl = mrs(CNTV_CTL_EL02);
+                    s->stale_p = (pctl & CNTx_CTL_ISTATUS) != 0;
+                    s->stale_v = (vctl & CNTx_CTL_ISTATUS) != 0;
                     s->stale_cval_p = mrs(CNTP_CVAL_EL02);
                     s->stale_cval_v = mrs(CNTV_CVAL_EL02);
 

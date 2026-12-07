@@ -1888,7 +1888,7 @@ class HV(Reloadable):
                 if self.windows_ipi == "fast":
                     flags |= CONFIG_T8152_FAST_IPI
                 if self.windows_nested_el2:
-                    flags |= CONFIG_NESTED_EL2 | CONFIG_SOFT_GIC_TRAPALL
+                    flags |= CONFIG_NESTED_EL2
                 elif self.windows_t8152 and self.windows_gic_cpuif == "software":
                     flags |= CONFIG_T8152_SOFT_GIC
                 elif self.windows_gic_cpuif == "software":

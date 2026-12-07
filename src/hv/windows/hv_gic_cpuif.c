@@ -43,6 +43,7 @@ void gicv3_cpuif_reset(struct gicv3_cpuif *c)
         __atomic_store_n(&c->pending[word], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&c->active[word], 0, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&c->pending_words, 0, __ATOMIC_RELEASE);
     cpuif_reset_registers(c);
     c->valid = true;
 }
@@ -55,18 +56,47 @@ void gicv3_cpuif_power_on(struct gicv3_cpuif *c)
     c->valid = true;
 }
 
+static void cpuif_pending_set(struct gicv3_cpuif *c, u32 intid)
+{
+    u32 word = intid / 32;
+    u32 bit = 1u << (intid % 32);
+    u32 wbit = 1u << word;
+
+    /*
+     * pending_words is a monotonic summary of words that have ever held a
+     * pending interrupt since reset (only ~4-8 of 32 words on real systems).
+     * Never clearing pending_words on concurrent clear_pending() eliminates
+     * any lost-wakeup window when SPI deactivation clears one bit across CPUs
+     * while another SPI in the same 32-bit word is raised concurrently.
+     */
+    if ((__atomic_load_n(&c->pending[word], __ATOMIC_ACQUIRE) & bit) == 0)
+        __atomic_fetch_or(&c->pending[word], bit, __ATOMIC_ACQ_REL);
+    if ((__atomic_load_n(&c->pending_words, __ATOMIC_ACQUIRE) & wbit) == 0)
+        __atomic_fetch_or(&c->pending_words, wbit, __ATOMIC_SEQ_CST);
+}
+
+static void cpuif_pending_clear(struct gicv3_cpuif *c, u32 intid)
+{
+    u32 word = intid / 32;
+    u32 bit = 1u << (intid % 32);
+
+    if ((__atomic_load_n(&c->pending[word], __ATOMIC_RELAXED) & bit) == 0)
+        return;
+    __atomic_fetch_and(&c->pending[word], ~bit, __ATOMIC_ACQ_REL);
+}
+
 bool gicv3_cpuif_set_pending(struct gicv3_cpuif *c, u32 intid)
 {
     if (intid >= GICV3_CPUIF_NR_INTID)
         return false;
-    bitmap_set(c->pending, intid);
+    cpuif_pending_set(c, intid);
     return true;
 }
 
 void gicv3_cpuif_clear_pending(struct gicv3_cpuif *c, u32 intid)
 {
     if (intid < GICV3_CPUIF_NR_INTID)
-        bitmap_clear(c->pending, intid);
+        cpuif_pending_clear(c, intid);
 }
 
 bool gicv3_cpuif_is_pending(const struct gicv3_cpuif *c, u32 intid)
@@ -127,8 +157,14 @@ int gicv3_cpuif_hppi(const struct gicv3_cpuif *c, gicv3_cpuif_priority_fn prio, 
 {
     int best = -1;
     u32 best_prio = 0x100;
+    u32 words = __atomic_load_n(&c->pending_words, __ATOMIC_ACQUIRE);
 
-    for (u32 word = 0; word < GICV3_CPUIF_WORDS; word++) {
+    while (words) {
+        u32 word = (u32)__builtin_ctz(words);
+        words &= ~(1u << word);
+        if (word >= GICV3_CPUIF_WORDS)
+            break;
+
         /* An interrupt that is active and pending cannot be acknowledged again. */
         u32 candidates = __atomic_load_n(&c->pending[word], __ATOMIC_ACQUIRE) &
                          ~__atomic_load_n(&c->active[word], __ATOMIC_ACQUIRE);
@@ -319,7 +355,7 @@ bool gicv3_cpuif_access(struct gicv3_cpuif *c, gicv3_cpuif_priority_fn prio, voi
                 break;
             }
             u8 p = cpuif_priority(prio, opaque, (u32)intid);
-            bitmap_clear(c->pending, (u32)intid);
+            cpuif_pending_clear(c, (u32)intid);
             bitmap_set(c->active, (u32)intid);
             c->ap1r0 |= 1u << (cpuif_group_priority1(c, p) >> GICV3_CPUIF_PRI_SHIFT);
             fx->acknowledged = intid;

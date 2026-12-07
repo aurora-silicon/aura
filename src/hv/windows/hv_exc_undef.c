@@ -358,8 +358,8 @@ static bool hv_replay_vector_insn(struct exc_info *ctx, u64 vec_va, u32 insn, bo
         return true;
     }
 
-    /* MSR SPSel, #0 -- switch to SP_EL0. */
-    if (insn == 0xd50040bfU) {
+    /* MSR SPSel, #0 / MSR SPSel, XZR -- switch to SP_EL0. */
+    if (insn == 0xd50040bfU || insn == 0xd518421fU) {
         if (perform) {
             ctx->spsr &= ~1ULL;
             ctx->elr = vec_va + sizeof(u32);
