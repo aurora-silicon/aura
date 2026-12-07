@@ -2363,7 +2363,15 @@ static void hv_exc_exit(struct exc_info *ctx)
     /* reenable PMU counters */
     if (cpu_features->apple_sysregs_unlocked)
         reg_set(SYS_IMP_APL_PMCR0, PERCPU(exc_entry_pmcr0_cnt));
-    if (!hv_nv2_cpu_in_vm())
+    /*
+     * Under FEAT_NV2, Virtual EL2 (L1) must observe CNTVOFF_EL2 == 0 so its
+     * CNTVCT_EL0 matches CNTPCT_EL0 and hv_nv2_l1_gic_refresh(), while L2's
+     * CNTVOFF_EL2 is managed by hv_nv2_timers_enter()/exit(). Writing
+     * stolen_time here skewed L1's CNTVCT_EL0 behind L2's timers, causing
+     * Hyper-V to treat expired L2 virtual timer PPIs as not-yet-expired and
+     * storm ICC_DIR until CNTVCT caught up.
+     */
+    if (!hv_nv2_cpu_armed())
         msr(CNTVOFF_EL2, stolen_time);
     hv_el2_lock_released();
     spin_unlock(&bhl);

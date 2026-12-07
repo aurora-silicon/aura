@@ -154,7 +154,7 @@ static bool t8152_mu_icc_logged[MAX_CPUS];
 bool hv_t8152_gic(void)
 {
     return (chip_id == T8152 && hv_soft_gic_cpuif()) ||
-           (chip_id == T8142 && hv_windows_soft_gic_trapall_enabled());
+           (hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled());
 }
 
 /*

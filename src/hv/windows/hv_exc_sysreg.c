@@ -81,7 +81,7 @@ static u64 hv_sw_pmcr[MAX_CPUS];
 
 bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, u64 regs[32])
 {
-    if (cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->apple_sysregs_unlocked && !hv_windows_nested_el2_enabled())
         return false;
 
     u32 op0 = FIELD_GET(ESR_ISS_MSR_OP0, reg);
@@ -229,7 +229,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
         return true;
 
     /* FEAT_NV2 Virtual EL2 sysregs, TLBIs, ATs, ID regs, ICH_*, CNTHP/V. */
-    if (hv_nv2_handle_l1_sysreg(ctx, ctx->esr))
+    if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_MSR && hv_nv2_handle_l1_sysreg(ctx, ctx->esr))
         return true;
 
     /* Keep non-VM EL1 children (winload/hvloader) consistent with NV2 ID regs
@@ -238,6 +238,15 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
         if (is_read && reg == SYSREG_ISS(sys_reg(3, 1, 0, 0, 0))) {
             if (rt < 31)
                 regs[rt] = hv_nv2_read_ccsidr_pub(false);
+            return true;
+        }
+        if (reg == SYSREG_ISS(sys_reg(3, 2, 0, 0, 0))) {
+            if (is_read) {
+                if (rt < 31)
+                    regs[rt] = hv_nv2_read_csselr_pub();
+            } else {
+                hv_nv2_write_csselr_pub(rt < 31 ? regs[rt] : 0);
+            }
             return true;
         }
         if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 12, 0, 0))) {
@@ -1397,7 +1406,8 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
     }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {
         if (ctx->regs[1] == HV_DEEP_WFI_ENTER &&
-            chip_id == T6031 && cpu_features->apple_sysregs_unlocked) {
+            chip_id == T6031 && cpu_features->apple_sysregs_unlocked &&
+            !hv_windows_nested_el2_enabled()) {
             if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
                 __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
                 hv_el2_cause(HV_EL2_WFI);

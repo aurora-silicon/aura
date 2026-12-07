@@ -38,6 +38,8 @@ struct hv_soc_caps {
     /* CPU & interrupt architecture */
     bool absent_pmuv3;              /* Architectural PMUv3 absent/UNDEF at EL1 */
     bool soft_gic_cpuif;            /* Uses trapped software GIC CPU interface */
+    u32 gic_timer_p_ppi;            /* GTDT Non-Secure EL1 physical timer PPI (0 -> 30) */
+    u32 gic_timer_v_ppi;            /* GTDT EL1 virtual timer PPI (0 -> 27) */
     bool force_arch_actlr_el12;     /* Must use architectural ACTLR_EL12 (never IMPDEF alias) */
     bool require_wfi_wfe_trap;      /* Require HCR_EL2.TWI and HCR_EL2.TWE */
     bool allows_no_fast_ipi;        /* May run without hardware Fast IPI (polling fallback) */
@@ -108,6 +110,18 @@ static inline void hv_host_timer_write_cval(u64 val)
         msr(SYS_CNTHP_CVAL_EL2, val);
     else
         msr(CNTP_CVAL_EL0, val);
+}
+
+static inline u32 hv_gic_timer_p_intid(void)
+{
+    u32 ppi = hv_soc_caps_get()->gic_timer_p_ppi;
+    return ppi ? ppi : 30u;
+}
+
+static inline u32 hv_gic_timer_v_intid(void)
+{
+    u32 ppi = hv_soc_caps_get()->gic_timer_v_ppi;
+    return ppi ? ppi : 27u;
 }
 
 #endif /* HV_WINDOWS_PLATFORM_H */
