@@ -513,7 +513,8 @@ def plan_profile(filename):
     wfi = t8152_wfi_field(profile, chip)
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
-    require(not nested_el2 or chip == 0x8142, "nested_el2 requires chip 0x8142")
+    require(not nested_el2 or chip in NV2_CHIPS,
+            "nested_el2 requires a supported FEAT_NV2 chip (0x8142, 0x6031, 0x6034)")
     if nested_el2:
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
@@ -537,6 +538,7 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
+NV2_CHIPS = (0x8142, 0x6031, 0x6034)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)
@@ -561,8 +563,8 @@ def t8152_profile_fields(profile, chip, framebuffer, compatibility, n1, mtp, res
     if chip != T8152_CHIP:
         require("guest_ram" not in profile and ipi == "poll",
                 "guest_ram and ipi are T8152 profile fields")
-        require(gic_cpuif == "carrier" or chip == 0x8142,
-                "gic_cpuif software is only supported on T8152 and T8142")
+        require(gic_cpuif == "carrier" or chip in NV2_CHIPS,
+                "gic_cpuif software is only supported on T8152 and FEAT_NV2 chips")
         return None, ipi, on_reset, gic_cpuif
     ram = profile.get("guest_ram")
     require(isinstance(ram, dict) and set(ram) == {"base", "top"},

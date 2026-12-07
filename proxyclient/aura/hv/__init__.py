@@ -1772,7 +1772,8 @@ class HV(Reloadable):
             elif self.windows_guest_compatibility == T8152_PMU_UNDEF:
                 raise ValueError("t8152-pmu-undef is a T8152 guest compatibility")
             elif (self.windows_guest_ram is not None or self.windows_ipi != "poll" or
-                  (self.windows_gic_cpuif != "carrier" and self.adt["/chosen"].chip_id != 0x8142) or
+                  (self.windows_gic_cpuif != "carrier" and
+                   self.adt["/chosen"].chip_id not in (0x8142, 0x6031, 0x6034)) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
                   self.windows_usb not in ("disabled", "j813-v1", "j516c-v1") or

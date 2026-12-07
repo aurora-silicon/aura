@@ -27,6 +27,7 @@
 #include "display.h"
 #include "heapblock.h"
 #include "hv_aic_alias.h"
+#include "hv_platform.h"
 #include "hv_vgic.h"
 #include "malloc.h"
 #include "memory.h"
@@ -1017,7 +1018,8 @@ static bool hv_vgic_t8152_redist_sgi_access(int cpu, u64 relative_addr, u64 *val
 {
     vgicv3_redistributor_sgi_region_t *sgi = &redistributors[cpu].sgi_region;
 
-    if (chip_id != T8152 && !(chip_id == T8142 && hv_windows_soft_gic_trapall_enabled()))
+    if (chip_id != T8152 &&
+        !(hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled()))
         return false;
 
     switch (relative_addr) {

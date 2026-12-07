@@ -101,8 +101,10 @@ void hv_nv2_report(void);
 
 /* Read sanitized Group-3 ID register (CRm 1..7) for virtual EL2 / L2. */
 u64 hv_nv2_idreg(unsigned crm, unsigned op2);
-/* Safe CCSIDR_EL1 read avoiding T8142 fault on absent cache levels (e.g., L2 I-cache). */
+/* Safe CCSIDR_EL1 / CSSELR_EL1 helpers avoiding Apple Silicon absent-cache EL1 faults. */
 u64 hv_nv2_read_ccsidr_pub(bool faulted);
+u64 hv_nv2_read_csselr_pub(void);
+void hv_nv2_write_csselr_pub(u64 val);
 /* Software L2 VA -> IPA/PA walk via L2 Stage-1 + L1 Stage-2 + L0 Stage-2 (flush-proof). */
 bool hv_nv2_translate_l2_va_sw(u64 va, bool s1_only, bool write, int el, u64 *out);
 u64 hv_nv2_translate_l2_va(u64 va, bool write);
@@ -112,6 +114,7 @@ u64 hv_nv2_translate_l2_insn_sw(u64 va, bool is_el0);
 void hv_t8152_gic_route_cpu_pub(void);
 bool hv_t8152_gic_deactivate_hw(u32 intid);
 void hv_t8152_gic_set_ppi_level(u32 intid, bool asserted);
+void hv_gic_cpuif_sync_vi(void);
 bool hv_t8152_gic_has_deliverable(void);
 bool hv_t8152_gic_ppi_enabled_pub(u64 cpu, u32 intid);
 bool hv_t8152_gic_ppi_active_pub(u64 cpu, u32 intid);
