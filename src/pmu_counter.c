@@ -110,3 +110,44 @@ int pmu_read_boot_record(u8 *counts, u8 *error_stage)
     *error_stage = record[1];
     return 0;
 }
+
+/*
+ * Ready the PMU for a clean power-off (off = true) or restart: mark the boot as cleanly ended (boot
+ * stage 0 at +1) and set or clear the shutdown flag (bit 3 of +0xf). With the flag clear, MBSE = off1
+ * reboots the machine instead of leaving it off; left set, a restart may power off. Same cells and
+ * values as the Linux macsmc-reboot driver (t8142-j813-power.dtsi).
+ */
+#define PMU_SCRPAD_BOOT_STAGE    1
+#define PMU_SCRPAD_SHUTDOWN      0xf
+#define PMU_SHUTDOWN_FLAG        BIT(3)
+
+int pmu_prepare_shutdown(bool off)
+{
+    char path[64];
+    u8 addr;
+    u16 scrpad;
+    if (pmu_find_scratchpad(path, sizeof(path), &addr, &scrpad) || scrpad > 0xffff - PMU_SCRPAD_SHUTDOWN)
+        return -1;
+
+    spmi_dev_t *spmi = spmi_init(path);
+    if (!spmi)
+        return -1;
+
+    u8 stage = 0, flags = 0;
+    int ret = spmi_ext_write_long(spmi, addr, scrpad + PMU_SCRPAD_BOOT_STAGE, &stage, 1);
+    if (!ret)
+        ret = spmi_ext_read_long(spmi, addr, scrpad + PMU_SCRPAD_SHUTDOWN, &flags, 1);
+    if (!ret) {
+        flags = off ? (flags | PMU_SHUTDOWN_FLAG) : (flags & ~PMU_SHUTDOWN_FLAG);
+        ret = spmi_ext_write_long(spmi, addr, scrpad + PMU_SCRPAD_SHUTDOWN, &flags, 1);
+    }
+    spmi_shutdown(spmi);
+    if (ret) {
+        printf("pmu: failed to write the shutdown flag at %s:%02x reg %x\n", path, addr,
+               scrpad + PMU_SCRPAD_SHUTDOWN);
+        return -1;
+    }
+    printf("pmu: shutdown flag %s (%s:%02x reg %x = %02x)\n", off ? "set" : "clear", path, addr,
+           scrpad + PMU_SCRPAD_SHUTDOWN, flags);
+    return 0;
+}

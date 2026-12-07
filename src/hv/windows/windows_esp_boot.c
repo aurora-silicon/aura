@@ -15,8 +15,10 @@
 #include "hv_ahci.h"
 #include "hv_ahci_nvme.h"
 #include "hv_logstrip.h"
+#include "iodev.h"
 #include "mcc.h"
 #include "memory.h"
+#include "pmu_counter.h"
 #include "smc.h"
 #include "soc.h"
 #include "string.h"
@@ -26,6 +28,10 @@
 #include "windows_esp_part.h"
 #include "windows_n1.h"
 #include "xnuboot.h"
+
+#define SMC_KEY_MBSE  0x4d425345 /* MBSE */
+#define SMC_MBSE_OFFW 0x6f666677 /* offw */
+#define SMC_MBSE_OFF1 0x6f666631 /* off1 */
 
 #define J815_MTP_RESERVE_END 0x10020200000ULL
 #define J815_MU_ENTRY_OFFSET 0x0ULL
@@ -351,15 +357,37 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
     u64 regs[4] = {guest_base + bootargs_off, 0, 0, 0};
     int status = hv_start((void *)(guest_base + J815_MU_ENTRY_OFFSET), regs);
     printf("WIN-ESP: guest exited with status %d\n", status);
-    /* PSCI SYSTEM_OFF (1) / SYSTEM_RESET (2): a normal restart, no 60 s log hold. */
-    if (status == 1 || status == 2)
+    /* PSCI SYSTEM_RESET (2): a normal restart, no 60 s log hold. SYSTEM_OFF (1) keeps the hold
+     * for the case the power-off below falls back to a restart, so its reason stays readable. */
+    if (status == 2) {
         hv_logstrip_clean_exit();
+        /* A restart: clear the power-off flag a previous Shut down may have left set. */
+        pmu_prepare_shutdown(false);
+    }
 
     /* hv_ahci_session_end() inside hv_start() already shut down NVMe cleanly. */
     if (status == 1) {
-        smc_dev_t *smc = smc_init();
-        if (smc)
+        /* PSCI SYSTEM_OFF: power off like the Linux macsmc-reboot driver does (MBSE = offw, the
+         * PMU shutdown flag, then MBSE = off1). A reboot is the fallback if the SMC ignores it. */
+        bool nvme_down = hv_ahci_nvme_reset_close();
+        smc_dev_t *smc = nvme_down ? smc_init() : NULL;
+        if (!nvme_down)
+            printf("WIN-ESP: power-off skipped: the NVMe close was not confirmed\n");
+        else if (!smc)
+            printf("WIN-ESP: power-off skipped: no SMC\n");
+        if (smc) {
+            if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFFW))
+                printf("WIN-ESP: MBSE = offw failed\n");
+            if (pmu_prepare_shutdown(true))
+                printf("WIN-ESP: no PMU shutdown flag, the machine may restart\n");
+            iodev_console_flush();
+            if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1))
+                printf("WIN-ESP: MBSE = off1 failed\n");
+            else
+                mdelay(100);
+            printf("WIN-ESP: still running after off1, restarting instead\n");
             smc_shutdown(smc);
+        }
     }
     flush_and_reboot();
 }
