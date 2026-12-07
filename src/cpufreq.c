@@ -381,7 +381,11 @@ static const struct cluster_t t8015_clusters[] = {
 
 static const struct cluster_t t8103_clusters[] = {
     {"ECPU", 0x210e00000, false, 1, 5},
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+    {"PCPU", 0x211e00000, true, 1, 12},
+#else
     {"PCPU", 0x211e00000, true, 1, 7},
+#endif
     {},
 };
 

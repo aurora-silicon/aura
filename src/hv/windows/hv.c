@@ -10,9 +10,11 @@
 #include "dapf.h"
 #include "display.h"
 #include "exception.h"
+#include "fb.h"
 #include "fb_capture.h"
 #include "guest_diag.h"
 #include "gxf.h"
+#include "heapblock.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_borealis_j804.h"
@@ -27,12 +29,16 @@
 #include "mtp_handoff.h"
 #include "nvme.h"
 #include "pcie.h"
+#include "pmgr.h"
 #include "serial_capture.h"
+#include "smc.h"
 #include "smp.h"
 #include "string.h"
 #include "tick_deadline.h"
+#include "tps6598x.h"
 #include "usb.h"
 #include "utils.h"
+#include "wdt.h"
 #include "xnuboot.h"
 
 /* hv_vuart.c: guest serial bytes the secondary CDC could not take (the G5b status block). */
@@ -168,6 +174,19 @@ static void hv_configure_guest_wfi_mode(void)
            value & CYC_OVRD_DISABLE_WFI_RET ? "disabled" : "enabled", smp_id(), value);
 }
 
+static void hv_enable_trap_smc(void)
+{
+    if (!cpu_features->apple_sysregs_unlocked)
+        return;
+    if (chip_id == T8103) {
+        if (is_ecore())
+            reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
+        else
+            reg_set(SYS_IMP_APL_HID1, HID1_TRAP_SMC);
+        sysop("isb");
+    }
+}
+
 static bool hv_shutdown_failed;
 static bool hv_windows_initialized;
 static bool hv_windows_ready;
@@ -290,7 +309,25 @@ void hv_kick_cpu(int cpu)
  */
 void hv_safe_reset(const char *why)
 {
-    printf("HV: reset requested: %s (NVMe shutdown first, else park)\n", why);
+    if (hv_standalone_mu_active()) {
+        hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        fb_set_active(true);
+        printf("\nHV: SAFE RESET on cpu%d: %s\n", smp_id(), why);
+        printf("HV:   EL2  ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
+               mrs(ELR_EL2), mrs(ESR_EL2), mrs(FAR_EL2));
+        printf("HV:   EL12 ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
+               mrs(ELR_EL12), mrs(ESR_EL12), mrs(FAR_EL12));
+        if (cpu_features->apple_sysregs_unlocked) {
+            printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+                   mrs(SYS_IMP_APL_L2C_ERR_STS), mrs(SYS_IMP_APL_L2C_ERR_ADR),
+                   mrs(SYS_IMP_APL_L2C_ERR_INF));
+        }
+        printf("HV: pausing 10s before reset...\n");
+        iodev_console_flush();
+        mdelay(10000);
+    } else {
+        printf("HV: reset requested: %s (NVMe shutdown first, else park)\n", why);
+    }
     flush_and_reboot();
 }
 
@@ -802,7 +839,8 @@ int hv_init(void)
     hv_windows_initialized = true;
     /* Peripheral handoffs are selected explicitly by the Windows profile. */
 
-    pcie_shutdown();
+    if (!(chip_id == T8103 && hv_standalone_mu_active()))
+        pcie_shutdown();
 #if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
     /*
      * The internal PHY host signal does not control connector VBUS.  Put each
@@ -1068,6 +1106,7 @@ int hv_init(void)
     }
 
     hv_configure_guest_wfi_mode();
+    hv_enable_trap_smc();
 
     sysop("dsb ishst");
     sysop("tlbi alle1is");
@@ -1174,6 +1213,345 @@ int hv_start(void *entry, u64 regs[4])
     hv_gpu_teardown(why);
     /* D5: an NVMe-backed disk closes with the controller shutdown before the proxy runs again. */
     hv_ahci_session_end(ret);
+    return ret;
+}
+
+static bool standalone_mu_active;
+
+bool hv_standalone_mu_active(void)
+{
+    return standalone_mu_active;
+}
+
+static u64 standalone_uart_base;
+#define STANDALONE_UART_RING 65536
+static char standalone_uart_ring[STANDALONE_UART_RING];
+static u32 standalone_uart_total;
+
+static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    UNUSED(width);
+    u64 off = addr - standalone_uart_base;
+    if (!write) {
+        *val = (off == 0x10) ? 0x6 : 0; /* UTRSTAT: TXBE | TXE */
+        return true;
+    }
+    if (off == 0x20) { /* UTXH */
+        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)(*val & 0xff);
+        standalone_uart_total++;
+    }
+    return true;
+}
+
+static bool hv_t8103_hpm_match(char *hpm_path, void *unused)
+{
+    (void)unused;
+    (void)hpm_path;
+    return true;
+}
+
+static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
+{
+    (void)unused;
+    if (tps6598x_powerup(tps) < 0)
+        printf("HV: T8103 HPM %s: SSPS 0 (powerup) failed\n", hpm_path);
+    else
+        printf("HV: T8103 HPM %s: awake in S0 active state (VBUS sourcing enabled)\n", hpm_path);
+    return HPM_ACTION_CONTINUE;
+}
+
+int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
+{
+    if (!mu_image || !mu_size) {
+        printf("HV: standalone Mu image is empty\n");
+        return -1;
+    }
+
+    standalone_mu_active = true;
+
+    /*
+     * Keep the boot watchdog and USB device mode intact until all fallible
+     * initialization and Stage-2 setup succeed so any early error returns
+     * cleanly to normal payload failure handling.
+     */
+    if (chip_id == T8103) {
+        cpufreq_init();
+        pmgr_adt_power_enable("/arm-io/uart0");
+        pmgr_adt_power_enable("/arm-io/gpio");
+        /* Power on BCM4378 Wi-Fi/BT radio rail via SMC (/amfm function-reg_on -> gP0d). */
+        smc_adt_function_set("/amfm", "function-reg_on", 1, 100);
+        if (pcie_init() == 0) {
+            /* Bring up T8103 pci-bridge0 (BCM4378 Wi-Fi/BT): RC run, REFCLK, PERST# GPIO, LTSSM, RID2SID. */
+            u64 rc_base = 0x680000000ULL;
+            u64 port0 = 0x681000000ULL;
+            u64 phy_lane = 0x680084000ULL;
+            u64 gpio_base = 0x23c100000ULL;
+            u32 perst_pin = 0x98;
+            u32 clkreq_pin = 0x96;
+            int br = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
+            if (br >= 0) {
+                u32 fp[4];
+                if (adt_getprop_copy(adt, br, "function-perst", fp, sizeof(fp)) == sizeof(fp))
+                    perst_pin = fp[2];
+                if (adt_getprop_copy(adt, br, "function-clkreq", fp, sizeof(fp)) == sizeof(fp))
+                    clkreq_pin = fp[2];
+            }
+            if (!(read32(rc_base + 0x58) & BIT(0))) {
+                set32(rc_base + 0x50, BIT(0));
+                poll32(rc_base + 0x58, BIT(0), BIT(0), 250000);
+            }
+            u64 perst_reg = gpio_base + 4ULL * perst_pin;
+            u64 clkreq_reg = gpio_base + 4ULL * clkreq_pin;
+            /* Mux CLKREQ0# (pin 150) to PERIPH1 with input buffer enabled (t8103.dtsi pcie_pins). */
+            mask32(clkreq_reg, 0x26f, 0x220);
+            set32(port0 + 0x800, BIT(0) | BIT(8)); /* PORT_APPCLK_EN | PORT_APPCLK_CGDIS */
+            mask32(perst_reg, 0x27f, 0x202);       /* Assert PERST# GPIO low */
+            udelay(1000);
+            set32(phy_lane + 0x4, BIT(15));        /* PHY_LANE_CTL_CFGACC */
+            set32(phy_lane + 0x0, BIT(0));         /* REFCLK0REQ */
+            poll32(phy_lane + 0x0, BIT(2), BIT(2), 50000);
+            set32(phy_lane + 0x0, BIT(1));         /* REFCLK1REQ */
+            poll32(phy_lane + 0x0, BIT(3), BIT(3), 50000);
+            clear32(phy_lane + 0x4, BIT(15));
+            set32(phy_lane + 0x0, BIT(9) | BIT(10)); /* REFCLKEN */
+            set32(port0 + 0x810, BIT(0) | BIT(8));   /* PORT_REFCLK_EN | PORT_REFCLK_CGDIS */
+            udelay(1000);
+            set32(port0 + 0x814, BIT(0));          /* PORT_PERST_OFF */
+            mask32(perst_reg, 0x27f, 0x203);       /* Deassert PERST# GPIO high */
+            mdelay(110);
+            poll32(port0 + 0x804, BIT(0), BIT(0), 250000); /* PORT_STATUS_READY */
+            write32(port0 + 0x080, BIT(0));        /* PORT_LTSSMCTL_START */
+            int link_err = poll32(port0 + 0x208, BIT(0), BIT(0), 500000);
+            /* Map RID -> SID for Wi-Fi (01:00.0 -> SID 0), BT (01:00.1 -> SID 1), RP (00:00.0 -> SID 0). */
+            write32(port0 + 0x828 + 0, BIT(31) | (0u << 16) | (1u << 8) | 0u);
+            write32(port0 + 0x828 + 4, BIT(31) | (1u << 16) | (1u << 8) | 1u);
+            write32(port0 + 0x828 + 8, BIT(31) | (0u << 16) | 0u);
+            /* Put pcie0_dart_0 (0x681008000, dart,t8020) into hardware bypass for all 16
+             * streams so BCM4378 Wi-Fi can DMA directly to coherent physical RAM. */
+            u64 dart_base = 0x681008000ULL;
+            u32 cfg = read32(dart_base + 0x60);
+            if (!(cfg & BIT(15))) {
+                for (u32 sid = 0; sid < 16; sid++)
+                    write32(dart_base + 0x100 + 4 * sid, BIT(8) | BIT(12));
+                write32(dart_base + 0xfc, 0xffff);
+                write32(dart_base + 0x34, 0xffff);
+                write32(dart_base + 0x20, BIT(20));
+                sysop("dsb sy");
+            }
+            u32 rp_id = read32(0x690000000ULL);
+            u32 ep0_id = 0xffffffff;
+            if (link_err == 0) {
+                u32 bus_val = (read32(0x690000018ULL) & 0xff000000u) | 0x00010100u;
+                write32(0x690000018ULL, bus_val);
+                sysop("dsb sy");
+                ep0_id = read32(0x690100000ULL);
+            }
+            printf("HV: T8103 pcie0 link=%s sts=0x%x rp=0x%08x ep0=0x%08x\n",
+                   link_err == 0 ? "UP" : "DOWN", read32(port0 + 0x208), rp_id, ep0_id);
+        } else {
+            printf("HV: T8103 pcie_init() FAILED\n");
+        }
+        pmgr_adt_power_enable("/arm-io/nub-gpio");
+        pmgr_adt_power_enable("/arm-io/spi3");
+        pmgr_adt_power_enable("/arm-io/fpwm");
+        pmgr_adt_power_enable("/arm-io/i2c0");
+
+        /* Wake both CD3217 USB-C PD controllers (hpm0, hpm1) from iBoot's low-power sleep
+         * into S0 active DRP state so both ports source 5V VBUS to unpowered USB devices/hubs. */
+        tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL);
+
+        /* Switch T8103 DCP directly to native 32-bit BGRA so Windows scans out directly
+         * without 30bpp software shadow conversion. */
+        if ((cur_boot_args.video.depth & 0xff) == 30) {
+            if (display_configure(NULL) > 0) {
+                mdelay(50);
+                display_shutdown(DCP_QUIESCED);
+                printf("HV: T8103 switched DCP to native 32bpp BGRA (%lux%lu)\n",
+                       cur_boot_args.video.width, cur_boot_args.video.height);
+            } else {
+                display_shutdown(DCP_QUIESCED);
+                printf("HV: T8103 native 32bpp modeset unavailable, keeping 30bpp shadow\n");
+            }
+        }
+    }
+
+    u64 flags = HV_WINDOWS_TSO;
+    if ((cur_boot_args.video.depth & 0xff) == 30)
+        flags |= HV_WINDOWS_FB_SHADOW;
+    if (hv_windows_configure(flags) < 0) {
+        printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    if (hv_init() < 0) {
+        printf("HV: standalone hv_init() failed\n");
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    /*
+     * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
+     * stacks, and Stage-2 page tables) strictly below the guest RAM window,
+     * mirroring proxyclient/aura/hv/__init__.py.
+     */
+    u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
+    size_t adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
+    u64 cursor = guest_phys_base + (16UL << 20);
+    void *guest_adt = (void *)cursor;
+    cursor += adt_size;
+    cursor = ALIGN_UP(cursor, 64UL << 10);
+    void *mu_base = (void *)cursor;
+    cursor += ALIGN_UP(mu_size, SZ_16K);
+    struct boot_args *guest_ba = (struct boot_args *)cursor;
+    cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
+
+    if (guest_phys_base >= mem_top || cursor >= mem_top) {
+        printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
+               mem_top);
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    memset(guest_adt, 0, adt_size);
+    memcpy(guest_adt, adt, cur_boot_args.devtree_size);
+    memcpy(mu_base, mu_image, mu_size);
+
+    *guest_ba = cur_boot_args;
+    guest_ba->phys_base = guest_phys_base;
+    guest_ba->virt_base = cur_boot_args.virt_base + (guest_phys_base - cur_boot_args.phys_base);
+    guest_ba->mem_size = mem_top - guest_phys_base;
+    guest_ba->devtree = (void *)((u64)guest_adt - guest_ba->phys_base + guest_ba->virt_base);
+    guest_ba->top_of_kernel_data = ALIGN_UP(cursor, SZ_16K);
+
+    dc_civac_range(guest_adt, adt_size);
+    dc_civac_range(mu_base, ALIGN_UP(mu_size, SZ_16K));
+    dc_civac_range(guest_ba, ALIGN_UP(sizeof(*guest_ba), SZ_16K));
+    sysop("dsb sy");
+    ic_ialluis();
+    sysop("dsb ish");
+    sysop("isb");
+
+    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+        printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
+        standalone_mu_active = false;
+        return -1;
+    }
+    if (chip_id == T8103) {
+        /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
+         * ACCESS_FAULT (INF=1). Map [0x6a0000000, 0x700000000) as Stage-2 Device-nGnRE
+         * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
+        if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
+            printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
+    if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
+        printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
+        standalone_mu_active = false;
+        return -1;
+    }
+    if (!(flags & HV_WINDOWS_FB_SHADOW) && cur_boot_args.video.base &&
+        cur_boot_args.video.stride && cur_boot_args.video.height) {
+        u64 fb_base = ALIGN_DOWN(cur_boot_args.video.base, SZ_16K);
+        u64 fb_end = ALIGN_UP(cur_boot_args.video.base +
+                                  (u64)cur_boot_args.video.stride * cur_boot_args.video.height,
+                              SZ_16K);
+        if (fb_base < guest_phys_base || fb_end > mem_top) {
+            if (hv_map_hw(fb_base, fb_base, fb_end - fb_base) < 0) {
+                printf("HV: failed to map framebuffer [0x%lx, 0x%lx)\n", fb_base, fb_end);
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+    }
+
+    /* Native 32bpp BGRA needs no 250 Hz shadow conversion tick: use 100 Hz for housekeeping. */
+    hv_tick_interval = mrs(CNTFRQ_EL0) / ((flags & HV_WINDOWS_FB_SHADOW) ? 250 : 100);
+    hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
+
+    standalone_uart_total = 0;
+    standalone_uart_base = 0;
+    {
+        int uart_path[8];
+        if (adt_path_offset_trace(adt, "/arm-io/uart0", uart_path) > 0 &&
+            adt_get_reg(adt, uart_path, "reg", 0, &standalone_uart_base, NULL) == 0 &&
+            standalone_uart_base) {
+            hv_map_hook(standalone_uart_base, handle_standalone_uart, SZ_16K);
+            printf("HV: standalone UART0 capture hooked at 0x%lx\n", standalone_uart_base);
+        }
+    }
+
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+
+    /*
+     * Point of no return: all fallible setup has succeeded. Retire Aura's USB
+     * device-mode gadget, park T8103 USB-C controllers for Mu host bring-up,
+     * and disarm Aura's boot watchdog right before entering the guest.
+     * Any return from hv_start() reboots cleanly rather than returning to
+     * ordinary payload failure handling without USB or watchdog recovery.
+     */
+    if (chip_id == T8103) {
+        usb_iodev_shutdown();
+        for (int idx = 0; idx < 2; idx++) {
+            char path[32];
+            int drd_path[8];
+            u64 pipe_base = 0;
+
+            snprintf(path, sizeof(path), "/arm-io/atc-phy%d", idx);
+            pmgr_adt_power_enable(path);
+            snprintf(path, sizeof(path), "/arm-io/dart-usb%d", idx);
+            pmgr_adt_power_enable(path);
+            snprintf(path, sizeof(path), "/arm-io/usb-drd%d", idx);
+            pmgr_adt_power_enable(path);
+
+            if (adt_path_offset_trace(adt, path, drd_path) > 0 &&
+                adt_get_reg(adt, drd_path, "reg", 3, &pipe_base, NULL) == 0 && pipe_base) {
+                /* Hold DWC3 reset + force clamp (AON_GEN +0x1C: clear BIT0, set BIT4) */
+                clear32(pipe_base + 0x1c, BIT(0));
+                set32(pipe_base + 0x1c, BIT(4));
+                /* Park PIPE mux on DUMMY (MUX_CTRL +0x0C = 0x22) */
+                write32(pipe_base + 0x0c, 0x22);
+                sysop("dsb sy");
+                printf("HV: T8103 usb-drd%d parked for Mu USB-C host bringup (pipe=0x%lx)\n",
+                       idx, pipe_base);
+            }
+        }
+    }
+
+    wdt_disarm_boot();
+    wdt_disable();
+
+    u64 regs[4] = {(u64)guest_ba, 0, 0, 0};
+    printf("HV: standalone Windows Aura booting Mu at %p (guest RAM [0x%lx, 0x%lx), boot_args=%p, "
+           "size=0x%lx)\n",
+           mu_base, guest_phys_base, mem_top, guest_ba, mu_size);
+    int ret = hv_start(mu_base, regs);
+    hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+    fb_set_active(true);
+    printf("\nHV: STANDALONE EXIT ret=%d win_active=%d win_ready=%d uart_bytes=%u\n",
+           ret, hv_native_aic_windows_active(), hv_native_aic_windows_ready(),
+           standalone_uart_total);
+    printf("--- MU SERIAL TAIL ---\n");
+    u32 len = standalone_uart_total < 1800 ? standalone_uart_total : 1800;
+    u32 start = standalone_uart_total - len;
+    for (u32 i = 0; i < len; i++) {
+        char c = standalone_uart_ring[(start + i) % STANDALONE_UART_RING];
+        if (c == '\r')
+            continue;
+        if (c == '\n' || (c >= 0x20 && c <= 0x7e))
+            printf("%c", c);
+    }
+    printf("\n--- REBOOTING IN 3s (ret=%d) ---\n", ret);
+    iodev_console_flush();
+    mdelay(3000);
+    flush_and_reboot();
     return ret;
 }
 
@@ -1403,6 +1781,16 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     hv_nv2_cpu_arm();
     hv_refresh_pmccntr_fastpath();
+    if (hv_standalone_mu_active()) {
+        if (cpu_features->apple_sysregs_unlocked) {
+            u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+            if (sts & (L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT))
+                msr(SYS_IMP_APL_L2C_ERR_STS, sts);
+        }
+        fb_set_active(false);
+        hv_arm_tick(false);
+        sysop("isb");
+    }
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     hv_pmccntr_fastpath_enabled = 0;
 
@@ -1485,6 +1873,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
 #endif
 
     hv_configure_guest_wfi_mode();
+    hv_enable_trap_smc();
 
     // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
     if (cpu_features->counter_redirect) {
@@ -1496,6 +1885,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
 
     if (gxf_enabled())
         gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+
+    if (hv_standalone_mu_active() && cpu_features->apple_sysregs_unlocked) {
+        u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        if (sts & (L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT))
+            msr(SYS_IMP_APL_L2C_ERR_STS, sts);
+        sysop("isb");
+    }
 
     if (hv_soc_caps_get()->defer_secondary_tick)
         printf("HV: %s: deferring secondary EL2 host tick during Mu/NVMe bring-up\n",
