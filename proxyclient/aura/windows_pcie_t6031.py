@@ -66,16 +66,29 @@ def prepare_j516c_pcie_handoff(hv):
         v = (p.read32(addr) & ~0xF) | (1 << 1) | (1 if level else 0)
         p.write32(addr, v)
 
+    use_gicv2m = bool(getattr(hv, "windows_nested_el2", False))
+    msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
+    v2m_spi_base = 136
+    v2m_spi_count = 16
+
     def _program_port_msi(pbase):
-        p.write32(pbase + 0x16c, 0xfffff000)
+        p.write32(pbase + 0x16c, msi_addr)
         p.write32(pbase + 0x170, 0x0)
+        # Bare-metal EL1 native AIC3 HAL uses MessageData 0..31 -> AIC3 1854..1885.
         for vec in range(32):
             p.write32(pbase + 0x3800 + 4 * vec, 0x80000000 | vec)
-        require(p.read32(pbase + 0x16c) == 0xfffff000 and p.read32(pbase + 0x170) == 0,
+        # Hyper-V / FEAT_NV2 GICv2m uses MessageData 136..151 -> AIC3 1854..1869.
+        for vec in range(v2m_spi_count):
+            p.write32(pbase + 0x3800 + 4 * (v2m_spi_base + vec), 0x80000000 | vec)
+        require(p.read32(pbase + 0x16c) == msi_addr and p.read32(pbase + 0x170) == 0,
                 f"MSI doorbell readback mismatch on port {pbase:#x}")
         for vec in range(32):
             require(p.read32(pbase + 0x3800 + 4 * vec) == (0x80000000 | vec),
                     f"MSIMAP[{vec}] readback mismatch on port {pbase:#x}")
+        for vec in range(v2m_spi_count):
+            idx = v2m_spi_base + vec
+            require(p.read32(pbase + 0x3800 + 4 * idx) == (0x80000000 | vec),
+                    f"MSIMAP[{idx}] readback mismatch on port {pbase:#x}")
         p.set32(pbase + 0x124, 0x1)
         require((p.read32(pbase + 0x124) & 0x1) != 0,
                 f"MSICFG enable readback mismatch on port {pbase:#x}")

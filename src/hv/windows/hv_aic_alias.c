@@ -168,6 +168,28 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {972, 1663}, /* dart-acio2: ACIO2 DART fault */
     {971, 1403}, /* apciec2: TBT PCIe2 port 0 link/controller */
     {970, 1404}, /* dart-apciec2: TBT PCIe2 DART fault */
+    /*
+     * apcie0 GICv2m PCIe MSI vectors (BCM4388 Wi-Fi/BT + GL9755 SDXC under FEAT_NV2 GICv3).
+     * Live J516c 27.2 ADT walk confirms [131..157] has zero hardware lines, and T6031's
+     * PORT_T602X_MSIMAP has 256 entries (0..255), so SPIs 136..151 are strictly < 256 and
+     * disjoint from MSIMAP[0..31] used by bare-metal EL1 HalExtAppleInterruptController.
+     */
+    {136, 1854}, /* apcie0 MSI vector 0 */
+    {137, 1855}, /* apcie0 MSI vector 1 */
+    {138, 1856}, /* apcie0 MSI vector 2 */
+    {139, 1857}, /* apcie0 MSI vector 3 */
+    {140, 1858}, /* apcie0 MSI vector 4 */
+    {141, 1859}, /* apcie0 MSI vector 5 */
+    {142, 1860}, /* apcie0 MSI vector 6 */
+    {143, 1861}, /* apcie0 MSI vector 7 */
+    {144, 1862}, /* apcie0 MSI vector 8 */
+    {145, 1863}, /* apcie0 MSI vector 9 */
+    {146, 1864}, /* apcie0 MSI vector 10 */
+    {147, 1865}, /* apcie0 MSI vector 11 */
+    {148, 1866}, /* apcie0 MSI vector 12 */
+    {149, 1867}, /* apcie0 MSI vector 13 */
+    {150, 1868}, /* apcie0 MSI vector 14 */
+    {151, 1869}, /* apcie0 MSI vector 15 */
 };
 
 /*
