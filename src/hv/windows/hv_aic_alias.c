@@ -213,20 +213,24 @@ static const struct hv_aic_alias hv_aic_aliases_t8152_usb[] = {
  */
 #define T8152_GPU_SLOTS 4
 #define T8152_GPU_SLOT0 ARRAY_SIZE(hv_aic_aliases_t8152_usb)
+#define T8152_ANE_SLOTS 1
+#define T8152_ANE_SLOT0 (T8152_GPU_SLOT0 + T8152_GPU_SLOTS)
 
 /*
- * The live table: one fixed slot per USB port, then the GPU slots; a withdrawn slot holds ~0
- * in both fields (never an INTID or an AIC line).  Slots are rewritten in place, published
- * number last on the way in and first on the way out, so a CPU reading the table while the
- * storm guard in hv_usb.c withdraws one port never sees an entry move or a half-built one
+ * The live table: one fixed slot per USB port, then the GPU slots, then the ANE slot; a withdrawn
+ * slot holds ~0 in both fields (never an INTID or an AIC line).  Slots are rewritten in place,
+ * published number last on the way in and first on the way out, so a CPU reading the table while
+ * the storm guard in hv_usb.c withdraws one port never sees an entry move or a half-built one
  * claim ownership.
  */
 #define T8152_ALIAS_NONE 0xffffffffu
 static struct hv_aic_alias
-    hv_aic_aliases_t8152[ARRAY_SIZE(hv_aic_aliases_t8152_usb) + T8152_GPU_SLOTS] = {
-        {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
-        {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
-        {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
+    hv_aic_aliases_t8152[ARRAY_SIZE(hv_aic_aliases_t8152_usb) + T8152_GPU_SLOTS + T8152_ANE_SLOTS] =
+        {
+            {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
+            {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
+            {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
+            {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
 };
 
 static void t8152_alias_set(u32 slot, u32 published, u32 physical, bool live)
@@ -292,6 +296,23 @@ int hv_aic_alias_t8152_gpu(const u32 lines[4], bool live)
             return -1;
     for (u32 i = 0; i < T8152_GPU_SLOTS; i++)
         t8152_alias_set(T8152_GPU_SLOT0 + i, lines[i], lines[i], true);
+    return 0;
+}
+
+int hv_aic_alias_t8152_ane(u32 line, bool live)
+{
+    t8152_alias_set(T8152_ANE_SLOT0, 0, 0, false);
+    if (!live)
+        return 0;
+    if (chip_id != T8152)
+        return -1;
+    if (line < 32 || line >= 1020 ||
+        (line >= T8152_CARRIER_SPI_LO && line < T8152_CARRIER_SPI_HI))
+        return -1;
+    for (u32 k = 0; k < ARRAY_SIZE(hv_aic_aliases_t8152_usb); k++)
+        if (line == hv_aic_aliases_t8152_usb[k].physical)
+            return -1;
+    t8152_alias_set(T8152_ANE_SLOT0, line, line, true);
     return 0;
 }
 

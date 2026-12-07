@@ -2,6 +2,7 @@
 
 #include "hv_exc_internal.h"
 #include "hv_borealis_j804.h"
+#include "hv_ane_j804.h"
 #include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
 #include "hv_sep_j804.h"
@@ -2751,6 +2752,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL ||
                  ctx->regs[0] == HV_WINDOWS_N1_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_ISP_TLBI_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_AVE_TLBI_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
                 break;
@@ -2864,7 +2867,7 @@ void hv_exc_sync(struct exc_info *ctx)
             handled = FIELD_GET(ESR_ISS, ctx->esr) == 0 &&
                       (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs) ||
                        hv_windows_n1_tlbi_hvc(ctx->regs) || hv_isp_j804_tlbi_hvc(ctx->regs) ||
-                       hv_ave_j804_tlbi_hvc(ctx->regs) ||
+                       hv_ave_j804_tlbi_hvc(ctx->regs) || hv_ane_j804_tlbi_hvc(ctx->regs) ||
                        hv_borealis_j804_media_caps_hvc(ctx->regs) ||
                        hv_sep_j804_xart_hvc(ctx->regs));
             break;

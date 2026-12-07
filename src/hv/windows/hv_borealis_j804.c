@@ -14,6 +14,7 @@
 #include "hv_borealis_j804.h"
 #include "hv.h"
 #include "hv_audio_j804.h"
+#include "hv_ane_j804.h"
 #include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
 #include "hv_sdxc_j804.h"
@@ -42,6 +43,9 @@
 #define J804_PMGR_VENC_SUB_PAGE 0x300708000UL
 #define J804_PMGR_VENC_SUB_SIZE 0x4000UL
 
+#define J804_PMGR_ANE_SUB_PAGE 0x30070C000UL
+#define J804_PMGR_ANE_SUB_SIZE 0x4000UL
+
 #define J804_PMGR2_PSD_PAGE 0x303A10000UL
 #define J804_PMGR2_PSD_SIZE 0x4000UL
 
@@ -69,6 +73,27 @@ static bool borealis_pmgr_venc_sub_hook(struct exc_info *ctx, u64 addr, u64 *val
     return true;
 }
 
+static bool borealis_pmgr_ane_sub_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                       int width)
+{
+    UNUSED(ctx);
+    u64 off = addr - J804_PMGR_ANE_SUB_PAGE;
+    /* ANE0_CPU (+0x00), ANE0_TDBASE (+0x20), ANE0_MPM (+0x40) */
+    if (hv_ane_j804_ready() && width == 2 && (off == 0x00UL || off == 0x20UL || off == 0x40UL)) {
+        if (write)
+            write32(addr, (u32)val[0]);
+        else
+            val[0] = read32(addr);
+        return true;
+    }
+    if (!write) {
+        val[0] = 0;
+        if (width > 3)
+            val[1] = 0;
+    }
+    return true;
+}
+
 static bool borealis_pmgr2_psd_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
                                     int width)
 {
@@ -78,6 +103,9 @@ static bool borealis_pmgr2_psd_hook(struct exc_info *ctx, u64 addr, u64 *val, bo
         u64 reg = off & 0xFFUL;
         if (reg == 0x80 || reg == 0x90 || reg == 0xBC) {
             bool allowed = false;
+            /* ANE services 30..31 (0x1E00..0x1FFF) */
+            if (hv_ane_j804_ready() && off >= 0x1E00UL && off < 0x2000UL)
+                allowed = true;
             /* ISP services 34..37 (0x2200..0x25FF) */
             if (hv_isp_j804_ready() && off >= 0x2200UL && off < 0x2600UL)
                 allowed = true;
@@ -128,6 +156,15 @@ static bool borealis_pmgr_fpwm0_hook(struct exc_info *ctx, u64 addr, u64 *val, b
         return true;
     }
 
+    /* ANE0_SYS (+0x9E0) for AppleAne */
+    if (hv_ane_j804_ready() && width == 2 && off == 0x9E0UL) {
+        if (write)
+            write32(addr, (u32)val[0]);
+        else
+            val[0] = read32(addr);
+        return true;
+    }
+
     if (!write) {
         val[0] = 0;
         if (width > 3)
@@ -163,6 +200,8 @@ bool hv_borealis_j804_media_caps_hvc(u64 regs[4])
         caps |= 4ULL;
     if (hv_sdxc_j804_ready())
         caps |= 8ULL;
+    if (hv_ane_j804_ready())
+        caps |= (1ULL << 4);
     if (hv_ave_j804_ready())
         caps |= (1ULL << 6);
 
@@ -223,6 +262,9 @@ int hv_borealis_j804_prepare(void)
     if (hv_ave_j804_prepare() < 0)
         return -1;
 
+    if (hv_ane_j804_prepare() < 0)
+        return -1;
+
     if (hv_ave_j804_ready()) {
         if (hv_map_hook(J804_PMGR_VENC_SUB_PAGE, borealis_pmgr_venc_sub_hook,
                         J804_PMGR_VENC_SUB_SIZE) < 0) {
@@ -232,7 +274,16 @@ int hv_borealis_j804_prepare(void)
         }
     }
 
-    if (hv_isp_j804_ready() || hv_ave_j804_ready()) {
+    if (hv_ane_j804_ready()) {
+        if (hv_map_hook(J804_PMGR_ANE_SUB_PAGE, borealis_pmgr_ane_sub_hook,
+                        J804_PMGR_ANE_SUB_SIZE) < 0) {
+            printf("HV: T8152: Borealis ANE sub-domain PMGR hook failed at 0x%lx\n",
+                   J804_PMGR_ANE_SUB_PAGE);
+            return -1;
+        }
+    }
+
+    if (hv_isp_j804_ready() || hv_ave_j804_ready() || hv_ane_j804_ready()) {
         if (hv_map_hook(J804_PMGR2_PSD_PAGE, borealis_pmgr2_psd_hook, J804_PMGR2_PSD_SIZE) < 0) {
             printf("HV: T8152: Borealis PMGR2 PSD hook failed at 0x%lx\n", J804_PMGR2_PSD_PAGE);
             return -1;
@@ -240,7 +291,7 @@ int hv_borealis_j804_prepare(void)
     }
 
     borealis_prepared = true;
-    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVE pass-through ready "
+    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVE/ANE pass-through ready "
            "(PMGR hook 0x%lx+0x%lx)\n",
            J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
     return 0;
