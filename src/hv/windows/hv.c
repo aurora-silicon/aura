@@ -447,6 +447,28 @@ void hv_windows_disable_nested_el2(void)
 {
     hv_windows_flags &= ~(HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL);
     hv_windows_soft_gic_auto = false;
+
+    /*
+     * On T6031/T6034, FEAT_NV2 GICv2m arms apcie0 PORT_T602X_MSIADDR (+0x16c) to
+     * 0xfffff040 (GICv2m MSI_SETSPI_NS). When AuroraBios disarms Virtualization
+     * back to bare-metal EL1, restore 0xfffff000 so HalExtAppleInterruptController's
+     * native AIC3 V2m bank receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     */
+    if ((chip_id == T6031 || chip_id == T6034) && adt) {
+        int path[8];
+        if (adt_path_offset_trace(adt, "/arm-io/apcie0", path) >= 0) {
+            static const int port_reg_idx[2] = {8, 13};
+            for (int i = 0; i < 2; i++) {
+                u64 pbase = 0, psize = 0;
+                if (adt_get_reg(adt, path, "reg", port_reg_idx[i], &pbase, &psize) == 0 &&
+                    psize >= 0x200 && (read32(pbase + 0x124) & 1u) != 0 &&
+                    read32(pbase + 0x16c) == 0xfffff040u) {
+                    write32(pbase + 0x16c, 0xfffff000u);
+                    printf("HV: restored apcie0 port%d MSIADDR to 0xfffff000 for EL1 AIC3\n", i);
+                }
+            }
+        }
+    }
 }
 
 void hv_refresh_pmccntr_fastpath(void)

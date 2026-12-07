@@ -2212,6 +2212,66 @@ u64 hv_vgic3_get_igrpen1(void)
     return igrpen1[smp_id()];
 }
 
+#define V2M_BASE_T6031      0x00000000FFFFF000UL
+#define V2M_SPI_BASE_T6031  136U
+#define V2M_SPI_COUNT_T6031 16U
+
+extern void hv_t8152_gic_raise(u64 cpu, u32 intid);
+
+static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    (void)ctx;
+    (void)width;
+    u64 off = addr - V2M_BASE_T6031;
+
+    if (write) {
+        if (off == 0x040) {
+            /* MSI_SETSPI_NS: software trigger for SPI in [SPIBase, SPIBase + SPICount). */
+            u32 intid = (u32)(*val & 0x3ffU);
+            if (intid >= V2M_SPI_BASE_T6031 &&
+                intid < V2M_SPI_BASE_T6031 + V2M_SPI_COUNT_T6031 &&
+                hv_vgic3_spi_enabled(intid)) {
+                hv_t8152_gic_raise(smp_id(), intid);
+            }
+        }
+        return true;
+    }
+
+    switch (off) {
+        case 0x008: /* MSI_TYPER: [25:16]=BaseSPI, [9:0]=NumSPIs */
+            *val = ((u64)V2M_SPI_BASE_T6031 << 16) | (u64)V2M_SPI_COUNT_T6031;
+            break;
+        case 0xFCC: /* MSI_IIDR: Implementer=0x43B (ARM Ltd) */
+            *val = 0x0000043BULL;
+            break;
+        case 0xFE0: /* PIDR0 */
+            *val = 0x90ULL;
+            break;
+        case 0xFE4: /* PIDR1 */
+            *val = 0xB4ULL;
+            break;
+        case 0xFE8: /* PIDR2 (ArchRev=3) */
+            *val = 0x3BULL;
+            break;
+        case 0xFF0: /* CIDR0 */
+            *val = 0x0DULL;
+            break;
+        case 0xFF4: /* CIDR1 */
+            *val = 0xF0ULL;
+            break;
+        case 0xFF8: /* CIDR2 */
+            *val = 0x05ULL;
+            break;
+        case 0xFFC: /* CIDR3 */
+            *val = 0xB1ULL;
+            break;
+        default:
+            *val = 0;
+            break;
+    }
+    return true;
+}
+
 #endif
 
 /**
@@ -2432,6 +2492,13 @@ void hv_vgicv3_init(void)
 #ifndef ENABLE_NATIVE_AIC_PASSTHROUGH
     hv_map_hook(its_base, handle_vgic_its_access, 0x10000);
 #endif
+
+    if (chip_id == T6031 || chip_id == T6034) {
+        printf("HV vGIC DEBUG: mapping T6031 GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
+               V2M_BASE_T6031, V2M_SPI_BASE_T6031,
+               V2M_SPI_BASE_T6031 + V2M_SPI_COUNT_T6031 - 1);
+        hv_map_hook(V2M_BASE_T6031, handle_vgic_v2m_access, 0x1000);
+    }
 
     // vGIC setup is complete.
     vgic_inited = true;
