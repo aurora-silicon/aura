@@ -67,7 +67,8 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8142 && chip_id != T8152 && chip_id != T6031 && chip_id != T6034))
+        (chip_id != T8103 && chip_id != T8142 && chip_id != T8152 && chip_id != T6031 &&
+         chip_id != T6034))
         return;
 
     hv_vgic_aic_armed = true;
@@ -1018,7 +1019,7 @@ static bool hv_vgic_t8152_redist_sgi_access(int cpu, u64 relative_addr, u64 *val
 {
     vgicv3_redistributor_sgi_region_t *sgi = &redistributors[cpu].sgi_region;
 
-    if (chip_id != T8152 &&
+    if (chip_id != T8152 && chip_id != T8103 &&
         !(hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled()))
         return false;
 

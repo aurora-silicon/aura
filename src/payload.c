@@ -13,6 +13,9 @@
 #include "display.h"
 #include "firmware.h"
 #include "heapblock.h"
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+#include "hv/windows/hv.h"
+#endif
 #include "kboot.h"
 #include "mitigations.h"
 #include "nvme.h"
@@ -66,6 +69,13 @@ static void *fdt = NULL;
 static int fdt_rank;
 static char *chainload_spec = NULL;
 static char *boot_spec = NULL;
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+/* winmu=<partition-uuid>;<path> (same spec format as rust_load_image()) */
+static char *winmu_spec = NULL;
+extern int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request,
+                           char *trial, size_t trial_capacity);
+extern void rust_free_image(void *image, size_t size);
+#endif
 #ifdef SPTM_VIRT_ESP
 static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
 #endif
@@ -267,6 +277,9 @@ static bool config_lost_passed = false;
 static const char *const config_names[] = {
     "chosen.", "chainload=",        "boot=", "nvme.sart=",    "display=", "mitigations=",
     "tso=",    "m1n1.config-lost=", "hib=",  "dcp.afk-live=",
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+    "winmu=",
+#endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
 #endif
@@ -325,6 +338,11 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("boot=")) {
         if (!boot_spec)
             boot_spec = val;
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+    } else if (IS_VAR("winmu=")) {
+        if (!winmu_spec)
+            winmu_spec = val;
+#endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {
         if (!macos_spec)
@@ -540,6 +558,38 @@ int payload_run(void)
         next_stage.entry = NULL;
         return -1;
     }
+
+#if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+    if (winmu_spec) {
+        void *mu_img = NULL;
+        size_t mu_size = 0;
+        next_stage.entry = NULL;
+        printf("Payload: winmu=%s\n", winmu_spec);
+        if (!nvme_init()) {
+            printf("Payload: winmu NVMe init failed\n");
+            return -1;
+        }
+        if (rust_load_image(winmu_spec, &mu_img, &mu_size, NULL, NULL, 0) || !mu_img || !mu_size) {
+            printf("Payload: winmu could not read %s\n", winmu_spec);
+            nvme_shutdown();
+            return -1;
+        }
+        /* ESP files carry no signature: enforce the same verified-handoff policy as boot=. */
+        if (!secboot_allow_unverified("an ESP winmu= image")) {
+            rust_free_image(mu_img, mu_size);
+            nvme_shutdown();
+            return -1;
+        }
+        secboot_measure("esp-winmu", mu_img, mu_size, SECBOOT_UNSIGNED);
+        if (!nvme_shutdown()) {
+            rust_free_image(mu_img, mu_size);
+            return -1;
+        }
+        hv_boot_windows_mu_standalone(mu_img, mu_size);
+        rust_free_image(mu_img, mu_size);
+        return -1;
+    }
+#endif
 
 #ifdef SPTM_VIRT_ESP
     if (macos_spec) {

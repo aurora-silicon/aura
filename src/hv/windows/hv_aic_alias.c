@@ -302,6 +302,19 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
      * onto other targets, and an alias is only ever correct for the SoC whose
      * device tree it was read from.
      */
+    static const struct hv_aic_alias hv_aic_aliases_t8103[] = {
+        {336, 336}, /* nub-gpio group 6: isolated ipd SPI-HID ready IRQ */
+        {590, 590}, /* ans: internal NVMe storage */
+        {617, 617}, /* spi3: SPI3 controller completion IRQ */
+        {777, 777}, /* usb-drd0: USB-C port 0 xHCI host */
+        {857, 857}, /* usb-drd1: USB-C port 1 xHCI host */
+    };
+
+    if (chip_id == T8103) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t8103);
+        return hv_aic_aliases_t8103;
+    }
+
     if (chip_id == T8142) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8142);
         return hv_aic_aliases_t8142;

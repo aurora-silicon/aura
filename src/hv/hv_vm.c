@@ -28,10 +28,12 @@ extern uint64_t ram_base;
 #define PTE_SH_NS             (0b11L << 8)
 #define PTE_S2AP_RW           (0b11L << 6)
 #define PTE_S2AP_RO           (0b01L << 6)
-#define PTE_MEMATTR_UNCHANGED (0b1111L << 2)
+#define PTE_MEMATTR_UNCHANGED    (0b1111L << 2)
+#define PTE_MEMATTR_DEVICE_nGnRE (0b0001L << 2)
 
-#define PTE_ATTRIBUTES    (PTE_ACCESS | PTE_SH_NS | PTE_S2AP_RW | PTE_MEMATTR_UNCHANGED)
-#define PTE_ATTRIBUTES_RO (PTE_ACCESS | PTE_SH_NS | PTE_S2AP_RO | PTE_MEMATTR_UNCHANGED)
+#define PTE_ATTRIBUTES       (PTE_ACCESS | PTE_SH_NS | PTE_S2AP_RW | PTE_MEMATTR_UNCHANGED)
+#define PTE_ATTRIBUTES_RO    (PTE_ACCESS | PTE_SH_NS | PTE_S2AP_RO | PTE_MEMATTR_UNCHANGED)
+#define PTE_ATTRIBUTES_NGNRE (PTE_ACCESS | PTE_SH_NS | PTE_S2AP_RW | PTE_MEMATTR_DEVICE_nGnRE)
 
 #define PTE_LOWER_ATTRIBUTES GENMASK(13, 2)
 
@@ -434,6 +436,11 @@ int hv_unmap(u64 from, u64 size)
 int hv_map_hw(u64 from, u64 to, u64 size)
 {
     return hv_map(from, to | PTE_ATTRIBUTES | PTE_VALID, size, 1);
+}
+
+int hv_map_hw_ngnre(u64 from, u64 to, u64 size)
+{
+    return hv_map(from, to | PTE_ATTRIBUTES_NGNRE | PTE_VALID, size, 1);
 }
 
 int hv_map_hw_ro(u64 from, u64 to, u64 size)
