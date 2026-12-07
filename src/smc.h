@@ -41,6 +41,7 @@ int smc_adt_function_write(smc_dev_t *smc, const struct smc_adt_function *fn, u3
  * negative on failure or when the function names a controller other than the SMC.
  */
 int smc_adt_function_reset(const char *path, u32 settle_ms);
+int smc_adt_function_reset_keep_awake(const char *path, u32 settle_ms);
 int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms);
 /* smc_init() with every wait bounded (0: as smc_init()). */
 smc_dev_t *smc_init_timed(u32 timeout_usec);

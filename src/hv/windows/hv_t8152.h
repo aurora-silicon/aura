@@ -97,6 +97,14 @@ void hv_t8152_allow_rollback(unsigned int mark, const char *why);
 int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool read_only, const char *name);
 
 /*
+ * Borealis / N1 (J804): carve a verified 16 KiB-aligned MMIO window [base, base + size) out of
+ * eligible denylist entries ("smc" or "dart-apcie0" only; never QSPI/SEP/WDT/usb-drd/RAM/CTXR/
+ * carve-outs/PMGR/GPIO/other critical ranges), add it to the MMIO allowlist, and map it identity
+ * Device-nGnRnE via hv_map_hw().  0, or -1 with the reason printed (policy unchanged on error).
+ */
+int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name);
+
+/*
  * Guest SError attribution (hv_serror.c): what this session's policy lists say about `ipa`.
  * Guest RAM, the MMIO allowlist and the denylist are identity, so the IPA is their PA; carrier
  * exceptions are matched by their IPA.  Reads the lists only, never the address.  *name gets

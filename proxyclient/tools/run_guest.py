@@ -155,6 +155,12 @@ parser.add_argument('--windows-scanout', default='off', metavar='{off,on,HZ,MHZ}
                          '120, or 59940 mHz) and flips copied into the iBoot scanout. Default '
                          'off. Needs a scanout FD (Mu WM6_J804_SCANOUT, marker J804SCN1 at '
                          '0x150) and the BGRA shadow. The DCP is never touched.')
+parser.add_argument('--windows-n1', choices=('off', 'on', 'j804-v1'), default='off',
+                    help='T8152 J804: prepare Apple N1 Wi-Fi/Bluetooth handoff (ACPI\\AURA8040, '
+                         '/chosen/aura,windows-n1-v1) via P_HV_WINDOWS_N1_PREPARE and map its 5 '
+                         'MMIO regions + hooked gpio0 PERST# page before guest entry. Fails '
+                         'gracefully (logs a warning and continues booting Windows without N1) if '
+                         'link bring-up fails cleanly on hardware.')
 parser.add_argument('--windows-input-fn-default', choices=('media', 'fkeys'), default='media',
                     help='T8152 I1: the internal keyboard\'s top row without Fn: media keys '
                          '(default, as macOS) or F1-F12.')
@@ -1091,6 +1097,43 @@ def windows_t8152_ahci_attach(hv, u, ahci):
           f"{sha}, disk CRC-32 {crc:#010x} verified by the resident")
 
 
+def windows_t8152_n1_attach(hv, u):
+    """J804 N1 Wi-Fi/Bluetooth handoff via P_HV_WINDOWS_N1_PREPARE.  Maps the 5 N1 MMIO windows
+    and hooks gpio0 PERST# in the resident, validates the 128-byte NW1H v1 descriptor, and writes
+    /chosen/aura,windows-n1-v1 into the guest ADT.  A clean failure (-1, PERST held) logs a
+    warning and continues booting Windows without N1; -2 means the resident quarantined the
+    session (unproved drain)."""
+    if args.windows_n1 == 'off':
+        return None
+    from aura import windows as w
+    addr = u.memalign(16, w.N1_BYTES)
+    try:
+        iface.writemem(addr, bytes(w.N1_BYTES))
+        try:
+            result = bounded_timeout(30, p.hv_windows_prepare_n1, addr, w.N1_BYTES)
+        except ProxyRemoteError as exc:
+            print(f"T8152 N1: WARNING: P_HV_WINDOWS_N1_PREPARE failed ({exc}); continuing without N1")
+            return None
+        if result == -2:
+            sys.exit("T8152 N1: handoff returned -2 (unproved PERST/link drain; carrier session "
+                     "quarantined). Reload the carrier before another attempt.")
+        if result != 0:
+            print(f"T8152 N1: WARNING: handoff failed (result={result}); continuing without N1")
+            return None
+        descriptor = iface.readmem(addr, w.N1_BYTES)
+        try:
+            receipt = w.validate_n1_descriptor(descriptor)
+            hv.set_windows_n1_handshake(descriptor)
+        except ValueError as exc:
+            print(f"T8152 N1: WARNING: descriptor rejected ({exc}); continuing without N1")
+            return None
+        print(f"T8152 N1: handoff ready ({receipt['profile']}, sha256 {receipt['sha256'][:16]}...); "
+              f"/chosen/aura,windows-n1-v1 written")
+        return receipt
+    finally:
+        u.free(addr)
+
+
 def windows_t8152_ahci_seal(result, ahci):
     from aura import windows as w
     if result not in (1, 2):
@@ -1254,6 +1297,7 @@ def run_windows_t8152(caps):
         windows_t8152_input_attach(hv, input_sources, usb_ports, input_mtp, gpu_mode)
         probe_only = windows_t8152_input_probe(input_sources)
         if not probe_only:
+            windows_t8152_n1_attach(hv, u)
             windows_t8152_gpu_admit(hv, gpu_mode, usb_ports, ahci, input_sources, input_mtp)
     except BaseException:
         if nvme:
@@ -1355,7 +1399,8 @@ elif (args.windows_guest_ram or args.windows_ipi != 'poll' or args.windows_reset
       args.windows_guest_compatibility != 'none' or ahci_requested() or
       args.windows_usb not in ('off', 'disabled') or
       args.windows_gpu not in ('off', 'disabled') or
-      args.windows_input not in ('off', 'disabled')):
+      args.windows_input not in ('off', 'disabled') or
+      args.windows_n1 != 'off'):
     sys.exit("--windows-* options need the Windows personality (gmake WINDOWS=1) on T8152")
 
 if args.emulate_sprr or not p.get_cpu_features().apple_sysregs_unlocked:

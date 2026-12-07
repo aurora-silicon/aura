@@ -25,6 +25,7 @@ bool hv_windows_n1_census_hvc(u64 regs[4]);
  * probe safely before issuing the relink call. */
 #define HV_WINDOWS_N1_CAPS_ADDRESS    0x4e3143415053ULL /* "N1CAPS" */
 #define HV_WINDOWS_N1_CAP_RELINK      1u
+#define HV_WINDOWS_N1_CAP_TLBI        2u
 /* HVC #0: x0=RELINK_CALL, x1=0, x2=version, x3=0. Re-runs the handoff's
  * Linux reset/port sequence (SMC N1 reset, port reset, PERST release, root
  * tunables, LTSSM, buses), then the endpoint/DART/BAR checks, and leaves a
@@ -42,4 +43,18 @@ enum hv_windows_n1_relink_status {
     HV_WINDOWS_N1_RELINK_FAILED = -5,
 };
 bool hv_windows_n1_relink_hvc(u64 regs[4]);
+/* HVC #0: x0=TLBI_CALL, x1=sid (0 only), x2=version (1), x3=0.
+ * T8152 (J804) Gen3 DART TLB invalidation for /arm-io/dart-apcie0 SID 0 via
+ * the shared EL2 TLBI aperture.
+ * Return x0=TLBI_ACK, x1=status (0 ok, enum below), x2=0, x3=version. */
+#define HV_WINDOWS_N1_TLBI_CALL       0x4e31544c4249ULL /* "N1TLBI" */
+#define HV_WINDOWS_N1_TLBI_ACK        0x4e31544c414bULL /* "N1TLAK" */
+#define HV_WINDOWS_N1_TLBI_VERSION    1
+enum hv_windows_n1_tlbi_status {
+    HV_WINDOWS_N1_TLBI_OK = 0,
+    HV_WINDOWS_N1_TLBI_UNAVAILABLE = -1,
+    HV_WINDOWS_N1_TLBI_INVALID = -2,
+    HV_WINDOWS_N1_TLBI_FAILED = -3,
+};
+bool hv_windows_n1_tlbi_hvc(u64 regs[4]);
 #endif

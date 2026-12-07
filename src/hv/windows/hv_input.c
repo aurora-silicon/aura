@@ -10,7 +10,6 @@
 #include "hv_input.h"
 #include "hv.h"
 #include "hv_mtp_t8152.h"
-#include "hv_power.h"
 #include "hv_vdev_spi.h"
 #include "input_model.h"
 #include "iodev.h"
@@ -111,16 +110,6 @@ static bool hv_input_mmio(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
 
 void hv_input_internal_keyboard(u8 mods, const u8 keys[INPUT_KBD_BITMAP], u16 consumer)
 {
-    static u16 prev_consumer;
-    /* Alt + Brightness Down/Up (F1/F2 consumer usages 0x70/0x6f) steps keyboard backlight. */
-    if ((mods & 0x44u) && consumer != prev_consumer) {
-        if (consumer == 0x70u)
-            hv_power_kbd_backlight_step(-32);
-        else if (consumer == 0x6fu)
-            hv_power_kbd_backlight_step(32);
-    }
-    prev_consumer = consumer;
-
     spin_lock(&input_lock);
     input_model_set_keyboard(&model, INPUT_SRC_INTERNAL, mods, keys);
     input_model_set_consumer(&model, INPUT_SRC_INTERNAL, consumer);

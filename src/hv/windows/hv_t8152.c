@@ -29,7 +29,7 @@
 #define T8152_PAGE          0x4000UL
 #define T8152_GUEST_ALIGN   0x10000UL /* Arm UEFI runtime regions: 64 KiB */
 #define T8152_MIN_GUEST     (256UL << 20)
-#define T8152_MAX_DENY      640
+#define T8152_MAX_DENY      672
 #define T8152_MAX_NODE_REGS 1024 /* per node; J804 pmgr-child has 64, error-handler 120 */
 /*
  * Carrier exceptions: the BGRA shadow, the ADT, and G0's GPU entries (eight admitted firmware
@@ -37,11 +37,11 @@
  */
 #define T8152_MAX_ALLOW     24
 /*
- * AIC, usb-drd1 xHCI, usb-drd3 xHCI (D4), and room for G1's measured sgx sub-ranges and ASC
- * wrapper pages (16 KiB granular, so each nested hole splits a window; WINDOWS-GPU-PLAN.md
- * critic correction 1).
+ * AIC, usb-drd1/3 xHCI (D4), Borealis SMC/KBL, J804 N1 (ECAM/DART/port/PHY/BAR), and room for
+ * G1's measured sgx sub-ranges and ASC wrapper pages (16 KiB granular, so each nested hole
+ * splits a window; WINDOWS-GPU-PLAN.md critic correction 1).
  */
-#define T8152_MAX_MMIO      32
+#define T8152_MAX_MMIO      64
 /*
  * D4: the xHCI register file at the start of a usb-drd node's reg 0 (dwc3 core.h
  * DWC3_XHCI_REGS_START/END 0x0..0x7fff; the dwc3 globals start at +0xc100).  Two 16 KiB pages.
@@ -932,6 +932,155 @@ int hv_t8152_reserve_carrier(u64 start, u64 end, const char *name)
     if (deny_add(start, end - start, name))
         return -1;
     printf("HV: T8152: %s [0x%lx, 0x%lx) denied to stage 2\n", name, start, end);
+    return 0;
+}
+
+static bool borealis_carvable_deny(const char *name)
+{
+    return name && (!strcmp(name, "smc") || !strcmp(name, "dart-apcie0"));
+}
+
+static bool borealis_carveout_conflict(u64 base, u64 end, const char *name)
+{
+    static const char *const maps[] = {"/chosen/carveout-memory-map", "/chosen/memory-map"};
+    for (unsigned int m = 0; m < ARRAY_SIZE(maps); m++) {
+        int node = adt_path_offset(adt, maps[m]);
+        if (node < 0)
+            continue;
+        ADT_FOREACH_PROPERTY(adt, node, prop)
+        {
+            u64 r[2];
+            if (prop->size != sizeof(r))
+                continue;
+            memcpy(r, prop->value, sizeof(r));
+            if (r[1] && overlaps(base, end, r[0], r[0] + r[1])) {
+                printf("HV: T8152: %s [0x%lx, 0x%lx) overlaps %s %s [0x%lx, 0x%lx)\n", name, base,
+                       end, maps[m], prop->name, r[0], r[0] + r[1]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * Borealis / N1 (J804): carve a 16 KiB-aligned hardware MMIO window out of any overlapping
+ * eligible denylist entry ("smc" or "dart-apcie0" only), add it to mmio_allow[], and map it
+ * identity Device-nGnRnE via hv_map_hw().  Refuses DRAM, guest RAM, carve-outs, CTXR/CTRR,
+ * QSPI/SEP/WDT/usb-drd/PMGR/GPIO/other critical denylist entries without mutating policy state.
+ */
+int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
+{
+    if (!name)
+        name = "Borealis MMIO";
+    if (!armed || !ram_set) {
+        printf("HV: T8152: %s refused: the policy is not armed or guest RAM is not set\n", name);
+        return -1;
+    }
+    if (!size || base > UINT64_MAX - size || ((base | size) & (T8152_PAGE - 1))) {
+        printf("HV: T8152: %s [0x%lx +0x%lx) refused: must be non-empty and 16 KiB aligned\n", name,
+               base, size);
+        return -1;
+    }
+    u64 end = base + size;
+    if (overlaps(base, end, dram_start, dram_end) || overlaps(base, end, ram_start, ram_end)) {
+        printf("HV: T8152: %s [0x%lx, 0x%lx) refused: overlaps DRAM/guest RAM\n", name, base, end);
+        return -1;
+    }
+    if ((store_set && overlaps(base, end, store_start, store_end)) ||
+        (input_set && overlaps(base, end, input_start, input_end))) {
+        printf("HV: T8152: %s [0x%lx, 0x%lx) refused: overlaps reserved carrier area\n", name, base,
+               end);
+        return -1;
+    }
+    if (overlaps(base, end, J804_QSPI_BASE, J804_QSPI_BASE + J804_QSPI_SIZE)) {
+        printf("HV: T8152: %s [0x%lx, 0x%lx) refused: overlaps QSPI NOR/NVRAM\n", name, base, end);
+        return -1;
+    }
+    if (ctxr_conflicts(base, end, name) || borealis_carveout_conflict(base, end, name))
+        return -1;
+    for (unsigned int i = 0; i < allow_count; i++) {
+        if (overlaps(base, end, allow[i].start, allow[i].end) ||
+            overlaps(base, end, allow[i].ipa, allow[i].ipa + (allow[i].end - allow[i].start))) {
+            printf("HV: T8152: %s [0x%lx, 0x%lx) refused: overlaps exception %s\n", name, base, end,
+                   allow[i].name);
+            return -1;
+        }
+    }
+    for (unsigned int i = 0; i < mmio_allow_count; i++) {
+        if (mmio_allow[i].start == base && mmio_allow[i].end == end) {
+            if (hv_map_hw(base, base, size) < 0) {
+                printf("HV: T8152: %s [0x%lx, 0x%lx) stage-2 remap failed\n", name, base, end);
+                return -1;
+            }
+            return 0;
+        }
+        if (overlaps(base, end, mmio_allow[i].start, mmio_allow[i].end)) {
+            printf("HV: T8152: %s [0x%lx, 0x%lx) refused: partially overlaps MMIO allow %s\n", name,
+                   base, end, mmio_allow[i].name);
+            return -1;
+        }
+    }
+    if (mmio_allow_count >= T8152_MAX_MMIO) {
+        printf("HV: T8152: %s [0x%lx, 0x%lx) refused: MMIO allowlist full (%u/%d)\n", name, base,
+               end, mmio_allow_count, T8152_MAX_MMIO);
+        return -1;
+    }
+
+    unsigned int extra_splits = 0;
+    for (unsigned int i = 0; i < deny_count; i++) {
+        if (!overlaps(base, end, deny[i].start, deny[i].end))
+            continue;
+        if (!borealis_carvable_deny(deny[i].name)) {
+            printf("HV: T8152: %s [0x%lx, 0x%lx) refused: overlaps protected denylist entry %s "
+                   "[0x%lx, 0x%lx)\n",
+                   name, base, end, deny[i].name ? deny[i].name : "(unnamed)", deny[i].start,
+                   deny[i].end);
+            return -1;
+        }
+        if (deny[i].start < base && end < deny[i].end)
+            extra_splits++;
+    }
+    if (deny_count + extra_splits > T8152_MAX_DENY) {
+        printf("HV: T8152: %s [0x%lx, 0x%lx) refused: denylist split overflow (%u + %u > %d)\n",
+               name, base, end, deny_count, extra_splits, T8152_MAX_DENY);
+        return -1;
+    }
+
+    unsigned int orig_deny = deny_count;
+    for (unsigned int i = 0; i < orig_deny; i++) {
+        if (!overlaps(base, end, deny[i].start, deny[i].end))
+            continue;
+        u64 d0 = deny[i].start;
+        u64 d1 = deny[i].end;
+        const char *dname = deny[i].name;
+        if (base <= d0 && d1 <= end) {
+            deny[i].start = deny[i].end = 0;
+        } else if (d0 < base && end < d1) {
+            deny[i].end = base;
+            deny[deny_count].start = end;
+            deny[deny_count].end = d1;
+            deny[deny_count].name = dname;
+            deny_count++;
+        } else if (d0 < base) {
+            deny[i].end = base;
+        } else {
+            deny[i].start = end;
+        }
+    }
+
+    mmio_allow[mmio_allow_count].start = base;
+    mmio_allow[mmio_allow_count].end = end;
+    mmio_allow[mmio_allow_count].name = name;
+    mmio_allow_count++;
+
+    if (hv_map_hw(base, base, size) < 0) {
+        mmio_allow_count--;
+        printf("HV: T8152: %s [0x%lx, 0x%lx) stage-2 map failed\n", name, base, end);
+        return -1;
+    }
+
+    printf("HV: T8152: %s [0x%lx, 0x%lx) allowed and mapped (Device-nGnRnE)\n", name, base, end);
     return 0;
 }
 
