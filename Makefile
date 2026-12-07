@@ -108,8 +108,14 @@ ifeq ($(BRINGUP),1)
 CFG += BRINGUP
 endif
 
-# Proxy-only Stage 1 images can run headless. This selects display.c's existing
-# NO_DISPLAY path without changing the default or any installed boot image.
+# Select display.c's NO_DISPLAY path (skip DCP/display startup).
+# Stage 1 enables this by default unless STAGE1_DISPLAY=1; Stage 2 and plain
+# development builds enable it only when NO_DISPLAY=1 is passed.
+ifeq ($(STAGE1_DISPLAY),1)
+ifeq ($(NO_DISPLAY),1)
+$(error STAGE1_DISPLAY=1 and NO_DISPLAY=1 are mutually exclusive)
+endif
+endif
 ifeq ($(NO_DISPLAY),1)
 CFG += NO_DISPLAY
 endif
@@ -138,7 +144,9 @@ endif
 ifeq ($(CHAINLOADING),1)
 ifneq ($(ESP_STAGE2),1)
 ifneq ($(STAGE1_DISPLAY),1)
+ifneq ($(NO_DISPLAY),1)
 CFG += NO_DISPLAY
+endif
 endif
 endif
 endif

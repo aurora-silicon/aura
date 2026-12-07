@@ -38,7 +38,9 @@ need their own flags, and each overwrites `build/`:
 Stage 1 starts no DCP by default on any Mac; the ESP Stage 2 brings up the
 display, so the first aura picture comes from Stage 2. `STAGE1_DISPLAY=1`
 opts a Stage 1 build into starting the DCP itself; its legacy-mailbox start
-gives up after 6 s without IOP power and boots on without a picture.
+gives up after 6 s without IOP power and boots on without a picture (unless
+the DCP already claimed aura heap buffers before timing out, in which case
+handoff stays blocked for DMA safety).
 
 Only an `ESP_STAGE2=1` image may be used as the ESP Stage 2;
 `tools/compose_stage2.py` rejects any other. See

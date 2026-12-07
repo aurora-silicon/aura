@@ -1234,6 +1234,10 @@ static bool display_internal_panel_absent(int node, int product)
 
 static int display_init_t8103_dp(bool mirror_existing)
 {
+#ifdef NO_DISPLAY
+    UNUSED(mirror_existing);
+    return 0;
+#endif
     int port = atc_t8103_find_dp_port();
     if (port < 0)
         return 0;
