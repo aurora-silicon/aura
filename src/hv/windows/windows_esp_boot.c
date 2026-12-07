@@ -370,7 +370,8 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
         /* PSCI SYSTEM_OFF: power off like the Linux macsmc-reboot driver does (MBSE = offw, the
          * PMU shutdown flag, then MBSE = off1). A reboot is the fallback if the SMC ignores it. */
         bool nvme_down = hv_ahci_nvme_reset_close();
-        smc_dev_t *smc = nvme_down ? smc_init() : NULL;
+        /* The guest's SMC drivers leave the SMC running with their session: adopt it. */
+        smc_dev_t *smc = nvme_down ? smc_init_adopt_timed(2 * USEC_PER_SEC) : NULL;
         if (!nvme_down)
             printf("WIN-ESP: power-off skipped: the NVMe close was not confirmed\n");
         else if (!smc)

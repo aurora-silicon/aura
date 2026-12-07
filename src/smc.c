@@ -156,7 +156,24 @@ smc_dev_t *smc_init(void)
  * (HELLO and the endpoint map are bounded at 1 s each already; the IOP and AP power states by
  * `timeout_usec`) and the SMC_INITIALIZE answer (the shared memory) by `timeout_usec`.
  */
+static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt);
+
 smc_dev_t *smc_init_timed(u32 timeout_usec)
+{
+    return smc_init_common(timeout_usec, chip_id == T8152);
+}
+
+/*
+ * As smc_init_timed(), for a caller that knows the SMC firmware is already running with a guest's
+ * session (the Windows power-off after the guest's own SMC drivers used it): a running IOP that
+ * sends no HELLO is adopted instead of failing. `timeout_usec` must not be 0.
+ */
+smc_dev_t *smc_init_adopt_timed(u32 timeout_usec)
+{
+    return timeout_usec ? smc_init_common(timeout_usec, true) : NULL;
+}
+
+static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)
 {
     smc_dev_t *smc = calloc(1, sizeof(smc_dev_t));
     if (!smc)
@@ -175,10 +192,11 @@ smc_dev_t *smc_init_timed(u32 timeout_usec)
     }
 
     /* On T8152 (J873g) a previous stage leaves the SMC running with its RTKit
-     * session established; every other machine boots it as before. */
+     * session established; every other machine boots it as before, unless the
+     * caller asked for adoption (smc_init_adopt_timed). */
     bool adopted = false;
     bool booted;
-    if (chip_id == T8152)
+    if (allow_adopt)
         booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted);
     else
         booted = timeout_usec ? rtkit_boot_timed(smc->rtkit, timeout_usec)

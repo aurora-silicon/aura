@@ -238,8 +238,14 @@ def test_no_nvram_no_tlbi_and_one_smc_write():
     assert glue.count("smc_init_timed(") == 1 and "smc_init()" not in glue
     assert glue.count("smc_shutdown(") == 1
     smc = (REPO / "src/smc.c").read_text()
-    timed = function_body(smc, "smc_dev_t *smc_init_timed(u32 timeout_usec)")
-    assert "rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted)" in timed
+    # smc_init_timed() adopts a running SMC only on T8152; the Windows power-off path asks
+    # for adoption explicitly (smc_init_adopt_timed) and never with an unbounded wait.
+    assert "return smc_init_common(timeout_usec, chip_id == T8152);" in \
+        function_body(smc, "smc_dev_t *smc_init_timed(u32 timeout_usec)\n{")
+    assert "return timeout_usec ? smc_init_common(timeout_usec, true) : NULL;" in \
+        function_body(smc, "smc_dev_t *smc_init_adopt_timed(u32 timeout_usec)\n{")
+    timed = function_body(smc, "static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)\n{")
+    assert "if (allow_adopt)\n        booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted)" in timed
     assert "(adopted || timeout_usec) && timeout_expired(timeout)" in timed
     rtkit = (REPO / "src/rtkit.c").read_text()
     adopt = function_body(rtkit, "bool rtkit_boot_or_adopt_timed(")
