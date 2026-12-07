@@ -2743,7 +2743,8 @@ void hv_exc_sync(struct exc_info *ctx)
             /* The guarded N1 read shares exc_guard and requires the HV lock
              * and pending-aware SError unmask performed by hv_exc_entry(). */
             if (FIELD_GET(ESR_ISS, ctx->esr) == 0 && (ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
-                                                      ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL))
+                                                      ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL ||
+                                                      ctx->regs[0] == HV_WINDOWS_N1_TLBI_CALL))
                 break;
             handled = hv_handle_t8142_undef_trampoline(ctx) || hv_handle_aura_call(ctx) ||
                       hv_nv2_handle_l1_hvc(ctx) ||
@@ -2853,7 +2854,8 @@ void hv_exc_sync(struct exc_info *ctx)
     switch (ec) {
         case ESR_EC_HVC:
             handled = FIELD_GET(ESR_ISS, ctx->esr) == 0 &&
-                      (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs));
+                      (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs) ||
+                       hv_windows_n1_tlbi_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');

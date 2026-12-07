@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/*
+ * J804 (T8152, board_id 0x22) Borealis driver Stage-2 pass-through:
+ *   - AppleSmcGpio (NTAS0052): SMC ASC, SRAM, and post-office mailbox page
+ *   - AppleKbdBacklight (NTAS0051): fpwm0 + shared PMGR PS_FPWM0 register hook
+ *
+ * The shared PMGR page (0x300700000, 16 KiB) is NEVER mapped as hardware;
+ * an SPTE_HOOK forwards only aligned 32-bit reads/writes at exact offset 0xC40
+ * (PS_FPWM0) to physical 0x300700C40 and treats every other offset/width as
+ * RAZ/WI so no other PMGR registers are exposed to the guest.
+ */
+
+#include "hv_borealis_j804.h"
+#include "hv.h"
+#include "hv_t8152.h"
+#include "soc.h"
+#include "utils.h"
+
+#define J804_BOARD_ID 0x22
+
+#define J804_SMC_ASC_BASE  0x30C600000UL
+#define J804_SMC_ASC_SIZE  0x74000UL
+#define J804_SMC_SRAM_BASE 0x30DE00000UL
+#define J804_SMC_SRAM_SIZE 0x120000UL
+#define J804_SMC_MBOX_BASE 0x30C710000UL
+#define J804_SMC_MBOX_SIZE 0x4000UL
+
+#define J804_FPWM0_BASE 0x331040000UL
+#define J804_FPWM0_SIZE 0x4000UL
+
+#define J804_PMGR_PAGE         0x300700000UL
+#define J804_PMGR_PAGE_SIZE    0x4000UL
+#define J804_PMGR_PS_FPWM0_OFF 0xC40UL
+
+static bool borealis_prepared;
+
+static bool borealis_pmgr_fpwm0_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                     int width)
+{
+    UNUSED(ctx);
+    u64 off = addr - J804_PMGR_PAGE;
+
+    if (off == J804_PMGR_PS_FPWM0_OFF && width == 2) {
+        u64 pa = J804_PMGR_PAGE + J804_PMGR_PS_FPWM0_OFF;
+        if (write)
+            write32(pa, (u32)val[0]);
+        else
+            val[0] = read32(pa);
+        return true;
+    }
+
+    if (!write) {
+        val[0] = 0;
+        if (width > 3)
+            val[1] = 0;
+    }
+    return true;
+}
+
+int hv_borealis_j804_prepare(void)
+{
+    if (chip_id != T8152 || board_id != J804_BOARD_ID || !hv_t8152_policy_armed())
+        return 0;
+    if (borealis_prepared)
+        return 0;
+
+    static const struct {
+        u64 base;
+        u64 size;
+        const char *name;
+    } regions[] = {
+        {J804_SMC_ASC_BASE, J804_SMC_ASC_SIZE, "Borealis SMC ASC (NTAS0052)"},
+        {J804_SMC_SRAM_BASE, J804_SMC_SRAM_SIZE, "Borealis SMC SRAM (NTAS0052)"},
+        {J804_SMC_MBOX_BASE, J804_SMC_MBOX_SIZE, "Borealis SMC mailbox (NTAS0052)"},
+        {J804_FPWM0_BASE, J804_FPWM0_SIZE, "Borealis KBL fpwm0 (NTAS0051)"},
+    };
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(regions); i++) {
+        if (hv_t8152_borealis_mmio_allow(regions[i].base, regions[i].size, regions[i].name) < 0)
+            return -1;
+    }
+
+    if (hv_map_hook(J804_PMGR_PAGE, borealis_pmgr_fpwm0_hook, J804_PMGR_PAGE_SIZE) < 0) {
+        printf("HV: T8152: Borealis PMGR PS_FPWM0 hook failed at 0x%lx\n", J804_PMGR_PAGE);
+        return -1;
+    }
+
+    borealis_prepared = true;
+    printf("HV: T8152: Borealis SMC (NTAS0052) + KBL (NTAS0051) pass-through ready "
+           "(PMGR hook 0x%lx+0x%lx)\n",
+           J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
+    return 0;
+}

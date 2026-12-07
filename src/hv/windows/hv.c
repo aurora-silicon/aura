@@ -15,6 +15,7 @@
 #include "gxf.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
+#include "hv_borealis_j804.h"
 #include "hv_cppc.h"
 #include "hv_platform.h"
 #include "hv_power.h"
@@ -1337,9 +1338,10 @@ static int hv_start_session(void *entry, u64 regs[4])
         return -1;
     }
 
-    /* T8152: last check of everything the guest can reach, then enter. */
+    /* T8152: wire Borealis pass-through BEFORE stage-2 verification, then verify. */
     if (caps->needs_t8152_preflight &&
-        (hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
+        (hv_borealis_j804_prepare() < 0 ||
+         hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
                          hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
          hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0)) {
         hv_host_timer_write_ctl(0); /* the primary host tick armed above */

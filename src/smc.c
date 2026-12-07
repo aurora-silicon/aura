@@ -377,6 +377,34 @@ int smc_adt_function_reset(const char *path, u32 settle_ms)
     return ret ? -1 : 0;
 }
 
+/*
+ * Like smc_adt_function_reset(), but leaves SMC RTKit awake (no rtkit_quiesce)
+ * so a guest SMC driver (Borealis AppleSmcGpio) can keep talking to endpoint 0x20.
+ */
+int smc_adt_function_reset_keep_awake(const char *path, u32 settle_ms)
+{
+    struct smc_adt_function fn;
+    int ret = smc_adt_function_get(path, "function-reset", &fn);
+
+    if (ret)
+        return ret;
+
+    smc_dev_t *smc = smc_init_timed(2000000);
+    if (!smc)
+        return -1;
+    smc_set_timeout(smc, 2000000);
+    for (u32 level = 0; level < 2 && !ret; level++) {
+        ret = smc_adt_function_write(smc, &fn, level);
+        mdelay(settle_ms);
+    }
+    rtkit_free(smc->rtkit);
+    asc_free(smc->asc);
+    free(smc);
+    printf("SMC: %s function-reset %c%c%c%c released (awake): %d\n", path, fn.key >> 24,
+           fn.key >> 16, fn.key >> 8, fn.key, ret);
+    return ret ? -1 : 0;
+}
+
 /* Set an ADT SMC function (pKW4/pKW8) other than function-reset to one level. */
 int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms)
 {

@@ -787,7 +787,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             int result = request->opcode == P_HV_WINDOWS_N1_ACQUIRE
                              ? hv_windows_n1_acquire((void *)request->args[0], request->args[1])
                              : hv_windows_n1_prepare((void *)request->args[0], request->args[1]);
-            if (result)
+            /* On J804 (T8152), -1 means N1 failed cleanly with PERST held so Windows can
+             * continue booting without N1; only -2 (unproved drain) quarantines T8152.
+             * J813 (T8142) preserves strict quarantine on any failure. */
+            if (result && (chip_id != T8152 || result == -2))
                 hv_windows_quarantine();
             reply->retval = result;
         }

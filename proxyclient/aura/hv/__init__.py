@@ -2315,6 +2315,25 @@ class HV(Reloadable):
             chosen._types.pop(INPUT_HANDSHAKE_PROPERTY, None)
             raise
 
+    def set_windows_n1_handshake(self, value):
+        """J804 N1: after P_HV_WINDOWS_N1_PREPARE returned 0, add /chosen/aura,windows-n1-v1
+        (128 bytes, NW1H v1) so Mu publishes ACPI\\AURA8040.  The guest sees it when start()
+        uploads the ADT; the capacity is re-checked here, before entry."""
+        from ..windows import N1_BYTES, N1_PROPERTY
+        if not self.windows:
+            raise ValueError("the N1 handshake needs a Windows launch")
+        if not isinstance(value, bytes) or len(value) != N1_BYTES:
+            raise ValueError("the N1 handshake is 128 bytes")
+        chosen = self.adt["/chosen"]
+        chosen._properties[N1_PROPERTY] = value
+        chosen._types[N1_PROPERTY] = (Bytes(len(value)), False)
+        try:
+            self._windows_adt_blob()
+        except ValueError:
+            chosen._properties.pop(N1_PROPERTY, None)
+            chosen._types.pop(N1_PROPERTY, None)
+            raise
+
     def windows_scanout_attach(self):
         """G6-S, after hv.init() and before start(): QUERY the contract, ATTACH at the refresh
         asked for, and only then write /chosen/aura,windows-scanout-v1 (32 bytes) so Mu gives
@@ -2418,6 +2437,11 @@ class HV(Reloadable):
             if self.windows_n1 in ("j813-v1", "j813-acquire-v1"):
                 if chosen.chip_id != 0x8142 or self.adt.model != "Mac17,3":
                     raise ValueError("N1 handoff requires the J813 target")
+                chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
+                chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
+            elif self.windows_n1 == "j804-v1":
+                if chosen.chip_id != 0x8152 or getattr(chosen, "board_id", None) != 0x22:
+                    raise ValueError("N1 handoff profile j804-v1 requires the J804 target")
                 chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
                 chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
             elif self.windows_n1 == "disabled":

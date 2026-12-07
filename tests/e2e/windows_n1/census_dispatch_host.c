@@ -241,6 +241,12 @@ bool hv_windows_n1_relink_hvc(u64 regs[4])
     relink_calls++;
     return true;
 }
+bool hv_windows_n1_tlbi_hvc(u64 regs[4])
+{
+    if (regs[0] != HV_WINDOWS_N1_TLBI_CALL)
+        return false;
+    return true;
+}
 #include "dispatch-production.h"
 
 int main(int argc, char **argv)

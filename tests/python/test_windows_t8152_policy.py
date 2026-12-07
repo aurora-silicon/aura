@@ -94,6 +94,7 @@ extern struct boot_args cur_boot_args;
 #define ENABLE_NATIVE_AIC_PASSTHROUGH
 typedef bool(hv_pt_leaf_fn)(void *ctx, u64 ipa, u64 size, u64 pte, int level);
 void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx);
+int hv_map_hw(u64 from, u64 to, u64 size);
 """,
     "adt.h": r"""
 #pragma once
@@ -194,15 +195,19 @@ bool ctxr_range(enum ctxr_range range, u64 *start, u64 *end)
 }
 
 /* Fake ADT: node ids are small integers; properties live in a byte buffer. */
-enum { N_ROOT = 1, N_ARMIO, N_QSPI, N_SEP, N_WDT, N_AIC, N_I2C3, N_UART0, N_ADMAC, N_PMGR, N_CO,
-       N_MM };
+enum { N_ROOT = 1, N_ARMIO, N_QSPI, N_SEP, N_WDT, N_AIC, N_I2C3, N_UART0, N_ADMAC, N_PMGR,
+       N_SMC, N_DART_APCIE0, N_USB0, N_CO, N_MM };
 static const char *names[] = {"", "", "arm-io", "qspi", "sep", "wdt", "aic", "i2c3", "uart0",
-                              "admac-base-ns", "pmgr-child", "carveout-memory-map", "memory-map"};
+                              "admac-base-ns", "pmgr-child", "smc", "dart-apcie0", "usb-drd0",
+                              "carveout-memory-map", "memory-map"};
 static const u64 regs[][2] = {
     [N_QSPI] = {QSPI_ADT, 0x8000},   [N_SEP] = {0x2a8000000, 0x74000},
     [N_WDT] = {0x2b8000000, 0x4000}, [N_AIC] = {AIC_BASE, AIC_SIZE},
     [N_I2C3] = {0x2b4000000, 0x4000}, [N_UART0] = {UART0, 0x4000},
     [N_ADMAC] = {0x2b6000000, 0x44000},
+    [N_SMC] = {0x30c600000, 0x120000}, /* spans ASC + gap + mailbox page for split test */
+    [N_DART_APCIE0] = {0x388000000, 0x20000},
+    [N_USB0] = {0x402430000, 0x20000},
 };
 static u8 propbuf[4096];
 void *adt = propbuf;
@@ -248,7 +253,7 @@ int adt_get_reg(const void *a, int *path, const char *prop, int idx, u64 *addr, 
     *addr = regs[path[1]][0]; *size = regs[path[1]][1];
     return 0;
 }
-int adt_get_child_count(const void *a, int n) { (void)a; return n == N_ARMIO ? (qspi_present ? 8 : 7) : 0; }
+int adt_get_child_count(const void *a, int n) { (void)a; return n == N_ARMIO ? (qspi_present ? 11 : 10) : 0; }
 int adt_first_child_offset(const void *a, int n) { (void)a; (void)n; return qspi_present ? N_QSPI : N_SEP; }
 int adt_next_sibling_offset(const void *a, int n) { (void)a; return n + 1; }
 int adt_get_property_count(const void *a, int n) { (void)a; return n == N_CO ? co_count : n == N_MM ? mm_count : 0; }
@@ -307,6 +312,19 @@ static u64 map(u64 ipa, u64 to, u64 size)
 {
     u64 v = to;
     return hv_t8152_map_filter(ipa, &v, size) ? v : 0xdead;
+}
+
+static unsigned hw_maps;
+static u64 last_hw_from, last_hw_pte;
+int hv_map_hw(u64 from, u64 to, u64 size)
+{
+    u64 pte = to | S2_HW;
+    if (!hv_t8152_map_filter(from, &pte, size))
+        return -1;
+    hw_maps++;
+    last_hw_from = from;
+    last_hw_pte = pte;
+    return 0;
 }
 
 int main(void)
@@ -589,6 +607,39 @@ int main(void)
     assert(hv_t8152_guest_actlr_read() == 0xc80);
     hv_t8152_guest_actlr_write(0xc80);
     assert(actlr12_writes == 1);
+
+    /* Borealis / N1 MMIO carve-out helper: splits eligible "smc" / "dart-apcie0" entries,
+     * allows non-denied MMIO (fpwm0), and strictly rejects QSPI/SEP/WDT/usb-drd0/PMGR/RAM/CTXR. */
+    puts("BOREALIS MMIO CHECK");
+    assert(hv_t8152_preflight() == 0);
+    assert(hv_t8152_set_guest_ram(WIN_LO, WIN_HI - WIN_LO, HOST_TOP) == 0);
+    /* Critical regions MUST be rejected */
+    assert(hv_t8152_borealis_mmio_allow(QSPI_ADT, 0x4000, "bad-qspi-adt") < 0);
+    assert(hv_t8152_borealis_mmio_allow(J804_QSPI, 0x4000, "bad-qspi-fixed") < 0);
+    assert(hv_t8152_borealis_mmio_allow(0x2a8000000UL, 0x4000, "bad-sep") < 0);
+    assert(hv_t8152_borealis_mmio_allow(0x2b8000000UL, 0x4000, "bad-wdt") < 0);
+    assert(hv_t8152_borealis_mmio_allow(0x402430000UL, 0x4000, "bad-usb0") < 0);
+    assert(hv_t8152_borealis_mmio_allow(PMGR, 0x4000, "bad-pmgr") < 0);
+    assert(hv_t8152_borealis_mmio_allow(WIN_LO, 0x4000, "bad-ram") < 0);
+    assert(hv_t8152_borealis_mmio_allow(CTXR_D_LO, 0x4000, "bad-ctxr") < 0);
+    assert(hv_t8152_borealis_mmio_allow(0x331041000UL, 0x4000, "bad-unaligned") < 0);
+    /* Split interior of "smc" [0x30c600000, 0x30c720000): carve mailbox [0x30c710000, 0x30c714000) */
+    hw_maps = 0;
+    assert(hv_t8152_borealis_mmio_allow(0x30c710000UL, 0x4000, "SMC mailbox") == 0);
+    assert(hw_maps == 1 && last_hw_from == 0x30c710000UL && ((last_hw_pte >> 2) & 0xf) == 0);
+    /* Remainders before (0x30c70c000) and after (0x30c714000) MUST still be denied! */
+    assert(map(0x30c70c000UL, 0x30c70c000UL | S2_HW, 0x4000) == 0xdead);
+    assert(map(0x30c714000UL, 0x30c714000UL | S2_HW, 0x4000) == 0xdead);
+    /* Carve ASC [0x30c600000, 0x30c674000) from left side of "smc" */
+    assert(hv_t8152_borealis_mmio_allow(0x30c600000UL, 0x74000, "SMC ASC") == 0);
+    assert(map(0x30c674000UL, 0x30c674000UL | S2_HW, 0x4000) == 0xdead);
+    /* Carve full "dart-apcie0" [0x388000000, 0x388020000) */
+    assert(hv_t8152_borealis_mmio_allow(0x388000000UL, 0x20000, "dart-apcie0") == 0);
+    /* Allow non-denied fpwm0 [0x331040000, 0x331044000) and idempotent re-allow */
+    assert(hv_t8152_borealis_mmio_allow(0x331040000UL, 0x4000, "fpwm0") == 0);
+    assert(hv_t8152_borealis_mmio_allow(0x331040000UL, 0x4000, "fpwm0") == 0);
+    /* Partial overlap with existing mmio_allow MUST be refused */
+    assert(hv_t8152_borealis_mmio_allow(0x388010000UL, 0x20000, "partial-overlap") < 0);
     puts("T8152 POLICY OK");
     return 0;
 }

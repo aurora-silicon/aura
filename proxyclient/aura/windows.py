@@ -110,6 +110,9 @@ PROXY_HEAP_SIZE = 128 * 1024 * 1024
 N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
                 (0x488028000, 0x4000), (0x48f010000, 0x1000),
                 (0x39a000300, 4), (0xb80000000, 0x600000))
+N1_RESOURCES_J804 = ((0x1cb0000000, 0x200000), (0x388000000, 0x20000),
+                     (0x388028000, 0x4000), (0x38f010000, 0x1000),
+                     (0x31a00000c, 4), (0xb80000000, 0x600000))
 # Retained J813 PMGR ADT frequencies, independently decoded from hardware.
 # ADT records are {kHz, mV}; index 0 is command state 2 (state 1 is a 300 MHz floor).
 # Preserve the P17/P18 ordering: this firmware ladder is not monotonic.
@@ -817,11 +820,18 @@ def validate_n1_descriptor(descriptor):
     require(isinstance(descriptor, bytes) and len(descriptor) == N1_BYTES,
             "N1 descriptor must contain exactly 128 bytes")
     header = struct.unpack_from("<IHHIIII4H", descriptor)
-    require(header == (0x4831574e, 1, N1_BYTES, 7, 0x8142, 0x24, 0x32354776,
-                       0x100, 0x101, 0x102, 0), "N1 descriptor ABI or target identity mismatch")
     resources = tuple(struct.unpack_from("<QQ", descriptor, 32 + i * 16) for i in range(6))
-    require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
-    return {"profile": "j813-v1", "sha256": hashlib.sha256(descriptor).hexdigest(),
+    if header == (0x4831574e, 1, N1_BYTES, 7, 0x8142, 0x24, 0x32354776,
+                  0x100, 0x101, 0x102, 0):
+        require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
+        profile = "j813-v1"
+    elif header == (0x4831574e, 1, N1_BYTES, 7, 0x8152, 0x22, 0x32354776,
+                    0x100, 0x101, 0x102, 0):
+        require(resources == N1_RESOURCES_J804, "N1 descriptor resource mismatch")
+        profile = "j804-v1"
+    else:
+        require(False, "N1 descriptor ABI or target identity mismatch")
+    return {"profile": profile, "sha256": hashlib.sha256(descriptor).hexdigest(),
             "descriptor_hex": descriptor.hex(),
             "resources": [{"base": hex(base), "length": hex(size)} for base, size in resources]}
 
@@ -829,7 +839,7 @@ def validate_n1_descriptor(descriptor):
 def prepare_n1_handoff(hv):
     if hv.windows_n1 == "disabled":
         return None
-    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1") and hv.windows_initialized,
+    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j804-v1") and hv.windows_initialized,
             "N1 handoff requires successful Windows HV initialization")
     require(not hv.windows_n1_attempted, "N1 handoff cannot be retried; load a fresh Aura resident")
     hv.windows_n1_attempted = True

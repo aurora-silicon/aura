@@ -623,6 +623,11 @@ static u64 map(u64 ipa, u64 to, u64 size)
     u64 v = to;
     return hv_t8152_map_filter(ipa, &v, size) ? v : 0xdead;
 }
+int hv_map_hw(u64 from, u64 to, u64 size)
+{
+    u64 v = to | S2_HW;
+    return hv_t8152_map_filter(from, &v, size) ? 0 : -1;
+}
 static bool denied(u64 pa, u64 size) { return map(pa, pa | S2_HW, size) == 0xdead; }
 
 int main(void)

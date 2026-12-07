@@ -10,6 +10,9 @@
 #include "smp.h"
 #include "string.h"
 #include "utils.h"
+#ifdef T8152
+#include "j804_n1.h"
+#endif
 
 #define ECAM 0x1cb0000000ULL
 #define DART 0x488000000ULL
@@ -149,6 +152,10 @@ static bool n1_census_address(u64 address)
 }
 bool hv_windows_n1_census_hvc(u64 regs[4])
 {
+#ifdef T8152
+    if (chip_id == T8152)
+        return hv_j804_n1_census_hvc(regs);
+#endif
     if (regs[0] != HV_WINDOWS_N1_READ_CALL)
         return false;
 
@@ -522,11 +529,19 @@ publish:;
 
 int hv_windows_n1_prepare(void *descriptor, size_t size)
 {
+#ifdef T8152
+    if (chip_id == T8152)
+        return hv_j804_n1_prepare(descriptor, size);
+#endif
     return n1_prepare(descriptor, size, false);
 }
 
 int hv_windows_n1_acquire(void *descriptor, size_t size)
 {
+#ifdef T8152
+    if (chip_id == T8152)
+        return hv_j804_n1_prepare(descriptor, size);
+#endif
     return n1_prepare(descriptor, size, true);
 }
 
@@ -578,6 +593,10 @@ fail:
 
 bool hv_windows_n1_relink_hvc(u64 regs[4])
 {
+#ifdef T8152
+    if (chip_id == T8152)
+        return hv_j804_n1_relink_hvc(regs);
+#endif
     if (regs[0] != HV_WINDOWS_N1_RELINK_CALL)
         return false;
     int status = HV_WINDOWS_N1_RELINK_UNAVAILABLE;
@@ -598,5 +617,20 @@ out:
     regs[1] = (u64)(long long)status;
     regs[2] = detail;
     regs[3] = HV_WINDOWS_N1_RELINK_VERSION;
+    return true;
+}
+
+bool hv_windows_n1_tlbi_hvc(u64 regs[4])
+{
+#ifdef T8152
+    if (chip_id == T8152)
+        return hv_j804_n1_tlbi_hvc(regs);
+#endif
+    if (regs[0] != HV_WINDOWS_N1_TLBI_CALL)
+        return false;
+    regs[0] = HV_WINDOWS_N1_TLBI_ACK;
+    regs[1] = (u64)(long long)HV_WINDOWS_N1_TLBI_UNAVAILABLE;
+    regs[2] = 0;
+    regs[3] = HV_WINDOWS_N1_TLBI_VERSION;
     return true;
 }
