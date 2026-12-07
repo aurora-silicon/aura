@@ -351,6 +351,9 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
     u64 regs[4] = {guest_base + bootargs_off, 0, 0, 0};
     int status = hv_start((void *)(guest_base + J815_MU_ENTRY_OFFSET), regs);
     printf("WIN-ESP: guest exited with status %d\n", status);
+    /* PSCI SYSTEM_OFF (1) / SYSTEM_RESET (2): a normal restart, no 60 s log hold. */
+    if (status == 1 || status == 2)
+        hv_logstrip_clean_exit();
 
     /* hv_ahci_session_end() inside hv_start() already shut down NVMe cleanly. */
     if (status == 1) {

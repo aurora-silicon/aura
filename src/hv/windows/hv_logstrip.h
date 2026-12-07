@@ -25,6 +25,9 @@ void hv_logstrip_host_write(const void *buf, size_t length);
 bool hv_logstrip_visible(void);
 /* Keep the strip up for good (a fatal path is about to reset or park). */
 void hv_logstrip_force(void);
+/* The guest asked for its own reset or power-off: the reset path needs no hold. */
+void hv_logstrip_clean_exit(void);
+bool hv_logstrip_exit_was_clean(void);
 /* hv_fb_shadow.c: force the strip and draw it now, then hold it for `seconds` (fatal paths). */
 void hv_fb_logstrip_fatal(u32 seconds);
 
