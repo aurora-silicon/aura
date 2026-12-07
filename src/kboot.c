@@ -15394,6 +15394,21 @@ static int dt_reserve_t8152_dcp_segments(const char *path, u64 dram, u64 size)
  * and beyond /chosen only the CPUs, MAC addresses, the second framebuffer and
  * the memory map are filled in here.
  */
+/* The apple,t8152-dcp-iboot node whose coprocessor registers start at @coproc. */
+static int dt_t8152_dcp_node(u64 coproc)
+{
+    int node = -1;
+
+    while ((node = fdt_node_offset_by_compatible(dt, node, "apple,t8152-dcp-iboot")) >= 0) {
+        int len, parent = fdt_parent_offset(dt, node);
+        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+        if (reg && len >= 16 && parent >= 0 && fdt_address_cells(dt, parent) == 2 &&
+            fdt_size_cells(dt, parent) == 2 && fdt64_ld(reg) == coproc)
+            return node;
+    }
+    return -1;
+}
+
 static int dt_set_display_t8152(void)
 {
     u64 dram, size;
@@ -15413,23 +15428,28 @@ static int dt_set_display_t8152(void)
         fdt_add_mem_rsv(dt, ALIGN_DOWN(fb, SZ_16K),
                         ALIGN_UP(fb + stride * height, SZ_16K) - ALIGN_DOWN(fb, SZ_16K)))
         bail("FDT: invalid T8152 framebuffer reservation\n");
+
+    /*
+     * Publish apple,afk-active-endpoints = <0> on the main DCP (and on dcpext0
+     * when aura drove a second display) so apple_dcpib knows this loader ran
+     * the T8152 AFK hand-off; dt_set_live_afk_t8152() overwrites it if any
+     * endpoint stayed running.
+     */
+    static const char *const handoff_paths[] = {"/arm-io/dcp", "/arm-io/dcpext0"};
+    for (size_t i = 0; i < ARRAY_SIZE(handoff_paths); i++) {
+        if (i == 1 && !display_second_attempted())
+            continue;
+        u64 coproc;
+        if (adt_path_offset_trace(adt, handoff_paths[i], trace) < 0 ||
+            adt_get_reg(adt, trace, "reg", 0, &coproc, NULL) < 0)
+            continue;
+        int node = dt_t8152_dcp_node(coproc);
+        if (node >= 0 && fdt_setprop_u32(dt, node, "apple,afk-active-endpoints", 0))
+            bail("FDT: couldn't report %s's AFK endpoint handoff\n", handoff_paths[i]);
+    }
+
     printf("FDT: retained live T8152 DCP firmware, VRAM and framebuffer\n");
     return 0;
-}
-
-/* The apple,t8152-dcp-iboot node whose coprocessor registers start at @coproc. */
-static int dt_t8152_dcp_node(u64 coproc)
-{
-    int node = -1;
-
-    while ((node = fdt_node_offset_by_compatible(dt, node, "apple,t8152-dcp-iboot")) >= 0) {
-        int len, parent = fdt_parent_offset(dt, node);
-        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-        if (reg && len >= 16 && parent >= 0 && fdt_address_cells(dt, parent) == 2 &&
-            fdt_size_cells(dt, parent) == 2 && fdt64_ld(reg) == coproc)
-            return node;
-    }
-    return -1;
 }
 
 /*
