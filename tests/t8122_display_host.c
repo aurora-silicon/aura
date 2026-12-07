@@ -1171,15 +1171,15 @@ int main(int argc, char **argv)
         fdt_setprop(dt, ext, "iommus", iommu, sizeof(iommu));
         fdt_setprop_string(dt, ext, "status", "disabled");
         fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcpext0", "/soc/dcp@2d2c00000");
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t6030-dcpext", "1");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6030-dcpext", "1");
     }
-    const char *optin = t6030 ? "asahi,t6030-dcp" : t6034 ? "asahi,t6034-dcp" : "asahi,t8122-dcp";
+    const char *optin = t6030 ? "aurora,t6030-dcp" : t6034 ? "aurora,t6034-dcp" : "aurora,t8122-dcp";
     if (o.armed)
         fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), optin, "1");
     if (owner_disabled)
         fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), optin, "0");
     if (m3_defaults_off)
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,m3-defaults", "0");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,m3-defaults", "0");
 
     printf("== %s\n", sc);
     fflush(stdout);

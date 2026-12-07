@@ -254,7 +254,7 @@ def payload_dt(soc_cells=2, missing_usb=2, cpus=4, model=b"Vendor Synthetic Mac 
     if model:
         root_props["model"] = model
     return FNode("", root_props, [
-        FNode("chosen", {"bootargs": b"\0", "asahi,m1n1-stage1-version": b"1.0\0"}),
+        FNode("chosen", {"bootargs": b"\0", "aurora,aura-stage1-version": b"1.0\0"}),
         FNode("clock-ref", {"compatible": b"fixed-clock\0", "clock-frequency": be(24000000),
                             "#clock-cells": be(0)}),
         FNode("cpus", {"#address-cells": be(2), "#size-cells": be(0)}, cpu_nodes + l2),

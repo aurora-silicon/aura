@@ -359,7 +359,7 @@ u8 *secboot_payload_next(u8 *p)
 #ifdef ESP_STAGE2
         "nvme.sart=",        "dcp.afk-live=",
 #endif
-        "aura.host-window=", "m1n1.config-lost=", NULL,
+        "aura.host-window=", "aura.config-lost=", "m1n1.config-lost=", NULL,
     };
     /*
      * Skip what is refused instead of stopping: a stop would also drop the allowed lines after
