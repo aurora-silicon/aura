@@ -20,6 +20,8 @@ def test_dispext_request_includes_firmware_memory(tmp_path):
 #include <string.h>
 #include "libfdt.h"
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+enum { T6030 = 0x6030, T6031 = 0x6031 };
+static int chip_id = T6030;
 struct dcpext6_inst { bool optional; const char *alias; };
 static const struct dcpext6_inst dcpext6_insts[] = {
     {false, "dcpext0"}, {true, "dcpext1"},
@@ -107,6 +109,11 @@ int main(void)
     assert(ncalls == 4);
     world(NULL, "0", true, -1);
     assert(ncalls == 0);
+    /* Both flags set on another SoC: no T6030 handoff. */
+    chip_id = T6031;
+    world("1", "1", true, -1);
+    assert(ncalls == 0);
+    assert(!has("dcpext0", "memory-ready") && !has("dcpext0", "display-ready"));
     return 0;
 }
 ''')
