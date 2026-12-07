@@ -420,6 +420,39 @@ def test_stage2_macos_aurora_and_legacy_scripts():
         assert r.returncode == 0, r.stderr
         assert (esp3 / "aura-try").read_text() == "armed\nm1n1/stage2-macos.bin\n"
 
+        # 4. Installing a legacy staging tree with a new manifest onto an ESP that already has
+        #    aurora/stage2-macos.bin refreshes aurora/stage2-macos.bin so arm_trial.sh stays in sync.
+        bundle2 = esp_macos.Bundle(
+            manifest="aura-macos-esp 2\nbuild 26B123\nend\n",
+            files={"manifest.txt": b"aura-macos-esp 2\nbuild 26B123\nend\n", "sptm.bin": b"SPTM2"},
+        )
+        legacy_src2 = root / "legacy-src2"
+        (legacy_src2 / "aurora/macos").mkdir(parents=True)
+        (legacy_src2 / "m1n1").mkdir(parents=True)
+        for name, data in bundle2.files.items():
+            (legacy_src2 / "aurora/macos" / name).write_bytes(data)
+        s2_bytes2 = b"AURA-STAGE2-V2" + bundle2.config_line(partuuid).encode()
+        (legacy_src2 / "m1n1/stage2-macos.bin").write_bytes(s2_bytes2)
+        (legacy_src2 / "aurora/macos/SHA256SUMS").write_text(
+            esp_macos.sha256sums(dict(bundle2.files))
+            + f"{esp_macos._sha(s2_bytes2)}  ../../m1n1/stage2-macos.bin\n"
+        )
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp1), "--partuuid", partuuid, str(legacy_src2)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "m1n1/stage2-macos.bin").read_bytes() == s2_bytes2
+        assert (esp1 / "aurora/stage2-macos.bin").read_bytes() == s2_bytes2
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/arm_trial.sh"), "--esp", str(esp1)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "aura-try").read_text() == "armed\naurora/stage2-macos.bin\n"
+        assert bundle2.manifest_sha.encode() in (esp1 / "aurora/stage2-macos.bin").read_bytes()
+
 
 def test_real_plan_matches_python():
     real = _real()
