@@ -13,7 +13,10 @@
 
 #include "hv_borealis_j804.h"
 #include "hv.h"
+#include "hv_audio_j804.h"
+#include "hv_isp_j804.h"
 #include "hv_t8152.h"
+#include "j804_n1.h"
 #include "soc.h"
 #include "utils.h"
 
@@ -50,11 +53,45 @@ static bool borealis_pmgr_fpwm0_hook(struct exc_info *ctx, u64 addr, u64 *val, b
         return true;
     }
 
+    if (hv_audio_j804_pmgr0_hook(ctx, addr, val, write, width))
+        return true;
+
     if (!write) {
         val[0] = 0;
         if (width > 3)
             val[1] = 0;
     }
+    return true;
+}
+
+static bool borealis_audio_gpio_standalone_hook(struct exc_info *ctx, u64 addr, u64 *val,
+                                                bool write, int width)
+{
+    if (hv_audio_j804_gpio_hook(ctx, addr, val, write, width))
+        return true;
+    if (!write) {
+        val[0] = 0;
+        if (width > 3)
+            val[1] = 0;
+    }
+    return true;
+}
+
+bool hv_borealis_j804_media_caps_hvc(u64 regs[4])
+{
+    if (regs[0] != HV_WINDOWS_J804_MEDIA_CAPS_CALL)
+        return false;
+
+    u64 caps = 0;
+    if (hv_audio_j804_ready())
+        caps |= 1ULL;
+    if (hv_isp_j804_ready())
+        caps |= 2ULL;
+
+    regs[0] = HV_WINDOWS_J804_MEDIA_CAPS_ACK;
+    regs[1] = caps;
+    regs[2] = 0;
+    regs[3] = 0;
     return true;
 }
 
@@ -86,8 +123,21 @@ int hv_borealis_j804_prepare(void)
         return -1;
     }
 
+    if (hv_audio_j804_prepare() < 0)
+        return -1;
+
+    if (hv_audio_j804_ready() && !hv_j804_n1_prepared()) {
+        if (hv_map_hook(0x31A000000UL, borealis_audio_gpio_standalone_hook, 0x4000UL) < 0) {
+            printf("HV: T8152: Borealis Audio standalone GPIO0 hook failed\n");
+            return -1;
+        }
+    }
+
+    if (hv_isp_j804_prepare() < 0)
+        return -1;
+
     borealis_prepared = true;
-    printf("HV: T8152: Borealis SMC (NTAS0052) + KBL (NTAS0051) pass-through ready "
+    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP pass-through ready "
            "(PMGR hook 0x%lx+0x%lx)\n",
            J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
     return 0;

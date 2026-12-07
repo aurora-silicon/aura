@@ -11,6 +11,12 @@
  * Must be called BEFORE hv_t8152_verify() so every hardware mapping and
  * SPTE_HOOK page is audited by the pre-entry Stage-2 walk.
  */
+#include "types.h"
+
+#define HV_WINDOWS_J804_MEDIA_CAPS_CALL 0x4A384D4544434150ULL /* "J8MEDCAP" */
+#define HV_WINDOWS_J804_MEDIA_CAPS_ACK  0x4A384D45444F4BULL   /* "J8MEDOK\0" */
+
 int hv_borealis_j804_prepare(void);
+bool hv_borealis_j804_media_caps_hvc(u64 regs[4]);
 
 #endif

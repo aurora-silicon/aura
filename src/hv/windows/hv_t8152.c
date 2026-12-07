@@ -35,13 +35,13 @@
  * Carrier exceptions: the BGRA shadow, the ADT, and G0's GPU entries (eight admitted firmware
  * regions, the handoff page), with room for what G1/G2 add.
  */
-#define T8152_MAX_ALLOW     24
+#define T8152_MAX_ALLOW     40
 /*
- * AIC, usb-drd1/3 xHCI (D4), Borealis SMC/KBL, J804 N1 (ECAM/DART/port/PHY/BAR), and room for
- * G1's measured sgx sub-ranges and ASC wrapper pages (16 KiB granular, so each nested hole
- * splits a window; WINDOWS-GPU-PLAN.md critic correction 1).
+ * AIC, usb-drd1/3 xHCI (D4), Borealis SMC/KBL/Audio/ISP, J804 N1 (ECAM/DART/port/PHY/BAR), and
+ * room for G1's measured sgx sub-ranges and ASC wrapper pages (16 KiB granular, so each nested
+ * hole splits a window; WINDOWS-GPU-PLAN.md critic correction 1).
  */
-#define T8152_MAX_MMIO      64
+#define T8152_MAX_MMIO      96
 /*
  * D4: the xHCI register file at the start of a usb-drd node's reg 0 (dwc3 core.h
  * DWC3_XHCI_REGS_START/END 0x0..0x7fff; the dwc3 globals start at +0xc100).  Two 16 KiB pages.
@@ -937,7 +937,9 @@ int hv_t8152_reserve_carrier(u64 start, u64 end, const char *name)
 
 static bool borealis_carvable_deny(const char *name)
 {
-    return name && (!strcmp(name, "smc") || !strcmp(name, "dart-apcie0"));
+    return name && (!strcmp(name, "smc") || !strcmp(name, "dart-apcie0") || !strcmp(name, "aop") ||
+                    !strcmp(name, "admac-base-ns") || !strcmp(name, "i2c1") ||
+                    !strcmp(name, "i2c3") || !strcmp(name, "dart-isp"));
 }
 
 static bool borealis_carveout_conflict(u64 base, u64 end, const char *name)

@@ -11,6 +11,7 @@
  * Gen3 DART TLB invalidation (N1TLBI).
  */
 int hv_j804_n1_prepare(void *descriptor, size_t size);
+bool hv_j804_n1_prepared(void);
 bool hv_j804_n1_census_hvc(u64 regs[4]);
 bool hv_j804_n1_relink_hvc(u64 regs[4]);
 bool hv_j804_n1_tlbi_hvc(u64 regs[4]);

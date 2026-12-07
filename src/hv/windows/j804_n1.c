@@ -16,8 +16,9 @@
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
+#include "hv_audio_j804.h"
 #include "hv_t8152.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "smc.h"
 #include "smp.h"
 #include "soc.h"
@@ -189,12 +190,20 @@ static bool j804_n1_gpio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wri
         return true;
     }
 
+    if (hv_audio_j804_gpio_hook(ctx, addr, val, write, width))
+        return true;
+
     if (!write) {
         val[0] = 0;
         if (width > 3)
             val[1] = 0;
     }
     return true;
+}
+
+bool hv_j804_n1_prepared(void)
+{
+    return j804_n1_prepared;
 }
 
 static int j804_n1_identity(void)
