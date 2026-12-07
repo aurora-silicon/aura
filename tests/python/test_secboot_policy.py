@@ -610,7 +610,11 @@ int main(void)
     (tmp_path / "sig.c").write_text(test)
     subprocess.run(host_cc() + ["-std=gnu11", "-w"] + (["-DESP_STAGE2"] if esp_stage2 else []) +
                    [str(tmp_path / "sig.c"), "-o", str(tmp_path / "sig")], check=True)
-    assert run(tmp_path / "sig").endswith("ok\n")
+    out = run(tmp_path / "sig")
+    assert out.endswith("ok\n")
+    # aurora-secboot (stage2 sign) checks an ESP Stage 2 for this text.
+    marker = "Found an image trailer, reading the loader lines after it\n"
+    assert (marker in out) == esp_stage2
 
 
 def test_the_payload_scan_hands_chosen_lines_to_secboot():
