@@ -14,6 +14,7 @@
 #include "hv_borealis_j804.h"
 #include "hv.h"
 #include "hv_audio_j804.h"
+#include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_sep_j804.h"
@@ -38,7 +39,67 @@
 #define J804_PMGR_PAGE_SIZE    0x4000UL
 #define J804_PMGR_PS_FPWM0_OFF 0xC40UL
 
+#define J804_PMGR_VENC_SUB_PAGE 0x300708000UL
+#define J804_PMGR_VENC_SUB_SIZE 0x4000UL
+
+#define J804_PMGR2_PSD_PAGE 0x303A10000UL
+#define J804_PMGR2_PSD_SIZE 0x4000UL
+
 static bool borealis_prepared;
+
+static bool borealis_pmgr_venc_sub_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                        int width)
+{
+    UNUSED(ctx);
+    u64 off = addr - J804_PMGR_VENC_SUB_PAGE;
+    /* VENC_FE (+0x00), VENC_ME (+0x20), VENC_MD_INTRA (+0x40), VENC_MD_INTER (+0x60) */
+    if (hv_ave_j804_ready() && width == 2 &&
+        (off == 0x00UL || off == 0x20UL || off == 0x40UL || off == 0x60UL)) {
+        if (write)
+            write32(addr, (u32)val[0]);
+        else
+            val[0] = read32(addr);
+        return true;
+    }
+    if (!write) {
+        val[0] = 0;
+        if (width > 3)
+            val[1] = 0;
+    }
+    return true;
+}
+
+static bool borealis_pmgr2_psd_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                    int width)
+{
+    UNUSED(ctx);
+    u64 off = addr - J804_PMGR2_PSD_PAGE;
+    if (width == 2 && !(off & 3)) {
+        u64 reg = off & 0xFFUL;
+        if (reg == 0x80 || reg == 0x90 || reg == 0xBC) {
+            bool allowed = false;
+            /* ISP services 34..37 (0x2200..0x25FF) */
+            if (hv_isp_j804_ready() && off >= 0x2200UL && off < 0x2600UL)
+                allowed = true;
+            /* AVE service 51 (0x3300..0x33FF) */
+            if (hv_ave_j804_ready() && off >= 0x3300UL && off < 0x3400UL)
+                allowed = true;
+            if (allowed) {
+                if (write)
+                    write32(addr, (u32)val[0]);
+                else
+                    val[0] = read32(addr);
+                return true;
+            }
+        }
+    }
+    if (!write) {
+        val[0] = 0;
+        if (width > 3)
+            val[1] = 0;
+    }
+    return true;
+}
 
 static bool borealis_pmgr_fpwm0_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
                                      int width)
@@ -57,6 +118,15 @@ static bool borealis_pmgr_fpwm0_hook(struct exc_info *ctx, u64 addr, u64 *val, b
 
     if (hv_audio_j804_pmgr0_hook(ctx, addr, val, write, width))
         return true;
+
+    /* VENC_SYS (+0x760) and VENC_HME (+0xA20) for AppleAve */
+    if (hv_ave_j804_ready() && width == 2 && (off == 0x760UL || off == 0xA20UL)) {
+        if (write)
+            write32(addr, (u32)val[0]);
+        else
+            val[0] = read32(addr);
+        return true;
+    }
 
     if (!write) {
         val[0] = 0;
@@ -93,6 +163,8 @@ bool hv_borealis_j804_media_caps_hvc(u64 regs[4])
         caps |= 4ULL;
     if (hv_sdxc_j804_ready())
         caps |= 8ULL;
+    if (hv_ave_j804_ready())
+        caps |= (1ULL << 6);
 
     regs[0] = HV_WINDOWS_J804_MEDIA_CAPS_ACK;
     regs[1] = caps;
@@ -148,8 +220,27 @@ int hv_borealis_j804_prepare(void)
     if (hv_sdxc_j804_prepare() < 0)
         return -1;
 
+    if (hv_ave_j804_prepare() < 0)
+        return -1;
+
+    if (hv_ave_j804_ready()) {
+        if (hv_map_hook(J804_PMGR_VENC_SUB_PAGE, borealis_pmgr_venc_sub_hook,
+                        J804_PMGR_VENC_SUB_SIZE) < 0) {
+            printf("HV: T8152: Borealis VENC sub-domain PMGR hook failed at 0x%lx\n",
+                   J804_PMGR_VENC_SUB_PAGE);
+            return -1;
+        }
+    }
+
+    if (hv_isp_j804_ready() || hv_ave_j804_ready()) {
+        if (hv_map_hook(J804_PMGR2_PSD_PAGE, borealis_pmgr2_psd_hook, J804_PMGR2_PSD_SIZE) < 0) {
+            printf("HV: T8152: Borealis PMGR2 PSD hook failed at 0x%lx\n", J804_PMGR2_PSD_PAGE);
+            return -1;
+        }
+    }
+
     borealis_prepared = true;
-    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC pass-through ready "
+    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVE pass-through ready "
            "(PMGR hook 0x%lx+0x%lx)\n",
            J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
     return 0;
