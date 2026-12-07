@@ -431,7 +431,7 @@ def test_param_page_read_by_the_carrier(tmp_path):
     assert got == {"result": "accepted", "fw_size": 79928, "fw_crc_ok": True, "iface_off": 0x24,
                    "gain_q8": 1536, "accel_q8": 768, "accel_lo": 15, "accel_hi": 150,
                    "scroll_um": 5000, "tap_ms": 180, "tap_travel_um": 1500,
-                   "tap_key_quiet_ms": 300, "click_settle_ms": 40, "palm_major": 0,
+                   "tap_key_quiet_ms": 300, "click_settle_ms": 40, "palm_major": 2200,
                    "tap": True, "natural": False}
     opts = w.TpOptions(tap=False, natural=True, gain=4.5, accel=0, scroll_mm=8)
     got = parse(w.input_params(payload, 0, opts))

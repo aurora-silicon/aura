@@ -89,6 +89,7 @@ struct tp_contact {
     s32 x, y;   /* raw units, y downwards */
     s32 x0, y0; /* where it touched down */
     u8 slot;
+    bool dwt_suppressed; /* touched down during typing quiet window */
 };
 
 struct tp_state {
@@ -119,7 +120,7 @@ struct tp_state {
     s32 rem_x, rem_y;   /* Q8 counts carried */
     s32 acc_v, acc_h;   /* scroll travel carried, um */
 
-    u32 frames, bad, ignored, taps, clicks, detents, stale, palms;
+    u32 frames, bad, ignored, taps, clicks, detents, stale, palms, dwt_suppressed;
     u32 lifts;       /* touches ended by a zero-contact frame */
     u32 silent_taps; /* taps judged at a silence (only while no lift frame was ever seen) */
 };

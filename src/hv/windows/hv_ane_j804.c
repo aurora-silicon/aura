@@ -46,7 +46,7 @@
 #define J804_ANE_DAPF_BASE   0x419810000UL
 #define J804_ANE_DAPF_SIZE   0x4000UL
 #define J804_ANE_CTRL_BASE   0x419880000UL
-#define J804_ANE_CTRL_SIZE   0x30000UL /* scratch, doorbell, irq, CE (+0x18a4000) */
+#define J804_ANE_CTRL_SIZE   0x34000UL /* scratch (+0x18a0024), doorbell (+0x18a4000), irq (+0x18ac000/0x18b0000) */
 #define J804_ANE_TELEM_BASE  0x41996C000UL
 #define J804_ANE_TELEM_SIZE  0x4000UL
 
