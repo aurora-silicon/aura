@@ -4,6 +4,9 @@
 #include "../build/build_tag.h"
 
 #include "payload.h"
+#ifdef AURA_WINDOWS
+#include "windows/windows_esp_boot.h"
+#endif
 #include "adt.h"
 #include "assert.h"
 #include "boot_options.h"
@@ -56,6 +59,9 @@ static const u8 payload_prefix[PAYLOAD_PREFIX_LEN] = {'a', 'u', 'r', 'a', '_'};
 static const u8 legacy_payload_prefix[PAYLOAD_PREFIX_LEN] = {'m', '1', 'n', '1', '_'};
 static const u8 sig_magic[] = {'s', 'i', 'g'};
 static const u8 initramfs_magic[] = {'i', 'n', 'i', 't', 'r', 'a', 'm', 'f', 's'};
+#ifdef AURA_WINDOWS
+static const u8 winmu_magic[] = {'w', 'i', 'n', 'm', 'u'};
+#endif
 // followed by size as little endian uint32_t
 static const u8 empty[] = {0, 0, 0, 0};
 
@@ -78,6 +84,10 @@ extern void rust_free_image(void *image, size_t size);
 #endif
 #ifdef SPTM_VIRT_ESP
 static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
+#endif
+#ifdef AURA_WINDOWS
+static const void *winmu_payload = NULL;
+static size_t winmu_payload_size = 0;
 #endif
 static bool payload_scanned = false;
 #ifndef ESP_STAGE2
@@ -419,6 +429,15 @@ static void *load_one_payload(void *start, size_t size)
         printf("Found an initramfs payload at %p, 0x%x bytes\n", p, size);
         p += hdr + 4;
         return load_cpio(p, size);
+#ifdef AURA_WINDOWS
+    } else if ((hdr = payload_record(p, winmu_magic, sizeof winmu_magic))) {
+        u32 sz;
+        memcpy(&sz, p + hdr, 4);
+        printf("Found a Windows Mu UEFI payload at %p, 0x%x bytes\n", p, sz);
+        winmu_payload = p + hdr + 4;
+        winmu_payload_size = sz;
+        return p + hdr + 4 + sz;
+#endif
     } else if ((hdr = payload_record(p, custom_logo_magic, sizeof custom_logo_magic))) {
         printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
                hdr + CUSTOM_LOGO_SIZE);
@@ -598,6 +617,15 @@ int payload_run(void)
         if (chainload_spec || boot_spec)
             printf("Payload: macos= takes this boot; ignoring boot= and chainload=\n");
         sptm_virt_esp_boot(macos_spec);
+        nvme_shutdown();
+        return -1;
+    }
+#endif
+
+#ifdef AURA_WINDOWS
+    if (winmu_payload && winmu_payload_size) {
+        next_stage.entry = NULL;
+        windows_esp_boot(winmu_payload, winmu_payload_size);
         nvme_shutdown();
         return -1;
     }

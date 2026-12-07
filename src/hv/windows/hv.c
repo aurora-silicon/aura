@@ -354,13 +354,17 @@ int hv_windows_configure(u64 flags)
         soft_gic_auto = true;
     }
     if ((flags & (HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
-                  HV_WINDOWS_T8152_AHCI | HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT |
-                  HV_WINDOWS_T8152_SCANOUT)) &&
+                  HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT | HV_WINDOWS_T8152_SCANOUT)) &&
         !caps->supports_t8152_vdevs)
         return -1;
-    /* D1: the AHCI disk's SPI is delivered only by the software GIC CPU interface. */
-    if ((flags & HV_WINDOWS_T8152_AHCI) && !(flags & HV_WINDOWS_T8152_SOFT_GIC))
-        return -1;
+    /* D1: the AHCI disk's SPI is delivered only by the software GIC CPU interface.
+     * Allowed on T8152 (with T8152_SOFT_GIC) and T8142 (with SOFT_GIC_TRAPALL). */
+    if (flags & HV_WINDOWS_T8152_AHCI) {
+        bool ok_t8152 = caps->supports_t8152_vdevs && (flags & HV_WINDOWS_T8152_SOFT_GIC);
+        bool ok_t8142 = (chip_id == T8142) && (flags & HV_WINDOWS_SOFT_GIC_TRAPALL);
+        if (!ok_t8152 && !ok_t8142)
+            return -1;
+    }
     /* D4: the USB line too, and only on boards with the T8152 USB vdev table. */
     if ((flags & HV_WINDOWS_T8152_USB) &&
         (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !caps->supports_j804_board_vdevs))
@@ -1741,12 +1745,14 @@ static int hv_start_session(void *entry, u64 regs[4])
         return -1;
     }
 
-    /* T8152: wire Borealis pass-through BEFORE stage-2 verification, then verify. */
-    if (caps->needs_t8152_preflight &&
-        (hv_borealis_j804_prepare() < 0 ||
-         hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
-                         hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
-         hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0)) {
+    /* T8152: wire Borealis pass-through BEFORE stage-2 verification, then verify.
+     * The carrier AHCI disk is verified on any chip that enabled it. */
+    if ((caps->needs_t8152_preflight &&
+         (hv_borealis_j804_prepare() < 0 ||
+          hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
+                          hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
+          hv_input_verify() < 0 || hv_scanout_verify() < 0)) ||
+        (hv_ahci_enabled() && hv_ahci_verify() < 0)) {
         hv_host_timer_write_ctl(0); /* the primary host tick armed above */
         hv_cpus_in_guest = 0;
         hv_windows_mtp_stop();

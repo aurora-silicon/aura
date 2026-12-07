@@ -79,6 +79,11 @@ bool hv_ahci_enabled(void)
     return ahci_enabled;
 }
 
+u32 hv_ahci_intid(void)
+{
+    return chip_id == T8142 ? HV_VDEV_SPI_AHCI_T8142 : HV_AHCI_INTID;
+}
+
 /* ---- the model's environment ------------------------------------------------------------- */
 
 /*
@@ -179,7 +184,7 @@ static bool env_nvme_write(void *opaque, u64 lba, u32 count, const void *src)
 static void env_irq(void *opaque, bool level)
 {
     UNUSED(opaque);
-    hv_t8152_gic_spi_level(HV_AHCI_INTID, level);
+    hv_t8152_gic_spi_level(hv_ahci_intid(), level);
 }
 
 static void env_command(void *opaque, u32 slot, const u8 *fis)
@@ -593,7 +598,52 @@ static u64 attach_nvme(u64 req_addr)
     nvme_mode = true;
     printf("HV: T8152: AHCI: NVMe disk %s, %lu sectors (512e); guest RAM [0x%lx, 0x%lx); ABAR "
            "0x%lx hooked, SPI %u\n",
-           ro ? "read-only" : "read-write", sectors, ram_lo, ram_hi, HV_AHCI_ABAR, HV_AHCI_INTID);
+           ro ? "read-only" : "read-write", sectors, ram_lo, ram_hi, HV_AHCI_ABAR, hv_ahci_intid());
+    return 0;
+}
+
+int hv_ahci_attach_nvme_direct(const struct hv_ahci_nvme_req *req, u64 guest_ram_lo,
+                               u64 guest_ram_hi)
+{
+    u64 sectors = 0;
+
+    if (!req || !ahci_enabled || attached || entered || guest_ram_hi <= guest_ram_lo ||
+        guest_ram_hi - guest_ram_lo < HV_AHCI_MIN_GUEST) {
+        printf("HV: AHCI NVMe direct attach refused: bad state or guest RAM range\n");
+        return -1;
+    }
+    if (hv_ahci_nvme_attach((u64)req, true, guest_ram_lo, guest_ram_hi, &sectors) < 0)
+        return -1;
+    ram_lo = guest_ram_lo;
+    ram_hi = guest_ram_hi;
+    bool ro = hv_ahci_nvme_read_only();
+    env = (struct ahci_env){.guest_span = env_span,
+                            .read = env_nvme_read,
+                            .write = env_nvme_write,
+                            .flush = ahci_nvme_flush,
+                            .irq_level = env_irq,
+                            .log = env_log,
+                            .opaque = hv_ahci_nvme_backend(),
+                            .sectors = sectors,
+                            .command = env_command,
+                            .begin = ahci_nvme_begin,
+                            .end = ahci_nvme_end,
+                            .phys_log2 = 3,
+                            .read_only = ro,
+                            .serial = "AURA-AHCI-NVME000001",
+                            .firmware = "D5.0",
+                            .model_name = "Aura carrier NVMe disk"};
+    ahci_model_init(&model, &env);
+    if (hv_map_hook(HV_AHCI_ABAR, hv_ahci_mmio, HV_AHCI_ABAR_SIZE) < 0) {
+        printf("HV: AHCI NVMe direct attach refused: cannot hook ABAR 0x%lx\n", HV_AHCI_ABAR);
+        hv_ahci_nvme_close("ABAR hook refused");
+        return -1;
+    }
+    attached = true;
+    nvme_mode = true;
+    printf("HV: AHCI: NVMe disk %s, %lu sectors (512e); guest RAM [0x%lx, 0x%lx); ABAR "
+           "0x%lx hooked, SPI %u\n",
+           ro ? "read-only" : "read-write", sectors, ram_lo, ram_hi, HV_AHCI_ABAR, hv_ahci_intid());
     return 0;
 }
 
@@ -618,7 +668,7 @@ static u64 query(u64 index)
         case HV_AHCI_Q_ABAR_SIZE:
             return HV_AHCI_ABAR_SIZE;
         case HV_AHCI_Q_INTID:
-            return HV_AHCI_INTID;
+            return hv_ahci_intid();
         case HV_AHCI_Q_CAP:
             return AHCI_MODEL_CAP;
         case HV_AHCI_Q_MIN_GUEST:
