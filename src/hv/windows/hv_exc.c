@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "fb.h"
 #include "hv_exc_internal.h"
 #include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
@@ -954,6 +955,29 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
         .info = ctx,
     };
 
+    if (hv_standalone_mu_active()) {
+        hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        fb_set_active(true);
+        u64 hpfar = mrs(HPFAR_EL2);
+        u64 ipa = (((hpfar >> 4) & GENMASK(43, 0)) << 12) | (ctx->far & 0xfff);
+        u32 insn = ctx->elr_phys ? read32(ctx->elr_phys) : 0;
+        printf("\nHV: PROXY TRAP reason=%u type=%u cpu=%d\n", reason, type, smp_id());
+        printf("HV:   ELR=0x%lx (pa=0x%lx insn=0x%08x) ESR=0x%lx (EC=0x%lx)\n",
+               ctx->elr, ctx->elr_phys, insn, ctx->esr, (ctx->esr >> 26) & 0x3f);
+        printf("HV:   FAR=0x%lx (pa=0x%lx ipa=0x%lx) AFSR1=0x%lx SPSR=0x%lx\n",
+               ctx->far, ctx->far_phys, ipa, ctx->afsr1, ctx->spsr);
+        printf("HV:   x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx\n",
+               ctx->regs[0], ctx->regs[1], ctx->regs[2], ctx->regs[3]);
+        printf("HV:   EL1 VBAR=0x%lx ESR=0x%lx ELR=0x%lx FAR=0x%lx\n",
+               mrs(VBAR_EL12), mrs(ESR_EL12), mrs(ELR_EL12), mrs(FAR_EL12));
+        if (cpu_features->apple_sysregs_unlocked) {
+            printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+                   mrs(SYS_IMP_APL_L2C_ERR_STS), mrs(SYS_IMP_APL_L2C_ERR_ADR),
+                   mrs(SYS_IMP_APL_L2C_ERR_INF));
+        }
+        hv_safe_reset("unhandled trap in standalone mode");
+    }
+
     hv_wdt_suspend();
     int ret = uartproxy_run(&start);
     hv_wdt_resume();
@@ -1181,6 +1205,12 @@ void hv_carrier_do_eoir1(u32 intid)
         PERCPU(carrier_irq_active) = false;
         PERCPU(carrier_active_intid) = 0x3ff;
         PERCPU(carrier_delivery_proven) = true;
+        if (intid == HV_GIC_TIMER_P_INTID)
+            PERCPU(timer_p_reflection_pending) = false;
+        else if (intid == HV_GIC_TIMER_V_INTID)
+            PERCPU(timer_v_reflection_pending) = false;
+        else if (chip_id == T8103 && intid >= 32 && hv_aic_alias_is_owned(intid))
+            aic_set_mask(hv_aic_alias_to_physical(intid), false);
     }
 #else
     (void)intid;
@@ -1393,14 +1423,30 @@ void hv_update_fiq(struct exc_info *ctx)
             PERCPU(carrier_stack_ready))
             PERCPU(carrier_timer_ready) = true;
 
+        /*
+         * T8103 (ARMv8.4) does not implement ECV, so CNTHCTL_EL1TVT cannot
+         * trap EL1 CNTV_* writes to call hv_timer_reflect_guest_rearm().
+         * Latch carrier_timer_ready once KPCR/stacks and Group 1 are live.
+         */
+        if (chip_id == T8103 && PERCPU(carrier_stack_ready) && hv_vgic3_get_igrpen1())
+            PERCPU(carrier_timer_ready) = true;
+
         if (!PERCPU(carrier_timer_ready) ||
-            (!hv_vgic3_get_igrpen1() && !hv_native_aic_carrier_local_ready()) || ctx == NULL ||
-            ctx->regs[18] == 0) {
+            (!hv_vgic3_get_igrpen1() && !hv_native_aic_carrier_local_ready()) ||
+            ((ctx == NULL || ctx->regs[18] == 0) &&
+             !(chip_id == T8103 && PERCPU(carrier_delivery_proven)))) {
             vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P | VM_TMR_FIQ_ENA_ENA_V);
             PERCPU(timer_p_reflection_pending) = false;
             PERCPU(timer_v_reflection_pending) = false;
         } else {
-            if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
+            u64 cntp_ctl = mrs(CNTP_CTL_EL02);
+            u64 cntv_ctl = mrs(CNTV_CTL_EL02);
+            bool p_firing = hv_timer_firing(cntp_ctl) &&
+                            (chip_id != T8103 || !(cntp_ctl & CNTx_CTL_IMASK));
+            bool v_firing = hv_timer_firing(cntv_ctl) &&
+                            (chip_id != T8103 || !(cntv_ctl & CNTx_CTL_IMASK));
+
+            if (p_firing) {
                 fiq_pending = true;
                 vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
                 if (!PERCPU(timer_p_reflection_pending) && !PERCPU(carrier_irq_active)) {
@@ -1418,7 +1464,7 @@ void hv_update_fiq(struct exc_info *ctx)
                 vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
             }
 
-            if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
+            if (v_firing) {
                 fiq_pending = true;
                 vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
                 if (!PERCPU(timer_v_reflection_pending) && !PERCPU(carrier_irq_active)) {
@@ -2978,6 +3024,33 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif_active() is false until the guest enables Group 1, so Mu,
      * which does drive the AIC itself, keeps the native path unchanged.
      */
+    if (chip_id == T8103 && hv_native_aic_windows_active() && !hv_native_aic_windows_ready()) {
+        hv_get_context(ctx);
+        u32 reason = aic_ack();
+        int type = FIELD_GET(AIC_EVENT_TYPE, reason);
+        u32 irq = FIELD_GET(AIC_EVENT_NUM, reason);
+        if (type == AIC_EVENT_TYPE_HW) {
+            if (irq >= HV_TIMER_SWIRQ_BASE && irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
+                aic_set_mask(irq, true);
+                aic_set_sw(irq, false);
+            } else {
+                u32 guest_irq;
+                if (hv_aic_alias_lookup_physical(irq, &guest_irq)) {
+                    virq_t pending = {
+                        .vintid = guest_irq,
+                        .priority = hv_vgic3_get_priority(guest_irq),
+                        .pending = true,
+                    };
+                    if (!virq_queue_push(&PERCPU(irq_queue), &pending))
+                        aic_set_mask(irq, false);
+                    hv_update_fiq(ctx);
+                } else {
+                    aic_set_mask(irq, true);
+                }
+            }
+        }
+        return;
+    }
     if (hv_native_aic_active() && !hv_gic_cpuif_active()) {
         if (hv_native_aic_windows_ready() && PERCPU(carrier_irq_active)) {
             /*
@@ -3538,6 +3611,37 @@ void hv_exc_serr(struct exc_info *ctx)
         iodev_console_must_deliver(2000);
         printf("HV: fatal: guest SError on cpu %d: host tick on cpu %d, boot CPU %d\n", smp_id(),
                hv_tick_owner(), boot_cpu_idx);
+    }
+    /* Standalone T8103 has no USB proxy host to answer hv_exc_proxy(). Acknowledge
+     * transient non-recursive L2C access faults (e.g. unpowered MMIO probes during
+     * Mu/Windows bringup) and reboot cleanly if an SError storm persists. */
+    if (hv_standalone_mu_active() && chip_id == T8103 && cpu_features->apple_sysregs_unlocked) {
+        static u32 standalone_serr_count;
+        u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        u64 adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
+        u64 inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
+        msr(SYS_IMP_APL_L2C_ERR_STS, sts);
+        sysop("dsb sy");
+        sysop("isb");
+        if ((sts & L2C_ERR_STS_ACCESS_FAULT) && !(sts & L2C_ERR_STS_RECURSIVE_FAULT) &&
+            standalone_serr_count < 16) {
+            standalone_serr_count++;
+            printf("HV: standalone T8103 cleared transient SError #%u on cpu%d (ELR=0x%lx STS=0x%lx ADR=0x%lx INF=0x%lx)\n",
+                   standalone_serr_count, smp_id(), ctx->elr, sts, adr, inf);
+            hv_exc_exit(ctx);
+            hv_wdt_breadcrumb('e');
+            return;
+        }
+        hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        fb_set_active(true);
+        printf("\nHV: FATAL standalone T8103 SError #%u on cpu%d\n",
+               standalone_serr_count, smp_id());
+        printf("HV:   ELR=0x%lx ESR=0x%lx FAR=0x%lx SPSR=0x%lx\n",
+               ctx->elr, ctx->esr, ctx->far, ctx->spsr);
+        printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+               sts, adr, inf);
+        iodev_console_flush();
+        hv_safe_reset("unrecoverable standalone guest SError");
     }
     /* Before the proxy: the host ends the session on a guest SError and reads nothing else. */
     hv_windows_guest_serror_report(ctx->regs, ctx->sp, ctx->esr, ctx->elr, ctx->spsr, ctx->far,

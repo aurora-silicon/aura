@@ -272,9 +272,14 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
         hv_native_aic_event_replay(val))
         return true;
 
-    /* The hook replaces the normal identity mapping for this page. */
-    if (!hv_pa_rw(ctx, addr, val, write, width))
-        return false;
+    /* The hook replaces the normal identity mapping for this page.
+     * On AIC1 (T8103), offset 0x14 (AIC2_GLOBAL_CONFIG) does not exist in
+     * hardware; AppleAicDxe writes it as a virtual transition doorbell so EL2
+     * observes Mu init and ExitBootServices without touching hardware. */
+    if (!(aic->version == 1 && config_write)) {
+        if (!hv_pa_rw(ctx, addr, val, write, width))
+            return false;
+    }
 
     if (config_write)
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CONFIG, *val, hv_native_aic_windows_ready());
