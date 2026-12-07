@@ -250,9 +250,9 @@ static const char *const dcp6_nubs_t6030[] = {"dcp", "dcpext0", "dcpext1"};
 struct dcp_fw {
     u32 os_fw;
     const char *os_fw_name;
-    const char *uuid;  /* pinned DCP firmware image, or NULL with any_uuid */
-    bool any_uuid;     /* no image pinned: the running image's ADT uuid is published */
-    bool disp0_clocks; /* publish /arm-io/disp0 clocks on dcp and uuid + clock-ids on dcpext */
+    const char *uuid;       /* pinned DCP firmware image, or NULL with any_uuid */
+    bool any_uuid;          /* no image pinned: the running image's ADT uuid is published */
+    bool disp0_clocks;      /* publish /arm-io/disp0 clocks on dcp and uuid + clock-ids on dcpext */
     bool dispext_resources; /* external v27 needs the display windows and firmware clocks */
 };
 
