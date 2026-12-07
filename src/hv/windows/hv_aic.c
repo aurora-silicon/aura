@@ -4,6 +4,7 @@
 #include "aic.h"
 #include "aic_regs.h"
 #include "hv.h"
+#include "hv_nv2.h"
 #include "hv_vgic.h"
 #include "smp.h"
 #include "string.h"
@@ -311,6 +312,8 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
          */
         __atomic_store_n(&windows_aic_phase, true, __ATOMIC_RELEASE);
         hv_timer_reflect_hold();
+        if (!hv_windows_soft_gic_trapall_enabled())
+            hv_t8152_gic_reset_for_el1();
         hv_native_aic_enter_cpu();
         printf("HV: windows-native-aic: Mu ExitBootServices observed; startup carrier active on "
                "CPU %d\n",

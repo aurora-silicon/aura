@@ -1571,8 +1571,9 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 break;
             default:
                 //
-                // an unimplemented register.
+                // an unimplemented register (WI).
                 //
+                register_handled = true;
                 unimplemented_reg_accessed = true;
                 break;
         }
@@ -1725,8 +1726,10 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 break;
             default:
                 //
-                // an unimplemented register.
+                // an unimplemented register (RAZ, e.g. GICR_PIDR4..CIDR3).
                 //
+                *val = 0;
+                register_handled = true;
                 unimplemented_reg_accessed = true;
                 break;
         }

@@ -35,6 +35,7 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
 
 /* Shadow S2 TLB maintenance driven by trapped L1 TLBI instructions. */
 void hv_shadow_s2_inv_ipa(u64 l1_vttbr, u64 l2_ipa);
+void hv_shadow_s2_inv_ipa_range(u64 l1_vttbr, u64 base_ipa, u64 pages);
 void hv_shadow_s2_inv_vm(u64 l1_vttbr);
 void hv_shadow_s2_inv_all(void);
 

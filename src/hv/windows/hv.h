@@ -36,6 +36,8 @@ bool hv_windows_cpufreq_owned(void);
 bool hv_windows_tso_enabled(void);
 bool hv_windows_nested_el2_enabled(void);
 void hv_windows_disable_nested_el2(void);
+void hv_refresh_pmccntr_fastpath(void);
+void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
@@ -160,6 +162,17 @@ bool hv_pt_is_ram(u64 ipa);
 bool hv_pt_is_hw_writable(u64 ipa);
 bool hv_pt_l2_is_hw_block(u64 ipa, bool *writable_out);
 u32 hv_pt_hw_memattr(u64 ipa);
+struct hv_pt_hw_info {
+    u64 pa;
+    u64 span_size;
+    u32 memattr;
+    bool writable;
+    bool is_hw;
+    bool is_mapped;
+};
+bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *out);
+bool hv_pt_range_is_contig_hw(u64 ipa_base, u64 size, u64 *pa_out, bool *writable_out,
+                              u32 *memattr_out);
 typedef bool(hv_pt_leaf_fn)(void *ctx, u64 ipa, u64 size, u64 pte, int level);
 void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx);
 int hv_pt_set_writable(u64 ipa, bool writable);

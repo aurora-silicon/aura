@@ -11,9 +11,11 @@
 #include "utils.h"
 
 /*
- * 4 KiB Shadow Stage-2 pool: 2048 pages = 8 MiB from Aura's heap, allocated
- * lazily only when nested EL2 is active. If the pool fills up, all shadow
- * roots are cleanly recycled and TLBs invalidated (safe demand-refault).
+ * 4 KiB Shadow Stage-2 pool: allocated lazily on first L2 VM entry so
+ * bare-metal / disarmed NV2 boots pay zero heap cost. Per-root page lists
+ * reclaim L2/L3 tables in O(1) on TLBI VMALLS12E1* and LRU eviction (after
+ * hardware TLB invalidation completes), preventing pool exhaustion and global
+ * TLBI ALLE1IS storms.
  */
 #define SHADOW_PAGE_SIZE   4096UL
 #ifndef SZ_2M
@@ -23,6 +25,9 @@
 #define SHADOW_ENTRIES     512UL
 #define SHADOW_POOL_PAGES  6144U
 #define SHADOW_MAX_ROOTS   16U
+#define SHADOW_PAGE_NONE   0xffffU
+#define SHADOW_BATCH_MAX   32U
+#define SHADOW_IPA_TLBI_MAX 64U
 
 #define SHADOW_PTE_VALID   BIT(0)
 #define SHADOW_PTE_TABLE   BIT(1)
@@ -30,40 +35,104 @@
 #define SHADOW_PTE_AF      BIT(10)
 #define SHADOW_PTE_OA_MASK GENMASK(47, 12)
 
-/* L0 16 KiB stage-2 walk constants (match hv_vm.c). */
-#define L0_PTE_VALID       BIT(0)
-#define L0_PTE_TARGET_MASK GENMASK(49, 14)
-
 struct shadow_root {
     bool in_use;
     u16 hw_vmid; /* 1..SHADOW_MAX_ROOTS (VMID 0 reserved for L0 Stage-2) */
     u64 l1_vttbr;
     u64 *l1_table;
     u64 last_used;
+    u16 page_head;
+    u16 page_tail;
+    u32 page_count;
 };
+
+struct shadow_cpu_cache {
+    u64 gen;
+    u64 l1_vttbr;
+    u64 hw_vttbr;
+    u64 hw_vtcr;
+} __attribute__((aligned(64)));
 
 static DECLARE_SPINLOCK(shadow_lock);
 static u8 *shadow_pools[2];
 static u32 shadow_active_pool;
 static u32 shadow_pool_next;
+static u16 shadow_page_next[SHADOW_POOL_PAGES];
+static u16 shadow_free_head = SHADOW_PAGE_NONE;
+static u32 shadow_pages_used;
+static u64 shadow_pool_epoch;
+static u64 shadow_root_gen;
 static u64 *shadow_l1_tables;
 static u64 shadow_ia_bits;
 static u64 shadow_l1_entries;
 static size_t shadow_l1_bytes;
 static struct shadow_root shadow_roots[SHADOW_MAX_ROOTS];
+static struct shadow_cpu_cache shadow_cpu_caches[MAX_CPUS];
 static u64 shadow_use_seq;
 static u64 shadow_flush_count;
 static u64 shadow_hw_vtcr;
 
-static u64 *shadow_alloc_page_locked(void)
+static inline u64 shadow_make_hw_vttbr(const struct shadow_root *r)
+{
+    return (((u64)r->hw_vmid) << 48) | ((u64)r->l1_table & SHADOW_PTE_OA_MASK);
+}
+
+static u64 *shadow_alloc_page_locked(struct shadow_root *r)
 {
     u8 *pool = shadow_pools[shadow_active_pool];
-    if (!pool || shadow_pool_next >= SHADOW_POOL_PAGES)
+    if (!pool)
         return NULL;
-    u64 *p = (u64 *)(pool + (size_t)shadow_pool_next * SHADOW_PAGE_SIZE);
-    shadow_pool_next++;
+
+    u16 idx;
+    if (shadow_free_head != SHADOW_PAGE_NONE) {
+        idx = shadow_free_head;
+        shadow_free_head = shadow_page_next[idx];
+    } else if (shadow_pool_next < SHADOW_POOL_PAGES) {
+        idx = (u16)shadow_pool_next++;
+    } else {
+        return NULL;
+    }
+
+    shadow_page_next[idx] = r->page_head;
+    r->page_head = idx;
+    if (r->page_tail == SHADOW_PAGE_NONE)
+        r->page_tail = idx;
+    r->page_count++;
+    shadow_pages_used++;
+
+    u64 *p = (u64 *)(pool + (size_t)idx * SHADOW_PAGE_SIZE);
     memset(p, 0, SHADOW_PAGE_SIZE);
     return p;
+}
+
+static void shadow_detach_root_pages_locked(struct shadow_root *r, u16 *head_io, u16 *tail_io,
+                                            u32 *cnt_io)
+{
+    if (r->page_head == SHADOW_PAGE_NONE)
+        return;
+
+    if (*head_io == SHADOW_PAGE_NONE) {
+        *head_io = r->page_head;
+        *tail_io = r->page_tail;
+    } else {
+        shadow_page_next[*tail_io] = r->page_head;
+        *tail_io = r->page_tail;
+    }
+    *cnt_io += r->page_count;
+
+    r->page_head = SHADOW_PAGE_NONE;
+    r->page_tail = SHADOW_PAGE_NONE;
+    r->page_count = 0;
+}
+
+static void shadow_reclaim_pages_locked(u16 head, u16 tail, u32 cnt, u64 saved_epoch)
+{
+    if (head == SHADOW_PAGE_NONE || shadow_pool_epoch != saved_epoch)
+        return;
+
+    shadow_page_next[tail] = shadow_free_head;
+    shadow_free_head = head;
+    shadow_pages_used = (shadow_pages_used >= cnt) ? (shadow_pages_used - cnt) : 0;
 }
 
 static void shadow_recycle_all_locked(bool keep_bindings)
@@ -78,6 +147,9 @@ static void shadow_recycle_all_locked(bool keep_bindings)
         u64 *tbl = shadow_l1_tables + (size_t)i * shadow_l1_entries;
         memset(tbl, 0, shadow_l1_bytes);
         shadow_roots[i].l1_table = tbl;
+        shadow_roots[i].page_head = SHADOW_PAGE_NONE;
+        shadow_roots[i].page_tail = SHADOW_PAGE_NONE;
+        shadow_roots[i].page_count = 0;
         if (!keep_bindings) {
             shadow_roots[i].in_use = false;
             shadow_roots[i].l1_vttbr = 0;
@@ -90,7 +162,12 @@ static void shadow_recycle_all_locked(bool keep_bindings)
 
     shadow_active_pool ^= 1U;
     shadow_pool_next = 0;
+    shadow_free_head = SHADOW_PAGE_NONE;
+    shadow_pages_used = 0;
+    shadow_pool_epoch++;
     shadow_flush_count++;
+    if (!keep_bindings)
+        __atomic_store_n(&shadow_root_gen, shadow_root_gen + 1, __ATOMIC_RELEASE);
 }
 
 void hv_shadow_s2_init(void)
@@ -152,11 +229,19 @@ void hv_shadow_s2_init(void)
         shadow_roots[i].hw_vmid = (u16)(i + 1);
         shadow_roots[i].l1_vttbr = 0;
         shadow_roots[i].l1_table = tbl;
+        shadow_roots[i].page_head = SHADOW_PAGE_NONE;
+        shadow_roots[i].page_tail = SHADOW_PAGE_NONE;
+        shadow_roots[i].page_count = 0;
     }
+    memset(shadow_cpu_caches, 0, sizeof(shadow_cpu_caches));
     shadow_active_pool = 0;
     shadow_pool_next = 0;
+    shadow_free_head = SHADOW_PAGE_NONE;
+    shadow_pages_used = 0;
+    shadow_pool_epoch = 1;
     shadow_use_seq = 0;
     shadow_flush_count = 0;
+    __atomic_store_n(&shadow_root_gen, 1, __ATOMIC_RELEASE);
     spin_unlock(&shadow_lock);
 
     printf("HV NV2: 4 KiB Shadow Stage-2 ready (pool=%u pages x2, ia=%lu, l1=%zuKiB, "
@@ -186,22 +271,28 @@ static struct shadow_root *shadow_find_or_alloc_locked(u64 l1_vttbr)
     }
 
     if (slot < 0) {
-        /* Evict the least-recently-used shadow root and flush its hardware VMID. */
+        /* Evict the least-recently-used shadow root, flush its HW VMID, and reclaim pages. */
         slot = 0;
         for (u32 i = 1; i < SHADOW_MAX_ROOTS; i++) {
             if (shadow_roots[i].last_used < shadow_roots[slot].last_used)
                 slot = (int)i;
         }
         struct shadow_root *ev = &shadow_roots[slot];
+        u16 ev_head = SHADOW_PAGE_NONE, ev_tail = SHADOW_PAGE_NONE;
+        u32 ev_cnt = 0;
+        u64 ev_epoch = shadow_pool_epoch;
         memset(ev->l1_table, 0, shadow_l1_bytes);
+        shadow_detach_root_pages_locked(ev, &ev_head, &ev_tail, &ev_cnt);
         sysop("dsb ishst");
         u64 saved = mrs(VTTBR_EL2);
-        msr(VTTBR_EL2, (((u64)ev->hw_vmid) << 48) | ((u64)ev->l1_table & SHADOW_PTE_OA_MASK));
+        msr(VTTBR_EL2, shadow_make_hw_vttbr(ev));
         sysop("isb");
         __asm__ volatile("tlbi vmalls12e1is" ::: "memory");
         sysop("dsb ish");
         msr(VTTBR_EL2, saved);
         sysop("isb");
+        shadow_reclaim_pages_locked(ev_head, ev_tail, ev_cnt, ev_epoch);
+        __atomic_store_n(&shadow_root_gen, shadow_root_gen + 1, __ATOMIC_RELEASE);
     }
 
     struct shadow_root *r = &shadow_roots[slot];
@@ -210,23 +301,47 @@ static struct shadow_root *shadow_find_or_alloc_locked(u64 l1_vttbr)
     r->in_use = true;
     r->l1_vttbr = l1_vttbr;
     r->l1_table = tbl;
+    r->page_head = SHADOW_PAGE_NONE;
+    r->page_tail = SHADOW_PAGE_NONE;
+    r->page_count = 0;
     r->last_used = ++shadow_use_seq;
     return r;
-}
-
-static inline u64 shadow_make_hw_vttbr(const struct shadow_root *r)
-{
-    return (((u64)r->hw_vmid) << 48) | ((u64)r->l1_table & SHADOW_PTE_OA_MASK);
 }
 
 void hv_shadow_s2_get(u64 l1_vttbr, u64 l1_vtcr, u64 *hw_vttbr_out, u64 *hw_vtcr_out)
 {
     UNUSED(l1_vtcr);
+    u32 cpu = smp_id();
+    u64 gen = __atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE);
+
+    if (__builtin_expect(gen == 0, 0)) {
+        hv_shadow_s2_init();
+        gen = __atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE);
+    } else if (__builtin_expect(cpu < MAX_CPUS, 1)) {
+        struct shadow_cpu_cache *cc = &shadow_cpu_caches[cpu];
+        if (__builtin_expect(cc->gen == gen && cc->l1_vttbr == l1_vttbr, 1)) {
+            if (hw_vttbr_out)
+                *hw_vttbr_out = cc->hw_vttbr;
+            if (hw_vtcr_out)
+                *hw_vtcr_out = cc->hw_vtcr;
+            return;
+        }
+    }
+
     spin_lock(&shadow_lock);
     struct shadow_root *r = shadow_find_or_alloc_locked(l1_vttbr);
     u64 vttbr = r ? shadow_make_hw_vttbr(r) : 0;
     u64 vtcr = shadow_hw_vtcr;
+    u64 cur_gen = __atomic_load_n(&shadow_root_gen, __ATOMIC_RELAXED);
     spin_unlock(&shadow_lock);
+
+    if (r && cpu < MAX_CPUS) {
+        struct shadow_cpu_cache *cc = &shadow_cpu_caches[cpu];
+        cc->l1_vttbr = l1_vttbr;
+        cc->hw_vttbr = vttbr;
+        cc->hw_vtcr = vtcr;
+        cc->gen = cur_gen;
+    }
 
     if (hw_vttbr_out)
         *hw_vttbr_out = vttbr;
@@ -236,12 +351,36 @@ void hv_shadow_s2_get(u64 l1_vttbr, u64 l1_vtcr, u64 *hw_vttbr_out, u64 *hw_vtcr
 
 bool hv_shadow_s2_lookup_hw_vttbr(u64 l1_vttbr, u64 *hw_vttbr_out)
 {
+    u64 gen = __atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(gen == 0, 0))
+        return false;
+
+    u32 cpu = smp_id();
+    if (__builtin_expect(cpu < MAX_CPUS, 1)) {
+        struct shadow_cpu_cache *cc = &shadow_cpu_caches[cpu];
+        if (__builtin_expect(cc->gen == gen && cc->l1_vttbr == l1_vttbr, 1)) {
+            if (hw_vttbr_out)
+                *hw_vttbr_out = cc->hw_vttbr;
+            return true;
+        }
+    }
+
     spin_lock(&shadow_lock);
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
         if (shadow_roots[i].in_use && shadow_roots[i].l1_vttbr == l1_vttbr) {
-            if (hw_vttbr_out)
-                *hw_vttbr_out = shadow_make_hw_vttbr(&shadow_roots[i]);
+            u64 vttbr = shadow_make_hw_vttbr(&shadow_roots[i]);
+            u64 vtcr = shadow_hw_vtcr;
+            u64 cur_gen = __atomic_load_n(&shadow_root_gen, __ATOMIC_RELAXED);
             spin_unlock(&shadow_lock);
+            if (cpu < MAX_CPUS) {
+                struct shadow_cpu_cache *cc = &shadow_cpu_caches[cpu];
+                cc->l1_vttbr = l1_vttbr;
+                cc->hw_vttbr = vttbr;
+                cc->hw_vtcr = vtcr;
+                cc->gen = cur_gen;
+            }
+            if (hw_vttbr_out)
+                *hw_vttbr_out = vttbr;
             return true;
         }
     }
@@ -252,6 +391,9 @@ bool hv_shadow_s2_lookup_hw_vttbr(u64 l1_vttbr, u64 *hw_vttbr_out)
 struct l1_s2_leaf {
     u64 l1_ipa;
     u64 block_size;
+    u64 l1_l3_table_pa; /* Non-zero only for 4 KiB granule L3 leaves (enables batching) */
+    u64 l1_raw_desc;
+    u32 l1_l3_idx;
     u32 s2ap;
     u32 xn;
     u32 memattr;
@@ -387,6 +529,9 @@ static bool shadow_walk_l1(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool is_write,
         u64 block_size = 1ULL << shift;
         out->l1_ipa = (desc & GENMASK(47, shift)) | (l2_ipa & (block_size - 1ULL));
         out->block_size = block_size;
+        out->l1_l3_table_pa = (tg0 == 0 && level == 3) ? table_pa : 0;
+        out->l1_raw_desc = desc;
+        out->l1_l3_idx = (u32)idx;
         out->s2ap = s2ap;
         out->xn = xn;
         out->memattr = (u32)((desc >> 2) & 0xf);
@@ -400,9 +545,11 @@ static bool shadow_walk_l1(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool is_write,
 }
 
 static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u64 size, u64 attrs,
-                                   bool *was_valid)
+                                   bool *was_valid, u64 **l3_out)
 {
     *was_valid = false;
+    if (l3_out)
+        *l3_out = NULL;
     if ((l2_ipa >> shadow_ia_bits) != 0)
         return false;
 
@@ -412,7 +559,7 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
     u64 i3 = (l2_ipa >> 12) & 0x1ff;
 
     if (!(l1[i1] & SHADOW_PTE_VALID)) {
-        u64 *l2 = shadow_alloc_page_locked();
+        u64 *l2 = shadow_alloc_page_locked(r);
         if (!l2)
             return false;
         l1[i1] = ((u64)l2 & SHADOW_PTE_OA_MASK) | SHADOW_PTE_TABLE | SHADOW_PTE_VALID;
@@ -420,33 +567,34 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
     u64 *l2 = (u64 *)(l1[i1] & SHADOW_PTE_OA_MASK);
 
     if (size == SZ_2M) {
+        u64 pte = (pa & GENMASK(47, 21)) | attrs | SHADOW_PTE_VALID;
         if (!(l2[i2] & SHADOW_PTE_VALID)) {
-            u64 pte = (pa & ~MASK(21)) | attrs | SHADOW_PTE_VALID;
             l2[i2] = pte;
             sysop("dsb ishst");
             return true;
         }
         if ((l2[i2] & SHADOW_PTE_TABLE) == 0) {
-            *was_valid = true;
-            u64 pte = (pa & ~MASK(21)) | attrs | SHADOW_PTE_VALID;
-            l2[i2] = pte;
-            sysop("dsb ishst");
+            if (l2[i2] != pte) {
+                *was_valid = true;
+                l2[i2] = pte;
+                sysop("dsb ishst");
+            }
             return true;
         }
     }
 
     if (!(l2[i2] & SHADOW_PTE_VALID)) {
-        u64 *l3 = shadow_alloc_page_locked();
+        u64 *l3 = shadow_alloc_page_locked(r);
         if (!l3)
             return false;
         l2[i2] = ((u64)l3 & SHADOW_PTE_OA_MASK) | SHADOW_PTE_TABLE | SHADOW_PTE_VALID;
     } else if ((l2[i2] & SHADOW_PTE_TABLE) == 0) {
         *was_valid = true;
         u64 old = l2[i2];
-        u64 *l3 = shadow_alloc_page_locked();
+        u64 *l3 = shadow_alloc_page_locked(r);
         if (!l3)
             return false;
-        u64 base_pa = old & ~MASK(21);
+        u64 base_pa = old & GENMASK(47, 21);
         u64 old_attrs = old & ~(GENMASK(47, 12) | SHADOW_PTE_TABLE | SHADOW_PTE_VALID);
         for (u64 k = 0; k < SHADOW_ENTRIES; k++)
             l3[k] = (base_pa + (k << 12)) | old_attrs | SHADOW_PTE_PAGE | SHADOW_PTE_VALID;
@@ -456,10 +604,15 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
     }
 
     u64 *l3 = (u64 *)(l2[i2] & SHADOW_PTE_OA_MASK);
-    if (l3[i3] & SHADOW_PTE_VALID)
-        *was_valid = true;
-    l3[i3] = (pa & SHADOW_PTE_OA_MASK) | attrs | SHADOW_PTE_PAGE | SHADOW_PTE_VALID;
+    u64 pte = (pa & SHADOW_PTE_OA_MASK) | attrs | SHADOW_PTE_PAGE | SHADOW_PTE_VALID;
+    if (l3[i3] & SHADOW_PTE_VALID) {
+        if (l3[i3] != pte)
+            *was_valid = true;
+    }
+    l3[i3] = pte;
     sysop("dsb ishst");
+    if (l3_out)
+        *l3_out = l3;
     return true;
 }
 
@@ -479,32 +632,33 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
     if (l1_ipa_out)
         *l1_ipa_out = leaf.l1_ipa;
 
-    u64 l0_pte = hv_pt_walk(leaf.l1_ipa);
-    if (!l0_pte)
-        return HV_S2_UNMAPPED_L0;
+    struct hv_pt_hw_info l0;
+    if (!hv_pt_lookup_hw(leaf.l1_ipa, &l0))
+        return l0.is_mapped ? HV_S2_EMULATE_L0 : HV_S2_UNMAPPED_L0;
 
-    if (!(l0_pte & L0_PTE_VALID))
-        return HV_S2_EMULATE_L0;
+    /*
+     * Hardware-mapped in L0 Stage-2: promote to a 2 MiB Shadow Stage-2 block
+     * only when L0 itself backs the region with a contiguous >= 2 MiB HW block
+     * (32 MiB L2 block in 16 KiB granule) and IPA/PA share 2 MiB alignment.
+     * Keep L0 fine-grained 16 KiB L3 regions (e.g. RAM-LOW on M3 Max T6031)
+     * at 4 KiB page granularity (with adjacent L3 batching) so we never span
+     * sub-2 MiB hardware/firmware boundaries with a synthesized L2 block.
+     */
+    u64 l0_pa = l0.pa;
+    bool l0_wr = l0.writable;
+    u32 l0_memattr = l0.memattr;
+    u64 map_size = SHADOW_PAGE_SIZE;
 
-    /* Hardware-mapped in L0 Stage-2: compose permissions and install into Shadow S2. */
-    u64 l0_pa = (l0_pte & L0_PTE_TARGET_MASK) | (leaf.l1_ipa & 0x3fffULL);
-    bool l0_wr = hv_pt_is_hw_writable(leaf.l1_ipa);
+    if (leaf.block_size >= SZ_2M && l0.span_size >= SZ_2M &&
+        ((l2_ipa & (SZ_2M - 1)) == (leaf.l1_ipa & (SZ_2M - 1))) &&
+        ((l0_pa & (SZ_2M - 1)) == (leaf.l1_ipa & (SZ_2M - 1)))) {
+        map_size = SZ_2M;
+    }
+
     u32 s2ap = leaf.s2ap;
     if (!l0_wr)
         s2ap &= ~2U;
 
-    u64 map_size = SHADOW_PAGE_SIZE;
-    bool l0_blk_wr = false;
-    if (leaf.block_size >= SZ_2M &&
-        ((l2_ipa & (SZ_2M - 1)) == (leaf.l1_ipa & (SZ_2M - 1))) &&
-        ((l0_pa & (SZ_2M - 1)) == (leaf.l1_ipa & (SZ_2M - 1))) &&
-        hv_pt_l2_is_hw_block(leaf.l1_ipa, &l0_blk_wr)) {
-        if (!l0_blk_wr)
-            s2ap &= ~2U;
-        map_size = SZ_2M;
-    }
-
-    u32 l0_memattr = hv_pt_hw_memattr(leaf.l1_ipa);
     u32 memattr = leaf.memattr;
     /* Compose L0 and L1 Stage-2 MemAttr: Device beats Normal-NC beats Normal-WB. */
     if ((l0_memattr & 0xcU) == 0) {
@@ -520,15 +674,62 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
                 (((u64)leaf.sh) << 8) |
                 (((u64)leaf.xn) << 53);
 
+    if (__builtin_expect(__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0, 0))
+        hv_shadow_s2_init();
+
     bool was_valid = false;
+    u64 *l3_tbl = NULL;
     spin_lock(&shadow_lock);
     struct shadow_root *r = shadow_find_or_alloc_locked(l1_vttbr);
-    if (!r || !shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid)) {
+    if (!r || !shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid, &l3_tbl)) {
         shadow_recycle_all_locked(true);
         r = shadow_find_or_alloc_locked(l1_vttbr);
         if (r)
-            shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid);
+            shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid, &l3_tbl);
     }
+
+    /*
+     * 4 KiB L3 batch pre-faulting: while holding shadow_lock and with both L1's
+     * L3 page and Shadow's L3 page hot in cache, populate up to SHADOW_BATCH_MAX-1
+     * adjacent valid identical-attr L1 entries that lie within the same L0 HW
+     * block/page (zero extra L0 PT walks, only filling empty shadow slots).
+     */
+    if (map_size == SHADOW_PAGE_SIZE && l3_tbl && leaf.l1_l3_table_pa &&
+        (l0_memattr & 0xcU) != 0 && l0.span_size >= SHADOW_PAGE_SIZE) {
+        u32 i3 = (u32)((l2_ipa >> 12) & 0x1ffU);
+        u32 l1_idx = leaf.l1_l3_idx;
+        u32 rem_sh = (u32)(SHADOW_ENTRIES - i3);
+        u32 rem_l1 = (u32)(SHADOW_ENTRIES - l1_idx);
+        u32 limit = rem_sh < rem_l1 ? rem_sh : rem_l1;
+        if (limit > SHADOW_BATCH_MAX)
+            limit = SHADOW_BATCH_MAX;
+
+        u64 span_mask = ~(l0.span_size - 1ULL);
+        u64 base_span = leaf.l1_ipa & span_mask;
+        u64 pa_delta = (l0.pa & SHADOW_PTE_OA_MASK) - (leaf.l1_ipa & SHADOW_PTE_OA_MASK);
+        const u64 attr_mask = BIT(10) | GENMASK(9, 2) | GENMASK(54, 53) | 3ULL;
+        u64 want_attr = leaf.l1_raw_desc & attr_mask;
+        const volatile u64 *l1_l3 = (const volatile u64 *)leaf.l1_l3_table_pa;
+        u32 batched = 0;
+
+        for (u32 k = 1; k < limit; k++) {
+            if (l3_tbl[i3 + k] & SHADOW_PTE_VALID)
+                break;
+            u64 d = l1_l3[l1_idx + k];
+            if ((d & attr_mask) != want_attr)
+                break;
+            u64 next_l1_ipa = d & SHADOW_PTE_OA_MASK;
+            if ((next_l1_ipa & span_mask) != base_span)
+                break;
+            u64 next_pa = next_l1_ipa + pa_delta;
+            l3_tbl[i3 + k] = (next_pa & SHADOW_PTE_OA_MASK) | attrs | SHADOW_PTE_PAGE |
+                             SHADOW_PTE_VALID;
+            batched++;
+        }
+        if (batched)
+            sysop("dsb ishst");
+    }
+
     u64 hw_vttbr = r ? shadow_make_hw_vttbr(r) : 0;
     spin_unlock(&shadow_lock);
 
@@ -537,7 +738,7 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
         sysop("isb");
     }
 
-    /* Flush any stale TLB entry only when upgrading an already-valid PTE. */
+    /* Flush any stale TLB entry only when modifying an already-valid PTE. */
     if (hw_vttbr && was_valid) {
         __asm__ volatile("tlbi ipas2e1is, %0" ::"r"(l2_ipa >> 12) : "memory");
         sysop("dsb ish");
@@ -548,9 +749,17 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
     return HV_S2_MAPPED;
 }
 
-void hv_shadow_s2_inv_ipa(u64 l1_vttbr, u64 l2_ipa)
+void hv_shadow_s2_inv_ipa_range(u64 l1_vttbr, u64 base_ipa, u64 pages)
 {
-    u64 hw_vttbr = 0;
+    if (!pages || __atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0)
+        return;
+
+    u64 hw_vttbrs[SHADOW_MAX_ROOTS];
+    bool root_vmall[SHADOW_MAX_ROOTS];
+    u64 cleared_ipas[SHADOW_IPA_TLBI_MAX];
+    u32 n_roots = 0;
+    u32 n_cleared = 0;
+    bool overflow = false;
 
     spin_lock(&shadow_lock);
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
@@ -560,45 +769,119 @@ void hv_shadow_s2_inv_ipa(u64 l1_vttbr, u64 l2_ipa)
         /* Match by exact VTTBR or same L1 VMID. */
         if (r->l1_vttbr != l1_vttbr && ((r->l1_vttbr >> 48) != (l1_vttbr >> 48)))
             continue;
-        hw_vttbr = shadow_make_hw_vttbr(r);
-        if ((l2_ipa >> shadow_ia_bits) != 0)
-            continue;
+
+        bool dirty = false;
+        bool need_vmall = false;
         u64 *l1 = r->l1_table;
-        u64 i1 = (l2_ipa >> 30) & (shadow_l1_entries - 1);
-        if (!(l1[i1] & SHADOW_PTE_VALID))
-            continue;
-        u64 *l2 = (u64 *)(l1[i1] & SHADOW_PTE_OA_MASK);
-        u64 i2 = (l2_ipa >> 21) & 0x1ff;
-        if (!(l2[i2] & SHADOW_PTE_VALID))
-            continue;
-        if ((l2[i2] & SHADOW_PTE_TABLE) == 0) {
-            /* Drop the 2 MiB block so any live pages demand-refault cleanly. */
-            l2[i2] = 0;
-        } else {
-            u64 *l3 = (u64 *)(l2[i2] & SHADOW_PTE_OA_MASK);
-            l3[(l2_ipa >> 12) & 0x1ff] = 0;
+
+        for (u64 p = 0; p < pages;) {
+            u64 ipa = base_ipa + (p << 12);
+            if ((ipa >> shadow_ia_bits) != 0)
+                break;
+
+            u64 i1 = (ipa >> 30) & (shadow_l1_entries - 1);
+            u64 d1 = l1[i1];
+            if (!(d1 & SHADOW_PTE_VALID)) {
+                u64 next = ((ipa >> 30) + 1ULL) << 30;
+                u64 step = (next - ipa) >> 12;
+                p += step;
+                continue;
+            }
+            if ((d1 & SHADOW_PTE_TABLE) == 0) {
+                /* Drop 1 GiB block so live pages demand-refault cleanly. */
+                l1[i1] = 0;
+                dirty = true;
+                need_vmall = true;
+                u64 next = ((ipa >> 30) + 1ULL) << 30;
+                p += (next - ipa) >> 12;
+                continue;
+            }
+
+            u64 *l2 = (u64 *)(d1 & SHADOW_PTE_OA_MASK);
+            u64 i2 = (ipa >> 21) & 0x1ff;
+            u64 d2 = l2[i2];
+            if (!(d2 & SHADOW_PTE_VALID)) {
+                u64 next = ((ipa >> 21) + 1ULL) << 21;
+                p += (next - ipa) >> 12;
+                continue;
+            }
+            if ((d2 & SHADOW_PTE_TABLE) == 0) {
+                /* Drop 2 MiB block and force VMALLS12E1IS so combined S1+S2 TLBs
+                 * across the whole 2 MiB span cannot remain stale. */
+                l2[i2] = 0;
+                dirty = true;
+                need_vmall = true;
+                u64 next = ((ipa >> 21) + 1ULL) << 21;
+                p += (next - ipa) >> 12;
+                continue;
+            }
+
+            u64 *l3 = (u64 *)(d2 & SHADOW_PTE_OA_MASK);
+            u64 i3 = (ipa >> 12) & 0x1ff;
+            u64 run = SHADOW_ENTRIES - i3;
+            if (run > pages - p)
+                run = pages - p;
+            for (u64 k = 0; k < run; k++) {
+                if (l3[i3 + k] & SHADOW_PTE_VALID) {
+                    l3[i3 + k] = 0;
+                    dirty = true;
+                    if (n_cleared < SHADOW_IPA_TLBI_MAX)
+                        cleared_ipas[n_cleared++] = ipa + (k << 12);
+                    else
+                        overflow = true;
+                }
+            }
+            p += run;
+        }
+
+        if (dirty) {
+            hw_vttbrs[n_roots] = shadow_make_hw_vttbr(r);
+            root_vmall[n_roots] = need_vmall;
+            n_roots++;
         }
     }
-    sysop("dsb ishst");
+    if (n_roots)
+        sysop("dsb ishst");
     spin_unlock(&shadow_lock);
 
-    if (hw_vttbr) {
-        u64 saved = mrs(VTTBR_EL2);
-        msr(VTTBR_EL2, hw_vttbr);
+    if (!n_roots)
+        return;
+
+    u64 saved = mrs(VTTBR_EL2);
+    for (u32 i = 0; i < n_roots; i++) {
+        msr(VTTBR_EL2, hw_vttbrs[i]);
         sysop("isb");
-        __asm__ volatile("tlbi vmalls12e1is" ::: "memory");
-        sysop("dsb ish");
-        msr(VTTBR_EL2, saved);
-        sysop("isb");
+        if (overflow || root_vmall[i] || n_roots > 1) {
+            __asm__ volatile("tlbi vmalls12e1is" ::: "memory");
+        } else {
+            for (u32 j = 0; j < n_cleared; j++)
+                __asm__ volatile("tlbi ipas2e1is, %0" ::"r"(cleared_ipas[j] >> 12) : "memory");
+        }
     }
+    sysop("dsb ish");
+    msr(VTTBR_EL2, saved);
+    sysop("isb");
+}
+
+void hv_shadow_s2_inv_ipa(u64 l1_vttbr, u64 l2_ipa)
+{
+    hv_shadow_s2_inv_ipa_range(l1_vttbr, l2_ipa, 1);
 }
 
 void hv_shadow_s2_inv_vm(u64 l1_vttbr)
 {
+    if (__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0)
+        return;
+
     u64 hw_vttbrs[SHADOW_MAX_ROOTS];
     u32 n_inv = 0;
+    u16 reclaim_head = SHADOW_PAGE_NONE;
+    u16 reclaim_tail = SHADOW_PAGE_NONE;
+    u32 reclaim_cnt = 0;
+    u64 saved_epoch = 0;
 
     spin_lock(&shadow_lock);
+    saved_epoch = shadow_pool_epoch;
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
         struct shadow_root *r = &shadow_roots[i];
         if (!r->in_use)
@@ -606,10 +889,12 @@ void hv_shadow_s2_inv_vm(u64 l1_vttbr)
         if (r->l1_vttbr != l1_vttbr && ((r->l1_vttbr >> 48) != (l1_vttbr >> 48)))
             continue;
         hw_vttbrs[n_inv++] = shadow_make_hw_vttbr(r);
-        /* Zero the root table so all sub-mappings demand-refault cleanly. */
+        /* Zero the root table and detach L2/L3 pages for post-TLBI reclaim. */
         memset(r->l1_table, 0, shadow_l1_bytes);
+        shadow_detach_root_pages_locked(r, &reclaim_head, &reclaim_tail, &reclaim_cnt);
     }
-    sysop("dsb ishst");
+    if (n_inv)
+        sysop("dsb ishst");
     spin_unlock(&shadow_lock);
 
     if (n_inv) {
@@ -623,10 +908,19 @@ void hv_shadow_s2_inv_vm(u64 l1_vttbr)
         msr(VTTBR_EL2, saved);
         sysop("isb");
     }
+
+    if (reclaim_head != SHADOW_PAGE_NONE) {
+        spin_lock(&shadow_lock);
+        shadow_reclaim_pages_locked(reclaim_head, reclaim_tail, reclaim_cnt, saved_epoch);
+        spin_unlock(&shadow_lock);
+    }
 }
 
 void hv_shadow_s2_inv_all(void)
 {
+    if (__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0)
+        return;
+
     spin_lock(&shadow_lock);
     shadow_recycle_all_locked(true);
     spin_unlock(&shadow_lock);
@@ -638,13 +932,13 @@ bool hv_shadow_s2_translate_ipa_ex(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool i
     struct l1_s2_leaf leaf;
     if (!shadow_walk_l1(l1_vttbr, l1_vtcr, l2_ipa, is_write, is_exec, is_el0, &leaf, NULL))
         return false;
-    u64 l0_pte = hv_pt_walk(leaf.l1_ipa);
-    if (!(l0_pte & L0_PTE_VALID))
+    struct hv_pt_hw_info l0;
+    if (!hv_pt_lookup_hw(leaf.l1_ipa, &l0))
         return false;
-    if (is_write && !hv_pt_is_hw_writable(leaf.l1_ipa))
+    if (is_write && !l0.writable)
         return false;
     if (pa_out)
-        *pa_out = (l0_pte & L0_PTE_TARGET_MASK) | (leaf.l1_ipa & 0x3fffULL);
+        *pa_out = l0.pa;
     return true;
 }
 
@@ -670,9 +964,21 @@ u64 hv_shadow_s2_walk_for_at(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool is_writ
 
 void hv_shadow_s2_stats(u64 *used_pages, u64 *total_pages, u64 *flushes, u64 *active_roots)
 {
+    if (__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0) {
+        if (used_pages)
+            *used_pages = 0;
+        if (total_pages)
+            *total_pages = SHADOW_POOL_PAGES;
+        if (flushes)
+            *flushes = 0;
+        if (active_roots)
+            *active_roots = 0;
+        return;
+    }
+
     spin_lock(&shadow_lock);
     if (used_pages)
-        *used_pages = shadow_pool_next;
+        *used_pages = shadow_pages_used;
     if (total_pages)
         *total_pages = SHADOW_POOL_PAGES;
     if (flushes)

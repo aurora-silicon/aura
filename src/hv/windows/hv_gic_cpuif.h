@@ -99,6 +99,8 @@ struct gicv3_cpuif {
      */
     u32 pending[GICV3_CPUIF_WORDS];
     u32 active[GICV3_CPUIF_WORDS];
+    /* Conservative summary bitmask of pending[] words with >=1 bit set (bit w -> pending[w]). */
+    u32 pending_words;
     /* Active priorities, one bit per preemption level (ICC_AP0R0 / ICC_AP1R0). */
     u32 ap0r0;
     u32 ap1r0;
