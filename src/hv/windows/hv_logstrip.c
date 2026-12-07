@@ -40,6 +40,7 @@ static u64 ls_guest_bytes;
 static u64 ls_start_counter;
 static bool ls_started;
 static bool ls_forced;
+static bool ls_clean_exit;
 static u32 ls_regs[LS_PAGE / 4];
 
 static void ls_commit(struct ls_ring *r)
@@ -146,6 +147,16 @@ static u64 ls_seconds(void)
 void hv_logstrip_force(void)
 {
     __atomic_store_n(&ls_forced, true, __ATOMIC_RELEASE);
+}
+
+void hv_logstrip_clean_exit(void)
+{
+    __atomic_store_n(&ls_clean_exit, true, __ATOMIC_RELEASE);
+}
+
+bool hv_logstrip_exit_was_clean(void)
+{
+    return __atomic_load_n(&ls_clean_exit, __ATOMIC_ACQUIRE);
 }
 
 bool hv_logstrip_visible(void)

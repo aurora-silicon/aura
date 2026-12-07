@@ -697,7 +697,7 @@ static void hv_fb_stamp_logstrip_scanout(void)
 
 void hv_fb_logstrip_fatal(u32 seconds)
 {
-    if (!hv_fb_scanout)
+    if (!hv_fb_scanout || hv_logstrip_exit_was_clean())
         return;
     hv_logstrip_force();
     hv_fb_stamp_logstrip_scanout();
