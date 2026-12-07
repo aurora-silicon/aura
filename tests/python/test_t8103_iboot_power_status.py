@@ -72,6 +72,7 @@ def unit():
 
 
 PREFIX = r'''
+#define ESP_STAGE2 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>

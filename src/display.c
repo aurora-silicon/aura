@@ -739,10 +739,13 @@ int display_configure(const char *config)
     int timing_cnt, color_cnt;
     int hpd = 0, retries = 0;
 
-    /* Keep processing firmware requests between queries. Link training can require the
-     * AP to service DPTX callbacks before the firmware reports a mode.
+    /* Keep processing firmware requests between queries in ESP Stage 2. Link training can
+     * require the AP to service DPTX callbacks before the firmware reports a mode.
+     * Stage 1 keeps the existing mdelay() wait unchanged.
      */
+#ifdef ESP_STAGE2
     u64 status_start = get_ticks();
+#endif
     while (retries++ < (DISPLAY_STATUS_RETRIES(display_is_dptx))) {
         dcp_work(dcp);
         hpd = dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt);
@@ -751,14 +754,23 @@ int display_configure(const char *config)
         ret = hpd < 0 ? hpd : 0;
         if (hpd > 0 && timing_cnt && color_cnt)
             break;
+#ifdef ESP_STAGE2
         if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx) &&
             display_service_dcp(DISPLAY_STATUS_DELAY * 1000) < 0) {
             printf("display: failed to service DCP during status wait\n");
             return 0;
         }
+#else
+        if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
+            mdelay(DISPLAY_STATUS_DELAY);
+#endif
     }
+#ifdef ESP_STAGE2
     printf("display: waited %ld ms for display status\n",
            ticks_to_msecs(get_ticks() - status_start));
+#else
+    printf("display: waited %d ms for display status\n", (retries - 1) * DISPLAY_STATUS_DELAY);
+#endif
     if (ret < 0) {
         printf("display: failed to get display status\n");
         return 0;
