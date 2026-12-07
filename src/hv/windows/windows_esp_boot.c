@@ -9,6 +9,7 @@
 #include "windows_esp_boot.h"
 #include "adt.h"
 #include "cpufreq.h"
+#include "exception.h"
 #include "fb.h"
 #include "heapblock.h"
 #include "hv.h"
@@ -16,6 +17,7 @@
 #include "hv_ahci_nvme.h"
 #include "hv_logstrip.h"
 #include "iodev.h"
+#include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
 #include "pmu_counter.h"
@@ -131,6 +133,134 @@ static void unmap_adt_node_regs(const char *path)
     }
 }
 
+/*
+ * The GPU firmware iBoot loaded: the primary's (gfx-asc) __TEXT followed by the secondary's
+ * (gfx1-asc), measured as Linux's asahi fwid does (both TEXTs, with the GKTS/ECAP entropy
+ * payloads and the ranges iBoot fills per boot zeroed). The result goes to Mu as
+ * /chosen/aura,windows-gpu-fw-v1, so the Windows GPU device is published only for a build
+ * whose tables the driver carries.
+ */
+struct windows_gpu_fw {
+    u32 build; /* J815_GPU_FW_* when the digest matched, 0 when it did not */
+    u32 text_size;
+    u64 text_phys;
+    u8 digest[32];
+} PACKED;
+
+#define J815_GPU_FW_26B123 0x0026b123
+
+static const struct {
+    u32 build;
+    u32 text_size;
+    u32 entropy[2][2];
+    u32 fill[8][2];
+    u8 sha[32];
+} j815_gpu_fw_builds[] = {
+    {J815_GPU_FW_26B123,
+     0x9c000,
+     {{0x49d54, 0x49e37}, {0x997e4, 0x998c7}},
+     {{0x224, 4},
+      {0x23c, 8},
+      {0x49614, 0x740},
+      {0x49d54, 0x231},
+      {0x50224, 4},
+      {0x5023c, 8},
+      {0x990a4, 0x740},
+      {0x997e4, 0x231}},
+     {0xe3, 0xab, 0x32, 0x7b, 0x73, 0x1b, 0xf2, 0xf1, 0x74, 0x9b, 0x04,
+      0x44, 0x1f, 0x5c, 0xb5, 0xab, 0xfc, 0x23, 0xf3, 0x41, 0xc3, 0x99,
+      0x72, 0x8e, 0x2c, 0xb4, 0x6f, 0x68, 0xb1, 0x7a, 0x39, 0xb9}},
+};
+
+extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
+
+/* A role's __TEXT from its ASC node's first segment-ranges entry, named __TEXT. */
+static bool windows_gpu_text(const char *path, u64 *phys, u32 *size)
+{
+    int node = adt_path_offset(adt, path);
+    u32 len = 0;
+    const struct adt_segment_ranges *seg =
+        node < 0 ? NULL : adt_getprop(adt, node, "segment-ranges", &len);
+    if (!seg || len < sizeof(*seg) || len % sizeof(*seg))
+        return false;
+    const char *names = adt_getprop(adt, node, "segment-names", &len);
+    if (!names || len < 6 || memcmp(names, "__TEXT", 6) || (len > 6 && names[6] != ';'))
+        return false;
+    *phys = seg[0].phys;
+    *size = seg[0].size;
+    return *phys && *size && !(*phys & (SZ_16K - 1));
+}
+
+/* Returns false when the firmware cannot be measured (fw is then not published). */
+static bool windows_gpu_fw_measure(struct windows_gpu_fw *fw)
+{
+    u64 gfx, gfx1;
+    u32 gfx_size, gfx1_size;
+
+    memset(fw, 0, sizeof(*fw));
+    if (!windows_gpu_text("/arm-io/gfx-asc", &gfx, &gfx_size) ||
+        !windows_gpu_text("/arm-io/gfx1-asc", &gfx1, &gfx1_size) || gfx1 != gfx + gfx_size ||
+        gfx_size + gfx1_size < gfx_size) {
+        printf("WIN-ESP: GPU firmware: no contiguous gfx/gfx1 __TEXT in the ADT\n");
+        return false;
+    }
+    fw->text_phys = gfx;
+    fw->text_size = gfx_size + gfx1_size;
+
+    u8 *copy = malloc(fw->text_size);
+    if (!copy) {
+        printf("WIN-ESP: GPU firmware: no memory for a 0x%x byte copy\n", fw->text_size);
+        return false;
+    }
+    enum exc_guard_t guard = exc_guard;
+    int faults = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    memcpy(copy, (const void *)gfx, fw->text_size);
+    exc_guard = guard;
+    if (exc_count != faults) {
+        printf("WIN-ESP: GPU firmware: __TEXT 0x%lx+0x%x faulted\n", gfx, fw->text_size);
+        free(copy);
+        return false;
+    }
+
+    /* Without a known build, the plain digest is still published for the log. */
+    aura_sha256(copy, fw->text_size, fw->digest);
+    for (size_t b = 0; b < ARRAY_SIZE(j815_gpu_fw_builds); b++) {
+        const typeof(j815_gpu_fw_builds[0]) *k = &j815_gpu_fw_builds[b];
+        static const char tags[2][4] = {"GKTS", "ECAP"};
+        bool records = k->text_size == fw->text_size;
+
+        for (int r = 0; records && r < 2; r++)
+            for (int t = 0; records && t < 2; t++) {
+                u32 off = k->entropy[r][t];
+                records = off + 16 <= fw->text_size && !memcmp(copy + off, tags[t], 4) &&
+                          copy[off + 4] == 8 && !copy[off + 5] && !copy[off + 6] &&
+                          !copy[off + 7];
+            }
+        if (!records)
+            continue;
+        for (int r = 0; r < 2; r++)
+            for (int t = 0; t < 2; t++)
+                memset(copy + k->entropy[r][t] + 8, 0, 8);
+        for (int i = 0; i < 8; i++)
+            if (k->fill[i][0] + k->fill[i][1] <= fw->text_size)
+                memset(copy + k->fill[i][0], 0, k->fill[i][1]);
+        aura_sha256(copy, fw->text_size, fw->digest);
+        if (!memcmp(fw->digest, k->sha, sizeof(fw->digest))) {
+            fw->build = k->build;
+            break;
+        }
+    }
+    free(copy);
+
+    printf("WIN-ESP: GPU firmware __TEXT 0x%lx+0x%x build 0x%x, digest ", fw->text_phys,
+           fw->text_size, fw->build);
+    for (int i = 0; i < 32; i++)
+        printf("%02x", fw->digest[i]);
+    printf("\n");
+    return true;
+}
+
 void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
 {
     fb_set_active(true);
@@ -171,6 +301,9 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
     bool n1_ok = (n1_rc == 0);
     printf("WIN-ESP: Centauri N1 handoff: %s (rc=%d)\n",
            n1_ok ? "acquired" : "skipped (non-fatal)", n1_rc);
+
+    struct windows_gpu_fw gpu_fw;
+    bool gpu_fw_ok = windows_gpu_fw_measure(&gpu_fw);
 
     /* Place guest RAM cleanly above Aura's heap, BGRA FB shadow, bounce pool, and MTP staging [0x10020000000, +2M). */
     u64 hw = heapblock_high_water();
@@ -330,6 +463,10 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
         adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen", "aura,windows-n1-v1", n1_desc,
                               sizeof(n1_desc));
     }
+    if (gpu_fw_ok &&
+        !adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen", "aura,windows-gpu-fw-v1",
+                               &gpu_fw, sizeof(gpu_fw)))
+        printf("WIN-ESP: failed to insert /chosen/aura,windows-gpu-fw-v1\n");
 
     u64 new_dt[2] = {adt_base, ALIGN_UP(gadt_size, SZ_16K)};
     adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen/memory-map", "DeviceTree", new_dt,
