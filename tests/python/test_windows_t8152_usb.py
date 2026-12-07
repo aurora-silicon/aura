@@ -1223,9 +1223,13 @@ def test_handshake_layout_and_refusals():
     plan = w.AhciPlan(window_base=ram[0], window_top=0x10300000000, store_base=ram[1],
                       disk_bytes=0x40000000)
     assert w.usb_handshake((1,), *ram, ram, plan) == value
+    val3 = w.usb_handshake((3,), *ram, ram, plan)
+    assert struct.unpack("<IIQQQQ", val3) == (0x8, 997, 0x412430000, 0x8000, *ram)
+    val13 = w.usb_handshake((1, 3), *ram, ram, plan)
+    assert struct.unpack("<IIQQQQ", val13) == (0xA, 995, 0x40A430000, 0x8000, *ram)
     bad = [
-        (((3,), *ram, ram, None), "usb-drd1 only"),
-        (((1, 3), *ram, ram, None), "usb-drd1 only"),
+        (((), *ram, ram, None), "drd1, drd3, or drd1\\+drd3"),
+        (((1, 3), 0x41242C000, 0x41243C000, (0x41242C000, 0x41243C000), None), "xHCI"),
         (((1,), (1 << 64) - 1, ram[1], ram, None), "nothing is attached"),
         (((1,), ram[0] + 0x1000, ram[1], (ram[0] + 0x1000, ram[1]), None), "16 KiB"),
         (((1,), ram[0], ram[0], (ram[0], ram[0]), None), "empty"),

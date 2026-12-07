@@ -69,7 +69,7 @@ void tp_config_default(struct tp_config *c)
     c->tap_travel_um = 1500;
     c->tap_key_quiet_ms = 300;
     c->click_settle_ms = 40;
-    c->palm_major = 0;
+    c->palm_major = 2200;
     c->tap = true;
     c->natural = false;
 }
@@ -219,12 +219,14 @@ static void match(struct tp_state *s, struct tp_contact *cur, u32 n, s32 *from)
         cur[bi].slot = s->prev[bj].slot;
         cur[bi].x0 = s->prev[bj].x0;
         cur[bi].y0 = s->prev[bj].y0;
+        cur[bi].dwt_suppressed = s->prev[bj].dwt_suppressed;
     }
     for (u32 i = 0; i < n; i++)
         if (from[i] < 0) {
             cur[i].slot = s->next_slot++;
             cur[i].x0 = cur[i].x;
             cur[i].y0 = cur[i].y;
+            cur[i].dwt_suppressed = false;
         }
 }
 
@@ -292,9 +294,11 @@ int tp_frame(struct tp_state *s, const u8 *p, u32 len, u64 now, struct tp_report
     for (u32 i = 0; i < count; i++) {
         const u8 *r = p + TP_HDR_LEN + i * TP_REC_LEN;
         u32 touch = u16le(r + TP_REC_TOUCH);
+        u32 tool = u16le(r + TP_REC_TOOL);
         if (!touch)
             continue;
-        if (s->cfg.palm_major && touch > s->cfg.palm_major) {
+        if (s->cfg.palm_major &&
+            (touch > s->cfg.palm_major || tool > (u32)s->cfg.palm_major * 3u / 2u)) {
             s->palms++;
             continue;
         }
@@ -309,6 +313,23 @@ int tp_frame(struct tp_state *s, const u8 *p, u32 len, u64 now, struct tp_report
 
     /* The physical click: the button is chosen when it starts and kept until it ends. */
     bool phys = p[TP_HDR_BUTTON] & 1;
+    bool typing_quiet = s->key_seen && s->cfg.tap_key_quiet_ms &&
+                        (now < s->last_key ||
+                         now - s->last_key < (u64)s->cfg.tap_key_quiet_ms * 1000);
+    for (u32 i = 0; i < n; i++) {
+        if (phys) {
+            cur[i].dwt_suppressed = false;
+        } else if (from[i] < 0 && typing_quiet) {
+            cur[i].dwt_suppressed = true;
+            s->dwt_suppressed++;
+        } else if (cur[i].dwt_suppressed && !typing_quiet) {
+            /* Release DWT suppression once typing stopped and the finger makes a deliberate move. */
+            u32 t = mag(to_um(cur[i].x - cur[i].x0, s->res_x),
+                        to_um(cur[i].y - cur[i].y0, s->res_y));
+            if (t >= 12000u)
+                cur[i].dwt_suppressed = false;
+        }
+    }
     if (phys && !s->phys) {
         s->buttons = n >= 2 ? TP_BTN_RIGHT : TP_BTN_LEFT;
         s->clicks++;
@@ -346,7 +367,7 @@ int tp_frame(struct tp_state *s, const u8 *p, u32 len, u64 now, struct tp_report
             s32 bx = 0, by = 0;
             bool found = false;
             for (u32 i = 0; i < n; i++) {
-                if (from[i] < 0)
+                if (from[i] < 0 || cur[i].dwt_suppressed)
                     continue;
                 s32 mx = cur[i].x - s->prev[from[i]].x, my = cur[i].y - s->prev[from[i]].y;
                 u32 m = mag(mx, my);
@@ -359,7 +380,8 @@ int tp_frame(struct tp_state *s, const u8 *p, u32 len, u64 now, struct tp_report
             }
             if (found && now >= s->settle_until)
                 motion(s, bx, by, dt, &dx, &dy);
-        } else if (n == 2 && from[0] >= 0 && from[1] >= 0) {
+        } else if (n == 2 && from[0] >= 0 && from[1] >= 0 && !cur[0].dwt_suppressed &&
+                   !cur[1].dwt_suppressed) {
             s32 ax = to_um(cur[0].x - s->prev[from[0]].x, s->res_x);
             s32 ay = to_um(cur[0].y - s->prev[from[0]].y, s->res_y);
             s32 bx = to_um(cur[1].x - s->prev[from[1]].x, s->res_x);

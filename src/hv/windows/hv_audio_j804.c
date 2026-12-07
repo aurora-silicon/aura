@@ -285,6 +285,39 @@ static int audio_map_dart_sbr(u64 arena_pa, u64 arena_size)
     return 0;
 }
 
+static u32 le32_unaligned(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static bool extract_aop_loc0_cal(int node, const char *prop_name, struct j804_aop_cal_slot *out)
+{
+    u32 prop_len = 0;
+    const u8 *prop = adt_getprop(adt, node, prop_name, &prop_len);
+    if (!prop || prop_len < 4 || prop[3] != 1U)
+        return false;
+
+    u32 count = prop[2];
+    u32 at = 4U;
+    for (u32 i = 0; i < count; i++) {
+        if (at + 8U > prop_len)
+            return false;
+        u32 loc = le32_unaligned(prop + at);
+        u32 len = le32_unaligned(prop + at + 4U);
+        if (len > prop_len - (at + 8U))
+            return false;
+        if (loc == 0U) {
+            if (len == 0U || len > J804_AOP_CAL_MAX_BYTES)
+                return false;
+            memcpy(out->data, prop + at + 8U, len);
+            out->len = len;
+            return true;
+        }
+        at += 8U + len;
+    }
+    return false;
+}
+
 static void audio_populate_adt_metadata(void)
 {
     int spk = adt_path_offset(adt, "/arm-io/i2c3/audio-speaker");
@@ -304,6 +337,34 @@ static void audio_populate_adt_metadata(void)
             audio_handoff.speaker_config_len = len;
         }
     }
+
+    /* Copy AOP accelerometer & gyrometer factory calibration blobs for AppleAopSensors. */
+    static const char *const accel_props[3] = {
+        "accel-range-intr-cal",
+        "accel-nominal-extr-cal",
+        "accel-range-extr-cal",
+    };
+    static const char *const gyro_props[3] = {
+        "gyro-range-intr-cal",
+        "gyro-nominal-extr-cal",
+        "gyro-range-extr-cal",
+    };
+    int accel_node = adt_path_offset(adt, "/arm-io/aop/iop-aop-nub/accel");
+    if (accel_node >= 0) {
+        for (u32 i = 0; i < 3U; i++) {
+            if (extract_aop_loc0_cal(accel_node, accel_props[i], &audio_handoff.accel_cal[i]))
+                audio_handoff.sensor_cal_mask |= (1U << i);
+        }
+    }
+    int gyro_node = adt_path_offset(adt, "/arm-io/aop/iop-aop-nub/gyro");
+    if (gyro_node >= 0) {
+        for (u32 i = 0; i < 3U; i++) {
+            if (extract_aop_loc0_cal(gyro_node, gyro_props[i], &audio_handoff.gyro_cal[i]))
+                audio_handoff.sensor_cal_mask |= (1U << (3U + i));
+        }
+    }
+    if (audio_handoff.sensor_cal_mask != 0U)
+        audio_handoff.flags |= J804_AUDIO_FLAG_SENSOR_CAL_VALID;
 
     /* Sample read-only speaker-id strap GPIOs 166 (bit0) and 192 (bit1). */
     u32 g166 = 0, g192 = 0;

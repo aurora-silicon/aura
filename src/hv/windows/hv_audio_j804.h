@@ -26,10 +26,18 @@ struct exc_info;
 #define J804_AUDIO_HANDOFF_MAGIC   0x5541384AU /* "J8AU" */
 #define J804_AUDIO_HANDOFF_VERSION 1U
 
-#define J804_AUDIO_FLAG_MIC_READY  (1U << 0)
-#define J804_AUDIO_FLAG_JACK_READY (1U << 1)
-#define J804_AUDIO_FLAG_SPKR_READY (1U << 2)
-#define J804_AUDIO_FLAG_BOP_VALID  (1U << 3)
+#define J804_AUDIO_FLAG_MIC_READY        (1U << 0)
+#define J804_AUDIO_FLAG_JACK_READY       (1U << 1)
+#define J804_AUDIO_FLAG_SPKR_READY       (1U << 2)
+#define J804_AUDIO_FLAG_BOP_VALID        (1U << 3)
+#define J804_AUDIO_FLAG_SENSOR_CAL_VALID (1U << 4)
+
+#define J804_AOP_CAL_MAX_BYTES 128U
+
+struct j804_aop_cal_slot {
+    u32 len;
+    u8 data[J804_AOP_CAL_MAX_BYTES];
+};
 
 struct j804_audio_handoff {
     u32 magic;
@@ -48,6 +56,11 @@ struct j804_audio_handoff {
     u32 speaker_config_len;
     u32 reserved0;
     u8 speaker_config[64];
+    /* Appended AOP IMU factory calibration blobs (bits 0..2 accel, 3..5 gyro). */
+    u32 sensor_cal_mask;
+    u32 reserved1;
+    struct j804_aop_cal_slot accel_cal[3];
+    struct j804_aop_cal_slot gyro_cal[3];
 };
 
 int hv_audio_j804_prepare(void);

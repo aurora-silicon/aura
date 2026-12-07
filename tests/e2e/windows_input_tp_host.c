@@ -523,6 +523,52 @@ static void t12_palms(void)
     struct finger lifted = {f[0].x, 0, -1};              /* touch major 0: not touching */
     feed(&lifted, 1, false, 8000);
     CHECK(S.n_prev == 0);
+
+    /* Default config enables palm rejection (palm_major=2200) and rejects high tool_major too. */
+    fresh(NULL);
+    CHECK(S.cfg.palm_major == 2200);
+    struct finger def_palm = {0, 0, 3000};
+    feed(&def_palm, 1, false, 8000);
+    CHECK(S.palms == 1 && S.n_prev == 0);
+
+    /* Tool major > 1.5 * palm_major (3300) is rejected even when touch major is below 2200. */
+    struct finger tool_palm = {0, 0, 1200};
+    T += 8000;
+    u32 len = build(&tool_palm, 1, false);
+    u8 *r = frame_buf + TP_HDR_LEN;
+    r[TP_REC_TOOL] = (u8)(3600 & 0xFF);
+    r[TP_REC_TOOL + 1] = (u8)(3600 >> 8);
+    CHECK(tp_frame(&S, frame_buf, len, T, R) == 0 && S.palms == 2 && S.n_prev == 0);
+
+    /* Disable-while-typing (DWT): a new touch during typing suppresses cursor motion,
+     * while an already-down finger (e.g. WASD + trackpad) keeps moving, and a physical click
+     * immediately overrides suppression. */
+    fresh(NULL);
+    tp_note_key(&S, T);
+    struct finger brush = {0, 0, 0};
+    feed(&brush, 1, false, 50000); /* lands 50 ms after keypress -> DWT suppressed */
+    CHECK(S.dwt_suppressed == 1);
+    for (int i = 0; i < 5; i++) {
+        brush.x += 95;
+        feed(&brush, 1, false, 8000);
+    }
+    CHECK(sum_dx == 0 && sum_dy == 0);
+    /* Physical click overrides DWT immediately. */
+    feed(&brush, 1, true, 8000);
+    brush.x += 190;
+    feed(&brush, 1, true, 50000);
+    CHECK(sum_dx > 0 && S.buttons == TP_BTN_LEFT);
+    feed(&brush, 1, false, 8000);
+    lift();
+
+    /* Already-down finger before a keypress continues moving uninterrupted. */
+    fresh(NULL);
+    struct finger aim = {0, 0, 0};
+    feed(&aim, 1, false, 8000);
+    tp_note_key(&S, T);
+    aim.x += 190;
+    feed(&aim, 1, false, 8000);
+    CHECK(sum_dx > 0 && S.dwt_suppressed == 0);
     case_result("palms", before, NULL);
 }
 

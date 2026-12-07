@@ -686,9 +686,11 @@ def usb_handshake(ports, dma_base, dma_top, guest_ram, ahci_plan=None):
     """/chosen/aura,windows-usb-v1 for Mu's J804XhciAcpiDxe, written only after ATTACH returned
     0.  dma_base/dma_top are the window the resident's DART actually maps (STATUS 10/11); they
     must equal the guest RAM window the launcher configured, be 16 KiB aligned, non-empty, clear
-    of the xHCI window and of the AHCI store.  Mu re-checks all of it and fails closed."""
-    require(tuple(ports) == (1,), "Mu's v1 USB handshake describes usb-drd1 only (mask 0x2); "
-            f"--windows-usb {usb_spelling(tuple(ports))} has no Mu build")
+    of every enabled xHCI window and of the AHCI store.  Mu re-checks all of it and fails closed."""
+    ports_tuple = tuple(sorted(ports))
+    require(ports_tuple in ((1,), (3,), (1, 3)),
+            f"Mu's v1 USB handshake supports drd1, drd3, or drd1+drd3; got "
+            f"--windows-usb {usb_spelling(ports_tuple)}")
     for name, value in (("base", dma_base), ("top", dma_top)):
         require(isinstance(value, int) and 0 <= value < 1 << 64 and value != (1 << 64) - 1,
                 f"the resident reported no DART window {name} ({value!r}): nothing is attached")
@@ -698,16 +700,19 @@ def usb_handshake(ports, dma_base, dma_top, guest_ram, ahci_plan=None):
     require((dma_base, dma_top) == tuple(guest_ram),
             f"the resident's DART window [{dma_base:#x}, {dma_top:#x}) is not the guest RAM "
             f"window [{guest_ram[0]:#x}, {guest_ram[1]:#x}) the launcher configured")
-    xhci, size = USB_XHCI[1], USB_XHCI_SIZE
-    require(dma_top <= xhci or xhci + size <= dma_base, "the DART window overlaps the xHCI "
-            "registers")
+    size = USB_XHCI_SIZE
+    for port in ports_tuple:
+        xhci_p = USB_XHCI[port]
+        require(dma_top <= xhci_p or xhci_p + size <= dma_base,
+                f"the DART window overlaps the usb-drd{port} xHCI registers")
     if ahci_plan is not None:
         store = (ahci_plan.store_base, ahci_plan.window_top)
         require(dma_top <= store[0] or store[1] <= dma_base,
                 f"the DART window [{dma_base:#x}, {dma_top:#x}) reaches the AHCI store "
                 f"[{store[0]:#x}, {store[1]:#x}): the store must never be DMA-reachable")
-    value = struct.pack(USB_HANDSHAKE_FORMAT, usb_port_mask(ports), USB_GSIV[1], xhci, size,
-                        dma_base, dma_top)
+    primary = 1 if 1 in ports_tuple else 3
+    value = struct.pack(USB_HANDSHAKE_FORMAT, usb_port_mask(ports_tuple), USB_GSIV[primary],
+                        USB_XHCI[primary], size, dma_base, dma_top)
     assert len(value) == USB_HANDSHAKE_SIZE
     return value
 
@@ -1115,7 +1120,7 @@ class TpOptions:
     tap_travel_mm: float = 1.5
     tap_key_quiet_ms: int = 300
     click_settle_ms: int = 40
-    palm_major: int = 0        # 0: off
+    palm_major: int = 2200     # 0: off
 
 
 def input_params(payload, iface_off, opts=TpOptions()):
