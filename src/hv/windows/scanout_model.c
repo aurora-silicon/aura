@@ -25,6 +25,13 @@ void scanout_model_init(struct scanout_model *m, u32 width, u32 height, u64 shad
     m->shadow = shadow;
     m->shadow_stride = shadow_stride;
     m->refresh_mhz = refresh_mhz ? refresh_mhz : SCANOUT_DEFAULT_MHZ;
+    m->vrr_min_mhz = SCANOUT_VRR_DEFAULT_MIN_MHZ;
+    m->vrr_max_mhz = m->refresh_mhz > SCANOUT_VRR_DEFAULT_MAX_MHZ ? m->refresh_mhz
+                                                                  : SCANOUT_VRR_DEFAULT_MAX_MHZ;
+    m->hdr_ctrl = 0;
+    m->hdr_max_nits = 1600u;
+    m->hdr_max_fall = 1000u;
+    m->hdr_min_mlnits = 10u;
     m->freq = freq;
     m->range_ok = range_ok;
     m->range_ctx = range_ctx;
@@ -32,15 +39,17 @@ void scanout_model_init(struct scanout_model *m, u32 width, u32 height, u64 shad
 
 u64 scanout_model_edge(const struct scanout_model *m, u64 n)
 {
-    /* epoch + n * F / mhz with F = freq * 1000, split so no product overflows for any n a
-     * session reaches (n * r < n * mhz). */
+    /* epoch + dn * F / mhz with F = freq * 1000, split so no product overflows for any n a
+     * session reaches (dn * r < dn * mhz). */
+    u64 dn = n >= m->epoch_base ? n - m->epoch_base : 0;
     u64 f = edge_scale(m), q = f / m->refresh_mhz, r = f % m->refresh_mhz;
-    return m->epoch + n * q + (n * r) / m->refresh_mhz;
+    return m->epoch + dn * q + (dn * r) / m->refresh_mhz;
 }
 
 void scanout_model_start(struct scanout_model *m, u64 now)
 {
     m->epoch = now;
+    m->epoch_base = 0;
     m->vblank_count = 0;
     m->next_edge = scanout_model_edge(m, 1);
     m->started = true;
@@ -49,12 +58,13 @@ void scanout_model_start(struct scanout_model *m, u64 now)
 static u64 edges_by(const struct scanout_model *m, u64 now)
 {
     if (now < m->epoch)
-        return 0;
+        return m->epoch_base;
     u64 f = edge_scale(m), el = now - m->epoch;
-    u64 n = (el / f) * m->refresh_mhz + ((el % f) * m->refresh_mhz) / f;
+    u64 dn = (el / f) * m->refresh_mhz + ((el % f) * m->refresh_mhz) / f;
+    u64 n = m->epoch_base + dn;
     while (scanout_model_edge(m, n + 1) <= now)
         n++;
-    while (n && scanout_model_edge(m, n) > now)
+    while (n > m->epoch_base && scanout_model_edge(m, n) > now)
         n--;
     return n;
 }
@@ -160,7 +170,8 @@ static u32 check_flip(struct scanout_model *m, u32 cookie, struct scanout_frame 
         return SCANOUT_ERR_COOKIE;
     if (m->pending_valid)
         return SCANOUT_ERR_BUSY;
-    if (m->flip_format != SCANOUT_FMT_BGRA8888 && m->flip_format != SCANOUT_FMT_A2R10G10B10)
+    if (m->flip_format != SCANOUT_FMT_BGRA8888 && m->flip_format != SCANOUT_FMT_A2R10G10B10 &&
+        m->flip_format != SCANOUT_FMT_A2B10G10R10)
         return SCANOUT_ERR_FORMAT;
     u32 stride = m->flip_stride;
     if (stride < m->width * 4 || stride > 65536 || (stride & 63))
@@ -262,6 +273,20 @@ static u32 read32(const struct scanout_model *m, u32 o)
             return (u32)m->vblank_time;
         case SCANOUT_VBLANK_TIME_HI:
             return (u32)(m->vblank_time >> 32);
+        case SCANOUT_EXT_FEATURES:
+            return SCANOUT_EXT_FEATURES_V1;
+        case SCANOUT_VRR_MIN_MHZ:
+            return m->vrr_min_mhz;
+        case SCANOUT_VRR_MAX_MHZ:
+            return m->vrr_max_mhz;
+        case SCANOUT_HDR_CTRL:
+            return m->hdr_ctrl;
+        case SCANOUT_HDR_MAX_NITS:
+            return m->hdr_max_nits;
+        case SCANOUT_HDR_MAX_FALL:
+            return m->hdr_max_fall;
+        case SCANOUT_HDR_MIN_MLNITS:
+            return m->hdr_min_mlnits;
         case SCANOUT_FLIP_ADDR_LO:
             return (u32)m->flip_addr;
         case SCANOUT_FLIP_ADDR_HI:
@@ -301,6 +326,32 @@ static void write32(struct scanout_model *m, u32 o, u32 v)
             break;
         case SCANOUT_STATUS:
             m->status &= ~(v & SCANOUT_ST_W1C);
+            break;
+        case SCANOUT_REFRESH_MHZ:
+            if (v >= m->vrr_min_mhz && v <= m->vrr_max_mhz && v != m->refresh_mhz) {
+                if (m->started) {
+                    m->epoch = scanout_model_edge(m, m->vblank_count);
+                    m->epoch_base = m->vblank_count;
+                }
+                m->refresh_mhz = v;
+                if (m->started)
+                    m->next_edge = scanout_model_edge(m, m->vblank_count + 1);
+            }
+            break;
+        case SCANOUT_HDR_CTRL:
+            m->hdr_ctrl = v & SCANOUT_HDR_CTRL_MASK;
+            break;
+        case SCANOUT_HDR_MAX_NITS:
+            if (v >= 100u && v <= 10000u)
+                m->hdr_max_nits = v;
+            break;
+        case SCANOUT_HDR_MAX_FALL:
+            if (v >= 100u && v <= 10000u)
+                m->hdr_max_fall = v;
+            break;
+        case SCANOUT_HDR_MIN_MLNITS:
+            if (v <= 100000u)
+                m->hdr_min_mlnits = v;
             break;
         case SCANOUT_FLIP_ADDR_LO:
             m->flip_addr = (m->flip_addr & ~0xffffffffUL) | v;
@@ -403,6 +454,23 @@ void scanout_model_band_done(struct scanout_model *m, u32 gen, u32 rows)
         m->slot = SCANOUT_COPIED;
 }
 
+static inline u64 scanout_bgra2_to_x2r10(u64 p)
+{
+    return ((p & 0x000000ff000000ffULL) << 2) | ((p & 0x0000ff000000ff00ULL) << 4) |
+           ((p & 0x00ff000000ff0000ULL) << 6);
+}
+
+static inline u32 scanout_abgr10_to_x2r10(u32 p)
+{
+    return ((p & 0x3ffu) << 20) | (p & 0xffc00u) | ((p >> 20) & 0x3ffu);
+}
+
+static inline u64 scanout_abgr10x2_to_x2r10(u64 p)
+{
+    return ((p & 0x000003ff000003ffULL) << 20) | (p & 0x000ffc00000ffc00ULL) |
+           ((p & 0x3ff000003ff00000ULL) >> 20);
+}
+
 void scanout_copy_band(u32 *dst, u32 dst_stride_px, const struct scanout_band *b)
 {
     u32 w = b->x1 - b->x0;
@@ -411,8 +479,45 @@ void scanout_copy_band(u32 *dst, u32 dst_stride_px, const struct scanout_band *b
         u32 *d = dst + (u64)y * dst_stride_px + b->x0;
         if (b->format == SCANOUT_FMT_A2R10G10B10) {
             memcpy(d, s, (size_t)w * 4);
+        } else if (b->format == SCANOUT_FMT_A2B10G10R10) {
+            u32 x = 0;
+            if (!(((uintptr_t)s | (uintptr_t)d) & 7)) {
+                const u64 *s64 = (const u64 *)s;
+                u64 *d64 = (u64 *)d;
+                u32 pairs = w >> 1;
+                u32 i = 0;
+                for (; i + 4 <= pairs; i += 4) {
+                    __builtin_prefetch(s64 + i + 16, 0, 0);
+                    d64[i + 0] = scanout_abgr10x2_to_x2r10(s64[i + 0]);
+                    d64[i + 1] = scanout_abgr10x2_to_x2r10(s64[i + 1]);
+                    d64[i + 2] = scanout_abgr10x2_to_x2r10(s64[i + 2]);
+                    d64[i + 3] = scanout_abgr10x2_to_x2r10(s64[i + 3]);
+                }
+                for (; i < pairs; i++)
+                    d64[i] = scanout_abgr10x2_to_x2r10(s64[i]);
+                x = pairs << 1;
+            }
+            for (; x < w; x++)
+                d[x] = scanout_abgr10_to_x2r10(s[x]);
         } else {
-            for (u32 x = 0; x < w; x++)
+            u32 x = 0;
+            if (!(((uintptr_t)s | (uintptr_t)d) & 7)) {
+                const u64 *s64 = (const u64 *)s;
+                u64 *d64 = (u64 *)d;
+                u32 pairs = w >> 1;
+                u32 i = 0;
+                for (; i + 4 <= pairs; i += 4) {
+                    __builtin_prefetch(s64 + i + 16, 0, 0);
+                    d64[i + 0] = scanout_bgra2_to_x2r10(s64[i + 0]);
+                    d64[i + 1] = scanout_bgra2_to_x2r10(s64[i + 1]);
+                    d64[i + 2] = scanout_bgra2_to_x2r10(s64[i + 2]);
+                    d64[i + 3] = scanout_bgra2_to_x2r10(s64[i + 3]);
+                }
+                for (; i < pairs; i++)
+                    d64[i] = scanout_bgra2_to_x2r10(s64[i]);
+                x = pairs << 1;
+            }
+            for (; x < w; x++)
                 d[x] = scanout_bgra_to_x2r10(s[x]);
         }
     }

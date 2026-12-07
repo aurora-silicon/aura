@@ -15,7 +15,9 @@
 #include "gxf.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
+#include "hv_cppc.h"
 #include "hv_platform.h"
+#include "hv_power.h"
 #include "hv_scanout.h"
 #include "malloc.h"
 #include "memory.h"
@@ -1351,6 +1353,10 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_ahci_guest_entered();
     hv_input_guest_entered();
     hv_scanout_guest_entered();
+    /* T8152 CPPC: raise E/P/M clusters to full clocks and hook the dynamic DVFS page. */
+    hv_cppc_guest_entered();
+    /* T8152 SMC Power: hook battery/AC + keyboard backlight page and sample SMC. */
+    hv_power_guest_entered();
     hv_fatal_armed = caps->arm_hv_fatal;
     if (caps->preferred_tick_cpu >= 0 && hv_tick_cpu_req == -1 &&
         boot_cpu_idx != caps->preferred_tick_cpu && smp_is_alive(caps->preferred_tick_cpu)) {
@@ -1397,6 +1403,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_ahci_guest_exited(status);
     hv_input_guest_exited(status);
     hv_scanout_guest_exited(status);
+    hv_power_guest_exited();
     return status;
 }
 
@@ -1915,8 +1922,17 @@ void hv_arm_wfi_wake(void)
         hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, hv_wfi_wake_interval));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
-        hv_host_timer_write_tval(hv_wfi_wake_interval);
-        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+        /* Never postpone an earlier armed host tick (e.g. T8152's 5 kHz scanout tick
+         * on the tick-owner CPU, where hv_tick_interval < hv_wfi_wake_interval).
+         * Unconditionally writing hv_wfi_wake_interval (1 ms) on every guest WFI
+         * starved hv_tick() -> hv_scanout_tick() to ~0.5-1 Hz whenever the tick CPU
+         * took short WFIs (< 1 ms), dropping guest vblank/scanout delivery to ~0.5 FPS. */
+        u64 ctl = mrs(CNTP_CTL_EL0);
+        s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
+        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)hv_wfi_wake_interval) {
+            hv_host_timer_write_tval(hv_wfi_wake_interval);
+            hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+        }
     }
 }
 
@@ -2192,6 +2208,7 @@ void hv_tick(struct exc_info *ctx)
      * I1: first the MTP keyboard's service (1 ms floor; the WFI path does the same).
      */
     hv_input_poll();
+    hv_power_poll();
     hv_fatal_stage(HV_FATAL_STAGE_DONE);
     if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());

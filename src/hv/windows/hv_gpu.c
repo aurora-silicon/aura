@@ -98,12 +98,16 @@ static bool uat_ready;
 #define psd_write32 hv_gpu_host_write32
 #define psd_delay   hv_gpu_host_delay
 #define marker_read hv_gpu_host_marker_read
+#define bhl_release()   ((void)0)
+#define bhl_reacquire() ((void)0)
 static const u64 *uat_page(u64 pa, void *arg)
 {
     (void)arg;
     return hv_gpu_host_uat_page(pa);
 }
 #else
+#define bhl_release()   hv_bhl_release_for_slow_op()
+#define bhl_reacquire() hv_bhl_reacquire_for_slow_op()
 /*
  * A forwarded access, with aura's guarded MMIO (a fault returns false instead of taking the
  * carrier down).  Outside a hook (POWER's verification reads) there is no guest context.
@@ -151,13 +155,13 @@ static bool gpu_read_text(u64 phys, void *buf, u64 size)
 /*
  * One 16 KiB page of GPU page tables, coherent with what the guest (write-combined pool, or
  * write-back plus clean) and the firmware wrote.  Only RAM aura maps, outside every unmapped
- * carve-out, and only after a guarded read proved the page is mapped at EL2 (a cache maintenance
- * operation on an unmapped page would fault unguarded).  The callers only ask for pages of the
- * pool and the two page-table regions.
+ * carve-out, and only after mmu_probe_attr proved the page is mapped at EL2 (a cache maintenance
+ * operation on an unmapped page would fault unguarded; mmu_probe_attr uses AT S1E2R without
+ * touching global exception-guard state, so this is safe outside bhl).  The callers only ask for
+ * pages of the pool and the two page-table regions.
  */
 static const u64 *uat_page(u64 pa, void *arg)
 {
-    static struct exc_info scratch;
     (void)arg;
     if (pa & (GPU_T8152_PAGE - 1) || pa < ram_base || pa - ram_base >= mem_size_actual ||
         mem_size_actual - (pa - ram_base) < GPU_T8152_PAGE)
@@ -166,8 +170,7 @@ static const u64 *uat_page(u64 pa, void *arg)
         if (pa < mcc_carveouts[i].base + mcc_carveouts[i].size &&
             mcc_carveouts[i].base < pa + GPU_T8152_PAGE)
             return NULL;
-    u64 v[2];
-    if (!hv_pa_read(&scratch, pa, v, 3))
+    if (mmu_probe_attr(pa) < 0)
         return NULL;
     sysop("dsb sy");
     dc_civac_range((void *)pa, GPU_T8152_PAGE);
@@ -956,17 +959,28 @@ static void uat_print(const char *when, const struct gpu_uat_report *rep, bool f
 }
 
 /* One audit against the PROBE baseline; the report stays readable through STATUS. */
-static u32 uat_check(const char *when, bool force_print)
+static void uat_check_locked(struct gpu_uat_report *out)
 {
     static const struct gpu_uat_ops ops = {uat_page, NULL};
+    if (!uat_ready) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    gpu_uat_audit(&uat_scope, &ops, &uat_base, NULL, &uat_last);
+    __atomic_add_fetch(&uat_audits, 1, __ATOMIC_RELAXED);
+    if (uat_last.fresh > uat_fresh_max)
+        __atomic_store_n(&uat_fresh_max, uat_last.fresh, __ATOMIC_RELAXED);
+    *out = uat_last;
+}
+
+static u32 uat_check(const char *when, bool force_print)
+{
+    struct gpu_uat_report rep;
     if (!uat_ready)
         return 0;
-    gpu_uat_audit(&uat_scope, &ops, &uat_base, NULL, &uat_last);
-    uat_audits++;
-    if (uat_last.fresh > uat_fresh_max)
-        uat_fresh_max = uat_last.fresh;
-    uat_print(when, &uat_last, force_print || uat_last.fresh);
-    return uat_last.fresh;
+    uat_check_locked(&rep);
+    uat_print(when, &rep, force_print || rep.fresh);
+    return rep.fresh;
 }
 
 /* ---- G1: PROBE (mediated forwarding) ------------------------------------------------------- */
@@ -1042,7 +1056,7 @@ static void count_message(u64 addr, const u64 *val, bool write, int width)
  * reached the firmware yet; any other message: none in a table the guest can write, which is
  * the pool, the context table and every fw-rw region PROBE maps read-write).
  */
-static bool g2_allow_tx(u32 role, const u64 *val)
+static bool g2_check_policy(u32 role, const u64 *val)
 {
     u32 kind = gpu_t8152_msg_kind(val[1], val[0]);
     const char *who = role ? "GFX1" : "GFX";
@@ -1070,19 +1084,34 @@ static bool g2_allow_tx(u32 role, const u64 *val)
                who, val[0]);
         return false;
     }
+    return true;
+}
+
+static void g2_audit_refused(u32 role, const u64 *val, bool ready)
+{
+    const char *who = role ? "GFX1" : "GFX";
+    __atomic_add_fetch(&guard[HV_GPU_G_AUDIT], 1, __ATOMIC_RELAXED);
+    marker_update(GPU_BM_GUARD);
+    printf("HV: GPU: %s TX 0x%016lx refused: %s\n", who, val[0],
+           ready ? "the GPU page tables map outside the pool and the admitted regions" :
+                   "no UAT audit is possible (no memory)");
+}
+
+static bool g2_allow_tx(u32 role, const u64 *val)
+{
+    if (!g2_check_policy(role, val))
+        return false;
     u32 ep = val[1] & 0xff;
     if (ep != GPU_MSG_EP_GFX && ep != GPU_MSG_EP_DOORBELL)
         return true;
+    u32 kind = gpu_t8152_msg_kind(val[1], val[0]);
+    const char *who = role ? "GFX1" : "GFX";
     char when[64];
     snprintf(when, sizeof(when), "before %s %s", who, gpu_msg_kind_name(kind));
     uat_check(when, kind == GPU_MK_INIT);
     bool bad = !uat_ready || (kind == GPU_MK_INIT ? uat_last.fresh : uat_last.fresh_in_pool);
     if (bad) {
-        __atomic_add_fetch(&guard[HV_GPU_G_AUDIT], 1, __ATOMIC_RELAXED);
-        marker_update(GPU_BM_GUARD);
-        printf("HV: GPU: %s TX 0x%016lx refused: %s\n", who, val[0],
-               uat_ready ? "the GPU page tables map outside the pool and the admitted regions" :
-                           "no UAT audit is possible (no memory)");
+        g2_audit_refused(role, val, uat_ready);
         return false;
     }
     return true;
@@ -1114,13 +1143,52 @@ static bool probe_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int
     }
     bool init = false, locked = false;
     if (g2 && act == GPU_P_PASS && gfx_window && write && width == 4) {
-        g2_acquire();
-        locked = true;
-        if (!g2_allow_tx(role, val)) {
-            act = GPU_P_DENY;
-            disp = GPU_A_BLOCKED;
+        u32 kind = gpu_t8152_msg_kind(val[1], val[0]);
+        u32 ep = val[1] & 0xff;
+        if (ctx && kind != GPU_MK_INIT && (ep == GPU_MSG_EP_GFX || ep == GPU_MSG_EP_DOORBELL)) {
+            /*
+             * Hot doorbell/GFX path: drop the global EL2 lock (bhl) during the UAT audit so
+             * other CPUs are not stalled by cache maintenance.  Lock order is strictly bhl ->
+             * g2_lock: release g2_lock before reacquiring bhl.
+             */
+            if (!g2_check_policy(role, val)) {
+                act = GPU_P_DENY;
+                disp = GPU_A_BLOCKED;
+            } else {
+                struct gpu_uat_report rep;
+                bool ready;
+                bhl_release();
+                g2_acquire();
+                ready = uat_ready;
+                uat_check_locked(&rep);
+                g2_release();
+                bhl_reacquire();
+                if (!__atomic_load_n(&forwarding, __ATOMIC_ACQUIRE)) {
+                    act = GPU_P_DENY;
+                    disp = GPU_A_DENIED;
+                } else {
+                    if (ready) {
+                        char when[64];
+                        snprintf(when, sizeof(when), "before %s %s", role ? "GFX1" : "GFX",
+                                 gpu_msg_kind_name(kind));
+                        uat_print(when, &rep, rep.fresh);
+                    }
+                    if (!ready || rep.fresh_in_pool) {
+                        g2_audit_refused(role, val, ready);
+                        act = GPU_P_DENY;
+                        disp = GPU_A_BLOCKED;
+                    }
+                }
+            }
         } else {
-            init = gpu_t8152_msg_kind(val[1], val[0]) == GPU_MK_INIT;
+            g2_acquire();
+            locked = true;
+            if (!g2_allow_tx(role, val)) {
+                act = GPU_P_DENY;
+                disp = GPU_A_BLOCKED;
+            } else {
+                init = kind == GPU_MK_INIT;
+            }
         }
     }
 

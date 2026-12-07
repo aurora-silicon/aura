@@ -92,7 +92,7 @@ static void smc_send(smc_dev_t *smc, u64 message)
     rtkit_send(smc->rtkit, &msg);
 }
 
-static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
+static int smc_cmd_raw(smc_dev_t *smc, u64 message, u64 *reply)
 {
     u8 id = smc->msgid++ & 0xF;
     assert(!smc->outstanding[id]);
@@ -103,9 +103,12 @@ static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
     smc_send(smc, message);
     u64 timeout = smc->timeout_usec ? timeout_calculate(smc->timeout_usec) : 0;
     while (smc->outstanding[id]) {
-        if (smc_work(smc) < 0)
+        if (smc_work(smc) < 0) {
+            smc->outstanding[id] = false;
             return -1;
+        }
         if (timeout && timeout_expired(timeout)) {
+            smc->outstanding[id] = false;
             printf("SMC: smc_cmd[0x%x] timed out\n", id);
             return -1;
         }
@@ -116,11 +119,18 @@ static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
         *reply = result;
     u32 ret = FIELD_GET(SMC_RESULT_RESULT, result);
     if (ret) {
-        printf("SMC: smc_cmd[0x%x] failed: %u\n", id, ret);
         return ret;
     }
 
     return 0;
+}
+
+static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
+{
+    int ret = smc_cmd_raw(smc, message, reply);
+    if (ret > 0)
+        printf("SMC: smc_cmd failed: %u\n", (u32)ret);
+    return ret;
 }
 
 void smc_set_timeout(smc_dev_t *smc, u32 usec)
@@ -233,6 +243,35 @@ int smc_rw_u32(smc_dev_t *smc, u32 key, u32 wvalue, u32 *value)
     if (FIELD_GET(SMC_RESULT_SIZE, reply) != sizeof(*value))
         return -1;
     *value = FIELD_GET(SMC_RESULT_VALUE, reply);
+    return 0;
+}
+
+int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
+{
+    if (!smc || !buf || size == 0 || size > 64)
+        return -1;
+
+    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_READ_KEY);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, size);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
+
+    u64 result = 0;
+    int ret = smc_cmd_raw(smc, msg, &result);
+    if (ret)
+        return ret;
+
+    u32 rsize = FIELD_GET(SMC_RESULT_SIZE, result);
+    if (rsize > size)
+        rsize = size;
+    if (rsize == 0)
+        rsize = size;
+
+    if (size <= 4) {
+        u32 val = FIELD_GET(SMC_RESULT_VALUE, result);
+        memcpy(buf, &val, rsize);
+    } else {
+        memcpy(buf, smc->shmem, rsize);
+    }
     return 0;
 }
 
