@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* Read-only G18G firmware admission (26A428, 26B123); never starts either GPU ASC. */
+/* Read-only G18G firmware admission (26A428, 26B123, 26B7124/26B7131); never starts either GPU ASC.
+ */
 #include "adt.h"
 #include "kboot.h"
 #include "malloc.h"
@@ -143,9 +144,8 @@ int dt_set_gpu_t8152(void *dt)
     int reserved = fdt_path_offset(dt, "/reserved-memory");
     u64 dram, dram_size, width, mode, vm;
     if (gpu < 0 || chosen < 0 || sgx < 0 || defaults < 0 || reserved < 0 || chip_id != T8152 ||
-        board_id != 0x24 || !string_is(sgx, "compatible", "gpu,t8152") ||
-        !number(chosen, "dram-base", &dram) || !number(chosen, "dram-size", &dram_size) ||
-        !dram_size || dram > UINT64_MAX - dram_size ||
+        !string_is(sgx, "compatible", "gpu,t8152") || !number(chosen, "dram-base", &dram) ||
+        !number(chosen, "dram-size", &dram_size) || !dram_size || dram > UINT64_MAX - dram_size ||
         !number(defaults, "uat-vaddr-size", &width) || width != 43 ||
         !number(sgx, "agx-address-space-mgmt-mode", &mode) || mode != 1 ||
         !number(sgx, "rtkit-private-vm-region-base", &vm) || fdt_address_cells(dt, reserved) != 2 ||
