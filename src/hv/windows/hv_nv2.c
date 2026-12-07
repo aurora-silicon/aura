@@ -106,13 +106,15 @@
 #define HFGITR_VMALLE1_ALL (BIT(18) | BIT(28) | BIT(42))
 #define HFGITR_TLBI_EL1_ALL GENMASK(47, 18)
 #define HFGRTR_CCSIDR_EL1  BIT(9)
+#define HFGRTR_CSSELR_EL1  BIT(13)
+#define HFGWTR_CSSELR_EL1  BIT(13)
 #define HFGWTR_SCTLR_EL1   BIT(29)
 #define HFGWTR_VBAR_EL1    BIT(38)
 #define CPTR_GUEST_MASK    (CPTR_E2H_FPEN | CPTR_E2H_SMEN | (3UL << 16) | BIT(28) | BIT(30) | BIT(31))
 
-/* Guest PPIs exposed in J813 MADT/GTDT. */
-#define NV2_PPI_TIMER_P     17U
-#define NV2_PPI_TIMER_V     18U
+/* Guest PPIs exposed in MADT/GTDT (platform-specific EL1 timer PPIs + standard EL2/vGIC PPIs). */
+#define NV2_PPI_TIMER_P     hv_gic_timer_p_intid()
+#define NV2_PPI_TIMER_V     hv_gic_timer_v_intid()
 #define NV2_PPI_VGIC_MAINT  25U
 #define NV2_PPI_TIMER_HYP_P 26U
 #define NV2_PPI_TIMER_HYP_V 28U
@@ -148,6 +150,7 @@ struct hv_nv2_cpu {
 
     /* L1's EL2 timers (stored on hardware CNTP/CNTV_EL02 while L1 runs). */
     u64 l1_tmr[4]; /* P_CTL, P_CVAL, V_CTL, V_CVAL */
+    u64 l1_vmtmr;  /* Saved SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2 on unlocked-sysreg cores */
 
     /* L1's EL1 register file swapped while a child runs. */
     u64 parent[NV2_BANK_WORDS];
@@ -162,10 +165,16 @@ struct hv_nv2_cpu {
     u64 vcptr_nonvhe;
 
     /* Stripped ICH_LR_HW tracking for active L2 hardware list registers. */
+    u32 lr_loaded_mask;
     u32 lr_hw_mask;
     u32 lr_eoi_hidden_mask;
     u16 lr_hw_pintid[NV2_MAX_LRS];
     u64 ich_hcr_masked;
+
+    /* Cached hardware values of slowly-changing EL2 control registers (skip no-op MSRs). */
+    u64 host_midr, host_mpidr;
+    u64 hw_cptr, hw_vpidr, hw_vmpidr, hw_hstr, hw_mdcr;
+    u64 hw_hfgrtr, hw_hfgwtr, hw_hfgitr, hw_hdfgrtr, hw_hdfgwtr, hw_hcrx;
 
     /* Synthetic carrier IMASK hold for L2 timers while PPI 17/18 is active/disabled in L1 GIC. */
     bool l2_p_held;
@@ -185,6 +194,10 @@ struct hv_nv2_cpu {
     bool cached_ctr_valid;
     u64 cached_ctr_vttbr;
     u64 cached_ctr_val;
+
+    /* Virtual CSSELR_EL1 shadowed so hardware CSSELR_EL1 never selects an absent cache. */
+    u64 vcsselr;
+    bool vcsselr_valid;
 
     /* Counters for 1 Hz report. */
     u64 n_eret, n_sysreg, n_entry, n_exit;
@@ -287,12 +300,14 @@ void hv_nv2_init(void)
         memset(hv_nv2_pages[i], 0, SZ_16K);
     }
 
-    hv_shadow_s2_init();
+    /* Shadow Stage-2 pool (48 MiB) is allocated lazily on first L2 VM entry. */
     hv_nv2_capable = true;
     hv_nv2_disarmed = false;
     printf("HV NV2: initialized (LRs=%d, ID_AA64MMFR2=0x%lx, ID_AA64MMFR4=0x%lx)\n",
            hv_nv2_ich_lrs, mrs(SYS_ID_AA64MMFR2_EL1), mrs(SYS_ID_AA64MMFR4_EL1));
 }
+
+static void hv_nv2_ich_lr_write(int i, u64 v);
 
 void hv_nv2_cpu_arm(void)
 {
@@ -332,10 +347,22 @@ void hv_nv2_cpu_arm(void)
     u64 hfg = 0;
     if (FIELD_GET(ID_AA64PFR1_SME, mrs(SYS_ID_AA64PFR1_EL1)))
         hfg |= HFGxTR_nSMPRI_EL1 | HFGxTR_nTPIDR2_EL0;
+    u64 hfgr = hfg;
     u64 hfgw = hfg;
-    if (hv_absent_pmuv3())
+    if (hv_absent_pmuv3()) {
         hfgw |= HFGWTR_SCTLR_EL1 | HFGWTR_VBAR_EL1;
-    msr(SYS_HFGRTR_EL2, hfg);
+    } else {
+        /*
+         * Apple Silicon raises an EL1 EC=0x18 fault on mrs CCSIDR_EL1 when
+         * hardware CSSELR_EL1 selects an absent cache (e.g. L2 I-cache on a
+         * unified L2), taking priority over HFGRTR_EL2/HCR_TID2. Trap
+         * CSSELR_EL1 writes via FGT so hardware CSSELR_EL1 always points at a
+         * valid cache, and serve CCSIDR_EL1/CSSELR_EL1 cleanly from EL2.
+         */
+        hfgr |= HFGRTR_CCSIDR_EL1 | HFGRTR_CSSELR_EL1;
+        hfgw |= HFGWTR_CSSELR_EL1;
+    }
+    msr(SYS_HFGRTR_EL2, hfgr);
     msr(SYS_HFGWTR_EL2, hfgw);
     msr(SYS_HFGITR_EL2, HFGITR_VMALLE1_ALL);
     msr(SYS_HDFGRTR_EL2, 0);
@@ -343,7 +370,7 @@ void hv_nv2_cpu_arm(void)
     if (hv_nv2_has_hcx())
         msr(SYS_HCRX_EL2, 0);
 
-    c->l1_hfgrtr = hfg;
+    c->l1_hfgrtr = hfgr;
     c->l1_hfgwtr = hfgw;
     c->l1_hfgitr = HFGITR_VMALLE1_ALL;
     c->l1_hdfgrtr = 0;
@@ -354,9 +381,27 @@ void hv_nv2_cpu_arm(void)
     c->l1_vttbr = mrs(VTTBR_EL2);
     c->l1_vtcr = mrs(VTCR_EL2);
 
-    msr(VPIDR_EL2, mrs(MIDR_EL1));
-    msr(VMPIDR_EL2, mrs(MPIDR_EL1));
-    /* Clear stale iBoot timer state so untrapped CNTV cannot storm virtual FIQ in Mu. */
+    c->host_midr = mrs(MIDR_EL1);
+    c->host_mpidr = mrs(MPIDR_EL1);
+    msr(VPIDR_EL2, c->host_midr);
+    msr(VMPIDR_EL2, c->host_mpidr);
+    msr(HSTR_EL2, 0);
+    c->hw_vpidr = c->host_midr;
+    c->hw_vmpidr = c->host_mpidr;
+    c->hw_cptr = cptr;
+    c->hw_hstr = 0;
+    c->hw_mdcr = mrs(MDCR_EL2);
+    c->hw_hfgrtr = hfgr;
+    c->hw_hfgwtr = hfgw;
+    c->hw_hfgitr = HFGITR_VMALLE1_ALL;
+    c->hw_hdfgrtr = 0;
+    c->hw_hdfgwtr = 0;
+    c->hw_hcrx = 0;
+    for (int i = 0; i < hv_nv2_ich_lrs; i++)
+        hv_nv2_ich_lr_write(i, 0);
+    /* Clear stale iBoot timer state and CNTVOFF so L1 Virtual EL2 starts in
+     * architectural EL2 timebase (CNTVCT_EL0 == CNTPCT_EL0). */
+    msr(CNTVOFF_EL2, 0);
     msr(NV2_CNTP_CTL02, 0);
     msr(NV2_CNTV_CTL02, 0);
     msr(NV2_VNCR_EL2, vncr);
@@ -399,7 +444,7 @@ bool hv_nv2_cpu_disarm(void)
     if (c->child || __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE) != BIT(boot_cpu_idx))
         return false;
 
-    u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT);
+    u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID2 | HCR_VF | HCR_IMO);
     hv_write_hcr(hcr);
     msr(NV2_VNCR_EL2, 0);
     msr(NV2_AVNCR_EL2, 0);
@@ -420,6 +465,13 @@ bool hv_nv2_cpu_disarm(void)
     c->armed = false;
     hv_nv2_disarmed = true;
     hv_windows_disable_nested_el2();
+    hv_t8152_gic_reset_for_el1();
+    if (!(mrs(NV2_CNTV_CTL02) & CNTx_CTL_ENABLE)) {
+        msr(NV2_CNTV_CVAL02, ~0ULL);
+        msr(NV2_CNTV_CTL02, 0);
+    }
+    hv_refresh_pmccntr_fastpath();
+    hv_reset_stolen_time();
     printf("HV NV2: disarmed by firmware on CPU %d (dropping to EL1, hcr=0x%lx)\n", cpu, hcr);
     return true;
 }
@@ -508,13 +560,11 @@ static void hv_nv2_bank_save(u64 *b)
 
 static void hv_nv2_bank_load(const u64 *b)
 {
-    msr(NV2_SCTLR_EL12, 0);
-    sysop("isb");
+    /* At EL2 (HCR_E2H=1) EL12 translation is inactive until ERET; callers synchronize with ISB. */
 #define LOAD(reg, off) _msr(sr_tkn(reg), b[(off) / 8]);
     NV2_BANK(LOAD)
 #undef LOAD
     msr(NV2_SCTLR_EL12, b[V_SCTLR / 8]);
-    sysop("isb");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -593,10 +643,13 @@ static void hv_nv2_gic_enter(struct hv_nv2_cpu *c)
     bool maint_can_fire = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_VGIC_MAINT) &&
                           !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_VGIC_MAINT);
 
+    c->lr_loaded_mask = 0;
     c->lr_hw_mask = 0;
     c->lr_eoi_hidden_mask = 0;
     for (int i = 0; i < hv_nv2_ich_lrs; i++) {
         u64 lr = c->vncr[V_ICH_LR0 / 8 + i];
+        if (!lr)
+            continue;
         if ((lr & BIT(61)) && (lr >> 62)) {
             /*
              * Strip ICH_LR_HW (Apple Silicon has no physical GIC distributor
@@ -611,9 +664,10 @@ static void hv_nv2_gic_enter(struct hv_nv2_cpu *c)
         } else if (!maint_can_fire && !(lr >> 62) && !(lr & BIT(61)) && (lr & BIT(41))) {
             /* Hide already-completed non-HW EOI LRs while PPI 25 cannot fire. */
             c->lr_eoi_hidden_mask |= (u32)BIT(i);
-            lr = 0;
+            continue;
         }
         hv_nv2_ich_lr_write(i, lr);
+        c->lr_loaded_mask |= (u32)BIT(i);
     }
     msr(NV2_ICH_AP0R0, VN(c, V_ICH_AP0R0));
     msr(NV2_ICH_AP1R0, VN(c, V_ICH_AP1R0));
@@ -626,7 +680,6 @@ static void hv_nv2_gic_enter(struct hv_nv2_cpu *c)
         vhcr_ich &= ~GENMASK(7, 1);
     }
     msr(NV2_ICH_HCR, vhcr_ich);
-    sysop("isb");
 }
 
 static void hv_nv2_gic_exit(struct hv_nv2_cpu *c)
@@ -636,13 +689,11 @@ static void hv_nv2_gic_exit(struct hv_nv2_cpu *c)
     msr(NV2_ICH_HCR, 0);
     sysop("isb");
 
-    for (int i = 0; i < hv_nv2_ich_lrs; i++) {
+    u32 mask = c->lr_loaded_mask;
+    while (mask) {
+        int i = __builtin_ctz(mask);
+        mask &= ~(1u << i);
         u64 lr = hv_nv2_ich_lr_read(i);
-        if (c->lr_eoi_hidden_mask & BIT(i)) {
-            /* Keep L1's preserved VNCR LR untouched. */
-            hv_nv2_ich_lr_write(i, 0);
-            continue;
-        }
         if (c->lr_hw_mask & BIT(i)) {
             unsigned state = (unsigned)(lr >> 62);
             if (state == 0) {
@@ -656,6 +707,7 @@ static void hv_nv2_gic_exit(struct hv_nv2_cpu *c)
         c->vncr[V_ICH_LR0 / 8 + i] = lr;
         hv_nv2_ich_lr_write(i, 0);
     }
+    c->lr_loaded_mask = 0;
     c->lr_hw_mask = 0;
     c->lr_eoi_hidden_mask = 0;
 
@@ -663,8 +715,8 @@ static void hv_nv2_gic_exit(struct hv_nv2_cpu *c)
     VN(c, V_ICH_AP1R0) = mrs(NV2_ICH_AP1R0);
     VN(c, V_ICH_VMCR) = mrs(NV2_ICH_VMCR);
 
-    /* Restore L0 trap-all GICv3 CPU interface for L1. */
-    hv_t8152_gic_route_cpu_pub();
+    /* Restore L0 trap-all ICH registers (child_exit restores HCR_EL2 + ISB right after). */
+    hv_t8152_gic_restore_ich_only();
 }
 
 static void hv_nv2_release_l2_timer_hold(struct hv_nv2_cpu *c, u32 pintid)
@@ -677,8 +729,7 @@ static void hv_nv2_release_l2_timer_hold(struct hv_nv2_cpu *c, u32 pintid)
             if (!(c->cnthctl & CNTHCTL_EL1TVT))
                 reg_clr(CNTHCTL_EL2, CNTHCTL_EL1TVT);
         } else if (cpu_features->apple_sysregs_unlocked &&
-                   hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_V) &&
-                   (mrs(NV2_CNTV_CTL02) & 3) == CNTx_CTL_ENABLE) {
+                   hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_V)) {
             reg_set(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, VM_TMR_FIQ_ENA_ENA_V);
         }
     } else if (pintid == NV2_PPI_TIMER_P) {
@@ -686,8 +737,7 @@ static void hv_nv2_release_l2_timer_hold(struct hv_nv2_cpu *c, u32 pintid)
             c->l2_p_held = false;
             reg_clr(NV2_CNTP_CTL02, CNTx_CTL_IMASK);
         } else if (cpu_features->apple_sysregs_unlocked &&
-                   hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_P) &&
-                   (mrs(NV2_CNTP_CTL02) & 3) == CNTx_CTL_ENABLE) {
+                   hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_P)) {
             reg_set(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, VM_TMR_FIQ_ENA_ENA_P);
         }
     }
@@ -707,6 +757,7 @@ bool hv_nv2_handle_child_maint_irq(void)
             hv_nv2_ich_lr_write(i, 0);
             c->vncr[V_ICH_LR0 / 8 + i] = 0;
             c->lr_hw_mask &= ~(u32)BIT(i);
+            c->lr_loaded_mask &= ~(u32)BIT(i);
             hv_t8152_gic_deactivate_hw(pintid);
             hv_nv2_release_l2_timer_hold(c, pintid);
             c->n_maint_hw++;
@@ -724,6 +775,8 @@ bool hv_nv2_child_check_maint_fiq(bool *handled_out)
 {
     struct hv_nv2_cpu *c = hv_nv2_this();
     if (!c->armed || !c->child || !c->vm)
+        return false;
+    if (!c->lr_loaded_mask && !(VN(c, V_ICH_HCR) & GENMASK(7, 1)))
         return false;
     if (mrs(NV2_ICH_MISR) == 0)
         return false;
@@ -813,15 +866,18 @@ static void hv_nv2_timers_enter(struct hv_nv2_cpu *c)
 
     /*
      * Unmask Apple VM timer FIQ gate on cores with unlocked Apple sysregs;
-     * on M4/M5/M6 (!apple_sysregs_unlocked), L2's CTL02 IMASK gates FIQ.
+     * gate solely on GIC PPI enable/active state (not current CTL enable) so
+     * untrapped L2 timer writes can still fire FIQ on expiry.
+     * On M4/M5/M6 (!apple_sysregs_unlocked), L2's CTL02 IMASK gates FIQ.
      */
     if (cpu_features->apple_sysregs_unlocked) {
         u64 vmtmr = mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
-        if (l2_p_can_fire && (VN(c, V_CNTP_CTL) & 3) == 1)
+        c->l1_vmtmr = vmtmr;
+        if (l2_p_can_fire)
             vmtmr |= VM_TMR_FIQ_ENA_ENA_P;
         else
             vmtmr &= ~VM_TMR_FIQ_ENA_ENA_P;
-        if (l2_v_can_fire && (VN(c, V_CNTV_CTL) & 3) == 1)
+        if (l2_v_can_fire)
             vmtmr |= VM_TMR_FIQ_ENA_ENA_V;
         else
             vmtmr &= ~VM_TMR_FIQ_ENA_ENA_V;
@@ -829,12 +885,22 @@ static void hv_nv2_timers_enter(struct hv_nv2_cpu *c)
     }
 
     /*
-     * Keep EL1PCTEN/EL1PTEN clear on T8142 (native EL1 CNTPCT is frozen; L0
-     * serves CNTPCT_EL0 cleanly on the fast path), while honoring L1's EL0/EL1
-     * virtual-timer traps (EL1TVT/EL1TVCT) plus our temporary EL1TVT hold trap.
+     * Keep EL1PCTEN/EL1PTEN clear on cores that must trap EL1 physical counter/timer
+     * accesses (T8142: native EL1 CNTPCT is frozen; L0 serves it on the fast path).
+     * On cores with native EL1 counter/timer access (T6031), propagate L1's
+     * EL1PCTEN/EL1PTEN trap policy directly to hardware CNTHCTL_EL2.
      */
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
     u64 hctl = c->l1_cnthctl & ~(CNTHCTL_EL1TVT | CNTHCTL_EL1TVCT);
     hctl |= c->cnthctl & (CNTHCTL_EL1TVT | CNTHCTL_EL1TVCT);
+    if (!caps->trap_el1_cntpct) {
+        hctl &= ~CNTHCTL_EL1PCTEN;
+        hctl |= c->cnthctl & CNTHCTL_EL1PCTEN;
+    }
+    if (!caps->trap_el1_cntp_timer) {
+        hctl &= ~CNTHCTL_EL1PTEN;
+        hctl |= c->cnthctl & CNTHCTL_EL1PTEN;
+    }
     if (c->l2_v_held)
         hctl |= CNTHCTL_EL1TVT;
     msr(CNTHCTL_EL2, hctl);
@@ -871,6 +937,8 @@ static void hv_nv2_timers_exit(struct hv_nv2_cpu *c)
     msr(NV2_CNTP_CTL02, c->l1_tmr[0] & 3);
     msr(NV2_CNTV_CTL02, c->l1_tmr[2] & 3);
     msr(CNTHCTL_EL2, c->l1_cnthctl);
+    if (cpu_features->apple_sysregs_unlocked)
+        msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, c->l1_vmtmr);
     sysop("isb");
 }
 
@@ -881,13 +949,19 @@ bool hv_nv2_child_check_timers_fiq(void)
         return false;
 
     u64 cpu = smp_id();
-    u64 now = hv_host_counter();
-    bool l1_p_due = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
-                    !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
-                    ((c->l1_tmr[0] & 3) == 1) && ((s64)(now - c->l1_tmr[1]) >= 0);
-    bool l1_v_due = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_V) &&
-                    !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_V) &&
-                    ((c->l1_tmr[2] & 3) == 1) && ((s64)(now - c->l1_tmr[3]) >= 0);
+    bool l1_p_armed = ((c->l1_tmr[0] & 3) == 1);
+    bool l1_v_armed = ((c->l1_tmr[2] & 3) == 1);
+    bool l1_p_due = false;
+    bool l1_v_due = false;
+    if (l1_p_armed || l1_v_armed) {
+        u64 now = hv_host_counter();
+        if (l1_p_armed && ((s64)(now - c->l1_tmr[1]) >= 0))
+            l1_p_due = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
+                       !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_P);
+        if (l1_v_armed && ((s64)(now - c->l1_tmr[3]) >= 0))
+            l1_v_due = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_V) &&
+                       !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_V);
+    }
 
     u64 l2_pctl = mrs(NV2_CNTP_CTL02);
     u64 l2_vctl = mrs(NV2_CNTV_CTL02);
@@ -1122,13 +1196,22 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
     msr(SP_EL1, VN(c, V_SP_EL1));
     msr(NV2_CNTKCTL_EL12, c->cntkctl12);
 
+#define NV2_WRITE_IF(field, reg, val)                                                              \
+    do {                                                                                           \
+        u64 _nv2_v = (val);                                                                        \
+        if (c->field != _nv2_v) {                                                                  \
+            _msr(sr_tkn(reg), _nv2_v);                                                             \
+            c->field = _nv2_v;                                                                     \
+        }                                                                                          \
+    } while (0)
+
     /* Apply L1's CPTR_EL2 as the child's trap control (keep FP enabled for EL2). */
     if (vm) {
         u64 vcptr = (vhcr & HCR_E2H) ? c->parent[V_CPACR / 8] : CPTR_E2H_FPEN;
-        msr(SYS_CPTR_EL2, (vcptr & CPTR_GUEST_MASK) | CPTR_E2H_FPEN);
+        NV2_WRITE_IF(hw_cptr, SYS_CPTR_EL2, (vcptr & CPTR_GUEST_MASK) | CPTR_E2H_FPEN);
     }
 
-    msr(SYS_HFGITR_EL2, vm ? VN(c, V_HFGITR) : 0);
+    NV2_WRITE_IF(hw_hfgitr, SYS_HFGITR_EL2, vm ? VN(c, V_HFGITR) : 0);
 
     u64 chcr;
     if (vm) {
@@ -1139,16 +1222,16 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
 
         msr(VTTBR_EL2, hw_vttbr);
         msr(VTCR_EL2, hw_vtcr);
-        msr(VPIDR_EL2, VN(c, V_VPIDR) ? VN(c, V_VPIDR) : mrs(MIDR_EL1));
-        msr(VMPIDR_EL2, VN(c, V_VMPIDR) ? VN(c, V_VMPIDR) : mrs(MPIDR_EL1));
-        msr(HSTR_EL2, VN(c, V_HSTR));
-        msr(MDCR_EL2, c->mdcr | MDCR_EL2_TPM | MDCR_EL2_TPMCR);
-        msr(SYS_HFGRTR_EL2, VN(c, V_HFGRTR) | c->l1_hfgrtr);
-        msr(SYS_HFGWTR_EL2, VN(c, V_HFGWTR) | c->l1_hfgwtr);
-        msr(SYS_HDFGRTR_EL2, VN(c, V_HDFGRTR));
-        msr(SYS_HDFGWTR_EL2, VN(c, V_HDFGWTR));
+        NV2_WRITE_IF(hw_vpidr, VPIDR_EL2, VN(c, V_VPIDR) ? VN(c, V_VPIDR) : c->host_midr);
+        NV2_WRITE_IF(hw_vmpidr, VMPIDR_EL2, VN(c, V_VMPIDR) ? VN(c, V_VMPIDR) : c->host_mpidr);
+        NV2_WRITE_IF(hw_hstr, HSTR_EL2, VN(c, V_HSTR));
+        NV2_WRITE_IF(hw_mdcr, MDCR_EL2, c->mdcr | MDCR_EL2_TPM | MDCR_EL2_TPMCR);
+        NV2_WRITE_IF(hw_hfgrtr, SYS_HFGRTR_EL2, VN(c, V_HFGRTR) | c->l1_hfgrtr);
+        NV2_WRITE_IF(hw_hfgwtr, SYS_HFGWTR_EL2, VN(c, V_HFGWTR) | c->l1_hfgwtr);
+        NV2_WRITE_IF(hw_hdfgrtr, SYS_HDFGRTR_EL2, VN(c, V_HDFGRTR));
+        NV2_WRITE_IF(hw_hdfgwtr, SYS_HDFGWTR_EL2, VN(c, V_HDFGWTR));
         if (hv_nv2_has_hcx())
-            msr(SYS_HCRX_EL2, VN(c, V_HCRX));
+            NV2_WRITE_IF(hw_hcrx, SYS_HCRX_EL2, VN(c, V_HCRX));
 
         hv_nv2_timers_enter(c);
         hv_nv2_gic_enter(c);
@@ -1195,8 +1278,11 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
     u64 spsr = mrs(SPSR_EL2);
     u64 far = kind ? 0 : mrs(FAR_EL2);
 
-    msr(SYS_CPTR_EL2, c->l1_cptr);
-    sysop("isb");
+    if (c->hw_cptr != c->l1_cptr) {
+        msr(SYS_CPTR_EL2, c->l1_cptr);
+        c->hw_cptr = c->l1_cptr;
+        sysop("isb");
+    }
 
     if (c->vm) {
         if (!kind)
@@ -1207,16 +1293,16 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
 
         msr(VTTBR_EL2, c->l1_vttbr);
         msr(VTCR_EL2, c->l1_vtcr);
-        msr(VPIDR_EL2, mrs(MIDR_EL1));
-        msr(VMPIDR_EL2, mrs(MPIDR_EL1));
-        msr(HSTR_EL2, 0);
-        msr(MDCR_EL2, MDCR_EL2_TPM | MDCR_EL2_TPMCR);
-        msr(SYS_HFGRTR_EL2, c->l1_hfgrtr);
-        msr(SYS_HFGWTR_EL2, c->l1_hfgwtr);
-        msr(SYS_HDFGRTR_EL2, c->l1_hdfgrtr);
-        msr(SYS_HDFGWTR_EL2, c->l1_hdfgwtr);
+        NV2_WRITE_IF(hw_vpidr, VPIDR_EL2, c->host_midr);
+        NV2_WRITE_IF(hw_vmpidr, VMPIDR_EL2, c->host_mpidr);
+        NV2_WRITE_IF(hw_hstr, HSTR_EL2, 0);
+        NV2_WRITE_IF(hw_mdcr, MDCR_EL2, MDCR_EL2_TPM | MDCR_EL2_TPMCR);
+        NV2_WRITE_IF(hw_hfgrtr, SYS_HFGRTR_EL2, c->l1_hfgrtr);
+        NV2_WRITE_IF(hw_hfgwtr, SYS_HFGWTR_EL2, c->l1_hfgwtr);
+        NV2_WRITE_IF(hw_hdfgrtr, SYS_HDFGRTR_EL2, c->l1_hdfgrtr);
+        NV2_WRITE_IF(hw_hdfgwtr, SYS_HDFGWTR_EL2, c->l1_hdfgwtr);
         if (hv_nv2_has_hcx())
-            msr(SYS_HCRX_EL2, c->l1_hcrx);
+            NV2_WRITE_IF(hw_hcrx, SYS_HCRX_EL2, c->l1_hcrx);
     }
 
     bool was_vm = c->vm;
@@ -1232,7 +1318,7 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
     msr(SP_EL1, c->parent_sp1);
     msr(NV2_CNTKCTL_EL12, c->parent_cntkctl);
 
-    msr(SYS_HFGITR_EL2, c->l1_hfgitr);
+    NV2_WRITE_IF(hw_hfgitr, SYS_HFGITR_EL2, c->l1_hfgitr);
     hv_write_hcr(c->l1_hcr);
 
     msr(NV2_ELR_EL12, elr);
@@ -1250,10 +1336,8 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
     c->vm = false;
     c->n_exit++;
     hv_nv2_sync_ctx(ctx);
-
-    /* Update L1 virtual PPIs (PPI 25 / 17 / 18) immediately for L1's IRQ handler. */
-    hv_nv2_l1_gic_refresh();
 }
+#undef NV2_WRITE_IF
 
 void hv_nv2_child_exit_async(struct exc_info *ctx, int kind)
 {
@@ -1513,6 +1597,19 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
                 return HV_NV2_RESUME_ADV;
             }
 
+            /* Safe CSSELR_EL1 access when L1 did not request TID2/HFG*TR_CSSELR_EL1. */
+            if (reg == SYSREG_ISS(sys_reg(3, 2, 0, 0, 0)) && !(vhcr & HCR_TID2) &&
+                !(is_read ? (VN(c, V_HFGRTR) & HFGRTR_CSSELR_EL1)
+                          : (VN(c, V_HFGWTR) & HFGWTR_CSSELR_EL1))) {
+                if (is_read) {
+                    if (rt < 31)
+                        ctx->regs[rt] = hv_nv2_read_csselr_pub();
+                } else {
+                    hv_nv2_write_csselr_pub(rt < 31 ? ctx->regs[rt] : 0);
+                }
+                return HV_NV2_RESUME_ADV;
+            }
+
             /* Per-VM cached CTR_EL0 fast path when L1 traps TID2. */
             if (is_read && reg == SYSREG_ISS(sys_reg(3, 3, 0, 0, 1)) && (vhcr & HCR_TID2)) {
                 u64 ctr_val = 0;
@@ -1561,11 +1658,27 @@ exit_to_l1:
         }
 
         case ESR_EC_IMPDEF:
-            if (ctx->afsr1 != 0x1c00000)
+            if (ctx->afsr1 == 0x1c00000) {
+                if (vhcr & HCR_TSC) {
+                    hv_nv2_child_exit(c, ctx, 0, esr, false, 0);
+                    return HV_NV2_RESUME_NOADV;
+                }
                 return HV_NV2_NOT_HANDLED;
-            if (vhcr & HCR_TSC) {
-                hv_nv2_child_exit(c, ctx, 0, esr, false, 0);
-                return HV_NV2_RESUME_NOADV;
+            }
+            if (FIELD_GET(ESR_ISS, esr) == ESR_ISS_IMPDEF_MSR &&
+                (c->mdcr & (MDCR_EL2_TPM | MDCR_EL2_TPMCR))) {
+                u32 op0 = FIELD_GET(ESR_ISS_MSR_OP0, ctx->afsr1);
+                u32 op1 = FIELD_GET(ESR_ISS_MSR_OP1, ctx->afsr1);
+                u32 crn = FIELD_GET(ESR_ISS_MSR_CRn, ctx->afsr1);
+                u32 crm = FIELD_GET(ESR_ISS_MSR_CRm, ctx->afsr1);
+                if (op0 == 3 &&
+                    ((op1 == 3 && crn == 9 && crm >= 12 && crm <= 14) ||
+                     (op1 == 3 && crn == 14 && crm >= 8 && crm <= 15) ||
+                     (op1 == 0 && crn == 9 && crm == 14))) {
+                    u64 l1_esr = ((u64)ESR_EC_MSR << 26) | BIT(25) | (ctx->afsr1 & 0x1ffffffULL);
+                    hv_nv2_child_exit(c, ctx, 0, l1_esr, false, 0);
+                    return HV_NV2_RESUME_NOADV;
+                }
             }
             return HV_NV2_NOT_HANDLED;
 
@@ -1711,6 +1824,11 @@ static bool hv_nv2_tlbi(struct hv_nv2_cpu *c, unsigned op1, unsigned crm, unsign
 
     /* Stage-2 IPAS2* / RIPAS2* invalidations (op1=4, CRm=0 or CRm=4). */
     if (op1 == 4 && (crm == 0 || crm == 4)) {
+        if (c->l1_hfgitr != HFGITR_TLBI_EL1_ALL) {
+            c->l1_hfgitr = HFGITR_TLBI_EL1_ALL;
+            c->hw_hfgitr = c->l1_hfgitr;
+            msr(SYS_HFGITR_EL2, c->l1_hfgitr);
+        }
         if (op2 == 2 || op2 == 6) {
             /* FEAT_TLBIRANGE: RIPAS2E1* / RIPAS2LE1* */
             u32 tg = (u32)((val >> 46) & 3);
@@ -1719,17 +1837,16 @@ static bool hv_nv2_tlbi(struct hv_nv2_cpu *c, unsigned op1, unsigned crm, unsign
             u32 shift = (tg == 2) ? 14 : (tg == 3) ? 16 : 12;
             u64 count = ((u64)(num + 1)) << (2 * scale + 1);
             u64 pages = count << (shift - 12);
-            if (pages > 256) {
+            if (pages > 1024) {
                 hv_shadow_s2_inv_vm(VN(c, V_VTTBR));
             } else {
                 u64 base = (val & GENMASK(36, 0)) << shift;
-                for (u64 p = 0; p < pages; p++)
-                    hv_shadow_s2_inv_ipa(VN(c, V_VTTBR), base + (p << 12));
+                hv_shadow_s2_inv_ipa_range(VN(c, V_VTTBR), base, pages);
             }
             return true;
         }
         u64 l2_ipa = (val & GENMASK(35, 0)) << 12;
-        hv_shadow_s2_inv_ipa(VN(c, V_VTTBR), l2_ipa);
+        hv_shadow_s2_inv_ipa_range(VN(c, V_VTTBR), l2_ipa, 1);
         return true;
     }
 
@@ -2095,28 +2212,61 @@ u64 hv_nv2_translate_l2_insn_sw(u64 va, bool is_el0)
     return 0;
 }
 
+u64 hv_nv2_read_csselr_pub(void)
+{
+    struct hv_nv2_cpu *c = hv_nv2_this();
+    return c->vcsselr_valid ? c->vcsselr : mrs(CSSELR_EL1);
+}
+
+void hv_nv2_write_csselr_pub(u64 val)
+{
+    struct hv_nv2_cpu *c = hv_nv2_this();
+    u64 clidr = mrs(CLIDR_EL1);
+    unsigned lvl = (unsigned)((val >> 1) & 7ULL);
+    bool ind = (val & 1ULL) != 0;
+    unsigned ctype = (lvl < 7) ? (unsigned)((clidr >> (lvl * 3)) & 7ULL) : 0;
+    u64 hw_val = val;
+
+    if (ctype == 4 && ind)
+        hw_val = val & ~1ULL;
+    else if (ctype == 0 || (ctype == 1 && !ind) || (ctype == 2 && ind))
+        hw_val = 0;
+
+    c->vcsselr = val;
+    c->vcsselr_valid = true;
+    msr(CSSELR_EL1, hw_val);
+    sysop("isb");
+}
+
 u64 hv_nv2_read_ccsidr_pub(bool faulted)
 {
-    u64 csselr = mrs(CSSELR_EL1);
+    struct hv_nv2_cpu *c = hv_nv2_this();
+    u64 csselr = c->vcsselr_valid ? c->vcsselr : mrs(CSSELR_EL1);
     u64 clidr = mrs(CLIDR_EL1);
     unsigned lvl = (unsigned)((csselr >> 1) & 7ULL);
     bool ind = (csselr & 1ULL) != 0;
     unsigned ctype = (lvl < 7) ? (unsigned)((clidr >> (lvl * 3)) & 7ULL) : 0;
 
     /*
-     * Apple M5 (T8142) faults to CurrentEL with EC=0x18 if CCSIDR_EL1 is read
-     * with CSSELR_EL1 selecting an unimplemented cache (e.g., L2 I-cache on a
-     * unified L2, which Windows Hyper-V probes unconditionally). Return the
-     * unified cache's CCSIDR_EL1 for InD=1 on unified levels, or 0 otherwise.
+     * Apple Silicon (M3/M5) faults to CurrentEL with EC=0x18 if CCSIDR_EL1 is
+     * read with CSSELR_EL1 selecting an unimplemented cache (e.g., L2 I-cache
+     * on a unified L2, which Windows Hyper-V probes unconditionally). Return
+     * the unified cache's CCSIDR_EL1 for InD=1 on unified levels, or 0 otherwise.
      */
     if (ctype == 0 || (ctype == 1 && !ind) || (ctype == 2 && ind))
         return 0;
     if (ctype == 4 && ind) {
-        msr(CSSELR_EL1, csselr & ~1ULL);
-        sysop("isb");
+        u64 saved = mrs(CSSELR_EL1);
+        u64 want = csselr & ~1ULL;
+        if (saved != want) {
+            msr(CSSELR_EL1, want);
+            sysop("isb");
+        }
         u64 v = mrs(CCSIDR_EL1);
-        msr(CSSELR_EL1, csselr);
-        sysop("isb");
+        if (saved != want) {
+            msr(CSSELR_EL1, saved);
+            sysop("isb");
+        }
         return v;
     }
     if (faulted)
@@ -2223,6 +2373,13 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
 
     if (read && key == KEY(3, 1, 0, 0, 0)) { /* CCSIDR_EL1 */
         value = hv_nv2_read_ccsidr_pub(false);
+        goto done;
+    }
+    if (key == KEY(3, 2, 0, 0, 0)) { /* CSSELR_EL1 */
+        if (read)
+            value = hv_nv2_read_csselr_pub();
+        else
+            hv_nv2_write_csselr_pub(value);
         goto done;
     }
 
@@ -2452,9 +2609,63 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
             break;
         case KEY(3, 5, 14, 2, 0): /* CNTP_TVAL_EL02 */
             value = hv_nv2_tval(c, false, read, value);
+            if (!read) {
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 5, 14, 2, 1): /* CNTP_CTL_EL02 */
+            if (read) {
+                u64 ctl = VN(c, V_CNTP_CTL) & 3ULL;
+                if ((ctl & CNTx_CTL_ENABLE) &&
+                    (s64)(hv_host_counter() - VN(c, V_CNTP_CVAL)) >= 0)
+                    ctl |= CNTx_CTL_ISTATUS;
+                VN(c, V_CNTP_CTL) = ctl;
+                value = ctl;
+            } else {
+                VN(c, V_CNTP_CTL) = value & 3ULL;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 5, 14, 2, 2): /* CNTP_CVAL_EL02 */
+            if (read) {
+                value = VN(c, V_CNTP_CVAL);
+            } else {
+                VN(c, V_CNTP_CVAL) = value;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
             break;
         case KEY(3, 5, 14, 3, 0): /* CNTV_TVAL_EL02 */
             value = hv_nv2_tval(c, true, read, value);
+            if (!read) {
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 5, 14, 3, 1): /* CNTV_CTL_EL02 */
+            if (read) {
+                u64 ctl = VN(c, V_CNTV_CTL) & 3ULL;
+                if ((ctl & CNTx_CTL_ENABLE) &&
+                    (s64)((hv_host_counter() - VN(c, V_CNTVOFF)) - VN(c, V_CNTV_CVAL)) >= 0)
+                    ctl |= CNTx_CTL_ISTATUS;
+                VN(c, V_CNTV_CTL) = ctl;
+                value = ctl;
+            } else {
+                VN(c, V_CNTV_CTL) = value & 3ULL;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 5, 14, 3, 2): /* CNTV_CVAL_EL02 */
+            if (read) {
+                value = VN(c, V_CNTV_CVAL);
+            } else {
+                VN(c, V_CNTV_CVAL) = value;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
             break;
 
         /* Shadowed EL2 registers */
@@ -2510,7 +2721,8 @@ done:
     if (read && rt < 31)
         ctx->regs[rt] = value;
     c->n_sysreg++;
-    sysop("isb");
+    if (!read)
+        sysop("isb");
     return true;
 }
 
@@ -2518,6 +2730,12 @@ void hv_nv2_report(void)
 {
     if (!hv_windows_nested_el2_enabled())
         return;
+
+    static u64 next_report;
+    u64 now = hv_host_counter();
+    if (now < next_report)
+        return;
+    next_report = now + mrs(CNTFRQ_EL0);
 
     static u64 last_entry, last_map, last_emul, last_inject, last_sysreg, last_tlbi, last_maint;
     u64 entry = 0, exit_n = 0, map = 0, emul = 0, inject = 0, sysreg = 0, tlbi = 0, maint = 0, unk = 0;

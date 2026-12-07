@@ -51,8 +51,15 @@ static inline void hv_el2_add(u64 *field, u64 delta)
     __atomic_store_n(field, *field + delta, __ATOMIC_RELAXED);
 }
 
+static inline bool hv_el2_acct_active(void)
+{
+    return chip_id == T8142 || chip_id == T8152;
+}
+
 void hv_el2_enter(u64 cause)
 {
+    if (!hv_el2_acct_active())
+        return;
     struct hv_el2_acct *a = &hv_el2_acct[smp_id()];
 
     a->entered = hv_host_counter();
@@ -62,6 +69,8 @@ void hv_el2_enter(u64 cause)
 
 void hv_el2_exit(void)
 {
+    if (!hv_el2_acct_active())
+        return;
     struct hv_el2_acct *a = &hv_el2_acct[smp_id()];
     u64 stay = hv_host_counter() - a->entered;
     u32 cause = a->cause < HV_EL2_LOCK ? a->cause : HV_EL2_SYNC;
@@ -351,6 +360,13 @@ void hv_exit_guest(void) __attribute__((noreturn));
 
 static u64 stolen_time = 0;
 static u64 exc_entry_time;
+
+void hv_reset_stolen_time(void)
+{
+    stolen_time = 0;
+    exc_entry_time = hv_host_counter();
+    msr(CNTVOFF_EL2, 0);
+}
 extern u64 hv_cpus_in_guest;
 extern u64 hv_rendezvous_pending;
 extern int hv_pinned_cpu;
@@ -2363,7 +2379,15 @@ static void hv_exc_exit(struct exc_info *ctx)
     /* reenable PMU counters */
     if (cpu_features->apple_sysregs_unlocked)
         reg_set(SYS_IMP_APL_PMCR0, PERCPU(exc_entry_pmcr0_cnt));
-    if (!hv_nv2_cpu_in_vm())
+    /*
+     * Under FEAT_NV2, Virtual EL2 (L1) must observe CNTVOFF_EL2 == 0 so its
+     * CNTVCT_EL0 matches CNTPCT_EL0 and hv_nv2_l1_gic_refresh(), while L2's
+     * CNTVOFF_EL2 is managed by hv_nv2_timers_enter()/exit(). Writing
+     * stolen_time here skewed L1's CNTVCT_EL0 behind L2's timers, causing
+     * Hyper-V to treat expired L2 virtual timer PPIs as not-yet-expired and
+     * storm ICC_DIR until CNTVCT caught up.
+     */
+    if (!hv_nv2_cpu_armed())
         msr(CNTVOFF_EL2, stolen_time);
     hv_el2_lock_released();
     spin_unlock(&bhl);
@@ -2564,6 +2588,42 @@ void hv_exc_sync(struct exc_info *ctx)
         }
     }
 
+    /*
+     * Unified NV2 / trap-all GICv3 ultra-fast MSR path (T6031 & T8142):
+     *   1. L1 ICC_* CPU interface accesses (PMR/IAR1/EOIR1/DIR/SGI1R/etc.):
+     *      handled directly without 9-MRS hv_get_context(), without SP/SPSR
+     *      writeback, and without duplicate hv_update_fiq() refresh/sync_vi.
+     *   2. L2 CTR_EL0 reads under HCR_TID2 (lockless per-CPU cache on T6031).
+     */
+    if (!hv_rendezvous_requested() && (hv_t8152_gic_owned() || hv_nv2_cpu_in_vm())) {
+        u64 esr = hv_get_esr();
+        if (FIELD_GET(ESR_EC, esr) == ESR_EC_MSR) {
+            u64 reg = esr & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 |
+                             ESR_ISS_MSR_CRn | ESR_ISS_MSR_CRm);
+            u64 rt = FIELD_GET(ESR_ISS_MSR_Rt, esr);
+            bool is_read = (esr & ESR_ISS_MSR_DIR) != 0;
+            if (hv_nv2_cpu_in_vm()) {
+                u64 ctr_val = 0;
+                if (is_read && reg == SYSREG_ISS(sys_reg(3, 3, 0, 0, 1)) &&
+                    hv_nv2_fast_ctr_read(&ctr_val)) {
+                    if (rt < 31)
+                        ctx->regs[rt] = ctr_val;
+                    hv_set_elr(hv_get_elr() + sizeof(u32));
+                    hv_el2_cause(HV_EL2_SYNC);
+                    hv_wdt_breadcrumb('s');
+                    return;
+                }
+            } else if (hv_t8152_gic_owned()) {
+                ctx->regs[31] = 0;
+                if (hv_handle_t8152_gic_cpuif(reg, is_read, rt, ctx->regs)) {
+                    hv_set_elr(hv_get_elr() + sizeof(u32));
+                    hv_wdt_breadcrumb('s');
+                    return;
+                }
+            }
+        }
+    }
+
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_SYNC, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
 
@@ -2583,12 +2643,10 @@ void hv_exc_sync(struct exc_info *ctx)
         u64 l1_ipa = 0;
         enum hv_nv2_child_res nres = hv_nv2_handle_child_sync(ctx, &l1_ipa);
         if (nres == HV_NV2_RESUME_NOADV || nres == HV_NV2_RESUME_ADV) {
-            if (nres == HV_NV2_RESUME_ADV)
+            if (nres == HV_NV2_RESUME_ADV) {
                 ctx->elr += 4;
-            hv_set_elr(ctx->elr);
-            hv_set_spsr(ctx->spsr);
-            msr(SP_EL0, ctx->sp[0]);
-            msr(SP_EL1, ctx->sp[1]);
+                hv_set_elr(ctx->elr);
+            }
             if (hv_nv2_cpu_in_vm() &&
                 (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq()))
                 hv_nv2_child_exit_async(ctx, 1);
@@ -2631,10 +2689,6 @@ void hv_exc_sync(struct exc_info *ctx)
     switch (ec) {
         case 0x1a: /* ESR_EC_ERET (FEAT_NV2 Virtual EL2 ERET trap) */
             if (hv_nv2_cpu_in_vel2() && hv_nv2_handle_l1_eret(ctx)) {
-                hv_set_elr(ctx->elr);
-                hv_set_spsr(ctx->spsr);
-                msr(SP_EL0, ctx->sp[0]);
-                msr(SP_EL1, ctx->sp[1]);
                 if (hv_rendezvous_requested()) {
                     hv_exc_entry();
                     hv_exc_exit(ctx);
@@ -3432,6 +3486,7 @@ void hv_exc_serr(struct exc_info *ctx)
 #endif
     if (hv_nv2_cpu_in_vm()) {
         hv_nv2_child_exit_async(NULL, 3);
+        hv_update_fiq(NULL);
         return;
     }
     hv_wdt_breadcrumb('E');

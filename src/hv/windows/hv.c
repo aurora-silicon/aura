@@ -441,11 +441,19 @@ bool hv_windows_nested_el2_enabled(void)
 
 void hv_windows_disable_nested_el2(void)
 {
-    hv_windows_flags &= ~HV_WINDOWS_NESTED_EL2;
-    if (hv_windows_soft_gic_auto) {
-        hv_windows_flags &= ~HV_WINDOWS_SOFT_GIC_TRAPALL;
-        hv_windows_soft_gic_auto = false;
-    }
+    hv_windows_flags &= ~(HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL);
+    hv_windows_soft_gic_auto = false;
+}
+
+void hv_refresh_pmccntr_fastpath(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    __atomic_store_n(&hv_pmccntr_fastpath_enabled,
+                     (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked &&
+                      !hv_nv2_cpu_armed())
+                         ? 1
+                         : 0,
+                     __ATOMIC_RELEASE);
 }
 
 bool hv_windows_soft_gic_trapall_enabled(void)
@@ -1361,10 +1369,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     /* G5b: the once-a-minute status (GPU SUM) counts guest-run time from here. */
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     hv_nv2_cpu_arm();
-    hv_pmccntr_fastpath_enabled =
-        (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked && !hv_nv2_cpu_armed())
-            ? 1
-            : 0;
+    hv_refresh_pmccntr_fastpath();
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     hv_pmccntr_fastpath_enabled = 0;
 

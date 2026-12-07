@@ -424,7 +424,8 @@ u64 hv_fb_shadow_ctl(u64 action)
         }
     } else if (action == HV_FB_SHADOW_CTL_QUERY_CAPS) {
         u64 out_caps = HV_AURA_CAP_VALID;
-        if (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked)
+        if (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked &&
+            !hv_windows_nested_el2_enabled())
             out_caps |= HV_AURA_CAP_DEEP_WFI;
         return out_caps;
     }

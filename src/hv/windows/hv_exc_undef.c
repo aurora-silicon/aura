@@ -358,8 +358,8 @@ static bool hv_replay_vector_insn(struct exc_info *ctx, u64 vec_va, u32 insn, bo
         return true;
     }
 
-    /* MSR SPSel, #0 -- switch to SP_EL0. */
-    if (insn == 0xd50040bfU) {
+    /* MSR SPSel, #0 / MSR SPSel, XZR -- switch to SP_EL0. */
+    if (insn == 0xd50040bfU || insn == 0xd518421fU) {
         if (perform) {
             ctx->spsr &= ~1ULL;
             ctx->elr = vec_va + sizeof(u32);
@@ -2139,7 +2139,7 @@ void hv_report_t8142_gic_activity(void)
     static u64 t8152_next;
     bool changed = false;
 
-    if (!hv_soft_gic_cpuif())
+    if (!hv_soft_gic_cpuif() && !hv_t8152_gic())
         return;
 
     /*
@@ -2153,7 +2153,7 @@ void hv_report_t8142_gic_activity(void)
      * console output, it was part of the per-interrupt cost during M3 run 2's storm,
      * and a healthy 12-CPU clock would change the counts on every tick.
      */
-    if (chip_id == T8152) {
+    if (chip_id != T8142) {
         u64 now = get_ticks();
         if (now < t8152_next)
             return;
@@ -2174,7 +2174,7 @@ void hv_report_t8142_gic_activity(void)
     if (!changed)
         return;
 
-    printf("HV: %s: emulated IRQ traffic (ack/eoi):", chip_id == T8152 ? "T8152" : "T8142");
+    printf("HV: %s: emulated IRQ traffic (ack/eoi):", hv_soc_caps_get()->name);
     for (u32 cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (!gic_cpuif_ack_count[cpu] && !gic_cpuif_eoi_count[cpu])
             continue;

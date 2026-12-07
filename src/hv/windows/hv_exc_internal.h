@@ -19,6 +19,7 @@
 #include "hv_el2_acct.h"
 #include "hv_fatal.h"
 #include "hv_gic_cpuif.h"
+#include "hv_platform.h"
 #include "hv_usb.h"
 #include "hv_vdev_spi.h"
 #include "hv_input.h"
@@ -145,8 +146,8 @@ extern spinlock_t bhl;
  * PPIs (30/27) matching HalExtAppleInterruptController's
  * NTASI_GIC_GTDT_VIRTUAL_LINE == 27.
  */
-#define HV_GIC_TIMER_P_INTID (chip_id == T8142 || chip_id == T8152 ? 17u : 30u)
-#define HV_GIC_TIMER_V_INTID (chip_id == T8142 || chip_id == T8152 ? 18u : 27u)
+#define HV_GIC_TIMER_P_INTID hv_gic_timer_p_intid()
+#define HV_GIC_TIMER_V_INTID hv_gic_timer_v_intid()
 
 /*
  * Windows ARM64 uses KPCR+0x24d8 (KPRCB.PanicStackBase) for synchronous
@@ -263,8 +264,8 @@ extern u64 hv_rendezvous_pending;
  * and wires the timers to FIQ -- but they are what the guest connected its
  * clock ISR to, so they are what has to be acknowledged back to it.
  */
-#define HV_VGIC_TIMER_P_INTID 17
-#define HV_VGIC_TIMER_V_INTID 18
+#define HV_VGIC_TIMER_P_INTID hv_gic_timer_p_intid()
+#define HV_VGIC_TIMER_V_INTID hv_gic_timer_v_intid()
 
 
 /*
@@ -471,6 +472,8 @@ void hv_gic_cpuif_clear_pending(u32 intid);
 void hv_gic_cpuif_send_sgi(u64 val);
 void hv_gic_cpuif_sync_vi(void);
 bool hv_t8152_gic(void);
+void hv_t8152_gic_restore_ich_only(void);
+void hv_t8152_gic_reset_for_el1(void);
 void hv_t8152_gic_raise(u64 cpu, u32 intid);
 void hv_t8152_gic_timer_update(bool physical);
 bool hv_t8152_gic_timer_gate_eval(bool physical);
