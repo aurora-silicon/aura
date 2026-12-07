@@ -188,7 +188,8 @@ int main(int argc, char **argv)
     world_j616s(&opts);
     chip_id = T6041;
     os_firmware = (struct fw_version_info){V27_2, "27.2", {27, 2, 0}, 3, "mBoot-20457.41.3"};
-    bool is_26b131 = is(s, "publish-26b131") || is(s, "external-uuid-mismatch-26b131");
+    bool is_26b131 = is(s, "publish-26b131") || is(s, "external-uuid-mismatch-26b131") ||
+                     is(s, "stage1-refuse-26b131");
     const char *want_uuid = is_26b131 ? UUID27_26B131 : UUID27;
     prop_str("/arm-io/dcp/iop-dcp-nub", "uuid", want_uuid);
     u32 want_id0 = is(s, "alternate-clock-ids") ? 390 : 376;

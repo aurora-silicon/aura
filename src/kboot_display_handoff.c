@@ -528,10 +528,12 @@ static const struct dcp_fw dcp_fws_t6041_max[] = {
      .os_fw_name = "27.2",
      .uuid = "964EDE5B-8F78-38C2-A727-519CC9F0AF27",
      .disp0_clocks = true},
+#ifdef ESP_STAGE2
     {.os_fw = V27_2,
      .os_fw_name = "27.2",
      .uuid = "71F140DC-F18D-31B3-9772-537A5CC8400D",
      .disp0_clocks = true},
+#endif /* ESP_STAGE2 */
 };
 
 static const struct dcp_soc dcp_soc_t6041_max = {

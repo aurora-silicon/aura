@@ -67,12 +67,32 @@ SCENARIOS = [
 
 @pytest.fixture(scope="module")
 def host27(tmp_path_factory):
-    return build_host(tmp_path_factory.mktemp("t6041-27"), host_source="t6041_27_display_host.c")
+    return build_host(
+        tmp_path_factory.mktemp("t6041-27"),
+        host_source="t6041_27_display_host.c",
+        defines=("ESP_STAGE2",),
+    )
+
+
+@pytest.fixture(scope="module")
+def host27_stage1(tmp_path_factory):
+    return build_host(
+        tmp_path_factory.mktemp("t6041-27-stage1"),
+        host_source="t6041_27_display_host.c",
+    )
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_t6041_27_2_display_handoff(host27, scenario):
     result = run(host27, scenario)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
+    assert "FAIL" not in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("scenario", ["publish", "stage1-refuse-26b131"])
+def test_t6041_27_2_stage1_preserves_26b131_refusal(host27_stage1, scenario):
+    result = run(host27_stage1, scenario)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
     assert "FAIL" not in result.stdout, result.stdout
