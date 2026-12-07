@@ -471,6 +471,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = kboot_set_uboot((void *)request->args[0], (void *)request->args[1]);
             break;
         case P_KBOOT_BOOT_STORAGE:
+            nvme_keep_for_kboot(false);
             if (payload_boot_storage((const char *)request->args[0]) == 0)
                 return 1;
             reply->status = S_ERROR;

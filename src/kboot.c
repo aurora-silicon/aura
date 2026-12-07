@@ -15517,6 +15517,7 @@ int kboot_prepare_dt(void *fdt)
     }
 
     dt_retained_live_dcp = false;
+    dt_retained_live_ans = false;
     retained_rsv_count = 0;
 
     if (!ctxr_exec_os_may_start())
@@ -15967,7 +15968,7 @@ int kboot_prepare_dt(void *fdt)
         return -1;
 
     dt_retained_live_dcp = local_dcp || inherited_dcp;
-    dt_retained_live_ans = nvme_keep_running_for_linux;
+    dt_retained_live_ans = nvme_keeping_for_linux();
     dt_ready = true;
     printf("FDT prepared at %p\n", dt);
 
@@ -16116,7 +16117,7 @@ int kboot_boot(void *kernel)
      * A tree that leaves ANS running is only good while nvme_shutdown() will do so. The proxy drops
      * that request when it refuses a boot, and when it starts or stops NVMe, after the preparation.
      */
-    if (dt_retained_live_ans && !nvme_keep_running_for_linux) {
+    if (dt_retained_live_ans && !nvme_keeping_for_linux()) {
         next_stage.entry = NULL;
         bail("kboot: ANS handoff changed; prepare the device tree again\n");
     }

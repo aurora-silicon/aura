@@ -1289,6 +1289,12 @@ bool nvme_keep_for_kboot(bool keep)
     return nvme_keep_running_for_linux;
 }
 
+bool nvme_keeping_for_linux(void)
+{
+    return nvme_keep_running_for_linux && nvme_initialized && nvme_type == NVME_T8132 &&
+           !nvme_secure_regs;
+}
+
 bool nvme_shutdown(void)
 {
     if (nvme_reboot_required) {

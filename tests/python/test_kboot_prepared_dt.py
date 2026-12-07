@@ -34,7 +34,8 @@ def prepared_dt_harness(main):
     boot = function(source, "kboot_boot")
     proxy = (REPO / "src/proxy.c").read_text()
     cases = "".join(proxy_case(proxy, request) for request in (
-        "P_VECTOR", "P_KBOOT_BOOT", "P_KBOOT_PREPARE_DT", "P_NVME_INIT", "P_NVME_SHUTDOWN"))
+        "P_VECTOR", "P_KBOOT_BOOT", "P_KBOOT_PREPARE_DT", "P_KBOOT_BOOT_STORAGE",
+        "P_NVME_INIT", "P_NVME_SHUTDOWN"))
     nvme = (REPO / "src/nvme.c").read_text()
     leaves_ans_live = re.search(
         r"if \((nvme_type == NVME_T8132 && nvme_keep_running_for_linux && [^)]*)\) \{", nvme).group(1)
@@ -57,7 +58,10 @@ typedef uint64_t u64; typedef uint32_t u32;
 #define SZ_16K 16384
 #define S_OK 0
 #define S_ERROR -2
-enum { P_VECTOR = 1, P_KBOOT_BOOT, P_KBOOT_PREPARE_DT, P_NVME_INIT, P_NVME_SHUTDOWN };
+enum {
+    P_VECTOR = 1, P_KBOOT_BOOT, P_KBOOT_PREPARE_DT, P_KBOOT_BOOT_STORAGE,
+    P_NVME_INIT, P_NVME_SHUTDOWN
+};
 enum { NVME_T8103, NVME_T8132 };
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
@@ -97,7 +101,15 @@ static bool nvme_shutdown(void)
     nvme_initialized = false;
     return true;
 }
-''' + function(nvme, "nvme_keep_for_kboot") + "\n" + function(nvme, "nvme_sart_entries") + r'''
+''' + function(nvme, "nvme_keep_for_kboot") + "\n" + function(nvme, "nvme_keeping_for_linux") + "\n" + function(nvme, "nvme_sart_entries") + r'''
+static int payload_boot_storage(const char *spec)
+{
+    (void)spec;
+    nvme_init();
+    assert(!nvme_keep_running_for_linux);
+    assert(nvme_shutdown());
+    return -1;
+}
 static void usb_hpm_restore_irqs(bool force) {}
 static void iodev_console_flush(void) {}
 static bool ctxr_exec_os_may_start(void) { return true; }
@@ -288,6 +300,28 @@ int main(void)
         pending_calls = false;
         assert(request(P_KBOOT_BOOT) == 1 && next_stage.entry == (void *)0xface);
     }
+
+    /* Non-live-ANS controller after a failed payload boot=: retry on the same tree succeeds */
+    for (int i = 0; i < 2; i++) {
+        nvme_initialized = true;
+        nvme_secure_regs = i == 0;
+        nvme_type = i == 1 ? NVME_T8103 : NVME_T8132;
+        nvme_keep_running_for_linux = true;
+        assert(kboot_prepare_dt((void *)1) == 0);
+        nvme_keep_running_for_linux = false;
+        next_stage.entry = NULL;
+        hardware_calls = 0;
+        assert(request(P_KBOOT_BOOT) == 1 && next_stage.entry == (void *)0xface);
+    }
+    nvme_initialized = false;
+    nvme_secure_regs = false;
+    nvme_type = NVME_T8132;
+
+    /* P_KBOOT_BOOT_STORAGE after P_KBOOT_PREPARE_DT clears the stale keep flag before shutdown */
+    prepare_live();
+    assert(request(P_KBOOT_BOOT_STORAGE) == 0 && status == S_ERROR);
+    assert(!ans_left_live && ans_powered_off && !nvme_keep_running_for_linux);
+    boot_refused();
     return 0;
 }
 '''))
