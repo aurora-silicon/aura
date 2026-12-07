@@ -248,28 +248,7 @@ static bool isp_mbox_standalone_hook(struct exc_info *ctx, u64 addr, u64 *val, b
     return true;
 }
 
-static bool isp_psd_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
-{
-    UNUSED(ctx);
-    u64 off = addr - J804_PMGR2_PSD_PAGE;
-    if (width == 2 && !(off & 3) && off >= J804_PMGR2_PSD_OFF &&
-        off < J804_PMGR2_PSD_OFF + J804_PMGR2_PSD_SIZE) {
-        u64 reg = off & 0xFFUL;
-        if (reg == 0x80 || reg == 0x90 || reg == 0xBC) {
-            if (write)
-                write32(addr, (u32)val[0]);
-            else
-                val[0] = read32(addr);
-            return true;
-        }
-    }
-    if (!write) {
-        val[0] = 0;
-        if (width > 3)
-            val[1] = 0;
-    }
-    return true;
-}
+/* Shared PMGR2 PSD page (0x303A10000) is hooked by hv_borealis_j804.c. */
 
 static bool isp_handshake_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
@@ -436,8 +415,7 @@ int hv_isp_j804_prepare(void)
             return -1;
     }
 
-    if (hv_map_hook(J804_PMGR2_PSD_PAGE, isp_psd_hook, SZ_16K) < 0 ||
-        hv_map_hook(J804_ISP_HS_PAGE, isp_handshake_hook, SZ_16K) < 0 ||
+    if (hv_map_hook(J804_ISP_HS_PAGE, isp_handshake_hook, SZ_16K) < 0 ||
         hv_map_hook(J804_SEC_GPIO_PAGE, isp_cil_gpio_hook, SZ_16K) < 0) {
         printf("HV: T8152 ISP: failed to install shared hooks\n");
         return -1;

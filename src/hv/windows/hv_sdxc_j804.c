@@ -235,7 +235,24 @@ static int sdxc_train_port2(void)
 
     /* Keep endpoint BME/MSE off while probing BAR0 cleanly. */
     write16(sdxc_ep_ecam + 0x04, 0x0000u);
+    write32(sdxc_ep_ecam + 0x10, 0xffffffffu);
+    u32 bar0_mask = read32(sdxc_ep_ecam + 0x10);
+    write32(sdxc_ep_ecam + 0x14, 0xffffffffu);
+    u32 bar1_mask = read32(sdxc_ep_ecam + 0x14);
     write32(sdxc_ep_ecam + 0x10, HV_SDXC_J804_BAR_BUS);
+    write32(sdxc_ep_ecam + 0x14, 0u);
+    u32 int_reg = read32(sdxc_ep_ecam + 0x3c);
+    u8 cap_ptr = read8(sdxc_ep_ecam + 0x34) & 0xfcu;
+    u32 msi_cap = 0, msi_off = 0;
+    for (int hops = 0; cap_ptr >= 0x40 && hops < 16; hops++) {
+        u32 hdr = read32(sdxc_ep_ecam + cap_ptr);
+        if ((hdr & 0xffu) == 0x05u) {
+            msi_off = cap_ptr;
+            msi_cap = hdr;
+            break;
+        }
+        cap_ptr = (u8)((hdr >> 8) & 0xfcu);
+    }
     write16(sdxc_ep_ecam + 0x04, 0x0002u); /* MSE only for read-only cap check */
     sysop("dsb sy");
     u32 cap0 = read32(HV_SDXC_J804_BAR_CPU + 0x40);
@@ -252,9 +269,10 @@ static int sdxc_train_port2(void)
     sysop("dsb sy");
     sysop("isb");
     if (exc_count == before && (linksts & BIT(0)) && r2s_rb == r2s) {
-        printf("HV: T8152 SDXC: link up (0x%x) GL9755 %04x:%04x CAP=%08x/%08x PSTATE=%08x "
-               "HVER=%08x RID2SID=%08x\n",
-               linksts, ep_id & 0xffff, ep_id >> 16, cap0, cap1, pstate, hver, r2s_rb);
+        printf("HV: T8152 SDXC: link up (0x%x) GL9755 %04x:%04x BAR0_MASK=%08x/%08x INT=%08x "
+               "MSI=@%02x:%08x CAP=%08x/%08x PSTATE=%08x HVER=%08x RID2SID=%08x\n",
+               linksts, ep_id & 0xffff, ep_id >> 16, bar0_mask, bar1_mask, int_reg, msi_off, msi_cap,
+               cap0, cap1, pstate, hver, r2s_rb);
         ret = 0;
     }
 out:
