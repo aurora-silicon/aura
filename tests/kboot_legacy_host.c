@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "kboot_legacy.h"
+
 #include "libfdt/libfdt.h"
 
 static unsigned char blob[65536];
@@ -112,6 +113,37 @@ int main(void)
     }
     assert(aurora_legacy_chosen_aliases(small) == -1);
     assert(str(small, "/chosen", "aurora,t8122-x0"));
+
+    /* Tight FDT during subnode copy: partial /chosen/asahi,* subnode is deleted */
+    unsigned char payload[128];
+    memset(payload, 0x5a, sizeof(payload));
+    int saw_partial_oom = 0;
+    for (size_t sz = 256; sz < 640; sz += 8) {
+        unsigned char tight[640];
+        if (fdt_create_empty_tree(tight, sz))
+            continue;
+        int c = fdt_add_subnode(tight, 0, "chosen");
+        if (c < 0)
+            continue;
+        int p = fdt_add_subnode(tight, c, "aurora,t8122-pmp");
+        if (p < 0)
+            continue;
+        if (fdt_setprop_u32(tight, p, "first", 1))
+            continue;
+        if (fdt_setprop(tight, p, "big", payload, sizeof(payload)))
+            continue;
+        int r = aurora_legacy_chosen_aliases(tight);
+        if (r == -1) {
+            saw_partial_oom = 1;
+            assert(fdt_path_offset(tight, "/chosen/asahi,t8122-pmp") < 0);
+            assert(fdt_path_offset(tight, "/chosen/aurora,t8122-pmp") >= 0);
+        } else {
+            assert(r == 1);
+            assert(fdt_path_offset(tight, "/chosen/asahi,t8122-pmp") >= 0);
+            break;
+        }
+    }
+    assert(saw_partial_oom);
 
     puts("kboot_legacy_host: PASS");
     return 0;

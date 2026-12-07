@@ -110,7 +110,7 @@ static int copy_node(void *fdt, const char *src_path, const char *dst_parent_pat
         const char *name = NULL;
         const void *val = NULL;
         if (src < 0)
-            return -1;
+            goto fail;
         fdt_for_each_property_offset(off, fdt, src)
         {
             if (k++ == i) {
@@ -121,24 +121,24 @@ static int copy_node(void *fdt, const char *src_path, const char *dst_parent_pat
         if (!val)
             break;
         if (strlen(name) >= sizeof(pname))
-            return -1;
+            goto fail;
         strcpy(pname, name);
         void *copy = malloc(len ? len : 1);
         if (!copy)
-            return -1;
+            goto fail;
         memcpy(copy, val, len);
         int dst = fdt_path_offset(fdt, dst_path);
         int ret = dst < 0 ? dst : fdt_setprop(fdt, dst, pname, copy, len);
         free(copy);
         if (ret < 0)
-            return -1;
+            goto fail;
     }
 
     for (int i = 0;; i++) {
         int src = fdt_path_offset(fdt, src_path), k = 0, sub;
         const char *name = NULL;
         if (src < 0)
-            return -1;
+            goto fail;
         fdt_for_each_subnode(sub, fdt, src)
         {
             if (k++ == i) {
@@ -149,15 +149,22 @@ static int copy_node(void *fdt, const char *src_path, const char *dst_parent_pat
         if (!name)
             break;
         if (strlen(name) >= sizeof(sub_name))
-            return -1;
+            goto fail;
         strcpy(sub_name, name);
         n = snprintf(sub_src, sizeof(sub_src), "%s/%s", src_path, sub_name);
         if (n < 0 || (size_t)n >= sizeof(sub_src))
-            return -1;
+            goto fail;
         if (copy_node(fdt, sub_src, dst_path, sub_name, depth + 1) < 0)
-            return -1;
+            goto fail;
     }
     return 1;
+
+fail: {
+    int dst = fdt_path_offset(fdt, dst_path);
+    if (dst >= 0)
+        fdt_del_node(fdt, dst);
+    return -1;
+}
 }
 
 int aurora_legacy_chosen_aliases(void *fdt)
