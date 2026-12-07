@@ -401,9 +401,23 @@ static void *load_one_payload(void *start, size_t size)
         memcpy(&size, p + hdr, 4);
 
         printf("Found a signature at %p, skipping 0x%x bytes\n", p, size);
-        /* An image trailer (secboot.c) ends the image: nothing after it is a payload. */
-        if (!memcmp(p + size + 8, "AURSIGT1", 8))
+        /*
+         * An image trailer (secboot.c) ends the signed image. A Stage 1 older than the trailer
+         * leaves it in place and appends its lines (ESP, NVMe hand-over, trial) after the footer:
+         * an ESP Stage 2 goes on with those. Stage 1 keeps stopping there.
+         */
+        if (!memcmp(p + size + 8, "AURSIGT1", 8)) {
+#ifdef ESP_STAGE2
+            /*
+             * aurora-secboot looks for this text before it signs a Stage 2 that a Stage 1 older
+             * than the trailer loads: keep it word for word.
+             */
+            printf("Found an image trailer, reading the loader lines after it\n");
+            return p + size + 16;
+#else
             return NULL;
+#endif
+        }
         return p + size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
         u32 size;
