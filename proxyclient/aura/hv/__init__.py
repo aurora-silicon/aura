@@ -1874,7 +1874,7 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CDC
                 if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
-                if self.windows_cpufreq in ("j813-manual-v1", "j516c-boot-v1"):
+                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
                     flags |= CONFIG_TSO
@@ -2403,7 +2403,7 @@ class HV(Reloadable):
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
             opp_tables = None
-            if self.windows_cpufreq == "j813-manual-v1":
+            if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1"):
                 if "/arm-io/pmgr" not in self.adt:
                     raise ValueError("CPU frequency handoff requires the J813 PMGR node")
                 pmgr = self.adt["/arm-io/pmgr"]
@@ -2442,6 +2442,11 @@ class HV(Reloadable):
             elif self.windows_n1 == "j804-v1":
                 if chosen.chip_id != 0x8152 or getattr(chosen, "board_id", None) != 0x22:
                     raise ValueError("N1 handoff profile j804-v1 requires the J804 target")
+                chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
+                chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
+            elif self.windows_n1 in ("j815-v1", "j815-acquire-v1"):
+                if chosen.chip_id != 0x8142 or self.adt.model != "Mac17,4":
+                    raise ValueError("N1 handoff requires the J815 target")
                 chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
                 chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
             elif self.windows_n1 == "disabled":
