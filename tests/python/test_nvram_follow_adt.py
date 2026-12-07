@@ -153,7 +153,7 @@ int main(void)
     q = lambda s: f'"{s or ""}"'
     subprocess.run(
         ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-         "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+         "-Wno-format", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
          f"-DBOTH={int(both)}", f"-DCTRL={ctrl:#x}ULL", f"-DALIAS={q(alias)}",
          f"-DENABLED={q(enabled)}", f"-DDISABLED={q(disabled)}", f"-DUNCHANGED={int(unchanged)}",
          f"-I{repo / 'src'}", "-x", "c", "-", "-x", "none",

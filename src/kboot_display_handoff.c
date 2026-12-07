@@ -253,6 +253,7 @@ struct dcp_fw {
     const char *uuid;  /* pinned DCP firmware image, or NULL with any_uuid */
     bool any_uuid;     /* no image pinned: the running image's ADT uuid is published */
     bool disp0_clocks; /* publish /arm-io/disp0 clocks on dcp and uuid + clock-ids on dcpext */
+    bool dispext_resources; /* external v27 needs the display windows and firmware clocks */
 };
 
 /* One SoC's internal display handoff */
@@ -300,7 +301,10 @@ static const char *const dcp_boards_t6030[] = {"apple,j516s", "apple,j514s", NUL
 /* T6030 (M3 Pro J514s/J516s) DCP images by OS: the 14.7 native image and the 27.2 image. */
 static const struct dcp_fw dcp_fws_t6030[] = {
     {.os_fw = V14_7, .os_fw_name = "14.7", .uuid = DCP6_UUID},
-    {.os_fw = V27_2, .os_fw_name = "27.2", .uuid = "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"},
+    {.os_fw = V27_2,
+     .os_fw_name = "27.2",
+     .uuid = "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E",
+     .dispext_resources = true},
 };
 
 static const struct dcp_soc dcp_soc_t6030 = {
@@ -2838,6 +2842,7 @@ struct dcpext6_inst {
     const char *adt_nub;  /* its iop nub */
     const char *adt_dart; /* ADT firmware DART (stream 5) */
     const char *adt_disp; /* ADT display DART (streams 0 and 4) */
+    const char *adt_pipe; /* ADT display pipe: display windows and clock IDs */
     const char *resv;     /* /reserved-memory name prefix of the data and heap segments */
     u64 coproc, dart;     /* processor and firmware DART registers */
     const char *dcp_path; /* device tree path of the processor */
@@ -2860,6 +2865,7 @@ static const struct dcpext6_inst dcpext6_insts[] = {
         .adt_nub = "/arm-io/dcpext0/iop-dcpext0-nub",
         .adt_dart = "/arm-io/dart-dcpext0",
         .adt_disp = "/arm-io/dart-dispext0",
+        .adt_pipe = "/arm-io/dispext0",
         .resv = "dcpext0",
         .coproc = 0x2d2c00000UL,
         .dart = 0x2d130c000UL,
@@ -2885,6 +2891,7 @@ static const struct dcpext6_inst dcpext6_insts[] = {
         .adt_nub = "/arm-io/dcpext1/iop-dcpext1-nub",
         .adt_dart = "/arm-io/dart-dcpext1",
         .adt_disp = "/arm-io/dart-dispext1",
+        .adt_pipe = "/arm-io/dispext1",
         .resv = "dcpext1",
         .coproc = 0x2d6c00000UL,
         .dart = 0x2d530c000UL,
@@ -2903,6 +2910,25 @@ static const struct dcpext6_inst dcpext6_insts[] = {
     },
 };
 
+#define DCPEXT6_DISP_WINDOWS 6
+
+/* The ADT display pipe supplies disp-0..5. Keep the coprocessor window from the kernel DT. */
+static int dcpext6_read_windows(const struct dcpext6_inst *inst, fdt64_t *reg)
+{
+    int trace[8];
+    if (adt_path_offset_trace(adt, inst->adt_pipe, trace) < 0)
+        bail("%s display pipe missing from ADT\n", inst->name);
+    for (int i = 0; i < DCPEXT6_DISP_WINDOWS; i++) {
+        u64 addr, size;
+        if (adt_get_reg(adt, trace, "reg", i, &addr, &size) || !addr || !size ||
+            (addr & (SZ_16K - 1)) || addr + size < addr)
+            bail("%s display window %d is missing or invalid\n", inst->name, i);
+        reg[2 * i] = cpu_to_fdt64(addr);
+        reg[2 * i + 1] = cpu_to_fdt64(size);
+    }
+    return 0;
+}
+
 static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
 {
     const char *alias = inst->alias;
@@ -2913,10 +2939,10 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
     if (node < 0 || dcp6_status_disabled(dt, node, alias) || dcp6_cells_2_2(dt, node, alias))
         return -1;
     int panel = fdt_path_offset(dt, "dcp");
-    if (panel < 0 || !fdt_getprop(dt, panel, dcp6.soc->marker, NULL))
+    int len;
+    const fdt32_t *ready = panel < 0 ? NULL : fdt_getprop(dt, panel, dcp6.soc->marker, &len);
+    if (!dcp6.fw || !dcp6.uuid[0] || !ready || len != sizeof(*ready) || fdt32_ld(ready) != 1)
         bail("%s needs the validated panel handoff first\n", inst->name);
-    if (chip_id != T6030 || os_firmware.version != V14_7)
-        return -1;
     if (fdt_getprop(dt, node, "memory-region", NULL) || fdt_getprop(dt, node, DCPEXT6_MARKER, NULL))
         bail("%s already has memory metadata\n", inst->name);
 
@@ -2925,9 +2951,7 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
         dcp6_check_iommu(dt, node, alias, DCP6_SID_DCP, base, DCP6_DART_VM_BASE,
                          DCP6_DART_VM_SIZE) < 0)
         return -1;
-    const fdt64_t *reg;
-    int len;
-    reg = fdt_getprop(dt, node, "reg", &len);
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
     if (dcp6_adt_reg(inst->adt_dcp, 0, &base) || base != inst->coproc || !reg || len < 16 ||
         fdt64_ld(reg) != base)
         bail("%s ASC address mismatch\n", inst->name);
@@ -2939,8 +2963,9 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
     const struct adt_segment_ranges *ranges = adt_getprop(adt, nub, "segment-ranges", &seglen);
     const char *names = adt_getprop(adt, nub, "segment-names", &nameslen);
     const char *uuid = adt_getprop(adt, nub, "uuid", &uuidlen);
-    if (nub < 0 || !ranges || seglen != DCPEXT6_SEGS * sizeof(*ranges) || !names || !uuid ||
-        uuidlen != sizeof(DCP6_UUID) || memcmp(uuid, DCP6_UUID, sizeof(DCP6_UUID)) ||
+    /* The external processor shares the validated panel image and its text reservation. */
+    if (!ranges || seglen != DCPEXT6_SEGS * sizeof(*ranges) || !names || !uuid ||
+        uuidlen != strlen(dcp6.uuid) + 1 || memcmp(uuid, dcp6.uuid, uuidlen) ||
         dcp6_adt_u32(nub, "pre-loaded", &loaded) || loaded != 1)
         bail("%s firmware metadata invalid\n", inst->name);
     if (!dcp6_seg_name_is(names, nameslen, 1, "__DATA") ||
@@ -2987,6 +3012,16 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
         segs[0].remap != dcp6.segs[dcp6.seg_text].remap)
         return -1;
 
+    fdt64_t disp_reg[2 * (1 + DCPEXT6_DISP_WINDOWS)];
+    struct dcp6_clocks clk;
+    if (dcp6.fw->dispext_resources) {
+        /* FDT properties are only 4-byte aligned. */
+        memcpy(disp_reg, (const u8 *)reg, 2 * sizeof(*reg));
+        if (!fdt64_ld(disp_reg + 1) || dcpext6_read_windows(inst, disp_reg + 2) ||
+            dcp6_read_clocks(adt_path_offset(adt, inst->adt_pipe), alias, &clk))
+            return -1;
+    }
+
     u32 owner = dcp6_phandle(dt, path);
     if (!owner)
         return -1;
@@ -3018,11 +3053,20 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
                                                      s->remap - DCP6_DART_VM_BASE, s->size))
             return -1;
     }
+    if (dcp6.fw->dispext_resources) {
+        static const char names[] = "coproc\0disp-0\0disp-1\0disp-2\0disp-3\0disp-4\0disp-5";
+        node = fdt_path_offset(dt, path);
+        if (node < 0 || fdt_setprop(dt, node, "reg", disp_reg, sizeof(disp_reg)) ||
+            fdt_setprop(dt, node, "reg-names", names, sizeof(names)) ||
+            dcp6_publish_clocks(dt, path, alias, &clk))
+            return -1;
+    }
+
     static const char mr_names[] = "asc-firmware\0dcp_data\0os_log\0heap";
     node = fdt_path_offset(dt, path);
     if (node < 0 || fdt_setprop(dt, node, "memory-region", mr, sizeof(mr)) ||
         fdt_setprop(dt, node, "memory-region-names", mr_names, sizeof(mr_names)) ||
-        fdt_setprop_string(dt, node, "apple,firmware-uuid", DCP6_UUID) ||
+        fdt_setprop_string(dt, node, "apple,firmware-uuid", dcp6.uuid) ||
         firmware_set_fdt(dt, node, "apple,firmware-version", dcp6_fw_release()) ||
         firmware_set_fdt(dt, node, "apple,firmware-compat", dcp6_fw_release()) ||
         fdt_setprop_u32(dt, node, DCPEXT6_MARKER, 1))
@@ -3087,8 +3131,8 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     int a = adt_path_offset(adt, adt_path);
     int ext = fdt_path_offset(dt, ext_path), len;
     const fdt32_t *ready = ext < 0 ? NULL : fdt_getprop(dt, ext, DCPEXT6_MARKER, &len);
-    if (chip_id != T6030 || os_firmware.version != V14_7 || a < 0 || ext < 0 || !ready ||
-        len != 4 || fdt32_ld(ready) != 1 || dcp6_status_disabled(dt, ext, inst->alias) ||
+    if (a < 0 || ext < 0 || !ready || len != 4 || fdt32_ld(ready) != 1 ||
+        dcp6_status_disabled(dt, ext, inst->alias) ||
         fdt_path_offset(dt, inst->dart_path) != -FDT_ERR_NOTFOUND ||
         fdt_path_offset(dt, inst->scanout_path) != -FDT_ERR_NOTFOUND)
         return -1;
@@ -3250,7 +3294,7 @@ static void dcpext6_handoffs(void *dt)
     bool disp = dcpext6_flag(dt, "aurora,t6030-dispext");
     bool mem = disp || dcpext6_flag(dt, "aurora,t6030-dcpext");
 
-    if (!mem && !disp)
+    if ((!mem && !disp) || chip_id != T6030)
         return;
     for (size_t i = 0; i < ARRAY_SIZE(dcpext6_insts); i++) {
         const struct dcpext6_inst *inst = &dcpext6_insts[i];

@@ -12075,6 +12075,22 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
 
         int mem_node = dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", true, mapping->phys,
                                                   mapping->size);
+#ifdef ESP_STAGE2
+        if (mem_node < 0) {
+            ret = -1;
+            goto err;
+        }
+        uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
+
+        ret =
+            dt_device_set_reserved_mem(mem_node, node_name, phandle, mapping->iova, mapping->size);
+        if (ret < 0)
+            goto err;
+
+        ret = dt_device_add_mem_region(fdt_alias, mem_phandle, NULL);
+        if (ret < 0)
+            goto err;
+#else
         if (mem_node < 0)
             return -1;
         uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
@@ -12087,6 +12103,7 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
         ret = dt_device_add_mem_region(fdt_alias, mem_phandle, NULL);
         if (ret < 0)
             return ret;
+#endif
     }
 
     node = fdt_path_offset(dt, fdt_alias);
@@ -12114,9 +12131,16 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
             bail_cleanup("FDT: couldn't append to SIO parameters\n");
     }
 
+#ifdef ESP_STAGE2
+    ret = 0;
+err:
+    free(siodata);
+    return ret;
+#else
 err:
     free(siodata);
     return 0;
+#endif
 }
 
 static int dt_setup_sio(void)
