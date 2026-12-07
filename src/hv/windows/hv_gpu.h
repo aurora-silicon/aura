@@ -197,6 +197,7 @@ void hv_gpu_fatal_report(void);
  * bytes) while a G1/G2 session forwards; false and silent otherwise.  Relaxed loads only.
  */
 bool hv_gpu_sum(u64 guest_s, u64 console_dropped);
+bool hv_gpu_mbox_hooked(void);
 
 #ifdef HV_GPU_HOST_TEST
 void hv_gpu_host_new_session(void);

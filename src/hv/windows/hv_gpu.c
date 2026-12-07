@@ -22,6 +22,7 @@
 #include "utils.h"
 #include "xnuboot.h"
 #ifndef HV_GPU_HOST_TEST
+#include "hv_isp_j804.h"
 #include "mcc.h"
 #endif
 
@@ -364,9 +365,18 @@ static int admit(u64 pbase, u64 psize)
     return 0;
 }
 
+bool hv_gpu_mbox_hooked(void)
+{
+    return hooked || probing;
+}
+
 static bool gpu_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     (void)ctx;
+#ifndef HV_GPU_HOST_TEST
+    if (hv_isp_j804_mbox_hook(ctx, addr, val, write, width))
+        return true;
+#endif
     const struct gpu_range *r = gpu_t8152_find(table, table_count, addr);
     u32 cls = r ? r->cls : GPU_C_NONE, role = 0;
     bool gfx = cls == GPU_C_MAILBOX && gpu_t8152_mailbox_window(&adm, addr, &role);
@@ -1119,6 +1129,10 @@ static bool g2_allow_tx(u32 role, const u64 *val)
 
 static bool probe_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
+#ifndef HV_GPU_HOST_TEST
+    if (hv_isp_j804_mbox_hook(ctx, addr, val, write, width))
+        return true;
+#endif
     u32 cls = GPU_C_NONE, disp = GPU_A_DENIED;
     u32 act = GPU_P_DENY, act_any;
     if (g2)

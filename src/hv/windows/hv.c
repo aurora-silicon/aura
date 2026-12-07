@@ -16,6 +16,7 @@
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_borealis_j804.h"
+#include "hv_pmp_j804.h"
 #include "hv_cppc.h"
 #include "hv_platform.h"
 #include "hv_power.h"
@@ -2211,6 +2212,7 @@ void hv_tick(struct exc_info *ctx)
      */
     hv_input_poll();
     hv_power_poll();
+    hv_pmp_j804_poll();
     hv_fatal_stage(HV_FATAL_STAGE_DONE);
     if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());

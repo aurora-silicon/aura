@@ -61,6 +61,27 @@ struct exc_info { int dummy; };
 typedef bool(hv_hook_t)(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size);
 """,
+    "hv_audio_j804.h": """
+#pragma once
+#include "hv.h"
+static inline int hv_audio_j804_prepare(void) { return 0; }
+static inline bool hv_audio_j804_ready(void) { return false; }
+static inline bool hv_audio_j804_pmgr0_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{ (void)ctx; (void)addr; (void)val; (void)write; (void)width; return false; }
+static inline bool hv_audio_j804_gpio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{ (void)ctx; (void)addr; (void)val; (void)write; (void)width; return false; }
+""",
+    "hv_isp_j804.h": """
+#pragma once
+#include "types.h"
+static inline int hv_isp_j804_prepare(void) { return 0; }
+static inline bool hv_isp_j804_ready(void) { return false; }
+""",
+    "j804_n1.h": """
+#pragma once
+#include "types.h"
+static inline bool hv_j804_n1_prepared(void) { return false; }
+""",
 }
 
 BOREALIS_HARNESS = r"""
@@ -191,10 +212,16 @@ extern volatile int exc_count;
 #pragma once
 int dart_gen3_tlbi_adt(const char *path, int instance, int device);
 """,
-    "j873.h": """
+    "t8152_board.h": """
 #pragma once
 int j873_pcie_prep(void);
 int j873_n1_power(void);
+""",
+    "hv_audio_j804.h": """
+#pragma once
+#include "hv.h"
+static inline bool hv_audio_j804_gpio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{ (void)ctx; (void)addr; (void)val; (void)write; (void)width; return false; }
 """,
     "smc.h": """
 #pragma once
@@ -268,7 +295,7 @@ N1_HARNESS = r"""
 #include "hv.h"
 #include "hv_t8152.h"
 #include "j804_n1.h"
-#include "j873.h"
+#include "t8152_board.h"
 #include "smp.h"
 #include "soc.h"
 #include "tunables.h"
