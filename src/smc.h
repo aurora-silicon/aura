@@ -13,6 +13,7 @@ typedef struct smc_dev smc_dev_t;
 #define SMC_GPIO_CMD_OUTPUT 0x01000000
 
 int smc_rw_u32(smc_dev_t *smc, u32 key, u32 wvalue, u32 *value);
+int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size);
 int smc_write_u32(smc_dev_t *smc, u32 key, u32 value);
 int smc_write_u64(smc_dev_t *smc, u32 key, u64 value);
 

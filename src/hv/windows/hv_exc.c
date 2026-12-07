@@ -125,6 +125,19 @@ static void hv_el2_lock_released(void)
     hv_el2_add(&a->held, hv_host_counter() - a->lock_taken);
 }
 
+void hv_bhl_release_for_slow_op(void)
+{
+    hv_el2_lock_released();
+    spin_unlock(&bhl);
+}
+
+void hv_bhl_reacquire_for_slow_op(void)
+{
+    u64 lock_started = hv_host_counter();
+    spin_lock(&bhl);
+    hv_el2_lock_acquired(lock_started);
+}
+
 static u64 hv_el2_us(u64 ticks, u64 freq)
 {
     return (ticks / freq) * 1000000 + ((ticks % freq) * 1000000) / freq;

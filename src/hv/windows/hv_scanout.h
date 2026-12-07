@@ -35,11 +35,11 @@
 #define HV_SCANOUT_VERSION 1
 #define HV_SCANOUT_ERROR   ((u64) - 1)
 
-/* Rows per band.  A 3024-pixel row is ~2.3 us of repacking (hv.h: 5.2 GB/s measured). */
-#define HV_SCANOUT_IDLE_ROWS 160u /* a CPU about to park: the converter's own idle slice */
-#define HV_SCANOUT_IDLE_STEP 32u  /* step size for interrupt-aware idle copy (~75 us) */
-#define HV_SCANOUT_FAST_ROWS 32u  /* the 1 kHz FIQ fast path: ~75 us stolen from a busy CPU */
-#define HV_SCANOUT_TICK_ROWS 16u  /* the 5 kHz tick, under the big lock: a floor only */
+/* Rows per band.  A 3024-pixel row is ~1.5 us of 64-bit SWAR repacking (~8 GB/s). */
+#define HV_SCANOUT_IDLE_ROWS 512u /* a CPU about to park: finish 120 Hz frames fast */
+#define HV_SCANOUT_IDLE_STEP 64u  /* step size for interrupt-aware idle copy (~95 us) */
+#define HV_SCANOUT_FAST_ROWS 96u  /* the 1 kHz FIQ fast path: ~140 us */
+#define HV_SCANOUT_TICK_ROWS 64u  /* the 5 kHz tick, under the big lock: 120 Hz floor */
 /* Refresh rates ATTACH accepts, in mHz. */
 #define HV_SCANOUT_MIN_MHZ 1000u
 #define HV_SCANOUT_MAX_MHZ 240000u

@@ -67,6 +67,13 @@ enum scanout_reg {
     SCANOUT_ERROR_COOKIE = 0x0ac,
     SCANOUT_DONE_VBLANK_LO = 0x0b0,
     SCANOUT_DONE_VBLANK_HI = 0x0b4,
+    SCANOUT_EXT_FEATURES = 0x0c0, /* extended features: VRR, HDR */
+    SCANOUT_VRR_MIN_MHZ = 0x0c4,
+    SCANOUT_VRR_MAX_MHZ = 0x0c8,
+    SCANOUT_HDR_CTRL = 0x0cc,       /* bit 0: HDR enable, bits 1-2: EOTF, bits 3-4: colorspace */
+    SCANOUT_HDR_MAX_NITS = 0x0d0,   /* peak luminance in nits (default 1600) */
+    SCANOUT_HDR_MAX_FALL = 0x0d4,   /* max full-frame luminance in nits (default 1000) */
+    SCANOUT_HDR_MIN_MLNITS = 0x0d8, /* min luminance in 0.0001 nits (default 10 = 0.001 nit) */
     SCANOUT_STATS = 0x100, /* SCANOUT_ST_COUNT x 32-bit counters, RO */
     SCANOUT_REG_END = 0x200,
 };
@@ -82,6 +89,11 @@ enum scanout_reg {
 #define SCANOUT_FEATURES_V1                                                                      \
     (SCANOUT_FEAT_VBLANK_TIMER | SCANOUT_FEAT_FLIP_COPY | SCANOUT_FEAT_FMT_BGRA |                 \
      SCANOUT_FEAT_FMT_A2R10 | SCANOUT_FEAT_DIRTY_RECT)
+
+/* EXT_FEATURES (at 0x0c0) */
+#define SCANOUT_EXT_VRR           BIT(0) /* dynamic REFRESH_MHZ within [VRR_MIN, VRR_MAX] */
+#define SCANOUT_EXT_HDR           BIT(1) /* 10-bit A2B10G10R10 + HDR10 EOTF/metadata registers */
+#define SCANOUT_EXT_FEATURES_V1   (SCANOUT_EXT_VRR | SCANOUT_EXT_HDR)
 
 /* CTRL */
 #define SCANOUT_CTRL_ENABLE        BIT(0) /* the driver is present; STATUS bits latch */
@@ -103,6 +115,17 @@ enum scanout_reg {
 /* Pixel formats (FLIP_FORMAT, PANEL_FORMAT). */
 #define SCANOUT_FMT_BGRA8888    1u /* B in bits 0-7 ... X/A in 24-31: DXGI B8G8R8A8/B8G8R8X8 */
 #define SCANOUT_FMT_A2R10G10B10 2u /* B 0-9, G 10-19, R 20-29: VK_FORMAT_A2R10G10B10_UNORM_PACK32 */
+#define SCANOUT_FMT_A2B10G10R10 4u /* R 0-9, G 10-19, B 20-29: DXGI R10G10B10A2_UNORM (HDR10) */
+
+#define SCANOUT_VRR_DEFAULT_MIN_MHZ 24000u
+#define SCANOUT_VRR_DEFAULT_MAX_MHZ 120000u
+
+/* HDR_CTRL bits */
+#define SCANOUT_HDR_ENABLE     BIT(0)
+#define SCANOUT_HDR_EOTF_PQ    BIT(1) /* ST.2084 PQ (HDR10) */
+#define SCANOUT_HDR_CS_BT2020  BIT(3)
+#define SCANOUT_HDR_CS_DCIP3   BIT(4)
+#define SCANOUT_HDR_CTRL_MASK  0x1fu
 
 /* FLIP_ERROR codes. */
 enum scanout_err {
@@ -158,11 +181,14 @@ struct scanout_model {
     /* panel and timing (scanout_model_init / scanout_model_start) */
     u32 width, height;
     u32 refresh_mhz;
+    u32 vrr_min_mhz, vrr_max_mhz;
+    u32 hdr_ctrl, hdr_max_nits, hdr_max_fall, hdr_min_mlnits;
     u64 freq;
     u64 shadow;
     u32 shadow_stride;
-    u64 epoch;     /* host counter at the vblank sequence start */
-    u64 next_edge; /* host counter of the next vblank edge */
+    u64 epoch;       /* host counter at the current refresh-rate segment start */
+    u64 epoch_base;  /* vblank_count at epoch (for seamless VRR rate changes) */
+    u64 next_edge;   /* host counter of the next vblank edge */
     u64 vblank_count;
     u64 vblank_time; /* guest-virtual counter at the last edge */
     bool started;
