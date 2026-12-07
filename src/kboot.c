@@ -3250,6 +3250,7 @@ static int dt_set_ipd(void)
 static const char *const nvram_adt_paths[] = {"/arm-io/spi1/spinor/anvram",
                                               "/arm-io/qspi/spinor/anvram"};
 
+#ifdef ESP_STAGE2
 #define NVRAM_DT_MAX_FLASHES 4
 #define NVRAM_DT_PATH_LEN    128
 
@@ -3341,6 +3342,7 @@ static void dt_nvram_follow_adt(u64 ctrl_base)
 
     printf("DT: nvram on %s, as the ADT places the boot NOR\n", target);
 }
+#endif /* ESP_STAGE2 */
 
 static int dt_set_nvram(void)
 {
@@ -3372,6 +3374,7 @@ static int dt_set_nvram(void)
         return 0;
     }
 
+#ifdef ESP_STAGE2
     /* The trace is [..., controller, spinor, anvram]: keep it up to the controller. */
     u64 ctrl_base = 0;
     if (pp >= 3) {
@@ -3384,6 +3387,7 @@ static int dt_set_nvram(void)
 
     if (ctrl_base)
         dt_nvram_follow_adt(ctrl_base);
+#endif /* ESP_STAGE2 */
 
     int node = fdt_path_offset(dt, "nvram");
     if (node < 0) {
