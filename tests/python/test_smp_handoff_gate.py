@@ -55,6 +55,7 @@ static _Noreturn void panic(const char *format, ...) { longjmp(refused, 1); }
 static int kboot_boot_t8152(void *kernel) { return -1; }
 static bool dt_retained_live_dcp;
 static bool dt_retained_live_ans, nvme_keep_running_for_linux;
+static bool nvme_keeping_for_linux(void) { return nvme_keep_running_for_linux; }
 static int display_prepare_live_handoff(void) { return 0; }
 static bool display_needs_live_receiver(void) { return false; }
 static int mcc_enable_cache(void) { hardware_calls++; return 0; }
