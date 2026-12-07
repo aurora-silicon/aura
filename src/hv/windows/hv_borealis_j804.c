@@ -15,6 +15,7 @@
 #include "hv.h"
 #include "hv_audio_j804.h"
 #include "hv_isp_j804.h"
+#include "hv_sep_j804.h"
 #include "hv_t8152.h"
 #include "j804_n1.h"
 #include "soc.h"
@@ -87,6 +88,8 @@ bool hv_borealis_j804_media_caps_hvc(u64 regs[4])
         caps |= 1ULL;
     if (hv_isp_j804_ready())
         caps |= 2ULL;
+    if (hv_sep_j804_ready())
+        caps |= 4ULL;
 
     regs[0] = HV_WINDOWS_J804_MEDIA_CAPS_ACK;
     regs[1] = caps;
@@ -136,8 +139,11 @@ int hv_borealis_j804_prepare(void)
     if (hv_isp_j804_prepare() < 0)
         return -1;
 
+    if (hv_sep_j804_prepare() < 0)
+        return -1;
+
     borealis_prepared = true;
-    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP pass-through ready "
+    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP pass-through ready "
            "(PMGR hook 0x%lx+0x%lx)\n",
            J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
     return 0;

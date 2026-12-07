@@ -3,6 +3,7 @@
 #include "hv_exc_internal.h"
 #include "hv_borealis_j804.h"
 #include "hv_isp_j804.h"
+#include "hv_sep_j804.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
@@ -2744,11 +2745,13 @@ void hv_exc_sync(struct exc_info *ctx)
              */
             /* The guarded N1 read shares exc_guard and requires the HV lock
              * and pending-aware SError unmask performed by hv_exc_entry(). */
-            if (FIELD_GET(ESR_ISS, ctx->esr) == 0 && (ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
-                                                      ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL ||
-                                                      ctx->regs[0] == HV_WINDOWS_N1_TLBI_CALL ||
-                                                      ctx->regs[0] == HV_WINDOWS_ISP_TLBI_CALL ||
-                                                      ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL))
+            if (FIELD_GET(ESR_ISS, ctx->esr) == 0 &&
+                (ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_N1_TLBI_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_ISP_TLBI_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
                 break;
             handled = hv_handle_t8142_undef_trampoline(ctx) || hv_handle_aura_call(ctx) ||
                       hv_nv2_handle_l1_hvc(ctx) ||
@@ -2860,7 +2863,8 @@ void hv_exc_sync(struct exc_info *ctx)
             handled = FIELD_GET(ESR_ISS, ctx->esr) == 0 &&
                       (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs) ||
                        hv_windows_n1_tlbi_hvc(ctx->regs) || hv_isp_j804_tlbi_hvc(ctx->regs) ||
-                       hv_borealis_j804_media_caps_hvc(ctx->regs));
+                       hv_borealis_j804_media_caps_hvc(ctx->regs) ||
+                       hv_sep_j804_xart_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');

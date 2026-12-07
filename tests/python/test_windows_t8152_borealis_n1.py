@@ -77,6 +77,12 @@ static inline bool hv_audio_j804_gpio_hook(struct exc_info *ctx, u64 addr, u64 *
 static inline int hv_isp_j804_prepare(void) { return 0; }
 static inline bool hv_isp_j804_ready(void) { return false; }
 """,
+    "hv_sep_j804.h": """
+#pragma once
+#include "types.h"
+static inline int hv_sep_j804_prepare(void) { return 0; }
+static inline bool hv_sep_j804_ready(void) { return false; }
+""",
     "j804_n1.h": """
 #pragma once
 #include "types.h"

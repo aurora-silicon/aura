@@ -223,6 +223,10 @@ static u8 *nvme_verify_bounce;
 static bool nvme_fence_on;
 static u32 nvme_fence_nsid;
 static u64 nvme_fence_first, nvme_fence_last, nvme_fence_hits;
+static bool nvme_xart_fence_on;
+static bool nvme_xart_writable;
+static u32 nvme_xart_nsid;
+static u64 nvme_xart_first, nvme_xart_last;
 static bool nvme_force_normal_shutdown;
 /* This session's normal shutdown reached SHST done (whatever failed after it). */
 static bool nvme_shst_confirmed;
@@ -1545,6 +1549,8 @@ bool nvme_shutdown(void)
         if (!nvme_own_rtkit() || !rtkit_quiesce(nvme_rtkit))
             goto out_preserve;
         nvme_fence_on = false;
+        nvme_xart_fence_on = false;
+        nvme_xart_writable = false;
         nvme_force_normal_shutdown = false;
         nvme_initialized = false;
         printf("nvme: controller disabled%s, RTKit quiesced\n",
@@ -2085,6 +2091,8 @@ void nvme_set_fence(u32 nsid, u64 first, u64 last)
 void nvme_clear_fence(void)
 {
     nvme_fence_on = false;
+    nvme_xart_fence_on = false;
+    nvme_xart_writable = false;
 }
 
 bool nvme_fence_active(void)
@@ -2095,6 +2103,39 @@ bool nvme_fence_active(void)
 u64 nvme_fence_refusals(void)
 {
     return nvme_fence_hits;
+}
+
+void nvme_set_xart_fence(u32 nsid, u64 first, u64 last, bool writable)
+{
+    nvme_xart_nsid = nsid;
+    nvme_xart_first = first;
+    nvme_xart_last = last;
+    nvme_xart_writable = writable;
+    nvme_xart_fence_on = (first <= last);
+}
+
+void nvme_xart_set_writable(bool writable)
+{
+    if (!nvme_xart_fence_on)
+        return;
+    nvme_xart_writable = writable;
+}
+
+bool nvme_xart_read_block(u64 lba, void *buffer)
+{
+    if (nvme_reboot_required || !nvme_initialized || ioq.failed || !nvme_xart_fence_on ||
+        !buffer || ((u64)buffer & (SZ_4K - 1)) || lba < nvme_xart_first || lba > nvme_xart_last)
+        return false;
+    return nvme_submit_read(nvme_xart_nsid, lba, buffer, 1, 0);
+}
+
+bool nvme_xart_write_block(u64 lba, const void *buffer)
+{
+    if (nvme_reboot_required || !nvme_initialized || ioq.failed || !nvme_xart_fence_on ||
+        !nvme_xart_writable || !buffer || ((u64)buffer & (SZ_4K - 1)) || lba < nvme_xart_first ||
+        lba > nvme_xart_last)
+        return false;
+    return nvme_submit_write(nvme_xart_nsid, lba, buffer, 1, 0);
 }
 
 bool nvme_prepare_io(void)
