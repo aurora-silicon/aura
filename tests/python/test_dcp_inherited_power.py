@@ -105,6 +105,7 @@ static int dummy;
 /* The model: one CPU domain power state word, and what was done to it. */
 static u32 cpu_word;
 static int power_enables, resets, mappings_created;
+static int stop_order, reset_order, dart_order, seq;
 static const char *reset_name;
 
 static int pmgr_power_is_auto(int die, const char *name)
@@ -131,6 +132,7 @@ static int pmgr_reset(int die, const char *name)
     assert(!(cpu_word & PMGR_AUTO_ENABLE));
     reset_name = name;
     resets++;
+    reset_order = ++seq;
     return 0;
 }
 static int pmgr_power_on(int die, const char *name) { abort(); }
@@ -156,19 +158,31 @@ static void *rtkit_init(const char *name, void *asc, void *dart, void *iovad, vo
 static bool asc_is_v8(void *asc) { return false; }
 static bool asc_cpu_running(void *asc) { return true; }
 static u32 asc_cpu_status(void *asc) { return 0; }
-static bool rtkit_boot(void *rtk) { return true; }
-static bool rtkit_boot_timed(void *rtk, u32 timeout_usec) { return true; }
-static bool rtkit_boot_bounded(void *rtk, u32 iop_timeout_usec) { return true; }
 #define DCP_IOP_POWER_TIMEOUT_US 6000000
-static bool rtkit_has_owned_buffers(void *rtk) { return false; }
+static bool boot_succeeds = true, owned_buffers;
+static int rtkit_stops, rtkit_frees, iovad_shutdowns, dart_shutdowns, mark_runnings;
+static bool rtkit_boot(void *rtk) { return true; }
+static bool rtkit_boot_timed(void *rtk, u32 timeout_usec) { return boot_succeeds; }
+static bool rtkit_boot_bounded(void *rtk, u32 iop_timeout_usec)
+{
+    assert(iop_timeout_usec == DCP_IOP_POWER_TIMEOUT_US);
+    return boot_succeeds;
+}
+static bool rtkit_has_owned_buffers(void *rtk) { return owned_buffers; }
 static void *afk_epic_init(void *rtk) { return &dummy; }
 static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg) { return 0; }
 static int afk_epic_shutdown(void *afk) { return 0; }
 static bool rtkit_quiesce(void *rtk) { return true; }
-static void rtkit_free(void *rtk) {}
-static void iovad_shutdown(void *iovad, void *dart) {}
-static void dart_shutdown(void *dart) {}
-static void dcp_mark_running(void) {}
+static void rtkit_stop(void *rtk) { rtkit_stops++; stop_order = ++seq; }
+static void rtkit_free(void *rtk) { rtkit_frees++; }
+static void iovad_shutdown(void *iovad, void *dart) { iovad_shutdowns++; }
+static void dart_shutdown(void *dart)
+{
+    dart_shutdowns++;
+    if (!dart_order)
+        dart_order = ++seq;
+}
+static void dcp_mark_running(void) { mark_runnings++; }
 ''' + definition(dcp, "dcp_init") + r'''
 static const display_config_t hdmi = {
     .dcp = "/arm-io/dcpext0", .dcp_dart = "/arm-io/dart-dcpext0",
@@ -181,6 +195,8 @@ static dcp_dev_t *run(u32 word, int created)
     cpu_word = word;
     mappings_created = created;
     power_enables = resets = phy_enables = 0;
+    rtkit_stops = rtkit_frees = iovad_shutdowns = dart_shutdowns = mark_runnings = 0;
+    stop_order = reset_order = dart_order = seq = 0;
     reset_name = NULL;
     return dcp_init(&hdmi);
 }
@@ -190,6 +206,8 @@ int main(void)
     dcp_dev_t *d;
 
     /* Started by the boot loader, its DART already holding the firmware: nothing written. */
+    boot_succeeds = true;
+    owned_buffers = false;
     d = run(0x1404024f, 0);
     assert(d && dcp_power_inherited && power_enables == 0 && resets == 0);
     assert(phy_enables == 1); /* the PHY is still this stage's to power */
@@ -211,6 +229,30 @@ int main(void)
     d = run(0x000000ff, 0);
     assert(d && !dcp_power_inherited && power_enables == 1 && resets == 0);
     free(d);
+
+    /* Bounded IOP power wait times out without owned buffers on an inherited-power DCP:
+     * stop the CPU and drain stale traffic before tearing down DARTs, without touching PMGR. */
+    boot_succeeds = false;
+    owned_buffers = false;
+    d = run(0x1404024f, 0);
+    assert(!d && dcp_power_inherited && power_enables == 0 && resets == 0);
+    assert(rtkit_stops == 1 && rtkit_frees == 1 && iovad_shutdowns == 1 && dart_shutdowns == 2);
+    assert(mark_runnings == 0 && stop_order > 0 && stop_order < dart_order);
+
+    /* Bounded IOP power wait times out without owned buffers on a cold-started DCP:
+     * stop the CPU, reset PMGR, free RTKit, and tear down DARTs so Stage 2 starts cold. */
+    d = run(0x000000ff, 0);
+    assert(!d && !dcp_power_inherited && power_enables == 1 && resets == 1);
+    assert(rtkit_stops == 1 && rtkit_frees == 1 && iovad_shutdowns == 1 && dart_shutdowns == 2);
+    assert(mark_runnings == 0 && stop_order < reset_order && reset_order < dart_order);
+
+    /* Bounded IOP power wait times out after aura heap buffers were granted:
+     * leave mappings and RTKit intact and mark DCP running so handoff blocks for DMA safety. */
+    owned_buffers = true;
+    d = run(0x1404024f, 0);
+    assert(!d && mark_runnings == 1);
+    assert(rtkit_stops == 0 && resets == 0 && rtkit_frees == 0);
+    assert(iovad_shutdowns == 0 && dart_shutdowns == 0);
     return 0;
 }
 '''

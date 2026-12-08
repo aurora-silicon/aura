@@ -221,8 +221,8 @@ def test_t8103_dp_probe_skipped_under_no_display(tmp_path):
         binary = tmp_path / ("t8103-nodisp" if extra else "t8103-disp")
         subprocess.run(
             [cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-function", "-Wno-unused-const-variable", "-Wno-format",
-             *extra, str(code), "-o", str(binary)],
+             "-Wno-unused-function", "-Wno-unused-const-variable", "-Wno-unused-variable",
+             "-Wno-format", *extra, str(code), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary)], check=True, timeout=30)

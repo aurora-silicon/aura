@@ -467,9 +467,11 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
     /*
      * Keep unqualified ASCWrap-v8 firmware from trapping startup in a wait. On the legacy mailbox
      * bound the IOP power report too: a DCP that never sends it (T6050 J775c, aura#584) would
-     * otherwise hold Stage 1 there until a reset. Giving up leaves the display off and continues
-     * to Stage 2 unless DCP already claimed aura heap buffers before timing out (out_running still
-     * blocks handoff in display_shutdown() for DMA safety).
+     * otherwise hold Stage 1 there until a reset. Giving up stops the CPU and drains stale
+     * mailbox traffic (and resets PMGR when power was not inherited) before tearing down the
+     * DARTs, leaving the display off so Stage 2 can start cold — unless DCP already claimed aura
+     * heap buffers before timing out (out_running still blocks handoff in display_shutdown() for
+     * DMA safety).
      */
     bool booted = asc_is_v8(dcp->asc) ? rtkit_boot_timed(dcp->rtkit, 2000000)
                                       : rtkit_boot_bounded(dcp->rtkit, DCP_IOP_POWER_TIMEOUT_US);
@@ -477,6 +479,10 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         printf("dcp: failed to boot RTKit\n");
         if (rtkit_has_owned_buffers(dcp->rtkit))
             goto out_running;
+        rtkit_stop(dcp->rtkit);
+        if (!dcp_power_inherited)
+            pmgr_reset(dcp_die, dcp_pmgr_dev);
+        rtkit_free(dcp->rtkit);
         goto out_iovad;
     }
 

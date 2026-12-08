@@ -122,6 +122,7 @@ static bool fb_dva_allocated;
 
 #define USE_DCPEXT 1
 
+#ifndef NO_DISPLAY
 static const display_config_t display_config_t8103_dcpext[2] = {
     {
         .dcp = "/arm-io/dcpext",
@@ -144,6 +145,7 @@ static const display_config_t display_config_t8103_dcpext[2] = {
         .num_dptxports = 2,
     },
 };
+#endif
 
 static const display_config_t *t8103_config = &display_config_m1;
 /* True while bringing up T8103 USB-C DP alongside an already-live HDMI display on /vram. */
@@ -1237,7 +1239,7 @@ static int display_init_t8103_dp(bool mirror_existing)
 #ifdef NO_DISPLAY
     UNUSED(mirror_existing);
     return 0;
-#endif
+#else
     int port = atc_t8103_find_dp_port();
     if (port < 0)
         return 0;
@@ -1274,6 +1276,7 @@ static int display_init_t8103_dp(bool mirror_existing)
     }
 
     return ret;
+#endif
 }
 
 int display_init(void)
