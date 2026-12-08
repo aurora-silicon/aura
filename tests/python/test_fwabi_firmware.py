@@ -192,3 +192,41 @@ def test_dcp_notes_name_unpinned_point_release():
     facts = copy.deepcopy(FACTS)
     facts['dcp_images'] = [i for i in facts['dcp_images'] if not (i['build'] == '26B131' and i['image'] == 't6030dcp')]
     assert not any('26B131 t6030dcp' in n for n in dcp(facts)[2])
+
+
+# A pin is found by its context, not its syntax: a malformed value is a failure, never a dropped pin.
+KBOOT = 'src/kboot.c'
+MALFORMED = {
+    'field-short': (HANDOFF, T6030_27_2, T6030_27_2[:-2] + '"'),
+    'field-nonhex': (HANDOFF, T6030_27_2, '"Z' + T6030_27_2[2:]),
+    'array-short': (HANDOFF, '"C51FB0C8-C45D-39B0-85BC-520E600FC950"', '"C51FB0C8-C45D-39B0-85BC-520E600FC95"'),
+    'array-nonhex': (HANDOFF, '"C51FB0C8-C45D-39B0-85BC-520E600FC950"', '"C51FB0C8-C45D-39B0-85BC-520E600FC95G"'),
+    'macro-short': (HANDOFF, '#define DCP6_UUID "DDF38191-93B3-324A-BC8F-643006F5AC82"',
+                    '#define DCP6_UUID "DDF38191-93B3-324A-BC8F-643006F5AC8"'),
+    'code-nonhex': (KBOOT, 'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"',
+                    'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDX"'),
+    'code-short': (KBOOT, 'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FDD")',
+                   'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FD")'),
+    'list-short': (KBOOT, '    "DDF38191-93B3-324A-BC8F-643006F5AC82",\n};', '    "DDF38191-93B3-324A-BC8F-643006F5AC8",\n};'),
+}
+
+
+@pytest.mark.parametrize('name', sorted(MALFORMED))
+def test_malformed_pin_is_caught_not_dropped(name):
+    path, old, new = MALFORMED[name]
+    source = DCP[path].replace(old, new, 1)
+    assert source != DCP[path], f'{name}: mutation did not apply'
+    errors, pins, _ = dcp(**{path: source})
+    assert pins == dcp()[1], f'{name}: the pin was dropped ({pins} pins)'
+    assert any('is not a UUID' in e for e in errors), (name, errors)
+
+
+def test_uuid_outside_a_pin_context_is_reported():
+    source = DCP[KBOOT].replace('"native-switch-and-internal-handoff"', '"DDF38191-93B3-324A-BC8F-643006F5AC8"', 1)
+    assert source != DCP[KBOOT]
+    assert any('no DCP pin context' in e for e in dcp(**{KBOOT: source})[0])
+
+
+def test_property_strings_are_not_pins():
+    for path in gen.DCP_SOURCES:
+        assert all(s[3] for s in gen.pin_sites(DCP[path])), path

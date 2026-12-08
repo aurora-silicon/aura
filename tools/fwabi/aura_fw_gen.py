@@ -261,52 +261,101 @@ def literal_sites(text):
     return out
 
 
+UUID_SHAPED = r'[0-9A-Za-z]{7,9}-[0-9A-Za-z]{3,5}-[0-9A-Za-z]{3,5}-[0-9A-Za-z]{3,5}-[0-9A-Za-z]{11,13}'
+PIN_CALLS = ('memcmp', 'strcmp', 'strncmp', 'sizeof')
+
+
+_NESTING = {}
+
+
+def enclosing(masked, pos, open_, close):
+    """Index of the unmatched @open_ before @pos, or -1 (one pass per text and bracket pair, then a lookup)."""
+    key = (id(masked), open_)
+    if _NESTING.get(key, (None,))[0] is not masked:
+        inner, stack = [0] * (len(masked) + 1), []
+        for i, c in enumerate(masked):
+            inner[i] = stack[-1] if stack else -1
+            if c == open_:
+                stack.append(i)
+            elif c == close and stack:
+                stack.pop()
+        inner[len(masked)] = stack[-1] if stack else -1
+        _NESTING.clear() if len(_NESTING) > 8 else None
+        _NESTING[key] = (masked, inner)
+    return _NESTING[key][1][pos]
+
+
+def pin_context(masked, a):
+    """Why the string literal at @a is a DCP image pin, or None. The context decides, not the literal's syntax, so
+    a malformed pin is still a pin: a .uuid field; an initializer of an array named for UUIDs or images; or, in
+    code, an argument of memcmp/strcmp/strncmp/sizeof in a statement that tests a uuid variable."""
+    if re.search(r'\.uuid\s*=\s*$', masked[max(0, a - 64):a]):
+        return 'field'
+    i, top = a, -1
+    while True:
+        i = enclosing(masked, i, '{', '}')
+        if i < 0:
+            break
+        before = masked[:i].rstrip()
+        if before.endswith('='):
+            top = i
+        elif before.endswith(')') or not before.endswith((',', '{')):
+            break
+    if top >= 0:
+        m = re.search(r'(\w+)\s*\[[^\]]*\]\s*=\s*$', masked[max(0, top - 200):top])
+        if m and re.search(r'uuid|images', m[1], re.I):
+            return 'array'
+        return None
+    p = enclosing(masked, a, '(', ')')
+    call = re.search(r'(\w+)\s*$', masked[max(0, p - 64):p]) if p >= 0 else None
+    if call and call[1] in PIN_CALLS:
+        start = max(masked.rfind(';', 0, a), masked.rfind('{', 0, a), masked.rfind('}', 0, a))
+        end = masked.find(';', a)
+        if re.search(r'\w*uuid\w*', masked[start + 1:end], re.I):
+            return 'code'
+    return None
+
+
 def pin_sites(source):
-    """(line, uuid, releases) of every DCP image pin of @source: each UUID string, or each use of a macro defined
-    as one. releases: the enum fw_version names of the initializer the pin sits in (empty when it names none,
-    as a list of images or a fallback field); None when the pin sits in code (a function body), whose release gate
-    is the code's."""
+    """(line, value, releases, why) of every DCP image pin of @source, chosen by pin_context() (or a macro named
+    for a UUID, at each use), so a malformed value is still reported. releases: the enum fw_version names of the
+    initializer the pin sits in (empty when it names none, as a list of images or a fallback field); None when the
+    pin sits in code (a function body), whose release gate is the code's. A UUID-shaped string in no pin context
+    is returned with why None, for the caller to report."""
     text = c_strip(source)
     lits = literal_sites(text)
     masked = list(text)
     for a, b, _ in lits:
         masked[a + 1:b - 1] = ' ' * (b - a - 2)
     masked = ''.join(masked)
+    defines = {}
+    for m in re.finditer(r'(?m)^[ \t]*#\s*define\s+(\w*UUID\w*)\s+"', text):
+        defines[m.end() - 1] = m[1]
     # preprocessor lines (#ifdef around a row) are not initializer text
     masked = re.sub(r'(?m)^[ \t]*#.*$', lambda m: ' ' * len(m[0]), masked)
     macros, sites = {}, []
     for a, _, body in lits:
-        if not re.fullmatch(UUID_RE, body):
+        if a in defines:
+            macros[defines[a]] = body
             continue
-        line = text.rfind('\n', 0, a) + 1
-        m = re.match(r'\s*#\s*define\s+(\w+)\s+"', text[line:a + 1])
-        if m:
-            macros[m[1]] = body
-        else:
-            sites.append((a, body))
+        why = pin_context(masked, a)
+        if why or re.fullmatch(UUID_SHAPED, body):
+            sites.append((a, body, why))
     for name, body in macros.items():
         for m in re.finditer(rf'\b{name}\b', masked):
-            sites.append((m.start(), body))
+            sites.append((m.start(), body, 'macro'))
     out = []
-    for pos, body in sorted(sites):
-        depth, i = 0, pos
-        while i > 0:
-            i -= 1
-            if masked[i] == '}':
-                depth += 1
-            elif masked[i] == '{':
-                if not depth:
-                    break
-                depth -= 1
-        before = masked[:i].rstrip()
+    for pos, body, why in sorted(sites):
+        i = enclosing(masked, pos, '{', '}')
+        before = masked[:i].rstrip() if i >= 0 else ''
         releases = None
-        if i and before and before[-1] in '={,':
+        if i > 0 and before and before[-1] in '={,':
             depth, j = 1, i + 1
             while j < len(masked) and depth:
                 depth += {'{': 1, '}': -1}.get(masked[j], 0)
                 j += 1
             releases = set(re.findall(r'\bV\d\w*', masked[i:j]))
-        out.append((text.count('\n', 0, pos) + 1, body, releases))
+        out.append((text.count('\n', 0, pos) + 1, body, releases, why))
     return out
 
 
@@ -340,8 +389,15 @@ def dcp_check(facts, sources, vers):
             carriers.setdefault(u, []).append((img['build'], img['image']))
     pins, pinned = 0, set()
     for path, source in sources.items():
-        for line, uid, releases in pin_sites(source):
+        for line, uid, releases, why in pin_sites(source):
+            if why is None:
+                errors.append(f'{path}:{line}: UUID string {uid!r} is in no DCP pin context (.uuid field, a UUID '
+                              f'or images array, a *UUID* macro, a uuid compare)')
+                continue
             pins += 1
+            if not re.fullmatch(UUID_RE, uid):
+                errors.append(f'{path}:{line}: DCP image pin {uid!r} ({why}) is not a UUID')
+                continue
             pinned.add(uid)
             where = carriers.get(uid.upper())
             if not where:
