@@ -1447,14 +1447,15 @@ class HV(Reloadable):
         xinfo = self.iface.readstruct(ctx.data, XferExcInfo)
 
         if self.xfer_dev is None:
-            status, result = ST_NODEV, 0
+            status, result, file_size = ST_NODEV, 0, 0
         else:
-            status, result = self.xfer_dev.dispatch(
+            status, result, file_size = self.xfer_dev.dispatch_ex(
                 self.xfer_transport, xinfo.cmd, xinfo.tag, xinfo.off, xinfo.length,
-                xinfo.win_phys, xinfo.win_size, xinfo.name_phys)
+                xinfo.win_phys, xinfo.win_size, xinfo.name_phys, xinfo.foff)
 
         xinfo.status = status
         xinfo.result = result
+        xinfo.file_size = file_size
         self.iface.writemem(ctx.data, XferExcInfo.build(xinfo))
         self.p.exit(EXC_RET.HANDLED)
 

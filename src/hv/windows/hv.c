@@ -639,6 +639,114 @@ static void hv_windows_enable_tso(void)
     }
 }
 
+extern unsigned int psci_num_cores;
+
+u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
+{
+    u64 caps = 0;
+    u64 aidr = mrs(AIDR_EL1);
+    u64 actlr = hv_guest_actlr_read();
+    u64 xfer_base = hv_xfer_doorbell_base();
+
+    if (aidr & AIDR_EL1_TSO)
+        caps |= HV_CSM_CTL_CAP_TSO_SUP;
+    if (actlr & ACTLR_EL1_EnTSO)
+        caps |= HV_CSM_CTL_CAP_TSO_ACTIVE;
+    if (hv_nv2_cpu_armed())
+        caps |= HV_CSM_CTL_CAP_NV2_ARMED;
+    if (xfer_base)
+        caps |= HV_CSM_CTL_CAP_XFER_READY;
+
+    if (cpu_count_out)
+        *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
+    if (xfer_base_out)
+        *xfer_base_out = xfer_base;
+    return caps;
+}
+
+static u64 hv_csm_saved_cnthctl;
+static bool hv_csm_cnthctl_saved;
+
+bool hv_csm_set_tso(bool enable, u64 *caps_out)
+{
+    u64 aidr = mrs(AIDR_EL1);
+    bool ok = false;
+
+    if (!enable) {
+        u64 before = hv_guest_actlr_read();
+        u64 target = before & ~ACTLR_EL1_EnTSO;
+        if (target != before) {
+            hv_guest_actlr_write(target);
+            sysop("dsb sy");
+            sysop("isb");
+        }
+        hv_windows_flags &= ~HV_WINDOWS_TSO;
+        hv_secondary_info.actlr_el1 = hv_guest_actlr_read();
+        if (hv_csm_cnthctl_saved) {
+            msr(CNTHCTL_EL2, hv_csm_saved_cnthctl);
+            sysop("isb");
+            hv_secondary_info.cnthctl = hv_csm_saved_cnthctl;
+            hv_csm_cnthctl_saved = false;
+        }
+        ok = (hv_secondary_info.actlr_el1 & ACTLR_EL1_EnTSO) == 0;
+    } else if (aidr & AIDR_EL1_TSO) {
+        u64 before = hv_guest_actlr_read();
+        u64 target = before | ACTLR_EL1_EnTSO;
+        if (target != before) {
+            hv_guest_actlr_write(target);
+            sysop("dsb sy");
+            sysop("isb");
+        }
+        u64 after = hv_guest_actlr_read();
+        hv_secondary_info.actlr_el1 = after;
+        if (after & ACTLR_EL1_EnTSO) {
+            hv_windows_flags |= HV_WINDOWS_TSO;
+            ok = true;
+        }
+        printf("HV CSM: TSO %s (AIDR_EL1=0x%lx ACTLR=0x%lx -> 0x%lx)\n",
+               ok ? "ENABLED" : "FAILED", aidr, before, after);
+    }
+
+    if (caps_out)
+        *caps_out = hv_csm_query_caps(NULL, NULL);
+    return ok;
+}
+
+bool hv_csm_prepare(u64 flags, u64 *caps_out)
+{
+    bool ok = true;
+
+    if ((flags & HV_CSM_CTL_PREP_DISARM_NV2) && hv_nv2_cpu_armed()) {
+        if (!hv_nv2_cpu_disarm())
+            ok = false;
+        hv_secondary_info.hcr = mrs(HCR_EL2);
+    }
+    if (flags & HV_CSM_CTL_PREP_WANT_TSO) {
+        if (!hv_csm_set_tso(true, NULL)) {
+            /* Graceful: still return live caps if silicon lacks TSO or ACTLR is locked. */
+            printf("HV CSM: proceeding without hardware TSO (software barrier fallback)\n");
+        }
+    }
+    /* Untrap CNTPCT_EL0 in EL1 during CSM mode so guest RDTSC/timer reads run in
+     * 1 native cycle with zero EL2 traps (and propagate to secondary P-cores). */
+    u64 cnthctl_before = mrs(CNTHCTL_EL2);
+    if (!hv_csm_cnthctl_saved) {
+        hv_csm_saved_cnthctl = cnthctl_before;
+        hv_csm_cnthctl_saved = true;
+    }
+    if (!(cnthctl_before & CNTHCTL_EL1PCTEN)) {
+        msr(CNTHCTL_EL2, cnthctl_before | CNTHCTL_EL1PCTEN);
+        sysop("isb");
+        u64 cnthctl_after = mrs(CNTHCTL_EL2);
+        hv_secondary_info.cnthctl = cnthctl_after;
+        printf("HV CSM: CNTPCT_EL0 untrapped (CNTHCTL=0x%lx -> 0x%lx)\n",
+               cnthctl_before, cnthctl_after);
+    }
+    if (caps_out)
+        *caps_out = hv_csm_query_caps(NULL, NULL);
+    return ok;
+}
+
 static void hv_windows_log_boot_ctxr(void)
 {
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
