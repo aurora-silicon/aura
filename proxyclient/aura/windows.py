@@ -516,10 +516,12 @@ def plan_profile(filename):
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
-        pcie = {(0x6031, "Mac15,9"): "j516c-v1"}.get((chip, model), pcie)
-    require(pcie in ("disabled", "j516c-v1"), "unsupported PCIe handoff profile")
-    require(pcie == "disabled" or (chip == 0x6031 and model == "Mac15,9"),
+        pcie = {(0x6031, "Mac15,9"): "j516c-v1", (0x6030, "Mac15,6"): "j514s-v1"}.get((chip, model), pcie)
+    require(pcie in ("disabled", "j516c-v1", "j514s-v1"), "unsupported PCIe handoff profile")
+    require(pcie != "j516c-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
+    require(pcie != "j514s-v1" or (chip == 0x6030 and model == "Mac15,6"),
+            "j514s-v1 PCIe handoff requires chip 0x6030 and model Mac15,6")
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
     on_poweroff = profile.get("on_poweroff", "stay")

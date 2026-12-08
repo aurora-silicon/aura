@@ -5,12 +5,37 @@ import zlib
 
 from .windows import require
 
+_PCIE_PROFILES = {
+    "j516c-v1": {
+        "name": "J516c",
+        "apcie_path": "/arm-io/apcie0",
+        "port0_reg": 8,
+        "port0_phy": 10,
+        "port0_perst": 4,
+        "port1_reg": 13,
+        "port1_phy": 15,
+        "port1_perst": 5,
+    },
+    "j514s-v1": {
+        "name": "J514s",
+        "apcie_path": "/arm-io/apcie",
+        "port0_reg": 7,
+        "port0_phy": 9,
+        "port0_perst": 0xA7,
+        "port1_reg": 11,
+        "port1_phy": 13,
+        "port1_perst": 0xA8,
+    },
+}
+
+
 def prepare_j516c_pcie_power(hv):
-    """Power on T6031/J516c Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
-    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+    """Power on T6031/J516c or T6030/J514s Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
+    pcie_profile = getattr(hv, "windows_pcie", "disabled")
+    if pcie_profile == "disabled":
         return None
-    require(hv.windows_pcie == "j516c-v1",
-            "unsupported J516c PCIe handoff profile")
+    require(pcie_profile in _PCIE_PROFILES,
+            f"unsupported PCIe handoff profile: {pcie_profile!r}")
     import time
     from .fw.smc import SMCClient
 
@@ -31,15 +56,18 @@ def prepare_j516c_pcie_power(hv):
 
 
 def prepare_j516c_pcie_handoff(hv):
-    """Bring up T6031/J516c apcie0 (BCM4388 Wi-Fi/BT + GL9755 SDXC) and install NWH2 v2 DART handoff.
+    """Bring up T6031/J516c or T6030/J514s apcie (BCM4388 Wi-Fi/BT + GL9755 SDXC) and install NWH2 v2 DART handoff.
 
     Runs after hv.init() because hv_init() unconditionally calls pcie_shutdown().
     SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
     """
-    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+    pcie_profile = getattr(hv, "windows_pcie", "disabled")
+    if pcie_profile == "disabled":
         return None
-    require(hv.windows_pcie == "j516c-v1",
-            "unsupported J516c PCIe handoff profile")
+    require(pcie_profile in _PCIE_PROFILES,
+            f"unsupported PCIe handoff profile: {pcie_profile!r}")
+    cfg = _PCIE_PROFILES[pcie_profile]
+    board_name = cfg["name"]
     import time
     import zlib
 
@@ -48,18 +76,18 @@ def prepare_j516c_pcie_handoff(hv):
     adt = u.adt
     ba = u.ba
     p.get_exc_count()
-    apcie = adt["/arm-io/apcie0"]
+    apcie = adt[cfg["apcie_path"]]
     ecam = apcie.get_reg(0)[0]
     gpio0 = adt["/arm-io/gpio0"].get_reg(0)[0]
-    port0_base, port0_phy = apcie.get_reg(8)[0], apcie.get_reg(10)[0]
-    port1_base, port1_phy = apcie.get_reg(13)[0], apcie.get_reg(15)[0]
+    port0_base, port0_phy = apcie.get_reg(cfg["port0_reg"])[0], apcie.get_reg(cfg["port0_phy"])[0]
+    port1_base, port1_phy = apcie.get_reg(cfg["port1_reg"])[0], apcie.get_reg(cfg["port1_phy"])[0]
     dart0_base = adt["/arm-io/dart-apcie0"].get_reg(0)[0]
     dart1_base = adt["/arm-io/dart-apcie1"].get_reg(0)[0]
     require(dart0_base == 0x594000000 and dart1_base == 0x595000000,
-            f"unexpected T6031 DART bases: dart0={dart0_base:#x} dart1={dart1_base:#x}")
+            f"unexpected {board_name} DART bases: dart0={dart0_base:#x} dart1={dart1_base:#x}")
 
-    # 1. Initialize apcie0 root complex and PHYs (after hv.init()'s pcie_shutdown()).
-    require(p.pcie_init() == 0, "p.pcie_init() failed for J516c apcie0")
+    # 1. Initialize apcie root complex and PHYs (after hv.init()'s pcie_shutdown()).
+    require(p.pcie_init() == 0, f"p.pcie_init() failed for {board_name} {cfg['apcie_path']}")
 
     def _gpio_set_out(pin, level):
         addr = gpio0 + 4 * pin
@@ -97,8 +125,8 @@ def prepare_j516c_pcie_handoff(hv):
     # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on ports 0 and 1.
     port_results = {}
     for idx, pbase, pphy, pin in (
-        (0, port0_base, port0_phy, 4),
-        (1, port1_base, port1_phy, 5),
+        (0, port0_base, port0_phy, cfg["port0_perst"]),
+        (1, port1_base, port1_phy, cfg["port1_perst"]),
     ):
         _gpio_set_out(pin, False)
         time.sleep(0.001)
@@ -261,7 +289,7 @@ def prepare_j516c_pcie_handoff(hv):
     _program_port_msi(port0_base)
 
     receipt = {
-        "profile": "j516c-v1",
+        "profile": pcie_profile,
         "reservation_base": hex(rsv_base),
         "reservation_size": hex(rsv_size),
         "guest_top": hex(guest_top),
@@ -272,7 +300,7 @@ def prepare_j516c_pcie_handoff(hv):
         "ports": port_results,
     }
     hv.windows_pcie_handoff = receipt
-    print(f"J516c PCIe handoff: NWH2 v2 installed @ {rsv_base:#x}+{rsv_size:#x}, "
+    print(f"{board_name} PCIe handoff: NWH2 v2 installed @ {rsv_base:#x}+{rsv_size:#x}, "
           f"port0={port_results['port0']['endpoints']}, port1={port_results['port1']['endpoints']}", flush=True)
     return receipt
 
