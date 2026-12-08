@@ -26,7 +26,7 @@ def test_emit_reproduces_rows():
     norm = lambda s: re.sub(r'\s+', '', s)
     rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}
     emitted = [norm(line) for line in gen.emit(FACTS, SOURCE).splitlines()]
-    known = {r for r, _ in gen.KNOWN_DIFFERENCES.items()}
+    known = set(gen.KNOWN_DIFFERENCES)
     mismatched = [e for e in emitted if e not in rows and not any(f'"{k}"' in e for k in known)]
     assert not mismatched, mismatched
 
@@ -48,3 +48,31 @@ def test_mutation_is_caught(name):
     MUTATIONS[name](facts)
     errors, _, _ = gen.check(facts, SOURCE)
     assert errors, f'{name}: mutation survived'
+
+
+SOURCE_MUTATIONS = {
+    'lowercase-uuid': lambda t: t.replace('3FC79C19-5D8B-3EE9-80FF-0F49FC416C00', '3fc79c19-5d8b-3ee9-80ff-0f49fc416c00'),
+    'space-before-brace': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01" }'),
+    'known-difference-row': lambda t: t.replace('"iBoot-8422.121.3.1.1"', '"iBoot-0.0.0"'),
+    'unparsable-version-row': lambda t: t.replace('[V27_2]      = {V27_2,', '[V27_2]      = {V27_2 /* x */,'),
+}
+
+
+@pytest.mark.parametrize('name', sorted(SOURCE_MUTATIONS))
+def test_source_mutation_is_caught(name):
+    source = SOURCE_MUTATIONS[name](SOURCE)
+    assert source != SOURCE, f'{name}: mutation did not apply'
+    errors, _, _ = gen.check(copy.deepcopy(FACTS), source)
+    assert errors, f'{name}: mutation survived'
+
+
+def test_space_before_brace_still_parsed():
+    source = SOURCE.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00" }')
+    errors, _, gpu = gen.check(FACTS, source)
+    assert not errors and gpu == gen.check(FACTS, SOURCE)[2]
+
+
+def test_documented_check_flag():
+    import subprocess, sys
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/fwabi/aura_fw_gen.py'), '--check'], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr

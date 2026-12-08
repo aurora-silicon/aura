@@ -16,7 +16,7 @@ The facts are computed from Apple's public macOS restore images:
 
 --emit prints the fw_versions[] rows of the releases that have their own row.
 
-Usage: tools/fwabi/aura_fw_gen.py [--facts JSON] [--source FILE] [--emit]
+Usage: tools/fwabi/aura_fw_gen.py [--check] [--facts JSON] [--source FILE] [--emit]
 """
 import argparse
 import json
@@ -26,9 +26,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# release: why aura's row differs from the full restore image.
+# release: (the exact iBoot string aura's row carries, why it differs from the full restore image).
 KNOWN_DIFFERENCES = {
-    '13.4.1': 'the 13.4.1 restore image ships the 13.4 iBoot; the row keeps the string seen on updated Macs',
+    '13.4.1': ('iBoot-8422.121.3.1.1',
+               'the 13.4.1 restore image ships the 13.4 iBoot; the row keeps the string seen on updated Macs'),
 }
 
 # The release whose restore image a GPU image row was computed from.
@@ -41,22 +42,39 @@ def load(path):
     return facts
 
 
+def table(source, name):
+    m = re.search(rf'{name}\[[^\]]*\]\s*=\s*\{{(.*?)\n\}};', source, re.S)
+    assert m, f'{name}: table not found'
+    return m[1]
+
+
 def rows(source):
-    vers = re.findall(r'\[(V\w+)\]\s*=\s*\{V\w+,\s*"([^"]+)",\s*\{([^}]*)\},\s*(\d+),\s*"([^"]+)"\}', source)
-    gpu = re.findall(r'\{(T\d{4}),\s*(V\w+),\s*"(g1\d[a-z])[^"]*",[^"]*"([0-9A-F-]{36})"\}', source)
-    return vers, gpu
+    """Every row of fw_versions[] and every nub-UUID row of gfx_fw_images[], plus the rows that did not parse."""
+    vt, gt = table(source, 'fw_versions'), table(source, 'gfx_fw_images')
+    vrow = r'\[(V\w+)\]\s*=\s*\{\s*V\w+\s*,\s*"([^"]+)"\s*,\s*\{([^}]*)\}\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\}'
+    vers = re.findall(vrow, vt)
+    unparsed = [f'fw_versions row {e}' for e in re.findall(r'\[(V\w+)\]\s*=', vt)
+                if e not in {v[0] for v in vers}]
+    # A nub-UUID row ends with a quoted 36-character string; match any case so a changed one is compared, not lost.
+    grow = r'\{\s*(T\d{4})\s*,\s*(V\w+)\s*,\s*"(g1\d[a-z])[^"]*"\s*,[^"]*"([0-9A-Fa-f-]{36})"\s*\}'
+    gpu = re.findall(grow, gt)
+    nub = re.findall(r'"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"', gt)
+    if len(nub) != len(gpu):
+        unparsed.append(f'gfx_fw_images: {len(nub)} UUID strings but {len(gpu)} parsed rows')
+    return vers, gpu, unparsed
 
 
 def check(facts, source):
-    vers, gpu = rows(source)
+    vers, gpu, unparsed = rows(source)
     assert vers and gpu, 'tables not found'
     by_name = {name: ib for _, name, _, _, ib in vers}
     known = {ib for *_, ib in vers}
-    errors, own = [], 0
+    errors, own = [f'cannot parse {u}' for u in unparsed], 0
     for r in facts['os_releases']:
         if r['release'] in by_name:
             own += 1
-            if by_name[r['release']] != r['iboot'] and r['release'] not in KNOWN_DIFFERENCES:
+            known_row = KNOWN_DIFFERENCES.get(r['release'], (None,))[0]
+            if by_name[r['release']] not in (r['iboot'], known_row):
                 errors.append(f"{r['release']}: row {by_name[r['release']]} != image {r['iboot']}")
         elif r['iboot'] not in known:
             errors.append(f"{r['release']} ({r['build']}): {r['iboot']} is in no row; aura reports unknown")
@@ -75,7 +93,7 @@ def check(facts, source):
 
 
 def emit(facts, source):
-    vers, _ = rows(source)
+    vers, _, _ = rows(source)
     enum = {name: e for e, name, *_ in vers}
     out = []
     for r in facts['os_releases']:
@@ -92,6 +110,7 @@ def main():
     ap.add_argument('--facts', default=ROOT / 'tools/fwabi/firmware-facts.json')
     ap.add_argument('--source', default=ROOT / 'src/firmware.c')
     ap.add_argument('--emit', action='store_true')
+    ap.add_argument('--check', action='store_true', help='check the tables (the default)')
     a = ap.parse_args()
     facts, source = load(a.facts), Path(a.source).read_text()
     if a.emit:
