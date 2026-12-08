@@ -4,6 +4,7 @@
 #include "aic.h"
 #include "aic_regs.h"
 #include "hv.h"
+#include "hv_exc_internal.h"
 #include "hv_nv2.h"
 #include "hv_vgic.h"
 #include "smp.h"
@@ -325,7 +326,18 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
                smp_id());
     } else if (config_write && (*val & AIC2_GLOBAL_CONFIG_ENABLE) &&
                hv_native_aic_windows_active()) {
-        hv_native_aic_windows_controller_ready("AIC2 CONFIG enable");
+        u32 cpu = smp_id();
+
+        /* T6030 only: the J514s guest enables CONFIG at LocalUnit before IoUnit is up. */
+        if (chip_id == T6030 && cpu < MAX_CPUS && !hv_native_aic_windows_ready() &&
+            native_aic_local_unit_ready[cpu] &&
+            native_aic_last_progress[cpu] == NTASI_STEP_LOCAL_UNIT_READY) {
+            printf("HV: windows-native-aic: CONFIG enable at LocalUnit (step 35) on CPU %d; "
+                   "holding carrier until IoUnit\n",
+                   cpu);
+        } else {
+            hv_native_aic_windows_controller_ready("AIC2 CONFIG enable");
+        }
     }
     return true;
 }

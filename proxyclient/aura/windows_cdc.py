@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: MIT
 """Continuous, outbound-only logging from an explicit dedicated CDC port."""
 import hashlib
+import os
 from pathlib import Path
 import threading
+import time
 
 from .windows_serial import escape_serial
+
+_VUART_PACE_BYTES = 96
+_VUART_PACE_DELAY = 0.012
 
 
 class CdcSerialRecorder:
@@ -19,14 +24,22 @@ class CdcSerialRecorder:
         self.state = {"bytes_received": 0, "chunks_received": 0,
                       "sha256": hashlib.sha256().hexdigest()}
         self.dev = self.raw = self.text = self.thread = None
+        self._write_lock = threading.Lock()
+        # Optional live file bridge (rx/tx files) for the guest vUART; off unless
+        # AURA_VUART_DIR names a directory.
+        self._bridge_dir = os.environ.get("AURA_VUART_DIR", "").strip()
+        self._bridge_rx = None
+        self._bridge_tx_thread = None
         try:
             self.raw = (self.directory / "guest-serial.bin").open("xb")
             self.text = (self.directory / "guest-serial.log").open("x", encoding="ascii", newline="\n")
             self.dev = serial.Serial(device, 115200, timeout=0.1, write_timeout=1)
             self.dev.dtr = True
+            self._start_bridge()
             self.thread = threading.Thread(target=self._read, name="aura-guest-cdc", daemon=True)
             self.thread.start()
         except BaseException:
+            self._stop_bridge()
             for resource in (self.dev, self.raw, self.text):
                 if resource is not None:
                     try:
@@ -34,6 +47,75 @@ class CdcSerialRecorder:
                     except Exception:
                         pass
             raise
+
+    def _start_bridge(self):
+        if not self._bridge_dir:
+            return
+        try:
+            bdir = Path(self._bridge_dir)
+            tx_dir = bdir / "tx"
+            tx_dir.mkdir(parents=True, exist_ok=True)
+            for stale in tx_dir.iterdir():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+            rx_path = bdir / "rx.log"
+            self._bridge_rx = rx_path.open("wb")
+            self._bridge_tx_thread = threading.Thread(
+                target=self._tx_poll_loop, args=(tx_dir,),
+                name="aura-guest-cdc-tx", daemon=True,
+            )
+            self._bridge_tx_thread.start()
+        except Exception:
+            self._bridge_rx = None
+
+    def _tx_poll_loop(self, tx_dir):
+        while not self.stop.is_set():
+            try:
+                entries = sorted(p for p in tx_dir.iterdir() if p.suffix == ".bin")
+            except OSError:
+                entries = []
+            if not entries:
+                time.sleep(0.005)
+                continue
+            for path in entries:
+                if self.stop.is_set():
+                    break
+                try:
+                    data = path.read_bytes()
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+                if not data:
+                    continue
+                with self._write_lock:
+                    if self.dev is not None and not self.stop.is_set():
+                        for off in range(0, len(data), _VUART_PACE_BYTES):
+                            chunk = data[off : off + _VUART_PACE_BYTES]
+                            self.dev.write(chunk)
+                            self.dev.flush()
+                            if len(data) > _VUART_PACE_BYTES:
+                                time.sleep(_VUART_PACE_DELAY)
+
+    def _broadcast(self, data):
+        rx = self._bridge_rx
+        if rx is None:
+            return
+        try:
+            rx.write(data)
+            rx.flush()
+        except Exception:
+            pass
+
+    def _stop_bridge(self):
+        rx = self._bridge_rx
+        self._bridge_rx = None
+        if rx is not None:
+            try:
+                rx.close()
+            except Exception:
+                pass
 
     def _issue(self, phase, error):
         if len(self.issues) < 16:
@@ -59,10 +141,12 @@ class CdcSerialRecorder:
                               "sha256": digest.hexdigest()}
                 self.text.write(escape_serial(data))
                 self.text.flush()
+                self._broadcast(data)
         except Exception as error:
             if not self.stop.is_set():
                 self._issue("read-or-file", error)
         finally:
+            self._stop_bridge()
             for name, resource in (("port", self.dev), ("raw", self.raw), ("readable", self.text)):
                 try:
                     resource.close()
@@ -82,6 +166,7 @@ class CdcSerialRecorder:
 
     def close(self):
         self.stop.set()
+        self._stop_bridge()
         if self.thread is None:
             return
         self.thread.join(1)
