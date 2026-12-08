@@ -1129,7 +1129,8 @@ static void hv_set_gxf_vbar(void)
 /* Apply the explicit E boot state once, before any device handoff of guest entry. */
 static bool hv_windows_apply_ecpu(void)
 {
-    if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && hv_soc_caps_get()->supports_t6031_boot_dvfs) {
+    if (hv_soc_caps_get()->supports_t6031_boot_dvfs &&
+        ((hv_windows_flags & HV_WINDOWS_CPUFREQ) || chip_id == T6030)) {
         if (hv_windows_ecpu_attempted)
             return false;
         hv_windows_ecpu_attempted = true;

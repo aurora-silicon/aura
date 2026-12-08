@@ -880,40 +880,57 @@ int cpufreq_t8142_raise_ecpu(u32 state)
 
 int cpufreq_t6031_windows_boot(void)
 {
-    if (chip_id != T6031)
-        return -1;
-
-    if (cpufreq_init()) {
-        printf("cpufreq: T6031 cpufreq_init() failed\n");
+    const struct cluster_t *clusters;
+    const char *soc;
+    if (chip_id == T6031) {
+        clusters = t6031_clusters;
+        soc = "T6031";
+    } else if (chip_id == T6030) {
+        clusters = t6030_clusters;
+        soc = "T6030";
+    } else {
         return -1;
     }
 
-    for (unsigned int i = 0; t6031_clusters[i].base; i++) {
-        const struct cluster_t *c = &t6031_clusters[i];
+    if (cpufreq_init()) {
+        printf("cpufreq: %s cpufreq_init() failed\n", soc);
+        return -1;
+    }
+
+    for (unsigned int i = 0; clusters[i].base; i++) {
+        const struct cluster_t *c = &clusters[i];
         if (!c->pcluster)
             continue;
         for (u32 ps = c->default_pstate + 1u; ps <= T6031_WINDOWS_PCPU_TARGET; ps++) {
             if (set_pstate(c, ps)) {
-                printf("cpufreq: T6031 %s failed stepping to P%u\n", c->name, ps);
+                printf("cpufreq: %s %s failed stepping to P%u\n", soc, c->name, ps);
                 return -1;
             }
         }
         u64 after = read64(c->base + CLUSTER_PSTATE);
         if (pstate_reg_to_pstate(after) != T6031_WINDOWS_PCPU_TARGET ||
             (after & CLUSTER_PSTATE_BUSY)) {
-            printf("cpufreq: T6031 %s command 0x%lx after raising to P%u\n", c->name, after,
+            printf("cpufreq: %s %s command 0x%lx after raising to P%u\n", soc, c->name, after,
                    T6031_WINDOWS_PCPU_TARGET);
             return -1;
         }
     }
 
-    printf("cpufreq: T6031 Windows boot states: ECPU0=P%u (0x%lx) PCPU0=P%u (0x%lx) PCPU1=P%u (0x%lx)\n",
-           pstate_reg_to_pstate(read64(t6031_clusters[0].base + CLUSTER_PSTATE)),
-           read64(t6031_clusters[0].base + CLUSTER_PSTATE),
-           pstate_reg_to_pstate(read64(t6031_clusters[1].base + CLUSTER_PSTATE)),
-           read64(t6031_clusters[1].base + CLUSTER_PSTATE),
-           pstate_reg_to_pstate(read64(t6031_clusters[2].base + CLUSTER_PSTATE)),
-           read64(t6031_clusters[2].base + CLUSTER_PSTATE));
+    if (chip_id == T6031) {
+        printf("cpufreq: T6031 Windows boot states: ECPU0=P%u (0x%lx) PCPU0=P%u (0x%lx) PCPU1=P%u (0x%lx)\n",
+               pstate_reg_to_pstate(read64(t6031_clusters[0].base + CLUSTER_PSTATE)),
+               read64(t6031_clusters[0].base + CLUSTER_PSTATE),
+               pstate_reg_to_pstate(read64(t6031_clusters[1].base + CLUSTER_PSTATE)),
+               read64(t6031_clusters[1].base + CLUSTER_PSTATE),
+               pstate_reg_to_pstate(read64(t6031_clusters[2].base + CLUSTER_PSTATE)),
+               read64(t6031_clusters[2].base + CLUSTER_PSTATE));
+    } else {
+        for (unsigned int i = 0; clusters[i].base; i++) {
+            u64 reg = read64(clusters[i].base + CLUSTER_PSTATE);
+            printf("cpufreq: %s Windows boot state %s=P%u (0x%lx)\n", soc, clusters[i].name,
+                   pstate_reg_to_pstate(reg), reg);
+        }
+    }
     return 0;
 }
 #endif

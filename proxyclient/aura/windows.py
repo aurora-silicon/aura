@@ -89,6 +89,7 @@ MTP_RESERVED_SIZE = 0x200000
 MTP_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
 
 
@@ -239,6 +240,7 @@ class LaunchPlan:
     guest_ram: tuple = None
     ipi: str = "poll"
     on_reset: str = "stay"
+    on_poweroff: str = "stay"
     gic_cpuif: str = "carrier"
     wfi: str = "poll"
     nested_el2: bool = False
@@ -365,7 +367,7 @@ def plan_profile(filename):
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
                              "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie",
-                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi", "nested_el2"},
+                             "guest_ram", "ipi", "on_reset", "on_poweroff", "gic_cpuif", "wfi", "nested_el2"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -420,16 +422,23 @@ def plan_profile(filename):
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
-        usb = {(0x8142, "Mac17,3"): "j813-v1", (0x6031, "Mac15,9"): "j516c-v1"}.get((chip, model), usb)
+        usb = {
+            (0x8142, "Mac17,3"): "j813-v1",
+            (0x6031, "Mac15,9"): "j516c-v1",
+            (0x6030, "Mac15,6"): "j514s-v1",
+        }.get((chip, model), usb)
     if usb == "j813-v1":
         require(chip == 0x8142 and model == "Mac17,3",
                 "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
     elif usb == "j516c-v1":
         require(chip == 0x6031 and model == "Mac15,9",
                 "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
+    elif usb == "j514s-v1":
+        require(chip == 0x6030 and model == "Mac15,6",
+                "j514s-v1 USB-C/USB4 handoff requires chip 0x6030 and model Mac15,6")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, or j516c-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j516c-v1, or j514s-v1")
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
@@ -513,6 +522,8 @@ def plan_profile(filename):
             "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
+    on_poweroff = profile.get("on_poweroff", "stay")
+    require(on_poweroff in ("stay", "reboot"), "on_poweroff must be stay or reboot")
     wfi = t8152_wfi_field(profile, chip)
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
@@ -537,7 +548,7 @@ def plan_profile(filename):
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
                       ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
                       pcie=pcie, guest_ram=guest_ram, ipi=ipi, on_reset=on_reset,
-                      gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
+                      on_poweroff=on_poweroff, gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
 
 
 T8152_CHIP = 0x8152
@@ -1182,10 +1193,15 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             report["result"] = {1: "guest-powered-off-unqualified",
                                 2: "guest-reset-requested-unqualified"}.get(
                                     result, "guest-returned-unqualified")
-            if result == 2 and getattr(plan, "on_reset", "stay") == "reboot":
-                # The guest ran with no NVMe of its own (T8152 denylist), so this is
-                # aura's session only; the resident refuses the reset if shutdown fails.
-                report["result"] = "guest-reset-nvme-shutdown-then-reboot"
+            if (result == 2 and getattr(plan, "on_reset", "stay") == "reboot") or (
+                result == 1 and getattr(plan, "on_poweroff", "stay") == "reboot"
+            ):
+                # Trigger full hardware reboot on guest reset or poweroff when requested.
+                report["result"] = (
+                    "guest-reset-nvme-shutdown-then-reboot"
+                    if result == 2
+                    else "guest-poweroff-nvme-shutdown-then-reboot"
+                )
                 (output / "launch.json").write_text(json.dumps(report, indent=2) + "\n")
                 session.system_reset()
             return report

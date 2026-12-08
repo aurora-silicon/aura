@@ -1406,7 +1406,9 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
     }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {
         if (ctx->regs[1] == HV_DEEP_WFI_ENTER &&
-            chip_id == T6031 && cpu_features->apple_sysregs_unlocked &&
+            (chip_id == T6031 ||
+             (chip_id == T6030 && hv_soc_caps_get()->supports_deep_wfi_cap)) &&
+            cpu_features->apple_sysregs_unlocked &&
             !hv_windows_nested_el2_enabled()) {
             if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
                 __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
