@@ -102,3 +102,28 @@ def test_version_row_trailing_comma_and_comment():
     source = SOURCE.replace(row, row[:-1] + ', /* note */ }')
     errors, own, _ = gen.check(FACTS, source)
     assert not errors and own == gen.check(FACTS, SOURCE)[1], errors
+
+
+UUID = '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"'
+LEGAL_FORMS = {
+    # quoted text that looks like a comment or a brace is label text, not syntax
+    'line-comment-in-label': lambda t: t.replace('"g15s 27.2 a000"', '"g15s 27.2 a000 // retail"'),
+    'brace-in-label': lambda t: t.replace('"g15s 27.2 a000"', '"g15s 27.2 a000 {x}"'),
+    'block-comment-with-table-end': lambda t: t.replace(
+        '    {T6030, V27_2, "g15s 27.2 a000"', '    /* old rows\n};\n    */\n    {T6030, V27_2, "g15s 27.2 a000"'),
+}
+
+
+@pytest.mark.parametrize('form', sorted(LEGAL_FORMS))
+def test_label_and_comment_forms_keep_every_row(form):
+    source = LEGAL_FORMS[form](SOURCE)
+    assert source != SOURCE
+    errors, _, gpu = gen.check(FACTS, source)
+    assert not errors and gpu == gen.check(FACTS, SOURCE)[2], errors
+    changed = source.replace(UUID, UUID[:-2] + '1"')
+    assert gen.check(FACTS, changed)[0], f'{form}: a changed UUID passed'
+
+
+def test_unterminated_row_is_reported():
+    source = SOURCE.replace(UUID + '},', UUID + ',')
+    assert gen.check(FACTS, source)[0], 'an unterminated row passed'
