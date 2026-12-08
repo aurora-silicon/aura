@@ -26,9 +26,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# release: (the exact iBoot string aura's row carries, why it differs from the full restore image).
+# release: (the exact iBoot string aura's row carries, the exact one its full restore image carries, why they differ).
 KNOWN_DIFFERENCES = {
-    '13.4.1': ('iBoot-8422.121.3.1.1',
+    '13.4.1': ('iBoot-8422.121.3.1.1', 'iBoot-8422.121.1',
                'the 13.4.1 restore image ships the 13.4 iBoot; the row keeps the string seen on updated Macs'),
 }
 
@@ -58,9 +58,13 @@ def rows(source):
     # A nub-UUID row ends with a quoted 36-character string; match any case so a changed one is compared, not lost.
     grow = r'\{\s*(T\d{4})\s*,\s*(V\w+)\s*,\s*"(g1\d[a-z])[^"]*"\s*,[^"]*"([0-9A-Fa-f-]{36})"\s*\}'
     gpu = re.findall(grow, gt)
-    nub = re.findall(r'"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"', gt)
-    if len(nub) != len(gpu):
-        unparsed.append(f'gfx_fw_images: {len(nub)} UUID strings but {len(gpu)} parsed rows')
+    # Candidate rows are counted without validating the UUID: every row whose last field is a quoted string.
+    # A malformed value (short, non-hex) is then a row that did not parse, not a row that vanished.
+    cand = re.findall(r'\{\s*(T\d{4})\s*,\s*(V\w+)\s*,\s*"[^"]*"\s*,(?:\{[^{}]*\}|[^{}"])*"([^"]*)"\s*\}', gt)
+    good = {u for *_, u in gpu}
+    unparsed += [f'gfx_fw_images row {soc} {ver}: nub UUID "{u}" is not a UUID' for soc, ver, u in cand if u not in good]
+    if len(cand) != len(gpu):
+        unparsed.append(f'gfx_fw_images: {len(cand)} UUID rows but {len(gpu)} parsed')
     return vers, gpu, unparsed
 
 
@@ -73,9 +77,15 @@ def check(facts, source):
     for r in facts['os_releases']:
         if r['release'] in by_name:
             own += 1
-            known_row = KNOWN_DIFFERENCES.get(r['release'], (None,))[0]
-            if by_name[r['release']] not in (r['iboot'], known_row):
-                errors.append(f"{r['release']}: row {by_name[r['release']]} != image {r['iboot']}")
+            row = by_name[r['release']]
+            if r['release'] in KNOWN_DIFFERENCES:
+                # both sides of the reviewed difference are pinned: the row string and the restore-image string
+                want_row, want_image, _ = KNOWN_DIFFERENCES[r['release']]
+                if (row, r['iboot']) != (want_row, want_image):
+                    errors.append(f"{r['release']}: row {row} / image {r['iboot']} is not the reviewed pair "
+                                  f"{want_row} / {want_image}")
+            elif row != r['iboot']:
+                errors.append(f"{r['release']}: row {row} != image {r['iboot']}")
         elif r['iboot'] not in known:
             errors.append(f"{r['release']} ({r['build']}): {r['iboot']} is in no row; aura reports unknown")
     images = {}

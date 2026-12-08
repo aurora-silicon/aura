@@ -54,6 +54,8 @@ SOURCE_MUTATIONS = {
     'lowercase-uuid': lambda t: t.replace('3FC79C19-5D8B-3EE9-80FF-0F49FC416C00', '3fc79c19-5d8b-3ee9-80ff-0f49fc416c00'),
     'space-before-brace': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01" }'),
     'known-difference-row': lambda t: t.replace('"iBoot-8422.121.3.1.1"', '"iBoot-0.0.0"'),
+    'short-uuid': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C0"'),
+    'non-hex-uuid': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"', '"ZFC79C19-5D8B-3EE9-80FF-0F49FC416C00"'),
     'unparsable-version-row': lambda t: t.replace('[V27_2]      = {V27_2,', '[V27_2]      = {V27_2 /* x */,'),
 }
 
@@ -76,3 +78,11 @@ def test_documented_check_flag():
     import subprocess, sys
     r = subprocess.run([sys.executable, str(ROOT / 'tools/fwabi/aura_fw_gen.py'), '--check'], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_known_difference_image_side_pinned():
+    facts = copy.deepcopy(FACTS)
+    r = next(x for x in facts['os_releases'] if x['release'] == '13.4.1')
+    r['iboot'] = 'iBoot-0.0.0'
+    errors, _, _ = gen.check(facts, SOURCE)
+    assert any('13.4.1' in e for e in errors), errors
