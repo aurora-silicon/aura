@@ -50,18 +50,62 @@
 #define INPUT_REG_OUT_DATA   0x080u /* WO, 64 bytes */
 #define INPUT_REG_REPORT     0x100u /* RO, 64 bytes */
 #define INPUT_REG_STATS      0x180u /* RO, 16 x u32 */
-#define INPUT_REG_END        0x200u /* 0x200..0x3FFF: RAZ/WI */
+/* M6IN v1.1: trackpad geometry, haptic/PTP config, test trigger, and telemetry */
+#define INPUT_REG_TP_WIDTH_001MM       0x200u /* RO */
+#define INPUT_REG_TP_HEIGHT_001MM      0x204u /* RO */
+#define INPUT_REG_TP_RAW_MIN_X         0x208u /* RO (s32) */
+#define INPUT_REG_TP_RAW_MAX_X         0x20cu /* RO (s32) */
+#define INPUT_REG_TP_RAW_MIN_Y         0x210u /* RO (s32) */
+#define INPUT_REG_TP_RAW_MAX_Y         0x214u /* RO (s32) */
+#define INPUT_REG_TP_CAPS_FLAGS        0x218u /* RO */
+#define INPUT_REG_CFG_FLAGS            0x220u /* RW */
+#define INPUT_REG_CFG_HAPTIC           0x224u /* RW */
+#define INPUT_REG_CFG_DWT_MS           0x228u /* RW */
+#define INPUT_REG_CFG_COMMIT           0x22cu /* WO */
+#define INPUT_REG_HAPTIC_TEST          0x230u /* WO */
+#define INPUT_REG_STAT_PALM_REJECTS    0x240u /* RO */
+#define INPUT_REG_STAT_HAPTIC_CLICKS   0x244u /* RO */
+#define INPUT_REG_STAT_DEEP_CLICKS     0x248u /* RO */
+#define INPUT_REG_STAT_MANUAL_TRIGGERS 0x24cu /* RO */
+#define INPUT_REG_END                  0x250u /* 0x250..0x3FFF: RAZ/WI */
 
 #define INPUT_FEAT_KEYBOARD  BIT(0)
 #define INPUT_FEAT_ABSOLUTE  BIT(1)
 #define INPUT_FEAT_RELATIVE  BIT(2)
 #define INPUT_FEAT_CONSUMER  BIT(3)
-#define INPUT_FEAT_PTP       BIT(4) /* I2; never set by this model */
+#define INPUT_FEAT_PTP       BIT(4) /* I2/v1.1: native Precision Touchpad (ID 5) */
+#define INPUT_FEAT_HAPTICS   BIT(5) /* v1.1: haptic actuator & Force Touch controls */
 #define INPUT_FEAT_SRC_HOST  BIT(16)
 #define INPUT_FEAT_SRC_KBD   BIT(17)
 #define INPUT_FEAT_SRC_TP    BIT(18)
 #define INPUT_FEAT_REPORTS   (INPUT_FEAT_KEYBOARD | INPUT_FEAT_ABSOLUTE | INPUT_FEAT_RELATIVE | \
                             INPUT_FEAT_CONSUMER)
+
+/* TP_CAPS_FLAGS (0x218) */
+#define INPUT_TP_CAP_GEOM_DEV    BIT(0)
+#define INPUT_TP_CAP_ACT_READY   BIT(1)
+#define INPUT_TP_CAP_HOST_HAPTIC BIT(2)
+
+/* CFG_FLAGS (0x220) */
+#define INPUT_CFG_FLAG_HAPTIC_EN   BIT(0)
+#define INPUT_CFG_FLAG_SILENT      BIT(1)
+#define INPUT_CFG_FLAG_FORCE_CLICK BIT(2)
+#define INPUT_CFG_FLAG_TAP_CLICK   BIT(3)
+#define INPUT_CFG_FLAG_PALM_REJECT BIT(4)
+#define INPUT_CFG_FLAG_SURFACE_SW  BIT(5)
+#define INPUT_CFG_FLAG_BUTTON_SW   BIT(6)
+#define INPUT_CFG_FLAGS_MASK       0x7fu
+#define INPUT_CFG_FLAGS_DEFAULT    (INPUT_CFG_FLAG_HAPTIC_EN | INPUT_CFG_FLAG_FORCE_CLICK | \
+                                    INPUT_CFG_FLAG_TAP_CLICK | INPUT_CFG_FLAG_PALM_REJECT | \
+                                    INPUT_CFG_FLAG_SURFACE_SW | INPUT_CFG_FLAG_BUTTON_SW)
+
+/* CFG_HAPTIC (0x224) & CFG_DWT_MS (0x228) defaults */
+#define INPUT_CFG_HAPTIC_DEFAULT (50u | (2u << 8) | (0u << 16) | (10u << 24))
+#define INPUT_CFG_DWT_DEFAULT    300u
+
+/* CFG_COMMIT (0x22C) */
+#define INPUT_CFG_COMMIT_APPLY   BIT(0)
+#define INPUT_CFG_COMMIT_PREVIEW BIT(1)
 
 #define INPUT_CTRL_ENABLE   BIT(0)
 #define INPUT_CTRL_IRQ_EN   BIT(1)
@@ -102,10 +146,18 @@ enum input_stat {
 #define INPUT_RID_ABSOLUTE 2u
 #define INPUT_RID_RELATIVE 3u
 #define INPUT_RID_CONSUMER 4u
+#define INPUT_RID_PTP      5u
 #define INPUT_LEN_KEYBOARD 22u
 #define INPUT_LEN_ABSOLUTE 8u
 #define INPUT_LEN_RELATIVE 8u
 #define INPUT_LEN_CONSUMER 3u
+#define INPUT_LEN_PTP      50u
+#define INPUT_FEAT_RID_PTP_MODE      0x08u
+#define INPUT_FEAT_RID_SELECTIVE     0x09u
+#define INPUT_FEAT_RID_THRESHOLD     0x0au
+#define INPUT_FEAT_RID_INTENSITY     0x41u
+#define INPUT_OUT_RID_HAPTIC_TRIGGER 0x43u
+#define INPUT_LEN_HAPTIC_TRIGGER     8u
 #define INPUT_REPORT_MAX   64u
 #define INPUT_KBD_BITMAP   20u    /* 160 bits: usages 0x00-0x9F */
 #define INPUT_ABS_MAX      32767u
@@ -207,6 +259,34 @@ struct input_model {
     u64 host_last; /* time of the last accepted host frame */
 
     u32 stats[INPUT_ST_COUNT];
+
+    /* M6IN v1.1 trackpad geometry, config, pending actions, and telemetry */
+    u32 tp_width_001mm;
+    u32 tp_height_001mm;
+    s32 tp_raw_min_x;
+    s32 tp_raw_max_x;
+    s32 tp_raw_min_y;
+    s32 tp_raw_max_y;
+    u32 tp_caps_flags;
+
+    u32 cfg_flags;
+    u32 cfg_haptic;
+    u32 cfg_dwt_ms;
+
+    u32 stat_palm_rejects;
+    u32 stat_haptic_clicks;
+    u32 stat_deep_clicks;
+    u32 stat_manual_triggers;
+
+    bool ptp_mode_dirty;
+    bool cfg_dirty;
+    bool cfg_preview;
+    bool haptic_test_dirty;
+    u8 haptic_test_kind;
+    u8 haptic_test_intensity;
+    bool manual_trigger_dirty;
+    u8 manual_trigger[INPUT_LEN_HAPTIC_TRIGGER];
+    u8 manual_trigger_len;
 };
 
 /*
@@ -248,6 +328,18 @@ void input_model_set_consumer(struct input_model *m, u32 src, u16 usage);
  */
 void input_model_set_relative(struct input_model *m, u32 src, u8 buttons, s16 dx, s16 dy,
                               s8 wheel, s8 pan);
+
+/* Enqueue one 50-byte Precision Touchpad report (Report ID 5, coalescable on overflow). */
+void input_model_set_ptp(struct input_model *m, const u8 report[INPUT_LEN_PTP]);
+
+/* Populate read-only trackpad geometry and haptic capability registers (0x200..0x218). */
+void input_model_set_tp_info(struct input_model *m, u32 width_001mm, u32 height_001mm,
+                             s32 raw_min_x, s32 raw_max_x, s32 raw_min_y, s32 raw_max_y,
+                             u32 caps_flags);
+
+/* Update read-only telemetry counters (0x240..0x24C). */
+void input_model_set_tp_stats(struct input_model *m, u32 palm_rejects, u32 haptic_clicks,
+                              u32 deep_clicks, u32 manual_triggers);
 
 /* All of one source's keys and buttons up (watchdog, RELEASE_ALL, carrier exit). */
 void input_model_release(struct input_model *m, u32 src);

@@ -402,7 +402,7 @@ static void s9_events(void)
     u8 ready[4] = {MTP_EV_READY, 2, 0, 0};
     CHECK(mtp_comm_event(&c, ready, 4, &iface) == MTP_EVT_READY && iface == 2 &&
           c.iface[2].ready);
-    u8 ready_bad[2] = {MTP_EV_READY, 9};
+    u8 ready_bad[2] = {MTP_EV_READY, MTP_MAX_IFACES};
     CHECK(mtp_comm_event(&c, ready_bad, 2, &iface) == MTP_EVT_BAD);
     CHECK(mtp_comm_event(&c, ready, 1, &iface) == MTP_EVT_BAD);
     u8 gpio[5] = {MTP_EV_GPIO, 1, 0, 0, 3};

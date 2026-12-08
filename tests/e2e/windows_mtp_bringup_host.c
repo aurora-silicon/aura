@@ -85,6 +85,8 @@ struct fault {
     /* I2 */
     bool bad_params, bad_fw_crc, no_mt_init, mt_enable_error, afe_assert_fails, afe_release_fails;
     bool fw_no_ack, fw_error, power_error, no_tp_ready, no_geometry;
+    /* M6IN v1.1 actuator & haptics */
+    bool enable_actuator, act_mode_error;
 };
 static struct fault F;
 
@@ -113,6 +115,11 @@ static u32 fw_size_seen;
 static struct tp_report last_ptr;
 static long ptr_dx;
 static u8 mt_seq;
+/* M6IN v1.1: actuator & PTP callbacks */
+static unsigned act_enables, act_get22, act_get23, act_set21, act_play_count, ptp_calls;
+static u8 act_last_mode, act_last_play[64];
+static u16 act_last_play_len;
+static u8 last_ptp[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
 
 static struct mtp_bringup B;
 
@@ -377,9 +384,45 @@ static void take_commands(void)
         if (mtp_frame_parse(f, len, &m) != MTP_PARSE_OK || m.channel != MTP_CH_CMD ||
             !((m.iface == 0 && m.flags == MTP_FLAGS_SET_FEATURE) ||
               (m.iface == 1 && m.flags == MTP_FLAGS_GET_FEATURE && m.len == 1 &&
-               m.data[0] == TP_FEATURE_GEOMETRY))) {
+               m.data[0] == TP_FEATURE_GEOMETRY) ||
+              (m.iface == 4 &&
+               (m.flags == MTP_FLAGS_GET_FEATURE || m.flags == MTP_FLAGS_SET_FEATURE ||
+                m.flags == MTP_FLAGS_SET_OUTPUT)))) {
             printf("FAIL: a malformed command frame\n");
             failures++;
+            continue;
+        }
+        if (m.iface == 4) {
+            if (m.flags == MTP_FLAGS_GET_FEATURE && m.len == 1 &&
+                m.data[0] == APPLE_TAPTIC_PRESS_WAVEFORM) {
+                act_get22++;
+                /* 40-byte factory press waveform (> old 32-byte limit) to verify untruncated read */
+                u8 wf[41];
+                memset(wf, 0, sizeof(wf));
+                wf[0] = APPLE_TAPTIC_PRESS_WAVEFORM;
+                wf[1] = 0x01;
+                wf[2] = 0x2c; /* factory press strength */
+                wf[3] = 0x88; /* softness */
+                for (u32 k = 4; k < sizeof(wf); k++)
+                    wf[k] = (u8)(0x10 + (k & 0x1f));
+                send_to_host(MTP_CH_CMD, m.seq, 4, m.flags, 0, wf, sizeof(wf));
+            } else if (m.flags == MTP_FLAGS_GET_FEATURE && m.len == 1 &&
+                       m.data[0] == APPLE_TAPTIC_RELEASE_WAVEFORM) {
+                act_get23++;
+                u8 wf[4] = {APPLE_TAPTIC_RELEASE_WAVEFORM, 0x01, 0x18, 0x88};
+                send_to_host(MTP_CH_CMD, m.seq, 4, m.flags, 0, wf, sizeof(wf));
+            } else if (m.flags == MTP_FLAGS_SET_FEATURE && m.len == 2 &&
+                       m.data[0] == APPLE_TAPTIC_REPORT_MODE) {
+                act_set21++;
+                act_last_mode = m.data[1];
+                send_to_host(MTP_CH_CMD, m.seq, 4, m.flags, F.act_mode_error ? 0xe00002c2 : 0,
+                             m.data, m.len);
+            } else if (m.flags == MTP_FLAGS_SET_OUTPUT && m.len >= 4 &&
+                       m.data[0] == APPLE_TAPTIC_PLAY_WAVEFORM) {
+                act_play_count++;
+                act_last_play_len = m.len;
+                memcpy(act_last_play, m.data, m.len < sizeof(act_last_play) ? m.len : sizeof(act_last_play));
+            }
             continue;
         }
         if (m.iface == 1) {
@@ -399,6 +442,15 @@ static void take_commands(void)
             mt_enables++;
             send_to_host(MTP_CH_CMD, m.seq, 0, m.flags, F.mt_enable_error ? 0xe00002c2 : 0, m.data,
                          m.len);
+        } else if (m.data[0] == MTP_CMD_ENABLE && m.len == 2 && m.data[1] == 4) {
+            act_enables++;
+            if (F.enable_actuator) {
+                send_to_host(MTP_CH_CMD, m.seq, 0, m.flags, 0, m.data, m.len);
+                u8 ready[4] = {MTP_EV_READY, 4, 0, 0};
+                send_to_host(MTP_CH_SCM_REPORT, 0, 0, MTP_FLAGS_INPUT, 0, ready, 4);
+            } else {
+                send_to_host(MTP_CH_CMD, m.seq, 0, m.flags, 0xe00002c2, m.data, m.len);
+            }
         } else if (m.data[0] == MTP_CMD_FIRMWARE) {
             fw_msgs++;
             CHECK(m.len == 16 && m.data[1] == 2 && m.data[2] == 0 && m.data[3] == 1);
@@ -570,6 +622,13 @@ static void pointer(void *ctx, const struct tp_report *r)
     ptr_dx += r->dx;
 }
 
+static void ptp_cb(void *ctx, const u8 report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH])
+{
+    (void)ctx;
+    ptp_calls++;
+    memcpy(last_ptp, report, sizeof(last_ptp));
+}
+
 static const struct mtp_ops ops = {
     .ctx = NULL,
     .now_us = now_us,
@@ -586,6 +645,7 @@ static const struct mtp_ops ops = {
     .pointer = pointer,
     .afe_reset = afe_reset,
     .dma_sync = dma_sync,
+    .ptp = ptp_cb,
 };
 
 static void machine(void)
@@ -615,6 +675,11 @@ static void machine(void)
     memset(&last_ptr, 0, sizeof(last_ptr));
     ptr_dx = 0;
     mt_seq = 0;
+    act_enables = act_get22 = act_get23 = act_set21 = act_play_count = ptp_calls = 0;
+    act_last_mode = 0;
+    act_last_play_len = 0;
+    memset(act_last_play, 0, sizeof(act_last_play));
+    memset(last_ptp, 0, sizeof(last_ptp));
     if (want_tp) {
         /* The launcher's work: the payload and the parameter page (tp defaults). */
         for (u32 k = 0; k < FW_LEN; k++)
@@ -1065,6 +1130,93 @@ static void p8_runtime(void)
     want_tp = false;
 }
 
+static void tp_pressure_frame(int x, int y, u16 pressure, bool touching)
+{
+    u8 r[TP_HDR_LEN + TP_REC_LEN];
+    memset(r, 0, sizeof(r));
+    r[0] = TP_REPORT_ID;
+    r[TP_HDR_COUNT] = touching ? 1 : 0;
+    if (touching) {
+        u8 *f = r + TP_HDR_LEN;
+        f[0] = 1; /* pathId = 1 */
+        f[1] = 4; /* TOUCHING */
+        f[TP_REC_X] = (u8)x;
+        f[TP_REC_X + 1] = (u8)((u16)x >> 8);
+        f[TP_REC_Y] = (u8)y;
+        f[TP_REC_Y + 1] = (u8)((u16)y >> 8);
+        f[TP_REC_TOUCH] = 0x80;
+        f[TP_REC_TOUCH + 1] = 0x03;
+        f[26] = (u8)pressure;
+        f[27] = (u8)(pressure >> 8);
+    }
+    send_to_host(MTP_CH_SCM_REPORT, mt_seq++, 1, MTP_FLAGS_INPUT, 0, r,
+                 (u16)(TP_HDR_LEN + (touching ? TP_REC_LEN : 0)));
+}
+
+static void p9_actuator_and_ptp(void)
+{
+    /* Actuator bring-up (0x22 40-byte waveform, 0x23, 0x21=1), PTP reports, Force Touch physics,
+     * live config/preview/test/manual-trigger, and restore_actuator (0x21=0). */
+    int before = failures;
+    F = (struct fault){.enable_actuator = true};
+    want_tp = true;
+    CHECK(attach() == MTP_E_NONE && B.tp_live && B.act_iface == 4 && B.act_live && B.act_host_mode);
+    CHECK(act_enables == 1 && act_get22 == 1 && act_get23 == 1 && act_set21 == 1 &&
+          act_last_mode == 1);
+    CHECK(B.haptics.PressBodyLength == 40 && B.haptics.PressBody[1] == 0x2c);
+    CHECK(B.haptics.ReleaseBodyLength == 3 && B.haptics.ReleaseBody[1] == 0x18);
+
+    /* Enable native PTP mode and drive Force Touch press -> deep press -> release */
+    mtp_bringup_set_ptp_mode(&B, true);
+    tp_pressure_frame(100, 200, 40, true);
+    clock_us += 8000;
+    mtp_bringup_poll(&B, 32);
+    CHECK(ptp_calls == 1 && last_ptp[0] == 5 && last_ptp[48] == 1 && last_ptp[49] == 0);
+    CHECK(act_play_count == 0);
+
+    /* Stage 1 press: pressure 180 -> EMA crosses 120 threshold -> Press 0x53 sent & button=1 */
+    tp_pressure_frame(100, 200, 180, true);
+    clock_us += 8000;
+    mtp_bringup_poll(&B, 32);
+    CHECK(last_ptp[49] == 1 && act_play_count == 1 && act_last_play[0] == 0x53 &&
+          act_last_play_len == 41 && B.haptics.ClicksPlayed == 1);
+
+    /* Stage 2 deep click: pressure 650 -> EMA crosses 500 -> DeepPress 0x53 sent */
+    tp_pressure_frame(100, 200, 650, true);
+    clock_us += 8000;
+    mtp_bringup_poll(&B, 32);
+    CHECK(act_play_count == 2 && act_last_play[0] == 0x53 && B.haptics.DeepClicksPlayed == 1);
+
+    /* Release: lift finger -> Release 0x53 sent & button=0 */
+    tp_pressure_frame(100, 200, 0, false);
+    clock_us += 8000;
+    mtp_bringup_poll(&B, 32);
+    CHECK(last_ptp[49] == 0 && act_play_count == 3 && act_last_play[0] == 0x53 &&
+          act_last_play_len == 4);
+
+    /* Config preview, haptic test, and manual trigger 0x43 */
+    mtp_bringup_apply_config(&B, 0x7du, 70u | (3u << 8) | (1u << 16) | (12u << 24), 400u, true);
+    CHECK(B.fn_mode == KBD_FN_FKEYS && B.haptics.Intensity == 70 && B.haptics.ClickLevel == 3 &&
+          act_play_count == 4 && B.haptics.ManualTriggersPlayed == 1);
+    mtp_bringup_haptic_test(&B, 1u, 0xffu);
+    CHECK(act_play_count == 5 && B.haptics.ManualTriggersPlayed == 2);
+    u8 trig[8] = {0x43, APPLE_HAPTIC_ORDINAL_CLICK, 80, 0, 0, 0, 0, 0};
+    mtp_bringup_manual_trigger(&B, trig, sizeof(trig));
+    CHECK(act_play_count == 6 && B.haptics.ManualTriggersPlayed == 3);
+
+    /* Restore actuator on guest exit -> SET_FEATURE 0x21 = 0 */
+    mtp_bringup_restore_actuator(&B);
+    CHECK(!B.act_host_mode && act_set21 == 2 && act_last_mode == 0);
+    result("tp_actuator_haptics", before, NULL);
+
+    /* Actuator SET_FEATURE 0x21 failure keeps trackpad live with firmware clicks */
+    before = failures;
+    F = (struct fault){.enable_actuator = true, .act_mode_error = true};
+    CHECK(attach() == MTP_E_NONE && B.tp_live && B.act_live && !B.act_host_mode);
+    result("tp_actuator_fail_graceful", before, NULL);
+    want_tp = false;
+}
+
 int main(void)
 {
     area = aligned_alloc(0x4000, MTP_AREA_SIZE);
@@ -1080,6 +1232,7 @@ int main(void)
     p1_happy();
     p2_p7();
     p8_runtime();
+    p9_actuator_and_ptp();
     free(area);
     return failures ? 1 : 0;
 }

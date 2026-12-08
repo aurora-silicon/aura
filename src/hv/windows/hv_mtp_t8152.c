@@ -52,10 +52,21 @@ static u64 poll_max_us, polls, last_frames;
 static u32 reported_kbd, reported_bad, reported_tp;
 static bool reported_latch;
 /* I2 */
-static bool tp_wanted, tp_up;
+static bool tp_wanted, tp_up, act_up;
 static u8 tp_refused; /* the glue's own refusal (identity), kept over mtp_bringup_attach() */
 static smc_dev_t *smc;
 static u32 smc_pcio_writes, smc_pcio_failed;
+
+/* Leaf lock for non-blocking M6IN v1.1 config/test updates (never calls hv_input_*). */
+static DECLARE_SPINLOCK(mtp_cfg_lock);
+static bool pending_ptp_valid, pending_ptp_mode;
+static bool pending_cfg_valid, pending_cfg_preview;
+static u32 pending_cfg_flags, pending_cfg_haptic, pending_cfg_dwt_ms;
+static bool pending_test_valid;
+static u8 pending_test_kind, pending_test_intensity;
+static bool pending_trig_valid;
+static u8 pending_trig_buf[8];
+static u16 pending_trig_len;
 
 static u64 ticks(void)
 {
@@ -346,6 +357,14 @@ static void op_pointer(void *ctx, const struct tp_report *r)
     hv_input_internal_pointer(r->buttons, r->dx, r->dy, r->wheel, r->pan);
 }
 
+static void op_ptp(void *ctx, const u8 report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH])
+{
+    UNUSED(ctx);
+    if (log_ok())
+        printf("HV: input: mtp ptp -> contacts %u btn %u\n", report[48], report[49]);
+    hv_input_internal_ptp(report);
+}
+
 static const struct mtp_ops ops = {
     .ctx = NULL,
     .now_us = now_us,
@@ -362,6 +381,7 @@ static const struct mtp_ops ops = {
     .pointer = op_pointer,
     .afe_reset = op_afe_reset,
     .dma_sync = op_dma_sync,
+    .ptp = op_ptp,
 };
 
 /* I2: the multi-touch nub and its AFE reset, exactly the J804 function. */
@@ -540,6 +560,19 @@ static void log_attach(void)
         if (smc_pcio_writes == 1)
             printf("HV: input: the trackpad AFE was left in reset (the safe state after a failed "
                    "upload)\n");
+        if (mb.act_iface >= 0) {
+            printf("HV: input: MTP actuator: iface %d %s (host_mode %d, step %u, press_wf %zu "
+                   "str 0x%02x, rel_wf %zu str 0x%02x)\n",
+                   mb.act_iface, mb.act_live ? "READY" : "unavailable", (int)mb.act_host_mode,
+                   mb.act_step, mb.haptics.PressBodyLength,
+                   mb.haptics.PressBodyLength >= APPLE_TAPTIC_WAVEFORM_MIN_BODY
+                       ? mb.haptics.PressBody[1]
+                       : 0u,
+                   mb.haptics.ReleaseBodyLength,
+                   mb.haptics.ReleaseBodyLength >= APPLE_TAPTIC_WAVEFORM_MIN_BODY
+                       ? mb.haptics.ReleaseBody[1]
+                       : 0u);
+        }
     }
     printf("HV: input: MTP %s (state 0x%x, reason %u) in %u ms; GPIO refused %u, frames %u, "
            "checksum errors %u, mmio refused %u faulted %u, table refusals %u\n",
@@ -614,6 +647,7 @@ bool hv_mtp_t8152_attach(u64 area, u64 size, bool fn_fkeys, bool trackpad)
     if (tp_refused)
         mb.tp_reason = tp_refused;
     tp_up = rc == MTP_E_NONE && mb.tp_live;
+    act_up = tp_up && mb.act_live;
     tp_wanted = false; /* no SMC access after ATTACH */
     log_attach();
     __atomic_store_n(&live, rc == MTP_E_NONE, __ATOMIC_RELEASE);
@@ -625,6 +659,155 @@ bool hv_mtp_t8152_trackpad_up(void)
     return tp_up;
 }
 
+bool hv_mtp_t8152_actuator_up(void)
+{
+    return act_up;
+}
+
+void hv_mtp_t8152_get_tp_info(u32 *width_001mm, u32 *height_001mm, s32 *min_x, s32 *max_x,
+                              s32 *min_y, s32 *max_y, u32 *caps_flags)
+{
+    *width_001mm = mb.tp.geo.width;
+    *height_001mm = mb.tp.geo.height;
+    *min_x = mb.tp.geo.min_x;
+    *max_x = mb.tp.geo.max_x;
+    *min_y = mb.tp.geo.min_y;
+    *max_y = mb.tp.geo.max_y;
+    u32 caps = 0;
+    if (mb.tp_geometry_device)
+        caps |= BIT(0);
+    if (mb.act_live)
+        caps |= BIT(1);
+    if (mb.act_host_mode)
+        caps |= BIT(2);
+    if (mb.haptics.PressBodyLength >= APPLE_TAPTIC_WAVEFORM_MIN_BODY)
+        caps |= (u32)mb.haptics.PressBody[1] << 8;
+    if (mb.haptics.ReleaseBodyLength >= APPLE_TAPTIC_WAVEFORM_MIN_BODY)
+        caps |= (u32)mb.haptics.ReleaseBody[1] << 16;
+    *caps_flags = caps;
+}
+
+void hv_mtp_t8152_get_tp_stats(u32 *palm_rejects, u32 *haptic_clicks, u32 *deep_clicks,
+                               u32 *manual_triggers)
+{
+    *palm_rejects = __atomic_load_n(&mb.ptp.PalmClassRejections, __ATOMIC_RELAXED) +
+                    __atomic_load_n(&mb.ptp.PalmAreaRejections, __ATOMIC_RELAXED) +
+                    __atomic_load_n(&mb.ptp.PalmTypingRejections, __ATOMIC_RELAXED);
+    *haptic_clicks = __atomic_load_n(&mb.haptics.ClicksPlayed, __ATOMIC_RELAXED);
+    *deep_clicks = __atomic_load_n(&mb.haptics.DeepClicksPlayed, __ATOMIC_RELAXED);
+    *manual_triggers = __atomic_load_n(&mb.haptics.ManualTriggersPlayed, __ATOMIC_RELAXED);
+}
+
+static void flush_pending_cfg(void)
+{
+    bool do_ptp, ptp_en;
+    bool do_cfg, cfg_prev;
+    u32 c_flags, c_haptic, c_dwt;
+    bool do_test;
+    u8 t_kind, t_int;
+    bool do_trig;
+    u8 trig[8];
+    u16 trig_len;
+
+    spin_lock(&mtp_cfg_lock);
+    do_ptp = pending_ptp_valid;
+    ptp_en = pending_ptp_mode;
+    pending_ptp_valid = false;
+
+    do_cfg = pending_cfg_valid;
+    cfg_prev = pending_cfg_preview;
+    c_flags = pending_cfg_flags;
+    c_haptic = pending_cfg_haptic;
+    c_dwt = pending_cfg_dwt_ms;
+    pending_cfg_valid = false;
+    pending_cfg_preview = false;
+
+    do_test = pending_test_valid;
+    t_kind = pending_test_kind;
+    t_int = pending_test_intensity;
+    pending_test_valid = false;
+
+    do_trig = pending_trig_valid;
+    trig_len = pending_trig_len;
+    if (do_trig && trig_len <= sizeof(trig))
+        memcpy(trig, pending_trig_buf, trig_len);
+    pending_trig_valid = false;
+    spin_unlock(&mtp_cfg_lock);
+
+    if (do_ptp)
+        mtp_bringup_set_ptp_mode(&mb, ptp_en);
+    if (do_cfg)
+        mtp_bringup_apply_config(&mb, c_flags, c_haptic, c_dwt, cfg_prev);
+    if (do_test)
+        mtp_bringup_haptic_test(&mb, t_kind, t_int);
+    if (do_trig)
+        mtp_bringup_manual_trigger(&mb, trig, trig_len);
+}
+
+static void try_flush_pending(void)
+{
+    if (!hv_mtp_t8152_live())
+        return;
+    if (!__atomic_test_and_set(&servicer, __ATOMIC_ACQUIRE)) {
+        flush_pending_cfg();
+        __atomic_clear(&servicer, __ATOMIC_RELEASE);
+    }
+}
+
+void hv_mtp_t8152_set_ptp_mode(bool enabled)
+{
+    spin_lock(&mtp_cfg_lock);
+    pending_ptp_mode = enabled;
+    pending_ptp_valid = true;
+    spin_unlock(&mtp_cfg_lock);
+    try_flush_pending();
+}
+
+void hv_mtp_t8152_apply_config(u32 cfg_flags, u32 cfg_haptic, u32 cfg_dwt_ms, bool preview)
+{
+    spin_lock(&mtp_cfg_lock);
+    pending_cfg_flags = cfg_flags;
+    pending_cfg_haptic = cfg_haptic;
+    pending_cfg_dwt_ms = cfg_dwt_ms;
+    if (preview)
+        pending_cfg_preview = true;
+    pending_cfg_valid = true;
+    spin_unlock(&mtp_cfg_lock);
+    try_flush_pending();
+}
+
+void hv_mtp_t8152_haptic_test(u8 kind, u8 intensity)
+{
+    spin_lock(&mtp_cfg_lock);
+    pending_test_kind = kind;
+    pending_test_intensity = intensity;
+    pending_test_valid = true;
+    spin_unlock(&mtp_cfg_lock);
+    try_flush_pending();
+}
+
+void hv_mtp_t8152_manual_trigger(const u8 *report, u16 len)
+{
+    if (!report || len > sizeof(pending_trig_buf))
+        return;
+    spin_lock(&mtp_cfg_lock);
+    memcpy(pending_trig_buf, report, len);
+    pending_trig_len = len;
+    pending_trig_valid = true;
+    spin_unlock(&mtp_cfg_lock);
+    try_flush_pending();
+}
+
+void hv_mtp_t8152_restore_actuator(void)
+{
+    if (!hv_mtp_t8152_live())
+        return;
+    if (!__atomic_test_and_set(&servicer, __ATOMIC_ACQUIRE)) {
+        mtp_bringup_restore_actuator(&mb);
+        __atomic_clear(&servicer, __ATOMIC_RELEASE);
+    }
+}
+
 bool hv_mtp_t8152_live(void)
 {
     return __atomic_load_n(&live, __ATOMIC_ACQUIRE);
@@ -633,7 +816,9 @@ bool hv_mtp_t8152_live(void)
 static void service(void)
 {
     u64 t0 = ticks();
+    flush_pending_cfg();
     int rc = mtp_bringup_poll(&mb, 32);
+    flush_pending_cfg();
     u64 dt = (ticks() - t0) / freq_mhz;
     if (dt > poll_max_us)
         poll_max_us = dt;

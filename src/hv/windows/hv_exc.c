@@ -2587,7 +2587,7 @@ void hv_exc_sync(struct exc_info *ctx)
      * Falls through to the full path whenever a rendezvous is pending, on an
      * actual UNDEF (ESR_EL12 == 0x02000000), or on any unrecognized opcode.
      */
-    if (chip_id == T8142 && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested()) {
+    if (hv_absent_pmuv3() && hv_windows_guest_compat_enabled() && !hv_rendezvous_requested()) {
         u64 esr = hv_get_esr();
         u64 ec = FIELD_GET(ESR_EC, esr);
         if (ec == ESR_EC_HVC) {
@@ -3361,7 +3361,7 @@ void hv_exc_fiq(struct exc_info *ctx)
      * timers, and pending L1 SGIs/IRQs BEFORE touching Aura's host tick.
      */
     if (hv_nv2_cpu_in_vm()) {
-        if (cpu_features->fast_ipi && !hv_rendezvous_requested() &&
+        if (hv_fast_ipi() && !hv_rendezvous_requested() &&
             (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING)) {
             msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
             sysop("isb");

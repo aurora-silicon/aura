@@ -89,13 +89,72 @@ static bool hv_input_mmio(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
     __atomic_store_n(&act_write, write ? 1 : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&act_at, now_ticks(), __ATOMIC_RELAXED);
 
+    if (!write && off >= INPUT_REG_STAT_PALM_REJECTS && off < INPUT_REG_END &&
+        (sources & HV_INPUT_SRC_TRACKPAD)) {
+        u32 palm_rej = 0, clicks = 0, deep = 0, manual = 0;
+        hv_mtp_t8152_get_tp_stats(&palm_rej, &clicks, &deep, &manual);
+        spin_lock(&input_lock);
+        input_model_set_tp_stats(&model, palm_rej, clicks, deep, manual);
+        spin_unlock(&input_lock);
+    }
+
+    bool do_ptp = false, ptp_en = false;
+    bool do_cfg = false, cfg_prev = false;
+    u32 cfg_flags = 0, cfg_haptic = 0, cfg_dwt = 0;
+    bool do_test = false;
+    u8 test_kind = 0, test_int = 0;
+    bool do_trig = false;
+    u8 trig[INPUT_LEN_HAPTIC_TRIGGER];
+    u8 trig_len = 0;
+
     spin_lock(&input_lock);
     bool ok = off < HV_INPUT_SIZE && input_model_mmio(&model, off, width, val, write);
     if (!ok && !write)
         for (int i = 0; width > 3 && i < (1 << (width - 3)) && i < HV_MAX_RW_WORDS; i++)
             val[i] = 0;
+    if (write) {
+        if (model.ptp_mode_dirty) {
+            do_ptp = true;
+            ptp_en = (model.ctrl & INPUT_CTRL_PTP_MODE) != 0;
+            model.ptp_mode_dirty = false;
+        }
+        if (model.cfg_dirty) {
+            do_cfg = true;
+            cfg_prev = model.cfg_preview;
+            cfg_flags = model.cfg_flags;
+            cfg_haptic = model.cfg_haptic;
+            cfg_dwt = model.cfg_dwt_ms;
+            model.cfg_dirty = false;
+            model.cfg_preview = false;
+        }
+        if (model.haptic_test_dirty) {
+            do_test = true;
+            test_kind = model.haptic_test_kind;
+            test_int = model.haptic_test_intensity;
+            model.haptic_test_dirty = false;
+        }
+        if (model.manual_trigger_dirty) {
+            do_trig = true;
+            trig_len = model.manual_trigger_len;
+            for (u32 i = 0; i < trig_len && i < sizeof(trig); i++)
+                trig[i] = model.manual_trigger[i];
+            model.manual_trigger_dirty = false;
+        }
+    }
     sync_line();
     spin_unlock(&input_lock);
+
+    /* Dispatch to the MTP outside input_lock to preserve servicer -> input_lock ordering. */
+    if (sources & HV_INPUT_SRC_KEYBOARD) {
+        if (do_ptp)
+            hv_mtp_t8152_set_ptp_mode(ptp_en);
+        if (do_cfg)
+            hv_mtp_t8152_apply_config(cfg_flags, cfg_haptic, cfg_dwt, cfg_prev);
+        if (do_test)
+            hv_mtp_t8152_haptic_test(test_kind, test_int);
+        if (do_trig)
+            hv_mtp_t8152_manual_trigger(trig, trig_len);
+    }
 
     if (!ok && !(logged & LOG_WIDTH)) {
         logged |= LOG_WIDTH;
@@ -120,6 +179,13 @@ void hv_input_internal_pointer(u8 buttons, s16 dx, s16 dy, s8 wheel, s8 pan)
 {
     spin_lock(&input_lock);
     input_model_set_relative(&model, INPUT_SRC_TRACKPAD, buttons, dx, dy, wheel, pan);
+    spin_unlock(&input_lock);
+}
+
+void hv_input_internal_ptp(const u8 report[INPUT_LEN_PTP])
+{
+    spin_lock(&input_lock);
+    input_model_set_ptp(&model, report);
     spin_unlock(&input_lock);
 }
 
@@ -319,19 +385,33 @@ u64 hv_input_proxy(u64 op, u64 a1, u64 a2, u64 a3)
              * the host source: ATTACH returns 0 and FEATURES lacks bit 17.
              */
             bool tp = sources & HV_INPUT_SRC_TRACKPAD;
-            bool up = hv_mtp_t8152_attach(a2, a3, a1 & HV_INPUT_OPT_FN_FKEYS, tp);
+            bool fn_fkeys = (a1 & HV_INPUT_OPT_FN_FKEYS) != 0;
+            bool up = hv_mtp_t8152_attach(a2, a3, fn_fkeys, tp);
             bool tp_up = up && tp && hv_mtp_t8152_trackpad_up();
-            spin_lock(&input_lock);
-            if (up)
-                model.features |= INPUT_FEAT_SRC_KBD;
+            bool act_up = tp_up && hv_mtp_t8152_actuator_up();
+            u32 tp_w = 0, tp_h = 0, tp_caps = 0;
+            s32 min_x = 0, max_x = 0, min_y = 0, max_y = 0;
             if (tp_up)
-                model.features |= INPUT_FEAT_SRC_TP;
+                hv_mtp_t8152_get_tp_info(&tp_w, &tp_h, &min_x, &max_x, &min_y, &max_y, &tp_caps);
+            spin_lock(&input_lock);
+            if (up) {
+                model.features |= INPUT_FEAT_SRC_KBD;
+                model.cfg_haptic = (model.cfg_haptic & ~0x00ff0000u) |
+                                   ((fn_fkeys ? 1u : 0u) << 16);
+            }
+            if (tp_up) {
+                model.features |= INPUT_FEAT_SRC_TP | INPUT_FEAT_PTP;
+                input_model_set_tp_info(&model, tp_w, tp_h, min_x, max_x, min_y, max_y, tp_caps);
+            }
+            if (act_up)
+                model.features |= INPUT_FEAT_HAPTICS;
             spin_unlock(&input_lock);
-            printf("HV: T8152: input: internal keyboard %s%s\n",
+            printf("HV: T8152: input: internal keyboard %s%s%s\n",
                    up ? "live (FEATURES bit 17)" : "not available; host input only",
-                   !tp      ? ""
-                   : tp_up  ? "; trackpad live (FEATURES bit 18)"
-                            : "; trackpad not available");
+                   !tp     ? ""
+                   : tp_up ? "; trackpad live (FEATURES bits 4,18)"
+                           : "; trackpad not available",
+                   act_up ? "; haptics live (FEATURES bit 5)" : "");
             return 0;
         }
         case HV_INPUT_OP_PROBE:
@@ -451,6 +531,8 @@ void hv_input_guest_exited(int status_code)
     input_model_release(&model, INPUT_SRC_INTERNAL);
     input_model_release(&model, INPUT_SRC_TRACKPAD);
     spin_unlock(&input_lock);
+    if (sources & HV_INPUT_SRC_KEYBOARD)
+        hv_mtp_t8152_restore_actuator();
     printf("HV: T8152: input: guest exit %d: host keys and buttons released%s\n", status_code,
            (sources & HV_INPUT_SRC_KEYBOARD) ? ", internal keyboard and trackpad released (the "
                                                "MTP is left running: leave by a reboot)"

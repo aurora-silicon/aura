@@ -102,6 +102,7 @@ int mtp_ring_tx(struct mtp_ring *r, const u8 *frame, u32 len);
 #define MTP_CH_SCM_REPORT 0x14u
 
 #define MTP_FLAGS_INPUT       0x00u /* report type 0 (input), request 0 */
+#define MTP_FLAGS_SET_OUTPUT  0x40u /* report type 1 (output), request 0 (SET_REPORT) */
 #define MTP_FLAGS_SET_FEATURE 0x80u /* report type 2 (feature), request 0 (SET_REPORT) */
 #define MTP_FLAGS_GET_FEATURE 0x81u /* report type 2 (feature), request 1 (GET_REPORT) */
 #define MTP_FLAGS_TYPE(f)     ((u8)((f) >> 6))
@@ -153,7 +154,7 @@ u32 mtp_frame_build(u8 *out, u32 outlen, u8 seq, u8 iface, u8 flags, const u8 *m
 #define MTP_POWER_ON      2u
 #define MTP_GPIO_REFUSED  0xe000f00du /* the return code a refused GPIO request is acked with */
 
-#define MTP_MAX_IFACES 8u
+#define MTP_MAX_IFACES 16u
 #define MTP_DESC_MAX   2048u
 #define MTP_NAME_LEN   16u
 #define MTP_INIT_HDR   22u /* type, 2 bytes, iface, name[16], more_packets, pad */
@@ -198,7 +199,7 @@ u16 mtp_gpio_ack(u8 *out, u16 outlen, u32 retcode, const u8 *req, u16 req_len);
 
 /* ---- one command in flight per interface -------------------------------------------------- */
 
-#define MTP_CMD_RESP_MAX 32u
+#define MTP_CMD_RESP_MAX 64u
 
 struct mtp_cmd {
     bool busy, done;

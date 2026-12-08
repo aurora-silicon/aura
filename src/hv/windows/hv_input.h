@@ -131,6 +131,8 @@ void hv_input_idle_poll(void);
 void hv_input_internal_keyboard(u8 mods, const u8 keys[20], u16 consumer);
 /* hv_mtp_t8152.c: one trackpad pointer report (button state, deltas). */
 void hv_input_internal_pointer(u8 buttons, s16 dx, s16 dy, s8 wheel, s8 pan);
+/* hv_mtp_t8152.c: one 50-byte Precision Touchpad report (Report ID 5). */
+void hv_input_internal_ptp(const u8 report[50]);
 
 /* hv_vuart.c: does the host feed own the vUART's RX direction now? */
 bool hv_input_owns_vuart_rx(void);

@@ -74,7 +74,7 @@ static void q_flush(struct input_model *m)
 
 static bool is_pointer(u8 id)
 {
-    return id == INPUT_RID_ABSOLUTE || id == INPUT_RID_RELATIVE;
+    return id == INPUT_RID_ABSOLUTE || id == INPUT_RID_RELATIVE || id == INPUT_RID_PTP;
 }
 
 /*
@@ -314,6 +314,37 @@ void input_model_set_relative(struct input_model *m, u32 src, u8 buttons, s16 dx
     emit_relative(m, false, clamp16(dx), clamp16(dy), clamp8(wheel), clamp8(pan));
 }
 
+void input_model_set_ptp(struct input_model *m, const u8 report[INPUT_LEN_PTP])
+{
+    u8 r[INPUT_LEN_PTP];
+    copy(r, report, INPUT_LEN_PTP);
+    r[0] = INPUT_RID_PTP;
+    m->stats[INPUT_ST_MTP]++;
+    q_push(m, r, INPUT_LEN_PTP);
+}
+
+void input_model_set_tp_info(struct input_model *m, u32 width_001mm, u32 height_001mm,
+                             s32 raw_min_x, s32 raw_max_x, s32 raw_min_y, s32 raw_max_y,
+                             u32 caps_flags)
+{
+    m->tp_width_001mm = width_001mm;
+    m->tp_height_001mm = height_001mm;
+    m->tp_raw_min_x = raw_min_x;
+    m->tp_raw_max_x = raw_max_x;
+    m->tp_raw_min_y = raw_min_y;
+    m->tp_raw_max_y = raw_max_y;
+    m->tp_caps_flags = caps_flags;
+}
+
+void input_model_set_tp_stats(struct input_model *m, u32 palm_rejects, u32 haptic_clicks,
+                              u32 deep_clicks, u32 manual_triggers)
+{
+    m->stat_palm_rejects = palm_rejects;
+    m->stat_haptic_clicks = haptic_clicks;
+    m->stat_deep_clicks = deep_clicks;
+    m->stat_manual_triggers = manual_triggers;
+}
+
 void input_model_release(struct input_model *m, u32 src)
 {
     if (src >= INPUT_SRC_COUNT)
@@ -523,6 +554,8 @@ static void write_ctrl(struct input_model *m, u32 val)
 {
     u32 old = m->ctrl;
     m->ctrl = val & INPUT_CTRL_RW;
+    if ((old ^ m->ctrl) & INPUT_CTRL_PTP_MODE)
+        m->ptp_mode_dirty = true;
     bool was = old & INPUT_CTRL_ENABLE, on = m->ctrl & INPUT_CTRL_ENABLE;
 
     if (was && !on) {
@@ -546,13 +579,76 @@ static void write_out(struct input_model *m, u32 val)
 {
     u32 len = val & 0xff, id = (val >> 8) & 0xff;
     bool feature = val & INPUT_OUT_FEATURE;
-    /* v1 takes the keyboard LED output report: ID 1, two bytes, OUT_DATA[0] = ID. */
-    if (feature || id != INPUT_RID_KEYBOARD || len != 2 || m->out_data[0] != id) {
+
+    if (!len || len > INPUT_REPORT_MAX || m->out_data[0] != id) {
         m->stats[INPUT_ST_OUT_BAD]++;
         return;
     }
-    m->leds = m->out_data[1] & INPUT_LED_MASK;
-    m->stats[INPUT_ST_OUT_OK]++;
+
+    if (!feature) {
+        if (id == INPUT_RID_KEYBOARD && len == 2) {
+            m->leds = m->out_data[1] & INPUT_LED_MASK;
+            m->stats[INPUT_ST_OUT_OK]++;
+            return;
+        }
+        if (id == INPUT_OUT_RID_HAPTIC_TRIGGER && len == INPUT_LEN_HAPTIC_TRIGGER) {
+            copy(m->manual_trigger, m->out_data, INPUT_LEN_HAPTIC_TRIGGER);
+            m->manual_trigger_len = INPUT_LEN_HAPTIC_TRIGGER;
+            m->manual_trigger_dirty = true;
+            m->stats[INPUT_ST_OUT_OK]++;
+            return;
+        }
+        m->stats[INPUT_ST_OUT_BAD]++;
+        return;
+    }
+
+    if (len != 2) {
+        m->stats[INPUT_ST_OUT_BAD]++;
+        return;
+    }
+    switch (id) {
+        case INPUT_FEAT_RID_PTP_MODE:
+            if (m->out_data[1] == 3u)
+                m->ctrl |= INPUT_CTRL_PTP_MODE;
+            else
+                m->ctrl &= ~INPUT_CTRL_PTP_MODE;
+            m->ptp_mode_dirty = true;
+            m->stats[INPUT_ST_OUT_OK]++;
+            return;
+        case INPUT_FEAT_RID_SELECTIVE: {
+            u32 sw = 0;
+            if (m->out_data[1] & 1u)
+                sw |= INPUT_CFG_FLAG_SURFACE_SW;
+            if (m->out_data[1] & 2u)
+                sw |= INPUT_CFG_FLAG_BUTTON_SW;
+            m->cfg_flags =
+                (m->cfg_flags & ~(INPUT_CFG_FLAG_SURFACE_SW | INPUT_CFG_FLAG_BUTTON_SW)) | sw;
+            m->cfg_dirty = true;
+            m->stats[INPUT_ST_OUT_OK]++;
+            return;
+        }
+        case INPUT_FEAT_RID_THRESHOLD:
+            if (m->out_data[1] < 1u || m->out_data[1] > 3u) {
+                m->stats[INPUT_ST_OUT_BAD]++;
+                return;
+            }
+            m->cfg_haptic = (m->cfg_haptic & ~0xff00u) | ((u32)m->out_data[1] << 8);
+            m->cfg_dirty = true;
+            m->stats[INPUT_ST_OUT_OK]++;
+            return;
+        case INPUT_FEAT_RID_INTENSITY:
+            if (m->out_data[1] > 100u) {
+                m->stats[INPUT_ST_OUT_BAD]++;
+                return;
+            }
+            m->cfg_haptic = (m->cfg_haptic & ~0xffu) | (u32)m->out_data[1];
+            m->cfg_dirty = true;
+            m->stats[INPUT_ST_OUT_OK]++;
+            return;
+        default:
+            m->stats[INPUT_ST_OUT_BAD]++;
+            return;
+    }
 }
 
 static u32 read32(struct input_model *m, u32 off)
@@ -586,6 +682,34 @@ static u32 read32(struct input_model *m, u32 off)
             return m->dropped;
         case INPUT_REG_REPORT_LEN:
             return m->q_count ? (u32)q_at(m, 0)->len | (u32)q_at(m, 0)->id << 8 : 0;
+        case INPUT_REG_TP_WIDTH_001MM:
+            return m->tp_width_001mm;
+        case INPUT_REG_TP_HEIGHT_001MM:
+            return m->tp_height_001mm;
+        case INPUT_REG_TP_RAW_MIN_X:
+            return (u32)m->tp_raw_min_x;
+        case INPUT_REG_TP_RAW_MAX_X:
+            return (u32)m->tp_raw_max_x;
+        case INPUT_REG_TP_RAW_MIN_Y:
+            return (u32)m->tp_raw_min_y;
+        case INPUT_REG_TP_RAW_MAX_Y:
+            return (u32)m->tp_raw_max_y;
+        case INPUT_REG_TP_CAPS_FLAGS:
+            return m->tp_caps_flags;
+        case INPUT_REG_CFG_FLAGS:
+            return m->cfg_flags;
+        case INPUT_REG_CFG_HAPTIC:
+            return m->cfg_haptic;
+        case INPUT_REG_CFG_DWT_MS:
+            return m->cfg_dwt_ms;
+        case INPUT_REG_STAT_PALM_REJECTS:
+            return m->stat_palm_rejects;
+        case INPUT_REG_STAT_HAPTIC_CLICKS:
+            return m->stat_haptic_clicks;
+        case INPUT_REG_STAT_DEEP_CLICKS:
+            return m->stat_deep_clicks;
+        case INPUT_REG_STAT_MANUAL_TRIGGERS:
+            return m->stat_manual_triggers;
         default:
             return 0; /* WO registers and holes */
     }
@@ -612,6 +736,48 @@ static void write32(struct input_model *m, u32 off, u32 val)
         case INPUT_REG_OUT_LEN:
             write_out(m, val);
             break;
+        case INPUT_REG_CFG_FLAGS:
+            m->cfg_flags = val & INPUT_CFG_FLAGS_MASK;
+            break;
+        case INPUT_REG_CFG_HAPTIC: {
+            u32 intensity = val & 0xffu;
+            u32 level = (val >> 8) & 0xffu;
+            u32 fn_mode = (val >> 16) & 0xffu;
+            u32 edge_pct = (val >> 24) & 0xffu;
+            if (intensity > 100u)
+                intensity = 100u;
+            if (level < 1u || level > 3u)
+                level = (m->cfg_haptic >> 8) & 0xffu;
+            if (fn_mode > 2u)
+                fn_mode = (m->cfg_haptic >> 16) & 0xffu;
+            if (edge_pct > 35u)
+                edge_pct = 35u;
+            m->cfg_haptic = intensity | (level << 8) | (fn_mode << 16) | (edge_pct << 24);
+            break;
+        }
+        case INPUT_REG_CFG_DWT_MS: {
+            u32 dwt = val & 0xffffu;
+            if (dwt > 2000u)
+                dwt = 2000u;
+            m->cfg_dwt_ms = dwt;
+            break;
+        }
+        case INPUT_REG_CFG_COMMIT:
+            if (val & (INPUT_CFG_COMMIT_APPLY | INPUT_CFG_COMMIT_PREVIEW)) {
+                m->cfg_dirty = true;
+                if (val & INPUT_CFG_COMMIT_PREVIEW)
+                    m->cfg_preview = true;
+            }
+            break;
+        case INPUT_REG_HAPTIC_TEST: {
+            u8 kind = (u8)(val & 0xffu);
+            if (kind >= 1u && kind <= 3u) {
+                m->haptic_test_kind = kind;
+                m->haptic_test_intensity = (u8)((val >> 8) & 0xffu);
+                m->haptic_test_dirty = true;
+            }
+            break;
+        }
         default:
             break; /* RO registers and holes */
     }
@@ -666,4 +832,7 @@ void input_model_init(struct input_model *m, u32 sources, u64 watchdog_ticks)
     m->features = INPUT_FEAT_REPORTS |
                   (sources & (INPUT_FEAT_SRC_HOST | INPUT_FEAT_SRC_KBD | INPUT_FEAT_SRC_TP));
     m->watchdog_ticks = watchdog_ticks;
+    m->cfg_flags = INPUT_CFG_FLAGS_DEFAULT;
+    m->cfg_haptic = INPUT_CFG_HAPTIC_DEFAULT;
+    m->cfg_dwt_ms = INPUT_CFG_DWT_DEFAULT;
 }

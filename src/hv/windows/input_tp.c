@@ -128,6 +128,12 @@ void tp_note_key(struct tp_state *s, u64 now)
     s->key_seen = true;
 }
 
+void tp_set_host_button(struct tp_state *s, bool override, bool down)
+{
+    s->host_button_override = override;
+    s->host_button_down = down;
+}
+
 static void forget(struct tp_state *s)
 {
     s->n_prev = 0;
@@ -312,7 +318,7 @@ int tp_frame(struct tp_state *s, const u8 *p, u32 len, u64 now, struct tp_report
     u32 dt = gap < TP_DT_MIN_US ? TP_DT_MIN_US : gap > TP_DT_MAX_US ? TP_DT_MAX_US : (u32)gap;
 
     /* The physical click: the button is chosen when it starts and kept until it ends. */
-    bool phys = p[TP_HDR_BUTTON] & 1;
+    bool phys = s->host_button_override ? s->host_button_down : ((p[TP_HDR_BUTTON] & 1) != 0);
     bool typing_quiet = s->key_seen && s->cfg.tap_key_quiet_ms &&
                         (now < s->last_key ||
                          now - s->last_key < (u64)s->cfg.tap_key_quiet_ms * 1000);

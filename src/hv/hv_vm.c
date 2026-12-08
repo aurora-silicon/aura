@@ -1634,6 +1634,10 @@ bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
 
     u64 elr = ctx->elr;
     u64 elr_pa = hv_translate(elr, false, false, NULL);
+#ifdef AURA_WINDOWS
+    if (!elr_pa && hv_nv2_cpu_in_vm())
+        elr_pa = hv_nv2_translate_l2_insn_sw(elr, (ctx->spsr & 0xc) == 0);
+#endif
     if (!elr_pa) {
         printf("HV: Failed to fetch instruction for data abort at 0x%lx\n", elr);
         return false;

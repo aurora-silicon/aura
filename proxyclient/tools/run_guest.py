@@ -40,6 +40,8 @@ parser.add_argument('--windows-gic-cpuif', choices=('carrier', 'software'), defa
                     help='T8152: the software GIC CPU interface with every ICC_* access trapped '
                          '(default and required there: Phase 3 measurement (f) found the '
                          'hardware CPU interface path UNDEF). Off T8152 only "carrier" exists.')
+parser.add_argument('--windows-nested-el2', action='store_true', default=False,
+                    help='T8152: enable FEAT_NV2 virtual EL2 + 4K shadow Stage-2 (Hyper-V / WSL2).')
 parser.add_argument('--windows-wfi', choices=('poll', 'wfi'), default='poll',
                     help='T8152: carrier idle busy-polls (default). "wfi" (a real WFI at EL2) '
                          'is refused: Phase 3 measurement (a) found WFI_WIPES.')
@@ -1240,6 +1242,7 @@ def run_windows_t8152(caps):
     hv.windows_serror = args.windows_serror
     hv.windows_ipi = args.windows_ipi
     hv.windows_gic_cpuif = args.windows_gic_cpuif or "software"
+    hv.windows_nested_el2 = args.windows_nested_el2
     hv.windows_wfi = args.windows_wfi
     hv.windows_guest_compatibility = args.windows_guest_compatibility
     log = args.logfile.open("w") if args.logfile else None
@@ -1395,7 +1398,8 @@ _windows_caps = windows_resident_caps()
 if _windows_caps and p.get_chipid() == 0x8152:
     run_windows_t8152(_windows_caps)
 elif (args.windows_guest_ram or args.windows_ipi != 'poll' or args.windows_reset_on_exit or
-      args.windows_gic_cpuif not in (None, 'carrier') or args.windows_wfi != 'poll' or
+      args.windows_gic_cpuif not in (None, 'carrier') or args.windows_nested_el2 or
+      args.windows_wfi != 'poll' or
       args.windows_guest_compatibility != 'none' or ahci_requested() or
       args.windows_usb not in ('off', 'disabled') or
       args.windows_gpu not in ('off', 'disabled') or

@@ -3,7 +3,9 @@
 #ifndef MTP_BRINGUP_H
 #define MTP_BRINGUP_H
 
+#include "input_haptics.h"
 #include "input_kbd.h"
+#include "input_ptp.h"
 #include "input_tp.h"
 #include "mtp_dart_t8152.h"
 #include "mtp_scm.h"
@@ -199,6 +201,8 @@ struct mtp_ops {
     void (*dma_sync)(void *ctx, u64 pa, u64 size);
     /* Optional: every well-formed frame (PROBE logging). */
     void (*frame)(void *ctx, const struct mtp_msg *m);
+    /* Optional: native Windows Precision Touchpad report (ID 5, 50 bytes). */
+    void (*ptp)(void *ctx, const u8 report[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH]);
 };
 
 struct mtp_bringup {
@@ -237,6 +241,17 @@ struct mtp_bringup {
     u32 afe_writes, afe_failed;
     u32 tp_frames, tp_bad, tp_reports, tp_other;
 
+    /* Native PTP & Force Touch haptic actuator (M6IN v1.1) */
+    int act_iface;
+    bool act_live;
+    bool act_host_mode;
+    bool ptp_mode;
+    u8 act_step; /* 1 enable, 2 READY, 3 GET 0x22, 4 GET 0x23, 5 SET 0x21 */
+    u32 ptp_reports;
+    u32 act_tx_ok, act_tx_dropped;
+    APPLE_TRACKPAD_PRECISION_STATE ptp;
+    APPLE_HAPTIC_STATE haptics;
+
     struct mtp_cmd cmd;
     u64 cmd_sent_us;
     u8 seq[MTP_MAX_IFACES]; /* each interface's command sequence */
@@ -260,7 +275,7 @@ struct mtp_bringup {
     u32 polls;
 
     u8 frame_buf[MTP_FRAME_MAX];
-    u8 tx_buf[64];
+    u8 tx_buf[128];
 };
 
 /*
@@ -280,5 +295,17 @@ void mtp_bringup_app_msg(struct mtp_bringup *b, u8 ep, u64 msg);
  * keyboard is not live (never brought up, or latched now or earlier).
  */
 int mtp_bringup_poll(struct mtp_bringup *b, u32 max_frames);
+
+/* Non-blocking SET_OUTPUT frame on MTP_CH_CMD (actuator 0x53 play reports); never touches b->cmd. */
+bool mtp_bringup_send_output(struct mtp_bringup *b, u8 iface, const u8 *msg, u16 len);
+
+/* Live configuration and haptic control (M6IN v1.1). */
+void mtp_bringup_set_fn_mode(struct mtp_bringup *b, enum kbd_fn_mode fn_mode);
+void mtp_bringup_set_ptp_mode(struct mtp_bringup *b, bool enabled);
+void mtp_bringup_apply_config(struct mtp_bringup *b, u32 cfg_flags, u32 cfg_haptic, u32 cfg_dwt_ms,
+                              bool preview);
+void mtp_bringup_haptic_test(struct mtp_bringup *b, u8 kind, u8 intensity);
+void mtp_bringup_manual_trigger(struct mtp_bringup *b, const u8 *report, u16 len);
+void mtp_bringup_restore_actuator(struct mtp_bringup *b);
 
 #endif

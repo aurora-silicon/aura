@@ -517,7 +517,7 @@ def plan_profile(filename):
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
     require(not nested_el2 or chip in NV2_CHIPS,
-            "nested_el2 requires a supported FEAT_NV2 chip (0x8142, 0x6031, 0x6034)")
+            "nested_el2 requires a supported FEAT_NV2 chip (0x8142, 0x8152, 0x6031, 0x6034)")
     if nested_el2:
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
@@ -541,7 +541,7 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8142, 0x6031, 0x6034)
+NV2_CHIPS = (0x8142, 0x8152, 0x6031, 0x6034)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)

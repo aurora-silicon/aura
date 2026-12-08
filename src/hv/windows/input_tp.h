@@ -111,6 +111,8 @@ struct tp_state {
     bool clicked, scrolled;
 
     bool phys;
+    bool host_button_override;
+    bool host_button_down;
     u8 buttons;       /* the latched physical-click button */
     u8 last_buttons;  /* the last buttons reported */
     u64 settle_until;
@@ -136,6 +138,8 @@ void tp_init(struct tp_state *s, const struct tp_config *cfg);
 
 /* An internal key went down at `now` (taps are suppressed for a while). */
 void tp_note_key(struct tp_state *s, u64 now);
+/* Override physical button with host Force Touch click engine state. */
+void tp_set_host_button(struct tp_state *s, bool override, bool down);
 
 /*
  * One multi-touch report (report ID first) at `now` (us).  Fills `out` with up to
