@@ -43,7 +43,7 @@ __all__ = [
     "XferExcInfo", "XferHostDevice", "ProxyTransport", "sanitise_name", "HV_XFER_ID", "HV_XFER_VERSION", "HV_XFER_REGS_SIZE",
     "HV_XFER_PAGE_SIZE", "HV_XFER_NAME_SIZE", "HV_XFER_MAX_WINDOW",
     "CMD_NOP", "CMD_PING", "CMD_OPEN", "CMD_GET", "CMD_PUT", "CMD_CLOSE",
-    "CMD_SET_WINDOW", "CMD_RESET_WINDOW", "CMD_NAMES",
+    "CMD_SET_WINDOW", "CMD_RESET_WINDOW", "CMD_OPEN_BLK", "CMD_PREAD", "CMD_NAMES",
     "ST_OK", "ST_INVAL", "ST_NODEV", "ST_IO", "ST_RANGE", "ST_FAULT", "ST_BADCMD",
     "TAG_WRITE", "TAG_ID_MASK", "REG",
 ]
@@ -61,6 +61,8 @@ XferExcInfo = Struct(
     "length" / Int32ul,
     "result" / Int32ul,
     "status" / Int32sl,
+    "foff" / Int64ul,
+    "file_size" / Int64ul,
 )
 
 HV_XFER_ID = 0x46585648  # 'HVXF'
@@ -77,6 +79,7 @@ REG = {
     "CMD": 0x020, "OFF": 0x024, "LEN": 0x028, "TAG": 0x02c,
     "STATUS": 0x030, "RESULT": 0x034, "SEQ": 0x038, "ERRORS": 0x03c,
     "UWIN_LO": 0x040, "UWIN_HI": 0x044, "UWIN_SIZE": 0x048,
+    "FOFF_LO": 0x050, "FOFF_HI": 0x054, "SIZE_LO": 0x058, "SIZE_HI": 0x05c,
     "NAME": 0x080,
 }
 
@@ -88,9 +91,12 @@ CMD_PUT = 4
 CMD_CLOSE = 5
 CMD_SET_WINDOW = 6
 CMD_RESET_WINDOW = 7
+CMD_OPEN_BLK = 8
+CMD_PREAD = 9
 CMD_NAMES = {CMD_NOP: "NOP", CMD_PING: "PING", CMD_OPEN: "OPEN", CMD_GET: "GET",
              CMD_PUT: "PUT", CMD_CLOSE: "CLOSE", CMD_SET_WINDOW: "SET_WINDOW",
-             CMD_RESET_WINDOW: "RESET_WINDOW"}
+             CMD_RESET_WINDOW: "RESET_WINDOW", CMD_OPEN_BLK: "OPEN_BLK",
+             CMD_PREAD: "PREAD"}
 
 ST_OK = 0
 ST_INVAL = -1
@@ -196,6 +202,25 @@ class _ReadStream:
         self.record = record
 
 
+class _BlockReadStream:
+    """Lazy random-access read-only file stream (supports multi-GiB ISOs)."""
+    def __init__(self, sid, name, fd, size, record):
+        self.sid = sid
+        self.name = name
+        self.fd = fd
+        self.size = size
+        self.bytes_served = 0
+        self.record = record
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
 class _WriteStream:
     def __init__(self, sid, name, part, fd, record):
         self.sid = sid
@@ -290,6 +315,8 @@ class XferHostDevice:
         for stream in getattr(self, "streams", {}).values():
             if isinstance(stream, _WriteStream):
                 stream.abandon()
+            elif isinstance(stream, _BlockReadStream):
+                stream.close()
             else:
                 stream.record["served_sha256"] = stream.hash.hexdigest()
         if hasattr(self, "streams"):
@@ -298,7 +325,13 @@ class XferHostDevice:
     # -- protocol ------------------------------------------------------------
 
     def dispatch(self, transport, cmd, tag, off, length, win_phys, win_size, name_phys=0):
-        """Execute one doorbell command; returns ``(status, result)``.
+        status, result, _ = self.dispatch_ex(
+            transport, cmd, tag, off, length, win_phys, win_size, name_phys, 0)
+        return status, result
+
+    def dispatch_ex(self, transport, cmd, tag, off, length, win_phys, win_size,
+                    name_phys=0, foff=0):
+        """Execute one doorbell command; returns ``(status, result, file_size)``.
 
         Never raises: the guest's vCPU is parked waiting for this answer, and
         an exception here would strand it inside the proxy.
@@ -308,11 +341,12 @@ class XferHostDevice:
         entry = {"n": self.commands, "t": round(time.time(), 6),
                  "cmd": CMD_NAMES.get(cmd, f"#{cmd}"), "tag": tag, "off": off, "len": length,
                  "win_phys": win_phys, "win_size": win_size}
+        file_size = 0
         try:
-            status, result, note, stream = self._dispatch(transport, cmd, tag, off, length,
-                                                          win_phys, win_size, name_phys)
+            status, result, note, stream, file_size = self._dispatch(
+                transport, cmd, tag, off, length, win_phys, win_size, name_phys, foff)
         except Exception as exc:  # noqa: BLE001 - see docstring
-            status, result, note, stream = ST_IO, 0, f"engine exception {exc!r}", None
+            status, result, note, stream, file_size = ST_IO, 0, f"engine exception {exc!r}", None, 0
         elapsed = time.monotonic() - start
         self.seconds += elapsed
         if status != ST_OK:
@@ -325,15 +359,18 @@ class XferHostDevice:
             self._emit(entry)
         except Exception:  # noqa: BLE001 - logging must never strand the guest
             pass
-        return status, result & 0xffffffff
+        return status, result & 0xffffffff, file_size
 
-    def _dispatch(self, transport, cmd, tag, off, length, win_phys, win_size, name_phys):
+    def _dispatch(self, transport, cmd, tag, off, length, win_phys, win_size, name_phys, foff=0):
         if cmd == CMD_NOP:
-            return ST_OK, 0, None, None
+            return ST_OK, 0, None, None, 0
         if cmd == CMD_PING:
-            return ST_OK, HV_XFER_VERSION, None, None
+            return ST_OK, HV_XFER_VERSION, None, None, 0
         if cmd == CMD_OPEN:
-            return self._open(transport, tag, name_phys)
+            st, res, note, name = self._open(transport, tag, name_phys)
+            return st, res, note, name, 0
+        if cmd == CMD_OPEN_BLK:
+            return self._open_blk(transport, tag, name_phys)
 
         sid = tag & TAG_ID_MASK
         stream = self.streams.get(sid)
@@ -341,21 +378,41 @@ class XferHostDevice:
 
         if cmd == CMD_CLOSE:
             if stream is None:
-                return ST_INVAL, 0, f"CLOSE of unknown stream {sid}", None
+                return ST_INVAL, 0, f"CLOSE of unknown stream {sid}", None, 0
             del self.streams[sid]
-            return self._close(stream)
+            st, res, note, sname = self._close(stream)
+            return st, res, note, sname, 0
+
+        if cmd == CMD_PREAD:
+            if stream is None:
+                return ST_INVAL, 0, f"no open block stream {sid}", None, 0
+            if not isinstance(stream, _BlockReadStream):
+                return ST_INVAL, 0, "PREAD on non-block stream", name, 0
+            if off >= win_size or length == 0 or length > win_size - off:
+                return ST_RANGE, 0, "outside the window", name, 0
+            if foff >= stream.size:
+                return ST_OK, 0, "EOF", name, stream.size
+            to_read = min(length, stream.size - foff)
+            chunk = os.pread(stream.fd, to_read, foff)
+            if not chunk:
+                return ST_OK, 0, "EOF", name, stream.size
+            transport.writemem(win_phys + off, chunk)
+            stream.bytes_served += len(chunk)
+            self.bytes_out += len(chunk)
+            stream.record["served"] = stream.bytes_served
+            return ST_OK, len(chunk), None, name, stream.size
 
         if cmd in (CMD_GET, CMD_PUT):
             if stream is None:
-                return ST_INVAL, 0, f"no open stream {sid}", None
+                return ST_INVAL, 0, f"no open stream {sid}", None, 0
             if off >= win_size or length == 0 or length > win_size - off:
-                return ST_RANGE, 0, "outside the window", name
+                return ST_RANGE, 0, "outside the window", name, 0
             if cmd == CMD_GET:
                 if not isinstance(stream, _ReadStream):
-                    return ST_INVAL, 0, "GET on a PUT stream", name
+                    return ST_INVAL, 0, "GET on a PUT stream", name, 0
                 chunk = stream.data[stream.pos:stream.pos + length]
                 if not chunk:
-                    return ST_OK, 0, "EOF", name
+                    return ST_OK, 0, "EOF", name, 0
                 transport.writemem(win_phys + off, chunk)
                 stream.pos += len(chunk)
                 stream.hash.update(chunk)
@@ -365,14 +422,14 @@ class XferHostDevice:
                 if stream.pos == len(stream.data):
                     record["served_sha256"] = stream.hash.hexdigest()
                     record["complete"] = True
-                return ST_OK, len(chunk), None, name
+                return ST_OK, len(chunk), None, name, 0
             if not isinstance(stream, _WriteStream):
-                return ST_INVAL, 0, "PUT on a GET stream", name
+                return ST_INVAL, 0, "PUT on a GET stream", name, 0
             if stream.written + length > self.max_stream_bytes:
-                return ST_IO, 0, "PUT exceeds max_stream_bytes", name
+                return ST_IO, 0, "PUT exceeds max_stream_bytes", name, 0
             data = transport.readmem(win_phys + off, length)
             if len(data) != length:
-                return ST_IO, 0, "short window read", name
+                return ST_IO, 0, "short window read", name, 0
             view = memoryview(data)
             while view:
                 view = view[os.write(stream.fd, view):]
@@ -380,9 +437,9 @@ class XferHostDevice:
             stream.hash.update(data)
             stream.record["received"] = stream.written
             self.bytes_in += length
-            return ST_OK, length, None, name
+            return ST_OK, length, None, name, 0
 
-        return ST_BADCMD, 0, None, None
+        return ST_BADCMD, 0, None, None, 0
 
     def _open(self, transport, tag, name_phys):
         if not name_phys:
@@ -400,6 +457,8 @@ class XferHostDevice:
             # stale stream is what makes a retry work; a PUT leaves its .part.
             if isinstance(stale, _WriteStream):
                 stale.abandon()
+            elif isinstance(stale, _BlockReadStream):
+                stale.close()
             else:
                 stale.record["served_sha256"] = stale.hash.hexdigest()
             note = f"reopened, dropped stale {stale.name!r}"
@@ -475,9 +534,53 @@ class XferHostDevice:
         self.streams[sid] = _WriteStream(sid, name, part, fd, record)
         return ST_OK, 0, None
 
+    def _open_blk(self, transport, tag, name_phys):
+        if not name_phys:
+            return ST_INVAL, 0, "no name field", None, 0
+        raw = bytes(transport.readmem(name_phys, HV_XFER_NAME_SIZE))
+        name = sanitise_name(raw)
+        if name is None:
+            return ST_INVAL, 0, f"unsafe stream name {raw.rstrip(bytes(1))!r}", None, 0
+        if self._serve_fd is None:
+            return ST_NODEV, 0, "OPEN_BLK disabled: no serve_dir", name, 0
+        sid = tag & TAG_ID_MASK
+        stale = self.streams.pop(sid, None)
+        if stale is not None:
+            if isinstance(stale, _WriteStream):
+                stale.abandon()
+            elif isinstance(stale, _BlockReadStream):
+                stale.close()
+            else:
+                stale.record["served_sha256"] = stale.hash.hexdigest()
+        flags = os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC
+        try:
+            fd = os.open(name, flags, dir_fd=self._serve_fd)
+        except FileNotFoundError:
+            return ST_NODEV, 0, "not in serve_dir", name, 0
+        except OSError as error:
+            return ST_INVAL, 0, f"refused: {error.strerror}", name, 0
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return ST_INVAL, 0, "refused: not a regular file", name, 0
+            size = st.st_size
+        except OSError as error:
+            os.close(fd)
+            return ST_IO, 0, f"fstat failed: {error.strerror}", name, 0
+        record = {"sid": sid, "name": name, "direction": "blk-read",
+                  "path": str(self.serve_dir / name), "opened": round(time.time(), 6),
+                  "size": size, "served": 0, "closed": False}
+        self.records.append(record)
+        self.streams[sid] = _BlockReadStream(sid, name, fd, size, record)
+        return ST_OK, size & 0xffffffff, f"block-read {size} bytes", name, size
+
     def _close(self, stream):
         record = stream.record
         record["closed"] = True
+        if isinstance(stream, _BlockReadStream):
+            stream.close()
+            return ST_OK, stream.bytes_served & 0xffffffff, None, stream.name
         if isinstance(stream, _ReadStream):
             record["served_sha256"] = stream.hash.hexdigest()
             return ST_OK, stream.pos, None, stream.name

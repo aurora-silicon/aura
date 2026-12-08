@@ -1074,6 +1074,30 @@ unsigned int hv_psci_translate_mpidr_to_cpu(uint64_t target_cpu)
     return MAX_CPUS;
 }
 
+bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out)
+{
+    if (dense >= psci_num_cores)
+        return false;
+    unsigned int cpu = psci_active_cpu_ids[dense];
+    if (cpu >= MAX_CPUS || !psci_cpu_present[cpu])
+        return false;
+    unsigned short ctype = 0;
+    if (adt_cpu_nodes[cpu])
+        ADT_GETPROP(adt, adt_cpu_nodes[cpu], "cluster-type", &ctype);
+    if (mpidr_out)
+        *mpidr_out = psci_cpu_nodes[cpu].mpidr & 0xff00ffffffULL;
+    if (meta_out) {
+        u64 meta = (psci_cpu_data_array[cpu].cluster_index & 0xffULL) |
+                   ((u64)(psci_cpu_data_array[cpu].die_index & 0xffu) << 8) |
+                   ((u64)(psci_cpu_data_array[cpu].local_core_number & 0xffu) << 16) |
+                   ((ctype == 'P' ? 1ULL : 0ULL) << 24) |
+                   ((smp_is_alive(cpu) ? 1ULL : 0ULL) << 25) |
+                   ((u64)psci_num_cores << 32);
+        *meta_out = meta;
+    }
+    return true;
+}
+
 /**
  * Description:
  *
