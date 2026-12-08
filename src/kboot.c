@@ -5994,6 +5994,9 @@ static int dt_set_ave_dapf(void)
 static const char *const ane_compatibles[] = {
     "apple,t6030-ane", "apple,t6031-ane", "apple,t6041-ane", "apple,t6050-ane",
     "apple,t8122-ane", "apple,t8132-ane", "apple,t8140-ane", "apple,t8142-ane",
+#ifdef ESP_STAGE2
+    "apple,t8152-ane",
+#endif
 };
 
 static int dt_ane_fill_region(int resv, uint32_t phandle, const char *kind, u64 phys, u64 size)
@@ -15749,6 +15752,10 @@ static int dt_prepare_t8152(void)
      */
     if (dt_set_sep())
         return -1;
+#ifdef ESP_STAGE2
+    if (dt_set_ane_firmware())
+        return -1;
+#endif
     /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
      * resulting RAM bounds. No-map log nodes do not alter /memory.
