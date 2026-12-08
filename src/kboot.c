@@ -5615,6 +5615,82 @@ static int dt_ave_enable(u32 self)
  * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
  * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
  */
+/*
+ * The DARTs an encoder node names in its iommus, each once, as phandles. Returns how many, or -1
+ * for a dangling phandle or more than @max DARTs.
+ */
+static int dt_ave_darts(int node, u32 *darts, size_t max)
+{
+    size_t count = 0;
+    int len;
+
+    const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
+    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
+        u32 ph = fdt32_to_cpu(iommus[i]);
+        int dart = fdt_node_offset_by_phandle(dt, ph);
+        bool seen = false;
+
+        if (dart < 0)
+            return -1;
+        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
+        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
+        for (size_t j = 0; j < count; j++)
+            seen |= darts[j] == ph;
+        if (seen)
+            continue;
+        if (count == max)
+            return -1;
+        darts[count++] = ph;
+    }
+    return count;
+}
+
+/* Whether a node that is not disabled names the IOMMU @dart in its iommus. */
+static bool dt_iommu_in_use(u32 dart)
+{
+    for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+        int len;
+
+        if (dt_ave_node_disabled(node))
+            continue;
+        const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
+        for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
+            u32 ph = fdt32_to_cpu(iommus[i]);
+            if (ph == dart)
+                return true;
+            int target = fdt_node_offset_by_phandle(dt, ph);
+            const fdt32_t *cells =
+                target < 0 ? NULL : fdt_getprop(dt, target, "#iommu-cells", NULL);
+            i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
+        }
+    }
+    return false;
+}
+
+/*
+ * Disable the DARTs of an encoder that was just disabled, except one that a node still enabled
+ * names too. Left on, a DART probes and powers its encoder's power states although the encoder
+ * cannot run. Call this after the encoder's status is written: it moves the nodes after them.
+ */
+static int dt_ave_disable_darts(const u32 *darts, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (dt_iommu_in_use(darts[i]))
+            continue;
+        int node = fdt_node_offset_by_phandle(dt, darts[i]);
+        if (node < 0)
+            return -1;
+        if (dt_ave_node_disabled(node))
+            continue;
+        if (fdt_setprop_string(dt, node, "status", "disabled"))
+            return -1;
+        node = fdt_node_offset_by_phandle(dt, darts[i]);
+        printf("FDT: AVE DART %s disabled with its encoder\n",
+               node >= 0 ? fdt_get_name(dt, node, NULL) : "?");
+    }
+    return 0;
+}
+
 static int dt_ave_next(int node, const char *compat);
 
 static int dt_set_ave_node(int node, const char *compat, u32 phandle)
@@ -5832,12 +5908,18 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
 
 disable:
     node = phandle ? fdt_node_offset_by_phandle(dt, phandle) : dt_ave_next(-1, compat);
+    u32 darts[8];
+    int ndarts = node >= 0 ? dt_ave_darts(node, darts, ARRAY_SIZE(darts)) : 0;
     if (node >= 0 && fdt_setprop_string(dt, node, "status", "disabled"))
         return -1;
     if (phandle)
         printf("FDT: AVE %s disabled: %s\n", path, reason);
     else
         printf("FDT: AVE disabled: %s\n", reason);
+    if (ndarts < 0)
+        printf("FDT: AVE %s: its DARTs cannot be listed, left as they are\n", path);
+    else if (dt_ave_disable_darts(darts, ndarts))
+        return -1;
     return 0;
 }
 
@@ -5945,6 +6027,9 @@ static int dt_set_ave_dapf(void)
 {
     bool edited = false;
     int off = 0;
+    /* The DARTs of the encoders left off, disabled after the walk: that moves the nodes. */
+    u32 darts[AVE_MAX_ENCODERS * 8];
+    int ndarts = 0;
 
     for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
         char adt_buf[40], dart[48];
@@ -5962,13 +6047,22 @@ static int dt_set_ave_dapf(void)
         if (dapf_programmed(dart) || (!dapf_failed(dart) && dapf_init(dart, 3) >= 0))
             continue;
         /* Node offsets survive reopening the packed tree in place. */
-        if ((!edited && fdt_open_into(dt, dt, dt_bufsize)) ||
-            fdt_setprop_string(dt, node, "status", "disabled"))
+        if (!edited && fdt_open_into(dt, dt, dt_bufsize))
+            return -1;
+        u32 own[8];
+        int n = dt_ave_darts(node, own, ARRAY_SIZE(own));
+        for (int i = 0; i < n && ndarts < (int)ARRAY_SIZE(darts); i++)
+            darts[ndarts++] = own[i];
+        if (n < 0)
+            printf("FDT: AVE %s: its DARTs cannot be listed, left as they are\n", adt_path);
+        if (fdt_setprop_string(dt, node, "status", "disabled"))
             return -1;
         edited = true;
         off++;
         printf("FDT: AVE %s disabled: its DART filter %s cannot be programmed\n", adt_path, dart);
     }
+    if (dt_ave_disable_darts(darts, ndarts))
+        return -1;
     if (edited && fdt_pack(dt))
         return -1;
     return off;
