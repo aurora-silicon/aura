@@ -343,12 +343,16 @@ def test_stage2_macos_aurora_and_legacy_scripts():
     partuuid = "11111111-2222-3333-4444-555555555555"
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        # Stub findmnt so install_esp.sh runs on a host temp dir without needing a vfat mount.
+        # Stub findmnt and diskutil so install_esp.sh runs on a host temp dir on both
+        # Linux and macOS without needing a mounted vfat partition.
         bindir = root / "bin"
         bindir.mkdir()
         fake_findmnt = bindir / "findmnt"
         fake_findmnt.write_text("#!/bin/sh\nif [ \"$3\" = FSTYPE ]; then echo vfat; fi\n")
         fake_findmnt.chmod(0o755)
+        fake_diskutil = bindir / "diskutil"
+        fake_diskutil.write_text(f"#!/bin/sh\necho '   Partition UUID: {partuuid.upper()}'\n")
+        fake_diskutil.chmod(0o755)
         env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
 
         bundle = esp_macos.Bundle(
