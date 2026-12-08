@@ -30,6 +30,8 @@ void hv_logstrip_clean_exit(void);
 bool hv_logstrip_exit_was_clean(void);
 /* hv_fb_shadow.c: force the strip and draw it now, then hold it for `seconds` (fatal paths). */
 void hv_fb_logstrip_fatal(u32 seconds);
+/* Redraw the strip now (it is drawn only while visible: started, or forced). */
+void hv_fb_logstrip_refresh(void);
 
 #define HV_LOGSTRIP_GUEST_LINES 8
 #define HV_LOGSTRIP_HOST_LINES  5

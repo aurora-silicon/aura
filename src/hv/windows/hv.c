@@ -21,6 +21,7 @@
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
 #include "hv_cppc.h"
+#include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
@@ -565,7 +566,11 @@ static int hv_join_cpus(void)
         if (!started)
             continue;
         printf("HV: Waiting for CPU %d to exit\n", i);
-        if (smp_wait(i, NULL)) {
+        hv_fb_logstrip_refresh();
+        /* Kick again (see hv_windows_request_exit()); 30 s, not smp_wait()'s 300 s per CPU. */
+        hv_kick_cpu(i);
+        u64 ignored;
+        if (smp_wait_timed(i, &ignored, 30000)) {
             printf("HV: CPU %d did not exit; returning to proxy\n", i);
             ret = -1;
         } else {
@@ -2053,6 +2058,18 @@ static void hv_windows_request_exit(int reason)
     }
     for (int cpu = 0; cpu < MAX_CPUS; cpu++)
         __atomic_store_n(&hv_should_exit[cpu], true, __ATOMIC_RELEASE);
+    /*
+     * A flag alone is not enough: a CPU only sees it on its next EL2 entry.  With
+     * defer_secondary_tick (T8142) secondaries have no host tick, and a guest that is
+     * shutting down parks its other cores with their timers off, so such a core may
+     * never enter EL2 again; the boot CPU parked that way never returns from
+     * hv_enter_guest().  The kick is a Fast IPI (FIQ), and hv_exc_fiq() checks the
+     * flag first.  It is latched, so a CPU that is at EL2 now takes it on its eret.
+     */
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu != smp_id() && __atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE))
+            hv_kick_cpu(cpu);
+    }
 }
 
 /* Request first, then let the exception proxy rendezvous/unlock/exit.
@@ -2068,7 +2085,11 @@ void hv_windows_system_exit(bool reset)
 {
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
-    printf("HV: Windows requested SYSTEM_%s; draining guest CPUs\n", reset ? "RESET" : "OFF");
+    /* Keep the strip on the panel from here to the reset: a stall names its step. */
+    hv_logstrip_force();
+    printf("HV: Windows requested SYSTEM_%s on CPU %d; draining guest CPUs\n",
+           reset ? "RESET" : "OFF", smp_id());
+    hv_fb_logstrip_refresh();
     hv_exit_guest();
 }
 

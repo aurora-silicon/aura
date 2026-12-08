@@ -695,13 +695,24 @@ static void hv_fb_stamp_logstrip_scanout(void)
     spin_unlock(&strip_lock);
 }
 
+void hv_fb_logstrip_refresh(void)
+{
+    if (!hv_fb_scanout)
+        return;
+    hv_fb_stamp_logstrip_scanout();
+    sysop("dsb sy");
+}
+
 void hv_fb_logstrip_fatal(u32 seconds)
 {
-    if (!hv_fb_scanout || hv_logstrip_exit_was_clean())
+    if (!hv_fb_scanout)
         return;
     hv_logstrip_force();
     hv_fb_stamp_logstrip_scanout();
     sysop("dsb sy");
+    /* A guest restart: the strip stays drawn for the steps that follow, without the hold. */
+    if (hv_logstrip_exit_was_clean())
+        return;
     /* Long enough to photograph; the strip is redrawn as later lines arrive. */
     for (u32 i = 0; i < seconds * 4; i++) {
         udelay(250000);

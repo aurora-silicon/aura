@@ -261,6 +261,10 @@ void flush_and_reboot(void)
     hv_usb_emergency_stop();
     /* G1: no guest access reaches the GPU from here on (the GPU itself is not touched). */
     hv_gpu_emergency_stop();
+#if defined(ESP_STAGE2)
+    printf("reset: USB and GPU stopped; closing NVMe\n");
+    hv_fb_logstrip_refresh();
+#endif
     /*
      * D5: with the AHCI disk on the internal NVMe, its backend closes here: a bounded wait for
      * the controller lock, then the normal shutdown, or CC.SHN directly.  Without the backend
@@ -273,12 +277,20 @@ void flush_and_reboot(void)
                "next read-write session\n");
         goto park;
     }
+#if defined(ESP_STAGE2)
+    printf("reset: NVMe closed; resetting\n");
+    hv_fb_logstrip_refresh();
+#endif
 #endif
     iodev_console_flush();
     reboot();
 #ifdef AURA_WINDOWS
 park:
     iodev_console_flush();
+#if defined(ESP_STAGE2)
+    hv_logstrip_force();
+    hv_fb_logstrip_refresh();
+#endif
     while (1)
         sysop("wfe");
 #endif
