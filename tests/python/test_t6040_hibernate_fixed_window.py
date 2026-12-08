@@ -32,6 +32,7 @@ typedef uint8_t u8;
 _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8103 0x8103
 #define T8142 0x8142
 #define SZ_4K  0x1000UL
 #define SZ_16K 0x4000UL

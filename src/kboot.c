@@ -1251,8 +1251,9 @@ static int dt_check_trial_esp(void)
  * AOP log). Linux maps at most 2 MiB of device tree. /chosen/aura,hibernate-layout holds the start
  * of RAM and the fixed end, /chosen/aura,hibernate-dt the slot.
  *
- * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM on T6040, and
- * HIB_T8142_OBJECT_REGION on T8142. iBoot puts the boot object 16 to 48 MiB above that
+ * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM on T6040,
+ * HIB_T8103_OBJECT_REGION on T8103, and HIB_T8142_OBJECT_REGION on T8142. iBoot puts the boot
+ * object 16 to 48 MiB above that on CTXR chips
  * (ctxr_exec.c: its first virtual address is 16 MiB into a 32 MiB block, and the slide moves it by
  * less than 32 MiB); the 28 placements seen on the J616s, rover and EL2 objects alike, were all in
  * that range, two of them at its lowest. The padded Stage 1 arms CTXR_D 146 MiB above its base,
@@ -1260,6 +1261,13 @@ static int dt_check_trial_esp(void)
  * the staged Stage 2, then this stage's heap, follow: on the J616s EL2 boots this stage's heap was
  * 241 MiB above the object when the tree was allocated, so at most 289 MiB above the start for the
  * highest object. The T6040 slot leaves 31 MiB above that.
+ *
+ * On T8103 (M1), there is no CTXR execute window or padded Stage 1: iBoot's low carveouts end
+ * below phys_base (~0x802078000), and Stage 1, SEPFW, Stage 2, and its initial heap all sit well
+ * below lo + 192 MiB (where lo = ALIGN_UP(phys_base, 32 MiB) = 0x804000000). Placing the 2 MiB
+ * device-tree slot at lo + 192 MiB with a 64 MiB slot-and-heap span keeps [phys_base, lo + 256 MiB)
+ * contiguous from Linux, leaving headroom below the slot for U-Boot chains and direct boot= while
+ * fitting both 8 GiB and 16 GiB T8103 SKUs.
  *
  * On T8142 (J815/J813), ADT carveout region-id-45 spans [lo, lo + 512 MiB), region-id-353 wraps
  * region-id-45 from phys_base, and region-id-46 starts at lo + 512 MiB. Placing the slot at
@@ -1280,6 +1288,8 @@ static int dt_check_trial_esp(void)
 #define HIB_RAM_ALIGN           SZ_32M
 #define HIB_OBJECT_REGION       (320 * SZ_1M)
 #define HIB_HEAP_SPAN           (128 * SZ_1M)
+#define HIB_T8103_OBJECT_REGION (192 * SZ_1M)
+#define HIB_T8103_HEAP_SPAN     (64 * SZ_1M)
 #define HIB_T8142_OBJECT_REGION (432 * SZ_1M)
 #define HIB_T8142_HEAP_SPAN     (80 * SZ_1M)
 #define HIB_T8142_REGION45_SIZE (512 * SZ_1M)
@@ -1295,14 +1305,15 @@ static u64 hib_window_base, hib_window_end;
 
 static bool hib_chip_supported(void)
 {
-    return chip_id == T6040 || chip_id == T8142;
+    return chip_id == T6040 || chip_id == T8103 || chip_id == T8142;
 }
 
 void kboot_request_hibernate_layout(bool on)
 {
     hib_requested = on;
     /*
-     * The layout is only known for T6040 and T8142; another chip keeps the window it always had.
+     * The layout is only known for T6040, T8103 and T8142; another chip keeps the window it
+     * always had.
      */
     ctxr_exec_request_fixed_window(on && hib_chip_supported());
 }
@@ -1413,12 +1424,19 @@ static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *win
 {
     u64 ram = cur_boot_args.phys_base, size = cur_boot_args.mem_size;
     u64 lo, base, top, win = 0, win_size = 0;
-    u64 region = chip_id == T8142 ? HIB_T8142_OBJECT_REGION : HIB_OBJECT_REGION;
-    u64 span = chip_id == T8142 ? HIB_T8142_HEAP_SPAN : HIB_HEAP_SPAN;
+    u64 region = HIB_OBJECT_REGION;
+    u64 span = HIB_HEAP_SPAN;
     const char *why;
 
     if (!hib_chip_supported())
-        return "the fixed layout is only known for T6040 and T8142";
+        return "the fixed layout is only known for T6040, T8103 and T8142";
+    if (chip_id == T8103) {
+        region = HIB_T8103_OBJECT_REGION;
+        span = HIB_T8103_HEAP_SPAN;
+    } else if (chip_id == T8142) {
+        region = HIB_T8142_OBJECT_REGION;
+        span = HIB_T8142_HEAP_SPAN;
+    }
     if (!size || ram > UINT64_MAX - size)
         return "invalid RAM extent";
     lo = ALIGN_UP(ram, HIB_RAM_ALIGN);

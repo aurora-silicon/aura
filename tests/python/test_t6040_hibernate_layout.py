@@ -47,6 +47,7 @@ typedef uint8_t u8;
 _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8103 0x8103
 #define T8132 0x8132
 #define T8142 0x8142
 #define SZ_16K 0x4000UL
@@ -618,9 +619,94 @@ int main(int argc, char **argv)
         kboot_request_hibernate_layout(true);
         assert(!fixed_asked);
         kboot_decide_hibernate_layout();
-        assert(!hib_heap_end && strstr(log_text, "only known for T6040 and T8142"));
+        assert(!hib_heap_end && strstr(log_text, "only known for T6040, T8103 and T8142"));
     }
     puts("T8142 hibernation layout PASS");
+
+    /*
+     * T8103 (J313, MacBook Air M1): no CTXR exec window, RAM starts at 0x802078000,
+     * LO = 0x804000000, slot = LO + 192 MiB (0x810000000), end = LO + 256 MiB (0x814000000).
+     */
+    {
+        const u64 j313_ram = 0x802078000UL;
+        const u64 j313_lo = 0x804000000UL;
+        const u64 j313_slot = j313_lo + 192 * SZ_1M;
+        const u64 j313_end = j313_lo + 256 * SZ_1M;
+        const u64 j313_sizes[] = {0x1dd394000UL, 0x3dd394000UL}; /* 8 GiB / 16 GiB */
+
+        for (size_t i = 0; i < ARRAY_SIZE(j313_sizes); i++) {
+            reset();
+            chip_id = T8103;
+            confined = false;
+            window_base = 0;
+            window_size = 0;
+            cur_boot_args.phys_base = j313_ram;
+            cur_boot_args.mem_size = j313_sizes[i];
+            aura_base = 0x805974000UL;
+            aura_end = 0x806000000UL;
+            boot_args_addr = 0x806d44000UL;
+            cur_boot_args.top_of_kernel_data = 0x806d48000UL;
+            heap_base = (void *)0x808200000UL;
+            memset(map_count, 0, sizeof(map_count));
+            mcc_carveout_count = 0;
+            map_entry(2, "region-id-24", j313_ram, j313_sizes[i]);
+            map_entry(2, "region-id-49", 0x800b0c000UL, 0xa24000UL);
+            map_entry(2, "region-id-14", j313_ram + j313_sizes[i] + 0x3204000UL, 0x2d5c000UL);
+            map_entry(1, "SEPFW", 0x80676c000UL, 0x5d8000UL);
+            map_entry(1, "BootArgs", boot_args_addr, SZ_16K);
+            mcc_carveouts[mcc_carveout_count++] =
+                (struct mcc_carveout){j313_ram + j313_sizes[i] + 0x1000000UL, 0x8000000UL};
+
+            kboot_request_hibernate_layout(true);
+            kboot_decide_hibernate_layout();
+            assert(hib_dt_base == j313_slot && hib_heap_base == j313_slot + 2 * SZ_1M &&
+                   hib_heap_end == j313_end && hib_window_base == 0 && hib_window_end == 0);
+            assert(!prepare_dt() && has_chosen("aura,hibernate-layout") &&
+                   has_chosen("aura,hibernate-dt"));
+            assert(rsv_covers(j313_ram, j313_end));
+            assert(kernel_accepts(dt, j313_slot));
+        }
+
+        /* T8103: heap reaching +192 MiB slot refuses cleanly. */
+        reset();
+        chip_id = T8103;
+        confined = false;
+        window_base = window_size = 0;
+        cur_boot_args.phys_base = j313_ram;
+        cur_boot_args.mem_size = j313_sizes[1];
+        aura_base = 0x805974000UL;
+        aura_end = 0x806000000UL;
+        boot_args_addr = 0x806d44000UL;
+        cur_boot_args.top_of_kernel_data = 0x806d48000UL;
+        heap_base = (void *)(j313_slot + SZ_16K);
+        memset(map_count, 0, sizeof(map_count));
+        mcc_carveout_count = 0;
+        map_entry(2, "region-id-24", j313_ram, j313_sizes[1]);
+        kboot_request_hibernate_layout(true);
+        kboot_decide_hibernate_layout();
+        assert(!hib_heap_end && strstr(log_text, "the heap reaches the fixed slot"));
+
+        /* T8103: overlapping carveout in [slot, end) refuses cleanly. */
+        reset();
+        chip_id = T8103;
+        confined = false;
+        window_base = window_size = 0;
+        cur_boot_args.phys_base = j313_ram;
+        cur_boot_args.mem_size = j313_sizes[1];
+        aura_base = 0x805974000UL;
+        aura_end = 0x806000000UL;
+        boot_args_addr = 0x806d44000UL;
+        cur_boot_args.top_of_kernel_data = 0x806d48000UL;
+        heap_base = (void *)0x808200000UL;
+        memset(map_count, 0, sizeof(map_count));
+        mcc_carveout_count = 0;
+        map_entry(2, "region-id-24", j313_ram, j313_sizes[1]);
+        map_entry(2, "region-id-99", j313_slot + 4 * SZ_1M, SZ_1M);
+        kboot_request_hibernate_layout(true);
+        kboot_decide_hibernate_layout();
+        assert(!hib_heap_end && strstr(log_text, "meet a range iBoot or the firmware owns"));
+    }
+    puts("T8103 hibernation layout PASS");
 
     /* The copy into the slot, at the slot's own address: what the kernel then finds there. */
     void *slot = mmap((void *)SLOT, 2 * SZ_1M, PROT_READ | PROT_WRITE,
@@ -675,6 +761,7 @@ def test_t6040_hibernate_layout(tmp_path):
     result = subprocess.run([str(build(tmp_path))], capture_output=True, text=True)
     assert "T6040 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
     assert "T8142 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
+    assert "T8103 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
     if result.returncode == 77:
         pytest.skip(result.stdout.splitlines()[-1])
     assert result.returncode == 0, result.stdout + result.stderr
