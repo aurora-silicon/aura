@@ -138,6 +138,11 @@ endif
 # Select an ESP-loaded image and omit the embedded Stage 1 configuration.
 # Transport and handoff special cases remain scoped to their supported chips;
 # the option does not imply hardware qualification on every platform.
+# Windows ESP boot: ask Mu for the unified GPU+panel device (AURA8171) instead of the
+# AURA8170 GPU + AURA8180 display pair (/chosen/aura,windows-unified-display-v1 = 1).
+ifeq ($(WINDOWS_UNIFIED_DISPLAY),1)
+CFG += WINDOWS_UNIFIED_DISPLAY
+endif
 ifeq ($(ESP_STAGE2),1)
 ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)

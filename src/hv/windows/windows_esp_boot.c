@@ -467,6 +467,15 @@ void windows_esp_boot(const void *mu_gz, size_t mu_gz_size, const char *winpart)
         !adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen", "aura,windows-gpu-fw-v1",
                                &gpu_fw, sizeof(gpu_fw)))
         printf("WIN-ESP: failed to insert /chosen/aura,windows-gpu-fw-v1\n");
+#ifdef WINDOWS_UNIFIED_DISPLAY
+    /* Mu (AuraJ813UnifiedDisplay.c): exactly 4 bytes, LE 1, selects the unified GPU+panel
+     * device AURA8171 and withholds AURA8170 + AURA8180. Any other value keeps the pair. */
+    if (!adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen",
+                               "aura,windows-unified-display-v1", &one, sizeof(one)))
+        printf("WIN-ESP: failed to insert /chosen/aura,windows-unified-display-v1\n");
+    else
+        printf("WIN-ESP: unified display selected (AURA8171)\n");
+#endif
 
     u64 new_dt[2] = {adt_base, ALIGN_UP(gadt_size, SZ_16K)};
     adt_buf_set_or_insert(gadt, &gadt_size, adt_cap, "/chosen/memory-map", "DeviceTree", new_dt,
