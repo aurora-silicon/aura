@@ -15715,6 +15715,8 @@ static int dt_prepare_t8152(void)
     dt_set_pmp_t8152();
     dt_set_isp_adt_t8152();
     dt_set_gpu_perf_states_t8152(dt);
+    if (dt_set_clpc_low_power())
+        return -1;
     if (dt_set_cpus())
         return -1;
     if (dt_set_mac_addresses())

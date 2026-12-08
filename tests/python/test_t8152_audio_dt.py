@@ -101,6 +101,7 @@ static int dt_set_dcp_state_t8152(void) { return leaf("dcp_state"); }
 static void dt_set_pmp_t8152(void) {}
 static void dt_set_isp_adt_t8152(void) {}
 static int dt_set_gpu_perf_states_t8152(void *tree) { assert(tree == dt); return 0; }
+static int dt_set_clpc_low_power(void) { return 0; }
 static int dt_set_cpus(void) { return leaf("cpus"); }
 static int dt_set_mac_addresses(void) { return leaf("mac"); }
 static int kboot_setup_atc(void *tree) { assert(tree == dt); return leaf("atc"); }
