@@ -4,7 +4,8 @@
 
 The facts are computed from Apple's public macOS restore images:
 - os_releases: the OS iBoot version string of each release;
-- gpu_images: the Mach-O UUIDs of every member of each GPU firmware image.
+- gpu_images: the Mach-O UUIDs of every member of each GPU firmware image;
+- dcp_builds and dcp_images: the Mach-O UUIDs of each DCP firmware image of each release.
 
 --check (default) proves:
 1. every release that has its own row in fw_versions[] carries the image's
@@ -12,7 +13,11 @@ The facts are computed from Apple's public macOS restore images:
 2. every other release (a point release that kept its base release's iBoot)
    is still recognized: some row carries its iBoot string;
 3. every gfx_fw_images[] row keyed by a nub UUID names a UUID that the
-   restore image of its release carries for that GPU.
+   restore image of its release carries for that GPU;
+4. every DCP firmware image the display handoff pins (a UUID string in DCP_SOURCES) is an image
+   some restore image carries, and a pin in an initializer that names a release (enum
+   fw_version) names the release of an image that carries it. --dcp-notes also lists, for each
+   release that has pins, its restore images whose DCP image no pin names.
 
 --emit prints the fw_versions[] rows of the releases that have their own row.
 
@@ -34,6 +39,15 @@ KNOWN_DIFFERENCES = {
 
 # The release whose restore image a GPU image row was computed from.
 GPU_BUILDS = {'V27_2': ('26B123', '26B131')}
+
+# The files whose UUID strings are DCP firmware image pins (every one of them is checked).
+DCP_SOURCES = ('src/kboot.c', 'src/kboot_display_handoff.c')
+
+# release: (the fw_versions[] row aura detects it as, why). Only for releases whose iBoot string is not in the facts
+# (an encrypted image) and that have no row of their own.
+RELEASE_ROWS = {
+    '14.8.1': ('14.7', 'the 14.8 releases keep the 14.7 iBoot string (firmware.c), so aura detects them as 14.7'),
+}
 
 
 def load(path):
@@ -230,6 +244,181 @@ def check(facts, source):
     return errors, own, len(gpu)
 
 
+def literal_sites(text):
+    """(start, end, body) of every string literal of comment-free @text."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in '"\'':
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == '\\' else 1
+            if c == '"':
+                out.append((i, j + 1, text[i + 1:j]))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+UUID_SHAPED = r'[0-9A-Za-z]{7,9}-[0-9A-Za-z]{3,5}-[0-9A-Za-z]{3,5}-[0-9A-Za-z]{3,5}-[0-9A-Za-z]{11,13}'
+PIN_CALLS = ('memcmp', 'strcmp', 'strncmp', 'sizeof')
+
+
+_NESTING = {}
+
+
+def enclosing(masked, pos, open_, close):
+    """Index of the unmatched @open_ before @pos, or -1 (one pass per text and bracket pair, then a lookup)."""
+    key = (id(masked), open_)
+    if _NESTING.get(key, (None,))[0] is not masked:
+        inner, stack = [0] * (len(masked) + 1), []
+        for i, c in enumerate(masked):
+            inner[i] = stack[-1] if stack else -1
+            if c == open_:
+                stack.append(i)
+            elif c == close and stack:
+                stack.pop()
+        inner[len(masked)] = stack[-1] if stack else -1
+        _NESTING.clear() if len(_NESTING) > 8 else None
+        _NESTING[key] = (masked, inner)
+    return _NESTING[key][1][pos]
+
+
+def pin_context(masked, a):
+    """Why the string literal at @a is a DCP image pin, or None. The context decides, not the literal's syntax, so
+    a malformed pin is still a pin: a .uuid field; an initializer of an array named for UUIDs or images; or, in
+    code, an argument of memcmp/strcmp/strncmp/sizeof in a statement that tests a uuid variable."""
+    if re.search(r'\.uuid\s*=\s*$', masked[max(0, a - 64):a]):
+        return 'field'
+    i, top = a, -1
+    while True:
+        i = enclosing(masked, i, '{', '}')
+        if i < 0:
+            break
+        before = masked[:i].rstrip()
+        if before.endswith('='):
+            top = i
+        elif before.endswith(')') or not before.endswith((',', '{')):
+            break
+    if top >= 0:
+        m = re.search(r'(\w+)\s*\[[^\]]*\]\s*=\s*$', masked[max(0, top - 200):top])
+        if m and re.search(r'uuid|images', m[1], re.I):
+            return 'array'
+        return None
+    p = enclosing(masked, a, '(', ')')
+    call = re.search(r'(\w+)\s*$', masked[max(0, p - 64):p]) if p >= 0 else None
+    if call and call[1] in PIN_CALLS:
+        start = max(masked.rfind(';', 0, a), masked.rfind('{', 0, a), masked.rfind('}', 0, a))
+        end = masked.find(';', a)
+        if re.search(r'\w*uuid\w*', masked[start + 1:end], re.I):
+            return 'code'
+    return None
+
+
+def pin_sites(source):
+    """(line, value, releases, why) of every DCP image pin of @source, chosen by pin_context() (or a macro named
+    for a UUID, at each use), so a malformed value is still reported. releases: the enum fw_version names of the
+    initializer the pin sits in (empty when it names none, as a list of images or a fallback field); None when the
+    pin sits in code (a function body), whose release gate is the code's. A UUID-shaped string in no pin context
+    is returned with why None, for the caller to report."""
+    text = c_strip(source)
+    lits = literal_sites(text)
+    masked = list(text)
+    for a, b, _ in lits:
+        masked[a + 1:b - 1] = ' ' * (b - a - 2)
+    masked = ''.join(masked)
+    defines = {}
+    for m in re.finditer(r'(?m)^[ \t]*#\s*define\s+(\w*UUID\w*)\s+"', text):
+        defines[m.end() - 1] = m[1]
+    # preprocessor lines (#ifdef around a row) are not initializer text
+    masked = re.sub(r'(?m)^[ \t]*#.*$', lambda m: ' ' * len(m[0]), masked)
+    macros, sites = {}, []
+    for a, _, body in lits:
+        if a in defines:
+            macros[defines[a]] = body
+            continue
+        why = pin_context(masked, a)
+        if why or re.fullmatch(UUID_SHAPED, body):
+            sites.append((a, body, why))
+    for name, body in macros.items():
+        for m in re.finditer(rf'\b{name}\b', masked):
+            sites.append((m.start(), body, 'macro'))
+    out = []
+    for pos, body, why in sorted(sites):
+        i = enclosing(masked, pos, '{', '}')
+        before = masked[:i].rstrip() if i >= 0 else ''
+        releases = None
+        if i > 0 and before and before[-1] in '={,':
+            depth, j = 1, i + 1
+            while j < len(masked) and depth:
+                depth += {'{': 1, '}': -1}.get(masked[j], 0)
+                j += 1
+            releases = set(re.findall(r'\bV\d\w*', masked[i:j]))
+        out.append((text.count('\n', 0, pos) + 1, body, releases, why))
+    return out
+
+
+def build_releases(facts, vers):
+    """{build: enum fw_version aura detects it as}: by its iBoot string when the facts have it (the first row
+    carrying it, as detect_firmware() picks), else by its release's row (or RELEASE_ROWS), resolved the same way."""
+    first, by_name = {}, {}
+    for e, name, _, _, ib in vers:
+        first.setdefault(ib, e)
+        by_name[name] = ib
+    iboot = {r['build']: r['iboot'] for r in facts['os_releases']}
+    out = {}
+    for b in facts.get('dcp_builds', ()):
+        ib = b.get('iboot') or iboot.get(b['build'])
+        if not ib:
+            row = by_name.get(b['release']) or by_name.get(RELEASE_ROWS.get(b['release'], (None,))[0])
+            ib = row
+        if ib in first:
+            out[b['build']] = first[ib]
+    return out
+
+
+def dcp_check(facts, sources, vers):
+    """Check 4: (errors, pins, notes)."""
+    rel = build_releases(facts, vers)
+    errors = [f"DCP facts: build {b['build']} ({b['release']}) is no release aura detects"
+              for b in facts.get('dcp_builds', ()) if b['build'] not in rel]
+    carriers = {}
+    for img in facts.get('dcp_images', ()):
+        for u in img['uuids']:
+            carriers.setdefault(u, []).append((img['build'], img['image']))
+    pins, pinned = 0, set()
+    for path, source in sources.items():
+        for line, uid, releases, why in pin_sites(source):
+            if why is None:
+                errors.append(f'{path}:{line}: UUID string {uid!r} is in no DCP pin context (.uuid field, a UUID '
+                              f'or images array, a *UUID* macro, a uuid compare)')
+                continue
+            pins += 1
+            if not re.fullmatch(UUID_RE, uid):
+                errors.append(f'{path}:{line}: DCP image pin {uid!r} ({why}) is not a UUID')
+                continue
+            pinned.add(uid)
+            where = carriers.get(uid.upper())
+            if not where:
+                errors.append(f'{path}:{line}: {uid} is in no restore image\'s DCP firmware')
+                continue
+            if releases:
+                have = {rel.get(b) for b, _ in where}
+                if not releases & have:
+                    errors.append(f"{path}:{line}: {uid} is pinned for {'/'.join(sorted(releases))}, but the image "
+                                  f"is {', '.join(f'{b} {i}' for b, i in where)} "
+                                  f"({'/'.join(sorted(x for x in have if x))})")
+    notes = []
+    images = {(i['build'], i['image']): i['uuids'] for i in facts.get('dcp_images', ())}
+    for (b, image), uuids in sorted(images.items()):
+        siblings = [o for (ob, oi), o in images.items() if oi == image and ob != b and rel.get(ob) == rel.get(b)]
+        if not set(uuids) & pinned and any(set(o) & pinned for o in siblings):
+            notes.append(f'{rel.get(b)}: {b} {image} ({uuids[-1] if len(uuids) == 1 else ", ".join(uuids)}) '
+                         f'has no pin; another {rel.get(b)} restore image of {image} has one')
+    return errors, pins, notes
+
+
 def emit(facts, source):
     vers, _, _ = rows(source)
     enum = {name: e for e, name, *_ in vers}
@@ -248,6 +437,8 @@ def main():
     ap.add_argument('--facts', default=ROOT / 'tools/fwabi/firmware-facts.json')
     ap.add_argument('--source', default=ROOT / 'src/firmware.c')
     ap.add_argument('--emit', action='store_true')
+    ap.add_argument('--dcp-source', action='append', help=f'DCP pin source (default: {", ".join(DCP_SOURCES)})')
+    ap.add_argument('--dcp-notes', action='store_true', help='also list the restore images no DCP pin names')
     ap.add_argument('--check', action='store_true', help='check the tables (the default)')
     a = ap.parse_args()
     facts, source = load(a.facts), Path(a.source).read_text()
@@ -255,10 +446,20 @@ def main():
         sys.stdout.write(emit(facts, source))
         return 0
     errors, own, gpu = check(facts, source)
+    dcp_paths = a.dcp_source or [ROOT / p for p in DCP_SOURCES]
+    try:
+        vers, _, _ = rows(source)
+    except AssertionError:
+        vers = []
+    derr, pins, notes = dcp_check(facts, {str(p): Path(p).read_text() for p in dcp_paths}, vers)
+    errors += derr
     for e in errors:
         print('MISMATCH', e)
-    print(f"{len(facts['os_releases'])} releases ({own} with their own row), {gpu} GPU image rows: "
-          f"{'equal' if not errors else f'{len(errors)} mismatches'}")
+    if a.dcp_notes:
+        for n in notes:
+            print('NOTE', n)
+    print(f"{len(facts['os_releases'])} releases ({own} with their own row), {gpu} GPU image rows, {pins} DCP image "
+          f"pins: {'equal' if not errors else f'{len(errors)} mismatches'}")
     return 1 if errors else 0
 
 

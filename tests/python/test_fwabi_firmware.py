@@ -127,3 +127,106 @@ def test_label_and_comment_forms_keep_every_row(form):
 def test_unterminated_row_is_reported():
     source = SOURCE.replace(UUID + '},', UUID + ',')
     assert gen.check(FACTS, source)[0], 'an unterminated row passed'
+
+
+# Check 4: the DCP firmware images the display handoff pins.
+DCP = {p: (ROOT / p).read_text() for p in gen.DCP_SOURCES}
+VERS = gen.rows(SOURCE)[0]
+T6030_27_2 = '"94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"'
+HANDOFF = 'src/kboot_display_handoff.c'
+
+
+def dcp(facts=FACTS, **changed):
+    return gen.dcp_check(facts, {**DCP, **changed}, VERS)
+
+
+def test_dcp_pins_equal_facts():
+    errors, pins, _ = dcp()
+    assert not errors, errors
+    assert pins >= 18
+
+
+def test_dcp_pins_in_initializers_are_release_checked():
+    sites = [s for p in gen.DCP_SOURCES for s in gen.pin_sites(DCP[p])]
+    gated = [s for s in sites if s[2]]
+    # every dcp_fw and t6050_images row (under #ifdef too) names its release; kboot.c's J613 pins are code-gated
+    assert len(gated) >= 13 and any(s[2] == {'V27_3B'} for s in gated), sites
+    assert [s[2] for s in gen.pin_sites(DCP['src/kboot.c']) if s[1].startswith('C042')] == [None, None]
+
+
+def test_dcp_macro_pins_are_followed():
+    uses = [s for s in gen.pin_sites(DCP[HANDOFF]) if s[1] == 'DDF38191-93B3-324A-BC8F-643006F5AC82']
+    assert {frozenset(s[2]) for s in uses} == {frozenset({'V14_7'}), frozenset()}, uses
+
+
+DCP_MUTATIONS = {
+    'unknown-image': lambda t: t.replace(T6030_27_2, T6030_27_2[:-2] + '0"'),
+    'wrong-release': lambda t: re.sub(
+        r'\.os_fw = V27_2,(\s*\.os_fw_name = "27\.2",\s*\.uuid = ' + re.escape(T6030_27_2) + ')',
+        r'.os_fw = V26_6_2,\1', t),
+    'macro-changed': lambda t: t.replace('#define DCP6_UUID "DDF38191', '#define DCP6_UUID "DDF38192'),
+    'positional-row-release': lambda t: t.replace('{V27_0, "64863924-', '{V27_2, "64863924-'),
+    'ifdef-row-release': lambda t: t.replace('{V27_3B, "58CB3FFC-', '{V27_2, "58CB3FFC-'),
+}
+
+
+@pytest.mark.parametrize('name', sorted(DCP_MUTATIONS))
+def test_dcp_mutation_is_caught(name):
+    source = DCP_MUTATIONS[name](DCP[HANDOFF])
+    assert source != DCP[HANDOFF], f'{name}: mutation did not apply'
+    errors, _, _ = dcp(**{HANDOFF: source})
+    assert errors, f'{name}: mutation survived'
+
+
+def test_dcp_fact_mutation_is_caught():
+    facts = copy.deepcopy(FACTS)
+    for i in facts['dcp_images']:
+        if i['build'] == '26B123' and i['image'] == 't6030dcp':
+            i['uuids'] = ['00000000-0000-0000-0000-000000000000']
+    assert dcp(facts)[0]
+
+
+def test_dcp_notes_name_unpinned_point_release():
+    notes = dcp()[2]
+    assert any('26B131 t6030dcp' in n for n in notes), notes
+    facts = copy.deepcopy(FACTS)
+    facts['dcp_images'] = [i for i in facts['dcp_images'] if not (i['build'] == '26B131' and i['image'] == 't6030dcp')]
+    assert not any('26B131 t6030dcp' in n for n in dcp(facts)[2])
+
+
+# A pin is found by its context, not its syntax: a malformed value is a failure, never a dropped pin.
+KBOOT = 'src/kboot.c'
+MALFORMED = {
+    'field-short': (HANDOFF, T6030_27_2, T6030_27_2[:-2] + '"'),
+    'field-nonhex': (HANDOFF, T6030_27_2, '"Z' + T6030_27_2[2:]),
+    'array-short': (HANDOFF, '"C51FB0C8-C45D-39B0-85BC-520E600FC950"', '"C51FB0C8-C45D-39B0-85BC-520E600FC95"'),
+    'array-nonhex': (HANDOFF, '"C51FB0C8-C45D-39B0-85BC-520E600FC950"', '"C51FB0C8-C45D-39B0-85BC-520E600FC95G"'),
+    'macro-short': (HANDOFF, '#define DCP6_UUID "DDF38191-93B3-324A-BC8F-643006F5AC82"',
+                    '#define DCP6_UUID "DDF38191-93B3-324A-BC8F-643006F5AC8"'),
+    'code-nonhex': (KBOOT, 'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"',
+                    'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDX"'),
+    'code-short': (KBOOT, 'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FDD")',
+                   'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FD")'),
+    'list-short': (KBOOT, '    "DDF38191-93B3-324A-BC8F-643006F5AC82",\n};', '    "DDF38191-93B3-324A-BC8F-643006F5AC8",\n};'),
+}
+
+
+@pytest.mark.parametrize('name', sorted(MALFORMED))
+def test_malformed_pin_is_caught_not_dropped(name):
+    path, old, new = MALFORMED[name]
+    source = DCP[path].replace(old, new, 1)
+    assert source != DCP[path], f'{name}: mutation did not apply'
+    errors, pins, _ = dcp(**{path: source})
+    assert pins == dcp()[1], f'{name}: the pin was dropped ({pins} pins)'
+    assert any('is not a UUID' in e for e in errors), (name, errors)
+
+
+def test_uuid_outside_a_pin_context_is_reported():
+    source = DCP[KBOOT].replace('"native-switch-and-internal-handoff"', '"DDF38191-93B3-324A-BC8F-643006F5AC8"', 1)
+    assert source != DCP[KBOOT]
+    assert any('no DCP pin context' in e for e in dcp(**{KBOOT: source})[0])
+
+
+def test_property_strings_are_not_pins():
+    for path in gen.DCP_SOURCES:
+        assert all(s[3] for s in gen.pin_sites(DCP[path])), path
