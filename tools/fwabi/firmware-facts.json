@@ -1,0 +1,501 @@
+{
+ "kind": "aura-firmware",
+ "comment": "Computed from Apple's public macOS restore images: the OS iBoot version string of each release (read from the J313 iBoot image), and the Mach-O UUIDs of every member of each GPU firmware image. Releases whose image was unreadable are omitted.",
+ "os_releases": [
+  {
+   "release": "11.0.1",
+   "build": "20B29",
+   "iboot": "iBoot-6723.50.2"
+  },
+  {
+   "release": "11.1",
+   "build": "20C69",
+   "iboot": "iBoot-6723.61.3"
+  },
+  {
+   "release": "11.2",
+   "build": "20D64",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.2.1",
+   "build": "20D74",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.2.2",
+   "build": "20D80",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.2.3",
+   "build": "20D91",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.3",
+   "build": "20E232",
+   "iboot": "iBoot-6723.101.4"
+  },
+  {
+   "release": "11.3.1",
+   "build": "20E241",
+   "iboot": "iBoot-6723.101.4"
+  },
+  {
+   "release": "11.4",
+   "build": "20F71",
+   "iboot": "iBoot-6723.120.36"
+  },
+  {
+   "release": "11.5",
+   "build": "20G71",
+   "iboot": "iBoot-6723.140.2"
+  },
+  {
+   "release": "11.5.2",
+   "build": "20G95",
+   "iboot": "iBoot-6723.140.2"
+  },
+  {
+   "release": "11.6",
+   "build": "20G165",
+   "iboot": "iBoot-6723.140.2"
+  },
+  {
+   "release": "12.0.1",
+   "build": "21A559",
+   "iboot": "iBoot-7429.41.5"
+  },
+  {
+   "release": "12.1",
+   "build": "21C52",
+   "iboot": "iBoot-7429.61.2"
+  },
+  {
+   "release": "12.2",
+   "build": "21D49",
+   "iboot": "iBoot-7429.81.3"
+  },
+  {
+   "release": "12.2.1",
+   "build": "21D62",
+   "iboot": "iBoot-7429.81.3"
+  },
+  {
+   "release": "12.3",
+   "build": "21E230",
+   "iboot": "iBoot-7459.101.2"
+  },
+  {
+   "release": "12.3.1",
+   "build": "21E258",
+   "iboot": "iBoot-7459.101.3"
+  },
+  {
+   "release": "12.4",
+   "build": "21F79",
+   "iboot": "iBoot-7459.121.3"
+  },
+  {
+   "release": "12.5",
+   "build": "21G72",
+   "iboot": "iBoot-7459.141.1"
+  },
+  {
+   "release": "12.5.1",
+   "build": "21G83",
+   "iboot": "iBoot-7459.141.1"
+  },
+  {
+   "release": "12.6",
+   "build": "21G115",
+   "iboot": "iBoot-7459.141.1"
+  },
+  {
+   "release": "13.0",
+   "build": "22A380",
+   "iboot": "iBoot-8419.41.10"
+  },
+  {
+   "release": "13.0.1",
+   "build": "22A400",
+   "iboot": "iBoot-8419.41.10"
+  },
+  {
+   "release": "13.1",
+   "build": "22C65",
+   "iboot": "iBoot-8419.60.44"
+  },
+  {
+   "release": "13.2",
+   "build": "22D49",
+   "iboot": "iBoot-8419.80.7"
+  },
+  {
+   "release": "13.2.1",
+   "build": "22D68",
+   "iboot": "iBoot-8419.80.7"
+  },
+  {
+   "release": "13.3",
+   "build": "22E252",
+   "iboot": "iBoot-8422.100.650"
+  },
+  {
+   "release": "13.3.1",
+   "build": "22E261",
+   "iboot": "iBoot-8422.100.650"
+  },
+  {
+   "release": "13.4",
+   "build": "22F66",
+   "iboot": "iBoot-8422.121.1"
+  },
+  {
+   "release": "13.4.1",
+   "build": "22F82",
+   "iboot": "iBoot-8422.121.1"
+  },
+  {
+   "release": "13.5",
+   "build": "22G74",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "13.5.1",
+   "build": "22G90",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "13.5.2",
+   "build": "22G91",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "13.6",
+   "build": "22G120",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "14.0",
+   "build": "23A344",
+   "iboot": "iBoot-10151.1.1"
+  },
+  {
+   "release": "14.1",
+   "build": "23B74",
+   "iboot": "iBoot-10151.41.12"
+  },
+  {
+   "release": "14.1.1",
+   "build": "23B81",
+   "iboot": "iBoot-10151.41.12"
+  },
+  {
+   "release": "14.1.2",
+   "build": "23B92",
+   "iboot": "iBoot-10151.41.12"
+  },
+  {
+   "release": "14.2",
+   "build": "23C64",
+   "iboot": "iBoot-10151.61.4"
+  },
+  {
+   "release": "14.2.1",
+   "build": "23C71",
+   "iboot": "iBoot-10151.61.4"
+  },
+  {
+   "release": "14.3",
+   "build": "23D56",
+   "iboot": "iBoot-10151.81.1"
+  },
+  {
+   "release": "14.3.1",
+   "build": "23D60",
+   "iboot": "iBoot-10151.81.1"
+  },
+  {
+   "release": "14.4",
+   "build": "23E214",
+   "iboot": "iBoot-10151.101.3"
+  },
+  {
+   "release": "14.4.1",
+   "build": "23E224",
+   "iboot": "iBoot-10151.101.3"
+  },
+  {
+   "release": "14.5",
+   "build": "23F79",
+   "iboot": "iBoot-10151.121.1"
+  },
+  {
+   "release": "14.6",
+   "build": "23G80",
+   "iboot": "iBoot-10151.140.19"
+  },
+  {
+   "release": "14.6.1",
+   "build": "23G93",
+   "iboot": "iBoot-10151.140.19"
+  },
+  {
+   "release": "15.0",
+   "build": "24A335",
+   "iboot": "iBoot-11881.1.1"
+  },
+  {
+   "release": "15.0.1",
+   "build": "24A348",
+   "iboot": "iBoot-11881.1.1"
+  },
+  {
+   "release": "15.1",
+   "build": "24B83",
+   "iboot": "iBoot-11881.41.5"
+  },
+  {
+   "release": "15.1.1",
+   "build": "24B91",
+   "iboot": "iBoot-11881.41.5"
+  },
+  {
+   "release": "15.2",
+   "build": "24C101",
+   "iboot": "iBoot-11881.61.3"
+  },
+  {
+   "release": "15.3",
+   "build": "24D60",
+   "iboot": "iBoot-11881.81.2"
+  },
+  {
+   "release": "15.3.1",
+   "build": "24D70",
+   "iboot": "iBoot-11881.81.4"
+  },
+  {
+   "release": "15.3.2",
+   "build": "24D81",
+   "iboot": "iBoot-11881.81.4"
+  },
+  {
+   "release": "15.4",
+   "build": "24E248",
+   "iboot": "iBoot-11881.101.1"
+  },
+  {
+   "release": "15.4.1",
+   "build": "24E263",
+   "iboot": "iBoot-11881.101.1"
+  },
+  {
+   "release": "15.5",
+   "build": "24F74",
+   "iboot": "iBoot-11881.121.1"
+  },
+  {
+   "release": "15.6",
+   "build": "24G84",
+   "iboot": "iBoot-11881.140.96"
+  },
+  {
+   "release": "15.6.1",
+   "build": "24G90",
+   "iboot": "iBoot-11881.140.96"
+  },
+  {
+   "release": "26.0",
+   "build": "25A354",
+   "iboot": "iBoot-13822.1.2"
+  },
+  {
+   "release": "26.0.1",
+   "build": "25A362",
+   "iboot": "iBoot-13822.1.2"
+  },
+  {
+   "release": "26.1",
+   "build": "25B78",
+   "iboot": "iBoot-13822.41.1"
+  },
+  {
+   "release": "26.2",
+   "build": "25C56",
+   "iboot": "iBoot-13822.61.10"
+  },
+  {
+   "release": "26.3",
+   "build": "25D125",
+   "iboot": "iBoot-13822.81.10"
+  },
+  {
+   "release": "26.3.1",
+   "build": "25D2128",
+   "iboot": "iBoot-13822.81.10"
+  },
+  {
+   "release": "26.4",
+   "build": "25E246",
+   "iboot": "mBoot-18000.101.7"
+  },
+  {
+   "release": "26.4.1",
+   "build": "25E253",
+   "iboot": "mBoot-18000.101.7"
+  },
+  {
+   "release": "26.5",
+   "build": "25F71",
+   "iboot": "mBoot-18000.120.36"
+  },
+  {
+   "release": "26.5.1",
+   "build": "25F80",
+   "iboot": "mBoot-18000.120.36"
+  },
+  {
+   "release": "26.5.2",
+   "build": "25F84",
+   "iboot": "mBoot-18000.121.3"
+  },
+  {
+   "release": "26.6",
+   "build": "25G72",
+   "iboot": "mBoot-18000.161.9"
+  },
+  {
+   "release": "26.6.1",
+   "build": "25G76",
+   "iboot": "mBoot-18000.161.9"
+  },
+  {
+   "release": "26.6.2",
+   "build": "25G83",
+   "iboot": "mBoot-18000.161.10"
+  },
+  {
+   "release": "27.0",
+   "build": "26A428",
+   "iboot": "mBoot-20457.1.29"
+  },
+  {
+   "release": "27.0.1",
+   "build": "26A434",
+   "iboot": "mBoot-20457.1.29"
+  },
+  {
+   "release": "27.2",
+   "build": "26B123",
+   "iboot": "mBoot-20457.41.3"
+  },
+  {
+   "release": "27.2.1",
+   "build": "26B131",
+   "iboot": "mBoot-20457.41.3"
+  }
+ ],
+ "gpu_images": [
+  {
+   "build": "26B123",
+   "image": "armfw_g13g",
+   "uuids": [
+    "E4C42DAC-1831-3E9C-AEF3-185B9D08E62A",
+    "6F1D6196-D971-349A-9EF3-C4A881D8CAF2",
+    "2FF15E57-6B75-3421-922F-EE7EE927AC22"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g14g",
+   "uuids": [
+    "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
+    "EEFD8A47-3273-3387-868A-F1E0585A978E"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g14s",
+   "uuids": [
+    "89C24093-52C6-367B-8ED7-F08C17AF4840"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15c",
+   "uuids": [
+    "87E2E970-B383-304E-BE0A-9D6888A8379B",
+    "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15g",
+   "uuids": [
+    "DEBBB516-FEE1-3AD5-BD22-79039A01A85E",
+    "D8DB9796-191F-37BC-90AA-C5CAA70CE39D",
+    "A9EB1BDF-282E-30D5-BD34-42911D64EF35"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15s",
+   "uuids": [
+    "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00",
+    "A0EA5119-604D-3372-B38F-528F9E967970"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g13g",
+   "uuids": [
+    "E4C42DAC-1831-3E9C-AEF3-185B9D08E62A",
+    "6F1D6196-D971-349A-9EF3-C4A881D8CAF2",
+    "2FF15E57-6B75-3421-922F-EE7EE927AC22"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14g",
+   "uuids": [
+    "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
+    "EEFD8A47-3273-3387-868A-F1E0585A978E"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14s",
+   "uuids": [
+    "89C24093-52C6-367B-8ED7-F08C17AF4840"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g15c",
+   "uuids": [
+    "87E2E970-B383-304E-BE0A-9D6888A8379B",
+    "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g15g",
+   "uuids": [
+    "DEBBB516-FEE1-3AD5-BD22-79039A01A85E",
+    "D8DB9796-191F-37BC-90AA-C5CAA70CE39D",
+    "A9EB1BDF-282E-30D5-BD34-42911D64EF35"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g15s",
+   "uuids": [
+    "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00",
+    "A0EA5119-604D-3372-B38F-528F9E967970"
+   ]
+  }
+ ]
+}

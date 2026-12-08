@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: MIT
+"""aura's firmware tables must equal the facts computed from the restore images."""
+import copy
+import importlib.util
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('aura_fw_gen', ROOT / 'tools/fwabi/aura_fw_gen.py')
+gen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen)
+
+FACTS = gen.load(ROOT / 'tools/fwabi/firmware-facts.json')
+SOURCE = (ROOT / 'src/firmware.c').read_text()
+
+
+def test_tables_equal_facts():
+    errors, own, gpu = gen.check(FACTS, SOURCE)
+    assert not errors, errors
+    assert own >= 40 and gpu >= 7
+
+
+def test_emit_reproduces_rows():
+    norm = lambda s: re.sub(r'\s+', '', s)
+    rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}
+    emitted = [norm(line) for line in gen.emit(FACTS, SOURCE).splitlines()]
+    known = set(gen.KNOWN_DIFFERENCES)
+    mismatched = [e for e in emitted if e not in rows and not any(f'"{k}"' in e for k in known)]
+    assert not mismatched, mismatched
+
+
+def release(f, name):
+    return next(r for r in f['os_releases'] if r['release'] == name)
+
+
+MUTATIONS = {
+    'row-iboot': lambda f: release(f, '27.2').update(iboot='mBoot-20457.41.4'),
+    'point-release-unknown': lambda f: release(f, '27.2.1').update(iboot='mBoot-20457.41.9'),
+    'gpu-uuid': lambda f: [g['uuids'].clear() for g in f['gpu_images'] if g['image'] == 'armfw_g15s'],
+}
+
+
+@pytest.mark.parametrize('name', sorted(MUTATIONS))
+def test_mutation_is_caught(name):
+    facts = copy.deepcopy(FACTS)
+    MUTATIONS[name](facts)
+    errors, _, _ = gen.check(facts, SOURCE)
+    assert errors, f'{name}: mutation survived'
+
+
+SOURCE_MUTATIONS = {
+    'lowercase-uuid': lambda t: t.replace('3FC79C19-5D8B-3EE9-80FF-0F49FC416C00', '3fc79c19-5d8b-3ee9-80ff-0f49fc416c00'),
+    'space-before-brace': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01" }'),
+    'known-difference-row': lambda t: t.replace('"iBoot-8422.121.3.1.1"', '"iBoot-0.0.0"'),
+    'short-uuid': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C0"'),
+    'non-hex-uuid': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"', '"ZFC79C19-5D8B-3EE9-80FF-0F49FC416C00"'),
+    'trailing-comma-changed': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01",}'),
+    'comment-changed': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01" /* x */}'),
+    'unparsable-version-row': lambda t: t.replace('{V27_2,      "27.2",', '{V27_2,      AURA_27_2_NAME,'),
+}
+
+
+@pytest.mark.parametrize('name', sorted(SOURCE_MUTATIONS))
+def test_source_mutation_is_caught(name):
+    source = SOURCE_MUTATIONS[name](SOURCE)
+    assert source != SOURCE, f'{name}: mutation did not apply'
+    errors, _, _ = gen.check(copy.deepcopy(FACTS), source)
+    assert errors, f'{name}: mutation survived'
+
+
+def test_space_before_brace_still_parsed():
+    source = SOURCE.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00" }')
+    errors, _, gpu = gen.check(FACTS, source)
+    assert not errors and gpu == gen.check(FACTS, SOURCE)[2]
+
+
+def test_documented_check_flag():
+    import subprocess, sys
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/fwabi/aura_fw_gen.py'), '--check'], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_known_difference_image_side_pinned():
+    facts = copy.deepcopy(FACTS)
+    r = next(x for x in facts['os_releases'] if x['release'] == '13.4.1')
+    r['iboot'] = 'iBoot-0.0.0'
+    errors, _, _ = gen.check(facts, SOURCE)
+    assert any('13.4.1' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('form', [',}', ' /* note */}', ', // note\n}'])
+def test_legal_row_forms_still_compared(form):
+    source = SOURCE.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"' + form)
+    errors, _, gpu = gen.check(FACTS, source)
+    assert not errors and gpu == gen.check(FACTS, SOURCE)[2], errors
+
+
+def test_version_row_trailing_comma_and_comment():
+    row = re.search(r'\[V27_2\][^\n]*\}', SOURCE)[0]
+    source = SOURCE.replace(row, row[:-1] + ', /* note */ }')
+    errors, own, _ = gen.check(FACTS, source)
+    assert not errors and own == gen.check(FACTS, SOURCE)[1], errors
+
+
+UUID = '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"'
+LEGAL_FORMS = {
+    # quoted text that looks like a comment or a brace is label text, not syntax
+    'line-comment-in-label': lambda t: t.replace('"g15s 27.2 a000"', '"g15s 27.2 a000 // retail"'),
+    'brace-in-label': lambda t: t.replace('"g15s 27.2 a000"', '"g15s 27.2 a000 {x}"'),
+    'block-comment-with-table-end': lambda t: t.replace(
+        '    {T6030, V27_2, "g15s 27.2 a000"', '    /* old rows\n};\n    */\n    {T6030, V27_2, "g15s 27.2 a000"'),
+}
+
+
+@pytest.mark.parametrize('form', sorted(LEGAL_FORMS))
+def test_label_and_comment_forms_keep_every_row(form):
+    source = LEGAL_FORMS[form](SOURCE)
+    assert source != SOURCE
+    errors, _, gpu = gen.check(FACTS, source)
+    assert not errors and gpu == gen.check(FACTS, SOURCE)[2], errors
+    changed = source.replace(UUID, UUID[:-2] + '1"')
+    assert gen.check(FACTS, changed)[0], f'{form}: a changed UUID passed'
+
+
+def test_unterminated_row_is_reported():
+    source = SOURCE.replace(UUID + '},', UUID + ',')
+    assert gen.check(FACTS, source)[0], 'an unterminated row passed'
