@@ -56,7 +56,9 @@ SOURCE_MUTATIONS = {
     'known-difference-row': lambda t: t.replace('"iBoot-8422.121.3.1.1"', '"iBoot-0.0.0"'),
     'short-uuid': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C0"'),
     'non-hex-uuid': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"', '"ZFC79C19-5D8B-3EE9-80FF-0F49FC416C00"'),
-    'unparsable-version-row': lambda t: t.replace('[V27_2]      = {V27_2,', '[V27_2]      = {V27_2 /* x */,'),
+    'trailing-comma-changed': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01",}'),
+    'comment-changed': lambda t: t.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C01" /* x */}'),
+    'unparsable-version-row': lambda t: t.replace('{V27_2,      "27.2",', '{V27_2,      AURA_27_2_NAME,'),
 }
 
 
@@ -86,3 +88,17 @@ def test_known_difference_image_side_pinned():
     r['iboot'] = 'iBoot-0.0.0'
     errors, _, _ = gen.check(facts, SOURCE)
     assert any('13.4.1' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('form', [',}', ' /* note */}', ', // note\n}'])
+def test_legal_row_forms_still_compared(form):
+    source = SOURCE.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"' + form)
+    errors, _, gpu = gen.check(FACTS, source)
+    assert not errors and gpu == gen.check(FACTS, SOURCE)[2], errors
+
+
+def test_version_row_trailing_comma_and_comment():
+    row = re.search(r'\[V27_2\][^\n]*\}', SOURCE)[0]
+    source = SOURCE.replace(row, row[:-1] + ', /* note */ }')
+    errors, own, _ = gen.check(FACTS, source)
+    assert not errors and own == gen.check(FACTS, SOURCE)[1], errors

@@ -48,23 +48,86 @@ def table(source, name):
     return m[1]
 
 
+def c_split(text, sep=','):
+    """Top-level pieces of a C initializer body: split at @sep outside braces and strings."""
+    out, depth, cur, q = [], 0, '', False
+    for ch in text:
+        if q:
+            cur += ch
+            q = ch != '"'
+            continue
+        if ch == '"':
+            q = True
+        elif ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append(cur.strip())
+            cur = ''
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out   # a trailing separator leaves no empty last piece
+
+
+def c_rows(body):
+    """Every top-level {...} element of a table body, comments removed, whatever the field syntax."""
+    body = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', body, flags=re.S)
+    rows, depth, start = [], 0, None
+    for i, ch in enumerate(body):
+        if ch == '{':
+            if depth == 0:
+                start = i + 1
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                rows.append(body[start:i])
+    return rows
+
+
+UUID_RE = r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
+
+
+def gpu_rows(gt):
+    """(soc, ver, family, uuid) of every gfx_fw_images row identified by a nub UUID string, and a message for every
+    row that is neither such a row nor a row identified by its 16 UUID bytes. Every row is classified, so a changed
+    value is compared or reported, never skipped."""
+    gpu, bad = [], []
+    for row in c_rows(gt):
+        f = c_split(row)
+        head = ' '.join(f[:2])
+        fm = re.fullmatch(r'"(g1\d[a-z])[^"]*"', f[2]) if len(f) >= 4 else None
+        if not fm or not re.fullmatch(r'T\d{4}', f[0]) or not re.fullmatch(r'V\w+', f[1]):
+            bad.append(f'gfx_fw_images row "{row.strip()[:60]}": not a GPU image row')
+            continue
+        fam = fm[1]
+        strings = [x for x in f[3:] if x.startswith('"')]
+        if strings:
+            u = strings[-1].strip('"')
+            if len(strings) != 1 or not re.fullmatch(UUID_RE, u):
+                bad.append(f'gfx_fw_images row {head}: nub UUID "{u}" is not a UUID')
+            else:
+                gpu.append((f[0], f[1], fam, u))
+            continue
+        by = re.findall(r'0[xX]([0-9a-fA-F]{2})', f[3])
+        if len(by) != 16 or not any(int(b, 16) for b in by):
+            bad.append(f'gfx_fw_images row {head}: neither a nub UUID string nor 16 UUID bytes')
+    return gpu, bad
+
+
 def rows(source):
     """Every row of fw_versions[] and every nub-UUID row of gfx_fw_images[], plus the rows that did not parse."""
     vt, gt = table(source, 'fw_versions'), table(source, 'gfx_fw_images')
-    vrow = r'\[(V\w+)\]\s*=\s*\{\s*V\w+\s*,\s*"([^"]+)"\s*,\s*\{([^}]*)\}\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\}'
+    vt = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', vt, flags=re.S)
+    vrow = r'\[(V\w+)\]\s*=\s*\{\s*V\w+\s*,\s*"([^"]+)"\s*,\s*\{([^}]*)\}\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,?\s*\}'
     vers = re.findall(vrow, vt)
     unparsed = [f'fw_versions row {e}' for e in re.findall(r'\[(V\w+)\]\s*=', vt)
                 if e not in {v[0] for v in vers}]
-    # A nub-UUID row ends with a quoted 36-character string; match any case so a changed one is compared, not lost.
-    grow = r'\{\s*(T\d{4})\s*,\s*(V\w+)\s*,\s*"(g1\d[a-z])[^"]*"\s*,[^"]*"([0-9A-Fa-f-]{36})"\s*\}'
-    gpu = re.findall(grow, gt)
-    # Candidate rows are counted without validating the UUID: every row whose last field is a quoted string.
-    # A malformed value (short, non-hex) is then a row that did not parse, not a row that vanished.
-    cand = re.findall(r'\{\s*(T\d{4})\s*,\s*(V\w+)\s*,\s*"[^"]*"\s*,(?:\{[^{}]*\}|[^{}"])*"([^"]*)"\s*\}', gt)
-    good = {u for *_, u in gpu}
-    unparsed += [f'gfx_fw_images row {soc} {ver}: nub UUID "{u}" is not a UUID' for soc, ver, u in cand if u not in good]
-    if len(cand) != len(gpu):
-        unparsed.append(f'gfx_fw_images: {len(cand)} UUID rows but {len(gpu)} parsed')
+    gpu, bad = gpu_rows(gt)
+    unparsed += bad
     return vers, gpu, unparsed
 
 
