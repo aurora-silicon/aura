@@ -48,10 +48,20 @@ struct xfer_dev {
     u32 uwin_hi;
     u32 uwin_size;
 
+    u32 foff_lo;
+    u32 foff_hi;
+    u32 size_lo;
+    u32 size_hi;
+
     char name[HV_XFER_NAME_SIZE];
 };
 
 static struct xfer_dev *xfer_device = NULL;
+
+u64 hv_xfer_doorbell_base(void)
+{
+    return xfer_device ? xfer_device->base : 0;
+}
 
 static bool xfer_ipa_range_ok(u64 ipa, u64 size)
 {
@@ -171,19 +181,31 @@ static void xfer_call_host(struct exc_info *ctx, struct xfer_dev *dev, u32 cmd)
         /* Poison. A host that died mid-handling reads as "declined", never
          * as "succeeded, moved nothing". */
         .status = HV_XFER_ST_NODEV,
+        .foff = ((u64)dev->foff_hi << 32) | dev->foff_lo,
+        .file_size = 0,
     };
 
     hv_exc_proxy(ctx, START_HV, HV_XFER, &info);
 
     dev->status = info.status;
     dev->result = info.status == HV_XFER_ST_OK ? info.result : 0;
+    if (cmd == HV_XFER_CMD_OPEN_BLK) {
+        if (info.status == HV_XFER_ST_OK) {
+            dev->size_lo = (u32)info.file_size;
+            dev->size_hi = (u32)(info.file_size >> 32);
+        } else {
+            dev->size_lo = 0;
+            dev->size_hi = 0;
+        }
+    }
 
     /*
      * A data command can never have moved more than it asked for. A host that
      * claims otherwise would make the guest copy past the range it validated,
      * so the claim is turned into a failure rather than passed on.
      */
-    if ((cmd == HV_XFER_CMD_GET || cmd == HV_XFER_CMD_PUT) && dev->result > dev->len) {
+    if ((cmd == HV_XFER_CMD_GET || cmd == HV_XFER_CMD_PUT || cmd == HV_XFER_CMD_PREAD) &&
+        dev->result > dev->len) {
         printf("hv_xfer: host claimed %u bytes for a %u-byte command %u\n", dev->result, dev->len,
                cmd);
         dev->status = HV_XFER_ST_IO;
@@ -206,21 +228,25 @@ static void xfer_execute(struct exc_info *ctx, struct xfer_dev *dev, u32 cmd)
 
         case HV_XFER_CMD_PING:
         case HV_XFER_CMD_OPEN:
+        case HV_XFER_CMD_OPEN_BLK:
         case HV_XFER_CMD_CLOSE:
             xfer_call_host(ctx, dev, cmd);
             break;
 
         case HV_XFER_CMD_GET:
         case HV_XFER_CMD_PUT:
+        case HV_XFER_CMD_PREAD:
             if (!dev->len || dev->off >= dev->win_size || dev->len > dev->win_size - dev->off) {
                 dev->status = HV_XFER_ST_RANGE;
                 break;
             }
             xfer_call_host(ctx, dev, cmd);
-            /* Sync the range the host actually touched. On a GET that is what
+            /* Sync the range the host actually touched. On a GET/PREAD that is what
              * it wrote; on a PUT it is what it read, and the invariant in
              * xfer_window_sync() wants EL2 clean either way. */
-            xfer_window_sync(dev, dev->off, cmd == HV_XFER_CMD_GET ? dev->result : dev->len);
+            xfer_window_sync(dev, dev->off,
+                             (cmd == HV_XFER_CMD_GET || cmd == HV_XFER_CMD_PREAD) ? dev->result
+                                                                                  : dev->len);
             break;
 
         case HV_XFER_CMD_SET_WINDOW: {
@@ -300,6 +326,14 @@ static u32 xfer_read_reg(struct xfer_dev *dev, u32 off)
             return dev->uwin_hi;
         case HV_XFER_REG_UWIN_SIZE:
             return dev->uwin_size;
+        case HV_XFER_REG_FOFF_LO:
+            return dev->foff_lo;
+        case HV_XFER_REG_FOFF_HI:
+            return dev->foff_hi;
+        case HV_XFER_REG_SIZE_LO:
+            return dev->size_lo;
+        case HV_XFER_REG_SIZE_HI:
+            return dev->size_hi;
         default:
             /*
              * Zero, never all-ones: an all-ones read is how a MISSING device
@@ -346,6 +380,12 @@ static void xfer_write_reg(struct exc_info *ctx, struct xfer_dev *dev, u32 off, 
             break;
         case HV_XFER_REG_UWIN_SIZE:
             dev->uwin_size = val;
+            break;
+        case HV_XFER_REG_FOFF_LO:
+            dev->foff_lo = val;
+            break;
+        case HV_XFER_REG_FOFF_HI:
+            dev->foff_hi = val;
             break;
         default:
             /* Read-only, reserved or unimplemented: absorbed. An MMIO abort
@@ -489,7 +529,7 @@ int hv_map_xfer(u64 base, u64 win, u64 win_size)
     dev->base = base;
     dev->own_win = win;
     dev->own_size = win_size;
-    dev->features = HV_XFER_FEAT_SET_WINDOW;
+    dev->features = HV_XFER_FEAT_SET_WINDOW | HV_XFER_FEAT_PREAD;
     xfer_bind_own_window(dev);
 
     /*
