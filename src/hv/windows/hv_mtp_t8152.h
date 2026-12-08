@@ -44,6 +44,21 @@ bool hv_mtp_t8152_attach(u64 area, u64 size, bool fn_fkeys, bool trackpad);
 bool hv_mtp_t8152_live(void);
 /* The trackpad came up at ATTACH (FEATURES bit 18). */
 bool hv_mtp_t8152_trackpad_up(void);
+/* The haptic actuator came up at ATTACH (FEATURES bit 5). */
+bool hv_mtp_t8152_actuator_up(void);
+
+/* Trackpad geometry/haptic caps (0x200..0x218) and live telemetry (0x240..0x24C). */
+void hv_mtp_t8152_get_tp_info(u32 *width_001mm, u32 *height_001mm, s32 *min_x, s32 *max_x,
+                              s32 *min_y, s32 *max_y, u32 *caps_flags);
+void hv_mtp_t8152_get_tp_stats(u32 *palm_rejects, u32 *haptic_clicks, u32 *deep_clicks,
+                               u32 *manual_triggers);
+
+/* Non-blocking control updates from M6IN v1.1 MMIO (called outside input_lock). */
+void hv_mtp_t8152_set_ptp_mode(bool enabled);
+void hv_mtp_t8152_apply_config(u32 cfg_flags, u32 cfg_haptic, u32 cfg_dwt_ms, bool preview);
+void hv_mtp_t8152_haptic_test(u8 kind, u8 intensity);
+void hv_mtp_t8152_manual_trigger(const u8 *report, u16 len);
+void hv_mtp_t8152_restore_actuator(void);
 
 /* Service RTKit and the rings (rate-limited to 1 ms, one servicer, never waits). */
 void hv_mtp_t8152_poll(void);

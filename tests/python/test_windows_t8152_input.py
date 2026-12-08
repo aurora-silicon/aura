@@ -86,11 +86,11 @@ MODEL_CASES = ["crc", "reset_values", "report_layout", "before_enable", "pop_and
                "enable_reset", "no_duplicate", "garbage_resync", "bad_crc_rescan", "bad_header",
                "stalled_header", "bad_payload", "split_feed", "seq_gaps", "watchdog",
                "release_all", "merge", "sources", "overflow", "overflow_reference", "access_widths",
-               "out_reports", "spi_gate", "fuzz"]
+               "out_reports", "spi_gate", "ptp_and_m6in_v11", "fuzz"]
 GLUE_CASES = ["attach_refusals", "attach_once", "poll_budget", "line_sync", "bad_width",
               "watchdog", "exit", "pre_entry", "status", "host_only_no_mtp", "kbd_attach",
               "kbd_attach_down", "kbd_merge", "tp_attach", "tp_attach_kbd_only", "tp_attach_none",
-              "kbd_attach_no_tp"]
+              "kbd_attach_no_tp", "tp_haptics_ptp"]
 
 TYPES_H = r"""
 #pragma once
@@ -432,7 +432,7 @@ def test_vspi_is_gated_per_device():
     assert "vdev_spi_live(intid, devices)" in live
     level = function_body(exc, "void hv_t8152_gic_spi_level(u32 intid, bool level)")
     assert level.split("{", 1)[1].lstrip().startswith("if (!hv_t8152_vspi_live(intid) ||")
-    reapply = function_body(exc, "static void hv_t8152_vspi_reapply(u32 intid)")
+    reapply = function_body(exc, "static void hv_t8152_vspi_reapply(u32 intid)\n{")
     assert "if (!hv_t8152_vspi_live(intid) || !hv_t8152_gic_owned()" in reapply
     refresh = function_body(exc, "void hv_t8152_vspi_refresh(void)")
     assert "hv_t8152_vspi_reapply(vdev_spi_intids[i]);" in refresh
@@ -573,6 +573,8 @@ def test_contract_query_and_handshake():
     # was asked; a resident without the host bit is refused.
     sources = ("host", "kbd", "tp")
     assert struct.unpack("<QIIII", w.input_handshake(sources, 0x7000F))[3] == 0x7000F
+    assert struct.unpack("<QIIII", w.input_handshake(sources, 0x7003F))[3] == 0x7003F
+    assert struct.unpack("<QIIII", w.input_handshake(sources, 0x7001F))[3] == 0x7001F
     assert struct.unpack("<QIIII", w.input_handshake(sources, 0x3000F))[3] == 0x3000F
     assert struct.unpack("<QIIII", w.input_handshake(("host",), 0x7000F))[3] == 0x1000F
     with pytest.raises(ValueError, match="host source"):

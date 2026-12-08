@@ -51,8 +51,8 @@ typedef long s64;
 """
 
 PURE = ["mtp_scm.c", "mtp_scm.h", "mtp_dart_t8152.c", "mtp_dart_t8152.h", "hid_desc.c",
-        "hid_desc.h", "input_kbd.c", "input_kbd.h", "input_tp.c", "input_tp.h", "mtp_bringup.c",
-        "mtp_bringup.h"]
+        "hid_desc.h", "input_kbd.c", "input_kbd.h", "input_tp.c", "input_tp.h", "input_ptp.c",
+        "input_ptp.h", "input_haptics.c", "input_haptics.h", "mtp_bringup.c", "mtp_bringup.h"]
 NEW_FILES = PURE + ["hv_mtp_t8152.c", "hv_mtp_t8152.h"]
 
 DRIVERS = {
@@ -69,7 +69,7 @@ DRIVERS = {
            ["gain", "accel", "y_axis", "no_jump", "taps", "click", "scroll", "three", "malformed",
             "silence", "geometry", "palms", "fuzz"]),
     "bringup": (["mtp_bringup.c", "mtp_scm.c", "mtp_dart_t8152.c", "hid_desc.c", "input_kbd.c",
-                 "input_tp.c"],
+                 "input_tp.c", "input_ptp.c", "input_haptics.c"],
                 "windows_mtp_bringup_host.c", [],
                 ["happy", "run_set", "run_after_power", "ttbr_invalid", "ttbr_extra", "tcr",
                  "root", "foreign", "pmgr_stuck", "rtkit", "no_fe", "mbox_full", "no_init",
@@ -77,7 +77,8 @@ DRIVERS = {
                  "gpio", "csum_latch", "rtkit_latch", "ring_latch", "budget_wake", "mbox_busy",
                  "gpio_with_ack", "doorbell_owed", "tp_happy", "tp_params", "tp_no_init",
                  "tp_enable", "tp_afe_assert", "tp_fw_no_ack", "tp_fw_error", "tp_power_error",
-                 "tp_afe_release", "tp_no_ready", "tp_no_geometry", "tp_latch", "tp_silence"]),
+                 "tp_afe_release", "tp_no_ready", "tp_no_geometry", "tp_latch", "tp_silence",
+                 "tp_actuator_haptics", "tp_actuator_fail_graceful"]),
 }
 
 
@@ -291,10 +292,10 @@ def test_run_rule_before_any_write():
     assert rule.index("b->ps_before[i] = b->ops->read32(") < rule.index("if (all_on) {") < \
         first < rule.index("int rc = power_on(b);") < rule.index("if (!all_on) {") < second
     assert "MTP_T8152_ASC_CPU_CTRL" not in function_body(bring, "static int power_on(")
-    # Only the keyboard (and, later, multi-touch) is ever enabled.
-    assert bring.count("MTP_CMD_ENABLE") == 2
-    assert '"keyboard"' in bring and '"multi-touch"' in bring
-    assert '"stm"' not in bring and '"actuator"' not in bring and '"tp-accel"' not in bring
+    # Only keyboard, multi-touch, and actuator are ever enabled (never stm or tp-accel).
+    assert bring.count("MTP_CMD_ENABLE") == 3
+    assert '"keyboard"' in bring and '"multi-touch"' in bring and '"actuator"' in bring
+    assert '"stm"' not in bring and '"tp-accel"' not in bring
 
 
 def test_rings_noncacheable_and_area_denied():
@@ -347,8 +348,8 @@ def test_poll_hooks_and_single_servicer():
     assert attach_case.index("spin_unlock(&input_lock);") < \
         attach_case.index("hv_mtp_t8152_attach(")
     make = (REPO / "Makefile").read_text()
-    assert "mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o mtp_bringup.o " \
-        "hv_mtp_t8152.o) \\" in make
+    assert "mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o input_ptp.o " \
+        "input_haptics.o mtp_bringup.o hv_mtp_t8152.o) \\" in make
 
 
 # ---- I2 launcher side: the area, the firmware container, the parameter page -----------------
@@ -413,7 +414,7 @@ def test_param_page_read_by_the_carrier(tmp_path):
         [cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-DMTP_HOST_TEST",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-iquote", str(out),
          *[str(out / n) for n in ("mtp_bringup.c", "mtp_scm.c", "mtp_dart_t8152.c", "hid_desc.c",
-                                  "input_kbd.c", "input_tp.c")],
+                                  "input_kbd.c", "input_tp.c", "input_ptp.c", "input_haptics.c")],
          str(REPO / "tests/e2e/windows_mtp_params_host.c"), "-o", str(binary)],
         capture_output=True, text=True, timeout=300)
     assert build.returncode == 0, build.stderr[-3000:]

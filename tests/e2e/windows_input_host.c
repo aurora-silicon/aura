@@ -1524,7 +1524,7 @@ static void case_fuzz(long iters)
         u32 rl = rd32(INPUT_REG_REPORT_LEN);
         u32 len = rl & 0xff, id = rl >> 8 & 0xff;
         CHECK((len == 0 && id == 0) || (id == 1 && len == 22) || (id == 2 && len == 8) ||
-              (id == 3 && len == 8) || (id == 4 && len == 3));
+              (id == 3 && len == 8) || (id == 4 && len == 3) || (id == 5 && len == 50));
         if (failures > 20)
             break;
     }
@@ -1539,6 +1539,115 @@ static void case_fuzz(long iters)
     }
     add_extra(",\"iterations\":%ld,\"frames_ok\":%u,\"bad_crc\":%u,\"reports\":%u", iters,
               stat(INPUT_ST_FRAMES_OK), stat(INPUT_ST_BAD_CRC), stat(INPUT_ST_REPORTS));
+    end();
+}
+
+/* M6IN v1.1: PTP reports (ID 5, 50 bytes, coalescable), geometry/config/test/telemetry MMIO,
+ * and v1.1 output/feature reports (0x43, 0x08, 0x09, 0x0A, 0x41). */
+static void case_ptp_and_m6in_v11(void)
+{
+    begin("ptp_and_m6in_v11");
+    /* Reset defaults for CFG_* */
+    EQ(rd32(INPUT_REG_CFG_FLAGS), INPUT_CFG_FLAGS_DEFAULT);
+    EQ(rd32(INPUT_REG_CFG_HAPTIC), INPUT_CFG_HAPTIC_DEFAULT);
+    EQ(rd32(INPUT_REG_CFG_DWT_MS), INPUT_CFG_DWT_DEFAULT);
+    /* Populate RO geometry & caps (0x200..0x218) and stats (0x240..0x24C) */
+    input_model_set_tp_info(&M, 13000, 8100, -5900, 6500, -200, 7400,
+                            INPUT_TP_CAP_GEOM_DEV | INPUT_TP_CAP_ACT_READY |
+                                INPUT_TP_CAP_HOST_HAPTIC | (0x28u << 8) | (0x16u << 16));
+    input_model_set_tp_stats(&M, 7, 19, 3, 5);
+    EQ(rd32(INPUT_REG_TP_WIDTH_001MM), 13000);
+    EQ(rd32(INPUT_REG_TP_HEIGHT_001MM), 8100);
+    EQ((s32)rd32(INPUT_REG_TP_RAW_MIN_X), -5900);
+    EQ((s32)rd32(INPUT_REG_TP_RAW_MAX_X), 6500);
+    EQ((s32)rd32(INPUT_REG_TP_RAW_MIN_Y), -200);
+    EQ((s32)rd32(INPUT_REG_TP_RAW_MAX_Y), 7400);
+    EQ(rd32(INPUT_REG_TP_CAPS_FLAGS), 0x00162807u);
+    EQ(rd32(INPUT_REG_STAT_PALM_REJECTS), 7);
+    EQ(rd32(INPUT_REG_STAT_HAPTIC_CLICKS), 19);
+    EQ(rd32(INPUT_REG_STAT_DEEP_CLICKS), 3);
+    EQ(rd32(INPUT_REG_STAT_MANUAL_TRIGGERS), 5);
+    /* RO registers ignore writes */
+    wr32(INPUT_REG_TP_WIDTH_001MM, 0);
+    wr32(INPUT_REG_STAT_HAPTIC_CLICKS, 0);
+    EQ(rd32(INPUT_REG_TP_WIDTH_001MM), 13000);
+    EQ(rd32(INPUT_REG_STAT_HAPTIC_CLICKS), 19);
+
+    /* CFG_FLAGS/HAPTIC/DWT_MS clamping & masking, CFG_COMMIT & HAPTIC_TEST */
+    wr32(INPUT_REG_CFG_FLAGS, 0xffffffffu);
+    EQ(rd32(INPUT_REG_CFG_FLAGS), INPUT_CFG_FLAGS_MASK);
+    wr32(INPUT_REG_CFG_HAPTIC, 150u | (3u << 8) | (1u << 16) | (50u << 24));
+    EQ(rd32(INPUT_REG_CFG_HAPTIC), 100u | (3u << 8) | (1u << 16) | (35u << 24));
+    wr32(INPUT_REG_CFG_DWT_MS, 5000u);
+    EQ(rd32(INPUT_REG_CFG_DWT_MS), 2000u);
+    wr32(INPUT_REG_CFG_COMMIT, INPUT_CFG_COMMIT_APPLY | INPUT_CFG_COMMIT_PREVIEW);
+    CHECK(M.cfg_dirty && M.cfg_preview);
+    EQ(rd32(INPUT_REG_CFG_COMMIT), 0);
+    wr32(INPUT_REG_HAPTIC_TEST, 3u | (75u << 8));
+    CHECK(M.haptic_test_dirty && M.haptic_test_kind == 3u && M.haptic_test_intensity == 75u);
+    EQ(rd32(INPUT_REG_HAPTIC_TEST), 0);
+
+    /* Feature reports 0x08 (PTP mode), 0x09 (selective), 0x0A (threshold), 0x41 (intensity) */
+    enable();
+    struct got g;
+    drain(&g);
+    M.ptp_mode_dirty = false;
+    wr32(INPUT_REG_OUT_DATA, 0x0308u);
+    wr32(INPUT_REG_OUT_LEN, 2u | (0x08u << 8) | INPUT_OUT_FEATURE);
+    CHECK((rd32(INPUT_REG_CTRL) & INPUT_CTRL_PTP_MODE) != 0 && M.ptp_mode_dirty);
+    wr32(INPUT_REG_OUT_DATA, 0x0109u); /* surface=1, button=0 */
+    wr32(INPUT_REG_OUT_LEN, 2u | (0x09u << 8) | INPUT_OUT_FEATURE);
+    CHECK((rd32(INPUT_REG_CFG_FLAGS) & (INPUT_CFG_FLAG_SURFACE_SW | INPUT_CFG_FLAG_BUTTON_SW)) ==
+          INPUT_CFG_FLAG_SURFACE_SW);
+    wr32(INPUT_REG_OUT_DATA, 0x010au); /* Light click */
+    wr32(INPUT_REG_OUT_LEN, 2u | (0x0au << 8) | INPUT_OUT_FEATURE);
+    EQ((rd32(INPUT_REG_CFG_HAPTIC) >> 8) & 0xffu, 1u);
+    wr32(INPUT_REG_OUT_DATA, 0x040au); /* Invalid threshold 4 -> refused */
+    wr32(INPUT_REG_OUT_LEN, 2u | (0x0au << 8) | INPUT_OUT_FEATURE);
+    EQ((rd32(INPUT_REG_CFG_HAPTIC) >> 8) & 0xffu, 1u);
+    wr32(INPUT_REG_OUT_DATA, 0x3c41u); /* Intensity 60 */
+    wr32(INPUT_REG_OUT_LEN, 2u | (0x41u << 8) | INPUT_OUT_FEATURE);
+    EQ(rd32(INPUT_REG_CFG_HAPTIC) & 0xffu, 60u);
+    wr32(INPUT_REG_OUT_DATA, 0x6541u); /* Intensity 101 -> refused */
+    wr32(INPUT_REG_OUT_LEN, 2u | (0x41u << 8) | INPUT_OUT_FEATURE);
+    EQ(rd32(INPUT_REG_CFG_HAPTIC) & 0xffu, 60u);
+    /* Output report 0x43 (Manual Trigger, 8 bytes) */
+    wr64(INPUT_REG_OUT_DATA, 0x0000000000500343ULL); /* id=0x43, ordinal=3(click), intensity=80 */
+    wr32(INPUT_REG_OUT_LEN, 8u | (0x43u << 8));
+    CHECK(M.manual_trigger_dirty && M.manual_trigger_len == 8 && M.manual_trigger[0] == 0x43 &&
+          M.manual_trigger[1] == 3 && M.manual_trigger[2] == 80);
+    EQ(stat(INPUT_ST_OUT_OK), 5);
+    EQ(stat(INPUT_ST_OUT_BAD), 2);
+
+    /* PTP reports (ID 5, 50 bytes) coalesce before keyboard reports on queue overflow */
+    for (int i = 0; i < 5; i++)
+        keys(0, 1, (u8)(0x10 + i));
+    for (int i = 0; i < 400; i++) {
+        u8 rep[INPUT_LEN_PTP];
+        memset(rep, 0, sizeof(rep));
+        rep[0] = INPUT_RID_PTP;
+        rep[46] = (u8)i;
+        rep[47] = (u8)(i >> 8);
+        rep[48] = 1;
+        rep[49] = (u8)(i & 1);
+        input_model_set_ptp(&M, rep);
+    }
+    drain(&g);
+    int kbd_seen = 0, last_ptp = -1;
+    for (int i = 0; i < g.n; i++) {
+        if (g.r[i][0] == INPUT_RID_KEYBOARD)
+            kbd_seen++;
+        if (g.r[i][0] == INPUT_RID_PTP) {
+            EQ(g.len[i], INPUT_LEN_PTP);
+            last_ptp = i;
+        }
+    }
+    EQ(kbd_seen, 5);
+    CHECK(last_ptp >= 0);
+    if (last_ptp >= 0) {
+        EQ(g.r[last_ptp][46] | (g.r[last_ptp][47] << 8), 399);
+        EQ(g.r[last_ptp][49], 1);
+    }
     end();
 }
 
@@ -1568,6 +1677,7 @@ int main(int argc, char **argv)
     case_access_widths();
     case_out_reports();
     case_spi_gate();
+    case_ptp_and_m6in_v11();
     case_fuzz(iters);
     if (argc > 2)
         case_corpus(argv[2]);

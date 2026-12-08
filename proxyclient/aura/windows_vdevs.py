@@ -955,6 +955,7 @@ INPUT_BASE = 0xF50000000
 INPUT_SIZE = 0x4000
 INPUT_GSIV = 991
 INPUT_FEATURES_REPORTS = 0x000F           # keyboard, absolute, relative, consumer
+INPUT_FEATURES_OPTIONAL = 0x0030          # PTP (bit 4) | HAPTICS (bit 5)
 INPUT_SRC = {"host": 0x1, "kbd": 0x2, "tp": 0x4}
 INPUT_SRC_FEATURE_SHIFT = 16              # FEATURES bits 16-23 are the live sources
 INPUT_CHOICES = ("off", "host", "host+kbd", "host+kbd+tp")
@@ -1255,7 +1256,7 @@ def input_handshake(sources, features):
     # The sources the resident says are live after ATTACH (bit 17 only once the keyboard is
     # READY, 18 the trackpad), never more than were asked for.
     asked = input_source_mask(sources) << INPUT_SRC_FEATURE_SHIFT
-    mask = (features & INPUT_FEATURES_REPORTS) | (features & asked)
+    mask = (features & (INPUT_FEATURES_REPORTS | INPUT_FEATURES_OPTIONAL)) | (features & asked)
     require(mask & INPUT_SRC["host"] << INPUT_SRC_FEATURE_SHIFT,
             "the resident's FEATURES lack the host source")
     value = struct.pack(INPUT_HANDSHAKE_FORMAT, INPUT_BASE, INPUT_SIZE, INPUT_GSIV, mask,

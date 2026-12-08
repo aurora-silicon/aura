@@ -4,8 +4,13 @@
 #include "arm_cpu_regs.h"
 #include "cpu_regs.h"
 #include "hv.h"
+#include "hv_ane_j804.h"
+#include "hv_ave_j804.h"
+#include "hv_borealis_j804.h"
 #include "hv_gic_cpuif.h"
+#include "hv_isp_j804.h"
 #include "hv_platform.h"
+#include "hv_sep_j804.h"
 #include "hv_shadow_s2.h"
 #include "hv_vgic.h"
 #include "windows_n1.h"
@@ -1450,7 +1455,13 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
             if (imm == 0 && (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC ||
                              ctx->regs[0] == HV_NV2_CTL_MAGIC ||
                              ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
-                             ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL))
+                             ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL ||
+                             ctx->regs[0] == HV_WINDOWS_N1_TLBI_CALL ||
+                             ctx->regs[0] == HV_WINDOWS_ISP_TLBI_CALL ||
+                             ctx->regs[0] == HV_WINDOWS_AVE_TLBI_CALL ||
+                             ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
+                             ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
+                             ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
                 return HV_NV2_NOT_HANDLED;
             /* Hyper-V HVC #1 / guest PSCI HVC #0 -> hand to L1 (hvaa64.exe). */
             hv_nv2_child_exit(c, ctx, 0, esr, false, 0);
@@ -2286,22 +2297,40 @@ u64 hv_nv2_idreg(unsigned crm, unsigned op2)
         /*
          * ID_AA64PFR0_EL1: advertise GICv3 sysreg CPU interface and AArch64 EL3
          * (PSCI SMC monitor; required by Windows hvloader.dll), clear MPAM.
+         * Clamp RASv2 (>1) to 1 for NV2 guests.
          */
         v |= (1ULL << 24);
         if (!((v >> 12) & 0xfULL))
             v |= (1ULL << 12);
         v &= ~(0xfULL << 40);
+        if (((v >> 28) & 0xfULL) > 1ULL)
+            v = (v & ~(0xfULL << 28)) | (1ULL << 28);
+    } else if (crm == 4 && op2 == 1) {
+        /* ID_AA64PFR1_EL1: hide MTE/MTEX/PFAR (not virtualized in NV2). */
+        v &= ~(GENMASK(11, 8) | GENMASK(43, 40) | GENMASK(55, 52) | GENMASK(63, 60));
+    } else if (crm == 4 && op2 == 2) {
+        /* ID_AA64PFR2_EL1: hide MTE_PERM/MTE_FAR/FPMR (not virtualized in NV2). */
+        v = 0;
     } else if (crm == 5 && op2 == 0) {
         /*
          * ID_AA64DFR0_EL1: advertise minimal PMUv3 (required by Windows
-         * hvloader.dll; backed by Aura's software PMUv3 emulator with N=0
-         * counters), clear SPE.
+         * hvloader.dll; backed by Aura's software PMUv3 emulator with N=2
+         * counters), clear SPE, clamp DebugVer > 0xa (v8.8).
          */
         v = (v & ~GENMASK(11, 8)) | (1ULL << 8);
         v &= ~(0xfULL << 32);
+        if ((v & 0xfULL) > 0xaULL)
+            v = (v & ~0xfULL) | 0xaULL;
+    } else if (crm == 7 && op2 == 0) {
+        /* ID_AA64MMFR0_EL1: clamp FGT2 (>1) to FGT (1) since NV2 virtualizes FGT1 only. */
+        if (((v >> 56) & 0xfULL) > 1ULL)
+            v = (v & ~(0xfULL << 56)) | (1ULL << 56);
     } else if (crm == 7 && op2 == 2) {
         /* ID_AA64MMFR2_EL1: hide FEAT_NV/NV2 from L1 (no L3 nested-nested). */
         v &= ~(0xfULL << 24);
+    } else if (crm == 7 && op2 == 3) {
+        /* ID_AA64MMFR3_EL1: hide TCR2/SCTLR2/AIE/ANERR/ADERR (not virtualized in NV2). */
+        v = 0;
     } else if (crm == 7 && op2 == 4) {
         /* ID_AA64MMFR4_EL1: clear NV_frac (no L3), allow both E2H=0 & E2H=1. */
         v &= ~(GENMASK(27, 24) | GENMASK(23, 20));

@@ -61,7 +61,9 @@ static void keyboard_report(struct mtp_bringup *b, const struct mtp_msg *m)
         b->kbd_reports++;
         for (u32 i = 0; i < KBD_BITMAP_BYTES; i++)
             if (keys[i]) {
-                tp_note_key(&b->tp, now(b)); /* typing: no taps for a while */
+                u64 t_us = now(b);
+                tp_note_key(&b->tp, t_us); /* typing: no taps for a while */
+                AppleTrackpadPrecisionNotifyKeyActivity(&b->ptp, t_us / 1000ULL);
                 break;
             }
         b->ops->keyboard(b->ops->ctx, mods, keys, consumer);
@@ -76,8 +78,66 @@ static void trackpad_report(struct mtp_bringup *b, const struct mtp_msg *m)
         b->tp_other++;
         return;
     }
+    u64 t_us = now(b);
+    u64 t_ms = t_us / 1000ULL;
+    u16 scan_100us = (u16)(t_us / 100ULL);
+    u8 ptp_rep[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+
+    if (b->act_host_mode)
+        AppleTrackpadPrecisionSetHostButton(&b->ptp, 1, b->haptics.ButtonDown);
+    else
+        AppleTrackpadPrecisionSetHostButton(&b->ptp, 0, 0);
+
+    APPLE_TRACKPAD_PRECISION_STATUS ptp_st =
+        AppleTrackpadPrecisionTranslateMtpAtTime(&b->ptp, m->data, m->len, scan_100us, t_ms,
+                                                 ptp_rep);
+
+    if (ptp_st == AppleTrackpadPrecisionSuccess && b->act_host_mode) {
+        APPLE_HAPTIC_CONTACT hcontacts[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS];
+        for (u8 ci = 0; ci < b->ptp.LastConfidentCount; ci++) {
+            hcontacts[ci].Slot = b->ptp.LastConfidentSlots[ci];
+            hcontacts[ci].X = b->ptp.LastConfidentX[ci];
+            hcontacts[ci].Y = b->ptp.LastConfidentY[ci];
+            hcontacts[ci].Pressure = b->ptp.LastConfidentPressure[ci];
+        }
+        APPLE_HAPTIC_EVENT hev = AppleTrackpadHapticsStepForce(
+            &b->haptics, hcontacts, b->ptp.LastConfidentCount, b->tp.res_x ? b->tp.res_x : 99u,
+            b->tp.res_y ? b->tp.res_y : 98u, t_ms);
+        AppleTrackpadPrecisionSetHostButton(&b->ptp, 1, b->haptics.ButtonDown);
+        tp_set_host_button(&b->tp, true, b->haptics.ButtonDown != 0u);
+        if (b->ptp.ButtonEnabled && !b->ptp.ButtonDisabled && !b->ptp.TapReleasePending)
+            ptp_rep[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1u] = b->haptics.ButtonDown ? 1u : 0u;
+        if (hev != AppleHapticEventNone) {
+            u8 play[APPLE_TAPTIC_PLAY_REPORT_MAX];
+            size_t play_len = AppleTrackpadHapticsBuildPlayReport(&b->haptics, hev, 0u, 0, play);
+            if (play_len > 0u && b->act_iface >= 0)
+                mtp_bringup_send_output(b, (u8)b->act_iface, play, (u16)play_len);
+            if (hev == AppleHapticEventPress)
+                b->haptics.ClicksPlayed++;
+            else if (hev == AppleHapticEventDeepPress)
+                b->haptics.DeepClicksPlayed++;
+        }
+    }
+
+    if (b->ptp_mode && b->ops->ptp) {
+        if (ptp_st != AppleTrackpadPrecisionSuccess) {
+            b->tp_bad++;
+            return;
+        }
+        b->tp_frames++;
+        b->ptp_reports++;
+        b->ops->ptp(b->ops->ctx, ptp_rep);
+        if (AppleTrackpadPrecisionTakeTapRelease(&b->ptp)) {
+            ptp_rep[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1u] = 0u;
+            b->ptp_reports++;
+            b->ops->ptp(b->ops->ctx, ptp_rep);
+        }
+        return;
+    }
+
+    (void)AppleTrackpadPrecisionTakeTapRelease(&b->ptp);
     struct tp_report out[TP_MAX_REPORTS];
-    int n = tp_frame(&b->tp, m->data, m->len, now(b), out);
+    int n = tp_frame(&b->tp, m->data, m->len, t_us, out);
     if (n < 0) {
         b->tp_bad++;
         return;
@@ -416,6 +476,7 @@ static int wait_init(struct mtp_bringup *b)
         if (kd && (td || !b->want_tp)) {
             b->kbd_iface = k;
             b->tp_iface = td ? t : -1;
+            b->act_iface = mtp_comm_find(&b->comm, "actuator");
             return MTP_E_NONE;
         }
         if (now(b) >= deadline) {
@@ -423,6 +484,7 @@ static int wait_init(struct mtp_bringup *b)
                 return MTP_E_INIT_TIMEOUT;
             b->kbd_iface = k; /* seen: incomplete or without a descriptor is MTP_E_LAYOUT */
             b->tp_iface = td ? t : -1;
+            b->act_iface = mtp_comm_find(&b->comm, "actuator");
             return MTP_E_NONE;
         }
     }
@@ -644,9 +706,64 @@ static int bring_up_trackpad(struct mtp_bringup *b)
         return rc;
     struct tp_geometry g;
     u32 n = b->cmd.resp_len < MTP_CMD_RESP_MAX ? b->cmd.resp_len : MTP_CMD_RESP_MAX;
-    if (!rc && tp_parse_geometry(b->cmd.resp, n, &g) && tp_set_geometry(&b->tp, &g))
+    if (!rc && tp_parse_geometry(b->cmd.resp, n, &g) && tp_set_geometry(&b->tp, &g)) {
         b->tp_geometry_device = true;
+        (void)AppleTrackpadPrecisionSetDimensions(&b->ptp, b->cmd.resp, n);
+    }
     return MTP_E_NONE;
+}
+
+/* Best-effort actuator bring-up after trackpad READY; any failure leaves firmware clicks intact. */
+static void bring_up_actuator(struct mtp_bringup *b)
+{
+    if (b->act_iface < 0)
+        b->act_iface = mtp_comm_find(&b->comm, "actuator");
+    if (b->act_iface < 0)
+        return;
+
+    u8 i = (u8)b->act_iface;
+    b->act_step = 1;
+    u8 en[2] = {MTP_CMD_ENABLE, i};
+    int rc = command(b, 0, MTP_FLAGS_SET_FEATURE, en, sizeof(en), MTP_T_CMD_MS, -1, -1);
+    if (rc)
+        return;
+
+    b->act_step = 2;
+    rc = wait_ready(b, i, MTP_T_READY_MS, -1);
+    if (rc)
+        return;
+    b->act_live = true;
+
+    b->act_step = 3;
+    u8 q = APPLE_TAPTIC_PRESS_WAVEFORM;
+    rc = command(b, i, MTP_FLAGS_GET_FEATURE, &q, 1, MTP_T_GEOM_MS, -1, -1);
+    if (!rc && b->cmd.resp_len > 1) {
+        u32 n = b->cmd.resp_len < MTP_CMD_RESP_MAX ? b->cmd.resp_len : MTP_CMD_RESP_MAX;
+        (void)AppleTrackpadHapticsStoreFactoryWaveform(&b->haptics, APPLE_TAPTIC_PRESS_WAVEFORM,
+                                                       b->cmd.resp + 1, n - 1);
+    }
+
+    b->act_step = 4;
+    q = APPLE_TAPTIC_RELEASE_WAVEFORM;
+    rc = command(b, i, MTP_FLAGS_GET_FEATURE, &q, 1, MTP_T_GEOM_MS, -1, -1);
+    if (!rc && b->cmd.resp_len > 1) {
+        u32 n = b->cmd.resp_len < MTP_CMD_RESP_MAX ? b->cmd.resp_len : MTP_CMD_RESP_MAX;
+        (void)AppleTrackpadHapticsStoreFactoryWaveform(&b->haptics, APPLE_TAPTIC_RELEASE_WAVEFORM,
+                                                       b->cmd.resp + 1, n - 1);
+    }
+
+    b->act_step = 5;
+    u8 mode[2] = {APPLE_TAPTIC_REPORT_MODE, 1u};
+    rc = command(b, i, MTP_FLAGS_SET_FEATURE, mode, sizeof(mode), MTP_T_CMD_MS, -1, -1);
+    if (!rc) {
+        b->act_host_mode = true;
+        b->haptics.HostModeActive = 1u;
+        AppleTrackpadHapticsResetForce(&b->haptics);
+        AppleTrackpadPrecisionSetHostButton(&b->ptp, 1, 0);
+        AppleTrackpadPrecisionConfigureHaptics(&b->ptp, 1, b->haptics.Intensity,
+                                               b->haptics.ClickLevel);
+        tp_set_host_button(&b->tp, true, false);
+    }
 }
 
 static int latch(struct mtp_bringup *b, int reason);
@@ -658,8 +775,18 @@ static void tp_down(struct mtp_bringup *b, int reason)
     b->tp_live = false;
     b->tp_reason = (u8)reason;
     tp_release(&b->tp, &r);
-    if (was)
-        b->ops->pointer(b->ops->ctx, &r);
+    AppleTrackpadHapticsResetForce(&b->haptics);
+    AppleTrackpadPrecisionResetPalmState(&b->ptp);
+    if (was) {
+        if (b->ptp_mode && b->ops->ptp) {
+            u8 up[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+            zero(up, sizeof(up));
+            up[0] = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+            b->ops->ptp(b->ops->ctx, up);
+        } else {
+            b->ops->pointer(b->ops->ctx, &r);
+        }
+    }
 }
 
 int mtp_bringup_attach(struct mtp_bringup *b, const struct mtp_ops *ops, u64 area_pa,
@@ -672,12 +799,15 @@ int mtp_bringup_attach(struct mtp_bringup *b, const struct mtp_ops *ops, u64 are
     b->fn_mode = fn_mode;
     b->kbd_iface = -1;
     b->tp_iface = -1;
+    b->act_iface = -1;
     b->t_start = now(b);
     mtp_comm_init(&b->comm);
     kbd_state_init(&b->kst);
     struct tp_config defaults;
     tp_config_default(&defaults);
     tp_init(&b->tp, &defaults);
+    AppleTrackpadPrecisionReset(&b->ptp);
+    AppleTrackpadHapticsReset(&b->haptics);
     reached(b, MTP_ST_IDENTITY); /* the glue checked the ADT, chip and board */
 
     /* Power (only where a domain is off), with the RUN rule: a running MTP is never touched. */
@@ -695,6 +825,14 @@ int mtp_bringup_attach(struct mtp_bringup *b, const struct mtp_ops *ops, u64 are
         } else {
             b->want_tp = true;
             tp_init(&b->tp, &b->params.tp);
+            AppleTrackpadPrecisionConfigureTap(&b->ptp, b->params.tp.tap ? 1 : 0, 2200u, 250u, 0);
+            AppleTrackpadPrecisionConfigurePalm(
+                &b->ptp, b->params.tp.palm_major != 0u ? 1 : 0,
+                APPLE_TRACKPAD_PALM_CLASS_TOOL_MAJOR_DEFAULT,
+                b->params.tp.palm_major ? b->params.tp.palm_major
+                                        : APPLE_TRACKPAD_PALM_LARGE_TOOL_MAJOR_DEFAULT,
+                APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT, b->params.tp.tap_key_quiet_ms,
+                APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT);
         }
     }
 
@@ -738,6 +876,7 @@ int mtp_bringup_attach(struct mtp_bringup *b, const struct mtp_ops *ops, u64 are
             return rc;
         } else {
             reached(b, MTP_ST_TP_READY);
+            bring_up_actuator(b);
         }
     }
     return MTP_E_NONE;
@@ -798,7 +937,7 @@ int mtp_bringup_poll(struct mtp_bringup *b, u32 max_frames)
         rc = send_pending(b, 0); /* one try: a full mailbox owes the doorbell to the next poll */
     if (rc)
         return latch(b, rc);
-    if (b->tp_live) {
+    if (b->tp_live && !b->ptp_mode) {
         struct tp_report r[TP_MAX_REPORTS];
         int k = tp_idle(&b->tp, now(b), r); /* silence: drop held contacts and the button */
         for (int i = 0; i < k; i++) {
@@ -807,4 +946,164 @@ int mtp_bringup_poll(struct mtp_bringup *b, u32 max_frames)
         }
     }
     return n + w;
+}
+
+bool mtp_bringup_send_output(struct mtp_bringup *b, u8 iface, const u8 *msg, u16 len)
+{
+    if (!b || !b->ops || !msg || !len || (b->state & MTP_ST_FAILED))
+        return false;
+    u8 seq = b->seq[iface % MTP_MAX_IFACES];
+    u32 flen = mtp_frame_build(b->tx_buf, sizeof(b->tx_buf), seq, iface, MTP_FLAGS_SET_OUTPUT, msg,
+                               len);
+    if (!flen) {
+        b->act_tx_dropped++;
+        return false;
+    }
+    int rc = mtp_ring_tx(&b->tx, b->tx_buf, flen);
+    if (rc != MTP_TX_OK) {
+        b->act_tx_dropped++;
+        return false;
+    }
+    b->seq[iface % MTP_MAX_IFACES]++;
+    b->act_tx_ok++;
+    if (!b->ops->scm_send(b->ops->ctx, MTP_SCM_AP_DOORBELL)) {
+        b->scm_busy++;
+        if (!b->doorbell_owed) {
+            b->doorbell_owed = true;
+            b->doorbell_since = now(b);
+        }
+        b->doorbells_owed++;
+    } else {
+        b->scm_sends++;
+        b->doorbell_owed = false;
+    }
+    return true;
+}
+
+void mtp_bringup_set_fn_mode(struct mtp_bringup *b, enum kbd_fn_mode fn_mode)
+{
+    if (!b)
+        return;
+    b->fn_mode = fn_mode;
+}
+
+void mtp_bringup_set_ptp_mode(struct mtp_bringup *b, bool enabled)
+{
+    if (!b || b->ptp_mode == enabled)
+        return;
+    bool was_btn = b->tp.last_buttons != 0;
+    b->ptp_mode = enabled;
+    AppleTrackpadPrecisionResetPalmState(&b->ptp);
+    struct tp_report r;
+    tp_release(&b->tp, &r);
+    if (enabled && was_btn && b->tp_live && b->ops && b->ops->pointer)
+        b->ops->pointer(b->ops->ctx, &r);
+}
+
+void mtp_bringup_apply_config(struct mtp_bringup *b, u32 cfg_flags, u32 cfg_haptic, u32 cfg_dwt_ms,
+                              bool preview)
+{
+    if (!b)
+        return;
+    int haptic_en = (cfg_flags & BIT(0)) != 0;
+    int silent = (cfg_flags & BIT(1)) != 0;
+    int force_en = (cfg_flags & BIT(2)) != 0;
+    int tap_en = (cfg_flags & BIT(3)) != 0;
+    int palm_en = (cfg_flags & BIT(4)) != 0;
+    int surf_en = (cfg_flags & BIT(5)) != 0;
+    int btn_en = (cfg_flags & BIT(6)) != 0;
+
+    u8 intensity = (u8)(cfg_haptic & 0xffu);
+    if (intensity > APPLE_HAPTIC_INTENSITY_MAX)
+        intensity = APPLE_HAPTIC_INTENSITY_MAX;
+    u8 click_level = (u8)((cfg_haptic >> 8) & 0xffu);
+    if (click_level < APPLE_HAPTIC_CLICK_LIGHT || click_level > APPLE_HAPTIC_CLICK_FIRM)
+        click_level = b->haptics.ClickLevel;
+    u8 fn_val = (u8)((cfg_haptic >> 16) & 0xffu);
+    u8 edge_pct = (u8)((cfg_haptic >> 24) & 0xffu);
+    if (edge_pct > 35u)
+        edge_pct = 35u;
+    u16 dwt_ms = (u16)(cfg_dwt_ms > 2000u ? 2000u : cfg_dwt_ms);
+
+    AppleTrackpadHapticsConfigure(&b->haptics, haptic_en, intensity, click_level, silent, force_en);
+    AppleTrackpadPrecisionConfigureHaptics(&b->ptp, b->act_live ? 1 : 0,
+                                           haptic_en ? intensity : 0u, click_level);
+    AppleTrackpadPrecisionConfigureTap(&b->ptp, tap_en, b->ptp.TapMaxTime100us,
+                                       b->ptp.TapMaxDistanceRaw, 0);
+    AppleTrackpadPrecisionConfigurePalm(&b->ptp, palm_en, b->ptp.PalmClassToolMajor,
+                                        b->ptp.PalmLargeToolMajor, b->ptp.PalmTouchMajor, dwt_ms,
+                                        edge_pct);
+    AppleTrackpadPrecisionSetSelective(&b->ptp, surf_en, btn_en);
+
+    b->tp.cfg.tap = tap_en != 0;
+    b->tp.cfg.tap_key_quiet_ms = dwt_ms;
+    b->tp.cfg.palm_major =
+        palm_en ? (b->params.tp.palm_major ? b->params.tp.palm_major : 2200u) : 0u;
+
+    if (fn_val == 0u)
+        b->fn_mode = KBD_FN_MEDIA;
+    else if (fn_val == 1u)
+        b->fn_mode = KBD_FN_FKEYS;
+
+    if (preview && b->act_live && b->act_iface >= 0) {
+        u8 play[APPLE_TAPTIC_PLAY_REPORT_MAX];
+        size_t play_len =
+            AppleTrackpadHapticsBuildPlayReport(&b->haptics, AppleHapticEventPress, 0u, 0, play);
+        if (play_len > 0u && mtp_bringup_send_output(b, (u8)b->act_iface, play, (u16)play_len))
+            b->haptics.ManualTriggersPlayed++;
+    }
+}
+
+void mtp_bringup_haptic_test(struct mtp_bringup *b, u8 kind, u8 intensity)
+{
+    if (!b || !b->act_live || b->act_iface < 0)
+        return;
+    APPLE_HAPTIC_EVENT ev = AppleHapticEventNone;
+    if (kind == 1u)
+        ev = AppleHapticEventPress;
+    else if (kind == 2u)
+        ev = AppleHapticEventRelease;
+    else if (kind == 3u)
+        ev = AppleHapticEventDeepPress;
+    else
+        return;
+
+    int use_override = intensity != 0xffu;
+    u8 ov = intensity > APPLE_HAPTIC_INTENSITY_MAX ? APPLE_HAPTIC_INTENSITY_MAX : intensity;
+    u8 play[APPLE_TAPTIC_PLAY_REPORT_MAX];
+    size_t play_len =
+        AppleTrackpadHapticsBuildPlayReport(&b->haptics, ev, use_override ? ov : 0u,
+                                            use_override, play);
+    if (play_len > 0u && mtp_bringup_send_output(b, (u8)b->act_iface, play, (u16)play_len))
+        b->haptics.ManualTriggersPlayed++;
+}
+
+void mtp_bringup_manual_trigger(struct mtp_bringup *b, const u8 *report, u16 len)
+{
+    if (!b || !b->act_live || b->act_iface < 0 || !report || len < 3u)
+        return;
+    u8 play[APPLE_TAPTIC_PLAY_REPORT_MAX];
+    size_t play_len =
+        AppleTrackpadHapticsBuildManualTriggerReport(&b->haptics, report, len, play);
+    if (play_len > 0u && mtp_bringup_send_output(b, (u8)b->act_iface, play, (u16)play_len))
+        b->haptics.ManualTriggersPlayed++;
+}
+
+void mtp_bringup_restore_actuator(struct mtp_bringup *b)
+{
+    if (!b || !b->ops || !b->act_host_mode || b->act_iface < 0 || (b->state & MTP_ST_FAILED))
+        return;
+    u8 i = (u8)b->act_iface;
+    u8 mode[2] = {APPLE_TAPTIC_REPORT_MODE, 0u};
+    u8 seq = b->seq[i % MTP_MAX_IFACES];
+    u32 flen = mtp_frame_build(b->tx_buf, sizeof(b->tx_buf), seq, i, MTP_FLAGS_SET_FEATURE, mode,
+                               sizeof(mode));
+    if (flen && mtp_ring_tx(&b->tx, b->tx_buf, flen) == MTP_TX_OK) {
+        b->seq[i % MTP_MAX_IFACES]++;
+        (void)b->ops->scm_send(b->ops->ctx, MTP_SCM_AP_DOORBELL);
+    }
+    b->act_host_mode = false;
+    b->haptics.HostModeActive = 0u;
+    AppleTrackpadPrecisionSetHostButton(&b->ptp, 0, 0);
+    tp_set_host_button(&b->tp, false, false);
 }

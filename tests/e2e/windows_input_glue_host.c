@@ -128,15 +128,23 @@ bool hv_windows_guest_entered(void)
  * mtp_bringup_poll(); the spin lock stub traps if that ever happens under input_lock.
  */
 static int mtp_attaches, mtp_polls, mtp_probes, mtp_reports;
-static bool mtp_up, mtp_tp_up, mtp_tp_asked;
+static bool mtp_up, mtp_tp_up, mtp_act_up, mtp_tp_asked;
 static u64 mtp_area, mtp_size;
 static bool mtp_fkeys;
-static bool script_pending, ptr_pending;
+static bool script_pending, ptr_pending, ptp_pending;
 static u8 script_mods, script_keys[20];
 static u16 script_cons;
 static u8 ptr_buttons;
 static s16 ptr_dx;
 static s8 ptr_wheel;
+static u8 ptp_buf[50];
+static int mtp_ptp_mode_calls, mtp_cfg_calls, mtp_test_calls, mtp_trig_calls, mtp_restore_calls;
+static bool mtp_ptp_mode_val, mtp_cfg_preview_val;
+static u32 mtp_cfg_flags_val, mtp_cfg_haptic_val, mtp_cfg_dwt_val;
+static u8 mtp_test_kind_val, mtp_test_int_val;
+static u8 mtp_trig_val[8];
+static u16 mtp_trig_len_val;
+static u32 mtp_stat_palm, mtp_stat_clicks, mtp_stat_deep, mtp_stat_manual;
 
 bool hv_mtp_t8152_attach(u64 area, u64 size, bool fn_fkeys, bool trackpad)
 {
@@ -151,6 +159,68 @@ bool hv_mtp_t8152_attach(u64 area, u64 size, bool fn_fkeys, bool trackpad)
 bool hv_mtp_t8152_trackpad_up(void)
 {
     return mtp_tp_up;
+}
+
+bool hv_mtp_t8152_actuator_up(void)
+{
+    return mtp_act_up;
+}
+
+void hv_mtp_t8152_get_tp_info(u32 *width_001mm, u32 *height_001mm, s32 *min_x, s32 *max_x,
+                              s32 *min_y, s32 *max_y, u32 *caps_flags)
+{
+    *width_001mm = 13000;
+    *height_001mm = 8100;
+    *min_x = -5900;
+    *max_x = 6500;
+    *min_y = -200;
+    *max_y = 7400;
+    *caps_flags = (1u << 0) |
+                  (mtp_act_up ? ((1u << 1) | (1u << 2) | (0x28u << 8) | (0x16u << 16)) : 0u);
+}
+
+void hv_mtp_t8152_get_tp_stats(u32 *palm_rejects, u32 *haptic_clicks, u32 *deep_clicks,
+                               u32 *manual_triggers)
+{
+    *palm_rejects = mtp_stat_palm;
+    *haptic_clicks = mtp_stat_clicks;
+    *deep_clicks = mtp_stat_deep;
+    *manual_triggers = mtp_stat_manual;
+}
+
+void hv_mtp_t8152_set_ptp_mode(bool enabled)
+{
+    mtp_ptp_mode_calls++;
+    mtp_ptp_mode_val = enabled;
+}
+
+void hv_mtp_t8152_apply_config(u32 cfg_flags, u32 cfg_haptic, u32 cfg_dwt_ms, bool preview)
+{
+    mtp_cfg_calls++;
+    mtp_cfg_flags_val = cfg_flags;
+    mtp_cfg_haptic_val = cfg_haptic;
+    mtp_cfg_dwt_val = cfg_dwt_ms;
+    mtp_cfg_preview_val = preview;
+}
+
+void hv_mtp_t8152_haptic_test(u8 kind, u8 intensity)
+{
+    mtp_test_calls++;
+    mtp_test_kind_val = kind;
+    mtp_test_int_val = intensity;
+}
+
+void hv_mtp_t8152_manual_trigger(const u8 *report, u16 len)
+{
+    mtp_trig_calls++;
+    mtp_trig_len_val = len;
+    if (len <= sizeof(mtp_trig_val))
+        memcpy(mtp_trig_val, report, len);
+}
+
+void hv_mtp_t8152_restore_actuator(void)
+{
+    mtp_restore_calls++;
 }
 
 bool hv_mtp_t8152_live(void)
@@ -168,6 +238,10 @@ void hv_mtp_t8152_poll(void)
     if (ptr_pending) {
         ptr_pending = false;
         hv_input_internal_pointer(ptr_buttons, ptr_dx, 0, ptr_wheel, 0);
+    }
+    if (ptp_pending) {
+        ptp_pending = false;
+        hv_input_internal_ptp(ptp_buf);
     }
 }
 
@@ -245,10 +319,17 @@ static void begin(const char *name)
     mtp_attaches = mtp_polls = mtp_probes = mtp_reports = 0;
     mtp_up = true;
     mtp_tp_up = true;
+    mtp_act_up = false;
     mtp_tp_asked = false;
     mtp_area = mtp_size = 0;
     mtp_fkeys = false;
-    script_pending = ptr_pending = false;
+    script_pending = ptr_pending = ptp_pending = false;
+    mtp_ptp_mode_calls = mtp_cfg_calls = mtp_test_calls = mtp_trig_calls = mtp_restore_calls = 0;
+    mtp_ptp_mode_val = mtp_cfg_preview_val = false;
+    mtp_cfg_flags_val = mtp_cfg_haptic_val = mtp_cfg_dwt_val = 0;
+    mtp_test_kind_val = mtp_test_int_val = 0;
+    mtp_trig_len_val = 0;
+    mtp_stat_palm = mtp_stat_clicks = mtp_stat_deep = mtp_stat_manual = 0;
 }
 
 static void end(void)
@@ -770,7 +851,7 @@ static void case_tp_attach(void)
        0);
     CHECK(mtp_tp_asked);
     EQ(st(HV_INPUT_S_ATTACHED), 7);
-    EQ(hv_input_proxy(HV_INPUT_OP_QUERY, HV_INPUT_Q_FEATURES, 0, 0), 0x7000f);
+    EQ(hv_input_proxy(HV_INPUT_OP_QUERY, HV_INPUT_Q_FEATURES, 0, 0), 0x7001f);
     /* A trackpad button held before entry is forgotten at entry. */
     ptr_buttons = 1;
     ptr_dx = 0;
@@ -831,6 +912,82 @@ static void case_tp_attach(void)
     EQ(attach(HV_INPUT_SRC_HOST | HV_INPUT_SRC_KEYBOARD, 0x10f00000000UL, 0x800000), 0);
     CHECK(!mtp_tp_asked);
     EQ(hv_input_proxy(HV_INPUT_OP_QUERY, HV_INPUT_Q_FEATURES, 0, 0), 0x3000f);
+    end();
+
+    /* M6IN v1.1: PTP + Force Touch haptics glue dispatch (lock-safe outside input_lock). */
+    begin("tp_haptics_ptp");
+    hv_input_enable();
+    mtp_act_up = true;
+    EQ(attach(HV_INPUT_SRC_HOST | HV_INPUT_SRC_KEYBOARD | HV_INPUT_SRC_TRACKPAD |
+                  HV_INPUT_OPT_FN_FKEYS,
+              0x10f00000000UL, 0x800000),
+       0);
+    EQ(hv_input_proxy(HV_INPUT_OP_QUERY, HV_INPUT_Q_FEATURES, 0, 0), 0x7003f);
+    enter();
+    EQ(g_rd(INPUT_REG_TP_WIDTH_001MM, 2), 13000);
+    EQ(g_rd(INPUT_REG_TP_HEIGHT_001MM, 2), 8100);
+    EQ(g_rd(INPUT_REG_TP_CAPS_FLAGS, 2), 0x00162807u);
+    EQ((g_rd(INPUT_REG_CFG_HAPTIC, 2) >> 16) & 0xffu, 1u); /* FnMode=FKeys from boot opt */
+
+    g_wr(INPUT_REG_CTRL, INPUT_CTRL_ENABLE | INPUT_CTRL_IRQ_EN, 2);
+    while (g_rd(INPUT_REG_REPORT_LEN, 2))
+        g_wr(INPUT_REG_POP, 1, 2);
+
+    /* Feature 0x08 -> enables PTP mode and notifies MTP outside input_lock */
+    g_wr(INPUT_REG_OUT_DATA, 0x0308u, 2);
+    g_wr(INPUT_REG_OUT_LEN, 2u | (0x08u << 8) | INPUT_OUT_FEATURE, 2);
+    EQ(mtp_ptp_mode_calls, 1);
+    CHECK(mtp_ptp_mode_val);
+
+    /* Poll delivers a 50-byte PTP report (ID 5) */
+    memset(ptp_buf, 0, sizeof(ptp_buf));
+    ptp_buf[0] = INPUT_RID_PTP;
+    ptp_buf[1] = 0x03;
+    ptp_buf[48] = 1;
+    ptp_buf[49] = 1;
+    ptp_pending = true;
+    hv_input_idle_poll();
+    EQ(g_rd(INPUT_REG_REPORT_LEN, 2), (INPUT_RID_PTP << 8) | INPUT_LEN_PTP);
+    EQ(g_rd(INPUT_REG_REPORT, 2) & 0xffffu, 0x0305u);
+    g_wr(INPUT_REG_POP, 1, 2);
+
+    /* CFG_COMMIT + HAPTIC_TEST + Manual Trigger 0x43 dispatch */
+    g_wr(INPUT_REG_CFG_FLAGS, 0x7fu, 2);
+    g_wr(INPUT_REG_CFG_HAPTIC, 80u | (3u << 8) | (0u << 16) | (15u << 24), 2);
+    g_wr(INPUT_REG_CFG_DWT_MS, 450u, 2);
+    g_wr(INPUT_REG_CFG_COMMIT, INPUT_CFG_COMMIT_APPLY | INPUT_CFG_COMMIT_PREVIEW, 2);
+    EQ(mtp_cfg_calls, 1);
+    EQ(mtp_cfg_flags_val, 0x7fu);
+    EQ(mtp_cfg_haptic_val, 80u | (3u << 8) | (0u << 16) | (15u << 24));
+    EQ(mtp_cfg_dwt_val, 450u);
+    CHECK(mtp_cfg_preview_val);
+
+    g_wr(INPUT_REG_HAPTIC_TEST, 1u | (0xffu << 8), 2);
+    EQ(mtp_test_calls, 1);
+    EQ(mtp_test_kind_val, 1u);
+    EQ(mtp_test_int_val, 0xffu);
+
+    g_wr(INPUT_REG_OUT_DATA, 0x0000000000400343ULL, 3);
+    g_wr(INPUT_REG_OUT_LEN, 8u | (0x43u << 8), 2);
+    EQ(mtp_trig_calls, 1);
+    EQ(mtp_trig_len_val, 8u);
+    EQ(mtp_trig_val[0], 0x43u);
+    EQ(mtp_trig_val[1], 3u);
+    EQ(mtp_trig_val[2], 0x40u);
+
+    /* Telemetry reads pull fresh counts from MTP */
+    mtp_stat_palm = 4;
+    mtp_stat_clicks = 11;
+    mtp_stat_deep = 2;
+    mtp_stat_manual = 3;
+    EQ(g_rd(INPUT_REG_STAT_PALM_REJECTS, 2), 4u);
+    EQ(g_rd(INPUT_REG_STAT_HAPTIC_CLICKS, 2), 11u);
+    EQ(g_rd(INPUT_REG_STAT_DEEP_CLICKS, 2), 2u);
+    EQ(g_rd(INPUT_REG_STAT_MANUAL_TRIGGERS, 2), 3u);
+
+    /* Guest exit restores actuator */
+    hv_input_guest_exited(0);
+    EQ(mtp_restore_calls, 1);
     end();
 }
 
