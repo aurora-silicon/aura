@@ -893,6 +893,22 @@ static int usb_init_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
     return 0;
 }
 
+/*
+ * J514s (Mac15,6: T6030, board 0x04, hv_platform.c's caps entry) runs USB2 on ports 1 and 2
+ * through eUSB2 repeaters, and a Windows build hands those ports to the guest. The M1
+ * MISCTUNE/SIG constants usb_phy_bringup() writes are wrong for them, and atc-phy,t8122 has no
+ * tunable_USB2PHY_DFLT to put the PHY back, so a Windows build on J514s brings up and serves the
+ * proxy on USB0 only. Every other board, J516s and other T6030 boards included, keeps all ports.
+ */
+static inline bool usb_j514s_windows_ports(void)
+{
+#ifdef AURA_WINDOWS
+    return chip_id == T6030 && board_id == 0x04;
+#else
+    return false;
+#endif
+}
+
 void usb_init(void)
 {
     /* Preserve the debug carrier; normal USB initialization can retire it. */
@@ -928,13 +944,8 @@ void usb_init(void)
     tps6598x_foreach_hpm(usb_init_match, usb_init_one, NULL);
 
     for (int idx = 0; idx < USB_IODEV_COUNT; ++idx) {
-#ifdef AURA_WINDOWS
-        /* On T6030, only bring up USB0 (proxy/tether) in device mode so we do
-         * not clobber USB1/USB2 eUSB2 PHY MISCTUNE/SIG with M1 constants
-         * before guest host handoff. */
-        if (chip_id == T6030 && idx != 0)
+        if (usb_j514s_windows_ports() && idx != 0)
             continue;
-#endif
         usb_phy_bringup(idx); /* Fails on missing devices, just continue */
     }
 
@@ -1026,10 +1037,8 @@ void usb_iodev_init(void)
         return;
 
     for (int i = FIRST_USB_IODEV; i < USB_IODEV_COUNT; i++) {
-#ifdef AURA_WINDOWS
-        if (chip_id == T6030 && i != 0)
+        if (usb_j514s_windows_ports() && i != 0)
             continue;
-#endif
         dwc3_dev_t *opaque;
         struct iodev *usb_iodev;
 
@@ -1120,7 +1129,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         u64 pipe = regs.drd_regs_unk3;
         u64 usb2 = regs.atc;
 
-        if (chip_id == T6030)
+        if (usb_j514s_windows_ports())
             printf("USB%u: pre-release (AON_GEN=0x%x MUX=0x%x NSO=0x%x USBCTL=0x%x CTL=0x%x "
                    "SIG=0x%x MISCTUNE=0x%x)\n",
                    idx, read32(pipe + PIPEHANDLER_AON_GEN), read32(pipe + PIPEHANDLER_MUX_CTRL),
@@ -1159,22 +1168,34 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
             udelay(10);
         }
 
-        /* On T6030, Stage 1 aura-stage1.macho already ran usb_phy_bringup() with M1
+        /* On J514s, Stage 1 aura-stage1.macho already ran usb_phy_bringup() with M1
          * constants (MISCTUNE=0x008c0813, SIG=0x01c1000f) before chainloading us, and
          * atc-phy,t8122 has no tunable_USB2PHY_DFLT to restore them. Both clock-gates
          * on /arm-io/atc-phyN are virtual wrappers, so reset the dedicated real PMGR
          * domains ATC<N>_USB and ATC<N>_USB_AON (disjoint from ATC0_*) to restore POR
-         * defaults before configuring HOST role. */
-        if (chip_id == T6030 && (idx == 1 || idx == 2)) {
+         * defaults before configuring HOST role. pmgr_reset() looks each name up in the
+         * ADT's PMGR device table. A port whose reset or re-power fails stays clamped
+         * and parked on the dummy PHY and is not configured for the guest. */
+        if (usb_j514s_windows_ports() && idx != 0) {
             char dev_usb[24], dev_aon[24];
             snprintf(dev_usb, sizeof(dev_usb), "ATC%u_USB", idx);
             snprintf(dev_aon, sizeof(dev_aon), "ATC%u_USB_AON", idx);
             int r_usb = pmgr_reset(0, dev_usb);
-            int r_aon = pmgr_reset(0, dev_aon);
+            int r_aon = r_usb < 0 ? -1 : pmgr_reset(0, dev_aon);
+            if (r_usb < 0 || r_aon < 0) {
+                printf("USB%u: PMGR reset %s=%d %s=%d failed; port left clamped, not released "
+                       "to the guest\n",
+                       idx, dev_usb, r_usb, dev_aon, r_aon);
+                continue;
+            }
             udelay(20);
-            pmgr_adt_power_enable(phy_path);
-            pmgr_adt_power_enable(dart_path);
-            pmgr_adt_power_enable(drd_path);
+            if (pmgr_adt_power_enable(phy_path) < 0 || pmgr_adt_power_enable(dart_path) < 0 ||
+                pmgr_adt_power_enable(drd_path) < 0) {
+                printf("USB%u: re-powering after PMGR reset failed; port left clamped, not "
+                       "released to the guest\n",
+                       idx);
+                continue;
+            }
             udelay(20);
             /* Re-clamp and park DWC3 after PMGR reset before configuring USB2PHY. */
             set32(pipe + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
