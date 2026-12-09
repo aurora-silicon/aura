@@ -230,3 +230,48 @@ def test_uuid_outside_a_pin_context_is_reported():
 def test_property_strings_are_not_pins():
     for path in gen.DCP_SOURCES:
         assert all(s[3] for s in gen.pin_sites(DCP[path])), path
+
+
+# Check 5: the two-image GPU table's text sizes, boot-filled ranges and digests.
+GPU_SRC = (ROOT / gen.GPU_DIGEST_SOURCE).read_text()
+
+
+def test_gpu_digests_equal_facts():
+    errors, rows = gen.gpu_digest_check(FACTS, GPU_SRC)
+    assert not errors, errors
+    assert {b for _, b in rows} >= {'26A428', '26B8125', '26B123'} and len(rows) >= 5, rows
+
+
+def test_gpu_fill_rule_matches_every_fact():
+    # the rule reproduces each image's record layout: the tunable block ends where the record block starts
+    for d in FACTS['gpu_digests']:
+        fill = gen.g17_fill(int(d['primary_size'], 16), [int(g, 16) for g in d['gkts']])
+        assert len(fill) == 8 and all(o + n <= int(d['text_size'], 16) for o, n in fill), d
+
+
+G17S_26B123 = '0x2b, 0x46, 0x13, 0xc6'
+GPU_MUTATIONS = {
+    'digest-byte': lambda t: t.replace(G17S_26B123, '0x2b, 0x46, 0x13, 0xc7'),
+    'fill-range': lambda t: t.replace('{0x9d1ec, 0x740}', '{0x9d1f0, 0x740}', 1),
+    'fill-size': lambda t: t.replace('{0x49ea4, 0x231}', '{0x49ea4, 0x230}', 1),
+    'build-name': lambda t: t.replace('"26B123",\n      \'S\'', '"26B8125",\n      \'S\'', 1),
+    'text-size': lambda t: re.sub(r'\{T6050_GPU_TEXT,(\s*\{\{0x224, 4\},\s*\{0x23c, 8\},\s*\{0x49764)',
+                                  r'{T6050_GPU_TEXT_D,\1', t, count=1),
+    'unparsed-row': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125", \'S\', 0', 1),
+}
+
+
+@pytest.mark.parametrize('name', sorted(GPU_MUTATIONS))
+def test_gpu_digest_mutation_is_caught(name):
+    source = GPU_MUTATIONS[name](GPU_SRC)
+    assert source != GPU_SRC, f'{name}: mutation did not apply'
+    errors, _ = gen.gpu_digest_check(FACTS, source)
+    assert errors, f'{name}: mutation survived'
+
+
+def test_gpu_digest_fact_mutation_is_caught():
+    facts = copy.deepcopy(FACTS)
+    for d in facts['gpu_digests']:
+        if d['build'] == '26A428':
+            d['gkts'][1] = hex(int(d['gkts'][1], 16) + 4)
+    assert gen.gpu_digest_check(facts, GPU_SRC)[0]

@@ -1,6 +1,6 @@
 {
  "kind": "aura-firmware",
- "comment": "Computed from Apple's public macOS restore images: the OS iBoot version string of each release (read from the J313 iBoot image), the Mach-O UUIDs of every member of each GPU firmware image, and the Mach-O UUIDs of each DCP firmware image of each release (dcp_builds: the release of each restore image the DCP facts come from, with its iBoot string when os_releases does not carry it and the image is readable). Releases whose image was unreadable are omitted.",
+ "comment": "Computed from Apple's public macOS restore images: the OS iBoot version string of each release (read from the J313 iBoot image), the Mach-O UUIDs of every member of each GPU firmware image, and the Mach-O UUIDs of each DCP firmware image of each release (dcp_builds: the release of each restore image the DCP facts come from, with its iBoot string when os_releases does not carry it and the image is readable). Releases whose image was unreadable are omitted. gpu_digests: for each two-image GPU firmware (primary then secondary member), its text size, the primary member's text size, the offset of each member's boot-parameter block (GKTS record) in the joined text and the sha256 of the joined text with its boot-filled ranges zeroed.",
  "os_releases": [
   {
    "release": "11.0.1",
@@ -1461,6 +1461,440 @@
     "33C3749B-81E9-3800-8AC0-4E697967E221",
     "FD9D4C84-50CC-3E3D-8C3F-58CE435EAFE6"
    ]
+  }
+ ],
+ "gpu_digests": [
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "304d85446629bcdca59580b5ff006dd89f2cd8b4ca60599a0cb55c35ecb098f4"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "2971b9bda1f48d50a41bf79bf75e31ba589e18f273b3cace67e3f86aa5163632"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0xa1918"
+   ],
+   "sha256": "a0d993f44479714296ff144566c515567885c7058cbde4611eaac25c455df134"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "dfd94c19a4c87aed51968b4bd3fbc2a0265c19ec0ef8f61af2e74bef8356476d"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "85d0fd8280f724655ca9a9717bc91a8a5ef60928d77200f6d53bd099b94739c6"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0xa1918"
+   ],
+   "sha256": "d22d2631b0ab24f324dc73f64e8fc2fb7043269dc8ccd431adff379ef9662563"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "07d6dad16ce4cfe299125465baae7fc855c2a070f77c2ad2dd9bc5df7719f537"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "4e8b2b829e2c7c8cc53a209809253d372346f2f6f0dd3b15b9b7fa37660951a6"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0xa1918"
+   ],
+   "sha256": "c35354407602484404aa6fc946cdd24cb82c64a8bbd107a49479a08ce9cc8251"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "6648ece7e8c6b7b82844368f0e075a2180a08ca35feed0b6e3f548710d4ddb81"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "467d5052a9a82114c4fac8e6920f23233e0baa569380d2c89de83bb18429c6ae"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "51292e0c0dc062287201f6d8974bbcfb6b64ae858a66171f8738ba4a220dec4c"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "a794cf303e96c6e914c308706ca143209c5ff03513d5e4743d83a8cdd5e62f63"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "2b4613c62a8a007f22a94101702c9ac6c4e90f2e123f3b36fbe6ffea913f0fd9"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "027225974b41b8c2eb5a70ed68ee5695dabe7fe7e40df0033deb773853ed9a89"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "4100b1d101e2ec1653fe3517a8c3cd81b7d973d9122f5f3da81c852ef19decd3"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "adbeb5b70395c760e49a4c5225b35e5d2f607d151b3804d7de04c807595f57dd"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "54c528199710711b27119bd06db016ecee4232ff1a0b6ed8025a6146646e3b03"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "6648ece7e8c6b7b82844368f0e075a2180a08ca35feed0b6e3f548710d4ddb81"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "467d5052a9a82114c4fac8e6920f23233e0baa569380d2c89de83bb18429c6ae"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "51292e0c0dc062287201f6d8974bbcfb6b64ae858a66171f8738ba4a220dec4c"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "a794cf303e96c6e914c308706ca143209c5ff03513d5e4743d83a8cdd5e62f63"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "2b4613c62a8a007f22a94101702c9ac6c4e90f2e123f3b36fbe6ffea913f0fd9"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "027225974b41b8c2eb5a70ed68ee5695dabe7fe7e40df0033deb773853ed9a89"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "4100b1d101e2ec1653fe3517a8c3cd81b7d973d9122f5f3da81c852ef19decd3"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "adbeb5b70395c760e49a4c5225b35e5d2f607d151b3804d7de04c807595f57dd"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "54c528199710711b27119bd06db016ecee4232ff1a0b6ed8025a6146646e3b03"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "ce7b0384bcf12eb73c9ef207c3d4bc2193d2962ec13746b09b1333692be0cd81"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "67e6744c2b7b5462f1797aa5beda16036c109b561aab88f0eec4edbdb4348bb6"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "b8e21815f68c2d33da09834b3508b560228f271b1d8e6d2f57110fd12a800610"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "af68d034a3f006b43dab661b825f12598cb86e4d2a0e3844f14fa5059f38f6cb"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "a6b37ccda55945c4a4515282e36a81f678b66f318a57bccad7e21c6e3cfcb86f"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "001d19bec42fedcca6e58c8cc097377a957ae6cdb66c92cb584b478fd9fbe497"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "60db764aa241affa5df92d9e98ccc013b97f2eb4fba25286e2af06c5d9ce20f7"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "3c2824435c3d2c1696eabc07b28d2a761b824522b9c95c3ac7e876e5617840d3"
   }
  ]
 }
