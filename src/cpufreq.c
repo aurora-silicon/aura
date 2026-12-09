@@ -870,6 +870,53 @@ int cpufreq_t8142_raise_ecpu(u32 state)
 }
 
 /*
+ * Windows CPPC (hv/windows/hv_cppc_t8142.c). The command state of T8142 cluster `index`
+ * (0 = E, 1 = P), or 0 while a request is in flight.
+ */
+u32 cpufreq_t8142_state(unsigned int index)
+{
+    if (chip_id != T8142 || index > 1)
+        return 0;
+    u64 raw = read64(t8142_clusters[index].base + CLUSTER_PSTATE);
+    return (raw & CLUSTER_PSTATE_BUSY) ? 0 : pstate_reg_to_pstate(raw);
+}
+
+/*
+ * Windows CPPC: move T8142 cluster `index` to command state `state` (E 2..9, P 2..20) with the
+ * bounded setter above; raises go one state at a time, drops in one request. Only DESIRED1 and
+ * SET may change (BUSY/APSC busy are status). Any failure is final for the cluster: the caller
+ * must stop issuing requests, as docs/t8142-cpufreq.md requires after a timeout. Every state
+ * in the range is a firmware-managed state, so wherever the cluster stopped it is a legal one.
+ * No voltage, PLL or throttling register is touched.
+ */
+int cpufreq_t8142_set_state(unsigned int index, u32 state)
+{
+    const u64 status = CLUSTER_PSTATE_BUSY | CLUSTER_PSTATE_APSC_BUSY;
+
+    if (chip_id != T8142 || index > 1 || state < 2 || state > (index ? 20u : 9u))
+        return -1;
+    const struct cluster_t *cluster = &t8142_clusters[index];
+    u64 before = read64(cluster->base + CLUSTER_PSTATE);
+    u32 cur = pstate_reg_to_pstate(before);
+    if (cur < 1 || cur > 20)
+        return -1;
+    while (cur != state) {
+        u32 next = state > cur ? cur + 1 : state;
+        if (set_pstate(cluster, next))
+            return -1;
+        cur = next;
+    }
+    u64 after = read64(cluster->base + CLUSTER_PSTATE);
+    if (pstate_reg_to_pstate(after) != state || (after & CLUSTER_PSTATE_BUSY) ||
+        ((after ^ before) & ~(CLUSTER_PSTATE_DESIRED1 | CLUSTER_PSTATE_SET | status))) {
+        printf("cpufreq: %s command 0x%lx -> 0x%lx for state %u\n", cluster->name, before, after,
+               state);
+        return -1;
+    }
+    return 0;
+}
+
+/*
  * J516c (T6031 / Mac15,9) Windows boot frequency setup: iBoot hands off all three
  * clusters (ECPU0, PCPU0, PCPU1) at P1 (~1.02 / 1.09 GHz). Initialize cluster
  * features (including hardware ppt-thrtl / llc-thrtl / amx-thrtl) via cpufreq_init()

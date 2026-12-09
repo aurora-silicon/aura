@@ -22,6 +22,7 @@
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
 #include "hv_cppc.h"
+#include "hv_cppc_t8142.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_power.h"
@@ -1623,6 +1624,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             return -1;
         }
     }
+#ifdef WINDOWS_CPPC
+    /* T8142 CPPC v3 DVFS (hv_cppc_t8142.c): Mu publishes _CPC only once this page is hooked. */
+    bool cppc_on = hv_cppc_t8142_prepare() == 0;
+#endif
 
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
@@ -1659,6 +1664,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
         }
     }
+#ifdef WINDOWS_CPPC
+    u32 cppc_v1 = 1;
+    if (cppc_on && !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                 "aura,windows-cppc-v1", &cppc_v1, sizeof(cppc_v1)))
+        printf("HV: standalone failed to insert /chosen/aura,windows-cppc-v1; no _CPC\n");
+#endif
     memcpy(mu_base, mu_image, mu_size);
 
     *guest_ba = cur_boot_args;

@@ -135,6 +135,11 @@ CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
 endif
 
+# Windows (T8142): serve ACPI CPPC v3 (_CPC) so Windows' inbox processor driver does DVFS
+# (src/hv/windows/hv_cppc_t8142.c). Needs a Mu built with NTASI_J813_CPPC=TRUE.
+ifeq ($(WINDOWS_CPPC),1)
+CFG += WINDOWS_CPPC
+endif
 # Select an ESP-loaded image and omit the embedded Stage 1 configuration.
 # Transport and handoff special cases remain scoped to their supported chips;
 # the option does not imply hardware qualification on every platform.
@@ -303,7 +308,7 @@ HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	gpu_t8152_admit.o gpu_t8152_power.o gpu_t8152_power_recipe.o gpu_t8152_probe.o \
 	gpu_t8152_g2.o gpu_t8152_g2_recipe.o gpu_t8152_uat.o hv_gpu.o \
 	input_model.o hv_input.o scanout_model.o hv_scanout.o \
-	hv_cppc.o hv_power.o hv_borealis_j804.o hv_audio_j804.o hv_pmp_j804.o hv_isp_j804.o hv_sep_j804.o hv_sdxc_j804.o hv_avd_j804.o hv_ave_j804.o hv_ane_j804.o j804_n1.o \
+	hv_cppc.o hv_cppc_t8142.o hv_power.o hv_borealis_j804.o hv_audio_j804.o hv_pmp_j804.o hv_isp_j804.o hv_sep_j804.o hv_sdxc_j804.o hv_avd_j804.o hv_ave_j804.o hv_ane_j804.o j804_n1.o \
 	hv_logstrip.o windows_gpu_fw.o \
 	mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o input_ptp.o input_haptics.o mtp_bringup.o hv_mtp_t8152.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
