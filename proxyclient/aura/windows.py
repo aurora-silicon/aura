@@ -94,6 +94,16 @@ MTP_PROFILES = {
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
 
+# `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
+USB_ADT_PROFILES = {
+    "j313-v1": (0x8103, "MacBookAir10,1"),
+    "j813-v1": (0x8142, "Mac17,3"),
+    "j815-v1": (0x8142, "Mac17,4"),
+    "j516c-v1": (0x6031, "Mac15,9"),
+    "j514s-v1": (0x6030, "Mac15,6"),
+    "j316s-v1": (0x6000, "MacBookPro18,1"),
+}
+
 
 def mtp_reserved_base(profile):
     require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
@@ -451,35 +461,16 @@ def plan_profile(filename):
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
-        usb = {
-            (0x8103, "MacBookAir10,1"): "j313-v1",
-            (0x8142, "Mac17,3"): "j813-v1",
-            (0x8142, "Mac17,4"): "j815-v1",
-            (0x6031, "Mac15,9"): "j516c-v1",
-            (0x6030, "Mac15,6"): "j514s-v1",
-            (0x6000, "MacBookPro18,1"): "j316s-v1",
-        }.get((chip, model), usb)
-    if usb == "j313-v1":
-        require(chip == 0x8103 and model == "MacBookAir10,1",
-                "j313-v1 USB-C handoff requires chip 0x8103 and model MacBookAir10,1")
-    elif usb == "j813-v1":
-        require(chip == 0x8142 and model == "Mac17,3",
-                "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
-    elif usb == "j815-v1":
-        require(chip == 0x8142 and model == "Mac17,4",
-                "j815-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,4")
-    elif usb == "j516c-v1":
-        require(chip == 0x6031 and model == "Mac15,9",
-                "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
-    elif usb == "j514s-v1":
-        require(chip == 0x6030 and model == "Mac15,6",
-                "j514s-v1 USB-C/USB4 handoff requires chip 0x6030 and model Mac15,6")
-    elif usb == "j316s-v1":
-        require(chip == 0x6000 and model == "MacBookPro18,1",
-                "j316s-v1 USB-C handoff requires chip 0x6000 and model MacBookPro18,1")
+        usb = next((name for name, target in USB_ADT_PROFILES.items()
+                    if target == (chip, model)), usb)
+    if isinstance(usb, str) and usb in USB_ADT_PROFILES:
+        want_chip, want_model = USB_ADT_PROFILES[usb]
+        require(chip == want_chip and model == want_model,
+                f"{usb} USB-C/USB4 handoff requires chip {want_chip:#x} and model {want_model}")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j313-v1, j813-v1, j815-v1, j516c-v1, j514s-v1, or j316s-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, "
+                + ", ".join(USB_ADT_PROFILES))
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
