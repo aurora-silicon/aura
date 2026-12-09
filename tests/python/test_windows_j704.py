@@ -44,3 +44,28 @@ def test_mtp_profile_needs_mac17_2(tmp_path):
     message = "j704-v1 MTP handoff requires chip 0x8142 and model Mac17,2"
     with pytest.raises(ValueError, match=re.escape(message)):
         windows.plan_profile(write_profile(tmp_path, model="Mac17,3", mtp="j704-v1"))
+
+
+@pytest.mark.parametrize("name", ["j704-v1", "passthrough-adt"])
+def test_usb_profile(tmp_path, name):
+    assert windows.plan_profile(write_profile(tmp_path, usb=name)).usb == "j704-v1"
+
+
+def test_usb_profile_needs_mac17_2(tmp_path):
+    message = "j704-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,2"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        windows.plan_profile(write_profile(tmp_path, model="Mac17,3", usb="j704-v1"))
+
+
+def test_every_usb_controller_has_a_gsiv():
+    # AIC lines of usb-drd0, usb-drd1 and usb-drd3 (`interrupts`[0] of each ADT node).  The proxy
+    # may sit on any of them, so each one needs an alias below the 1020 limit of Windows.
+    alias = (REPO / "src/hv/windows/hv_aic_alias.c").read_text()
+    table = alias[alias.index("hv_aic_aliases_t8142[] = {"):]
+    pairs = [(int(a), int(b)) for a, b in
+             re.findall(r"^    \{(\d+), (\d+)\},", table[:table.index("\n};")], re.M)]
+    published = [a for a, _ in pairs]
+    assert len(set(published)) == len(published)
+    gsiv = {physical: a for a, physical in pairs}
+    assert [gsiv[line] for line in (1511, 1574, 1700)] == [997, 994, 974]
+    assert all(a < 1020 for a in published)

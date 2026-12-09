@@ -97,6 +97,7 @@ MTP_PROFILES = {
 USB_ADT_PROFILES = {
     "j813-v1": (0x8142, "Mac17,3"),
     "j815-v1": (0x8142, "Mac17,4"),
+    "j704-v1": (0x8142, "Mac17,2"),
     "j516c-v1": (0x6031, "Mac15,9"),
 }
 
