@@ -363,7 +363,7 @@ static void udelay(unsigned u)
 #include "../../../src/adt.h"
 static int offsets[32];
 static bool fixture_ready;
-static u8 fixture[32768];
+static u8 fixture[65536];
 static u32 fixture_size;
 static int node_index(int n)
 {
@@ -612,7 +612,7 @@ static void fixture_node(int index)
     bool large_adt = is("acquire-adt-large") || is("acquire-adt-large-duplicate") ||
                      is("acquire-adt-property-limit");
     if (large_adt && index >= 19) {
-        unsigned properties = index == 19 ? (is("acquire-adt-property-limit") ? 257 : 226) : 152;
+        unsigned properties = index == 19 ? (is("acquire-adt-property-limit") ? 513 : 226) : 152;
         for (unsigned i = 0; i < properties; i++) {
             assert(fixture_size + sizeof(struct adt_property) + 4 <= sizeof(fixture));
             struct adt_property *p = (void *)(fixture + fixture_size);
