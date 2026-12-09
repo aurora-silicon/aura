@@ -3277,11 +3277,11 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif block above), so it never reads the hardware virtual CPU
      * interface and an LR would simply never be consumed.
      *
-     * Marking the INTID pending here is the whole handoff.  This runs on the
-     * CPU the AIC chose as the line's target, which is the CPU whose interface
-     * must signal it, and reading EVENT above already acknowledged and
-     * auto-masked the physical source -- the guest's EOIR trap is what unmasks
-     * it again.
+     * Marking the INTID pending is the whole handoff.  This runs on the CPU
+     * the AIC chose; hv_gic_cpuif_set_pending() hands a line the guest routed
+     * elsewhere (GICD_IROUTER) to that CPU's interface.  Reading EVENT above
+     * already acknowledged and auto-masked the physical source -- the guest's
+     * EOIR trap is what unmasks it again.
      */
     if (hv_soft_gic_cpuif()) {
         /*
