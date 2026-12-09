@@ -15,6 +15,7 @@
 #include "guest_diag.h"
 #include "gxf.h"
 #include "heapblock.h"
+#include "hv_ahci_nvme.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_borealis_j804.h"
@@ -31,6 +32,7 @@
 #include "nvme.h"
 #include "pcie.h"
 #include "pmgr.h"
+#include "pmu_counter.h"
 #include "serial_capture.h"
 #include "smc.h"
 #include "smp.h"
@@ -555,6 +557,9 @@ static int hv_join_cpus(void)
         ret = -1;
     }
 
+    /* Single overall 30 s budget across all secondary CPUs (not 30 s * CPUs). */
+    u64 deadline = timeout_calculate(30 * USEC_PER_SEC);
+    u64 freq = mrs(CNTFRQ_EL0);
     for (int i = 0; i < MAX_CPUS; i++) {
         if (i == boot_cpu_idx)
             continue;
@@ -564,7 +569,19 @@ static int hv_join_cpus(void)
         if (!started)
             continue;
         printf("HV: Waiting for CPU %d to exit\n", i);
-        if (smp_wait(i, NULL)) {
+#ifdef ESP_STAGE2
+        hv_fb_logstrip_refresh();
+#endif
+        /* Kick again (see hv_windows_request_exit()); bounded by the shared 30 s deadline. */
+        hv_kick_cpu(i);
+        u64 now = mrs(CNTPCT_EL0);
+        u32 rem_ms = 1;
+        if (now < deadline && freq) {
+            u64 rem = ((deadline - now) * 1000ULL) / freq;
+            rem_ms = rem > 30000ULL ? 30000U : (rem ? (u32)rem : 1U);
+        }
+        u64 ignored;
+        if (smp_wait_timed(i, &ignored, rem_ms)) {
             printf("HV: CPU %d did not exit; returning to proxy\n", i);
             ret = -1;
         } else {
@@ -1374,6 +1391,57 @@ static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unus
     return HPM_ACTION_CONTINUE;
 }
 
+#define SMC_KEY_MBSE  0x4d425345U /* MBSE */
+#define SMC_MBSE_OFFW 0x6f666677U /* offw */
+#define SMC_MBSE_OFF1 0x6f666631U /* off1 */
+#define SMC_MBSE_REST 0x72657374U /* rest */
+
+static void hv_windows_standalone_power_off(void)
+{
+    /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
+     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+    bool nvme_down = hv_ahci_nvme_reset_close();
+    if (!nvme_down) {
+        printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
+        return;
+    }
+    /* Adopt the SMC session the guest's SMC driver left running, with bounded 2 s waits. */
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (!smc) {
+        printf("HV: standalone power-off skipped: SMC unavailable\n");
+        return;
+    }
+    if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFFW))
+        printf("HV: standalone power-off: MBSE = offw failed\n");
+    if (pmu_prepare_shutdown(true))
+        printf("HV: standalone power-off: PMU shutdown flag unavailable, may restart\n");
+    iodev_console_flush();
+#ifdef ESP_STAGE2
+    hv_fb_logstrip_refresh();
+#endif
+    if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1)) {
+        printf("HV: standalone power-off: MBSE = off1 failed\n");
+    } else {
+        /* Give SMC up to 2 s to cut rails before assuming power-off did not take. */
+        mdelay(2000);
+    }
+    printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
+    pmu_prepare_shutdown(false);
+    smc_shutdown(smc);
+}
+
+static void hv_windows_standalone_prepare_restart(void)
+{
+    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart. */
+    pmu_prepare_shutdown(false);
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (smc) {
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+            printf("HV: standalone restart: MBSE = rest failed\n");
+        smc_shutdown(smc);
+    }
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -1649,6 +1717,21 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_logstrip_start();
 #endif
     int ret = hv_start(mu_base, regs);
+    if (ret == 2) {
+#ifdef ESP_STAGE2
+        hv_logstrip_clean_exit();
+#endif
+        printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
+        hv_windows_standalone_prepare_restart();
+        flush_and_reboot();
+        return ret;
+    }
+    if (ret == 1) {
+        printf("\nHV: STANDALONE SYSTEM_OFF (ret=%d)\n", ret);
+        hv_windows_standalone_power_off();
+        flush_and_reboot();
+        return ret;
+    }
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
     fb_set_active(true);
     printf("\nHV: STANDALONE EXIT ret=%d win_active=%d win_ready=%d uart_bytes=%u\n",
@@ -2165,6 +2248,18 @@ static void hv_windows_request_exit(int reason)
     }
     for (int cpu = 0; cpu < MAX_CPUS; cpu++)
         __atomic_store_n(&hv_should_exit[cpu], true, __ATOMIC_RELEASE);
+    /*
+     * A flag alone is not enough: a CPU only sees it on its next EL2 entry.  With
+     * defer_secondary_tick (T8142) secondaries have no host tick, and a guest that is
+     * shutting down parks its other cores with their timers off, so such a core may
+     * never enter EL2 again; the boot CPU parked that way never returns from
+     * hv_enter_guest().  The kick is a Fast IPI (FIQ), and hv_exc_fiq() checks the
+     * flag first.  It is latched, so a CPU that is at EL2 now takes it on its eret.
+     */
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu != smp_id() && __atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE))
+            hv_kick_cpu(cpu);
+    }
 }
 
 /* Request first, then let the exception proxy rendezvous/unlock/exit.
@@ -2180,7 +2275,15 @@ void hv_windows_system_exit(bool reset)
 {
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
-    printf("HV: Windows requested SYSTEM_%s; draining guest CPUs\n", reset ? "RESET" : "OFF");
+#ifdef ESP_STAGE2
+    /* Keep the strip on the panel from here to the reset: a stall names its step. */
+    hv_logstrip_force();
+#endif
+    printf("HV: Windows requested SYSTEM_%s on CPU %d; draining guest CPUs\n",
+           reset ? "RESET" : "OFF", smp_id());
+#ifdef ESP_STAGE2
+    hv_fb_logstrip_refresh();
+#endif
     hv_exit_guest();
 }
 
