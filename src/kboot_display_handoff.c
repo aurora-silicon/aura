@@ -5214,6 +5214,9 @@ static const struct {
      * machine; the image id is not shared across T6050 boards, so the rows pair with the
      * image the ADT reports below. The J775D's (M5 Ultra) dcpext engines run it too */
     {V27_2, "C51FB0C8-C45D-39B0-85BC-520E600FC950", true},
+    /* 27.2.1 (26B131), which the T6050 boards of the 27.2 restore image also run: its image id,
+     * computed from that restore image */
+    {V27_2, "F7A23EEA-1630-3E78-BD25-D1EF87595FD5", true},
 #ifdef ESP_STAGE2
     /* J714c (14" M5 Max) on 27.3 beta 1 (26C5035, mBoot-20457.60.65.0.1) */
     {V27_3B, "58CB3FFC-B2BA-352E-B20B-71A91B15FA9F", true, &t6050_fw_27_3},
