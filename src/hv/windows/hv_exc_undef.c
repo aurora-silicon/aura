@@ -997,9 +997,14 @@ static u64 hv_find_guest_pe_base(u64 va)
 
 /*
  * Base of the kernel image we scanned, kept so the bugcheck reporter below can
- * find a global inside it.
+ * find a global inside it. Guarded by t8142_kernel_words and locked once
+ * ntoskrnl PE exports (KiBugCheckData + PsLoadedModuleList) resolve, so a
+ * large (>1M-word) boot driver cannot overwrite ntoskrnl's base during sweep.
  */
 static u64 t8142_kernel_base;
+static u32 t8142_kernel_words;
+static u64 t8142_nt_resolved_base;
+static bool hv_nt_try_resolve_base(u64 base);
 
 /*
  * Decode an AArch64 PC-relative literal load.
@@ -1206,8 +1211,10 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
         cand_count = 0;
     }
 
-    if (words > 1000000)
+    if (!t8142_nt_resolved_base && words > 1000000 && words > t8142_kernel_words) {
         t8142_kernel_base = base;
+        t8142_kernel_words = words;
+    }
 
     u32 rt_callee_saved = 0;
     u32 total_sites = t8142_pmu_site_count;
@@ -1229,6 +1236,8 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
            hv_absent_pmu_chip(), base, (u64)words, (u64)patched, (u64)total_sites);
     printf("HV: %s: absent-register sites writing x19-x28: %u of %ld\n", hv_absent_pmu_chip(),
            rt_callee_saved, (u64)total_sites);
+    if (!t8142_nt_resolved_base && words > 1000000)
+        hv_nt_try_resolve_base(base);
 }
 
 /*
@@ -1507,7 +1516,6 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
  * cannot be resolved (e.g., export directory not mapped yet), callers receive 0
  * and skip rather than reading arbitrary guest memory at a stale offset.
  */
-static u64 t8142_nt_resolved_base;
 static u64 t8142_nt_kibugcheckdata_rva;
 static u64 t8142_nt_psloadedmodulelist_rva;
 
@@ -1591,20 +1599,27 @@ static u64 hv_nt_find_export_rva(u64 base, const char *target)
     return 0;
 }
 
-static void hv_nt_resolve_exports(void)
+static bool hv_nt_try_resolve_base(u64 base)
 {
-    if (!t8142_kernel_base || t8142_nt_resolved_base == t8142_kernel_base)
-        return;
-    u64 kbc = hv_nt_find_export_rva(t8142_kernel_base, "KiBugCheckData");
-    u64 psl = hv_nt_find_export_rva(t8142_kernel_base, "PsLoadedModuleList");
+    if (!base || t8142_nt_resolved_base)
+        return t8142_nt_resolved_base != 0;
+    u64 kbc = hv_nt_find_export_rva(base, "KiBugCheckData");
+    u64 psl = hv_nt_find_export_rva(base, "PsLoadedModuleList");
     if (!kbc || !psl)
-        return;
-    t8142_nt_resolved_base = t8142_kernel_base;
+        return false;
+    t8142_kernel_base = base;
+    t8142_nt_resolved_base = base;
     t8142_nt_kibugcheckdata_rva = kbc;
     t8142_nt_psloadedmodulelist_rva = psl;
     printf("HV: %s: resolved ntoskrnl exports (base 0x%lx): KiBugCheckData=+0x%lx "
            "PsLoadedModuleList=+0x%lx\n",
-           hv_absent_pmu_chip(), t8142_kernel_base, kbc, psl);
+           hv_absent_pmu_chip(), base, kbc, psl);
+    return true;
+}
+
+static void hv_nt_resolve_exports(void)
+{
+    hv_nt_try_resolve_base(t8142_kernel_base);
 }
 
 static u64 hv_nt_kibugcheckdata_rva(void)
