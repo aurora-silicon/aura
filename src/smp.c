@@ -763,10 +763,40 @@ void smp_s2r_return_to_os(void)
     reboot();
 }
 
+/* Separate from the callback slots: these remain usable with the MMU off. */
+struct kernel_park_slot {
+    u64 release, ready, sctlr;
+    u8 padding[128 - 3 * sizeof(u64)];
+} ALIGNED(128);
+static struct kernel_park_slot kernel_park[MAX_CPUS] SMP_SHARED;
+
 void smp_secondary_entry(void)
 {
     u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
     int index = chip_id == T8152 ? smp_id() : target_cpu;
+
+    /*
+     * On T8152 S2R wake, secondaries parked for Linux via smp_park_for_kernel()
+     * have spin_table[].target cleared while Linux holds their wake address in
+     * kernel_park[].release (which expects EL2h with MMU/caches off). Re-enter
+     * the MMU-off wait loop directly instead of enabling aura's MMU and spinning
+     * forever on spin_table[].target.
+     */
+    if (chip_id == T8152 && smp_s2r_published() && index >= 0 && index < MAX_CPUS &&
+        kernel_park[index].ready == 1) {
+        extern void __attribute__((noreturn))
+        smp_kernel_park_wait(struct kernel_park_slot *slot);
+
+        msr(DAIF, 0xf << 6);
+        if (in_el2()) {
+            msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+            msr(HCR_EL2, BIT(41) | BIT(40) | BIT(34) | BIT(31));
+        } else {
+            msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+        }
+        sysop("isb");
+        smp_kernel_park_wait(&kernel_park[index]);
+    }
 
     if (chip_id == T8152)
         mmu_init_secondary_local();
@@ -1590,13 +1620,6 @@ u64 smp_get_release_addr(int cpu)
     target->args[3] = 0;
     return (u64)&target->target;
 }
-
-/* Separate from the callback slots: these remain usable with the MMU off. */
-struct kernel_park_slot {
-    u64 release, ready, sctlr;
-    u8 padding[128 - 3 * sizeof(u64)];
-} ALIGNED(128);
-static struct kernel_park_slot kernel_park[MAX_CPUS] SMP_SHARED;
 
 u64 smp_get_kernel_release_addr(int cpu)
 {
