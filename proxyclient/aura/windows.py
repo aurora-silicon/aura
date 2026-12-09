@@ -755,8 +755,13 @@ def validate_reserved_layout(guard, layout):
     require(layout == guard["layout"], "Windows memory layout changed after reservation preflight")
     for reservation in guard["reservations"]:
         start, end = reservation["base"], reservation["base"] + reservation["size"]
-        require(layout["heap_top"] <= start < end <= guard["ram_end"],
-                "reserved range is outside guest RAM: " + reservation["name"])
+        if reservation.get("below_guest"):
+            # Only the MTP carveout, placed between the resident's C heap and proxy heap.
+            require(guard.get("aura_limit", guard["proxy_base"]) <= start < end <= guard["proxy_base"],
+                    "reserved range is not between the resident's heaps: " + reservation["name"])
+        else:
+            require(layout["heap_top"] <= start < end <= guard["ram_end"],
+                    "reserved range is outside guest RAM: " + reservation["name"])
         for occupied in [*guard["occupied"],
                          {"name": "raw image and relocated metadata", "base": layout["heap_top"],
                           "size": layout["image_end"] - layout["heap_top"]}]:
@@ -774,6 +779,21 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
             "resident or heap high-water mark is outside reported RAM")
     heap_base = _aligned(high_water, 64)
     proxy_base = heap_base + AURA_HEAP_RESERVE
+    aura_limit = proxy_base
+    # The MTP staging carveout is a fixed physical address (resident mtp_handoff.c, Mu MTP.asl
+    # and its PEI reservation). A resident chainloaded high by a Stage 1 has its C heap
+    # reserve below it but the proxy heap across it (J813: high water 0x100134b4000, heap_top
+    # 0x100234b4000, MTP at 0x10020000000). Then keep the C heap's limit below the carveout and
+    # start the proxy heap after it: the carveout lies between the resident's heaps, outside
+    # guest RAM, and nothing but the MTP IOP and its guest window uses it.
+    mtp_gap = None
+    mtp = getattr(plan, "mtp", "disabled")
+    if mtp != "disabled":
+        mtp_base = mtp_reserved_base(mtp)
+        mtp_end = mtp_base + MTP_RESERVED_SIZE
+        if aura_limit <= mtp_base < proxy_base + PROXY_HEAP_SIZE:
+            mtp_gap = (mtp_base, mtp_end)
+            proxy_base = _aligned(mtp_end, 0x10000)
     heap_top = proxy_base + PROXY_HEAP_SIZE
     layout = predict_windows_layout(args, adt, heap_top, len(plan.image))
     require(layout["image_end"] <= ram_end, "planned Windows image does not fit RAM")
@@ -785,8 +805,12 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
                                  sorted(reservations, key=lambda r: r["base"])[1:]):
         require(previous["base"] + previous["size"] <= current["base"],
                 "reserved memory ranges overlap each other")
+    if mtp_gap is not None:
+        for reservation in reservations:
+            if reservation["name"] == "aura-mtp-handoff":
+                reservation["below_guest"] = True
     occupied = [{"name": "Aura resident and C heap", "base": resident_base,
-                 "size": proxy_base - resident_base},
+                 "size": aura_limit - resident_base},
                 {"name": "proxy heap", "base": proxy_base, "size": PROXY_HEAP_SIZE},
                 {"name": "source boot arguments", "base": bootargs_address, "size": bootargs_size},
                 {"name": "source ADT", "base": adt_address, "size": args.devtree_size}]
@@ -802,7 +826,8 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
         require(0 <= region["base"] < 1 << 64 and region["size"] > 0 and
                 region["base"] + region["size"] <= 1 << 64, "invalid occupied memory span")
     guard = {"ram_end": ram_end, "heap_base": heap_base, "proxy_base": proxy_base,
-             "reservations": reservations, "occupied": occupied, "layout": layout}
+             "aura_limit": aura_limit, "reservations": reservations, "occupied": occupied,
+             "layout": layout}
     validate_reserved_layout(guard, layout)
     return guard
 
@@ -1047,7 +1072,8 @@ class _GuardedHeapProxy:
         return result
 
     def heapblock_set_limit(self, limit):
-        require(limit == self._guard["proxy_base"], "refusing unvalidated heap limit")
+        require(limit == self._guard.get("aura_limit", self._guard["proxy_base"]),
+                "refusing unvalidated heap limit")
         return self._proxy.heapblock_set_limit(limit)
 
 
@@ -1172,7 +1198,12 @@ class HardwareSession:
                 self._identity_bootargs_size, self._identity_adt_physical)
         bootstrap_port(self.iface, self.proxy)
         allocator_proxy = _GuardedHeapProxy(self.proxy, guard) if guard is not None else self.proxy
-        utils = ProxyUtils(allocator_proxy, heap_size=PROXY_HEAP_SIZE, aura_heap=AURA_HEAP_RESERVE)
+        if guard is not None:
+            utils = ProxyUtils(allocator_proxy, heap_size=PROXY_HEAP_SIZE,
+                               aura_heap=guard["proxy_base"] - guard["heap_base"],
+                               aura_limit=guard["aura_limit"])
+        else:
+            utils = ProxyUtils(allocator_proxy, heap_size=PROXY_HEAP_SIZE, aura_heap=AURA_HEAP_RESERVE)
         utils.proxy = self.proxy
         if guard is not None:
             require(utils.heap_base == guard["proxy_base"] and utils.heap_top == guard["layout"]["heap_top"],
