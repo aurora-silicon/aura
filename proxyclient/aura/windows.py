@@ -800,6 +800,8 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
                 "CPU frequency ownership requires the exact J813 target")
     require(isinstance(opp_tables, (list, tuple)) and len(opp_tables) == 2,
             "CPU frequency handoff requires both firmware OPP tables")
+    # J815 shares J813's T8142 CPU OPP table; _require_opp_table() checks it
+    # against the firmware's own ADT OPP tables before admitting handoff.
     for table, expected in zip(opp_tables, J813_CPU_OPP_KHZ):
         _require_opp_table(table, expected)
     return struct.pack("<I", 1)
@@ -833,6 +835,7 @@ def ecpu_boot_state_khz(state, chip, board, model, e_table):
             "unsupported E boot state")
     require((chip, board, model) in T8142_AIR_TARGETS,
             "the E boot state requires the exact J813 or J815 target")
+    # J815 reuses J813's E-cluster OPP ladder, verified against the firmware's own e_table.
     _require_opp_table(e_table, J813_CPU_OPP_KHZ[0])
     return J813_CPU_OPP_KHZ[0][state - ECPU_HANDOFF_STATE]
 

@@ -317,9 +317,9 @@ static bool windows_fabric_ready, windows_finish_attempted;
 int j813_n1_validate_windows(void)
 {
     struct j813_n1_regs r;
-    /* The board is admitted by the caller's ADT identity check (J813 and J815
-     * share the T8142 N1 fabric); like the Linux path, gate only on the chip. */
-    if (chip_id != T8142 || j813_n1_regs(&r))
+    /* Keep the explicit board allowlist even though callers run n1_identity()
+     * first so a future caller cannot silently bypass it. */
+    if (chip_id != T8142 || (board_id != 0x24 && board_id != 0x26) || j813_n1_regs(&r))
         return -1;
     return tunables_validate_local(APCIE, "apcie-phy-tunables", 0x40000) ||
                    tunables_validate_local(APCIE, "apcie-phy-ip-pll-tunables", 0x20000) ||
