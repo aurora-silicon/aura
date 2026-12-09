@@ -5615,6 +5615,82 @@ static int dt_ave_enable(u32 self)
  * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
  * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
  */
+/*
+ * The DARTs an encoder node names in its iommus, each once, as phandles. Returns how many, or -1
+ * for a dangling phandle or more than @max DARTs.
+ */
+static int dt_ave_darts(int node, u32 *darts, size_t max)
+{
+    size_t count = 0;
+    int len;
+
+    const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
+    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
+        u32 ph = fdt32_to_cpu(iommus[i]);
+        int dart = fdt_node_offset_by_phandle(dt, ph);
+        bool seen = false;
+
+        if (dart < 0)
+            return -1;
+        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
+        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
+        for (size_t j = 0; j < count; j++)
+            seen |= darts[j] == ph;
+        if (seen)
+            continue;
+        if (count == max)
+            return -1;
+        darts[count++] = ph;
+    }
+    return count;
+}
+
+/* Whether a node that is not disabled names the IOMMU @dart in its iommus. */
+static bool dt_iommu_in_use(u32 dart)
+{
+    for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+        int len;
+
+        if (dt_ave_node_disabled(node))
+            continue;
+        const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
+        for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
+            u32 ph = fdt32_to_cpu(iommus[i]);
+            if (ph == dart)
+                return true;
+            int target = fdt_node_offset_by_phandle(dt, ph);
+            const fdt32_t *cells =
+                target < 0 ? NULL : fdt_getprop(dt, target, "#iommu-cells", NULL);
+            i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
+        }
+    }
+    return false;
+}
+
+/*
+ * Disable the DARTs of an encoder that was just disabled, except one that a node still enabled
+ * names too. Left on, a DART probes and powers its encoder's power states although the encoder
+ * cannot run. Call this after the encoder's status is written: it moves the nodes after them.
+ */
+static int dt_ave_disable_darts(const u32 *darts, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (dt_iommu_in_use(darts[i]))
+            continue;
+        int node = fdt_node_offset_by_phandle(dt, darts[i]);
+        if (node < 0)
+            return -1;
+        if (dt_ave_node_disabled(node))
+            continue;
+        if (fdt_setprop_string(dt, node, "status", "disabled"))
+            return -1;
+        node = fdt_node_offset_by_phandle(dt, darts[i]);
+        printf("FDT: AVE DART %s disabled with its encoder\n",
+               node >= 0 ? fdt_get_name(dt, node, NULL) : "?");
+    }
+    return 0;
+}
+
 static int dt_ave_next(int node, const char *compat);
 
 static int dt_set_ave_node(int node, const char *compat, u32 phandle)
@@ -5832,12 +5908,18 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
 
 disable:
     node = phandle ? fdt_node_offset_by_phandle(dt, phandle) : dt_ave_next(-1, compat);
+    u32 darts[8];
+    int ndarts = node >= 0 ? dt_ave_darts(node, darts, ARRAY_SIZE(darts)) : 0;
     if (node >= 0 && fdt_setprop_string(dt, node, "status", "disabled"))
         return -1;
     if (phandle)
         printf("FDT: AVE %s disabled: %s\n", path, reason);
     else
         printf("FDT: AVE disabled: %s\n", reason);
+    if (ndarts < 0)
+        printf("FDT: AVE %s: its DARTs cannot be listed, left as they are\n", path);
+    else if (dt_ave_disable_darts(darts, ndarts))
+        return -1;
     return 0;
 }
 
@@ -5945,6 +6027,9 @@ static int dt_set_ave_dapf(void)
 {
     bool edited = false;
     int off = 0;
+    /* The DARTs of the encoders left off, disabled after the walk: that moves the nodes. */
+    u32 darts[AVE_MAX_ENCODERS * 8];
+    int ndarts = 0;
 
     for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
         char adt_buf[40], dart[48];
@@ -5962,13 +6047,22 @@ static int dt_set_ave_dapf(void)
         if (dapf_programmed(dart) || (!dapf_failed(dart) && dapf_init(dart, 3) >= 0))
             continue;
         /* Node offsets survive reopening the packed tree in place. */
-        if ((!edited && fdt_open_into(dt, dt, dt_bufsize)) ||
-            fdt_setprop_string(dt, node, "status", "disabled"))
+        if (!edited && fdt_open_into(dt, dt, dt_bufsize))
+            return -1;
+        u32 own[8];
+        int n = dt_ave_darts(node, own, ARRAY_SIZE(own));
+        for (int i = 0; i < n && ndarts < (int)ARRAY_SIZE(darts); i++)
+            darts[ndarts++] = own[i];
+        if (n < 0)
+            printf("FDT: AVE %s: its DARTs cannot be listed, left as they are\n", adt_path);
+        if (fdt_setprop_string(dt, node, "status", "disabled"))
             return -1;
         edited = true;
         off++;
         printf("FDT: AVE %s disabled: its DART filter %s cannot be programmed\n", adt_path, dart);
     }
+    if (dt_ave_disable_darts(darts, ndarts))
+        return -1;
     if (edited && fdt_pack(dt))
         return -1;
     return off;
@@ -5994,6 +6088,9 @@ static int dt_set_ave_dapf(void)
 static const char *const ane_compatibles[] = {
     "apple,t6030-ane", "apple,t6031-ane", "apple,t6041-ane", "apple,t6050-ane",
     "apple,t8122-ane", "apple,t8132-ane", "apple,t8140-ane", "apple,t8142-ane",
+#ifdef ESP_STAGE2
+    "apple,t8152-ane",
+#endif
 };
 
 static int dt_ane_fill_region(int resv, uint32_t phandle, const char *kind, u64 phys, u64 size)
@@ -7067,6 +7164,154 @@ static int dt_reserve_dcpext_firmware(bool enable)
     }
 
     return 0;
+}
+
+/*
+ * A display block whose ADT describes external display processors (an iop-dcpextN-nub) but no
+ * internal one: no /arm-io/dcp and no /arm-io/disp0, as on the M3 Ultra Mac Studio (J575D, whose
+ * displays are dcpext0..7). Keyed on the ADT's shape, not on a board or chip.
+ */
+static bool adt_dcpext_only(void)
+{
+    if (adt_path_offset(adt, "/arm-io/dcp") >= 0 || adt_path_offset(adt, "/arm-io/disp0") >= 0)
+        return false;
+    for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
+        char path[48];
+        snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", dcpext_aliases[n], dcpext_aliases[n]);
+        if (adt_path_offset(adt, path) >= 0)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * The DCP images a dcpext-only block may run, by OS firmware. Without an internal display
+ * handoff nothing has pinned the image, so each processor's own nub must name one of these:
+ * T6031's image (t603xdcp), which macOS 27.2 (26B123) also loads for the T6032's dcpexts.
+ */
+static const struct {
+    enum fw_version os_fw;
+    const char *uuid;
+} dcpext_only_images[] = {
+    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9E"},
+};
+
+/*
+ * dcpext-only: reserve the firmware of the external processor at @alias for the kernel's gate
+ * when iBoot loaded it (pre-loaded on its nub), its first segment is the text, and its nub's
+ * uuid is a known image for this OS firmware (dcpext_only_images[]). This takes the place of the
+ * internal handoff the T6031 laptops need (dt_t6031_dcpext_armed()): there is no internal DCP
+ * whose image could be shared. Same config line as T6031 (the nodes are apple,t6031-dcpext):
+ * chosen.aurora,t6031-dcpext=1 arms, any other value turns it off, and without a line it is on
+ * unless a config line was lost.
+ */
+static bool dt_dcpext_only_armed(const char *alias)
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int len = 0;
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t6031-dcpext", &len);
+    char path[48];
+    u64 phys;
+    u32 size, plen = 0;
+    const char *uuid;
+    bool known = false;
+
+    snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+    int nub = adt_path_offset(adt, path);
+    if (nub < 0 || !adt_getprop(adt, nub, "pre-loaded", &plen) ||
+        !adt_nub_first_segment(path, &phys, &size, &uuid))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(dcpext_only_images); i++)
+        if (os_firmware.version == dcpext_only_images[i].os_fw &&
+            !strcmp(uuid, dcpext_only_images[i].uuid))
+            known = true;
+    if (!known) {
+        printf("FDT: '%s' runs DCP image %s, not one known for OS firmware %s\n", alias, uuid,
+               os_firmware.string);
+        return false;
+    }
+    if (opt)
+        return len == 2 && opt[0] == '1' && opt[1] == '\0';
+    return !chosen_lost;
+}
+
+/* One dcpext-only processor, in its own transaction: its image's uuid, then its firmware. */
+static int dt_reserve_dcpext_only_one(unsigned int n)
+{
+    if (n >= ARRAY_SIZE(dcpext_aliases))
+        return -1;
+    const char *alias = dcpext_aliases[n];
+    char path[48];
+    u32 len = 0;
+
+    snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+    int nub = adt_path_offset(adt, path);
+    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+    int node = fdt_path_offset(dt, alias);
+    if (!uuid || len != 37 || uuid[len - 1] || node < 0 ||
+        fdt_setprop_string(dt, node, "apple,firmware-uuid", uuid))
+        return -1;
+    return dt_reserve_dcpext_ready(n, T6031_DCPEXT_READY, true);
+}
+
+/*
+ * dcpext-only display block (adt_dcpext_only()): each external processor the ADT and the device
+ * tree describe (a disabled apple,t6031-dcpext node at its alias) is reserved for the kernel's
+ * gate on its own, as dt_reserve_dcpext_firmware() does for T6031 beside the internal panel, but
+ * with the image's uuid and segments from its own iop-dcpextN-nub instead of the internal
+ * handoff's: firmware memory and its DART mappings (dt_dcpext_inherited_darts(),
+ * dt_t8122_dcpext_reserve(), segments shared between processors reserved once),
+ * apple,firmware-uuid/-version/-compat and apple,t6031-dcpext-firmware-ready. A previous promise
+ * is withdrawn first, on every described node, even one whose nub is missing. The nodes stay
+ * disabled: the kernel decides.
+ */
+static void dt_reserve_dcpext_only(void)
+{
+    if (!adt_dcpext_only())
+        return;
+    for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
+        const char *alias = dcpext_aliases[n];
+        char path[48];
+        int len = 0;
+
+        snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+        int node = fdt_path_offset(dt, alias);
+        if (node < 0) {
+            if (adt_path_offset(adt, path) >= 0)
+                printf("FDT: '%s' is not in the device tree; firmware not reserved\n", alias);
+            continue;
+        }
+        /* Withdraw any earlier promise first, also for a node whose nub is missing. */
+        int ret = fdt_delprop(dt, node, T6031_DCPEXT_READY);
+        if (ret && ret != -FDT_ERR_NOTFOUND) {
+            printf("FDT: cannot clear the '%s' firmware marker\n", alias);
+            continue;
+        }
+        if (adt_path_offset(adt, path) < 0) {
+            if (!ret)
+                printf("FDT: '%s' has no nub in the ADT; firmware marker withdrawn\n", alias);
+            continue;
+        }
+        node = fdt_path_offset(dt, alias);
+        const char *status = fdt_getprop(dt, node, "status", &len);
+        if (!status || len != sizeof("disabled") || strcmp(status, "disabled") ||
+            fdt_node_check_compatible(dt, node, "apple,t6031-dcpext")) {
+            printf("FDT: '%s' is not a disabled apple,t6031-dcpext; firmware not reserved\n",
+                   alias);
+            continue;
+        }
+        if (!dt_dcpext_only_armed(alias)) {
+            printf("FDT: '%s' firmware not reserved (no internal DCP: needs a pre-loaded, known "
+                   "image on its nub, and chosen.aurora,t6031-dcpext=1 or no config line); "
+                   "kernel gate remains closed\n",
+                   alias);
+            continue;
+        }
+        if (dt_display_transaction(dt_reserve_dcpext_only_one, n))
+            printf("FDT: '%s' firmware not ready; kernel gate remains closed\n", alias);
+        else
+            printf("FDT: '%s' firmware reserved (dcpext-only), left to the kernel\n", alias);
+    }
 }
 
 static struct disp_mapping disp_reserved_regions_t8103[] = {
@@ -11009,8 +11254,11 @@ static int dt_set_display(void)
          * profile, chosen.aurora,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
-        if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-            !fdt_node_check_compatible(dt, 0, "apple,t6031"))
+        /* An ADT without an internal DCP (dcpext only) has no handoff to share an image with. */
+        if (adt_dcpext_only())
+            dt_reserve_dcpext_only();
+        else if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
+                 !fdt_node_check_compatible(dt, 0, "apple,t6031"))
             dt_reserve_dcpext_firmware(false);
         return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6040")) {
@@ -11028,16 +11276,15 @@ static int dt_set_display(void)
         return dt_set_display_handoff(dt);
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6032")) {
         /*
-         * T6032 (J575D): refused until the handoff's firmware ABI exists. The missing pieces:
-         * a dcp6 display-gate profile for T6032 pinned to this OS firmware (27.0/27.0.1,
-         * mBoot-20457.1.29) in kboot_display_handoff.c, and a kernel side T6032 ABI; the 27.0.1
-         * ADT also has no dcp/disp0 processor at all (the Studio's displays are dcpext0..7), so
-         * the T6031 profile cannot be reused as is. Nothing is enabled by default.
+         * T6032 (J575D): the ADT has no dcp/disp0 processor at all (the Studio's displays are
+         * dcpext0..7), so there is no internal display handoff. The external processors take
+         * the dcpext-only path (dt_reserve_dcpext_only(), keyed on that ADT shape): each one's
+         * firmware is reserved for the kernel's gate from its own iop-dcpextN-nub. Nothing is
+         * enabled here.
          */
-        printf("FDT: T6032: display handoff refused: no T6032 dcp6 display-gate profile for this "
-               "OS firmware (%s) or kernel ABI exists yet; the ADT also has no dcp/disp0 "
-               "(displays are dcpext0..7)\n",
-               os_firmware.string);
+        printf("FDT: T6032: no internal display handoff (the ADT has no dcp/disp0; displays are "
+               "dcpext0..7)\n");
+        dt_reserve_dcpext_only();
         return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6050")) {
         /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel,
@@ -15394,6 +15641,21 @@ static int dt_reserve_t8152_dcp_segments(const char *path, u64 dram, u64 size)
  * and beyond /chosen only the CPUs, MAC addresses, the second framebuffer and
  * the memory map are filled in here.
  */
+/* The apple,t8152-dcp-iboot node whose coprocessor registers start at @coproc. */
+static int dt_t8152_dcp_node(u64 coproc)
+{
+    int node = -1;
+
+    while ((node = fdt_node_offset_by_compatible(dt, node, "apple,t8152-dcp-iboot")) >= 0) {
+        int len, parent = fdt_parent_offset(dt, node);
+        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+        if (reg && len >= 16 && parent >= 0 && fdt_address_cells(dt, parent) == 2 &&
+            fdt_size_cells(dt, parent) == 2 && fdt64_ld(reg) == coproc)
+            return node;
+    }
+    return -1;
+}
+
 static int dt_set_display_t8152(void)
 {
     u64 dram, size;
@@ -15413,23 +15675,28 @@ static int dt_set_display_t8152(void)
         fdt_add_mem_rsv(dt, ALIGN_DOWN(fb, SZ_16K),
                         ALIGN_UP(fb + stride * height, SZ_16K) - ALIGN_DOWN(fb, SZ_16K)))
         bail("FDT: invalid T8152 framebuffer reservation\n");
+
+    /*
+     * Publish apple,afk-active-endpoints = <0> on the main DCP (and on dcpext0
+     * when aura drove a second display) so apple_dcpib knows this loader ran
+     * the T8152 AFK hand-off; dt_set_live_afk_t8152() overwrites it if any
+     * endpoint stayed running.
+     */
+    static const char *const handoff_paths[] = {"/arm-io/dcp", "/arm-io/dcpext0"};
+    for (size_t i = 0; i < ARRAY_SIZE(handoff_paths); i++) {
+        if (i == 1 && !display_second_attempted())
+            continue;
+        u64 coproc;
+        if (adt_path_offset_trace(adt, handoff_paths[i], trace) < 0 ||
+            adt_get_reg(adt, trace, "reg", 0, &coproc, NULL) < 0)
+            continue;
+        int node = dt_t8152_dcp_node(coproc);
+        if (node >= 0 && fdt_setprop_u32(dt, node, "apple,afk-active-endpoints", 0))
+            bail("FDT: couldn't report %s's AFK endpoint handoff\n", handoff_paths[i]);
+    }
+
     printf("FDT: retained live T8152 DCP firmware, VRAM and framebuffer\n");
     return 0;
-}
-
-/* The apple,t8152-dcp-iboot node whose coprocessor registers start at @coproc. */
-static int dt_t8152_dcp_node(u64 coproc)
-{
-    int node = -1;
-
-    while ((node = fdt_node_offset_by_compatible(dt, node, "apple,t8152-dcp-iboot")) >= 0) {
-        int len, parent = fdt_parent_offset(dt, node);
-        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-        if (reg && len >= 16 && parent >= 0 && fdt_address_cells(dt, parent) == 2 &&
-            fdt_size_cells(dt, parent) == 2 && fdt64_ld(reg) == coproc)
-            return node;
-    }
-    return -1;
 }
 
 /*
@@ -15695,6 +15962,8 @@ static int dt_prepare_t8152(void)
     dt_set_pmp_t8152();
     dt_set_isp_adt_t8152();
     dt_set_gpu_perf_states_t8152(dt);
+    if (dt_set_clpc_low_power())
+        return -1;
     if (dt_set_cpus())
         return -1;
     if (dt_set_mac_addresses())
@@ -15727,6 +15996,10 @@ static int dt_prepare_t8152(void)
      */
     if (dt_set_sep())
         return -1;
+#ifdef ESP_STAGE2
+    if (dt_set_ane_firmware())
+        return -1;
+#endif
     /*
      * SIO preloaded firmware segments and high-window parameter tables, before dt_set_memory() so
      * top_of_memory_alloc() carves the table pages out of /memory. Fail-soft: a tree without an

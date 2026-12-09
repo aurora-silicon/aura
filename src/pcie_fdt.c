@@ -16,8 +16,8 @@
  * Boards with the J713's radio port: /amfm/function-reg_on is the same
  * pKW4("gP13", 0x800000) action and the radio is the only enabled endpoint
  * behind the built-in controller. The J715 shares the J713's board; the J604
- * ADT matches, and its SD reader port stays disabled in its tree. The J773g
- * is left out: its Ethernet shares the controller.
+ * ADT matches; its SD card reader is an ordinary port (pcie_fdt_ordinary_port()).
+ * The J773g is left out: its Ethernet shares the controller.
  */
 bool pcie_radio_board_fdt(void *dt)
 {
@@ -163,6 +163,27 @@ static int pcie_fdt_bypass_sid(void *dt, int host, u8 sid, u8 *bypass)
     return 0;
 }
 
+/*
+ * A port of a host that carries the managed radio contract, whose own DART
+ * does not: an ordinary port the OS brings up by itself, like the J604's SD
+ * card reader on dart-apcie2 (bindings: the radio DART and the PCI host both
+ * describe the managed streams). Its rail and DART are not the radio's and
+ * stay the OS's: no rail action, no bypass. A port whose mapping cannot be
+ * resolved is not treated as ordinary.
+ */
+static bool pcie_fdt_ordinary_port(void *dt, int host, int port)
+{
+    u32 phandle;
+    u8 sid;
+
+    if (!fdt_getprop(dt, host, "apple,managed-sids", NULL) ||
+        pcie_fdt_resolve_iommu(dt, host, port, &phandle, &sid))
+        return false;
+
+    int dart = fdt_node_offset_by_phandle(dt, phandle);
+    return dart >= 0 && !fdt_getprop(dt, dart, "apple,managed-sids", NULL);
+}
+
 static bool pcie_fdt_t8132_port(void *dt, int host, int port, u32 *phandle, u8 *bypass)
 {
     u8 sid;
@@ -242,8 +263,14 @@ int pcie_prepare_fdt(void *dt)
             u32 phandle;
             u8 sid;
 
-            if (!pcie_fdt_node_enabled(dt, port) ||
-                !pcie_fdt_t8132_port(dt, host, port, &phandle, &sid))
+            if (!pcie_fdt_node_enabled(dt, port))
+                continue;
+            if (pcie_fdt_ordinary_port(dt, host, port)) {
+                printf("pcie: %s is an ordinary port; its rail stays the OS's\n",
+                       fdt_get_name(dt, port, NULL));
+                continue;
+            }
+            if (!pcie_fdt_t8132_port(dt, host, port, &phandle, &sid))
                 continue;
 
             int ret = pcie_fdt_enable_pwren(dt, port);
@@ -274,7 +301,8 @@ int pcie_handoff_fdt(void *dt)
             u32 phandle;
             u8 sid;
 
-            if (!pcie_fdt_node_enabled(dt, port) || !fdt_getprop(dt, port, "pwren-gpios", NULL))
+            if (!pcie_fdt_node_enabled(dt, port) || !fdt_getprop(dt, port, "pwren-gpios", NULL) ||
+                pcie_fdt_ordinary_port(dt, host, port))
                 continue;
             if (!pcie_fdt_t8132_port(dt, host, port, &phandle, &sid)) {
                 printf("pcie: cannot resolve IOMMU mapping for described port %s\n",

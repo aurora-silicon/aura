@@ -117,6 +117,14 @@ Stage 2 started with a live ANS session from Stage 1 skips it too. A debugusb
 boot with a reader attached therefore takes 15 seconds longer when no host
 claims the window. Without the flag nothing changes.
 
+This is for lab Macs only. Nobody authenticates the host: anyone with a USB-C
+cable and a second Mac can send the VDM, read the console and take the proxy,
+which can read and write memory and the internal disk before the OS starts.
+A Stage 2 built with the flag opens the window behind any Stage 1 that did not
+offer one, a release Stage 1 included, as long as no stage enforces. No
+distribution builds with it. Leave it out of any Stage 2 for a Mac other people
+can reach.
+
 ## The debug UART is the OS console on debug boots only
 
 The Apple device trees set `/chosen/stdout-path = "serial0"`: the Samsung UART
