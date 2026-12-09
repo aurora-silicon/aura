@@ -26,6 +26,7 @@
 #include "hv_platform.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "memory.h"
 #include "mtp_handoff.h"
@@ -1579,10 +1580,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
-    size_t adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
+    size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
     void *guest_adt = (void *)cursor;
-    cursor += adt_size;
+    cursor += adt_cap;
     cursor = ALIGN_UP(cursor, 64UL << 10);
     void *mu_base = (void *)cursor;
     cursor += ALIGN_UP(mu_size, SZ_16K);
@@ -1596,8 +1598,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
 
-    memset(guest_adt, 0, adt_size);
+    memset(guest_adt, 0, adt_cap);
     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
+    if (chip_id == T8142) {
+        struct windows_gpu_fw gpu_fw;
+        if (hv_windows_gpu_fw_measure(&gpu_fw) &&
+            !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
+            printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+        }
+    }
     memcpy(mu_base, mu_image, mu_size);
 
     *guest_ba = cur_boot_args;
@@ -1605,9 +1615,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     guest_ba->virt_base = cur_boot_args.virt_base + (guest_phys_base - cur_boot_args.phys_base);
     guest_ba->mem_size = mem_top - guest_phys_base;
     guest_ba->devtree = (void *)((u64)guest_adt - guest_ba->phys_base + guest_ba->virt_base);
+    guest_ba->devtree_size = guest_adt_size;
     guest_ba->top_of_kernel_data = ALIGN_UP(cursor, SZ_16K);
 
-    dc_civac_range(guest_adt, adt_size);
+    dc_civac_range(guest_adt, adt_cap);
     dc_civac_range(mu_base, ALIGN_UP(mu_size, SZ_16K));
     dc_civac_range(guest_ba, ALIGN_UP(sizeof(*guest_ba), SZ_16K));
     sysop("dsb sy");
