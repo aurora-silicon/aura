@@ -3266,6 +3266,7 @@ struct g17_soc {
     const char *name;             /* for the log */
     bool firmware_data;           /* also hand over gfx-data/gfx1-data (the firmware __DATA) */
     bool data_span;               /* gfx-data..gfx1-data end as /reserved-memory/gpu-fw-data */
+    bool fw_text;                 /* gfx-asc + gfx1-asc __TEXT as /reserved-memory/fw-text */
     bool (*firmware_known)(void); /* when true, /chosen gets firmware_profile_prop */
     const char *firmware_profile_prop;
     const char *firmware_profile;
@@ -3276,6 +3277,7 @@ static const struct g17_soc g17_soc_t8140 = {
     .adt_compat = "gpu,t8140",
     .name = "T8140",
     .data_span = true,
+    .fw_text = true,
 };
 
 /*
@@ -3592,6 +3594,9 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
         goto disable;
     /* After the UAT regions, which it must not overlap */
     if (soc->data_span && g17_set_data_span(dt, sgx))
+        goto disable;
+    /* Linux identifies the loaded build from the TEXT span; a DT without the node is left alone. */
+    if (soc->fw_text && g17_set_fw_text(dt))
         goto disable;
 
     if (soc->firmware_known) {
