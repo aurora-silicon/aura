@@ -21,6 +21,7 @@
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
 #include "hv_cppc.h"
+#include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
@@ -1346,8 +1347,12 @@ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, boo
         return true;
     }
     if (off == 0x20) { /* UTXH */
-        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)(*val & 0xff);
+        u8 c = (u8)(*val & 0xff);
+        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)c;
         standalone_uart_total++;
+#ifdef ESP_STAGE2
+        hv_logstrip_guest_putc(c);
+#endif
     }
     return true;
 }
@@ -1640,6 +1645,9 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     printf("HV: standalone Windows Aura booting Mu at %p (guest RAM [0x%lx, 0x%lx), boot_args=%p, "
            "size=0x%lx)\n",
            mu_base, guest_phys_base, mem_top, guest_ba, mu_size);
+#ifdef ESP_STAGE2
+    hv_logstrip_start();
+#endif
     int ret = hv_start(mu_base, regs);
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
     fb_set_active(true);

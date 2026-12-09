@@ -6,6 +6,7 @@
 #include "fb_capture.h"
 #include "guest_diag.h"
 #include "hv_fatal.h"
+#include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_scanout.h"
 #include "malloc.h"
@@ -437,6 +438,11 @@ static char hv_fb_banner_lines[3][160];
 
 static void hv_fb_stamp_banner_scanout(void);
 
+#define HV_FB_LOGSTRIP_ROWS  16
+#define HV_FB_LOGSTRIP_PITCH 34
+static u32 hv_fb_logstrip_top(void);
+static void hv_fb_stamp_logstrip_scanout(void);
+
 void hv_fb_convert_slice(u32 lines)
 {
     /* G6-S: while flips own the panel the scanout holds frames, not the shadow. */
@@ -490,6 +496,8 @@ void hv_fb_convert_slice(u32 lines)
     }
     if (hv_fb_banner_active && start < 128)
         hv_fb_stamp_banner_scanout();
+    if (end > hv_fb_logstrip_top())
+        hv_fb_stamp_logstrip_scanout();
     hv_fatal_fb_end();
 
     u64 t2 = hv_host_counter();
@@ -659,6 +667,58 @@ static void hv_fb_stamp_banner_scanout(void)
     hv_fb_draw_text_row_scanout(8, hv_fb_banner_lines[0]);
     hv_fb_draw_text_row_scanout(46, hv_fb_banner_lines[1]);
     hv_fb_draw_text_row_scanout(84, hv_fb_banner_lines[2]);
+}
+
+static u32 hv_fb_logstrip_top(void)
+{
+    u32 h = HV_FB_LOGSTRIP_ROWS * HV_FB_LOGSTRIP_PITCH + 12;
+    return hv_fb_height > h + 128 ? hv_fb_height - h : ~0U;
+}
+
+/* hv_logstrip.h: the last hypervisor and guest-serial lines over the bottom of the panel. */
+static void hv_fb_stamp_logstrip_scanout(void)
+{
+    static char rows[HV_FB_LOGSTRIP_ROWS][HV_LOGSTRIP_COLS + 1];
+    static DECLARE_SPINLOCK(strip_lock);
+    u32 top = hv_fb_logstrip_top();
+    if (!hv_fb_scanout || !hv_fb_stride_px || top == ~0U || !hv_logstrip_visible())
+        return;
+    spin_lock(&strip_lock);
+    u32 n = hv_logstrip_snapshot(rows, HV_FB_LOGSTRIP_ROWS);
+    for (u32 y = top; y < hv_fb_height; y++) {
+        u32 *row = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
+        for (u32 x = 0; x < hv_fb_stride_px; x++)
+            row[x] = 0x04040140U;
+    }
+    for (u32 i = 0; i < n; i++)
+        hv_fb_draw_text_row_scanout(top + 6 + i * HV_FB_LOGSTRIP_PITCH, rows[i]);
+    spin_unlock(&strip_lock);
+}
+
+void hv_fb_logstrip_refresh(void)
+{
+    if (!hv_fb_scanout)
+        return;
+    hv_fb_stamp_logstrip_scanout();
+    sysop("dsb sy");
+}
+
+void hv_fb_logstrip_fatal(u32 seconds)
+{
+    if (!hv_fb_scanout)
+        return;
+    hv_logstrip_force();
+    hv_fb_stamp_logstrip_scanout();
+    sysop("dsb sy");
+    /* A guest restart: the strip stays drawn for the steps that follow, without the hold. */
+    if (hv_logstrip_exit_was_clean())
+        return;
+    /* Long enough to photograph; the strip is redrawn as later lines arrive. */
+    for (u32 i = 0; i < seconds * 4; i++) {
+        udelay(250000);
+        hv_fb_stamp_logstrip_scanout();
+        sysop("dsb sy");
+    }
 }
 
 void hv_fb_draw_bugcheck_banner(const char *line1, const char *line2, const char *line3)
