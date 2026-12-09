@@ -1447,14 +1447,15 @@ class HV(Reloadable):
         xinfo = self.iface.readstruct(ctx.data, XferExcInfo)
 
         if self.xfer_dev is None:
-            status, result = ST_NODEV, 0
+            status, result, file_size = ST_NODEV, 0, 0
         else:
-            status, result = self.xfer_dev.dispatch(
+            status, result, file_size = self.xfer_dev.dispatch_ex(
                 self.xfer_transport, xinfo.cmd, xinfo.tag, xinfo.off, xinfo.length,
-                xinfo.win_phys, xinfo.win_size, xinfo.name_phys)
+                xinfo.win_phys, xinfo.win_size, xinfo.name_phys, xinfo.foff)
 
         xinfo.status = status
         xinfo.result = result
+        xinfo.file_size = file_size
         self.iface.writemem(ctx.data, XferExcInfo.build(xinfo))
         self.p.exit(EXC_RET.HANDLED)
 
@@ -1776,7 +1777,7 @@ class HV(Reloadable):
                    self.adt["/chosen"].chip_id not in (0x8142, 0x8152, 0x6031, 0x6034)) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
-                  self.windows_usb not in ("disabled", "j813-v1", "j516c-v1", "j514s-v1") or
+                  self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1", "j514s-v1") or
                   self.windows_input != "off" or self.windows_scanout):
                 raise ValueError("guest RAM window, IPI mode, GIC cpuif, the AHCI disk, USB "
                                  "passthrough and the input device are T8152 options")
@@ -1798,7 +1799,7 @@ class HV(Reloadable):
                                      "CPU interface")
                 if self.windows_framebuffer != "bgra-shadow":
                     raise ValueError("T8152 scanout: flips need the BGRA shadow framebuffer")
-            if self.windows_usb not in ("disabled", "j813-v1", "j516c-v1", "j514s-v1"):
+            if self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1", "j514s-v1"):
                 from ..windows import parse_windows_usb
                 if not parse_windows_usb(self.windows_usb):
                     raise ValueError("windows_usb must be disabled or name drd1/drd3")
@@ -1874,7 +1875,7 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CDC
                 if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
-                if self.windows_cpufreq in ("j813-manual-v1", "j516c-boot-v1"):
+                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
                     flags |= CONFIG_TSO
@@ -1899,7 +1900,7 @@ class HV(Reloadable):
                 if self.windows_ahci is not None:
                     from ..windows import CONFIG_T8152_AHCI
                     flags |= CONFIG_T8152_AHCI
-                if self.windows_usb not in ("disabled", "j813-v1", "j516c-v1", "j514s-v1"):
+                if self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1", "j514s-v1"):
                     from ..windows import CONFIG_T8152_USB
                     flags |= CONFIG_T8152_USB
                 if self.windows_input != "off":
@@ -2192,8 +2193,8 @@ class HV(Reloadable):
         import re
         from ..windows import (USB_DISABLED_PROPERTY, USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
                                parse_windows_usb, usb_port_mask)
-        if self.windows_usb in ("j813-v1", "j516c-v1", "j514s-v1"):
-            # J813/J516c keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
+        if self.windows_usb in ("j813-v1", "j815-v1", "j516c-v1", "j514s-v1"):
+            # J813/J815/J516c/J514s keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
             # (the proxy port itself is stripped below in setup_adt() via self.iodev - IODEV.USB0).
             chosen = self.adt["/chosen"]
             for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
@@ -2393,6 +2394,39 @@ class HV(Reloadable):
         chosen._properties[AHCI_PROPERTY] = value
         chosen._types[AHCI_PROPERTY] = (Bytes(len(value)), False)
 
+    def _publish_windows_gpu_fw(self, chosen):
+        """Measure T8142 gfx-asc + gfx1-asc __TEXT and publish /chosen/aura,windows-gpu-fw-v1."""
+        from ..windows import GPU_FW_BYTES, GPU_FW_PROPERTY, measure_t8142_gpu_fw
+        chosen._properties.pop(GPU_FW_PROPERTY, None)
+        chosen._types.pop(GPU_FW_PROPERTY, None)
+        self.windows_gpu_fw = None
+        if chosen.chip_id != 0x8142:
+            return
+        readmem = getattr(self.iface, "readmem", None)
+        if not callable(readmem):
+            return
+        cached = getattr(self.iface, "_aura_windows_gpu_fw", None)
+        if cached is None:
+            try:
+                cached = measure_t8142_gpu_fw(self.adt, readmem)
+            except Exception as err:
+                print(f"HV: GPU firmware measurement skipped: {err}")
+                return
+            if cached is None:
+                return
+            try:
+                setattr(self.iface, "_aura_windows_gpu_fw", cached)
+            except AttributeError:
+                pass
+            blob, receipt = cached
+            print(f"HV: GPU firmware __TEXT {receipt['text_phys']:#x}+{receipt['text_size']:#x} "
+                  f"build {receipt['build']:#x}, digest {receipt['sha256']}")
+        else:
+            blob, receipt = cached
+        chosen._properties[GPU_FW_PROPERTY] = blob
+        chosen._types[GPU_FW_PROPERTY] = (Bytes(GPU_FW_BYTES), False)
+        self.windows_gpu_fw = receipt
+
     def setup_adt(self):
         if self.windows:
             self._strip_windows_usb_nodes()
@@ -2404,7 +2438,7 @@ class HV(Reloadable):
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
             opp_tables = None
-            if self.windows_cpufreq == "j813-manual-v1":
+            if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1"):
                 if "/arm-io/pmgr" not in self.adt:
                     raise ValueError("CPU frequency handoff requires the J813 PMGR node")
                 pmgr = self.adt["/arm-io/pmgr"]
@@ -2445,11 +2479,17 @@ class HV(Reloadable):
                     raise ValueError("N1 handoff profile j804-v1 requires the J804 target")
                 chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
                 chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
+            elif self.windows_n1 in ("j815-v1", "j815-acquire-v1"):
+                if chosen.chip_id != 0x8142 or self.adt.model != "Mac17,4":
+                    raise ValueError("N1 handoff requires the J815 target")
+                chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
+                chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
             elif self.windows_n1 == "disabled":
                 chosen._properties.pop(N1_PROPERTY, None)
                 chosen._types.pop(N1_PROPERTY, None)
             else:
                 raise ValueError("Unsupported N1 handoff profile")
+            self._publish_windows_gpu_fw(chosen)
         self.adt["product"].product_name += " on aura hypervisor"
         self.adt["product"].product_description += " on aura hypervisor"
         if self.emulate_sprr:

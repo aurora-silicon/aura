@@ -88,6 +88,7 @@ MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_SIZE = 0x200000
 MTP_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
+    "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
@@ -102,10 +103,37 @@ N1_BYTES = 128
 CPUFREQ_PROPERTY = "aura,windows-cpufreq-v1"
 # Mu Docs/j813-unified-display-marker.md: 4 bytes, LE 1 selects unified GPU+panel device.
 UNIFIED_DISPLAY_PROPERTY = "aura,windows-unified-display-v1"
+# docs/windows-gpu-fw.md: 48 bytes (<IIQ32s): build, text_size, text_phys, SHA-256 digest.
+GPU_FW_PROPERTY = "aura,windows-gpu-fw-v1"
+GPU_FW_BYTES = 48
+GPU_FW_MAX_TEXT_SIZE = 16 << 20
+T8142_GPU_FW_26B123 = 0x0026B123
+T8142_GPU_FW_BUILDS = (
+    {
+        "build": T8142_GPU_FW_26B123,
+        "text_size": 0x9C000,
+        "entropy": ((0x49D54, 0x49E37), (0x997E4, 0x998C7)),
+        "fill": (
+            (0x224, 4),
+            (0x23C, 8),
+            (0x49614, 0x740),
+            (0x49D54, 0x231),
+            (0x50224, 4),
+            (0x5023C, 8),
+            (0x990A4, 0x740),
+            (0x997E4, 0x231),
+        ),
+        "sha256": bytes.fromhex(
+            "e3ab327b731bf2f1749b04441f5cb5abfc23f341c399728e2cb46f68b17a39b9"
+        ),
+    },
+)
 UNIFIED_DISPLAY_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
+    "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
 }
+T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
 PROXY_HEAP_SIZE = 128 * 1024 * 1024
 N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
@@ -163,7 +191,7 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
     if n1 != "disabled":
         require(value & N1_HANDOFF, "resident lacks the N1 handoff producer")
-    if n1 == "j813-acquire-v1":
+    if n1 in ("j813-acquire-v1", "j815-acquire-v1"):
         require(value & N1_ACQUIRE, "resident lacks explicit whole-N1 acquisition")
     if reserved_memory:
         require(value & MEMORY_PREFLIGHT, "resident lacks read-only memory reservation preflight")
@@ -424,12 +452,16 @@ def plan_profile(filename):
     if usb == "passthrough-adt":
         usb = {
             (0x8142, "Mac17,3"): "j813-v1",
+            (0x8142, "Mac17,4"): "j815-v1",
             (0x6031, "Mac15,9"): "j516c-v1",
             (0x6030, "Mac15,6"): "j514s-v1",
         }.get((chip, model), usb)
     if usb == "j813-v1":
         require(chip == 0x8142 and model == "Mac17,3",
                 "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
+    elif usb == "j815-v1":
+        require(chip == 0x8142 and model == "Mac17,4",
+                "j815-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,4")
     elif usb == "j516c-v1":
         require(chip == 0x6031 and model == "Mac15,9",
                 "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
@@ -438,14 +470,19 @@ def plan_profile(filename):
                 "j514s-v1 USB-C/USB4 handoff requires chip 0x6030 and model Mac15,6")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j516c-v1, or j514s-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j815-v1, j516c-v1, or j514s-v1")
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
-    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1"), "unsupported N1 handoff profile")
-    require(n1 == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
-            "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
+    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1"),
+            "unsupported N1 handoff profile")
+    if n1 in ("j813-v1", "j813-acquire-v1"):
+        require(chip == 0x8142 and model == "Mac17,3",
+                "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
+    elif n1 in ("j815-v1", "j815-acquire-v1"):
+        require(chip == 0x8142 and model == "Mac17,4",
+                "J815 N1 handoff requires chip 0x8142 and model Mac17,4")
     mtp = profile.get("mtp", "disabled")
     if mtp == "rtkit-handoff":
         mtp = next((k for k, v in MTP_PROFILES.items()
@@ -458,10 +495,12 @@ def plan_profile(filename):
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
         cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1"}.get((chip, model), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
+    require(cpufreq != "j815-manual-v1" or (chip == 0x8142 and model == "Mac17,4"),
+            "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
     ecpu_boot_state = 0
@@ -471,8 +510,8 @@ def plan_profile(filename):
                 ECPU_HANDOFF_STATE <= ecpu_boot_state <= ECPU_LAST_STATE,
                 f"ecpu_boot_state must be an integer E command state "
                 f"{ECPU_HANDOFF_STATE}..{ECPU_LAST_STATE}")
-        require(chip == 0x8142 and model == "Mac17,3",
-                "ecpu_boot_state requires chip 0x8142 and model Mac17,3")
+        require(chip == 0x8142 and model in ("Mac17,3", "Mac17,4"),
+                "ecpu_boot_state requires chip 0x8142 and model Mac17,3 or Mac17,4")
         # Either cpufreq policy may accompany it. Mu 45087b59 double-frees the CPUF
         # SSDT when the j813-manual-v1 marker is absent (boot 145), so keep the marker;
         # AppleCpuFreq 0.2.0.3 then fails D0 on a raised E state after reads alone.
@@ -780,7 +819,7 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j516c-boot-v1"),
+    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
@@ -788,10 +827,16 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
         require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
                 "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
         return None
-    require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
-            "CPU frequency ownership requires the exact J813 target")
+    if policy == "j815-manual-v1":
+        require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),
+                "CPU frequency ownership requires the exact J815 target")
+    else:
+        require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
+                "CPU frequency ownership requires the exact J813 target")
     require(isinstance(opp_tables, (list, tuple)) and len(opp_tables) == 2,
             "CPU frequency handoff requires both firmware OPP tables")
+    # J815 shares J813's T8142 CPU OPP table; _require_opp_table() checks it
+    # against the firmware's own ADT OPP tables before admitting handoff.
     for table, expected in zip(opp_tables, J813_CPU_OPP_KHZ):
         _require_opp_table(table, expected)
     return struct.pack("<I", 1)
@@ -823,10 +868,101 @@ def ecpu_boot_state_khz(state, chip, board, model, e_table):
     """
     require(type(state) is int and ECPU_HANDOFF_STATE <= state <= ECPU_LAST_STATE,
             "unsupported E boot state")
-    require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
-            "the E boot state requires the exact J813 target")
+    require((chip, board, model) in T8142_AIR_TARGETS,
+            "the E boot state requires the exact J813 or J815 target")
+    # J815 reuses J813's E-cluster OPP ladder, verified against the firmware's own e_table.
     _require_opp_table(e_table, J813_CPU_OPP_KHZ[0])
     return J813_CPU_OPP_KHZ[0][state - ECPU_HANDOFF_STATE]
+
+
+def _gpu_fw_text_range(adt, path):
+    if path not in adt:
+        return None
+    node = adt[path]
+    seg_raw = node._properties.get("segment-ranges")
+    names = node._properties.get("segment-names")
+    if not isinstance(seg_raw, (bytes, bytearray)) or len(seg_raw) < 32 or len(seg_raw) % 32 != 0:
+        return None
+    if isinstance(names, str):
+        names_b = names.encode("ascii", errors="ignore")
+    elif isinstance(names, (bytes, bytearray)):
+        names_b = bytes(names)
+    else:
+        return None
+    if len(names_b) < 6 or names_b[:6] != b"__TEXT" or (len(names_b) > 6 and names_b[6] not in (0, ord(";"))):
+        return None
+    phys, _iova, _remap, size, _unk = struct.unpack_from("<QQQII", seg_raw, 0)
+    if not phys or not size or (phys & 0x3FFF):
+        return None
+    return phys, size
+
+
+def classify_t8142_gpu_fw(raw, builds=T8142_GPU_FW_BUILDS):
+    """Classify combined gfx-asc + gfx1-asc __TEXT bytes without mutating `raw`.
+
+    Returns `(build, digest_bytes)`:
+      - matched build != 0: normalized SHA-256 for that build
+      - unknown build == 0: raw unnormalized SHA-256 of `raw`
+    """
+    raw_bytes = bytes(raw)
+    text_size = len(raw_bytes)
+    raw_digest = hashlib.sha256(raw_bytes).digest()
+    tags = (b"GKTS", b"ECAP")
+    for entry in builds:
+        if entry["text_size"] != text_size:
+            continue
+        records_ok = True
+        for role_offsets in entry["entropy"]:
+            for tag, off in zip(tags, role_offsets):
+                if (off < 0 or off > text_size or text_size - off < 16 or
+                        raw_bytes[off:off + 4] != tag or
+                        raw_bytes[off + 4:off + 8] != b"\x08\x00\x00\x00"):
+                    records_ok = False
+                    break
+            if not records_ok:
+                break
+        if not records_ok:
+            continue
+        work = bytearray(raw_bytes)
+        for role_offsets in entry["entropy"]:
+            for off in role_offsets:
+                work[off + 8:off + 16] = b"\x00" * 8
+        for off, length in entry["fill"]:
+            if off >= 0 and length >= 0 and off <= text_size and length <= text_size - off:
+                work[off:off + length] = b"\x00" * length
+        cand = hashlib.sha256(work).digest()
+        if cand == entry["sha256"]:
+            return entry["build"], cand
+    return 0, raw_digest
+
+
+def measure_t8142_gpu_fw(adt, readmem, builds=T8142_GPU_FW_BUILDS):
+    """Read and classify contiguous T8142 gfx-asc + gfx1-asc __TEXT.
+
+    Returns `(blob_48_bytes, receipt_dict)` or `None` if ADT ranges are absent/invalid.
+    """
+    gfx = _gpu_fw_text_range(adt, "/arm-io/gfx-asc")
+    gfx1 = _gpu_fw_text_range(adt, "/arm-io/gfx1-asc")
+    if gfx is None or gfx1 is None:
+        return None
+    gfx_phys, gfx_size = gfx
+    gfx1_phys, gfx1_size = gfx1
+    total_size = gfx_size + gfx1_size
+    if gfx1_phys != gfx_phys + gfx_size or total_size > GPU_FW_MAX_TEXT_SIZE or total_size > 0xFFFFFFFF:
+        return None
+    raw = readmem(gfx_phys, total_size)
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != total_size:
+        return None
+    build, digest = classify_t8142_gpu_fw(raw, builds=builds)
+    blob = struct.pack("<IIQ32s", build, total_size, gfx_phys, digest)
+    assert len(blob) == GPU_FW_BYTES
+    receipt = {
+        "build": build,
+        "text_phys": gfx_phys,
+        "text_size": total_size,
+        "sha256": digest.hex(),
+    }
+    return blob, receipt
 
 
 def validate_n1_descriptor(descriptor):
@@ -838,6 +974,10 @@ def validate_n1_descriptor(descriptor):
                   0x100, 0x101, 0x102, 0):
         require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
         profile = "j813-v1"
+    elif header == (0x4831574e, 1, N1_BYTES, 7, 0x8142, 0x26, 0x32354776,
+                    0x100, 0x101, 0x102, 0):
+        require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
+        profile = "j815-v1"
     elif header == (0x4831574e, 1, N1_BYTES, 7, 0x8152, 0x22, 0x32354776,
                     0x100, 0x101, 0x102, 0):
         require(resources == N1_RESOURCES_J804, "N1 descriptor resource mismatch")
@@ -852,14 +992,17 @@ def validate_n1_descriptor(descriptor):
 def prepare_n1_handoff(hv):
     if hv.windows_n1 == "disabled":
         return None
-    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j804-v1") and hv.windows_initialized,
+    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1", "j804-v1") and
+            hv.windows_initialized,
             "N1 handoff requires successful Windows HV initialization")
     require(not hv.windows_n1_attempted, "N1 handoff cannot be retried; load a fresh Aura resident")
     hv.windows_n1_attempted = True
     address = hv.u.memalign(16, N1_BYTES)
     try:
         hv.iface.writemem(address, bytes(N1_BYTES))
-        producer = hv.p.hv_windows_acquire_n1 if hv.windows_n1 == "j813-acquire-v1" else hv.p.hv_windows_prepare_n1
+        producer = (hv.p.hv_windows_acquire_n1
+                    if hv.windows_n1 in ("j813-acquire-v1", "j815-acquire-v1")
+                    else hv.p.hv_windows_prepare_n1)
         result = producer(address, N1_BYTES)
         require(result == 0, f"N1 handoff producer failed: {result}; load a fresh Aura resident")
         descriptor = hv.iface.readmem(address, N1_BYTES)

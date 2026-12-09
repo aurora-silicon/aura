@@ -317,7 +317,9 @@ static bool windows_fabric_ready, windows_finish_attempted;
 int j813_n1_validate_windows(void)
 {
     struct j813_n1_regs r;
-    if (chip_id != T8142 || board_id != 0x24 || j813_n1_regs(&r))
+    /* Keep the explicit board allowlist even though callers run n1_identity()
+     * first so a future caller cannot silently bypass it. */
+    if (chip_id != T8142 || (board_id != 0x24 && board_id != 0x26) || j813_n1_regs(&r))
         return -1;
     return tunables_validate_local(APCIE, "apcie-phy-tunables", 0x40000) ||
                    tunables_validate_local(APCIE, "apcie-phy-ip-pll-tunables", 0x20000) ||

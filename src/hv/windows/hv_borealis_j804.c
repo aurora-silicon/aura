@@ -15,6 +15,7 @@
 #include "hv.h"
 #include "hv_audio_j804.h"
 #include "hv_ane_j804.h"
+#include "hv_avd_j804.h"
 #include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
 #include "hv_sdxc_j804.h"
@@ -109,6 +110,9 @@ static bool borealis_pmgr2_psd_hook(struct exc_info *ctx, u64 addr, u64 *val, bo
             /* ISP services 34..37 (0x2200..0x25FF) */
             if (hv_isp_j804_ready() && off >= 0x2200UL && off < 0x2600UL)
                 allowed = true;
+            /* AVD service 50 (0x3200..0x32FF) */
+            if (hv_avd_j804_ready() && off >= 0x3200UL && off < 0x3300UL)
+                allowed = true;
             /* AVE service 51 (0x3300..0x33FF) */
             if (hv_ave_j804_ready() && off >= 0x3300UL && off < 0x3400UL)
                 allowed = true;
@@ -202,6 +206,8 @@ bool hv_borealis_j804_media_caps_hvc(u64 regs[4])
         caps |= 8ULL;
     if (hv_ane_j804_ready())
         caps |= (1ULL << 4);
+    if (hv_avd_j804_ready())
+        caps |= (1ULL << 5);
     if (hv_ave_j804_ready())
         caps |= (1ULL << 6);
 
@@ -259,6 +265,9 @@ int hv_borealis_j804_prepare(void)
     if (hv_sdxc_j804_prepare() < 0)
         return -1;
 
+    if (hv_avd_j804_prepare() < 0)
+        return -1;
+
     if (hv_ave_j804_prepare() < 0)
         return -1;
 
@@ -283,7 +292,7 @@ int hv_borealis_j804_prepare(void)
         }
     }
 
-    if (hv_isp_j804_ready() || hv_ave_j804_ready() || hv_ane_j804_ready()) {
+    if (hv_isp_j804_ready() || hv_avd_j804_ready() || hv_ave_j804_ready() || hv_ane_j804_ready()) {
         if (hv_map_hook(J804_PMGR2_PSD_PAGE, borealis_pmgr2_psd_hook, J804_PMGR2_PSD_SIZE) < 0) {
             printf("HV: T8152: Borealis PMGR2 PSD hook failed at 0x%lx\n", J804_PMGR2_PSD_PAGE);
             return -1;
@@ -291,7 +300,7 @@ int hv_borealis_j804_prepare(void)
     }
 
     borealis_prepared = true;
-    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVE/ANE pass-through ready "
+    printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVD/AVE/ANE pass-through ready "
            "(PMGR hook 0x%lx+0x%lx)\n",
            J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
     return 0;

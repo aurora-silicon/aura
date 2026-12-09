@@ -47,6 +47,10 @@
 #define HV_XFER_REG_UWIN_LO   0x040 /* RW guest-supplied window base, low */
 #define HV_XFER_REG_UWIN_HI   0x044 /* RW guest-supplied window base, high */
 #define HV_XFER_REG_UWIN_SIZE 0x048 /* RW guest-supplied window size */
+#define HV_XFER_REG_FOFF_LO   0x050 /* RW 64-bit file offset for PREAD, low */
+#define HV_XFER_REG_FOFF_HI   0x054 /* RW 64-bit file offset for PREAD, high */
+#define HV_XFER_REG_SIZE_LO   0x058 /* RO 64-bit file size from OPEN_BLK, low */
+#define HV_XFER_REG_SIZE_HI   0x05c /* RO 64-bit file size from OPEN_BLK, high */
 #define HV_XFER_REG_NAME      0x080 /* RW 64-byte NUL-padded ASCII stream name */
 
 #define HV_XFER_ID      0x46585648 /* 'HVXF' little-endian */
@@ -61,6 +65,7 @@
 /* FEATURES bits */
 #define HV_XFER_FEAT_HOST       BIT(0) /* a host engine answered at least once */
 #define HV_XFER_FEAT_SET_WINDOW BIT(1) /* SET_WINDOW/RESET_WINDOW implemented */
+#define HV_XFER_FEAT_PREAD      BIT(2) /* OPEN_BLK/PREAD 64-bit random read implemented */
 
 /* Commands written to HV_XFER_REG_CMD. */
 #define HV_XFER_CMD_NOP          0
@@ -71,6 +76,8 @@
 #define HV_XFER_CMD_CLOSE        5 /* finish the stream (host commits the file) */
 #define HV_XFER_CMD_SET_WINDOW   6 /* bind the window to UWIN_* (EL2 only) */
 #define HV_XFER_CMD_RESET_WINDOW 7 /* rebind to the Aura-owned window (EL2 only) */
+#define HV_XFER_CMD_OPEN_BLK     8 /* open random-access read-only file (>4 GiB OK) */
+#define HV_XFER_CMD_PREAD        9 /* random-access read at FOFF into window[OFF..OFF+LEN) */
 
 /* TAG bit 31 selects the direction at OPEN time; the low bits are the id. */
 #define HV_XFER_TAG_WRITE   0x80000000u
@@ -105,7 +112,11 @@ struct hv_xfer_exc_info {
     u32 len;
     u32 result; /* host fills: bytes actually moved */
     s32 status; /* host fills: 0 = ok, anything else = declined */
+    u64 foff;      /* guest fills: 64-bit byte offset for PREAD */
+    u64 file_size; /* host fills: 64-bit file size for OPEN_BLK */
 } PACKED;
+
+u64 hv_xfer_doorbell_base(void);
 
 /*
  * Map a bulk channel with its doorbell at `base` (HV_XFER_REGS_SIZE bytes) and

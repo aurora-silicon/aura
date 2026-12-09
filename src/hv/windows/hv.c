@@ -15,21 +15,25 @@
 #include "guest_diag.h"
 #include "gxf.h"
 #include "heapblock.h"
+#include "hv_ahci_nvme.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
 #include "hv_cppc.h"
+#include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "memory.h"
 #include "mtp_handoff.h"
 #include "nvme.h"
 #include "pcie.h"
 #include "pmgr.h"
+#include "pmu_counter.h"
 #include "serial_capture.h"
 #include "smc.h"
 #include "smp.h"
@@ -554,6 +558,9 @@ static int hv_join_cpus(void)
         ret = -1;
     }
 
+    /* Single overall 30 s budget across all secondary CPUs (not 30 s * CPUs). */
+    u64 deadline = timeout_calculate(30 * USEC_PER_SEC);
+    u64 freq = mrs(CNTFRQ_EL0);
     for (int i = 0; i < MAX_CPUS; i++) {
         if (i == boot_cpu_idx)
             continue;
@@ -563,7 +570,19 @@ static int hv_join_cpus(void)
         if (!started)
             continue;
         printf("HV: Waiting for CPU %d to exit\n", i);
-        if (smp_wait(i, NULL)) {
+#ifdef ESP_STAGE2
+        hv_fb_logstrip_refresh();
+#endif
+        /* Kick again (see hv_windows_request_exit()); bounded by the shared 30 s deadline. */
+        hv_kick_cpu(i);
+        u64 now = mrs(CNTPCT_EL0);
+        u32 rem_ms = 1;
+        if (now < deadline && freq) {
+            u64 rem = ((deadline - now) * 1000ULL) / freq;
+            rem_ms = rem > 30000ULL ? 30000U : (rem ? (u32)rem : 1U);
+        }
+        u64 ignored;
+        if (smp_wait_timed(i, &ignored, rem_ms)) {
             printf("HV: CPU %d did not exit; returning to proxy\n", i);
             ret = -1;
         } else {
@@ -637,6 +656,114 @@ static void hv_windows_enable_tso(void)
                "enroll a kcbz=0 Mach-O Stage 1 to unlock ACTLR_EL1\n",
                aidr, before, after);
     }
+}
+
+extern unsigned int psci_num_cores;
+
+u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
+{
+    u64 caps = 0;
+    u64 aidr = mrs(AIDR_EL1);
+    u64 actlr = hv_guest_actlr_read();
+    u64 xfer_base = hv_xfer_doorbell_base();
+
+    if (aidr & AIDR_EL1_TSO)
+        caps |= HV_CSM_CTL_CAP_TSO_SUP;
+    if (actlr & ACTLR_EL1_EnTSO)
+        caps |= HV_CSM_CTL_CAP_TSO_ACTIVE;
+    if (hv_nv2_cpu_armed())
+        caps |= HV_CSM_CTL_CAP_NV2_ARMED;
+    if (xfer_base)
+        caps |= HV_CSM_CTL_CAP_XFER_READY;
+
+    if (cpu_count_out)
+        *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
+    if (xfer_base_out)
+        *xfer_base_out = xfer_base;
+    return caps;
+}
+
+static u64 hv_csm_saved_cnthctl;
+static bool hv_csm_cnthctl_saved;
+
+bool hv_csm_set_tso(bool enable, u64 *caps_out)
+{
+    u64 aidr = mrs(AIDR_EL1);
+    bool ok = false;
+
+    if (!enable) {
+        u64 before = hv_guest_actlr_read();
+        u64 target = before & ~ACTLR_EL1_EnTSO;
+        if (target != before) {
+            hv_guest_actlr_write(target);
+            sysop("dsb sy");
+            sysop("isb");
+        }
+        hv_windows_flags &= ~HV_WINDOWS_TSO;
+        hv_secondary_info.actlr_el1 = hv_guest_actlr_read();
+        if (hv_csm_cnthctl_saved) {
+            msr(CNTHCTL_EL2, hv_csm_saved_cnthctl);
+            sysop("isb");
+            hv_secondary_info.cnthctl = hv_csm_saved_cnthctl;
+            hv_csm_cnthctl_saved = false;
+        }
+        ok = (hv_secondary_info.actlr_el1 & ACTLR_EL1_EnTSO) == 0;
+    } else if (aidr & AIDR_EL1_TSO) {
+        u64 before = hv_guest_actlr_read();
+        u64 target = before | ACTLR_EL1_EnTSO;
+        if (target != before) {
+            hv_guest_actlr_write(target);
+            sysop("dsb sy");
+            sysop("isb");
+        }
+        u64 after = hv_guest_actlr_read();
+        hv_secondary_info.actlr_el1 = after;
+        if (after & ACTLR_EL1_EnTSO) {
+            hv_windows_flags |= HV_WINDOWS_TSO;
+            ok = true;
+        }
+        printf("HV CSM: TSO %s (AIDR_EL1=0x%lx ACTLR=0x%lx -> 0x%lx)\n",
+               ok ? "ENABLED" : "FAILED", aidr, before, after);
+    }
+
+    if (caps_out)
+        *caps_out = hv_csm_query_caps(NULL, NULL);
+    return ok;
+}
+
+bool hv_csm_prepare(u64 flags, u64 *caps_out)
+{
+    bool ok = true;
+
+    if ((flags & HV_CSM_CTL_PREP_DISARM_NV2) && hv_nv2_cpu_armed()) {
+        if (!hv_nv2_cpu_disarm())
+            ok = false;
+        hv_secondary_info.hcr = mrs(HCR_EL2);
+    }
+    if (flags & HV_CSM_CTL_PREP_WANT_TSO) {
+        if (!hv_csm_set_tso(true, NULL)) {
+            /* Graceful: still return live caps if silicon lacks TSO or ACTLR is locked. */
+            printf("HV CSM: proceeding without hardware TSO (software barrier fallback)\n");
+        }
+    }
+    /* Untrap CNTPCT_EL0 in EL1 during CSM mode so guest RDTSC/timer reads run in
+     * 1 native cycle with zero EL2 traps (and propagate to secondary P-cores). */
+    u64 cnthctl_before = mrs(CNTHCTL_EL2);
+    if (!hv_csm_cnthctl_saved) {
+        hv_csm_saved_cnthctl = cnthctl_before;
+        hv_csm_cnthctl_saved = true;
+    }
+    if (!(cnthctl_before & CNTHCTL_EL1PCTEN)) {
+        msr(CNTHCTL_EL2, cnthctl_before | CNTHCTL_EL1PCTEN);
+        sysop("isb");
+        u64 cnthctl_after = mrs(CNTHCTL_EL2);
+        hv_secondary_info.cnthctl = cnthctl_after;
+        printf("HV CSM: CNTPCT_EL0 untrapped (CNTHCTL=0x%lx -> 0x%lx)\n",
+               cnthctl_before, cnthctl_after);
+    }
+    if (caps_out)
+        *caps_out = hv_csm_query_caps(NULL, NULL);
+    return ok;
 }
 
 static void hv_windows_log_boot_ctxr(void)
@@ -1239,8 +1366,12 @@ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, boo
         return true;
     }
     if (off == 0x20) { /* UTXH */
-        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)(*val & 0xff);
+        u8 c = (u8)(*val & 0xff);
+        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)c;
         standalone_uart_total++;
+#ifdef ESP_STAGE2
+        hv_logstrip_guest_putc(c);
+#endif
     }
     return true;
 }
@@ -1260,6 +1391,57 @@ static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unus
     else
         printf("HV: T8103 HPM %s: awake in S0 active state (VBUS sourcing enabled)\n", hpm_path);
     return HPM_ACTION_CONTINUE;
+}
+
+#define SMC_KEY_MBSE  0x4d425345U /* MBSE */
+#define SMC_MBSE_OFFW 0x6f666677U /* offw */
+#define SMC_MBSE_OFF1 0x6f666631U /* off1 */
+#define SMC_MBSE_REST 0x72657374U /* rest */
+
+static void hv_windows_standalone_power_off(void)
+{
+    /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
+     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+    bool nvme_down = hv_ahci_nvme_reset_close();
+    if (!nvme_down) {
+        printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
+        return;
+    }
+    /* Adopt the SMC session the guest's SMC driver left running, with bounded 2 s waits. */
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (!smc) {
+        printf("HV: standalone power-off skipped: SMC unavailable\n");
+        return;
+    }
+    if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFFW))
+        printf("HV: standalone power-off: MBSE = offw failed\n");
+    if (pmu_prepare_shutdown(true))
+        printf("HV: standalone power-off: PMU shutdown flag unavailable, may restart\n");
+    iodev_console_flush();
+#ifdef ESP_STAGE2
+    hv_fb_logstrip_refresh();
+#endif
+    if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1)) {
+        printf("HV: standalone power-off: MBSE = off1 failed\n");
+    } else {
+        /* Give SMC up to 2 s to cut rails before assuming power-off did not take. */
+        mdelay(2000);
+    }
+    printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
+    pmu_prepare_shutdown(false);
+    smc_shutdown(smc);
+}
+
+static void hv_windows_standalone_prepare_restart(void)
+{
+    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart. */
+    pmu_prepare_shutdown(false);
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (smc) {
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+            printf("HV: standalone restart: MBSE = rest failed\n");
+        smc_shutdown(smc);
+    }
 }
 
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
@@ -1399,10 +1581,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
-    size_t adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
+    size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
     void *guest_adt = (void *)cursor;
-    cursor += adt_size;
+    cursor += adt_cap;
     cursor = ALIGN_UP(cursor, 64UL << 10);
     void *mu_base = (void *)cursor;
     cursor += ALIGN_UP(mu_size, SZ_16K);
@@ -1416,8 +1599,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
 
-    memset(guest_adt, 0, adt_size);
+    memset(guest_adt, 0, adt_cap);
     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
+    if (chip_id == T8142) {
+        struct windows_gpu_fw gpu_fw;
+        if (hv_windows_gpu_fw_measure(&gpu_fw) &&
+            !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
+            printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+        }
+    }
     memcpy(mu_base, mu_image, mu_size);
 
     *guest_ba = cur_boot_args;
@@ -1425,9 +1616,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     guest_ba->virt_base = cur_boot_args.virt_base + (guest_phys_base - cur_boot_args.phys_base);
     guest_ba->mem_size = mem_top - guest_phys_base;
     guest_ba->devtree = (void *)((u64)guest_adt - guest_ba->phys_base + guest_ba->virt_base);
+    guest_ba->devtree_size = guest_adt_size;
     guest_ba->top_of_kernel_data = ALIGN_UP(cursor, SZ_16K);
 
-    dc_civac_range(guest_adt, adt_size);
+    dc_civac_range(guest_adt, adt_cap);
     dc_civac_range(mu_base, ALIGN_UP(mu_size, SZ_16K));
     dc_civac_range(guest_ba, ALIGN_UP(sizeof(*guest_ba), SZ_16K));
     sysop("dsb sy");
@@ -1533,7 +1725,25 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     printf("HV: standalone Windows Aura booting Mu at %p (guest RAM [0x%lx, 0x%lx), boot_args=%p, "
            "size=0x%lx)\n",
            mu_base, guest_phys_base, mem_top, guest_ba, mu_size);
+#ifdef ESP_STAGE2
+    hv_logstrip_start();
+#endif
     int ret = hv_start(mu_base, regs);
+    if (ret == 2) {
+#ifdef ESP_STAGE2
+        hv_logstrip_clean_exit();
+#endif
+        printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
+        hv_windows_standalone_prepare_restart();
+        flush_and_reboot();
+        return ret;
+    }
+    if (ret == 1) {
+        printf("\nHV: STANDALONE SYSTEM_OFF (ret=%d)\n", ret);
+        hv_windows_standalone_power_off();
+        flush_and_reboot();
+        return ret;
+    }
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
     fb_set_active(true);
     printf("\nHV: STANDALONE EXIT ret=%d win_active=%d win_ready=%d uart_bytes=%u\n",
@@ -2050,6 +2260,18 @@ static void hv_windows_request_exit(int reason)
     }
     for (int cpu = 0; cpu < MAX_CPUS; cpu++)
         __atomic_store_n(&hv_should_exit[cpu], true, __ATOMIC_RELEASE);
+    /*
+     * A flag alone is not enough: a CPU only sees it on its next EL2 entry.  With
+     * defer_secondary_tick (T8142) secondaries have no host tick, and a guest that is
+     * shutting down parks its other cores with their timers off, so such a core may
+     * never enter EL2 again; the boot CPU parked that way never returns from
+     * hv_enter_guest().  The kick is a Fast IPI (FIQ), and hv_exc_fiq() checks the
+     * flag first.  It is latched, so a CPU that is at EL2 now takes it on its eret.
+     */
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu != smp_id() && __atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE))
+            hv_kick_cpu(cpu);
+    }
 }
 
 /* Request first, then let the exception proxy rendezvous/unlock/exit.
@@ -2065,7 +2287,15 @@ void hv_windows_system_exit(bool reset)
 {
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
-    printf("HV: Windows requested SYSTEM_%s; draining guest CPUs\n", reset ? "RESET" : "OFF");
+#ifdef ESP_STAGE2
+    /* Keep the strip on the panel from here to the reset: a stall names its step. */
+    hv_logstrip_force();
+#endif
+    printf("HV: Windows requested SYSTEM_%s on CPU %d; draining guest CPUs\n",
+           reset ? "RESET" : "OFF", smp_id());
+#ifdef ESP_STAGE2
+    hv_fb_logstrip_refresh();
+#endif
     hv_exit_guest();
 }
 
@@ -2374,7 +2604,13 @@ void hv_arm_tick(bool secondary)
         hv_tick_deadline_init(state, now, interval);
         if (is_secondary)
             hv_tick_deadline_complete(state, now);
-        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, interval));
+        u64 delay_cap = interval;
+        if (!is_secondary && hv_soc_caps_get()->slow_primary_tick && hv_fb_shadow_active()) {
+            u64 fb_interval = mrs(CNTFRQ_EL0) / 15;
+            if (fb_interval && fb_interval < delay_cap)
+                delay_cap = fb_interval;
+        }
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, delay_cap));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
         hv_host_timer_write_tval(interval);
@@ -2552,7 +2788,10 @@ void hv_tick(struct exc_info *ctx)
         u64 now = hv_host_counter();
         hv_tick_deadline_init(state, now, hv_tick_interval);
         if (!hv_tick_deadline_due(state, now)) {
-            /* A short WFI expiry still services host I/O, not the full scan/report path. */
+            /* A short WFI/FB expiry still refreshes the shadow and services host I/O,
+             * not the full 1 Hz scan/report housekeeping path. */
+            if (hv_soc_caps_get()->slow_primary_tick && hv_fb_shadow_active())
+                hv_fb_convert_tick();
             hv_windows_serial_flush();
             hv_tick_host_io(ctx);
             return;
@@ -2581,7 +2820,10 @@ void hv_tick(struct exc_info *ctx)
      * so it converts only a band. Idle cores parking in WFI do the bulk of the
      * work, unlocked. See hv_fb_convert_slice().
      */
-    hv_fb_convert_slice(HV_FB_SLICE_TICK);
+    if (hv_soc_caps_get()->slow_primary_tick)
+        hv_fb_convert_tick();
+    else
+        hv_fb_convert_slice(HV_FB_SLICE_TICK);
     hv_fatal_stage(HV_FATAL_STAGE_REPORT);
     /* Same budget rationale as the slice above: bounded work on an exit that
      * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */

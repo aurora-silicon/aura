@@ -9,7 +9,12 @@
 #define TYPES_H
 #define UTILS_H
 #define HV_H
+#define HV_NV2_H
 #define PMGR_H
+static bool hv_nv2_cpu_armed(void)
+{
+    return false;
+}
 static bool hv_windows_can_prepare_device(void)
 {
     return true;
@@ -358,7 +363,7 @@ static void udelay(unsigned u)
 #include "../../../src/adt.h"
 static int offsets[32];
 static bool fixture_ready;
-static u8 fixture[32768];
+static u8 fixture[65536];
 static u32 fixture_size;
 static int node_index(int n)
 {
@@ -521,7 +526,7 @@ const void *adt_getprop(const void *d, int n, const char *key, u32 *len)
         for (unsigned i = 0; i < 8; i++)
             vals[i] = gate_ids[i];
     } else if (n == 0 && !strcmp(key, "model")) {
-        r = is("model") ? "Mac17,4" : "Mac17,3";
+        r = (is("model") || is("j815-success")) ? "Mac17,4" : "Mac17,3";
         *len = 8;
     } else if (n == 1 && !strcmp(key, "chip-id"))
         vals[0] = chip_id;
@@ -607,7 +612,7 @@ static void fixture_node(int index)
     bool large_adt = is("acquire-adt-large") || is("acquire-adt-large-duplicate") ||
                      is("acquire-adt-property-limit");
     if (large_adt && index >= 19) {
-        unsigned properties = index == 19 ? (is("acquire-adt-property-limit") ? 257 : 226) : 152;
+        unsigned properties = index == 19 ? (is("acquire-adt-property-limit") ? 513 : 226) : 152;
         for (unsigned i = 0; i < properties; i++) {
             assert(fixture_size + sizeof(struct adt_property) + 4 <= sizeof(fixture));
             struct adt_property *p = (void *)(fixture + fixture_size);
@@ -868,6 +873,8 @@ int main(int argc, char **argv)
         chip_id = 0x8112;
     if (is("board"))
         board_id = 0x25;
+    if (is("j815-success") || is("j815-wrong-model"))
+        board_id = 0x26;
     put(0x488000000ULL, 14U << 24);
     put(0x488000008ULL, (42U << 24) | (36U << 16) | 0x202);
     put(0x48800000cULL, 16);
@@ -937,8 +944,9 @@ int main(int argc, char **argv)
     }
     int rc = acquiring ? hv_windows_n1_acquire(result, sizeof(result))
                        : hv_windows_n1_prepare(result, sizeof(result));
-    bool success = is("success") || is("acquire-success") || is("acquire-captured-params") ||
-                   is("acquire-prefetch-bar") || is("prefetch-bar32") || is("acquire-adt-large") ||
+    bool success = is("success") || is("j815-success") || is("acquire-success") ||
+                   is("acquire-captured-params") || is("acquire-prefetch-bar") ||
+                   is("prefetch-bar32") || is("acquire-adt-large") ||
                    is("acquire-invalid-roots") || is("acquire-unlock") || is("acquire-stale") ||
                    is("acquire-exception-reserved") || is("acquire-retry") ||
                    is("acquire-cold-retry");
@@ -965,9 +973,10 @@ int main(int argc, char **argv)
     fflush(stdout);
     if (success) {
         assert(rc == 0 && trains == 1 && !held);
-        u32 magic;
+        u32 magic, desc_board;
         memcpy(&magic, result, 4);
-        assert(magic == 0x4831574e);
+        memcpy(&desc_board, result + 16, 4);
+        assert(magic == 0x4831574e && desc_board == board_id);
         FILE *f = fopen("descriptor.bin", "wb");
         assert(f);
         assert(fwrite(result, 1, 128, f) == 128);

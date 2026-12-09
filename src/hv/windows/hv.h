@@ -16,6 +16,7 @@
 #include "hv_status.h"
 #include "hv_t8152.h"
 #include "hv_usb.h"
+#include "hv_xfer.h"
 #include "iodev.h"
 #include "types.h"
 #include "uartproxy.h"
@@ -300,13 +301,40 @@ void hv_arm_wfi_wake(void);
 #define HV_NV2_CTL_CAP_SUPPORTED BIT(0)
 #define HV_NV2_CTL_CAP_ARMED     BIT(1)
 
+/*
+ * Vendor HVC for Aurora CSM mode (architecture-agnostic x86/x86_64 guest support):
+ * queries/enables Apple hardware TSO across BSP and future secondary APs,
+ * optionally disarms FEAT_NV2 Virtual EL2 for zero-overhead EL1 execution, and
+ * reports live CPU count plus any mapped hv_xfer doorbell IPA.
+ */
+#define HV_CSM_CTL_MAGIC           0x4155524143534D43ULL /* "AURACSMC" */
+#define HV_CSM_CTL_ACK             0x4155524143534D41ULL /* "AURACSMA" */
+#define HV_CSM_CTL_OP_QUERY        0ULL
+#define HV_CSM_CTL_OP_SET_TSO      1ULL
+#define HV_CSM_CTL_OP_PREPARE      2ULL
+#define HV_CSM_CTL_OP_ENUM_CPUS    3ULL
+#define HV_CSM_CTL_CAP_TSO_SUP     BIT(0)
+#define HV_CSM_CTL_CAP_TSO_ACTIVE  BIT(1)
+#define HV_CSM_CTL_CAP_NV2_ARMED   BIT(2)
+#define HV_CSM_CTL_CAP_XFER_READY  BIT(3)
+#define HV_CSM_CTL_PREP_WANT_TSO   BIT(0)
+#define HV_CSM_CTL_PREP_DISARM_NV2 BIT(1)
+
+u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
+bool hv_csm_set_tso(bool enable, u64 *caps_out);
+bool hv_csm_prepare(u64 flags, u64 *caps_out);
+bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
+
 #define HV_TICK_RATE              5000
 #define HV_WINDOWS_IDLE_TICK_RATE 100
 
 struct boot_args;
 bool hv_fb_init(struct boot_args *gba);
+bool hv_fb_shadow_active(void);
 void hv_fb_convert_slice(u32 lines);
+void hv_fb_convert_tick(void);
 void hv_fb_convert_idle(void);
+void hv_fb_draw_bugcheck_banner(const char *line1, const char *line2, const char *line3);
 void hv_fb_report(void);
 u64 hv_fb_shadow_ctl(u64 action);
 bool hv_fb_shadow_contains(u64 pa);

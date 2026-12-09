@@ -1434,6 +1434,42 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             return true;
         }
     }
+    if (ctx->regs[0] == HV_CSM_CTL_MAGIC) {
+        if (ctx->regs[1] == HV_CSM_CTL_OP_QUERY) {
+            u64 cpus = 1, xfer_base = 0;
+            u64 caps = hv_csm_query_caps(&cpus, &xfer_base);
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            ctx->regs[1] = caps;
+            ctx->regs[2] = cpus;
+            ctx->regs[3] = xfer_base;
+            return true;
+        }
+        if (ctx->regs[1] == HV_CSM_CTL_OP_SET_TSO) {
+            u64 caps = 0;
+            bool ok = hv_csm_set_tso(ctx->regs[2] != 0, &caps);
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            ctx->regs[1] = ok ? 0 : 1;
+            ctx->regs[2] = caps;
+            return true;
+        }
+        if (ctx->regs[1] == HV_CSM_CTL_OP_PREPARE) {
+            u64 caps = 0;
+            bool ok = hv_csm_prepare(ctx->regs[2], &caps);
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            ctx->regs[1] = ok ? 0 : 1;
+            ctx->regs[2] = caps;
+            return true;
+        }
+        if (ctx->regs[1] == HV_CSM_CTL_OP_ENUM_CPUS) {
+            u64 mpidr = 0, meta = 0;
+            bool ok = hv_psci_get_cpu_info((unsigned int)ctx->regs[2], &mpidr, &meta);
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            ctx->regs[1] = ok ? 0 : 1;
+            ctx->regs[2] = mpidr;
+            ctx->regs[3] = meta;
+            return true;
+        }
+    }
     if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()) {
         u64 output = 0;
         bool handled = hv_handle_t8142_sysreg_assist((u32)ctx->regs[1], ctx->regs[2],
