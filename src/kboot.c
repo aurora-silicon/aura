@@ -7166,6 +7166,148 @@ static int dt_reserve_dcpext_firmware(bool enable)
     return 0;
 }
 
+/*
+ * A display block whose ADT describes external display processors (an iop-dcpextN-nub) but no
+ * internal one: no /arm-io/dcp and no /arm-io/disp0, as on the M3 Ultra Mac Studio (J575D, whose
+ * displays are dcpext0..7). Keyed on the ADT's shape, not on a board or chip.
+ */
+static bool adt_dcpext_only(void)
+{
+    if (adt_path_offset(adt, "/arm-io/dcp") >= 0 || adt_path_offset(adt, "/arm-io/disp0") >= 0)
+        return false;
+    for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
+        char path[48];
+        snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", dcpext_aliases[n], dcpext_aliases[n]);
+        if (adt_path_offset(adt, path) >= 0)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * The DCP images a dcpext-only block may run, by OS firmware. Without an internal display
+ * handoff nothing has pinned the image, so each processor's own nub must name one of these:
+ * T6031's image (t603xdcp), which macOS 27.2 (26B123) also loads for the T6032's dcpexts.
+ */
+static const struct {
+    enum fw_version os_fw;
+    const char *uuid;
+} dcpext_only_images[] = {
+    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9E"},
+};
+
+/*
+ * dcpext-only: reserve the firmware of the external processor at @alias for the kernel's gate
+ * when iBoot loaded it (pre-loaded on its nub), its first segment is the text, and its nub's
+ * uuid is a known image for this OS firmware (dcpext_only_images[]). This takes the place of the
+ * internal handoff the T6031 laptops need (dt_t6031_dcpext_armed()): there is no internal DCP
+ * whose image could be shared. Same config line as T6031 (the nodes are apple,t6031-dcpext):
+ * chosen.aurora,t6031-dcpext=1 arms, any other value turns it off, and without a line it is on
+ * unless a config line was lost.
+ */
+static bool dt_dcpext_only_armed(const char *alias)
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int len = 0;
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t6031-dcpext", &len);
+    char path[48];
+    u64 phys;
+    u32 size, plen = 0;
+    const char *uuid;
+    bool known = false;
+
+    snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+    int nub = adt_path_offset(adt, path);
+    if (nub < 0 || !adt_getprop(adt, nub, "pre-loaded", &plen) ||
+        !adt_nub_first_segment(path, &phys, &size, &uuid))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(dcpext_only_images); i++)
+        if (os_firmware.version == dcpext_only_images[i].os_fw &&
+            !strcmp(uuid, dcpext_only_images[i].uuid))
+            known = true;
+    if (!known) {
+        printf("FDT: '%s' runs DCP image %s, not one known for OS firmware %s\n", alias, uuid,
+               os_firmware.string);
+        return false;
+    }
+    if (opt)
+        return len == 2 && opt[0] == '1' && opt[1] == '\0';
+    return !chosen_lost;
+}
+
+/* One dcpext-only processor, in its own transaction: its image's uuid, then its firmware. */
+static int dt_reserve_dcpext_only_one(unsigned int n)
+{
+    if (n >= ARRAY_SIZE(dcpext_aliases))
+        return -1;
+    const char *alias = dcpext_aliases[n];
+    char path[48];
+    u32 len = 0;
+
+    snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+    int nub = adt_path_offset(adt, path);
+    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+    int node = fdt_path_offset(dt, alias);
+    if (!uuid || !len || uuid[len - 1] || node < 0 ||
+        fdt_setprop_string(dt, node, "apple,firmware-uuid", uuid))
+        return -1;
+    return dt_reserve_dcpext_ready(n, T6031_DCPEXT_READY, true);
+}
+
+/*
+ * dcpext-only display block (adt_dcpext_only()): each external processor the ADT and the device
+ * tree describe (a disabled apple,t6031-dcpext node at its alias) is reserved for the kernel's
+ * gate on its own, as dt_reserve_dcpext_firmware() does for T6031 beside the internal panel, but
+ * with the image's uuid and segments from its own iop-dcpextN-nub instead of the internal
+ * handoff's: firmware memory and its DART mappings (dt_dcpext_inherited_darts(),
+ * dt_t8122_dcpext_reserve(), segments shared between processors reserved once),
+ * apple,firmware-uuid/-version/-compat and apple,t6031-dcpext-firmware-ready. A previous promise
+ * is withdrawn first. The nodes stay disabled: the kernel decides.
+ */
+static void dt_reserve_dcpext_only(void)
+{
+    if (!adt_dcpext_only())
+        return;
+    for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
+        const char *alias = dcpext_aliases[n];
+        char path[48];
+        int len = 0;
+
+        snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+        if (adt_path_offset(adt, path) < 0)
+            continue;
+        int node = fdt_path_offset(dt, alias);
+        if (node < 0) {
+            printf("FDT: '%s' is not in the device tree; firmware not reserved\n", alias);
+            continue;
+        }
+        int ret = fdt_delprop(dt, node, T6031_DCPEXT_READY);
+        if (ret && ret != -FDT_ERR_NOTFOUND) {
+            printf("FDT: cannot clear the '%s' firmware marker\n", alias);
+            continue;
+        }
+        node = fdt_path_offset(dt, alias);
+        const char *status = fdt_getprop(dt, node, "status", &len);
+        if (!status || len != sizeof("disabled") || strcmp(status, "disabled") ||
+            fdt_node_check_compatible(dt, node, "apple,t6031-dcpext")) {
+            printf("FDT: '%s' is not a disabled apple,t6031-dcpext; firmware not reserved\n",
+                   alias);
+            continue;
+        }
+        if (!dt_dcpext_only_armed(alias)) {
+            printf("FDT: '%s' firmware not reserved (no internal DCP: needs a pre-loaded, known "
+                   "image on its nub, and chosen.aurora,t6031-dcpext=1 or no config line); "
+                   "kernel gate remains closed\n",
+                   alias);
+            continue;
+        }
+        if (dt_display_transaction(dt_reserve_dcpext_only_one, n))
+            printf("FDT: '%s' firmware not ready; kernel gate remains closed\n", alias);
+        else
+            printf("FDT: '%s' firmware reserved (dcpext-only), left to the kernel\n", alias);
+    }
+}
+
 static struct disp_mapping disp_reserved_regions_t8103[] = {
     {"region-id-50", "dcp_data", true, false, false},
     {"region-id-57", "region57", true, false, false},
@@ -11106,8 +11248,11 @@ static int dt_set_display(void)
          * profile, chosen.aurora,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
-        if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-            !fdt_node_check_compatible(dt, 0, "apple,t6031"))
+        /* An ADT without an internal DCP (dcpext only) has no handoff to share an image with. */
+        if (adt_dcpext_only())
+            dt_reserve_dcpext_only();
+        else if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
+                 !fdt_node_check_compatible(dt, 0, "apple,t6031"))
             dt_reserve_dcpext_firmware(false);
         return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6040")) {
@@ -11125,16 +11270,15 @@ static int dt_set_display(void)
         return dt_set_display_handoff(dt);
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6032")) {
         /*
-         * T6032 (J575D): refused until the handoff's firmware ABI exists. The missing pieces:
-         * a dcp6 display-gate profile for T6032 pinned to this OS firmware (27.0/27.0.1,
-         * mBoot-20457.1.29) in kboot_display_handoff.c, and a kernel side T6032 ABI; the 27.0.1
-         * ADT also has no dcp/disp0 processor at all (the Studio's displays are dcpext0..7), so
-         * the T6031 profile cannot be reused as is. Nothing is enabled by default.
+         * T6032 (J575D): the ADT has no dcp/disp0 processor at all (the Studio's displays are
+         * dcpext0..7), so there is no internal display handoff. The external processors take
+         * the dcpext-only path (dt_reserve_dcpext_only(), keyed on that ADT shape): each one's
+         * firmware is reserved for the kernel's gate from its own iop-dcpextN-nub. Nothing is
+         * enabled here.
          */
-        printf("FDT: T6032: display handoff refused: no T6032 dcp6 display-gate profile for this "
-               "OS firmware (%s) or kernel ABI exists yet; the ADT also has no dcp/disp0 "
-               "(displays are dcpext0..7)\n",
-               os_firmware.string);
+        printf("FDT: T6032: no internal display handoff (the ADT has no dcp/disp0; displays are "
+               "dcpext0..7)\n");
+        dt_reserve_dcpext_only();
         return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6050")) {
         /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel,
