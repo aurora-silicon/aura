@@ -1842,6 +1842,20 @@ static bool hv_nv2_tlbi(struct hv_nv2_cpu *c, unsigned op1, unsigned crm, unsign
             c->hw_hfgitr = c->l1_hfgitr;
             msr(SYS_HFGITR_EL2, c->l1_hfgitr);
         }
+#ifdef WINDOWS_NV2_FAST_TLBI
+        /*
+         * Arm ARM decode (RIPAS2 range = (NUM+1) << (5*SCALE+1) granules; the OS range forms
+         * CRm=4 op2=3/7 included) and an exact shadow invalidation at any size, instead of the
+         * 2*SCALE decode and the whole-root drop above 1024 pages below.
+         */
+        {
+            u64 base = 0, pages = 0;
+            if (hv_shadow_s2_decode_ipa_tlbi(crm, op2, val, &base, &pages)) {
+                hv_shadow_s2_inv_ipa_range(VN(c, V_VTTBR), base, pages);
+                return true;
+            }
+        }
+#endif
         if (op2 == 2 || op2 == 6) {
             /* FEAT_TLBIRANGE: RIPAS2E1* / RIPAS2LE1* */
             u32 tg = (u32)((val >> 46) & 3);
