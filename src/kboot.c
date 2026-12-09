@@ -7248,7 +7248,7 @@ static int dt_reserve_dcpext_only_one(unsigned int n)
     int nub = adt_path_offset(adt, path);
     const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
     int node = fdt_path_offset(dt, alias);
-    if (!uuid || !len || uuid[len - 1] || node < 0 ||
+    if (!uuid || len != 37 || uuid[len - 1] || node < 0 ||
         fdt_setprop_string(dt, node, "apple,firmware-uuid", uuid))
         return -1;
     return dt_reserve_dcpext_ready(n, T6031_DCPEXT_READY, true);
@@ -7262,7 +7262,8 @@ static int dt_reserve_dcpext_only_one(unsigned int n)
  * handoff's: firmware memory and its DART mappings (dt_dcpext_inherited_darts(),
  * dt_t8122_dcpext_reserve(), segments shared between processors reserved once),
  * apple,firmware-uuid/-version/-compat and apple,t6031-dcpext-firmware-ready. A previous promise
- * is withdrawn first. The nodes stay disabled: the kernel decides.
+ * is withdrawn first, on every described node, even one whose nub is missing. The nodes stay
+ * disabled: the kernel decides.
  */
 static void dt_reserve_dcpext_only(void)
 {
@@ -7274,16 +7275,21 @@ static void dt_reserve_dcpext_only(void)
         int len = 0;
 
         snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
-        if (adt_path_offset(adt, path) < 0)
-            continue;
         int node = fdt_path_offset(dt, alias);
         if (node < 0) {
-            printf("FDT: '%s' is not in the device tree; firmware not reserved\n", alias);
+            if (adt_path_offset(adt, path) >= 0)
+                printf("FDT: '%s' is not in the device tree; firmware not reserved\n", alias);
             continue;
         }
+        /* Withdraw any earlier promise first, also for a node whose nub is missing. */
         int ret = fdt_delprop(dt, node, T6031_DCPEXT_READY);
         if (ret && ret != -FDT_ERR_NOTFOUND) {
             printf("FDT: cannot clear the '%s' firmware marker\n", alias);
+            continue;
+        }
+        if (adt_path_offset(adt, path) < 0) {
+            if (!ret)
+                printf("FDT: '%s' has no nub in the ADT; firmware marker withdrawn\n", alias);
             continue;
         }
         node = fdt_path_offset(dt, alias);

@@ -318,6 +318,16 @@ int main(void)
         assert(ready(0) && !ready(1) && !fw_uuid(1) && ready(2));
         still_disabled();
     }
+    /* Sparse nubs: dcpext1 is described in the tree with a stale promise but has no nub. */
+    studio(); has_ext[1] = false;
+    assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "dcpext1"), READY, 1));
+    dispatch();
+    assert(ready(0) && !ready(1) && !fw_uuid(1) && ready(2));
+    still_disabled();
+    /* A uuid that is not one 36-character string is refused, for that processor only. */
+    studio(); uuid[1] = IMAGE "X";
+    /* dcpext_aliases[] starts with "dcpext": index 2 is dcpext1. */
+    assert(dt_reserve_dcpext_only_one(2) < 0 && !ready(1) && !fw_uuid(1));
     /* The image is pinned per OS firmware. */
     studio(); os_firmware.version = V14_7; dispatch(); none_armed();
     /* A DART that cannot be kept refuses, and the tree is left as it was. */
