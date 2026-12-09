@@ -971,6 +971,14 @@ int hv_init(void)
     if (chip_id == T8103)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
+    /*
+     * T8142: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage
+     * that read its ESP (Stage 1 before a host chainload) powered ANS off; start it again and
+     * quiesce it for Mu. A failure is reported here and Mu reports its own storage bring-up.
+     */
+    if (chip_id == T8142 && nvme_prepare_wake_handoff())
+        printf("HV: T8142: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n");
+
     if (chip_id != T8103)
         pcie_shutdown();
 #if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
