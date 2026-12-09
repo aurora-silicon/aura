@@ -62,7 +62,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* Generic T8142 fallback */
+        /* Generic T8142 fallback; mtp_boards[] decides which of them (J704) get the MTP handoff */
         .chip_id = T8142,
         .board_id = 0,
         .name = "T8142",
@@ -78,6 +78,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .supports_nv2 = true,
+        .supports_mtp_handoff = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
