@@ -70,8 +70,10 @@ static int n1_reg(const char *path, int index, u64 base, u64 length)
 /* Check the parent apertures, from which the six exclusive subranges derive. */
 static int n1_identity(void)
 {
-    if (chip_id != T8142 || board_id != 0x24)
+    if (chip_id != T8142 || (board_id != 0x24 && board_id != 0x26))
         return -1;
+    const char *expected_model = (board_id == 0x26) ? "Mac17,4" : "Mac17,3";
+    const u32 expected_model_len = sizeof("Mac17,3"); /* both 8 bytes incl. NUL */
     u32 len, value;
     const char *model = adt_getprop(adt, 0, "model", &len);
     int chosen = adt_path_offset(adt, "/chosen");
@@ -82,10 +84,10 @@ static int n1_identity(void)
     int smc = adt_path_offset(adt, "/arm-io/smc");
     int smc_nub = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub");
     int smc_pmu = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub/smc-pmu");
-    if (!model || len != sizeof("Mac17,3") || memcmp(model, "Mac17,3", len) || chosen < 0 ||
+    if (!model || len != expected_model_len || memcmp(model, expected_model, len) || chosen < 0 ||
         bridge < 0 || apcie < 0 || dart < 0 || gpio < 0 || smc < 0 || smc_nub < 0 || smc_pmu < 0 ||
         n1_property(chosen, "chip-id", &value, 1) || value != T8142 ||
-        n1_property(chosen, "board-id", &value, 1) || value != 0x24 ||
+        n1_property(chosen, "board-id", &value, 1) || value != board_id ||
         !adt_is_compatible(adt, apcie, "apcie,t8142") ||
         !adt_is_compatible(adt, dart, "dart,t8110") ||
         !adt_is_compatible(adt, gpio, "gpio,t8101") ||
@@ -514,7 +516,7 @@ publish:;
     put_le(out + 6, size, 2);
     put_le(out + 8, 7, 4);
     put_le(out + 12, T8142, 4);
-    put_le(out + 16, 0x24, 4);
+    put_le(out + 16, board_id, 4);
     put_le(out + 20, 0x32354776, 4);
     for (unsigned i = 0; i < 3; i++)
         put_le(out + 24 + i * 2, 0x100 + i, 2);
