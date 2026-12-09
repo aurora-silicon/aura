@@ -103,6 +103,9 @@ static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {981, 1609}, /* dart-acio1: ACIO1 DART fault */
     {980, 1563}, /* dart-apciec1: TBT PCIe1 DART fault */
     {979, 1562}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    /* J704 only: no J813 or J815 ADT has line 1700.  Line 974 is free on the three boards (of
+     * 940..1019 their ADTs use 940..942, 945..947, 969..971, 984, 1000..1004, 1015..1018). */
+    {974, 1700}, /* usb-drd3: third Type-C port, xHCI host */
     /* apciec0 PCIe MSI vectors (live J813 ADT msi-vector-offset = 1741) */
     {950, 1741},
     {951, 1742},
