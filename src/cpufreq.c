@@ -875,8 +875,58 @@ int cpufreq_t8142_raise_ecpu(u32 state)
  * features (including hardware ppt-thrtl / llc-thrtl / amx-thrtl) via cpufreq_init()
  * (ECPU0 -> P5 2484 MHz, PCPU0/1 -> P6 2172 MHz), then step PCPU0 and PCPU1 smoothly
  * to P14 (3516 MHz, 1080 mV nominal tier, well below the 1200 mV 4.05 GHz turbo tier).
+ *
+ * T6030 (J514s) takes its P cluster target from that cluster's own ADT ladder instead:
+ * see windows_boot_ladder_target(). P14 stays the ceiling there, the highest state a
+ * Windows boot on either chip has been run at.
  */
 #define T6031_WINDOWS_PCPU_TARGET 14u
+#define WINDOWS_BOOT_PCPU_CEILING 14u
+
+/* The PMGR ladder of the T6030 P cluster: [frequency, mV] pairs from request state 1. */
+#define T6030_PCPU_LADDER "voltage-states5-sram"
+
+/*
+ * The highest request state, at most WINDOWS_BOOT_PCPU_CEILING, that the cluster's ADT ladder
+ * lists below the ladder's top voltage tier, so the boot state is never a boost state for this
+ * part. Never below the state cpufreq_init() left. Fails, and nothing is raised, when the ADT
+ * has no usable ladder for the cluster.
+ */
+static int windows_boot_ladder_target(const struct cluster_t *c, const char *ladder,
+                                      u32 *target)
+{
+    struct cluster_t lc = *c;
+    struct cluster_ladder l;
+    u32 top_mv = 0;
+
+    lc.ladder = ladder;
+    if (!cluster_matches_adt(c) || cluster_ladder(&lc, &l)) {
+        printf("cpufreq: %s has no usable ADT ladder %s\n", c->name, ladder);
+        return -1;
+    }
+    for (u32 i = 0; i < l.count; i++)
+        top_mv = max(top_mv, l.opps[2 * i + 1]);
+
+    u32 best = 0, best_i = 0;
+    for (u32 i = 0; i < l.count; i++) {
+        u32 state = l.state0 + i;
+        if (state <= WINDOWS_BOOT_PCPU_CEILING && l.opps[2 * i + 1] < top_mv) {
+            best = state;
+            best_i = i;
+        }
+    }
+    if (best <= c->default_pstate) {
+        printf("cpufreq: %s ladder has nothing above P%u below its %u mV top tier\n", c->name,
+               c->default_pstate, top_mv);
+        *target = c->default_pstate;
+        return 0;
+    }
+    printf("cpufreq: %s ADT ladder: P%u = %u kHz at %u mV (top tier %u mV, %u states)\n",
+           c->name, best, l.hz ? l.opps[2 * best_i] / 1000 : l.opps[2 * best_i],
+           l.opps[2 * best_i + 1], top_mv, l.count);
+    *target = best;
+    return 0;
+}
 
 int cpufreq_t6031_windows_boot(void)
 {
@@ -899,19 +949,21 @@ int cpufreq_t6031_windows_boot(void)
 
     for (unsigned int i = 0; clusters[i].base; i++) {
         const struct cluster_t *c = &clusters[i];
+        u32 target = T6031_WINDOWS_PCPU_TARGET;
         if (!c->pcluster)
             continue;
-        for (u32 ps = c->default_pstate + 1u; ps <= T6031_WINDOWS_PCPU_TARGET; ps++) {
+        if (chip_id == T6030 && windows_boot_ladder_target(c, T6030_PCPU_LADDER, &target))
+            return -1;
+        for (u32 ps = c->default_pstate + 1u; ps <= target; ps++) {
             if (set_pstate(c, ps)) {
                 printf("cpufreq: %s %s failed stepping to P%u\n", soc, c->name, ps);
                 return -1;
             }
         }
         u64 after = read64(c->base + CLUSTER_PSTATE);
-        if (pstate_reg_to_pstate(after) != T6031_WINDOWS_PCPU_TARGET ||
-            (after & CLUSTER_PSTATE_BUSY)) {
+        if (pstate_reg_to_pstate(after) != target || (after & CLUSTER_PSTATE_BUSY)) {
             printf("cpufreq: %s %s command 0x%lx after raising to P%u\n", soc, c->name, after,
-                   T6031_WINDOWS_PCPU_TARGET);
+                   target);
             return -1;
         }
     }

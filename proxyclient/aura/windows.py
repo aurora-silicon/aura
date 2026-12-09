@@ -494,8 +494,10 @@ def plan_profile(filename):
                 f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
-        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1"}.get((chip, model), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
+        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1",
+                   (0x6030, "Mac15,6"): "j514s-boot-v1"}.get((chip, model), cpufreq)
+    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                        "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
@@ -503,6 +505,8 @@ def plan_profile(filename):
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
+    require(cpufreq != "j514s-boot-v1" or (chip == 0x6030 and model == "Mac15,6"),
+            "j514s-boot-v1 CPU frequency boot policy requires chip 0x6030 and model Mac15,6")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -819,13 +823,18 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
+    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                       "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
     if policy == "j516c-boot-v1":
         require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
                 "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
+        return None
+    if policy == "j514s-boot-v1":
+        require((chip, board, model) == (0x6030, 0x04, "Mac15,6"),
+                "j514s-boot-v1 CPU frequency boot policy requires the exact J514s target")
         return None
     if policy == "j815-manual-v1":
         require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),

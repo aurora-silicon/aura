@@ -1875,7 +1875,8 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CDC
                 if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
-                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"):
+                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                                            "j514s-boot-v1"):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
                     flags |= CONFIG_TSO
