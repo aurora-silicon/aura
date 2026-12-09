@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Host integration test for the T6041 (J616c/J614c) macOS 27.2 (26B123) and 27.2.1 (26B131)
- * internal and external display handoff.
+ * Host integration test for the T6041 display block (M4 Max J616c/J614c, M4 Pro J616s) on macOS
+ * 27.2 (26B123) and 27.2.1 (26B131): internal and external display handoff.
  *
  * Reuses the production kboot_display_handoff.c + libfdt harness and synthetic DART/PMGR world
  * from t6041_display_host.c without touching hardware or embedding Apple firmware bytes.
@@ -293,7 +293,7 @@ int main(int argc, char **argv)
     if (is(s, "publish") || is(s, "publish-26b131") || is(s, "j614c-publish") ||
         is(s, "alternate-clock-ids") || is(s, "publish-static-clock") ||
         is(s, "external-handoff") || is(s, "external-uuid-mismatch") ||
-        is(s, "external-uuid-mismatch-26b131") || is(s, "repeat")) {
+        is(s, "external-uuid-mismatch-26b131") || is(s, "repeat") || is(s, "t6040-j616s-27")) {
         contract_check(dt);
         oslog_check(dt, true);
         check_clocks_27(dt, want_id0, want_hz0, want_id1, want_hz1, want_uuid);

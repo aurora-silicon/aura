@@ -39,10 +39,13 @@ def build_host(tmp, unknown_profile=False, host_source="t6041_display_host.c", d
         code = code.replace('section(".init.t6050")', 'section("__TEXT,__t6050_init")')
     if unknown_profile:
         # An unqualified profile must never match even when the loaded firmware is unknown too.
-        start = code.index("static const struct dcp_soc dcp_soc_t6041 = {")
+        # The 26.6.2 row of the block's firmware rows, which dcp_soc_t6041 runs.
+        start = code.index("static const struct dcp_fw dcp_fws_t6041_block[] = {")
         end = code.index("\n};", start)
         record = code[start:end]
-        assert ".os_fw = V26_6_2," in record
+        assert record.count(".os_fw = V26_6_2,") == 1
+        assert ".fws = dcp_fws_t6041_block," in code[code.index(
+            "static const struct dcp_soc dcp_soc_t6041 = {"):]
         code = code[:start] + record.replace(".os_fw = V26_6_2,", ".os_fw = V_UNKNOWN,") + code[end:]
     (src / "kboot_display_handoff.c").write_text(code)
     handoff_srcs = display_handoff_sources(ROOT)
