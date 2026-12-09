@@ -1604,6 +1604,27 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 
     /*
+     * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
+     * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
+     * below the guest RAM window computed next.
+     */
+    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+        printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
+        standalone_mu_active = false;
+        return -1;
+    }
+    if (chip_id == T8103) {
+        /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
+         * ACCESS_FAULT (INF=1). Map [0x6a0000000, 0x700000000) as Stage-2 Device-nGnRE
+         * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
+        if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
+            printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
+
+    /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
      * stacks, and Stage-2 page tables) strictly below the guest RAM window,
      * mirroring proxyclient/aura/hv/__init__.py.
@@ -1656,21 +1677,6 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     sysop("dsb ish");
     sysop("isb");
 
-    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
-        printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
-        standalone_mu_active = false;
-        return -1;
-    }
-    if (chip_id == T8103) {
-        /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
-         * ACCESS_FAULT (INF=1). Map [0x6a0000000, 0x700000000) as Stage-2 Device-nGnRE
-         * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
-        if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
-            printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
-            standalone_mu_active = false;
-            return -1;
-        }
-    }
     if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;
