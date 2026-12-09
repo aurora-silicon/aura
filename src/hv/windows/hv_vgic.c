@@ -411,20 +411,32 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 register_handled = true;
                 break;
 
-            case GIC_DIST_IROUTER32 ... GIC_DIST_IROUTER1019:
+            case GIC_DIST_IROUTER32 ... (GIC_DIST_IROUTER1019 + 4):
                 u32 reg_num;
                 u64 mpidr = 0;
                 u32 cpu_num;
+                u64 cur_val, new_val;
                 reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
-                distributor->gicd_interrupt_router_regs[reg_num] = *val;
+                cur_val = __atomic_load_n(&distributor->gicd_interrupt_router_regs[reg_num],
+                                          __ATOMIC_RELAXED);
+                if (width == 2) {
+                    if (relative_addr & 4)
+                        new_val = (cur_val & 0xffffffffULL) | ((*val & 0xffffffffULL) << 32);
+                    else
+                        new_val = (cur_val & ~0xffffffffULL) | (*val & 0xffffffffULL);
+                } else {
+                    new_val = *val;
+                }
+                __atomic_store_n(&distributor->gicd_interrupt_router_regs[reg_num], new_val,
+                                 __ATOMIC_RELAXED);
 
-                mpidr |= (u64)MPIDR_AFF0(*val);
-                mpidr |= (u64)MPIDR_AFF1(*val) << 8;
-                mpidr |= (u64)MPIDR_AFF2(*val) << 16;
-                mpidr |= (u64)MPIDR_AFF3(*val) << 32;
+                mpidr |= (u64)MPIDR_AFF0(new_val);
+                mpidr |= (u64)MPIDR_AFF1(new_val) << 8;
+                mpidr |= (u64)MPIDR_AFF2(new_val) << 16;
+                mpidr |= (u64)MPIDR_AFF3(new_val) << 32;
                 cpu_num = smp_get_id(mpidr);
 
-                aic_set_affinity(reg_num + 32, cpu_num);
+                aic_set_affinity(hv_aic_alias_to_physical(reg_num + 32), cpu_num);
                 vgic_log("HV vGIC DEBUG [INFO] [Distributor]: interrupt routing register %d = %d\n",
                          reg_num, cpu_num);
                 register_handled = true;
@@ -829,10 +841,16 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 *val = 0x3b;
                 register_handled = true;
                 break;
-            case GIC_DIST_IROUTER32 ... GIC_DIST_IROUTER1019:
+            case GIC_DIST_IROUTER32 ... (GIC_DIST_IROUTER1019 + 4):
                 u32 reg_num;
+                u64 rval;
                 reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
-                *val = distributor->gicd_interrupt_router_regs[reg_num];
+                rval = __atomic_load_n(&distributor->gicd_interrupt_router_regs[reg_num],
+                                       __ATOMIC_RELAXED);
+                if (width == 2)
+                    *val = (relative_addr & 4) ? (rval >> 32) : (rval & 0xffffffffULL);
+                else
+                    *val = rval;
                 register_handled = true;
                 break;
             default:

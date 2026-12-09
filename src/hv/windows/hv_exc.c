@@ -3153,7 +3153,7 @@ void hv_exc_irq(struct exc_info *ctx)
                 aic_set_mask(irq, true);
                 return;
             }
-            hv_t8152_gic_raise(smp_id(), guest_irq);
+            hv_gic_cpuif_set_pending(guest_irq);
             hv_nv2_child_exit_async(NULL, 1);
             hv_update_fiq(NULL);
         }
