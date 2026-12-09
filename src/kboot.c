@@ -16001,6 +16001,13 @@ static int dt_prepare_t8152(void)
         return -1;
 #endif
     /*
+     * SIO preloaded firmware segments and high-window parameter tables, before dt_set_memory() so
+     * top_of_memory_alloc() carves the table pages out of /memory. Fail-soft: a tree without an
+     * sio alias, or an ADT without SIO firmware segments, leaves the node disabled.
+     */
+    if (dt_setup_sio())
+        return -1;
+    /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
      * resulting RAM bounds. No-map log nodes do not alter /memory.
      */

@@ -125,6 +125,7 @@ static int dart_reserve_legacy_tables(void *tree, u64 base, u64 size)
 }
 static int dt_set_sep(void) { return 0; }
 __attribute__((unused)) static int dt_set_ane_firmware(void) { return 0; }
+static int dt_setup_sio(void) { return 0; }
 static int dt_set_memory(void) { return leaf("memory"); }
 static void dt_reserve_rtbuddyseg_logs(void) { leaf("logs"); }
 
