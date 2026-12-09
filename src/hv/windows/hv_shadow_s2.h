@@ -53,4 +53,38 @@ bool hv_shadow_s2_translate_ipa_ex(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool i
 /* Diagnostic totals. */
 void hv_shadow_s2_stats(u64 *used_pages, u64 *total_pages, u64 *flushes, u64 *active_roots);
 
+/*
+ * Decode an L1 stage-2 TLBI by IPA (op1=4, CRn=8/9) from its CRm/op2 and Xt.
+ * IPAS2E1{,IS,OS} / IPAS2LE1{,IS,OS}: Xt[35:0] = IPA[47:12], one 4K page (the code invalidates
+ * the whole L1 leaf that holds it). RIPAS2E1{,IS,OS} / RIPAS2LE1{,IS,OS}: Arm ARM range
+ * encoding, ((NUM+1) << (5*SCALE+1)) granules of TG from BaseADDR << granule shift.
+ * Returns false for every other CRm/op2.
+ */
+static inline bool hv_shadow_s2_decode_ipa_tlbi(unsigned crm, unsigned op2, u64 val, u64 *base,
+                                                u64 *pages)
+{
+    bool range;
+    if (crm == 0 && (op2 == 1 || op2 == 5))
+        range = false;
+    else if (crm == 0 && (op2 == 2 || op2 == 6))
+        range = true;
+    else if (crm == 4)
+        range = (op2 == 2 || op2 == 3 || op2 == 6 || op2 == 7);
+    else
+        return false;
+
+    if (!range) {
+        *base = (val & ((1ULL << 36) - 1)) << 12;
+        *pages = 1;
+        return true;
+    }
+    u32 tg = (u32)((val >> 46) & 3);
+    u32 scale = (u32)((val >> 44) & 3);
+    u32 num = (u32)((val >> 39) & 0x1f);
+    u32 shift = (tg == 2) ? 14 : (tg == 3) ? 16 : 12; /* TG=0 is reserved: treat as 4K */
+    *base = (val & ((1ULL << 37) - 1)) << shift;
+    *pages = (((u64)num + 1) << (5 * scale + 1)) << (shift - 12);
+    return true;
+}
+
 #endif
