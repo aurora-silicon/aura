@@ -258,6 +258,8 @@ GPU_MUTATIONS = {
     'text-size': lambda t: re.sub(r'\{T6050_GPU_TEXT,(\s*\{\{0x224, 4\},\s*\{0x23c, 8\},\s*\{0x49764)',
                                   r'{T6050_GPU_TEXT_D,\1', t, count=1),
     'unparsed-row': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125", \'S\', 0', 1),
+    'non-word-build': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125.1",\n      \'S\'', 1),
+    'build-with-space': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B 8125",\n      \'S\'', 1),
 }
 
 
@@ -275,3 +277,21 @@ def test_gpu_digest_fact_mutation_is_caught():
         if d['build'] == '26A428':
             d['gkts'][1] = hex(int(d['gkts'][1], 16) + 4)
     assert gen.gpu_digest_check(facts, GPU_SRC)[0]
+
+
+def test_gpu_digest_min_rows():
+    rows = len(gen.gpu_digest_check(FACTS, GPU_SRC)[1])
+    assert not gen.gpu_digest_check(FACTS, GPU_SRC, rows)[0]
+    assert gen.gpu_digest_check(FACTS, GPU_SRC, rows + 1)[0], 'a table below the floor passed'
+    m = re.search(r'(\bt6050_gpu\s*=\s*\{)', GPU_SRC)
+    end = GPU_SRC.index('};', m.end())
+    empty = GPU_SRC[:m.end()] + '\n' + GPU_SRC[end:]
+    errors, got = gen.gpu_digest_check(FACTS, empty)
+    assert not got and any('parsed build rows' in e for e in errors), errors
+
+
+def test_cli_min_gpu_rows():
+    import subprocess, sys
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/fwabi/aura_fw_gen.py'), '--min-gpu-rows', '999'],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and 'parsed build rows' in r.stdout, r.stdout + r.stderr

@@ -470,15 +470,21 @@ def gpu_digest_rows(source):
         fills = [(int(a, 0), int(b, 0)) for a, b in re.findall(rf'\{{\s*({GPU_DIGEST_NUM})\s*,\s*({GPU_DIGEST_NUM})\s*\}}', r[2])]
         sha = ''.join(f'{int(x, 16):02x}' for x in re.findall(r'0[xX]([0-9a-fA-F]{2})', r[3]))
         rows.append((line, r[4], r[5], size, fills, sha))
-    named = len(re.findall(r'"\w+"\s*,\s*\'\w\'', body))
+    # any string followed by a character literal is a build row, whatever its characters, so a build name the row
+    # pattern rejects ("26B123.1", "26B 123") is counted as unparsed instead of vanishing from both counts
+    named = len(re.findall(r'"(?:[^"\\]|\\.)*"\s*,\s*\'(?:[^\'\\]|\\.)+\'', body))
     if named != len(rows) + len(bad):
         bad.append(f'{GPU_DIGEST_TABLE}: {named - len(rows) - len(bad)} build rows did not parse')
     return rows, bad
 
 
-def gpu_digest_check(facts, source):
-    """Check 5: (errors, [(line, build)] of the rows checked)."""
+def gpu_digest_check(facts, source, min_rows=1):
+    """Check 5: (errors, [(line, build)] of the rows checked). Fewer than @min_rows parsed rows is an error, so an
+    emptied or renamed table cannot pass with nothing checked."""
     rows, errors = gpu_digest_rows(source)
+    if len(rows) < min_rows:
+        errors.append(f'{GPU_DIGEST_SOURCE}: {GPU_DIGEST_TABLE} has {len(rows)} parsed build rows, want at least '
+                      f'{min_rows}')
     by_sha = {}
     for d in facts.get('gpu_digests', ()):
         by_sha.setdefault(d['sha256'], []).append(d)
@@ -527,6 +533,8 @@ def main():
     ap.add_argument('--dcp-source', action='append', help=f'DCP pin source (default: {", ".join(DCP_SOURCES)})')
     ap.add_argument('--dcp-notes', action='store_true', help='also list the restore images no DCP pin names')
     ap.add_argument('--gpu-source', default=ROOT / GPU_DIGEST_SOURCE, help='two-image GPU table source')
+    ap.add_argument('--min-gpu-rows', type=int, default=1,
+                    help='fail when the two-image GPU table has fewer parsed build rows (default 1)')
     ap.add_argument('--check', action='store_true', help='check the tables (the default)')
     a = ap.parse_args()
     facts, source = load(a.facts), Path(a.source).read_text()
@@ -541,7 +549,7 @@ def main():
         vers = []
     derr, pins, notes = dcp_check(facts, {str(p): Path(p).read_text() for p in dcp_paths}, vers)
     errors += derr
-    gerr, grows = gpu_digest_check(facts, Path(a.gpu_source).read_text())
+    gerr, grows = gpu_digest_check(facts, Path(a.gpu_source).read_text(), a.min_gpu_rows)
     errors += gerr
     for e in errors:
         print('MISMATCH', e)
