@@ -2199,6 +2199,21 @@ void nvme_request_normal_shutdown(void)
  * left running. A running ANS (iBoot's session) is left exactly as it is. Returns 0 when ANS's
  * CPU runs for the next owner.
  */
+/* 1: T8142's storage PHY gate ST0_AUS5 is not active (an earlier stage powered ANS off), 0: it
+ * is, -1: unknown. */
+static int nvme_t8142_storage_gate_off(void)
+{
+    int count = pmgr_device_count();
+
+    for (int i = 0; i < count; i++) {
+        struct pmgr_gate g;
+        if (pmgr_device_at(i, &g) || g.virt || !g.psreg || strncmp(g.name, "ST0_AUS5", 16))
+            continue;
+        return FIELD_GET(GENMASK(7, 4), read32(g.psreg)) != PMGR_PS_ACTIVE;
+    }
+    return -1;
+}
+
 int nvme_prepare_wake_handoff(void)
 {
     if (chip_id != T8142 || !nvme_post_m4())
@@ -2223,6 +2238,17 @@ int nvme_prepare_wake_handoff(void)
         printf("nvme: wake handoff: ANS running (CPU status 0x%x); left as it is\n", status);
         return 0;
     }
+    /*
+     * Stopped with its storage power on: a stage handed it on reset for a cold start (the winmu
+     * ESP Stage 2's nvme_cold_handoff()). Its firmware isn't resuming a power-off; leave it.
+     */
+    int gate_off = nvme_t8142_storage_gate_off();
+    if (gate_off != 1) {
+        printf("nvme: wake handoff: ANS stopped (CPU status 0x%x), ST0_AUS5 %s; left for a cold "
+               "start\n",
+               status, gate_off ? "state unknown" : "on");
+        return 0;
+    }
 
     sart_dev_t *sart = sart_init("/arm-io/sart-ans");
     if (!sart)
@@ -2231,8 +2257,8 @@ int nvme_prepare_wake_handoff(void)
         nvme_sart_saved_cnt =
             sart_get_entries(sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
     sart_release(sart);
-    printf("nvme: wake handoff: ANS stopped (CPU status 0x%x), an earlier stage powered it off; "
-           "starting it again with the %d SART entries it kept\n",
+    printf("nvme: wake handoff: ANS stopped (CPU status 0x%x) and ST0_AUS5 off: an earlier stage "
+           "powered it off; starting it again with the %d SART entries it kept\n",
            status, nvme_sart_saved_cnt);
     if (!nvme_sart_saved_cnt) {
         printf("nvme: wake handoff: no SART entries to start ANS with\n");
