@@ -201,7 +201,7 @@ void hv_report_tlbi_traps(void)
 }
 
 /* ID_AA64PFR0_EL1.EL0 and .EL1 both 0b0001: no AArch32 at EL0 or EL1 (Arm ARM). */
-static bool hv_t8152_aarch64_only(void)
+static bool hv_aarch64_only(void)
 {
     u64 pfr0 = _mrs(sr_tkn(ID_AA64PFR0_EL1));
 
@@ -1284,7 +1284,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     }
 
     /*
-     * T8152: the rest of the ID group 3 space.  HCR_EL2.TID3 traps reads of
+     * The rest of the ID group 3 space.  HCR_EL2.TID3 traps reads of
      * every op0 3, op1 0, CRn 0, CRm 1-7 encoding (Arm ARM, HCR_EL2.TID3).  The
      * AArch64 ID registers are answered above (ID_AA64PFR0_EL1 with GIC = 1, the
      * system-register CPU interface hv_handle_t8152_gic_cpuif() emulates; the
@@ -1293,14 +1293,13 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
      * ID_AA64FPFR0_EL1 (CRm 4, op2 7) reads 0 too (no FP8 features advertised).
      * The AArch32 ID registers are UNKNOWN on an implementation without AArch32
      * at any Exception level (Arm ARM, ID_PFR0_EL1 and the other AArch32 ID
-     * registers), so 0 is a permitted value -- but only on such a core.  That
-     * T8152 has no AArch32 was not measured (measurement (f) recorded only the
-     * GIC field), so it is checked here at run time: ID_AA64PFR0_EL1.EL0 [3:0]
+     * registers), so 0 is a permitted value -- but only on such a core.  The
+     * core says so itself, whatever the SoC: ID_AA64PFR0_EL1.EL0 [3:0]
      * and .EL1 [7:4] must both read 0b0001, "AArch64 only" (Arm ARM,
      * ID_AA64PFR0_EL1).  Otherwise these reads keep the old path (the proxy).
      * EL2 never executes one of these encodings itself.
      */
-    if (chip_id == T8152 && is_read && hv_t8152_aarch64_only() &&
+    if (is_read && hv_aarch64_only() &&
         FIELD_GET(ESR_ISS_MSR_OP0, reg) == 3 &&
         FIELD_GET(ESR_ISS_MSR_OP1, reg) == 0 && FIELD_GET(ESR_ISS_MSR_CRn, reg) == 0 &&
         FIELD_GET(ESR_ISS_MSR_CRm, reg) >= 1 && FIELD_GET(ESR_ISS_MSR_CRm, reg) <= 7) {
