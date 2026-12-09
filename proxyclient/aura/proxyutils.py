@@ -42,7 +42,7 @@ VERSION_MAP = {
 
 class ProxyUtils(Reloadable):
     CODE_BUFFER_SIZE = 0x10000
-    def __init__(self, p, heap_size=1024 * 1024 * 1024, aura_heap=128 * 1024 * 1024):
+    def __init__(self, p, heap_size=1024 * 1024 * 1024, aura_heap=128 * 1024 * 1024, aura_limit=None):
         self.iface = p.iface
         self.proxy = p
         self.base = p.get_base()
@@ -85,8 +85,12 @@ class ProxyUtils(Reloadable):
             self.heap_base = int(os.environ.get("AURAHEAP", ""), 16)
 
         self.heap_base += aura_heap
+        # aura's own heap ends at aura_limit when the caller keeps a gap between the two heaps
+        # (the J813 MTP carveout, windows.py), else where the Python heap starts.
+        if aura_limit is None or aura_limit > self.heap_base:
+            aura_limit = self.heap_base
         try:
-            p.heapblock_set_limit(self.heap_base)
+            p.heapblock_set_limit(aura_limit)
         except ProxyRemoteError:
             pass
         self.heap_top = self.heap_base + self.heap_size
