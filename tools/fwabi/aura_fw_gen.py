@@ -5,7 +5,8 @@
 The facts are computed from Apple's public macOS restore images:
 - os_releases: the OS iBoot version string of each release;
 - gpu_images: the Mach-O UUIDs of every member of each GPU firmware image;
-- dcp_builds and dcp_images: the Mach-O UUIDs of each DCP firmware image of each release.
+- dcp_builds and dcp_images: the Mach-O UUIDs of each DCP firmware image of each release;
+- gpu_digests: each two-image GPU firmware's text size, record offsets and normalized digest.
 
 --check (default) proves:
 1. every release that has its own row in fw_versions[] carries the image's
@@ -18,10 +19,13 @@ The facts are computed from Apple's public macOS restore images:
    some restore image carries, and a pin in an initializer that names a release (enum
    fw_version) names the release of an image that carries it. --dcp-notes also lists, for each
    release that has pins, its restore images whose DCP image no pin names.
+5. every build row of the two-image GPU table (GPU_DIGEST_TABLE in GPU_DIGEST_SOURCE) carries the text
+   size, the boot-filled ranges and the digest that the restore image of its build gives (gpu_digests):
+   the ranges are those G17_FILL derives from the image's own record offsets, the digest is the image's.
 
 --emit prints the fw_versions[] rows of the releases that have their own row.
 
-Usage: tools/fwabi/aura_fw_gen.py [--check] [--facts JSON] [--source FILE] [--emit]
+Usage: tools/fwabi/aura_fw_gen.py [--check] [--facts JSON] [--source FILE] [--gpu-source FILE] [--emit]
 """
 import argparse
 import json
@@ -419,6 +423,89 @@ def dcp_check(facts, sources, vers):
     return errors, pins, notes
 
 
+# The two-image GPU table: text size, boot-filled ranges, digest, build and GPU letter of each build row.
+GPU_DIGEST_SOURCE = 'src/kboot_gpu.c'
+GPU_DIGEST_TABLE = 't6050_gpu'
+GPU_DIGEST_NUM = r'(?:0[xX][0-9a-fA-F]+|\d+)'
+GPU_DIGEST_ROW = (rf'\{{\s*(\w+)\s*,\s*\{{((?:\s*\{{\s*{GPU_DIGEST_NUM}\s*,\s*{GPU_DIGEST_NUM}\s*\}}\s*,?)+)\s*\}}\s*,'
+                  r'\s*\{((?:\s*0[xX][0-9a-fA-F]{2}\s*,?)+)\s*\}\s*,\s*"(\w+)"\s*,\s*\'(\w)\'\s*\}')
+
+
+def g17_fill(primary, gkts):
+    """The ranges the loader zeroes in a two-image GPU text before hashing, per member (base 0, then @primary): the
+    header word at 0x224 (4 bytes), the data address at 0x23c (8), the tunable block that ends at the member's GKTS
+    record (0x740) and the record block from that record (0x231). @gkts: the records' offsets in the joined text."""
+    out = []
+    for base, g in zip((0, primary), gkts):
+        out += [(base + 0x224, 4), (base + 0x23c, 8), (g - 0x740, 0x740), (g, 0x231)]
+    return out
+
+
+def gpu_digest_rows(source):
+    """(line, build, gpu, text, fills, sha256) of every build row of GPU_DIGEST_TABLE, and a message when a row (any
+    string build name followed by a GPU letter) did not parse, so a changed row is reported, never skipped."""
+    text = c_strip(source)
+    m = re.search(rf'\b{GPU_DIGEST_TABLE}\s*=\s*\{{', text)
+    if not m:
+        return [], [f'{GPU_DIGEST_TABLE}: table not found']
+    depth, i = 1, m.end()
+    while i < len(text) and depth:
+        if text[i] in '"\'':
+            j = i + 1
+            while j < len(text) and text[j] != text[i]:
+                j += 2 if text[j] == '\\' else 1
+            i = j + 1
+            continue
+        depth += {'{': 1, '}': -1}.get(text[i], 0)
+        i += 1
+    body, start = text[m.end():i - 1], m.end()
+    macros = {d[1]: int(d[2], 16) for d in re.finditer(r'(?m)^[ \t]*#\s*define\s+(\w+)\s+(0[xX][0-9a-fA-F]+)\b', text)}
+    rows, bad = [], []
+    for r in re.finditer(GPU_DIGEST_ROW, body):
+        size = macros.get(r[1]) if not re.fullmatch(r'0[xX][0-9a-fA-F]+', r[1]) else int(r[1], 16)
+        line = text.count('\n', 0, start + r.start(4)) + 1
+        if size is None:
+            bad.append(f'{GPU_DIGEST_SOURCE}:{line}: {GPU_DIGEST_TABLE} row {r[4]}: text size {r[1]} is no hex macro')
+            continue
+        fills = [(int(a, 0), int(b, 0)) for a, b in re.findall(rf'\{{\s*({GPU_DIGEST_NUM})\s*,\s*({GPU_DIGEST_NUM})\s*\}}', r[2])]
+        sha = ''.join(f'{int(x, 16):02x}' for x in re.findall(r'0[xX]([0-9a-fA-F]{2})', r[3]))
+        rows.append((line, r[4], r[5], size, fills, sha))
+    named = len(re.findall(r'"\w+"\s*,\s*\'\w\'', body))
+    if named != len(rows) + len(bad):
+        bad.append(f'{GPU_DIGEST_TABLE}: {named - len(rows) - len(bad)} build rows did not parse')
+    return rows, bad
+
+
+def gpu_digest_check(facts, source):
+    """Check 5: (errors, [(line, build)] of the rows checked)."""
+    rows, errors = gpu_digest_rows(source)
+    by_sha = {}
+    for d in facts.get('gpu_digests', ()):
+        by_sha.setdefault(d['sha256'], []).append(d)
+    for line, build, gpu, size, fills, sha in rows:
+        where = f'{GPU_DIGEST_SOURCE}:{line}: {build} G17{gpu}'
+        if len(sha) != 64:
+            errors.append(f'{where}: digest is not 32 bytes')
+            continue
+        have = by_sha.get(sha)
+        if not have:
+            errors.append(f'{where}: digest {sha[:16]}.. is no restore image\'s GPU firmware')
+            continue
+        own = [d for d in have if d['build'] == build]
+        if not own:
+            errors.append(f"{where}: digest {sha[:16]}.. is the {', '.join(sorted({d['build'] for d in have}))} "
+                          f"firmware, not {build}'s")
+            continue
+        d = own[0]
+        if size != int(d['text_size'], 16):
+            errors.append(f"{where}: text size {size:#x} != image {d['text_size']}")
+        want = g17_fill(int(d['primary_size'], 16), [int(g, 16) for g in d['gkts']])
+        if fills != want:
+            errors.append(f"{where}: boot-filled ranges {[(hex(a), hex(b)) for a, b in fills]} != image "
+                          f"{[(hex(a), hex(b)) for a, b in want]}")
+    return errors, [(r[0], r[1]) for r in rows]
+
+
 def emit(facts, source):
     vers, _, _ = rows(source)
     enum = {name: e for e, name, *_ in vers}
@@ -439,6 +526,7 @@ def main():
     ap.add_argument('--emit', action='store_true')
     ap.add_argument('--dcp-source', action='append', help=f'DCP pin source (default: {", ".join(DCP_SOURCES)})')
     ap.add_argument('--dcp-notes', action='store_true', help='also list the restore images no DCP pin names')
+    ap.add_argument('--gpu-source', default=ROOT / GPU_DIGEST_SOURCE, help='two-image GPU table source')
     ap.add_argument('--check', action='store_true', help='check the tables (the default)')
     a = ap.parse_args()
     facts, source = load(a.facts), Path(a.source).read_text()
@@ -453,13 +541,15 @@ def main():
         vers = []
     derr, pins, notes = dcp_check(facts, {str(p): Path(p).read_text() for p in dcp_paths}, vers)
     errors += derr
+    gerr, grows = gpu_digest_check(facts, Path(a.gpu_source).read_text())
+    errors += gerr
     for e in errors:
         print('MISMATCH', e)
     if a.dcp_notes:
         for n in notes:
             print('NOTE', n)
     print(f"{len(facts['os_releases'])} releases ({own} with their own row), {gpu} GPU image rows, {pins} DCP image "
-          f"pins: {'equal' if not errors else f'{len(errors)} mismatches'}")
+          f"pins, {len(grows)} GPU digest rows: {'equal' if not errors else f'{len(errors)} mismatches'}")
     return 1 if errors else 0
 
 
