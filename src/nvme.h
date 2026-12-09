@@ -78,6 +78,8 @@ extern void (*nvme_poll_hook)(void);
  * the RTKit mailbox is left alone (one CPU at a time drives it).
  */
 bool nvme_shutdown_for_reset(bool mailbox);
+/* CC.SHN for an ANS a guest drives itself (no aura session); see nvme.c. */
+bool nvme_guest_controller_shutdown(void);
 /* True while nvme_init() succeeded and no shutdown ended the session. */
 bool nvme_session_live(void);
 /* True after a setup or shutdown failure: every call refuses until a SoC reset. */

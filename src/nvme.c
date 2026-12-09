@@ -1422,6 +1422,60 @@ bool nvme_shutdown_for_reset(bool mailbox)
 
 
 /*
+ * A guest that drives ANS itself (Windows on J514s, where /arm-io is the guest's) leaves aura no
+ * NVMe session, so nvme_shutdown_for_reset() has nothing to close. Ask the controller for a normal
+ * shutdown through CC.SHN and wait for CSTS.SHST: CSTS only, the guest's queues and RTKit mailbox
+ * are not touched. M1-M3 layout (the NVMe registers in /arm-io/ans reg[3]) only. True when nothing
+ * can be in flight (ANS powered off, the controller disabled or already shut down) or once the
+ * controller confirms; false otherwise, and the caller must not reset.
+ */
+bool nvme_guest_controller_shutdown(void)
+{
+    int adt_path[8];
+    u64 base = 0, size = 0;
+    int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
+
+    if (node < 0 || adt_get_property(adt, node, "nvme-secure-bar") ||
+        adt_get_property(adt, node, "nvme-secure-reg-layout") ||
+        adt_get_reg(adt, adt_path, "reg", 3, &base, &size) < 0 || !base ||
+        size < NVME_CSTS + sizeof(u32)) {
+        printf("nvme: guest controller shutdown: no M1-M3 ANS NVMe window in the ADT\n");
+        return false;
+    }
+    int powered = pmgr_adt_is_powered("/arm-io/ans");
+    if (powered == 0) {
+        printf("nvme: guest controller shutdown: ANS is powered off; nothing in flight\n");
+        return true;
+    }
+    if (powered < 0) {
+        printf("nvme: guest controller shutdown: ANS power state unknown\n");
+        return false;
+    }
+
+    u32 cc = read32(base + NVME_CC), csts = read32(base + NVME_CSTS);
+    if (FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE) {
+        printf("nvme: guest controller shutdown: already shut down (CSTS 0x%x)\n", csts);
+        return true;
+    }
+    if (!(cc & NVME_CC_EN) || !(csts & NVME_CSTS_RDY)) {
+        printf("nvme: guest controller shutdown: controller not running (CC 0x%x, CSTS 0x%x)\n",
+               cc, csts);
+        return true;
+    }
+
+    u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+    mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
+    while (FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
+           !timeout_expired(timeout))
+        ;
+    csts = read32(base + NVME_CSTS);
+    bool done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    printf("nvme: guest controller shutdown: CC.SHN normal, SHST %s (CSTS 0x%x)\n",
+           done ? "done" : "NOT done", csts);
+    return done;
+}
+
+/*
  * Post-M4: an earlier stage powered ANS off and passed its SART entries on (nvme.sart=), and this
  * stage hasn't started it again.
  */

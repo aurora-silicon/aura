@@ -671,6 +671,18 @@ int pmgr_reset(int die, const char *name)
     (void)name;
     return 0;
 }
+int pmgr_reset_held(int die, const char *name)
+{
+    (void)die;
+    (void)name;
+    return 0;
+}
+/* nvme_guest_controller_shutdown(): the T8152 carrier never calls it (no guest owns ANS). */
+int pmgr_adt_is_powered(const char *path)
+{
+    (void)path;
+    return 0;
+}
 /* Upstream nvme.c's post-M4 and cold-handoff paths: never taken by the simulated T8152. */
 u64 ticks_to_usecs(u64 ticks)
 {
