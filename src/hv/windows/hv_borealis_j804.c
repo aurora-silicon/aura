@@ -14,6 +14,7 @@
 #include "hv_borealis_j804.h"
 #include "hv.h"
 #include "hv_audio_j804.h"
+#include "hv_audio_j813.h"
 #include "hv_ane_j804.h"
 #include "hv_avd_j804.h"
 #include "hv_ave_j804.h"
@@ -196,7 +197,7 @@ bool hv_borealis_j804_media_caps_hvc(u64 regs[4])
         return false;
 
     u64 caps = 0;
-    if (hv_audio_j804_ready())
+    if (hv_audio_j804_ready() || hv_audio_j813_ready())
         caps |= 1ULL;
     if (hv_isp_j804_ready())
         caps |= 2ULL;
