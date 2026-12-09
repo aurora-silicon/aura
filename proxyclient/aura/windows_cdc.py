@@ -21,6 +21,9 @@ class CdcSerialRecorder:
         self.finished = threading.Event()
         self.first_read = threading.Event()
         self.issues = []
+        # The vUART bridge is an optional input path: its faults are kept apart from
+        # self.issues so they never fail the logging capture that check() guards.
+        self.bridge_issues = []
         self.state = {"bytes_received": 0, "chunks_received": 0,
                       "sha256": hashlib.sha256().hexdigest()}
         self.dev = self.raw = self.text = self.thread = None
@@ -55,11 +58,14 @@ class CdcSerialRecorder:
             bdir = Path(self._bridge_dir)
             tx_dir = bdir / "tx"
             tx_dir.mkdir(parents=True, exist_ok=True)
-            for stale in tx_dir.iterdir():
+            # Only the bridge's own request files: anything else in tx/ is left alone.
+            for stale in tx_dir.glob("*.bin"):
+                if not stale.is_file():
+                    continue
                 try:
                     stale.unlink()
-                except OSError:
-                    pass
+                except OSError as error:
+                    self._bridge_issue("clear " + stale.name, error)
             rx_path = bdir / "rx.log"
             self._bridge_rx = rx_path.open("wb")
             self._bridge_tx_thread = threading.Thread(
@@ -67,13 +73,16 @@ class CdcSerialRecorder:
                 name="aura-guest-cdc-tx", daemon=True,
             )
             self._bridge_tx_thread.start()
-        except Exception:
+        except Exception as error:
+            self._bridge_issue("start", error)
             self._bridge_rx = None
 
     def _tx_poll_loop(self, tx_dir):
+        stuck = set()
         while not self.stop.is_set():
             try:
-                entries = sorted(p for p in tx_dir.iterdir() if p.suffix == ".bin")
+                entries = sorted(p for p in tx_dir.iterdir()
+                                 if p.suffix == ".bin" and p.is_file() and p.name not in stuck)
             except OSError:
                 entries = []
             if not entries:
@@ -85,18 +94,27 @@ class CdcSerialRecorder:
                 try:
                     data = path.read_bytes()
                     path.unlink(missing_ok=True)
-                except OSError:
+                except OSError as error:
+                    # Left in place: skipped from now on, so the loop never spins on it.
+                    stuck.add(path.name)
+                    self._bridge_issue("read " + path.name, error)
                     continue
                 if not data:
                     continue
                 with self._write_lock:
-                    if self.dev is not None and not self.stop.is_set():
+                    if self.dev is None or self.stop.is_set():
+                        continue
+                    try:
                         for off in range(0, len(data), _VUART_PACE_BYTES):
                             chunk = data[off : off + _VUART_PACE_BYTES]
                             self.dev.write(chunk)
                             self.dev.flush()
                             if len(data) > _VUART_PACE_BYTES:
                                 time.sleep(_VUART_PACE_DELAY)
+                    except OSError as error:
+                        # serial.SerialTimeoutException is an OSError: a guest that stops
+                        # reading loses this request, and the bridge goes on to the next.
+                        self._bridge_issue("write " + path.name, error)
 
     def _broadcast(self, data):
         rx = self._bridge_rx
@@ -116,6 +134,11 @@ class CdcSerialRecorder:
                 rx.close()
             except Exception:
                 pass
+
+    def _bridge_issue(self, phase, error):
+        if len(self.bridge_issues) < 16:
+            self.bridge_issues.append(phase + ": " + type(error).__name__ + ": " + str(error)[:512])
+        print(f"aura-guest-cdc: vUART bridge {phase}: {type(error).__name__}: {error}", flush=True)
 
     def _issue(self, phase, error):
         if len(self.issues) < 16:
@@ -191,6 +214,7 @@ class CdcSerialRecorder:
         return {"mode": "cdc", "device": self.device,
                 "raw": "guest-serial.bin", "readable": "guest-serial.log", **self.state,
                 "reader_stopped": self.finished.is_set(), "issues": list(self.issues),
+                "vuart_bridge_issues": list(self.bridge_issues),
                 "target_dropped_bytes": None, "drop_count_final": False,
                 "received_final": False, "capture_complete": False,
                 "completeness": "unavailable-on-raw-cdc", "bidirectional_kd": False}
