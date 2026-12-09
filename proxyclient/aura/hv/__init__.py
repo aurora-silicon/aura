@@ -2394,6 +2394,39 @@ class HV(Reloadable):
         chosen._properties[AHCI_PROPERTY] = value
         chosen._types[AHCI_PROPERTY] = (Bytes(len(value)), False)
 
+    def _publish_windows_gpu_fw(self, chosen):
+        """Measure T8142 gfx-asc + gfx1-asc __TEXT and publish /chosen/aura,windows-gpu-fw-v1."""
+        from ..windows import GPU_FW_BYTES, GPU_FW_PROPERTY, measure_t8142_gpu_fw
+        chosen._properties.pop(GPU_FW_PROPERTY, None)
+        chosen._types.pop(GPU_FW_PROPERTY, None)
+        self.windows_gpu_fw = None
+        if chosen.chip_id != 0x8142:
+            return
+        readmem = getattr(self.iface, "readmem", None)
+        if not callable(readmem):
+            return
+        cached = getattr(self.iface, "_aura_windows_gpu_fw", None)
+        if cached is None:
+            try:
+                cached = measure_t8142_gpu_fw(self.adt, readmem)
+            except Exception as err:
+                print(f"HV: GPU firmware measurement skipped: {err}")
+                return
+            if cached is None:
+                return
+            try:
+                setattr(self.iface, "_aura_windows_gpu_fw", cached)
+            except AttributeError:
+                pass
+            blob, receipt = cached
+            print(f"HV: GPU firmware __TEXT {receipt['text_phys']:#x}+{receipt['text_size']:#x} "
+                  f"build {receipt['build']:#x}, digest {receipt['sha256']}")
+        else:
+            blob, receipt = cached
+        chosen._properties[GPU_FW_PROPERTY] = blob
+        chosen._types[GPU_FW_PROPERTY] = (Bytes(GPU_FW_BYTES), False)
+        self.windows_gpu_fw = receipt
+
     def setup_adt(self):
         if self.windows:
             self._strip_windows_usb_nodes()
@@ -2456,6 +2489,7 @@ class HV(Reloadable):
                 chosen._types.pop(N1_PROPERTY, None)
             else:
                 raise ValueError("Unsupported N1 handoff profile")
+            self._publish_windows_gpu_fw(chosen)
         self.adt["product"].product_name += " on aura hypervisor"
         self.adt["product"].product_description += " on aura hypervisor"
         if self.emulate_sprr:

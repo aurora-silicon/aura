@@ -102,6 +102,31 @@ N1_BYTES = 128
 CPUFREQ_PROPERTY = "aura,windows-cpufreq-v1"
 # Mu Docs/j813-unified-display-marker.md: 4 bytes, LE 1 selects unified GPU+panel device.
 UNIFIED_DISPLAY_PROPERTY = "aura,windows-unified-display-v1"
+# docs/windows-gpu-fw.md: 48 bytes (<IIQ32s): build, text_size, text_phys, SHA-256 digest.
+GPU_FW_PROPERTY = "aura,windows-gpu-fw-v1"
+GPU_FW_BYTES = 48
+GPU_FW_MAX_TEXT_SIZE = 16 << 20
+T8142_GPU_FW_26B123 = 0x0026B123
+T8142_GPU_FW_BUILDS = (
+    {
+        "build": T8142_GPU_FW_26B123,
+        "text_size": 0x9C000,
+        "entropy": ((0x49D54, 0x49E37), (0x997E4, 0x998C7)),
+        "fill": (
+            (0x224, 4),
+            (0x23C, 8),
+            (0x49614, 0x740),
+            (0x49D54, 0x231),
+            (0x50224, 4),
+            (0x5023C, 8),
+            (0x990A4, 0x740),
+            (0x997E4, 0x231),
+        ),
+        "sha256": bytes.fromhex(
+            "e3ab327b731bf2f1749b04441f5cb5abfc23f341c399728e2cb46f68b17a39b9"
+        ),
+    },
+)
 UNIFIED_DISPLAY_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
@@ -838,6 +863,96 @@ def ecpu_boot_state_khz(state, chip, board, model, e_table):
     # J815 reuses J813's E-cluster OPP ladder, verified against the firmware's own e_table.
     _require_opp_table(e_table, J813_CPU_OPP_KHZ[0])
     return J813_CPU_OPP_KHZ[0][state - ECPU_HANDOFF_STATE]
+
+
+def _gpu_fw_text_range(adt, path):
+    if path not in adt:
+        return None
+    node = adt[path]
+    seg_raw = node._properties.get("segment-ranges")
+    names = node._properties.get("segment-names")
+    if not isinstance(seg_raw, (bytes, bytearray)) or len(seg_raw) < 32 or len(seg_raw) % 32 != 0:
+        return None
+    if isinstance(names, str):
+        names_b = names.encode("ascii", errors="ignore")
+    elif isinstance(names, (bytes, bytearray)):
+        names_b = bytes(names)
+    else:
+        return None
+    if len(names_b) < 6 or names_b[:6] != b"__TEXT" or (len(names_b) > 6 and names_b[6] not in (0, ord(";"))):
+        return None
+    phys, _iova, _remap, size, _unk = struct.unpack_from("<QQQII", seg_raw, 0)
+    if not phys or not size or (phys & 0x3FFF):
+        return None
+    return phys, size
+
+
+def classify_t8142_gpu_fw(raw, builds=T8142_GPU_FW_BUILDS):
+    """Classify combined gfx-asc + gfx1-asc __TEXT bytes without mutating `raw`.
+
+    Returns `(build, digest_bytes)`:
+      - matched build != 0: normalized SHA-256 for that build
+      - unknown build == 0: raw unnormalized SHA-256 of `raw`
+    """
+    raw_bytes = bytes(raw)
+    text_size = len(raw_bytes)
+    raw_digest = hashlib.sha256(raw_bytes).digest()
+    tags = (b"GKTS", b"ECAP")
+    for entry in builds:
+        if entry["text_size"] != text_size:
+            continue
+        records_ok = True
+        for role_offsets in entry["entropy"]:
+            for tag, off in zip(tags, role_offsets):
+                if (off < 0 or off > text_size or text_size - off < 16 or
+                        raw_bytes[off:off + 4] != tag or
+                        raw_bytes[off + 4:off + 8] != b"\x08\x00\x00\x00"):
+                    records_ok = False
+                    break
+            if not records_ok:
+                break
+        if not records_ok:
+            continue
+        work = bytearray(raw_bytes)
+        for role_offsets in entry["entropy"]:
+            for off in role_offsets:
+                work[off + 8:off + 16] = b"\x00" * 8
+        for off, length in entry["fill"]:
+            if off >= 0 and length >= 0 and off <= text_size and length <= text_size - off:
+                work[off:off + length] = b"\x00" * length
+        cand = hashlib.sha256(work).digest()
+        if cand == entry["sha256"]:
+            return entry["build"], cand
+    return 0, raw_digest
+
+
+def measure_t8142_gpu_fw(adt, readmem, builds=T8142_GPU_FW_BUILDS):
+    """Read and classify contiguous T8142 gfx-asc + gfx1-asc __TEXT.
+
+    Returns `(blob_48_bytes, receipt_dict)` or `None` if ADT ranges are absent/invalid.
+    """
+    gfx = _gpu_fw_text_range(adt, "/arm-io/gfx-asc")
+    gfx1 = _gpu_fw_text_range(adt, "/arm-io/gfx1-asc")
+    if gfx is None or gfx1 is None:
+        return None
+    gfx_phys, gfx_size = gfx
+    gfx1_phys, gfx1_size = gfx1
+    total_size = gfx_size + gfx1_size
+    if gfx1_phys != gfx_phys + gfx_size or total_size > GPU_FW_MAX_TEXT_SIZE or total_size > 0xFFFFFFFF:
+        return None
+    raw = readmem(gfx_phys, total_size)
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != total_size:
+        return None
+    build, digest = classify_t8142_gpu_fw(raw, builds=builds)
+    blob = struct.pack("<IIQ32s", build, total_size, gfx_phys, digest)
+    assert len(blob) == GPU_FW_BYTES
+    receipt = {
+        "build": build,
+        "text_phys": gfx_phys,
+        "text_size": total_size,
+        "sha256": digest.hex(),
+    }
+    return blob, receipt
 
 
 def validate_n1_descriptor(descriptor):

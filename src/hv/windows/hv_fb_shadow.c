@@ -6,6 +6,7 @@
 #include "fb_capture.h"
 #include "guest_diag.h"
 #include "hv_fatal.h"
+#include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_scanout.h"
 #include "malloc.h"
@@ -432,6 +433,16 @@ u64 hv_fb_shadow_ctl(u64 action)
     return prev;
 }
 
+static bool hv_fb_banner_active;
+static char hv_fb_banner_lines[3][160];
+
+static void hv_fb_stamp_banner_scanout(void);
+
+#define HV_FB_LOGSTRIP_ROWS  16
+#define HV_FB_LOGSTRIP_PITCH 34
+static u32 hv_fb_logstrip_top(void);
+static void hv_fb_stamp_logstrip_scanout(void);
+
 void hv_fb_convert_slice(u32 lines)
 {
     /* G6-S: while flips own the panel the scanout holds frames, not the shadow. */
@@ -483,6 +494,10 @@ void hv_fb_convert_slice(u32 lines)
             dst[x] = ((p & 0xff) << 2) | (((p >> 8) & 0xff) << 12) | (((p >> 16) & 0xff) << 22);
         }
     }
+    if (hv_fb_banner_active && start < 128)
+        hv_fb_stamp_banner_scanout();
+    if (end > hv_fb_logstrip_top())
+        hv_fb_stamp_logstrip_scanout();
     hv_fatal_fb_end();
 
     u64 t2 = hv_host_counter();
@@ -587,6 +602,133 @@ void hv_fb_report(void)
     hv_input_report();
     /* G6-S: vblank and flip rates, one line when the driver is active. */
     hv_scanout_report();
+}
+
+bool hv_fb_shadow_active(void)
+{
+    return hv_fb_shadow != NULL && !hv_scanout_owns_panel() &&
+           !__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
+}
+
+void hv_fb_convert_tick(void)
+{
+    if (!hv_fb_shadow_active())
+        return;
+    if (hv_soc_caps_get()->slow_primary_tick) {
+        u32 lines = hv_fb_source_cached ? hv_fb_height : 256;
+        if (lines >= hv_fb_height) {
+            u32 start = (u32)(__atomic_load_n(&hv_fb_cursor, __ATOMIC_RELAXED) % hv_fb_height);
+            if (start != 0) {
+                hv_fb_convert_slice(hv_fb_height - start);
+                hv_fb_convert_slice(start);
+            } else {
+                hv_fb_convert_slice(hv_fb_height);
+            }
+        } else {
+            hv_fb_convert_slice(lines);
+        }
+        return;
+    }
+    hv_fb_convert_slice(HV_FB_SLICE_TICK);
+}
+
+extern u8 _binary_build_font_retina_bin_start[];
+
+static void hv_fb_draw_text_row_scanout(u32 y0, const char *s)
+{
+    if (!hv_fb_scanout || !s)
+        return;
+    u32 x0 = 24;
+    for (const char *p = s; *p && x0 + 16 < hv_fb_stride_px; p++, x0 += 16) {
+        u8 c = (u8)*p;
+        if (c < 0x20 || c > 0x7e)
+            c = '?';
+        const u8 *glyph = &_binary_build_font_retina_bin_start[(size_t)(c - 0x20) * 16 * 32];
+        for (u32 gy = 0; gy < 32 && y0 + gy < hv_fb_height; gy++) {
+            u32 *row = hv_fb_scanout + (size_t)(y0 + gy) * hv_fb_stride_px + x0;
+            for (u32 gx = 0; gx < 16; gx++) {
+                u8 v = glyph[gy * 16 + gx];
+                /* X2R10G10B10: bright white text on dark navy bar */
+                row[gx] = v > 96 ? 0x3fffffffU : 0x04040140U;
+            }
+        }
+    }
+}
+
+static void hv_fb_stamp_banner_scanout(void)
+{
+    if (!hv_fb_scanout || !hv_fb_stride_px || hv_fb_height < 128)
+        return;
+    for (u32 y = 0; y < 124; y++) {
+        u32 *row = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
+        for (u32 x = 0; x < hv_fb_stride_px; x++)
+            row[x] = 0x04040140U;
+    }
+    hv_fb_draw_text_row_scanout(8, hv_fb_banner_lines[0]);
+    hv_fb_draw_text_row_scanout(46, hv_fb_banner_lines[1]);
+    hv_fb_draw_text_row_scanout(84, hv_fb_banner_lines[2]);
+}
+
+static u32 hv_fb_logstrip_top(void)
+{
+    u32 h = HV_FB_LOGSTRIP_ROWS * HV_FB_LOGSTRIP_PITCH + 12;
+    return hv_fb_height > h + 128 ? hv_fb_height - h : ~0U;
+}
+
+/* hv_logstrip.h: the last hypervisor and guest-serial lines over the bottom of the panel. */
+static void hv_fb_stamp_logstrip_scanout(void)
+{
+    static char rows[HV_FB_LOGSTRIP_ROWS][HV_LOGSTRIP_COLS + 1];
+    static DECLARE_SPINLOCK(strip_lock);
+    u32 top = hv_fb_logstrip_top();
+    if (!hv_fb_scanout || !hv_fb_stride_px || top == ~0U || !hv_logstrip_visible())
+        return;
+    spin_lock(&strip_lock);
+    u32 n = hv_logstrip_snapshot(rows, HV_FB_LOGSTRIP_ROWS);
+    for (u32 y = top; y < hv_fb_height; y++) {
+        u32 *row = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
+        for (u32 x = 0; x < hv_fb_stride_px; x++)
+            row[x] = 0x04040140U;
+    }
+    for (u32 i = 0; i < n; i++)
+        hv_fb_draw_text_row_scanout(top + 6 + i * HV_FB_LOGSTRIP_PITCH, rows[i]);
+    spin_unlock(&strip_lock);
+}
+
+void hv_fb_logstrip_refresh(void)
+{
+    if (!hv_fb_scanout)
+        return;
+    hv_fb_stamp_logstrip_scanout();
+    sysop("dsb sy");
+}
+
+void hv_fb_logstrip_fatal(u32 seconds)
+{
+    if (!hv_fb_scanout)
+        return;
+    hv_logstrip_force();
+    hv_fb_stamp_logstrip_scanout();
+    sysop("dsb sy");
+    /* A guest restart: the strip stays drawn for the steps that follow, without the hold. */
+    if (hv_logstrip_exit_was_clean())
+        return;
+    /* Long enough to photograph; the strip is redrawn as later lines arrive. */
+    for (u32 i = 0; i < seconds * 4; i++) {
+        udelay(250000);
+        hv_fb_stamp_logstrip_scanout();
+        sysop("dsb sy");
+    }
+}
+
+void hv_fb_draw_bugcheck_banner(const char *line1, const char *line2, const char *line3)
+{
+    snprintf(hv_fb_banner_lines[0], sizeof(hv_fb_banner_lines[0]), "%s", line1 ? line1 : "");
+    snprintf(hv_fb_banner_lines[1], sizeof(hv_fb_banner_lines[1]), "%s", line2 ? line2 : "");
+    snprintf(hv_fb_banner_lines[2], sizeof(hv_fb_banner_lines[2]), "%s", line3 ? line3 : "");
+    __atomic_store_n(&hv_fb_banner_active, true, __ATOMIC_RELEASE);
+    hv_fb_stamp_banner_scanout();
+    sysop("dsb sy");
 }
 
 bool hv_fb_shadow_contains(u64 pa)
