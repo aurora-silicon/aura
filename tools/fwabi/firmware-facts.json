@@ -1,6 +1,6 @@
 {
  "kind": "aura-firmware",
- "comment": "Computed from Apple's public macOS restore images: the OS iBoot version string of each release (read from the J313 iBoot image), the Mach-O UUIDs of every member of each GPU firmware image, and the Mach-O UUIDs of each DCP firmware image of each release (dcp_builds: the release of each restore image the DCP facts come from, with its iBoot string when os_releases does not carry it and the image is readable). Releases whose image was unreadable are omitted. gpu_digests: for each two-image GPU firmware (primary then secondary member), its text size, the primary member's text size, the offset of each member's boot-parameter block (GKTS record) in the joined text and the sha256 of the joined text with its boot-filled ranges zeroed.",
+ "comment": "Computed from Apple's public macOS restore images: the OS iBoot version string of each release (read from the J313 iBoot image; for a release with no restore image, from the J313 iBoot image of its full OTA, marked \"source\": \"ota\"), the Mach-O UUIDs of every member of each GPU firmware image, and the Mach-O UUIDs of each DCP firmware image of each release (dcp_builds: the release of each restore image the DCP facts come from, with its iBoot string when os_releases does not carry it and the image is readable). Releases whose image was unreadable are omitted. gpu_digests: for each two-image GPU firmware (primary then secondary member), its text size, the primary member's text size, the offset of each member's boot-parameter block (GKTS record) in the joined text and the sha256 of the joined text with its boot-filled ranges zeroed.",
  "os_releases": [
   {
    "release": "11.0.1",
@@ -376,6 +376,18 @@
    "release": "26.6.2",
    "build": "25G83",
    "iboot": "mBoot-18000.161.10"
+  },
+  {
+   "release": "26.7",
+   "build": "25G229",
+   "iboot": "mBoot-18000.161.10.701.1",
+   "source": "ota"
+  },
+  {
+   "release": "26.7.1",
+   "build": "25G241",
+   "iboot": "mBoot-18000.161.10.701.1",
+   "source": "ota"
   },
   {
    "release": "27.0",
