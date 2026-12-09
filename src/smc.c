@@ -82,14 +82,14 @@ static int smc_work(smc_dev_t *smc)
     return 0;
 }
 
-static void smc_send(smc_dev_t *smc, u64 message)
+static bool smc_send(smc_dev_t *smc, u64 message)
 {
     struct rtkit_message msg;
 
     msg.ep = SMC_ENDPOINT;
     msg.msg = message;
 
-    rtkit_send(smc->rtkit, &msg);
+    return rtkit_send(smc->rtkit, &msg);
 }
 
 static int smc_cmd_raw(smc_dev_t *smc, u64 message, u64 *reply)
@@ -100,7 +100,11 @@ static int smc_cmd_raw(smc_dev_t *smc, u64 message, u64 *reply)
 
     message |= FIELD_PREP(SMC_MSG_ID, id);
 
-    smc_send(smc, message);
+    if (!smc_send(smc, message)) {
+        smc->outstanding[id] = false;
+        printf("SMC: smc_send[0x%x] failed\n", id);
+        return -1;
+    }
     u64 timeout = smc->timeout_usec ? timeout_calculate(smc->timeout_usec) : 0;
     while (smc->outstanding[id]) {
         if (smc_work(smc) < 0) {
@@ -156,7 +160,30 @@ smc_dev_t *smc_init(void)
  * (HELLO and the endpoint map are bounded at 1 s each already; the IOP and AP power states by
  * `timeout_usec`) and the SMC_INITIALIZE answer (the shared memory) by `timeout_usec`.
  */
+static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt);
+
 smc_dev_t *smc_init_timed(u32 timeout_usec)
+{
+    return smc_init_common(timeout_usec, chip_id == T8152);
+}
+
+/*
+ * As smc_init_timed(), for a caller that knows the SMC firmware is already running with a guest's
+ * session (e.g., Windows power-off/restart after the guest's SMC drivers used it): a running IOP
+ * that sends no HELLO is adopted instead of failing. `timeout_usec` must not be 0, and also bounds
+ * every subsequent command on the adopted handle.
+ */
+smc_dev_t *smc_init_adopt_timed(u32 timeout_usec)
+{
+    if (!timeout_usec)
+        return NULL;
+    smc_dev_t *smc = smc_init_common(timeout_usec, true);
+    if (smc)
+        smc_set_timeout(smc, timeout_usec);
+    return smc;
+}
+
+static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)
 {
     smc_dev_t *smc = calloc(1, sizeof(smc_dev_t));
     if (!smc)
@@ -175,10 +202,11 @@ smc_dev_t *smc_init_timed(u32 timeout_usec)
     }
 
     /* On T8152 (J873g) a previous stage leaves the SMC running with its RTKit
-     * session established; every other machine boots it as before. */
+     * session established; every other machine boots it as before, unless the
+     * caller asked for adoption (smc_init_adopt_timed). */
     bool adopted = false;
     bool booted;
-    if (chip_id == T8152)
+    if (allow_adopt)
         booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted);
     else
         booted = timeout_usec ? rtkit_boot_timed(smc->rtkit, timeout_usec)
@@ -196,7 +224,10 @@ smc_dev_t *smc_init_timed(u32 timeout_usec)
     u64 initialize =
         FIELD_PREP(SMC_MSG_TYPE, SMC_INITIALIZE) | FIELD_PREP(SMC_MSG_ID, smc->msgid++);
 
-    smc_send(smc, initialize);
+    if (!smc_send(smc, initialize)) {
+        printf("SMC: failed to send SMC_INITIALIZE\n");
+        goto out_rtkit;
+    }
 
     /* An adopted session is confirmed only by the SMC endpoint answering. */
     u64 timeout = timeout_calculate(timeout_usec ? timeout_usec : 2 * USEC_PER_SEC);
