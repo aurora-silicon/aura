@@ -133,10 +133,17 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* J514s (Mac15,6 / T6030 M3 Pro 14") */
+        /*
+         * J514s (Mac15,6 / T6030 M3 Pro 14"). Not an isolating mode: every /arm-io device is
+         * the guest's, ANS and every DART included (proxyclient maps them as HW), so the guest
+         * can read and write the whole internal disk, macOS's container included, and DMA
+         * anywhere its DARTs reach. The reset path shuts its NVMe controller down
+         * (guest_owns_ans) so a reset never drops writes it was told were committed.
+         */
         .chip_id = T6030,
         .board_id = 0x04,
         .name = "T6030",
+        .guest_owns_ans = true,
         .lower_tick_when_fb_paused = true,
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,

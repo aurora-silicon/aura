@@ -734,7 +734,9 @@ def windows_system_reset(proxy):
     """Guest asked for SYSTEM_RESET (exit status 2): shut NVMe down, then reset by WD1.
 
     nvme_shutdown is a no-op when aura owns no NVMe session; a failure raises and the
-    machine is not reset (hold power to exit; nothing was written in M2/M3)."""
+    machine is not reset (hold power to exit; nothing was written in M2/M3). The reboot runs
+    the resident's flush_and_reboot(), which also shuts down an ANS the guest drove itself
+    (J514s) and parks instead of resetting if that is not confirmed."""
     proxy.nvme_shutdown()
     proxy.reboot()
 
@@ -1350,7 +1352,11 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             if (result == 2 and getattr(plan, "on_reset", "stay") == "reboot") or (
                 result == 1 and getattr(plan, "on_poweroff", "stay") == "reboot"
             ):
-                # Trigger full hardware reboot on guest reset or poweroff when requested.
+                # The reboot goes through the resident's flush_and_reboot(): aura's own NVMe
+                # session first (T8152, whose denylist keeps ANS from the guest), then, on a
+                # board whose guest drove ANS itself (J514s, hv_soc_caps guest_owns_ans), that
+                # controller's CC.SHN shutdown. Either unconfirmed and the resident parks
+                # instead of resetting.
                 report["result"] = (
                     "guest-reset-nvme-shutdown-then-reboot"
                     if result == 2

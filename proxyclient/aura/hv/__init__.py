@@ -1972,7 +1972,12 @@ class HV(Reloadable):
             print(f"T8152: passing through only the AIC {aic_base:#x} .. {aic_base + aic_size:#x}")
             self.add_tracer(irange(aic_base, aic_size), "HW", TraceMode.OFF)
         else:
-            # Map MMIO ranges as HW by default
+            # Map MMIO ranges as HW by default. This is not an isolating mode: the guest gets
+            # every /arm-io device, ANS and every DART (USB, PCIe, MTP) included, so it can
+            # read and write the whole internal disk, macOS's container included, and DMA
+            # wherever its DARTs reach, Aura's own memory included. Only T8152 above denies
+            # devices. Where the guest drives ANS itself (J514s), the resident's reset path
+            # shuts that controller down first (hv_soc_caps guest_owns_ans).
             for r in self.adt["/arm-io"].ranges:
                 print(f"Mapping MMIO range: {r.parent_addr:#x} .. {r.parent_addr + r.size:#x}")
                 self.add_tracer(irange(r.parent_addr, r.size), "HW", TraceMode.OFF)
