@@ -35,6 +35,12 @@
 
 #define DBI_RO_WR 0x8bc
 
+/* RC common control word the earlier J704 loader cleared before the PHY came up. */
+#define RC_CTRL_4 0x4
+
+/* The device tree describes J704's SD reader port (pci@2,0): j704_sd_prepare(). */
+static bool j704_sd_wanted;
+
 /* ADT GPIO(pin, flags) function: the GPIO controller's phandle, 'GPIO', then its arguments */
 #define GPIO_FOURCC_GPIO 0x4750494f /* "OIPG" in ADT byte order */
 
@@ -162,6 +168,15 @@ static int j813_n1_link(void)
 
     if (pmgr_adt_power_enable(APCIE))
         return -1;
+
+    /*
+     * J704: port 2 only leaves its busy state after a reset when this word is
+     * clear, as the earlier J704 loader left it before the PHY came up.
+     */
+    if (j704_sd_wanted) {
+        printf("j704-sd: RC control word 0x4 was 0x%x\n", read32(rc + RC_CTRL_4));
+        write32(rc + RC_CTRL_4, 0);
+    }
 
     /* _apcieGPInit: PHY tunables, reference PLL. */
     if (j813_tunables(APCIE, "apcie-phy-tunables", phy) ||
@@ -426,8 +441,10 @@ static int j704_sd_link(void)
     if (j813_wait(config + PORT_STATUS, BIT(0), BIT(0), 250000, "port 2 RUN"))
         return -1;
     clear32(config + PORT_APPCLK, PORT_APPCLK_CGDIS);
-    if (j813_wait(config + PORT_LINKSTS, BIT(2), 0, 250000, "port 2 idle"))
-        return -1;
+    /* Not fatal: the LTSSM below decides, and an untrained port is dropped. */
+    if (j813_wait(config + PORT_LINKSTS, BIT(2), 0, 1000000, "port 2 idle"))
+        printf("j704-sd: port 2 still busy (0x%x), trying the link anyway\n",
+               read32(config + PORT_LINKSTS));
 
     /* Root port DBI: the ADT tunables, then the ADT link speed on one lane. */
     set32(root + DBI_RO_WR, BIT(0));
@@ -541,6 +558,7 @@ int j813_n1_prepare(void *dt)
     if (status && strcmp(status, "okay") && strcmp(status, "ok"))
         return 0;
 
+    j704_sd_wanted = j704_sd_node(dt, node) >= 0;
     if (!j813_n1_link())
         return j704_sd_prepare(dt, node);
 
