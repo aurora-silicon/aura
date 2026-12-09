@@ -1,0 +1,373 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/*
+ * J813 (T8142, board_id 0x24) AOP audio: the EL2 half of AppleAopAudio's J804 ABI.
+ *
+ * Invariants:
+ *   - dart-aop (t8110) is iBoot's and its stream configuration is never written: no
+ *     TCR, TTBR, enable or protect register is touched. Only a vacant top-level slot
+ *     of each stream's existing four-level root is pointed at one shared table pair
+ *     mapping the 16 MiB arena; an occupied slot refuses that stream (it is the
+ *     firmware's, or another owner's). The only DART register written is the T8110
+ *     per-stream TLB flush.
+ *   - The AOP itself is not touched: Windows starts it (AppleAopAudio).
+ *   - The handoff carries the ADT speaker metadata (bop-config, amp-tx-zd-config,
+ *     speaker-config, amp-dcblocker-config) and the AOP IMU calibration for the
+ *     sensor broker. None of it is printed.
+ *   - On any failure nothing is mapped for the guest and J8MEDCAP bit 0 stays clear,
+ *     so the driver fails closed without touching the handoff IPA.
+ */
+
+#include "hv_audio_j813.h"
+#include "adt.h"
+#include "cpu_regs.h"
+#include "exception.h"
+#include "hv.h"
+#include "hv_audio_j804.h"
+#include "malloc.h"
+#include "memory.h"
+#include "soc.h"
+#include "string.h"
+#include "utils.h"
+
+#define J813_BOARD_ID 0x24
+
+#define J813_DART_AOP_BASE 0x390FC0000UL
+#define T8110_TLB_CMD          0x80UL
+#define T8110_TLB_CMD_BUSY     BIT(31)
+#define T8110_TLB_FLUSH_SID    (1U << 8)
+#define T8110_PROTECT          0x200UL
+#define T8110_TCR(sid)         (0x1000UL + 4UL * (sid))
+#define T8110_TTBR(sid)        (0x1400UL + 4UL * (sid))
+#define T8110_TCR_TRANSLATE    BIT(0)
+#define T8110_TCR_FOUR_LEVEL   BIT(3)
+#define T8110_TTBR_VALID       BIT(0)
+#define T8110_TTBR_ADDR        GENMASK(29, 2)
+#define T8110_TTBR_SHIFT       14
+#define T8110_PTE_OFFSET       GENMASK(39, 10)
+#define T8110_PTE_SP_END       GENMASK(51, 40)
+#define T8110_PTE_VALID        BIT(0)
+#define T8110_PAGE             SZ_16K
+#define T8110_ROOT_ENTRIES     64U /* IOVA bits 41:36 */
+
+#define J813_DVA_SID0 0x11000000000ULL /* Linux t8142 aop/admac apple,dma-range */
+#define J813_DVA_SID1 0x20000000000ULL /* setup port, ADT vm-base-1 */
+
+/* Mirrors the ext_* fields AppleAopAudio appends to struct j804_audio_handoff. */
+#define J813_AUDIO_EXT_MAGIC        0x5458334AU /* "J3XT" */
+#define J813_AUDIO_FLAG_DCBLK_VALID (1U << 8)
+
+struct j813_audio_handoff {
+    struct j804_audio_handoff base;
+    u32 ext_magic;
+    u32 ext_board_id;
+    u64 ext_dva_leap_base;
+    u32 ext_amp_count;
+    u8 ext_amp_dcblk[4];
+    u32 ext_dart_mapped_mask;
+    u32 ext_dart_protect;
+    u32 ext_dart_tcr[4];
+    u32 ext_dart_ttbr[4];
+};
+
+_Static_assert(sizeof(struct j804_audio_handoff) == 1008, "J804 handoff layout changed");
+_Static_assert(__builtin_offsetof(struct j813_audio_handoff, ext_magic) == 1008,
+               "J813 extension must follow the J804 layout");
+_Static_assert(sizeof(struct j813_audio_handoff) <= HV_AUDIO_HANDOFF_SIZE, "handoff page");
+
+/* The order of ext_dart_* and of the mapped mask bits. */
+static const struct {
+    u32 sid;
+    u64 dva;
+    const char *name;
+} j813_streams[4] = {
+    {0, J813_DVA_SID0, "aop"},
+    {1, J813_DVA_SID1, "setup"},
+    {8, J813_DVA_SID0, "admac-base-ns"},
+    {11, J813_DVA_SID0, "admac-leap-s"},
+};
+
+static bool audio_j813_prepared;
+
+bool hv_audio_j813_ready(void)
+{
+    return audio_j813_prepared;
+}
+
+static bool safe_read32(u64 pa, u32 *out)
+{
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    u32 v = read32(pa);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    if (exc_count != before)
+        return false;
+    *out = v;
+    return true;
+}
+
+static inline u64 t8110_table_pte(u64 pa)
+{
+    return FIELD_PREP(T8110_PTE_OFFSET, pa >> T8110_TTBR_SHIFT) | T8110_PTE_VALID;
+}
+
+static inline u64 t8110_leaf_pte(u64 pa)
+{
+    return FIELD_PREP(T8110_PTE_OFFSET, pa >> T8110_TTBR_SHIFT) |
+           FIELD_PREP(T8110_PTE_SP_END, 0xfff) | T8110_PTE_VALID;
+}
+
+static bool t8110_flush_sid(u32 sid)
+{
+    write32(J813_DART_AOP_BASE + T8110_TLB_CMD, T8110_TLB_FLUSH_SID | sid);
+    for (int i = 0; i < 10000; i++) {
+        u32 v = 0;
+        if (!safe_read32(J813_DART_AOP_BASE + T8110_TLB_CMD, &v))
+            return false;
+        if (!(v & T8110_TLB_CMD_BUSY))
+            return true;
+        udelay(1);
+    }
+    return false;
+}
+
+/*
+ * Point a vacant root slot of each stream at one L1 (entry 0 -> one L2 of 1024 leaf PTEs).
+ * Returns the mask of streams that now translate the arena.
+ */
+static u32 audio_j813_map_dart(u64 arena_pa, u64 dram_lo, u64 dram_hi,
+                               struct j813_audio_handoff *h)
+{
+    u64 *l1 = memalign(T8110_PAGE, T8110_PAGE);
+    u64 *l2 = memalign(T8110_PAGE, T8110_PAGE);
+    u32 mapped = 0;
+    u32 protect = 0;
+
+    if (!l1 || !l2) {
+        printf("HV: J813 Audio: cannot allocate dart-aop tables\n");
+        return 0;
+    }
+    memset(l1, 0, T8110_PAGE);
+    memset(l2, 0, T8110_PAGE);
+    for (u32 i = 0; i < HV_AUDIO_ARENA_SIZE / T8110_PAGE; i++)
+        l2[i] = t8110_leaf_pte(arena_pa + (u64)i * T8110_PAGE);
+    l1[0] = t8110_table_pte((u64)l2);
+    dc_cvac_range(l2, T8110_PAGE);
+    dc_cvac_range(l1, T8110_PAGE);
+    sysop("dsb sy");
+
+    if (!safe_read32(J813_DART_AOP_BASE + T8110_PROTECT, &protect)) {
+        printf("HV: J813 Audio: dart-aop register read faulted\n");
+        return 0;
+    }
+    h->ext_dart_protect = protect;
+
+    u64 l1_pte = t8110_table_pte((u64)l1);
+    for (u32 n = 0; n < ARRAY_SIZE(j813_streams); n++) {
+        u32 sid = j813_streams[n].sid;
+        u32 tcr = 0, ttbr = 0;
+
+        if (!safe_read32(J813_DART_AOP_BASE + T8110_TCR(sid), &tcr) ||
+            !safe_read32(J813_DART_AOP_BASE + T8110_TTBR(sid), &ttbr)) {
+            printf("HV: J813 Audio: dart-aop SID %u read faulted\n", sid);
+            continue;
+        }
+        h->ext_dart_tcr[n] = tcr;
+        h->ext_dart_ttbr[n] = ttbr;
+        if (!(ttbr & T8110_TTBR_VALID) || !(tcr & T8110_TCR_TRANSLATE) ||
+            !(tcr & T8110_TCR_FOUR_LEVEL)) {
+            printf("HV: J813 Audio: dart-aop SID %u (%s) has no four-level root "
+                   "(TCR=0x%x TTBR=0x%x); stream skipped\n",
+                   sid, j813_streams[n].name, tcr, ttbr);
+            continue;
+        }
+
+        u64 root = (u64)FIELD_GET(T8110_TTBR_ADDR, ttbr) << T8110_TTBR_SHIFT;
+        u32 idx = (u32)(j813_streams[n].dva >> 36);
+        if (root < dram_lo || root + T8110_PAGE > dram_hi || idx >= T8110_ROOT_ENTRIES) {
+            printf("HV: J813 Audio: dart-aop SID %u root 0x%lx outside DRAM; skipped\n", sid, root);
+            continue;
+        }
+
+        volatile u64 *entry = (volatile u64 *)(root + 8ULL * idx);
+        dc_civac_range((void *)entry, 8);
+        u64 cur = *entry;
+        if (cur & T8110_PTE_VALID) {
+            if (cur != l1_pte) {
+                printf("HV: J813 Audio: dart-aop SID %u slot %u in use (0x%lx); skipped\n", sid,
+                       idx, cur);
+                continue;
+            }
+        } else {
+            *entry = l1_pte;
+            dc_cvac_range((void *)entry, 8);
+            sysop("dsb sy");
+        }
+        if (!t8110_flush_sid(sid)) {
+            printf("HV: J813 Audio: dart-aop SID %u TLB flush did not complete\n", sid);
+            continue;
+        }
+        mapped |= BIT(n);
+    }
+
+    h->ext_dart_mapped_mask = mapped;
+    printf("HV: J813 Audio: dart-aop protect=0x%x streams mapped 0x%x "
+           "(aop/setup/base-ns/leap-s)\n",
+           protect, mapped);
+    return mapped;
+}
+
+static u32 le32_at(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static bool extract_loc0_cal(int node, const char *prop_name, struct j804_aop_cal_slot *out)
+{
+    u32 len = 0;
+    const u8 *prop = adt_getprop(adt, node, prop_name, &len);
+    if (!prop || len < 4 || prop[3] != 1U)
+        return false;
+
+    u32 count = prop[2];
+    u32 at = 4U;
+    for (u32 i = 0; i < count; i++) {
+        if (at + 8U > len)
+            return false;
+        u32 loc = le32_at(prop + at);
+        u32 plen = le32_at(prop + at + 4U);
+        if (plen > len - (at + 8U))
+            return false;
+        if (loc == 0U) {
+            if (plen == 0U || plen > J804_AOP_CAL_MAX_BYTES)
+                return false;
+            memcpy(out->data, prop + at + 8U, plen);
+            out->len = plen;
+            return true;
+        }
+        at += 8U + plen;
+    }
+    return false;
+}
+
+static void audio_j813_adt_metadata(struct j813_audio_handoff *h)
+{
+    struct j804_audio_handoff *b = &h->base;
+    int spk = adt_path_offset(adt, "/arm-io/i2c3/audio-speaker");
+
+    if (spk >= 0) {
+        u32 len = 0;
+        const u8 *v = adt_getprop(adt, spk, "bop-config", &len);
+        if (v && len == sizeof(b->bop_config)) {
+            memcpy(b->bop_config, v, len);
+            b->flags |= J804_AUDIO_FLAG_BOP_VALID;
+        }
+        /* One 8-byte row per amp in speaker-config order: four on J813. */
+        v = adt_getprop(adt, spk, "amp-tx-zd-config", &len);
+        if (v && len == 4 * sizeof(b->amp_tx_zd[0]))
+            memcpy(b->amp_tx_zd, v, len);
+        v = adt_getprop(adt, spk, "speaker-config", &len);
+        if (v && len > 0 && len <= sizeof(b->speaker_config)) {
+            memcpy(b->speaker_config, v, len);
+            b->speaker_config_len = len;
+        }
+        v = adt_getprop(adt, spk, "amp-dcblocker-config", &len);
+        if (v && len >= 2) {
+            h->ext_amp_dcblk[0] = v[0];
+            h->ext_amp_dcblk[1] = v[1];
+            b->flags |= J813_AUDIO_FLAG_DCBLK_VALID;
+        }
+    }
+
+    static const char *const accel_props[3] = {"accel-range-intr-cal", "accel-nominal-extr-cal",
+                                                "accel-range-extr-cal"};
+    static const char *const gyro_props[3] = {"gyro-range-intr-cal", "gyro-nominal-extr-cal",
+                                               "gyro-range-extr-cal"};
+    int accel = adt_path_offset(adt, "/arm-io/aop/iop-aop-nub/accel");
+    int gyro = adt_path_offset(adt, "/arm-io/aop/iop-aop-nub/gyro");
+    for (u32 i = 0; i < 3U; i++) {
+        if (accel >= 0 && extract_loc0_cal(accel, accel_props[i], &b->accel_cal[i]))
+            b->sensor_cal_mask |= BIT(i);
+        if (gyro >= 0 && extract_loc0_cal(gyro, gyro_props[i], &b->gyro_cal[i]))
+            b->sensor_cal_mask |= BIT(3 + i);
+    }
+    if (b->sensor_cal_mask)
+        b->flags |= J804_AUDIO_FLAG_SENSOR_CAL_VALID;
+}
+
+int hv_audio_j813_prepare(void)
+{
+    if (chip_id != T8142 || board_id != J813_BOARD_ID)
+        return 0;
+    if (audio_j813_prepared)
+        return 0;
+
+    int chosen = adt_path_offset(adt, "/chosen");
+    u64 dram_base = 0, dram_size = 0;
+    if (chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram_base) != sizeof(dram_base) ||
+        ADT_GETPROP(adt, chosen, "dram-size", &dram_size) != sizeof(dram_size) || !dram_size) {
+        printf("HV: J813 Audio: no DRAM bounds in /chosen; audio disabled\n");
+        return 0;
+    }
+
+    struct j813_audio_handoff *h = memalign(SZ_16K, HV_AUDIO_HANDOFF_SIZE);
+    void *arena = memalign(SZ_16K, HV_AUDIO_ARENA_SIZE);
+    if (!h || !arena) {
+        printf("HV: J813 Audio: cannot allocate the arena/handoff; audio disabled\n");
+        return 0;
+    }
+    memset(h, 0, HV_AUDIO_HANDOFF_SIZE);
+    dc_civac_range(arena, HV_AUDIO_ARENA_SIZE);
+    sysop("dsb sy");
+    mmu_add_mapping((u64)arena, (u64)arena, HV_AUDIO_ARENA_SIZE, MAIR_IDX_NORMAL_NC, PERM_RW);
+    memset(arena, 0, HV_AUDIO_ARENA_SIZE);
+    sysop("dsb sy");
+
+    u32 mapped = audio_j813_map_dart((u64)arena, dram_base, dram_base + dram_size, h);
+    if ((mapped & (BIT(0) | BIT(1))) != (BIT(0) | BIT(1))) {
+        printf("HV: J813 Audio: AOP or setup-port stream not mapped (0x%x); audio disabled\n",
+               mapped);
+        return 0;
+    }
+
+    struct j804_audio_handoff *b = &h->base;
+    b->magic = J804_AUDIO_HANDOFF_MAGIC;
+    b->version = J804_AUDIO_HANDOFF_VERSION;
+    if (mapped & BIT(3))
+        b->flags |= J804_AUDIO_FLAG_MIC_READY;
+    if (mapped & BIT(2))
+        b->flags |= J804_AUDIO_FLAG_JACK_READY | J804_AUDIO_FLAG_SPKR_READY;
+    b->speaker_id = 0xFFFFFFFFU; /* J813 has no speaker-id straps */
+    b->arena_ipa = HV_AUDIO_ARENA_IPA;
+    b->arena_pa = (u64)arena;
+    b->arena_size = HV_AUDIO_ARENA_SIZE;
+    b->dva_sid0_base = J813_DVA_SID0;
+    b->dva_sid1_base = J813_DVA_SID1;
+    b->amp_gain_max = 15U;
+    b->dvc_floor = 40U;
+    audio_j813_adt_metadata(h);
+
+    h->ext_magic = J813_AUDIO_EXT_MAGIC;
+    h->ext_board_id = J813_BOARD_ID;
+    h->ext_dva_leap_base = J813_DVA_SID0;
+    h->ext_amp_count = 4;
+
+    dc_civac_range(h, HV_AUDIO_HANDOFF_SIZE);
+    sysop("dsb sy");
+    if (hv_map_hw(HV_AUDIO_ARENA_IPA, (u64)arena, HV_AUDIO_ARENA_SIZE) < 0 ||
+        hv_map_hw_ro(HV_AUDIO_HANDOFF_BASE, (u64)h, HV_AUDIO_HANDOFF_SIZE) < 0) {
+        printf("HV: J813 Audio: stage-2 mapping failed; audio disabled\n");
+        return -1;
+    }
+
+    audio_j813_prepared = true;
+    printf("HV: J813 Audio: ready (handoff 0x%lx, arena IPA 0x%lx -> PA 0x%lx, flags 0x%x, "
+           "bop %s, dcblk %s)\n",
+           HV_AUDIO_HANDOFF_BASE, HV_AUDIO_ARENA_IPA, (u64)arena, b->flags,
+           (b->flags & J804_AUDIO_FLAG_BOP_VALID) ? "valid" : "absent",
+           (b->flags & J813_AUDIO_FLAG_DCBLK_VALID) ? "valid" : "absent");
+    return 0;
+}

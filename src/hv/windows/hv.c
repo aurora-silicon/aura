@@ -19,6 +19,7 @@
 #include "hv_ahci_nvme.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
+#include "hv_audio_j813.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
@@ -1824,6 +1825,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             return -1;
         }
     }
+#ifdef WINDOWS_AUDIO
+    /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
+    if (hv_audio_j813_prepare() < 0)
+        printf("HV: standalone audio setup failed (non-fatal)\n");
+#endif
 
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
