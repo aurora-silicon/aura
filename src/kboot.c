@@ -14558,6 +14558,17 @@ static const struct adt_tunable_info t8142_radio_tunables[] = {
     {"pcie-rc-gen4-shadow-tunables", "apple,tunable-radio-rc-gen4", 0, 0x1000, true},
 };
 
+/*
+ * J704's SD card reader port (pci-bridge2), when the board's tree gives the node its blocks
+ * (sd-port): the same tables, so that the driver trains that link again after a sleep too.
+ */
+static const struct adt_tunable_info t8142_sd_tunables[] = {
+    {"apcie-config-tunables", "apple,tunable-sd-port", 0, 0x8000, true},
+    {"pcie-rc-tunables", "apple,tunable-sd-rc", 0, 0x1000, true},
+    {"pcie-rc-gen3-shadow-tunables", "apple,tunable-sd-rc-gen3", 0, 0x1000, true},
+    {"pcie-rc-gen4-shadow-tunables", "apple,tunable-sd-rc-gen4", 0, 0x1000, true},
+};
+
 static int t8142_sleep_apcie_node(void)
 {
     int sleep_node = fdt_node_offset_by_compatible(dt, -1, "apple,t8142-sleep");
@@ -14567,8 +14578,42 @@ static int t8142_sleep_apcie_node(void)
     return ph ? fdt_node_offset_by_phandle(dt, fdt32_ld(ph)) : -1;
 }
 
+static void dt_set_t8142_sleep_sd(void)
+{
+    int node = t8142_sleep_apcie_node();
+    if (node < 0 || fdt_stringlist_search(dt, node, "reg-names", "sd-port") < 0 ||
+        fdt_getprop(dt, node, t8142_sd_tunables[0].fdt_name, NULL))
+        return;
+
+    int bnode = adt_path_offset(adt, "/arm-io/apcie/pci-bridge2");
+    if (bnode < 0)
+        return;
+    for (size_t i = 0; i < ARRAY_SIZE(t8142_sd_tunables); i++)
+        if (!t6040_apcie_st_tunable_ok(bnode, &t8142_sd_tunables[i])) {
+            printf("FDT: T8142 sleep: pci-bridge2 %s absent or malformed; not published\n",
+                   t8142_sd_tunables[i].adt_name);
+            return;
+        }
+    for (size_t i = 0; i < ARRAY_SIZE(t8142_sd_tunables); i++)
+        if ((node = t8142_sleep_apcie_node()) < 0 ||
+            dt_append_acio_tunable(bnode, node, &t8142_sd_tunables[i]) < 0)
+            goto undo;
+
+    printf("FDT: T8142 sleep: published the SD reader port's tables (4)\n");
+    return;
+
+undo:
+    printf("FDT: T8142 sleep: could not publish the SD reader port's tables\n");
+    if ((node = t8142_sleep_apcie_node()) >= 0)
+        for (size_t i = 0; i < ARRAY_SIZE(t8142_sd_tunables); i++)
+            fdt_delprop(dt, node, t8142_sd_tunables[i].fdt_name);
+}
+
 static int dt_set_t8142_sleep_apcie(void)
 {
+    /* Its own check: an earlier loader may have published the shared block's tables only. */
+    dt_set_t8142_sleep_sd();
+
     int node = t8142_sleep_apcie_node();
     if (node < 0)
         return 0;
