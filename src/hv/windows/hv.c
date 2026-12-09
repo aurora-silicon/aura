@@ -2481,7 +2481,13 @@ void hv_arm_tick(bool secondary)
         hv_tick_deadline_init(state, now, interval);
         if (is_secondary)
             hv_tick_deadline_complete(state, now);
-        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, interval));
+        u64 delay_cap = interval;
+        if (!is_secondary && hv_soc_caps_get()->slow_primary_tick && hv_fb_shadow_active()) {
+            u64 fb_interval = mrs(CNTFRQ_EL0) / 15;
+            if (fb_interval && fb_interval < delay_cap)
+                delay_cap = fb_interval;
+        }
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, delay_cap));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
         hv_host_timer_write_tval(interval);
@@ -2659,7 +2665,10 @@ void hv_tick(struct exc_info *ctx)
         u64 now = hv_host_counter();
         hv_tick_deadline_init(state, now, hv_tick_interval);
         if (!hv_tick_deadline_due(state, now)) {
-            /* A short WFI expiry still services host I/O, not the full scan/report path. */
+            /* A short WFI/FB expiry still refreshes the shadow and services host I/O,
+             * not the full 1 Hz scan/report housekeeping path. */
+            if (hv_soc_caps_get()->slow_primary_tick && hv_fb_shadow_active())
+                hv_fb_convert_tick();
             hv_windows_serial_flush();
             hv_tick_host_io(ctx);
             return;
@@ -2688,7 +2697,10 @@ void hv_tick(struct exc_info *ctx)
      * so it converts only a band. Idle cores parking in WFI do the bulk of the
      * work, unlocked. See hv_fb_convert_slice().
      */
-    hv_fb_convert_slice(HV_FB_SLICE_TICK);
+    if (hv_soc_caps_get()->slow_primary_tick)
+        hv_fb_convert_tick();
+    else
+        hv_fb_convert_slice(HV_FB_SLICE_TICK);
     hv_fatal_stage(HV_FATAL_STAGE_REPORT);
     /* Same budget rationale as the slice above: bounded work on an exit that
      * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */
