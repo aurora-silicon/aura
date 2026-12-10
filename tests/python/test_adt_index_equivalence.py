@@ -376,6 +376,8 @@ def test_proxy_exception_read_error_releases_session(tmp_path):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* macOS <stdio.h> makes snprintf a fortify macro, which breaks utils.h's prototype. */
+#undef snprintf
 #include "proxy.h"
 #include "uartproxy.h"
 #undef printf
