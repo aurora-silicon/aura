@@ -12,7 +12,7 @@
  *   2. every entry a hardware TLB could still hold (the model below: anything the shadow ever
  *      had valid, minus what a host_tlbi() under the shadow VMID removed) equals it too.
  *
- * Ways the code under test can fail, written down before WINDOWS_NV2_FAST_TLBI was written:
+ * Ways the code under test can fail, written down before the exact invalidation was written:
  *   F1  IPAS2E1 at one address of a multi-page L1 leaf (2M/1G block, 16K/64K page) leaves the
  *       leaf's other shadow pages mapped.
  *   F2  a shadow 2M block made from an L1 1G block survives an IPAS2E1 outside its own 2M.
@@ -22,7 +22,7 @@
  *   F5  a shadow entry is cleared but no hardware TLBI under the shadow VMID follows.
  *   F6  a fault reports MAPPED for an access L1 denies, or INJECT for one it allows.
  *
- * Single-threaded: the fault/invalidation race the fast path also closes (shadow_inv_seq) is not
+ * Single-threaded: the fault/invalidation race the code also closes (shadow_inv_seq) is not
  * exercised here.
  *
  * Output: "PASS <check>" lines, a final "RESULT ok steps=<n> ..." line; exit 1 on the first
@@ -508,7 +508,6 @@ static void do_range(void)
 /* ---- RIPAS2/IPAS2 decode against the Arm ARM (F4) ---- */
 static void check_decode(void)
 {
-#ifdef WINDOWS_NV2_FAST_TLBI
     for (unsigned crm = 0; crm < 16; crm++)
         for (unsigned op2 = 0; op2 < 8; op2++) {
             bool ipa_op = (crm == 0 && (op2 == 1 || op2 == 2 || op2 == 5 || op2 == 6)) || crm == 4;
@@ -536,7 +535,6 @@ static void check_decode(void)
             }
         }
     printf("PASS decode_ipa_tlbi\n");
-#endif
 }
 
 int main(int argc, char **argv)

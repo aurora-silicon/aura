@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Mutation check for host.c: each mutant of the WINDOWS_NV2_FAST_TLBI path (applied to the
+"""Mutation check for host.c: each mutant of the exact invalidation path (applied to the
 test's copy of hv_shadow_s2.c, never to src/) must make the differential test fail.
    python3 -I tests/windows_shadow_s2/mutants.py <out-dir> [steps]"""
 import pathlib, subprocess, sys
 here = pathlib.Path(__file__).resolve().parent
 out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True); steps = sys.argv[2] if len(sys.argv) > 2 else '60000'
-ALL = ['-DWINDOWS_NV2_FAST_TLBI']
 MUTANTS = [
     ('F1 no leaf widening', 'u64 sz = 1ULL << shadow_pte_leaf_log2(pte);', 'u64 sz = 4096;'),
     ('F2 skip far slots', 'if (!in && mx <= 21) {', 'if (!in) {'),
@@ -28,7 +27,7 @@ for name, a, b in MUTANTS:
     else: print('STALE mutant (pattern not found once):', name); bad += 1; continue
     (out / 'hv_shadow_s2.c').write_text(c); (out / 'hv_shadow_s2.h').write_text(h)
     exe = out / 'mut'
-    subprocess.run(['cc', '-std=gnu11', '-O1', '-w', '-iquote', str(out), *ALL, '-o', str(exe), str(out / 'host.c')], check=True)
+    subprocess.run(['cc', '-std=gnu11', '-O1', '-w', '-iquote', str(out), '-o', str(exe), str(out / 'host.c')], check=True)
     r = subprocess.run([str(exe), steps, '3'], capture_output=True, text=True)
     if r.returncode == 0: print('SURVIVED', name); bad += 1
     else: print('killed  ', name, '|', (r.stderr.strip().splitlines() or ['?'])[0][:110])

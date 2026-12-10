@@ -36,13 +36,12 @@
 #define SHADOW_PTE_OA_MASK GENMASK(47, 12)
 
 /*
- * WINDOWS_NV2_FAST_TLBI (Makefile, off by default): L1 TLBIs by IPA or IPA range clear exactly
- * the shadow entries built from an L1 leaf that holds/overlaps the address(es), at any range
- * size, instead of one 4K page (too little for a block leaf) or the whole root (range > 4 MiB).
- * A fault that walked L1 while an invalidation ran does not install what it walked.
- * tests/windows_shadow_s2/run.sh checks both builds against a reference model.
+ * L1 TLBIs by IPA or IPA range clear exactly the shadow entries built from an L1 leaf that
+ * holds/overlaps the address(es), at any range size. A fault that walked L1 while an
+ * invalidation ran does not install what it walked. tests/windows_shadow_s2/run.sh checks this
+ * against a reference model.
  *
- * FAST_TLBI invariant: every valid shadow leaf records in software bits [58:55] (ignored by
+ * Invariant: every valid shadow leaf records in software bits [58:55] (ignored by
  * the hardware walker) the size of the L1 stage-2 leaf it was built from;
  * shadow_page_maxleaf[] is an upper bound of those sizes in each L3 table and
  * root->max_leaf_log2 in the whole root. Both only grow until the table/root is dropped. A TLBI
@@ -62,7 +61,7 @@ struct shadow_root {
     u16 page_head;
     u16 page_tail;
     u32 page_count;
-    /* FAST_TLBI bookkeeping (reset whenever the root's tables are dropped). */
+    /* Largest recorded L1 leaf size (reset whenever the root's tables are dropped). */
     u8 max_leaf_log2;
 };
 
@@ -97,7 +96,6 @@ static inline void shadow_root_reset_meta(struct shadow_root *r)
     r->max_leaf_log2 = SHADOW_LEAF_MIN_LOG2;
 }
 
-#ifdef WINDOWS_NV2_FAST_TLBI
 /* Bumped (under shadow_lock) by every invalidation; a fault that sees it move does not install. */
 static u64 shadow_inv_seq;
 /* Upper bound of the recorded L1 leaf size (log2) in each pool page used as an L3 table. */
@@ -122,7 +120,6 @@ static inline u32 shadow_pte_leaf_log2(u64 pte)
 
 /* Pool page index of a live shadow table (all live tables are in the active pool). */
 static inline u32 shadow_page_idx(const void *p);
-#endif
 
 static inline u64 shadow_make_hw_vttbr(const struct shadow_root *r)
 {
@@ -154,13 +151,10 @@ static u64 *shadow_alloc_page_locked(struct shadow_root *r)
 
     u64 *p = (u64 *)(pool + (size_t)idx * SHADOW_PAGE_SIZE);
     memset(p, 0, SHADOW_PAGE_SIZE);
-#ifdef WINDOWS_NV2_FAST_TLBI
     shadow_page_maxleaf[idx] = SHADOW_LEAF_MIN_LOG2;
-#endif
     return p;
 }
 
-#ifdef WINDOWS_NV2_FAST_TLBI
 static inline u32 shadow_page_idx(const void *p)
 {
     return (u32)(((const u8 *)p - shadow_pools[shadow_active_pool]) / SHADOW_PAGE_SIZE);
@@ -183,7 +177,6 @@ static inline void shadow_note_leaf_locked(struct shadow_root *r, u64 *l3, u32 l
             shadow_page_maxleaf[idx] = (u8)lg;
     }
 }
-#endif
 
 static void shadow_detach_root_pages_locked(struct shadow_root *r, u16 *head_io, u16 *tail_io,
                                             u32 *cnt_io)
@@ -236,9 +229,7 @@ static void shadow_recycle_all_locked(bool keep_bindings)
             shadow_roots[i].l1_vttbr = 0;
         }
     }
-#ifdef WINDOWS_NV2_FAST_TLBI
     shadow_inv_seq++;
-#endif
     sysop("dsb ishst");
     __asm__ volatile("tlbi alle1is" ::: "memory");
     sysop("dsb ish");
@@ -682,9 +673,7 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
             return false;
         u64 base_pa = old & GENMASK(47, 21);
         u64 old_attrs = old & ~(GENMASK(47, 12) | SHADOW_PTE_TABLE | SHADOW_PTE_VALID);
-#ifdef WINDOWS_NV2_FAST_TLBI
         shadow_note_leaf_locked(r, l3, shadow_pte_leaf_log2(old));
-#endif
         for (u64 k = 0; k < SHADOW_ENTRIES; k++)
             l3[k] = (base_pa + (k << 12)) | old_attrs | SHADOW_PTE_PAGE | SHADOW_PTE_VALID;
         sysop("dsb ishst");
@@ -711,10 +700,8 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
 {
     struct l1_s2_leaf leaf;
     u32 fsc = 0;
-#ifdef WINDOWS_NV2_FAST_TLBI
     /* Any invalidation from here to the install below may have removed what we walk now. */
     u64 seq0 = __atomic_load_n(&shadow_inv_seq, __ATOMIC_ACQUIRE);
-#endif
 
     if (!shadow_walk_l1(l1_vttbr, l1_vtcr, l2_ipa, is_write, is_exec, is_el0, &leaf, &fsc)) {
         if (l1_fsc_out)
@@ -766,9 +753,7 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
                 (((u64)s2ap) << 6) |
                 (((u64)leaf.sh) << 8) |
                 (((u64)leaf.xn) << 53);
-#ifdef WINDOWS_NV2_FAST_TLBI
     attrs |= shadow_sw_leaf(leaf.block_size);
-#endif
 
     if (__builtin_expect(__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0, 0))
         hv_shadow_s2_init();
@@ -776,12 +761,10 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
     bool was_valid = false;
     u64 *l3_tbl = NULL;
     spin_lock(&shadow_lock);
-#ifdef WINDOWS_NV2_FAST_TLBI
     if (__atomic_load_n(&shadow_inv_seq, __ATOMIC_RELAXED) != seq0) {
         spin_unlock(&shadow_lock);
         return HV_S2_MAPPED; /* nothing installed: L2 retries the access and walks again */
     }
-#endif
     struct shadow_root *r = shadow_find_or_alloc_locked(l1_vttbr);
     if (!r || !shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid, &l3_tbl)) {
         shadow_recycle_all_locked(true);
@@ -831,10 +814,8 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
         if (batched)
             sysop("dsb ishst");
     }
-#ifdef WINDOWS_NV2_FAST_TLBI
     if (r)
         shadow_note_leaf_locked(r, l3_tbl, shadow_pte_leaf_log2(attrs));
-#endif
 
     u64 hw_vttbr = r ? shadow_make_hw_vttbr(r) : 0;
     spin_unlock(&shadow_lock);
@@ -854,123 +835,6 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
 
     return HV_S2_MAPPED;
 }
-
-#ifndef WINDOWS_NV2_FAST_TLBI
-static void shadow_inv_ipa_range_default(u64 l1_vttbr, u64 base_ipa, u64 pages)
-{
-    if (!pages || __atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0)
-        return;
-
-    u64 hw_vttbrs[SHADOW_MAX_ROOTS];
-    bool root_vmall[SHADOW_MAX_ROOTS];
-    u64 cleared_ipas[SHADOW_IPA_TLBI_MAX];
-    u32 n_roots = 0;
-    u32 n_cleared = 0;
-    bool overflow = false;
-
-    spin_lock(&shadow_lock);
-    for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
-        struct shadow_root *r = &shadow_roots[i];
-        if (!r->in_use)
-            continue;
-        /* Match by exact VTTBR or same L1 VMID. */
-        if (r->l1_vttbr != l1_vttbr && ((r->l1_vttbr >> 48) != (l1_vttbr >> 48)))
-            continue;
-
-        bool dirty = false;
-        bool need_vmall = false;
-        u64 *l1 = r->l1_table;
-
-        for (u64 p = 0; p < pages;) {
-            u64 ipa = base_ipa + (p << 12);
-            if ((ipa >> shadow_ia_bits) != 0)
-                break;
-
-            u64 i1 = (ipa >> 30) & (shadow_l1_entries - 1);
-            u64 d1 = l1[i1];
-            if (!(d1 & SHADOW_PTE_VALID)) {
-                u64 next = ((ipa >> 30) + 1ULL) << 30;
-                u64 step = (next - ipa) >> 12;
-                p += step;
-                continue;
-            }
-            if ((d1 & SHADOW_PTE_TABLE) == 0) {
-                /* Drop 1 GiB block so live pages demand-refault cleanly. */
-                l1[i1] = 0;
-                dirty = true;
-                need_vmall = true;
-                u64 next = ((ipa >> 30) + 1ULL) << 30;
-                p += (next - ipa) >> 12;
-                continue;
-            }
-
-            u64 *l2 = (u64 *)(d1 & SHADOW_PTE_OA_MASK);
-            u64 i2 = (ipa >> 21) & 0x1ff;
-            u64 d2 = l2[i2];
-            if (!(d2 & SHADOW_PTE_VALID)) {
-                u64 next = ((ipa >> 21) + 1ULL) << 21;
-                p += (next - ipa) >> 12;
-                continue;
-            }
-            if ((d2 & SHADOW_PTE_TABLE) == 0) {
-                /* Drop 2 MiB block and force VMALLS12E1IS so combined S1+S2 TLBs
-                 * across the whole 2 MiB span cannot remain stale. */
-                l2[i2] = 0;
-                dirty = true;
-                need_vmall = true;
-                u64 next = ((ipa >> 21) + 1ULL) << 21;
-                p += (next - ipa) >> 12;
-                continue;
-            }
-
-            u64 *l3 = (u64 *)(d2 & SHADOW_PTE_OA_MASK);
-            u64 i3 = (ipa >> 12) & 0x1ff;
-            u64 run = SHADOW_ENTRIES - i3;
-            if (run > pages - p)
-                run = pages - p;
-            for (u64 k = 0; k < run; k++) {
-                if (l3[i3 + k] & SHADOW_PTE_VALID) {
-                    l3[i3 + k] = 0;
-                    dirty = true;
-                    if (n_cleared < SHADOW_IPA_TLBI_MAX)
-                        cleared_ipas[n_cleared++] = ipa + (k << 12);
-                    else
-                        overflow = true;
-                }
-            }
-            p += run;
-        }
-
-        if (dirty) {
-            hw_vttbrs[n_roots] = shadow_make_hw_vttbr(r);
-            root_vmall[n_roots] = need_vmall;
-            n_roots++;
-        }
-    }
-    if (n_roots)
-        sysop("dsb ishst");
-    spin_unlock(&shadow_lock);
-
-    if (!n_roots)
-        return;
-
-    u64 saved = mrs(VTTBR_EL2);
-    for (u32 i = 0; i < n_roots; i++) {
-        msr(VTTBR_EL2, hw_vttbrs[i]);
-        sysop("isb");
-        if (overflow || root_vmall[i] || n_roots > 1) {
-            __asm__ volatile("tlbi vmalls12e1is" ::: "memory");
-        } else {
-            for (u32 j = 0; j < n_cleared; j++)
-                __asm__ volatile("tlbi ipas2e1is, %0" ::"r"(cleared_ipas[j] >> 12) : "memory");
-        }
-    }
-    sysop("dsb ish");
-    msr(VTTBR_EL2, saved);
-    sysop("isb");
-}
-
-#endif
 
 static void shadow_inv_vm_drop(u64 l1_vttbr)
 {
@@ -998,9 +862,7 @@ static void shadow_inv_vm_drop(u64 l1_vttbr)
         shadow_detach_root_pages_locked(r, &reclaim_head, &reclaim_tail, &reclaim_cnt);
         shadow_root_reset_meta(r);
     }
-#ifdef WINDOWS_NV2_FAST_TLBI
     shadow_inv_seq++;
-#endif
     if (n_inv)
         sysop("dsb ishst");
     spin_unlock(&shadow_lock);
@@ -1024,7 +886,6 @@ static void shadow_inv_vm_drop(u64 l1_vttbr)
     }
 }
 
-#ifdef WINDOWS_NV2_FAST_TLBI
 /* Hardware TLBIs one invalidation owes, gathered under shadow_lock and issued after it. */
 struct shadow_tlbi_plan {
     bool vmall;
@@ -1168,17 +1029,12 @@ static void shadow_fast_inv_range(u64 l1_vttbr, u64 base_ipa, u64 pages)
     msr(VTTBR_EL2, saved);
     sysop("isb");
 }
-#endif
 
 void hv_shadow_s2_inv_ipa_range(u64 l1_vttbr, u64 base_ipa, u64 pages)
 {
     if (!pages || __atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0)
         return;
-#ifdef WINDOWS_NV2_FAST_TLBI
     shadow_fast_inv_range(l1_vttbr, base_ipa, pages);
-#else
-    shadow_inv_ipa_range_default(l1_vttbr, base_ipa, pages);
-#endif
 }
 
 void hv_shadow_s2_inv_ipa(u64 l1_vttbr, u64 l2_ipa)

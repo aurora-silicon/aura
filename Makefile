@@ -135,11 +135,6 @@ CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
 endif
 
-# Windows nested EL2 (FEAT_NV2): exact shadow stage-2 invalidation for L1 TLBIs by IPA and IPA
-# range (src/hv/windows/hv_shadow_s2.c); host test: tests/windows_shadow_s2/run.sh.
-ifeq ($(WINDOWS_NV2_FAST_TLBI),1)
-CFG += WINDOWS_NV2_FAST_TLBI
-endif
 # Select an ESP-loaded image and omit the embedded Stage 1 configuration.
 # Transport and handoff special cases remain scoped to their supported chips;
 # the option does not imply hardware qualification on every platform.

@@ -1,10 +1,8 @@
 #!/bin/sh
 # Host differential test of the NV2 shadow stage-2 (see host.c for the failure modes it covers).
-# Builds src/hv/windows/hv_shadow_s2.c verbatim (inline tlbi -> host_tlbi), under ASan/UBSan, with
-# and without WINDOWS_NV2_FAST_TLBI.
+# Builds src/hv/windows/hv_shadow_s2.c verbatim (inline tlbi -> host_tlbi) under ASan/UBSan and
+# runs it; it must pass.
 #   sh tests/windows_shadow_s2/run.sh [steps] [seeds]
-# The WINDOWS_NV2_FAST_TLBI build must pass. The default build is run too and its verdict
-# reported: it is expected to fail F1/F2, the stale entries WINDOWS_NV2_FAST_TLBI fixes.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-$(mktemp -d)}
@@ -28,11 +26,6 @@ run() {
         return 1
     fi
 }
-run fast_tlbi -DWINDOWS_NV2_FAST_TLBI || status=1
-if run default; then
-    echo "NOTE default build passed this run"
-else
-    echo "NOTE default build fails as expected (stale entries F1/F2, fixed by WINDOWS_NV2_FAST_TLBI)"
-fi
+run shadow_s2 || status=1
 echo "logs: $OUT"
 exit $status
