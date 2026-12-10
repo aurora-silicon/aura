@@ -8,8 +8,8 @@
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "iodev.h"
-#include "proxy.h"
 #include "memory.h"
+#include "proxy.h"
 #include "smp.h"
 #include "string.h"
 #include "types.h"
@@ -282,7 +282,7 @@ static int proxy_request_write_lease(const ProxyRequest *request)
         case P_HV_EXIT_CPU:
             /* Recovery must remain usable while a guest CPU is completing. */
             return request->args[0] == (u64)-1 || request->args[0] < MAX_CPUS ? ADT_PROXY_NONE
-                                                                                : ADT_PROXY_BUSY;
+                                                                              : ADT_PROXY_BUSY;
         /* Local callbacks run synchronously on this CPU: allow ADT reads once
          * no concurrent writer is pending, while excluding other CPUs and still
          * tracking any SMP workers the callback may launch. */

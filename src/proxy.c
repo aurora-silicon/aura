@@ -347,8 +347,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             /* Same exclusion as P_MMU_DISABLE for any state without both M and C,
              * and reject transitions out of M+C: callers must use P_MMU_DISABLE so
              * dirty cache lines (e.g. ADT proxy reservations) are cleaned first. */
-            if (!sctlr_coherent(request->args[0]) &&
-                (smp_has_pending_calls() || mmu_coherent())) {
+            if (!sctlr_coherent(request->args[0]) && (smp_has_pending_calls() || mmu_coherent())) {
                 reply->status = S_ERROR;
                 break;
             }
