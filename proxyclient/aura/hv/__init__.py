@@ -2504,26 +2504,47 @@ class HV(Reloadable):
 
         if self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
-            for prefix in ("/arm-io/dart-usb%d",
-                           "/arm-io/atc-phy%d",
-                           "/arm-io/usb-drd%d",
-                           "/arm-io/acio%d",
-                           "/arm-io/acio-cpu%d",
-                           "/arm-io/dart-acio%d",
-                           "/arm-io/apciec%d",
-                           "/arm-io/dart-apciec%d",
-                           "/arm-io/apciec%d-piodma",
-                           "/arm-io/i2c0/hpmBusManager/hpm%d",
-                           "/arm-io/i2c0/hpmBusManager1/hpm%d",
-                           "/arm-io/i2c3/hpmBusManager0/hpm%d",
-                           "/arm-io/nub-spmi-a0/hpm%d",
-                           "/arm-io/nub-spmi-a1/hpm%d",
-                           "/arm-io/atc%d-dpxbar",
-                           "/arm-io/atc%d-dpphy",
-                           "/arm-io/atc%d-dpin0",
-                           "/arm-io/atc%d-dpin1",
-                           "/arm-io/atc-phy%d",
-                          ):
+            shared_proxy_usb4 = getattr(self, "windows_usb", None) in ("j813-v1", "j516c-v1")
+            if shared_proxy_usb4:
+                # Same-port Aura USB2 proxy + guest USB4/Thunderbolt split:
+                # Keep usb-drd%d and dart-usb%d hidden/owned by Aura for the live USB2 CDC proxy,
+                # while preserving atc-phy%d, acio%d, acio-cpu%d, dart-acio%d, apciec%d, and hpm%d
+                # so Mu + AppleTypeC + AppleUsb4 can run 40 Gbps USB4/XDomain on the high-speed
+                # lanes without touching USB2PHY or PIPEHANDLER.
+                chosen = self.adt["/chosen"]
+                chosen._properties["aura,proxy-usb4-port-mask"] = 1 << idx
+                chosen._types["aura,proxy-usb4-port-mask"] = (Int32ul, False)
+                print(f"Windows USB {self.windows_usb}: sharing proxy port {idx} "
+                      f"(Aura owns USB2/usb-drd{idx}, guest gets USB4/acio{idx})")
+                prefixes = ("/arm-io/dart-usb%d",
+                            "/arm-io/usb-drd%d",
+                            "/arm-io/atc%d-dpxbar",
+                            "/arm-io/atc%d-dpphy",
+                            "/arm-io/atc%d-dpin0",
+                            "/arm-io/atc%d-dpin1",
+                           )
+            else:
+                prefixes = ("/arm-io/dart-usb%d",
+                            "/arm-io/atc-phy%d",
+                            "/arm-io/usb-drd%d",
+                            "/arm-io/acio%d",
+                            "/arm-io/acio-cpu%d",
+                            "/arm-io/dart-acio%d",
+                            "/arm-io/apciec%d",
+                            "/arm-io/dart-apciec%d",
+                            "/arm-io/apciec%d-piodma",
+                            "/arm-io/i2c0/hpmBusManager/hpm%d",
+                            "/arm-io/i2c0/hpmBusManager1/hpm%d",
+                            "/arm-io/i2c3/hpmBusManager0/hpm%d",
+                            "/arm-io/nub-spmi-a0/hpm%d",
+                            "/arm-io/nub-spmi-a1/hpm%d",
+                            "/arm-io/atc%d-dpxbar",
+                            "/arm-io/atc%d-dpphy",
+                            "/arm-io/atc%d-dpin0",
+                            "/arm-io/atc%d-dpin1",
+                            "/arm-io/atc-phy%d",
+                           )
+            for prefix in prefixes:
                 name = prefix % idx
                 print(f"Removing ADT node {name}")
                 try:
