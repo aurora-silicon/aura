@@ -7,7 +7,7 @@ from .windows import require
 
 def prepare_j516c_pcie_power(hv):
     """Power on T6031/J516c Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
-    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+    if getattr(hv, "windows_pcie", "disabled") in ("disabled", "j316s-v1"):
         return None
     require(hv.windows_pcie == "j516c-v1",
             "unsupported J516c PCIe handoff profile")
@@ -36,7 +36,7 @@ def prepare_j516c_pcie_handoff(hv):
     Runs after hv.init() because hv_init() unconditionally calls pcie_shutdown().
     SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
     """
-    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+    if getattr(hv, "windows_pcie", "disabled") in ("disabled", "j316s-v1"):
         return None
     require(hv.windows_pcie == "j516c-v1",
             "unsupported J516c PCIe handoff profile")
