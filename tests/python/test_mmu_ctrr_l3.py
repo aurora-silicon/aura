@@ -336,7 +336,7 @@ def host(tmp_path_factory):
     source.write_text(harness_source())
     binary = tmp / "mmu-ctrr-host"
     subprocess.run(
-        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-DESP_STAGE2", "-Wall", "-Wextra", "-Werror",
          "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unused-variable",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
          "-fno-omit-frame-pointer", str(source), "-o", str(binary)],
@@ -348,11 +348,30 @@ def test_active_bbm(tmp_path):
     source = tmp_path / "mmu_bbm.c"
     source.write_text(harness_source((REPO / "tests/mmu_bbm_host.c").read_text()))
     binary = tmp_path / "mmu-bbm"
-    subprocess.run([*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([*host_cc(), "-std=gnu11", "-O1", "-g", "-DESP_STAGE2",
+                    "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     "-fno-omit-frame-pointer", str(source), "-o", str(binary)], check=True)
     for granule in ("16k", "4k"):
         subprocess.run([binary, granule], check=True)
+
+
+def test_stage1_build_without_esp_stage2(tmp_path):
+    source = tmp_path / "mmu_stage1.c"
+    source.write_text(harness_source(
+        "int main(void) {\n"
+        "    mmu_init_pagetables();\n"
+        "    mmu_add_mapping(0, 0, 0, 0, 0);\n"
+        "    return (register_reads || frees) ? 1 : 0;\n"
+        "}\n"
+    ))
+    binary = tmp_path / "mmu-stage1"
+    subprocess.run([*host_cc(), "-std=gnu11", "-O1", "-g",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-Wno-unused-function", "-Wno-unused-variable",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    "-fno-omit-frame-pointer", str(source), "-o", str(binary)], check=True)
+    subprocess.run([binary], check=True)
 
 
 class Tables:
