@@ -25,6 +25,32 @@ struct adt_node_hdr {
 /* Required for Rust until we move xnuboot across */
 u32 adt_get_size(void);
 
+/* A proxy session may replace the ADT only after indexed traversals have quiesced. */
+bool adt_index_proxy_enter(void);
+void adt_index_proxy_exit(void);
+/* A nested reservation borrows the outer command's ownership and needs no release. */
+enum adt_proxy_lease {
+    ADT_PROXY_BUSY = -1,
+    ADT_PROXY_NONE,
+    ADT_PROXY_WRITE,
+    ADT_PROXY_DISPATCH,
+    ADT_PROXY_NESTED,
+    ADT_PROXY_SUBMIT,
+    ADT_PROXY_GUEST_SERVICE,
+};
+int adt_proxy_write_begin(void);
+void adt_proxy_memwrite_end(void);
+/* Ordinary dispatch reserves the tree but permits synchronous ADT use by its CPU. */
+int adt_proxy_call_begin(bool (*pending)(void));
+int adt_proxy_dispatch_begin(void);
+int adt_proxy_guest_begin(void);
+void adt_proxy_guest_resume(void);
+int adt_proxy_submit_begin(void);
+void adt_proxy_submit_end(void);
+void adt_proxy_dispatch_end(void);
+void adt_proxy_track_smp(bool (*pending)(void));
+bool adt_proxy_dma_allowed(size_t addr, size_t len);
+
 /* Basic sanity check */
 int adt_check_header(const void *adt);
 
