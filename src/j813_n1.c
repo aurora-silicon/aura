@@ -475,16 +475,22 @@ static int j704_sd_link(void)
     smc_shutdown(smc);
     if (ret)
         return -1;
+    /* PCIe CEM T_PVPERL: power stable for at least 100 ms before PERST# is released. */
     mdelay(150);
     mask32(perst, GPIO_DATA | GPIO_MODE | GPIO_PERIPH,
            FIELD_PREP(GPIO_MODE, GPIO_MODE_OUT) | GPIO_DATA);
+    /* PCIe Base, Conventional Reset: the reader enters LTSSM Detect within 20 ms of PERST#. */
     mdelay(100);
     write32(config + PORT_LTSSMCTL, 1);
     if (j813_wait(config + PORT_LINKSTS, BIT(0), BIT(0), 1000000, "port 2 link up"))
         return -1;
 
+    /*
+     * PCIe Base, Conventional Reset: no Configuration Request below the port until 100 ms after
+     * its link trains (after the reset, for a port of at most 5 GT/s); port 0 waits the same.
+     */
     write32(root + 0x18, (SD_BUS << 16) | (SD_BUS << 8));
-    mdelay(10);
+    mdelay(100);
     u32 ident = read32(ecam + ((u64)SD_BUS << ECAM_BUS_SHIFT));
     u16 vendor = ident & 0xffff;
     printf("j704-sd: link up (0x%x), bus %u endpoint %04x:%04x\n", read32(config + PORT_LINKSTS),
@@ -511,8 +517,8 @@ static int j704_sd_node(void *dt, int host)
 static int j704_sd_drop(void *dt, int host, int port)
 {
     fdt32_t range[2] = {cpu_to_fdt32(0), cpu_to_fdt32(1)};
+    const fdt32_t *reg;
     int len;
-    const fdt32_t *reg = fdt_getprop(dt, host, "reg", &len);
 
     if (fdt_del_node(dt, port))
         return -1;
