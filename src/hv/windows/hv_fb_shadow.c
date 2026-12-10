@@ -204,22 +204,33 @@ static bool hv_fb_selftest_cross(struct hv_fb_selftest *t, int x, int z, int y, 
  * Two non-boot CPUs of the boot CPU's cluster and two of another; false if they do not exist.
  * CPUs already handed to the guest (or being started for it) are not ours to call.
  */
+static bool hv_fb_selftest_pick(u64 cluster, bool match, u64 skip, int out[2])
+{
+    int n = 0;
+
+    for (int cpu = 0; cpu < MAX_CPUS && n < 2; cpu++) {
+        if (cpu == smp_id() || !smp_is_alive(cpu) || hv_started_cpus[cpu] || hv_setup_pending[cpu])
+            continue;
+        u64 c = (smp_get_mpidr(cpu) >> 8) & 0xffff;
+        if ((c == cluster) != match || (!match && c == skip))
+            continue;
+        if (n == 1 && !match && ((smp_get_mpidr(out[0]) >> 8) & 0xffff) != c)
+            continue;
+        out[n++] = cpu;
+    }
+    return n == 2;
+}
+
 static bool hv_fb_selftest_cpus(int same[2], int other[2])
 {
     u64 cluster = (hv_fb_selftest_mpidr(smp_id()) >> 8) & 0xffff;
-    int ns = 0, no = 0;
 
-    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        if (cpu == smp_id() || !smp_is_alive(cpu) || hv_started_cpus[cpu] || hv_setup_pending[cpu])
-            continue;
-        if (((smp_get_mpidr(cpu) >> 8) & 0xffff) == cluster) {
-            if (ns < 2)
-                same[ns++] = cpu;
-        } else if (no < 2) {
-            other[no++] = cpu;
-        }
-    }
-    return ns == 2 && no == 2;
+    if (hv_fb_selftest_pick(cluster, true, 0, same))
+        return hv_fb_selftest_pick(cluster, false, cluster, other);
+    /* Boot cluster too small (T6000: two E cores): use two clusters that are not the boot one. */
+    if (!hv_fb_selftest_pick(cluster, false, cluster, same))
+        return false;
+    return hv_fb_selftest_pick(cluster, false, (smp_get_mpidr(same[0]) >> 8) & 0xffff, other);
 }
 
 /*
