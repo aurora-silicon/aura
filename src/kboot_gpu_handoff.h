@@ -37,8 +37,9 @@ int kboot_gpu_handoff_t6000_publish(u64 base, const void *data_a, size_t data_a_
 
 /*
  * AGBP v1 (GpuBackingPool.h, KMD agxw_backing_pool.h): 16 KiB header plus a
- * 1 GiB native-16K pool at the top of the Mu RAM window. Returns the
- * reservation base and shrinks cur_boot_args.mem_size to it, or 0.
+ * native-16K pool (2.5 GiB when guest RAM >= 8 GiB, 1 GiB otherwise) at the
+ * top of the Mu RAM window. Returns the reservation base and shrinks
+ * cur_boot_args.mem_size to it, or 0.
  */
 u64 kboot_gpu_agbp_t6000_reserve(void *dt, u64 initdata_base, u64 initdata_size);
 int kboot_gpu_handoff_t6000_reserve_guest_top(u64 *base);

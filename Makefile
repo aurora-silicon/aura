@@ -138,6 +138,10 @@ ifeq ($(NO_DISPLAY),1)
 CFG += NO_DISPLAY
 endif
 
+ifeq ($(WINDOWS),1)
+CARGO_FLAGS += --features windows
+endif
+
 ifeq ($(CHAINLOADING),1)
 CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
