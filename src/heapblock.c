@@ -16,6 +16,7 @@
  * actually reserve the block.
  */
 
+static uintptr_t heap_start;
 static void *heap_base;
 static void *heap_limit;
 
@@ -26,14 +27,14 @@ void heapblock_init(void)
     /* Under the virtualized SPTM, SPTM owns low RAM: aura's heap lives in its carve-out. */
     if (sptm_virt_heap_window(&carveout_base, &carveout_limit)) {
         heap_base = (void *)carveout_base;
-        heapblock_alloc(0); // align base
+        heap_start = (uintptr_t)heapblock_alloc(0); // align base
         printf("Heap base (SPTM-virt carve-out): %p\n", heap_base);
         heapblock_set_limit((void *)carveout_limit);
         return;
     }
 
     heap_base = (void *)cur_boot_args.top_of_kernel_data;
-    heapblock_alloc(0); // align base
+    heap_start = (uintptr_t)heapblock_alloc(0); // align base
 
     printf("Heap base: %p\n", heap_base);
 }
@@ -59,6 +60,11 @@ bool heapblock_raise_base(uintptr_t base)
         return false;
     heap_base = (void *)base;
     return true;
+}
+
+uintptr_t heapblock_start(void)
+{
+    return heap_start;
 }
 
 uintptr_t heapblock_high_water(void)
