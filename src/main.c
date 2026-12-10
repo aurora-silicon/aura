@@ -426,7 +426,8 @@ void aura_main(void)
     if (mcc_init() < 0)
         panic("MCC initialization failed\n");
     mmu_init();
-    aic_init();
+    if (aic_init())
+        sysop("msr daifclr, 2"); // IRQ, masked since exception_initialize()
     smp_init();
 #endif
     wdt_disable();
