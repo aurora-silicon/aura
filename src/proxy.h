@@ -168,6 +168,7 @@ typedef enum {
     P_HV_WINDOWS_INPUT = 0xc89,
     P_HV_WINDOWS_TICK_CPU = 0xc8a,
     P_HV_WINDOWS_SCANOUT = 0xc8b,
+    P_HV_WINDOWS_GPU_T6000_HANDOFF = 0xcf0,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,
