@@ -156,6 +156,7 @@ bool ctxr_exec_confined(void)
     }
     memcpy(probe, probe_insns, sizeof(probe_insns));
     dc_cvau_range(probe, sizeof(probe_insns));
+    sysop("dsb ish");
     ic_ivau_range(probe, sizeof(probe_insns));
     sysop("dsb ish");
     sysop("isb");
