@@ -160,6 +160,13 @@ pub(crate) const HWCONFIG_T6000: HwConfig = HwConfig {
     fast_sensor_mask_alt: [0x9090, 0],
     fast_die0_sensor_present: 0x03,
 
+    idle_off_delay_ms: 50,
+    fender_idle_off_delay_ms: 80,
+    perf_tgt_utilization: 50,
+    perf_boost_min_util: 60,
+    perf_filter_time_constant: 2,
+    perf_filter_time_constant2: 15,
+
     num_clusters: 2,
     ..HWCONFIG_T6001
 };
