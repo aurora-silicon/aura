@@ -133,6 +133,7 @@ class HV(Reloadable):
         self.windows_cpufreq = "disabled"
         self.windows_ecpu_boot_state = 0
         self.windows_unified_display = "disabled"
+        self.windows_cppc = "disabled"
         self.windows_tso = False
         self.windows_mtp_ready = False
         self.windows_mtp_attempted = False
@@ -1879,6 +1880,9 @@ class HV(Reloadable):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
                     flags |= CONFIG_TSO
+                if self.windows_cppc != "disabled":
+                    from ..windows import CONFIG_CPPC
+                    flags |= CONFIG_CPPC
                 khz = None
                 if self.windows_ecpu_boot_state:
                     # Before any mutation: the C side re-checks this ADT entry.
@@ -2461,6 +2465,13 @@ class HV(Reloadable):
             if unified is not None:
                 chosen._properties[UNIFIED_DISPLAY_PROPERTY] = unified
                 chosen._types[UNIFIED_DISPLAY_PROPERTY] = (Bytes(4), False)
+            from ..windows import CPPC_PROPERTY
+            # Never inherit a CPPC grant: only this launch's resident flag backs the page.
+            chosen._properties.pop(CPPC_PROPERTY, None)
+            chosen._types.pop(CPPC_PROPERTY, None)
+            if self.windows_cppc != "disabled":
+                chosen._properties[CPPC_PROPERTY] = struct.pack("<I", 1)
+                chosen._types[CPPC_PROPERTY] = (Bytes(4), False)
             if self.windows_mtp != "disabled":
                 expected_mtp = MTP_PROFILES.get(self.windows_mtp)
                 if not expected_mtp or (

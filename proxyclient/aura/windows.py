@@ -79,6 +79,12 @@ CONFIG_CPUFREQ = 0x0020
 CONFIG_TSO = 0x0040
 CONFIG_NESTED_EL2 = 0x0080
 CONFIG_SOFT_GIC_TRAPALL = 0x0100
+# T8142 CPPC v3 for Windows' inbox processor driver (resident WINDOWS_CPPC=1, hv_cppc_t8142.c).
+# The resident serves the page and refuses the guest if it cannot; Mu installs its J813CPPC _CPC
+# SSDT only on CPPC_PROPERTY = 1 and withholds AURA8142 without the cpufreq marker.
+CONFIG_CPPC = 0x0200
+CPPC_PROPERTY = "aura,windows-cppc-v1"
+CPPC_PROFILES = {"j813-v1": (0x8142, "Mac17,3"), "j815-v1": (0x8142, "Mac17,4")}
 CONFIG_T8152_FAST_IPI = 0x10000
 CONFIG_T8152_SOFT_GIC = 0x20000
 CONFIG_T8152_WFI = 0x40000  # real WFI at EL2, only after Phase 3 measurement (a)
@@ -270,6 +276,7 @@ class LaunchPlan:
     gic_cpuif: str = "carrier"
     wfi: str = "poll"
     nested_el2: bool = False
+    cppc: str = "disabled"
 
 
 XFER_FIELDS = {"doorbell", "window_bytes", "serve_dir", "inbox", "compress"}
@@ -393,7 +400,8 @@ def plan_profile(filename):
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
                              "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie",
-                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi", "nested_el2"},
+                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi", "nested_el2",
+                             "cppc"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -501,6 +509,12 @@ def plan_profile(filename):
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
+    cppc = profile.get("cppc", "disabled")
+    require(cppc == "disabled" or cppc in CPPC_PROFILES, "unsupported CPPC profile")
+    require(cppc == "disabled" or CPPC_PROFILES[cppc] == (chip, model),
+            "CPPC profile does not match the target chip and model")
+    require(cppc == "disabled" or cpufreq == "disabled",
+            "cppc and a cpufreq ownership policy are exclusive: one CPU frequency owner")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -583,7 +597,7 @@ def plan_profile(filename):
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
                       ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
                       pcie=pcie, guest_ram=guest_ram, ipi=ipi, on_reset=on_reset,
-                      gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
+                      gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2, cppc=cppc)
 
 
 T8152_CHIP = 0x8152
@@ -1187,6 +1201,7 @@ class HardwareSession:
         self.hv.windows_cpufreq = plan.cpufreq
         self.hv.windows_ecpu_boot_state = plan.ecpu_boot_state
         self.hv.windows_unified_display = plan.unified_display
+        self.hv.windows_cppc = plan.cppc
         self.hv.windows_tso = getattr(plan, "tso", False)
         self.hv.windows_pcie = getattr(plan, "pcie", "disabled")
         self.hv.windows_serial = plan.serial
