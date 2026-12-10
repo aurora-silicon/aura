@@ -7,7 +7,7 @@ from .windows import require
 
 def prepare_j516c_pcie_power(hv):
     """Power on T6031/J516c Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
-    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+    if getattr(hv, "windows_pcie", "disabled") in ("disabled", "j316s-v1"):
         return None
     require(hv.windows_pcie == "j516c-v1",
             "unsupported J516c PCIe handoff profile")
@@ -36,7 +36,7 @@ def prepare_j516c_pcie_handoff(hv):
     Runs after hv.init() because hv_init() unconditionally calls pcie_shutdown().
     SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
     """
-    if getattr(hv, "windows_pcie", "disabled") == "disabled":
+    if getattr(hv, "windows_pcie", "disabled") in ("disabled", "j316s-v1"):
         return None
     require(hv.windows_pcie == "j516c-v1",
             "unsupported J516c PCIe handoff profile")
@@ -89,10 +89,10 @@ def prepare_j516c_pcie_handoff(hv):
             idx = v2m_spi_base + vec
             require(p.read32(pbase + 0x3800 + 4 * idx) == (0x80000000 | vec),
                     f"MSIMAP[{idx}] readback mismatch on port {pbase:#x}")
-        p.set32(pbase + 0x124, 0x1)
+        p.write32(pbase + 0x124, 0x1)
         require((p.read32(pbase + 0x124) & 0x1) != 0,
                 f"MSICFG enable readback mismatch on port {pbase:#x}")
-        p.write32(pbase + 0x100, 0x60)  # W1C MSI_ERR | MSI_BAD_DATA
+        p.write32(pbase + 0x100, 0xC0000)  # W1C MSI_ERR (18) | MSI_BAD_DATA (19)
 
     # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on ports 0 and 1.
     port_results = {}

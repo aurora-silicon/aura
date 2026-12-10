@@ -517,7 +517,7 @@ void hv_refresh_pmccntr_fastpath(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
     __atomic_store_n(&hv_pmccntr_fastpath_enabled,
-                     (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked &&
+                     (caps->supports_sysreg_fastpath && cpu_features->apple_sysregs_unlocked &&
                       !hv_nv2_cpu_armed())
                          ? 1
                          : 0,
@@ -937,6 +937,17 @@ static bool handle_zero_page_read(struct exc_info *ctx, u64 addr, u64 *val, bool
 
 static void hv_t8103_prepare_board(bool standalone);
 
+static void hv_trap_smc_chicken(void)
+{
+    if (!hv_soc_caps_get()->smc_trap_chicken)
+        return;
+    if (is_ecore())
+        reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
+    else
+        reg_set(SYS_IMP_APL_HID1, HID1_TRAP_SMC);
+    sysop("isb");
+}
+
 int hv_init(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -1104,6 +1115,7 @@ int hv_init(void)
                  HCR_FMO |  // Trap FIQ exceptions (effectively required for now)
                  HCR_VM);   // Enable stage 2 translation
 #endif
+    hv_trap_smc_chicken();
 
     /*
      * Hold the guest's WFI at EL2 when the CPU retention policy cannot be set.
@@ -1221,8 +1233,16 @@ int hv_init(void)
             msr(CNTHCTL_EL2, CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
         }
 
-        hv_secondary_tick_interval =
-            caps->slow_primary_tick ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
+        if (caps->lower_tick_when_fb_paused && caps->poll_timer_rearm &&
+            !(hv_windows_flags & HV_WINDOWS_FB_SHADOW)) {
+            hv_tick_interval = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
+            hv_secondary_tick_interval = hv_tick_interval;
+            printf("HV: %s: native FB active; host tick lowered to %u Hz\n",
+                   caps->name, HV_WFI_WAKE_RATE);
+        } else {
+            hv_secondary_tick_interval =
+                caps->slow_primary_tick ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
+        }
     }
 
     if (caps->allows_no_fast_ipi && !hv_fast_ipi()) {
@@ -1261,6 +1281,11 @@ static void hv_set_gxf_vbar(void)
 /* Apply the explicit E boot state once, before any device handoff of guest entry. */
 static bool hv_windows_apply_ecpu(void)
 {
+    if (hv_soc_caps_get()->t6000_boot_pstate && !hv_windows_ecpu_attempted) {
+        hv_windows_ecpu_attempted = true;
+        if (cpufreq_t6000_windows_boot())
+            printf("HV: T6000 P-cluster boot state not applied\n");
+    }
     if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && hv_soc_caps_get()->supports_t6031_boot_dvfs) {
         if (hv_windows_ecpu_attempted)
             return false;
@@ -1869,7 +1894,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      * when Port 2 is guest-owned (not carrying the Aura USB proxy) so guest
      * AppleTypeC can apply tunable_ATC0AXI2AF without colliding with GICD.
      */
-    if (hv_soc_caps_get()->alias_port2_axi2af && uartproxy_iodev != (IODEV_USB0 + 2)) {
+    if (hv_soc_caps_get()->alias_port2_axi2af) {
         if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
             printf("HV: WARNING: failed to alias atc-phy2 axi2af at 0xF00100000\n");
     }
@@ -2089,6 +2114,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     // this note.
     //
     hv_write_hcr(info->hcr);
+    hv_trap_smc_chicken();
     if (hv_soc_caps_get()->require_wfi_wfe_trap &&
         (mrs(HCR_EL2) & (HCR_TWI | HCR_TWE)) != (HCR_TWI | HCR_TWE))
         hv_safe_reset("secondary without HCR_EL2.TWI/TWE");

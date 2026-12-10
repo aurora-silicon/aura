@@ -2410,10 +2410,10 @@ void hv_vgicv3_init(void)
             // Pro/Max/Ultra or M2 Max/Ultra machine. Each set of parameters now
             // terminates. See docs/vgic-t6020-tables-and-init.md (same
             // ADT-derived-count reasoning as the T6020 case above).
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = (u16)smp_cpu_count();
+            dist_base = DIST_BASE_36_BIT;
+            redist_base = REDIST_BASE_36_BIT;
+            its_base = ITS_BASE_36_BIT;
+            num_cpus = hv_vgic_live_cpu_count();
             break;
         case T6021:
         case T6022:
