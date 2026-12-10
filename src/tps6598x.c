@@ -227,12 +227,18 @@ int tps6598x_wait_ready(tps6598x_dev_t *dev)
     int ret = tps6598x_reset_wait_execute(&tps6598x_command_ops, dev, &mode);
     u32 elapsed = ticks_to_msecs(get_ticks() - dev->command_start);
     dev->command_active = false;
-    if (ret) {
+    if (ret < 0) {
         printf("tps6598x: not ready %u ms after reset (MODE 0x%08x)\n", elapsed, mode);
         return -1;
     }
     dev->resetting = false;
-    printf("tps6598x: application firmware ready %u ms after reset\n", elapsed);
+    if (ret == TPS6598X_RESET_SETTLED)
+        printf("tps6598x: application firmware ready %u ms after reset (restart not observed; "
+               "taken after the %u ms settle time)\n",
+               elapsed, TPS6598X_RESET_SETTLE_MS);
+    else
+        printf("tps6598x: application firmware ready %u ms after reset (restart observed)\n",
+               elapsed);
     return 0;
 }
 

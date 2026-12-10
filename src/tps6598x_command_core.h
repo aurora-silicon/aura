@@ -29,6 +29,8 @@ typedef uint64_t u64;
  * it could still be the old firmware's, read before the controller went down.
  */
 #define TPS6598X_RESET_SETTLE_MS 1000
+/* tps6598x_reset_wait_execute(): ready by the settle time above, no restart observed */
+#define TPS6598X_RESET_SETTLED 1
 
 /* MODE register values, four ASCII characters read as a little-endian word. */
 #define TPS6598X_TAG(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))

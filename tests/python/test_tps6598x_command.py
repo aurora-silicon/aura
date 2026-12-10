@@ -116,7 +116,7 @@ def test_reset_wait_takes_an_unobserved_reset_only_after_the_settle_time(tmp_pat
     hpm = ResettingHpm(stale=0, down=0, modes=[b"APP1"])
     mode = ctypes.c_uint32()
     assert lib.tps6598x_reset_wait_execute(ctypes.byref(hpm.ops), None,
-                                           ctypes.byref(mode)) == 0
+                                           ctypes.byref(mode)) == 1  # TPS6598X_RESET_SETTLED
     assert mode.value == int.from_bytes(b"APP1", "little")
     assert hpm.clock == 1000
 

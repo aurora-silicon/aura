@@ -60,8 +60,10 @@ transport_error:
  * transport (a failed read) or in MODE (anything but APP/APP1), or once
  * TPS6598X_RESET_SETTLE_MS have passed without either. Transport errors during the reset are
  * expected: wake the transport again (SPMI) and keep polling until the
- * deadline. Returns 0, or TPS6598X_COMMAND_TIMEOUT with the last MODE in
- * *mode (0 if it never read).
+ * deadline. Returns 0 when the restart was seen, TPS6598X_RESET_SETTLED when
+ * APP/APP1 was taken after the settle time alone, -1 when the controller
+ * rejected Gaid, or TPS6598X_COMMAND_TIMEOUT, with the last MODE in *mode (0 if
+ * it never read).
  */
 int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ctx, u32 *mode)
 {
@@ -91,8 +93,10 @@ int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ct
             if (ops->read(ctx, TPS_REG_MODE, bytes, sizeof(bytes)) == sizeof(bytes)) {
                 *mode = TPS6598X_TAG(bytes[0], bytes[1], bytes[2], bytes[3]);
                 bool app = *mode == TPS6598X_MODE_APP || *mode == TPS6598X_MODE_APP1;
-                if (app && (went_down || ops->now_ms(ctx) - start >= TPS6598X_RESET_SETTLE_MS))
+                if (app && went_down)
                     return 0;
+                if (app && ops->now_ms(ctx) - start >= TPS6598X_RESET_SETTLE_MS)
+                    return TPS6598X_RESET_SETTLED;
                 if (!app)
                     went_down = true;
             } else {
