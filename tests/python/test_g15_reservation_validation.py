@@ -230,7 +230,7 @@ int main(void)
     ]
     subprocess.run(
         [
-            "cc", "-std=gnu11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror",
+            "cc", "-std=gnu11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-Wno-format",
             f"-I{repo / 'src'}", "-x", "c", "-", *fdt_srcs, "-o", str(binary),
         ],
         input=harness,
