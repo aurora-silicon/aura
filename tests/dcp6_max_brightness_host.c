@@ -56,12 +56,12 @@ static const struct bl_case bl_cases[] = {
     {"j616c-backlight-600", "J616C 26.6.2 reads /backlight 600 nits into panel"},
     {"j616c-27-2-backlight-600", "J616C 27.2 reads /backlight 600 nits into panel"},
     {"j616s-backlight-600", "J616s (T6040) reads /backlight 600 nits into panel"},
-    {"override-precedence", "/backlight-override wins over /backlight when both are valid"},
-    {"override-node-no-prop", "/backlight-override without property falls back to /backlight"},
-    {"override-invalid-no-fallback",
-     "invalid /backlight-override does not fall back to /backlight"},
-    {"override-bad-len-no-fallback",
-     "truncated /backlight-override does not fall back to /backlight"},
+    {"backlight-precedence", "/backlight wins over /backlight-override when both are valid"},
+    {"backlight-node-no-prop", "/backlight without property falls back to /backlight-override"},
+    {"backlight-invalid-no-fallback",
+     "invalid /backlight does not fall back to /backlight-override"},
+    {"backlight-bad-len-no-fallback",
+     "truncated /backlight does not fall back to /backlight-override"},
     {"preexisting-dt-preserved", "pre-existing panel apple,max-brightness is kept untouched"},
     {"absent-adt-prop", "absent /backlight leaves panel without apple,max-brightness"},
     {"zero-nits", "0 nits (0x00000000) is ignored without failing handoff"},
@@ -125,23 +125,23 @@ int main(int argc, char **argv)
         prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
         want_prop = true;
         want_nits = 600;
-    } else if (is(s, "override-precedence")) {
+    } else if (is(s, "backlight-precedence")) {
         prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
         prop_u32("/backlight-override", "user-accessible-max-nits", 1000u << 16);
         want_prop = true;
-        want_nits = 1000;
-    } else if (is(s, "override-node-no-prop")) {
-        prop_u32("/backlight-override", "other-prop", 1);
-        prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
-        want_prop = true;
         want_nits = 600;
-    } else if (is(s, "override-invalid-no-fallback")) {
-        prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
-        prop_u32("/backlight-override", "user-accessible-max-nits", 10001u << 16);
-    } else if (is(s, "override-bad-len-no-fallback")) {
+    } else if (is(s, "backlight-node-no-prop")) {
+        prop_u32("/backlight", "other-prop", 1);
+        prop_u32("/backlight-override", "user-accessible-max-nits", 1000u << 16);
+        want_prop = true;
+        want_nits = 1000;
+    } else if (is(s, "backlight-invalid-no-fallback")) {
+        prop_u32("/backlight-override", "user-accessible-max-nits", 1000u << 16);
+        prop_u32("/backlight", "user-accessible-max-nits", 10001u << 16);
+    } else if (is(s, "backlight-bad-len-no-fallback")) {
         u16 short_val = 600;
-        prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
-        prop_set("/backlight-override", "user-accessible-max-nits", &short_val, sizeof(short_val));
+        prop_u32("/backlight-override", "user-accessible-max-nits", 1000u << 16);
+        prop_set("/backlight", "user-accessible-max-nits", &short_val, sizeof(short_val));
     } else if (is(s, "preexisting-dt-preserved")) {
         prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
         want_prop = true;

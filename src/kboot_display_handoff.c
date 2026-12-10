@@ -733,13 +733,12 @@ static int dcp6_adt_u32(int node, const char *name, u32 *val)
 }
 
 /*
- * Panel user-accessible SDR maximum in nits (16.16 fixed point in ADT /backlight-override or
- * /backlight), or 0 when absent or out of range (1..10000). When /backlight-override carries the
- * property, its value decides so an invalid override does not fall back to /backlight.
+ * Prefer the normal SDR slider ceiling. Consult the override only when /backlight lacks
+ * user-accessible-max-nits. A malformed or out-of-range value in the selected node is rejected.
  */
 static u32 dcp6_adt_max_nits(void)
 {
-    static const char *const paths[] = {"/backlight-override", "/backlight"};
+    static const char *const paths[] = {"/backlight", "/backlight-override"};
 
     for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
         int bl = adt_path_offset(adt, paths[i]);
