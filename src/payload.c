@@ -465,7 +465,7 @@ u64 relocated_from __attribute__((section(".data"))) = 0;
  * Read by start.S before anything else runs: only an ESP stage 2 moves, and only on M3 (start.S
  * checks the CPU part), where a stage 1 chainloads it to stage 1's own base.
  */
-#ifdef ESP_STAGE2
+#if defined(ESP_STAGE2) || defined(J704_CHAINLOAD_RELOCATE)
 const u32 stage2_relocates = 1;
 #else
 const u32 stage2_relocates = 0;

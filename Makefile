@@ -147,6 +147,15 @@ CFG += ESP_STAGE2
 export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
+# J704 (Mac17,2) image chainloaded by a host over a small resident: move above the resident's
+# zone at entry, like an M3 ESP stage 2 (start.S), so .bss and stacks stay clear of the live
+# coprocessor __OS_LOG buffers iBoot placed 0x340000 past the resident's base. start.S runs
+# before the ADT is read and can only test the MIDR, so any T8142 (J813/J815 too) built with
+# this option moves: enable it for J704 builds only.
+ifeq ($(J704_CHAINLOAD_RELOCATE),1)
+CFG += J704_CHAINLOAD_RELOCATE
+endif
+
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
 # refuses anything unverified. SECBOOT_PUBKEY is the raw 32-byte Ed25519 key built in; the
 # default is the published TEST key, which proves nothing.
