@@ -699,5 +699,62 @@ static inline bool virq_queue_peek(virq_queue_t *q, virq_t *out)
     return true;
 }
 
+static inline bool virq_queue_peek_best(virq_queue_t *q, virq_t *out)
+{
+    if (__atomic_load_n(&q->tail, __ATOMIC_RELAXED) ==
+        __atomic_load_n(&q->head, __ATOMIC_ACQUIRE))
+        return false;
+
+    bool found = false;
+    virq_t best = {.priority = 0xff};
+    spin_lock(&q->p_lock);
+    u32 tail = __atomic_load_n(&q->tail, __ATOMIC_RELAXED);
+    u32 head = __atomic_load_n(&q->head, __ATOMIC_ACQUIRE);
+    for (u32 idx = tail; idx != head; idx++) {
+        virq_t cur = q->buf[idx & (VIRQ_QUEUE_SIZE - 1)];
+        if (!found || cur.priority < best.priority) {
+            best = cur;
+            found = true;
+        }
+    }
+    spin_unlock(&q->p_lock);
+    if (found)
+        *out = best;
+    return found;
+}
+
+static inline bool virq_queue_pop_best(virq_queue_t *q, u32 max_prio_exclusive, virq_t *out)
+{
+    if (__atomic_load_n(&q->tail, __ATOMIC_RELAXED) ==
+        __atomic_load_n(&q->head, __ATOMIC_ACQUIRE))
+        return false;
+
+    bool found = false;
+    u32 best_idx = 0;
+    virq_t best = {.priority = 0xff};
+    spin_lock(&q->p_lock);
+    u32 tail = __atomic_load_n(&q->tail, __ATOMIC_RELAXED);
+    u32 head = __atomic_load_n(&q->head, __ATOMIC_ACQUIRE);
+    for (u32 idx = tail; idx != head; idx++) {
+        virq_t cur = q->buf[idx & (VIRQ_QUEUE_SIZE - 1)];
+        if ((u32)cur.priority < max_prio_exclusive && (!found || cur.priority < best.priority)) {
+            best = cur;
+            best_idx = idx;
+            found = true;
+        }
+    }
+    if (found) {
+        for (u32 idx = best_idx; idx != tail; idx--) {
+            q->buf[idx & (VIRQ_QUEUE_SIZE - 1)] = q->buf[(idx - 1) & (VIRQ_QUEUE_SIZE - 1)];
+        }
+        __atomic_store_n(&q->tail, tail + 1, __ATOMIC_RELEASE);
+        sysop("dsb ishst");
+    }
+    spin_unlock(&q->p_lock);
+    if (found)
+        *out = best;
+    return found;
+}
+
 #endif // ENABLE_VGIC_MODULE
 #endif // HV_VGIC_H
