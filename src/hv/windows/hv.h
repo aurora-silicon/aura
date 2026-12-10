@@ -61,6 +61,12 @@ void hv_windows_quarantine(void);
 #define HV_WINDOWS_TSO              BIT(6)
 #define HV_WINDOWS_NESTED_EL2       BIT(7)
 #define HV_WINDOWS_SOFT_GIC_TRAPALL BIT(8)
+/*
+ * T8142: serve ACPI CPPC v3 for Windows' inbox processor driver (hv_cppc_t8142.c) on a
+ * host-launched boot. Needs WINDOWS_CPPC=1; the host publishes /chosen/aura,windows-cppc-v1,
+ * and hv_start() refuses the guest when the CPPC page cannot be served.
+ */
+#define HV_WINDOWS_CPPC             BIT(9)
 /* T8152 only, after Phase 3 measurement (c): kick guest CPUs with Apple Fast IPIs. */
 #define HV_WINDOWS_T8152_FAST_IPI BIT(16)
 /*

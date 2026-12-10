@@ -346,7 +346,7 @@ int hv_windows_configure(u64 flags)
         ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && !(flags & HV_WINDOWS_CPUFREQ)) ||
         flags & ~(HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_FB_SHADOW | HV_WINDOWS_SERIAL_CAPTURE |
                   HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ | HV_WINDOWS_TSO |
-                  HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL |
+                  HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL | HV_WINDOWS_CPPC |
                   HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
                   HV_WINDOWS_T8152_AHCI |
                   HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT | HV_WINDOWS_T8152_SCANOUT))
@@ -405,6 +405,14 @@ int hv_windows_configure(u64 flags)
         return -1;
     if ((flags & HV_WINDOWS_CPUFREQ) && !caps->supports_cpufreq_hvc)
         return -1;
+    /* CPPC: T8142 only, built with WINDOWS_CPPC, and never beside manual DVFS ownership. */
+#ifdef WINDOWS_CPPC
+    if ((flags & HV_WINDOWS_CPPC) && (chip_id != T8142 || (flags & HV_WINDOWS_CPUFREQ)))
+        return -1;
+#else
+    if (flags & HV_WINDOWS_CPPC)
+        return -1;
+#endif
     if ((flags & HV_WINDOWS_MTP) && !caps->supports_mtp_handoff)
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
@@ -473,7 +481,8 @@ bool hv_windows_cpufreq_owned(void)
     // Configuration cannot be changed after initialization. Keep ownership
     // through debug pauses and terminal drain; a fresh resident releases it.
     // An explicit E boot state closes host requests too, so nothing undoes it.
-    return (hv_windows_flags & HV_WINDOWS_CPUFREQ) != 0 || hv_windows_ecpu_state != 0;
+    return (hv_windows_flags & (HV_WINDOWS_CPUFREQ | HV_WINDOWS_CPPC)) != 0 ||
+           hv_windows_ecpu_state != 0;
 }
 
 bool hv_windows_tso_enabled(void)
@@ -1835,7 +1844,11 @@ static int hv_start_session(void *entry, u64 regs[4])
      * framebuffer before the guest sees it.
      */
     hv_windows_entered = true;
-    if (!hv_windows_check_guest_ctxr((const struct boot_args *)regs[0]) ||
+    /* The host published aura,windows-cppc-v1 for this flag: Mu installs _CPC on the page. */
+    bool cppc_ok = !(hv_windows_flags & HV_WINDOWS_CPPC) || hv_cppc_t8142_prepare() == 0;
+    if (!cppc_ok)
+        printf("HV: T8142: CPPC requested but its page cannot be served; refusing the guest\n");
+    if (!cppc_ok || !hv_windows_check_guest_ctxr((const struct boot_args *)regs[0]) ||
         !hv_windows_mtp_map_guest() || !hv_fb_init((struct boot_args *)regs[0])) {
         hv_windows_mtp_stop();
         hv_windows_quarantine();
