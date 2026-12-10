@@ -698,6 +698,9 @@ static void smp_s2r_pcie_reinit(void)
     wdt_s2r_guard_exit(&guard);
 }
 
+/* The EL2 handoff state the OS gets back on S2R wake, with the MMU and caches off. */
+#define S2R_OS_HCR (HCR_API | HCR_APK | HCR_E2H | HCR_RW)
+
 /*
  * The boot core back from a sleep, with the OS live: nothing here may rerun the boot
  * flow. The OS gets EL2h with the MMU and caches off and interrupts masked, as at
@@ -753,7 +756,7 @@ void smp_s2r_return_to_os(void)
     /* Restore MMU+caches-off and clean EL2 handoff state (API|APK|E2H|RW) for the OS. */
     if (in_el2()) {
         msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
-        msr(HCR_EL2, BIT(41) | BIT(40) | BIT(34) | BIT(31));
+        msr(HCR_EL2, S2R_OS_HCR);
     } else {
         msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
     }
@@ -770,6 +773,8 @@ struct kernel_park_slot {
 } ALIGNED(128);
 static struct kernel_park_slot kernel_park[MAX_CPUS] SMP_SHARED;
 
+void smp_kernel_park_wait(struct kernel_park_slot *slot) __attribute__((noreturn));
+
 void smp_secondary_entry(void)
 {
     u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
@@ -782,15 +787,11 @@ void smp_secondary_entry(void)
      * the MMU-off wait loop directly instead of enabling aura's MMU and spinning
      * forever on spin_table[].target.
      */
-    if (chip_id == T8152 && smp_s2r_published() && index >= 0 && index < MAX_CPUS &&
-        kernel_park[index].ready == 1) {
-        extern void __attribute__((noreturn))
-        smp_kernel_park_wait(struct kernel_park_slot *slot);
-
+    if (smp_s2r_published() && index >= 0 && index < MAX_CPUS && kernel_park[index].ready == 1) {
         msr(DAIF, 0xf << 6);
         if (in_el2()) {
             msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
-            msr(HCR_EL2, BIT(41) | BIT(40) | BIT(34) | BIT(31));
+            msr(HCR_EL2, S2R_OS_HCR);
         } else {
             msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
         }
