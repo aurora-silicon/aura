@@ -536,10 +536,24 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             //
             // There has to be a way more efficient way of doing this...
             //
+            /*
+             * Publish GICD_ICENABLER before masking the physical AIC line so
+             * concurrent EOI or hv_exc_irq() paths observe the SPI as disabled
+             * and do not unmask a line the guest masked (e.g. KMDF passive
+             * interrupt handling masking via GICD_ICENABLER before EOIR1).
+             */
+            u32 newly_disabled = current_val & value_ic_enabler;
+            value_is_enabler &= ~newly_disabled;
+            value_ic_enabler &= ~newly_disabled;
+            if (reg_num != 0) {
+                __atomic_store_n(&distributor->gicd_interrupt_set_enable_regs[reg_num],
+                                 value_is_enabler, __ATOMIC_RELEASE);
+                __atomic_store_n(&distributor->gicd_interrupt_clear_enable_regs[reg_num],
+                                 value_ic_enabler, __ATOMIC_RELEASE);
+            }
+
             for (u32 i = 0; i < 32; i++) {
-                if (((current_val & BIT(i)) != 0) && ((value_ic_enabler & BIT(i)) != 0)) {
-                    value_is_enabler &= ~BIT(i);
-                    value_ic_enabler &= ~BIT(i);
+                if ((newly_disabled & BIT(i)) != 0) {
                     irq_num = (32 * reg_num) + i;
 
                     /*
@@ -557,12 +571,6 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                                  irq_num, hv_aic_alias_to_physical(irq_num));
                     }
                 }
-            }
-            if (reg_num == 0) {
-
-            } else {
-                distributor->gicd_interrupt_set_enable_regs[reg_num] = value_is_enabler;
-                distributor->gicd_interrupt_clear_enable_regs[reg_num] = value_ic_enabler;
             }
             register_handled = true;
             /* Synchronous emulation completes ICENABLER immediately; keep RWP clear. */
@@ -2402,10 +2410,10 @@ void hv_vgicv3_init(void)
             // Pro/Max/Ultra or M2 Max/Ultra machine. Each set of parameters now
             // terminates. See docs/vgic-t6020-tables-and-init.md (same
             // ADT-derived-count reasoning as the T6020 case above).
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = (u16)smp_cpu_count();
+            dist_base = DIST_BASE_36_BIT;
+            redist_base = REDIST_BASE_36_BIT;
+            its_base = ITS_BASE_36_BIT;
+            num_cpus = hv_vgic_live_cpu_count();
             break;
         case T6021:
         case T6022:

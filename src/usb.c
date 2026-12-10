@@ -1137,6 +1137,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         } else {
             write32(pipe + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DUMMY);
             udelay(10);
+            set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
         }
 
         /* Power down USB2 PHY cleanly and configure HOST role + live ADT tunables. */

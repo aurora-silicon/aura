@@ -517,7 +517,7 @@ void hv_refresh_pmccntr_fastpath(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
     __atomic_store_n(&hv_pmccntr_fastpath_enabled,
-                     (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked &&
+                     (caps->supports_sysreg_fastpath && cpu_features->apple_sysregs_unlocked &&
                       !hv_nv2_cpu_armed())
                          ? 1
                          : 0,
@@ -935,6 +935,19 @@ static bool handle_zero_page_read(struct exc_info *ctx, u64 addr, u64 *val, bool
     return true;
 }
 
+static void hv_t8103_prepare_board(bool standalone);
+
+static void hv_trap_smc_chicken(void)
+{
+    if (!hv_soc_caps_get()->smc_trap_chicken)
+        return;
+    if (is_ecore())
+        reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
+    else
+        reg_set(SYS_IMP_APL_HID1, HID1_TRAP_SMC);
+    sysop("isb");
+}
+
 int hv_init(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -966,7 +979,10 @@ int hv_init(void)
     hv_windows_initialized = true;
     /* Peripheral handoffs are selected explicitly by the Windows profile. */
 
-    if (!(chip_id == T8103 && hv_standalone_mu_active()))
+    if (chip_id == T8103)
+        hv_t8103_prepare_board(hv_standalone_mu_active());
+
+    if (chip_id != T8103)
         pcie_shutdown();
 #if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
     /*
@@ -1099,6 +1115,7 @@ int hv_init(void)
                  HCR_FMO |  // Trap FIQ exceptions (effectively required for now)
                  HCR_VM);   // Enable stage 2 translation
 #endif
+    hv_trap_smc_chicken();
 
     /*
      * Hold the guest's WFI at EL2 when the CPU retention policy cannot be set.
@@ -1216,8 +1233,16 @@ int hv_init(void)
             msr(CNTHCTL_EL2, CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
         }
 
-        hv_secondary_tick_interval =
-            caps->slow_primary_tick ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
+        if (caps->lower_tick_when_fb_paused && caps->poll_timer_rearm &&
+            !(hv_windows_flags & HV_WINDOWS_FB_SHADOW)) {
+            hv_tick_interval = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
+            hv_secondary_tick_interval = hv_tick_interval;
+            printf("HV: %s: native FB active; host tick lowered to %u Hz\n",
+                   caps->name, HV_WFI_WAKE_RATE);
+        } else {
+            hv_secondary_tick_interval =
+                caps->slow_primary_tick ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
+        }
     }
 
     if (caps->allows_no_fast_ipi && !hv_fast_ipi()) {
@@ -1256,6 +1281,11 @@ static void hv_set_gxf_vbar(void)
 /* Apply the explicit E boot state once, before any device handoff of guest entry. */
 static bool hv_windows_apply_ecpu(void)
 {
+    if (hv_soc_caps_get()->t6000_boot_pstate && !hv_windows_ecpu_attempted) {
+        hv_windows_ecpu_attempted = true;
+        if (cpufreq_t6000_windows_boot())
+            printf("HV: T6000 P-cluster boot state not applied\n");
+    }
     if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && hv_soc_caps_get()->supports_t6031_boot_dvfs) {
         if (hv_windows_ecpu_attempted)
             return false;
@@ -1375,10 +1405,17 @@ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, boo
     return true;
 }
 
-static bool hv_t8103_hpm_match(char *hpm_path, void *unused)
+static bool hv_t8103_hpm_match(char *hpm_path, void *skip_idx_ptr)
 {
-    (void)unused;
-    (void)hpm_path;
+    int skip_idx = skip_idx_ptr ? *(int *)skip_idx_ptr : -1;
+    if (skip_idx >= 0) {
+        size_t len = strlen(hpm_path);
+        if (len >= 4 && !memcmp(hpm_path + len - 4, "hpm", 3)) {
+            int idx = hpm_path[len - 1] - '0';
+            if (idx == skip_idx)
+                return false;
+        }
+    }
     return true;
 }
 
@@ -1390,6 +1427,107 @@ static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unus
     else
         printf("HV: T8103 HPM %s: awake in S0 active state (VBUS sourcing enabled)\n", hpm_path);
     return HPM_ACTION_CONTINUE;
+}
+
+static bool t8103_board_prepared = false;
+
+static void hv_t8103_prepare_board(bool standalone)
+{
+    if (t8103_board_prepared)
+        return;
+    t8103_board_prepared = true;
+
+    cpufreq_init();
+    pmgr_adt_power_enable("/arm-io/uart0");
+    pmgr_adt_power_enable("/arm-io/gpio");
+    /* Power on BCM4378 Wi-Fi/BT radio rail via SMC (/amfm function-reg_on -> gP0d).
+     * smc_adt_function_set() calls smc_shutdown() before returning so Windows
+     * AppleSmcGpio cleanly starts its own RTKit session. */
+    smc_adt_function_set("/amfm", "function-reg_on", 1, 100);
+    if (pcie_init() == 0) {
+        /* Bring up T8103 pci-bridge0 (BCM4378 Wi-Fi/BT): RC run, REFCLK, PERST# GPIO, LTSSM, RID2SID. */
+        u64 rc_base = 0x680000000ULL;
+        u64 port0 = 0x681000000ULL;
+        u64 phy_lane = 0x680084000ULL;
+        u64 gpio_base = 0x23c100000ULL;
+        u32 perst_pin = 0x98;
+        u32 clkreq_pin = 0x96;
+        int br = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
+        if (br >= 0) {
+            u32 fp[4];
+            if (adt_getprop_copy(adt, br, "function-perst", fp, sizeof(fp)) == sizeof(fp))
+                perst_pin = fp[2];
+            if (adt_getprop_copy(adt, br, "function-clkreq", fp, sizeof(fp)) == sizeof(fp))
+                clkreq_pin = fp[2];
+        }
+        if (!(read32(rc_base + 0x58) & BIT(0))) {
+            set32(rc_base + 0x50, BIT(0));
+            poll32(rc_base + 0x58, BIT(0), BIT(0), 250000);
+        }
+        u64 perst_reg = gpio_base + 4ULL * perst_pin;
+        u64 clkreq_reg = gpio_base + 4ULL * clkreq_pin;
+        /* Mux CLKREQ0# (pin 150) to PERIPH1 with input buffer enabled (t8103.dtsi pcie_pins). */
+        mask32(clkreq_reg, 0x26f, 0x220);
+        set32(port0 + 0x800, BIT(0) | BIT(8)); /* PORT_APPCLK_EN | PORT_APPCLK_CGDIS */
+        mask32(perst_reg, 0x27f, 0x202);       /* Assert PERST# GPIO low */
+        udelay(1000);
+        set32(phy_lane + 0x4, BIT(15));        /* PHY_LANE_CTL_CFGACC */
+        set32(phy_lane + 0x0, BIT(0));         /* REFCLK0REQ */
+        poll32(phy_lane + 0x0, BIT(2), BIT(2), 50000);
+        set32(phy_lane + 0x0, BIT(1));         /* REFCLK1REQ */
+        poll32(phy_lane + 0x0, BIT(3), BIT(3), 50000);
+        clear32(phy_lane + 0x4, BIT(15));
+        set32(phy_lane + 0x0, BIT(9) | BIT(10)); /* REFCLKEN */
+        set32(port0 + 0x810, BIT(0) | BIT(8));   /* PORT_REFCLK_EN | PORT_REFCLK_CGDIS */
+        udelay(1000);
+        set32(port0 + 0x814, BIT(0));          /* PORT_PERST_OFF */
+        mask32(perst_reg, 0x27f, 0x203);       /* Deassert PERST# GPIO high */
+        mdelay(110);
+        poll32(port0 + 0x804, BIT(0), BIT(0), 250000); /* PORT_STATUS_READY */
+        write32(port0 + 0x080, BIT(0));        /* PORT_LTSSMCTL_START */
+        int link_err = poll32(port0 + 0x208, BIT(0), BIT(0), 500000);
+        /* Map RID -> SID for Wi-Fi (01:00.0 -> SID 0), BT (01:00.1 -> SID 1), RP (00:00.0 -> SID 0). */
+        write32(port0 + 0x828 + 0, BIT(31) | (0u << 16) | (1u << 8) | 0u);
+        write32(port0 + 0x828 + 4, BIT(31) | (1u << 16) | (1u << 8) | 1u);
+        write32(port0 + 0x828 + 8, BIT(31) | (0u << 16) | 0u);
+        /* Put pcie0_dart_0 (0x681008000, dart,t8020) into hardware bypass for all 16
+         * streams so BCM4378 Wi-Fi/BT can DMA directly to coherent physical RAM. */
+        u64 dart_base = 0x681008000ULL;
+        u32 cfg = read32(dart_base + 0x60);
+        if (!(cfg & BIT(15))) {
+            for (u32 sid = 0; sid < 16; sid++)
+                write32(dart_base + 0x100 + 4 * sid, BIT(8) | BIT(12));
+            write32(dart_base + 0xfc, 0xffff);
+            write32(dart_base + 0x34, 0xffff);
+            write32(dart_base + 0x20, BIT(20));
+            sysop("dsb sy");
+        }
+        u32 rp_id = read32(0x690000000ULL);
+        u32 ep0_id = 0xffffffff;
+        if (link_err == 0) {
+            u32 bus_val = (read32(0x690000018ULL) & 0xff000000u) | 0x00010100u;
+            write32(0x690000018ULL, bus_val);
+            sysop("dsb sy");
+            ep0_id = read32(0x690100000ULL);
+        }
+        printf("HV: T8103 pcie0 link=%s sts=0x%x rp=0x%08x ep0=0x%08x\n",
+               link_err == 0 ? "UP" : "DOWN", read32(port0 + 0x208), rp_id, ep0_id);
+    } else {
+        printf("HV: T8103 pcie_init() FAILED\n");
+    }
+    pmgr_adt_power_enable("/arm-io/nub-gpio");
+    pmgr_adt_power_enable("/arm-io/spi3");
+    pmgr_adt_power_enable("/arm-io/fpwm");
+    pmgr_adt_power_enable("/arm-io/i2c0");
+
+    /* Wake CD3217 USB-C PD controllers into S0 active DRP state so guest ports
+     * source 5V VBUS to unpowered USB devices/hubs. In proxy mode, skip the
+     * active USB CDC proxy port so the host link stays untouched. */
+    int skip_idx = -1;
+    if (!standalone && uartproxy_iodev >= IODEV_USB0 &&
+        uartproxy_iodev < IODEV_USB0 + USB_IODEV_COUNT)
+        skip_idx = (int)(uartproxy_iodev - IODEV_USB0);
+    tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, &skip_idx);
 }
 
 #define SMC_KEY_MBSE  0x4d425345U /* MBSE */
@@ -1458,90 +1596,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * cleanly to normal payload failure handling.
      */
     if (chip_id == T8103) {
-        cpufreq_init();
-        pmgr_adt_power_enable("/arm-io/uart0");
-        pmgr_adt_power_enable("/arm-io/gpio");
-        /* Power on BCM4378 Wi-Fi/BT radio rail via SMC (/amfm function-reg_on -> gP0d). */
-        smc_adt_function_set("/amfm", "function-reg_on", 1, 100);
-        if (pcie_init() == 0) {
-            /* Bring up T8103 pci-bridge0 (BCM4378 Wi-Fi/BT): RC run, REFCLK, PERST# GPIO, LTSSM, RID2SID. */
-            u64 rc_base = 0x680000000ULL;
-            u64 port0 = 0x681000000ULL;
-            u64 phy_lane = 0x680084000ULL;
-            u64 gpio_base = 0x23c100000ULL;
-            u32 perst_pin = 0x98;
-            u32 clkreq_pin = 0x96;
-            int br = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
-            if (br >= 0) {
-                u32 fp[4];
-                if (adt_getprop_copy(adt, br, "function-perst", fp, sizeof(fp)) == sizeof(fp))
-                    perst_pin = fp[2];
-                if (adt_getprop_copy(adt, br, "function-clkreq", fp, sizeof(fp)) == sizeof(fp))
-                    clkreq_pin = fp[2];
-            }
-            if (!(read32(rc_base + 0x58) & BIT(0))) {
-                set32(rc_base + 0x50, BIT(0));
-                poll32(rc_base + 0x58, BIT(0), BIT(0), 250000);
-            }
-            u64 perst_reg = gpio_base + 4ULL * perst_pin;
-            u64 clkreq_reg = gpio_base + 4ULL * clkreq_pin;
-            /* Mux CLKREQ0# (pin 150) to PERIPH1 with input buffer enabled (t8103.dtsi pcie_pins). */
-            mask32(clkreq_reg, 0x26f, 0x220);
-            set32(port0 + 0x800, BIT(0) | BIT(8)); /* PORT_APPCLK_EN | PORT_APPCLK_CGDIS */
-            mask32(perst_reg, 0x27f, 0x202);       /* Assert PERST# GPIO low */
-            udelay(1000);
-            set32(phy_lane + 0x4, BIT(15));        /* PHY_LANE_CTL_CFGACC */
-            set32(phy_lane + 0x0, BIT(0));         /* REFCLK0REQ */
-            poll32(phy_lane + 0x0, BIT(2), BIT(2), 50000);
-            set32(phy_lane + 0x0, BIT(1));         /* REFCLK1REQ */
-            poll32(phy_lane + 0x0, BIT(3), BIT(3), 50000);
-            clear32(phy_lane + 0x4, BIT(15));
-            set32(phy_lane + 0x0, BIT(9) | BIT(10)); /* REFCLKEN */
-            set32(port0 + 0x810, BIT(0) | BIT(8));   /* PORT_REFCLK_EN | PORT_REFCLK_CGDIS */
-            udelay(1000);
-            set32(port0 + 0x814, BIT(0));          /* PORT_PERST_OFF */
-            mask32(perst_reg, 0x27f, 0x203);       /* Deassert PERST# GPIO high */
-            mdelay(110);
-            poll32(port0 + 0x804, BIT(0), BIT(0), 250000); /* PORT_STATUS_READY */
-            write32(port0 + 0x080, BIT(0));        /* PORT_LTSSMCTL_START */
-            int link_err = poll32(port0 + 0x208, BIT(0), BIT(0), 500000);
-            /* Map RID -> SID for Wi-Fi (01:00.0 -> SID 0), BT (01:00.1 -> SID 1), RP (00:00.0 -> SID 0). */
-            write32(port0 + 0x828 + 0, BIT(31) | (0u << 16) | (1u << 8) | 0u);
-            write32(port0 + 0x828 + 4, BIT(31) | (1u << 16) | (1u << 8) | 1u);
-            write32(port0 + 0x828 + 8, BIT(31) | (0u << 16) | 0u);
-            /* Put pcie0_dart_0 (0x681008000, dart,t8020) into hardware bypass for all 16
-             * streams so BCM4378 Wi-Fi can DMA directly to coherent physical RAM. */
-            u64 dart_base = 0x681008000ULL;
-            u32 cfg = read32(dart_base + 0x60);
-            if (!(cfg & BIT(15))) {
-                for (u32 sid = 0; sid < 16; sid++)
-                    write32(dart_base + 0x100 + 4 * sid, BIT(8) | BIT(12));
-                write32(dart_base + 0xfc, 0xffff);
-                write32(dart_base + 0x34, 0xffff);
-                write32(dart_base + 0x20, BIT(20));
-                sysop("dsb sy");
-            }
-            u32 rp_id = read32(0x690000000ULL);
-            u32 ep0_id = 0xffffffff;
-            if (link_err == 0) {
-                u32 bus_val = (read32(0x690000018ULL) & 0xff000000u) | 0x00010100u;
-                write32(0x690000018ULL, bus_val);
-                sysop("dsb sy");
-                ep0_id = read32(0x690100000ULL);
-            }
-            printf("HV: T8103 pcie0 link=%s sts=0x%x rp=0x%08x ep0=0x%08x\n",
-                   link_err == 0 ? "UP" : "DOWN", read32(port0 + 0x208), rp_id, ep0_id);
-        } else {
-            printf("HV: T8103 pcie_init() FAILED\n");
-        }
-        pmgr_adt_power_enable("/arm-io/nub-gpio");
-        pmgr_adt_power_enable("/arm-io/spi3");
-        pmgr_adt_power_enable("/arm-io/fpwm");
-        pmgr_adt_power_enable("/arm-io/i2c0");
-
-        /* Wake both CD3217 USB-C PD controllers (hpm0, hpm1) from iBoot's low-power sleep
-         * into S0 active DRP state so both ports source 5V VBUS to unpowered USB devices/hubs. */
-        tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL);
+        hv_t8103_prepare_board(true);
 
         /* Switch T8103 DCP directly to native 32-bit BGRA so Windows scans out directly
          * without 30bpp software shadow conversion. */
@@ -1839,7 +1894,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      * when Port 2 is guest-owned (not carrying the Aura USB proxy) so guest
      * AppleTypeC can apply tunable_ATC0AXI2AF without colliding with GICD.
      */
-    if (hv_soc_caps_get()->alias_port2_axi2af && uartproxy_iodev != (IODEV_USB0 + 2)) {
+    if (hv_soc_caps_get()->alias_port2_axi2af) {
         if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
             printf("HV: WARNING: failed to alias atc-phy2 axi2af at 0xF00100000\n");
     }
@@ -1951,6 +2006,18 @@ static int hv_start_session(void *entry, u64 regs[4])
         return -1;
     }
 
+    if (chip_id == T8103) {
+        /* Apple T8103 apcie rejects Device-nGnRnE accesses to PCIe BAR space with L2C
+         * ACCESS_FAULT (INF=1). Ensure [0x6a0000000, 0x700000000) is mapped Stage-2
+         * Device-nGnRE on both proxy and standalone boots. */
+        if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
+            printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
+            hv_windows_mtp_stop();
+            hv_windows_quarantine();
+            return -1;
+        }
+    }
+
     /* T8152: wire Borealis pass-through BEFORE stage-2 verification, then verify. */
     if (caps->needs_t8152_preflight &&
         (hv_borealis_j804_prepare() < 0 ||
@@ -2047,6 +2114,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     // this note.
     //
     hv_write_hcr(info->hcr);
+    hv_trap_smc_chicken();
     if (hv_soc_caps_get()->require_wfi_wfe_trap &&
         (mrs(HCR_EL2) & (HCR_TWI | HCR_TWE)) != (HCR_TWI | HCR_TWE))
         hv_safe_reset("secondary without HCR_EL2.TWI/TWE");
