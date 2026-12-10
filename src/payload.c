@@ -172,16 +172,19 @@ static void *load_fdt(void *p, size_t size)
         return NULL;
     }
 
+    /* Ranking walks the whole tree; only a tree for this Mac can be chosen, so check that first. */
+    if (fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
 #ifdef ESP_STAGE2
-    enum fw_version os_fw = firmware_os_components();
-    int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
+        enum fw_version os_fw = firmware_os_components();
+        int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
 #else
-    int rank = payload_profile_rank(p, firmware_os_components() == V26_6_2);
+        int rank = payload_profile_rank(p, firmware_os_components() == V26_6_2);
 #endif
-    if (rank && rank >= fdt_rank && fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
-        printf("Found a devicetree for %s at %p\n", expect_compatible, p);
-        fdt = p;
-        fdt_rank = rank;
+        if (rank && rank >= fdt_rank) {
+            printf("Found a devicetree for %s at %p\n", expect_compatible, p);
+            fdt = p;
+            fdt_rank = rank;
+        }
     }
     return ((u8 *)p) + fdt_totalsize(p);
 }
