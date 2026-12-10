@@ -117,6 +117,14 @@ Stage 2 started with a live ANS session from Stage 1 skips it too. A debugusb
 boot with a reader attached therefore takes 15 seconds longer when no host
 claims the window. Without the flag nothing changes.
 
+This is for lab Macs only. Nobody authenticates the host: anyone with a USB-C
+cable and a second Mac can send the VDM, read the console and take the proxy,
+which can read and write memory and the internal disk before the OS starts.
+A Stage 2 built with the flag opens the window behind any Stage 1 that did not
+offer one, a release Stage 1 included, as long as no stage enforces. No
+distribution builds with it. Leave it out of any Stage 2 for a Mac other people
+can reach.
+
 ## The debug UART is the OS console on debug boots only
 
 The Apple device trees set `/chosen/stdout-path = "serial0"`: the Samsung UART
@@ -149,7 +157,7 @@ On the J713, iBoot starts both external display coprocessors, dcpext0 and
 dcpext1, and leaves them quiesced with their DARTs set up. A kernel that drives
 external displays adopts them as they are. kboot hands each controller over by
 default, on any T8132 machine, when it passes the checks below; the board is not
-checked (`chosen.asahi,j713-dcpext=0` in the aura configuration turns that off).
+checked (`chosen.aurora,j713-dcpext=0` in the aura configuration turns that off).
 On a T8132 other than the J713, the internal display handoff it needs is itself
 limited (firmware 26.6.2 and an internal panel). To hand a controller over, kboot
 reserves its firmware memory (the OS log segment by physical address, as for the

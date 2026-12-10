@@ -29,6 +29,7 @@
 #include "kboot_display_facts.h"
 #include "kboot_display_t8142.h"
 #include "kboot_gpu_t8122.h"
+#include "kboot_legacy.h"
 #include "kboot_mte.h"
 #include "kboot_pmp.h"
 #include "kboot_pmp_t8122.h"
@@ -191,7 +192,7 @@ static void get_notchless_fb(u64 *fb_base, u64 *fb_height, int product, bool pan
 static bool kboot_show_notch(bool panel_has_notch)
 {
     for (int i = 0; i < MAX_CHOSEN_PARAMS && chosen_params[i][0]; i++)
-        if (!strcmp(chosen_params[i][0], "asahi,show-notch"))
+        if (!strcmp(chosen_params[i][0], "aurora,show-notch"))
             return chosen_params[i][1] && !strcmp(chosen_params[i][1], "1");
 
     return panel_has_notch;
@@ -326,7 +327,7 @@ static int dt_set_fb(void)
     bool show_notch = notch_height && kboot_show_notch(panel_has_notch);
 
     if (show_notch) {
-        printf("display: keeping the notch rows (chosen.asahi,show-notch=1), %lux%lu\n",
+        printf("display: keeping the notch rows (chosen.aurora,show-notch=1), %lux%lu\n",
                cur_boot_args.video.width, cur_boot_args.video.height);
         fb_base = cur_boot_args.video.base;
         fb_height = cur_boot_args.video.height;
@@ -380,8 +381,8 @@ static int dt_set_fb(void)
     // range already.
 
     if (show_notch &&
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,show-notch", "1"))
-        bail("FDT: couldn't set chosen.asahi,show-notch property\n");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,show-notch", "1"))
+        bail("FDT: couldn't set chosen.aurora,show-notch property\n");
 
     // save notch height in the dcp node if present (also when the notch rows are kept,
     // so that a display driver hiding the notch still can)
@@ -394,52 +395,6 @@ static int dt_set_fb(void)
                 printf("FDT: couldn't set apple,notch-height\n");
     }
 
-    return 0;
-}
-
-static bool dt_bootarg_space(char c)
-{
-    return c == ' ' || c == '\t' || c == '\n';
-}
-
-static int dt_set_t8140_wfx_args(int node)
-{
-    static const char token[] = "arm64.nowfxt";
-    int len = 0;
-    const char *args = fdt_getprop(dt, node, "bootargs", &len);
-    size_t size = 0;
-
-    if (args) {
-        if (len <= 0 || !memchr(args, 0, len))
-            bail("FDT: bootargs is not NUL-terminated\n");
-        size = strnlen(args, len);
-        for (size_t i = 0; i < size;) {
-            while (i < size && dt_bootarg_space(args[i]))
-                i++;
-            size_t start = i;
-            while (i < size && !dt_bootarg_space(args[i]))
-                i++;
-            if (i - start == sizeof(token) - 1 && !memcmp(args + start, token, sizeof(token) - 1))
-                return 0;
-        }
-        while (size && dt_bootarg_space(args[size - 1]))
-            size--;
-    }
-
-    if (size > SIZE_MAX - sizeof(token) - 1)
-        return -1;
-    char *updated = malloc(size + sizeof(token) + (size != 0));
-    if (!updated)
-        return -1;
-    if (size)
-        memcpy(updated, args, size);
-    if (size)
-        updated[size] = ' ';
-    memcpy(updated + size + (size != 0), token, sizeof(token));
-    int ret = fdt_setprop_string(dt, node, "bootargs", updated);
-    free(updated);
-    if (ret)
-        bail("FDT: couldn't set T8140 bootargs\n");
     return 0;
 }
 
@@ -458,7 +413,7 @@ static int dt_set_t8140_wfx_args(int node)
  * powered identity), the same on every T8122 board, so T8122 has no board list. Each switch below
  * is put in /chosen as "1" unless a config line set it
  * already, so chosen.<switch>=0 in /etc/m1n1.conf (update-m1n1 copies it into boot.bin) still
- * turns that one off, and chosen.asahi,m3-defaults=0 adds none of them (an owner's own lines,
+ * turns that one off, and chosen.aurora,m3-defaults=0 adds none of them (an owner's own lines,
  * an =1 included, stay as written). If a config line was
  * lost this session (a full table, a failed allocation, or one the payload scan lost), an owner's
  * =0 may be the one lost while an earlier =1 still stands, so these Macs hand no graphics over:
@@ -470,19 +425,19 @@ static int dt_set_t8140_wfx_args(int node)
  * The Air switches are the recipe the boot package wrote on these Macs: the display
  * handoff (which also passes the PMP values), the GPU, and the stand-in power model with this
  * Mac's leakage fuse. It wrote the GPU lines only beside a display line of 1, so an owner's
- * chosen.asahi,t8122-dcp=0 keeps the default GPU switches off as well; an owner's own GPU line
- * still counts. chosen.asahi,t8122-dcpext gets no default here (dt_t8122_dcpext_armed() decides).
+ * chosen.aurora,t8122-dcp=0 keeps the default GPU switches off as well; an owner's own GPU line
+ * still counts. chosen.aurora,t8122-dcpext gets no default here (dt_t8122_dcpext_armed() decides).
  * Every T8122 board gets this recipe (the J504, the 14" M3 MacBook Pro, runs the Airs' 14.x and
  * 27.2 DCP and GPU images; its ADT describes the same sgx and gfx-asc values).
  * The Pro switches are its display handoff and GPU; its external display handoffs (t6030-dcpext,
  * t6030-dispext) keep their own lines.
  *
  * The J516C switches are its display handoff and GPU, each on its own as on the Pro: an owner's
- * chosen.asahi,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
- * chosen.asahi,t6031-dcp=0 the other way round. The kernel decides whether it takes the display
+ * chosen.aurora,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
+ * chosen.aurora,t6031-dcp=0 the other way round. The kernel decides whether it takes the display
  * over; one that does not leaves it on the boot framebuffer. Any other T6031 board (the J514C)
  * and every T6034 board get the display default only; T6034 external displays get no handoff.
- * There an owner's chosen.asahi,t6031-gpu=1 or chosen.asahi,t6034-gpu=1 still turns the GPU on.
+ * There an owner's chosen.aurora,t6031-gpu=1 or chosen.aurora,t6034-gpu=1 still turns the GPU on.
  */
 struct m3_default_board {
     const char *soc;
@@ -501,21 +456,22 @@ struct m3_default_board {
  * power values, its leakage fuse, the powered identity (G15G, one cluster of 8 or 10 cores) and,
  * on 27.2, the ADT start values decide whether the GPU is handed over.
  */
-static const char *const m3_air_switches[] = {"asahi,t8122-dcp", "asahi,t8122-gpu",
-                                              "asahi,t8122-gpu-power-standin",
-                                              "asahi,t8122-gpu-fuse-leakage", NULL};
+static const char *const m3_air_switches[] = {"aurora,t8122-dcp", "aurora,t8122-gpu",
+                                              "aurora,t8122-gpu-power-standin",
+                                              "aurora,t8122-gpu-fuse-leakage", NULL};
 static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
-static const char *const m3_pro_switches[] = {"asahi,t6030-dcp", "asahi,t6030-gpu", NULL};
+static const char *const m3_pro_switches[] = {"aurora,t6030-dcp", "aurora,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
-static const char *const m3_max_switches[] = {"asahi,t6031-dcp", "asahi,t6031-gpu", NULL};
+static const char *const m3_max_switches[] = {"aurora,t6031-dcp", "aurora,t6031-gpu", NULL};
 /* Any other T6031 (the J514C): the display default only; its GPU power inputs are stand-ins */
-static const char *const m3_max_display_switches[] = {"asahi,t6031-dcp", NULL};
+static const char *const m3_max_display_switches[] = {"aurora,t6031-dcp", NULL};
 /* Every T6034 (J514M, J516M): the display default only; its GPU power inputs are stand-ins */
-static const char *const m3_max14_switches[] = {"asahi,t6034-dcp", NULL};
-static const char *const m3_air_graphics[] = {"asahi,t8122-", "asahi,j613-", "asahi,j615-", NULL};
-static const char *const m3_pro_graphics[] = {"asahi,t6030-", NULL};
-static const char *const m3_max_graphics[] = {"asahi,t6031-", NULL};
-static const char *const m3_max14_graphics[] = {"asahi,t6034-", NULL};
+static const char *const m3_max14_switches[] = {"aurora,t6034-dcp", NULL};
+static const char *const m3_air_graphics[] = {"aurora,t8122-", "aurora,j613-", "aurora,j615-",
+                                              NULL};
+static const char *const m3_pro_graphics[] = {"aurora,t6030-", NULL};
+static const char *const m3_max_graphics[] = {"aurora,t6031-", NULL};
+static const char *const m3_max14_graphics[] = {"aurora,t6034-", NULL};
 
 static const struct m3_default_board m3_default_boards[] = {
     {"apple,t8122", NULL, m3_air_switches, true, m3_air_graphics},
@@ -525,7 +481,7 @@ static const struct m3_default_board m3_default_boards[] = {
     {"apple,t6034", NULL, m3_max14_switches, false, m3_max14_graphics},
 };
 
-#define M3_DEFAULTS_SWITCH "asahi,m3-defaults"
+#define M3_DEFAULTS_SWITCH "aurora,m3-defaults"
 
 /* The config value of chosen.<name>, NULL when no config line set it */
 static const char *kboot_chosen_param(const char *name)
@@ -606,7 +562,7 @@ static int dt_set_m3_defaults(void)
         }
         /*
          * The Air's GPU only beside its display, as the boot package's recipe had it: an owner's
-         * chosen.asahi,t8122-dcp other than 1 keeps the default GPU switches off too. The owner's
+         * chosen.aurora,t8122-dcp other than 1 keeps the default GPU switches off too. The owner's
          * own lines, a GPU line included, stay as written.
          */
         int count = 0;
@@ -775,6 +731,18 @@ static int dt_set_s2r_mailbox(int node)
         printf("FDT: no S2R mailbox: CTXR_D is armed and the OS is outside its window\n");
         fdt_setprop_string(dt, node, "aurora,s2r-unavailable",
                            "CTXR_D armed, OS outside its window");
+        return 0;
+    }
+
+    /*
+     * Execute-window chips (data/execute-window.json: M4, A18 Pro, M5 and later) are qualified
+     * for S2R only behind a padded Mach-O Stage 1 with an active CTXR execute window. Under an
+     * unconfined raw Stage 1 on those chips, stay bootable and leave Linux on s2idle.
+     */
+    if (ctxr_exec_expected() && !ctxr_exec_window(NULL, NULL)) {
+        printf("FDT: no S2R mailbox: raw boot of an execute-window chip\n");
+        fdt_setprop_string(dt, node, "aurora,s2r-unavailable",
+                           "raw boot of an execute-window chip: S2R requires Mach-O Stage 1");
         return 0;
     }
 
@@ -1248,7 +1216,7 @@ static void dt_set_wdt_reconfig(void)
 
 /*
  * An aura-try trial must boot the install its Stage 1 names. U-Boot picks the ESP from
- * /chosen/asahi,efi-system-partition; without it, it takes the first ESP with an EFI loader, which
+ * /chosen/aurora,efi-system-partition; without it, it takes the first ESP with an EFI loader, which
  * on a disk with several installs is another system. A trial without the name refuses its payload,
  * and the trial path reboots into the configured Stage 2.
  */
@@ -1257,9 +1225,9 @@ static int dt_check_trial_esp(void)
     if (!aura_trial_enabled() || chip_id == T8152)
         return 0;
     int chosen = fdt_path_offset(dt, "/chosen");
-    if (chosen >= 0 && fdt_getprop(dt, chosen, "asahi,efi-system-partition", NULL))
+    if (chosen >= 0 && fdt_getprop(dt, chosen, "aurora,efi-system-partition", NULL))
         return 0;
-    printf("FDT: trial boot without asahi,efi-system-partition from Stage 1: not starting the "
+    printf("FDT: trial boot without aurora,efi-system-partition from Stage 1: not starting the "
            "next stage on a guessed ESP\n");
     return -1;
 }
@@ -1634,9 +1602,6 @@ static int dt_set_chosen(void)
     if (dt_set_hibernate_layout(node))
         return -1;
 
-    if (chip_id == T8140 && dt_set_t8140_wfx_args(node))
-        return -1;
-
     if (initrd_start && initrd_size) {
         if (fdt_setprop_u64(dt, node, "linux,initrd-start", (u64)initrd_start))
             bail("FDT: couldn't set chosen.linux,initrd-start property\n");
@@ -1659,25 +1624,25 @@ static int dt_set_chosen(void)
         bail("FDT: /chosen node not found in devtree\n");
 
     if (is_mac) {
-        if (fdt_setprop(dt, node, "asahi,iboot1-version", system_firmware.iboot,
+        if (fdt_setprop(dt, node, "aurora,iboot1-version", system_firmware.iboot,
                         strlen(system_firmware.iboot) + 1))
-            bail("FDT: couldn't set asahi,iboot1-version\n");
+            bail("FDT: couldn't set aurora,iboot1-version\n");
 
-        if (fdt_setprop(dt, node, "asahi,system-fw-version", system_firmware.string,
+        if (fdt_setprop(dt, node, "aurora,system-fw-version", system_firmware.string,
                         strlen(system_firmware.string) + 1))
-            bail("FDT: couldn't set asahi,system-fw-version\n");
+            bail("FDT: couldn't set aurora,system-fw-version\n");
     }
 
-    if (fdt_setprop(dt, node, "asahi,iboot2-version", os_firmware.iboot,
+    if (fdt_setprop(dt, node, "aurora,iboot2-version", os_firmware.iboot,
                     strlen(os_firmware.iboot) + 1))
-        bail("FDT: couldn't set asahi,iboot2-version\n");
+        bail("FDT: couldn't set aurora,iboot2-version\n");
 
-    if (fdt_setprop(dt, node, "asahi,os-fw-version", os_firmware.string,
+    if (fdt_setprop(dt, node, "aurora,os-fw-version", os_firmware.string,
                     strlen(os_firmware.string) + 1))
-        bail("FDT: couldn't set asahi,os-fw-version\n");
+        bail("FDT: couldn't set aurora,os-fw-version\n");
 
-    if (fdt_setprop(dt, node, "asahi,m1n1-stage2-version", aura_version, strlen(aura_version) + 1))
-        bail("FDT: couldn't set asahi,m1n1-stage2-version\n");
+    if (fdt_setprop(dt, node, "aurora,aura-stage2-version", aura_version, strlen(aura_version) + 1))
+        bail("FDT: couldn't set aurora,aura-stage2-version\n");
 
     if (adt) {
         int anode = adt_path_offset(adt, "/chosen");
@@ -1731,42 +1696,6 @@ static int dt_set_chosen(void)
             bail("FDT: couldn't set random seed");
     }
 
-    /*
-     * Upstream adds these on every chip with locked Apple system registers,
-     * for kernels that cannot survive WFI state loss. Aurora's kernels for
-     * T8132, T6040 and T6041 boot without them, and idle=nop would keep every
-     * idle CPU spinning. T8140 adds only arm64.nowfxt, in dt_set_wfx_args().
-     */
-    if (!cpu_features->apple_sysregs_unlocked && chip_id != T8140 && chip_id != T8132 &&
-        chip_id != T6040 && chip_id != T6041) {
-        /*
-         * M4 and later lose architectural state in WFI and WFIT. Add the
-         * bootargs to prevent Linux from crashing in the idle loop and delay
-         * function.
-         */
-        const char to_append_wfi[] = " idle=nop arm64.nowfxt";
-        /* The T8152 kernel preserves the state its cores lose in WFI. */
-        const char *to_append = chip_id == T8152 ? " arm64.nowfxt" : to_append_wfi;
-        printf("FDT: appending to bootargs:%s\n", to_append);
-
-        /*
-         * fdt_appendprop_string would create another property value:
-         * "a", "b". But we want "ab", so manually create or grow the prop,
-         * then overwrite the \0 of the existing string.
-         */
-        int oldlen, newlen;
-        void *prop_data;
-
-        if (!fdt_get_property(dt, node, "bootargs", &oldlen) || oldlen < 1)
-            oldlen = 1;
-        newlen = oldlen + strlen(to_append);
-
-        if (fdt_setprop_placeholder(dt, node, "bootargs", newlen, &prop_data))
-            bail("FDT: failed to append to 'bootargs' property\n");
-
-        strncpy(prop_data + oldlen - 1, to_append, strlen(to_append) + 1);
-    }
-
     return 0;
 }
 
@@ -1779,7 +1708,8 @@ static int dt_set_speaker_safety(void)
     for (int node = fdt_first_subnode(dt, chosen); node >= 0;) {
         int next = fdt_next_subnode(dt, node);
         const char *name = fdt_get_name(dt, node, NULL);
-        if (!strncmp(name, "asahi-speaker-safety", 20) && (name[20] == 0 || name[20] == '@'))
+        if ((!strncmp(name, "aurora-speaker-safety", 21) && (name[21] == 0 || name[21] == '@')) ||
+            (!strncmp(name, "asahi-speaker-safety", 20) && (name[20] == 0 || name[20] == '@')))
             fdt_nop_node(dt, node);
         node = next;
     }
@@ -1789,15 +1719,15 @@ static int dt_set_speaker_safety(void)
         const char *dt_name;
     } words[] =
         {
-            {"enabledChannels", "asahi,adt-enabled-channels"},
-            {"historyChannels", "asahi,adt-history-channels"},
-            {"supportedChannels", "asahi,adt-supported-channels"},
-            {"safety-offset-seed-us", "asahi,adt-safety-offset-seed-us"},
+            {"enabledChannels", "aurora,adt-enabled-channels"},
+            {"historyChannels", "aurora,adt-history-channels"},
+            {"supportedChannels", "aurora,adt-supported-channels"},
+            {"safety-offset-seed-us", "aurora,adt-safety-offset-seed-us"},
         },
       longs[] = {
-          {"speaker-cpms-bgd_100ms", "asahi,adt-speaker-cpms-bgd-100ms-raw"},
-          {"speaker-cpms-bgd_1s", "asahi,adt-speaker-cpms-bgd-1s-raw"},
-          {"speaker-cpms-bgd_inst", "asahi,adt-speaker-cpms-instant-raw"},
+          {"speaker-cpms-bgd_100ms", "aurora,adt-speaker-cpms-bgd-100ms-raw"},
+          {"speaker-cpms-bgd_1s", "aurora,adt-speaker-cpms-bgd-1s-raw"},
+          {"speaker-cpms-bgd_inst", "aurora,adt-speaker-cpms-instant-raw"},
       };
 
     /*
@@ -1831,19 +1761,19 @@ static int dt_set_speaker_safety(void)
      * J700 (acoustic ID 44) keeps the board compatible its binding names first; every
      * profile also carries the board-independent one.
      */
-    static const char j700_compatible[] = "asahi,j700-speaker-safety\0asahi,adt-speaker-safety";
-    static const char adt_compatible[] = "asahi,adt-speaker-safety";
-    int node = fdt_add_subnode(dt, chosen, "asahi-speaker-safety");
+    static const char j700_compatible[] = "aurora,j700-speaker-safety\0aurora,adt-speaker-safety";
+    static const char adt_compatible[] = "aurora,adt-speaker-safety";
+    int node = fdt_add_subnode(dt, chosen, "aurora-speaker-safety");
     if (node < 0 ||
         (acoustic_id == 44
              ? fdt_setprop(dt, node, "compatible", j700_compatible, sizeof(j700_compatible))
              : fdt_setprop(dt, node, "compatible", adt_compatible, sizeof(adt_compatible))) ||
-        fdt_setprop_u32(dt, node, "asahi,schema-version", 1) ||
-        fdt_setprop_string(dt, node, "asahi,speaker-output-policy", "forbidden") ||
-        fdt_setprop_string(dt, node, "asahi,cpms-value-encoding", "opaque-adt-u64") ||
-        fdt_setprop_string(dt, node, "asahi,calibration-data-status", "not-provided") ||
-        fdt_setprop_string(dt, node, "asahi,source", "adt:/product/audio") ||
-        fdt_setprop_u32(dt, node, "asahi,adt-acoustic-id", acoustic_id))
+        fdt_setprop_u32(dt, node, "aurora,schema-version", 1) ||
+        fdt_setprop_string(dt, node, "aurora,speaker-output-policy", "forbidden") ||
+        fdt_setprop_string(dt, node, "aurora,cpms-value-encoding", "opaque-adt-u64") ||
+        fdt_setprop_string(dt, node, "aurora,calibration-data-status", "not-provided") ||
+        fdt_setprop_string(dt, node, "aurora,source", "adt:/product/audio") ||
+        fdt_setprop_u32(dt, node, "aurora,adt-acoustic-id", acoustic_id))
         bail("FDT: could not create speaker safety profile\n");
 
     for (size_t i = 0; i < ARRAY_SIZE(words); i++)
@@ -2706,7 +2636,7 @@ static int dt_set_smbios_firmware(void)
      */
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen >= 0) {
-        const char *s1 = fdt_getprop(dt, chosen, "asahi,m1n1-stage1-version", &len);
+        const char *s1 = fdt_getprop(dt, chosen, "aurora,aura-stage1-version", &len);
         if (s1 && len > 1)
             strncpy(stage1, s1, sizeof(stage1) - 1);
         const char *text = fdt_getprop(dt, chosen, "aurora,ave-text-crc32", &len);
@@ -3169,7 +3099,8 @@ static int dt_set_mac_addresses(void)
         if (!strcmp(mac_address_devices[i].alias, "wifi0") &&
             dt_compatible_has_prefix(node, "pci14c3,")) {
             int chosen = fdt_path_offset(dt, "/chosen");
-            if (chosen < 0 || fdt_setprop(dt, chosen, "asahi,wifi-mac-address", addr, sizeof(addr)))
+            if (chosen < 0 ||
+                fdt_setprop(dt, chosen, "aurora,wifi-mac-address", addr, sizeof(addr)))
                 bail("FDT: could not set deferred Wi-Fi MAC address\n");
         }
     }
@@ -3287,8 +3218,8 @@ static int dt_set_ipd(void)
     }
     u8 code = kblang[1];
 
-    if (fdt_setprop_u32(dt, chosen, "asahi,kblang-code", code))
-        bail("FDT: couldn't set asahi,kblang-code\n");
+    if (fdt_setprop_u32(dt, chosen, "aurora,kblang-code", code))
+        bail("FDT: couldn't set aurora,kblang-code\n");
 
     const char *path = fdt_get_alias(dt, "keyboard");
     if (path == NULL)
@@ -3319,6 +3250,100 @@ static int dt_set_ipd(void)
 static const char *const nvram_adt_paths[] = {"/arm-io/spi1/spinor/anvram",
                                               "/arm-io/qspi/spinor/anvram"};
 
+#ifdef ESP_STAGE2
+#define NVRAM_DT_MAX_FLASHES 4
+#define NVRAM_DT_PATH_LEN    128
+
+/*
+ * The controller of an "nvram" partition: partition -> fixed-partitions -> jedec,spi-nor flash at
+ * reg 0 -> controller. Returns the controller and sets *flash, or a negative libfdt error when
+ * @part is not laid out that way.
+ */
+static int dt_nvram_partition_controller(int part, int *flash)
+{
+    const char *label = fdt_getprop(dt, part, "label", NULL);
+    if (!label || strcmp(label, "nvram"))
+        return -FDT_ERR_NOTFOUND;
+
+    int parts = fdt_parent_offset(dt, part);
+    if (parts < 0 || fdt_node_check_compatible(dt, parts, "fixed-partitions"))
+        return -FDT_ERR_NOTFOUND;
+
+    int nor = fdt_parent_offset(dt, parts);
+    if (nor < 0 || fdt_node_check_compatible(dt, nor, "jedec,spi-nor"))
+        return -FDT_ERR_NOTFOUND;
+
+    *flash = nor;
+    return fdt_parent_offset(dt, nor);
+}
+
+/*
+ * A board's DT may describe the boot NOR on more than one controller (spi1 and qspi), since the
+ * firmware decides which one it is wired through: the same J615 hands over an ADT with the NOR
+ * on spi1 under one system firmware and on qspi under another. Put the "nvram" alias on the
+ * partition whose controller sits at @ctrl_base, the register base of the ADT's NOR controller,
+ * enable that controller and flash, and disable the other NOR flashes, which would only probe an
+ * empty bus. A DT with no partition on that controller keeps its alias as it is.
+ */
+static void dt_nvram_follow_adt(u64 ctrl_base)
+{
+    char target[NVRAM_DT_PATH_LEN] = "";
+    char others[NVRAM_DT_MAX_FLASHES][NVRAM_DT_PATH_LEN];
+    size_t n_others = 0;
+    int node = -1;
+
+    /* Record paths first: every property write below may move node offsets. */
+    while ((node = fdt_next_node(dt, node, NULL)) >= 0) {
+        int flash;
+        int ctrl = dt_nvram_partition_controller(node, &flash);
+        if (ctrl < 0)
+            continue;
+
+        if (dt_get_address(dt, ctrl) == ctrl_base) {
+            if (target[0]) {
+                printf("DT: more than one nvram partition on the ADT's NOR controller\n");
+                return;
+            }
+            if (fdt_get_path(dt, node, target, sizeof(target)))
+                return;
+        } else if (n_others < NVRAM_DT_MAX_FLASHES) {
+            if (fdt_get_path(dt, flash, others[n_others], sizeof(others[0])))
+                return;
+            n_others++;
+        }
+    }
+
+    if (!target[0]) {
+        printf("DT: no nvram partition on the ADT's NOR controller (0x%lx)\n", ctrl_base);
+        return;
+    }
+
+    int aliases = fdt_path_offset(dt, "/aliases");
+    if (aliases < 0 || fdt_setprop_string(dt, aliases, "nvram", target)) {
+        printf("FDT: couldn't point the nvram alias at %s\n", target);
+        return;
+    }
+
+    /*
+     * Enable the partition's flash and its controller, which the board DT may have off. A write
+     * to the flash moves only what follows it, so the flash and its parent keep their offsets.
+     */
+    int flash;
+    int ctrl = dt_nvram_partition_controller(fdt_path_offset(dt, target), &flash);
+    if (ctrl < 0 || fdt_setprop_string(dt, flash, "status", "okay") ||
+        fdt_setprop_string(dt, fdt_parent_offset(dt, flash), "status", "okay"))
+        printf("FDT: couldn't enable the boot NOR flash and its controller\n");
+
+    for (size_t i = 0; i < n_others; i++) {
+        int other = fdt_path_offset(dt, others[i]);
+        if (other >= 0 && fdt_disable_node(dt, other))
+            printf("FDT: couldn't disable %s\n", others[i]);
+    }
+
+    printf("DT: nvram on %s, as the ADT places the boot NOR\n", target);
+}
+#endif /* ESP_STAGE2 */
+
 static int dt_set_nvram(void)
 {
     int adt_path[8];
@@ -3348,6 +3373,21 @@ static int dt_set_nvram(void)
         printf("ADT: unexpected nvram partition start (0x%lx) size (0x%lx)\n", start, size);
         return 0;
     }
+
+#ifdef ESP_STAGE2
+    /* The trace is [..., controller, spinor, anvram]: keep it up to the controller. */
+    u64 ctrl_base = 0;
+    if (pp >= 3) {
+        int ctrl_path[8];
+        memcpy(ctrl_path, adt_path, sizeof(ctrl_path));
+        ctrl_path[pp - 2] = 0;
+        if (adt_get_reg(adt, ctrl_path, "reg", 0, &ctrl_base, NULL) < 0)
+            ctrl_base = 0;
+    }
+
+    if (ctrl_base)
+        dt_nvram_follow_adt(ctrl_base);
+#endif /* ESP_STAGE2 */
 
     int node = fdt_path_offset(dt, "nvram");
     if (node < 0) {
@@ -5575,6 +5615,82 @@ static int dt_ave_enable(u32 self)
  * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
  * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
  */
+/*
+ * The DARTs an encoder node names in its iommus, each once, as phandles. Returns how many, or -1
+ * for a dangling phandle or more than @max DARTs.
+ */
+static int dt_ave_darts(int node, u32 *darts, size_t max)
+{
+    size_t count = 0;
+    int len;
+
+    const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
+    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
+        u32 ph = fdt32_to_cpu(iommus[i]);
+        int dart = fdt_node_offset_by_phandle(dt, ph);
+        bool seen = false;
+
+        if (dart < 0)
+            return -1;
+        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
+        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
+        for (size_t j = 0; j < count; j++)
+            seen |= darts[j] == ph;
+        if (seen)
+            continue;
+        if (count == max)
+            return -1;
+        darts[count++] = ph;
+    }
+    return count;
+}
+
+/* Whether a node that is not disabled names the IOMMU @dart in its iommus. */
+static bool dt_iommu_in_use(u32 dart)
+{
+    for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
+        int len;
+
+        if (dt_ave_node_disabled(node))
+            continue;
+        const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
+        for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
+            u32 ph = fdt32_to_cpu(iommus[i]);
+            if (ph == dart)
+                return true;
+            int target = fdt_node_offset_by_phandle(dt, ph);
+            const fdt32_t *cells =
+                target < 0 ? NULL : fdt_getprop(dt, target, "#iommu-cells", NULL);
+            i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
+        }
+    }
+    return false;
+}
+
+/*
+ * Disable the DARTs of an encoder that was just disabled, except one that a node still enabled
+ * names too. Left on, a DART probes and powers its encoder's power states although the encoder
+ * cannot run. Call this after the encoder's status is written: it moves the nodes after them.
+ */
+static int dt_ave_disable_darts(const u32 *darts, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (dt_iommu_in_use(darts[i]))
+            continue;
+        int node = fdt_node_offset_by_phandle(dt, darts[i]);
+        if (node < 0)
+            return -1;
+        if (dt_ave_node_disabled(node))
+            continue;
+        if (fdt_setprop_string(dt, node, "status", "disabled"))
+            return -1;
+        node = fdt_node_offset_by_phandle(dt, darts[i]);
+        printf("FDT: AVE DART %s disabled with its encoder\n",
+               node >= 0 ? fdt_get_name(dt, node, NULL) : "?");
+    }
+    return 0;
+}
+
 static int dt_ave_next(int node, const char *compat);
 
 static int dt_set_ave_node(int node, const char *compat, u32 phandle)
@@ -5792,12 +5908,18 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
 
 disable:
     node = phandle ? fdt_node_offset_by_phandle(dt, phandle) : dt_ave_next(-1, compat);
+    u32 darts[8];
+    int ndarts = node >= 0 ? dt_ave_darts(node, darts, ARRAY_SIZE(darts)) : 0;
     if (node >= 0 && fdt_setprop_string(dt, node, "status", "disabled"))
         return -1;
     if (phandle)
         printf("FDT: AVE %s disabled: %s\n", path, reason);
     else
         printf("FDT: AVE disabled: %s\n", reason);
+    if (ndarts < 0)
+        printf("FDT: AVE %s: its DARTs cannot be listed, left as they are\n", path);
+    else if (dt_ave_disable_darts(darts, ndarts))
+        return -1;
     return 0;
 }
 
@@ -5905,6 +6027,9 @@ static int dt_set_ave_dapf(void)
 {
     bool edited = false;
     int off = 0;
+    /* The DARTs of the encoders left off, disabled after the walk: that moves the nodes. */
+    u32 darts[AVE_MAX_ENCODERS * 8];
+    int ndarts = 0;
 
     for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
         char adt_buf[40], dart[48];
@@ -5922,13 +6047,22 @@ static int dt_set_ave_dapf(void)
         if (dapf_programmed(dart) || (!dapf_failed(dart) && dapf_init(dart, 3) >= 0))
             continue;
         /* Node offsets survive reopening the packed tree in place. */
-        if ((!edited && fdt_open_into(dt, dt, dt_bufsize)) ||
-            fdt_setprop_string(dt, node, "status", "disabled"))
+        if (!edited && fdt_open_into(dt, dt, dt_bufsize))
+            return -1;
+        u32 own[8];
+        int n = dt_ave_darts(node, own, ARRAY_SIZE(own));
+        for (int i = 0; i < n && ndarts < (int)ARRAY_SIZE(darts); i++)
+            darts[ndarts++] = own[i];
+        if (n < 0)
+            printf("FDT: AVE %s: its DARTs cannot be listed, left as they are\n", adt_path);
+        if (fdt_setprop_string(dt, node, "status", "disabled"))
             return -1;
         edited = true;
         off++;
         printf("FDT: AVE %s disabled: its DART filter %s cannot be programmed\n", adt_path, dart);
     }
+    if (dt_ave_disable_darts(darts, ndarts))
+        return -1;
     if (edited && fdt_pack(dt))
         return -1;
     return off;
@@ -5954,6 +6088,9 @@ static int dt_set_ave_dapf(void)
 static const char *const ane_compatibles[] = {
     "apple,t6030-ane", "apple,t6031-ane", "apple,t6041-ane", "apple,t6050-ane",
     "apple,t8122-ane", "apple,t8132-ane", "apple,t8140-ane", "apple,t8142-ane",
+#ifdef ESP_STAGE2
+    "apple,t8152-ane",
+#endif
 };
 
 static int dt_ane_fill_region(int resv, uint32_t phandle, const char *kind, u64 phys, u64 size)
@@ -6235,8 +6372,9 @@ static void dt_ext26_result(int error)
              ext26_detail[0] ? " " : "", ext26_detail);
     printf("FDT: J613 ext26 result: %s\n", result);
     int chosen = fdt_path_offset(dt, "/chosen");
-    int ret = chosen < 0 ? chosen
-                         : fdt_setprop_string(dt, chosen, "asahi,j613-25g83-dcpext-result", result);
+    int ret = chosen < 0
+                  ? chosen
+                  : fdt_setprop_string(dt, chosen, "aurora,j613-25g83-dcpext-result", result);
     if (ret)
         printf("FDT: J613 ext26 result publication failed: %d\n", ret);
 }
@@ -6787,7 +6925,7 @@ static bool dt_j713_dcpext_powered(const char *alias)
  * with their DARTs set up. Reserve their firmware memory and mark each
  * apple,t8132-dcpext node ready for the kernel to adopt the running controller. On by default
  * wherever the tree describes the controller, unless a config line was lost; the boot.bin config
- * line chosen.asahi,j713-dcpext=0 turns it off (any value other than 1 does). Only after the
+ * line chosen.aurora,j713-dcpext=0 turns it off (any value other than 1 does). Only after the
  * internal DCP was handed over (an external DCP must never cost the panel), only for an
  * apple,t8132-dcpext node, and only for a controller iBoot left powered. Those are the hardware's
  * conditions, so the board is not checked.
@@ -6796,7 +6934,7 @@ static void dt_reserve_j713_dcpext(void)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,j713-dcpext", &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,j713-dcpext", &len);
     int dcp = fdt_path_offset(dt, "dcp");
     /*
      * Without a config line the external displays are handed over, unless a line was lost (an
@@ -6818,7 +6956,7 @@ static void dt_reserve_j713_dcpext(void)
             continue;
         }
         if (!armed) {
-            printf("FDT: '%s' firmware not reserved (off by chosen.asahi,j713-dcpext, a lost "
+            printf("FDT: '%s' firmware not reserved (off by chosen.aurora,j713-dcpext, a lost "
                    "config line, or no internal display handoff); kernel gate remains closed\n",
                    alias);
             continue;
@@ -6888,7 +7026,7 @@ static bool dt_t8122_dcpext_shares_image(const char *alias)
 /*
  * T8122: reserve the external DCP firmware for the kernel's gate only when the internal display
  * was handed over (apple,t8122-handoff on dcp), the one case where the kernel would enable it.
- * With the boot.bin config line chosen.asahi,t8122-dcpext=1 it is armed; any other value turns it
+ * With the boot.bin config line chosen.aurora,t8122-dcpext=1 it is armed; any other value turns it
  * off. Without a line it is on by default where the external processor runs the image the
  * internal handoff pinned (dt_t8122_dcpext_shares_image()), unless a config line was lost (an
  * owner's =0 may be among them). Otherwise it stays off without the line: an external DCP that
@@ -6899,11 +7037,11 @@ static bool dt_t8122_dcpext_armed(const char *alias)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-dcpext", &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t8122-dcpext", &len);
     int panel = fdt_path_offset(dt, "dcp");
     bool native = panel >= 0 && fdt_getprop(dt, panel, "apple,j613-25g83-mapping-handoff", NULL);
     if (native)
-        opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,j613-25g83-dcpext", &len);
+        opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,j613-25g83-dcpext", &len);
 
     if (native)
         return opt && len == 2 && opt[0] == '1' && opt[1] == '\0';
@@ -6918,14 +7056,14 @@ static bool dt_t8122_dcpext_armed(const char *alias)
  * T6031: reserve an external DCP's firmware for the kernel's gate only when the internal display
  * was handed over (apple,t6031-handoff on dcp) and the external processor shares the internal
  * image's ADT text range and UUID (dt_t8122_dcpext_shares_image()). With
- * chosen.asahi,t6031-dcpext=1 it is armed; any other value turns it off. Without a line it is on
+ * chosen.aurora,t6031-dcpext=1 it is armed; any other value turns it off. Without a line it is on
  * by default unless a config line was lost.
  */
 static bool dt_t6031_dcpext_armed(const char *alias)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t6031-dcpext", &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t6031-dcpext", &len);
     int panel = fdt_path_offset(dt, "dcp");
 
     if (panel < 0 || !fdt_getprop(dt, panel, "apple,t6031-handoff", NULL))
@@ -6985,7 +7123,7 @@ static int dt_reserve_dcpext_firmware(bool enable)
                 if (native26)
                     dt_ext26_result(-1);
                 printf("FDT: '%s' firmware not reserved (needs the internal display handoff, and "
-                       "chosen.asahi,%s-dcpext=1 unless it runs the handed-over image); "
+                       "chosen.aurora,%s-dcpext=1 unless it runs the handed-over image); "
                        "kernel gate remains closed\n",
                        dcpext_alias, is_t6031 ? "t6031" : "t8122");
                 continue;
@@ -7026,6 +7164,154 @@ static int dt_reserve_dcpext_firmware(bool enable)
     }
 
     return 0;
+}
+
+/*
+ * A display block whose ADT describes external display processors (an iop-dcpextN-nub) but no
+ * internal one: no /arm-io/dcp and no /arm-io/disp0, as on the M3 Ultra Mac Studio (J575D, whose
+ * displays are dcpext0..7). Keyed on the ADT's shape, not on a board or chip.
+ */
+static bool adt_dcpext_only(void)
+{
+    if (adt_path_offset(adt, "/arm-io/dcp") >= 0 || adt_path_offset(adt, "/arm-io/disp0") >= 0)
+        return false;
+    for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
+        char path[48];
+        snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", dcpext_aliases[n], dcpext_aliases[n]);
+        if (adt_path_offset(adt, path) >= 0)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * The DCP images a dcpext-only block may run, by OS firmware. Without an internal display
+ * handoff nothing has pinned the image, so each processor's own nub must name one of these:
+ * T6031's image (t603xdcp), which macOS 27.2 (26B123) also loads for the T6032's dcpexts.
+ */
+static const struct {
+    enum fw_version os_fw;
+    const char *uuid;
+} dcpext_only_images[] = {
+    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9E"},
+};
+
+/*
+ * dcpext-only: reserve the firmware of the external processor at @alias for the kernel's gate
+ * when iBoot loaded it (pre-loaded on its nub), its first segment is the text, and its nub's
+ * uuid is a known image for this OS firmware (dcpext_only_images[]). This takes the place of the
+ * internal handoff the T6031 laptops need (dt_t6031_dcpext_armed()): there is no internal DCP
+ * whose image could be shared. Same config line as T6031 (the nodes are apple,t6031-dcpext):
+ * chosen.aurora,t6031-dcpext=1 arms, any other value turns it off, and without a line it is on
+ * unless a config line was lost.
+ */
+static bool dt_dcpext_only_armed(const char *alias)
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int len = 0;
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t6031-dcpext", &len);
+    char path[48];
+    u64 phys;
+    u32 size, plen = 0;
+    const char *uuid;
+    bool known = false;
+
+    snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+    int nub = adt_path_offset(adt, path);
+    if (nub < 0 || !adt_getprop(adt, nub, "pre-loaded", &plen) ||
+        !adt_nub_first_segment(path, &phys, &size, &uuid))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(dcpext_only_images); i++)
+        if (os_firmware.version == dcpext_only_images[i].os_fw &&
+            !strcmp(uuid, dcpext_only_images[i].uuid))
+            known = true;
+    if (!known) {
+        printf("FDT: '%s' runs DCP image %s, not one known for OS firmware %s\n", alias, uuid,
+               os_firmware.string);
+        return false;
+    }
+    if (opt)
+        return len == 2 && opt[0] == '1' && opt[1] == '\0';
+    return !chosen_lost;
+}
+
+/* One dcpext-only processor, in its own transaction: its image's uuid, then its firmware. */
+static int dt_reserve_dcpext_only_one(unsigned int n)
+{
+    if (n >= ARRAY_SIZE(dcpext_aliases))
+        return -1;
+    const char *alias = dcpext_aliases[n];
+    char path[48];
+    u32 len = 0;
+
+    snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+    int nub = adt_path_offset(adt, path);
+    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+    int node = fdt_path_offset(dt, alias);
+    if (!uuid || len != 37 || uuid[len - 1] || node < 0 ||
+        fdt_setprop_string(dt, node, "apple,firmware-uuid", uuid))
+        return -1;
+    return dt_reserve_dcpext_ready(n, T6031_DCPEXT_READY, true);
+}
+
+/*
+ * dcpext-only display block (adt_dcpext_only()): each external processor the ADT and the device
+ * tree describe (a disabled apple,t6031-dcpext node at its alias) is reserved for the kernel's
+ * gate on its own, as dt_reserve_dcpext_firmware() does for T6031 beside the internal panel, but
+ * with the image's uuid and segments from its own iop-dcpextN-nub instead of the internal
+ * handoff's: firmware memory and its DART mappings (dt_dcpext_inherited_darts(),
+ * dt_t8122_dcpext_reserve(), segments shared between processors reserved once),
+ * apple,firmware-uuid/-version/-compat and apple,t6031-dcpext-firmware-ready. A previous promise
+ * is withdrawn first, on every described node, even one whose nub is missing. The nodes stay
+ * disabled: the kernel decides.
+ */
+static void dt_reserve_dcpext_only(void)
+{
+    if (!adt_dcpext_only())
+        return;
+    for (size_t n = 0; n < ARRAY_SIZE(dcpext_aliases); n++) {
+        const char *alias = dcpext_aliases[n];
+        char path[48];
+        int len = 0;
+
+        snprintf(path, sizeof(path), "/arm-io/%s/iop-%s-nub", alias, alias);
+        int node = fdt_path_offset(dt, alias);
+        if (node < 0) {
+            if (adt_path_offset(adt, path) >= 0)
+                printf("FDT: '%s' is not in the device tree; firmware not reserved\n", alias);
+            continue;
+        }
+        /* Withdraw any earlier promise first, also for a node whose nub is missing. */
+        int ret = fdt_delprop(dt, node, T6031_DCPEXT_READY);
+        if (ret && ret != -FDT_ERR_NOTFOUND) {
+            printf("FDT: cannot clear the '%s' firmware marker\n", alias);
+            continue;
+        }
+        if (adt_path_offset(adt, path) < 0) {
+            if (!ret)
+                printf("FDT: '%s' has no nub in the ADT; firmware marker withdrawn\n", alias);
+            continue;
+        }
+        node = fdt_path_offset(dt, alias);
+        const char *status = fdt_getprop(dt, node, "status", &len);
+        if (!status || len != sizeof("disabled") || strcmp(status, "disabled") ||
+            fdt_node_check_compatible(dt, node, "apple,t6031-dcpext")) {
+            printf("FDT: '%s' is not a disabled apple,t6031-dcpext; firmware not reserved\n",
+                   alias);
+            continue;
+        }
+        if (!dt_dcpext_only_armed(alias)) {
+            printf("FDT: '%s' firmware not reserved (no internal DCP: needs a pre-loaded, known "
+                   "image on its nub, and chosen.aurora,t6031-dcpext=1 or no config line); "
+                   "kernel gate remains closed\n",
+                   alias);
+            continue;
+        }
+        if (dt_display_transaction(dt_reserve_dcpext_only_one, n))
+            printf("FDT: '%s' firmware not ready; kernel gate remains closed\n", alias);
+        else
+            printf("FDT: '%s' firmware reserved (dcpext-only), left to the kernel\n", alias);
+    }
 }
 
 static struct disp_mapping disp_reserved_regions_t8103[] = {
@@ -8596,7 +8882,8 @@ static int dt_set_display_t8140(void)
     /* A diagnostic result for this preflight, not a hardware-ready claim.
      * 0: absent, 1: power off, 2..7: validation stage, 8: firmware DART
      * table reservation, 9: dependencies. */
-    if (fdt_setprop_u32(dt, node, "asahi,external-display-preflight", ext_ready ? 0x100 : ext_step))
+    if (fdt_setprop_u32(dt, node, "aurora,external-display-preflight",
+                        ext_ready ? 0x100 : ext_step))
         printf("FDT: external preflight observation unavailable\n");
     free(saved);
     printf("FDT: T8140 DCP enabled with validated framebuffer, firmware and live inherited RTKit "
@@ -10959,16 +11246,19 @@ static int dt_set_display(void)
         /*
          * Fail-soft handoff (kboot_display_handoff.c): it always returns 0, never uses the
          * helpers above (they bail out of kboot or enable nodes) and never enables a node.
-         * On T8122 it does nothing unless chosen.asahi,t8122-dcp=1; the external DCP firmware is
+         * On T8122 it does nothing unless chosen.aurora,t8122-dcp=1; the external DCP firmware is
          * reserved only after that handoff (dt_t8122_dcpext_armed()). On T6031 it does nothing
          * unless the board is a J514C or J516C, and reserves only __OS_LOG unless
-         * chosen.asahi,t6031-dcp=1. dt_set_m3_defaults() supplies it on J514C and J516C;
+         * chosen.aurora,t6031-dcp=1. dt_set_m3_defaults() supplies it on J514C and J516C;
          * an owner's explicit value always wins. Every T6034 tree (J514M, J516M) gets the T6034
-         * profile, chosen.asahi,t6034-dcp, admitted by the ADT.
+         * profile, chosen.aurora,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
-        if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-            !fdt_node_check_compatible(dt, 0, "apple,t6031"))
+        /* An ADT without an internal DCP (dcpext only) has no handoff to share an image with. */
+        if (adt_dcpext_only())
+            dt_reserve_dcpext_only();
+        else if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
+                 !fdt_node_check_compatible(dt, 0, "apple,t6031"))
             dt_reserve_dcpext_firmware(false);
         return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6040")) {
@@ -10986,16 +11276,15 @@ static int dt_set_display(void)
         return dt_set_display_handoff(dt);
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6032")) {
         /*
-         * T6032 (J575D): refused until the handoff's firmware ABI exists. The missing pieces:
-         * a dcp6 display-gate profile for T6032 pinned to this OS firmware (27.0/27.0.1,
-         * mBoot-20457.1.29) in kboot_display_handoff.c, and a kernel side T6032 ABI; the 27.0.1
-         * ADT also has no dcp/disp0 processor at all (the Studio's displays are dcpext0..7), so
-         * the T6031 profile cannot be reused as is. Nothing is enabled by default.
+         * T6032 (J575D): the ADT has no dcp/disp0 processor at all (the Studio's displays are
+         * dcpext0..7), so there is no internal display handoff. The external processors take
+         * the dcpext-only path (dt_reserve_dcpext_only(), keyed on that ADT shape): each one's
+         * firmware is reserved for the kernel's gate from its own iop-dcpextN-nub. Nothing is
+         * enabled here.
          */
-        printf("FDT: T6032: display handoff refused: no T6032 dcp6 display-gate profile for this "
-               "OS firmware (%s) or kernel ABI exists yet; the ADT also has no dcp/disp0 "
-               "(displays are dcpext0..7)\n",
-               os_firmware.string);
+        printf("FDT: T6032: no internal display handoff (the ADT has no dcp/disp0; displays are "
+               "dcpext0..7)\n");
+        dt_reserve_dcpext_only();
         return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6050")) {
         /* Fail-soft (kboot_display_handoff.c): __OS_LOG reservations and the internal panel,
@@ -11613,7 +11902,7 @@ static int dt_set_pmp(void)
  * T6030 and T8122: the kernel's display gate adds the PMP itself, halted until
  * the display needs it, so the device tree has no pmp node for dt_set_pmp().
  * The gate needs this Mac's PMP values for it: copy them as dt_set_pmp() does,
- * into /chosen/asahi,<soc>-pmp, and leave the PMP alone. Only when the PMP and
+ * into /chosen/aurora,<soc>-pmp, and leave the PMP alone. Only when the PMP and
  * its DART are where the gate puts them. Fail-soft: without the node the gate
  * keeps the display on the boot framebuffer, except on a J516S, which has
  * built-in values.
@@ -11627,11 +11916,11 @@ struct pmp_values_soc {
 };
 
 static const struct pmp_values_soc pmp_values_t6030 = {
-    "apple,t6030", "asahi,t6030-pmp", "T6030", {731, 730, 733, 732}, 0x350300000, 0x4000,
+    "apple,t6030", "aurora,t6030-pmp", "T6030", {731, 730, 733, 732}, 0x350300000, 0x4000,
 };
 
 static const struct pmp_values_soc pmp_values_t8122 = {
-    "apple,t8122", "asahi,t8122-pmp", "T8122", {622, 621, 624, 623}, 0x2d0300000, 0x4000,
+    "apple,t8122", "aurora,t8122-pmp", "T8122", {622, 621, 624, 623}, 0x2d0300000, 0x4000,
 };
 
 static void dt_pass_pmp(const struct pmp_values_soc *soc)
@@ -11706,7 +11995,7 @@ static int dt_set_pmp_t6030(void)
  * so there are no PMP values to pass (dt_pass_pmp() would refuse them anyway).
  */
 static const struct pmp_values_soc pmp_values_t6031 = {
-    "apple,t6031", "asahi,t6031-pmp", "T6031", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
+    "apple,t6031", "aurora,t6031-pmp", "T6031", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
 };
 
 static int dt_set_pmp_t6031(void)
@@ -11717,13 +12006,13 @@ static int dt_set_pmp_t6031(void)
 }
 
 /*
- * T6034 (every board: J514M, J516M): the PMP values in /chosen/asahi,t6034-pmp. No board list:
+ * T6034 (every board: J514M, J516M): the PMP values in /chosen/aurora,t6034-pmp. No board list:
  * dt_pass_pmp() passes them only when the ADT's /arm-io/pmp interrupts and dart-pmp reg are where
  * the kernel puts the PMP (the T6031 layout, as on the J514M's ADT), and leaves an empty node
  * otherwise.
  */
 static const struct pmp_values_soc pmp_values_t6034 = {
-    "apple,t6034", "asahi,t6034-pmp", "T6034", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
+    "apple,t6034", "aurora,t6034-pmp", "T6034", {1181, 1180, 1183, 1182}, 0x290300000, 0x4000,
 };
 
 static int dt_set_pmp_t6034(void)
@@ -11734,14 +12023,14 @@ static int dt_set_pmp_t6034(void)
 }
 
 /*
- * T8122: pass this Mac's PMP values with the display handoff switch, chosen.asahi,t8122-dcp=1,
+ * T8122: pass this Mac's PMP values with the display handoff switch, chosen.aurora,t8122-dcp=1,
  * on any T8122 board: dt_pass_pmp() checks the ADT's /arm-io/pmp interrupts and dart-pmp reg.
  */
 static int dt_set_pmp_t8122(void)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-dcp", &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t8122-dcp", &len);
 
     if (!opt || len != 2 || opt[0] != '1' || opt[1] != '\0')
         return 0;
@@ -12033,6 +12322,22 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
 
         int mem_node = dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", true, mapping->phys,
                                                   mapping->size);
+#ifdef ESP_STAGE2
+        if (mem_node < 0) {
+            ret = -1;
+            goto err;
+        }
+        uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
+
+        ret =
+            dt_device_set_reserved_mem(mem_node, node_name, phandle, mapping->iova, mapping->size);
+        if (ret < 0)
+            goto err;
+
+        ret = dt_device_add_mem_region(fdt_alias, mem_phandle, NULL);
+        if (ret < 0)
+            goto err;
+#else
         if (mem_node < 0)
             return -1;
         uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
@@ -12045,6 +12350,7 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
         ret = dt_device_add_mem_region(fdt_alias, mem_phandle, NULL);
         if (ret < 0)
             return ret;
+#endif
     }
 
     node = fdt_path_offset(dt, fdt_alias);
@@ -12072,9 +12378,16 @@ static int dt_set_sio_fwdata(const char *adt_path, const char *fdt_alias)
             bail_cleanup("FDT: couldn't append to SIO parameters\n");
     }
 
+#ifdef ESP_STAGE2
+    ret = 0;
+err:
+    free(siodata);
+    return ret;
+#else
 err:
     free(siodata);
     return 0;
+#endif
 }
 
 static int dt_setup_sio(void)
@@ -14995,10 +15308,52 @@ int kboot_set_chosen(const char *name, const char *value)
 {
     int i = 0;
     char *copy = NULL;
+    char renamed[128];
 
     if (!name) {
         chosen_lost = true;
         return -1;
+    }
+    /*
+     * LEGACY-ASAHI(2027-02-28): normalize only known renamed asahi,* properties/families to
+     * aurora,* (with m1n1-stage{1,2}-version read as aura-stage{1,2}-version); the device tree
+     * also gets the old name back from aurora_legacy_chosen_aliases(). Any explicit custom
+     * asahi,* property outside the rename inventory is preserved under its configured name.
+     */
+    if (!strncmp(name, "asahi,", 6)) {
+        static const char *const known_props[] = {
+            "os-fw-version",        "system-fw-version",
+            "iboot1-version",       "iboot2-version",
+            "m1n1-stage1-version",  "m1n1-stage2-version",
+            "efi-system-partition", "speaker-id",
+            "show-notch",           "m3-defaults",
+            "wifi-mac-address",     "kblang-code",
+            "aura-oslog-overlap",   NULL,
+        };
+        static const char *const known_families[] = {
+            "t6030-", "t6031-", "t6034-", "t6041-", "t6050-",
+            "t8122-", "j613-",  "j615-",  "j713-",  NULL,
+        };
+        const char *rest = name + 6;
+        bool known = false;
+        for (int k = 0; known_props[k] && !known; k++)
+            if (!strcmp(rest, known_props[k]))
+                known = true;
+        for (int k = 0; known_families[k] && !known; k++)
+            if (!strncmp(rest, known_families[k], strlen(known_families[k])))
+                known = true;
+        if (known) {
+            int n;
+            if (!strcmp(rest, "m1n1-stage1-version") || !strcmp(rest, "m1n1-stage2-version"))
+                n = snprintf(renamed, sizeof(renamed), "aurora,aura-%s", rest + 5);
+            else
+                n = snprintf(renamed, sizeof(renamed), "aurora,%s", rest);
+            if (n < 0 || n >= (int)sizeof(renamed)) {
+                chosen_lost = true;
+                return -1;
+            }
+            name = renamed;
+        }
     }
     /* The new value first: a failure leaves an existing entry (an owner's =0) as it was */
     if (value) {
@@ -15286,6 +15641,21 @@ static int dt_reserve_t8152_dcp_segments(const char *path, u64 dram, u64 size)
  * and beyond /chosen only the CPUs, MAC addresses, the second framebuffer and
  * the memory map are filled in here.
  */
+/* The apple,t8152-dcp-iboot node whose coprocessor registers start at @coproc. */
+static int dt_t8152_dcp_node(u64 coproc)
+{
+    int node = -1;
+
+    while ((node = fdt_node_offset_by_compatible(dt, node, "apple,t8152-dcp-iboot")) >= 0) {
+        int len, parent = fdt_parent_offset(dt, node);
+        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+        if (reg && len >= 16 && parent >= 0 && fdt_address_cells(dt, parent) == 2 &&
+            fdt_size_cells(dt, parent) == 2 && fdt64_ld(reg) == coproc)
+            return node;
+    }
+    return -1;
+}
+
 static int dt_set_display_t8152(void)
 {
     u64 dram, size;
@@ -15305,23 +15675,28 @@ static int dt_set_display_t8152(void)
         fdt_add_mem_rsv(dt, ALIGN_DOWN(fb, SZ_16K),
                         ALIGN_UP(fb + stride * height, SZ_16K) - ALIGN_DOWN(fb, SZ_16K)))
         bail("FDT: invalid T8152 framebuffer reservation\n");
+
+    /*
+     * Publish apple,afk-active-endpoints = <0> on the main DCP (and on dcpext0
+     * when aura drove a second display) so apple_dcpib knows this loader ran
+     * the T8152 AFK hand-off; dt_set_live_afk_t8152() overwrites it if any
+     * endpoint stayed running.
+     */
+    static const char *const handoff_paths[] = {"/arm-io/dcp", "/arm-io/dcpext0"};
+    for (size_t i = 0; i < ARRAY_SIZE(handoff_paths); i++) {
+        if (i == 1 && !display_second_attempted())
+            continue;
+        u64 coproc;
+        if (adt_path_offset_trace(adt, handoff_paths[i], trace) < 0 ||
+            adt_get_reg(adt, trace, "reg", 0, &coproc, NULL) < 0)
+            continue;
+        int node = dt_t8152_dcp_node(coproc);
+        if (node >= 0 && fdt_setprop_u32(dt, node, "apple,afk-active-endpoints", 0))
+            bail("FDT: couldn't report %s's AFK endpoint handoff\n", handoff_paths[i]);
+    }
+
     printf("FDT: retained live T8152 DCP firmware, VRAM and framebuffer\n");
     return 0;
-}
-
-/* The apple,t8152-dcp-iboot node whose coprocessor registers start at @coproc. */
-static int dt_t8152_dcp_node(u64 coproc)
-{
-    int node = -1;
-
-    while ((node = fdt_node_offset_by_compatible(dt, node, "apple,t8152-dcp-iboot")) >= 0) {
-        int len, parent = fdt_parent_offset(dt, node);
-        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-        if (reg && len >= 16 && parent >= 0 && fdt_address_cells(dt, parent) == 2 &&
-            fdt_size_cells(dt, parent) == 2 && fdt64_ld(reg) == coproc)
-            return node;
-    }
-    return -1;
 }
 
 /*
@@ -15587,6 +15962,8 @@ static int dt_prepare_t8152(void)
     dt_set_pmp_t8152();
     dt_set_isp_adt_t8152();
     dt_set_gpu_perf_states_t8152(dt);
+    if (dt_set_clpc_low_power())
+        return -1;
     if (dt_set_cpus())
         return -1;
     if (dt_set_mac_addresses())
@@ -15618,6 +15995,17 @@ static int dt_prepare_t8152(void)
      * would otherwise stay enabled without its no-map sep-firmware reservation.
      */
     if (dt_set_sep())
+        return -1;
+#ifdef ESP_STAGE2
+    if (dt_set_ane_firmware())
+        return -1;
+#endif
+    /*
+     * SIO preloaded firmware segments and high-window parameter tables, before dt_set_memory() so
+     * top_of_memory_alloc() carves the table pages out of /memory. Fail-soft: a tree without an
+     * sio alias, or an ADT without SIO firmware segments, leaves the node disabled.
+     */
+    if (dt_setup_sio())
         return -1;
     /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
@@ -15673,6 +16061,25 @@ static int kboot_move_to_exec_window(void **kernel)
     return 0;
 }
 
+/*
+ * LEGACY-ASAHI(2027-02-28): released kernels and U-Boot read the "asahi," names. Fail-soft:
+ * without room the "aurora," names still go to the kernel.
+ */
+static void dt_add_legacy_aliases(void)
+{
+    if (fdt_open_into(dt, dt, dt_bufsize)) {
+        printf("FDT: legacy aliases skipped: could not reopen the tree\n");
+        return;
+    }
+    int n = aurora_legacy_chosen_aliases(dt);
+    if (n < 0)
+        printf("FDT: legacy aliases incomplete: device tree full\n");
+    else
+        printf("FDT: %d legacy aliases\n", n);
+    if (fdt_pack(dt))
+        printf("FDT: fdt_pack() after the legacy aliases failed\n");
+}
+
 /* T8152 has no clock, USB, PCIe or DAPF setup here: j873g_run_proxy() did
  * what the device tree expects, and Linux owns the rest. */
 static int kboot_boot_t8152(void *kernel)
@@ -15683,6 +16090,7 @@ static int kboot_boot_t8152(void *kernel)
         next_stage.entry = NULL;
         bail("kboot: refusing handoff while secondary callbacks are pending\n");
     }
+    dt_add_legacy_aliases();
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL) && smp_park_for_kernel()) {
@@ -16355,8 +16763,8 @@ int kboot_boot(void *kernel)
         }
     }
     if (chip_id == T6050 && ret < 0) {
-        /* A stop may mean storage moved under nvme-apple; the port's state is unknown either way */
-        printf("kboot: refusing T6050 handoff after the apcie0 port 2 bring-up stopped\n");
+        /* A stop in shared state or a storage change: storage may have moved under nvme-apple */
+        printf("kboot: refusing T6050 handoff after the apcie0 bring-up stopped\n");
         return -1;
     }
     /* prepare_dt packed the tree: reopen it into its spare capacity for the status edits */
@@ -16446,6 +16854,7 @@ int kboot_boot(void *kernel)
         if (fdt_pack(dt))
             return -1;
     }
+    dt_add_legacy_aliases();
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
     if (chip_id == T8140 && dt_t8140_recheck_display())

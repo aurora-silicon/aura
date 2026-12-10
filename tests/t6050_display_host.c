@@ -25,7 +25,7 @@
 #undef main
 
 #define T50_UUID      "58CB3FFC-B2BA-352E-B20B-71A91B15FA9F"
-#define T50_STATUS    "asahi,t6050-dcp-handoff"
+#define T50_STATUS    "aurora,t6050-dcp-handoff"
 #define T50_COPROC    0x512e00000ULL
 #define T50_DART_DCP  0x512340000ULL
 #define T50_DART_DISP 0x512300000ULL

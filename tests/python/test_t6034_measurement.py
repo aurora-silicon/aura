@@ -85,7 +85,7 @@ static void reset(const char *board, const char *soc)
 }
 static int result(void)
 {
- int n=fdt_path_offset(dt,"/chosen/asahi,t6034-gpu-powered-identity");assert(n>=0);
+ int n=fdt_path_offset(dt,"/chosen/aurora,t6034-gpu-powered-identity");assert(n>=0);
  const fdt32_t *v=fdt_getprop(dt,n,"probe-result",NULL);assert(v);return fdt32_ld(v);
 }
 static void stays_disabled(void)
@@ -107,8 +107,8 @@ int main(void)
  assert(!dt_measure_gpu_t6034(dt));assert(!enabled && !reads && !images);
  /* m3-defaults=0 withholds only the default: an owner's own GPU line of 1 still measures */
  reset("apple,j514m","apple,t6034");
- assert(!fdt_setprop_string(dt,fdt_path_offset(dt,"/chosen"),"asahi,m3-defaults","0"));
- assert(!fdt_setprop_string(dt,fdt_path_offset(dt,"/chosen"),"asahi,t6034-gpu","1"));
+ assert(!fdt_setprop_string(dt,fdt_path_offset(dt,"/chosen"),"aurora,m3-defaults","0"));
+ assert(!fdt_setprop_string(dt,fdt_path_offset(dt,"/chosen"),"aurora,t6034-gpu","1"));
  assert(!dt_measure_gpu_t6034(dt));
  assert(enabled==1 && restored==1 && reads==6 && images==1 && result()==T8122_ID_PASS);stays_disabled();
  /* The window is the ADT's own, not T6031's: another base that the device tree shares measures */
@@ -147,7 +147,7 @@ enum { T8122_ID_NOT_RUN };
 struct t8122_powered_identity { int result; };
 static __attribute__((unused)) struct t8122_powered_identity g15_g15c_id;
 static __attribute__((unused)) const struct fw_version_info *g15_g15c_fw;
-static const struct { const char *optin; } g15_soc_t6034={"asahi,t6034-gpu"};
+static const struct { const char *optin; } g15_soc_t6034={"aurora,t6034-gpu"};
 static void g15_disable(void *d) { disables++; }
 static int dt_measure_gpu_t6034(void *d) { probes++; return 0; }
 static int dt_set_gpu_g15(void *d,const void *soc) { assert(soc==&g15_soc_t6034);setups++;return 0; }
@@ -161,10 +161,10 @@ int main(void)
  assert(!dt_set_gpu_t6034(d));assert(!probes && !setups && disables==1);
  const char *no[]={"0","","true","01"};
  for(unsigned i=0;i<sizeof(no)/sizeof(no[0]);i++) {
-  assert(!fdt_setprop_string(d,n,"asahi,t6034-gpu",no[i]));
+  assert(!fdt_setprop_string(d,n,"aurora,t6034-gpu",no[i]));
   assert(!dt_set_gpu_t6034(d));assert(!probes && !setups);
  }
- assert(!fdt_setprop_string(d,n,"asahi,t6034-gpu","1"));
+ assert(!fdt_setprop_string(d,n,"aurora,t6034-gpu","1"));
  assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1);
  chip_id=0x6031;assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1);
  /* No board list: any T6034 tree is admitted; a tree of another SoC is not */
