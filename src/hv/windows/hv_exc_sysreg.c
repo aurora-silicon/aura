@@ -450,7 +450,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                  * outside the AIC aperture and bus-errors.  Mask the INTID
                  * field, translate it, and only touch a line we own.
                  */
-                if (eoi_intid >= 32 && hv_aic_alias_is_owned(eoi_intid))
+                if (eoi_intid >= 32 && hv_aic_alias_is_owned(eoi_intid) &&
+                    hv_vgic3_spi_enabled(eoi_intid))
                     aic_set_mask(hv_aic_alias_to_physical(eoi_intid), false);
             }
             return true;

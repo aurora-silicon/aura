@@ -449,11 +449,15 @@ def plan_profile(filename):
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
         usb = {
+            (0x8103, "MacBookAir10,1"): "j313-v1",
             (0x8142, "Mac17,3"): "j813-v1",
             (0x8142, "Mac17,4"): "j815-v1",
             (0x6031, "Mac15,9"): "j516c-v1",
         }.get((chip, model), usb)
-    if usb == "j813-v1":
+    if usb == "j313-v1":
+        require(chip == 0x8103 and model == "MacBookAir10,1",
+                "j313-v1 USB-C handoff requires chip 0x8103 and model MacBookAir10,1")
+    elif usb == "j813-v1":
         require(chip == 0x8142 and model == "Mac17,3",
                 "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
     elif usb == "j815-v1":
@@ -464,7 +468,7 @@ def plan_profile(filename):
                 "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j815-v1, or j516c-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j313-v1, j813-v1, j815-v1, or j516c-v1")
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")

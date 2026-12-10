@@ -203,6 +203,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .quiesce_guest_vtimer = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
+        .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .adt_36bit_va = true,

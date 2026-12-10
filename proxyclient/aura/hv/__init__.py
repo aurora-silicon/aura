@@ -1777,7 +1777,7 @@ class HV(Reloadable):
                    self.adt["/chosen"].chip_id not in (0x8142, 0x8152, 0x6031, 0x6034)) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
-                  self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1") or
+                  self.windows_usb not in ("disabled", "j313-v1", "j813-v1", "j815-v1", "j516c-v1") or
                   self.windows_input != "off" or self.windows_scanout):
                 raise ValueError("guest RAM window, IPI mode, GIC cpuif, the AHCI disk, USB "
                                  "passthrough and the input device are T8152 options")
@@ -1799,7 +1799,7 @@ class HV(Reloadable):
                                      "CPU interface")
                 if self.windows_framebuffer != "bgra-shadow":
                     raise ValueError("T8152 scanout: flips need the BGRA shadow framebuffer")
-            if self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1"):
+            if self.windows_usb not in ("disabled", "j313-v1", "j813-v1", "j815-v1", "j516c-v1"):
                 from ..windows import parse_windows_usb
                 if not parse_windows_usb(self.windows_usb):
                     raise ValueError("windows_usb must be disabled or name drd1/drd3")
@@ -1900,7 +1900,7 @@ class HV(Reloadable):
                 if self.windows_ahci is not None:
                     from ..windows import CONFIG_T8152_AHCI
                     flags |= CONFIG_T8152_AHCI
-                if self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1"):
+                if self.windows_usb not in ("disabled", "j313-v1", "j813-v1", "j815-v1", "j516c-v1"):
                     from ..windows import CONFIG_T8152_USB
                     flags |= CONFIG_T8152_USB
                 if self.windows_input != "off":
@@ -2193,8 +2193,8 @@ class HV(Reloadable):
         import re
         from ..windows import (USB_DISABLED_PROPERTY, USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
                                parse_windows_usb, usb_port_mask)
-        if self.windows_usb in ("j813-v1", "j815-v1", "j516c-v1"):
-            # J813/J815/J516c keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
+        if self.windows_usb in ("j313-v1", "j813-v1", "j815-v1", "j516c-v1"):
+            # J313/J813/J815/J516c keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
             # (the proxy port itself is stripped below in setup_adt() via self.iodev - IODEV.USB0).
             chosen = self.adt["/chosen"]
             for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
