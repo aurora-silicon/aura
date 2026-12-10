@@ -237,6 +237,8 @@ _start:
      * where iBoot placed it, and only on M3 SoCs (T8122, T6030, T6031: Apple
      * MIDR parts 0x42-0x49), where iBoot puts those buffers there. Every
      * other SoC runs where stage 1 put it, as before this move existed.
+     * A J704_CHAINLOAD_RELOCATE build also moves on T8142 (below), and only
+     * there unless it is an ESP stage 2 as well.
      */
 
     adrp x1, stage2_relocates
@@ -248,9 +250,26 @@ _start:
     cmp x2, #MIDR_IMPL_APPLE
     b.ne 3f
     ubfx x2, x1, #4, #12
+#ifdef J704_CHAINLOAD_RELOCATE
+    /*
+     * J704 build (J704_CHAINLOAD_RELOCATE=1): chainloaded from a small resident, iBoot's live
+     * coprocessor __OS_LOG buffers (DCP, AOP, MTP) start 0x340000 past the resident's base,
+     * below this image's .bss and stacks. Move like an M3 ESP stage 2 on the M5 (T8142) too.
+     */
+    cmp x2, #0x62 /* MIDR_PART_T8142_HIDRA_ECORE (midr.h is C only) */
+    b.eq .Lj704_relocate
+    cmp x2, #0x63 /* MIDR_PART_T8142_HIDRA_PCORE */
+    b.eq .Lj704_relocate
+#ifndef ESP_STAGE2
+    b 3f /* not an ESP stage 2: no other SoC moves */
+#endif
+#endif
     sub x2, x2, #MIDR_PART_M3_FIRST
     cmp x2, #(MIDR_PART_M3_LAST - MIDR_PART_M3_FIRST)
     b.hi 3f
+#ifdef J704_CHAINLOAD_RELOCATE
+.Lj704_relocate:
+#endif
     ldr x21, [x19, #BOOTARGS_TOP_OF_KDATA]
     mov x1, #0xffff
     add x21, x21, x1
