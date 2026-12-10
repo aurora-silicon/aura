@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_aic_alias.h"
+#include "hv.h"
 #include "soc.h"
 #include "utils.h"
 
@@ -193,6 +194,37 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
 };
 
 /*
+ * T8103 / J313 (M1, AIC1, nr_irq = 896) when booting in Software Virtual-EL2
+ * (Hyper-V / GICv3 trap-all) mode. All peripheral GSIVs are identity-mapped
+ * (< 896), and GICv2m SPIs 136..151 map to apcie0 port0 AIC1 MSI lines
+ * 712..727 (PORT_MSIADDR=0xfffff040, PORT_MSIBASE=0, PORT_MSICFG=32 vecs ->
+ * 704 + (msg_data & 31) = 712..727 for msg_data 136..151).
+ */
+static const struct hv_aic_alias hv_aic_aliases_t8103[] = {
+    {590, 590}, /* ans: internal NVMe storage */
+    {336, 336}, /* spi3: keyboard/trackpad SPI controller */
+    {617, 617}, /* spi3: GPIO wake interrupt */
+    {777, 777}, /* usb-drd0: Type-C port 0 xHCI host */
+    {857, 857}, /* usb-drd1: Type-C port 1 xHCI host */
+    {136, 712}, /* apcie0 GICv2m MSI vector 0 */
+    {137, 713}, /* apcie0 GICv2m MSI vector 1 */
+    {138, 714}, /* apcie0 GICv2m MSI vector 2 */
+    {139, 715}, /* apcie0 GICv2m MSI vector 3 */
+    {140, 716}, /* apcie0 GICv2m MSI vector 4 */
+    {141, 717}, /* apcie0 GICv2m MSI vector 5 */
+    {142, 718}, /* apcie0 GICv2m MSI vector 6 */
+    {143, 719}, /* apcie0 GICv2m MSI vector 7 */
+    {144, 720}, /* apcie0 GICv2m MSI vector 8 */
+    {145, 721}, /* apcie0 GICv2m MSI vector 9 */
+    {146, 722}, /* apcie0 GICv2m MSI vector 10 */
+    {147, 723}, /* apcie0 GICv2m MSI vector 11 */
+    {148, 724}, /* apcie0 GICv2m MSI vector 12 */
+    {149, 725}, /* apcie0 GICv2m MSI vector 13 */
+    {150, 726}, /* apcie0 GICv2m MSI vector 14 */
+    {151, 727}, /* apcie0 GICv2m MSI vector 15 */
+};
+
+/*
  * T8152 (J804) D4: usb-drd1's xHCI line 1692 is published as 995 and usb-drd3's 1834 as 997
  * (index 0 of each node's ADT `interrupts`, level-high).  A walk of the J804 ADT found 520
  * distinct lines, 242 inside [32,1020), and none in 980..999; 995/997 are also distinct from
@@ -349,6 +381,11 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
     if (chip_id == T6031 || chip_id == T6034) {
         *count = ARRAY_SIZE(hv_aic_aliases_t6031);
         return hv_aic_aliases_t6031;
+    }
+
+    if (chip_id == T8103 && hv_windows_nested_el2_enabled()) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t8103);
+        return hv_aic_aliases_t8103;
     }
 
     *count = 0;

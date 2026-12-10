@@ -237,6 +237,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .name = "T8103",
         .trap_el1_cntp_timer = true,
         .quiesce_guest_vtimer = true,
+        .supports_nv2 = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,

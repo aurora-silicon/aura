@@ -39,6 +39,7 @@ bool hv_windows_cpufreq_owned(void);
 bool hv_windows_tso_enabled(void);
 bool hv_windows_nested_el2_enabled(void);
 void hv_windows_disable_nested_el2(void);
+void hv_vgic3_set_it_lines(u32 it_lines);
 void hv_refresh_pmccntr_fastpath(void);
 void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
@@ -180,6 +181,14 @@ bool hv_pt_range_is_contig_hw(u64 ipa_base, u64 size, u64 *pa_out, bool *writabl
 typedef bool(hv_pt_leaf_fn)(void *ctx, u64 ipa, u64 size, u64 pte, int level);
 void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx);
 int hv_pt_set_writable(u64 ipa, bool writable);
+void hv_pt_set_ram_xn(bool xn);
+u64 hv_pt_build_nonvm_vttbr(void);
+int hv_pt_nonvm_set_page_ro(u64 ipa, bool ro, bool flush_tlb);
+bool hv_pt_nonvm_is_writable(u64 ipa);
+bool hv_pt_get_hw_leaf(u64 ipa, u64 *pte_out, bool *is_l2_out);
+int hv_pt_remap_page_attrs(u64 ipa, u64 pa, bool readable, bool writable, bool executable,
+                           bool flush_tlb);
+bool hv_emulate_store_pa(struct exc_info *ctx, u32 insn, u64 far, u64 pa, u64 *bytes_out);
 u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
 u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);
 u64 hv_pt_walk(u64 addr);

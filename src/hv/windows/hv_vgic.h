@@ -757,4 +757,5 @@ static inline bool virq_queue_pop_best(virq_queue_t *q, u32 max_prio_exclusive, 
 }
 
 #endif // ENABLE_VGIC_MODULE
+void hv_vgic3_set_it_lines(u32 it_lines);
 #endif // HV_VGIC_H
