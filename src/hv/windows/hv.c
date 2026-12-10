@@ -1894,7 +1894,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      * when Port 2 is guest-owned (not carrying the Aura USB proxy) so guest
      * AppleTypeC can apply tunable_ATC0AXI2AF without colliding with GICD.
      */
-    if (hv_soc_caps_get()->alias_port2_axi2af && uartproxy_iodev != (IODEV_USB0 + 2)) {
+    if (hv_soc_caps_get()->alias_port2_axi2af) {
         if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
             printf("HV: WARNING: failed to alias atc-phy2 axi2af at 0xF00100000\n");
     }
