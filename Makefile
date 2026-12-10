@@ -108,6 +108,12 @@ ifeq ($(BRINGUP),1)
 CFG += BRINGUP
 endif
 
+# Proxy-only Stage 1 images can run headless. This selects display.c's existing
+# NO_DISPLAY path without changing the default or any installed boot image.
+ifeq ($(NO_DISPLAY),1)
+CFG += NO_DISPLAY
+endif
+
 ifeq ($(CHAINLOADING),1)
 CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
@@ -121,8 +127,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
-# Keep the ESP Stage 2 below the DCP log buffer with GNU ld 2.42 too.
-export CARGO_PROFILE_RELEASE_LTO ?= thin
+# Save room in ESP Stage 2 when GNU ld 2.42 leaves the relocations unpacked.
+export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
@@ -268,6 +274,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 OBJECTS := \
 	boot_storage.o \
+	boot_spec.o \
 	adt.o \
 	adt_gpio.o \
 	afk.o \
@@ -285,7 +292,7 @@ OBJECTS := \
 	dcp_iboot.o \
 	debugport.o \
 	devicetree.o \
-	display.o \
+	display.o display_route.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
@@ -299,7 +306,7 @@ OBJECTS := \
 	isp.o \
 	j873.o \
 	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
-	kboot_t6020_compat.o kboot_t8132.o \
+	kboot_t6020_compat.o kboot_t8132.o kboot_legacy.o \
 	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
 	mitigations.o \

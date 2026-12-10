@@ -98,6 +98,10 @@ static void dt_set_dcpext_t8152(void) { leaf("dcpext"); }
 static void dt_set_t8152_isp(void) {}
 static int dt_set_ave(void) { return 0; }
 static int dt_set_dcp_state_t8152(void) { return leaf("dcp_state"); }
+static void dt_set_pmp_t8152(void) {}
+static void dt_set_isp_adt_t8152(void) {}
+static int dt_set_gpu_perf_states_t8152(void *tree) { assert(tree == dt); return 0; }
+static int dt_set_clpc_low_power(void) { return 0; }
 static int dt_set_cpus(void) { return leaf("cpus"); }
 static int dt_set_mac_addresses(void) { return leaf("mac"); }
 static int kboot_setup_atc(void *tree) { assert(tree == dt); return leaf("atc"); }
@@ -120,6 +124,8 @@ static int dart_reserve_legacy_tables(void *tree, u64 base, u64 size)
     return leaf("legacy");
 }
 static int dt_set_sep(void) { return 0; }
+__attribute__((unused)) static int dt_set_ane_firmware(void) { return 0; }
+static int dt_setup_sio(void) { return 0; }
 static int dt_set_memory(void) { return leaf("memory"); }
 static void dt_reserve_rtbuddyseg_logs(void) { leaf("logs"); }
 
@@ -161,9 +167,9 @@ static void build_tree(bool minimal, bool with_chosen, bool with_stale_safety)
     if (with_chosen) {
         int chosen = node_at("/", "chosen");
         if (with_stale_safety) {
-            int stale = fdt_add_subnode(dt, chosen, "asahi-speaker-safety");
+            int stale = fdt_add_subnode(dt, chosen, "aurora-speaker-safety");
             assert(stale >= 0);
-            assert(!fdt_setprop_u32(dt, stale, "asahi,adt-acoustic-id", 99));
+            assert(!fdt_setprop_u32(dt, stale, "aurora,adt-acoustic-id", 99));
         }
     }
 
@@ -189,7 +195,7 @@ int main(void)
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    assert(fdt_path_offset(dt, "/chosen/asahi-speaker-safety") < 0);
+    assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
     int amp = fdt_node_offset_by_compatible(dt, -1, "ti,sn012776");
     int len = 0;
     const u8 *cfg = fdt_getprop(dt, amp, "apple,speaker-config", &len);
@@ -205,7 +211,7 @@ int main(void)
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    assert(fdt_path_offset(dt, "/chosen/asahi-speaker-safety") < 0);
+    assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
     assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 legacy memory logs "));
 
     /* 3. Complete CPMS profile: replaces stale node and publishes all profile properties. */
@@ -215,11 +221,11 @@ int main(void)
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    int safety = fdt_path_offset(dt, "/chosen/asahi-speaker-safety");
+    int safety = fdt_path_offset(dt, "/chosen/aurora-speaker-safety");
     assert(safety >= 0);
-    const fdt32_t *aid = fdt_getprop(dt, safety, "asahi,adt-acoustic-id", &len);
+    const fdt32_t *aid = fdt_getprop(dt, safety, "aurora,adt-acoustic-id", &len);
     assert(aid && len == 4 && fdt32_to_cpu(*aid) == 48);
-    assert(fdt_getprop(dt, safety, "asahi,adt-speaker-cpms-instant-raw", &len) && len == 8);
+    assert(fdt_getprop(dt, safety, "aurora,adt-speaker-cpms-instant-raw", &len) && len == 8);
 
     /* 4. Partial CPMS profiles: fail closed before touching amps or marking dt_ready. */
     cpms_mode = CPMS_PARTIAL_MISSING_LONG;

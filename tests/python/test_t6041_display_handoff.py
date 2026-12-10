@@ -39,10 +39,13 @@ def build_host(tmp, unknown_profile=False, host_source="t6041_display_host.c", d
         code = code.replace('section(".init.t6050")', 'section("__TEXT,__t6050_init")')
     if unknown_profile:
         # An unqualified profile must never match even when the loaded firmware is unknown too.
-        start = code.index("static const struct dcp_soc dcp_soc_t6041 = {")
+        # The 26.6.2 row of the block's firmware rows, which dcp_soc_t6041 runs.
+        start = code.index("static const struct dcp_fw dcp_fws_t6041_block[] = {")
         end = code.index("\n};", start)
         record = code[start:end]
-        assert ".os_fw = V26_6_2," in record
+        assert record.count(".os_fw = V26_6_2,") == 1
+        assert ".fws = dcp_fws_t6041_block," in code[code.index(
+            "static const struct dcp_soc dcp_soc_t6041 = {"):]
         code = code[:start] + record.replace(".os_fw = V26_6_2,", ".os_fw = V_UNKNOWN,") + code[end:]
     (src / "kboot_display_handoff.c").write_text(code)
     handoff_srcs = display_handoff_sources(ROOT)
@@ -87,7 +90,7 @@ SCENARIOS = re.findall(r'^    \{"([a-z0-9-]+)", (?:PUBLISH|NOTHING|REFUSE|REFUSE
 def test_scenario_list_matches(host):
     assert scenarios(host) == SCENARIOS
     assert sorted(REASONS) == sorted(SCENARIOS)
-    for required in ("publish", "wrong-chip", "wrong-board", "no-display-dt", "no-adt-nub",
+    for required in ("publish", "wrong-chip", "other-board", "no-display-dt", "no-adt-nub",
                      "no-adt-dart-dcp", "wrong-os", "not-running", "outside-segment"):
         assert required in SCENARIOS
 
@@ -104,21 +107,22 @@ REASONS = {
     "repeat": "handoff already published",
     "oslog-in-memreserve": "lies inside /memreserve/",
     "os-26-7-train": PUBLISHED,
-    "wrong-chip": "not a J616s/J614s (chip 0x6041): nothing done",
-    "wrong-board": "not a J616s/J614s (chip 0x6040): nothing done",
+    "wrong-chip": "not a T6040 (chip 0x6041): nothing done",
+    "other-board": PUBLISHED,
+    "no-adt-disp0": "the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done",
     "j614-no-optin": PUBLISHED,
     "j614-optin": PUBLISHED,
     "j616c": PUBLISHED,
     "j616c-external": PUBLISHED,
-    "j616c-on-t6040": "not a J616C/J614C/J575C (chip 0x6040): nothing done",
+    "j616c-on-t6040": "not a T6041 (chip 0x6040): nothing done",
     "j614c": PUBLISHED,
     "j614c-external": PUBLISHED,
-    "j614c-on-t6040": "not a J616C/J614C/J575C (chip 0x6040): nothing done",
+    "j614c-on-t6040": "not a T6041 (chip 0x6040): nothing done",
     "no-display-dt": NOT_DESCRIBED,
     "no-dcp-alias": NOT_DESCRIBED,
     "wrong-dcp-compat": NOT_DESCRIBED,
     "wrong-disp-compat": NOT_DESCRIBED,
-    "no-adt-nub": "no /arm-io/dcp/iop-dcp-nub",
+    "no-adt-nub": "the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done",
     "no-adt-dart-dcp": "ADT dcp/dart-dcp/dart-disp0 not as expected",
     "no-adt-dart-disp0": "ADT dcp/dart-dcp/dart-disp0 not as expected",
     "no-adt-dcp-reg": "ADT dcp/dart-dcp/dart-disp0 not as expected",
@@ -164,7 +168,7 @@ def test_t6041_scenario(host, scenario):
 
 def test_publish_without_chosen_property(host):
     out = run(host, "publish").stdout
-    assert "ok   no /chosen/asahi,t6041-dcp in the device tree handed to aura" in out
+    assert "ok   no /chosen/aurora,t6041-dcp in the device tree handed to aura" in out
     assert "handoff published" in out
     assert "not armed" not in out
 
@@ -180,14 +184,14 @@ def test_t6041_record_has_no_optin():
     start = source.index("static const struct dcp_soc dcp_soc_t6041 = {")
     record = source[start:source.index("\n};", start)]
     assert ".optin" not in record
-    assert 'optin_name = "asahi,t6041-dcp"' not in source
-    assert "asahi,t6041-dcp" not in (ROOT / "src/kboot.c").read_text()
+    assert 'optin_name = "aurora,t6041-dcp"' not in source
+    assert "aurora,t6041-dcp" not in (ROOT / "src/kboot.c").read_text()
 
 
 def test_other_socs_keep_their_optin():
     source = (ROOT / "src/kboot_display_handoff.c").read_text()
-    for soc, optin in (("t6030", "asahi,t6030-dcp"), ("t8122", "asahi,t8122-dcp"),
-                       ("j613_25g83", "asahi,t8122-dcp"), ("t6031", "asahi,t6031-dcp")):
+    for soc, optin in (("t6030", "aurora,t6030-dcp"), ("t8122", "aurora,t8122-dcp"),
+                       ("j613_25g83", "aurora,t8122-dcp"), ("t6031", "aurora,t6031-dcp")):
         start = source.index(f"static const struct dcp_soc dcp_soc_{soc} = {{")
         record = source[start:source.index("\n};", start)]
         assert f'.optin = "{optin}",' in record, soc

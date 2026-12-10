@@ -12,25 +12,38 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    paths-ignore: [ 'docs/**', '**.md', 'proxyclient/**' ]
   pull_request_target:
     branches: [ main ]
+    paths-ignore: [ 'docs/**', '**.md', 'proxyclient/**' ]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to main supersedes the run for the older main head. PR heads, tags and manual
-# runs get a group of their own and are never cancelled: the merge train needs CI on the exact
-# PR head.
+# A newer push to a pull request cancels the run for its older head; the group is per event, so
+# the pull_request run whose jobs skip never cancels the pull_request_target run that does the
+# work (and the reverse). A newer push to main supersedes the run for the older main head. Other
+# pushes, tags and manual runs get a group of their own and are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr{0}-{1}', github.event.pull_request.number, github.event_name) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push') || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   gcc:
+    # Debian's GNU toolchain. It needs binutils 2.43 or newer: 2.42 (Ubuntu 24.04) ignores
+    # -z pack-relative-relocs on AArch64 and leaves about 49 KiB of .rela.dyn in the image, which
+    # put the ESP Stage 2 3.6 KiB from the limit while every packing linker leaves it 60 KiB.
     if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
+    container: debian:trixie
     steps:
+      - name: Install the aarch64-linux-gnu- toolchain and Rust target
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu gcc libc6-dev make python3 git rustup ca-certificates
+          rustup default stable
+          rustup target add aarch64-unknown-none-softfloat
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
@@ -42,11 +55,6 @@ jobs:
         run: |
           got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
-      - name: Install the aarch64-linux-gnu- toolchain and Rust target
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu
-          rustup target install aarch64-unknown-none-softfloat
       - name: Stage 1 and ESP Stage 2 room
         env:
           NM: aarch64-linux-gnu-nm
@@ -164,7 +172,20 @@ jobs:
         run: |
           got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
-      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      # Production start.S instructions, run natively (arm64 Linux only; test.yml's runners skip
+      # this test). Here rather than in a job of its own: it takes seconds.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Pytest (native start.S)
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          pip install pytest==9.1.1
+          set -o pipefail
+          pytest -p no:cacheprovider -v -rs tests/python/test_start_run_base.py | tee "$RUNNER_TEMP/pytest.log"
+          grep -q "test_start_moves_to_run_base PASSED" "$RUNNER_TEMP/pytest.log"
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       - name: Stage 1 and ESP Stage 2 room
         run: |
           nix build --impure -L --out-link stage1-size --expr '

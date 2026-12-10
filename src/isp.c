@@ -372,7 +372,7 @@ int isp_init(void)
             }
             break;
         case ISP_VER_T8140:
-            if (!t8140 || os_firmware.version != V26_6_2) {
+            if (!t8140 || firmware_os_components() != V26_6_2) {
                 reason = "unsupported T8140 firmware or SoC";
                 goto out;
             }
@@ -444,7 +444,7 @@ heap:;
 out:
     if (err)
         printf("isp: disabled: revision 0x%x firmware %s aligned end 0x%lx: %s\n", ver_rev,
-               os_firmware.string ? os_firmware.string : "unknown", selected_iova, reason);
+               os_firmware.string[0] ? os_firmware.string : "unknown", selected_iova, reason);
     while (global_attempted) {
         unsigned int i = --global_attempted;
         uintptr_t addr = global_base + isp_t8140_domains[i].offset;

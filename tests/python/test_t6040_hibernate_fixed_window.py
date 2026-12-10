@@ -32,6 +32,7 @@ typedef uint8_t u8;
 _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8142 0x8142
 #define SZ_4K  0x1000UL
 #define SZ_16K 0x4000UL
 #define SZ_1M  0x100000UL
@@ -388,6 +389,46 @@ int main(void)
     assert(window(&base, &size) && !ctxr_exec_window_is_fixed() &&
            strstr(log_text, "the start of RAM is not known"));
 
+    /* T8142 (J815): full 2048-slide sweep under the padded Stage 1 fixed window. */
+    {
+        const u64 j815_ram = 0x10003058000UL;
+        const u64 j815_size = 0x7d84a8000UL;
+        const u64 j815_slot = LO + 432 * SZ_1M;
+        const u64 j815_end = LO + 512 * SZ_1M;
+        unsigned int j815_placements = 0;
+
+        for (u64 load = LOAD_MIN; load <= LOAD_MAX; load += SZ_16K) {
+            boot(load);
+            chip_id = T8142;
+            cur_boot_args.phys_base = j815_ram;
+            cur_boot_args.mem_size = j815_size;
+            memset(map_count, 0, sizeof(map_count));
+            map_entry(2, "region-id-1", 0x10000000000UL, 0x4000);
+            map_entry(2, "region-id-25", 0x1000232c000UL, 0xd2c000UL);
+            map_entry(2, "region-id-24", j815_ram, j815_size);
+            map_entry(2, "region-id-45", LO, 512 * SZ_1M);
+            map_entry(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+            map_entry(2, "region-id-353", j815_ram, (LO + 512 * SZ_1M) - j815_ram);
+            map_entry(1, "DeviceTree", load - BELOW, 0x94000);
+            map_entry(1, "TrustCache", load - BELOW + 0x94000, 0x60000);
+            map_entry(1, "SEPFW", load + ARMED + 0x84000, 0x5ac000);
+            map_entry(1, "BootArgs", boot_args_addr, SZ_16K);
+            heap_base = (void *)(load + 0x15000000UL); /* direct boot= heap */
+
+            kboot_request_hibernate_layout(true);
+            assert(!prepare_dt() && ctxr_exec_window_is_fixed());
+            assert(window(&base, &size) && base == FIXED && size == FIXED_END - FIXED);
+            assert(hib_dt_base == j815_slot && hib_heap_end == j815_end);
+            u64 lay[2], dt_slot;
+            chosen_u64s("aura,hibernate-layout", lay, 2);
+            chosen_u64s("aura,hibernate-dt", &dt_slot, 1);
+            assert(lay[0] == j815_ram && lay[1] == j815_end && dt_slot == j815_slot);
+            j815_placements++;
+        }
+        assert(j815_placements > 1900);
+        printf("T8142 %%u placements\n", j815_placements);
+    }
+
     printf("%%u placements\n", placements);
     fputs(log_text, stdout);
     puts("T6040 fixed window PASS");
@@ -448,7 +489,7 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
         return kboot[start:kboot.index("\n}\n", start)]
 
     request = body("void kboot_request_hibernate_layout(bool on)\n{")
-    assert "ctxr_exec_request_fixed_window(on && chip_id == T6040);" in request
+    assert "ctxr_exec_request_fixed_window(on && hib_chip_supported());" in request
     refused = body("static const char *hib_layout_refused(")
     assert refused.index("ctxr_exec_window(&win, &win_size)") < \
         refused.index("!ctxr_exec_window_is_fixed()")

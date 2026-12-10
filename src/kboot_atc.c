@@ -51,10 +51,10 @@ struct atc_tunable {
 static_assert(sizeof(struct atc_tunable) == 12, "Invalid atc_tunable size");
 
 struct adt_tunable_info {
-    const char *adt_name;
-    const char *fdt_name;
-    size_t reg_offset;
-    size_t reg_size;
+    char adt_name[32];
+    char fdt_name[31];
+    u32 reg_offset;
+    u32 reg_size;
     bool required;
 };
 
@@ -933,7 +933,7 @@ static void dt_copy_atc_t6030_dp_tunables(void *dt, int adt_node, int fdt_node,
 static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node,
                                             const char *adt_path)
 {
-    static const char *const lane_names[] = {
+    static const char lane_names[][24] = {
         "apple,tunable-lane0-usb",
         "apple,tunable-lane1-usb",
     };
@@ -951,7 +951,8 @@ static void dt_copy_t8152_cio_usb3_tunables(void *dt, int adt_node, int fdt_node
 
             if (!is_usbc0 && !is_lane0)
                 continue;
-            entry.fdt_name = lane_names[lane];
+            strncpy(entry.fdt_name, lane_names[lane], sizeof(entry.fdt_name) - 1);
+            entry.fdt_name[sizeof(entry.fdt_name) - 1] = '\0';
             if (is_lane0)
                 entry.reg_offset += lane_bias;
             u32 len;
@@ -968,6 +969,137 @@ cleanup:
     for (size_t lane = 0; lane < ARRAY_SIZE(lane_names); lane++)
         fdt_delprop(dt, fdt_node, lane_names[lane]);
     printf("FDT: %s: T8152 USB3 lane tunables unavailable; keeping CIO tuning\n", adt_path);
+}
+
+/*
+ * T6040-type Type-C PHY lists, by data: any device tree PHY node compatible with
+ * apple,t6040-atcphy (T6040, T6041, and the T6032 PHY, which is atc-phy,t6032 in the ADT) that
+ * its atcphyN alias leads to. Each list goes on the register window Linux's phy-apple-t6040
+ * applies it through, at its offset there. A list is exported when the ADT has it and the node's
+ * reg-names has its window; a list whose window the node does not describe is skipped (the
+ * T6032 PHY has no axi2af-lioa or common-cfg window, and macOS reads no such list there). A list
+ * whose window is described is required: without it the PHY gets none of them.
+ *
+ * The last two lists are optional: the pipehandler list (from the controller, usb-drdN, as on the
+ * J614s) and the USB2 host list. A missing or unusable one is logged and left out; the others
+ * still go. Without the pipehandler list Linux keeps the port at USB2.
+ */
+struct t6040_phy_list {
+    const char *adt_name, *fdt_name, *window;
+    u32 bias;
+    bool controller, optional;
+};
+
+static const struct t6040_phy_list t6040_phy_lists[] = {
+    {"tunable_ATC0AXI2AF", "apple,tunable-axi2af", "axi2af", 0},
+    {"tunable_ATC_FABRIC", "apple,tunable-fabric", "fabric", 0},
+    {"tunable_ATC_COMMON_CFG", "apple,tunable-common-cfg", "common-cfg", 0},
+    {"tunable_ATC0AXI2AF_LIOA", "apple,tunable-axi2af-lioa", "axi2af-lioa", 0},
+    {"tunable_LN0_RX_CFG_TX_OF_RXCLK", "apple,tunable-lane0", "core", 0xd000},
+    {"tunable_LN1_RX_CFG_TX_OF_RXCLK", "apple,tunable-lane1", "core", 0x1d000},
+    {"tunable_AUS40CMN_SHM", "apple,tunable-aus40cmn-shm", "core", 0xa00},
+    {"tunable_AUSPLL_CORE", "apple,tunable-auspll", "core", 0x3200},
+    {"tunable_CIO4PLL_CORE", "apple,tunable-cio4pll", "core", 0x3a00},
+    {"tunable_UC_REGS_CIO_DFLT", "apple,tunable-cio-uc-regs", "core", 0x400},
+    {"tunable_LN0_RX_TOP_CIO_DFLT", "apple,tunable-cio-lane0", "core", 0x9000},
+    {"tunable_LN1_RX_TOP_CIO_DFLT", "apple,tunable-cio-lane1", "core", 0x19000},
+    {"tunable_LN0_RX_EQ_CIO_DFLT", "apple,tunable-cio-lane0-eq", "core", 0xb000},
+    {"tunable_LN1_RX_EQ_CIO_DFLT", "apple,tunable-cio-lane1-eq", "core", 0x1b000},
+    {"tunable_PIPE_HANDLER_DEFAULT", "apple,tunable-pipehandler", "pipehandler", 0, true, true},
+    {"tunable_USB2PHY_HOST", "apple,tunable-usb2-host", "bank0", 0, false, true},
+};
+
+/* 1 and the window's size if reg-names describes @name, 0 if not, -1 if its reg is unusable */
+static int t6040_phy_window(void *dt, int node, const char *name, u64 *size)
+{
+    int index = fdt_stringlist_search(dt, node, "reg-names", name);
+    if (index == -FDT_ERR_NOTFOUND)
+        return 0;
+
+    int parent = fdt_parent_offset(dt, node), alen, slen, len;
+    const fdt32_t *acells = parent < 0 ? NULL : fdt_getprop(dt, parent, "#address-cells", &alen);
+    const fdt32_t *scells = parent < 0 ? NULL : fdt_getprop(dt, parent, "#size-cells", &slen);
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+    if (index < 0 || !acells || alen != 4 || fdt32_ld(acells) != 2 || !scells || slen != 4 ||
+        fdt32_ld(scells) != 2 || !reg || len < 0 || len % 16 || index >= len / 16)
+        return -1;
+    *size = fdt64_ld(reg + 2 * index + 1);
+    return 1;
+}
+
+static void dt_copy_t6040_phy_tunables(void *dt, int adt_node, int fdt_node, const char *adt_path,
+                                       int port)
+{
+    char drd_path[32];
+    int exported = 0;
+
+    snprintf(drd_path, sizeof(drd_path), "/arm-io/usb-drd%d", port);
+    int drd_node = adt_path_offset(adt, drd_path);
+
+    for (size_t i = 0; i < ARRAY_SIZE(t6040_phy_lists); i++) {
+        int ret = fdt_delprop(dt, fdt_node, t6040_phy_lists[i].fdt_name);
+        if (ret && ret != -FDT_ERR_NOTFOUND)
+            goto cleanup;
+    }
+    if (!fdt_getprop(dt, fdt_node, "reg-names", NULL)) {
+        printf("FDT: %s: T6040-type PHY node has no reg-names\n", adt_path);
+        goto cleanup;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(t6040_phy_lists); i++) {
+        const struct t6040_phy_list *list = &t6040_phy_lists[i];
+        int src = list->controller ? drd_node : adt_node;
+        u64 size = 0;
+        u32 len = 0;
+        int described = t6040_phy_window(dt, fdt_node, list->window, &size);
+        const void *data = src < 0 ? NULL : adt_getprop(adt, src, list->adt_name, &len);
+
+        if (!described) {
+            if (data)
+                printf("FDT: %s: no %s window, %s skipped\n", adt_path, list->window,
+                       list->adt_name);
+            continue;
+        }
+        if (described < 0 || size <= list->bias) {
+            printf("FDT: %s: unusable %s window for %s\n", adt_path, list->window, list->adt_name);
+            if (list->optional)
+                continue;
+            goto cleanup;
+        }
+        if (!data || !len) {
+            if (list->optional) {
+                printf("FDT: %s: no %s in %s, %s left out\n", adt_path, list->adt_name,
+                       list->controller ? drd_path : adt_path, list->fdt_name);
+                continue;
+            }
+            printf("ADT: tunable %s not found\n", list->adt_name);
+            goto cleanup;
+        }
+
+        u64 span = size - list->bias;
+        struct adt_tunable_info info = {
+            .reg_offset = list->bias,
+            .reg_size = span > 0xffffffffu ? 0xffffffffu : (u32)span,
+            .required = true,
+        };
+        strncpy(info.adt_name, list->adt_name, sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, list->fdt_name, sizeof(info.fdt_name) - 1);
+        if (dt_append_atc_tunable(dt, src, fdt_node, &info)) {
+            if (!list->optional)
+                goto cleanup;
+            fdt_delprop(dt, fdt_node, list->fdt_name);
+            printf("FDT: %s: invalid %s, %s left out\n", adt_path, list->adt_name, list->fdt_name);
+            continue;
+        }
+        exported++;
+    }
+    printf("FDT: %s: %d T6040-type PHY tunable lists copied\n", adt_path, exported);
+    return;
+
+cleanup:
+    for (size_t i = 0; i < ARRAY_SIZE(t6040_phy_lists); i++)
+        fdt_delprop(dt, fdt_node, t6040_phy_lists[i].fdt_name);
+    printf("FDT: Unable to setup ATC tunables for %s - USB3/Thunderbolt will not work\n", adt_path);
 }
 
 /*
@@ -1101,6 +1233,13 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
     dt_export_j700_atc(dt, adt_node, fdt_node);
     if (adt_node < 0)
         return;
+
+    /* Any T6040-type PHY, whatever its ADT compatible says: the lists go by data. */
+    if (!fdt_node_check_compatible(dt, fdt_node, "apple,t6040-atcphy")) {
+        dt_copy_t6040_phy_tunables(dt, adt_node, fdt_node, adt_path, port);
+        dt_copy_drd_default_tunables(dt, port, dt_alias);
+        return;
+    }
 
     /*
      * Any T8132 PHY, whatever the board: a PHY whose ADT node has the whole USB3 bundle gets
@@ -1244,8 +1383,15 @@ cleanup:
 }
 
 /* T6040 uses separate register resources for these tables. */
+/*
+ * The J614s, J614c and J616c keep this node-path table: besides the PHY lists (the first nine of
+ * t6040_phy_lists and its pipehandler and USB2 host lists, on the same windows, but all required
+ * here) it carries the usb-drdN controller lists, the USB2 device pair, the ports' status and the
+ * J614s HDMI PHY, and exports no CIO lists. Their device trees have no atcphyN aliases, so the
+ * by-data path never sees them.
+ */
 struct j614s_atc_tunable {
-    const char *adt_name, *fdt_name, *resource;
+    char adt_name[31], fdt_name[27], resource[12];
     u32 bias, window, limit;
     bool controller_source, controller_target;
 };
@@ -1303,7 +1449,7 @@ static int j614s_resource_size(void *dt, int node, const char *name, u64 *size)
  */
 static int j614s_export_usb2_device_pair(void *dt, int port, int src, const char *phy_path)
 {
-    static const char *const names[][2] = {
+    static const char names[][2][27] = {
         {"tunable_USB2PHY_DFLT", "apple,tunable-usb2-default"},
         {"tunable_USB2PHY_DEV", "apple,tunable-usb2-device"},
     };
@@ -1338,7 +1484,13 @@ static int j614s_export_usb2_device_pair(void *dt, int port, int src, const char
     }
 
     for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
-        struct adt_tunable_info info = {names[i][0], names[i][1], 0, size, true};
+        struct adt_tunable_info info = {
+            .reg_offset = 0,
+            .reg_size = size > 0xffffffffu ? 0xffffffffu : (u32)size,
+            .required = true,
+        };
+        strncpy(info.adt_name, names[i][0], sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, names[i][1], sizeof(info.fdt_name) - 1);
         phy = fdt_path_offset(dt, phy_path);
         if (phy < 0 || dt_append_atc_tunable(dt, src, phy, &info))
             return -1;
@@ -1383,9 +1535,14 @@ static int j614s_export_atc(void *dt, int port)
             item->bias >= (item->limit ? item->limit : size - item->window) ||
             !adt_getprop(adt, src, item->adt_name, &len) || !len)
             return -1;
+        u64 span = (item->limit ? item->limit : size - item->window) - item->bias;
         struct adt_tunable_info info = {
-            item->adt_name, item->fdt_name, item->bias,
-            (item->limit ? item->limit : size - item->window) - item->bias, true};
+            .reg_offset = item->bias,
+            .reg_size = span > 0xffffffffu ? 0xffffffffu : (u32)span,
+            .required = true,
+        };
+        strncpy(info.adt_name, item->adt_name, sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, item->fdt_name, sizeof(info.fdt_name) - 1);
         int ret = fdt_delprop(dt, target, item->fdt_name);
         if ((ret && ret != -FDT_ERR_NOTFOUND) || dt_append_atc_tunable(dt, src, target, &info))
             return -1;
@@ -1410,7 +1567,7 @@ static int j614s_export_atc(void *dt, int port)
  */
 static void t6040_export_usb2_device_tunables(void *dt)
 {
-    static const char *const names[][2] = {
+    static const char names[][2][27] = {
         {"tunable_USB2PHY_DFLT", "apple,tunable-usb2-default"},
         {"tunable_USB2PHY_DEV", "apple,tunable-usb2-device"},
     };
@@ -1467,7 +1624,13 @@ static void t6040_export_usb2_device_tunables(void *dt)
 
         int ret = 0;
         for (size_t i = 0; i < ARRAY_SIZE(names) && !ret; i++) {
-            struct adt_tunable_info info = {names[i][0], names[i][1], 0, size, true};
+            struct adt_tunable_info info = {
+                .reg_offset = 0,
+                .reg_size = size > 0xffffffffu ? 0xffffffffu : (u32)size,
+                .required = true,
+            };
+            strncpy(info.adt_name, names[i][0], sizeof(info.adt_name) - 1);
+            strncpy(info.fdt_name, names[i][1], sizeof(info.fdt_name) - 1);
             ret = fdt_delprop(dt, phy, names[i][1]);
             if (!ret || ret == -FDT_ERR_NOTFOUND)
                 ret = dt_append_atc_tunable(dt, src, phy, &info);
@@ -1563,8 +1726,14 @@ static T6050_ATC int t6050_export_atc(void *dt, int node, u32 port, bool dp)
         if (adt_get_reg(adt, trace[drd], "reg", t->reg, &base, &size) || base != bank ||
             t->offset >= end)
             return -1;
-        struct adt_tunable_info info = {t->adt_name, t->fdt_name, 0, min(size, end - t->offset),
-                                        true};
+        u64 span = min(size, end - t->offset);
+        struct adt_tunable_info info = {
+            .reg_offset = 0,
+            .reg_size = span > 0xffffffffu ? 0xffffffffu : (u32)span,
+            .required = true,
+        };
+        strncpy(info.adt_name, t->adt_name, sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, t->fdt_name, sizeof(info.fdt_name) - 1);
         if (dt_append_atc_tunable(dt, src[drd], node, &info))
             return -1;
     }

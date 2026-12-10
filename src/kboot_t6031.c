@@ -8,7 +8,7 @@
 
 #include "libfdt/libfdt.h"
 
-#define FW_UUIDS_PROP "asahi,t6031-fw-uuids"
+#define FW_UUIDS_PROP "aurora,t6031-fw-uuids"
 #define UUID_LEN      36
 
 bool t6031_board(const void *dt)
@@ -22,7 +22,7 @@ bool t6031_board(const void *dt)
  * T6034 (M3 Max with the 14-core CPU and 30-core GPU: J514M, J516M): chip T6034 by the ADT and a
  * T6034 device tree. No board list: everything behind this is checked against the ADT (the DCP
  * image and segments, the PMP interrupts and DART, the GPU's /arm-io/sgx window and its powered
- * identity), and every T6034 board publishes under the one asahi,t6034-* namespace.
+ * identity), and every T6034 board publishes under the one aurora,t6034-* namespace.
  */
 bool t6034_tree(const void *dt)
 {
@@ -65,7 +65,7 @@ static const struct {
     {"dcpext1", {"/arm-io/dcpext1/iop-dcpext1-nub", NULL}},
     {"dcpext2", {"/arm-io/dcpext2/iop-dcpext2-nub", NULL}},
     {"dcpext3", {"/arm-io/dcpext3/iop-dcpext3-nub", NULL}},
-    {"pmp", {"/arm-io/pmp/iop-pmp-nub", NULL}},
+    {"pmp", {"/arm-io/pmp/iop-pmp-nub", "/arm-io/pmp0/iop-pmp0-nub"}},
 };
 
 void dt_t6031_fw_uuids(void *dt)
@@ -73,7 +73,7 @@ void dt_t6031_fw_uuids(void *dt)
     char list[ARRAY_SIZE(fw_nubs) * 48];
     int len = 0, found = 0;
     bool t6031 = t6031_board(dt), t6034 = t6034_tree(dt);
-    const char *property = t6034 ? "asahi,t6034-fw-uuids" : FW_UUIDS_PROP;
+    const char *property = t6034 ? "aurora,t6034-fw-uuids" : FW_UUIDS_PROP;
 
     if (!t6031 && !t6034 && !t6032_board(dt))
         return;
@@ -110,7 +110,7 @@ void dt_t6031_fw_uuids(void *dt)
                (int)ARRAY_SIZE(fw_nubs), property);
 }
 
-#define FACTS_NODE     "asahi,t6031-facts"
+#define FACTS_NODE     "aurora,t6031-facts"
 #define FACTS_CLOCKS   4   /* disp0 clock ids kept */
 #define FACTS_MCC_REGS 16  /* /arm-io/mcc reg entries kept */
 #define CLOCK_ID_BASE  256 /* clock ids from 256 index /arm-io clock-frequencies */
@@ -119,7 +119,7 @@ void dt_t6031_fw_uuids(void *dt)
  * No T6032 (J575D) board check here: its 27.0.1 ADT has 20 /arm-io/mcc reg entries (3 header
  * windows, then 8 MCC instances per die), so the 16-entry mcc-reg cap would silently drop the
  * last four die-1 windows, and /arm-io/disp0 does not exist on the Studio (no clock facts).
- * The T6031 ADT's 11 and the J514M T6034 ADT's 9 entries fit; a T6034 gets asahi,t6034-facts.
+ * The T6031 ADT's 11 and the J514M T6034 ADT's 9 entries fit; a T6034 gets aurora,t6034-facts.
  */
 
 /* disp0's clock ids and the frequency of each in /arm-io clock-frequencies (0: not there) */
@@ -150,7 +150,7 @@ void dt_t6031_facts(void *dt)
     int path[8], nmcc = 0;
 
     bool t6034 = t6034_tree(dt);
-    const char *node_name = t6034 ? "asahi,t6034-facts" : FACTS_NODE;
+    const char *node_name = t6034 ? "aurora,t6034-facts" : FACTS_NODE;
     if (!t6031_board(dt) && !t6034)
         return;
     int nclk = facts_clocks(id, freq);

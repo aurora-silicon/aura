@@ -9,7 +9,8 @@ libfdt. Covered:
      firmware reserved, its CRCs in /chosen, its status left as the DT has it;
   2. both M1 Max encoders are handed over, each from its own ADT node;
   3. an M1 Max encoder whose ADT node is absent, not preloaded or has a bad segment list is
-     disabled, and encoder 0 is not;
+     disabled, and encoder 0 is not; the disabled encoder's DARTs are disabled with it, except
+     one that another enabled node still names;
   4. an encoder whose preloaded copy differs from encoder 0's is still handed over with its own
      per-node CRCs, while /chosen keeps encoder 0's CRCs untouched;
   5. the M1 Ultra: two dies with the same die-local addresses, each node matched to the ADT
@@ -18,7 +19,7 @@ libfdt. Covered:
   7. ADT names other than "ave" and "ave<N>" are never taken for an encoder;
   8. dt_set_ave_dapf() programs the CPU DART filter (dart-ave<N>) of every encoder after the
      first that the next stage gets, leaves encoder 0's to dapf.c, disables an encoder whose
-     filter fails (and reports a failure to disable it, which stops the handoff), and leaves
+     filter fails, with its DARTs (and reports a failure to disable it, which stops the handoff), and leaves
      T8140's inherited filters alone;
   9. the M3 (T8122) encoder of a J615, with the segment list of its live ADT, is handed over at
      its DART's window (vm-base plus the segment's offset, where iBoot left it) with no SoC list
@@ -78,7 +79,7 @@ def handoff_source(source):
         region(source, "static int dt_reserve_asc_segments_at(int fdt_node",
                "static int dt_reserve_asc_segments(const char"),
         region(source, "/*\n * The AVE video encoders run firmware that iBoot preloads",
-               "/*\n * The M4, M4 Pro, M5 Pro and A18 Pro Neural Engines"),
+               "static const char *const ane_compatibles[]"),
     ])
 
 
@@ -504,6 +505,39 @@ static const char *node_prop(int die, u64 addr, const char *prop)
 #define M1_ENC0 0x40d100000ULL
 #define M1_ENC1 0x507100000ULL
 
+/*
+ * Give the encoder at @addr its two DARTs, iommu@<addr - 0xd0000> and iommu@<addr - 0xc0000> as
+ * on the M1 family, with phandles, and name them in its iommus. Returns the first DART's phandle.
+ */
+static u32 encoder_darts(int die, u64 addr)
+{
+    u32 ph[2];
+    for (int i = 1; i >= 0; i--) {
+        char name[48];
+        snprintf(name, sizeof(name), "iommu@%llx", (unsigned long long)(addr - 0xd0000 + i * 0x10000));
+        int n = fdt_add_subnode(dt, bus(die), name);
+        assert(n >= 0);
+        assert(!fdt_setprop_string(dt, n, "compatible", "apple,t6000-dart"));
+        assert(!fdt_setprop_u32(dt, n, "#iommu-cells", 1));
+        assert(!fdt_setprop_string(dt, n, "status", "okay"));
+        assert(!fdt_generate_phandle(dt, &ph[i]) && !fdt_setprop_u32(dt, n, "phandle", ph[i]));
+    }
+    fdt32_t v[4] = {cpu_to_fdt32(ph[0]), 0, cpu_to_fdt32(ph[1]), 0};
+    assert(!fdt_setprop(dt, enc(die, addr), "iommus", v, sizeof(v)));
+    return ph[0];
+}
+
+static const char *dart_status(int die, u64 addr, int i)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "%s/iommu@%llx", die ? "/soc@2200000000" : "/soc@200000000",
+             (unsigned long long)(addr - 0xd0000 + i * 0x10000));
+    int n = fdt_path_offset(dt, path);
+    assert(n >= 0);
+    const char *st = fdt_getprop(dt, n, "status", NULL);
+    return st ? st : "(none)";
+}
+
 static void m1max(void)
 {
     tree(1);
@@ -577,6 +611,38 @@ static int scenarios(void)
         CHECK(!strcmp(chosen("aurora,ave-text-crc32"), "460c7a7c"));
     }
     puts("PASS: encoder 1 absent, not preloaded, bad segments or elsewhere: disabled; encoder 0 kept");
+
+    /* A disabled encoder's DARTs go off with it; the handed-over encoder's stay on. */
+    m1max();
+    encoder_darts(0, M1_ENC0);
+    encoder_darts(0, M1_ENC1);
+    add_encoder("ave0", M1_ENC0);
+    add_encoder("ave1", M1_ENC1)->preloaded = 0;
+    CHECK(!dt_set_ave());
+    CHECK(!strcmp(status(0, M1_ENC1), "disabled"));
+    CHECK(!strcmp(dart_status(0, M1_ENC1, 0), "disabled") &&
+          !strcmp(dart_status(0, M1_ENC1, 1), "disabled"));
+    CHECK(!strcmp(status(0, M1_ENC0), "okay"));
+    CHECK(!strcmp(dart_status(0, M1_ENC0, 0), "okay") && !strcmp(dart_status(0, M1_ENC0, 1), "okay"));
+    CHECK(strstr(logbuf, "AVE DART iommu@507030000 disabled with its encoder"));
+    puts("PASS: a disabled encoder's DARTs are disabled with it, the other encoder's kept");
+
+    /* A DART that an enabled node still names stays on. */
+    m1max();
+    encoder_darts(0, M1_ENC0);
+    u32 shared = encoder_darts(0, M1_ENC1);
+    {
+        int n = fdt_add_subnode(dt, bus(0), "dma@507020000");
+        assert(n >= 0);
+        fdt32_t v[2] = {cpu_to_fdt32(shared), cpu_to_fdt32(1)};
+        assert(!fdt_setprop(dt, n, "iommus", v, sizeof(v)));
+    }
+    add_encoder("ave0", M1_ENC0);
+    CHECK(!dt_set_ave());
+    CHECK(!strcmp(status(0, M1_ENC1), "disabled"));
+    CHECK(!strcmp(dart_status(0, M1_ENC1, 0), "okay") &&
+          !strcmp(dart_status(0, M1_ENC1, 1), "disabled"));
+    puts("PASS: a DART another enabled node names stays on");
 
     /* Encoder 0 absent: encoder 1 is handed over alone. */
     m1max();
@@ -879,6 +945,22 @@ static int scenarios(void)
     CHECK(fdt_totalsize(dt) < (u32)dt_bufsize); /* packed again */
     puts("PASS: dart-ave1 failure leaves encoder 1 off");
 
+    /* The filter failure also turns off encoder 1's DARTs, and only those. */
+    m1max();
+    encoder_darts(0, M1_ENC0);
+    encoder_darts(0, M1_ENC1);
+    add_encoder("ave0", M1_ENC0); add_dart("dart-ave0", 0);
+    add_encoder("ave1", M1_ENC1); add_dart("dart-ave1", 0);
+    CHECK(!dt_set_ave() && !fdt_pack(dt));
+    failing_dart = "/arm-io/dart-ave1";
+    CHECK(dt_set_ave_dapf() == 1);
+    CHECK(!strcmp(status(0, M1_ENC1), "disabled"));
+    CHECK(!strcmp(dart_status(0, M1_ENC1, 0), "disabled") &&
+          !strcmp(dart_status(0, M1_ENC1, 1), "disabled"));
+    CHECK(!strcmp(dart_status(0, M1_ENC0, 0), "okay") && !strcmp(dart_status(0, M1_ENC0, 1), "okay"));
+    CHECK(fdt_totalsize(dt) < (u32)dt_bufsize);
+    puts("PASS: dart-ave1 failure disables encoder 1's DARTs with it");
+
     /* The filter fails and there is no room to disable the encoder: the handoff must stop. */
     m1max();
     add_encoder("ave0", M1_ENC0); add_dart("dart-ave0", 0);
@@ -1159,4 +1241,4 @@ def test_ave_handoff(tmp_path):
     binary = build(tmp_path, (repo / "src/kboot.c").read_text())
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.count("PASS:") == 38, run.stdout
+    assert run.stdout.count("PASS:") == 41, run.stdout

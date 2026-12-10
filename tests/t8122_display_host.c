@@ -71,7 +71,7 @@ enum fw_version firmware_os_components(void)
 
     if (os_firmware.version == V26_6_2)
         return V26_6_2;
-    if (os_firmware.iboot && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
+    if (os_firmware.iboot[0] && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
         return V26_6_2;
     return os_firmware.version;
 }
@@ -466,7 +466,7 @@ static const int region_ids[NSEGS] = {49, 50, -1, 57, 94, 95, 14};
 
 struct opts {
     bool armed, twice, wrong_uuid, not_running, stray_map, power_off;
-    bool reordered_text, dcpext;
+    bool reordered_text, dcpext, ext_bad_uuid, ext_missing_window, ext_missing_clocks;
 };
 
 static void world_j613(const struct opts *o)
@@ -623,11 +623,22 @@ static void world_t6030(const struct opts *o)
         prop_set(path, "segment-ranges", ext, sizeof(ext));
         prop_str(path, "segment-names", "__TEXT;__DATA;__OS_LOG;unknown");
         if (o->dcpext && i == 0) {
-            prop_str(path, "uuid", "DDF38191-93B3-324A-BC8F-643006F5AC82");
+            prop_str(path, "uuid",
+                     fw27 && !o->ext_bad_uuid ? T6030_UUID_27_2
+                                              : "DDF38191-93B3-324A-BC8F-643006F5AC82");
             prop_u32(path, "pre-loaded", 1);
             reg_add("/arm-io/dcpext0", 0x2d2c00000ULL, 0x4000);
             reg_add("/arm-io/dart-dcpext0", 0x2d130c000ULL, 0x4000);
         }
+    }
+    if (fw27 && o->dcpext) {
+        static const u32 ids[] = {353, 414};
+        u32 frequencies[159] = {[353 - 256] = 935000000};
+        prop_set("/arm-io/dispext0", "clock-ids", ids, sizeof(ids));
+        if (!o->ext_missing_clocks)
+            prop_set("/arm-io", "clock-frequencies", frequencies, sizeof(frequencies));
+        for (int i = 0; i < (o->ext_missing_window ? 5 : 6); i++)
+            reg_add("/arm-io/dispext0", 0x2d2000000ULL + i * 0x800000, i == 5 ? 0x1000 : 0x4000);
     }
     for (int i = 0; i < 8; i++) {
         if (region_ids6[i] < 0)
@@ -1047,7 +1058,8 @@ int main(int argc, char **argv)
     bool t6034_unlisted = t6034 && !strcmp(sc, "publish-unlisted-board");
     if (t6034_unlisted)
         sc = "publish";
-    fw27 = !strcmp(sc, "publish-27_2") || !strcmp(sc, "publish-27_2-unlisted-board") ||
+    bool ext27 = t6030 && !strncmp(sc, "27_2-dcpext", strlen("27_2-dcpext"));
+    fw27 = ext27 || !strcmp(sc, "publish-27_2") || !strcmp(sc, "publish-27_2-unlisted-board") ||
            !strcmp(sc, "27_2-owner-disabled") || !strcmp(sc, "27_2-m3-defaults-off") ||
            !strcmp(sc, "27_2-config-lost");
     bool unlisted_board = !strcmp(sc, "publish-27_2-unlisted-board");
@@ -1071,6 +1083,11 @@ int main(int argc, char **argv)
     } else if (lost_cfg) {
         o.armed = true;
         publish = false;
+    } else if (ext27) {
+        o.armed = o.dcpext = true;
+        o.ext_bad_uuid = !strcmp(sc, "27_2-dcpext-bad-uuid");
+        o.ext_missing_window = !strcmp(sc, "27_2-dcpext-missing-window");
+        o.ext_missing_clocks = !strcmp(sc, "27_2-dcpext-missing-clocks");
     } else if (!strcmp(sc, "14_7-panel-dcpext") || !strcmp(sc, "reordered-text-dcpext")) {
         o.armed = o.dcpext = true;
         o.reordered_text = !strcmp(sc, "reordered-text-dcpext");
@@ -1169,17 +1186,19 @@ int main(int argc, char **argv)
         fdt32_t iommu[2] = {cpu_to_fdt32(77), cpu_to_fdt32(5)};
         fdt_setprop(dt, ext, "reg", ereg, sizeof(ereg));
         fdt_setprop(dt, ext, "iommus", iommu, sizeof(iommu));
+        if (ext27)
+            fdt_setprop_u32(dt, ext, "apple,bw-scratch", 0x10990);
         fdt_setprop_string(dt, ext, "status", "disabled");
         fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcpext0", "/soc/dcp@2d2c00000");
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,t6030-dcpext", "1");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6030-dcpext", "1");
     }
-    const char *optin = t6030 ? "asahi,t6030-dcp" : t6034 ? "asahi,t6034-dcp" : "asahi,t8122-dcp";
+    const char *optin = t6030 ? "aurora,t6030-dcp" : t6034 ? "aurora,t6034-dcp" : "aurora,t8122-dcp";
     if (o.armed)
         fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), optin, "1");
     if (owner_disabled)
         fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), optin, "0");
     if (m3_defaults_off)
-        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,m3-defaults", "0");
+        fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,m3-defaults", "0");
 
     printf("== %s\n", sc);
     fflush(stdout);
@@ -1235,6 +1254,53 @@ int main(int argc, char **argv)
             check(i >= 0 && reg_of(dt, region_at(dt, dcp, i), &base, &size) &&
                       base == segs6[SEG_HEAP3].phys && size == segs6[SEG_HEAP3].size,
                   "T6030 heap uses the live carveout ID and range");
+            if (ext27) {
+                int ext = fdt_path_offset(dt, "dcpext0");
+                const fdt32_t *ready =
+                    fdt_getprop(dt, ext, "apple,t6030-dcpext-memory-ready", &len);
+                bool accepted = !o.ext_bad_uuid && !o.ext_missing_window && !o.ext_missing_clocks;
+                check(ext >= 0 && status_is(dt, ext, "disabled"), "T6030 dcpext stays disabled");
+                check(accepted ? ready && len == 4 && fdt32_ld(ready) == 1 : !ready,
+                      "T6030 dcpext readiness follows validated ADT");
+                const fdt32_t *bw = fdt_getprop(dt, ext, "apple,bw-scratch", &len);
+                check(bw && len == 4 && fdt32_ld(bw) == 0x10990,
+                      "T6030 preserves DT bandwidth data");
+                const fdt64_t *reg = fdt_getprop(dt, ext, "reg", &len);
+                bool have_windows = reg && len == 112;
+                check(reg && len == (accepted ? 112 : 16) && fdt64_ld(reg) == 0x2d2c00000ULL &&
+                          fdt64_ld(reg + 1) == 0x4000,
+                      "T6030 dcpext register layout");
+                const fdt32_t *ids = fdt_getprop(dt, ext, "apple,clock-ids", &len);
+                if (accepted) {
+                    check(ids && len == 8 && fdt32_ld(ids) == 353 && fdt32_ld(ids + 1) == 414,
+                          "T6030 external clock IDs in ADT order");
+                    const char *uuid = fdt_getprop(dt, ext, "apple,firmware-uuid", NULL);
+                    check(uuid && !strcmp(uuid, T6030_UUID_27_2),
+                          "T6030 dcpext publishes panel UUID");
+                    for (int j = 0; j < 6; j++) {
+                        char name[7];
+                        snprintf(name, sizeof(name), "disp-%d", j);
+                        check(fdt_stringlist_search(dt, ext, "reg-names", name) == j + 1 &&
+                                  have_windows &&
+                                  fdt64_ld(reg + 2 + 2 * j) == 0x2d2000000ULL + j * 0x800000 &&
+                                  fdt64_ld(reg + 3 + 2 * j) == (j == 5 ? 0x1000 : 0x4000),
+                              "T6030 dcpext %s uses the ADT window", name);
+                    }
+                    const fdt32_t *clks = fdt_getprop(dt, ext, "clocks", &len);
+                    bool have_clks = clks && len == 8;
+                    for (int j = 0; j < 2; j++) {
+                        int clk =
+                            have_clks ? fdt_node_offset_by_phandle(dt, fdt32_ld(clks + j)) : -1;
+                        const fdt32_t *hz = fdt_getprop(dt, clk, "clock-frequency", &len);
+                        check(hz && len == 4 && fdt32_ld(hz) == (j ? 0 : 935000000),
+                              "T6030 external firmware clock %d rate from ADT", j);
+                    }
+                } else {
+                    check(!ids && !fdt_getprop(dt, ext, "memory-region", NULL) &&
+                              !fdt_getprop(dt, ext, "apple,firmware-uuid", NULL),
+                          "T6030 no partial dcpext handoff on refusal");
+                }
+            }
         } else if (fw27 && !publish) {
             int dcp = fdt_path_offset(dt, "dcp");
             check(dcp >= 0 && !fdt_getprop(dt, dcp, "apple,t6030-handoff", NULL),
@@ -1248,6 +1314,9 @@ int main(int argc, char **argv)
                 ext < 0 ? NULL : fdt_getprop(dt, ext, "apple,t6030-dcpext-memory-ready", &len);
             check(em && len == 4 && fdt32_ld(em) == 1,
                   "T6030 14.7 dcpext0 memory ready");
+            check(!fdt_getprop(dt, ext, "apple,clock-ids", NULL) &&
+                      fdt_getprop(dt, ext, "reg", &len) && len == 16,
+                  "T6030 14.7 legacy dcpext registers and clocks unchanged");
             int panel_ti = fdt_stringlist_search(dt, dcp, "memory-region-names", "asc-firmware");
             int ext_ti = fdt_stringlist_search(dt, ext, "memory-region-names", "asc-firmware");
             u64 base = 0, size = 0;

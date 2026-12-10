@@ -20,14 +20,19 @@
  * before applying the current ADT so a rejected or absent group cannot retain a previous gain.
  * Missing properties and incomplete row arrays are omitted. Amps are matched by compatible and
  * I2C address, which must identify exactly one node. The loader validates the group before writing
- * its rows. A group whose DT update fails part way has every one of its family's properties
- * removed from all of its amps again: the kernel gets either the whole group's configuration or
- * none of it. Nothing here stops the boot.
+ * its rows.
+ *
+ * Each group is written on a copy of the tree, and the copy replaces the tree only when every
+ * property of every amp of the group was set. A tree that runs out of room partway through a
+ * group (the only write that can fail once the amps are matched) therefore keeps every amp of
+ * that group as it gave it: the kernel gets the whole group's configuration or none of it, on
+ * every chip.
  */
 
 #include "kboot_audio.h"
 #include "adt.h"
 #include "adt_gpio.h"
+#include "malloc.h"
 #include "string.h"
 #include "types.h"
 #include "utils.h"
@@ -156,23 +161,6 @@ static int dt_amp_node_setprop(void *dt, int node, u32 addr, const char *name, c
     return 0;
 }
 
-/*
- * Remove every property of @family from the group's amps. Used when a DT update fails part way,
- * so that no amp keeps a configuration its group-mates did not get. Removing a property never
- * needs space in the tree, so this cannot fail the way the update did.
- */
-static void amp_group_clear(void *dt, const struct amp_family *family, const u32 *addrs, int n)
-{
-    for (int i = 0; i < n; i++) {
-        int node = dt_amp_by_addr(dt, family->dt_compat, addrs[i]);
-
-        if (node < 0)
-            continue;
-        for (size_t p = 0; p < family->nr_props; p++)
-            dt_amp_node_setprop(dt, node, addrs[i], family->props[p].dt, NULL, 0);
-    }
-}
-
 static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
                            const struct amp_family *family)
 {
@@ -253,25 +241,44 @@ static int setup_amp_group(void *dt, const void *adt, int arm_io, int group,
         int node = dt_amp_by_addr(dt, family->dt_compat, addrs[i]);
 
         if (node < 0)
-            goto fail;
+            return -1;
         for (size_t p = 0; p < family->nr_props; p++) {
             u32 row = family->props[p].row;
             const u8 *val = vals[p];
 
             if (dt_amp_node_setprop(dt, node, addrs[i], family->props[p].dt,
                                     val && row ? val + i * row : val, lens[p]))
-                goto fail;
+                return -1;
         }
     }
 
     printf("kboot: audio: %s: amp configuration for %d amps\n", name, n);
     return 0;
+}
 
-fail:
-    amp_group_clear(dt, family, addrs, n);
-    printf("kboot: audio: %s: DT update failed, amp configuration removed from all %d amps\n", name,
-           n);
-    return -1;
+/*
+ * setup_amp_group() on a copy of the tree: the copy replaces the tree only when the whole group
+ * was set, so a write that fails partway (no room left) leaves every amp as the tree gave it.
+ * This is the only way a group is written.
+ */
+static int setup_amp_group_staged(void *dt, const void *adt, int arm_io, int group,
+                                  const struct amp_family *family)
+{
+    size_t size = fdt_totalsize(dt);
+    void *scratch = malloc(size);
+    int ret;
+
+    if (!scratch) {
+        printf("kboot: audio: %s: no memory for a copy of the tree, group left alone\n",
+               adt_get_name(adt, group));
+        return -1;
+    }
+    memcpy(scratch, dt, size);
+    ret = setup_amp_group(scratch, adt, arm_io, group, family);
+    if (!ret)
+        memcpy(dt, scratch, size);
+    free(scratch);
+    return ret;
 }
 
 int kboot_audio_amp_config(void *dt, const void *adt)
@@ -309,7 +316,7 @@ int kboot_audio_amp_config(void *dt, const void *adt)
                 for (size_t p = 0; !configured && p < family->nr_props; p++)
                     configured = adt_getprop(adt, dev, family->props[p].adt, NULL);
                 if (configured)
-                    setup_amp_group(dt, adt, arm_io, dev, family);
+                    setup_amp_group_staged(dt, adt, arm_io, dev, family);
                 break;
             }
         }
@@ -334,12 +341,12 @@ int kboot_audio_amp_config(void *dt, const void *adt)
  * controller is switched to a plain GPIO input (pull left as it is) and sampled once, with no
  * delay and no restore; a strap that does not resolve reads as 0. The control word's second
  * byte gives the polarity: nonzero reads a high pin as 1, zero inverts it. The ID goes to the
- * kernel as /chosen/asahi,speaker-id (one u32): the sampled value when valid-speaker-ids lists
+ * kernel as /chosen/aurora,speaker-id (one u32): the sampled value when valid-speaker-ids lists
  * it, else 65535, which is what macOS publishes then. A Mac without find-speaker-id = 1, or
  * with neither strap resolving, gets no property.
  */
 
-#define SPEAKER_ID_DT_PROP "asahi,speaker-id"
+#define SPEAKER_ID_DT_PROP "aurora,speaker-id"
 #define SPEAKER_ID_STRAPS  2
 #define SPEAKER_ID_INVALID 0xffff
 #define MAX_VALID_SPEAKERS 32

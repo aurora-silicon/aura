@@ -266,7 +266,7 @@ __attribute__((used, retain)) int sptm_virt_place(struct sptm_virt_placement *ou
 {
     struct sptm_virt_layout l;
 
-    if (!out)
+    if (!out || !sptm_virt_requested())
         return -1;
     memset(out, 0, sizeof(*out));
     if (sptm_virt_layout(&l) < 0 || sptm_virt_gl_alloc() < 0)
@@ -349,6 +349,9 @@ __attribute__((used, retain)) int sptm_virt_load(u64 sptm_entry, u64 handoff)
 {
     struct sptm_virt_layout l;
 
+    /* Direct proxy callers must pass the same exact SoC/ADT contract as the host profile. */
+    if (!sptm_virt_requested() || !sptm_virt_s2_admit())
+        return -1;
     if (sptm_virt_layout(&l) < 0) {
         printf("SPTM-virt: load refused, no valid carve-out layout\n");
         return -1;
@@ -503,7 +506,8 @@ void sptm_virt_cpu_arm(void)
 {
     int cpu = smp_id();
     sptm_virt_crumb(7);
-    u32 ent = sptm_virt_cpu_entries[cpu]++;
+    u32 ent = __atomic_fetch_add(&sptm_virt_cpu_entries[cpu], 1, __ATOMIC_SEQ_CST);
+    sptm_virt_park_check();
 
     sptm_cpu_in_xnu[cpu] = false;
     if (sptm_virt_guest_live && (ent < 4 || (ent & 0xff) == 0))
@@ -548,14 +552,43 @@ bool sptm_virt_cpu_in_xnu(void)
  * takes a lock or touches the USB controller. The proxy and the console share an unlocked dwc3,
  * and with the other cores still printing the link died (J813, ten cores, 2026-11-15).
  */
+#define SPTM_VIRT_PARK_TIMEOUT_US 300000
+
 volatile int sptm_virt_parking_cpu = -1;
+static u64 sptm_virt_parked_mask;
+
+static_assert(MAX_CPUS <= 64, "sptm_virt_parked_mask requires MAX_CPUS <= 64");
+
+void sptm_virt_mark_parked(int cpu)
+{
+    if (cpu >= 0 && cpu < MAX_CPUS) {
+        __atomic_or_fetch(&sptm_virt_parked_mask, 1ULL << cpu, __ATOMIC_SEQ_CST);
+        sysop("sev");
+    }
+}
 
 /* First thing in every exception entry: a core other than the parking one stops here. */
 void sptm_virt_park_check(void)
 {
-    if (sptm_virt_parking_cpu >= 0 && sptm_virt_parking_cpu != smp_id())
-        while (1)
-            sysop("wfe");
+    if (sptm_virt_parking_cpu >= 0) {
+        int cpu = smp_id();
+        if (sptm_virt_parking_cpu != cpu) {
+            sptm_virt_mark_parked(cpu);
+            while (1)
+                sysop("wfe");
+        }
+    }
+}
+
+static u64 sptm_virt_guest_other_mask(int me)
+{
+    u64 mask = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (i != me && __atomic_load_n(&sptm_virt_cpu_entries[i], __ATOMIC_ACQUIRE))
+            mask |= 1ULL << i;
+    }
+    return mask;
 }
 
 /* Only one core may own the proxy: a core that loses the election parks like the others. */
@@ -565,11 +598,35 @@ void sptm_virt_park_others(void)
 
     if (!__atomic_compare_exchange_n(&sptm_virt_parking_cpu, &none, me, false, __ATOMIC_SEQ_CST,
                                      __ATOMIC_SEQ_CST) &&
-        none != me)
+        none != me) {
+        sptm_virt_mark_parked(me);
         while (1)
             sysop("wfe");
+    }
     sysop("dsb sy");
-    udelay(300000);
+
+    u64 deadline = timeout_calculate(SPTM_VIRT_PARK_TIMEOUT_US);
+    u64 missing;
+
+    for (;;) {
+        u64 expected = sptm_virt_guest_other_mask(me);
+        u64 parked = __atomic_load_n(&sptm_virt_parked_mask, __ATOMIC_ACQUIRE);
+
+        missing = expected & ~parked;
+        if (!missing)
+            return;
+        if (timeout_expired(deadline))
+            break;
+        udelay(10);
+    }
+
+    printf("SPTM-virt[park]: timed out after %u us waiting for cores (mask 0x%lx):",
+           SPTM_VIRT_PARK_TIMEOUT_US, missing);
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (missing & (1ULL << i))
+            printf(" cpu%d", i);
+    }
+    printf("\n");
 }
 
 void sptm_virt_usb_pump(void)

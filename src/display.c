@@ -7,6 +7,7 @@
 #include "assert.h"
 #include "dcp.h"
 #include "dcp_iboot.h"
+#include "display_route.h"
 #include "fb.h"
 #include "firmware.h"
 #include "memory.h"
@@ -380,6 +381,41 @@ static uintptr_t display_map_fb(uintptr_t iova, u64 paddr, u64 size)
     return iova;
 }
 
+_Static_assert(sizeof(((display_config_t *)0)->dcp) == DISPLAY_ROUTE_PATH &&
+                   sizeof(((display_config_t *)0)->dcp_alias) == DISPLAY_ROUTE_ALIAS,
+               "display_route fields must fit display_config_t");
+
+/*
+ * The HDMI port's engine as the ADT routes it (display_route_hdmi()), worked out once per stage:
+ * it depends on the ADT alone, so every lookup gives the same engine.
+ */
+static const display_config_t *display_hdmi_route_config(void)
+{
+    static display_config_t route_config;
+    static int state; /* 0: not looked up yet, 1: found, -1: none */
+
+    if (!state) {
+        struct display_route route;
+
+        state = -1;
+        if (display_route_hdmi(&route) == DISPLAY_ROUTE_FOUND) {
+            memcpy(route_config.dcp, route.dcp, sizeof(route.dcp));
+            memcpy(route_config.dcp_dart, route.dcp_dart, sizeof(route.dcp_dart));
+            memcpy(route_config.disp_dart, route.disp_dart, sizeof(route.disp_dart));
+            memcpy(route_config.dptx_phy, route.dptx_phy, sizeof(route.dptx_phy));
+            memcpy(route_config.dp2hdmi_gpio, route.dp2hdmi_gpio, sizeof(route.dp2hdmi_gpio));
+            memcpy(route_config.pmgr_dev, route.pmgr_dev, sizeof(route.pmgr_dev));
+            memcpy(route_config.dcp_alias, route.dcp_alias, sizeof(route.dcp_alias));
+            route_config.dcp_index = route.source;
+            /* The dptx-port service's two ports, as every external-engine config opens it */
+            route_config.num_dptxports = 2;
+            route_config.die = route.die;
+            state = 1;
+        }
+    }
+    return state > 0 ? &route_config : NULL;
+}
+
 const display_config_t *display_get_config(void)
 {
     const display_config_t *conf = NULL;
@@ -394,7 +430,7 @@ const display_config_t *display_get_config(void)
         conf = t8152_config;
     else if (chip_id == T8103)
         conf = t8103_config;
-    else
+    else if (!(conf = display_hdmi_route_config()))
         conf = &display_config_m1;
 
     has_dcp = adt_path_offset(adt, conf->dcp) > 0;
@@ -403,6 +439,21 @@ const display_config_t *display_get_config(void)
     }
 
     return conf;
+}
+
+/* display_scanout_dcp() */
+static const char *display_scanout;
+
+/* The DCP a modeset just completed on scanned the framebuffer out */
+static void display_note_scanout(void)
+{
+    const display_config_t *conf = display_get_config();
+    display_scanout = conf ? conf->dcp : NULL;
+}
+
+const char *display_scanout_dcp(void)
+{
+    return display_scanout;
 }
 
 /*
@@ -620,6 +671,16 @@ static int display_swap(u64 iova, u32 stride, u32 width, u32 height)
     return 0;
 }
 
+static int display_service_dcp(u32 usec)
+{
+    u64 deadline = timeout_calculate(usec);
+    do {
+        if (dcp_work(dcp) < 0)
+            return -1;
+    } while (get_ticks() < deadline);
+    return 0;
+}
+
 int display_configure(const char *config)
 {
     dcp_timing_mode_t want;
@@ -678,9 +739,13 @@ int display_configure(const char *config)
     int timing_cnt, color_cnt;
     int hpd = 0, retries = 0;
 
-    /* After boot DCP does not immediately report a connected display. Retry getting display
-     * information for 2 seconds.
+    /* Keep processing firmware requests between queries in ESP Stage 2. Link training can
+     * require the AP to service DPTX callbacks before the firmware reports a mode.
+     * Stage 1 keeps the existing mdelay() wait unchanged.
      */
+#ifdef ESP_STAGE2
+    u64 status_start = get_ticks();
+#endif
     while (retries++ < (DISPLAY_STATUS_RETRIES(display_is_dptx))) {
         dcp_work(dcp);
         hpd = dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt);
@@ -689,10 +754,23 @@ int display_configure(const char *config)
         ret = hpd < 0 ? hpd : 0;
         if (hpd > 0 && timing_cnt && color_cnt)
             break;
+#ifdef ESP_STAGE2
+        if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx) &&
+            display_service_dcp(DISPLAY_STATUS_DELAY * 1000) < 0) {
+            printf("display: failed to service DCP during status wait\n");
+            return 0;
+        }
+#else
         if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
             mdelay(DISPLAY_STATUS_DELAY);
+#endif
     }
+#ifdef ESP_STAGE2
+    printf("display: waited %ld ms for display status\n",
+           ticks_to_msecs(get_ticks() - status_start));
+#else
     printf("display: waited %d ms for display status\n", (retries - 1) * DISPLAY_STATUS_DELAY);
+#endif
     if (ret < 0) {
         printf("display: failed to get display status\n");
         return 0;
@@ -892,17 +970,9 @@ int display_configure(const char *config)
     u64 msecs = ticks_to_msecs(get_ticks() - start_time);
     printf("display: Modeset took %ld ms\n", msecs);
 
+    /* Published only now: the swap, the boot-args update and the temporary mapping are done */
+    display_note_scanout();
     return 1;
-}
-
-static int display_t8152_work(u32 usec)
-{
-    u64 deadline = timeout_calculate(usec);
-    do {
-        if (dcp_work(dcp) < 0)
-            return -1;
-    } while (get_ticks() < deadline);
-    return 0;
 }
 
 static int display_init_t8152_hdmi(void)
@@ -1115,12 +1185,12 @@ static int display_init_t8152(void)
 
     /* Service firmware continuously while the qualified direct-DP route
      * trains. Host round trips and idle delays interrupt this exchange. */
-    if (display_t8152_work(8000000) < 0)
+    if (display_service_dcp(8000000) < 0)
         goto fail;
     int timing_cnt = 0, color_cnt = 0;
     if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) != 1 || !timing_cnt || !color_cnt)
         goto fail;
-    if (dcp_ib_set_power(iboot, true) < 0 || display_t8152_work(8000000) < 0)
+    if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
         goto fail;
 
     /* Start with the mode qualified for this route. Subsequent modesets use
@@ -1219,6 +1289,12 @@ int display_init(void)
 #endif
 
     if (chip_id == T8152) {
+        int disp = adt_path_offset(adt, "/arm-io/disp0");
+        if (disp >= 0 && !adt_getprop(adt, disp, "external", NULL)) {
+            display_is_external = false;
+            printf("display: T8152 internal panel, keeping iBoot framebuffer\n");
+            return 0;
+        }
         display_is_external = true;
         return display_init_t8152();
     }
@@ -1264,11 +1340,21 @@ int display_init(void)
         return 0;
     }
 
+    /* The M4 Pro/Max display block (ADT disp0 "disp0,t604x") without a panel (disp0 external:
+     * J575c, J773s): iBoot leaves the internal DCP running with no panel and a dummy framebuffer,
+     * and aura's DCP code has no interface for this block's firmware; the T6041 display handoff
+     * gives the external processors to the kernel as iBoot left them. Only ESP Stage 2 selects by
+     * the display block; the shipped Stage 1 keeps its J575c-only selection, so its framebuffer
+     * setup on other boards is unchanged. */
+#ifdef ESP_STAGE2
+    bool t604x_no_panel = display_is_external && adt_is_compatible(adt, node, "disp0,t604x");
+#else
+    bool t604x_no_panel = chip_id == T6041 && adt_is_compatible(adt, 0, "J575cAP");
+#endif
+
     if (chip_id == T8140 || chip_id == T8132 ||
         (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP")) ||
-        /* J575c: iBoot leaves the internal DCP running with no panel and a dummy framebuffer;
-         * the T6041 display handoff gives it to the kernel as iBoot left it. */
-        (chip_id == T6041 && adt_is_compatible(adt, 0, "J575cAP"))) {
+        t604x_no_panel) {
         printf("display: preserving inherited display (%ldx%ld)\n", cur_boot_args.video.width,
                cur_boot_args.video.height);
         return 0;

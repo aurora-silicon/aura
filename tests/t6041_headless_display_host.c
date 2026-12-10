@@ -19,6 +19,8 @@ static void world_headless(bool with_disp_heap, bool bad_disp_pa, bool zero_vram
     struct opts opts = {0};
     world_j616s(&opts);
     chip_id = T6041;
+    /* No panel: the ADT's disp0 is external, as on every desktop (t6041_headless()). */
+    prop_u32("/arm-io/disp0", "external", 1);
 
     /* Headless internal DCP has no /vram segment in iop-dcp-nub. */
     const char *nub = "/arm-io/dcp/iop-dcp-nub";

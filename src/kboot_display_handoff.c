@@ -21,7 +21,7 @@
  *    mapping against the ADT firmware segments. Unarmed this is a dry run: the result is only
  *    logged.
  *
- * T6030 armed (boot.bin config line chosen.asahi,t6030-dcp=1), and only if every check below
+ * T6030 armed (boot.bin config line chosen.aurora,t6030-dcp=1), and only if every check below
  * passes:
  *  - one /reserved-memory node (no-map) per iop-dcp-nub segment, with iommu-addresses for exactly
  *    the mappings found in the page tables (SID 5 for dcp, SID 0 for the display, SID 4 for the
@@ -33,13 +33,13 @@
  *  locked DARTs, so only a kernel that knows the marker may enable them.
  *
  * T6030 external display processors, dcpext0 and, if the ADT and the device tree have it,
- * dcpext1 (see dcpext6_insts[]): with chosen asahi,t6030-dcpext=1 and the panel handoff
+ * dcpext1 (see dcpext6_insts[]): with chosen aurora,t6030-dcpext=1 and the panel handoff
  * published, each processor's firmware memory (apple,t6030-dcpext-memory-ready); with chosen
- * asahi,t6030-dispext=1, that memory plus its empty, locked display DART and a scanout child
+ * aurora,t6030-dispext=1, that memory plus its empty, locked display DART and a scanout child
  * (apple,t6030-dispext-handoff).
  *
  * T8122 (M3): the __OS_LOG reservations on every boot (oslog_always), and nothing else unless the
- * boot.bin config line chosen.asahi,t8122-dcp=1 is set. Armed, it does a dry run: the ADT values a
+ * boot.bin config line chosen.aurora,t8122-dcp=1 is set. Armed, it does a dry run: the ADT values a
  * T8122 handoff and device tree need are logged (including every clock-gate and power-gate of the
  * display nodes resolved through the ADT's PMGR table, the panel properties and the PMP nub's
  * values), the __OS_LOG buffers are reserved, and the DCP state and page tables are read and
@@ -60,8 +60,9 @@
  * nodes stay "disabled": only a kernel that sees apple,t8122-handoff may enable them, and a T8122
  * kernel device tree without display nodes is normal. No T8122 PMP is handed off here.
  *
- * T6031 (M3 Max, J514C/J516C only; a T6034 has its own profile, below):
- * the T8122 handoff with T6031 values, armed by chosen.asahi,t6031-dcp=1, as on T6030 and T8122.
+ * T6031 (M3 Max, every board whose ADT describes the display block; a T6034 has its own profile,
+ * below): the T8122 handoff with T6031 values, armed by chosen.aurora,t6031-dcp=1, as on T6030 and
+ * T8122.
  * dt_set_m3_defaults() (kboot.c) sets it on J514C and J516C unless a config line set it.
  * The kernel decides whether to take the display over (a kernel
  * may leave that to its command line), so the handoff must be harmless when ignored: the nodes
@@ -75,24 +76,26 @@
  * log ring is 16K); the DART stream registers are.
  *
  * T6034 (M3 Max with the 30-core GPU, every board: J514M, J516M): the T6031 handoff with every
- * address, DVA window and segment from the ADT, no board list, armed by chosen.asahi,t6034-dcp=1
+ * address, DVA window and segment from the ADT, no board list, armed by chosen.aurora,t6034-dcp=1
  * (a dt_set_m3_defaults() default) and published with marker apple,t6034-handoff on
  * apple,t6034-dcp / apple,t6034-display-subsystem nodes. The 14.7 row pins the DCP image measured
  * on a J514M; 27.2 has no measured image yet, so there it is a dry run with dart-dcp unlocked.
  *
- * T6041 display block of the M4 Pro (chip T6040, J616s and J614s) and of the M4 Max (chip T6041,
- * J616C and J614C, the same block at the same addresses), with the desktop 26.6.2 DCP firmware: the
- * T6031 handoff with T6041 values. There is no /chosen opt-in: the handoff is attempted on every
- * J616s and J614s boot (chip T6040) and every J616C and J614C boot (chip T6041) whose OS firmware
- * matches the known profile, and whose device tree describes the T6041 display block (aliases dcp
- * and disp0, compatible apple,t6041-dcp and apple,display-subsystem). Anything else gets nothing at
- * all: no __OS_LOG reservation, no register access, no DT edit. On a supported boot the __OS_LOG
- * reservation and every check below run as on T6031, and the handoff is published only if all of
- * them pass. The DCP maps through dart-dcp SID 23 and the display and its piodma through dart-disp0
- * SIDs 0 and 16, of 32 streams each, so these SIDs are per SoC (struct dcp_soc .sids). Marker
- * apple,t6041-handoff; the nodes stay disabled. On T6041 running macOS 27.2 (26B123), the 27.2
- * firmware row pins the DCP image on dcp and dcpext, publishes the /arm-io/disp0 firmware clocks
- * on dcp, and publishes empty apple,clock-ids on dcpext.
+ * T6041 display block of the M4 Pro (chip T6040) and of the M4 Max (chip T6041, the same block at
+ * the same addresses), with the desktop 26.6.2 DCP firmware: the T6031 handoff with T6041 values.
+ * There is no /chosen opt-in and no board list: the handoff is attempted on every T6040 and T6041
+ * boot whose ADT describes the display block (/arm-io/dcp, its iop-dcp-nub and /arm-io/disp0),
+ * whose OS firmware matches the known profile, and whose device tree describes the T6041 display
+ * block (aliases dcp and disp0, compatible apple,t6041-dcp and apple,display-subsystem). A board
+ * whose ADT disp0 is "external" has no panel and gets the external-only path (t6041_headless()).
+ * Anything else gets nothing at all: no __OS_LOG reservation, no register access, no DT edit. On a
+ * supported boot the __OS_LOG reservation and every check below run as on T6031, and the handoff is
+ * published only if all of them pass. The DCP maps through dart-dcp SID 23 and the display and its
+ * piodma through dart-disp0 SIDs 0 and 16, of 32 streams each, so these SIDs are per SoC (struct
+ * dcp_soc .sids). Marker apple,t6041-handoff; the nodes stay disabled. On either chip running macOS
+ * 27.2 (26B123) or 27.2.1 (26B131), the block's 27.2 firmware rows pin the DCP image on dcp and
+ * dcpext, publish the /arm-io/disp0 firmware clocks on dcp, and publish empty apple,clock-ids on
+ * dcpext.
  *
  * External display processors the ADT describes (dt_set_dcpext_handoff(), called by kboot.c's
  * T8132 path after its internal M4 DCP handoff): no board, chip or OS release is tested. A device
@@ -238,7 +241,7 @@ struct dcp6_seg_def {
 #define DCP6_OSLOG_NODE "dcp-oslog"
 #define DCP6_OSLOG_PROP "apple,dcp-os-log"
 /* (address, size) of each __OS_LOG buffer found on the loaded file part of aura */
-#define DCP6_OVERLAP_PROP "asahi,aura-oslog-overlap"
+#define DCP6_OVERLAP_PROP "aurora,aura-oslog-overlap"
 
 /* Owners of the nubs whose __OS_LOG is reserved: /arm-io/<owner>/iop-<owner>-nub */
 static const char *const dcp6_nubs_t6030[] = {"dcp", "dcpext0", "dcpext1"};
@@ -247,9 +250,10 @@ static const char *const dcp6_nubs_t6030[] = {"dcp", "dcpext0", "dcpext1"};
 struct dcp_fw {
     u32 os_fw;
     const char *os_fw_name;
-    const char *uuid;  /* pinned DCP firmware image, or NULL with any_uuid */
-    bool any_uuid;     /* no image pinned: the running image's ADT uuid is published */
-    bool disp0_clocks; /* publish /arm-io/disp0 clocks on dcp and uuid + clock-ids on dcpext */
+    const char *uuid;       /* pinned DCP firmware image, or NULL with any_uuid */
+    bool any_uuid;          /* no image pinned: the running image's ADT uuid is published */
+    bool disp0_clocks;      /* publish /arm-io/disp0 clocks on dcp and uuid + clock-ids on dcpext */
+    bool dispext_resources; /* external v27 needs the display windows and firmware clocks */
 };
 
 /* One SoC's internal display handoff */
@@ -272,8 +276,8 @@ struct dcp_soc {
     bool adt_psreg;     /* the display power state is what /arm-io/dcp's ADT clock-gates name */
     bool fw25;          /* exact J613 25G83 profile */
     bool ext;           /* T6030 dcpextN memory and dispextN DART handoffs */
-    bool board_gate;    /* nothing at all unless chip_id is .chip and the root is one of .boards
-                           (any root with .boards NULL) */
+    bool chip_gate;     /* nothing at all unless chip_id is .chip and the ADT describes the
+                           display block (dcp6_adt_describes()) */
     bool any_uuid;      /* no image pinned: the running image's ADT uuid is published */
     bool log_streams;   /* log the DART stream registers, without the ADT description */
     bool sids;          /* the stream IDs and stream count below; otherwise SIDs 5/0/4 of 16 */
@@ -297,7 +301,10 @@ static const char *const dcp_boards_t6030[] = {"apple,j516s", "apple,j514s", NUL
 /* T6030 (M3 Pro J514s/J516s) DCP images by OS: the 14.7 native image and the 27.2 image. */
 static const struct dcp_fw dcp_fws_t6030[] = {
     {.os_fw = V14_7, .os_fw_name = "14.7", .uuid = DCP6_UUID},
-    {.os_fw = V27_2, .os_fw_name = "27.2", .uuid = "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"},
+    {.os_fw = V27_2,
+     .os_fw_name = "27.2",
+     .uuid = "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E",
+     .dispext_resources = true},
 };
 
 static const struct dcp_soc dcp_soc_t6030 = {
@@ -309,7 +316,7 @@ static const struct dcp_soc dcp_soc_t6030 = {
     .dcp_compat = "apple,t6030-dcp",
     .disp_compat = "apple,t6030-display-subsystem",
     .marker = "apple,t6030-handoff",
-    .optin = "asahi,t6030-dcp",
+    .optin = "aurora,t6030-dcp",
     .always = true,
     .ext = true,
     /* Only read when no build matches: dart-dcp is still locked on every boot, as before. */
@@ -354,7 +361,7 @@ static const struct dcp_soc dcp_soc_t8122 = {
     .dcp_compat = "apple,t8122-dcp",
     .disp_compat = "apple,t8122-display-subsystem",
     .marker = "apple,t8122-handoff",
-    .optin = "asahi,t8122-dcp",
+    .optin = "aurora,t8122-dcp",
     /*
      * On a J613 the dcp __OS_LOG buffer was seen inside the RAM handed to Linux on every boot
      * checked, and armed J613 boots have shown the reservation. Reserve it on every T8122 boot,
@@ -382,7 +389,7 @@ static const struct dcp_soc dcp_soc_j613_25g83 = {
     .dcp_compat = "apple,t8122-dcp",
     .disp_compat = "apple,t8122-display-subsystem",
     .marker = "apple,j613-25g83-mapping-handoff",
-    .optin = "asahi,t8122-dcp",
+    .optin = "aurora,t8122-dcp",
     .oslog_always = true,
     .describe = true,
     .adt_psreg = true,
@@ -403,13 +410,12 @@ static bool dcp25_selected(void *dt)
 }
 
 /*
- * T6031 (M3 Max J514C/J516C). The display block is T6030's moved to 0x3_8400_0000: dcp, dart-dcp
- * and dart-disp0 are checked against these addresses, both DARTs' DVA window against T6030's.
- * pmgr_disp_cpu is ps_disp_cpu of t6031-pmgr.dtsi; the display power state itself is read from
- * the PMGR devices /arm-io/dcp's ADT clock-gates name. Segments come from the ADT, as on T8122.
+ * T6031 (M3 Max: J514C, J516C; no board list, the ADT admits a board). The display block is
+ * T6030's moved to 0x3_8400_0000: dcp, dart-dcp and dart-disp0 are checked against these addresses,
+ * both DARTs' DVA window against T6030's. pmgr_disp_cpu is ps_disp_cpu of t6031-pmgr.dtsi; the
+ * display power state itself is read from the PMGR devices /arm-io/dcp's ADT clock-gates name.
+ * Segments come from the ADT, as on T8122.
  */
-static const char *const dcp_boards_t6031[] = {"apple,j514c", "apple,j516c", NULL};
-
 /*
  * T6031 (M3 Max J514C/J516C) DCP images by OS. The 14.7 arm keeps the long-standing unpinned
  * behaviour (any_uuid: the running ADT image is published); 27.2 (T603x high-core) pins the
@@ -424,15 +430,14 @@ static const struct dcp_soc dcp_soc_t6031 = {
     .name = "T6031",
     .chip = T6031,
     .compat = "apple,t6031",
-    .boards = dcp_boards_t6031,
-    .boards_desc = "J514C/J516C",
+    .boards_desc = "T6031",
     .dcp_compat = "apple,t6031-dcp",
     .disp_compat = "apple,t6031-display-subsystem",
     .marker = "apple,t6031-handoff",
-    .optin = "asahi,t6031-dcp",
+    .optin = "aurora,t6031-dcp",
     .oslog_always = true,
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .any_uuid = true,
     .log_streams = true,
     .fws = dcp_fws_t6031,
@@ -454,7 +459,7 @@ static const struct dcp_soc dcp_soc_t6031 = {
  * image). No T6034 27.2 image has been measured yet, so 27.2 has no row: there the handoff is a
  * dry run that leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses
  * the image could not undo it), until a measured 27.2 uuid is pinned. Armed by
- * chosen.asahi,t6034-dcp=1
+ * chosen.aurora,t6034-dcp=1
  * (dt_set_m3_defaults() sets it unless a config line set it); marker apple,t6034-handoff, and
  * the kernel device tree must use apple,t6034-dcp and apple,t6034-display-subsystem.
  */
@@ -470,45 +475,63 @@ static const struct dcp_soc dcp_soc_t6034 = {
     .dcp_compat = "apple,t6034-dcp",
     .disp_compat = "apple,t6034-display-subsystem",
     .marker = "apple,t6034-handoff",
-    .optin = "asahi,t6034-dcp",
+    .optin = "aurora,t6034-dcp",
     .oslog_always = true,
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .log_streams = true,
     .fws = dcp_fws_t6034,
     .nfws = ARRAY_SIZE(dcp_fws_t6034),
 };
 
 /*
- * T6041 display block of the M4 Pro (T6040, J616s), with the desktop 26.6.2 DCP firmware. The DCP
- * maps through dart-dcp SID 23 and the display and its piodma through dart-disp0 SIDs 0 and 16, of
- * 32 streams each (ADT sid, sid-count, l2-tt-N). The addresses are this ADT's, after the arm-io
- * ranges; segments and the display power state come from the ADT. The DCP image is not pinned:
- * the kernel accepts only the 26.6.2 firmware. No opt-in: nothing happens unless the device tree
- * describes this display block (dcp6_dt_describes()), and the display nodes stay disabled.
+ * The T6041 display block's DCP firmware rows, shared by the M4 Pro (T6040) and the M4 Max
+ * (T6041): both chips load the same DCP image for an OS release (26.6.2: 6CC9349E on the J616s and
+ * the J616C). Keyed by OS firmware: 26.6.2 leaves UUID selection to the kernel board record, while
+ * 27.2 (26B123) and 27.2.1 (26B131) pin the DCP image on dcp and dcpext and publish
+ * /arm-io/disp0's firmware clocks on dcp. Display nodes stay disabled.
  */
-static const char *const dcp_boards_t6041[] = {"apple,j616s", "apple,j614s", NULL};
+static const struct dcp_fw dcp_fws_t6041_block[] = {
+    {.os_fw = V26_6_2, .os_fw_name = "26.6.2", .any_uuid = true},
+    {.os_fw = V27_2,
+     .os_fw_name = "27.2",
+     .uuid = "964EDE5B-8F78-38C2-A727-519CC9F0AF27",
+     .disp0_clocks = true},
+#ifdef ESP_STAGE2
+    {.os_fw = V27_2,
+     .os_fw_name = "27.2",
+     .uuid = "71F140DC-F18D-31B3-9772-537A5CC8400D",
+     .disp0_clocks = true},
+#endif /* ESP_STAGE2 */
+};
 
+/*
+ * T6041 display block of the M4 Pro (T6040: J614s, J616s, J773s). The DCP maps through dart-dcp
+ * SID 23 and the display and its piodma through dart-disp0 SIDs 0 and 16, of 32 streams each (ADT
+ * sid, sid-count, l2-tt-N). The addresses are this ADT's, after the arm-io ranges; segments and
+ * the display power state come from the ADT. It runs the block's firmware rows,
+ * dcp_fws_t6041_block (26.6.2 unpinned, 27.2 pinned). No opt-in and no board list: nothing happens
+ * unless the ADT (dcp6_adt_describes()) and the device tree (dcp6_dt_describes()) describe this
+ * display block, and the display nodes stay disabled.
+ */
 static const struct dcp_soc dcp_soc_t6041 = {
     .name = "T6041",
     .chip = T6040,
     .compat = "apple,t6040",
-    .boards = dcp_boards_t6041,
-    .boards_desc = "J616s/J614s",
+    .boards_desc = "T6040",
     .dcp_compat = "apple,t6041-dcp",
     .disp_compat = "apple,display-subsystem",
     .marker = "apple,t6041-handoff",
     .adt_psreg = true,
-    .board_gate = true,
-    .any_uuid = true,
+    .chip_gate = true,
     .log_streams = true,
     .sids = true,
     .sid_dcp = 23,
     .sid_disp = 0,
     .sid_piodma = 16,
     .streams = 32,
-    .os_fw = V26_6_2,
-    .os_fw_name = "26.6.2",
+    .fws = dcp_fws_t6041_block,
+    .nfws = ARRAY_SIZE(dcp_fws_t6041_block),
     .coproc = 0x402e00000UL,
     .dart_dcp = 0x402340000UL,
     .dart_disp = 0x402300000UL,
@@ -517,43 +540,30 @@ static const struct dcp_soc dcp_soc_t6041 = {
 };
 
 /*
- * The same T6041 display block on the M4 Max itself (T6041, J616C and J614C). Their ADTs have the
- * J616s's addresses and streams: dcp at 0x402e00000 through dart-dcp SID 23, disp0 and its piodma
- * through dart-disp0 SIDs 0 and 16, of 32 streams each; the iop-dcp-nub segments come from the ADT
- * as on the J616s. Keyed by OS firmware: 26.6.2 leaves UUID selection to the kernel board record,
- * while 27.2 (26B123) pins the DCP image on dcp and dcpext and publishes /arm-io/disp0's firmware
- * clocks on dcp. Display nodes stay disabled.
+ * The same T6041 display block on the M4 Max itself (T6041: J616C, J614C, J575C; no board list).
+ * Their ADTs have the J616s's addresses and streams: dcp at 0x402e00000 through dart-dcp SID 23,
+ * disp0 and its piodma through dart-disp0 SIDs 0 and 16, of 32 streams each; the iop-dcp-nub
+ * segments come from the ADT as on the J616s. It runs the block's firmware rows,
+ * dcp_fws_t6041_block.
  */
-static const char *const dcp_boards_t6041_max[] = {"apple,j616c", "apple,j614c", "apple,j575c",
-                                                   NULL};
-
-static const struct dcp_fw dcp_fws_t6041_max[] = {
-    {.os_fw = V26_6_2, .os_fw_name = "26.6.2", .any_uuid = true},
-    {.os_fw = V27_2,
-     .os_fw_name = "27.2",
-     .uuid = "964EDE5B-8F78-38C2-A727-519CC9F0AF27",
-     .disp0_clocks = true},
-};
-
 static const struct dcp_soc dcp_soc_t6041_max = {
     .name = "T6041",
     .chip = T6041,
     .compat = "apple,t6041",
-    .boards = dcp_boards_t6041_max,
-    .boards_desc = "J616C/J614C/J575C",
+    .boards_desc = "T6041",
     .dcp_compat = "apple,t6041-dcp",
     .disp_compat = "apple,display-subsystem",
     .marker = "apple,t6041-handoff",
     .adt_psreg = true,
-    .board_gate = true,
+    .chip_gate = true,
     .log_streams = true,
     .sids = true,
     .sid_dcp = 23,
     .sid_disp = 0,
     .sid_piodma = 16,
     .streams = 32,
-    .fws = dcp_fws_t6041_max,
-    .nfws = ARRAY_SIZE(dcp_fws_t6041_max),
+    .fws = dcp_fws_t6041_block,
+    .nfws = ARRAY_SIZE(dcp_fws_t6041_block),
     .coproc = 0x402e00000UL,
     .dart_dcp = 0x402340000UL,
     .dart_disp = 0x402300000UL,
@@ -644,10 +654,20 @@ static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
     if (cur == V_UNKNOWN)
         return NULL;
     if (soc->fws) {
-        for (int i = 0; i < soc->nfws; i++)
-            if (soc->fws[i].os_fw != V_UNKNOWN && soc->fws[i].os_fw == cur)
-                return &soc->fws[i];
-        return NULL;
+        const struct dcp_fw *fallback = NULL;
+        int nub = adt_path_offset(adt, DCP6_NUB);
+        u32 len = 0;
+        const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+        for (int i = 0; i < soc->nfws; i++) {
+            const struct dcp_fw *fw = &soc->fws[i];
+            if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur)
+                continue;
+            if (!fallback)
+                fallback = fw;
+            if (fw->uuid && uuid && len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
+                return fw;
+        }
+        return fallback;
     }
     if (soc->os_fw == V_UNKNOWN || soc->os_fw != cur)
         return NULL;
@@ -1432,7 +1452,7 @@ static void dcp6_describe_panel(void)
  */
 static void dcp6_describe_pmp(void)
 {
-    static const char path[] = "/arm-io/pmp/iop-pmp-nub";
+    const char *path = "/arm-io/pmp/iop-pmp-nub";
 
     int chosen = adt_path_offset(adt, "/chosen");
     if (chosen >= 0) {
@@ -1440,6 +1460,11 @@ static void dcp6_describe_pmp(void)
         dcp6_describe_value(chosen, "/chosen", "dram-vendor-id", DCP6_PMP_VALUE);
     }
     int nub = adt_path_offset(adt, path);
+    if (nub < 0) {
+        nub = adt_path_offset(adt, "/arm-io/pmp0/iop-pmp0-nub");
+        if (nub >= 0)
+            path = "/arm-io/pmp0/iop-pmp0-nub";
+    }
     if (nub < 0) {
         dlog("ADT %s: absent\n", path);
         return;
@@ -1514,17 +1539,19 @@ static __attribute__((noinline)) void dcp6_describe(void)
 {
     static const char *const nodes[] = {
         "/arm-io/dcp",      "/arm-io/disp0", "/arm-io/dcpext", "/arm-io/dcpext0",
-        "/arm-io/dispext0", "/arm-io/pmp",   "/arm-io/smc",
+        "/arm-io/dispext0", "/arm-io/pmp",   "/arm-io/pmp0",   "/arm-io/smc",
     };
     static const char *const darts[] = {
         "/arm-io/dart-dcp",     "/arm-io/dart-disp0",    "/arm-io/dart-dcpext",
         "/arm-io/dart-dcpext0", "/arm-io/dart-dispext0", "/arm-io/dart-pmp",
+        "/arm-io/dart-pmp0",
     };
     static const char *const nubs[] = {
         DCP6_NUB,
         "/arm-io/dcpext/iop-dcpext-nub",
         "/arm-io/dcpext0/iop-dcpext0-nub",
         "/arm-io/pmp/iop-pmp-nub",
+        "/arm-io/pmp0/iop-pmp0-nub",
     };
 
     dlog("dry run: ADT description follows\n");
@@ -2299,6 +2326,18 @@ static int dcp6_alias_path(void *dt, const char *name, char *path, size_t len)
     return node;
 }
 
+/*
+ * A chip_gate SoC has no board list: a board is eligible when its ADT describes the display block
+ * the handoff reads (the DCP, its firmware nub and the display pipe). Every address, segment,
+ * stream and power state is then read from the ADT and checked by dcp6_check_hw() and the rest.
+ */
+static bool dcp6_adt_describes(void)
+{
+    return adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
+           adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub") >= 0 &&
+           adt_path_offset(adt, "/arm-io/disp0") >= 0;
+}
+
 /* No board list (.boards NULL): every board of the SoC, admitted by the ADT checks */
 static bool dcp6_board_ok(void *dt)
 {
@@ -2715,7 +2754,7 @@ static bool dcp6_armed(void *dt)
     if (optin)
         return !kboot_config_lost() && len == 2 && !strcmp(optin, "1");
     if (dcp6.fw && dcp6.fw->os_fw == V27_2)
-        return !kboot_config_lost() && !dcp6_optout(dt, "asahi,m3-defaults");
+        return !kboot_config_lost() && !dcp6_optout(dt, "aurora,m3-defaults");
     return false;
 }
 
@@ -2784,8 +2823,8 @@ static __attribute__((noinline)) void dcp6_handoff(void *dt)
  * only while the processor's CPU power domain is on; it never restarts or locks it. Every external
  * node stays disabled until a kernel that knows the markers enables it.
  *
- * Both processors are armed by the same /chosen flags: asahi,t6030-dcpext for memory only and
- * asahi,t6030-dispext for the display DART and its prerequisite memory. dcpext1 is handed off
+ * Both processors are armed by the same /chosen flags: aurora,t6030-dcpext for memory only and
+ * aurora,t6030-dispext for the display DART and its prerequisite memory. dcpext1 is handed off
  * only if the ADT has it and the device tree describes it (alias dcpext1); otherwise it is
  * skipped and nothing changes. Each
  * handoff is its own transaction, so a refused dcpext1 leaves dcpext0's in place.
@@ -2803,6 +2842,7 @@ struct dcpext6_inst {
     const char *adt_nub;  /* its iop nub */
     const char *adt_dart; /* ADT firmware DART (stream 5) */
     const char *adt_disp; /* ADT display DART (streams 0 and 4) */
+    const char *adt_pipe; /* ADT display pipe: display windows and clock IDs */
     const char *resv;     /* /reserved-memory name prefix of the data and heap segments */
     u64 coproc, dart;     /* processor and firmware DART registers */
     const char *dcp_path; /* device tree path of the processor */
@@ -2825,6 +2865,7 @@ static const struct dcpext6_inst dcpext6_insts[] = {
         .adt_nub = "/arm-io/dcpext0/iop-dcpext0-nub",
         .adt_dart = "/arm-io/dart-dcpext0",
         .adt_disp = "/arm-io/dart-dispext0",
+        .adt_pipe = "/arm-io/dispext0",
         .resv = "dcpext0",
         .coproc = 0x2d2c00000UL,
         .dart = 0x2d130c000UL,
@@ -2850,6 +2891,7 @@ static const struct dcpext6_inst dcpext6_insts[] = {
         .adt_nub = "/arm-io/dcpext1/iop-dcpext1-nub",
         .adt_dart = "/arm-io/dart-dcpext1",
         .adt_disp = "/arm-io/dart-dispext1",
+        .adt_pipe = "/arm-io/dispext1",
         .resv = "dcpext1",
         .coproc = 0x2d6c00000UL,
         .dart = 0x2d530c000UL,
@@ -2868,6 +2910,25 @@ static const struct dcpext6_inst dcpext6_insts[] = {
     },
 };
 
+#define DCPEXT6_DISP_WINDOWS 6
+
+/* The ADT display pipe supplies disp-0..5. Keep the coprocessor window from the kernel DT. */
+static int dcpext6_read_windows(const struct dcpext6_inst *inst, fdt64_t *reg)
+{
+    int trace[8];
+    if (adt_path_offset_trace(adt, inst->adt_pipe, trace) < 0)
+        bail("%s display pipe missing from ADT\n", inst->name);
+    for (int i = 0; i < DCPEXT6_DISP_WINDOWS; i++) {
+        u64 addr, size;
+        if (adt_get_reg(adt, trace, "reg", i, &addr, &size) || !addr || !size ||
+            (addr & (SZ_16K - 1)) || addr + size < addr)
+            bail("%s display window %d is missing or invalid\n", inst->name, i);
+        reg[2 * i] = cpu_to_fdt64(addr);
+        reg[2 * i + 1] = cpu_to_fdt64(size);
+    }
+    return 0;
+}
+
 static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
 {
     const char *alias = inst->alias;
@@ -2878,10 +2939,10 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
     if (node < 0 || dcp6_status_disabled(dt, node, alias) || dcp6_cells_2_2(dt, node, alias))
         return -1;
     int panel = fdt_path_offset(dt, "dcp");
-    if (panel < 0 || !fdt_getprop(dt, panel, dcp6.soc->marker, NULL))
+    int len;
+    const fdt32_t *ready = panel < 0 ? NULL : fdt_getprop(dt, panel, dcp6.soc->marker, &len);
+    if (!dcp6.fw || !dcp6.uuid[0] || !ready || len != sizeof(*ready) || fdt32_ld(ready) != 1)
         bail("%s needs the validated panel handoff first\n", inst->name);
-    if (chip_id != T6030 || os_firmware.version != V14_7)
-        return -1;
     if (fdt_getprop(dt, node, "memory-region", NULL) || fdt_getprop(dt, node, DCPEXT6_MARKER, NULL))
         bail("%s already has memory metadata\n", inst->name);
 
@@ -2890,9 +2951,7 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
         dcp6_check_iommu(dt, node, alias, DCP6_SID_DCP, base, DCP6_DART_VM_BASE,
                          DCP6_DART_VM_SIZE) < 0)
         return -1;
-    const fdt64_t *reg;
-    int len;
-    reg = fdt_getprop(dt, node, "reg", &len);
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
     if (dcp6_adt_reg(inst->adt_dcp, 0, &base) || base != inst->coproc || !reg || len < 16 ||
         fdt64_ld(reg) != base)
         bail("%s ASC address mismatch\n", inst->name);
@@ -2904,8 +2963,9 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
     const struct adt_segment_ranges *ranges = adt_getprop(adt, nub, "segment-ranges", &seglen);
     const char *names = adt_getprop(adt, nub, "segment-names", &nameslen);
     const char *uuid = adt_getprop(adt, nub, "uuid", &uuidlen);
-    if (nub < 0 || !ranges || seglen != DCPEXT6_SEGS * sizeof(*ranges) || !names || !uuid ||
-        uuidlen != sizeof(DCP6_UUID) || memcmp(uuid, DCP6_UUID, sizeof(DCP6_UUID)) ||
+    /* The external processor shares the validated panel image and its text reservation. */
+    if (!ranges || seglen != DCPEXT6_SEGS * sizeof(*ranges) || !names || !uuid ||
+        uuidlen != strlen(dcp6.uuid) + 1 || memcmp(uuid, dcp6.uuid, uuidlen) ||
         dcp6_adt_u32(nub, "pre-loaded", &loaded) || loaded != 1)
         bail("%s firmware metadata invalid\n", inst->name);
     if (!dcp6_seg_name_is(names, nameslen, 1, "__DATA") ||
@@ -2952,6 +3012,16 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
         segs[0].remap != dcp6.segs[dcp6.seg_text].remap)
         return -1;
 
+    fdt64_t disp_reg[2 * (1 + DCPEXT6_DISP_WINDOWS)];
+    struct dcp6_clocks clk;
+    if (dcp6.fw->dispext_resources) {
+        /* FDT properties are only 4-byte aligned. */
+        memcpy(disp_reg, (const u8 *)reg, 2 * sizeof(*reg));
+        if (!fdt64_ld(disp_reg + 1) || dcpext6_read_windows(inst, disp_reg + 2) ||
+            dcp6_read_clocks(adt_path_offset(adt, inst->adt_pipe), alias, &clk))
+            return -1;
+    }
+
     u32 owner = dcp6_phandle(dt, path);
     if (!owner)
         return -1;
@@ -2983,11 +3053,20 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
                                                      s->remap - DCP6_DART_VM_BASE, s->size))
             return -1;
     }
+    if (dcp6.fw->dispext_resources) {
+        static const char names[] = "coproc\0disp-0\0disp-1\0disp-2\0disp-3\0disp-4\0disp-5";
+        node = fdt_path_offset(dt, path);
+        if (node < 0 || fdt_setprop(dt, node, "reg", disp_reg, sizeof(disp_reg)) ||
+            fdt_setprop(dt, node, "reg-names", names, sizeof(names)) ||
+            dcp6_publish_clocks(dt, path, alias, &clk))
+            return -1;
+    }
+
     static const char mr_names[] = "asc-firmware\0dcp_data\0os_log\0heap";
     node = fdt_path_offset(dt, path);
     if (node < 0 || fdt_setprop(dt, node, "memory-region", mr, sizeof(mr)) ||
         fdt_setprop(dt, node, "memory-region-names", mr_names, sizeof(mr_names)) ||
-        fdt_setprop_string(dt, node, "apple,firmware-uuid", DCP6_UUID) ||
+        fdt_setprop_string(dt, node, "apple,firmware-uuid", dcp6.uuid) ||
         firmware_set_fdt(dt, node, "apple,firmware-version", dcp6_fw_release()) ||
         firmware_set_fdt(dt, node, "apple,firmware-compat", dcp6_fw_release()) ||
         fdt_setprop_u32(dt, node, DCPEXT6_MARKER, 1))
@@ -3052,8 +3131,8 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     int a = adt_path_offset(adt, adt_path);
     int ext = fdt_path_offset(dt, ext_path), len;
     const fdt32_t *ready = ext < 0 ? NULL : fdt_getprop(dt, ext, DCPEXT6_MARKER, &len);
-    if (chip_id != T6030 || os_firmware.version != V14_7 || a < 0 || ext < 0 || !ready ||
-        len != 4 || fdt32_ld(ready) != 1 || dcp6_status_disabled(dt, ext, inst->alias) ||
+    if (a < 0 || ext < 0 || !ready || len != 4 || fdt32_ld(ready) != 1 ||
+        dcp6_status_disabled(dt, ext, inst->alias) ||
         fdt_path_offset(dt, inst->dart_path) != -FDT_ERR_NOTFOUND ||
         fdt_path_offset(dt, inst->scanout_path) != -FDT_ERR_NOTFOUND)
         return -1;
@@ -3181,6 +3260,17 @@ static bool dcpext6_flag(void *dt, const char *name)
 {
     int chosen = fdt_path_offset(dt, "/chosen"), len = 0;
     const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, name, &len);
+    if (!opt && chosen >= 0 && !strncmp(name, "aurora,", 7)) {
+        /* LEGACY-ASAHI(2027-02-28): a device tree built before the rename names the flag asahi,<x>
+         */
+        char legacy[64];
+        size_t n = strlen(name + 7);
+        if (n + 7 <= sizeof(legacy)) {
+            memcpy(legacy, "asahi,", 6);
+            memcpy(legacy + 6, name + 7, n + 1);
+            opt = fdt_getprop(dt, chosen, legacy, &len);
+        }
+    }
     return opt && len == 2 && !memcmp(opt, "1", 2);
 }
 
@@ -3201,10 +3291,10 @@ static bool dcpext6_present(void *dt, const struct dcpext6_inst *inst)
 /* dcpext0, then dcpext1; each processor's memory handoff before its display DART handoff */
 static void dcpext6_handoffs(void *dt)
 {
-    bool disp = dcpext6_flag(dt, "asahi,t6030-dispext");
-    bool mem = disp || dcpext6_flag(dt, "asahi,t6030-dcpext");
+    bool disp = dcpext6_flag(dt, "aurora,t6030-dispext");
+    bool mem = disp || dcpext6_flag(dt, "aurora,t6030-dcpext");
 
-    if (!mem && !disp)
+    if ((!mem && !disp) || chip_id != T6030)
         return;
     for (size_t i = 0; i < ARRAY_SIZE(dcpext6_insts); i++) {
         const struct dcpext6_inst *inst = &dcpext6_insts[i];
@@ -3245,7 +3335,8 @@ static const struct t6041_ext t6041_exts[] = {
 };
 
 /*
- * J575c (Mac Studio): no panel. The internal DCP is never handed over: an older Stage 1 starts it,
+ * No panel (J575c Mac Studio; any T6040/T6041 board whose ADT /arm-io/disp0 is "external", as on
+ * every desktop and no laptop). The internal DCP is never handed over: an older Stage 1 starts it,
  * finds nothing connected and puts it to sleep, and a kernel has no panel to drive with it anyway.
  * The external processors are left as iBoot started them, so they are handed over on their own:
  * the first one's ADT __TEXT stands in for the panel's, and its reservation is made here instead
@@ -3253,7 +3344,10 @@ static const struct t6041_ext t6041_exts[] = {
  */
 static bool t6041_headless(void *dt)
 {
-    return dcp6.soc == &dcp_soc_t6041_max && !fdt_node_check_compatible(dt, 0, "apple,j575c");
+    (void)dt;
+    int disp = adt_path_offset(adt, "/arm-io/disp0");
+    return (dcp6.soc == &dcp_soc_t6041 || dcp6.soc == &dcp_soc_t6041_max) && disp >= 0 &&
+           adt_getprop(adt, disp, "external", NULL);
 }
 
 /*
@@ -5103,7 +5197,7 @@ static bool dcp6_dt_describes(void *dt)
  * maps to that table, rather than the beta's OS firmware numbers (27.2.98.1). Its row is built
  * into the ESP Stage 2 only: a Stage 1 booting Linux directly keeps the boot framebuffer on it.
  */
-static const struct fw_version_info t6050_fw_27_3 = {V27_3B, "27.3", {27, 3, 0}, 3, NULL};
+static const struct fw_version_info t6050_fw_27_3 = {V27_3B, "27.3", {27, 3, 0}, 3, ""};
 #endif
 
 static const struct {
@@ -5132,7 +5226,7 @@ static const struct {
 #define T6050_MBOX      0x8000 /* the ASC mailbox, from the coprocessor base */
 #define T6050_PATH      64
 #define T6050_ENGINES   8 /* dcpext0..7 */
-#define T6050_STATUS    "asahi,t6050-dcp-handoff"
+#define T6050_STATUS    "aurora,t6050-dcp-handoff"
 #define T6050_TCR_WANT  (DART_T8110_TCR_TRANSLATE | DART_T8110_TCR_FOUR_LEVEL)
 #define T6050_TCR_MASK  (T6050_TCR_WANT | DART_T8110_TCR_BYPASS_DART)
 /* Runs once per boot: size over speed, and out of .text into .rodata.xtext (AURA_XTEXT) */
@@ -5169,6 +5263,7 @@ static struct {
     bool ext;
     const struct fw_version_info *dcp_fw; /* the version the DCP nodes get */
     bool headless;                        /* no panel: t6050_headless_handoff() */
+    bool scanout;  /* the headless engine is the one this stage scanned out on */
     bool prewired; /* clocks and bandwidth scratch prewired: t6050_prewired() */
 } t6050;
 
@@ -5945,8 +6040,9 @@ static T6050_TEXT int t6050_publish(void *dt)
  * Headless, the device tree keeps what an engine's output needs disabled until that engine is
  * handed off. A Type-C route (typec-routes): the PHYs (phys) with their mailboxes and the
  * crossbars (mux-controls), each with its power domains, and the HPM each route's endpoint leads
- * to, with the bus it sits on. A fixed route (die 1's dcpext4, the HDMI port): the PHY with its
- * power domains, and the GPIO controllers of the converter's hotplug input and power enables.
+ * to, with the bus it sits on. A fixed route (the HDMI port: die 1's dcpext4, or J716s
+ * dcpext1): the PHY with its power domains, the crossbar if the engine names one, and the GPIO
+ * controllers of the converter's hotplug input and power enables.
  * The walk finds the first of them still disabled, or with `all` checks the whole route.
  */
 enum { T6050_ROUTE_DONE = DCP_TYPEC_ROUTE_DONE, T6050_ROUTE_BAD = DCP_TYPEC_ROUTE_BAD };
@@ -5963,9 +6059,10 @@ static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
     r = dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
     for (size_t i = 0; ep < 0 && r == T6050_ROUTE_DONE && i < ARRAY_SIZE(gpios); i++)
         r = dcp_typec_route_refs(dt, node, gpios[i], "#gpio-cells", 0, all);
+    if (r == T6050_ROUTE_DONE)
+        r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     if (ep < 0 || r != T6050_ROUTE_DONE)
         return r;
-    r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     for (int i = 0; r == T6050_ROUTE_DONE && i < len / 4; i++) {
         int phy = fdt_node_offset_by_phandle(dt, fdt32_ld(&phys[i]));
         const fdt32_t *n = phy < 0 ? NULL : fdt_getprop(dt, phy, "#phy-cells", NULL);
@@ -6169,7 +6266,11 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     int routes = kboot_dcp_typec_routes(dt, path[0], a);
     if (routes < 0)
         return -1;
-    if ((t6050.headless || routes) && t6050_route(dt, path[0], n))
+    /* The HDMI port's fixed route (its converter's hotplug input, no typec-routes) */
+    int self = kboot_fdt_path_exact(dt, path[0]);
+    bool fixed = fdt_getprop(dt, self, "hdmi-hpd-gpios", NULL) &&
+                 fdt_subnode_offset(dt, self, "typec-routes") < 0;
+    if ((t6050.headless || routes || fixed) && t6050_route(dt, path[0], n))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
@@ -6563,8 +6664,7 @@ static T6050_TEXT void t6050_ext_version(void *dt)
     t6050_ext_reject(dt);
 
     if (fw->version == V_UNKNOWN || !fw->num_length) {
-        dlog("firmware %s is unknown: the external engines keep the tree's version\n",
-             fw->string ? fw->string : "");
+        dlog("firmware %s is unknown: the external engines keep the tree's version\n", fw->string);
         return;
     }
     while ((at = fdt_node_offset_by_compatible(dt, at, "apple,t6050-dcpext")) >= 0) {
@@ -6648,7 +6748,8 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
  * that image too.
  *
  * The board is chosen by that property, not by name: this returns the engine whose display DART
- * (by the ADT's dart-dispextN) is the display subsystem's only one, or -1.
+ * (by the ADT's dart-dispextN) is the display subsystem's only one, or -1. An engine this stage
+ * scanned out on itself comes first (t6050_scanout_engine()).
  */
 static T6050_TEXT int t6050_headless_engine(void *dt)
 {
@@ -6669,6 +6770,77 @@ static T6050_TEXT int t6050_headless_engine(void *dt)
             return n;
     }
     return -1;
+}
+
+/* The ADT path of the DCP this stage's own modeset scanned out on (dt_set_display_scanout()) */
+static const char *t6050_scanout_dcp;
+
+void dt_set_display_scanout(const char *adt_dcp)
+{
+    t6050_scanout_dcp = adt_dcp;
+}
+
+/*
+ * The external engine this stage's own completed modeset scanned out on (the HDMI port's
+ * engine, display_route.h), or -1. It takes the boot framebuffer over whichever engine's display
+ * DART the device tree gave the display subsystem when the two differ. On the J775c they are the
+ * same engine: the HDMI route takes dcpext0, whose display DART the tree gives the subsystem.
+ */
+static T6050_TEXT int t6050_scanout_engine(void)
+{
+    char a[24];
+
+    if (!t6050_scanout_dcp)
+        return -1;
+    for (int n = 0; n < T6050_ENGINES; n++) {
+        snprintf(a, sizeof(a), "/arm-io/dcpext%d", n);
+        if (!strcmp(a, t6050_scanout_dcp))
+            return n;
+    }
+    return -1;
+}
+
+/*
+ * The scanout engine's display DART (ADT dart-dispextN) in the display subsystem's iommus, added
+ * with stream 0 when the device tree gave the subsystem another engine's, so that the subsystem's
+ * DMA view is the pipe that scans the framebuffer out.
+ */
+static T6050_TEXT int t6050_scanout_iommu(void *dt, int engine)
+{
+    char a[40];
+    u64 base;
+    int len = 0;
+
+    snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", engine);
+    int disp = kboot_fdt_path_exact(dt, t6050.path[T6050_DISP]);
+    int dart = t6050_adt_reg(a, 0, &base, NULL) ? -1 : t6050_node_at(dt, "apple,t8110-dart", base);
+    u32 ph = dart < 0 ? 0 : fdt_get_phandle(dt, dart);
+    const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", &len);
+    if (!ph || !io || len % 8)
+        bail("dcpext%d: no %s node, or no display subsystem iommus\n", engine, a);
+    for (int i = 0; i < len / 4; i += 2)
+        if (fdt32_ld(&io[i]) == ph)
+            return 0;
+    fdt32_t add[2] = {cpu_to_fdt32(ph), 0};
+    if (fdt_appendprop(dt, disp, "iommus", add, sizeof(add)))
+        return -1;
+    dlog("dcpext%d: its display DART added to the display subsystem\n", engine);
+    return 0;
+}
+
+/* The boot framebuffer's simple-framebuffer node names the engine that scans it out */
+static T6050_TEXT int t6050_scanout_simplefb(void *dt, int node)
+{
+    char path[48];
+    u32 ph = fdt_get_phandle(dt, node);
+
+    if (!ph && (fdt_generate_phandle(dt, &ph) || fdt_setprop_u32(dt, node, "phandle", ph)))
+        return -1;
+    snprintf(path, sizeof(path), "/chosen/framebuffer@%lx", kboot_fb_base());
+    int fb = kboot_fdt_path_exact(dt, path);
+    if (fb < 0 || fdt_node_check_compatible(dt, fb, "simple-framebuffer"))
+        bail("no %s simple-framebuffer\n", path);
+    return fdt_setprop_u32(dt, fb, "display", ph);
 }
 
 /* The display subsystem, that engine's image, /vram: the engine */
@@ -6693,6 +6865,9 @@ static T6050_TEXT int t6050_headless_check(void *dt, int engine, u64 *vram, u64 
 
     if (t6050_check_vram(vram, vram_size) || dcp6_resv_conflict(dt, *vram, *vram_size, "/vram"))
         bail("no /vram holding the boot framebuffer\n");
+    /* As on the internal path (t6050_check_adt()): the framebuffer stays out of the OS's RAM */
+    if (dcp6_overlaps(*vram, *vram_size, cur_boot_args.phys_base, cur_boot_args.mem_size))
+        bail("/vram 0x%lx+0x%lx lies in the OS's RAM\n", *vram, *vram_size);
     return engine;
 }
 
@@ -6716,18 +6891,22 @@ static T6050_TEXT int t6050_headless_publish(void *dt, int engine, u64 vram, u64
             fdt_setprop(dt, kboot_fdt_path_exact(dt, users[i]), "memory-region-names",
                         "framebuffer", sizeof("framebuffer")))
             return -1;
+    if (t6050.scanout && (t6050_scanout_iommu(dt, engine) ||
+                          t6050_scanout_simplefb(dt, kboot_fdt_path_exact(dt, path))))
+        return -1;
     if (t6050_setprop(dt, T6050_DISP, "status", "okay", sizeof("okay")))
         return -1;
     return t6050_setprop(dt, -1, T6050_STATUS, "published", sizeof("published"));
 }
 
 /* Any failure leaves every display node disabled: the boot framebuffer keeps the display */
-static T6050_TEXT void t6050_headless_handoff(void *dt, int engine)
+static T6050_TEXT void t6050_headless_handoff(void *dt, int engine, bool scanout)
 {
     u64 vram, vram_size;
 
     memset(&t6050, 0, sizeof(t6050));
     t6050.headless = true;
+    t6050.scanout = scanout;
     engine = t6050_headless_check(dt, engine, &vram, &vram_size);
     void *scratch = engine < 0 ? NULL : dcp6_scratch(dt);
     if (scratch && (t6050_ext_one(scratch, engine) ||
@@ -6769,8 +6948,10 @@ int dt_set_display_handoff(void *dt)
         int engine;
         if (fdt_get_alias(dt, "dcp") && fdt_get_alias(dt, "disp0"))
             t6050_handoff(dt, false);
+        else if ((engine = t6050_scanout_engine()) >= 0)
+            t6050_headless_handoff(dt, engine, true);
         else if ((engine = t6050_headless_engine(dt)) >= 0)
-            t6050_headless_handoff(dt, engine);
+            t6050_headless_handoff(dt, engine, false);
         else if (t6050_prewired(dt))
             t6050_handoff(dt, true);
         else
@@ -6781,9 +6962,12 @@ int dt_set_display_handoff(void *dt)
 
     dcp6.fw = dcp6_select_fw(dcp6.soc);
 
-    if (dcp6.soc->board_gate && (chip_id != dcp6.soc->chip ||
-                                 ((!dcp6.fw || dcp6.fw->os_fw != V27_2) && !dcp6_board_ok(dt)))) {
+    if (dcp6.soc->chip_gate && chip_id != dcp6.soc->chip) {
         dlog("not a %s (chip 0x%x): nothing done\n", dcp6.soc->boards_desc, chip_id);
+        return 0;
+    }
+    if (dcp6.soc->chip_gate && !dcp6_adt_describes()) {
+        dlog("the ADT has no /arm-io/dcp, iop-dcp-nub or disp0: nothing done\n");
         return 0;
     }
 

@@ -577,7 +577,7 @@ static int fdt_set_aux_opp(void *dt, int gpu, const char *prop, const struct aux
  *   register (drm/asahi only accepts apple,firmware-compat = <14 8 3> for G15),
  * - length/range checks every ADT input (ADT_GETPROP copies only an exact-sized property),
  * - touches no GPU hardware and leaves the node disabled unless boot.bin carries the opt-in config
- *   line chosen.asahi,t6030-gpu=1 (aura cannot tell which kernel will boot, so this is per
+ *   line chosen.aurora,t6030-gpu=1 (aura cannot tell which kernel will boot, so this is per
  *   boot.bin); without it, it only runs and logs the firmware/ADT/DT checks (dry run),
  * - runs the ID/core-mask register and leakage fuse reads under an exception guard that also
  *   catches asynchronous SErrors (the PMGR power-on is unguarded, as everywhere else in aura; a
@@ -1132,14 +1132,14 @@ static void calc_power_t6030(u32 count, const struct perf_state *core, float lea
  * - field A, 14 bits: bits 31:29 of word 0 are its low 3 bits, bits 10:0 of word 1 its high 11;
  * - field B, 10 bits: bits 20:11 of word 1.
  * The other bits are not used. The values are 2 x (A + 1) and B + 1. Both are logged and
- * exported to the kernel as /chosen/asahi,t8122-gpu-leak-fuse (two IEEE-754 single cells, in that
- * order). The GPU setup keeps G15G_STANDIN_LEAK unless chosen.asahi,t8122-gpu-fuse-leakage=1
+ * exported to the kernel as /chosen/aurora,t8122-gpu-leak-fuse (two IEEE-754 single cells, in that
+ * order). The GPU setup keeps G15G_STANDIN_LEAK unless chosen.aurora,t8122-gpu-fuse-leakage=1
  * asks it to use the first value instead, as g15s_read_leak() uses the T6030 fuse.
  */
 #define T8122_LEAK_FUSE_WORD0 0x2e42c8128UL
 #define T8122_LEAK_FUSE_WORD1 0x2e42c812cUL
-#define T8122_LEAK_FUSE_PROP  "asahi,t8122-gpu-leak-fuse"
-#define T8122_LEAK_FUSE_OPTIN "asahi,t8122-gpu-fuse-leakage"
+#define T8122_LEAK_FUSE_PROP  "aurora,t8122-gpu-leak-fuse"
+#define T8122_LEAK_FUSE_OPTIN "aurora,t8122-gpu-fuse-leakage"
 
 struct t8122_leak_fuse {
     u32 field_a, field_b;
@@ -1360,7 +1360,7 @@ static int g15_set_float_array(void *dt, const char *name, float val, int count)
 
 /*
  * The CS and AFR leakage have no G15C source: 0 stands in, as for the SRAM leakage, and is listed
- * in asahi,t6031-gpu-standin with the other stand-ins.
+ * in aurora,t6031-gpu-standin with the other stand-ins.
  */
 #define G15C_STANDIN_AUX_LEAK 0.0f
 
@@ -1382,9 +1382,13 @@ static int g15_set_standins(void *dt, const struct g15_soc *soc)
     static const char list[] = "apple,core-leak-coef\0apple,sram-leak-coef\0apple,cs-leak-coef\0"
                                "apple,afr-leak-coef\0opp-microwatt";
     int gpu = fdt_path_offset(dt, "gpu");
-    const char *prop = soc->chip == T6034 ? "asahi,t6034-gpu-standin" : "asahi,t6031-gpu-standin";
+    const char *prop = soc->chip == T6034 ? "aurora,t6034-gpu-standin" : "aurora,t6031-gpu-standin";
     if (gpu < 0 || fdt_setprop(dt, gpu, prop, list, sizeof(list)))
         bail("FDT: GPU: failed to set %s\n", prop);
+    /* LEGACY-ASAHI(2027-02-28): keep pre-rename standin property for existing diagnostics */
+    const char *legacy = soc->chip == T6034 ? "asahi,t6034-gpu-standin" : "asahi,t6031-gpu-standin";
+    if (fdt_setprop(dt, gpu, legacy, list, sizeof(list)))
+        printf("FDT: GPU: legacy alias %s skipped: device tree full\n", legacy);
     return 0;
 }
 
@@ -1431,53 +1435,57 @@ static int g15_set_status(void *dt, const char *path, const char *status)
  * - apple,min-sram-microvolt, the lowest SRAM voltage of the ADT pstates,
  * - apple,idleoff-standby-timer, only when the ADT has gpu-idleoff-standby-timer.
  */
-static const struct {
-    const char *adt;
-    const char *dt;
-} g15_power_props[] = {
-    {"gpu-perf-base-pstate", "apple,perf-base-pstate"},
-    {"gpu-avg-power-filter-tc-ms", "apple,avg-power-filter-tc-ms"},
-    {"gpu-avg-power-ki-only", "apple,avg-power-ki-only"},
-    {"gpu-avg-power-kp", "apple,avg-power-kp"},
-    {"gpu-avg-power-min-duty-cycle", "apple,avg-power-min-duty-cycle"},
-    {"gpu-avg-power-target-filter-tc", "apple,avg-power-target-filter-tc"},
-    {"gpu-fast-die0-integral-gain", "apple,fast-die0-integral-gain"},
-    {"gpu-fast-die0-proportional-gain", "apple,fast-die0-proportional-gain"},
-    {"gpu-perf-boost-ce-step", "apple,perf-boost-ce-step"},
-    {"gpu-perf-boost-min-util", "apple,perf-boost-min-util"},
-    {"gpu-perf-filter-drop-threshold", "apple,perf-filter-drop-threshold"},
-    {"gpu-perf-filter-time-constant", "apple,perf-filter-time-constant"},
-    {"gpu-perf-filter-time-constant2", "apple,perf-filter-time-constant2"},
-    {"gpu-perf-integral-gain", "apple,perf-integral-gain"},
-    {"gpu-perf-integral-gain2", "apple,perf-integral-gain2"},
-    {"gpu-perf-integral-min-clamp", "apple,perf-integral-min-clamp"},
-    {"gpu-perf-proportional-gain", "apple,perf-proportional-gain"},
-    {"gpu-perf-proportional-gain2", "apple,perf-proportional-gain2"},
-    {"gpu-perf-tgt-utilization", "apple,perf-tgt-utilization"},
-    {"gpu-power-sample-period", "apple,power-sample-period"},
-    {"gpu-ppm-filter-time-constant-ms", "apple,ppm-filter-time-constant-ms"},
-    {"gpu-ppm-ki", "apple,ppm-ki"},
-    {"gpu-ppm-kp", "apple,ppm-kp"},
-    {"gpu-pwr-filter-time-constant", "apple,pwr-filter-time-constant"},
-    {"gpu-pwr-integral-gain", "apple,pwr-integral-gain"},
-    {"gpu-pwr-integral-min-clamp", "apple,pwr-integral-min-clamp"},
-    {"gpu-pwr-min-duty-cycle", "apple,pwr-min-duty-cycle"},
-    {"gpu-pwr-proportional-gain", "apple,pwr-proportional-gain"},
-    {"gpu-pwr-sample-period-aic-clks", "apple,pwr-sample-period-aic-clks"},
-    {"gpu-se-engagement-criteria", "apple,se-engagement-criteria"},
-    {"gpu-se-filter-time-constant", "apple,se-filter-time-constant"},
-    {"gpu-se-filter-time-constant-1", "apple,se-filter-time-constant-1"},
-    {"gpu-se-inactive-threshold", "apple,se-inactive-threshold"},
-    {"gpu-se-ki", "apple,se-ki"},
-    {"gpu-se-ki-1", "apple,se-ki-1"},
-    {"gpu-se-kp", "apple,se-kp"},
-    {"gpu-se-kp-1", "apple,se-kp-1"},
-    {"gpu-se-reset-criteria", "apple,se-reset-criteria"},
-    {"gpu-se-tgt", "apple,se-target"},
-};
+#define G15_POWER_PROP_COUNT 39
+/* Suffixes after "gpu-" (ADT) and "apple," (DT); "se-tgt" maps to "apple,se-target". */
+static const char g15_power_props[] = "perf-base-pstate\0"
+                                      "avg-power-filter-tc-ms\0"
+                                      "avg-power-ki-only\0"
+                                      "avg-power-kp\0"
+                                      "avg-power-min-duty-cycle\0"
+                                      "avg-power-target-filter-tc\0"
+                                      "fast-die0-integral-gain\0"
+                                      "fast-die0-proportional-gain\0"
+                                      "perf-boost-ce-step\0"
+                                      "perf-boost-min-util\0"
+                                      "perf-filter-drop-threshold\0"
+                                      "perf-filter-time-constant\0"
+                                      "perf-filter-time-constant2\0"
+                                      "perf-integral-gain\0"
+                                      "perf-integral-gain2\0"
+                                      "perf-integral-min-clamp\0"
+                                      "perf-proportional-gain\0"
+                                      "perf-proportional-gain2\0"
+                                      "perf-tgt-utilization\0"
+                                      "power-sample-period\0"
+                                      "ppm-filter-time-constant-ms\0"
+                                      "ppm-ki\0"
+                                      "ppm-kp\0"
+                                      "pwr-filter-time-constant\0"
+                                      "pwr-integral-gain\0"
+                                      "pwr-integral-min-clamp\0"
+                                      "pwr-min-duty-cycle\0"
+                                      "pwr-proportional-gain\0"
+                                      "pwr-sample-period-aic-clks\0"
+                                      "se-engagement-criteria\0"
+                                      "se-filter-time-constant\0"
+                                      "se-filter-time-constant-1\0"
+                                      "se-inactive-threshold\0"
+                                      "se-ki\0"
+                                      "se-ki-1\0"
+                                      "se-kp\0"
+                                      "se-kp-1\0"
+                                      "se-reset-criteria\0"
+                                      "se-tgt\0";
+
+static void g15_power_prop_name(const char *prefix, const char *suffix, char *out, size_t len)
+{
+    if (prefix[0] == 'a' && !strcmp(suffix, "se-tgt"))
+        suffix = "se-target";
+    snprintf(out, len, "%s%s", prefix, suffix);
+}
 
 struct g15_power_values {
-    u32 val[ARRAY_SIZE(g15_power_props)];
+    u32 val[G15_POWER_PROP_COUNT];
     u32 fast_die_mask;
     u32 min_sram_uv;
     bool have_idleoff;
@@ -1491,9 +1499,13 @@ struct g15_power_values {
 static int g15_get_power_props(int sgx, u32 count, u32 table_count, const struct perf_state *core,
                                struct g15_power_values *pv)
 {
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props); i++)
-        if (g15_adt_u32(sgx, g15_power_props[i].adt, &pv->val[i]))
-            bail("ADT: GPU: missing or invalid %s\n", g15_power_props[i].adt);
+    size_t idx = 0;
+    for (const char *suf = g15_power_props; *suf; suf += strlen(suf) + 1, idx++) {
+        char name[48];
+        g15_power_prop_name("gpu-", suf, name, sizeof(name));
+        if (g15_adt_u32(sgx, name, &pv->val[idx]))
+            bail("ADT: GPU: missing or invalid %s\n", name);
+    }
 
     if (g15_adt_u32(sgx, "gpu-fast-die0-sensor-mask", &pv->fast_die_mask))
         bail("ADT: GPU: missing or invalid gpu-fast-die0-sensor-mask\n");
@@ -1540,7 +1552,7 @@ static int g15_get_power_props(int sgx, u32 count, u32 table_count, const struct
 
     printf("ADT: GPU: %u power-management values, fast-die sensor mask 0x%x, SRAM floor %u mV, "
            "idle-off standby timer %s\n",
-           (u32)ARRAY_SIZE(g15_power_props), pv->fast_die_mask, min_mv,
+           (u32)G15_POWER_PROP_COUNT, pv->fast_die_mask, min_mv,
            pv->have_idleoff ? "present" : "absent (kernel default)");
     return 0;
 }
@@ -1552,8 +1564,12 @@ static int g15_set_power_props(void *dt, const struct g15_power_values *pv)
         bail("FDT: GPU: gpu alias lost\n");
 
     int err = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(g15_power_props) && !err; i++)
-        err = fdt_setprop_u32(dt, gpu, g15_power_props[i].dt, pv->val[i]);
+    size_t idx = 0;
+    for (const char *suf = g15_power_props; *suf && !err; suf += strlen(suf) + 1, idx++) {
+        char name[48];
+        g15_power_prop_name("apple,", suf, name, sizeof(name));
+        err = fdt_setprop_u32(dt, gpu, name, pv->val[idx]);
+    }
     if (!err)
         err = fdt_setprop_u64(dt, gpu, "apple,fast-die0-sensor-mask", pv->fast_die_mask);
     if (!err)
@@ -1564,7 +1580,7 @@ static int g15_set_power_props(void *dt, const struct g15_power_values *pv)
         bail("FDT: GPU: failed to add the power-management properties (%d)\n", err);
 
     printf("FDT: GPU: %u power-management properties added from the ADT\n",
-           (u32)ARRAY_SIZE(g15_power_props) + 2 + pv->have_idleoff);
+           (u32)G15_POWER_PROP_COUNT + 2 + pv->have_idleoff);
     return 0;
 }
 
@@ -2045,7 +2061,7 @@ static const struct g15_soc g15_soc_t6030 = {
     .name = "T6030",
     .gpu_name = "G15S",
     .compatible = "apple,agx-t6030",
-    .optin = "asahi,t6030-gpu",
+    .optin = "aurora,t6030-gpu",
     .id_gen = G15S_ID_GEN,
     .id_variant = G15S_ID_VARIANT,
     .cores_per_cluster = G15S_CORES_PER_CLUSTER,
@@ -2061,7 +2077,7 @@ static const struct g15_soc g15_soc_t8122 = {
     .name = "T8122",
     .gpu_name = "G15G",
     .compatible = "apple,agx-t8122",
-    .optin = "asahi,t8122-gpu",
+    .optin = "aurora,t8122-gpu",
     .id_gen = 7,     // drm/asahi hw/agx3.rs T8122: family 7
     .id_variant = 2, // variant 2 = G
     .dies = 1,
@@ -2071,8 +2087,8 @@ static const struct g15_soc g15_soc_t8122 = {
 };
 
 /*
- * The T8122 experiment, armed by chosen.asahi,t8122-gpu=1 together with
- * chosen.asahi,t8122-gpu-power-standin=1: g15_soc_t8122, plus the experimental G15G firmware
+ * The T8122 experiment, armed by chosen.aurora,t8122-gpu=1 together with
+ * chosen.aurora,t8122-gpu-power-standin=1: g15_soc_t8122, plus the experimental G15G firmware
  * image, the stand-in leakage and power model, and the ADT's power-management values on the gpu
  * node (drm/asahi takes them from the boot loader on T8122).
  */
@@ -2081,7 +2097,7 @@ static const struct g15_soc g15_soc_t8122_standin = {
     .name = "T8122",
     .gpu_name = "G15G",
     .compatible = "apple,agx-t8122",
-    .optin = "asahi,t8122-gpu",
+    .optin = "aurora,t8122-gpu",
     .id_gen = 7,
     .id_variant = 2,
     .dies = 1,
@@ -2095,7 +2111,7 @@ static const struct g15_soc g15_soc_t8122_standin = {
 };
 
 /*
- * T6031 (M3 Max, G15C), J514C/J516C only, requires chosen.asahi,t6031-gpu=1. Defaults supply
+ * T6031 (M3 Max, G15C), J514C/J516C only, requires chosen.aurora,t6031-gpu=1. Defaults supply
  * it on the J516C only; an explicit config line always wins.
  * This is the J613 14.x setup with T6031 values, with these differences.
  * - The identity, topology and core masks come from the bounded powered identity read that runs
@@ -2108,7 +2124,7 @@ static const struct g15_soc g15_soc_t8122_standin = {
  *   domains (g15_set_csafr()).
  * - No G15C leakage source and no G15C power model: the T8122 stand-in leakage for every cluster,
  *   0 for the SRAM, CS and AFR leakage, and the G15S model for the OPP powers, all listed in
- *   asahi,t6031-gpu-standin. They do not limit clocks; the kernel's performance-state cap does.
+ *   aurora,t6031-gpu-standin. They do not limit clocks; the kernel's performance-state cap does.
  */
 #define G15C_STANDIN_LEAK G15G_STANDIN_LEAK
 
@@ -2135,7 +2151,7 @@ static const struct g15_soc g15_soc_t6031 = {
     .name = "T6031",
     .gpu_name = "G15C",
     .compatible = "apple,agx-t6031",
-    .optin = "asahi,t6031-gpu",
+    .optin = "aurora,t6031-gpu",
     .id_gen = 7,
     .id_variant = 4, // drm/asahi hw/agx3.rs T6031: family 7, variant 4 = C
     .cores_per_cluster = T6031_CORES_PER_CLUSTER,
@@ -2160,7 +2176,7 @@ static const struct g15_soc g15_soc_t6034 = {
     .name = "T6034",
     .gpu_name = "G15C",
     .compatible = "apple,agx-t6034",
-    .optin = "asahi,t6034-gpu",
+    .optin = "aurora,t6034-gpu",
     .id_gen = 7,
     .id_variant = 4, // drm/asahi hw/agx3.rs T6031: family 7, variant 4 = C
     .cores_per_cluster = T6031_CORES_PER_CLUSTER,
@@ -2181,12 +2197,8 @@ static const struct g15_soc g15_soc_t6034 = {
 static const struct fw_version_info *g15_g15c_fw;
 static struct t8122_powered_identity g15_g15c_id;
 
-/*
- * G15C: the identity of the bounded probe that ran before this setup, instead of g15_read_hw()'s
- * power-on and reads. The device tree's GPU windows must still be the ADT's.
- */
-static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core_count,
-                         u32 *clusters_out, u32 *enabled_cores, float *leak)
+/* The device tree's GPU windows are the ADT's, and the bounded identity probe passed. */
+static AURA_XTEXT int g15_probed_check(void *dt, int gpu, const struct g15_soc *soc)
 {
     int sgx_path[8], asc_path[8];
     u64 sgx_base, asc_base, dt_sgx, dt_asc;
@@ -2204,6 +2216,18 @@ static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core
     if (g15_g15c_id.result != T8122_ID_PASS)
         bail("FDT: GPU: %s powered identity result %u, not 1 (pass): GPU node not filled\n",
              soc->name, g15_g15c_id.result);
+    return 0;
+}
+
+/*
+ * G15C: the identity of the bounded probe that ran before this setup, instead of g15_read_hw()'s
+ * power-on and reads. The device tree's GPU windows must still be the ADT's.
+ */
+static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core_count,
+                         u32 *clusters_out, u32 *enabled_cores, float *leak)
+{
+    if (g15_probed_check(dt, gpu, soc))
+        return -1;
 
     *clusters_out = soc->clusters;
     *enabled_cores = t6031_core_counts(&g15_g15c_id, core_count);
@@ -2212,6 +2236,13 @@ static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core
         printf("%d ", core_count[i]);
     printf("\n");
     return soc->read_leak(soc, leak);
+}
+
+/* kboot_gpu26.c's T6031 target: what must hold before the 27.2 handoff enables the GPU */
+int dt_gpu_t6031_27_check(void *dt)
+{
+    int gpu = fdt_path_offset(dt, "gpu");
+    return gpu < 0 ? -1 : g15_probed_check(dt, gpu, &g15_soc_t6031);
 }
 
 /*
@@ -2350,7 +2381,7 @@ int dt_gpu_t6030_27_calibrate(void *dt)
     int chosen = fdt_path_offset(dt, "/chosen"), len;
     const char *intent = chosen < 0 ? NULL : fdt_getprop(dt, chosen, g15_soc_t6030.optin, &len);
     if (!intent && chosen >= 0)
-        intent = fdt_getprop(dt, chosen, "asahi,m3-defaults", &len);
+        intent = fdt_getprop(dt, chosen, "aurora,m3-defaults", &len);
     if (intent && (len != 2 || intent[0] != '1' || intent[1]))
         bail("FDT: GPU: T6030 27.2: GPU disabled by chosen config\n");
     return dt_gpu_g15_calibrate(dt, &g15_soc_t6030);
@@ -2600,7 +2631,7 @@ static int dt_set_gpu_g15(void *dt, const struct g15_soc *soc)
      * Explicit opt-in before any GPU hardware access. aura cannot tell which kernel GRUB will boot,
      * so without it the power-on and GPU register reads would run for every kernel, the default one
      * included. The opt-in is a config line appended to boot.bin (update-aura copies chosen.* lines
-     * from /etc/aura.conf):  chosen.asahi,t6030-gpu=1 (chosen.asahi,t8122-gpu=1 on T8122)
+     * from /etc/aura.conf):  chosen.aurora,t6030-gpu=1 (chosen.aurora,t8122-gpu=1 on T8122)
      * Without it this is a dry run: the firmware identification (DRAM reads only) and all ADT/DT
      * checks run and are logged, then the gpu node is left disabled. T6031 also
      * requires its switch before its powered identity probe. The M3 switches of the boards
@@ -2641,7 +2672,7 @@ static int dt_set_gpu_t8122(void *dt);
  * in the T8122 die's own fuse block at a fixed address, so every Mac built on this chip (the M3
  * Airs J613/J615, the 14" MacBook Pro J504, the iMacs J433/J434) has them; nothing about them is
  * a board's. It changes nothing else: the GPU setup uses them only with
- * chosen.asahi,t8122-gpu-fuse-leakage=1. A fault or a full device tree is logged, and the boot
+ * chosen.aurora,t8122-gpu-fuse-leakage=1. A fault or a full device tree is logged, and the boot
  * goes on without the property.
  */
 static void t8122_leak_fuse_export(void *dt)
@@ -2679,29 +2710,29 @@ static void t8122_leak_fuse_export(void *dt)
 }
 
 /*
- * T8122: the GPU setup runs only with chosen.asahi,t8122-gpu=1; there is no dry run on a default
+ * T8122: the GPU setup runs only with chosen.aurora,t8122-gpu=1; there is no dry run on a default
  * boot. Without it, the reservation-only diagnostic (dt_set_gpu_t8122()) runs if it is opted in.
- * With chosen.asahi,t8122-gpu-power-standin=1 as well, the setup is the stand-in experiment
+ * With chosen.aurora,t8122-gpu-power-standin=1 as well, the setup is the stand-in experiment
  * (g15_soc_t8122_standin); on its own that line is only logged as ignored.
  */
 static int dt_set_gpu_t8122_select(void *dt)
 {
     t8122_leak_fuse_export(dt);
 
-    bool standin = g15_optin(dt, "asahi,t8122-gpu-power-standin");
+    bool standin = g15_optin(dt, "aurora,t8122-gpu-power-standin");
 
     if (!g15_optin(dt, g15_soc_t8122.optin)) {
         if (standin)
-            printf("FDT: GPU: asahi,t8122-gpu-power-standin ignored: it needs "
-                   "chosen.asahi,t8122-gpu=1\n");
+            printf("FDT: GPU: aurora,t8122-gpu-power-standin ignored: it needs "
+                   "chosen.aurora,t8122-gpu=1\n");
         return dt_set_gpu_t8122(dt);
     }
 
-    if (g15_optin(dt, "asahi,t8122-gpu-handoff-diag"))
-        printf("FDT: GPU: asahi,t8122-gpu-handoff-diag ignored: chosen.asahi,t8122-gpu=1 runs "
+    if (g15_optin(dt, "aurora,t8122-gpu-handoff-diag"))
+        printf("FDT: GPU: aurora,t8122-gpu-handoff-diag ignored: chosen.aurora,t8122-gpu=1 runs "
                "the GPU setup\n");
     if (standin) {
-        printf("FDT: GPU: T8122 experiment armed (chosen.asahi,t8122-gpu-power-standin=1): "
+        printf("FDT: GPU: T8122 experiment armed (chosen.aurora,t8122-gpu-power-standin=1): "
                "experimental G15G firmware image, stand-in power model\n");
         return dt_set_gpu_g15(dt, &g15_soc_t8122_standin);
     }
@@ -2740,13 +2771,13 @@ static int t8122_identity_power_disable(void *context)
 
 /*
  * T6031: the bounded powered identity read, on a J514C or J516C booted with
- * chosen.asahi,t6031-gpu=1. Unlike the T8122 probe it cannot require the GPU power closure to be
+ * chosen.aurora,t6031-gpu=1. Unlike the T8122 probe it cannot require the GPU power closure to be
  * off (GFX's parent AFR is always on), so it records every power state register of the closure,
  * powers the GPU on through PMGR (each step a bounded poll), checks that every device of the
  * closure is on before any GPU register is read, reads the ID, topology and core mask registers
  * under the exception guard, and then puts each register back as it was, children first, and
  * checks that it is. Every result, a failure included, is published with the values read (none
- * after a faulted read) in /chosen/asahi,t6031-gpu-powered-identity.
+ * after a faulted read) in /chosen/aurora,t6031-gpu-powered-identity.
  */
 #define T6031_SGX_BASE 0x408000000UL
 
@@ -2785,7 +2816,7 @@ static void t6031_log_closure(const char *when, const struct t6031_closure *c, b
     printf("\n");
 }
 
-static void t6031_gpu_probe(void *dt)
+static AURA_XTEXT void t6031_gpu_probe(void *dt)
 {
     static const struct t6031_probe_ops ops = {
         .enable = t6031_probe_enable,
@@ -2831,9 +2862,10 @@ static void t6031_gpu_probe(void *dt)
 /*
  * T6031 (J514C/J516C): the firmware image facts, the bounded powered identity read, then the GPU
  * setup (which itself touches no GPU hardware). Each part is fail-soft; all three
- * require chosen.asahi,t6031-gpu=1 because this profile uses unmeasured power stand-ins. On a
+ * require chosen.aurora,t6031-gpu=1 because this profile uses unmeasured power stand-ins. On a
  * J516C dt_set_m3_defaults() sets it unless a config line set it (=0 keeps all three off); a
- * J514C owner sets it with their own line.
+ * J514C owner sets it with their own line. A known 27.2 image gets the 27.2 handoff instead of
+ * the GPU setup (dt_set_gpu_t6031_27(): no stand-ins, the same switch).
  */
 static int dt_set_gpu_t6031(void *dt)
 {
@@ -2851,6 +2883,9 @@ static int dt_set_gpu_t6031(void *dt)
     }
     g15_g15c_fw = dt_t6031_gpu_image(dt);
     t6031_gpu_probe(dt);
+    /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
+    if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
+        return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6031);
 }
 
@@ -2863,7 +2898,7 @@ static int dt_set_gpu_t6031(void *dt)
  */
 static int dt_measure_gpu_t6034(void *dt)
 {
-    static const char *node_name = "asahi,t6034-gpu-powered-identity";
+    static const char *node_name = "aurora,t6034-gpu-powered-identity";
     static const struct t6031_probe_ops ops = {
         .enable = t6031_probe_enable,
         .active = t6031_probe_active,
@@ -2877,8 +2912,8 @@ static int dt_measure_gpu_t6034(void *dt)
     if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6034"))
         return 0;
     /*
-     * The caller, dt_set_gpu_t6034(), has already required chosen.asahi,t6034-gpu=1 (g15_optin();
-     * after a lost config line dt_set_m3_defaults() has dropped every asahi,t6034- line).
+     * The caller, dt_set_gpu_t6034(), has already required chosen.aurora,t6034-gpu=1 (g15_optin();
+     * after a lost config line dt_set_m3_defaults() has dropped every aurora,t6034- line).
      * The probe reads the GPU at the ADT's own /arm-io/sgx window (no other chip's base), and
      * only when the device tree's gpu "sgx" reg is that same window, before anything is powered.
      */
@@ -2904,7 +2939,7 @@ static int dt_measure_gpu_t6034(void *dt)
         printf("FDT: GPU: T6034 WARNING: power closure restoration failed\n");
         return 0;
     }
-    g15_g15c_fw = dt_t6031_gpu_image_named(dt, "asahi,t6034-gpu-image");
+    g15_g15c_fw = dt_t6031_gpu_image_named(dt, "aurora,t6034-gpu-image");
     int sgx = adt_path_offset(adt, "/arm-io/sgx");
     const char *props[] = {"perf-state-count", "gpu-num-perf-states", "perf-state-table-count"};
     for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
@@ -3004,7 +3039,7 @@ int t8122_read_powered_identity(void *dt, int gpu)
 
 static bool t8122_identity_matches_j613(void *dt)
 {
-    int node = fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity");
+    int node = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
     static const struct {
         const char *name;
         u32 value;
@@ -3037,15 +3072,15 @@ static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info 
         return;
 
     int len = 0;
-    const char *ack = fdt_getprop(dt, chosen, "asahi,t8122-gpu-abi-ack", &len);
+    const char *ack = fdt_getprop(dt, chosen, "aurora,t8122-gpu-abi-ack", &len);
     if (!ack || len != sizeof("14.8.3") || memcmp(ack, "14.8.3", sizeof("14.8.3")))
         return;
-    const char *uuid_text = fdt_getprop(dt, chosen, "asahi,t8122-gpu-expected-uuid", &len);
+    const char *uuid_text = fdt_getprop(dt, chosen, "aurora,t8122-gpu-expected-uuid", &len);
     u8 expected_uuid[16];
     if (!gfx_fw_parse_uuid_hex(uuid_text, len, expected_uuid) ||
         memcmp(expected_uuid, image->uuid, sizeof(expected_uuid)))
         return;
-    const char *expected_rtkit = fdt_getprop(dt, chosen, "asahi,t8122-gpu-expected-rtkit", &len);
+    const char *expected_rtkit = fdt_getprop(dt, chosen, "aurora,t8122-gpu-expected-rtkit", &len);
     char observed_rtkit[GFX_FW_VERSION_MAX];
     if (!expected_rtkit || len < 8 || len > GFX_FW_VERSION_MAX || expected_rtkit[len - 1] != '\0' ||
         strlen(expected_rtkit) + 1 != (size_t)len || !firmware_gfx_rtkit_version(observed_rtkit) ||
@@ -3066,13 +3101,13 @@ static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info 
  */
 static void t8122_enable_asc_preflight(void *dt)
 {
-    /* When the full GPU setup is opted in (chosen.asahi,t8122-gpu=1) it owns the
+    /* When the full GPU setup is opted in (chosen.aurora,t8122-gpu=1) it owns the
      * gpu and mailbox enable; the lighter preflight must not also touch them.
      * The reservation-only diagnostic that hosts this preflight does not run
      * under that opt-in, so this is defence in depth, logged when it fires.
      */
-    if (g15_optin(dt, "asahi,t8122-gpu")) {
-        printf("FDT: GPU: T8122 ASC preflight skipped: chosen.asahi,t8122-gpu=1 owns the "
+    if (g15_optin(dt, "aurora,t8122-gpu")) {
+        printf("FDT: GPU: T8122 ASC preflight skipped: chosen.aurora,t8122-gpu=1 owns the "
                "node enable\n");
         return;
     }
@@ -3083,7 +3118,7 @@ static void t8122_enable_asc_preflight(void *dt)
     if (chosen < 0 || gpu < 0 || mailbox < 0 || !t8122_identity_matches_j613(dt))
         return;
     int len = 0;
-    const char *optin = fdt_getprop(dt, chosen, "asahi,t8122-gpu-asc-preflight", &len);
+    const char *optin = fdt_getprop(dt, chosen, "aurora,t8122-gpu-asc-preflight", &len);
     if (!optin || len != sizeof("1") || memcmp(optin, "1", sizeof("1")))
         return;
     const fdt32_t *compat = fdt_getprop(dt, gpu, "apple,firmware-compat", &len);
@@ -3127,7 +3162,7 @@ static int dt_set_gpu_t8122(void *dt)
         return 0;
     }
 
-    if (!g15_optin(dt, "asahi,t8122-gpu-handoff-diag"))
+    if (!g15_optin(dt, "aurora,t8122-gpu-handoff-diag"))
         return 0;
 
     /* Never carry a compatibility claim from an input DT into a diagnostic boot.
@@ -3466,28 +3501,45 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     bool sram_uv = G17_FILL_SRAM && fdt_getprop(dt, gpu, "apple,sram-microvolt", &ph_len);
     if (sram_uv && ph_len != (int)(count * sizeof(fdt32_t)))
         goto disable;
-    for (u32 i = 0; sram_uv && i < count; i++)
-        if (sram[i].volt > UINT32_MAX / 1000)
-            goto disable;
     const fdt32_t *opp_ph = fdt_getprop(dt, gpu, "operating-points-v2", &ph_len);
     if (!opp_ph || ph_len != sizeof(*opp_ph))
         goto disable;
     int table = fdt_node_offset_by_phandle(dt, fdt32_ld(opp_ph));
     if (table < 0)
         goto disable;
-    int opp, opp_count = 0;
+    /*
+     * OPPs that carry opp-microvolt-sram (T8142) get the same perf-states-sram voltages, one
+     * cell each, which is where the driver reads a part's SRAM voltages from. Every OPP has the
+     * property or none does. Only a build that writes them checks them: a direct Stage 1 boot
+     * leaves the cells as the DT has them, as it did before the fill.
+     */
+    int opp, opp_count = 0, opp_sram = 0;
     fdt_for_each_subnode(opp, dt, table)
     {
         if ((u32)++opp_count > count || !fdt_getprop(dt, opp, "opp-hz", &ph_len) ||
             ph_len != sizeof(u64) || !fdt_getprop(dt, opp, "opp-microvolt", &ph_len) ||
             ph_len != sizeof(u32))
             goto disable;
+        if (G17_FILL_SRAM && fdt_getprop(dt, opp, "opp-microvolt-sram", &ph_len)) {
+            if (ph_len != sizeof(u32))
+                goto disable;
+            opp_sram++;
+        }
     }
     if ((u32)opp_count != count) {
         printf("FDT: GPU: %s ADT has %u perf states, the DT %d OPPs\n", soc->name, count,
                opp_count);
         goto disable;
     }
+    if (opp_sram && opp_sram != opp_count) {
+        printf("FDT: GPU: %s %d of %d OPPs have opp-microvolt-sram\n", soc->name, opp_sram,
+               opp_count);
+        goto disable;
+    }
+    bool sram_opp = opp_sram;
+    for (u32 i = 0; (sram_uv || sram_opp) && i < count; i++)
+        if (sram[i].volt > UINT32_MAX / 1000)
+            goto disable;
 
     static const struct {
         const char *name;
@@ -3517,7 +3569,9 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     fdt_for_each_subnode(opp, dt, table)
     {
         if (fdt_setprop_inplace_u64(dt, opp, "opp-hz", states[opp_count].freq) ||
-            fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", states[opp_count].volt * 1000))
+            fdt_setprop_inplace_u32(dt, opp, "opp-microvolt", states[opp_count].volt * 1000) ||
+            (sram_opp &&
+             fdt_setprop_inplace_u32(dt, opp, "opp-microvolt-sram", sram[opp_count].volt * 1000)))
             goto disable;
         opp_count++;
     }
@@ -4513,7 +4567,7 @@ static const struct {
         u32 text, fill[8][2]; /* fw-text's size, its boot-filled ranges */
         u8 sha[32];
         char name[8], gpu; /* G17<gpu> for the log */
-    } build[4];
+    } build[5];
 } t6050_gpu = {
     /* The UAT ranges (base, size), then the bounds of both roles' __DATA and SRO */
     {"gpu-region-base", "gpu-region-size", "gfx-shared-region-base", "gfx-shared-region-size",
@@ -4560,6 +4614,25 @@ static const struct {
        0x1b, 0x82, 0x5f, 0x12, 0x59, 0x8c, 0xb8, 0x6e, 0x4d, 0x2a, 0x0e,
        0x38, 0x44, 0xf1, 0x4f, 0xa5, 0x05, 0x9f, 0x38, 0xf6, 0xcb},
       "26B8125",
+      'S'},
+     /*
+      * 26B123 (27.2) G17S, which the macOS 27.2 stub loads (J716s): the same ranges as 26B8125,
+      * and its own digest of the 27.2 restore image's G17S firmware, primary then secondary,
+      * with these ranges zeroed
+      */
+     {T6050_GPU_TEXT,
+      {{0x224, 4},
+       {0x23c, 8},
+       {0x49764, 0x740},
+       {0x49ea4, 0x231},
+       {0x50224, 4},
+       {0x5023c, 8},
+       {0x9d1ec, 0x740},
+       {0x9d92c, 0x231}},
+      {0x2b, 0x46, 0x13, 0xc6, 0x2a, 0x8a, 0x00, 0x7f, 0x22, 0xa9, 0x41,
+       0x01, 0x70, 0x2c, 0x9a, 0xc6, 0xc4, 0xe9, 0x0f, 0x2e, 0x12, 0x3f,
+       0x3b, 0x36, 0xfb, 0xe6, 0xff, 0xea, 0x91, 0x3f, 0x0f, 0xd9},
+      "26B123",
       'S'},
      /* 26A428 (27.0) G17D, J775D: Linux's hw/t6050.rs CONFIG_ULTRA */
      {T6050_GPU_TEXT_D,
