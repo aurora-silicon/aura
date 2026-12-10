@@ -3,6 +3,7 @@
 #include "fb.h"
 #include "hv_platform.h"
 #include "hv_exc_internal.h"
+#include "hv_sw_vel2.h"
 #include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
 #include "hv_avd_j804.h"
@@ -2877,6 +2878,36 @@ void hv_exc_sync(struct exc_info *ctx)
     hv_guest_diag_note_sync(ctx, ec);
 
     switch (ec) {
+        case ESR_EC_IABORT_LOWER:
+            if (hv_nv2_cpu_in_vel2() && hv_sw_vel2_handle_iabt(ctx)) {
+                if (hv_rendezvous_requested()) {
+                    hv_exc_entry();
+                    hv_exc_exit(ctx);
+                    return;
+                }
+                hv_update_fiq(ctx);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+            break;
+        case ESR_EC_DABORT_LOWER: {
+            bool adv = false;
+            if (hv_sw_vel2_active() && !hv_nv2_cpu_in_vm() && hv_sw_vel2_handle_dabt(ctx, &adv)) {
+                if (adv) {
+                    ctx->elr += 4;
+                    hv_set_elr(ctx->elr);
+                }
+                if (hv_rendezvous_requested()) {
+                    hv_exc_entry();
+                    hv_exc_exit(ctx);
+                    return;
+                }
+                hv_update_fiq(ctx);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+            break;
+        }
         case 0x1a: /* ESR_EC_ERET (FEAT_NV2 Virtual EL2 ERET trap) */
             if (hv_nv2_cpu_in_vel2() && hv_nv2_handle_l1_eret(ctx)) {
                 if (hv_rendezvous_requested()) {
@@ -2930,8 +2961,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
                 break;
-            handled = hv_handle_t8142_undef_trampoline(ctx) || hv_handle_aura_call(ctx) ||
-                      hv_nv2_handle_l1_hvc(ctx) ||
+            handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
+                      hv_handle_aura_call(ctx) || hv_nv2_handle_l1_hvc(ctx) ||
                       (!hv_nv2_cpu_armed() && hv_handle_smc(ctx));
             break;
         case ESR_EC_IMPDEF:

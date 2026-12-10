@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_shadow_s2.h"
+#include "hv_sw_vel2.h"
 #include "arm_cpu_regs.h"
 #include "cpu_regs.h"
 #include "hv.h"
@@ -66,6 +67,7 @@ static u64 *shadow_l1_tables;
 static u64 shadow_ia_bits;
 static u64 shadow_l1_entries;
 static size_t shadow_l1_bytes;
+static size_t shadow_l1_stride;
 static struct shadow_root shadow_roots[SHADOW_MAX_ROOTS];
 static struct shadow_cpu_cache shadow_cpu_caches[MAX_CPUS];
 static u64 shadow_use_seq;
@@ -144,7 +146,7 @@ static void shadow_recycle_all_locked(bool keep_bindings)
      * from TLBI ALLE1* so running sibling CPUs never alias another VM's slot.
      */
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
-        u64 *tbl = shadow_l1_tables + (size_t)i * shadow_l1_entries;
+        u64 *tbl = (u64 *)((u8 *)shadow_l1_tables + (size_t)i * shadow_l1_stride);
         memset(tbl, 0, shadow_l1_bytes);
         shadow_roots[i].l1_table = tbl;
         shadow_roots[i].page_head = SHADOW_PAGE_NONE;
@@ -193,22 +195,23 @@ void hv_shadow_s2_init(void)
     u64 ia_bits = pa_range < ARRAY_SIZE(pa_bits_tbl) ? pa_bits_tbl[pa_range] : 42;
     /*
      * 4 KiB Stage-2 granule (TG0 = 0), SL0 = 1 (start at Level 1 with
-     * concatenated L1 tables): valid per ARM ARM for 37..43-bit IPA
-     * (T0SZ = 21..27), matching Apple Silicon PARange = 40/42 bits cleanly
+     * concatenated L1 tables): valid per ARM ARM for 36..43-bit IPA
+     * (T0SZ = 21..28), matching Apple Silicon PARange = 36/40/42 bits cleanly
      * with 3 hardware walk levels (L1 -> L2 -> L3).
      */
     if (ia_bits > 43)
         ia_bits = 43;
-    if (ia_bits < 40)
-        ia_bits = 40;
+    if (ia_bits < 36)
+        ia_bits = 36;
 
     shadow_ia_bits = ia_bits;
     shadow_l1_entries = 1ULL << (ia_bits - 30);
     shadow_l1_bytes = (size_t)shadow_l1_entries * sizeof(u64);
-    shadow_l1_tables = memalign(shadow_l1_bytes, SHADOW_MAX_ROOTS * shadow_l1_bytes);
+    shadow_l1_stride = shadow_l1_bytes < SHADOW_PAGE_SIZE ? SHADOW_PAGE_SIZE : shadow_l1_bytes;
+    shadow_l1_tables = memalign(shadow_l1_stride, SHADOW_MAX_ROOTS * shadow_l1_stride);
     if (!shadow_l1_tables) {
         printf("HV NV2: failed to allocate shadow Stage-2 L1 tables (%zu KiB)\n",
-               (SHADOW_MAX_ROOTS * shadow_l1_bytes) / 1024);
+               (SHADOW_MAX_ROOTS * shadow_l1_stride) / 1024);
         spin_unlock(&shadow_lock);
         return;
     }
@@ -223,8 +226,8 @@ void hv_shadow_s2_init(void)
                      FIELD_PREP(VTCR_T0SZ, 64 - ia_bits);
 
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
-        u64 *tbl = shadow_l1_tables + (size_t)i * shadow_l1_entries;
-        memset(tbl, 0, shadow_l1_bytes);
+        u64 *tbl = (u64 *)((u8 *)shadow_l1_tables + (size_t)i * shadow_l1_stride);
+        memset(tbl, 0, shadow_l1_stride);
         shadow_roots[i].in_use = false;
         shadow_roots[i].hw_vmid = (u16)(i + 1);
         shadow_roots[i].l1_vttbr = 0;
@@ -296,7 +299,7 @@ static struct shadow_root *shadow_find_or_alloc_locked(u64 l1_vttbr)
     }
 
     struct shadow_root *r = &shadow_roots[slot];
-    u64 *tbl = shadow_l1_tables + (size_t)slot * shadow_l1_entries;
+    u64 *tbl = (u64 *)((u8 *)shadow_l1_tables + (size_t)slot * shadow_l1_stride);
     memset(tbl, 0, shadow_l1_bytes);
     r->in_use = true;
     r->l1_vttbr = l1_vttbr;
@@ -635,6 +638,7 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
     struct hv_pt_hw_info l0;
     if (!hv_pt_lookup_hw(leaf.l1_ipa, &l0))
         return l0.is_mapped ? HV_S2_EMULATE_L0 : HV_S2_UNMAPPED_L0;
+    hv_sw_vel2_resolve_l0_ram(leaf.l1_ipa, is_write, &l0);
 
     /*
      * Hardware-mapped in L0 Stage-2: promote to a 2 MiB Shadow Stage-2 block
@@ -935,6 +939,7 @@ bool hv_shadow_s2_translate_ipa_ex(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool i
     struct hv_pt_hw_info l0;
     if (!hv_pt_lookup_hw(leaf.l1_ipa, &l0))
         return false;
+    hv_sw_vel2_resolve_l0_ram(leaf.l1_ipa, false, &l0);
     if (is_write && !l0.writable)
         return false;
     if (pa_out)

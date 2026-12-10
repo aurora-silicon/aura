@@ -13,6 +13,7 @@
 #include "hv_platform.h"
 #include "hv_sep_j804.h"
 #include "hv_shadow_s2.h"
+#include "hv_sw_vel2.h"
 #include "hv_vgic.h"
 #include "windows_n1.h"
 #include "malloc.h"
@@ -288,6 +289,21 @@ static bool hv_nv2_has_hcx(void)
     return FIELD_GET(ID_AA64MMFR1_HCX, mrs(SYS_ID_AA64MMFR1_EL1)) != 0;
 }
 
+static bool hv_nv2_has_hw_nv2(void)
+{
+    return FIELD_GET(ID_AA64MMFR2_NV, mrs(SYS_ID_AA64MMFR2_EL1)) >= 2;
+}
+
+static bool hv_nv2_has_fgt(void)
+{
+    return FIELD_GET(ID_AA64MMFR0_FGT, mrs(SYS_ID_AA64MMFR0_EL1)) != 0;
+}
+
+static bool hv_nv2_has_tlbirange(void)
+{
+    return FIELD_GET(GENMASK(59, 56), mrs(ID_AA64ISAR0_EL1)) >= 2;
+}
+
 void hv_nv2_init(void)
 {
     if (!hv_windows_nested_el2_enabled())
@@ -306,11 +322,15 @@ void hv_nv2_init(void)
         memset(hv_nv2_pages[i], 0, SZ_16K);
     }
 
+    if (!hv_nv2_has_hw_nv2())
+        hv_sw_vel2_init();
+
     /* Shadow Stage-2 pool (48 MiB) is allocated lazily on first L2 VM entry. */
     hv_nv2_capable = true;
     hv_nv2_disarmed = false;
-    printf("HV NV2: initialized (LRs=%d, ID_AA64MMFR2=0x%lx, ID_AA64MMFR4=0x%lx)\n",
-           hv_nv2_ich_lrs, mrs(SYS_ID_AA64MMFR2_EL1), mrs(SYS_ID_AA64MMFR4_EL1));
+    printf("HV NV2: initialized mode=%s (LRs=%d, fgt=%d, ID_AA64MMFR2=0x%lx, ID_AA64MMFR4=0x%lx)\n",
+           hv_nv2_has_hw_nv2() ? "hw-NV2" : "sw-vEL2", hv_nv2_ich_lrs, (int)hv_nv2_has_fgt(),
+           mrs(SYS_ID_AA64MMFR2_EL1), mrs(SYS_ID_AA64MMFR4_EL1));
 }
 
 static void hv_nv2_ich_lr_write(int i, u64 v);
@@ -349,7 +369,9 @@ void hv_nv2_cpu_arm(void)
     msr(SYS_CPTR_EL2, cptr);
     msr(NV2_CPACR_EL12, CPTR_E2H_FPEN);
 
-    /* Ensure fine-grained trap registers don't carry stale bits. */
+    /* Ensure fine-grained trap registers don't carry stale bits (FEAT_FGT only). */
+    bool has_hw_nv2 = hv_nv2_has_hw_nv2();
+    bool has_fgt = hv_nv2_has_fgt();
     u64 hfg = 0;
     if (FIELD_GET(ID_AA64PFR1_SME, mrs(SYS_ID_AA64PFR1_EL1)))
         hfg |= HFGxTR_nSMPRI_EL1 | HFGxTR_nTPIDR2_EL0;
@@ -357,7 +379,7 @@ void hv_nv2_cpu_arm(void)
     u64 hfgw = hfg;
     if (hv_absent_pmuv3()) {
         hfgw |= HFGWTR_SCTLR_EL1 | HFGWTR_VBAR_EL1;
-    } else {
+    } else if (has_fgt) {
         /*
          * Apple Silicon raises an EL1 EC=0x18 fault on mrs CCSIDR_EL1 when
          * hardware CSSELR_EL1 selects an absent cache (e.g. L2 I-cache on a
@@ -368,17 +390,19 @@ void hv_nv2_cpu_arm(void)
         hfgr |= HFGRTR_CCSIDR_EL1 | HFGRTR_CSSELR_EL1;
         hfgw |= HFGWTR_CSSELR_EL1;
     }
-    msr(SYS_HFGRTR_EL2, hfgr);
-    msr(SYS_HFGWTR_EL2, hfgw);
-    msr(SYS_HFGITR_EL2, HFGITR_VMALLE1_ALL);
-    msr(SYS_HDFGRTR_EL2, 0);
-    msr(SYS_HDFGWTR_EL2, 0);
+    if (has_fgt) {
+        msr(SYS_HFGRTR_EL2, hfgr);
+        msr(SYS_HFGWTR_EL2, hfgw);
+        msr(SYS_HFGITR_EL2, HFGITR_VMALLE1_ALL);
+        msr(SYS_HDFGRTR_EL2, 0);
+        msr(SYS_HDFGWTR_EL2, 0);
+    }
     if (hv_nv2_has_hcx())
         msr(SYS_HCRX_EL2, 0);
 
     c->l1_hfgrtr = hfgr;
     c->l1_hfgwtr = hfgw;
-    c->l1_hfgitr = HFGITR_VMALLE1_ALL;
+    c->l1_hfgitr = has_fgt ? HFGITR_VMALLE1_ALL : 0;
     c->l1_hdfgrtr = 0;
     c->l1_hdfgwtr = 0;
     c->l1_hcrx = 0;
@@ -389,6 +413,8 @@ void hv_nv2_cpu_arm(void)
 
     c->host_midr = mrs(MIDR_EL1);
     c->host_mpidr = mrs(MPIDR_EL1);
+    VN(c, V_VPIDR) = c->host_midr;
+    VN(c, V_VMPIDR) = c->host_mpidr;
     msr(VPIDR_EL2, c->host_midr);
     msr(VMPIDR_EL2, c->host_mpidr);
     msr(HSTR_EL2, 0);
@@ -399,7 +425,7 @@ void hv_nv2_cpu_arm(void)
     c->hw_mdcr = mrs(MDCR_EL2);
     c->hw_hfgrtr = hfgr;
     c->hw_hfgwtr = hfgw;
-    c->hw_hfgitr = HFGITR_VMALLE1_ALL;
+    c->hw_hfgitr = c->l1_hfgitr;
     c->hw_hdfgrtr = 0;
     c->hw_hdfgwtr = 0;
     c->hw_hcrx = 0;
@@ -410,17 +436,32 @@ void hv_nv2_cpu_arm(void)
     msr(CNTVOFF_EL2, 0);
     msr(NV2_CNTP_CTL02, 0);
     msr(NV2_CNTV_CTL02, 0);
-    msr(NV2_VNCR_EL2, vncr);
-    msr(NV2_AVNCR_EL2, avncr);
+    if (has_hw_nv2) {
+        msr(NV2_VNCR_EL2, vncr);
+        msr(NV2_AVNCR_EL2, avncr);
+    }
 
-    u64 hcr = (mrs(HCR_EL2) & ~(HCR_TGE | HCR_TTLB)) |
+    u64 hcr;
+    if (has_hw_nv2) {
+        hcr = (mrs(HCR_EL2) & ~(HCR_TGE | HCR_TTLB)) |
               HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID3;
+    } else {
+        /*
+         * Software Virtual-EL2 (non-FEAT_NV2 ARMv8.4): do not set RES0 NV bits.
+         * Set HCR_TID3 for ID-reg virtualization and HCR_TTLB when FEAT_FGT is
+         * absent so L1 EL1-form TLBIs trap cleanly to hv_nv2_tlbi().
+         */
+        hcr = (mrs(HCR_EL2) & ~HCR_TGE) | HCR_TID3 | (has_fgt ? 0ULL : HCR_TTLB);
+    }
     c->l1_hcr = hcr;
     hv_write_hcr(hcr);
     sysop("isb");
 
     c->armed = true;
-    printf("HV NV2: armed CPU %d at virtual EL2 (vncr=0x%lx hcr=0x%lx)\n", cpu, vncr, hcr);
+    if (!has_hw_nv2)
+        hv_sw_vel2_cpu_arm(cpu);
+    printf("HV NV2: armed CPU %d at virtual EL2 (%s, vncr=0x%lx hcr=0x%lx)\n",
+           cpu, has_hw_nv2 ? "hw" : "sw", vncr, hcr);
 }
 
 bool hv_nv2_was_disarmed(void)
@@ -450,18 +491,25 @@ bool hv_nv2_cpu_disarm(void)
     if (c->child || __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE) != BIT(boot_cpu_idx))
         return false;
 
-    u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID2 | HCR_VF | HCR_IMO);
+    u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID2 | HCR_TTLB |
+                               HCR_VF | HCR_IMO);
     hv_write_hcr(hcr);
-    msr(NV2_VNCR_EL2, 0);
-    msr(NV2_AVNCR_EL2, 0);
-    u64 hfg = 0;
-    if (FIELD_GET(ID_AA64PFR1_SME, mrs(SYS_ID_AA64PFR1_EL1)))
-        hfg |= HFGxTR_nSMPRI_EL1 | HFGxTR_nTPIDR2_EL0;
-    msr(SYS_HFGRTR_EL2, hfg);
-    msr(SYS_HFGWTR_EL2, hfg);
-    msr(SYS_HFGITR_EL2, 0);
-    msr(SYS_HDFGRTR_EL2, 0);
-    msr(SYS_HDFGWTR_EL2, 0);
+    if (hv_nv2_has_hw_nv2()) {
+        msr(NV2_VNCR_EL2, 0);
+        msr(NV2_AVNCR_EL2, 0);
+    } else {
+        hv_sw_vel2_disarm();
+    }
+    if (hv_nv2_has_fgt()) {
+        u64 hfg = 0;
+        if (FIELD_GET(ID_AA64PFR1_SME, mrs(SYS_ID_AA64PFR1_EL1)))
+            hfg |= HFGxTR_nSMPRI_EL1 | HFGxTR_nTPIDR2_EL0;
+        msr(SYS_HFGRTR_EL2, hfg);
+        msr(SYS_HFGWTR_EL2, hfg);
+        msr(SYS_HFGITR_EL2, 0);
+        msr(SYS_HDFGRTR_EL2, 0);
+        msr(SYS_HDFGWTR_EL2, 0);
+    }
     if (hv_nv2_has_hcx())
         msr(SYS_HCRX_EL2, 0);
     sysop("tlbi vmalle1");
@@ -484,7 +532,7 @@ bool hv_nv2_cpu_disarm(void)
 
 static inline void hv_nv2_sync_nv1(struct hv_nv2_cpu *c)
 {
-    if (!c->armed || c->child)
+    if (!c->armed || c->child || !hv_nv2_has_hw_nv2())
         return;
     bool want_nv1 = !(VN(c, V_HCR) & HCR_E2H);
     u64 hcr = mrs(HCR_EL2);
@@ -738,6 +786,11 @@ static void hv_nv2_release_l2_timer_hold(struct hv_nv2_cpu *c, u32 pintid)
                    hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_V)) {
             reg_set(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, VM_TMR_FIQ_ENA_ENA_V);
         }
+        sysop("isb");
+        u64 vctl = mrs(NV2_CNTV_CTL02);
+        bool v_firing = (vctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK | CNTx_CTL_ISTATUS)) ==
+                        (CNTx_CTL_ENABLE | CNTx_CTL_ISTATUS);
+        hv_t8152_gic_set_ppi_level(NV2_PPI_TIMER_V, v_firing);
     } else if (pintid == NV2_PPI_TIMER_P) {
         if (c->l2_p_held && hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_P)) {
             c->l2_p_held = false;
@@ -746,6 +799,11 @@ static void hv_nv2_release_l2_timer_hold(struct hv_nv2_cpu *c, u32 pintid)
                    hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_P)) {
             reg_set(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, VM_TMR_FIQ_ENA_ENA_P);
         }
+        sysop("isb");
+        u64 pctl = mrs(NV2_CNTP_CTL02);
+        bool p_firing = (pctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK | CNTx_CTL_ISTATUS)) ==
+                        (CNTx_CTL_ENABLE | CNTx_CTL_ISTATUS);
+        hv_t8152_gic_set_ppi_level(NV2_PPI_TIMER_P, p_firing);
     }
 }
 
@@ -824,10 +882,10 @@ static void hv_nv2_timers_enter(struct hv_nv2_cpu *c)
                 ((c->l1_tmr[2] & 3) == 1);
     if (p_on || v_on) {
         u64 l1_at = p_on ? c->l1_tmr[1] : c->l1_tmr[3];
-        if (p_on && v_on && (s64)(c->l1_tmr[3] - l1_at) < 0)
+        if (p_on && v_on && c->l1_tmr[3] < l1_at)
             l1_at = c->l1_tmr[3];
         bool host_on = (c->saved_host_ctl & 3) == 1;
-        if (!host_on || (s64)(l1_at - c->saved_host_cval) < 0) {
+        if (!host_on || l1_at < c->saved_host_cval) {
             hv_host_timer_write_cval(l1_at);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
@@ -961,10 +1019,10 @@ bool hv_nv2_child_check_timers_fiq(void)
     bool l1_v_due = false;
     if (l1_p_armed || l1_v_armed) {
         u64 now = hv_host_counter();
-        if (l1_p_armed && ((s64)(now - c->l1_tmr[1]) >= 0))
+        if (l1_p_armed && now >= c->l1_tmr[1])
             l1_p_due = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_P) &&
                        !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_P);
-        if (l1_v_armed && ((s64)(now - c->l1_tmr[3]) >= 0))
+        if (l1_v_armed && now >= c->l1_tmr[3])
             l1_v_due = hv_t8152_gic_ppi_enabled_pub(cpu, NV2_PPI_TIMER_HYP_V) &&
                        !hv_t8152_gic_ppi_active_pub(cpu, NV2_PPI_TIMER_HYP_V);
     }
@@ -1028,10 +1086,10 @@ void hv_nv2_child_sync_tick(void)
                 ((c->l1_tmr[2] & 3) == 1);
     if (p_on || v_on) {
         u64 l1_at = p_on ? c->l1_tmr[1] : c->l1_tmr[3];
-        if (p_on && v_on && (s64)(c->l1_tmr[3] - l1_at) < 0)
+        if (p_on && v_on && c->l1_tmr[3] < l1_at)
             l1_at = c->l1_tmr[3];
         bool host_on = (c->saved_host_ctl & 3) == 1;
-        if (!host_on || (s64)(l1_at - c->saved_host_cval) < 0) {
+        if (!host_on || l1_at < c->saved_host_cval) {
             hv_host_timer_write_cval(l1_at);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
             sysop("isb");
@@ -1094,7 +1152,7 @@ void hv_nv2_l1_gic_refresh(void)
         u64 vctl = VN(c, V_CNTV_CTL);
         bool v_assert = false;
         if (vctl & CNTx_CTL_ENABLE) {
-            bool expired = (s64)((now - VN(c, V_CNTVOFF)) - VN(c, V_CNTV_CVAL)) >= 0;
+            bool expired = (now - VN(c, V_CNTVOFF)) >= VN(c, V_CNTV_CVAL);
             if (expired) {
                 vctl |= CNTx_CTL_ISTATUS;
                 VN(c, V_CNTV_CTL) = vctl;
@@ -1109,7 +1167,7 @@ void hv_nv2_l1_gic_refresh(void)
         u64 pctl = VN(c, V_CNTP_CTL);
         bool p_assert = false;
         if (pctl & CNTx_CTL_ENABLE) {
-            bool expired = (s64)(now - VN(c, V_CNTP_CVAL)) >= 0;
+            bool expired = now >= VN(c, V_CNTP_CVAL);
             if (expired) {
                 pctl |= CNTx_CTL_ISTATUS;
                 VN(c, V_CNTP_CTL) = pctl;
@@ -1217,7 +1275,8 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
         NV2_WRITE_IF(hw_cptr, SYS_CPTR_EL2, (vcptr & CPTR_GUEST_MASK) | CPTR_E2H_FPEN);
     }
 
-    NV2_WRITE_IF(hw_hfgitr, SYS_HFGITR_EL2, vm ? VN(c, V_HFGITR) : 0);
+    if (hv_nv2_has_fgt())
+        NV2_WRITE_IF(hw_hfgitr, SYS_HFGITR_EL2, vm ? VN(c, V_HFGITR) : 0);
 
     u64 chcr;
     if (vm) {
@@ -1232,17 +1291,20 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
         NV2_WRITE_IF(hw_vmpidr, VMPIDR_EL2, VN(c, V_VMPIDR) ? VN(c, V_VMPIDR) : c->host_mpidr);
         NV2_WRITE_IF(hw_hstr, HSTR_EL2, VN(c, V_HSTR));
         NV2_WRITE_IF(hw_mdcr, MDCR_EL2, c->mdcr | MDCR_EL2_TPM | MDCR_EL2_TPMCR);
-        NV2_WRITE_IF(hw_hfgrtr, SYS_HFGRTR_EL2, VN(c, V_HFGRTR) | c->l1_hfgrtr);
-        NV2_WRITE_IF(hw_hfgwtr, SYS_HFGWTR_EL2, VN(c, V_HFGWTR) | c->l1_hfgwtr);
-        NV2_WRITE_IF(hw_hdfgrtr, SYS_HDFGRTR_EL2, VN(c, V_HDFGRTR));
-        NV2_WRITE_IF(hw_hdfgwtr, SYS_HDFGWTR_EL2, VN(c, V_HDFGWTR));
+        if (hv_nv2_has_fgt()) {
+            NV2_WRITE_IF(hw_hfgrtr, SYS_HFGRTR_EL2, VN(c, V_HFGRTR) | c->l1_hfgrtr);
+            NV2_WRITE_IF(hw_hfgwtr, SYS_HFGWTR_EL2, VN(c, V_HFGWTR) | c->l1_hfgwtr);
+            NV2_WRITE_IF(hw_hdfgrtr, SYS_HDFGRTR_EL2, VN(c, V_HDFGRTR));
+            NV2_WRITE_IF(hw_hdfgwtr, SYS_HDFGWTR_EL2, VN(c, V_HDFGWTR));
+        }
         if (hv_nv2_has_hcx())
             NV2_WRITE_IF(hw_hcrx, SYS_HCRX_EL2, VN(c, V_HCRX));
 
         hv_nv2_timers_enter(c);
         hv_nv2_gic_enter(c);
         c->has_vm_state = true;
-        c->l1_hfgitr = HFGITR_TLBI_EL1_ALL;
+        if (hv_nv2_has_fgt())
+            c->l1_hfgitr = HFGITR_TLBI_EL1_ALL;
 
         /*
          * L2 VM hardware HCR_EL2: always keep L0's mandatory controls
@@ -1256,11 +1318,13 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
     } else {
         /*
          * Non-VM EL1 drop (e.g. winload.efi with hypervisorlaunchtype off):
-         * keep Aura's L0 Stage-2 and GICv3 trap-all active, drop NV/NV2/AT.
+         * keep Aura's L0 Stage-2 and GICv3 trap-all active, drop NV/NV2/AT/TTLB.
          * Both Virtual EL2 and the non-VM EL1 child share VMID 0 / ASID 0 in
          * the hardware EL1&0 regime, so flush local EL1&0 TLBs across the swap.
          */
-        chcr = (c->l1_hcr & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TGE)) | HCR_RW;
+        if (!hv_nv2_has_hw_nv2())
+            hv_sw_vel2_enter_nonvm_child();
+        chcr = (c->l1_hcr & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TGE | HCR_TTLB)) | HCR_RW;
         __asm__ volatile("tlbi vmalle1" ::: "memory");
         sysop("dsb nsh");
     }
@@ -1303,10 +1367,12 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
         NV2_WRITE_IF(hw_vmpidr, VMPIDR_EL2, c->host_mpidr);
         NV2_WRITE_IF(hw_hstr, HSTR_EL2, 0);
         NV2_WRITE_IF(hw_mdcr, MDCR_EL2, MDCR_EL2_TPM | MDCR_EL2_TPMCR);
-        NV2_WRITE_IF(hw_hfgrtr, SYS_HFGRTR_EL2, c->l1_hfgrtr);
-        NV2_WRITE_IF(hw_hfgwtr, SYS_HFGWTR_EL2, c->l1_hfgwtr);
-        NV2_WRITE_IF(hw_hdfgrtr, SYS_HDFGRTR_EL2, c->l1_hdfgrtr);
-        NV2_WRITE_IF(hw_hdfgwtr, SYS_HDFGWTR_EL2, c->l1_hdfgwtr);
+        if (hv_nv2_has_fgt()) {
+            NV2_WRITE_IF(hw_hfgrtr, SYS_HFGRTR_EL2, c->l1_hfgrtr);
+            NV2_WRITE_IF(hw_hfgwtr, SYS_HFGWTR_EL2, c->l1_hfgwtr);
+            NV2_WRITE_IF(hw_hdfgrtr, SYS_HDFGRTR_EL2, c->l1_hdfgrtr);
+            NV2_WRITE_IF(hw_hdfgwtr, SYS_HDFGWTR_EL2, c->l1_hdfgwtr);
+        }
         if (hv_nv2_has_hcx())
             NV2_WRITE_IF(hw_hcrx, SYS_HCRX_EL2, c->l1_hcrx);
     }
@@ -1318,13 +1384,16 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
 
     hv_nv2_bank_load(c->parent);
     if (!was_vm) {
+        if (!hv_nv2_has_hw_nv2())
+            hv_sw_vel2_exit_nonvm_child(c->l1_vttbr);
         __asm__ volatile("tlbi vmalle1" ::: "memory");
         sysop("dsb nsh");
     }
     msr(SP_EL1, c->parent_sp1);
     msr(NV2_CNTKCTL_EL12, c->parent_cntkctl);
 
-    NV2_WRITE_IF(hw_hfgitr, SYS_HFGITR_EL2, c->l1_hfgitr);
+    if (hv_nv2_has_fgt())
+        NV2_WRITE_IF(hw_hfgitr, SYS_HFGITR_EL2, c->l1_hfgitr);
     hv_write_hcr(c->l1_hcr);
 
     msr(NV2_ELR_EL12, elr);
@@ -1673,7 +1742,13 @@ exit_to_l1:
         case ESR_EC_IMPDEF:
             if (ctx->afsr1 == 0x1c00000) {
                 if (vhcr & HCR_TSC) {
-                    hv_nv2_child_exit(c, ctx, 0, esr, false, 0);
+                    /*
+                     * On M1 (T8103, Firestorm/Icestorm), trapped SMC #0 arrives as
+                     * Apple IMPDEF (EC=0x3f, AFSR1=0x1c00000) instead of architectural
+                     * ESR_EC_SMC (EC=0x17). Synthesize architectural EC=0x17 for L1.
+                     */
+                    u64 l1_esr = ((u64)ESR_EC_SMC << 26) | BIT(25);
+                    hv_nv2_child_exit(c, ctx, 0, l1_esr, false, 0);
                     return HV_NV2_RESUME_NOADV;
                 }
                 return HV_NV2_NOT_HANDLED;
@@ -1815,13 +1890,17 @@ static bool hv_nv2_tlbi(struct hv_nv2_cpu *c, unsigned op1, unsigned crm, unsign
             /* ALLE2 / ALLE2IS / ALLE2OS -> VMALLE1IS */
             __asm__ volatile("tlbi vmalle1is" ::: "memory");
         } else if (op2 == 1) {
-            if (is_range)
+            if (is_range && hv_nv2_has_tlbirange())
                 __asm__ volatile("sys #0, c8, c2, #1, %0" ::"r"(val) : "memory"); /* rvae1is */
+            else if (is_range)
+                __asm__ volatile("tlbi vmalle1is" ::: "memory");
             else
                 __asm__ volatile("tlbi vae1is, %0" ::"r"(val) : "memory");
         } else {
-            if (is_range)
+            if (is_range && hv_nv2_has_tlbirange())
                 __asm__ volatile("sys #0, c8, c2, #5, %0" ::"r"(val) : "memory"); /* rvale1is */
+            else if (is_range)
+                __asm__ volatile("tlbi vmalle1is" ::: "memory");
             else
                 __asm__ volatile("tlbi vale1is, %0" ::"r"(val) : "memory");
         }
@@ -1837,7 +1916,7 @@ static bool hv_nv2_tlbi(struct hv_nv2_cpu *c, unsigned op1, unsigned crm, unsign
 
     /* Stage-2 IPAS2* / RIPAS2* invalidations (op1=4, CRm=0 or CRm=4). */
     if (op1 == 4 && (crm == 0 || crm == 4)) {
-        if (c->l1_hfgitr != HFGITR_TLBI_EL1_ALL) {
+        if (hv_nv2_has_fgt() && c->l1_hfgitr != HFGITR_TLBI_EL1_ALL) {
             c->l1_hfgitr = HFGITR_TLBI_EL1_ALL;
             c->hw_hfgitr = c->l1_hfgitr;
             msr(SYS_HFGITR_EL2, c->l1_hfgitr);
@@ -2460,8 +2539,15 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
     switch (key) {
         /* EL2 regime registers -> hardware EL12 registers */
         case KEY(3, 4, 1, 0, 0): /* SCTLR_EL2 */
-            if (read) value = mrs(NV2_SCTLR_EL12);
-            else msr(NV2_SCTLR_EL12, value);
+            if (read) {
+                value = mrs(NV2_SCTLR_EL12);
+            } else {
+                msr(NV2_SCTLR_EL12, value);
+                if (!hv_nv2_has_hw_nv2() && (value & SCTLR_M)) {
+                    sysop("isb");
+                    hv_sw_vel2_note_vbar(mrs(NV2_VBAR_EL12));
+                }
+            }
             break;
 
         case KEY(3, 4, 1, 1, 2): /* CPTR_EL2 */
@@ -2564,6 +2650,8 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
                 msr(NV2_VBAR_EL12, value);
                 sysop("isb");
                 hv_track_t8142_undef_vector(ctx);
+                if (!hv_nv2_has_hw_nv2())
+                    hv_sw_vel2_note_vbar(value);
             }
             break;
 
@@ -2648,8 +2736,7 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
         case KEY(3, 5, 14, 2, 1): /* CNTP_CTL_EL02 */
             if (read) {
                 u64 ctl = VN(c, V_CNTP_CTL) & 3ULL;
-                if ((ctl & CNTx_CTL_ENABLE) &&
-                    (s64)(hv_host_counter() - VN(c, V_CNTP_CVAL)) >= 0)
+                if ((ctl & CNTx_CTL_ENABLE) && hv_host_counter() >= VN(c, V_CNTP_CVAL))
                     ctl |= CNTx_CTL_ISTATUS;
                 VN(c, V_CNTP_CTL) = ctl;
                 value = ctl;
@@ -2679,7 +2766,7 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
             if (read) {
                 u64 ctl = VN(c, V_CNTV_CTL) & 3ULL;
                 if ((ctl & CNTx_CTL_ENABLE) &&
-                    (s64)((hv_host_counter() - VN(c, V_CNTVOFF)) - VN(c, V_CNTV_CVAL)) >= 0)
+                    (hv_host_counter() - VN(c, V_CNTVOFF)) >= VN(c, V_CNTV_CVAL))
                     ctl |= CNTx_CTL_ISTATUS;
                 VN(c, V_CNTV_CTL) = ctl;
                 value = ctl;
@@ -2698,6 +2785,98 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
                 hv_gic_cpuif_sync_vi();
             }
             break;
+
+        /* VNCR-backed EL2 / EL12 registers (accessed via HVC #0x5631 in sw-vEL2) */
+        case KEY(3, 4, 1, 1, 0): /* HCR_EL2 */
+            if (read) {
+                value = VN(c, V_HCR);
+            } else {
+                u64 old_hcr = VN(c, V_HCR);
+                VN(c, V_HCR) = value;
+                if (((old_hcr ^ value) & HCR_E2H) && !hv_nv2_has_hw_nv2())
+                    hv_sw_vel2_set_cpu_e2h(smp_id(), (value & HCR_E2H) != 0);
+            }
+            break;
+        case KEY(3, 4, 0, 0, 0): slot = &VN(c, V_VPIDR); break;     /* VPIDR_EL2 */
+        case KEY(3, 4, 0, 0, 5): slot = &VN(c, V_VMPIDR); break;    /* VMPIDR_EL2 */
+        case KEY(3, 4, 1, 1, 3): slot = &VN(c, V_HSTR); break;      /* HSTR_EL2 */
+        case KEY(3, 4, 1, 1, 4): slot = &VN(c, V_HFGRTR); break;    /* HFGRTR_EL2 */
+        case KEY(3, 4, 1, 1, 5): slot = &VN(c, V_HFGWTR); break;    /* HFGWTR_EL2 */
+        case KEY(3, 4, 1, 1, 6): slot = &VN(c, V_HFGITR); break;    /* HFGITR_EL2 */
+        case KEY(3, 4, 1, 2, 2): slot = &VN(c, V_HCRX); break;      /* HCRX_EL2 */
+        case KEY(3, 4, 2, 1, 0): slot = &VN(c, V_VTTBR); break;     /* VTTBR_EL2 */
+        case KEY(3, 4, 2, 1, 2): slot = &VN(c, V_VTCR); break;      /* VTCR_EL2 */
+        case KEY(3, 4, 2, 2, 0): slot = &VN(c, V_VNCR); break;      /* VNCR_EL2 */
+        case KEY(3, 4, 3, 1, 4): slot = &VN(c, V_HDFGRTR); break;   /* HDFGRTR_EL2 */
+        case KEY(3, 4, 3, 1, 5): slot = &VN(c, V_HDFGWTR); break;   /* HDFGWTR_EL2 */
+        case KEY(3, 4, 4, 1, 0): slot = &VN(c, V_SP_EL1); break;    /* SP_EL1 */
+        case KEY(3, 4, 13, 0, 2): slot = &VN(c, V_TPIDR); break;    /* TPIDR_EL2 */
+        case KEY(3, 4, 14, 0, 3): /* CNTVOFF_EL2 */
+            if (read) {
+                value = VN(c, V_CNTVOFF);
+            } else {
+                VN(c, V_CNTVOFF) = value;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 4, 12, 8, 0): slot = &VN(c, V_ICH_AP0R0); break; /* ICH_AP0R0_EL2 */
+        case KEY(3, 4, 12, 9, 0): slot = &VN(c, V_ICH_AP1R0); break; /* ICH_AP1R0_EL2 */
+        case KEY(3, 4, 12, 11, 0): /* ICH_HCR_EL2 */
+            if (read) {
+                value = VN(c, V_ICH_HCR);
+            } else {
+                VN(c, V_ICH_HCR) = value;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 4, 12, 11, 7): /* ICH_VMCR_EL2 */
+            if (read) {
+                value = VN(c, V_ICH_VMCR);
+            } else {
+                VN(c, V_ICH_VMCR) = value;
+                hv_nv2_l1_gic_refresh();
+                hv_gic_cpuif_sync_vi();
+            }
+            break;
+        case KEY(3, 4, 12, 12, 0):
+        case KEY(3, 4, 12, 12, 1):
+        case KEY(3, 4, 12, 12, 2):
+        case KEY(3, 4, 12, 12, 3):
+        case KEY(3, 4, 12, 12, 4):
+        case KEY(3, 4, 12, 12, 5):
+        case KEY(3, 4, 12, 12, 6):
+        case KEY(3, 4, 12, 12, 7): /* ICH_LR0..7_EL2 */
+            if ((int)op2 < hv_nv2_ich_lrs) {
+                if (read) {
+                    value = c->vncr[V_ICH_LR0 / 8 + op2];
+                } else {
+                    c->vncr[V_ICH_LR0 / 8 + op2] = value;
+                    hv_nv2_l1_gic_refresh();
+                    hv_gic_cpuif_sync_vi();
+                }
+            } else {
+                value = 0;
+            }
+            break;
+
+        /* VNCR-backed *_EL12 child state registers */
+        case KEY(3, 5, 1, 0, 0): slot = &VN(c, V_SCTLR); break;      /* SCTLR_EL12 */
+        case KEY(3, 5, 1, 0, 2): slot = &VN(c, V_CPACR); break;      /* CPACR_EL12 */
+        case KEY(3, 5, 2, 0, 0): slot = &VN(c, V_TTBR0); break;      /* TTBR0_EL12 */
+        case KEY(3, 5, 2, 0, 1): slot = &VN(c, V_TTBR1); break;      /* TTBR1_EL12 */
+        case KEY(3, 5, 2, 0, 2): slot = &VN(c, V_TCR); break;        /* TCR_EL12 */
+        case KEY(3, 5, 4, 0, 0): slot = &VN(c, V_SPSR); break;       /* SPSR_EL12 */
+        case KEY(3, 5, 4, 0, 1): slot = &VN(c, V_ELR); break;        /* ELR_EL12 */
+        case KEY(3, 5, 5, 1, 0): slot = &VN(c, V_AFSR0); break;      /* AFSR0_EL12 */
+        case KEY(3, 5, 5, 1, 1): slot = &VN(c, V_AFSR1); break;      /* AFSR1_EL12 */
+        case KEY(3, 5, 5, 2, 0): slot = &VN(c, V_ESR); break;        /* ESR_EL12 */
+        case KEY(3, 5, 6, 0, 0): slot = &VN(c, V_FAR); break;        /* FAR_EL12 */
+        case KEY(3, 5, 10, 2, 0): slot = &VN(c, V_MAIR); break;      /* MAIR_EL12 */
+        case KEY(3, 5, 10, 3, 0): slot = &VN(c, V_AMAIR); break;     /* AMAIR_EL12 */
+        case KEY(3, 5, 12, 0, 0): slot = &VN(c, V_VBAR); break;      /* VBAR_EL12 */
+        case KEY(3, 5, 13, 0, 1): slot = &VN(c, V_CONTEXTIDR); break; /* CONTEXTIDR_EL12 */
 
         /* Shadowed EL2 registers */
         case KEY(3, 4, 1, 0, 1): slot = &c->actlr; break;      /* ACTLR_EL2 */
@@ -2757,6 +2936,146 @@ done:
     return true;
 }
 
+/*
+ * Software Virtual-EL2 handler for NV1-redirected op1=0 *_EL1 registers
+ * (HVC #0x5632). When this CPU is in non-VHE (E2H=0), accesses target VNCR
+ * (L2's EL1 state) so L1's own physical EL1 state is never clobbered; when
+ * this CPU is in VHE (E2H=1), accesses target L1's own hardware EL12 state
+ * and track VBAR_EL1 updates for Current-EL vector SPSR promotion.
+ */
+bool hv_nv2_handle_l1_nv1_sysreg(struct exc_info *ctx, u64 esr)
+{
+    struct hv_nv2_cpu *c = hv_nv2_this();
+    if (!c->armed || c->child)
+        return false;
+
+    u64 key = esr & ESR_ISS & ~(ESR_ISS_MSR_Rt | ESR_ISS_MSR_DIR);
+    unsigned rt = (unsigned)((esr >> 5) & 31);
+    bool read = (esr & 1) != 0;
+    u64 value = rt == 31 ? 0 : ctx->regs[rt];
+    bool e2h = (VN(c, V_HCR) & HCR_E2H) != 0;
+
+    if (!e2h) {
+        u64 *slot = NULL;
+        switch (key) {
+            case KEY(3, 0, 1, 0, 0): slot = &VN(c, V_SCTLR); break;
+            case KEY(3, 0, 1, 0, 1): slot = &VN(c, V_ACTLR); break;
+            case KEY(3, 0, 1, 0, 2): slot = &VN(c, V_CPACR); break;
+            case KEY(3, 0, 2, 0, 0): slot = &VN(c, V_TTBR0); break;
+            case KEY(3, 0, 2, 0, 1): slot = &VN(c, V_TTBR1); break;
+            case KEY(3, 0, 2, 0, 2): slot = &VN(c, V_TCR); break;
+            case KEY(3, 0, 4, 0, 0): slot = &VN(c, V_SPSR); break;
+            case KEY(3, 0, 4, 0, 1): slot = &VN(c, V_ELR); break;
+            case KEY(3, 0, 5, 1, 0): slot = &VN(c, V_AFSR0); break;
+            case KEY(3, 0, 5, 1, 1): slot = &VN(c, V_AFSR1); break;
+            case KEY(3, 0, 5, 2, 0): slot = &VN(c, V_ESR); break;
+            case KEY(3, 0, 6, 0, 0): slot = &VN(c, V_FAR); break;
+            case KEY(3, 0, 10, 2, 0): slot = &VN(c, V_MAIR); break;
+            case KEY(3, 0, 10, 3, 0): slot = &VN(c, V_AMAIR); break;
+            case KEY(3, 0, 12, 0, 0): slot = &VN(c, V_VBAR); break;
+            case KEY(3, 0, 13, 0, 1): slot = &VN(c, V_CONTEXTIDR); break;
+            case KEY(3, 0, 14, 1, 0): slot = &c->cntkctl12; break;
+            default:
+                return false;
+        }
+        if (read)
+            value = *slot;
+        else
+            *slot = value;
+    } else {
+        switch (key) {
+            case KEY(3, 0, 1, 0, 0):
+                if (read) value = mrs(NV2_SCTLR_EL12);
+                else {
+                    msr(NV2_SCTLR_EL12, value);
+                    if (value & SCTLR_M) {
+                        sysop("isb");
+                        hv_sw_vel2_note_vbar(mrs(NV2_VBAR_EL12));
+                    }
+                }
+                break;
+            case KEY(3, 0, 1, 0, 1):
+                if (read) value = mrs(ACTLR_EL1);
+                else msr(ACTLR_EL1, value);
+                break;
+            case KEY(3, 0, 1, 0, 2):
+                if (read) value = mrs(NV2_CPACR_EL12);
+                else msr(NV2_CPACR_EL12, value);
+                break;
+            case KEY(3, 0, 2, 0, 0):
+                if (read) value = mrs(NV2_TTBR0_EL12);
+                else msr(NV2_TTBR0_EL12, value);
+                break;
+            case KEY(3, 0, 2, 0, 1):
+                if (read) value = mrs(NV2_TTBR1_EL12);
+                else msr(NV2_TTBR1_EL12, value);
+                break;
+            case KEY(3, 0, 2, 0, 2):
+                if (read) value = mrs(NV2_TCR_EL12);
+                else msr(NV2_TCR_EL12, value);
+                break;
+            case KEY(3, 0, 4, 0, 0):
+                if (read) value = mrs(NV2_SPSR_EL12);
+                else msr(NV2_SPSR_EL12, value);
+                break;
+            case KEY(3, 0, 4, 0, 1):
+                if (read) value = mrs(NV2_ELR_EL12);
+                else msr(NV2_ELR_EL12, value);
+                break;
+            case KEY(3, 0, 5, 1, 0):
+                if (read) value = mrs(NV2_AFSR0_EL12);
+                else msr(NV2_AFSR0_EL12, value);
+                break;
+            case KEY(3, 0, 5, 1, 1):
+                if (read) value = mrs(NV2_AFSR1_EL12);
+                else msr(NV2_AFSR1_EL12, value);
+                break;
+            case KEY(3, 0, 5, 2, 0):
+                if (read) value = mrs(NV2_ESR_EL12);
+                else msr(NV2_ESR_EL12, value);
+                break;
+            case KEY(3, 0, 6, 0, 0):
+                if (read) value = mrs(NV2_FAR_EL12);
+                else msr(NV2_FAR_EL12, value);
+                break;
+            case KEY(3, 0, 10, 2, 0):
+                if (read) value = mrs(NV2_MAIR_EL12);
+                else msr(NV2_MAIR_EL12, value);
+                break;
+            case KEY(3, 0, 10, 3, 0):
+                if (read) value = mrs(NV2_AMAIR_EL12);
+                else msr(NV2_AMAIR_EL12, value);
+                break;
+            case KEY(3, 0, 12, 0, 0):
+                if (read) {
+                    value = mrs(NV2_VBAR_EL12);
+                } else {
+                    msr(NV2_VBAR_EL12, value);
+                    sysop("isb");
+                    hv_sw_vel2_note_vbar(value);
+                }
+                break;
+            case KEY(3, 0, 13, 0, 1):
+                if (read) value = mrs(NV2_CTXIDR_EL12);
+                else msr(NV2_CTXIDR_EL12, value);
+                break;
+            case KEY(3, 0, 14, 1, 0):
+                if (read) value = mrs(NV2_CNTKCTL_EL12);
+                else msr(NV2_CNTKCTL_EL12, value);
+                break;
+            default:
+                return false;
+        }
+    }
+
+    if (read && rt < 31)
+        ctx->regs[rt] = value;
+    c->n_sysreg++;
+    if (!read)
+        sysop("isb");
+    return true;
+}
+
 void hv_nv2_report(void)
 {
     if (!hv_windows_nested_el2_enabled())
@@ -2788,12 +3107,24 @@ void hv_nv2_report(void)
         sysreg != last_sysreg || tlbi != last_tlbi || maint != last_maint) {
         u64 used = 0, total = 0, flushes = 0, roots = 0;
         hv_shadow_s2_stats(&used, &total, &flushes, &roots);
-        printf("HV NV2: l2_ent=%lu(+%lu) exit=%lu s2_map=%lu(+%lu) emul=%lu(+%lu) "
-               "inj=%lu(+%lu) sys=%lu(+%lu) tlbi=%lu(+%lu) hw_eoi=%lu(+%lu) unk=%lu "
-               "s2pool=%lu/%lu roots=%lu flush=%lu\n",
-               entry, entry - last_entry, exit_n, map, map - last_map, emul, emul - last_emul,
-               inject, inject - last_inject, sysreg, sysreg - last_sysreg, tlbi, tlbi - last_tlbi,
-               maint, maint - last_maint, unk, used, total, roots, flushes);
+        if (hv_sw_vel2_active()) {
+            u64 sw_sh = 0, sw_tr = 0, sw_ia = 0, sw_da = 0, sw_hvc = 0, sw_fl = 0;
+            hv_sw_vel2_stats(&sw_sh, &sw_tr, &sw_ia, &sw_da, &sw_hvc, &sw_fl);
+            printf("HV NV2: l2_ent=%lu(+%lu) exit=%lu s2_map=%lu(+%lu) emul=%lu(+%lu) "
+                   "inj=%lu(+%lu) sys=%lu(+%lu) tlbi=%lu(+%lu) hw_eoi=%lu(+%lu) unk=%lu "
+                   "s2pool=%lu/%lu roots=%lu flush=%lu | sw sh=%lu tr=%lu ia=%lu da=%lu hvc=%lu fl=%lu\n",
+                   entry, entry - last_entry, exit_n, map, map - last_map, emul, emul - last_emul,
+                   inject, inject - last_inject, sysreg, sysreg - last_sysreg, tlbi, tlbi - last_tlbi,
+                   maint, maint - last_maint, unk, used, total, roots, flushes,
+                   sw_sh, sw_tr, sw_ia, sw_da, sw_hvc, sw_fl);
+        } else {
+            printf("HV NV2: l2_ent=%lu(+%lu) exit=%lu s2_map=%lu(+%lu) emul=%lu(+%lu) "
+                   "inj=%lu(+%lu) sys=%lu(+%lu) tlbi=%lu(+%lu) hw_eoi=%lu(+%lu) unk=%lu "
+                   "s2pool=%lu/%lu roots=%lu flush=%lu\n",
+                   entry, entry - last_entry, exit_n, map, map - last_map, emul, emul - last_emul,
+                   inject, inject - last_inject, sysreg, sysreg - last_sysreg, tlbi, tlbi - last_tlbi,
+                   maint, maint - last_maint, unk, used, total, roots, flushes);
+        }
         last_entry = entry;
         last_map = map;
         last_emul = emul;
