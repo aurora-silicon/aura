@@ -422,13 +422,40 @@ void hv_t8152_gic_raise(u64 cpu, u32 intid)
     gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
 }
 
+/* The CPU the guest's GICD_IROUTER names for an SPI; `self` if none can take it. */
+static int hv_gic_spi_target(u32 intid, u64 self)
+{
+    u64 mpidr[MAX_CPUS] = {0};
+    u64 candidates = 0;
+
+    for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
+        int cpu = hv_vgic3_cpu_for_frame(frame);
+        if (cpu < 0 || cpu >= MAX_CPUS)
+            continue;
+        mpidr[cpu] = smp_get_mpidr(cpu);
+        candidates |= BIT(cpu);
+    }
+    int target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
+                                candidates, MAX_CPUS);
+    return (target >= 0 && target < MAX_CPUS) ? target : (int)self;
+}
+
 static void hv_t8152_gic_set_pending(u32 intid)
 {
-    u64 cpu = smp_id();
+    u64 self = smp_id();
 
-    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+    if (!hv_t8152_gic_owned() || self >= MAX_CPUS)
         return;
-    hv_t8152_gic_raise(cpu, intid);
+    if (intid >= 32) {
+        int target = hv_gic_spi_target(intid, self);
+        hv_t8152_gic_raise((u64)target, intid);
+        if ((u64)target != self)
+            hv_kick_cpu(target);
+        else
+            hv_t8152_gic_sync_vi();
+        return;
+    }
+    hv_t8152_gic_raise(self, intid);
     hv_t8152_gic_sync_vi();
 }
 
@@ -684,19 +711,8 @@ static void hv_t8152_vspi_apply(u32 intid)
         if (gicv3_cpuif_is_active(&t8152_cpuif[cpu], intid))
             active |= BIT(cpu);
     }
-    if (pend && !active) {
-        u64 mpidr[MAX_CPUS] = {0};
-        u64 candidates = 0;
-        for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
-            int cpu = hv_vgic3_cpu_for_frame(frame);
-            if (cpu < 0 || cpu >= MAX_CPUS)
-                continue;
-            mpidr[cpu] = smp_get_mpidr(cpu);
-            candidates |= BIT(cpu);
-        }
-        target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
-                                candidates, MAX_CPUS);
-    }
+    if (pend && !active)
+        target = hv_gic_spi_target(intid, self);
 
     /* One pending copy at most, none while active anywhere (hv_vdev_spi.h). */
     struct vdev_spi_plan plan = vdev_spi_plan(pend, target, pending, active);
@@ -1145,7 +1161,27 @@ void hv_gic_cpuif_set_pending(u32 intid)
     }
 
     struct hv_gic_cpuif *s = hv_gic_cpuif_this();
-    if (s == NULL || !s->valid || intid >= HV_GIC_MAX_INTID)
+    if (s == NULL || intid >= HV_GIC_MAX_INTID)
+        return;
+
+    /*
+     * A device SPI goes to the CPU the guest routed it to, as in hv_t8152_gic_set_pending().
+     * AIC2/3 have no per-line CPU target (aic_set_affinity() is AIC1 only), so the line can
+     * arrive on any CPU, and NT keeps its interrupt objects per CPU: on one that has none
+     * for this INTID it bugchecks (0x12, TRAP_CAUSE_UNKNOWN).  The target takes it from its
+     * kick, like an SGI; a target that cannot (see hv_gic_cpuif_send_sgi()) leaves it here.
+     */
+    if (intid >= 32) {
+        int self = smp_id();
+        int target = hv_gic_spi_target(intid, self);
+        if (target != self && (target == boot_cpu_idx || smp_is_alive(target)) &&
+            gic_cpuif[target].valid) {
+            hv_gic_pending_set(&gic_cpuif[target], intid);
+            hv_kick_cpu(target);
+            return;
+        }
+    }
+    if (!s->valid)
         return;
 
     /*
