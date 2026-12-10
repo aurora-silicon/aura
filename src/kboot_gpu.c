@@ -1647,10 +1647,12 @@ static struct {
 /* Whether [a, a + a_size) and [b, b + b_size) overlap; a range that wraps extends to the end */
 static bool g15_overlaps(u64 a, u64 a_size, u64 b, u64 b_size)
 {
-    u64 a_end = a + a_size < a ? ~0UL : a + a_size;
-    u64 b_end = b + b_size < b ? ~0UL : b + b_size;
+    if (!a_size || !b_size)
+        return false;
+    u64 a_last = (a_size - 1) > (~0ULL - a) ? ~0ULL : a + (a_size - 1);
+    u64 b_last = (b_size - 1) > (~0ULL - b) ? ~0ULL : b + (b_size - 1);
 
-    return a_size && b_size && a < b_end && b < a_end;
+    return a <= b_last && b <= a_last;
 }
 
 /*
