@@ -549,6 +549,18 @@ static void hv_carrier_sync_active_summary(int cpu)
  * carrier runs a guest on), and must not reach into the other bank or past the
  * top of the AIC.
  */
+extern unsigned int psci_num_cores;
+
+static bool hv_timer_swirq_is_reserved(u32 flat_irq)
+{
+    if (flat_irq < HV_TIMER_SWIRQ_BASE ||
+        flat_irq >= HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT)
+        return false;
+    u32 slot = (flat_irq - HV_TIMER_SWIRQ_BASE) % HV_TIMER_REFLECT_SLOTS;
+    u32 cpus = psci_num_cores ? (u32)psci_num_cores : 1;
+    return slot < cpus;
+}
+
 static void hv_timer_swirq_set(bool physical, int cpu, bool on)
 {
     if (cpu < 0 || cpu >= HV_TIMER_REFLECT_SLOTS)
@@ -890,8 +902,7 @@ static void hv_native_aic_progress_deferred_irq(void)
         die = FIELD_GET(AIC_EVENT_DIE, raw_event);
         irq = FIELD_GET(AIC_EVENT_NUM, raw_event);
         flat_irq = die * aic->max_irq + irq;
-        if (type == AIC_EVENT_TYPE_HW && flat_irq >= HV_TIMER_SWIRQ_BASE &&
-            flat_irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
+        if (type == AIC_EVENT_TYPE_HW && hv_timer_swirq_is_reserved(flat_irq)) {
             aic_set_sw(flat_irq, false);
             aic_set_mask(flat_irq, true);
             HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, flat_irq, raw_event);
@@ -1301,9 +1312,6 @@ void hv_carrier_do_eoir1(u32 intid)
             PERCPU(timer_p_reflection_pending) = false;
         else if (intid == HV_GIC_TIMER_V_INTID)
             PERCPU(timer_v_reflection_pending) = false;
-        else if (chip_id == T8103 && intid >= 32 && hv_aic_alias_is_owned(intid) &&
-                 hv_vgic3_spi_enabled(intid))
-            aic_set_mask(hv_aic_alias_to_physical(intid), false);
     }
 #else
     (void)intid;
@@ -1469,7 +1477,14 @@ void hv_update_fiq(struct exc_info *ctx)
                 tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
             }
         }
-        if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
+        u64 cntp_ctl = mrs(CNTP_CTL_EL02);
+        u64 cntv_ctl = mrs(CNTV_CTL_EL02);
+        bool p_firing = hv_timer_firing(cntp_ctl) &&
+                        (chip_id != T8103 || !(cntp_ctl & CNTx_CTL_IMASK));
+        bool v_firing = hv_timer_firing(cntv_ctl) &&
+                        (chip_id != T8103 || !(cntv_ctl & CNTx_CTL_IMASK));
+
+        if (p_firing) {
             fiq_pending = true;
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
             if (!PERCPU(timer_p_reflection_pending)) {
@@ -1489,7 +1504,7 @@ void hv_update_fiq(struct exc_info *ctx)
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
         }
 
-        if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
+        if (v_firing) {
             fiq_pending = true;
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
             if (!PERCPU(timer_v_reflection_pending)) {
@@ -1895,8 +1910,7 @@ bool hv_native_aic_event_read(u64 raw_event, u64 *event)
     u32 irq = FIELD_GET(AIC_EVENT_NUM, raw_event);
     u32 flat_irq = die * aic->max_irq + irq;
     u32 ipi_event_token;
-    bool reserved = type == AIC_EVENT_TYPE_HW && flat_irq >= HV_TIMER_SWIRQ_BASE &&
-                    flat_irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT;
+    bool reserved = type == AIC_EVENT_TYPE_HW && hv_timer_swirq_is_reserved(flat_irq);
 
     if (!hv_native_aic_windows_ready() || event == NULL)
         return false;
@@ -3138,35 +3152,6 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif_active() is false until the guest enables Group 1, so Mu,
      * which does drive the AIC itself, keeps the native path unchanged.
      */
-    if (chip_id == T8103 && hv_native_aic_windows_active() && !hv_native_aic_windows_ready()) {
-        hv_get_context(ctx);
-        u32 reason = aic_ack();
-        int type = FIELD_GET(AIC_EVENT_TYPE, reason);
-        u32 irq = FIELD_GET(AIC_EVENT_NUM, reason);
-        if (type == AIC_EVENT_TYPE_HW) {
-            if (irq >= HV_TIMER_SWIRQ_BASE && irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
-                aic_set_mask(irq, true);
-                aic_set_sw(irq, false);
-            } else {
-                u32 guest_irq;
-                if (hv_aic_alias_lookup_physical(irq, &guest_irq) &&
-                    hv_vgic3_spi_enabled(guest_irq)) {
-                    virq_t pending = {
-                        .vintid = guest_irq,
-                        .priority = hv_vgic3_get_priority(guest_irq),
-                        .pending = true,
-                    };
-                    if (!virq_queue_push(&PERCPU(irq_queue), &pending) &&
-                        hv_vgic3_spi_enabled(guest_irq))
-                        aic_set_mask(irq, false);
-                    hv_update_fiq(ctx);
-                } else {
-                    aic_set_mask(irq, true);
-                }
-            }
-        }
-        return;
-    }
     if (hv_native_aic_active() && !hv_gic_cpuif_active()) {
         if (hv_native_aic_windows_ready() && PERCPU(carrier_irq_active)) {
             /*
@@ -3228,8 +3213,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * AIC EOI path that can clear the SW-pending bit, so the same event would
      * be acknowledged and injected forever.
      */
-    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && irq >= HV_TIMER_SWIRQ_BASE &&
-        irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
+    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && hv_timer_swirq_is_reserved(irq)) {
         aic_set_mask(irq, true);
         aic_set_sw(irq, false);
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);

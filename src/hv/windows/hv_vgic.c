@@ -67,7 +67,7 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8103 && chip_id != T8142 && chip_id != T8152 && chip_id != T6031 &&
+        (chip_id != T8142 && chip_id != T8152 && chip_id != T6031 &&
          chip_id != T6034))
         return;
 
@@ -1787,8 +1787,14 @@ void hv_vgicv3_init_dist_registers(void)
     // - 16 interrupt ID bits (to match what the CPU interface supports)
     // - LPIs/MSIs supported (MSIs not using an ITS)
     //
-    distributor->gicd_type_reg = (BIT(22) | BIT(21) | BIT(20) | BIT(19) | BIT(17) | BIT(4) |
-                                  BIT(3) | BIT(2) | BIT(1) | BIT(0));
+    /*
+     * T8103 (AIC1, nr_irq = 896) exposes its 32-vector apcie0 hardware MSI bank
+     * at AIC1 lines [704, 736). Size the carrier GICD to ITLinesNumber = 20
+     * (32 * 21 = 672, covering ANS2 590 and SPI3 336/617) so HalExt's deferred
+     * handoff grafts [672, 704) + MSI [704, 736) + [736, 896) cleanly.
+     */
+    u32 it_lines = (chip_id == T8103) ? 20u : 31u;
+    distributor->gicd_type_reg = (BIT(22) | BIT(21) | BIT(20) | BIT(19) | BIT(17) | it_lines);
     distributor->gicd_imp_id_reg = (BIT(10) | BIT(5) | BIT(4) | BIT(3) | BIT(1) | BIT(0));
     distributor->gicd_type_reg_2 = 0;
     distributor->gicd_err_sts = 0;

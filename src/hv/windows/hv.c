@@ -1490,6 +1490,10 @@ static void hv_t8103_prepare_board(bool standalone)
         write32(port0 + 0x828 + 0, BIT(31) | (0u << 16) | (1u << 8) | 0u);
         write32(port0 + 0x828 + 4, BIT(31) | (1u << 16) | (1u << 8) | 1u);
         write32(port0 + 0x828 + 8, BIT(31) | (0u << 16) | 0u);
+        /* Arm apcie0 port0 hardware MSI doorbell (0xfffff000 -> AIC1 [704, 736), 32 vectors). */
+        write32(port0 + 0x168, 0xfffff000u);    /* PORT_MSIADDR */
+        write32(port0 + 0x128, 0u);             /* PORT_MSIBASE (vector 0 -> AIC1 704) */
+        write32(port0 + 0x124, (5u << 4) | 1u); /* PORT_MSICFG: ilog2(32)<<4 | PORT_MSICFG_EN */
         /* Put pcie0_dart_0 (0x681008000, dart,t8020) into hardware bypass for all 16
          * streams so BCM4378 Wi-Fi/BT can DMA directly to coherent physical RAM. */
         u64 dart_base = 0x681008000ULL;
