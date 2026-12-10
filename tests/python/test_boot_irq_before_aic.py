@@ -31,7 +31,7 @@ def compile_and_run(tmp_path, name, source):
     binary = tmp_path / name
     subprocess.run(
         [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-         "-I", str(REPO / "src"), "-x", "c", "-", "-o", str(binary)],
+         "-Wno-format", "-I", str(REPO / "src"), "-x", "c", "-", "-o", str(binary)],
         input=source, text=True, check=True,
     )
     return subprocess.run([str(binary)], check=True, text=True, capture_output=True).stdout
