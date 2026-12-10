@@ -303,6 +303,9 @@ pub fn get_reg_container(
         let entry_size = (4 * (paddr_cells + addr_cells + size_cells)) as usize;
         let slice = unsafe { core::slice::from_raw_parts(ranges.value.as_ptr(), ranges.size as _) };
 
+        if slice.len() % entry_size != 0 {
+            return Err(AdtError::BadValue);
+        }
         for range in slice.chunks_exact(entry_size) {
             let (ca_ref, remainder) = range.split_at(4 * addr_cells as usize);
             let (pa_ref, cs_ref) = remainder.split_at(4 * paddr_cells as usize);
@@ -316,7 +319,7 @@ pub fn get_reg_container(
             let Some(offset) = addr.checked_sub(child_addr) else {
                 continue;
             };
-            if offset <= child_size && size <= child_size - offset {
+            if offset < child_size && size <= child_size - offset {
                 addr = parent_addr.checked_add(offset).ok_or(AdtError::BadValue)?;
                 break;
             }
