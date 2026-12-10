@@ -26,8 +26,11 @@ extern uint64_t ram_base;
 
 #define PTE_ACCESS            BIT(10)
 #define PTE_SH_NS             (0b11L << 8)
+#define PTE_S2AP_NONE         (0b00L << 6)
 #define PTE_S2AP_RW           (0b11L << 6)
 #define PTE_S2AP_RO           (0b01L << 6)
+#define PTE_XN_BOTH           BIT(54)
+#define PTE_XN_MASK           (BIT(54) | BIT(53))
 #define PTE_MEMATTR_UNCHANGED    (0b1111L << 2)
 #define PTE_MEMATTR_DEVICE_nGnRE (0b0001L << 2)
 
@@ -683,6 +686,284 @@ int hv_pt_set_writable(u64 ipa, bool writable)
     sysop("isb");
     return 0;
 }
+
+#ifdef AURA_WINDOWS
+/*
+ * Mark or unmark Execute-Never (XN[1:0] = 0b10 = BIT(54)) on all normal RW
+ * guest RAM HW leaves (L2 32 MiB blocks and L3 16 KiB pages with pa >= ram_base).
+ * Used by Software Virtual-EL2 (hv_sw_vel2.c) on non-FEAT_NV2 SoCs (T8103).
+ */
+void hv_pt_set_ram_xn(bool xn)
+{
+    u64 n1 = vaddr_bits > 36 ? BIT(vaddr_bits - VADDR_L1_OFFSET_BITS) : 1;
+
+    for (u64 i1 = 0; i1 < n1; i1++) {
+        u64 *l2 = hv_Ltop;
+        if (vaddr_bits > 36) {
+            u64 l1d = hv_Ltop[i1];
+            if (!L1_IS_TABLE(l1d))
+                continue;
+            l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+        }
+        for (u64 i2 = 0; i2 < ENTRIES_PER_L2_TABLE; i2++) {
+            u64 l2d = l2[i2];
+            if (!l2d)
+                continue;
+            if (!L2_IS_TABLE(l2d)) {
+                if (IS_HW(l2d) && (l2d & PTE_TARGET_MASK) >= ram_base &&
+                    (l2d & PTE_S2AP_RW) == PTE_S2AP_RW &&
+                    ((l2d >> 2) & 0xfULL) == 0xfULL) {
+                    u64 npte = (l2d & ~PTE_XN_MASK) | (xn ? PTE_XN_BOTH : 0ULL);
+                    __atomic_store_n(&l2[i2], npte, __ATOMIC_RELEASE);
+                }
+                continue;
+            }
+            u64 *l3 = (u64 *)(l2d & PTE_TARGET_MASK);
+            for (u64 i3 = 0; i3 < ENTRIES_PER_L3_TABLE; i3++) {
+                u64 l3d = l3[i3];
+                if (IS_HW(l3d) && (l3d & PTE_TARGET_MASK) >= ram_base &&
+                    (l3d & PTE_S2AP_RW) == PTE_S2AP_RW &&
+                    ((l3d >> 2) & 0xfULL) == 0xfULL) {
+                    u64 npte = (l3d & ~PTE_XN_MASK) | (xn ? PTE_XN_BOTH : 0ULL);
+                    __atomic_store_n(&l3[i3], npte, __ATOMIC_RELEASE);
+                }
+            }
+        }
+    }
+
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+}
+
+bool hv_pt_get_hw_leaf(u64 ipa, u64 *pte_out, bool *is_l2_out)
+{
+    if (ipa >= BIT(vaddr_bits))
+        return false;
+    u64 *l2 = hv_Ltop;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_Ltop[ipa >> VADDR_L1_OFFSET_BITS];
+        if (!L1_IS_TABLE(l1d))
+            return false;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    }
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_TABLE(l2d)) {
+        if (!IS_HW(l2d))
+            return false;
+        if (pte_out)
+            *pte_out = l2d;
+        if (is_l2_out)
+            *is_l2_out = true;
+        return true;
+    }
+    u64 l3d =
+        ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
+    if (!IS_HW(l3d))
+        return false;
+    if (pte_out)
+        *pte_out = l3d;
+    if (is_l2_out)
+        *is_l2_out = false;
+    return true;
+}
+
+int hv_pt_remap_page_attrs(u64 ipa, u64 pa, bool readable, bool writable, bool executable,
+                           bool flush_tlb)
+{
+    ipa &= ~MASK(VADDR_L3_OFFSET_BITS);
+    pa &= PTE_TARGET_MASK;
+    if (ipa >= BIT(vaddr_bits))
+        return -1;
+
+    u64 *l3 = hv_pt_get_l3(ipa);
+    u64 idx = (ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+    if (!IS_HW(l3[idx]))
+        return -1;
+
+    u64 s2ap = writable ? PTE_S2AP_RW : (readable ? PTE_S2AP_RO : PTE_S2AP_NONE);
+    u64 pte = pa | PTE_ACCESS | PTE_SH_NS | s2ap | PTE_MEMATTR_UNCHANGED |
+              (executable ? 0ULL : PTE_XN_BOTH) | FIELD_PREP(PTE_TYPE, PTE_PAGE) | PTE_VALID;
+    __atomic_store_n(&l3[idx], pte, __ATOMIC_RELEASE);
+
+    if (flush_tlb) {
+        sysop("dsb ishst");
+        sysop("tlbi vmalls12e1is");
+        sysop("dsb ish");
+        sysop("isb");
+    }
+    return 0;
+}
+
+static u64 *hv_nonvm_Ltop;
+
+static u64 *hv_pt_clone_l2_nonvm(u64 *src_l2)
+{
+    u64 *dst_l2 = memalign(PAGE_SIZE, PAGE_SIZE);
+    if (!dst_l2)
+        panic("HV SW-VEL2: failed to allocate nonvm L2 table\n");
+
+    for (u64 i2 = 0; i2 < ENTRIES_PER_L2_TABLE; i2++) {
+        u64 l2d = src_l2[i2];
+        if (!l2d) {
+            dst_l2[i2] = 0;
+            continue;
+        }
+        if (!L2_IS_TABLE(l2d)) {
+            if (IS_HW(l2d) && (l2d & PTE_TARGET_MASK) >= ram_base &&
+                (l2d & PTE_S2AP_RW) == PTE_S2AP_RW && ((l2d >> 2) & 0xfULL) == 0xfULL)
+                dst_l2[i2] = l2d & ~PTE_XN_MASK;
+            else
+                dst_l2[i2] = l2d;
+            continue;
+        }
+
+        u64 *src_l3 = (u64 *)(l2d & PTE_TARGET_MASK);
+        bool has_ram = false;
+        for (u64 i3 = 0; i3 < ENTRIES_PER_L3_TABLE; i3++) {
+            u64 l3d = src_l3[i3];
+            if (IS_HW(l3d) && (l3d & PTE_TARGET_MASK) >= ram_base &&
+                ((l3d >> 2) & 0xfULL) == 0xfULL) {
+                has_ram = true;
+                break;
+            }
+        }
+        if (!has_ram) {
+            /* Pure MMIO / hook L3 table: share directly with hv_Ltop. */
+            dst_l2[i2] = l2d;
+            continue;
+        }
+
+        u64 *dst_l3 = memalign(PAGE_SIZE, PAGE_SIZE);
+        if (!dst_l3)
+            panic("HV SW-VEL2: failed to allocate nonvm L3 table\n");
+        for (u64 i3 = 0; i3 < ENTRIES_PER_L3_TABLE; i3++) {
+            u64 l3d = src_l3[i3];
+            if (IS_HW(l3d) && (l3d & PTE_TARGET_MASK) >= ram_base &&
+                (l3d & PTE_S2AP_RW) == PTE_S2AP_RW && ((l3d >> 2) & 0xfULL) == 0xfULL)
+                dst_l3[i3] = l3d & ~PTE_XN_MASK;
+            else
+                dst_l3[i3] = l3d;
+        }
+        dst_l2[i2] = (l2d & ~PTE_TARGET_MASK) | ((u64)dst_l3 & PTE_TARGET_MASK);
+    }
+
+    return dst_l2;
+}
+
+/*
+ * Build a shadow-free L0 Stage-2 root (VMID 255) for non-VM EL1 child drops
+ * (e.g. bootmgfw/winload/ntoskrnl with V_HCR.VM=0). Shares all MMIO hook L3
+ * tables with hv_Ltop while mapping guest RAM directly to orig_pa with XN=0.
+ */
+u64 hv_pt_build_nonvm_vttbr(void)
+{
+    if (!hv_nonvm_Ltop) {
+        if (vaddr_bits > 36) {
+            u64 n1 = BIT(vaddr_bits - VADDR_L1_OFFSET_BITS);
+            u64 *dst_l1 = memalign(PAGE_SIZE, PAGE_SIZE);
+            if (!dst_l1)
+                panic("HV SW-VEL2: failed to allocate nonvm L1 table\n");
+            memset(dst_l1, 0, PAGE_SIZE);
+            for (u64 i1 = 0; i1 < n1; i1++) {
+                u64 l1d = hv_Ltop[i1];
+                if (!l1d)
+                    continue;
+                if (!L1_IS_TABLE(l1d)) {
+                    dst_l1[i1] = l1d;
+                    continue;
+                }
+                u64 *dst_l2 = hv_pt_clone_l2_nonvm((u64 *)(l1d & PTE_TARGET_MASK));
+                dst_l1[i1] = (l1d & ~PTE_TARGET_MASK) | ((u64)dst_l2 & PTE_TARGET_MASK);
+            }
+            hv_nonvm_Ltop = dst_l1;
+        } else {
+            hv_nonvm_Ltop = hv_pt_clone_l2_nonvm(hv_Ltop);
+        }
+        sysop("dsb ishst");
+    }
+
+    return (255ULL << 48) | ((u64)hv_nonvm_Ltop & PTE_TARGET_MASK);
+}
+
+int hv_pt_nonvm_set_page_ro(u64 ipa, bool ro, bool flush_tlb)
+{
+    if (!hv_nonvm_Ltop || ipa >= BIT(vaddr_bits))
+        return -1;
+
+    ipa &= ~MASK(VADDR_L3_OFFSET_BITS);
+    u64 *l2 = hv_nonvm_Ltop;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_nonvm_Ltop[ipa >> VADDR_L1_OFFSET_BITS];
+        if (!L1_IS_TABLE(l1d))
+            return -1;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    }
+
+    u64 i2 = (ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS);
+    u64 l2d = l2[i2];
+    if (!l2d)
+        return -1;
+
+    if (!L2_IS_TABLE(l2d)) {
+        if (!IS_HW(l2d))
+            return -1;
+        if (!ro)
+            return 0; /* already RWX block */
+        u64 *l3 = memalign(PAGE_SIZE, PAGE_SIZE);
+        if (!l3)
+            panic("HV SW-VEL2: failed to split nonvm L2 block\n");
+        u64 base_pa = l2d & PTE_TARGET_MASK;
+        u64 attr = (l2d & ~(PTE_TARGET_MASK | PTE_TYPE | PTE_XN_MASK)) |
+                   FIELD_PREP(PTE_TYPE, PTE_PAGE) | PTE_VALID;
+        for (u64 i3 = 0; i3 < ENTRIES_PER_L3_TABLE; i3++)
+            l3[i3] = (base_pa + (i3 << VADDR_L3_OFFSET_BITS)) | attr;
+        sysop("dsb ishst");
+        l2d = ((u64)l3 & PTE_TARGET_MASK) | FIELD_PREP(PTE_TYPE, PTE_TABLE) | PTE_VALID;
+        __atomic_store_n(&l2[i2], l2d, __ATOMIC_RELEASE);
+    }
+
+    u64 *l3 = (u64 *)(l2d & PTE_TARGET_MASK);
+    u64 i3 = (ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+    u64 l3d = l3[i3];
+    if (!IS_HW(l3d))
+        return -1;
+
+    u64 npte = (l3d & ~(PTE_S2AP_RW | PTE_XN_MASK)) | (ro ? PTE_S2AP_RO : PTE_S2AP_RW);
+    __atomic_store_n(&l3[i3], npte, __ATOMIC_RELEASE);
+
+    if (flush_tlb) {
+        sysop("dsb ishst");
+        sysop("tlbi vmalls12e1is");
+        sysop("dsb ish");
+        sysop("isb");
+    }
+    return 0;
+}
+
+bool hv_pt_nonvm_is_writable(u64 ipa)
+{
+    if (!hv_nonvm_Ltop || ipa >= BIT(vaddr_bits))
+        return false;
+
+    u64 *l2 = hv_nonvm_Ltop;
+    if (vaddr_bits > 36) {
+        u64 l1d = hv_nonvm_Ltop[ipa >> VADDR_L1_OFFSET_BITS];
+        if (!L1_IS_TABLE(l1d))
+            return false;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    }
+
+    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
+    if (!L2_IS_TABLE(l2d))
+        return IS_HW(l2d) && (l2d & PTE_S2AP_RW) == PTE_S2AP_RW;
+
+    u64 l3d =
+        ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
+    return IS_HW(l3d) && (l3d & PTE_S2AP_RW) == PTE_S2AP_RW;
+}
+#endif
 
 u64 hv_translate(u64 addr, bool s1, bool w, u64 *par_out)
 {
@@ -1549,6 +1830,78 @@ bool hv_emulate_pt_store(struct exc_info *ctx, u64 far, u64 ipa, u64 *bytes)
 
     return true;
 }
+
+#ifdef AURA_WINDOWS
+bool hv_emulate_store_pa(struct exc_info *ctx, u32 insn, u64 far, u64 pa, u64 *bytes_out)
+{
+    u64 width, vaddr = far;
+    u8 val[HV_MAX_RW_SIZE] ALIGNED(HV_MAX_RW_SIZE);
+    memset(val, 0, sizeof(val));
+
+    bool cas = (insn & PT_CAS_MASK) == PT_CAS_VAL && (insn >> 30) >= 2;
+    if (cas) {
+        width = (insn >> 30) == 3 ? 3 : 2;
+        if (bytes_out)
+            *bytes_out = 1UL << width;
+        hv_emulate_pt_cas(ctx, insn, pa);
+        return true;
+    }
+
+    /* Handle 32/64-bit LSE atomic ops (LDADD/LDCLR/LDEOR/LDSET/SWP). */
+    if ((insn & 0x3f200c00U) == 0x38200000U && (insn >> 30) >= 2) {
+        u32 opc = (insn >> 12) & 0x7U;
+        bool is_swp = ((insn >> 12) & 0xfU) == 0x8U;
+        if (is_swp || opc <= 3) {
+            u32 rs = (insn >> 16) & 31U;
+            u32 rt = insn & 31U;
+            bool is64 = (insn >> 30) == 3;
+            ctx->regs[31] = 0;
+            u64 operand = ctx->regs[rs];
+            u64 oldv;
+            if (is64) {
+                volatile u64 *p = (volatile u64 *)pa;
+                if (is_swp)
+                    oldv = __atomic_exchange_n(p, operand, __ATOMIC_ACQ_REL);
+                else if (opc == 0)
+                    oldv = __atomic_fetch_add(p, operand, __ATOMIC_ACQ_REL);
+                else if (opc == 1)
+                    oldv = __atomic_fetch_and(p, ~operand, __ATOMIC_ACQ_REL);
+                else if (opc == 2)
+                    oldv = __atomic_fetch_xor(p, operand, __ATOMIC_ACQ_REL);
+                else
+                    oldv = __atomic_fetch_or(p, operand, __ATOMIC_ACQ_REL);
+            } else {
+                volatile u32 *p = (volatile u32 *)pa;
+                u32 op32 = (u32)operand;
+                if (is_swp)
+                    oldv = __atomic_exchange_n(p, op32, __ATOMIC_ACQ_REL);
+                else if (opc == 0)
+                    oldv = __atomic_fetch_add(p, op32, __ATOMIC_ACQ_REL);
+                else if (opc == 1)
+                    oldv = __atomic_fetch_and(p, ~op32, __ATOMIC_ACQ_REL);
+                else if (opc == 2)
+                    oldv = __atomic_fetch_xor(p, op32, __ATOMIC_ACQ_REL);
+                else
+                    oldv = __atomic_fetch_or(p, op32, __ATOMIC_ACQ_REL);
+            }
+            if (rt < 31)
+                ctx->regs[rt] = oldv;
+            if (bytes_out)
+                *bytes_out = is64 ? 8 : 4;
+            return true;
+        }
+    }
+
+    if (!emulate_store(ctx, insn, (u64 *)val, &width, &vaddr))
+        return false;
+    if (vaddr != far)
+        return false;
+
+    if (bytes_out)
+        *bytes_out = 1UL << width;
+    return hv_pa_write(ctx, pa, (u64 *)val, width);
+}
+#endif
 
 bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
 {

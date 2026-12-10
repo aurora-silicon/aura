@@ -593,7 +593,7 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8142, 0x8152, 0x6031, 0x6034)
+NV2_CHIPS = (0x8103, 0x8142, 0x8152, 0x6031, 0x6034)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)

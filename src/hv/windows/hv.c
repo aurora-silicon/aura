@@ -24,6 +24,7 @@
 #include "hv_cppc.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
+#include "hv_sw_vel2.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
 #include "windows_gpu_fw.h"
@@ -510,6 +511,13 @@ void hv_windows_disable_nested_el2(void)
                 }
             }
         }
+    } else if (chip_id == T8103) {
+        u64 port0 = 0x681000000ULL;
+        if ((read32(port0 + 0x124) & 1u) != 0 && read32(port0 + 0x168) == 0xfffff040u) {
+            write32(port0 + 0x168, 0xfffff000u);
+            printf("HV: restored T8103 apcie0 port0 MSIADDR to 0xfffff000 for EL1 AIC1\n");
+        }
+        hv_vgic3_set_it_lines(20u);
     }
 }
 
@@ -1490,8 +1498,10 @@ static void hv_t8103_prepare_board(bool standalone)
         write32(port0 + 0x828 + 0, BIT(31) | (0u << 16) | (1u << 8) | 0u);
         write32(port0 + 0x828 + 4, BIT(31) | (1u << 16) | (1u << 8) | 1u);
         write32(port0 + 0x828 + 8, BIT(31) | (0u << 16) | 0u);
-        /* Arm apcie0 port0 hardware MSI doorbell (0xfffff000 -> AIC1 [704, 736), 32 vectors). */
-        write32(port0 + 0x168, 0xfffff000u);    /* PORT_MSIADDR */
+        /* Arm apcie0 port0 hardware MSI doorbell (0xfffff040 for GICv2m under nested EL2,
+         * 0xfffff000 for native AIC1 [704, 736) bare-metal EL1). */
+        u32 msi_addr = hv_windows_nested_el2_enabled() ? 0xfffff040u : 0xfffff000u;
+        write32(port0 + 0x168, msi_addr);       /* PORT_MSIADDR */
         write32(port0 + 0x128, 0u);             /* PORT_MSIBASE (vector 0 -> AIC1 704) */
         write32(port0 + 0x124, (5u << 4) | 1u); /* PORT_MSICFG: ilog2(32)<<4 | PORT_MSICFG_EN */
         /* Put pcie0_dart_0 (0x681008000, dart,t8020) into hardware bypass for all 16
@@ -2182,6 +2192,8 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
         hv_arm_tick(true);
     if (arm_nv2)
         hv_nv2_cpu_arm();
+    else if (hv_sw_vel2_active())
+        hv_sw_vel2_enter_nonvm_child();
 }
 
 /*
