@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "fb.h"
+#include "hv_platform.h"
 #include "hv_exc_internal.h"
 #include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
@@ -1391,6 +1392,8 @@ static bool hv_carrier_irq_pending(void)
 }
 
 
+static u64 hv_timer_posted_cval[MAX_CPUS][2];
+
 void hv_update_fiq(struct exc_info *ctx)
 {
     /* Never clobber an active L2 VM's HCR_EL2.VI or L2 timer gates. */
@@ -1452,6 +1455,20 @@ void hv_update_fiq(struct exc_info *ctx)
          * assert HCR.VI.  The HAL then takes an ordinary IRQ and reads the AIC
          * EVENT hook, which returns the native Apple source value 2 or 3.
          */
+        if (hv_soc_caps_get()->poll_timer_rearm) {
+            if (PERCPU(timer_p_reflection_pending) &&
+                mrs(CNTP_CVAL_EL02) != hv_timer_posted_cval[smp_id()][0]) {
+                PERCPU(timer_p_reflection_pending) = false;
+                PERCPU(timer_p_event_unread) = false;
+                tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+            }
+            if (PERCPU(timer_v_reflection_pending) &&
+                mrs(CNTV_CVAL_EL02) != hv_timer_posted_cval[smp_id()][1]) {
+                PERCPU(timer_v_reflection_pending) = false;
+                PERCPU(timer_v_event_unread) = false;
+                tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+            }
+        }
         if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
             fiq_pending = true;
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
@@ -1460,6 +1477,7 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_p_fiq_count)++;
                 PERCPU(timer_p_reflection_pending) = true;
                 PERCPU(timer_p_event_unread) = true;
+                hv_timer_posted_cval[smp_id()][0] = mrs(CNTP_CVAL_EL02);
                 HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 0,
                                         PERCPU(timer_p_fiq_count));
             }
@@ -1479,6 +1497,7 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_v_fiq_count)++;
                 PERCPU(timer_v_reflection_pending) = true;
                 PERCPU(timer_v_event_unread) = true;
+                hv_timer_posted_cval[smp_id()][1] = mrs(CNTV_CVAL_EL02);
                 HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 1,
                                         PERCPU(timer_v_fiq_count));
             }
