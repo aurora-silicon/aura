@@ -761,6 +761,15 @@ static void t6030_armed(void)
     prepare(&t6030_fx);
     run();
 }
+static void t6030_fw_reserved(void)
+{
+    prepare(&t6030_fx);
+    assert(fdt_add_mem_rsv(dtbuf, FW_TEXT, 0x4000) == 0);
+    run();
+    assert(log_has("overlaps /memreserve/"));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    assert(gpu >= 0 && fdt_stringlist_search(dtbuf, gpu, "memory-region-names", "fw-text") < 0);
+}
 static void t6030_unknown_fw(void)
 {
     prepare(&t6030_fx);
@@ -4061,6 +4070,9 @@ static const struct {
 #endif
     {"t6030-dry", t6030_dry},
     {"t6030-armed", t6030_armed},
+#ifdef G15_NEW
+    {"t6030-fw-reserved", t6030_fw_reserved},
+#endif
     {"t6030-unknown-fw", t6030_unknown_fw},
     {"t6030-wrong-id", t6030_wrong_id},
     {"t6030-core-mask", t6030_core_mask},
