@@ -862,6 +862,34 @@ static bool t8142_prepare_reset_vector(u64 rvbar)
     if (vector == (u64)_vectors_start)
         return true;
 
+#ifdef J704_CHAINLOAD_RELOCATE
+    /*
+     * J704 chainload relocation: start.S leaves "ldr x16, 1f; br x16; 1: .quad <new
+     * _vectors_start>" at each old _vectors_start it moves away from (one relay per load, e.g.
+     * the resident's base -> a first aura -> this one). Follow at most four relays from the
+     * locked vector and accept it only if they end here. Read only: nothing is written. The
+     * lines are invalidated first so the reads see memory, which is what a core starting with
+     * its MMU off fetches.
+     */
+    if (relocated_from) {
+        u64 at = vector;
+        for (int hop = 0; hop < 4; hop++) {
+            if (at & 0x3f)
+                break;
+            __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
+            sysop("dsb sy");
+            if (read32(at) != 0x58000050 || read32(at + 4) != 0xd61f0200)
+                break;
+            at = read64(at + 8);
+            if (at == (u64)_vectors_start) {
+                printf("SMP: T8142 RVBAR 0x%lx reaches _vectors_start %p through %d relay(s)\n",
+                       vector, _vectors_start, hop + 1);
+                return true;
+            }
+        }
+    }
+#endif
+
     /*
      * Resident images can lock RVBAR at the load base, old header padding, or
      * (for a kcbz=0 Mach-O boot object whose iBoot ignores kcev) the outer

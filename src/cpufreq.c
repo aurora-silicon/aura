@@ -928,6 +928,31 @@ static int windows_boot_ladder_target(const struct cluster_t *c, const char *lad
     return 0;
 }
 
+#define T6000_WINDOWS_PCPU_TARGET 15u
+
+int cpufreq_t6000_windows_boot(void)
+{
+    if (chip_id != T6000)
+        return -1;
+
+    for (unsigned int i = 0; t6000_clusters[i].base; i++) {
+        const struct cluster_t *c = &t6000_clusters[i];
+        if (!c->pcluster)
+            continue;
+        u32 cur = pstate_reg_to_pstate(read64(c->base + CLUSTER_PSTATE));
+        for (u32 ps = cur + 1u; ps <= T6000_WINDOWS_PCPU_TARGET; ps++) {
+            if (set_pstate(c, ps)) {
+                printf("cpufreq: T6000 %s failed stepping to P%u\n", c->name, ps);
+                return -1;
+            }
+        }
+        printf("cpufreq: T6000 %s at P%u (0x%lx)\n", c->name,
+               pstate_reg_to_pstate(read64(c->base + CLUSTER_PSTATE)),
+               read64(c->base + CLUSTER_PSTATE));
+    }
+    return 0;
+}
+
 int cpufreq_t6031_windows_boot(void)
 {
     const struct cluster_t *clusters;

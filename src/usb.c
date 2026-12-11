@@ -1166,6 +1166,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         } else {
             write32(pipe + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DUMMY);
             udelay(10);
+            set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
         }
 
         /* On J514s, Stage 1 aura-stage1.macho already ran usb_phy_bringup() with M1

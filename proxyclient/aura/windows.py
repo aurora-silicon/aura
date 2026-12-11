@@ -89,8 +89,20 @@ MTP_RESERVED_SIZE = 0x200000
 MTP_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
     "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
+    "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
+}
+
+# `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
+USB_ADT_PROFILES = {
+    "j313-v1": (0x8103, "MacBookAir10,1"),
+    "j813-v1": (0x8142, "Mac17,3"),
+    "j815-v1": (0x8142, "Mac17,4"),
+    "j704-v1": (0x8142, "Mac17,2"),
+    "j516c-v1": (0x6031, "Mac15,9"),
+    "j514s-v1": (0x6030, "Mac15,6"),
+    "j316s-v1": (0x6000, "MacBookPro18,1"),
 }
 
 
@@ -450,27 +462,16 @@ def plan_profile(filename):
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
-        usb = {
-            (0x8142, "Mac17,3"): "j813-v1",
-            (0x8142, "Mac17,4"): "j815-v1",
-            (0x6031, "Mac15,9"): "j516c-v1",
-            (0x6030, "Mac15,6"): "j514s-v1",
-        }.get((chip, model), usb)
-    if usb == "j813-v1":
-        require(chip == 0x8142 and model == "Mac17,3",
-                "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
-    elif usb == "j815-v1":
-        require(chip == 0x8142 and model == "Mac17,4",
-                "j815-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,4")
-    elif usb == "j516c-v1":
-        require(chip == 0x6031 and model == "Mac15,9",
-                "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
-    elif usb == "j514s-v1":
-        require(chip == 0x6030 and model == "Mac15,6",
-                "j514s-v1 USB-C/USB4 handoff requires chip 0x6030 and model Mac15,6")
+        usb = next((name for name, target in USB_ADT_PROFILES.items()
+                    if target == (chip, model)), usb)
+    if isinstance(usb, str) and usb in USB_ADT_PROFILES:
+        want_chip, want_model = USB_ADT_PROFILES[usb]
+        require(chip == want_chip and model == want_model,
+                f"{usb} USB-C/USB4 handoff requires chip {want_chip:#x} and model {want_model}")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j815-v1, j516c-v1, or j514s-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, "
+                + ", ".join(USB_ADT_PROFILES))
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
@@ -559,12 +560,18 @@ def plan_profile(filename):
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
-        pcie = {(0x6031, "Mac15,9"): "j516c-v1", (0x6030, "Mac15,6"): "j514s-v1"}.get((chip, model), pcie)
-    require(pcie in ("disabled", "j516c-v1", "j514s-v1"), "unsupported PCIe handoff profile")
+        pcie = {
+            (0x6031, "Mac15,9"): "j516c-v1",
+            (0x6030, "Mac15,6"): "j514s-v1",
+            (0x6000, "MacBookPro18,1"): "j316s-v1",
+        }.get((chip, model), pcie)
+    require(pcie in ("disabled", "j516c-v1", "j514s-v1", "j316s-v1"), "unsupported PCIe handoff profile")
     require(pcie != "j516c-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
     require(pcie != "j514s-v1" or (chip == 0x6030 and model == "Mac15,6"),
             "j514s-v1 PCIe handoff requires chip 0x6030 and model Mac15,6")
+    require(pcie != "j316s-v1" or (chip == 0x6000 and model == "MacBookPro18,1"),
+            "j316s-v1 PCIe handoff requires chip 0x6000 and model MacBookPro18,1")
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
     on_poweroff = profile.get("on_poweroff", "stay")
@@ -597,7 +604,7 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8142, 0x8152, 0x6031, 0x6034)
+NV2_CHIPS = (0x8103, 0x8142, 0x8152, 0x6031, 0x6034)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)
@@ -1032,11 +1039,16 @@ from .windows_pcie_t6031 import (  # noqa: F401
     prepare_j516c_pcie_handoff,
     prepare_j516c_pcie_power,
 )
+from .windows_pcie_t6000 import (  # noqa: F401
+    prepare_j316s_pcie_handoff,
+    prepare_j316s_pcie_power,
+    prepare_j316s_usb_handoff,
+)
 
 
 def source_manifest():
     root = Path(__file__).resolve().parents[1]
-    names = ("aura/windows.py", "aura/windows_vdevs.py", "aura/windows_pcie_t6031.py",
+    names = ("aura/windows.py", "aura/windows_vdevs.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
              "aura/windows_serial.py", "aura/windows_cdc.py",
              "aura/hv/__init__.py", "aura/hv/xfer.py", "aura/proxy.py", "tools/boot_windows.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
@@ -1215,9 +1227,12 @@ class HardwareSession:
         self.hv.windows_wfi = getattr(plan, "wfi", "poll")
         self.hv.windows_nested_el2 = getattr(plan, "nested_el2", False)
         prepare_j516c_pcie_power(self.hv)
+        prepare_j316s_pcie_power(self.hv)
         self.hv.init()
         self.hv.set_logfile(self.iface.tty_log)
         prepare_j516c_pcie_handoff(self.hv)
+        prepare_j316s_pcie_handoff(self.hv)
+        prepare_j316s_usb_handoff(self.hv)
         prepare_n1_handoff(self.hv)
         if plan.xfer is not None:
             # Before load/start: start()'s pt_update() must see the RESERVED tracers.

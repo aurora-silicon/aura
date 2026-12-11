@@ -1757,7 +1757,8 @@ class HV(Reloadable):
                                    MTP_PROFILES, MTP_RESERVED_SIZE, ecpu_boot_state_khz,
                                    mtp_reserved_base, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
                                    CONFIG_T8152_WFI, T8152_CHIP, T8152_CPUS, T8152_PMU_UNDEF,
-                                   WindowsLaunchRefused, validate_capabilities)
+                                   USB_ADT_PROFILES, WindowsLaunchRefused,
+                                   validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
             if self.windows_nested_el2:
                 self.windows_gic_cpuif = "software"
@@ -1774,10 +1775,10 @@ class HV(Reloadable):
                 raise ValueError("t8152-pmu-undef is a T8152 guest compatibility")
             elif (self.windows_guest_ram is not None or self.windows_ipi != "poll" or
                   (self.windows_gic_cpuif != "carrier" and
-                   self.adt["/chosen"].chip_id not in (0x8142, 0x8152, 0x6031, 0x6034)) or
+                   self.adt["/chosen"].chip_id not in (0x8103, 0x8142, 0x8152, 0x6031, 0x6034)) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
-                  self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1", "j514s-v1") or
+                  self.windows_usb not in ("disabled", *USB_ADT_PROFILES) or
                   self.windows_input != "off" or self.windows_scanout):
                 raise ValueError("guest RAM window, IPI mode, GIC cpuif, the AHCI disk, USB "
                                  "passthrough and the input device are T8152 options")
@@ -1799,7 +1800,7 @@ class HV(Reloadable):
                                      "CPU interface")
                 if self.windows_framebuffer != "bgra-shadow":
                     raise ValueError("T8152 scanout: flips need the BGRA shadow framebuffer")
-            if self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1", "j514s-v1"):
+            if self.windows_usb not in ("disabled", *USB_ADT_PROFILES):
                 from ..windows import parse_windows_usb
                 if not parse_windows_usb(self.windows_usb):
                     raise ValueError("windows_usb must be disabled or name drd1/drd3")
@@ -1901,7 +1902,7 @@ class HV(Reloadable):
                 if self.windows_ahci is not None:
                     from ..windows import CONFIG_T8152_AHCI
                     flags |= CONFIG_T8152_AHCI
-                if self.windows_usb not in ("disabled", "j813-v1", "j815-v1", "j516c-v1", "j514s-v1"):
+                if self.windows_usb not in ("disabled", *USB_ADT_PROFILES):
                     from ..windows import CONFIG_T8152_USB
                     flags |= CONFIG_T8152_USB
                 if self.windows_input != "off":
@@ -2197,10 +2198,11 @@ class HV(Reloadable):
         when on.  The handshake Mu acts on, aura,windows-usb-v1, is never written here: only
         set_windows_usb_handshake() after ATTACH succeeded adds it."""
         import re
-        from ..windows import (USB_DISABLED_PROPERTY, USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
+        from ..windows import (USB_ADT_PROFILES, USB_DISABLED_PROPERTY,
+                               USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
                                parse_windows_usb, usb_port_mask)
-        if self.windows_usb in ("j813-v1", "j815-v1", "j516c-v1", "j514s-v1"):
-            # J813/J815/J516c/J514s keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
+        if self.windows_usb in USB_ADT_PROFILES:
+            # These keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
             # (the proxy port itself is stripped below in setup_adt() via self.iodev - IODEV.USB0).
             chosen = self.adt["/chosen"]
             for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
@@ -2510,26 +2512,47 @@ class HV(Reloadable):
 
         if self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
-            for prefix in ("/arm-io/dart-usb%d",
-                           "/arm-io/atc-phy%d",
-                           "/arm-io/usb-drd%d",
-                           "/arm-io/acio%d",
-                           "/arm-io/acio-cpu%d",
-                           "/arm-io/dart-acio%d",
-                           "/arm-io/apciec%d",
-                           "/arm-io/dart-apciec%d",
-                           "/arm-io/apciec%d-piodma",
-                           "/arm-io/i2c0/hpmBusManager/hpm%d",
-                           "/arm-io/i2c0/hpmBusManager1/hpm%d",
-                           "/arm-io/i2c3/hpmBusManager0/hpm%d",
-                           "/arm-io/nub-spmi-a0/hpm%d",
-                           "/arm-io/nub-spmi-a1/hpm%d",
-                           "/arm-io/atc%d-dpxbar",
-                           "/arm-io/atc%d-dpphy",
-                           "/arm-io/atc%d-dpin0",
-                           "/arm-io/atc%d-dpin1",
-                           "/arm-io/atc-phy%d",
-                          ):
+            shared_proxy_usb4 = getattr(self, "windows_usb", None) in ("j813-v1", "j516c-v1")
+            if shared_proxy_usb4:
+                # Same-port Aura USB2 proxy + guest USB4/Thunderbolt split:
+                # Keep usb-drd%d and dart-usb%d hidden/owned by Aura for the live USB2 CDC proxy,
+                # while preserving atc-phy%d, acio%d, acio-cpu%d, dart-acio%d, apciec%d, and hpm%d
+                # so Mu + AppleTypeC + AppleUsb4 can run 40 Gbps USB4/XDomain on the high-speed
+                # lanes without touching USB2PHY or PIPEHANDLER.
+                chosen = self.adt["/chosen"]
+                chosen._properties["aura,proxy-usb4-port-mask"] = 1 << idx
+                chosen._types["aura,proxy-usb4-port-mask"] = (Int32ul, False)
+                print(f"Windows USB {self.windows_usb}: sharing proxy port {idx} "
+                      f"(Aura owns USB2/usb-drd{idx}, guest gets USB4/acio{idx})")
+                prefixes = ("/arm-io/dart-usb%d",
+                            "/arm-io/usb-drd%d",
+                            "/arm-io/atc%d-dpxbar",
+                            "/arm-io/atc%d-dpphy",
+                            "/arm-io/atc%d-dpin0",
+                            "/arm-io/atc%d-dpin1",
+                           )
+            else:
+                prefixes = ("/arm-io/dart-usb%d",
+                            "/arm-io/atc-phy%d",
+                            "/arm-io/usb-drd%d",
+                            "/arm-io/acio%d",
+                            "/arm-io/acio-cpu%d",
+                            "/arm-io/dart-acio%d",
+                            "/arm-io/apciec%d",
+                            "/arm-io/dart-apciec%d",
+                            "/arm-io/apciec%d-piodma",
+                            "/arm-io/i2c0/hpmBusManager/hpm%d",
+                            "/arm-io/i2c0/hpmBusManager1/hpm%d",
+                            "/arm-io/i2c3/hpmBusManager0/hpm%d",
+                            "/arm-io/nub-spmi-a0/hpm%d",
+                            "/arm-io/nub-spmi-a1/hpm%d",
+                            "/arm-io/atc%d-dpxbar",
+                            "/arm-io/atc%d-dpphy",
+                            "/arm-io/atc%d-dpin0",
+                            "/arm-io/atc%d-dpin1",
+                            "/arm-io/atc-phy%d",
+                           )
+            for prefix in prefixes:
                 name = prefix % idx
                 print(f"Removing ADT node {name}")
                 try:

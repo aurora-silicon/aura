@@ -67,7 +67,7 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8103 && chip_id != T8142 && chip_id != T8152 && chip_id != T6030 &&
+        (chip_id != T8142 && chip_id != T8152 && chip_id != T6030 &&
          chip_id != T6031 && chip_id != T6034))
         return;
 
@@ -414,7 +414,7 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             case GIC_DIST_IROUTER32 ... GIC_DIST_IROUTER1019:
                 u32 reg_num;
                 u64 mpidr = 0;
-                u32 cpu_num;
+                int cpu_num;
                 reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
                 distributor->gicd_interrupt_router_regs[reg_num] = *val;
 
@@ -423,8 +423,16 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 mpidr |= (u64)MPIDR_AFF2(*val) << 16;
                 mpidr |= (u64)MPIDR_AFF3(*val) << 32;
                 cpu_num = smp_get_id(mpidr);
+                if (cpu_num < 0)
+                    cpu_num = boot_cpu_idx;
 
-                aic_set_affinity(reg_num + 32, cpu_num);
+                if (aic && aic->version == 1 && hv_windows_nested_el2_enabled()) {
+                    u32 intid = reg_num + 32;
+                    if (hv_aic_alias_is_owned(intid))
+                        aic_set_affinity((int)hv_aic_alias_to_physical(intid), cpu_num);
+                } else {
+                    aic_set_affinity(reg_num + 32, cpu_num);
+                }
                 vgic_log("HV vGIC DEBUG [INFO] [Distributor]: interrupt routing register %d = %d\n",
                          reg_num, cpu_num);
                 register_handled = true;
@@ -506,10 +514,14 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                      * hv_aic_alias_is_owned().
                      */
                     if (hv_aic_alias_is_owned(irq_num)) {
-                        aic_set_mask(hv_aic_alias_to_physical(irq_num), false);
+                        u32 phys = hv_aic_alias_to_physical(irq_num);
+                        if (aic && aic->version == 1 && phys < aic->nr_irq &&
+                            read32(aic->base + aic->regs.tgt_cpu + phys * 4) == 0)
+                            aic_set_affinity((int)phys, boot_cpu_idx);
+                        aic_set_mask((int)phys, false);
                         hv_vgic_arm_device_delivery(irq_num);
                         vgic_log("HV vGIC DEBUG [Info] [AIC]: unmasking irq %d (physical %d)\n",
-                                 irq_num, hv_aic_alias_to_physical(irq_num));
+                                 irq_num, phys);
                     }
                 }
             }
@@ -536,10 +548,24 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             //
             // There has to be a way more efficient way of doing this...
             //
+            /*
+             * Publish GICD_ICENABLER before masking the physical AIC line so
+             * concurrent EOI or hv_exc_irq() paths observe the SPI as disabled
+             * and do not unmask a line the guest masked (e.g. KMDF passive
+             * interrupt handling masking via GICD_ICENABLER before EOIR1).
+             */
+            u32 newly_disabled = current_val & value_ic_enabler;
+            value_is_enabler &= ~newly_disabled;
+            value_ic_enabler &= ~newly_disabled;
+            if (reg_num != 0) {
+                __atomic_store_n(&distributor->gicd_interrupt_set_enable_regs[reg_num],
+                                 value_is_enabler, __ATOMIC_RELEASE);
+                __atomic_store_n(&distributor->gicd_interrupt_clear_enable_regs[reg_num],
+                                 value_ic_enabler, __ATOMIC_RELEASE);
+            }
+
             for (u32 i = 0; i < 32; i++) {
-                if (((current_val & BIT(i)) != 0) && ((value_ic_enabler & BIT(i)) != 0)) {
-                    value_is_enabler &= ~BIT(i);
-                    value_ic_enabler &= ~BIT(i);
+                if ((newly_disabled & BIT(i)) != 0) {
                     irq_num = (32 * reg_num) + i;
 
                     /*
@@ -557,12 +583,6 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                                  irq_num, hv_aic_alias_to_physical(irq_num));
                     }
                 }
-            }
-            if (reg_num == 0) {
-
-            } else {
-                distributor->gicd_interrupt_set_enable_regs[reg_num] = value_is_enabler;
-                distributor->gicd_interrupt_clear_enable_regs[reg_num] = value_ic_enabler;
             }
             register_handled = true;
             /* Synchronous emulation completes ICENABLER immediately; keep RWP clear. */
@@ -1779,12 +1799,26 @@ void hv_vgicv3_init_dist_registers(void)
     // - 16 interrupt ID bits (to match what the CPU interface supports)
     // - LPIs/MSIs supported (MSIs not using an ITS)
     //
-    distributor->gicd_type_reg = (BIT(22) | BIT(21) | BIT(20) | BIT(19) | BIT(17) | BIT(4) |
-                                  BIT(3) | BIT(2) | BIT(1) | BIT(0));
+    /*
+     * T8103 (AIC1, nr_irq = 896) exposes its 32-vector apcie0 hardware MSI bank
+     * at AIC1 lines [704, 736). In bare-metal EL1 mode, size the carrier GICD
+     * to ITLinesNumber = 20 (32 * 21 = 672, covering ANS2 590 and SPI3 336/617)
+     * so HalExt's deferred handoff grafts [672, 704) + MSI [704, 736) + [736, 896)
+     * cleanly. In nested EL2 (Hyper-V GICv3) mode, expose the full 1024-line
+     * distributor (ITLinesNumber = 31) so USB (777/857) and GICv2m work natively.
+     */
+    u32 it_lines = (chip_id == T8103 && !hv_windows_nested_el2_enabled()) ? 20u : 31u;
+    distributor->gicd_type_reg = (BIT(22) | BIT(21) | BIT(20) | BIT(19) | BIT(17) | it_lines);
     distributor->gicd_imp_id_reg = (BIT(10) | BIT(5) | BIT(4) | BIT(3) | BIT(1) | BIT(0));
     distributor->gicd_type_reg_2 = 0;
     distributor->gicd_err_sts = 0;
     return;
+}
+
+void hv_vgic3_set_it_lines(u32 it_lines)
+{
+    if (distributor)
+        distributor->gicd_type_reg = (distributor->gicd_type_reg & ~0x1fu) | (it_lines & 0x1fu);
 }
 
 void hv_vgicv3_assign_redist_affinity_value(u16 cpu_num, bool last_cpu)
@@ -2402,10 +2436,10 @@ void hv_vgicv3_init(void)
             // Pro/Max/Ultra or M2 Max/Ultra machine. Each set of parameters now
             // terminates. See docs/vgic-t6020-tables-and-init.md (same
             // ADT-derived-count reasoning as the T6020 case above).
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = (u16)smp_cpu_count();
+            dist_base = DIST_BASE_36_BIT;
+            redist_base = REDIST_BASE_36_BIT;
+            its_base = ITS_BASE_36_BIT;
+            num_cpus = hv_vgic_live_cpu_count();
             break;
         case T6021:
         case T6022:
@@ -2494,7 +2528,8 @@ void hv_vgicv3_init(void)
     hv_map_hook(its_base, handle_vgic_its_access, 0x10000);
 #endif
 
-    if (chip_id == T6031 || chip_id == T6034 || chip_id == T8152) {
+    if (chip_id == T6031 || chip_id == T6034 || chip_id == T8152 ||
+        (chip_id == T8103 && hv_windows_nested_el2_enabled())) {
         printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
                V2M_BASE_T6031, V2M_SPI_BASE_T6031,
                V2M_SPI_BASE_T6031 + V2M_SPI_COUNT_T6031 - 1);

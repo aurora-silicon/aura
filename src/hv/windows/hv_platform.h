@@ -38,6 +38,8 @@ struct hv_soc_caps {
     /* CPU & interrupt architecture */
     bool absent_pmuv3;              /* Architectural PMUv3 absent/UNDEF at EL1 */
     bool soft_gic_cpuif;            /* Uses trapped software GIC CPU interface */
+    bool smc_trap_chicken;          /* HCR_EL2.TSC is inert: trap SMC via HID1/EHID20 */
+    bool poll_timer_rearm;          /* No ECV: detect guest timer rearm by a changed CVAL */
     u32 gic_timer_p_ppi;            /* GTDT Non-Secure EL1 physical timer PPI (0 -> 30) */
     u32 gic_timer_v_ppi;            /* GTDT EL1 virtual timer PPI (0 -> 27) */
     bool force_arch_actlr_el12;     /* Must use architectural ACTLR_EL12 (never IMPDEF alias) */
@@ -48,9 +50,11 @@ struct hv_soc_caps {
     bool supports_j804_board_vdevs; /* Supports J804 board-specific USB/input/scanout tables */
     bool supports_cpufreq_hvc;      /* Supports Windows CPUFreq HVC/boot profile */
     bool supports_t6031_boot_dvfs;  /* Applies cpufreq_t6031_windows_boot() */
+    bool t6000_boot_pstate;         /* Applies cpufreq_t6000_windows_boot() */
     bool supports_t8142_ecpu_cfg;   /* Supports hv_windows_configure_ecpu() */
     bool supports_mtp_handoff;      /* Supports Windows MTP handoff */
-    bool supports_deep_wfi_cap;     /* Advertises HV_AURA_CAP_DEEP_WFI + PMCCNTR fastpath */
+    bool supports_deep_wfi_cap;     /* Advertises HV_AURA_CAP_DEEP_WFI */
+    bool supports_sysreg_fastpath;  /* Assembly PMCCNTR/MMFR0 fastpath in _v_hv_sync */
 
     /* Platform & peripheral handoff */
     bool log_tso_boot_sysregs;      /* Log AIDR/ACTLR/HACR TSO bits at boot */

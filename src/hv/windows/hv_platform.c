@@ -62,7 +62,15 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* Generic T8142 fallback */
+        /*
+         * Generic T8142 fallback; mtp_boards[] decides which of them (J704) get the MTP handoff.
+         *
+         * This mode does not isolate macOS, on any T8142 board: proxyclient maps all of /arm-io
+         * into the guest, the internal NVMe (ANS) and the DARTs included.  The guest can read and
+         * write the whole disk, the macOS container too, and DMA wherever a DART it programs
+         * lets it.  flush_and_reboot() shuts down aura's own NVMe session only, not the
+         * controller the guest drives.
+         */
         .chip_id = T8142,
         .board_id = 0,
         .name = "T8142",
@@ -78,6 +86,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .supports_nv2 = true,
+        .supports_mtp_handoff = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -95,6 +104,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_t6031_boot_dvfs = true,
         .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -111,6 +121,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
         .supports_deep_wfi_cap = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -219,14 +230,48 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
+        /* J316s (MacBookPro18,1 / T6000 M1 Pro, board-id 0x0a). */
+        .chip_id = T6000,
+        .board_id = 0x0a,
+        .name = "T6000",
+        .lower_tick_when_fb_paused = true,
+        .trap_el1_cntp_timer = true,
+        .smc_trap_chicken = true,
+        .poll_timer_rearm = true,
+        .t6000_boot_pstate = true,
+        .supports_sysreg_fastpath = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .adt_36bit_va = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* Generic T6000 (M1 Pro, 36-bit VA). */
+        .chip_id = T6000,
+        .board_id = 0,
+        .name = "T6000",
+        .lower_tick_when_fb_paused = true,
+        .trap_el1_cntp_timer = true,
+        .smc_trap_chicken = true,
+        .poll_timer_rearm = true,
+        .t6000_boot_pstate = true,
+        .supports_sysreg_fastpath = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .adt_36bit_va = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
         /* T8103 (M1, 36-bit VA) */
         .chip_id = T8103,
         .board_id = 0,
         .name = "T8103",
         .trap_el1_cntp_timer = true,
         .quiesce_guest_vtimer = true,
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
+        .supports_nv2 = true,
+        .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .adt_36bit_va = true,
