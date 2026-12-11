@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The post-M4 ANS start from off on a cold-reset type (fatal-at-power-on direct cold start,
-ready-time CSTS.CFS cold recovery, and controller-state logging) plus boot watchdog shortening."""
+"""The post-M4 ANS start from off (preserving main's 4-step PMGR-reset recovery ladder when
+CSTS.CFS is set at power-on, cold-reset compatible matching, and controller-state logging) plus
+boot watchdog shortening."""
 
 from pathlib import Path
 import os
@@ -157,30 +158,38 @@ int main(void)
     assert(nvme_ans_power_on());
     assert(!strcmp(events, "PEW") && hellos == 1 && !resets_ans && !nvme_ans_cold_started);
 
-    /* Stopped and fatal at power-on, on an ANS that takes a cold reset: straight to the cold start. */
-    reset(T8132, 1);
+    /* Stopped and fatal at power-on: never short-circuit main's 4-step recovery ladder.
+     * Step 1 recovery (reset + warm) still runs and succeeds without forcing cold-only. */
+    reset(T8132, 1u << 1);
     cfs = true;
     assert(nvme_ans_power_on());
-    assert(!strcmp(events, "PXSFREIC") && hellos == 1 && hello[0] == NVME_ANS_COLD_TIMEOUT_US);
-    assert(resets_ans == 1 && nvme_ans_cold_started);
+    assert(!strcmp(events, "PEWXSFREIW") && hellos == 2 && resets_ans == 1 &&
+           !nvme_ans_cold_started);
 
-    /* Fatal but the CPU still running: not the stopped state, so the warm start. */
+    /* Stopped and fatal at power-on: reset + warm fails, reset + cold succeeds. */
+    reset(T8132, 1u << 2);
+    cfs = true;
+    assert(nvme_ans_power_on());
+    assert(hellos == 3 && hello[2] == NVME_ANS_COLD_TIMEOUT_US && resets_ans == 2 &&
+           nvme_ans_cold_started);
+
+    /* Stopped and fatal at power-on: reset-alone warm+cold fail, power-cycle + reset + warm succeeds. */
+    reset(T8132, 1u << 3);
+    cfs = true;
+    assert(nvme_ans_power_on());
+    assert(hellos == 4 && strchr(events, 'O') != NULL && !nvme_ans_cold_started);
+
+    /* Stopped and fatal at power-on: all ladder steps fail -> down after full ladder. */
+    reset(T8132, 0);
+    cfs = true;
+    assert(!nvme_ans_power_on());
+    assert(hellos == 5 && strchr(events, 'O') != NULL);
+
+    /* Fatal but the CPU still running: normal warm start unchanged. */
     reset(T8132, 1);
     cfs = running = true;
     assert(nvme_ans_power_on());
     assert(!strcmp(events, "PEW") && !resets_ans && !nvme_ans_cold_started);
-
-    /* Fatal at power-on and the cold start fails: down, no second cold start. */
-    reset(T8132, 0);
-    cfs = true;
-    assert(!nvme_ans_power_on());
-    assert(!strcmp(events, "PXSFREIC") && hellos == 1 && nvme_ans_cold_started);
-
-    /* An ANS type without cold_reset: fatal at power-on does not skip the warm start. */
-    reset(T8140, 1);
-    cfs = true;
-    assert(nvme_ans_power_on());
-    assert(!strcmp(events, "PEW") && hellos == 1 && !resets_ans && !nvme_ans_cold_started);
 
     /* The type is the ANS node's compatible, the one Linux keys cold_reset on, never the chip. */
     reset(T8132, 0);

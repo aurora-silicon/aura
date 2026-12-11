@@ -756,15 +756,17 @@ static bool nvme_ans_started(void)
 /*
  * Post-M4, ANS off: power, the SART entries back, then the firmware's start after a power loss.
  *
- * Read RUN and CSTS.CFS once right after power-on, before the firmware runs: a stopped ANS with a
- * fatal controller on an ANS type that takes a cold reset (a J604 Stage 2 after a warm reboot read
- * CSTS 0x2 with RUN=0) goes straight to a cold start after a PMGR reset. Otherwise, start warm and
- * fall back to main's guarded reset/power-cycle path: a firmware whose CPU was stopped without a
- * reset since it last ran sends no HELLO after the run bit, then or later, and the state survives
- * warm reboots. Such a start is made again from a reset ANS, warm and then cold: first after a
- * reset of ANS alone, then after a power cycle of ANS and its PCIe block as well. Only a start
- * that got no HELLO, HELLO and no power report at all, or crashed in its warm start before
- * reporting power is made again.
+ * A firmware whose CPU was stopped without a reset since it last ran (an earlier owner's idle
+ * that the SoC reset caught halfway, a watchdog reset with ANS stopped for sleep) sends no HELLO
+ * after the run bit, then or later, and the state survives warm reboots. Such a start is made
+ * again from a reset ANS, warm and then cold: first after a reset of ANS alone, then after a
+ * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO, HELLO and no
+ * power report at all, or crashed in its warm start before reporting power is made again.
+ *
+ * Log controller state right after power-on if it is already stopped with CSTS.CFS set, after a
+ * start from off (before any write to CC), and when all recovery attempts fail. Never short-circuit
+ * the recovery ladder on a power-on CSTS.CFS read so post-reset warm start and power-cycle
+ * recovery still run.
  */
 static bool nvme_ans_power_on(void)
 {
@@ -775,17 +777,8 @@ static bool nvme_ans_power_on(void)
     if (!ok)
         printf("nvme: couldn't power ANS on\n");
     if (ok) {
-        bool fatal = !asc_cpu_running(nvme_asc) && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS);
-
-        if (fatal && nvme_ans_cold_reset()) {
-            nvme_ans_log_state("stopped and fatal at power-on, cold start after a PMGR reset");
-            nvme_ans_cold_started = true;
-            if (nvme_ans_reset_for_start(false) && nvme_ans_start_cold())
-                return nvme_ans_started();
-            nvme_ans_log_state("start failed");
-            printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
-            return false;
-        }
+        if (!asc_cpu_running(nvme_asc) && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS))
+            nvme_ans_log_state("stopped and fatal at power-on");
         nvme_ans_drain();
     }
     if (ok && !(ok = sart_set_entries(nvme_sart, nvme_sart_saved, nvme_sart_saved_cnt)))
