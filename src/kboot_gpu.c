@@ -3683,6 +3683,11 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     /* After the UAT regions, which it must not overlap */
     if (soc->data_span && g17_set_data_span(dt, sgx))
         goto disable;
+#ifdef ESP_STAGE2
+    /* Linux identifies the loaded build from the TEXT span; a DT without the node is left alone. */
+    if (soc == &g17_soc_t8140 && g17_set_fw_text(dt))
+        goto disable;
+#endif
 
     if (soc->firmware_known) {
         int chosen = fdt_path_offset(dt, "/chosen");
