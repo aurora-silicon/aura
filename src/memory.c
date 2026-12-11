@@ -1087,5 +1087,6 @@ u64 mmu_disable(void)
 
 void mmu_restore(u64 state)
 {
+    sysop("dsb sy"); // complete Device-nGnRnE stores (e.g. ADT proxy reservation) first
     write_sctlr(state);
 }
