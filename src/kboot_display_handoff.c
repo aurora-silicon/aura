@@ -2330,12 +2330,26 @@ static int dcp6_alias_path(void *dt, const char *name, char *path, size_t len)
 }
 
 /*
+ * The live ADT of a panel-less M4 Pro (J773s) has no /arm-io/dcp and no /arm-io/disp0 at all,
+ * unlike the restore image's: only the external processors, loaded and running.
+ */
+static bool t6041_dcpext_only(void)
+{
+    return (dcp6.soc == &dcp_soc_t6041 || dcp6.soc == &dcp_soc_t6041_max) &&
+           adt_path_offset(adt, "/arm-io/dcp") < 0 && adt_path_offset(adt, "/arm-io/disp0") < 0 &&
+           (adt_path_offset(adt, "/arm-io/dcpext0/iop-dcpext0-nub") >= 0 ||
+            adt_path_offset(adt, "/arm-io/dcpext1/iop-dcpext1-nub") >= 0);
+}
+
+/*
  * A chip_gate SoC has no board list: a board is eligible when its ADT describes the display block
  * the handoff reads (the DCP, its firmware nub and the display pipe). Every address, segment,
  * stream and power state is then read from the ADT and checked by dcp6_check_hw() and the rest.
  */
 static bool dcp6_adt_describes(void)
 {
+    if (t6041_dcpext_only())
+        return true;
     return adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
            adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub") >= 0 &&
            adt_path_offset(adt, "/arm-io/disp0") >= 0;
@@ -3469,6 +3483,8 @@ static const struct t6041_ext t6041_exts[] = {
 static bool t6041_headless(void *dt)
 {
     (void)dt;
+    if (t6041_dcpext_only())
+        return true;
     int disp = adt_path_offset(adt, "/arm-io/disp0");
     return (dcp6.soc == &dcp_soc_t6041 || dcp6.soc == &dcp_soc_t6041_max) && disp >= 0 &&
            adt_getprop(adt, disp, "external", NULL);
@@ -3752,7 +3768,7 @@ DCPEXT_ENTRY static int dcp6_headless_display_fb(void *dt, const char *compat, b
     int dart = fdt_node_offset_by_phandle(dt, fdt32_ld(iommu));
     if (dart < 0 || fdt_node_check_compatible(dt, dart, "apple,t8110-dart") ||
         dcp6_status_disabled(dt, dart, "display subsystem DART") ||
-        (enable && fdt_setprop_string(dt, dart, "status", "okay")))
+        (enable && !t6041_dcpext_only() && fdt_setprop_string(dt, dart, "status", "okay")))
         return -1;
     if (!enable && fdt_stringlist_search(dt, display, "memory-region-names", "framebuffer") >= 0)
         return 0;
@@ -3826,9 +3842,10 @@ DCPEXT_ENTRY static void t6041_ext_handoffs(void *dt)
                                                        "stay disabled");
         free(scratch);
     } else if (!dcp6_commit(dt, scratch)) {
-        dlog("%s\n", panel_handoff ? "no panel: display subsystem framebuffer added"
-                                   : "display subsystem and its DART enabled for the external "
-                                     "processors");
+        dlog("%s\n", panel_handoff         ? "no panel: display subsystem framebuffer added"
+                     : t6041_dcpext_only() ? "display subsystem enabled for the external processors"
+                                           : "display subsystem and its DART enabled for the "
+                                             "external processors");
     }
 }
 
