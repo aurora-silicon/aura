@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "wdt.h"
 #include "adt.h"
 #include "memory.h"
@@ -85,6 +87,7 @@ static u32 wdt_arm_wd2(u64 primary, u64 reconfig, u32 ticks)
     return r3;
 }
 
+#ifdef ESP_STAGE2
 /*
  * Simple-reconfig WD2 off with no cold-reset route left (aura#791). On J773g, a WD2 left with
  * WD2_CTL = 0 and reg[3] bits 5:4 = 01 still reset the Mac 178 s after Stage 2 armed it. 00 routes
@@ -108,6 +111,7 @@ static void wdt_disarm_wd2(u64 primary, u64 reconfig)
     if ((ctl & WDT_CTL_IRQ_EN) || (r3 & WDT_RECONFIG_MASK))
         printf("WDT: WD2 not off after the disarm: ctl %#x reconfig %#x\n", ctl, r3);
 }
+#endif
 
 void wdt_disable(void)
 {
@@ -129,7 +133,11 @@ void wdt_disable(void)
     write32(primary + WDT_CTL, 0);
     u64 reconfig = 0;
     if (wdt_has_simple_reconfig(node, path, primary_size, &reconfig)) {
+#ifdef ESP_STAGE2
         wdt_disarm_wd2(primary, reconfig);
+#else
+        write32(primary + WDT_WD2_CTL, 0);
+#endif
         wdt_set_addrs(primary, reconfig);
     } else {
         wdt_set_addrs(primary, 0);

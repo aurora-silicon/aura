@@ -258,7 +258,7 @@ int main(void)
 }
 '''
     binary = tmp_path / 'wdt-arm'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+    subprocess.run(['cc', '-DESP_STAGE2', '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                     '-x', 'c', '-', '-o', str(binary)], input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)
 

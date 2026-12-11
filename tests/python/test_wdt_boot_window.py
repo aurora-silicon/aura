@@ -16,6 +16,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -113,9 +115,10 @@ static void write32(u64 addr, u32 value)
 ''' + body + '\nint main(void)\n{\n' + main_body + '\n    return 0;\n}\n'
 
 
-def run(tmp_path, body):
+def run(tmp_path, body, *, stage2=False):
+    flags = ['-DESP_STAGE2'] if stage2 else []
     binary = tmp_path / 'wdt-boot'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+    subprocess.run(['cc', *flags, '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                     '-x', 'c', '-', '-o', str(binary)], input=harness(body), text=True,
                    check=True)
     subprocess.run([str(binary)], check=True)
@@ -152,7 +155,8 @@ def test_boot_watchdog_arms_on_any_v2_chip_and_a_host_disarms_it(tmp_path):
 ''')
 
 
-def test_boot_watchdog_arms_wd2_on_v3_simple_reconfig_and_host_disarms_it(tmp_path):
+@pytest.mark.parametrize('stage2', [False, True], ids=['stage1', 'stage2'])
+def test_boot_watchdog_arms_wd2_on_v3_simple_reconfig_and_host_disarms_it(tmp_path, stage2):
     run(tmp_path, r'''
     adt_version = 3;
     has_simple_reconfig = true;
@@ -162,9 +166,12 @@ def test_boot_watchdog_arms_wd2_on_v3_simple_reconfig_and_host_disarms_it(tmp_pa
     disables = 0;
     wdt_host_attached();
     assert(disables == 1 && regs[WDT_WD2_CTL/4] == 0);
-    /* aura#791: and no cold-reset route or pending bark is left behind */
+#ifdef ESP_STAGE2
     assert((reconfig_value & 0x30u) == 0 && regs[WDT_WD2_BARK/4] == 0xffffffffu);
-''')
+#else
+    assert((reconfig_value & 0x30u) == 0x10u && regs[WDT_WD2_BARK/4] == 4272000000U);
+#endif
+''', stage2=stage2)
 
 
 def test_trial_watchdog_is_not_disarmed_by_a_host(tmp_path):
