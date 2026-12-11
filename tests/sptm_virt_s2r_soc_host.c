@@ -108,6 +108,7 @@ int main(int argc, char **argv)
     printf("pms_pmc 0x%llx 0x%llx\n", (unsigned long long)s.pms_pmc[0],
            (unsigned long long)s.pms_pmc[1]);
     printf("nub_wake_status 0x%llx\n", (unsigned long long)s.nub_wake_status);
+    printf("nub_wake_words %u\n", s.nub_wake_words);
     printf("amcc 0x%llx %u\n", (unsigned long long)s.amcc, s.amcc_planes);
     for (int i = 0; i < s.n_amcc_win; i++)
         printf("amcc_win %d 0x%llx 0x%llx\n", i, (unsigned long long)s.amcc_win[i].base,

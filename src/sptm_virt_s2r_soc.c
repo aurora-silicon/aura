@@ -47,10 +47,12 @@ static const struct s2r_place s2r_places[] = {
 
 /*
  * T6031 (J516C, 27.2 ADT), passive: its aon + 0x54000, where T6030 starts the S2R timer, is
- * /arm-io/wdt reg[0], so it has no aon_pst. The PMGR's cluster-ctl-offset (0x18000) places
- * cluster_ctl, its misc-cores-offset (0x88000, the cores' start words) falls in soc_misc and its
- * pwrgate-regs word at PS + 0x28ab4 in pwrgate. clkgen is reg[3], nub_ap reg[5], soc_ps reg[37]
- * and the always-on windows reg[45..47].
+ * /arm-io/wdt reg[0]. Its S2R timer is reg[55] + 0x4000 instead (aon + 0x340000, 0x14000 long):
+ * macOS starts it with a 32-bit write of 1 there (traced on J516C: withheld, the machine stays
+ * up; performed, it sleeps). The PMGR's cluster-ctl-offset (0x18000) places cluster_ctl, its
+ * misc-cores-offset (0x88000, the cores' start words) falls in soc_misc and its pwrgate-regs word
+ * at PS + 0x28ab4 in pwrgate. clkgen is reg[3], nub_ap reg[5], soc_ps reg[37] and the always-on
+ * windows reg[45..47].
  */
 static const struct s2r_place s2r_places_t6031[] = {
     PLACE(soc_misc, false, false, 0x80000, 0x1c000),
@@ -63,6 +65,7 @@ static const struct s2r_place s2r_places_t6031[] = {
     PLACE(aon_win[0], true, false, 0x40000, 0x10000),
     PLACE(aon_win[1], true, false, 0x5c000, 0x4000),
     PLACE(aon_win[2], true, false, 0x50000, 0x4000),
+    PLACE(aon_pst, true, false, 0x340000, 0x14000),
 };
 
 /* An mcc without amcc-reg-idx whose reg entries [first, first + count) are its AMCCs' windows. */
@@ -79,6 +82,12 @@ static const struct {
 #define S2R_PMC_PAGE1  0x8a8000
 #define S2R_NUB_WAKE   0x28
 #define S2R_AMCC_ERR   0x25000
+
+/* T6031's nub_ap (reg[5], 0x54 long): 9 AP wake mask words from +0xc, then 9 status words, which
+ * macOS reads once after a wake (traced on J516C). */
+#define S2R_NUB_WAKE_T6031       0x30
+#define S2R_NUB_WAKE_WORDS       8
+#define S2R_NUB_WAKE_WORDS_T6031 9
 
 static u32 s2r_u32(const void *adt, int node, const char *name, u32 dflt)
 {
@@ -364,6 +373,10 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
     if (passive && s2r_trace_groups(adt, path, ps, n_ps, n_reg, out, missing) < 0)
         return -1;
     out->passive = passive;
+    /* A passive trace stops before the S2R timer's start: one page of its own in the budget. */
+    if (passive && out->aon_pst.size >= S2R_TIMER_OFF + 4 &&
+        s2r_trace_add(out->aon_pst.base + S2R_TIMER_OFF, 0x4000, "s2r-timer", false, out) == 0)
+        out->stop_timer = out->aon_pst.base + S2R_TIMER_OFF;
 
     /* The PMS's PMC pages: in the PMGR's only 16 MiB entry. */
     for (u32 i = 0, n = 0; i < n_reg; i++) {
@@ -375,8 +388,12 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
     }
     if (!out->pms_pmc[0] && out->n_skipped < (int)ARRAY_SIZE(out->skipped))
         out->skipped[out->n_skipped++] = "PMS";
-    if (out->nub_ap.base)
-        out->nub_wake_status = out->nub_ap.base + S2R_NUB_WAKE;
+    u64 wake_off = passive ? S2R_NUB_WAKE_T6031 : S2R_NUB_WAKE;
+    u32 wake_words = passive ? S2R_NUB_WAKE_WORDS_T6031 : S2R_NUB_WAKE_WORDS;
+    if (out->nub_ap.base && (!passive || wake_off + 4 * wake_words <= out->nub_ap.size)) {
+        out->nub_wake_status = out->nub_ap.base + wake_off;
+        out->nub_wake_words = wake_words;
+    }
 
     /* No amcc-reg-idx: the AMCC quiesce is not available, nothing else needs it. */
     node = adt_path_offset_trace(adt, "/arm-io/mcc", path);

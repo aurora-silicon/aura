@@ -17,7 +17,7 @@ def _reg(*ranges):
     return b"".join(struct.pack("<QQ", addr, size) for addr, size in ranges)
 
 
-def _sibling_adt(soc, wdt_addr=None):
+def _sibling_adt(soc, wdt_addr=None, wdt_size=0x4000, t6031_pst_size=0x14000):
     ps = 0x300700000
     aon = 0x308280000
     regs = [
@@ -29,6 +29,11 @@ def _sibling_adt(soc, wdt_addr=None):
         regs = ([(ps, 0x4000), (aon, 0x4000)]
                 + [(ps + (i + 1) * 0x4000, 0x4000) for i in range(9)]
                 + [(aon + 0x50000, 0x8000)])
+    if soc == "t6031":
+        # As J516C's 27.2 ADT: PS, AON, nub_ap (0x54 long) and the S2R timer block (reg[55]).
+        regs = [(ps, 0x1E0000), (aon, 0x68000), (aon - 0x27C000, 0x54)]
+        if t6031_pst_size is not None:
+            regs.append((aon + 0x340000, t6031_pst_size))
     ph = 42
     io_kids = [
         _node("pmgr", {"compatible": strs("pmgr1," + soc), "reg": _reg(*regs),
@@ -41,7 +46,7 @@ def _sibling_adt(soc, wdt_addr=None):
     ]
     if wdt_addr is not None:
         io_kids.append(_node("wdt", {"compatible": strs("wdt,t6030"),
-                                     "reg": _reg((wdt_addr, 0x4000))}))
+                                     "reg": _reg((wdt_addr, wdt_size))}))
     io = _node("arm-io", {
         "#address-cells": u32(2),
         "#size-cells": u32(2),
@@ -124,7 +129,8 @@ def test_s2r_soc_sibling_golden(s2r_host, tmp_path, soc):
     lines = proc.stdout.splitlines()
 
     # Every field the harness printed before stays identical verbatim.
-    new_prefixes = ("aon_win[", "amcc_win ", "passive ", "trace ", "wdt ", "wdt_collisions ")
+    new_prefixes = ("aon_win[", "amcc_win ", "passive ", "trace ", "wdt ", "wdt_collisions ",
+                    "nub_wake_words ")
     base_lines = [l for l in lines if not l.startswith(new_prefixes)]
     assert base_lines == SIBLING_GOLDENS[soc]
 
@@ -135,6 +141,60 @@ def test_s2r_soc_sibling_golden(s2r_host, tmp_path, soc):
     assert not any(l.startswith("amcc_win ") for l in lines)
     assert "passive 0" in lines
     assert "wdt_collisions 0" in lines
+    # The 8 status words from nub_ap + 0x28; T6031's 9 from + 0x30 are its own.
+    assert f"nub_wake_words {8 if soc != 't6050' else 0}" in lines
+    assert not any(l.startswith("trace s2r-timer ") for l in lines)
+
+
+def test_s2r_soc_t6031_stop_timer_and_wake_words(s2r_host, tmp_path):
+    # The watchdog where T6030's aon_pst would be, as on J516C: not the commit page.
+    adt_path = tmp_path / "t6031.adt"
+    adt_path.write_bytes(_sibling_adt("t6031", wdt_addr=0x3082D4000))
+    proc = subprocess.run([str(s2r_host), str(adt_path), "42"], check=True,
+                          capture_output=True, text=True)
+    lines = proc.stdout.splitlines()
+    val = {l.split()[0]: l.split()[1:] for l in lines}
+    assert lines[0] == "rc 0 missing -"
+    assert "passive 1" in lines
+    assert "aon_pst 0x3085c0000 0x14000" in lines
+    assert "trace s2r-timer 0x3085c4000 0x4000" in lines
+    assert val["timer_only"][:2] == ["0", "0x3085c4000"]
+    assert int(val["timer_only"][3]) <= 512
+    assert "nub_wake_status 0x308004030" in lines
+    assert "nub_wake_words 9" in lines
+    assert "wdt_collisions 0" in lines
+    # Nothing marks a core's sleep: no soc_misc, cluster_ctl or cllt.
+    for blk in ("soc_misc", "cluster_ctl", "cllt"):
+        assert f"{blk} 0x0 0x0" in lines
+
+
+@pytest.mark.parametrize("wdt_addr,wdt_size", [
+    (0x3085C4000, 0x4000),  # whole timer page
+    (0x3085C7FFC, 4),       # last word of timer page (timer + 0x3ffc)
+    (0x3085C3FFC, 8),       # straddling start of timer page (timer - 4)
+])
+def test_s2r_soc_t6031_refuses_wdt_timer_page(s2r_host, tmp_path, wdt_addr, wdt_size):
+    adt_path = tmp_path / f"t6031-wdt-{wdt_addr:x}.adt"
+    adt_path.write_bytes(_sibling_adt("t6031", wdt_addr=wdt_addr, wdt_size=wdt_size))
+    proc = subprocess.run([str(s2r_host), str(adt_path), "42"], check=True,
+                          capture_output=True, text=True)
+    assert proc.stdout.splitlines()[0] == "rc -1 missing S2R timer clear of /arm-io/wdt"
+
+
+@pytest.mark.parametrize("pst_size", [0x4000, None])
+def test_s2r_soc_t6031_short_or_missing_aon_pst_falls_back(s2r_host, tmp_path, pst_size):
+    # A short (0x4000, shorter than S2R_TIMER_OFF + 4) or missing reg[55] degrades gracefully:
+    # rc 0, passive 1, stop_timer 0, and no s2r-timer trace page outside reg[55].
+    adt_path = tmp_path / f"t6031-pst-{pst_size}.adt"
+    adt_path.write_bytes(_sibling_adt("t6031", wdt_addr=0x3082D4000, t6031_pst_size=pst_size))
+    proc = subprocess.run([str(s2r_host), str(adt_path), "42"], check=True,
+                          capture_output=True, text=True)
+    lines = proc.stdout.splitlines()
+    val = {l.split()[0]: l.split()[1:] for l in lines}
+    assert lines[0] == "rc 0 missing -"
+    assert "passive 1" in lines
+    assert val["timer_only"][:2] == ["0", "0x0"]
+    assert not any(l.startswith("trace s2r-timer ") for l in lines)
 
 
 @pytest.mark.parametrize("soc", ["t6030", "t6050"])
