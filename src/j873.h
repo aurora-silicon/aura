@@ -8,5 +8,6 @@ int j873_usb_prep_host0(void);
 void j873_usb_wake_hpms(void);
 int j873_pcie_prep(void);
 int j873_n1_power(void);
+int j873_sdreader_power(void);
 
 #endif

@@ -172,16 +172,19 @@ static void *load_fdt(void *p, size_t size)
         return NULL;
     }
 
+    /* Ranking walks the whole tree; only a tree for this Mac can be chosen, so check that first. */
+    if (fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
 #ifdef ESP_STAGE2
-    enum fw_version os_fw = firmware_os_components();
-    int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
+        enum fw_version os_fw = firmware_os_components();
+        int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
 #else
-    int rank = payload_profile_rank(p, firmware_os_components() == V26_6_2);
+        int rank = payload_profile_rank(p, firmware_os_components() == V26_6_2);
 #endif
-    if (rank && rank >= fdt_rank && fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
-        printf("Found a devicetree for %s at %p\n", expect_compatible, p);
-        fdt = p;
-        fdt_rank = rank;
+        if (rank && rank >= fdt_rank) {
+            printf("Found a devicetree for %s at %p\n", expect_compatible, p);
+            fdt = p;
+            fdt_rank = rank;
+        }
     }
     return ((u8 *)p) + fdt_totalsize(p);
 }
@@ -234,14 +237,19 @@ static void *load_kernel(void *p, size_t size)
 #define IS_VAR(x) !strncmp((char *)*p, x, strlen(x))
 
 #define MAX_CHOSEN_VARS 16
-/* Passed after every other line to a chainloaded stage when a config line was lost */
+/*
+ * Passed after every other line to a chainloaded stage when a config line was lost.
+ * LEGACY-ASAHI(2027-02-28): keep the m1n1.config-lost=1 wire spelling during the transition
+ * so a new Stage 1 paired with a previous Stage 2 still signals config loss; Stage 2 accepts
+ * both aura.config-lost= and m1n1.config-lost=.
+ */
 #define CONFIG_LOST_VAR "m1n1.config-lost=1"
 
 /* The two extra slots carry CONFIG_LOST_VAR and nvme.sart without reducing the chosen limit. */
 #ifdef CHAINLOADING
 static size_t chosen_cnt = 1;
 static char *chosen[MAX_CHOSEN_VARS + 2] = {
-    "chosen.asahi,m1n1-stage1-version=" BUILD_TAG,
+    "chosen.aurora,aura-stage1-version=" BUILD_TAG,
 };
 #else
 static size_t chosen_cnt = 0;
@@ -265,8 +273,10 @@ static bool config_seen = false;
 static bool config_lost_passed = false;
 
 static const char *const config_names[] = {
-    "chosen.", "chainload=",        "boot=", "nvme.sart=",    "display=", "mitigations=",
-    "tso=",    "m1n1.config-lost=", "hib=",  "dcp.afk-live=",
+    "chosen.",    "chainload=",        "boot=",
+    "nvme.sart=", "display=",          "mitigations=",
+    "tso=",       "aura.config-lost=", "m1n1.config-lost=",
+    "hib=",       "dcp.afk-live=",
 #ifdef SPTM_VIRT_ESP
     "macos=",
 #endif
@@ -317,7 +327,7 @@ static bool check_var(u8 **p)
         } else {
             chosen[chosen_cnt++] = (char *)*p;
         }
-    } else if (IS_VAR("m1n1.config-lost=")) {
+    } else if (IS_VAR("aura.config-lost=") || IS_VAR("m1n1.config-lost=")) {
         /* Any value: an earlier stage lost a line, and nothing after it can take that back */
         config_lost = true;
     } else if (IS_VAR("chainload=")) {
@@ -354,7 +364,10 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("tso=")) {
         enable_tso = val[0] == '1';
     } else if (IS_VAR("hib=")) {
-        kboot_request_hibernate_layout(val[0] == '1');
+        bool on = val[0] == '1';
+
+        kboot_request_hibernate_layout(on);
+        kboot_request_hibernate_resume_boot(on);
     } else {
         printf("Unknown variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
     }
@@ -391,9 +404,23 @@ static void *load_one_payload(void *start, size_t size)
         memcpy(&size, p + hdr, 4);
 
         printf("Found a signature at %p, skipping 0x%x bytes\n", p, size);
-        /* An image trailer (secboot.c) ends the image: nothing after it is a payload. */
-        if (!memcmp(p + size + 8, "AURSIGT1", 8))
+        /*
+         * An image trailer (secboot.c) ends the signed image. A Stage 1 older than the trailer
+         * leaves it in place and appends its lines (ESP, NVMe hand-over, trial) after the footer:
+         * an ESP Stage 2 goes on with those. Stage 1 keeps stopping there.
+         */
+        if (!memcmp(p + size + 8, "AURSIGT1", 8)) {
+#ifdef ESP_STAGE2
+            /*
+             * aurora-secboot looks for this text before it signs a Stage 2 that a Stage 1 older
+             * than the trailer loads: keep it word for word.
+             */
+            printf("Found an image trailer, reading the loader lines after it\n");
+            return p + size + 16;
+#else
             return NULL;
+#endif
+        }
         return p + size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
         u32 size;
@@ -522,7 +549,7 @@ int payload_run(void)
             if (chosen_cnt >= MAX_CHOSEN_VARS)
                 return -1;
             snprintf(stage1_esp_chosen, sizeof(stage1_esp_chosen),
-                     "chosen.asahi,efi-system-partition=%s", stage1_config_esp_uuid());
+                     "chosen.aurora,efi-system-partition=%s", stage1_config_esp_uuid());
             chosen[chosen_cnt++] = stage1_esp_chosen;
         }
         stage1_config_applied = true;

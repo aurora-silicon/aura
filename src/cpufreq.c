@@ -78,6 +78,7 @@ static u32 pstate_reg_to_pstate(u64 val)
         case T6022:
         case T6030 ... T6034:
         case T8122:
+        case T8132:
         case T8142:
         case T8140:
         case T8152:
@@ -118,6 +119,7 @@ static bool has_ps2(void)
 static bool requests_checked(void)
 {
     switch (chip_id) {
+        case T8132:
         case T8140:
         case T8142:
         case T8152:
@@ -174,6 +176,7 @@ static int set_pstate_ps2(const struct cluster_t *cluster, uint32_t pstate, uint
             case T6022:
             case T6030 ... T6034:
             case T8122:
+            case T8132:
             case T8142:
             case T8140:
             case T8152:
@@ -246,6 +249,7 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
          * Keep firmware voltage, PLL and throttling configuration: the 0x440f8/APSC snooze
          * writes below are not established on these generations.
          */
+        case T8132:
         case T8140:
         case T8142:
         case T8152:
@@ -445,10 +449,17 @@ static const struct cluster_t t6030_clusters[] = {
 
 /*
  * From T8132 on, every ADT CPU node's cpm-impl-reg is its cluster block + 0x40000, as on T8103:
- * J700 (T8140) and J813 (T8142) 0x210e40000/0x211e40000, J773s/J616c (T6040/T6041) also
- * 0x212e40000, J873 (T8152) 0x210e40000/0x211e40000. cluster_matches_adt() checks it. Ladders are
- * the PMGR voltage-statesN-sram properties those ADTs carry (none on T8142).
+ * J773g (T8132), J700 (T8140) and J813 (T8142) 0x210e40000/0x211e40000, J773s/J616c (T6040/T6041)
+ * also 0x212e40000, J873 (T8152) 0x210e40000/0x211e40000. cluster_matches_adt() checks it. Ladders
+ * are the PMGR voltage-statesN-sram properties those ADTs carry (none on T8142).
  */
+
+/* Firmware's states are kept; the clusters are listed for the proxy and the payload code. */
+static const struct cluster_t t8132_clusters[] = {
+    {"ECPU0", 0x210e00000, false, 0, 0, 0, "voltage-states1-sram"},
+    {"PCPU0", 0x211e00000, true, 0, 0, 0, "voltage-states5-sram"},
+    {},
+};
 
 /* J813 firmware handoff states: ECPU 972 MHz, PCPU 3516 MHz. */
 static const struct cluster_t t8142_clusters[] = {
@@ -526,6 +537,8 @@ static const struct cluster_t *chip_clusters(void)
             return t6031_clusters;
         case T6032:
             return t6032_clusters;
+        case T8132:
+            return t8132_clusters;
         case T8140:
             return t8140_clusters;
         case T6040:
@@ -623,8 +636,8 @@ static const struct feat_t t6030_features[] = {
 };
 
 /*
- * M5 uses CLPC/PMP; the earlier chips' feature registers are not applicable. T8140, T6040/T6041
- * and T8152 ADTs name the features (cpu-apsc, ppt-thrtl, llc-thrtl, amx-thrtl,
+ * M5 uses CLPC/PMP; the earlier chips' feature registers are not applicable. T8132, T8140,
+ * T6040/T6041 and T8152 ADTs name the features (cpu-apsc, ppt-thrtl, llc-thrtl, amx-thrtl,
  * cpu-fixed-freq-pll-relock), but the cluster register offset and bit of each feature have not
  * been established on these generations, so firmware's settings are kept.
  */
@@ -658,6 +671,7 @@ const struct feat_t *cpufreq_get_features(void)
             return t8112_features;
         case T8122:
             return t8122_features;
+        case T8132:
         case T8140:
         case T8142:
         case T8152:

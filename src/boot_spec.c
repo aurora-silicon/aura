@@ -79,11 +79,13 @@ const char *boot_initrd_check(const void *data, size_t size)
 
     if (size >= 18 && p[0] == 0x1f && p[1] == 0x8b)
         return NULL;
+    if (size >= 4 && p[0] == 0x28 && p[1] == 0xb5 && p[2] == 0x2f && p[3] == 0xfd)
+        return NULL;
     if (size >= 6 && (!memcmp(p, "070701", 6) || !memcmp(p, "070702", 6)))
         return NULL;
     if (size >= 6 && !memcmp(p, "070707", 6))
         return "an old-format cpio archive (Linux unpacks newc only)";
-    return "neither gzip nor newc cpio";
+    return "neither gzip, zstd nor newc cpio";
 }
 
 int boot_initrd_layout(const size_t *sizes, size_t n, size_t *offsets, size_t *total)

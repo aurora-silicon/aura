@@ -456,6 +456,13 @@ static bool smp_old_vector_owned_t8152(u64 locked)
 {
     u64 low = cur_boot_args.phys_base, size = cur_boot_args.mem_size;
     u64 top = cur_boot_args.top_of_kernel_data;
+    /*
+     * Some T8152 Mach-O boot objects (e.g. J804) are loaded above top_of_kernel_data, so the
+     * vector iBoot locked RVBAR to lies there; bound it by this image instead while keeping the
+     * vector and image marker checks below.
+     */
+    if (locked >= top && locked < (u64)_base && (u64)_base <= low + size)
+        top = (u64)_base;
     if (!size || low > UINT64_MAX - size || top > low + size || locked < low || locked >= top ||
         locked >= (u64)_base)
         return false;
@@ -468,6 +475,10 @@ static bool smp_old_vector_owned_t8152(u64 locked)
             !(off == 0 && read32(locked) == SMP_VENEER_LDR && read32(locked + 4) == SMP_VENEER_BR))
             return false;
     }
+    if (limit - locked >= CHAINLOAD_HDR_OFFSET + CHAINLOAD_HDR_SIZE &&
+        read64(locked + CHAINLOAD_HDR_OFFSET) == CHAINLOAD_HDR_MAGIC &&
+        read32(locked + CHAINLOAD_HDR_OFFSET + 8) == CHAINLOAD_HDR_VERSION)
+        return true;
     for (u64 p = locked + 0x200; p <= limit - (sizeof("STACKBOT") - 1); p += 8)
         if (!memcmp((const void *)p, "STACKBOT", sizeof("STACKBOT") - 1))
             return true;
@@ -479,7 +490,7 @@ static int smp_prepare_rvbar_t8152(const struct cpu_info *cpu)
     u64 rvbar = read64(cpu->impl_reg);
     u64 locked = rvbar & RVBAR_ADDR;
     u64 target = (u64)_vectors_start;
-    if (chip_id != T8152 || board_id != 0x24 || !(rvbar & RVBAR_LOCK))
+    if (chip_id != T8152 || !(rvbar & RVBAR_LOCK))
         return -1;
     if (locked == target)
         return 0;
@@ -949,6 +960,11 @@ static int smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
         return 0;
 
     if (!cpu_stop_state[index].pending) {
+        /* smp_call1() refuses with the MMU off: refuse before the PMGR stop write. */
+        if (!mmu_coherent()) {
+            printf("SMP: not stopping CPU %d with the MMU off\n", index);
+            return -1;
+        }
         /* Do not overwrite an in-flight call. Give it a chance to complete
          * before publishing the PMGR stop request. */
         if (spin_table[index].target && smp_wait(index, NULL)) {
@@ -1024,8 +1040,7 @@ static int smp_init_t8152(void)
     int path[8];
     int pmgr = adt_path_offset_trace(adt, "/arm-io/pmgr-child", path);
     int cpus = adt_path_offset(adt, "/cpus");
-    if (!in_el2() || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP") || pmgr < 0 ||
-        cpus < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152"))
+    if (!in_el2() || pmgr < 0 || cpus < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152"))
         return -1;
 
     u32 len;
@@ -1436,7 +1451,8 @@ void smp_send_ipi(int cpu)
 
 int smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
 {
-    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx || !func)
+    /* Keep peers idle while this CPU's MMU is off (see P_MMU_DISABLE in proxy.c). */
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx || !func || !mmu_coherent())
         return -1;
 
     struct spin_table *target = &spin_table[cpu];
@@ -1598,7 +1614,7 @@ u64 smp_get_kernel_release_addr(int cpu)
 int smp_park_for_kernel(void)
 {
     extern void smp_kernel_park(void);
-    if (chip_id != T8152 || board_id != 0x24 || smp_has_pending_calls())
+    if (chip_id != T8152 || smp_has_pending_calls())
         return -1;
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (!smp_is_alive(cpu) || smp_get_mpidr(cpu) == (mrs(MPIDR_EL1) & 0xffffff))

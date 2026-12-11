@@ -350,16 +350,38 @@ u8 *secboot_payload_next(u8 *p)
     static const char *const loader_lines[] = {
         /*
          * What an earlier aura stage appends: /chosen strings (its version, the ESP, the trial,
-         * its log, measurements) and the NVMe hand-over. Never a payload, chainload=, boot=,
+         * its log, measurements), the NVMe hand-over (nvme.adopt, or nvme.sart after M4) and the
+         * display endpoints it left running (dcp.afk-live; the last two reach an ESP Stage 2 only:
+         * Stage 1 is unchanged). Never a payload, chainload=, boot=,
          * display=, mitigations= or tso=: those must come from the signed bytes.
          */
-        "chosen.", "nvme.adopt=", "aura.host-window=", "m1n1.config-lost=", NULL,
+        "chosen.",           "nvme.adopt=",
+#ifdef ESP_STAGE2
+        "nvme.sart=",        "dcp.afk-live=",
+#endif
+        "aura.host-window=", "aura.config-lost=", "m1n1.config-lost=", NULL,
     };
     /*
      * Skip what is refused instead of stopping: a stop would also drop the allowed lines after
      * it (nvme.adopt above all, without which a T8140 never reaches its disk again).
      */
     while (covered_end && p >= covered_end && p[0] && memcmp(p + 5, "\x16\x04IMG4", 6)) {
+#ifdef ESP_STAGE2
+        /*
+         * An image trailer that the loading stage left in place (a Stage 1 older than the
+         * trailer appends its lines after it): step over the record and its footer.
+         */
+        u32 record_size;
+        if (!memcmp(p, SIG_TAG, SIG_TAG_LEN)) {
+            memcpy(&record_size, p + SIG_TAG_LEN, 4);
+            if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY && record_size <= 4096 &&
+                !memcmp(p + record_size + 8, TRAILER_MAGIC, 8)) {
+                printf("secboot: skipping an image trailer after the signed payloads\n");
+                p += record_size + 16;
+                continue;
+            }
+        }
+#endif
         bool ok = false;
         for (const char *const *l = loader_lines; *l; l++)
             if (!strncmp((const char *)p, *l, strlen(*l)))
