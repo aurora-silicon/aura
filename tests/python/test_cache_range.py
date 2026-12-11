@@ -10,6 +10,7 @@ from host_compiler import host_cc
 REPO = Path(__file__).resolve().parents[2]
 ASAN_CFLAGS = [
     "-std=gnu11",
+    "-DESP_STAGE2",
     "-O1",
     "-g",
     "-Wall",

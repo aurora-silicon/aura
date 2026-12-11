@@ -876,7 +876,9 @@ static bool t8142_prepare_reset_vector(u64 rvbar)
     mmu_add_mapping(vector, vector, 0x4000, MAIR_IDX_NORMAL, PERM_RWX);
     write32(vector, branch);
     dc_cvac_range((void *)vector, sizeof(branch));
+#ifdef ESP_STAGE2
     sysop("dsb sy");
+#endif
     ic_ivau_range((void *)vector, sizeof(branch));
     sysop("dsb sy");
     sysop("isb");

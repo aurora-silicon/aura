@@ -19,6 +19,34 @@
 #define PAGE_SIZE       get_page_size()
 #define CACHE_LINE_SIZE 64
 
+/* Keep the original boot-stage implementation outside the ESP image. */
+#ifndef ESP_STAGE2
+#define CACHE_RANGE_OP(func, op)                                                                   \
+    void func(void *addr, size_t length)                                                           \
+    {                                                                                              \
+        if (func == dc_civac_range && cpu_features->workaround_cyclone_cache) {                    \
+            reg_clr(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
+            sysop("isb");                                                                          \
+        }                                                                                          \
+        u64 p = (u64)addr;                                                                         \
+        u64 end = p + length;                                                                      \
+        while (p < end) {                                                                          \
+            cacheop(op, p);                                                                        \
+            p += CACHE_LINE_SIZE;                                                                  \
+        }                                                                                          \
+        if (func == dc_civac_range && cpu_features->workaround_cyclone_cache) {                    \
+            reg_set(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
+            sysop("isb");                                                                          \
+        }                                                                                          \
+    }
+
+CACHE_RANGE_OP(ic_ivau_range, "ic ivau")
+CACHE_RANGE_OP(dc_ivac_range, "dc ivac")
+CACHE_RANGE_OP(dc_zva_range, "dc zva")
+CACHE_RANGE_OP(dc_cvac_range, "dc cvac")
+CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
+CACHE_RANGE_OP(dc_civac_range, "dc civac")
+#else
 #define CACHE_RANGE_OP(func, op)                                                                   \
     void func(void *addr, size_t length)                                                           \
     {                                                                                              \
@@ -80,6 +108,7 @@ void dc_zva_range(void *addr, size_t length)
             break;
     }
 }
+#endif
 
 extern u8 _stack_top[];
 
