@@ -264,7 +264,7 @@ def test_t6030_boot_target_comes_from_the_adt_ladder(tmp_path):
     cluster = section(source, "struct cluster_t {", "};") + "};"
     ladder = section(source, "struct cluster_ladder {", "static bool cluster_failed[")
     target = section(source, "static int windows_boot_ladder_target(",
-                     "int cpufreq_t6031_windows_boot(void)")
+                     "int cpufreq_t6000_windows_boot(void)")
     macros = "\n".join(re.search(r"^#define " + name + r"\s+[^\n]+", source, re.M)[0]
                        for name in ("CLUSTER_PSTATE_DESIRED1", "WINDOWS_BOOT_PCPU_CEILING"))
     program = r'''
