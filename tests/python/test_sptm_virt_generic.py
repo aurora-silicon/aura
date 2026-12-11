@@ -228,7 +228,7 @@ def test_s2r_soc_per_image_set(tmp_path):
     print("\n" + "\n".join(rows))
 
 
-# T6031 (J516C, 27.2): pmgr reg index of each block.
+# T6031 (J516C, 27.2): pmgr reg index of each block, and the mcc reg entries of AMCC0..7.
 T6031_BLOCKS = dict(soc_ps=37, cluster_ctl=44, pwrgate=38, nub_ap=5, aon=1, clkgen=3, soc_misc=40)
 T6031_AON_WIN = (45, 46, 47)
 T6031_PS_GROUPS = (0, 1, 2, 54)
@@ -246,7 +246,7 @@ def test_s2r_soc_t6031_passive(tmp_path):
     blk = {f[0]: (int(f[1], 16), int(f[2], 16)) for f in lines
            if f[0] in BLOCKS or f[0].startswith("aon_win")}
     val = {f[0]: f[1:] for f in lines}
-    regs = pmgr_regs(adt)
+    regs, mcc = pmgr_regs(adt), pmgr_regs(adt, "arm-io/mcc")
 
     assert val["rc"] == ["0", "missing", "-"]
     assert val["passive"] == ["1"]
@@ -254,6 +254,7 @@ def test_s2r_soc_t6031_passive(tmp_path):
         assert blk[b] == regs[idx], b
     for i, idx in enumerate(T6031_AON_WIN):
         assert blk[f"aon_win[{i}]"] == regs[idx]
+    assert [(int(f[2], 16), int(f[3], 16)) for f in lines if f[0] == "amcc_win"] == mcc[3:11]
     traced = [(int(f[2], 16), int(f[3], 16)) for f in lines if f[0] == "trace"]
     assert traced[:4] == [regs[i] for i in T6031_PS_GROUPS]
     # No commit: neither the S2R timer nor aon_pst, whose T6030 place here is /arm-io/wdt reg[0].

@@ -109,6 +109,9 @@ int main(int argc, char **argv)
            (unsigned long long)s.pms_pmc[1]);
     printf("nub_wake_status 0x%llx\n", (unsigned long long)s.nub_wake_status);
     printf("amcc 0x%llx %u\n", (unsigned long long)s.amcc, s.amcc_planes);
+    for (int i = 0; i < s.n_amcc_win; i++)
+        printf("amcc_win %d 0x%llx 0x%llx\n", i, (unsigned long long)s.amcc_win[i].base,
+               (unsigned long long)s.amcc_win[i].size);
     printf("timer_only %d 0x%llx %d %u\n", s.timer_only, (unsigned long long)s.stop_timer,
            s.n_trace, s.trace_pages);
     printf("passive %d\n", s.passive);

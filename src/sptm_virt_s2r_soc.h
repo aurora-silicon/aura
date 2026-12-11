@@ -8,6 +8,7 @@
 #define S2R_LINK_NODES      6 /* USB controller, DART and PHY of up to two hidden ports */
 #define S2R_TRACE_BANKS     64
 #define S2R_TRACE_MAX_PAGES 512
+#define S2R_AMCC_WINDOWS    8
 #define S2R_TIMER_OFF       0x4000 /* the S2R timer start in pmgr-aon-pst's 32 KiB */
 
 struct s2r_trace_blk {
@@ -36,6 +37,9 @@ struct s2r_soc {
     u64 nub_wake_status;
     u64 amcc; /* 0 when the ADT names no AMCC */
     u32 amcc_planes;
+    /* Each AMCC's whole window, for an mcc that names no amcc-reg-idx. */
+    int n_amcc_win;
+    struct s2r_blk amcc_win[S2R_AMCC_WINDOWS];
     int n_link;
     char link_paths[S2R_LINK_NODES][40];
     int n_skipped;

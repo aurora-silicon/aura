@@ -124,7 +124,7 @@ def test_s2r_soc_sibling_golden(s2r_host, tmp_path, soc):
     lines = proc.stdout.splitlines()
 
     # Every field the harness printed before stays identical verbatim.
-    new_prefixes = ("aon_win[", "passive ", "trace ", "wdt ", "wdt_collisions ")
+    new_prefixes = ("aon_win[", "amcc_win ", "passive ", "trace ", "wdt ", "wdt_collisions ")
     base_lines = [l for l in lines if not l.startswith(new_prefixes)]
     assert base_lines == SIBLING_GOLDENS[soc]
 
@@ -132,6 +132,7 @@ def test_s2r_soc_sibling_golden(s2r_host, tmp_path, soc):
     assert "aon_win[0] 0x0 0x0" in lines
     assert "aon_win[1] 0x0 0x0" in lines
     assert "aon_win[2] 0x0 0x0" in lines
+    assert not any(l.startswith("amcc_win ") for l in lines)
     assert "passive 0" in lines
     assert "wdt_collisions 0" in lines
 

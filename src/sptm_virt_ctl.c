@@ -213,6 +213,12 @@ AURA_XTEXT static void ctl_catalogue(void)
         ctl_add("amcc", 0, 0);
     for (u32 i = 0; i < planes; i++)
         ctl_add("amcc", ALIGN_DOWN(soc->amcc, PG) + ((u64)i << 18), PG);
+    /* AMCCs listed whole (T6031), for a range armed inside one. */
+    for (int i = 0; soc && i < soc->n_amcc_win; i++) {
+        char name[8] = "amcc0";
+        name[4] += i;
+        ctl_add(name, soc->amcc_win[i].base, soc->amcc_win[i].size);
+    }
     /* A sleep that is the S2R timer's start alone, or a passive trace: its PS groups and the
      * cores' windows. */
     for (int i = 0; soc && (soc->timer_only || soc->passive) && i < soc->n_trace; i++)

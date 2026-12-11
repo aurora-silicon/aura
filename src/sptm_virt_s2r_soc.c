@@ -65,6 +65,14 @@ static const struct s2r_place s2r_places_t6031[] = {
     PLACE(aon_win[2], true, false, 0x50000, 0x4000),
 };
 
+/* An mcc without amcc-reg-idx whose reg entries [first, first + count) are its AMCCs' windows. */
+static const struct {
+    const char *compatible;
+    u32 first, count;
+} s2r_amcc_windows[] = {
+    {"mcc,t6031", 3, 8},
+};
+
 #define S2R_CLKGEN_MIN 0x60000 /* the DCS and mux pages sit below this */
 #define S2R_PMS_SIZE   0x1000000
 #define S2R_PMC_PAGE0  0x800000
@@ -379,6 +387,15 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
         out->amcc = a + S2R_AMCC_ERR;
         out->amcc_planes =
             s2r_u32(adt, node, "amcc-count", 1) * s2r_u32(adt, node, "dcs-count-per-amcc", 1);
+    }
+    for (size_t i = 0; node >= 0 && !out->amcc && i < ARRAY_SIZE(s2r_amcc_windows); i++) {
+        if (!adt_is_compatible(adt, node, s2r_amcc_windows[i].compatible))
+            continue;
+        for (u32 r = 0; r < s2r_amcc_windows[i].count && r < S2R_AMCC_WINDOWS; r++) {
+            if (adt_get_reg(adt, path, "reg", s2r_amcc_windows[i].first + r, &a, &s) < 0)
+                break;
+            out->amcc_win[out->n_amcc_win++] = (struct s2r_blk){a, s};
+        }
     }
 
     /* A passive trace needs no debug link: one found is kept on as with no sleep path. */
