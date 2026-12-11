@@ -46,6 +46,13 @@ bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
 bool hv_windows_guest_entered(void);
+/*
+ * flush_and_reboot(), after hv_ahci_nvme_reset_close(): on a board whose guest drives ANS itself
+ * (hv_soc_caps guest_owns_ans), the controller shutdown that guest's writes need, through CC.SHN
+ * (nvme_guest_controller_shutdown()), once the guest has been entered. True on every other
+ * board and before guest entry; false: park.
+ */
+bool hv_guest_nvme_reset_close(void);
 void hv_windows_quarantine(void);
 /*
  * Guest compatibility: the absent-PMUv3 UNDEF recovery (vector redirect, access-site

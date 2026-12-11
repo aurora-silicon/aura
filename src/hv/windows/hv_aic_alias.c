@@ -351,6 +351,31 @@ int hv_aic_alias_t8152_ane(u32 line, bool live)
     return 0;
 }
 
+/*
+ * T6030 / J514s (MacBook Pro 14-inch, M3 Pro, AIC3, 1920 IRQs, m1n1 timer
+ * SWIRQs at [1792, 1920)).
+ *
+ * Bit-identical to ntasi_aic3_t6030_aliases() in Glass/drivers/AppleAic/aic3_platform.c
+ * and Mu T6030FamilyPkg/AcpiTables/CSRT.aslc for all physical lines >= 1024,
+ * plus identity entries for < 1020 devices owned by Windows.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
+    {997, 1087}, /* usb-drd0: Type-C port 0 xHCI host */
+    {995, 1145}, /* usb-drd1: Type-C port 1 xHCI host */
+    {994, 1203}, /* usb-drd2: Type-C port 2 xHCI host */
+    {990, 1091}, /* dart-usb0: USB0 DART fault */
+    {989, 1149}, /* dart-usb1: USB1 DART fault */
+    {988, 1207}, /* dart-usb2: USB2 DART fault */
+    {851, 851},  /* ans: internal NVMe storage (< 1020 identity) */
+    {866, 866},  /* uart0: serial console COM0 (< 1020 identity) */
+    {939, 939},  /* dockchannel-mtp: keyboard + trackpad (< 1020 identity) */
+    {937, 937},  /* dart-mtp: MTP DART fault (< 1020 identity) */
+    {509, 509},  /* nub-spmi-a0: Type-C ACE3 HPM0/HPM1 (< 1020 identity) */
+    {511, 511},  /* nub-spmi-a1: Type-C ACE3 HPM2 (< 1020 identity) */
+    {591, 591},  /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
+    {818, 818},  /* sgx: GPU ASC (< 1020 identity) */
+};
+
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
 {
     /*
@@ -379,6 +404,11 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
     if (chip_id == T8152) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8152);
         return hv_aic_aliases_t8152;
+    }
+
+    if (chip_id == T6030) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t6030);
+        return hv_aic_aliases_t6030;
     }
 
     if (chip_id == T6031 || chip_id == T6034) {

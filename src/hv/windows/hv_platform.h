@@ -59,6 +59,7 @@ struct hv_soc_caps {
     /* Platform & peripheral handoff */
     bool log_tso_boot_sysregs;      /* Log AIDR/ACTLR/HACR TSO bits at boot */
     bool release_non_proxy_usb;     /* Park non-proxy DWC3 controllers before guest entry */
+    bool guest_owns_ans;            /* The guest drives ANS/NVMe itself: CC.SHN it before reset */
     bool restore_hpm_irqs;          /* Re-enable USB-C HPM IRQs for guest */
     bool map_el2_adt_alias;         /* Map EL2 ADT alias for Mu */
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */

@@ -91,6 +91,7 @@ MTP_PROFILES = {
     "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
     "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
 
 # `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
@@ -100,6 +101,7 @@ USB_ADT_PROFILES = {
     "j815-v1": (0x8142, "Mac17,4"),
     "j704-v1": (0x8142, "Mac17,2"),
     "j516c-v1": (0x6031, "Mac15,9"),
+    "j514s-v1": (0x6030, "Mac15,6"),
     "j316s-v1": (0x6000, "MacBookPro18,1"),
 }
 
@@ -278,6 +280,7 @@ class LaunchPlan:
     guest_ram: tuple = None
     ipi: str = "poll"
     on_reset: str = "stay"
+    on_poweroff: str = "stay"
     gic_cpuif: str = "carrier"
     wfi: str = "poll"
     nested_el2: bool = False
@@ -404,7 +407,7 @@ def plan_profile(filename):
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
                              "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie",
-                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi", "nested_el2"},
+                             "guest_ram", "ipi", "on_reset", "on_poweroff", "gic_cpuif", "wfi", "nested_el2"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -492,8 +495,10 @@ def plan_profile(filename):
                 f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
-        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1"}.get((chip, model), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
+        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1",
+                   (0x6030, "Mac15,6"): "j514s-boot-v1"}.get((chip, model), cpufreq)
+    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                        "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
@@ -501,6 +506,8 @@ def plan_profile(filename):
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
+    require(cpufreq != "j514s-boot-v1" or (chip == 0x6030 and model == "Mac15,6"),
+            "j514s-boot-v1 CPU frequency boot policy requires chip 0x6030 and model Mac15,6")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -553,14 +560,22 @@ def plan_profile(filename):
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
-        pcie = {(0x6031, "Mac15,9"): "j516c-v1", (0x6000, "MacBookPro18,1"): "j316s-v1"}.get((chip, model), pcie)
-    require(pcie in ("disabled", "j516c-v1", "j316s-v1"), "unsupported PCIe handoff profile")
+        pcie = {
+            (0x6031, "Mac15,9"): "j516c-v1",
+            (0x6030, "Mac15,6"): "j514s-v1",
+            (0x6000, "MacBookPro18,1"): "j316s-v1",
+        }.get((chip, model), pcie)
+    require(pcie in ("disabled", "j516c-v1", "j514s-v1", "j316s-v1"), "unsupported PCIe handoff profile")
     require(pcie != "j516c-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
+    require(pcie != "j514s-v1" or (chip == 0x6030 and model == "Mac15,6"),
+            "j514s-v1 PCIe handoff requires chip 0x6030 and model Mac15,6")
     require(pcie != "j316s-v1" or (chip == 0x6000 and model == "MacBookPro18,1"),
             "j316s-v1 PCIe handoff requires chip 0x6000 and model MacBookPro18,1")
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
+    on_poweroff = profile.get("on_poweroff", "stay")
+    require(on_poweroff in ("stay", "reboot"), "on_poweroff must be stay or reboot")
     wfi = t8152_wfi_field(profile, chip)
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
@@ -585,7 +600,7 @@ def plan_profile(filename):
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
                       ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
                       pcie=pcie, guest_ram=guest_ram, ipi=ipi, on_reset=on_reset,
-                      gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
+                      on_poweroff=on_poweroff, gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
 
 
 T8152_CHIP = 0x8152
@@ -726,7 +741,9 @@ def windows_system_reset(proxy):
     """Guest asked for SYSTEM_RESET (exit status 2): shut NVMe down, then reset by WD1.
 
     nvme_shutdown is a no-op when aura owns no NVMe session; a failure raises and the
-    machine is not reset (hold power to exit; nothing was written in M2/M3)."""
+    machine is not reset (hold power to exit; nothing was written in M2/M3). The reboot runs
+    the resident's flush_and_reboot(), which also shuts down an ANS the guest drove itself
+    (J514s) and parks instead of resetting if that is not confirmed."""
     proxy.nvme_shutdown()
     proxy.reboot()
 
@@ -815,13 +832,18 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
+    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                       "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
     if policy == "j516c-boot-v1":
         require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
                 "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
+        return None
+    if policy == "j514s-boot-v1":
+        require((chip, board, model) == (0x6030, 0x04, "Mac15,6"),
+                "j514s-boot-v1 CPU frequency boot policy requires the exact J514s target")
         return None
     if policy == "j815-manual-v1":
         require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),
@@ -1342,10 +1364,19 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             report["result"] = {1: "guest-powered-off-unqualified",
                                 2: "guest-reset-requested-unqualified"}.get(
                                     result, "guest-returned-unqualified")
-            if result == 2 and getattr(plan, "on_reset", "stay") == "reboot":
-                # The guest ran with no NVMe of its own (T8152 denylist), so this is
-                # aura's session only; the resident refuses the reset if shutdown fails.
-                report["result"] = "guest-reset-nvme-shutdown-then-reboot"
+            if (result == 2 and getattr(plan, "on_reset", "stay") == "reboot") or (
+                result == 1 and getattr(plan, "on_poweroff", "stay") == "reboot"
+            ):
+                # The reboot goes through the resident's flush_and_reboot(): aura's own NVMe
+                # session first (T8152, whose denylist keeps ANS from the guest), then, on a
+                # board whose guest drove ANS itself (J514s, hv_soc_caps guest_owns_ans), that
+                # controller's CC.SHN shutdown. Either unconfirmed and the resident parks
+                # instead of resetting.
+                report["result"] = (
+                    "guest-reset-nvme-shutdown-then-reboot"
+                    if result == 2
+                    else "guest-poweroff-nvme-shutdown-then-reboot"
+                )
                 (output / "launch.json").write_text(json.dumps(report, indent=2) + "\n")
                 session.system_reset()
             return report

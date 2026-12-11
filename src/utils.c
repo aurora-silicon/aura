@@ -16,6 +16,7 @@
 #endif
 #include "xnuboot.h"
 #ifdef AURA_WINDOWS
+#include "hv/windows/hv.h"
 #include "hv/windows/hv_ahci_nvme.h"
 #include "hv/windows/hv_gpu.h"
 #include "hv/windows/hv_usb.h"
@@ -271,6 +272,12 @@ void flush_and_reboot(void)
                "hard reset: the NVMe writes of this session may be lost or reordered, so restore "
                "the Windows partition from the image or check it (chkdsk from WinPE) before the "
                "next read-write session\n");
+        goto park;
+    }
+    /* A guest that drove ANS itself (J514s): its controller, not an aura session, holds the cache. */
+    if (!hv_guest_nvme_reset_close()) {
+        printf("Guest NVMe controller shutdown not confirmed: not resetting. Parking. Holding "
+               "power to exit is a hard reset: the guest's last writes may be lost\n");
         goto park;
     }
 #if defined(ESP_STAGE2)

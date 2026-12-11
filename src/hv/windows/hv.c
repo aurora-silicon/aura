@@ -301,9 +301,11 @@ void hv_kick_cpu(int cpu)
  * unhandled-EL2-exception paths reach it too.  A watchdog (WD1) reset must
  * never follow writes that NVMe has not committed, so:
  *
- *  - the guest never owns ANS here: on T8152 the stage-2 denylist keeps ANS
- *    and SART out of the guest (a future milestone that passes them through
- *    must make flush_and_reboot() shut the guest's controller down first);
+ *  - on T8152 the stage-2 denylist keeps ANS and SART out of the guest;
+ *  - where the guest does own ANS (J514s maps all of /arm-io, hv_soc_caps
+ *    guest_owns_ans), flush_and_reboot() shuts that controller down through
+ *    CC.SHN once the guest has been entered (hv_guest_nvme_reset_close());
+ *    other boards that map all of /arm-io do not set the flag yet;
  *  - flush_and_reboot() shuts aura's own NVMe session, if any, down first;
  *  - if that fails, or it is re-entered, the CPU parks instead.  A park
  *    loses nothing that a reset would not; it needs a power-button hold.
@@ -540,6 +542,14 @@ bool hv_windows_soft_gic_trapall_enabled(void)
 bool hv_windows_guest_entered(void)
 {
     return hv_windows_entered;
+}
+
+bool hv_guest_nvme_reset_close(void)
+{
+    /* Before guest entry the guest has written nothing: an early carrier failure resets. */
+    if (!hv_soc_caps_get()->guest_owns_ans || !hv_windows_entered)
+        return true;
+    return nvme_guest_controller_shutdown();
 }
 
 bool hv_windows_can_prepare_device(void)
