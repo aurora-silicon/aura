@@ -127,6 +127,8 @@ struct rtkit_dev {
     bool iop_wait_silent;
     /* An IOP power report came during the current boot attempt. */
     bool iop_power_reported;
+    /* The last IOP power state asked was sent, and the wait for its acknowledgement timed out. */
+    bool iop_power_late;
     /* Messages read from the mailbox, of any kind. */
     u32 rx_count;
     /* Started warm: the firmware keeps the buffers an earlier owner gave it. */
@@ -1212,9 +1214,11 @@ static bool rtkit_wait_iop_power(rtkit_dev_t *rtk, enum rtkit_power_state target
     if (!timeout_usec)
         timeout_usec = rtk->timeout_usec ? rtk->timeout_usec : RTKIT_IOP_POWER_TIMEOUT;
     u64 timeout = timeout_calculate(timeout_usec);
+    rtk->iop_power_late = false;
     while (rtk->iop_power != target) {
         if (timeout_expired(timeout)) {
             rtkit_printf("IOP power transition timed out\n");
+            rtk->iop_power_late = true;
             return false;
         }
         struct rtkit_message rtk_msg;
@@ -1238,6 +1242,7 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
 {
     struct asc_message msg;
 
+    rtk->iop_power_late = false;
     if (rtk->crashed)
         return false;
 
@@ -1298,13 +1303,22 @@ bool rtkit_idle(rtkit_dev_t *rtk)
 }
 
 /*
- * After an idle that wasn't acknowledged in time: wait up to timeout_usec more for the IDLE
- * already asked, without asking again, then stop the CPU as an acknowledged idle does. A crashed
- * IOP isn't waited for.
+ * Whether rtkit_idle_timed() sent IDLE and only the wait for its acknowledgement ran out. False
+ * when IDLE was never sent (the AP transition failed, or the mailbox refused it), the IOP crashed
+ * or died, or IDLE was acknowledged and the CPU then didn't stop.
+ */
+bool rtkit_idle_late(rtkit_dev_t *rtk)
+{
+    return !rtk->crashed && rtk->iop_power_late;
+}
+
+/*
+ * After rtkit_idle_late(): wait up to timeout_usec more for the IDLE already asked, without asking
+ * again, then stop the CPU as an acknowledged idle does. Any other failed idle isn't waited for.
  */
 bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec)
 {
-    if (rtk->crashed || !rtkit_wait_iop_power(rtk, RTKIT_POWER_IDLE, timeout_usec))
+    if (!rtkit_idle_late(rtk) || !rtkit_wait_iop_power(rtk, RTKIT_POWER_IDLE, timeout_usec))
         return false;
     return rtkit_idle_stop(rtk);
 }

@@ -158,6 +158,7 @@ static int pcie_ans_power_off(void)
     return 0;
 }
 static bool rtkit_idle(rtkit_dev_t *r) { return true; }
+static bool rtkit_idle_late(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_wait(rtkit_dev_t *r, u32 timeout_usec) { return true; }
 static bool rtkit_boot_warm(rtkit_dev_t *r, u32 mask)
 {

@@ -130,6 +130,8 @@ static void fw_receive(const struct asc_message *m)
         }
         case AP_PWR: {
             u32 state = m->msg0 & 0xffff;
+            if (state == PWR_IDLE && (fw.mode & FW_AP_IDLE_NEVER))
+                break;
             if (state == PWR_ON && (fw.mode & FW_OSLOG_COUNTER)) {
                 /* One cumulative channel-zero log counter, as a DCP sends after its start. */
                 fw.oslog_counter_msg = (2UL << 56) | 0x1234;
@@ -185,6 +187,9 @@ bool asc_recv_timeout(asc_dev_t *asc, struct asc_message *msg, u32 delay_usec)
 bool asc_send(asc_dev_t *asc, const struct asc_message *msg)
 {
     (void)asc;
+    if ((fw.mode & FW_IDLE_SEND_FULL) && msg->msg1 == 0 && MSG_TYPE(msg->msg0) == IOP_PWR &&
+        (msg->msg0 & 0xffff) == PWR_IDLE)
+        return false;
     fw_receive(msg);
     return true;
 }
@@ -221,7 +226,7 @@ bool asc_cpu_running(asc_dev_t *asc)
 bool asc_cpu_idle(asc_dev_t *asc)
 {
     (void)asc;
-    return fw.idle_acked;
+    return fw.idle_acked && !(fw.mode & FW_IDLE_CPU_BUSY);
 }
 void asc_i2a_enable(asc_dev_t *asc, bool on)
 {

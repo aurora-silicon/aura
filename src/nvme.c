@@ -535,7 +535,9 @@ static bool nvme_will_hand_on_live(void)
  * stopped before it acknowledged the idle doesn't start again from off: on a J773g both failed
  * Stage 2 starts of aura#613 came right after an earlier stage's "ANS didn't acknowledge idle,
  * stopping it anyway", and no warm or cold start, reset or power cycle brought ANS back before a
- * reboot. An idle that misses its five seconds is waited for longer, without asking again.
+ * reboot. An IDLE that was sent and missed its five seconds is waited for longer, without asking
+ * again. Every other failed idle (IDLE never sent, the firmware crashed, or the CPU didn't stop)
+ * takes the old path, so a normal handoff, whose IDLE is acknowledged in time, is unchanged.
  *
  * NVME_TEST_IDLE_NACK (test builds only) gives up on the first wait after 1 ms, while the
  * firmware is still idling: 1 then waits for the late acknowledgement, 2 stops the CPU at once as
@@ -556,6 +558,8 @@ static bool nvme_ans_idle(void)
     if (rtkit_idle(nvme_rtkit))
         return true;
 #endif
+    if (!rtkit_idle_late(nvme_rtkit))
+        return false;
     printf("nvme: ANS didn't acknowledge idle in time; waiting up to %d s more\n",
            (int)(NVME_ANS_IDLE_LATE_US / USEC_PER_SEC));
     u64 start = get_ticks();

@@ -134,6 +134,9 @@ def test_warm_start_crash_log_outside_sart_is_not_read(host):
 
 IDLE_LATE = 1 << 8
 IDLE_NEVER = 1 << 9
+IDLE_SEND_FULL = 1 << 10
+AP_IDLE_NEVER = 1 << 11
+IDLE_CPU_BUSY = 1 << 12
 
 
 def test_idle_acknowledged_in_time(host):
@@ -155,3 +158,23 @@ def test_idle_never_acknowledged_leaves_the_cpu_to_the_caller(host):
     code, out = run(host, "idle", IDLE_NEVER)
     assert code == 1, out
     assert "first=0 late=0 asks=1 cpu_running=1" in out, out
+
+
+@pytest.mark.parametrize("mode,why", [
+    (IDLE_SEND_FULL, "unable to send shutdown message"),
+    (AP_IDLE_NEVER, "AP power transition timed out"),
+])
+def test_idle_never_sent_is_not_waited_for(host, mode, why):
+    """aura#790 review: IDLE never reached the firmware (the mailbox stayed full, or the AP
+    transition failed), so there is no acknowledgement to wait for: no second wait."""
+    code, out = run(host, "idle", mode)
+    assert code == 1, out
+    assert why in out, out
+    assert "first=0 late=0 asks=0 cpu_running=1 waited_ms=0" in out, out
+
+
+def test_idle_acknowledged_but_cpu_busy_is_not_waited_for(host):
+    """IDLE was acknowledged in time and only stopping the CPU failed: no second wait."""
+    code, out = run(host, "idle", IDLE_CPU_BUSY)
+    assert code == 1, out
+    assert "first=0 late=0 asks=1 cpu_running=1 waited_ms=0" in out, out

@@ -101,7 +101,7 @@ static bool warm(u32 mode)
 
 /*
  * The idle at the end of a stage (aura#613): asked once, with a 1 s wait, then up to 10 s more
- * for the same IDLE (rtkit_idle_wait()) if the first wait missed it.
+ * for the same IDLE (rtkit_idle_wait()) if the first wait missed it. waited_ms is the second wait.
  */
 static bool idle(u32 mode)
 {
@@ -117,9 +117,10 @@ static bool idle(u32 mode)
     while (rtkit_recv(rtk, &m) > 0)
         ;
     bool first = rtkit_idle_timed(rtk, 1000000);
+    u64 start = fw_now_us();
     bool late = !first && rtkit_idle_wait(rtk, 10000000);
-    printf("first=%d late=%d asks=%u cpu_running=%d\n", first, late, fw.idle_asks,
-           fw.cpu_running);
+    printf("first=%d late=%d asks=%u cpu_running=%d waited_ms=%lu\n", first, late, fw.idle_asks,
+           fw.cpu_running, (unsigned long)((fw_now_us() - start) / 1000));
     printf("log:\n%s\n", fw.log);
     return first || late;
 }
