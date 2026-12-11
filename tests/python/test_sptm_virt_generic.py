@@ -118,6 +118,9 @@ def build(tmp):
     rs, src = tmp / "rs", tmp / "src"
     rs.mkdir()
     src.mkdir()
+    # pmgr.c includes ../build/build_cfg.h, which a fresh checkout does not have.
+    (tmp / "build").mkdir()
+    (tmp / "build/build_cfg.h").touch()
     adt_rs = (REPO / "rust/src/adt.rs").read_text()
     # As tests/run-t6031-handoff.sh: c_char is signed on the host.
     adt_rs = adt_rs.replace(
