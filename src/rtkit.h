@@ -54,6 +54,8 @@ rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *asc, dart_dev_t *dart,
 bool rtkit_quiesce(rtkit_dev_t *rtk);
 bool rtkit_sleep(rtkit_dev_t *rtk);
 bool rtkit_idle(rtkit_dev_t *rtk);
+bool rtkit_idle_timed(rtkit_dev_t *rtk, u32 timeout_usec);
+bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec);
 int rtkit_probe_hello(asc_dev_t *asc);
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask);
 void rtkit_stop(rtkit_dev_t *rtk);

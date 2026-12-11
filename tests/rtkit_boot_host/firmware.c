@@ -27,6 +27,7 @@ u32 chip_id = 0x6050;
 #define EPMAP_DONE    BIT(51)
 #define PWR_ON        0x20
 #define PWR_QUIESCED  0x10
+#define PWR_IDLE      0x201
 #define EP_OSLOG      8
 #define EP_CRASHLOG   1
 #define BUFFER_REQ    1
@@ -91,7 +92,15 @@ static void fw_receive(const struct asc_message *m)
 
     switch (MSG_TYPE(m->msg0)) {
         case IOP_PWR:
-            if ((m->msg0 & 0xffff) == 0x220)
+            if ((m->msg0 & 0xffff) == PWR_IDLE) {
+                fw.idle_asks++;
+                if (fw.mode & FW_IDLE_LATE)
+                    fw.idle_ack_at = now_us + 3000000;
+                else if (!(fw.mode & FW_IDLE_NEVER)) {
+                    fw.idle_acked = true;
+                    fw_post(0, TYPE(IOP_PWR_ACK) | PWR_IDLE);
+                }
+            } else if ((m->msg0 & 0xffff) == 0x220)
                 fw_post(0, TYPE(HELLO) | (12UL << 16) | 11);
             else
                 fw_post(0, TYPE(IOP_PWR_ACK) | (m->msg0 & 0xffff));
@@ -153,6 +162,11 @@ bool asc_recv(asc_dev_t *asc, struct asc_message *msg)
 {
     (void)asc;
     tick();
+    if (fw.idle_ack_at && now_us >= fw.idle_ack_at) {
+        fw.idle_ack_at = 0;
+        fw.idle_acked = true;
+        fw_post(0, TYPE(IOP_PWR_ACK) | PWR_IDLE);
+    }
     if (q_head == q_tail)
         return false;
     *msg = queue[q_head++ % 64];
@@ -207,7 +221,7 @@ bool asc_cpu_running(asc_dev_t *asc)
 bool asc_cpu_idle(asc_dev_t *asc)
 {
     (void)asc;
-    return false;
+    return fw.idle_acked;
 }
 void asc_i2a_enable(asc_dev_t *asc, bool on)
 {

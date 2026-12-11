@@ -1206,8 +1206,35 @@ static bool rtkit_quiesce_ap_power(rtkit_dev_t *rtk, enum rtkit_power_state stat
     return true;
 }
 
+/* Wait for the IOP to acknowledge a power state already asked of it (0: the default wait). */
+static bool rtkit_wait_iop_power(rtkit_dev_t *rtk, enum rtkit_power_state target, u32 timeout_usec)
+{
+    if (!timeout_usec)
+        timeout_usec = rtk->timeout_usec ? rtk->timeout_usec : RTKIT_IOP_POWER_TIMEOUT;
+    u64 timeout = timeout_calculate(timeout_usec);
+    while (rtk->iop_power != target) {
+        if (timeout_expired(timeout)) {
+            rtkit_printf("IOP power transition timed out\n");
+            return false;
+        }
+        struct rtkit_message rtk_msg;
+        int ret = rtkit_recv(rtk, &rtk_msg);
+
+        if (ret > 0) {
+            rtkit_printf("unexpected message to non-system endpoint 0x%02x during shutdown: %lx\n",
+                         rtk_msg.ep, rtk_msg.msg);
+            continue;
+        } else if (ret < 0) {
+            rtkit_printf("IOP died during shutdown\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap,
-                                     enum rtkit_power_state target)
+                                     enum rtkit_power_state target, u32 timeout_usec)
 {
     struct asc_message msg;
 
@@ -1230,39 +1257,17 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
      * about 0.55 s on the M2 and leaves the whole handshake as close as 0.77 s to a one second
      * limit. Allow it the same five seconds as an NVMe normal shutdown.
      */
-    u64 timeout =
-        timeout_calculate(rtk->timeout_usec ? rtk->timeout_usec : RTKIT_IOP_POWER_TIMEOUT);
-    while (rtk->iop_power != target) {
-        if (timeout_expired(timeout)) {
-            rtkit_printf("IOP power transition timed out\n");
-            return false;
-        }
-        struct rtkit_message rtk_msg;
-        int ret = rtkit_recv(rtk, &rtk_msg);
-
-        if (ret > 0) {
-            rtkit_printf("unexpected message to non-system endpoint 0x%02x during shutdown: %lx\n",
-                         rtk_msg.ep, rtk_msg.msg);
-            continue;
-        } else if (ret < 0) {
-            rtkit_printf("IOP died during shutdown\n");
-            return false;
-        }
-    }
-
-    return true;
+    return rtkit_wait_iop_power(rtk, target, timeout_usec);
 }
 
 bool rtkit_quiesce(rtkit_dev_t *rtk)
 {
-    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED);
+    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, 0);
 }
 
-/* As macOS before a sleep: AP and IOP power IDLE, then the CPU stopped in its idle loop. */
-bool rtkit_idle(rtkit_dev_t *rtk)
+/* An IDLE the IOP acknowledged: the CPU stopped in its idle loop. */
+static bool rtkit_idle_stop(rtkit_dev_t *rtk)
 {
-    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_IDLE, RTKIT_POWER_IDLE))
-        return false;
     /* macOS turns the receive side off once the IOP acknowledged (T6050 cp9d). */
     asc_i2a_enable(rtk->asc, false);
 
@@ -1276,9 +1281,37 @@ bool rtkit_idle(rtkit_dev_t *rtk)
     return true;
 }
 
+/*
+ * As macOS before a sleep: AP and IOP power IDLE, then the CPU stopped in its idle loop. The IOP's
+ * acknowledgement is waited for timeout_usec (0: the default five seconds).
+ */
+bool rtkit_idle_timed(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_IDLE, RTKIT_POWER_IDLE, timeout_usec))
+        return false;
+    return rtkit_idle_stop(rtk);
+}
+
+bool rtkit_idle(rtkit_dev_t *rtk)
+{
+    return rtkit_idle_timed(rtk, 0);
+}
+
+/*
+ * After an idle that wasn't acknowledged in time: wait up to timeout_usec more for the IDLE
+ * already asked, without asking again, then stop the CPU as an acknowledged idle does. A crashed
+ * IOP isn't waited for.
+ */
+bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    if (rtk->crashed || !rtkit_wait_iop_power(rtk, RTKIT_POWER_IDLE, timeout_usec))
+        return false;
+    return rtkit_idle_stop(rtk);
+}
+
 bool rtkit_sleep(rtkit_dev_t *rtk)
 {
-    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_SLEEP))
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_SLEEP, 0))
         return false;
 
     asc_cpu_stop(rtk->asc);

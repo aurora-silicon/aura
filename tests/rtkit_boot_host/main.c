@@ -99,6 +99,31 @@ static bool warm(u32 mode)
     return ok;
 }
 
+/*
+ * The idle at the end of a stage (aura#613): asked once, with a 1 s wait, then up to 10 s more
+ * for the same IDLE (rtkit_idle_wait()) if the first wait missed it.
+ */
+static bool idle(u32 mode)
+{
+    fw_reset();
+    fw.mode = mode;
+    fw.epmap = DCP_EPMAP;
+    rtkit_dev_t *rtk = rtkit_init("nvme", asc, dart, iovad, NULL, false);
+    if (!rtkit_boot_timed(rtk, 2000000)) {
+        report("boot", false);
+        return false;
+    }
+    struct rtkit_message m;
+    while (rtkit_recv(rtk, &m) > 0)
+        ;
+    bool first = rtkit_idle_timed(rtk, 1000000);
+    bool late = !first && rtkit_idle_wait(rtk, 10000000);
+    printf("first=%d late=%d asks=%u cpu_running=%d\n", first, late, fw.idle_asks,
+           fw.cpu_running);
+    printf("log:\n%s\n", fw.log);
+    return first || late;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3)
@@ -106,5 +131,7 @@ int main(int argc, char **argv)
     u32 mode = (u32)strtoul(argv[2], NULL, 0);
     if (!strcmp(argv[1], "warm"))
         return warm(mode) ? 0 : 1;
+    if (!strcmp(argv[1], "idle"))
+        return idle(mode) ? 0 : 1;
     return start(argv[1], mode) ? 0 : 1;
 }
