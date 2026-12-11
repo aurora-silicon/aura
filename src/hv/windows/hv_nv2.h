@@ -46,6 +46,7 @@ u64 hv_nv2_current_vttbr(void);
 enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa_out);
 bool hv_nv2_handle_l1_eret(struct exc_info *ctx);
 bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr);
+bool hv_nv2_handle_l1_nv1_sysreg(struct exc_info *ctx, u64 esr);
 bool hv_nv2_handle_l1_hvc(struct exc_info *ctx);
 
 /*

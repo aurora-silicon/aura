@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_aic_alias.h"
+#include "hv.h"
 #include "soc.h"
 #include "utils.h"
 
@@ -103,6 +104,9 @@ static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {981, 1609}, /* dart-acio1: ACIO1 DART fault */
     {980, 1563}, /* dart-apciec1: TBT PCIe1 DART fault */
     {979, 1562}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    /* J704 only: no J813 or J815 ADT has line 1700.  Line 974 is free on the three boards (of
+     * 940..1019 their ADTs use 940..942, 945..947, 969..971, 984, 1000..1004, 1015..1018). */
+    {974, 1700}, /* usb-drd3: third Type-C port, xHCI host */
     /* apciec0 PCIe MSI vectors (live J813 ADT msi-vector-offset = 1741) */
     {950, 1741},
     {951, 1742},
@@ -190,6 +194,40 @@ static const struct hv_aic_alias hv_aic_aliases_t6031[] = {
     {149, 1867}, /* apcie0 MSI vector 13 */
     {150, 1868}, /* apcie0 MSI vector 14 */
     {151, 1869}, /* apcie0 MSI vector 15 */
+};
+
+/*
+ * T8103 / J313 (M1, AIC1, nr_irq = 896) when booting in Software Virtual-EL2
+ * (Hyper-V / GICv3 trap-all) mode. All peripheral GSIVs are identity-mapped
+ * (< 896), and GICv2m SPIs 136..151 map to apcie0 port0 AIC1 MSI lines
+ * 712..727 (PORT_MSIADDR=0xfffff040, PORT_MSIBASE=0, PORT_MSICFG=32 vecs ->
+ * 704 + (msg_data & 31) = 712..727 for msg_data 136..151).
+ */
+static const struct hv_aic_alias hv_aic_aliases_t8103[] = {
+    {590, 590}, /* ans: internal NVMe storage */
+    {336, 336}, /* spi3: keyboard/trackpad SPI controller */
+    {617, 617}, /* spi3: GPIO wake interrupt */
+    {777, 777}, /* usb-drd0: Type-C port 0 xHCI host */
+    {857, 857}, /* usb-drd1: Type-C port 1 xHCI host */
+    {578, 578}, /* gfx-asc: G13G GPU ASC recv-not-empty */
+    {430, 430}, /* dcp: display coprocessor ASC recv-not-empty */
+    {445, 445}, /* dart-disp0/dart-dcp: T8020 display DART fault */
+    {136, 712}, /* apcie0 GICv2m MSI vector 0 */
+    {137, 713}, /* apcie0 GICv2m MSI vector 1 */
+    {138, 714}, /* apcie0 GICv2m MSI vector 2 */
+    {139, 715}, /* apcie0 GICv2m MSI vector 3 */
+    {140, 716}, /* apcie0 GICv2m MSI vector 4 */
+    {141, 717}, /* apcie0 GICv2m MSI vector 5 */
+    {142, 718}, /* apcie0 GICv2m MSI vector 6 */
+    {143, 719}, /* apcie0 GICv2m MSI vector 7 */
+    {144, 720}, /* apcie0 GICv2m MSI vector 8 */
+    {145, 721}, /* apcie0 GICv2m MSI vector 9 */
+    {146, 722}, /* apcie0 GICv2m MSI vector 10 */
+    {147, 723}, /* apcie0 GICv2m MSI vector 11 */
+    {148, 724}, /* apcie0 GICv2m MSI vector 12 */
+    {149, 725}, /* apcie0 GICv2m MSI vector 13 */
+    {150, 726}, /* apcie0 GICv2m MSI vector 14 */
+    {151, 727}, /* apcie0 GICv2m MSI vector 15 */
 };
 
 /*
@@ -316,6 +354,31 @@ int hv_aic_alias_t8152_ane(u32 line, bool live)
     return 0;
 }
 
+/*
+ * T6030 / J514s (MacBook Pro 14-inch, M3 Pro, AIC3, 1920 IRQs, m1n1 timer
+ * SWIRQs at [1792, 1920)).
+ *
+ * Bit-identical to ntasi_aic3_t6030_aliases() in Glass/drivers/AppleAic/aic3_platform.c
+ * and Mu T6030FamilyPkg/AcpiTables/CSRT.aslc for all physical lines >= 1024,
+ * plus identity entries for < 1020 devices owned by Windows.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
+    {997, 1087}, /* usb-drd0: Type-C port 0 xHCI host */
+    {995, 1145}, /* usb-drd1: Type-C port 1 xHCI host */
+    {994, 1203}, /* usb-drd2: Type-C port 2 xHCI host */
+    {990, 1091}, /* dart-usb0: USB0 DART fault */
+    {989, 1149}, /* dart-usb1: USB1 DART fault */
+    {988, 1207}, /* dart-usb2: USB2 DART fault */
+    {851, 851},  /* ans: internal NVMe storage (< 1020 identity) */
+    {866, 866},  /* uart0: serial console COM0 (< 1020 identity) */
+    {939, 939},  /* dockchannel-mtp: keyboard + trackpad (< 1020 identity) */
+    {937, 937},  /* dart-mtp: MTP DART fault (< 1020 identity) */
+    {509, 509},  /* nub-spmi-a0: Type-C ACE3 HPM0/HPM1 (< 1020 identity) */
+    {511, 511},  /* nub-spmi-a1: Type-C ACE3 HPM2 (< 1020 identity) */
+    {591, 591},  /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
+    {818, 818},  /* sgx: GPU ASC (< 1020 identity) */
+};
+
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
 {
     /*
@@ -323,19 +386,6 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
      * onto other targets, and an alias is only ever correct for the SoC whose
      * device tree it was read from.
      */
-    static const struct hv_aic_alias hv_aic_aliases_t8103[] = {
-        {336, 336}, /* nub-gpio group 6: isolated ipd SPI-HID ready IRQ */
-        {590, 590}, /* ans: internal NVMe storage */
-        {617, 617}, /* spi3: SPI3 controller completion IRQ */
-        {777, 777}, /* usb-drd0: USB-C port 0 xHCI host */
-        {857, 857}, /* usb-drd1: USB-C port 1 xHCI host */
-    };
-
-    if (chip_id == T8103) {
-        *count = ARRAY_SIZE(hv_aic_aliases_t8103);
-        return hv_aic_aliases_t8103;
-    }
-
     if (chip_id == T8142) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8142);
         return hv_aic_aliases_t8142;
@@ -359,9 +409,19 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
         return hv_aic_aliases_t8152;
     }
 
+    if (chip_id == T6030) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t6030);
+        return hv_aic_aliases_t6030;
+    }
+
     if (chip_id == T6031 || chip_id == T6034) {
         *count = ARRAY_SIZE(hv_aic_aliases_t6031);
         return hv_aic_aliases_t6031;
+    }
+
+    if (chip_id == T8103 && hv_windows_nested_el2_enabled()) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t8103);
+        return hv_aic_aliases_t8103;
     }
 
     *count = 0;

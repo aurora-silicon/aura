@@ -1637,7 +1637,7 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
                      * real one is how an unowned device ends up asserting at
                      * a CPU with no handler -- see hv_aic_alias_is_owned().
                      */
-                    if (hv_aic_alias_is_owned(intid))
+                    if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
                         aic_set_mask(hv_aic_alias_to_physical(intid), false);
                 } else if (intid == HV_VGIC_TIMER_P_INTID &&
                            !hv_timer_firing(mrs(CNTP_CTL_EL02))) {

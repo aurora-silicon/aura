@@ -33,6 +33,9 @@
 #define DART_TTBR        0x1400
 #define DART_TLBI        0x80
 
+#ifndef T6030
+#define T6030 0x6030
+#endif
 #ifndef T6031
 #define T6031 0x6031
 #endif
@@ -100,6 +103,26 @@ static const struct mtp_board_profile mtp_boards[] = {
         .mtp_size = 0x88000,
     },
     {
+        .name = "J704",
+        .model = "Mac17,2",
+        .model_len = sizeof("Mac17,2"),
+        .chip_id = T8142,
+        .board_id = 0x22,
+        .dart_sid = 0,
+        .stage_pa = 0x10020000000ULL,
+        .sram_base = 0x394c00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x394b14000ULL,
+        .dock_cfg = 0x394b30000ULL,
+        .dock_data = 0x394b34000ULL,
+        .dart_base = 0x394800000ULL,
+        .dart_size = 0xc000,
+        .dapf_base = 0x394810000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x394600000ULL,
+        .mtp_size = 0x88000,
+    },
+    {
         .name = "J516c",
         .model = "Mac15,9",
         .model_len = sizeof("Mac15,9"),
@@ -117,6 +140,26 @@ static const struct mtp_board_profile mtp_boards[] = {
         .dapf_base = 0x2ac80c000ULL,
         .dapf_size = 0x4000,
         .mtp_base = 0x2ac400000ULL,
+        .mtp_size = 0x6c000,
+    },
+    {
+        .name = "J514s",
+        .model = "Mac15,6",
+        .model_len = sizeof("Mac15,6"),
+        .chip_id = T6030,
+        .board_id = 0x04,
+        .dart_sid = 1,
+        .stage_pa = 0x10100000000ULL,
+        .sram_base = 0x37ac00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x37ab14000ULL,
+        .dock_cfg = 0x37ab30000ULL,
+        .dock_data = 0x37ab34000ULL,
+        .dart_base = 0x37a808000ULL,
+        .dart_size = 0x4000,
+        .dapf_base = 0x37a80c000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x37a400000ULL,
         .mtp_size = 0x6c000,
     },
 };
