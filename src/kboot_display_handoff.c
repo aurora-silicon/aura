@@ -5351,10 +5351,15 @@ static const struct {
     {V27_0, "64863924-B56B-3E32-87FE-038677F52709", true},
     /* K116s (16" M5 Pro, OLED), 26B8125 */
     {V27_2, "3D6C8857-E6F1-3D2E-9DFF-587028AE0C6E", true},
+    /* The same boards on 27.2.1 (26B8132), computed from that restore image */
+    {V27_2, "F8CA9020-69FB-3D3B-89CA-FBE1DF7B0753", true},
     /* J775c (Mac Studio M5 Max) on 27.2 (26B123): its own DCP image, measured on that
      * machine; the image id is not shared across T6050 boards, so the rows pair with the
      * image the ADT reports below. The J775D's (M5 Ultra) dcpext engines run it too */
     {V27_2, "C51FB0C8-C45D-39B0-85BC-520E600FC950", true},
+    /* 27.2.1 (26B131), which the T6050 boards of the 27.2 restore image also run: its image id,
+     * computed from that restore image */
+    {V27_2, "F7A23EEA-1630-3E78-BD25-D1EF87595FD5", true},
 #ifdef ESP_STAGE2
     /* J714c (14" M5 Max) on 27.3 beta 1 (26C5035, mBoot-20457.60.65.0.1) */
     {V27_3B, "58CB3FFC-B2BA-352E-B20B-71A91B15FA9F", true, &t6050_fw_27_3},
