@@ -761,6 +761,15 @@ static void t6030_armed(void)
     prepare(&t6030_fx);
     run();
 }
+static void t6030_fw_reserved(void)
+{
+    prepare(&t6030_fx);
+    assert(fdt_add_mem_rsv(dtbuf, FW_TEXT, 0x4000) == 0);
+    run();
+    assert(log_has("overlaps /memreserve/"));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    assert(gpu >= 0 && fdt_stringlist_search(dtbuf, gpu, "memory-region-names", "fw-text") < 0);
+}
 static void t6030_unknown_fw(void)
 {
     prepare(&t6030_fx);
@@ -2492,7 +2501,11 @@ static void check_t6031_27_handoff(void)
     assert(log_has("T6031 firmware 27.2 handoff published, GPU enabled"));
 }
 
-/* As without the handoff: nothing enabled, nothing reserved, nothing marked */
+/*
+ * As without the handoff: nothing enabled, nothing marked. A refused 27.2 handoff keeps, as on
+ * T6030 and T8122, the preloaded firmware out of System RAM (here its __TEXT, unless even that
+ * failed); an image routed to the 14.x setup reserves nothing.
+ */
 static void check_t6031_27_refused(void)
 {
     const char *gpu_path = "/soc/gpu@292400000";
@@ -2501,10 +2514,59 @@ static void check_t6031_27_refused(void)
     assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") < 0);
     assert(prop_len(dtbuf, gpu_path, "apple,g16-handoff-version") < 0);
     assert(prop_len(dtbuf, gpu_path, "apple,firmware-segment-vas") < 0);
-    assert(!strcmp(t31_resv, dump_path(dtbuf, "/reserved-memory")));
+    if (log_has("T6031 27.2 handoff not published")) {
+        assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+        char text[64];
+        snprintf(text, sizeof(text), "/reserved-memory/asc-firmware@%llx",
+                 (unsigned long long)T31_TEXT);
+        assert(fdt_path_offset(dtbuf, text) >= 0 ||
+               log_has("T6031 could not reserve all of the GPU firmware memory"));
+    } else {
+        assert(!strcmp(t31_resv, dump_path(dtbuf, "/reserved-memory")));
+    }
     int len;
     const fdt32_t *compat = gpu_prop("apple,firmware-compat", &len);
     assert(!compat || (len == 12 && !fdt32_ld(compat)));
+}
+
+static void assert_node_available(int node)
+{
+    int len;
+    const char *status = fdt_getprop(dtbuf, node, "status", &len);
+    assert(!status || (len == 5 && !strcmp(status, "okay")) || (len == 3 && !strcmp(status, "ok")));
+}
+
+/* Every UAT region and preloaded firmware segment in prepare_t6031_27() is reserved with no-map. */
+static void check_t6031_27_reserved_all(void)
+{
+    assert(log_has("T6031 27.2 handoff not published"));
+    assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+    assert(!log_has("T6031 could not reserve all of the GPU firmware memory"));
+    for (size_t i = 0; i < 4; i++) {
+        char path[80];
+        int len;
+        snprintf(path, sizeof(path), "/reserved-memory/%s", t6030_27_ranges[i].node);
+        int node = fdt_path_offset(dtbuf, path);
+        CHK(node);
+        assert_node_available(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+        const fdt64_t *reg = fdt_getprop(dtbuf, node, "reg", &len);
+        assert(reg && len == 16 && fdt64_ld(reg) == t6030_27_ranges[i].base &&
+               fdt64_ld(reg + 1) == t6030_27_ranges[i].size);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(t31_seg); i++) {
+        char path[80];
+        int len;
+        snprintf(path, sizeof(path), "/reserved-memory/asc-firmware@%llx",
+                 (unsigned long long)t31_seg[i].phys);
+        int node = fdt_path_offset(dtbuf, path);
+        CHK(node);
+        assert_node_available(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+        const fdt64_t *reg = fdt_getprop(dtbuf, node, "reg", &len);
+        assert(reg && len == 16 && fdt64_ld(reg) == t31_seg[i].phys &&
+               fdt64_ld(reg + 1) == ALIGN_UP((u64)t31_seg[i].size, SZ_16K));
+    }
 }
 
 static void t6031_27_handoff(void)
@@ -2630,6 +2692,7 @@ static void t6031_27_identity_mismatch(void)
     mmio_set(T31_SGX + 0xd04000, 0x07031100, 0);
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(t31_identity_result() == T8122_ID_MISMATCH);
     assert(log_has("handoff not published, GPU left disabled"));
 }
@@ -2640,6 +2703,7 @@ static void t6031_27_identity_fault(void)
     mmio_set(T31_SGX + 0xe01504, 0, 1);
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(t31_identity_result() == T8122_ID_READ_FAULT);
 }
 
@@ -2649,6 +2713,7 @@ static void t6031_27_coredump_absent(void)
     hdel(T31_NUB, "coredump-copy-buffer");
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(log_has("coredump-copy-buffer absent, GPU left disabled"));
 }
 
@@ -2659,6 +2724,7 @@ static void t6031_27_other_mailbox(void)
                            "apple,asc-mailbox-v4"));
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(log_has("not an AGX ASC mailbox"));
 }
 
@@ -2670,6 +2736,7 @@ static void t6031_27_dt_window(void)
     CHK(fdt_setprop(dtbuf, fdt_path_offset(dtbuf, "gpu"), "reg", reg, sizeof(reg)));
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(log_has("do not match ADT"));
 }
 
@@ -2693,6 +2760,50 @@ static void t6031_27_small_dt(void)
     t31_run();
     check_t6031_27_refused();
     assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/*
+ * A fully-described 27.2 fixture that is deliberately refused must disable an initially enabled
+ * GPU node and reserve every expected UAT and firmware range with no incomplete-reservation log.
+ */
+static void t6031_27_refused_reserves_all(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "status", "okay"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,asc-mailbox-v4"));
+    t31_run();
+    check_t6031_27_refused();
+    check_t6031_27_reserved_all();
+}
+
+/*
+ * When fallback reservation fails (here because /reserved-memory is absent), the refusal logs the
+ * incomplete reservation, still disables the GPU node cleanly, and does not stop the boot.
+ */
+static void t6031_27_refused_reserve_failure(void)
+{
+    const char *gpu_path = "/soc/gpu@292400000";
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "status", "okay"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,asc-mailbox-v4"));
+    CHK(fdt_del_node(dtbuf, fdt_path_offset(dtbuf, "/reserved-memory")));
+    t31_opps = dump_path(dtbuf, "/opp-table-gpu");
+    assert(run() == 0);
+    assert(!strcmp(t31_opps, dump_path(dtbuf, "/opp-table-gpu")));
+    assert(!log_has("stand-in"));
+    assert(prop_len(dtbuf, gpu_path, "aurora,t6031-gpu-standin") < 0);
+    t31_closure_as_found();
+    assert(!strcmp(status_of(dtbuf, gpu_path), "disabled"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,g16-handoff-version") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,firmware-segment-vas") < 0);
+    assert(log_has("T6031 27.2 handoff not published"));
+    assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+    assert(log_has("not reserved (no /reserved-memory)"));
+    assert(log_has("T6031 could not reserve all of the GPU firmware memory"));
 }
 
 /*
@@ -4021,6 +4132,8 @@ static const struct {
     {"t6031-27-dt-window", t6031_27_dt_window},
     {"t6031-27-not-armed", t6031_27_not_armed},
     {"t6031-27-small-dt", t6031_27_small_dt},
+    {"t6031-27-refused-reserves-all", t6031_27_refused_reserves_all},
+    {"t6031-27-refused-reserve-failure", t6031_27_refused_reserve_failure},
     {"t6031-14-image", t6031_14_image},
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},
@@ -4061,6 +4174,9 @@ static const struct {
 #endif
     {"t6030-dry", t6030_dry},
     {"t6030-armed", t6030_armed},
+#ifdef G15_NEW
+    {"t6030-fw-reserved", t6030_fw_reserved},
+#endif
     {"t6030-unknown-fw", t6030_unknown_fw},
     {"t6030-wrong-id", t6030_wrong_id},
     {"t6030-core-mask", t6030_core_mask},

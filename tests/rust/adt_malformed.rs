@@ -62,6 +62,10 @@ fn u64s(words: &[u64]) -> Vec<u8> {
 }
 
 fn translate(reg: u64, size: u64, child: u64, parent: u64, span: u64) -> Result<u64, i32> {
+    translate_ranges(reg, size, &u64s(&[child, parent, span]))
+}
+
+fn translate_ranges(reg: u64, size: u64, ranges: &[u8]) -> Result<u64, i32> {
     let two = 2u32.to_le_bytes();
     let mut blob = Vec::new();
     node(
@@ -79,7 +83,7 @@ fn translate(reg: u64, size: u64, child: u64, parent: u64, span: u64) -> Result<
             ("name", b"bus\0"),
             ("#address-cells", &two),
             ("#size-cells", &two),
-            ("ranges", &u64s(&[child, parent, span])),
+            ("ranges", ranges),
         ],
         1,
     );
@@ -124,7 +128,7 @@ fn ranges_near_the_top() {
         ),
         Ok(0x1800)
     );
-    // A reg window that wraps past 2^64 is not inside a window at 0.
+    // A reg window that wraps past 2^64 is not inside a window at 0, so it passes through.
     assert_eq!(
         translate(0xffff_ffff_ffff_ff00, 0x200, 0, 0x5000, 0x1000),
         Ok(0xffff_ffff_ffff_ff00)
@@ -143,6 +147,22 @@ fn ranges_near_the_top() {
         translate(0x1f80, 0x100, 0x1000, 0x2_0000_0000, 0x1000),
         Ok(0x1f80)
     );
+    // A zero-size reg at the exclusive end of a window passes through.
+    assert_eq!(
+        translate(0x2000, 0, 0x1000, 0x2_0000_0000, 0x1000),
+        Ok(0x2000)
+    );
+    // An empty range entry (child_size == 0) never matches.
+    assert_eq!(translate(0x1000, 0, 0x1000, 0x2_0000_0000, 0), Ok(0x1000));
+    // The same point is the start of an adjacent entry.
+    let adjacent = u64s(&[0x1000, 0x8000, 0x1000, 0x2000, 0xa000, 0x1000]);
+    assert_eq!(translate_ranges(0x2000, 0, &adjacent), Ok(0xa000));
+    // Even an earlier match cannot hide a truncated trailing entry.
+    for trailing in [1, 4, 23] {
+        let mut partial = adjacent.clone();
+        partial.resize(partial.len() + trailing, 0);
+        assert_eq!(translate_ranges(0x1200, 0x100, &partial), Err(-15));
+    }
 }
 
 /// A property's value is its own `size` bytes: a string without a NUL inside

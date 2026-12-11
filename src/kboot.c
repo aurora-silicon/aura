@@ -5578,43 +5578,27 @@ static int dt_power_chain_enable(struct dt_power_chain *walk, u32 phandle)
     return 0;
 }
 
-/* The encoder, its DARTs and the power states of both. */
-static int dt_ave_enable(u32 self)
+/* Consume one complete provider specifier. Validate before advancing. */
+static int dt_iommu_specifier(const fdt32_t *list, int len, int *cursor, u32 *ph)
 {
-    u32 refs[8];
-    size_t count = 0;
-    int node, len;
-
-    node = fdt_node_offset_by_phandle(dt, self);
+    int words = len / (int)sizeof(*list);
+    if (*cursor >= words)
+        return -1;
+    *ph = fdt32_to_cpu(list[(*cursor)++]);
+    int node = fdt_node_offset_by_phandle(dt, *ph);
     if (node < 0)
         return -1;
-    const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
-    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
-        u32 ph = fdt32_to_cpu(iommus[i]);
-        int dart = fdt_node_offset_by_phandle(dt, ph);
-        bool seen = false;
-
-        if (dart < 0)
-            return -1;
-        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
-        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
-        for (size_t j = 0; j < count; j++)
-            seen |= refs[j] == ph;
-        if (!seen && count < ARRAY_SIZE(refs))
-            refs[count++] = ph;
-    }
-    struct dt_power_chain walk = {0};
-    for (size_t i = 0; i < count; i++)
-        if (dt_power_chain_enable(&walk, refs[i]))
-            return -1;
-    return dt_power_chain_enable(&walk, self);
+    int bytes;
+    const fdt32_t *cells = fdt_getprop(dt, node, "#iommu-cells", &bytes);
+    if (!cells || bytes != sizeof(*cells))
+        return -1;
+    u32 count = fdt32_to_cpu(*cells);
+    if (count > (u32)(words - *cursor))
+        return -1;
+    *cursor += count;
+    return 0;
 }
 
-/*
- * The node is found again by its compatible after each edit, never by its path: on T6050 "/soc"
- * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
- * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
- */
 /*
  * The DARTs an encoder node names in its iommus, each once, as phandles. Returns how many, or -1
  * for a dangling phandle or more than @max DARTs.
@@ -5625,15 +5609,15 @@ static int dt_ave_darts(int node, u32 *darts, size_t max)
     int len;
 
     const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
-    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
-        u32 ph = fdt32_to_cpu(iommus[i]);
-        int dart = fdt_node_offset_by_phandle(dt, ph);
+    if (!iommus)
+        return len == -FDT_ERR_NOTFOUND ? 0 : -1;
+    if (len % sizeof(*iommus))
+        return -1;
+    for (int i = 0; i < len / (int)sizeof(*iommus);) {
+        u32 ph;
         bool seen = false;
-
-        if (dart < 0)
+        if (dt_iommu_specifier(iommus, len, &i, &ph))
             return -1;
-        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
-        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
         for (size_t j = 0; j < count; j++)
             seen |= darts[j] == ph;
         if (seen)
@@ -5645,26 +5629,46 @@ static int dt_ave_darts(int node, u32 *darts, size_t max)
     return count;
 }
 
+/* The encoder, its DARTs and the power states of both. */
+static int dt_ave_enable(u32 self)
+{
+    u32 refs[8];
+    int node = fdt_node_offset_by_phandle(dt, self);
+    if (node < 0)
+        return -1;
+    int count = dt_ave_darts(node, refs, ARRAY_SIZE(refs));
+    if (count < 0)
+        return -1;
+    struct dt_power_chain walk = {0};
+    for (int i = 0; i < count; i++)
+        if (dt_power_chain_enable(&walk, refs[i]))
+            return -1;
+    return dt_power_chain_enable(&walk, self);
+}
+
 /* Whether a node that is not disabled names the IOMMU @dart in its iommus. */
 static bool dt_iommu_in_use(u32 dart)
 {
-    for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
-        int len;
+    if (fdt_check_header(dt) || fdt_check_full(dt, fdt_totalsize(dt)))
+        return true;
 
+    int node = -1, depth = -1;
+    while ((node = fdt_next_node(dt, node, &depth)) >= 0 && depth >= 0) {
         if (dt_ave_node_disabled(node))
             continue;
+        int len;
         const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
-        for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
-            u32 ph = fdt32_to_cpu(iommus[i]);
-            if (ph == dart)
+        if (!iommus && len == -FDT_ERR_NOTFOUND)
+            continue;
+        if (!iommus || len % sizeof(*iommus))
+            return true;
+        for (int i = 0; i < len / (int)sizeof(*iommus);) {
+            u32 ph;
+            if (dt_iommu_specifier(iommus, len, &i, &ph) || ph == dart)
                 return true;
-            int target = fdt_node_offset_by_phandle(dt, ph);
-            const fdt32_t *cells =
-                target < 0 ? NULL : fdt_getprop(dt, target, "#iommu-cells", NULL);
-            i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
         }
     }
-    return false;
+    return node < 0 || depth >= 0;
 }
 
 /*
@@ -5693,6 +5697,11 @@ static int dt_ave_disable_darts(const u32 *darts, int count)
 
 static int dt_ave_next(int node, const char *compat);
 
+/*
+ * The node is found again by its compatible after each edit, never by its path: on T6050 "/soc"
+ * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
+ * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
+ */
 static int dt_set_ave_node(int node, const char *compat, u32 phandle)
 {
     char path[64];
@@ -16000,6 +16009,13 @@ static int dt_prepare_t8152(void)
     if (dt_set_ane_firmware())
         return -1;
 #endif
+    /*
+     * SIO preloaded firmware segments and high-window parameter tables, before dt_set_memory() so
+     * top_of_memory_alloc() carves the table pages out of /memory. Fail-soft: a tree without an
+     * sio alias, or an ADT without SIO firmware segments, leaves the node disabled.
+     */
+    if (dt_setup_sio())
+        return -1;
     /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
      * resulting RAM bounds. No-map log nodes do not alter /memory.
