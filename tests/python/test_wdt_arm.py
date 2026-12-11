@@ -87,8 +87,10 @@ static void write32(u64 addr, u32 value)
         return;
     }
     assert(addr >= primary && addr < primary + 0x30);
-    if (addr == primary + 0x2c && value == 2u)
+    if (addr == primary + 0x2c && (value & 2u)) {
         irq_status_clears++;
+        value &= ~2u; /* IRQ_STATUS is write-1-to-clear */
+    }
     regs[(addr - primary) / 4] = value;
     writes++;
 }
@@ -134,8 +136,31 @@ int main(void)
     /* wdt_disable clears WD1, WD2, and reg[2] */
     regs[WDT_CTL/4] = 4;
     secondary_value = 1;
+    irq_status_clears = 0;
     wdt_disable();
     assert(regs[WDT_CTL/4] == 0 && regs[WDT_WD2_CTL/4] == 0 && secondary_value == 0);
+    /*
+     * aura#791: WD2_CTL = 0 alone did not hold. reg[3] bits 5:4 go to 00 (no cold-reset route) with
+     * every other bit kept, the bark and bite go to their limit, the count and a latched bark clear.
+     */
+    assert(reconfig_value == 0x00000085u);
+    assert(regs[WDT_WD2_BARK/4] == 0xffffffffu && regs[WDT_WD2_BITE/4] == 0xffffffffu);
+    assert(regs[WDT_WD2_COUNT/4] == 0 && irq_status_clears == 1);
+
+    /* A route an earlier stage left (b13's 01 before a chainloaded Stage 2) is cleared too */
+    reconfig_value = 0x00000010u;
+    regs[WDT_WD2_CTL/4] = 0;
+    wdt_disable();
+    assert(reconfig_value == 0 && regs[WDT_WD2_CTL/4] == 0);
+
+    /* The boot watchdog's host-attached disarm takes the same path; a re-arm routes it again */
+    reconfig_value = 0x000000a5u;
+    assert(wdt_arm_boot() == 0 && wdt_boot_watchdog_armed());
+    assert(regs[WDT_WD2_BARK/4] == 4272000000U && reconfig_value == 0x00000095u);
+    wdt_host_attached();
+    assert(!wdt_boot_watchdog_armed() && reconfig_value == 0x00000085u);
+    assert(regs[WDT_WD2_CTL/4] == 0 && regs[WDT_WD2_BARK/4] == 0xffffffffu);
+    assert(wdt_arm_seconds(30) == 0 && reconfig_value == 0x00000095u && regs[WDT_WD2_CTL/4] == 1);
 
     /* wdt_reboot uses WD2 + reg[3] even on an early fault before wdt_disable() */
     wdt_base = 0;
