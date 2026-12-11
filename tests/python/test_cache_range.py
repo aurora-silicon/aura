@@ -66,7 +66,9 @@ def test_t8142_reset_vector_id_barrier(tmp_path):
 #include <stdio.h>
 #include <string.h>
 
-typedef uint64_t u64;
+/* Match the AArch64 firmware ABI for %lx even on Darwin hosts. */
+typedef unsigned long u64;
+_Static_assert(sizeof(u64) == sizeof(uint64_t), "u64 must be 64 bits");
 typedef uint32_t u32;
 
 #define RVBAR_ADDR      (~0x3fffULL)
