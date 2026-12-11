@@ -6168,23 +6168,53 @@ static T6050_TEXT int t6050_publish(void *dt)
  * dcpext1): the PHY with its power domains, the crossbar if the engine names one, and the GPIO
  * controllers of the converter's hotplug input and power enables.
  * The walk finds the first of them still disabled, or with `all` checks the whole route.
+ * `fixed` walks only the fixed route of a hybrid engine (J714s dcpext0: the HDMI port beside
+ * typec-routes), whose PHY and crossbar output come first, named dp-phy and dp-xbar.
  */
 enum { T6050_ROUTE_DONE = DCP_TYPEC_ROUTE_DONE, T6050_ROUTE_BAD = DCP_TYPEC_ROUTE_BAD };
 
-static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
+/*
+ * The first entry of `prop`, if `names` starts with `name` and the entry holds its provider's
+ * `cells` arguments; with neither property, done
+ */
+static T6050_TEXT int t6050_route_first(void *dt, int node, const char *prop, const char *names,
+                                        const char *name, const char *cells, bool all)
+{
+    int vlen, nlen;
+    const fdt32_t *v = fdt_getprop(dt, node, prop, &vlen);
+    const char *n = fdt_getprop(dt, node, names, &nlen);
+
+    if (!v && !n)
+        return T6050_ROUTE_DONE;
+    /* One without the other, named otherwise or cut short: no target, which the walk refuses */
+    int target = -1;
+    if (v && n && vlen >= 4 && strnlen(n, nlen) < (size_t)nlen && !strcmp(n, name)) {
+        target = fdt_node_offset_by_phandle(dt, fdt32_ld(v));
+        int clen;
+        const fdt32_t *c = target < 0 ? NULL : fdt_getprop(dt, target, cells, &clen);
+        if (!c || clen != 4 || fdt32_ld(c) > (u32)(vlen / 4 - 1))
+            target = -1;
+    }
+    return dcp_typec_route_node(dt, target, 0, all);
+}
+
+static T6050_TEXT int t6050_route_next(void *dt, int node, bool all, bool fixed)
 {
     static const char *const gpios[] = {"hdmi-hpd-gpios", "hdmi-pwren-gpios",
                                         "dp2hdmi-pwren-gpios"};
-    int len, r = T6050_ROUTE_DONE, ep = fdt_subnode_offset(dt, node, "typec-routes");
+    int len, r = T6050_ROUTE_DONE, ep = fixed ? -1 : fdt_subnode_offset(dt, node, "typec-routes");
     const fdt32_t *phys = fdt_getprop(dt, node, "phys", &len);
 
     if (!phys)
         return T6050_ROUTE_DONE;
-    r = dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
+    r = fixed ? t6050_route_first(dt, node, "phys", "phy-names", "dp-phy", "#phy-cells", all)
+              : dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
     for (size_t i = 0; ep < 0 && r == T6050_ROUTE_DONE && i < ARRAY_SIZE(gpios); i++)
         r = dcp_typec_route_refs(dt, node, gpios[i], "#gpio-cells", 0, all);
     if (r == T6050_ROUTE_DONE)
-        r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
+        r = fixed ? t6050_route_first(dt, node, "mux-controls", "mux-control-names", "dp-xbar",
+                                      "#mux-control-cells", all)
+                  : dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     if (ep < 0 || r != T6050_ROUTE_DONE)
         return r;
     for (int i = 0; r == T6050_ROUTE_DONE && i < len / 4; i++) {
@@ -6226,16 +6256,16 @@ static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
  * described are left disabled. Each step enables one disabled node, so the tree's node count
  * bounds the walk.
  */
-static T6050_TEXT int t6050_route(void *dt, const char *path, int n)
+static T6050_TEXT int t6050_route(void *dt, const char *path, int n, bool fixed)
 {
-    int count = 0, nodes = 0, r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), true);
+    int count = 0, nodes = 0, r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), true, fixed);
     if (r == T6050_ROUTE_BAD) {
         dlog("dcpext%d: its route is not fully described: handed off without it\n", n);
         return 0;
     }
     for (int o = fdt_next_node(dt, -1, NULL); o >= 0; o = fdt_next_node(dt, o, NULL))
         nodes++;
-    while ((r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), false)) >= 0 &&
+    while ((r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), false, fixed)) >= 0 &&
            count < nodes) {
         if (fdt_setprop_string(dt, r, "status", "okay"))
             return -1;
@@ -6390,11 +6420,17 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     int routes = kboot_dcp_typec_routes(dt, path[0], a);
     if (routes < 0)
         return -1;
-    /* The HDMI port's fixed route (its converter's hotplug input, no typec-routes) */
+    /*
+     * The HDMI port's fixed route (its converter's hotplug input). An engine with typec-routes
+     * too (J714s dcpext0) gets its fixed route on its own: its Type-C routes, which the tree may
+     * describe and enable itself or leave to an atc-handoff group, do not hold it back.
+     */
     int self = kboot_fdt_path_exact(dt, path[0]);
-    bool fixed = fdt_getprop(dt, self, "hdmi-hpd-gpios", NULL) &&
-                 fdt_subnode_offset(dt, self, "typec-routes") < 0;
-    if ((t6050.headless || routes || fixed) && t6050_route(dt, path[0], n))
+    bool hdmi = fdt_getprop(dt, self, "hdmi-hpd-gpios", NULL);
+    bool typec = fdt_subnode_offset(dt, self, "typec-routes") >= 0;
+    if ((t6050.headless || routes || (hdmi && !typec)) && t6050_route(dt, path[0], n, false))
+        return -1;
+    if (hdmi && typec && t6050_route(dt, path[0], n, true))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
