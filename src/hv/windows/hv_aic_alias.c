@@ -209,6 +209,9 @@ static const struct hv_aic_alias hv_aic_aliases_t8103[] = {
     {617, 617}, /* spi3: GPIO wake interrupt */
     {777, 777}, /* usb-drd0: Type-C port 0 xHCI host */
     {857, 857}, /* usb-drd1: Type-C port 1 xHCI host */
+    {578, 578}, /* gfx-asc: G13G GPU ASC recv-not-empty */
+    {430, 430}, /* dcp: display coprocessor ASC recv-not-empty */
+    {445, 445}, /* dart-disp0/dart-dcp: T8020 display DART fault */
     {136, 712}, /* apcie0 GICv2m MSI vector 0 */
     {137, 713}, /* apcie0 GICv2m MSI vector 1 */
     {138, 714}, /* apcie0 GICv2m MSI vector 2 */

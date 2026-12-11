@@ -141,6 +141,7 @@ T8142_GPU_FW_BUILDS = (
     },
 )
 UNIFIED_DISPLAY_PROFILES = {
+    "j313-v1": {"chip_id": 0x8103, "board_id": 0x26, "model": "MacBookAir10,1"},
     "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
