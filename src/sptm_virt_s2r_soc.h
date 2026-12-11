@@ -8,6 +8,7 @@
 #define S2R_LINK_NODES      6 /* USB controller, DART and PHY of up to two hidden ports */
 #define S2R_TRACE_BANKS     64
 #define S2R_TRACE_MAX_PAGES 512
+#define S2R_TIMER_OFF       0x4000 /* the S2R timer start in pmgr-aon-pst's 32 KiB */
 
 struct s2r_trace_blk {
     u64 base, size;
@@ -42,6 +43,7 @@ struct s2r_soc {
  * Fill *out from the ADT. The debug link is the USB port(s) of the PHYs whose phandles the host
  * hid from the guest. 0, or -1 with *missing naming the first piece the ADT lacks.
  * timer_only: the PMGR has no per-core self-disable block, and stop_timer marks the sleep.
+ * No commit register shares a page with /arm-io/wdt's.
  */
 int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s2r_soc *out,
                      const char **missing);
