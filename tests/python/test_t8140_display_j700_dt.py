@@ -142,6 +142,7 @@ static struct {
 static u64 physical_base = 0x10000000000, physical_size = 0x200000000;
 static u64 mem_size_actual = 0x200000000;
 static bool hole_dcp_vram, hole_dcp_firmware, hole_ext, bad_carveout, bad_segment;
+static bool seg_layout_272, dup_tail;
 static int reservation_calls;
 static bool ext_power = true;
 static int pmgr_power_is_on(int die, const char *name)
@@ -231,16 +232,45 @@ static int adt_array(int node, const char *prop, void *out, size_t len)
 static const void *adt_getprop(void *a, int node, const char *prop, u32 *len)
 {
     (void)a;
-    static struct adt_segment_ranges seg[7];
+    static struct adt_segment_ranges seg[9];
     if ((node != 4 && node != 5) || strcmp(prop, "segment-ranges")) return NULL;
     memset(seg, 0, sizeof(seg));
+    if (seg_layout_272) {
+        bool internal = node == 4;
+        u64 data_pa = internal ? carveouts[2].pa : carveouts[4].pa;
+        u64 data_sz = internal ? carveouts[2].size : carveouts[4].size;
+        seg[0].phys = carveouts[1].pa;
+        seg[0].size = carveouts[1].size;
+        seg[1].phys = data_pa;
+        seg[1].size = data_sz - 0x8000;
+        seg[2].phys = internal ? carveouts[8].pa : carveouts[9].pa;
+        seg[2].size = internal ? carveouts[8].size : carveouts[9].size;
+        seg[3].phys = data_pa + data_sz - 0x8000;
+        seg[3].size = bad_segment ? 0x4000 : 0x8000;
+        if (dup_tail) {
+            seg[4].phys = seg[3].phys;
+            seg[4].size = seg[3].size;
+        }
+        if (internal) {
+            seg[8].phys = carveouts[0].pa;
+            seg[8].size = carveouts[0].size;
+            *len = 9 * sizeof(*seg);
+        } else {
+            *len = 6 * sizeof(*seg);
+        }
+        return seg;
+    }
     seg[0].phys = node == 4 ? carveouts[8].pa : carveouts[9].pa;
     seg[0].size = node == 4 ? carveouts[8].size : carveouts[9].size;
     seg[1].phys = node == 4 ? 0x101eb488000 : 0x101ea79c000;
     seg[1].size = bad_segment ? 0x4000 : 0x8000;
+    if (dup_tail) {
+        seg[2].phys = seg[1].phys;
+        seg[2].size = seg[1].size;
+    }
     if (node == 4) {
         seg[6].phys = carveouts[0].pa; seg[6].size = carveouts[0].size;
-        *len = sizeof(seg);
+        *len = 7 * sizeof(*seg);
     } else *len = 4 * sizeof(*seg);
     return seg;
 }
@@ -454,6 +484,7 @@ static void setup(const char *dtb_path)
     ext_power = true;
     hole_dcp_vram = hole_dcp_firmware = hole_ext = false;
     bad_carveout = bad_segment = false;
+    seg_layout_272 = dup_tail = false;
     memset(not_live, 0, sizeof(not_live));
     n_collected = 0;
     for (size_t i = 0; i < ARRAY_SIZE(asc_state); i++)
@@ -860,6 +891,72 @@ int main(int argc, char **argv)
         assert(!live_claim());
     }
     printf("PASS controller without a display pipeline keeps simplefb\n");
+
+    /* 27.2 segment-ranges prepends firmware and main-data entries, placing the
+     * 0x8000 region-50/73 tail at seg[3]. Both controllers publish cleanly. */
+    setup(dtb);
+    seg_layout_272 = true;
+    assert(dt_set_display_t8140() == 0);
+    assert(dt_t8140_recheck_display() == 0);
+    expect(DCP, "okay");
+    expect(DCPEXT, "okay");
+    assert(live_claim() && preflight() == 0x100);
+    printf("PASS 27.2 segment-ranges tail discovery\n");
+
+    /* Missing or ambiguous tail segments refuse cleanly to simplefb. */
+    setup(dtb);
+    seg_layout_272 = true;
+    bad_segment = true;
+    assert(dt_set_display_t8140() == 0);
+    expect_withdrawn();
+    printf("PASS missing tail segment refuses to simplefb\n");
+
+    setup(dtb);
+    seg_layout_272 = true;
+    dup_tail = true;
+    assert(dt_set_display_t8140() == 0);
+    expect_withdrawn();
+    printf("PASS duplicate tail segment refuses to simplefb\n");
+
+    /* Internal DCP may reference an apple,t8140-secure-rtbuddy-proxy mailbox;
+     * both external-only and full refusal accept it, while a foreign mailbox
+     * compatible still fails closed. */
+    setup(dtb);
+    int mbox_len = 0;
+    const fdt32_t *cur_mboxes = fdt_getprop(dt, off(DCP), "mboxes", &mbox_len);
+    assert(cur_mboxes && mbox_len >= 4);
+    u32 first_mbox = fdt32_to_cpu(cur_mboxes[0]);
+    if (fdt_path_offset(dt, "/soc/mailbox@452e7c000") < 0) {
+        int sec = fdt_add_subnode(dt, off("/soc"), "mailbox@452e7c000");
+        assert(sec >= 0);
+        assert(!fdt_setprop_string(dt, sec, "compatible", "apple,t8140-secure-rtbuddy-proxy"));
+        assert(!fdt_setprop_u32(dt, sec, "#mbox-cells", 0));
+        assert(!fdt_setprop_string(dt, sec, "status", "okay"));
+        assert(!fdt_setprop_u32(dt, sec, "phandle", 0xfe01));
+        fdt32_t pair[2] = {cpu_to_fdt32(first_mbox), cpu_to_fdt32(0xfe01)};
+        assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
+    }
+    asc_state[1].status = 0x6d;
+    assert(dt_set_display_t8140() == 0);
+    expect_internal_only();
+    expect("/soc/mailbox@452e7c000", "okay");
+    asc_state[0].status = 0x6f;
+    assert(dt_t8140_recheck_display() == 0);
+    expect_withdrawn();
+    expect("/soc/mailbox@452e7c000", "disabled");
+    printf("PASS secure-rtbuddy-proxy mailbox accepted on refusal\n");
+
+    setup(dtb);
+    int bogus = fdt_add_subnode(dt, off("/soc"), "mailbox@452e90000");
+    assert(bogus >= 0);
+    assert(!fdt_setprop_string(dt, bogus, "compatible", "apple,t8140-bogus-mbox"));
+    assert(!fdt_setprop_u32(dt, bogus, "#mbox-cells", 0));
+    assert(!fdt_setprop_u32(dt, bogus, "phandle", 0xfe02));
+    fdt32_t bad_mboxes[2] = {cpu_to_fdt32(first_mbox), cpu_to_fdt32(0xfe02)};
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", bad_mboxes, sizeof(bad_mboxes)));
+    asc_state[0].status = 0x6f;
+    assert(dt_set_display_t8140() == -1);
+    printf("PASS foreign mailbox compatible fails closed\n");
     return 0;
 }
 
@@ -880,7 +977,7 @@ int main(int argc, char **argv)
     )
     result = subprocess.run([str(binary), str(dtb)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PASS ") == 24, result.stdout
+    assert result.stdout.count("PASS ") == 29, result.stdout
 
 
 def test_t8140_display_j700_fixture(tmp_path):
