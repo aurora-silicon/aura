@@ -733,8 +733,8 @@ static int dcp6_adt_u32(int node, const char *name, u32 *val)
 }
 
 /*
- * Prefer the normal SDR slider ceiling. Consult the override only when /backlight lacks
- * user-accessible-max-nits. A malformed or out-of-range value in the selected node is rejected.
+ * Prefer the normal SDR slider ceiling. Fall back to the override if the normal
+ * node has no usable 16.16 fixed-point value.
  */
 static u32 dcp6_adt_max_nits(void)
 {
@@ -742,13 +742,12 @@ static u32 dcp6_adt_max_nits(void)
 
     for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
         int bl = adt_path_offset(adt, paths[i]);
-        if (bl < 0 || !adt_getprop(adt, bl, "user-accessible-max-nits", NULL))
-            continue;
         u32 val;
-        if (dcp6_adt_u32(bl, "user-accessible-max-nits", &val))
-            return 0;
+        if (bl < 0 || dcp6_adt_u32(bl, "user-accessible-max-nits", &val))
+            continue;
         u32 nits = val >> 16;
-        return nits && nits <= 10000 ? nits : 0;
+        if (nits && nits <= 10000)
+            return nits;
     }
     return 0;
 }

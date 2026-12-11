@@ -5,8 +5,8 @@ Failure model recorded before changing src/kboot_display_handoff.c:
 - ADT /backlight user-accessible-max-nits (16.16 fixed point, e.g. 600 nits on J616C/J616s)
   populates apple,max-brightness on dcp/panel for both T6041 (26.6.2 and 27.2) and T6040
   without any chip-ID gate in the shared dcp6 publish path.
-- /backlight takes precedence. The override supplies the maximum only when the normal node
-  lacks the property. A malformed or out-of-range normal value is rejected.
+- /backlight takes precedence. A missing, malformed or out-of-range normal value
+  falls back to a valid override.
 - Pre-existing DT apple,max-brightness on dcp/panel is preserved untouched, matching T6050.
 - Absent ADT backlight properties, out-of-range values (0, fractional-only <1 nit, >10000
   nits), and wrong property sizes (2 B, 8 B) leave apple,max-brightness unset without
@@ -25,8 +25,8 @@ SCENARIOS = [
     "j616s-backlight-600",
     "backlight-precedence",
     "backlight-node-no-prop",
-    "backlight-invalid-no-fallback",
-    "backlight-bad-len-no-fallback",
+    "backlight-invalid-fallback",
+    "backlight-bad-len-fallback",
     "preexisting-dt-preserved",
     "absent-adt-prop",
     "zero-nits",
