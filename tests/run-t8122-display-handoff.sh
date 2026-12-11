@@ -78,7 +78,9 @@ done
 sed -e 's/t8122/t6030/g' -e 's/j613/j516s/g' tests/t8122-j613-display.dts |
     ${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j516s.dtb" -
 for s in t6030-publish-27_2 t6030-publish-27_2-unlisted-board t6030-27_2-owner-disabled \
-    t6030-27_2-m3-defaults-off t6030-27_2-config-lost t6030-14_7-panel-dcpext t6030-reordered-text-dcpext; do
+    t6030-27_2-m3-defaults-off t6030-27_2-config-lost t6030-14_7-panel-dcpext \
+    t6030-reordered-text-dcpext t6030-27_2-dcpext t6030-27_2-dcpext-bad-uuid \
+    t6030-27_2-dcpext-missing-window t6030-27_2-dcpext-missing-clocks; do
     if ! "$tmp/t8122-display-host" "$tmp/j516s.dtb" "$s" > "$tmp/$s.log" 2>&1; then
         fail=1
         cat "$tmp/$s.log"

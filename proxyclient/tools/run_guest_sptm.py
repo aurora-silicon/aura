@@ -800,6 +800,9 @@ def debug_port(adt, proxy_phy=0, port=None):
 
     phys = [h for h, pr in nodes.items() if h.count("/") == 2 and h.startswith("/arm-io/") and
             pr.get("device_type", b"").rstrip(b"\0") == b"atc-phy"]
+    # An HDMI port's ATC PHY (port-type 6, e.g. J616s atc-phy3) never carries the debug link,
+    # and hiding it takes the HDMI output (its DP PHY and crossbar) away from the guest.
+    phys = [h for h in phys if _u32(nodes[h].get("port-type")) != 6]
     if proxy_phy:
         phys = [h for h in phys if _u32(nodes[h].get("AAPL,phandle")) == proxy_phy]
     elif port is not None:

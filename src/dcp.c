@@ -572,6 +572,10 @@ int dcp_shutdown(dcp_dev_t *dcp, bool sleep)
         sleep = false;
     }
     /* dcp/dcp0 on desktop M2 and M2 Pro/Max devices do not wake from sleep */
+    if (sleep && dcp->dptx_ep && !strcmp(dcp_pmgr_dev, "DISP0_CPU0")) {
+        printf("dcp: using quiesce instead of sleep on primary desktop DCP (%s)\n", dcp_pmgr_dev);
+        sleep = false;
+    }
     /* An interface whose endpoint did not stop stays allocated and attached,
      * since its callbacks can still run while another endpoint is polled. */
     int ret = 0;

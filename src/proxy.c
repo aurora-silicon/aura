@@ -328,15 +328,29 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             dc_civac_range((void *)request->args[0], request->args[1]);
             break;
         case P_MMU_SHUTDOWN:
-            mmu_shutdown();
+        case P_MMU_DISABLE:
+            /* With the MMU off, ADT proxy counters use plain loads and stores. That is
+             * exclusive only while no secondary (e.g. the HV watchdog) can enter the proxy. */
+            if (smp_has_pending_calls()) {
+                reply->status = S_ERROR;
+                break;
+            }
+            if (request->opcode == P_MMU_DISABLE)
+                reply->retval = mmu_disable();
+            else
+                mmu_shutdown();
             break;
         case P_MMU_INIT:
             mmu_init();
             break;
-        case P_MMU_DISABLE:
-            reply->retval = mmu_disable();
-            break;
         case P_MMU_RESTORE:
+            /* Same exclusion as P_MMU_DISABLE for any state without both M and C,
+             * and reject transitions out of M+C: callers must use P_MMU_DISABLE so
+             * dirty cache lines (e.g. ADT proxy reservations) are cleaned first. */
+            if (!sctlr_coherent(request->args[0]) && (smp_has_pending_calls() || mmu_coherent())) {
+                reply->status = S_ERROR;
+                break;
+            }
             mmu_restore(request->args[0]);
             break;
         case P_MMU_INIT_SECONDARY:

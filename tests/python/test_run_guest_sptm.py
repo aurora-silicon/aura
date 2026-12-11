@@ -191,6 +191,44 @@ def test_debug_port_preserves_hpm_bus_manager(monkeypatch):
     assert "/arm-io/atc-phy1" not in hidden
 
 
+def test_debug_port_keeps_hdmi_phy(monkeypatch):
+    """With the proxy on DockChannel (KIS) every USB-C ATC PHY is hidden, but an HDMI port's
+    PHY (port-type 6) is never a debug link: it and its DP PHY/crossbar stay with the guest,
+    even when it shares a port-number with a USB-C port (J616s: atc-phy0 and atc-phy3 are both 1)."""
+    import struct
+    monkeypatch.syspath_prepend(str(REPO / "proxyclient"))
+    from aura import sptm_virt_plan as plan_mod
+    path = REPO / "proxyclient/tools/run_guest_sptm.py"
+    spec = importlib.util.spec_from_file_location("run_guest_sptm", path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    def u32(v):
+        return struct.pack("<I", v)
+
+    def node(name, props, kids=()):
+        n = plan_mod.RawNode()
+        n.props = [[k, v, 0] for k, v in [("name", name.encode() + b"\0")] + props]
+        n.kids = list(kids)
+        return n
+
+    phy0 = node("atc-phy0", [("device_type", b"atc-phy\0"), ("AAPL,phandle", u32(0x10)),
+                             ("port-number", u32(1)), ("port-type", u32(2))])
+    phy3 = node("atc-phy3", [("device_type", b"atc-phy\0"), ("AAPL,phandle", u32(0x13)),
+                             ("port-number", u32(1)), ("port-type", u32(6))])
+    dpphy0 = node("atc0-dpphy", [("atc-phy", u32(0x10)), ("port-number", u32(1)), ("port-type", u32(2))])
+    dpphy3 = node("atc3-dpphy", [("atc-phy", u32(0x13)), ("port-number", u32(1)), ("port-type", u32(6))])
+    arm_io = node("arm-io", [], [phy0, phy3, dpphy0, dpphy3])
+    adt = plan_mod.adt_build(node("device-tree", [], [arm_io]))
+
+    for kw in ({"proxy_phy": 0}, {"proxy_phy": 0, "port": 1}):
+        phys, hidden = tool.debug_port(adt, **kw)
+        assert phys == [0x10]
+        assert {"/arm-io/atc-phy0", "/arm-io/atc0-dpphy"} <= set(hidden)
+        assert "/arm-io/atc-phy3" not in hidden
+        assert "/arm-io/atc3-dpphy" not in hidden
+
+
 @pytest.mark.parametrize(("env_val", "expected_write"), [
     (None, False),
     ("0", False),

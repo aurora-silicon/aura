@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "memory.h"
 #include "adt.h"
 #include "assert.h"
@@ -8,6 +10,9 @@
 #include "exception.h"
 #include "fb.h"
 #include "gxf.h"
+#ifdef ESP_STAGE2
+#include "heapblock.h"
+#endif
 #include "malloc.h"
 #include "mcc.h"
 #include "smp.h"
@@ -270,8 +275,12 @@ static void mmu_publish_translation(void)
 {
     sysop("dsb ishst");
     /* With TGE clear, VHE's EL1 invalidation targets guest translations. */
+#ifdef ESP_STAGE2
+    if (mrs(CurrentEL) == 8 && (mrs(HCR_EL2) & HCR_E2H) && !(mrs(HCR_EL2) & HCR_TGE))
+#else
     if (chip_id == T6040 && mrs(CurrentEL) == 8 && (mrs(HCR_EL2) & HCR_E2H) &&
         !(mrs(HCR_EL2) & HCR_TGE))
+#endif
         sysop("tlbi alle2is");
     else
         sysop("tlbi vmalle1is");
@@ -294,6 +303,23 @@ static void mmu_write_descriptor(u64 *entry, u64 value, u64 from)
     msr(DAIF, daif | 0x3c0);
 
     /* Keep the table writable if its identity mapping is the block being broken. */
+#ifdef ESP_STAGE2
+    u64 write_addr = (u64)entry;
+    if (!(from & (REGION_RWX_EL0 | REGION_RW_EL0 | REGION_RX_EL1)))
+        write_addr |= REGION_RW_EL0;
+
+    if (old & PTE_VALID) {
+        write64(write_addr, 0);
+        mmu_publish_translation();
+        if (!value) {
+            msr(DAIF, daif);
+            return;
+        }
+    } else {
+        sysop("dsb ishst");
+    }
+    write64(write_addr, value);
+#else
     u64 *write_entry = entry;
     if (!(from & (REGION_RWX_EL0 | REGION_RW_EL0 | REGION_RX_EL1)))
         write_entry = (u64 *)((u64)entry | REGION_RW_EL0);
@@ -305,6 +331,7 @@ static void mmu_write_descriptor(u64 *entry, u64 value, u64 from)
         sysop("dsb ishst");
     }
     *write_entry = value;
+#endif
     mmu_publish_translation();
     msr(DAIF, daif);
 }
@@ -458,6 +485,51 @@ static u64 *mmu_pt_get_l3(u64 from, bool alloc)
     return l3;
 }
 
+#ifdef ESP_STAGE2
+static u64 mmu_l3_span(u64 from, u64 size)
+{
+    return min(size, BIT(VADDR_L2_OFFSET_BITS) - (from & MASK(VADDR_L2_OFFSET_BITS)));
+}
+
+static bool mmu_can_batch_l3(u64 from, u64 size)
+{
+    /* Stay below the RAM aliases, including the one used for the descriptor stores. */
+    if (from >= REGION_RWX_EL0 || size > REGION_RWX_EL0 - from)
+        return false;
+    u64 end = from + size;
+    /* The image includes the boot stacks. Dynamic stacks and page tables come from the heap. */
+    return !(from < (u64)_end && end > (u64)_base) &&
+           !(from < heapblock_high_water() && end > heapblock_start());
+}
+
+static void mmu_l3_batch_pass(u64 from, u64 to, u64 size, bool make)
+{
+    bool changed = false;
+    u64 page = PAGE_SIZE;
+    while (size) {
+        u64 span = mmu_l3_span(from, size);
+        u64 idx = (from >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+        u64 *l3 = mmu_pt_get_l3(from, false);
+        if (l3) {
+            for (u64 off = 0; off < span; off += page, idx++) {
+                u64 old = l3[idx];
+                u64 value = to ? to + off : 0;
+                if (old == value || (!make && !(old & PTE_VALID)))
+                    continue;
+                write64((u64)&l3[idx] | REGION_RW_EL0, make ? value : 0);
+                changed = true;
+            }
+        }
+        from += span;
+        if (to)
+            to += span;
+        size -= span;
+    }
+    if (changed)
+        mmu_publish_translation();
+}
+#endif
+
 static void mmu_pt_map_l3(u64 from, u64 to, u64 size)
 {
     assert((from & MASK(VADDR_L3_OFFSET_BITS)) == 0);
@@ -468,6 +540,27 @@ static void mmu_pt_map_l3(u64 from, u64 to, u64 size)
     bool active = mmu_active();
     if (valid)
         to |= FIELD_PREP(PTE_TYPE, PTE_PAGE);
+
+#ifdef ESP_STAGE2
+    if (active && (valid || !to) && mmu_can_batch_l3(from, size)) {
+        u64 daif = mrs(DAIF);
+        msr(DAIF, daif | 0x3c0);
+        /*
+         * Split blocks and publish new tables before breaking any leaves. A split can
+         * grow the heap into this request, so check the live range again afterwards.
+         */
+        for (u64 off = 0; off < size; off += mmu_l3_span(from + off, size - off))
+            mmu_pt_get_l3(from + off, valid);
+        if (mmu_can_batch_l3(from, size)) {
+            mmu_l3_batch_pass(from, to, size, false);
+            if (valid)
+                mmu_l3_batch_pass(from, to, size, true);
+            msr(DAIF, daif);
+            return;
+        }
+        msr(DAIF, daif);
+    }
+#endif
 
     /*
      * Look the L3 table up once per L2 block rather than once per page: before the MMU is on
@@ -548,6 +641,13 @@ int mmu_map(u64 from, u64 to, u64 size)
     if (from & MASK(VADDR_L3_OFFSET_BITS) || size & MASK(VADDR_L3_OFFSET_BITS))
         return -1;
 
+#ifdef ESP_STAGE2
+    if (mmu_active()) {
+        mmu_pt_map_l3(from, to, size);
+        return 0;
+    }
+#endif
+
     // Map L3 until L2-aligned or reached end of mapping
     u64 boundary_l2 = ALIGN_UP(from, MASK(VADDR_L2_OFFSET_BITS));
     // CPU CTRR doesn't like L2 mappings crossing CTRR boundaries!
@@ -566,7 +666,11 @@ int mmu_map(u64 from, u64 to, u64 size)
 
     // 16K does not support L1 blocks without FEAT_LPA2. The CTRR split below relies on that: it
     // checks L2 blocks only, so a 4K build would map an armed CTRR range here with an L1 block.
+#ifdef ESP_STAGE2
+    if (!is_16k() && chip_id != T8140) {
+#else
     if (!mmu_active() && !is_16k() && chip_id != T8140) {
+#endif
         // Map L2 until L1-aligned or reached end of mapping
         u64 boundary_l1 = ALIGN_UP(from, MASK(VADDR_L1_OFFSET_BITS));
         chunk = min(ALIGN_DOWN(size, MASK(VADDR_L1_OFFSET_BITS)), boundary_l1 - from);
@@ -591,7 +695,11 @@ int mmu_map(u64 from, u64 to, u64 size)
 
     // L2 mappings
     chunk = ALIGN_DOWN(size, MASK(VADDR_L2_OFFSET_BITS));
+#ifdef ESP_STAGE2
+    if (chunk && (to & VADDR_L2_ALIGN_MASK) == 0) {
+#else
     if (!mmu_active() && chunk && (to & VADDR_L2_ALIGN_MASK) == 0) {
+#endif
         u64 ro_start, ro_end;
         bool split_ro = valid && memory_fw_ro_range(&ro_start, &ro_end) > 0;
         bool split_ctrr = valid && mmu_ctrr_ranges() > 0;
@@ -639,6 +747,7 @@ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perm
                 to | PTE_MAIR_IDX(attribute_index) | PTE_ACCESS | PTE_VALID | PTE_SH_OS | perms,
                 size) < 0)
         panic("Failed to add MMU mapping 0x%lx -> 0x%lx (0x%lx)\n", from, to, size);
+#ifndef ESP_STAGE2
 
     if (mmu_active()) {
         sysop("dsb ishst");
@@ -646,6 +755,7 @@ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perm
         sysop("dsb ish");
         sysop("isb");
     }
+#endif
 }
 
 void mmu_rm_mapping(u64 from, size_t size)
@@ -977,5 +1087,6 @@ u64 mmu_disable(void)
 
 void mmu_restore(u64 state)
 {
+    sysop("dsb sy"); // complete Device-nGnRnE stores (e.g. ADT proxy reservation) first
     write_sctlr(state);
 }
