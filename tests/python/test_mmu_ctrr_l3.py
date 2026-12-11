@@ -142,8 +142,10 @@ static u64 read_register(const u64 *reg)
 #define mrs(reg) read_register(&(reg))
 static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
     SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1,
-    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_CTRR_C_LWR_EL1,
-    SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1, SYS_IMP_APL_CTRR_D_UPR_EL1;
+    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
 
 /* Tables are host memory. With the MMU off a descriptor write is a plain store. */
 static int allocs, frees;
@@ -283,8 +285,8 @@ int main(int argc, char **argv)
         else if (!strcmp(key, "fault")) fault_reg = reg_named(eq);
         else if (!strcmp(key, "c")) { SYS_IMP_APL_CTRR_C_LWR_EL1 = v[0]; SYS_IMP_APL_CTRR_C_UPR_EL1 = v[1]; }
         else if (!strcmp(key, "d")) { SYS_IMP_APL_CTRR_D_LWR_EL1 = v[0]; SYS_IMP_APL_CTRR_D_UPR_EL1 = v[1]; }
-        else if (!strcmp(key, "xc")) { SYS_IMP_APL_CTXR_C_LWR_EL1 = v[0]; SYS_IMP_APL_CTXR_C_UPR_EL1 = v[1]; }
-        else if (!strcmp(key, "xd")) { SYS_IMP_APL_CTXR_D_LWR_EL1 = v[0]; SYS_IMP_APL_CTXR_D_UPR_EL1 = v[1]; }
+        else if (!strcmp(key, "xc")) { SYS_IMP_APL_CTXR_C_LWR_EL1 = v[0]; SYS_IMP_APL_CTXR_C_UPR_EL1 = v[1]; SYS_IMP_APL_ACC_CTXR_C_CTL_EL2 = 0xc000000000aa02aaULL; }
+        else if (!strcmp(key, "xd")) { SYS_IMP_APL_CTXR_D_LWR_EL1 = v[0]; SYS_IMP_APL_CTXR_D_UPR_EL1 = v[1]; SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199ULL; }
         else if (!strcmp(key, "ro")) { ro_status = 1; ro_start_v = v[0]; ro_end_v = v[1]; }
         else {
             int ret = 0;

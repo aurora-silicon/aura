@@ -46,15 +46,24 @@ static char log_text[1 << 16];
 #define printf(...) snprintf(log_text + strlen(log_text), sizeof(log_text) - strlen(log_text), __VA_ARGS__)
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 
-/* What ctxr_range() reads: the registers, at EL2, none of them faulting */
+/* What ctxr_range() reads: the registers, at EL2, with optional single-register fault injection */
 enum exc_guard_t { GUARD_OFF = 0, GUARD_MARK = 2, GUARD_SILENT = 0x100 };
 static volatile int exc_guard, exc_count;
 static bool in_el2(void) { return true; }
-#define mrs(reg) (reg)
+static const u64 *fault_reg;
+static u64 fault_value = 0xacce5515abad1deaULL;
+static u64 read_register(const u64 *reg)
+{
+    if (reg == fault_reg && exc_guard == (GUARD_MARK | GUARD_SILENT)) { exc_count++; return fault_value; }
+    return *reg;
+}
+#define mrs(reg) read_register(&(reg))
 static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
     SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1,
-    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_CTRR_C_LWR_EL1,
-    SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1, SYS_IMP_APL_CTRR_D_UPR_EL1;
+    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
 static struct { bool apple_sysregs_unlocked; } features, *cpu_features = &features;
 
 /* The machine */
@@ -161,6 +170,7 @@ static void boot_armed(u64 load, u64 armed)
     aura_end = aura_base + 0x4a0000;
     SYS_IMP_APL_CTXR_D_LWR_EL1 = load - BELOW;
     SYS_IMP_APL_CTXR_D_UPR_EL1 = load + armed + 0x3000 - SZ_4K;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199ULL;
     u64 w = load + (armed > ARMED ? armed - ARMED : 0) + LOW_WINS;
     SYS_IMP_APL_CTXR_A_LWR_EL1 = SYS_IMP_APL_CTRR_C_LWR_EL1 = w;
     SYS_IMP_APL_CTXR_A_UPR_EL1 = w + 0x3000;
@@ -168,6 +178,8 @@ static void boot_armed(u64 load, u64 armed)
     SYS_IMP_APL_CTXR_B_UPR_EL1 = w + SZ_16K + 0x3000;
     SYS_IMP_APL_CTXR_C_LWR_EL1 = w + 2 * SZ_16K;
     SYS_IMP_APL_CTXR_C_UPR_EL1 = SYS_IMP_APL_CTRR_C_UPR_EL1 = w + 2 * SZ_16K + 0x3000;
+    SYS_IMP_APL_ACC_CTXR_A_CTL_EL2 = SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 =
+        SYS_IMP_APL_ACC_CTXR_C_CTL_EL2 = 0xc000000000aa02aaULL;
     SYS_IMP_APL_CTRR_D_LWR_EL1 = SYS_IMP_APL_CTRR_D_UPR_EL1 = 0;
     u64 shift = armed > ARMED ? armed - ARMED : 0;
     boot_args_addr = load + shift + BOOT_ARGS;
@@ -428,6 +440,28 @@ int main(void)
         assert(j815_placements > 1900);
         printf("T8142 %%u placements\n", j815_placements);
     }
+
+    /* Mixed CTXR controls in hib_fixed_range_taken(): lock-only CTXR_B inside the fixed slot is
+     * unarmed and allowed; active or CTL-faulting (even returning 0) CTXR_B refuses hibernation. */
+    boot(0x10005904000ULL);
+    SYS_IMP_APL_CTXR_B_LWR_EL1 = SLOT; SYS_IMP_APL_CTXR_B_UPR_EL1 = SLOT + 0x3000;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0xc000000000000000ULL;
+    kboot_request_hibernate_layout(true);
+    assert(!prepare_dt() && hib_heap_end == END && hib_dt_base == SLOT);
+
+    boot(0x10005904000ULL);
+    SYS_IMP_APL_CTXR_B_LWR_EL1 = SLOT; SYS_IMP_APL_CTXR_B_UPR_EL1 = SLOT + 0x3000;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0xc000000000aa02aaULL;
+    kboot_request_hibernate_layout(true);
+    assert(!prepare_dt() && !hib_heap_end && strstr(log_text, "meets CTXR/CTRR range 1"));
+
+    boot(0x10005904000ULL);
+    SYS_IMP_APL_CTXR_B_LWR_EL1 = SLOT; SYS_IMP_APL_CTXR_B_UPR_EL1 = SLOT + 0x3000;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_B_CTL_EL2; fault_value = 0;
+    kboot_request_hibernate_layout(true);
+    assert(!prepare_dt() && !hib_heap_end && strstr(log_text, "meets CTXR/CTRR range 1"));
+    fault_reg = NULL; fault_value = 0xacce5515abad1deaULL;
 
     printf("%%u placements\n", placements);
     fputs(log_text, stdout);
