@@ -1695,6 +1695,47 @@ static void s2r_no_sleep_setup(bool cdc, u64 flags, const char *missing)
             (unsigned long)sptm_virt_s2r_nrec, (unsigned long)sptm_virt_s2r_ring);
 }
 
+/*
+ * A chip whose sleep commit is not known yet (T6031): the debug link's domains kept as with no
+ * sleep path and, with TRACE, the PS groups and the cores' windows recorded as the guest uses
+ * them (FULL: all of them, else the cores' only). Nothing arms, stops before or commits a sleep.
+ */
+static void s2r_passive_setup(bool cdc, u64 flags)
+{
+    u64 refused = flags & (SPTM_VIRT_S2R_GO | SPTM_VIRT_S2R_DROP_USB | SPTM_VIRT_S2R_MEM);
+
+    if (refused)
+        printf("SPTM-virt[s2r]: the sleep commit is not known here; GO (0x2), DROP_USB (0x10) "
+               "and MEM (0x100) off, passive trace only\n");
+    sptm_virt_flags &= ~refused;
+    flags &= ~refused;
+    for (int i = 0; i < s2r_soc->n_skipped; i++)
+        printf("SPTM-virt[s2r]: the ADT gives no %s; not traced\n", s2r_soc->skipped[i]);
+    if ((flags & SPTM_VIRT_S2R) && !s2r_ring_alloc(S2R_RING_BYTES_BIG)) {
+        printf("SPTM-virt[s2r]: no memory for the ring; passive trace off\n");
+        sptm_virt_flags &= ~SPTM_VIRT_S2R;
+    } else if (flags & SPTM_VIRT_S2R) {
+        for (int i = 0; i < s2r_soc->n_trace; i++) {
+            const struct s2r_trace_blk *b = &s2r_soc->trace[i];
+            if (!(flags & SPTM_VIRT_S2R_FULL) && strcmp(b->what, "cpu-impl"))
+                continue;
+            printf("SPTM-virt[s2r]: capture %s 0x%lx + 0x%lx\n", b->what, b->base, b->size);
+            if (!s2r_hook_capture(b))
+                break;
+        }
+        if (flags & SPTM_VIRT_S2R_COPROC)
+            s2r_t6050_coproc(false);
+        s2r_marker("PASSIVE", sptm_virt_s2r_pages + s2r_n_cp_pages);
+        printf("SPTM-virt[s2r]: passive trace: %u pages, %lu-record ring at 0x%lx; no sleep "
+               "commit is watched\n",
+               sptm_virt_s2r_pages, sptm_virt_s2r_nrec, (u64)sptm_virt_s2r_ring);
+    }
+    /* After the trace, whose names the link's pages keep: s2r_hook_range skips a hooked page. */
+    s2r_keep_always = cdc;
+    if (cdc)
+        s2r_keep_setup();
+}
+
 /* cdc: the proxy runs over the DWC3 CDC link, whose domains are kept on even without the trace. */
 void sptm_virt_s2r_setup(bool cdc)
 {
@@ -1707,6 +1748,10 @@ void sptm_virt_s2r_setup(bool cdc)
         return;
     }
     s2r_soc = &s2r_soc_adt;
+    if (s2r_soc->passive) {
+        s2r_passive_setup(cdc, flags);
+        return;
+    }
     u64 sleep_flags = SPTM_VIRT_S2R | SPTM_VIRT_S2R_GO | SPTM_VIRT_S2R_FULL | SPTM_VIRT_S2R_COPROC |
                       SPTM_VIRT_S2R_DROP_USB | SPTM_VIRT_S2R_MEM;
     u64 passive_ok =

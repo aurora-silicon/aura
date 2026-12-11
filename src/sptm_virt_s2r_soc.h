@@ -25,10 +25,13 @@ struct s2r_soc {
     /* The sleep is the S2R timer's start alone: trace the blocks, no per-core or domain rules. */
     bool timer_only;
     u64 stop_timer; /* its 32-bit start register; 1 starts it */
+    /* The sleep's commit is not known: the blocks are only traced, nothing marks the sleep. */
+    bool passive;
     int n_trace;
     u32 trace_pages;
     struct s2r_trace_blk trace[S2R_TRACE_BANKS];
     struct s2r_blk soc_ps, cluster_ctl, pwrgate, cllt, nub_ap, aon, clkgen, soc_misc, aon_pst;
+    struct s2r_blk aon_win[3]; /* always-on windows of no known use yet (passive only) */
     u64 pms_pmc[2];
     u64 nub_wake_status;
     u64 amcc; /* 0 when the ADT names no AMCC */
@@ -43,7 +46,8 @@ struct s2r_soc {
  * Fill *out from the ADT. The debug link is the USB port(s) of the PHYs whose phandles the host
  * hid from the guest. 0, or -1 with *missing naming the first piece the ADT lacks.
  * timer_only: the PMGR has no per-core self-disable block, and stop_timer marks the sleep.
- * No commit register shares a page with /arm-io/wdt's.
+ * passive: the commit is not known, stop_timer and aon_pst are 0. No commit register shares a page
+ * with /arm-io/wdt's.
  */
 int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s2r_soc *out,
                      const char **missing);

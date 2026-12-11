@@ -102,12 +102,19 @@ int main(int argc, char **argv)
     BLK(clkgen);
     BLK(soc_misc);
     BLK(aon_pst);
+    BLK(aon_win[0]);
+    BLK(aon_win[1]);
+    BLK(aon_win[2]);
     printf("pms_pmc 0x%llx 0x%llx\n", (unsigned long long)s.pms_pmc[0],
            (unsigned long long)s.pms_pmc[1]);
     printf("nub_wake_status 0x%llx\n", (unsigned long long)s.nub_wake_status);
     printf("amcc 0x%llx %u\n", (unsigned long long)s.amcc, s.amcc_planes);
     printf("timer_only %d 0x%llx %d %u\n", s.timer_only, (unsigned long long)s.stop_timer,
            s.n_trace, s.trace_pages);
+    printf("passive %d\n", s.passive);
+    for (int i = 0; i < s.n_trace; i++)
+        printf("trace %s 0x%llx 0x%llx\n", s.trace[i].what, (unsigned long long)s.trace[i].base,
+               (unsigned long long)s.trace[i].size);
 
     /* The commit register (the timer-only sleep's start, or aon_pst's S2R_TIMER_OFF page) never
      * shares a page with the watchdog the reset guard owns. */
