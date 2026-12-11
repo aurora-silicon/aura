@@ -244,6 +244,7 @@ T6050_REFUSED = "internal display handoff refused; the boot framebuffer keeps th
 T6050_REASONS = {
     "t6050-27.3": "internal display handed off: firmware ",
     "t6050-27.3-any-os": "internal display handed off: firmware ",
+    "t6050-27.3-hybrid-hdmi": "dcpext0: 4 route node(s) enabled",
     "t6050-adopted": T6050_ADOPTED,
     "t6050-adopted-existing-pmc": T6050_ADOPTED,
     "t6050-adopted-pmc-other-bus": T6050_ADOPTED,
@@ -270,7 +271,8 @@ def test_t6050_scenario(t6050_host, scenario):
     assert T6050_REASONS[scenario] in result.stdout, result.stdout
     if T6050_REASONS[scenario] != T6050_ADOPTED:
         assert T6050_ADOPTED not in result.stdout, result.stdout
-    handed_off = scenario in ("t6050-27.3", "t6050-27.3-any-os", "t6050-adopted", "t6050-adopted-existing-pmc",
+    handed_off = scenario in ("t6050-27.3", "t6050-27.3-any-os", "t6050-27.3-hybrid-hdmi",
+                              "t6050-adopted", "t6050-adopted-existing-pmc",
                               "t6050-adopted-pmc-other-bus", "t6050-adopted-pmc-nested-bus",
                               "t6050-adopted-no-status")
     assert ("dcpext0 handed off: bw-scratch" in result.stdout) == handed_off, result.stdout
