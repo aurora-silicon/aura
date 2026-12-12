@@ -922,6 +922,55 @@ uintptr_t pmgr_psreg_by_name(int die, const char *name)
     return dev ? pmgr_device_get_addr(die, dev) : 0;
 }
 
+/* PMGR2 simple virtual services in the live T8152 ADT name one device.
+ * A virtual device in turn names its physical parent (ATC USB AON).
+ * Multi-device services need their own sequencing, so refuse those here. */
+u64 pmgr_service_psreg(int node, u32 id, const char *name)
+{
+    if (!pmgr_initialized || !pmgr_use_group_and_offset || node != pmgr_offset)
+        return 0;
+
+    struct service {
+        u32 kind, flags;
+        u16 device, other[3], reserved, id;
+        char name[16];
+    };
+    u32 len;
+    const struct service *services = adt_getprop(adt, node, "service", &len);
+    if (!services || len % sizeof(*services))
+        return 0;
+    const struct service *found = NULL;
+    for (u32 i = 0; i < len / sizeof(*services); i++) {
+        if (services[i].id != id)
+            continue;
+        if (found || services[i].kind != 1 || services[i].other[0] != UINT16_MAX ||
+            services[i].other[1] != UINT16_MAX || services[i].other[2] != UINT16_MAX)
+            return 0;
+        found = &services[i];
+    }
+
+    const struct pmgr_device *dev;
+    if (!found || pmgr_find_device(found->device, &dev))
+        return 0;
+    if (dev->flags & PMGR_FLAG_VIRTUAL) {
+        u16 parents[2];
+        pmgr_adt_get_parents(dev, parents);
+        if (!parents[0] || parents[1] || pmgr_find_device(parents[0], &dev))
+            return 0;
+    }
+    if ((dev->flags & PMGR_FLAG_VIRTUAL) || strncmp(dev->name, name, sizeof(dev->name)) ||
+        dev->group_and_offset.group >= pmgr_ps_regs_len / 12)
+        return 0;
+
+    const u32 *group = &pmgr_ps_regs[3 * dev->group_and_offset.group];
+    u64 offset = (u64)group[1] + dev->group_and_offset.offset;
+    u64 base, size = 0;
+    if (adt_get_reg(adt, pmgr_path, "reg", group[0], &base, &size) || !base ||
+        ((base | offset) & 3) || base > UINT64_MAX - size || offset + sizeof(u32) > size)
+        return 0;
+    return base + offset;
+}
+
 int pmgr_power_on(int die, const char *name)
 {
     uintptr_t addr = pmgr_psreg_by_name(die, name);

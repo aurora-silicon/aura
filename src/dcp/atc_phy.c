@@ -9,6 +9,7 @@
 
 #include "../ace3.h"
 #include "../adt.h"
+#include "../pmgr.h"
 #include "../soc.h"
 #include "../tps6598x.h"
 #include "../utils.h"
@@ -19,7 +20,56 @@
 #define ATC_TIMEOUT          10000
 #define ATC_ALT_MODE_TIMEOUT 2000000
 #define ATC_SAVED_MAX        192
-#define ATC_PSD58            0x303a13a00ULL
+#define ATC3_COMMON_SERVICE  58
+#define ATC3_ENDPOINT        3
+#define ATC_PHY_SIZE         0x84000
+#define ATC_PSD_GROUP        0x1d
+#define ATC_LINK_GROUP       0x20
+#define ATC_PSD_STRIDE       0x100
+#define ATC_PSD_STATUS       0x80
+#define ATC_PSD_REQUEST      0x90
+#define ATC_PSD_ACK          0xbc
+
+/* T8152 fields shared with Linux drivers/phy/apple/atc.c. */
+#define ATC_CFG_POWER_CTRL 0
+#define ATC_CFG_POWER_STAT 4
+#define ATC_SLEEP_SMALL    BIT(0)
+#define ATC_SLEEP_BIG      BIT(1)
+#define ATC_CLAMP_EN       BIT(2)
+#define ATC_APB_RESET_N    BIT(3)
+#define ATC_PHY_RESET_N    BIT(4)
+#define ATC_SLEEP_MASK     (ATC_SLEEP_SMALL | ATC_SLEEP_BIG)
+#define ATC_POWER_ON       (ATC_SLEEP_MASK | ATC_APB_RESET_N | ATC_PHY_RESET_N)
+#define ATC_MISC           (ATC_CFG + 8)
+#define ATC_LANE_SWAP      BIT(1)
+#define ATC_CFG_SYNC_RESET 0x30
+
+#define ATC_LANE(n)           (ATC_AON + 0x18 + 4 * (n))
+#define ATC_LANE_CLAMP_EN     BIT(0)
+#define ATC_LANE_SLEEP_SMALL  BIT(1)
+#define ATC_LANE_SLEEP_BIG    BIT(2)
+#define ATC_LANE_AHB_RESET_N  BIT(5)
+#define ATC_SLEEP_CTRL2       (ATC_AON + 0x24)
+#define ATC_AUX_SLEEP_BIG     BIT(6)
+#define ATC_AUX_SLEEP_SMALL   BIT(8)
+#define ATC_AUX_CLAMP_EN      BIT(10)
+#define ATC_RXA_LFPS_SMALL(n) BIT(12 + 2 * (n))
+#define ATC_RXA_LFPS_BIG(n)   BIT(16 + 2 * (n))
+
+#define ATC_CROSSBAR       0x4c
+#define ATC_PROTOCOL       GENMASK(4, 0)
+#define ATC_PROTOCOL_DP    0x14
+#define ATC_DP_SINGLE_PMA  GENMASK(16, 5)
+#define ATC_DP_BOTH_PMA    BIT(17)
+#define ATC_DP_PMA_NORMAL  FIELD_PREP(ATC_DP_SINGLE_PMA, 0x100)
+#define ATC_DP_PMA_SWAPPED FIELD_PREP(ATC_DP_SINGLE_PMA, 0x008)
+
+enum atc_gate { ATC_USB_AON, ATC_COMMON, ATC_DP0, ATC_DP1, ATC_GATE_COUNT };
+
+struct atc_power {
+    u64 gate_addr[ATC_GATE_COUNT];
+    u64 dp_clock;
+};
 
 struct atc_saved {
     u32 offset;
@@ -37,7 +87,7 @@ struct atc_phy {
     bool dp_started;
     bool clock_owned;
     bool route_started;
-    u64 dp_clock;
+    struct atc_power power;
     u32 saved_clock;
     u32 link_rate;
     unsigned int gates;
@@ -62,18 +112,18 @@ static const struct atc_tunable tunables[] = {
     {"tunable_ASDC_AUX_SHM_DFLT", 0x2300, 0x14, false},
 };
 
-static const u64 gate_addr[] = {0x3082901c0ULL, ATC_PSD58, 0x3082900c0ULL, 0x3082900e0ULL};
-static const u32 gate_idle[] = {0x300, 6, 0x244, 0x244};
+static const u32 gate_idle[ATC_GATE_COUNT] = {0x300, 6, 0x244, 0x244};
 
 static int atc_tunable_check(atc_phy_t *phy, unsigned int index, bool apply);
 
-static bool atc_crossbar_check(void)
+static bool atc_crossbar_check(u64 phy_base)
 {
     int trace[8];
     int node = adt_path_offset_trace(adt, "/arm-io/atc3-dpxbar", trace);
     u64 base, size;
     if (node < 0 || !adt_is_compatible(adt, node, "atc-dpxbar,t8142") ||
-        adt_get_reg(adt, trace, "reg", 0, &base, &size) || base != 0x413074000ULL || size != 0x4000)
+        adt_get_reg(adt, trace, "reg", 0, &base, &size) || base != phy_base + ATC_XBAR ||
+        size != 0x4000)
         return false;
     u32 len;
     const u32 *handle = adt_getprop(adt, node, "AAPL,phandle", &len);
@@ -89,33 +139,31 @@ static bool atc_crossbar_check(void)
     if (!port || len != 4 || *port != 0)
         return false;
     const u32 *endpoint = adt_getprop(adt, node, "dp-switch-dfp-endpoint", &len);
-    return endpoint && len == 4 && *endpoint == 3;
+    return endpoint && len == 4 && *endpoint == ATC3_ENDPOINT;
 }
 
-/* Resolve ATC3/DP0 through PMGR2's map and group tables before any write. */
-static u64 atc_dp_clock(int node)
+/* The PMGR2 reg-groups map a group ID to a map ID and a byte offset. Only
+ * reg-maps gives the index into reg. Refuse ambiguous or truncated tables. */
+static u64 atc_group_reg(int node, int *trace, u16 id, u64 offset, u32 span)
 {
-    const u32 expected_link[] = {0x00020004, 0x44, 8, 4};
-    u32 len = 0;
-    const void *link = adt_getprop(adt, node, "atc-dp-link", &len);
-    if (!link || len != sizeof(expected_link) || memcmp(link, expected_link, len))
-        return 0;
     struct group {
         u16 id, map;
         u32 offset;
     };
+    u32 len;
     const struct group *groups = adt_getprop(adt, node, "reg-groups", &len);
     if (!groups || len % sizeof(*groups))
         return 0;
-    u32 offset = 0;
     int map = -1;
     for (u32 i = 0; i < len / sizeof(*groups); i++) {
-        if (groups[i].id == 0x20) {
-            map = groups[i].map;
-            offset = groups[i].offset;
-            break;
-        }
+        if (groups[i].id != id)
+            continue;
+        if (map >= 0)
+            return 0;
+        map = groups[i].map;
+        offset += groups[i].offset;
     }
+
     struct mapping {
         u16 reg, id;
     };
@@ -123,23 +171,77 @@ static u64 atc_dp_clock(int node)
     if (map < 0 || !maps || len % sizeof(*maps))
         return 0;
     int reg = -1;
-    for (u32 i = 0; i < len / sizeof(*maps); i++)
-        if (maps[i].id == map) {
-            reg = maps[i].reg;
-            break;
-        }
-    int trace[8];
+    for (u32 i = 0; i < len / sizeof(*maps); i++) {
+        if (maps[i].id != map)
+            continue;
+        if (reg >= 0)
+            return 0;
+        reg = maps[i].reg;
+    }
+
     u64 base, size;
-    if (reg < 0 || adt_path_offset_trace(adt, "/arm-io/pmgr-child", trace) != node ||
-        adt_get_reg(adt, trace, "reg", reg, &base, &size) || (u64)offset + 0x44 + 3 * 8 + 4 > size)
+    if (reg < 0 || adt_get_reg(adt, trace, "reg", reg, &base, &size) || !base ||
+        ((base | offset) & 3) || base > UINT64_MAX - size || offset + span > size)
         return 0;
-    u64 addr = base + offset + 0x44 + 3 * 8;
-    return addr == 0x30002005cULL ? addr : 0;
+    return base + offset;
+}
+
+/* ATC3's service order is USB AON, common PSD, DP0, DP1. See Linux
+ * t8152-j873-usb.dtsi. The virtual services use the named PMGR devices;
+ * only the physical common service indexes a PSD window (as in usb_t8152.c). */
+static bool atc_power_layout(struct atc_power *power, int node, int pmgr, u64 phy_base)
+{
+    int trace[8];
+    u32 len, first_virtual;
+    if (adt_path_offset_trace(adt, "/arm-io/pmgr-child", trace) != pmgr ||
+        ADT_GETPROP(adt, pmgr, "virt-service-start", &first_virtual) != sizeof(first_virtual))
+        return false;
+    /* Unlike the virtual services, the physical PSD has no named service
+     * record. Retain its ATC3 identity check (t8152-j873-usb.dtsi), since
+     * other ports' PSDs are valid slots in this same mapping. */
+    const u32 *services = adt_getprop(adt, node, "service-gates", &len);
+    if (!services || len != ATC_GATE_COUNT * sizeof(*services) ||
+        services[ATC_COMMON] != ATC3_COMMON_SERVICE)
+        return false;
+    for (unsigned i = 0; i < ATC_GATE_COUNT; i++)
+        if ((services[i] < first_virtual) != (i == ATC_COMMON))
+            return false;
+
+    /* Qualified ATC3/DP0 link format. The second and third cells give the
+     * first register's offset and the stride between ATC instances. */
+    const u32 *link = adt_getprop(adt, pmgr, "atc-dp-link", &len);
+    if (!link || len != 4 * sizeof(*link) || link[0] != 0x00020004 || link[3] != 4 ||
+        link[2] < 2 * link[3] || ((link[1] | link[2]) & 3))
+        return false;
+    power->dp_clock =
+        atc_group_reg(pmgr, trace, ATC_LINK_GROUP, link[1] + (u64)ATC3_ENDPOINT * link[2], 4);
+    if (!power->dp_clock || power->dp_clock - phy_base < ATC_PHY_SIZE)
+        return false;
+
+    u64 *addr = power->gate_addr;
+    addr[ATC_USB_AON] = pmgr_service_psreg(pmgr, services[ATC_USB_AON], "ATC3_USB_AON");
+    addr[ATC_COMMON] = atc_group_reg(pmgr, trace, ATC_PSD_GROUP,
+                                     (u64)services[ATC_COMMON] * ATC_PSD_STRIDE, ATC_PSD_STRIDE);
+    addr[ATC_DP0] = pmgr_service_psreg(pmgr, services[ATC_DP0], "ATC3_COMMON_DP_0");
+    addr[ATC_DP1] = pmgr_service_psreg(pmgr, services[ATC_DP1], "ATC3_COMMON_DP_1");
+    /* No power word or link clock may alias any register in the PSD. */
+    u64 psd = addr[ATC_COMMON];
+    if (!psd || power->dp_clock - psd < ATC_PSD_STRIDE || phy_base - psd < ATC_PSD_STRIDE)
+        return false;
+    for (unsigned i = 0; i < ATC_GATE_COUNT; i++) {
+        if (!addr[i] || addr[i] == power->dp_clock || addr[i] - phy_base < ATC_PHY_SIZE ||
+            (i != ATC_COMMON && addr[i] - psd < ATC_PSD_STRIDE))
+            return false;
+        for (unsigned j = 0; j < i; j++)
+            if (addr[i] == addr[j])
+                return false;
+    }
+    return true;
 }
 
 static int atc_update(atc_phy_t *phy, u32 offset, u32 mask, u32 value)
 {
-    if ((offset & 3) || offset >= 0x84000 || (value & ~mask))
+    if ((offset & 3) || offset >= ATC_PHY_SIZE || (value & ~mask))
         return -1;
 
     u32 before = read32(phy->base + offset);
@@ -182,11 +284,11 @@ static int atc_tunable_check(atc_phy_t *phy, unsigned int index, bool apply)
     return 0;
 }
 
-static int atc_psd_wait(u32 state)
+static int atc_psd_wait(u64 psd, u32 state)
 {
     u64 deadline = timeout_calculate(ATC_TIMEOUT);
     do {
-        if ((read32(ATC_PSD58 + 0xbc) & 1) && (read32(ATC_PSD58 + 0x80) & 7) == state)
+        if ((read32(psd + ATC_PSD_ACK) & 1) && (read32(psd + ATC_PSD_STATUS) & 7) == state)
             return 0;
         udelay(1);
     } while (!timeout_expired(deadline));
@@ -195,24 +297,26 @@ static int atc_psd_wait(u32 state)
 
 static int atc_gates_restore(atc_phy_t *phy)
 {
+    const u64 *addr = phy->power.gate_addr;
+    u64 psd = addr[ATC_COMMON];
     int ret = 0;
     while (phy->gates) {
         unsigned int i = --phy->gates;
-        if (i == 1) {
-            write32(ATC_PSD58 + 0x90, gate_idle[i]);
-            if (atc_psd_wait(gate_idle[i])) {
-                printf("ATC3: PSD restore status=%#x ack=%#x\n", read32(ATC_PSD58 + 0x80),
-                       read32(ATC_PSD58 + 0xbc));
+        if (i == ATC_COMMON) {
+            write32(psd + ATC_PSD_REQUEST, gate_idle[i]);
+            if (atc_psd_wait(psd, gate_idle[i])) {
+                printf("ATC3: PSD restore status=%#x ack=%#x\n", read32(psd + ATC_PSD_STATUS),
+                       read32(psd + ATC_PSD_ACK));
                 ret = -1;
             }
         } else {
-            write32(gate_addr[i], gate_idle[i]);
-            int waited = poll32(gate_addr[i], 0xf0, (gate_idle[i] & 15) << 4, ATC_TIMEOUT);
+            write32(addr[i], gate_idle[i]);
+            int waited = poll32(addr[i], 0xf0, (gate_idle[i] & 15) << 4, ATC_TIMEOUT);
             /* WAS_CLKGATED can settle after ACTUAL reaches the requested mode.
              * ATC3 AON reports 0x100 before reaching the saved 0x300 state. */
             if (!waited)
-                waited = poll32(gate_addr[i], 0xffffffff, gate_idle[i], ATC_TIMEOUT);
-            u32 actual = read32(gate_addr[i]);
+                waited = poll32(addr[i], 0xffffffff, gate_idle[i], ATC_TIMEOUT);
+            u32 actual = read32(addr[i]);
             if (waited || actual != gate_idle[i]) {
                 printf("ATC3: gate %u restore wait=%d expected=%#x actual=%#x\n", i, waited,
                        gate_idle[i], actual);
@@ -225,23 +329,25 @@ static int atc_gates_restore(atc_phy_t *phy)
 
 static int atc_gates_enable(atc_phy_t *phy)
 {
+    const u64 *addr = phy->power.gate_addr;
+    u64 psd = addr[ATC_COMMON];
     /* Qualified cold state only. Never take ownership of an active port. */
-    for (unsigned int i = 0; i < 4; i++) {
-        u32 value = i == 1 ? read32(ATC_PSD58 + 0x80) & 7 : read32(gate_addr[i]);
+    for (unsigned int i = 0; i < ATC_GATE_COUNT; i++) {
+        u32 value = i == ATC_COMMON ? read32(psd + ATC_PSD_STATUS) & 7 : read32(addr[i]);
         if (value != gate_idle[i]) {
             printf("ATC3: power dependency %u is not idle (%#x)\n", i, value);
             return -1;
         }
     }
-    for (unsigned int i = 0; i < 4; i++) {
+    for (unsigned int i = 0; i < ATC_GATE_COUNT; i++) {
         phy->gates++;
-        if (i == 1) {
-            write32(ATC_PSD58 + 0x90, 0);
-            if (atc_psd_wait(0))
+        if (i == ATC_COMMON) {
+            write32(psd + ATC_PSD_REQUEST, 0);
+            if (atc_psd_wait(psd, 0))
                 goto fail;
         } else {
-            write32(gate_addr[i], (gate_idle[i] & 0xfffffcf0) | 15);
-            if (poll32(gate_addr[i], 0xf0, 0xf0, ATC_TIMEOUT))
+            write32(addr[i], (gate_idle[i] & 0xfffffcf0) | 15);
+            if (poll32(addr[i], 0xf0, 0xf0, ATC_TIMEOUT))
                 goto fail;
         }
     }
@@ -257,16 +363,17 @@ atc_phy_t *atc_phy_init(const char *path)
     int node = adt_path_offset_trace(adt, path, trace);
     int pmgr = adt_path_offset(adt, "/arm-io/pmgr-child");
     u64 base, size;
-    const u32 expected_gates[] = {173, 58, 188, 189};
     u32 len = 0;
     if (chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP") || node < 0 ||
         pmgr < 0 || !adt_is_compatible(adt, node, "atc-phy,t8152") ||
         !adt_is_compatible(adt, pmgr, "pmgr2,t8152") ||
-        adt_get_reg(adt, trace, "reg", 2, &base, &size) || base != 0x413000000ULL ||
-        size != 0x84000)
+        adt_get_reg(adt, trace, "reg", 2, &base, &size) || !base || (base & 3) ||
+        size != ATC_PHY_SIZE || base > UINT64_MAX - size || !atc_crossbar_check(base))
         return NULL;
-    const void *gates = adt_getprop(adt, node, "service-gates", &len);
-    if (!gates || len != sizeof(expected_gates) || memcmp(gates, expected_gates, len))
+
+    struct atc_power power;
+    if (node != adt_path_offset(adt, "/arm-io/atc-phy3") ||
+        !atc_power_layout(&power, node, pmgr, base))
         return NULL;
 
     int hpm = adt_path_offset(adt, "/arm-io/nub-spmi-a0/hpm3");
@@ -333,11 +440,7 @@ atc_phy_t *atc_phy_init(const char *path)
     phy->node = node;
     phy->base = base;
     phy->swap = !!(status[0] & TPS6598X_STATUS_PLUG_UPSIDE_DOWN);
-    phy->dp_clock = atc_dp_clock(pmgr);
-    if (!phy->dp_clock || !atc_crossbar_check()) {
-        free(phy);
-        return NULL;
-    }
+    phy->power = power;
     for (unsigned int i = 0; i < ARRAY_SIZE(tunables); i++) {
         if (atc_tunable_check(phy, i, false)) {
             printf("ATC3: unsupported tuning table %s\n", tunables[i].name);
@@ -351,9 +454,9 @@ atc_phy_t *atc_phy_init(const char *path)
 
 static int atc_clock_write(atc_phy_t *phy, u32 value)
 {
-    mask32(phy->dp_clock, 0x0f000000, value & 0x0f000000);
-    if (poll32(phy->dp_clock, BIT(30), 0, ATC_TIMEOUT) ||
-        (read32(phy->dp_clock) & 0x0f000000) != (value & 0x0f000000))
+    mask32(phy->power.dp_clock, 0x0f000000, value & 0x0f000000);
+    if (poll32(phy->power.dp_clock, BIT(30), 0, ATC_TIMEOUT) ||
+        (read32(phy->power.dp_clock) & 0x0f000000) != (value & 0x0f000000))
         return -1;
     return 0;
 }
@@ -478,22 +581,24 @@ static int atc_dp_stop(atc_phy_t *phy)
             return -1;
     }
     /* Remove both PMA clock requests, then clamp and power down both lanes. */
-    const u32 requests[] = {BIT(12), BIT(16), BIT(14), BIT(18)};
+    const u32 requests[] = {ATC_RXA_LFPS_SMALL(0), ATC_RXA_LFPS_BIG(0), ATC_RXA_LFPS_SMALL(1),
+                            ATC_RXA_LFPS_BIG(1)};
     for (unsigned int i = 0; i < ARRAY_SIZE(requests); i++)
-        if (atc_update(phy, ATC_AON + 0x24, requests[i], 0))
+        if (atc_update(phy, ATC_SLEEP_CTRL2, requests[i], 0))
             return -1;
     udelay(1);
-    for (u32 offset = 0x1e18; offset <= 0x1e1c; offset += 4) {
-        if (atc_update(phy, offset, BIT(5), 0))
+    for (u32 i = 0; i < 2; i++) {
+        u32 offset = ATC_LANE(i);
+        if (atc_update(phy, offset, ATC_LANE_AHB_RESET_N, 0))
             return -1;
         udelay(1);
-        if (atc_update(phy, offset, BIT(0), BIT(0)))
+        if (atc_update(phy, offset, ATC_LANE_CLAMP_EN, ATC_LANE_CLAMP_EN))
             return -1;
         udelay(1);
-        if (atc_update(phy, offset, BIT(2), 0))
+        if (atc_update(phy, offset, ATC_LANE_SLEEP_BIG, 0))
             return -1;
         udelay(1);
-        if (atc_update(phy, offset, BIT(1), 0))
+        if (atc_update(phy, offset, ATC_LANE_SLEEP_SMALL, 0))
             return -1;
         udelay(1);
     }
@@ -528,39 +633,42 @@ int atc_phy_deactivate(atc_phy_t *phy)
     if (phy->started) {
         u64 cfg = phy->base + ATC_CFG;
         if (phy->aux_started) {
-            u64 aux = phy->base + ATC_AON + 0x24;
-            set32(aux, BIT(10));
+            u64 aux = phy->base + ATC_SLEEP_CTRL2;
+            set32(aux, ATC_AUX_CLAMP_EN);
             udelay(1);
-            clear32(aux, BIT(6));
+            clear32(aux, ATC_AUX_SLEEP_BIG);
             udelay(1);
-            clear32(aux, BIT(8));
+            clear32(aux, ATC_AUX_SLEEP_SMALL);
             udelay(1);
             phy->aux_started = false;
         }
         /* Assert main reset before restoring volatile setup. */
-        clear32(cfg, BIT(4));
+        clear32(cfg + ATC_CFG_POWER_CTRL, ATC_PHY_RESET_N);
         udelay(1);
         while (phy->saved_count) {
             struct atc_saved *s = &phy->saved[--phy->saved_count];
             if (atc_restore(phy, s))
                 ret = -1;
         }
-        clear32(cfg, BIT(3));
-        set32(cfg, BIT(2));
-        clear32(cfg, BIT(1));
-        if (poll32(cfg + 4, BIT(1), 0, ATC_TIMEOUT)) {
+        clear32(cfg + ATC_CFG_POWER_CTRL, ATC_APB_RESET_N);
+        set32(cfg + ATC_CFG_POWER_CTRL, ATC_CLAMP_EN);
+        clear32(cfg + ATC_CFG_POWER_CTRL, ATC_SLEEP_BIG);
+        if (poll32(cfg + ATC_CFG_POWER_STAT, ATC_SLEEP_BIG, 0, ATC_TIMEOUT)) {
             printf("ATC3: big-sleep shutdown timeout\n");
             ret = -1;
         }
-        clear32(cfg, BIT(0));
-        if (poll32(cfg + 4, BIT(0), 0, ATC_TIMEOUT)) {
+        clear32(cfg + ATC_CFG_POWER_CTRL, ATC_SLEEP_SMALL);
+        if (poll32(cfg + ATC_CFG_POWER_STAT, ATC_SLEEP_SMALL, 0, ATC_TIMEOUT)) {
             printf("ATC3: small-sleep shutdown timeout\n");
             ret = -1;
         }
-        clear32(cfg + 0x30, BIT(0));
-        if (read32(cfg) != 4 || read32(cfg + 4) & 3 || read32(cfg + 0x30) != 0) {
-            printf("ATC3: final CFG control/status/clock %#x/%#x/%#x\n", read32(cfg),
-                   read32(cfg + 4), read32(cfg + 0x30));
+        clear32(cfg + ATC_CFG_SYNC_RESET, BIT(0));
+        if (read32(cfg + ATC_CFG_POWER_CTRL) != ATC_CLAMP_EN ||
+            read32(cfg + ATC_CFG_POWER_STAT) & ATC_SLEEP_MASK ||
+            read32(cfg + ATC_CFG_SYNC_RESET) != 0) {
+            printf("ATC3: final CFG control/status/clock %#x/%#x/%#x\n",
+                   read32(cfg + ATC_CFG_POWER_CTRL), read32(cfg + ATC_CFG_POWER_STAT),
+                   read32(cfg + ATC_CFG_SYNC_RESET));
             ret = -1;
         }
         phy->started = false;
@@ -581,46 +689,48 @@ int atc_phy_activate(atc_phy_t *phy)
     if (atc_gates_enable(phy))
         return -1;
     u64 cfg = phy->base + ATC_CFG;
-    if (read32(cfg) != 4 || (read32(cfg + 4) & 3) || read32(cfg + 0x30))
+    if (read32(cfg + ATC_CFG_POWER_CTRL) != ATC_CLAMP_EN ||
+        (read32(cfg + ATC_CFG_POWER_STAT) & ATC_SLEEP_MASK) || read32(cfg + ATC_CFG_SYNC_RESET))
         goto fail;
     phy->started = true;
-    set32(cfg + 0x30, BIT(0));
+    set32(cfg + ATC_CFG_SYNC_RESET, BIT(0));
     udelay(1);
-    set32(cfg, BIT(0));
-    if (poll32(cfg + 4, BIT(0), BIT(0), ATC_TIMEOUT))
+    set32(cfg + ATC_CFG_POWER_CTRL, ATC_SLEEP_SMALL);
+    if (poll32(cfg + ATC_CFG_POWER_STAT, ATC_SLEEP_SMALL, ATC_SLEEP_SMALL, ATC_TIMEOUT))
         goto fail;
-    set32(cfg, BIT(1));
-    if (poll32(cfg + 4, BIT(1), BIT(1), ATC_TIMEOUT))
+    set32(cfg + ATC_CFG_POWER_CTRL, ATC_SLEEP_BIG);
+    if (poll32(cfg + ATC_CFG_POWER_STAT, ATC_SLEEP_BIG, ATC_SLEEP_BIG, ATC_TIMEOUT))
         goto fail;
-    clear32(cfg, BIT(2));
+    clear32(cfg + ATC_CFG_POWER_CTRL, ATC_CLAMP_EN);
     udelay(1);
-    set32(cfg, BIT(3));
+    set32(cfg + ATC_CFG_POWER_CTRL, ATC_APB_RESET_N);
 
     for (unsigned int i = 0; i < 2; i++)
         if (atc_tunable_check(phy, i, true))
             goto fail;
     /* aciophy_xbar_config(mode=3): both PMAs carry DisplayPort. This is the
      * PHY's lane mapping, not the DCP-to-ATC display crossbar. */
-    if (atc_update(phy, 0x4c, 0x1f, 0x14) ||
-        atc_update(phy, 0x4c, 0x3ffe0, phy->swap ? 0x100 : 0x22000))
+    if (atc_update(phy, ATC_CROSSBAR, ATC_PROTOCOL, ATC_PROTOCOL_DP) ||
+        atc_update(phy, ATC_CROSSBAR, ATC_DP_SINGLE_PMA | ATC_DP_BOTH_PMA,
+                   phy->swap ? ATC_DP_PMA_SWAPPED : ATC_DP_BOTH_PMA | ATC_DP_PMA_NORMAL))
         goto fail;
     for (unsigned int i = 2; i < ARRAY_SIZE(tunables); i++)
         if (atc_tunable_check(phy, i, true))
             goto fail;
-    if (atc_update(phy, ATC_CFG + 8, BIT(1), phy->swap ? BIT(1) : 0))
+    if (atc_update(phy, ATC_MISC, ATC_LANE_SWAP, phy->swap ? ATC_LANE_SWAP : 0))
         goto fail;
-    set32(cfg, BIT(4));
-    if ((read32(cfg) & 0x1f) != 0x1b)
+    set32(cfg + ATC_CFG_POWER_CTRL, ATC_PHY_RESET_N);
+    if ((read32(cfg + ATC_CFG_POWER_CTRL) & (ATC_POWER_ON | ATC_CLAMP_EN)) != ATC_POWER_ON)
         goto fail;
     /* aciophy_aux_init: release small/big sleep, then AUX clamp. */
     phy->aux_started = true;
-    if (atc_update(phy, ATC_AON + 0x24, BIT(8), BIT(8)))
+    if (atc_update(phy, ATC_SLEEP_CTRL2, ATC_AUX_SLEEP_SMALL, ATC_AUX_SLEEP_SMALL))
         goto fail;
     udelay(1);
-    if (atc_update(phy, ATC_AON + 0x24, BIT(6), BIT(6)))
+    if (atc_update(phy, ATC_SLEEP_CTRL2, ATC_AUX_SLEEP_BIG, ATC_AUX_SLEEP_BIG))
         goto fail;
     udelay(1);
-    if (atc_update(phy, ATC_AON + 0x24, BIT(10), 0))
+    if (atc_update(phy, ATC_SLEEP_CTRL2, ATC_AUX_CLAMP_EN, 0))
         goto fail;
     udelay(1);
     phy->active = true;
@@ -638,7 +748,7 @@ static const struct {
     u32 offset, mask, value;
 } dp_setup[] = {
     {0x2044, 0xffff, 0x4b0},
-    {0x4c, 0x3c0000, 0x3c0000},
+    {ATC_CROSSBAR, 0x3c0000, 0x3c0000},
     {0x4c80, 0x40, 0x40},
     {0xdc80, 0x40, 0x40},
     {0x4fd4, 0x2000000, 0x2000000},
@@ -684,7 +794,7 @@ int atc_phy_set_link_rate(atc_phy_t *phy, u32 rate)
         return -1;
     if (phy->dp_started)
         return phy->link_rate == rate ? 0 : -1;
-    u32 clock = read32(phy->dp_clock);
+    u32 clock = read32(phy->power.dp_clock);
     if (clock & BIT(30))
         return -1;
     phy->dp_started = true;
@@ -694,23 +804,23 @@ int atc_phy_set_link_rate(atc_phy_t *phy, u32 rate)
         goto fail;
 
     for (u32 i = 0; i < 2; i++) {
-        if (atc_update(phy, ATC_AON + 0x24, BIT(12 + 2 * i), BIT(12 + 2 * i)))
+        if (atc_update(phy, ATC_SLEEP_CTRL2, ATC_RXA_LFPS_SMALL(i), ATC_RXA_LFPS_SMALL(i)))
             goto fail;
         udelay(1);
-        if (atc_update(phy, ATC_AON + 0x24, BIT(16 + 2 * i), BIT(16 + 2 * i)))
+        if (atc_update(phy, ATC_SLEEP_CTRL2, ATC_RXA_LFPS_BIG(i), ATC_RXA_LFPS_BIG(i)))
             goto fail;
         udelay(1);
-        u32 offset = 0x1e18 + 4 * i;
-        if (atc_update(phy, offset, BIT(1), BIT(1)))
+        u32 offset = ATC_LANE(i);
+        if (atc_update(phy, offset, ATC_LANE_SLEEP_SMALL, ATC_LANE_SLEEP_SMALL))
             goto fail;
         udelay(1);
-        if (atc_update(phy, offset, BIT(2), BIT(2)))
+        if (atc_update(phy, offset, ATC_LANE_SLEEP_BIG, ATC_LANE_SLEEP_BIG))
             goto fail;
         udelay(1);
-        if (atc_update(phy, offset, BIT(0), 0))
+        if (atc_update(phy, offset, ATC_LANE_CLAMP_EN, 0))
             goto fail;
         udelay(1);
-        if (atc_update(phy, offset, BIT(5), BIT(5)))
+        if (atc_update(phy, offset, ATC_LANE_AHB_RESET_N, ATC_LANE_AHB_RESET_N))
             goto fail;
         udelay(1);
         udelay(1);
