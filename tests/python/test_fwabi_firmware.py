@@ -35,6 +35,15 @@ def test_g14c_handoff_covers_both_image_revisions():
         assert sorted(selected) == sorted(expected)
 
 
+@pytest.mark.parametrize('directive', ['#if 0', '#ifdef ESP_STAGE2', ''])
+def test_g14c_unexpected_guard_rejected(directive):
+    guard = '#if !defined(CHAINLOADING) || defined(ESP_STAGE2)'
+    table = gen.table(SOURCE, 'gfx_fw_images')
+    assert guard in table
+    _, errors = gen.gpu_rows(table.replace(guard, directive))
+    assert errors
+
+
 def test_emit_reproduces_rows():
     norm = lambda s: re.sub(r'\s+', '', s)
     rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}

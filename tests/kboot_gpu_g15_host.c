@@ -3349,6 +3349,39 @@ static void g14s_27_pmp_domain(void)
     check_g14x_pmp_domain(&g14s_target);
 }
 
+static const char *const g14c_uuids[] = {
+    "05D9A046-205D-31EF-AF72-BF9DE702984C",
+    "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17",
+};
+
+static void prepare_g14c(const char *uuid)
+{
+    static const struct fixture f = {T6021, "apple,agx-t6021", NULL, 1, 1, 65536};
+    prepare(&f);
+    os_firmware = fw_versions[V27_2];
+    memset(fw_hdr, 0, sizeof(fw_hdr));
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset(nub, "uuid", uuid, strlen(uuid) + 1);
+    hset("/arm-io/sgx", "compatible", "gpu,t6021", sizeof("gpu,t6021"));
+}
+
+static void g14c_27_identity(void)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(g14c_uuids); i++) {
+        prepare_g14c(g14c_uuids[i]);
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+        assert(!firmware_gfx_version(chip_id));
+        assert(run() == 0);
+        assert(!strcmp(status_of(dtbuf, "gpu"), "disabled"));
+        assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+#else
+        assert(firmware_gfx_version(chip_id) == &fw_versions[V27_2]);
+#endif
+    }
+}
+
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
 static void g14c_27_pmp_domain(void)
 {
     check_g14x_pmp_domain(&g14c_target);
@@ -3402,6 +3435,66 @@ static void g14c_27_handoff(void)
     assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") == 0);
     assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
 }
+
+static void g14c_27_aux_opp(void)
+{
+    static const char *const missing[] = {
+        "apple,cs-opp", "apple,cs-leak-coef", "apple,afr-opp", "apple,afr-leak-coef",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(missing); i++) {
+        prepare_g14c(g14c_uuids[0]);
+
+        /* Expand the fixture's two OPPs to four clusters and supply one die of CS and AFR. */
+        struct perf_state ps[4][2];
+        for (size_t j = 0; j < ARRAY_SIZE(ps); j++) {
+            ps[j][0] = (struct perf_state){0, 125};
+            ps[j][1] = (struct perf_state){338000000, 650};
+        }
+        hset_u32("/arm-io/sgx", "perf-state-count", 2);
+        hset_u32("/arm-io/sgx", "perf-state-table-count", 4);
+        hset("/arm-io/sgx", "perf-states", ps, sizeof(ps));
+        hset("/arm-io/sgx", "perf-states-sram", ps, sizeof(ps));
+        const u64 aux[] = {1, 2, 650000, 24, 700000, 338000000};
+        hset("/arm-io/sgx", "cs-perf-states", aux, sizeof(aux));
+        hset("/arm-io/sgx", "afr-perf-states", aux, sizeof(aux));
+        mmio_set(SGX_BASE + 0xe01500, 0xffffffff, 0);
+        mmio_set(SGX_BASE + 0xe01504, 0xff, 0);
+        for (u64 addr = 0x29e2cc1f8; addr <= 0x29e2cc214; addr += 4)
+            mmio_set(addr, 0, 0);
+
+        fdt32_t zeros[4] = {0};
+        int opps = fdt_path_offset(dtbuf, "/opp-table-gpu"), opp;
+        fdt_for_each_subnode(opp, dtbuf, opps)
+            CHK(fdt_setprop(dtbuf, opp, "opp-microvolt", zeros, sizeof(zeros)));
+        int table = fdt_add_subnode(dtbuf, 0, "opp-table-aux");
+        CHK(table);
+        CHK(fdt_setprop_u32(dtbuf, table, "phandle", 31));
+        for (int j = 1; j >= 0; j--) {
+            CHK(opp = fdt_add_subnode(dtbuf, table, j ? "opp01" : "opp00"));
+            CHK(fdt_setprop_u64(dtbuf, opp, "opp-hz", 0));
+            CHK(fdt_setprop_u32(dtbuf, opp, "opp-microvolt", 0));
+        }
+        int gpu = fdt_path_offset(dtbuf, "gpu");
+        CHK(fdt_setprop_string(dtbuf, gpu, "status", "okay"));
+        CHK(fdt_setprop(dtbuf, gpu, "apple,core-leak-coef", zeros, sizeof(zeros)));
+        CHK(fdt_setprop(dtbuf, gpu, "apple,sram-leak-coef", zeros, sizeof(zeros)));
+        CHK(fdt_setprop_u32(dtbuf, gpu, "apple,cs-opp", 31));
+        CHK(fdt_setprop_u32(dtbuf, gpu, "apple,afr-opp", 31));
+        CHK(fdt_setprop_u32(dtbuf, gpu, "apple,cs-leak-coef", 0));
+        CHK(fdt_setprop_u32(dtbuf, gpu, "apple,afr-leak-coef", 0));
+        CHK(fdt_delprop(dtbuf, gpu, missing[i]));
+
+        assert(run() == 0);
+        assert(log_has(missing[i]));
+        assert(log_has("failed to publish auxiliary operating points or leakage"));
+        assert(!strcmp(status_of(dtbuf, "gpu"), "disabled"));
+        assert(!strcmp(status_of(dtbuf, "/reserved-memory/uat-handoff"), "okay"));
+        assert(!strcmp(status_of(dtbuf, "/reserved-memory/uat-pagetables"), "okay"));
+        assert(!strcmp(status_of(dtbuf, "/reserved-memory/uat-ttbs"), "okay"));
+        assert(!unguarded_faults);
+    }
+}
+#endif
 #endif
 static void t8122_27_start_refused_diag(void)
 {
@@ -4276,8 +4369,12 @@ static const struct {
     {"t6031-27-refused-reserve-failure", t6031_27_refused_reserve_failure},
     {"t6031-14-image", t6031_14_image},
     {"g14s-27-pmp-domain", g14s_27_pmp_domain},
+    {"g14c-27-identity", g14c_27_identity},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
     {"g14c-27-pmp-domain", g14c_27_pmp_domain},
     {"g14c-27-handoff", g14c_27_handoff},
+    {"g14c-27-aux-opp", g14c_27_aux_opp},
+#endif
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},
     {"t8122-25-wrong-input-compat", t8122_25_wrong_input_compat},

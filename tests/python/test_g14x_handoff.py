@@ -11,7 +11,10 @@ import pytest
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux GPU host fixture")
 def test_g14x_handoff():
     root = Path(__file__).resolve().parents[2]
-    scenarios = "g14s-27-pmp-domain g14c-27-pmp-domain g14c-27-handoff"
+    scenarios = (
+        "g14s-27-pmp-domain g14c-27-pmp-domain g14c-27-identity "
+        "g14c-27-handoff g14c-27-aux-opp"
+    )
     subprocess.run(
         ["sh", "tests/run-kboot-gpu-g15.sh"],
         cwd=root,

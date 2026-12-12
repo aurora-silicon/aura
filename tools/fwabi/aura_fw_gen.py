@@ -174,6 +174,10 @@ def gpu_rows(gt):
     """(soc, ver, family, uuid) of every gfx_fw_images row identified by a nub UUID string, and a message for every
     row that is neither such a row nor a row identified by its 16 UUID bytes. Every row is classified, so a changed
     value is compared or reported, never skipped."""
+    # Check all Stage 2 rows, including those excluded from a direct Stage 1 OS boot.
+    # Leave unpaired or other directives to the stray-text check.
+    gt = re.sub(r'(?m)^#if !defined\(CHAINLOADING\) \|\| defined\(ESP_STAGE2\)[ \t]*\n'
+                r'([^#]*)^#endif[ \t]*$', r'\1', gt)
     rows, bad = c_groups(gt)
     bad = [f'gfx_fw_images: {b}' for b in bad]
     gpu = []
