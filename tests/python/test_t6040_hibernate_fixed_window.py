@@ -32,6 +32,7 @@ typedef uint8_t u8;
 _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8103 0x8103
 #define T8142 0x8142
 #define SZ_4K  0x1000UL
 #define SZ_16K 0x4000UL
@@ -133,7 +134,7 @@ static void reset(void)
     window_problem = NULL;
     window_base = window_size = 0;
     fixed_requested = window_fixed = false;
-    hib_requested = hib_decided = false;
+    hib_requested = hib_explicit = hib_decided = false;
     hib_dt_base = hib_heap_base = hib_heap_end = hib_window_base = hib_window_end = 0;
     log_text[0] = 0;
     memset(map_count, 0, sizeof(map_count));
@@ -193,7 +194,7 @@ static int prepare_dt(void)
 {
     if (!ctxr_exec_os_may_start())
         return -1;
-    kboot_decide_hibernate_layout();
+    kboot_decide_hibernate_layout(input);
     assert(!fdt_open_into(input, dt, sizeof(blob)));
     heap_base = (u8 *)heap_base + 0x60000;
     if (dt_reserve_hibernate_layout())
@@ -489,7 +490,9 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
         return kboot[start:kboot.index("\n}\n", start)]
 
     request = body("void kboot_request_hibernate_layout(bool on)\n{")
-    assert "ctxr_exec_request_fixed_window(on && hib_chip_supported());" in request
+    assert "ctxr_exec_request_fixed_window(on && hib_chip_uses_ctxr_window());" in request
+    default_req = body("void kboot_request_hibernate_layout_default(void)\n{")
+    assert "ctxr_exec_request_fixed_window(hib_chip_uses_ctxr_window());" in default_req
     refused = body("static const char *hib_layout_refused(")
     assert refused.index("ctxr_exec_window(&win, &win_size)") < \
         refused.index("!ctxr_exec_window_is_fixed()")

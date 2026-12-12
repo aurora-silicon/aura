@@ -80,12 +80,15 @@ void get_device_info(void)
 
 #ifdef ESP_STAGE2
     /*
-     * A production ESP Stage 2 boot must publish the layout so Linux can
-     * hibernate, without a test payload line. hib=0 in the payload turns it
-     * off. The layout is still refused later if this chip or this placement
-     * cannot have it. Stage 1 keeps its policy: no layout unless asked.
+     * A production ESP Stage 2 boot publishes the layout by default on chips
+     * where default-on hibernation is enabled (T6040 and T8142), and on T8103
+     * when the target device tree declares hibernation support
+     * (apple,wd1-hibernation-backstop on an enabled watchdog node). hib=0 in
+     * the payload always turns it off; hib=1 explicitly requests it. The
+     * layout is still refused later if this chip or this placement cannot
+     * have it. Stage 1 keeps its policy: no layout unless asked.
      */
-    kboot_request_hibernate_layout(true);
+    kboot_request_hibernate_layout_default();
 #endif
 
     printf("\n");

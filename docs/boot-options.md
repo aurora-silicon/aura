@@ -56,24 +56,28 @@ and the display. The mailbox sits in aura's image, which kboot reserves anyway, 
 takes no memory of its own. On A7 to M3 RVBAR isn't locked, so nothing is published,
 and a guest at EL1 gets nothing.
 
-## Hibernation layout (`hib=1`, T6040 and T8142)
+## Hibernation layout (`hib=1`, T6040, T8103 and T8142)
 
 A hibernation image restores every page the OS saved to the frame it came from, so the
 boot that resumes it must give the OS the same RAM and keep the same ranges from it.
-The hibernation layout is on by default on a production Stage 2, so Linux can
-hibernate without a test payload line. `hib=0` turns it off. `hib=1`, in Stage 2's
-own lines (Stage 1 does not hand it on), also keeps the boot watchdog armed
-across the hand-off of a resume boot, and still asks
-kboot for a fixed layout on T6040 and T8142:
+The hibernation layout is on by default on a production Stage 2 on T6040 and T8142, so Linux
+can hibernate without a test payload line. On T8103, a production Stage 2 preserves the
+existing default (no reservation) unless the target device tree declares hibernation support
+(`apple,wd1-hibernation-backstop` on an enabled watchdog node) or `hib=1` is set explicitly.
+`hib=0` always turns it off. `hib=1`, in Stage 2's own lines (Stage 1 does not hand it on),
+also keeps the boot watchdog armed across the hand-off of a resume boot, and still asks
+kboot for a fixed layout on T6040, T8103 and T8142:
 
-- the CTXR exec window is the part of CTXR_D that every placement of the boot object
-  arms above aura's slot, at the same address on every boot (on the J616s and J815 with
-  the installer's padding: 96 MiB at 0x10008200000);
-- everything from the start of RAM up to a fixed end is kept from the OS, except that
-  window;
+- on CTXR-confined chips (T6040 and T8142), the CTXR exec window is the part of CTXR_D
+  that every placement of the boot object arms above aura's slot, at the same address on
+  every boot (on the J616s and J815 with the installer's padding: 96 MiB at 0x10008200000);
+  T8103 has no CTXR exec window;
+- everything from the start of RAM up to a fixed end is kept from the OS, except any
+  CTXR exec window;
 - the device tree the OS is started with is copied, last, into a 2 MiB slot 320 MiB
   above the 32 MiB aligned start of RAM on T6040 (128 MiB slot-and-heap span, ending at
-  +448 MiB), or 432 MiB above it on T8142 (80 MiB slot-and-heap span, ending at +512 MiB
+  +448 MiB), 192 MiB above it on T8103 (64 MiB slot-and-heap span, ending at +256 MiB),
+  or 432 MiB above it on T8142 (80 MiB slot-and-heap span, ending at +512 MiB
   at the upper bound of ADT `region-id-45`), and the heap restarts right above the slot;
 - `/chosen/aura,hibernate-layout` holds the start of RAM and the fixed end,
   `/chosen/aura,hibernate-dt` the slot.

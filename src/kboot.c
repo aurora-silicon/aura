@@ -1233,7 +1233,7 @@ static int dt_check_trial_esp(void)
 }
 
 /*
- * Hibernation layout (T6040 and T8142, config line hib=1).
+ * Hibernation layout (T6040, T8103 and T8142, config line hib=1).
  *
  * A hibernation image restores every page Linux saved to the frame it came from, so the boot that
  * resumes it must give Linux the same RAM and keep the same ranges from it. Without hib=1 they
@@ -1251,8 +1251,9 @@ static int dt_check_trial_esp(void)
  * AOP log). Linux maps at most 2 MiB of device tree. /chosen/aura,hibernate-layout holds the start
  * of RAM and the fixed end, /chosen/aura,hibernate-dt the slot.
  *
- * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM on T6040, and
- * HIB_T8142_OBJECT_REGION on T8142. iBoot puts the boot object 16 to 48 MiB above that
+ * The slot is HIB_OBJECT_REGION above the 32 MiB aligned start of RAM on T6040,
+ * HIB_T8103_OBJECT_REGION on T8103, and HIB_T8142_OBJECT_REGION on T8142. iBoot puts the boot
+ * object 16 to 48 MiB above that on CTXR chips
  * (ctxr_exec.c: its first virtual address is 16 MiB into a 32 MiB block, and the slide moves it by
  * less than 32 MiB); the 28 placements seen on the J616s, rover and EL2 objects alike, were all in
  * that range, two of them at its lowest. The padded Stage 1 arms CTXR_D 146 MiB above its base,
@@ -1260,6 +1261,17 @@ static int dt_check_trial_esp(void)
  * the staged Stage 2, then this stage's heap, follow: on the J616s EL2 boots this stage's heap was
  * 241 MiB above the object when the tree was allocated, so at most 289 MiB above the start for the
  * highest object. The T6040 slot leaves 31 MiB above that.
+ *
+ * On T8103 (M1), there is no CTXR execute window or padded Stage 1: iBoot's low carveouts end
+ * below phys_base (~0x802078000), and Stage 1, SEPFW, Stage 2, and its initial heap all sit well
+ * below lo + 192 MiB (where lo = ALIGN_UP(phys_base, 32 MiB) = 0x804000000). Placing the 2 MiB
+ * device-tree slot at lo + 192 MiB with a 64 MiB slot-and-heap span keeps [phys_base, lo + 256 MiB)
+ * contiguous from Linux, leaving headroom below the slot for U-Boot chains and direct boot= while
+ * fitting both 8 GiB and 16 GiB T8103 SKUs. To preserve the existing default on T8103 kernels
+ * without hibernation support, an ESP Stage 2 boot without an explicit hib=1 line enables the
+ * T8103 layout only when the target device tree declares apple,wd1-hibernation-backstop on an
+ * enabled watchdog node, and validates the placement against the ADT memory maps before reserving
+ * the range.
  *
  * On T8142 (J815/J813), ADT carveout region-id-45 spans [lo, lo + 512 MiB), region-id-353 wraps
  * region-id-45 from phys_base, and region-id-46 starts at lo + 512 MiB. Placing the slot at
@@ -1280,6 +1292,8 @@ static int dt_check_trial_esp(void)
 #define HIB_RAM_ALIGN           SZ_32M
 #define HIB_OBJECT_REGION       (320 * SZ_1M)
 #define HIB_HEAP_SPAN           (128 * SZ_1M)
+#define HIB_T8103_OBJECT_REGION (192 * SZ_1M)
+#define HIB_T8103_HEAP_SPAN     (64 * SZ_1M)
 #define HIB_T8142_OBJECT_REGION (432 * SZ_1M)
 #define HIB_T8142_HEAP_SPAN     (80 * SZ_1M)
 #define HIB_T8142_REGION45_SIZE (512 * SZ_1M)
@@ -1287,24 +1301,64 @@ static int dt_check_trial_esp(void)
 /* What aura may still allocate after the last check, as in the rover layout */
 #define HIB_HEAP_MARGIN (8 * SZ_1M)
 
-static bool hib_requested, hib_decided;
+static bool hib_requested, hib_explicit, hib_decided;
 /* While the layout holds: the device tree slot, the heap above it, and the fixed end */
 static u64 hib_dt_base, hib_heap_base, hib_heap_end;
 /* The CTXR exec window inside the kept range, which the OS owns; empty without one */
 static u64 hib_window_base, hib_window_end;
 
-static bool hib_chip_supported(void)
+static bool hib_chip_uses_ctxr_window(void)
 {
     return chip_id == T6040 || chip_id == T8142;
+}
+
+static bool hib_chip_supported(void)
+{
+    return hib_chip_uses_ctxr_window() || chip_id == T8103;
 }
 
 void kboot_request_hibernate_layout(bool on)
 {
     hib_requested = on;
+    hib_explicit = true;
     /*
-     * The layout is only known for T6040 and T8142; another chip keeps the window it always had.
+     * Only CTXR-confined chips with a known fixed layout (T6040 and T8142) ask ctxr_exec.c for
+     * the fixed window; T8103 has no CTXR exec window and other chips keep the window they always
+     * had.
      */
-    ctxr_exec_request_fixed_window(on && hib_chip_supported());
+    ctxr_exec_request_fixed_window(on && hib_chip_uses_ctxr_window());
+}
+
+void kboot_request_hibernate_layout_default(void)
+{
+    hib_requested = true;
+    hib_explicit = false;
+    ctxr_exec_request_fixed_window(hib_chip_uses_ctxr_window());
+}
+
+/*
+ * Whether the target device tree declares T8103 hibernation support via an enabled watchdog node
+ * carrying apple,wd1-hibernation-backstop.
+ */
+static bool hib_t8103_target_supported(const void *fdt)
+{
+    static const char *const compat[] = {"apple,t8103-wdt", "apple,wdt"};
+
+    if (!fdt || fdt_check_header(fdt) != 0)
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(compat); i++) {
+        int node = -1;
+        while ((node = fdt_node_offset_by_compatible(fdt, node, compat[i])) >= 0) {
+            int status_len = 0;
+            const char *status = fdt_getprop(fdt, node, "status", &status_len);
+            if (status && (status_len <= 0 || status[status_len - 1] != '\0' ||
+                           (strcmp(status, "okay") && strcmp(status, "ok"))))
+                continue;
+            if (fdt_getprop(fdt, node, "apple,wd1-hibernation-backstop", NULL))
+                return true;
+        }
+    }
+    return false;
 }
 
 /* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
@@ -1370,11 +1424,12 @@ static bool hib_fixed_range_taken(u64 start, u64 end)
                 continue;
             memcpy(r, prop->value, sizeof(r));
             /*
-             * Region 24 is the usable RAM itself, region 45 the one iBoot loads the object in;
-             * on T8142 region 353 wraps region 45 from the start of RAM.
+             * Region 24 is the usable RAM itself; on CTXR chips region 45 is the one iBoot loads
+             * the object in, and on T8142 region 353 wraps region 45 from the start of RAM.
              */
             if (!r[1] || r[0] > UINT64_MAX - r[1] ||
-                (m && (!strcmp(prop->name, "region-id-24") || !strcmp(prop->name, "region-id-45") ||
+                (m && (!strcmp(prop->name, "region-id-24") ||
+                       (hib_chip_uses_ctxr_window() && !strcmp(prop->name, "region-id-45")) ||
                        (chip_id == T8142 && !strcmp(prop->name, "region-id-353")))))
                 continue;
             if (r[0] < end && r[0] + r[1] > start) {
@@ -1408,17 +1463,80 @@ static const char *hib_t8142_region45(u64 lo)
     return "T8142: ADT carveout region-id-45 not found";
 }
 
+/*
+ * Validate T8103's fixed layout against the ADT memory maps: both maps must exist with valid
+ * entries, and when region-id-24 (usable RAM) is present it must be well-formed and cover
+ * [ram, top). Overlap of [base, top) with iBoot/firmware/carveout ranges is checked below by
+ * hib_fixed_range_taken().
+ */
+static const char *hib_t8103_memory_map(u64 ram, u64 top)
+{
+    int mmap_node = adt_path_offset(adt, "/chosen/memory-map");
+    int cmap_node = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    bool mmap_valid = false, cmap_valid = false;
+
+    if (mmap_node < 0)
+        return "ADT /chosen/memory-map not found";
+    if (cmap_node < 0)
+        return "ADT /chosen/carveout-memory-map not found";
+
+    ADT_FOREACH_PROPERTY(adt, mmap_node, prop)
+    {
+        u64 r[2];
+
+        if (prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (!r[1] || r[0] > UINT64_MAX - r[1])
+            continue;
+        mmap_valid = true;
+    }
+    if (!mmap_valid)
+        return "T8103: ADT /chosen/memory-map has no valid entries";
+
+    ADT_FOREACH_PROPERTY(adt, cmap_node, prop)
+    {
+        u64 r[2];
+
+        if (!strcmp(prop->name, "region-id-24")) {
+            if (prop->size != sizeof(r))
+                return "T8103: malformed ADT carveout region-id-24";
+            memcpy(r, prop->value, sizeof(r));
+            if (!r[1] || r[0] > UINT64_MAX - r[1] || r[0] > ram || r[0] + r[1] < top)
+                return "T8103: ADT carveout region-id-24 does not cover the fixed layout";
+            cmap_valid = true;
+            continue;
+        }
+        if (prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (!r[1] || r[0] > UINT64_MAX - r[1])
+            continue;
+        cmap_valid = true;
+    }
+    if (!cmap_valid)
+        return "T8103: ADT /chosen/carveout-memory-map has no valid entries";
+    return NULL;
+}
+
 /* Why this boot can't have the fixed layout, or NULL with it computed. Changes nothing. */
 static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *window_end)
 {
     u64 ram = cur_boot_args.phys_base, size = cur_boot_args.mem_size;
     u64 lo, base, top, win = 0, win_size = 0;
-    u64 region = chip_id == T8142 ? HIB_T8142_OBJECT_REGION : HIB_OBJECT_REGION;
-    u64 span = chip_id == T8142 ? HIB_T8142_HEAP_SPAN : HIB_HEAP_SPAN;
+    u64 region = HIB_OBJECT_REGION;
+    u64 span = HIB_HEAP_SPAN;
     const char *why;
 
     if (!hib_chip_supported())
-        return "the fixed layout is only known for T6040 and T8142";
+        return "the fixed layout is only known for T6040, T8103 and T8142";
+    if (chip_id == T8103) {
+        region = HIB_T8103_OBJECT_REGION;
+        span = HIB_T8103_HEAP_SPAN;
+    } else if (chip_id == T8142) {
+        region = HIB_T8142_OBJECT_REGION;
+        span = HIB_T8142_HEAP_SPAN;
+    }
     if (!size || ram > UINT64_MAX - size)
         return "invalid RAM extent";
     lo = ALIGN_UP(ram, HIB_RAM_ALIGN);
@@ -1430,18 +1548,26 @@ static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *win
         why = hib_t8142_region45(lo);
         if (why)
             return why;
+    } else if (chip_id == T8103) {
+        why = hib_t8103_memory_map(ram, top);
+        if (why)
+            return why;
     }
-    if (ctxr_exec_window(&win, &win_size) && (win <= ram || win > base || win_size > base - win))
-        return "the CTXR exec window is not below the fixed slot";
+    if (ctxr_exec_window(&win, &win_size)) {
+        if (!hib_chip_uses_ctxr_window())
+            return "a CTXR exec window is not supported by this chip's fixed layout";
+        if (win <= ram || win > base || win_size > base - win)
+            return "the CTXR exec window is not below the fixed slot";
+    }
     if (win_size && !ctxr_exec_window_is_fixed())
         return "the CTXR exec window is not at a fixed address";
-    if ((u64)_base < ram || (u64)_end > base)
+    if ((u64)_base < ram || (u64)_end < (u64)_base || (u64)_end > base)
         return "aura is not below the fixed slot";
     if (boot_args_addr < ram || boot_args_addr > base - SZ_16K)
         return "boot_args is not below the fixed slot";
-    if (cur_boot_args.top_of_kernel_data > base)
+    if (cur_boot_args.top_of_kernel_data < ram || cur_boot_args.top_of_kernel_data > base)
         return "what iBoot and Stage 1 placed reaches the fixed slot";
-    if (heapblock_high_water() > base)
+    if (heapblock_high_water() < ram || heapblock_high_water() > base)
         return "the heap reaches the fixed slot";
     if (hib_fixed_range_taken(base, top))
         return "the fixed slot and heap meet a range iBoot or the firmware owns";
@@ -1456,7 +1582,7 @@ static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *win
  * Fix the layout, once a boot, before kboot_prepare_dt() allocates. When it can't, say why and
  * change nothing: the boot goes on without the layout, and Linux refuses to hibernate.
  */
-static void kboot_decide_hibernate_layout(void)
+static void kboot_decide_hibernate_layout(const void *fdt)
 {
     u64 slot = 0, end = 0, win = 0, win_end = 0, heap = heapblock_high_water();
     const char *why;
@@ -1464,6 +1590,12 @@ static void kboot_decide_hibernate_layout(void)
     if (!hib_requested || hib_decided)
         return;
     hib_decided = true;
+
+    if (chip_id == T8103 && !hib_explicit && !hib_t8103_target_supported(fdt)) {
+        printf("hib: T8103 target device tree does not declare hibernation support; keeping "
+               "default layout\n");
+        return;
+    }
 
     why = hib_layout_refused(&slot, &end, &win, &win_end);
     if (!why && !heapblock_raise_base(slot + HIB_DT_SLOT))
@@ -16220,7 +16352,7 @@ int kboot_prepare_dt(void *fdt)
     u64 live_rtkit_lo = 0, live_rtkit_hi = 0;
 
     /* Before the tree and anything kboot reserves are allocated */
-    kboot_decide_hibernate_layout();
+    kboot_decide_hibernate_layout(fdt);
 
     /* Need to init ISP early to carve out heap when the kernel tree asks for one */
     isp_reset();
