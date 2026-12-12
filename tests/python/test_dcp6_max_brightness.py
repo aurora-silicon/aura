@@ -5,10 +5,9 @@ Failure model recorded before changing src/kboot_display_handoff.c:
 - ADT /backlight user-accessible-max-nits (16.16 fixed point, e.g. 600 nits on J616C/J616s)
   populates apple,max-brightness on dcp/panel for both T6041 (26.6.2 and 27.2) and T6040
   without any chip-ID gate in the shared dcp6 publish path.
-- ADT /backlight-override takes precedence over /backlight when both carry
-  user-accessible-max-nits; a /backlight-override node without that property falls back to
-  /backlight, whereas an invalid or malformed /backlight-override value does not silently
-  fall back to /backlight.
+- ESP Stage 2 prefers /backlight and falls back to a valid override when the normal
+  value is missing, malformed or out of range. Stage 1 still gives a present override
+  precedence and rejects malformed overrides.
 - Pre-existing DT apple,max-brightness on dcp/panel is preserved untouched, matching T6050.
 - Absent ADT backlight properties, out-of-range values (0, fractional-only <1 nit, >10000
   nits), and wrong property sizes (2 B, 8 B) leave apple,max-brightness unset without
@@ -25,10 +24,12 @@ SCENARIOS = [
     "j616c-backlight-600",
     "j616c-27-2-backlight-600",
     "j616s-backlight-600",
-    "override-precedence",
-    "override-node-no-prop",
-    "override-invalid-no-fallback",
-    "override-bad-len-no-fallback",
+    "both-valid",
+    "override-invalid",
+    "override-bad-len",
+    "backlight-node-no-prop",
+    "backlight-invalid-fallback",
+    "backlight-bad-len-fallback",
     "preexisting-dt-preserved",
     "absent-adt-prop",
     "zero-nits",
@@ -44,10 +45,10 @@ SCENARIOS = [
 ]
 
 
-@pytest.fixture(scope="module")
-def host_bl(tmp_path_factory):
+@pytest.fixture(scope="module", params=[(), ("ESP_STAGE2",)], ids=["stage1", "esp-stage2"])
+def host_bl(tmp_path_factory, request):
     return build_host(tmp_path_factory.mktemp("dcp6-bl"),
-                      host_source="dcp6_max_brightness_host.c")
+                      host_source="dcp6_max_brightness_host.c", defines=request.param)
 
 
 def test_scenario_list_matches(host_bl):
