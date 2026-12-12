@@ -2234,6 +2234,107 @@ void nvme_request_normal_shutdown(void)
     nvme_force_normal_shutdown = true;
 }
 
+/*
+ * T8142, for an OS loader that wakes ANS as iBoot hands it over: Mu's AppleNANDStorageDxe takes
+ * its WAKE path (INIT to a running CPU, then HELLO) when ANS's CPU runs, and its COLD path
+ * otherwise. Only WAKE has been seen to work on T8142 (the 2026-11-06 J813 run, iBoot's session).
+ *
+ * A host-launched resident does not get iBoot's session when an earlier aura stage used the
+ * drive: a 1.0.0b20 Stage 1 that read its ESP (aura-proxy, aura-try, Stage 2) powered ANS off
+ * after an RTKit idle (nvme_ans_power_off()) and kept the SART entries in its own memory, which
+ * a host chainload does not pass on. ANS then reaches Mu with its CPU stopped, the I2A mailbox
+ * disabled by the idle, ST0_AUS5/ST0_AUS5_AON off, and only ANS/APCIE_ST/APCIE_SYS_ST back on
+ * (pmgr_init() re-enables those as parents of APCIE_PHY_SW). Mu's cold start got no HELLO there.
+ *
+ * Start it again here the way an aura Stage 2 does after that power-off: the SART still holds
+ * the entries (read them back as nvme.sart= would have passed them), power the storage gates in
+ * order, warm-start the firmware (with nvme_ans_power_on()'s reset and cold fallbacks), bring the
+ * controller up, then hand it on as iBoot does: normal shutdown, disable, RTKit quiesced, CPU
+ * left running. A running ANS (iBoot's session) is left exactly as it is. Returns 0 when ANS's
+ * CPU runs for the next owner.
+ */
+/* 1: T8142's storage PHY gate ST0_AUS5 is not active (an earlier stage powered ANS off), 0: it
+ * is, -1: unknown. */
+static int nvme_t8142_storage_gate_off(void)
+{
+    int count = pmgr_device_count();
+
+    for (int i = 0; i < count; i++) {
+        struct pmgr_gate g;
+        if (pmgr_device_at(i, &g) || g.virt || !g.psreg || strncmp(g.name, "ST0_AUS5", 16))
+            continue;
+        return FIELD_GET(GENMASK(7, 4), read32(g.psreg)) != PMGR_PS_ACTIVE;
+    }
+    return -1;
+}
+
+int nvme_prepare_wake_handoff(void)
+{
+    if (chip_id != T8142 || !nvme_post_m4())
+        return 0;
+    if (nvme_reboot_required) {
+        printf("nvme: wake handoff: an earlier setup failure holds ANS; not touching it\n");
+        return -1;
+    }
+    if (nvme_initialized) {
+        nvme_quiesce_for_next = true;
+        nvme_request_normal_shutdown();
+        return nvme_shutdown() ? 0 : -1;
+    }
+
+    asc_dev_t *asc = asc_init("/arm-io/ans");
+    if (!asc)
+        return -1;
+    bool running = asc_cpu_running(asc);
+    u32 status = asc_cpu_status(asc);
+    asc_free(asc);
+    if (running) {
+        printf("nvme: wake handoff: ANS running (CPU status 0x%x); left as it is\n", status);
+        return 0;
+    }
+    /*
+     * Stopped with its storage power on: a stage handed it on reset for a cold start (the winmu
+     * ESP Stage 2's nvme_cold_handoff()). Its firmware isn't resuming a power-off; leave it.
+     */
+    int gate_off = nvme_t8142_storage_gate_off();
+    if (gate_off != 1) {
+        printf("nvme: wake handoff: ANS stopped (CPU status 0x%x), ST0_AUS5 %s; left for a cold "
+               "start\n",
+               status, gate_off ? "state unknown" : "on");
+        return 0;
+    }
+
+    sart_dev_t *sart = sart_init("/arm-io/sart-ans");
+    if (!sart)
+        return -1;
+    if (!nvme_sart_saved_cnt)
+        nvme_sart_saved_cnt =
+            sart_get_entries(sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
+    sart_release(sart);
+    printf("nvme: wake handoff: ANS stopped (CPU status 0x%x) and ST0_AUS5 off: an earlier stage "
+           "powered it off; starting it again with the %d SART entries it kept\n",
+           status, nvme_sart_saved_cnt);
+    if (!nvme_sart_saved_cnt) {
+        printf("nvme: wake handoff: no SART entries to start ANS with\n");
+        return -1;
+    }
+
+    nvme_quiesce_for_next = true;
+    if (!nvme_init()) {
+        printf("nvme: wake handoff: ANS didn't start\n");
+        return -1;
+    }
+    nvme_request_normal_shutdown();
+    if (!nvme_shutdown()) {
+        printf("nvme: wake handoff: ANS couldn't be quiesced\n");
+        return -1;
+    }
+    running = nvme_asc && asc_cpu_running(nvme_asc);
+    printf("nvme: wake handoff: ANS %s, RTKit quiesced, controller shut down and disabled\n",
+           running ? "running" : "NOT running");
+    return running ? 0 : -1;
+}
+
 bool nvme_session_live(void)
 {
     return nvme_initialized && !nvme_reboot_required;
