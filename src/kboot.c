@@ -14215,6 +14215,10 @@ static int dt_set_adt_regs(const char *alias, const u64 *addrs, const u64 *sizes
         return -FDT_ERR_BADVALUE;
 
     for (size_t i = 0; i < count; ++i) {
+#ifdef ESP_STAGE2
+        if (!sizes[i])
+            return -FDT_ERR_BADVALUE;
+#endif
         fdt64_st(&regs[2 * i], addrs[i]);
         fdt64_st(&regs[2 * i + 1], sizes[i]);
     }
@@ -14276,6 +14280,11 @@ static int dt_set_ans_nvme(bool polled)
      */
     if (ans_size < 0x4000)
         bail("ADT: ANS control aperture is too small\n");
+#ifdef ESP_STAGE2
+    /* Extend a real BAR only. The minimum below would hide an empty one. */
+    if (!nvme_size)
+        bail("ADT: empty NVMe register range\n");
+#endif
 
     const u64 nvme_addrs[] = {nvme_addr, nvmmu_addr, ans_addr};
     const u64 nvme_sizes[] = {nvme_size < 0x40000 ? 0x40000 : nvme_size, nvmmu_size, 0x4000};
