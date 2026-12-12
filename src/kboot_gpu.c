@@ -5802,11 +5802,10 @@ int dt_set_gpu(void *dt)
         if (i != perf_state_count)
             gpu_fail("FDT: GPU: Expected %d operating points, but found %d\n", perf_state_count, i);
 
-        if (has_cs_afr &&
-            (fdt_set_aux_opp(dt, gpu, "apple,cs-opp", perf_states_cs, dies) ||
-             fdt_set_float_array(dt, gpu, "apple,cs-leak-coef", cs_leak, dies) ||
-             fdt_set_aux_opp(dt, gpu, "apple,afr-opp", perf_states_afr, dies) ||
-             fdt_set_float_array(dt, gpu, "apple,afr-leak-coef", afr_leak, dies))) {
+        if (has_cs_afr && (fdt_set_aux_opp(dt, gpu, "apple,cs-opp", perf_states_cs, dies) ||
+                           fdt_set_float_array(dt, gpu, "apple,cs-leak-coef", cs_leak, dies) ||
+                           fdt_set_aux_opp(dt, gpu, "apple,afr-opp", perf_states_afr, dies) ||
+                           fdt_set_float_array(dt, gpu, "apple,afr-leak-coef", afr_leak, dies))) {
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
             gpu_fail("FDT: GPU: failed to publish auxiliary operating points or leakage\n");
 #else

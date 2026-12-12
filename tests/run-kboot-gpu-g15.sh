@@ -86,10 +86,12 @@ build "$root" "$tmp/stage1" -DG15_NEW -DCHAINLOADING || fail "current-tree Stage
 # Discovery is checked before the filter: a pipe would hide a failed listing.
 stage1_all=$("$tmp/stage1/kboot-gpu-g15" list) || fail "current-tree Stage 1 scenario discovery"
 stage1=$(printf '%s\n' $stage1_all | grep '^t8142-stage1-') ||
-    fail "no Stage 1 scenarios listed"
-spass=0
+    fail "no T8142 Stage 1 scenarios listed"
 # Both G14C revisions must stay unidentified on direct Stage 1 boots.
-for s in $stage1 g14c-27-identity; do
+g14c=$(printf '%s\n' $stage1_all | grep -x 'g14c-27-identity') ||
+    fail "no G14C Stage 1 identity scenario listed"
+spass=0
+for s in $stage1 $g14c; do
     "$tmp/stage1/kboot-gpu-g15" "$s" > "$tmp/stage1/$s.out" 2>&1 || {
         cat "$tmp/stage1/$s.out"
         echo "FAIL: $s (Stage 1)"
