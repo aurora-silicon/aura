@@ -35,6 +35,12 @@
 
 #define DBI_RO_WR 0x8bc
 
+/* RC common control word the earlier J704 loader cleared before the PHY came up. */
+#define RC_CTRL_4 0x4
+
+/* The device tree describes J704's SD reader port (pci@2,0): j704_sd_prepare(). */
+static bool j704_sd_wanted;
+
 /* ADT GPIO(pin, flags) function: the GPIO controller's phandle, 'GPIO', then its arguments */
 #define GPIO_FOURCC_GPIO 0x4750494f /* "OIPG" in ADT byte order */
 
@@ -163,6 +169,15 @@ static int j813_n1_link(void)
     if (pmgr_adt_power_enable(APCIE))
         return -1;
 
+    /*
+     * J704: port 2 only leaves its busy state after a reset when this word is
+     * clear, as the earlier J704 loader left it before the PHY came up.
+     */
+    if (j704_sd_wanted) {
+        printf("j704-sd: RC control word 0x4 was 0x%x\n", read32(rc + RC_CTRL_4));
+        write32(rc + RC_CTRL_4, 0);
+    }
+
     /* _apcieGPInit: PHY tunables, reference PLL. */
     if (j813_tunables(APCIE, "apcie-phy-tunables", phy) ||
         j813_wait(phycommon, BIT(31), BIT(31), 1000000, "refpll_clk_good"))
@@ -261,6 +276,280 @@ static int j813_n1_link(void)
     return ((linksts & BIT(0)) && vendor != 0xffff && vendor != 0x0000) ? 0 : -1;
 }
 
+/*
+ * J704: the GL9755 SD card reader on apcie port 2 (ADT pci-bridge2 with a pcie-sdreader child).
+ * The root complex and its PHY are already up from port 0; this follows the per-port part of
+ * macOS's APCIECoreRCGen4Port start as the earlier J704 loader did: the lane's refclk buffer
+ * first (port 2's register bank is not accessible before it), the port reset and its tunables,
+ * the root port's DBI tunables and link speed, CLKREQ# to its function, then the reader's power
+ * (function-sd_pwr_en, an SMC pKW4), PERST# and the LTSSM. Bus 2 is the reader's.
+ */
+#define APCIE_SD_PORT     "/arm-io/apcie/pci-bridge2"
+#define APCIE_SD_READER   APCIE_SD_PORT "/pcie-sdreader"
+#define APCIE_SHARED_REGS 8
+#define APCIE_PORT_REGS   6
+#define ECAM_PORT_STRIDE  (1 << 15)
+#define ECAM_BUS_SHIFT    20
+#define SD_BUS            2
+
+#define PHY_CLK0REQ  BIT(0)
+#define PHY_CLK1REQ  BIT(1)
+#define PHY_CLK0ACK  BIT(2)
+#define PHY_CLK1ACK  BIT(3)
+#define PHY_RESET    BIT(4)
+#define PHY_LANE_EN0 BIT(9)
+#define PHY_LANE_EN1 BIT(10)
+
+#define PORT_APPCLK_CGDIS BIT(8)
+
+#define PCIE_LNKCAP          (0x70 + 0x0c)
+#define PCIE_LNKCAP_SLS      GENMASK(3, 0)
+#define PCIE_LNKCAP_MLW      GENMASK(9, 4)
+#define PCIE_LNKCAP2         (0x70 + 0x2c)
+#define PCIE_LNKCAP2_SLS     GENMASK(6, 1)
+#define PCIE_LNKCTL2         (0x70 + 0x30)
+#define PCIE_LNKCTL2_TLS     GENMASK(3, 0)
+#define DWC_PORT_LINK_CTRL   0x710
+#define DWC_PORT_LINK_MODE   GENMASK(21, 16)
+#define DWC_LINK_WIDTH_SPEED 0x80c
+#define DWC_LINK_WIDTH       GENMASK(12, 8)
+#define DWC_SPEED_CHANGE     BIT(17)
+
+#define GPIO_DATA     BIT(0)
+#define GPIO_MODE     GENMASK(3, 1)
+#define GPIO_MODE_OUT 1
+#define GPIO_PERIPH   GENMASK(6, 5)
+#define GPIO_INPUT_EN BIT(9)
+
+/* A bridge's function-<prop> = GPIO(pin, arg) of /arm-io/gpio0: the pin's register and arg. */
+static int j704_gpio(const char *bridge, const char *prop, u64 *addr, u32 *arg)
+{
+    struct {
+        u32 phandle, fourcc, pin, arg;
+    } fn;
+    int path[8];
+    u32 phandle;
+    u64 base, span;
+    int node = adt_path_offset(adt, bridge);
+    int gpio = adt_path_offset_trace(adt, "/arm-io/gpio0", path);
+
+    if (node < 0 || gpio < 0 || adt_getprop_copy(adt, node, prop, &fn, sizeof(fn)) < 0 ||
+        fn.fourcc != GPIO_FOURCC_GPIO || ADT_GETPROP(adt, gpio, "AAPL,phandle", &phandle) < 0 ||
+        phandle != fn.phandle || adt_get_reg(adt, path, "reg", 0, &base, &span) ||
+        span < 4 * ((u64)fn.pin + 1)) {
+        printf("j704-sd: cannot resolve %s %s\n", bridge, prop);
+        return -1;
+    }
+    *addr = base + 4 * fn.pin;
+    *arg = fn.arg;
+    return 0;
+}
+
+/* Request both clocks of a PHY lane register and release its reset. */
+static int j704_lane_clocks(u64 lane)
+{
+    set32(lane, PHY_CLK0REQ);
+    if (j813_wait(lane, PHY_CLK0ACK, PHY_CLK0ACK, 100000, "port 2 lane clock 0"))
+        return -1;
+    udelay(1);
+    set32(lane, PHY_CLK1REQ);
+    if (j813_wait(lane, PHY_CLK1ACK, PHY_CLK1ACK, 100000, "port 2 lane clock 1"))
+        return -1;
+    clear32(lane, PHY_RESET);
+    udelay(1);
+    set32(lane, PHY_LANE_EN0);
+    set32(lane, PHY_LANE_EN1);
+    return 0;
+}
+
+static u32 j704_sd_speed(void)
+{
+    int bridge = adt_path_offset(adt, APCIE_SD_PORT);
+    u32 speed = 0;
+
+    if (bridge < 0 || ADT_GETPROP(adt, bridge, "maximum-link-speed", &speed) < 0)
+        return 0;
+    /* Some endpoints supply the real limit below a bridge capped at Gen1. */
+    if (speed == 1) {
+        int child = adt_first_child_offset(adt, bridge);
+        u32 target;
+        if (child >= 0) {
+            if (ADT_GETPROP(adt, child, "target-link-speed", &target) == sizeof(target) && target)
+                speed = target;
+            else if (ADT_GETPROP(adt, child, "expected-link-speed", &target) == sizeof(target) &&
+                     target)
+                speed = target;
+        }
+    }
+    return min(speed, 4U);
+}
+
+static int j704_sd_link(void)
+{
+    int path[8];
+    u64 ecam, config, lane, perst, clkreq;
+    u32 perst_arg, clkreq_arg, speed;
+    struct smc_adt_function power;
+    int base = APCIE_SHARED_REGS + APCIE_PORT_REGS * 2;
+
+    if (adt_path_offset_trace(adt, APCIE, path) < 0 || j813_reg(path, 0, &ecam) ||
+        j813_reg(path, base + 0, &config) || j813_reg(path, base + 2, &lane))
+        return -1;
+    u64 root = ecam + 2 * ECAM_PORT_STRIDE;
+    /* Before touching the hardware: everything the ADT says drives the reader. */
+    if (j704_gpio(APCIE_SD_PORT, "function-perst", &perst, &perst_arg) ||
+        j704_gpio(APCIE_SD_PORT, "function-clkreq", &clkreq, &clkreq_arg))
+        return -1;
+    if (smc_adt_function_get(APCIE_SD_READER, "function-sd_pwr_en", &power)) {
+        printf("j704-sd: no SMC function-sd_pwr_en\n");
+        return -1;
+    }
+    speed = j704_sd_speed();
+    if (!speed) {
+        printf("j704-sd: no maximum-link-speed\n");
+        return -1;
+    }
+    /* Never assert a reset an earlier stage released, nor take over a started port. */
+    if ((read32(perst) & (GPIO_DATA | GPIO_MODE | GPIO_PERIPH)) !=
+        FIELD_PREP(GPIO_MODE, GPIO_MODE_OUT)) {
+        printf("j704-sd: PERST# is not asserted (0x%x), leaving port 2 alone\n", read32(perst));
+        return -1;
+    }
+    if (read32(lane) & (PHY_CLK0REQ | PHY_CLK1REQ)) {
+        printf("j704-sd: port 2 lane clocks already requested (0x%x)\n", read32(lane));
+        return -1;
+    }
+
+    if (j704_lane_clocks(lane))
+        return -1;
+    if (read32(config + PORT_LINKSTS) & BIT(0))
+        return -1;
+
+    /* APCIECoreRCGen4Port::enablePortHardware */
+    static const u32 port_reset[][2] = {
+        {0x88, 0x110},     {0x80, 0},        {0x84, 0},          {0x104, 0xfffffff0},
+        {0x124, 0x100},    {0x16c, 0},       {0x13c, 0},         {0x800, 0x100100},
+        {0x808, 0x1001ff}, {0x82c, 0x10000}, {0x130, 0x3020000}, {0x140, 0x10},
+        {0x144, 0x253770}, {0x21c, 0},       {0x834, 0},         {0x83c, 0},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
+        write32(config + port_reset[i][0], port_reset[i][1]);
+    if (j813_tunables(APCIE_SD_PORT, "apcie-config-tunables", config))
+        return -1;
+    set32(config + PORT_APPCLK, BIT(0));
+    set32(config + PORT_PERST, BIT(0));
+    if (j813_wait(config + PORT_STATUS, BIT(0), BIT(0), 250000, "port 2 RUN"))
+        return -1;
+    clear32(config + PORT_APPCLK, PORT_APPCLK_CGDIS);
+    /* Not fatal: the LTSSM below decides, and an untrained port is dropped. */
+    if (j813_wait(config + PORT_LINKSTS, BIT(2), 0, 1000000, "port 2 idle"))
+        printf("j704-sd: port 2 still busy (0x%x), trying the link anyway\n",
+               read32(config + PORT_LINKSTS));
+
+    /* Root port DBI: the ADT tunables, then the ADT link speed on one lane. */
+    set32(root + DBI_RO_WR, BIT(0));
+    if (j813_tunables(APCIE_SD_PORT, "pcie-rc-tunables", root) ||
+        j813_tunables(APCIE_SD_PORT, "pcie-rc-gen3-shadow-tunables", root) ||
+        j813_tunables(APCIE_SD_PORT, "pcie-rc-gen4-shadow-tunables", root)) {
+        clear32(root + DBI_RO_WR, BIT(0));
+        return -1;
+    }
+    mask32(root + PCIE_LNKCAP, PCIE_LNKCAP_SLS | PCIE_LNKCAP_MLW,
+           FIELD_PREP(PCIE_LNKCAP_SLS, speed) | FIELD_PREP(PCIE_LNKCAP_MLW, 1));
+    mask32(root + PCIE_LNKCAP2, PCIE_LNKCAP2_SLS, FIELD_PREP(PCIE_LNKCAP2_SLS, (1 << speed) - 1));
+    mask16(root + PCIE_LNKCTL2, PCIE_LNKCTL2_TLS, FIELD_PREP(PCIE_LNKCTL2_TLS, speed));
+    mask32(root + DWC_PORT_LINK_CTRL, DWC_PORT_LINK_MODE, FIELD_PREP(DWC_PORT_LINK_MODE, 1));
+    mask32(root + DWC_LINK_WIDTH_SPEED, DWC_LINK_WIDTH, FIELD_PREP(DWC_LINK_WIDTH, 1));
+    set32(root + DWC_LINK_WIDTH_SPEED, DWC_SPEED_CHANGE);
+    clear32(root + DBI_RO_WR, BIT(0));
+    mask32(clkreq, GPIO_PERIPH | GPIO_INPUT_EN,
+           FIELD_PREP(GPIO_PERIPH, clkreq_arg) | GPIO_INPUT_EN);
+
+    /* The reader's power, PERST#, then the LTSSM, as the macOS port start does. */
+    smc_dev_t *smc = smc_init();
+    if (!smc)
+        return -1;
+    printf("j704-sd: reader power %c%c%c%c = 0x%x\n", power.key >> 24, power.key >> 16,
+           power.key >> 8, power.key, power.lo | 1);
+    int ret = smc_adt_function_write(smc, &power, 1);
+    smc_shutdown(smc);
+    if (ret)
+        return -1;
+    /* PCIe CEM T_PVPERL: power stable for at least 100 ms before PERST# is released. */
+    mdelay(150);
+    mask32(perst, GPIO_DATA | GPIO_MODE | GPIO_PERIPH,
+           FIELD_PREP(GPIO_MODE, GPIO_MODE_OUT) | GPIO_DATA);
+    /* PCIe Base, Conventional Reset: the reader enters LTSSM Detect within 20 ms of PERST#. */
+    mdelay(100);
+    write32(config + PORT_LTSSMCTL, 1);
+    if (j813_wait(config + PORT_LINKSTS, BIT(0), BIT(0), 1000000, "port 2 link up"))
+        return -1;
+
+    /*
+     * PCIe Base, Conventional Reset: no Configuration Request below the port until 100 ms after
+     * its link trains (after the reset, for a port of at most 5 GT/s); port 0 waits the same.
+     */
+    write32(root + 0x18, (SD_BUS << 16) | (SD_BUS << 8));
+    mdelay(100);
+    u32 ident = read32(ecam + ((u64)SD_BUS << ECAM_BUS_SHIFT));
+    u16 vendor = ident & 0xffff;
+    printf("j704-sd: link up (0x%x), bus %u endpoint %04x:%04x\n", read32(config + PORT_LINKSTS),
+           SD_BUS, vendor, ident >> 16);
+    return (vendor != 0xffff && vendor != 0x0000) ? 0 : -1;
+}
+
+/* The ECAM host's port 2 root port node (pci@2,0), or a negative error. */
+static int j704_sd_node(void *dt, int host)
+{
+    int child;
+
+    fdt_for_each_subnode(child, dt, host)
+    {
+        int len;
+        const fdt32_t *reg = fdt_getprop(dt, child, "reg", &len);
+        if (reg && len >= 4 && fdt32_to_cpu(reg[0]) == (2 << 11))
+            return child;
+    }
+    return -FDT_ERR_NOTFOUND;
+}
+
+/* Port 2 untrained: shrink the host back to port 0 so Linux never reaches bus 2. */
+static int j704_sd_drop(void *dt, int host, int port)
+{
+    fdt32_t range[2] = {cpu_to_fdt32(0), cpu_to_fdt32(1)};
+    const fdt32_t *reg;
+    int len;
+
+    if (fdt_del_node(dt, port))
+        return -1;
+    host = fdt_node_offset_by_compatible(dt, -1, "pci-host-ecam-generic");
+    if (host < 0 || fdt_setprop(dt, host, "bus-range", range, sizeof(range)))
+        return -1;
+    reg = fdt_getprop(dt, host, "reg", &len);
+    if (reg && len == 16) {
+        fdt32_t r[4];
+        memcpy(r, reg, sizeof(r));
+        r[3] = cpu_to_fdt32(0x200000);
+        if (fdt_setprop(dt, host, "reg", r, sizeof(r)))
+            return -1;
+    }
+    printf("j704-sd: port 2 left untrained; removed from the ECAM host\n");
+    return 0;
+}
+
+static int j704_sd_prepare(void *dt, int host)
+{
+    int port = j704_sd_node(dt, host);
+
+    if (port < 0)
+        return 0;
+    if (adt_path_offset(adt, APCIE_SD_READER) < 0)
+        return j704_sd_drop(dt, host, port);
+    if (!j704_sd_link())
+        return 0;
+    return j704_sd_drop(dt, host, port);
+}
+
 int j813_n1_prepare(void *dt)
 {
     if (chip_id != T8142)
@@ -275,8 +564,9 @@ int j813_n1_prepare(void *dt)
     if (status && strcmp(status, "okay") && strcmp(status, "ok"))
         return 0;
 
+    j704_sd_wanted = j704_sd_node(dt, node) >= 0;
     if (!j813_n1_link())
-        return 0;
+        return j704_sd_prepare(dt, node);
 
     /* An untrained link would hang Linux's first config access. */
     printf("j813-n1: radio PCIe bring-up failed; disabling the ECAM host\n");
