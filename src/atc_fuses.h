@@ -4,7 +4,6 @@
 #define ATC_FUSES_H
 
 #include "types.h"
-#include "utils.h"
 
 #define CIO3PLL_DCO_NCTRL            0x2a38
 #define CIO3PLL_DCO_COARSEBIN_EFUSE0 GENMASK(6, 0)

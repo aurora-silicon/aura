@@ -4,6 +4,7 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 from host_compiler import host_cc
 
@@ -102,7 +103,7 @@ void write32(u64 addr, u32 val);
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long u64;
 #endif
 """
     )
@@ -111,6 +112,7 @@ typedef uint64_t u64;
         r"""
 #include <assert.h>
 #include <string.h>
+#include "utils.h"
 #include "atc_fuses.h"
 
 struct mmio_slot {
@@ -221,14 +223,17 @@ def test_stage1_payload_compiles_without_kboot_and_chainloads(tmp_path):
 
     src_dir = tmp_path / "src"
     src_dir.mkdir()
-    (src_dir / "payload.c").write_text((ROOT / "src/payload.c").read_text())
+    payload_src = (ROOT / "src/payload.c").read_text()
+    if sys.platform == "darwin":
+        payload_src = payload_src.replace(' __attribute__((section(".data")))', "")
+    (src_dir / "payload.c").write_text(payload_src)
 
     inc = tmp_path / "inc"
     inc.mkdir()
     (inc / "types.h").write_text(
         "#pragma once\n"
         "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
-        "typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;\n"
+        "typedef uint8_t u8; typedef uint32_t u32; typedef unsigned long u64;\n"
         "typedef void (*generic_func)(u64, u64, u64, u64, u64);\n"
         "struct vector_args { generic_func entry; u64 args[5]; bool restore_logo; };\n"
     )
