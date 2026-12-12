@@ -2,6 +2,7 @@
 
 #include "adt.h"
 #include "pcie.h"
+#include "pcie_port.h"
 #include "pmgr.h"
 #include "string.h"
 #include "tunables.h"
@@ -59,7 +60,6 @@
 #define APCIE_PORT_LINKSTS_BUSY BIT(2)
 #define APCIE_PORT_LINKSTS_L2   BIT(6)
 
-#define APCIE_PORT_APPCLK    0x800
 #define APCIE_PORT_APPCLK_EN BIT(0)
 
 #define APCIE_PORT_STATUS     0x804
@@ -67,9 +67,6 @@
 
 #define APCIE_PORT_RESET     0x814
 #define APCIE_PORT_RESET_DIS BIT(0)
-
-#define APCIE_T602X_PORT_RESET  0x82c
-#define APCIE_T602X_PORT_MSIMAP 0x3800
 
 /* PCIe capability registers */
 #define PCIE_CAP_BASE    0x70
@@ -277,6 +274,65 @@ struct state {
 };
 
 static struct state controllers[NUM_CONTROLLERS];
+
+/*
+ * Keep the order of the port writes before apcie-config-tunables, including the map
+ * clears between the internal reset and 0x130. The GP paths train the link without
+ * taking ownership of either map. Gen4 also leaves INTSTAT, LTSSMCTL and 0x21c alone.
+ * Offsets whose functions are unknown retain their numbers.
+ */
+void pcie_reset_port(u64 port, enum pcie_port_layout layout)
+{
+    enum {
+        MSI = PCIE_PORT_MSI | PCIE_PORT_MSI_GE,
+        RID_MSI = PCIE_PORT_RID_MSI | PCIE_PORT_RID_MSI_GE,
+        GP = PCIE_PORT_GP_GEN4 | PCIE_PORT_GP_GEN5,
+        ALL = MSI | RID_MSI | GP,
+    };
+    static const struct {
+        u16 offset, words;
+        u32 value, layouts;
+    } reset[] = {
+        /* clang-format off */
+        {PORT_PME_TURN_OFF,  1, 0x00000110, ALL},
+        {PORT_INTSTAT,       1, 0xffffffff, ALL & ~PCIE_PORT_GP_GEN4},
+        {0x148,              1, 0xffffffff, ALL},
+        {PORT_LINKCMDSTS,    1, 0xffffffff, ALL},
+        {PORT_LTSSMCTL,      1, 0,          ALL & ~PCIE_PORT_GP_GEN4},
+        {0x084,              1, 0,          ALL},
+        {PORT_INTMSK,        1, 0x7fffffff, MSI},
+        {PORT_INTMSK,        1, 0xfffffff0, RID_MSI | PCIE_PORT_GP_GEN4},
+        {PORT_INTMSK,        1, 0xffffffff, PCIE_PORT_GP_GEN5},
+        {PORT_MSICFG,        1, 0x00000100, ALL},
+        {PORT_MSIADDR,       1, 0,          ALL},
+        {0x13c,              1, 0x00000010, MSI | RID_MSI},
+        {0x13c,              1, 0,          GP},
+        {PORT_APPCLK,        1, 0x00100100, ALL},
+        {0x808,              1, 0x001000ff, MSI | RID_MSI},
+        {0x808,              1, 0x001001ff, GP},
+        {PORT_INT_RESET,     1, 0,          MSI | RID_MSI},
+        {PORT_INT_RESET,     1, 0x00010000, GP},
+        {PORT_RID2SID,      16, 0,          RID_MSI},
+        {PORT_MSIMAP,      512, 0,          MSI | RID_MSI},
+        {0x397c,             1, 0,          MSI}, /* written again after the full range */
+        {0x130,              1, 0x03000000, PCIE_PORT_MSI | PCIE_PORT_RID_MSI},
+        {0x130,              1, 0x03000008, PCIE_PORT_MSI_GE | PCIE_PORT_RID_MSI_GE},
+        {0x130,              1, 0x03020000, GP},
+        {0x140,              1, 0x00000010, ALL},
+        {0x144,              1, 0x00253770, ALL},
+        {0x21c,              1, 0,          ALL & ~PCIE_PORT_GP_GEN4},
+        {0x834,              1, 0,          ALL},
+        {0x83c,              1, 0,          ALL & ~PCIE_PORT_MSI},
+        /* clang-format on */
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(reset); i++) {
+        if (!(reset[i].layouts & layout))
+            continue;
+        for (u32 j = 0; j < reset[i].words; j++)
+            write32(port + reset[i].offset + 4 * j, reset[i].value);
+    }
+}
 
 /* Check every T8140 ADT window and tunable before PMGR or MMIO changes. */
 static int pcie_t8140_preflight(const char *path, int *adt_path, u32 ports, u32 reg_len)
@@ -919,50 +975,12 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
             clear32(state->axi_base + 0x600, BIT(16));
         }
 
-        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
-            state->pcie_regs->type == APCIE_T8140) {
-            write32(state->port_base[port] + 0x88, 0x110);
-            write32(state->port_base[port] + 0x100, 0xffffffff);
-            write32(state->port_base[port] + 0x148, 0xffffffff);
-            write32(state->port_base[port] + 0x210, 0xffffffff);
-            write32(state->port_base[port] + 0x80, 0x0);
-            write32(state->port_base[port] + 0x84, 0x0);
-            if (state->pcie_regs->type == APCIE_T602X) {
-                write32(state->port_base[port] + 0x104, 0x7fffffff);
-            } else if (state->pcie_regs->compat == APCIE_T8122 ||
-                       state->pcie_regs->type == APCIE_T8140) {
-                write32(state->port_base[port] + 0x104, 0xfffffff0);
-            }
-            write32(state->port_base[port] + 0x124, 0x100);
-            write32(state->port_base[port] + 0x16c, 0x0);
-            write32(state->port_base[port] + 0x13c, 0x10);
-            write32(state->port_base[port] + 0x800, 0x100100);
-            write32(state->port_base[port] + 0x808, 0x1000ff);
-            write32(state->port_base[port] + 0x82c, 0x0);
-            if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
-                for (int i = 0; i < 16; i++) {
-                    write32(state->port_base[port] + 0x3000 + 4 * i, 0);
-                }
-            }
-            // It seems fine to write the full range (512) here.
-            for (int i = 0; i < 512; i++) {
-                write32(state->port_base[port] + APCIE_T602X_PORT_MSIMAP + 4 * i, 0);
-            }
-            if (state->pcie_regs->type == APCIE_T602X) {
-                write32(state->port_base[port] + 0x397c, 0x0);
-            }
-            if (controller == APCIE)
-                write32(state->port_base[port] + 0x130, 0x3000000);
-            else
-                write32(state->port_base[port] + 0x130, 0x3000008);
-            write32(state->port_base[port] + 0x140, 0x10);
-            write32(state->port_base[port] + 0x144, 0x253770);
-            write32(state->port_base[port] + 0x21c, 0x0);
-            write32(state->port_base[port] + 0x834, 0x0);
-            if (controller != APCIE || state->pcie_regs->compat == APCIE_T8122 ||
-                state->pcie_regs->type == APCIE_T8140)
-                write32(state->port_base[port] + 0x83c, 0x0);
-        }
+        if (state->pcie_regs->type == APCIE_T602X)
+            pcie_reset_port(state->port_base[port],
+                            controller == APCIE ? PCIE_PORT_MSI : PCIE_PORT_MSI_GE);
+        else if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140)
+            pcie_reset_port(state->port_base[port],
+                            controller == APCIE ? PCIE_PORT_RID_MSI : PCIE_PORT_RID_MSI_GE);
 
         if (state->pcie_regs->type == APCIE_T8140)
             printf("pcie: T8140 port %d config tunables\n", port);
@@ -973,7 +991,7 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
 
         if (state->pcie_regs->type == APCIE_T8140)
             printf("pcie: T8140 port %d enabling APPCLK\n", port);
-        set32(state->port_base[port] + APCIE_PORT_APPCLK, APCIE_PORT_APPCLK_EN);
+        set32(state->port_base[port] + PORT_APPCLK, APCIE_PORT_APPCLK_EN);
 
         if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
             state->pcie_regs->type == APCIE_T8140) {
@@ -1006,7 +1024,7 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x200);
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
-            set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
+            set32(state->port_base[port] + PORT_INT_RESET, APCIE_PORT_RESET_DIS);
         } else {
             /* PERSTN */
             set32(state->port_base[port] + APCIE_PORT_RESET, APCIE_PORT_RESET_DIS);
@@ -1026,7 +1044,7 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
             set32(state->port_ltssm_base[port] + 0x20, 0x2);
             write32(state->port_ltssm_base[port] + 0x14, 0x1);
 
-            clear32(state->port_base[port] + APCIE_PORT_APPCLK, 0x100);
+            clear32(state->port_base[port] + PORT_APPCLK, 0x100);
         }
 
         if (poll32(state->port_base[port] + APCIE_PORT_LINKSTS, APCIE_PORT_LINKSTS_BUSY, 0,
@@ -1037,8 +1055,8 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
 
         /* Do it again? */
         if (state->pcie_regs->type == APCIE_T602X && controller == APCIE) {
-            clear32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
-            set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
+            clear32(state->port_base[port] + PORT_INT_RESET, APCIE_PORT_RESET_DIS);
+            set32(state->port_base[port] + PORT_INT_RESET, APCIE_PORT_RESET_DIS);
 
             if (poll32(state->port_base[port] + APCIE_PORT_LINKSTS, APCIE_PORT_LINKSTS_BUSY, 0,
                        250000)) {
@@ -1116,7 +1134,7 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
 
             clear32(state->rc_base + 0x3c, 0x1);
             for (int i = 0; i < 32; i++)
-                write32(state->port_base[port] + APCIE_T602X_PORT_MSIMAP + 4 * i, 0x80000000 | i);
+                write32(state->port_base[port] + PORT_MSIMAP + 4 * i, 0x80000000 | i);
         }
 
         u32 link_status = read32(state->port_base[port] + APCIE_PORT_LINKSTS);
@@ -1403,10 +1421,10 @@ int pcie_shutdown(void)
             if (!(state->active_ports & BIT(port)))
                 continue;
             if (state->pcie_regs->type == APCIE_T602X)
-                clear32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
+                clear32(state->port_base[port] + PORT_INT_RESET, APCIE_PORT_RESET_DIS);
             else
                 clear32(state->port_base[port] + APCIE_PORT_RESET, APCIE_PORT_RESET_DIS);
-            clear32(state->port_base[port] + APCIE_PORT_APPCLK, APCIE_PORT_APPCLK_EN);
+            clear32(state->port_base[port] + PORT_APPCLK, APCIE_PORT_APPCLK_EN);
         }
 
         for (int phy = 0; phy < state->num_phys; phy++) {

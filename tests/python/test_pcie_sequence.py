@@ -16,7 +16,7 @@ from host_compiler import host_cc
 
 def test_t8140_sequence(tmp_path):
     repo = Path(__file__).resolve().parents[2]
-    source = (repo / "src/pcie.c").read_text()
+    source = (repo / "src/pcie_port.h").read_text() + (repo / "src/pcie.c").read_text()
     source = "\n".join(line for line in source.splitlines()
                        if not line.startswith("#include"))
     harness = r'''

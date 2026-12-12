@@ -14,6 +14,7 @@
 
 #include "j813_n1.h"
 #include "adt.h"
+#include "pcie_port.h"
 #include "pmgr.h"
 #include "smc.h"
 #include "tunables.h"
@@ -26,12 +27,9 @@
 
 #define PHY_COMMON_OFF 0x4000
 
-#define PORT_LTSSMCTL 0x80
 #define PORT_PIPE_STS 0xa8
 #define PORT_LINKSTS  0x208
-#define PORT_APPCLK   0x800
 #define PORT_STATUS   0x804
-#define PORT_PERST    0x82c
 
 #define DBI_RO_WR 0x8bc
 
@@ -204,15 +202,7 @@ static int j813_n1_link(void)
     }
     mdelay(100);
 
-    /* APCIECoreRCGen4Port::_resetPortHardware */
-    static const u32 port_reset[][2] = {
-        {0x88, 0x110},       {0x148, 0xffffffff}, {0x210, 0xffffffff}, {0x84, 0},
-        {0x104, 0xfffffff0}, {0x124, 0x100},      {0x16c, 0},          {0x13c, 0},
-        {0x800, 0x100100},   {0x808, 0x1001ff},   {0x82c, 0x10000},    {0x130, 0x3020000},
-        {0x140, 0x10},       {0x144, 0x253770},   {0x834, 0},          {0x83c, 0},
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
-        write32(port + port_reset[i][0], port_reset[i][1]);
+    pcie_reset_port(port, PCIE_PORT_GP_GEN4);
     if (j813_tunables(APCIE_PORT, "apcie-config-tunables", port))
         return -1;
     set32(port + PORT_APPCLK, BIT(0));
@@ -230,7 +220,7 @@ static int j813_n1_link(void)
     set32(lane, BIT(10));
     udelay(1000); /* t-refclk-to-perst */
 
-    set32(port + PORT_PERST, BIT(0));
+    set32(port + PORT_INT_RESET, BIT(0));
     mask32(ep.perst, 0xf, 0x3);
     if (j813_wait(port + PORT_PIPE_STS, BIT(0), BIT(0), 100000, "lane pipe reset") ||
         j813_wait(port + PORT_STATUS, BIT(0), BIT(0), 250000, "port RUN") ||
