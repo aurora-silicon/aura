@@ -58,6 +58,15 @@ static inline u32 clear32(u64 a, u32 c) { u32 v = read32(a) & ~c; write32(a, v);
 static inline u32 mask32(u64 a, u32 c, u32 s) { u32 v = (read32(a) & ~c) | s; write32(a, v); return v; }
 void udelay(u32 d);
 static inline void mdelay(u32 d) { udelay(d * 1000); }
+static inline int poll32(u64 addr, u32 mask, u32 target, u32 timeout)
+{
+    while (--timeout > 0) {
+        if ((read32(addr) & mask) == target)
+            return 0;
+        udelay(1);
+    }
+    return -1;
+}
 '''
 
 HARNESS = r'''

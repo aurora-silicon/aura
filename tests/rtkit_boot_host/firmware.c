@@ -209,6 +209,17 @@ bool asc_cpu_idle(asc_dev_t *asc)
     (void)asc;
     return false;
 }
+/* The model CPU halts as soon as RUN is cleared */
+bool asc_cpu_halted(asc_dev_t *asc)
+{
+    (void)asc;
+    return !fw.cpu_running;
+}
+u32 asc_cpu_status(asc_dev_t *asc)
+{
+    (void)asc;
+    return fw.cpu_running ? 0 : 1u << 1; /* ASC_CPU_STATUS_STOPPED */
+}
 void asc_i2a_enable(asc_dev_t *asc, bool on)
 {
     (void)asc;

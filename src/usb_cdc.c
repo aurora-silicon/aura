@@ -48,7 +48,9 @@ static int cdc_reset_hpm(char *path, tps6598x_dev_t *hpm, void *unused)
 {
     (void)path;
     (void)unused;
-    return tps6598x_cold_reset(hpm) ? HPM_ACTION_ERROR : HPM_ACTION_STOP;
+    if (tps6598x_cold_reset(hpm) || tps6598x_wait_ready(hpm))
+        return HPM_ACTION_ERROR;
+    return HPM_ACTION_STOP;
 }
 
 static int cdc_power_hpm(char *path, tps6598x_dev_t *hpm, void *unused)
@@ -71,7 +73,7 @@ int usb_cdc_schedule(u32 delay_ms, u32 reserved, u32 flags)
         /* Explicit USB2 transition only: no HPM reset, lane swap or watchdog. The one
          * accepted flag advertises full speed (12 Mb/s) instead of high speed. */
         if ((flags & ~USB_CDC_USB2_FULL_SPEED) || reserved || cdc.state != USB_CDC_IDLE ||
-            delay_ms < 1000 || delay_ms > 15000)
+            delay_ms < USB_CDC_SCHEDULE_MIN_MS || delay_ms > USB_CDC_SCHEDULE_MAX_MS)
             return -1;
         usb_dwc3_usb2_full_speed = !!(flags & USB_CDC_USB2_FULL_SPEED);
         cdc.deadline_ms = ticks_to_msecs(get_ticks()) + delay_ms;
@@ -126,17 +128,16 @@ void usb_cdc_poll(void)
     cdc.step = 1;
     /* HPM0 cold reset irrevocably retires the inherited KIS carrier. */
     carrier_owned = true;
-    if (cdc.flags & BIT(2)) {
+    if (cdc.flags & USB_CDC_FLAG_HPM_RESET) {
         if (tps6598x_foreach_hpm(cdc_dfu_hpm, cdc_reset_hpm, NULL) != HPM_ACTION_STOP)
             goto failed;
-        mdelay(1000);
     }
 
     cdc.step = 2;
     if (tps6598x_foreach_hpm(cdc_dfu_hpm, cdc_power_hpm, NULL) != HPM_ACTION_STOP)
         goto failed;
 
-    if (usb_cdc_link_start(cdc_set_step, !!(cdc.flags & BIT(0))))
+    if (usb_cdc_link_start(cdc_set_step, !!(cdc.flags & USB_CDC_FLAG_FORCE_SWAPPED)))
         goto failed;
 
     cdc.state = USB_CDC_DWC_READY;
