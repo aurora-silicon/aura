@@ -1921,20 +1921,13 @@ static bool hv_nv2_tlbi(struct hv_nv2_cpu *c, unsigned op1, unsigned crm, unsign
             c->hw_hfgitr = c->l1_hfgitr;
             msr(SYS_HFGITR_EL2, c->l1_hfgitr);
         }
-        if (op2 == 2 || op2 == 6) {
-            /* FEAT_TLBIRANGE: RIPAS2E1* / RIPAS2LE1* */
-            u32 tg = (u32)((val >> 46) & 3);
-            u32 scale = (u32)((val >> 44) & 3);
-            u32 num = (u32)((val >> 39) & 0x1f);
-            u32 shift = (tg == 2) ? 14 : (tg == 3) ? 16 : 12;
-            u64 count = ((u64)(num + 1)) << (2 * scale + 1);
-            u64 pages = count << (shift - 12);
-            if (pages > 1024) {
-                hv_shadow_s2_inv_vm(VN(c, V_VTTBR));
-            } else {
-                u64 base = (val & GENMASK(36, 0)) << shift;
-                hv_shadow_s2_inv_ipa_range(VN(c, V_VTTBR), base, pages);
-            }
+        /*
+         * Arm ARM decode (RIPAS2 range = (NUM+1) << (5*SCALE+1) granules; the OS range forms
+         * CRm=4 op2=3/7 included) and an exact shadow invalidation at any size.
+         */
+        u64 base = 0, pages = 0;
+        if (hv_shadow_s2_decode_ipa_tlbi(crm, op2, val, &base, &pages)) {
+            hv_shadow_s2_inv_ipa_range(VN(c, V_VTTBR), base, pages);
             return true;
         }
         u64 l2_ipa = (val & GENMASK(35, 0)) << 12;
