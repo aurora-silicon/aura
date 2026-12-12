@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "heapblock.h"
 #include "assert.h"
 #include "sptm_virt.h"
@@ -16,6 +18,9 @@
  * actually reserve the block.
  */
 
+#ifdef ESP_STAGE2
+static uintptr_t heap_start;
+#endif
 static void *heap_base;
 static void *heap_limit;
 
@@ -26,14 +31,22 @@ void heapblock_init(void)
     /* Under the virtualized SPTM, SPTM owns low RAM: aura's heap lives in its carve-out. */
     if (sptm_virt_heap_window(&carveout_base, &carveout_limit)) {
         heap_base = (void *)carveout_base;
+#ifdef ESP_STAGE2
+        heap_start = (uintptr_t)heapblock_alloc(0); // align base
+#else
         heapblock_alloc(0); // align base
+#endif
         printf("Heap base (SPTM-virt carve-out): %p\n", heap_base);
         heapblock_set_limit((void *)carveout_limit);
         return;
     }
 
     heap_base = (void *)cur_boot_args.top_of_kernel_data;
+#ifdef ESP_STAGE2
+    heap_start = (uintptr_t)heapblock_alloc(0); // align base
+#else
     heapblock_alloc(0); // align base
+#endif
 
     printf("Heap base: %p\n", heap_base);
 }
@@ -60,6 +73,13 @@ bool heapblock_raise_base(uintptr_t base)
     heap_base = (void *)base;
     return true;
 }
+
+#ifdef ESP_STAGE2
+uintptr_t heapblock_start(void)
+{
+    return heap_start;
+}
+#endif
 
 uintptr_t heapblock_high_water(void)
 {

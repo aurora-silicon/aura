@@ -72,7 +72,8 @@ typedef unsigned int u32;
 typedef unsigned char u8;
 #define SZ_4K 0x1000UL
 #define T8140 0x8140
-#define PAGE_SIZE 16384UL
+static bool granule_16k = true;
+#define PAGE_SIZE (granule_16k ? 16384UL : 4096UL)
 #define REGION_RWX_EL0 0x80000000000
 #define REGION_RW_EL0  0xa0000000000
 #define REGION_RX_EL1  0xc0000000000
@@ -95,11 +96,13 @@ static void panic(const char *fmt, ...)
     abort();
 }
 
-static u64 ram_base, _base;
+static u64 ram_base, _base, _end, heap_start, heap_end;
+static u64 heapblock_start(void) { return heap_start; }
+static u64 heapblock_high_water(void) { return heap_end; }
 static u32 chip_id;
 static bool mmu_on, at_el1;
 static bool mmu_active(void) { return mmu_on; }
-static bool is_16k(void) { return true; }
+static bool is_16k(void) { return granule_16k; }
 static bool in_el2(void) { return !at_el1; }
 static struct { bool apple_sysregs_unlocked; } features, *cpu_features = &features;
 
@@ -118,8 +121,16 @@ enum exc_guard_t { GUARD_OFF = 0, GUARD_MARK = 2, GUARD_SILENT = 0x100 };
 static volatile int exc_guard, exc_count;
 static int register_reads;
 static const u64 *fault_reg;
+#define T6031 0x6031
+#define T6040 0x6040
+#define HCR_E2H (1UL << 34)
+#define HCR_TGE (1UL << 27)
+static u64 DAIF, HCR_EL2, CurrentEL;
+#define msr(reg, value) ((reg) = (value))
 static u64 read_register(const u64 *reg)
 {
+    if (reg == &DAIF || reg == &HCR_EL2 || reg == &CurrentEL)
+        return *reg;
     register_reads++;
     if (reg == fault_reg) {
         assert(exc_guard == (GUARD_MARK | GUARD_SILENT));
@@ -136,15 +147,23 @@ static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_C
 
 /* Tables are host memory. With the MMU off a descriptor write is a plain store. */
 static int allocs, frees;
+static struct { u64 base; size_t size; } allocations[512];
 static void *table_alloc(size_t align, size_t size)
 {
     void *p = NULL;
     assert(!posix_memalign(&p, align, size));
+    assert(allocs < (int)(sizeof(allocations) / sizeof(allocations[0])));
+    allocations[allocs].base = (u64)p;
+    allocations[allocs].size = size;
+    if (heap_end) heap_end += size;
     allocs++;
     return p;
 }
 static void table_free(void *p)
 {
+    for (int i = 0; i < allocs; i++)
+        if (allocations[i].base == (u64)p)
+            allocations[i].size = 0;
     frees++;
     free(p);
 }
@@ -153,16 +172,27 @@ static void memset64(void *dst, u64 value, size_t size)
     for (size_t i = 0; i < size / 8; i++)
         ((u64 *)dst)[i] = value;
 }
-static u64 *mmu_pt_L0;
-static int barriers;
-static void mmu_write_descriptor(u64 *entry, u64 value, u64 from)
+/* Resolve either virtual address for a host table and trace the actual store. */
+static void (*on_store)(u64 *entry, u64 value, u64 addr);
+static void (*on_sysop)(const char *op);
+static void write64(u64 addr, u64 value)
 {
-    (void)from;
-    *entry = value;
+    for (int i = 0; i < allocs; i++) {
+        u64 base = allocations[i].base, offset = addr - base;
+        if (offset >= allocations[i].size)
+            offset = addr - (base | REGION_RW_EL0);
+        if (offset < allocations[i].size) {
+            u64 *entry = (u64 *)(base + offset);
+            if (on_store) on_store(entry, value, addr);
+            *entry = value;
+            return;
+        }
+    }
+    abort();
 }
 #define memalign(align, size) table_alloc(align, size)
 #define free(p)               table_free(p)
-#define sysop(op)             ((void)barriers++)
+#define sysop(op)             do { if (on_sysop) on_sysop(op); } while (0)
 #define printf(...)           console_printf(__VA_ARGS__)
 '''
 
@@ -278,7 +308,7 @@ int main(int argc, char **argv)
 '''
 
 
-def harness_source():
+def harness_source(tail=HARNESS_TAIL):
     memory = MEMORY_C.read_text()
     ctxr = (REPO / "src/ctxr_exec.c").read_text()
     header = (REPO / "src/ctxr_exec.h").read_text()
@@ -292,10 +322,10 @@ def harness_source():
         function(ctxr, "ctxr_range"),
         # the table geometry and descriptor tests
         between(memory, "#define VADDR_L3_INDEX_BITS", "/*\n * aura supports 4K and 16K paging"),
-        # mmu_pt_get_l1() to mmu_rm_mapping(): the table builder, the CTRR ranges and mmu_map()
-        between(memory, "static u64 *mmu_pt_get_l1(u64 from, bool alloc)",
+        # The publisher, descriptor writer, table builder, CTRR ranges and public mapping API.
+        between(memory, "static u64 *mmu_pt_L0;",
                 "static void mmu_map_mmio(void)"),
-        HARNESS_TAIL,
+        tail,
     ))
 
 
@@ -306,12 +336,42 @@ def host(tmp_path_factory):
     source.write_text(harness_source())
     binary = tmp / "mmu-ctrr-host"
     subprocess.run(
-        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-DESP_STAGE2", "-Wall", "-Wextra", "-Werror",
          "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unused-variable",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
          "-fno-omit-frame-pointer", str(source), "-o", str(binary)],
         check=True)
     return binary
+
+
+def test_active_bbm(tmp_path):
+    source = tmp_path / "mmu_bbm.c"
+    source.write_text(harness_source((REPO / "tests/mmu_bbm_host.c").read_text()))
+    binary = tmp_path / "mmu-bbm"
+    subprocess.run([*host_cc(), "-std=gnu11", "-O1", "-g", "-DESP_STAGE2",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    "-fno-omit-frame-pointer", str(source), "-o", str(binary)], check=True)
+    for granule in ("16k", "4k"):
+        subprocess.run([binary, granule], check=True)
+
+
+def test_stage1_build_without_esp_stage2(tmp_path):
+    source = tmp_path / "mmu_stage1.c"
+    source.write_text(harness_source(
+        "int main(void) {\n"
+        "    mmu_init_pagetables();\n"
+        "    mmu_add_mapping(0, 0, 0, 0, 0);\n"
+        "    return (register_reads || frees) ? 1 : 0;\n"
+        "}\n"
+    ))
+    binary = tmp_path / "mmu-stage1"
+    subprocess.run([*host_cc(), "-std=gnu11", "-O1", "-g",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-Wno-unused-function", "-Wno-unused-variable",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    "-fno-omit-frame-pointer", str(source), "-o", str(binary)], check=True)
+    subprocess.run([binary], check=True)
 
 
 class Tables:

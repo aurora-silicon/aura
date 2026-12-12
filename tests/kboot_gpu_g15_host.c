@@ -711,9 +711,9 @@ static void expect_gpu_off(const void *dt)
 
 /* ---------- scenarios ---------- */
 
-static const struct fixture t6030_fx = {T6030, "apple,agx-t6030", "asahi,t6030-gpu", 2, 0, 65536};
+static const struct fixture t6030_fx = {T6030, "apple,agx-t6030", "aurora,t6030-gpu", 2, 0, 65536};
 #if defined(G15_NEW) || defined(G15_T8122_BASE)
-static const struct fixture t8122_fx = {T8122, "apple,agx-t8122", "asahi,t8122-gpu", 1, 1, 65536};
+static const struct fixture t8122_fx = {T8122, "apple,agx-t8122", "aurora,t8122-gpu", 1, 1, 65536};
 #endif
 
 static struct fixture fx;
@@ -760,6 +760,15 @@ static void t6030_armed(void)
 {
     prepare(&t6030_fx);
     run();
+}
+static void t6030_fw_reserved(void)
+{
+    prepare(&t6030_fx);
+    assert(fdt_add_mem_rsv(dtbuf, FW_TEXT, 0x4000) == 0);
+    run();
+    assert(log_has("overlaps /memreserve/"));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    assert(gpu >= 0 && fdt_stringlist_search(dtbuf, gpu, "memory-region-names", "fw-text") < 0);
 }
 static void t6030_unknown_fw(void)
 {
@@ -882,7 +891,7 @@ static void t6030_standin_switch(void)
 
     prepare(&t6030_fx);
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                           "asahi,t8122-gpu-power-standin", "1"));
+                           "aurora,t8122-gpu-power-standin", "1"));
     run();
     assert(!strcmp(log0, log_buf) && !strcmp(trace0, trace_buf));
     for (int i = 0; i < 3; i++) {
@@ -942,7 +951,7 @@ static void t8122_armed_refuses(void)
 /*
  * A 10-core J613 (M3 Air, 16 GB): its ADT pstates, power-management values, UAT regions, firmware
  * segments and G15G firmware image, and its powered identity, with `core_mask` 0x3ff (10 cores) or
- * 0x37e (8 cores). Armed with chosen.asahi,t8122-gpu=1, plus the stand-in switch if `standin`.
+ * 0x37e (8 cores). Armed with chosen.aurora,t8122-gpu=1, plus the stand-in switch if `standin`.
  */
 static const u8 g15g_c0_uuid[16] = {0xdf, 0x69, 0x7f, 0x05, 0xf6, 0xb5, 0x33, 0xef,
                                     0xa1, 0x37, 0x61, 0xc4, 0xa7, 0x3d, 0x66, 0x6a};
@@ -1065,7 +1074,7 @@ static void prepare_j613_setup(u32 core_mask, int standin)
     CHK(fdt_delprop(dtbuf, gpu, "apple,sram-leak-coef"));
     if (standin)
         CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                               "asahi,t8122-gpu-power-standin", "1"));
+                               "aurora,t8122-gpu-power-standin", "1"));
 }
 
 static void t8122_j613_switch_off(void)
@@ -1222,7 +1231,7 @@ static void t8122_small_dt(void)
  */
 static u32 identity_u32(const char *name)
 {
-    int n = fdt_path_offset(dtbuf, "/chosen/asahi,t8122-gpu-powered-identity"), len = 0;
+    int n = fdt_path_offset(dtbuf, "/chosen/aurora,t8122-gpu-powered-identity"), len = 0;
     assert(n >= 0);
     const fdt32_t *v = fdt_getprop(dtbuf, n, name, &len);
     assert(v && len == 4);
@@ -1234,9 +1243,9 @@ static void prepare_powered_identity(void)
     struct fixture f = t8122_fx;
     f.optin = NULL;
     prepare(&f);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-handoff-diag",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-handoff-diag",
                            "1"));
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-power-diag",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-power-diag",
                            "1"));
 }
 
@@ -1329,9 +1338,9 @@ static void prepare_j613(void)
     mmio_set(SGX_BASE + 0xd04010, 0x0011010a, 0);
     mmio_set(SGX_BASE + 0xe01500, 0x37e, 0);
     int chosen = fdt_path_offset(dtbuf, "/chosen");
-    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t8122-gpu-abi-ack", "14.8.3"));
-    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t8122-gpu-expected-uuid", J613_UUID));
-    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t8122-gpu-expected-rtkit", "RTKit-test"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu-abi-ack", "14.8.3"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu-expected-uuid", J613_UUID));
+    CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu-expected-rtkit", "RTKit-test"));
 }
 
 static void t8122_j613_image_admitted(void)
@@ -1355,10 +1364,10 @@ static void t8122_j613_image_admitted(void)
 
 static void t8122_asc_preflight_enables(void)
 {
-    /* With only asahi,t8122-gpu-asc-preflight=1, the preflight enables both nodes */
+    /* With only aurora,t8122-gpu-asc-preflight=1, the preflight enables both nodes */
     prepare_j613();
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                           "asahi,t8122-gpu-asc-preflight", "1"));
+                           "aurora,t8122-gpu-asc-preflight", "1"));
     run();
     assert(log_has("J613 exact image metadata admitted"));
     assert(log_has("one-boot ASC register preflight enabled"));
@@ -1378,8 +1387,8 @@ static void t8122_asc_preflight_full_optin_noop(void)
     assert(log_has("J613 exact image metadata admitted"));
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     int chosen = fdt_path_offset(dtbuf, "/chosen");
-    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t8122-gpu", "1"));
-    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t8122-gpu-asc-preflight", "1"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu", "1"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu-asc-preflight", "1"));
     log_len = 0;
     log_buf[0] = 0;
     t8122_enable_asc_preflight(dtbuf);
@@ -1393,7 +1402,7 @@ static void t8122_with_diag_optin(void)
 {
     /* The full setup takes precedence over the reservation-only diagnostic */
     prepare(&t8122_fx);
-    fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-handoff-diag",
+    fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-handoff-diag",
                        "1");
     run();
     expect_gpu_off(dtbuf);
@@ -1401,8 +1410,8 @@ static void t8122_with_diag_optin(void)
 }
 
 /*
- * The stand-in experiment on the J613 inputs: chosen.asahi,t8122-gpu=1 and
- * chosen.asahi,t8122-gpu-power-standin=1.
+ * The stand-in experiment on the J613 inputs: chosen.aurora,t8122-gpu=1 and
+ * chosen.aurora,t8122-gpu-power-standin=1.
  */
 static const fdt32_t *gpu_prop(const char *name, int *len)
 {
@@ -1437,7 +1446,7 @@ static void expect_standin_handoff(const u32 *max_pwr)
     assert(!log_has("perf-states-sram present but unused"));
     /* The J613 exports its fuse, but the stand-in uses the default leakage. */
     assert(log_has("FDT: GPU: T8122 leakage: the stand-in (the fuse values are exported only)\n"));
-    assert(prop_len(dtbuf, "/chosen", "asahi,t8122-gpu-leak-fuse") == 8);
+    assert(prop_len(dtbuf, "/chosen", "aurora,t8122-gpu-leak-fuse") == 8);
     assert(log_has("FDT: GPU: Leakage: 6412.000"));
     assert(log_has("FDT: GPU: T8122 GPU enabled (firmware 14.8.3)"));
     assert(log_has("ADT: GPU: 39 power-management values, fast-die sensor mask 0x2, SRAM floor "
@@ -1544,7 +1553,7 @@ static void t8122_j613_standin_only(void)
 {
     /* The stand-in switch alone arms nothing: logged, and the boot is the default one */
     prepare_j613_setup(0x3ff, 1);
-    fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu");
+    fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu");
     char *before = dump_path(dtbuf, "/");
     run();
     CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), T8122_LEAK_FUSE_PROP));
@@ -1553,7 +1562,7 @@ static void t8122_j613_standin_only(void)
     free(before);
     free(after);
     assert(!pmgr_enables && mmio_reads == 2 && !exc_count && !unguarded_faults);
-    assert(log_has("asahi,t8122-gpu-power-standin ignored: it needs chosen.asahi,t8122-gpu=1"));
+    assert(log_has("aurora,t8122-gpu-power-standin ignored: it needs chosen.aurora,t8122-gpu=1"));
 }
 
 static void t8122_j613_standin_missing_value(void)
@@ -1772,7 +1781,7 @@ static void expect_fuse_prop(u32 v0, u32 v1)
 {
     int len = 0;
     const fdt32_t *p =
-        fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-leak-fuse", &len);
+        fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-leak-fuse", &len);
     assert(p && len == 8);
     assert(fdt32_to_cpu(p[0]) == float_bits((float)v0) &&
            fdt32_to_cpu(p[1]) == float_bits((float)v1));
@@ -1787,11 +1796,11 @@ static void t8122_j613_fuse_export(void)
     expect_fuse_prop(10924, 342);
     assert(log_has(
         "FDT: GPU: T8122 leakage fuse: field A 0x1555, field B 0x155; values 10924 and 342\n"));
-    assert(log_has("FDT: GPU: T8122 leakage fuse values in /chosen/asahi,t8122-gpu-leak-fuse; "
+    assert(log_has("FDT: GPU: T8122 leakage fuse values in /chosen/aurora,t8122-gpu-leak-fuse; "
                    "the GPU setup does not use them\n"));
     assert(!strcmp(trace_buf, "read32 0x2e42c8128\nread32 0x2e42c812c\n"));
     assert(mmio_reads == 2 && !pmgr_enables && !exc_count && !unguarded_faults);
-    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-leak-fuse"));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-leak-fuse"));
     char *after = dump_path(dtbuf, "/");
     assert(!strcmp(before, after));
     free(before);
@@ -1822,7 +1831,7 @@ static void t8122_j613_fuse_fault(void)
     /* A faulting read is caught, logged, and the boot goes on without the property */
     prepare_fuse(1, 0, 0, 1);
     run();
-    assert(prop_len(dtbuf, "/chosen", "asahi,t8122-gpu-leak-fuse") < 0);
+    assert(prop_len(dtbuf, "/chosen", "aurora,t8122-gpu-leak-fuse") < 0);
     assert(log_has("FDT: GPU: T8122 leakage fuse: the read faulted; nothing exported\n"));
     assert(exc_count == 1 && !unguarded_faults && !pmgr_enables);
 }
@@ -1834,7 +1843,7 @@ static void prepare_j613_standin_fuse(int use, int fault)
     mmio_set(T8122_LEAK_FUSE_WORD0, 0xa0000000, fault);
     if (use)
         CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
-                               "asahi,t8122-gpu-fuse-leakage", "1"));
+                               "aurora,t8122-gpu-fuse-leakage", "1"));
 }
 
 static void t8122_j613_standin_fuse_off(void)
@@ -1862,16 +1871,16 @@ static void t8122_j613_standin_fuse_off(void)
     free(gpu0), free(opp0), free(resv0), free(gpu1), free(opp1), free(resv1);
 }
 
-static void t8122_j613_standin_fuse_on(void)
+static void expect_standin_fuse_on(void)
 {
-    /* chosen.asahi,t8122-gpu-fuse-leakage=1: the first value takes the stand-in's place */
-    prepare_j613_standin_fuse(1, 0);
-    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(identity_u32("probe-result") == T8122_ID_PASS);
+    assert(pmgr_enables == 1 && !pmgr_disables && !unguarded_faults);
     assert(gpu_u32("apple,core-leak-coef") == float_bits(10924.0f));
     assert(gpu_u32("apple,sram-leak-coef") == 0);
     assert(log_has("FDT: GPU: T8122 leakage: 10924, from this Mac's fuse "
-                   "(chosen.asahi,t8122-gpu-fuse-leakage=1)\n"));
-    assert(log_has("the GPU setup uses the first (chosen.asahi,t8122-gpu-fuse-leakage=1)"));
+                   "(chosen.aurora,t8122-gpu-fuse-leakage=1)\n"));
+    assert(log_has("the GPU setup uses the first (chosen.aurora,t8122-gpu-fuse-leakage=1)"));
     assert(log_has("FDT: GPU: Leakage: 10924.000"));
     assert(log_has("FDT: GPU: T8122 GPU enabled (firmware 14.8.3)"));
     expect_fuse_prop(10924, 342);
@@ -1887,31 +1896,34 @@ static void t8122_j613_standin_fuse_on(void)
     assert(n == 14);
 }
 
+static void t8122_j613_standin_fuse_on(void)
+{
+    /* chosen.aurora,t8122-gpu-fuse-leakage=1: the first value takes the stand-in's place */
+    prepare_j613_standin_fuse(1, 0);
+    run();
+    expect_standin_fuse_on();
+}
+
 static void t8122_j613_standin_fuse_on_fault(void)
 {
     /* The switch with no fuse values: the setup refuses, it does not fall back to the stand-in */
     prepare_j613_standin_fuse(1, 1);
     run();
     expect_gpu_off(dtbuf);
-    assert(log_has("FDT: GPU: chosen.asahi,t8122-gpu-fuse-leakage=1, but this boot has no T8122 "
+    assert(log_has("FDT: GPU: chosen.aurora,t8122-gpu-fuse-leakage=1, but this boot has no T8122 "
                    "leakage fuse values\n"));
     assert(log_has("T8122 GPU setup failed"));
-    assert(prop_len(dtbuf, "/chosen", "asahi,t8122-gpu-leak-fuse") < 0);
+    assert(prop_len(dtbuf, "/chosen", "aurora,t8122-gpu-leak-fuse") < 0);
     assert(pmgr_enables == 1 && pmgr_disables == 1 && pmgr_off == 1);
 }
 
 static void t8122_standin_fuse_not_air(void)
 {
-    /* A non-Air T8122 root: the fuse is still read (it is the die's), but the full start
-     * cannot publish the identity witness, so the switch is refused */
-    prepare_j613_setup(0x3ff, 1);
+    /* With the GPU switch set, the measured identity admits a root with no board name. */
+    prepare_j613_standin_fuse(1, 0);
     CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,t8122"));
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-fuse-leakage",
-                           "1"));
     run();
-    expect_gpu_off(dtbuf);
-    assert(!pmgr_enables && mmio_reads == 2 && !unguarded_faults);
-    assert(log_has("full-start T8122 identity node unavailable"));
+    expect_standin_fuse_on();
 }
 
 /* Each Air hands over its own fuse, clock and power values. */
@@ -1924,7 +1936,7 @@ static void prepare_air_current14(bool j615, u32 mask, unsigned unit)
                     j615 ? sizeof(air15) : sizeof(air13)));
     mmio_set(T8122_LEAK_FUSE_WORD0, unit ? 0 : 0x80000000, 0);
     mmio_set(T8122_LEAK_FUSE_WORD1, unit ? 0x70 : 0x46, 0);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-fuse-leakage",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-fuse-leakage",
                            "1"));
     hset_u32("/arm-io/sgx", "gpu-se-tgt", unit ? 1421 : 1411);
     if (unit) {
@@ -2028,7 +2040,7 @@ static void prepare_25(int intent, int fault)
     CHK(fdt_setprop(dtbuf, dcp, "apple,firmware-compat", compat, sizeof(compat)));
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp", "/soc/dcp"));
     if (!intent)
-        CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu"));
+        CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu"));
 }
 static void t8122_25_calibrated(void)
 {
@@ -2363,7 +2375,7 @@ static void t31_set_segments(int count)
 
 static void prepare_t6031_27(const char *uuid)
 {
-    static const struct fixture f = {T6031, "apple,agx-t6031", "asahi,t6031-gpu", 4, 1, 65536};
+    static const struct fixture f = {T6031, "apple,agx-t6031", "aurora,t6031-gpu", 4, 1, 65536};
     /* As T6030's image: the same segment sizes and the same UAT regions */
     prepare_t6030_27(t6030_27_unknown);
     fx = f;
@@ -2375,8 +2387,8 @@ static void prepare_t6031_27(const char *uuid)
     static const char board[] = "apple,j516c\0apple,t6031\0apple,arm-platform";
     CHK(fdt_setprop(dtbuf, 0, "compatible", board, sizeof(board)));
     int chosen = fdt_path_offset(dtbuf, "/chosen");
-    CHK(fdt_delprop(dtbuf, chosen, "asahi,t6030-gpu"));
-    CHK(fdt_setprop_string(dtbuf, chosen, "asahi,t6031-gpu", "1"));
+    CHK(fdt_delprop(dtbuf, chosen, "aurora,t6030-gpu"));
+    CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t6031-gpu", "1"));
     int gpu = fdt_path_offset(dtbuf, "gpu");
     CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6031"));
     fdt64_t reg[4] = {cpu_to_fdt64(T31_ASC), cpu_to_fdt64(0x6c000), cpu_to_fdt64(T31_SGX),
@@ -2418,7 +2430,7 @@ static void prepare_t6031_27(const char *uuid)
 
 static const char *t31_image_str(const char *name)
 {
-    int node = fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-image");
+    int node = fdt_path_offset(dtbuf, "/chosen/aurora,t6031-gpu-image");
     assert(node >= 0);
     const char *s = fdt_getprop(dtbuf, node, name, NULL);
     return s ? s : "";
@@ -2426,7 +2438,7 @@ static const char *t31_image_str(const char *name)
 
 static u32 t31_identity_result(void)
 {
-    int node = fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-powered-identity"), len;
+    int node = fdt_path_offset(dtbuf, "/chosen/aurora,t6031-gpu-powered-identity"), len;
     assert(node >= 0);
     const fdt32_t *v = fdt_getprop(dtbuf, node, "probe-result", &len);
     assert(v && len == 4);
@@ -2448,7 +2460,7 @@ static void t31_run(void)
     /* Nothing of the 14.x setup: no operating points, no stand-ins, no power values */
     assert(!strcmp(t31_opps, dump_path(dtbuf, "/opp-table-gpu")));
     assert(!log_has("stand-in"));
-    assert(prop_len(dtbuf, "/soc/gpu@292400000", "asahi,t6031-gpu-standin") < 0);
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "aurora,t6031-gpu-standin") < 0);
     t31_closure_as_found();
 }
 
@@ -2492,7 +2504,11 @@ static void check_t6031_27_handoff(void)
     assert(log_has("T6031 firmware 27.2 handoff published, GPU enabled"));
 }
 
-/* As without the handoff: nothing enabled, nothing reserved, nothing marked */
+/*
+ * As without the handoff: nothing enabled, nothing marked. A refused 27.2 handoff keeps, as on
+ * T6030 and T8122, the preloaded firmware out of System RAM (here its __TEXT, unless even that
+ * failed); an image routed to the 14.x setup reserves nothing.
+ */
 static void check_t6031_27_refused(void)
 {
     const char *gpu_path = "/soc/gpu@292400000";
@@ -2501,10 +2517,59 @@ static void check_t6031_27_refused(void)
     assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") < 0);
     assert(prop_len(dtbuf, gpu_path, "apple,g16-handoff-version") < 0);
     assert(prop_len(dtbuf, gpu_path, "apple,firmware-segment-vas") < 0);
-    assert(!strcmp(t31_resv, dump_path(dtbuf, "/reserved-memory")));
+    if (log_has("T6031 27.2 handoff not published")) {
+        assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+        char text[64];
+        snprintf(text, sizeof(text), "/reserved-memory/asc-firmware@%llx",
+                 (unsigned long long)T31_TEXT);
+        assert(fdt_path_offset(dtbuf, text) >= 0 ||
+               log_has("T6031 could not reserve all of the GPU firmware memory"));
+    } else {
+        assert(!strcmp(t31_resv, dump_path(dtbuf, "/reserved-memory")));
+    }
     int len;
     const fdt32_t *compat = gpu_prop("apple,firmware-compat", &len);
     assert(!compat || (len == 12 && !fdt32_ld(compat)));
+}
+
+static void assert_node_available(int node)
+{
+    int len;
+    const char *status = fdt_getprop(dtbuf, node, "status", &len);
+    assert(!status || (len == 5 && !strcmp(status, "okay")) || (len == 3 && !strcmp(status, "ok")));
+}
+
+/* Every UAT region and preloaded firmware segment in prepare_t6031_27() is reserved with no-map. */
+static void check_t6031_27_reserved_all(void)
+{
+    assert(log_has("T6031 27.2 handoff not published"));
+    assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+    assert(!log_has("T6031 could not reserve all of the GPU firmware memory"));
+    for (size_t i = 0; i < 4; i++) {
+        char path[80];
+        int len;
+        snprintf(path, sizeof(path), "/reserved-memory/%s", t6030_27_ranges[i].node);
+        int node = fdt_path_offset(dtbuf, path);
+        CHK(node);
+        assert_node_available(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+        const fdt64_t *reg = fdt_getprop(dtbuf, node, "reg", &len);
+        assert(reg && len == 16 && fdt64_ld(reg) == t6030_27_ranges[i].base &&
+               fdt64_ld(reg + 1) == t6030_27_ranges[i].size);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(t31_seg); i++) {
+        char path[80];
+        int len;
+        snprintf(path, sizeof(path), "/reserved-memory/asc-firmware@%llx",
+                 (unsigned long long)t31_seg[i].phys);
+        int node = fdt_path_offset(dtbuf, path);
+        CHK(node);
+        assert_node_available(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+        const fdt64_t *reg = fdt_getprop(dtbuf, node, "reg", &len);
+        assert(reg && len == 16 && fdt64_ld(reg) == t31_seg[i].phys &&
+               fdt64_ld(reg + 1) == ALIGN_UP((u64)t31_seg[i].size, SZ_16K));
+    }
 }
 
 static void t6031_27_handoff(void)
@@ -2630,6 +2695,7 @@ static void t6031_27_identity_mismatch(void)
     mmio_set(T31_SGX + 0xd04000, 0x07031100, 0);
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(t31_identity_result() == T8122_ID_MISMATCH);
     assert(log_has("handoff not published, GPU left disabled"));
 }
@@ -2640,6 +2706,7 @@ static void t6031_27_identity_fault(void)
     mmio_set(T31_SGX + 0xe01504, 0, 1);
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(t31_identity_result() == T8122_ID_READ_FAULT);
 }
 
@@ -2649,6 +2716,7 @@ static void t6031_27_coredump_absent(void)
     hdel(T31_NUB, "coredump-copy-buffer");
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(log_has("coredump-copy-buffer absent, GPU left disabled"));
 }
 
@@ -2659,6 +2727,7 @@ static void t6031_27_other_mailbox(void)
                            "apple,asc-mailbox-v4"));
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(log_has("not an AGX ASC mailbox"));
 }
 
@@ -2670,6 +2739,7 @@ static void t6031_27_dt_window(void)
     CHK(fdt_setprop(dtbuf, fdt_path_offset(dtbuf, "gpu"), "reg", reg, sizeof(reg)));
     t31_run();
     check_t6031_27_refused();
+    check_t6031_27_reserved_all();
     assert(log_has("do not match ADT"));
 }
 
@@ -2677,11 +2747,11 @@ static void t6031_27_dt_window(void)
 static void t6031_27_not_armed(void)
 {
     prepare_t6031_27(t6031_27_b000);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t6031-gpu", "0"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6031-gpu", "0"));
     t31_run();
     check_t6031_27_refused();
     assert(!pmgr_enables && !trace_len);
-    assert(fdt_path_offset(dtbuf, "/chosen/asahi,t6031-gpu-image") < 0);
+    assert(fdt_path_offset(dtbuf, "/chosen/aurora,t6031-gpu-image") < 0);
 }
 
 /* A handoff that does not fit in the device tree leaves it as it was, and boots */
@@ -2693,6 +2763,50 @@ static void t6031_27_small_dt(void)
     t31_run();
     check_t6031_27_refused();
     assert(log_has("handoff not published, GPU left disabled"));
+}
+
+/*
+ * A fully-described 27.2 fixture that is deliberately refused must disable an initially enabled
+ * GPU node and reserve every expected UAT and firmware range with no incomplete-reservation log.
+ */
+static void t6031_27_refused_reserves_all(void)
+{
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "status", "okay"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,asc-mailbox-v4"));
+    t31_run();
+    check_t6031_27_refused();
+    check_t6031_27_reserved_all();
+}
+
+/*
+ * When fallback reservation fails (here because /reserved-memory is absent), the refusal logs the
+ * incomplete reservation, still disables the GPU node cleanly, and does not stop the boot.
+ */
+static void t6031_27_refused_reserve_failure(void)
+{
+    const char *gpu_path = "/soc/gpu@292400000";
+    prepare_t6031_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "status", "okay"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                           "apple,asc-mailbox-v4"));
+    CHK(fdt_del_node(dtbuf, fdt_path_offset(dtbuf, "/reserved-memory")));
+    t31_opps = dump_path(dtbuf, "/opp-table-gpu");
+    assert(run() == 0);
+    assert(!strcmp(t31_opps, dump_path(dtbuf, "/opp-table-gpu")));
+    assert(!log_has("stand-in"));
+    assert(prop_len(dtbuf, gpu_path, "aurora,t6031-gpu-standin") < 0);
+    t31_closure_as_found();
+    assert(!strcmp(status_of(dtbuf, gpu_path), "disabled"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,g16-handoff-version") < 0);
+    assert(prop_len(dtbuf, gpu_path, "apple,firmware-segment-vas") < 0);
+    assert(log_has("T6031 27.2 handoff not published"));
+    assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+    assert(log_has("not reserved (no /reserved-memory)"));
+    assert(log_has("T6031 could not reserve all of the GPU firmware memory"));
 }
 
 /*
@@ -2805,7 +2919,7 @@ static void t6030_27_unlisted_board_default(void)
     prepare_t6030_27(t6030_27_b000);
     static const char compat[] = "apple,j999s\0apple,t6030";
     CHK(fdt_setprop(dtbuf, 0, "compatible", compat, sizeof(compat)));
-    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t6030-gpu"));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6030-gpu"));
     assert(run() == 0);
     check_t6030_27_handoff();
 }
@@ -2813,7 +2927,7 @@ static void t6030_27_unlisted_board_default(void)
 static void t6030_27_owner_disabled(void)
 {
     prepare_t6030_27(t6030_27_b000);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t6030-gpu", "0"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6030-gpu", "0"));
     assert(run() == 0);
     check_t6030_27_reserve_only();
     assert(!pmgr_enables && !pmgr_disables);
@@ -2823,7 +2937,7 @@ static void t6030_27_config_lost(void)
 {
     /* Listed board after dt_drop_m3_graphics(): switch absent and config lost keeps GPU off. */
     prepare_t6030_27(t6030_27_b000);
-    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t6030-gpu"));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6030-gpu"));
     mock_config_lost = true;
     assert(run() == 0);
     check_t6030_27_reserve_only();
@@ -2959,15 +3073,15 @@ static void t8122_27_names(void)
 }
 static void t8122_27_identity(void)
 {
-    /* chosen.asahi,t8122-gpu-power-diag=1: the bounded identity read, then power off again. */
+    /* chosen.aurora,t8122-gpu-power-diag=1: the bounded identity read, then power off again. */
     prepare_27(0x10, 0, T27_RO_SIZE, 0, 3);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-power-diag",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-power-diag",
                            "1"));
     run();
     assert(gpu_u32("apple,m3-handoff-version") == 2);
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
-    int n = fdt_path_offset(dtbuf, "/chosen/asahi,t8122-gpu-powered-identity"), len;
+    int n = fdt_path_offset(dtbuf, "/chosen/aurora,t8122-gpu-powered-identity"), len;
     assert(n >= 0);
     const fdt32_t *v = fdt_getprop(dtbuf, n, "probe-result", &len);
     assert(v && len == 4 && fdt32_ld(v) == T8122_ID_PASS);
@@ -2979,7 +3093,7 @@ static void t8122_27_identity(void)
 static void t8122_27_diag_release_failure(void)
 {
     prepare_27(0x10, 0, T27_RO_SIZE, 0, 3);
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-power-diag",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-power-diag",
                            "1"));
     pmgr_off_after_release = 0;
     assert(run() == GPU26_ERR_FATAL);
@@ -3003,7 +3117,7 @@ static void t8122_27_no_identity(void)
     /* Without the switch: no identity node and the GPU is never powered. */
     prepare_27(0x10, 0, T27_RO_SIZE, 0, 3);
     run();
-    assert(fdt_path_offset(dtbuf, "/chosen/asahi,t8122-gpu-powered-identity") < 0);
+    assert(fdt_path_offset(dtbuf, "/chosen/aurora,t8122-gpu-powered-identity") < 0);
     assert(!pmgr_enables && !pmgr_disables);
 }
 /*
@@ -3046,7 +3160,7 @@ static void t27_start_refused(void)
     assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,coredump-copy-buffer") < 0);
     assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,gpu-power-model") < 0);
     assert(t27_no_auto_pm() < 0);
-    assert(fdt_path_offset(dtbuf, "/chosen/asahi,t8122-gpu-powered-identity") < 0);
+    assert(fdt_path_offset(dtbuf, "/chosen/aurora,t8122-gpu-powered-identity") < 0);
     assert(log_has("handoff version 2 published, GPU left disabled"));
 }
 static void t8122_27_start(void)
@@ -3157,9 +3271,9 @@ static void t8122_27_start_other_mailbox(void)
 }
 static void t8122_27_start_owner_off(void)
 {
-    /* chosen.asahi,t8122-gpu unset (an owner's 0): the calibration refuses before power-on. */
+    /* chosen.aurora,t8122-gpu unset (an owner's 0): the calibration refuses before power-on. */
     prepare_27_start();
-    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu"));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu"));
     t27_start_refused();
     assert(log_has("calibration from this Mac's ADT failed"));
     assert(!pmgr_enables);
@@ -3174,13 +3288,13 @@ static void t8122_27_start_identity_mismatch(void)
 static void t8122_27_restore_failure(void)
 {
     prepare_27_start();
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-power-diag",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-power-diag",
                            "1"));
     pmgr_off_after_release = 0;
     assert(run() == GPU26_ERR_FATAL);
     assert(pmgr_enables == 1 && pmgr_disables == 1);
     assert(!log_has("skipping probe"));
-    assert(fdt_path_offset(dtbuf, "/chosen/asahi,t8122-gpu-powered-identity") < 0);
+    assert(fdt_path_offset(dtbuf, "/chosen/aurora,t8122-gpu-powered-identity") < 0);
     assert(!gpu_prop("apple,m3-handoff-version", NULL));
 }
 
@@ -3231,10 +3345,10 @@ static void g14s_27_pmp_domain(void)
 #endif
 static void t8122_27_start_refused_diag(void)
 {
-    /* A refused start keeps chosen.asahi,t8122-gpu-power-diag=1 as before. */
+    /* A refused start keeps chosen.aurora,t8122-gpu-power-diag=1 as before. */
     prepare_27_start();
     CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"), "power-domains"));
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "asahi,t8122-gpu-power-diag",
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-power-diag",
                            "1"));
     run();
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
@@ -3795,11 +3909,21 @@ static void t8142_stage1_opp_sram_overflow(void)
 /* ---------- T8140 (A18 Pro, G17P): both roles' __DATA as gpu-fw-data ---------- */
 
 /* The J700's sgx data regions, from its ADT: gfx-data, then gfx1-data right after it. */
-#define T8140_GFX_DATA       0x10001d7c000UL
-#define T8140_GFX_DATA_SIZE  0x134000UL
-#define T8140_GFX1_DATA      (T8140_GFX_DATA + T8140_GFX_DATA_SIZE)
-#define T8140_GFX1_DATA_SIZE 0x12c000UL
-#define T8140_GPU            "/soc/gpu@482600000"
+#define T8140_GFX_DATA             0x10001d7c000UL
+#define T8140_GFX_DATA_SIZE        0x134000UL
+#define T8140_GFX1_DATA            (T8140_GFX_DATA + T8140_GFX_DATA_SIZE)
+#define T8140_GFX1_DATA_SIZE       0x12c000UL
+/* The J700's 27.2 sgx data layout: each role's __DATA followed by its __DATA_SHARED_RO. */
+#define T8140_272_GFX_DATA         0x10001d2c000UL
+#define T8140_272_GFX_DATA_SIZE    0xc0000UL
+#define T8140_272_GFX_RO           (T8140_272_GFX_DATA + T8140_272_GFX_DATA_SIZE)
+#define T8140_272_GFX_RO_SIZE      0x8000UL
+#define T8140_272_GFX1_DATA        (T8140_272_GFX_RO + T8140_272_GFX_RO_SIZE)
+#define T8140_272_GFX1_DATA_SIZE   0xb8000UL
+#define T8140_272_GFX1_RO          (T8140_272_GFX1_DATA + T8140_272_GFX1_DATA_SIZE)
+#define T8140_272_GFX1_RO_SIZE     0x8000UL
+#define T8140_272_SPAN_SIZE        (T8140_272_GFX1_RO + T8140_272_GFX1_RO_SIZE - T8140_272_GFX_DATA)
+#define T8140_GPU                  "/soc/gpu@482600000"
 
 enum t8140_case {
     T8140_CONTIGUOUS,
@@ -3807,6 +3931,11 @@ enum t8140_case {
     T8140_NO_GFX1,     /* the ADT has no gfx1-data */
     T8140_ON_RESERVED, /* another enabled reserved-memory node covers part of the span */
     T8140_UNALIGNED,   /* gfx-data-size not a multiple of 16 KiB */
+    T8140_SHARED_RO,   /* 27.2: gfx-data, gfx-data-shared-ro, gfx1-data, gfx1-data-shared-ro */
+    T8140_SHARED_RO_APART,      /* gap between gfx-data-shared-ro and gfx1-data */
+    T8140_SHARED_RO_NO_GFX1_RO, /* gfx1-data-shared-ro missing/zero */
+    T8140_SHARED_RO_UNALIGNED,  /* gfx-data-shared-ro-size not a multiple of 16 KiB */
+    T8140_SHARED_RO_ON_RESERVED, /* neighbour overlaps gfx1-data-shared-ro */
 };
 
 static void t8140_setup(enum t8140_case c, bool fw_data_node)
@@ -3844,18 +3973,38 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
         snprintf(prop, sizeof(prop), "%s-size", regions[i].name);
         hset_u64(sgx, strdup(prop), regions[i].size);
     }
-    hset_u64(sgx, "gfx-data-base", T8140_GFX_DATA);
-    hset_u64(sgx, "gfx-data-size",
-             c == T8140_UNALIGNED ? T8140_GFX_DATA_SIZE + 0x1000 : T8140_GFX_DATA_SIZE);
-    if (c != T8140_NO_GFX1) {
-        hset_u64(sgx, "gfx1-data-base", T8140_GFX1_DATA + (c == T8140_APART ? 0x4000 : 0));
-        hset_u64(sgx, "gfx1-data-size", T8140_GFX1_DATA_SIZE);
+    bool shared_ro = c >= T8140_SHARED_RO;
+    if (shared_ro) {
+        hset_u64(sgx, "gfx-data-base", T8140_272_GFX_DATA);
+        hset_u64(sgx, "gfx-data-size", T8140_272_GFX_DATA_SIZE);
+        hset_u64(sgx, "gfx-data-shared-ro-base", T8140_272_GFX_RO);
+        hset_u64(sgx, "gfx-data-shared-ro-size",
+                 c == T8140_SHARED_RO_UNALIGNED ? T8140_272_GFX_RO_SIZE + 0x1000
+                                                : T8140_272_GFX_RO_SIZE);
+        u64 gfx1_base = T8140_272_GFX1_DATA + (c == T8140_SHARED_RO_APART ? 0x4000 : 0);
+        hset_u64(sgx, "gfx1-data-base", gfx1_base);
+        hset_u64(sgx, "gfx1-data-size", T8140_272_GFX1_DATA_SIZE);
+        if (c == T8140_SHARED_RO_NO_GFX1_RO) {
+            hset_u64(sgx, "gfx1-data-shared-ro-base", 0);
+            hset_u64(sgx, "gfx1-data-shared-ro-size", 0);
+        } else {
+            hset_u64(sgx, "gfx1-data-shared-ro-base", gfx1_base + T8140_272_GFX1_DATA_SIZE);
+            hset_u64(sgx, "gfx1-data-shared-ro-size", T8140_272_GFX1_RO_SIZE);
+        }
+    } else {
+        hset_u64(sgx, "gfx-data-base", T8140_GFX_DATA);
+        hset_u64(sgx, "gfx-data-size",
+                 c == T8140_UNALIGNED ? T8140_GFX_DATA_SIZE + 0x1000 : T8140_GFX_DATA_SIZE);
+        if (c != T8140_NO_GFX1) {
+            hset_u64(sgx, "gfx1-data-base", T8140_GFX1_DATA + (c == T8140_APART ? 0x4000 : 0));
+            hset_u64(sgx, "gfx1-data-size", T8140_GFX1_DATA_SIZE);
+        }
+        /* 26A428 has no __DATA_SHARED_RO on T8140: the ADT carries the properties as zero */
+        hset_u64(sgx, "gfx-data-shared-ro-base", 0);
+        hset_u64(sgx, "gfx-data-shared-ro-size", 0);
+        hset_u64(sgx, "gfx1-data-shared-ro-base", 0);
+        hset_u64(sgx, "gfx1-data-shared-ro-size", 0);
     }
-    /* 26A428 has no __DATA_SHARED_RO on T8140: the ADT carries the properties as zero */
-    hset_u64(sgx, "gfx-data-shared-ro-base", 0);
-    hset_u64(sgx, "gfx-data-shared-ro-size", 0);
-    hset_u64(sgx, "gfx1-data-shared-ro-base", 0);
-    hset_u64(sgx, "gfx1-data-shared-ro-size", 0);
 
     void *dt = dtbuf;
     CHK(fdt_create_empty_tree(dt, sizeof(dtbuf)));
@@ -3885,9 +4034,12 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
     for (size_t i = 0; i < ARRAY_SIZE(nodes); i++)
         add_resv(dt, resv, nodes[i], 0x50 + i);
     /* The video codec's firmware ends where gfx-data starts, the next region starts after gfx1 */
-    static const u64 neighbours[][2] = {
-        {0x10001c4c000UL, T8140_GFX_DATA - 0x10001c4c000UL},
-        {T8140_GFX1_DATA + T8140_GFX1_DATA_SIZE, 0x4000},
+    u64 span_start = shared_ro ? T8140_272_GFX_DATA : T8140_GFX_DATA;
+    u64 span_end = shared_ro ? (T8140_272_GFX_DATA + T8140_272_SPAN_SIZE)
+                             : (T8140_GFX1_DATA + T8140_GFX1_DATA_SIZE);
+    const u64 neighbours[][2] = {
+        {0x10001c4c000UL, span_start - 0x10001c4c000UL},
+        {span_end, 0x4000},
     };
     for (size_t i = 0; i < ARRAY_SIZE(neighbours); i++) {
         char name[48];
@@ -3895,7 +4047,8 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
         int n = fdt_add_subnode(dt, resv, name);
         CHK(n);
         fdt64_t reg[2];
-        fdt64_st(&reg[0], neighbours[i][0] - (c == T8140_ON_RESERVED && i ? 0x4000 : 0));
+        bool overlap = (c == T8140_ON_RESERVED || c == T8140_SHARED_RO_ON_RESERVED) && i;
+        fdt64_st(&reg[0], neighbours[i][0] - (overlap ? 0x4000 : 0));
         fdt64_st(&reg[1], neighbours[i][1]);
         CHK(fdt_setprop(dt, n, "reg", reg, sizeof(reg)));
         CHK(fdt_setprop(dt, n, "no-map", NULL, 0));
@@ -3979,6 +4132,44 @@ static void t8140_no_fw_data_node(void)
     assert(fdt_path_offset(dtbuf, "/reserved-memory/gpu-fw-data") < 0);
     assert(!log_has("gpu-fw-data"));
 }
+
+/* 27.2: both roles' __DATA and contiguous __DATA_SHARED_RO tails span one gpu-fw-data region. */
+static void t8140_fw_data_shared_ro(void)
+{
+    t8140_setup(T8140_SHARED_RO, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8140));
+    t8140_expect_gpu_on();
+    u64 base, size;
+    t8142_reg("/reserved-memory/gpu-fw-data", &base, &size);
+    assert(base == T8140_272_GFX_DATA && size == T8140_272_SPAN_SIZE);
+    assert(size == 0x188000UL);
+    assert(!strcmp(status_of(dtbuf, "/reserved-memory/gpu-fw-data"), "okay"));
+    assert(prop_len(dtbuf, "/reserved-memory/gpu-fw-data", "no-map") == 0);
+}
+
+static void t8140_fw_data_shared_ro_apart(void)
+{
+    t8140_setup(T8140_SHARED_RO_APART, true);
+    t8140_expect_no_fw_data("firmware data segments are not contiguous");
+}
+
+static void t8140_fw_data_shared_ro_no_gfx1_ro(void)
+{
+    t8140_setup(T8140_SHARED_RO_NO_GFX1_RO, true);
+    t8140_expect_no_fw_data("firmware data segments are not contiguous");
+}
+
+static void t8140_fw_data_shared_ro_unaligned(void)
+{
+    t8140_setup(T8140_SHARED_RO_UNALIGNED, true);
+    t8140_expect_no_fw_data("firmware data segments are not contiguous");
+}
+
+static void t8140_fw_data_shared_ro_on_reserved(void)
+{
+    t8140_setup(T8140_SHARED_RO_ON_RESERVED, true);
+    t8140_expect_no_fw_data("overlaps /reserved-memory/asc-firmware@");
+}
 #endif
 
 static const struct {
@@ -4021,6 +4212,8 @@ static const struct {
     {"t6031-27-dt-window", t6031_27_dt_window},
     {"t6031-27-not-armed", t6031_27_not_armed},
     {"t6031-27-small-dt", t6031_27_small_dt},
+    {"t6031-27-refused-reserves-all", t6031_27_refused_reserves_all},
+    {"t6031-27-refused-reserve-failure", t6031_27_refused_reserve_failure},
     {"t6031-14-image", t6031_14_image},
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},
@@ -4061,6 +4254,9 @@ static const struct {
 #endif
     {"t6030-dry", t6030_dry},
     {"t6030-armed", t6030_armed},
+#ifdef G15_NEW
+    {"t6030-fw-reserved", t6030_fw_reserved},
+#endif
     {"t6030-unknown-fw", t6030_unknown_fw},
     {"t6030-wrong-id", t6030_wrong_id},
     {"t6030-core-mask", t6030_core_mask},
@@ -4160,6 +4356,11 @@ static const struct {
     {"t8140-fw-data-on-reserved", t8140_fw_data_on_reserved},
     {"t8140-fw-data-unaligned", t8140_fw_data_unaligned},
     {"t8140-no-fw-data-node", t8140_no_fw_data_node},
+    {"t8140-fw-data-shared-ro", t8140_fw_data_shared_ro},
+    {"t8140-fw-data-shared-ro-apart", t8140_fw_data_shared_ro_apart},
+    {"t8140-fw-data-shared-ro-no-gfx1-ro", t8140_fw_data_shared_ro_no_gfx1_ro},
+    {"t8140-fw-data-shared-ro-unaligned", t8140_fw_data_shared_ro_unaligned},
+    {"t8140-fw-data-shared-ro-on-reserved", t8140_fw_data_shared_ro_on_reserved},
 #endif
 };
 

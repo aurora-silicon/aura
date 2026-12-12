@@ -15,7 +15,8 @@
 #include "string.h"
 #include "utils.h"
 
-#define PMGR_PATH "/arm-io/pmgr"
+#define PMGR_PATH       "/arm-io/pmgr"
+#define PMGR_CHILD_PATH "/arm-io/pmgr-child"
 
 struct s2r_place {
     const char *what;
@@ -226,6 +227,11 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
     int node = adt_path_offset_trace(adt, PMGR_PATH, path);
     if (node < 0)
         return -1;
+    if (adt_is_compatible(adt, node, "pmgr2,arch")) {
+        node = adt_path_offset_trace(adt, PMGR_CHILD_PATH, path);
+        if (node < 0)
+            return -1;
+    }
     const u32 *ps = adt_getprop(adt, node, "ps-regs", &len);
     if (!ps || !len)
         ps = adt_getprop(adt, node, "ps-groups", &len);
@@ -256,7 +262,16 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
             u64 a, s;
             if (adt_get_reg(adt, path, "reg", i, &a, &s) < 0 || a != want || i == ps_idx)
                 continue;
-            if (pl->size ? s == pl->size : s >= S2R_CLKGEN_MIN)
+            bool size_ok = pl->size ? s == pl->size : s >= S2R_CLKGEN_MIN;
+            /*
+             * T8152 PMGR2 grows soc_ps to 0x1c000 and shrinks aon_pst to a single 0x4000 page.
+             */
+            if (!size_ok && pl->field == offsetof(struct s2r_soc, soc_ps) && s >= pl->size &&
+                !(s & 0x3fff))
+                size_ok = true;
+            if (!size_ok && pl->field == offsetof(struct s2r_soc, aon_pst) && s == 0x4000)
+                size_ok = true;
+            if (size_ok)
                 *blk = (struct s2r_blk){a, s};
         }
         /* T8142's clock block is 0x3c000 long, short of the known DCS and mux pages: it is

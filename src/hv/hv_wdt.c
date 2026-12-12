@@ -2,6 +2,7 @@
 
 #include "hv.h"
 #include "adt.h"
+#include "memory.h"
 #include "smp.h"
 #include "string.h"
 #include "uart.h"
@@ -70,6 +71,11 @@ void hv_wdt_bark(void)
     }
 
     uart_puts("Attempting to enter proxy");
+
+    /* T6031 secondaries reset with the MMU off; the boot CPU keeps its tables live while
+     * the watchdog runs. uartproxy_run() refuses a secondary without M and C. */
+    if (!mmu_coherent())
+        mmu_init_secondary_local();
 
     struct uartproxy_msg_start start = {
         .reason = START_HV,

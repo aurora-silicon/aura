@@ -156,6 +156,9 @@ bool ctxr_exec_confined(void)
     }
     memcpy(probe, probe_insns, sizeof(probe_insns));
     dc_cvau_range(probe, sizeof(probe_insns));
+#ifdef ESP_STAGE2
+    sysop("dsb ish");
+#endif
     ic_ivau_range(probe, sizeof(probe_insns));
     sysop("dsb ish");
     sysop("isb");
@@ -228,6 +231,11 @@ static void ctxr_exec_check_expected(bool confined)
                chip_id);
     else if (!confined && expected)
         printf("CTXR exec: chip 0x%x is in data/execute-window.json but not confined\n", chip_id);
+}
+
+bool ctxr_exec_expected(void)
+{
+    return execute_window_expected(chip_id);
 }
 
 /*

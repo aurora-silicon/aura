@@ -194,6 +194,21 @@ int main(void)
     assert(dcp_shutdown(&dcp, true) == 0 && slept && resets == 0);
     assert(released == 1 && darts == 2 && iovads == 1 && freed == 2);
     dcp_power_inherited = false;
+
+    /* Desktop M2 primary DCP (DISP0_CPU0) with DPTX does not wake from RTKit sleep
+     * on os-fw 13.5, so quiesce it instead of sleeping and resetting. */
+    reset(0, 0, true);
+    dcp.dptx_ep = (void *)1;
+    assert(dcp_shutdown(&dcp, true) == 0 && quiesced && !slept && resets == 0);
+    assert(released == 1 && darts == 2 && iovads == 1 && freed == 2);
+
+    /* External DCPs with DPTX (e.g. DISPEXT_CPU0) still take the sleep + reset path. */
+    reset(0, 0, true);
+    dcp.dptx_ep = (void *)1;
+    strcpy(dcp_pmgr_dev, "DISPEXT_CPU0");
+    assert(dcp_shutdown(&dcp, true) == 0 && slept && !quiesced && resets == 1);
+    assert(released == 1 && darts == 2 && iovads == 1 && freed == 2);
+    strcpy(dcp_pmgr_dev, "DISP0_CPU0");
     return 0;
 }
 '''
