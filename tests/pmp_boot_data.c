@@ -699,12 +699,12 @@ int main(void)
     // The flag must not change the size estimate or the bytes copied.
     props[0].size |= 0x80000000U;
     pmp = setup(tree, T6041, true, "disabled");
-    size_t need = 9 * sizeof(struct fdt_property) + 2 * 8 + 6 * 4 + 8 +
+    size_t need = 10 * sizeof(struct fdt_property) + 2 * 8 + 6 * 4 + 8 + 8 +
                   sizeof("apple,tunable-soc-device") + sizeof("apple,tunable-ptd-range") +
                   sizeof("apple,board-id") + sizeof("apple,dram-vendor-id") +
                   sizeof("apple,dram-capacity") + sizeof("apple,dram-channel-disable") +
                   sizeof("apple,pmc-msg-disabled") + sizeof("apple,soc-chip-variant") +
-                  sizeof("status");
+                  sizeof("apple,sram-keep") + sizeof("status");
     assert(pmp_alias_space(2) == need);
     assert(!fdt_pack(dt));
     int packed = fdt_totalsize(dt);
@@ -724,6 +724,33 @@ int main(void)
     assert(!dt_set_pmp() && !adt_reads);
     t6050_cases();
     t6050_sram_keep_cases();
+    /*
+     * Alias path (e.g. T6020): publishes apple,sram-keep when the DT node's first reg matches an
+     * ADT PMP window.
+     */
+    {
+        pmp = setup(tree, T6041, true, "disabled");
+        fdt64_t reg[4] = {cpu_to_fdt64(0x284500000), cpu_to_fdt64(0x100000),
+                          cpu_to_fdt64(0x284e00000), cpu_to_fdt64(0x4000)};
+        assert(!fdt_setprop_u32(dt, 0, "#address-cells", 2));
+        assert(!fdt_setprop_u32(dt, 0, "#size-cells", 2));
+        int soc = fdt_path_offset(dt, "/soc");
+        assert(!fdt_setprop_u32(dt, soc, "#address-cells", 2));
+        assert(!fdt_setprop_u32(dt, soc, "#size-cells", 2));
+        assert(!fdt_setprop_empty(dt, soc, "ranges"));
+        pmp = fdt_path_offset(dt, "pmp");
+        assert(!fdt_setprop(dt, pmp, "reg", reg, sizeof(reg)));
+        arm_io_child_count = ARRAY_SIZE(arm_io_children);
+        window_size = 0x100000;
+        segment_names = "__TEXT;__DATA;__ETEXT";
+        segment_names_len = sizeof("__TEXT;__DATA;__ETEXT");
+        segment_count = 3;
+        pmp_segments[0][1].phys = 0x284500000 + 0x58000;
+        pmp_segments[0][1].size = 0xa4000;
+        assert(!dt_set_pmp());
+        check_data(fdt_path_offset(dt, "pmp"), "okay");
+        check_sram_keep("/soc/pmp@1000", 0x58000, 0xa4000);
+    }
     puts("PMP boot data: T6000/T8112 aliases, status, byte order, missing/malformed ADT, FDT "
          "capacity, other-SoC regression, T6050 pmp0 pairing by window and SRAM keep property handoff PASS");
 }
