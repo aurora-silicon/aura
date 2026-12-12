@@ -698,6 +698,16 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = -1;
 #endif
             break;
+        case P_HV_WINDOWS_GPU_T6000_HANDOFF:
+#ifdef AURA_WINDOWS
+        {
+            extern int kboot_gpu_windows_t6000(void);
+            reply->retval = (u64)(s64)kboot_gpu_windows_t6000();
+        }
+#else
+            reply->retval = -1;
+#endif
+            break;
         case P_HV_WINDOWS_CAPS2:
             /*
              * Read-only.  'AWI2' and feature bits, so P_HV_WINDOWS_CAPS keeps its ABI 1 value
