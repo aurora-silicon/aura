@@ -20,21 +20,49 @@ For a plain boot using an existing trace manifest, set these build overrides:
 This suppresses instrumentation and aura's timed-wake/stop settings. It does not
 establish that full macOS sleep or wake works.
 
-A GPU trace has no host to set it up either, so its build sets the GPU tracer's
-knobs (`src/sptm_virt_gpu.c`) along with the trace mask: for example
-`-DSPTM_VIRT_ESP_TRACE=0x40 -DSPTM_VIRT_GPU_STOP_SECS=<s> -DSPTM_VIRT_GPU_PRINT_MAX=200`
-parks in the proxy `<s>` seconds after the first GPU access, and the host then
-reads the ring over the debug link. `SPTM_VIRT_GPU_STOP_BOOT_SECS`, `_STOP_MSG`,
-`_RING_MIB` and `_PMP` are the build's versions of the other `AURA_GPU_*` settings.
-`-DSPTM_VIRT_GPU_HOP_PAGES` hooks only the GPU pages its driver uses at run time
-(and not the PMP); hooking the whole GPU window can fault XNU's boot.
-`-DSPTM_VIRT_GPU_PARK_ARM_SECS=<a> -DSPTM_VIRT_GPU_PARK_KICKS=<n>` parks at the
-`<n>`-th kick on an app's queue rings instead, which are the rings configured
-`<a>` seconds or more after the first GPU access (the ring ids differ from boot
-to boot); the time park stays as a fallback. With
-`-DSPTM_VIRT_GPU_PARK_BURST=<b>` the park comes at kick `<n>` of the app's
-`<b>`-th burst: a quiet gap of `SPTM_VIRT_GPU_PARK_GAP_MS` (1500) ends a burst,
-and only bursts of `SPTM_VIRT_GPU_PARK_BIG` (100) kicks or more count.
+### GPU trace settings
+
+An ESP boot takes its trace settings from `EXTRA_CFLAGS`. For example,
+`-DSPTM_VIRT_ESP_TRACE=0x40 -DSPTM_VIRT_GPU_STOP_SECS=260 -DSPTM_VIRT_GPU_PRINT_MAX=200`
+parks on the first GPU access at least 260 seconds after the initial access.
+`SPTM_VIRT_GPU_STOP_BOOT_SECS`, `_STOP_MSG`, `_RING_MIB` and `_PMP` correspond
+to the host's `AURA_GPU_*` settings. The default GPU ring is 64 MiB and falls
+back to 16 MiB if the allocation fails. The bounded ANE trace retains its own
+16 MiB setting.
+
+The full GPU window can include DART setup traffic and fault XNU at boot.
+To trace selected pages, pass a comma-separated list of 16 KiB-aligned
+offsets from `sgx` reg 0 in `SPTM_VIRT_GPU_HOP_PAGES`. An optional
+`SPTM_VIRT_GPU_ASC_PAGE` names the offset from each GPU ASC's reg 0.
+PMP hooks default off in this mode. The limit is ten ranges, including
+both ASCs when requested and three PMP ranges if enabled.
+
+Queue decoding is opt-in. Only the T6050 host-port format has been tested.
+`SPTM_VIRT_GPU_HOST_PORT` gives the offset of the tag in `sgx` reg 0.
+The tag and the following payload must both lie in a hooked window.
+Without this option the tracer records raw accesses and skips queue decoding.
+These extra flags select the pages and port observed on the T6050 workload.
+
+```text
+-DSPTM_VIRT_GPU_HOP_PAGES=0x4000,0x20000,0xd04000,0xd10000,0xe80000
+-DSPTM_VIRT_GPU_ASC_PAGE=0x8000
+-DSPTM_VIRT_GPU_HOST_PORT=0x4090
+```
+
+With that decoder enabled, `-DSPTM_VIRT_GPU_PARK_ARM_SECS=170` counts
+kicks on rings configured at least 170 seconds after the first GPU access.
+Add `-DSPTM_VIRT_GPU_PARK_KICKS=170` to park on their 170th kick. With
+`-DSPTM_VIRT_GPU_PARK_BURST=2`, the same count applies within the second
+large burst. A quiet gap of `SPTM_VIRT_GPU_PARK_GAP_MS` (1500 ms) ends
+a burst. The trigger must be at least `SPTM_VIRT_GPU_PARK_BIG` (100), the
+minimum number of kicks in a large burst. The time park remains a fallback.
+
+After the park, check the held-core mask before reading memory.
+`proxyclient/tools/sptm_guest_session.sh` dumps the raw ring in slot
+order with the record count, write head and retained prefix in the metadata.
+The record layout and wrap calculation are next to `struct gpu_rec` in
+`src/sptm_virt_gpu.c`. The separate queue table holds up to 768 distinct
+tag and payload pairs, in the order first seen.
 
 ## Bundle
 

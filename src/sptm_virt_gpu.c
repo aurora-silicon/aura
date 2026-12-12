@@ -39,8 +39,9 @@ struct gpu_rec {
 };
 
 /*
- * For the host, after the park. Record i is in slot i while i < sptm_virt_gpu_keep (the GPU's
- * boot, with the firmware's init messages); later records wrap in the slots after those.
+ * After the park, read min(head, nrec) little-endian 32-byte records at *ring. head is the
+ * number written. Read the first min(keep, head) in place, then the records numbered
+ * max(keep, head - (nrec - keep)) through head - 1 in slot keep + (i - keep) % (nrec - keep).
  */
 struct gpu_rec *sptm_virt_gpu_ring;
 u64 sptm_virt_gpu_nrec;
@@ -80,6 +81,18 @@ u64 sptm_virt_gpu_keep = GPU_RING_KEEP;
 #endif
 #ifndef SPTM_VIRT_GPU_RING_MIB
 #define SPTM_VIRT_GPU_RING_MIB 64 /* a steady stream of kicks fills 16 MiB in seconds */
+#endif
+#if defined(SPTM_VIRT_GPU_ASC_PAGE) && !defined(SPTM_VIRT_GPU_HOP_PAGES)
+#error "SPTM_VIRT_GPU_ASC_PAGE requires SPTM_VIRT_GPU_HOP_PAGES"
+#endif
+#if SPTM_VIRT_GPU_PARK_KICKS && !defined(SPTM_VIRT_GPU_HOST_PORT)
+#error "Kick parking requires the T6050 tag offset in SPTM_VIRT_GPU_HOST_PORT"
+#endif
+#if SPTM_VIRT_GPU_PARK_KICKS && !SPTM_VIRT_GPU_PARK_ARM_SECS
+#error "Kick parking requires SPTM_VIRT_GPU_PARK_ARM_SECS"
+#endif
+#if SPTM_VIRT_GPU_PARK_BURST && SPTM_VIRT_GPU_PARK_KICKS < SPTM_VIRT_GPU_PARK_BIG
+#error "A burst must have reached SPTM_VIRT_GPU_PARK_BIG before it can trigger a park"
 #endif
 #ifndef SPTM_VIRT_GPU_PMP
 #ifdef SPTM_VIRT_GPU_HOP_PAGES
@@ -128,9 +141,9 @@ static int gpu_nranges;
 static u64 gpu_sgx; /* sgx reg 0: offsets print relative to it */
 
 /*
- * Distinct host-port queue configurations (a tag written to sgx +0x4090, then a payload naming an
- * engine at +0x4098), in the order first seen: kept apart from the ring, which wraps long before a
- * park.
+ * T6050 encoding, enabled only for an explicitly named host port. Read nconfigs little-endian
+ * 24-byte entries at *configs in first-seen order (counter, tag, payload). Unlike the ring this
+ * table stops at GPU_CONFIG_MAX distinct pairs. Keep it off the boot stacks' .bss budget.
  */
 #ifndef GPU_CONFIG_MAX
 #define GPU_CONFIG_MAX 768
@@ -138,9 +151,12 @@ static u64 gpu_sgx; /* sgx reg 0: offsets print relative to it */
 struct gpu_config {
     u64 t, tag, payload;
 };
-struct gpu_config sptm_virt_gpu_configs[GPU_CONFIG_MAX];
+struct gpu_config *sptm_virt_gpu_configs;
 volatile u32 sptm_virt_gpu_nconfigs;
+static u64 gpu_port;
+static DECLARE_SPINLOCK(gpu_port_lock);
 static u64 gpu_port_tag;
+static bool gpu_port_tag_valid;
 static u64 gpu_ring_cfg_t[128]; /* CNTPCT of each ring's latest configuration */
 static u64 gpu_last_app_t;
 
@@ -199,14 +215,10 @@ static void gpu_note(struct exc_info *ctx, u64 addr, u64 val, bool write, int wi
     r->pc = ctx ? ctx->elr : 0;
 }
 
-static void gpu_note_config(u64 addr, u64 val, u64 now)
+static void gpu_note_config(u64 val, u64 now)
 {
-    if (addr == gpu_sgx + 0x4090) {
-        gpu_port_tag = val;
-        return;
-    }
     u64 engine = val >> 60;
-    if (addr != gpu_sgx + 0x4098 || engine < 1 || engine > 4)
+    if (engine < 1 || engine > 4)
         return;
     gpu_ring_cfg_t[(gpu_port_tag >> 44) & 0x7f] = now;
     u32 n = sptm_virt_gpu_nconfigs;
@@ -222,21 +234,20 @@ static void gpu_note_config(u64 addr, u64 val, u64 now)
 }
 
 /*
- * A kick publication (sgx +0x4090 = (ring << 44) | ... | 0x18, then +0x4098 = 1) on an app's
- * ring: true at the one the kick park waits for.
+ * A kick publication on an app's ring: tag (ring << 44) | ... | 0x18, then payload 1.
  */
-static bool gpu_note_kick(u64 addr, u64 val, u64 now)
+static bool gpu_note_kick(u64 val, u64 now)
 {
-    if (addr != gpu_sgx + 0x4098 || val != 1 || (gpu_port_tag & 0xff) != 0x18 ||
-        !sptm_virt_gpu_park_kicks || !sptm_virt_gpu_park_arm_secs)
+    if (val != 1 || (gpu_port_tag & 0xff) != 0x18 || !sptm_virt_gpu_park_kicks ||
+        !sptm_virt_gpu_park_arm_secs)
         return false;
     u32 ring = (gpu_port_tag >> 44) & 0x7f;
     u64 frq = mrs(CNTFRQ_EL0);
     if (gpu_ring_cfg_t[ring] < gpu_first_t + (u64)sptm_virt_gpu_park_arm_secs * frq)
         return false;
     sptm_virt_gpu_park_ring = ring;
-    u32 total = __atomic_add_fetch(&sptm_virt_gpu_app_kicks, 1, __ATOMIC_RELAXED);
-    if (gpu_last_app_t && now - gpu_last_app_t > (u64)sptm_virt_gpu_park_gap_ms * (frq / 1000)) {
+    u32 total = ++sptm_virt_gpu_app_kicks;
+    if (gpu_last_app_t && now - gpu_last_app_t >= (u64)sptm_virt_gpu_park_gap_ms * frq / 1000) {
         if (sptm_virt_gpu_burst_kicks >= sptm_virt_gpu_park_big)
             sptm_virt_gpu_bursts_done++;
         sptm_virt_gpu_burst_kicks = 0;
@@ -245,8 +256,25 @@ static bool gpu_note_kick(u64 addr, u64 val, u64 now)
     gpu_last_app_t = now;
     if (sptm_virt_gpu_park_burst)
         return sptm_virt_gpu_bursts_done + 1 == sptm_virt_gpu_park_burst &&
-               sptm_virt_gpu_burst_kicks >= sptm_virt_gpu_park_kicks;
-    return total >= sptm_virt_gpu_park_kicks;
+               sptm_virt_gpu_burst_kicks == sptm_virt_gpu_park_kicks;
+    return total == sptm_virt_gpu_park_kicks;
+}
+
+/* The host port accepts either two 64-bit writes or a single STP. Consume each tag once. */
+static bool gpu_port_write(u64 addr, const u64 *val, int width, u64 now)
+{
+    if (addr == gpu_port) {
+        gpu_port_tag = val[0];
+        gpu_port_tag_valid = true;
+        if (width == 3)
+            return false;
+        val++;
+    }
+    if (!gpu_port_tag_valid)
+        return false;
+    gpu_port_tag_valid = false;
+    gpu_note_config(*val, now);
+    return gpu_note_kick(*val, now);
 }
 
 static void gpu_park(struct exc_info *ctx, const char *why)
@@ -254,10 +282,11 @@ static void gpu_park(struct exc_info *ctx, const char *why)
     /* First: of several cores that reach here at once, one owns the console and the proxy. */
     sptm_virt_park_others();
     gpu_parked = true;
-    if (sptm_virt_gpu_park_kicks)
-        printf("SPTM-virt[gpu]: app kick %u, on ring %u; big bursts done %u, kick %u of this one\n",
-               sptm_virt_gpu_app_kicks, sptm_virt_gpu_park_ring, sptm_virt_gpu_bursts_done,
-               sptm_virt_gpu_burst_kicks);
+    if (gpu_port && sptm_virt_gpu_park_kicks)
+        printf(
+            "SPTM-virt[gpu]: T6050 app kick %u, ring %u; big bursts done %u, kick %u of this one\n",
+            sptm_virt_gpu_app_kicks, sptm_virt_gpu_park_ring, sptm_virt_gpu_bursts_done,
+            sptm_virt_gpu_burst_kicks);
     if (sptm_virt_gpu_stop_reboot) {
         printf("SPTM-virt[gpu]: %s: rebooting via watchdog from cpu%d at XNU pc 0x%lx\n", why,
                smp_id(), ctx->elr);
@@ -327,6 +356,12 @@ static bool gpu_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
                ctx->elr);
     }
 
+    /* Keep the decoder in MMIO order, including across cores. Never park with the lock held. */
+    bool port_write =
+        write && gpu_port &&
+        ((width == 3 && addr == gpu_port + 8) || ((width == 3 || width == 4) && addr == gpu_port));
+    if (port_write)
+        spin_lock(&gpu_port_lock);
     if (width == 4) {
         /* A trapped LDP/STP pair (the ASC mailboxes take their messages so). */
         if (write)
@@ -345,10 +380,10 @@ static bool gpu_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
     } else {
         sptm_virt_mmio_rw(addr, val, write, width);
         gpu_note(ctx, addr, *val, write, width);
-        if (write && gpu_sgx) {
-            gpu_note_config(addr, *val, now);
-            kick_park = gpu_note_kick(addr, *val, now);
-        }
+    }
+    if (port_write) {
+        kick_park = gpu_port_write(addr, val, width, mrs(CNTPCT_EL0));
+        spin_unlock(&gpu_port_lock);
     }
 
     u64 off;
@@ -381,23 +416,7 @@ static bool gpu_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
     return true;
 }
 
-static void gpu_hook_range(const char *what, u64 origin, u64 base, u64 size)
-{
-    if (gpu_nranges >= GPU_MAX_RANGES || !size)
-        return;
-    base &= ~0x3fffUL;
-    size = ALIGN_UP(size, 0x4000);
-    gpu_ranges[gpu_nranges].base = base;
-    gpu_ranges[gpu_nranges].offset = base - (origin & ~0x3fffUL);
-    gpu_ranges[gpu_nranges].size = size;
-    gpu_ranges[gpu_nranges].what = what;
-    gpu_nranges++;
-    if (hv_map_hook(base, gpu_hook, size) < 0)
-        printf("SPTM-virt[gpu]: cannot hook %s 0x%lx+0x%lx\n", what, base, size);
-    else
-        printf("SPTM-virt[gpu]: hooked %s 0x%lx+0x%lx\n", what, base, size);
-}
-
+/* A zero size asks for the whole ADT window. Otherwise hook exactly one named 16 KiB page. */
 static void gpu_hook_adt(const char *path, int idx, const char *what, u64 off, u64 size)
 {
     int p[8];
@@ -407,9 +426,36 @@ static void gpu_hook_adt(const char *path, int idx, const char *what, u64 off, u
         printf("SPTM-virt[gpu]: no %s reg[%d]; %s not traced\n", path, idx, what);
         return;
     }
+    if (!pa || !sz || pa + sz < pa || (size && ((pa | off) & (SZ_16K - 1))) || off > sz ||
+        size > sz - off) {
+        printf("SPTM-virt[gpu]: invalid %s reg[%d] offset 0x%lx size 0x%lx\n", path, idx, off,
+               size);
+        return;
+    }
+    if (gpu_nranges >= GPU_MAX_RANGES)
+        panic("SPTM-virt[gpu]: more than %d trace ranges\n", GPU_MAX_RANGES);
+    /* Round both ends for the mapping, but identify and decode only the requested ADT span. */
+    u64 span = size ? size : sz - off;
+    u64 base = ALIGN_DOWN(pa + off, SZ_16K);
+    u64 end = ALIGN_UP(pa + off + span, SZ_16K);
+    if (end <= base || hv_map_hook(base, gpu_hook, end - base) < 0) {
+        printf("SPTM-virt[gpu]: cannot hook %s 0x%lx+0x%lx\n", what, pa + off, span);
+        return;
+    }
+    gpu_ranges[gpu_nranges].base = pa + off;
+    gpu_ranges[gpu_nranges].offset = off;
+    gpu_ranges[gpu_nranges].size = span;
+    gpu_ranges[gpu_nranges++].what = what;
+    printf("SPTM-virt[gpu]: hooked %s 0x%lx+0x%lx\n", what, base, end - base);
     if (!strcmp(what, "sgx"))
         gpu_sgx = pa;
-    gpu_hook_range(what, pa, pa + off, size ? size : sz);
+#ifdef SPTM_VIRT_GPU_HOST_PORT
+    /* The tag and its following payload must both be inside this successfully hooked window. */
+    u64 port = SPTM_VIRT_GPU_HOST_PORT;
+    if (!strcmp(what, "sgx") && span >= 16 && port >= off && port - off <= span - 16 &&
+        !((pa + port) & 7))
+        gpu_port = pa + port;
+#endif
 }
 
 /*
@@ -553,23 +599,27 @@ void sptm_virt_gpu_setup(void)
     }
 
 #ifdef SPTM_VIRT_GPU_HOP_PAGES
-    /*
-     * T6050: only the pages the GPU driver uses once the GPU runs: the host port, two status
-     * pages, the core gating control, the GPU's PMGR and both ASC mailboxes. Hooking the whole
-     * window also traps SPTM's own setup of the DARTs in it, and XNU can then take an LLC decode
-     * error at boot.
-     */
-    static const u64 sgx_pages[] = {0x4000, 0x20000, 0xd04000, 0xd10000, 0xe80000};
+    /* Trapping the whole sgx window may also trap SPTM's own DART setup during boot. */
+    static const u64 sgx_pages[] = {SPTM_VIRT_GPU_HOP_PAGES};
     for (unsigned int i = 0; i < ARRAY_SIZE(sgx_pages); i++)
-        gpu_hook_adt("/arm-io/sgx", 0, "sgx", sgx_pages[i], 0x4000);
-    gpu_hook_adt("/arm-io/gfx-asc", 0, "gfx-asc", 0x8000, 0x4000);
-    gpu_hook_adt("/arm-io/gfx1-asc", 0, "gfx1-asc", 0x8000, 0x4000);
+        gpu_hook_adt("/arm-io/sgx", 0, "sgx", sgx_pages[i], SZ_16K);
+#ifdef SPTM_VIRT_GPU_ASC_PAGE
+    gpu_hook_adt("/arm-io/gfx-asc", 0, "gfx-asc", SPTM_VIRT_GPU_ASC_PAGE, SZ_16K);
+    gpu_hook_adt("/arm-io/gfx1-asc", 0, "gfx1-asc", SPTM_VIRT_GPU_ASC_PAGE, SZ_16K);
+#endif
 #else
     /* sgx reg 0 holds the GPU's PMGR (+0xe80000), its start control and both ASCs. */
     gpu_hook_adt("/arm-io/sgx", 0, "sgx", 0, 0);
     /* Both GPU coprocessors' ASC windows: the mailboxes the driver and firmware talk over. */
     gpu_hook_adt("/arm-io/gfx-asc", 0, "gfx-asc", 0, 0);
     gpu_hook_adt("/arm-io/gfx1-asc", 0, "gfx1-asc", 0, 0);
+#endif
+#ifdef SPTM_VIRT_GPU_HOST_PORT
+    if (!gpu_port)
+        panic("SPTM-virt[gpu]: the named T6050 host port is outside the hooked sgx pages\n");
+    sptm_virt_gpu_configs = calloc(GPU_CONFIG_MAX, sizeof(*sptm_virt_gpu_configs));
+    if (!sptm_virt_gpu_configs)
+        panic("SPTM-virt[gpu]: no memory for the T6050 configuration table\n");
 #endif
     /* The PMP dashboard (PTD records, update words) and the PMP's mailbox. */
     if (sptm_virt_gpu_pmp) {
