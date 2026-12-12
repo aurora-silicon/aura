@@ -1572,7 +1572,7 @@ static void hv_windows_standalone_power_off(void)
 {
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
-    bool nvme_down = hv_ahci_nvme_reset_close();
+    bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
     if (!nvme_down) {
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
         return;
