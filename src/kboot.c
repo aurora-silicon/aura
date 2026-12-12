@@ -7514,6 +7514,29 @@ static int dt_t8140_reserve_data(const char *dcp_path, const char *nub_path, con
                dcp_path, name, region_id, pair[0], pair[1], dram->base, dram->base + dram->size);
         return -1;
     }
+#ifdef ESP_STAGE2
+    const struct adt_segment_ranges *tail = NULL;
+    u32 count = len / sizeof(*seg);
+    for (u32 i = 0; i < count; i++) {
+        if (!seg[i].size || (seg[i].phys & (SZ_16K - 1)) || (seg[i].size & (SZ_16K - 1)) ||
+            seg[i].size >= pair[1] || seg[i].phys != pair[0] + pair[1] - seg[i].size)
+            continue;
+        if (tail) {
+            printf("FDT: T8140 %s/%s: %s has multiple tail segments ending ADT %s PA 0x%lx size "
+                   "0x%lx\n",
+                   dcp_path, name, nub_path, region_id, pair[0], pair[1]);
+            return -1;
+        }
+        tail = &seg[i];
+    }
+    if (!tail) {
+        printf("FDT: T8140 %s/%s: %s has no tail segment ending ADT %s PA 0x%lx size 0x%lx\n",
+               dcp_path, name, nub_path, region_id, pair[0], pair[1]);
+        return -1;
+    }
+
+    struct mem_region regions[2] = {{pair[0], pair[1] - tail->size}, {tail->phys, tail->size}};
+#else
     if (!seg[1].size || (seg[1].phys & (SZ_16K - 1)) || (seg[1].size & (SZ_16K - 1)) ||
         seg[1].size >= pair[1] || seg[1].phys != pair[0] + pair[1] - seg[1].size) {
         printf("FDT: T8140 %s/%s: %s tail PA 0x%lx size 0x%x does not end"
@@ -7523,6 +7546,7 @@ static int dt_t8140_reserve_data(const char *dcp_path, const char *nub_path, con
     }
 
     struct mem_region regions[2] = {{pair[0], pair[1] - seg[1].size}, {seg[1].phys, seg[1].size}};
+#endif
     struct disp_mapping maps[2] = {0};
     snprintf(maps[0].mem_fdt, sizeof(maps[0].mem_fdt), "%s", name);
     snprintf(maps[1].mem_fdt, sizeof(maps[1].mem_fdt), "%s_tail", name);
