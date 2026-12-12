@@ -360,18 +360,24 @@ int main(void)
 
 
 def test_isp_init_synthetic_adt(tmp_path):
-    for flags in ([], ["-DESP_STAGE2"]):
-        run_isp_init(tmp_path, flags)
+    (tmp_path / "build").mkdir()
+    (tmp_path / "src").mkdir()
+    for config in ("", "#define ESP_STAGE2\n"):
+        (tmp_path / "build/build_cfg.h").write_text(config)
+        run_isp_init(tmp_path)
 
 
-def run_isp_init(tmp_path, flags):
+def run_isp_init(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/isp.c").read_text()
+    # Aura defines ESP_STAGE2 through the generated header, not the compiler flags.
+    config_include = next(line for line in source.splitlines(keepends=True)
+                          if line == '#include "../build/build_cfg.h"\n')
     source = source[source.index("#define ISP_ASC_VERSION"):]
-    harness = HARNESS + source + TESTS
+    harness = config_include + HARNESS + source + TESTS
     program = tmp_path / "isp-heap"
     subprocess.run(
-        [*host_cc(), *flags, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
+        [*host_cc(), "-I", str(tmp_path / "src"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
          "-fsanitize=address,undefined", "-x", "c", "-", "-o", str(program)],
         input=harness, text=True, check=True,
     )
