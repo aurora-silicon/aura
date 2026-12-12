@@ -333,7 +333,9 @@ int isp_init(void)
                     break;
                 case V13_5:
                 case V13_6_1:
+#ifdef ESP_STAGE2
                 case V27_2:
+#endif
                     selected_top = 0xf00000;
                     break;
                 default:
@@ -345,7 +347,9 @@ int isp_init(void)
             switch (os_firmware.version) {
                 case V13_5:
                 case V13_6_1:
+#ifdef ESP_STAGE2
                 case V27_2:
+#endif
                     selected_top = 0xf00000;
                     break;
                 default:
@@ -374,8 +378,12 @@ int isp_init(void)
             }
             break;
         case ISP_VER_T8140:
+#ifdef ESP_STAGE2
             if (!t8140 ||
                 (firmware_os_components() != V26_6_2 && firmware_os_components() != V27_2)) {
+#else
+            if (!t8140 || firmware_os_components() != V26_6_2) {
+#endif
                 reason = "unsupported T8140 firmware or SoC";
                 goto out;
             }

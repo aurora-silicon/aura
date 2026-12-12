@@ -294,6 +294,24 @@ int main(void)
     assert(iova == 0xe94000 && size == 0x6c000);
     assert(disabled == 1 && gated == 1 && dapf_calls == 0);
 
+    /* Preserve the existing heap ceiling on both Pro families. */
+    for (int i = 0; i < 2; i++) {
+        reset();
+        chip_id = i ? T6020 : T6000;
+        revision = i ? ISP_VER_T6020 : ISP_VER_T6000;
+        os_firmware.version = V27_2;
+        segments[1].iova = 0xe00000;
+        segments[1].size = 0x40000;
+#ifdef ESP_STAGE2
+        assert(isp_init() == 0);
+        assert(isp_get_heap(&phys, &iova, &size) == 0);
+        assert(iova == isp_iova_base() + 0xe94000 && size == 0x6c000);
+#else
+        assert(isp_init() != 0);
+        assert(isp_get_heap(&phys, &iova, &size) != 0);
+#endif
+    }
+
     /* 27.0 splits the T8142 firmware differently but ends where 26.6 does. */
     reset(); chip_id = T8142;
     os_firmware.version = V27_0; os_firmware.string = "27.0";
@@ -309,11 +327,19 @@ int main(void)
     os_firmware.version = V27_0; os_firmware.string = "26.7";
     os_firmware.iboot = "mBoot-18000.161.10.701.1";
     success();
-    /* T8140 27.2 is admitted when segments match. */
+    /* Only ESP Stage 2 admits the matching 27.2 layout. */
     reset(); chip_id = T8140; revision = ISP_VER_T8140;
     os_firmware.version = V27_2; os_firmware.string = "27.2";
     os_firmware.iboot = "mBoot-19000.0.0";
+#ifdef ESP_STAGE2
     success();
+    reset();
+    os_firmware.version = V27_2;
+    segments[1].size -= 0x4000;
+    failure();
+#else
+    failure();
+#endif
     /* Unmatched train (e.g. 27.0 without 18000.161.10. prefix) still fails closed. */
     reset(); chip_id = T8140; revision = ISP_VER_T8140;
     os_firmware.version = V27_0; os_firmware.string = "27.0";
@@ -334,13 +360,18 @@ int main(void)
 
 
 def test_isp_init_synthetic_adt(tmp_path):
+    for flags in ([], ["-DESP_STAGE2"]):
+        run_isp_init(tmp_path, flags)
+
+
+def run_isp_init(tmp_path, flags):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/isp.c").read_text()
     source = source[source.index("#define ISP_ASC_VERSION"):]
     harness = HARNESS + source + TESTS
     program = tmp_path / "isp-heap"
     subprocess.run(
-        [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
+        [*host_cc(), *flags, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
          "-fsanitize=address,undefined", "-x", "c", "-", "-o", str(program)],
         input=harness, text=True, check=True,
     )
