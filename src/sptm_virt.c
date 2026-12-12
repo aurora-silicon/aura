@@ -522,6 +522,13 @@ void sptm_virt_cpu_arm(void)
     reg_set(HCR_EL2, HCR_TWE);
     sysop("isb");
 
+    /* Reset entry runs at plain EL2. Enable the optional early stage 2 while
+     * HCR_EL2 is still writable here, before enabling SPRR and GXF. */
+    if (sptm_virt_s2r_early_s2 == (u32)cpu + 1) {
+        sptm_virt_s2r_early_s2 = 0;
+        nv2_l1_stage2_enable_here();
+    }
+
     /*
      * SPTM enables its own GXF from virtual EL2, which needs aura's GL2 to exist. SPRR first
      * (GXF_CONFIG UNDEFs without it); the permission maps were loaded at boot (mmu_init_sprr),
@@ -536,10 +543,6 @@ void sptm_virt_cpu_arm(void)
     sptm_virt_cl4_seed(cpu);
     sptm_virt_amx_host();
     sptm_virt_sample_arm_here();
-    if (sptm_virt_s2r_early_s2 == (u32)cpu + 1) {
-        sptm_virt_s2r_early_s2 = 0;
-        nv2_l1_stage2_enable_here();
-    }
 }
 
 bool sptm_virt_cpu_in_xnu(void)
