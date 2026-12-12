@@ -47,16 +47,20 @@ static const char *last_format;
 #define SZ_4K 4096
 static u64 SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_CTXR_A_LWR_EL1,
     SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1, SYS_IMP_APL_CTXR_B_UPR_EL1,
-    SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1, SYS_IMP_APL_CTRR_C_LWR_EL1,
-    SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1, SYS_IMP_APL_CTRR_D_UPR_EL1;
-static u64 read_register(u64 value)
+    SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
+static u64 fault_value = 0xacce5515abad1deaULL;
+static const u64 *fault_reg;
+static u64 read_register(const u64 *reg)
 {
     reads++;
     assert(exc_guard == (GUARD_MARK | GUARD_SILENT));
-    if (reads_fault) { exc_count++; return 0xacce5515abad1dea; }
-    return value;
+    if (reads_fault || reg == fault_reg) { exc_count++; return fault_value; }
+    return *reg;
 }
-#define mrs(reg) read_register(reg)
+#define mrs(reg) read_register(&(reg))
 static void sysop_stub(void) {}
 #define sysop(op) sysop_stub()
 static bool smp_is_alive(int cpu) { return alive_mask & (1 << cpu); }
@@ -74,12 +78,12 @@ static int smp_call1(int cpu, void *fn, u64 arg) {
     assert(cpu != boot_cpu_idx && smp_is_alive(cpu));
     assert(exc_guard == (GUARD_RETURN | GUARD_SILENT));
     /* The probe is "mov x0, #1; ret": a secondary that may execute the heap returns 1. A
-     * confined one takes an instruction abort, which GUARD_RETURN turns into a return of 0. */
+     * confined one takes an instruction abort, which GUARD_RETURN turns into 0xacce5515abad1dea. */
     const u32 *insn = fn;
     assert(insn[0] == 0xd2800020 && insn[1] == 0xd65f03c0);
     if (call_fails)
         return call_fails;
-    if (probe_faults) { exc_last_esr = 0x8600000f; result = 0; } else { result = 1; }
+    if (probe_faults) { exc_last_esr = 0x8600000f; result = 0xacce5515abad1deaULL; } else { result = 1; }
     return 0;
 }
 /* As smp.c: a call still in the slot when the time runs out is SMP_TIMEOUT. */
@@ -112,13 +116,13 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
         assert(run(chips[i], 0x2, 1) == 1 && calls == 1 && printed == 1);
     }
-    /* M1 to M3, or any raw boot object: CTXR_D is not armed, the probe runs, nothing is confined. */
+    /* M1 to M3, or any raw boot object with empty bounds: CTXR_D is not armed, the probe runs. */
     for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); i++)
         assert(run(chips[i], 0x2, 0) == 0 && calls == 1 && printed == 0 && reads == 2);
     assert(run(T8112, 0xe, 0) == 0 && calls == 1 && reads == 2);
-    /* Where reading CTXR_D faults (M1 to M3), the probe still runs. */
+    /* Where reading CTXR_D bounds faults (M1 to M3), the probe still runs. */
     reads_fault = 1;
-    assert(run(T8112, 0x2, 0) == 0 && calls == 1 && printed == 0);
+    assert(run(T8112, 0x2, 0) == 0 && calls == 1 && printed == 0 && reads == 2);
     reads_fault = 0;
     /* A probe that never ran is not evidence of confinement: say so, do not refuse. */
     chip_id = T8112; alive_mask = 0x2; probe_faults = 0; calls = 0; printed = 0; call_fails = -1;
@@ -135,6 +139,7 @@ int main(void) {
     reads_fault = 0;
     /* T6040 in Mach-O mode, or secondaries that failed to start. */
     SYS_IMP_APL_CTXR_D_LWR_EL1 = 0x10000000000; SYS_IMP_APL_CTXR_D_UPR_EL1 = 0x10010000000;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199ULL;
     assert(run(T6040, 0x1, 1) == 0 && calls == 0 && printed == 1);
     assert(strstr(last_format, "WARNING") && strstr(last_format, "armed"));
     assert(exc_guard == GUARD_OFF);
@@ -153,13 +158,39 @@ int main(void) {
      * A T6050 secondary hangs on a fetch outside the window instead of faulting.
      */
     SYS_IMP_APL_CTXR_D_LWR_EL1 = 0x10006238000; SYS_IMP_APL_CTXR_D_UPR_EL1 = 0x10006577000;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199ULL;
     int armed_chips[] = { T6040, T6041, T6050, T8112, T8140, T8142, 0x1234 };
     for (unsigned i = 0; i < sizeof(armed_chips) / sizeof(armed_chips[0]); i++)
-        assert(run(armed_chips[i], 0x2, 0) == 1 && calls == 0 && printed == 1 && reads == 2);
+        assert(run(armed_chips[i], 0x2, 0) == 1 && calls == 0 && printed == 1 && reads == 3);
     /* Without a window for the OS it is still confined; refusing the OS is then left to
      * ctxr_exec_os_may_start(). */
     assert(window_problem && run(T6050, 0x6, 1) == 1 && calls == 0);
+    /*
+     * Raw Stage 1 on T8140: iBoot populates CTXR_D bounds over the raw image while locking
+     * ACC_CTXR_D_CTL_EL2 at 0xc000000000000000 (lock bits only, zero policy bits). That is not
+     * armed, so the probe runs and decides.
+     */
+    SYS_IMP_APL_CTXR_D_LWR_EL1 = 0x10004c68000; SYS_IMP_APL_CTXR_D_UPR_EL1 = 0x10004d2f000;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000000000ULL;
+    assert(run(T8140, 0x2, 0) == 0 && calls == 1 && printed == 0 && reads == 3);
+    assert(run(T8140, 0x2, 1) == 1 && calls == 1 && printed == 1 && reads == 3);
+    assert(run(T8140, 0x1, 0) == 0 && calls == 0 && printed == 1 && strstr(last_format, "not armed"));
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
+    assert(run(T8140, 0x2, 0) == 0 && calls == 1 && printed == 0 && reads == 3);
+    /*
+     * If reading ACC_CTXR_D_CTL_EL2 faults after valid bounds, fail safe as armed (test both the
+     * real GUARD_MARK poison value and zero to prove exc_count == ctl_exc is enforced).
+     */
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_D_CTL_EL2;
+    fault_value = 0xacce5515abad1deaULL;
+    assert(run(T6050, 0x2, 0) == 1 && calls == 0 && printed == 1 && reads == 3);
+    fault_value = 0;
+    assert(run(T6050, 0x2, 0) == 1 && calls == 0 && printed == 1 && reads == 3);
+    fault_value = 0xacce5515abad1deaULL;
+    fault_reg = NULL;
     SYS_IMP_APL_CTXR_D_LWR_EL1 = 0; SYS_IMP_APL_CTXR_D_UPR_EL1 = 0;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
     puts("ctxr exec probe OK");
     return 0;
 }
@@ -223,17 +254,56 @@ int main(void) {
     SYS_IMP_APL_CTRR_C_LWR_EL1 = 0x10000000000; SYS_IMP_APL_CTRR_C_UPR_EL1 = 0x10000008000;
     assert(ctxr_range(CTRR_RANGE_C, &s, &e) && s == 0x10000000000 && e == 0x10000009000);
     assert(reads == 2 && exc_guard == GUARD_OFF);
-    /* LWR 0, or UPR below LWR: not armed. */
+    /* LWR 0, UPR below LWR, or UPR + 4K wrapping to 0: not armed. */
     SYS_IMP_APL_CTRR_C_LWR_EL1 = 0;
     assert(!ctxr_range(CTRR_RANGE_C, &s, &e));
     SYS_IMP_APL_CTRR_C_LWR_EL1 = 0x10000010000;
     assert(!ctxr_range(CTRR_RANGE_C, &s, &e));
+    SYS_IMP_APL_CTRR_C_UPR_EL1 = 0xfffffffffffff000ULL;
+    assert(!ctxr_range(CTRR_RANGE_C, &s, &e));
+    SYS_IMP_APL_CTRR_C_UPR_EL1 = 0x10000008000;
     /* A register that faults here: not armed, and the boot goes on. */
     SYS_IMP_APL_CTXR_A_LWR_EL1 = 0x10000000000; SYS_IMP_APL_CTXR_A_UPR_EL1 = 0x10000000000;
+    SYS_IMP_APL_ACC_CTXR_A_CTL_EL2 = 0xc000000000aa02aaULL;
     reads_fault = 1;
     assert(!ctxr_range(CTXR_RANGE_A, &s, &e) && exc_guard == GUARD_OFF);
     reads_fault = 0;
-    assert(ctxr_range(CTXR_RANGE_A, &s, &e));
+    reads = 0;
+    assert(ctxr_range(CTXR_RANGE_A, &s, &e) && reads == 3 && exc_guard == GUARD_OFF);
+    /* Lock bits only (or zero) in ACC_CTXR_*_CTL_EL2: not armed across A to D. */
+    SYS_IMP_APL_CTXR_B_LWR_EL1 = 0x10000010000; SYS_IMP_APL_CTXR_B_UPR_EL1 = 0x10000013000;
+    SYS_IMP_APL_CTXR_C_LWR_EL1 = 0x10000020000; SYS_IMP_APL_CTXR_C_UPR_EL1 = 0x10000023000;
+    SYS_IMP_APL_CTXR_D_LWR_EL1 = 0x10004c68000; SYS_IMP_APL_CTXR_D_UPR_EL1 = 0x10004d2f000;
+    u64 unarmed_ctls[] = { 0, 0x4000000000000000ULL, 0x8000000000000000ULL, 0xc000000000000000ULL };
+    for (unsigned i = 0; i < sizeof(unarmed_ctls) / sizeof(unarmed_ctls[0]); i++) {
+        SYS_IMP_APL_ACC_CTXR_A_CTL_EL2 = unarmed_ctls[i];
+        SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = unarmed_ctls[i];
+        SYS_IMP_APL_ACC_CTXR_C_CTL_EL2 = unarmed_ctls[i];
+        SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = unarmed_ctls[i];
+        assert(!ctxr_range(CTXR_RANGE_A, &s, &e) && exc_guard == GUARD_OFF);
+        assert(!ctxr_range(CTXR_RANGE_B, &s, &e) && exc_guard == GUARD_OFF);
+        assert(!ctxr_range(CTXR_RANGE_C, &s, &e) && exc_guard == GUARD_OFF);
+        assert(!ctxr_range(CTXR_RANGE_D, &s, &e) && exc_guard == GUARD_OFF);
+    }
+    /* Policy bits set in ACC_CTXR_*_CTL_EL2: armed. */
+    SYS_IMP_APL_ACC_CTXR_A_CTL_EL2 = 0xc000000000aa02aaULL;
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2 = 0xc000000000aa02aaULL;
+    SYS_IMP_APL_ACC_CTXR_C_CTL_EL2 = 0xc000000000aa02aaULL;
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0xc000000000aa0199ULL;
+    assert(ctxr_range(CTXR_RANGE_B, &s, &e) && s == 0x10000010000 && e == 0x10000014000);
+    assert(ctxr_range(CTXR_RANGE_C, &s, &e) && s == 0x10000020000 && e == 0x10000024000);
+    assert(ctxr_range(CTXR_RANGE_D, &s, &e) && s == 0x10004c68000 && e == 0x10004d30000);
+    /* Fault reading ACC_CTXR_D_CTL_EL2 after valid bounds: fail safe as armed (poison and 0). */
+    SYS_IMP_APL_ACC_CTXR_D_CTL_EL2 = 0;
+    fault_reg = &SYS_IMP_APL_ACC_CTXR_D_CTL_EL2;
+    fault_value = 0xacce5515abad1deaULL;
+    assert(ctxr_range(CTXR_RANGE_D, &s, &e) && s == 0x10004c68000 && e == 0x10004d30000);
+    assert(exc_guard == GUARD_OFF);
+    fault_value = 0;
+    assert(ctxr_range(CTXR_RANGE_D, &s, &e) && s == 0x10004c68000 && e == 0x10004d30000);
+    assert(exc_guard == GUARD_OFF);
+    fault_value = 0xacce5515abad1deaULL;
+    fault_reg = NULL;
     /* At EL1 nothing is read. */
     at_el1 = 1; reads = 0;
     assert(!ctxr_range(CTXR_RANGE_A, &s, &e) && !reads);

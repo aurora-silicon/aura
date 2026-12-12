@@ -37,8 +37,10 @@ static struct { bool apple_sysregs_unlocked; } features, *cpu_features = &featur
 static void *dt;
 static u64 SYS_IMP_APL_CTXR_A_LWR_EL1, SYS_IMP_APL_CTXR_A_UPR_EL1, SYS_IMP_APL_CTXR_B_LWR_EL1,
     SYS_IMP_APL_CTXR_B_UPR_EL1, SYS_IMP_APL_CTXR_C_LWR_EL1, SYS_IMP_APL_CTXR_C_UPR_EL1,
-    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_CTRR_C_LWR_EL1,
-    SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1, SYS_IMP_APL_CTRR_D_UPR_EL1;
+    SYS_IMP_APL_CTXR_D_LWR_EL1, SYS_IMP_APL_CTXR_D_UPR_EL1, SYS_IMP_APL_ACC_CTXR_A_CTL_EL2,
+    SYS_IMP_APL_ACC_CTXR_B_CTL_EL2, SYS_IMP_APL_ACC_CTXR_C_CTL_EL2, SYS_IMP_APL_ACC_CTXR_D_CTL_EL2,
+    SYS_IMP_APL_CTRR_C_LWR_EL1, SYS_IMP_APL_CTRR_C_UPR_EL1, SYS_IMP_APL_CTRR_D_LWR_EL1,
+    SYS_IMP_APL_CTRR_D_UPR_EL1;
 static u64 read_register(u64 value) { reads++; return value; }
 #define mrs(reg) read_register(reg)
 #define printf(...) snprintf(log_text + strlen(log_text), sizeof(log_text) - strlen(log_text), __VA_ARGS__)
@@ -115,6 +117,10 @@ int main(void)
     assert(!dt_reserve_secondary_ro() && nrsv == 1 && has(0, D, 0xfd000));
     boot(OTHER_M4, 1);
     SYS_IMP_APL_CTRR_C_UPR_EL1 = C - SZ_4K;
+    assert(!dt_reserve_secondary_ro() && nrsv == 1 && has(0, D, 0xfd000));
+    /* A UPR whose end (+ 4K) wraps to 0 is rejected instead of adding a wrapped reservation. */
+    boot(OTHER_M4, 1);
+    SYS_IMP_APL_CTRR_C_UPR_EL1 = 0xfffffffffffff000ULL;
     assert(!dt_reserve_secondary_ro() && nrsv == 1 && has(0, D, 0xfd000));
     /* At EL1 it leaves both to the host and reads neither, as main did. */
     boot(OTHER_M4, 0);
