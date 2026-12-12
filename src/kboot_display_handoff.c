@@ -6144,6 +6144,16 @@ static T6050_TEXT int t6050_publish_prewired(void *dt)
     return t6050_setprop(dt, T6050_PMC, "status", "okay", sizeof("okay"));
 }
 
+/*
+ * disp0 properties the display firmware asks the OS for by name (IOMFB D400) when it starts. The
+ * kernel answers from the dcp node's property of the same name, so they keep the ADT's names and
+ * bytes. Only some panels have them (the K114s and K116s tandem OLED, not the J716c).
+ */
+static const char t6050_panel_data[][24] = {
+    "power-lut-data-x",      "power-lut-data-y",   "power-lut-data-xindex",
+    "power-lut-data-yindex", "power-lut-data-lut",
+};
+
 /* Write the whole handoff into `dt` (a scratch copy) */
 static T6050_TEXT int t6050_publish(void *dt)
 {
@@ -6175,6 +6185,15 @@ static T6050_TEXT int t6050_publish(void *dt)
     if (t6050.gamut && t6050_setprop(dt, T6050_DCP, "apple,artwork-display-gamut", t6050.gamut,
                                      strlen(t6050.gamut) + 1))
         return -1;
+
+    /* The panel's power table, where the ADT has one */
+    int disp0 = adt_path_offset(adt, "/arm-io/disp0");
+    for (size_t i = 0; i < ARRAY_SIZE(t6050_panel_data); i++) {
+        u32 len = 0;
+        const void *val = disp0 < 0 ? NULL : adt_getprop(adt, disp0, t6050_panel_data[i], &len);
+        if (val && t6050_setprop(dt, T6050_DCP, t6050_panel_data[i], val, len))
+            return -1;
+    }
 
     for (int i = T6050_DCP; i < T6050_PIODMA; i++)
         if (t6050_setprop(dt, i, "status", "okay", sizeof("okay")))

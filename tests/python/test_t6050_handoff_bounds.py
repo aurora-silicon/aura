@@ -76,7 +76,7 @@ static struct node {
     char path[64];
     struct {
         char name[32];
-        u8 data[96];
+        u8 data[0xc00];
         u32 len;
     } props[10];
     int nprops, nreg;
@@ -737,6 +737,40 @@ static int panel(int argc, char **argv)
  * failing running/uuid/segment/pt-region checks via fail=0..4). Runs the full
  * dt_set_display_handoff() and reports the published DT state.
  */
+/* A 29 by 21 table: 2436 bytes of cells, each property filled with its own pattern. */
+static const struct {
+    const char *name;
+    u32 len;
+} lut_props[] = {
+    {"power-lut-data-x", 4},       {"power-lut-data-y", 4},      {"power-lut-data-xindex", 116},
+    {"power-lut-data-yindex", 84}, {"power-lut-data-lut", 2436},
+};
+
+static void lut_fill(u8 *out, int n)
+{
+    for (u32 i = 0; i < lut_props[n].len; i++)
+        out[i] = (u8)(i * 7 + (i >> 8) + n * 31 + 1);
+}
+
+/* Which of the table's properties node `n` carries whole and unchanged, as a mask. */
+static u32 lut_published(const void *dt, int n)
+{
+    u8 want[0xc00];
+    u32 mask = 0;
+
+    for (int i = 0; i < (int)ARRAY_SIZE(lut_props); i++) {
+        int len = 0;
+        const void *p = n < 0 ? NULL : fdt_getprop(dt, n, lut_props[i].name, &len);
+        if (!p)
+            continue;
+        lut_fill(want, i);
+        if (len != (int)lut_props[i].len || memcmp(p, want, len))
+            DIE("%s was changed (%d bytes)\n", lut_props[i].name, len);
+        mask |= 1u << i;
+    }
+    return mask;
+}
+
 static int prewired(int argc, char **argv)
 {
     static _Alignas(8) char dt[0x10000];
@@ -752,6 +786,8 @@ static int prewired(int argc, char **argv)
     u64 nested = arg(argc, argv, "nested", 0);
     u64 dup_ext = arg(argc, argv, "dup_ext", 0);
     u64 no_piodma = arg(argc, argv, "no_piodma", 0);
+    u64 lut = arg(argc, argv, "lut", 0); /* bit n: disp0 has lut_props[n] */
+    u64 room = arg(argc, argv, "room", sizeof(dt));
     u64 vram = arg(argc, argv, "vram", 0), vram_size = arg(argc, argv, "vsize", 0);
     u64 meta_size = arg(argc, argv, "meta", 0), ram = cur_boot_args.phys_base;
     const char *uuid = image(true);
@@ -791,6 +827,12 @@ static int prewired(int argc, char **argv)
     reg("/arm-io/disp0", 4, PMC, meta_size);
     prop("/arm-io/disp0", "function-bw_req_interrupt0", fn, sizeof(fn));
     prop_u32("/arm-io/disp0", "clock-ids", clock_id);
+    for (int i = 0; i < (int)ARRAY_SIZE(lut_props); i++) {
+        u8 data[0xc00];
+        lut_fill(data, i);
+        if (lut & (1u << i))
+            prop("/arm-io/disp0", lut_props[i].name, data, lut_props[i].len);
+    }
     memcpy(agent + 4, &fn[2], 4);
     prop("/arm-io/pmgr", "bwr-agent", agent, sizeof(agent));
     prop_u32("/arm-io/pmgr", "AAPL,phandle", fn[0]);
@@ -1026,6 +1068,10 @@ static int prewired(int argc, char **argv)
 
     if (pack)
         OK(fdt_pack(dt));
+    if (room < sizeof(dt)) {
+        OK(fdt_pack(dt));
+        OK(fdt_open_into(dt, dt, fdt_totalsize(dt) + (int)room));
+    }
 
     fail_malloc = fail_scratch ? 1 : 0;
     int rc = dt_set_display_handoff(dt);
@@ -1050,10 +1096,12 @@ static int prewired(int argc, char **argv)
     if (v1)
         snprintf(v1s, sizeof(v1s), "%u.%u.%u", fdt32_ld(&v1[0]), fdt32_ld(&v1[1]), fdt32_ld(&v1[2]));
     printf("result chosen=%s dcp=%s subsystem=%s ext0=%s ext1=%s ext0_fw=%s ext1_fw=%s "
-           "ext1_ver=%s",
+           "ext1_ver=%s lut=%x ext_lut=%x",
            said ? said : "none", status(dt, "/soc/dcp@48ae00000"),
            status(dt, "/soc/display-subsystem"), status(dt, "/soc/dcpext0"),
-           e1 < 0 ? "deleted" : status(dt, ext1_path), c0s, c1s, v1s);
+           e1 < 0 ? "deleted" : status(dt, ext1_path), c0s, c1s, v1s,
+           lut_published(dt, fdt_path_offset(dt, "/soc/dcp@48ae00000")),
+           lut_published(dt, e0) | lut_published(dt, e1));
     if (dup_ext) {
         int dup = fdt_path_offset(dt, "/soc/dcpext1-dup");
         const fdt32_t *dc = dup < 0 ? NULL : fdt_getprop(dt, dup, "apple,firmware-compat", &len);
@@ -1381,6 +1429,29 @@ def test_prewired_panel_keeps_rejected_external_engines_out_of_handoff(host, fai
         assert r.state["ext1"] == "disabled"
         assert r.state["ext1_fw"] == "27.0.0" and r.state["ext1_ver"] == "27.0.0"
         assert r.iommus == [2, 0, 11, 0]
+
+
+@pytest.mark.parametrize("lut", [0, 0x1f, 0x10, 0x0f])
+def test_panel_power_table_is_the_adts(host, lut):
+    # The display firmware asks for these disp0 properties by name and the kernel answers from the
+    # dcp node. What the ADT has is copied whole and unchanged, what it lacks is not made up, and
+    # the external engines (whose ADT nodes have none) get nothing.
+    r = run(host, "prewired", lut=lut, meta=META_SIZE, vram=VRAM, vsize=VRAM_SIZE,
+            **framebuffer(VRAM, VRAM_SIZE))
+    assert r.state["chosen"] == "published" and r.state["dcp"] == "okay", r.log
+    assert (int(r.state["lut"], 16), r.state["ext_lut"]) == (lut, "0")
+
+
+def test_panel_power_table_without_room_leaves_the_tree_as_it_was(host):
+    # A tree too full for the table: the whole handoff is refused, as for any other write in it.
+    # Enough room for everything else: the same tree without a table is handed off.
+    small = {"room": 1800, "meta": META_SIZE, "vram": VRAM, "vsize": VRAM_SIZE,
+             **framebuffer(VRAM, VRAM_SIZE)}
+    r = run(host, "prewired", **small)
+    assert r.state["chosen"] == "published" and r.state["dcp"] == "okay", r.log
+    r = run(host, "prewired", lut=0x1f, **small)
+    assert r.state["chosen"] == "refused" and r.state["lut"] == "0", r.log
+    assert r.said("DT write failed")
 
 
 def test_prewired_panel_rejects_external_engines_on_unknown_stub_and_packed_dt(host):
