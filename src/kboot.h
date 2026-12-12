@@ -26,6 +26,7 @@ struct kernel_header {
 
 void kboot_set_initrd(void *start, size_t size);
 void kboot_request_hibernate_layout(bool on);
+void kboot_request_hibernate_layout_default(void);
 bool kboot_hibernate_layout_requested(void);
 void kboot_request_hibernate_resume_boot(bool on);
 bool kboot_hibernate_resume_boot(void);

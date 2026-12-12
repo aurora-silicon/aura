@@ -60,10 +60,12 @@ and a guest at EL1 gets nothing.
 
 A hibernation image restores every page the OS saved to the frame it came from, so the
 boot that resumes it must give the OS the same RAM and keep the same ranges from it.
-The hibernation layout is on by default on a production Stage 2, so Linux can
-hibernate without a test payload line. `hib=0` turns it off. `hib=1`, in Stage 2's
-own lines (Stage 1 does not hand it on), also keeps the boot watchdog armed
-across the hand-off of a resume boot, and still asks
+The hibernation layout is on by default on a production Stage 2 on T6040 and T8142, so Linux
+can hibernate without a test payload line. On T8103, a production Stage 2 preserves the
+existing default (no reservation) unless the target device tree declares hibernation support
+(`apple,wd1-hibernation-backstop` on an enabled watchdog node) or `hib=1` is set explicitly.
+`hib=0` always turns it off. `hib=1`, in Stage 2's own lines (Stage 1 does not hand it on),
+also keeps the boot watchdog armed across the hand-off of a resume boot, and still asks
 kboot for a fixed layout on T6040, T8103 and T8142:
 
 - on CTXR-confined chips (T6040 and T8142), the CTXR exec window is the part of CTXR_D
