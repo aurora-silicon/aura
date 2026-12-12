@@ -121,7 +121,9 @@ int main(void)
     boot(4095, 0, 0, 1000);
     assert(!dockchannel_uart_host_seen());
     /* VDM debugusb with kisd reading. */
+    assert(host_reads == 0);
     boot(2048, 0, 1, 3700);
+    assert(host_reads == 3700);
     assert(dockchannel_uart_host_seen());
     boot(4095, 0, 1, 1000);
     assert(dockchannel_uart_host_seen());
@@ -337,7 +339,7 @@ def test_window_once_per_chain_and_logged(tmp_path):
 def test_stage1_tells_the_next_stage_about_its_window(tmp_path):
     source = (ROOT / "src/chainload.c").read_text()
     start = source.index("int chainload_load(")
-    source = source[start:source.index("#else", start)]
+    source = source[source.index("static void stage1_ctxr_pin("):source.index("#else", start)]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -422,6 +424,12 @@ int main(void)
     size_t count = 0;
     /* No window on this boot: the next stage may offer its own. */
     assert(chainload_load("test", vars, &count, 2) == 0 && count == 0 && seen_count == 0);
+    /* Only the configured CTXR chainload advertises pin support. */
+    const char *ctxr = "12345678-abcd-1234-abcd-1234567890ab;m1n1/boot-ctxr.bin";
+    assert(chainload_load(ctxr, vars, &count, 2) == 0 && count == 1 && seen_count == 1);
+    assert(!strcmp(seen[0], "chosen.aurora,stage1-ctxr-pin=v1"));
+    count = 0;
+    assert(chainload_load(ctxr, vars, &count, 0) == 0 && count == 0 && seen_count == 0);
     /* A window was offered: pass it on. */
     offered = true;
     assert(chainload_load("test", vars, &count, 2) == 0 && count == 1 && seen_count == 1);
