@@ -200,8 +200,16 @@ int dt_set_gpu_t8152(void *dt)
     for (size_t b = 0; nub >= 0 && b < ARRAY_SIZE(builds); b++)
         if (string_is(nub, "uuid", builds[b].profiles[0].uuid))
             build = &builds[b];
-    if (!build)
+    if (!build) {
+#ifdef ESP_STAGE2
+        /* The ADT UUID is 36 characters plus a terminator. Never print an unbounded property. */
+        u32 len = 0;
+        const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+        printf("GPU: gfx-asc firmware %s is not a known G18G build\n",
+               uuid && len == 37 && !uuid[36] ? uuid : "(missing or malformed UUID)");
+#endif
         goto refused;
+    }
     const struct gpu_profile *profiles = build->profiles;
 
     const struct adt_segment_ranges *segments[2];
