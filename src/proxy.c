@@ -1,24 +1,20 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "proxy.h"
-#include "cpufreq.h"
-#include "dapf.h"
 #include "dart.h"
 #include "display.h"
 #include "exception.h"
 #include "fb.h"
 #include "gxf.h"
 #include "heapblock.h"
-#include "hv.h"
-#include "hv_sprr.h"
 #include "iodev.h"
-#include "kboot.h"
 #include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
 #include "nvme.h"
 #include "payload.h"
-#include "pcie.h"
 #include "pmgr.h"
 #include "smp.h"
 #include "string.h"
@@ -32,8 +28,18 @@
 #include "wdt.h"
 #include "xnuboot.h"
 
-#include "minilzlib/minlzma.h"
 #include "tinf/tinf.h"
+
+#ifndef STAGE1
+#include "cpufreq.h"
+#include "dapf.h"
+#include "hv.h"
+#include "hv_sprr.h"
+#include "kboot.h"
+#include "pcie.h"
+
+#include "minilzlib/minlzma.h"
+#endif
 
 void *rust_read_gigalocker(size_t *);
 void rust_free_gigalocker(void *, size_t);
@@ -119,6 +125,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             memcpy(next_stage.args, &request->args[1], 5 * sizeof(u64));
             next_stage.restore_logo = true;
             return 1;
+#ifndef STAGE1
         case P_GL1_CALL:
             reply->retval = gl1_call((void *)request->args[0], request->args[1], request->args[2],
                                      request->args[3], request->args[4]);
@@ -127,6 +134,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = gl2_call((void *)request->args[0], request->args[1], request->args[2],
                                      request->args[3], request->args[4]);
             break;
+#endif
         case P_GET_SIMD_STATE:
             get_simd_state((void *)request->args[0]);
             break;
@@ -358,6 +366,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 reply->status = S_ERROR;
             break;
 
+#ifndef STAGE1
         case P_XZDEC: {
             uint32_t destlen, srclen;
             destlen = request->args[3];
@@ -368,6 +377,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 reply->retval = ~0L;
             break;
         }
+#endif
         case P_GZDEC: {
             unsigned int destlen, srclen;
             destlen = request->args[3];
@@ -449,6 +459,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             free((void *)request->args[0]);
             break;
 
+#ifndef STAGE1
         case P_KBOOT_BOOT:
 #ifdef SPTM_VIRT
             /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT builds (see
@@ -481,6 +492,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 return 1;
             reply->status = S_ERROR;
             break;
+#endif
 
         case P_PMGR_POWER_ENABLE:
             reply->retval = pmgr_power_enable(request->args[0]);
@@ -568,6 +580,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 reply->status = S_ERROR;
             break;
 
+#ifndef STAGE1
         case P_HV_INIT:
             if (hv_init())
                 reply->status = S_ERROR;
@@ -629,6 +642,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_HV_SPRR_SET_ACTIVE:
             hv_sprr_set_active(request->args[0]);
             break;
+#endif
 
         case P_FB_INIT:
             fb_init(request->args[0]);
@@ -662,12 +676,14 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             fb_improve_logo();
             break;
 
+#ifndef STAGE1
         case P_PCIE_INIT:
             reply->retval = pcie_init();
             break;
         case P_PCIE_SHUTDOWN:
             reply->retval = pcie_shutdown();
             break;
+#endif
 
         case P_NVME_INIT:
             reply->retval = nvme_init();
@@ -703,6 +719,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = display_is_external;
             break;
 
+#ifndef STAGE1
         case P_DAPF_INIT_ALL:
             reply->retval = dapf_init_all();
             break;
@@ -722,6 +739,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                                 ? -1
                                 : cpufreq_set_cluster_pstate(request->args[0], request->args[1]);
             break;
+#endif
 
         case P_READ_GIGALOCKER: {
             size_t size = 0;

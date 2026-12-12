@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "adt.h"
 #include "pcie.h"
 #include "pmgr.h"
@@ -1185,11 +1187,13 @@ int pcie_init(void)
         return 1;
     }
 
+#ifndef STAGE1
     if (chip_id == T6050) {
         int ret = pcie_t6050_init();
         pcie_initialized = !ret;
         return ret;
     }
+#endif
 
     const char *primary = pcie_ans_path();
     if (pcie_block_skips_generic_init(primary)) {
@@ -1218,6 +1222,7 @@ void pcie_set_os_restores_apcie(bool restores)
     pcie_os_restores_apcie = restores;
 }
 
+#ifndef STAGE1
 /*
  * A host the OS parks and restores across a sleep itself (pcie_os_restores_host_fdt(): Linux's
  * T6030 sleep controller names it in apple,pcie-host) is the OS's on the way back. Replaying this
@@ -1234,6 +1239,7 @@ void pcie_set_os_restores_hosts(void *dt)
             printf("pcie: the OS brings %s's host back from a sleep itself\n", state->up_path);
     }
 }
+#endif
 
 /*
  * Whether the ADT leaves a system sleep's PCIe bring-up to aura at all: an ANS without
