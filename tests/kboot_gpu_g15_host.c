@@ -3906,11 +3906,21 @@ static void t8142_stage1_opp_sram_overflow(void)
 /* ---------- T8140 (A18 Pro, G17P): both roles' __DATA as gpu-fw-data ---------- */
 
 /* The J700's sgx data regions, from its ADT: gfx-data, then gfx1-data right after it. */
-#define T8140_GFX_DATA       0x10001d7c000UL
-#define T8140_GFX_DATA_SIZE  0x134000UL
-#define T8140_GFX1_DATA      (T8140_GFX_DATA + T8140_GFX_DATA_SIZE)
-#define T8140_GFX1_DATA_SIZE 0x12c000UL
-#define T8140_GPU            "/soc/gpu@482600000"
+#define T8140_GFX_DATA             0x10001d7c000UL
+#define T8140_GFX_DATA_SIZE        0x134000UL
+#define T8140_GFX1_DATA            (T8140_GFX_DATA + T8140_GFX_DATA_SIZE)
+#define T8140_GFX1_DATA_SIZE       0x12c000UL
+/* The J700's 27.2 sgx data layout: each role's __DATA followed by its __DATA_SHARED_RO. */
+#define T8140_272_GFX_DATA         0x10001d2c000UL
+#define T8140_272_GFX_DATA_SIZE    0xc0000UL
+#define T8140_272_GFX_RO           (T8140_272_GFX_DATA + T8140_272_GFX_DATA_SIZE)
+#define T8140_272_GFX_RO_SIZE      0x8000UL
+#define T8140_272_GFX1_DATA        (T8140_272_GFX_RO + T8140_272_GFX_RO_SIZE)
+#define T8140_272_GFX1_DATA_SIZE   0xb8000UL
+#define T8140_272_GFX1_RO          (T8140_272_GFX1_DATA + T8140_272_GFX1_DATA_SIZE)
+#define T8140_272_GFX1_RO_SIZE     0x8000UL
+#define T8140_272_SPAN_SIZE        (T8140_272_GFX1_RO + T8140_272_GFX1_RO_SIZE - T8140_272_GFX_DATA)
+#define T8140_GPU                  "/soc/gpu@482600000"
 
 enum t8140_case {
     T8140_CONTIGUOUS,
@@ -3918,6 +3928,11 @@ enum t8140_case {
     T8140_NO_GFX1,     /* the ADT has no gfx1-data */
     T8140_ON_RESERVED, /* another enabled reserved-memory node covers part of the span */
     T8140_UNALIGNED,   /* gfx-data-size not a multiple of 16 KiB */
+    T8140_SHARED_RO,   /* 27.2: gfx-data, gfx-data-shared-ro, gfx1-data, gfx1-data-shared-ro */
+    T8140_SHARED_RO_APART,      /* gap between gfx-data-shared-ro and gfx1-data */
+    T8140_SHARED_RO_NO_GFX1_RO, /* gfx1-data-shared-ro missing/zero */
+    T8140_SHARED_RO_UNALIGNED,  /* gfx-data-shared-ro-size not a multiple of 16 KiB */
+    T8140_SHARED_RO_ON_RESERVED, /* neighbour overlaps gfx1-data-shared-ro */
 };
 
 static void t8140_setup(enum t8140_case c, bool fw_data_node)
@@ -3955,18 +3970,38 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
         snprintf(prop, sizeof(prop), "%s-size", regions[i].name);
         hset_u64(sgx, strdup(prop), regions[i].size);
     }
-    hset_u64(sgx, "gfx-data-base", T8140_GFX_DATA);
-    hset_u64(sgx, "gfx-data-size",
-             c == T8140_UNALIGNED ? T8140_GFX_DATA_SIZE + 0x1000 : T8140_GFX_DATA_SIZE);
-    if (c != T8140_NO_GFX1) {
-        hset_u64(sgx, "gfx1-data-base", T8140_GFX1_DATA + (c == T8140_APART ? 0x4000 : 0));
-        hset_u64(sgx, "gfx1-data-size", T8140_GFX1_DATA_SIZE);
+    bool shared_ro = c >= T8140_SHARED_RO;
+    if (shared_ro) {
+        hset_u64(sgx, "gfx-data-base", T8140_272_GFX_DATA);
+        hset_u64(sgx, "gfx-data-size", T8140_272_GFX_DATA_SIZE);
+        hset_u64(sgx, "gfx-data-shared-ro-base", T8140_272_GFX_RO);
+        hset_u64(sgx, "gfx-data-shared-ro-size",
+                 c == T8140_SHARED_RO_UNALIGNED ? T8140_272_GFX_RO_SIZE + 0x1000
+                                                : T8140_272_GFX_RO_SIZE);
+        u64 gfx1_base = T8140_272_GFX1_DATA + (c == T8140_SHARED_RO_APART ? 0x4000 : 0);
+        hset_u64(sgx, "gfx1-data-base", gfx1_base);
+        hset_u64(sgx, "gfx1-data-size", T8140_272_GFX1_DATA_SIZE);
+        if (c == T8140_SHARED_RO_NO_GFX1_RO) {
+            hset_u64(sgx, "gfx1-data-shared-ro-base", 0);
+            hset_u64(sgx, "gfx1-data-shared-ro-size", 0);
+        } else {
+            hset_u64(sgx, "gfx1-data-shared-ro-base", gfx1_base + T8140_272_GFX1_DATA_SIZE);
+            hset_u64(sgx, "gfx1-data-shared-ro-size", T8140_272_GFX1_RO_SIZE);
+        }
+    } else {
+        hset_u64(sgx, "gfx-data-base", T8140_GFX_DATA);
+        hset_u64(sgx, "gfx-data-size",
+                 c == T8140_UNALIGNED ? T8140_GFX_DATA_SIZE + 0x1000 : T8140_GFX_DATA_SIZE);
+        if (c != T8140_NO_GFX1) {
+            hset_u64(sgx, "gfx1-data-base", T8140_GFX1_DATA + (c == T8140_APART ? 0x4000 : 0));
+            hset_u64(sgx, "gfx1-data-size", T8140_GFX1_DATA_SIZE);
+        }
+        /* 26A428 has no __DATA_SHARED_RO on T8140: the ADT carries the properties as zero */
+        hset_u64(sgx, "gfx-data-shared-ro-base", 0);
+        hset_u64(sgx, "gfx-data-shared-ro-size", 0);
+        hset_u64(sgx, "gfx1-data-shared-ro-base", 0);
+        hset_u64(sgx, "gfx1-data-shared-ro-size", 0);
     }
-    /* 26A428 has no __DATA_SHARED_RO on T8140: the ADT carries the properties as zero */
-    hset_u64(sgx, "gfx-data-shared-ro-base", 0);
-    hset_u64(sgx, "gfx-data-shared-ro-size", 0);
-    hset_u64(sgx, "gfx1-data-shared-ro-base", 0);
-    hset_u64(sgx, "gfx1-data-shared-ro-size", 0);
 
     void *dt = dtbuf;
     CHK(fdt_create_empty_tree(dt, sizeof(dtbuf)));
@@ -3996,9 +4031,12 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
     for (size_t i = 0; i < ARRAY_SIZE(nodes); i++)
         add_resv(dt, resv, nodes[i], 0x50 + i);
     /* The video codec's firmware ends where gfx-data starts, the next region starts after gfx1 */
-    static const u64 neighbours[][2] = {
-        {0x10001c4c000UL, T8140_GFX_DATA - 0x10001c4c000UL},
-        {T8140_GFX1_DATA + T8140_GFX1_DATA_SIZE, 0x4000},
+    u64 span_start = shared_ro ? T8140_272_GFX_DATA : T8140_GFX_DATA;
+    u64 span_end = shared_ro ? (T8140_272_GFX_DATA + T8140_272_SPAN_SIZE)
+                             : (T8140_GFX1_DATA + T8140_GFX1_DATA_SIZE);
+    const u64 neighbours[][2] = {
+        {0x10001c4c000UL, span_start - 0x10001c4c000UL},
+        {span_end, 0x4000},
     };
     for (size_t i = 0; i < ARRAY_SIZE(neighbours); i++) {
         char name[48];
@@ -4006,7 +4044,8 @@ static void t8140_setup(enum t8140_case c, bool fw_data_node)
         int n = fdt_add_subnode(dt, resv, name);
         CHK(n);
         fdt64_t reg[2];
-        fdt64_st(&reg[0], neighbours[i][0] - (c == T8140_ON_RESERVED && i ? 0x4000 : 0));
+        bool overlap = (c == T8140_ON_RESERVED || c == T8140_SHARED_RO_ON_RESERVED) && i;
+        fdt64_st(&reg[0], neighbours[i][0] - (overlap ? 0x4000 : 0));
         fdt64_st(&reg[1], neighbours[i][1]);
         CHK(fdt_setprop(dt, n, "reg", reg, sizeof(reg)));
         CHK(fdt_setprop(dt, n, "no-map", NULL, 0));
@@ -4089,6 +4128,44 @@ static void t8140_no_fw_data_node(void)
     t8140_expect_gpu_on();
     assert(fdt_path_offset(dtbuf, "/reserved-memory/gpu-fw-data") < 0);
     assert(!log_has("gpu-fw-data"));
+}
+
+/* 27.2: both roles' __DATA and contiguous __DATA_SHARED_RO tails span one gpu-fw-data region. */
+static void t8140_fw_data_shared_ro(void)
+{
+    t8140_setup(T8140_SHARED_RO, true);
+    CHK(dt_set_gpu_g17(dtbuf, &g17_soc_t8140));
+    t8140_expect_gpu_on();
+    u64 base, size;
+    t8142_reg("/reserved-memory/gpu-fw-data", &base, &size);
+    assert(base == T8140_272_GFX_DATA && size == T8140_272_SPAN_SIZE);
+    assert(size == 0x188000UL);
+    assert(!strcmp(status_of(dtbuf, "/reserved-memory/gpu-fw-data"), "okay"));
+    assert(prop_len(dtbuf, "/reserved-memory/gpu-fw-data", "no-map") == 0);
+}
+
+static void t8140_fw_data_shared_ro_apart(void)
+{
+    t8140_setup(T8140_SHARED_RO_APART, true);
+    t8140_expect_no_fw_data("firmware data segments are not contiguous");
+}
+
+static void t8140_fw_data_shared_ro_no_gfx1_ro(void)
+{
+    t8140_setup(T8140_SHARED_RO_NO_GFX1_RO, true);
+    t8140_expect_no_fw_data("firmware data segments are not contiguous");
+}
+
+static void t8140_fw_data_shared_ro_unaligned(void)
+{
+    t8140_setup(T8140_SHARED_RO_UNALIGNED, true);
+    t8140_expect_no_fw_data("firmware data segments are not contiguous");
+}
+
+static void t8140_fw_data_shared_ro_on_reserved(void)
+{
+    t8140_setup(T8140_SHARED_RO_ON_RESERVED, true);
+    t8140_expect_no_fw_data("overlaps /reserved-memory/asc-firmware@");
 }
 #endif
 
@@ -4276,6 +4353,11 @@ static const struct {
     {"t8140-fw-data-on-reserved", t8140_fw_data_on_reserved},
     {"t8140-fw-data-unaligned", t8140_fw_data_unaligned},
     {"t8140-no-fw-data-node", t8140_no_fw_data_node},
+    {"t8140-fw-data-shared-ro", t8140_fw_data_shared_ro},
+    {"t8140-fw-data-shared-ro-apart", t8140_fw_data_shared_ro_apart},
+    {"t8140-fw-data-shared-ro-no-gfx1-ro", t8140_fw_data_shared_ro_no_gfx1_ro},
+    {"t8140-fw-data-shared-ro-unaligned", t8140_fw_data_shared_ro_unaligned},
+    {"t8140-fw-data-shared-ro-on-reserved", t8140_fw_data_shared_ro_on_reserved},
 #endif
 };
 

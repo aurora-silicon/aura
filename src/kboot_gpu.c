@@ -3462,9 +3462,10 @@ apart:
 }
 
 /*
- * On T8140, iBoot loads both roles' __DATA back to back (sgx gfx-data, then gfx1-data), and each
- * role's firmware keeps its RTKit crash log in its own __DATA: the crash log requests name a
- * physical address there. A DT with a /reserved-memory/gpu-fw-data node gets the span of both as
+ * On T8140, iBoot loads both roles' __DATA back to back (sgx gfx-data, then gfx1-data, or with
+ * each role's __DATA_SHARED_RO immediately following its __DATA on macOS 27.2), and each role's
+ * firmware keeps its RTKit crash log in its own __DATA: the crash log requests name a physical
+ * address there. A DT with a /reserved-memory/gpu-fw-data node gets the span of those segments as
  * that node's reg, which the DT keeps no-map, so the kernel can map the log the firmware asks for.
  * The region is not needed to run the GPU: ADT data that is missing, unaligned, apart, or on
  * another enabled reserved-memory node leaves the node as the DT has it (disabled), and the GPU
@@ -3486,11 +3487,33 @@ static int g17_set_data_span(void *dt, int sgx)
             return 0;
         }
     }
+    u64 start = base[0], end = base[1] + size[1];
+
     if (base[1] != base[0] + size[0]) {
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+        static const char *const ro[2] = {"gfx-data-shared-ro", "gfx1-data-shared-ro"};
+        u64 ro_base[2], ro_size[2];
+
+        for (int i = 0; i < 2; i++) {
+            if (gpu_adt_region(sgx, ro[i], &ro_base[i], &ro_size[i]) ||
+                ((ro_base[i] | ro_size[i]) & (SZ_16K - 1)) ||
+                ro_base[i] > UINT64_MAX - ro_size[i] || ro_base[i] != base[i] + size[i]) {
+                printf("FDT: GPU: firmware data segments are not contiguous, leaving %s disabled\n",
+                       path);
+                return 0;
+            }
+        }
+        if (ro_base[0] + ro_size[0] != base[1]) {
+            printf("FDT: GPU: firmware data segments are not contiguous, leaving %s disabled\n",
+                   path);
+            return 0;
+        }
+        end = ro_base[1] + ro_size[1];
+#else
         printf("FDT: GPU: firmware data segments are not contiguous, leaving %s disabled\n", path);
         return 0;
+#endif
     }
-    u64 start = base[0], end = base[1] + size[1];
 
     int resv = fdt_parent_offset(dt, node), other;
     fdt_for_each_subnode(other, dt, resv)
