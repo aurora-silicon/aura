@@ -4,6 +4,8 @@
 from pathlib import Path
 import subprocess
 
+from host_compiler import host_cc
+
 
 def test_payload_profile_host(tmp_path):
     repo = Path(__file__).resolve().parents[2]
@@ -20,7 +22,8 @@ def test_payload_profile_host(tmp_path):
         libfdt / "fdt_addresses.c",
     ]
     subprocess.run(
-        ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(repo / "src"),
+        host_cc() + ["-std=gnu11", "-Wall", "-Wextra", "-Werror",
+         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", str(repo / "src"),
          *[str(s) for s in sources], "-o", str(binary)],
         check=True,
     )
