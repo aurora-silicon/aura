@@ -12,6 +12,8 @@
  * 5 AXI2AF, 8.. port 0 (8 config, 10 PHY glue).
  */
 
+#include "../build/build_cfg.h"
+
 #include "j813_n1.h"
 #include "adt.h"
 #include "pcie_port.h"
@@ -202,7 +204,18 @@ static int j813_n1_link(void)
     }
     mdelay(100);
 
+#ifdef ESP_STAGE2
     pcie_reset_port(port, PCIE_PORT_GP_GEN4);
+#else
+    static const u32 port_reset[][2] = {
+        {0x88, 0x110},       {0x148, 0xffffffff}, {0x210, 0xffffffff}, {0x84, 0},
+        {0x104, 0xfffffff0}, {0x124, 0x100},      {0x16c, 0},          {0x13c, 0},
+        {0x800, 0x100100},   {0x808, 0x1001ff},   {0x82c, 0x10000},    {0x130, 0x3020000},
+        {0x140, 0x10},       {0x144, 0x253770},   {0x834, 0},          {0x83c, 0},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
+        write32(port + port_reset[i][0], port_reset[i][1]);
+#endif
     if (j813_tunables(APCIE_PORT, "apcie-config-tunables", port))
         return -1;
     set32(port + PORT_APPCLK, BIT(0));

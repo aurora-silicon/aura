@@ -19,6 +19,9 @@
 #define PORT_RID2SID      0x3000
 #define PORT_MSIMAP       0x3800
 
+#ifdef ESP_STAGE2
+/* Retain the original reset implementations in Stage 1. The host comparison
+ * covers both stages so a layout change cannot silently diverge. */
 /* Pass exactly one layout. The GP sequences leave both mapping tables intact. */
 enum pcie_port_layout {
     PCIE_PORT_MSI = BIT(0),
@@ -30,5 +33,6 @@ enum pcie_port_layout {
 };
 
 void pcie_reset_port(u64 port, enum pcie_port_layout layout);
+#endif
 
 #endif

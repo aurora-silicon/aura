@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "adt.h"
 #include "pcie.h"
 #include "pcie_port.h"
@@ -275,6 +277,7 @@ struct state {
 
 static struct state controllers[NUM_CONTROLLERS];
 
+#ifdef ESP_STAGE2
 /*
  * Keep the order of the port writes before apcie-config-tunables, including the map
  * clears between the internal reset and 0x130. The GP paths train the link without
@@ -333,6 +336,7 @@ void pcie_reset_port(u64 port, enum pcie_port_layout layout)
             write32(port + reset[i].offset + 4 * j, reset[i].value);
     }
 }
+#endif
 
 /* Check every T8140 ADT window and tunable before PMGR or MMIO changes. */
 static int pcie_t8140_preflight(const char *path, int *adt_path, u32 ports, u32 reg_len)
@@ -975,12 +979,59 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
             clear32(state->axi_base + 0x600, BIT(16));
         }
 
+#ifdef ESP_STAGE2
         if (state->pcie_regs->type == APCIE_T602X)
             pcie_reset_port(state->port_base[port],
                             controller == APCIE ? PCIE_PORT_MSI : PCIE_PORT_MSI_GE);
         else if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140)
             pcie_reset_port(state->port_base[port],
                             controller == APCIE ? PCIE_PORT_RID_MSI : PCIE_PORT_RID_MSI_GE);
+#else
+        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
+            state->pcie_regs->type == APCIE_T8140) {
+            write32(state->port_base[port] + 0x88, 0x110);
+            write32(state->port_base[port] + 0x100, 0xffffffff);
+            write32(state->port_base[port] + 0x148, 0xffffffff);
+            write32(state->port_base[port] + 0x210, 0xffffffff);
+            write32(state->port_base[port] + 0x80, 0x0);
+            write32(state->port_base[port] + 0x84, 0x0);
+            if (state->pcie_regs->type == APCIE_T602X) {
+                write32(state->port_base[port] + 0x104, 0x7fffffff);
+            } else if (state->pcie_regs->compat == APCIE_T8122 ||
+                       state->pcie_regs->type == APCIE_T8140) {
+                write32(state->port_base[port] + 0x104, 0xfffffff0);
+            }
+            write32(state->port_base[port] + 0x124, 0x100);
+            write32(state->port_base[port] + 0x16c, 0x0);
+            write32(state->port_base[port] + 0x13c, 0x10);
+            write32(state->port_base[port] + 0x800, 0x100100);
+            write32(state->port_base[port] + 0x808, 0x1000ff);
+            write32(state->port_base[port] + 0x82c, 0x0);
+            if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
+                for (int i = 0; i < 16; i++) {
+                    write32(state->port_base[port] + 0x3000 + 4 * i, 0);
+                }
+            }
+            // It seems fine to write the full range (512) here.
+            for (int i = 0; i < 512; i++) {
+                write32(state->port_base[port] + PORT_MSIMAP + 4 * i, 0);
+            }
+            if (state->pcie_regs->type == APCIE_T602X) {
+                write32(state->port_base[port] + 0x397c, 0x0);
+            }
+            if (controller == APCIE)
+                write32(state->port_base[port] + 0x130, 0x3000000);
+            else
+                write32(state->port_base[port] + 0x130, 0x3000008);
+            write32(state->port_base[port] + 0x140, 0x10);
+            write32(state->port_base[port] + 0x144, 0x253770);
+            write32(state->port_base[port] + 0x21c, 0x0);
+            write32(state->port_base[port] + 0x834, 0x0);
+            if (controller != APCIE || state->pcie_regs->compat == APCIE_T8122 ||
+                state->pcie_regs->type == APCIE_T8140)
+                write32(state->port_base[port] + 0x83c, 0x0);
+        }
+#endif
 
         if (state->pcie_regs->type == APCIE_T8140)
             printf("pcie: T8140 port %d config tunables\n", port);
