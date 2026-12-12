@@ -240,18 +240,21 @@ endif
 # initialize a framebuffer). Default ON fleet-wide; pass STAGE1_DISPLAY=0 for a headless Stage 1
 # that adopts an existing iBoot framebuffer (laptops) without linking DCP/DPTX drivers.
 STAGE1_DISPLAY ?= 1
-ifeq ($(filter 0 1,$(STAGE1_DISPLAY)),)
+STAGE1_DISPLAY_VAL := $(strip $(STAGE1_DISPLAY))
+ifneq ($(STAGE1_DISPLAY_VAL),0)
+ifneq ($(STAGE1_DISPLAY_VAL),1)
 $(error STAGE1_DISPLAY must be 0 or 1)
+endif
 endif
 ifeq ($(STAGE1_BUILD),1)
 ifeq ($(NO_DISPLAY),1)
 ifeq ($(origin STAGE1_DISPLAY),command line)
-ifeq ($(STAGE1_DISPLAY),1)
+ifeq ($(STAGE1_DISPLAY_VAL),1)
 $(error STAGE1_DISPLAY=1 and NO_DISPLAY=1 are mutually exclusive)
 endif
 endif
 STAGE1_HEADLESS := 1
-else ifeq ($(STAGE1_DISPLAY),0)
+else ifeq ($(STAGE1_DISPLAY_VAL),0)
 STAGE1_HEADLESS := 1
 CFG += NO_DISPLAY
 endif

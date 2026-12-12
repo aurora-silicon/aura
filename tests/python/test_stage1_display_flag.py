@@ -73,13 +73,23 @@ def test_stage1_display_default_on_and_opt_out():
 
 
 def test_stage1_display_rejects_invalid_and_conflicting_flags():
-    r_bad = _make_pn("CHAINLOADING=1", "STAGE1_DISPLAY=2", check=False)
-    assert r_bad.returncode != 0
-    assert "STAGE1_DISPLAY must be 0 or 1" in r_bad.stderr
+    for bad in ("2", "", "0 junk", "0 1", "1 bogus"):
+        r_bad = _make_pn("CHAINLOADING=1", f"STAGE1_DISPLAY={bad}", check=False)
+        assert r_bad.returncode != 0, bad
+        assert "STAGE1_DISPLAY must be 0 or 1" in r_bad.stderr, bad
 
-    r_conflict = _make_pn("CHAINLOADING=1", "STAGE1_DISPLAY=1", "NO_DISPLAY=1", check=False)
-    assert r_conflict.returncode != 0
-    assert "mutually exclusive" in r_conflict.stderr
+    for padded_one in ("1", "1 ", " 1 "):
+        r_conflict = _make_pn(
+            "CHAINLOADING=1", f"STAGE1_DISPLAY={padded_one}", "NO_DISPLAY=1", check=False
+        )
+        assert r_conflict.returncode != 0, padded_one
+        assert "mutually exclusive" in r_conflict.stderr, padded_one
+
+    # Leading/trailing whitespace around 0 still selects headless Stage 1.
+    padded_zero = _parse_vars(_make_pn("CHAINLOADING=1", "STAGE1_DISPLAY=0 ").stdout)
+    assert padded_zero["STAGE1_HEADLESS"] == ["1"]
+    assert "NO_DISPLAY" in padded_zero["CFG"]
+    assert "build/dcp.o" not in set(padded_zero["BUILD_ALL_OBJS"])
 
 
 def test_display_c_no_display_compiles_without_dcp_symbols(tmp_path):
