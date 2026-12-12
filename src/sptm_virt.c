@@ -555,7 +555,7 @@ bool sptm_virt_cpu_in_xnu(void)
 #define SPTM_VIRT_PARK_TIMEOUT_US 300000
 
 volatile int sptm_virt_parking_cpu = -1;
-static u64 sptm_virt_parked_mask;
+u64 sptm_virt_parked_mask;
 
 static_assert(MAX_CPUS <= 64, "sptm_virt_parked_mask requires MAX_CPUS <= 64");
 
