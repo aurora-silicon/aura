@@ -1871,11 +1871,11 @@ static void t8122_j613_standin_fuse_off(void)
     free(gpu0), free(opp0), free(resv0), free(gpu1), free(opp1), free(resv1);
 }
 
-static void t8122_j613_standin_fuse_on(void)
+static void expect_standin_fuse_on(void)
 {
-    /* chosen.aurora,t8122-gpu-fuse-leakage=1: the first value takes the stand-in's place */
-    prepare_j613_standin_fuse(1, 0);
-    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(identity_u32("probe-result") == T8122_ID_PASS);
+    assert(pmgr_enables == 1 && !pmgr_disables && !unguarded_faults);
     assert(gpu_u32("apple,core-leak-coef") == float_bits(10924.0f));
     assert(gpu_u32("apple,sram-leak-coef") == 0);
     assert(log_has("FDT: GPU: T8122 leakage: 10924, from this Mac's fuse "
@@ -1896,6 +1896,14 @@ static void t8122_j613_standin_fuse_on(void)
     assert(n == 14);
 }
 
+static void t8122_j613_standin_fuse_on(void)
+{
+    /* chosen.aurora,t8122-gpu-fuse-leakage=1: the first value takes the stand-in's place */
+    prepare_j613_standin_fuse(1, 0);
+    run();
+    expect_standin_fuse_on();
+}
+
 static void t8122_j613_standin_fuse_on_fault(void)
 {
     /* The switch with no fuse values: the setup refuses, it does not fall back to the stand-in */
@@ -1911,16 +1919,11 @@ static void t8122_j613_standin_fuse_on_fault(void)
 
 static void t8122_standin_fuse_not_air(void)
 {
-    /* A non-Air T8122 root: the fuse is still read (it is the die's), but the full start
-     * cannot publish the identity witness, so the switch is refused */
-    prepare_j613_setup(0x3ff, 1);
+    /* With the GPU switch set, the measured identity admits a root with no board name. */
+    prepare_j613_standin_fuse(1, 0);
     CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,t8122"));
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-fuse-leakage",
-                           "1"));
     run();
-    expect_gpu_off(dtbuf);
-    assert(!pmgr_enables && mmio_reads == 2 && !unguarded_faults);
-    assert(log_has("full-start T8122 identity node unavailable"));
+    expect_standin_fuse_on();
 }
 
 /* Each Air hands over its own fuse, clock and power values. */
