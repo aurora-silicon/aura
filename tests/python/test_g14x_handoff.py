@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT AND GPL-2.0-only
+"""Run the G14X handoff cases with the host libfdt fixture."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux GPU host fixture")
+def test_g14x_handoff():
+    root = Path(__file__).resolve().parents[2]
+    scenarios = (
+        "g14s-27-pmp-domain g14c-27-pmp-domain g14c-27-identity "
+        "g14c-27-handoff g14c-27-aux-opp"
+    )
+    subprocess.run(
+        ["sh", "tests/run-kboot-gpu-g15.sh"],
+        cwd=root,
+        env={**os.environ, "G15_SCENARIOS": scenarios},
+        check=True,
+        timeout=180,
+    )
