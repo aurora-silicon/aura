@@ -8253,23 +8253,28 @@ static int dt_t8140_refusal_group(const char *compatible, struct dt_t8140_refusa
             if (node < 0)
                 return -1;
             group->providers[role][i] = node;
-#ifdef ESP_STAGE2
-            bool match;
-            if (role == 2)
-                match = !fdt_node_check_compatible(dt, node, "apple,t8140-asc-mailbox") ||
-                        !fdt_node_check_compatible(dt, node, "apple,t8140-secure-rtbuddy-proxy");
-            else
-                match = !fdt_node_check_compatible(
-                    dt, node, role < 2 ? "apple,t8140-dart" : "apple,t8140-pmgr-pwrstate");
-            if (!match)
-                return -1;
-#else
             const char *type = role < 2    ? "apple,t8140-dart"
                                : role == 2 ? "apple,t8140-asc-mailbox"
                                            : "apple,t8140-pmgr-pwrstate";
+#ifdef ESP_STAGE2
+            /* The internal DCP can also use a second, zero-cell RTBuddy
+             * proxy. Keep it in the group for shared-consumer checks. */
+            if (role == 2 && i == 1 && group->count[role] == 2 &&
+                !strcmp(compatible, "apple,t8140-dcp") &&
+                !fdt_node_check_compatible(dt, node, "apple,t8140-secure-rtbuddy-proxy")) {
+                int len;
+                const char *names = fdt_getprop(dt, group->controller, "mbox-names", &len);
+                static const char expected[] = "mbox\0secure";
+                if (!names || len != sizeof(expected) || memcmp(names, expected, sizeof(expected)))
+                    return -1;
+                if (!fdt_getprop(dt, group->controller, "mboxes", &len) ||
+                    len != 2 * sizeof(fdt32_t))
+                    return -1;
+                continue;
+            }
+#endif
             if (fdt_node_check_compatible(dt, node, type))
                 return -1;
-#endif
         }
     }
     return 0;
@@ -8365,6 +8370,11 @@ static int dt_t8140_refusal_preflight(bool whole, struct dt_t8140_refusal_group 
         bool owned = role == 0   ? node == group->controller
                      : role == 1 ? dt_t8140_refusal_master(node, internal, external, i < 5) == 1
                                  : dt_t8140_group_has(group, role - 2, node);
+#ifdef ESP_STAGE2
+        /* A mailbox alias still identifies the ASC, never the optional proxy. */
+        if (role == 4 && fdt_node_check_compatible(dt, node, "apple,t8140-asc-mailbox"))
+            return -1;
+#endif
         if (!owned)
             return -1;
     }

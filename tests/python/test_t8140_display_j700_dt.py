@@ -93,13 +93,6 @@ static asc_dev_t *asc_init(const char *path)
     return NULL;
 }
 static void asc_free(asc_dev_t *asc) { (void)asc; }
-static int quiesce_fault, table_fault, init_fault;
-static unsigned int quiesce_calls;
-static bool rtkit_quiesce_inherited(asc_dev_t *asc)
-{
-    quiesce_calls++;
-    return quiesce_fault != (asc == &asc_devs[1] ? 2 : 1);
-}
 
 ''' + asc_enum + '\n' + asc_check + r'''
 static const struct run dcp[] = {
@@ -480,7 +473,6 @@ static void setup(const char *dtb_path)
     cur_boot_args.video.stride = 0x1788;
     cur_boot_args.video.height = 2416;
     reservation_calls = 0;
-    quiesce_fault = table_fault = init_fault = 0;
     ext_power = true;
     hole_dcp_vram = hole_dcp_firmware = hole_ext = false;
     bad_carveout = bad_segment = false;
@@ -926,24 +918,52 @@ int main(int argc, char **argv)
     const fdt32_t *cur_mboxes = fdt_getprop(dt, off(DCP), "mboxes", &mbox_len);
     assert(cur_mboxes && mbox_len >= 4);
     u32 first_mbox = fdt32_to_cpu(cur_mboxes[0]);
-    if (fdt_path_offset(dt, "/soc/mailbox@452e7c000") < 0) {
+    const char *proxy = "/soc/mailbox@452e7c000";
+    if (fdt_path_offset(dt, proxy) < 0) {
         int sec = fdt_add_subnode(dt, off("/soc"), "mailbox@452e7c000");
         assert(sec >= 0);
         assert(!fdt_setprop_string(dt, sec, "compatible", "apple,t8140-secure-rtbuddy-proxy"));
         assert(!fdt_setprop_u32(dt, sec, "#mbox-cells", 0));
         assert(!fdt_setprop_string(dt, sec, "status", "okay"));
         assert(!fdt_setprop_u32(dt, sec, "phandle", 0xfe01));
+        assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0secure", sizeof("mbox\0secure")));
         fdt32_t pair[2] = {cpu_to_fdt32(first_mbox), cpu_to_fdt32(0xfe01)};
         assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
     }
     asc_state[1].status = 0x6d;
     assert(dt_set_display_t8140() == 0);
     expect_internal_only();
-    expect("/soc/mailbox@452e7c000", "okay");
+    expect(proxy, "okay");
+
+    u32 ph = phandle_of(proxy);
+    const fdt32_t pair[] = {cpu_to_fdt32(first_mbox), cpu_to_fdt32(ph)};
+    struct dt_t8140_refusal_group in_group, ext_group;
+    assert(!dt_t8140_refusal_preflight(true, &in_group, &ext_group));
+    assert(!fdt_setprop_string(dt, off("/aliases"), "dcp_mbox", proxy));
+    assert(dt_t8140_refusal_preflight(true, &in_group, &ext_group) < 0);
+    assert(!fdt_delprop(dt, off("/aliases"), "dcp_mbox"));
+    assert(!fdt_setprop_u32(dt, off("/chosen"), "mboxes", ph));
+    assert(dt_t8140_refusal_preflight(true, &in_group, &ext_group) < 0);
+    assert(!fdt_delprop(dt, off("/chosen"), "mboxes"));
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0other", sizeof("mbox\0other")));
+    assert(dt_t8140_refusal_preflight(false, &in_group, &ext_group) < 0);
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0secure", sizeof("mbox\0secure")));
+    const fdt32_t reversed[] = {pair[1], pair[0]};
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", reversed, sizeof(reversed)));
+    assert(dt_t8140_refusal_preflight(false, &in_group, &ext_group) < 0);
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
+    const fdt32_t extra[] = {pair[0], pair[1], 0};
+    assert(!fdt_setprop_u32(dt, off(proxy), "#mbox-cells", 1));
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", extra, sizeof(extra)));
+    assert(dt_t8140_refusal_preflight(false, &in_group, &ext_group) < 0);
+    assert(!fdt_setprop_u32(dt, off(proxy), "#mbox-cells", 0));
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
+    printf("PASS internal proxy rejects aliases, sharing, invalid names, swapped slots and cells\n");
+
     asc_state[0].status = 0x6f;
     assert(dt_t8140_recheck_display() == 0);
     expect_withdrawn();
-    expect("/soc/mailbox@452e7c000", "disabled");
+    expect(proxy, "disabled");
     printf("PASS secure-rtbuddy-proxy mailbox accepted on refusal\n");
 
     setup(dtb);
@@ -954,6 +974,7 @@ int main(int argc, char **argv)
     assert(!fdt_setprop_u32(dt, bogus, "phandle", 0xfe02));
     fdt32_t bad_mboxes[2] = {cpu_to_fdt32(first_mbox), cpu_to_fdt32(0xfe02)};
     assert(!fdt_setprop(dt, off(DCP), "mboxes", bad_mboxes, sizeof(bad_mboxes)));
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0secure", sizeof("mbox\0secure")));
     asc_state[0].status = 0x6f;
     assert(dt_set_display_t8140() == -1);
     printf("PASS foreign mailbox compatible fails closed\n");
@@ -977,7 +998,7 @@ int main(int argc, char **argv)
     )
     result = subprocess.run([str(binary), str(dtb)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PASS ") == 29, result.stdout
+    assert result.stdout.count("PASS ") == 30, result.stdout
 
 
 def test_t8140_display_j700_fixture(tmp_path):
