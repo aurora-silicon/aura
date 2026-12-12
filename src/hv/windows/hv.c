@@ -503,17 +503,22 @@ void hv_windows_disable_nested_el2(void)
      * back to bare-metal EL1, restore 0xfffff000 so HalExtAppleInterruptController's
      * native AIC3 V2m bank receives PCIe MSIs (MSIMAP[0..31] is already populated).
      */
-    if ((chip_id == T6031 || chip_id == T6034) && adt) {
+    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034) && adt) {
+        const char *apcie_path = (chip_id == T6030) ? "/arm-io/apcie" : "/arm-io/apcie0";
+        const int port_reg_idx[2] = {
+            (chip_id == T6030) ? 7 : 8,
+            (chip_id == T6030) ? 11 : 13,
+        };
         int path[8];
-        if (adt_path_offset_trace(adt, "/arm-io/apcie0", path) >= 0) {
-            static const int port_reg_idx[2] = {8, 13};
+        if (adt_path_offset_trace(adt, apcie_path, path) >= 0) {
             for (int i = 0; i < 2; i++) {
                 u64 pbase = 0, psize = 0;
                 if (adt_get_reg(adt, path, "reg", port_reg_idx[i], &pbase, &psize) == 0 &&
                     psize >= 0x200 && (read32(pbase + 0x124) & 1u) != 0 &&
                     read32(pbase + 0x16c) == 0xfffff040u) {
                     write32(pbase + 0x16c, 0xfffff000u);
-                    printf("HV: restored apcie0 port%d MSIADDR to 0xfffff000 for EL1 AIC3\n", i);
+                    printf("HV: restored %s port%d MSIADDR to 0xfffff000 for EL1 AIC3\n",
+                           apcie_path, i);
                 }
             }
         }

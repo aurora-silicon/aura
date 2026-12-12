@@ -475,6 +475,7 @@ bool hv_t8152_gic(void);
 void hv_t8152_gic_restore_ich_only(void);
 void hv_t8152_gic_reset_for_el1(void);
 void hv_t8152_gic_raise(u64 cpu, u32 intid);
+int hv_t8152_gic_route_hw_spi(u32 intid);
 void hv_t8152_gic_timer_update(bool physical);
 bool hv_t8152_gic_timer_gate_eval(bool physical);
 void hv_t8152_gic_timer_clear_held(bool physical);
