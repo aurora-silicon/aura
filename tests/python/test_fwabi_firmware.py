@@ -22,6 +22,19 @@ def test_tables_equal_facts():
     assert own >= 40 and gpu >= 7
 
 
+def test_g14c_handoff_covers_both_image_revisions():
+    # Membership alone would let one revision disappear or be listed twice.
+    _, rows, bad = gen.rows(SOURCE)
+    assert not bad
+    selected = [uid for soc, ver, family, uid in rows
+                if (soc, ver, family) == ('T6021', 'V27_2', 'g14c')]
+    for build in gen.GPU_BUILDS['V27_2']:
+        expected = next(g['uuids'] for g in FACTS['gpu_images']
+                        if g['build'] == build and g['image'] == 'armfw_g14c')
+        assert len(set(expected)) == 2
+        assert sorted(selected) == sorted(expected)
+
+
 def test_emit_reproduces_rows():
     norm = lambda s: re.sub(r'\s+', '', s)
     rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}

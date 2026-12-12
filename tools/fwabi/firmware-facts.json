@@ -427,6 +427,14 @@
   },
   {
    "build": "26B123",
+   "image": "armfw_g14c",
+   "uuids": [
+    "05D9A046-205D-31EF-AF72-BF9DE702984C",
+    "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"
+   ]
+  },
+  {
+   "build": "26B123",
    "image": "armfw_g14g",
    "uuids": [
     "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
@@ -472,6 +480,14 @@
     "E4C42DAC-1831-3E9C-AEF3-185B9D08E62A",
     "6F1D6196-D971-349A-9EF3-C4A881D8CAF2",
     "2FF15E57-6B75-3421-922F-EE7EE927AC22"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14c",
+   "uuids": [
+    "05D9A046-205D-31EF-AF72-BF9DE702984C",
+    "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"
    ]
   },
   {
