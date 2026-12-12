@@ -974,6 +974,7 @@ int main(int argc, char **argv)
     assert(!fdt_setprop_u32(dt, bogus, "phandle", 0xfe02));
     fdt32_t bad_mboxes[2] = {cpu_to_fdt32(first_mbox), cpu_to_fdt32(0xfe02)};
     assert(!fdt_setprop(dt, off(DCP), "mboxes", bad_mboxes, sizeof(bad_mboxes)));
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0secure", sizeof("mbox\0secure")));
     asc_state[0].status = 0x6f;
     assert(dt_set_display_t8140() == -1);
     printf("PASS foreign mailbox compatible fails closed\n");
