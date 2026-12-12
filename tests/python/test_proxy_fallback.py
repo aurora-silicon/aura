@@ -49,6 +49,7 @@ def test_every_host_less_proxy_stop_falls_back():
         "no payload could be started": run_actions,
         "NVMe handoff failed": handoff,
         "Display handoff failed": handoff,
+        "ATC0 handoff failed": handoff,
     }
     for why, body in stops.items():
         call = body.index(f'proxy_fallback("{why}")')
@@ -65,12 +66,12 @@ def test_every_host_less_proxy_stop_falls_back():
     # A host that attached in the window keeps its carrier: USB is not brought up under it.
     assert re.search(r"if \(!host_attached && ", run_actions[call:usb])
     # The handoff stops light the panel before their first line, as run_actions() does.
-    for why in ("NVMe handoff failed", "Display handoff failed"):
+    for why in ("NVMe handoff failed", "Display handoff failed", "ATC0 handoff failed"):
         line = handoff.index(f'printf("{why}; returning to proxy')
         assert "fb_set_active(true);" in handoff[handoff.rindex("{", 0, line):line], why
         assert f'proxy_fallback("{why}");' in handoff
-    # The last proxy entry of run_actions() and both handoff ones, and no other host-less one.
-    assert len(re.findall(r"\buartproxy_run\(NULL\);", handoff)) == 2
+    # The last proxy entry of run_actions() and the three handoff ones, and no other host-less one.
+    assert len(re.findall(r"\buartproxy_run\(NULL\);", handoff)) == 3
     tail = run_actions[run_actions.index("No valid payload found"):]
     assert len(re.findall(r"\buartproxy_run\(NULL\);", tail)) == 1
 

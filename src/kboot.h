@@ -64,6 +64,8 @@ int kboot_prepare_dt(void *fdt);
 int kboot_boot(void *kernel);
 /* Reserve the DMA a USB controller that could not be stopped keeps (main.c, after USB shutdown). */
 int kboot_reserve_usb_dma(void);
+bool kboot_atc0_reserved(void);
+int kboot_finalize_atc0(bool usb_stopped, bool debug_reserved);
 
 /* Disable the ISP and the DARTs only it uses on a T8132 Mac whose ADT has no camera. */
 int dt_disable_t8132_absent_isp(void *dt);

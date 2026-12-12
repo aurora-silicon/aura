@@ -1819,6 +1819,133 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
 }
 
 /*
+ * Linux supplies a disabled ATC0 group, never an ownership assertion or fixed
+ * per-machine PHY calibration. Publish only a complete, late handoff. The
+ * shared AOP GPIO provider stays on; release just the router's LSTX pin.
+ */
+int kboot_handoff_atc0(void *dt, int capacity, bool (*quiescent)(void))
+{
+    fdt32_t handles[32], gpio_ranges[34];
+    int len, count, phy = -1, router = -1, pinctrl, gpio_len = 0;
+    u32 phy_handle = 0, gpio_handle;
+    bool covered = false;
+
+    int handoff = fdt_path_offset(dt, "/firmware/atc0-handoff");
+    if (handoff < 0)
+        return 0;
+    bool generic = !fdt_node_check_compatible(dt, handoff, "apple,atc-handoff");
+    if (!generic && fdt_node_check_compatible(dt, handoff, "apple,j714s-atc0-handoff"))
+        return 0;
+    const fdt32_t *group = fdt_getprop(dt, handoff, "apple,devices", &len);
+    if (!group || len <= 0 || len % 4 || len > (int)sizeof(handles))
+        return -1;
+    count = len / 4;
+    memcpy(handles, group, len);
+    for (int i = 0; i < count; i++) {
+        u32 handle = fdt32_to_cpu(handles[i]);
+        int node = fdt_node_offset_by_phandle(dt, handle), slen;
+        if (node < 0)
+            return -1;
+        const char *status = fdt_getprop(dt, node, "status", &slen);
+        if (!status || slen != 9 || memcmp(status, "disabled", 9))
+            return -1;
+        for (int j = 0; j < i; j++)
+            if (handles[j] == handles[i])
+                return -1;
+        if (!fdt_node_check_compatible(dt, node, "apple,t6050-combo-phy")) {
+            const fdt32_t *port = fdt_getprop(dt, node, "apple,port-index", &slen);
+            if (phy >= 0 || !port || slen != 4 || fdt32_to_cpu(*port))
+                return -1;
+            phy = node;
+            phy_handle = handle;
+        }
+        if (!fdt_node_check_compatible(dt, node, "apple,t6050-usb4-acio")) {
+            if (router >= 0)
+                return -1;
+            router = node;
+        }
+    }
+    if (phy < 0 || router < 0)
+        return -1;
+    /* The first binding named the group only. The generic one names its PHY too. */
+    const fdt32_t *owner = fdt_getprop(dt, handoff, "apple,phy", &len);
+    if (owner ? (len != 4 || fdt32_ld(owner) != phy_handle) : generic)
+        return -1;
+    const fdt32_t *gpio = fdt_getprop(dt, router, "lstx-gpios", &len);
+    if (!gpio || len != 12)
+        return -1;
+    gpio_handle = fdt32_ld(gpio);
+    /* Keep the exclusive end representable even for the last u32 pin. */
+    u64 pin = fdt32_ld(gpio + 1);
+    pinctrl = fdt_node_offset_by_phandle(dt, gpio_handle);
+    if (pinctrl < 0)
+        return -1;
+    const fdt32_t *reserved = fdt_getprop(dt, pinctrl, "gpio-reserved-ranges", &len);
+    if (!reserved || len <= 0 || len % 8 || len > 16 * 8)
+        return -1;
+    for (int i = 0; i < len / 4; i += 2) {
+        u32 start = fdt32_to_cpu(reserved[i]), size = fdt32_to_cpu(reserved[i + 1]);
+        u64 end = (u64)start + size;
+        if (!size || end > 0x100000000ULL)
+            return -1;
+        if (start <= pin && end > pin) {
+            if (covered)
+                return -1;
+            covered = true;
+            if (start < pin) {
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(start);
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(pin - start);
+            }
+            if (end > pin + 1) {
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(pin + 1);
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(end - (pin + 1));
+            }
+        } else {
+            gpio_ranges[gpio_len++] = reserved[i];
+            gpio_ranges[gpio_len++] = reserved[i + 1];
+        }
+    }
+    if (!covered)
+        return -1;
+    /* Never inspect hardware for a malformed group or a port still reserved by its producer. */
+    if (!quiescent || !quiescent()) {
+        printf("FDT: ATC0 reserved for producer/debug ownership\n");
+        return 0;
+    }
+    if (capacity <= 0 || fdt_totalsize(dt) > (u32)capacity)
+        return -1;
+    void *scratch = malloc(capacity);
+    if (!scratch)
+        return 1;
+    int ret = 1;
+    if (fdt_open_into(dt, scratch, capacity))
+        goto out;
+    phy = fdt_node_offset_by_phandle(scratch, phy_handle);
+    t6050_clear_atc(scratch, phy);
+    if (t6050_export_atc(scratch, phy, 0, false) ||
+        fdt_setprop(scratch, phy, "apple,guest-port-reserved", NULL, 0))
+        goto out;
+    pinctrl = fdt_node_offset_by_phandle(scratch, gpio_handle);
+    if (fdt_setprop(scratch, pinctrl, "gpio-reserved-ranges", gpio_ranges, gpio_len * 4))
+        goto out;
+    for (int i = 0; i < count; i++) {
+        int node = fdt_node_offset_by_phandle(scratch, fdt32_to_cpu(handles[i]));
+        if (node < 0 || fdt_setprop_string(scratch, node, "status", "okay"))
+            goto out;
+    }
+    if (fdt_pack(scratch))
+        goto out;
+    memcpy(dt, scratch, fdt_totalsize(scratch));
+    printf("FDT: ATC0 handed over with per-machine PHY tables (%d nodes)\n", count);
+    ret = 0;
+out:
+    free(scratch);
+    if (ret)
+        printf("FDT: ATC0 unavailable; disabled group retained\n");
+    return ret;
+}
+
+/*
  * The M4 Max laptops (T6041 J614c and J616c) have the J614s's ATC: atc-phy,t6040
  * PHYs with the same tunable names on usb-drd0..2 and atc-phy0..3. Export the
  * USB ports' tunables the same way. Their HDMI PHY (port 3) keeps the tunables its
