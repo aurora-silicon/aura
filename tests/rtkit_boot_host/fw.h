@@ -14,6 +14,11 @@ enum {
     FW_WARM = BIT(5),                  /* kept state: HELLO after the run bit, no wakeup message */
     FW_WARM_CRASH = BIT(6),            /* warm: crashes after the endpoint map (aura#613) */
     FW_CRASHLOG_OUTSIDE_SART = BIT(7), /* the crash names a log no SART entry covers */
+    FW_IDLE_LATE = BIT(8),             /* acknowledges an IDLE 3 s after it is asked (aura#613) */
+    FW_IDLE_NEVER = BIT(9),            /* never acknowledges an IDLE */
+    FW_IDLE_SEND_FULL = BIT(10),       /* the mailbox stays full for the IOP IDLE: it isn't sent */
+    FW_AP_IDLE_NEVER = BIT(11),        /* never acknowledges the AP's IDLE: IOP IDLE isn't sent */
+    FW_IDLE_CPU_BUSY = BIT(12),        /* acknowledges IDLE, but its CPU never reaches the idle loop */
 };
 
 struct fw_sent {
@@ -34,6 +39,10 @@ struct fw {
     u64 crashlog, crashlog_size, sart_base, sart_size;
     char log[8192];
     size_t log_len;
+    /* IDLE: how often it was asked, when a late acknowledgement is due, whether one was sent. */
+    unsigned idle_asks;
+    u64 idle_ack_at;
+    bool idle_acked;
 };
 
 extern struct fw fw;

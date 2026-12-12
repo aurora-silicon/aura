@@ -229,8 +229,19 @@ static u64 nvme_lsq_ctrl(void)
 
 static void nvme_log_entry_state(bool running)
 {
-    printf("nvme: entry RUN=%d BOOT_STATUS=0x%x saved SART entries=%d\n", running,
-           read32(nvme_base + NVME_BOOT_STATUS), nvme_sart_saved_cnt);
+    u32 boot_status = read32(nvme_base + NVME_BOOT_STATUS);
+    u32 csts = read32(nvme_base + NVME_CSTS);
+
+    printf("nvme: entry RUN=%d BOOT_STATUS=0x%x saved SART entries=%d\n", running, boot_status,
+           nvme_sart_saved_cnt);
+    /*
+     * aura#613: on a J773g, an earlier stage's idle that finished left BOOT_STATUS 0 and CSTS 0
+     * here (39 of 39 handoffs). The two that didn't (the firmware timed out or crashed in the idle,
+     * then was stopped anyway) left BOOT_STATUS OK or CSTS.CFS, and ANS didn't start from off.
+     */
+    if (chip_id == T8132 && !running && nvme_sart_saved_cnt &&
+        (boot_status == NVME_BOOT_STATUS_OK || (csts & NVME_CSTS_CFS)))
+        printf("nvme: entry: the earlier stage stopped ANS before its idle finished\n");
     printf("nvme: entry CC=0x%x CSTS=0x%x AQA=0x%x IOSQ=0x%lx IOCQ=0x%lx IOQA=0x%x\n",
            read32(nvme_base + NVME_CC), read32(nvme_base + NVME_CSTS), read32(nvme_qreg(NVME_AQA)),
            nvme_read64_lo_hi(nvme_qreg(NVME_IOQ_CMDS)), nvme_read64_lo_hi(nvme_qreg(NVME_IOQ_CQES)),
@@ -520,6 +531,45 @@ static bool nvme_will_hand_on_live(void)
 }
 
 /*
+ * The idle at the end of a stage, with time for a late acknowledgement. A firmware whose CPU was
+ * stopped before it acknowledged the idle doesn't start again from off: on a J773g both failed
+ * Stage 2 starts of aura#613 came right after an earlier stage's "ANS didn't acknowledge idle,
+ * stopping it anyway", and no warm or cold start, reset or power cycle brought ANS back before a
+ * reboot. An IDLE that was sent and missed its five seconds is waited for longer, without asking
+ * again. Every other failed idle (IDLE never sent, the firmware crashed, or the CPU didn't stop)
+ * takes the old path, so a normal handoff, whose IDLE is acknowledged in time, is unchanged.
+ *
+ * NVME_TEST_IDLE_NACK (test builds only) gives up on the first wait after 1 ms, while the
+ * firmware is still idling: 1 then waits for the late acknowledgement, 2 stops the CPU at once as
+ * before (the aura#613 handoff, on demand).
+ */
+#define NVME_ANS_IDLE_LATE_US (10 * USEC_PER_SEC)
+
+static bool nvme_ans_idle(void)
+{
+#ifdef NVME_TEST_IDLE_NACK
+    printf("nvme: test build: giving up on the idle after 1 ms\n");
+    if (rtkit_idle_timed(nvme_rtkit, 1000))
+        return true;
+#if NVME_TEST_IDLE_NACK == 2
+    return false;
+#endif
+#else
+    if (rtkit_idle(nvme_rtkit))
+        return true;
+#endif
+    if (!rtkit_idle_late(nvme_rtkit))
+        return false;
+    printf("nvme: ANS didn't acknowledge idle in time; waiting up to %d s more\n",
+           (int)(NVME_ANS_IDLE_LATE_US / USEC_PER_SEC));
+    u64 start = get_ticks();
+    if (!rtkit_idle_wait(nvme_rtkit, NVME_ANS_IDLE_LATE_US))
+        return false;
+    printf("nvme: ANS acknowledged idle %lu ms late\n", ticks_to_msecs(get_ticks() - start));
+    return true;
+}
+
+/*
  * Post-M4, done with ANS: stop the controller, idle the firmware as macOS does before a sleep,
  * keep the SART entries, then power ANS and the PCIe block it runs on off. Every later stage that
  * needs it starts it again with nvme_ans_power_on(). The firmware resumes from what it saves at
@@ -550,7 +600,7 @@ static bool nvme_ans_power_off(void)
     }
     nvme_sart_saved_cnt = sart_get_entries(nvme_sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
     u64 t_ctrl = get_ticks();
-    if (!rtkit_idle(nvme_rtkit)) {
+    if (!nvme_ans_idle()) {
         printf("nvme: ANS didn't acknowledge idle, stopping it anyway\n");
         asc_cpu_stop(nvme_asc);
     }
