@@ -8,9 +8,9 @@ REPO = Path(__file__).resolve().parents[2]
 
 def test_t8152_cio_usb3_tunables_complete_and_isolated(tmp_path):
     source = (REPO / "src/kboot_atc.c").read_text()
-    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_info {")]
+    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_hw {")]
     table = source[source.index("static const struct adt_tunable_info atc_tunables_t8152_usb3[]"):
-                   source.index("static const struct atc_fuse_info atc_fuses_t8103_port0[]")]
+                   source.index("static const struct atc_fuse_info atc_fuses_t6000_port0[]")]
     start = source.index("static int dt_append_atc_tunable(")
     append = source[start:source.index("\n}", start) + 2] + "\n"
     start = source.index("static void dt_copy_t8152_cio_usb3_tunables(")

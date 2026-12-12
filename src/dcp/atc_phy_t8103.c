@@ -8,8 +8,8 @@
 #include "string.h"
 
 #include "../adt.h"
+#include "../atc_fuses.h"
 #include "../i2c.h"
-#include "../kboot_atc.h"
 #include "../pmgr.h"
 #include "../soc.h"
 #include "../tps6598x.h"
@@ -609,7 +609,7 @@ static int apply_tunables(atc_t8103_phy_t *phy)
         },
     };
 
-    kboot_atc_apply_t8103_fuses(phy->port, phy->core);
+    atc_apply_t8103_fuses(phy->port, phy->core);
     if (tunables_apply_compact_addr(phy->path, "tunable_ATC0AXI2AF", phy->axi2af, 0x4000) < 0)
         return -1;
     for (size_t i = 0; i < ARRAY_SIZE(common); i++) {

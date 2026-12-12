@@ -550,7 +550,7 @@ int main(void)
 
 def test_t6050_rx_clock_groups_pass_whole(tmp_path):
     source = (REPO / "src/kboot_atc.c").read_text()
-    layout = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_info {")]
+    layout = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_hw {")]
     code = PRELUDE + r'''
 #define PACKED __attribute__((packed))
 #define static_assert _Static_assert

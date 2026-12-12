@@ -24,7 +24,7 @@ CASES = {
 
 def _harness(omit, bad, controller):
     source = (REPO / "src/kboot_atc.c").read_text()
-    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_info {")]
+    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_hw {")]
     start = source.index("static int dt_append_atc_tunable(")
     append = source[start:source.index("\n}", start) + 2] + "\n"
     block = source[source.index("static const struct adt_tunable_info drd_default_tunables[]"):

@@ -223,6 +223,19 @@ CFG += SPTM_VIRT_ESP
 CARGO_FLAGS += --features sptm_virt_esp
 endif
 
+# Shipped Stage 1 (CHAINLOADING=1 without ESP_STAGE2=1 or SPTM_VIRT=1): storage, debug-USB proxy,
+# boot watchdog, chainload, and display bring-up. Linux OS handoff (kboot, FDT, GPU/ISP/SIO/SEP,
+# PCIe FDT/T6050, boot=, mitigations, cpufreq, T8152 Linux prep), HV, DAPF, GXF, and XZ stay in
+# Stage 2 and development builds so firmware updates rarely require a Stage 1 re-enrol.
+ifeq ($(CHAINLOADING),1)
+ifneq ($(ESP_STAGE2),1)
+ifneq ($(SPTM_VIRT),1)
+STAGE1_BUILD := 1
+CFG += STAGE1
+endif
+endif
+endif
+
 LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
 	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
@@ -272,59 +285,49 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 	hv_vuart.o \
 	hv_wdt.o)
 
+KBOOT_OBJECTS := \
+	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
+	kboot_t6020_compat.o kboot_t8132.o kboot_legacy.o \
+	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o
+
 OBJECTS := \
-	boot_storage.o \
-	boot_spec.o \
 	adt.o \
 	adt_gpio.o \
 	afk.o \
 	aic.o \
 	asc.o \
+	atc_fuses_t8103.o \
 	$(BUILTIN_LOGO)_48.o $(BUILTIN_LOGO)_128.o $(BUILTIN_LOGO)_256.o \
 	chainload.o \
 	chainload_asm.o \
 	chickens.o \
-	clk.o \
-	cpufreq.o \
-	dapf.o \
 	dart.o \
 	dcp.o \
 	dcp_iboot.o \
 	debugport.o \
-	devicetree.o \
 	display.o display_route.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
-	fdt_disable.o \
 	firmware.o \
-	gxf.o gxf_asm.o \
 	heapblock.o \
 	i2c.o \
 	iodev.o \
 	iova.o \
-	isp.o \
-	j873.o \
-	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
-	kboot_t6020_compat.o kboot_t8132.o kboot_legacy.o \
-	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
-	mitigations.o \
 	mcc.o \
 	memory.o memory_asm.o \
 	nvme.o \
 	payload.o \
-	j813_n1.o pcie.o pcie_fdt.o pcie_t6050.o \
+	pcie.o \
 	pmgr.o \
 	proxy.o \
 	ringbuffer.o \
 	rtkit.o \
 	sart.o \
 	secboot.o \
-	sep.o \
 	stage1_config.o \
 	stage1_proxy.o \
-	sio.o \
 	smc.o \
 	ctxr_exec.o \
 	smp.o \
@@ -342,8 +345,28 @@ OBJECTS := \
 	wdt.o \
 	$(CHICKENS_OBJECTS) \
 	$(DCP_OBJECTS) \
+	$(TINF_OBJECTS) $(DLMALLOC_OBJECTS)
+
+ifneq ($(STAGE1_BUILD),1)
+OBJECTS += \
+	boot_storage.o \
+	boot_spec.o \
+	clk.o \
+	cpufreq.o \
+	dapf.o \
+	devicetree.o \
+	fdt_disable.o \
+	gxf.o gxf_asm.o \
+	isp.o \
+	j873.o \
+	mitigations.o \
+	j813_n1.o pcie_fdt.o pcie_t6050.o \
+	sep.o \
+	sio.o \
+	$(KBOOT_OBJECTS) \
 	$(HV_OBJECTS) \
-	$(MINILZLIB_OBJECTS) $(TINF_OBJECTS) $(DLMALLOC_OBJECTS) $(LIBFDT_OBJECTS)
+	$(MINILZLIB_OBJECTS) $(LIBFDT_OBJECTS)
+endif
 
 ifeq ($(SPTM_VIRT),1)
 OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o sptm_virt_sep.o s2r_dcp_pkt.o
@@ -355,12 +378,16 @@ ifeq ($(SPTM_VIRT_ESP),1)
 OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
 endif
 
+ifeq ($(STAGE1_BUILD),1)
+FP_OBJECTS :=
+else
 FP_OBJECTS := \
 	kboot_gpu.o kboot_gpu_t8152.o kboot_gpu_m4.o \
 	math/expf.o \
 	math/exp2f_data.o \
 	math/powf.o \
 	math/powf_data.o
+endif
 
 BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
 BUILD_FP_OBJS := $(patsubst %,build/%,$(FP_OBJECTS))

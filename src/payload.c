@@ -7,36 +7,42 @@
 #include "adt.h"
 #include "assert.h"
 #include "boot_options.h"
-#include "boot_storage.h"
 #include "chainload.h"
-#include "cpufreq.h"
 #include "display.h"
 #include "firmware.h"
 #include "heapblock.h"
-#include "kboot.h"
-#include "mitigations.h"
 #include "nvme.h"
-#include "payload_profile.h"
 #include "secboot.h"
 #include "smp.h"
 #ifdef SPTM_VIRT_ESP
 #include "sptm_virt.h"
 #endif
 #include "stage1_config.h"
+#include "string.h"
 #include "utils.h"
+
+#ifndef STAGE1
+#include "boot_storage.h"
+#include "cpufreq.h"
+#include "kboot.h"
+#include "mitigations.h"
+#include "payload_profile.h"
 
 #include "libfdt/libfdt.h"
 #include "minilzlib/minlzma.h"
 #include "tinf/tinf.h"
+#endif
 
 // Kernels must be 2MB aligned
 #define KERNEL_ALIGN (2 << 20)
 
+#ifndef STAGE1
 static const u8 gz_magic[] = {0x1f, 0x8b};
 static const u8 xz_magic[] = {0xfd, '7', 'z', 'X', 'Z', 0x00};
 static const u8 fdt_magic[] = {0xd0, 0x0d, 0xfe, 0xed};
-static const u8 kernel_magic[] = {'A', 'R', 'M', 0x64};          // at 0x38
-static const u8 cpio_magic[] = {'0', '7', '0', '7', '0'};        // '1' or '2' next
+static const u8 kernel_magic[] = {'A', 'R', 'M', 0x64};   // at 0x38
+static const u8 cpio_magic[] = {'0', '7', '0', '7', '0'}; // '1' or '2' next
+#endif
 static const u8 img4_magic[] = {0x16, 0x04, 'I', 'M', 'G', '4'}; // IA5String 'IMG4'
 /*
  * A Mach-O boot object (tools/macho_boot_object.py) has its __PRELINK_INFO plist right after the
@@ -60,12 +66,14 @@ static const u8 empty[] = {0, 0, 0, 0};
 static const u8 custom_logo_magic[] = {'l', 'o', 'g', 'o', '_', '2', '5', '6', '1', '2', '8'};
 #define CUSTOM_LOGO_SIZE (4 * ((256 * 256) + (128 * 128)))
 
+#ifndef STAGE1
 static char expect_compatible[256];
 static struct kernel_header *kernel = NULL;
 static void *fdt = NULL;
 static int fdt_rank;
-static char *chainload_spec = NULL;
 static char *boot_spec = NULL;
+#endif
+static char *chainload_spec = NULL;
 #ifdef SPTM_VIRT_ESP
 static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
 #endif
@@ -94,6 +102,7 @@ static size_t payload_record(const u8 *p, const u8 *tag, size_t tag_len)
     return PAYLOAD_PREFIX_LEN + tag_len;
 }
 
+#ifndef STAGE1
 static void finalize_uncompression(void *dest, size_t dest_len)
 {
     // Actually reserve the space. malloc is safe after this, but...
@@ -230,6 +239,7 @@ static void *load_kernel(void *p, size_t size)
         return NULL;
     }
 }
+#endif
 
 #define MAX_VAR_NAME 64
 #define MAX_VAR_SIZE 1024
@@ -256,7 +266,9 @@ static size_t chosen_cnt = 0;
 static char *chosen[MAX_CHOSEN_VARS + 2];
 #endif
 
+#ifndef STAGE1
 static bool enable_tso = false;
+#endif
 
 /*
  * A config line that cannot be kept or read: a chosen. line past the end of chosen[]; a line of a
@@ -332,9 +344,11 @@ static bool check_var(u8 **p)
         config_lost = true;
     } else if (IS_VAR("chainload=")) {
         chainload_spec = val;
+#ifndef STAGE1
     } else if (IS_VAR("boot=")) {
         if (!boot_spec)
             boot_spec = val;
+#endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {
         if (!macos_spec)
@@ -359,6 +373,7 @@ static bool check_var(u8 **p)
         display_configure(val);
     } else if (IS_VAR("display2=")) {
         display_configure_second(val);
+#ifndef STAGE1
     } else if (IS_VAR("mitigations=")) {
         mitigations_configure(val);
     } else if (IS_VAR("tso=")) {
@@ -368,6 +383,7 @@ static bool check_var(u8 **p)
 
         kboot_request_hibernate_layout(on);
         kboot_request_hibernate_resume_boot(on);
+#endif
     } else {
         printf("Unknown variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
     }
@@ -382,9 +398,13 @@ static void *load_one_payload(void *start, size_t size)
     u8 *p = start;
     size_t hdr;
 
+#ifdef STAGE1
+    UNUSED(size);
+#endif
     if (!start)
         return NULL;
 
+#ifndef STAGE1
     if (!memcmp(p, gz_magic, sizeof gz_magic)) {
         printf("Found a gzip compressed payload at %p\n", p);
         return decompress_gz(p, size);
@@ -399,7 +419,9 @@ static void *load_one_payload(void *start, size_t size)
     } else if (!memcmp(p + 0x38, kernel_magic, sizeof kernel_magic)) {
         printf("Found a kernel at %p\n", p);
         return load_kernel(p, size);
-    } else if ((hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
+    } else
+#endif
+        if ((hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
         u32 size;
         memcpy(&size, p + hdr, 4);
 
@@ -423,11 +445,17 @@ static void *load_one_payload(void *start, size_t size)
         }
         return p + size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
+#ifndef STAGE1
         u32 size;
         memcpy(&size, p + hdr, 4);
         printf("Found an initramfs payload at %p, 0x%x bytes\n", p, size);
         p += hdr + 4;
         return load_cpio(p, size);
+#else
+        printf("Stage 1: ignoring initramfs payload at %p\n", p);
+        payload_scan_stopped();
+        return NULL;
+#endif
     } else if ((hdr = payload_record(p, custom_logo_magic, sizeof custom_logo_magic))) {
         printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
                hdr + CUSTOM_LOGO_SIZE);
@@ -451,15 +479,21 @@ static void *load_one_payload(void *start, size_t size)
 static void payload_scan_stopped(void)
 {
     /* After the kernel or a config line, more config may follow (update-m1n1 puts it last) */
+#ifdef STAGE1
+    if (config_seen)
+#else
     if (kernel || config_seen)
+#endif
         config_lost = true;
 }
 
 void do_enable_tso(void)
 {
+#ifndef STAGE1
     u64 actlr = mrs(ACTLR_EL1);
     actlr |= BIT(1); // Enable TSO
     msr(ACTLR_EL1, actlr);
+#endif
 }
 
 /*
@@ -509,6 +543,7 @@ bool payload_logo(void **custom_128, void **custom_256)
 
 int payload_run(void)
 {
+#ifndef STAGE1
     const char *target = adt_getprop(adt, 0, "target-type", NULL);
     if (target) {
         strcpy(expect_compatible, "apple,");
@@ -522,6 +557,7 @@ int payload_run(void)
         printf("Cannot find target type! %p %p\n", target, adt);
         return -1;
     }
+#endif
 
     if (!payload_scanned) {
         u8 *p = payload_start();
@@ -530,10 +566,14 @@ int payload_run(void)
             next_stage.entry = NULL;
             return -1;
         }
+#ifndef STAGE1
         cpufreq_payload_boost(true);
+#endif
         while (p && (p = secboot_payload_next(p)))
             p = load_one_payload(p, 0);
+#ifndef STAGE1
         cpufreq_payload_boost(false);
+#endif
         payload_scanned = true;
     }
 
@@ -562,11 +602,13 @@ int payload_run(void)
         return next_stage.entry ? 0 : -1;
 #endif
 
+#ifndef STAGE1
     if (chainload_spec && boot_spec) {
         printf("Payload: cannot combine boot= and chainload=\n");
         next_stage.entry = NULL;
         return -1;
     }
+#endif
 
 #ifdef SPTM_VIRT_ESP
     if (macos_spec) {
@@ -596,6 +638,7 @@ int payload_run(void)
         return ret;
     }
 
+#ifndef STAGE1
     if (boot_spec) {
         cpufreq_payload_boost(true);
         int ret = boot_storage_load(boot_spec, &kernel, &fdt);
@@ -714,10 +757,12 @@ int payload_run(void)
     } else if (!kernel && fdt) {
         printf("ERROR: Devicetree found but no kernel.\n");
     }
+#endif
 
     return -1;
 }
 
+#ifndef STAGE1
 int payload_boot_storage(const char *spec)
 {
     if (!spec)
@@ -725,3 +770,4 @@ int payload_boot_storage(const char *spec)
     boot_spec = (char *)spec;
     return payload_run();
 }
+#endif
