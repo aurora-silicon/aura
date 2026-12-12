@@ -28,7 +28,7 @@ PARTUUID explicitly with `--esp-partuuid`; there is no machine-specific default.
 The tool writes a staging directory, leaving the disk untouched:
 
 ```text
-m1n1/stage2-macos.bin       aura + macos=<PARTUUID>;aurora/macos;<manifest SHA-256>
+aurora/stage2-macos.bin     aura + macos=<PARTUUID>;aurora/macos;<manifest SHA-256>
 aurora/macos/manifest.txt   sizes, hashes, segments, patches, hidden nodes, S2R settings
 aurora/macos/              stock SPTM, TXM, kernelcache, trustcache and exclave files
 ```
@@ -36,6 +36,13 @@ aurora/macos/              stock SPTM, TXM, kernelcache, trustcache and exclave 
 The manifest's trace and S2R flags are explicit capture settings. Instrumentation
 can affect the guest; successful plain boots do not qualify every hook set.
 `tests/python/test_esp_macos.py` contains the C/Python planner comparison.
+
+On a Mac whose Stage 1 lives in a separate stub volume group, pass `--root-from <file>`
+with the target volume group's `/chosen` root properties (`boot-uuid`,
+`apfs-preboot-uuid`, `boot-objects-path`, `root-snapshot-name`, `boot-manifest-hash`, and
+optional `asmb/lp-spih`). On a Mac without ExclaveOS, or when the stub's boot credentials
+do not cover the target's exclave image, pass `--no-exclave` (which omits cL4 and hides
+exclave ADT nodes discovered from the supplied ADT).
 
 ## Select and boot
 

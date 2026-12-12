@@ -55,9 +55,15 @@ printf '%s\n' 'chosen.bootargs=<kernel command line>' >> stage2-for-esp.bin
 ```
 
 Put the resulting file at the path selected in Stage 1, initially
-`aurora/stage2-test.bin`. The `boot=` value has exactly four nonempty fields.
-Install the named Image or Image.gz, matching DTB, and gzip or cpio initramfs
-on the ESP. Use kernel modules from the same kernel build.
+`aurora/stage2-test.bin`. The `boot=` value has four nonempty fields, and may
+name up to seven more initramfs pieces after the first, such as a vendor
+firmware archive: `boot=<ESP PARTUUID>;<kernel>;<dtb>;<initramfs>;<more>...`.
+aura joins the pieces into one initrd in order, each starting on a 4-byte
+boundary as Linux requires of concatenated archives, and checks each is gzip or
+newc cpio. Install the named Image or Image.gz, matching DTB, and initramfs
+pieces on the ESP. Use kernel modules from the same kernel build. A `boot=`
+value aura refuses is reported on the console with the reason, before it falls
+back to the proxy.
 
 Do not append a four-byte zero terminator to the ESP file. Stage 1 appends
 its chosen variables and NVMe adoption setting, then adds the terminator in
@@ -84,7 +90,7 @@ Test every new build before replacing an installed image:
 - Boot Stage 2 from its separate ESP file through a Stage 1 configured for
   that path. Keep the previous `aurora/stage2.bin` as a backup.
 - Check the build tag in the Stage 2 console and
-  `/chosen/asahi,m1n1-stage2-version`. Keep the kernel log of each test boot.
+  `/chosen/aurora,aura-stage2-version`. Keep the kernel log of each test boot.
 - Test a new Stage 1 with a host claiming the proxy window, with no host
   until the window expires, and with a missing Stage 2 file. Check proxy
   fallback, image length and the panel logo.

@@ -156,6 +156,9 @@ bool ctxr_exec_confined(void)
     }
     memcpy(probe, probe_insns, sizeof(probe_insns));
     dc_cvau_range(probe, sizeof(probe_insns));
+#ifdef ESP_STAGE2
+    sysop("dsb ish");
+#endif
     ic_ivau_range(probe, sizeof(probe_insns));
     sysop("dsb ish");
     sysop("isb");
@@ -230,6 +233,11 @@ static void ctxr_exec_check_expected(bool confined)
         printf("CTXR exec: chip 0x%x is in data/execute-window.json but not confined\n", chip_id);
 }
 
+bool ctxr_exec_expected(void)
+{
+    return execute_window_expected(chip_id);
+}
+
 /*
  * aurora-installer pads the boot object of every chip that boots this way: 16 MiB
  * of __TEXT_EXEC for aura, then a 2 MiB aligned region of 128 MiB.
@@ -280,7 +288,7 @@ static bool ranges_overlap(u64 start_a, u64 end_a, u64 start_b, u64 end_b)
 
 /*
  * Whether [start, end) holds something kboot keeps from the OS: the firmware RO range
- * where aura knows one (T8140), the windows A to C, or what the secondaries can't write.
+ * where the chip sets one, the windows A to C, or what the secondaries can't write.
  */
 static bool ctxr_exec_holds_ro_range(u64 start, u64 end)
 {

@@ -42,14 +42,28 @@ static void *dt;
 void *adt;
 static char logbuf[8192];
 static size_t loglen;
+static int log_vprintf(const char *fmt, va_list ap)
+{
+    int n = vsnprintf(logbuf + loglen, sizeof(logbuf) - loglen, fmt, ap);
+    if (n > 0)
+        loglen += (size_t)n < sizeof(logbuf) - loglen ? (size_t)n : sizeof(logbuf) - loglen - 1;
+    return n;
+}
 static int log_printf(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(logbuf + loglen, sizeof(logbuf) - loglen, fmt, ap);
+    int n = log_vprintf(fmt, ap);
     va_end(ap);
-    if (n > 0)
-        loglen += (size_t)n < sizeof(logbuf) - loglen ? (size_t)n : sizeof(logbuf) - loglen - 1;
+    return n;
+}
+/* src/devicetree.c logs through utils.h's printf, which is debug_printf. */
+int debug_printf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = log_vprintf(fmt, ap);
+    va_end(ap);
     return n;
 }
 #define printf log_printf
@@ -356,7 +370,7 @@ def test_t8140_ave_enable_walk(tmp_path):
     binary = tmp_path / "t8140-ave-enable"
     lib = repo / "src/libfdt"
     files = ["fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_wip.c", "fdt_sw.c", "fdt_empty_tree.c",
-             "fdt_addresses.c"]
+             "fdt_addresses.c", "fdt_check.c"]
     shim = tmp_path / "host-types.h"
     shim.write_text(HOST_TYPES)
     subprocess.run([

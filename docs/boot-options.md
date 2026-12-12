@@ -21,7 +21,9 @@ The boot-argument tokens are matched exactly:
   the rest of `aura-debug`. `aura-debug` keeps it too.
 
 The options may be combined. `aura-debug` alone does not request a proxy pause.
-Normal payload failure still follows the existing recovery fallback.
+When no payload starts, a Stage 1 reboots; one built with `LAB_PROXY=1` falls
+back to the proxy instead, and also opens a 10 second window for a host after
+a boot that stopped before an OS (see `docs/secure-boot.md`).
 
 The `tso=` payload setting controls the Mach-O handoff's TSO setup.
 
@@ -54,20 +56,25 @@ and the display. The mailbox sits in aura's image, which kboot reserves anyway, 
 takes no memory of its own. On A7 to M3 RVBAR isn't locked, so nothing is published,
 and a guest at EL1 gets nothing.
 
-## Hibernation layout (`hib=1`, T6040)
+## Hibernation layout (`hib=1`, T6040 and T8142)
 
 A hibernation image restores every page the OS saved to the frame it came from, so the
 boot that resumes it must give the OS the same RAM and keep the same ranges from it.
-The payload line `hib=1`, in Stage 2's own lines (Stage 1 does not hand it on), asks
-kboot for a fixed layout on T6040:
+The hibernation layout is on by default on a production Stage 2, so Linux can
+hibernate without a test payload line. `hib=0` turns it off. `hib=1`, in Stage 2's
+own lines (Stage 1 does not hand it on), also keeps the boot watchdog armed
+across the hand-off of a resume boot, and still asks
+kboot for a fixed layout on T6040 and T8142:
 
 - the CTXR exec window is the part of CTXR_D that every placement of the boot object
-  arms above aura's slot, at the same address on every boot (on the J616s with the
-  installer's padding: 96 MiB at 0x10008200000);
+  arms above aura's slot, at the same address on every boot (on the J616s and J815 with
+  the installer's padding: 96 MiB at 0x10008200000);
 - everything from the start of RAM up to a fixed end is kept from the OS, except that
   window;
 - the device tree the OS is started with is copied, last, into a 2 MiB slot 320 MiB
-  above the 32 MiB aligned start of RAM, and the heap restarts right above the slot;
+  above the 32 MiB aligned start of RAM on T6040 (128 MiB slot-and-heap span, ending at
+  +448 MiB), or 432 MiB above it on T8142 (80 MiB slot-and-heap span, ending at +512 MiB
+  at the upper bound of ADT `region-id-45`), and the heap restarts right above the slot;
 - `/chosen/aura,hibernate-layout` holds the start of RAM and the fixed end,
   `/chosen/aura,hibernate-dt` the slot.
 
@@ -84,8 +91,8 @@ tree in the slot.
 kboot refuses the layout, says why, and boots without it when the window is not the
 fixed one or is not below the slot, or when aura, the boot arguments, what iBoot and
 Stage 1 placed, or the heap reach the slot, or when the fixed range meets a carveout or
-a firmware range. Without the properties Linux refuses to hibernate. Without `hib=1`
-nothing changes, the window included.
+a firmware range. Without the properties Linux refuses to hibernate. `hib=0` turns the layout
+off and leaves the window as it was without a fixed layout.
 
 ## DebugUSB interception (development builds)
 
@@ -109,6 +116,14 @@ offered any window passes `aura.host-window=done` to the next stage, and a
 Stage 2 started with a live ANS session from Stage 1 skips it too. A debugusb
 boot with a reader attached therefore takes 15 seconds longer when no host
 claims the window. Without the flag nothing changes.
+
+This is for lab Macs only. Nobody authenticates the host: anyone with a USB-C
+cable and a second Mac can send the VDM, read the console and take the proxy,
+which can read and write memory and the internal disk before the OS starts.
+A Stage 2 built with the flag opens the window behind any Stage 1 that did not
+offer one, a release Stage 1 included, as long as no stage enforces. No
+distribution builds with it. Leave it out of any Stage 2 for a Mac other people
+can reach.
 
 ## The debug UART is the OS console on debug boots only
 
@@ -142,7 +157,7 @@ On the J713, iBoot starts both external display coprocessors, dcpext0 and
 dcpext1, and leaves them quiesced with their DARTs set up. A kernel that drives
 external displays adopts them as they are. kboot hands each controller over by
 default, on any T8132 machine, when it passes the checks below; the board is not
-checked (`chosen.asahi,j713-dcpext=0` in the aura configuration turns that off).
+checked (`chosen.aurora,j713-dcpext=0` in the aura configuration turns that off).
 On a T8132 other than the J713, the internal display handoff it needs is itself
 limited (firmware 26.6.2 and an internal panel). To hand a controller over, kboot
 reserves its firmware memory (the OS log segment by physical address, as for the
@@ -180,10 +195,11 @@ reason followed by `kernel gate remains closed`.
 
 Stage 1: `make RELEASE=1 CHAINLOADING=1 BUILTIN_LOGO=aurora`.
 Stage 2: add `ESP_STAGE2=1` to that command. Preserve each stage before rebuilding.
+A lab Stage 1 adds `LAB_PROXY=1`.
 These profiles are shared across boards. The embedded ESP configuration is
 consumed on every supported chip, and normal boot attempts its payload before
-initializing the USB proxy. An explicit proxy request or missing payload starts
-the platform's USB transport; `aura-debug` retains DebugUSB instead.
+initializing the USB proxy. An explicit proxy request, or in a lab Stage 1 a
+missing payload, starts the platform's USB transport; `aura-debug` retains DebugUSB instead.
 
 The former Neo CDC/KIS make switches and Neo Stage 2 alias have been removed.
 The raw image links both USB protocol engines; the PHY chooses the engine at

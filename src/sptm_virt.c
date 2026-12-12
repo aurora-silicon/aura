@@ -41,7 +41,7 @@ volatile u64 sptm_virt_bss_canary;
 u64 sptm_virt_flags;
 u32 sptm_virt_cpu_entries[MAX_CPUS];
 
-static u64 sptm_entry_pa, sptm_handoff_pa;
+static u64 sptm_entry_pa, sptm_handoff_pa, sptm_va_offset;
 static bool sptm_images_loaded;
 static u64 sptm_reset_pa;
 static u32 sptm_cpu_resets[MAX_CPUS];
@@ -266,7 +266,7 @@ __attribute__((used, retain)) int sptm_virt_place(struct sptm_virt_placement *ou
 {
     struct sptm_virt_layout l;
 
-    if (!out)
+    if (!out || !sptm_virt_requested())
         return -1;
     memset(out, 0, sizeof(*out));
     if (sptm_virt_layout(&l) < 0 || sptm_virt_gl_alloc() < 0)
@@ -349,6 +349,9 @@ __attribute__((used, retain)) int sptm_virt_load(u64 sptm_entry, u64 handoff)
 {
     struct sptm_virt_layout l;
 
+    /* Direct proxy callers must pass the same exact SoC/ADT contract as the host profile. */
+    if (!sptm_virt_requested() || !sptm_virt_s2_admit())
+        return -1;
     if (sptm_virt_layout(&l) < 0) {
         printf("SPTM-virt: load refused, no valid carve-out layout\n");
         return -1;
@@ -366,12 +369,27 @@ __attribute__((used, retain)) int sptm_virt_load(u64 sptm_entry, u64 handoff)
     }
     if (sptm_virt_check_handoff(&l, handoff) < 0)
         return -1;
+    const volatile struct sptm_virt_boot_args *ba = (const void *)handoff;
     sptm_entry_pa = sptm_entry;
     sptm_handoff_pa = handoff;
+    sptm_va_offset = ba->virt_base - ba->phys_base;
     sptm_images_loaded = true;
     printf("SPTM-virt: images recorded, entry 0x%lx handoff 0x%lx; ready to enter\n", sptm_entry,
            handoff);
     return 0;
+}
+
+/*
+ * SPTM's static image map offset (VA - PA), derived from the handoff boot_args.
+ * Before sptm_virt_load() records it, fall back to SPTM's standard virtual base
+ * (0xfffffe0000000000) minus the machine's 4 GiB-aligned DRAM base (0xfffffd0000000000
+ * for a 1 TiB DRAM base, 0xfffffdf800000000 for a 32 GiB DRAM base).
+ */
+u64 sptm_virt_image_va_offset(void)
+{
+    if (sptm_va_offset)
+        return sptm_va_offset;
+    return 0xfffffe0000000000UL - ALIGN_DOWN(cur_boot_args.phys_base, BIT(32));
 }
 
 #ifdef AURACTL
@@ -488,7 +506,8 @@ void sptm_virt_cpu_arm(void)
 {
     int cpu = smp_id();
     sptm_virt_crumb(7);
-    u32 ent = sptm_virt_cpu_entries[cpu]++;
+    u32 ent = __atomic_fetch_add(&sptm_virt_cpu_entries[cpu], 1, __ATOMIC_SEQ_CST);
+    sptm_virt_park_check();
 
     sptm_cpu_in_xnu[cpu] = false;
     if (sptm_virt_guest_live && (ent < 4 || (ent & 0xff) == 0))
@@ -533,14 +552,43 @@ bool sptm_virt_cpu_in_xnu(void)
  * takes a lock or touches the USB controller. The proxy and the console share an unlocked dwc3,
  * and with the other cores still printing the link died (J813, ten cores, 2026-11-15).
  */
+#define SPTM_VIRT_PARK_TIMEOUT_US 300000
+
 volatile int sptm_virt_parking_cpu = -1;
+static u64 sptm_virt_parked_mask;
+
+static_assert(MAX_CPUS <= 64, "sptm_virt_parked_mask requires MAX_CPUS <= 64");
+
+void sptm_virt_mark_parked(int cpu)
+{
+    if (cpu >= 0 && cpu < MAX_CPUS) {
+        __atomic_or_fetch(&sptm_virt_parked_mask, 1ULL << cpu, __ATOMIC_SEQ_CST);
+        sysop("sev");
+    }
+}
 
 /* First thing in every exception entry: a core other than the parking one stops here. */
 void sptm_virt_park_check(void)
 {
-    if (sptm_virt_parking_cpu >= 0 && sptm_virt_parking_cpu != smp_id())
-        while (1)
-            sysop("wfe");
+    if (sptm_virt_parking_cpu >= 0) {
+        int cpu = smp_id();
+        if (sptm_virt_parking_cpu != cpu) {
+            sptm_virt_mark_parked(cpu);
+            while (1)
+                sysop("wfe");
+        }
+    }
+}
+
+static u64 sptm_virt_guest_other_mask(int me)
+{
+    u64 mask = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (i != me && __atomic_load_n(&sptm_virt_cpu_entries[i], __ATOMIC_ACQUIRE))
+            mask |= 1ULL << i;
+    }
+    return mask;
 }
 
 /* Only one core may own the proxy: a core that loses the election parks like the others. */
@@ -550,11 +598,41 @@ void sptm_virt_park_others(void)
 
     if (!__atomic_compare_exchange_n(&sptm_virt_parking_cpu, &none, me, false, __ATOMIC_SEQ_CST,
                                      __ATOMIC_SEQ_CST) &&
-        none != me)
+        none != me) {
+        sptm_virt_mark_parked(me);
         while (1)
             sysop("wfe");
+    }
     sysop("dsb sy");
-    udelay(300000);
+
+    u64 deadline = timeout_calculate(SPTM_VIRT_PARK_TIMEOUT_US);
+    u64 missing;
+
+    for (;;) {
+        u64 expected = sptm_virt_guest_other_mask(me);
+        u64 parked = __atomic_load_n(&sptm_virt_parked_mask, __ATOMIC_ACQUIRE);
+
+        missing = expected & ~parked;
+        if (!missing)
+            return;
+        if (timeout_expired(deadline))
+            break;
+        udelay(10);
+    }
+
+    printf("SPTM-virt[park]: timed out after %u us waiting for cores (mask 0x%lx):",
+           SPTM_VIRT_PARK_TIMEOUT_US, missing);
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (missing & (1ULL << i))
+            printf(" cpu%d", i);
+    }
+    printf("\n");
+}
+
+void sptm_virt_usb_pump(void)
+{
+    if (uartproxy_iodev >= IODEV_USB0 && uartproxy_iodev < IODEV_MAX)
+        iodev_handle_events(uartproxy_iodev);
 }
 
 /* A GEXIT into XNU's normal world: this core runs XNU from now on. */
@@ -571,6 +649,7 @@ void sptm_virt_cpu_enters_xnu(int cpu)
     sptm_virt_s2_enter_xnu(cpu);
     if (sptm_virt_wfi_watch)
         nv2_hcr_update(HCR_TWI | (sptm_virt_wfi_watch > 1 ? HCR_TWE : 0), 0);
+    sptm_virt_usb_pump();
 }
 
 __attribute__((used, retain)) void sptm_virt_enter(void)
@@ -591,10 +670,29 @@ __attribute__((used, retain)) void sptm_virt_enter(void)
      * aura's own USB gadgets (DWC3 + DART, set up at boot as proxy transports) would keep running
      * under the guest with their interrupts and DMA into aura's heap. With the proxy on the
      * DockChannel nothing uses them, and the guest, which has their nodes hidden, does not know
-     * them: shut them down.
+     * them: shut them down. With the proxy on one of them, the guest owns the others' ports
+     * (only the proxy's is hidden) and resets their controllers, which aura's console would still
+     * write to: shut those down.
+     *
+     * usb_init() also masked the interrupts of every port's USB-C controller (TPS6598x). Give
+     * them back on the ports the guest now owns, as hv_start() and a proxy vector do. Without
+     * them the guest's HPM driver misses DisplayPort status events, and a USB-C monitor that
+     * lights at a low mode goes dark when macOS sets a faster one. The proxy's port is still in
+     * use and keeps its masks.
+     *
+     * With the proxy on USB, the guest's ports are also cold reset first (usb_hpm_fresh_attach), so
+     * macOS finds them as at power-on rather than in the DisplayPort mode the previous OS left: a
+     * USB-C monitor then attaches with its full mode list. With the proxy on the DockChannel the
+     * debug carrier may ride one of these ports, which a cold reset would cut, so they keep their
+     * state there.
      */
-    if (uartproxy_iodev == IODEV_DOCKCHANNEL_UART)
+    if (uartproxy_iodev == IODEV_DOCKCHANNEL_UART) {
         usb_iodev_shutdown();
+        usb_hpm_restore_irqs(false);
+    } else if (uartproxy_iodev >= IODEV_USB0 && uartproxy_iodev < IODEV_MAX) {
+        usb_iodev_shutdown_except(uartproxy_iodev);
+        usb_hpm_fresh_attach();
+    }
 
     /* The proxy flow never passes through kboot's nv2_prepare. */
     nv2_prepare();
@@ -636,6 +734,7 @@ __attribute__((used, retain)) void sptm_virt_enter(void)
     }
     dc_cvac_range((void *)&sptm_smp_crumbs, sizeof(sptm_smp_crumbs));
 
+    iodev_console_flush();
     nv2_enter_os(sptm_entry_pa, sptm_handoff_pa, 0, 0);
 }
 

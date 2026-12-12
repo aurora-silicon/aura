@@ -646,7 +646,7 @@ static void s2r_rtc_setup(void)
         {
             const char *name = adt_get_name(adt, bus);
             int pmu = bus;
-            if (strncmp(name, "nub-spmi", 8))
+            if (!name || strncmp(name, "nub-spmi", 8))
                 continue;
             ADT_FOREACH_CHILD(adt, pmu)
             {
@@ -839,6 +839,7 @@ bool sptm_virt_s2r_wfi(u64 *regs, u64 esr)
     if (cpu != s2r_timer_cpu) {
         __atomic_or_fetch(&s2r_parked_mask, BIT(cpu), __ATOMIC_SEQ_CST);
         printf("SPTM-virt[s2r]: cpu%d parked at its last WFI (stop mode)\n", cpu);
+        sptm_virt_mark_parked(cpu);
         while (1)
             sysop("wfe");
     }
@@ -1012,6 +1013,7 @@ static bool s2r_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
         s2r_rw128(addr, val, write);
         sptm_virt_s2r_note(ctx, addr, val[0], write, 3);
         sptm_virt_s2r_note(ctx, addr + 8, val[1], write, 3);
+        s2r_dcp_watch(addr, val, 4);
         return true;
     }
     if (width > 4) {
@@ -1023,6 +1025,8 @@ static bool s2r_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
     if (timer)
         s2r_crumb(0x30);
     sptm_virt_s2r_note(ctx, addr, *val, write, width);
+    /* The DCP's RPC records at each of its mailbox messages (AURA_S2R_DCP_PKT). */
+    s2r_dcp_watch(addr, val, width);
     /* host: AURA_S2R_PROBE_AT, a guest write after a wake that, once performed, triggers the
      * AURA_S2R_PROBE reads (once per wake): where in macOS's own sequence a block becomes
      * readable. */
@@ -1359,6 +1363,8 @@ static void s2r_hook_full(void)
             ADT_FOREACH_CHILD(adt, node)
             {
                 const char *name = adt_get_name(adt, node);
+                if (!name)
+                    continue;
                 const char *what =
                     (sptm_virt_s2r_extra & 0x10) && !strcmp(name, "aic")         ? "aic"
                     : (sptm_virt_s2r_extra & 0x20) && !strncmp(name, "dart-", 5) ? "dart"
@@ -1595,7 +1601,7 @@ static void s2r_t6050_coproc(bool mem)
     ADT_FOREACH_CHILD(adt, node)
     {
         const char *name = adt_get_name(adt, node);
-        if (sptm_virt_s2r_cp_skip_ans && !strcmp(name, "ans"))
+        if (!name || (sptm_virt_s2r_cp_skip_ans && !strcmp(name, "ans")))
             continue;
         if (s2r_cp_compat(node, "iop,ascwrap") || s2r_cp_compat(node, "iop-sep,ascwrap")) {
             s2r_cp_reg(name, 0, "asc", 0, 0x4000);
@@ -1659,6 +1665,12 @@ static bool s2r_ring_alloc(u64 ring_bytes)
     sptm_virt_s2r_nrec = ring_bytes / sizeof(struct s2r_rec);
     sptm_virt_s2r_head = 0;
     return true;
+}
+
+/* A ring for a tracer that has no sleep path (the SEP trace): the big one, if none exists. */
+bool sptm_virt_s2r_ring_ensure(void)
+{
+    return sptm_virt_s2r_ring || s2r_ring_alloc(S2R_RING_BYTES_BIG);
 }
 
 /* A missing sleep profile must not disable link keeping or passive live recording. */
@@ -1798,6 +1810,19 @@ void sptm_virt_s2r_setup(bool cdc)
         };
         for (unsigned i = 0; i < ARRAY_SIZE(mb); i++)
             s2r_hook_adt(mb[i].path, 0, mb[i].what, 0x8000, 0x4000);
+        /* These go through s2r_hook, not the generic coprocessor trace: register the DCP for
+         * the RPC record copy here (s2r_hook calls s2r_dcp_watch). */
+        /* Registered whatever the switch: s2r_dcp_watch reads it at each access. */
+        for (unsigned i = 0; i < 2; i++) {
+            static const char *const dcps[] = {"dcp", "dcpext"};
+            char path[24];
+            int dp[8];
+            u64 dpa, dsz;
+            snprintf(path, sizeof(path), "/arm-io/%s", dcps[i]);
+            if (adt_path_offset_trace(adt, path, dp) >= 0 &&
+                adt_get_reg(adt, dp, "reg", 0, &dpa, &dsz) >= 0)
+                s2r_dcp_add(dcps[i], dpa + 0x8000);
+        }
         /* Without stage 2 in the secure kernel's world these see XNU's side only. */
         s2r_hook_adt("/arm-io/aop-exclave-mailbox", 0, "aopx-mbox", 0, 0);
         s2r_hook_adt("/arm-io/aop2-exclave-mailbox", 0, "aop2x-mbox", 0, 0);
@@ -2291,7 +2316,7 @@ static void s2r_usb_ring_drain(void)
     }
     u64 off = rp % S2R_USB_RING_BYTES;
     u64 n = min(min(wp - rp, S2R_USB_RING_BYTES - off), 4096UL);
-    ssize_t w = iodev_write(IODEV_USB_VUART, s2r_usb_ring + off, n);
+    ssize_t w = iodev_write_nonblocking(IODEV_USB_VUART, s2r_usb_ring + off, n);
     s2r_usb_ring_rp = rp + (w > 0 ? w : 0);
 }
 

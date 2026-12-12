@@ -15,7 +15,8 @@
 #include "string.h"
 #include "utils.h"
 
-#define PMGR_PATH "/arm-io/pmgr"
+#define PMGR_PATH       "/arm-io/pmgr"
+#define PMGR_CHILD_PATH "/arm-io/pmgr-child"
 
 struct s2r_place {
     const char *what;
@@ -79,10 +80,10 @@ static int s2r_by_phandle(const void *adt, int parent, u32 phandle, bool grandch
 
 static void s2r_add_link(struct s2r_soc *out, const void *adt, int node)
 {
-    if (out->n_link >= S2R_LINK_NODES)
+    const char *name = adt_get_name(adt, node);
+    if (!name || out->n_link >= S2R_LINK_NODES)
         return;
     char *p = out->link_paths[out->n_link++];
-    const char *name = adt_get_name(adt, node);
     size_t n = strlen(name);
     if (n > sizeof(out->link_paths[0]) - sizeof("/arm-io/"))
         n = sizeof(out->link_paths[0]) - sizeof("/arm-io/");
@@ -226,6 +227,11 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
     int node = adt_path_offset_trace(adt, PMGR_PATH, path);
     if (node < 0)
         return -1;
+    if (adt_is_compatible(adt, node, "pmgr2,arch")) {
+        node = adt_path_offset_trace(adt, PMGR_CHILD_PATH, path);
+        if (node < 0)
+            return -1;
+    }
     const u32 *ps = adt_getprop(adt, node, "ps-regs", &len);
     if (!ps || !len)
         ps = adt_getprop(adt, node, "ps-groups", &len);
@@ -256,7 +262,16 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
             u64 a, s;
             if (adt_get_reg(adt, path, "reg", i, &a, &s) < 0 || a != want || i == ps_idx)
                 continue;
-            if (pl->size ? s == pl->size : s >= S2R_CLKGEN_MIN)
+            bool size_ok = pl->size ? s == pl->size : s >= S2R_CLKGEN_MIN;
+            /*
+             * T8152 PMGR2 grows soc_ps to 0x1c000 and shrinks aon_pst to a single 0x4000 page.
+             */
+            if (!size_ok && pl->field == offsetof(struct s2r_soc, soc_ps) && s >= pl->size &&
+                !(s & 0x3fff))
+                size_ok = true;
+            if (!size_ok && pl->field == offsetof(struct s2r_soc, aon_pst) && s == 0x4000)
+                size_ok = true;
+            if (size_ok)
                 *blk = (struct s2r_blk){a, s};
         }
         /* T8142's clock block is 0x3c000 long, short of the known DCS and mux pages: it is

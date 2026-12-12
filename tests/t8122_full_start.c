@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,23 +19,25 @@
 #define G15_ARRAY_CLUSTERS   4
 #define G15_AUX_MAX          16
 #define T8122                0x8122
+#define GPU26_ERR_FATAL      (-2)
 #define bail(...)                                                                                  \
     do {                                                                                           \
         printf(__VA_ARGS__);                                                                       \
         return -1;                                                                                 \
     } while (0)
 
-/* SOURCE STRUCTS */
-
-struct g15_power_values {
-    u32 unused;
-    u32 min_sram_uv;
-};
 struct fw_version_info {
     int version;
     const char *string;
     u32 num[3];
     int num_length;
+};
+
+/* SOURCE STRUCTS */
+
+struct g15_power_values {
+    u32 unused;
+    u32 min_sram_uv;
 };
 enum { V14_8_3 = 1 };
 static const struct fw_version_info firmware = {V14_8_3, "14.8.3", {14, 8, 3}, 3};
@@ -191,7 +193,7 @@ static int g15_unset_fw_segs(void *dt, const char *path)
 static int g15_set_status(void *dt, const char *path, const char *status)
 {
     if (!strcmp(path, "gpu") && !strcmp(status, "okay")) {
-        int witness = fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity");
+        int witness = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
         assert(witness >= 0);
         int len;
         const fdt32_t *result = fdt_getprop(dt, witness, "probe-result", &len);
@@ -212,7 +214,7 @@ static int g15_get_fw_segs_nub(void *dt, int gpu, const struct g15_region *regio
 }
 
 /* The T6031 hooks of the setup: a T8122 setup never takes them */
-static const struct fw_version_info *g15_t6031_fw;
+static const struct fw_version_info *g15_g15c_fw;
 static int g15_get_aux(void *dt, int gpu, int sgx, u32 dies, struct g15_aux *aux)
 {
     assert(0);
@@ -234,7 +236,7 @@ static int g15_set_csafr(void *dt, const struct g15_aux aux[2], u32 floor, u32 d
     assert(0);
     return -1;
 }
-static int g15_set_standins(void *dt)
+static int g15_set_standins(void *dt, const struct g15_soc *soc)
 {
     assert(0);
     return -1;
@@ -259,12 +261,13 @@ static const struct g15_soc soc = {
     .name = "T8122",
     .gpu_name = "G15G",
     .compatible = "apple,agx-t8122",
-    .optin = "asahi,t8122-gpu",
+    .optin = "aurora,t8122-gpu",
     .id_gen = 7,
     .id_variant = 2,
     .dies = 1,
     .mask2_bits = 32,
     .power_closure = true,
+    .publish_powered_identity = true,
     .fw_experimental = true,
     .power_props = true,
     .read_leak = leak,
@@ -287,7 +290,7 @@ static void setup(void *dt, bool armed)
     assert(!fdt_setprop_u32(dt, 0, "#size-cells", 2));
     int node = fdt_add_subnode(dt, 0, "chosen");
     if (armed)
-        assert(!fdt_setprop_string(dt, node, "asahi,t8122-gpu", "1"));
+        assert(!fdt_setprop_string(dt, node, "aurora,t8122-gpu", "1"));
     node = fdt_add_subnode(dt, 0, "gpu");
     assert(!fdt_setprop_string(dt, node, "compatible", "apple,agx-t8122"));
     assert(!fdt_setprop_string(dt, node, "status", "disabled"));
@@ -322,7 +325,7 @@ static void check(void *dt, bool success, unsigned expected_enables, unsigned ex
     assert(disables == (expected_enables && !success ? 1 : 0));
     int gpu = fdt_path_offset(dt, "gpu");
     assert(!strcmp(fdt_getprop(dt, gpu, "status", NULL), success ? "okay" : "disabled"));
-    int node = fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity");
+    int node = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
     if (node >= 0) {
         int len;
         const fdt32_t *result = fdt_getprop(dt, node, "probe-result", &len);
@@ -385,7 +388,7 @@ int main(void)
     powered = true; /* A pre-existing vote must not be touched or observed. */
     assert(!dt_set_gpu_g15(dt, &soc));
     assert(powered && !enables && !disables && !reads);
-    int witness = fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity");
+    int witness = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
     assert(witness >= 0);
     const fdt32_t *result = fdt_getprop(dt, witness, "probe-result", NULL);
     assert(result && fdt32_ld(result) == T8122_ID_NOT_RUN);
@@ -397,7 +400,7 @@ int main(void)
     gpu = fdt_path_offset(dt, "gpu");
     assert(!g15_read_hw(dt, gpu, &soc, cores, &clusters, &enabled, &fused, NULL));
     assert(reads == 5 && !counts2_reads && enabled == 10 && clusters == 1);
-    assert(fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity") < 0);
+    assert(fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity") < 0);
 
     /* J615 follows the same full-start path with its own MMIO identity. */
     static const char j615[] = "apple,j615\0apple,t8122";
@@ -440,6 +443,7 @@ int main(void)
     setup(dt, true);
     struct g15_soc pro = soc;
     pro.chip = 0x6030;
+    pro.publish_powered_identity = false;
     pro.id_variant = 3;
     pro.cores_per_cluster = 10;
     pro.clusters = 2;
@@ -448,7 +452,7 @@ int main(void)
     gpu = fdt_path_offset(dt, "gpu");
     assert(!g15_read_hw(dt, gpu, &pro, cores, &clusters, &enabled, &fused, NULL));
     assert(reads == 4 && !counts2_reads && enabled == 20 && clusters == 2);
-    assert(fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity") < 0);
+    assert(fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity") < 0);
     puts("actual full14 start callers: 15 inherited and 10 J615 start/refusal controls, existing-vote refusal, "
          "GPU26/T6030 read-path preservation PASS");
 }

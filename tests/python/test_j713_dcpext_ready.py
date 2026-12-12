@@ -56,6 +56,7 @@ typedef uint8_t u8;
 #define FIELD_GET(mask, v) (((v) & (mask)) >> __builtin_ctz(mask))
 #define T8132_DCPEXT_READY "apple,t8132-dcpext-firmware-ready"
 #define bail(...) do { return -1; } while (0)
+static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
 ''' + pmgr_bits + r'''
 static void *dt, *adt;
 static bool chosen_lost;
@@ -190,6 +191,8 @@ __attribute__((unused)) static u32 clear32(uintptr_t addr, u32 clear) { return p
         # The native26 path is T8122-only; J713 must never reach it.
         "static int dt_ext26_snapshot(const char *alias) { assert(0); return -1; }\n"
         "static int dt_ext26_reserve(const char *alias) { assert(0); return -1; }\n"
+        "static int dt_dcpext_inherited_darts(const char *alias) { assert(0); return -1; }\n"
+        "static int dt_t8122_dcpext_reserve(const char *nub, const char *alias) { assert(0); return -1; }\n"
         "static void dt_ext26_step(const char *step) { assert(0); }\n"
         "static int dt_ext26_retain_cpu(const char *alias) { assert(0); return -1; }\n" +
         function(kboot, "dt_reserve_dcpext_ready") +
@@ -210,9 +213,12 @@ static void world(void)
         u64 at = dram_base + 0x40000 * n;
         segments[n][0] = (struct adt_segment_ranges){.phys = at + 0x4000,
             .remap = 0x10000000, .size = 0x4000};
-        /* The OS log segment, reserved by physical address. */
+        /*
+         * The OS log segment, reserved by physical address: as in the real J713 ADTs
+         * (tests/t8132_dcpext_host.c), its descriptor's remap repeats phys.
+         */
         segments[n][1] = (struct adt_segment_ranges){.phys = at + 0x10000,
-            .remap = 0x20000000, .size = 0x8000, .unk = 0xa};
+            .remap = at + 0x10000, .size = 0x8000, .unk = 0xa};
     }
     for (unsigned i = 0; i < ARRAY_SIZE(devices); i++)
         ps[i] = strstr(devices[i].name, "_CPU") ? GATED : ON;
@@ -235,9 +241,9 @@ static void world(void)
     assert(node >= 0 && !fdt_setprop_string(dt, node, "dcp", "/soc/dcp"));
     assert(!fdt_setprop_string(dt, node, "dcpext0", "/soc/dcpext0"));
     assert(!fdt_setprop_string(dt, node, "dcpext1", "/soc/dcpext1"));
-    /* Armed: chosen.asahi,j713-dcpext=1. */
+    /* Armed: chosen.aurora,j713-dcpext=1. */
     node = fdt_add_subnode(dt, 0, "chosen");
-    assert(node >= 0 && !fdt_setprop_string(dt, node, "asahi,j713-dcpext", "1"));
+    assert(node >= 0 && !fdt_setprop_string(dt, node, "aurora,j713-dcpext", "1"));
 }
 static int ext(int n) { return fdt_path_offset(dt, n ? "dcpext1" : "dcpext0"); }
 static int reserved(int n, int segment)
@@ -343,7 +349,7 @@ int main(void)
             if (boards[b])
                 assert(!fdt_setprop_string(dt, 0, "compatible", boards[b]));
             if (mode == 0)
-                assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext"));
+                assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
             else
                 assert(!fdt_del_node(dt, fdt_path_offset(dt, "/chosen")));
             dt_reserve_j713_dcpext();
@@ -353,24 +359,24 @@ int main(void)
         }
     }
     /* A lost config line may have been the owner's =0: no default. */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
     chosen_lost = true;
     unarmed();
     /* Only after the internal DCP was handed over. */
     world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,firmware-uuid"));
-    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext"));
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
     unarmed();
     /* With the line, any value but "1" keeps it off. */
     const char *values[] = {"0", "", "11", "yes"};
     for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
         world();
-        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext",
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext",
                                    values[i]));
         unarmed();
     }
-    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext", "1", 1));
+    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", "1", 1));
     unarmed(); /* "1" without its NUL */
-    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext", NULL, 0));
+    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", NULL, 0));
     unarmed(); /* present but empty */
     world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,firmware-uuid"));
     unarmed();
@@ -409,7 +415,7 @@ int main(void)
                 if (mode == 1) { fault = 9; victims = 2; }
                 /* Without the line: the default, the same as "1". */
                 if (mode == 2)
-                    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "asahi,j713-dcpext"));
+                    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
                 dt_reserve_j713_dcpext();
                 published(0);
                 if (mode == 1) untouched(1); else published(1);
