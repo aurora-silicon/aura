@@ -27,6 +27,9 @@ int wdt_arm_trial(void);
 int wdt_arm_boot(void);
 void wdt_disarm_boot(void);
 void wdt_host_attached(void);
+/* A stage that can no longer boot (its NVMe session needs a reboot) restarts this much sooner */
+#define WDT_NVME_RESTART_SECONDS 20
+int wdt_boot_watchdog_shorten(unsigned seconds);
 bool wdt_boot_watchdog_armed(void);
 bool wdt_host_was_attached(void);
 
