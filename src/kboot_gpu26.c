@@ -32,8 +32,8 @@
  * publication runs on a copy of the FDT and is committed whole or not at all.
  *
  * The GPU node stays disabled unless the board is J613 (or, experimentally, a
- * J615 with chosen.asahi,j615-25g83-experimental=1) and the node carries the
- * exact profile and /chosen asahi,t8122-gpu=1 opt-in. Linux admits the loaded
+ * J615 with chosen.aurora,j615-25g83-experimental=1) and the node carries the
+ * exact profile and /chosen aurora,t8122-gpu=1 opt-in. Linux admits the loaded
  * firmware before starting it. This never fails the boot.
  *
  * The segment list decides the handoff layout, not the board or the release:
@@ -57,7 +57,7 @@
 #define T8122_GPU_MAX_SEG  0x200000UL
 #define T8122_GPU_PA_MAX   (1UL << 42)
 #define T8122_GPU_MAX_MR   32
-#define T8122_GPU_OPT_IN   "asahi,t8122-gpu"
+#define T8122_GPU_OPT_IN   "aurora,t8122-gpu"
 #define T8122_GPU_MAX_SEGS 3
 
 static const char *const t8122_gpu_names[T8122_GPU_REGIONS] = {
@@ -625,13 +625,13 @@ static int gpu26_enable(void *dt, void *arg)
  * this Mac describes everything its start needs: the GPU's mailbox is an AGX ASC mailbox, the GPU
  * has a single power domain, and the 26.6.2 path's calibration (OPPs and SRAM
  * voltages from this Mac's ADT, the bounded powered identity the kernel's admission checks, every
- * power vote released before Linux starts) succeeds under the M3 Air's chosen.asahi,t8122-gpu
+ * power vote released before Linux starts) succeeds under the M3 Air's chosen.aurora,t8122-gpu
  * switch, and this Mac's ADT has both 27.2 start values. Then the GPU node gets them
  * through gpu26_enable(), the mailbox is enabled, the GPU's power domain gets
  * apple,no-auto-pm (the 27.2 start takes no PMP link), and the GPU node is enabled; the kernel
  * admits and starts the loaded firmware. A failed power restore aborts DT preparation. Other
  * failures leave the GPU node and the mailbox disabled,
- * as before; then only with chosen.asahi,t8122-gpu-power-diag=1 the bounded powered identity probe
+ * as before; then only with chosen.aurora,t8122-gpu-power-diag=1 the bounded powered identity probe
  * runs, with the SGX power voted off again before Linux starts; without it nothing more powers
  * the GPU.
  */
@@ -735,7 +735,7 @@ static int t8122_gpu_publish(void *dt, void *arg)
     if (!compat || len != 12 || fdt32_ld(compat) != 26 || fdt32_ld(compat + 1) != 6 ||
         fdt32_ld(compat + 2) != 2)
         return -1;
-    const char *intent = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "asahi,t8122-gpu", &len);
+    const char *intent = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t8122-gpu", &len);
     bool board = t8122_25g83_board(dt);
     bool enable = board && os_firmware.version == V26_6_2 && intent && len == 2 &&
                   intent[0] == '1' && intent[1] == 0;
@@ -941,9 +941,9 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled, powered or reserved
- * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled, as
- * without this handoff.
+ * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled or powered unless all of
+ * it succeeds, and no failure stops the boot: the GPU node then stays disabled and, as on T6030
+ * and T8122, the preloaded firmware and UAT pages the ADT describes stay out of System RAM.
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
@@ -955,9 +955,12 @@ AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image
         return 0;
     }
 
-    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled\n");
+    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled; reserving the GPU "
+           "firmware memory only\n");
     if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
         printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
+    if (gpu26_reserve_all(dt, &t6031_target))
+        printf("FDT: GPU: T6031 could not reserve all of the GPU firmware memory\n");
     return 0;
 }
 
