@@ -584,11 +584,17 @@ typedef struct rtkit_dev {
 typedef struct { void *dart_dcp, *dart_disp, *iovad_dcp, *afk, *asc; rtkit_dev_t *rtkit; } dcp_dev_t;
 
 static int c_dart_shutdown, c_iovad_shutdown, c_rtkit_free, c_rtkit_quiesce,
-           c_afk_shutdown, c_free_dcp, c_mark_running;
-static void dart_shutdown(void *d) { (void)d; c_dart_shutdown++; }
+           c_rtkit_stop, c_pmgr_reset, c_afk_shutdown, c_free_dcp, c_mark_running;
+static int o_stop, o_reset, o_dart, o_seq;
+static bool dcp_power_inherited;
+static u32 dcp_die;
+static char dcp_pmgr_dev[16] = "DISP0_CPU0";
+static void dart_shutdown(void *d) { (void)d; c_dart_shutdown++; if (!o_dart) o_dart = ++o_seq; }
 static void iovad_shutdown(void *i, void *d) { (void)i; (void)d; c_iovad_shutdown++; }
 static void rtkit_free(void *r) { (void)r; c_rtkit_free++; }
 static bool rtkit_quiesce(void *r) { (void)r; c_rtkit_quiesce++; return true; }
+static void rtkit_stop(void *r) { (void)r; c_rtkit_stop++; o_stop = ++o_seq; }
+static int  pmgr_reset(u32 die, const char *name) { (void)die; (void)name; c_pmgr_reset++; o_reset = ++o_seq; return 0; }
 static int  afk_epic_shutdown(void *a) { (void)a; c_afk_shutdown++; return 0; }
 static void dcp_mark_running(void) { c_mark_running++; }
 static bool dcp_init_quiesced; /* set by the verbatim out_rtkit label */
@@ -596,7 +602,9 @@ static bool dcp_init_quiesced; /* set by the verbatim out_rtkit label */
 
 static void reset_counts(void) {
     c_dart_shutdown = c_iovad_shutdown = c_rtkit_free = c_rtkit_quiesce =
-        c_afk_shutdown = c_free_dcp = c_mark_running = 0;
+        c_rtkit_stop = c_pmgr_reset = c_afk_shutdown = c_free_dcp = c_mark_running = 0;
+    o_stop = o_reset = o_dart = o_seq = 0;
+    dcp_power_inherited = false;
 }
 
 static dcp_dev_t *run_failed_boot(rtkit_dev_t *rtk) {
@@ -632,6 +640,8 @@ int main(void) {
       dcp_dev_t *res = run_failed_boot(&r);
       CHECK(res == NULL, "dcp.owned.returns_null");
       CHECK(c_mark_running == 1, "dcp.owned.marks_running");
+      CHECK(c_rtkit_stop == 0, "dcp.owned.no_rtkit_stop");
+      CHECK(c_pmgr_reset == 0, "dcp.owned.no_pmgr_reset");
       CHECK(c_dart_shutdown == 0, "dcp.owned.no_dart_shutdown");
       CHECK(c_iovad_shutdown == 0, "dcp.owned.no_iovad_shutdown");
       CHECK(c_rtkit_free == 0, "dcp.owned.no_rtkit_free");
@@ -640,17 +650,35 @@ int main(void) {
       CHECK(c_free_dcp == 0, "dcp.owned.no_free_dcp");
       CHECK(c_afk_shutdown == 0, "dcp.owned.no_afk_shutdown"); }
 
-    /* Part B': NO owned buffers on failed boot -> out_iovad teardown (contrast) */
+    /* Part B': NO owned buffers on failed boot -> stop CPU + reset (if not inherited) + free + teardown */
     { rtkit_dev_t r = {0};
       reset_counts();
       dcp_dev_t *res = run_failed_boot(&r);
       CHECK(res == NULL, "dcp.unowned.returns_null");
       CHECK(c_mark_running == 0, "dcp.unowned.not_marked_running");
+      CHECK(c_rtkit_stop == 1, "dcp.unowned.stops_cpu");
+      CHECK(c_pmgr_reset == 1, "dcp.unowned.resets_pmgr");
+      CHECK(o_stop > 0 && o_stop < o_reset && o_reset < o_dart, "dcp.unowned.stop_reset_before_dart");
+      CHECK(c_rtkit_free == 1, "dcp.unowned.frees_rtkit");
       CHECK(c_iovad_shutdown == 1, "dcp.unowned.iovad_shutdown_once");
       CHECK(c_dart_shutdown == 2, "dcp.unowned.dart_shutdown_disp_and_dcp");
       CHECK(c_free_dcp == 1, "dcp.unowned.frees_dcp");
-      CHECK(c_rtkit_free == 0, "dcp.unowned.skips_rtkit_free");   /* goto out_iovad bypasses out_rtkit */
       CHECK(c_afk_shutdown == 0, "dcp.unowned.skips_afk"); }
+
+    /* Part B'': NO owned buffers with inherited power -> stop CPU + teardown, NO pmgr_reset */
+    { rtkit_dev_t r = {0};
+      reset_counts();
+      dcp_power_inherited = true;
+      dcp_dev_t *res = run_failed_boot(&r);
+      CHECK(res == NULL, "dcp.inherited.returns_null");
+      CHECK(c_mark_running == 0, "dcp.inherited.not_marked_running");
+      CHECK(c_rtkit_stop == 1, "dcp.inherited.stops_cpu");
+      CHECK(c_pmgr_reset == 0, "dcp.inherited.skips_pmgr_reset");
+      CHECK(o_stop > 0 && o_stop < o_dart, "dcp.inherited.stop_before_dart");
+      CHECK(c_rtkit_free == 1, "dcp.inherited.frees_rtkit");
+      CHECK(c_iovad_shutdown == 1, "dcp.inherited.iovad_shutdown_once");
+      CHECK(c_dart_shutdown == 2, "dcp.inherited.dart_shutdown_disp_and_dcp");
+      CHECK(c_free_dcp == 1, "dcp.inherited.frees_dcp"); }
 
     printf("RESULT %d %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

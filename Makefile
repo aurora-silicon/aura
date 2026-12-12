@@ -236,6 +236,30 @@ endif
 endif
 endif
 
+# Stage 1 DCP/display bring-up (e.g. Mac mini / Mac Studio desktops where iBoot does not
+# initialize a framebuffer). Default ON fleet-wide; pass STAGE1_DISPLAY=0 for a headless Stage 1
+# that adopts an existing iBoot framebuffer (laptops) without linking DCP/DPTX drivers.
+STAGE1_DISPLAY ?= 1
+STAGE1_DISPLAY_VAL := $(strip $(STAGE1_DISPLAY))
+ifneq ($(STAGE1_DISPLAY_VAL),0)
+ifneq ($(STAGE1_DISPLAY_VAL),1)
+$(error STAGE1_DISPLAY must be 0 or 1)
+endif
+endif
+ifeq ($(STAGE1_BUILD),1)
+ifeq ($(NO_DISPLAY),1)
+ifeq ($(origin STAGE1_DISPLAY),command line)
+ifeq ($(STAGE1_DISPLAY_VAL),1)
+$(error STAGE1_DISPLAY=1 and NO_DISPLAY=1 are mutually exclusive)
+endif
+endif
+STAGE1_HEADLESS := 1
+else ifeq ($(STAGE1_DISPLAY_VAL),0)
+STAGE1_HEADLESS := 1
+CFG += NO_DISPLAY
+endif
+endif
+
 LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
 	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
@@ -293,19 +317,15 @@ KBOOT_OBJECTS := \
 OBJECTS := \
 	adt.o \
 	adt_gpio.o \
-	afk.o \
 	aic.o \
 	asc.o \
-	atc_fuses_t8103.o \
 	$(BUILTIN_LOGO)_48.o $(BUILTIN_LOGO)_128.o $(BUILTIN_LOGO)_256.o \
 	chainload.o \
 	chainload_asm.o \
 	chickens.o \
 	dart.o \
-	dcp.o \
-	dcp_iboot.o \
 	debugport.o \
-	display.o display_route.o \
+	display.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
@@ -328,10 +348,9 @@ OBJECTS := \
 	secboot.o \
 	stage1_config.o \
 	stage1_proxy.o \
-	smc.o \
 	ctxr_exec.o \
 	smp.o \
-	spmi.o pmu_counter.o proxy_fallback.o ace3.o \
+	spmi.o pmu_counter.o proxy_fallback.o \
 	start.o \
 	startup.o \
 	string.o \
@@ -344,8 +363,19 @@ OBJECTS := \
 	vsprintf.o \
 	wdt.o \
 	$(CHICKENS_OBJECTS) \
-	$(DCP_OBJECTS) \
 	$(TINF_OBJECTS) $(DLMALLOC_OBJECTS)
+
+ifneq ($(STAGE1_HEADLESS),1)
+OBJECTS += \
+	ace3.o \
+	afk.o \
+	atc_fuses_t8103.o \
+	dcp.o \
+	dcp_iboot.o \
+	display_route.o \
+	smc.o \
+	$(DCP_OBJECTS)
+endif
 
 ifneq ($(STAGE1_BUILD),1)
 OBJECTS += \

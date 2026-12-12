@@ -20,6 +20,8 @@
 #include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
+#ifndef NO_DISPLAY
+
 #define DISPLAY_STATUS_DELAY         100
 #define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 100 : 20)
 
@@ -1629,3 +1631,140 @@ int display_shutdown(dcp_shutdown_mode mode)
      * keeps them on purpose. */
     return dcp_left_running() && !dcp_handed_on_live() ? -1 : 0;
 }
+
+#else /* NO_DISPLAY */
+
+bool display_is_external = false;
+struct boot_video display_second_video;
+
+bool display_inherited_live_heap(u64 *start)
+{
+    int chosen = adt_path_offset(adt, "/chosen");
+    u64 base;
+    if (chosen < 0 || ADT_GETPROP(adt, chosen, DISPLAY_LIVE_ADT_PROP, &base) != sizeof(base))
+        return false;
+    if (start)
+        *start = base;
+    return true;
+}
+
+int display_init(void)
+{
+    int node = adt_path_offset(adt, "/arm-io/disp0");
+    if (node < 0)
+        node = adt_path_offset(adt, "/arm-io/dispext4");
+
+    display_is_external = node >= 0 && adt_getprop(adt, node, "external", NULL) != NULL;
+
+    printf("display: NO_DISPLAY, keeping firmware framebuffer (%ldx%ld)\n",
+           cur_boot_args.video.width, cur_boot_args.video.height);
+    return 0;
+}
+
+int display_start_dcp(void)
+{
+    printf("display: NO_DISPLAY!\n");
+    return 0;
+}
+
+int display_configure(const char *config)
+{
+    UNUSED(config);
+    printf("display: skip configuration (NO_DISPLAY)\n");
+    return 0;
+}
+
+int display_configure_second(const char *config)
+{
+    UNUSED(config);
+    return 0;
+}
+
+bool display_second_attempted(void)
+{
+    return false;
+}
+
+int display_dcp_handoff_state(void)
+{
+    return -1;
+}
+
+u32 display_live_endpoints(const char *adt_path)
+{
+    UNUSED(adt_path);
+    return 0;
+}
+
+bool display_set_afk_live(const char *val)
+{
+    UNUSED(val);
+    return true;
+}
+
+char *display_afk_var(void)
+{
+    return NULL;
+}
+
+int display_shutdown(dcp_shutdown_mode mode)
+{
+    UNUSED(mode);
+    return 0;
+}
+
+const display_config_t *display_get_config(void)
+{
+    return NULL;
+}
+
+const char *display_scanout_dcp(void)
+{
+    return NULL;
+}
+
+bool display_dart_tables_inherited(void)
+{
+    return false;
+}
+
+bool display_needs_live_receiver(void)
+{
+    return display_inherited_live_heap(NULL);
+}
+
+int display_prepare_live_handoff(void)
+{
+    return 0;
+}
+
+bool display_handed_on_live(void)
+{
+    return false;
+}
+
+int display_live_rtkit_record(struct display_live_rtkit_record *rec)
+{
+    UNUSED(rec);
+    return -1;
+}
+
+const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+const struct rtkit_live_state *display_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+#endif /* NO_DISPLAY */
