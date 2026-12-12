@@ -155,7 +155,7 @@ def test_tid3_space_answered_on_t8152():
     unlocked = function_body(exc, "bool hv_handle_msr_unlocked(")
     # GIC = 1 in ID_AA64PFR0_EL1 (bits [27:24]): the system-register interface is emulated.
     assert "regs[rt] = _mrs(sr_tkn(ID_AA64PFR0_EL1)) | (1 << 24);" in unlocked
-    tail = unlocked[unlocked.rindex("chip_id == T8152 && is_read"):]
+    tail = unlocked[unlocked.rindex("if (is_read && hv_aarch64_only() &&"):]
     assert "FIELD_GET(ESR_ISS_MSR_CRm, reg) >= 1 && FIELD_GET(ESR_ISS_MSR_CRm, reg) <= 7" in tail
     assert "regs[rt] = 0;" in tail
     hv_c = source("hv.c")
@@ -212,12 +212,12 @@ def test_lost_claim_waits_for_ownership():
 
 def test_aarch32_id_block_raz_only_on_an_aarch64_only_core():
     exc = source("hv_exc_sysreg.c")
-    helper = function_body(exc, "static bool hv_t8152_aarch64_only(void)")
+    helper = function_body(exc, "static bool hv_aarch64_only(void)")
     # ID_AA64PFR0_EL1.EL0 [3:0] and .EL1 [7:4] == 0b0001: AArch64 only (Arm ARM).
     assert "(pfr0 & 0xf) == 1 && ((pfr0 >> 4) & 0xf) == 1" in helper
     unlocked = function_body(exc, "bool hv_handle_msr_unlocked(")
-    tail = unlocked[unlocked.rindex("chip_id == T8152 && is_read"):]
-    assert tail.index("hv_t8152_aarch64_only()") < tail.index("regs[rt] = 0;")
+    tail = unlocked[unlocked.rindex("if (is_read && hv_aarch64_only() &&"):]
+    assert tail.index("hv_aarch64_only()") < tail.index("regs[rt] = 0;")
 
 
 def test_non_windows_hv_t8152_actlr_el12_write_only_if_different():

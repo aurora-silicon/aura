@@ -147,6 +147,15 @@ CFG += ESP_STAGE2
 export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
+# J704 (Mac17,2) image chainloaded by a host over a small resident: move above the resident's
+# zone at entry, like an M3 ESP stage 2 (start.S), so .bss and stacks stay clear of the live
+# coprocessor __OS_LOG buffers iBoot placed 0x340000 past the resident's base. start.S runs
+# before the ADT is read and can only test the MIDR, so any T8142 (J813/J815 too) built with
+# this option moves: enable it for J704 builds only.
+ifeq ($(J704_CHAINLOAD_RELOCATE),1)
+CFG += J704_CHAINLOAD_RELOCATE
+endif
+
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
 # refuses anything unverified. SECBOOT_PUBKEY is the raw 32-byte Ed25519 key built in; the
 # default is the published TEST key, which proves nothing.
@@ -297,7 +306,7 @@ ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	hv.o hv_platform.o hv_fb_shadow.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
 	windows_n1.o hv_xfer.o \
-	hv_aic_alias.o hv_t8152.o hv_gic_cpuif.o hv_shadow_s2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o hv_serror.o hv_status.o hv_fatal_apl.o \
+	hv_aic_alias.o hv_t8152.o hv_gic_cpuif.o hv_shadow_s2.o hv_sw_vel2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o hv_serror.o hv_status.o hv_fatal_apl.o \
 	ahci_model.o hv_ahci.o hv_vdev_spi.o hv_fatal.o hv_usb.o hv_usb_dart.o \
 	ahci_nvme.o gpt_check.o hv_ahci_nvme.o \
 	gpu_t8152_admit.o gpu_t8152_power.o gpu_t8152_power_recipe.o gpu_t8152_probe.o \

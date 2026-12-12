@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "fb.h"
+#include "hv_platform.h"
 #include "hv_exc_internal.h"
+#include "hv_sw_vel2.h"
 #include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
 #include "hv_avd_j804.h"
@@ -481,6 +483,64 @@ static bool hv_sgi_queue_pop(virq_t *pending)
     }
     return true;
 }
+
+static bool hv_sgi_queue_pop_best(u32 max_prio_exclusive, virq_t *pending)
+{
+    if (!virq_queue_pop_best(&PERCPU(sgi_queue), max_prio_exclusive, pending))
+        return false;
+
+    if (pending->vintid < 16) {
+        u32 bit = (u32)BIT(pending->vintid);
+        __atomic_fetch_and(&PERCPU(sgi_queued_mask), ~bit, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+#define HV_CARRIER_MAX_ACTIVE 16
+
+struct hv_carrier_active_stack {
+    u32 depth;
+    u32 intids[HV_CARRIER_MAX_ACTIVE];
+    u8 prios[HV_CARRIER_MAX_ACTIVE];
+};
+
+static struct hv_carrier_active_stack carrier_active[MAX_CPUS];
+
+static u8 hv_carrier_running_priority(void)
+{
+    struct hv_carrier_active_stack *st = &carrier_active[smp_id()];
+    u8 running = 0xff;
+    for (u32 i = 0; i < st->depth; i++) {
+        if (st->prios[i] < running)
+            running = st->prios[i];
+    }
+    return running;
+}
+
+static bool hv_carrier_intid_active(u32 intid)
+{
+    struct hv_carrier_active_stack *st = &carrier_active[smp_id()];
+    for (u32 i = 0; i < st->depth; i++) {
+        if (st->intids[i] == intid)
+            return true;
+    }
+    return false;
+}
+
+static void hv_carrier_sync_active_summary(int cpu)
+{
+    struct hv_carrier_active_stack *st = &carrier_active[cpu];
+    if (st->depth > 0) {
+        __atomic_store_n(&pcpu[cpu].carrier_active_intid, st->intids[st->depth - 1],
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&pcpu[cpu].carrier_irq_active, true, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&pcpu[cpu].carrier_active_intid, 0x3ff, __ATOMIC_RELEASE);
+        __atomic_store_n(&pcpu[cpu].carrier_irq_active, false, __ATOMIC_RELEASE);
+    }
+}
+#endif
 #endif
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -490,6 +550,18 @@ static bool hv_sgi_queue_pop(virq_t *pending)
  * carrier runs a guest on), and must not reach into the other bank or past the
  * top of the AIC.
  */
+extern unsigned int psci_num_cores;
+
+static bool hv_timer_swirq_is_reserved(u32 flat_irq)
+{
+    if (flat_irq < HV_TIMER_SWIRQ_BASE ||
+        flat_irq >= HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT)
+        return false;
+    u32 slot = (flat_irq - HV_TIMER_SWIRQ_BASE) % HV_TIMER_REFLECT_SLOTS;
+    u32 cpus = psci_num_cores ? (u32)psci_num_cores : 1;
+    return slot < cpus;
+}
+
 static void hv_timer_swirq_set(bool physical, int cpu, bool on)
 {
     if (cpu < 0 || cpu >= HV_TIMER_REFLECT_SLOTS)
@@ -516,6 +588,9 @@ void hv_timer_reflect_init(void)
     memset(native_aic_timer_diag, 0, sizeof(native_aic_timer_diag));
     memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
     memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
+#ifdef ENABLE_VGIC_MODULE
+    memset(carrier_active, 0, sizeof(carrier_active));
+#endif
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         PERCPU_N(cpu, ipi_queued) = 0;
         PERCPU_N(cpu, ipi_pending) = 0;
@@ -622,8 +697,10 @@ void hv_carrier_retire_active_sgis(void)
          * interrupt classes remain fail-closed for diagnosis.
          */
         if (__atomic_load_n(&pcpu[cpu].carrier_irq_active, __ATOMIC_ACQUIRE) && intid < 16) {
-            __atomic_store_n(&pcpu[cpu].carrier_active_intid, 0x3ff, __ATOMIC_RELEASE);
-            __atomic_store_n(&pcpu[cpu].carrier_irq_active, false, __ATOMIC_RELEASE);
+            struct hv_carrier_active_stack *st = &carrier_active[cpu];
+            if (st->depth > 0 && st->intids[st->depth - 1] == intid)
+                st->depth--;
+            hv_carrier_sync_active_summary(cpu);
             hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_RETIRE, cpu, intid);
         }
     }
@@ -826,8 +903,7 @@ static void hv_native_aic_progress_deferred_irq(void)
         die = FIELD_GET(AIC_EVENT_DIE, raw_event);
         irq = FIELD_GET(AIC_EVENT_NUM, raw_event);
         flat_irq = die * aic->max_irq + irq;
-        if (type == AIC_EVENT_TYPE_HW && flat_irq >= HV_TIMER_SWIRQ_BASE &&
-            flat_irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
+        if (type == AIC_EVENT_TYPE_HW && hv_timer_swirq_is_reserved(flat_irq)) {
             aic_set_sw(flat_irq, false);
             aic_set_mask(flat_irq, true);
             HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, flat_irq, raw_event);
@@ -1148,7 +1224,7 @@ enum hv_carrier_queue hv_carrier_select_pending(virq_t *selected)
 
 #define CONSIDER_CARRIER_QUEUE(queue, which)                                                       \
     do {                                                                                           \
-        if (virq_queue_peek((queue), &candidate) &&                                                \
+        if (virq_queue_peek_best((queue), &candidate) &&                                           \
             (best_queue == HV_CARRIER_QUEUE_NONE || candidate.priority < selected->priority)) {    \
             *selected = candidate;                                                                 \
             best_queue = (which);                                                                  \
@@ -1169,21 +1245,33 @@ enum hv_carrier_queue hv_carrier_select_pending(virq_t *selected)
 u32 hv_carrier_do_iar1(void)
 {
 #if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
-    if (PERCPU(carrier_irq_active))
+    int cpu = smp_id();
+    struct hv_carrier_active_stack *st = &carrier_active[cpu];
+    if (st->depth >= HV_CARRIER_MAX_ACTIVE)
         return 0x3ff;
+
+    u32 limit = hv_carrier_running_priority();
+    if (!hv_native_aic_carrier_local_ready()) {
+        u8 pmr = (mrs(ICH_VMCR_EL2) >> 24) & 0xff;
+        if (pmr < limit)
+            limit = pmr;
+    }
 
     virq_t selected = {.priority = 0xff};
     enum hv_carrier_queue queue = hv_carrier_select_pending(&selected);
+    if (queue == HV_CARRIER_QUEUE_NONE || (u32)selected.priority >= limit)
+        return 0x3ff;
+
     bool popped = false;
     switch (queue) {
         case HV_CARRIER_QUEUE_SGI:
-            popped = hv_sgi_queue_pop(&selected);
+            popped = hv_sgi_queue_pop_best(limit, &selected);
             break;
         case HV_CARRIER_QUEUE_TIMER:
-            popped = virq_queue_pop(&PERCPU(timer_queue), &selected);
+            popped = virq_queue_pop_best(&PERCPU(timer_queue), limit, &selected);
             break;
         case HV_CARRIER_QUEUE_IRQ:
-            popped = virq_queue_pop(&PERCPU(irq_queue), &selected);
+            popped = virq_queue_pop_best(&PERCPU(irq_queue), limit, &selected);
             break;
         default:
             break;
@@ -1191,8 +1279,10 @@ u32 hv_carrier_do_iar1(void)
     if (!popped)
         return 0x3ff;
 
-    PERCPU(carrier_irq_active) = true;
-    PERCPU(carrier_active_intid) = selected.vintid;
+    st->intids[st->depth] = selected.vintid;
+    st->prios[st->depth] = selected.priority;
+    st->depth++;
+    hv_carrier_sync_active_summary(cpu);
     return selected.vintid;
 #else
     return 0x3ff;
@@ -1202,16 +1292,27 @@ u32 hv_carrier_do_iar1(void)
 void hv_carrier_do_eoir1(u32 intid)
 {
 #if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
-    if (PERCPU(carrier_irq_active) && PERCPU(carrier_active_intid) == intid) {
-        PERCPU(carrier_irq_active) = false;
-        PERCPU(carrier_active_intid) = 0x3ff;
+    int cpu = smp_id();
+    struct hv_carrier_active_stack *st = &carrier_active[cpu];
+    int match = -1;
+    for (int i = (int)st->depth - 1; i >= 0; i--) {
+        if (st->intids[i] == intid) {
+            match = i;
+            break;
+        }
+    }
+    if (match >= 0) {
+        for (u32 i = (u32)match; i + 1 < st->depth; i++) {
+            st->intids[i] = st->intids[i + 1];
+            st->prios[i] = st->prios[i + 1];
+        }
+        st->depth--;
+        hv_carrier_sync_active_summary(cpu);
         PERCPU(carrier_delivery_proven) = true;
         if (intid == HV_GIC_TIMER_P_INTID)
             PERCPU(timer_p_reflection_pending) = false;
         else if (intid == HV_GIC_TIMER_V_INTID)
             PERCPU(timer_v_reflection_pending) = false;
-        else if (chip_id == T8103 && intid >= 32 && hv_aic_alias_is_owned(intid))
-            aic_set_mask(hv_aic_alias_to_physical(intid), false);
     }
 #else
     (void)intid;
@@ -1273,33 +1374,34 @@ static bool hv_carrier_irq_pending(void)
     /*
      * J414s' Blizzard cores assert a virtual IRQ for a pending ICH LR, but the
      * first Avalanche core can leave the same LR pending indefinitely. Keep
-     * the short-lived carrier's pending/active state in software and drive the
-     * IRQ line with HCR.VI while a deliverable Group-1 entry is queued.
+     * the carrier's pending/active state in software and drive the IRQ line
+     * with HCR.VI while a deliverable Group-1 entry is queued.
      *
      * HCR.VI bypasses the virtual CPU interface's priority filter, so mirror
-     * the relevant VMCR checks here. A second interrupt is not deliverable
-     * until EOIR clears the software active state.
+     * GICv3 priority preemption here: a pending interrupt is deliverable only
+     * when its priority is strictly higher (numerically lower) than both the
+     * current running priority on this CPU and ICC_PMR_EL1.
      */
-    if (PERCPU(carrier_irq_active))
+    if (carrier_active[smp_id()].depth >= HV_CARRIER_MAX_ACTIVE)
         return false;
 
-    u8 pmr = (mrs(ICH_VMCR_EL2) >> 24) & 0xff;
-    virq_t selected = {.priority = 0xff};
-    if (hv_carrier_select_pending(&selected) != HV_CARRIER_QUEUE_NONE) {
-        /*
-         * After AIC3 LocalUnit is ready, Windows deliberately parks the GIC
-         * PMR at zero but continues acknowledging the compatibility clock via
-         * ICC_IAR1_EL1 until IoUnit installs the native EVENT callback. HCR.VI
-         * bypasses VMCR priority in hardware; allow that bypass only inside
-         * the measured step-35 transition window.
-         */
-        if (hv_native_aic_carrier_local_ready() || selected.priority < pmr)
-            return true;
+    u32 limit = hv_carrier_running_priority();
+    if (!hv_native_aic_carrier_local_ready()) {
+        u8 pmr = (mrs(ICH_VMCR_EL2) >> 24) & 0xff;
+        if (pmr < limit)
+            limit = pmr;
     }
+
+    virq_t selected = {.priority = 0xff};
+    if (hv_carrier_select_pending(&selected) != HV_CARRIER_QUEUE_NONE &&
+        (u32)selected.priority < limit)
+        return true;
 #endif
     return false;
 }
 
+
+static u64 hv_timer_posted_cval[MAX_CPUS][2];
 
 void hv_update_fiq(struct exc_info *ctx)
 {
@@ -1362,7 +1464,28 @@ void hv_update_fiq(struct exc_info *ctx)
          * assert HCR.VI.  The HAL then takes an ordinary IRQ and reads the AIC
          * EVENT hook, which returns the native Apple source value 2 or 3.
          */
-        if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
+        if (hv_soc_caps_get()->poll_timer_rearm) {
+            if (PERCPU(timer_p_reflection_pending) &&
+                mrs(CNTP_CVAL_EL02) != hv_timer_posted_cval[smp_id()][0]) {
+                PERCPU(timer_p_reflection_pending) = false;
+                PERCPU(timer_p_event_unread) = false;
+                tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
+            }
+            if (PERCPU(timer_v_reflection_pending) &&
+                mrs(CNTV_CVAL_EL02) != hv_timer_posted_cval[smp_id()][1]) {
+                PERCPU(timer_v_reflection_pending) = false;
+                PERCPU(timer_v_event_unread) = false;
+                tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
+            }
+        }
+        u64 cntp_ctl = mrs(CNTP_CTL_EL02);
+        u64 cntv_ctl = mrs(CNTV_CTL_EL02);
+        bool p_firing = hv_timer_firing(cntp_ctl) &&
+                        (chip_id != T8103 || !(cntp_ctl & CNTx_CTL_IMASK));
+        bool v_firing = hv_timer_firing(cntv_ctl) &&
+                        (chip_id != T8103 || !(cntv_ctl & CNTx_CTL_IMASK));
+
+        if (p_firing) {
             fiq_pending = true;
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
             if (!PERCPU(timer_p_reflection_pending)) {
@@ -1370,6 +1493,7 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_p_fiq_count)++;
                 PERCPU(timer_p_reflection_pending) = true;
                 PERCPU(timer_p_event_unread) = true;
+                hv_timer_posted_cval[smp_id()][0] = mrs(CNTP_CVAL_EL02);
                 HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 0,
                                         PERCPU(timer_p_fiq_count));
             }
@@ -1381,7 +1505,7 @@ void hv_update_fiq(struct exc_info *ctx)
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
         }
 
-        if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
+        if (v_firing) {
             fiq_pending = true;
             tmr_changed |= vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
             if (!PERCPU(timer_v_reflection_pending)) {
@@ -1389,6 +1513,7 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_v_fiq_count)++;
                 PERCPU(timer_v_reflection_pending) = true;
                 PERCPU(timer_v_event_unread) = true;
+                hv_timer_posted_cval[smp_id()][1] = mrs(CNTV_CVAL_EL02);
                 HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 1,
                                         PERCPU(timer_v_fiq_count));
             }
@@ -1450,7 +1575,8 @@ void hv_update_fiq(struct exc_info *ctx)
             if (p_firing) {
                 fiq_pending = true;
                 vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
-                if (!PERCPU(timer_p_reflection_pending) && !PERCPU(carrier_irq_active)) {
+                if (!PERCPU(timer_p_reflection_pending) &&
+                    !hv_carrier_intid_active(HV_GIC_TIMER_P_INTID)) {
                     PERCPU(timer_p_fiq_count)++;
                     PERCPU(timer_p_reflection_pending) = true;
                     virq_t pending = {
@@ -1468,7 +1594,8 @@ void hv_update_fiq(struct exc_info *ctx)
             if (v_firing) {
                 fiq_pending = true;
                 vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
-                if (!PERCPU(timer_v_reflection_pending) && !PERCPU(carrier_irq_active)) {
+                if (!PERCPU(timer_v_reflection_pending) &&
+                    !hv_carrier_intid_active(HV_GIC_TIMER_V_INTID)) {
                     PERCPU(timer_v_fiq_count)++;
                     PERCPU(timer_v_reflection_pending) = true;
                     virq_t pending = {
@@ -1784,8 +1911,7 @@ bool hv_native_aic_event_read(u64 raw_event, u64 *event)
     u32 irq = FIELD_GET(AIC_EVENT_NUM, raw_event);
     u32 flat_irq = die * aic->max_irq + irq;
     u32 ipi_event_token;
-    bool reserved = type == AIC_EVENT_TYPE_HW && flat_irq >= HV_TIMER_SWIRQ_BASE &&
-                    flat_irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT;
+    bool reserved = type == AIC_EVENT_TYPE_HW && hv_timer_swirq_is_reserved(flat_irq);
 
     if (!hv_native_aic_windows_ready() || event == NULL)
         return false;
@@ -2752,6 +2878,36 @@ void hv_exc_sync(struct exc_info *ctx)
     hv_guest_diag_note_sync(ctx, ec);
 
     switch (ec) {
+        case ESR_EC_IABORT_LOWER:
+            if (hv_nv2_cpu_in_vel2() && hv_sw_vel2_handle_iabt(ctx)) {
+                if (hv_rendezvous_requested()) {
+                    hv_exc_entry();
+                    hv_exc_exit(ctx);
+                    return;
+                }
+                hv_update_fiq(ctx);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+            break;
+        case ESR_EC_DABORT_LOWER: {
+            bool adv = false;
+            if (hv_sw_vel2_active() && !hv_nv2_cpu_in_vm() && hv_sw_vel2_handle_dabt(ctx, &adv)) {
+                if (adv) {
+                    ctx->elr += 4;
+                    hv_set_elr(ctx->elr);
+                }
+                if (hv_rendezvous_requested()) {
+                    hv_exc_entry();
+                    hv_exc_exit(ctx);
+                    return;
+                }
+                hv_update_fiq(ctx);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+            break;
+        }
         case 0x1a: /* ESR_EC_ERET (FEAT_NV2 Virtual EL2 ERET trap) */
             if (hv_nv2_cpu_in_vel2() && hv_nv2_handle_l1_eret(ctx)) {
                 if (hv_rendezvous_requested()) {
@@ -2805,8 +2961,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
                 break;
-            handled = hv_handle_t8142_undef_trampoline(ctx) || hv_handle_aura_call(ctx) ||
-                      hv_nv2_handle_l1_hvc(ctx) ||
+            handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
+                      hv_handle_aura_call(ctx) || hv_nv2_handle_l1_hvc(ctx) ||
                       (!hv_nv2_cpu_armed() && hv_handle_smc(ctx));
             break;
         case ESR_EC_IMPDEF:
@@ -3027,33 +3183,6 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif_active() is false until the guest enables Group 1, so Mu,
      * which does drive the AIC itself, keeps the native path unchanged.
      */
-    if (chip_id == T8103 && hv_native_aic_windows_active() && !hv_native_aic_windows_ready()) {
-        hv_get_context(ctx);
-        u32 reason = aic_ack();
-        int type = FIELD_GET(AIC_EVENT_TYPE, reason);
-        u32 irq = FIELD_GET(AIC_EVENT_NUM, reason);
-        if (type == AIC_EVENT_TYPE_HW) {
-            if (irq >= HV_TIMER_SWIRQ_BASE && irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
-                aic_set_mask(irq, true);
-                aic_set_sw(irq, false);
-            } else {
-                u32 guest_irq;
-                if (hv_aic_alias_lookup_physical(irq, &guest_irq)) {
-                    virq_t pending = {
-                        .vintid = guest_irq,
-                        .priority = hv_vgic3_get_priority(guest_irq),
-                        .pending = true,
-                    };
-                    if (!virq_queue_push(&PERCPU(irq_queue), &pending))
-                        aic_set_mask(irq, false);
-                    hv_update_fiq(ctx);
-                } else {
-                    aic_set_mask(irq, true);
-                }
-            }
-        }
-        return;
-    }
     if (hv_native_aic_active() && !hv_gic_cpuif_active()) {
         if (hv_native_aic_windows_ready() && PERCPU(carrier_irq_active)) {
             /*
@@ -3115,8 +3244,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * AIC EOI path that can clear the SW-pending bit, so the same event would
      * be acknowledged and injected forever.
      */
-    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && irq >= HV_TIMER_SWIRQ_BASE &&
-        irq < HV_TIMER_SWIRQ_BASE + HV_TIMER_SWIRQ_COUNT) {
+    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && hv_timer_swirq_is_reserved(irq)) {
         aic_set_mask(irq, true);
         aic_set_sw(irq, false);
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);
@@ -3213,7 +3341,7 @@ void hv_exc_irq(struct exc_info *ctx)
                     //`intd` came out of a list register, so it is a guest
                     // INTID; aic_set_mask() wants the physical line, and only
                     // for a line m1n1 owns (hv_aic_alias_is_owned()).
-                    if (intd > 31 && hv_aic_alias_is_owned(intd))
+                    if (intd > 31 && hv_aic_alias_is_owned(intd) && hv_vgic3_spi_enabled(intd))
                         aic_set_mask(hv_aic_alias_to_physical(intd), false);
                 }
             }
@@ -3270,6 +3398,11 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_aic_alias.h for why J813's MTP line needs one.
      */
     u32 guest_irq = hv_aic_alias_to_published(irq);
+
+    if (type == AIC_EVENT_TYPE_HW && !hv_vgic3_spi_enabled(guest_irq)) {
+        aic_set_mask(irq, true);
+        return;
+    }
 
     /*
      * T8142 delivers through the software CPU interface, not through a list

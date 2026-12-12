@@ -89,7 +89,20 @@ MTP_RESERVED_SIZE = 0x200000
 MTP_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
     "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
+    "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
+}
+
+# `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
+USB_ADT_PROFILES = {
+    "j313-v1": (0x8103, "MacBookAir10,1"),
+    "j813-v1": (0x8142, "Mac17,3"),
+    "j815-v1": (0x8142, "Mac17,4"),
+    "j704-v1": (0x8142, "Mac17,2"),
+    "j516c-v1": (0x6031, "Mac15,9"),
+    "j514s-v1": (0x6030, "Mac15,6"),
+    "j316s-v1": (0x6000, "MacBookPro18,1"),
 }
 
 
@@ -128,6 +141,7 @@ T8142_GPU_FW_BUILDS = (
     },
 )
 UNIFIED_DISPLAY_PROFILES = {
+    "j313-v1": {"chip_id": 0x8103, "board_id": 0x26, "model": "MacBookAir10,1"},
     "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
@@ -267,6 +281,7 @@ class LaunchPlan:
     guest_ram: tuple = None
     ipi: str = "poll"
     on_reset: str = "stay"
+    on_poweroff: str = "stay"
     gic_cpuif: str = "carrier"
     wfi: str = "poll"
     nested_el2: bool = False
@@ -393,7 +408,7 @@ def plan_profile(filename):
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
                              "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie",
-                             "guest_ram", "ipi", "on_reset", "gic_cpuif", "wfi", "nested_el2"},
+                             "guest_ram", "ipi", "on_reset", "on_poweroff", "gic_cpuif", "wfi", "nested_el2"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -448,23 +463,16 @@ def plan_profile(filename):
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
-        usb = {
-            (0x8142, "Mac17,3"): "j813-v1",
-            (0x8142, "Mac17,4"): "j815-v1",
-            (0x6031, "Mac15,9"): "j516c-v1",
-        }.get((chip, model), usb)
-    if usb == "j813-v1":
-        require(chip == 0x8142 and model == "Mac17,3",
-                "j813-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,3")
-    elif usb == "j815-v1":
-        require(chip == 0x8142 and model == "Mac17,4",
-                "j815-v1 USB-C/USB4 handoff requires chip 0x8142 and model Mac17,4")
-    elif usb == "j516c-v1":
-        require(chip == 0x6031 and model == "Mac15,9",
-                "j516c-v1 USB-C/USB4 handoff requires chip 0x6031 and model Mac15,9")
+        usb = next((name for name, target in USB_ADT_PROFILES.items()
+                    if target == (chip, model)), usb)
+    if isinstance(usb, str) and usb in USB_ADT_PROFILES:
+        want_chip, want_model = USB_ADT_PROFILES[usb]
+        require(chip == want_chip and model == want_model,
+                f"{usb} USB-C/USB4 handoff requires chip {want_chip:#x} and model {want_model}")
     else:
         require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, j813-v1, j815-v1, or j516c-v1")
+                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, "
+                + ", ".join(USB_ADT_PROFILES))
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
@@ -488,8 +496,10 @@ def plan_profile(filename):
                 f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
-        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1"}.get((chip, model), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
+        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1",
+                   (0x6030, "Mac15,6"): "j514s-boot-v1"}.get((chip, model), cpufreq)
+    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                        "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
@@ -497,6 +507,8 @@ def plan_profile(filename):
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
+    require(cpufreq != "j514s-boot-v1" or (chip == 0x6030 and model == "Mac15,6"),
+            "j514s-boot-v1 CPU frequency boot policy requires chip 0x6030 and model Mac15,6")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -549,12 +561,22 @@ def plan_profile(filename):
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
-        pcie = {(0x6031, "Mac15,9"): "j516c-v1"}.get((chip, model), pcie)
-    require(pcie in ("disabled", "j516c-v1"), "unsupported PCIe handoff profile")
-    require(pcie == "disabled" or (chip == 0x6031 and model == "Mac15,9"),
+        pcie = {
+            (0x6031, "Mac15,9"): "j516c-v1",
+            (0x6030, "Mac15,6"): "j514s-v1",
+            (0x6000, "MacBookPro18,1"): "j316s-v1",
+        }.get((chip, model), pcie)
+    require(pcie in ("disabled", "j516c-v1", "j514s-v1", "j316s-v1"), "unsupported PCIe handoff profile")
+    require(pcie != "j516c-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
+    require(pcie != "j514s-v1" or (chip == 0x6030 and model == "Mac15,6"),
+            "j514s-v1 PCIe handoff requires chip 0x6030 and model Mac15,6")
+    require(pcie != "j316s-v1" or (chip == 0x6000 and model == "MacBookPro18,1"),
+            "j316s-v1 PCIe handoff requires chip 0x6000 and model MacBookPro18,1")
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
+    on_poweroff = profile.get("on_poweroff", "stay")
+    require(on_poweroff in ("stay", "reboot"), "on_poweroff must be stay or reboot")
     wfi = t8152_wfi_field(profile, chip)
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
@@ -579,11 +601,11 @@ def plan_profile(filename):
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
                       ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
                       pcie=pcie, guest_ram=guest_ram, ipi=ipi, on_reset=on_reset,
-                      gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
+                      on_poweroff=on_poweroff, gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8142, 0x8152, 0x6031, 0x6034)
+NV2_CHIPS = (0x8103, 0x8142, 0x8152, 0x6031, 0x6034)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)
@@ -720,7 +742,9 @@ def windows_system_reset(proxy):
     """Guest asked for SYSTEM_RESET (exit status 2): shut NVMe down, then reset by WD1.
 
     nvme_shutdown is a no-op when aura owns no NVMe session; a failure raises and the
-    machine is not reset (hold power to exit; nothing was written in M2/M3)."""
+    machine is not reset (hold power to exit; nothing was written in M2/M3). The reboot runs
+    the resident's flush_and_reboot(), which also shuts down an ANS the guest drove itself
+    (J514s) and parks instead of resetting if that is not confirmed."""
     proxy.nvme_shutdown()
     proxy.reboot()
 
@@ -751,8 +775,13 @@ def validate_reserved_layout(guard, layout):
     require(layout == guard["layout"], "Windows memory layout changed after reservation preflight")
     for reservation in guard["reservations"]:
         start, end = reservation["base"], reservation["base"] + reservation["size"]
-        require(layout["heap_top"] <= start < end <= guard["ram_end"],
-                "reserved range is outside guest RAM: " + reservation["name"])
+        if reservation.get("below_guest"):
+            # Only the MTP carveout, placed between the resident's C heap and proxy heap.
+            require(guard.get("aura_limit", guard["proxy_base"]) <= start < end <= guard["proxy_base"],
+                    "reserved range is not between the resident's heaps: " + reservation["name"])
+        else:
+            require(layout["heap_top"] <= start < end <= guard["ram_end"],
+                    "reserved range is outside guest RAM: " + reservation["name"])
         for occupied in [*guard["occupied"],
                          {"name": "raw image and relocated metadata", "base": layout["heap_top"],
                           "size": layout["image_end"] - layout["heap_top"]}]:
@@ -770,6 +799,21 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
             "resident or heap high-water mark is outside reported RAM")
     heap_base = _aligned(high_water, 64)
     proxy_base = heap_base + AURA_HEAP_RESERVE
+    aura_limit = proxy_base
+    # The MTP staging carveout is a fixed physical address (resident mtp_handoff.c, Mu MTP.asl
+    # and its PEI reservation). A resident chainloaded high by a Stage 1 has its C heap
+    # reserve below it but the proxy heap across it (J813: high water 0x100134b4000, heap_top
+    # 0x100234b4000, MTP at 0x10020000000). Then keep the C heap's limit below the carveout and
+    # start the proxy heap after it: the carveout lies between the resident's heaps, outside
+    # guest RAM, and nothing but the MTP IOP and its guest window uses it.
+    mtp_gap = None
+    mtp = getattr(plan, "mtp", "disabled")
+    if mtp != "disabled":
+        mtp_base = mtp_reserved_base(mtp)
+        mtp_end = mtp_base + MTP_RESERVED_SIZE
+        if aura_limit <= mtp_base < proxy_base + PROXY_HEAP_SIZE:
+            mtp_gap = (mtp_base, mtp_end)
+            proxy_base = _aligned(mtp_end, 0x10000)
     heap_top = proxy_base + PROXY_HEAP_SIZE
     layout = predict_windows_layout(args, adt, heap_top, len(plan.image))
     require(layout["image_end"] <= ram_end, "planned Windows image does not fit RAM")
@@ -781,8 +825,12 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
                                  sorted(reservations, key=lambda r: r["base"])[1:]):
         require(previous["base"] + previous["size"] <= current["base"],
                 "reserved memory ranges overlap each other")
+    if mtp_gap is not None:
+        for reservation in reservations:
+            if reservation["name"] == "aura-mtp-handoff":
+                reservation["below_guest"] = True
     occupied = [{"name": "Aura resident and C heap", "base": resident_base,
-                 "size": proxy_base - resident_base},
+                 "size": aura_limit - resident_base},
                 {"name": "proxy heap", "base": proxy_base, "size": PROXY_HEAP_SIZE},
                 {"name": "source boot arguments", "base": bootargs_address, "size": bootargs_size},
                 {"name": "source ADT", "base": adt_address, "size": args.devtree_size}]
@@ -798,7 +846,8 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
         require(0 <= region["base"] < 1 << 64 and region["size"] > 0 and
                 region["base"] + region["size"] <= 1 << 64, "invalid occupied memory span")
     guard = {"ram_end": ram_end, "heap_base": heap_base, "proxy_base": proxy_base,
-             "reservations": reservations, "occupied": occupied, "layout": layout}
+             "aura_limit": aura_limit, "reservations": reservations, "occupied": occupied,
+             "layout": layout}
     validate_reserved_layout(guard, layout)
     return guard
 
@@ -809,13 +858,18 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1"),
+    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
+                       "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
     if policy == "j516c-boot-v1":
         require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
                 "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
+        return None
+    if policy == "j514s-boot-v1":
+        require((chip, board, model) == (0x6030, 0x04, "Mac15,6"),
+                "j514s-boot-v1 CPU frequency boot policy requires the exact J514s target")
         return None
     if policy == "j815-manual-v1":
         require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),
@@ -1011,11 +1065,16 @@ from .windows_pcie_t6031 import (  # noqa: F401
     prepare_j516c_pcie_handoff,
     prepare_j516c_pcie_power,
 )
+from .windows_pcie_t6000 import (  # noqa: F401
+    prepare_j316s_pcie_handoff,
+    prepare_j316s_pcie_power,
+    prepare_j316s_usb_handoff,
+)
 
 
 def source_manifest():
     root = Path(__file__).resolve().parents[1]
-    names = ("aura/windows.py", "aura/windows_vdevs.py", "aura/windows_pcie_t6031.py",
+    names = ("aura/windows.py", "aura/windows_vdevs.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
              "aura/windows_serial.py", "aura/windows_cdc.py",
              "aura/hv/__init__.py", "aura/hv/xfer.py", "aura/proxy.py", "tools/boot_windows.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
@@ -1043,7 +1102,8 @@ class _GuardedHeapProxy:
         return result
 
     def heapblock_set_limit(self, limit):
-        require(limit == self._guard["proxy_base"], "refusing unvalidated heap limit")
+        require(limit == self._guard.get("aura_limit", self._guard["proxy_base"]),
+                "refusing unvalidated heap limit")
         return self._proxy.heapblock_set_limit(limit)
 
 
@@ -1168,7 +1228,12 @@ class HardwareSession:
                 self._identity_bootargs_size, self._identity_adt_physical)
         bootstrap_port(self.iface, self.proxy)
         allocator_proxy = _GuardedHeapProxy(self.proxy, guard) if guard is not None else self.proxy
-        utils = ProxyUtils(allocator_proxy, heap_size=PROXY_HEAP_SIZE, aura_heap=AURA_HEAP_RESERVE)
+        if guard is not None:
+            utils = ProxyUtils(allocator_proxy, heap_size=PROXY_HEAP_SIZE,
+                               aura_heap=guard["proxy_base"] - guard["heap_base"],
+                               aura_limit=guard["aura_limit"])
+        else:
+            utils = ProxyUtils(allocator_proxy, heap_size=PROXY_HEAP_SIZE, aura_heap=AURA_HEAP_RESERVE)
         utils.proxy = self.proxy
         if guard is not None:
             require(utils.heap_base == guard["proxy_base"] and utils.heap_top == guard["layout"]["heap_top"],
@@ -1194,9 +1259,12 @@ class HardwareSession:
         self.hv.windows_wfi = getattr(plan, "wfi", "poll")
         self.hv.windows_nested_el2 = getattr(plan, "nested_el2", False)
         prepare_j516c_pcie_power(self.hv)
+        prepare_j316s_pcie_power(self.hv)
         self.hv.init()
         self.hv.set_logfile(self.iface.tty_log)
         prepare_j516c_pcie_handoff(self.hv)
+        prepare_j316s_pcie_handoff(self.hv)
+        prepare_j316s_usb_handoff(self.hv)
         prepare_n1_handoff(self.hv)
         if plan.xfer is not None:
             # Before load/start: start()'s pt_update() must see the RESERVED tracers.
@@ -1328,10 +1396,19 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             report["result"] = {1: "guest-powered-off-unqualified",
                                 2: "guest-reset-requested-unqualified"}.get(
                                     result, "guest-returned-unqualified")
-            if result == 2 and getattr(plan, "on_reset", "stay") == "reboot":
-                # The guest ran with no NVMe of its own (T8152 denylist), so this is
-                # aura's session only; the resident refuses the reset if shutdown fails.
-                report["result"] = "guest-reset-nvme-shutdown-then-reboot"
+            if (result == 2 and getattr(plan, "on_reset", "stay") == "reboot") or (
+                result == 1 and getattr(plan, "on_poweroff", "stay") == "reboot"
+            ):
+                # The reboot goes through the resident's flush_and_reboot(): aura's own NVMe
+                # session first (T8152, whose denylist keeps ANS from the guest), then, on a
+                # board whose guest drove ANS itself (J514s, hv_soc_caps guest_owns_ans), that
+                # controller's CC.SHN shutdown. Either unconfirmed and the resident parks
+                # instead of resetting.
+                report["result"] = (
+                    "guest-reset-nvme-shutdown-then-reboot"
+                    if result == 2
+                    else "guest-poweroff-nvme-shutdown-then-reboot"
+                )
                 (output / "launch.json").write_text(json.dumps(report, indent=2) + "\n")
                 session.system_reset()
             return report
