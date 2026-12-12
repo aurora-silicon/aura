@@ -12,6 +12,7 @@
 #include "exception.h"
 #include "fb.h"
 #include "fb_capture.h"
+#include "firmware.h"
 #include "guest_diag.h"
 #include "gxf.h"
 #include "heapblock.h"
@@ -29,6 +30,7 @@
 #include "hv_scanout.h"
 #include "windows_gpu_fw.h"
 #include "malloc.h"
+#include "mcc.h"
 #include "memory.h"
 #include "mtp_handoff.h"
 #include "nvme.h"
@@ -1605,6 +1607,152 @@ static void hv_windows_standalone_prepare_restart(void)
     }
 }
 
+#define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
+#define HV_J313_GPU_REGION_COUNT            7
+#define HV_J313_GPU_TEXT_SIZE               0x50000ULL
+#define HV_J313_GPU_DATA_SIZE               0x9C000ULL
+#define HV_J313_GPU_DATA_RO_SIZE            0x8000ULL
+#define HV_J313_GPU_UNIFIED_MAX             0x1000000ULL
+
+struct hv_j313_gpu_regions {
+    u64 base[HV_J313_GPU_REGION_COUNT];
+    u64 size[HV_J313_GPU_REGION_COUNT];
+};
+
+static bool hv_j313_overlaps_mcc_carveout(u64 base, u64 size)
+{
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = mcc_carveouts[i].base;
+        u64 cs = mcc_carveouts[i].size;
+        if (cs && base < cb + cs && cb < base + size)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Validate J313 (T8103 / board 0x26, G13G macOS 27.2 26B131) preloaded iBoot
+ * GPU firmware and UAT carveouts before injecting the unified display marker
+ * or mapping high-DRAM UAT carveouts into Stage-2 for standalone Mu boots.
+ * Region order mirrors AURA6031 / AURA8101:
+ *   0 gfx-handoff, 1 gpu-region, 2 gfx-shared-region, 3 gfx-shared-l2-region,
+ *   4 gfx-text (__TEXT 0x50000), 5 gfx-data (__DATA 0x9c000),
+ *   6 gfx-data-shared-ro (__DATA_SHARED_RO 0x8000).
+ */
+static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions *out)
+{
+    static const char *const sgx_names[HV_J313_GPU_REGION_COUNT] = {
+        "gfx-handoff",   "gpu-region", "gfx-shared-region", "gfx-shared-l2-region",
+        NULL, /* 4: gfx-text from /arm-io/gfx-asc segment-ranges[0] */
+        "gfx-data",      "gfx-data-shared-ro",
+    };
+    static const u64 min_size[HV_J313_GPU_REGION_COUNT] = {
+        0x648, 0x400, 0x40000, SZ_16K, HV_J313_GPU_TEXT_SIZE, HV_J313_GPU_DATA_SIZE,
+        HV_J313_GPU_DATA_RO_SIZE,
+    };
+    static const bool exact_size[HV_J313_GPU_REGION_COUNT] = {
+        false, false, false, false, true, true, true,
+    };
+    static const char seg_layout[] = "__TEXT;__DATA;__DATA_SHARED_RO";
+
+    if (!out || chip_id != T8103 || board_id != 0x26)
+        return false;
+    memset(out, 0, sizeof(*out));
+
+    const struct fw_version_info *fw = firmware_gfx_version(T8103);
+    if (!fw || fw->version != V27_2) {
+        printf("HV: J313 GPU: g13g 27.2 firmware not identified; withholding unified handoff\n");
+        return false;
+    }
+
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    int asc = adt_path_offset(adt, "/arm-io/gfx-asc");
+    int nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub");
+    if (sgx < 0 || asc < 0 || nub < 0 || !adt_is_compatible(adt, sgx, "gpu,t8103") ||
+        adt_path_offset(adt, "/arm-io/dcp") < 0 || adt_path_offset(adt, "/arm-io/disp0") < 0) {
+        printf("HV: J313 GPU: required GPU/display ADT nodes missing; withholding unified handoff\n");
+        return false;
+    }
+
+    u32 seg_len = 0, nub_len = 0, names_len = 0, preloaded = 0;
+    const struct adt_segment_ranges *seg = adt_getprop(adt, asc, "segment-ranges", &seg_len);
+    const void *nub_seg = adt_getprop(adt, nub, "segment-ranges", &nub_len);
+    const char *seg_names = adt_getprop(adt, asc, "segment-names", &names_len);
+    if (!seg || seg_len != 3 * sizeof(*seg) || !nub_seg || nub_len != seg_len ||
+        memcmp(seg, nub_seg, seg_len) || !seg_names || names_len < sizeof(seg_layout) ||
+        memcmp(seg_names, seg_layout, sizeof(seg_layout)) ||
+        ADT_GETPROP(adt, nub, "pre-loaded", &preloaded) != sizeof(preloaded) || preloaded != 1) {
+        printf("HV: J313 GPU: invalid g13g 27.2 segment layout; withholding unified handoff\n");
+        return false;
+    }
+
+    struct adt_segment_ranges s[3];
+    memcpy(s, seg, sizeof(s));
+    for (int i = 0; i < 3; i++) {
+        if (!s[i].phys || s[i].phys != s[i].remap || !s[i].size || (s[i].size & (SZ_16K - 1))) {
+            printf("HV: J313 GPU: segment %d malformed; withholding unified handoff\n", i);
+            return false;
+        }
+    }
+
+    u64 rw_size = 0;
+    if (ADT_GETPROP(adt, sgx, "gfx-data-shared-rw-size", &rw_size) == sizeof(rw_size) && rw_size) {
+        printf("HV: J313 GPU: unexpected gfx-data-shared-rw (0x%lx); withholding unified handoff\n",
+               rw_size);
+        return false;
+    }
+
+    if (!ram_base || !mem_size_actual || ram_base + mem_size_actual < ram_base)
+        return false;
+    u64 dram_lo = ram_base;
+    u64 dram_hi = ram_base + mem_size_actual;
+
+    for (int i = 0; i < HV_J313_GPU_REGION_COUNT; i++) {
+        u64 base = 0, size = 0;
+        if (i == 4) {
+            base = s[0].phys;
+            size = s[0].size;
+        } else {
+            char prop[40];
+            snprintf(prop, sizeof(prop), "%s-base", sgx_names[i]);
+            if (ADT_GETPROP(adt, sgx, prop, &base) != sizeof(base))
+                return false;
+            snprintf(prop, sizeof(prop), "%s-size", sgx_names[i]);
+            if (ADT_GETPROP(adt, sgx, prop, &size) != sizeof(size))
+                return false;
+        }
+
+        if (i == 5 && (base != s[1].phys || size != s[1].size))
+            return false;
+        if (i == 6 && (base != s[2].phys || size != s[2].size ||
+                       s[2].phys != s[1].phys + s[1].size))
+            return false;
+
+        if (!size || ((base | size) & (SZ_16K - 1)) || base + size < base || base < dram_lo ||
+            base + size > dram_hi || size < min_size[i] ||
+            (exact_size[i] && size != min_size[i]) ||
+            (!exact_size[i] && size > HV_J313_GPU_UNIFIED_MAX) ||
+            (base < mem_top && cur_boot_args.phys_base < base + size) ||
+            hv_j313_overlaps_mcc_carveout(base, size)) {
+            printf("HV: J313 GPU: region %d (0x%lx+0x%lx) rejected; withholding unified handoff\n",
+                   i, base, size);
+            return false;
+        }
+
+        for (int j = 0; j < i; j++) {
+            if (base < out->base[j] + out->size[j] && out->base[j] < base + size) {
+                printf("HV: J313 GPU: regions %d and %d overlap; withholding unified handoff\n", j,
+                       i);
+                return false;
+            }
+        }
+        out->base[i] = base;
+        out->size[i] = size;
+    }
+
+    return true;
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -1687,6 +1835,21 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
         }
     }
+    struct hv_j313_gpu_regions j313_gpu;
+    bool j313_gpu_handoff = false;
+    if (chip_id == T8103 && board_id == 0x26 &&
+        hv_windows_j313_gpu_handoff(mem_top, &j313_gpu)) {
+        u32 unified_val = 1;
+        if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                         HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &unified_val,
+                                         sizeof(unified_val))) {
+            j313_gpu_handoff = true;
+            printf("HV: J313 g13g 27.2 unified GPU+Display marker injected into guest ADT\n");
+        } else {
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+        }
+    }
     memcpy(mu_base, mu_image, mu_size);
 
     *guest_ba = cur_boot_args;
@@ -1724,6 +1887,26 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;
         return -1;
+    }
+    if (j313_gpu_handoff) {
+        /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
+         * (specifically the four top-of-RAM UAT regions above mem_top) into Stage-2. */
+        for (int i = 0; i < HV_J313_GPU_REGION_COUNT; i++) {
+            u64 rbase = j313_gpu.base[i];
+            u64 rsize = j313_gpu.size[i];
+            if (rbase >= cur_boot_args.phys_base) {
+                if (hv_map_hw(rbase, rbase, rsize) < 0) {
+                    printf("HV: failed to map J313 GPU carveout %d [0x%lx, +0x%lx)\n", i, rbase,
+                           rsize);
+                    standalone_mu_active = false;
+                    return -1;
+                }
+            }
+        }
+        printf("HV: J313 g13g 27.2 GPU carveouts mapped (text=0x%lx data=0x%lx ro=0x%lx "
+               "handoff=0x%lx ttbat=0x%lx pt=0x%lx l2=0x%lx)\n",
+               j313_gpu.base[4], j313_gpu.base[5], j313_gpu.base[6], j313_gpu.base[0],
+               j313_gpu.base[1], j313_gpu.base[2], j313_gpu.base[3]);
     }
     if (!(flags & HV_WINDOWS_FB_SHADOW) && cur_boot_args.video.base &&
         cur_boot_args.video.stride && cur_boot_args.video.height) {

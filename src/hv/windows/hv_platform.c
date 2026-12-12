@@ -264,6 +264,21 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
+        /* J313 (MacBookAir10,1 / T8103 M1, board-id 0x26, 36-bit VA) */
+        .chip_id = T8103,
+        .board_id = 0x26,
+        .name = "T8103",
+        .lower_tick_when_fb_paused = true,
+        .trap_el1_cntp_timer = true,
+        .quiesce_guest_vtimer = true,
+        .supports_nv2 = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .adt_36bit_va = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
         /* T8103 (M1, 36-bit VA) */
         .chip_id = T8103,
         .board_id = 0,
