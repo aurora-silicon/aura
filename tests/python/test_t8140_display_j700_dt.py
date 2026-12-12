@@ -93,13 +93,6 @@ static asc_dev_t *asc_init(const char *path)
     return NULL;
 }
 static void asc_free(asc_dev_t *asc) { (void)asc; }
-static int quiesce_fault, table_fault, init_fault;
-static unsigned int quiesce_calls;
-static bool rtkit_quiesce_inherited(asc_dev_t *asc)
-{
-    quiesce_calls++;
-    return quiesce_fault != (asc == &asc_devs[1] ? 2 : 1);
-}
 
 ''' + asc_enum + '\n' + asc_check + r'''
 static const struct run dcp[] = {
@@ -450,7 +443,6 @@ static void setup(const char *dtb_path)
     cur_boot_args.video.stride = 0x1788;
     cur_boot_args.video.height = 2416;
     reservation_calls = 0;
-    quiesce_fault = table_fault = init_fault = 0;
     ext_power = true;
     hole_dcp_vram = hole_dcp_firmware = hole_ext = false;
     bad_carveout = bad_segment = false;
@@ -573,6 +565,52 @@ int main(int argc, char **argv)
     assert(!touched(phandle_of(EXT_DART)) && !touched(phandle_of(DISPEXT_DART)));
     assert(preflight() == 7);
     printf("PASS external running refused\n");
+
+    /* Newer J700 trees add a secure proxy to the internal mailbox list.
+     * Exercise that form even on the older, single-mailbox fixture. */
+    setup(dtb);
+    const char *proxy = "/soc/test-rtbuddy";
+    int n = fdt_add_subnode(dt, off("/soc"), "test-rtbuddy");
+    assert(n >= 0);
+    u32 ph;
+    assert(!fdt_generate_phandle(dt, &ph));
+    assert(!fdt_setprop_u32(dt, n, "phandle", ph));
+    assert(!fdt_setprop_u32(dt, n, "#mbox-cells", 0));
+    assert(!fdt_setprop_string(dt, n, "compatible", "apple,t8140-secure-rtbuddy-proxy"));
+    const fdt32_t pair[] = {cpu_to_fdt32(phandle_of(DCP_MBOX)), cpu_to_fdt32(ph)};
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0secure", sizeof("mbox\0secure")));
+    asc_state[1].status = 0x6d;
+    assert(!dt_set_display_t8140());
+    expect_internal_only();
+    expect(proxy, "okay");
+    printf("PASS external refusal preserves internal proxy\n");
+
+    struct dt_t8140_refusal_group in_group, ext_group;
+    assert(!dt_t8140_refusal_preflight(true, &in_group, &ext_group));
+    assert(!fdt_setprop_string(dt, off("/aliases"), "dcp_mbox", proxy));
+    assert(dt_t8140_refusal_preflight(true, &in_group, &ext_group) < 0);
+    assert(!fdt_delprop(dt, off("/aliases"), "dcp_mbox"));
+    assert(!fdt_setprop_u32(dt, off("/chosen"), "mboxes", ph));
+    assert(dt_t8140_refusal_preflight(true, &in_group, &ext_group) < 0);
+    assert(!fdt_delprop(dt, off("/chosen"), "mboxes"));
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0other", sizeof("mbox\0other")));
+    assert(dt_t8140_refusal_preflight(false, &in_group, &ext_group) < 0);
+    assert(!fdt_setprop(dt, off(DCP), "mbox-names", "mbox\0secure", sizeof("mbox\0secure")));
+    const fdt32_t reversed[] = {pair[1], pair[0]};
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", reversed, sizeof(reversed)));
+    assert(dt_t8140_refusal_preflight(false, &in_group, &ext_group) < 0);
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
+    const fdt32_t extra[] = {pair[0], pair[1], 0};
+    assert(!fdt_setprop_u32(dt, off(proxy), "#mbox-cells", 1));
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", extra, sizeof(extra)));
+    assert(dt_t8140_refusal_preflight(false, &in_group, &ext_group) < 0);
+    assert(!fdt_setprop_u32(dt, off(proxy), "#mbox-cells", 0));
+    assert(!fdt_setprop(dt, off(DCP), "mboxes", pair, sizeof(pair)));
+    assert(!dt_t8140_refuse_display());
+    expect_withdrawn();
+    expect(proxy, "disabled");
+    printf("PASS internal proxy ownership and withdrawal\n");
 
     /* External DARTs that firmware did not leave locked refuse only the
      * external display. */
@@ -880,7 +918,7 @@ int main(int argc, char **argv)
     )
     result = subprocess.run([str(binary), str(dtb)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PASS ") == 24, result.stdout
+    assert result.stdout.count("PASS ") == 26, result.stdout
 
 
 def test_t8140_display_j700_fixture(tmp_path):
