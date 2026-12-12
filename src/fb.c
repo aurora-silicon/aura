@@ -133,6 +133,20 @@ void fb_update(void)
     memcpy128(fb.hwptr, fb.ptr, fb.size);
 }
 
+static void fb_update_rows(u32 y, u32 h)
+{
+    if (y >= fb.height || !h)
+        return;
+    if (h > fb.height - y)
+        h = fb.height - y;
+    size_t off = (size_t)y * fb.stride;
+    size_t bytes = (size_t)h * fb.stride * sizeof(u32);
+    if ((fb.stride & 3) == 0)
+        memcpy128(fb.hwptr + off, fb.ptr + off, bytes);
+    else
+        memcpy(fb.hwptr + off, fb.ptr + off, bytes);
+}
+
 static void fb_clear_font_row(u32 row)
 {
     const u32 row_size = (console.margin.cols + console.cursor.max_col) * console.font.width * 4;
@@ -228,7 +242,7 @@ void fb_blit(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, pix_fmt_t pix_f
             fb_set_pixel(x + j, y + i, color);
         }
     }
-    fb_update();
+    fb_update_rows(y, h);
 }
 
 void fb_unblit(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride)
@@ -257,7 +271,7 @@ void fb_fill(u32 x, u32 y, u32 w, u32 h, rgb_t color)
     u32 c = rgb2pixel(color);
     for (u32 i = 0; i < h; i++)
         memset32(&fb.ptr[x + (y + i) * fb.stride], c, w * 4);
-    fb_update();
+    fb_update_rows(y, h);
 }
 
 void fb_clear(rgb_t color)
@@ -476,14 +490,25 @@ void fb_init(bool clear)
      * Copy what is on screen through a cacheable mapping: reading the 30 MB of a 5K panel through
      * the non-cacheable one takes over a second. Nothing holds a cached copy of the framebuffer
      * here, and the lines this copy brings in are invalidated before the mapping changes.
+     *
+     * Not in an ESP stage 2 that a proxy vectored in place over a running aura (stage 1 moves
+     * every one it starts, start.S): there the cacheable copy can take an SError on T6050.
      */
-    mmu_rm_mapping(fb_base, fb_map_size);
-    mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL, PERM_RW);
-    dc_ivac_range(fb.hwptr, fb_map_size);
-    memcpy(fb.ptr, fb.hwptr, fb.size);
-    dc_ivac_range(fb.hwptr, fb_map_size);
-    mmu_rm_mapping(fb_base, fb_map_size);
+    bool cached = true;
+#ifdef ESP_STAGE2
+    cached = relocated_from != 0;
+#endif
+    if (cached) {
+        mmu_rm_mapping(fb_base, fb_map_size);
+        mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL, PERM_RW);
+        dc_ivac_range(fb.hwptr, fb_map_size);
+        memcpy(fb.ptr, fb.hwptr, fb.size);
+        dc_ivac_range(fb.hwptr, fb_map_size);
+        mmu_rm_mapping(fb_base, fb_map_size);
+    }
     mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+    if (!cached)
+        memcpy(fb.ptr, fb.hwptr, fb.size);
 
     // This is the touchbar, make everything tiny
     if (chip_id == T8012) {

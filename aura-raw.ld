@@ -10,49 +10,74 @@ PHDRS
 {
   hdr PT_LOAD;
   text PT_LOAD;
-  rodata PT_LOAD;
   data PT_LOAD;
 }
+
+/*
+ * The step every region below starts and ends on: 16 KiB, the MMU page on Apple SoCs and a
+ * multiple of the 4 KiB page. memory.c maps [_base, _rodata_end) RX, the .bss.smp_shared pages
+ * uncached and leaves a guard page at _stack_top, and chainload.c takes a load header footprint
+ * (_end - _base) only in 16 KiB units. tools/stage1_room.py reads this symbol; a link without it
+ * used 64 KiB steps.
+ */
+_layout_step = 0x4000;
 
 SECTIONS {
     _base = .;
 
     _text_start = .;
-    .init : ALIGN(0x10000) {
+    .init : ALIGN(_layout_step) {
         *(.init)
+        /*
+         * The exception vector tables, 2 KiB each on a 2 KiB boundary, next to each other and to
+         * start.S's: anywhere else each one costs up to 2 KiB of padding, a different amount
+         * whenever the code in front of it changes size.
+         */
+        *(.text.vectors)
         *(.init.*)
         /*
-         * Large code that only runs when aura hosts a guest, in this mostly empty slot. In .text
-         * it pushes .text past its next 64 KiB step, and .data past _file_limit.
+         * Run-once OS preparation. .text follows .init directly, so where an object goes no
+         * longer changes the room left; it stays here to keep the order of the code.
          */
-        *hv/hv_vm.o(.text .text.*)
-        *hv/hv_sprr.o(.text .text.*)
-        *hv/hv_virtio.o(.text .text.*)
-        *hv/hv_vuart.o(.text .text.*)
-        *hv/hv_wdt.o(.text .text.*)
-        /* Run-once OS preparation also fits in this slot. */
         *kboot.o(.text .text.*)
         /*
          * The Ed25519 verifier's curve and field code (run once per boot). Its SHA-512 and
-         * secboot.c go to .text: neither slot has room for all of it.
+         * secboot.c are in .text.
          */
         *librust.a:*ed25519_compact*(.text.*15ed25519_compact12edwards25519*)
         *librust.a:*ed25519_compact*(.text.*15ed25519_compact10field25519*)
         *librust.a:*ed25519_compact*(.text.*15ed25519_compact7ed25519*)
+        _init_content_end = .; /* tools/stage1_room.py */
     } :text
-    .text : ALIGN(0x10000) {
-        *(.text)
-        *(.text.*)
+    /*
+     * .init, .text, .rodata and the relocations follow each other with no step between them:
+     * memory.c maps [_base, _rodata_end) RX as one region and smp.c cleans it as one range, so a step only
+     * left part of a slot unused and made code move between slots by hand to fit.
+     */
+    .text : {
+        _text_content_start = .;
+        *(.text .text.*)
         . = ALIGN(8);
         *(.got.plt)
-        . = ALIGN(0x10000);
+        _text_content_end = .;
     } :text
-    _text_size = . - _text_start;
-    .rodata : ALIGN(0x10000) {
-        *(.rodata)
+    .rodata : {
+        /* The compressed logos are .rodata (Makefile), but they go with the pixel data below. */
+        *(EXCLUDE_FILE(*_48.o *_128.o *_256.o) .rodata)
         *(.rodata.*)
         . = ALIGN(8);
-    } :rodata
+    } :text
+    /*
+     * The linker's build ID (--build-id): proxyclient/aura/loadobjs.py checks with it that the
+     * ELF it was given is the image that runs. A packed relocation keeps its addend in the word it
+     * relocates, which the image may change at run time, so two builds can have the same
+     * relocation tables and different pointers.
+     */
+    .note.gnu.build-id : {
+        _build_id_start = .;
+        *(.note.gnu.build-id)
+        _build_id_end = .;
+    } :text
     .rela.dyn : {
         _rela_start = .;
         *(.rela)
@@ -71,15 +96,25 @@ SECTIONS {
         /* The load header's footprint (start.S) leaves an R_AARCH64_NONE here; keep it inside the
          * padding and out of the range apply_rela() walks, which only accepts relative entries. */
         *(.rela.init)
-        . = ALIGN(0x10000);
-    } :rodata
+    } :text
+    /*
+     * The relative relocations of aligned pointers, packed (-z pack-relative-relocs): an address
+     * entry relocates one word, a bitmap entry up to 63 words after it, and each word holds its
+     * link-time value (base 0) in the file. Stored as one 24-byte .rela.dyn entry per pointer
+     * they took about 74 KiB of the ESP Stage 2 and pushed it close to _file_limit; packed they
+     * take about 10 KiB. apply_relr() (startup.c) applies them after apply_rela(), once per run;
+     * .rela.dyn keeps the relocations a linker does not pack (unaligned words).
+     */
+    .relr.dyn : {
+        _relr_start = .;
+        *(.relr.dyn)
+        _relr_end = .;
+        _rodata_content_end = .;
+        . = ALIGN(_layout_step);
+    } :text
     _rodata_end = .;
     _data_start = .;
-    .data : ALIGN(0x10000) {
-        _smp_shared_start = .;
-        *(.data.smp_shared)
-        . = ALIGN(0x10000);
-        _smp_shared_end = .;
+    .data : ALIGN(_layout_step) {
         *(EXCLUDE_FILE(*_48.o *_128.o *_256.o *font.o *font_retina.o) .data)
         *(.data.*)
         . = ALIGN(8);
@@ -94,33 +129,42 @@ SECTIONS {
         _file_vital_end = .;
         *font.o(.data)
         *font_retina.o(.data)
-        *_48.o(.data)
-        *_128.o(.data)
-        *_256.o(.data)
-        . = ALIGN(0x10000);
+        *_48.o(.data .rodata)
+        *_128.o(.data .rodata)
+        *_256.o(.data .rodata)
+        . = ALIGN(_layout_step);
         _file_end = .;
     } :data
-    .bss : ALIGN(0x10000) {
+    .bss : ALIGN(_layout_step) {
         _bss_start = .;
+        /*
+         * smp.c's SMP_SHARED state, on pages of its own: memory.c maps them uncached. It is
+         * .bss, so it takes no room in the file; smp_shared_init() sets the values that do not
+         * start as zero.
+         */
+        _smp_shared_start = .;
+        *(.bss.smp_shared)
+        . = ALIGN(_layout_step);
+        _smp_shared_end = .;
         *(.bss)
         *(.bss.*)
         *(.dynbss)
         *(COMMON)
         _bss_end = .;
     } : data
-    .stack_el3 : ALIGN(0x10000) {
+    .stack_el3 : ALIGN(_layout_step) {
         PROVIDE(_stack_top_el3 = .);
         . += _stack_size_el3 - 8;
         QUAD(0x5176694b43415453);
         PROVIDE(_stack_bot_el3 = .);
     }
-    .stack : ALIGN(0x10000) {
+    .stack : ALIGN(_layout_step) {
         PROVIDE(_stack_top = .);
         . += _stack_size - 8;
         QUAD(0x544f424b43415453);
         PROVIDE(_stack_bot = .);
     } :data
-    ASSERT(ALIGN(0x10000) == ., "Stack size is not aligned!")
+    ASSERT(ALIGN(_layout_step) == ., "Stack size is not aligned!")
     _data_size = . - _data_start;
     _end = .;
     _payload_start = .;
@@ -132,6 +176,11 @@ SECTIONS {
      * part that reaches that buffer is loaded onto it, and the DCP can overwrite it before
      * start.S has copied it, so everything before the pixel data must end below it. Past
      * _file_end the image is only zeros (.bss), as before.
+     *
+     * A stage 1 with chainload.c's live log check never copies a stage 2 onto that buffer: on
+     * M1 to M3 it leaves an image whose copy would reach a live __OS_LOG where it staged it,
+     * above its heap. The limit stays for stage 1 itself, which iBoot loads, and for every
+     * stage 2 while stage 1s without that check are installed.
      */
     _file_limit = 0x120000;
     ASSERT(_file_vital_end - _base <= _file_limit,

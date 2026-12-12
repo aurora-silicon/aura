@@ -7,9 +7,10 @@ Unlisted, that piece was placed as an orphan after the closing ALIGN(0x10000) of
 moved .data, .bss and the stacks up by 64 KiB. The image here carries the same kind of entry plus
 one relative relocation and is linked with the Makefile's LDFLAGS, using each available AArch64
 linker. The checks: no orphan warning, only R_AARCH64_RELATIVE entries in [_rela_start, _rela_end)
-(apply_rela() accepts nothing else), and nothing past the padding, so _rodata_end is still the
-64 KiB boundary after _rela_end. With GNU ld, a control link without the script's .rela.init line
-must show the old layout.
+(apply_rela() accepts nothing else; the unaligned pointer stays there), the aligned pointers packed
+in [_relr_start, _relr_end) (-z pack-relative-relocs, apply_relr()), and nothing past the padding,
+so _rodata_end is still the step boundary after _relr_end (_layout_step in aura-raw.ld, 64 KiB in
+aura.ld). With GNU ld, a control link without the script's .rela.init line must warn of the orphan.
 """
 import platform
 import re
@@ -23,6 +24,8 @@ from test_smp_timeouts import REPO
 
 R_AARCH64_RELATIVE = 1027
 FIX_LINE = "        *(.rela.init)\n"
+# GNU ld's warning when it does not support -z pack-relative-relocs for AArch64 (before 2.43).
+IGNORED = "-z pack-relative-relocs ignored"
 
 IMAGE = r'''
     .section .init, "ax"
@@ -42,6 +45,10 @@ _start:
     .balign 8
 ptr:
     .quad _start
+    .quad _start + 8
+    .byte 0
+unaligned:
+    .quad _start + 16
 '''
 
 
@@ -98,11 +105,21 @@ def layout(tmp_path, linker, script, name):
     sections = subprocess.run([READELF, "-S", "-W", str(elf)], check=True, capture_output=True, text=True).stdout
     match = re.search(r"\] \.rela\.dyn\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)", sections)
     vma, size = int(match.group(1), 16), int(match.group(2), 16)
+    # The packed relocations follow .rela.dyn and end the read-execute region (-z
+    # pack-relative-relocs): the aligned pointers are there, the unaligned one stays in .rela.dyn.
+    relr = re.search(r"\] \.relr\.dyn\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)", sections)
+    assert relr, sections
+    relr_vma, relr_size = int(relr.group(1), 16), int(relr.group(2), 16)
+    # GNU ld before 2.43 ignores the option on AArch64 (with a warning) and leaves every pointer
+    # in .rela.dyn; apply_relr() then has nothing to do.
+    packed = sym["_relr_end"] - sym["_relr_start"]
+    assert relr_vma >= vma + size and (packed > 0 or IGNORED in result.stderr), result.stderr
+    assert relr_vma <= sym["_relr_start"] and sym["_relr_end"] <= relr_vma + relr_size
     raw = tmp_path / f"{name}.rela"
     subprocess.run([OBJCOPY, "-O", "binary", "--only-section=.rela.dyn", str(elf), str(raw)], check=True)
     data = raw.read_bytes()[sym["_rela_start"] - vma:sym["_rela_end"] - vma]
     types = [struct.unpack_from("<QQq", data, off)[1] & 0xFFFFFFFF for off in range(0, len(data), 24)]
-    return sym, vma + size, types, result.stderr
+    return sym, max(vma + size, relr_vma + relr_size), types, result.stderr
 
 
 @pytest.mark.skipif(not (NM and READELF and OBJCOPY), reason="needs nm, readelf and objcopy")
@@ -115,16 +132,18 @@ def test_rela_init_stays_inside_rela_dyn_padding(tmp_path, kind, script):
     sym, end, types, warnings = layout(tmp_path, linker, REPO / script, "fixed")
     assert "orphan" not in warnings, warnings
     assert types and all(t == R_AARCH64_RELATIVE for t in types), types
-    boundary = (sym["_rela_end"] + 0xFFFF) & ~0xFFFF
-    assert end == boundary == sym["_rodata_end"], (hex(sym["_rela_end"]), hex(end), hex(sym["_rodata_end"]))
+    step = sym.get("_layout_step", 0x10000)
+    boundary = (sym["_relr_end"] + step - 1) & ~(step - 1)
+    assert end == boundary == sym["_rodata_end"], (hex(sym["_relr_end"]), hex(end), hex(sym["_rodata_end"]))
 
     if kind != "gnu":
         return
-    # Control: without the .rela.init line, GNU ld places the piece after the padding, as it did.
+    # Control: without the .rela.init line, GNU ld places the piece as an orphan. Before the packed
+    # relocations it went after the padding and moved .data up a step; it now lands between
+    # .rela.dyn and .relr.dyn, but the line keeps it listed (--orphan-handling=warn).
     text = (REPO / script).read_text()
     assert text.count(FIX_LINE) == 1
     unlisted = tmp_path / script
     unlisted.write_text(text.replace(FIX_LINE, ""))
     sym, end, types, warnings = layout(tmp_path, linker, unlisted, "control")
     assert "orphan section `.rela.init'" in warnings, warnings
-    assert sym["_rodata_end"] == end > ((sym["_rela_end"] + 0xFFFF) & ~0xFFFF)

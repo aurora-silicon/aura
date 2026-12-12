@@ -68,7 +68,7 @@ endif
 endif
 
 # Keep boot images below the DCP log-buffer boundary enforced by aura-raw.ld.
-# EXTRA_CFLAGS can still override the optimization level for development builds.
+# The ESP Stage 2 needs -Oz even when a build supplies -Os in EXTRA_CFLAGS.
 BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-PIE \
 	-Werror=implicit-function-declaration -Werror=implicit-int \
 	-Wsign-compare -Wunused-parameter -Wno-multichar \
@@ -76,7 +76,7 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 	-nostdinc -isystem $(shell $(CC) -print-file-name=include) -isystem sysinc \
 	-Isrc -Isrc/hv \
 	-fno-stack-protector -mstrict-align -march=armv8.2-a \
-	$(EXTRA_CFLAGS)
+	$(EXTRA_CFLAGS) $(if $(filter 1,$(ESP_STAGE2)),-Oz)
 
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
@@ -87,11 +87,31 @@ endif
 
 # Required for no_std + alloc for now
 export RUSTC_BOOTSTRAP=1
+# aura's Rust codegen comes from rust/Cargo.toml: opt-level "z" for aura's own crate and the
+# signature code, so Stage 1 stays below the DCP log buffer (aura-raw.ld). A packager's
+# RUSTFLAGS would override those profiles for this bare-metal image: rpmbuild's %build exports
+# -Copt-level=3 -Cforce-frame-pointers=yes -Cdebuginfo=2, which grows Stage 1 by ~16 KiB and
+# no longer links. Keep the environment's flags out of cargo.
+unexport RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 RUST_LIB := librust.a
 ifeq ($(BUILDSTD),1)
 CARGO_FLAGS := -Z build-std=alloc,core
 else
 CARGO_FLAGS :=
+endif
+
+# Bring-up: skip MMU, MCC, AIC, SMP, PMGR, display and USB init and go
+# straight to the proxy on the boot console. A BRINGUP build never hands
+# off to a kernel payload (secondary CPUs are not started and carveouts are
+# not unmapped): it prints why and stays in the proxy.
+ifeq ($(BRINGUP),1)
+CFG += BRINGUP
+endif
+
+# Proxy-only Stage 1 images can run headless. This selects display.c's existing
+# NO_DISPLAY path without changing the default or any installed boot image.
+ifeq ($(NO_DISPLAY),1)
+CFG += NO_DISPLAY
 endif
 
 ifeq ($(CHAINLOADING),1)
@@ -107,6 +127,8 @@ ifneq ($(CHAINLOADING),1)
 $(error ESP_STAGE2 requires CHAINLOADING=1 for boot=)
 endif
 CFG += ESP_STAGE2
+# Save room in ESP Stage 2 when GNU ld 2.42 leaves the relocations unpacked.
+export CARGO_PROFILE_RELEASE_LTO ?= fat
 endif
 
 # Signed payloads (docs/secure-boot.md): SECBOOT=audit checks and records, SECBOOT=enforce also
@@ -115,9 +137,27 @@ endif
 ifneq ($(filter audit enforce,$(SECBOOT)),)
 CFG += SECBOOT_$(shell echo $(SECBOOT) | tr a-z A-Z)
 endif
-SECBOOT_PUBKEY ?= data/secboot/test-ed25519.pub
-# SECBOOT_FLAVOUR=dev (default) keeps the USB host windows a lab needs (recovery window, aura-proxy,
-# DebugUSB) unless the stage enforces; SECBOOT_FLAVOUR=secure never opens one and needs SECBOOT.
+SECBOOT_TEST_PUBKEY := data/secboot/test-ed25519.pub
+SECBOOT_PUBKEY ?= $(SECBOOT_TEST_PUBKEY)
+# Anyone can sign with the test key (its private half is in data/secboot), so a build that
+# enforces or is the secure flavour refuses it unless SECBOOT_TEST_KEY=1 says this is a test build.
+# A stage that enforces (by its build, or by its key block at run time) runs what the test key
+# signed only in such a test build.
+ifeq ($(SECBOOT_TEST_KEY),1)
+ifneq ($(filter audit enforce,$(SECBOOT)),)
+CFG += SECBOOT_ALLOW_TEST_KEY
+endif
+endif
+ifneq ($(filter enforce,$(SECBOOT))$(filter secure,$(SECBOOT_FLAVOUR)),)
+ifneq ($(SECBOOT_TEST_KEY),1)
+ifeq ($(shell cmp -s $(SECBOOT_PUBKEY) $(SECBOOT_TEST_PUBKEY) && echo same),same)
+$(error SECBOOT=enforce or SECBOOT_FLAVOUR=secure needs SECBOOT_PUBKEY=<your key>: $(SECBOOT_PUBKEY) is the published test key (SECBOOT_TEST_KEY=1 builds with it anyway, for tests))
+endif
+endif
+endif
+# SECBOOT_FLAVOUR=dev (default) keeps the USB host windows someone asks for (aura-proxy, the
+# configured window, DebugUSB) unless the stage enforces; SECBOOT_FLAVOUR=secure never opens one and
+# needs SECBOOT.
 SECBOOT_FLAVOUR ?= dev
 ifeq ($(SECBOOT_FLAVOUR),secure)
 ifeq ($(filter audit enforce,$(SECBOOT)),)
@@ -131,16 +171,61 @@ else ifneq ($(SECBOOT_FLAVOUR),dev)
 $(error SECBOOT_FLAVOUR must be dev or secure)
 endif
 
+# Lab Stage 1 builds only: also give the proxy to a USB host nobody asked for, in the recovery
+# window after a failed boot and when no payload starts or a hand-off fails (docs/secure-boot.md).
+# Without it a Stage 1 reboots instead.
+ifeq ($(LAB_PROXY),1)
+ifeq ($(SECBOOT_FLAVOUR),secure)
+$(error SECBOOT_FLAVOUR=secure cannot have LAB_PROXY=1)
+endif
+CFG += LAB_PROXY
+endif
+
 # Development builds only: a boot started by a VDM `reboot debugusb` with a host reading the
 # DockChannel console opens the same 15 s proxy window as an aura-proxy request.
 ifeq ($(DEBUGUSB_PROXY),1)
 CFG += DEBUGUSB_PROXY
 endif
 
+# Development builds only: run macOS's stock SPTM, secure kernel and XNU as a FEAT_NV2
+# guest on T8140 (docs/sptm-nv2-virt.md). The image must stay at stage 1's base.
+ifeq ($(SPTM_VIRT),1)
+ifneq ($(CHAINLOADING),1)
+$(error SPTM_VIRT requires CHAINLOADING=1)
+endif
+CFG += SPTM_VIRT
+# Log the first FEAT_NV2 guest entries and exits.
+ifeq ($(NV2_TRACE),1)
+CFG += NV2_TRACE
+endif
+ifeq ($(NV2_TRACE_PRINT),1)
+CFG += NV2_TRACE_PRINT
+endif
+endif
+
+# Development builds only: the SPTM-virt guest's kernel controls aura's stage-2 MMIO trace
+# through an HVC (src/sptm_virt_ctl.c, src/auractl_abi.h, docs/auractl.md). Never in Stage 1.
+ifeq ($(AURACTL),1)
+ifneq ($(SPTM_VIRT),1)
+$(error AURACTL requires SPTM_VIRT=1)
+endif
+CFG += AURACTL
+endif
+
+
+# Trace builds only: an ESP Stage 2 that boots macOS under SPTM-virt from files on the ESP (the
+# macos= line, src/sptm_virt_esp.c, tools/esp-macos) instead of a Linux boot= or chainload=.
+ifeq ($(SPTM_VIRT_ESP),1)
+ifneq ($(ESP_STAGE2)$(SPTM_VIRT),11)
+$(error SPTM_VIRT_ESP requires ESP_STAGE2=1 and SPTM_VIRT=1)
+endif
+CFG += SPTM_VIRT_ESP
+CARGO_FLAGS += --features sptm_virt_esp
+endif
 
 LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
-	-z nocopyreloc --gc-sections -pie
+	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
 
 MINILZLIB_OBJECTS := $(patsubst %,minilzlib/%, \
 	dictbuf.o inputbuf.o lzma2dec.o lzmadec.o rangedec.o xzstream.o)
@@ -168,11 +253,13 @@ CHICKENS_OBJECTS := $(patsubst %,chickens/%, \
 
 DCP_OBJECTS := $(patsubst %,dcp/%, \
 	atc_phy.o \
+	atc_phy_t8103.o \
 	dpav_ep.o \
 	dptx_phy.o \
 	dptx_port_ep.o \
 	parser.o \
-	system_ep.o)
+	system_ep.o \
+	t6050_dptx.o)
 
 HV_OBJECTS := $(patsubst %,hv/%, \
 	hv.o \
@@ -187,7 +274,9 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 OBJECTS := \
 	boot_storage.o \
+	boot_spec.o \
 	adt.o \
+	adt_gpio.o \
 	afk.o \
 	aic.o \
 	asc.o \
@@ -197,16 +286,17 @@ OBJECTS := \
 	chickens.o \
 	clk.o \
 	cpufreq.o \
-	cpufreq_t6040.o \
 	dapf.o \
 	dart.o \
 	dcp.o \
 	dcp_iboot.o \
+	debugport.o \
 	devicetree.o \
-	display.o \
+	display.o display_route.o \
 	dockchannel_uart.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
+	fdt_disable.o \
 	firmware.o \
 	gxf.o gxf_asm.o \
 	heapblock.o \
@@ -215,9 +305,9 @@ OBJECTS := \
 	iova.o \
 	isp.o \
 	j873.o \
-	kboot.o kboot_atc.o kboot_audio.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp_t8122.o \
-	kboot_t6020_compat.o \
-	kboot_display_handoff.o kboot_display_facts.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
+	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
+	kboot_t6020_compat.o kboot_t8132.o kboot_legacy.o \
+	kboot_display_handoff.o kboot_display_routes.o kboot_display_facts.o kboot_display_t8142.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
 	mitigations.o \
 	mcc.o \
@@ -238,7 +328,7 @@ OBJECTS := \
 	smc.o \
 	ctxr_exec.o \
 	smp.o \
-	spmi.o pmu_counter.o ace3.o \
+	spmi.o pmu_counter.o proxy_fallback.o ace3.o \
 	start.o \
 	startup.o \
 	string.o \
@@ -246,7 +336,7 @@ OBJECTS := \
 	tps6598x.o tps6598x_command_core.o \
 	uart.o \
 	uartproxy.o \
-	usb.o usb_t8152.o usb_dwc3.o usb_dwc3_hs.o usb_dwc3_ss.o usb_cdc.o usb_cdc_atc.o usb_cdc_bulk.o usb_cdc_ss_desc.o usb_cdc_state.o \
+	usb.o usb_t8152.o usb_dwc3.o usb_dwc3_hs.o usb_dwc3_ss.o usb_dwc3_retain.o usb_cdc.o usb_cdc_atc.o usb_cdc_bulk.o usb_cdc_ss_desc.o usb_cdc_state.o \
 	utils.o utils_asm.o \
 	vsprintf.o \
 	wdt.o \
@@ -254,6 +344,16 @@ OBJECTS := \
 	$(DCP_OBJECTS) \
 	$(HV_OBJECTS) \
 	$(MINILZLIB_OBJECTS) $(TINF_OBJECTS) $(DLMALLOC_OBJECTS) $(LIBFDT_OBJECTS)
+
+ifeq ($(SPTM_VIRT),1)
+OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o sptm_virt_sep.o s2r_dcp_pkt.o
+endif
+ifeq ($(AURACTL),1)
+OBJECTS += sptm_virt_ctl.o
+endif
+ifeq ($(SPTM_VIRT_ESP),1)
+OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
+endif
 
 FP_OBJECTS := \
 	kboot_gpu.o kboot_gpu_t8152.o kboot_gpu_m4.o \
@@ -301,23 +401,30 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-$(BUILD_FP_OBJS): build/%.o: src/%.c
+$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)echo "  CC FP $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-# Guest-only code in .init (aura.ld): its cL4 register switches are 5 KiB smaller at -Oz, which
-# leaves room in .init for more of the guest-only objects.
-build/sptm_virt_cl4.o: CFLAGS += -Oz
-# Run-once OS handoff code: -Oz keeps .text within its 64 KiB steps (see _file_limit).
+# Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
+# The virtualized SPTM's objects are a development tool.
+build/sptm_virt.o: CFLAGS += -Oz
+build/sptm_virt_%.o: CFLAGS += -Oz
+# Run-once OS handoff code. kboot_gpu.o, kboot_gpu_t8152.o and kboot_gpu_m4.o use BASE_CFLAGS.
 build/kboot.o: CFLAGS += -Oz
+build/kboot_%.o: CFLAGS += -Oz
+build/kboot_%.o: BASE_CFLAGS += -Oz
 
 build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+ifeq ($(ESP_STAGE2),1)
+$(BUILD_ALL_OBJS): Makefile
+endif
 
 # special target for usage by aura.loadobjs
 invoke_cc:
@@ -364,17 +471,21 @@ build-tag src/../build/build_tag.h &:
 
 build-cfg src/../build/build_cfg.h &:
 	$(QUIET)mkdir -p build
-	$(QUIET)python3 tools/secboot_sign.py c-header $(SECBOOT_PUBKEY) > build/secboot_key.tmp
+	$(QUIET)python3 tools/secboot_sign.py c-header $(SECBOOT_PUBKEY) --test-pub $(SECBOOT_TEST_PUBKEY) > build/secboot_key.tmp
 	$(QUIET)cmp -s build/secboot_key.h build/secboot_key.tmp 2>/dev/null || \
 	( mv -f build/secboot_key.tmp build/secboot_key.h && echo "  KEY   build/secboot_key.h" )
+	$(QUIET)python3 tools/execute_window.py c-header > build/execute_window.tmp
+	$(QUIET)cmp -s build/execute_window.h build/execute_window.tmp 2>/dev/null || \
+	( mv -f build/execute_window.tmp build/execute_window.h && echo "  XWIN  build/execute_window.h" )
 	$(QUIET)for i in $(CFG); do echo "#define $$i"; done > build/build_cfg.tmp
 	$(QUIET)echo "#define BUILTIN_LOGO $(BUILTIN_LOGO)" >> build/build_cfg.tmp
 	$(QUIET)cmp -s build/build_cfg.h build/build_cfg.tmp 2>/dev/null || \
 	( mv -f build/build_cfg.tmp build/build_cfg.h && echo "  CFG   build/build_cfg.h" )
 
 # The built-in boot logos are linked gzip-compressed; fb.c inflates them on first use.
-# They are only read, so they go in .rodata: its 64 KiB alignment padding has room for them,
-# while .data counts towards the file part limit in aura-raw.ld.
+# They are only read, so they go in .rodata. aura-raw.ld links them with the fonts past
+# _file_vital_end instead, where the DCP log buffer may overwrite them: fb.c then finds a bad gzip
+# CRC and leaves the logo blank.
 LOGO_OBJCOPY_FLAGS := --rename-section .data=.rodata,alloc,load,readonly,data,contents
 build/$(BUILTIN_LOGO)_%.bin.gz: $(LOGO_DIR)/$(BUILTIN_LOGO)_%.bin
 	$(QUIET)echo "  GZIP  $@"

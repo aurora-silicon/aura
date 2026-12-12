@@ -10,7 +10,8 @@ from test_locked_dart_tables import function
 def test_legacy_rvbar_lock_does_not_prune_cpus(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
-        "smp_prepare_rvbar", "smp_start_cpu", "smp_start_secondaries"))
+        "smp_relay_locked_rvbar", "smp_prepare_rvbar", "smp_start_cpu",
+        "smp_start_secondaries"))
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -29,6 +30,7 @@ _Static_assert(sizeof(u64) == 8, "production u64 ABI");
 #define RVBAR_LOCK 1
 #define RVBAR_ADDR 0x0000fffffffff000ULL
 #define PMGR_DIE_OFFSET 0x100000
+static u64 pmgr_die_stride(void) { return PMGR_DIE_OFFSET; }
 #define T8103 0x8103
 #define T8140 0x8140
 #define T6040 0x6040
@@ -92,6 +94,12 @@ static bool smp_old_vector_owned(u64 a) {
   return false;
 }
 static u64 old_vectors_start(void) { return 0; }
+/* The forward of an earlier stage's base is test_smp_forward_rvbar.py's. */
+static int smp_forward_rvbar(u64 a, u64 t) {
+  (void)a;
+  (void)t;
+  return -1;
+}
 static u64 get_page_size(void) { return 4096; }
 static bool mmu_active(void) { return false; }
 static void mmu_add_mapping(u64 a, u64 b, u64 c, int d, int e) {
@@ -178,7 +186,9 @@ int main(void) {
     }
   }
   /* Absent architectural permission, failed T8140 ownership still refuses
-   * any stale vector without performing a relay or CPU-start write. */
+   * any stale vector without performing a relay or CPU-start write (an
+   * earlier stage's base is smp_forward_rvbar()'s to admit; its stub here
+   * refuses). */
   for (unsigned lock = 0; lock <= 1; lock++) {
     setup(T8140, false);
     rvbars[1] = 0x800000000ULL | lock;
@@ -194,6 +204,7 @@ int main(void) {
 
 def test_t8140_owned_relay_and_m3_relocation_keep_existing_behavior(tmp_path):
     source = (REPO / "src/smp.c").read_text()
+    relay = function(source, "smp_relay_locked_rvbar")
     current = function(source, "smp_prepare_rvbar")
     # Reconstruct just the old admission expression to compare both production
     # tails under identical inputs, without requiring git history in CI.
@@ -264,6 +275,8 @@ static bool smp_old_vector_owned(u64 address)
     event("owned", address, owned);
     return owned;
 }
+/* The forward of an earlier stage's base is test_smp_forward_rvbar.py's. */
+static int smp_forward_rvbar(u64 a, u64 t) { (void)a; (void)t; event("forward", 0, 0); return -1; }
 static bool mmu_active(void) { event("mmu_active", 0, 1); return true; }
 static u64 get_page_size(void) { return 4096; }
 static void mmu_add_mapping(u64 a, u64 b, u64 size, int attr, int perm)
@@ -281,7 +294,7 @@ static void ic_ivau_range(void *address, u64 size)
     assert((u64)address == locked_vector && size == 4);
     event("ic_ivau", (u64)address, size);
 }
-''' + current + "\n" + old + r'''
+''' + relay + "\n" + current + "\n" + old + r'''
 static void reset(void)
 {
     chip_id = T8140;

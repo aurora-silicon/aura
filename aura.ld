@@ -131,7 +131,6 @@ SECTIONS {
          * it pushes .text past its next 64 KiB step, and .data past _file_limit.
          */
         *hv/hv_vm.o(.text .text.*)
-        *hv/hv_sprr.o(.text .text.*)
         *hv/hv_virtio.o(.text .text.*)
         *hv/hv_vuart.o(.text .text.*)
         *hv/hv_wdt.o(.text .text.*)
@@ -142,17 +141,30 @@ SECTIONS {
         *librust.a:*ed25519_compact*(.text .text.*)
     } :text
     .text : ALIGN(0x10000) {
-        *(.text)
-        *(.text.*)
+        *(.text.vectors)
+        *(EXCLUDE_FILE(*sptm_virt*.o) .text .text.*)
         . = ALIGN(8);
         *(.got.plt)
         . = ALIGN(0x10000);
     } :text
     _text_size = . - _text_start;
     .rodata : ALIGN(0x10000) {
+        /* Guest-only code uses the existing executable read-only region. */
+        *sptm_virt*.o(.text .text.*)
         *(.rodata)
         *(.rodata.*)
         . = ALIGN(8);
+    } :rodata
+    /*
+     * The linker's build ID (--build-id): proxyclient/aura/loadobjs.py checks with it that the
+     * ELF it was given is the image that runs. A packed relocation keeps its addend in the word it
+     * relocates, which the image may change at run time, so two builds can have the same
+     * relocation tables and different pointers.
+     */
+    .note.gnu.build-id : {
+        _build_id_start = .;
+        *(.note.gnu.build-id)
+        _build_id_end = .;
     } :rodata
     .rela.dyn : {
         _rela_start = .;
@@ -172,15 +184,17 @@ SECTIONS {
         /* The load header's footprint (start.S) leaves an R_AARCH64_NONE here; keep it inside the
          * padding and out of the range apply_rela() walks, which only accepts relative entries. */
         *(.rela.init)
+    } :rodata
+    /* The packed relative relocations (-z pack-relative-relocs, see aura-raw.ld). */
+    .relr.dyn : {
+        _relr_start = .;
+        *(.relr.dyn)
+        _relr_end = .;
         . = ALIGN(0x10000);
     } :rodata
     _rodata_end = .;
     _data_start = .;
     .data : ALIGN(0x10000) {
-        _smp_shared_start = .;
-        *(.data.smp_shared)
-        . = ALIGN(0x10000);
-        _smp_shared_end = .;
         *(.data)
         *(.data.*)
         . = ALIGN(8);
@@ -192,6 +206,15 @@ SECTIONS {
     } :data
     .bss : ALIGN(0x10000) {
         _bss_start = .;
+        /*
+         * smp.c's SMP_SHARED state, on pages of its own: memory.c maps them uncached. It is
+         * .bss, so it takes no room in the file; smp_shared_init() sets the values that do not
+         * start as zero.
+         */
+        _smp_shared_start = .;
+        *(.bss.smp_shared)
+        . = ALIGN(0x10000);
+        _smp_shared_end = .;
         *(.bss)
         *(.bss.*)
         *(.dynbss)

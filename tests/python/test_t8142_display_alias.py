@@ -1,45 +1,21 @@
 # SPDX-License-Identifier: MIT
-# Assisted-by: LLM
-"""Run the production T8142 display alias/publication path with real libfdt.
+"""Exercise T8142 PIODMA selection, stream reservation and enablement with real libfdt."""
 
-The dispatcher, carveout loop, mapping table and reservation/admission routine
-are extracted unchanged. Synthetic ADT/DART boundaries supply carveouts without
-physical hardware. Late firmware/vRAM publishers are stubs: this is not a boot
-or a validation of their independent mapping policy.
-"""
-from pathlib import Path
 import os
-import re
+from pathlib import Path
 import subprocess
+
+from host_compiler import host_cc
+
 
 SOURCE = Path(os.environ.get("T8142_ALIAS_SOURCE", Path(__file__).resolve().parents[2]))
 
 
-def definition(text, signature):
-    start = text.index(signature)
-    end = text.index("{", start) + 1
-    depth = 1
-    while depth:
-        depth += (text[end] == "{") - (text[end] == "}")
-        end += 1
-    if text[end:end + 1] == ";":
-        end += 1
-    return text[start:end]
-
-
 def test_t8142_display_alias_publication(tmp_path):
-    source = (SOURCE / "src/kboot.c").read_text()
-    dispatcher = definition(source, "static int dt_set_display(void)")
-    helpers = "\n".join(definition(source, signature) for signature in (
-        "struct disp_mapping {", "struct mem_region {",
-        "static int dt_add_reserved_regions(",
-        "static int dt_carveout_reserved_regions(",
-        "static struct disp_mapping disp_reserved_regions_t8142[] =",
-    ))
-    chips = "\n".join(f"#define {name} 0x{name[1:]}" for name in
-                      sorted(set(re.findall(r"\bT[0-9]+\b", dispatcher)) |
-                             {"T8103", "T8112", "T8140", "T8142"}))
-    prefix = r'''
+    # Compile the complete production module, replacing only its platform includes.
+    module = (SOURCE / "src/kboot_display_t8142.c").read_text()
+    production = "\n".join(line for line in module.splitlines() if not line.startswith("#include"))
+    platform = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -47,197 +23,175 @@ def test_t8142_display_alias_publication(tmp_path):
 #include <stdlib.h>
 #include <string.h>
 #include "libfdt.h"
+
 typedef unsigned long u64;
 typedef uint32_t u32;
-#define UN(x) (void)(x)
-#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
-#define MAX_DCPEXT 8
-#define MAX_DISP_MAPPINGS 32
-#define V13_5 100
-#define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
-#define bail_cleanup(...) do { printf(__VA_ARGS__); ret = -1; goto err; } while (0)
-static unsigned char tree[32768];
-static void *dt = tree, *adt;
-static u32 chip_id;
-static struct { int version; const char *string; } os_firmware = {0, "fixture"};
-typedef struct { u32 phandle; } dart_dev_t;
-static dart_dev_t darts[8];
-static unsigned initialized, released, owner_enables, vram_calls, segment_calls;
-static u32 refuse_phandle;
-static char selected[32];
-static unsigned carveout_calls;
-static dart_dev_t *dt_init_dart_by_node(int node, int index)
+typedef uint8_t u8;
+typedef int dart_dev_t;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define SZ_16K 0x4000UL
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define DCP_DART 5
+#define DISP_DART 6
+#define DRAM_BASE 0x80000000UL
+#define DRAM_SIZE 0x1000000UL
+static bool refuse_piodma;
+
+/* Each synthetic DART has one window and maps one page per stream. */
+static int pmgr_adt_is_powered(const char *device) { return !strcmp(device, "/arm-io/dcp"); }
+static int adt_path_offset(void *adt, const char *path) { return strcmp(path, "/chosen") ? -1 : 1; }
+static void *adt;
+static int adt_path_offset_trace(void *adt, const char *name, int *path)
 {
-    UN(index);
-    u32 phandle = fdt_get_phandle(dt, node);
-    if (phandle == refuse_phandle) return NULL;
-    assert(initialized < ARRAY_SIZE(darts));
-    darts[initialized].phandle = phandle;
-    return &darts[initialized++];
+    if (!strcmp(name, "/arm-io/dart-dcp"))
+        return path[0] = DCP_DART;
+    if (!strcmp(name, "/arm-io/dart-disp0"))
+        return path[0] = DISP_DART;
+    return -1;
 }
-static void dart_shutdown(dart_dev_t *dart) { assert(dart); released++; }
-static int dt_get_iommu_node(int node, int index)
-{ assert(node >= 0); UN(index); return fdt_path_offset(dt, "/dart"); }
-static int dt_get_or_add_reserved_mem(const char *name, const char *compat,
-                                       bool no_map, u64 address, u64 size)
+#define ADT_GETPROP(adt, node, key, out) \
+    (*(out) = !strcmp(key, "dram-base") ? DRAM_BASE : DRAM_SIZE, sizeof(*(out)))
+static int adt_get_reg(void *adt, int *path, const char *key, int i, u64 *base, u64 *size)
 {
-    UN(compat); UN(no_map); UN(address); UN(size);
-    int parent = fdt_path_offset(dt, "/reserved-memory");
-    int node = fdt_add_subnode(dt, parent, name);
-    assert(node >= 0);
-    u32 phandle;
-    assert(!fdt_generate_phandle(dt, &phandle));
-    assert(!fdt_setprop_u32(dt, node, "phandle", phandle));
-    return node;
-}
-static int dt_device_set_reserved_mem_from_dart(int node, dart_dev_t *dart,
-        const char *alias, const char *name, u32 phandle, u64 address, u64 size)
-{
-    UN(node); UN(name); UN(address); UN(size);
-    assert(dart && dart->phandle == phandle);
-    assert(fdt_get_phandle(dt, fdt_path_offset(dt, alias)) == phandle);
+    *base = path[0] * SZ_16K;
+    *size = SZ_16K;
     return 0;
 }
-static int dt_device_add_mem_region(const char *alias, u32 phandle, const char *name)
+static u64 dt_get_address(void *dt, int node) { return fdt_get_phandle(dt, node) * SZ_16K; }
+static int dart_fdt_t8110_window(void *dt, u32 provider, u64 *base, u64 *size)
 {
-    UN(name);
-    int node = fdt_path_offset(dt, alias);
-    assert(node >= 0);
-    return fdt_appendprop_u32(dt, node, "memory-region", phandle);
+    *base = provider * SZ_16K;
+    *size = SZ_16K;
+    return 0;
 }
-static int dt_enable_dcp_with_typec_routes(const char *alias)
+static int dart_t8110_stream_state(uintptr_t base, u64 size, u32 sid)
 {
-    owner_enables++;
-    int node = fdt_path_offset(dt, alias);
-    return fdt_setprop_string(dt, node, "status", "okay");
+    return !(sid == 16 && refuse_piodma);
 }
-static int dt_set_dcp_firmware(const char *alias) { UN(alias); return 0; }
-static int adt_path_offset(void *blob, const char *path)
-{ UN(blob); assert(!strcmp(path, "/chosen/carveout-memory-map")); return 1; }
-static int fixture_carveout(void *blob, int node, const char *name, u64 *values)
+static int dart_walk_locked_t8110(uintptr_t base, u64 size, u8 sid, u64 dram, u64 length,
+                                  int (*visit)(u64, u64, void *), void *opaque)
 {
-    UN(blob); assert(node == 1);
-    unsigned id = 1;
-    if (!strncmp(name, "region-id-", 10)) id = (unsigned)strtoul(name + 10, NULL, 10);
-    values[0] = 0x100000 + id * 0x4000;
-    values[1] = 0x4000;
-    return 2 * sizeof(u64);
+    return visit(sid * SZ_16K, dram + sid * SZ_16K, opaque);
 }
-#define ADT_GETPROP_ARRAY(blob, node, name, out) fixture_carveout(blob, node, name, out)
-'''
-    # Record the selected argument without duplicating the production selection.
-    helpers = helpers.replace("static int dt_carveout_reserved_regions(",
-                              "static int real_dt_carveout_reserved_regions(", 1)
-    suffix = r'''
-static int dt_carveout_reserved_regions(const char *dcp, const char *disp,
-        const char *piodma, struct disp_mapping *maps, u32 count)
+static dart_dev_t *dart_init_fdt_locked(void *dt, u32 provider, int sid)
 {
-    if (strcmp(dcp, "dcp")) return 0;
-    assert(piodma);
-    snprintf(selected, sizeof(selected), "%s", piodma);
-    carveout_calls++;
-    return real_dt_carveout_reserved_regions(dcp, disp, piodma, maps, count);
+    static dart_dev_t dart;
+    dart = sid;
+    return &dart;
 }
-static struct disp_mapping disp_reserved_regions_t8103[] = {{"test", "test", true, true, true}};
-static struct disp_mapping disp_reserved_regions_t8112[] = {{"test", "test", true, true, true}};
-static struct disp_mapping disp_reserved_regions_t600x[1], disp_reserved_regions_t602x[1];
-static struct disp_mapping dcpext_reserved_regions_t8103[1], dcpext_reserved_regions_t600x[8][1];
-typedef struct { const char *dcp_alias; } display_config_t;
-static int dt_set_display_t8140(void) { return 0; }
-static void dart_lock_adt(const char *path, int index) { UN(path); UN(index); }
-static int dt_set_m4_dcp_handoff(void) { return 0; }
-static void dt_reserve_j713_dcpext(void) {}
-static int dt_set_display_handoff(void *blob) { UN(blob); return 0; }
-static void dt_set_j514s_native(void) {}
-static void dt_reserve_dcpext_firmware(bool all) { UN(all); }
-static const display_config_t *display_get_config(void) { return NULL; }
-static int dt_vram_reserved_region(const char *a, const char *b)
-{ UN(a); UN(b); vram_calls++; return 0; }
-static int dt_reserve_m5_display_segments(void) { segment_calls++; return 0; }
+static int dart_collect_locked_tables(dart_dev_t *dart, u64 dram, u64 length, u64 *pages,
+                                      size_t capacity, size_t *count)
+{
+    assert(capacity);
+    pages[0] = dram + (32 + *dart) * SZ_16K;
+    *count = 1;
+    return 0;
+}
+static void dart_shutdown(dart_dev_t *dart) {}
 '''
     cases = r'''
-static void add_node(const char *name, u32 phandle)
+static u64 tree[16384];
+static int node(const char *name, u32 phandle)
 {
-    int node = fdt_add_subnode(dt, 0, name);
-    assert(node >= 0);
-    assert(!fdt_setprop_u32(dt, node, "phandle", phandle));
-    assert(!fdt_setprop_string(dt, node, "status", "disabled"));
+    int offset = fdt_add_subnode(tree, 0, name);
+    assert(offset >= 0);
+    assert(!fdt_setprop_u32(tree, offset, "phandle", phandle));
+    assert(!fdt_setprop_string(tree, offset, "status", "disabled"));
+    return offset;
 }
-static void reset(u32 chip, int canonical, int legacy, bool same)
+static void provider(const char *name, u32 phandle)
 {
-    memset(tree, 0, sizeof(tree));
-    assert(!fdt_create_empty_tree(dt, sizeof(tree)));
-    chip_id = chip;
-    const char *compat = chip == T8142 ? "apple,t8142" :
-                         chip == T8103 ? "apple,t8103" : "apple,t8112";
-    assert(!fdt_setprop_string(dt, 0, "compatible", compat));
-    add_node("dcp", 1); add_node("display", 2); add_node("canonical", 3);
-    add_node("legacy", 4); add_node("dart", 5);
-    assert(fdt_add_subnode(dt, 0, "reserved-memory") >= 0);
-    int aliases = fdt_add_subnode(dt, 0, "aliases"); assert(aliases >= 0);
-    assert(!fdt_setprop_string(dt, aliases, "dcp", "/dcp"));
-    assert(!fdt_setprop_string(dt, aliases, "disp0", "/display"));
-    if (canonical) assert(!fdt_setprop_string(dt, aliases, "disp0-piodma",
-                                             canonical == 1 ? "/canonical" : "/absent"));
-    if (legacy) assert(!fdt_setprop_string(dt, aliases, "disp0_piodma",
-                     legacy == 1 ? (same ? "/canonical" : "/legacy") : "/absent"));
-    initialized = released = owner_enables = vram_calls = segment_calls = carveout_calls = 0;
-    refuse_phandle = 0;
-    selected[0] = 0;
+    int offset = node(name, phandle);
+    fdt64_t range[] = {cpu_to_fdt64(0), cpu_to_fdt64(DRAM_SIZE)};
+    assert(!fdt_setprop(tree, offset, "apple,dma-range", range, sizeof(range)));
 }
-static bool has_regions(const char *path)
-{ return fdt_getprop(dt, fdt_path_offset(dt, path), "memory-region", NULL) != NULL; }
-static void run(const char *name, u32 chip, int canonical, int legacy, bool same,
-                const char *expected_alias, const char *expected_target)
+static void owner(const char *name, u32 phandle, u32 dart, u32 sid)
 {
-    fprintf(stderr, "case %s\n", name);
-    reset(chip, canonical, legacy, same);
-    assert(!dt_set_display());
-    assert(carveout_calls == 1 && selected[0] && !strcmp(selected, expected_alias));
-    assert(initialized == released);
-    assert(owner_enables == (expected_target ? 1U : 0U));
-    assert(has_regions("/canonical") == (expected_target && !strcmp(expected_target, "/canonical")));
-    assert(has_regions("/legacy") == (expected_target && !strcmp(expected_target, "/legacy")));
-    int dcp = fdt_path_offset(dt, "/dcp");
-    assert(!strcmp(fdt_getprop(dt, dcp, "status", NULL), expected_target ? "okay" : "disabled"));
+    int offset = node(name, phandle);
+    fdt32_t spec[] = {cpu_to_fdt32(dart), cpu_to_fdt32(sid)};
+    assert(!fdt_setprop(tree, offset, "iommus", spec, sizeof(spec)));
+}
+static void check_owner(u32 phandle, bool enabled, bool reserved)
+{
+    int offset = fdt_node_offset_by_phandle(tree, phandle), len;
+    const char *status = fdt_getprop(tree, offset, "status", NULL);
+    assert(status && !strcmp(status, enabled ? "okay" : "disabled"));
+    const fdt32_t *region = fdt_getprop(tree, offset, "memory-region", &len);
+    if (!reserved) {
+        assert(!region && len == -FDT_ERR_NOTFOUND);
+        return;
+    }
+    assert(region && len == 4);
+    int target = fdt_node_offset_by_phandle(tree, fdt32_ld(region));
+    const fdt32_t *mapping = fdt_getprop(tree, target, "iommu-addresses", &len);
+    assert(mapping && len == 20 && fdt32_ld(mapping) == phandle);
+}
+static void run(const char *dash, const char *underscore, const char *expected_alias,
+                u32 expected_owner, bool refuse)
+{
+    fprintf(stderr, "dash=%s underscore=%s refuse=%d\n",
+            dash ? dash : "-", underscore ? underscore : "-", refuse);
+    assert(!fdt_create_empty_tree(tree, sizeof(tree)));
+    assert(fdt_add_subnode(tree, 0, "reserved-memory") >= 0);
+    provider("dart-dcp", DCP_DART);
+    provider("dart-disp0", DISP_DART);
+    owner("dcp", 1, DCP_DART, 23);
+    owner("display", 2, DISP_DART, 0);
+    owner("canonical@0", 3, DISP_DART, 16);
+    owner("legacy", 4, DISP_DART, 16);
+    int aliases = fdt_add_subnode(tree, 0, "aliases");
+    assert(aliases >= 0);
+    assert(!fdt_setprop_string(tree, aliases, "dcp", "/dcp"));
+    assert(!fdt_setprop_string(tree, aliases, "disp0", "/display"));
+    if (dash)
+        assert(!fdt_setprop_string(tree, aliases, "disp0-piodma", dash));
+    if (underscore)
+        assert(!fdt_setprop_string(tree, aliases, "disp0_piodma", underscore));
+
+    const char *alias = kboot_t8142_disp0_piodma_alias(tree);
+    assert(expected_alias ? alias && !strcmp(alias, expected_alias) : !alias);
+    refuse_piodma = refuse;
+    bool accepted = expected_owner != 0;
+    assert(kboot_t8142_display_reserve(tree) == (accepted ? 0 : -1));
+    if (accepted)
+        assert(!kboot_t8142_display_enable(tree));
+    else if (!refuse)
+        assert(kboot_t8142_display_enable(tree) == -1);
+
+    /* A late PIODMA refusal keeps the earlier live mappings but enables no owners. */
+    assert(fdt_num_mem_rsv(tree) == (accepted ? 6 : refuse ? 4 : 0));
+    check_owner(1, accepted, accepted || refuse);
+    check_owner(2, accepted, accepted || refuse);
+    check_owner(3, expected_owner == 3, expected_owner == 3);
+    check_owner(4, expected_owner == 4, expected_owner == 4);
 }
 int main(void)
 {
-    run("legacy only", T8142, 0, 1, false, "disp0_piodma", "/legacy");
-    run("canonical only", T8142, 1, 0, false, "disp0-piodma", "/canonical");
-    run("both different", T8142, 1, 1, false, "disp0_piodma", "/legacy");
-    run("both same", T8142, 1, 1, true, "disp0_piodma", "/canonical");
-    run("invalid canonical only", T8142, 2, 0, false, "disp0-piodma", NULL);
-    run("invalid legacy does not fall back", T8142, 1, 2, false, "disp0_piodma", NULL);
-    run("no aliases", T8142, 0, 0, false, "disp0-piodma", NULL);
-    run("M1 precedence unchanged", T8103, 1, 1, false, "disp0_piodma", "/legacy");
-    run("M2 precedence unchanged", T8112, 1, 1, false, "disp0_piodma", "/legacy");
-    reset(T8142, 1, 1, false);
-    refuse_phandle = 4;
-    assert(dt_set_display() == -1);
-    assert(!owner_enables && !vram_calls && !segment_calls);
-    assert(!has_regions("/canonical") && !has_regions("/legacy"));
-    assert(initialized == released);
-    puts("PASS T8142 display alias publication: 10 scenarios");
+    run("/canonical@0", NULL, "disp0-piodma", 3, false);
+    run(NULL, "/legacy", "disp0_piodma", 4, false);
+    run("/canonical@0", "/canonical@0", "disp0-piodma", 3, false);
+    /* The two paths name one node, even with the unit address omitted. */
+    run("/canonical@0", "/canonical", "disp0-piodma", 3, false);
+    run("/canonical@0", "/legacy", NULL, 0, false);
+    run(NULL, NULL, NULL, 0, false);
+    run("/missing", NULL, "disp0-piodma", 0, false);
+    run(NULL, "/missing", "disp0_piodma", 0, false);
+    run("/missing", "/legacy", NULL, 0, false);
+    run("/canonical@0", "/missing", NULL, 0, false);
+    run("/canonical@0", NULL, "disp0-piodma", 0, true);
     return 0;
 }
 '''
-    program = prefix + chips + "\n" + helpers + suffix + dispatcher + cases
-    c = tmp_path / "t8142-alias.c"
-    c.write_text(program)
+    source = tmp_path / "t8142-alias.c"
+    source.write_text(platform + production + cases)
     lib = SOURCE / "src/libfdt"
     sources = [lib / name for name in (
         "fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_wip.c", "fdt_sw.c",
         "fdt_strerror.c", "fdt_empty_tree.c", "fdt_check.c",
     )]
     binary = tmp_path / "t8142-alias"
-    command = [os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra",
-               "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-fsanitize=address,undefined",
-               "-fno-sanitize-recover=all", "-I", str(lib), str(c), *map(str, sources), "-o", str(binary)]
-    compiled = subprocess.run(command, capture_output=True, text=True)
-    (tmp_path / "compile.log").write_text(compiled.stdout + compiled.stderr)
-    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-    completed = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
-    (tmp_path / "runtime.log").write_text(completed.stdout + completed.stderr)
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "PASS T8142 display alias publication: 10 scenarios" in completed.stdout
+    subprocess.run([*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-parameter", "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all", "-I", lib, source, *sources, "-o", binary],
+                   check=True)
+    subprocess.run([binary], check=True, timeout=30)

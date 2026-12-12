@@ -107,6 +107,11 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                                      request->args[3], request->args[4]);
             break;
         case P_VECTOR:
+            if (display_needs_live_receiver()) {
+                printf("proxy: raw vector cannot hand over the running DCP\n");
+                reply->status = S_ERROR;
+                break;
+            }
             // forcefully restore tps6598x IRQs
             usb_hpm_restore_irqs(1);
             iodev_console_flush();
@@ -323,15 +328,29 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             dc_civac_range((void *)request->args[0], request->args[1]);
             break;
         case P_MMU_SHUTDOWN:
-            mmu_shutdown();
+        case P_MMU_DISABLE:
+            /* With the MMU off, ADT proxy counters use plain loads and stores. That is
+             * exclusive only while no secondary (e.g. the HV watchdog) can enter the proxy. */
+            if (smp_has_pending_calls()) {
+                reply->status = S_ERROR;
+                break;
+            }
+            if (request->opcode == P_MMU_DISABLE)
+                reply->retval = mmu_disable();
+            else
+                mmu_shutdown();
             break;
         case P_MMU_INIT:
             mmu_init();
             break;
-        case P_MMU_DISABLE:
-            reply->retval = mmu_disable();
-            break;
         case P_MMU_RESTORE:
+            /* Same exclusion as P_MMU_DISABLE for any state without both M and C,
+             * and reject transitions out of M+C: callers must use P_MMU_DISABLE so
+             * dirty cache lines (e.g. ADT proxy reservations) are cleaned first. */
+            if (!sctlr_coherent(request->args[0]) && (smp_has_pending_calls() || mmu_coherent())) {
+                reply->status = S_ERROR;
+                break;
+            }
             mmu_restore(request->args[0]);
             break;
         case P_MMU_INIT_SECONDARY:
@@ -431,8 +450,15 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_KBOOT_BOOT:
+#ifdef SPTM_VIRT
+            /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT builds (see
+             * payload.c); an SPTM-virt image never services this proxy command. */
+            panic("proxy: P_KBOOT_BOOT is gated out of SPTM_VIRT builds\n");
+#else
             if (kboot_boot((void *)request->args[0]) == 0)
                 return 1;
+            reply->status = S_ERROR; /* refused: the caller sees it */
+#endif
             break;
         case P_KBOOT_SET_CHOSEN:
             reply->retval = kboot_set_chosen((void *)request->args[0], (void *)request->args[1]);
@@ -441,7 +467,11 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             kboot_set_initrd((void *)request->args[0], request->args[1]);
             break;
         case P_KBOOT_PREPARE_DT:
+#ifdef SPTM_VIRT
+            panic("proxy: P_KBOOT_PREPARE_DT is gated out of SPTM_VIRT builds\n");
+#else
             reply->retval = kboot_prepare_dt((void *)request->args[0]);
+#endif
             break;
         case P_KBOOT_SET_UBOOT:
             reply->retval = kboot_set_uboot((void *)request->args[0], (void *)request->args[1]);
@@ -494,7 +524,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_CDC_SCHEDULE:
-            if (request->args[0] > 15000 || request->args[1] || request->args[2] > 7 ||
+            if (request->args[0] > 15000 || request->args[1] || request->args[2] > 0xf ||
                 usb_cdc_schedule(request->args[0], request->args[1], request->args[2]))
                 reply->status = S_ERROR;
             break;
@@ -518,16 +548,24 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_DART_INIT:
             reply->retval = (u64)dart_init(request->args[0], request->args[1], request->args[2],
                                            request->args[3]);
+            if (dart_has_failed((dart_dev_t *)reply->retval))
+                reply->status = S_ERROR;
             break;
         case P_DART_SHUTDOWN:
-            dart_shutdown((dart_dev_t *)request->args[0]);
+            /* A failed shutdown keeps the domain: the client must keep its memory too. */
+            if (!dart_shutdown_checked((dart_dev_t *)request->args[0]))
+                reply->status = S_ERROR;
             break;
         case P_DART_MAP:
             reply->retval = dart_map((dart_dev_t *)request->args[0], request->args[1],
                                      (void *)request->args[2], request->args[3]);
+            if (reply->retval)
+                reply->status = S_ERROR;
             break;
         case P_DART_UNMAP:
-            dart_unmap((dart_dev_t *)request->args[0], request->args[1], request->args[2]);
+            if (!dart_unmap_checked((dart_dev_t *)request->args[0], request->args[1],
+                                    request->args[2]))
+                reply->status = S_ERROR;
             break;
 
         case P_HV_INIT:

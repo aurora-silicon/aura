@@ -40,20 +40,32 @@ typedef uint64_t u64;
 #define V26_6 7
 #define V26_6_2 6
 #define V27_0 8
+#define V27_2 9
 #define PMGR_PS_ACTIVE 15
 #define PMGR_PS_PWRGATE 0
 #define SZ_16K 0x4000
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define GENMASK(h, l) (((~0ULL) << (l)) & (~0ULL >> (63 - (h))))
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
-/* Stub: the T6041 ISP handoff isn't exercised here. */
-__attribute__((unused)) static int dt_set_isp_t6041(int node) { (void)node; return 0; }
+/* Stub: placeholder-based ISP handoff isn't exercised here. */
+__attribute__((unused)) static bool dt_isp_has_placeholders(void) { return false; }
+__attribute__((unused)) static int dt_fill_isp_placeholders(int node, bool req)
+{ (void)node; (void)req; return 0; }
 
 struct adt_segment_ranges {
     u64 phys, iova, remap;
     u32 size, unk;
 } __attribute__((packed));
-struct { int version; const char *string; } os_firmware;
+struct { int version; const char *string; const char *iboot; } os_firmware;
+static int firmware_os_components(void)
+{
+    static const char train[] = "mBoot-18000.161.10.";
+    if (os_firmware.version == V26_6_2)
+        return V26_6_2;
+    if (os_firmware.iboot && !strncmp(os_firmware.iboot, train, sizeof(train) - 1))
+        return V26_6_2;
+    return os_firmware.version;
+}
 struct { u64 mem_size; } cur_boot_args;
 u32 chip_id;
 void *adt;
@@ -78,6 +90,17 @@ int adt_path_offset_trace(const void *tree, const char *path, int *trace)
     (void)tree;
     trace[0] = 1;
     return strstr(path, "dart-") ? 2 : 1;
+}
+int adt_path_offset(const void *tree, const char *path)
+{
+    (void)tree;
+    return strstr(path, "dart-") ? 2 : 1;
+}
+/* The ADT names the ISP17a (T8140, T8142) "isp,isp-generic-ex". */
+bool adt_is_compatible(const void *tree, int node, const char *compat)
+{
+    (void)tree; (void)node;
+    return !strcmp(compat, "isp,isp-generic-ex") && (chip_id == T8140 || chip_id == T8142);
 }
 int pmgr_adt_power_enable(const char *path)
 {
@@ -184,6 +207,7 @@ static void reset(void)
     segments_present = true;
     chip_id = T8140;
     os_firmware.version = V26_6_2;
+    os_firmware.iboot = NULL;
     os_firmware.string = "26.6.2";
     cur_boot_args.mem_size = 0x1000000;
     expected_heap_size = ISP_T8140_HEAP_TOP - 0x21ec000;
@@ -270,6 +294,24 @@ int main(void)
     assert(iova == 0xe94000 && size == 0x6c000);
     assert(disabled == 1 && gated == 1 && dapf_calls == 0);
 
+    /* Preserve the existing heap ceiling on both Pro families. */
+    for (int i = 0; i < 2; i++) {
+        reset();
+        chip_id = i ? T6020 : T6000;
+        revision = i ? ISP_VER_T6020 : ISP_VER_T6000;
+        os_firmware.version = V27_2;
+        segments[1].iova = 0xe00000;
+        segments[1].size = 0x40000;
+#ifdef ESP_STAGE2
+        assert(isp_init() == 0);
+        assert(isp_get_heap(&phys, &iova, &size) == 0);
+        assert(iova == isp_iova_base() + 0xe94000 && size == 0x6c000);
+#else
+        assert(isp_init() != 0);
+        assert(isp_get_heap(&phys, &iova, &size) != 0);
+#endif
+    }
+
     /* 27.0 splits the T8142 firmware differently but ends where 26.6 does. */
     reset(); chip_id = T8142;
     os_firmware.version = V27_0; os_firmware.string = "27.0";
@@ -279,19 +321,63 @@ int main(void)
     assert(isp_get_heap(&phys, &iova, &size) == 0);
     assert(iova == 0x16ec000 && size == 0x114000);
     assert(dapf_calls == 1 && allocations == 1);
+
+    /* T8140 26.7/26.7.1 train stubs map to V26_6_2 via firmware_os_components(). */
+    reset(); chip_id = T8140; revision = ISP_VER_T8140;
+    os_firmware.version = V27_0; os_firmware.string = "26.7";
+    os_firmware.iboot = "mBoot-18000.161.10.701.1";
+    success();
+    /* Only ESP Stage 2 admits the matching 27.2 layout. */
+    reset(); chip_id = T8140; revision = ISP_VER_T8140;
+    os_firmware.version = V27_2; os_firmware.string = "27.2";
+    os_firmware.iboot = "mBoot-19000.0.0";
+#ifdef ESP_STAGE2
+    success();
+    reset();
+    os_firmware.version = V27_2;
+    segments[1].size -= 0x4000;
+    failure();
+#else
+    failure();
+#endif
+    /* Unmatched train (e.g. 27.0 without 18000.161.10. prefix) still fails closed. */
+    reset(); chip_id = T8140; revision = ISP_VER_T8140;
+    os_firmware.version = V27_0; os_firmware.string = "27.0";
+    os_firmware.iboot = "mBoot-19000.0.0";
+    failure();
+
+    /* 27.2's firmware ends there too; the segment check is what admits it. */
+    reset(); chip_id = T8142;
+    os_firmware.version = V27_2; os_firmware.string = "27.2";
+    segments[0].size = 0xd68000;
+    segments[1].iova = 0xd68000; segments[1].size = 0x984000;
+    assert(isp_init() == 0);
+    assert(isp_get_heap(&phys, &iova, &size) == 0);
+    assert(iova == 0x16ec000 && size == 0x114000);
     return 0;
 }
 """
 
 
 def test_isp_init_synthetic_adt(tmp_path):
+    (tmp_path / "build").mkdir()
+    (tmp_path / "src").mkdir()
+    for config in ("", "#define ESP_STAGE2\n"):
+        (tmp_path / "build/build_cfg.h").write_text(config)
+        run_isp_init(tmp_path)
+
+
+def run_isp_init(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/isp.c").read_text()
+    # Aura defines ESP_STAGE2 through the generated header, not the compiler flags.
+    config_include = next(line for line in source.splitlines(keepends=True)
+                          if line == '#include "../build/build_cfg.h"\n')
     source = source[source.index("#define ISP_ASC_VERSION"):]
-    harness = HARNESS + source + TESTS
+    harness = config_include + HARNESS + source + TESTS
     program = tmp_path / "isp-heap"
     subprocess.run(
-        [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
+        [*host_cc(), "-I", str(tmp_path / "src"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
          "-fsanitize=address,undefined", "-x", "c", "-", "-o", str(program)],
         input=harness, text=True, check=True,
     )
@@ -324,7 +410,7 @@ def test_isp_fdt_fails_closed_and_exports_heap(tmp_path):
     source = (repo / "src/kboot.c").read_text()
     start = source.index("static int dt_set_isp_fwdata(void)")
     end = source.index("\n}\n", start) + 3
-    helper = source[start:end]
+    helper = "/* Without placeholders the ISP node is the one the isp alias names. */\nstatic int dt_isp_node(void) { return fdt_path_offset(dt, \"isp\"); }\n" + source[start:end]
     harness = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -334,9 +420,8 @@ def test_isp_fdt_fails_closed_and_exports_heap(tmp_path):
 #include <string.h>
 typedef uint64_t u64;
 typedef uint32_t u32;
-#define T6041 0x6041
-static u32 chip_id;
-static int dt_set_isp_t6041(int node) { (void)node; return 0; }
+static bool dt_isp_has_placeholders(void) { return false; }
+static int dt_fill_isp_placeholders(int node, bool req) { (void)node; (void)req; return 0; }
 #define V13_6_1 1
 #define V13_5 2
 #define bail(...) do { fprintf(stderr, __VA_ARGS__); return -1; } while (0)

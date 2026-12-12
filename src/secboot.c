@@ -55,8 +55,11 @@ static const char stage_name[] = "aura";
 #define KEY_FLAG_ENFORCE 1u /* key block flags: the installer chose enforce for this Stage 1 */
 
 u32 aura_secboot_verify(const u8 *body, size_t body_len, const u8 *covered, size_t covered_len,
-                        const u8 *pubkey, u32 min_security_version, u8 *digest,
+                        const u8 *pubkey, u32 min_security_version, u32 form, u8 *digest,
                         u32 *security_version, u8 *key_id);
+/* What a record signs, in its signed flags word (rust/src/secboot.rs FORM_*) */
+#define SIG_FORM_PAYLOADS 1
+#define SIG_FORM_IMAGE    2
 void aura_sha256(const void *data, size_t size, u8 digest[32]);
 
 #define SIG_TAG       "aura_sig"
@@ -100,6 +103,8 @@ static const char *verdict_name(enum secboot_verdict v)
             return "rollback";
         case SECBOOT_UNSIGNED:
             return "unsigned";
+        case SECBOOT_TEST_KEY:
+            return "test-key";
         case SECBOOT_MEASURED:
         default:
             return "measured";
@@ -241,19 +246,39 @@ static const u8 *trusted_key(const u8 *record, u32 *min_secver)
 }
 
 static enum secboot_verdict check_record(const u8 *record, size_t record_size, const u8 *covered,
-                                         size_t covered_len, struct measurement *m)
+                                         size_t covered_len, u32 form, struct measurement *m)
 {
     if (record_size < SIG_TAG_LEN + 4 + SIG_BODY)
         return SECBOOT_BAD_FORMAT;
     u32 min_secver;
     const u8 *key = trusted_key(record, &min_secver);
     u32 v = aura_secboot_verify(record + SIG_TAG_LEN + 4, record_size - SIG_TAG_LEN - 4, covered,
-                                covered_len, key, min_secver, m->sha256, &m->security_version,
+                                covered_len, key, min_secver, form, m->sha256, &m->security_version,
                                 m->key_id);
     m->signed_record = true;
-    return v <= SECBOOT_ROLLBACK ? (enum secboot_verdict)v : SECBOOT_BAD_FORMAT;
+    if (v > SECBOOT_ROLLBACK)
+        return SECBOOT_BAD_FORMAT;
+#ifdef SECBOOT_HAVE_TEST_KEY_ID
+    /* Anyone can sign with the published test key: say so instead of "verified". */
+    if (v == SECBOOT_VERIFIED && !memcmp(m->key_id, secboot_test_key_id, 8))
+        return SECBOOT_TEST_KEY;
+#endif
+    return (enum secboot_verdict)v;
 }
 #endif
+
+/* An earlier stage enforced: it would not have started this one otherwise. */
+static bool chain_enforces;
+
+/*
+ * Whether this stage refuses what is not verified: its own policy, or the policy of the stage
+ * that started it. A build without checks verifies nothing, so under an enforcing stage it
+ * refuses every next stage.
+ */
+static bool refuses_unverified(void)
+{
+    return secboot_enforcing() || chain_enforces;
+}
 
 static int settle(struct measurement *m, const char *what)
 {
@@ -267,8 +292,15 @@ static int settle(struct measurement *m, const char *what)
         return 0;
     }
     all_verified = false;
-    if (secboot_enforcing()) {
-        printf("secboot: refusing %s\n", what);
+#ifdef SECBOOT_ALLOW_TEST_KEY
+    /* A test build (SECBOOT_TEST_KEY=1) runs what the published test key signed, as unverified. */
+    if (m->verdict == SECBOOT_TEST_KEY)
+        return 0;
+#endif
+    /* Enforce is decided at run time too (the key block), so the test key is refused here. */
+    if (refuses_unverified()) {
+        printf("secboot: refusing %s%s\n", what,
+               secboot_enforcing() ? "" : " (an earlier stage enforced)");
         return -1;
     }
     return 0;
@@ -300,8 +332,8 @@ int secboot_check_payloads(u8 *p, u8 **next)
         memcpy(&covered_len, p + SIG_TAG_LEN + 4 + 24, 8);
     /* Bounded by what an ESP Stage 2 can be; the hash runs over this many bytes from *next. */
     if (covered_len && covered_len <= 0x40000000UL)
-        m->verdict = check_record(p, record_size, *next, covered_len, m);
-    if (m->verdict == SECBOOT_VERIFIED)
+        m->verdict = check_record(p, record_size, *next, covered_len, SIG_FORM_PAYLOADS, m);
+    if (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)
         covered_end = *next + covered_len;
     return settle(m, "payloads");
 #else
@@ -318,16 +350,38 @@ u8 *secboot_payload_next(u8 *p)
     static const char *const loader_lines[] = {
         /*
          * What an earlier aura stage appends: /chosen strings (its version, the ESP, the trial,
-         * its log, measurements) and the NVMe hand-over. Never a payload, chainload=, boot=,
+         * its log, measurements), the NVMe hand-over (nvme.adopt, or nvme.sart after M4) and the
+         * display endpoints it left running (dcp.afk-live; the last two reach an ESP Stage 2 only:
+         * Stage 1 is unchanged). Never a payload, chainload=, boot=,
          * display=, mitigations= or tso=: those must come from the signed bytes.
          */
-        "chosen.", "nvme.adopt=", "aura.host-window=", "m1n1.config-lost=", NULL,
+        "chosen.",           "nvme.adopt=",
+#ifdef ESP_STAGE2
+        "nvme.sart=",        "dcp.afk-live=",
+#endif
+        "aura.host-window=", "aura.config-lost=", "m1n1.config-lost=", NULL,
     };
     /*
      * Skip what is refused instead of stopping: a stop would also drop the allowed lines after
      * it (nvme.adopt above all, without which a T8140 never reaches its disk again).
      */
     while (covered_end && p >= covered_end && p[0] && memcmp(p + 5, "\x16\x04IMG4", 6)) {
+#ifdef ESP_STAGE2
+        /*
+         * An image trailer that the loading stage left in place (a Stage 1 older than the
+         * trailer appends its lines after it): step over the record and its footer.
+         */
+        u32 record_size;
+        if (!memcmp(p, SIG_TAG, SIG_TAG_LEN)) {
+            memcpy(&record_size, p + SIG_TAG_LEN, 4);
+            if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY && record_size <= 4096 &&
+                !memcmp(p + record_size + 8, TRAILER_MAGIC, 8)) {
+                printf("secboot: skipping an image trailer after the signed payloads\n");
+                p += record_size + 16;
+                continue;
+            }
+        }
+#endif
         bool ok = false;
         for (const char *const *l = loader_lines; *l; l++)
             if (!strncmp((const char *)p, *l, strlen(*l)))
@@ -353,24 +407,41 @@ u8 *secboot_payload_next(u8 *p)
 #endif
 }
 
-bool secboot_host_proxy_allowed(void)
+void secboot_note_chosen(const char *line)
 {
-#ifdef SECBOOT_SECURE_FLAVOUR
-    return false;
-#else
-    return !secboot_enforcing();
-#endif
+    /* chosen.aurora,measure-N=stage;policy;... */
+    static const char prefix[] = "chosen.aurora,measure-";
+    if (strncmp(line, prefix, sizeof(prefix) - 1))
+        return;
+    const char *f = strchr(line, '=');
+    f = f ? strchr(f, ';') : NULL;
+    if (f && !strncmp(f + 1, "enforce;", 8)) {
+        if (!chain_enforces)
+            printf("secboot: an earlier stage enforced; so does this one\n");
+        chain_enforces = true;
+    }
 }
 
-const char *secboot_flavour(void)
+#ifndef SECBOOT_SECURE_FLAVOUR
+bool secboot_host_proxy_allowed(void)
 {
-    return flavour_name;
+    return !refuses_unverified();
 }
+
+bool secboot_unrequested_proxy_allowed(void)
+{
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2) && !defined(LAB_PROXY)
+    return false;
+#else
+    return secboot_host_proxy_allowed();
+#endif
+}
+#endif
 
 bool secboot_allow_unverified(const char *what)
 {
     all_verified = false;
-    if (secboot_enforcing()) {
+    if (refuses_unverified()) {
         printf("secboot: %s cannot be verified; refusing it under policy enforce\n", what);
         return false;
     }
@@ -399,7 +470,7 @@ int secboot_check_chainload(void *image, size_t *size, char **vars, size_t *var_
         if (off < *size - 16 && !memcmp(img + off, SIG_TAG, SIG_TAG_LEN)) {
             covered = off;
 #ifdef SECBOOT_CHECKS
-            m->verdict = check_record(img + off, *size - 16 - off, img, covered, m);
+            m->verdict = check_record(img + off, *size - 16 - off, img, covered, SIG_FORM_IMAGE, m);
 #else
             m->verdict = SECBOOT_MEASURED;
 #endif
@@ -421,13 +492,20 @@ int secboot_check_chainload(void *image, size_t *size, char **vars, size_t *var_
             n++;
     if (*var_cnt >= var_capacity || n > 9) {
         printf("secboot: no room to pass the measurement on\n");
+        /* The next stage takes the policy from this line: without it, it would not enforce. */
+        if (refuses_unverified()) {
+            printf("secboot: refusing next stage\n");
+            return -1;
+        }
         return 0;
     }
     char h[65], k[17];
     hex(h, m->sha256, 32);
     hex(k, m->key_id, 8);
+    /* The policy this image was checked under, which an earlier stage may have set. */
     snprintf(var, sizeof(var), "chosen.aurora,measure-%d=%s;%s;%s;%s;%s;%u;%s", n, stage_name,
-             policy_name(), "next-stage", verdict_name(m->verdict), k, m->security_version, h);
+             refuses_unverified() ? "enforce" : policy_name(), "next-stage",
+             verdict_name(m->verdict), k, m->security_version, h);
     vars[(*var_cnt)++] = var;
 #if defined(CHAINLOADING) && !defined(ESP_STAGE2)
     /* Which Stage 1 flavour started the chain; the next stage copies it into the record. */
@@ -545,7 +623,9 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
             continue;
         struct measurement m = {0};
         strncpy(m.component, f[2], sizeof(m.component) - 1);
-        m.verdict = !strcmp(f[3], "verified") ? SECBOOT_VERIFIED : SECBOOT_UNSIGNED;
+        m.verdict = !strcmp(f[3], "verified")   ? SECBOOT_VERIFIED
+                    : !strcmp(f[3], "test-key") ? SECBOOT_TEST_KEY
+                                                : SECBOOT_UNSIGNED;
         if (!unhex(f[6], 32, m.sha256))
             continue;
         if (strlen(f[4]) == 16 && unhex(f[4], 8, m.key_id) && strcmp(f[3], "unsigned"))

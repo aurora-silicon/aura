@@ -19,6 +19,9 @@
 #include "payload_profile.h"
 #include "secboot.h"
 #include "smp.h"
+#ifdef SPTM_VIRT_ESP
+#include "sptm_virt.h"
+#endif
 #include "stage1_config.h"
 #include "utils.h"
 
@@ -63,6 +66,9 @@ static void *fdt = NULL;
 static int fdt_rank;
 static char *chainload_spec = NULL;
 static char *boot_spec = NULL;
+#ifdef SPTM_VIRT_ESP
+static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
+#endif
 static bool payload_scanned = false;
 #ifndef ESP_STAGE2
 static bool stage1_config_applied = false;
@@ -70,6 +76,7 @@ static char stage1_esp_chosen[96];
 #endif
 
 static void *load_one_payload(void *start, size_t size);
+static void payload_scan_stopped(void);
 
 bool stage1_chained;
 #ifdef DEBUGUSB_PROXY
@@ -152,13 +159,33 @@ static void *decompress_xz(void *p, size_t size)
 
 static void *load_fdt(void *p, size_t size)
 {
-    int rank = payload_profile_rank(p, os_firmware.version == V26_6_2);
-    if (rank && rank >= fdt_rank && fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
-        printf("Found a devicetree for %s at %p\n", expect_compatible, p);
-        fdt = p;
-        fdt_rank = rank;
+    /*
+     * The tree comes from the payload. libfdt's read and open functions only probe the magic and
+     * version and leave the block offsets and sizes to fdt_check_header(); where the payload
+     * gives the tree's size, the header must agree with it too. An inline tree that fails ends
+     * the scan: nothing says where whatever follows it starts.
+     */
+    if (fdt_check_header(p) || (size && size != fdt_totalsize(p))) {
+        printf("Ignoring an invalid devicetree at %p\n", p);
+        if (!size)
+            payload_scan_stopped();
+        return NULL;
     }
-    assert(!size || size == fdt_totalsize(p));
+
+    /* Ranking walks the whole tree; only a tree for this Mac can be chosen, so check that first. */
+    if (fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
+#ifdef ESP_STAGE2
+        enum fw_version os_fw = firmware_os_components();
+        int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
+#else
+        int rank = payload_profile_rank(p, firmware_os_components() == V26_6_2);
+#endif
+        if (rank && rank >= fdt_rank) {
+            printf("Found a devicetree for %s at %p\n", expect_compatible, p);
+            fdt = p;
+            fdt_rank = rank;
+        }
+    }
     return ((u8 *)p) + fdt_totalsize(p);
 }
 
@@ -210,14 +237,19 @@ static void *load_kernel(void *p, size_t size)
 #define IS_VAR(x) !strncmp((char *)*p, x, strlen(x))
 
 #define MAX_CHOSEN_VARS 16
-/* Passed after every other line to a chainloaded stage when a config line was lost */
+/*
+ * Passed after every other line to a chainloaded stage when a config line was lost.
+ * LEGACY-ASAHI(2027-02-28): keep the m1n1.config-lost=1 wire spelling during the transition
+ * so a new Stage 1 paired with a previous Stage 2 still signals config loss; Stage 2 accepts
+ * both aura.config-lost= and m1n1.config-lost=.
+ */
 #define CONFIG_LOST_VAR "m1n1.config-lost=1"
 
 /* The two extra slots carry CONFIG_LOST_VAR and nvme.sart without reducing the chosen limit. */
 #ifdef CHAINLOADING
 static size_t chosen_cnt = 1;
 static char *chosen[MAX_CHOSEN_VARS + 2] = {
-    "chosen.asahi,m1n1-stage1-version=" BUILD_TAG,
+    "chosen.aurora,aura-stage1-version=" BUILD_TAG,
 };
 #else
 static size_t chosen_cnt = 0;
@@ -229,19 +261,26 @@ static bool enable_tso = false;
 /*
  * A config line that cannot be kept or read: a chosen. line past the end of chosen[]; a line of a
  * variable m1n1 knows that has no newline or a name or value too long (the scan stops there), or
- * that a line without '=' took into its name; or a stop at unknown data after the kernel or a
- * config line, before config that may follow. A chainloading stage 1 that lost one says so with
- * CONFIG_LOST_VAR. The value the config set before the lost line still stands, an owner's
- * chosen.<switch>=1 against a lost =0 perhaps, so on the Macs with M3 graphics defaults kboot
- * then hands no graphics over (kboot_set_config_lost()). Everything else boots as before.
+ * that a line without '=' took into its name; or a stop at unknown data or an invalid inline
+ * devicetree after the kernel or a config line, before config that may follow. A chainloading
+ * stage 1 that lost one says so with CONFIG_LOST_VAR. The value the config set before the lost
+ * line still stands, an owner's chosen.<switch>=1 against a lost =0 perhaps, so on the Macs with
+ * M3 graphics defaults kboot then hands no graphics over (kboot_set_config_lost()). Everything
+ * else boots as before.
  */
 static bool config_lost = false;
 static bool config_seen = false;
 static bool config_lost_passed = false;
 
 static const char *const config_names[] = {
-    "chosen.",  "chainload=",   "boot=", "nvme.sart=",
-    "display=", "mitigations=", "tso=",  "m1n1.config-lost="};
+    "chosen.",    "chainload=",        "boot=",
+    "nvme.sart=", "display=",          "mitigations=",
+    "tso=",       "aura.config-lost=", "m1n1.config-lost=",
+    "hib=",       "dcp.afk-live=",
+#ifdef SPTM_VIRT_ESP
+    "macos=",
+#endif
+};
 
 /* The start of a line of a variable m1n1 knows */
 static bool config_line(const char *s)
@@ -280,6 +319,7 @@ static bool check_var(u8 **p)
     printf("Found variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
 
     if (IS_VAR("chosen.")) {
+        secboot_note_chosen((char *)*p);
         if (chosen_cnt >= MAX_CHOSEN_VARS) {
             printf("Too many chosen vars, ignoring %.*s\n", (int)(val - (char *)*p - 1),
                    (char *)*p);
@@ -287,7 +327,7 @@ static bool check_var(u8 **p)
         } else {
             chosen[chosen_cnt++] = (char *)*p;
         }
-    } else if (IS_VAR("m1n1.config-lost=")) {
+    } else if (IS_VAR("aura.config-lost=") || IS_VAR("m1n1.config-lost=")) {
         /* Any value: an earlier stage lost a line, and nothing after it can take that back */
         config_lost = true;
     } else if (IS_VAR("chainload=")) {
@@ -295,10 +335,19 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("boot=")) {
         if (!boot_spec)
             boot_spec = val;
+#ifdef SPTM_VIRT_ESP
+    } else if (IS_VAR("macos=")) {
+        if (!macos_spec)
+            macos_spec = val;
+#endif
     } else if (IS_VAR("nvme.sart=")) {
         /* Started by an earlier aura stage, which has had its host window already. */
         if (nvme_set_sart_var(val))
             stage1_chained = true;
+    } else if (IS_VAR("dcp.afk-live=")) {
+        /* An earlier aura stage's display, adopted here with its live endpoints. */
+        if (!display_set_afk_live(val))
+            printf("Payload: malformed dcp.afk-live=%s\n", val);
     } else if (IS_VAR("nvme.adopt=")) {
         /* An older Stage 1 hands its session on running; nvme_init() finds it by itself. */
         stage1_chained = true;
@@ -314,6 +363,11 @@ static bool check_var(u8 **p)
         mitigations_configure(val);
     } else if (IS_VAR("tso=")) {
         enable_tso = val[0] == '1';
+    } else if (IS_VAR("hib=")) {
+        bool on = val[0] == '1';
+
+        kboot_request_hibernate_layout(on);
+        kboot_request_hibernate_resume_boot(on);
     } else {
         printf("Unknown variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
     }
@@ -350,9 +404,23 @@ static void *load_one_payload(void *start, size_t size)
         memcpy(&size, p + hdr, 4);
 
         printf("Found a signature at %p, skipping 0x%x bytes\n", p, size);
-        /* An image trailer (secboot.c) ends the image: nothing after it is a payload. */
-        if (!memcmp(p + size + 8, "AURSIGT1", 8))
+        /*
+         * An image trailer (secboot.c) ends the signed image. A Stage 1 older than the trailer
+         * leaves it in place and appends its lines (ESP, NVMe hand-over, trial) after the footer:
+         * an ESP Stage 2 goes on with those. Stage 1 keeps stopping there.
+         */
+        if (!memcmp(p + size + 8, "AURSIGT1", 8)) {
+#ifdef ESP_STAGE2
+            /*
+             * aurora-secboot looks for this text before it signs a Stage 2 that a Stage 1 older
+             * than the trailer loads: keep it word for word.
+             */
+            printf("Found an image trailer, reading the loader lines after it\n");
+            return p + size + 16;
+#else
             return NULL;
+#endif
+        }
         return p + size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
         u32 size;
@@ -373,12 +441,18 @@ static void *load_one_payload(void *start, size_t size)
     } else if (check_var(&p)) {
         return p;
     } else {
-        /* After the kernel or a config line, more config may follow (update-m1n1 puts it last) */
-        if (kernel || config_seen)
-            config_lost = true;
+        payload_scan_stopped();
         printf("Unknown payload at %p (magic: %02x%02x%02x%02x)\n", p, p[0], p[1], p[2], p[3]);
         return NULL;
     }
+}
+
+/* The scan ends at data it cannot step over, an unknown payload or an invalid inline devicetree */
+static void payload_scan_stopped(void)
+{
+    /* After the kernel or a config line, more config may follow (update-m1n1 puts it last) */
+    if (kernel || config_seen)
+        config_lost = true;
 }
 
 void do_enable_tso(void)
@@ -475,7 +549,7 @@ int payload_run(void)
             if (chosen_cnt >= MAX_CHOSEN_VARS)
                 return -1;
             snprintf(stage1_esp_chosen, sizeof(stage1_esp_chosen),
-                     "chosen.asahi,efi-system-partition=%s", stage1_config_esp_uuid());
+                     "chosen.aurora,efi-system-partition=%s", stage1_config_esp_uuid());
             chosen[chosen_cnt++] = stage1_esp_chosen;
         }
         stage1_config_applied = true;
@@ -493,6 +567,18 @@ int payload_run(void)
         next_stage.entry = NULL;
         return -1;
     }
+
+#ifdef SPTM_VIRT_ESP
+    if (macos_spec) {
+        /* An explicit line in this image only, never a default: returns only on failure. */
+        next_stage.entry = NULL;
+        if (chainload_spec || boot_spec)
+            printf("Payload: macos= takes this boot; ignoring boot= and chainload=\n");
+        sptm_virt_esp_boot(macos_spec);
+        nvme_shutdown();
+        return -1;
+    }
+#endif
 
     if (chainload_spec) {
         next_stage.entry = NULL;
@@ -521,46 +607,57 @@ int payload_run(void)
     }
 
     if (kernel && fdt) {
+#ifdef BRINGUP
         /*
-         * Linux adopts a running post-M4 ANS from boot=. Any other payload starts ANS itself:
-         * power it off before kboot's pcie_init(), which brings its PCIe block and the radio's
-         * link back up, and kboot_prepare_dt() passes the SART entries on.
+         * A BRINGUP build skips MMU, MCC, AIC and SMP init: no carveouts are unmapped and no
+         * secondary CPU is started or set up. A kernel would get a half-initialized machine, so
+         * these builds never hand off; they are for the proxy only. Refuse here, before NVMe or
+         * CPU work, with a message that says why.
          */
-        nvme_keep_running_for_linux = boot_spec != NULL;
-        if (!boot_spec && !nvme_shutdown())
+        printf("BRINGUP build: kernel handoff is not supported (no MMU/MCC/AIC/SMP init); "
+               "use the proxy\n");
+        goto boot_failed;
+#endif
+        /*
+         * Linux adopts a running post-M4 ANS from boot=. The U-Boot we embed adopts a running
+         * post-M4 ANS too, and can't start one from off: if an earlier stage powered ANS off
+         * (nvme.sart=), start it here and hand it on running, as for boot=. Otherwise any other
+         * payload gets ANS as this stage found it, or powered off with the SART entries passed
+         * on if this stage used it.
+         */
+        bool nvme_started = !boot_spec && nvme_post_m4_passed_off();
+        if (nvme_started && !nvme_init())
+            goto boot_failed;
+        nvme_keep_running_for_linux = boot_spec || nvme_started;
+        if (!nvme_keep_running_for_linux && !nvme_shutdown())
             goto boot_failed;
         cpufreq_init();
-        if (smp_start_secondaries() && chip_id == T8140) {
-            printf("SMP: refusing payload handoff with missing T8140 CPUs\n");
+        /*
+         * Fail closed on every chip. smp_start_secondaries() only counts a CPU as missing when
+         * the ADT lists it: iBoot drops the node of a fused-off core (J773s has no cpu9), so a
+         * binned part has nothing missing. A listed core that did not start, or one that did
+         * not take its mitigation or TSO setup, would reach the kernel half initialized.
+         */
+        if (smp_start_secondaries()) {
+            printf("SMP: refusing payload handoff with missing CPUs\n");
             goto boot_failed;
         }
-        int mitigation_ret = mitigations_perform();
-        if (mitigation_ret) {
-            if (mitigation_ret == SMP_TIMEOUT || chip_id == T8140)
-                goto boot_failed;
-            printf("Mitigations: continuing payload handoff with incomplete CPU initialization\n");
+        if (mitigations_perform()) {
+            printf("Mitigations: refusing payload handoff with incomplete CPU initialization\n");
+            goto boot_failed;
         }
         if (enable_tso) {
             kboot_delete_chosen("apple,tso");
-            bool tso_failed = false;
             do_enable_tso();
             for (int i = 0; i < MAX_CPUS; i++) {
                 if (i == boot_cpu_idx)
                     continue;
-                if (smp_is_alive(i)) {
-                    int ret = smp_call_sync0(i, do_enable_tso);
-                    if (ret) {
-                        printf("TSO: CPU %d initialization failed\n", i);
-                        if (ret == SMP_TIMEOUT || chip_id == T8140)
-                            goto boot_failed;
-                        tso_failed = true;
-                    }
+                if (smp_is_alive(i) && smp_call_sync0(i, do_enable_tso)) {
+                    printf("TSO: CPU %d initialization failed, refusing payload handoff\n", i);
+                    goto boot_failed;
                 }
             }
-            if (!tso_failed)
-                kboot_set_chosen("apple,tso", "");
-            else
-                printf("TSO: continuing payload handoff without advertising complete TSO setup\n");
+            kboot_set_chosen("apple,tso", "");
         }
 
         for (size_t i = 0; i < chosen_cnt; i++) {
@@ -580,6 +677,19 @@ int payload_run(void)
             secboot_measure("dtb", fdt, fdt_totalsize(fdt), SECBOOT_MEASURED);
             secboot_measure("kernel", kernel, kernel_payload_size, SECBOOT_MEASURED);
         }
+#ifdef SPTM_VIRT
+        /*
+         * An SPTM-virt image hosts a macOS guest (via run_guest_sptm.py or the ESP macos= path)
+         * and never prepares a Linux devicetree or hands off to a Linux kernel. Gating out the
+         * Linux kboot/DT/display/GPU-initdata/PCIe tree keeps both _file_vital_end below the DCP
+         * __OS_LOG buffer (aura-raw.ld _file_limit) and the full in-place image below it.
+         */
+        panic("payload: Linux kboot path is gated out of SPTM_VIRT builds\n");
+#else
+        /* T8152: hand the display controllers this stage started to Linux powered off, with
+         * their endpoints stopped and RTKit running, before the device tree reports them. */
+        if (chip_id == T8152 && display_shutdown(DCP_HANDOFF) < 0)
+            printf("display: a DCP endpoint did not stop; Linux is told which\n");
         if (kboot_prepare_dt(fdt)) {
             printf("Failed to prepare FDT!\n");
             goto boot_failed;
@@ -588,11 +698,13 @@ int payload_run(void)
         if (kboot_boot(kernel))
             goto boot_failed;
         return 0;
+#endif
 
     boot_failed:
         next_stage.entry = NULL;
-        if (boot_spec) {
+        if (boot_spec)
             kboot_set_initrd(NULL, 0);
+        if (nvme_keep_running_for_linux) {
             nvme_keep_running_for_linux = false;
             nvme_shutdown();
         }
