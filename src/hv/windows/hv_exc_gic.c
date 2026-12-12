@@ -422,13 +422,39 @@ void hv_t8152_gic_raise(u64 cpu, u32 intid)
     gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
 }
 
+static int hv_t8152_gic_spi_target(u32 intid, u64 self)
+{
+    u64 mpidr[MAX_CPUS] = {0};
+    u64 candidates = 0;
+
+    for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
+        int cpu = hv_vgic3_cpu_for_frame(frame);
+        if (cpu < 0 || cpu >= MAX_CPUS)
+            continue;
+        mpidr[cpu] = smp_get_mpidr(cpu);
+        candidates |= BIT(cpu);
+    }
+    int target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
+                                candidates, MAX_CPUS);
+    return (target >= 0 && target < MAX_CPUS) ? target : (int)self;
+}
+
 static void hv_t8152_gic_set_pending(u32 intid)
 {
-    u64 cpu = smp_id();
+    u64 self = smp_id();
 
-    if (!hv_t8152_gic_owned() || cpu >= MAX_CPUS)
+    if (!hv_t8152_gic_owned() || self >= MAX_CPUS)
         return;
-    hv_t8152_gic_raise(cpu, intid);
+    if (intid >= 32) {
+        int target = hv_t8152_gic_spi_target(intid, self);
+        hv_t8152_gic_raise((u64)target, intid);
+        if ((u64)target != self)
+            hv_kick_cpu(target);
+        else
+            hv_t8152_gic_sync_vi();
+        return;
+    }
+    hv_t8152_gic_raise(self, intid);
     hv_t8152_gic_sync_vi();
 }
 
@@ -684,19 +710,8 @@ static void hv_t8152_vspi_apply(u32 intid)
         if (gicv3_cpuif_is_active(&t8152_cpuif[cpu], intid))
             active |= BIT(cpu);
     }
-    if (pend && !active) {
-        u64 mpidr[MAX_CPUS] = {0};
-        u64 candidates = 0;
-        for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
-            int cpu = hv_vgic3_cpu_for_frame(frame);
-            if (cpu < 0 || cpu >= MAX_CPUS)
-                continue;
-            mpidr[cpu] = smp_get_mpidr(cpu);
-            candidates |= BIT(cpu);
-        }
-        target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
-                                candidates, MAX_CPUS);
-    }
+    if (pend && !active)
+        target = hv_t8152_gic_spi_target(intid, self);
 
     /* One pending copy at most, none while active anywhere (hv_vdev_spi.h). */
     struct vdev_spi_plan plan = vdev_spi_plan(pend, target, pending, active);
