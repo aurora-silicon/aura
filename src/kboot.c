@@ -153,39 +153,17 @@ static bool adt_panel_has_notch(int product)
            val;
 }
 
-static void get_notchless_fb(u64 *fb_base, u64 *fb_height, int product, bool panel_has_notch)
+static u64 fb_notch_height(int product, bool panel_has_notch)
 {
-    *fb_base = cur_boot_args.video.base;
-    *fb_height = cur_boot_args.video.height;
+    const struct boot_video *v = &cur_boot_args.video;
+    bool phone = chip_id == T8015 && (board_id == 0x6 || board_id == 0xe);
+    if (product < 0 || (!panel_has_notch && !phone))
+        return 0;
 
-    if (product < 0) {
-        printf("FDT: /product node not found\n");
-        return;
-    }
-
-    if (!panel_has_notch && (chip_id != T8015 || (board_id != 0x6 && board_id != 0xe))) {
-        printf("FDT: No notch detected\n");
-        return;
-    }
-
-    u64 hfrac = cur_boot_args.video.height * 16 / cur_boot_args.video.width;
-    u64 new_height = cur_boot_args.video.width * hfrac / 16;
-    if (chip_id == T8015 && (board_id == 0x6 || board_id == 0xe))
-        new_height = 2346;
-
-    if (new_height == cur_boot_args.video.height) {
-        printf("FDT: Notch detected, but display aspect is already 16:%lu?\n", hfrac);
-        return;
-    }
-
-    u64 offset = cur_boot_args.video.height - new_height;
-
-    printf("display: Notch-free geometry, %lux%lu -> %lux%lu (+%lu, 16:%lu)\n",
-           cur_boot_args.video.width, cur_boot_args.video.height, cur_boot_args.video.width,
-           new_height, offset, hfrac);
-
-    *fb_base += cur_boot_args.video.stride * offset;
-    *fb_height = new_height;
+    /* The unobscured area has a 16:N aspect ratio, except on the phone. */
+    u64 hfrac = v->height * 16 / v->width;
+    u64 height = phone ? 2346 : v->width * hfrac / 16;
+    return height && height < v->height ? v->height - height : 0;
 }
 
 /* Keep the boot framebuffer and the OS scanout at the same panel height. */
@@ -319,43 +297,9 @@ static int dt_set_fb(void)
         return 0;
     }
 
-    u64 fb_base, fb_height;
-    int product = adt_path_offset(adt, "/product");
-    bool panel_has_notch = adt_panel_has_notch(product);
-    get_notchless_fb(&fb_base, &fb_height, product, panel_has_notch);
-    u64 notch_height = cur_boot_args.video.height - fb_height;
-    bool show_notch = notch_height && kboot_show_notch(panel_has_notch);
-
-    if (show_notch) {
-        printf("display: keeping the notch rows (chosen.aurora,show-notch=1), %lux%lu\n",
-               cur_boot_args.video.width, cur_boot_args.video.height);
-        fb_base = cur_boot_args.video.base;
-        fb_height = cur_boot_args.video.height;
-    }
-    u64 fb_size = cur_boot_args.video.stride * fb_height;
-    u64 fbreg[2] = {cpu_to_fdt64(fb_base), cpu_to_fdt64(fb_size)};
-    char fbname[32];
-
-    snprintf(fbname, sizeof(fbname), "framebuffer@%lx", fb_base);
-
-    if (fdt_setprop(dt, fb, "reg", fbreg, sizeof(fbreg)))
-        bail("FDT: couldn't set framebuffer.reg property\n");
-
-    if (fdt_set_name(dt, fb, fbname))
-        bail("FDT: couldn't set framebuffer name\n");
-
-    if (fdt_setprop_u32(dt, fb, "width", cur_boot_args.video.width))
-        bail("FDT: couldn't set framebuffer width\n");
-
-    if (fdt_setprop_u32(dt, fb, "height", fb_height))
-        bail("FDT: couldn't set framebuffer height\n");
-
-    if (fdt_setprop_u32(dt, fb, "stride", cur_boot_args.video.stride))
-        bail("FDT: couldn't set framebuffer stride\n");
-
-    const char *format = NULL;
-
-    switch (cur_boot_args.video.depth & 0xff) {
+    const struct boot_video *v = &cur_boot_args.video;
+    const char *format;
+    switch (v->depth & 0xff) {
         case 32:
             format = "x8r8g8b8";
             break;
@@ -366,16 +310,41 @@ static int dt_set_fb(void)
             format = "r5g6b5";
             break;
         default:
-            printf("FDT: unsupported fb depth %lu, not enabling\n", cur_boot_args.video.depth);
-            return 0; // Do not error out, but don't set the FB
+            printf("FDT: unsupported fb depth %lu, not enabling\n", v->depth);
+            return fdt_disable_node(dt, fb);
     }
 
-    if (fdt_setprop_string(dt, fb, "format", format))
-        bail("FDT: couldn't set framebuffer format\n");
+    /* The DT dimensions are single cells. Bound the full span before cropping it. */
+    u32 bytes = (v->depth & 0xff) == 16 ? 2 : 4;
+    if (!v->width || !v->height || v->height > UINT32_MAX || v->stride > UINT32_MAX ||
+        v->width > v->stride / bytes || v->stride * v->height > UINT64_MAX - v->base) {
+        printf("FDT: invalid framebuffer geometry\n");
+        return fdt_disable_node(dt, fb);
+    }
+
+    int product = adt_path_offset(adt, "/product");
+    bool panel_has_notch = adt_panel_has_notch(product);
+    u64 notch_height = fb_notch_height(product, panel_has_notch);
+    bool show_notch = notch_height && kboot_show_notch(panel_has_notch);
+    u64 skip = show_notch ? 0 : notch_height;
+    u64 fb_base = v->base + v->stride * skip;
+    u64 fb_height = v->height - skip;
+    u64 fb_size = v->stride * fb_height;
+    u64 fbreg[2] = {cpu_to_fdt64(fb_base), cpu_to_fdt64(fb_size)};
+    char fbname[32];
+
+    snprintf(fbname, sizeof(fbname), "framebuffer@%lx", fb_base);
+    if (fdt_setprop(dt, fb, "reg", fbreg, sizeof(fbreg)) || fdt_set_name(dt, fb, fbname) ||
+        fdt_setprop_u32(dt, fb, "width", v->width) ||
+        fdt_setprop_u32(dt, fb, "height", fb_height) ||
+        fdt_setprop_u32(dt, fb, "stride", v->stride) ||
+        fdt_setprop_string(dt, fb, "format", format))
+        bail("FDT: couldn't set framebuffer properties\n");
 
     fdt_delprop(dt, fb, "status"); // may fail if it does not exist
 
-    printf("FDT: %s base 0x%lx size 0x%lx\n", fbname, fb_base, fb_size);
+    printf("FDT: %s %lux%lu size 0x%lx, skipped %lu rows\n", fbname, v->width, fb_height, fb_size,
+           skip);
 
     // We do not need to reserve the framebuffer, as it will be excluded from the usable RAM
     // range already.
@@ -391,7 +360,7 @@ static int dt_set_fb(void)
         if (dcp < 0)
             dcp = kboot_fdt_path_exact(dt, "dcp");
         if (dcp >= 0)
-            if (fdt_appendprop_u32(dt, dcp, "apple,notch-height", notch_height))
+            if (fdt_setprop_u32(dt, dcp, "apple,notch-height", notch_height))
                 printf("FDT: couldn't set apple,notch-height\n");
     }
 
