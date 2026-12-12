@@ -8232,6 +8232,7 @@ static int dt_t8140_refusal_group(const char *compatible, struct dt_t8140_refusa
             const char *type = role < 2    ? "apple,t8140-dart"
                                : role == 2 ? "apple,t8140-asc-mailbox"
                                            : "apple,t8140-pmgr-pwrstate";
+#ifdef ESP_STAGE2
             /* The internal DCP can also use a second, zero-cell RTBuddy
              * proxy. Keep it in the group for shared-consumer checks. */
             if (role == 2 && i == 1 && group->count[role] == 2 &&
@@ -8247,6 +8248,7 @@ static int dt_t8140_refusal_group(const char *compatible, struct dt_t8140_refusa
                     return -1;
                 continue;
             }
+#endif
             if (fdt_node_check_compatible(dt, node, type))
                 return -1;
         }
@@ -8344,8 +8346,12 @@ static int dt_t8140_refusal_preflight(bool whole, struct dt_t8140_refusal_group 
         bool owned = role == 0   ? node == group->controller
                      : role == 1 ? dt_t8140_refusal_master(node, internal, external, i < 5) == 1
                                  : dt_t8140_group_has(group, role - 2, node);
+#ifdef ESP_STAGE2
         /* A mailbox alias still identifies the ASC, never the optional proxy. */
-        if (!owned || (role == 4 && fdt_node_check_compatible(dt, node, "apple,t8140-asc-mailbox")))
+        if (role == 4 && fdt_node_check_compatible(dt, node, "apple,t8140-asc-mailbox"))
+            return -1;
+#endif
+        if (!owned)
             return -1;
     }
     /* Suppliers cannot be withdrawn while another consumer still owns them.
