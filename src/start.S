@@ -523,7 +523,7 @@ el3_eret_to_el1:
     orr x8, x8, #(1<<0)  // EL1 is non-secure
     msr scr_el3, x8
     msr elr_el3, x7 // Set EL1 entry point
-    mov x8, #0x5 // EL1h
+    mov x8, #0x3c5 // EL1h, DAIF masked until exception_initialize() at EL1 sets the policy
     msr spsr_el3, x8
 
     msr sp_el1, x6 // Set EL1 stack pointer
