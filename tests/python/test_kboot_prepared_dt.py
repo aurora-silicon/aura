@@ -6,13 +6,24 @@ behind. The proxy's P_KBOOT_BOOT is a separate request from P_KBOOT_PREPARE_DT, 
 for a boot after a failed preparation: kboot_boot() must refuse it, before it touches the
 hardware or publishes an entry point, and the proxy reply must say so. A later preparation that
 succeeds boots normally, and a failed one after it does not boot the earlier tree.
+
+A tree that says ANS stays running for Linux is good only while nvme_shutdown() will leave it so. The
+proxy drops that request when it refuses a boot: a retry without a new preparation is refused too,
+instead of booting a tree that says ANS is running with ANS powered off.
 """
+
+import re
 
 from test_locked_dart_tables import function
 from test_smp_timeouts import REPO, compile_and_run
 
 
-def test_boot_after_failed_preparation_is_refused(tmp_path):
+def proxy_case(proxy, request):
+    case = proxy[proxy.index(f"        case {request}:\n"):]
+    return case[:case.index("\n        case P_", 1) + 1]
+
+
+def prepared_dt_harness(main):
     source = (REPO / "src/kboot.c").read_text()
     # Preparation: its own prologue, then either a failure part way or its own success tail
     prepare = source[source.index("int kboot_prepare_dt("):]
@@ -22,9 +33,14 @@ def test_boot_after_failed_preparation_is_refused(tmp_path):
     assert "dt_ready = true;" in tail
     boot = function(source, "kboot_boot")
     proxy = (REPO / "src/proxy.c").read_text()
-    case = proxy[proxy.index("        case P_KBOOT_BOOT:\n"):]
-    case = case[:case.index("            break;\n") + len("            break;\n")]
-    harness = r'''
+    cases = "".join(proxy_case(proxy, request) for request in (
+        "P_VECTOR", "P_KBOOT_BOOT", "P_KBOOT_PREPARE_DT", "P_KBOOT_BOOT_STORAGE",
+        "P_NVME_INIT", "P_NVME_SHUTDOWN"))
+    nvme = (REPO / "src/nvme.c").read_text()
+    leaves_ans_live = re.search(
+        r"if \((nvme_type == NVME_T8132 && nvme_keep_running_for_linux && [^)]*)\) \{", nvme).group(1)
+    tree_state = "\n".join(re.findall(r"^static bool dt_(?:ready|retained_\w+);", source, re.M))
+    return r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -42,14 +58,60 @@ typedef uint64_t u64; typedef uint32_t u32;
 #define SZ_16K 16384
 #define S_OK 0
 #define S_ERROR -2
-#define P_KBOOT_BOOT 0x700
+enum {
+    P_VECTOR = 1, P_KBOOT_BOOT, P_KBOOT_PREPARE_DT, P_KBOOT_BOOT_STORAGE,
+    P_NVME_INIT, P_NVME_SHUTDOWN
+};
+enum { NVME_T8103, NVME_T8132 };
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
+typedef uint64_t generic_func(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static struct { void *entry; u64 args[5]; bool restore_logo; } next_stage;
 static void *dt = (void *)0x1000;
 static int dt_bufsize = 0x10000;
-static bool dt_ready, dt_retained_live_dcp;
+''' + tree_state + r'''
 static int chip_id = T8132, hardware_calls, prepare_fails;
-static bool smp_has_pending_calls(void) { return false; }
+static bool pending_calls;
+static bool smp_has_pending_calls(void) { return pending_calls; }
+/* ANS: the session this stage has, and what the tree and the handoff make of it */
+struct sart_entry { u64 paddr, size; u32 index, flags; };
+typedef struct sart_dev sart_dev_t;
+static bool nvme_initialized, nvme_secure_regs, nvme_keep_running_for_linux, nvme_handed_on_live;
+static int nvme_type = NVME_T8132, nvme_sart_saved_cnt;
+static struct sart_entry nvme_sart_saved[16];
+static sart_dev_t *nvme_sart;
+static bool tree_ans_off, ans_left_live, ans_powered_off;
+static bool nvme_will_hand_on_live(void) { return false; }
+static bool nvme_post_m4(void) { return nvme_type == NVME_T8132; }
+static sart_dev_t *sart_init(const char *path) { return NULL; }
+static void sart_release(sart_dev_t *sart) {}
+static int sart_get_entries(sart_dev_t *sart, struct sart_entry *entries, int max) { return 1; }
+static bool nvme_init(void) { nvme_initialized = true; return true; }
+/* nvme_shutdown() on a healthy session: test_nvme_adoption.py has the rest */
+static bool nvme_shutdown(void)
+{
+    if (!nvme_initialized)
+        return true;
+    if (''' + leaves_ans_live + r''') {
+        nvme_keep_running_for_linux = false;
+        ans_left_live = true;
+    } else {
+        ans_powered_off = true;
+    }
+    nvme_initialized = false;
+    return true;
+}
+''' + function(nvme, "nvme_keep_for_kboot") + "\n" + function(nvme, "nvme_keeping_for_linux") + "\n" + function(nvme, "nvme_sart_entries") + r'''
+static int payload_boot_storage(const char *spec)
+{
+    (void)spec;
+    nvme_init();
+    assert(!nvme_keep_running_for_linux);
+    assert(nvme_shutdown());
+    return -1;
+}
+static void usb_hpm_restore_irqs(bool force) {}
+static void iodev_console_flush(void) {}
 static bool ctxr_exec_os_may_start(void) { return true; }
 static int kboot_move_to_exec_window(void **kernel) { return 0; }
 static void dt_add_legacy_aliases(void) {}
@@ -95,22 +157,29 @@ static int dt_t8140_recheck_display(void) { return 0; }
 static int prepare_rest(void)
 {
     bool local_dcp = false, inherited_dcp = false;
+    struct sart_entry sart[16];
     if (prepare_fails)
         return -1;
+    nvme_sart_entries(sart, 16, &tree_ans_off);
 ''' + tail + r'''    return 0;
 }
 ''' + prologue + "    return prepare_rest();\n}\n" + boot + r'''
-struct request { u64 type; u64 args[4]; };
+struct request { u64 type; u64 args[6]; };
 struct reply { u64 type; int64_t status; u64 retval; };
-/* The proxy's P_KBOOT_BOOT request, as proxy.c handles it */
-static int proxy_boot(struct request *request, struct reply *reply)
+/* The proxy's requests, as proxy.c handles them */
+static int proxy_request(struct request *request, struct reply *reply)
 {
     reply->status = S_OK;
     reply->retval = 0;
     switch (request->type) {
-''' + case + r'''    }
+''' + cases + r'''    }
     return 0;
 }
+''' + main
+
+
+def test_boot_after_failed_preparation_is_refused(tmp_path):
+    compile_and_run(tmp_path, "kboot-prepared-dt", prepared_dt_harness(r'''
 int main(void)
 {
     struct request req = {P_KBOOT_BOOT, {0xface}};
@@ -121,13 +190,14 @@ int main(void)
     assert(kboot_prepare_dt((void *)1) == -1);
     next_stage.entry = (void *)0xdead;
     assert(kboot_boot((void *)0xface) == -1 && !next_stage.entry && !hardware_calls);
-    assert(proxy_boot(&req, &rep) == 0 && rep.status == S_ERROR && !next_stage.entry);
+    assert(proxy_request(&req, &rep) == 0 && rep.status == S_ERROR && !next_stage.entry);
     assert(!hardware_calls);
+    assert(!nvme_keep_running_for_linux);
 
     /* A preparation that succeeds: it boots */
     prepare_fails = 0;
     assert(kboot_prepare_dt((void *)1) == 0);
-    assert(proxy_boot(&req, &rep) == 1 && next_stage.entry == (void *)0xface);
+    assert(proxy_request(&req, &rep) == 1 && next_stage.entry == (void *)0xface);
     assert(next_stage.args[0] == (u64)dt);
 
     /* A failed preparation after it does not boot the earlier tree */
@@ -136,7 +206,143 @@ int main(void)
     assert(kboot_prepare_dt((void *)1) == -1);
     next_stage.entry = (void *)0xdead;
     assert(kboot_boot((void *)0xface) == -1 && !next_stage.entry && !hardware_calls);
+    assert(!ans_left_live && !ans_powered_off);
     return 0;
 }
+'''))
+
+
+LIVE_ANS = r'''
+static int64_t status;
+static int request(u64 type)
+{
+    struct request req = {type, {0xface}};
+    struct reply rep;
+    int leave = proxy_request(&req, &rep);
+    status = rep.status;
+    return leave;
+}
+/* P_NVME_INIT, then P_KBOOT_PREPARE_DT: a tree that says ANS stays running */
+static void prepare_live(void)
+{
+    assert(request(P_NVME_INIT) == 0 && nvme_initialized && !nvme_keep_running_for_linux);
+    assert(request(P_KBOOT_PREPARE_DT) == 0 && status == S_OK);
+    assert(nvme_keep_running_for_linux && !tree_ans_off);
+    next_stage.entry = NULL;
+    hardware_calls = 0;
+    ans_left_live = ans_powered_off = false;
+}
+static void boot_refused(void)
+{
+    next_stage.entry = (void *)0xdead;
+    assert(request(P_KBOOT_BOOT) == 0 && status == S_ERROR);
+    assert(!next_stage.entry && !hardware_calls && !nvme_keep_running_for_linux);
+}
+/* The stage leaves the proxy: main() runs nvme_shutdown(), and Linux must find what its tree says */
+static void boots_live(void)
+{
+    assert(request(P_KBOOT_BOOT) == 1 && next_stage.entry == (void *)0xface);
+    assert(nvme_shutdown());
+    assert(!tree_ans_off && ans_left_live && !ans_powered_off && !nvme_keep_running_for_linux);
+}
+static void chainloads(void)
+{
+    assert(request(P_VECTOR) == 1 && next_stage.entry == (void *)0xface);
+    assert(nvme_shutdown());
+    assert(!ans_left_live && ans_powered_off && !nvme_keep_running_for_linux);
+}
 '''
-    compile_and_run(tmp_path, "kboot-prepared-dt", harness)
+
+
+def test_live_ans_tree_is_not_booted_without_its_handoff(tmp_path):
+    compile_and_run(tmp_path, "kboot-live-ans-retry", prepared_dt_harness(LIVE_ANS + r'''
+int main(void)
+{
+    /* Prepare, boot */
+    prepare_live();
+    boots_live();
+
+    /* Prepare, a boot refused for a pending callback, retries without a new preparation */
+    prepare_live();
+    pending_calls = true;
+    boot_refused();
+    pending_calls = false;
+    boot_refused();
+    boot_refused();
+    /* A new preparation describes the session again, and boots */
+    prepare_live();
+    boots_live();
+
+    /* NVMe stopped, or started again, after the preparation */
+    prepare_live();
+    assert(request(P_NVME_SHUTDOWN) == 0 && status == S_OK && ans_powered_off);
+    boot_refused();
+    prepare_live();
+    assert(request(P_NVME_INIT) == 0 && nvme_initialized);
+    boot_refused();
+    prepare_live();
+    boots_live();
+
+    /* payload.c's boot= sets the flag itself */
+    nvme_init();
+    nvme_keep_running_for_linux = true;
+    assert(kboot_prepare_dt((void *)1) == 0 && kboot_boot((void *)0xface) == 0);
+    nvme_keep_running_for_linux = false;
+    nvme_initialized = false;
+
+    /* No session to keep: a boot refused for a pending callback is retried on the same tree */
+    for (int i = 0; i < 3; i++) {
+        nvme_initialized = i > 0;
+        nvme_secure_regs = i == 1;
+        nvme_type = i == 2 ? NVME_T8103 : NVME_T8132;
+        assert(request(P_KBOOT_PREPARE_DT) == 0 && !nvme_keep_running_for_linux);
+        hardware_calls = 0;
+        pending_calls = true;
+        boot_refused();
+        pending_calls = false;
+        assert(request(P_KBOOT_BOOT) == 1 && next_stage.entry == (void *)0xface);
+    }
+
+    /* Non-live-ANS controller after a failed payload boot=: retry on the same tree succeeds */
+    for (int i = 0; i < 2; i++) {
+        nvme_initialized = true;
+        nvme_secure_regs = i == 0;
+        nvme_type = i == 1 ? NVME_T8103 : NVME_T8132;
+        nvme_keep_running_for_linux = true;
+        assert(kboot_prepare_dt((void *)1) == 0);
+        nvme_keep_running_for_linux = false;
+        next_stage.entry = NULL;
+        hardware_calls = 0;
+        assert(request(P_KBOOT_BOOT) == 1 && next_stage.entry == (void *)0xface);
+    }
+    nvme_initialized = false;
+    nvme_secure_regs = false;
+    nvme_type = NVME_T8132;
+
+    /* P_KBOOT_BOOT_STORAGE after P_KBOOT_PREPARE_DT clears the stale keep flag before shutdown */
+    prepare_live();
+    assert(request(P_KBOOT_BOOT_STORAGE) == 0 && status == S_ERROR);
+    assert(!ans_left_live && ans_powered_off && !nvme_keep_running_for_linux);
+    boot_refused();
+    return 0;
+}
+'''))
+
+
+def test_chainload_after_preparation_powers_ans_off(tmp_path):
+    compile_and_run(tmp_path, "kboot-live-ans-chainload", prepared_dt_harness(LIVE_ANS + r'''
+int main(void)
+{
+    /* The control: prepare, then a chainload instead of a boot */
+    prepare_live();
+    chainloads();
+
+    /* The same after a refused boot */
+    prepare_live();
+    pending_calls = true;
+    boot_refused();
+    pending_calls = false;
+    chainloads();
+    return 0;
+}
+'''))
