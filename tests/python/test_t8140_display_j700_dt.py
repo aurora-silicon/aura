@@ -26,6 +26,13 @@ def _run(tmp_path, dtb):
     helper = source[start:end]
     iommu_node = source[source.index("static int dt_get_iommu_node("):
                         source.index("static dart_dev_t *dt_init_dart_by_node(")]
+    firmware = (repo / "src/firmware.c").read_text()
+    fw_writer = firmware[firmware.index("struct fw_version_info os_firmware;"):
+                         firmware.index("void firmware_parse_version(")]
+    detector = firmware[firmware.index("static void detect_firmware("):
+                        firmware.index("bool firmware_iboot_in_range(")]
+    start = source.index("static int dt_set_dcp_firmware(")
+    dcp_writer = source[start:source.index("\n}", start) + 2]
     asc_source = (repo / "src/asc.c").read_text()
     asc_defs = asc_source[asc_source.index("#define ASC_CPU_CONTROL"):asc_source.index("struct asc_dev {")]
     asc_check = asc_source[asc_source.index("static bool asc_mailbox_empty("):asc_source.index("bool asc_can_recv(")]
@@ -42,6 +49,9 @@ def _run(tmp_path, dtb):
 #include "libfdt.h"
 typedef unsigned long u64;
 typedef uint32_t u32;
+typedef uint8_t u8;
+#define TYPES_H /* Use the host types above. */
+#include "firmware.h"
 #define BIT(n) (1U << (n))
 #define GENMASK(msb, lsb) ((BIT((msb) + 1 - (lsb)) - 1) << (lsb))
 #define SZ_16K 16384
@@ -312,12 +322,25 @@ static int dt_vram_reserved_region(const char *dcp_path, const char *disp_path)
     assert(fdt_setprop_string(dt, n, "compatible", "framebuffer") == 0);
     return 0;
 }
-static int dt_set_dcp_firmware(const char *path)
+/* Fail only the second external write, after the version reached the FDT. */
+static bool fail_ext_compat;
+static int firmware_setprop(void *blob, int node, const char *name, const void *data, int len)
 {
-    (void)path;
-    return 0;
+    if (fail_ext_compat && !strcmp(name, "apple,firmware-compat") &&
+        !fdt_node_check_compatible(blob, node, "apple,t8140-dcpext")) {
+        int size;
+        const fdt32_t *v = fdt_getprop(blob, node, "apple,firmware-version", &size);
+        assert(v && size == 3 * (int)sizeof(*v));
+        assert(fdt32_to_cpu(v[0]) == 26 && fdt32_to_cpu(v[1]) == 6 && fdt32_to_cpu(v[2]) == 2);
+        fail_ext_compat = false;
+        return -FDT_ERR_NOSPACE;
+    }
+    return fdt_setprop(blob, node, name, data, len);
 }
-''' + iommu_node + r'''
+#define fdt_setprop firmware_setprop
+''' + fw_writer + r'''
+#undef fdt_setprop
+''' + detector + dcp_writer + '\n' + iommu_node + r'''
 /* Locked DARTs by phandle and stream. A DART left out of `live` is not locked. */
 typedef struct {u32 phandle, sid;} dart_dev_t;
 static dart_dev_t mock_dart;
@@ -385,6 +408,16 @@ static int off(const char *path)
     assert(n >= 0);
     return n;
 }
+static const char *const fw_props[] = {"apple,firmware-version", "apple,firmware-compat"};
+static void expect_firmware(const char *path)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(fw_props); i++) {
+        int len;
+        const fdt32_t *v = fdt_getprop(dt, off(path), fw_props[i], &len);
+        assert(v && len == 3 * (int)sizeof(*v));
+        assert(fdt32_to_cpu(v[0]) == 26 && fdt32_to_cpu(v[1]) == 6 && fdt32_to_cpu(v[2]) == 2);
+    }
+}
 static const char *status_of(const char *path)
 {
     const char *status = fdt_getprop(dt, off(path), "status", NULL);
@@ -405,12 +438,20 @@ static bool marked(const char *path)
 }
 static bool live_claim(void)
 {
-    return fdt_getprop(dt, off("/chosen"), "apple,dcp-rtkit-live", NULL) != NULL;
+    int len;
+    const fdt32_t *cell = fdt_getprop(dt, off("/chosen"), "apple,dcp-rtkit-live", &len);
+    if (!cell) {
+        assert(len == -FDT_ERR_NOTFOUND);
+        return false;
+    }
+    assert(len == (int)sizeof(*cell) && fdt32_to_cpu(*cell) == 1);
+    return true;
 }
 static u32 preflight(void)
 {
-    const fdt32_t *cell = fdt_getprop(dt, off("/chosen"), "aurora,external-display-preflight", NULL);
-    assert(cell);
+    int len;
+    const fdt32_t *cell = fdt_getprop(dt, off("/chosen"), "aurora,external-display-preflight", &len);
+    assert(cell && len == (int)sizeof(*cell));
     return fdt32_to_cpu(*cell);
 }
 static bool was_collected(u32 phandle, u32 sid)
@@ -465,6 +506,13 @@ static void setup(const char *dtb_path)
     fclose(f);
     assert(size > 0 && size < sizeof(original) && fdt_check_header(original) == 0);
     assert(fdt_open_into(original, tree, sizeof(tree)) == 0);
+    /* A supplied DTB may already carry firmware cells. Require fresh writes. */
+    for (size_t i = 0; i < ARRAY_SIZE(fw_props); i++) {
+        int ret = fdt_delprop(dt, off(DCP), fw_props[i]);
+        assert(!ret || ret == -FDT_ERR_NOTFOUND);
+        ret = fdt_delprop(dt, off(DCPEXT), fw_props[i]);
+        assert(!ret || ret == -FDT_ERR_NOTFOUND);
+    }
     cur_boot_args.phys_base = 0x1000342c000;
     cur_boot_args.mem_size = 0x1e39e8000;
     physical_base = 0x10000000000;
@@ -474,6 +522,7 @@ static void setup(const char *dtb_path)
     cur_boot_args.video.height = 2416;
     reservation_calls = 0;
     ext_power = true;
+    detect_firmware(&os_firmware, "mBoot-18000.161.10");
     hole_dcp_vram = hole_dcp_firmware = hole_ext = false;
     bad_carveout = bad_segment = false;
     seg_layout_272 = dup_tail = false;
@@ -519,6 +568,37 @@ static void expect_withdrawn(void)
     for (size_t i = 0; i < ARRAY_SIZE(ext_power_paths); i++)
         expect(ext_power_paths[i], "disabled");
 }
+static void check_firmware_rollback(const char *dtb, bool seeded)
+{
+    /* Distinct previous values catch deletion, swapping and a leaked first write. */
+    const fdt32_t prior[][3] = {
+        {cpu_to_fdt32(13), cpu_to_fdt32(5), cpu_to_fdt32(1)},
+        {cpu_to_fdt32(13), cpu_to_fdt32(5), cpu_to_fdt32(0)},
+    };
+    setup(dtb);
+    if (seeded) {
+        for (size_t i = 0; i < ARRAY_SIZE(fw_props); i++)
+            assert(!fdt_setprop(dt, off(DCPEXT), fw_props[i], prior[i], sizeof(prior[i])));
+    }
+    fail_ext_compat = true;
+    assert(dt_set_display_t8140() == 0);
+    assert(!fail_ext_compat && preflight() == 2);
+    assert(dt_t8140_recheck_display() == 0);
+    expect(DCP "/panel", "okay");
+    expect(DCP "/piodma", "okay");
+    expect_internal_only();
+    expect_firmware(DCP);
+    for (size_t i = 0; i < ARRAY_SIZE(fw_props); i++) {
+        int len;
+        const void *v = fdt_getprop(dt, off(DCPEXT), fw_props[i], &len);
+        if (seeded) {
+            assert(v && len == (int)sizeof(prior[i]));
+            assert(!memcmp(v, prior[i], sizeof(prior[i])));
+        } else {
+            assert(!v && len == -FDT_ERR_NOTFOUND);
+        }
+    }
+}
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -542,6 +622,8 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < ARRAY_SIZE(consumers); i++)
         expect_reserved_streams(consumers[i]);
     assert(live_claim() && preflight() == 0x100);
+    expect_firmware(DCP);
+    expect_firmware(DCPEXT);
     printf("PASS external published\n");
 
     /* FDT reg values need only four-byte alignment, including regions
@@ -585,6 +667,11 @@ int main(int argc, char **argv)
         assert(n_collected == 0);
     }
     printf("PASS two-cell DART specifiers fail closed\n");
+
+    check_firmware_rollback(dtb, false);
+    printf("PASS external firmware rollback to absent properties\n");
+    check_firmware_rollback(dtb, true);
+    printf("PASS external firmware rollback to prior values\n");
 
     /* A running external DCP is refused. The internal display keeps a valid
      * provider group: only the external scanout specifier is withdrawn, and
@@ -779,6 +866,7 @@ int main(int argc, char **argv)
     expect(DCPEXT, "okay");
     expect_display_iommus(true);
     assert(live_claim() && preflight() == 0x100);
+    expect_firmware(DCPEXT);
     printf("PASS absolute external alias\n");
 
     /* A tree that does not describe the internal display keeps simplefb, as
@@ -993,12 +1081,12 @@ int main(int argc, char **argv)
     subprocess.run(
         ["cc", "-D_GNU_SOURCE", "-DESP_STAGE2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
          "-fsanitize=undefined", "-fno-sanitize-recover=undefined", "-I", str(libfdt),
-         str(source_file), *map(str, sources), "-o", str(binary)],
+         "-iquote", str(repo / "src"), str(source_file), *map(str, sources), "-o", str(binary)],
         check=True,
     )
     result = subprocess.run([str(binary), str(dtb)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PASS ") == 30, result.stdout
+    assert result.stdout.count("PASS ") == 32, result.stdout
 
 
 def test_t8140_display_j700_fixture(tmp_path):
