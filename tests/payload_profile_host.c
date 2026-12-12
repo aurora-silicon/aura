@@ -4,6 +4,42 @@
 #include <assert.h>
 #include "payload_profile.h"
 #include "t8122_25g83.h"
+
+static void check_mtp(const char *board, const char *helper, bool paired)
+{
+    char base[2048], marked[2048];
+    assert(!fdt_create_empty_tree(base, sizeof(base)));
+    assert(!fdt_setprop_string(base, 0, "compatible", board));
+    int mtp = fdt_add_subnode(base, 0, "mtp");
+    assert(mtp >= 0 && !fdt_setprop_string(base, mtp, "compatible", helper));
+    assert(!fdt_appendprop_string(base, mtp, "compatible", "apple,mtp"));
+    assert(!fdt_open_into(base, marked, sizeof(marked)));
+    mtp = fdt_subnode_offset(marked, 0, "mtp");
+    assert(mtp >= 0 && !fdt_setprop_empty(marked, mtp, "apple,rtkit-keep-running"));
+
+    for (int os27 = 0; os27 <= 1; os27++) {
+        assert(payload_profile_rank_fw(base, false, os27) == 1);
+        int expected = paired ? (os27 ? 2 : 0) : 1;
+        assert(payload_profile_rank_fw(marked, false, os27) == expected);
+        if (!paired)
+            continue;
+
+        for (int order = 0; order < 2; order++) {
+            const void *trees[] = {order ? marked : base, order ? base : marked};
+            const void *selected = NULL;
+            int rank = 0;
+            for (int i = 0; i < 2; i++) {
+                int candidate = payload_profile_rank_fw(trees[i], false, os27);
+                if (candidate && candidate >= rank) {
+                    rank = candidate;
+                    selected = trees[i];
+                }
+            }
+            assert(selected == (os27 ? marked : base));
+        }
+    }
+}
+
 int main(void)
 {
     char legacy[2048], profile[4096];
@@ -74,44 +110,18 @@ int main(void)
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j504"));
     assert(!t8122_25g83_board(profile));
 
-    /* J413 macOS 27+ profile (t8112-j413-fw27.dtb) wins over legacy regardless of order. */
-    char j413_legacy[2048], j413_fw27[2048];
-    assert(!fdt_create_empty_tree(j413_legacy, sizeof(j413_legacy)));
-    assert(!fdt_setprop_string(j413_legacy, 0, "compatible", "apple,j413"));
-    int lmtp = fdt_add_subnode(j413_legacy, 0, "mtp");
-    assert(lmtp >= 0 && !fdt_setprop_string(j413_legacy, lmtp, "compatible", "apple,t8112-mtp"));
-    assert(!fdt_open_into(j413_legacy, j413_fw27, sizeof(j413_fw27)));
-    int fmtp = fdt_subnode_offset(j413_fw27, 0, "mtp");
-    assert(fmtp >= 0 && !fdt_setprop_empty(j413_fw27, fmtp, "apple,rtkit-keep-running"));
-    assert(payload_profile_rank_fw(j413_legacy, false, false) == 1);
-    assert(payload_profile_rank_fw(j413_fw27, false, false) == 0);
-    assert(payload_profile_rank_fw(j413_legacy, false, true) == 1);
-    assert(payload_profile_rank_fw(j413_fw27, false, true) == 2);
-    for (int order = 0; order < 2; order++) {
-        const void *trees[] = {order ? j413_fw27 : j413_legacy, order ? j413_legacy : j413_fw27};
-        int rank = 0; const void *selected = NULL;
-        for (int i = 0; i < 2; i++) {
-            int candidate = payload_profile_rank_fw(trees[i], false, true);
-            if (candidate && candidate >= rank) rank = candidate, selected = trees[i];
-        }
-        assert(selected == j413_fw27);
-        rank = 0; selected = NULL;
-        for (int i = 0; i < 2; i++) {
-            int candidate = payload_profile_rank_fw(trees[i], false, false);
-            if (candidate && candidate >= rank) rank = candidate, selected = trees[i];
-        }
-        assert(selected == j413_legacy);
-    }
-    /* Other T8112 boards with apple,rtkit-keep-running on apple,t8112-mtp rank the same. */
-    assert(!fdt_setprop_string(j413_fw27, 0, "compatible", "apple,j415"));
-    assert(payload_profile_rank_fw(j413_fw27, false, false) == 0);
-    assert(payload_profile_rank_fw(j413_fw27, false, true) == 2);
-    /* Non-T8112 boards (e.g. J613 with apple,t8122-mtp + apple,rtkit-keep-running) stay rank 1. */
-    assert(!fdt_setprop_string(j413_fw27, 0, "compatible", "apple,j613"));
-    fmtp = fdt_subnode_offset(j413_fw27, 0, "mtp");
-    assert(fmtp >= 0 && !fdt_setprop_string(j413_fw27, fmtp, "compatible", "apple,t8122-mtp"));
-    assert(payload_profile_rank_fw(j413_fw27, false, false) == 1);
-    assert(payload_profile_rank_fw(j413_fw27, false, true) == 1);
+    /* Both archive orders on each helper with paired firmware profiles. */
+    check_mtp("apple,j413", "apple,t8112-mtp", true);
+    check_mtp("apple,j415", "apple,t8112-mtp", true);
+    check_mtp("apple,j493", "apple,t8112-mtp", true);
+    check_mtp("apple,j414s", "apple,t6020-mtp", true);
+    check_mtp("apple,j416s", "apple,t6020-mtp", true);
+    check_mtp("apple,j414c", "apple,t6020-mtp", true);
+    check_mtp("apple,j416c", "apple,t6020-mtp", true);
+    /* The marker on a single-profile helper does not select a firmware. */
+    check_mtp("apple,j613", "apple,t8122-mtp", false);
+    check_mtp("apple,j514s", "apple,t6030-mtp", false);
+
     /* Malformed root compatible: no compare may read past the property, terminator included. */
     const char unterminated[] = "apple,j516c"; /* the NUL just past listlen must not count */
     assert(!fdt_stringlist_contains(unterminated, sizeof(unterminated) - 1, "apple,j516c"));

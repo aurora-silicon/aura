@@ -11,8 +11,9 @@
  *   Selecting J615 hands nothing over by itself; the display and GPU handoffs
  *   also need chosen.aurora,j615-25g83-experimental=1 (t8122_25g83.h), which
  *   aura.conf supplies only after the device trees have been ranked.
- * - T8112 macOS 27+ (os_27): apple,t8112-mtp with apple,rtkit-keep-running
- *   (e.g. t8112-j413-fw27.dtb vs t8112-j413.dtb).
+ * - M2 laptop macOS 27+ (os_27): a separate tree marks the MTP helper
+ *   apple,rtkit-keep-running. Other MTP blocks can carry the same marker
+ *   in their only tree, which must remain usable on earlier firmware.
  */
 static inline int payload_profile_rank(const void *dt, bool os_26_6_2)
 {
@@ -35,6 +36,8 @@ static inline int payload_profile_rank(const void *dt, bool os_26_6_2)
 static inline int payload_profile_rank_fw(const void *dt, bool os_26_6_2, bool os_27)
 {
     int mtp = fdt_node_offset_by_compatible(dt, -1, "apple,t8112-mtp");
+    if (mtp == -FDT_ERR_NOTFOUND)
+        mtp = fdt_node_offset_by_compatible(dt, -1, "apple,t6020-mtp");
     if (mtp >= 0 && fdt_getprop(dt, mtp, "apple,rtkit-keep-running", NULL))
         return os_27 ? 2 : 0;
 
