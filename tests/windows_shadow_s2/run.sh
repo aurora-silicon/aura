@@ -18,7 +18,7 @@ run() {
     name=$1; shift
     "$CC" -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
         -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -iquote "$OUT" "$@" \
-        -o "$OUT/t_$name" "$OUT/host.c"
+        -o "$OUT/t_$name" "$OUT/host.c" || return 1
     if "$OUT/t_$name" "$STEPS" "$SEEDS" > "$OUT/$name.log" 2>&1; then
         echo "PASS $name: $(tail -1 "$OUT/$name.log")"
     else

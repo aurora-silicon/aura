@@ -265,6 +265,18 @@ static u64 *new_table(void)
     return t;
 }
 
+/* L1 uses a concatenated root. Only table descriptors above L3 own children. */
+static void free_table(u64 *table, unsigned level)
+{
+    if (level < 3) {
+        unsigned entries = level == 1 ? 1024 : 512;
+        for (unsigned i = 0; i < entries; i++)
+            if ((table[i] & 3) == 3)
+                free_table((u64 *)(table[i] & GENMASK(47, 12)), level + 1);
+    }
+    free(table);
+}
+
 static u64 rnd_attrs(void)
 {
     static const u32 mem[] = {0xf, 0xf, 0xf, 0xf, 0x5, 0x0};
@@ -461,9 +473,11 @@ static void do_collapse(void)
     if ((*s2 & 3) != 3)
         return;
     u64 base = ipa & ~((2ULL << 20) - 1);
+    u64 *old = (u64 *)(*s2 & GENMASK(47, 12));
     *s2 = 0;
     tlbi_for_leaf(base, 2ULL << 20, false);
     check_pages(base, base + (2ULL << 20));
+    free_table(old, 3);
     *s2 = rnd_oa(2ULL << 20) | rnd_attrs() | 1;
 }
 
@@ -473,9 +487,11 @@ static void do_collapse_1g(void)
     u64 gb = rndn(WIN_GB);
     if ((l1_root[gb] & 3) != 3)
         return;
+    u64 *old = (u64 *)(l1_root[gb] & GENMASK(47, 12));
     l1_root[gb] = 0;
     tlbi_for_leaf(gb * GiB, GiB, false);
     check_pages(gb * GiB, (gb + 1) * GiB);
+    free_table(old, 2);
     static const u64 oa[] = {0, 1 * GiB, 2 * GiB, 4 * GiB};
     l1_root[gb] = oa[rndn(4)] | (rnd_attrs() | BIT(10)) | 1;
 }
@@ -503,6 +519,21 @@ static void do_range(void)
     u64 base = ipa & ~4095ULL;
     hv_shadow_s2_inv_ipa_range(l1_vttbr, base, n);
     check_pages(base, base + (n << 12));
+}
+
+/* The random walk need not populate the last page before a range changes.
+ * Exercise both ends of the half-open interval on every compiler and seed. */
+static void check_range_edges(void)
+{
+    const u64 page = 4096;
+    const u64 pte = shadow_sw_leaf(page);
+    for (u64 i = 0; i < 4; i++) {
+        bool expected = i == 1 || i == 2;
+        bool overlaps = shadow_leaf_overlaps(i * page, pte, page, 3 * page);
+        if (overlaps != expected)
+            fail("range edge (F3)", i * page, overlaps, expected);
+    }
+    printf("PASS range_edges\n");
 }
 
 /* ---- RIPAS2/IPAS2 decode against the Arm ARM (F4) ---- */
@@ -544,6 +575,7 @@ int main(int argc, char **argv)
     tlb_pte = calloc(WIN_PAGES, 8);
     tlb_blk = calloc(WIN_PAGES, 1);
     rng_state = 0x9e3779b97f4a7c15ULL;
+    check_range_edges();
     check_decode();
     hv_shadow_s2_init();
     for (unsigned s = 0; s < seeds; s++) {
@@ -573,8 +605,11 @@ int main(int argc, char **argv)
             }
         }
         check_pages(0, WIN_GB * GiB);
+        free_table(l1_root, 1);
         printf("PASS seed %u\n", s);
     }
+    free(tlb_blk);
+    free(tlb_pte);
     u64 used, total, flushes, roots;
     hv_shadow_s2_stats(&used, &total, &flushes, &roots);
     printf("RESULT ok steps=%lu seeds=%u mapped=%lu emul=%lu inject=%lu unmapped=%lu inv=%lu "
