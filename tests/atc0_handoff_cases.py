@@ -70,15 +70,16 @@ def assert_activation(out, input_adt):
         assert before[path]['status'] == b'disabled\0' and after[path]['status'] == b'okay\0'
     router = next(n for p, n in before.items() if p in paths and b'apple,t6050-usb4-acio\0' in n.get('compatible', b''))
     gpio_handle, pin, _ = cells(router['lstx-gpios'])
-    assert pin == 77
     gpio = next(p for p, n in before.items() if 'phandle' in n and cells(n['phandle'])[0] == gpio_handle)
-    def reserved(raw, pin):
-        values = cells(raw)
-        return any(start <= pin < start + size for start, size in zip(values[::2], values[1::2]))
-    for pin in range(85):
-        a = reserved(before[gpio]['gpio-reserved-ranges'], pin)
-        b = reserved(after[gpio]['gpio-reserved-ranges'], pin)
-        assert (a and not b) if pin == 77 else a == b
+    # Exactly one pin must be removed. Compare intervals, including the end of the u32 space.
+    ranges = cells(before[gpio]['gpio-reserved-ranges'])
+    expected = []
+    for start, size in zip(ranges[::2], ranges[1::2]):
+        end = start + size
+        for lo, hi in ((start, min(pin, end)), (max(start, pin + 1), end)):
+            if hi > lo:
+                expected.extend((lo, hi - lo))
+    assert cells(after[gpio]['gpio-reserved-ranges']) == tuple(expected)
     for path, props in before.items():
         for key in props.keys() | after[path].keys():
             if path in paths and key == 'status':
@@ -152,8 +153,46 @@ case('old-dt', 'allow', mutate=lambda f: subprocess.run(
 case('missing-devices', 'allow', -1, mutate=lambda f: subprocess.run(
     ['fdtput', '-d', str(f), interface, prop], check=True))
 case('unknown-interface', 'allow', mutate=lambda f: put(f, interface, 'compatible', ['apple,unknown-handoff'], 's'))
-case('other-soc', 'allow', chip='8103')
-case('other-board', 'allow', mutate=lambda f: put(f, '/', 'compatible', ['apple,j716c'], 's'))
+# The handoff is a description of this port, independent of the board or SoC name.
+phy_handle, = get(dtb, phy, 'phandle')
+original = tree(dtb)
+router = next(p for p, n in original.items() if b'apple,t6050-usb4-acio\0' in n.get('compatible', b'')
+              and cells(n['phandle'])[0] in {int(h, 16) for h in members})
+provider, _, flags = cells(original[router]['lstx-gpios'])
+gpio = next(p for p, n in original.items() if 'phandle' in n and cells(n['phandle'])[0] == provider)
+
+
+def generic(f):
+    put(f, '/', 'compatible', ['test,other-board'], 's')
+    put(f, interface, 'compatible', ['apple,atc-handoff'], 's')
+    put(f, interface, 'apple,phy', [phy_handle])
+
+
+def pin_case(f, pin, start=70, count=15):
+    generic(f)
+    put(f, router, 'lstx-gpios', [f'{cell:x}' for cell in (provider, pin, flags)])
+    put(f, gpio, 'gpio-reserved-ranges', [f'{cell:x}' for cell in (start, count)])
+
+
+def generic_without_phy(f):
+    generic(f)
+    subprocess.run(['fdtput', '-d', str(f), interface, 'apple,phy'], check=True)
+
+
+def wrong_phy(f):
+    generic(f)
+    put(f, interface, 'apple,phy', [next(h for h in members if h != phy_handle)])
+
+
+assert_activation(case('generic', 'allow', mutate=generic, chip='8103'), adt)
+case('missing-phy-reference', 'allow', -1, mutate=generic_without_phy)
+case('wrong-phy-reference', 'allow', -1, mutate=wrong_phy)
+case('unreserved-pin', 'allow', -1, mutate=lambda f: pin_case(f, 69))
+case('range-wrap', 'allow', -1, mutate=lambda f: pin_case(f, 0xffffffff, 0xfffffff0, 17))
+for pin in (70, 72, 84):
+    assert_activation(case(f'pin-{pin}', 'allow', mutate=lambda f: pin_case(f, pin)), adt)
+assert_activation(case('last-u32-pin', 'allow',
+                       mutate=lambda f: pin_case(f, 0xffffffff, 0xfffffff0, 16)), adt)
 case('empty-list', 'allow', -1, mutate=lambda f: put(f, interface, prop, []))
 case('bad-phandle', 'allow', -1, mutate=lambda f: put(f, interface, prop, ['0', *members[1:]]))
 case('duplicate-phandle', 'allow', -1, mutate=lambda f: put(f, interface, prop, [members[1], *members[1:]]))

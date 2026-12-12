@@ -17020,21 +17020,15 @@ int kboot_finalize_atc0(bool usb_stopped, bool debug_reserved)
 {
     void *fdt = (void *)next_stage.args[0];
     int size = dt && fdt == dt ? dt_bufsize : kboot_hibernate_handoff_size(fdt);
-    if (!next_stage.entry || !size || chip_id != T6050 ||
-        fdt_node_check_compatible(fdt, 0, "apple,j714s"))
+    if (!next_stage.entry || !size || fdt_path_offset(fdt, "/firmware/atc0-handoff") < 0)
         return 0;
-    int handoff = fdt_path_offset(fdt, "/firmware/atc0-handoff");
-    if (handoff < 0 || fdt_node_check_compatible(fdt, handoff, "apple,j714s-atc0-handoff"))
-        return 0;
-    if (!fdt_getprop(fdt, handoff, "apple,devices", NULL))
-        return -1;
 
     const struct usb_dwc3_dma_range *ranges;
     bool overflow;
     size_t retained = usb_dwc3_retained(&ranges, &overflow);
-    bool safe = usb_stopped && !debug_reserved && !kboot_atc0_reserved() && !retained &&
-                !overflow && usb_atc0_quiescent();
-    int ret = kboot_handoff_atc0(fdt, size, safe);
+    bool may_probe =
+        usb_stopped && !debug_reserved && !kboot_atc0_reserved() && !retained && !overflow;
+    int ret = kboot_handoff_atc0(fdt, size, may_probe ? usb_atc0_quiescent : NULL);
     if (ret < 0)
         return ret;
     dc_cvac_range(fdt, fdt_totalsize(fdt));

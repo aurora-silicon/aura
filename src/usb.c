@@ -564,9 +564,9 @@ bool usb_atc0_quiescent(void)
 {
     struct usb_t6050_regs regs;
 
-    if (chip_id != T6050 || !adt_is_compatible(adt, 0, "J714sAP") || usb_atc0_used())
-        return false;
-    if (usb_t6050_get_regs(&regs) || pmgr_adt_is_powered("/arm-io/atc-phy0") != 1 ||
+    /* Validate the PHY, DRD and DART layout and port association before any device reads. */
+    if (usb_atc0_used() || usb_t6050_get_regs(&regs) ||
+        pmgr_adt_is_powered("/arm-io/atc-phy0") != 1 ||
         pmgr_adt_is_powered("/arm-io/usb-drd0") != 1)
         return false;
     if (!(read32(regs.pipe + PIPEHANDLER_AON_GEN) & PIPEHANDLER_AON_GEN_DWC3_RESET_N))

@@ -1823,17 +1823,18 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
  * per-machine PHY calibration. Publish only a complete, late handoff. The
  * shared AOP GPIO provider stays on; release just the router's LSTX pin.
  */
-int kboot_handoff_atc0(void *dt, int capacity, bool safe)
+int kboot_handoff_atc0(void *dt, int capacity, bool (*quiescent)(void))
 {
     fdt32_t handles[32], gpio_ranges[34];
     int len, count, phy = -1, router = -1, pinctrl, gpio_len = 0;
     u32 phy_handle = 0, gpio_handle;
     bool covered = false;
 
-    if (chip_id != T6050 || fdt_node_check_compatible(dt, 0, "apple,j714s"))
-        return 0;
     int handoff = fdt_path_offset(dt, "/firmware/atc0-handoff");
-    if (handoff < 0 || fdt_node_check_compatible(dt, handoff, "apple,j714s-atc0-handoff"))
+    if (handoff < 0)
+        return 0;
+    bool generic = !fdt_node_check_compatible(dt, handoff, "apple,atc-handoff");
+    if (!generic && fdt_node_check_compatible(dt, handoff, "apple,j714s-atc0-handoff"))
         return 0;
     const fdt32_t *group = fdt_getprop(dt, handoff, "apple,devices", &len);
     if (!group || len <= 0 || len % 4 || len > (int)sizeof(handles))
@@ -1843,8 +1844,10 @@ int kboot_handoff_atc0(void *dt, int capacity, bool safe)
     for (int i = 0; i < count; i++) {
         u32 handle = fdt32_to_cpu(handles[i]);
         int node = fdt_node_offset_by_phandle(dt, handle), slen;
+        if (node < 0)
+            return -1;
         const char *status = fdt_getprop(dt, node, "status", &slen);
-        if (node < 0 || !status || slen != 9 || memcmp(status, "disabled", 9))
+        if (!status || slen != 9 || memcmp(status, "disabled", 9))
             return -1;
         for (int j = 0; j < i; j++)
             if (handles[j] == handles[i])
@@ -1864,30 +1867,38 @@ int kboot_handoff_atc0(void *dt, int capacity, bool safe)
     }
     if (phy < 0 || router < 0)
         return -1;
-    const fdt32_t *gpio = fdt_getprop(dt, router, "lstx-gpios", &len);
-    if (!gpio || len != 12 || fdt32_to_cpu(gpio[1]) != 77)
+    /* The first binding named the group only. The generic one names its PHY too. */
+    const fdt32_t *owner = fdt_getprop(dt, handoff, "apple,phy", &len);
+    if (owner ? (len != 4 || fdt32_ld(owner) != phy_handle) : generic)
         return -1;
-    gpio_handle = fdt32_to_cpu(gpio[0]);
+    const fdt32_t *gpio = fdt_getprop(dt, router, "lstx-gpios", &len);
+    if (!gpio || len != 12)
+        return -1;
+    gpio_handle = fdt32_ld(gpio);
+    /* Keep the exclusive end representable even for the last u32 pin. */
+    u64 pin = fdt32_ld(gpio + 1);
     pinctrl = fdt_node_offset_by_phandle(dt, gpio_handle);
+    if (pinctrl < 0)
+        return -1;
     const fdt32_t *reserved = fdt_getprop(dt, pinctrl, "gpio-reserved-ranges", &len);
-    if (pinctrl < 0 || !reserved || len <= 0 || len % 8 || len > 16 * 8)
+    if (!reserved || len <= 0 || len % 8 || len > 16 * 8)
         return -1;
     for (int i = 0; i < len / 4; i += 2) {
         u32 start = fdt32_to_cpu(reserved[i]), size = fdt32_to_cpu(reserved[i + 1]);
         u64 end = (u64)start + size;
         if (!size || end > 0x100000000ULL)
             return -1;
-        if (start <= 77 && end > 77) {
+        if (start <= pin && end > pin) {
             if (covered)
                 return -1;
             covered = true;
-            if (start < 77) {
+            if (start < pin) {
                 gpio_ranges[gpio_len++] = cpu_to_fdt32(start);
-                gpio_ranges[gpio_len++] = cpu_to_fdt32(77 - start);
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(pin - start);
             }
-            if (end > 78) {
-                gpio_ranges[gpio_len++] = cpu_to_fdt32(78);
-                gpio_ranges[gpio_len++] = cpu_to_fdt32(end - 78);
+            if (end > pin + 1) {
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(pin + 1);
+                gpio_ranges[gpio_len++] = cpu_to_fdt32(end - (pin + 1));
             }
         } else {
             gpio_ranges[gpio_len++] = reserved[i];
@@ -1896,7 +1907,8 @@ int kboot_handoff_atc0(void *dt, int capacity, bool safe)
     }
     if (!covered)
         return -1;
-    if (!safe) {
+    /* Never inspect hardware for a malformed group or a port still reserved by its producer. */
+    if (!quiescent || !quiescent()) {
         printf("FDT: ATC0 reserved for producer/debug ownership\n");
         return 0;
     }

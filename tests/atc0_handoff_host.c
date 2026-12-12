@@ -268,6 +268,14 @@ static void *slurp(const char *path, size_t *len)
     return buf;
 }
 
+static unsigned probes;
+
+static bool quiescent(void)
+{
+    probes++;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     size_t alen, dlen;
@@ -305,16 +313,16 @@ int main(int argc, char **argv)
     free(before_path);
     bool allow = argc > 6 && strcmp(argv[6], "deny");
     host_fail_malloc = argc > 6 && !strcmp(argv[6], "alloc-fail");
-    ret = kboot_handoff_atc0(dt, cap, allow);
+    ret = kboot_handoff_atc0(dt, cap, allow ? quiescent : NULL);
     int expected = argc > 7 ? strtol(argv[7], NULL, 0) : 0;
     printf("kboot_handoff_atc0: %d (expected %d)\n", ret, expected);
     CHECK(ret == expected);
     int handoff = fdt_path_offset(dt, "/firmware/atc0-handoff");
-    bool expected_activation =
-        chip_id == 0x6050 && !fdt_node_check_compatible(dt, 0, "apple,j714s") && handoff >= 0 &&
-        !fdt_node_check_compatible(dt, handoff, "apple,j714s-atc0-handoff") &&
-        fdt_getprop(dt, handoff, "apple,devices", NULL);
-    if (!allow || ret || !expected_activation)
+    bool supported =
+        handoff >= 0 && (!fdt_node_check_compatible(dt, handoff, "apple,atc-handoff") ||
+                         !fdt_node_check_compatible(dt, handoff, "apple,j714s-atc0-handoff"));
+    CHECK(probes == (unsigned)(allow && supported && ret >= 0));
+    if (!allow || ret || !supported)
         CHECK(!memcmp(before, dt, cap));
     free(before);
     int phy0 = fdt_path_offset(dt, "/soc@200000000/phy@2a3000000");
@@ -322,7 +330,8 @@ int main(int argc, char **argv)
         before = malloc(cap);
         CHECK(before);
         memcpy(before, dt, cap);
-        CHECK(kboot_handoff_atc0(dt, cap, true) < 0);
+        CHECK(kboot_handoff_atc0(dt, cap, quiescent) < 0);
+        CHECK(probes == 1);
         CHECK(!memcmp(before, dt, cap));
         free(before);
     }

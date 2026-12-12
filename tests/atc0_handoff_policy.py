@@ -37,10 +37,8 @@ prefix = r'''
 typedef unsigned long u64;
 struct usb_dwc3_dma_range { unsigned long base, size; };
 static bool debug, console, configured, used, host, overflow;
-static bool idle=true, contract=true, compatible=true, interface=true, interface_compatible=true;
+static bool idle=true, interface=true;
 static unsigned probes;
-static unsigned chip_id=0x6050;
-#define T6050 0x6050
 static size_t retained;
 static void *dt = (void *)0x1000;
 static int dt_bufsize = 65536;
@@ -56,15 +54,13 @@ static bool usb_atc0_quiescent(void) { probes++; return idle; }
 static bool dockchannel_uart_host_seen(void) { return host; }
 static int kboot_hibernate_handoff_size(const void *p) { return p == (void *)0x3000 ? 32768 : 0; }
 static size_t usb_dwc3_retained(const struct usb_dwc3_dma_range **p, bool *o) { *p = NULL; *o = overflow; return retained; }
-static int kboot_handoff_atc0(void *p, int size, bool safe) {
+static int kboot_handoff_atc0(void *p, int size, bool (*quiescent)(void)) {
     assert((p == dt && size == dt_bufsize) || (p == (void *)0x3000 && size == 32768));
-    calls++; allowed = safe; return helper_result;
+    calls++; allowed = quiescent && quiescent(); return helper_result;
 }
 static void dc_cvac_range(void *p, size_t len) { (void)p; assert(len > 0); }
 static int fdt_totalsize(const void *p) { (void)p; return 100; }
-static int fdt_node_check_compatible(const void *p, int n, const char *s) { (void)p; (void)n; (void)s; return n ? !interface_compatible : !compatible; }
 static int fdt_path_offset(const void *p, const char *s) { (void)p; (void)s; return interface ? 1 : -1; }
-static const void *fdt_getprop(const void *p, int n, const char *s, int *len) { (void)p; (void)n; (void)s; (void)len; return contract ? &contract : NULL; }
 #define sysop(x) ((void)0)
 '''
 cases = r'''
@@ -94,16 +90,7 @@ int main(void) {
     next_stage.entry=true; next_stage.args[0]=(uintptr_t)dt;
     interface=false; calls=probes=0;
     assert(!kboot_finalize_atc0(true, false) && !calls && !probes);
-    interface=true; contract=false;
-    assert(kboot_finalize_atc0(true, false) < 0 && !calls && !probes);
-    contract=true; interface_compatible=false;
-    assert(!kboot_finalize_atc0(true, false) && !calls && !probes);
-    interface_compatible=true;
-    contract=true; compatible=false;
-    assert(!kboot_finalize_atc0(true, false) && !calls && !probes);
-    compatible=true; chip_id=0x8103;
-    assert(!kboot_finalize_atc0(true, false) && !calls && !probes);
-    chip_id=T6050; helper_result=-1;
+    interface=true; helper_result=-1;
     assert(kboot_finalize_atc0(true, false) < 0);
     printf("PASS: %u production policy combinations + kernel/hibernate identity and failure gates\n", count);
 }
