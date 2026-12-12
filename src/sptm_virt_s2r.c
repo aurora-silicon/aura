@@ -2316,7 +2316,7 @@ static void s2r_usb_ring_drain(void)
     }
     u64 off = rp % S2R_USB_RING_BYTES;
     u64 n = min(min(wp - rp, S2R_USB_RING_BYTES - off), 4096UL);
-    ssize_t w = iodev_write(IODEV_USB_VUART, s2r_usb_ring + off, n);
+    ssize_t w = iodev_write_nonblocking(IODEV_USB_VUART, s2r_usb_ring + off, n);
     s2r_usb_ring_rp = rp + (w > 0 ? w : 0);
 }
 
