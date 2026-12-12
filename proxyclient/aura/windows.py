@@ -196,6 +196,7 @@ UNIFIED_DISPLAY_PROFILES = {
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
     "j804-v1": {"chip_id": 0x8152, "board_id": 0x22, "model": "Mac18,1"},
+    "j514s-v1": {"chip_id": 0x6030, "board_id": 0x04, "model": "Mac15,6"},
 }
 T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
 AURA_HEAP_RESERVE = 128 * 1024 * 1024

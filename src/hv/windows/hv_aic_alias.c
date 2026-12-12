@@ -412,8 +412,8 @@ static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
     {937, 937},  /* dart-mtp: MTP DART fault (< 1020 identity) */
     {509, 509},  /* nub-spmi-a0: Type-C ACE3 HPM0/HPM1 (< 1020 identity) */
     {511, 511},  /* nub-spmi-a1: Type-C ACE3 HPM2 (< 1020 identity) */
-    {591, 591},  /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
-    {818, 818},  /* sgx: GPU ASC (< 1020 identity) */
+    {592, 592},  /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
+    {835, 835},  /* gfx-asc: G15S GPU ASC recv-not-empty (< 1020 identity) */
 };
 
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
