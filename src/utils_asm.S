@@ -185,10 +185,18 @@ smp_kernel_park:
     mov x1, #1
     str x1, [x19, #8]
     dsb sy
-1:  wfe
-    ldr x4, [x19]
-    cbz x4, 1b
-    dsb sy
+    b .Lsmp_kernel_park_loop
+.globl smp_kernel_park_wait
+.type smp_kernel_park_wait, @function
+smp_kernel_park_wait:
+    msr daifset, #15
+    mov x19, x0
+.Lsmp_kernel_park_loop:
+1:  ldr x4, [x19]
+    cbnz x4, 2f
+    wfe
+    b 1b
+2:  dsb sy
     isb
     mov x0, xzr
     mov x1, xzr
