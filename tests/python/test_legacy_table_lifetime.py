@@ -636,6 +636,7 @@ int main(void) {
       CHECK(c_iovad_shutdown == 0, "dcp.owned.no_iovad_shutdown");
       CHECK(c_rtkit_free == 0, "dcp.owned.no_rtkit_free");
       CHECK(c_rtkit_quiesce == 0, "dcp.owned.no_quiesce");
+      CHECK(!dcp_init_quiesced, "dcp.owned.not_marked_quiesced");
       CHECK(c_free_dcp == 0, "dcp.owned.no_free_dcp");
       CHECK(c_afk_shutdown == 0, "dcp.owned.no_afk_shutdown"); }
 
