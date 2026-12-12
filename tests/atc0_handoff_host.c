@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "adt.h"
+#include "boot_options.h"
 #include "kboot_atc.h"
 #include "utils.h"
 
@@ -38,6 +39,17 @@ static u32 adt_size;
             abort();                                                                               \
         }                                                                                          \
     } while (0)
+
+/* The normal-boot fixture leaves debug ownership to the explicit admission input. */
+bool aura_debug_enabled(void)
+{
+    return false;
+}
+
+bool aura_console_enabled(void)
+{
+    return false;
+}
 
 void host_mmio(u64 addr)
 {

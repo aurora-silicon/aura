@@ -10,7 +10,7 @@ def test_j713_dapf_power_admission(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     text = (repo / "src/dapf.c").read_text()
     start = text.index("static int dapf_init_j713(")
-    production = text[start:text.index("int dapf_init_fdt(", start)]
+    production = text[start:text.index("static int dapf_init_entries(", start)]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>

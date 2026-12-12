@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,18 +9,36 @@
 
 #define MAX_PSTATES        16
 #define G15_MAX_CLUSTERS   2
+#define G15_PS_MAX_MV      1500
 #define G15_SGX_ID_VERSION 0xd04000
 #define G15_SGX_CORE_MASK  0xe01500
 #define G15_SGX_ID_COUNTS_1 0xd04010
 #define G15_SGX_ID_COUNTS_2 0xd04014
 #define T8122              0x8122
+#define GPU26_ERR_FATAL    (-2)
 #define bail(...)                                                                                  \
     do {                                                                                           \
         printf(__VA_ARGS__);                                                                       \
         return -1;                                                                                 \
     } while (0)
 
+struct fw_version_info;
+
 /* SOURCE STRUCTS */
+
+struct t6031_closure {
+    int unused;
+};
+static int t6031_closure_get(const char *path, struct t6031_closure *closure)
+{
+    assert(0);
+    return -1;
+}
+static int t6031_closure_restore(const struct t6031_closure *closure)
+{
+    assert(0);
+    return -1;
+}
 
 struct g15_power_values {
     u32 unused;
@@ -153,17 +171,20 @@ static int stub_read_leak(const struct g15_soc *soc, float *leak)
     return 0;
 }
 static const struct g15_soc g15_soc_t8122_standin = {
-    .chip = T8122,
+    /* Calibration must work from the descriptor without a firmware lookup chip ID. */
     .name = "T8122",
     .gpu_name = "G15G",
     .compatible = "apple,agx-t8122",
-    .optin = "asahi,t8122-gpu",
+    .optin = "aurora,t8122-gpu",
     .id_gen = 7,
     .id_variant = 2,
     .dies = 1,
     .mask2_bits = 32,
     .power_closure = true,
+    .publish_powered_identity = true,
+    .power_props = true,
     .read_leak = stub_read_leak,
+    .calc_power = calc_power_t8122_standin,
 };
 
 /* SOURCE FUNCTIONS */
@@ -200,9 +221,9 @@ static void make_dt(char *dt, const char *intent, bool with_opps, bool preexisti
     int chosen = fdt_add_subnode(dt, 0, "chosen");
     assert(chosen >= 0);
     if (intent)
-        assert(!fdt_setprop_string(dt, chosen, "asahi,t8122-gpu", intent));
+        assert(!fdt_setprop_string(dt, chosen, "aurora,t8122-gpu", intent));
     if (preexisting_identity) {
-        int node = fdt_add_subnode(dt, chosen, "asahi,t8122-gpu-powered-identity");
+        int node = fdt_add_subnode(dt, chosen, "aurora,t8122-gpu-powered-identity");
         assert(node >= 0);
         assert(!fdt_setprop_u32(dt, node, "schema-version", 1));
     }
@@ -233,7 +254,7 @@ static void make_dt(char *dt, const char *intent, bool with_opps, bool preexisti
 
 static u32 identity_prop(void *dt, const char *name)
 {
-    int node = fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity");
+    int node = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
     assert(node >= 0);
     int len;
     const fdt32_t *v = fdt_getprop(dt, node, name, &len);
@@ -243,7 +264,7 @@ static u32 identity_prop(void *dt, const char *name)
 
 static void expect_rollback(char *dt, char *before, int size)
 {
-    assert(fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity") < 0 ||
+    assert(fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity") < 0 ||
            identity_prop(dt, "probe-result") != T8122_ID_PASS);
     assert(!memcmp(dt, before, size));
 }
@@ -280,7 +301,7 @@ int main(void)
         assert(t8122_fdt_transaction(dt, calibrate_txn, NULL));
         assert(late_failure_seen);
         expect_rollback(dt, before, size);
-        assert(fdt_path_offset(dt, "/chosen/asahi,t8122-gpu-powered-identity") ==
+        assert(fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity") ==
                -FDT_ERR_NOTFOUND);
         int gpu = fdt_path_offset(dt, "gpu");
         assert(gpu >= 0);
