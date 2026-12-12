@@ -56,12 +56,12 @@ static const struct bl_case bl_cases[] = {
     {"j616c-backlight-600", "J616C 26.6.2 reads /backlight 600 nits into panel"},
     {"j616c-27-2-backlight-600", "J616C 27.2 reads /backlight 600 nits into panel"},
     {"j616s-backlight-600", "J616s (T6040) reads /backlight 600 nits into panel"},
-    {"backlight-precedence", "/backlight wins over /backlight-override when both are valid"},
+    {"both-valid", "Stage 1 keeps the override and ESP Stage 2 prefers the SDR ceiling"},
+    {"override-invalid", "out-of-range override with valid normal value"},
+    {"override-bad-len", "truncated override with valid normal value"},
     {"backlight-node-no-prop", "/backlight without property falls back to /backlight-override"},
-    {"backlight-invalid-fallback",
-     "invalid /backlight falls back to /backlight-override"},
-    {"backlight-bad-len-fallback",
-     "truncated /backlight falls back to /backlight-override"},
+    {"backlight-invalid-fallback", "invalid /backlight falls back to /backlight-override"},
+    {"backlight-bad-len-fallback", "truncated /backlight falls back to /backlight-override"},
     {"preexisting-dt-preserved", "pre-existing panel apple,max-brightness is kept untouched"},
     {"absent-adt-prop", "absent /backlight leaves panel without apple,max-brightness"},
     {"zero-nits", "0 nits (0x00000000) is ignored without failing handoff"},
@@ -125,11 +125,23 @@ int main(int argc, char **argv)
         prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
         want_prop = true;
         want_nits = 600;
-    } else if (is(s, "backlight-precedence")) {
+    } else if (is(s, "both-valid") || is(s, "override-invalid") || is(s, "override-bad-len")) {
         prop_u32("/backlight", "user-accessible-max-nits", 600u << 16);
-        prop_u32("/backlight-override", "user-accessible-max-nits", 1000u << 16);
+        if (is(s, "override-bad-len")) {
+            u16 short_val = 600;
+            prop_set("/backlight-override", "user-accessible-max-nits", &short_val,
+                     sizeof(short_val));
+        } else {
+            u32 nits = is(s, "both-valid") ? 1000 : 10001;
+            prop_u32("/backlight-override", "user-accessible-max-nits", nits << 16);
+        }
+#ifdef ESP_STAGE2
         want_prop = true;
         want_nits = 600;
+#else
+        want_prop = is(s, "both-valid");
+        want_nits = 1000;
+#endif
     } else if (is(s, "backlight-node-no-prop")) {
         prop_u32("/backlight", "other-prop", 1);
         prop_u32("/backlight-override", "user-accessible-max-nits", 1000u << 16);

@@ -733,21 +733,33 @@ static int dcp6_adt_u32(int node, const char *name, u32 *val)
 }
 
 /*
- * Prefer the normal SDR slider ceiling. Fall back to the override if the normal
- * node has no usable 16.16 fixed-point value.
+ * Panel user-accessible SDR maximum in nits (16.16 fixed point in ADT /backlight-override or
+ * /backlight), or 0 when absent or out of range (1..10000). Stage 1 keeps override precedence,
+ * including refusal of malformed overrides.
  */
 static u32 dcp6_adt_max_nits(void)
 {
-    static const char *const paths[] = {"/backlight", "/backlight-override"};
+#ifdef ESP_STAGE2
+    /* Use the SDR slider ceiling when valid. Otherwise retain the existing override fallback. */
+    int panel = adt_path_offset(adt, "/backlight");
+    u32 fixed;
+    if (panel >= 0 && !dcp6_adt_u32(panel, "user-accessible-max-nits", &fixed)) {
+        u32 nits = fixed >> 16;
+        if (nits && nits <= 10000)
+            return nits;
+    }
+#endif
+    static const char *const paths[] = {"/backlight-override", "/backlight"};
 
     for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
         int bl = adt_path_offset(adt, paths[i]);
-        u32 val;
-        if (bl < 0 || dcp6_adt_u32(bl, "user-accessible-max-nits", &val))
+        if (bl < 0 || !adt_getprop(adt, bl, "user-accessible-max-nits", NULL))
             continue;
+        u32 val;
+        if (dcp6_adt_u32(bl, "user-accessible-max-nits", &val))
+            return 0;
         u32 nits = val >> 16;
-        if (nits && nits <= 10000)
-            return nits;
+        return nits && nits <= 10000 ? nits : 0;
     }
     return 0;
 }
