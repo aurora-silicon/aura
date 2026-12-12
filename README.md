@@ -31,7 +31,7 @@ need their own flags, and each overwrites `build/`:
 
 | Image | Flags |
 |---|---|
-| Stage 1 | `RELEASE=1 CHAINLOADING=1` |
+| Stage 1 | `RELEASE=1 CHAINLOADING=1` (includes DCP/display bring-up via `STAGE1_DISPLAY=1`, default on; pass `STAGE1_DISPLAY=0` for a headless Stage 1) |
 | ESP Stage 2 | `RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1` |
 
 Only an `ESP_STAGE2=1` image may be used as the ESP Stage 2;

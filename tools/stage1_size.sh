@@ -22,9 +22,11 @@ WARN=${WARN:-8192}
 # Built into the ESP Stage 2 only (ESP_STAGE2): a Stage 1 that links one of these fails, and so
 # does an ESP Stage 2 that does not.
 STAGE2_ONLY='dt_set_dcpext_handoff kboot_prepare_dt kboot_boot boot_storage_load rust_fill_gpu_initdata rust_usb4_router_uuid isp_init sio_setup_fwdata pcie_t6050_init hv_init dapf_init cpufreq_init j873_usb_prep XzDecode gxf_init'
+# Linked into Stage 1 with STAGE1_DISPLAY=1 (default) and omitted with STAGE1_DISPLAY=0.
+STAGE1_DISPLAY_SYMS='dcp_init atc_t8103_find_dp_port dptx_phy_init afk_init'
 status=0
 
-# check <name> <floor> <required> <stage1|esp-stage2> [make arguments...]
+# check <name> <floor> <required> <stage1|stage1-nodisplay|esp-stage2> [make arguments...]
 check() {
 	name=$1 floor=$2 required=$3 stage=$4
 	shift 4
@@ -36,6 +38,13 @@ check() {
 			syms="$syms --forbid $sym"
 		fi
 	done
+	if [ "$stage" = stage1 ]; then
+		syms="$syms --require dcp_init"
+	elif [ "$stage" = stage1-nodisplay ]; then
+		for sym in $STAGE1_DISPLAY_SYMS; do
+			syms="$syms --forbid $sym"
+		done
+	fi
 	$MAKE clean >/dev/null 2>&1
 	log=stage1-size-$name.log
 	if ! $MAKE -j"$JOBS" RELEASE=1 CHAINLOADING=1 "$@" >"$log" 2>&1; then
@@ -55,9 +64,11 @@ check() {
 	fi
 }
 
-# The Stage 1 that ships (dev flavour, no signature checks): fails below 4 KiB of headroom, and
-# warns below WARN.
+# The Stage 1 that ships (dev flavour, STAGE1_DISPLAY=1 default on, no signature checks): fails
+# below 4 KiB of headroom, and warns below WARN.
 check stage1 4096 yes stage1 "$@"
+# Optional headless Stage 1 (STAGE1_DISPLAY=0): adopts iBoot's framebuffer without DCP drivers.
+check stage1-nodisplay 4096 yes stage1-nodisplay "$@" STAGE1_DISPLAY=0
 # The secure flavour that aurora-secboot fills with the owner's key.
 # Built with the test key: only the size matters here (distributions build in a key of their own).
 check stage1-secure-audit 8192 yes stage1 "$@" SECBOOT=audit SECBOOT_FLAVOUR=secure SECBOOT_TEST_KEY=1
