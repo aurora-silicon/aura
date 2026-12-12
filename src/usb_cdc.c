@@ -17,10 +17,15 @@ static tps6598x_irq_state_t cdc_irq_state;
 static bool watchdog_armed;
 static bool carrier_owned;
 
+/*
+ * The chips whose CDC transition is the explicit USB2 one (hpm0 routes the AP's USB2 to USB0),
+ * on every board: T8142 and T8152 have no other. A board where a step does not work fails the
+ * transition at that step, reported, instead of having it refused up front: a J804 whose USB0 is
+ * already the proxy console (#285) fails at step 1; one whose hpm0 refuses the route, at step 5.
+ */
 static bool usb2_target(void)
 {
-    return ((chip_id == T8142 || chip_id == T8152) && board_id == 0x24) ||
-           usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
+    return chip_id == T8142 || chip_id == T8152 || usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
 }
 
 static bool cdc_usb2_hpm(char *path, void *unused)
