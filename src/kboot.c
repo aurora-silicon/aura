@@ -7521,7 +7521,8 @@ static int dt_t8140_reserve_data(const char *dcp_path, const char *nub_path, con
             seg[i].size >= pair[1] || seg[i].phys != pair[0] + pair[1] - seg[i].size)
             continue;
         if (tail) {
-            printf("FDT: T8140 %s/%s: %s has multiple tail segments ending ADT %s PA 0x%lx size 0x%lx\n",
+            printf("FDT: T8140 %s/%s: %s has multiple tail segments ending ADT %s PA 0x%lx size "
+                   "0x%lx\n",
                    dcp_path, name, nub_path, region_id, pair[0], pair[1]);
             return -1;
         }
