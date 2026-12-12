@@ -27,6 +27,7 @@ typedef int smc_dev_t;
 static void *adt;
 static int adt_path_offset(const void *a, const char *path) { return -1; }
 static const void *adt_get_property(const void *a, int node, const char *name) { return NULL; }
+static bool adt_is_compatible(const void *a, int node, const char *c) { return false; }
 static int adt_path_offset_trace(const void *a, const char *path, int *offsets) { return -1; }
 static const void *adt_getprop(const void *a, int node, const char *name, u32 *len) { return NULL; }
 static int adt_get_reg(const void *a, int *path, const char *prop, int idx, u64 *addr, u64 *size)
@@ -185,6 +186,9 @@ static void test_managed_streams(void *dt)
   assert(!fdt_setprop_u32(dt, host, "iommu-map-mask", 0xffff));
   assert(!fdt_setprop(dt, fdt_path_offset(dt, "/pcie"), "apple,managed-sids", cases[i].managed,
                       cases[i].count * sizeof(fdt32_t)));
+  /* The radio DART describes the same streams as the host (apple,pcie.yaml). */
+  assert(!fdt_setprop(dt, fdt_path_offset(dt, "/dart"), "apple,managed-sids", cases[i].managed,
+                      cases[i].count * sizeof(fdt32_t)));
   expected_sid = 16;
   check_admission(dt, cases[i].valid);
  }
@@ -194,8 +198,58 @@ static void test_managed_streams(void *dt)
  assert(!fdt_setprop(dt, fdt_path_offset(dt, "/pcie"), "iommu-map", map, sizeof(map)));
  assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/pcie"), "iommu-map-mask", 0xffff));
  assert(!fdt_setprop(dt, fdt_path_offset(dt, "/pcie"), "apple,managed-sids", "\0\0\0\1\0", 5));
+ assert(!fdt_setprop(dt, fdt_path_offset(dt, "/dart"), "apple,managed-sids", "\0\0\0\1\0", 5));
  expected_sid = 16;
  check_admission(dt, false);
+}
+/*
+ * J604: an SD card reader on the controller's third port, behind its own DART
+ * that carries no apple,managed-sids, with its own rail (gP19). It is an ordinary
+ * port: the radio is still prepared and bypassed, and the reader's rail and DART
+ * are left alone. A DART that claims managed streams is no ordinary port, and a
+ * port whose mapping cannot be resolved is not taken for one.
+ */
+static void setup_sd(void *dt, int variant)
+{
+ fdt32_t managed[] = {cpu_to_fdt32(1), cpu_to_fdt32(2)};
+ setup(dt, true, 0);
+ int host = fdt_path_offset(dt, "/pcie");
+ fdt32_t map[] = {cpu_to_fdt32(0x100), cpu_to_fdt32(2), cpu_to_fdt32(1), cpu_to_fdt32(2),
+                  cpu_to_fdt32(0x200), cpu_to_fdt32(4), cpu_to_fdt32(1), cpu_to_fdt32(1)};
+ assert(!fdt_setprop(dt, host, "iommu-map", map, variant == 2 ? sizeof(map) / 2 : sizeof(map)));
+ assert(!fdt_setprop_u32(dt, host, "iommu-map-mask", 0xffff));
+ assert(!fdt_setprop(dt, host, "apple,managed-sids", managed, sizeof(managed)));
+ assert(!fdt_setprop(dt, fdt_path_offset(dt, "/dart"), "apple,managed-sids", managed,
+                     sizeof(managed)));
+ int dart = fdt_add_subnode(dt, 0, "dart2");
+ assert(dart >= 0 && !fdt_setprop_string(dt, dart, "compatible", "apple,t8132-dart"));
+ assert(!fdt_setprop_u32(dt, dart, "phandle", 4));
+ assert(!fdt_setprop_u32(dt, dart, "#iommu-cells", 1));
+ if (variant == 1)
+  assert(!fdt_setprop(dt, dart, "apple,managed-sids", managed, sizeof(managed)));
+ int port = fdt_add_subnode(dt, fdt_path_offset(dt, "/pcie"), "port2");
+ fdt32_t pwren[] = {cpu_to_fdt32(3), cpu_to_fdt32(0x19), 0};
+ assert(port >= 0 && !fdt_setprop(dt, port, "pwren-gpios", pwren, sizeof(pwren)));
+ int endpoint = fdt_add_subnode(dt, port, "mmc");
+ fdt32_t reg[] = {cpu_to_fdt32(0x20000), 0, 0, 0, 0};
+ assert(endpoint >= 0 && !fdt_setprop(dt, endpoint, "reg", reg, sizeof(reg)));
+ expected_sid = 16;
+ writes = bypasses = 0;
+}
+static void test_ordinary_port(void *dt)
+{
+ setup_sd(dt, 0);
+ assert(pcie_prepare_fdt(dt) == 1);
+ assert(writes == 1 && last_key == 0x67503133); /* gP13 only, never gP19. */
+ assert(pcie_handoff_fdt(dt) == 1 && bypasses == 1); /* The radio's DART only. */
+ assert(fdt_getprop(dt, fdt_path_offset(dt, "/pcie/port2"), "pwren-gpios", NULL));
+ /* The same port behind a DART that claims managed streams is refused. */
+ setup_sd(dt, 1);
+ assert(pcie_prepare_fdt(dt) < 0 && writes == 0);
+ /* Unresolvable: not ordinary, so handoff still refuses it. */
+ setup_sd(dt, 2);
+ assert(pcie_prepare_fdt(dt) == 1 && writes == 1);
+ assert(pcie_handoff_fdt(dt) < 0);
 }
 static void test_smc_failure_admission(void *dt)
 {
@@ -238,6 +292,7 @@ int main(void)
  }
  test_iommu_admission(blob);
  test_managed_streams(blob);
+ test_ordinary_port(blob);
  test_smc_failure_admission(blob);
  }
  return 0;

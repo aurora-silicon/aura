@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "adt.h"
 #include "dapf.h"
 #include "dart.h"
@@ -318,6 +320,7 @@ int isp_init(void)
                     selected_top = 0x1800000;
                     break;
                 case V13_5:
+                case V27_2: /* legacy layout; segment end fits the 13.5 ceiling */
                     selected_top = 0x1000000;
                     break;
                 default:
@@ -332,6 +335,9 @@ int isp_init(void)
                     break;
                 case V13_5:
                 case V13_6_1:
+#ifdef ESP_STAGE2
+                case V27_2:
+#endif
                     selected_top = 0xf00000;
                     break;
                 default:
@@ -343,6 +349,9 @@ int isp_init(void)
             switch (os_firmware.version) {
                 case V13_5:
                 case V13_6_1:
+#ifdef ESP_STAGE2
+                case V27_2:
+#endif
                     selected_top = 0xf00000;
                     break;
                 default:
@@ -354,6 +363,7 @@ int isp_init(void)
         case ISP_VER_T8122:
             switch (os_firmware.version) {
                 case V14_7:
+                case V27_2: /* T8122 and T603x alike; fits the 14.7 ceiling */
                     selected_top = 0x1000000;
                     break;
                 case V26_6_2:
@@ -370,7 +380,12 @@ int isp_init(void)
             }
             break;
         case ISP_VER_T8140:
-            if (!t8140 || os_firmware.version != V26_6_2) {
+#ifdef ESP_STAGE2
+            if (!t8140 ||
+                (firmware_os_components() != V26_6_2 && firmware_os_components() != V27_2)) {
+#else
+            if (!t8140 || firmware_os_components() != V26_6_2) {
+#endif
                 reason = "unsupported T8140 firmware or SoC";
                 goto out;
             }
@@ -442,7 +457,7 @@ heap:;
 out:
     if (err)
         printf("isp: disabled: revision 0x%x firmware %s aligned end 0x%lx: %s\n", ver_rev,
-               os_firmware.string ? os_firmware.string : "unknown", selected_iova, reason);
+               os_firmware.string[0] ? os_firmware.string : "unknown", selected_iova, reason);
     while (global_attempted) {
         unsigned int i = --global_attempted;
         uintptr_t addr = global_base + isp_t8140_domains[i].offset;

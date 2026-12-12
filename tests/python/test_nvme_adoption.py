@@ -21,12 +21,14 @@ def test_adopted_queue_lifetime(tmp_path):
     qregs = source[source.index("static u64 nvme_qreg(u32 reg)"):source.index("static void nvme_log_entry_state")]
     # The post-M4 power off and power on around a stage's use of ANS.
     power = source[source.index("/* The ADT describes a post-M4 ANS"):source.index("/* A write or flush, timed:")]
-    init = source[source.index("bool nvme_init(void)"):source.index("void nvme_ensure_shutdown(void)")]
+    # nvme_init(), with the handshake with an ANS running from iBoot just before it.
+    init = source[source.index("/* Nothing at all arrives in ANS's mailbox"):source.index("void nvme_ensure_shutdown(void)")]
     # The M1-M3 sleep-and-reset helper that every legacy power-down goes through.
     sleep_reset = source[source.index("static bool nvme_ans_sleep_and_reset(void)"):
                          source.index("static bool nvme_exec_command(")]
+    # The handoff and the SART entries it reports to the next stage.
     shutdown = source[source.index("bool nvme_shutdown(void)"):
-                      source.index("int nvme_sart_entries(")]
+                      source.index("bool nvme_set_sart_var(")]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -43,6 +45,7 @@ typedef int rtkit_dev_t;
 typedef int sart_dev_t;
 struct sart_entry { u8 index, flags; u64 paddr, size; };
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define static_assert _Static_assert
 #define BIT(n) (1ULL << (n))
 #define GENMASK(h, l) ((BIT((h) + 1) - 1) & ~(BIT(l) - 1))
@@ -166,9 +169,12 @@ static int sart_get_entries(sart_dev_t *s, struct sart_entry *e, int max) { retu
 static bool sart_set_entries(sart_dev_t *s, const struct sart_entry *e, int n) { return true; }
 static sart_dev_t *sart_init(const char *path) { return &sart; }
 static void sart_free(sart_dev_t *s) {}
+static void sart_release(sart_dev_t *s) {}
 static rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *a, void *d, void *i,
                               sart_dev_t *s, bool sram) { return &rtkit; }
 static bool rtkit_boot(rtkit_dev_t *r) { boots++; started = failure != 8; return failure != 8; }
+/* Post-M4 iBoot sessions: failure 8 is a firmware that answered and then failed, never restarted. */
+static bool rtkit_boot_bounded(rtkit_dev_t *r, u32 t) { assert(t); return rtkit_boot(r); }
 /* M1-M3 power-down order, one letter per step: S sleep acked, F sleep failed, X stop, R reset. */
 static char events[64];
 static bool sleep_fails;
@@ -176,9 +182,26 @@ static void event(char c) { size_t n = strlen(events); if (n + 1 < sizeof(events
 static bool rtkit_sleep(rtkit_dev_t *r) { event(sleep_fails ? 'F' : 'S'); return !sleep_fails; }
 static void rtkit_stop(rtkit_dev_t *r) { event('X'); }
 static void asc_cpu_stop(asc_dev_t *a) { event('X'); }
+/* An empty receive mailbox (nothing stale to drop before the run bit), CPU in its reset state. */
+struct asc_message { u64 msg0; u32 msg1; };
+static void asc_i2a_enable(asc_dev_t *a, bool on) {}
+static bool asc_recv(asc_dev_t *a, struct asc_message *m) { return false; }
+static u32 asc_cpu_status(asc_dev_t *a) { return 0x6a; }
 static bool rtkit_quiesce(rtkit_dev_t *r) { assert(r); quiesces++; return true; }
 static void rtkit_free(rtkit_dev_t *r) {}
 static void pmgr_reset(u8 die, const char *name) { resets++; event('R'); }
+/* The post-M4 start from off always works here (rtkit_boot_warm()), so it is never retried. */
+static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { return false; }
+static int pmgr_reset_held(u8 die, const char *name) { assert(0); return -1; }
+static bool rtkit_boot_timed(rtkit_dev_t *r, u32 t) { assert(0); return false; }
+static bool rtkit_no_hello(const rtkit_dev_t *r) { assert(failure == 8); return false; }
+static bool rtkit_silent_after_power_wait(rtkit_dev_t *r) { assert(failure == 8); return false; }
+/* No warm start crashes here (the crash case is test_rtkit_boot_firmware.py's). */
+static bool rtkit_crashed_in_warm_start(const rtkit_dev_t *r) { return false; }
+static bool rtkit_can_recv(rtkit_dev_t *r) { assert(0); return false; }
+/* Only the grace before a reset of a running ANS waits on time, and no case here reaches it. */
+static u64 timeout_calculate(u32 usec) { assert(0); return 0; }
+static bool timeout_expired(u64 t) { assert(0); return true; }
 static int poll32(u64 a, u32 mask, u32 value, unsigned timeout) { return 0; }
 static bool nvme_ctrl_disable(void)
 { disable_calls++; return failure != 2 && !(shutdown_fault == 4 && disable_calls == 2); }
@@ -208,6 +231,76 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     failure = atoi(argv[1]);
+    if (failure >= 33) {
+        /*
+         * Post-M4 handoffs, modelled with ANS's power.
+         * 33 (T8132): the earlier stage powered ANS off and passed its SART entries (nvme.sart=, a
+         * 1.0.0b11 to 1.0.0b13.1 Stage 1), so this stage starts it from off, warm, and hands it
+         * on powered off again with its entries kept.
+         * 34 (T8132): an earlier stage handed its session on live (a stage built with #305). T8132
+         * no longer hands a live session to another aura stage: the next stage's PCIe init
+         * faults on a live ANS (J713, aura#406 console), so the session is cycled from off and
+         * goes on powered off, never live.
+         * 35 (T6040): an adopted live session is handed on live, and the SART entries this stage
+         * reports never say "off" for it, even with stale entries from an earlier power-off
+         * (J713: nvme.sart= beside a live session faulted the next stage's ANS power-on).
+         * 36 (T6040): as 35, asked before the handoff, the way chainload_load() builds nvme.sart=
+         * after nvme_init() and before nvme_shutdown(): no entries and not "off" there either.
+         */
+        bool t6040 = failure == 35 || failure == 36;
+        bool asked_before = failure == 36;
+        chip_id = t6040 ? T6040 : T8132;
+        model_power = true;
+        bool arrived_off = failure == 33;
+        earlier_session = !arrived_off;
+        failure = 0;
+        if (arrived_off) {
+            nvme_sart_saved_cnt = 1;
+            cpu_off = true;
+        }
+        assert(nvme_init());
+        if (arrived_off)
+            assert(boots == 0 && warm_boots == 1 && !ans_offs && !cpu_off);
+        else if (t6040)
+            assert(boots == 0 && !warm_boots && !ans_offs && !nvme_rtkit);
+        else
+            /* Not adopted: the earlier stage's session is stopped and started from off. */
+            assert(boots == 0 && ans_offs == 1 && warm_boots == 1 && !cpu_off);
+        if (t6040)
+            nvme_sart_saved_cnt = 1;
+        if (asked_before) {
+            struct sart_entry e[4];
+            bool off = true;
+            assert(nvme_sart_entries(e, 4, &off) == 0 && !off);
+            assert(nvme_sart_var() == NULL);
+        }
+        assert(nvme_shutdown());
+        assert(!nvme_initialized && !nvme_reboot_required);
+        if (t6040) {
+            assert(!ans_offs && !cpu_off && queue_frees == 0 && cleared_ioq == 2);
+            struct sart_entry e[4];
+            bool off = true;
+            assert(nvme_sart_entries(e, 4, &off) == 0 && !off);
+            assert(nvme_sart_var() == NULL);
+        } else {
+            /* Powered off at the handoff: once here, after the cycle at nvme_init() for 34. */
+            int offs = arrived_off ? 1 : 2;
+            assert(ans_offs == offs && cpu_off && queue_frees == 2);
+            /*
+             * Each power off follows a normal shutdown, though this stage only read: without it
+             * the firmware's idle can find commands still open and crash (J773g, 1.0.0b13).
+             */
+            assert(shutdown_calls == offs);
+            /* The next owner starts it from off again with the entries kept. */
+            assert(nvme_init());
+            assert(boots == 0 && !cpu_off);
+            assert(nvme_shutdown());
+            assert(ans_offs == offs + 1 && cpu_off && shutdown_calls == offs + 1);
+        }
+        for (unsigned i = 0; i < allocated; i++)
+            free(allocations[i]);
+        return 0;
+    }
     if (failure >= 30) {
         /* T8142: ANS is cycled through its storage gates (pcie_ans_power_off()). */
         chip_id = T8142;
@@ -229,6 +322,8 @@ int main(int argc, char **argv)
             /* A next stage that doesn't service the mailbox: quiesced through an own instance. */
             assert(nvme_shutdown());
             assert(quiesces == 1 && !ans_offs && !nvme_initialized && !nvme_reboot_required);
+            /* Quiesce on a read-only stage stays unchanged (no normal shutdown). */
+            assert(shutdown_calls == 0);
             for (unsigned i = 0; i < allocated; i++)
                 free(allocations[i]);
             return 0;
@@ -289,8 +384,8 @@ int main(int argc, char **argv)
         int cleared = shutdown_fault == 3 || shutdown_fault == 4 ? 2 : 0;
         assert(cleared_ioq == cleared && publications == saved_publications + cleared);
         assert(commands == (shutdown_fault == 1 ? 3 : shutdown_fault <= 4 ? 4 : 2));
-        /* A stage that only read disables the controller before the power off, with no shutdown. */
-        assert(shutdown_calls == 0);
+        /* A stage that only read still shuts the controller down normally before the power off. */
+        assert(shutdown_calls == (shutdown_fault == 3 || shutdown_fault == 4));
         assert(disable_calls == 1 + (shutdown_fault == 3 || shutdown_fault == 4));
         int saved_commands = commands, saved_disable = disable_calls;
         shutdown_fault = 0;
@@ -344,7 +439,10 @@ int main(int argc, char **argv)
         assert(nvme_initialized);
         assert(nvme_shutdown());
         assert(!nvme_initialized);
-        /* Powered off, post-M4 frees its queues too; only Linux's live handoff keeps them. */
+        /*
+         * Powered off, post-M4 frees its queues too, T8132 (23, 26) included. Only Linux's live
+         * handoff keeps them.
+         */
         assert(queue_frees == (failure == 9 ? 0 : 2));
         assert(resets == (legacy ? 2 : 0));
         /* A healthy shutdown still allows reinitialization. */
@@ -363,5 +461,5 @@ int main(int argc, char **argv)
          "-Wno-unused-variable", "-Wno-format", "-x", "c", "-", "-o", str(binary)],
         input=harness, text=True, check=True,
     )
-    for failure in range(33):
+    for failure in range(37):
         subprocess.run([str(binary), str(failure)], check=True)

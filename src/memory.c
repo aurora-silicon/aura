@@ -1,11 +1,18 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "memory.h"
 #include "adt.h"
 #include "assert.h"
 #include "cpu_regs.h"
+#include "ctxr_exec.h"
+#include "exception.h"
 #include "fb.h"
 #include "gxf.h"
+#ifdef ESP_STAGE2
+#include "heapblock.h"
+#endif
 #include "malloc.h"
 #include "mcc.h"
 #include "smp.h"
@@ -17,6 +24,8 @@
 #define PAGE_SIZE       get_page_size()
 #define CACHE_LINE_SIZE 64
 
+/* Keep the original boot-stage implementation outside the ESP image. */
+#ifndef ESP_STAGE2
 #define CACHE_RANGE_OP(func, op)                                                                   \
     void func(void *addr, size_t length)                                                           \
     {                                                                                              \
@@ -42,6 +51,69 @@ CACHE_RANGE_OP(dc_zva_range, "dc zva")
 CACHE_RANGE_OP(dc_cvac_range, "dc cvac")
 CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
 CACHE_RANGE_OP(dc_civac_range, "dc civac")
+#else
+#define CACHE_RANGE_OP(func, op)                                                                   \
+    void func(void *addr, size_t length)                                                           \
+    {                                                                                              \
+        if (!length)                                                                               \
+            return;                                                                                \
+        if (func == dc_civac_range && cpu_features->workaround_cyclone_cache) {                    \
+            reg_clr(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
+            sysop("isb");                                                                          \
+        }                                                                                          \
+        u64 start = (u64)addr;                                                                     \
+        u64 last =                                                                                 \
+            (start > UINT64_MAX - (u64)(length - 1)) ? UINT64_MAX : start + (u64)(length - 1);     \
+        u64 p = ALIGN_DOWN(start, (u64)CACHE_LINE_SIZE);                                           \
+        u64 last_line = ALIGN_DOWN(last, (u64)CACHE_LINE_SIZE);                                    \
+        for (;;) {                                                                                 \
+            cacheop(op, p);                                                                        \
+            if (p == last_line)                                                                    \
+                break;                                                                             \
+            p += CACHE_LINE_SIZE;                                                                  \
+        }                                                                                          \
+        if (func == dc_civac_range && cpu_features->workaround_cyclone_cache) {                    \
+            reg_set(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
+            sysop("isb");                                                                          \
+        }                                                                                          \
+    }
+
+CACHE_RANGE_OP(ic_ivau_range, "ic ivau")
+CACHE_RANGE_OP(dc_ivac_range, "dc ivac")
+CACHE_RANGE_OP(dc_cvac_range, "dc cvac")
+CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
+CACHE_RANGE_OP(dc_civac_range, "dc civac")
+
+/*
+ * DC ZVA zeroes a whole 64-byte line; never widen past [addr, addr + length).
+ * Only zero full 64-byte-aligned lines wholly contained within the range.
+ */
+void dc_zva_range(void *addr, size_t length)
+{
+    if (length < CACHE_LINE_SIZE)
+        return;
+
+    u64 start = (u64)addr;
+    u64 last = (start > UINT64_MAX - (u64)(length - 1)) ? UINT64_MAX : start + (u64)(length - 1);
+    u64 rem = start & ((u64)CACHE_LINE_SIZE - 1);
+    if (rem) {
+        u64 skip = (u64)CACHE_LINE_SIZE - rem;
+        if (start > UINT64_MAX - skip)
+            return;
+        start += skip;
+    }
+
+    if (start > last || last - start < (u64)CACHE_LINE_SIZE - 1)
+        return;
+
+    u64 last_line = ALIGN_DOWN(last - ((u64)CACHE_LINE_SIZE - 1), (u64)CACHE_LINE_SIZE);
+    for (u64 p = start;; p += CACHE_LINE_SIZE) {
+        cacheop("dc zva", p);
+        if (p == last_line)
+            break;
+    }
+}
+#endif
 
 extern u8 _stack_top[];
 
@@ -50,40 +122,84 @@ static u64 firmware_ro_start;
 static u64 firmware_ro_end;
 static bool firmware_ro_checked;
 static bool firmware_ro_valid;
+static int firmware_ro_none;
 
+/* A CTRR_C pair that is set but unusable: print its raw values once and report none. */
+static int firmware_ro_reject(u64 lower, u64 upper)
+{
+    printf("MMU: unusable CTRR_C range (LWR 0x%lx, UPR 0x%lx)\n", lower, upper);
+    return firmware_ro_none;
+}
+
+/* No CTRR_C pair at all. That says nothing, except where no range is an error: name the cause. */
+static int firmware_ro_absent(const char *why)
+{
+    if (firmware_ro_none < 0)
+        printf("MMU: no CTRR_C range: %s\n", why);
+    return firmware_ro_none;
+}
+
+/*
+ * The firmware's read-only (CTRR_C) range at the bottom of managed RAM, read once on the boot CPU:
+ * 1 with [start, end), 0 when there is none, -1 when it is invalid. Every chip that sets CTRR_C
+ * reports its range. Only T8140 treats a range it cannot use as an error, because chainload, SMP
+ * bring-up and the MMU rely on it there; elsewhere such a range reads as none, as before.
+ * The log keeps the two kinds of "none" apart: registers that are unset or absent say nothing,
+ * and a pair that is set but fails a check is printed once. Where "none" is the error return,
+ * unset or absent registers are named as well, so the panic in mmu_init() has its cause above it.
+ */
 int memory_fw_ro_range(u64 *start, u64 *end)
 {
-    if (chip_id != T8140)
-        return 0;
-
     if (!firmware_ro_checked) {
-        u64 lower, upper, ram_end;
+        u64 lower = 0, upper = 0, ram_end;
+        int exc_before = exc_count;
 
         firmware_ro_checked = true;
+        firmware_ro_none = chip_id == T8140 ? -1 : 0;
         if (!is_boot_cpu())
-            return -1;
+            return firmware_ro_none;
+        /* CTRR_C is an EL2 register; an aura guest at EL1 leaves the range to its host. */
+        if (chip_id != T8140 && !in_el2())
+            return firmware_ro_none;
+        /*
+         * Not every core has CTRR_C, and reading it there faults (see ctxr_range()). Read it under
+         * the guard and take a fault as no range, so the core decides, not the chip id.
+         */
+        exc_guard = GUARD_MARK | GUARD_SILENT;
         lower = mrs(SYS_IMP_APL_CTRR_C_LWR_EL2);
         upper = mrs(SYS_IMP_APL_CTRR_C_UPR_EL2);
+        exc_guard = GUARD_OFF;
+        if (exc_count != exc_before)
+            return firmware_ro_absent("the read faulted");
+        /* An unset pair is no range. A set pair that fails a check below is reported. */
+        if (!lower && !upper)
+            return firmware_ro_absent("the registers are unset");
         if ((lower | upper) & (SZ_4K - 1))
-            return -1;
+            return firmware_ro_reject(lower, upper);
         if (!cur_boot_args.mem_size ||
             cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size ||
             upper > UINT64_MAX - SZ_4K)
-            return -1;
+            return firmware_ro_reject(lower, upper);
         ram_end = cur_boot_args.phys_base + cur_boot_args.mem_size;
         firmware_ro_end = upper + SZ_4K;
-        if (firmware_ro_end < lower || firmware_ro_end - lower != 3 * SZ_16K ||
-            lower < cur_boot_args.phys_base || firmware_ro_end > ram_end ||
+        if (firmware_ro_end <= lower || lower < cur_boot_args.phys_base ||
+            firmware_ro_end > ram_end ||
             cur_boot_args.top_of_kernel_data < cur_boot_args.phys_base ||
             cur_boot_args.top_of_kernel_data >= ram_end)
-            return -1;
+            return firmware_ro_reject(lower, upper);
+        /*
+         * T8140 only: its iBoot always sets three 16 KiB pages, and chainload and SMP bring-up
+         * were measured with that size. The other chips set a size of their own.
+         */
+        if (chip_id == T8140 && firmware_ro_end - lower != 3 * SZ_16K)
+            return firmware_ro_reject(lower, upper);
         firmware_ro_start = lower;
         firmware_ro_valid = true;
         printf("MMU: firmware RO range [0x%lx, 0x%lx)\n", firmware_ro_start, firmware_ro_end);
     }
 
     if (!firmware_ro_valid)
-        return -1;
+        return firmware_ro_none;
     if (start)
         *start = firmware_ro_start;
     if (end)
@@ -224,8 +340,12 @@ static void mmu_publish_translation(void)
 {
     sysop("dsb ishst");
     /* With TGE clear, VHE's EL1 invalidation targets guest translations. */
+#ifdef ESP_STAGE2
+    if (mrs(CurrentEL) == 8 && (mrs(HCR_EL2) & HCR_E2H) && !(mrs(HCR_EL2) & HCR_TGE))
+#else
     if (chip_id == T6040 && mrs(CurrentEL) == 8 && (mrs(HCR_EL2) & HCR_E2H) &&
         !(mrs(HCR_EL2) & HCR_TGE))
+#endif
         sysop("tlbi alle2is");
     else
         sysop("tlbi vmalle1is");
@@ -248,6 +368,23 @@ static void mmu_write_descriptor(u64 *entry, u64 value, u64 from)
     msr(DAIF, daif | 0x3c0);
 
     /* Keep the table writable if its identity mapping is the block being broken. */
+#ifdef ESP_STAGE2
+    u64 write_addr = (u64)entry;
+    if (!(from & (REGION_RWX_EL0 | REGION_RW_EL0 | REGION_RX_EL1)))
+        write_addr |= REGION_RW_EL0;
+
+    if (old & PTE_VALID) {
+        write64(write_addr, 0);
+        mmu_publish_translation();
+        if (!value) {
+            msr(DAIF, daif);
+            return;
+        }
+    } else {
+        sysop("dsb ishst");
+    }
+    write64(write_addr, value);
+#else
     u64 *write_entry = entry;
     if (!(from & (REGION_RWX_EL0 | REGION_RW_EL0 | REGION_RX_EL1)))
         write_entry = (u64 *)((u64)entry | REGION_RW_EL0);
@@ -259,11 +396,12 @@ static void mmu_write_descriptor(u64 *entry, u64 value, u64 from)
         sysop("dsb ishst");
     }
     *write_entry = value;
+#endif
     mmu_publish_translation();
     msr(DAIF, daif);
 }
 
-static u64 *mmu_pt_get_l1(u64 from)
+static u64 *mmu_pt_get_l1(u64 from, bool alloc)
 {
     u64 l0idx = from >> VADDR_L0_OFFSET_BITS;
     assert(l0idx < ENTRIES_PER_L0_TABLE);
@@ -271,6 +409,9 @@ static u64 *mmu_pt_get_l1(u64 from)
 
     if (L0_IS_TABLE(l0d))
         return (u64 *)(l0d & PTE_TARGET_MASK);
+
+    if (!alloc)
+        return NULL;
 
     u64 *l1 = (u64 *)memalign(PAGE_SIZE, ENTRIES_PER_L1_TABLE * sizeof(u64));
     assert(!IS_PTE(l0d));
@@ -287,30 +428,44 @@ static void mmu_pt_map_l1(u64 from, u64 to, u64 size)
     assert((to & PTE_TARGET_MASK & MASK(VADDR_L1_OFFSET_BITS)) == 0);
     assert((size & MASK(VADDR_L1_OFFSET_BITS)) == 0);
 
-    to |= FIELD_PREP(PTE_TYPE, PTE_BLOCK);
+    bool valid = !!(to & PTE_VALID);
+    if (valid)
+        to |= FIELD_PREP(PTE_TYPE, PTE_BLOCK);
 
     for (; size; size -= BIT(VADDR_L1_OFFSET_BITS)) {
         u64 idx = (from >> VADDR_L1_OFFSET_BITS) & MASK(VADDR_L1_INDEX_BITS);
-        u64 *l1 = mmu_pt_get_l1(from);
+        u64 *l1 = mmu_pt_get_l1(from, valid);
+        if (!l1) {
+            from += BIT(VADDR_L1_OFFSET_BITS);
+            if (valid)
+                to += BIT(VADDR_L1_OFFSET_BITS);
+            continue;
+        }
 
         if (L1_IS_TABLE(l1[idx]))
             free((void *)(l1[idx] & PTE_TARGET_MASK));
 
         l1[idx] = to;
         from += BIT(VADDR_L1_OFFSET_BITS);
-        to += BIT(VADDR_L1_OFFSET_BITS);
+        if (valid)
+            to += BIT(VADDR_L1_OFFSET_BITS);
     }
 }
 
-static u64 *mmu_pt_get_l2(u64 from)
+static u64 *mmu_pt_get_l2(u64 from, bool alloc)
 {
-    u64 *l1 = mmu_pt_get_l1(from);
+    u64 *l1 = mmu_pt_get_l1(from, alloc);
+    if (!l1)
+        return NULL;
     u64 l1idx = (from >> VADDR_L1_OFFSET_BITS) & MASK(VADDR_L1_INDEX_BITS);
     assert(l1idx < ENTRIES_PER_L1_TABLE);
     u64 l1d = l1[l1idx];
 
     if (L1_IS_TABLE(l1d))
         return (u64 *)(l1d & PTE_TARGET_MASK);
+
+    if (!alloc && !IS_PTE(l1d))
+        return NULL;
 
     u64 *l2 = (u64 *)memalign(PAGE_SIZE, ENTRIES_PER_L2_TABLE * sizeof(u64));
     if (IS_PTE(l1d)) {
@@ -334,33 +489,50 @@ static void mmu_pt_map_l2(u64 from, u64 to, u64 size)
     assert((to & PTE_TARGET_MASK & MASK(VADDR_L2_OFFSET_BITS)) == 0);
     assert((size & MASK(VADDR_L2_OFFSET_BITS)) == 0);
 
-    to |= FIELD_PREP(PTE_TYPE, PTE_BLOCK);
+    bool valid = !!(to & PTE_VALID);
+    if (valid)
+        to |= FIELD_PREP(PTE_TYPE, PTE_BLOCK);
 
     /* As for L3: one table lookup per L1 block, not per entry. */
     u64 *l2 = NULL;
-    for (; size; size -= BIT(VADDR_L2_OFFSET_BITS)) {
+    while (size) {
         u64 idx = (from >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS);
-        if (!l2 || !idx)
-            l2 = mmu_pt_get_l2(from);
+        if (!l2 || !idx) {
+            l2 = mmu_pt_get_l2(from, valid);
+            if (!l2) {
+                u64 skip =
+                    min(size, BIT(VADDR_L1_OFFSET_BITS) - (from & MASK(VADDR_L1_OFFSET_BITS)));
+                from += skip;
+                size -= skip;
+                continue;
+            }
+        }
 
         if (L2_IS_TABLE(l2[idx]))
             free((void *)(l2[idx] & PTE_TARGET_MASK));
 
         l2[idx] = to;
         from += BIT(VADDR_L2_OFFSET_BITS);
-        to += BIT(VADDR_L2_OFFSET_BITS);
+        if (valid)
+            to += BIT(VADDR_L2_OFFSET_BITS);
+        size -= BIT(VADDR_L2_OFFSET_BITS);
     }
 }
 
-static u64 *mmu_pt_get_l3(u64 from)
+static u64 *mmu_pt_get_l3(u64 from, bool alloc)
 {
-    u64 *l2 = mmu_pt_get_l2(from);
+    u64 *l2 = mmu_pt_get_l2(from, alloc);
+    if (!l2)
+        return NULL;
     u64 l2idx = (from >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS);
     assert(l2idx < ENTRIES_PER_L2_TABLE);
     u64 l2d = l2[l2idx];
 
     if (L2_IS_TABLE(l2d))
         return (u64 *)(l2d & PTE_TARGET_MASK);
+
+    if (!alloc && !IS_PTE(l2d))
+        return NULL;
 
     u64 *l3 = (u64 *)memalign(PAGE_SIZE, ENTRIES_PER_L3_TABLE * sizeof(u64));
     if (IS_PTE(l2d)) {
@@ -378,40 +550,173 @@ static u64 *mmu_pt_get_l3(u64 from)
     return l3;
 }
 
+#ifdef ESP_STAGE2
+static u64 mmu_l3_span(u64 from, u64 size)
+{
+    return min(size, BIT(VADDR_L2_OFFSET_BITS) - (from & MASK(VADDR_L2_OFFSET_BITS)));
+}
+
+static bool mmu_can_batch_l3(u64 from, u64 size)
+{
+    /* Stay below the RAM aliases, including the one used for the descriptor stores. */
+    if (from >= REGION_RWX_EL0 || size > REGION_RWX_EL0 - from)
+        return false;
+    u64 end = from + size;
+    /* The image includes the boot stacks. Dynamic stacks and page tables come from the heap. */
+    return !(from < (u64)_end && end > (u64)_base) &&
+           !(from < heapblock_high_water() && end > heapblock_start());
+}
+
+static void mmu_l3_batch_pass(u64 from, u64 to, u64 size, bool make)
+{
+    bool changed = false;
+    u64 page = PAGE_SIZE;
+    while (size) {
+        u64 span = mmu_l3_span(from, size);
+        u64 idx = (from >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+        u64 *l3 = mmu_pt_get_l3(from, false);
+        if (l3) {
+            for (u64 off = 0; off < span; off += page, idx++) {
+                u64 old = l3[idx];
+                u64 value = to ? to + off : 0;
+                if (old == value || (!make && !(old & PTE_VALID)))
+                    continue;
+                write64((u64)&l3[idx] | REGION_RW_EL0, make ? value : 0);
+                changed = true;
+            }
+        }
+        from += span;
+        if (to)
+            to += span;
+        size -= span;
+    }
+    if (changed)
+        mmu_publish_translation();
+}
+#endif
+
 static void mmu_pt_map_l3(u64 from, u64 to, u64 size)
 {
     assert((from & MASK(VADDR_L3_OFFSET_BITS)) == 0);
     assert((to & PTE_TARGET_MASK & MASK(VADDR_L3_OFFSET_BITS)) == 0);
     assert((size & MASK(VADDR_L3_OFFSET_BITS)) == 0);
 
-    to |= FIELD_PREP(PTE_TYPE, PTE_PAGE);
+    bool valid = !!(to & PTE_VALID);
+    bool active = mmu_active();
+    if (valid)
+        to |= FIELD_PREP(PTE_TYPE, PTE_PAGE);
+
+#ifdef ESP_STAGE2
+    if (active && (valid || !to) && mmu_can_batch_l3(from, size)) {
+        u64 daif = mrs(DAIF);
+        msr(DAIF, daif | 0x3c0);
+        /*
+         * Split blocks and publish new tables before breaking any leaves. A split can
+         * grow the heap into this request, so check the live range again afterwards.
+         */
+        for (u64 off = 0; off < size; off += mmu_l3_span(from + off, size - off))
+            mmu_pt_get_l3(from + off, valid);
+        if (mmu_can_batch_l3(from, size)) {
+            mmu_l3_batch_pass(from, to, size, false);
+            if (valid)
+                mmu_l3_batch_pass(from, to, size, true);
+            msr(DAIF, daif);
+            return;
+        }
+        msr(DAIF, daif);
+    }
+#endif
 
     /*
      * Look the L3 table up once per L2 block rather than once per page: before the MMU is on
      * every table access is uncached, and the walk costs three reads per entry.
      */
     u64 *l3 = NULL;
-    for (; size; size -= BIT(VADDR_L3_OFFSET_BITS)) {
+    while (size) {
         u64 idx = (from >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
-        if (!l3 || !idx)
-            l3 = mmu_pt_get_l3(from);
+        if (!l3 || !idx) {
+            l3 = mmu_pt_get_l3(from, valid);
+            if (!l3) {
+                u64 skip =
+                    min(size, BIT(VADDR_L2_OFFSET_BITS) - (from & MASK(VADDR_L2_OFFSET_BITS)));
+                from += skip;
+                size -= skip;
+                continue;
+            }
+        }
 
-        mmu_write_descriptor(&l3[idx], to, from);
+        if (active)
+            mmu_write_descriptor(&l3[idx], to, from);
+        else
+            l3[idx] = to;
         from += BIT(VADDR_L3_OFFSET_BITS);
-        to += BIT(VADDR_L3_OFFSET_BITS);
+        if (valid)
+            to += BIT(VADDR_L3_OFFSET_BITS);
+        size -= BIT(VADDR_L3_OFFSET_BITS);
     }
+}
+
+/*
+ * iBoot can arm CTRR_C and CTRR_D over physical ranges that L2 blocks would cover: on T8152 it
+ * arms CTRR_C over the 48 KiB below its top_of_kernel_data, above the boot object. A secondary CPU
+ * takes an address size fault on an L2 block whose output range contains an armed range, through
+ * any of the RAM's virtual aliases, so mmu_map() builds those blocks from L3 pages, as it does for
+ * the firmware's read-only range. The ranges are read once, and only with locked Apple system
+ * registers, as kboot reads them; an absent or unarmed range changes nothing.
+ */
+static struct {
+    u64 start, end;
+} mmu_ctrr[2];
+static int mmu_ctrr_count = -1;
+
+static int mmu_ctrr_ranges(void)
+{
+    static const enum ctxr_range ranges[] = {CTRR_RANGE_C, CTRR_RANGE_D};
+    static const char names[] = {'C', 'D'};
+    u64 start, end;
+
+    if (mmu_ctrr_count >= 0)
+        return mmu_ctrr_count;
+    mmu_ctrr_count = 0;
+    if (cpu_features->apple_sysregs_unlocked)
+        return 0;
+    for (size_t i = 0; i < ARRAY_SIZE(ranges); i++) {
+        if (!ctxr_range(ranges[i], &start, &end) || end <= start)
+            continue;
+        mmu_ctrr[mmu_ctrr_count].start = start;
+        mmu_ctrr[mmu_ctrr_count].end = end;
+        mmu_ctrr_count++;
+        printf("MMU: L3 pages over CTRR_%c [0x%lx, 0x%lx)\n", names[i], start, end);
+    }
+    return mmu_ctrr_count;
+}
+
+static bool mmu_holds_ctrr(u64 target, u64 size)
+{
+    for (int i = 0; i < mmu_ctrr_count; i++)
+        if (target < mmu_ctrr[i].end && target + size > mmu_ctrr[i].start)
+            return true;
+    return false;
 }
 
 int mmu_map(u64 from, u64 to, u64 size)
 {
     u64 chunk;
+    bool valid = !!(to & PTE_VALID);
     if (from & MASK(VADDR_L3_OFFSET_BITS) || size & MASK(VADDR_L3_OFFSET_BITS))
         return -1;
+
+#ifdef ESP_STAGE2
+    if (mmu_active()) {
+        mmu_pt_map_l3(from, to, size);
+        return 0;
+    }
+#endif
 
     // Map L3 until L2-aligned or reached end of mapping
     u64 boundary_l2 = ALIGN_UP(from, MASK(VADDR_L2_OFFSET_BITS));
     // CPU CTRR doesn't like L2 mappings crossing CTRR boundaries!
-    // Map everything below the aura base as L3
+    // Map everything below the aura base as L3 (armed CTRR ranges above it: see below)
     if (boundary_l2 >= ram_base && boundary_l2 < (u64)_base)
         boundary_l2 = ALIGN_UP((u64)_base, MASK(VADDR_L2_OFFSET_BITS));
 
@@ -419,19 +724,26 @@ int mmu_map(u64 from, u64 to, u64 size)
     if (chunk) {
         mmu_pt_map_l3(from, to, chunk);
         from += chunk;
-        to += chunk;
+        if (valid)
+            to += chunk;
         size -= chunk;
     }
 
-    // 16K does not support L1 blocks without FEAT_LPA2
+    // 16K does not support L1 blocks without FEAT_LPA2. The CTRR split below relies on that: it
+    // checks L2 blocks only, so a 4K build would map an armed CTRR range here with an L1 block.
+#ifdef ESP_STAGE2
+    if (!is_16k() && chip_id != T8140) {
+#else
     if (!mmu_active() && !is_16k() && chip_id != T8140) {
+#endif
         // Map L2 until L1-aligned or reached end of mapping
         u64 boundary_l1 = ALIGN_UP(from, MASK(VADDR_L1_OFFSET_BITS));
         chunk = min(ALIGN_DOWN(size, MASK(VADDR_L1_OFFSET_BITS)), boundary_l1 - from);
         if (chunk) {
             mmu_pt_map_l2(from, to, chunk);
             from += chunk;
-            to += chunk;
+            if (valid)
+                to += chunk;
             size -= chunk;
         }
 
@@ -440,25 +752,33 @@ int mmu_map(u64 from, u64 to, u64 size)
         if (chunk && (to & VADDR_L1_ALIGN_MASK) == 0) {
             mmu_pt_map_l1(from, to, chunk);
             from += chunk;
-            to += chunk;
+            if (valid)
+                to += chunk;
             size -= chunk;
         }
     }
 
     // L2 mappings
     chunk = ALIGN_DOWN(size, MASK(VADDR_L2_OFFSET_BITS));
+#ifdef ESP_STAGE2
+    if (chunk && (to & VADDR_L2_ALIGN_MASK) == 0) {
+#else
     if (!mmu_active() && chunk && (to & VADDR_L2_ALIGN_MASK) == 0) {
+#endif
         u64 ro_start, ro_end;
-        bool split_ro = (to & PTE_VALID) && memory_fw_ro_range(&ro_start, &ro_end) > 0;
+        bool split_ro = valid && memory_fw_ro_range(&ro_start, &ro_end) > 0;
+        bool split_ctrr = valid && mmu_ctrr_ranges() > 0;
         u64 block_size = BIT(VADDR_L2_OFFSET_BITS);
 
-        if (!split_ro) {
+        if (!split_ro && !split_ctrr) {
             mmu_pt_map_l2(from, to, chunk);
         } else {
             for (u64 offset = 0; offset < chunk; offset += block_size) {
                 u64 target = (to + offset) & PTE_TARGET_MASK;
-                if (target < ro_end && target + block_size > ro_start) {
+                if (split_ro && target < ro_end && target + block_size > ro_start) {
                     printf("MMU: splitting firmware RO block at 0x%lx\n", target);
+                    mmu_pt_map_l3(from + offset, to + offset, block_size);
+                } else if (split_ctrr && mmu_holds_ctrr(target, block_size)) {
                     mmu_pt_map_l3(from + offset, to + offset, block_size);
                 } else {
                     mmu_pt_map_l2(from + offset, to + offset, block_size);
@@ -466,7 +786,8 @@ int mmu_map(u64 from, u64 to, u64 size)
             }
         }
         from += chunk;
-        to += chunk;
+        if (valid)
+            to += chunk;
         size -= chunk;
     }
 
@@ -491,11 +812,15 @@ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perm
                 to | PTE_MAIR_IDX(attribute_index) | PTE_ACCESS | PTE_VALID | PTE_SH_OS | perms,
                 size) < 0)
         panic("Failed to add MMU mapping 0x%lx -> 0x%lx (0x%lx)\n", from, to, size);
+#ifndef ESP_STAGE2
 
-    sysop("dsb ishst");
-    sysop("tlbi vmalle1is");
-    sysop("dsb ish");
-    sysop("isb");
+    if (mmu_active()) {
+        sysop("dsb ishst");
+        sysop("tlbi vmalle1is");
+        sysop("dsb ish");
+        sysop("isb");
+    }
+#endif
 }
 
 void mmu_rm_mapping(u64 from, size_t size)
@@ -614,8 +939,13 @@ static void mmu_add_default_mappings(void)
     mmu_add_mapping(ram_base, ram_base, mem_size_actual, MAIR_IDX_NORMAL, PERM_RWX);
 
     /*
-     * Unmap carveout regions. Fatal on every chip: a failure here leaves firmware-owned TZ memory
-     * mapped RWX. mcc_unmap_carveouts() returns 0 when the SoC describes nothing to unmap.
+     * Unmap carveout regions. A failure is fatal on every chip: it leaves firmware-owned TZ memory
+     * mapped RWX. mcc_unmap_carveouts() returns 0 when it unmapped every range it found:
+     * - MCC TZ registers known: every enabled TZ window, when the windows lie in RAM and cover
+     *   the ADT's region-id-2 and region-id-4 (or the ADT has no usable list to compare);
+     * - otherwise, with /arm-io/mcc in the ADT: region-id-2 and region-id-4 from
+     *   /chosen/carveout-memory-map, both required (a missing or bad one returns -1);
+     * - no /arm-io/mcc (A7-A11, T2): whichever of those ranges the ADT carries, none required.
      */
     if (mcc_unmap_carveouts())
         panic("MMU: Firmware carveouts are unavailable\n");
@@ -712,7 +1042,7 @@ void mmu_init(void)
     mmu_init_pagetables();
     mmu_add_default_mappings();
     mmu_configure();
-    if (cpu_features->mmu_sprr)
+    if (mmu_uses_sprr())
         mmu_init_sprr();
 
     // Enable EL0 memory access by EL1
@@ -740,7 +1070,7 @@ void mmu_publish_secondary(void)
 void mmu_init_secondary_local(void)
 {
     mmu_configure();
-    if (cpu_features->mmu_sprr)
+    if (mmu_uses_sprr())
         mmu_init_sprr();
 
     // Enable EL0 memory access by EL1
@@ -793,9 +1123,14 @@ void mmu_shutdown(void)
 {
     fb_console_reserve_lines(3);
     printf("MMU: shutting down...\n");
-    write_sctlr(read_sctlr() & ~(SCTLR_I | SCTLR_C | SCTLR_M));
+    u64 sctlr = read_sctlr() & ~(SCTLR_C | SCTLR_M);
+    write_sctlr(sctlr);
     printf("MMU: shutdown successful, clearing caches\n");
     dcsw_op_all(DCSW_OP_DCCISW);
+    write_sctlr(sctlr & ~SCTLR_I);
+    sysop("ic iallu");
+    sysop("dsb sy");
+    sysop("isb");
 }
 
 u64 mmu_disable(void)
@@ -804,13 +1139,19 @@ u64 mmu_disable(void)
     if (!(sctlr_old & SCTLR_M))
         return sctlr_old;
 
-    write_sctlr(sctlr_old & ~(SCTLR_I | SCTLR_C | SCTLR_M));
+    u64 sctlr = sctlr_old & ~(SCTLR_C | SCTLR_M);
+    write_sctlr(sctlr);
     dcsw_op_all(DCSW_OP_DCCISW);
+    write_sctlr(sctlr & ~SCTLR_I);
+    sysop("ic iallu");
+    sysop("dsb sy");
+    sysop("isb");
 
     return sctlr_old;
 }
 
 void mmu_restore(u64 state)
 {
+    sysop("dsb sy"); // complete Device-nGnRnE stores (e.g. ADT proxy reservation) first
     write_sctlr(state);
 }

@@ -12,6 +12,10 @@ if [ -n "$AURA_VERSION_TAG" ]; then
 elif [ -e ".git" ] && commit="$(git rev-parse --short=8 HEAD 2>/dev/null)"; then
     if [ "$(git describe --tags --exact-match HEAD 2>/dev/null)" = "v$release" ]; then
         version="$release"
+    elif git merge-base --is-ancestor "v$release" HEAD 2>/dev/null &&
+         count="$(git rev-list --count "v$release..HEAD" 2>/dev/null)" &&
+         [ -n "$count" ] && [ "$count" -gt 0 ] 2>/dev/null; then
+        version="$release-$count-g$commit"
     else
         version="$release-g$commit"
     fi

@@ -1,0 +1,1931 @@
+{
+ "kind": "aura-firmware",
+ "comment": "Computed from Apple's public macOS restore images: the OS iBoot version string of each release (read from the J313 iBoot image; for a release with no restore image, from the J313 iBoot image of its full OTA, marked \"source\": \"ota\"), the Mach-O UUIDs of every member of each GPU firmware image, and the Mach-O UUIDs of each DCP firmware image of each release (dcp_builds: the release of each restore image the DCP facts come from, with its iBoot string when os_releases does not carry it and the image is readable). Releases whose image was unreadable are omitted. gpu_digests: for each two-image GPU firmware (primary then secondary member), its text size, the primary member's text size, the offset of each member's boot-parameter block (GKTS record) in the joined text and the sha256 of the joined text with its boot-filled ranges zeroed.",
+ "os_releases": [
+  {
+   "release": "11.0.1",
+   "build": "20B29",
+   "iboot": "iBoot-6723.50.2"
+  },
+  {
+   "release": "11.1",
+   "build": "20C69",
+   "iboot": "iBoot-6723.61.3"
+  },
+  {
+   "release": "11.2",
+   "build": "20D64",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.2.1",
+   "build": "20D74",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.2.2",
+   "build": "20D80",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.2.3",
+   "build": "20D91",
+   "iboot": "iBoot-6723.81.1"
+  },
+  {
+   "release": "11.3",
+   "build": "20E232",
+   "iboot": "iBoot-6723.101.4"
+  },
+  {
+   "release": "11.3.1",
+   "build": "20E241",
+   "iboot": "iBoot-6723.101.4"
+  },
+  {
+   "release": "11.4",
+   "build": "20F71",
+   "iboot": "iBoot-6723.120.36"
+  },
+  {
+   "release": "11.5",
+   "build": "20G71",
+   "iboot": "iBoot-6723.140.2"
+  },
+  {
+   "release": "11.5.2",
+   "build": "20G95",
+   "iboot": "iBoot-6723.140.2"
+  },
+  {
+   "release": "11.6",
+   "build": "20G165",
+   "iboot": "iBoot-6723.140.2"
+  },
+  {
+   "release": "12.0.1",
+   "build": "21A559",
+   "iboot": "iBoot-7429.41.5"
+  },
+  {
+   "release": "12.1",
+   "build": "21C52",
+   "iboot": "iBoot-7429.61.2"
+  },
+  {
+   "release": "12.2",
+   "build": "21D49",
+   "iboot": "iBoot-7429.81.3"
+  },
+  {
+   "release": "12.2.1",
+   "build": "21D62",
+   "iboot": "iBoot-7429.81.3"
+  },
+  {
+   "release": "12.3",
+   "build": "21E230",
+   "iboot": "iBoot-7459.101.2"
+  },
+  {
+   "release": "12.3.1",
+   "build": "21E258",
+   "iboot": "iBoot-7459.101.3"
+  },
+  {
+   "release": "12.4",
+   "build": "21F79",
+   "iboot": "iBoot-7459.121.3"
+  },
+  {
+   "release": "12.5",
+   "build": "21G72",
+   "iboot": "iBoot-7459.141.1"
+  },
+  {
+   "release": "12.5.1",
+   "build": "21G83",
+   "iboot": "iBoot-7459.141.1"
+  },
+  {
+   "release": "12.6",
+   "build": "21G115",
+   "iboot": "iBoot-7459.141.1"
+  },
+  {
+   "release": "13.0",
+   "build": "22A380",
+   "iboot": "iBoot-8419.41.10"
+  },
+  {
+   "release": "13.0.1",
+   "build": "22A400",
+   "iboot": "iBoot-8419.41.10"
+  },
+  {
+   "release": "13.1",
+   "build": "22C65",
+   "iboot": "iBoot-8419.60.44"
+  },
+  {
+   "release": "13.2",
+   "build": "22D49",
+   "iboot": "iBoot-8419.80.7"
+  },
+  {
+   "release": "13.2.1",
+   "build": "22D68",
+   "iboot": "iBoot-8419.80.7"
+  },
+  {
+   "release": "13.3",
+   "build": "22E252",
+   "iboot": "iBoot-8422.100.650"
+  },
+  {
+   "release": "13.3.1",
+   "build": "22E261",
+   "iboot": "iBoot-8422.100.650"
+  },
+  {
+   "release": "13.4",
+   "build": "22F66",
+   "iboot": "iBoot-8422.121.1"
+  },
+  {
+   "release": "13.4.1",
+   "build": "22F82",
+   "iboot": "iBoot-8422.121.1"
+  },
+  {
+   "release": "13.5",
+   "build": "22G74",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "13.5.1",
+   "build": "22G90",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "13.5.2",
+   "build": "22G91",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "13.6",
+   "build": "22G120",
+   "iboot": "iBoot-8422.141.2"
+  },
+  {
+   "release": "14.0",
+   "build": "23A344",
+   "iboot": "iBoot-10151.1.1"
+  },
+  {
+   "release": "14.1",
+   "build": "23B74",
+   "iboot": "iBoot-10151.41.12"
+  },
+  {
+   "release": "14.1.1",
+   "build": "23B81",
+   "iboot": "iBoot-10151.41.12"
+  },
+  {
+   "release": "14.1.2",
+   "build": "23B92",
+   "iboot": "iBoot-10151.41.12"
+  },
+  {
+   "release": "14.2",
+   "build": "23C64",
+   "iboot": "iBoot-10151.61.4"
+  },
+  {
+   "release": "14.2.1",
+   "build": "23C71",
+   "iboot": "iBoot-10151.61.4"
+  },
+  {
+   "release": "14.3",
+   "build": "23D56",
+   "iboot": "iBoot-10151.81.1"
+  },
+  {
+   "release": "14.3.1",
+   "build": "23D60",
+   "iboot": "iBoot-10151.81.1"
+  },
+  {
+   "release": "14.4",
+   "build": "23E214",
+   "iboot": "iBoot-10151.101.3"
+  },
+  {
+   "release": "14.4.1",
+   "build": "23E224",
+   "iboot": "iBoot-10151.101.3"
+  },
+  {
+   "release": "14.5",
+   "build": "23F79",
+   "iboot": "iBoot-10151.121.1"
+  },
+  {
+   "release": "14.6",
+   "build": "23G80",
+   "iboot": "iBoot-10151.140.19"
+  },
+  {
+   "release": "14.6.1",
+   "build": "23G93",
+   "iboot": "iBoot-10151.140.19"
+  },
+  {
+   "release": "15.0",
+   "build": "24A335",
+   "iboot": "iBoot-11881.1.1"
+  },
+  {
+   "release": "15.0.1",
+   "build": "24A348",
+   "iboot": "iBoot-11881.1.1"
+  },
+  {
+   "release": "15.1",
+   "build": "24B83",
+   "iboot": "iBoot-11881.41.5"
+  },
+  {
+   "release": "15.1.1",
+   "build": "24B91",
+   "iboot": "iBoot-11881.41.5"
+  },
+  {
+   "release": "15.2",
+   "build": "24C101",
+   "iboot": "iBoot-11881.61.3"
+  },
+  {
+   "release": "15.3",
+   "build": "24D60",
+   "iboot": "iBoot-11881.81.2"
+  },
+  {
+   "release": "15.3.1",
+   "build": "24D70",
+   "iboot": "iBoot-11881.81.4"
+  },
+  {
+   "release": "15.3.2",
+   "build": "24D81",
+   "iboot": "iBoot-11881.81.4"
+  },
+  {
+   "release": "15.4",
+   "build": "24E248",
+   "iboot": "iBoot-11881.101.1"
+  },
+  {
+   "release": "15.4.1",
+   "build": "24E263",
+   "iboot": "iBoot-11881.101.1"
+  },
+  {
+   "release": "15.5",
+   "build": "24F74",
+   "iboot": "iBoot-11881.121.1"
+  },
+  {
+   "release": "15.6",
+   "build": "24G84",
+   "iboot": "iBoot-11881.140.96"
+  },
+  {
+   "release": "15.6.1",
+   "build": "24G90",
+   "iboot": "iBoot-11881.140.96"
+  },
+  {
+   "release": "26.0",
+   "build": "25A354",
+   "iboot": "iBoot-13822.1.2"
+  },
+  {
+   "release": "26.0.1",
+   "build": "25A362",
+   "iboot": "iBoot-13822.1.2"
+  },
+  {
+   "release": "26.1",
+   "build": "25B78",
+   "iboot": "iBoot-13822.41.1"
+  },
+  {
+   "release": "26.2",
+   "build": "25C56",
+   "iboot": "iBoot-13822.61.10"
+  },
+  {
+   "release": "26.3",
+   "build": "25D125",
+   "iboot": "iBoot-13822.81.10"
+  },
+  {
+   "release": "26.3.1",
+   "build": "25D2128",
+   "iboot": "iBoot-13822.81.10"
+  },
+  {
+   "release": "26.4",
+   "build": "25E246",
+   "iboot": "mBoot-18000.101.7"
+  },
+  {
+   "release": "26.4.1",
+   "build": "25E253",
+   "iboot": "mBoot-18000.101.7"
+  },
+  {
+   "release": "26.5",
+   "build": "25F71",
+   "iboot": "mBoot-18000.120.36"
+  },
+  {
+   "release": "26.5.1",
+   "build": "25F80",
+   "iboot": "mBoot-18000.120.36"
+  },
+  {
+   "release": "26.5.2",
+   "build": "25F84",
+   "iboot": "mBoot-18000.121.3"
+  },
+  {
+   "release": "26.6",
+   "build": "25G72",
+   "iboot": "mBoot-18000.161.9"
+  },
+  {
+   "release": "26.6.1",
+   "build": "25G76",
+   "iboot": "mBoot-18000.161.9"
+  },
+  {
+   "release": "26.6.2",
+   "build": "25G83",
+   "iboot": "mBoot-18000.161.10"
+  },
+  {
+   "release": "26.7",
+   "build": "25G229",
+   "iboot": "mBoot-18000.161.10.701.1",
+   "source": "ota"
+  },
+  {
+   "release": "26.7.1",
+   "build": "25G241",
+   "iboot": "mBoot-18000.161.10.701.1",
+   "source": "ota"
+  },
+  {
+   "release": "27.0",
+   "build": "26A428",
+   "iboot": "mBoot-20457.1.29"
+  },
+  {
+   "release": "27.0.1",
+   "build": "26A434",
+   "iboot": "mBoot-20457.1.29"
+  },
+  {
+   "release": "27.2",
+   "build": "26B123",
+   "iboot": "mBoot-20457.41.3"
+  },
+  {
+   "release": "27.2.1",
+   "build": "26B131",
+   "iboot": "mBoot-20457.41.3"
+  },
+  {
+   "release": "27.2.1",
+   "build": "26B8132",
+   "iboot": "mBoot-20457.41.3"
+  }
+ ],
+ "gpu_images": [
+  {
+   "build": "26B123",
+   "image": "armfw_g13g",
+   "uuids": [
+    "E4C42DAC-1831-3E9C-AEF3-185B9D08E62A",
+    "6F1D6196-D971-349A-9EF3-C4A881D8CAF2",
+    "2FF15E57-6B75-3421-922F-EE7EE927AC22"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g14g",
+   "uuids": [
+    "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
+    "EEFD8A47-3273-3387-868A-F1E0585A978E"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g14s",
+   "uuids": [
+    "89C24093-52C6-367B-8ED7-F08C17AF4840"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15c",
+   "uuids": [
+    "87E2E970-B383-304E-BE0A-9D6888A8379B",
+    "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15g",
+   "uuids": [
+    "DEBBB516-FEE1-3AD5-BD22-79039A01A85E",
+    "D8DB9796-191F-37BC-90AA-C5CAA70CE39D",
+    "A9EB1BDF-282E-30D5-BD34-42911D64EF35"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15s",
+   "uuids": [
+    "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00",
+    "A0EA5119-604D-3372-B38F-528F9E967970"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g13g",
+   "uuids": [
+    "E4C42DAC-1831-3E9C-AEF3-185B9D08E62A",
+    "6F1D6196-D971-349A-9EF3-C4A881D8CAF2",
+    "2FF15E57-6B75-3421-922F-EE7EE927AC22"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14g",
+   "uuids": [
+    "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
+    "EEFD8A47-3273-3387-868A-F1E0585A978E"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14s",
+   "uuids": [
+    "89C24093-52C6-367B-8ED7-F08C17AF4840"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g15c",
+   "uuids": [
+    "87E2E970-B383-304E-BE0A-9D6888A8379B",
+    "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g15g",
+   "uuids": [
+    "DEBBB516-FEE1-3AD5-BD22-79039A01A85E",
+    "D8DB9796-191F-37BC-90AA-C5CAA70CE39D",
+    "A9EB1BDF-282E-30D5-BD34-42911D64EF35"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g15s",
+   "uuids": [
+    "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00",
+    "A0EA5119-604D-3372-B38F-528F9E967970"
+   ]
+  }
+ ],
+ "dcp_builds": [
+  {
+   "build": "21E230",
+   "release": "12.3"
+  },
+  {
+   "build": "21F79",
+   "release": "12.4"
+  },
+  {
+   "build": "22G74",
+   "release": "13.5"
+  },
+  {
+   "build": "23H124",
+   "release": "14.7"
+  },
+  {
+   "build": "23J30",
+   "release": "14.8.1"
+  },
+  {
+   "build": "23J220",
+   "release": "14.8.3"
+  },
+  {
+   "build": "25F84",
+   "release": "26.5.2"
+  },
+  {
+   "build": "25G76",
+   "release": "26.6.1"
+  },
+  {
+   "build": "25G83",
+   "release": "26.6.2"
+  },
+  {
+   "build": "26A428",
+   "release": "27.0"
+  },
+  {
+   "build": "26B123",
+   "release": "27.2"
+  },
+  {
+   "build": "26B8125",
+   "release": "27.2"
+  },
+  {
+   "build": "26B131",
+   "release": "27.2.1"
+  },
+  {
+   "build": "26B8132",
+   "release": "27.2.1"
+  },
+  {
+   "build": "26C5035r",
+   "release": "27.3b1",
+   "iboot": "mBoot-20457.60.65.0.1"
+  }
+ ],
+ "dcp_images": [
+  {
+   "build": "21E230",
+   "image": "ipad13dcp",
+   "uuids": [
+    "DED12927-B23B-3D63-9AC4-E711B2966340"
+   ]
+  },
+  {
+   "build": "21E230",
+   "image": "t600xdcp",
+   "uuids": [
+    "2998C293-B0E0-34E7-AE07-A5D79F620960"
+   ]
+  },
+  {
+   "build": "21F79",
+   "image": "ipad13dcp",
+   "uuids": [
+    "77D9DD3C-146C-30F8-A1A8-68DF8E72D8D8"
+   ]
+  },
+  {
+   "build": "21F79",
+   "image": "t600xdcp",
+   "uuids": [
+    "03FD4159-B50C-3B24-AE15-8E6D1196D7E6"
+   ]
+  },
+  {
+   "build": "22G74",
+   "image": "ipad13dcp",
+   "uuids": [
+    "B415ACCD-163A-3641-BC9D-FBC7DADB1CAA"
+   ]
+  },
+  {
+   "build": "22G74",
+   "image": "ipad14dcp",
+   "uuids": [
+    "344F6CC0-0690-3363-91A7-B74FE8BC0295"
+   ]
+  },
+  {
+   "build": "22G74",
+   "image": "t600xdcp",
+   "uuids": [
+    "CAB45E1B-4FD2-3BC8-9B69-56C7631085D3"
+   ]
+  },
+  {
+   "build": "22G74",
+   "image": "t602xdcp",
+   "uuids": [
+    "5E2DC5E9-97B7-32D4-87B3-1E262A743B6E"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "ipad13dcp",
+   "uuids": [
+    "10C95CB8-B6E8-3E64-AF3B-2EE5FC5BBDC9"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "ipad14dcp",
+   "uuids": [
+    "B0B9F228-3882-3B16-8F00-48DCFE0AA27D"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "t600xdcp",
+   "uuids": [
+    "D02D2E20-7E59-31D3-9F1F-8664841E92ED"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "t602xdcp",
+   "uuids": [
+    "1957A61A-E3A4-3E47-B51B-9CD40FF32AF2"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "t6030dcp",
+   "uuids": [
+    "9C94C265-E00A-3F4D-834B-8F24DE61B1A1"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "t603xdcp",
+   "uuids": [
+    "1A11CEC4-A929-3C3E-BDD2-4A50D4C79619"
+   ]
+  },
+  {
+   "build": "23H124",
+   "image": "t8122dcp",
+   "uuids": [
+    "9B5382E2-0DD6-3017-BA0E-8B025076FADF"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "ipad13dcp",
+   "uuids": [
+    "FF52180B-AE9C-32CC-962B-E0580B2F00F4"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "ipad14dcp",
+   "uuids": [
+    "0209EC38-BCFC-3045-B810-2E3ACA23300E"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "t600xdcp",
+   "uuids": [
+    "E65FC30B-FF5E-35D2-A112-388B3605A685"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "t602xdcp",
+   "uuids": [
+    "6D186424-BDD8-3340-8F92-D7E7590F18E4"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "t6030dcp",
+   "uuids": [
+    "DDF38191-93B3-324A-BC8F-643006F5AC82"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "t603xdcp",
+   "uuids": [
+    "F493F03E-CC40-3D89-9A08-5F259BA2B246"
+   ]
+  },
+  {
+   "build": "23J30",
+   "image": "t8122dcp",
+   "uuids": [
+    "90F849E1-B422-367E-B389-50246F8DEC47"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "ipad13dcp",
+   "uuids": [
+    "FF52180B-AE9C-32CC-962B-E0580B2F00F4"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "ipad14dcp",
+   "uuids": [
+    "0209EC38-BCFC-3045-B810-2E3ACA23300E"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "t600xdcp",
+   "uuids": [
+    "E65FC30B-FF5E-35D2-A112-388B3605A685"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "t602xdcp",
+   "uuids": [
+    "6D186424-BDD8-3340-8F92-D7E7590F18E4"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "t6030dcp",
+   "uuids": [
+    "DDF38191-93B3-324A-BC8F-643006F5AC82"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "t603xdcp",
+   "uuids": [
+    "F493F03E-CC40-3D89-9A08-5F259BA2B246"
+   ]
+  },
+  {
+   "build": "23J220",
+   "image": "t8122dcp",
+   "uuids": [
+    "90F849E1-B422-367E-B389-50246F8DEC47"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "ipad13dcp",
+   "uuids": [
+    "7C1B16CA-E428-3CB4-B36C-70071808E80F"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "ipad14dcp",
+   "uuids": [
+    "D8228D5C-76A7-3F8D-A752-B1B1EA2B9C53"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t600xdcp",
+   "uuids": [
+    "01CEF8E4-D9D2-3464-8618-0A4C0BEBB3F8"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t602xdcp",
+   "uuids": [
+    "C6A89EBC-394A-328B-A21A-446B09625975"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t6030dcp",
+   "uuids": [
+    "22C61A2C-4BF6-30C9-AFF7-E069B933D9B4"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t603xdcp",
+   "uuids": [
+    "524B831A-4326-3A0E-8ED8-0B81EE10B394"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t604xdcp",
+   "uuids": [
+    "109309D7-B82F-37D2-A0B6-FE28B00418D6"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t605xdcp",
+   "uuids": [
+    "B2BB8651-5876-3B86-A93C-6DC8E53B3770",
+    "A50AA305-93AC-3272-8461-669A3044500B",
+    "00C160DD-154C-3FED-A5F9-B9BA7AA8AAC8",
+    "D2ED7265-F62A-30EC-999C-467E6A3C2D2D"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t8122dcp",
+   "uuids": [
+    "82AA4E67-12B3-3923-82A2-4C8D13B3D40B"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t8132dcp",
+   "uuids": [
+    "C01DBFBD-5A40-3EBD-A9F4-EDBDE20FBF03"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t8140dcp",
+   "uuids": [
+    "B2BB8651-5876-3B86-A93C-6DC8E53B3770",
+    "A50AA305-93AC-3272-8461-669A3044500B",
+    "27E9ECCA-FA18-3D4D-8AFA-CC203DEB2A31",
+    "9F195FD3-D84D-3E7E-A6EC-3BEF210F4B9F"
+   ]
+  },
+  {
+   "build": "25F84",
+   "image": "t8142dcp",
+   "uuids": [
+    "B2BB8651-5876-3B86-A93C-6DC8E53B3770",
+    "A50AA305-93AC-3272-8461-669A3044500B",
+    "46250E13-8CF2-3F79-A8C2-26BD6D238A81",
+    "BE552EE2-3F1E-3954-A2CD-C0174A02C3DE"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "ipad13dcp",
+   "uuids": [
+    "CEAB4E9F-4E26-32D9-8B4F-924E3B238A3A"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "ipad14dcp",
+   "uuids": [
+    "C688B299-3646-3BE7-9E97-308F1F740E53"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t600xdcp",
+   "uuids": [
+    "7808E7FA-113A-30B3-BD38-7846E00949C8"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t602xdcp",
+   "uuids": [
+    "D492D12C-8634-362F-9416-4018DFCD2A00"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t6030dcp",
+   "uuids": [
+    "892BC37D-5443-3D50-B710-3C9F11703075"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t603xdcp",
+   "uuids": [
+    "7AB4168A-7892-32F9-8387-4F94CADEB418"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t604xdcp",
+   "uuids": [
+    "E9143476-438C-36E3-9773-6914C0329F81"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t605xdcp",
+   "uuids": [
+    "DE23E0D8-6259-363E-8F2D-E8253C53FBF2",
+    "D0DDB575-4FB3-3CB3-AA1F-1F93FB6F91D7",
+    "AF9DB57C-3938-3229-8EF6-DF0EBEBA44AD",
+    "66555570-2A3D-3697-B1A4-E0DCB0BA587E"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t8122dcp",
+   "uuids": [
+    "E8F80863-0B97-32DE-8F18-8A49C1E1D31A"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t8132dcp",
+   "uuids": [
+    "89D36D12-7D4D-3352-B4BA-A717D8FBD0CF"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t8140dcp",
+   "uuids": [
+    "DE23E0D8-6259-363E-8F2D-E8253C53FBF2",
+    "D0DDB575-4FB3-3CB3-AA1F-1F93FB6F91D7",
+    "311438F8-2630-36E3-855B-48CF5A29EAAD",
+    "62CE145D-9F8A-3E12-842C-789CD2EB9B38"
+   ]
+  },
+  {
+   "build": "25G76",
+   "image": "t8142dcp",
+   "uuids": [
+    "DE23E0D8-6259-363E-8F2D-E8253C53FBF2",
+    "D0DDB575-4FB3-3CB3-AA1F-1F93FB6F91D7",
+    "3484EA6B-4C54-393A-A86E-F4F3CD972E97",
+    "D8EB35E9-E2A9-35CC-9A8E-9EB852D5DBE8"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "ipad13dcp",
+   "uuids": [
+    "E93F110B-3994-3FA9-9F07-41588BD3FA24"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "ipad14dcp",
+   "uuids": [
+    "D2225545-C8D1-3C30-9DF9-4DD5CB0AFE8B"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t600xdcp",
+   "uuids": [
+    "0A4EB1F8-338F-3D7F-9D6A-F18EBF82BDD5"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t602xdcp",
+   "uuids": [
+    "B5F422E1-C3FE-332C-B8D1-BEB1A7D8F312"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t6030dcp",
+   "uuids": [
+    "D442D91C-1B79-3BD8-A3B0-89E633ABB2D8"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t603xdcp",
+   "uuids": [
+    "25660BB7-AF44-34E7-A570-207431EEE750"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t604xdcp",
+   "uuids": [
+    "6CC9349E-D30B-33FB-B12B-8D6D38F9F1B3"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t605xdcp",
+   "uuids": [
+    "E677C8AD-A09A-318E-BE11-DC0A7EECC60D",
+    "65B41CE3-ABC5-3D49-A828-CA13256C3C6A",
+    "949B8260-458E-3C0A-B28C-F12B225454F8",
+    "0C5356F6-B508-385A-80DC-F52AFB21CD52"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t8122dcp",
+   "uuids": [
+    "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t8132dcp",
+   "uuids": [
+    "81BAF476-679D-3CC0-8C6A-E6B6FA659D5E"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t8140dcp",
+   "uuids": [
+    "E677C8AD-A09A-318E-BE11-DC0A7EECC60D",
+    "65B41CE3-ABC5-3D49-A828-CA13256C3C6A",
+    "5D107A64-A724-3F11-A003-C47C4D8929D4",
+    "6D4132DA-F520-30AA-8664-D7B7D161A613"
+   ]
+  },
+  {
+   "build": "25G83",
+   "image": "t8142dcp",
+   "uuids": [
+    "E677C8AD-A09A-318E-BE11-DC0A7EECC60D",
+    "65B41CE3-ABC5-3D49-A828-CA13256C3C6A",
+    "18E26403-396D-3512-AF59-17E24808703A",
+    "96A204AD-A14C-32A0-9FC8-E3B86D5BA6ED"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "ipad13dcp",
+   "uuids": [
+    "AE7D7037-3965-3515-AEA8-885E2FFEAF0B"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "ipad14dcp",
+   "uuids": [
+    "D75B9CB6-1EFE-3C61-9ABD-5339D83FA9D6"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t600xdcp",
+   "uuids": [
+    "FE1D9C96-AB79-3B0B-9671-969FF036394D"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t602xdcp",
+   "uuids": [
+    "EEA17544-9C1F-39DE-B9EA-855C2C99BD34"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t6030dcp",
+   "uuids": [
+    "E4D9C8D0-3254-39EA-AF5A-5391B513ED3B"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t603xdcp",
+   "uuids": [
+    "9CC8DCBA-C038-3016-885F-25AF25D51C55"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t604xdcp",
+   "uuids": [
+    "10FE8F48-C5B5-3354-BF50-D5E6C42E21DE"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t605xdcp",
+   "uuids": [
+    "6895B86A-2963-30D6-BA5F-51ECC8FFE7AB",
+    "FBBF8889-57D6-3EC9-BF63-87E8A74B2D36",
+    "64863924-B56B-3E32-87FE-038677F52709",
+    "F4D8D274-317B-317C-8FAC-5B00556E9E54"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t8122dcp",
+   "uuids": [
+    "388B2BC5-2BA8-3BD0-A15C-2DBBBB598F35"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t8132dcp",
+   "uuids": [
+    "4A522CA1-A9A3-3219-BB18-6A3905ABFD80"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t8140dcp",
+   "uuids": [
+    "6895B86A-2963-30D6-BA5F-51ECC8FFE7AB",
+    "FBBF8889-57D6-3EC9-BF63-87E8A74B2D36",
+    "9C7D2851-8A95-3F7A-837A-48C3A5B439A1",
+    "667DC0E0-D12E-31FA-A4CD-A07398B95BB9"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t8142dcp",
+   "uuids": [
+    "6895B86A-2963-30D6-BA5F-51ECC8FFE7AB",
+    "FBBF8889-57D6-3EC9-BF63-87E8A74B2D36",
+    "E67FC597-1869-39DA-B64E-6CF87687207C",
+    "20DE67FB-2F9A-31BA-8349-4B35AF9535AB"
+   ]
+  },
+  {
+   "build": "26A428",
+   "image": "t8152dcp",
+   "uuids": [
+    "44EC5640-5FD6-3358-ACE5-A3767C24C860",
+    "56036F61-CCEB-3B3B-9539-9FE2602C847F",
+    "99DD07EF-14D5-3179-B7D5-30FA584DBE3A",
+    "C305B00D-2569-385F-843F-84735A0D7AEA"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "ipad13dcp",
+   "uuids": [
+    "92124DB0-E382-3BA4-B2EE-FEF1E5F15222"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "ipad14dcp",
+   "uuids": [
+    "343CBDC4-AE36-3425-BC70-8FB6189BE97F"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t600xdcp",
+   "uuids": [
+    "81C42C1E-B385-3D87-A843-D3F43DA4E791"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t602xdcp",
+   "uuids": [
+    "7E35A409-473E-387A-99C8-1941CAF3BAC3"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t6030dcp",
+   "uuids": [
+    "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t603xdcp",
+   "uuids": [
+    "0C885956-0484-36CA-97D6-0255FA2D4F9E"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t604xdcp",
+   "uuids": [
+    "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t605xdcp",
+   "uuids": [
+    "DA730150-D141-3D0D-AD05-182F2BAB0D60",
+    "6B5F0814-3806-3B3C-BB51-5E85AE14B5B0",
+    "C51FB0C8-C45D-39B0-85BC-520E600FC950",
+    "FBAFBDF8-40A6-3827-A4AE-29232F61AC05"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t8122dcp",
+   "uuids": [
+    "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t8132dcp",
+   "uuids": [
+    "B3BA603C-3CA7-3E21-B393-44EB20BD2AEF"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t8140dcp",
+   "uuids": [
+    "DA730150-D141-3D0D-AD05-182F2BAB0D60",
+    "6B5F0814-3806-3B3C-BB51-5E85AE14B5B0",
+    "11B192C4-028B-39F8-BA66-72101A12515C",
+    "2E93CA41-27C8-356F-AF31-F109D63ADE9A"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t8142dcp",
+   "uuids": [
+    "DA730150-D141-3D0D-AD05-182F2BAB0D60",
+    "6B5F0814-3806-3B3C-BB51-5E85AE14B5B0",
+    "9D52478A-A8C6-308C-9B9F-AE054B43678E",
+    "F463625A-35A5-3F66-BE6E-9BD37CAF15C8"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "t8152dcp",
+   "uuids": [
+    "6B3C0F03-86B8-31FE-990C-B3641664EF5C",
+    "F714CB52-B4A7-37F0-A027-4540038B72B2",
+    "2D253B78-C953-3B68-B5A4-4BA8147985A0",
+    "AFEFB1BE-38FB-30EE-BDBE-2EDFDA821931"
+   ]
+  },
+  {
+   "build": "26B8125",
+   "image": "t605xdcp",
+   "uuids": [
+    "C41EF771-241D-371F-B587-D537494BB268",
+    "4541EB4D-6379-306F-9824-F23FA853099A",
+    "3D6C8857-E6F1-3D2E-9DFF-587028AE0C6E",
+    "5E110893-52C2-34AC-B796-68F37D03AA5F"
+   ]
+  },
+  {
+   "build": "26B8132",
+   "image": "t605xdcp",
+   "uuids": [
+    "C41EF771-241D-371F-B587-D537494BB268",
+    "4541EB4D-6379-306F-9824-F23FA853099A",
+    "F8CA9020-69FB-3D3B-89CA-FBE1DF7B0753",
+    "2EA36265-B788-3262-BD04-173D00DD93ED"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "ipad13dcp",
+   "uuids": [
+    "2EA95939-5D49-31D5-80E4-789F20ED091F"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "ipad14dcp",
+   "uuids": [
+    "DA572763-D5B2-3CD9-BBC3-1CAD49A3698F"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t600xdcp",
+   "uuids": [
+    "E3D516C5-B92B-3793-9FB9-131AF72DF69C"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t602xdcp",
+   "uuids": [
+    "E1D509ED-72CD-3742-A389-A9A84066CCCF"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t6030dcp",
+   "uuids": [
+    "0E0C22D6-ED59-3FE1-A200-92B12321831B"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t603xdcp",
+   "uuids": [
+    "B7F1787D-D78F-323D-BDB0-028A2051089A"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t604xdcp",
+   "uuids": [
+    "71F140DC-F18D-31B3-9772-537A5CC8400D"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t605xdcp",
+   "uuids": [
+    "DA730150-D141-3D0D-AD05-182F2BAB0D60",
+    "6B5F0814-3806-3B3C-BB51-5E85AE14B5B0",
+    "F7A23EEA-1630-3E78-BD25-D1EF87595FD5",
+    "B1535FAB-8C6F-3950-AC05-61CF2646F6B7"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t8122dcp",
+   "uuids": [
+    "9D4EC6A2-9F08-38F9-A58B-D05FCBCE917D"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t8132dcp",
+   "uuids": [
+    "11B730B3-14E7-3271-BCE4-286253FEA170"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t8140dcp",
+   "uuids": [
+    "DA730150-D141-3D0D-AD05-182F2BAB0D60",
+    "6B5F0814-3806-3B3C-BB51-5E85AE14B5B0",
+    "194016D7-C4F9-3543-BFAE-2656CDA61769",
+    "7BB0A624-9356-3304-810B-76BBB999F228"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t8142dcp",
+   "uuids": [
+    "DA730150-D141-3D0D-AD05-182F2BAB0D60",
+    "6B5F0814-3806-3B3C-BB51-5E85AE14B5B0",
+    "DEBA28BB-C6C7-3D05-B2D6-B76A14D9574E",
+    "3AC36C56-93DD-3260-9601-13293C1A5C2E"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "t8152dcp",
+   "uuids": [
+    "6B3C0F03-86B8-31FE-990C-B3641664EF5C",
+    "F714CB52-B4A7-37F0-A027-4540038B72B2",
+    "B6C23CA3-D2BC-3A75-9014-297ED0310E39",
+    "2D4BB70E-76E9-3743-9D25-116B038D66E9"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "ipad13dcp",
+   "uuids": [
+    "5C20B9F0-CC1A-3E2A-9853-D96A784BECD9"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "ipad14dcp",
+   "uuids": [
+    "07C61E44-7A69-3A58-BFC2-2D7C0BE5D8FB"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t600xdcp",
+   "uuids": [
+    "F8A978AD-3D68-3B14-95FB-70149D54C34F"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t602xdcp",
+   "uuids": [
+    "9123510A-0CE9-3FB5-B4AD-53F38531531F"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t6030dcp",
+   "uuids": [
+    "2924BCAB-A831-333B-B136-09CAF3922248"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t603xdcp",
+   "uuids": [
+    "BF1DA74C-2A0A-3216-B323-80B79B8F9C7D"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t604xdcp",
+   "uuids": [
+    "21182533-5A44-3B92-AAD4-AE0011DAF2BB"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t605xdcp",
+   "uuids": [
+    "F5762097-436C-3931-9386-6F51828C1AF4",
+    "2EAE7988-1614-3A27-9087-D69636F53504",
+    "58CB3FFC-B2BA-352E-B20B-71A91B15FA9F",
+    "4EB29437-DFF7-31B5-838A-74AFE643A6E7"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t8122dcp",
+   "uuids": [
+    "9206B3BB-3F78-35E8-B85D-E8EA0764CADF"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t8132dcp",
+   "uuids": [
+    "DDF801D7-4EA7-33E7-B134-E59F09DC9865"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t8140dcp",
+   "uuids": [
+    "F5762097-436C-3931-9386-6F51828C1AF4",
+    "2EAE7988-1614-3A27-9087-D69636F53504",
+    "AB6824A1-D7F9-3267-9953-09E179FBE539",
+    "462685A8-547B-3A72-94F7-1582E50AC5F6"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t8142dcp",
+   "uuids": [
+    "F5762097-436C-3931-9386-6F51828C1AF4",
+    "2EAE7988-1614-3A27-9087-D69636F53504",
+    "09D59096-8FA4-3624-BF69-27BB481AAB08",
+    "DD1D8D69-C26B-3DA7-92FC-E32C451D7478"
+   ]
+  },
+  {
+   "build": "26C5035r",
+   "image": "t8152dcp",
+   "uuids": [
+    "FBD031C8-87CF-339C-8609-B35AAB5A0E5B",
+    "91D8B5F2-64F9-3A1F-9AF8-5D73874B065A",
+    "33C3749B-81E9-3800-8AC0-4E697967E221",
+    "FD9D4C84-50CC-3E3D-8C3F-58CE435EAFE6"
+   ]
+  }
+ ],
+ "gpu_digests": [
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "304d85446629bcdca59580b5ff006dd89f2cd8b4ca60599a0cb55c35ecb098f4"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "2971b9bda1f48d50a41bf79bf75e31ba589e18f273b3cace67e3f86aa5163632"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0xa1918"
+   ],
+   "sha256": "a0d993f44479714296ff144566c515567885c7058cbde4611eaac25c455df134"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "dfd94c19a4c87aed51968b4bd3fbc2a0265c19ec0ef8f61af2e74bef8356476d"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "85d0fd8280f724655ca9a9717bc91a8a5ef60928d77200f6d53bd099b94739c6"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0xa1918"
+   ],
+   "sha256": "d22d2631b0ab24f324dc73f64e8fc2fb7043269dc8ccd431adff379ef9662563"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "07d6dad16ce4cfe299125465baae7fc855c2a070f77c2ad2dd9bc5df7719f537"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0x9d918"
+   ],
+   "sha256": "4e8b2b829e2c7c8cc53a209809253d372346f2f6f0dd3b15b9b7fa37660951a6"
+  },
+  {
+   "build": "26A428",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49e60",
+    "0xa1918"
+   ],
+   "sha256": "c35354407602484404aa6fc946cdd24cb82c64a8bbd107a49479a08ce9cc8251"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "6648ece7e8c6b7b82844368f0e075a2180a08ca35feed0b6e3f548710d4ddb81"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "467d5052a9a82114c4fac8e6920f23233e0baa569380d2c89de83bb18429c6ae"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "51292e0c0dc062287201f6d8974bbcfb6b64ae858a66171f8738ba4a220dec4c"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "a794cf303e96c6e914c308706ca143209c5ff03513d5e4743d83a8cdd5e62f63"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "2b4613c62a8a007f22a94101702c9ac6c4e90f2e123f3b36fbe6ffea913f0fd9"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "027225974b41b8c2eb5a70ed68ee5695dabe7fe7e40df0033deb773853ed9a89"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "4100b1d101e2ec1653fe3517a8c3cd81b7d973d9122f5f3da81c852ef19decd3"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "adbeb5b70395c760e49a4c5225b35e5d2f607d151b3804d7de04c807595f57dd"
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "54c528199710711b27119bd06db016ecee4232ff1a0b6ed8025a6146646e3b03"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "6648ece7e8c6b7b82844368f0e075a2180a08ca35feed0b6e3f548710d4ddb81"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "467d5052a9a82114c4fac8e6920f23233e0baa569380d2c89de83bb18429c6ae"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "51292e0c0dc062287201f6d8974bbcfb6b64ae858a66171f8738ba4a220dec4c"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "a794cf303e96c6e914c308706ca143209c5ff03513d5e4743d83a8cdd5e62f63"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "2b4613c62a8a007f22a94101702c9ac6c4e90f2e123f3b36fbe6ffea913f0fd9"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "027225974b41b8c2eb5a70ed68ee5695dabe7fe7e40df0033deb773853ed9a89"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "4100b1d101e2ec1653fe3517a8c3cd81b7d973d9122f5f3da81c852ef19decd3"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "adbeb5b70395c760e49a4c5225b35e5d2f607d151b3804d7de04c807595f57dd"
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "54c528199710711b27119bd06db016ecee4232ff1a0b6ed8025a6146646e3b03"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a000+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a000+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "ce7b0384bcf12eb73c9ef207c3d4bc2193d2962ec13746b09b1333692be0cd81"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a000+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "67e6744c2b7b5462f1797aa5beda16036c109b561aab88f0eec4edbdb4348bb6"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a010+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "b8e21815f68c2d33da09834b3508b560228f271b1d8e6d2f57110fd12a800610"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a010+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "af68d034a3f006b43dab661b825f12598cb86e4d2a0e3844f14fa5059f38f6cb"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a010+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "a6b37ccda55945c4a4515282e36a81f678b66f318a57bccad7e21c6e3cfcb86f"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a020+a000",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "001d19bec42fedcca6e58c8cc097377a957ae6cdb66c92cb584b478fd9fbe497"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a020+a010",
+   "text_size": "0xa4000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0x9d92c"
+   ],
+   "sha256": "60db764aa241affa5df92d9e98ccc013b97f2eb4fba25286e2af06c5d9ce20f7"
+  },
+  {
+   "build": "26B8125",
+   "image": "armfw_g17x",
+   "member": "a020+a020",
+   "text_size": "0xa8000",
+   "primary_size": "0x50000",
+   "gkts": [
+    "0x49ea4",
+    "0xa192c"
+   ],
+   "sha256": "3c2824435c3d2c1696eabc07b28d2a761b824522b9c95c3ac7e876e5617840d3"
+  }
+ ]
+}
