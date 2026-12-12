@@ -28,22 +28,24 @@ struct fdt_header {
 	fdt32_t size_dt_struct;		 /* size of the structure block */
 };
 
+/* Aura's inline DTBs are concatenated without padding. Even fields at
+ * aligned offsets can be at unaligned addresses in the payload. */
 struct fdt_reserve_entry {
 	fdt64_t address;
 	fdt64_t size;
-};
+} __attribute__((packed));
 
 struct fdt_node_header {
 	fdt32_t tag;
 	char name[0];
-};
+} __attribute__((packed));
 
 struct fdt_property {
 	fdt32_t tag;
 	fdt32_t len;
 	fdt32_t nameoff;
 	char data[0];
-};
+} __attribute__((packed));
 
 #endif /* !__ASSEMBLY */
 
