@@ -71,6 +71,10 @@ type Root<'a> =
     fatfs::Dir<'a, nvme::NVMEStorage, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
 
 fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
+    read_bounded(root, path, 256 * 1024 * 1024)
+}
+
+fn read_bounded(root: &Root, path: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let (parent, file_name) = path.rsplit_once('/').unwrap_or(("", path));
     let dir = if parent.is_empty() {
         root.clone()
@@ -92,7 +96,7 @@ fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
         return Err(Error::InvalidFile);
     }
     let size = entry.len() as usize;
-    if size == 0 || size > 256 * 1024 * 1024 {
+    if size == 0 || size > limit {
         return Err(Error::InvalidFile);
     }
     let mut file = entry.to_file();
@@ -232,6 +236,32 @@ fn load_image(
             let entry = result?;
             if entry.is_file() && entry.eq_name("aura-proxy") {
                 *marker = true;
+            }
+        }
+    }
+
+    // The writer installs this digest before touching either CTXR name.
+    // A pending publication takes priority over any trial or proxy reread.
+    if path == "m1n1/boot-ctxr.bin" {
+        use sha2::{Digest, Sha256};
+        match read_bounded(&root, "m1n1/ctxr.pin", 32) {
+            Err(Error::FileNotFound) => (),
+            Err(e) => return Err(e),
+            Ok(pin) => {
+                if let Some(buf) = trial {
+                    buf[0] = 0;
+                }
+                if pin.len() != 32 {
+                    return Err(Error::InvalidFile);
+                }
+                for name in [path, "m1n1/boot-ctxr.bin.prev"] {
+                    match read_bounded(&root, name, 16 * 1024 * 1024) {
+                        Ok(image) if Sha256::digest(&image)[..] == pin[..] => return Ok(image),
+                        Ok(_) | Err(Error::FileNotFound) => (),
+                        Err(e) => return Err(e),
+                    }
+                }
+                return Err(Error::InvalidFile);
             }
         }
     }
