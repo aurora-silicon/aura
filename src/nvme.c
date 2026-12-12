@@ -815,7 +815,12 @@ static bool nvme_ans_power_on(void)
             printf("nvme: ANS started from a reset\n");
     }
     if (!started) {
-        nvme_ans_log_state("start failed");
+        /*
+         * A failed power cycle may leave ANS off. nvme_ans_reset_for_start() clears
+         * nvme_rtkit before gating power and restores it only after a successful reset.
+         */
+        if (nvme_rtkit)
+            nvme_ans_log_state("start failed");
         printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
         return false;
     }

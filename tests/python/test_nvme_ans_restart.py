@@ -58,9 +58,11 @@ static int hellos;
 static unsigned starts_on;
 static int try_no, resets_ans, resets_ans2, disables;
 static bool running, booted, cfs, disable_fails, no_hello;
+static bool powered, fail_repower;
 static void event(char c) { size_t n = strlen(events); assert(n + 1 < sizeof(events)); events[n] = c; }
 static u32 read32(u64 addr)
 {
+    assert(powered);
     if (addr == nvme_base + NVME_BOOT_STATUS)
         return booted ? NVME_BOOT_STATUS_OK : 0;
     if (addr == nvme_base + NVME_CSTS)
@@ -81,14 +83,19 @@ static int fdt_node_offset_by_compatible(const void *f, int s, const char *c)
     return f == &payload_tree && !strcmp(c, payload_ans_compatible) ? 1 : -1;
 }
 static const void *adt_get_property(void *a, int n, const char *p) { return NULL; }
-static bool asc_cpu_running(asc_dev_t *a) { return running; }
+static bool asc_cpu_running(asc_dev_t *a) { assert(powered); return running; }
 struct asc_message { u64 msg0; u32 msg1; };
 static void asc_i2a_enable(asc_dev_t *a, bool on) {}
 static bool asc_recv(asc_dev_t *a, struct asc_message *m) { return false; }
 static u32 asc_cpu_status(asc_dev_t *a) { return 0; }
 static void asc_cpu_stop(asc_dev_t *a) { event('X'); running = false; }
-static int pcie_ans_power_off(void) { event('O'); booted = false; return 0; }
-static int pcie_ans_power_on(void) { event('P'); return 0; }
+static int pcie_ans_power_off(void) { event('O'); booted = powered = false; return 0; }
+static int pcie_ans_power_on(void)
+{
+    event('P');
+    powered = !(fail_repower && strchr(events, 'O'));
+    return powered ? 0 : -1;
+}
 static int pmgr_reset_held(int die, const char *name)
 {
     event('R');
@@ -140,6 +147,7 @@ static void reset(u32 chip, unsigned on)
     adt_ans_compatible = "iop,ascwrap-v6";
     starts_on = on;
     running = booted = cfs = disable_fails = no_hello = false;
+    powered = fail_repower = false;
     nvme_type = NVME_T8132;
     nvme_secure_regs = false;
     nvme_initialized = false;
@@ -184,6 +192,12 @@ int main(void)
     cfs = true;
     assert(!nvme_ans_power_on());
     assert(hellos == 5 && strchr(events, 'O') != NULL);
+
+    /* If the power cycle leaves ANS off, even a diagnostic register read is unsafe. */
+    reset(T8132, 0);
+    fail_repower = true;
+    assert(!nvme_ans_power_on());
+    assert(!powered && hellos == 3 && strstr(events, "OP") != NULL);
 
     /* Fatal but the CPU still running: normal warm start unchanged. */
     reset(T8132, 1);
