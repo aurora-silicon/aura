@@ -44,28 +44,32 @@ static void setup(char *tree, const char *board, bool armed)
     memcpy(root, board, n); memcpy(root + n, "apple,t8122", sizeof("apple,t8122"));
     assert(!fdt_setprop(dt, 0, "compatible", root, n + sizeof("apple,t8122")));
     int chosen = fdt_add_subnode(dt, 0, "chosen"); assert(chosen >= 0);
-    if (armed) assert(!fdt_setprop_string(dt, chosen, "asahi,t8122-dcp", "1"));
+    if (armed) assert(!fdt_setprop_string(dt, chosen, "aurora,t8122-dcp", "1"));
 }
 int main(void)
 {
-    char tree[4096]; const char *boards[] = {"apple,j613", "apple,j615"};
-    for (unsigned b = 0; b < 2; b++) {
+    /* No board list: any T8122 board (an Air, the J504, the J433 iMac) with the display switch */
+    char tree[4096];
+    const char *boards[] = {"apple,j613", "apple,j615", "apple,j504", "apple,j433"};
+    for (unsigned b = 0; b < 4; b++) {
         setup(tree, boards[b], true); board_value = 0x40 + b;
         assert(facts_wanted(dt)); assert(!dt_set_pmp_t8122()); assert(fills == 1);
-        int node = fdt_path_offset(dt, "/chosen/asahi,t8122-pmp"); assert(node >= 0);
+        int node = fdt_path_offset(dt, "/chosen/aurora,t8122-pmp"); assert(node >= 0);
         const fdt32_t *value = fdt_getprop(dt, node, "apple,board-id", NULL);
         assert(value && fdt32_ld(value) == board_value);
         setup(tree, boards[b], false); assert(!facts_wanted(dt));
         assert(!dt_set_pmp_t8122() && !fills);
         setup(tree, boards[b], true); raw_dart += 0x4000;
         assert(!dt_set_pmp_t8122() && !fills);
-        node = fdt_path_offset(dt, "/chosen/asahi,t8122-pmp"); assert(node >= 0);
+        node = fdt_path_offset(dt, "/chosen/aurora,t8122-pmp"); assert(node >= 0);
         assert(!fdt_getprop(dt, node, "apple,board-id", NULL));
     }
-    setup(tree, "apple,j504", true); assert(!facts_wanted(dt));
-    assert(!dt_set_pmp_t8122() && !fills);
+    /* The SoC is still required: a root without apple,t8122 is refused */
+    setup(tree, "apple,j504", true);
+    assert(!fdt_setprop_string(dt, 0, "compatible", "apple,j504"));
+    assert(!facts_wanted(dt)); assert(!dt_set_pmp_t8122() && !fills);
     setup(tree, "apple,j615", true);
     assert(!fdt_setprop_string(dt, 0, "compatible", "apple,j615"));
     assert(!facts_wanted(dt)); assert(!dt_set_pmp_t8122() && !fills);
-    puts("actual Air PMP admission/callers: both boards, explicit intent, own data and resource refusal PASS");
+    puts("actual Air PMP admission/callers: any T8122 board, explicit intent, own data and resource refusal PASS");
 }

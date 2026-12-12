@@ -29,7 +29,7 @@ static bool trace_aic_event(struct exc_info *ctx, u64 addr, u64 *val, bool write
     if (!hv_pa_rw(ctx, addr, val, write, width))
         return false;
 
-    if (addr != (aic->base + aic->regs.event) || write || width != 2) {
+    if (!aic || addr != (aic->base + aic->regs.event) || write || width != 2) {
         return true;
     }
 
@@ -37,7 +37,7 @@ static bool trace_aic_event(struct exc_info *ctx, u64 addr, u64 *val, bool write
     u16 type = FIELD_GET(AIC_EVENT_TYPE, *val);
     u16 num = FIELD_GET(AIC_EVENT_NUM, *val);
 
-    if (die > AIC_MAX_DIES)
+    if (die >= AIC_MAX_DIES || die >= aic->nr_die || num >= AIC_MAX_HW_NUM || num >= aic->max_irq)
         return true;
 
     switch (type) {
@@ -57,20 +57,33 @@ static bool trace_aic_event(struct exc_info *ctx, u64 addr, u64 *val, bool write
 bool hv_trace_irq(u32 type, u32 num, u32 count, u32 flags)
 {
     dprintf("HV: hv_trace_irq type: %u start: %u num: %u flags: 0x%x\n", type, num, count, flags);
+    if (!aic) {
+        printf("HV: AIC not initialized\n");
+        return false;
+    }
+
     if (type == AIC_EVENT_TYPE_HW) {
-        u32 die = num / aic->max_irq;
-        num %= AIC_MAX_HW_NUM;
-        if (die >= aic->max_irq || num >= AIC_MAX_HW_NUM || count > AIC_MAX_HW_NUM - num) {
-            printf("HV: invalid IRQ range: (%u, %u) for die %u\n", num, num + count, die);
+        u32 max_dies = min(aic->nr_die, (u32)AIC_MAX_DIES);
+        u32 max_irqs = min(aic->max_irq, (u32)AIC_MAX_HW_NUM);
+        if (!max_dies || !max_irqs) {
+            printf("HV: invalid AIC geometry: dies=%u max_irq=%u\n", aic->nr_die, aic->max_irq);
             return false;
         }
-        for (u32 n = num; n < num + count; n++) {
+        u64 total = (u64)max_dies * max_irqs;
+        if ((u64)num >= total || (u64)count > total - num) {
+            printf("HV: invalid IRQ range: (%u, +%u)\n", num, count);
+            return false;
+        }
+        for (u32 i = 0; i < count; i++) {
+            u32 flat = num + i;
+            u32 die = flat / max_irqs;
+            u32 irq = flat % max_irqs;
             switch (flags) {
                 case IRQTRACE_IRQ:
-                    trace_hw_num[die][n / 32] |= BIT(n & 31);
+                    trace_hw_num[die][irq / 32] |= BIT(irq & 31);
                     break;
                 default:
-                    trace_hw_num[die][n / 32] &= ~(BIT(n & 31));
+                    trace_hw_num[die][irq / 32] &= ~(BIT(irq & 31));
                     break;
             }
         }
@@ -79,14 +92,9 @@ bool hv_trace_irq(u32 type, u32 num, u32 count, u32 flags)
         return false;
     }
 
-    if (!aic) {
-        printf("HV: AIC not initialized\n");
-        return false;
-    }
-
     static bool hooked = false;
 
-    if (aic && !hooked) {
+    if (!hooked) {
         hv_map_hook(aic->base, trace_aic_event, aic->regs.reg_size);
         hooked = true;
     }

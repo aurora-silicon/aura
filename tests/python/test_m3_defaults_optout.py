@@ -15,6 +15,7 @@ import gzip
 import importlib.util
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -30,30 +31,43 @@ UBOOT = (bytes(16) + (0x10000).to_bytes(8, "little") + bytes(32) + b"ARM\x64" + 
 BOARDS = {
     "j613": ("J613", "apple,j613;apple,t8122;apple,arm-platform"),
     "j615": ("J615", "apple,j615;apple,t8122;apple,arm-platform"),
+    "j504": ("J504", "apple,j504;apple,t8122;apple,arm-platform"),
+    "j433": ("J433", "apple,j433;apple,t8122;apple,arm-platform"),
     "j514s": ("J514S", "apple,j514s;apple,t6030;apple,arm-platform"),
     "j516s": ("J516S", "apple,j516s;apple,t6030;apple,arm-platform"),
     "j516c": ("J516C", "apple,j516c;apple,t6031;apple,arm-platform"),
     "j514c": ("J514C", "apple,j514c;apple,t6031;apple,arm-platform"),
     "j514m": ("J514M", "apple,j514m;apple,t6034;apple,arm-platform"),
     "j516m": ("J516M", "apple,j516m;apple,t6034;apple,arm-platform"),
+    # No board list: a T6034 board no table names gets the same T6034 profile
+    "t6034x": ("J999", "apple,j999;apple,t6034;apple,arm-platform"),
     "j293": ("J293", "apple,j293;apple,t8103;apple,arm-platform"),
 }
-CHIP = {"j613": "8122", "j615": "8122", "j514s": "6030", "j516s": "6030", "j516c": "6031",
-        "j514c": "6031", "j514m": "6034", "j516m": "6034", "j293": "8103"}
-FAMILY = {"j613": ("asahi,t8122-", "asahi,j613-", "asahi,j615-"),
-          "j615": ("asahi,t8122-", "asahi,j613-", "asahi,j615-"),
-          "j514s": ("asahi,t6030-",),
-          "j516s": ("asahi,t6030-",),
-          "j516c": ("asahi,t6031-",)}
-M3_LINES = ("asahi,t8122-", "asahi,t6030-", "asahi,t6031-")
-MAX_GPU = "asahi,t6031-gpu"
-MAX_DCP = "asahi,t6031-dcp"
+CHIP = {"j613": "8122", "j615": "8122", "j504": "8122", "j433": "8122", "j514s": "6030", "j516s": "6030", "j516c": "6031",
+        "j514c": "6031", "j514m": "6034", "j516m": "6034", "t6034x": "6034", "j293": "8103"}
+FAMILY = {"j613": ("aurora,t8122-", "aurora,j613-", "aurora,j615-"),
+          "j615": ("aurora,t8122-", "aurora,j613-", "aurora,j615-"),
+          "j504": ("aurora,t8122-", "aurora,j613-", "aurora,j615-"),
+          "j433": ("aurora,t8122-", "aurora,j613-", "aurora,j615-"),
+          "j514s": ("aurora,t6030-",),
+          "j516s": ("aurora,t6030-",),
+          "j516c": ("aurora,t6031-",),
+          "j514m": ("aurora,t6034-",),
+          "j516m": ("aurora,t6034-",),
+          "t6034x": ("aurora,t6034-",)}
+M3_LINES = ("aurora,t8122-", "aurora,t6030-", "aurora,t6031-", "aurora,t6034-")
+MAX_GPU = "aurora,t6031-gpu"
+MAX_DCP = "aurora,t6031-dcp"
 MAX = {MAX_DCP: "1", MAX_GPU: "1"}      # the J516C defaults
-AIR = ("asahi,t8122-dcp", "asahi,t8122-gpu", "asahi,t8122-gpu-power-standin",
-       "asahi,t8122-gpu-fuse-leakage")
-GPU_ON = b"chosen.asahi,t8122-gpu=1\n"
-GPU_OFF = b"chosen.asahi,t8122-gpu=0\n"
+AIR = ("aurora,t8122-dcp", "aurora,t8122-gpu", "aurora,t8122-gpu-power-standin",
+       "aurora,t8122-gpu-fuse-leakage")
+GPU_ON = b"chosen.aurora,t8122-gpu=1\n"
+GPU_OFF = b"chosen.aurora,t8122-gpu=0\n"
 LOST = b"m1n1.config-lost=1\n"
+# A v17 devicetree header whose structure block lies outside its 0x48 bytes: magic, totalsize,
+# off_dt_struct, off_dt_strings, off_mem_rsvmap, version, last_comp_version, boot_cpuid_phys,
+# size_dt_strings, size_dt_struct, then an empty reserve map
+BAD_DTB = struct.pack(">10I", 0xd00dfeed, 0x48, 0x1000, 0x38, 0x28, 17, 16, 0, 0, 0x10) + bytes(32)
 STAGE2 = ["plain", "stage2"]               # stage2: CHAINLOADING + ESP_STAGE2, as packaged
 
 
@@ -95,9 +109,9 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(s) (sizeof(s) / sizeof((s)[0]))
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 ''' + between(header, "struct kernel_header {", "void kboot_set_initrd(") + r'''
-enum { V26_6_2 = 1 };
+enum fw_version { V26_6_2 = 1, V27_0 = 2 };
 /* The release whose coprocessor firmware the OS iBoot loads (firmware.c) */
-static int firmware_os_components(void) { return V26_6_2; }
+static enum fw_version firmware_os_components(void) { return V26_6_2; }
 #include "payload_profile.h"
 static int XzDecode(void *in, uint32_t *in_len, void *out, uint32_t *out_len) { return 0; }
 
@@ -106,6 +120,7 @@ enum secboot_verdict { SECBOOT_MEASURED = 6 };
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v) {}
 static int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 static u8 *secboot_payload_next(u8 *p) { return p; }
+static void secboot_note_chosen(const char *line) {}
 
 /* heapblock: one bump allocator */
 /* Aligned at run time: the macOS linker caps a section's alignment at 16 KiB, and the kernel
@@ -150,26 +165,30 @@ void kboot_delete_chosen(const char *name);
 /* kboot_gpu.c: the T8122 selector and the T6031 entry, with the GPU setups, the T6031 image read
    and the T6031 identity probe recorded instead of run */
 struct g15_soc { const char *optin; };
-static const struct g15_soc g15_soc_t8122 = {"asahi,t8122-gpu"};
-static const struct g15_soc g15_soc_t8122_standin = {"asahi,t8122-gpu"};
-static const struct g15_soc g15_soc_t6031 = {"asahi,t6031-gpu"};
+static const struct g15_soc g15_soc_t8122 = {"aurora,t8122-gpu"};
+static const struct g15_soc g15_soc_t8122_standin = {"aurora,t8122-gpu"};
+static const struct g15_soc g15_soc_t6031 = {"aurora,t6031-gpu"};
+static const struct g15_soc g15_soc_t6034 = {"aurora,t6034-gpu"};
 static const char *selected = "none";
 static void t8122_leak_fuse_export(void *d) {}
 static int dt_set_gpu_t8122(void *d) { selected = "reservation-only"; return 0; }
 static int dt_set_gpu_g15(void *d, const struct g15_soc *soc)
 {
     selected = soc == &g15_soc_t8122_standin ? "g15-standin" :
-               soc == &g15_soc_t6031         ? "t6031-g15"   : "g15";
+               soc == &g15_soc_t6031         ? "t6031-g15"   :
+               soc == &g15_soc_t6034         ? "t6034-g15"   : "g15";
     return 0;
 }
 #define T6031 0x6031
+#define T6034 0x6034
 static int chip_id = 0x8122, boot_cpu_idx;
-struct fw_version_info { const char *string; };
+enum { V14_8_3, V27_2 };
+struct fw_version_info { const char *string; int version; };
 enum { T8122_ID_NOT_RUN };
 struct t8122_powered_identity { int result; };
-static const struct fw_version_info *g15_t6031_fw;
-static struct t8122_powered_identity g15_t6031_id;
-static void g15_disable(void *d) { selected = "t6031-disabled"; }
+static const struct fw_version_info *g15_g15c_fw;
+static struct t8122_powered_identity g15_g15c_id;
+static void g15_disable(void *d) { selected = chip_id == T6034 ? "t6034-disabled" : "t6031-disabled"; }
 static const struct fw_version_info *dt_t6031_gpu_image(void *d)
 {
     printf("PROBE t6031-image\n");
@@ -177,17 +196,30 @@ static const struct fw_version_info *dt_t6031_gpu_image(void *d)
 }
 static void t6031_gpu_probe(void *d)
 {
-    printf("PROBE t6031-identity %d\n", g15_t6031_id.result);
-    if (g15_t6031_fw)
-        printf("%s\n", g15_t6031_fw->string);
+    printf("PROBE t6031-identity %d\n", g15_g15c_id.result);
+    if (g15_g15c_fw)
+        printf("%s\n", g15_g15c_fw->string);
+}
+static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *image)
+{
+    selected = "t6031-27";
+    return 0;
+}
+static int dt_measure_gpu_t6034(void *d)
+{
+    printf("PROBE t6034-identity\n");
+    return 0;
 }
 ''' + function(t6031, "bool t6031_board(const void *dt)\n{") + \
+        function(t6031, "bool t6034_tree(const void *dt)\n{") + \
         function(gpu, "static bool g15_optin(") + \
         function(gpu, "static int dt_set_gpu_t8122_select(void *dt)\n{") + \
-        function(gpu, "static int dt_set_gpu_t6031(void *dt)\n{") + r'''
+        function(gpu, "static int dt_set_gpu_t6031(void *dt)\n{") + \
+        function(gpu, "static int dt_set_gpu_t6034(void *dt)\n{") + r'''
 /* kboot's handoff: /chosen as dt_set_chosen() writes it, then what the GPU code would see */
 static void kboot_set_initrd(void *start, size_t size) {}
 static void kboot_request_hibernate_layout(bool on) { printf("HIB %d\n", on); }
+static void kboot_request_hibernate_resume_boot(bool on) { printf("HIBRESUME %d\n", on); }
 static int kboot_prepare_dt(void *fdt)
 {
     assert(!fdt_open_into(fdt, dt, sizeof(blob)));
@@ -205,6 +237,8 @@ static int kboot_prepare_dt(void *fdt)
         assert(!dt_set_gpu_t8122_select(dt));
     if (chip_id == T6031)                     /* dt_set_gpu()'s switch on the chip */
         assert(!dt_set_gpu_t6031(dt));
+    if (chip_id == T6034)                     /* also after a lost line, as dt_set_gpu() runs */
+        assert(!dt_set_gpu_t6034(dt));
     int prop;
     fdt_for_each_property_offset(prop, dt, node) {
         const char *name;
@@ -269,7 +303,12 @@ static bool nvme_post_m4_passed_off(void)
 }
 static int display_configure(const char *s) { printf("DISPLAY %s\n", s); return 0; }
 static int display_configure_second(const char *s) { printf("DISPLAY2 %s\n", s); return 0; }
+static bool display_set_afk_live(const char *s) { printf("AFKLIVE %s\n", s); return true; }
 #define T8132 0x8132
+#define T8152 0x8152
+/* display.c: the T8152 display hand-off before kboot_prepare_dt(); not this chip. */
+typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
+static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
 static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
 /* A stage 1 configured with its target (stage1_config.c), or not (NULL) */
@@ -433,7 +472,7 @@ def boot(tools, build, config, board="j613", trailer=b"", calloc_fail=-1):
 
 def stage1(tools, config, configured=False):
     """A chainloading stage 1 and its own config; returns what it hands to stage 2. A configured
-    one takes its target from stage1_config and adds chosen.asahi,efi-system-partition itself."""
+    one takes its target from stage1_config and adds chosen.aurora,efi-system-partition itself."""
     if configured:
         r = run(tools, "stage1", M1N1 + config, target="ESP-UUID;m1n1/boot.bin")
     else:
@@ -455,10 +494,12 @@ def graphics_off(r, board="j613"):
     assert r.rc == 0 and r.booted, r.stdout
     for name in r.chosen:
         assert not name.startswith(FAMILY[board]), (name, r.stdout)
-    if board in ("j613", "j615"):
+    if board in ("j613", "j615", "j504"):
         assert r.select == "reservation-only", r.stdout
     if board == "j516c":                      # no image read, no identity probe, GPU node disabled
         assert r.select == "t6031-disabled" and not r.probes, r.stdout
+    if board in ("j514m", "j516m", "t6034x"):  # no measurement, GPU node disabled
+        assert r.select == "t6034-disabled" and not r.probes, r.stdout
 
 
 def booted(r):
@@ -467,11 +508,28 @@ def booted(r):
 
 # ---- a complete config: unchanged ----
 
+@pytest.mark.parametrize("board", ["j613", "j615"])
 @pytest.mark.parametrize("build", STAGE2)
-def test_no_config_gets_the_whole_air_recipe(tools, build):
-    b = boot(tools, build, b"")
+def test_no_config_gets_the_whole_air_recipe(tools, build, board):
+    b = boot(tools, build, b"", board=board)
     booted(b)
     assert set(AIR) <= b.armed and b.select == "g15-standin"
+
+
+@pytest.mark.parametrize("board", ["j504", "j433"])
+@pytest.mark.parametrize("build", STAGE2)
+def test_every_t8122_gets_the_whole_recipe(tools, build, board):
+    """No board list: every T8122 tree gets the Air recipe; the ADT, fuse and powered identity decide"""
+    b = boot(tools, build, b"", board=board)
+    booted(b)
+    assert set(AIR) <= b.armed and b.select == "g15-standin", b.stdout
+
+
+@pytest.mark.parametrize("build", STAGE2)
+def test_a_j504_owner_can_turn_its_gpu_off(tools, build):
+    b = boot(tools, build, b"chosen.aurora,t8122-gpu=0\n", board="j504")
+    booted(b)
+    assert "aurora,t8122-gpu" not in b.armed and b.select == "reservation-only", b.stdout
 
 
 @pytest.mark.parametrize("board", ["j514s", "j516s"])
@@ -479,91 +537,120 @@ def test_no_config_gets_the_whole_air_recipe(tools, build):
 def test_the_pro_gets_its_two_defaults(tools, build, board):
     b = boot(tools, build, b"", board=board)
     booted(b)
-    assert {"asahi,t6030-dcp", "asahi,t6030-gpu"} <= b.armed
+    assert {"aurora,t6030-dcp", "aurora,t6030-gpu"} <= b.armed
 
 
 @pytest.mark.parametrize("config,armed", [
-    (b"chosen.asahi,t6030-gpu=0\n", {"asahi,t6030-dcp"}),
-    (b"chosen.asahi,t6030-dcp=0\n", {"asahi,t6030-gpu"}),
-    (b"chosen.asahi,t6030-gpu=1\nchosen.asahi,t6030-gpu=0\n", {"asahi,t6030-dcp"}),
-    (b"chosen.asahi,m3-defaults=0\n", set()),
-    (b"chosen.asahi,m3-defaults=0\nchosen.asahi,t6030-gpu=1\n", {"asahi,t6030-gpu"}),
+    (b"chosen.aurora,t6030-gpu=0\n", {"aurora,t6030-dcp"}),
+    (b"chosen.aurora,t6030-dcp=0\n", {"aurora,t6030-gpu"}),
+    (b"chosen.aurora,t6030-gpu=1\nchosen.aurora,t6030-gpu=0\n", {"aurora,t6030-dcp"}),
+    (b"chosen.aurora,m3-defaults=0\n", set()),
+    (b"chosen.aurora,m3-defaults=0\nchosen.aurora,t6030-gpu=1\n", {"aurora,t6030-gpu"}),
 ], ids=["gpu-off", "dcp-off", "gpu-on-then-off", "master-off", "master-off-gpu-on"])
 @pytest.mark.parametrize("build", STAGE2)
 def test_j514s_owner_lines_are_kept(tools, build, config, armed):
     b = boot(tools, build, config, board="j514s")
     booted(b)
-    assert b.armed & {"asahi,t6030-dcp", "asahi,t6030-gpu"} == armed
+    assert b.armed & {"aurora,t6030-dcp", "aurora,t6030-gpu"} == armed
 
 
 def t6031_lines(r):
-    return {k: v for k, v in r.chosen.items() if k.startswith("asahi,t6031-")}
+    return {k: v for k, v in r.chosen.items() if k.startswith("aurora,t6031-")}
 
 
+@pytest.mark.parametrize("board", ["j516c"])
 @pytest.mark.parametrize("build", STAGE2)
-def test_the_j516c_gets_its_display_and_gpu_defaults_and_nothing_else(tools, build):
+def test_the_t6031_boards_get_display_and_gpu_without_config(tools, build, board):
     """A boot.bin with no config: both switches are armed, and the real T6031 GPU entry sees its
     switch and runs its image read, identity probe and setup, all on the first boot that loads
     this stage 2"""
-    b = boot(tools, build, b"", board="j516c")
+    b = boot(tools, build, b"", board=board)
     booted(b)
     assert t6031_lines(b) == MAX and {MAX_DCP, MAX_GPU} <= b.armed
-    assert not any(n.startswith(("asahi,t8122-", "asahi,t6030-")) for n in b.chosen)
+    assert not any(n.startswith(("aurora,t8122-", "aurora,t6030-")) for n in b.chosen)
     assert b.probes == ["t6031-image", "t6031-identity 0"] and b.select == "t6031-g15"
 
 
 @pytest.mark.parametrize("config,lines,select", [
-    (b"chosen.asahi,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"}, "t6031-disabled"),
-    (b"chosen.asahi,t6031-gpu=1\nchosen.asahi,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"},
+    (b"chosen.aurora,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"}, "t6031-disabled"),
+    (b"chosen.aurora,t6031-gpu=1\nchosen.aurora,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"},
      "t6031-disabled"),
-    (b"chosen.asahi,t6031-gpu=1\n", MAX, "t6031-g15"),
-    (b"chosen.asahi,m3-defaults=0\n", {}, "t6031-disabled"),
-    (b"chosen.asahi,m3-defaults=0\nchosen.asahi,t6031-gpu=1\n", {MAX_GPU: "1"}, "t6031-g15"),
-    (b"chosen.asahi,m3-defaults=0\nchosen.asahi,t6031-dcp=1\n", {MAX_DCP: "1"}, "t6031-disabled"),
-    (b"chosen.asahi,t6031-dcp=1\n", MAX, "t6031-g15"),
-    (b"chosen.asahi,t6031-dcp=0\n", {MAX_DCP: "0", MAX_GPU: "1"}, "t6031-g15"),
-    (b"chosen.asahi,t6031-dcp=0\nchosen.asahi,t6031-gpu=0\n", {MAX_DCP: "0", MAX_GPU: "0"},
+    (b"chosen.aurora,t6031-gpu=1\n", MAX, "t6031-g15"),
+    (b"chosen.aurora,m3-defaults=0\n", {}, "t6031-disabled"),
+    (b"chosen.aurora,m3-defaults=0\nchosen.aurora,t6031-gpu=1\n", {MAX_GPU: "1"}, "t6031-g15"),
+    (b"chosen.aurora,m3-defaults=0\nchosen.aurora,t6031-dcp=1\n", {MAX_DCP: "1"}, "t6031-disabled"),
+    (b"chosen.aurora,t6031-dcp=1\n", MAX, "t6031-g15"),
+    (b"chosen.aurora,t6031-dcp=0\n", {MAX_DCP: "0", MAX_GPU: "1"}, "t6031-g15"),
+    (b"chosen.aurora,t6031-dcp=0\nchosen.aurora,t6031-gpu=0\n", {MAX_DCP: "0", MAX_GPU: "0"},
      "t6031-disabled"),
 ], ids=["gpu-off", "gpu-on-then-off", "gpu-on", "master-off", "master-off-gpu-on",
         "master-off-dcp-on", "dcp-on", "dcp-off", "both-off"])
+@pytest.mark.parametrize("board", ["j516c"])
 @pytest.mark.parametrize("build", STAGE2)
-def test_j516c_owner_lines_are_kept(tools, build, config, lines, select):
-    b = boot(tools, build, config, board="j516c")
+def test_t6031_owner_lines_are_kept(tools, build, board, config, lines, select):
+    b = boot(tools, build, config, board=board)
     booted(b)
     assert t6031_lines(b) == lines and b.select == select
     assert bool(b.probes) == (select == "t6031-g15")
     assert b.armed & {MAX_DCP, MAX_GPU} == {k for k, v in lines.items() if v == "1"}
 
 
-@pytest.mark.parametrize("board", ["j514c", "j514m", "j516m", "j293"])
+@pytest.mark.parametrize("build", STAGE2)
+def test_the_j514c_gets_the_display_default_only(tools, build):
+    """Its GPU power inputs are stand-ins, so the GPU stays off and nothing is read or probed"""
+    b = boot(tools, build, b"", board="j514c")
+    booted(b)
+    assert t6031_lines(b) == {MAX_DCP: "1"} and b.select == "t6031-disabled"
+    assert not b.probes
+
+
+@pytest.mark.parametrize("config,lines,select", [
+    (b"chosen.aurora,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"}, "t6031-disabled"),
+    (b"chosen.aurora,t6031-gpu=1\nchosen.aurora,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"},
+     "t6031-disabled"),
+    (b"chosen.aurora,t6031-gpu=1\n", MAX, "t6031-g15"),
+    (b"chosen.aurora,m3-defaults=0\n", {}, "t6031-disabled"),
+    (b"chosen.aurora,m3-defaults=0\nchosen.aurora,t6031-gpu=1\n", {MAX_GPU: "1"}, "t6031-g15"),
+    (b"chosen.aurora,t6031-dcp=1\n", {MAX_DCP: "1"}, "t6031-disabled"),
+    (b"chosen.aurora,t6031-dcp=0\n", {MAX_DCP: "0"}, "t6031-disabled"),
+], ids=["gpu-off", "gpu-on-then-off", "gpu-on", "master-off", "master-off-gpu-on", "dcp-on",
+        "dcp-off"])
+@pytest.mark.parametrize("build", STAGE2)
+def test_j514c_owner_lines_are_kept(tools, build, config, lines, select):
+    b = boot(tools, build, config, board="j514c")
+    booted(b)
+    assert t6031_lines(b) == lines and b.select == select
+    assert bool(b.probes) == (select == "t6031-g15")
+
+
+@pytest.mark.parametrize("board", ["j293"])
 @pytest.mark.parametrize("build", STAGE2)
 def test_other_maxes_and_macs_get_no_default(tools, build, board):
     b = boot(tools, build, b"", board=board)
     booted(b)
     assert not any(n.startswith(M3_LINES) for n in b.chosen), b.stdout
     assert not b.probes
-    # the J514C reaches the T6031 entry, which needs its line as before; T6034 has no GPU path
-    assert b.select == ("t6031-disabled" if board == "j514c" else "none")
+    assert b.select == "none"
 
 
 @pytest.mark.parametrize("config,lines", [
-    (b"chosen.asahi,t6031-gpu=1\n", {MAX_GPU: "1"}),
-    (b"chosen.asahi,t6031-gpu=1\nchosen.asahi,t6031-dcp=1\n", MAX),
+    (b"chosen.aurora,t6031-gpu=1\n", MAX),
+    (b"chosen.aurora,t6031-gpu=1\nchosen.aurora,t6031-dcp=1\n", MAX),
 ], ids=["gpu", "gpu-dcp"])
 @pytest.mark.parametrize("build", STAGE2)
-def test_the_j514c_manual_line_works_as_before(tools, build, config, lines):
+def test_explicit_j514c_gpu_lines_turn_its_gpu_on(tools, build, config, lines):
     b = boot(tools, build, config, board="j514c")
     booted(b)
     assert t6031_lines(b) == lines and b.select == "t6031-g15"
 
 
 @pytest.mark.parametrize("config,armed,select", [
-    (GPU_OFF, set(AIR) - {"asahi,t8122-gpu"}, "reservation-only"),
+    (GPU_OFF, set(AIR) - {"aurora,t8122-gpu"}, "reservation-only"),
     (GPU_ON, set(AIR), "g15-standin"),
-    (GPU_ON + GPU_OFF, set(AIR) - {"asahi,t8122-gpu"}, "reservation-only"),
-    (b"chosen.asahi,t8122-dcp=0\n" + GPU_ON, {"asahi,t8122-gpu"}, "g15"),
-    (b"chosen.asahi,t8122-dcp=0\n", set(), "reservation-only"),
-    (b"chosen.asahi,m3-defaults=0\n", set(), "reservation-only"),
+    (GPU_ON + GPU_OFF, set(AIR) - {"aurora,t8122-gpu"}, "reservation-only"),
+    (b"chosen.aurora,t8122-dcp=0\n" + GPU_ON, {"aurora,t8122-gpu"}, "g15"),
+    (b"chosen.aurora,t8122-dcp=0\n", set(), "reservation-only"),
+    (b"chosen.aurora,m3-defaults=0\n", set(), "reservation-only"),
 ], ids=["gpu-off", "gpu-on", "gpu-on-then-off", "dcp-off-gpu-on", "dcp-off", "master-off"])
 @pytest.mark.parametrize("build", STAGE2)
 def test_owner_lines_are_kept(tools, build, config, armed, select):
@@ -576,7 +663,7 @@ def test_owner_lines_are_kept(tools, build, config, armed, select):
 def test_a_full_but_not_overflowing_chosen_buffer_is_no_loss(tools, build):
     b = boot(tools, build, GPU_ON + fill(build, keep=1))
     booted(b)
-    assert "asahi,t8122-gpu" in b.armed
+    assert "aurora,t8122-gpu" in b.armed
 
 
 @pytest.mark.parametrize("header", [b"\x30\x83\x01\x02\x00", b"\x30\x83\x3d\x0a\x12"],
@@ -585,7 +672,7 @@ def test_a_full_but_not_overflowing_chosen_buffer_is_no_loss(tools, build):
 def test_an_img4_end_is_no_loss(tools, build, header):
     b = boot(tools, build, GPU_ON, trailer=header + b"\x16\x04IMG4" + bytes(8))
     booted(b)
-    assert "asahi,t8122-gpu" in b.armed
+    assert "aurora,t8122-gpu" in b.armed
 
 
 @pytest.mark.parametrize("config", [b"foo=bar\n", b"junk\nfoo=bar\n"],
@@ -594,7 +681,7 @@ def test_an_img4_end_is_no_loss(tools, build, header):
 def test_lines_m1n1_does_not_know_are_no_loss(tools, build, config):
     b = boot(tools, build, GPU_ON + config)
     booted(b)
-    assert "asahi,t8122-gpu" in b.armed
+    assert "aurora,t8122-gpu" in b.armed
 
 
 @pytest.mark.parametrize("build", STAGE2)
@@ -604,48 +691,61 @@ def test_literal_display_zero_is_the_framebuffer_setting(tools, build):
     assert set(AIR) <= b.armed
 
 
-# ---- a lost line: no graphics on the four boards, and the Mac still boots ----
+# ---- a lost line: no graphics on the supported boards, and the Mac still boots ----
 
 LOSSES = {
     "gpu-on-fillers-lost-gpu-off": lambda build: GPU_ON + fill(build, keep=1) + GPU_OFF,
-    "missing-newline": lambda build: GPU_ON + b"chosen.asahi,t8122-gpu=0",
-    "overlong-value": lambda build: GPU_ON + b"chosen.asahi,t8122-gpu=0" + b"x" * 1025 + b"\n",
+    "missing-newline": lambda build: GPU_ON + b"chosen.aurora,t8122-gpu=0",
+    "overlong-value": lambda build: GPU_ON + b"chosen.aurora,t8122-gpu=0" + b"x" * 1025 + b"\n",
     "overlong-name": lambda build: GPU_ON + b"chosen." + b"n" * 70 + b"=0\n",
     "overlong-earlier-line": lambda build: GPU_ON + b"display=" + b"x" * 1100 + b"\n" + GPU_OFF,
     "swallowed-line": lambda build: GPU_ON + b"junk\n" + GPU_OFF,
     "unknown-after-config": lambda build: GPU_ON + b"\x01\x02\x03\x04unknown\x00" + GPU_OFF,
     "unknown-after-kernel": lambda build: b"\x01\x02\x03\x04unknown\x00" + GPU_OFF,
+    "bad-devicetree-after-config": lambda build: GPU_ON + BAD_DTB + GPU_OFF,
+    "bad-devicetree-after-kernel": lambda build: BAD_DTB + GPU_OFF,
     "marker-line": lambda build: GPU_ON + LOST,
 }
 
 
+@pytest.mark.parametrize("board", ["j613", "j504"])
 @pytest.mark.parametrize("loss", sorted(LOSSES))
 @pytest.mark.parametrize("build", STAGE2)
-def test_a_lost_line_keeps_air_graphics_off_and_boots(tools, build, loss):
-    graphics_off(boot(tools, build, LOSSES[loss](build)))
+def test_a_lost_line_keeps_air_graphics_off_and_boots(tools, build, loss, board):
+    graphics_off(boot(tools, build, LOSSES[loss](build), board=board), board=board)
 
 
 @pytest.mark.parametrize("build", STAGE2)
 def test_a_lost_line_keeps_pro_graphics_off_and_boots(tools, build):
-    config = (b"chosen.asahi,t6030-gpu=1\nchosen.asahi,t6030-dcpext=1\n" +
-              fill(build, keep=2) + b"chosen.asahi,t6030-gpu=0\n")
+    config = (b"chosen.aurora,t6030-gpu=1\nchosen.aurora,t6030-dcpext=1\n" +
+              fill(build, keep=2) + b"chosen.aurora,t6030-gpu=0\n")
     graphics_off(boot(tools, build, config, board="j516s"), board="j516s")
 
 
 @pytest.mark.parametrize("loss", sorted(LOSSES))
 @pytest.mark.parametrize("build", STAGE2)
 def test_a_lost_line_keeps_max_graphics_off_and_boots(tools, build, loss):
-    config = LOSSES[loss](build).replace(b"asahi,t8122-gpu", b"asahi,t6031-gpu")
+    config = LOSSES[loss](build).replace(b"aurora,t8122-gpu", b"aurora,t6031-gpu")
     graphics_off(boot(tools, build, config, board="j516c"), board="j516c")
 
 
 @pytest.mark.parametrize("build", STAGE2)
 def test_a_lost_line_drops_the_owners_max_lines_and_keeps_the_rest(tools, build):
-    config = (b"chosen.asahi,t6031-gpu=1\nchosen.asahi,t6031-dcp=1\nchosen.asahi,m3-defaults=0\n"
-              + fill(build, keep=3) + b"chosen.asahi,t6031-gpu=0\n")
+    config = (b"chosen.aurora,t6031-gpu=1\nchosen.aurora,t6031-dcp=1\nchosen.aurora,m3-defaults=0\n"
+              + fill(build, keep=3) + b"chosen.aurora,t6031-gpu=0\n")
     b = boot(tools, build, config, board="j516c")
     graphics_off(b, board="j516c")
-    assert b.chosen["asahi,m3-defaults"] == "0" and b.chosen["test,filler"] == "1"
+    assert b.chosen["aurora,m3-defaults"] == "0" and b.chosen["test,filler"] == "1"
+
+
+@pytest.mark.parametrize("board", ["j514m", "j516m", "t6034x"])
+@pytest.mark.parametrize("build", STAGE2)
+def test_a_lost_line_disables_the_t6034_gpu_and_boots(tools, build, board):
+    """The owner's own GPU line is dropped too, and the GPU node is disabled before any measurement"""
+    config = (b"chosen.aurora,t6034-gpu=1\nchosen.aurora,t6034-dcp=1\n" +
+              fill(build, keep=2) + b"chosen.aurora,t6034-gpu=0\n")
+    graphics_off(boot(tools, build, config, board=board), board=board)
+    graphics_off(boot(tools, build, b"chosen.aurora,t6034-gpu=1\n" + LOST, board=board), board=board)
 
 
 @pytest.mark.parametrize("build", STAGE2)
@@ -663,16 +763,13 @@ def test_a_kboot_table_too_small_for_the_config(tools, build):
     graphics_off(boot(tools, build, b"tso=1\n" + GPU_ON + lines))
 
 
-@pytest.mark.parametrize("board,line", [("j514c", b"chosen.asahi,t6031-gpu="),
-                                        ("j516m", b"chosen.asahi,t6031-gpu="),
+@pytest.mark.parametrize("board,line", [("j516m", b"chosen.aurora,t6031-gpu="),
                                         ("j293", b"chosen.test,switch=")])
 @pytest.mark.parametrize("build", STAGE2)
 def test_other_boards_keep_their_lines_after_a_loss(tools, build, board, line):
     b = boot(tools, build, line + b"1\n" + fill(build, keep=1) + line + b"0\n", board=board)
     booted(b)
     assert b.chosen[line[7:-1].decode()] == "1"   # as before the M3 defaults: no rule there
-    if board == "j514c":
-        assert b.select == "t6031-g15"
 
 
 # ---- the chainload route ----
@@ -682,36 +779,36 @@ def test_stage_1_hands_its_loss_on_after_every_owner_line(tools):
     lines = forwarded.splitlines(keepends=True)
     assert lines[-1] == LOST and lines.count(LOST) == 1
     assert len(lines) == MAX_CHOSEN_VARS + 1           # all of chosen[], then the loss
-    b = boot(tools, "stage2", GPU_ON + b"chosen.asahi,m3-defaults=1\n", trailer=forwarded)
+    b = boot(tools, "stage2", GPU_ON + b"chosen.aurora,m3-defaults=1\n", trailer=forwarded)
     graphics_off(b)
 
 
 def test_stage_1_loss_keeps_max_graphics_off(tools):
-    forwarded = stage1(tools, fill("stage1") + b"chosen.asahi,t6031-gpu=0\n")
+    forwarded = stage1(tools, fill("stage1") + b"chosen.aurora,t6031-gpu=0\n")
     assert forwarded.endswith(LOST)
-    graphics_off(boot(tools, "stage2", b"chosen.asahi,t6031-gpu=1\n", board="j516c",
+    graphics_off(boot(tools, "stage2", b"chosen.aurora,t6031-gpu=1\n", board="j516c",
                       trailer=forwarded), board="j516c")
 
 
 def test_a_clean_stage_1_leaves_the_j516c_default(tools):
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = boot(tools, "stage2", b"", board="j516c", trailer=forwarded)
     booted(b)
     assert t6031_lines(b) == MAX and b.select == "t6031-g15"
 
 
 def test_stage_1_loss_survives_a_stage_2_owner_marker_line(tools):
-    forwarded = stage1(tools, b"chosen.asahi,t8122-gpu=0" + b"x" * 1025 + b"\n")
+    forwarded = stage1(tools, b"chosen.aurora,t8122-gpu=0" + b"x" * 1025 + b"\n")
     assert forwarded.endswith(LOST)
     graphics_off(boot(tools, "stage2", GPU_ON + b"m1n1.config-lost=0\n", trailer=forwarded))
 
 
 def test_a_clean_stage_1_hands_over_its_lines_only(tools):
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     assert b"config-lost" not in forwarded
     b = boot(tools, "stage2", GPU_ON, trailer=forwarded)
     booted(b)
-    assert "asahi,t8122-gpu" in b.armed and b.chosen["asahi,efi-system-partition"] == "X"
+    assert "aurora,t8122-gpu" in b.armed and b.chosen["aurora,efi-system-partition"] == "X"
 
 
 def test_stage_2_overflowing_with_stage_1_lines_keeps_graphics_off(tools):
@@ -724,7 +821,7 @@ def test_stage_2_overflowing_with_stage_1_lines_keeps_graphics_off(tools):
 def test_a_configured_stage_1_hands_on_a_loss_within_its_capacity(tools):
     forwarded = stage1(tools, GPU_ON + b"junk\n" + GPU_OFF, configured=True)
     lines = forwarded.splitlines(keepends=True)
-    assert lines[-2:] == [b"chosen.asahi,efi-system-partition=ESP-UUID\n", LOST]
+    assert lines[-2:] == [b"chosen.aurora,efi-system-partition=ESP-UUID\n", LOST]
     graphics_off(boot(tools, "stage2", GPU_ON, trailer=forwarded))
 
 
@@ -742,15 +839,15 @@ def test_a_configured_stage_1_with_a_full_chosen_buffer_still_refuses_as_before(
 def test_fourteen_owner_lines_overflow_stage_2_after_a_configured_stage_1(tools, board):
     """Stage 2 keeps its own tag, then 14 owner lines, then stage 1's tag and ESP line: the last
     one does not fit. The M3 default boards drop graphics and boot; other Macs boot as before."""
-    gpu = {"j613": b"chosen.asahi,t8122-gpu=1\n", "j516s": b"chosen.asahi,t6030-gpu=1\n",
-           "j516c": b"chosen.asahi,t6031-gpu=1\n", "j293": b"chosen.test,switch=1\n"}[board]
+    gpu = {"j613": b"chosen.aurora,t8122-gpu=1\n", "j516s": b"chosen.aurora,t6030-gpu=1\n",
+           "j516c": b"chosen.aurora,t6031-gpu=1\n", "j293": b"chosen.test,switch=1\n"}[board]
     owner = gpu + b"".join(b"chosen.test,owner-%d=1\n" % i for i in range(13))
     forwarded = stage1(tools, b"", configured=True)
     assert forwarded.count(b"\n") == 2 and b"config-lost" not in forwarded
     b = boot(tools, "stage2", owner, board=board, trailer=forwarded)
     if board == "j293":
         booted(b)
-        assert b.chosen["test,switch"] == "1" and "asahi,efi-system-partition" not in b.chosen
+        assert b.chosen["test,switch"] == "1" and "aurora,efi-system-partition" not in b.chosen
     else:
         graphics_off(b, board)
 
@@ -782,7 +879,7 @@ def boot_object_tail():
 def test_a_mach_o_stage_1_hands_over_a_complete_config_as_complete(tools):
     forwarded = stage1(tools, boot_object_tail(), configured=True)
     assert forwarded.splitlines(keepends=True)[1:] == [
-        b"chosen.asahi,efi-system-partition=ESP-UUID\n"]
+        b"chosen.aurora,efi-system-partition=ESP-UUID\n"]
     b = boot(tools, "stage2", b"", trailer=forwarded)
     booted(b)
     assert set(AIR) <= b.armed and b.select == "g15-standin"
@@ -808,14 +905,14 @@ def test_a_mach_o_stage_1_reads_its_own_lines_up_to_the_plist(tools, config, los
     lines = page_of_lines(config)
     assert len(lines) % 0x4000 == 0
     forwarded = stage1(tools, lines + boot_object_tail(), configured=True)
-    assert forwarded.startswith(b"chosen.asahi,m1n1-stage1-version=host-test\n" + GPU_ON)
+    assert forwarded.startswith(b"chosen.aurora,aura-stage1-version=host-test\n" + GPU_ON)
     assert forwarded.count(LOST) == lost and forwarded.endswith(LOST) == lost
     b = boot(tools, "stage2", b"", trailer=forwarded)
     if lost:
         graphics_off(b)
     else:
         booted(b)
-        assert b.chosen["asahi,t8122-gpu"] == "0" and b.select == "reservation-only"
+        assert b.chosen["aurora,t8122-gpu"] == "0" and b.select == "reservation-only"
 
 
 # ---- from /etc/m1n1.conf through update-m1n1 ----
@@ -858,11 +955,11 @@ def run_updater(tools, conf, board="j613", fix_last_line=False):
 
 
 def test_updater_gpu_on_then_off_keeps_the_gpu_off(tools):
-    image = run_updater(tools, b"chosen.asahi,t8122-gpu=1\n# a comment\nchosen.asahi,t8122-gpu=0\n")
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    image = run_updater(tools, b"chosen.aurora,t8122-gpu=1\n# a comment\nchosen.aurora,t8122-gpu=0\n")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = run(tools, "stage2", image + forwarded)
     booted(b)
-    assert b.chosen["asahi,t8122-gpu"] == "0" and b.select == "reservation-only"
+    assert b.chosen["aurora,t8122-gpu"] == "0" and b.select == "reservation-only"
 
 
 def test_updater_many_owner_lines_overflow_stage_2_and_keep_graphics_off(tools):
@@ -878,7 +975,7 @@ def test_updater_empty_config_hands_the_j516c_display_and_gpu_over_on_the_boot_t
     """No /etc/m1n1.conf line and no second boot: the boot.bin update-m1n1 writes carries the
     defaults itself"""
     image = run_updater(tools, b"", board="j516c")
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = run(tools, "stage2", image + forwarded, board="j516c")
     booted(b)
     assert t6031_lines(b) == MAX and {MAX_DCP, MAX_GPU} <= b.armed and b.select == "t6031-g15"
@@ -887,8 +984,8 @@ def test_updater_empty_config_hands_the_j516c_display_and_gpu_over_on_the_boot_t
 def test_updater_j516c_gpu_zero_keeps_the_handoff_off(tools):
     """An existing GPU =0 (as an earlier installer wrote it) stays the owner's: the GPU stays off,
     and only the display default is added"""
-    image = run_updater(tools, b"chosen.asahi,t6031-gpu=0\n", board="j516c")
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    image = run_updater(tools, b"chosen.aurora,t6031-gpu=0\n", board="j516c")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = run(tools, "stage2", image + forwarded, board="j516c")
     booted(b)
     assert t6031_lines(b) == {MAX_DCP: "1", MAX_GPU: "0"} and MAX_GPU not in b.armed
@@ -896,8 +993,8 @@ def test_updater_j516c_gpu_zero_keeps_the_handoff_off(tools):
 
 
 def test_updater_j516c_dcp_zero_keeps_the_display_handoff_off(tools):
-    image = run_updater(tools, b"chosen.asahi,t6031-dcp=0\n", board="j516c")
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    image = run_updater(tools, b"chosen.aurora,t6031-dcp=0\n", board="j516c")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = run(tools, "stage2", image + forwarded, board="j516c")
     booted(b)
     assert t6031_lines(b) == {MAX_DCP: "0", MAX_GPU: "1"} and MAX_DCP not in b.armed
@@ -905,27 +1002,27 @@ def test_updater_j516c_dcp_zero_keeps_the_display_handoff_off(tools):
 
 
 def test_updater_j514s_gpu_zero_keeps_the_handoff_off(tools):
-    image = run_updater(tools, b"chosen.asahi,t6030-gpu=0\n", board="j514s")
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    image = run_updater(tools, b"chosen.aurora,t6030-gpu=0\n", board="j514s")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = run(tools, "stage2", image + forwarded, board="j514s")
     booted(b)
-    assert b.chosen["asahi,t6030-gpu"] == "0" and "asahi,t6030-dcp" in b.armed
+    assert b.chosen["aurora,t6030-gpu"] == "0" and "aurora,t6030-dcp" in b.armed
 
 
 @pytest.mark.xfail(strict=True, reason="upstream update-m1n1's `while read line` drops a last "
                    "line without its newline before m1n1 sees it")
 def test_updater_last_line_without_newline_reaches_m1n1(tools):
-    image = run_updater(tools, GPU_ON + b"chosen.asahi,t8122-gpu=0")
+    image = run_updater(tools, GPU_ON + b"chosen.aurora,t8122-gpu=0")
     assert image.endswith(GPU_OFF)
 
 
 def test_updater_read_loop_fix_keeps_a_last_line_without_newline(tools):
-    image = run_updater(tools, GPU_ON + b"chosen.asahi,t8122-gpu=0", fix_last_line=True)
+    image = run_updater(tools, GPU_ON + b"chosen.aurora,t8122-gpu=0", fix_last_line=True)
     assert image.endswith(GPU_OFF)
-    forwarded = stage1(tools, b"chosen.asahi,efi-system-partition=X\n")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     b = run(tools, "stage2", image + forwarded)
     booted(b)
-    assert b.chosen["asahi,t8122-gpu"] == "0"
+    assert b.chosen["aurora,t8122-gpu"] == "0"
 
 
 # ---- hib=: a line of stage 2's own asks kboot for the fixed hibernation layout ----
@@ -939,9 +1036,11 @@ def test_hib_line_asks_for_the_layout_and_is_no_loss(tools, build):
     b = boot(tools, build, b"hib=1\n")
     booted(b)
     assert hib_requests(b) == ["1"] and set(AIR) <= b.armed
+    assert [line[10:] for line in b.stdout.splitlines() if line.startswith("HIBRESUME ")] == ["1"]
     b = boot(tools, build, b"hib=1\nhib=0\n")
     booted(b)
     assert hib_requests(b) == ["1", "0"]
+    assert [line[10:] for line in b.stdout.splitlines() if line.startswith("HIBRESUME ")] == ["1", "0"]
 
 
 @pytest.mark.parametrize("build", STAGE2)
@@ -994,3 +1093,25 @@ def test_pre_m4_ignores_sart_entries(tools, build):
     b = boot(tools, build, b"", trailer=SART)
     booted(b)
     assert nvme_events(b) == ["shutdown keep=0", "handoff keep=0"], b.stdout
+
+@pytest.mark.parametrize("build", STAGE2)
+@pytest.mark.parametrize("config,gpu,display", [
+    (b"", False, True),                       # the display default only: stand-in power inputs
+    (b"chosen.aurora,t6034-gpu=1\n", True, True),  # the owner opts in
+    (b"chosen.aurora,t6034-gpu=0\n", False, True),
+    (b"chosen.aurora,t6034-dcp=0\n", False, False),
+    (b"chosen.aurora,t6034-dcp=0\nchosen.aurora,t6034-gpu=1\n", True, False),
+    (b"chosen.aurora,m3-defaults=0\n", False, False),
+    (b"chosen.aurora,m3-defaults=0\nchosen.aurora,t6034-gpu=1\n", True, False),
+    (b"chosen.aurora,m3-defaults=0\nchosen.aurora,t6034-dcp=1\n", False, True),
+    (LOST, False, False),
+])
+@pytest.mark.parametrize("board", ["j514m", "j516m", "t6034x"])
+def test_t6034_defaults_and_owner_choices(tools, build, board, config, gpu, display):
+    b = boot(tools, build, config, board=board)
+    booted(b)
+    assert ("aurora,t6034-gpu" in b.armed) == gpu
+    assert ("aurora,t6034-dcp" in b.armed) == display
+    assert bool(b.probes) == gpu
+    if gpu:
+        assert b.select == "t6034-g15"

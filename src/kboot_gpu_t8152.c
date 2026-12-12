@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* Read-only G18G firmware admission (26A428, 26B123); never starts either GPU ASC. */
+/* Read-only G18G firmware admission (26A428, 26B123, 26B7124/26B7131); never starts either GPU ASC.
+ */
 #include "adt.h"
 #include "kboot.h"
 #include "malloc.h"
@@ -143,9 +144,11 @@ int dt_set_gpu_t8152(void *dt)
     int reserved = fdt_path_offset(dt, "/reserved-memory");
     u64 dram, dram_size, width, mode, vm;
     if (gpu < 0 || chosen < 0 || sgx < 0 || defaults < 0 || reserved < 0 || chip_id != T8152 ||
-        board_id != 0x24 || !string_is(sgx, "compatible", "gpu,t8152") ||
-        !number(chosen, "dram-base", &dram) || !number(chosen, "dram-size", &dram_size) ||
-        !dram_size || dram > UINT64_MAX - dram_size ||
+#ifndef ESP_STAGE2
+        board_id != 0x24 ||
+#endif
+        !string_is(sgx, "compatible", "gpu,t8152") || !number(chosen, "dram-base", &dram) ||
+        !number(chosen, "dram-size", &dram_size) || !dram_size || dram > UINT64_MAX - dram_size ||
         !number(defaults, "uat-vaddr-size", &width) || width != 43 ||
         !number(sgx, "agx-address-space-mgmt-mode", &mode) || mode != 1 ||
         !number(sgx, "rtkit-private-vm-region-base", &vm) || fdt_address_cells(dt, reserved) != 2 ||
@@ -283,4 +286,98 @@ refused:
     }
     printf("FDT: refusing unrecognized G18G firmware or memory layout\n");
     return -1;
+}
+
+/*
+ * The GPU's performance states, from this Mac's ADT (/arm-io/sgx), on the agx node for the
+ * kernel, independent of the firmware admission above:
+ *
+ *   apple,perf-states       = <hz mV> for each state, from perf-states {u32 freq, u32 volt}
+ *   apple,perf-states-sram  = <mV> for each state, from perf-states-sram {u32 freq, u32 volt}
+ *
+ * The selector is the hardware: an apple,agx-t8152 node in the tree and a gpu,t8152 /arm-io/sgx
+ * in the ADT, on any T8152 board. Both tables must have exactly gpu-num-perf-states + 1 rows,
+ * state 0 at frequency 0, the other states at strictly increasing frequencies, and the SRAM table
+ * must list the same frequencies. Both tables are written on a copy of the tree, which replaces
+ * the tree only when both writes succeeded. Any refusal (a failed check, no memory for the copy,
+ * no room for either table) publishes nothing, leaves whatever perf-states pair the tree already
+ * had exactly as it was, and the boot goes on: never fatal. The values are passed on as they
+ * are; the kernel judges them.
+ */
+#define T8152_MAX_PERF_STATES 32
+
+struct t8152_perf_state {
+    u32 freq, volt;
+};
+
+int dt_set_gpu_perf_states_t8152(void *dt)
+{
+    struct t8152_perf_state core[T8152_MAX_PERF_STATES], sram[T8152_MAX_PERF_STATES];
+    fdt32_t out[2 * T8152_MAX_PERF_STATES], out_sram[T8152_MAX_PERF_STATES];
+    const char *why = "the ADT has no gpu,t8152 /arm-io/sgx";
+    const void *p, *q;
+    void *copy;
+    u32 len, sram_len;
+    u64 n;
+    int gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
+
+    if (gpu < 0 || chip_id != T8152)
+        return 0;
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    if (sgx < 0 || !string_is(sgx, "compatible", "gpu,t8152"))
+        goto refused;
+    why = "gpu-num-perf-states is missing or out of range";
+    if (!number(sgx, "gpu-num-perf-states", &n) || !n || n >= T8152_MAX_PERF_STATES)
+        goto refused;
+    n++;
+    why = "perf-states or perf-states-sram does not have gpu-num-perf-states + 1 rows";
+    p = adt_getprop(adt, sgx, "perf-states", &len);
+    q = adt_getprop(adt, sgx, "perf-states-sram", &sram_len);
+    if (!p || !q || len != n * sizeof(*core) || sram_len != n * sizeof(*sram))
+        goto refused;
+    memcpy(core, p, len);
+    memcpy(sram, q, sram_len);
+    why = "state 0 is not at frequency 0";
+    if (core[0].freq || sram[0].freq)
+        goto refused;
+    for (u32 i = 0; i < n; i++) {
+        why = "the frequencies do not strictly increase";
+        if (i && core[i].freq <= core[i - 1].freq)
+            goto refused;
+        why = "perf-states-sram lists other frequencies than perf-states";
+        if (sram[i].freq != core[i].freq)
+            goto refused;
+        out[2 * i] = cpu_to_fdt32(core[i].freq);
+        out[2 * i + 1] = cpu_to_fdt32(core[i].volt);
+        out_sram[i] = cpu_to_fdt32(sram[i].volt);
+    }
+
+    /* Both or neither: stage both writes on a copy, commit it only when both succeeded. */
+    why = "no memory for a copy of the device tree";
+    size_t size = fdt_totalsize(dt);
+    copy = malloc(size);
+    if (!copy)
+        goto refused;
+    memcpy(copy, dt, size);
+    why = "the device tree has no room for the tables";
+    gpu = fdt_node_offset_by_compatible(copy, -1, "apple,agx-t8152");
+    if (gpu < 0 || fdt_setprop(copy, gpu, "apple,perf-states", out, n * 2 * sizeof(*out))) {
+        free(copy);
+        goto refused;
+    }
+    gpu = fdt_node_offset_by_compatible(copy, -1, "apple,agx-t8152");
+    if (gpu < 0 ||
+        fdt_setprop(copy, gpu, "apple,perf-states-sram", out_sram, n * sizeof(*out_sram))) {
+        free(copy);
+        goto refused;
+    }
+    memcpy(dt, copy, size);
+    free(copy);
+    printf("FDT: G18G %u performance states copied from the ADT\n", (u32)n);
+    return 0;
+
+refused:
+    printf("FDT: G18G performance states not published: %s; the tree's own left as they were\n",
+           why);
+    return 0;
 }

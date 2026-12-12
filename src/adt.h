@@ -25,6 +25,32 @@ struct adt_node_hdr {
 /* Required for Rust until we move xnuboot across */
 u32 adt_get_size(void);
 
+/* A proxy session may replace the ADT only after indexed traversals have quiesced. */
+bool adt_index_proxy_enter(void);
+void adt_index_proxy_exit(void);
+/* A nested reservation borrows the outer command's ownership and needs no release. */
+enum adt_proxy_lease {
+    ADT_PROXY_BUSY = -1,
+    ADT_PROXY_NONE,
+    ADT_PROXY_WRITE,
+    ADT_PROXY_DISPATCH,
+    ADT_PROXY_NESTED,
+    ADT_PROXY_SUBMIT,
+    ADT_PROXY_GUEST_SERVICE,
+};
+int adt_proxy_write_begin(void);
+void adt_proxy_memwrite_end(void);
+/* Ordinary dispatch reserves the tree but permits synchronous ADT use by its CPU. */
+int adt_proxy_call_begin(bool (*pending)(void));
+int adt_proxy_dispatch_begin(void);
+int adt_proxy_guest_begin(void);
+void adt_proxy_guest_resume(void);
+int adt_proxy_submit_begin(void);
+void adt_proxy_submit_end(void);
+void adt_proxy_dispatch_end(void);
+void adt_proxy_track_smp(bool (*pending)(void));
+bool adt_proxy_dma_allowed(size_t addr, size_t len);
+
 /* Basic sanity check */
 int adt_check_header(const void *adt);
 
@@ -62,17 +88,22 @@ int adt_get_reg(const void *adt, int *path, const char *prop, int idx, u64 *addr
 bool adt_is_compatible(const void *adt, int nodeoffset, const char *compat);
 bool adt_is_compatible_at(const void *adt, int nodeoffset, const char *compat, size_t index);
 
+/*
+ * The loops stop early at a node or property the reader rejects (a negative offset), so the body
+ * only ever sees offsets the reader validated.
+ */
 #define ADT_FOREACH_CHILD(adt, node)                                                               \
-    for (int _child_count = adt_get_child_count(adt, node); _child_count; _child_count = 0)        \
-        for (node = adt_first_child_offset(adt, node); _child_count--;                             \
+    for (int _child_count = adt_get_child_count(adt, node); _child_count > 0; _child_count = 0)    \
+        for (node = adt_first_child_offset(adt, node); _child_count-- > 0 && node >= 0;            \
              node = adt_next_sibling_offset(adt, node))
 
 #define ADT_FOREACH_PROPERTY(adt, node, prop)                                                      \
     for (int _prop_count = adt_get_property_count(adt, node),                                      \
              _poff = adt_first_property_offset(adt, node);                                         \
-         _prop_count; _prop_count = 0)                                                             \
-        for (const struct adt_property *prop = ADT_PROP(adt, _poff); _prop_count--;                \
-             prop = ADT_PROP(adt, _poff = adt_next_property_offset(adt, _poff)))
+         _prop_count > 0 && _poff >= 0; _prop_count = 0)                                           \
+        for (const struct adt_property *prop = ADT_PROP(adt, _poff); _prop_count-- > 0 && prop;    \
+             prop = (_poff = adt_next_property_offset(adt, _poff)) < 0 ? NULL                      \
+                                                                       : ADT_PROP(adt, _poff))
 
 /* Common ADT properties */
 struct adt_segment_ranges {

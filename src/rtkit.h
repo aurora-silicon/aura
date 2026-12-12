@@ -23,10 +23,35 @@ struct rtkit_buffer {
     bool owned;
 };
 
+/*
+ * What a later owner needs to adopt an RTKit session left running: the protocol version the
+ * session runs, the whole endpoint map the IOP announced (word i covers endpoints 32 * i to
+ * 32 * i + 31) and the system buffers given to it, each as the IOP addresses it and where it is.
+ */
+#define RTKIT_LIVE_MAX_BUFFERS 4
+
+#define RTKIT_LIVE_BUFFER_OWNED BIT(0) /* the loader allocated it (in its retained heap) */
+
+struct rtkit_live_buffer {
+    u32 ep;
+    u32 flags;
+    u64 iova;
+    u64 phys;
+    u64 size;
+};
+
+struct rtkit_live_state {
+    u32 version;
+    u32 epmap[8];
+    u32 n_buffers;
+    struct rtkit_live_buffer buffers[RTKIT_LIVE_MAX_BUFFERS];
+};
+
+bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st);
+
 rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *asc, dart_dev_t *dart,
                         iova_domain_t *dart_iovad, sart_dev_t *sart, bool sram);
 bool rtkit_quiesce(rtkit_dev_t *rtk);
-bool rtkit_quiesce_ap(rtkit_dev_t *rtk);
 bool rtkit_sleep(rtkit_dev_t *rtk);
 bool rtkit_idle(rtkit_dev_t *rtk);
 int rtkit_probe_hello(asc_dev_t *asc);
@@ -36,9 +61,23 @@ void rtkit_free(rtkit_dev_t *rtk);
 bool rtkit_has_owned_buffers(const rtkit_dev_t *rtk);
 
 bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep);
+/* Whether the IOP announced endpoint @ep in its endpoint map. */
+bool rtkit_has_endpoint(rtkit_dev_t *rtk, u32 ep);
+
+/*
+ * Copy @size bytes between @buffer and the IOP's buffer at @dva, which the IOP named in a
+ * message: to the IOP when @to_iop. Every page of the span must be mapped in the session's DART
+ * and land in RAM; nothing is mapped for it. With a NULL @buffer only that check is made.
+ */
+bool rtkit_access_remote(rtkit_dev_t *rtk, u64 dva, void *buffer, size_t size, bool to_iop);
+
 bool rtkit_boot(rtkit_dev_t *rtk);
+bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec);
 bool rtkit_boot_or_adopt(rtkit_dev_t *rtk, bool *adopted);
 bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec);
+bool rtkit_no_hello(const rtkit_dev_t *rtk);
+bool rtkit_crashed_in_warm_start(const rtkit_dev_t *rtk);
+bool rtkit_silent_after_power_wait(rtkit_dev_t *rtk);
 u32 rtkit_get_timeout(rtkit_dev_t *rtk);
 
 bool rtkit_can_recv(rtkit_dev_t *rtk);
