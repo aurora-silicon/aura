@@ -17,9 +17,9 @@ def _reg(*ranges):
     return b"".join(struct.pack("<QQ", addr, size) for addr, size in ranges)
 
 
-def _sibling_adt(soc, wdt_addr=None, wdt_size=0x4000, t6031_pst_size=0x14000):
+def _sibling_adt(soc, wdt_addr=None, wdt_size=0x4000, t6031_pst_size=0x14000,
+                 aon=0x308280000):
     ps = 0x300700000
-    aon = 0x308280000
     regs = [
         (ps, 0x180000), (aon, 0x80000), (ps - 0x700000, 0x80000), (aon - 0x27C000, 0x1000),
         (ps, 0x18000), (ps + 0x24000, 0x4000), (ps + 0x30000, 0x14000), (ps + 0x68000, 0x4000),
@@ -205,3 +205,14 @@ def test_s2r_soc_refuses_wdt_commit_page(s2r_host, tmp_path, soc):
                           capture_output=True, text=True)
     lines = proc.stdout.splitlines()
     assert lines[0] == "rc -1 missing S2R timer clear of /arm-io/wdt"
+
+
+def test_s2r_soc_refuses_wdt_commit_page_unaligned(s2r_host, tmp_path):
+    # The hooks cover an unaligned aon_pst from the start of its first page, so the check does too.
+    for wdt_addr, rc in ((None, "rc 0 missing -"),
+                         (0x3082D4000, "rc -1 missing S2R timer clear of /arm-io/wdt")):
+        adt_path = tmp_path / f"unaligned-{wdt_addr}.adt"
+        adt_path.write_bytes(_sibling_adt("t6030", wdt_addr=wdt_addr, aon=0x308280004))
+        proc = subprocess.run([str(s2r_host), str(adt_path), "42"], check=True,
+                              capture_output=True, text=True)
+        assert proc.stdout.splitlines()[0] == rc

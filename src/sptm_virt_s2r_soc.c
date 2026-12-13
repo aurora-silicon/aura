@@ -367,7 +367,8 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
 
     /* The commit, aon_pst's S2R_TIMER_OFF page, is never one the reset guard owns. */
     *missing = "S2R timer clear of /arm-io/wdt";
-    for (u64 pg = out->aon_pst.base; pg < out->aon_pst.base + out->aon_pst.size; pg += 0x4000)
+    for (u64 pg = out->aon_pst.base & ~0x3fffUL; pg < out->aon_pst.base + out->aon_pst.size;
+         pg += 0x4000)
         if ((pg & 0x7fff) == S2R_TIMER_OFF && s2r_on_wdt(adt, pg, 0x4000))
             return -1;
     if (passive && s2r_trace_groups(adt, path, ps, n_ps, n_reg, out, missing) < 0)
