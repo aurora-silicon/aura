@@ -192,6 +192,19 @@ static const struct {
     {"pmgr1,t6050", 11, 0x4000},
 };
 
+/* Whether any of [base, base + size)'s pages holds an /arm-io/wdt register. */
+static bool s2r_on_wdt(const void *adt, u64 base, u64 size)
+{
+    int path[8];
+    u64 a, s;
+    if (adt_path_offset_trace(adt, "/arm-io/wdt", path) < 0)
+        return false;
+    for (int i = 0; adt_get_reg(adt, path, "reg", i, &a, &s) >= 0; i++)
+        if ((a & ~0x3fffUL) < base + size && base < ALIGN_UP(a + s, 0x4000))
+            return true;
+    return false;
+}
+
 static int s2r_timer_only_trace(const void *adt, int *path, const u32 *ps, u32 n_ps, u32 n_reg,
                                 u32 timer_reg, u32 timer_off, struct s2r_soc *out,
                                 const char **missing)
@@ -208,6 +221,9 @@ static int s2r_timer_only_trace(const void *adt, int *path, const u32 *ps, u32 n
     if (timer->size < timer_off + 4)
         return -1;
     out->stop_timer = timer->base + timer_off;
+    *missing = "S2R timer clear of /arm-io/wdt";
+    if (s2r_on_wdt(adt, out->stop_timer & ~0x3fffUL, 0x4000))
+        return -1;
     *missing = "CPU, ACC and CPM windows";
     if (s2r_trace_cpus(adt, out) < 0)
         return -1;
@@ -290,6 +306,13 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
         if (out->n_skipped < (int)ARRAY_SIZE(out->skipped))
             out->skipped[out->n_skipped++] = pl->what;
     }
+
+    /* The commit, aon_pst's S2R_TIMER_OFF page, is never one the reset guard owns. */
+    *missing = "S2R timer clear of /arm-io/wdt";
+    for (u64 pg = out->aon_pst.base & ~0x3fffUL; pg < out->aon_pst.base + out->aon_pst.size;
+         pg += 0x4000)
+        if ((pg & 0x7fff) == S2R_TIMER_OFF && s2r_on_wdt(adt, pg, 0x4000))
+            return -1;
 
     /* The PMS's PMC pages: in the PMGR's only 16 MiB entry. */
     for (u32 i = 0, n = 0; i < n_reg; i++) {

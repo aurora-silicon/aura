@@ -58,9 +58,6 @@
 #define S2R_ARM_AFTER_S   (sptm_virt_s2r_arm_s ? sptm_virt_s2r_arm_s : 45)
 #define S2R_REARM_AFTER_S 3
 
-/* The S2R timer start in pmgr-aon-pst: the last step of XNU's quiesceHW. */
-#define S2R_TIMER_OFF 0x4000
-
 /* The always-on NUB's AP wake-source status words. */
 #define S2R_NUB_WAKE_WORDS 8
 
