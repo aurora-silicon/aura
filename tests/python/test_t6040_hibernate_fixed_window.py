@@ -33,6 +33,7 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6040 0x6040
 #define T6041 0x6041
 #define T6050 0x6050
+#define T8103 0x8103
 #define T8132 0x8132
 #define T8142 0x8142
 #define SZ_4K  0x1000UL
@@ -155,7 +156,7 @@ static const struct board J616C = {
 #define J616C_LOAD     0x10006b30000UL
 #define J616C_LOAD_MIN (LO + 0x1004000UL)
 
-static unsigned char input[1 << 16];
+static _Alignas(8) unsigned char input[1 << 16];
 
 static void reset_for(const struct board *b)
 {
@@ -163,7 +164,7 @@ static void reset_for(const struct board *b)
     window_problem = NULL;
     window_base = window_size = 0;
     fixed_requested = window_fixed = false;
-    hib_requested = hib_decided = false;
+    hib_requested = hib_explicit = hib_decided = false;
     hib_dt_base = hib_heap_base = hib_heap_end = hib_window_base = hib_window_end = 0;
     log_text[0] = 0;
     memset(map_count, 0, sizeof(map_count));
@@ -232,7 +233,7 @@ static int prepare_dt(void)
 {
     if (!ctxr_exec_os_may_start())
         return -1;
-    kboot_decide_hibernate_layout();
+    kboot_decide_hibernate_layout(input);
     assert(!fdt_open_into(input, dt, sizeof(blob)));
     heap_base = (u8 *)heap_base + 0x60000;
     if (dt_reserve_hibernate_layout())
@@ -601,22 +602,25 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
         start = kboot.index(signature)
         return kboot[start:kboot.index("\n}\n", start)]
 
+    uses_ctxr = body("static bool hib_chip_uses_ctxr_window(void)\n{")
+    assert "#ifdef ESP_STAGE2" in uses_ctxr
+    assert "if (chip_id == T6041)" in uses_ctxr
+    assert "return chip_id == T6040 || chip_id == T8142;" in uses_ctxr
     supported = body("static bool hib_chip_supported(void)\n{")
-    assert "#ifdef ESP_STAGE2" in supported
-    assert "if (chip_id == T6041)" in supported
-    assert "return chip_id == T6040 || chip_id == T8142;" in supported
+    assert "return hib_chip_uses_ctxr_window() || chip_id == T8103;" in supported
     default_on = body("static bool hib_chip_default_on(void)\n{")
     assert "return chip_id == T6040 || chip_id == T8142;" in default_on
     request_default = body("void kboot_request_hibernate_layout_default(void)\n{")
-    assert "if (hib_chip_default_on())" in request_default
+    assert "if (hib_chip_default_on() || chip_id == T8103)" in request_default
     assert "kboot_request_hibernate_layout(true);" in request_default
+    assert "hib_explicit = false;" in request_default
     request = body("void kboot_request_hibernate_layout(bool on)\n{")
-    assert "ctxr_exec_request_fixed_window(on && hib_chip_supported());" in request
+    assert "ctxr_exec_request_fixed_window(on && hib_chip_uses_ctxr_window());" in request
     refused = body("static const char *hib_layout_refused(")
     assert "if (!hib_chip_supported())" in refused
     assert "#ifdef ESP_STAGE2" in refused
-    assert "only known for T6040, T6041, and T8142" in refused
-    assert "only known for T6040 and T8142" in refused
+    assert "only known for T6040, T6041, T8103, and T8142" in refused
+    assert "only known for T6040, T8103, and T8142" in refused
     assert refused.index("ctxr_exec_window(&win, &win_size)") < \
         refused.index("!ctxr_exec_window_is_fixed()")
     ctxr = (REPO / "src/ctxr_exec.c").read_text()
