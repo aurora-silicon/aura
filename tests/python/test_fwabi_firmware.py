@@ -44,6 +44,18 @@ def test_g14c_unexpected_guard_rejected(directive):
     assert errors
 
 
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_t6034_has_both_g15c_members(build):
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == build and g['image'] == 'armfw_g15c')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6034', 'V27_2', 'g15c')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
+
+
 def test_emit_reproduces_rows():
     norm = lambda s: re.sub(r'\s+', '', s)
     rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}
@@ -102,12 +114,34 @@ def test_nub_text_size_is_checked(family, size, replacement):
     assert any('text_size' in e for e in errors), errors
 
 
+@pytest.mark.parametrize('replacement', ['0x50000', 'UNKNOWN_SIZE'])
+def test_g13x_nub_text_size_is_checked(replacement):
+    prefix = '"g13x 27.2 b000", {0}, 0, 0, '
+    changed = SOURCE.replace(prefix + '0x54000', prefix + replacement)
+    assert changed != SOURCE
+    errors, _, _ = gen.check(FACTS, changed)
+    assert any('text_size' in e for e in errors), errors
+
+
 @pytest.mark.parametrize('build', ['26B123', '26B131'])
-def test_missing_nub_text_fact_fails(build):
+@pytest.mark.parametrize('family', ['g14s', 'g13x'])
+def test_missing_nub_text_fact_fails(build, family):
     facts = copy.deepcopy(FACTS)
-    del facts['gpu_nub_text'][build]['g14s']
+    del facts['gpu_nub_text'][build][family]
     errors, _, _ = gen.check(facts, SOURCE)
-    assert any(f'g14s {build}: text_size' in e for e in errors), errors
+    assert any(f'{family} {build}: text_size' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_g15d_nub_identities(build):
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == build and g['image'] == 'armfw_g15d')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6032', 'V27_2', 'g15d')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
 
 
 def test_space_before_brace_still_parsed():
