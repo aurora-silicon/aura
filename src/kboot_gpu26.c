@@ -999,6 +999,28 @@ static const struct gpu26_target g14s_target = {
     .mbox_compat = "apple,asc-mailbox-v4",
 };
 
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+static const struct gpu26_target g13s_target = {
+    .tag = "G13S",
+    .sgx_compat = "gpu,t6000",
+    .gpu_compat = "apple,agx-t6000",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .mbox_compat = "apple,asc-mailbox-v4",
+    .zero_data_flag_3seg = true,
+    .sram_optional = true,
+};
+
+static const struct gpu26_target g13c_target = {
+    .tag = "G13C",
+    .sgx_compat = "gpu,t6000",
+    .gpu_compat = "apple,agx-t6001",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .mbox_compat = "apple,asc-mailbox-v4",
+    .zero_data_flag_3seg = true,
+    .sram_optional = true,
+};
+#endif
+
 struct g14g_handoff {
     struct t8122_gpu_fw fw;
     const struct fw_version_info *image;
@@ -1063,6 +1085,16 @@ int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image)
         target = &g14g_target;
     else if (adt_is_compatible(adt, sgx, g14s_target.sgx_compat))
         target = &g14s_target;
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    else if (adt_is_compatible(adt, sgx, g13s_target.sgx_compat)) {
+        if (gpu26_node(dt, &g13s_target) >= 0)
+            target = &g13s_target;
+        else if (gpu26_node(dt, &g13c_target) >= 0)
+            target = &g13c_target;
+        else
+            return -1;
+    }
+#endif
     else
         return -1;
 

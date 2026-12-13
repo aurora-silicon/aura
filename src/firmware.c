@@ -409,6 +409,16 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * on the MacBook Pro 14-inch (J414s). Linux's g14_v27_2 backend starts it.
      */
     {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6000 (M1 Pro, G13S) and T6001 (M1 Max, G13C): the headerless armfw_g13x images iBoot
+     * loads on macOS 27.2 (26B123/26B131). Linux's g14_v27_2 backend starts them.
+     */
+    {T6000, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6000, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+    {T6001, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6001, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+#endif
 };
 // clang-format on
 
