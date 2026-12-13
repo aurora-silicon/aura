@@ -110,6 +110,9 @@ void hv_t8152_gic_cpu_start(void);
 /* D1: level of a carrier-emulated SPI (hv_vdev_spi.h); re-evaluate them after GICD writes. */
 void hv_t8152_gic_spi_level(u32 intid, bool level);
 void hv_t8152_vspi_refresh(void);
+/* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */
+void hv_gic_spi_disable(u32 intid);
+void hv_gic_spi_reroute(u32 intid);
 void hv_kick_cpu(int cpu);
 /* Reset the machine only after NVMe is shut down; otherwise park (see hv.c). */
 void hv_safe_reset(const char *why) __attribute__((noreturn));
