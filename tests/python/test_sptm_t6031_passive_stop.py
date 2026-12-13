@@ -39,8 +39,10 @@ def test_t6031_passive_stop_setup_and_wake(tmp_path):
 #include <stdio.h>
 #include <string.h>
 
-typedef uint64_t u64;
-typedef int64_t s64;
+/* As on the target: macOS makes uint64_t unsigned long long, which the
+ * tracer's %lx formats reject under -Werror. */
+typedef unsigned long u64;
+typedef long s64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
