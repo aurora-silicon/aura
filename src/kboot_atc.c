@@ -4,6 +4,7 @@
 
 #include "kboot_atc.h"
 #include "adt.h"
+#include "atc_fuses.h"
 #include "boot_options.h"
 #include "devicetree.h"
 #include "dockchannel_uart.h"
@@ -14,30 +15,6 @@
 #include "libfdt/libfdt.h"
 
 #define MAX_ATC_DEVS 8
-
-#define CIO3PLL_DCO_NCTRL            0x2a38
-#define CIO3PLL_DCO_COARSEBIN_EFUSE0 GENMASK(6, 0)
-#define CIO3PLL_DCO_COARSEBIN_EFUSE1 GENMASK(23, 17)
-
-#define CIO3PLL_FRACN_CAN             0x2aa4
-#define CIO3PLL_DLL_CAL_START_CAPCODE GENMASK(18, 17)
-
-#define CIO3PLL_DTC_VREG        0x2a20
-#define CIO3PLL_DTC_VREG_ADJUST GENMASK(16, 14)
-
-#define AUS_COMMON_SHIM_BLK_VREG 0x0a04
-#define AUS_VREG_TRIM            GENMASK(6, 2)
-
-#define AUSPLL_DCO_EFUSE_SPARE         0x222c
-#define AUSPLL_RODCO_ENCAP_EFUSE       GENMASK(10, 9)
-#define AUSPLL_RODCO_BIAS_ADJUST_EFUSE GENMASK(14, 12)
-
-#define AUSPLL_FRACN_CAN         0x22a4
-#define AUSPLL_DLL_START_CAPCODE GENMASK(18, 17)
-
-#define AUSPLL_CLKOUT_DTC_VREG 0x2220
-#define AUSPLL_DTC_VREG_ADJUST GENMASK(16, 14)
-#define AUSPLL_DTC_VREG_BYPASS BIT(7)
 
 #define AUSPMA_RX_TOP_PMAFSM_RX_CTRL                     0x480
 #define AUSPMA_RX_TOP_PMAFSM_RX_CTRL_EQ_CDRLOCK_ON_START BIT(1)
@@ -56,14 +33,6 @@ struct adt_tunable_info {
     u32 reg_offset;
     u32 reg_size;
     bool required;
-};
-
-struct atc_fuse_info {
-    u64 fuse_addr;
-    u8 fuse_bit;
-    u8 fuse_len;
-    u32 reg_offset;
-    u32 reg_mask;
 };
 
 struct atc_fuse_hw {
@@ -321,34 +290,6 @@ static const struct adt_tunable_info atc_tunables_t8152_usb3[] = {
     {"tunable_LN0_TXSEQ_REGS_USB", "apple,tunable-lane0-usb", 0x4c80, 0x100, true},
 };
 
-static const struct atc_fuse_info atc_fuses_t8103_port0[] = {
-    {0x23d2bc434, 9, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE0},
-    {0x23d2bc434, 15, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE1},
-    {0x23d2bc434, 21, 2, CIO3PLL_FRACN_CAN, CIO3PLL_DLL_CAL_START_CAPCODE},
-    {0x23d2bc434, 23, 3, CIO3PLL_DTC_VREG, CIO3PLL_DTC_VREG_ADJUST},
-    {0x23d2bc434, 4, 5, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-    {0x23d2bc430, 29, 2, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_ENCAP_EFUSE},
-    {0x23d2bc430, 26, 3, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_BIAS_ADJUST_EFUSE},
-    {0x23d2bc434, 2, 2, AUSPLL_FRACN_CAN, AUSPLL_DLL_START_CAPCODE},
-    {0x23d2bc430, 31, 3, AUSPLL_CLKOUT_DTC_VREG, AUSPLL_DTC_VREG_ADJUST},
-    {0x23d2bc434, 4, 5, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-};
-
-static const struct atc_fuse_info atc_fuses_t8103_port1[] = {
-    {0x23d2bc438, 19, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE0},
-    {0x23d2bc438, 25, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE1},
-    {0x23d2bc438, 31, 1, CIO3PLL_FRACN_CAN, CIO3PLL_DLL_CAL_START_CAPCODE},
-    /* next three rows are some kind of workaround for port 1 */
-    {0x23d2bc438, 14, 5, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-    {0x23d2bc43c, 0, 1, CIO3PLL_FRACN_CAN, CIO3PLL_DLL_CAL_START_CAPCODE},
-    {0x23d2bc43c, 1, 3, CIO3PLL_DTC_VREG, CIO3PLL_DTC_VREG_ADJUST},
-    {0x23d2bc438, 7, 2, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_ENCAP_EFUSE},
-    {0x23d2bc438, 4, 3, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_BIAS_ADJUST_EFUSE},
-    {0x23d2bc438, 12, 2, AUSPLL_FRACN_CAN, AUSPLL_DLL_START_CAPCODE},
-    {0x23d2bc438, 9, 3, AUSPLL_CLKOUT_DTC_VREG, AUSPLL_DTC_VREG_ADJUST},
-    {0x23d2bc438, 14, 4, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-};
-
 static const struct atc_fuse_info atc_fuses_t6000_port0[] = {
     {0x2922bca14, 5, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE0},
     {0x2922bca14, 11, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE1},
@@ -475,53 +416,6 @@ static const struct atc_fuse_hw atc_fuses[] = {
     {"atc-phy,t8103", 1, atc_fuses_t8103_port1, ARRAY_SIZE(atc_fuses_t8103_port1)},
 };
 
-static u32 read_fuse(const struct atc_fuse_info *fuse)
-{
-    union {
-        u64 dword;
-        u32 words[2];
-    } fuse_data;
-
-    if (fuse->fuse_bit + fuse->fuse_len > 64) {
-        printf("kboot: ATC fuse 0x%lx:%d:%d out of range\n", fuse->fuse_addr, fuse->fuse_bit,
-               fuse->fuse_len);
-        return 0;
-    }
-
-    /* Any other read triggers SErrors */
-    fuse_data.words[0] = read32(fuse->fuse_addr);
-    fuse_data.words[1] = read32(fuse->fuse_addr + 4);
-
-    /*
-     * Assuming we read 01 23 45 67 89 ab cd ef above and have bit_offset 12
-     * and len 4 we want to end up with 0x2. When treating the data as u64
-     * this is 0xefcdab8967452301 such that we can simply shift it by 12 bits
-     * to get 0x000efcdab8967452 and then AND it with 0xf to
-     * finally get 0x2 which is the value we want.
-     */
-    fuse_data.dword >>= fuse->fuse_bit;
-    fuse_data.dword &= (1ULL << fuse->fuse_len) - 1;
-    return FIELD_PREP(fuse->reg_mask, fuse_data.dword);
-}
-
-void kboot_atc_apply_t8103_fuses(int port, u64 core_base)
-{
-    const struct atc_fuse_info *fuses = NULL;
-    size_t n_fuses = 0;
-
-    if (port == 0) {
-        fuses = atc_fuses_t8103_port0;
-        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port0);
-    } else if (port == 1) {
-        fuses = atc_fuses_t8103_port1;
-        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port1);
-    }
-    for (size_t i = 0; i < n_fuses; ++i) {
-        u64 addr = core_base + fuses[i].reg_offset;
-        write32(addr, (read32(addr) & ~fuses[i].reg_mask) | read_fuse(&fuses[i]));
-    }
-}
-
 static int dt_append_atc_fuses_helper(void *dt, int fdt_node, const struct atc_fuse_info *fuses,
                                       size_t n_fuses)
 {
@@ -530,7 +424,8 @@ static int dt_append_atc_fuses_helper(void *dt, int fdt_node, const struct atc_f
             return -1;
         if (fdt_appendprop_u32(dt, fdt_node, "apple,tunable-common-a", fuses[i].reg_mask) < 0)
             return -1;
-        if (fdt_appendprop_u32(dt, fdt_node, "apple,tunable-common-a", read_fuse(&fuses[i])) < 0)
+        if (fdt_appendprop_u32(dt, fdt_node, "apple,tunable-common-a", atc_fuse_read(&fuses[i])) <
+            0)
             return -1;
     }
 
@@ -972,6 +867,137 @@ cleanup:
 }
 
 /*
+ * T6040-type Type-C PHY lists, by data: any device tree PHY node compatible with
+ * apple,t6040-atcphy (T6040, T6041, and the T6032 PHY, which is atc-phy,t6032 in the ADT) that
+ * its atcphyN alias leads to. Each list goes on the register window Linux's phy-apple-t6040
+ * applies it through, at its offset there. A list is exported when the ADT has it and the node's
+ * reg-names has its window; a list whose window the node does not describe is skipped (the
+ * T6032 PHY has no axi2af-lioa or common-cfg window, and macOS reads no such list there). A list
+ * whose window is described is required: without it the PHY gets none of them.
+ *
+ * The last two lists are optional: the pipehandler list (from the controller, usb-drdN, as on the
+ * J614s) and the USB2 host list. A missing or unusable one is logged and left out; the others
+ * still go. Without the pipehandler list Linux keeps the port at USB2.
+ */
+struct t6040_phy_list {
+    const char *adt_name, *fdt_name, *window;
+    u32 bias;
+    bool controller, optional;
+};
+
+static const struct t6040_phy_list t6040_phy_lists[] = {
+    {"tunable_ATC0AXI2AF", "apple,tunable-axi2af", "axi2af", 0},
+    {"tunable_ATC_FABRIC", "apple,tunable-fabric", "fabric", 0},
+    {"tunable_ATC_COMMON_CFG", "apple,tunable-common-cfg", "common-cfg", 0},
+    {"tunable_ATC0AXI2AF_LIOA", "apple,tunable-axi2af-lioa", "axi2af-lioa", 0},
+    {"tunable_LN0_RX_CFG_TX_OF_RXCLK", "apple,tunable-lane0", "core", 0xd000},
+    {"tunable_LN1_RX_CFG_TX_OF_RXCLK", "apple,tunable-lane1", "core", 0x1d000},
+    {"tunable_AUS40CMN_SHM", "apple,tunable-aus40cmn-shm", "core", 0xa00},
+    {"tunable_AUSPLL_CORE", "apple,tunable-auspll", "core", 0x3200},
+    {"tunable_CIO4PLL_CORE", "apple,tunable-cio4pll", "core", 0x3a00},
+    {"tunable_UC_REGS_CIO_DFLT", "apple,tunable-cio-uc-regs", "core", 0x400},
+    {"tunable_LN0_RX_TOP_CIO_DFLT", "apple,tunable-cio-lane0", "core", 0x9000},
+    {"tunable_LN1_RX_TOP_CIO_DFLT", "apple,tunable-cio-lane1", "core", 0x19000},
+    {"tunable_LN0_RX_EQ_CIO_DFLT", "apple,tunable-cio-lane0-eq", "core", 0xb000},
+    {"tunable_LN1_RX_EQ_CIO_DFLT", "apple,tunable-cio-lane1-eq", "core", 0x1b000},
+    {"tunable_PIPE_HANDLER_DEFAULT", "apple,tunable-pipehandler", "pipehandler", 0, true, true},
+    {"tunable_USB2PHY_HOST", "apple,tunable-usb2-host", "bank0", 0, false, true},
+};
+
+/* 1 and the window's size if reg-names describes @name, 0 if not, -1 if its reg is unusable */
+static int t6040_phy_window(void *dt, int node, const char *name, u64 *size)
+{
+    int index = fdt_stringlist_search(dt, node, "reg-names", name);
+    if (index == -FDT_ERR_NOTFOUND)
+        return 0;
+
+    int parent = fdt_parent_offset(dt, node), alen, slen, len;
+    const fdt32_t *acells = parent < 0 ? NULL : fdt_getprop(dt, parent, "#address-cells", &alen);
+    const fdt32_t *scells = parent < 0 ? NULL : fdt_getprop(dt, parent, "#size-cells", &slen);
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+    if (index < 0 || !acells || alen != 4 || fdt32_ld(acells) != 2 || !scells || slen != 4 ||
+        fdt32_ld(scells) != 2 || !reg || len < 0 || len % 16 || index >= len / 16)
+        return -1;
+    *size = fdt64_ld(reg + 2 * index + 1);
+    return 1;
+}
+
+static void dt_copy_t6040_phy_tunables(void *dt, int adt_node, int fdt_node, const char *adt_path,
+                                       int port)
+{
+    char drd_path[32];
+    int exported = 0;
+
+    snprintf(drd_path, sizeof(drd_path), "/arm-io/usb-drd%d", port);
+    int drd_node = adt_path_offset(adt, drd_path);
+
+    for (size_t i = 0; i < ARRAY_SIZE(t6040_phy_lists); i++) {
+        int ret = fdt_delprop(dt, fdt_node, t6040_phy_lists[i].fdt_name);
+        if (ret && ret != -FDT_ERR_NOTFOUND)
+            goto cleanup;
+    }
+    if (!fdt_getprop(dt, fdt_node, "reg-names", NULL)) {
+        printf("FDT: %s: T6040-type PHY node has no reg-names\n", adt_path);
+        goto cleanup;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(t6040_phy_lists); i++) {
+        const struct t6040_phy_list *list = &t6040_phy_lists[i];
+        int src = list->controller ? drd_node : adt_node;
+        u64 size = 0;
+        u32 len = 0;
+        int described = t6040_phy_window(dt, fdt_node, list->window, &size);
+        const void *data = src < 0 ? NULL : adt_getprop(adt, src, list->adt_name, &len);
+
+        if (!described) {
+            if (data)
+                printf("FDT: %s: no %s window, %s skipped\n", adt_path, list->window,
+                       list->adt_name);
+            continue;
+        }
+        if (described < 0 || size <= list->bias) {
+            printf("FDT: %s: unusable %s window for %s\n", adt_path, list->window, list->adt_name);
+            if (list->optional)
+                continue;
+            goto cleanup;
+        }
+        if (!data || !len) {
+            if (list->optional) {
+                printf("FDT: %s: no %s in %s, %s left out\n", adt_path, list->adt_name,
+                       list->controller ? drd_path : adt_path, list->fdt_name);
+                continue;
+            }
+            printf("ADT: tunable %s not found\n", list->adt_name);
+            goto cleanup;
+        }
+
+        u64 span = size - list->bias;
+        struct adt_tunable_info info = {
+            .reg_offset = list->bias,
+            .reg_size = span > 0xffffffffu ? 0xffffffffu : (u32)span,
+            .required = true,
+        };
+        strncpy(info.adt_name, list->adt_name, sizeof(info.adt_name) - 1);
+        strncpy(info.fdt_name, list->fdt_name, sizeof(info.fdt_name) - 1);
+        if (dt_append_atc_tunable(dt, src, fdt_node, &info)) {
+            if (!list->optional)
+                goto cleanup;
+            fdt_delprop(dt, fdt_node, list->fdt_name);
+            printf("FDT: %s: invalid %s, %s left out\n", adt_path, list->adt_name, list->fdt_name);
+            continue;
+        }
+        exported++;
+    }
+    printf("FDT: %s: %d T6040-type PHY tunable lists copied\n", adt_path, exported);
+    return;
+
+cleanup:
+    for (size_t i = 0; i < ARRAY_SIZE(t6040_phy_lists); i++)
+        fdt_delprop(dt, fdt_node, t6040_phy_lists[i].fdt_name);
+    printf("FDT: Unable to setup ATC tunables for %s - USB3/Thunderbolt will not work\n", adt_path);
+}
+
+/*
  * The controller tunables macOS applies in either role (usb-drdN in the ADT), for the dwc3 node
  * driven by that ATC PHY. dwc3-apple applies them after each core reset. Without them a controller
  * in device mode enumerates but never finishes SET_CONFIGURATION for a function that queues an
@@ -1102,6 +1128,13 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
     dt_export_j700_atc(dt, adt_node, fdt_node);
     if (adt_node < 0)
         return;
+
+    /* Any T6040-type PHY, whatever its ADT compatible says: the lists go by data. */
+    if (!fdt_node_check_compatible(dt, fdt_node, "apple,t6040-atcphy")) {
+        dt_copy_t6040_phy_tunables(dt, adt_node, fdt_node, adt_path, port);
+        dt_copy_drd_default_tunables(dt, port, dt_alias);
+        return;
+    }
 
     /*
      * Any T8132 PHY, whatever the board: a PHY whose ADT node has the whole USB3 bundle gets
@@ -1245,6 +1278,13 @@ cleanup:
 }
 
 /* T6040 uses separate register resources for these tables. */
+/*
+ * The J614s, J614c and J616c keep this node-path table: besides the PHY lists (the first nine of
+ * t6040_phy_lists and its pipehandler and USB2 host lists, on the same windows, but all required
+ * here) it carries the usb-drdN controller lists, the USB2 device pair, the ports' status and the
+ * J614s HDMI PHY, and exports no CIO lists. Their device trees have no atcphyN aliases, so the
+ * by-data path never sees them.
+ */
 struct j614s_atc_tunable {
     char adt_name[31], fdt_name[27], resource[12];
     u32 bias, window, limit;

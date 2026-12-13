@@ -211,7 +211,10 @@ const struct fw_version_info fw_versions[NUM_FW_VERSIONS] = {
     [V26_6]      = {V26_6,      "26.6",        {26, 6, 0},     3, "mBoot-18000.161.9"},
     [V26_6_2]    = {V26_6_2,    "26.6.2",      {26, 6, 2},     3, "mBoot-18000.161.10"},
     [V26_7]      = {V26_7,      "26.7",        {26, 7, 0},     3, "mBoot-18000.161.10.701.1"},
-    [V26_7_1]    = {V26_7_1,    "26.7.1",      {26, 7, 1},     3, "mBoot-18000.161.10.702.1"},
+    // Same iBoot string as 26.7: detect_firmware() always picks V26_7 (first match). Read from the
+    // 26.7 (25G229) and 26.7.1 (25G241) full OTAs (J313 and J613 iBoot images, identical), as a
+    // J616s on 25G241 reports (firmware_os_components() below).
+    [V26_7_1]    = {V26_7_1,    "26.7.1",      {26, 7, 1},     3, "mBoot-18000.161.10.701.1"},
     // Same iBoot string as 27.0: detect_firmware() always picks V27_0. Verified from the J575D
     // (M3 Ultra) 27.0.1 iBoot (26A434): both report "mBoot-20457.1.29", so no V27_0_1 exists.
     [V27_0]      = {V27_0,      "27.0",        {27, 0, 0},     3, "mBoot-20457.1.29"},
@@ -373,6 +376,15 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     {T6030, V14_8_3, "g15s build b0", {0xdb, 0xf3, 0x7c, 0x40, 0xea, 0xd5, 0x37, 0x60,
                                        0x94, 0x41, 0x99, 0x50, 0x18, 0x78, 0x29, 0x55},
      0x58e88, 0x1e8, 0x5c000},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6032 (M3 Ultra, G15D): the headerless armfw_g15d images iBoot loads on macOS 27.2
+     * (26B123/26B131). Identified from the IPSW; dual-die T6032 handoff remains refused in
+     * kboot_gpu.c until multi-die 27.2 setup is wired.
+     */
+    {T6032, V27_2, "g15d 27.2 a000", {0}, 0, 0, 0x64000, false, "3222C3EF-23C3-3C04-9070-94ED8D59100B"},
+    {T6032, V27_2, "g15d 27.2 b000", {0}, 0, 0, 0x64000, false, "FAA12FBE-4253-31AB-811F-A8B6F280D9A2"},
+#endif
     /* 27.2 (26B123) G15S images, identified by the loaded TEXT size and the nub UUID. */
     {T6030, V27_2, "g15s 27.2 a000", {0}, 0, 0, 0x60000, false, "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"},
     {T6030, V27_2, "g15s 27.2 b000", {0}, 0, 0, 0x60000, false, "A0EA5119-604D-3372-B38F-528F9E967970"},
@@ -382,6 +394,14 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      */
     {T6031, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
     {T6031, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6034 shares both 26B123 and 26B131 G15C images with T6031. The image
+     * identity alone does not qualify the T6034 topology for a 27.2 handoff.
+     */
+    {T6034, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
+    {T6034, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
+#endif
     /*
      * T8122 (M3, G15G): the image iBoot loads on the M3 Air (J613, chip revision C0, RTKit
      * 2419.140.12). Experimental: its ABI is taken to be the 14.8.3 G15S one and is not validated,
@@ -406,6 +426,19 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * on the MacBook Pro 14-inch (J414s). Linux's g14_v27_2 backend starts it.
      */
     {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /* G14C has two 27.2 images. Match the loaded revision by its nub UUID and text size. */
+    {T6021, V27_2, "g14c 27.2 a000", {0}, 0, 0, 0x5c000, false, "05D9A046-205D-31EF-AF72-BF9DE702984C"},
+    {T6021, V27_2, "g14c 27.2 b000", {0}, 0, 0, 0x5c000, false, "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"},
+    /*
+     * T6000 (M1 Pro, G13S) and T6001 (M1 Max, G13C): the headerless armfw_g13x images iBoot
+     * loads on macOS 27.2 (26B123/26B131). Linux's g14_v27_2 backend starts them.
+     */
+    {T6000, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6000, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+    {T6001, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6001, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+#endif
 };
 // clang-format on
 

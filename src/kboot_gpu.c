@@ -854,6 +854,28 @@ static int g15_get_region(void *dt, int sgx, struct g15_region *r)
  * - the regions do not overlap each other.
  * - dt_set_memory() will not run out of regions.
  */
+static bool g15_overlaps(u64 a, u64 a_size, u64 b, u64 b_size);
+
+/*
+ * Validate every property record and strings-block name offset on `node`.
+ * fdt_getprop() treats an unreadable name offset as a name mismatch and can
+ * return -FDT_ERR_NOTFOUND, which would make a fixed reservation look dynamic.
+ */
+static int g15_check_node_props(const void *dt, int node)
+{
+    int prop;
+
+    for (prop = fdt_first_property_offset(dt, node); prop >= 0;
+         prop = fdt_next_property_offset(dt, prop)) {
+        const char *prop_name = NULL;
+        int prop_len = 0;
+
+        if (!fdt_getprop_by_offset(dt, prop, &prop_name, &prop_len) || !prop_name || !*prop_name)
+            return prop_len < 0 ? prop_len : -FDT_ERR_BADSTRUCTURE;
+    }
+    return prop == -FDT_ERR_NOTFOUND ? 0 : prop;
+}
+
 static int g15_check_regions(void *dt, const struct g15_region *regions)
 {
     u64 ram_min = kboot_ram_base();
@@ -880,28 +902,70 @@ static int g15_check_regions(void *dt, const struct g15_region *regions)
             if (r->base < regions[j].base + regions[j].size && regions[j].base < end)
                 bail("ADT: GPU: %s overlaps %s\n", r->adt_name, regions[j].adt_name);
         }
+        for (size_t j = 0; j < mcc_carveout_count; j++) {
+            if (g15_overlaps(r->base, r->size, mcc_carveouts[j].base, mcc_carveouts[j].size))
+                bail("ADT: GPU: %s overlaps memory carveout 0x%lx+0x%lx\n", r->adt_name,
+                     mcc_carveouts[j].base, mcc_carveouts[j].size);
+        }
+        int n_rsv = fdt_num_mem_rsv(dt);
+        if (n_rsv < 0)
+            bail("FDT: GPU: invalid reservation map\n");
+        for (int j = 0; j < n_rsv; j++) {
+            u64 a, s;
+            if (fdt_get_mem_rsv(dt, j, &a, &s))
+                bail("FDT: GPU: unreadable reservation map entry\n");
+            if (g15_overlaps(r->base, r->size, a, s))
+                bail("ADT: GPU: %s overlaps /memreserve/ 0x%lx+0x%lx\n", r->adt_name, a, s);
+        }
     }
 
     /* Same selection as dt_set_memory(): enabled, mapped, and outside usable RAM */
     int used = 1 + G15_NUM_REGIONS;
     int resv = fdt_path_offset(dt, "/reserved-memory");
+    if (resv < 0 && resv != -FDT_ERR_NOTFOUND)
+        bail("FDT: GPU: unreadable /reserved-memory\n");
     if (resv >= 0) {
-        int node;
-        fdt_for_each_subnode(node, dt, resv)
-        {
-            int len;
-            const char *status = fdt_getprop(dt, node, "status", NULL);
-            if (status && !strcmp(status, "disabled"))
+        if (g15_check_node_props(dt, resv))
+            bail("FDT: GPU: malformed /reserved-memory properties\n");
+        if (fdt_address_cells(dt, resv) != 2 || fdt_size_cells(dt, resv) != 2)
+            bail("FDT: GPU: /reserved-memory must use 2+2 cells\n");
+        int depth = 0, node;
+        for (node = fdt_next_node(dt, resv, &depth); node >= 0 && depth > 0;
+             node = fdt_next_node(dt, node, &depth)) {
+            if (depth != 1)
                 continue;
-            if (fdt_getprop(dt, node, "no-map", NULL))
+            if (g15_check_node_props(dt, node))
+                bail("FDT: GPU: malformed reservation properties\n");
+            int len;
+            const char *status = fdt_getprop(dt, node, "status", &len);
+            if (!status && len != -FDT_ERR_NOTFOUND)
+                bail("FDT: GPU: unreadable reservation status\n");
+            if (status && len > 0 && status[len - 1] == '\0' && !strcmp(status, "disabled"))
                 continue;
             const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-            if (!reg || len < (int)(2 * sizeof(fdt64_t)))
+            if (!reg && len == -FDT_ERR_NOTFOUND)
+                continue;
+            if (!reg || len <= 0 || len % (2 * sizeof(*reg)))
+                bail("FDT: GPU: malformed fixed reservation\n");
+            const char *node_name = fdt_get_name(dt, node, NULL);
+            for (int k = 0; k < len / (int)sizeof(*reg); k += 2) {
+                u64 base = fdt64_ld(&reg[k]), size = fdt64_ld(&reg[k + 1]);
+                for (int i = 0; i < G15_NUM_REGIONS; i++)
+                    if (size && g15_overlaps(regions[i].base, regions[i].size, base, size))
+                        bail("FDT: GPU: %s overlaps /reserved-memory/%s\n", regions[i].adt_name,
+                             node_name ? node_name : "?");
+            }
+            const void *no_map = fdt_getprop(dt, node, "no-map", &len);
+            if (!no_map && len != -FDT_ERR_NOTFOUND)
+                bail("FDT: GPU: unreadable reservation no-map\n");
+            if (no_map)
                 continue;
             u64 start = fdt64_ld(&reg[0]);
             if (start < ram_min || start >= ram_max)
                 used++;
         }
+        if (node < 0 || depth >= 0)
+            bail("FDT: GPU: invalid reserved-memory subtree\n");
     }
     if (used + G15_MEM_REGIONS_HEADROOM > G15_MEM_REGIONS_LIMIT)
         bail("FDT: GPU: too many reserved-memory regions (%d) to add the UAT regions\n", used);
@@ -1647,10 +1711,12 @@ static struct {
 /* Whether [a, a + a_size) and [b, b + b_size) overlap; a range that wraps extends to the end */
 static bool g15_overlaps(u64 a, u64 a_size, u64 b, u64 b_size)
 {
-    u64 a_end = a + a_size < a ? ~0UL : a + a_size;
-    u64 b_end = b + b_size < b ? ~0UL : b + b_size;
+    if (!a_size || !b_size)
+        return false;
+    u64 a_last = (a_size - 1) > (~0ULL - a) ? ~0ULL : a + (a_size - 1);
+    u64 b_last = (b_size - 1) > (~0ULL - b) ? ~0ULL : b + (b_size - 1);
 
-    return a_size && b_size && a < b_end && b < a_end;
+    return a <= b_last && b <= a_last;
 }
 
 /*
@@ -1760,37 +1826,61 @@ static int g15_get_fw_segs_nub(void *dt, int gpu, const struct g15_region *regio
         }
 
         snprintf(s->node, sizeof(s->node), "%s@%lx", s->node_prefix, s->phys);
+        int n_rsv = fdt_num_mem_rsv(dt);
+        if (n_rsv < 0)
+            bail("FDT: GPU: invalid reservation map\n");
+        for (int j = 0; j < n_rsv; j++) {
+            u64 a, sz;
+            if (fdt_get_mem_rsv(dt, j, &a, &sz))
+                bail("FDT: GPU: unreadable reservation map entry\n");
+            if (g15_overlaps(s->phys, s->size, a, sz))
+                bail("ADT: GPU: firmware %s overlaps /memreserve/ 0x%lx+0x%lx\n", s->name, a, sz);
+        }
     }
 
     /* Reserved memory: 2+2 cells, no node of that name yet, no overlap with an enabled region */
     int resv = fdt_path_offset(dt, "/reserved-memory");
-    if (resv < 0 || fdt_address_cells(dt, resv) != 2 || fdt_size_cells(dt, resv) != 2)
+    if (resv < 0 || g15_check_node_props(dt, resv) || fdt_address_cells(dt, resv) != 2 ||
+        fdt_size_cells(dt, resv) != 2)
         bail("FDT: GPU: /reserved-memory missing or not 2+2 cells\n");
 
-    int node;
-    fdt_for_each_subnode(node, dt, resv)
-    {
-        const char *node_name = fdt_get_name(dt, node, NULL);
+    int depth = 0, node;
+    for (node = fdt_next_node(dt, resv, &depth); node >= 0 && depth > 0;
+         node = fdt_next_node(dt, node, &depth)) {
+        if (depth != 1)
+            continue;
+        if (g15_check_node_props(dt, node))
+            bail("FDT: GPU: malformed reservation properties\n");
+        int len;
+        const char *node_name = fdt_get_name(dt, node, &len);
+        if (!node_name)
+            bail("FDT: GPU: unreadable reservation name\n");
         for (int i = 0; i < G15_FW_SEGS; i++)
-            if (node_name && !strcmp(node_name, segs[i].node))
+            if (!strcmp(node_name, segs[i].node))
                 bail("FDT: GPU: /reserved-memory/%s already exists\n", node_name);
 
-        const char *status = fdt_getprop(dt, node, "status", NULL);
-        if (status && !strcmp(status, "disabled"))
+        const char *status = fdt_getprop(dt, node, "status", &len);
+        if (!status && len != -FDT_ERR_NOTFOUND)
+            bail("FDT: GPU: unreadable reservation status\n");
+        if (status && len > 0 && status[len - 1] == '\0' && !strcmp(status, "disabled"))
             continue;
 
         int reg_len;
         const fdt64_t *reg = fdt_getprop(dt, node, "reg", &reg_len);
-        if (!reg || reg_len <= 0)
+        if (!reg && reg_len == -FDT_ERR_NOTFOUND)
             continue;
-        for (int k = 0; (k + 2) * (int)sizeof(fdt64_t) <= reg_len; k += 2) {
+        if (!reg || reg_len <= 0 || reg_len % (2 * sizeof(*reg)))
+            bail("FDT: GPU: malformed fixed reservation\n");
+        for (int k = 0; k < reg_len / (int)sizeof(*reg); k += 2) {
             u64 base = fdt64_ld(&reg[k]), size = fdt64_ld(&reg[k + 1]);
             for (int i = 0; i < G15_FW_SEGS; i++)
                 if (size && g15_overlaps(segs[i].phys, segs[i].size, base, size))
                     bail("FDT: GPU: firmware %s overlaps /reserved-memory/%s\n", segs[i].name,
-                         node_name ? node_name : "?");
+                         node_name);
         }
     }
+    if (node < 0 || depth >= 0)
+        bail("FDT: GPU: invalid reserved-memory subtree\n");
 
     /*
      * The gpu node: memory-region and memory-region-names present, with one name per entry (so
@@ -3372,9 +3462,10 @@ apart:
 }
 
 /*
- * On T8140, iBoot loads both roles' __DATA back to back (sgx gfx-data, then gfx1-data), and each
- * role's firmware keeps its RTKit crash log in its own __DATA: the crash log requests name a
- * physical address there. A DT with a /reserved-memory/gpu-fw-data node gets the span of both as
+ * On T8140, iBoot loads both roles' __DATA back to back (sgx gfx-data, then gfx1-data, or with
+ * each role's __DATA_SHARED_RO immediately following its __DATA on macOS 27.2), and each role's
+ * firmware keeps its RTKit crash log in its own __DATA: the crash log requests name a physical
+ * address there. A DT with a /reserved-memory/gpu-fw-data node gets the span of those segments as
  * that node's reg, which the DT keeps no-map, so the kernel can map the log the firmware asks for.
  * The region is not needed to run the GPU: ADT data that is missing, unaligned, apart, or on
  * another enabled reserved-memory node leaves the node as the DT has it (disabled), and the GPU
@@ -3396,11 +3487,33 @@ static int g17_set_data_span(void *dt, int sgx)
             return 0;
         }
     }
+    u64 start = base[0], end = base[1] + size[1];
+
     if (base[1] != base[0] + size[0]) {
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+        static const char *const ro[2] = {"gfx-data-shared-ro", "gfx1-data-shared-ro"};
+        u64 ro_base[2], ro_size[2];
+
+        for (int i = 0; i < 2; i++) {
+            if (gpu_adt_region(sgx, ro[i], &ro_base[i], &ro_size[i]) ||
+                ((ro_base[i] | ro_size[i]) & (SZ_16K - 1)) ||
+                ro_base[i] > UINT64_MAX - ro_size[i] || ro_base[i] != base[i] + size[i]) {
+                printf("FDT: GPU: firmware data segments are not contiguous, leaving %s disabled\n",
+                       path);
+                return 0;
+            }
+        }
+        if (ro_base[0] + ro_size[0] != base[1]) {
+            printf("FDT: GPU: firmware data segments are not contiguous, leaving %s disabled\n",
+                   path);
+            return 0;
+        }
+        end = ro_base[1] + ro_size[1];
+#else
         printf("FDT: GPU: firmware data segments are not contiguous, leaving %s disabled\n", path);
         return 0;
+#endif
     }
-    u64 start = base[0], end = base[1] + size[1];
 
     int resv = fdt_parent_offset(dt, node), other;
     fdt_for_each_subnode(other, dt, resv)
@@ -3593,6 +3706,11 @@ static int dt_set_gpu_g17(void *dt, const struct g17_soc *soc)
     /* After the UAT regions, which it must not overlap */
     if (soc->data_span && g17_set_data_span(dt, sgx))
         goto disable;
+#ifdef ESP_STAGE2
+    /* Linux identifies the loaded build from the TEXT span; a DT without the node is left alone. */
+    if (soc == &g17_soc_t8140 && g17_set_fw_text(dt))
+        goto disable;
+#endif
 
     if (soc->firmware_known) {
         int chosen = fdt_path_offset(dt, "/chosen");
@@ -3630,7 +3748,13 @@ disable:
 #define T6040_EFUSE      0x508374000UL /* efuse page; the leakage fields are at 0xc10..0xc2b */
 
 /* Rounding barrier: keeps the compiler from fusing a multiply into a following add. */
+#if defined(__aarch64__)
 #define T6040_ROUND(x) __asm__("" : "+w"(x))
+#elif defined(__x86_64__)
+#define T6040_ROUND(x) __asm__("" : "+x"(x))
+#else
+#define T6040_ROUND(x) __asm__("" : "+g"(x))
+#endif
 
 static float t6040_f32(u32 w)
 {
@@ -5678,21 +5802,15 @@ int dt_set_gpu(void *dt)
         if (i != perf_state_count)
             gpu_fail("FDT: GPU: Expected %d operating points, but found %d\n", perf_state_count, i);
 
-        if (has_cs_afr) {
-            int ret = fdt_set_aux_opp(dt, gpu, "apple,cs-opp", perf_states_cs, dies);
-            if (ret)
-                return ret;
-
-            if (fdt_set_float_array(dt, gpu, "apple,cs-leak-coef", cs_leak, dies))
-                return -1;
-        }
-
-        if (has_cs_afr) {
-            int ret = fdt_set_aux_opp(dt, gpu, "apple,afr-opp", perf_states_afr, dies);
-            if (ret)
-                return ret;
-            if (fdt_set_float_array(dt, gpu, "apple,afr-leak-coef", afr_leak, dies))
-                return -1;
+        if (has_cs_afr && (fdt_set_aux_opp(dt, gpu, "apple,cs-opp", perf_states_cs, dies) ||
+                           fdt_set_float_array(dt, gpu, "apple,cs-leak-coef", cs_leak, dies) ||
+                           fdt_set_aux_opp(dt, gpu, "apple,afr-opp", perf_states_afr, dies) ||
+                           fdt_set_float_array(dt, gpu, "apple,afr-leak-coef", afr_leak, dies))) {
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+            gpu_fail("FDT: GPU: failed to publish auxiliary operating points or leakage\n");
+#else
+            return -1;
+#endif
         }
     }
 

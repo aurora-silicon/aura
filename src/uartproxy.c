@@ -3,11 +3,14 @@
 #include "../build/build_cfg.h"
 
 #include "uartproxy.h"
+#include "adt.h"
 #include "assert.h"
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "iodev.h"
+#include "memory.h"
 #include "proxy.h"
+#include "smp.h"
 #include "string.h"
 #include "types.h"
 #include "usb.h"
@@ -247,6 +250,96 @@ static u64 data_checksum(void *start, u32 length)
 
 iodev_id_t uartproxy_iodev;
 
+/* These requests write caller-selected memory. Take ownership without comparing
+ * virtual addresses: aliases, cache-line zeroing and strided output can all
+ * touch bytes outside a simple destination interval. */
+static int proxy_request_write_lease(const ProxyRequest *request)
+{
+    u64 op = request->opcode;
+    if ((op >= P_WRITE64 && op <= P_WRITE8) || (op >= P_SET64 && op <= P_WRITEREAD8) ||
+        (op >= P_MEMCPY64 && op <= P_MEMSET8))
+        return adt_proxy_write_begin();
+
+    switch (op) {
+        /* These can wait for or inspect a pending CPU without touching ADT bytes. */
+        case P_NOP:
+        case P_EXIT:
+        case P_GET_CHIPID:
+        case P_GET_BOOTARGS:
+        case P_GET_BASE:
+        case P_GET_CPU_FEATURES:
+        case P_READ64:
+        case P_READ32:
+        case P_READ16:
+        case P_READ8:
+        case P_IODEV_WHOAMI:
+        case P_MCC_GET_CARVEOUTS:
+        case P_DISPLAY_IS_EXTERNAL:
+        case P_HV_PT_WALK:
+        case P_SMP_WAIT:
+        case P_SMP_IS_ALIVE:
+            return ADT_PROXY_NONE;
+        case P_HV_EXIT_CPU:
+            /* Recovery must remain usable while a guest CPU is completing. */
+            return request->args[0] == (u64)-1 || request->args[0] < MAX_CPUS ? ADT_PROXY_NONE
+                                                                              : ADT_PROXY_BUSY;
+        /* Local callbacks run synchronously on this CPU: allow ADT reads once
+         * no concurrent writer is pending, while excluding other CPUs and still
+         * tracking any SMP workers the callback may launch. */
+        case P_CALL:
+        case P_EL0_CALL:
+        case P_EL1_CALL:
+        case P_EL3_CALL:
+        case P_GL1_CALL:
+        case P_GL2_CALL:
+            return adt_proxy_call_begin(smp_has_pending_calls);
+        case P_SMP_CALL:
+        case P_SMP_CALL_SYNC:
+        case P_SMP_CALL_EL0:
+        case P_SMP_CALL_EL0_SYNC:
+        case P_SMP_CALL_EL1:
+        case P_SMP_CALL_EL1_SYNC:
+        case P_HV_START_SECONDARY:
+            return adt_proxy_submit_begin();
+        case P_HV_START:
+            return adt_proxy_guest_begin();
+        case P_GET_SIMD_STATE:
+        case P_DC_ZVA:
+        case P_XZDEC:
+        case P_GZDEC:
+        case P_IODEV_SET_USAGE:
+        case P_IODEV_READ:
+        case P_HV_TRANSLATE:
+        case P_FB_UNBLIT:
+        case P_READ_GIGALOCKER:
+            return adt_proxy_write_begin();
+        case P_NVME_READ:
+        case P_DART_MAP:
+            return adt_proxy_write_begin();
+    }
+
+    /* Boot services and tunables read the ADT while running. Reserve their
+     * whole dispatch and allow synchronous ADT borrows on this CPU. New
+     * opcodes automatically take the same reservation. */
+    return adt_proxy_dispatch_begin();
+}
+
+static bool proxy_request_tracks_smp(u64 op)
+{
+    switch (op) {
+        case P_CALL:
+        case P_EL0_CALL:
+        case P_EL1_CALL:
+        case P_EL3_CALL:
+        case P_GL1_CALL:
+        case P_GL2_CALL:
+        case P_HV_START:
+            return true;
+        default:
+            return false;
+    }
+}
+
 int uartproxy_run(struct uartproxy_msg_start *start)
 {
     int ret;
@@ -254,6 +347,15 @@ int uartproxy_run(struct uartproxy_msg_start *start)
     size_t bytes;
     u64 checksum_val;
     u64 enabled_features = 0;
+    /* With the MMU off, ADT proxy counters use a plain load and store: boot CPU only.
+     * Return directly without printf(): console locking checks SCTLR_M alone and can
+     * spin indefinitely on console_lock when M=1, C=0. */
+    if (!mmu_coherent() && !is_boot_cpu())
+        return -1;
+    if (!adt_index_proxy_enter()) {
+        printf("Proxy: ADT traversal active, refusing concurrent session.\n");
+        return -1;
+    }
 
     bool use_presynced = !start && presynced_iodev < IODEV_MAX;
     iodev_id_t iodev = use_presynced ? presynced_iodev : IODEV_MAX;
@@ -310,7 +412,8 @@ int uartproxy_run(struct uartproxy_msg_start *start)
                 iodev_handle_events(iodev);
                 if (iodev_read(iodev, &b, 1) != 1) {
                     printf("Proxy: iodev read failed, exiting.\n");
-                    return -1;
+                    ret = -1;
+                    goto out;
                 }
                 iodev_proxy_buffer[iodev] >>= 8;
                 iodev_proxy_buffer[iodev] |= b << 24;
@@ -339,6 +442,7 @@ int uartproxy_run(struct uartproxy_msg_start *start)
 
         uartproxy_iodev = iodev;
 
+        int adt_write = ADT_PROXY_NONE;
         switch (request.type) {
             case REQ_NOP:
                 enabled_features = request.features & PROXY_FEAT_ALL;
@@ -351,7 +455,21 @@ int uartproxy_run(struct uartproxy_msg_start *start)
                 reply.features = enabled_features;
                 break;
             case REQ_PROXY:
+                adt_write = proxy_request_write_lease(&request.prequest);
+                if (adt_write < 0 ||
+                    (request.prequest.opcode == P_NVME_READ &&
+                     !adt_proxy_dma_allowed(request.prequest.args[2], SZ_4K)) ||
+                    (request.prequest.opcode == P_DART_MAP &&
+                     !adt_proxy_dma_allowed(request.prequest.args[2], request.prequest.args[3]))) {
+                    reply.preply.opcode = request.prequest.opcode;
+                    reply.preply.status = S_ERROR;
+                    break;
+                }
                 ret = proxy_process(&request.prequest, &reply.preply);
+                /* Even a timeout can leave a submitted callback running. */
+                if (adt_write == ADT_PROXY_SUBMIT ||
+                    proxy_request_tracks_smp(request.prequest.opcode))
+                    adt_proxy_track_smp(smp_has_pending_calls);
                 if (ret != 0)
                     running = 0;
                 if (ret < 0)
@@ -369,6 +487,11 @@ int uartproxy_run(struct uartproxy_msg_start *start)
                 reply.mreply.dchecksum = checksum_val;
                 break;
             case REQ_MEMWRITE:
+                adt_write = request.mrequest.size ? adt_proxy_write_begin() : 0;
+                if (adt_write < 0) {
+                    reply.status = ST_XFRERR;
+                    break;
+                }
                 exc_count = 0;
                 exc_guard = GUARD_SKIP;
                 if (request.mrequest.size != 0) {
@@ -407,6 +530,14 @@ int uartproxy_run(struct uartproxy_msg_start *start)
                 reply.status = ST_BADCMD;
                 break;
         }
+        if (adt_write == ADT_PROXY_WRITE)
+            adt_proxy_memwrite_end();
+        else if (adt_write == ADT_PROXY_SUBMIT)
+            adt_proxy_submit_end();
+        else if (adt_write == ADT_PROXY_GUEST_SERVICE)
+            adt_proxy_guest_resume();
+        else if (adt_write == ADT_PROXY_DISPATCH)
+            adt_proxy_dispatch_end();
         sysop("dsb sy");
         sysop("isb");
         reply.checksum = checksum(&reply, REPLY_SIZE - 4);
@@ -431,6 +562,8 @@ int uartproxy_run(struct uartproxy_msg_start *start)
         iodev_flush(iodev);
     }
 
+out:
+    adt_index_proxy_exit();
     return ret;
 }
 

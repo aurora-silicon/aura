@@ -22,6 +22,40 @@ def test_tables_equal_facts():
     assert own >= 40 and gpu >= 7
 
 
+def test_g14c_handoff_covers_both_image_revisions():
+    # Membership alone would let one revision disappear or be listed twice.
+    _, rows, bad = gen.rows(SOURCE)
+    assert not bad
+    selected = [uid for soc, ver, family, uid in rows
+                if (soc, ver, family) == ('T6021', 'V27_2', 'g14c')]
+    for build in gen.GPU_BUILDS['V27_2']:
+        expected = next(g['uuids'] for g in FACTS['gpu_images']
+                        if g['build'] == build and g['image'] == 'armfw_g14c')
+        assert len(set(expected)) == 2
+        assert sorted(selected) == sorted(expected)
+
+
+@pytest.mark.parametrize('directive', ['#if 0', '#ifdef ESP_STAGE2', ''])
+def test_g14c_unexpected_guard_rejected(directive):
+    guard = '#if !defined(CHAINLOADING) || defined(ESP_STAGE2)'
+    table = gen.table(SOURCE, 'gfx_fw_images')
+    assert guard in table
+    _, errors = gen.gpu_rows(table.replace(guard, directive))
+    assert errors
+
+
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_t6034_has_both_g15c_members(build):
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == build and g['image'] == 'armfw_g15c')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6034', 'V27_2', 'g15c')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
+
+
 def test_emit_reproduces_rows():
     norm = lambda s: re.sub(r'\s+', '', s)
     rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}
@@ -68,6 +102,46 @@ def test_source_mutation_is_caught(name):
     assert source != SOURCE, f'{name}: mutation did not apply'
     errors, _, _ = gen.check(copy.deepcopy(FACTS), source)
     assert errors, f'{name}: mutation survived'
+
+
+@pytest.mark.parametrize('family,size', [('g14g', '0x60000'), ('g14s', '0x5c000')])
+@pytest.mark.parametrize('replacement', ['0x58000', 'UNKNOWN_SIZE', '0x60000, 0'])
+def test_nub_text_size_is_checked(family, size, replacement):
+    prefix = f'"{family} 27.2", {{0}}, 0, 0, '
+    changed = SOURCE.replace(prefix + size, prefix + replacement)
+    assert changed != SOURCE
+    errors, _, _ = gen.check(FACTS, changed)
+    assert any('text_size' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('replacement', ['0x50000', 'UNKNOWN_SIZE'])
+def test_g13x_nub_text_size_is_checked(replacement):
+    prefix = '"g13x 27.2 b000", {0}, 0, 0, '
+    changed = SOURCE.replace(prefix + '0x54000', prefix + replacement)
+    assert changed != SOURCE
+    errors, _, _ = gen.check(FACTS, changed)
+    assert any('text_size' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+@pytest.mark.parametrize('family', ['g14s', 'g13x'])
+def test_missing_nub_text_fact_fails(build, family):
+    facts = copy.deepcopy(FACTS)
+    del facts['gpu_nub_text'][build][family]
+    errors, _, _ = gen.check(facts, SOURCE)
+    assert any(f'{family} {build}: text_size' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_g15d_nub_identities(build):
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == build and g['image'] == 'armfw_g15d')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6032', 'V27_2', 'g15d')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
 
 
 def test_space_before_brace_still_parsed():
@@ -230,3 +304,68 @@ def test_uuid_outside_a_pin_context_is_reported():
 def test_property_strings_are_not_pins():
     for path in gen.DCP_SOURCES:
         assert all(s[3] for s in gen.pin_sites(DCP[path])), path
+
+
+# Check 5: the two-image GPU table's text sizes, boot-filled ranges and digests.
+GPU_SRC = (ROOT / gen.GPU_DIGEST_SOURCE).read_text()
+
+
+def test_gpu_digests_equal_facts():
+    errors, rows = gen.gpu_digest_check(FACTS, GPU_SRC)
+    assert not errors, errors
+    assert {b for _, b in rows} >= {'26A428', '26B8125', '26B123'} and len(rows) >= 5, rows
+
+
+def test_gpu_fill_rule_matches_every_fact():
+    # the rule reproduces each image's record layout: the tunable block ends where the record block starts
+    for d in FACTS['gpu_digests']:
+        fill = gen.g17_fill(int(d['primary_size'], 16), [int(g, 16) for g in d['gkts']])
+        assert len(fill) == 8 and all(o + n <= int(d['text_size'], 16) for o, n in fill), d
+
+
+G17S_26B123 = '0x2b, 0x46, 0x13, 0xc6'
+GPU_MUTATIONS = {
+    'digest-byte': lambda t: t.replace(G17S_26B123, '0x2b, 0x46, 0x13, 0xc7'),
+    'fill-range': lambda t: t.replace('{0x9d1ec, 0x740}', '{0x9d1f0, 0x740}', 1),
+    'fill-size': lambda t: t.replace('{0x49ea4, 0x231}', '{0x49ea4, 0x230}', 1),
+    'build-name': lambda t: t.replace('"26B123",\n      \'S\'', '"26B8125",\n      \'S\'', 1),
+    'text-size': lambda t: re.sub(r'\{T6050_GPU_TEXT,(\s*\{\{0x224, 4\},\s*\{0x23c, 8\},\s*\{0x49764)',
+                                  r'{T6050_GPU_TEXT_D,\1', t, count=1),
+    'unparsed-row': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125", \'S\', 0', 1),
+    'non-word-build': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125.1",\n      \'S\'', 1),
+    'build-with-space': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B 8125",\n      \'S\'', 1),
+}
+
+
+@pytest.mark.parametrize('name', sorted(GPU_MUTATIONS))
+def test_gpu_digest_mutation_is_caught(name):
+    source = GPU_MUTATIONS[name](GPU_SRC)
+    assert source != GPU_SRC, f'{name}: mutation did not apply'
+    errors, _ = gen.gpu_digest_check(FACTS, source)
+    assert errors, f'{name}: mutation survived'
+
+
+def test_gpu_digest_fact_mutation_is_caught():
+    facts = copy.deepcopy(FACTS)
+    for d in facts['gpu_digests']:
+        if d['build'] == '26A428':
+            d['gkts'][1] = hex(int(d['gkts'][1], 16) + 4)
+    assert gen.gpu_digest_check(facts, GPU_SRC)[0]
+
+
+def test_gpu_digest_min_rows():
+    rows = len(gen.gpu_digest_check(FACTS, GPU_SRC)[1])
+    assert not gen.gpu_digest_check(FACTS, GPU_SRC, rows)[0]
+    assert gen.gpu_digest_check(FACTS, GPU_SRC, rows + 1)[0], 'a table below the floor passed'
+    m = re.search(r'(\bt6050_gpu\s*=\s*\{)', GPU_SRC)
+    end = GPU_SRC.index('};', m.end())
+    empty = GPU_SRC[:m.end()] + '\n' + GPU_SRC[end:]
+    errors, got = gen.gpu_digest_check(FACTS, empty)
+    assert not got and any('parsed build rows' in e for e in errors), errors
+
+
+def test_cli_min_gpu_rows():
+    import subprocess, sys
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/fwabi/aura_fw_gen.py'), '--min-gpu-rows', '999'],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and 'parsed build rows' in r.stdout, r.stdout + r.stderr

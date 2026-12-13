@@ -96,15 +96,26 @@ On T8140 the windows change where a secondary can execute:
   abort straight to EL2 (ESR 0x8200000c), and execution elsewhere works.
 
 At kboot `ctxr_exec_confined()` (`src/ctxr_exec.c`) first reads `CTXR_D` under an
-exception guard, at EL2 only (at EL1 nothing is read and the probe decides). An
-armed `CTXR_D` is the answer: the machine is confined, and no probe is sent. This
-matters on T6050, where a secondary that fetches outside the window hangs instead
-of faulting, so a probe would strand it. Only when `CTXR_D` is unarmed or
-unreadable (M1 to M3 fault on the read) does it ask a secondary to run two
-instructions from the heap, and the machine is confined if that faults. Every chip
-is decided the same way, not by a list of chips: a Mac without the windows (M1 to
-M3, or any raw boot object) runs the probe and boots as it always did. There is no
-boot option or build option.
+exception guard, at EL2 only (at EL1 nothing is read and the probe decides). A
+`CTXR_*` window counts as armed only when its bounds are non-empty and its
+cluster control register (`ACC_CTXR_*_CTL_EL2`) has policy bits set below the
+lock bits `[63:62]` (failing safe as armed if reading `CTL` itself faults after
+valid bounds were read): on a T8140 raw Stage 1 boot, `CTXR_A` to `CTXR_D` have
+populated bounds (with `CTXR_D` covering the raw image) while
+`ACC_CTXR_*_CTL_EL2` is locked at `0xc000000000000000` with no policy bits,
+leaving the secondaries unconfined. As with aura's other boot-CPU `CTXR`/`CTRR`
+checks, this relies on the boot cluster's `ACC_CTXR_*_CTL_EL2` representing the
+effective policy on the secondaries (observed matching across boot and secondary
+E/P clusters on T8140, T6040 and T8152).
+An armed `CTXR_D` is the answer: the machine is confined, and no probe is sent.
+This matters on T6050, where a secondary that fetches outside the window hangs
+instead of faulting, so a probe would strand it. Only when `CTXR_D` is unarmed
+(bounds empty or lock-only `CTL`) or its bounds are unreadable (M1 to M3 fault
+on the bounds read) does it ask a secondary to run two instructions from the
+heap, and the machine is confined if that faults. Every chip is decided the same
+way, not by a list of chips: a Mac without armed windows (M1 to M3, or an
+unconfined raw boot object such as T8140 raw Stage 1) runs the probe and boots
+as it always did. There is no boot option or build option.
 
 With no secondary running there is nobody to ask, which happens where
 `smp_start_secondaries()` fails. An armed `CTXR_D` with a valid OS window still
@@ -227,13 +238,14 @@ T600x, T602x, T603x) are below both.
 
 ### Which Stage 2 a Stage 1 loads
 
-A Stage 2 from this tree can only run under a padded Stage 1, so on Mach-O chips a
-padded Stage 1 is filled with `m1n1/boot-ctxr.bin` and an older one keeps
-`m1n1/boot.bin`, which package updates stop touching there. An old Stage 1 then
-can't load a Stage 2 that would refuse to boot. The installer fills the path with
-the same `tools/fill_stage1_config.py` format. Aura doesn't name either path: a
-Stage 1 reads its target from its configuration block, whose path field is 192
-bytes, and fatfs is built with long file names.
+A Stage 2 from this tree refuses OS handoff under an unpadded Stage 1 on
+confined Mach-O boots, so on Mach-O chips a padded Stage 1 is filled with
+`m1n1/boot-ctxr.bin` and an older one keeps `m1n1/boot.bin`, which package
+updates stop touching there. An old Stage 1 then can't load a Stage 2 that would
+refuse to boot. The installer fills the path with the same
+`tools/fill_stage1_config.py` format. Aura doesn't name either path: a Stage 1
+reads its target from its configuration block, whose path field is 192 bytes,
+and fatfs is built with long file names.
 
 ### U-Boot and GRUB
 

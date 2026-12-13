@@ -370,7 +370,7 @@ def test_t8140_ave_enable_walk(tmp_path):
     binary = tmp_path / "t8140-ave-enable"
     lib = repo / "src/libfdt"
     files = ["fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_wip.c", "fdt_sw.c", "fdt_empty_tree.c",
-             "fdt_addresses.c"]
+             "fdt_addresses.c", "fdt_check.c"]
     shim = tmp_path / "host-types.h"
     shim.write_text(HOST_TYPES)
     subprocess.run([

@@ -75,8 +75,9 @@ bool aura_proxy_enabled(void)
 }
 
 /*
- * Set by the stage that took an aura-try marker (chainload.c) in the boot arguments of the next
- * stage, which every later aura stage copies forward: the boot runs under the trial watchdog.
+ * Set by the stage that took an aura-try marker (chainload.c, boot_storage.c) in the boot
+ * arguments of the next stage, which every later aura stage copies forward: the boot runs under
+ * the trial watchdog.
  */
 bool aura_trial_enabled(void)
 {

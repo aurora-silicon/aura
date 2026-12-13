@@ -941,9 +941,9 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled, powered or reserved
- * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled, as
- * without this handoff.
+ * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled or powered unless all of
+ * it succeeds, and no failure stops the boot: the GPU node then stays disabled and, as on T6030
+ * and T8122, the preloaded firmware and UAT pages the ADT describes stay out of System RAM.
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
@@ -955,14 +955,17 @@ AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image
         return 0;
     }
 
-    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled\n");
+    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled; reserving the GPU "
+           "firmware memory only\n");
     if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
         printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
+    if (gpu26_reserve_all(dt, &t6031_target))
+        printf("FDT: GPU: T6031 could not reserve all of the GPU firmware memory\n");
     return 0;
 }
 
 /*
- * G13G (T8103) and G14G (T8112) on firmware whose GPU interface the kernel starts itself (on 27.2,
+ * G13G, G14G and single-die G14X on firmware whose GPU interface the kernel starts itself (on 27.2,
  * Linux's g14_v27_2 backend). The caller has identified the image iBoot loaded
  * (firmware_gfx_version()) and has no initdata layout for it, and has already published the
  * operating points. The ADT must describe the same handoff as on T8122: four UAT regions in
@@ -994,6 +997,37 @@ static const struct gpu26_target g14s_target = {
     .pmp_label = "pmp-gfx",
     .mbox_compat = "apple,asc-mailbox-v4",
 };
+
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+static const struct gpu26_target g14c_target = {
+    .tag = "G14C",
+    .sgx_compat = "gpu,t6021",
+    .gpu_compat = "apple,agx-t6021",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .pmp_label = "pmp-gfx",
+    .mbox_compat = "apple,asc-mailbox-v4",
+};
+
+static const struct gpu26_target g13s_target = {
+    .tag = "G13S",
+    .sgx_compat = "gpu,t6000",
+    .gpu_compat = "apple,agx-t6000",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .mbox_compat = "apple,asc-mailbox-v4",
+    .zero_data_flag_3seg = true,
+    .sram_optional = true,
+};
+
+static const struct gpu26_target g13c_target = {
+    .tag = "G13C",
+    .sgx_compat = "gpu,t6000",
+    .gpu_compat = "apple,agx-t6001",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .mbox_compat = "apple,asc-mailbox-v4",
+    .zero_data_flag_3seg = true,
+    .sram_optional = true,
+};
+#endif
 
 struct g14g_handoff {
     struct t8122_gpu_fw fw;
@@ -1059,6 +1093,18 @@ int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image)
         target = &g14g_target;
     else if (adt_is_compatible(adt, sgx, g14s_target.sgx_compat))
         target = &g14s_target;
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    else if (adt_is_compatible(adt, sgx, g14c_target.sgx_compat))
+        target = &g14c_target;
+    else if (adt_is_compatible(adt, sgx, g13s_target.sgx_compat)) {
+        if (gpu26_node(dt, &g13s_target) >= 0)
+            target = &g13s_target;
+        else if (gpu26_node(dt, &g13c_target) >= 0)
+            target = &g13c_target;
+        else
+            return -1;
+    }
+#endif
     else
         return -1;
 
