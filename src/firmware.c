@@ -409,6 +409,15 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * on the MacBook Pro 14-inch (J414s). Linux's g14_v27_2 backend starts it.
      */
     {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6022 (M2 Ultra, G14D): the headerless armfw_g14d images iBoot loads on macOS 27.2
+     * (26B123/26B131). Identified from the IPSW; dual-die handoff remains disabled until
+     * multi-die 27.2 setup is wired.
+     */
+    {T6022, V27_2, "g14d 27.2 a000", {0}, 0, 0, 0x5c000, false, "5AA73472-544A-385C-B001-B3646635DBD6"},
+    {T6022, V27_2, "g14d 27.2 b000", {0}, 0, 0, 0x5c000, false, "120B9BD3-E792-31A2-A308-CB83A79A523C"},
+#endif
 };
 // clang-format on
 
