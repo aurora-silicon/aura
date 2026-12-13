@@ -394,6 +394,14 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      */
     {T6031, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
     {T6031, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6034 shares both 26B123 and 26B131 G15C images with T6031. The image
+     * identity alone does not qualify the T6034 topology for a 27.2 handoff.
+     */
+    {T6034, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
+    {T6034, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
+#endif
     /*
      * T8122 (M3, G15G): the image iBoot loads on the M3 Air (J613, chip revision C0, RTKit
      * 2419.140.12). Experimental: its ABI is taken to be the 14.8.3 G15S one and is not validated,

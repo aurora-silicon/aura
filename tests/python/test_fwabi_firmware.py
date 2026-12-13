@@ -44,6 +44,18 @@ def test_g14c_unexpected_guard_rejected(directive):
     assert errors
 
 
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_t6034_has_both_g15c_members(build):
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == build and g['image'] == 'armfw_g15c')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6034', 'V27_2', 'g15c')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
+
+
 def test_emit_reproduces_rows():
     norm = lambda s: re.sub(r'\s+', '', s)
     rows = {norm(m[0]) for m in re.finditer(r'\[V\w+\]\s*=\s*\{V\w+,[^\n]*\},', SOURCE)}
