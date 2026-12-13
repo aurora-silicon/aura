@@ -365,19 +365,25 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
             out->skipped[out->n_skipped++] = pl->what;
     }
 
-    /* The commit, aon_pst's S2R_TIMER_OFF page, is never one the reset guard owns. */
+    /*
+     * The commit is never on a page the reset guard owns: any S2R_TIMER_OFF page of aon_pst, or
+     * a passive trace's one timer register, S2R_TIMER_OFF into the block.
+     */
     *missing = "S2R timer clear of /arm-io/wdt";
-    for (u64 pg = out->aon_pst.base & ~0x3fffUL; pg < out->aon_pst.base + out->aon_pst.size;
-         pg += 0x4000)
+    u64 timer =
+        passive && out->aon_pst.size >= S2R_TIMER_OFF + 4 ? out->aon_pst.base + S2R_TIMER_OFF : 0;
+    if (timer && s2r_on_wdt(adt, timer & ~0x3fffUL, 0x4000))
+        return -1;
+    for (u64 pg = out->aon_pst.base & ~0x3fffUL;
+         !passive && pg < out->aon_pst.base + out->aon_pst.size; pg += 0x4000)
         if ((pg & 0x7fff) == S2R_TIMER_OFF && s2r_on_wdt(adt, pg, 0x4000))
             return -1;
     if (passive && s2r_trace_groups(adt, path, ps, n_ps, n_reg, out, missing) < 0)
         return -1;
     out->passive = passive;
     /* A passive trace stops before the S2R timer's start: one page of its own in the budget. */
-    if (passive && out->aon_pst.size >= S2R_TIMER_OFF + 4 &&
-        s2r_trace_add(out->aon_pst.base + S2R_TIMER_OFF, 0x4000, "s2r-timer", false, out) == 0)
-        out->stop_timer = out->aon_pst.base + S2R_TIMER_OFF;
+    if (timer && s2r_trace_add(timer, 0x4000, "s2r-timer", false, out) == 0)
+        out->stop_timer = timer;
 
     /* The PMS's PMC pages: in the PMGR's only 16 MiB entry. */
     for (u32 i = 0, n = 0; i < n_reg; i++) {

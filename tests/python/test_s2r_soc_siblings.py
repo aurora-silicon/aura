@@ -181,6 +181,20 @@ def test_s2r_soc_t6031_refuses_wdt_timer_page(s2r_host, tmp_path, wdt_addr, wdt_
     assert proc.stdout.splitlines()[0] == "rc -1 missing S2R timer clear of /arm-io/wdt"
 
 
+@pytest.mark.parametrize("aon,wdt_addr,rc", [
+    # One page up, the block is at 0x3085c4000 and its timer at 0x3085c8000.
+    (0x308284000, 0x3085C8000, "rc -1 missing S2R timer clear of /arm-io/wdt"),
+    # Another page of the block is no commit: the timer stays at 0x3085c4000.
+    (0x308280000, 0x3085CC000, "rc 0 missing -"),
+])
+def test_s2r_soc_t6031_checks_its_own_timer_page(s2r_host, tmp_path, aon, wdt_addr, rc):
+    adt_path = tmp_path / f"t6031-{aon:x}-{wdt_addr:x}.adt"
+    adt_path.write_bytes(_sibling_adt("t6031", wdt_addr=wdt_addr, aon=aon))
+    proc = subprocess.run([str(s2r_host), str(adt_path), "42"], check=True,
+                          capture_output=True, text=True)
+    assert proc.stdout.splitlines()[0] == rc
+
+
 @pytest.mark.parametrize("pst_size", [0x4000, None])
 def test_s2r_soc_t6031_short_or_missing_aon_pst_falls_back(s2r_host, tmp_path, pst_size):
     # A short (0x4000, shorter than S2R_TIMER_OFF + 4) or missing reg[55] degrades gracefully:
