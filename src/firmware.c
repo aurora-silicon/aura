@@ -422,6 +422,14 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     /* G14C has two 27.2 images. Match the loaded revision by its nub UUID and text size. */
     {T6021, V27_2, "g14c 27.2 a000", {0}, 0, 0, 0x5c000, false, "05D9A046-205D-31EF-AF72-BF9DE702984C"},
     {T6021, V27_2, "g14c 27.2 b000", {0}, 0, 0, 0x5c000, false, "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"},
+    /*
+     * T6000 (M1 Pro, G13S) and T6001 (M1 Max, G13C): the headerless armfw_g13x images iBoot
+     * loads on macOS 27.2 (26B123/26B131). Linux's g14_v27_2 backend starts them.
+     */
+    {T6000, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6000, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+    {T6001, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6001, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
 #endif
 };
 // clang-format on
