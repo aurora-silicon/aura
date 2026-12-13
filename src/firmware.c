@@ -414,6 +414,13 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     {T6021, V27_2, "g14c 27.2 a000", {0}, 0, 0, 0x5c000, false, "05D9A046-205D-31EF-AF72-BF9DE702984C"},
     {T6021, V27_2, "g14c 27.2 b000", {0}, 0, 0, 0x5c000, false, "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"},
     /*
+     * T6022 (M2 Ultra, G14D): the headerless armfw_g14d images iBoot loads on macOS 27.2
+     * (26B123/26B131). Identified from the IPSW; dual-die handoff remains disabled until
+     * multi-die 27.2 setup is wired.
+     */
+    {T6022, V27_2, "g14d 27.2 a000", {0}, 0, 0, 0x5c000, false, "5AA73472-544A-385C-B001-B3646635DBD6"},
+    {T6022, V27_2, "g14d 27.2 b000", {0}, 0, 0, 0x5c000, false, "120B9BD3-E792-31A2-A308-CB83A79A523C"},
+    /*
      * T6000 (M1 Pro, G13S) and T6001 (M1 Max, G13C): the headerless armfw_g13x images iBoot
      * loads on macOS 27.2 (26B123/26B131). Linux's g14_v27_2 backend starts them.
      */
