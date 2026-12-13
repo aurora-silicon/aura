@@ -3342,6 +3342,62 @@ static void g14s_27_pmp_domain(void)
     /* The other families keep the domain their DT gives them. */
     assert(!g13g_target.pmp_label && !g14g_target.pmp_label && !t8122_target.pmp_label);
 }
+
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+static const char *const g13x_uuids[] = {
+    "3BAD6BBD-6D18-3427-9776-1A0C02008A05",
+    "880C4EF1-9C13-347F-A841-59CFD839C7A3",
+};
+
+static void prepare_g13x(u32 chip, const char *compat, const char *uuid)
+{
+    struct fixture f = {chip, compat, NULL, 1, 1, 65536};
+    prepare(&f);
+    os_firmware = fw_versions[V27_2];
+    memset(fw_hdr, 0, sizeof(fw_hdr));
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset(nub, "uuid", uuid, strlen(uuid) + 1);
+    hset("/arm-io/sgx", "compatible", "gpu,t6000", sizeof("gpu,t6000"));
+    struct adt_segment_ranges segs[3] = {
+        {fw_text, 0xffffff8000000000UL, fw_text, 0x54000, 1},
+        {fw_text + 0x100000, 0xffffff8000054000UL, fw_text + 0x100000, 0x9c000, 0},
+        {fw_text + 0x200000, 0xffffff80000f0000UL, fw_text + 0x200000, 0x8000, 0},
+    };
+    hset("/arm-io/gfx-asc", "segment-ranges", segs, sizeof(segs));
+    hset(nub, "segment-ranges", segs, sizeof(segs));
+    static const char names[] = "__TEXT;__DATA;__DATA_SHARED_RO";
+    hset("/arm-io/gfx-asc", "segment-names", names, sizeof(names));
+    hset(nub, "segment-names", names, sizeof(names));
+}
+
+static void g13s_27_identity(void)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(g13x_uuids); i++) {
+        prepare_g13x(T6000, "apple,agx-t6000", g13x_uuids[i]);
+        const struct fw_version_info *ver = firmware_gfx_version(T6000);
+        assert(ver && ver->version == V27_2);
+    }
+    assert(!g13s_target.pmp_label && g13s_target.zero_data_flag_3seg && g13s_target.sram_optional);
+}
+
+static void g13c_27_identity(void)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(g13x_uuids); i++) {
+        prepare_g13x(T6001, "apple,agx-t6001", g13x_uuids[i]);
+        const struct fw_version_info *ver = firmware_gfx_version(T6001);
+        assert(ver && ver->version == V27_2);
+    }
+    assert(!g13c_target.pmp_label && g13c_target.zero_data_flag_3seg && g13c_target.sram_optional);
+}
+
+static void g13x_27_t6002_refused(void)
+{
+    prepare_g13x(T6002, "apple,agx-t6002", g13x_uuids[1]);
+    assert(!firmware_gfx_version(T6002));
+    assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+}
+#endif
 #endif
 static void t8122_27_start_refused_diag(void)
 {
@@ -4251,6 +4307,11 @@ static const struct {
     {"t8122-27-restore-failure", t8122_27_restore_failure},
     {"t8122-27-start-refused-diag", t8122_27_start_refused_diag},
     {"g14s-27-pmp-domain", g14s_27_pmp_domain},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    {"g13s-27-identity", g13s_27_identity},
+    {"g13c-27-identity", g13c_27_identity},
+    {"g13x-27-t6002-refused", g13x_27_t6002_refused},
+#endif
 #endif
     {"t6030-dry", t6030_dry},
     {"t6030-armed", t6030_armed},

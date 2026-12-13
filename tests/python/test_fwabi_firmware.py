@@ -80,12 +80,22 @@ def test_nub_text_size_is_checked(family, size, replacement):
     assert any('text_size' in e for e in errors), errors
 
 
+@pytest.mark.parametrize('replacement', ['0x50000', 'UNKNOWN_SIZE'])
+def test_g13x_nub_text_size_is_checked(replacement):
+    prefix = '"g13x 27.2 b000", {0}, 0, 0, '
+    changed = SOURCE.replace(prefix + '0x54000', prefix + replacement)
+    assert changed != SOURCE
+    errors, _, _ = gen.check(FACTS, changed)
+    assert any('text_size' in e for e in errors), errors
+
+
 @pytest.mark.parametrize('build', ['26B123', '26B131'])
-def test_missing_nub_text_fact_fails(build):
+@pytest.mark.parametrize('family', ['g14s', 'g13x'])
+def test_missing_nub_text_fact_fails(build, family):
     facts = copy.deepcopy(FACTS)
-    del facts['gpu_nub_text'][build]['g14s']
+    del facts['gpu_nub_text'][build][family]
     errors, _, _ = gen.check(facts, SOURCE)
-    assert any(f'g14s {build}: text_size' in e for e in errors), errors
+    assert any(f'{family} {build}: text_size' in e for e in errors), errors
 
 
 def test_space_before_brace_still_parsed():
