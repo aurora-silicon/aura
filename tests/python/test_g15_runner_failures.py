@@ -17,8 +17,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = Path(os.environ.get("AURA_G15_RUNNER_SOURCE", REPO / "tests/run-kboot-gpu-g15.sh"))
 STANDINS = ["t8122-j613-standin-10", "t8122-j613-standin-8"]
-# The runner's direct Stage 1 build (role "stage1") lists its own t8142-stage1-* scenarios.
-STAGE1 = ["t8142-stage1-one", "t8142-stage1-two"]
+# The runner's direct Stage 1 build (role "stage1") checks T8142 and the G14C exclusion.
+STAGE1 = ["t8142-stage1-one", "t8142-stage1-two", "g14c-27-identity"]
 
 # A compiler can deliberately leave an executable and still fail. The executable
 # logs every invocation, so failed discovery must not execute partial stdout.
@@ -33,7 +33,7 @@ if mode == "compile":
 else:
     role = sys.argv[2]
 settings = config.get(role, {})
-default_list = "t8142-stage1-one\nt8142-stage1-two\n" if role == "stage1" else "one\ntwo\n"
+default_list = "t8142-stage1-one\nt8142-stage1-two\ng14c-27-identity\n" if role == "stage1" else "one\ntwo\n"
 with open(os.environ["G15_FAKE_EVENTS"], "a") as log:
     log.write(json.dumps([mode, role] + (sys.argv[3:] if mode == "run" else [])) + "\n")
 if mode == "compile":
@@ -137,6 +137,19 @@ def test_failed_discovery_never_executes_partial_stdout(runner, role, text):
 def test_empty_discovery_is_not_a_pass(runner, role, text):
     result, _ = runner({role: {"list_text": text}})
     rejected(result)
+
+
+@pytest.mark.parametrize("text", ["t8142-stage1-one\n", "g14c-27-identity\n"])
+def test_stage1_requires_both_groups(runner, text):
+    result, calls = runner({"stage1": {"list_text": text}})
+    rejected(result)
+    assert not any(c[:2] == ["run", "stage1"] and c[2] != "list" for c in calls)
+
+
+def test_g14c_stage1_failure_is_reported(runner):
+    result, calls = runner({"stage1": {"fail_scenario": "g14c-27-identity"}})
+    rejected(result)
+    assert ["run", "stage1", "g14c-27-identity"] in calls
 
 
 def test_whitespace_scenario_override_is_not_a_pass(runner):
