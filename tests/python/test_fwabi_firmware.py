@@ -22,6 +22,28 @@ def test_tables_equal_facts():
     assert own >= 40 and gpu >= 7
 
 
+def test_g14c_handoff_covers_both_image_revisions():
+    # Membership alone would let one revision disappear or be listed twice.
+    _, rows, bad = gen.rows(SOURCE)
+    assert not bad
+    selected = [uid for soc, ver, family, uid in rows
+                if (soc, ver, family) == ('T6021', 'V27_2', 'g14c')]
+    for build in gen.GPU_BUILDS['V27_2']:
+        expected = next(g['uuids'] for g in FACTS['gpu_images']
+                        if g['build'] == build and g['image'] == 'armfw_g14c')
+        assert len(set(expected)) == 2
+        assert sorted(selected) == sorted(expected)
+
+
+@pytest.mark.parametrize('directive', ['#if 0', '#ifdef ESP_STAGE2', ''])
+def test_g14c_unexpected_guard_rejected(directive):
+    guard = '#if !defined(CHAINLOADING) || defined(ESP_STAGE2)'
+    table = gen.table(SOURCE, 'gfx_fw_images')
+    assert guard in table
+    _, errors = gen.gpu_rows(table.replace(guard, directive))
+    assert errors
+
+
 @pytest.mark.parametrize('build', ['26B123', '26B131'])
 def test_t6034_has_both_g15c_members(build):
     expected = next(g['uuids'] for g in FACTS['gpu_images']
