@@ -410,6 +410,9 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      */
     {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /* G14C has two 27.2 images. Match the loaded revision by its nub UUID and text size. */
+    {T6021, V27_2, "g14c 27.2 a000", {0}, 0, 0, 0x5c000, false, "05D9A046-205D-31EF-AF72-BF9DE702984C"},
+    {T6021, V27_2, "g14c 27.2 b000", {0}, 0, 0, 0x5c000, false, "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"},
     /*
      * T6022 (M2 Ultra, G14D): the headerless armfw_g14d images iBoot loads on macOS 27.2
      * (26B123/26B131). Identified from the IPSW; dual-die handoff remains disabled until
