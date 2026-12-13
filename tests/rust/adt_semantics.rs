@@ -258,7 +258,26 @@ fn tree() -> Node {
                                 vec![("reg", u32s(&[0x100f_f800, 0x800]))],
                                 vec![],
                             ),
+                            // Zero-size reg sitting at the exclusive end of apcie's window.
+                            node(
+                                "pcie-bridge3",
+                                vec![("reg", u32s(&[0x1010_0000, 0]))],
+                                vec![],
+                            ),
                         ],
+                    ),
+                    node(
+                        "ident-bus",
+                        vec![
+                            ("#address-cells", u32s(&[2])),
+                            ("#size-cells", u32s(&[2])),
+                            ("ranges", vec![]),
+                        ],
+                        vec![node(
+                            "ident-dev",
+                            vec![("reg", u32s(&[0x0070_0000, 0x0, 0x1000, 0x0]))],
+                            vec![],
+                        )],
                     ),
                     node(
                         "bad-cells",
@@ -553,6 +572,18 @@ fn registers() {
     assert_eq!(
         reg("/arm-io/apcie/pcie-bridge2", "reg", 0),
         Ok((0x2_030f_f800, 0x800))
+    );
+
+    // A zero-size reg at the exclusive end of a range window is passed through.
+    assert_eq!(
+        reg("/arm-io/apcie/pcie-bridge3", "reg", 0),
+        Ok((0x2_1010_0000, 0))
+    );
+
+    // An empty ranges property specifies a 1:1 identity mapping into the parent bus.
+    assert_eq!(
+        reg("/arm-io/ident-bus/ident-dev", "reg", 0),
+        Ok((0x2_0070_0000, 0x1000))
     );
 
     // A 1-cell address with 0 size cells (cpus).

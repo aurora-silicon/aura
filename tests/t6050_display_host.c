@@ -51,7 +51,22 @@ enum {
     T50_PH_MBOX,
     T50_PH_EXT_DCP,
     T50_PH_EXT_DISP,
-    T50_PH_EXT_MBOX
+    T50_PH_EXT_MBOX,
+    /* The hybrid dcpext0: its fixed HDMI output and two Type-C routes */
+    T50_PH_PD,
+    T50_PH_DP_PHY,
+    T50_PH_DP_XBAR,
+    T50_PH_GPIO_HPD,
+    T50_PH_GPIO_PWR,
+    T50_PH_TC0_PHY,
+    T50_PH_TC0_XBAR,
+    T50_PH_TC0_MBOX,
+    T50_PH_TC1_PHY,
+    T50_PH_TC1_XBAR,
+    T50_PH_EP0,
+    T50_PH_EP1,
+    T50_PH_CEP0,
+    T50_PH_CEP1
 };
 
 /* ---- the T6050 helpers of src/kboot.c, src/adt.c and src/pmgr.c ---- */
@@ -292,6 +307,129 @@ static void build_t6050(void *dt, const char *dcp_status, const char *disp_statu
     OK(fdt_setprop_string(dt, aliases, "disp0", "/display-subsystem"));
 }
 
+/*
+ * dcpext0 as a hybrid engine (the J714s HDMI port's): a fixed output (dp-phy, dp-xbar and the
+ * converter's three GPIOs, all first in their lists) beside typec-routes. route@0 leads to a PD
+ * controller's connector and is enabled by the tree itself; route@1 leads to no connector, and its
+ * PHY and crossbar belong to an atc-handoff group that is not activated. The fixed output's PHY,
+ * its power domain, its crossbar and one GPIO controller start disabled.
+ */
+static int t50_node(void *dt, int parent, const char *name, const char *compat, u32 ph,
+                    const char *cells_name, u32 ncells, const char *status)
+{
+    int n = OK(fdt_add_subnode(dt, parent, name));
+    if (compat)
+        OK(fdt_setprop_string(dt, n, "compatible", compat));
+    if (cells_name)
+        OK(fdt_setprop_u32(dt, n, cells_name, ncells));
+    if (status)
+        OK(fdt_setprop_string(dt, n, "status", status));
+    if (ph)
+        OK(fdt_setprop_u32(dt, n, "phandle", ph));
+    return n;
+}
+
+static void t50_u32s(void *dt, int node, const char *name, const u32 *v, int n)
+{
+    fdt32_t c[16];
+    for (int i = 0; i < n; i++)
+        c[i] = cpu_to_fdt32(v[i]);
+    OK(fdt_setprop(dt, node, name, c, n * 4));
+}
+
+static void t50_route(void *dt, int routes, const char *name, u32 reg, u32 ph, u32 remote,
+                      const char *status)
+{
+    int rt = t50_node(dt, routes, name, NULL, 0, NULL, 0, status);
+    OK(fdt_setprop_u32(dt, rt, "reg", reg));
+    OK(fdt_setprop_empty(dt, rt, "mode-switch"));
+    int ep = t50_node(dt, t50_node(dt, rt, "port", NULL, 0, NULL, 0, NULL), "endpoint", NULL, ph,
+                      NULL, 0, NULL);
+    OK(fdt_setprop_u32(dt, ep, "remote-endpoint", remote));
+}
+
+static void t50_hybrid(void *dt)
+{
+    int soc = fdt_path_offset(dt, "/soc");
+    int pd = t50_node(dt, soc, "power-controller@540000000", "apple,pmgr-pwrstate", T50_PH_PD,
+                      "#power-domain-cells", 0, "disabled");
+    reg2(dt, pd, 0x540000000ULL, 0x8);
+    int phy = t50_node(dt, soc, "phy@538000000", "apple,t6050-dp-phy", T50_PH_DP_PHY, "#phy-cells",
+                       0, "disabled");
+    OK(fdt_setprop_u32(dt, phy, "power-domains", T50_PH_PD));
+    t50_node(dt, soc, "mux@53824c000", "apple,t8142-display-crossbar", T50_PH_DP_XBAR,
+             "#mux-control-cells", 1, "disabled");
+    t50_node(dt, soc, "pinctrl@541000000", "apple,pinctrl", T50_PH_GPIO_HPD, "#gpio-cells", 2,
+             "okay");
+    t50_node(dt, soc, "gpio@542000000", "apple,smc-gpio", T50_PH_GPIO_PWR, "#gpio-cells", 2,
+             "disabled");
+    t50_mbox(dt, soc, "mbox@533000000", 0x533000000ULL, T50_PH_TC0_MBOX);
+    phy = t50_node(dt, soc, "phy@533000000", "apple,t6050-atcphy", T50_PH_TC0_PHY, "#phy-cells", 1,
+                   "okay");
+    OK(fdt_setprop_u32(dt, phy, "mboxes", T50_PH_TC0_MBOX));
+    t50_node(dt, soc, "mux@53324c000", "apple,t8142-display-crossbar", T50_PH_TC0_XBAR,
+             "#mux-control-cells", 1, "okay");
+    t50_node(dt, soc, "phy@523000000", "apple,t6050-atcphy", T50_PH_TC1_PHY, "#phy-cells", 1,
+             "disabled");
+    t50_node(dt, soc, "mux@52324c000", "apple,t8142-display-crossbar", T50_PH_TC1_XBAR,
+             "#mux-control-cells", 1, "disabled");
+
+    /* route@0's connector, on a PD controller; route@1's endpoint leads to no connector */
+    int bus = t50_node(dt, soc, "i2c@543000000", "apple,i2c", 0, NULL, 0, "okay");
+    cells(dt, bus);
+    int hpm = t50_node(dt, bus, "hpm@38", "ti,tps6598x", 0, NULL, 0, "okay");
+    OK(fdt_setprop_u32(dt, hpm, "reg", 0x38));
+    int con = t50_node(dt, hpm, "connector", "usb-c-connector", 0, NULL, 0, NULL);
+    int port = t50_node(dt, t50_node(dt, con, "ports", NULL, 0, NULL, 0, NULL), "port@2", NULL, 0,
+                        NULL, 0, NULL);
+    OK(fdt_setprop_u32(dt, t50_node(dt, port, "endpoint@0", NULL, T50_PH_CEP0, NULL, 0, NULL),
+                       "remote-endpoint", T50_PH_EP0));
+    OK(fdt_setprop_u32(dt, t50_node(dt, soc, "endpoint", NULL, T50_PH_CEP1, NULL, 0, NULL),
+                       "remote-endpoint", T50_PH_EP1));
+
+    int fw = t50_node(dt, 0, "firmware", NULL, 0, NULL, 0, NULL);
+    int atc = t50_node(dt, fw, "atc1-handoff", "apple,atc-handoff", 0, NULL, 0, NULL);
+    const u32 group[] = {T50_PH_TC1_PHY, T50_PH_TC1_XBAR};
+    OK(fdt_setprop_u32(dt, atc, "apple,phy", T50_PH_TC1_PHY));
+    t50_u32s(dt, atc, "apple,devices", group, 2);
+
+    int ext = fdt_path_offset(dt, T50_EXT_PATH);
+    static const char phy_names[] = "dp-phy\0typec0\0typec1";
+    static const char mux_names[] = "dp-xbar\0typec0\0typec1";
+    const u32 phys[] = {T50_PH_DP_PHY, T50_PH_TC0_PHY, 5, T50_PH_TC1_PHY, 5};
+    const u32 mux[] = {T50_PH_DP_XBAR, 0, T50_PH_TC0_XBAR, 0, T50_PH_TC1_XBAR, 0};
+    const u32 hpd[] = {T50_PH_GPIO_HPD, 14, 0}, pwr[] = {T50_PH_GPIO_PWR, 2, 0},
+              conv[] = {T50_PH_GPIO_PWR, 1, 0};
+    OK(fdt_setprop_string(dt, ext, "apple,connector-type", "HDMI-A"));
+    t50_u32s(dt, ext, "phys", phys, 5);
+    OK(fdt_setprop(dt, ext, "phy-names", phy_names, sizeof(phy_names)));
+    t50_u32s(dt, ext, "mux-controls", mux, 6);
+    OK(fdt_setprop(dt, ext, "mux-control-names", mux_names, sizeof(mux_names)));
+    t50_u32s(dt, ext, "hdmi-hpd-gpios", hpd, 3);
+    t50_u32s(dt, ext, "hdmi-pwren-gpios", pwr, 3);
+    t50_u32s(dt, ext, "dp2hdmi-pwren-gpios", conv, 3);
+    int routes = t50_node(dt, ext, "typec-routes", NULL, 0, NULL, 0, NULL);
+    cells(dt, routes);
+    t50_route(dt, routes, "route@0", 0, T50_PH_EP0, T50_PH_CEP0, "okay");
+    t50_route(dt, routes, "route@1", 1, T50_PH_EP1, T50_PH_CEP1, NULL);
+}
+
+/* The fixed output and what it needs enabled; route@1's PHY and crossbar left to their group */
+static void t50_hybrid_check(const void *dt, bool want)
+{
+    const char *on = want ? "okay" : "disabled";
+    check(status_is(dt, fdt_node_offset_by_phandle(dt, T50_PH_DP_PHY), on) &&
+              status_is(dt, fdt_node_offset_by_phandle(dt, T50_PH_PD), on) &&
+              status_is(dt, fdt_node_offset_by_phandle(dt, T50_PH_DP_XBAR), on) &&
+              status_is(dt, fdt_node_offset_by_phandle(dt, T50_PH_GPIO_PWR), on),
+          "the HDMI port's PHY, its power domain, its crossbar and its GPIO controller are %s", on);
+    check(status_is(dt, fdt_node_offset_by_phandle(dt, T50_PH_TC1_PHY), "disabled") &&
+              status_is(dt, fdt_node_offset_by_phandle(dt, T50_PH_TC1_XBAR), "disabled") &&
+              !fdt_getprop(dt, fdt_path_offset(dt, T50_EXT_PATH "/typec-routes/route@1"), "status",
+                           NULL),
+          "route@1, its PHY and its crossbar are left as the tree has them");
+}
+
 /* ---- checks ---- */
 
 static const u32 t50_ver[3] = {27, 3, 0};
@@ -374,6 +512,8 @@ static const struct {
 } t50_scenarios[] = {
     {"t6050-27.3", "the 27.3 beta image: the DCP nodes get 27.3.0, not the OS firmware numbers"},
     {"t6050-27.3-any-os", "the 27.3 beta image on an unknown OS firmware: picked by its image id"},
+    {"t6050-27.3-hybrid-hdmi",
+     "dcpext0 with an HDMI port beside typec-routes: its fixed route enabled on its own"},
     {"t6050-adopted", "dcp and disp0 enabled already: PMC metadata published, dcpext0 handed off"},
     {"t6050-adopted-existing-pmc", "a matching PMC metadata node is reused and gets a phandle"},
     {"t6050-adopted-pmc-other-bus", "a matching PMC metadata node on another bus is reused"},
@@ -411,12 +551,15 @@ int main(int argc, char **argv)
 #else
     const bool stage2 = false;
 #endif
-    bool internal = is(s, "t6050-27.3") || is(s, "t6050-27.3-any-os");
+    bool hybrid = is(s, "t6050-27.3-hybrid-hdmi");
+    bool internal = is(s, "t6050-27.3") || is(s, "t6050-27.3-any-os") || hybrid;
     world_t6050();
     if (is(s, "t6050-27.3-any-os"))
         os_firmware = (struct fw_version_info){V_UNKNOWN, "unknown", {0, 0, 0}, 3, ""};
     build_t6050(dt, internal ? "disabled" : "okay",
                 internal || is(s, "t6050-adopted-dcp-only") ? "disabled" : "okay");
+    if (hybrid)
+        t50_hybrid(dt);
     if (is(s, "t6050-adopted-existing-pmc"))
         t50_pmc(dt, "/soc", T50_PMC_SIZE);
     if (is(s, "t6050-adopted-pmc-mismatch"))
@@ -467,6 +610,8 @@ int main(int argc, char **argv)
         check(status && !strcmp(status, "refused"),
               "Stage 1: /chosen/" T50_STATUS " = \"refused\"");
         t50_unchanged_check(in, dt);
+        if (hybrid)
+            t50_hybrid_check(dt, false);
     } else if (internal) {
         check(status && !strcmp(status, "published"), "/chosen/" T50_STATUS " = \"published\"");
         check(status_is(dt, dcp, "okay") && status_is(dt, alias_node(dt, "disp0"), "okay"),
@@ -478,6 +623,8 @@ int main(int argc, char **argv)
         check(u32s_are(dt, dcp, "apple,bw-scratch", scratch, 4),
               "dcp apple,bw-scratch points at the PMC metadata node, agent 2");
         t50_ext_check(dt, true, scratch[0]);
+        if (hybrid)
+            t50_hybrid_check(dt, true);
     } else if (is(s, "t6050-adopted") || is(s, "t6050-adopted-existing-pmc") ||
                is(s, "t6050-adopted-pmc-other-bus") || is(s, "t6050-adopted-pmc-nested-bus") ||
                is(s, "t6050-adopted-no-status")) {

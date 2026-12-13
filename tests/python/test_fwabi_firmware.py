@@ -70,6 +70,24 @@ def test_source_mutation_is_caught(name):
     assert errors, f'{name}: mutation survived'
 
 
+@pytest.mark.parametrize('family,size', [('g14g', '0x60000'), ('g14s', '0x5c000')])
+@pytest.mark.parametrize('replacement', ['0x58000', 'UNKNOWN_SIZE', '0x60000, 0'])
+def test_nub_text_size_is_checked(family, size, replacement):
+    prefix = f'"{family} 27.2", {{0}}, 0, 0, '
+    changed = SOURCE.replace(prefix + size, prefix + replacement)
+    assert changed != SOURCE
+    errors, _, _ = gen.check(FACTS, changed)
+    assert any('text_size' in e for e in errors), errors
+
+
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_missing_nub_text_fact_fails(build):
+    facts = copy.deepcopy(FACTS)
+    del facts['gpu_nub_text'][build]['g14s']
+    errors, _, _ = gen.check(facts, SOURCE)
+    assert any(f'g14s {build}: text_size' in e for e in errors), errors
+
+
 def test_space_before_brace_still_parsed():
     source = SOURCE.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00" }')
     errors, _, gpu = gen.check(FACTS, source)

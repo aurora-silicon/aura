@@ -93,6 +93,17 @@ static inline bool mmu_active(void)
     return mrs(SCTLR_EL1) & SCTLR_M;
 }
 
+/* M and C: exclusive pairs complete on ADT memory (rust/src/adt.rs mmu_enabled()). */
+static inline bool sctlr_coherent(u64 sctlr)
+{
+    return (sctlr & (SCTLR_M | SCTLR_C)) == (SCTLR_M | SCTLR_C);
+}
+
+static inline bool mmu_coherent(void)
+{
+    return sctlr_coherent(mrs(SCTLR_EL1));
+}
+
 #endif
 
 #endif

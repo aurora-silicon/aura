@@ -876,6 +876,9 @@ static bool t8142_prepare_reset_vector(u64 rvbar)
     mmu_add_mapping(vector, vector, 0x4000, MAIR_IDX_NORMAL, PERM_RWX);
     write32(vector, branch);
     dc_cvac_range((void *)vector, sizeof(branch));
+#ifdef ESP_STAGE2
+    sysop("dsb sy");
+#endif
     ic_ivau_range((void *)vector, sizeof(branch));
     sysop("dsb sy");
     sysop("isb");
@@ -960,6 +963,11 @@ static int smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
         return 0;
 
     if (!cpu_stop_state[index].pending) {
+        /* smp_call1() refuses with the MMU off: refuse before the PMGR stop write. */
+        if (!mmu_coherent()) {
+            printf("SMP: not stopping CPU %d with the MMU off\n", index);
+            return -1;
+        }
         /* Do not overwrite an in-flight call. Give it a chance to complete
          * before publishing the PMGR stop request. */
         if (spin_table[index].target && smp_wait(index, NULL)) {
@@ -1446,7 +1454,8 @@ void smp_send_ipi(int cpu)
 
 int smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
 {
-    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx || !func)
+    /* Keep peers idle while this CPU's MMU is off (see P_MMU_DISABLE in proxy.c). */
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx || !func || !mmu_coherent())
         return -1;
 
     struct spin_table *target = &spin_table[cpu];

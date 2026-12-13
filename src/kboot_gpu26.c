@@ -941,9 +941,9 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled, powered or reserved
- * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled, as
- * without this handoff.
+ * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled or powered unless all of
+ * it succeeds, and no failure stops the boot: the GPU node then stays disabled and, as on T6030
+ * and T8122, the preloaded firmware and UAT pages the ADT describes stay out of System RAM.
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
@@ -955,9 +955,12 @@ AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image
         return 0;
     }
 
-    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled\n");
+    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled; reserving the GPU "
+           "firmware memory only\n");
     if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
         printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
+    if (gpu26_reserve_all(dt, &t6031_target))
+        printf("FDT: GPU: T6031 could not reserve all of the GPU firmware memory\n");
     return 0;
 }
 

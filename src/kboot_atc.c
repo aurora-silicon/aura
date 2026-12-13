@@ -4,6 +4,7 @@
 
 #include "kboot_atc.h"
 #include "adt.h"
+#include "atc_fuses.h"
 #include "boot_options.h"
 #include "devicetree.h"
 #include "dockchannel_uart.h"
@@ -14,30 +15,6 @@
 #include "libfdt/libfdt.h"
 
 #define MAX_ATC_DEVS 8
-
-#define CIO3PLL_DCO_NCTRL            0x2a38
-#define CIO3PLL_DCO_COARSEBIN_EFUSE0 GENMASK(6, 0)
-#define CIO3PLL_DCO_COARSEBIN_EFUSE1 GENMASK(23, 17)
-
-#define CIO3PLL_FRACN_CAN             0x2aa4
-#define CIO3PLL_DLL_CAL_START_CAPCODE GENMASK(18, 17)
-
-#define CIO3PLL_DTC_VREG        0x2a20
-#define CIO3PLL_DTC_VREG_ADJUST GENMASK(16, 14)
-
-#define AUS_COMMON_SHIM_BLK_VREG 0x0a04
-#define AUS_VREG_TRIM            GENMASK(6, 2)
-
-#define AUSPLL_DCO_EFUSE_SPARE         0x222c
-#define AUSPLL_RODCO_ENCAP_EFUSE       GENMASK(10, 9)
-#define AUSPLL_RODCO_BIAS_ADJUST_EFUSE GENMASK(14, 12)
-
-#define AUSPLL_FRACN_CAN         0x22a4
-#define AUSPLL_DLL_START_CAPCODE GENMASK(18, 17)
-
-#define AUSPLL_CLKOUT_DTC_VREG 0x2220
-#define AUSPLL_DTC_VREG_ADJUST GENMASK(16, 14)
-#define AUSPLL_DTC_VREG_BYPASS BIT(7)
 
 #define AUSPMA_RX_TOP_PMAFSM_RX_CTRL                     0x480
 #define AUSPMA_RX_TOP_PMAFSM_RX_CTRL_EQ_CDRLOCK_ON_START BIT(1)
@@ -56,14 +33,6 @@ struct adt_tunable_info {
     u32 reg_offset;
     u32 reg_size;
     bool required;
-};
-
-struct atc_fuse_info {
-    u64 fuse_addr;
-    u8 fuse_bit;
-    u8 fuse_len;
-    u32 reg_offset;
-    u32 reg_mask;
 };
 
 struct atc_fuse_hw {
@@ -321,34 +290,6 @@ static const struct adt_tunable_info atc_tunables_t8152_usb3[] = {
     {"tunable_LN0_TXSEQ_REGS_USB", "apple,tunable-lane0-usb", 0x4c80, 0x100, true},
 };
 
-static const struct atc_fuse_info atc_fuses_t8103_port0[] = {
-    {0x23d2bc434, 9, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE0},
-    {0x23d2bc434, 15, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE1},
-    {0x23d2bc434, 21, 2, CIO3PLL_FRACN_CAN, CIO3PLL_DLL_CAL_START_CAPCODE},
-    {0x23d2bc434, 23, 3, CIO3PLL_DTC_VREG, CIO3PLL_DTC_VREG_ADJUST},
-    {0x23d2bc434, 4, 5, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-    {0x23d2bc430, 29, 2, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_ENCAP_EFUSE},
-    {0x23d2bc430, 26, 3, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_BIAS_ADJUST_EFUSE},
-    {0x23d2bc434, 2, 2, AUSPLL_FRACN_CAN, AUSPLL_DLL_START_CAPCODE},
-    {0x23d2bc430, 31, 3, AUSPLL_CLKOUT_DTC_VREG, AUSPLL_DTC_VREG_ADJUST},
-    {0x23d2bc434, 4, 5, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-};
-
-static const struct atc_fuse_info atc_fuses_t8103_port1[] = {
-    {0x23d2bc438, 19, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE0},
-    {0x23d2bc438, 25, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE1},
-    {0x23d2bc438, 31, 1, CIO3PLL_FRACN_CAN, CIO3PLL_DLL_CAL_START_CAPCODE},
-    /* next three rows are some kind of workaround for port 1 */
-    {0x23d2bc438, 14, 5, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-    {0x23d2bc43c, 0, 1, CIO3PLL_FRACN_CAN, CIO3PLL_DLL_CAL_START_CAPCODE},
-    {0x23d2bc43c, 1, 3, CIO3PLL_DTC_VREG, CIO3PLL_DTC_VREG_ADJUST},
-    {0x23d2bc438, 7, 2, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_ENCAP_EFUSE},
-    {0x23d2bc438, 4, 3, AUSPLL_DCO_EFUSE_SPARE, AUSPLL_RODCO_BIAS_ADJUST_EFUSE},
-    {0x23d2bc438, 12, 2, AUSPLL_FRACN_CAN, AUSPLL_DLL_START_CAPCODE},
-    {0x23d2bc438, 9, 3, AUSPLL_CLKOUT_DTC_VREG, AUSPLL_DTC_VREG_ADJUST},
-    {0x23d2bc438, 14, 4, AUS_COMMON_SHIM_BLK_VREG, AUS_VREG_TRIM},
-};
-
 static const struct atc_fuse_info atc_fuses_t6000_port0[] = {
     {0x2922bca14, 5, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE0},
     {0x2922bca14, 11, 6, CIO3PLL_DCO_NCTRL, CIO3PLL_DCO_COARSEBIN_EFUSE1},
@@ -475,53 +416,6 @@ static const struct atc_fuse_hw atc_fuses[] = {
     {"atc-phy,t8103", 1, atc_fuses_t8103_port1, ARRAY_SIZE(atc_fuses_t8103_port1)},
 };
 
-static u32 read_fuse(const struct atc_fuse_info *fuse)
-{
-    union {
-        u64 dword;
-        u32 words[2];
-    } fuse_data;
-
-    if (fuse->fuse_bit + fuse->fuse_len > 64) {
-        printf("kboot: ATC fuse 0x%lx:%d:%d out of range\n", fuse->fuse_addr, fuse->fuse_bit,
-               fuse->fuse_len);
-        return 0;
-    }
-
-    /* Any other read triggers SErrors */
-    fuse_data.words[0] = read32(fuse->fuse_addr);
-    fuse_data.words[1] = read32(fuse->fuse_addr + 4);
-
-    /*
-     * Assuming we read 01 23 45 67 89 ab cd ef above and have bit_offset 12
-     * and len 4 we want to end up with 0x2. When treating the data as u64
-     * this is 0xefcdab8967452301 such that we can simply shift it by 12 bits
-     * to get 0x000efcdab8967452 and then AND it with 0xf to
-     * finally get 0x2 which is the value we want.
-     */
-    fuse_data.dword >>= fuse->fuse_bit;
-    fuse_data.dword &= (1ULL << fuse->fuse_len) - 1;
-    return FIELD_PREP(fuse->reg_mask, fuse_data.dword);
-}
-
-void kboot_atc_apply_t8103_fuses(int port, u64 core_base)
-{
-    const struct atc_fuse_info *fuses = NULL;
-    size_t n_fuses = 0;
-
-    if (port == 0) {
-        fuses = atc_fuses_t8103_port0;
-        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port0);
-    } else if (port == 1) {
-        fuses = atc_fuses_t8103_port1;
-        n_fuses = ARRAY_SIZE(atc_fuses_t8103_port1);
-    }
-    for (size_t i = 0; i < n_fuses; ++i) {
-        u64 addr = core_base + fuses[i].reg_offset;
-        write32(addr, (read32(addr) & ~fuses[i].reg_mask) | read_fuse(&fuses[i]));
-    }
-}
-
 static int dt_append_atc_fuses_helper(void *dt, int fdt_node, const struct atc_fuse_info *fuses,
                                       size_t n_fuses)
 {
@@ -530,7 +424,8 @@ static int dt_append_atc_fuses_helper(void *dt, int fdt_node, const struct atc_f
             return -1;
         if (fdt_appendprop_u32(dt, fdt_node, "apple,tunable-common-a", fuses[i].reg_mask) < 0)
             return -1;
-        if (fdt_appendprop_u32(dt, fdt_node, "apple,tunable-common-a", read_fuse(&fuses[i])) < 0)
+        if (fdt_appendprop_u32(dt, fdt_node, "apple,tunable-common-a", atc_fuse_read(&fuses[i])) <
+            0)
             return -1;
     }
 

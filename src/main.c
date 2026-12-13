@@ -338,7 +338,9 @@ void run_actions(void)
 static void j873g_debugport_check(void)
 {
     debugport_check();
+#ifndef STAGE1
     j873_usb_wake_hpms();
+#endif
 }
 
 static void j873g_run_proxy(void)
@@ -362,11 +364,13 @@ static void j873g_run_proxy(void)
     fb_display_logo();
     fb_set_active(true);
 #endif
+#ifndef STAGE1
     /* What the T8152 Linux device trees expect the loader to have done. */
     j873_usb_prep();
     j873_n1_power();
     j873_sdreader_power();
     j873_pcie_prep();
+#endif
     printf("Initialization complete.\n");
 
     /*
@@ -412,8 +416,10 @@ void aura_main(void)
     }
 
 #ifndef BRINGUP
+#ifndef STAGE1
     if (supports_gxf())
         gxf_init();
+#endif
     /*
      * This runs before the trial watchdog is armed, so a failure here resets the Mac with no
      * trial fallback. No MCC driver fails on what the ADT says: an unknown revision, an ADT that
@@ -474,7 +480,9 @@ void aura_main(void)
 #endif
 #endif
 
+#ifndef STAGE1
     cpufreq_fixup();
+#endif
 #endif
 
 #if defined(CHAINLOADING) && !defined(ESP_STAGE2)
@@ -519,12 +527,14 @@ next_stage:
 #ifndef BRINGUP
     if (chip_id != T8152) {
         usb_iodev_shutdown();
+#ifndef STAGE1
         /*
          * A controller that could not be stopped keeps its buffers: boot on with
          * them reserved, so the kernel never hands out memory it may still write.
          */
         if (kboot_reserve_usb_dma())
             printf("USB: retained DMA not fully reserved; booting on\n");
+#endif
         /* Its firmware may still use memory the next stage will reuse. */
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
             fb_set_active(true);

@@ -5582,43 +5582,27 @@ static int dt_power_chain_enable(struct dt_power_chain *walk, u32 phandle)
     return 0;
 }
 
-/* The encoder, its DARTs and the power states of both. */
-static int dt_ave_enable(u32 self)
+/* Consume one complete provider specifier. Validate before advancing. */
+static int dt_iommu_specifier(const fdt32_t *list, int len, int *cursor, u32 *ph)
 {
-    u32 refs[8];
-    size_t count = 0;
-    int node, len;
-
-    node = fdt_node_offset_by_phandle(dt, self);
+    int words = len / (int)sizeof(*list);
+    if (*cursor >= words)
+        return -1;
+    *ph = fdt32_to_cpu(list[(*cursor)++]);
+    int node = fdt_node_offset_by_phandle(dt, *ph);
     if (node < 0)
         return -1;
-    const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
-    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
-        u32 ph = fdt32_to_cpu(iommus[i]);
-        int dart = fdt_node_offset_by_phandle(dt, ph);
-        bool seen = false;
-
-        if (dart < 0)
-            return -1;
-        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
-        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
-        for (size_t j = 0; j < count; j++)
-            seen |= refs[j] == ph;
-        if (!seen && count < ARRAY_SIZE(refs))
-            refs[count++] = ph;
-    }
-    struct dt_power_chain walk = {0};
-    for (size_t i = 0; i < count; i++)
-        if (dt_power_chain_enable(&walk, refs[i]))
-            return -1;
-    return dt_power_chain_enable(&walk, self);
+    int bytes;
+    const fdt32_t *cells = fdt_getprop(dt, node, "#iommu-cells", &bytes);
+    if (!cells || bytes != sizeof(*cells))
+        return -1;
+    u32 count = fdt32_to_cpu(*cells);
+    if (count > (u32)(words - *cursor))
+        return -1;
+    *cursor += count;
+    return 0;
 }
 
-/*
- * The node is found again by its compatible after each edit, never by its path: on T6050 "/soc"
- * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
- * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
- */
 /*
  * The DARTs an encoder node names in its iommus, each once, as phandles. Returns how many, or -1
  * for a dangling phandle or more than @max DARTs.
@@ -5629,15 +5613,15 @@ static int dt_ave_darts(int node, u32 *darts, size_t max)
     int len;
 
     const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
-    for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
-        u32 ph = fdt32_to_cpu(iommus[i]);
-        int dart = fdt_node_offset_by_phandle(dt, ph);
+    if (!iommus)
+        return len == -FDT_ERR_NOTFOUND ? 0 : -1;
+    if (len % sizeof(*iommus))
+        return -1;
+    for (int i = 0; i < len / (int)sizeof(*iommus);) {
+        u32 ph;
         bool seen = false;
-
-        if (dart < 0)
+        if (dt_iommu_specifier(iommus, len, &i, &ph))
             return -1;
-        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", NULL);
-        i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
         for (size_t j = 0; j < count; j++)
             seen |= darts[j] == ph;
         if (seen)
@@ -5649,26 +5633,46 @@ static int dt_ave_darts(int node, u32 *darts, size_t max)
     return count;
 }
 
+/* The encoder, its DARTs and the power states of both. */
+static int dt_ave_enable(u32 self)
+{
+    u32 refs[8];
+    int node = fdt_node_offset_by_phandle(dt, self);
+    if (node < 0)
+        return -1;
+    int count = dt_ave_darts(node, refs, ARRAY_SIZE(refs));
+    if (count < 0)
+        return -1;
+    struct dt_power_chain walk = {0};
+    for (int i = 0; i < count; i++)
+        if (dt_power_chain_enable(&walk, refs[i]))
+            return -1;
+    return dt_power_chain_enable(&walk, self);
+}
+
 /* Whether a node that is not disabled names the IOMMU @dart in its iommus. */
 static bool dt_iommu_in_use(u32 dart)
 {
-    for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
-        int len;
+    if (fdt_check_header(dt) || fdt_check_full(dt, fdt_totalsize(dt)))
+        return true;
 
+    int node = -1, depth = -1;
+    while ((node = fdt_next_node(dt, node, &depth)) >= 0 && depth >= 0) {
         if (dt_ave_node_disabled(node))
             continue;
+        int len;
         const fdt32_t *iommus = fdt_getprop(dt, node, "iommus", &len);
-        for (int i = 0; iommus && i < len / (int)sizeof(*iommus);) {
-            u32 ph = fdt32_to_cpu(iommus[i]);
-            if (ph == dart)
+        if (!iommus && len == -FDT_ERR_NOTFOUND)
+            continue;
+        if (!iommus || len % sizeof(*iommus))
+            return true;
+        for (int i = 0; i < len / (int)sizeof(*iommus);) {
+            u32 ph;
+            if (dt_iommu_specifier(iommus, len, &i, &ph) || ph == dart)
                 return true;
-            int target = fdt_node_offset_by_phandle(dt, ph);
-            const fdt32_t *cells =
-                target < 0 ? NULL : fdt_getprop(dt, target, "#iommu-cells", NULL);
-            i += 1 + (cells ? fdt32_to_cpu(*cells) : 0);
         }
     }
-    return false;
+    return node < 0 || depth >= 0;
 }
 
 /*
@@ -5697,6 +5701,11 @@ static int dt_ave_disable_darts(const u32 *darts, int count)
 
 static int dt_ave_next(int node, const char *compat);
 
+/*
+ * The node is found again by its compatible after each edit, never by its path: on T6050 "/soc"
+ * resolves to /soc@200000000, a sibling of the /soc that holds the encoder. Where several
+ * encoders share a compatible, it is found by @phandle instead; for a lone encoder @phandle is 0.
+ */
 static int dt_set_ave_node(int node, const char *compat, u32 phandle)
 {
     char path[64];
@@ -7509,6 +7518,29 @@ static int dt_t8140_reserve_data(const char *dcp_path, const char *nub_path, con
                dcp_path, name, region_id, pair[0], pair[1], dram->base, dram->base + dram->size);
         return -1;
     }
+#ifdef ESP_STAGE2
+    const struct adt_segment_ranges *tail = NULL;
+    u32 count = len / sizeof(*seg);
+    for (u32 i = 0; i < count; i++) {
+        if (!seg[i].size || (seg[i].phys & (SZ_16K - 1)) || (seg[i].size & (SZ_16K - 1)) ||
+            seg[i].size >= pair[1] || seg[i].phys != pair[0] + pair[1] - seg[i].size)
+            continue;
+        if (tail) {
+            printf("FDT: T8140 %s/%s: %s has multiple tail segments ending ADT %s PA 0x%lx size "
+                   "0x%lx\n",
+                   dcp_path, name, nub_path, region_id, pair[0], pair[1]);
+            return -1;
+        }
+        tail = &seg[i];
+    }
+    if (!tail) {
+        printf("FDT: T8140 %s/%s: %s has no tail segment ending ADT %s PA 0x%lx size 0x%lx\n",
+               dcp_path, name, nub_path, region_id, pair[0], pair[1]);
+        return -1;
+    }
+
+    struct mem_region regions[2] = {{pair[0], pair[1] - tail->size}, {tail->phys, tail->size}};
+#else
     if (!seg[1].size || (seg[1].phys & (SZ_16K - 1)) || (seg[1].size & (SZ_16K - 1)) ||
         seg[1].size >= pair[1] || seg[1].phys != pair[0] + pair[1] - seg[1].size) {
         printf("FDT: T8140 %s/%s: %s tail PA 0x%lx size 0x%x does not end"
@@ -7518,6 +7550,7 @@ static int dt_t8140_reserve_data(const char *dcp_path, const char *nub_path, con
     }
 
     struct mem_region regions[2] = {{pair[0], pair[1] - seg[1].size}, {seg[1].phys, seg[1].size}};
+#endif
     struct disp_mapping maps[2] = {0};
     snprintf(maps[0].mem_fdt, sizeof(maps[0].mem_fdt), "%s", name);
     snprintf(maps[1].mem_fdt, sizeof(maps[1].mem_fdt), "%s_tail", name);
@@ -8227,6 +8260,23 @@ static int dt_t8140_refusal_group(const char *compatible, struct dt_t8140_refusa
             const char *type = role < 2    ? "apple,t8140-dart"
                                : role == 2 ? "apple,t8140-asc-mailbox"
                                            : "apple,t8140-pmgr-pwrstate";
+#ifdef ESP_STAGE2
+            /* The internal DCP can also use a second, zero-cell RTBuddy
+             * proxy. Keep it in the group for shared-consumer checks. */
+            if (role == 2 && i == 1 && group->count[role] == 2 &&
+                !strcmp(compatible, "apple,t8140-dcp") &&
+                !fdt_node_check_compatible(dt, node, "apple,t8140-secure-rtbuddy-proxy")) {
+                int len;
+                const char *names = fdt_getprop(dt, group->controller, "mbox-names", &len);
+                static const char expected[] = "mbox\0secure";
+                if (!names || len != sizeof(expected) || memcmp(names, expected, sizeof(expected)))
+                    return -1;
+                if (!fdt_getprop(dt, group->controller, "mboxes", &len) ||
+                    len != 2 * sizeof(fdt32_t))
+                    return -1;
+                continue;
+            }
+#endif
             if (fdt_node_check_compatible(dt, node, type))
                 return -1;
         }
@@ -8324,6 +8374,11 @@ static int dt_t8140_refusal_preflight(bool whole, struct dt_t8140_refusal_group 
         bool owned = role == 0   ? node == group->controller
                      : role == 1 ? dt_t8140_refusal_master(node, internal, external, i < 5) == 1
                                  : dt_t8140_group_has(group, role - 2, node);
+#ifdef ESP_STAGE2
+        /* A mailbox alias still identifies the ASC, never the optional proxy. */
+        if (role == 4 && fdt_node_check_compatible(dt, node, "apple,t8140-asc-mailbox"))
+            return -1;
+#endif
         if (!owned)
             return -1;
     }
@@ -14201,6 +14256,10 @@ static int dt_set_adt_regs(const char *alias, const u64 *addrs, const u64 *sizes
         return -FDT_ERR_BADVALUE;
 
     for (size_t i = 0; i < count; ++i) {
+#ifdef ESP_STAGE2
+        if (!sizes[i])
+            return -FDT_ERR_BADVALUE;
+#endif
         fdt64_st(&regs[2 * i], addrs[i]);
         fdt64_st(&regs[2 * i + 1], sizes[i]);
     }
@@ -14262,6 +14321,11 @@ static int dt_set_ans_nvme(bool polled)
      */
     if (ans_size < 0x4000)
         bail("ADT: ANS control aperture is too small\n");
+#ifdef ESP_STAGE2
+    /* Extend a real BAR only. The minimum below would hide an empty one. */
+    if (!nvme_size)
+        bail("ADT: empty NVMe register range\n");
+#endif
 
     const u64 nvme_addrs[] = {nvme_addr, nvmmu_addr, ans_addr};
     const u64 nvme_sizes[] = {nvme_size < 0x40000 ? 0x40000 : nvme_size, nvmmu_size, 0x4000};
