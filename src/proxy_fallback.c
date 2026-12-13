@@ -48,11 +48,14 @@ bool proxy_fallback(const char *why)
          * none and Stage 1 clears iBoot's failed-boot count), so the owner ends it with a host
          * or the power button.
          */
+        unsigned restart_s = wdt_boot_watchdog_seconds();
+        if (!restart_s)
+            restart_s = WDT_BOOT_SECONDS;
         printf("\n%s. Without a host, this Mac restarts by itself within %u s to try again.\n"
                "  A host that sends a proxy request in that time stops the restarts.\n"
                "  Hold the power button to shut down, then hold it again to choose another "
                "system.\n",
-               why, WDT_BOOT_SECONDS);
+               why, restart_s);
 #endif
         return false;
     }

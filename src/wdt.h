@@ -31,6 +31,7 @@ void wdt_host_attached(void);
 #define WDT_NVME_RESTART_SECONDS 20
 int wdt_boot_watchdog_shorten(unsigned seconds);
 bool wdt_boot_watchdog_armed(void);
+unsigned wdt_boot_watchdog_seconds(void);
 bool wdt_host_was_attached(void);
 
 #endif

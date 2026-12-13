@@ -306,24 +306,29 @@ int main(void)
     /* Disarmed: shortening is refused. */
     assert(wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS) == -1);
     assert(!wdt_boot_watchdog_armed());
+    assert(wdt_boot_watchdog_seconds() == 0);
 
     /* Armed: invalid periods are refused without disarming. */
     assert(wdt_arm_boot() == 0);
     assert(wdt_boot_watchdog_armed());
+    assert(wdt_boot_watchdog_seconds() == WDT_BOOT_SECONDS);
     assert(wdt_boot_watchdog_shorten(0) == -1);
     assert(wdt_boot_watchdog_shorten(WDT_BOOT_SECONDS) == -1);
     assert(wdt_boot_watchdog_shorten(WDT_BOOT_SECONDS + 1) == -1);
     assert(wdt_boot_watchdog_armed());
+    assert(wdt_boot_watchdog_seconds() == WDT_BOOT_SECONDS);
     assert(regs[WDT_ALARM / 4] == WDT_BOOT_SECONDS * 24000000u);
 
     /* Shortening arms the shorter period and keeps it the boot watchdog (host sync disarms it). */
     assert(wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS) == 0);
     assert(wdt_boot_watchdog_armed());
+    assert(wdt_boot_watchdog_seconds() == WDT_NVME_RESTART_SECONDS);
     assert(regs[WDT_ALARM / 4] == WDT_NVME_RESTART_SECONDS * 24000000u);
     assert(regs[WDT_CTL / 4] & WDT_CTL_RESET_EN);
 
     wdt_host_attached();
     assert(!wdt_boot_watchdog_armed());
+    assert(wdt_boot_watchdog_seconds() == 0);
     assert(disables == 1);
     return 0;
 }
@@ -335,3 +340,145 @@ int main(void)
         input=harness, text=True, check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+def _extract_fn(source, signature):
+    start = source.index(signature)
+    depth = 0
+    for i in range(source.index("{", start), len(source)):
+        depth += {"{": 1, "}": -1}.get(source[i], 0)
+        if depth == 0:
+            return source[start:i + 1]
+    raise AssertionError(signature)
+
+
+def test_run_actions_proxy_fallback_single_deadline(tmp_path):
+    """ESP Stage 2 and Stage 1 print one deadline matching the armed boot watchdog."""
+    main_src = (ROOT / "src/main.c").read_text()
+    fallback_src = (ROOT / "src/proxy_fallback.c").read_text()
+    wdt_src = (ROOT / "src/wdt.c").read_text()
+    run_actions_fn = _extract_fn(main_src, "void run_actions(void)")
+    fallback_fn = _extract_fn(fallback_src, "bool proxy_fallback(const char *why)")
+    wdt_parts = ["static bool wdt_boot_armed;", "static unsigned wdt_boot_seconds;",
+                 "static bool wdt_host_seen;"]
+    for sig in ("int wdt_arm_seconds(unsigned seconds)", "int wdt_arm_trial(void)",
+                "int wdt_arm_boot(void)", "bool wdt_boot_watchdog_armed(void)",
+                "unsigned wdt_boot_watchdog_seconds(void)",
+                "int wdt_boot_watchdog_shorten(unsigned seconds)",
+                "void wdt_disarm_boot(void)", "bool wdt_host_was_attached(void)",
+                "void wdt_host_attached(void)"):
+        wdt_parts.append(_extract_fn(wdt_src, sig))
+
+    harness = r'''
+#include <assert.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32;
+#include "stage1_proxy.c"
+#define STAGE1_PROXY_REQUEST_MS 15000
+#define STAGE1_RECOVERY_WINDOW_MS 10000
+#define PROXY_FALLBACK_HOST_MS 15000
+#define WDT_TRIAL_SECONDS 178
+#define WDT_BOOT_SECONDS 178
+#define WDT_NVME_RESTART_SECONDS 20
+#define T8140 0x8140
+#define panic(...) assert(!"panic")
+static struct { void *entry; } next_stage;
+static void *adt;
+static int chip_id;
+static bool stage1_chained, stage1_window_done;
+static enum stage1_proxy_result stage1_window_result = STAGE1_PROXY_TIMEOUT;
+static void stage1_run_host_proxy(void) { assert(!"stage1_run_host_proxy"); }
+static unsigned armed_seconds, arm_calls;
+static bool opt_nvme_failed, opt_stage1_target, opt_shorten_fails;
+static jmp_buf done_jmp;
+static void fb_set_active(bool on) { (void)on; }
+static void mdelay(int ms) { (void)ms; }
+static void usb_init(void) {}
+static void usb_iodev_init(void) {}
+static bool aura_debug_enabled(void) { return false; }
+static bool aura_trial_enabled(void) { return false; }
+static bool aura_proxy_enabled(void) { return false; }
+static bool usb_cdc_ready(void) { return true; }
+static bool usb_cdc_owns_carrier(void) { return true; }
+static bool secboot_enforcing(void) { return false; }
+static bool secboot_host_proxy_allowed(void) { return true; }
+static bool secboot_unrequested_proxy_allowed(void) { return true; }
+static unsigned stage1_config_window_ms(void) { return 0; }
+static const char *stage1_config_target(void)
+{
+    return opt_stage1_target ? "uuid;aurora/stage2.bin" : NULL;
+}
+static int pmu_read_boot_record(unsigned char *counts, unsigned char *stage)
+{
+    *counts = 0;
+    *stage = 0x10;
+    return 0;
+}
+static enum stage1_proxy_result uartproxy_wait_stage1(unsigned ms)
+{
+    (void)ms;
+    return STAGE1_PROXY_TIMEOUT;
+}
+static bool uartproxy_wait_host(unsigned ms) { (void)ms; return false; }
+static int payload_run(void) { return -1; }
+static bool nvme_io_failed(void) { return opt_nvme_failed; }
+static void wdt_disable(void) {}
+static int wdt_arm(unsigned seconds)
+{
+    arm_calls++;
+    if (opt_shorten_fails && seconds == WDT_NVME_RESTART_SECONDS)
+        return -1;
+    armed_seconds = seconds;
+    return 0;
+}
+__attribute__((noreturn)) static void flush_and_reboot(void) { assert(!"reboot"); }
+static void uartproxy_run(void *x) { (void)x; longjmp(done_jmp, 1); }
+''' + "\n".join(wdt_parts) + "\n" + fallback_fn + "\n" + run_actions_fn + r'''
+int main(int argc, char **argv)
+{
+    opt_nvme_failed = atoi(argv[1]);
+    opt_stage1_target = atoi(argv[2]);
+    opt_shorten_fails = atoi(argv[3]);
+    assert(wdt_arm_boot() == 0);
+    if (!setjmp(done_jmp))
+        run_actions();
+    printf("RESULT armed=%u wdt_s=%u calls=%u\n", armed_seconds, wdt_boot_watchdog_seconds(),
+           arm_calls);
+    return 0;
+}
+'''
+    src = tmp_path / "deadline.c"
+    src.write_text(harness)
+
+    for esp_stage2 in (True, False):
+        exe = tmp_path / ("deadline-esp" if esp_stage2 else "deadline-s1")
+        flags = ["-DESP_STAGE2"] if esp_stage2 else []
+        subprocess.run(
+            [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+             "-Wno-unused-parameter", "-Wno-unused-variable", "-DCHAINLOADING",
+             "-I", str(ROOT / "src"), *flags, str(src), "-o", str(exe)],
+            check=True,
+        )
+        # (nvme_failed, stage1_target, shorten_fails, want_s, want_calls)
+        cases = (
+            [(1, 0, 0, 20, 2), (0, 0, 0, 178, 1), (1, 0, 1, 178, 3)]
+            if esp_stage2 else
+            [(1, 1, 0, 20, 2), (0, 1, 0, 178, 1), (1, 1, 1, 178, 3)]
+        )
+        for nvme_failed, s1_target, shorten_fails, want_s, want_calls in cases:
+            out = subprocess.run(
+                [str(exe), str(nvme_failed), str(s1_target), str(shorten_fails)],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            assert out.count("restarts by itself within ") == 1, out
+            assert f"within {want_s} s to try again." in out, out
+            other_s = 178 if want_s == 20 else 20
+            assert f"within {other_s} s" not in out, out
+            assert out.strip().splitlines()[-1] == (
+                f"RESULT armed={want_s} wdt_s={want_s} calls={want_calls}"
+            ), out

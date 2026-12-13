@@ -294,6 +294,7 @@ static int wdt_arm(unsigned seconds)
  * WD1 RESET_EN on wdt-version 2) and reads back what it wrote; other layouts refuse.
  */
 static bool wdt_boot_armed;
+static unsigned wdt_boot_seconds;
 
 int wdt_arm_seconds(unsigned seconds)
 {
@@ -303,8 +304,10 @@ int wdt_arm_seconds(unsigned seconds)
      * The hardware now runs this period, not the boot watchdog's: a host that attaches later
      * must not turn off a watchdog it did not arm (usb_cdc's CDC transition watchdog on T8140).
      */
-    if (!ret)
+    if (!ret) {
         wdt_boot_armed = false;
+        wdt_boot_seconds = 0;
+    }
     return ret;
 }
 
@@ -318,6 +321,7 @@ int wdt_arm_seconds(unsigned seconds)
 int wdt_arm_trial(void)
 {
     wdt_boot_armed = false;
+    wdt_boot_seconds = 0;
     wdt_disable();
     return wdt_arm(WDT_TRIAL_SECONDS);
 }
@@ -337,12 +341,18 @@ int wdt_arm_boot(void)
     if (wdt_arm(WDT_BOOT_SECONDS))
         return -1;
     wdt_boot_armed = true;
+    wdt_boot_seconds = WDT_BOOT_SECONDS;
     return 0;
 }
 
 bool wdt_boot_watchdog_armed(void)
 {
     return wdt_boot_armed;
+}
+
+unsigned wdt_boot_watchdog_seconds(void)
+{
+    return wdt_boot_armed ? wdt_boot_seconds : 0;
 }
 
 /*
@@ -355,10 +365,15 @@ int wdt_boot_watchdog_shorten(unsigned seconds)
         return -1;
     if (wdt_arm(seconds)) {
         /* wdt_arm() stops the count before it writes the new period: arm the old one again. */
-        if (wdt_arm(WDT_BOOT_SECONDS))
+        if (wdt_arm(WDT_BOOT_SECONDS)) {
             wdt_boot_armed = false;
+            wdt_boot_seconds = 0;
+        } else {
+            wdt_boot_seconds = WDT_BOOT_SECONDS;
+        }
         return -1;
     }
+    wdt_boot_seconds = seconds;
     return 0;
 }
 
@@ -368,6 +383,7 @@ void wdt_disarm_boot(void)
     if (!wdt_boot_armed)
         return;
     wdt_boot_armed = false;
+    wdt_boot_seconds = 0;
     wdt_disable();
 }
 
@@ -386,6 +402,7 @@ void wdt_host_attached(void)
     if (!wdt_boot_armed)
         return;
     wdt_boot_armed = false;
+    wdt_boot_seconds = 0;
     wdt_disable();
     printf("WDT: host attached, boot watchdog off\n");
 }

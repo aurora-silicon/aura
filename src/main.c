@@ -289,14 +289,14 @@ void run_actions(void)
          * A failed NVMe session stays failed until a reboot (nvme.c), so no host action short of
          * one reads the next stage either: restart soon instead of after the whole boot watchdog
          * period, in both Stage 1 and ESP Stage 2. A host still gets the time to attach, and its
-         * sync disarms the watchdog.
+         * sync disarms the watchdog. Stage 1 prints the deadline here; ESP Stage 2 prints it once
+         * in proxy_fallback().
          */
-        unsigned restart_s = WDT_BOOT_SECONDS;
-        if (nvme_io_failed() && !wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS))
-            restart_s = WDT_NVME_RESTART_SECONDS;
-        if (stage1_config_target() || restart_s != WDT_BOOT_SECONDS)
+        if (nvme_io_failed())
+            wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS);
+        if (stage1_config_target() && wdt_boot_watchdog_armed())
             printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
-                   restart_s);
+                   wdt_boot_watchdog_seconds());
     }
 
     if (payload_action == STAGE1_PAYLOAD_HALT)

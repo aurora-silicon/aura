@@ -134,6 +134,7 @@ static bool usb_cdc_owns_carrier(void) { return true; }
 #define WDT_NVME_RESTART_SECONDS 20
 static const char *stage1_config_target(void) { return "uuid;aurora/stage2.bin"; }
 static bool wdt_boot_watchdog_armed(void) { return true; }
+static unsigned wdt_boot_watchdog_seconds(void) { return WDT_BOOT_SECONDS; }
 static bool nvme_io_failed(void) { return false; }
 static int wdt_boot_watchdog_shorten(unsigned seconds) { (void)seconds; return 0; }
 /* The aura-try trial fallback (proxy_fallback.c): no trial here, so no host attaches. */
