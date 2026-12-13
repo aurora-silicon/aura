@@ -411,32 +411,47 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 register_handled = true;
                 break;
 
-            case GIC_DIST_IROUTER32 ... GIC_DIST_IROUTER1019:
-                u32 reg_num;
+            case GIC_DIST_IROUTER32 ... (GIC_DIST_IROUTER1019 + 4): {
+                u32 reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
+                u32 intid = reg_num + 32;
+                u64 cur_val = __atomic_load_n(&distributor->gicd_interrupt_router_regs[reg_num],
+                                              __ATOMIC_ACQUIRE);
+                u64 new_val;
                 u64 mpidr = 0;
                 int cpu_num;
-                reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
-                distributor->gicd_interrupt_router_regs[reg_num] = *val;
 
-                mpidr |= (u64)MPIDR_AFF0(*val);
-                mpidr |= (u64)MPIDR_AFF1(*val) << 8;
-                mpidr |= (u64)MPIDR_AFF2(*val) << 16;
-                mpidr |= (u64)MPIDR_AFF3(*val) << 32;
+                if (width == 2) {
+                    if (relative_addr & 4)
+                        new_val = (cur_val & 0xffffffffULL) | ((*val & 0xffffffffULL) << 32);
+                    else
+                        new_val = (cur_val & ~0xffffffffULL) | (*val & 0xffffffffULL);
+                } else {
+                    new_val = *val;
+                }
+                __atomic_store_n(&distributor->gicd_interrupt_router_regs[reg_num], new_val,
+                                 __ATOMIC_SEQ_CST);
+
+                mpidr |= (u64)MPIDR_AFF0(new_val);
+                mpidr |= (u64)MPIDR_AFF1(new_val) << 8;
+                mpidr |= (u64)MPIDR_AFF2(new_val) << 16;
+                mpidr |= (u64)MPIDR_AFF3(new_val) << 32;
                 cpu_num = smp_get_id(mpidr);
                 if (cpu_num < 0)
                     cpu_num = boot_cpu_idx;
 
                 if (aic && aic->version == 1 && hv_windows_nested_el2_enabled()) {
-                    u32 intid = reg_num + 32;
                     if (hv_aic_alias_is_owned(intid))
                         aic_set_affinity((int)hv_aic_alias_to_physical(intid), cpu_num);
                 } else {
-                    aic_set_affinity(reg_num + 32, cpu_num);
+                    aic_set_affinity((int)hv_aic_alias_to_physical(intid), cpu_num);
                 }
+                if (new_val != cur_val)
+                    hv_gic_spi_reroute(intid);
                 vgic_log("HV vGIC DEBUG [INFO] [Distributor]: interrupt routing register %d = %d\n",
                          reg_num, cpu_num);
                 register_handled = true;
                 break;
+            }
             default:
                 //
                 // we're dealing with a register that is banked n times, we need to get to the if
@@ -559,7 +574,7 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             value_ic_enabler &= ~newly_disabled;
             if (reg_num != 0) {
                 __atomic_store_n(&distributor->gicd_interrupt_set_enable_regs[reg_num],
-                                 value_is_enabler, __ATOMIC_RELEASE);
+                                 value_is_enabler, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&distributor->gicd_interrupt_clear_enable_regs[reg_num],
                                  value_ic_enabler, __ATOMIC_RELEASE);
             }
@@ -582,6 +597,8 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                         vgic_log("HV vGIC DEBUG [Info] [AIC]: masking irq %d (physical %d)\n",
                                  irq_num, hv_aic_alias_to_physical(irq_num));
                     }
+                    if (reg_num != 0)
+                        hv_gic_spi_disable(irq_num);
                 }
             }
             register_handled = true;
@@ -849,12 +866,17 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 *val = 0x3b;
                 register_handled = true;
                 break;
-            case GIC_DIST_IROUTER32 ... GIC_DIST_IROUTER1019:
-                u32 reg_num;
-                reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
-                *val = distributor->gicd_interrupt_router_regs[reg_num];
+            case GIC_DIST_IROUTER32 ... (GIC_DIST_IROUTER1019 + 4): {
+                u32 reg_num = (relative_addr - GIC_DIST_IROUTER32) / 8;
+                u64 rval = __atomic_load_n(&distributor->gicd_interrupt_router_regs[reg_num],
+                                           __ATOMIC_ACQUIRE);
+                if (width == 2)
+                    *val = (relative_addr & 4) ? (rval >> 32) : (rval & 0xffffffffULL);
+                else
+                    *val = rval;
                 register_handled = true;
                 break;
+            }
             default:
                 //
                 // we're dealing with a register that is banked n times, we need to get to the if
@@ -1121,7 +1143,7 @@ u64 hv_vgic3_spi_route(u32 intid)
 {
     if (distributor == NULL || intid < 32 || intid >= 1020)
         return 0;
-    return __atomic_load_n(&distributor->gicd_interrupt_router_regs[intid - 32], __ATOMIC_RELAXED);
+    return __atomic_load_n(&distributor->gicd_interrupt_router_regs[intid - 32], __ATOMIC_ACQUIRE);
 }
 
 static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, bool write,
