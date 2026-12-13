@@ -416,6 +416,15 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * MacBook Air (J313). Linux's g14_v27_2 backend starts it.
      */
     {T8103, V27_2, "g13g 27.2", {0}, 0, 0, 0x50000, false, "2FF15E57-6B75-3421-922F-EE7EE927AC22"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6002 (M1 Ultra, G13X): the headerless armfw_g13x images iBoot loads on macOS 27.2
+     * (26B123/26B131). Identified from the IPSW (same image family proven on T6000/J316s);
+     * dual-die T6002 handoff remains refused until multi-die 27.2 setup is wired.
+     */
+    {T6002, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
+    {T6002, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+#endif
     /*
      * T8112 (M2, G14G): the headerless image iBoot loads on macOS 27.2 (26B123), seen on the
      * MacBook Air (J413). Linux's g14_v27_2 backend starts it.
