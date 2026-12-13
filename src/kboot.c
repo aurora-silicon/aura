@@ -1233,7 +1233,8 @@ static int dt_check_trial_esp(void)
 }
 
 /*
- * Hibernation layout (T6040 and T8142, config line hib=1).
+ * Hibernation layout (T6040 and T8142 default in ESP Stage 2; T6041 opt-in in ESP Stage 2 via
+ * config line hib=1).
  *
  * A hibernation image restores every page Linux saved to the frame it came from, so the boot that
  * resumes it must give Linux the same RAM and keep the same ranges from it. Without hib=1 they
@@ -1295,6 +1296,10 @@ static u64 hib_window_base, hib_window_end;
 
 static bool hib_chip_supported(void)
 {
+#ifdef ESP_STAGE2
+    if (chip_id == T6041)
+        return true;
+#endif
     return chip_id == T6040 || chip_id == T8142;
 }
 
@@ -1302,10 +1307,24 @@ void kboot_request_hibernate_layout(bool on)
 {
     hib_requested = on;
     /*
-     * The layout is only known for T6040 and T8142; another chip keeps the window it always had.
+     * The layout is only known for T6040 and T8142 (plus opt-in T6041 in ESP Stage 2); another
+     * chip keeps the window it always had.
      */
     ctxr_exec_request_fixed_window(on && hib_chip_supported());
 }
+
+#ifdef ESP_STAGE2
+static bool hib_chip_default_on(void)
+{
+    return chip_id == T6040 || chip_id == T8142;
+}
+
+void kboot_request_hibernate_layout_default(void)
+{
+    if (hib_chip_default_on())
+        kboot_request_hibernate_layout(true);
+}
+#endif
 
 /* Whether this boot may resume from a hibernation image (the hib=1 payload line). */
 static bool hib_resume_boot;
@@ -1418,7 +1437,11 @@ static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *win
     const char *why;
 
     if (!hib_chip_supported())
+#ifdef ESP_STAGE2
+        return "the fixed layout is only known for T6040, T6041, and T8142";
+#else
         return "the fixed layout is only known for T6040 and T8142";
+#endif
     if (!size || ram > UINT64_MAX - size)
         return "invalid RAM extent";
     lo = ALIGN_UP(ram, HIB_RAM_ALIGN);
