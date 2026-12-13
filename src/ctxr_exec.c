@@ -30,6 +30,7 @@ bool ctxr_range(enum ctxr_range range, u64 *start, u64 *end)
         return false;
 
     exc_guard = GUARD_MARK | GUARD_SILENT;
+    __asm__ volatile("" ::: "memory");
     switch (range) {
         case CTXR_RANGE_A:
             lower = mrs(SYS_IMP_APL_CTXR_A_LWR_EL1);
@@ -56,10 +57,50 @@ bool ctxr_range(enum ctxr_range range, u64 *start, u64 *end)
             upper = mrs(SYS_IMP_APL_CTRR_D_UPR_EL1);
             break;
     }
+    __asm__ volatile("" ::: "memory");
     exc_guard = GUARD_OFF;
 
-    if (exc_count != exc_before || !lower || upper < lower)
+    if (exc_count != exc_before || !lower || upper < lower || upper + SZ_4K < upper)
         return false;
+
+    /*
+     * A raw Stage 1 boot on T8140 leaves CTXR_A-D bounds populated (CTXR_D over the raw image)
+     * while locking ACC_CTXR_*_CTL_EL2 at 0xc000000000000000 (lock bits [63:62] only, zero policy
+     * bits), so secondaries are not confined. Treat a CTXR window with no policy bits set as
+     * unarmed; if reading the CTL register itself faults after valid bounds were read, fail safe
+     * as armed.
+     */
+    if (range != CTRR_RANGE_C && range != CTRR_RANGE_D) {
+        const u64 acc_ctxr_ctl_lock_mask = 0xc000000000000000ULL;
+        u64 ctl = 1;
+        int ctl_exc = exc_count;
+
+        exc_guard = GUARD_MARK | GUARD_SILENT;
+        __asm__ volatile("" ::: "memory");
+        switch (range) {
+            case CTXR_RANGE_A:
+                ctl = mrs(SYS_IMP_APL_ACC_CTXR_A_CTL_EL2);
+                break;
+            case CTXR_RANGE_B:
+                ctl = mrs(SYS_IMP_APL_ACC_CTXR_B_CTL_EL2);
+                break;
+            case CTXR_RANGE_C:
+                ctl = mrs(SYS_IMP_APL_ACC_CTXR_C_CTL_EL2);
+                break;
+            case CTXR_RANGE_D:
+                ctl = mrs(SYS_IMP_APL_ACC_CTXR_D_CTL_EL2);
+                break;
+            case CTRR_RANGE_C:
+            case CTRR_RANGE_D:
+                break;
+        }
+        __asm__ volatile("" ::: "memory");
+        exc_guard = GUARD_OFF;
+
+        if (exc_count == ctl_exc && !(ctl & ~acc_ctxr_ctl_lock_mask))
+            return false;
+    }
+
     *start = lower;
     *end = upper + SZ_4K;
     return true;
@@ -105,12 +146,15 @@ static void ctxr_exec_warn_unprobed(const char *why)
 /*
  * Whether the secondaries can execute only inside CTXR_D. The answer is the same on every chip:
  * any Mac whose iBoot entered a kcbz-0 boot object may leave the windows armed (first seen on
- * T8140, then T8142), and one that did not (M1 to M3, or a raw boot object) is not confined.
+ * T8140, then T8142), whereas M1 to M3 and observed T8140 raw Stage 1 boots are not confined.
  *
- * An armed CTXR_D is the answer itself. It is read first, under an exception guard, because a
- * probe outside an armed window is exactly what can hang: a T6050 secondary that fetches outside
- * CTXR_D hangs instead of faulting. Only when CTXR_D is unarmed or unreadable (M1 to M3 fault on
- * the read) is a secondary asked to run code outside the boot object.
+ * An armed CTXR_D (bounds with policy bits enabled in ACC_CTXR_D_CTL_EL2, or an unreadable CTL
+ * after valid bounds) is the answer itself, assuming the boot cluster's ACC_CTXR_*_CTL_EL2
+ * represents the effective policy on the secondaries. It is read first, under an exception guard,
+ * because a probe outside an armed window is exactly what can hang: a T6050 secondary that fetches
+ * outside CTXR_D hangs instead of faulting. Only when CTXR_D is unarmed (including T8140 raw
+ * Stage 1, which populates bounds with lock-only CTL) or its bounds are unreadable (M1 to M3 fault
+ * on the read) is a secondary asked to run code outside the boot object.
  */
 static const char *ctxr_exec_problem(void);
 
