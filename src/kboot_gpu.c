@@ -3056,6 +3056,9 @@ static int dt_set_gpu_t6034(void *dt)
         return 0;
     }
     dt_measure_gpu_t6034(dt);
+    /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
+    if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
+        return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6034);
 }
 

@@ -409,6 +409,13 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * on the MacBook Pro 14-inch (J414s). Linux's g14_v27_2 backend starts it.
      */
     {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * T6034 (M3 Max 30-core, G15C): shares armfw_g15c 27.2 (26B123/26B131) images with T6031.
+     */
+    {T6034, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
+    {T6034, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
+#endif
 };
 // clang-format on
 
