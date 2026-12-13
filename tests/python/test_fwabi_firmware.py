@@ -88,6 +88,18 @@ def test_missing_nub_text_fact_fails(build):
     assert any(f'g14s {build}: text_size' in e for e in errors), errors
 
 
+@pytest.mark.parametrize('build', ['26B123', '26B131'])
+def test_g15d_nub_identities(build):
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == build and g['image'] == 'armfw_g15d')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6032', 'V27_2', 'g15d')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
+
+
 def test_space_before_brace_still_parsed():
     source = SOURCE.replace('"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"}', '"3FC79C19-5D8B-3EE9-80FF-0F49FC416C00" }')
     errors, _, gpu = gen.check(FACTS, source)
