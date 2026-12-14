@@ -2590,6 +2590,77 @@ static void t6031_27_handoff_a000(void)
 }
 
 /* An image this chip does not list, its own header and the ADT agreeing on it */
+static void prepare_t6034_27(const char *uuid)
+{
+    prepare_t6031_27(uuid);
+    chip_id = T6034;
+    static const char board[] = "apple,j514m\0apple,t6034\0apple,arm-platform";
+    CHK(fdt_setprop(dtbuf, 0, "compatible", board, sizeof(board)));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6031-gpu"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible", "apple,agx-t6034"));
+    hset("/arm-io/sgx", "compatible", "gpu,t6034", sizeof("gpu,t6034"));
+    mmio_set(T31_SGX + 0xe01500, 0x5ed7f5fd, 0);
+    mmio_set(T31_SGX + 0xe01504, 0x7b, 0);
+}
+
+static void t6034_27_handoff(void)
+{
+    prepare_t6034_27(t6031_27_b000);
+    t31_run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(gpu_u32("apple,g16-handoff-version") == 2);
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,m3-handoff-version") < 0);
+    assert(log_has("T6034 firmware 27.2 handoff published, GPU enabled"));
+}
+
+static void t6034_27_optout(void)
+{
+    prepare_t6034_27(t6031_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6034-gpu", "0"));
+    t31_run();
+    assert(pmgr_enables == 0);
+    assert(strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+}
+
+static void check_t6034_disabled(void)
+{
+    t31_run();
+    assert(strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,g16-handoff-version") < 0);
+}
+
+static void t6034_27_bad_id(void)
+{
+    prepare_t6034_27(t6031_27_b000);
+    mmio_set(T31_SGX + 0xd04000, 0x07031100, 0);
+    check_t6034_disabled();
+    assert(log_has("T6034 27.2 handoff not published"));
+}
+
+static void t6034_27_unknown(void)
+{
+    prepare_t6034_27(t6030_27_b000);
+    check_t6034_disabled();
+    assert(pmgr_enables == 0);
+}
+
+static void t6034_27_lost(void)
+{
+    prepare_t6034_27(t6031_27_b000);
+    mock_config_lost = true;
+    check_t6034_disabled();
+    assert(pmgr_enables == 0);
+}
+
+static void t6034_27_wrong_sgx(void)
+{
+    prepare_t6034_27(t6031_27_b000);
+    hset("/arm-io/sgx", "compatible", "gpu,t6031", sizeof("gpu,t6031"));
+    check_t6034_disabled();
+}
+
 static void t6031_27_unknown_image(void)
 {
     prepare_t6031_27(t6030_27_b000);
@@ -4509,6 +4580,12 @@ static const struct {
     {"t8122-27-diag-release-failure", t8122_27_diag_release_failure},
     {"t8122-27-reserve-failure", t8122_27_reserve_failure},
     {"t6030-27-reserve-failure", t6030_27_reserve_failure},
+    {"t6034-27-handoff", t6034_27_handoff},
+    {"t6034-27-bad-id", t6034_27_bad_id},
+    {"t6034-27-unknown", t6034_27_unknown},
+    {"t6034-27-lost", t6034_27_lost},
+    {"t6034-27-wrong-sgx", t6034_27_wrong_sgx},
+    {"t6034-27-optout", t6034_27_optout},
     {"t6031-27-handoff", t6031_27_handoff},
     {"t6031-27-handoff-a000", t6031_27_handoff_a000},
     {"t6031-27-unknown-image", t6031_27_unknown_image},

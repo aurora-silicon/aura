@@ -205,6 +205,8 @@ static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *image)
     selected = "t6031-27";
     return 0;
 }
+static bool kboot_config_lost(void) { return false; }
+static const struct fw_version_info *firmware_gfx_version(int chip) { return NULL; }
 static int dt_measure_gpu_t6034(void *d)
 {
     printf("PROBE t6034-identity\n");

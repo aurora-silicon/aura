@@ -148,6 +148,18 @@ static const struct gpu26_target t6031_target = {
     .calibrate = dt_gpu_t6031_27_check,
 };
 
+/* The six-channel part retains the same G15C mailbox and firmware protocol. */
+static const struct gpu26_target t6034_target = {
+    .tag = "T6034",
+    .sgx_compat = "gpu,t6034",
+    .gpu_compat = "apple,agx-t6034",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .fw_va = T8122_GPU_FW_VA,
+    .mbox_compat = "apple,t6031-agx-asc-mailbox",
+    .handoff_version = "apple,g16-handoff-version",
+    .calibrate = dt_gpu_t6031_27_check,
+};
+
 struct t8122_gpu_fw {
     const struct gpu26_target *t;
     u64 base[T8122_GPU_REGIONS], size[T8122_GPU_REGIONS];
@@ -941,26 +953,32 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled or powered unless all of
+ * Both G15C configurations use the T6030 publication. Nothing is enabled unless all of
  * it succeeds, and no failure stops the boot: the GPU node then stays disabled and, as on T6030
  * and T8122, the preloaded firmware and UAT pages the ADT describes stay out of System RAM.
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
+    int gpu = fdt_path_offset(dt, "gpu");
+    const struct gpu26_target *target =
+        gpu >= 0 && !fdt_node_check_compatible(dt, gpu, t6034_target.gpu_compat)
+            ? &t6034_target
+            : &t6031_target;
     struct t6030_handoff h = {.image = image};
 
-    if (image && image->version == V27_2 && !gpu26_read_adt(&t6031_target, &h.fw) &&
+    if (image && image->version == V27_2 && !gpu26_read_adt(target, &h.fw) &&
         h.fw.segments == 3 && !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
-        printf("FDT: GPU: T6031 firmware %s handoff published, GPU enabled\n", image->string);
+        printf("FDT: GPU: %s firmware %s handoff published, GPU enabled\n", target->tag,
+               image->string);
         return 0;
     }
 
-    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled; reserving the GPU "
-           "firmware memory only\n");
-    if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
-        printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
-    if (gpu26_reserve_all(dt, &t6031_target))
-        printf("FDT: GPU: T6031 could not reserve all of the GPU firmware memory\n");
+    printf("FDT: GPU: %s 27.2 handoff not published, GPU left disabled; reserving the GPU "
+           "firmware memory only\n", target->tag);
+    if (t8122_fdt_transaction(dt, gpu26_disable, (void *)target))
+        printf("FDT: GPU: %s cannot mark the GPU node disabled\n", target->tag);
+    if (gpu26_reserve_all(dt, target))
+        printf("FDT: GPU: %s could not reserve all of the GPU firmware memory\n", target->tag);
     return 0;
 }
 
