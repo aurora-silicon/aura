@@ -1046,9 +1046,14 @@ int usb_cdc_poll32(u64 addr, u32 mask, u32 target, u32 timeout_us)
 int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
 {
     if (chip_id == T8142) {
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+        /* Keep the J813-only gate in Stage 1; Stage 2 and proxy builds admit every T8142 board. */
+        return !force_swapped && board_id == 0x24 && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
+#else
         /* Normal T8142 startup already initialized USB0 (J813). Do not reinitialize
          * its live controller or DART during the carrier transition; without it, fail. */
         return !force_swapped && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
+#endif
     }
     bool t6040 = usb_cdc_t6040_usb2();
     if (chip_id == T8152 || usb_cdc_deferred_usb2() || t6040) {

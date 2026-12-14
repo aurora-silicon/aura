@@ -25,7 +25,12 @@ static bool carrier_owned;
  */
 static bool usb2_target(void)
 {
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    return ((chip_id == T8142 || chip_id == T8152) && board_id == 0x24) ||
+           usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
+#else
     return chip_id == T8142 || chip_id == T8152 || usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
+#endif
 }
 
 static bool cdc_usb2_hpm(char *path, void *unused)
