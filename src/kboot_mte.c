@@ -159,11 +159,27 @@ int kboot_mte_reserve(void *dt, u64 os_end, u64 dram_base, u64 dram_size, u64 ra
     /*
      * Without an apple,mte-tag-storage node the kernel keeps MTE off by itself (the root is
      * apple,arm-platform and the CPU has MTE2), whatever the boot path does to bootargs.
+     * Keep the legacy arm64.nomte append only in the chainloading Stage 1 build so a direct
+     * Stage 1 boot of an older kernel without aurora-silicon/linux#1639 keeps its fallback.
      */
     printf("kboot: MTE off: %s\n", why);
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen < 0)
         bail("FDT: /chosen not found\n");
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    int len = 0;
+    const char *args = fdt_getprop(dt, chosen, "bootargs", &len);
+    if (!args || len < 1 || !strstr(args, "arm64.nomte")) {
+        static const char nomte[] = " arm64.nomte";
+        char *prop;
+        if (!args || len < 1)
+            len = 1;
+        if (fdt_setprop_placeholder(dt, chosen, "bootargs", len + sizeof(nomte) - 1,
+                                    (void **)&prop))
+            bail("FDT: couldn't add arm64.nomte to bootargs\n");
+        memcpy(prop + len - 1, nomte, sizeof(nomte));
+    }
+#endif
     char note[96];
     snprintf(note, sizeof(note), "off: %s", why);
     if (fdt_setprop_string(dt, chosen, "aurora,mte", note))
