@@ -1754,8 +1754,8 @@ class HV(Reloadable):
                                    CONFIG_SERIAL_CAPTURE, CONFIG_SERIAL_CDC, CONFIG_MTP,
                                    CONFIG_CPUFREQ, CONFIG_TSO, CONFIG_NESTED_EL2,
                                    CONFIG_SOFT_GIC_TRAPALL, MTP_DISABLED_PROPERTY,
-                                   MTP_PROFILES, MTP_RESERVED_SIZE, ecpu_boot_state_khz,
-                                   mtp_reserved_base, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
+                                   MTP_PROFILES, ecpu_boot_state_khz,
+                                   mtp_reserved_base, mtp_reserved_size, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
                                    CONFIG_T8152_WFI, T8152_CHIP, T8152_CPUS, T8152_PMU_UNDEF,
                                    USB_ADT_PROFILES, WindowsLaunchRefused,
                                    validate_capabilities)
@@ -1844,8 +1844,9 @@ class HV(Reloadable):
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
                 mtp_base = mtp_reserved_base(self.windows_mtp)
+                mtp_size = mtp_reserved_size(self.windows_mtp)
                 if not guard or not any(r["base"] == mtp_base and
-                                        r["size"] == MTP_RESERVED_SIZE
+                                        r["size"] == mtp_size
                                         for r in guard["reservations"]):
                     raise ValueError("MTP requires its complete guarded physical reservation")
             if self.windows_serial == "capture" and self.windows_serial_recorder is None:
@@ -1876,8 +1877,8 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CDC
                 if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
-                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
-                                            "j514s-boot-v1"):
+                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
+                                            "j516c-boot-v1", "j514s-boot-v1"):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
                     flags |= CONFIG_TSO
@@ -2446,12 +2447,14 @@ class HV(Reloadable):
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
             opp_tables = None
-            if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1"):
-                if "/arm-io/pmgr" not in self.adt:
-                    raise ValueError("CPU frequency handoff requires the J813 PMGR node")
-                pmgr = self.adt["/arm-io/pmgr"]
-                opp_tables = [pmgr.getprop("voltage-states1-sram"),
-                              pmgr.getprop("voltage-states5-sram")]
+            if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j804-manual-v1"):
+                pmgr_path = "/arm-io/pmgr" if "/arm-io/pmgr" in self.adt else "/arm-io/pmgr-child"
+                if pmgr_path not in self.adt:
+                    raise ValueError("CPU frequency handoff requires the PMGR ADT node")
+                pmgr = self.adt[pmgr_path]
+                e_prop = "voltage-states1-sram" if "voltage-states1-sram" in pmgr._properties else "voltage-states1"
+                p_prop = "voltage-states5-sram" if "voltage-states5-sram" in pmgr._properties else "voltage-states5"
+                opp_tables = [pmgr.getprop(e_prop), pmgr.getprop(p_prop)]
             marker = cpufreq_handoff_marker(self.windows_cpufreq, chosen.chip_id,
                                            getattr(chosen, "board_id", None), self.adt.model,
                                            opp_tables)

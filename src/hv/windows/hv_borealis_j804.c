@@ -51,7 +51,33 @@
 #define J804_PMGR2_PSD_PAGE 0x303A10000UL
 #define J804_PMGR2_PSD_SIZE 0x4000UL
 
+#define J804_NUB_USBC_PMGR_PAGE 0x308290000UL
+#define J804_NUB_USBC_PMGR_SIZE 0x4000UL
+
 static bool borealis_prepared;
+static bool unified_ans_pmgr_armed;
+static bool unified_usb_pmgr_armed;
+
+static bool borealis_nub_usbc_pmgr_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                        int width)
+{
+    UNUSED(ctx);
+    u64 off = addr - J804_NUB_USBC_PMGR_PAGE;
+    /* ATC0..3_USB_AON / ATC0..3_USB power states (+0x100..+0x1FC, stride 0x20). */
+    if (unified_usb_pmgr_armed && width == 2 && off >= 0x100UL && off < 0x200UL && !(off & 0x1fUL)) {
+        if (write)
+            write32(addr, (u32)val[0]);
+        else
+            val[0] = read32(addr);
+        return true;
+    }
+    if (!write) {
+        val[0] = 0;
+        if (width > 3)
+            val[1] = 0;
+    }
+    return true;
+}
 
 static bool borealis_pmgr_venc_sub_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
                                         int width)
@@ -151,6 +177,25 @@ static bool borealis_pmgr_fpwm0_hook(struct exc_info *ctx, u64 addr, u64 *val, b
 
     if (hv_audio_j804_pmgr0_hook(ctx, addr, val, write, width))
         return true;
+
+    /* Unified 4-tier J804 storage (ANS/APCIE_ST) and ATC USB/CIO PMGR domains (stride 0x20). */
+    if (width == 2 && !(off & 3)) {
+        bool unified_ok = false;
+        if (unified_ans_pmgr_armed && (off == 0x8A0UL || off == 0xEA0UL || off == 0x1280UL))
+            unified_ok = true;
+        if (unified_usb_pmgr_armed &&
+            ((off >= 0x960UL && off < 0x9C0UL) || (off >= 0xF60UL && off < 0x1020UL) ||
+             (off >= 0x1300UL && off < 0x13C0UL)) &&
+            !(off & 0x1fUL))
+            unified_ok = true;
+        if (unified_ok) {
+            if (write)
+                write32(addr, (u32)val[0]);
+            else
+                val[0] = read32(addr);
+            return true;
+        }
+    }
 
     /* VENC_SYS (+0x760) and VENC_HME (+0xA20) for AppleAve */
     if (hv_ave_j804_ready() && width == 2 && (off == 0x760UL || off == 0xA20UL)) {
@@ -304,5 +349,67 @@ int hv_borealis_j804_prepare(void)
     printf("HV: T8152: Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVD/AVE/ANE pass-through ready "
            "(PMGR hook 0x%lx+0x%lx)\n",
            J804_PMGR_PAGE, J804_PMGR_PS_FPWM0_OFF);
+    return 0;
+}
+
+int hv_borealis_j804_unified_prepare(bool allow_ans, bool allow_usb, bool allow_cpufreq)
+{
+    if (chip_id != T8152 || board_id != J804_BOARD_ID || !hv_t8152_policy_armed())
+        return 0;
+
+    if (allow_ans) {
+        static const struct {
+            u64 base, size;
+            const char *name;
+        } ans_regions[] = {
+            {0x321600000UL, 0x74000UL, "Unified ANS ASC (NTAS2004)"},
+            {0x316010000UL, 0x4000UL, "Unified ANS post-office mbox"},
+            {0x325C50000UL, 0xC000UL, "Unified SART-ANS v4"},
+            {0x325CC0000UL, 0x60000UL, "Unified ANS NVMe + NVMMU"},
+        };
+        for (unsigned int i = 0; i < ARRAY_SIZE(ans_regions); i++) {
+            if (hv_t8152_unified_mmio_allow(ans_regions[i].base, ans_regions[i].size,
+                                            ans_regions[i].name) < 0)
+                return -1;
+        }
+        unified_ans_pmgr_armed = true;
+    }
+
+    if (allow_usb) {
+        static const struct {
+            u64 base, size;
+            const char *name;
+        } usb_regions[] = {
+            {0x308908000UL, 0x4000UL, "Unified NUB SPMI A0"},
+            {0x308A08000UL, 0x4000UL, "Unified NUB SPMI A1"},
+            {0x310824000UL, 0x4000UL, "Unified AOP GPIO0 (USB4)"},
+            {0x300780000UL, 0x4000UL, "Unified CIO reset"},
+            {0x408000000UL, 0x3C00000UL, "Unified ATC1 (USB-C/USB4 port 1)"},
+            {0x410000000UL, 0x3C00000UL, "Unified ATC3 (USB-C/USB4 port 3)"},
+            {0x1C60000000UL, 0x10000000UL, "Unified apciec1 ECAM"},
+            {0x1C80000000UL, 0x10000000UL, "Unified apciec3 ECAM"},
+        };
+        for (unsigned int i = 0; i < ARRAY_SIZE(usb_regions); i++) {
+            if (hv_t8152_unified_mmio_allow(usb_regions[i].base, usb_regions[i].size,
+                                            usb_regions[i].name) < 0)
+                return -1;
+        }
+        if (hv_map_hook(J804_NUB_USBC_PMGR_PAGE, borealis_nub_usbc_pmgr_hook,
+                        J804_NUB_USBC_PMGR_SIZE) < 0) {
+            printf("HV: T8152: Unified NUB USBC PMGR hook failed at 0x%lx\n",
+                   J804_NUB_USBC_PMGR_PAGE);
+            return -1;
+        }
+        unified_usb_pmgr_armed = true;
+    }
+
+    if (allow_cpufreq) {
+        if (hv_t8152_unified_mmio_allow(0x210E20000UL, 0x4000UL, "Unified E-cluster DVFS") < 0 ||
+            hv_t8152_unified_mmio_allow(0x211E20000UL, 0x4000UL, "Unified P+M-cluster DVFS") < 0)
+            return -1;
+    }
+
+    printf("HV: T8152: unified direct pass-through ready (ans=%d usb=%d cpufreq=%d)\n",
+           (int)allow_ans, (int)allow_usb, (int)allow_cpufreq);
     return 0;
 }

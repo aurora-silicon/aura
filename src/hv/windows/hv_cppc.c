@@ -161,7 +161,7 @@ static bool hv_cppc_mmio(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
 
 void hv_cppc_guest_entered(void)
 {
-    if (chip_id != T8152)
+    if (chip_id != T8152 || hv_windows_cpufreq_owned())
         return;
 
     spin_lock(&cppc_lock);

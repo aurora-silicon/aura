@@ -337,6 +337,40 @@ int hv_aic_alias_t8152_gpu(const u32 lines[4], bool live)
     return 0;
 }
 
+/*
+ * T8152 (J804) unified 4-tier direct-hardware alias table.
+ * Bit-identical to T8152FamilyPkg/AcpiTables/CSRT.aslc (and T8152J804Topology.h)
+ * and Glass/drivers/AppleAic/aic3_platform.c for all 16 aliases >= 1020, plus the
+ * two < 1020 SPMI identity entries. Only active while hv_aic_alias_t8152_unified(true)
+ * is armed; legacy carrier sessions keep dynamic-slot-only ownership.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t8152_unified[] = {
+    {995, 1692}, /* usb-drd1: left-front Type-C xHCI */
+    {996, 1349}, /* ans: internal NVMe storage */
+    {997, 1834}, /* usb-drd3: right Type-C xHCI */
+    {994, 1500}, /* mtp: SCM-over-RTKit mailbox recv-not-empty */
+    {998, 1501}, /* mtp: SCM-over-RTKit mailbox recv-empty */
+    {993, 1397}, /* uart0: serial console */
+    {989, 1679}, /* dart-usb1: USB1 DART fault */
+    {988, 1821}, /* dart-usb3: USB3 DART fault */
+    {987, 1712}, /* acio1: USB4 NHI TX ring 0 */
+    {986, 1700}, /* acio1: USB4 NHI RX ring 0 */
+    {985, 1727}, /* dart-acio1: ACIO1 DART fault */
+    {984, 1681}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {983, 1854}, /* acio3: USB4 NHI TX ring 0 */
+    {982, 1842}, /* acio3: USB4 NHI RX ring 0 */
+    {981, 1869}, /* dart-acio3: ACIO3 DART fault */
+    {980, 1823}, /* dart-apciec3: TBT PCIe3 DART fault */
+    {682, 682},  /* nub-spmi-a0: ACE3 SPMI bus 0 (< 1020 identity) */
+    {684, 684},  /* nub-spmi-a1: ACE3 SPMI bus 1 (< 1020 identity) */
+};
+static bool hv_aic_t8152_unified_live;
+
+void hv_aic_alias_t8152_unified(bool live)
+{
+    __atomic_store_n(&hv_aic_t8152_unified_live, live && chip_id == T8152, __ATOMIC_RELEASE);
+}
+
 int hv_aic_alias_t8152_ane(u32 line, bool live)
 {
     t8152_alias_set(T8152_ANE_SLOT0, 0, 0, false);
@@ -438,6 +472,13 @@ u32 hv_aic_alias_to_physical(u32 published)
             return table[i].physical;
     }
 
+    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
+        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
+            if (hv_aic_aliases_t8152_unified[i].published == published)
+                return hv_aic_aliases_t8152_unified[i].physical;
+        }
+    }
+
     return published;
 }
 
@@ -449,6 +490,13 @@ bool hv_aic_alias_is_owned(u32 published)
     for (u32 i = 0; i < count; i++) {
         if (table[i].published == published)
             return true;
+    }
+
+    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
+        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
+            if (hv_aic_aliases_t8152_unified[i].published == published)
+                return true;
+        }
     }
 
     return false;
@@ -464,6 +512,13 @@ u32 hv_aic_alias_to_published(u32 physical)
             return table[i].published;
     }
 
+    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
+        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
+            if (hv_aic_aliases_t8152_unified[i].physical == physical)
+                return hv_aic_aliases_t8152_unified[i].published;
+        }
+    }
+
     return physical;
 }
 
@@ -476,6 +531,15 @@ bool hv_aic_alias_lookup_physical(u32 physical, u32 *published)
         if (table[i].physical == physical) {
             *published = table[i].published;
             return true;
+        }
+    }
+
+    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
+        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
+            if (hv_aic_aliases_t8152_unified[i].physical == physical) {
+                *published = hv_aic_aliases_t8152_unified[i].published;
+                return true;
+            }
         }
     }
     return false;

@@ -105,6 +105,14 @@ int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool read_only, const char *name);
 int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name);
 
 /*
+ * Unified 4-tier J804 direct-hardware pass-through: carve verified non-proxy hardware MMIO
+ * windows (ANS/SART, MTP mailbox, non-proxy ATC1/ATC3 USB-C/USB4/ACIO/SPMI, CPU DVFS) out of
+ * their denylist entries while keeping QSPI NOR/NVRAM, SEP, WDT, usb-drd0/atc-phy0/dart-usb0
+ * (the Aura proxy port), and raw PMGR pages strictly denied.
+ */
+int hv_t8152_unified_mmio_allow(u64 base, u64 size, const char *name);
+
+/*
  * Guest SError attribution (hv_serror.c): what this session's policy lists say about `ipa`.
  * Guest RAM, the MMIO allowlist and the denylist are identity, so the IPA is their PA; carrier
  * exceptions are matched by their IPA.  Reads the lists only, never the address.  *name gets
