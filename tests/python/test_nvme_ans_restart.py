@@ -455,9 +455,25 @@ int main(int argc, char **argv)
     src = tmp_path / "deadline.c"
     src.write_text(harness)
 
-    for esp_stage2 in (True, False):
-        exe = tmp_path / ("deadline-esp" if esp_stage2 else "deadline-s1")
-        flags = ["-DESP_STAGE2"] if esp_stage2 else []
+    for label, flags, cases in (
+        (
+            "esp",
+            ["-DESP_STAGE2"],
+            [(1, 0, 0, 20, 2), (0, 0, 0, 178, 1), (1, 0, 1, 178, 3)],
+        ),
+        (
+            "stage1",
+            ["-DSTAGE1"],
+            # Shipped Stage 1 stays unchanged: never shortens the armed boot watchdog.
+            [(1, 1, 0, 178, 1), (0, 1, 0, 178, 1), (1, 1, 1, 178, 1)],
+        ),
+        (
+            "dev",
+            [],
+            [(1, 1, 0, 20, 2), (0, 1, 0, 178, 1), (1, 1, 1, 178, 3)],
+        ),
+    ):
+        exe = tmp_path / f"deadline-{label}"
         subprocess.run(
             [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
              "-Wno-unused-parameter", "-Wno-unused-variable", "-DCHAINLOADING",
@@ -465,11 +481,6 @@ int main(int argc, char **argv)
             check=True,
         )
         # (nvme_failed, stage1_target, shorten_fails, want_s, want_calls)
-        cases = (
-            [(1, 0, 0, 20, 2), (0, 0, 0, 178, 1), (1, 0, 1, 178, 3)]
-            if esp_stage2 else
-            [(1, 1, 0, 20, 2), (0, 1, 0, 178, 1), (1, 1, 1, 178, 3)]
-        )
         for nvme_failed, s1_target, shorten_fails, want_s, want_calls in cases:
             out = subprocess.run(
                 [str(exe), str(nvme_failed), str(s1_target), str(shorten_fails)],

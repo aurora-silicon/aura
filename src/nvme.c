@@ -6,7 +6,9 @@
 #include "assert.h"
 #include "malloc.h"
 #include "nvme.h"
+#ifndef STAGE1
 #include "payload.h"
+#endif
 #include "pcie.h"
 #include "pmgr.h"
 #include "rtkit.h"
@@ -15,7 +17,9 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#ifndef STAGE1
 #include "libfdt/libfdt.h"
+#endif
 
 #define NVME_TIMEOUT 1000000
 /*
@@ -708,6 +712,7 @@ static bool nvme_ans_silent(void)
     return false;
 }
 
+#ifndef STAGE1
 /*
  * The ANS types that take a PMGR reset before a cold firmware start, by the compatible Linux's
  * apple-nvme driver keys cold_reset on. The type is read from the ANS node, never from the chip:
@@ -752,6 +757,7 @@ static bool nvme_ans_started(void)
     nvme_ans_log_state("started from off");
     return true;
 }
+#endif
 
 /*
  * Post-M4, ANS off: power, the SART entries back, then the firmware's start after a power loss.
@@ -763,22 +769,26 @@ static bool nvme_ans_started(void)
  * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO, HELLO and no
  * power report at all, or crashed in its warm start before reporting power is made again.
  *
- * Log controller state right after power-on if it is already stopped with CSTS.CFS set, after a
- * start from off (before any write to CC), and when all recovery attempts fail. Never short-circuit
- * the recovery ladder on a power-on CSTS.CFS read so post-reset warm start and power-cycle
- * recovery still run.
+ * Outside Stage 1, log controller state right after power-on if it is already stopped with
+ * CSTS.CFS set, after a start from off (before any write to CC), and when all recovery attempts
+ * fail. Never short-circuit the recovery ladder on a power-on CSTS.CFS read so post-reset warm
+ * start and power-cycle recovery still run.
  */
 static bool nvme_ans_power_on(void)
 {
     bool ok = !pcie_ans_power_on();
 
+#ifndef STAGE1
     nvme_ans_cold_started = false;
+#endif
     nvme_ans_went_quiet = false;
     if (!ok)
         printf("nvme: couldn't power ANS on\n");
     if (ok) {
+#ifndef STAGE1
         if (!asc_cpu_running(nvme_asc) && (read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS))
             nvme_ans_log_state("stopped and fatal at power-on");
+#endif
         nvme_ans_drain();
     }
     if (ok && !(ok = sart_set_entries(nvme_sart, nvme_sart_saved, nvme_sart_saved_cnt)))
@@ -808,23 +818,33 @@ static bool nvme_ans_power_on(void)
             if (!nvme_ans_reset_for_start(false))
                 break;
             started = nvme_ans_start_cold();
+#ifndef STAGE1
             if (started)
                 nvme_ans_cold_started = true;
+#endif
         }
         if (started)
             printf("nvme: ANS started from a reset\n");
     }
     if (!started) {
+#ifndef STAGE1
         /*
          * A failed power cycle may leave ANS off. nvme_ans_reset_for_start() clears
          * nvme_rtkit before gating power and restores it only after a successful reset.
          */
         if (nvme_rtkit)
             nvme_ans_log_state("start failed");
+#endif
         printf("nvme: ANS didn't start from off; it stays down until a reboot\n");
         return false;
     }
+#ifndef STAGE1
     return nvme_ans_started();
+#else
+    nvme_boot_ticks = get_ticks();
+    printf("nvme: ANS started from off\n");
+    return true;
+#endif
 }
 
 /* A write or flush, timed: the Stage 1 log then shows how close a marker spend came. */
@@ -1207,6 +1227,7 @@ setup_controller:
             from_off = true;
             goto setup_controller;
         }
+#ifndef STAGE1
         /*
          * After a warm start from off the firmware can report BOOT_STATUS OK and still never bring
          * the controller ready, with CSTS.CFS set (J604 Stage 2 parked with CC 0x470000, CSTS 0x2).
@@ -1225,6 +1246,7 @@ setup_controller:
             nvme_ans_started();
             goto setup_controller;
         }
+#endif
         goto out_disable_ctrl;
     }
 

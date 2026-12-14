@@ -288,20 +288,24 @@ void run_actions(void)
                "  Check that the file this Stage 1 names exists on its EFI partition.\n"
                "  Hold the power button to shut down, then hold it again to choose another "
                "system.\n");
-    if (wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed()) {
+#ifndef STAGE1
+    if (wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed() && nvme_io_failed())
         /*
          * A failed NVMe session stays failed until a reboot (nvme.c), so no host action short of
          * one reads the next stage either: restart soon instead of after the whole boot watchdog
-         * period, in both Stage 1 and ESP Stage 2. A host still gets the time to attach, and its
-         * sync disarms the watchdog. Stage 1 prints the deadline here; ESP Stage 2 prints it once
-         * in proxy_fallback().
+         * period in Stage 2 / non-Stage-1 builds (leaving Stage 1 unchanged). A host still gets
+         * the time to attach, and its sync disarms the watchdog. ESP Stage 2 prints the deadline
+         * once in proxy_fallback().
          */
-        if (nvme_io_failed())
-            wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS);
-        if (stage1_config_target() && wdt_boot_watchdog_armed())
-            printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
-                   wdt_boot_watchdog_seconds());
-    }
+        wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS);
+#endif
+    if (stage1_config_target() && wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
+        printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
+#ifdef STAGE1
+               WDT_BOOT_SECONDS);
+#else
+               wdt_boot_watchdog_seconds());
+#endif
 
     if (payload_action == STAGE1_PAYLOAD_HALT)
         panic("Stage 1: no safe proxy carrier after CDC failure\n");
