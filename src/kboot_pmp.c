@@ -163,6 +163,33 @@ static AURA_XTEXT int adt_pmp_sram_keep(int anode, u64 base, u64 size, u32 keep[
     return 0;
 }
 
+AURA_XTEXT int kboot_pmp_set_sram_keep(void *dt, int pmp_node)
+{
+    u64 address = dt_get_address(dt, pmp_node);
+    u64 dt_window = dt_first_reg_size(dt, pmp_node);
+
+    if (!address || !dt_window)
+        return 0;
+
+    u64 window = 0;
+    char name[32];
+    int anode = adt_find_pmp_by_window(address, &window, name, sizeof(name));
+    if (anode < 0)
+        return 0;
+
+    u32 keep[2] = {0, 0};
+    if (adt_pmp_sram_keep(anode, address, min(window, dt_window), keep))
+        return 0;
+
+    fdt32_t keep_be[2] = {cpu_to_fdt32(keep[0]), cpu_to_fdt32(keep[1])};
+    if (fdt_setprop(dt, pmp_node, "apple,sram-keep", keep_be, sizeof(keep_be)))
+        return -1;
+
+    printf("FDT: pmp: keeping 0x%x bytes at 0x%x of SRAM over a sleep (ADT %s __DATA)\n", keep[1],
+           keep[0], name);
+    return 0;
+}
+
 AURA_XTEXT int kboot_pmp_set_by_window(void *dt, int dt_bufsize,
                                        int (*fill)(int pmp_node, int nub_anode))
 {
