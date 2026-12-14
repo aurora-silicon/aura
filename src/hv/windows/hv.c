@@ -19,6 +19,7 @@
 #include "hv_ahci_nvme.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
+#include "hv_audio_j813.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
@@ -1820,6 +1821,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             return -1;
         }
     }
+#ifdef WINDOWS_AUDIO
+    /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
+    if (hv_audio_j813_prepare() < 0)
+        printf("HV: standalone audio setup failed (non-fatal)\n");
+#endif
 
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
@@ -2230,6 +2236,17 @@ static int hv_start_session(void *entry, u64 regs[4])
             return -1;
         }
     }
+
+#ifdef WINDOWS_AUDIO
+    /*
+     * AOP audio on a host-launched J813 (hv_audio_j813.c): the RO handoff page and the dart-aop
+     * DMA arena for AppleAopAudio, on top of the host's mappings, as the standalone boot does.
+     * Its buffers come from Aura's heap, below guest RAM. J8MEDCAP reports it to the driver
+     * only once it is ready. Not fatal.
+     */
+    if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
+        printf("HV: T8142: audio setup failed (non-fatal)\n");
+#endif
 
     /* T8152: wire Borealis pass-through BEFORE stage-2 verification, then verify. */
     if (caps->needs_t8152_preflight &&
