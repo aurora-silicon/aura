@@ -88,12 +88,21 @@ def test_reset_wait_ignores_old_firmware_and_rides_out_the_reset(tmp_path):
 
 def test_reset_wait_accepts_app1(tmp_path):
     lib = command_lib(tmp_path)
-    hpm = ResettingHpm(stale=0, down=2, modes=[b"APP1"])
+    # Affirmative non-APP boot mode followed by APP1 returns 0 immediately.
+    hpm = ResettingHpm(stale=0, down=2, modes=[b"BOOT", b"APP1"])
     mode = ctypes.c_uint32()
     assert lib.tps6598x_reset_wait_execute(ctypes.byref(hpm.ops), None,
                                            ctypes.byref(mode)) == 0
     assert mode.value == int.from_bytes(b"APP1", "little")
-    assert hpm.clock == 2 * 10
+    assert hpm.clock == 3 * 10
+
+    # Transport errors alone without a non-APP mode wait for the 1000 ms settle fallback.
+    hpm = ResettingHpm(stale=0, down=2, modes=[b"APP1"])
+    mode = ctypes.c_uint32()
+    assert lib.tps6598x_reset_wait_execute(ctypes.byref(hpm.ops), None,
+                                           ctypes.byref(mode)) == 1
+    assert mode.value == int.from_bytes(b"APP1", "little")
+    assert hpm.clock == 1000
 
 
 def test_reset_wait_does_not_take_app_before_the_controller_goes_down(tmp_path):
@@ -228,18 +237,21 @@ def test_reset_wait_clears_transient_down_when_gaid_still_present(tmp_path):
     assert clock[0] == 50
 
 
-def test_reset_wait_ignores_single_transient_cmd1_error_before_stale_app(tmp_path):
-    """A single failed CMD1 read followed by CMD1=0 must not count as the
-    controller having gone down: stale APP at 10 ms must wait for BOOT->APP
-    (or the 1000 ms settle time if MODE never leaves APP)."""
+def test_reset_wait_ignores_transport_errors_before_stale_app(tmp_path):
+    """Repeated CMD1 or MODE transport errors alone must not prove restart:
+    stale APP must still wait for an affirmative non-APP MODE (BOOT->APP) or
+    fall back to the 1000 ms settle time when MODE never leaves APP."""
     lib = command_lib(tmp_path)
 
-    for mode_seq, expected_rc, expected_ms in [
-        ([b"APP ", b"BOOT", b"APP "], 0, 30),
-        ([b"APP "], 1, 1000),
+    # 1 or 2 consecutive CMD1 errors -> CMD1=0, MODE: APP -> BOOT -> APP (or APP forever).
+    for cmd1_errs, mode_seq, expected_rc, expected_ms in [
+        (1, [b"APP ", b"BOOT", b"APP "], 0, 30),
+        (2, [b"APP ", b"BOOT", b"APP "], 0, 40),
+        (1, [b"APP "], 1, 1000),
+        (2, [b"APP "], 1, 1000),
     ]:
         clock = [0]
-        cmd1_seq = [None, b"\0\0\0\0"]
+        cmd1_seq = [None] * cmd1_errs + [b"\0\0\0\0"]
         modes = list(mode_seq)
 
         def read(ctx, reg, data, length, cmd1_seq=cmd1_seq, modes=modes):
@@ -249,6 +261,35 @@ def test_reset_wait_ignores_single_transient_cmd1_error_before_stale_app(tmp_pat
                     return -1
             else:
                 val = modes.pop(0) if len(modes) > 1 else modes[0]
+            ctypes.memmove(data, val, 4)
+            return length
+
+        def delay(ctx, usec):
+            clock[0] += usec // 1000
+
+        ops = Ops(WRITE(lambda ctx, reg, data, length: length), READ(read),
+                  NOW(lambda ctx: clock[0]), DELAY(delay), WAKE(lambda ctx: 0))
+        mode = ctypes.c_uint32()
+        assert lib.tps6598x_reset_wait_execute(ctypes.byref(ops), None,
+                                               ctypes.byref(mode)) == expected_rc
+        assert mode.value == int.from_bytes(b"APP ", "little")
+        assert clock[0] == expected_ms
+
+    # Repeated MODE read errors after CMD1 cleared -> stale APP -> BOOT -> APP (or settle).
+    for mode_seq, expected_rc, expected_ms in [
+        ([None, None, b"APP ", b"BOOT", b"APP "], 0, 40),
+        ([None, None, b"APP "], 1, 1000),
+    ]:
+        clock = [0]
+        modes = list(mode_seq)
+
+        def read(ctx, reg, data, length, modes=modes):
+            if reg == 0x08:
+                val = b"\0\0\0\0"
+            else:
+                val = modes.pop(0) if len(modes) > 1 else modes[0]
+                if val is None:
+                    return -1
             ctypes.memmove(data, val, 4)
             return length
 
