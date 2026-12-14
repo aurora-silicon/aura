@@ -344,6 +344,9 @@ AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, cons
         why = "not the 14.8.3 stub's iBoot";
     if (!v27)
         ver = &fw_versions[V14_8_3];
+    /* The defaults check needs only the result. Publish facts at GPU setup as before. */
+    if (!dt)
+        return why ? NULL : ver;
     const char *family = why ? "unknown" : v27 ? "27.2" : "14.8.3";
 
     if (have_image) {
@@ -392,4 +395,10 @@ AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, cons
 const struct fw_version_info *dt_t6031_gpu_image(void *dt)
 {
     return dt_t6031_gpu_image_named(dt, T6031_GPU_IMAGE);
+}
+
+bool t6031_gpu_uses_adt(void)
+{
+    const struct fw_version_info *image = dt_t6031_gpu_image(NULL);
+    return image && image->version == V27_2;
 }

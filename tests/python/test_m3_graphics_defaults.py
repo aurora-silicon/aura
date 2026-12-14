@@ -16,6 +16,8 @@ def between(source, start, end_marker):
 
 def harness():
     source = (ROOT / "src/kboot.c").read_text()
+    board = between((ROOT / "src/kboot_t6031.c").read_text(),
+                    "bool t6031_board(const void *dt)\n{", "\n}\n")
     tables = between(source, "struct m3_default_board {", '#define M3_DEFAULTS_SWITCH "aurora,m3-defaults"\n')
     lookup = between(source, "static const char *kboot_chosen_param(const char *name)\n{", "\n}\n")
     drop = between(source, "static void dt_drop_m3_defaults(void)\n{", "\n}\n")
@@ -44,8 +46,13 @@ static void *test_calloc(size_t n, size_t size)
     return calloc(n, size);
 }
 #define calloc test_calloc
+#define T6031 0x6031
+static int chip_id = T6031;
+static bool adt_handoff;
+static unsigned image_checks;
+static bool t6031_gpu_uses_adt(void) { image_checks++; return adt_handoff; }
 void kboot_delete_chosen(const char *name);
-''' + setter + "\n" + deleter + "\n" + tables + lookup + "\n" + drop + "\n" + drop_graphics + "\n" +
+''' + board + setter + "\n" + deleter + "\n" + tables + lookup + "\n" + drop + "\n" + drop_graphics + "\n" +
         definition(source, "dt_set_m3_defaults") + r'''
 /* the same write as dt_set_chosen(): value plus its NUL */
 static void write_chosen(void)
@@ -629,7 +636,7 @@ def test_the_j516c_defaults_are_the_switches_the_t6031_entries_read():
     assert '"apple,j516c"' in boards
     assert '"apple,j514c"' not in boards
     assert "#ifdef" not in boards
-    # every other T6031 board (the J514C): the display default only, no board list
+    # display fallback until the loaded image selects the ADT handoff
     assert "m3_max_j514c_boards" not in kboot
     assert 'm3_max_display_switches[] = {"aurora,t6031-dcp", NULL};' in kboot
     assert '{"apple,t6031", NULL, m3_max_display_switches, false, m3_max_graphics},' in kboot
@@ -651,12 +658,11 @@ def test_the_j516c_defaults_are_the_switches_the_t6031_entries_read():
 
 
 def test_the_defaults_path_only_edits_the_chosen_table():
-    """No reboot, persistence or second-boot step: the helpers only read the device tree's root
-    compatible and edit the chosen table"""
+    """The board and image checks are read-only. Only the chosen table changes."""
     source = (ROOT / "src/kboot.c").read_text()
     allowed = {"dt_drop_m3_defaults", "dt_drop_m3_graphics", "kboot_chosen_param",
                "kboot_set_chosen", "kboot_delete_chosen", "fdt_node_check_compatible", "fdt_getprop",
-               "printf",
+               "printf", "t6031_board", "t6031_gpu_uses_adt",
                "strcmp", "strncmp", "strlen", "sizeof", "while", "for", "if"}
     for name, signature in (("dt_set_m3_defaults", "static int dt_set_m3_defaults(void)\n{"),
                             ("dt_drop_m3_defaults", "static void dt_drop_m3_defaults(void)\n{"),
@@ -675,6 +681,19 @@ def test_j514c_normal_build_keeps_exact_board_soc_and_owner_optout(tmp_path):
     main = r'''
 int main(void) {
     RESET(J514C); assert(!run()); expect_only(max, 1);
+    assert(image_checks == 1);
+    adt_handoff = true;
+    TREE(J514C); assert(!run()); expect_only(max, N(max)); assert(defaults() == 2);
+    adt_handoff = false;
+    TREE(J514C); assert(!run()); expect_only(max, 1);  /* no stale GPU default */
+    assert(image_checks == 3);
+    adt_handoff = true;
+    chip_id = 0;
+    RESET(J514C); assert(!run()); expect_only(max, 1);
+    chip_id = T6031;
+    RESET("apple,unknown\0apple,t6031"); assert(!run()); expect_only(max, 1);
+    RESET(J514C); assert(!kboot_set_chosen("aurora,t6031-gpu", "bad"));
+    assert(!run()); assert(!armed("aurora,t6031-gpu"));
     RESET(J516C); assert(!run()); expect_only(max, N(max));
     RESET(J514M); assert(!run()); expect_only(max14, 1);
     RESET(J516M); assert(!run()); expect_only(max14, 1);
@@ -694,6 +713,11 @@ int main(void) {
     assert(!run()); assert(!present("aurora,t6031-gpu"));
     assert(!present("aurora,t6031-dcp"));
     RESET(J514C); chosen_lost = true; assert(!run()); expect_none();
+    assert(image_checks == 3);  /* no preflight on other boards, overrides or loss */
+    RESET(J514C); fill(MAX_CHOSEN_PARAMS - 1);
+    assert(!run()); expect_none(); assert(entries() == MAX_CHOSEN_PARAMS - 1);
+    RESET(J514C); calloc_fail_in = 2;  /* allocation of the second default fails */
+    assert(!run()); expect_none(); assert(entries() == 0);
     return 0;
 }
 '''
