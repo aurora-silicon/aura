@@ -88,6 +88,7 @@ static size_t mcc_carveout_count;
 
 /* heapblock */
 static void *heap_base;
+static void *heap_limit;
 static uintptr_t heapblock_high_water(void) { return (uintptr_t)heap_base; }
 ''' + "%(raise_base)s" + r'''
 
