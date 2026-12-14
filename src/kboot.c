@@ -12587,9 +12587,10 @@ static int dt_disable_aop(const char *path)
  * __OS_LOG) and the DAPF windows, then program the DAPF. The board does not
  * matter, only the tree's request, the halted AOP and the ADT's segments and
  * DAPF instance; the J713, J604 and J773g (whose headphone jack and speaker
- * run on the AOP) all state the same contract. Without all of it the firmware
- * cannot run, so on any failure the AOP is disabled, as it is when the tree
- * enables the AOP without asking for the handoff.
+ * run on the AOP) all state the same contract. If the AOP is running or its
+ * CPU state cannot be read, disabling the node cannot make unreserved firmware
+ * memory safe, so refuse the boot; when the AOP is halted, any handoff failure
+ * disables it, as when the tree enables the AOP without asking for the handoff.
  */
 static int dt_set_t8132_aop(const char *path)
 {
@@ -12603,16 +12604,12 @@ static int dt_set_t8132_aop(const char *path)
     }
 
     asc_dev_t *asc = asc_init("/arm-io/aop");
-    if (!asc) {
-        why = "its ASC is unavailable";
-        goto disable;
-    }
+    if (!asc)
+        bail("FDT: %s: AOP firmware segments not reserved and its CPU state is unknown\n", path);
     bool running = asc_cpu_running(asc);
     asc_free(asc);
-    if (running) {
-        why = "its CPU is running";
-        goto disable;
-    }
+    if (running)
+        bail("FDT: %s: AOP firmware segments not reserved while the AOP runs from them\n", path);
 
     t8132_aop_path = path;
     int ret = dt_display_transaction(dt_set_t8132_aop_one, 0);

@@ -90,8 +90,14 @@ int main(void)
         assert(touched == 4 && dapf_writes == 1 && reserved == 2);
         assert(fdt_path_offset(dt, "/reserved-memory/asc-firmware@1") >= 0);
         assert(fdt_path_offset(dt, "/reserved-memory/asc-mmio@2") >= 0);
-        /* 1: no ASC. 2: segments. 3: windows. 4: the DAPF write itself, which comes last. */
-        for (int f = 1; f <= 4; f++) {
+        /* 1: no ASC (CPU state unknown -> refuse). 2: segments. 3: windows. 4: DAPF write. */
+        tree(boards[i], true);
+        fail = 1;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0);
+        assert(touched == 1 && !dapf_writes);
+        assert(fdt_path_offset(dt, "/reserved-memory/asc-firmware@1") < 0);
+        assert(fdt_path_offset(dt, "/reserved-memory/asc-mmio@2") < 0);
+        for (int f = 2; f <= 4; f++) {
             tree(boards[i], true);
             fail = f;
             assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "fail"));
@@ -100,9 +106,23 @@ int main(void)
             assert(fdt_path_offset(dt, "/reserved-memory/asc-firmware@1") < 0);
             assert(fdt_path_offset(dt, "/reserved-memory/asc-mmio@2") < 0);
         }
+        /* Running AOP: disabling its node does not stop it -> refuse even on a packed FDT. */
         tree(boards[i], true);
         running = true;
-        assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "fail") && touched == 1);
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes);
+        tree(boards[i], true);
+        assert(!fdt_pack(dt));
+        running = true;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes);
+        tree(boards[i], true);
+        assert(!fdt_pack(dt));
+        fail = 1;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes);
+        /* Packed FDT with halted AOP whose reservation fails: still disables in place safely. */
+        tree(boards[i], true);
+        assert(!fdt_pack(dt));
+        fail = 2;
+        assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "fail") && !dapf_writes);
         /* Not requested: the AOP is disabled, nothing is reserved and no hardware is touched.
          * The tree is byte for byte the input with only that status changed, in place. */
         tree(boards[i], false);

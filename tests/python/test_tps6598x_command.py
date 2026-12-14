@@ -164,6 +164,100 @@ def test_reset_wait_fails_when_gaid_is_rejected(tmp_path):
     assert reads == [0x08]
 
 
+def test_reset_wait_revalidates_cmd1_after_transient_read_error(tmp_path):
+    """A single failed CMD1 read must not skip CMD1 on later polls and accept
+    stale APP while the controller subsequently reports !CMD or still holds Gaid."""
+    lib = command_lib(tmp_path)
+
+    for cmd1_after, expected_rc in [(b"!CMD", -1), (b"Gaid", -2)]:
+        clock = [0]
+        calls = [0]
+        reads = []
+
+        def read(ctx, reg, data, length, cmd1_after=cmd1_after):
+            reads.append(reg)
+            calls[0] += 1
+            if calls[0] == 1:
+                return -1
+            value = cmd1_after if reg == 0x08 else b"APP "
+            ctypes.memmove(data, value, 4)
+            return length
+
+        def delay(ctx, usec):
+            clock[0] += usec // 1000
+
+        ops = Ops(WRITE(lambda ctx, reg, data, length: length), READ(read),
+                  NOW(lambda ctx: clock[0]), DELAY(delay), WAKE(lambda ctx: 0))
+        mode = ctypes.c_uint32()
+        assert lib.tps6598x_reset_wait_execute(ctypes.byref(ops), None,
+                                               ctypes.byref(mode)) == expected_rc
+        assert mode.value == 0
+        assert 0x03 not in reads
+
+
+def test_reset_wait_clears_transient_down_when_gaid_still_present(tmp_path):
+    """A transient CMD1 transport glitch followed by Gaid proves the old
+    firmware is still running; once CMD1 later clears, a stale APP must not
+    pass immediately as if the controller had gone down."""
+    lib = command_lib(tmp_path)
+    clock = [0]
+    cmd1_seq = [None, b"Gaid", b"\0\0\0\0"]
+    mode_seq = [b"APP ", b"BOOT", b"APP "]
+
+    def read(ctx, reg, data, length):
+        if reg == 0x08:
+            val = cmd1_seq.pop(0) if len(cmd1_seq) > 1 else cmd1_seq[0]
+            if val is None:
+                return -1
+        else:
+            val = mode_seq.pop(0) if len(mode_seq) > 1 else mode_seq[0]
+        ctypes.memmove(data, val, 4)
+        return length
+
+    def delay(ctx, usec):
+        clock[0] += usec // 1000
+
+    ops = Ops(WRITE(lambda ctx, reg, data, length: length), READ(read),
+              NOW(lambda ctx: clock[0]), DELAY(delay), WAKE(lambda ctx: 0))
+    mode = ctypes.c_uint32()
+    assert lib.tps6598x_reset_wait_execute(ctypes.byref(ops), None,
+                                           ctypes.byref(mode)) == 0
+    assert mode.value == int.from_bytes(b"APP ", "little")
+    # Poll 0: transient CMD1 error; Poll 1: Gaid (clears went_down);
+    # Poll 2: CMD1=0 + stale APP (rejected); Poll 3: BOOT; Poll 4: APP.
+    assert clock[0] == 40
+
+
+def test_reset_wait_enforces_deadline_after_slow_mode_read(tmp_path):
+    """A MODE read that completes past the 2000 ms deadline must time out
+    rather than return success."""
+    lib = command_lib(tmp_path)
+    clock = [0]
+    poll = [0]
+
+    def read(ctx, reg, data, length):
+        if reg == 0x08:
+            ctypes.memmove(data, b"\0\0\0\0", 4)
+            return length
+        poll[0] += 1
+        if poll[0] == 1:
+            ctypes.memmove(data, b"BOOT", 4)
+        else:
+            clock[0] = 2005
+            ctypes.memmove(data, b"APP ", 4)
+        return length
+
+    def delay(ctx, usec):
+        clock[0] += usec // 1000
+
+    ops = Ops(WRITE(lambda ctx, reg, data, length: length), READ(read),
+              NOW(lambda ctx: clock[0]), DELAY(delay), WAKE(lambda ctx: 0))
+    mode = ctypes.c_uint32()
+    assert lib.tps6598x_reset_wait_execute(ctypes.byref(ops), None,
+                                           ctypes.byref(mode)) == -2
+    assert clock[0] == 2005
+
+
 def test_stuck_register_selection_uses_whole_command_deadline(tmp_path):
     lib = command_lib(tmp_path)
     clock = [0]

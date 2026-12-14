@@ -53,8 +53,8 @@ transport_error:
  * Wait for the controller to come back after Gaid was written to CMD1. Gaid
  * never completes like other commands: the controller resets, which clears
  * CMD1, and then boots its application firmware. So first see CMD1 lose Gaid
- * (or the transport drop while the controller is in reset), then wait for
- * MODE to read APP/APP1. A MODE read before CMD1 lost Gaid could still be
+ * (re-reading CMD1 after any transient transport error before trusting MODE),
+ * then wait for MODE to read APP/APP1. A MODE read before CMD1 lost Gaid could still be
  * the old firmware and does not count. CMD1 may clear before the controller
  * goes down, so APP/APP1 counts only once the reset was seen in the
  * transport (a failed read) or in MODE (anything but APP/APP1), or once
@@ -76,26 +76,39 @@ int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ct
     bool went_down = false;
     *mode = 0;
     for (;;) {
+        if (ops->now_ms(ctx) - start >= TPS6598X_RESET_READY_MS)
+            return TPS6598X_COMMAND_TIMEOUT;
+
         u8 bytes[4];
         bool transport_ok = true;
 
         if (!reset_seen) {
-            if (ops->read(ctx, TPS_REG_CMD1, bytes, sizeof(bytes)) != sizeof(bytes))
+            if (ops->read(ctx, TPS_REG_CMD1, bytes, sizeof(bytes)) != sizeof(bytes)) {
                 transport_ok = false;
-            u32 cmd = transport_ok ? TPS6598X_TAG(bytes[0], bytes[1], bytes[2], bytes[3]) : 0;
-            /* The controller rejected Gaid: it never resets, and MODE still reads the old APP. */
-            if (cmd == TPS_CMD_INVALID)
-                return -1;
-            if (!transport_ok || cmd != TPS_CMD_GAID)
-                reset_seen = true;
+            } else {
+                u32 cmd = TPS6598X_TAG(bytes[0], bytes[1], bytes[2], bytes[3]);
+                /* The controller rejected Gaid: it never resets, and MODE still reads the old APP.
+                 */
+                if (cmd == TPS_CMD_INVALID)
+                    return -1;
+                if (cmd != TPS_CMD_GAID)
+                    reset_seen = true;
+                else
+                    went_down = false;
+            }
         }
         if (reset_seen && transport_ok) {
+            if (ops->now_ms(ctx) - start >= TPS6598X_RESET_READY_MS)
+                return TPS6598X_COMMAND_TIMEOUT;
             if (ops->read(ctx, TPS_REG_MODE, bytes, sizeof(bytes)) == sizeof(bytes)) {
                 *mode = TPS6598X_TAG(bytes[0], bytes[1], bytes[2], bytes[3]);
+                u64 elapsed = ops->now_ms(ctx) - start;
+                if (elapsed >= TPS6598X_RESET_READY_MS)
+                    return TPS6598X_COMMAND_TIMEOUT;
                 bool app = *mode == TPS6598X_MODE_APP || *mode == TPS6598X_MODE_APP1;
                 if (app && went_down)
                     return 0;
-                if (app && ops->now_ms(ctx) - start >= TPS6598X_RESET_SETTLE_MS)
+                if (app && elapsed >= TPS6598X_RESET_SETTLE_MS)
                     return TPS6598X_RESET_SETTLED;
                 if (!app)
                     went_down = true;
