@@ -14,6 +14,9 @@ Verifies:
 - Out-of-bounds disp0 pages (outside both firmware segments and /vram) or a zero-sized /vram
   refuse the internal handoff cleanly and fall back to external-only display enablement.
 - Panel T6041 Macs (J616c) still refuse an ADT whose DCP segments omit /vram.
+- A panel-less M4 Pro (J773s) whose live ADT has no /arm-io/dcp and no /arm-io/disp0, only the
+  external processors, gets those handed over and the display subsystem enabled, while the display
+  DART the ADT does not have stays disabled and no MMIO is written.
 """
 
 import pytest
@@ -27,6 +30,8 @@ REASONS = {
     "j575c-sleep-host-bad-disp-pa": "outside the firmware segments",
     "j575c-sleep-host-zero-vram": "outside the firmware segments",
     "j616c-no-vram": "no dcp segment is /vram",
+    "j773s-dcpext-only": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-repeat": "display subsystem enabled for the external processors",
 }
 
 

@@ -347,7 +347,7 @@ static void ic_ivau_range(void *p, size_t n) { (void)p; (void)n; }
 #undef _base
 
 static char *vars[] = {
-    "chosen.asahi,efi-system-partition=befb6483-aac4-4ea1-8bc3-7e1f675e5429",
+    "chosen.aurora,efi-system-partition=befb6483-aac4-4ea1-8bc3-7e1f675e5429",
     "nvme.adopt=live-rtkit-v1",
 };
 #define NVARS (sizeof(vars) / sizeof(vars[0]))
@@ -1111,7 +1111,7 @@ int main(void)
     big_image_runs_from_stage1_base(11426016);
     big_image_runs_from_stage1_base(11413326);
     /* The largest image whose copy still ends below the RO range is unchanged ... */
-    size_t largest = RO_OFF - HOME_OFF - 4 - 96;
+    size_t largest = RO_OFF - HOME_OFF - 4 - 97;
     fitting_image_is_unchanged(largest, true);
     /* ... and one byte more is staged for a run base */
     big_image_runs_from_stage1_base(largest + 1);

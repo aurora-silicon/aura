@@ -339,6 +339,125 @@ def test_make_bundle_no_exclave_cli():
     assert r.returncode == 0 and "--no-exclave" in r.stdout, r.stdout
 
 
+def test_stage2_macos_aurora_and_legacy_scripts():
+    partuuid = "11111111-2222-3333-4444-555555555555"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # Stub findmnt and diskutil so install_esp.sh runs on a host temp dir on both
+        # Linux and macOS without needing a mounted vfat partition.
+        bindir = root / "bin"
+        bindir.mkdir()
+        fake_findmnt = bindir / "findmnt"
+        fake_findmnt.write_text("#!/bin/sh\nif [ \"$3\" = FSTYPE ]; then echo vfat; fi\n")
+        fake_findmnt.chmod(0o755)
+        fake_diskutil = bindir / "diskutil"
+        fake_diskutil.write_text(f"#!/bin/sh\necho '   Partition UUID: {partuuid.upper()}'\n")
+        fake_diskutil.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+
+        bundle = esp_macos.Bundle(
+            manifest="aura-macos-esp 2\nend\n",
+            files={"manifest.txt": b"aura-macos-esp 2\nend\n", "sptm.bin": b"SPTM"},
+        )
+        src = root / "src"
+        s2_path = esp_macos.write_staging(bundle, b"AURA-STAGE2", src, partuuid=partuuid)
+        assert s2_path == src / "aurora/stage2-macos.bin"
+        assert "../../aurora/stage2-macos.bin" in (src / "aurora/macos/SHA256SUMS").read_text()
+
+        # 1. Clean ESP install writes aurora/stage2-macos.bin and arms it.
+        esp1 = root / "esp1"
+        esp1.mkdir()
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp1), "--partuuid", partuuid, str(src)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "aurora/stage2-macos.bin").read_bytes() == s2_path.read_bytes()
+        assert not (esp1 / "m1n1/stage2-macos.bin").exists()
+
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/arm_trial.sh"), "--esp", str(esp1)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "aura-try").read_text() == "armed\naurora/stage2-macos.bin\n"
+
+        # 2. Existing legacy ESP: install_esp.sh also refreshes legacy m1n1/stage2-macos.bin.
+        esp2 = root / "esp2"
+        (esp2 / "m1n1").mkdir(parents=True)
+        (esp2 / "m1n1/stage2-macos.bin").write_bytes(b"OLD-LEGACY-STAGE2")
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp2), "--partuuid", partuuid, str(src)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp2 / "aurora/stage2-macos.bin").read_bytes() == s2_path.read_bytes()
+        assert (esp2 / "m1n1/stage2-macos.bin").read_bytes() == s2_path.read_bytes()
+
+        # 3. Legacy-only ESP still arms m1n1/stage2-macos.bin and accepts legacy staging trees.
+        legacy_src = root / "legacy-src"
+        (legacy_src / "aurora/macos").mkdir(parents=True)
+        (legacy_src / "m1n1").mkdir(parents=True)
+        for name, data in bundle.files.items():
+            (legacy_src / "aurora/macos" / name).write_bytes(data)
+        s2_bytes = s2_path.read_bytes()
+        (legacy_src / "m1n1/stage2-macos.bin").write_bytes(s2_bytes)
+        (legacy_src / "aurora/macos/SHA256SUMS").write_text(
+            esp_macos.sha256sums(dict(bundle.files))
+            + f"{esp_macos._sha(s2_bytes)}  ../../m1n1/stage2-macos.bin\n"
+        )
+        esp3 = root / "esp3"
+        esp3.mkdir()
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp3), "--partuuid", partuuid, str(legacy_src)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp3 / "m1n1/stage2-macos.bin").read_bytes() == s2_bytes
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/arm_trial.sh"), "--esp", str(esp3)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp3 / "aura-try").read_text() == "armed\nm1n1/stage2-macos.bin\n"
+
+        # 4. Installing a legacy staging tree with a new manifest onto an ESP that already has
+        #    aurora/stage2-macos.bin refreshes aurora/stage2-macos.bin so arm_trial.sh stays in sync.
+        bundle2 = esp_macos.Bundle(
+            manifest="aura-macos-esp 2\nbuild 26B123\nend\n",
+            files={"manifest.txt": b"aura-macos-esp 2\nbuild 26B123\nend\n", "sptm.bin": b"SPTM2"},
+        )
+        legacy_src2 = root / "legacy-src2"
+        (legacy_src2 / "aurora/macos").mkdir(parents=True)
+        (legacy_src2 / "m1n1").mkdir(parents=True)
+        for name, data in bundle2.files.items():
+            (legacy_src2 / "aurora/macos" / name).write_bytes(data)
+        s2_bytes2 = b"AURA-STAGE2-V2" + bundle2.config_line(partuuid).encode()
+        (legacy_src2 / "m1n1/stage2-macos.bin").write_bytes(s2_bytes2)
+        (legacy_src2 / "aurora/macos/SHA256SUMS").write_text(
+            esp_macos.sha256sums(dict(bundle2.files))
+            + f"{esp_macos._sha(s2_bytes2)}  ../../m1n1/stage2-macos.bin\n"
+        )
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/install_esp.sh"),
+             "--esp", str(esp1), "--partuuid", partuuid, str(legacy_src2)],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "m1n1/stage2-macos.bin").read_bytes() == s2_bytes2
+        assert (esp1 / "aurora/stage2-macos.bin").read_bytes() == s2_bytes2
+        r = subprocess.run(
+            ["sh", str(REPO / "tools/esp-macos/arm_trial.sh"), "--esp", str(esp1)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert (esp1 / "aura-try").read_text() == "armed\naurora/stage2-macos.bin\n"
+        assert bundle2.manifest_sha.encode() in (esp1 / "aurora/stage2-macos.bin").read_bytes()
+
+
 def test_real_plan_matches_python():
     real = _real()
     if not real:

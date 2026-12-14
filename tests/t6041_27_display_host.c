@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Host integration test for the T6041 (J616c/J614c) macOS 27.2 (26B123) internal and external
- * display handoff.
+ * Host integration test for the T6041 display block (M4 Max J616c/J614c, M4 Pro J616s) on macOS
+ * 27.2 (26B123) and 27.2.1 (26B131): internal and external display handoff.
  *
  * Reuses the production kboot_display_handoff.c + libfdt harness and synthetic DART/PMGR world
  * from t6041_display_host.c without touching hardware or embedding Apple firmware bytes.
@@ -10,10 +10,10 @@
 #include "t6041_display_host.c"
 #undef main
 
-#define UUID27            "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
-#define WRONG_UUID_26B131 "71F140DC-F18D-31B3-9772-537A5CC8400D"
-#define EXT2              0x606e00000ULL
-#define EXT_DART2         0x606340000ULL
+#define UUID27        "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
+#define UUID27_26B131 "71F140DC-F18D-31B3-9772-537A5CC8400D"
+#define EXT2          0x606e00000ULL
+#define EXT_DART2     0x606340000ULL
 
 static u64 ext27_base(int which)
 {
@@ -110,7 +110,8 @@ static void add_static_disp0_clock(void *dt)
     OK(fdt_setprop_u32(dt, alias_node(dt, "dcp"), "clocks", 50));
 }
 
-static void check_clocks_27(const void *dt, u32 want_id0, u32 want_hz0, u32 want_id1, u32 want_hz1)
+static void check_clocks_27(const void *dt, u32 want_id0, u32 want_hz0, u32 want_id1, u32 want_hz1,
+                            const char *want_uuid)
 {
     int dcp = alias_node(dt, "dcp"), len = 0;
     const fdt32_t *ids = fdt_getprop(dt, dcp, "apple,clock-ids", &len);
@@ -132,12 +133,12 @@ static void check_clocks_27(const void *dt, u32 want_id0, u32 want_hz0, u32 want
     }
     check(valid, "published: fixed-clock providers match indexed clock-frequencies");
     const char *uuid = fdt_getprop(dt, dcp, "apple,firmware-uuid", NULL);
-    check(uuid && !strcmp(uuid, UUID27), "published: exact 26B123 firmware UUID");
+    check(uuid && !strcmp(uuid, want_uuid), "published: exact 27.2 firmware UUID");
     int fb = fdt_stringlist_search(dt, dcp, "memory-region-names", "framebuffer");
     check(fb >= 0 && region_at(dt, dcp, fb) >= 0, "published: DCP framebuffer memory-region");
 }
 
-static void check_ext_27(const void *dt, int which, bool want)
+static void check_ext_27(const void *dt, int which, bool want, const char *want_uuid)
 {
     char path[40], ph_name[24];
     int len = 0;
@@ -166,8 +167,8 @@ static void check_ext_27(const void *dt, int which, bool want)
 
     check(u32s_are(dt, ext, "apple,firmware-version", want_ver, 3) &&
               u32s_are(dt, ext, "apple,firmware-compat", want_ver, 3) && euuid &&
-              !strcmp(euuid, UUID27) && cids && len == 0,
-          "dcpext%d handed off on 27.2 with 26B123 UUID and empty apple,clock-ids", which);
+              !strcmp(euuid, want_uuid) && cids && len == 0,
+          "dcpext%d handed off on 27.2 with matching UUID and empty apple,clock-ids", which);
     snprintf(ph_name, sizeof(ph_name), "dcpext%d-text", which);
     check(fdt_subnode_offset(dt, fdt_path_offset(dt, "/reserved-memory"), ph_name) < 0,
           "dcpext%d text placeholder replaced by shared panel text", which);
@@ -187,7 +188,10 @@ int main(int argc, char **argv)
     world_j616s(&opts);
     chip_id = T6041;
     os_firmware = (struct fw_version_info){V27_2, "27.2", {27, 2, 0}, 3, "mBoot-20457.41.3"};
-    prop_str("/arm-io/dcp/iop-dcp-nub", "uuid", UUID27);
+    bool is_26b131 = is(s, "publish-26b131") || is(s, "external-uuid-mismatch-26b131") ||
+                     is(s, "stage1-refuse-26b131");
+    const char *want_uuid = is_26b131 ? UUID27_26B131 : UUID27;
+    prop_str("/arm-io/dcp/iop-dcp-nub", "uuid", want_uuid);
     u32 want_id0 = is(s, "alternate-clock-ids") ? 390 : 376;
     u32 want_hz0 = is(s, "alternate-clock-ids") ? 650000000u : 700000000u;
     u32 want_id1 = is(s, "alternate-clock-ids") ? 488 : 460;
@@ -202,17 +206,21 @@ int main(int argc, char **argv)
 
     if (is(s, "publish-static-clock") || is(s, "desktop26-preserved"))
         add_static_disp0_clock(dt);
-    if (is(s, "external-handoff") || is(s, "external-uuid-mismatch") ||
-        is(s, "wrong-uuid-26b131") || is(s, "j614c-publish")) {
+    if (is(s, "external-handoff") || is(s, "external-uuid-mismatch") || is(s, "j614c-publish") ||
+        is(s, "publish-26b131") || is(s, "external-uuid-mismatch-26b131")) {
         for (int i = 0; i < 3; i++) {
             char nub[96];
             build_ext27(dt, i);
             world_ext27(i);
             snprintf(nub, sizeof(nub), "/arm-io/dcpext%d/iop-dcpext%d-nub", i, i);
             if (is(s, "external-uuid-mismatch") && i == 1)
-                prop_str(nub, "uuid", WRONG_UUID_26B131);
-            else if (!(is(s, "external-uuid-mismatch") && i == 2))
+                prop_str(nub, "uuid", UUID27_26B131);
+            else if (is(s, "external-uuid-mismatch-26b131") && i == 1)
                 prop_str(nub, "uuid", UUID27);
+            else if (!((is(s, "external-uuid-mismatch") ||
+                        is(s, "external-uuid-mismatch-26b131")) &&
+                       i == 2))
+                prop_str(nub, "uuid", want_uuid);
         }
     }
     if (is(s, "wrong-chip") || is(s, "t6040-j616s-27"))
@@ -226,8 +234,6 @@ int main(int argc, char **argv)
     }
     if (is(s, "wrong-uuid"))
         prop_str("/arm-io/dcp/iop-dcp-nub", "uuid", DCP_UUID);
-    if (is(s, "wrong-uuid-26b131"))
-        prop_str("/arm-io/dcp/iop-dcp-nub", "uuid", WRONG_UUID_26B131);
     if (is(s, "missing-nub"))
         node_drop("/arm-io/dcp/iop-dcp-nub");
     if (is(s, "no-display-dt"))
@@ -284,22 +290,23 @@ int main(int argc, char **argv)
     check(dt_set_display_handoff(dt) == 0, "dt_set_display_handoff() returns 0");
     check(exc_count == 0, "no MMIO fault");
 
-    if (is(s, "publish") || is(s, "j614c-publish") || is(s, "alternate-clock-ids") ||
-        is(s, "publish-static-clock") || is(s, "external-handoff") ||
-        is(s, "external-uuid-mismatch") || is(s, "repeat")) {
+    if (is(s, "publish") || is(s, "publish-26b131") || is(s, "j614c-publish") ||
+        is(s, "alternate-clock-ids") || is(s, "publish-static-clock") ||
+        is(s, "external-handoff") || is(s, "external-uuid-mismatch") ||
+        is(s, "external-uuid-mismatch-26b131") || is(s, "repeat") || is(s, "t6040-j616s-27")) {
         contract_check(dt);
         oslog_check(dt, true);
-        check_clocks_27(dt, want_id0, want_hz0, want_id1, want_hz1);
+        check_clocks_27(dt, want_id0, want_hz0, want_id1, want_hz1, want_uuid);
         check(mmio_writes == 1 && last_write == DART_DCP + 0x200,
               "the only MMIO write is the dart-dcp lock");
-        if (is(s, "external-handoff") || is(s, "j614c-publish")) {
+        if (is(s, "external-handoff") || is(s, "j614c-publish") || is(s, "publish-26b131")) {
             for (int i = 0; i < 3; i++)
-                check_ext_27(dt, i, true);
+                check_ext_27(dt, i, true, want_uuid);
         }
-        if (is(s, "external-uuid-mismatch")) {
-            check_ext_27(dt, 0, true);
-            check_ext_27(dt, 1, false);
-            check_ext_27(dt, 2, false);
+        if (is(s, "external-uuid-mismatch") || is(s, "external-uuid-mismatch-26b131")) {
+            check_ext_27(dt, 0, true, want_uuid);
+            check_ext_27(dt, 1, false, want_uuid);
+            check_ext_27(dt, 2, false, want_uuid);
         }
         if (is(s, "repeat")) {
             static u8 first[DT_SIZE];

@@ -15,13 +15,18 @@ enum ctxr_range {
 };
 
 /*
- * An armed range as [start, end), or false if it reads as empty, or can't be read here.
+ * An armed range as [start, end), or false if its bounds read as empty or invalid, cannot be read
+ * here, or (for CTXR_A to CTXR_D) its cluster control register ACC_CTXR_*_CTL_EL2 reads with no
+ * policy bits set below lock bits [63:62]. If reading ACC_CTXR_*_CTL_EL2 faults after valid bounds
+ * were read, the range fails safe as armed.
  * Kept out of line: inlined copies cost Stage 1 room it doesn't have.
  */
 __attribute__((noinline)) bool ctxr_range(enum ctxr_range range, u64 *start, u64 *end);
 /* Secondaries can't execute outside the armed CTXR windows at EL2. Asks a secondary, once a boot.
  */
 bool ctxr_exec_confined(void);
+/* Whether this chip is expected to boot with a CTXR execute window (data/execute-window.json). */
+bool ctxr_exec_expected(void);
 /* The physical window the OS runs in at EL2, false if there is none to use. */
 bool ctxr_exec_window(u64 *base, u64 *size);
 /*

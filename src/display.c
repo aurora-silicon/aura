@@ -20,6 +20,8 @@
 #include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
+#ifndef NO_DISPLAY
+
 #define DISPLAY_STATUS_DELAY         100
 #define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 100 : 20)
 
@@ -671,6 +673,16 @@ static int display_swap(u64 iova, u32 stride, u32 width, u32 height)
     return 0;
 }
 
+static int display_service_dcp(u32 usec)
+{
+    u64 deadline = timeout_calculate(usec);
+    do {
+        if (dcp_work(dcp) < 0)
+            return -1;
+    } while (get_ticks() < deadline);
+    return 0;
+}
+
 int display_configure(const char *config)
 {
     dcp_timing_mode_t want;
@@ -729,9 +741,13 @@ int display_configure(const char *config)
     int timing_cnt, color_cnt;
     int hpd = 0, retries = 0;
 
-    /* After boot DCP does not immediately report a connected display. Retry getting display
-     * information for 2 seconds.
+    /* Keep processing firmware requests between queries in ESP Stage 2. Link training can
+     * require the AP to service DPTX callbacks before the firmware reports a mode.
+     * Stage 1 keeps the existing mdelay() wait unchanged.
      */
+#ifdef ESP_STAGE2
+    u64 status_start = get_ticks();
+#endif
     while (retries++ < (DISPLAY_STATUS_RETRIES(display_is_dptx))) {
         dcp_work(dcp);
         hpd = dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt);
@@ -740,10 +756,23 @@ int display_configure(const char *config)
         ret = hpd < 0 ? hpd : 0;
         if (hpd > 0 && timing_cnt && color_cnt)
             break;
+#ifdef ESP_STAGE2
+        if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx) &&
+            display_service_dcp(DISPLAY_STATUS_DELAY * 1000) < 0) {
+            printf("display: failed to service DCP during status wait\n");
+            return 0;
+        }
+#else
         if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
             mdelay(DISPLAY_STATUS_DELAY);
+#endif
     }
+#ifdef ESP_STAGE2
+    printf("display: waited %ld ms for display status\n",
+           ticks_to_msecs(get_ticks() - status_start));
+#else
     printf("display: waited %d ms for display status\n", (retries - 1) * DISPLAY_STATUS_DELAY);
+#endif
     if (ret < 0) {
         printf("display: failed to get display status\n");
         return 0;
@@ -946,16 +975,6 @@ int display_configure(const char *config)
     /* Published only now: the swap, the boot-args update and the temporary mapping are done */
     display_note_scanout();
     return 1;
-}
-
-static int display_t8152_work(u32 usec)
-{
-    u64 deadline = timeout_calculate(usec);
-    do {
-        if (dcp_work(dcp) < 0)
-            return -1;
-    } while (get_ticks() < deadline);
-    return 0;
 }
 
 static int display_init_t8152_hdmi(void)
@@ -1168,12 +1187,12 @@ static int display_init_t8152(void)
 
     /* Service firmware continuously while the qualified direct-DP route
      * trains. Host round trips and idle delays interrupt this exchange. */
-    if (display_t8152_work(8000000) < 0)
+    if (display_service_dcp(8000000) < 0)
         goto fail;
     int timing_cnt = 0, color_cnt = 0;
     if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) != 1 || !timing_cnt || !color_cnt)
         goto fail;
-    if (dcp_ib_set_power(iboot, true) < 0 || display_t8152_work(8000000) < 0)
+    if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
         goto fail;
 
     /* Start with the mode qualified for this route. Subsequent modesets use
@@ -1323,11 +1342,21 @@ int display_init(void)
         return 0;
     }
 
+    /* The M4 Pro/Max display block (ADT disp0 "disp0,t604x") without a panel (disp0 external:
+     * J575c, J773s): iBoot leaves the internal DCP running with no panel and a dummy framebuffer,
+     * and aura's DCP code has no interface for this block's firmware; the T6041 display handoff
+     * gives the external processors to the kernel as iBoot left them. Only ESP Stage 2 selects by
+     * the display block; the shipped Stage 1 keeps its J575c-only selection, so its framebuffer
+     * setup on other boards is unchanged. */
+#ifdef ESP_STAGE2
+    bool t604x_no_panel = display_is_external && adt_is_compatible(adt, node, "disp0,t604x");
+#else
+    bool t604x_no_panel = chip_id == T6041 && adt_is_compatible(adt, 0, "J575cAP");
+#endif
+
     if (chip_id == T8140 || chip_id == T8132 ||
         (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP")) ||
-        /* J575c: iBoot leaves the internal DCP running with no panel and a dummy framebuffer;
-         * the T6041 display handoff gives it to the kernel as iBoot left it. */
-        (chip_id == T6041 && adt_is_compatible(adt, 0, "J575cAP"))) {
+        t604x_no_panel) {
         printf("display: preserving inherited display (%ldx%ld)\n", cur_boot_args.video.width,
                cur_boot_args.video.height);
         return 0;
@@ -1602,3 +1631,140 @@ int display_shutdown(dcp_shutdown_mode mode)
      * keeps them on purpose. */
     return dcp_left_running() && !dcp_handed_on_live() ? -1 : 0;
 }
+
+#else /* NO_DISPLAY */
+
+bool display_is_external = false;
+struct boot_video display_second_video;
+
+bool display_inherited_live_heap(u64 *start)
+{
+    int chosen = adt_path_offset(adt, "/chosen");
+    u64 base;
+    if (chosen < 0 || ADT_GETPROP(adt, chosen, DISPLAY_LIVE_ADT_PROP, &base) != sizeof(base))
+        return false;
+    if (start)
+        *start = base;
+    return true;
+}
+
+int display_init(void)
+{
+    int node = adt_path_offset(adt, "/arm-io/disp0");
+    if (node < 0)
+        node = adt_path_offset(adt, "/arm-io/dispext4");
+
+    display_is_external = node >= 0 && adt_getprop(adt, node, "external", NULL) != NULL;
+
+    printf("display: NO_DISPLAY, keeping firmware framebuffer (%ldx%ld)\n",
+           cur_boot_args.video.width, cur_boot_args.video.height);
+    return 0;
+}
+
+int display_start_dcp(void)
+{
+    printf("display: NO_DISPLAY!\n");
+    return 0;
+}
+
+int display_configure(const char *config)
+{
+    UNUSED(config);
+    printf("display: skip configuration (NO_DISPLAY)\n");
+    return 0;
+}
+
+int display_configure_second(const char *config)
+{
+    UNUSED(config);
+    return 0;
+}
+
+bool display_second_attempted(void)
+{
+    return false;
+}
+
+int display_dcp_handoff_state(void)
+{
+    return -1;
+}
+
+u32 display_live_endpoints(const char *adt_path)
+{
+    UNUSED(adt_path);
+    return 0;
+}
+
+bool display_set_afk_live(const char *val)
+{
+    UNUSED(val);
+    return true;
+}
+
+char *display_afk_var(void)
+{
+    return NULL;
+}
+
+int display_shutdown(dcp_shutdown_mode mode)
+{
+    UNUSED(mode);
+    return 0;
+}
+
+const display_config_t *display_get_config(void)
+{
+    return NULL;
+}
+
+const char *display_scanout_dcp(void)
+{
+    return NULL;
+}
+
+bool display_dart_tables_inherited(void)
+{
+    return false;
+}
+
+bool display_needs_live_receiver(void)
+{
+    return display_inherited_live_heap(NULL);
+}
+
+int display_prepare_live_handoff(void)
+{
+    return 0;
+}
+
+bool display_handed_on_live(void)
+{
+    return false;
+}
+
+int display_live_rtkit_record(struct display_live_rtkit_record *rec)
+{
+    UNUSED(rec);
+    return -1;
+}
+
+const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+const struct rtkit_live_state *display_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+#endif /* NO_DISPLAY */

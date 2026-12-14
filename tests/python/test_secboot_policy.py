@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import pytest
 
 from host_compiler import host_cc
 
@@ -477,6 +478,143 @@ def test_an_enforcing_stage_hands_over_only_with_its_policy(tmp_path):
         got = "".join(l + "\n" for l in out.splitlines()
                       if l.split()[0] in ("room", "full", "ten"))
         assert got == want, (defines, earlier, out)
+
+
+SCAN = r"""
+/* Signed payloads, then what follows them; the scan as payload_run() walks it, one line a call. */
+static u8 buf[0x2000];
+static size_t tail(size_t at, const void *bytes, size_t len)
+{
+    memcpy(buf + at, bytes, len);
+    return at + len;
+}
+int main(int argc, char **argv)
+{
+    u32 size = 0x100;
+    u64 covered = 0x40;
+    memcpy(buf, "aura_sig", 8);
+    memcpy(buf + 8, &size, 4);
+    memcpy(buf + 12 + 24, &covered, 8);
+    size_t at = size + covered;
+    if (!strcmp(argv[1], "trailer")) {
+        /* The image trailer a Stage 1 older than it leaves in place, its lines after the footer. */
+        u32 record = 12 + 104;
+        u64 off = at;
+        memcpy(buf + at, "aura_sig", 8);
+        memcpy(buf + at + 8, &record, 4);
+        at = tail(at + record, &off, 8);
+        at = tail(at, "AURSIGT1", 8);
+    }
+    strcpy((char *)buf + at, argv[2]);
+    u8 *p;
+    verify_verdict = 0;
+    printf("payloads %d\n", secboot_check_payloads(buf, &p));
+    p += covered;
+    while (p && (p = secboot_payload_next(p)) && *p) {
+        u8 *nl = memchr(p, '\n', 256);
+        printf("handed %.*s\n", (int)(nl - p), p);
+        p = nl + 1;
+    }
+    printf("end %s\n", p ? "of the lines" : "at unsigned data");
+    return 0;
+}
+"""
+
+
+def scan(binary, case, lines):
+    out = subprocess.run([str(binary), case, lines], capture_output=True, text=True).stdout
+    return "".join(l + "\n" for l in out.splitlines()
+                   if l.split()[0] in ("payloads", "handed", "end"))
+
+
+def enforcing_scan(tmp_path):
+    (tmp_path / "own.pub").write_bytes(bytes(range(32)))
+    defines = ["CHAINLOADING", "ESP_STAGE2", "SECBOOT_ENFORCE"]
+    return build(tmp_path, "scan", defines, SCAN, key=tmp_path / "own.pub")
+
+
+def test_an_enforcing_stage_hands_on_the_loader_lines_after_its_signed_payloads(tmp_path):
+    binary = enforcing_scan(tmp_path)
+    # A post-M4 Stage 1 appends the SART it restarts ANS with; a stage that drove the display
+    # names the endpoints it left running. Without them the next stage loses its disk or panel.
+    lines = ("nvme.sart=0x1,0x2\nchainload=evil\ndcp.afk-live=dcp:1\nboot=evil\n"
+             "chosen.aurora,trial=1\n\x1f\x8b\x08")
+    assert scan(binary, "lines", lines) == (
+        "payloads 0\nhanded nvme.sart=0x1,0x2\nhanded dcp.afk-live=dcp:1\n"
+        "handed chosen.aurora,trial=1\nend at unsigned data\n")
+
+
+def test_an_enforcing_stage_reads_the_loader_lines_after_an_image_trailer(tmp_path):
+    binary = enforcing_scan(tmp_path)
+    # A Stage 1 older than the image trailer leaves it in place and appends its lines after it.
+    lines = ("chosen.asahi,efi-system-partition=ESP\nnvme.adopt=1\nchainload=evil\n"
+             "chosen.aurora,trial=1\n")
+    assert scan(binary, "trailer", lines) == (
+        "payloads 0\nhanded chosen.asahi,efi-system-partition=ESP\nhanded nvme.adopt=1\n"
+        "handed chosen.aurora,trial=1\nend of the lines\n")
+
+
+@pytest.mark.parametrize("esp_stage2", [True, False])
+def test_the_payload_scan_goes_on_after_an_image_trailer(tmp_path, esp_stage2):
+    """An ESP Stage 2 reads the lines after an image trailer; Stage 1 still stops there."""
+    payload = (ROOT / "src/payload.c").read_text()
+    consts = payload[payload.index("#define PAYLOAD_PREFIX_LEN"):
+                     payload.index("static const u8 initramfs_magic[]")]
+    record = payload[payload.index("static size_t payload_record("):]
+    record = record[:record.index("\n}\n") + 3]
+    branch = "payload_record(p, sig_magic, sizeof sig_magic))) {"
+    branch = payload[payload.index(branch) + len(branch):
+                     payload.index("} else if ((hdr = payload_record(p, initramfs_magic")]
+    test = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+CONSTS
+RECORD
+static void *sig_record(u8 *p)
+{
+    size_t hdr;
+    if ((hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
+BRANCH
+    }
+    return NULL;
+}
+int main(void)
+{
+    static u8 buf[0x400];
+    u32 size = 0x100;
+    memcpy(buf, "aura_sig", 8);
+    memcpy(buf + 8, &size, 4);
+    /* A payloads record: the payloads follow it. */
+    assert(sig_record(buf) == buf + size);
+    /* An image trailer: its offset and footer, then the lines a Stage 1 appended. */
+    size = 12 + 104;
+    memcpy(buf + 8, &size, 4);
+    u64 off = 0;
+    memcpy(buf + size, &off, 8);
+    memcpy(buf + size + 8, "AURSIGT1", 8);
+    strcpy((char *)buf + size + 16, "nvme.adopt=1\n");
+#ifdef ESP_STAGE2
+    assert(sig_record(buf) == buf + size + 16);
+#else
+    assert(sig_record(buf) == NULL);
+#endif
+    printf("ok\n");
+    return 0;
+}
+'''.replace("CONSTS", consts).replace("RECORD", record).replace("BRANCH", branch)
+    (tmp_path / "sig.c").write_text(test)
+    subprocess.run(host_cc() + ["-std=gnu11", "-w"] + (["-DESP_STAGE2"] if esp_stage2 else []) +
+                   [str(tmp_path / "sig.c"), "-o", str(tmp_path / "sig")], check=True)
+    out = run(tmp_path / "sig")
+    assert out.endswith("ok\n")
+    # aurora-secboot (stage2 sign) checks an ESP Stage 2 for this text.
+    marker = "Found an image trailer, reading the loader lines after it\n"
+    assert (marker in out) == esp_stage2
 
 
 def test_the_payload_scan_hands_chosen_lines_to_secboot():

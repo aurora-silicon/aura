@@ -14,7 +14,7 @@ def test_j616s_boot_firmware_detection(tmp_path):
     start = source.index("const struct fw_version_info fw_versions[")
     end = source.index("\n};", start) + len("\n};")
     table = source[start:end]
-    start = source.index("static void detect_firmware(")
+    start = source.index("enum fw_version firmware_os_components(")
     end = source.index("bool firmware_iboot_in_range(", start)
     detector = source[start:end]
     harness = """
@@ -31,6 +31,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #include "firmware.h"
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+struct fw_version_info os_firmware;
 """ + table + "\n" + detector + """
 int main(void)
 {
@@ -45,6 +46,15 @@ int main(void)
     detect_firmware(&info, "mBoot-18000.161.10");
     assert(info.version == V26_6_2);
     assert(V26_4 < V26_6 && V26_6 < V26_6_2);
+
+    /* 26.7 and 26.7.1 share an iBoot. Only the component version changes for ISP. */
+    detect_firmware(&os_firmware, "mBoot-18000.161.10.701.1");
+    assert(firmware_os_components() == V26_6_2);
+    assert(os_firmware.version == V26_7);
+
+    /* A longer numeric field is not a dotted suffix. */
+    detect_firmware(&os_firmware, "mBoot-18000.161.100.701.1");
+    assert(firmware_os_components() == V_UNKNOWN);
 
     detect_firmware(&info, "mBoot-18000.161.91");
     assert(info.version == V_UNKNOWN);

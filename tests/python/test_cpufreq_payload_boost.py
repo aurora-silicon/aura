@@ -160,7 +160,7 @@ int main(void)
     inherit(1, 2, 0); cpufreq_payload_boost(true); assert(calls == 1 && last_state == 6);
 
     /* T6040/T6041 and T8152 keep firmware's state: their tables hold none. */
-    const u32 kept[] = {T6040, T6041, T8152};
+    const u32 kept[] = {T8132, T6040, T6041, T8152};
     for (unsigned i = 0; i < ARRAY_SIZE(kept); i++) {
         machine(kept[i], false, true);
         inherit(1, 1, 0); inherit(2, 1, 0);
@@ -233,19 +233,25 @@ static int poll64(u64 addr, u64 mask, u64 target, u32 timeout)
 int main(void)
 {
     const struct cluster_t c = {"PCPU", 0x211e00000, true, 0, 0, 0};
-    reg = 1;
-    assert(!set_pstate(&c, 8) && writes == 1 && pstate_reg_to_pstate(reg) == 8);
-    /* Busy before the request: nothing is written. */
-    busy_before = true;
-    assert(set_pstate(&c, 1) == -1 && writes == 1);
-    busy_before = false;
-    /* A request the cluster does not take is reported. */
-    refuse = true;
-    assert(set_pstate(&c, 2) == -1 && writes == 2 && pstate_reg_to_pstate(reg) == 8);
-    refuse = false;
-    stuck = true;
-    assert(set_pstate(&c, 3) == -1);
-    puts("T8140 P-state request protocol passed");
+    const u32 chips[] = {T8132, T8140};
+    for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); i++) {
+        chip_id = chips[i];
+        writes = 0;
+        busy_before = stuck = refuse = false;
+        reg = 1;
+        assert(!set_pstate(&c, 8) && writes == 1 && pstate_reg_to_pstate(reg) == 8);
+        /* Busy before the request: nothing is written. */
+        busy_before = true;
+        assert(set_pstate(&c, 1) == -1 && writes == 1);
+        busy_before = false;
+        /* A request the cluster does not take is reported. */
+        refuse = true;
+        assert(set_pstate(&c, 2) == -1 && writes == 2 && pstate_reg_to_pstate(reg) == 8);
+        refuse = false;
+        stuck = true;
+        assert(set_pstate(&c, 3) == -1);
+    }
+    puts("T8132/T8140 P-state request protocol passed");
     return 0;
 }
 '''

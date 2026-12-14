@@ -50,6 +50,9 @@ BOARDS = {
                  text=0x80093C000, data=0x800BE8000, text_sz=0xD8000, data_sz=0x614000,
                  data_iova=0x8000D8000, phys_base=0x802000000, sibling=0, nub_preload=0,
                  dram=0x800000000, optional=1),
+    "j873g": dict(compat="apple,t8152-ane", node="ane@418000000", adt="/arm-io/ane",
+                  text=0x100014E8000, data=0x100030C4000, text_sz=0xC4000, data_sz=0x2AC000,
+                  data_iova=0x100000C4000, phys_base=0x10004000000, sibling=0, nub_preload=1),
 }
 
 
@@ -76,6 +79,7 @@ def test_ane_preload_handoff(tmp_path, board):
 #include <stdlib.h>
 #include <string.h>
 #include "libfdt.h"
+#define ESP_STAGE2 1
 typedef unsigned long u64;
 typedef uint32_t u32;
 #define PACKED __attribute__((packed))
@@ -472,3 +476,15 @@ int main(void)
                        ("@OPTIONAL@", str(b.get("optional", 0)))):
         program = program.replace(key, value)
     run_c(tmp_path, "ane-preload-" + board, program)
+
+
+def test_t8152_ane_call_site():
+    source = (ROOT / "src/kboot.c").read_text()
+    start = source.index("static int dt_prepare_t8152(void)\n{")
+    body = source[start:source.index("\n}\n", start)]
+    m_start = body.index('if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {')
+    minimal = body[m_start:body.index("\n    }\n", m_start)]
+    assert "dt_set_ane_firmware" not in minimal
+    assert body.count("dt_set_ane_firmware()") == 1
+    assert "#ifdef ESP_STAGE2\n    if (dt_set_ane_firmware())\n        return -1;\n#endif\n" in body
+    assert body.index("dt_set_ane_firmware()") < body.index("dt_set_memory()")

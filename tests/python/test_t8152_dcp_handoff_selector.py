@@ -75,6 +75,16 @@ def test_dram_bounds_are_exact_and_checked():
     assert "*dram > UINT64_MAX - *size" in dram
 
 
+def test_publishes_firmware_compat_and_accepts_hyphenated_piodma_alias():
+    one = definition("static int dt_set_t8152_dcp_handoff_one(unsigned int unused)")
+    assert "kboot_t8142_disp0_piodma_alias(dt)" in one
+    assert '"disp0_piodma"' not in one
+    assert "firmware_os_components()" in one
+    assert "fw == V_UNKNOWN" in one
+    assert 'firmware_set_fdt(dt, dcp, "apple,firmware-version", ver)' in one
+    assert 'firmware_set_fdt(dt, dcp, "apple,firmware-compat", ver)' in one
+
+
 def test_segment_extents(tmp_path):
     header = (Path(__file__).resolve().parents[2] / "src/adt.h").read_text()
     start = header.index("struct adt_segment_ranges {")

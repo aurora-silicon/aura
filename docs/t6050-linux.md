@@ -9,8 +9,14 @@ board device tree. A matching Linux device tree and drivers are still required.
 Build an ESP Stage 2 with:
 
 ```sh
-make USE_CLANG=1 BUILDSTD=1 CHAINLOADING=1 ESP_STAGE2=1 DEBUGUSB_PROXY=1
+make USE_CLANG=1 BUILDSTD=1 CHAINLOADING=1 ESP_STAGE2=1
 ```
+
+On a lab Mac you can add `DEBUGUSB_PROXY=1` to get the DebugUSB proxy window
+back into a Stage 2 or kernel that hangs. Do not use it on a Mac other people
+can reach: that window gives anyone with a USB-C cable and a second Mac the
+proxy, even behind a release Stage 1 (see
+[boot-options.md](boot-options.md#debugusb-interception-development-builds)).
 
 `boot=` selects the kernel, initrd and device tree on the ESP; see
 [boot-options.md](boot-options.md). `nvme.adopt=live-rtkit-v1` identifies an
@@ -23,7 +29,7 @@ Wi-Fi/Bluetooth where present; absent ports are left alone. The PCIe sequence
 checks storage state while bringing up the GP side. An already trained link is
 adopted, and the root-port bus numbers and tunables handed to Linux agree.
 
-For a Stage 1 build omit `ESP_STAGE2=1 DEBUGUSB_PROXY=1`; the default build
+For a Stage 1 build omit `ESP_STAGE2=1` (and `DEBUGUSB_PROXY=1` if you added it); the default build
 without `CHAINLOADING=1` remains a separate configuration. Preserve artifacts
 and their configuration and hashes for each build. Successful links do not
 qualify other chips or replace hardware validation.

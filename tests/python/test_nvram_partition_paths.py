@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Generated-by: LLM
 # Assisted-by: LLM
-"""dt_set_nvram() fills the DT's nvram partition from spi1's or, failing that, qspi's ADT anvram."""
+"""dt_set_nvram() fills the DT's nvram partition from spi1's or, failing that, qspi's ADT anvram,
+and hands the anvram's controller base to dt_nvram_follow_adt()."""
 
 from pathlib import Path
 import subprocess
@@ -61,9 +62,19 @@ static int adt_path_offset_trace(const void *tree, const char *path, int *offset
 static int adt_get_reg(const void *tree, int *path, const char *prop, int i, u64 *a, u64 *s)
 {
     (void)tree; (void)i;
-    assert(found && path[3] == 4 && path[4] == 0 && !strcmp(prop, "reg"));
+    assert(found && !strcmp(prop, "reg"));
+    if (path[2] == 0) {
+        /* The NOR controller: the trace cut after its second entry. */
+        assert(path[0] == 1 && path[1] == 2 && !s);
+        *a = CTRL; return 0;
+    }
+    assert(path[3] == 4 && path[4] == 0);
     *a = START; *s = SIZE; return 0;
 }
+static u64 followed;
+#ifdef ESP_STAGE2
+static void dt_nvram_follow_adt(u64 base) { followed = base; }
+#endif
 static int fdt_path_offset(const void *tree, const char *path)
 { (void)tree; assert(!strcmp(path, "nvram")); return 7; }
 static void fdt32_st(fdt32_t *p, uint32_t v) { *p = v; }
@@ -86,15 +97,21 @@ int main(void)
     if (FILLED) {
         assert(!strcmp(found, present[0]));
         assert(reg_set && enabled && set_reg[0] == START && set_reg[1] == SIZE);
+#ifdef ESP_STAGE2
+        assert(followed == CTRL);
+#else
+        assert(!followed);
+#endif
     } else {
-        assert(!reg_set && !enabled);
+        assert(!reg_set && !enabled && !followed);
     }
     return 0;
 }
 '''
-    binary = tmp_path / "nvram-partition-paths"
-    subprocess.run(["cc", f"-DSTART={start:#x}", f"-DSIZE={size:#x}", f"-DFILLED={int(filled)}",
-                    "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
-                    "-x", "c", "-", "-o", str(binary)],
-                   input=harness, text=True, check=True)
-    subprocess.run([str(binary)], check=True)
+    for suffix, extra in (("stage2", ["-DESP_STAGE2=1"]), ("stage1", [])):
+        binary = tmp_path / f"nvram-partition-paths-{suffix}"
+        subprocess.run(["cc", "-DCTRL=0x2a1104000UL", f"-DSTART={start:#x}", f"-DSIZE={size:#x}", f"-DFILLED={int(filled)}",
+                        *extra, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
+                        "-x", "c", "-", "-o", str(binary)],
+                       input=harness, text=True, check=True)
+        subprocess.run([str(binary)], check=True)
