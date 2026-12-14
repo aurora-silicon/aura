@@ -2574,9 +2574,23 @@ static void check_t6031_27_reserved_all(void)
     }
 }
 
+/* The comparison runner also builds this fixture against trees without the preflight. */
+#ifdef G15_CHECK_ADT_DEFAULT
+static void check_t6031_preflight(bool expected)
+{
+    assert(t6031_gpu_uses_adt() == expected);
+    assert(pmgr_enables == 0);
+    assert(fdt_path_offset(dtbuf, "/chosen/" T6031_GPU_IMAGE) == -FDT_ERR_NOTFOUND);
+    assert(fdt_path_offset(dtbuf, "/chosen/" T6031_GPU_IDENTITY) == -FDT_ERR_NOTFOUND);
+}
+#else
+#define check_t6031_preflight(expected) ((void)0)
+#endif
+
 static void t6031_27_handoff(void)
 {
     prepare_t6031_27(t6031_27_b000);
+    check_t6031_preflight(true);
     t31_run();
     check_t6031_27_handoff();
     assert(log_has("identified image g15c 27.2 b000"));
@@ -2586,6 +2600,7 @@ static void t6031_27_handoff(void)
 static void t6031_27_handoff_a000(void)
 {
     prepare_t6031_27(t6031_27_a000);
+    check_t6031_preflight(true);
     t31_run();
     check_t6031_27_handoff();
     assert(log_has("identified image g15c 27.2 a000"));
@@ -2595,6 +2610,7 @@ static void t6031_27_handoff_a000(void)
 static void t6031_27_unknown_image(void)
 {
     prepare_t6031_27(t6030_27_b000);
+    check_t6031_preflight(false);
     t31_run();
     check_t6031_27_refused();
     assert(!strcmp(t31_image_str("firmware-family"), "unknown"));
@@ -2606,6 +2622,7 @@ static void t6031_27_header_uuid(void)
 {
     prepare_t6031_27(t6031_27_b000);
     t31_set_header(t6031_27_a000);
+    check_t6031_preflight(false);
     t31_run();
     check_t6031_27_refused();
     assert(!strcmp(t31_image_str("family-check"), "the header's UUID is not the ADT's"));
@@ -2616,6 +2633,7 @@ static void t6031_27_header_text_size(void)
     prepare_t6031_27(t6031_27_b000);
     fw_hdr[13] = 0x5c000;
     fw_hdr[11] = 0x5b000;
+    check_t6031_preflight(false);
     t31_run();
     check_t6031_27_refused();
     assert(!strcmp(t31_image_str("family-check"), "the header's text size is not the ADT's"));
@@ -2625,6 +2643,7 @@ static void t6031_27_header_branch(void)
 {
     prepare_t6031_27(t6031_27_b000);
     fw_hdr[0] = 0xd503201f; /* not a branch */
+    check_t6031_preflight(false);
     t31_run();
     check_t6031_27_refused();
     assert(log_has("no 27.2 header at 0x100009f0200: other words (d503201f 64697575 00000005)"));
@@ -2637,6 +2656,7 @@ static void t6031_27_header_carveout(void)
     prepare_t6031_27(t6031_27_b000);
     mcc_carveouts[0].base = T31_TEXT;
     mcc_carveouts[0].size = 0x4000;
+    check_t6031_preflight(false);
     t31_run();
     check_t6031_27_refused();
     assert(!strcmp(t31_image_str("family-check"), "no readable image-info header"));
@@ -2827,6 +2847,7 @@ static void t6031_14_image(void)
     t31_set_segments(2);
     static const char names[] = "__TEXT;__DATA";
     hset("/arm-io/gfx-asc", "segment-names", names, sizeof(names));
+    check_t6031_preflight(false);
     t31_run();
     check_t6031_27_refused();
     assert(!strcmp(t31_image_str("firmware-family"), "14.8.3"));
