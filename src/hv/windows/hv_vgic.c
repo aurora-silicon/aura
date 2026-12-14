@@ -2280,7 +2280,7 @@ static u32 v2m_spi_base(void)
     return (chip_id == T6030) ? V2M_SPI_BASE_T6030 : V2M_SPI_BASE_T6031;
 }
 
-extern int hv_t8152_gic_route_hw_spi(u32 intid);
+extern void hv_gic_cpuif_set_pending(u32 intid);
 
 static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
@@ -2296,7 +2296,7 @@ static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, boo
             if (intid >= spi_base &&
                 intid < spi_base + V2M_SPI_COUNT_T6031 &&
                 hv_vgic3_spi_enabled(intid)) {
-                hv_t8152_gic_route_hw_spi(intid);
+                hv_gic_cpuif_set_pending(intid);
             }
         }
         return true;

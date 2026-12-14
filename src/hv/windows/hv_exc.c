@@ -1001,10 +1001,6 @@ void hv_native_aic_doorbell_sync(void)
 }
 #endif
 
-#ifdef WINDOWS_ESP
-extern bool hv_windows_standalone; /* src/windows_esp.c */
-#endif
-
 static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                           void *extra)
 {
@@ -1060,13 +1056,7 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
     }
 
     hv_wdt_suspend();
-#ifdef WINDOWS_ESP
-    int ret = (hv_windows_standalone && !iodev_can_write(uartproxy_iodev))
-                  ? EXC_RET_UNHANDLED
-                  : uartproxy_run(&start);
-#else
     int ret = uartproxy_run(&start);
-#endif
     hv_wdt_resume();
 
     switch (ret) {
@@ -3331,11 +3321,11 @@ void hv_exc_irq(struct exc_info *ctx)
                 aic_set_mask(irq, true);
                 return;
             }
-            int target = hv_t8152_gic_route_hw_spi(guest_irq);
+            hv_gic_cpuif_set_pending(guest_irq);
             if (!gic_cpuif_aic_logged[smp_id()]) {
                 gic_cpuif_aic_logged[smp_id()] = true;
-                printf("HV: T8152: AIC line %u -> INTID %u at EL2 on CPU %d -> target CPU %d (irouter=0x%lx)\n",
-                       irq, guest_irq, (int)smp_id(), target, hv_vgic3_spi_route(guest_irq));
+                printf("HV: T8152: AIC line %u -> INTID %u at EL2 on CPU %d (irouter=0x%lx)\n",
+                       irq, guest_irq, (int)smp_id(), hv_vgic3_spi_route(guest_irq));
             }
         }
         return;

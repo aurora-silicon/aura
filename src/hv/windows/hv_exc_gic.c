@@ -498,36 +498,6 @@ static void hv_t8152_gic_set_pending(u32 intid)
     hv_t8152_gic_sync_vi();
 }
 
-int hv_t8152_gic_route_hw_spi(u32 intid)
-{
-    u64 self = smp_id();
-
-    if (!hv_t8152_gic_owned() || self >= MAX_CPUS || intid < 32 || intid >= GICV3_CPUIF_NR_INTID)
-        return -1;
-
-    u64 mpidr[MAX_CPUS] = {0};
-    u64 candidates = 0;
-    for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
-        int cpu = hv_vgic3_cpu_for_frame(frame);
-        if (cpu < 0 || cpu >= MAX_CPUS)
-            continue;
-        mpidr[cpu] = smp_get_mpidr(cpu);
-        candidates |= BIT(cpu);
-    }
-
-    int target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
-                                candidates, MAX_CPUS);
-    if (target < 0 || target >= MAX_CPUS)
-        target = (int)self;
-
-    hv_t8152_gic_raise((u64)target, intid);
-    if ((u64)target != self)
-        hv_kick_cpu(target);
-    else
-        hv_t8152_gic_sync_vi();
-    return target;
-}
-
 /* Pend a timer PPI unless the deadline is the one inherited from firmware (as T8142). */
 static void hv_t8152_gic_timer_pend(bool physical, u32 intid)
 {
