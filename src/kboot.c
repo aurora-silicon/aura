@@ -12596,13 +12596,6 @@ static int dt_set_t8132_aop(const char *path)
 {
     const char *why;
 
-    int chosen = fdt_path_offset(dt, "/chosen");
-    if (chosen < 0 ||
-        fdt_stringlist_search(dt, chosen, "linux-enablement-mac,dapf-handoff", "/arm-io/aop") < 0) {
-        why = "its handoff was not requested";
-        goto disable;
-    }
-
     asc_dev_t *asc = asc_init("/arm-io/aop");
     if (!asc)
         bail("FDT: %s: AOP firmware segments not reserved and its CPU state is unknown\n", path);
@@ -12610,6 +12603,13 @@ static int dt_set_t8132_aop(const char *path)
     asc_free(asc);
     if (running)
         bail("FDT: %s: AOP firmware segments not reserved while the AOP runs from them\n", path);
+
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (chosen < 0 ||
+        fdt_stringlist_search(dt, chosen, "linux-enablement-mac,dapf-handoff", "/arm-io/aop") < 0) {
+        why = "its handoff was not requested";
+        goto disable;
+    }
 
     t8132_aop_path = path;
     int ret = dt_display_transaction(dt_set_t8132_aop_one, 0);

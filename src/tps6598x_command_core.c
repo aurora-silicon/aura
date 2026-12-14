@@ -57,8 +57,9 @@ transport_error:
  * then wait for MODE to read APP/APP1. A MODE read before CMD1 lost Gaid could still be
  * the old firmware and does not count. CMD1 may clear before the controller
  * goes down, so APP/APP1 counts only once the reset was seen in the
- * transport (a failed read) or in MODE (anything but APP/APP1), or once
- * TPS6598X_RESET_SETTLE_MS have passed without either. Transport errors during the reset are
+ * transport (at least TPS6598X_RESET_DOWN_POLLS consecutive failed reads) or
+ * in MODE (anything but APP/APP1), or once TPS6598X_RESET_SETTLE_MS have
+ * passed without either. Transport errors during the reset are
  * expected: wake the transport again (SPMI) and keep polling until the
  * deadline. Returns 0 when the restart was seen, TPS6598X_RESET_SETTLED when
  * APP/APP1 was taken after the settle time alone, -1 when the controller
@@ -74,6 +75,7 @@ int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ct
     bool reset_seen = false;
     /* The controller was seen down or booting: an APP/APP1 after that is the new firmware's. */
     bool went_down = false;
+    unsigned int transport_errors = 0;
     *mode = 0;
     for (;;) {
         if (ops->now_ms(ctx) - start >= TPS6598X_RESET_READY_MS)
@@ -86,6 +88,7 @@ int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ct
             if (ops->read(ctx, TPS_REG_CMD1, bytes, sizeof(bytes)) != sizeof(bytes)) {
                 transport_ok = false;
             } else {
+                transport_errors = 0;
                 u32 cmd = TPS6598X_TAG(bytes[0], bytes[1], bytes[2], bytes[3]);
                 /* The controller rejected Gaid: it never resets, and MODE still reads the old APP.
                  */
@@ -101,6 +104,7 @@ int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ct
             if (ops->now_ms(ctx) - start >= TPS6598X_RESET_READY_MS)
                 return TPS6598X_COMMAND_TIMEOUT;
             if (ops->read(ctx, TPS_REG_MODE, bytes, sizeof(bytes)) == sizeof(bytes)) {
+                transport_errors = 0;
                 *mode = TPS6598X_TAG(bytes[0], bytes[1], bytes[2], bytes[3]);
                 u64 elapsed = ops->now_ms(ctx) - start;
                 if (elapsed >= TPS6598X_RESET_READY_MS)
@@ -116,8 +120,10 @@ int tps6598x_reset_wait_execute(const struct tps6598x_command_ops *ops, void *ct
                 transport_ok = false;
             }
         }
-        if (!transport_ok)
-            went_down = true;
+        if (!transport_ok) {
+            if (++transport_errors >= TPS6598X_RESET_DOWN_POLLS)
+                went_down = true;
+        }
         if (ops->now_ms(ctx) - start >= TPS6598X_RESET_READY_MS)
             return TPS6598X_COMMAND_TIMEOUT;
         if (!transport_ok && ops->wake)

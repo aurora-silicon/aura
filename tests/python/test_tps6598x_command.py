@@ -196,12 +196,12 @@ def test_reset_wait_revalidates_cmd1_after_transient_read_error(tmp_path):
 
 
 def test_reset_wait_clears_transient_down_when_gaid_still_present(tmp_path):
-    """A transient CMD1 transport glitch followed by Gaid proves the old
-    firmware is still running; once CMD1 later clears, a stale APP must not
-    pass immediately as if the controller had gone down."""
+    """Repeated CMD1 transport errors followed by Gaid prove the old firmware
+    is still running; once CMD1 later clears, a stale APP must not pass
+    immediately as if the controller had gone down."""
     lib = command_lib(tmp_path)
     clock = [0]
-    cmd1_seq = [None, b"Gaid", b"\0\0\0\0"]
+    cmd1_seq = [None, None, b"Gaid", b"\0\0\0\0"]
     mode_seq = [b"APP ", b"BOOT", b"APP "]
 
     def read(ctx, reg, data, length):
@@ -223,9 +223,45 @@ def test_reset_wait_clears_transient_down_when_gaid_still_present(tmp_path):
     assert lib.tps6598x_reset_wait_execute(ctypes.byref(ops), None,
                                            ctypes.byref(mode)) == 0
     assert mode.value == int.from_bytes(b"APP ", "little")
-    # Poll 0: transient CMD1 error; Poll 1: Gaid (clears went_down);
-    # Poll 2: CMD1=0 + stale APP (rejected); Poll 3: BOOT; Poll 4: APP.
-    assert clock[0] == 40
+    # Polls 0-1: CMD1 errors (sets went_down); Poll 2: Gaid (clears went_down);
+    # Poll 3: CMD1=0 + stale APP (rejected); Poll 4: BOOT; Poll 5: APP.
+    assert clock[0] == 50
+
+
+def test_reset_wait_ignores_single_transient_cmd1_error_before_stale_app(tmp_path):
+    """A single failed CMD1 read followed by CMD1=0 must not count as the
+    controller having gone down: stale APP at 10 ms must wait for BOOT->APP
+    (or the 1000 ms settle time if MODE never leaves APP)."""
+    lib = command_lib(tmp_path)
+
+    for mode_seq, expected_rc, expected_ms in [
+        ([b"APP ", b"BOOT", b"APP "], 0, 30),
+        ([b"APP "], 1, 1000),
+    ]:
+        clock = [0]
+        cmd1_seq = [None, b"\0\0\0\0"]
+        modes = list(mode_seq)
+
+        def read(ctx, reg, data, length, cmd1_seq=cmd1_seq, modes=modes):
+            if reg == 0x08:
+                val = cmd1_seq.pop(0) if len(cmd1_seq) > 1 else cmd1_seq[0]
+                if val is None:
+                    return -1
+            else:
+                val = modes.pop(0) if len(modes) > 1 else modes[0]
+            ctypes.memmove(data, val, 4)
+            return length
+
+        def delay(ctx, usec):
+            clock[0] += usec // 1000
+
+        ops = Ops(WRITE(lambda ctx, reg, data, length: length), READ(read),
+                  NOW(lambda ctx: clock[0]), DELAY(delay), WAKE(lambda ctx: 0))
+        mode = ctypes.c_uint32()
+        assert lib.tps6598x_reset_wait_execute(ctypes.byref(ops), None,
+                                               ctypes.byref(mode)) == expected_rc
+        assert mode.value == int.from_bytes(b"APP ", "little")
+        assert clock[0] == expected_ms
 
 
 def test_reset_wait_enforces_deadline_after_slow_mode_read(tmp_path):

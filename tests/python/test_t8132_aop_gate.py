@@ -123,15 +123,28 @@ int main(void)
         assert(!fdt_pack(dt));
         fail = 2;
         assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "fail") && !dapf_writes);
-        /* Not requested: the AOP is disabled, nothing is reserved and no hardware is touched.
-         * The tree is byte for byte the input with only that status changed, in place. */
+        /* Not requested: a halted AOP is disabled in place (only ASC state is checked;
+         * nothing is reserved and no DAPF write occurs). Running or unreadable AOP must
+         * still be refused even when handoff was not requested and the FDT is packed. */
         tree(boards[i], false);
         memcpy(before, blob, sizeof(blob));
         assert(!fdt_setprop_inplace(before, fdt_path_offset(before, "/aop@390600000"), "status",
                                     "fail", sizeof("fail")));
-        assert(!dt_set_t8132_aop("/aop@390600000") && !touched && !reserved);
+        assert(!dt_set_t8132_aop("/aop@390600000") && touched == 1 && !dapf_writes && !reserved);
         assert(!strcmp(status(), "fail"));
         assert(!memcmp(before, blob, fdt_off_dt_strings(before) + fdt_size_dt_strings(before)));
+        tree(boards[i], false);
+        assert(!fdt_pack(dt));
+        assert(!dt_set_t8132_aop("/aop@390600000") && touched == 1 && !dapf_writes && !reserved);
+        assert(!strcmp(status(), "fail"));
+        tree(boards[i], false);
+        assert(!fdt_pack(dt));
+        running = true;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes && !reserved);
+        tree(boards[i], false);
+        assert(!fdt_pack(dt));
+        fail = 1;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes && !reserved);
     }
     return 0;
 }
