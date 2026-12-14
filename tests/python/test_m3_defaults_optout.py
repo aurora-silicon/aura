@@ -52,6 +52,7 @@ FAMILY = {"j613": ("aurora,t8122-", "aurora,j613-", "aurora,j615-"),
           "j514s": ("aurora,t6030-",),
           "j516s": ("aurora,t6030-",),
           "j516c": ("aurora,t6031-",),
+          "j514c": ("aurora,t6031-",),
           "j514m": ("aurora,t6034-",),
           "j516m": ("aurora,t6034-",),
           "t6034x": ("aurora,t6034-",)}
@@ -92,6 +93,7 @@ def harness():
     chainload = (SRC / "chainload.c").read_text()
     header = (SRC / "kboot.h").read_text()
     t6031 = (SRC / "kboot_t6031.c").read_text()
+    image = (SRC / "kboot_gpu_t6031.c").read_text()
     return r'''
 #include <assert.h>
 #include <ctype.h>
@@ -153,6 +155,8 @@ static bool chosen_is_default[MAX_CHOSEN_PARAMS];
 static bool chosen_lost;
 static unsigned char blob[1 << 16];
 static void *dt = blob;
+bool t6031_board(const void *dt);
+bool t6031_gpu_uses_adt(void);
 void kboot_delete_chosen(const char *name);
 ''' + function(kboot, "int kboot_set_chosen(const char *name, const char *value)\n{") + \
         function(kboot, "void kboot_delete_chosen(const char *name)\n{") + \
@@ -191,9 +195,12 @@ static struct t8122_powered_identity g15_g15c_id;
 static void g15_disable(void *d) { selected = chip_id == T6034 ? "t6034-disabled" : "t6031-disabled"; }
 static const struct fw_version_info *dt_t6031_gpu_image(void *d)
 {
-    printf("PROBE t6031-image\n");
-    return NULL;
+    static const struct fw_version_info image = {"27.2", V27_2};
+    if (d)
+        printf("PROBE t6031-image\n");
+    return getenv("M1N1_TEST_G15C_ADT") ? &image : NULL;
 }
+''' + function(image, "bool t6031_gpu_uses_adt(void)\n{") + r'''
 static void t6031_gpu_probe(void *d)
 {
     printf("PROBE t6031-identity %d\n", g15_g15c_id.result);
@@ -496,7 +503,7 @@ def graphics_off(r, board="j613"):
         assert not name.startswith(FAMILY[board]), (name, r.stdout)
     if board in ("j613", "j615", "j504"):
         assert r.select == "reservation-only", r.stdout
-    if board == "j516c":                      # no image read, no identity probe, GPU node disabled
+    if board in ("j514c", "j516c"):          # no image read, no identity probe, GPU node disabled
         assert r.select == "t6031-disabled" and not r.probes, r.stdout
     if board in ("j514m", "j516m", "t6034x"):  # no measurement, GPU node disabled
         assert r.select == "t6034-disabled" and not r.probes, r.stdout
@@ -596,12 +603,36 @@ def test_t6031_owner_lines_are_kept(tools, build, board, config, lines, select):
 
 
 @pytest.mark.parametrize("build", STAGE2)
-def test_the_j514c_gets_the_display_default_only(tools, build):
-    """Its GPU power inputs are stand-ins, so the GPU stays off and nothing is read or probed"""
+def test_j514c_without_an_adt_handoff_gets_only_display(tools, build):
+    """No recognized ADT handoff, so the GPU stays off and there is no identity probe."""
     b = boot(tools, build, b"", board="j514c")
     booted(b)
     assert t6031_lines(b) == {MAX_DCP: "1"} and b.select == "t6031-disabled"
     assert not b.probes
+
+
+@pytest.mark.parametrize("build", STAGE2)
+@pytest.mark.parametrize("config,lines", [
+    (b"", MAX),
+    (b"chosen.aurora,t6031-dcp=1\n", MAX),
+    (b"chosen.aurora,t6031-gpu=0\n", {MAX_DCP: "1", MAX_GPU: "0"}),
+    (b"chosen.aurora,t6031-dcp=0\n", {MAX_DCP: "0"}),
+    (b"chosen.aurora,m3-defaults=0\n", {}),
+])
+def test_j514c_adt_handoff_respects_owner_lines(tools, build, monkeypatch, config, lines):
+    monkeypatch.setenv("M1N1_TEST_G15C_ADT", "1")
+    b = boot(tools, build, config, board="j514c")
+    booted(b)
+    assert t6031_lines(b) == lines
+    assert b.select == ("t6031-27" if lines == MAX else "t6031-disabled")
+    assert bool(b.probes) == (lines == MAX)
+
+
+def test_j514c_adt_handoff_respects_forwarded_loss(tools, monkeypatch):
+    monkeypatch.setenv("M1N1_TEST_G15C_ADT", "1")
+    forwarded = stage1(tools, fill("stage1") + b"chosen.aurora,t6031-gpu=0\n")
+    assert forwarded.endswith(LOST)
+    graphics_off(boot(tools, "stage2", b"", board="j514c", trailer=forwarded), board="j514c")
 
 
 @pytest.mark.parametrize("config,lines,select", [
@@ -979,6 +1010,18 @@ def test_updater_empty_config_hands_the_j516c_display_and_gpu_over_on_the_boot_t
     b = run(tools, "stage2", image + forwarded, board="j516c")
     booted(b)
     assert t6031_lines(b) == MAX and {MAX_DCP, MAX_GPU} <= b.armed and b.select == "t6031-g15"
+
+
+@pytest.mark.parametrize("config", [b"", b"chosen.aurora,t6031-gpu=0\n"])
+def test_updater_j514c_adt_handoff(tools, monkeypatch, config):
+    monkeypatch.setenv("M1N1_TEST_G15C_ADT", "1")
+    image = run_updater(tools, config, board="j514c")
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
+    b = run(tools, "stage2", image + forwarded, board="j514c")
+    booted(b)
+    assert b.select == ("t6031-disabled" if config else "t6031-27")
+    assert t6031_lines(b) == {MAX_DCP: "1", MAX_GPU: "0" if config else "1"}
+    assert bool(b.probes) == (not config)
 
 
 def test_updater_j516c_gpu_zero_keeps_the_handoff_off(tools):

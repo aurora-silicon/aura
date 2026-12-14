@@ -28,6 +28,7 @@
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
 #include "kboot_display_t8142.h"
+#include "kboot_gpu_t6031.h"
 #include "kboot_gpu_t8122.h"
 #include "kboot_legacy.h"
 #include "kboot_mte.h"
@@ -371,13 +372,10 @@ static int dt_set_fb(void)
  * M3 graphics on by default, with no boot.bin config line. Every T8122 board (the M3 Airs J613,
  * J615, the 14" MacBook Pro J504, the iMacs), the M3 Pros (J514S, J516S) and the 16-inch M3 Max
  * with the 40-core GPU (J516C) hand the internal display and the GPU to the OS on every boot, as
- * M1 and M2 Macs do. Every other T6031 and T6034 board (the 14-inch M3 Max with the 40-core GPU
- * J514C, the T6034 Maxes J514M and J516M, and any other board of those chips) gets the display
- * default only, with no board list: whether the display is handed over is decided by the handoff
- * from the ADT (the running DCP image and its segments, kboot_display_handoff.c). Their GPU power
- * inputs would be stand-ins taken from other machines, not read from this one, so the GPU stays
- * off unless the owner turns it on with their own line. The J516C recipe keeps its board list for
- * that reason only: the stand-in GPU power model was run on that board. On T8122 the power inputs
+ * M1 and M2 Macs do. The J514C (14-inch M3 Max) gets the GPU default only for an image
+ * the kernel starts from this Mac's ADT. The J516C keeps its board list for the older setup
+ * with stand-in GPU power inputs, which was run on that board. Other T6031 and T6034 boards
+ * get the display default alone. On T8122 the power inputs
  * that matter are this Mac's own (its ADT perf states and power values, its leakage fuse, its
  * powered identity), the same on every T8122 board, so T8122 has no board list. Each switch below
  * is put in /chosen as "1" unless a config line set it
@@ -404,9 +402,8 @@ static int dt_set_fb(void)
  * The J516C switches are its display handoff and GPU, each on its own as on the Pro: an owner's
  * chosen.aurora,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
  * chosen.aurora,t6031-dcp=0 the other way round. The kernel decides whether it takes the display
- * over; one that does not leaves it on the boot framebuffer. Any other T6031 board (the J514C)
- * and every T6034 board get the display default only; T6034 external displays get no handoff.
- * There an owner's chosen.aurora,t6031-gpu=1 or chosen.aurora,t6034-gpu=1 still turns the GPU on.
+ * over; one that does not leaves it on the boot framebuffer. On the J514C a display opt-out
+ * also suppresses the new GPU default. An owner's explicit GPU line always wins.
  */
 struct m3_default_board {
     const char *soc;
@@ -432,7 +429,7 @@ static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
 static const char *const m3_pro_switches[] = {"aurora,t6030-dcp", "aurora,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
 static const char *const m3_max_switches[] = {"aurora,t6031-dcp", "aurora,t6031-gpu", NULL};
-/* Any other T6031 (the J514C): the display default only; its GPU power inputs are stand-ins */
+/* Display alone until the loaded image selects the ADT handoff. */
 static const char *const m3_max_display_switches[] = {"aurora,t6031-dcp", NULL};
 /* Every T6034 (J514M, J516M): the display default only; its GPU power inputs are stand-ins */
 static const char *const m3_max14_switches[] = {"aurora,t6034-dcp", NULL};
@@ -529,24 +526,34 @@ static int dt_set_m3_defaults(void)
                    all);
             return 0;
         }
+        const char *const *switches = e->switches;
+        const char *first = kboot_chosen_param(switches[0]);
+        /*
+         * The older T6031 setup uses stand-in power inputs. Only add the GPU beside the
+         * display when the loaded image selects the ADT handoff. Respect owner choices
+         * before reading the image, and leave the later identity and resource checks intact.
+         */
+        if (switches == m3_max_display_switches && (!first || !strcmp(first, "1")) &&
+            !kboot_chosen_param(m3_max_switches[1]) && t6031_board(dt) && t6031_gpu_uses_adt())
+            switches = m3_max_switches;
+
         /*
          * The Air's GPU only beside its display, as the boot package's recipe had it: an owner's
          * chosen.aurora,t8122-dcp other than 1 keeps the default GPU switches off too. The owner's
          * own lines, a GPU line included, stay as written.
          */
         int count = 0;
-        while (e->switches[count])
+        while (switches[count])
             count++;
-        const char *first = kboot_chosen_param(e->switches[0]);
         if (e->rest_need_first && first && strcmp(first, "1")) {
-            printf("kboot: %s: chosen.%s=%s: no default switch beside it\n", board, e->switches[0],
+            printf("kboot: %s: chosen.%s=%s: no default switch beside it\n", board, switches[0],
                    first);
             count = 1;
         }
         /* All of a board's missing switches go in, or none: never half of the Air recipe */
         int missing = 0, used = 0;
         for (int k = 0; k < count; k++) {
-            const char *sw = e->switches[k], *set = kboot_chosen_param(sw);
+            const char *sw = switches[k], *set = kboot_chosen_param(sw);
             if (set)
                 printf("kboot: %s: chosen.%s=%s from the config\n", board, sw, set);
             else
@@ -561,7 +568,7 @@ static int dt_set_m3_defaults(void)
             return 0;
         }
         for (int k = 0; k < count; k++) {
-            const char *sw = e->switches[k];
+            const char *sw = switches[k];
             if (kboot_chosen_param(sw))
                 continue;
             int idx = kboot_set_chosen(sw, "1");
