@@ -363,6 +363,9 @@ static const struct hv_aic_alias hv_aic_aliases_t8152_unified[] = {
     {980, 1823}, /* dart-apciec3: TBT PCIe3 DART fault */
     {682, 682},  /* nub-spmi-a0: ACE3 SPMI bus 0 (< 1020 identity) */
     {684, 684},  /* nub-spmi-a1: ACE3 SPMI bus 1 (< 1020 identity) */
+    {260, 260},  /* gfx-asc: G18G post-office mailbox #1 recv-not-empty */
+    {261, 261},  /* gfx1-asc: G18G post-office mailbox #2 recv-not-empty */
+    {264, 264},  /* dcp: display post-office mailbox #5 recv-not-empty */
 };
 static bool hv_aic_t8152_unified_live;
 

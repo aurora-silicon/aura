@@ -35,13 +35,13 @@
  * Carrier exceptions: the BGRA shadow, the ADT, and G0's GPU entries (eight admitted firmware
  * regions, the handoff page), with room for what G1/G2 add.
  */
-#define T8152_MAX_ALLOW     64
+#define T8152_MAX_ALLOW     96
 /*
  * AIC, usb-drd1/3 xHCI (D4), Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVE/ANE/AVD, J804 N1
- * (ECAM/DART/port/PHY/BAR), and room for G1's measured sgx sub-ranges and ASC wrapper pages
- * (16 KiB granular, so each nested hole splits a window; WINDOWS-GPU-PLAN.md critic correction 1).
+ * (ECAM/DART/port/PHY/BAR), unified GPU+Display windows, and room for G1's measured sgx
+ * sub-ranges and ASC wrapper pages.
  */
-#define T8152_MAX_MMIO      128
+#define T8152_MAX_MMIO      160
 /*
  * D4: the xHCI register file at the start of a usb-drd node's reg 0 (dwc3 core.h
  * DWC3_XHCI_REGS_START/END 0x0..0x7fff; the dwc3 globals start at +0xc100).  Two 16 KiB pages.
@@ -969,7 +969,10 @@ static bool unified_carvable_deny(const char *name)
                     !strcmp(name, "apciec1") || !strcmp(name, "apciec3") ||
                     !strcmp(name, "dart-apciec1") || !strcmp(name, "dart-apciec3") ||
                     !strcmp(name, "nub-spmi-a0") || !strcmp(name, "nub-spmi-a1") ||
-                    !strcmp(name, "aop-gpio"));
+                    !strcmp(name, "aop-gpio") || !strcmp(name, "dcp") ||
+                    !strcmp(name, "dart-dcp") || !strcmp(name, "dart-disp0") ||
+                    !strcmp(name, "disp0") || !strcmp(name, "sgx") ||
+                    !strcmp(name, "gfx-asc") || !strcmp(name, "gfx1-asc"));
 }
 
 static bool borealis_carveout_conflict(u64 base, u64 end, const char *name)

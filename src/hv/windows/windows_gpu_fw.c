@@ -9,6 +9,7 @@
 #include "adt.h"
 #include "exception.h"
 #include "malloc.h"
+#include "soc.h"
 #include "string.h"
 #include "utils.h"
 
@@ -58,18 +59,53 @@ static bool gpu_fw_read_text_range(const char *path, u64 *phys, u32 *size)
     return *phys && *size && !(*phys & (SZ_16K - 1));
 }
 
+/* Public T8152 (G18G) __TEXT structural check: look for the Apple RTKit
+ * TLV records _COS (u32 == 0x8152) and dArW inside the copied __TEXT bytes.
+ * Requires no proprietary hashes or private build tables. */
+static bool gpu_fw_check_t8152_tlvs(const u8 *buf, size_t len)
+{
+    bool saw_cos = false;
+    bool saw_darw = false;
+
+    if (!buf || len < 16)
+        return false;
+    for (size_t off = 0; off + 12 <= len; off += 4) {
+        if (!saw_cos && !memcmp(buf + off, "_COS", 4)) {
+            u32 tlv_len = 0, val = 0;
+            memcpy(&tlv_len, buf + off + 4, 4);
+            memcpy(&val, buf + off + 8, 4);
+            if (tlv_len == 4 && val == 0x8152U)
+                saw_cos = true;
+        }
+        if (!saw_darw && !memcmp(buf + off, "dArW", 4)) {
+            u32 tlv_len = 0;
+            memcpy(&tlv_len, buf + off + 4, 4);
+            if (tlv_len >= 4 && tlv_len <= 64 && off + 8 + tlv_len <= len)
+                saw_darw = true;
+        }
+        if (saw_cos && saw_darw)
+            return true;
+    }
+    return false;
+}
+
 bool hv_windows_gpu_fw_measure(struct windows_gpu_fw *fw)
 {
     u64 gfx = 0, gfx1 = 0;
     u32 gfx_size = 0, gfx1_size = 0;
+    bool contiguous;
 
     if (!fw)
         return false;
     memset(fw, 0, sizeof(*fw));
     if (!gpu_fw_read_text_range("/arm-io/gfx-asc", &gfx, &gfx_size) ||
         !gpu_fw_read_text_range("/arm-io/gfx1-asc", &gfx1, &gfx1_size) ||
-        gfx1 != gfx + gfx_size || gfx_size + gfx1_size < gfx_size ||
-        gfx_size + gfx1_size > GPU_FW_MAX_TEXT_SIZE) {
+        gfx_size + gfx1_size < gfx_size || gfx_size + gfx1_size > GPU_FW_MAX_TEXT_SIZE) {
+        printf("HV: GPU firmware: missing gfx/gfx1 __TEXT in the ADT\n");
+        return false;
+    }
+    contiguous = (gfx1 == gfx + gfx_size);
+    if (!contiguous && chip_id != T8152) {
         printf("HV: GPU firmware: no contiguous gfx/gfx1 __TEXT in the ADT\n");
         return false;
     }
@@ -88,10 +124,16 @@ bool hv_windows_gpu_fw_measure(struct windows_gpu_fw *fw)
     enum exc_guard_t guard = exc_guard;
     int faults = exc_count;
     exc_guard = GUARD_MARK | GUARD_SILENT;
-    memcpy(raw, (const void *)gfx, fw->text_size);
+    if (contiguous) {
+        memcpy(raw, (const void *)gfx, fw->text_size);
+    } else {
+        memcpy(raw, (const void *)gfx, gfx_size);
+        memcpy(raw + gfx_size, (const void *)gfx1, gfx1_size);
+    }
     exc_guard = guard;
     if (exc_count != faults) {
-        printf("HV: GPU firmware: __TEXT 0x%lx+0x%x faulted\n", gfx, fw->text_size);
+        printf("HV: GPU firmware: __TEXT 0x%lx+0x%x (gfx1 0x%lx+0x%x) faulted\n", gfx, gfx_size,
+               gfx1, gfx1_size);
         free(work);
         free(raw);
         return false;
@@ -100,40 +142,49 @@ bool hv_windows_gpu_fw_measure(struct windows_gpu_fw *fw)
     /* Without a known build match, fw->digest stays the raw unnormalized SHA-256. */
     aura_sha256(raw, fw->text_size, fw->digest);
 
-    for (size_t b = 0; b < ARRAY_SIZE(t8142_gpu_fw_builds); b++) {
-        const struct t8142_gpu_fw_build *k = &t8142_gpu_fw_builds[b];
-        static const char tags[2][4] = {"GKTS", "ECAP"};
-        bool records = k->text_size == fw->text_size;
+    if (chip_id == T8152) {
+        if (gfx_size >= 0x40000U && gfx1_size >= 0x40000U &&
+            gpu_fw_check_t8152_tlvs(raw, gfx_size) &&
+            gpu_fw_check_t8152_tlvs(raw + gfx_size, gfx1_size)) {
+            fw->build = (gfx_size == 0x50000U && gfx1_size == 0x54000U) ? T8152_GPU_FW_26B123
+                                                                        : T8152_GPU_FW_PUBLIC;
+        }
+    } else {
+        for (size_t b = 0; b < ARRAY_SIZE(t8142_gpu_fw_builds); b++) {
+            const struct t8142_gpu_fw_build *k = &t8142_gpu_fw_builds[b];
+            static const char tags[2][4] = {"GKTS", "ECAP"};
+            bool records = k->text_size == fw->text_size;
 
-        for (int r = 0; records && r < 2; r++) {
-            for (int t = 0; records && t < 2; t++) {
-                u32 off = k->entropy[r][t];
-                records = off <= fw->text_size && fw->text_size - off >= 16 &&
-                          !memcmp(raw + off, tags[t], 4) && raw[off + 4] == 8 && !raw[off + 5] &&
-                          !raw[off + 6] && !raw[off + 7];
+            for (int r = 0; records && r < 2; r++) {
+                for (int t = 0; records && t < 2; t++) {
+                    u32 off = k->entropy[r][t];
+                    records = off <= fw->text_size && fw->text_size - off >= 16 &&
+                              !memcmp(raw + off, tags[t], 4) && raw[off + 4] == 8 &&
+                              !raw[off + 5] && !raw[off + 6] && !raw[off + 7];
+                }
             }
-        }
-        if (!records)
-            continue;
+            if (!records)
+                continue;
 
-        /* Normalize on a fresh copy of raw so later entries and fallback digest stay pristine. */
-        memcpy(work, raw, fw->text_size);
-        for (int r = 0; r < 2; r++)
-            for (int t = 0; t < 2; t++)
-                memset(work + k->entropy[r][t] + 8, 0, 8);
-        for (int i = 0; i < 8; i++) {
-            u32 off = k->fill[i][0];
-            u32 len = k->fill[i][1];
-            if (off <= fw->text_size && len <= fw->text_size - off)
-                memset(work + off, 0, len);
-        }
+            /* Normalize on a fresh copy of raw so later entries and fallback digest stay pristine. */
+            memcpy(work, raw, fw->text_size);
+            for (int r = 0; r < 2; r++)
+                for (int t = 0; t < 2; t++)
+                    memset(work + k->entropy[r][t] + 8, 0, 8);
+            for (int i = 0; i < 8; i++) {
+                u32 off = k->fill[i][0];
+                u32 len = k->fill[i][1];
+                if (off <= fw->text_size && len <= fw->text_size - off)
+                    memset(work + off, 0, len);
+            }
 
-        u8 cand[32];
-        aura_sha256(work, fw->text_size, cand);
-        if (!memcmp(cand, k->sha, sizeof(cand))) {
-            fw->build = k->build;
-            memcpy(fw->digest, cand, sizeof(fw->digest));
-            break;
+            u8 cand[32];
+            aura_sha256(work, fw->text_size, cand);
+            if (!memcmp(cand, k->sha, sizeof(cand))) {
+                fw->build = k->build;
+                memcpy(fw->digest, cand, sizeof(fw->digest));
+                break;
+            }
         }
     }
 
