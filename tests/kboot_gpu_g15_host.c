@@ -3416,9 +3416,16 @@ static void g13c_27_identity(void)
 
 static void g13x_27_t6002_refused(void)
 {
-    prepare_g13x(T6002, "apple,agx-t6002", g13x_uuids[1]);
-    assert(!firmware_gfx_version(T6002));
-    assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    /*
+     * T6002 identifies both armfw_g13x 27.2 images (aura#837), while dual-die
+     * handoff remains refused until multi-die 27.2 setup is wired.
+     */
+    for (size_t i = 0; i < ARRAY_SIZE(g13x_uuids); i++) {
+        prepare_g13x(T6002, "apple,agx-t6002", g13x_uuids[i]);
+        const struct fw_version_info *ver = firmware_gfx_version(T6002);
+        assert(ver && ver->version == V27_2);
+        assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    }
 }
 #endif
 
