@@ -1918,10 +1918,24 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     } else if (chip_id == T8152) {
         u32 one = 1;
+        struct windows_gpu_fw gpu_fw;
         hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                      "aura,windows-usb-j804-v1", &one, sizeof(one));
         hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                      "aura,windows-cpufreq-v1", &one, sizeof(one));
+        if (hv_windows_gpu_fw_measure(&gpu_fw)) {
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw,
+                                              sizeof(gpu_fw))) {
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+            }
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
+                                              sizeof(one))) {
+                printf("HV: standalone failed to insert /chosen/%s\n",
+                       HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+            }
+        }
     }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;
@@ -2312,6 +2326,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     /* T8152: wire Borealis (and any unified 4-tier direct pass-through) BEFORE verification. */
     if (caps->needs_t8152_preflight) {
         bool allow_usb = false;
+        bool allow_gpu_disp = false;
         const struct boot_args *gba = (const struct boot_args *)regs[0];
         u64 ram_lo = 0, ram_sz = 0;
         if (hv_t8152_guest_ram(&ram_lo, &ram_sz) && gba &&
@@ -2326,14 +2341,22 @@ static int hv_start_session(void *entry, u64 regs[4])
                         sizeof(v) &&
                     v == 1)
                     allow_usb = true;
+                v = 0;
+                if (gchosen >= 0 &&
+                    ((ADT_GETPROP((const void *)gadt_pa, gchosen,
+                                  HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &v) == sizeof(v) &&
+                      v == 1) ||
+                     adt_getprop((const void *)gadt_pa, gchosen, HV_WINDOWS_GPU_FW_PROPERTY, NULL)))
+                    allow_gpu_disp = true;
             }
         }
         bool allow_cpufreq = hv_windows_cpufreq_owned();
         bool unified_direct = hv_standalone_mu_active() || allow_usb || allow_cpufreq ||
-                              hv_windows_mtp_enabled();
+                              allow_gpu_disp || hv_windows_mtp_enabled();
         bool allow_ans = unified_direct && !(hv_windows_flags & HV_WINDOWS_T8152_AHCI);
         if (unified_direct) {
-            if (hv_borealis_j804_unified_prepare(allow_ans, allow_usb, allow_cpufreq) < 0) {
+            if (hv_borealis_j804_unified_prepare(allow_ans, allow_usb, allow_cpufreq,
+                                                 allow_gpu_disp) < 0) {
                 hv_host_timer_write_ctl(0);
                 hv_cpus_in_guest = 0;
                 hv_windows_mtp_stop();
