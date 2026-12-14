@@ -882,6 +882,84 @@ int mtp_bringup_attach(struct mtp_bringup *b, const struct mtp_ops *ops, u64 are
     return MTP_E_NONE;
 }
 
+int mtp_bringup_handoff_scm(struct mtp_bringup *b, const struct mtp_ops *ops, u64 area_pa,
+                            void *area)
+{
+    zero(b, sizeof(*b));
+    b->ops = ops;
+    b->area_pa = area_pa;
+    b->area = area;
+    b->kbd_iface = -1;
+    b->tp_iface = -1;
+    b->act_iface = -1;
+    b->t_start = now(b);
+    mtp_comm_init(&b->comm);
+    reached(b, MTP_ST_IDENTITY);
+
+    int rc = power_and_run_rule(b);
+    if (rc)
+        return fail(b, rc);
+    reached(b, MTP_ST_POWER);
+
+    rc = check_dart(b);
+    if (rc)
+        return fail(b, rc);
+
+    u64 tables[MTP_DART_MAX_TABLES];
+    for (u32 i = 0; i < MTP_DART_MAX_TABLES; i++)
+        tables[i] = b->area_pa + MTP_AREA_TABLES + i * MTP_DART_PAGE;
+    mtp_dart_init(&b->dart, &b->ops->dart_mem, b->root, MTP_T8152_DVA_BASE,
+                  MTP_T8152_DVA_BASE + MTP_T8152_DVA_WINDOW, tables, MTP_DART_MAX_TABLES);
+
+    const struct {
+        u32 off, size;
+        u64 *dva;
+    } maps[] = {
+        {MTP_AREA_TX, MTP_RING_BYTES, &b->tx_dva},
+        {MTP_AREA_RX, MTP_RING_BYTES, &b->rx_dva},
+        {MTP_AREA_WAKE, MTP_WAKE_BYTES, &b->wake_dva},
+        {MTP_AREA_POOL, MTP_AREA_POOL_SIZE, &b->pool_dva},
+    };
+    for (u32 i = 0; i < 4u; i++) {
+        if (mtp_dart_map(&b->dart, b->area_pa + maps[i].off, maps[i].size, maps[i].dva))
+            return fail(b, MTP_E_MAP);
+    }
+    /* Map the 1 MiB FW staging / telemetry window at fixed DVA 0x10040700000 for MTP.asl. */
+    if (b->dart.next_dva > MTP_UNIFIED_FW_DVA)
+        return fail(b, MTP_E_MAP);
+    b->dart.next_dva = MTP_UNIFIED_FW_DVA;
+    if (mtp_dart_map(&b->dart, b->area_pa + MTP_AREA_FW, MTP_UNIFIED_FW_SIZE, &b->fw_dva) ||
+        b->fw_dva != MTP_UNIFIED_FW_DVA)
+        return fail(b, MTP_E_MAP);
+    b->ops->dart_sync(b->ops->ctx);
+
+    for (u32 i = 0; i < 4u; i++) {
+        for (u64 off = 0; off < maps[i].size; off += MTP_DART_PAGE) {
+            u64 pa;
+            if (!mtp_dart_lookup(&b->dart, *maps[i].dva + off, &pa) ||
+                pa != b->area_pa + maps[i].off + off)
+                return fail(b, MTP_E_MAP);
+        }
+    }
+    for (u64 off = 0; off < MTP_UNIFIED_FW_SIZE; off += MTP_DART_PAGE) {
+        u64 pa;
+        if (!mtp_dart_lookup(&b->dart, b->fw_dva + off, &pa) ||
+            pa != b->area_pa + MTP_AREA_FW + off)
+            return fail(b, MTP_E_MAP);
+    }
+    reached(b, MTP_ST_DART);
+
+    if (!ops->rtkit_start(ops->ctx, b->pool_dva, MTP_T_RTKIT_MS))
+        return fail(b, MTP_E_RTKIT);
+    reached(b, MTP_ST_RTKIT);
+
+    rc = start_scm(b);
+    if (rc)
+        return fail(b, rc);
+    reached(b, MTP_ST_SCM);
+    return MTP_E_NONE;
+}
+
 void mtp_bringup_app_msg(struct mtp_bringup *b, u8 ep, u64 msg)
 {
     if (ep != MTP_SCM_EP) {

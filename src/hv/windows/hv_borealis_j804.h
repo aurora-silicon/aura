@@ -17,6 +17,7 @@
 #define HV_WINDOWS_J804_MEDIA_CAPS_ACK  0x4A384D45444F4BULL   /* "J8MEDOK\0" */
 
 int hv_borealis_j804_prepare(void);
+int hv_borealis_j804_unified_prepare(bool allow_ans, bool allow_usb, bool allow_cpufreq);
 bool hv_borealis_j804_media_caps_hvc(u64 regs[4]);
 
 #endif

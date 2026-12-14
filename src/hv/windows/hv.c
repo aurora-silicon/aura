@@ -17,6 +17,7 @@
 #include "gxf.h"
 #include "heapblock.h"
 #include "hv_ahci_nvme.h"
+#include "hv_aic_alias.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_audio_j813.h"
@@ -1791,8 +1792,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 
     u64 flags = HV_WINDOWS_TSO;
-    if ((cur_boot_args.video.depth & 0xff) == 30)
+    if ((cur_boot_args.video.depth & 0xff) == 30 || chip_id == T8152)
         flags |= HV_WINDOWS_FB_SHADOW;
+    if (chip_id == T8152)
+        flags |= HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_CPUFREQ;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -1805,15 +1808,28 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
 
-    /*
-     * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
-     * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
-     * below the guest RAM window computed next.
-     */
-    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
-        printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
-        standalone_mu_active = false;
-        return -1;
+    if (chip_id == T8152) {
+        /*
+         * T8152 stage 2 is an allowlist: map only the AIC here; unified direct MMIO
+         * windows (ANS, non-proxy ATC1/ATC3 USB-C/USB4, DVFS, Borealis) are carved
+         * and audited before hv_t8152_verify() at guest entry.
+         */
+        if (!aic || !aic->base || hv_map_hw(aic->base, aic->base, 0x1cc000ULL) < 0) {
+            printf("HV: T8152 standalone failed to map AIC\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else {
+        /*
+         * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
+         * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
+         * below the guest RAM window computed next.
+         */
+        if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+            printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
+            standalone_mu_active = false;
+            return -1;
+        }
     }
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
@@ -1838,6 +1854,41 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
+    if (chip_id == T8152) {
+        /*
+         * Bound Aura's heap and trim [guest_phys_base, mem_top) clear of any carve-out
+         * or CTXR/memory-map region so hv_t8152_set_guest_ram() accepts the window.
+         */
+        u64 heap_limit = ALIGN_UP(heapblock_high_water() + (32UL << 20), SZ_16K);
+        if (!heapblock_limit())
+            heapblock_set_limit((void *)heap_limit);
+        if (guest_phys_base < heap_limit)
+            guest_phys_base = ALIGN_UP(heap_limit, 16UL << 20);
+        int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+        if (cnode >= 0) {
+            ADT_FOREACH_PROPERTY(adt, cnode, prop)
+            {
+                u64 r[2];
+                if (prop->size != sizeof(r))
+                    continue;
+                memcpy(r, prop->value, sizeof(r));
+                if (!r[1] || (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size))
+                    continue;
+                u64 r_end = r[0] + r[1];
+                if (r[0] <= guest_phys_base && r_end > guest_phys_base)
+                    guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
+                else if (r[0] > guest_phys_base && r[0] < mem_top)
+                    mem_top = ALIGN_DOWN(r[0], SZ_16K);
+            }
+        }
+        if (guest_phys_base >= mem_top ||
+            hv_t8152_set_guest_ram(guest_phys_base, mem_top - guest_phys_base, heap_limit) < 0) {
+            printf("HV: T8152 standalone guest RAM window [0x%lx, 0x%lx) refused\n", guest_phys_base,
+                   mem_top);
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
@@ -1865,6 +1916,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                                           HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
             printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
         }
+    } else if (chip_id == T8152) {
+        u32 one = 1;
+        hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                     "aura,windows-usb-j804-v1", &one, sizeof(one));
+        hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                     "aura,windows-cpufreq-v1", &one, sizeof(one));
     }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;
@@ -2252,17 +2309,49 @@ static int hv_start_session(void *entry, u64 regs[4])
         printf("HV: T8142: audio setup failed (non-fatal)\n");
 #endif
 
-    /* T8152: wire Borealis pass-through BEFORE stage-2 verification, then verify. */
-    if (caps->needs_t8152_preflight &&
-        (hv_borealis_j804_prepare() < 0 ||
-         hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
-                         hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
-         hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0)) {
-        hv_host_timer_write_ctl(0); /* the primary host tick armed above */
-        hv_cpus_in_guest = 0;
-        hv_windows_mtp_stop();
-        hv_windows_quarantine();
-        return -1;
+    /* T8152: wire Borealis (and any unified 4-tier direct pass-through) BEFORE verification. */
+    if (caps->needs_t8152_preflight) {
+        bool allow_usb = false;
+        const struct boot_args *gba = (const struct boot_args *)regs[0];
+        u64 ram_lo = 0, ram_sz = 0;
+        if (hv_t8152_guest_ram(&ram_lo, &ram_sz) && gba &&
+            (u64)gba >= ram_lo && (u64)gba + sizeof(*gba) <= ram_lo + ram_sz &&
+            gba->devtree_size > 0 && gba->devtree_size <= (4UL << 20)) {
+            u64 gadt_pa = (u64)gba->devtree - gba->virt_base + gba->phys_base;
+            if (gadt_pa >= ram_lo && gadt_pa + gba->devtree_size <= ram_lo + ram_sz) {
+                int gchosen = adt_path_offset((const void *)gadt_pa, "/chosen");
+                u32 v = 0;
+                if (gchosen >= 0 &&
+                    ADT_GETPROP((const void *)gadt_pa, gchosen, "aura,windows-usb-j804-v1", &v) ==
+                        sizeof(v) &&
+                    v == 1)
+                    allow_usb = true;
+            }
+        }
+        bool allow_cpufreq = hv_windows_cpufreq_owned();
+        bool unified_direct = hv_standalone_mu_active() || allow_usb || allow_cpufreq ||
+                              hv_windows_mtp_enabled();
+        bool allow_ans = unified_direct && !(hv_windows_flags & HV_WINDOWS_T8152_AHCI);
+        if (unified_direct) {
+            if (hv_borealis_j804_unified_prepare(allow_ans, allow_usb, allow_cpufreq) < 0) {
+                hv_host_timer_write_ctl(0);
+                hv_cpus_in_guest = 0;
+                hv_windows_mtp_stop();
+                hv_windows_quarantine();
+                return -1;
+            }
+            hv_aic_alias_t8152_unified(true);
+        }
+        if (hv_borealis_j804_prepare() < 0 ||
+            hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
+                            hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
+            hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0) {
+            hv_host_timer_write_ctl(0); /* the primary host tick armed above */
+            hv_cpus_in_guest = 0;
+            hv_windows_mtp_stop();
+            hv_windows_quarantine();
+            return -1;
+        }
     }
 
     hv_t8152_quiesce_guest_vtimer(true);

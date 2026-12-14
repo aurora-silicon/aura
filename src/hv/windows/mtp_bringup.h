@@ -287,6 +287,17 @@ struct mtp_bringup {
 int mtp_bringup_attach(struct mtp_bringup *b, const struct mtp_ops *ops, u64 area_pa,
                        void *area, enum kbd_fn_mode fn_mode, bool want_tp);
 
+/*
+ * Unified 4-tier J804 direct handoff: bring up PMGR + dart-sbr stream-4 (mapping TX, RX,
+ * WAKE, RTKit pool, and a 1 MiB firmware staging window at fixed DVA 0x10040700000) +
+ * RTKit + SCM ring registration (0xfd..0xff) WITHOUT consuming any RX frames, so Windows
+ * AppleMtpHid.sys owns the live SCM rings and mailbox directly.
+ */
+#define MTP_UNIFIED_FW_DVA  0x10040700000ull
+#define MTP_UNIFIED_FW_SIZE 0x100000u
+int mtp_bringup_handoff_scm(struct mtp_bringup *b, const struct mtp_ops *ops, u64 area_pa,
+                            void *area);
+
 /* The RTKit app handler's message (from inside ops->rtkit_service). */
 void mtp_bringup_app_msg(struct mtp_bringup *b, u8 ep, u64 msg);
 
