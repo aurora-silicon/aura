@@ -57,7 +57,12 @@ bool adt_is_compatible(const void *adt, int node, const char *compat);
 int fake_getprop(int node, const char *name, void *out, u32 size);
 ''',
     "malloc.h": "#pragma once\n#include <stdlib.h>\n",
-    "smc.h": "#pragma once\nint smc_adt_function_reset(const char *path, u32 settle_ms);\n",
+    "smc.h": "#pragma once\n#include \"types.h\"\ntypedef struct smc_dev smc_dev_t;\n"
+             "struct smc_adt_function { u32 key; u32 lo; u32 hi; bool wide; };\n"
+             "smc_dev_t *smc_init(void);\nvoid smc_shutdown(smc_dev_t *smc);\n"
+             "int smc_adt_function_get(const char *path, const char *prop, struct smc_adt_function *fn);\n"
+             "int smc_adt_function_write(smc_dev_t *smc, const struct smc_adt_function *fn, u32 level);\n"
+             "int smc_adt_function_reset(const char *path, u32 settle_ms);\n",
     "spmi.h": "#pragma once\ntypedef struct spmi_dev spmi_dev_t;\n"
               "spmi_dev_t *spmi_init(const char *node);\nvoid spmi_shutdown(spmi_dev_t *dev);\n",
     "tps6598x.h": "#pragma once\n#include \"spmi.h\"\ntypedef struct tps tps6598x_dev_t;\n"
@@ -73,6 +78,7 @@ HARNESS = r'''
 #include "adt.h"
 #include "adt_gpio.h"
 #include "j873.h"
+#include "smc.h"
 #include "spmi.h"
 #include "tps6598x.h"
 #include "utils.h"
@@ -125,7 +131,7 @@ struct node {
 };
 static struct node nodes[32];
 static unsigned nnodes;
-static unsigned hpm_wakes, smc_resets, tunables;
+static unsigned hpm_wakes, smc_resets, smc_writes, tunables;
 static const char *tunable_paths[8];
 
 static void add(const char *path, const char *compat, u64 r0, u64 r1, u64 r2, u64 r3)
@@ -191,6 +197,23 @@ tps6598x_dev_t *tps6598x_init_spmi(const char *path, spmi_dev_t *spmi)
     return malloc(1);
 }
 int tps6598x_powerup(tps6598x_dev_t *dev) { (void)dev; hpm_wakes++; return 0; }
+smc_dev_t *smc_init(void) { return (smc_dev_t *)1; }
+void smc_shutdown(smc_dev_t *smc) { (void)smc; }
+int smc_adt_function_get(const char *path, const char *prop, struct smc_adt_function *fn)
+{
+    assert(!strcmp(prop, "function-sd_pwr_en"));
+    if (adt_path_offset(adt, path) < 0)
+        return 1;
+    *fn = (struct smc_adt_function){.key = 0x53445057, .lo = 0, .hi = 0, .wide = false};
+    return 0;
+}
+int smc_adt_function_write(smc_dev_t *smc, const struct smc_adt_function *fn, u32 level)
+{
+    (void)smc; (void)fn;
+    assert(level == 1);
+    smc_writes++;
+    return 0;
+}
 int smc_adt_function_reset(const char *path, u32 settle_ms)
 {
     (void)path; (void)settle_ms;
@@ -235,7 +258,7 @@ static bool host(unsigned i)
 
 static void world(void)
 {
-    nnodes = nregs = accesses = hpm_wakes = smc_resets = tunables = 0;
+    nnodes = nregs = accesses = hpm_wakes = smc_resets = smc_writes = tunables = 0;
     for (unsigned i = 0; i < 4; i++)
         cold(i);
     poke(HUB_PIN, 2); /* output, driving RESET# low */
@@ -283,23 +306,27 @@ int main(void)
     j873_usb_wake_hpms();
     assert(hpm_wakes == 3);
     assert(!j873_n1_power() && smc_resets == 1);
+    assert(!j873_sdreader_power() && smc_writes == 0);
     assert(!j873_pcie_prep() && tunables == 3 && peek(0x38c000000 + 4) == 0x101);
     assert(!strcmp(tunable_paths[2], "/arm-io/dart-apcie2"));
 
-    /* A sibling T8152 board: no usb-drd1, no hub, no hpm3, no 10GbE DART. */
+    /* A sibling T8152 board: no usb-drd1, no hub, hpm3 on nub-spmi-a1, SD reader SMC gate. */
     world();
     drd(0, "usb-drd,t8152");
     drd(2, "usb-drd,t8152");
     drd(3, "usb-drd,t8152");
     add("/arm-io/nub-spmi-a0/hpm0", NULL, 0, 0, 0, 0);
+    add("/arm-io/nub-spmi-a1/hpm3", NULL, 0, 0, 0, 0);
+    add("/pcie-sdreader-helper", NULL, 0, 0, 0, 0);
     apcie(0x38c000000);
     assert(!j873_usb_prep());
-    assert(!host(1) && host(2) && host(3) && hpm_wakes == 0);
+    assert(!host(1) && host(2) && host(3) && hpm_wakes == 1);
     assert(peek(aon[1]) == 0x300 && peek(HUB_PIN) == 2);
-    assert(!j873_usb_prep_host0() && host(0) && hpm_wakes == 1);
+    assert(!j873_usb_prep_host0() && host(0) && hpm_wakes == 2);
     hpm_wakes = 0;
     j873_usb_wake_hpms();
-    assert(hpm_wakes == 1);
+    assert(hpm_wakes == 2);
+    assert(!j873_sdreader_power() && smc_writes == 1);
     assert(!j873_pcie_prep() && tunables == 2);
 
     /* Another chip: its DRDs and apcie are not these blocks. Nothing is touched. */
@@ -315,7 +342,8 @@ int main(void)
     assert(j873_usb_prep_host0() == -1);
     j873_usb_wake_hpms();
     assert(j873_n1_power() == -1 && j873_pcie_prep() == -1);
-    assert(!accesses && !hpm_wakes && !smc_resets && !tunables);
+    assert(!j873_sdreader_power());
+    assert(!accesses && !hpm_wakes && !smc_resets && !smc_writes && !tunables);
     /* A T8152 compatible at another address is not this controller either. */
     world();
     add("/arm-io/usb-drd0", "usb-drd,t8152", DWC(0) + 0x100000, 1, 1, PIPE(0));

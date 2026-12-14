@@ -41,8 +41,8 @@ struct boot_spec {
 int boot_spec_split(char *fields, bool has_uuid, struct boot_spec *spec, char *why, size_t why_len);
 
 /*
- * Whether data starts like an initramfs Linux unpacks here: a gzip stream or a newc cpio archive.
- * Returns NULL if so, else what is wrong.
+ * Whether data starts like an initramfs Linux unpacks here: a gzip stream, a zstd frame or a newc
+ * cpio archive. Returns NULL if so, else what is wrong.
  */
 const char *boot_initrd_check(const void *data, size_t size);
 

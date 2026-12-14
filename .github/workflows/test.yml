@@ -35,10 +35,6 @@ jobs:
             compiler: gcc
           - os: ubuntu-latest
             compiler: llvm
-          - os: macos-26
-            compiler: llvm-brew
-          - os: macos-15
-            compiler: llvm-brew
 
     steps:
       - uses: actions/checkout@v7
@@ -77,11 +73,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y llvm lld
 
-      - name: Install Clang on macOS w/ brew
-        if: matrix.compiler == 'llvm-brew'
-        run: |
-          brew install llvm lld
-
       - name: Test PMP boot data fixups
         run: sh tests/run-pmp-boot-data.sh
 
@@ -96,6 +87,9 @@ jobs:
 
       - name: Test boot= splitting and initramfs checks
         run: sh tests/run-boot-spec.sh
+
+      - name: Test the legacy /chosen aliases
+        run: sh tests/run-kboot-legacy.sh
 
       - name: Run pytest with clang
         if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'llvm'

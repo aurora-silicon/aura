@@ -68,8 +68,11 @@ int main(void)
     refused("Image;x.dtb;", false, "field 3 (initramfs) is empty");
 
     static const unsigned char gz[18] = {0x1f, 0x8b};
+    static const unsigned char zstd[4] = {0x28, 0xb5, 0x2f, 0xfd};
     assert(!boot_initrd_check(gz, sizeof(gz)));
     assert(boot_initrd_check(gz, 17));
+    assert(!boot_initrd_check(zstd, sizeof(zstd)));
+    assert(boot_initrd_check(zstd, 3));
     assert(!boot_initrd_check("070701", 6) && !boot_initrd_check("070702", 6));
     assert(strstr(boot_initrd_check("070707", 6), "newc"));
     assert(boot_initrd_check("\0\0\0\0\0\0", 6));

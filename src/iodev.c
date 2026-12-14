@@ -24,7 +24,9 @@
 extern struct iodev iodev_uart;
 extern struct iodev iodev_dockchannel_uart;
 extern struct iodev iodev_fb;
+#ifndef STAGE1
 extern struct iodev iodev_log;
+#endif
 extern struct iodev iodev_usb_vuart;
 
 /* clang-format off */
@@ -33,7 +35,9 @@ struct iodev *iodevs[IODEV_NUM] = {
     [IODEV_DOCKCHANNEL_UART] = &iodev_dockchannel_uart,
     [IODEV_FB] = &iodev_fb,
     [IODEV_USB_VUART] = &iodev_usb_vuart,
+#ifndef STAGE1
     [IODEV_LOG] = &iodev_log,
+#endif
 };
 /* clang-format on */
 

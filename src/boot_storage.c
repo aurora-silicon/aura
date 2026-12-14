@@ -13,6 +13,7 @@
 #include "secboot.h"
 #include "string.h"
 #include "utils.h"
+#include "wdt.h"
 #include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
@@ -246,7 +247,9 @@ out:
  * aura-try for boot=: an armed marker at the ESP root naming "<kernel>;<dtb>;<initramfs>[;...]"
  * boots those files once instead of the configured ones (trial.rs). The marker is spent before they
  * are read, so if the trial never comes up, the next boot takes the configured files again.
- * Linux finds the line in chosen/aurora,trial.
+ * Once the trial files validate, enable trial mode and arm the trial watchdog (wdt.c) so the
+ * hand-off keeps it running into the next stage instead of disarming the boot watchdog, and record
+ * the trial line in chosen/aurora,trial and its ESP in chosen/asahi,efi-system-partition.
  */
 static bool boot_storage_trial(const char *uuid, struct kernel_header **kernel, void **fdt)
 {
@@ -269,6 +272,11 @@ static bool boot_storage_trial(const char *uuid, struct kernel_header **kernel, 
     }
     if (kboot_set_chosen("aurora,trial", trial) < 0)
         printf("boot: could not record the trial in chosen\n");
+    if (kboot_set_chosen("asahi,efi-system-partition", uuid) < 0)
+        printf("boot: could not record the trial ESP in chosen\n");
+    boot_options_set_trial(true);
+    if (wdt_arm_trial())
+        printf("WDT: could not arm the trial watchdog\n");
     free(trial);
     return true;
 

@@ -7,7 +7,7 @@ import subprocess
 def test_t6040_usb2_device_tunables_all_or_nothing(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/kboot_atc.c").read_text()
-    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_info {")]
+    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_hw {")]
     start = source.index("static int dt_append_atc_tunable(")
     append = source[start:source.index("\n}", start) + 2] + "\n"
     start = source.index("static const char *const j614s_phys[]")

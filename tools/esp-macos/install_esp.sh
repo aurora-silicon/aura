@@ -5,8 +5,9 @@
 #
 #   install_esp.sh [--esp <mountpoint>] --partuuid <uuid> [--dry-run] <staging dir>
 #
-# It only ever writes aurora/macos/* and m1n1/stage2-macos.bin. It never touches
-# m1n1/hv_boot.bin (the Linux Stage 2), aurora-linux/, the Linux kernels, the boot loader, the aura-try marker or NVRAM, so how
+# It only ever writes aurora/macos/* and aurora/stage2-macos.bin (plus refreshing an existing
+# alternate-path stage2-macos.bin if one is already present on the ESP). It never touches
+# aurora/boot.bin, m1n1/hv_boot.bin (the Linux Stage 2), aurora-linux/, the Linux kernels, the boot loader, the aura-try marker or NVRAM, so how
 # Linux boots does not change. Safe to rerun: a file already correct is skipped, a new one goes
 # to a temporary name, is checked, and only then replaces the old one. Selecting this mode is a
 # separate step (arm_trial.sh).
@@ -30,7 +31,19 @@ done
 [ $# -eq 1 ] || { echo "usage: $0 [--esp <mountpoint>] --partuuid <uuid> [--dry-run] <staging dir>" >&2; exit 2; }
 SRC=$1
 BUNDLE=aurora/macos
-STAGE2=m1n1/stage2-macos.bin
+AURORA_STAGE2=aurora/stage2-macos.bin
+LEGACY_STAGE2=m1n1/stage2-macos.bin
+if [ -f "$SRC/$AURORA_STAGE2" ]; then
+    STAGE2=$AURORA_STAGE2
+    OTHER_STAGE2=$LEGACY_STAGE2
+elif [ -f "$SRC/$LEGACY_STAGE2" ]; then
+    # LEGACY-ASAHI(2027-02-28): accept staging trees built before the aurora/ path rename.
+    STAGE2=$LEGACY_STAGE2
+    OTHER_STAGE2=$AURORA_STAGE2
+else
+    STAGE2=$AURORA_STAGE2
+    OTHER_STAGE2=$LEGACY_STAGE2
+fi
 
 die() { echo "install_esp: $*" >&2; exit 1; }
 [ -n "$PARTUUID" ] || die "--partuuid is required"
@@ -48,7 +61,7 @@ fi
 while read -r want name; do
     [ -n "$name" ] || continue
     case "$name" in
-        ../../m1n1/stage2-macos.bin) f=$SRC/$STAGE2 ;;
+        "../../$STAGE2") f=$SRC/$STAGE2 ;;
         */*|..*) die "unexpected name in SHA256SUMS: $name" ;;
         *) f=$SRC/$BUNDLE/$name ;;
     esac
@@ -90,6 +103,10 @@ fi
 echo "ESP: $ESP (PARTUUID $PARTUUID)"
 
 # Room for what has to change. A replaced file exists twice for a moment, so count it in full.
+REFRESH_OTHER=0
+if [ -f "$ESP/$OTHER_STAGE2" ]; then
+    REFRESH_OTHER=1
+fi
 need=0
 for f in "$SRC/$BUNDLE"/* "$SRC/$STAGE2"; do
     case "$f" in
@@ -100,6 +117,9 @@ for f in "$SRC/$BUNDLE"/* "$SRC/$STAGE2"; do
         need=$((need + $(wc -c < "$f")))
     fi
 done
+if [ "$REFRESH_OTHER" = 1 ] && [ "$(sha "$ESP/$OTHER_STAGE2")" != "$(sha "$SRC/$STAGE2")" ]; then
+    need=$((need + $(wc -c < "$SRC/$STAGE2")))
+fi
 free=$(df -k "$ESP" | awk 'NR==2 { print $4 }')
 [ "$need" -eq 0 ] || [ $((need / 1024 + 1024)) -le "$free" ] ||
     die "the ESP has $free KiB free and this needs $((need / 1024 + 1024)) KiB"
@@ -122,7 +142,7 @@ copy_one() { # source, destination
     echo "  copied   ${2#"$ESP"/}"
 }
 
-[ "$DRY" = 1 ] || mkdir -p "$ESP/$BUNDLE"
+[ "$DRY" = 1 ] || mkdir -p "$ESP/$BUNDLE" "$ESP/$(dirname "$STAGE2")"
 for f in "$SRC/$BUNDLE"/*; do
     n=$(basename "$f")
     # The manifest and the image last: until they land, an older complete bundle stays valid only
@@ -132,6 +152,9 @@ for f in "$SRC/$BUNDLE"/*; do
 done
 copy_one "$SRC/$BUNDLE/manifest.txt" "$ESP/$BUNDLE/manifest.txt"
 copy_one "$SRC/$STAGE2" "$ESP/$STAGE2"
+if [ "$REFRESH_OTHER" = 1 ]; then
+    copy_one "$SRC/$STAGE2" "$ESP/$OTHER_STAGE2"
+fi
 
 if [ "$DRY" = 0 ]; then
     sync
@@ -139,11 +162,15 @@ if [ "$DRY" = 0 ]; then
     while read -r want name; do
         [ -n "$name" ] || continue
         case "$name" in
-            ../../m1n1/stage2-macos.bin) f=$ESP/$STAGE2 ;;
+            "../../$STAGE2") f=$ESP/$STAGE2 ;;
             *) f=$ESP/$BUNDLE/$name ;;
         esac
         [ "$(sha "$f")" = "$want" ] || die "$f fails its SHA-256 on the ESP"
     done < "$SRC/$BUNDLE/SHA256SUMS"
+    if [ "$REFRESH_OTHER" = 1 ]; then
+        [ "$(sha "$ESP/$OTHER_STAGE2")" = "$(sha "$SRC/$STAGE2")" ] ||
+            die "$ESP/$OTHER_STAGE2 fails its SHA-256 on the ESP"
+    fi
     echo "installed and verified. Linux's boot is unchanged."
     echo "To boot macOS once: tools/esp-macos/arm_trial.sh --esp $ESP"
 fi

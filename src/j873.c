@@ -34,7 +34,7 @@
 struct j873_usb {
     unsigned id;
     u64 aon, bank, gate, dart0, dart1, pipe, phy, evt, dwc;
-    const char *hpm;
+    bool has_hpm;
     const char *hub; /* ADT node whose function-usb3hub_rst holds a hub behind this port in reset */
 };
 
@@ -54,7 +54,7 @@ static const struct j873_usb j873_usb0 = {
     .phy = 0x402418000,
     .evt = 0x402448000,
     .dwc = 0x402430000,
-    .hpm = "/arm-io/nub-spmi-a0/hpm0",
+    .has_hpm = true,
 };
 
 static const struct j873_usb j873_usb[] = {
@@ -69,7 +69,7 @@ static const struct j873_usb j873_usb[] = {
         .phy = 0x40a418000,
         .evt = 0x40a448000,
         .dwc = 0x40a430000,
-        .hpm = "/arm-io/nub-spmi-a0/hpm1",
+        .has_hpm = true,
     },
     {
         .id = 2,
@@ -97,7 +97,7 @@ static const struct j873_usb j873_usb[] = {
         .phy = 0x412418000,
         .evt = 0x412448000,
         .dwc = 0x412430000,
-        .hpm = "/arm-io/nub-spmi-a0/hpm3",
+        .has_hpm = true,
     },
 };
 
@@ -119,10 +119,22 @@ static bool j873_usb_described(const struct j873_usb *u)
            !adt_get_reg(adt, trace, "reg", 3, &pipe, NULL) && pipe == u->pipe;
 }
 
-/* The port controller is woken only where the ADT has it. */
-static bool j873_hpm_described(const struct j873_usb *u)
+/* Locate the port controller under whichever SPMI bus the board's ADT wires it to. */
+static bool j873_hpm_find(const struct j873_usb *u, char *bus, size_t bus_len, char *path,
+                          size_t path_len)
 {
-    return u->hpm && adt_path_offset(adt, u->hpm) >= 0;
+    static const char *const buses[] = {"/arm-io/nub-spmi-a0", "/arm-io/nub-spmi-a1"};
+
+    if (!u->has_hpm)
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(buses); i++) {
+        snprintf(path, path_len, "%s/hpm%u", buses[i], u->id);
+        if (adt_path_offset(adt, path) >= 0) {
+            snprintf(bus, bus_len, "%s", buses[i]);
+            return true;
+        }
+    }
+    return false;
 }
 
 static int expect(u64 addr, u32 want, u32 mask, const char *what)
@@ -144,9 +156,13 @@ static int wait32(u64 addr, u32 mask, u32 want, const char *what)
 
 /* iBoot leaves the port controller in power state 7, where it does not
  * detect a plug; wake it the way usb_init() does on other machines. */
-static int j873_hpm_wake(const char *path)
+static int j873_hpm_wake(const struct j873_usb *u)
 {
-    spmi_dev_t *spmi = spmi_init("/arm-io/nub-spmi-a0");
+    char bus[32], path[48];
+
+    if (!j873_hpm_find(u, bus, sizeof(bus), path, sizeof(path)))
+        return 0;
+    spmi_dev_t *spmi = spmi_init(bus);
     if (!spmi)
         return -1;
     tps6598x_dev_t *tps = tps6598x_init_spmi(path, spmi);
@@ -247,7 +263,7 @@ static int j873_usb_prep_one(const struct j873_usb *u)
         printf("j873: usb-drd%u already in host mode\n", u->id);
         return 0;
     }
-    if (j873_hpm_described(u) && j873_hpm_wake(u->hpm))
+    if (j873_hpm_wake(u))
         ret = -1;
     if (j873_usb_power(u) || j873_usb_phy_host(u)) {
         printf("j873: usb-drd%u setup failed\n", u->id);
@@ -294,12 +310,11 @@ int j873_usb_prep_host0(void)
 /* Wake the USB hosts' port controllers again after something sent them back to sleep. */
 void j873_usb_wake_hpms(void)
 {
-    if (j873_usb_described(&j873_usb0) && j873_hpm_described(&j873_usb0) &&
-        j873_usb_is_up(&j873_usb0))
-        j873_hpm_wake(j873_usb0.hpm);
+    if (j873_usb_described(&j873_usb0) && j873_usb_is_up(&j873_usb0))
+        j873_hpm_wake(&j873_usb0);
     for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
-        if (j873_usb_described(&j873_usb[i]) && j873_hpm_described(&j873_usb[i]))
-            j873_hpm_wake(j873_usb[i].hpm);
+        if (j873_usb_described(&j873_usb[i]))
+            j873_hpm_wake(&j873_usb[i]);
 }
 
 /*
@@ -397,5 +412,41 @@ int j873_n1_power(void)
     int ret = smc_adt_function_reset("/arm-io/apcie/pci-bridge0", 10);
     if (ret > 0)
         printf("j873: N1: no SMC function-reset in the ADT\n");
+    return ret ? -1 : 0;
+}
+
+/*
+ * Power the PCIe SD card reader on T8152 boards whose ADT describes an SMC
+ * function-sd_pwr_en gate (e.g. J804). Boards without one are left alone.
+ */
+int j873_sdreader_power(void)
+{
+    static const char *const paths[] = {
+        "/pcie-sdreader-helper",
+        "/arm-io/apcie/pci-bridge2/pcie-sdreader",
+    };
+    struct smc_adt_function fn;
+    const char *found = NULL;
+
+    for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
+        int ret = smc_adt_function_get(paths[i], "function-sd_pwr_en", &fn);
+        if (ret < 0)
+            return -1;
+        if (ret == 0) {
+            found = paths[i];
+            break;
+        }
+    }
+    if (!found)
+        return 0;
+
+    smc_dev_t *smc = smc_init();
+    if (!smc)
+        return -1;
+    int ret = smc_adt_function_write(smc, &fn, 1);
+    mdelay(10);
+    smc_shutdown(smc);
+    printf("j873: SD reader: %s function-sd_pwr_en %c%c%c%c enabled: %d\n", found, fn.key >> 24,
+           fn.key >> 16, fn.key >> 8, fn.key, ret);
     return ret ? -1 : 0;
 }

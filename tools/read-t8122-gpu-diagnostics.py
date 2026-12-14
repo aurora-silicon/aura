@@ -99,12 +99,17 @@ def read_export(root):
 
 
 if __name__ == '__main__':
+    default_root = Path('/sys/firmware/devicetree/base/chosen/aurora,t8122-gpu-diagnostics')
+    legacy_root = Path('/sys/firmware/devicetree/base/chosen/asahi,t8122-gpu-diagnostics')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=Path(
-        '/sys/firmware/devicetree/base/chosen/asahi,t8122-gpu-diagnostics'))
+    parser.add_argument('--root', type=Path, default=None)
     args = parser.parse_args()
+    root = args.root
+    if root is None:
+        # LEGACY-ASAHI(2027-02-28): fall back to pre-rename node on older Stage 2.
+        root = default_root if default_root.exists() or not legacy_root.exists() else legacy_root
     try:
-        result = read_export(args.root)
+        result = read_export(root)
     except (OSError, ValueError) as error:
         parser.exit(1, f'T8122 diagnostics unavailable or invalid: {error}\n')
     print(json.dumps(result, indent=2))
