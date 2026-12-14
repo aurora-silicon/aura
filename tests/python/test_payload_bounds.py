@@ -443,7 +443,22 @@ static int test_kernel_invalid_header(void)
         return 1;
     }
 
-    /* 5. Valid aligned compressed kernel succeeds and returns p + image_size. */
+    /* 5. Direct short sized call to load_kernel() must not read hdr->image_size (ASan). */
+    reset_state();
+    u8 *short_k = malloc(16);
+    assert(short_k);
+    memset(short_k, 0xaa, 16);
+    next = load_kernel(short_k, 16);
+    if (next != NULL || kernel != NULL) {
+        fprintf(stderr, "short load_kernel(16) accepted: next=%p kernel=%p\n",
+                next, (void *)kernel);
+        free(short_k);
+        free(buf);
+        return 1;
+    }
+    free(short_k);
+
+    /* 6. Valid aligned compressed kernel succeeds and returns p + image_size. */
     reset_state();
     hdr->image_size = 4096;
     next = load_one_payload(buf, 128);
@@ -487,25 +502,27 @@ static int test_decompress_size_truncation(void)
 
 static int test_sig_initramfs_logo_and_var_bounds(void)
 {
-    /* 1. Inline aura_sig with sig_size == 0 must not return p (infinite loop). */
+    /* 1. Inline aura_sig with sig_size == 0 must not return p (infinite loop) and sets config_lost. */
     reset_state();
+    config_seen = true;
     u8 sig[64] = {0};
     memcpy(sig, "aura_sig", 8);
     u32 rec_size = 0;
     memcpy(sig + 8, &rec_size, 4);
     void *next = load_one_payload(sig, 0);
-    if (next != NULL) {
-        fprintf(stderr, "sig(size=0) returned %p instead of NULL\n", next);
+    if (next != NULL || !config_lost) {
+        fprintf(stderr, "sig(size=0) returned %p lost=%d instead of NULL/1\n", next, config_lost);
         return 1;
     }
 
-    /* 2. Inline aura_sig with sig_size == 8 (< 12) must fail. */
+    /* 2. Inline aura_sig with sig_size == 8 (< 12) must fail and set config_lost. */
     reset_state();
+    config_seen = true;
     rec_size = 8;
     memcpy(sig + 8, &rec_size, 4);
     next = load_one_payload(sig, 0);
-    if (next != NULL) {
-        fprintf(stderr, "sig(size=8) returned %p instead of NULL\n", next);
+    if (next != NULL || !config_lost) {
+        fprintf(stderr, "sig(size=8) returned %p lost=%d instead of NULL/1\n", next, config_lost);
         return 1;
     }
 
@@ -518,6 +535,33 @@ static int test_sig_initramfs_logo_and_var_bounds(void)
         fprintf(stderr, "valid inline sig returned %p, expected %p\n", next, (void *)(sig + 24));
         return 1;
     }
+
+    /* 3b. Sized aura_sig skips valid record without OOB trailer probe and rejects oversized/zero. */
+    reset_state();
+    u8 *sized_sig = malloc(24);
+    assert(sized_sig);
+    memset(sized_sig, 0, 24);
+    memcpy(sized_sig, "aura_sig", 8);
+    rec_size = 24;
+    memcpy(sized_sig + 8, &rec_size, 4);
+    next = load_one_payload(sized_sig, 24);
+    if (next != sized_sig + 24) {
+        fprintf(stderr, "valid sized sig returned %p, expected %p\n",
+                next, (void *)(sized_sig + 24));
+        free(sized_sig);
+        return 1;
+    }
+    reset_state();
+    config_seen = true;
+    rec_size = 32;
+    memcpy(sized_sig + 8, &rec_size, 4);
+    next = load_one_payload(sized_sig, 24);
+    if (next != NULL || !config_lost) {
+        fprintf(stderr, "oversized sized sig accepted: next=%p lost=%d\n", next, config_lost);
+        free(sized_sig);
+        return 1;
+    }
+    free(sized_sig);
 
     /* 4. Sized aura_initramfs claiming more bytes than remain must be rejected. */
     reset_state();

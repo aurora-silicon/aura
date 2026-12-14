@@ -233,8 +233,12 @@ static void *load_kernel(void *p, size_t size)
 {
     struct kernel_header *hdr = p;
 
-    if ((size && size < sizeof(*hdr)) || hdr->image_size < sizeof(*hdr) ||
-        (size && size > hdr->image_size) ||
+    if (size && size < sizeof(*hdr)) {
+        printf("Ignoring a truncated kernel at %p (size=0x%lx)\n", p, (unsigned long)size);
+        return NULL;
+    }
+
+    if (hdr->image_size < sizeof(*hdr) || (size && size > hdr->image_size) ||
         hdr->image_size > (u64)(UINTPTR_MAX - (uintptr_t)p)) {
         printf("Ignoring an invalid kernel at %p (size=0x%lx, image_size=0x%lx)\n", p,
                (unsigned long)size, (unsigned long)hdr->image_size);
@@ -322,6 +326,39 @@ static const char *const config_names[] = {
 };
 
 /* The start of a line of a variable m1n1 knows */
+#ifdef STAGE1
+static bool config_line(const char *s)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(config_names); i++)
+        if (!strncmp(s, config_names[i], strlen(config_names[i])))
+            return true;
+    return false;
+}
+
+/* check_var() cannot read this line: lost if it is one of m1n1's */
+static bool config_unreadable(u8 *p)
+{
+    if (config_line((char *)p))
+        config_lost = true;
+    return false;
+}
+
+static bool check_var(u8 **p)
+{
+    char *val = memchr(*p, '=', strnlen((char *)*p, MAX_VAR_NAME + 1));
+    if (!val)
+        return config_unreadable(*p);
+    /* A line without '=' took the lines after it into this name */
+    for (char *nl = memchr(*p, '\n', val - (char *)*p); nl; nl = memchr(nl + 1, '\n', val - nl - 1))
+        if (config_line(nl + 1))
+            config_lost = true;
+
+    val++;
+
+    char *end = memchr(val, '\n', strnlen(val, MAX_VAR_SIZE + 1));
+    if (!end)
+        return config_unreadable(*p);
+#else
 static bool config_line(const char *s, size_t max_len)
 {
     for (size_t i = 0; i < ARRAY_SIZE(config_names); i++) {
@@ -364,6 +401,7 @@ static bool check_var(u8 **p, size_t size)
     char *end = memchr(val, '\n', strnlen(val, val_lim));
     if (!end)
         return config_unreadable(*p, size);
+#endif
 
     *end = 0;
     printf("Found variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
@@ -432,50 +470,7 @@ static bool check_var(u8 **p, size_t size)
 }
 
 #ifndef STAGE1
-static void *load_sized_payload(u8 *p, size_t size)
-{
-    size_t hdr;
-
-    if (size >= PAYLOAD_PREFIX_LEN + sizeof initramfs_magic + 4 &&
-        (hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
-        u32 initrd_size;
-        memcpy(&initrd_size, p + hdr, 4);
-        if (initrd_size > size - (hdr + 4)) {
-            printf("Ignoring truncated initramfs payload at %p (0x%x > 0x%lx)\n", p, initrd_size,
-                   (unsigned long)(size - (hdr + 4)));
-            return NULL;
-        }
-        printf("Found an initramfs payload at %p, 0x%x bytes\n", p, initrd_size);
-        p += hdr + 4;
-        return load_cpio(p, initrd_size);
-    } else if (size >= PAYLOAD_PREFIX_LEN + sizeof custom_logo_magic &&
-               (hdr = payload_record(p, custom_logo_magic, sizeof custom_logo_magic))) {
-        if (size < hdr + CUSTOM_LOGO_SIZE) {
-            printf("Ignoring truncated custom logo payload at %p\n", p);
-            return NULL;
-        }
-        printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
-               hdr + CUSTOM_LOGO_SIZE);
-        return p + hdr + CUSTOM_LOGO_SIZE;
-    } else if ((size >= sizeof empty && !memcmp(p, empty, sizeof empty)) ||
-               (size >= 0x05 + sizeof img4_magic &&
-                !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) || // SEPFW after aura
-               (size >= sizeof prelink_info_magic &&
-                !memcmp(p, prelink_info_magic, sizeof prelink_info_magic))) {
-        /* Before check_var(): an end whose bytes also read as a line is still the end */
-        printf("No more payloads at %p\n", p);
-        return NULL;
-    } else if (check_var(&p, size)) {
-        return p;
-    } else {
-        payload_scan_stopped();
-        if (size >= 4)
-            printf("Unknown payload at %p (magic: %02x%02x%02x%02x)\n", p, p[0], p[1], p[2], p[3]);
-        else
-            printf("Unknown payload at %p (%lu bytes)\n", p, (unsigned long)size);
-        return NULL;
-    }
-}
+static void *load_sized_payload(u8 *p, size_t size);
 #endif
 
 static void *load_one_payload(void *start, size_t size)
@@ -514,10 +509,13 @@ static void *load_one_payload(void *start, size_t size)
         if ((hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
         u32 sig_size;
         memcpy(&sig_size, p + hdr, 4);
+#ifndef STAGE1
         if (sig_size < hdr + 4) {
             printf("Invalid signature record size 0x%x at %p\n", sig_size, p);
+            payload_scan_stopped();
             return NULL;
         }
+#endif
 
         printf("Found a signature at %p, skipping 0x%x bytes\n", p, sig_size);
         /*
@@ -560,7 +558,11 @@ static void *load_one_payload(void *start, size_t size)
         /* Before check_var(): an end whose bytes also read as a line is still the end */
         printf("No more payloads at %p\n", p);
         return NULL;
+#ifdef STAGE1
+    } else if (check_var(&p)) {
+#else
     } else if (check_var(&p, 0)) {
+#endif
         return p;
     } else {
         payload_scan_stopped();
@@ -568,6 +570,72 @@ static void *load_one_payload(void *start, size_t size)
         return NULL;
     }
 }
+
+#ifndef STAGE1
+static void *load_sized_payload(u8 *p, size_t size)
+{
+    size_t hdr;
+
+    if (size >= PAYLOAD_PREFIX_LEN + sizeof sig_magic + 4 &&
+        (hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
+        u32 sig_size;
+        memcpy(&sig_size, p + hdr, 4);
+        if (sig_size < hdr + 4 || sig_size > size) {
+            printf("Invalid signature record size 0x%x at %p\n", sig_size, p);
+            payload_scan_stopped();
+            return NULL;
+        }
+        printf("Found a signature at %p, skipping 0x%x bytes\n", p, sig_size);
+        if (size - sig_size >= 16 && !memcmp(p + sig_size + 8, "AURSIGT1", 8)) {
+#ifdef ESP_STAGE2
+            printf("Found an image trailer, reading the loader lines after it\n");
+            return p + sig_size + 16;
+#else
+            return NULL;
+#endif
+        }
+        return p + sig_size;
+    } else if (size >= PAYLOAD_PREFIX_LEN + sizeof initramfs_magic + 4 &&
+               (hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
+        u32 initrd_size;
+        memcpy(&initrd_size, p + hdr, 4);
+        if (initrd_size > size - (hdr + 4)) {
+            printf("Ignoring truncated initramfs payload at %p (0x%x > 0x%lx)\n", p, initrd_size,
+                   (unsigned long)(size - (hdr + 4)));
+            return NULL;
+        }
+        printf("Found an initramfs payload at %p, 0x%x bytes\n", p, initrd_size);
+        p += hdr + 4;
+        return load_cpio(p, initrd_size);
+    } else if (size >= PAYLOAD_PREFIX_LEN + sizeof custom_logo_magic &&
+               (hdr = payload_record(p, custom_logo_magic, sizeof custom_logo_magic))) {
+        if (size < hdr + CUSTOM_LOGO_SIZE) {
+            printf("Ignoring truncated custom logo payload at %p\n", p);
+            return NULL;
+        }
+        printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
+               hdr + CUSTOM_LOGO_SIZE);
+        return p + hdr + CUSTOM_LOGO_SIZE;
+    } else if ((size >= sizeof empty && !memcmp(p, empty, sizeof empty)) ||
+               (size >= 0x05 + sizeof img4_magic &&
+                !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) || // SEPFW after aura
+               (size >= sizeof prelink_info_magic &&
+                !memcmp(p, prelink_info_magic, sizeof prelink_info_magic))) {
+        /* Before check_var(): an end whose bytes also read as a line is still the end */
+        printf("No more payloads at %p\n", p);
+        return NULL;
+    } else if (check_var(&p, size)) {
+        return p;
+    } else {
+        payload_scan_stopped();
+        if (size >= 4)
+            printf("Unknown payload at %p (magic: %02x%02x%02x%02x)\n", p, p[0], p[1], p[2], p[3]);
+        else
+            printf("Unknown payload at %p (%lu bytes)\n", p, (unsigned long)size);
+        return NULL;
+    }
+}
+#endif
 
 /* The scan ends at data it cannot step over, an unknown payload or an invalid inline devicetree */
 static void payload_scan_stopped(void)

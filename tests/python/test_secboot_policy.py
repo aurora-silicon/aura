@@ -573,6 +573,7 @@ def test_the_payload_scan_goes_on_after_an_image_trailer(tmp_path, esp_stage2):
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+static void payload_scan_stopped(void) {}
 CONSTS
 RECORD
 static void *sig_record(u8 *p)
