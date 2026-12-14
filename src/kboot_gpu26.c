@@ -160,6 +160,22 @@ static const struct gpu26_target t6034_target = {
     .calibrate = dt_gpu_t6031_27_check,
 };
 
+/*
+ * Dual-die G15D (T6032, M3 Ultra): 27.2 handoff verified from the original ADT.
+ * Only DT/ADT SGX and ASC window equality is checked here; Linux powers the dual-die
+ * domain and verifies the hardware ID, 80-bit core mask, and firmware TEXT digest.
+ */
+static const struct gpu26_target t6032_target = {
+    .tag = "T6032",
+    .sgx_compat = "gpu,t6032",
+    .gpu_compat = "apple,agx-t6032",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .fw_va = T8122_GPU_FW_VA,
+    .mbox_compat = "apple,t6031-agx-asc-mailbox",
+    .handoff_version = "apple,g16-handoff-version",
+    .calibrate = dt_gpu_t6032_27_check,
+};
+
 struct t8122_gpu_fw {
     const struct gpu26_target *t;
     u64 base[T8122_GPU_REGIONS], size[T8122_GPU_REGIONS];
@@ -953,17 +969,19 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * Both G15C configurations use the T6030 publication. Nothing is enabled unless all of
- * it succeeds, and no failure stops the boot: the GPU node then stays disabled and, as on T6030
- * and T8122, the preloaded firmware and UAT pages the ADT describes stay out of System RAM.
+ * G15C (T6031/T6034) and dual-die G15D (T6032) use the T6030 27.2 publication. Nothing is enabled
+ * unless all of it succeeds, and no failure stops the boot: the GPU node then stays disabled and,
+ * as on T6030 and T8122, the preloaded firmware and UAT pages the ADT describes stay out of
+ * System RAM.
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
     int gpu = fdt_path_offset(dt, "gpu");
-    const struct gpu26_target *target =
-        gpu >= 0 && !fdt_node_check_compatible(dt, gpu, t6034_target.gpu_compat)
-            ? &t6034_target
-            : &t6031_target;
+    const struct gpu26_target *target = &t6031_target;
+    if (gpu >= 0 && !fdt_node_check_compatible(dt, gpu, t6034_target.gpu_compat))
+        target = &t6034_target;
+    else if (gpu >= 0 && !fdt_node_check_compatible(dt, gpu, t6032_target.gpu_compat))
+        target = &t6032_target;
     struct t6030_handoff h = {.image = image};
 
     if (image && image->version == V27_2 && !gpu26_read_adt(target, &h.fw) &&

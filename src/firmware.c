@@ -379,8 +379,7 @@ static const struct gfx_fw_image gfx_fw_images[] = {
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
     /*
      * T6032 (M3 Ultra, G15D): the headerless armfw_g15d images iBoot loads on macOS 27.2
-     * (26B123/26B131). Identified from the IPSW; dual-die T6032 handoff remains refused in
-     * kboot_gpu.c until multi-die 27.2 setup is wired.
+     * (26B123/26B131). Identified from the IPSW for the dual-die T6032 27.2 handoff.
      */
     {T6032, V27_2, "g15d 27.2 a000", {0}, 0, 0, 0x64000, false, "3222C3EF-23C3-3C04-9070-94ED8D59100B"},
     {T6032, V27_2, "g15d 27.2 b000", {0}, 0, 0, 0x64000, false, "FAA12FBE-4253-31AB-811F-A8B6F280D9A2"},

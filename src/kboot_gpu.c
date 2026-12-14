@@ -2336,6 +2336,32 @@ int dt_gpu_t6031_27_check(void *dt)
 }
 
 /*
+ * kboot_gpu26.c's T6032 (G15D, two dies) target: verify DT/ADT SGX and ASC window equality
+ * without powering the dual-die domain in Stage 2; Linux powers ps_gfx and validates the GPU ID,
+ * 80-bit core mask, and firmware TEXT digest before starting firmware.
+ */
+int dt_gpu_t6032_27_check(void *dt)
+{
+    int gpu = fdt_path_offset(dt, "gpu");
+    int sgx_path[8], asc_path[8];
+    u64 sgx_base, asc_base, dt_sgx, dt_asc;
+
+    if (gpu < 0)
+        return -1;
+    if (adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path) < 0 ||
+        adt_get_reg(adt, sgx_path, "reg", 0, &sgx_base, NULL) < 0 ||
+        adt_path_offset_trace(adt, "/arm-io/gfx-asc", asc_path) < 0 ||
+        adt_get_reg(adt, asc_path, "reg", 0, &asc_base, NULL) < 0)
+        bail("ADT: GPU: T6032: no sgx or gfx-asc reg 0\n");
+    if (g15_dt_reg_by_name(dt, gpu, "sgx", &dt_sgx) || g15_dt_reg_by_name(dt, gpu, "asc", &dt_asc))
+        return -1;
+    if (dt_sgx != sgx_base || dt_asc != asc_base)
+        bail("FDT: GPU: T6032: DT sgx/asc 0x%lx/0x%lx do not match ADT 0x%lx/0x%lx\n", dt_sgx,
+             dt_asc, sgx_base, asc_base);
+    return 0;
+}
+
+/*
  * Calibrate on the scratch DT before Linux starts the firmware. Take the OPPs
  * and SRAM voltages from this Mac and release SGX after the bounded identity read.
  * T8122 also requires the powered-identity witness for firmware admission.
@@ -3072,6 +3098,39 @@ static int dt_set_gpu_t6034(void *dt)
     if (native)
         return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6034);
+
+disabled:
+    g15_disable(dt);
+    return 0;
+}
+
+/*
+ * T6032 (M3 Ultra, dual-die G15D): publish the 27.2 handoff for a known 27.2 image when the
+ * device tree describes T6032 and neither config loss nor an explicit opt-out disables it.
+ * Pre-27.2 images have no T6032 stand-in setup and stay disabled.
+ */
+static int dt_set_gpu_t6032(void *dt)
+{
+    if (chip_id != T6032 || fdt_node_check_compatible(dt, 0, "apple,t6032"))
+        return 0;
+
+    int chosen = fdt_path_offset(dt, "/chosen");
+    const char *name = "aurora,t6032-gpu";
+    if (kboot_config_lost() || chosen < 0)
+        goto disabled;
+
+    if (fdt_getprop(dt, chosen, name, NULL) == NULL)
+        name = "aurora,m3-defaults";
+    if (fdt_getprop(dt, chosen, name, NULL) && !g15_optin(dt, name))
+        goto disabled;
+
+    const struct fw_version_info *image = firmware_gfx_version(chip_id);
+    if (image && image->version == V27_2)
+        return dt_set_gpu_t6031_27(dt, image);
+
+    printf("FDT: GPU: T6032: handoff refused: no known T6032 27.2 gfx firmware image for OS "
+           "firmware %s\n",
+           os_firmware.string);
 
 disabled:
     g15_disable(dt);
@@ -5632,17 +5691,7 @@ int dt_set_gpu(void *dt)
         case T6034:
             return dt_set_gpu_t6034(dt);
         case T6032:
-            /*
-             * T6032 (J575D): refused until the firmware ABI exists. Missing pieces, each one a
-             * flip-plus-table-row after this is in place: the loaded G15-family image identity
-             * (a T6032 row in firmware.c's gfx_fw_images[]) and a GPU setup with the T6032
-             * topology (the 27.0.1 ADT names gpu,t6032 in /arm-io/sgx) armed by its opt-in.
-             */
-            printf("FDT: GPU: T6032: handoff refused: no known T6032 gfx firmware image/ABI for "
-                   "OS firmware %s exists yet; add its identity to gfx_fw_images and a T6032 GPU "
-                   "setup, then opt in\n",
-                   os_firmware.string);
-            return 0;
+            return dt_set_gpu_t6032(dt);
         case T8122: {
             int dcp = fdt_path_offset(dt, "dcp"), len;
             const fdt32_t *profile =
