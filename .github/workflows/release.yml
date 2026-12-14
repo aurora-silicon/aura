@@ -14,6 +14,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - tools/package_release.py
+      - tools/emit_stage1_request.py
 permissions:
   contents: read
 # A newer push to main supersedes the run for the older main head. PR heads, tags and manual
@@ -73,6 +74,17 @@ jobs:
           done
           cd dist
           sha256sum --check SHA256SUMS
+      - name: Emit Stage 1 release metadata request
+        if: ${{ (inputs.tag != '' || github.ref_type == 'tag') && (inputs.tag || github.ref_name) == format('v{0}', env.AURA_VERSION_TAG) }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 tools/emit_stage1_request.py \
+            --dist dist \
+            --tag "$RELEASE_TAG" \
+            --version "$AURA_VERSION_TAG" \
+            --repo "${{ github.repository }}" \
+            --output "dist/stage1-release-request-${AURA_VERSION_TAG}.json"
       - uses: actions/upload-artifact@v7
         with:
           name: aura-release
