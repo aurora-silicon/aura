@@ -258,10 +258,10 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		{ 0x11EU, GL2_FTPM_MAX_TPM_BUF }, /* MAX_COMMAND_SIZE */
 		{ 0x11FU, GL2_FTPM_MAX_TPM_BUF }, /* MAX_RESPONSE_SIZE */
 		{ 0x120U, GL2_FTPM_SHA256_SIZE }, /* MAX_DIGEST */
-		{ 0x124U, sizeof(cc_table) / sizeof(cc_table[0]) }, /* TOTAL_COMMANDS */
+		{ 0x129U, sizeof(cc_table) / sizeof(cc_table[0]) }, /* TOTAL_COMMANDS */
 		{ 0x200U, 0U },          /* PERMANENT */
 		{ 0x201U, 7U },          /* STARTUP_CLEAR */
-		{ 0x207U, 255U },        /* ORDERLY_COUNT */
+		{ 0x207U, 255U },        /* HR_TRANSIENT_AVAIL */
 	};
 	(void)st;
 
