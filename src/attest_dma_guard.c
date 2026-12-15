@@ -74,10 +74,17 @@ bool attest_dart_t8020_guard_mmio(struct attest_dart_t8020_guard *g, u32 off, u6
         return true;
     }
     if (!write) {
-        if (width != 2 || (off & 3U) != 0)
-            return false;
-        *val = g->ops->hw_read32(g->ops_ctx, off);
-        return true;
+        if (width == 2 && (off & 3U) == 0) {
+            *val = g->ops->hw_read32(g->ops_ctx, off);
+            return true;
+        }
+        if (width == 3 && (off & 7U) == 0) {
+            u64 lo = g->ops->hw_read32(g->ops_ctx, off);
+            u64 hi = g->ops->hw_read32(g->ops_ctx, off + 4U);
+            *val = lo | (hi << 32);
+            return true;
+        }
+        return false;
     }
 
     t8020_lazy_sync_hw(g);
@@ -210,10 +217,17 @@ bool attest_sart_guard_mmio(struct attest_sart_guard *g, u32 off, u64 *val, bool
         return true;
     }
     if (!write) {
-        if (width != 2 || (off & 3U) != 0)
-            return false;
-        *val = g->ops->hw_read32(g->ops_ctx, off);
-        return true;
+        if (width == 2 && (off & 3U) == 0) {
+            *val = g->ops->hw_read32(g->ops_ctx, off);
+            return true;
+        }
+        if (width == 3 && (off & 7U) == 0) {
+            u64 lo = g->ops->hw_read32(g->ops_ctx, off);
+            u64 hi = g->ops->hw_read32(g->ops_ctx, off + 4U);
+            *val = lo | (hi << 32);
+            return true;
+        }
+        return false;
     }
 
     sart_lazy_sync_hw(g);
@@ -343,60 +357,94 @@ int attest_uat_guard_init(struct attest_uat_guard *g, enum attest_uat_role role,
     return 0;
 }
 
-bool attest_uat_guard_mmio(struct attest_uat_guard *g, u32 off, u64 *val, bool write, int width)
+static bool uat_audit_one_word(struct attest_uat_guard *g, u32 off, u64 wval)
 {
-    if (!g || !val || !g->ops)
-        return false;
-
-    /* UAT TTBAT, L1 root, and L2 entries are 64-bit aligned; reject sub-64b/unaligned writes. */
-    if (write && (width != 3 || (off & 7U) != 0 || off >= g->region_size)) {
-        g->blocked_malformed++;
-        return true;
-    }
-    if (!write) {
-        if (width != 3 || (off & 7U) != 0 || off >= g->region_size)
-            return false;
-        *val = g->ops->hw_read64(g->ops_ctx, off);
-        return true;
-    }
-
-    u64 wval = *val;
     if (g->role == ATTEST_UAT_TTBAT) {
         if (off >= UAT_G_TTBAT_BYTES) {
             g->blocked_malformed++;
-            return true;
+            return false;
         }
         if (wval & UAT_G_DESC_VALID) {
             u64 root_pa = wval & UAT_G_PA_MASK;
             if (!uat_audit_l1_tree(g, root_pa)) {
                 g->blocked_unsafe++;
-                return true;
+                return false;
             }
         }
-    } else if (g->role == ATTEST_UAT_L1_ROOT) {
+        return true;
+    }
+    if (g->role == ATTEST_UAT_L1_ROOT) {
         /* Pages 1..N-1 of gfx-shared-region hold firmware-owned immutable L2/L3 subtables. */
         if (off >= DART_G_PG_SIZE) {
             g->blocked_unsafe++;
-            return true;
+            return false;
         }
         u32 tables_visited = 0;
         if (!uat_audit_l1_entry(g, wval, &tables_visited)) {
             g->blocked_unsafe++;
+            return false;
+        }
+        return true;
+    }
+    if (off >= DART_G_PG_SIZE) {
+        g->blocked_unsafe++;
+        return false;
+    }
+    u32 tables_visited = 0;
+    if (!uat_audit_l2_entry(g, wval, &tables_visited)) {
+        g->blocked_unsafe++;
+        return false;
+    }
+    return true;
+}
+
+bool attest_uat_guard_mmio(struct attest_uat_guard *g, u32 off, u64 *val, bool write, int width)
+{
+    if (!g || !val || !g->ops || width < 0 || width > 6)
+        return false;
+
+    u32 bytes = 1U << (u32)width;
+    if (off >= g->region_size || bytes > g->region_size - off) {
+        if (write) {
+            g->blocked_malformed++;
             return true;
         }
-    } else {
-        if (off >= DART_G_PG_SIZE) {
-            g->blocked_unsafe++;
-            return true;
-        }
-        u32 tables_visited = 0;
-        if (!uat_audit_l2_entry(g, wval, &tables_visited)) {
-            g->blocked_unsafe++;
-            return true;
-        }
+        return false;
     }
 
-    g->audited_writes++;
-    g->ops->hw_write64(g->ops_ctx, off, wval);
+    if (!write) {
+        if (width < 3) {
+            if ((off & (bytes - 1U)) != 0)
+                return false;
+            u64 w = g->ops->hw_read64(g->ops_ctx, off & ~7U);
+            u32 shift = (off & 7U) * 8U;
+            u64 mask = (1ULL << (bytes * 8U)) - 1ULL;
+            *val = (w >> shift) & mask;
+            return true;
+        }
+        if (width > 5 || (off & 7U) != 0)
+            return false;
+        u32 nwords = bytes / 8U;
+        for (u32 i = 0; i < nwords; i++)
+            val[i] = g->ops->hw_read64(g->ops_ctx, off + 8U * i);
+        return true;
+    }
+
+    /* UAT writes must be 64-bit aligned (8B STR/STLR, 16B STP/STR Q, 32B STP Q, 64B DC ZVA). */
+    if (width < 3 || (off & 7U) != 0) {
+        g->blocked_malformed++;
+        return true;
+    }
+
+    u32 nwords = bytes / 8U;
+    /* Audit every 64-bit word before committing any word so partial bad writes never land. */
+    for (u32 i = 0; i < nwords; i++) {
+        if (!uat_audit_one_word(g, off + 8U * i, val[i]))
+            return true;
+    }
+    for (u32 i = 0; i < nwords; i++) {
+        g->audited_writes++;
+        g->ops->hw_write64(g->ops_ctx, off + 8U * i, val[i]);
+    }
     return true;
 }

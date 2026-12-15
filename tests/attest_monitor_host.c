@@ -1377,6 +1377,125 @@ static void test_platform_dma_guards(void)
     assert(attest_uat_guard_mmio(&ug_ttbat, 0, &v, true, 2));
     assert(ug_ttbat.blocked_malformed == 1);
 
+    /* 4. M4+ 4-level T8110 DART (L0->L1->L2) + 4-level dart-sep shadow + UAT multi-width ops. */
+    {
+        /* 4a. Non-SEP 4-level T8110 DART: L0 -> L1 -> L2 -> leaf PA (with bits 38..39 masked). */
+        struct fake_dart_env *e4 = calloc(1, sizeof(*e4));
+        struct attest_dart_guard *g4 = calloc(1, sizeof(*g4));
+        u64 *s3 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        assert(e4 && g4 && s3);
+        e4->regs[DART_G_PARAMS4 / 4U] = 16U;
+        assert(attest_dart_guard_init(g4, false, 0, NULL, 0, NULL, NULL, 0, 0, 0, scratch,
+                                      scratch_l2, &dops, e4) == 0);
+        /* Without scratch_l3, TCR_FOUR_LEVEL is refused fail-closed. */
+        v = DART_G_TCR_TRANSLATE | DART_G_TCR_FOUR_LEVEL;
+        assert(attest_dart_guard_mmio(g4, DART_G_TCR_BASE, &v, true, 2));
+        assert(e4->regs[DART_G_TCR_BASE / 4U] == 0 && g4->blocked_bad_ttbr == 1);
+
+        /* With scratch_l3, TCR_FOUR_LEVEL is accepted and L0->L1->L2 is audited. */
+        attest_dart_guard_set_scratch_l3(g4, s3);
+        v = DART_G_TCR_TRANSLATE | DART_G_TCR_FOUR_LEVEL;
+        assert(attest_dart_guard_mmio(g4, DART_G_TCR_BASE, &v, true, 2));
+        assert(e4->regs[DART_G_TCR_BASE / 4U] == v && g4->guest_four_level[0]);
+
+        /* L0=guest_l1[0x10] -> L1=guest_l1b[0] -> L2=guest_l2a[0] -> FAKE_SAFE_DATA_PA (+ bit38).
+         */
+        e4->guest_l1[0x10] = test_mk_pte(FAKE_GUEST_L1B_PA, DART_G_PTE_VALID);
+        e4->guest_l1b[0] = test_mk_pte(FAKE_GUEST_L2A_PA, DART_G_PTE_VALID);
+        e4->guest_l2a[0] =
+            test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS) | (1ULL << 38);
+        v = test_mk_ttbr(FAKE_GUEST_L1_PA);
+        assert(attest_dart_guard_mmio(g4, DART_G_TTBR_BASE, &v, true, 2));
+        assert(e4->regs[DART_G_TTBR_BASE / 4U] == v && g4->guest_ttbr_valid[0]);
+
+        /* Mutate leaf to EL2 AK_priv -> OP_SID flush kills SID 0 TTBR. */
+        e4->guest_l2a[1] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
+        v = (DART_G_TLB_CMD_OP_SID << DART_G_TLB_CMD_OP_SHIFT) | 0U;
+        assert(attest_dart_guard_mmio(g4, DART_G_TLB_CMD, &v, true, 2));
+        assert(e4->regs[DART_G_TTBR_BASE / 4U] == 0 && !g4->guest_ttbr_valid[0]);
+
+        /* 4b. 4-level dart-sep shadow L0 -> L1 -> L2 with BIT(40) L0 slot 0x10 + aux L0 slot 0. */
+        memset(e4, 0, sizeof(*e4));
+        struct attest_dart_guard *sg4 = calloc(1, sizeof(*sg4));
+        u64 *sl0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl1_aux = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl2_0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl2_1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl2_2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        assert(sg4 && sl0 && sl1 && sl1_aux && sl2_0 && sl2_1 && sl2_2);
+        u64 *sl2_vas[3] = {sl2_0, sl2_1, sl2_2};
+        u64 sl2_pas[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
+        assert(attest_dart_guard_init(sg4, true, 0, sl1, FAKE_SHADOW_L1_PA, sl2_vas, sl2_pas, 3,
+                                      DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, scratch_l2,
+                                      &dops, e4) == 0);
+        attest_dart_guard_set_scratch_l3(sg4, s3);
+        assert(attest_dart_guard_set_shadow_l0(sg4, sl0, FAKE_SHADOW_L1_PA + 0x40000ULL, sl1_aux,
+                                               FAKE_SHADOW_L1_PA + 0x44000ULL, 0x10U) == 0);
+        assert(attest_dart_guard_set_shadow_out(sg4, DART_G_SHADOW_OUT_IOVA,
+                                                FAKE_SHADOW_BUF + 0x4000ULL) == 0);
+        /* Switch sep_sid to 4-level mode via TCR write -> HW TTBR switches to shadow_l0_pa. */
+        v = DART_G_TCR_TRANSLATE | DART_G_TCR_FOUR_LEVEL;
+        assert(attest_dart_guard_mmio(sg4, DART_G_TCR_BASE, &v, true, 2));
+        assert(sg4->guest_four_level[0]);
+        assert(e4->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA + 0x40000ULL));
+
+        /* Install guest 4-level root: L0[0x10] -> L1=guest_l1b -> L2=guest_l2a (safe + EL2 AK). */
+        e4->guest_l1[0x10] = test_mk_pte(FAKE_GUEST_L1B_PA, DART_G_PTE_VALID);
+        e4->guest_l1b[0] = test_mk_pte(FAKE_GUEST_L2A_PA, DART_G_PTE_VALID);
+        e4->guest_l2a[1] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+        e4->guest_l2a[2] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
+        v = test_mk_ttbr(FAKE_GUEST_L1_PA);
+        assert(attest_dart_guard_mmio(sg4, DART_G_TTBR_BASE, &v, true, 2));
+        assert(e4->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA + 0x40000ULL));
+        /* Safe BIT(40) IOVA resolves; EL2 AK stripped; both EL2 shadow slots refused to guest. */
+        assert(attest_dart_guard_translate(sg4, 0x10000004000ULL) == FAKE_SAFE_DATA_PA);
+        assert(attest_dart_guard_translate(sg4, 0x10000008000ULL) == 0);
+        assert(attest_dart_guard_translate(sg4, 0x1003fffc000ULL) == 0);
+        assert(attest_dart_guard_translate(sg4, 0x1003fff8000ULL) == 0);
+        assert(sl2_0[(DART_G_SHADOW_IOVA >> DART_G_PG_SHIFT) & 0x7ffU] ==
+               test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+        assert(sl2_0[(DART_G_SHADOW_OUT_IOVA >> DART_G_PG_SHIFT) & 0x7ffU] ==
+               test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
+
+        /* 4c. GPU UAT multi-width reads (1/2/4/16/32B) and atomic STP/DC-ZVA writes (16B/64B). */
+        u64 rpair[4] = {0, 0, 0, 0};
+        uenv->ttbat[0] = 0x1122334455667788ULL;
+        uenv->ttbat[1] = 0x99aabbccddeeff00ULL;
+        assert(attest_uat_guard_mmio(&ug_ttbat, 0, rpair, false, 4));
+        assert(rpair[0] == 0x1122334455667788ULL && rpair[1] == 0x99aabbccddeeff00ULL);
+        u64 rnarrow = 0;
+        assert(attest_uat_guard_mmio(&ug_ttbat, 2, &rnarrow, false, 1));
+        assert(rnarrow == 0x5566ULL);
+        assert(attest_uat_guard_mmio(&ug_ttbat, 4, &rnarrow, false, 2));
+        assert(rnarrow == 0x11223344ULL);
+
+        /* Atomic 16B STP where word 0 is valid and word 1 targets EL2 -> neither word commits! */
+        u64 bad_stp[2] = {FAKE_GUEST_L1_PA | UAT_G_DESC_VALID, FAKE_EL2_AK_PA | UAT_G_DESC_VALID};
+        uenv->l3[0] = FAKE_SAFE_DATA_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+        uenv->ttbat[4] = 0xdeadbeefULL;
+        uenv->ttbat[5] = 0xcafebabeULL;
+        assert(attest_uat_guard_mmio(&ug_ttbat, 32, bad_stp, true, 4));
+        assert(uenv->ttbat[4] == 0xdeadbeefULL && uenv->ttbat[5] == 0xcafebabeULL);
+
+        /* Safe 64B DC ZVA zeroing 8 consecutive TTBAT words succeeds atomically. */
+        u64 zeros[8] = {0};
+        assert(attest_uat_guard_mmio(&ug_ttbat, 64, zeros, true, 6));
+        for (u32 k = 8; k < 16; k++)
+            assert(uenv->ttbat[k] == 0);
+
+        free(sl2_2);
+        free(sl2_1);
+        free(sl2_0);
+        free(sl1_aux);
+        free(sl1);
+        free(sl0);
+        free(sg4);
+        free(s3);
+        free(g4);
+        free(e4);
+    }
+
     free(us2);
     free(us1);
     free(us0);

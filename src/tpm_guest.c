@@ -2491,7 +2491,7 @@ static void tpmg_find_rvbars(void)
 #define TPMG_T8110_TTBR        0x1400UL
 
 /* Checks that [pa, pa + size) is inside guest DRAM, outside EL2-private RAM, and outside TZ. */
-static bool tpmg_sep_pa_safe(u64 pa, u64 size)
+static bool tpmg_ram_pa_safe(u64 pa, u64 size)
 {
     if (!size || !ram_base || !mem_size_actual)
         return false;
@@ -2507,6 +2507,56 @@ static bool tpmg_sep_pa_safe(u64 pa, u64 size)
         u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
         u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
         if (ce > cb && end > cb && pa < ce)
+            return false;
+    }
+    return true;
+}
+
+static bool tpmg_range_overlaps(u64 a, u64 a_end, u64 b, u64 b_size)
+{
+    if (!b || !b_size || b > UINT64_MAX - b_size)
+        return false;
+    return a_end > b && a < b + b_size;
+}
+
+/*
+ * Checks whether [pa, pa + size) is a safe DMA leaf target for general DARTs, SART, or GPU UAT:
+ * forbids EL2 image, EL2 carve-out, TZ carveouts, and all EL2-guarded control/MMIO pages
+ * (SEP mailbox, dart-sep, TIS, CPU RVBAR pages, and guarded DART/SART/UAT windows), while
+ * allowing legitimate non-guarded peripheral MMIO (< ram_base) mapped by ANE/GPU/DCP/PCIe.
+ */
+static bool tpmg_dma_pa_safe_inner(u64 pa, u64 size, bool allow_uat_regions)
+{
+    if (!size || !ram_base || !mem_size_actual)
+        return false;
+    if (pa > UINT64_MAX - size)
+        return false;
+    u64 end = pa + size;
+    u64 pa_limit = 1ULL << min(vaddr_bits, 44UL);
+    if (end > pa_limit)
+        return false;
+    if (!attest_sep_gate_dart_pa_allowed(tpmg.sep_gate, pa, size))
+        return false;
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
+        u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
+        if (ce > cb && end > cb && pa < ce)
+            return false;
+    }
+    if (tpmg_range_overlaps(pa, end, tpmg.sep_mbox, SZ_16K) ||
+        tpmg_range_overlaps(pa, end, tpmg.sep_dart, SZ_16K))
+        return false;
+    u64 tis_base = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
+    if (tpmg_range_overlaps(pa, end, tis_base, ALIGN_UP(TPMG_TIS_SIZE, SZ_16K)))
+        return false;
+    for (int i = 0; i < tpmg.n_impl; i++) {
+        if (tpmg_range_overlaps(pa, end, ALIGN_DOWN(tpmg.impl[i], SZ_16K), SZ_16K))
+            return false;
+    }
+    for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
+        if (allow_uat_regions && tpmg.dma_devs[i].kind == TPMG_DMA_UAT)
+            continue;
+        if (tpmg_range_overlaps(pa, end, tpmg.dma_devs[i].base, tpmg.dma_devs[i].size))
             return false;
     }
     return true;
@@ -2699,16 +2749,29 @@ static bool tpmg_sep_find_sid(int sep_node, int dart_node, u32 *sid_out)
     return false;
 }
 
-static bool tpmg_dart_pa_safe_cb(void *ctx, u64 pa, u64 size)
+static bool tpmg_sep_pa_safe_cb(void *ctx, u64 pa, u64 size)
 {
     UNUSED(ctx);
-    return tpmg_sep_pa_safe(pa, size);
+    return tpmg_ram_pa_safe(pa, size);
+}
+
+static bool tpmg_dma_pa_safe_cb(void *ctx, u64 pa, u64 size)
+{
+    UNUSED(ctx);
+    return tpmg_dma_pa_safe_inner(pa, size, false);
+}
+
+static bool tpmg_uat_pa_safe_cb(void *ctx, u64 pa, u64 size)
+{
+    UNUSED(ctx);
+    return tpmg_dma_pa_safe_inner(pa, size, true);
 }
 
 static bool tpmg_dart_read_page_cb(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT])
 {
     UNUSED(ctx);
-    if (!tpmg_sep_pa_safe(pa, SZ_16K))
+    /* Page tables must always reside in safe guest DRAM (never read MMIO). */
+    if (!tpmg_ram_pa_safe(pa, SZ_16K))
         return false;
     sysop("dsb ish");
     memcpy(dst, (const void *)pa, SZ_16K);
@@ -2734,8 +2797,16 @@ static void tpmg_dart_clean_pt_cb(void *ctx, const void *va, size_t len)
     sysop("dsb sy");
 }
 
+static const struct dart_guard_ops tpmg_sep_dart_ops = {
+    .pa_safe = tpmg_sep_pa_safe_cb,
+    .read_page = tpmg_dart_read_page_cb,
+    .hw_read32 = tpmg_dart_hw_read32_cb,
+    .hw_write32 = tpmg_dart_hw_write32_cb,
+    .clean_pt = tpmg_dart_clean_pt_cb,
+};
+
 static const struct dart_guard_ops tpmg_dart_ops = {
-    .pa_safe = tpmg_dart_pa_safe_cb,
+    .pa_safe = tpmg_dma_pa_safe_cb,
     .read_page = tpmg_dart_read_page_cb,
     .hw_read32 = tpmg_dart_hw_read32_cb,
     .hw_write32 = tpmg_dart_hw_write32_cb,
@@ -2789,30 +2860,44 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
                          tpmg_sep_read_guest, NULL);
     attest_sep_gate_add_priv_range(tpmg.sep_gate, tpmg.carve_base, TPMG_CARVE_SIZE);
 
-    /* Allocate EL2-owned shadow L1 + two scratch pages + 8 L2 tables in one 16 KiB-aligned slab. */
+    /* Allocate EL2 shadow L0 + 2x L1 + 3 scratch + 16 L2 tables in one 16 KiB-aligned slab. */
     if (read32(dart_pa + DART_G_PROTECT_START) & 1) {
         tpmg.sep_gate = NULL;
         return;
     }
     struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
-    u8 *slab = memalign(SZ_16K, 11 * SZ_16K);
-    u64 *sl2_vas[8];
-    u64 sl2_pas[8];
+    u8 *slab = memalign(SZ_16K, (6 + DART_G_SHADOW_L2_POOL) * SZ_16K);
+    u64 *sl2_vas[DART_G_SHADOW_L2_POOL];
+    u64 sl2_pas[DART_G_SHADOW_L2_POOL];
     if (!dg || !slab) {
         tpmg.sep_gate = NULL;
         return;
     }
-    u64 *sl1 = (u64 *)slab;
-    u64 *scratch = (u64 *)(slab + SZ_16K);
-    u64 *scratch_l2 = (u64 *)(slab + 2 * SZ_16K);
-    for (u32 i = 0; i < 8; i++) {
-        sl2_vas[i] = (u64 *)(slab + (3 + i) * SZ_16K);
+    u64 *sl0 = (u64 *)slab;
+    u64 *sl1 = (u64 *)(slab + SZ_16K);
+    u64 *sl1_aux = (u64 *)(slab + 2 * SZ_16K);
+    u64 *scratch = (u64 *)(slab + 3 * SZ_16K);
+    u64 *scratch_l2 = (u64 *)(slab + 4 * SZ_16K);
+    u64 *scratch_l3 = (u64 *)(slab + 5 * SZ_16K);
+    for (u32 i = 0; i < DART_G_SHADOW_L2_POOL; i++) {
+        sl2_vas[i] = (u64 *)(slab + (6 + i) * SZ_16K);
         sl2_pas[i] = (u64)sl2_vas[i];
     }
 
-    if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas, 8,
-                               DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow, scratch, scratch_l2,
-                               &tpmg_dart_ops, &tpmg.sep_dart) != 0 ||
+    u32 l0_idx = 0x10U; /* Default BIT(40) window (0x100_0000_0000) for 4-level M4+ dart-sep */
+    u64 vm_base = 0;
+    if (ADT_GETPROP(adt, dnode, "vm-base", &vm_base) == sizeof(vm_base) &&
+        vm_base >= (1ULL << 36))
+        l0_idx = (u32)((vm_base >> 36) & 0x7ffULL);
+
+    if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas,
+                               DART_G_SHADOW_L2_POOL, DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow,
+                               scratch, scratch_l2, &tpmg_sep_dart_ops, &tpmg.sep_dart) != 0) {
+        tpmg.sep_gate = NULL;
+        return;
+    }
+    attest_dart_guard_set_scratch_l3(dg, scratch_l3);
+    if (attest_dart_guard_set_shadow_l0(dg, sl0, (u64)sl0, sl1_aux, (u64)sl1_aux, l0_idx) != 0 ||
         attest_dart_guard_set_shadow_out(dg, DART_G_SHADOW_OUT_IOVA, (u64)tpmg.sep_shadow_out) !=
             0 ||
         hv_map_hook(tpmg.sep_dart, tpmg_sep_dart_hook, SZ_16K) != 0 ||
@@ -2825,7 +2910,8 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     tpmg.sep_gate->shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
     tpmg.sep_gate->shadow_out_buf = tpmg.sep_shadow_out;
     tpmg.sep_gate->shadow_out_cap = SZ_16K;
-    printf("TPMG-SEP: mbox=0x%lx dart=0x%lx sid=%u\n", tpmg.sep_mbox, tpmg.sep_dart, tpmg.sep_sid);
+    printf("TPMG-SEP: mbox=0x%lx dart=0x%lx sid=%u 4lvl=%d l0=%u\n", tpmg.sep_mbox, tpmg.sep_dart,
+           tpmg.sep_sid, dg->guest_four_level[sid] ? 1 : 0, l0_idx);
 }
 
 static u64 tpmg_uat_read64_cb(void *ctx, u32 off)
@@ -2843,7 +2929,7 @@ static void tpmg_uat_write64_cb(void *ctx, u32 off, u64 val)
 }
 
 static const struct uat_guard_ops tpmg_uat_ops = {
-    .pa_safe = tpmg_dart_pa_safe_cb,
+    .pa_safe = tpmg_uat_pa_safe_cb,
     .read_page = tpmg_dart_read_page_cb,
     .hw_read64 = tpmg_uat_read64_cb,
     .hw_write64 = tpmg_uat_write64_cb,
@@ -2990,10 +3076,36 @@ static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
         if (is_gen3 || is_unknown_iommu) {
             (*unguarded)++;
         } else if (is_t8110 || is_t8020 || is_t6000 || is_sart) {
-            u64 pa = 0, sz = 0;
-            if (adt_get_reg(adt, cpath, "reg", 0, &pa, &sz) < 0 || !pa || (pa & (SZ_16K - 1))) {
-                (*unguarded)++;
-            } else if (!tpmg_dma_range_registered(pa, SZ_16K)) {
+            /*
+             * Multi-instance DART nodes (e.g. dart-usb*, dart-ane, dart-isp, dart-ave) list
+             * multiple DART blocks in "reg" tagged "TRAD" in the ADT "instance" property,
+             * followed by auxiliary DAPF/PMGR regs. Guard every DART instance.
+             */
+            u32 inst_len = 0;
+            const char *inst = adt_getprop(adt, child, "instance", &inst_len);
+            bool have_inst = !is_sart && inst && inst_len >= 16 && !(inst_len % 16);
+            u32 n_regs = have_inst ? (inst_len / 16U) : (is_t8110 ? 8U : 1U);
+            u32 hooked_here = 0;
+
+            for (u32 ri = 0; ri < n_regs; ri++) {
+                if (have_inst && memcmp(inst + ri * 16U, "TRAD", 4) != 0)
+                    continue;
+                u64 pa = 0, sz = 0;
+                if (adt_get_reg(adt, cpath, "reg", (int)ri, &pa, &sz) < 0) {
+                    if (ri == 0 || have_inst)
+                        (*unguarded)++;
+                    break;
+                }
+                if (!have_inst && is_t8110 && ri > 0 && sz < 0xc000)
+                    continue;
+                if (!pa || (pa & (SZ_16K - 1))) {
+                    (*unguarded)++;
+                    continue;
+                }
+                hooked_here++;
+                if (tpmg_dma_range_registered(pa, SZ_16K))
+                    continue;
+
                 void *guard = NULL;
                 enum tpmg_dma_kind kind = TPMG_DMA_NONE;
                 u64 *base_ptr = tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS
@@ -3005,6 +3117,7 @@ static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
                         if (dg && attest_dart_guard_init(dg, false, 0, NULL, 0, NULL, NULL, 0, 0, 0,
                                                          tpmg.dma_scratch[0], tpmg.dma_scratch[1],
                                                          &tpmg_dart_ops, base_ptr) == 0) {
+                            attest_dart_guard_set_scratch_l3(dg, tpmg.dma_scratch[2]);
                             guard = dg;
                             kind = TPMG_DMA_DART_T8110;
                         }
@@ -3028,6 +3141,8 @@ static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
                 if (!tpmg_dma_register(pa, SZ_16K, kind, guard))
                     (*unguarded)++;
             }
+            if (have_inst && hooked_here == 0)
+                (*unguarded)++;
         }
 
         const char *name = adt_get_name(adt, child);
@@ -3041,7 +3156,7 @@ static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
                                      unguarded);
         }
 
-        if (depth < 5)
+        if (depth < 6)
             tpmg_dma_walk_adt(cpath, depth + 1, unguarded);
     }
     cpath[depth] = 0;
@@ -3363,6 +3478,23 @@ bool tpmg_s2_abort(u64 *regs, bool instruction)
 #endif
 
     if (!instruction && !aura) {
+        /*
+         * Guest cache maintenance (DC CVAC / DC CIVAC / DC CVAU) on a Stage-2 hooked page
+         * (e.g. GPU UAT TTBAT / pagetables) sets ESR.CM=1 with WnR=1 and is not a load/store.
+         * Clean+invalidate the cache line safely on hooked guest RAM and advance ELR.
+         */
+        if (esr & ESR_ISS_DABORT_CM) {
+            u64 pte = hv_pt_walk(ipa);
+            if (pte && !(pte & PTE_VALID)) {
+                if (ram_base && mem_size_actual && ipa >= ram_base &&
+                    ipa < ram_base + mem_size_actual) {
+                    dc_civac_range((void *)ALIGN_DOWN(ipa, 64), 64);
+                    sysop("dsb sy");
+                }
+                msr(ELR_EL2, elr + 4);
+                return true;
+            }
+        }
         struct exc_info ctx;
         tpmg_fill_ctx(&ctx, regs);
         if (hv_handle_dabort(&ctx)) {
@@ -3870,6 +4002,8 @@ static s64 tpmg_psci_features(u64 fn)
     }
 }
 
+extern void tpmg_wfi_el2(u64 hcr_wfi, u64 hcr_orig);
+
 static void tpmg_safe_wfi(void)
 {
     if (cpu_features && cpu_features->apple_sysregs_unlocked)
@@ -3877,14 +4011,9 @@ static void tpmg_safe_wfi(void)
                  CYC_OVRD_FIQ_MODE_MASK | CYC_OVRD_IRQ_MODE_MASK | CYC_OVRD_WFI_MODE_MASK |
                      CYC_OVRD_DISABLE_WFI_RET,
                  CYC_OVRD_FIQ_MODE(0) | CYC_OVRD_IRQ_MODE(0) | CYC_OVRD_WFI_MODE(2));
-    /* Route IRQ/FIQ to EL2 (masked by PSTATE.IF) for the WFI so any guest interrupt wakes it. */
+    /* Route IRQ/FIQ to EL2 (masked by PSTATE.IF) across M4+ GPR-clearing WFI via EL2 stack. */
     u64 hcr = mrs(HCR_EL2);
-    msr(HCR_EL2, hcr | HCR_IMO | HCR_FMO);
-    sysop("isb");
-    sysop("dsb sy");
-    sysop("wfi");
-    msr(HCR_EL2, hcr);
-    sysop("isb");
+    tpmg_wfi_el2(hcr | HCR_IMO | HCR_FMO, hcr);
 }
 
 bool tpmg_handle_wfi(void)

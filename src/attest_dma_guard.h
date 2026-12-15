@@ -82,7 +82,7 @@ bool attest_sart_guard_mmio(struct attest_sart_guard *g, u32 off, u64 *val, bool
 #define UAT_G_DESC_TABLE  0x0000000000000002ULL
 #define UAT_G_PA_MASK     0x0000ffffffffc000ULL /* bits [47:14] (16 KiB aligned) */
 #define UAT_G_TTBAT_BYTES 1024U                 /* 64 contexts * 16 bytes {ttb0, ttb1} */
-#define UAT_G_MAX_TABLES  512U                  /* bounded audit cap per trapped write */
+#define UAT_G_MAX_TABLES  4096U                 /* bounded audit cap per trapped write */
 
 enum attest_uat_role {
     /* gpu-region / uat-ttbs: 64-context TTBAT {ttb0, ttb1} pointing to ARM64-16K L1 roots. */

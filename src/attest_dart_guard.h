@@ -119,22 +119,32 @@ struct attest_dart_guard {
     u64 shadow_l2_pa[DART_G_SHADOW_L2_POOL];
     u32 shadow_l2_count;
 
+    /* Optional 4-level shadow L0 + auxiliary L1 for 42-bit dart-sep (M4/M5). */
+    u64 *shadow_l0;
+    u64 shadow_l0_pa;
+    u64 *shadow_l1_aux;
+    u64 shadow_l1_aux_pa;
+    u32 shadow_l0_idx;
+    u32 shadow_ttbr_l0_val;
+
     /* Pinned EL2-private SKS shadow buffer mappings (is_sep_dart only). */
     u64 shadow_iova;
     u64 shadow_buf_pa;
     u64 shadow_out_iova;
     u64 shadow_out_pa;
 
-    /* Guest's programmed L1 PAs per stream (kept in EL2; HW gets shadow_l1_pa for sep_sid). */
+    /* Guest's programmed L1/L0 PAs per stream (kept in EL2; HW gets shadow root for sep_sid). */
     u64 guest_l1_pa[DART_G_MAX_SIDS];
     bool guest_ttbr_valid[DART_G_MAX_SIDS];
+    bool guest_four_level[DART_G_MAX_SIDS];
     bool synced_hw;
     u32 num_sids;
     u32 shadow_ttbr_val;
 
-    /* Scratch pages in EL2 carve-out for reading guest L1/L2 without stack blowup. */
+    /* Scratch pages in EL2 carve-out for reading guest L0/L1/L2 without stack blowup. */
     u64 *scratch_page;
     u64 *scratch_l2;
+    u64 *scratch_l3;
 
     const struct dart_guard_ops *ops;
     void *ops_ctx;
@@ -164,6 +174,25 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
  */
 int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out_iova,
                                      u64 shadow_out_pa);
+
+/*
+ * Attaches a third distinct 16 KiB scratch page so 4-level T8110 DART streams
+ * (L0 -> L1 -> L2, TCR_FOUR_LEVEL) can be audited without stack growth.
+ */
+void attest_dart_guard_set_scratch_l3(struct attest_dart_guard *g, u64 *scratch_l3);
+
+/*
+ * Attaches EL2-owned 4-level shadow L0 (+ optional aux L1) for 42-bit dart-sep
+ * streams where TCR_FOUR_LEVEL is enabled; pins shadow_l1 at shadow_l0_idx.
+ */
+int attest_dart_guard_set_shadow_l0(struct attest_dart_guard *g, u64 *shadow_l0, u64 shadow_l0_pa,
+                                    u64 *shadow_l1_aux, u64 shadow_l1_aux_pa, u32 shadow_l0_idx);
+
+/*
+ * Audits a 3-table-level (4-level DART) guest tree rooted at l0_pa (L0 -> L1 -> L2 -> leaf).
+ */
+bool attest_dart_audit_l0_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_l0,
+                                u64 *scratch_l1, u64 *scratch_l2, u64 l0_pa, u64 *stripped_ptes);
 
 /*
  * Synchronizes EL2's shadow L1/L2 for sep_sid from guest_l1_pa[sep_sid],

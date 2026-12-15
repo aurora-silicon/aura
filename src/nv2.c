@@ -301,6 +301,7 @@ void nv2_alloc_cpus(void)
 
 void nv2_prepare(void)
 {
+    nv2_alloc_cpus();
 #ifdef NV2_TRACE
     if (!nv2_trace_buf) {
         nv2_trace_buf = memalign(SZ_16K, MAX_CPUS * NV2_TRACE_CPU_BYTES);
