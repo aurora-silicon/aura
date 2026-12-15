@@ -34,6 +34,9 @@ jobs:
            github.event.pull_request.head.repo.full_name == github.repository) &&
           'namespace-profile-default' || 'ubuntu-latest' }}
     container: debian:trixie
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install build tools
         run: |
@@ -54,6 +57,7 @@ jobs:
           # maintenance release that keeps VERSION, because the distributions' Stage 2 updaters
           # parse the Stage 1 version as <x.y.z>b<N> with an optional -g<commit>: it is labelled
           # VERSION-g<commit>, as a source build of that commit is. Any other tag is refused.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sha=${SOURCE_SHA:-$(git rev-parse HEAD)}
           if [ "$REF_TYPE" = tag ]; then
             version=$(cat VERSION)
