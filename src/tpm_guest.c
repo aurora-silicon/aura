@@ -188,6 +188,8 @@ static struct {
     u64 tis_base;      /* Active TIS MMIO window (TPM_GUEST_TIS_BASE or free fallback on M4+) */
     struct attest_monitor *attest_mon;
     struct attest_engine *attest_eng;
+    u8 *attest_refkey;
+    u8 *attest_ool_scratch;
     struct attest_sep_gate *sep_gate;
     struct attest_dart_guard *sep_dart_guard;
     struct tpmg_dma_dev *dma_devs;
@@ -3234,9 +3236,43 @@ static u64 tpmg_attest_now(void *ctx)
     return mrs(CNTPCT_EL0);
 }
 
+static void tpmg_attest_try_provision_sep(void)
+{
+    static u32 fail_logged;
+
+    if (!tpmg.dma_isolated || !tpmg.sep_gate || !tpmg.sep_dart_guard || !tpmg.attest_eng ||
+        !tpmg.attest_eng->ak_ready || tpmg.attest_eng->sep_ready || !tpmg.attest_refkey)
+        return;
+
+    /* Lock order: tpmg_attest_lock -> tpmg_sep_lock (never hold tpmg_tis_lock here). */
+    u32 handle = 0, env_ver = 0;
+    bool ready = false;
+    spin_lock(&tpmg_sep_lock);
+    if (tpmg.sep_gate->guest_sks_designated_seen && tpmg.sep_gate->guest_sks_in_flight == 0 &&
+        tpmg.sep_gate->guest_sks_out_iova != 0 && tpmg.sep_gate->guest_sks_out_size != 0) {
+        handle = tpmg.sep_gate->guest_sks_keybag_handle;
+        env_ver = tpmg.sep_gate->guest_sks_envelope_ver;
+        ready = true;
+    }
+    spin_unlock(&tpmg_sep_lock);
+    if (!ready)
+        return;
+
+    int rc = attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey,
+                                            2048U);
+    if (rc == 0) {
+        printf("TPMG-ATTEST: sep refkey provisioned handle=%d env=%u len=%zu\n", (s32)handle,
+               env_ver, tpmg.attest_eng->el2_refkey_len);
+    } else if (fail_logged++ < 8) {
+        printf("TPMG-ATTEST: sep refkey provision failed handle=%d env=%u rc=%d\n", (s32)handle,
+               env_ver, rc);
+    }
+}
+
 static void tpmg_attest_get_state(void *ctx, struct attest_state_snapshot *out)
 {
     UNUSED(ctx);
+    tpmg_attest_try_provision_sep();
     /* Fixed lock order: tpmg_attest_lock -> tpmg_tis_lock. */
     spin_lock(&tpmg_tis_lock);
     out->boot_epoch = 1;
@@ -3297,15 +3333,23 @@ static void tpmg_attest_setup(void)
         return;
     tpmg.attest_mon = calloc(1, sizeof(*tpmg.attest_mon));
     tpmg.attest_eng = calloc(1, sizeof(*tpmg.attest_eng));
-    if (!tpmg.attest_mon || !tpmg.attest_eng) {
+    tpmg.attest_refkey = calloc(1, 2048U);
+    tpmg.attest_ool_scratch = calloc(1, 4096U);
+    if (!tpmg.attest_mon || !tpmg.attest_eng || !tpmg.attest_refkey || !tpmg.attest_ool_scratch) {
         tpmg.attest_mon = NULL;
         tpmg.attest_eng = NULL;
+        tpmg.attest_refkey = NULL;
+        tpmg.attest_ool_scratch = NULL;
         return;
     }
     /* Provision Locality-3 P-256 AK once an EL2 SEP channel is attached; fail closed otherwise. */
     if (tpmg_eng_ops.sep_oska_exec &&
         attest_engine_init(tpmg.attest_eng, &tpmg_eng_ops, NULL, tpmg.backend_ok) != 0)
         attest_engine_init(tpmg.attest_eng, &tpmg_eng_ops, NULL, false);
+    tpmg.attest_eng->ool_scratch = tpmg.attest_ool_scratch;
+    tpmg.attest_eng->ool_scratch_cap = 4096U;
+    if (tpmg.attest_eng->ak_ready)
+        tpmg_backend_protect_handle(tpmg.attest_eng->ak_handle);
 
     u64 seed = mrs(CNTPCT_EL0) ^ ((u64)tpmg.seed[0] << 32) ^ ((u64)tpmg.seed[1] << 40);
     if (attest_monitor_init(tpmg.attest_mon, (u64)tpmg.attest_bounce, tpmg.attest_bounce,
@@ -3315,6 +3359,12 @@ static void tpmg_attest_setup(void)
     }
     printf("TPMG-ATTEST: v1 bounce=0x%lx ak=%d sep=%d\n", (u64)tpmg.attest_bounce,
            tpmg.attest_eng->ak_ready ? 1 : 0, tpmg.attest_eng->sep_ready ? 1 : 0);
+    if (tpmg.attest_eng->ak_ready) {
+        printf("TPMG-ATTEST: ak_handle=0x%x ak_spki=", tpmg.attest_eng->ak_handle);
+        for (size_t i = 0; i < ATTEST_AK_SPKI_LEN; i++)
+            printf("%02x", tpmg.attest_eng->ak_spki[i]);
+        printf("\n");
+    }
 }
 
 static int tpmg_build_stage2(void)
@@ -4042,7 +4092,15 @@ bool tpmg_psci_smc(u64 *regs)
     if (regs[0] >= ATTEST_SMC_INFO && regs[0] <= ATTEST_SMC_CLOSE) {
         spin_lock(&tpmg_attest_lock);
         if (tpmg.attest_mon) {
+            if (tpmg.attest_bounce) {
+                dc_civac_range(tpmg.attest_bounce, ATTEST_PAGE_SIZE);
+                sysop("dsb sy");
+            }
             attest_monitor_call(tpmg.attest_mon, regs);
+            if (tpmg.attest_bounce) {
+                dc_civac_range(tpmg.attest_bounce, ATTEST_PAGE_SIZE);
+                sysop("dsb sy");
+            }
         } else {
             regs[0] = (u64)ATTEST_ST_PREREQ;
             regs[1] = regs[2] = regs[3] = 0;

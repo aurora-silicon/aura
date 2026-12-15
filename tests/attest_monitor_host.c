@@ -600,7 +600,29 @@ static void test_sep_mediation_gate(void)
     msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 4, (u16)ilen);
     assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_ALLOW);
 
+    /* Direct guest oskc2/oskc for non-UIK (DAK/SIK/OIK/SDAK) and raw oa/osc MUST be blocked. */
     dlen = build_der_dict("oskc2", true, ATTEST_SEP_SYSKEY_DAK, true, 2, der);
+    ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+    msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 5, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_DAK_ATTEST);
+
+    dlen = build_der_dict("oskc", true, ATTEST_SEP_SYSKEY_DAK, true, 2, der);
+    ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+    msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 5, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_DAK_ATTEST);
+
+    dlen = build_der_dict("oa", false, 0, false, 0, der);
+    ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+    msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 5, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_DAK_ATTEST);
+
+    dlen = build_der_dict("osc", false, 0, false, 0, der);
+    ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+    msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 5, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_DAK_ATTEST);
+
+    /* UIK oskc2 remains allowed while non-UIK oskc2 is blocked. */
+    dlen = build_der_dict("oskc2", true, ATTEST_SEP_SYSKEY_UIK, true, 2, der);
     ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
     msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 5, (u16)ilen);
     assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_ALLOW);
@@ -2107,9 +2129,22 @@ static void test_sep_el2_refkey_provision_and_attest(void)
     gm->buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 16] = 2U;
     u64 gmsg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 0x60U, (u16)ilen);
     assert(attest_sep_gate_mbox_send(&gate, &gmsg) == ATTEST_SEP_ALLOW);
-    assert(gate.guest_sks_bag_seen && gate.guest_sks_keybag_handle == 0x1001U &&
+    assert(gate.guest_sks_bag_seen && !gate.guest_sks_designated_seen &&
+           gate.guest_sks_keybag_handle == 0x1001U && gate.guest_sks_envelope_ver == 2U);
+
+    /* Subsequent guest CHANGE_LOCK_STATE(0x04) unlock of permanent designated handle (-1000)
+     * upgrades EL2's latched keybag handle to the permanent unlocked designated bag. */
+    memset(gm->buf, 0, 128);
+    wr_le32(gm->buf + 0, ATTEST_SKS_IMAGE_HEADER_SIZE);
+    wr_le32(gm->buf + ATTEST_SKS_IMAGE_OFF_VERSION, 1U);
+    wr_le32(gm->buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 12, (u32)(-1000));
+    wr_le32(gm->buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 16, ATTEST_SKS_LOCK_STATE_UNLOCKED);
+    u64 umsg = make_sks_msg(ATTEST_SKS_OP_CHANGE_LOCK_STATE, 0x61U, 128);
+    assert(attest_sep_gate_mbox_send(&gate, &umsg) == ATTEST_SEP_ALLOW);
+    assert(gate.guest_sks_designated_seen && (int32_t)gate.guest_sks_keybag_handle == -1000 &&
            gate.guest_sks_envelope_ver == 2U);
-    /* Guest drains its own SKS reply so guest_sks_in_flight returns to 0. */
+
+    /* Guest drains both SKS replies so guest_sks_in_flight returns to 0. */
     struct mock_sep_hw hw;
     memset(&hw, 0, sizeof(hw));
     hw.cur_out_iova = 0x10000240000ULL;
@@ -2126,7 +2161,13 @@ static void test_sep_el2_refkey_provision_and_attest(void)
                             ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
                             (0x60ULL << 16),
                         0);
+    mock_sep_hw_push_rx(&hw,
+                        (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                            ((u64)(ATTEST_SKS_OP_CHANGE_LOCK_STATE | ATTEST_SKS_REPLY_BIT) << 8) |
+                            (0x61ULL << 16),
+                        0);
     u64 rxv[2] = {0, 0};
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rxv, 4, &hw_ops, &hw));
     assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rxv, 4, &hw_ops, &hw));
     assert(gate.guest_sks_in_flight == 0);
 

@@ -73,6 +73,11 @@ int tpmg_backend_exec(u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp, size_
     return -1; /* no TPM behind the stub */
 }
 
+void tpmg_backend_protect_handle(u32 handle)
+{
+    UNUSED(handle);
+}
+
 const char *tpmg_backend_name(void)
 {
     return "stub";

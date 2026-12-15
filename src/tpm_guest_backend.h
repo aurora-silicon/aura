@@ -38,6 +38,10 @@ int tpmg_backend_exec(u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp, size_
 u64 tpmg_backend_tis_read(u32 off, unsigned size);
 void tpmg_backend_tis_write(u32 off, unsigned size, u64 val);
 
+/* Pin one EL2-owned transient/persistent TPM handle so Locality-0 guest commands cannot reference,
+ * use, save, or flush it. 0 clears protection. */
+void tpmg_backend_protect_handle(u32 handle);
+
 /* A short name for logs ("stub" or "tcg-ref"). */
 const char *tpmg_backend_name(void);
 

@@ -8,10 +8,11 @@
  *   EL2-private shadow buffer (and redirects EP_CONTROL OOL registration to
  *   a monitor-owned shadow IOVA when configured), and parses SKS
  *   PERFORM_OPERATION (selector 0x22) DER SET OF SEQUENCE payloads fail-closed.
- * - Blocks direct guest oska(DAK=9), osko system-key mutation, and malformed /
+ * - Blocks direct guest oska/oskc/oskc2 for non-UIK keys (DAK/SIK/OIK/SDAK),
+ *   raw oa/osc attestation, osko/osks system-key mutation, and malformed /
  *   non-canonical / duplicate-key DER, while passing through Touch ID, xART,
- *   FileVault, HWRNG, and non-DAK SKS operations (osgn, ock, ocmk, oska(UIK),
- *   oskgp, oskc2).
+ *   FileVault, HWRNG, and non-DAK SKS operations (osgn, ock, ocmk, oska/oskc2
+ *   for UIK, oskgp).
  * - Enforces dart-sep physical-address containment against EL2-private RAM
  *   (both aura's resident image and its EL2 carve-out).
  */
@@ -43,8 +44,12 @@ typedef uint64_t u64;
 #define ATTEST_SEP_CTL_OUT_ADDR      3U
 #define ATTEST_SEP_CTL_IN_SIZE       4U
 #define ATTEST_SEP_CTL_OUT_SIZE      5U
-#define ATTEST_SKS_OP_PERFORM_OP     0x22U
-#define ATTEST_SKS_REPLY_BIT         0x80U
+#define ATTEST_SKS_OP_CHANGE_LOCK_STATE  0x04U
+#define ATTEST_SKS_OP_DEVICE_STATE_TRANS 0x18U
+#define ATTEST_SKS_OP_PERFORM_OP         0x22U
+#define ATTEST_SKS_LOCK_STATE_UNLOCKED   0U
+#define ATTEST_SKS_DESIGNATE_HANDLE_MAX  (-10)
+#define ATTEST_SKS_REPLY_BIT             0x80U
 #define ATTEST_SKS_IMAGE_HEADER_SIZE 0x50U
 #define ATTEST_SKS_IMAGE_HEADER_WIRE 0x54U
 #define ATTEST_SKS_IMAGE_OFF_VERSION 0x14U /* 4-byte hdr_size + 0x10 version field */
@@ -143,10 +148,11 @@ struct attest_sep_gate {
     u32 guest_sks_out_size;
     u32 guest_sks_in_flight;
 
-    /* Passively observed from the first allowed guest PERFORM_OP (0x22) image. */
+    /* Passively observed unlocked designated keybag (0x04/0x18) or fallback PERFORM_OP (0x22). */
     u32 guest_sks_keybag_handle;
     u32 guest_sks_envelope_ver;
     bool guest_sks_bag_seen;
+    bool guest_sks_designated_seen;
 
     /* Interleaved guest RX FIFO ring populated while EL2 awaits its own SEP replies. */
     struct attest_sep_msg guest_rx[ATTEST_SEP_GUEST_RX_CAP];

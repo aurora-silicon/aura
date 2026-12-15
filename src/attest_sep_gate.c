@@ -106,6 +106,7 @@ enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, size_t len,
 
     bool seen_op = false;
     bool op_is_oska = false;
+    bool op_is_raw_attest = false;
     bool op_is_osko = false;
     bool seen_skt = false;
     u32 skt_val = 0;
@@ -142,10 +143,17 @@ enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, size_t len,
                 return ATTEST_SEP_DENY_MALFORMED;
             seen_op = true;
             if (val_len == 4 && val_bytes[0] == 'o' && val_bytes[1] == 's' && val_bytes[2] == 'k') {
-                if (val_bytes[3] == 'a')
+                if (val_bytes[3] == 'a' || val_bytes[3] == 'c')
                     op_is_oska = true;
                 else if (val_bytes[3] == 'o' || val_bytes[3] == 's')
                     op_is_osko = true;
+            } else if (val_len == 5 && val_bytes[0] == 'o' && val_bytes[1] == 's' &&
+                       val_bytes[2] == 'k' && val_bytes[3] == 'c' && val_bytes[4] == '2') {
+                op_is_oska = true;
+            } else if ((val_len == 2 && val_bytes[0] == 'o' && val_bytes[1] == 'a') ||
+                       (val_len == 3 && val_bytes[0] == 'o' && val_bytes[1] == 's' &&
+                        val_bytes[2] == 'c')) {
+                op_is_raw_attest = true;
             }
         } else if (key_len == 3 && key_bytes[0] == 's' && key_bytes[1] == 'k') {
             u32 tmp = 0;
@@ -168,6 +176,9 @@ enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, size_t len,
 
     if (op_is_osko && pol->block_syskey_mutate)
         return ATTEST_SEP_DENY_SYSKEY_MUTATE;
+
+    if (op_is_raw_attest && pol->blocked_oska_skt_mask != 0)
+        return ATTEST_SEP_DENY_DAK_ATTEST;
 
     if (op_is_oska) {
         if (!seen_skt)
@@ -389,13 +400,37 @@ enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, 
                 gate->blocked_malformed++;
             return v;
         }
-        if (!gate->guest_sks_bag_seen) {
+        if (!gate->guest_sks_designated_seen && !gate->guest_sks_bag_seen) {
             u32 env = sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 16);
             if (env == 2U || env == 3U) {
                 gate->guest_sks_keybag_handle =
                     sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 12);
                 gate->guest_sks_envelope_ver = env;
                 gate->guest_sks_bag_seen = true;
+            }
+        }
+    } else if ((selector == ATTEST_SKS_OP_CHANGE_LOCK_STATE ||
+                selector == ATTEST_SKS_OP_DEVICE_STATE_TRANS) &&
+               image_len >= ATTEST_SKS_IMAGE_HEADER_WIRE + 20U) {
+        /*
+         * Passively observe when Linux unlocks a permanent designated special keybag handle
+         * (handle <= -10, e.g. -1000 for the identity bag): unlike temporary LOAD_KEYBAG
+         * handles unloaded after each ioctl, the designated handle remains loaded and unlocked
+         * across the boot so EL2 can create and use its own ephemeral ref-key under it.
+         */
+        u32 hdr_sz = sep_get_le32(gate->shadow_buf + 0);
+        u32 hdr_ver = sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_OFF_VERSION);
+        if (hdr_sz == ATTEST_SKS_IMAGE_HEADER_SIZE && (hdr_ver == 1U || hdr_ver == 2U)) {
+            int32_t handle =
+                (int32_t)sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 12);
+            u32 state = sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 16);
+            if (handle <= ATTEST_SKS_DESIGNATE_HANDLE_MAX &&
+                state == ATTEST_SKS_LOCK_STATE_UNLOCKED) {
+                gate->guest_sks_keybag_handle = (u32)handle;
+                gate->guest_sks_envelope_ver =
+                    (selector == ATTEST_SKS_OP_DEVICE_STATE_TRANS) ? 3U : 2U;
+                gate->guest_sks_bag_seen = true;
+                gate->guest_sks_designated_seen = true;
             }
         }
     }
