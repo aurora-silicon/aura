@@ -108,7 +108,11 @@ static int tps6598x_spmi_select_reg(tps6598x_dev_t *dev, const u8 reg)
     if (spmi_reg0_write(dev->spmi, dev->addr, reg) < 0)
         return -1;
 
+#ifdef ESP_STAGE2
+    for (unsigned attempt = 0; attempt < 20000; attempt++) {
+#else
     for (unsigned attempt = 0; attempt < 1000; attempt++) {
+#endif
         if (tps6598x_command_expired(dev))
             return TPS6598X_COMMAND_TIMEOUT;
         if (spmi_ext_read(dev->spmi, dev->addr, TPS_SPMI_REG_SELECT, &val, 1) < 0)
@@ -117,7 +121,11 @@ static int tps6598x_spmi_select_reg(tps6598x_dev_t *dev, const u8 reg)
             return 0;
         if (val != (reg | TPS_SPMI_REG_SELECT_TRIG)) // Selection in progress
             return -1;
+#ifdef ESP_STAGE2
+        udelay(50);
+#else
         mdelay(1);
+#endif
     }
     printf("tps6598x: timed out selecting SPMI register 0x%x\n", reg);
     return -1;
