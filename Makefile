@@ -389,6 +389,8 @@ OBJECTS += \
 	dapf.o \
 	devicetree.o \
 	fdt_disable.o \
+	gl2_ftpm_blob.o \
+	gl2_ftpm_loader.o \
 	gxf.o gxf_asm.o \
 	isp.o \
 	j873.o \
@@ -460,6 +462,31 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+GL2_FTPM_CFLAGS := -Os -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
+	-ffreestanding -fno-builtin -fno-stack-protector -mstrict-align -march=armv8.2-a \
+	-mgeneral-regs-only -nostdinc -isystem $(shell $(CC) -print-file-name=include) \
+	-isystem sysinc -Isrc
+
+build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
+	$(QUIET)echo "  AS    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld
+	$(QUIET)echo "  LD    $@"
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o
+
+build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
+	$(QUIET)echo "  BIN   $@"
+	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
+
+build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin
 
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.

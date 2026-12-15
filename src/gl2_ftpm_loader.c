@@ -1,0 +1,319 @@
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
+/*
+ * Aura Stage 2 boot-time installer for the resident GL2 fTPM monitor.
+ * Allocates a 336 KiB 16 KiB-aligned no-map carveout, copies the PIC GL2
+ * monitor binary, seeds private keys in STATE, measures boot artifacts into
+ * PCRs 0, 1, 4, 8, and 9, publishes /reserved-memory and /aura-gl2-ftpm in
+ * the handoff FDT, and cleans caches before Linux takes over.
+ */
+
+#include "../build/build_cfg.h"
+
+#include "gl2_ftpm_loader.h"
+#include "gl2_ftpm_abi.h"
+#include "gl2_ftpm_sha256.h"
+
+#include "cpu_regs.h"
+#include "heapblock.h"
+#include "memory.h"
+#include "soc.h"
+#include "string.h"
+#include "types.h"
+#include "utils.h"
+
+#include "libfdt/libfdt.h"
+
+extern const u8 gl2_ftpm_blob_start[];
+extern const u8 gl2_ftpm_blob_end[];
+extern const char *const aura_version;
+
+#define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
+#define SYS_RNDR_REG             sys_reg(3, 3, 2, 4, 0)
+#define ARM64_IMAGE_MAGIC        0x644d5241U /* "ARM\x64" */
+#define MAX_KERNEL_HASH_SIZE     (64U * 1024U * 1024U)
+#define MAX_INITRD_HASH_SIZE     (128U * 1024U * 1024U)
+
+static bool cpu_supports_gl2_ftpm(void)
+{
+	if (!in_el2() || !supports_gxf())
+		return false;
+
+	/* Skip CPUs with FEAT_S1PIE, where Linux does not use Apple SPRR. */
+	if (mrs(SYS_ID_AA64MMFR3_EL1_REG) & GENMASK(11, 8))
+		return false;
+
+	return true;
+}
+
+static bool try_rndr(u64 *out)
+{
+	u64 isar0 = mrs(ID_AA64ISAR0_EL1);
+
+	if (((isar0 >> 60) & 0xf) == 0)
+		return false;
+
+	u64 val = 0;
+	u64 ok = 0;
+
+	asm volatile(
+		"mrs %0, s3_3_c2_c4_0\n"
+		"cset %1, ne\n"
+		: "=r"(val), "=r"(ok)
+		:: "cc");
+	if (!ok)
+		return false;
+	*out = val;
+	return true;
+}
+
+static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
+			       struct gl2_ftpm_ro_view *ro,
+			       u64 carveout_pa, const void *fdt,
+			       const void *kernel)
+{
+	struct ftpm_sha256_ctx ctx;
+	u8 master[32];
+	u64 vals[12];
+	int i;
+
+	memset(vals, 0, sizeof(vals));
+	vals[0] = mrs(CNTPCT_EL0);
+	vals[1] = chip_id;
+	vals[2] = board_id;
+	vals[3] = carveout_pa;
+	vals[4] = (u64)(uintptr_t)fdt;
+	vals[5] = (u64)(uintptr_t)kernel;
+	for (i = 0; i < 6; i++) {
+		u64 r = 0;
+
+		if (try_rndr(&r))
+			vals[6 + i] = r;
+		else
+			vals[6 + i] = mrs(CNTPCT_EL0) ^ ((u64)(i + 1) * 0x9e3779b97f4a7c15ULL);
+	}
+
+	ftpm_sha256_init(&ctx);
+	ftpm_sha256_update(&ctx, "Aurora/GL2-fTPM/MasterSeed/v1", 30);
+	ftpm_sha256_update(&ctx, vals, sizeof(vals));
+	if (aura_version)
+		ftpm_sha256_update(&ctx, aura_version, strlen(aura_version));
+	ftpm_sha256_final(&ctx, master);
+
+	/* Derive isolated private keys kept strictly in G:RW, N:-- STATE */
+	ftpm_hmac_sha256(master, "AK", 2, st->ak);
+	ftpm_hmac_sha256(master, "SK", 2, st->sk);
+	ftpm_hmac_sha256(master, "DRBG", 4, st->drbg_key);
+
+	/* Publish only a one-way public fingerprint of AK in RO_VIEW */
+	static const char ak_dom[] = "Aurora/GL2-fTPM/AK-ID/v1";
+
+	ftpm_sha256_init(&ctx);
+	ftpm_sha256_update(&ctx, ak_dom, sizeof(ak_dom));
+	ftpm_sha256_update(&ctx, st->ak, sizeof(st->ak));
+	ftpm_sha256_final(&ctx, ro->ak_id);
+
+	st->boot_epoch = vals[0];
+	ro->boot_epoch = vals[0];
+
+	for (i = 0; i < 32; i++)
+		((volatile u8 *)master)[i] = 0;
+	for (i = 0; i < 12; i++)
+		((volatile u64 *)vals)[i] = 0;
+}
+
+static void gl2_ftpm_boot_extend(struct gl2_ftpm_state *st,
+				 struct gl2_ftpm_ro_view *ro,
+				 u32 pcr, u32 ev_type,
+				 const void *data, size_t len,
+				 const char *desc)
+{
+	u8 digest[32];
+	u8 pair[64];
+
+	ftpm_sha256_once(data, len, digest);
+	memcpy(pair, st->pcrs[pcr], 32);
+	memcpy(pair + 32, digest, 32);
+	ftpm_sha256_once(pair, 64, st->pcrs[pcr]);
+	memcpy(ro->pcrs[pcr], st->pcrs[pcr], 32);
+	ro->pcr_gen++;
+	ro->boot_measured_mask |= (1U << pcr);
+
+	if (ro->event_count < GL2_FTPM_MAX_EVENTS) {
+		struct gl2_ftpm_event *ev = &ro->log[ro->event_count++];
+
+		ev->pcr_index = pcr;
+		ev->event_type = ev_type;
+		ev->seq = ro->pcr_gen;
+		memcpy(ev->digest, digest, 32);
+		memset(ev->desc, 0, sizeof(ev->desc));
+		if (desc) {
+			size_t n = strlen(desc);
+
+			if (n >= sizeof(ev->desc))
+				n = sizeof(ev->desc) - 1;
+			memcpy(ev->desc, desc, n);
+		}
+	}
+}
+
+static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys)
+{
+	if (fdt_open_into(fdt, fdt, fdt_bufsize))
+		return -1;
+
+	int resv = fdt_path_offset(fdt, "/reserved-memory");
+	if (resv < 0) {
+		resv = fdt_add_subnode(fdt, 0, "reserved-memory");
+		if (resv < 0 ||
+		    fdt_setprop_u32(fdt, resv, "#address-cells", 2) ||
+		    fdt_setprop_u32(fdt, resv, "#size-cells", 2) ||
+		    fdt_setprop_empty(fdt, resv, "ranges"))
+			return -1;
+	}
+
+	char name[64];
+	snprintf(name, sizeof(name), "aura-gl2-ftpm@%lx", phys);
+	int rnode = fdt_subnode_offset(fdt, resv, name);
+	if (rnode < 0)
+		rnode = fdt_add_subnode(fdt, resv, name);
+	if (rnode < 0)
+		return -1;
+
+	fdt64_t reg[2] = { cpu_to_fdt64(phys), cpu_to_fdt64(GL2_FTPM_TOTAL_SIZE) };
+	if (fdt_setprop(fdt, rnode, "reg", reg, sizeof(reg)) ||
+	    fdt_setprop_empty(fdt, rnode, "no-map"))
+		return -1;
+
+	int dnode = fdt_path_offset(fdt, "/aura-gl2-ftpm");
+	if (dnode < 0)
+		dnode = fdt_add_subnode(fdt, 0, "aura-gl2-ftpm");
+	if (dnode < 0)
+		return -1;
+
+	if (fdt_setprop_string(fdt, dnode, "compatible", "aurora,gl2-ftpm-v1") ||
+	    fdt_setprop(fdt, dnode, "reg", reg, sizeof(reg)) ||
+	    fdt_setprop_string(fdt, dnode, "status", "okay"))
+		return -1;
+
+	if (fdt_pack(fdt))
+		return -1;
+
+	return 0;
+}
+
+static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *out)
+{
+	int len = 0;
+	const void *val = fdt_getprop(fdt, node, prop, &len);
+
+	if (!val)
+		return false;
+	if (len == 8) {
+		fdt64_t v;
+
+		memcpy(&v, val, 8);
+		*out = fdt64_to_cpu(v);
+		return true;
+	}
+	if (len == 4) {
+		fdt32_t v;
+
+		memcpy(&v, val, 4);
+		*out = fdt32_to_cpu(v);
+		return true;
+	}
+	return false;
+}
+
+int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
+{
+	if (!cpu_supports_gl2_ftpm())
+		return 0;
+
+	size_t blob_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
+	if (blob_size == 0 || blob_size > GL2_FTPM_CODE_SIZE) {
+		printf("GL2-fTPM: invalid resident blob size %zu\n", blob_size);
+		return -1;
+	}
+
+	u8 *base = heapblock_alloc_aligned(GL2_FTPM_TOTAL_SIZE, SZ_16K);
+	u64 phys = (u64)(uintptr_t)base;
+
+	memset(base, 0, GL2_FTPM_TOTAL_SIZE);
+	memcpy(base + GL2_FTPM_CODE_OFF, gl2_ftpm_blob_start, blob_size);
+
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
+
+	st->magic = GL2_FTPM_STATE_MAGIC;
+	ro->magic = GL2_FTPM_RO_MAGIC;
+	ro->version = GL2_FTPM_ABI_VERSION;
+	ro->pcr_count = GL2_FTPM_PCR_COUNT;
+
+	gl2_ftpm_seed_keys(st, ro, phys, fdt, kernel);
+
+	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
+		printf("GL2-fTPM: failed to publish DT nodes\n");
+		return -1;
+	}
+
+	/* PCR 0: Aura resident GL2 fTPM code + Aura build version */
+	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+			     gl2_ftpm_blob_start, blob_size, "aura:gl2-ftpm-code");
+	if (aura_version && aura_version[0])
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
+				     aura_version, strlen(aura_version), "aura:version");
+
+	/* PCR 1: Final packed FDT handed to next stage */
+	gl2_ftpm_boot_extend(st, ro, 1, GL2_FTPM_EV_LINUX_FDT,
+			     fdt, fdt_totalsize(fdt), "aura:handoff-fdt");
+
+	/* PCR 4: Next-stage ARM64 Image (Linux kernel or U-Boot) */
+	if (kernel) {
+		const u8 *kp = (const u8 *)kernel;
+		u32 magic = 0;
+		u64 img_sz = 0;
+
+		memcpy(&magic, kp + 56, 4);
+		memcpy(&img_sz, kp + 16, 8);
+		if (magic == ARM64_IMAGE_MAGIC && img_sz >= 0x1000 &&
+		    img_sz <= 0x20000000ULL) {
+			size_t hlen = img_sz > MAX_KERNEL_HASH_SIZE ?
+				MAX_KERNEL_HASH_SIZE : (size_t)img_sz;
+			gl2_ftpm_boot_extend(st, ro, 4, GL2_FTPM_EV_KERNEL_IMG,
+					     kp, hlen, "aura:next-stage-image");
+		}
+	}
+
+	/* PCR 8 & 9: /chosen bootargs and initrd (when booting Linux directly) */
+	int chosen = fdt_path_offset(fdt, "/chosen");
+	if (chosen >= 0) {
+		int blen = 0;
+		const char *bootargs = fdt_getprop(fdt, chosen, "bootargs", &blen);
+
+		if (bootargs && blen > 0)
+			gl2_ftpm_boot_extend(st, ro, 8, GL2_FTPM_EV_BOOTARGS,
+					     bootargs, (size_t)blen, "aura:bootargs");
+
+		u64 initrd_start = 0, initrd_end = 0;
+		if (read_fdt_u64_prop(fdt, chosen, "linux,initrd-start", &initrd_start) &&
+		    read_fdt_u64_prop(fdt, chosen, "linux,initrd-end", &initrd_end) &&
+		    initrd_end > initrd_start &&
+		    (initrd_end - initrd_start) <= MAX_INITRD_HASH_SIZE) {
+			gl2_ftpm_boot_extend(st, ro, 9, GL2_FTPM_EV_INITRD,
+					     (const void *)(uintptr_t)initrd_start,
+					     (size_t)(initrd_end - initrd_start),
+					     "aura:initrd");
+		}
+	}
+
+	dc_cvac_range(base, GL2_FTPM_TOTAL_SIZE);
+	dc_cvac_range(fdt, fdt_totalsize(fdt));
+	sysop("dsb sy");
+	ic_ialluis();
+
+	printf("GL2-fTPM: installed at 0x%lx (%u KiB, blob %zu B, mask 0x%x, %u events)\n",
+	       phys, GL2_FTPM_TOTAL_SIZE >> 10, blob_size,
+	       ro->boot_measured_mask, ro->event_count);
+	return 0;
+}

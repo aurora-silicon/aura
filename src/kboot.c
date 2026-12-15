@@ -19,6 +19,7 @@
 #include "exception.h"
 #include "fdt_disable.h"
 #include "firmware.h"
+#include "gl2_ftpm_loader.h"
 #include "heapblock.h"
 #include "iodev.h"
 #include "isp.h"
@@ -17055,6 +17056,8 @@ int kboot_boot(void *kernel)
         return -1;
     if (kboot_move_to_exec_window(&kernel))
         return -1;
+    if (gl2_ftpm_install(dt, dt_bufsize, kernel))
+        printf("GL2-fTPM: install skipped due to error; continuing boot\n");
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
 
     if (smp_has_pending_calls()) {
