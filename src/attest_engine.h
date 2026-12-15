@@ -6,9 +6,10 @@
  *       * TPM2_PCR_Read (exact 13-PCR #89 selection in two <=8-PCR calls with updateCounter pin)
  *       * TPM2_Quote (qualifyingData = N, selection = 00000001000b03ff5e00,
  *         verified against N and P, producing raw TPMS_ATTEST + TPMT_SIGNATURE)
- *   - EL2-originated SEP SKS oska(9,2) request builder:
- *       * Canonical key-sorted DER SET OF SEQUENCE {k, o="oska", salt=d, skg=2, skt=9}
- *       * Strictly places 32-byte d in "salt" (never SKS "d"), wrapped in SKS PERFORM_OP header.
+ *   - EL2-originated SEP SKS oska(9,2) request builder & reply parser:
+ *       * Canonical key-sorted DER SET OF SEQUENCE {o="oska", rk=<DER>, salt=d, skg=2, skt=9}
+ *       * Strictly places 32-byte d in "salt" (never SKS "d"), wrapped in SKS V1 PERFORM_OP image
+ *         with 16-byte truncated SHA-256 header digest, client ID, keybag handle, and envelope v2.
  *   - End-to-end #89 bundle assembler (12-byte header + TPMS_ATTEST + TPMT_SIGNATURE +
  * device_cert).
  *
@@ -102,12 +103,23 @@ int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_L
                         u32 *tpms_len_out, u8 *sig_out, u32 sig_cap, u32 *sig_len_out);
 
 /*
- * Builds a canonical key-sorted SKS PERFORM_OP OOL image for oska(DAK=9, gen=2) with the
- * 32-byte #89 binding digest placed strictly in the signed "salt" field (never "d").
+ * Builds a canonical key-sorted SKS V1 PERFORM_OP OOL image for oska(DAK=9, gen=2) matching
+ * drivers/soc/apple/{image,der,refkey}.rs:
+ *   - 16-byte truncated SHA-256 header digest over hdr[0x10..0x48] || body
+ *   - body: variant(0), SKS_CLIENT_ID ("LINUXSKS"), keybag_handle, envelope(2), DER blob + pad
+ *   - DER SET OF SEQUENCE sorted by key: "o"="oska", "rk"=<raw DER refkey>, "salt"=d, "skg"=2,
+ *     "skt"=9 (strictly placing 32-byte d in "salt", never SKS "d").
  */
 int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t refkey_len,
                                      const u8 binding_d[32], u8 *ool_out, size_t ool_cap,
                                      size_t *ool_len_out);
+
+/*
+ * Parses an SKS PERFORM_OP outbound response image (header_size + body: i32 op_status + u32 len +
+ * DER attestation blob). Returns 0 if op_status == 0 and the DER blob is non-empty and in-bounds.
+ */
+int attest_engine_parse_sks_reply(const u8 *img, size_t img_len, const u8 **blob_out,
+                                  size_t *blob_len_out);
 
 /*
  * Executes one complete #89 bound attestation transaction:

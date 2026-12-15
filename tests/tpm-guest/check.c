@@ -369,7 +369,7 @@ static int check_attest_in_el2(void)
     if (q_uat_ttbat[0] != 0 || q_uat.blocked_unsafe != 1)
         return 32;
 
-    static const u8 el2_rk[16] = {1, 2, 3, 4};
+    static const u8 el2_rk[6] = {0x30, 0x04, 0x05, 0x00, 0x05, 0x00};
     size_t ool_len = 0;
     if (attest_engine_build_oska_dak_ool(0x1001U, el2_rk, sizeof(el2_rk), got_d, q_shadow,
                                          sizeof(q_shadow), &ool_len) != 0 ||

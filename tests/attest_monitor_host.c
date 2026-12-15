@@ -1268,17 +1268,52 @@ static int mock_sep_oska_exec(void *ctx, const u8 *ool_in, size_t ool_len, u8 *d
     };
     assert(attest_sep_gate_inspect_sks_ool(ool_in, ool_len, &pol) == ATTEST_SEP_DENY_DAK_ATTEST);
 
-    /* Extract salt (32B binding_d) right after UTF8String "salt" + OCTET STRING (0x04, 0x20). */
-    const u8 marker[8] = {0x0c, 0x04, 's', 'a', 'l', 't', 0x04, 0x20};
-    bool found = false;
-    for (size_t i = 0; i + sizeof(marker) + 32 <= ool_len; i++) {
-        if (memcmp(ool_in + i, marker, sizeof(marker)) == 0) {
-            memcpy(e->captured_binding_d, ool_in + i + sizeof(marker), 32);
-            found = true;
-            break;
+    /* Verify V1 SKS header digest matches SHA-256(ool[0x14..0x4c] || ool[0x54..ool_len])[:16]! */
+    assert(ool_len >= ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN);
+    u8 *digest_in = malloc(ool_len);
+    assert(digest_in);
+    memcpy(digest_in, ool_in + 0x14, 0x38);
+    memcpy(digest_in + 0x38, ool_in + 0x54, ool_len - 0x54);
+    u8 want_hdr_hash[32];
+    sha256(digest_in, (u64)(0x38 + (ool_len - 0x54)), want_hdr_hash);
+    free(digest_in);
+    assert(memcmp(ool_in + 4, want_hdr_hash, 16) == 0);
+
+    /* Verify body framing: variant=0, SKS_CLIENT_ID="LINUXSKS", keybag=0x1001, envelope=2. */
+    const u8 *body = ool_in + ATTEST_SKS_IMAGE_HEADER_WIRE;
+    const u8 client_id_le[8] = {'S', 'K', 'S', 'X', 'U', 'N', 'I', 'L'};
+    assert(body[0] == 0 && body[1] == 0 && body[2] == 0 && body[3] == 0);
+    assert(memcmp(body + 4, client_id_le, 8) == 0);
+    assert(body[12] == 0x01 && body[13] == 0x10 && body[14] == 0 && body[15] == 0);
+    assert(body[16] == 2 && body[17] == 0 && body[18] == 0 && body[19] == 0);
+
+    /* Verify canonical key order: "o" < "rk" < "salt" < "skg" < "skt" (no "k" or "d"). */
+    const u8 mk_o[3] = {0x0c, 0x01, 'o'};
+    const u8 mk_rk[4] = {0x0c, 0x02, 'r', 'k'};
+    const u8 mk_salt[8] = {0x0c, 0x04, 's', 'a', 'l', 't', 0x04, 0x20};
+    const u8 mk_skg[5] = {0x0c, 0x03, 's', 'k', 'g'};
+    const u8 mk_skt[5] = {0x0c, 0x03, 's', 'k', 't'};
+    size_t pos_o = 0, pos_rk = 0, pos_salt = 0, pos_skg = 0, pos_skt = 0;
+    for (size_t i = ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN; i < ool_len; i++) {
+        if (!pos_o && i + sizeof(mk_o) <= ool_len && memcmp(ool_in + i, mk_o, sizeof(mk_o)) == 0)
+            pos_o = i;
+        if (!pos_rk && i + sizeof(mk_rk) <= ool_len &&
+            memcmp(ool_in + i, mk_rk, sizeof(mk_rk)) == 0)
+            pos_rk = i;
+        if (!pos_salt && i + sizeof(mk_salt) + 32 <= ool_len &&
+            memcmp(ool_in + i, mk_salt, sizeof(mk_salt)) == 0) {
+            pos_salt = i;
+            memcpy(e->captured_binding_d, ool_in + i + sizeof(mk_salt), 32);
         }
+        if (!pos_skg && i + sizeof(mk_skg) <= ool_len &&
+            memcmp(ool_in + i, mk_skg, sizeof(mk_skg)) == 0)
+            pos_skg = i;
+        if (!pos_skt && i + sizeof(mk_skt) <= ool_len &&
+            memcmp(ool_in + i, mk_skt, sizeof(mk_skt)) == 0)
+            pos_skt = i;
     }
-    assert(found);
+    assert(pos_o > 0 && pos_o < pos_rk && pos_rk < pos_salt && pos_salt < pos_skg &&
+           pos_skg < pos_skt);
 
     assert(dev_cap >= 128);
     dev_out[0] = 0x30;
@@ -1323,8 +1358,8 @@ static void test_attest_engine_e2e_89(void)
     u32 blen = 0;
     assert(attest_engine_run(&eng, nonce, bundle, ATTEST_BUNDLE_MAX, &blen) == ATTEST_ST_PREREQ);
 
-    /* Provision EL2 refkey + scratch and run full #89 end-to-end attestation! */
-    static const u8 refkey[64] = {0xde, 0xad, 0xbe, 0xef};
+    /* Provision EL2 DER refkey + scratch and run full #89 end-to-end attestation! */
+    static const u8 refkey[6] = {0x30, 0x04, 0x05, 0x00, 0x05, 0x00};
     eng.ool_scratch = scratch;
     eng.ool_scratch_cap = ATTEST_PAGE_SIZE;
     attest_engine_set_sep_key(&eng, 0x1001U, refkey, sizeof(refkey));
@@ -1335,6 +1370,31 @@ static void test_attest_engine_e2e_89(void)
     /* Verify EL2 OOL scratch was wiped after SEP call. */
     for (size_t i = 0; i < env.last_sep_ool_len; i++)
         assert(scratch[i] == 0);
+
+    /* Non-DER refkey must fail closed in attest_engine_build_oska_dak_ool(). */
+    static const u8 bad_rk[4] = {0xff, 0x01, 0x02, 0x03};
+    size_t bad_len = 0;
+    assert(attest_engine_build_oska_dak_ool(0x1001U, bad_rk, sizeof(bad_rk), want_d, scratch,
+                                            ATTEST_PAGE_SIZE, &bad_len) != 0);
+
+    /* Verify SKS reply image parser (positive + non-zero op_status + truncated). */
+    u8 sks_rsp[0x54 + 8 + 4];
+    memset(sks_rsp, 0, sizeof(sks_rsp));
+    sks_rsp[0] = 0x50;
+    sks_rsp[0x54 + 4] = 4;
+    sks_rsp[0x54 + 8] = 0x30;
+    sks_rsp[0x54 + 9] = 0x02;
+    sks_rsp[0x54 + 10] = 0x05;
+    sks_rsp[0x54 + 11] = 0x00;
+    const u8 *parsed_blob = NULL;
+    size_t parsed_len = 0;
+    assert(attest_engine_parse_sks_reply(sks_rsp, sizeof(sks_rsp), &parsed_blob, &parsed_len) == 0);
+    assert(parsed_len == 4 && parsed_blob[0] == 0x30);
+    sks_rsp[0x54] = 1; /* non-zero op_status rejected */
+    assert(attest_engine_parse_sks_reply(sks_rsp, sizeof(sks_rsp), &parsed_blob, &parsed_len) != 0);
+    sks_rsp[0x54] = 0;
+    sks_rsp[0x54 + 4] = 5; /* exceeds buffer length rejected */
+    assert(attest_engine_parse_sks_reply(sks_rsp, sizeof(sks_rsp), &parsed_blob, &parsed_len) != 0);
 
     /* Mid-PCR-read counter bump fails closed with INTERNAL (-9). */
     env.bump_pcr_mid_read = true;

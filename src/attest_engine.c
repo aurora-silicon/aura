@@ -52,12 +52,23 @@ static u32 rd_be32(const u8 *p)
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
 }
 
+static u32 rd_le32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
 static void wr_le32(u8 *p, u32 v)
 {
     p[0] = (u8)(v & 0xffU);
     p[1] = (u8)((v >> 8) & 0xffU);
     p[2] = (u8)((v >> 16) & 0xffU);
     p[3] = (u8)((v >> 24) & 0xffU);
+}
+
+static void wr_le64(u8 *p, u64 v)
+{
+    wr_le32(p, (u32)(v & 0xffffffffULL));
+    wr_le32(p + 4, (u32)(v >> 32));
 }
 
 /* Exact 27-byte ASN.1 DER SubjectPublicKeyInfo prefix for NIST P-256 uncompressed point. */
@@ -508,26 +519,68 @@ static size_t der_wr_kv_pair(u8 *p, const char *key, u8 vtag, const u8 *val, siz
     return pos;
 }
 
+/* Writes SEQUENCE { UTF8String(key), raw_der_value } (used for "rk" RefKeyValue::Der). */
+static size_t der_wr_kv_der(u8 *p, const char *key, const u8 *raw_der, size_t der_len)
+{
+    size_t klen = strlen(key);
+    size_t inner = (1 + der_len_bytes(klen) + klen) + der_len;
+    size_t pos = 0;
+    p[pos++] = 0x30; /* SEQUENCE */
+    pos += der_wr_len(p + pos, inner);
+    pos += der_wr_tlv(p + pos, 0x0c, (const u8 *)key, klen);
+    memcpy(p + pos, raw_der, der_len);
+    return pos + der_len;
+}
+
+/* Minimal DER single-TLV framing check for a raw ref-key record passed to "rk". */
+static bool der_single_tlv_exact(const u8 *buf, size_t len)
+{
+    if (!buf || len < 2 || (buf[0] & 0x1fU) == 0x1fU)
+        return false;
+    size_t pos = 1;
+    u8 b = buf[pos++];
+    size_t vlen = 0;
+    if ((b & 0x80U) == 0) {
+        vlen = b;
+    } else {
+        u8 nb = b & 0x7fU;
+        if (nb == 0 || nb > 3 || pos + nb > len || buf[pos] == 0)
+            return false;
+        for (u8 i = 0; i < nb; i++)
+            vlen = (vlen << 8) | buf[pos++];
+        if (vlen < 128)
+            return false;
+    }
+    return pos + vlen == len;
+}
+
+#define ATTEST_SKS_CLIENT_ID       0x4c494e5558534b53ULL /* "LINUXSKS" */
+#define ATTEST_SKS_REFKEY_ENVELOPE 2U
+#define ATTEST_SKS_HDR_DIGEST_FROM 0x14U /* 4 + 0x10 (OFF_VERSION) */
+#define ATTEST_SKS_HDR_TRAILER_OFF 0x4cU /* 4 + 0x48 (OFF_TRAILER) */
+#define ATTEST_SKS_HDR_DIGEST_HEAD (ATTEST_SKS_HDR_TRAILER_OFF - ATTEST_SKS_HDR_DIGEST_FROM)
+
 int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t refkey_len,
                                      const u8 binding_d[32], u8 *ool_out, size_t ool_cap,
                                      size_t *ool_len_out)
 {
-    if (!refkey || refkey_len == 0 || refkey_len > 2048 || !binding_d || !ool_out || !ool_len_out)
+    if (!refkey || refkey_len < 2 || refkey_len > 2048 ||
+        !der_single_tlv_exact(refkey, refkey_len) || !binding_d || !ool_out || !ool_len_out)
         return -1;
 
-    /* Compute exact inner DER length for keys in strict lexicographical order:
-     * "k", "o", "salt", "skg", "skt". */
+    /* Compute exact inner DER length for keys in strict lexicographical order matching
+     * drivers/soc/apple/{der,refkey}.rs: "o", "rk" (raw DER), "salt", "skg", "skt". */
     static const u8 op_oska[4] = {'o', 's', 'k', 'a'};
     static const u8 val_skg[1] = {2U}; /* committed system-key generation */
     static const u8 val_skt[1] = {ATTEST_SEP_SYSKEY_DAK};
 
-    size_t k_inner = (1 + 1 + 1) + (1 + der_len_bytes(refkey_len) + refkey_len);
-    size_t k_pair = 1 + der_len_bytes(k_inner) + k_inner;
-    size_t o_pair = 1 + 1 + (1 + 1 + 1) + (1 + 1 + 4);     /* 11 B */
+    size_t o_pair = 1 + 1 + (1 + 1 + 1) + (1 + 1 + 4); /* 11 B */
+    size_t rk_inner = (1 + 1 + 2) + refkey_len;        /* UTF8("rk") + raw DER */
+    size_t rk_pair = 1 + der_len_bytes(rk_inner) + rk_inner;
     size_t salt_pair = 1 + 1 + (1 + 1 + 4) + (1 + 1 + 32); /* 42 B */
     size_t skg_pair = 1 + 1 + (1 + 1 + 3) + (1 + 1 + 1);   /* 10 B */
     size_t skt_pair = 1 + 1 + (1 + 1 + 3) + (1 + 1 + 1);   /* 10 B */
-    size_t set_inner = k_pair + o_pair + salt_pair + skg_pair + skt_pair;
+    size_t set_inner = o_pair + rk_pair + salt_pair + skg_pair + skt_pair;
     size_t der_total = 1 + der_len_bytes(set_inner) + set_inner;
     size_t pad = ((size_t)0 - der_total) & 3U;
     size_t ool_total =
@@ -539,22 +592,61 @@ int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t
     wr_le32(ool_out + 0, ATTEST_SKS_IMAGE_HEADER_SIZE);
     wr_le32(ool_out + ATTEST_SKS_IMAGE_OFF_VERSION, 1U);
     u8 *body = ool_out + ATTEST_SKS_IMAGE_HEADER_WIRE;
-    wr_le32(body + 0, keybag_handle);
+    wr_le32(body + 0, 0U); /* variant */
+    wr_le64(body + 4, ATTEST_SKS_CLIENT_ID);
+    wr_le32(body + 12, keybag_handle);
+    wr_le32(body + 16, ATTEST_SKS_REFKEY_ENVELOPE);
     wr_le32(body + 20, (u32)der_total);
 
     u8 *der = body + ATTEST_SKS_PERFORM_FIXED_LEN;
     size_t pos = 0;
     der[pos++] = 0x31; /* SET */
     pos += der_wr_len(der + pos, set_inner);
-    pos += der_wr_kv_pair(der + pos, "k", 0x04, refkey, refkey_len);
     pos += der_wr_kv_pair(der + pos, "o", 0x0c, op_oska, sizeof(op_oska));
+    pos += der_wr_kv_der(der + pos, "rk", refkey, refkey_len);
     pos += der_wr_kv_pair(der + pos, "salt", 0x04, binding_d, 32);
     pos += der_wr_kv_pair(der + pos, "skg", 0x02, val_skg, sizeof(val_skg));
     pos += der_wr_kv_pair(der + pos, "skt", 0x02, val_skt, sizeof(val_skt));
     if (pos != der_total)
         return -1;
 
+    /* Compute V1 SKS image digest: first 16 bytes of SHA-256(hdr[0x10..0x48] || body) in-place
+     * by temporarily shifting the 56-byte head across the 8-byte zero trailer (zero extra RAM). */
+    u8 hdr_digest[32];
+    memmove(ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8, ool_out + ATTEST_SKS_HDR_DIGEST_FROM,
+            ATTEST_SKS_HDR_DIGEST_HEAD);
+    eng_sha256(ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8,
+               ool_total - (ATTEST_SKS_HDR_DIGEST_FROM + 8), hdr_digest);
+    memmove(ool_out + ATTEST_SKS_HDR_DIGEST_FROM, ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8,
+            ATTEST_SKS_HDR_DIGEST_HEAD);
+    memset(ool_out + ATTEST_SKS_HDR_TRAILER_OFF, 0, 8);
+    memcpy(ool_out + 4, hdr_digest, 16);
+
     *ool_len_out = ool_total;
+    return 0;
+}
+
+int attest_engine_parse_sks_reply(const u8 *img, size_t img_len, const u8 **blob_out,
+                                  size_t *blob_len_out)
+{
+    if (!img || !blob_out || !blob_len_out || img_len < 4)
+        return -1;
+    u32 hdr_sz = rd_le32(img + 0);
+    if (hdr_sz < 0x14U || hdr_sz > img_len - 4)
+        return -1;
+    size_t body_off = 4U + (size_t)hdr_sz;
+    if (img_len - body_off < 8U)
+        return -1;
+    const u8 *body = img + body_off;
+    size_t body_len = img_len - body_off;
+    u32 op_status = rd_le32(body + 0);
+    if (op_status != 0)
+        return -1;
+    u32 blen = rd_le32(body + 4);
+    if (blen == 0 || blen > ATTEST_DEVICE_MAX || (size_t)blen > body_len - 8U)
+        return -1;
+    *blob_out = body + 8;
+    *blob_len_out = blen;
     return 0;
 }
 
