@@ -487,20 +487,26 @@ static int ftpm_tpm2_pcr_extend(struct gl2_ftpm_state *st,
 	if (cnt > 8)
 		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
 
-	for (uint32_t i = 0; i < cnt; i++) {
-		if (pos + 2 > cmd_len)
-			return ftpm_tpm2_err(resp, TPM2_RC_COMMAND_SIZE);
-		uint16_t alg = ftpm_get_be16(cmd + pos);
-		uint32_t dlen = ftpm_alg_digest_len(alg);
+	/* Check the whole digest list before any of it changes a PCR. */
+	uint32_t list_pos = pos;
 
-		pos += 2;
-		if (!dlen || pos + dlen > cmd_len)
-			return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
-		if (alg == TPM2_ALG_SHA256)
-			ftpm_pcr_extend_locked(st, ro, handle, cmd + pos,
-					       GL2_FTPM_EV_RUNTIME_EXT,
-					       "tpm2_pcr_extend");
-		pos += dlen;
+	for (int pass = 0; pass < 2; pass++) {
+		pos = list_pos;
+		for (uint32_t i = 0; i < cnt; i++) {
+			if (pos + 2 > cmd_len)
+				return ftpm_tpm2_err(resp, TPM2_RC_COMMAND_SIZE);
+			uint16_t alg = ftpm_get_be16(cmd + pos);
+			uint32_t dlen = ftpm_alg_digest_len(alg);
+
+			pos += 2;
+			if (!dlen || pos + dlen > cmd_len)
+				return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
+			if (pass && alg == TPM2_ALG_SHA256)
+				ftpm_pcr_extend_locked(st, ro, handle, cmd + pos,
+						       GL2_FTPM_EV_RUNTIME_EXT,
+						       "tpm2_pcr_extend");
+			pos += dlen;
+		}
 	}
 
 	if (tag == TPM2_ST_SESSIONS) {
