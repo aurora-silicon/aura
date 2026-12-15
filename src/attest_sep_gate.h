@@ -36,24 +36,26 @@ typedef uint64_t u64;
 #endif
 
 /* Public SEP wire constants matching Linux drivers/soc/apple/{proto,sks,image}.rs. */
-#define ATTEST_SEP_EP_CONTROL        0x00U
-#define ATTEST_SEP_EP_SKS_DEFAULT    0x12U
-#define ATTEST_SEP_EP_BOOT           0xffU
-#define ATTEST_SEP_CTL_REPLY_TYPE    0x01U
-#define ATTEST_SEP_CTL_IN_ADDR       2U
-#define ATTEST_SEP_CTL_OUT_ADDR      3U
-#define ATTEST_SEP_CTL_IN_SIZE       4U
-#define ATTEST_SEP_CTL_OUT_SIZE      5U
+#define ATTEST_SEP_EP_CONTROL            0x00U
+#define ATTEST_SEP_EP_SKS_DEFAULT        0x12U
+#define ATTEST_SEP_EP_BOOT               0xffU
+#define ATTEST_SEP_CTL_REPLY_TYPE        0x01U
+#define ATTEST_SEP_CTL_IN_ADDR           2U
+#define ATTEST_SEP_CTL_OUT_ADDR          3U
+#define ATTEST_SEP_CTL_IN_SIZE           4U
+#define ATTEST_SEP_CTL_OUT_SIZE          5U
 #define ATTEST_SKS_OP_CHANGE_LOCK_STATE  0x04U
+#define ATTEST_SKS_OP_DESIGNATE_KEYBAG   0x0dU
 #define ATTEST_SKS_OP_DEVICE_STATE_TRANS 0x18U
 #define ATTEST_SKS_OP_PERFORM_OP         0x22U
 #define ATTEST_SKS_LOCK_STATE_UNLOCKED   0U
 #define ATTEST_SKS_DESIGNATE_HANDLE_MAX  (-10)
 #define ATTEST_SKS_REPLY_BIT             0x80U
-#define ATTEST_SKS_IMAGE_HEADER_SIZE 0x50U
-#define ATTEST_SKS_IMAGE_HEADER_WIRE 0x54U
-#define ATTEST_SKS_IMAGE_OFF_VERSION 0x14U /* 4-byte hdr_size + 0x10 version field */
-#define ATTEST_SKS_PERFORM_FIXED_LEN 24U   /* u32 + u64 + i32 + u32 + u32 der_len */
+#define ATTEST_SKS_STATUS_EACCES         0xf3U /* -13 */
+#define ATTEST_SKS_IMAGE_HEADER_SIZE     0x50U
+#define ATTEST_SKS_IMAGE_HEADER_WIRE     0x54U
+#define ATTEST_SKS_IMAGE_OFF_VERSION     0x14U /* 4-byte hdr_size + 0x10 version field */
+#define ATTEST_SKS_PERFORM_FIXED_LEN     24U   /* u32 + u64 + i32 + u32 + u32 der_len */
 
 /* Apple ASC mailbox register offsets and status bits (matching src/asc.c). */
 #define ATTEST_SEP_MBOX_A2I_CTRL   0x110U
@@ -107,8 +109,9 @@ struct attest_sep_priv_range {
     u64 size;
 };
 
-/* Reads len bytes from guest-mapped SKS inbound IOVA into EL2-private dst. */
+/* Reads/writes len bytes between guest-mapped SKS OOL IOVA and EL2-private shadow memory. */
 typedef bool (*attest_sep_read_guest_fn)(void *ctx, u64 guest_iova, u8 *dst, size_t len);
+typedef bool (*attest_sep_write_guest_fn)(void *ctx, u64 guest_iova, const u8 *src, size_t len);
 
 /* Hardware SEP ASC mailbox & DMA-cache callbacks for EL2-originated SKS calls. */
 struct attest_sep_hw_ops {
@@ -117,6 +120,8 @@ struct attest_sep_hw_ops {
     void (*write64)(void *ctx, u32 off, u64 val);
     void (*clean_buf)(void *ctx, const void *buf, size_t len);
     void (*inval_buf)(void *ctx, void *buf, size_t len);
+    u64 (*now_ticks)(void *ctx);
+    u64 timeout_ticks;
     u32 max_polls;
 };
 
@@ -148,8 +153,9 @@ struct attest_sep_gate {
     u32 guest_sks_out_size;
     u32 guest_sks_in_flight;
 
-    /* Passively observed unlocked designated keybag (0x04/0x18) or fallback PERFORM_OP (0x22). */
+    /* Passively observed designated keybag (0x0d/0x04/0x18) or fallback PERFORM_OP (0x22). */
     u32 guest_sks_keybag_handle;
+    u32 guest_sks_source_handle;
     u32 guest_sks_envelope_ver;
     bool guest_sks_bag_seen;
     bool guest_sks_designated_seen;
@@ -160,8 +166,12 @@ struct attest_sep_gate {
     u8 guest_rx_count;
     u8 el2_ctl_tag_next;
     u8 el2_seq_next;
+    bool shadow_out_redirected;
+    u64 last_hw_rx_msg0;
+    bool last_hw_rx_valid;
 
     attest_sep_read_guest_fn read_guest;
+    attest_sep_write_guest_fn write_guest;
     void *read_ctx;
 
     /* Telemetry counters for auditability. */
@@ -170,6 +180,8 @@ struct attest_sep_gate {
     u64 blocked_syskey_mutate;
     u64 blocked_malformed;
     u64 el2_oska_calls;
+    u8 last_el2_err;
+    u8 last_el2_status;
 };
 
 /* Initializes a gate with default enforcing policy (blocks guest oska(DAK) and osko). */

@@ -22,6 +22,7 @@
 
 #include "tpm_guest.h"
 #include "adt.h"
+#include "aic.h"
 #include "arm_cpu_regs.h"
 #include "attest_dart_guard.h"
 #include "attest_dma_guard.h"
@@ -201,6 +202,9 @@ static struct {
     u64 sep_mbox, sep_dart;
     u32 sep_sid;
     bool sep_sid_valid;
+    int sep_i2a_irq;
+    bool sep_i2a_irq_valid;
+    bool sep_i2a_sw_asserted;
     u64 sep_latched_msg0;
     bool sep_msg0_valid;
     u8 *sep_shadow;
@@ -2599,6 +2603,35 @@ static bool tpmg_sep_read_guest(void *ctx, u64 guest_iova, u8 *dst, size_t len)
     return true;
 }
 
+static bool tpmg_sep_write_guest(void *ctx, u64 guest_iova, const u8 *src, size_t len)
+{
+    UNUSED(ctx);
+    if (len > UINT64_MAX - guest_iova)
+        return false;
+    size_t done = 0;
+    while (done < len) {
+        u64 cur_iova = guest_iova + done;
+        u64 pa = tpmg_sep_dart_translate(cur_iova);
+        if (!pa)
+            return false;
+        size_t page_rem = SZ_16K - (cur_iova & (SZ_16K - 1));
+        size_t chunk = (len - done) < page_rem ? (len - done) : page_rem;
+        if (!tpmg_ram_pa_safe(pa, chunk))
+            return false;
+        memcpy((void *)pa, src + done, chunk);
+        dc_cvac_range((void *)pa, chunk);
+        done += chunk;
+    }
+    sysop("dsb sy");
+    return true;
+}
+
+static u64 tpmg_sep_hw_now_ticks(void *ctx)
+{
+    UNUSED(ctx);
+    return mrs(CNTPCT_EL0);
+}
+
 static u32 tpmg_sep_hw_read32(void *ctx, u32 off)
 {
     UNUSED(ctx);
@@ -2631,14 +2664,28 @@ static void tpmg_sep_hw_inval(void *ctx, void *buf, size_t len)
     sysop("dsb sy");
 }
 
-static const struct attest_sep_hw_ops tpmg_sep_hw_ops = {
+static struct attest_sep_hw_ops tpmg_sep_hw_ops = {
     .read32 = tpmg_sep_hw_read32,
     .read64 = tpmg_sep_hw_read64,
     .write64 = tpmg_sep_hw_write64,
     .clean_buf = tpmg_sep_hw_clean,
     .inval_buf = tpmg_sep_hw_inval,
+    .now_ticks = tpmg_sep_hw_now_ticks,
+    .timeout_ticks = 0,
     .max_polls = 2000000U,
 };
+
+/* Keeps AIC software-pending bit synchronized with buffered guest_rx replies. */
+static void tpmg_sep_sync_rx_irq(void)
+{
+    if (!tpmg.sep_i2a_irq_valid || !aic || !tpmg.sep_gate)
+        return;
+    bool want = tpmg.sep_gate->guest_rx_count > 0;
+    if (want != tpmg.sep_i2a_sw_asserted) {
+        aic_set_sw(tpmg.sep_i2a_irq, want);
+        tpmg.sep_i2a_sw_asserted = want;
+    }
+}
 
 static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
@@ -2657,6 +2704,7 @@ static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
         spin_lock(&tpmg_sep_lock);
         bool handled =
             attest_sep_gate_mbox_recv(tpmg.sep_gate, (u32)off, val, width, &tpmg_sep_hw_ops, NULL);
+        tpmg_sep_sync_rx_irq();
         spin_unlock(&tpmg_sep_lock);
         if (handled)
             return true;
@@ -2702,8 +2750,11 @@ static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
                 }
                 write64(tpmg.sep_mbox + TPMG_A2I_SEND0, msg0);
                 write64(tpmg.sep_mbox + TPMG_A2I_SEND1, msg1);
-            } else if (denied_logged++ < 16) {
-                printf("TPMG-SEP: denied msg0=0x%lx v=%u pc=0x%lx\n", msg0, (unsigned)v, ctx->elr);
+            } else {
+                tpmg_sep_sync_rx_irq();
+                if (denied_logged++ < 16)
+                    printf("TPMG-SEP: denied msg0=0x%lx v=%u pc=0x%lx\n", msg0, (unsigned)v,
+                           ctx->elr);
             }
             spin_unlock(&tpmg_sep_lock);
             return true;
@@ -2888,8 +2939,7 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
 
     u32 l0_idx = 0x10U; /* Default BIT(40) window (0x100_0000_0000) for 4-level M4+ dart-sep */
     u64 vm_base = 0;
-    if (ADT_GETPROP(adt, dnode, "vm-base", &vm_base) == sizeof(vm_base) &&
-        vm_base >= (1ULL << 36))
+    if (ADT_GETPROP(adt, dnode, "vm-base", &vm_base) == sizeof(vm_base) && vm_base >= (1ULL << 36))
         l0_idx = (u32)((vm_base >> 36) & 0x7ffULL);
 
     if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas,
@@ -2912,8 +2962,41 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     tpmg.sep_gate->shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
     tpmg.sep_gate->shadow_out_buf = tpmg.sep_shadow_out;
     tpmg.sep_gate->shadow_out_cap = SZ_16K;
-    printf("TPMG-SEP: mbox=0x%lx dart=0x%lx sid=%u 4lvl=%d l0=%u\n", tpmg.sep_mbox, tpmg.sep_dart,
-           tpmg.sep_sid, dg->guest_four_level[sid] ? 1 : 0, l0_idx);
+    tpmg.sep_gate->write_guest = tpmg_sep_write_guest;
+    /* Wall-clock 5 s SKS reply deadline (live oska/create_refkey takes 130..1000 ms). */
+    tpmg_sep_hw_ops.timeout_ticks = 5ULL * mrs(CNTFRQ_EL0);
+
+    /* Resolve SEP mailbox recv-not-empty AIC IRQ from the Linux FDT for guest_rx wakeup. */
+    if (tpmg.dt && aic) {
+        int node = -1;
+        while ((node = fdt_next_node(tpmg.dt, node, NULL)) >= 0) {
+            int rlen = 0, ilen = 0;
+            const fdt32_t *reg = fdt_getprop(tpmg.dt, node, "reg", &rlen);
+            if (!reg || rlen < 16)
+                continue;
+            u64 base = ((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]);
+            if (base != tpmg.sep_mbox)
+                continue;
+            const fdt32_t *irqs = fdt_getprop(tpmg.dt, node, "interrupts", &ilen);
+            if (!irqs)
+                break;
+            if (ilen == 4 * 3 * 4) {
+                /* 3-cell <AIC_IRQ num flags>, entry 3 = recv-not-empty. */
+                tpmg.sep_i2a_irq = (int)fdt32_to_cpu(irqs[3 * 3 + 1]);
+                tpmg.sep_i2a_irq_valid = true;
+            } else if (ilen == 4 * 4 * 4) {
+                /* 4-cell <AIC_IRQ die num flags>, entry 3 = recv-not-empty. */
+                u32 die = fdt32_to_cpu(irqs[3 * 4 + 1]);
+                u32 num = fdt32_to_cpu(irqs[3 * 4 + 2]);
+                tpmg.sep_i2a_irq = (int)(die * aic->max_irq + num);
+                tpmg.sep_i2a_irq_valid = true;
+            }
+            break;
+        }
+    }
+    printf("TPMG-SEP: mbox=0x%lx dart=0x%lx sid=%u 4lvl=%d l0=%u i2a_irq=%d\n", tpmg.sep_mbox,
+           tpmg.sep_dart, tpmg.sep_sid, dg->guest_four_level[sid] ? 1 : 0, l0_idx,
+           tpmg.sep_i2a_irq_valid ? tpmg.sep_i2a_irq : -1);
 }
 
 static u64 tpmg_uat_read64_cb(void *ctx, u32 off)
@@ -3221,13 +3304,23 @@ static int tpmg_eng_sep_oska_exec(void *ctx, const u8 *ool_in, size_t ool_len, u
     spin_lock(&tpmg_sep_lock);
     int rc = attest_sep_channel_oska_exec(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL, ool_in, ool_len,
                                           dev_out, dev_cap, dev_len_out);
+    tpmg_sep_sync_rx_irq();
     spin_unlock(&tpmg_sep_lock);
     return rc;
+}
+
+static u64 tpmg_eng_now_us(void *ctx)
+{
+    UNUSED(ctx);
+    u64 hz = mrs(CNTFRQ_EL0);
+    u64 per_us = hz / 1000000ULL;
+    return per_us ? (mrs(CNTPCT_EL0) / per_us) : mrs(CNTPCT_EL0);
 }
 
 static const struct attest_engine_ops tpmg_eng_ops = {
     .tpm_exec = tpmg_eng_tpm_exec,
     .sep_oska_exec = tpmg_eng_sep_oska_exec,
+    .now_us = tpmg_eng_now_us,
 };
 
 static u64 tpmg_attest_now(void *ctx)
@@ -3245,12 +3338,13 @@ static void tpmg_attest_try_provision_sep(void)
         return;
 
     /* Lock order: tpmg_attest_lock -> tpmg_sep_lock (never hold tpmg_tis_lock here). */
-    u32 handle = 0, env_ver = 0;
+    u32 handle = 0, src_handle = 0, env_ver = 0;
     bool ready = false;
     spin_lock(&tpmg_sep_lock);
     if (tpmg.sep_gate->guest_sks_designated_seen && tpmg.sep_gate->guest_sks_in_flight == 0 &&
         tpmg.sep_gate->guest_sks_out_iova != 0 && tpmg.sep_gate->guest_sks_out_size != 0) {
         handle = tpmg.sep_gate->guest_sks_keybag_handle;
+        src_handle = tpmg.sep_gate->guest_sks_source_handle;
         env_ver = tpmg.sep_gate->guest_sks_envelope_ver;
         ready = true;
     }
@@ -3258,14 +3352,20 @@ static void tpmg_attest_try_provision_sep(void)
     if (!ready)
         return;
 
-    int rc = attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey,
+    int rc =
+        attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey, 2048U);
+    if (rc != 0 && src_handle != 0 && src_handle != handle) {
+        handle = src_handle;
+        rc = attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey,
                                             2048U);
+    }
     if (rc == 0) {
         printf("TPMG-ATTEST: sep refkey provisioned handle=%d env=%u len=%zu\n", (s32)handle,
                env_ver, tpmg.attest_eng->el2_refkey_len);
     } else if (fail_logged++ < 8) {
-        printf("TPMG-ATTEST: sep refkey provision failed handle=%d env=%u rc=%d\n", (s32)handle,
-               env_ver, rc);
+        printf("TPMG-ATTEST: sep refkey provision failed handle=%d env=%u rc=%d err=%u st=%u\n",
+               (s32)handle, env_ver, rc, (unsigned)tpmg.sep_gate->last_el2_err,
+               (unsigned)tpmg.sep_gate->last_el2_status);
     }
 }
 

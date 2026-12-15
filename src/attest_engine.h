@@ -46,6 +46,8 @@ typedef int (*attest_sep_oska_exec_fn)(void *ctx, const u8 *ool_in, size_t ool_l
 struct attest_engine_ops {
     attest_tpm_exec_fn tpm_exec;
     attest_sep_oska_exec_fn sep_oska_exec;
+    /* Optional monotonic boot microsecond clock for SKS V1 request headers (0 if NULL). */
+    u64 (*now_us)(void *ctx);
 };
 
 struct attest_engine {

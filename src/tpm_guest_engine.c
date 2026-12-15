@@ -84,6 +84,7 @@ static void tpmg_fatal(void *ctx, const char *msg)
 #define TPM_CC_HIERARCHY_CHANGE_AUTH 0x129U
 #define TPM_CC_PCR_ALLOCATE          0x12bU
 #define TPM_CC_SHUTDOWN              0x145U
+#define TPM_CC_READ_PUBLIC           0x173U
 #define TPM_RH_ENDORSEMENT           0x4000000bU
 #define TPM_RH_PLATFORM              0x4000000cU
 #define TPM_RC_COMMAND_CODE          0x143U
@@ -119,7 +120,7 @@ static uint32_t tpmg_filter(void *ctx, uint8_t locality, uint32_t cc, const uint
             return TPM_RC_HANDLE;
         }
     }
-    if (tpmg_protected_handle != 0 && len >= 14) {
+    if (tpmg_protected_handle != 0 && cc != TPM_CC_READ_PUBLIC && len >= 14) {
         if (tpmg_be32(cmd + 10) == tpmg_protected_handle ||
             (len >= 18 && tpmg_be32(cmd + 14) == tpmg_protected_handle)) {
             printf("TPMG[engine]: guest access to EL2 AK 0x%x (cc=0x%x) refused\n",

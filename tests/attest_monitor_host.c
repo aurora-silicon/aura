@@ -1424,8 +1424,7 @@ static void test_platform_dma_guards(void)
          */
         e4->guest_l1[0x10] = test_mk_pte(FAKE_GUEST_L1B_PA, DART_G_PTE_VALID);
         e4->guest_l1b[0] = test_mk_pte(FAKE_GUEST_L2A_PA, DART_G_PTE_VALID);
-        e4->guest_l2a[0] =
-            test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS) | (1ULL << 38);
+        e4->guest_l2a[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS) | (1ULL << 38);
         v = test_mk_ttbr(FAKE_GUEST_L1_PA);
         assert(attest_dart_guard_mmio(g4, DART_G_TTBR_BASE, &v, true, 2));
         assert(e4->regs[DART_G_TTBR_BASE / 4U] == v && g4->guest_ttbr_valid[0]);
@@ -2229,6 +2228,247 @@ static void test_sep_el2_refkey_provision_and_attest(void)
     free(gm);
 }
 
+static void test_sep_designate_and_nonwedging_denial(void)
+{
+    struct mock_guest_mem *gctx = calloc(1, sizeof(*gctx));
+    u8 *sh_in = calloc(1, 0x4000);
+    assert(gctx && sh_in);
+
+    gctx->base_iova = 0x10000100000ULL;
+    gctx->size = sizeof(gctx->buf);
+    u8 *gm = gctx->buf;
+
+    struct attest_sep_gate gate;
+    attest_sep_gate_init(&gate, 0x800000000ULL, 0x400000ULL, 0, sh_in, 0x4000, mock_read_guest,
+                         gctx);
+    gate.shadow_iova = 0x7fc00000ULL;
+
+    u64 m = (u64)ATTEST_SEP_EP_CONTROL | (0x10ULL << 8) | ((u64)ATTEST_SEP_CTL_IN_SIZE << 16) |
+            ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (0x4000ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | (0x11ULL << 8) | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((gctx->base_iova >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+
+    /* 1. Passive observation of DESIGNATE_KEYBAG (0x0d) on Variant5 (variant=5 -> env=2). */
+    memset(gm, 0, 256);
+    gm[0] = ATTEST_SKS_IMAGE_HEADER_SIZE;
+    gm[ATTEST_SKS_IMAGE_OFF_VERSION] = 1;
+    u8 *body = gm + ATTEST_SKS_IMAGE_HEADER_WIRE;
+    body[0] = 5;  /* Variant5 designate variant */
+    body[12] = 7; /* source_handle = 7 */
+    u32 neg1000 = (u32)(-1000);
+    body[16] = (u8)(neg1000 & 0xffU);
+    body[17] = (u8)((neg1000 >> 8) & 0xffU);
+    body[18] = (u8)((neg1000 >> 16) & 0xffU);
+    body[19] = (u8)((neg1000 >> 24) & 0xffU);
+    size_t dlen = ATTEST_SKS_IMAGE_HEADER_WIRE + 24U;
+    m = (u64)ATTEST_SEP_EP_SKS_DEFAULT | ((u64)ATTEST_SKS_OP_DESIGNATE_KEYBAG << 8) |
+        (0x62ULL << 16) | ((u64)dlen << 48);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    assert(gate.guest_sks_designated_seen);
+    assert((int32_t)gate.guest_sks_keybag_handle == -1000);
+    assert(gate.guest_sks_source_handle == 7U);
+    assert(gate.guest_sks_envelope_ver == 2U);
+
+    /* 2. Denied guest oskc2(DAK) pushes a synthetic -13 (0xf3) SKS reply into guest_rx. */
+    static const u8 dak_oskc2_der[] = {
+        0x31, 0x20, 0x30, 0x0a, 0x0c, 0x01, 'o', 0x0c, 0x05, 'o',  's',  'k',
+        'c',  '2',  0x30, 0x08, 0x0c, 0x03, 's', 'k',  'g',  0x02, 0x01, 0x02,
+        0x30, 0x08, 0x0c, 0x03, 's',  'k',  't', 0x02, 0x01, 0x09,
+    };
+    memset(gm, 0, 256);
+    gm[0] = ATTEST_SKS_IMAGE_HEADER_SIZE;
+    gm[ATTEST_SKS_IMAGE_OFF_VERSION] = 1;
+    body[16] = 2;
+    body[20] = (u8)sizeof(dak_oskc2_der);
+    memcpy(body + 24, dak_oskc2_der, sizeof(dak_oskc2_der));
+    size_t pad = ((size_t)0 - sizeof(dak_oskc2_der)) & 3U;
+    size_t olen = ATTEST_SKS_IMAGE_HEADER_WIRE + 24U + sizeof(dak_oskc2_der) + pad;
+    m = (u64)ATTEST_SEP_EP_SKS_DEFAULT | ((u64)ATTEST_SKS_OP_PERFORM_OP << 8) | (0x63ULL << 16) |
+        ((u64)olen << 48);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_DENY_DAK_ATTEST);
+    assert(gate.guest_rx_count == 1);
+
+    struct mock_sep_hw hw;
+    memset(&hw, 0, sizeof(hw));
+    static const struct attest_sep_hw_ops hw_ops = {
+        .read32 = mock_sep_hw_read32,
+        .read64 = mock_sep_hw_read64,
+        .write64 = mock_sep_hw_write64,
+    };
+    u64 ctrl = 0;
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_CTRL, &ctrl, 2, &hw_ops, &hw));
+    assert((ctrl & ATTEST_SEP_MBOX_CTRL_EMPTY) == 0);
+    u64 rxv[2] = {0, 0};
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rxv, 4, &hw_ops, &hw));
+    assert((rxv[0] & 0xffU) == ATTEST_SEP_EP_SKS_DEFAULT);
+    assert(((rxv[0] >> 8) & 0xffU) == (ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT));
+    assert(((rxv[0] >> 16) & 0xffU) == 0x63U);
+    assert(((rxv[0] >> 24) & 0xffU) == ATTEST_SKS_STATUS_EACCES);
+    assert(((rxv[0] >> 48) & 0xffffU) == 0U);
+    assert(gate.guest_rx_count == 0);
+
+    free(sh_in);
+    free(gctx);
+}
+
+static bool mock_write_guest_buf(void *ctx, u64 guest_iova, const u8 *src, size_t len)
+{
+    struct mock_guest_mem *gm = ctx;
+    if (guest_iova < gm->base_iova || guest_iova - gm->base_iova > gm->size ||
+        len > gm->size - (guest_iova - gm->base_iova))
+        return false;
+    memcpy(gm->buf + (guest_iova - gm->base_iova), src, len);
+    return true;
+}
+
+struct mock_clock_hw {
+    struct mock_sep_hw base;
+    u64 ticks;
+    u32 empty_polls_left;
+    u32 ctl_writes;
+    u64 delayed_m0;
+    u64 delayed_m1;
+};
+
+static u64 mock_clock_now(void *ctx)
+{
+    struct mock_clock_hw *c = ctx;
+    return c->ticks;
+}
+
+static u32 mock_clock_read32(void *ctx, u32 off)
+{
+    struct mock_clock_hw *c = ctx;
+    if (off == ATTEST_SEP_MBOX_I2A_CTRL && c->empty_polls_left > 0) {
+        c->empty_polls_left--;
+        c->ticks += 10;
+        if (c->empty_polls_left == 0 && c->delayed_m0 != 0) {
+            mock_sep_hw_push_rx(&c->base, c->delayed_m0, c->delayed_m1);
+            c->delayed_m0 = 0;
+        }
+        return ATTEST_SEP_MBOX_CTRL_EMPTY;
+    }
+    return mock_sep_hw_read32(&c->base, off);
+}
+
+static u64 mock_clock_read64(void *ctx, u32 off)
+{
+    struct mock_clock_hw *c = ctx;
+    return mock_sep_hw_read64(&c->base, off);
+}
+
+static void mock_clock_write64(void *ctx, u32 off, u64 val)
+{
+    struct mock_clock_hw *c = ctx;
+    if (off == ATTEST_SEP_MBOX_A2I_SEND0 && (val & 0xffU) == ATTEST_SEP_EP_CONTROL)
+        c->ctl_writes++;
+    mock_sep_hw_write64(&c->base, off, val);
+}
+
+static void test_sep_permanent_shadow_out_and_clock_timeout(void)
+{
+    struct mock_guest_mem *gm = calloc(1, sizeof(*gm));
+    u8 *sh_in = calloc(1, 0x4000);
+    u8 *sh_out = calloc(1, 0x4000);
+    u8 *ool = calloc(1, 4096);
+    assert(gm && sh_in && sh_out && ool);
+
+    gm->base_iova = 0x10000201000ULL;
+    gm->size = sizeof(gm->buf);
+
+    struct attest_sep_gate gate;
+    attest_sep_gate_init(&gate, 0x800000000ULL, 0x400000ULL, 0, sh_in, 0x4000, mock_read_guest, gm);
+    gate.shadow_iova = DART_G_SHADOW_IOVA;
+    gate.shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    gate.shadow_out_buf = sh_out;
+    gate.shadow_out_cap = 0x4000;
+    gate.write_guest = mock_write_guest_buf;
+
+    /* 1. Boot-time EP_CONTROL registration redirects BOTH IN_ADDR and OUT_ADDR permanently. */
+    u64 m = (u64)ATTEST_SEP_EP_CONTROL | (0x01ULL << 8) | ((u64)ATTEST_SEP_CTL_IN_SIZE << 16) |
+            ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (0x8000ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    assert((m >> 32) == 0x4000ULL);
+    m = (u64)ATTEST_SEP_EP_CONTROL | (0x02ULL << 8) | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000200000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    assert((m >> 32) == ((0x10000000000ULL | DART_G_SHADOW_IOVA) >> 12));
+
+    m = (u64)ATTEST_SEP_EP_CONTROL | (0x03ULL << 8) | ((u64)ATTEST_SEP_CTL_OUT_SIZE << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (0x4000ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    assert((m >> 32) == 0x4000ULL);
+    m = (u64)ATTEST_SEP_EP_CONTROL | (0x04ULL << 8) | ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000201000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    assert((m >> 32) == ((0x10000000000ULL | DART_G_SHADOW_OUT_IOVA) >> 12));
+    assert(gate.shadow_out_redirected);
+
+    /* 2. Guest SKS reply copied from shadow_out_buf into guest_sks_out_iova on I2A_RECV1 & wiped.
+     */
+    struct mock_clock_hw chw;
+    memset(&chw, 0, sizeof(chw));
+    chw.base.shadow_out_buf = sh_out;
+    chw.base.reply_as_refkey = true;
+    chw.base.cur_out_iova = 0x10000000000ULL | DART_G_SHADOW_OUT_IOVA;
+    chw.base.cur_out_size = 0x4000;
+    struct attest_sep_hw_ops hw_ops = {
+        .read32 = mock_clock_read32,
+        .read64 = mock_clock_read64,
+        .write64 = mock_clock_write64,
+        .now_ticks = mock_clock_now,
+        .timeout_ticks = 5000ULL,
+        .max_polls = 4U, /* deliberately tiny so wall clock must supersede max_polls */
+    };
+
+    memset(sh_out, 0, 128);
+    for (size_t i = 0; i < 96; i++)
+        sh_out[i] = (u8)(0xa0U + i);
+    u64 guest_sks_rsp = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                        ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                        (0x61ULL << 16) | (96ULL << 48);
+    mock_sep_hw_push_rx(&chw.base, guest_sks_rsp, 0ULL);
+    gate.guest_sks_in_flight = 1;
+
+    u64 v[2] = {0, 0};
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, v, 3, &hw_ops, &chw));
+    assert(v[0] == guest_sks_rsp && gate.guest_sks_in_flight == 1);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV1, v, 3, &hw_ops, &chw));
+    assert(gate.guest_sks_in_flight == 0);
+    for (size_t i = 0; i < 96; i++) {
+        assert(gm->buf[i] == (u8)(0xa0U + i));
+        assert(sh_out[i] == 0);
+    }
+
+    /* 3. EL2 SKS call sends ZERO EP_CONTROL messages and waits 20 empty polls (> max_polls=4)
+     * via now_ticks before draining the reply from shadow_out_buf. */
+    size_t ool_len = 0;
+    assert(attest_engine_build_create_refkey_ool((u32)(-1000), 2U, ool, 4096, &ool_len) == 0);
+    chw.base.drop_sks_reply = false;
+    chw.empty_polls_left = 20; /* 20 * 10 = 200 ticks < 5000 timeout, > max_polls=4 */
+    chw.delayed_m0 = 0;
+    u8 dev_out[128];
+    size_t dev_len = 0;
+    assert(attest_sep_channel_oska_exec(&gate, &hw_ops, &chw, ool, ool_len, dev_out,
+                                        sizeof(dev_out), &dev_len) == 0);
+    assert(chw.ctl_writes == 0 && chw.empty_polls_left == 0);
+    assert(dev_len == 6 && dev_out[0] == 0x31);
+
+    /* 4. Clock-based wait succeeds after 20 empty polls (> max_polls=4) and times out past 5000. */
+    chw.base.drop_sks_reply = true;
+    chw.empty_polls_left = 600; /* 600 * 10 = 6000 > timeout_ticks (5000) */
+    assert(attest_sep_channel_oska_exec(&gate, &hw_ops, &chw, ool, ool_len, dev_out,
+                                        sizeof(dev_out), &dev_len) == -1);
+    assert(gate.last_el2_err == 3U && chw.ctl_writes == 0);
+
+    free(ool);
+    free(sh_out);
+    free(sh_in);
+    free(gm);
+}
+
 int main(void)
 {
     test_binding_vector_89();
@@ -2236,6 +2476,8 @@ int main(void)
     test_sep_mediation_gate();
     test_sep_el2_channel_and_demux();
     test_sep_el2_refkey_provision_and_attest();
+    test_sep_designate_and_nonwedging_denial();
+    test_sep_permanent_shadow_out_and_clock_timeout();
     test_dart_sep_shadow_guard();
     test_platform_dma_guards();
     test_attest_engine_e2e_89();
