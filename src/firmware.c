@@ -221,6 +221,8 @@ const struct fw_version_info fw_versions[NUM_FW_VERSIONS] = {
     // follow the beta rows above (N.M beta = {N, M-1, 98, k}, as 26.3 beta = {26, 2, 98, 1}); the
     // beta index k = 1 is assumed, the iBoot string does not say which beta it is.
     [V27_3B]     = {V27_3B,     "27.3 beta",   {27, 2, 98, 1}, 4, "mBoot-20457.60.65.0.1"},
+    // macOS 27.3 (26C60 and 26C62), verified from UniversalMac_27.3_{26C60,26C62}_Restore.ipsw.
+    [V27_3]      = {V27_3,      "27.3",        {27, 3, 0},     3, "mBoot-20457.61.4"},
     // clang-format on
 };
 
@@ -376,12 +378,18 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     /* 27.2 (26B123) G15S images, identified by the loaded TEXT size and the nub UUID. */
     {T6030, V27_2, "g15s 27.2 a000", {0}, 0, 0, 0x60000, false, "3FC79C19-5D8B-3EE9-80FF-0F49FC416C00"},
     {T6030, V27_2, "g15s 27.2 b000", {0}, 0, 0, 0x60000, false, "A0EA5119-604D-3372-B38F-528F9E967970"},
+    /* 27.3 (26C60/26C62, RTKit-3514.60.8) G15S images (identical __TEXT 0x60000). */
+    {T6030, V27_3, "g15s 27.3 a000", {0}, 0, 0, 0x60000, false, "A7896F6A-E48F-37E0-9697-2F458D9B85C8"},
+    {T6030, V27_3, "g15s 27.3 b000", {0}, 0, 0, 0x60000, false, "845594AB-7D5E-33D2-AC81-1E12ED8684DF"},
     /*
      * 27.2 (26B123) G15C images (T6031, M3 Max): the two builds of armfw_g15c.im4p in Apple's
      * restore image. A J516c reports b000.
      */
     {T6031, V27_2, "g15c 27.2 a000", {0}, 0, 0, 0x60000, false, "87E2E970-B383-304E-BE0A-9D6888A8379B"},
     {T6031, V27_2, "g15c 27.2 b000", {0}, 0, 0, 0x60000, false, "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"},
+    /* 27.3 (26C60/26C62, RTKit-3514.60.8) G15C images (identical __TEXT 0x60000). */
+    {T6031, V27_3, "g15c 27.3 a000", {0}, 0, 0, 0x60000, false, "8F3FAA9A-E9D9-3C62-A89C-017299736C0E"},
+    {T6031, V27_3, "g15c 27.3 b000", {0}, 0, 0, 0x60000, false, "EB1A4C78-9AB9-36E9-93E7-E43A4A324BC1"},
     /*
      * T8122 (M3, G15G): the image iBoot loads on the M3 Air (J613, chip revision C0, RTKit
      * 2419.140.12). Experimental: its ABI is taken to be the 14.8.3 G15S one and is not validated,
@@ -396,16 +404,25 @@ static const struct gfx_fw_image gfx_fw_images[] = {
      * MacBook Air (J313). Linux's g14_v27_2 backend starts it.
      */
     {T8103, V27_2, "g13g 27.2", {0}, 0, 0, 0x50000, false, "2FF15E57-6B75-3421-922F-EE7EE927AC22"},
+    /* 27.3 (26C60/26C62, RTKit-3514.60.8) G13G images (identical __TEXT 0x50000). */
+    {T8103, V27_3, "g13g 27.3 a000", {0}, 0, 0, 0x50000, false, "58D741D5-18E6-3C57-BEDE-CEEAD92F5AAB"},
+    {T8103, V27_3, "g13g 27.3 b000", {0}, 0, 0, 0x50000, false, "DE302FF8-27DC-3754-B207-E14C2F429280"},
+    {T8103, V27_3, "g13g 27.3 b100", {0}, 0, 0, 0x50000, false, "BF4A4924-2CD7-3D75-8680-FA66B552E6D5"},
     /*
      * T8112 (M2, G14G): the headerless image iBoot loads on macOS 27.2 (26B123), seen on the
      * MacBook Air (J413). Linux's g14_v27_2 backend starts it.
      */
     {T8112, V27_2, "g14g 27.2", {0}, 0, 0, 0x60000, false, "EEFD8A47-3273-3387-868A-F1E0585A978E"},
+    /* 27.3 (26C60/26C62, RTKit-3514.60.8) G14G images (identical __TEXT 0x60000). */
+    {T8112, V27_3, "g14g 27.3 a000", {0}, 0, 0, 0x60000, false, "86808E21-5FDA-3CE7-8AE7-98C059A87018"},
+    {T8112, V27_3, "g14g 27.3 b000", {0}, 0, 0, 0x60000, false, "DD501715-3D12-3AFE-B691-7E95D79F9B8B"},
     /*
      * T6020 (M2 Pro, G14S): the headerless image iBoot loads on macOS 27.2 (26B123/26B131), seen
      * on the MacBook Pro 14-inch (J414s). Linux's g14_v27_2 backend starts it.
      */
     {T6020, V27_2, "g14s 27.2", {0}, 0, 0, 0x5c000, false, "89C24093-52C6-367B-8ED7-F08C17AF4840"},
+    /* 27.3 (26C60/26C62, RTKit-3514.60.8) G14S image (identical __TEXT 0x5c000). */
+    {T6020, V27_3, "g14s 27.3 b000", {0}, 0, 0, 0x5c000, false, "790A5D2C-E92B-3018-8DB1-ACBEE24F788B"},
 };
 // clang-format on
 

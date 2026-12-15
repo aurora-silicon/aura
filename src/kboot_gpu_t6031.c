@@ -332,8 +332,9 @@ AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, cons
         why = "the header's text size is not the ADT's";
     else if (v27 && !gfx_fw_uuid_is(image.uuid, uuid, uuid_len))
         why = "the header's UUID is not the ADT's";
-    else if (v27 && (!(ver = firmware_gfx_version(chip_id)) || ver->version != V27_2))
-        why = "not a known 27.2 image of this chip";
+    else if (v27 && (!(ver = firmware_gfx_version(chip_id)) ||
+                     (ver->version != V27_2 && ver->version != V27_3)))
+        why = "not a known 27.2/27.3 image of this chip";
     else if (v27)
         why = NULL;
     else if (!have_rtkit)
@@ -344,7 +345,7 @@ AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, cons
         why = "not the 14.8.3 stub's iBoot";
     if (!v27)
         ver = &fw_versions[V14_8_3];
-    const char *family = why ? "unknown" : v27 ? "27.2" : "14.8.3";
+    const char *family = why ? "unknown" : v27 ? ver->string : "14.8.3";
 
     if (have_image) {
         const u8 *u = image.uuid;

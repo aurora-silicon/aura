@@ -1662,8 +1662,8 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     memset(out, 0, sizeof(*out));
 
     const struct fw_version_info *fw = firmware_gfx_version(T8103);
-    if (!fw || fw->version != V27_2) {
-        printf("HV: J313 GPU: g13g 27.2 firmware not identified; withholding unified handoff\n");
+    if (!fw || (fw->version != V27_2 && fw->version != V27_3)) {
+        printf("HV: J313 GPU: g13g 27.2/27.3 firmware not identified; withholding unified handoff\n");
         return false;
     }
 

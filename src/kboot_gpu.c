@@ -2879,8 +2879,8 @@ static int dt_set_gpu_t6031(void *dt)
     }
     g15_g15c_fw = dt_t6031_gpu_image(dt);
     t6031_gpu_probe(dt);
-    /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
-    if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
+    /* The kernel starts a 27.2/27.3 image from the ADT: none of the 14.x setup applies. */
+    if (g15_g15c_fw && (g15_g15c_fw->version == V27_2 || g15_g15c_fw->version == V27_3))
         return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6031);
 }
@@ -4544,7 +4544,7 @@ static const struct {
         u32 text, fill[8][2]; /* fw-text's size, its boot-filled ranges */
         u8 sha[32];
         char name[8], gpu; /* G17<gpu> for the log */
-    } build[5];
+    } build[8];
 } t6050_gpu = {
     /* The UAT ranges (base, size), then the bounds of both roles' __DATA and SRO */
     {"gpu-region-base", "gpu-region-size", "gfx-shared-region-base", "gfx-shared-region-size",
@@ -4643,6 +4643,51 @@ static const struct {
        0xd0, 0x6d, 0xb0, 0x16, 0xec, 0xee, 0x42, 0x32, 0xff, 0x1a, 0x0b,
        0x6e, 0xd8, 0x02, 0x5a, 0x61, 0x46, 0x64, 0x6e, 0x3b, 0x03},
       "26B123",
+      'D'},
+     /* 26C62 (27.3, RTKit-3514.60.8) G17S (a000): GFX1 __TEXT grew to 0x58000 (total 0xa8000). */
+     {T6050_GPU_TEXT_D,
+      {{0x224, 4},
+       {0x23c, 8},
+       {0x4977c, 0x740},
+       {0x49ebc, 0x231},
+       {0x50224, 4},
+       {0x5023c, 8},
+       {0xa11ec, 0x740},
+       {0xa192c, 0x231}},
+      {0x12, 0x2e, 0xe4, 0xe9, 0xd6, 0xc1, 0x8a, 0x5e, 0x70, 0x84, 0x52,
+       0x32, 0x6b, 0x2c, 0x38, 0x4a, 0xcf, 0xe8, 0xdb, 0xbf, 0xf2, 0xec,
+       0xb0, 0x9d, 0xc8, 0xe8, 0x07, 0x21, 0x2a, 0x06, 0xe3, 0xfa},
+      "26C62",
+      'S'},
+     /* 26C62 (27.3, RTKit-3514.60.8) G17C (a010): GFX1 __TEXT grew to 0x58000 (total 0xa8000). */
+     {T6050_GPU_TEXT_D,
+      {{0x224, 4},
+       {0x23c, 8},
+       {0x4977c, 0x740},
+       {0x49ebc, 0x231},
+       {0x50224, 4},
+       {0x5023c, 8},
+       {0xa11ec, 0x740},
+       {0xa192c, 0x231}},
+      {0x46, 0x8c, 0x42, 0x12, 0x41, 0xbc, 0x91, 0xe2, 0xa4, 0x03, 0x8b,
+       0x6d, 0xb2, 0x62, 0xe5, 0x4c, 0x68, 0x92, 0x09, 0xd6, 0x1e, 0x0f,
+       0x01, 0xf6, 0x7b, 0x05, 0xc8, 0xc5, 0xad, 0xa0, 0xa9, 0xae},
+      "26C62",
+      'S'},
+     /* 26C62 (27.3, RTKit-3514.60.8) G17D (a020): J775D, total 0xa8000. */
+     {T6050_GPU_TEXT_D,
+      {{0x224, 4},
+       {0x23c, 8},
+       {0x4977c, 0x740},
+       {0x49ebc, 0x231},
+       {0x50224, 4},
+       {0x5023c, 8},
+       {0xa11ec, 0x740},
+       {0xa192c, 0x231}},
+      {0x2d, 0x72, 0x10, 0x84, 0x6f, 0x07, 0xda, 0x7d, 0x9a, 0x5d, 0x1e,
+       0xdc, 0x13, 0x7b, 0x46, 0x66, 0xdf, 0x32, 0x3d, 0x98, 0x05, 0x93,
+       0x26, 0xd3, 0xae, 0xc0, 0x5d, 0x0d, 0x6e, 0xb2, 0x6c, 0x6c},
+      "26C62",
       'D'}},
 };
 extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
@@ -5481,8 +5526,9 @@ int dt_set_gpu(void *dt)
             int dcp = fdt_path_offset(dt, "dcp"), len;
             const fdt32_t *profile =
                 dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,j613-25g83-profile", &len);
-            /* 27.2 (26B123) firmware: the handoff publication, and the GPU start when described. */
-            if ((profile && len == 4 && fdt32_ld(profile) == 1) || os_firmware.version == V27_2) {
+            /* 27.2/27.3 firmware: the handoff publication, and the GPU start when described. */
+            if ((profile && len == 4 && fdt32_ld(profile) == 1) || os_firmware.version == V27_2 ||
+                os_firmware.version == V27_3) {
                 t8122_leak_fuse_export(dt);
                 return dt_set_gpu_t8122_26(dt);
             }

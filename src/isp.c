@@ -301,7 +301,8 @@ int isp_init(void)
          * (J813 ADTs of both), which the segment check below still verifies. So does 27.2's.
          */
         if (os_firmware.version != V26_6 && os_firmware.version != V26_6_2 &&
-            os_firmware.version != V27_0 && os_firmware.version != V27_2) {
+            os_firmware.version != V27_0 && os_firmware.version != V27_2 &&
+            os_firmware.version != V27_3) {
             reason = "unsupported T8142 firmware";
             goto out;
         }
@@ -319,6 +320,7 @@ int isp_init(void)
                     break;
                 case V13_5:
                 case V27_2: /* legacy layout; segment end fits the 13.5 ceiling */
+                case V27_3:
                     selected_top = 0x1000000;
                     break;
                 default:
@@ -356,6 +358,7 @@ int isp_init(void)
             switch (os_firmware.version) {
                 case V14_7:
                 case V27_2: /* T8122 and T603x alike; fits the 14.7 ceiling */
+                case V27_3:
                     selected_top = 0x1000000;
                     break;
                 case V26_6_2:
