@@ -26,7 +26,11 @@ concurrency:
 
 jobs:
   binaries:
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/aura' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'namespace-profile-default' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,6 +40,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
           rustup target add aarch64-unknown-none-softfloat
       - name: Select build version
         env:
