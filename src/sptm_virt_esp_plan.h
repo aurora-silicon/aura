@@ -159,6 +159,6 @@ int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *adt_out, u6
              char *err, u64 errlen);
 
 /* The SHA-256 of a buffer (src/sha256.c). */
-void sha256(const void *data, u64 len, u8 out[32]);
+#include "sha256.h"
 
 #endif

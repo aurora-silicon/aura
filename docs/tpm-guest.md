@@ -38,9 +38,10 @@ table is installed only while the guest runs.
 
 1. Check this Mac's ADT: no `/arm-io` node's `reg` may overlap the TIS window.
 2. Copy the tree (in the guest's RAM) and add `/psci` (`method = "smc"`, every CPU
-   `enable-method = "psci"`, `cpu-release-addr` gone), `/tpm@250000000`, a no-map
-   `/reserved-memory/tpm-event-log@...` and a no-map `aura-monitor@...` over aura's image, and
-   `/chosen/aurora,tpm-guest`.
+   `enable-method = "psci"`, `cpu-release-addr` gone), `/tpm@250000000`, `/aurora-attest`
+   (`compatible = "aurora,monitor-attest-v1"`), no-map `/reserved-memory/tpm-event-log@...`,
+   `/reserved-memory/aurora-attest-bounce@...` (16 KiB coherent bounce page) and `aura-monitor@...`
+   over aura's image, and `/chosen/aurora,tpm-guest`.
 3. Measure (below), switch the allocator to the carve-out, start the TPM back end, extend, write the
    log.
 4. Build the stage 2, allocate the NV pages, park the secondaries in aura (`smp_call4`), and enter
@@ -61,9 +62,22 @@ guest's stage-1 attributes in charge), except:
   guest from pointing a core's reset at its own code and resetting it into EL2 (D3 3.2). The PMGR
   CPU start block stays the guest's: with RVBAR kept, any core it stops and starts resets into aura,
   where it parks off (PSCI `AFFINITY_INFO` then says off; `CPU_ON` brings it back).
+- **SEP mailbox mediated (`attest_sep_gate.c`)**: the 16 KiB page holding `/arm-io/sep` ASC mailbox
+  (`+0x8000`) is hooked in stage 2. Writes to `A2I_SEND0` on `EP_SKS` (`0x12`) are snapshotted
+  through `dart-sep` live tables into an EL2-private shadow buffer in the carve-out (rejecting any
+  `dart-sep` target overlapping aura's image or carve-out) and parsed fail-closed: direct guest
+  `oska(DAK=9)`, `osko` system-key mutation, and malformed SKS DER are refused before reaching the
+  enclave, while non-SKS endpoints (Touch ID, xART, HWRNG) and non-DAK SKS ops pass through. Full
+  anti-TOCTOU shadow IOVA enforcement still requires `dart-sep` MMIO trapping (P3).
+- **Attestation interface (`attest_monitor.c`)**: `tpmg_psci_smc()` dispatches the proposed
+  `aurora-platform#89` SMCCC64 calls `0xc600a710..0xc600a713` (`INFO`, `BEGIN`, `READ`, `CLOSE`)
+  over the negotiated `/psci` `smc` conduit against the 16 KiB `AAT1` bounce page. `INFO` reports
+  v1 capabilities; `BEGIN` fails closed with `PREREQ (-3)` in prototype builds until protected AK
+  custody and full DMA isolation land.
 
-Everything else is the guest's, the AIC, PMGR, watchdogs and the SEP mailbox included (D3's P2/P3
-take the SEP, DARTs and the GPU's UAT from it; until then a guest with DMA can reach aura's memory).
+Everything else is the guest's, the AIC, PMGR, watchdogs and DARTs/UAT included (D3's P3 takes
+the DARTs and the GPU's UAT from it; until then a guest with DMA can still remap DARTs or reach
+aura's memory).
 
 ## Interrupts, timers, SMP
 

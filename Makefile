@@ -519,7 +519,8 @@ ifeq ($(SPTM_VIRT_ESP),1)
 OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
 endif
 ifeq ($(TPM_GUEST),1)
-OBJECTS += nv2.o nv2_asm.o tpm_guest.o tpm_guest_asm.o tpm_guest_log.o tpm_guest_vel2.o
+OBJECTS += nv2.o nv2_asm.o tpm_guest.o tpm_guest_asm.o tpm_guest_log.o tpm_guest_vel2.o \
+	attest_monitor.o attest_sep_gate.o
 ifeq ($(TPM_ENGINE_LIB),)
 OBJECTS += tpm_guest_stub.o
 else
@@ -583,6 +584,8 @@ build/sptm_virt.o: CFLAGS += -Oz
 build/sptm_virt_%.o: CFLAGS += -Oz
 build/tpm_guest_engine.o: CFLAGS += -I$(TPM_ENGINE_INC)
 build/tpm_guest.o: CFLAGS += $(TPMG_DEFS)
+build/attest_monitor.o: CFLAGS += -Oz -DATTEST_USE_AURA_SHA256
+build/attest_sep_gate.o: CFLAGS += -Oz
 # Run-once OS handoff code. kboot_gpu.o, kboot_gpu_t8152.o and kboot_gpu_m4.o use BASE_CFLAGS.
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz
@@ -595,6 +598,8 @@ endif
 build/sptm_virt.i: CFLAGS += -Oz
 build/tpm_guest_engine.i: CFLAGS += -I$(TPM_ENGINE_INC)
 build/tpm_guest.i: CFLAGS += $(TPMG_DEFS)
+build/attest_monitor.i: CFLAGS += -Oz -DATTEST_USE_AURA_SHA256
+build/attest_sep_gate.i: CFLAGS += -Oz
 build/sptm_virt_%.i: CFLAGS += -Oz
 build/kboot.i: CFLAGS += -Oz
 build/kboot_%.i: CFLAGS += -Oz
