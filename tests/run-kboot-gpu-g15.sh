@@ -60,7 +60,7 @@ build() { # build <tree> <out> [extra cflags]; the test file is this tree's, or 
         -lm -o "$out/kboot-gpu-g15"
 }
 
-build "$root" "$tmp/new" -DG15_NEW || fail "current-tree host build"
+build "$root" "$tmp/new" -DG15_NEW -DG15_CHECK_ADT_DEFAULT || fail "current-tree host build"
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
 
 if [ -n "${G15_SCENARIOS:-}" ]; then

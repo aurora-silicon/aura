@@ -81,6 +81,12 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
+ifeq ($(ESP_STAGE2),1)
+PACK_LOGS ?= 1
+endif
+ifeq ($(PACK_LOGS),1)
+CFG += PACK_LOGS
+endif
 ifeq ($(RELEASE),1)
 CFG += RELEASE
 endif
@@ -458,12 +464,6 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
-	$(QUIET)echo "  CC FP $@"
-	$(QUIET)mkdir -p $(DEPDIR)
-	$(QUIET)mkdir -p "$(dir $@)"
-	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
-
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.
 build/sptm_virt.o: CFLAGS += -Oz
@@ -472,6 +472,47 @@ build/sptm_virt_%.o: CFLAGS += -Oz
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz
 build/kboot_%.o: BASE_CFLAGS += -Oz
+
+ifeq ($(PACK_LOGS),1)
+ifneq ($(ESP_STAGE2),1)
+$(error PACK_LOGS needs ESP_STAGE2=1)
+endif
+build/sptm_virt.i: CFLAGS += -Oz
+build/sptm_virt_%.i: CFLAGS += -Oz
+build/kboot.i: CFLAGS += -Oz
+build/kboot_%.i: CFLAGS += -Oz
+build/kboot_%.i: BASE_CFLAGS += -Oz
+# Use one dictionary for the selected C sources. The decoder and its caller
+# in utils.c must be compiled after the dictionary has been generated.
+pack_objects := $(filter-out build/utils.o,$(sort \
+    $(foreach o,$(BUILD_OBJS) $(BUILD_FP_OBJS),$(if $(wildcard $(o:build/%.o=src/%.c)),$(o)))))
+pack_inputs := $(pack_objects:.o=.i)
+pack_flags = $(if $(filter $(@:.i=.o),$(BUILD_FP_OBJS)),$(BASE_CFLAGS),$(CFLAGS))
+
+# Check the format and arguments before replacing any literals. Keep the
+# object dependency on build_cfg.h when the next build turns packing off.
+$(pack_inputs): build/%.i: src/%.c build-tag build-cfg Makefile src/../build/build_cfg.h
+	$(QUIET)mkdir -p $(@D) $(DEPDIR)
+	$(QUIET)$(CC) $(pack_flags) -Werror=format -fsyntax-only $<
+	$(QUIET)$(CC) $(pack_flags) -E -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+	$(QUIET)echo "$(@:.i=.o): src/../build/build_cfg.h" >> $(DEPDIR)/$(*F).d
+
+build/log_table.h $(pack_inputs:.i=.packed.i) &: $(pack_inputs) tools/pack_logs.py
+	$(QUIET)python3 tools/pack_logs.py build/log_table.h $(pack_inputs)
+
+build/utils.o: build/log_table.h src/log_print.h src/log_decode.h
+build/utils.o: private CFLAGS += -include src/log_print.h
+$(pack_objects): build/%.o: build/%.packed.i build/log_table.h
+	$(QUIET)$(CC) $(pack_flags) $(if $(filter 1,$(USE_CLANG)),-Qunused-arguments) \
+		-c -x cpp-output $< -o $@
+else
+$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
+	$(QUIET)echo "  CC FP $@"
+	$(QUIET)mkdir -p $(DEPDIR)
+	$(QUIET)mkdir -p "$(dir $@)"
+	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+endif
 
 build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)echo "  CC    $@"

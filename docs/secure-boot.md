@@ -177,3 +177,28 @@ verified can write anything here.
   Stage 1, and it is why the request counts as asked for by the owner. A stage
   that enforces, one started by an enforcing stage, and the `secure` flavour
   ignore it.
+
+### Fitting the Stage 2 diagnostic strings
+
+An ESP Stage 2 build enables `PACK_LOGS=1` by default to reduce space below
+the DCP log buffer; pass `PACK_LOGS=0` to disable it. Keep the same linker
+assertions and check the resulting image with
+`python3 tools/stage1_room.py build/aura-raw.elf`. Changing this setting
+changes the image. Sign and measure the exact build selected for deployment.
+
+The compiler checks the original calls before preprocessing. A build step
+collects direct `debug_printf` calls with ordinary ASCII literals and packs
+them in a shared phrase dictionary with Huffman codes. Empty, dynamic and
+long formats, as well as unsupported escapes, retain the original path.
+An address unique to this image identifies a packed call and its first
+variadic argument selects the message. The decoder uses a 144-byte local
+buffer and up to 16 pending 16-bit symbols. It runs at print time, including
+during early boot. Track stack use and console timing when validating a
+new build. The generator fails if the encoded stream exceeds the 16-bit
+offset range or the decoder would exceed its stack bound.
+
+Run `python3 tests/test_pack_logs.py` for the literal and formatting tests.
+For a build comparison use one fixed version tag, key and toolchain. Build
+`build/aura.bin verify-logo` with packing enabled, disabled and enabled again
+in the same build directory. Compare both packed binaries and compare the
+disabled binary with a clean build using the same unmodified inputs.
