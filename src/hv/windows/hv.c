@@ -2365,6 +2365,8 @@ static int hv_start_session(void *entry, u64 regs[4])
             hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
                             hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
             hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0) {
+            if (unified_direct)
+                hv_aic_alias_t8152_unified(false);
             hv_host_timer_write_ctl(0); /* the primary host tick armed above */
             hv_cpus_in_guest = 0;
             hv_windows_mtp_stop();
