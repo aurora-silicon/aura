@@ -38,6 +38,50 @@ static const struct t8142_gpu_fw_build t8142_gpu_fw_builds[] = {
      {0xe3, 0xab, 0x32, 0x7b, 0x73, 0x1b, 0xf2, 0xf1, 0x74, 0x9b, 0x04,
       0x44, 0x1f, 0x5c, 0xb5, 0xab, 0xfc, 0x23, 0xf3, 0x41, 0xc3, 0x99,
       0x72, 0x8e, 0x2c, 0xb4, 0x6f, 0x68, 0xb1, 0x7a, 0x39, 0xb9}},
+    /* macOS 27.3 (26C60 and 26C62 share identical armfw_g17g/armfw1_g17g, RTKit-3514.60.8):
+     * c000+c010 (production C0), b000+b010 (B0), and a000+a010 (A0). */
+    {T8142_GPU_FW_26C62,
+     0x9c000,
+     {{0x49d6c, 0x49e4f}, {0x997e4, 0x998c7}},
+     {{0x224, 4},
+      {0x23c, 8},
+      {0x4962c, 0x740},
+      {0x49d6c, 0x231},
+      {0x50224, 4},
+      {0x5023c, 8},
+      {0x990a4, 0x740},
+      {0x997e4, 0x231}},
+     {0x91, 0x48, 0x28, 0x06, 0x28, 0x6b, 0x3a, 0x35, 0x44, 0x57, 0x0a,
+      0x2e, 0xae, 0x58, 0xcc, 0xb8, 0x4a, 0x69, 0x14, 0xc9, 0x5e, 0xc4,
+      0xe3, 0xae, 0x26, 0xc6, 0x32, 0x14, 0xc4, 0x8f, 0x16, 0xc0}},
+    {T8142_GPU_FW_26C62,
+     0x9c000,
+     {{0x49d6c, 0x49e4f}, {0x997e4, 0x998c7}},
+     {{0x224, 4},
+      {0x23c, 8},
+      {0x4962c, 0x740},
+      {0x49d6c, 0x231},
+      {0x50224, 4},
+      {0x5023c, 8},
+      {0x990a4, 0x740},
+      {0x997e4, 0x231}},
+     {0x3d, 0x6a, 0xab, 0xd4, 0x23, 0xa6, 0x11, 0x58, 0x37, 0x3a, 0x85,
+      0x9a, 0x2b, 0xaa, 0xb4, 0x9d, 0xc6, 0x3f, 0xc7, 0xb9, 0xcf, 0x2e,
+      0x21, 0x4f, 0x38, 0x86, 0x0d, 0x6f, 0xfd, 0xa8, 0xf4, 0x98}},
+    {T8142_GPU_FW_26C62,
+     0x9c000,
+     {{0x49d6c, 0x49e4f}, {0x997e4, 0x998c7}},
+     {{0x224, 4},
+      {0x23c, 8},
+      {0x4962c, 0x740},
+      {0x49d6c, 0x231},
+      {0x50224, 4},
+      {0x5023c, 8},
+      {0x990a4, 0x740},
+      {0x997e4, 0x231}},
+     {0x44, 0x34, 0xbb, 0x15, 0x14, 0xe7, 0x8a, 0xb2, 0x70, 0x4b, 0xb6,
+      0x4e, 0xe4, 0xfa, 0xc3, 0xf0, 0xbf, 0x19, 0x63, 0xae, 0xf3, 0xc2,
+      0x55, 0xe0, 0xf3, 0xf9, 0x34, 0x7b, 0xfb, 0x31, 0x46, 0xba}},
 };
 
 extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
@@ -85,6 +129,40 @@ static bool gpu_fw_check_t8152_tlvs(const u8 *buf, size_t len)
         }
         if (saw_cos && saw_darw)
             return true;
+    }
+    return false;
+}
+
+/* Check the +0x200 image-info header RTKit version string for macOS 27.3
+ * (RTKit 3514.60.* or newer) without hardcoding proprietary digests. */
+static bool gpu_fw_is_rtkit_27_3(const u8 *buf, size_t len)
+{
+    u32 magic = 0, ver = 0, rtk_off = 0;
+
+    if (!buf || len < 0x210)
+        return false;
+    memcpy(&magic, buf + 0x204, 4);
+    memcpy(&ver, buf + 0x208, 4);
+    memcpy(&rtk_off, buf + 0x20c, 4);
+    if (magic != 0x64697575U || ver != 5U || rtk_off >= len)
+        return false;
+
+    size_t max_scan = len - rtk_off;
+    if (max_scan > 128)
+        max_scan = 128;
+    const char *s = (const char *)(buf + rtk_off);
+    for (size_t i = 0; i + 8 < max_scan && s[i]; i++) {
+        if (s[i] == '-' && !memcmp(s + i + 1, "3514.", 5)) {
+            u32 minor = 0;
+            size_t j = i + 6;
+            if (j >= max_scan || s[j] < '0' || s[j] > '9')
+                return false;
+            while (j < max_scan && s[j] >= '0' && s[j] <= '9') {
+                minor = minor * 10U + (u32)(s[j] - '0');
+                j++;
+            }
+            return minor >= 60U;
+        }
     }
     return false;
 }
@@ -146,8 +224,12 @@ bool hv_windows_gpu_fw_measure(struct windows_gpu_fw *fw)
         if (gfx_size >= 0x40000U && gfx1_size >= 0x40000U &&
             gpu_fw_check_t8152_tlvs(raw, gfx_size) &&
             gpu_fw_check_t8152_tlvs(raw + gfx_size, gfx1_size)) {
-            fw->build = (gfx_size == 0x50000U && gfx1_size == 0x54000U) ? T8152_GPU_FW_26B123
-                                                                        : T8152_GPU_FW_PUBLIC;
+            if (gfx_size == 0x50000U && gfx1_size == 0x54000U) {
+                fw->build = gpu_fw_is_rtkit_27_3(raw, gfx_size) ? T8152_GPU_FW_26C62
+                                                                : T8152_GPU_FW_26B123;
+            } else {
+                fw->build = T8152_GPU_FW_PUBLIC;
+            }
         }
     } else {
         for (size_t b = 0; b < ARRAY_SIZE(t8142_gpu_fw_builds); b++) {

@@ -129,6 +129,18 @@ GPU_FW_PROPERTY = "aura,windows-gpu-fw-v1"
 GPU_FW_BYTES = 48
 GPU_FW_MAX_TEXT_SIZE = 16 << 20
 T8142_GPU_FW_26B123 = 0x0026B123
+T8142_GPU_FW_26C62 = 0x00026C62
+_T8142_26C62_ENTROPY = ((0x49D6C, 0x49E4F), (0x997E4, 0x998C7))
+_T8142_26C62_FILL = (
+    (0x224, 4),
+    (0x23C, 8),
+    (0x4962C, 0x740),
+    (0x49D6C, 0x231),
+    (0x50224, 4),
+    (0x5023C, 8),
+    (0x990A4, 0x740),
+    (0x997E4, 0x231),
+)
 T8142_GPU_FW_BUILDS = (
     {
         "build": T8142_GPU_FW_26B123,
@@ -146,6 +158,35 @@ T8142_GPU_FW_BUILDS = (
         ),
         "sha256": bytes.fromhex(
             "e3ab327b731bf2f1749b04441f5cb5abfc23f341c399728e2cb46f68b17a39b9"
+        ),
+    },
+    # macOS 27.3 (26C60 and 26C62 share identical armfw_g17g/armfw1_g17g, RTKit-3514.60.8):
+    # c000+c010 (production C0), b000+b010 (B0), and a000+a010 (A0).
+    {
+        "build": T8142_GPU_FW_26C62,
+        "text_size": 0x9C000,
+        "entropy": _T8142_26C62_ENTROPY,
+        "fill": _T8142_26C62_FILL,
+        "sha256": bytes.fromhex(
+            "91482806286b3a3544570a2eae58ccb84a6914c95ec4e3ae26c63214c48f16c0"
+        ),
+    },
+    {
+        "build": T8142_GPU_FW_26C62,
+        "text_size": 0x9C000,
+        "entropy": _T8142_26C62_ENTROPY,
+        "fill": _T8142_26C62_FILL,
+        "sha256": bytes.fromhex(
+            "3d6aabd423a61158373a859a2baab49dc63fc7b9cf2e214f38860d6ffda8f498"
+        ),
+    },
+    {
+        "build": T8142_GPU_FW_26C62,
+        "text_size": 0x9C000,
+        "entropy": _T8142_26C62_ENTROPY,
+        "fill": _T8142_26C62_FILL,
+        "sha256": bytes.fromhex(
+            "4434bb1514e78ab2704bb64ee4fac3f0bf1963aef3c255e0f3f9347bfb3146ba"
         ),
     },
 )

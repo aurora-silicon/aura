@@ -741,7 +741,7 @@ static int t8122_gpu_publish(void *dt, void *arg)
     if (gpu26_publish_regions(dt, fw) || gpu26_publish_segments(dt, fw))
         return -1;
 
-    if (os_firmware.version == V27_2)
+    if (os_firmware.version == V27_2 || os_firmware.version == V27_3)
         return t8122_gpu_publish_27(dt, fw);
 
     int chosen = fdt_path_offset(dt, "/chosen"), len;
@@ -937,8 +937,8 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 {
     struct t6030_handoff h = {.image = image};
     int pub_ret = -1;
-    if (image && image->version == V27_2 && !gpu26_read_adt(&t6030_target, &h.fw) &&
-        h.fw.segments == 3) {
+    if (image && (image->version == V27_2 || image->version == V27_3) &&
+        !gpu26_read_adt(&t6030_target, &h.fw) && h.fw.segments == 3) {
         pub_ret = t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h);
         if (!pub_ret) {
             printf("FDT: GPU: T6030 firmware %s handoff published, GPU enabled\n", image->string);
@@ -968,8 +968,9 @@ AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image
 {
     struct t6030_handoff h = {.image = image};
 
-    if (image && image->version == V27_2 && !gpu26_read_adt(&t6031_target, &h.fw) &&
-        h.fw.segments == 3 && !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
+    if (image && (image->version == V27_2 || image->version == V27_3) &&
+        !gpu26_read_adt(&t6031_target, &h.fw) && h.fw.segments == 3 &&
+        !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
         printf("FDT: GPU: T6031 firmware %s handoff published, GPU enabled\n", image->string);
         return 0;
     }
