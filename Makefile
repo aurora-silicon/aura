@@ -361,6 +361,9 @@ TPMG_DEFS := $(if $(TPMG_CRUMB_PA),-DTPMG_CRUMB_PA=$(TPMG_CRUMB_PA)UL) \
 	$(if $(TPMG_SAMPLE_FIRST_MS),-DTPMG_SAMPLE_FIRST_MS=$(TPMG_SAMPLE_FIRST_MS)) \
 	$(if $(TPMG_SAMPLE_BUDGET_MS),-DTPMG_SAMPLE_BUDGET_MS=$(TPMG_SAMPLE_BUDGET_MS))
 ifneq ($(TPM_ENGINE_LIB),)
+ifeq ($(ESP_STAGE2):$(SECBOOT):$(SECBOOT_FLAVOUR):$(USE_CLANG),1:enforce:secure:1)
+LDFLAGS += --icf=safe -mllvm -enable-machine-outliner=always -mllvm -machine-outliner-reruns=3
+endif
 # The enforcing Secure Stage 2 must fit the normal placement limit.
 ifneq ($(ESP_STAGE2):$(SECBOOT):$(SECBOOT_FLAVOUR),1:enforce:secure)
 # The engine (~220 KiB code and data) takes the image past aura-raw.ld's _file_limit, which keeps
@@ -519,7 +522,8 @@ ifeq ($(SPTM_VIRT_ESP),1)
 OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
 endif
 ifeq ($(TPM_GUEST),1)
-OBJECTS += nv2.o nv2_asm.o tpm_guest.o tpm_guest_asm.o tpm_guest_log.o tpm_guest_vel2.o
+OBJECTS += nv2.o nv2_asm.o tpm_guest.o tpm_guest_asm.o tpm_guest_log.o tpm_guest_vel2.o \
+	attest_monitor.o attest_sep_gate.o attest_dart_guard.o attest_dma_guard.o attest_engine.o
 ifeq ($(TPM_ENGINE_LIB),)
 OBJECTS += tpm_guest_stub.o
 else
@@ -583,6 +587,11 @@ build/sptm_virt.o: CFLAGS += -Oz
 build/sptm_virt_%.o: CFLAGS += -Oz
 build/tpm_guest_engine.o: CFLAGS += -I$(TPM_ENGINE_INC)
 build/tpm_guest.o: CFLAGS += $(TPMG_DEFS)
+build/attest_monitor.o: CFLAGS += -Oz -DATTEST_USE_AURA_SHA256
+build/attest_sep_gate.o: CFLAGS += -Oz
+build/attest_dart_guard.o: CFLAGS += -Oz
+build/attest_dma_guard.o: CFLAGS += -Oz
+build/attest_engine.o: CFLAGS += -Oz -DATTEST_USE_AURA_SHA256
 # Run-once OS handoff code. kboot_gpu.o, kboot_gpu_t8152.o and kboot_gpu_m4.o use BASE_CFLAGS.
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz
@@ -595,6 +604,11 @@ endif
 build/sptm_virt.i: CFLAGS += -Oz
 build/tpm_guest_engine.i: CFLAGS += -I$(TPM_ENGINE_INC)
 build/tpm_guest.i: CFLAGS += $(TPMG_DEFS)
+build/attest_monitor.i: CFLAGS += -Oz -DATTEST_USE_AURA_SHA256
+build/attest_sep_gate.i: CFLAGS += -Oz
+build/attest_dart_guard.i: CFLAGS += -Oz
+build/attest_dma_guard.i: CFLAGS += -Oz
+build/attest_engine.i: CFLAGS += -Oz -DATTEST_USE_AURA_SHA256
 build/sptm_virt_%.i: CFLAGS += -Oz
 build/kboot.i: CFLAGS += -Oz
 build/kboot_%.i: CFLAGS += -Oz

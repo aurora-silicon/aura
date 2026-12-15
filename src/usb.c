@@ -853,9 +853,11 @@ void usb_init(void)
      * which left a host-less proxy here with no carrier and without the CDC
      * watchdog (usb_cdc_arm_watchdog()) that resets a proxy nobody opens. */
     if (chip_id == T8140) {
+#ifndef SECBOOT_SECURE_FLAVOUR
         if (!usb_cdc_ready() && !usb_cdc_owns_carrier() &&
             usb_cdc_schedule(1000, 0, BIT(1) | BIT(2)))
             printf("usb: unable to schedule proxy transport\n");
+#endif
         return;
     }
 

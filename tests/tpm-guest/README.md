@@ -21,9 +21,14 @@ virtualization enabled and no network. Run only the locally built fixture.
 It uses semihosting to return a status to the host. The test requires both
 a clean exit and a success message from the emulated UART.
 
-Expected output is `EL2 guest components passed: TCR, event log, TIS stub TPM_RC_FAILURE`.
+Expected output is `EL2 guest components passed: TCR, event log, TIS stub TPM_RC_FAILURE, #89 binding/SMCCC64/engine, SEP/DART/SART/UAT guards`.
 The fixture checks CurrentEL, an address size conversion, an event log
-entry and a TPM2_Startup transaction through the stub FIFO. The stub always
+entry, a TPM2_Startup transaction through the stub FIFO, the `#89`
+binding vector, SMCCC64 bounce-page state machine and EL2 attestation engine
+(`oska(9,2)` canonical framing), the SEP mediation gate (`oska(DAK)` refusal
+and `dart-sep` EL2-RAM containment), the T8110 `dart-sep` shadow page-table
+guard (`shadow_iova` pinning and unsafe-PTE stripping), and SARTv3/GPU UAT
+DMA containment. The stub always
 returns TPM_RC_FAILURE. This checks the response framing. QEMU virt does
 not provide the Apple platform needed to execute the full monitor boot path.
 The check does not exercise the live MMIO trap, run the TPM engine or issue a quote.
@@ -63,8 +68,7 @@ synthetic boot measurements, test signatures and disposable software TPM keys.
 The QEMU command above is the self-contained component check for this branch.
 It requires no archived evidence, signing identity or device data.
 
-Work on the [proposed monitor binding](https://github.com/aurora-silicon/aurora-platform/pull/89)
-still needs a reviewed call interface, exclusive SEP mailbox mediation and
-a Linux guest driver. The guest currently retains mailbox and DMA access.
-Exclusive key use, isolation, real event provenance, suspend and resume,
-placement, and physical boot and refusal tests remain open.
+Work on the [monitor binding v1 contract](https://github.com/aurora-silicon/aurora-platform/pull/89)
+aligns the `0xc600a710..0xc600a713` SMCCC64 interface, exclusive SEP mailbox mediation and
+the Linux guest driver. Exclusive key custody, persistent AK storage, real event provenance,
+suspend and resume, placement, and physical boot and refusal tests remain open.

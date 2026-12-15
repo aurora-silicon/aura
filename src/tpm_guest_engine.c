@@ -77,22 +77,56 @@ static void tpmg_fatal(void *ctx, const char *msg)
 /* The monitor's rules over the guest's commands (D3 2.5), P1 subset: the guest may not replace
  * the endorsement or platform seeds nor change the PCR banks (U-Boot's log check needs SHA-256
  * only). The engine answers a refused command with the code returned here. */
-#define TPM_CC_CHANGE_EPS   0x124
-#define TPM_CC_CHANGE_PPS   0x125
-#define TPM_CC_PCR_ALLOCATE 0x12b
-#define TPM_RC_COMMAND_CODE 0x143
+#define TPM_CC_HIERARCHY_CONTROL     0x121U
+#define TPM_CC_CHANGE_EPS            0x124U
+#define TPM_CC_CHANGE_PPS            0x125U
+#define TPM_CC_CLEAR                 0x126U
+#define TPM_CC_HIERARCHY_CHANGE_AUTH 0x129U
+#define TPM_CC_PCR_ALLOCATE          0x12bU
+#define TPM_CC_SHUTDOWN              0x145U
+#define TPM_CC_READ_PUBLIC           0x173U
+#define TPM_RH_ENDORSEMENT           0x4000000bU
+#define TPM_RH_PLATFORM              0x4000000cU
+#define TPM_RC_COMMAND_CODE          0x143U
+#define TPM_RC_HANDLE                0x08bU
+
+static u32 tpmg_protected_handle;
+
+static u32 tpmg_be32(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+
+void tpmg_backend_protect_handle(u32 handle)
+{
+    tpmg_protected_handle = handle;
+}
 
 static uint32_t tpmg_filter(void *ctx, uint8_t locality, uint32_t cc, const uint8_t *cmd,
                             size_t len)
 {
     UNUSED(ctx);
-    UNUSED(cmd);
-    UNUSED(len);
     if (locality == TPMG_LOCALITY)
         return 0; /* the monitor's own */
-    if (cc == TPM_CC_CHANGE_EPS || cc == TPM_CC_CHANGE_PPS || cc == TPM_CC_PCR_ALLOCATE) {
+    if (cc == TPM_CC_CHANGE_EPS || cc == TPM_CC_CHANGE_PPS || cc == TPM_CC_PCR_ALLOCATE ||
+        cc == TPM_CC_CLEAR || cc == TPM_CC_HIERARCHY_CONTROL || cc == TPM_CC_SHUTDOWN) {
         printf("TPMG[engine]: guest command 0x%x refused\n", cc);
         return TPM_RC_COMMAND_CODE;
+    }
+    if (cc == TPM_CC_HIERARCHY_CHANGE_AUTH && len >= 14) {
+        u32 h = tpmg_be32(cmd + 10);
+        if (h == TPM_RH_ENDORSEMENT || h == TPM_RH_PLATFORM) {
+            printf("TPMG[engine]: guest HierarchyChangeAuth(0x%x) refused\n", h);
+            return TPM_RC_HANDLE;
+        }
+    }
+    if (tpmg_protected_handle != 0 && cc != TPM_CC_READ_PUBLIC && len >= 14) {
+        if (tpmg_be32(cmd + 10) == tpmg_protected_handle ||
+            (len >= 18 && tpmg_be32(cmd + 14) == tpmg_protected_handle)) {
+            printf("TPMG[engine]: guest access to EL2 AK 0x%x (cc=0x%x) refused\n",
+                   tpmg_protected_handle, cc);
+            return TPM_RC_HANDLE;
+        }
     }
     return 0;
 }
@@ -170,6 +204,12 @@ int tpmg_backend_extend(unsigned pcr, const u8 digest[32])
     if (ret)
         printf("TPMG[engine]: extend PCR%u failed (%d, rc 0x%x)\n", pcr, ret, rc);
     return ret;
+}
+
+int tpmg_backend_exec(u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp, size_t rsp_cap,
+                      size_t *rsp_len)
+{
+    return tpm_engine_execute(locality, cmd, cmd_len, rsp, rsp_cap, rsp_len);
 }
 
 u64 tpmg_backend_tis_read(u32 off, unsigned size)

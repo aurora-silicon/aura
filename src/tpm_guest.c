@@ -22,7 +22,13 @@
 
 #include "tpm_guest.h"
 #include "adt.h"
+#include "aic.h"
 #include "arm_cpu_regs.h"
+#include "attest_dart_guard.h"
+#include "attest_dma_guard.h"
+#include "attest_engine.h"
+#include "attest_monitor.h"
+#include "attest_sep_gate.h"
 #include "cpu_regs.h"
 #include "dockchannel_uart.h"
 #include "exception.h"
@@ -60,9 +66,25 @@ extern uint64_t vaddr_bits; /* hv_vm.c */
 /* aura's memory after the hand-off: stage-2 tables, NV pages, anything allocated from then on.
  * Taken from the top of RAM before the device tree's /memory is written, so the guest never has
  * it as RAM, and unmapped from its stage 2. */
-#define TPMG_CARVE_SIZE (16UL << 20)
-#define TPMG_LOG_SIZE   (64UL << 10)
-#define TPMG_MAX_IMPL   16
+#define TPMG_CARVE_SIZE   (16UL << 20)
+#define TPMG_LOG_SIZE     (64UL << 10)
+#define TPMG_MAX_IMPL     16
+#define TPMG_MAX_DMA_DEVS 128
+
+enum tpmg_dma_kind {
+    TPMG_DMA_NONE = 0,
+    TPMG_DMA_DART_T8110,
+    TPMG_DMA_DART_T8020,
+    TPMG_DMA_SART,
+    TPMG_DMA_UAT,
+};
+
+struct tpmg_dma_dev {
+    u64 base;
+    u64 size;
+    enum tpmg_dma_kind kind;
+    void *guard;
+};
 
 volatile bool tpmg_live;
 /* TPMG_TRAP_SW: the guest's data-cache set/way operations trap to aura (tpmg_sw_op). */
@@ -163,6 +185,31 @@ static struct {
     /* what the guest gets */
     void *dt;
     u8 *log;
+    u8 *attest_bounce; /* 16 KiB guest-owned coherent bounce page ("AAT1") */
+    u64 tis_base;      /* Active TIS MMIO window (TPM_GUEST_TIS_BASE or free fallback on M4+) */
+    struct attest_monitor *attest_mon;
+    struct attest_engine *attest_eng;
+    u8 *attest_refkey;
+    u8 *attest_ool_scratch;
+    struct attest_sep_gate *sep_gate;
+    struct attest_dart_guard *sep_dart_guard;
+    struct tpmg_dma_dev *dma_devs;
+    u32 n_dma_devs;
+    u64 *dma_scratch[3];
+    bool dma_isolated;
+    u8 attest_tx_nonce[ATTEST_NONCE_LEN];
+    bool attest_tx_active;
+    u64 sep_mbox, sep_dart;
+    u32 sep_sid;
+    bool sep_sid_valid;
+    int sep_i2a_irq;
+    bool sep_i2a_irq_valid;
+    bool sep_i2a_sw_asserted;
+    u64 sep_latched_msg0;
+    bool sep_msg0_valid;
+    u8 *sep_shadow;
+    u8 *sep_shadow_out;
+    u64 pcr_gen;
     u64 impl[TPMG_MAX_IMPL];
     int n_impl;
     u8 startup_locality;
@@ -188,6 +235,10 @@ static struct {
 static DECLARE_SPINLOCK(tpmg_tis_lock);
 static DECLARE_SPINLOCK(tpmg_con_lock);
 static DECLARE_SPINLOCK(tpmg_psci_lock);
+static DECLARE_SPINLOCK(tpmg_attest_lock);
+static DECLARE_SPINLOCK(tpmg_sep_lock);
+static DECLARE_SPINLOCK(tpmg_dart_lock);
+static DECLARE_SPINLOCK(tpmg_dma_lock);
 
 /* ---- breadcrumbs (bring-up builds) ----
  * TPMG_CRUMB_PA=<pa>: a 512-byte record at a fixed physical address inside the carve-out, cleaned
@@ -512,7 +563,7 @@ static void smoke_recover(u64 *regs, const char *how, u64 esr, u64 far, u64 elr)
 #define UB_HVC     0xd4003c02U /* hvc #0x1e0 */
 
 static struct {
-    bool ok;            /* the copy is the map's build and is patched */
+    bool ok; /* the copy is the map's build and is patched */
     int mismatches;
     u64 base, reloc_off; /* the copy; U-Boot's relocation offset once it relocates */
     bool relocated;
@@ -633,11 +684,12 @@ static void ub_end(u64 *regs, const char *why, int site)
 
 /*
  * U-Boot 1ee10f7e's global_data (x18) fields (pahole of its ELF): new_gd 8, fdt_blob 16, ram_size
- * 48, ram_top 56, flags 64, ram_base 88, relocaddr 96, start_addr_sp 112, reloc_off 120, mon_len 136.
+ * 48, ram_top 56, flags 64, ram_base 88, relocaddr 96, start_addr_sp 112, reloc_off 120, mon_len
+ * 136.
  */
 static const u16 ub_gd_off[10] = {8, 16, 48, 56, 64, 88, 96, 112, 120, 136};
-static const char *const ub_gd_name[10] = {"new_gd",   "fdt_blob", "ram_size",      "ram_top",
-                                           "flags",    "ram_base", "relocaddr",     "start_sp",
+static const char *const ub_gd_name[10] = {"new_gd",    "fdt_blob", "ram_size",  "ram_top",
+                                           "flags",     "ram_base", "relocaddr", "start_sp",
                                            "reloc_off", "mon_len"};
 static void ub_gd(u64 x18, u64 out[10])
 {
@@ -712,8 +764,9 @@ static void ub_timeout(u64 *regs)
     for (int i = 1; i < ub.nsamples; i++)
         same &= ub.shash[i] == ub.shash[0];
     ub_end(regs,
-           same ? "stuck: no site for TPMG_UB_STEP_MS, then 8 samples with the same pc and registers"
-                : "no site for TPMG_UB_STEP_MS, still moving (slow, or looping)",
+           same
+               ? "stuck: no site for TPMG_UB_STEP_MS, then 8 samples with the same pc and registers"
+               : "no site for TPMG_UB_STEP_MS, still moving (slow, or looping)",
            -1);
 }
 
@@ -779,7 +832,8 @@ static bool ub_sync(u64 *regs)
             ub.x18_reloc = regs[18];
             ub_gd(regs[18], ub.gd_reloc);
 #ifdef TPMG_DC_CONSOLE
-            printf("UB relocate_code: relocaddr 0x%lx reloc_off 0x%lx x18 0x%lx ram_base 0x%lx ram_size "
+            printf("UB relocate_code: relocaddr 0x%lx reloc_off 0x%lx x18 0x%lx ram_base 0x%lx "
+                   "ram_size "
                    "0x%lx ram_top 0x%lx new_gd 0x%lx start_sp 0x%lx\n",
                    regs[0], regs[9], regs[18], ub.gd_reloc[5], ub.gd_reloc[2], ub.gd_reloc[3],
                    ub.gd_reloc[0], ub.gd_reloc[7]);
@@ -856,7 +910,10 @@ static void ub_report(bool s2)
     for (u32 i = 0; i < ub.nprints; i++)
         smoke_line("print at %s: \"%s\" x1 %lx\n", TPMG_UB_SITES[ub.print[i].site].name,
                    ub.print[i].s, ub.print[i].x1);
-    smoke_line("end: %s%s%s after %lu us\n", ub.why ? ub.why : sm.end ? sm.end : "?",
+    smoke_line("end: %s%s%s after %lu us\n",
+               ub.why   ? ub.why
+               : sm.end ? sm.end
+                        : "?",
                ub.end_site >= 0 ? " at " : "",
                ub.end_site >= 0 ? TPMG_UB_SITES[ub.end_site].name : "", ub_now_us());
     u64 epc = ub.e_elr;
@@ -918,7 +975,8 @@ static void ub_restore(void)
     sysop("ic ialluis");
     sysop("dsb sy");
     sysop("isb");
-    printf("TPMG-SMOKE: payload U-Boot restored (0x%lx bytes at %p)\n", tpmg.ub_size, tpmg.os_entry);
+    printf("TPMG-SMOKE: payload U-Boot restored (0x%lx bytes at %p)\n", tpmg.ub_size,
+           tpmg.os_entry);
 }
 #endif
 
@@ -945,8 +1003,7 @@ static bool ub_prepare(void)
     memcpy(ub_pristine, tpmg.ub_buf, tpmg.ub_size);
     ub.base = (u64)tpmg.ub_buf;
 #else
-    if (!tpmg.ub_buf || !tpmg.payload || !tpmg.payload_size ||
-        tpmg.payload_size > tpmg.ub_size) {
+    if (!tpmg.ub_buf || !tpmg.payload || !tpmg.payload_size || tpmg.payload_size > tpmg.ub_size) {
         ub.mismatches = -1;
         return false;
     }
@@ -1133,7 +1190,7 @@ static void tpmg_smoke_run(bool s2)
     memset(sm.buf, 0, SMOKE_BUF);
     memcpy(sm.buf, tpmg_smoke_stub_start, tpmg_smoke_stub_end - tpmg_smoke_stub_start);
     ((u64 *)(sm.buf + 0x7f00))[0] = mmio;
-    ((u64 *)(sm.buf + 0x7f00))[1] = s2 ? TPM_GUEST_TIS_BASE : 0;
+    ((u64 *)(sm.buf + 0x7f00))[1] = s2 ? (tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE) : 0;
     dc_civac_range(sm.buf, SMOKE_BUF);
     sysop("dsb sy");
     sysop("ic ialluis");
@@ -1143,7 +1200,8 @@ static void tpmg_smoke_run(bool s2)
 
     nv2_tpmg_el2_setup();
 #ifdef TPMG_SMOKE_UBOOT
-    /* As nv2_enter_os enters the real guest (IRQs stay the guest's), plus FMO for the step timer. */
+    /* As nv2_enter_os enters the real guest (IRQs stay the guest's), plus FMO for the step timer.
+     */
     u64 ghcr = (mrs(HCR_EL2) & ~(HCR_TGE | HCR_NV1 | HCR_TTLB)) | HCR_NV | HCR_NV2 | HCR_AT |
                HCR_TID3 | HCR_TSC | HCR_FMO | TPMG_HCR_FIXED;
 #else
@@ -1166,22 +1224,22 @@ static void tpmg_smoke_run(bool s2)
     /* Entered as nv2_enter_os enters U-Boot: x0 = the tree, its vector base 0, MMU off. */
     msr(SYS_VBAR_EL12, 0);
     sysop("isb");
-    ctx[0] = (u64)sm.buf;                  /* entry: the image start */
-    ctx[1] = (u64)sm.buf + tpmg.ub_size;   /* SP_EL1 (U-Boot sets its own) */
+    ctx[0] = (u64)sm.buf;                /* entry: the image start */
+    ctx[1] = (u64)sm.buf + tpmg.ub_size; /* SP_EL1 (U-Boot sets its own) */
 #else
     ctx[0] = (u64)sm.buf + (tpmg_smoke_stub_entry - tpmg_smoke_stub_start); /* entry */
     ctx[1] = (u64)sm.buf + SMOKE_BUF;                                       /* SP_EL1 */
 #endif
-    ctx[2] = (u64)pages;                                                    /* VNCR */
-    ctx[3] = (u64)pages + SZ_4K;                                            /* AVNCR */
-    ctx[4] = ghcr;                                                          /* HCR set */
-    ctx[5] = ~0UL;                                                          /* HCR clear */
+    ctx[2] = (u64)pages;         /* VNCR */
+    ctx[3] = (u64)pages + SZ_4K; /* AVNCR */
+    ctx[4] = ghcr;               /* HCR set */
+    ctx[5] = ~0UL;               /* HCR clear */
 #ifdef TPMG_SMOKE_UBOOT
     ctx[6] = (u64)tpmg.dt; /* x0 */
     ctx[7] = 0;            /* VBAR_EL1: left at 0 (set above) */
 #else
-    ctx[6] = (u64)sm.buf;                                                   /* x0 */
-    ctx[7] = (u64)sm.buf;                                                   /* VBAR_EL1 */
+    ctx[6] = (u64)sm.buf; /* x0 */
+    ctx[7] = (u64)sm.buf; /* VBAR_EL1 */
 #endif
     ctx[14] = CNTHCTL_EL1PCTEN | CNTHCTL_EL1PTEN;
     ctx[15] = BIT(18) | BIT(28) | BIT(42); /* HFGITR: TLBI VMALLE1{,IS,OS} */
@@ -1399,7 +1457,7 @@ static void tpmg_console_note(const char *buf, size_t length)
 #ifndef TPMG_KIS_HOLD_S
 #define TPMG_KIS_HOLD_S 30
 #endif
-#define KIS_FIFO          0x800
+#define KIS_FIFO 0x800
 static u64 kis_base;
 static u32 kis_free_mask = 0xfff; /* the ADT's dock-wstat-mask when it has one */
 static bool kis_host;
@@ -1518,11 +1576,12 @@ static void tpmg_wait_kis_host(void)
     write32(kis_base + KIS_CFG_RX_THRESH, 1);
     write32(kis_base + KIS_CFG_TX_THRESH, KIS_FIFO);
     u32 raw0 = read32(kis_base + KIS_DATA_TX_FREE), free0 = kis_free();
-    snprintf(line, sizeof(line),
-             "\r\nTPMG-KIS: aura %s on DockChannel channel %d (0x%lx, tx free 0x%x raw 0x%x mask 0x%x): "
-             "holding %d s for the host (a byte from it ends the hold)\r\n",
-             aura_version, TPMG_KIS_CH, kis_base + KIS_DATA, free0, raw0, kis_free_mask,
-             TPMG_KIS_HOLD_S);
+    snprintf(
+        line, sizeof(line),
+        "\r\nTPMG-KIS: aura %s on DockChannel channel %d (0x%lx, tx free 0x%x raw 0x%x mask 0x%x): "
+        "holding %d s for the host (a byte from it ends the hold)\r\n",
+        aura_version, TPMG_KIS_CH, kis_base + KIS_DATA, free0, raw0, kis_free_mask,
+        TPMG_KIS_HOLD_S);
     tpmg_kis_puts(line);
     /*
      * A FIFO that drains does not prove a reader: row a1v11 saw channel 0 drain with kisd not yet
@@ -1846,12 +1905,13 @@ static int tpmg_dt_psci(void *dt)
 
 __attribute__((unused)) static int tpmg_dt_tpm(void *dt, u64 log, u32 log_phandle)
 {
+    u64 tis = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
     char name[32];
-    snprintf(name, sizeof(name), "tpm@%lx", TPM_GUEST_TIS_BASE);
+    snprintf(name, sizeof(name), "tpm@%lx", tis);
     int node = fdt_add_subnode(dt, 0, name);
     if (node < 0)
         return node;
-    fdt64_t reg[2] = {cpu_to_fdt64(TPM_GUEST_TIS_BASE), cpu_to_fdt64(TPMG_TIS_SIZE)};
+    fdt64_t reg[2] = {cpu_to_fdt64(tis), cpu_to_fdt64(TPMG_TIS_SIZE)};
     int ret = fdt_setprop_string(dt, node, "compatible", "tcg,tpm-tis-mmio");
     if (!ret)
         ret = fdt_setprop(dt, node, "reg", reg, sizeof(reg));
@@ -1868,12 +1928,25 @@ __attribute__((unused)) static int tpmg_dt_tpm(void *dt, u64 log, u32 log_phandl
     return ret;
 }
 
+__attribute__((unused)) static int tpmg_dt_attest(void *dt, u32 bounce_phandle)
+{
+    int node = fdt_add_subnode(dt, 0, "aurora-attest");
+    if (node < 0)
+        return node;
+    int ret = fdt_setprop_string(dt, node, "compatible", "aurora,monitor-attest-v1");
+    if (!ret)
+        ret = fdt_setprop_u32(dt, node, "memory-region", bounce_phandle);
+    if (!ret)
+        ret = fdt_setprop_string(dt, node, "status", "okay");
+    return ret;
+}
+
 static void *tpmg_prepare_dt(void *src)
 {
     int size = fdt_totalsize(src) + SZ_16K * 4;
     void *dt = memalign(SZ_16K, size);
-    u32 log_phandle;
-    char name[40];
+    u32 log_phandle, attest_phandle;
+    char name[48];
 
     if (!dt || fdt_open_into(src, dt, size))
         return NULL;
@@ -1881,9 +1954,16 @@ static void *tpmg_prepare_dt(void *src)
     if (!tpmg.log)
         return NULL;
     memset(tpmg.log, 0, TPMG_LOG_SIZE);
+    tpmg.attest_bounce = memalign(SZ_16K, ATTEST_PAGE_SIZE);
+    if (!tpmg.attest_bounce)
+        return NULL;
+    memset(tpmg.attest_bounce, 0, ATTEST_PAGE_SIZE);
 
     snprintf(name, sizeof(name), "tpm-event-log@%lx", (u64)tpmg.log);
     if (tpmg_dt_reserve(dt, name, (u64)tpmg.log, TPMG_LOG_SIZE, &log_phandle))
+        return NULL;
+    snprintf(name, sizeof(name), "aurora-attest-bounce@%lx", (u64)tpmg.attest_bounce);
+    if (tpmg_dt_reserve(dt, name, (u64)tpmg.attest_bounce, ATTEST_PAGE_SIZE, &attest_phandle))
         return NULL;
     /* Unmapped from the guest's stage 2: keep it out of Linux's linear map (hibernation,
      * /dev/mem) as well as out of its allocator, which kboot's memreserve already does. */
@@ -1896,6 +1976,8 @@ static void *tpmg_prepare_dt(void *src)
 #ifndef TPMG_NO_STAGE2
     /* Only with the stage 2 is anything behind the window. */
     if (tpmg_dt_tpm(dt, (u64)tpmg.log, log_phandle))
+        return NULL;
+    if (tpmg_dt_attest(dt, attest_phandle))
         return NULL;
 #endif
 #ifdef TPMG_SMOKE
@@ -1936,8 +2018,9 @@ static void *tpmg_prepare_dt(void *src)
 
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen >= 0) {
+        u64 tis = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
         char what[64];
-        snprintf(what, sizeof(what), "p1 %s tis@%lx", tpmg_backend_name(), TPM_GUEST_TIS_BASE);
+        snprintf(what, sizeof(what), "p1 %s tis@%lx", tpmg_backend_name(), tis);
         /* The measured tree includes alignment padding. Inserting this property before
          * rng-seed can leave seed bytes there after the seed itself is zeroed for PCR 1. */
         void *data;
@@ -2230,7 +2313,7 @@ static bool tpmg_wdt_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
 static bool tpmg_tis_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     static bool seen;
-    u32 off = addr - TPM_GUEST_TIS_BASE;
+    u32 off = (u32)(addr - (tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE));
     unsigned size = 1 << width;
 
     UNUSED(ctx);
@@ -2250,6 +2333,10 @@ static bool tpmg_tis_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
             *val = ~0UL >> (64 - 8 * size);
     } else if (write) {
         tpmg_backend_tis_write(off, size, *val);
+        /* Bump pcr_gen on TPM_STS.tpmGo (offset 0x18, bit 5) so routine TIS status reads/writes
+         * do not spuriously abort an in-flight attestation transaction with STATE_CHANGED (-7). */
+        if ((off & 0xfffU) == 0x18U && (*val & 0x20U))
+            tpmg.pcr_gen++;
     } else {
         *val = tpmg_backend_tis_read(off, size);
     }
@@ -2302,18 +2389,15 @@ static bool tpmg_entry_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write
 }
 
 /* No ADT node may claim the TIS window on this Mac. */
-static bool tpmg_tis_window_free_walk(int *path, int depth)
+static bool tpmg_tis_window_free_walk(int *path, int depth, u64 tis_base)
 {
     int node = path[depth - 1];
     for (int i = 0; i < 16; i++) {
         u64 a, s;
         if (adt_get_reg(adt, path, "reg", i, &a, &s) < 0)
             break;
-        if (a < TPM_GUEST_TIS_BASE + TPMG_TIS_SIZE && TPM_GUEST_TIS_BASE < a + (s ? s : 1)) {
-            printf("TPMG: %s reg %d [0x%lx, +0x%lx) overlaps the TIS window\n",
-                   adt_get_name(adt, node), i, a, s);
+        if (a < tis_base + TPMG_TIS_SIZE && tis_base < a + (s ? s : 1))
             return false;
-        }
     }
     if (depth >= 7)
         return true;
@@ -2322,28 +2406,59 @@ static bool tpmg_tis_window_free_walk(int *path, int depth)
     {
         path[depth] = child;
         path[depth + 1] = 0;
-        if (!tpmg_tis_window_free_walk(path, depth + 1))
+        if (!tpmg_tis_window_free_walk(path, depth + 1, tis_base))
             return false;
     }
     path[depth] = 0;
     return true;
 }
 
-static bool tpmg_tis_window_free(void)
+static bool tpmg_tis_window_free_at(u64 tis_base)
 {
-    int path[8] = {0};
-    path[0] = adt_path_offset(adt, "/arm-io");
-    if (path[0] < 0)
-        return false;
-    int node = path[0];
-    ADT_FOREACH_CHILD(adt, node)
-    {
-        path[1] = node;
-        path[2] = 0;
-        if (!tpmg_tis_window_free_walk(path, 2))
-            return false;
+    static const char *const roots[] = {"/arm-io", "/arm-io-die1", "/arm-io-die2", "/arm-io-die3"};
+    bool found_root = false;
+    for (size_t r = 0; r < ARRAY_SIZE(roots); r++) {
+        int path[8] = {0};
+        path[0] = adt_path_offset(adt, roots[r]);
+        if (path[0] < 0)
+            continue;
+        found_root = true;
+        int node = path[0];
+        ADT_FOREACH_CHILD(adt, node)
+        {
+            path[1] = node;
+            path[2] = 0;
+            if (!tpmg_tis_window_free_walk(path, 2, tis_base))
+                return false;
+        }
     }
-    return true;
+    return found_root;
+}
+
+static bool tpmg_select_tis_base(void)
+{
+    /*
+     * Prefer TPM_GUEST_TIS_BASE (0x250000000, M1-M3 default); on SoCs where an
+     * ADT node occupies 0x250000000 (e.g. T6040 error-handler), fall back to
+     * free 16 KiB-aligned addresses inside the same 0x2_0000_0000..0x3_0000_0000
+     * MMIO window.
+     */
+    static const u64 candidates[] = {
+        TPM_GUEST_TIS_BASE,
+        0x252000000UL,
+        0x24e000000UL,
+        0x2f0000000UL,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(candidates); i++) {
+        if (tpmg_tis_window_free_at(candidates[i])) {
+            tpmg.tis_base = candidates[i];
+            if (candidates[i] != TPM_GUEST_TIS_BASE)
+                printf("TPMG: TIS window 0x%lx occupied; placed at 0x%lx\n", TPM_GUEST_TIS_BASE,
+                       tpmg.tis_base);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Each core's cpu-impl-reg from the ADT, as smp.c reads it (RVBAR at +0). */
@@ -2364,6 +2479,993 @@ static void tpmg_find_rvbars(void)
     }
 }
 
+/* ---- SEP mailbox mediation gate (aurora-platform#89 exclusive origin) ----
+ *
+ * Traps guest writes to the SEP ASC mailbox (A2I_SEND0) via Stage-2 hook,
+ * snapshots SKS inbound OOL payloads through dart-sep live tables into an
+ * EL2-private shadow page in the unmapped carve-out (rejecting any dart-sep
+ * mapping overlapping aura's image or carve-out), and blocks direct guest
+ * oska(DAK=9), osko system-key mutations, and malformed SKS DER fail-closed.
+ */
+#define TPMG_ASC_MBOX_OFF      0x8000UL
+#define TPMG_A2I_SEND0         0x800UL
+#define TPMG_A2I_SEND1         0x808UL
+#define TPMG_T8110_TCR         0x1000UL
+#define TPMG_T8110_TCR_REMAP   BIT(7)
+#define TPMG_T8110_TCR_REMAP_S 8U
+#define TPMG_T8110_TCR_REMAP_M 0xfU
+#define TPMG_T8110_TTBR        0x1400UL
+
+/* Checks that [pa, pa + size) is inside guest DRAM, outside EL2-private RAM, and outside TZ. */
+static bool tpmg_ram_pa_safe(u64 pa, u64 size)
+{
+    if (!size || !ram_base || !mem_size_actual)
+        return false;
+    if (pa > UINT64_MAX - size)
+        return false;
+    u64 ram_end = ram_base + mem_size_actual;
+    if (pa < ram_base || pa + size > ram_end)
+        return false;
+    if (!attest_sep_gate_dart_pa_allowed(tpmg.sep_gate, pa, size))
+        return false;
+    u64 end = pa + size;
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
+        u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
+        if (ce > cb && end > cb && pa < ce)
+            return false;
+    }
+    return true;
+}
+
+static bool tpmg_range_overlaps(u64 a, u64 a_end, u64 b, u64 b_size)
+{
+    if (!b || !b_size || b > UINT64_MAX - b_size)
+        return false;
+    return a_end > b && a < b + b_size;
+}
+
+/*
+ * Checks whether [pa, pa + size) is a safe DMA leaf target for general DARTs, SART, or GPU UAT:
+ * forbids EL2 image, EL2 carve-out, TZ carveouts, and all EL2-guarded control/MMIO pages
+ * (SEP mailbox, dart-sep, TIS, CPU RVBAR pages, and guarded DART/SART/UAT windows), while
+ * allowing legitimate non-guarded peripheral MMIO (< ram_base) mapped by ANE/GPU/DCP/PCIe.
+ */
+static bool tpmg_dma_pa_safe_inner(u64 pa, u64 size, bool allow_uat_regions)
+{
+    if (!size || !ram_base || !mem_size_actual)
+        return false;
+    if (pa > UINT64_MAX - size)
+        return false;
+    u64 end = pa + size;
+    u64 pa_limit = 1ULL << min(vaddr_bits, 44UL);
+    if (end > pa_limit)
+        return false;
+    if (!attest_sep_gate_dart_pa_allowed(tpmg.sep_gate, pa, size))
+        return false;
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
+        u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
+        if (ce > cb && end > cb && pa < ce)
+            return false;
+    }
+    if (tpmg_range_overlaps(pa, end, tpmg.sep_mbox, SZ_16K) ||
+        tpmg_range_overlaps(pa, end, tpmg.sep_dart, SZ_16K))
+        return false;
+    u64 tis_base = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
+    if (tpmg_range_overlaps(pa, end, tis_base, ALIGN_UP(TPMG_TIS_SIZE, SZ_16K)))
+        return false;
+    for (int i = 0; i < tpmg.n_impl; i++) {
+        if (tpmg_range_overlaps(pa, end, ALIGN_DOWN(tpmg.impl[i], SZ_16K), SZ_16K))
+            return false;
+    }
+    for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
+        if (allow_uat_regions && tpmg.dma_devs[i].kind == TPMG_DMA_UAT)
+            continue;
+        if (tpmg_range_overlaps(pa, end, tpmg.dma_devs[i].base, tpmg.dma_devs[i].size))
+            return false;
+    }
+    return true;
+}
+
+static u64 tpmg_sep_dart_translate(u64 iova)
+{
+    if (!tpmg.sep_dart_guard)
+        return 0;
+    /* Lock order: tpmg_sep_lock -> tpmg_dart_lock. Walk EL2's validated shadow tables. */
+    spin_lock(&tpmg_dart_lock);
+    u64 pa = attest_dart_guard_translate(tpmg.sep_dart_guard, iova);
+    if (!pa) {
+        attest_dart_guard_sync_shadow(tpmg.sep_dart_guard);
+        pa = attest_dart_guard_translate(tpmg.sep_dart_guard, iova);
+    }
+    spin_unlock(&tpmg_dart_lock);
+    return pa;
+}
+
+static bool tpmg_sep_read_guest(void *ctx, u64 guest_iova, u8 *dst, size_t len)
+{
+    UNUSED(ctx);
+    if (len > UINT64_MAX - guest_iova)
+        return false;
+    size_t done = 0;
+    while (done < len) {
+        u64 cur_iova = guest_iova + done;
+        u64 pa = tpmg_sep_dart_translate(cur_iova);
+        if (!pa)
+            return false;
+        size_t page_rem = SZ_16K - (cur_iova & (SZ_16K - 1));
+        size_t chunk = (len - done) < page_rem ? (len - done) : page_rem;
+        sysop("dsb ish");
+        memcpy(dst + done, (const void *)pa, chunk);
+        done += chunk;
+    }
+    return true;
+}
+
+static bool tpmg_sep_write_guest(void *ctx, u64 guest_iova, const u8 *src, size_t len)
+{
+    UNUSED(ctx);
+    if (len > UINT64_MAX - guest_iova)
+        return false;
+    size_t done = 0;
+    while (done < len) {
+        u64 cur_iova = guest_iova + done;
+        u64 pa = tpmg_sep_dart_translate(cur_iova);
+        if (!pa)
+            return false;
+        size_t page_rem = SZ_16K - (cur_iova & (SZ_16K - 1));
+        size_t chunk = (len - done) < page_rem ? (len - done) : page_rem;
+        if (!tpmg_ram_pa_safe(pa, chunk))
+            return false;
+        memcpy((void *)pa, src + done, chunk);
+        dc_cvac_range((void *)pa, chunk);
+        done += chunk;
+    }
+    sysop("dsb sy");
+    return true;
+}
+
+static u64 tpmg_sep_hw_now_ticks(void *ctx)
+{
+    UNUSED(ctx);
+    return mrs(CNTPCT_EL0);
+}
+
+static u32 tpmg_sep_hw_read32(void *ctx, u32 off)
+{
+    UNUSED(ctx);
+    return read32(tpmg.sep_mbox + off);
+}
+
+static u64 tpmg_sep_hw_read64(void *ctx, u32 off)
+{
+    UNUSED(ctx);
+    return read64(tpmg.sep_mbox + off);
+}
+
+static void tpmg_sep_hw_write64(void *ctx, u32 off, u64 val)
+{
+    UNUSED(ctx);
+    write64(tpmg.sep_mbox + off, val);
+}
+
+static void tpmg_sep_hw_clean(void *ctx, const void *buf, size_t len)
+{
+    UNUSED(ctx);
+    dc_cvac_range((void *)buf, len);
+    sysop("dsb sy");
+}
+
+static void tpmg_sep_hw_inval(void *ctx, void *buf, size_t len)
+{
+    UNUSED(ctx);
+    dc_civac_range(buf, len);
+    sysop("dsb sy");
+}
+
+static struct attest_sep_hw_ops tpmg_sep_hw_ops = {
+    .read32 = tpmg_sep_hw_read32,
+    .read64 = tpmg_sep_hw_read64,
+    .write64 = tpmg_sep_hw_write64,
+    .clean_buf = tpmg_sep_hw_clean,
+    .inval_buf = tpmg_sep_hw_inval,
+    .now_ticks = tpmg_sep_hw_now_ticks,
+    .timeout_ticks = 0,
+    .max_polls = 2000000U,
+};
+
+/* Keeps AIC software-pending bit synchronized with buffered guest_rx replies. */
+static void tpmg_sep_sync_rx_irq(void)
+{
+    if (!tpmg.sep_i2a_irq_valid || !aic || !tpmg.sep_gate)
+        return;
+    bool want = tpmg.sep_gate->guest_rx_count > 0;
+    if (want != tpmg.sep_i2a_sw_asserted) {
+        aic_set_sw(tpmg.sep_i2a_irq, want);
+        tpmg.sep_i2a_sw_asserted = want;
+    }
+}
+
+static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    static u32 denied_logged;
+    u64 off = addr - tpmg.sep_mbox;
+    u64 access_size = width <= 4 ? (1ULL << width) : 0ULL;
+
+    /*
+     * Mediated receive path (I2A_CTRL, I2A_RECV0, I2A_RECV1):
+     * drains EL2's interleaved guest_rx FIFO ring before hardware so EL2-originated
+     * SEP calls never lose Touch ID, xART, FileVault, or HWRNG replies.
+     */
+    if (!write && tpmg.sep_gate &&
+        (off == ATTEST_SEP_MBOX_I2A_CTRL || off == ATTEST_SEP_MBOX_I2A_RECV0 ||
+         off == ATTEST_SEP_MBOX_I2A_RECV1)) {
+        spin_lock(&tpmg_sep_lock);
+        bool handled =
+            attest_sep_gate_mbox_recv(tpmg.sep_gate, (u32)off, val, width, &tpmg_sep_hw_ops, NULL);
+        tpmg_sep_sync_rx_irq();
+        spin_unlock(&tpmg_sep_lock);
+        if (handled)
+            return true;
+    }
+
+    /*
+     * Mediated send window [A2I_SEND0, A2I_SEND1 + 8):
+     * - Reject any sub-64-bit or unaligned write fail-closed.
+     * - Latch A2I_SEND0 in EL2 software state (never written to HW alone).
+     * - Inspect and atomically commit SEND0+SEND1 on A2I_SEND1 (or 16B stp).
+     */
+    if (write && tpmg.sep_gate && off < TPMG_A2I_SEND1 + 8 && off + access_size > TPMG_A2I_SEND0) {
+        spin_lock(&tpmg_sep_lock);
+        if (off == TPMG_A2I_SEND0 && width == 3) {
+            tpmg.sep_latched_msg0 = val[0];
+            tpmg.sep_msg0_valid = true;
+            spin_unlock(&tpmg_sep_lock);
+            return true;
+        }
+        if ((off == TPMG_A2I_SEND1 && width == 3) || (off == TPMG_A2I_SEND0 && width == 4)) {
+            u64 msg0, msg1;
+            if (width == 4) {
+                msg0 = val[0];
+                msg1 = val[1];
+                tpmg.sep_msg0_valid = false;
+            } else {
+                if (!tpmg.sep_msg0_valid) {
+                    spin_unlock(&tpmg_sep_lock);
+                    if (denied_logged++ < 16)
+                        printf("TPMG-SEP: bad send1 pc=0x%lx\n", ctx->elr);
+                    return true;
+                }
+                msg0 = tpmg.sep_latched_msg0;
+                msg1 = val[0];
+                tpmg.sep_msg0_valid = false;
+            }
+            enum attest_sep_verdict v = attest_sep_gate_mbox_send(tpmg.sep_gate, &msg0);
+            if (v == ATTEST_SEP_ALLOW) {
+                /* Clean EL2 shadow buffer to DRAM before SEP DMA reads via shadow_iova. */
+                if (tpmg.sep_shadow) {
+                    dc_cvac_range(tpmg.sep_shadow, SZ_16K);
+                    sysop("dsb sy");
+                }
+                write64(tpmg.sep_mbox + TPMG_A2I_SEND0, msg0);
+                write64(tpmg.sep_mbox + TPMG_A2I_SEND1, msg1);
+            } else {
+                tpmg_sep_sync_rx_irq();
+                if (denied_logged++ < 16)
+                    printf("TPMG-SEP: denied msg0=0x%lx v=%u pc=0x%lx\n", msg0, (unsigned)v,
+                           ctx->elr);
+            }
+            spin_unlock(&tpmg_sep_lock);
+            return true;
+        }
+        /* Any sub-64-bit or unaligned write into [A2I_SEND0, A2I_SEND1+8) is refused. */
+        tpmg.sep_msg0_valid = false;
+        spin_unlock(&tpmg_sep_lock);
+        if (denied_logged++ < 16)
+            printf("TPMG-SEP: bad send off=0x%lx w=%d\n", off, width);
+        return true;
+    }
+
+    if (width == 4) {
+        if (write)
+            __asm__ volatile("stp %0, %1, [%2]" ::"r"(val[0]), "r"(val[1]), "r"(addr) : "memory");
+        else
+            __asm__ volatile("ldp %0, %1, [%2]"
+                             : "=r"(val[0]), "=r"(val[1])
+                             : "r"(addr)
+                             : "memory");
+    } else if (width > 4) {
+        return false;
+    } else {
+        tpmg_mmio_rw(addr, val, write, width);
+    }
+    return true;
+}
+
+/* Resolves SEP's hardware DART SID from ADT /arm-io/sep iommu-parent -> dart-sep mapper reg. */
+static bool tpmg_sep_find_sid(int sep_node, int dart_node, u32 *sid_out)
+{
+    u32 parent = 0;
+    if (ADT_GETPROP(adt, sep_node, "iommu-parent", &parent) != sizeof(parent))
+        return false;
+    int child = dart_node;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        u32 ph = 0, reg = 0;
+        if (ADT_GETPROP(adt, child, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent &&
+            ADT_GETPROP(adt, child, "reg", &reg) == sizeof(reg) && reg < DART_G_MAX_SIDS) {
+            *sid_out = reg;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tpmg_sep_pa_safe_cb(void *ctx, u64 pa, u64 size)
+{
+    UNUSED(ctx);
+    return tpmg_ram_pa_safe(pa, size);
+}
+
+static bool tpmg_dma_pa_safe_cb(void *ctx, u64 pa, u64 size)
+{
+    UNUSED(ctx);
+    return tpmg_dma_pa_safe_inner(pa, size, false);
+}
+
+static bool tpmg_uat_pa_safe_cb(void *ctx, u64 pa, u64 size)
+{
+    UNUSED(ctx);
+    return tpmg_dma_pa_safe_inner(pa, size, true);
+}
+
+static bool tpmg_dart_read_page_cb(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT])
+{
+    UNUSED(ctx);
+    /* Page tables must always reside in safe guest DRAM (never read MMIO). */
+    if (!tpmg_ram_pa_safe(pa, SZ_16K))
+        return false;
+    sysop("dsb ish");
+    memcpy(dst, (const void *)pa, SZ_16K);
+    return true;
+}
+
+static u32 tpmg_dart_hw_read32_cb(void *ctx, u32 off)
+{
+    u64 base = *(const u64 *)ctx;
+    return read32(base + off);
+}
+
+static void tpmg_dart_hw_write32_cb(void *ctx, u32 off, u32 val)
+{
+    u64 base = *(const u64 *)ctx;
+    write32(base + off, val);
+}
+
+static void tpmg_dart_clean_pt_cb(void *ctx, const void *va, size_t len)
+{
+    UNUSED(ctx);
+    dc_cvac_range((void *)va, len);
+    sysop("dsb sy");
+}
+
+static const struct dart_guard_ops tpmg_sep_dart_ops = {
+    .pa_safe = tpmg_sep_pa_safe_cb,
+    .read_page = tpmg_dart_read_page_cb,
+    .hw_read32 = tpmg_dart_hw_read32_cb,
+    .hw_write32 = tpmg_dart_hw_write32_cb,
+    .clean_pt = tpmg_dart_clean_pt_cb,
+};
+
+static const struct dart_guard_ops tpmg_dart_ops = {
+    .pa_safe = tpmg_dma_pa_safe_cb,
+    .read_page = tpmg_dart_read_page_cb,
+    .hw_read32 = tpmg_dart_hw_read32_cb,
+    .hw_write32 = tpmg_dart_hw_write32_cb,
+    .clean_pt = tpmg_dart_clean_pt_cb,
+};
+
+static bool tpmg_sep_dart_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    if (!tpmg.sep_dart_guard)
+        return false;
+    u32 off = (u32)(addr - tpmg.sep_dart);
+    spin_lock(&tpmg_dart_lock);
+    bool ok = attest_dart_guard_mmio(tpmg.sep_dart_guard, off, val, write, width);
+    spin_unlock(&tpmg_dart_lock);
+    return ok;
+}
+
+static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
+{
+    int p[8];
+    u64 sep_pa = 0, sep_sz = 0, dart_pa = 0, dart_sz = 0;
+
+    int snode = adt_path_offset_trace(adt, "/arm-io/sep", p);
+    if (snode < 0 || adt_get_reg(adt, p, "reg", 0, &sep_pa, &sep_sz) < 0 || !sep_pa)
+        return;
+    int dnode = adt_path_offset_trace(adt, "/arm-io/dart-sep", p);
+    if (dnode < 0 || adt_get_reg(adt, p, "reg", 0, &dart_pa, &dart_sz) < 0 ||
+        !adt_is_compatible(adt, dnode, "dart,t8110"))
+        return;
+    u32 sid = 0;
+    if (!tpmg_sep_find_sid(snode, dnode, &sid))
+        return;
+
+    tpmg.sep_gate = calloc(1, sizeof(*tpmg.sep_gate));
+    tpmg.sep_shadow = memalign(SZ_16K, 2 * SZ_16K);
+    if (!tpmg.sep_gate || !tpmg.sep_shadow) {
+        tpmg.sep_gate = NULL;
+        return;
+    }
+    tpmg.sep_shadow_out = tpmg.sep_shadow + SZ_16K;
+    memset(tpmg.sep_shadow, 0, 2 * SZ_16K);
+    dc_cvac_range(tpmg.sep_shadow, 2 * SZ_16K);
+    tpmg.sep_mbox = sep_pa + TPMG_ASC_MBOX_OFF;
+    tpmg.sep_dart = dart_pa;
+    tpmg.sep_sid = sid;
+    tpmg.sep_sid_valid = true;
+
+    /* Initialize SEP gate priv ranges before syncing shadow tables (pa_safe uses sep_gate). */
+    attest_sep_gate_init(tpmg.sep_gate, img_base, img_size, 0, tpmg.sep_shadow, SZ_16K,
+                         tpmg_sep_read_guest, NULL);
+    attest_sep_gate_add_priv_range(tpmg.sep_gate, tpmg.carve_base, TPMG_CARVE_SIZE);
+
+    /* Allocate EL2 shadow L0 + 2x L1 + 3 scratch + 16 L2 tables in one 16 KiB-aligned slab. */
+    if (read32(dart_pa + DART_G_PROTECT_START) & 1) {
+        tpmg.sep_gate = NULL;
+        return;
+    }
+    struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
+    u8 *slab = memalign(SZ_16K, (6 + DART_G_SHADOW_L2_POOL) * SZ_16K);
+    u64 *sl2_vas[DART_G_SHADOW_L2_POOL];
+    u64 sl2_pas[DART_G_SHADOW_L2_POOL];
+    if (!dg || !slab) {
+        tpmg.sep_gate = NULL;
+        return;
+    }
+    u64 *sl0 = (u64 *)slab;
+    u64 *sl1 = (u64 *)(slab + SZ_16K);
+    u64 *sl1_aux = (u64 *)(slab + 2 * SZ_16K);
+    u64 *scratch = (u64 *)(slab + 3 * SZ_16K);
+    u64 *scratch_l2 = (u64 *)(slab + 4 * SZ_16K);
+    u64 *scratch_l3 = (u64 *)(slab + 5 * SZ_16K);
+    for (u32 i = 0; i < DART_G_SHADOW_L2_POOL; i++) {
+        sl2_vas[i] = (u64 *)(slab + (6 + i) * SZ_16K);
+        sl2_pas[i] = (u64)sl2_vas[i];
+    }
+
+    u32 l0_idx = 0x10U; /* Default BIT(40) window (0x100_0000_0000) for 4-level M4+ dart-sep */
+    u64 vm_base = 0;
+    if (ADT_GETPROP(adt, dnode, "vm-base", &vm_base) == sizeof(vm_base) && vm_base >= (1ULL << 36))
+        l0_idx = (u32)((vm_base >> 36) & 0x7ffULL);
+
+    if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas,
+                               DART_G_SHADOW_L2_POOL, DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow,
+                               scratch, scratch_l2, &tpmg_sep_dart_ops, &tpmg.sep_dart) != 0) {
+        tpmg.sep_gate = NULL;
+        return;
+    }
+    attest_dart_guard_set_scratch_l3(dg, scratch_l3);
+    if (attest_dart_guard_set_shadow_l0(dg, sl0, (u64)sl0, sl1_aux, (u64)sl1_aux, l0_idx) != 0 ||
+        attest_dart_guard_set_shadow_out(dg, DART_G_SHADOW_OUT_IOVA, (u64)tpmg.sep_shadow_out) !=
+            0 ||
+        hv_map_hook(tpmg.sep_dart, tpmg_sep_dart_hook, SZ_16K) != 0 ||
+        hv_map_hook(tpmg.sep_mbox, tpmg_sep_mbox_hook, SZ_16K) != 0) {
+        tpmg.sep_gate = NULL;
+        return;
+    }
+    tpmg.sep_dart_guard = dg;
+    tpmg.sep_gate->shadow_iova = DART_G_SHADOW_IOVA;
+    tpmg.sep_gate->shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    tpmg.sep_gate->shadow_out_buf = tpmg.sep_shadow_out;
+    tpmg.sep_gate->shadow_out_cap = SZ_16K;
+    tpmg.sep_gate->write_guest = tpmg_sep_write_guest;
+    /* Wall-clock 5 s SKS reply deadline (live oska/create_refkey takes 130..1000 ms). */
+    tpmg_sep_hw_ops.timeout_ticks = 5ULL * mrs(CNTFRQ_EL0);
+
+    /* Resolve SEP mailbox recv-not-empty AIC IRQ from the Linux FDT for guest_rx wakeup. */
+    if (tpmg.dt && aic) {
+        int node = -1;
+        while ((node = fdt_next_node(tpmg.dt, node, NULL)) >= 0) {
+            int rlen = 0, ilen = 0;
+            const fdt32_t *reg = fdt_getprop(tpmg.dt, node, "reg", &rlen);
+            if (!reg || rlen < 16)
+                continue;
+            u64 base = ((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]);
+            if (base != tpmg.sep_mbox)
+                continue;
+            const fdt32_t *irqs = fdt_getprop(tpmg.dt, node, "interrupts", &ilen);
+            if (!irqs)
+                break;
+            if (ilen == 4 * 3 * 4) {
+                /* 3-cell <AIC_IRQ num flags>, entry 3 = recv-not-empty. */
+                tpmg.sep_i2a_irq = (int)fdt32_to_cpu(irqs[3 * 3 + 1]);
+                tpmg.sep_i2a_irq_valid = true;
+            } else if (ilen == 4 * 4 * 4) {
+                /* 4-cell <AIC_IRQ die num flags>, entry 3 = recv-not-empty. */
+                u32 die = fdt32_to_cpu(irqs[3 * 4 + 1]);
+                u32 num = fdt32_to_cpu(irqs[3 * 4 + 2]);
+                tpmg.sep_i2a_irq = (int)(die * aic->max_irq + num);
+                tpmg.sep_i2a_irq_valid = true;
+            }
+            break;
+        }
+    }
+    printf("TPMG-SEP: mbox=0x%lx dart=0x%lx sid=%u 4lvl=%d l0=%u i2a_irq=%d\n", tpmg.sep_mbox,
+           tpmg.sep_dart, tpmg.sep_sid, dg->guest_four_level[sid] ? 1 : 0, l0_idx,
+           tpmg.sep_i2a_irq_valid ? tpmg.sep_i2a_irq : -1);
+}
+
+static u64 tpmg_uat_read64_cb(void *ctx, u32 off)
+{
+    u64 base = *(const u64 *)ctx;
+    return read64(base + off);
+}
+
+static void tpmg_uat_write64_cb(void *ctx, u32 off, u64 val)
+{
+    u64 base = *(const u64 *)ctx;
+    write64(base + off, val);
+    dc_cvac_range((void *)(base + off), sizeof(u64));
+    sysop("dsb sy");
+}
+
+static const struct uat_guard_ops tpmg_uat_ops = {
+    .pa_safe = tpmg_uat_pa_safe_cb,
+    .read_page = tpmg_dart_read_page_cb,
+    .hw_read64 = tpmg_uat_read64_cb,
+    .hw_write64 = tpmg_uat_write64_cb,
+};
+
+static bool tpmg_dma_mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    spin_lock(&tpmg_dma_lock);
+    bool handled = false;
+    for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
+        u64 base = tpmg.dma_devs[i].base;
+        u64 size = tpmg.dma_devs[i].size;
+        if (addr < base || addr >= base + size)
+            continue;
+        u32 off = (u32)(addr - base);
+        switch (tpmg.dma_devs[i].kind) {
+            case TPMG_DMA_DART_T8110:
+                handled = attest_dart_guard_mmio((struct attest_dart_guard *)tpmg.dma_devs[i].guard,
+                                                 off, val, write, width);
+                break;
+            case TPMG_DMA_DART_T8020:
+                handled = attest_dart_t8020_guard_mmio(
+                    (struct attest_dart_t8020_guard *)tpmg.dma_devs[i].guard, off, val, write,
+                    width);
+                break;
+            case TPMG_DMA_SART:
+                handled = attest_sart_guard_mmio((struct attest_sart_guard *)tpmg.dma_devs[i].guard,
+                                                 off, val, write, width);
+                break;
+            case TPMG_DMA_UAT:
+                handled = attest_uat_guard_mmio((struct attest_uat_guard *)tpmg.dma_devs[i].guard,
+                                                off, val, write, width);
+                break;
+            default:
+                break;
+        }
+        break;
+    }
+    spin_unlock(&tpmg_dma_lock);
+    return handled;
+}
+
+static bool tpmg_dma_range_registered(u64 base, u64 size)
+{
+    if (!size || base > UINT64_MAX - size)
+        return true;
+    u64 end = base + size;
+    if (tpmg.sep_dart && end > tpmg.sep_dart && base < tpmg.sep_dart + SZ_16K)
+        return true;
+    for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
+        u64 db = tpmg.dma_devs[i].base;
+        u64 de = db + tpmg.dma_devs[i].size;
+        if (end > db && base < de)
+            return true;
+    }
+    return false;
+}
+
+static bool tpmg_dma_register(u64 pa, u64 size, enum tpmg_dma_kind kind, void *guard)
+{
+    if (!guard || !size || (pa & (SZ_16K - 1)) || (size & (SZ_16K - 1)) ||
+        tpmg.n_dma_devs >= TPMG_MAX_DMA_DEVS || hv_map_hook(pa, tpmg_dma_mmio_hook, size) != 0)
+        return false;
+    struct tpmg_dma_dev *slot = &tpmg.dma_devs[tpmg.n_dma_devs++];
+    slot->base = pa;
+    slot->size = size;
+    slot->kind = kind;
+    slot->guard = guard;
+    return true;
+}
+
+static void tpmg_dma_hook_uat_region(int sgx, const char *base_prop, const char *size_prop,
+                                     enum attest_uat_role role, bool required, u32 *unguarded)
+{
+    u64 upa = 0, usz = SZ_16K;
+    int blen = ADT_GETPROP(adt, sgx, base_prop, &upa);
+    if (blen < 0) {
+        if (required)
+            (*unguarded)++;
+        return;
+    }
+    if (blen != sizeof(upa) || !upa || (upa & (SZ_16K - 1))) {
+        (*unguarded)++;
+        return;
+    }
+    u64 prop_sz = 0;
+    if (size_prop && ADT_GETPROP(adt, sgx, size_prop, &prop_sz) == sizeof(prop_sz)) {
+        if (!prop_sz || prop_sz > (16UL << 20)) {
+            (*unguarded)++;
+            return;
+        }
+        usz = ALIGN_UP(prop_sz, SZ_16K);
+    }
+    if (tpmg_dma_range_registered(upa, usz))
+        return;
+    struct attest_uat_guard *ug =
+        tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS ? calloc(1, sizeof(*ug)) : NULL;
+    if (ug && attest_uat_guard_init(ug, role, (u32)usz, tpmg.dma_scratch[0], tpmg.dma_scratch[1],
+                                    tpmg.dma_scratch[2], &tpmg_uat_ops,
+                                    &tpmg.dma_devs[tpmg.n_dma_devs].base) != 0)
+        ug = NULL;
+    if (!tpmg_dma_register(upa, usz, TPMG_DMA_UAT, ug))
+        (*unguarded)++;
+}
+
+static bool tpmg_adt_compat_prefix(int node, const char *prefix)
+{
+    u32 len = 0;
+    const char *comp = adt_getprop(adt, node, "compatible", &len);
+    size_t plen = strlen(prefix);
+    if (!comp || !len)
+        return false;
+    u32 off = 0;
+    while (off < len) {
+        const char *s = comp + off;
+        size_t slen = strnlen(s, len - off);
+        if (slen >= plen && !memcmp(s, prefix, plen))
+            return true;
+        off += (u32)slen + 1U;
+    }
+    return false;
+}
+
+static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
+{
+    int parent = cpath[depth - 1];
+    int child = parent;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        cpath[depth] = child;
+        cpath[depth + 1] = 0;
+
+        bool is_t8110 = adt_is_compatible(adt, child, "dart,t8110");
+        bool is_t8020 = adt_is_compatible(adt, child, "dart,t8020");
+        bool is_t6000 = adt_is_compatible(adt, child, "dart,t6000");
+        bool is_gen3 = adt_is_compatible(adt, child, "dart,gen3");
+        const u32 *sart_ver_prop = adt_getprop(adt, child, "sart-version", NULL);
+        bool is_sart = (sart_ver_prop != NULL) || adt_is_compatible(adt, child, "sart,t8015");
+        bool is_unknown_iommu =
+            !is_t8110 && !is_t8020 && !is_t6000 && !is_gen3 && !is_sart &&
+            (tpmg_adt_compat_prefix(child, "dart,") || tpmg_adt_compat_prefix(child, "sart,"));
+
+        if (is_gen3 || is_unknown_iommu) {
+            (*unguarded)++;
+        } else if (is_t8110 || is_t8020 || is_t6000 || is_sart) {
+            /*
+             * Multi-instance DART nodes (e.g. dart-usb*, dart-ane, dart-isp, dart-ave) list
+             * multiple DART blocks in "reg" tagged "TRAD" in the ADT "instance" property,
+             * followed by auxiliary DAPF/PMGR regs. Guard every DART instance.
+             */
+            u32 inst_len = 0;
+            const char *inst = adt_getprop(adt, child, "instance", &inst_len);
+            bool have_inst = !is_sart && inst && inst_len >= 16 && !(inst_len % 16);
+            u32 n_regs = have_inst ? (inst_len / 16U) : (is_t8110 ? 8U : 1U);
+            u32 hooked_here = 0;
+
+            for (u32 ri = 0; ri < n_regs; ri++) {
+                if (have_inst && memcmp(inst + ri * 16U, "TRAD", 4) != 0)
+                    continue;
+                u64 pa = 0, sz = 0;
+                if (adt_get_reg(adt, cpath, "reg", (int)ri, &pa, &sz) < 0) {
+                    if (ri == 0 || have_inst)
+                        (*unguarded)++;
+                    break;
+                }
+                if (!have_inst && is_t8110 && ri > 0 && sz < 0xc000)
+                    continue;
+                if (!pa || (pa & (SZ_16K - 1))) {
+                    (*unguarded)++;
+                    continue;
+                }
+                hooked_here++;
+                if (tpmg_dma_range_registered(pa, SZ_16K))
+                    continue;
+
+                void *guard = NULL;
+                enum tpmg_dma_kind kind = TPMG_DMA_NONE;
+                u64 *base_ptr = tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS
+                                    ? &tpmg.dma_devs[tpmg.n_dma_devs].base
+                                    : NULL;
+                if (base_ptr) {
+                    if (is_t8110) {
+                        struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
+                        if (dg && attest_dart_guard_init(dg, false, 0, NULL, 0, NULL, NULL, 0, 0, 0,
+                                                         tpmg.dma_scratch[0], tpmg.dma_scratch[1],
+                                                         &tpmg_dart_ops, base_ptr) == 0) {
+                            attest_dart_guard_set_scratch_l3(dg, tpmg.dma_scratch[2]);
+                            guard = dg;
+                            kind = TPMG_DMA_DART_T8110;
+                        }
+                    } else if (is_t8020 || is_t6000) {
+                        struct attest_dart_t8020_guard *dg = calloc(1, sizeof(*dg));
+                        if (dg && attest_dart_t8020_guard_init(dg, is_t6000, tpmg.dma_scratch[0],
+                                                               tpmg.dma_scratch[1], &tpmg_dart_ops,
+                                                               base_ptr) == 0) {
+                            guard = dg;
+                            kind = TPMG_DMA_DART_T8020;
+                        }
+                    } else {
+                        struct attest_sart_guard *sg = calloc(1, sizeof(*sg));
+                        if (sg && attest_sart_guard_init(sg, sart_ver_prop ? *sart_ver_prop : 0U,
+                                                         &tpmg_dart_ops, base_ptr) == 0) {
+                            guard = sg;
+                            kind = TPMG_DMA_SART;
+                        }
+                    }
+                }
+                if (!tpmg_dma_register(pa, SZ_16K, kind, guard))
+                    (*unguarded)++;
+            }
+            if (have_inst && hooked_here == 0)
+                (*unguarded)++;
+        }
+
+        const char *name = adt_get_name(adt, child);
+        if (name && !strcmp(name, "sgx")) {
+            tpmg_dma_hook_uat_region(child, "gpu-region-base", "gpu-region-size", ATTEST_UAT_TTBAT,
+                                     true, unguarded);
+            tpmg_dma_hook_uat_region(child, "gfx-shared-region-base", "gfx-shared-region-size",
+                                     ATTEST_UAT_L1_ROOT, true, unguarded);
+            tpmg_dma_hook_uat_region(child, "gfx-shared-l2-region-base",
+                                     "gfx-shared-l2-region-size", ATTEST_UAT_L2_TABLE, false,
+                                     unguarded);
+        }
+
+        if (depth < 6)
+            tpmg_dma_walk_adt(cpath, depth + 1, unguarded);
+    }
+    cpath[depth] = 0;
+}
+
+static void tpmg_dma_guards_setup(void)
+{
+    tpmg.dma_isolated = false;
+    if (!tpmg.sep_gate)
+        return;
+
+    tpmg.dma_devs = calloc(TPMG_MAX_DMA_DEVS, sizeof(*tpmg.dma_devs));
+    u8 *scratch_slab = memalign(SZ_16K, 3 * SZ_16K);
+    if (!tpmg.dma_devs || !scratch_slab)
+        return;
+    for (u32 i = 0; i < 3; i++)
+        tpmg.dma_scratch[i] = (u64 *)(scratch_slab + i * SZ_16K);
+
+    static const char *const roots[] = {"/arm-io", "/arm-io-die1", "/arm-io-die2", "/arm-io-die3"};
+    u32 unguarded = 0;
+    bool found_root = false;
+    for (size_t r = 0; r < ARRAY_SIZE(roots); r++) {
+        int cpath[8] = {0};
+        int armio = adt_path_offset_trace(adt, roots[r], cpath);
+        if (armio < 0)
+            continue;
+        found_root = true;
+        int depth = 0;
+        while (depth < 6 && cpath[depth])
+            depth++;
+        if (depth > 0 && depth < 6)
+            tpmg_dma_walk_adt(cpath, depth, &unguarded);
+    }
+    if (!found_root)
+        return;
+
+    tpmg.dma_isolated = (tpmg.sep_dart_guard != NULL) && (unguarded == 0);
+    printf("TPMG-DMA: devs=%u unguarded=%u iso=%d\n", tpmg.n_dma_devs, unguarded,
+           tpmg.dma_isolated ? 1 : 0);
+}
+
+static int tpmg_eng_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp_out,
+                             size_t rsp_cap, size_t *rsp_len_out)
+{
+    UNUSED(ctx);
+    /* Lock order: tpmg_attest_lock -> tpmg_tis_lock. */
+    spin_lock(&tpmg_tis_lock);
+    int rc = tpmg_backend_exec(locality, cmd, cmd_len, rsp_out, rsp_cap, rsp_len_out);
+    spin_unlock(&tpmg_tis_lock);
+    return rc;
+}
+
+static int tpmg_eng_sep_oska_exec(void *ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,
+                                  size_t dev_cap, size_t *dev_len_out)
+{
+    UNUSED(ctx);
+    if (!tpmg.sep_gate || !tpmg.sep_mbox)
+        return -1;
+    /* Lock order: tpmg_attest_lock -> tpmg_sep_lock. */
+    spin_lock(&tpmg_sep_lock);
+    int rc = attest_sep_channel_oska_exec(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL, ool_in, ool_len,
+                                          dev_out, dev_cap, dev_len_out);
+    tpmg_sep_sync_rx_irq();
+    spin_unlock(&tpmg_sep_lock);
+    return rc;
+}
+
+static u64 tpmg_eng_now_us(void *ctx)
+{
+    UNUSED(ctx);
+    u64 hz = mrs(CNTFRQ_EL0);
+    u64 per_us = hz / 1000000ULL;
+    return per_us ? (mrs(CNTPCT_EL0) / per_us) : mrs(CNTPCT_EL0);
+}
+
+static const struct attest_engine_ops tpmg_eng_ops = {
+    .tpm_exec = tpmg_eng_tpm_exec,
+    .sep_oska_exec = tpmg_eng_sep_oska_exec,
+    .now_us = tpmg_eng_now_us,
+};
+
+static u64 tpmg_attest_now(void *ctx)
+{
+    UNUSED(ctx);
+    return mrs(CNTPCT_EL0);
+}
+
+static void tpmg_attest_try_provision_sep(void)
+{
+    static u32 fail_logged;
+
+    if (!tpmg.dma_isolated || !tpmg.sep_gate || !tpmg.sep_dart_guard || !tpmg.attest_eng ||
+        !tpmg.attest_eng->ak_ready || tpmg.attest_eng->sep_ready || !tpmg.attest_refkey)
+        return;
+
+    /* Lock order: tpmg_attest_lock -> tpmg_sep_lock (never hold tpmg_tis_lock here). */
+    u32 handle = 0, src_handle = 0, env_ver = 0;
+    bool ready = false;
+    spin_lock(&tpmg_sep_lock);
+    if (tpmg.sep_gate->guest_sks_designated_seen && tpmg.sep_gate->guest_sks_in_flight == 0 &&
+        tpmg.sep_gate->guest_sks_out_iova != 0 && tpmg.sep_gate->guest_sks_out_size != 0) {
+        handle = tpmg.sep_gate->guest_sks_keybag_handle;
+        src_handle = tpmg.sep_gate->guest_sks_source_handle;
+        env_ver = tpmg.sep_gate->guest_sks_envelope_ver;
+        ready = true;
+    }
+    spin_unlock(&tpmg_sep_lock);
+    if (!ready)
+        return;
+
+    int rc =
+        attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey, 2048U);
+    if (rc != 0 && src_handle != 0 && src_handle != handle) {
+        handle = src_handle;
+        rc = attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey,
+                                            2048U);
+    }
+    if (rc == 0) {
+        printf("TPMG-ATTEST: sep refkey provisioned handle=%d env=%u len=%zu\n", (s32)handle,
+               env_ver, tpmg.attest_eng->el2_refkey_len);
+    } else if (fail_logged++ < 8) {
+        printf("TPMG-ATTEST: sep refkey provision failed handle=%d env=%u rc=%d err=%u st=%u\n",
+               (s32)handle, env_ver, rc, (unsigned)tpmg.sep_gate->last_el2_err,
+               (unsigned)tpmg.sep_gate->last_el2_status);
+    }
+}
+
+static void tpmg_attest_get_state(void *ctx, struct attest_state_snapshot *out)
+{
+    UNUSED(ctx);
+    tpmg_attest_try_provision_sep();
+    /* Fixed lock order: tpmg_attest_lock -> tpmg_tis_lock. */
+    spin_lock(&tpmg_tis_lock);
+    out->boot_epoch = 1;
+    out->key_gen = 1;
+    out->pcr_gen = tpmg.pcr_gen;
+    /* Fail closed unless full DMA isolation, SEP gate, dart-sep shadow, AK, and EL2 SEP key hold.
+     */
+    out->prereqs_met = tpmg_eng_ops.sep_oska_exec != NULL && tpmg.dma_isolated &&
+                       tpmg.sep_gate != NULL && tpmg.sep_dart_guard != NULL &&
+                       tpmg.attest_eng != NULL && tpmg.attest_eng->ak_ready &&
+                       tpmg.attest_eng->sep_ready;
+    spin_unlock(&tpmg_tis_lock);
+}
+
+static s64 tpmg_attest_begin_collect(void *ctx, u64 tx_id, const u8 nonce[ATTEST_NONCE_LEN],
+                                     const struct attest_state_snapshot *snap)
+{
+    UNUSED(ctx);
+    UNUSED(tx_id);
+    if (!tpmg_eng_ops.sep_oska_exec || !snap || !snap->prereqs_met || !tpmg.attest_eng)
+        return ATTEST_ST_PREREQ;
+    memcpy(tpmg.attest_tx_nonce, nonce, ATTEST_NONCE_LEN);
+    tpmg.attest_tx_active = true;
+    return ATTEST_ST_OK;
+}
+
+static s64 tpmg_attest_poll_collect(void *ctx, u64 tx_id, u8 *bundle_out, u32 bundle_cap,
+                                    u32 *bundle_len_out)
+{
+    UNUSED(ctx);
+    UNUSED(tx_id);
+    if (!tpmg_eng_ops.sep_oska_exec || !tpmg.attest_tx_active || !tpmg.attest_eng ||
+        !tpmg.attest_eng->sep_ready)
+        return ATTEST_ST_PREREQ;
+    return attest_engine_run(tpmg.attest_eng, tpmg.attest_tx_nonce, bundle_out, bundle_cap,
+                             bundle_len_out);
+}
+
+static void tpmg_attest_close_tx(void *ctx, u64 tx_id)
+{
+    UNUSED(ctx);
+    UNUSED(tx_id);
+    attest_memzero_explicit(tpmg.attest_tx_nonce, sizeof(tpmg.attest_tx_nonce));
+    tpmg.attest_tx_active = false;
+}
+
+static const struct attest_monitor_ops tpmg_attest_ops = {
+    .now_ticks = tpmg_attest_now,
+    .get_state = tpmg_attest_get_state,
+    .begin_collect = tpmg_attest_begin_collect,
+    .poll_collect = tpmg_attest_poll_collect,
+    .close_tx = tpmg_attest_close_tx,
+};
+
+static void tpmg_attest_setup(void)
+{
+    if (!tpmg.attest_bounce)
+        return;
+    tpmg.attest_mon = calloc(1, sizeof(*tpmg.attest_mon));
+    tpmg.attest_eng = calloc(1, sizeof(*tpmg.attest_eng));
+    tpmg.attest_refkey = calloc(1, 2048U);
+    tpmg.attest_ool_scratch = calloc(1, 4096U);
+    if (!tpmg.attest_mon || !tpmg.attest_eng || !tpmg.attest_refkey || !tpmg.attest_ool_scratch) {
+        tpmg.attest_mon = NULL;
+        tpmg.attest_eng = NULL;
+        tpmg.attest_refkey = NULL;
+        tpmg.attest_ool_scratch = NULL;
+        return;
+    }
+    /* Provision Locality-3 P-256 AK once an EL2 SEP channel is attached; fail closed otherwise. */
+    if (tpmg_eng_ops.sep_oska_exec &&
+        attest_engine_init(tpmg.attest_eng, &tpmg_eng_ops, NULL, tpmg.backend_ok) != 0)
+        attest_engine_init(tpmg.attest_eng, &tpmg_eng_ops, NULL, false);
+    tpmg.attest_eng->ool_scratch = tpmg.attest_ool_scratch;
+    tpmg.attest_eng->ool_scratch_cap = 4096U;
+    if (tpmg.attest_eng->ak_ready)
+        tpmg_backend_protect_handle(tpmg.attest_eng->ak_handle);
+
+    u64 seed = mrs(CNTPCT_EL0) ^ ((u64)tpmg.seed[0] << 32) ^ ((u64)tpmg.seed[1] << 40);
+    if (attest_monitor_init(tpmg.attest_mon, (u64)tpmg.attest_bounce, tpmg.attest_bounce,
+                            mrs(CNTFRQ_EL0), seed, &tpmg_attest_ops, NULL)) {
+        tpmg.attest_mon = NULL;
+        return;
+    }
+    printf("TPMG-ATTEST: v1 bounce=0x%lx ak=%d sep=%d\n", (u64)tpmg.attest_bounce,
+           tpmg.attest_eng->ak_ready ? 1 : 0, tpmg.attest_eng->sep_ready ? 1 : 0);
+    if (tpmg.attest_eng->ak_ready) {
+        printf("TPMG-ATTEST: ak_handle=0x%x ak_spki=", tpmg.attest_eng->ak_handle);
+        for (size_t i = 0; i < ATTEST_AK_SPKI_LEN; i++)
+            printf("%02x", tpmg.attest_eng->ak_spki[i]);
+        printf("\n");
+    }
+}
 
 static int tpmg_build_stage2(void)
 {
@@ -2396,7 +3498,8 @@ static int tpmg_build_stage2(void)
         hv_unmap(tpmg.carve_base, TPMG_CARVE_SIZE)) /* tables are allocated as this runs */
         return -1;
 
-    if (hv_map_hook(TPM_GUEST_TIS_BASE, tpmg_tis_hook, ALIGN_UP(TPMG_TIS_SIZE, SZ_16K)))
+    u64 tis_base = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
+    if (hv_map_hook(tis_base, tpmg_tis_hook, ALIGN_UP(TPMG_TIS_SIZE, SZ_16K)))
         return -1;
 
 #ifdef TPMG_LINUX_DIAG
@@ -2428,8 +3531,14 @@ static int tpmg_build_stage2(void)
     }
     printf("TPMG: stage 2 identity [0, 0x%lx) less aura [0x%lx, 0x%lx) and [0x%lx, 0x%lx); TIS "
            "at 0x%lx; %d RVBAR pages filtered\n",
-           ipa_end, img, img_end, tpmg.carve_base, tpmg.carve_base + TPMG_CARVE_SIZE,
-           TPM_GUEST_TIS_BASE, npages);
+           ipa_end, img, img_end, tpmg.carve_base, tpmg.carve_base + TPMG_CARVE_SIZE, tis_base,
+           npages);
+    tpmg_sep_gate_setup(img, img_end - img);
+    if (tpmg.attest_eng && tpmg.sep_shadow) {
+        tpmg.attest_eng->ool_scratch = tpmg.sep_shadow;
+        tpmg.attest_eng->ool_scratch_cap = SZ_16K;
+    }
+    tpmg_dma_guards_setup();
 
 #ifdef TPMG_DC_CONSOLE
     /* The KIS console channel stays mapped to the guest: on the J413 it is Linux's ttyDC0
@@ -2519,6 +3628,23 @@ bool tpmg_s2_abort(u64 *regs, bool instruction)
 #endif
 
     if (!instruction && !aura) {
+        /*
+         * Guest cache maintenance (DC CVAC / DC CIVAC / DC CVAU) on a Stage-2 hooked page
+         * (e.g. GPU UAT TTBAT / pagetables) sets ESR.CM=1 with WnR=1 and is not a load/store.
+         * Clean+invalidate the cache line safely on hooked guest RAM and advance ELR.
+         */
+        if (esr & ESR_ISS_DABORT_CM) {
+            u64 pte = hv_pt_walk(ipa);
+            if (pte && !(pte & PTE_VALID)) {
+                if (ram_base && mem_size_actual && ipa >= ram_base &&
+                    ipa < ram_base + mem_size_actual) {
+                    dc_civac_range((void *)ALIGN_DOWN(ipa, 64), 64);
+                    sysop("dsb sy");
+                }
+                msr(ELR_EL2, elr + 4);
+                return true;
+            }
+        }
         struct exc_info ctx;
         tpmg_fill_ctx(&ctx, regs);
         if (hv_handle_dabort(&ctx)) {
@@ -2886,12 +4012,12 @@ static void tpmg_cpu_park(int cpu)
                         u32 h = tpmg_diag_ring_head;
                         for (u32 k = 0; k < 16; k++) {
                             u32 idx = (h - 16 + k) & 15;
-                            u64 rms = tpmg_diag_ring[idx].ts >= tpmg_diag_linux_t0
-                                          ? (tpmg_diag_ring[idx].ts - tpmg_diag_linux_t0) /
-                                                (freq / 1000)
-                                          : 0;
-                            printf("  RING[%u] +%lums c%d esr=%lx elr=%lx spsr=%lx far=%lx\n",
-                                   k, rms, tpmg_diag_ring[idx].cpu, tpmg_diag_ring[idx].esr,
+                            u64 rms =
+                                tpmg_diag_ring[idx].ts >= tpmg_diag_linux_t0
+                                    ? (tpmg_diag_ring[idx].ts - tpmg_diag_linux_t0) / (freq / 1000)
+                                    : 0;
+                            printf("  RING[%u] +%lums c%d esr=%lx elr=%lx spsr=%lx far=%lx\n", k,
+                                   rms, tpmg_diag_ring[idx].cpu, tpmg_diag_ring[idx].esr,
                                    tpmg_diag_ring[idx].elr, tpmg_diag_ring[idx].spsr,
                                    tpmg_diag_ring[idx].far);
                         }
@@ -3026,6 +4152,8 @@ static s64 tpmg_psci_features(u64 fn)
     }
 }
 
+extern void tpmg_wfi_el2(u64 hcr_wfi, u64 hcr_orig);
+
 static void tpmg_safe_wfi(void)
 {
     if (cpu_features && cpu_features->apple_sysregs_unlocked)
@@ -3033,14 +4161,9 @@ static void tpmg_safe_wfi(void)
                  CYC_OVRD_FIQ_MODE_MASK | CYC_OVRD_IRQ_MODE_MASK | CYC_OVRD_WFI_MODE_MASK |
                      CYC_OVRD_DISABLE_WFI_RET,
                  CYC_OVRD_FIQ_MODE(0) | CYC_OVRD_IRQ_MODE(0) | CYC_OVRD_WFI_MODE(2));
-    /* Route IRQ/FIQ to EL2 (masked by PSTATE.IF) for the WFI so any guest interrupt wakes it. */
+    /* Route IRQ/FIQ to EL2 (masked by PSTATE.IF) across M4+ GPR-clearing WFI via EL2 stack. */
     u64 hcr = mrs(HCR_EL2);
-    msr(HCR_EL2, hcr | HCR_IMO | HCR_FMO);
-    sysop("isb");
-    sysop("dsb sy");
-    sysop("wfi");
-    msr(HCR_EL2, hcr);
-    sysop("isb");
+    tpmg_wfi_el2(hcr | HCR_IMO | HCR_FMO, hcr);
 }
 
 bool tpmg_handle_wfi(void)
@@ -3065,6 +4188,26 @@ bool tpmg_psci_smc(u64 *regs)
         regs[3] = (u32)regs[3];
     }
     msr(ELR_EL2, mrs(ELR_EL2) + 4);
+
+    if (regs[0] >= ATTEST_SMC_INFO && regs[0] <= ATTEST_SMC_CLOSE) {
+        spin_lock(&tpmg_attest_lock);
+        if (tpmg.attest_mon) {
+            if (tpmg.attest_bounce) {
+                dc_civac_range(tpmg.attest_bounce, ATTEST_PAGE_SIZE);
+                sysop("dsb sy");
+            }
+            attest_monitor_call(tpmg.attest_mon, regs);
+            if (tpmg.attest_bounce) {
+                dc_civac_range(tpmg.attest_bounce, ATTEST_PAGE_SIZE);
+                sysop("dsb sy");
+            }
+        } else {
+            regs[0] = (u64)ATTEST_ST_PREREQ;
+            regs[1] = regs[2] = regs[3] = 0;
+        }
+        spin_unlock(&tpmg_attest_lock);
+        return true;
+    }
 
     switch (fn) {
         case PSCI_VERSION:
@@ -3458,8 +4601,9 @@ static void tpmg_sample_stop(u64 *regs, const char *why)
         memcpy(tpmg.handoff_dt, sp.dt, fdt_totalsize(sp.dt));
         dt = tpmg.handoff_dt;
     }
-    HANDOFF_MARK("TPMG-SAMPLE: handing off to pristine U-Boot at %p, tree %p, at EL2 as production\n",
-                 tpmg.os_entry, dt);
+    HANDOFF_MARK(
+        "TPMG-SAMPLE: handing off to pristine U-Boot at %p, tree %p, at EL2 as production\n",
+        tpmg.os_entry, dt);
     __real_mmu_shutdown(); /* cleans the caches: the copies reach DRAM */
     HANDOFF_MARK("TPMG-SAMPLE: MMU off, caches clean; jumping to U-Boot at %p\n", tpmg.os_entry);
     sysop("ic iallu");
@@ -3561,9 +4705,10 @@ static void tpmg_dryrun_handoff(void)
     tpmg_crumb(CP_ENTER);
     tpmg.handoff = false;
     tpmg.arena = false;
-    HANDOFF_MARK("TPMG: DRYRUN: tree %p (%u bytes), U-Boot %p; HCR 0x%lx SCTLR_EL2 0x%lx DAIF 0x%lx; "
-                 "MMU off next\n",
-                 dt, fdt_totalsize(dt), tpmg.os_entry, mrs(HCR_EL2), mrs(SCTLR_EL1), mrs(DAIF));
+    HANDOFF_MARK(
+        "TPMG: DRYRUN: tree %p (%u bytes), U-Boot %p; HCR 0x%lx SCTLR_EL2 0x%lx DAIF 0x%lx; "
+        "MMU off next\n",
+        dt, fdt_totalsize(dt), tpmg.os_entry, mrs(HCR_EL2), mrs(SCTLR_EL1), mrs(DAIF));
     __real_mmu_shutdown();
     HANDOFF_MARK("TPMG: DRYRUN: MMU off, caches clean; jumping to U-Boot at %p\n", tpmg.os_entry);
     tpmg.os_entry((u64)dt, 0, 0, 0, 0);
@@ -3587,7 +4732,7 @@ static u64 tpmg_boot_entry(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 #endif
     printf("TPMG: aura %s stays at EL2; next stage %p, tree %p\n", aura_version, tpmg.os_entry,
            tpmg.os_dt);
-    if (!tpmg_tis_window_free())
+    if (!tpmg_select_tis_base())
         tpmg_fail("the TIS window is not free on this Mac");
     tpmg_crumb(CP_TIS_FREE);
 
@@ -3615,6 +4760,7 @@ static u64 tpmg_boot_entry(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 
     tpmg_start_tpm();
     tpmg_crumb(CP_TPM_STARTED);
+    tpmg_attest_setup();
     if (tpmg_build_stage2())
         tpmg_fail("could not build the stage 2");
     tpmg_crumb(CP_STAGE2);
