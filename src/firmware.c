@@ -419,8 +419,7 @@ static const struct gfx_fw_image gfx_fw_images[] = {
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
     /*
      * T6002 (M1 Ultra, G13X): the headerless armfw_g13x images iBoot loads on macOS 27.2
-     * (26B123/26B131). Identified from the IPSW (same image family proven on T6000/J316s);
-     * dual-die T6002 handoff remains refused until multi-die 27.2 setup is wired.
+     * (26B123/26B131). Identified from the IPSW (same image family proven on T6000/J316s).
      */
     {T6002, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
     {T6002, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
@@ -441,8 +440,7 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     {T6021, V27_2, "g14c 27.2 b000", {0}, 0, 0, 0x5c000, false, "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"},
     /*
      * T6022 (M2 Ultra, G14D): the headerless armfw_g14d images iBoot loads on macOS 27.2
-     * (26B123/26B131). Identified from the IPSW; dual-die handoff remains disabled until
-     * multi-die 27.2 setup is wired.
+     * (26B123/26B131). Identified from the IPSW; handed off via g14d_target.
      */
     {T6022, V27_2, "g14d 27.2 a000", {0}, 0, 0, 0x5c000, false, "5AA73472-544A-385C-B001-B3646635DBD6"},
     {T6022, V27_2, "g14d 27.2 b000", {0}, 0, 0, 0x5c000, false, "120B9BD3-E792-31A2-A308-CB83A79A523C"},
