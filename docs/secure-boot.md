@@ -180,11 +180,11 @@ verified can write anything here.
 
 ### Fitting the Stage 2 diagnostic strings
 
-An ESP Stage 2 build can add `PACK_LOGS=1` to reduce space below the DCP log
-buffer. The option is off by default. Keep the same linker assertions and check
-the resulting image with `python3 tools/stage1_room.py build/aura-raw.elf`.
-Changing this setting changes the image. Sign and measure the exact build
-selected for deployment.
+An ESP Stage 2 build enables `PACK_LOGS=1` by default to reduce space below
+the DCP log buffer; pass `PACK_LOGS=0` to disable it. Keep the same linker
+assertions and check the resulting image with
+`python3 tools/stage1_room.py build/aura-raw.elf`. Changing this setting
+changes the image. Sign and measure the exact build selected for deployment.
 
 The compiler checks the original calls before preprocessing. A build step
 collects direct `debug_printf` calls with ordinary ASCII literals and packs

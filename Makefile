@@ -81,6 +81,9 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
+ifeq ($(ESP_STAGE2),1)
+PACK_LOGS ?= 1
+endif
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS
 endif
