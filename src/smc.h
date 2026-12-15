@@ -48,6 +48,8 @@ smc_dev_t *smc_init_timed(u32 timeout_usec);
 /* Adopt an already-running SMC session with bounded init and command waits (timeout_usec != 0). */
 smc_dev_t *smc_init_adopt_timed(u32 timeout_usec);
 void smc_shutdown(smc_dev_t *smc);
+/* Release host SMC handle without quiescing RTKit (keeps a guest's SMC session awake). */
+void smc_detach(smc_dev_t *smc);
 /* Bound every later command's wait for its answer (0: wait as long as it takes, the default). */
 void smc_set_timeout(smc_dev_t *smc, u32 usec);
 
