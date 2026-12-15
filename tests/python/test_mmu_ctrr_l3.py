@@ -324,8 +324,11 @@ def harness_source(tail=HARNESS_TAIL):
         function(ctxr, "ctxr_range"),
         # the table geometry and descriptor tests
         between(memory, "#define VADDR_L3_INDEX_BITS", "/*\n * aura supports 4K and 16K paging"),
-        # The publisher, descriptor writer, table builder, CTRR ranges and public mapping API.
+        # The publisher, descriptor writer, table builder, CTRR ranges and public mapping API
+        # (skipping mmu_flush_own_tlb/mmu_probe_attr which execute AArch64 AT/TLBI instructions).
         between(memory, "static u64 *mmu_pt_L0;",
+                "/*\n * Make this side's own page-table changes"),
+        between(memory, "void mmu_rm_mapping(u64 from, size_t size)",
                 "static void mmu_map_mmio(void)"),
         tail,
     ))

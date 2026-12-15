@@ -224,7 +224,7 @@ def test_c_and_python_agree_on_abi():
     proxy_c = (REPO / "src/proxy.c").read_text()
     proxy_h = (REPO / "src/proxy.h").read_text()
     hv_h = (REPO / "src/hv/windows/hv.h").read_text()
-    assert "0x4157494e00017fffULL" in proxy_c
+    assert "0x4157494e0001ffffULL" in proxy_c
     assert CAPS2_T8152 == windows.CAPS2_MAGIC | windows.T8152_RULES
     assert "P_HV_WINDOWS_GUEST_RAM = 0xc8c" in proxy_h
     assert "HV_WINDOWS_T8152_FAST_IPI BIT(16)" in hv_h and windows.CONFIG_T8152_FAST_IPI == 1 << 16

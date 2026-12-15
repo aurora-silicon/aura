@@ -105,7 +105,6 @@ static char *display_afk_var(void) { return NULL; }
 #endif
 typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
 static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
-static int chip_id;
 /* secboot.c: no image trailer, nothing enforced */
 static int secboot_check_chainload(void *data, size_t *size, char **vars, size_t *var_cnt,
                                    size_t var_capacity)

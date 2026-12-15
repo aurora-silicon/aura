@@ -164,7 +164,7 @@ def test_tid3_space_answered_on_t8152():
 
 def test_capability_bit_15():
     proxy_c = (REPO / "src/proxy.c").read_text()
-    assert "reply->retval = 0x4157494e00017fffULL;" in proxy_c
+    assert "reply->retval = 0x4157494e0001ffffULL;" in proxy_c
     assert "HV_WINDOWS_CAPS2_T8152_GIC_TRAPALL" in proxy_c
     import sys
     sys.path.insert(0, str(REPO / "proxyclient"))

@@ -583,7 +583,11 @@ def plan_profile(filename):
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
-        pcie = {(0x6031, "Mac15,9"): "j516c-v1", (0x6030, "Mac15,6"): "j514s-v1", (0x6000, "MacBookPro18,1"): "j316s-v1"}.get((chip, model), pcie)
+        pcie = {
+            (0x6031, "Mac15,9"): "j516c-v1",
+            (0x6030, "Mac15,6"): "j514s-v1",
+            (0x6000, "MacBookPro18,1"): "j316s-v1",
+        }.get((chip, model), pcie)
     require(pcie in ("disabled", "j516c-v1", "j514s-v1", "j316s-v1"), "unsupported PCIe handoff profile")
     require(pcie != "j516c-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
@@ -1278,12 +1282,12 @@ class HardwareSession:
         self.hv.windows_serial = plan.serial
         self.hv.windows_serial_recorder = self.serial_capture
         self.hv.windows_xfer = plan.xfer is not None
-        prepare_j516c_pcie_power(self.hv)
         self.hv.windows_guest_ram = guest_ram
         self.hv.windows_ipi = getattr(plan, "ipi", "poll")
         self.hv.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
         self.hv.windows_wfi = getattr(plan, "wfi", "poll")
         self.hv.windows_nested_el2 = getattr(plan, "nested_el2", False)
+        prepare_j516c_pcie_power(self.hv)
         prepare_j316s_pcie_power(self.hv)
         self.hv.init()
         self.hv.set_logfile(self.iface.tty_log)
@@ -1384,8 +1388,9 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
             need_caps2 = plan.chip_id == T8152_CHIP or nested_el2 or gic_cpuif != "carrier"
             validate_capabilities(caps, plan.framebuffer, plan.guest_compatibility, plan.n1,
                                   bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
-                                  xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
-                                  tso=plan.tso, t8152=plan.chip_id == T8152_CHIP,
+                                  xfer=plan.xfer is not None,
+                                  ecpu_boot_state=plan.ecpu_boot_state, tso=plan.tso,
+                                  t8152=plan.chip_id == T8152_CHIP,
                                   ipi=getattr(plan, "ipi", "poll"),
                                   gic_cpuif=gic_cpuif,
                                   caps2=(session.capabilities2()

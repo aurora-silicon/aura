@@ -243,6 +243,11 @@ void iodev_unlock(iodev_id_t id)
     iodev_drop(id);
 }
 
+void iodev_console_must_deliver(u32 ms)
+{
+    __atomic_store_n(&con_must_until, ms ? timeout_calculate(ms * 1000) : 0, __ATOMIC_RELEASE);
+}
+
 #ifdef SPTM_VIRT
 static int console_nolock[MAX_CPUS];
 
@@ -262,10 +267,6 @@ void iodev_console_leave_nolock(void)
         console_nolock[cpu]--;
 }
 #endif
-void iodev_console_must_deliver(u32 ms)
-{
-    __atomic_store_n(&con_must_until, ms ? timeout_calculate(ms * 1000) : 0, __ATOMIC_RELEASE);
-}
 
 static bool con_must_deliver(void)
 {

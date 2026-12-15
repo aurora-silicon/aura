@@ -5,9 +5,8 @@ ssize_t usb_dwc3_vuart_capacity(dwc3_dev_t *dev)
     if (!dev || dev->failed || !dev->pipe[CDC_ACM_PIPE_1].ready ||
         !dev->pipe[CDC_ACM_PIPE_1].device2host)
         return -1;
-    /* ringbuffer_get_free() counts the slot reserved to distinguish empty/full. */
-    size_t free = ringbuffer_get_free(dev->pipe[CDC_ACM_PIPE_1].device2host);
-    return free ? (ssize_t)(free - 1) : 0;
+    /* ringbuffer_get_free() already excludes the slot reserved for empty/full. */
+    return (ssize_t)ringbuffer_get_free(dev->pipe[CDC_ACM_PIPE_1].device2host);
 }
 
 size_t usb_dwc3_vuart_write(dwc3_dev_t *dev, const void *buf, size_t count)
@@ -46,9 +45,9 @@ size_t usb_dwc3_console_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const voi
     if (!dev || dev->failed || !dev->pipe[pipe].ready || !dev->pipe[pipe].device2host)
         return 0;
     ringbuffer_t *device2host = dev->pipe[pipe].device2host;
-    /* ringbuffer_get_free() counts the slot reserved to distinguish empty/full. */
+    /* ringbuffer_get_free() already excludes the slot reserved for empty/full. */
     size_t free = ringbuffer_get_free(device2host);
-    size_t take = min(count, free ? free - 1 : 0);
+    size_t take = min(count, free);
     size_t wrote = take ? ringbuffer_write(buf, take, device2host) : 0;
     usb_dwc3_cdc_start_bulk_in_xfer(dev, dev->pipe[pipe].ep_in);
     return wrote;

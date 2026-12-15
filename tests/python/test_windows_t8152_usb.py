@@ -810,7 +810,8 @@ def test_alias_ownership_follows_attach(tmp_path):
     (tmp_path / "types.h").write_text("#pragma once\n#include <stdbool.h>\n#include <stddef.h>\n"
                                       "#include <stdint.h>\ntypedef uint32_t u32;\n"
                                       "typedef unsigned long u64;\n")
-    (tmp_path / "soc.h").write_text('#pragma once\n#include "types.h"\n#define T8142 0x8142\n'
+    (tmp_path / "soc.h").write_text('#pragma once\n#include "types.h"\n#define T6031 0x6031\n'
+                                    "#define T6034 0x6034\n#define T8142 0x8142\n"
                                     "#define T8152 0x8152\nextern u32 chip_id;\n")
     (tmp_path / "utils.h").write_text('#pragma once\n#include "types.h"\n'
                                       "#define BIT(x) (1UL << (x))\n"

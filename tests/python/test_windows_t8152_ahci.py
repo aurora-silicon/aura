@@ -339,7 +339,7 @@ def test_contract_constants_agree():
     proxy_c = (REPO / "src/proxy.c").read_text()
     proxy_h = (REPO / "src/proxy.h").read_text()
     proxy_py = (REPO / "proxyclient/aura/proxy.py").read_text()
-    assert "reply->retval = 0x4157494e00017fffULL;" in proxy_c
+    assert "reply->retval = 0x4157494e0001ffffULL;" in proxy_c
     assert "P_HV_WINDOWS_CAPS2 = 0xc8d," in proxy_h and "P_HV_WINDOWS_AHCI = 0xc8e," in proxy_h
     assert "P_HV_WINDOWS_CAPS2 = 0xc8d" in proxy_py and "P_HV_WINDOWS_AHCI = 0xc8e" in proxy_py
     assert "HV_WINDOWS_CAPS2_MAGIC | HV_WINDOWS_CAPS2_AHCI" in proxy_c

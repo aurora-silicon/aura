@@ -35,6 +35,8 @@ typedef unsigned long u64;
 #pragma once
 #include "types.h"
 #include <stdio.h>
+#define T8152 0x8152
+extern u32 chip_id, board_id;
 u32 read32(u64 addr);
 void write32(u64 addr, u32 val);
 u32 mask32(u64 addr, u32 clear, u32 set);
@@ -84,6 +86,7 @@ HARNESS = r'''
 #include "utils.h"
 
 void *adt = (void *)1;
+u32 chip_id = T8152, board_id = 0x24;
 
 /* Sparse MMIO: unset addresses read as 0; every access is counted. */
 #define NREG 512

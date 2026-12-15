@@ -187,16 +187,20 @@ def test_console_never_waits_and_counts_drops(tmp_path):
     cc = shutil.which("clang")
     if cc is None:
         pytest.skip("no host clang")
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build/build_cfg.h").write_text("#pragma once\n")
     for name, text in STUBS.items():
-        (tmp_path / name).write_text(text)
+        (src / name).write_text(text)
     # Copied next to the stubs so its quoted includes resolve to them, not to src/.
-    shutil.copy(SRC / "iodev.c", tmp_path / "iodev.c")
-    shutil.copy(SRC / "iodev.h", tmp_path / "iodev.h")
-    (tmp_path / "host.c").write_text(HOST)
+    shutil.copy(SRC / "iodev.c", src / "iodev.c")
+    shutil.copy(SRC / "iodev.h", src / "iodev.h")
+    (src / "host.c").write_text(HOST)
     exe = tmp_path / "console"
     subprocess.run([cc, "-std=gnu11", "-Wall", "-Wno-unused-function", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                    str(tmp_path / "iodev.c"), str(tmp_path / "host.c"), "-o", str(exe)],
+                    str(src / "iodev.c"), str(src / "host.c"), "-o", str(exe)],
                    check=True, cwd=tmp_path)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert "CONSOLE OK" in out

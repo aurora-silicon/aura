@@ -65,6 +65,17 @@ static bool hv_windows_mtp_stop(void) {
     return !mtp_fail;
 }
 static void hv_windows_quarantine(void) { ++quarantined; hv_shutdown_failed = true; }
+static void hv_report_tlbi_traps(void) {}
+static void iodev_console_must_deliver(u32 ms) { (void)ms; }
+static bool hv_fatal_armed;
+static void hv_ahci_guest_exited(int status) { (void)status; }
+static void hv_input_guest_exited(int status) { (void)status; }
+static void hv_scanout_guest_exited(int status) { (void)status; }
+#define mrs(reg) 0ULL
+static void hv_windows_fatal_report(u64 *regs, const char *why, u64 par, const char *par_when)
+{
+    (void)regs; (void)why; (void)par; (void)par_when;
+}
 #include "production_abort.inc"
 
 static void reset_state(void) {

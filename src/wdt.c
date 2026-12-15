@@ -145,11 +145,6 @@ void wdt_reboot(void)
     if (!wdt_base)
         return;
 
-    if (wdt_reconfig) {
-        wdt_arm_wd2(wdt_base, wdt_reconfig, 0x100000);
-        return;
-    }
-
     if (chip_id == T8152) {
         /*
          * J804: P_REBOOT of the installed Stage 1 (the sequence below) did not reset the M6
@@ -160,6 +155,11 @@ void wdt_reboot(void)
         write32(wdt_base + WDT_CTL, 4);
         write32(wdt_base + WDT_ALARM, 0);
         write32(wdt_base + WDT_COUNT, 0);
+        return;
+    }
+
+    if (wdt_reconfig) {
+        wdt_arm_wd2(wdt_base, wdt_reconfig, 0x100000);
         return;
     }
 

@@ -140,11 +140,11 @@ struct rtkit_dev {
     u32 rx_count;
     /* Started warm: the firmware keeps the buffers an earlier owner gave it. */
     bool inherited;
+
     /* The negotiated session, for a later owner (rtkit_get_live_state()). */
     u32 version;
     u32 epmap[8];
     bool have_epmap;
-
     /* Last message the mailbox delivered, for the report of a wait that drags on. */
     struct asc_message last_rx;
 #ifdef AURA_WINDOWS
@@ -936,7 +936,6 @@ fail:
     return false;
 }
 #endif
-
 static void rtkit_crashed(rtkit_dev_t *rtk)
 {
     const u8 *base = rtk->crashlog_bfr.bfr;
@@ -1499,6 +1498,10 @@ bool rtkit_boot(rtkit_dev_t *rtk)
  */
 bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec)
 {
+#ifdef AURA_WINDOWS
+    if (rtk->windows_mode)
+        return false; /* Explicit mode requires one bounded boot attempt. */
+#endif
     if (!iop_timeout_usec) {
         rtkit_printf("bounded boot requires a nonzero timeout\n");
         return false;

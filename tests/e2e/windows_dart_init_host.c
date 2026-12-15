@@ -23,10 +23,11 @@ typedef uint64_t u64;
 #define DART_T8110_ENABLE_STREAMS 12
 #define DART_TCR(dart) 16
 #define DART_TTBR(dart, i) (32 + 4 * (i))
+#define DART_T8110_TCR_FOUR_LEVEL BIT(2)
 enum dart_type_t { DART_T8020, DART_T8110, DART_T6000, DART_GEN3 };
 struct params { unsigned sid_count; int ttbr_count; u32 ttbr_valid; u64 ttbr_addr;
     unsigned ttbr_shift; u32 tcr_enabled; void (*tlb_invalidate)(void *); };
-typedef struct { uintptr_t regs; u8 device; enum dart_type_t type; bool keep, locked;
+typedef struct { uintptr_t regs; u8 device; enum dart_type_t type; bool keep, locked, three_tables;
     const struct params *params; u64 *l1[4]; } dart_dev_t;
 static void *allocated[5];
 static unsigned allocations, fail_at, frees, writes, tlbis;

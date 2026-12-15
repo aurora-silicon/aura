@@ -45,6 +45,11 @@ typedef struct {
 #define DECLARE_SPINLOCK(n) spinlock_t n = SPINLOCK_INIT
 
 static _Thread_local s64 my_id = -1;
+void hv_logstrip_host_write(const void *buf, size_t len)
+{
+    (void)buf;
+    (void)len;
+}
 static s64 smp_id(void)
 {
     return my_id;

@@ -49,9 +49,11 @@ def test_one_predicate_names_the_absent_pmuv3_chips():
     assert "return chip_id == T8142 || chip_id == T8152;" in body
     conf = function_body(hv, "int hv_windows_configure(u64 flags)")
     assert "if ((flags & HV_WINDOWS_GUEST_COMPAT) && !hv_absent_pmuv3())" in conf
-    # MTP stays a J813 feature.
-    assert ("if ((flags & (HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ)) && (chip_id != T8142 || "
-            "board_id != 0x24))") in conf
+    # MTP and CPUFREQ stay refused on T8152 (admitted only on J813 and J516c).
+    assert ("if ((flags & HV_WINDOWS_CPUFREQ) &&\n"
+            "        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))") in conf
+    assert ("if ((flags & HV_WINDOWS_MTP) &&\n"
+            "        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))") in conf
 
 
 @pytest.mark.parametrize("signature", [

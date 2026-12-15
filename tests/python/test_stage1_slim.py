@@ -43,7 +43,7 @@ def test_makefile_stage1_object_partition():
         "build/hv/hv.o",
         "build/dapf.o",
         "build/cpufreq.o",
-        "build/j873.o",
+        "build/t8152_board.o",
         "build/gxf.o",
         "build/gxf_asm.o",
         "build/minilzlib/lzmadec.o",

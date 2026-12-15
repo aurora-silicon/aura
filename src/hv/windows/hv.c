@@ -661,19 +661,16 @@ static void hv_windows_enable_tso(void)
         return;
     }
 
-    u64 before = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+    u64 before = hv_guest_actlr_read();
     u64 target = before | ACTLR_EL1_EnTSO;
 
     if (target != before) {
-        if (cpu_features->actlr_el2)
-            msr(SYS_ACTLR_EL12, target);
-        else
-            msr(SYS_IMP_APL_ACTLR_EL12, target);
+        hv_guest_actlr_write(target);
         sysop("dsb sy");
         sysop("isb");
     }
 
-    u64 after = cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+    u64 after = hv_guest_actlr_read();
     if (after & ACTLR_EL1_EnTSO) {
         printf("HV: TSO enabled (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx)\n", aidr, before, after);
     } else {
@@ -803,8 +800,7 @@ static void hv_windows_log_boot_ctxr(void)
     if (hv_soc_caps_get()->log_tso_boot_sysregs) {
         u64 aidr = mrs(AIDR_EL1);
         u64 actlr_el2 = mrs(ACTLR_EL2);
-        u64 actlr_el12 =
-            cpu_features->actlr_el2 ? mrs(SYS_ACTLR_EL12) : mrs(SYS_IMP_APL_ACTLR_EL12);
+        u64 actlr_el12 = hv_guest_actlr_read();
         u64 hacr = 0;
         int before = exc_count;
         enum exc_guard_t saved = exc_guard;

@@ -733,7 +733,10 @@ dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t
     return dart;
 
 error:
-    /* Roots already written to a TTBR stay published, so they are not freed. */
+    for (int i = 0; i < dart->params->ttbr_count; i++) {
+        if (allocated_roots & BIT(i))
+            free(dart->l1[i]);
+    }
     free(dart);
     return NULL;
 }

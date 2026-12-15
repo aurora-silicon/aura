@@ -38,6 +38,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define BIT(x) (1u << (x))
 #define T8140 0x8140
+#define T8152 0x8152
 #define T6040 0x6040
 #define WDT_TRIAL_SECONDS 178
 #define WDT_BOOT_SECONDS 178
@@ -242,8 +243,9 @@ NOOP(aic_init) NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
 NOOP(j873_usb_prep) NOOP(j873_usb_wake_hpms) NOOP(j873_n1_power)
 NOOP(j873_sdreader_power) NOOP(j873_pcie_prep) NOOP(tps6598x_enable_debugusb)
 NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
-NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
-NOOP(stage1_log_flush)
+NOOP(usb_cdc_cleanup) NOOP(usb_t8152_handoff) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
+NOOP(j804_run_proxy) NOOP(stage1_log_flush)
+static bool j804_is_target(void) { return false; }
 
 static struct {
     void (*entry)(u64, u64, u64, u64, u64);

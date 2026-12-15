@@ -636,7 +636,8 @@ def test_gpu_alias_slots(tmp_path):
     (stubs / "types.h").write_text(
         "#pragma once\n#include <stdbool.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n"
         "typedef unsigned long u64;\n#define BIT(x) (1UL << (x))\n")
-    (stubs / "soc.h").write_text("#pragma once\n#define T8142 0x8142\n#define T8152 0x8152\n")
+    (stubs / "soc.h").write_text("#pragma once\n#define T6031 0x6031\n#define T6034 0x6034\n"
+                                 "#define T8142 0x8142\n#define T8152 0x8152\n")
     (stubs / "utils.h").write_text(
         "#pragma once\n#include <stdio.h>\n#include \"types.h\"\nextern u32 chip_id;\n"
         "#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\n")

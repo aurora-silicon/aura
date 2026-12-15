@@ -23,6 +23,7 @@ static u64 timer_windows_offset,alias_value=123,physical_value=456,clock_reads,g
 static u64 fault_pc=0x100000,model_esr=0x02000000,model_pstate=4;static u32 model_insn;
 static u32 pending=41,active=1023,ack_count,eoi_count;static u64 carrier_x18;
 static u64 el0_sync_pass,el0_sync_emul,el1_sync_pass,el1_sync_emul;
+static u64 el0_sync_pass_cpu[16],el1_sync_pass_cpu[16];
 static struct {u64 va,pa;u32 orig;} t8142_pmu_site[1024];static u32 t8142_pmu_site_count;
 static struct {u64 va,pa;u32 orig;bool refused;} t8142_undef_vec[16];static u32 t8142_undef_vec_count;
 static bool hv_windows_guest_compat_enabled(void){return compat;}

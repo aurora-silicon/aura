@@ -89,6 +89,8 @@ static int leaf(const char *name)
     return 0;
 }
 
+static int kboot_t8152_gpu_session_check(void) { return 0; }
+static void dt_set_j804_aop(void) {}
 static int dt_set_serial_number(void) { return leaf("serial"); }
 static int dt_set_display_t8152(void) { return leaf("display"); }
 static int dt_set_live_afk_t8152(void) { return leaf("afk"); }

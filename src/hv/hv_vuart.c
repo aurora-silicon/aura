@@ -272,6 +272,14 @@ void hv_map_vuart(u64 base, int irq, iodev_id_t iodev)
     vuart_tx_overruns = 0;
 #endif
     hv_map_hook(base, handle_vuart, 0x1000);
+#ifdef AURA_WINDOWS
+    /* Windows keeps its qualified secondary-CDC routing: no DockChannel mirror,
+     * no tx-only proxy fallback, and no console printf that would reach uart0 on T8152. */
+    usb_iodev_vuart_setup(iodev);
+    vuart_tx_iodev = IODEV_USB_VUART;
+    vuart_tx_only = false;
+    vuart_tx_mirror = IODEV_MAX;
+#else
     if (iodev >= IODEV_USB0 && iodev < IODEV_USB0 + USB_IODEV_COUNT) {
         usb_iodev_vuart_setup(iodev);
         vuart_tx_iodev = IODEV_USB_VUART;
@@ -282,6 +290,7 @@ void hv_map_vuart(u64 base, int irq, iodev_id_t iodev)
         vuart_tx_only = true;
         printf("HV: VUART TX mirrored to iodev %d (RX reserved for proxy)\n", iodev);
     }
+#endif
     vuart_irq = irq;
 #ifdef AURA_WINDOWS
     if (!vuart_physical_uart())

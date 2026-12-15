@@ -17,6 +17,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define BIT(x) (1u << (x))
 #define T8140 0x8140
+#define T8152 0x8152
 #define T6040 0x6040
 #define WDT_TRIAL_SECONDS 178
 #define WDT_BOOT_SECONDS 178

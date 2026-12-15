@@ -1125,39 +1125,13 @@ class HV(Reloadable):
 
     def _abort_windows_guest(self, reason, code, info):
         event = {"reason": int(reason), "code": int(code), "info": hex(info)}
-        if info:
-            try:
-                ctx = self.iface.readstruct(info, ExcInfo)
-                esr_val = int(ctx.esr)
-                ec = (esr_val >> 26) & 0x3f
-                iss = esr_val & 0x1ffffff
-                detail = {
-                    "elr": hex(ctx.elr),
-                    "esr": hex(esr_val),
-                    "ec": hex(ec),
-                    "iss": hex(iss),
-                    "far": hex(ctx.far),
-                    "spsr": hex(int(ctx.spsr)),
-                }
-                if ec == 0x18:
-                    op0 = (iss >> 20) & 3
-                    op2 = (iss >> 17) & 7
-                    op1 = (iss >> 14) & 7
-                    crn = (iss >> 10) & 0xf
-                    rt = (iss >> 5) & 0x1f
-                    crm = (iss >> 1) & 0xf
-                    rw = iss & 1
-                    detail["sysreg"] = f"{'MRS' if rw else 'MSR'} S{op0}_{op1}_C{crn}_C{crm}_{op2} x{rt}"
-                event["ctx"] = detail
-            except Exception as err:
-                event["ctx_error"] = str(err)
         if self.windows_abort_reason is None:
             self.windows_abort_reason = event
         # Bounded from here: the frame read below and the EXIT are the first requests the
         # carrier may leave unanswered.
         self._windows_bound_exit_wait()
         self.log(f"Windows guest forwarded an exception to Python: {event}")
-        if reason == START.EXCEPTION_LOWER:
+        if info and reason in (START.EXCEPTION_LOWER, START.EXCEPTION):
             self._log_windows_exc_info(info)
         self.p.exit(EXC_RET.EXIT_GUEST)
 
@@ -1273,8 +1247,20 @@ class HV(Reloadable):
             ctx = ExcInfo.parse(self.iface.readmem(info, ExcInfo.sizeof()))
             esr = int(ctx.esr.value) if hasattr(ctx.esr, "value") else int(ctx.esr)
             spsr = int(ctx.spsr.value) if hasattr(ctx.spsr, "value") else int(ctx.spsr)
+            ec = (esr >> 26) & 0x3f
+            iss = esr & 0x1ffffff
+            sysreg = ""
+            if ec == 0x18:
+                op0 = (iss >> 20) & 3
+                op2 = (iss >> 17) & 7
+                op1 = (iss >> 14) & 7
+                crn = (iss >> 10) & 0xf
+                rt = (iss >> 5) & 0x1f
+                crm = (iss >> 1) & 0xf
+                rw = iss & 1
+                sysreg = f" ({'MRS' if rw else 'MSR'} S{op0}_{op1}_C{crn}_C{crm}_{op2} x{rt})"
             self.log(f"Guest exception context: cpu {ctx.cpu_id} MPIDR {ctx.mpidr:#x} "
-                     f"ESR_EL2 {esr:#x} (EC {(esr >> 26) & 0x3f:#x} ISS {esr & 0x1ffffff:#x}) "
+                     f"ESR_EL2 {esr:#x} (EC {ec:#x} ISS {iss:#x}){sysreg} "
                      f"ELR {ctx.elr:#x} (PA {ctx.elr_phys:#x}) SPSR {spsr:#x} (M {spsr & 0xf:#x}) "
                      f"FAR {ctx.far:#x} (PA {ctx.far_phys:#x}) AFSR1 {ctx.afsr1:#x} "
                      f"SP_EL0 {ctx.sp[0]:#x} SP_EL1 {ctx.sp[1]:#x}")

@@ -177,6 +177,8 @@ static void hv_fatal_note_trap(int kind, u64 esr, u64 elr, u64 spsr, u64 far)
 {
     (void)kind; (void)esr; (void)elr; (void)spsr; (void)far;
 }
+static u32 hv_fb_paused;
+static bool hv_gic_cpuif_active(void) { return false; }
 static bool hv_fast_ipi(void) { return cpu_features->fast_ipi; }
 static void hv_fb_convert_slice(unsigned lines) { clock_now[cpu] += lines * cost_fb_line; fb_lines_converted += lines; }
 /* Pacing is exercised by tests/windows_fb_path; here every idle step is due. */

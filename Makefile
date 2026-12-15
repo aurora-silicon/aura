@@ -263,8 +263,10 @@ endif
 ifeq ($(CHAINLOADING),1)
 ifneq ($(ESP_STAGE2),1)
 ifneq ($(SPTM_VIRT),1)
+ifneq ($(WINDOWS),1)
 STAGE1_BUILD := 1
 CFG += STAGE1
+endif
 endif
 endif
 endif

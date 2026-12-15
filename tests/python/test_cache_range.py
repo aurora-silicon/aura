@@ -76,6 +76,8 @@ typedef uint32_t u32;
 #define MAIR_IDX_NORMAL 0
 #define PERM_RWX        0
 #define PERM_RX_EL0     1
+#define PERM_RW         2
+#define PERM_RX         3
 
 static u32 fake_image[0x2000] __attribute__((aligned(0x4000)));
 static char *_base = (char *)fake_image;
@@ -101,6 +103,8 @@ static void write32(u64 addr, u32 v)
 {
     memcpy((void *)(uintptr_t)addr, &v, sizeof(v));
 }
+
+static bool mmu_active(void) { return true; }
 
 static void mmu_add_mapping(u64 from, u64 to, size_t size, int attr, u64 perms)
 {

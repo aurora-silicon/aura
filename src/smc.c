@@ -387,25 +387,6 @@ int smc_adt_function_write(smc_dev_t *smc, const struct smc_adt_function *fn, u3
                     : smc_write_u32(smc, fn->key, fn->lo | level);
 }
 
-int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms)
-{
-    struct smc_adt_function fn;
-    int ret = smc_adt_function_get(path, name, &fn);
-
-    if (ret)
-        return ret;
-
-    smc_dev_t *smc = smc_init();
-    if (!smc)
-        return -1;
-    ret = smc_adt_function_write(smc, &fn, level);
-    mdelay(settle_ms);
-    smc_shutdown(smc);
-    printf("SMC: %s %s %c%c%c%c -> %u: %d\n", path, name, fn.key >> 24, fn.key >> 16, fn.key >> 8,
-           fn.key, level, ret);
-    return ret ? -1 : 0;
-}
-
 int smc_adt_function_reset(const char *path, u32 settle_ms)
 {
     struct smc_adt_function fn;
@@ -426,6 +407,7 @@ int smc_adt_function_reset(const char *path, u32 settle_ms)
            fn.key >> 8, fn.key, ret);
     return ret ? -1 : 0;
 }
+
 /*
  * Like smc_adt_function_reset(), but leaves SMC RTKit awake (no rtkit_quiesce)
  * so a guest SMC driver (Borealis AppleSmcGpio) can keep talking to endpoint 0x20.
@@ -451,6 +433,7 @@ int smc_adt_function_reset_keep_awake(const char *path, u32 settle_ms)
            fn.key >> 16, fn.key >> 8, fn.key, ret);
     return ret ? -1 : 0;
 }
+
 void smc_detach(smc_dev_t *smc)
 {
     if (!smc)
@@ -458,4 +441,24 @@ void smc_detach(smc_dev_t *smc)
     rtkit_free(smc->rtkit);
     asc_free(smc->asc);
     free(smc);
+}
+
+/* Set an ADT SMC function (pKW4/pKW8) other than function-reset to one level. */
+int smc_adt_function_set(const char *path, const char *name, u32 level, u32 settle_ms)
+{
+    struct smc_adt_function fn;
+    int ret = smc_adt_function_get(path, name, &fn);
+
+    if (ret)
+        return ret;
+
+    smc_dev_t *smc = smc_init();
+    if (!smc)
+        return -1;
+    ret = smc_adt_function_write(smc, &fn, level);
+    smc_shutdown(smc);
+    mdelay(settle_ms);
+    printf("SMC: %s %s %c%c%c%c = %u: %d\n", path, name, fn.key >> 24, fn.key >> 16, fn.key >> 8,
+           fn.key, level, ret);
+    return ret ? -1 : 0;
 }

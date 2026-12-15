@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Failure-first RTKit -> fixed DART pool -> mailbox protocol replay. */
 #include <assert.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,9 +29,11 @@ typedef int64_t s64;
 #define ALIGN_DOWN(n, a) ((n) & ~((a) - 1))
 #define SZ_16K           0x4000UL
 #define USEC_PER_SEC     1000000
+#define ARRAY_SIZE(a)    (sizeof(a) / sizeof((a)[0]))
 #define min(a, b)        ((a) < (b) ? (a) : (b))
 #define T8152            0x8152
 static u32 chip_id = 0x8142;
+static u64 ram_base, mem_size_actual;
 static void *adt;
 #define ADT_GETPROP(a, n, p, d) ((void)(a), (void)(n), (void)(p), (void)(d), -1)
 static int adt_path_offset(void *a, const char *p)
@@ -81,6 +84,17 @@ static void dc_cvac_range(void *p, size_t n)
     assert((uintptr_t)p >= (uintptr_t)pool && n <= pool_size &&
            (uintptr_t)p - (uintptr_t)pool <= pool_size - n);
     cleans++;
+}
+static void dc_civac_range(void *p, size_t n)
+{
+    (void)p;
+    (void)n;
+}
+static void dma_rmb(void)
+{
+}
+static void dma_wmb(void)
+{
 }
 static void *memalign(size_t alignment, size_t n)
 {
@@ -233,17 +247,31 @@ bool dart_unmap_checked(dart_dev_t *d, uintptr_t v, size_t n)
     dart_unmap(d, v, n);
     return true;
 }
-bool dart_has_failed(dart_dev_t *d)
-{
-    (void)d;
-    return false;
-}
 void *dart_translate(dart_dev_t *d, uintptr_t v)
 {
     (void)d;
     (void)v;
     assert(!quiet_boundary);
     return NULL;
+}
+void *dart_translate_silent(dart_dev_t *d, uintptr_t v)
+{
+    return dart_translate(d, v);
+}
+u64 dart_iova_mask(dart_dev_t *d)
+{
+    (void)d;
+    return ~0ULL;
+}
+void *dart_translate_range(dart_dev_t *d, uintptr_t v, size_t n)
+{
+    (void)n;
+    return dart_translate(d, v);
+}
+bool dart_has_failed(dart_dev_t *d)
+{
+    (void)d;
+    return false;
 }
 bool sart_add_allowed_region(sart_dev_t *s, void *p, size_t n)
 {
@@ -257,6 +285,13 @@ bool sart_remove_allowed_region(sart_dev_t *s, void *p, size_t n)
     (void)s;
     (void)p;
     (void)n;
+    return false;
+}
+bool sart_covers(sart_dev_t *s, u64 pa, size_t sz)
+{
+    (void)s;
+    (void)pa;
+    (void)sz;
     return false;
 }
 #include "../../src/rtkit.c"

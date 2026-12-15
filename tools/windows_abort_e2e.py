@@ -62,8 +62,8 @@ def main():
         host=(out/"source/proxyclient/aura/hv/__init__.py").read_text()
         method=next(n for n in ast.walk(ast.parse(host)) if isinstance(n,ast.FunctionDef) and n.name=="_abort_windows_guest")
         body=textwrap.dedent("\n".join(host.splitlines()[method.lineno-1:method.end_lineno]))
-        namespace={"EXC_RET":SimpleNamespace(EXIT_GUEST=1)};exec(compile(body,"production-host-abort","exec"),namespace)
-        events=[];obj=SimpleNamespace(windows_abort_reason=None,p=SimpleNamespace(exit=lambda code:events.append(code)),log=lambda line:None)
+        namespace={"EXC_RET":SimpleNamespace(EXIT_GUEST=1),"START":SimpleNamespace(EXCEPTION=1,EXCEPTION_LOWER=2)};exec(compile(body,"production-host-abort","exec"),namespace)
+        events=[];obj=SimpleNamespace(windows_abort_reason=None,p=SimpleNamespace(exit=lambda code:events.append(code)),log=lambda line:None,_windows_bound_exit_wait=lambda:None,_log_windows_exc_info=lambda info:None)
         abort=namespace[method.name];abort(obj,2,0,0x1000);abort(obj,3,3,0x2000)
         assert events==[1,1]
         expected={"reason":3,"code":3,"info":"0x2000"} if args.expect_unfixed else {"reason":2,"code":0,"info":"0x1000"}

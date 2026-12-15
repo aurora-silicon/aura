@@ -67,8 +67,8 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8142 && chip_id != T8152 && chip_id != T6030 && chip_id != T6031 &&
-         chip_id != T6034))
+        (chip_id != T8142 && chip_id != T8152 && chip_id != T6030 &&
+         chip_id != T6031 && chip_id != T6034))
         return;
 
     hv_vgic_aic_armed = true;

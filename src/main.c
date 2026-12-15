@@ -498,6 +498,7 @@ static void j804_run_proxy(void)
      * domains (MTP_CPU/SRAM/...), which iBoot leaves off. */
     if (pmgr_init())
         printf("J804: pmgr init failed\n");
+#ifndef STAGE1
     /* Left-rear (usb-drd1) and right (usb-drd3) USB-C ports as USB2 hosts, as j873_usb_prep()
      * does for J873; Linux describes them as DWC3 hosts. */
     j804_usb_prep();
@@ -506,6 +507,7 @@ static void j804_run_proxy(void)
     j873_n1_power();
     j804_sdreader_power();
     j873_pcie_prep();
+#endif
     printf("Initialization complete.\n");
     /*
      * An appended payload boots directly, as on J873g. Under CHAINLOADING a Stage 1 also

@@ -92,24 +92,53 @@ static void model_sysop(const char *op)
     }
 }
 #define sysop(op) model_sysop(op)
-static int adt_path_offset_trace(const void *d, const char *s, int *p)
+static int adt_path_offset(const void *d, const char *s)
 {
     (void)d;
     (void)s;
-    p[0] = 1;
     return 1;
 }
+static int adt_path_offset_trace(const void *d, const char *s, int *p)
+{
+    (void)d;
+    p[0] = !strcmp(s, "/arm-io/gpio0") ? 2 : 1;
+    return p[0];
+}
+static int adt_getprop_copy(const void *d, int node, const char *k, void *out, size_t len)
+{
+    (void)d;
+    (void)node;
+    if (!strcmp(k, "function-perst") && len == 16) {
+        u32 v[4] = {0x42, 0x4750494f, 0xc0, 0};
+        memcpy(out, v, sizeof(v));
+        return 16;
+    }
+    if (!strcmp(k, "AAPL,phandle") && len == 4) {
+        u32 v = 0x42;
+        memcpy(out, &v, sizeof(v));
+        return 4;
+    }
+    return -1;
+}
+#define ADT_GETPROP(d, n, k, out) adt_getprop_copy((d), (n), (k), (out), sizeof(*(out)))
 static int adt_get_reg(const void *d, int *p, const char *k, int i, u64 *a, u64 *z)
 {
     (void)d;
-    (void)p;
     (void)k;
-    (void)z;
+    if (p[0] == 2) {
+        assert(i == 0);
+        *a = 0x39a000000ULL;
+        if (z)
+            *z = 0x1000;
+        return 0;
+    }
     const u64 addr[] = {0x1cb0000000, 0x48c000000, 0x48f000000, 0x48f020000,
                         0x48f040000,  0x48e000000, 0,           0,
                         0x488028000,  0,           0x48f010000};
     assert(i >= 0 && i < 11);
     *a = addr[i];
+    if (z)
+        *z = 0x10000;
     return 0;
 }
 static int pmgr_adt_power_enable(const char *p)
@@ -141,14 +170,37 @@ static int tunables_apply_local_addr(const char *p, const char *k, u64 a)
 typedef struct {
     int unused;
 } smc_dev_t;
+struct smc_adt_function {
+    u32 key;
+    u32 lo;
+    u32 hi;
+    bool wide;
+};
 static smc_dev_t smc;
+static int smc_adt_function_get(const char *path, const char *prop, struct smc_adt_function *fn)
+{
+    (void)path;
+    (void)prop;
+    fn->key = 0x67503133; /* 'gP13' */
+    fn->lo = 0x800000;
+    fn->hi = 0;
+    fn->wide = false;
+    return 0;
+}
+static int smc_adt_function_write(smc_dev_t *s, const struct smc_adt_function *fn, u32 level)
+{
+    assert(s == &smc && !prefix);
+    resets++;
+    printf("smc write %x %x\n", fn->key, fn->lo | level);
+    return 0;
+}
 static smc_dev_t *smc_init(void)
 {
     assert(!prefix);
     puts("smc init");
     return &smc;
 }
-static int smc_write_u32(smc_dev_t *s, u32 k, u32 v)
+static __attribute__((unused)) int smc_write_u32(smc_dev_t *s, u32 k, u32 v)
 {
     assert(s == &smc && !prefix);
     resets++;

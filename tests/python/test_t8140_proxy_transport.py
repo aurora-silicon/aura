@@ -46,6 +46,7 @@ static u64 now_ms = 10;
 static bool aura_debug_enabled(void) { return debug; }
 static bool usb_cdc_deferred_usb2(void) { return false; }
 static bool usb_cdc_t6040_usb2(void) { return false; }
+static bool usb_j514s_windows_ports(void) { return false; }
 static u64 get_ticks(void) { return now_ms; }
 static u64 ticks_to_msecs(u64 ticks) { return ticks; }
 

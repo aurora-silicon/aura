@@ -1,3 +1,5 @@
+j813-n1: radio reset /arm-io/apcie/pci-bridge0 function-reset = gP13 0x800000
+j813-n1: /arm-io/apcie/pci-bridge0 PERST# GPIO 192 (flags 0x0)
 power /arm-io/apcie
 tunable /arm-io/apcie apcie-phy-tunables 48f000000
 poll 48f004000 80000000 80000000 1000000
@@ -68,6 +70,6 @@ write 488028080 1
 poll 488028208 1 1 1000000
 write 1cb0000018 10100
 ms 100
-read 1cb0100000
 read 488028208
+read 1cb0100000
 j813-n1: link up (0x1), endpoint 106b:1900

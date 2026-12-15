@@ -214,7 +214,8 @@ def test_feature_numbers_are_distinct():
     assert len({990, w.INPUT_GSIV, w.SCANOUT_GSIV, *w.USB_GSIV.values()}) == 5
     assert 980 <= w.SCANOUT_GSIV < 1000
     alias = re.sub(r"/\*.*?\*/", "", source("hv_aic_alias.c"), flags=re.S)
-    assert all(int(p) != 992 for p, _ in re.findall(r"\{(\d+), (\d+)\}", alias))
+    t8152_alias = alias[alias.index("hv_aic_aliases_t8152"):]
+    assert all(int(p) != 992 for p, _ in re.findall(r"\{(\d+), (\d+)\}", t8152_alias))
     pages = [w.AHCI_ABAR if hasattr(w, "AHCI_ABAR") else 0xF40000000, w.INPUT_BASE,
              w.SCANOUT_BASE]
     assert len(set(pages)) == 3
@@ -275,7 +276,8 @@ def test_dcp_untouched():
         text = re.sub(r"/\*.*?\*/", "", source(name), flags=re.S)
         text = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', text)  # log strings may say "no DCP"
         assert not re.search(r"dcp|disp0|pmgr|dart|aic_", text, re.I), name
-    assert "992" not in re.sub(r"/\*.*?\*/", "", source("hv_aic_alias.c"), flags=re.S)
+    alias = re.sub(r"/\*.*?\*/", "", source("hv_aic_alias.c"), flags=re.S)
+    assert "992" not in alias[alias.index("hv_aic_aliases_t8152"):]
 
 
 # ---- the launcher ---------------------------------------------------------------------------

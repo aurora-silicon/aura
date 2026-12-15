@@ -724,6 +724,41 @@ bool rtkit_boot_warm(struct rtkit_dev *r, u32 last_mask)
     (void)last_mask;
     return rtkit_boot(r);
 }
+bool rtkit_boot_bounded(struct rtkit_dev *r, u32 iop_timeout_usec)
+{
+    (void)iop_timeout_usec;
+    return rtkit_boot(r);
+}
+bool rtkit_boot_timed(struct rtkit_dev *r, u32 timeout_usec)
+{
+    (void)timeout_usec;
+    return rtkit_boot(r);
+}
+bool rtkit_has_owned_buffers(const struct rtkit_dev *r)
+{
+    (void)r;
+    return false;
+}
+bool rtkit_can_recv(struct rtkit_dev *r)
+{
+    (void)r;
+    return false;
+}
+bool rtkit_no_hello(const struct rtkit_dev *r)
+{
+    (void)r;
+    return false;
+}
+bool rtkit_silent_after_power_wait(struct rtkit_dev *r)
+{
+    (void)r;
+    return false;
+}
+bool rtkit_crashed_in_warm_start(const struct rtkit_dev *r)
+{
+    (void)r;
+    return false;
+}
 bool sart_get_allowed(struct sart_dev *s, int index, u64 *paddr, size_t *sz)
 {
     (void)s;

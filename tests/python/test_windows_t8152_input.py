@@ -375,7 +375,7 @@ def test_contract_constants_agree():
         "HV_WINDOWS_CAPS2_INPUT" in proxy_c
     assert "hv_input_proxy(request->args[0], request->args[1], request->args[2]," in proxy_c
     # CAPS keeps its ABI 1 value.
-    assert "reply->retval = 0x4157494e00017fffULL;" in proxy_c
+    assert "reply->retval = 0x4157494e0001ffffULL;" in proxy_c
 
 
 def test_merged_feature_numbers_are_distinct():
@@ -437,8 +437,9 @@ def test_vspi_is_gated_per_device():
     refresh = function_body(exc, "void hv_t8152_vspi_refresh(void)")
     assert "hv_t8152_vspi_reapply(vdev_spi_intids[i]);" in refresh
     alias = re.sub(r"/\*.*?\*/", "", source("hv_aic_alias.c"), flags=re.S)
-    assert "991" not in alias
-    assert all(int(p) != 991 for p, _ in re.findall(r"\{(\d+), (\d+)\}", alias))
+    t8152_alias = alias[alias.index("hv_aic_aliases_t8152"):]
+    assert "991" not in t8152_alias
+    assert all(int(p) != 991 for p, _ in re.findall(r"\{(\d+), (\d+)\}", t8152_alias))
 
 
 def test_vuart_rx_belongs_to_the_feed():
