@@ -241,6 +241,7 @@ int main(void)
 }
 '''
     exe = tmp_path / "atc-power"
-    subprocess.run([*host_cc(), "-Wall", "-Wextra", "-Werror", "-std=gnu11", "-iquote",
-                    str(src), "-x", "c", "-", "-o", str(exe)], input=code, text=True, check=True)
+    subprocess.run([*host_cc(), "-DESP_STAGE2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+                    "-iquote", str(src), "-x", "c", "-", "-o", str(exe)],
+                   input=code, text=True, check=True)
     subprocess.run([str(exe)], check=True)

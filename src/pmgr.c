@@ -922,6 +922,7 @@ uintptr_t pmgr_psreg_by_name(int die, const char *name)
     return dev ? pmgr_device_get_addr(die, dev) : 0;
 }
 
+#ifdef ESP_STAGE2
 /* PMGR2 simple virtual services in the live T8152 ADT name one device.
  * A virtual device in turn names its physical parent (ATC USB AON).
  * Multi-device services need their own sequencing, so refuse those here. */
@@ -970,6 +971,7 @@ u64 pmgr_service_psreg(int node, u32 id, const char *name)
         return 0;
     return base + offset;
 }
+#endif
 
 int pmgr_power_on(int die, const char *name)
 {

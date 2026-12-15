@@ -76,8 +76,10 @@ int pmgr_power_is_requested(int die, const char *name);
 int pmgr_power_is_auto(int die, const char *name);
 /* Power state register of the real (not virtual) device `name`, 0 if none */
 uintptr_t pmgr_psreg_by_name(int die, const char *name);
+#ifdef ESP_STAGE2
 /* The single PMGR2 power word backing service id, if its physical device matches name. */
 u64 pmgr_service_psreg(int node, u32 id, const char *name);
+#endif
 int pmgr_power_steps(int die, const char *name, bool on);
 
 int pmgr_set_mode(uintptr_t addr, u8 target_mode);
