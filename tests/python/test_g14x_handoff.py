@@ -12,8 +12,8 @@ import pytest
 def test_g14x_handoff():
     root = Path(__file__).resolve().parents[2]
     scenarios = (
-        "g14s-27-pmp-domain g14c-27-pmp-domain g14c-27-identity "
-        "g14c-27-handoff g14c-27-aux-opp"
+        "g14s-27-pmp-domain g14s-27-handoff g14c-27-pmp-domain g14c-27-identity "
+        "g14c-27-handoff g14c-27-aux-opp g14c-27-opp-overflow g14d-27-handoff"
     )
     subprocess.run(
         ["sh", "tests/run-kboot-gpu-g15.sh"],

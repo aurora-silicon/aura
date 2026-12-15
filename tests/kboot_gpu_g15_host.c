@@ -227,7 +227,7 @@ int pmgr_set_mode(uintptr_t addr, u8 target_mode)
 struct hprop {
     const char *name;
     u32 len;
-    u8 data[1024] __attribute__((aligned(8)));
+    u8 *heap;
 };
 
 struct hnode {
@@ -260,10 +260,12 @@ static void hset(const char *path, const char *name, const void *data, u32 len)
         assert(n->nprops < (int)ARRAY_SIZE(n->props));
         p = &n->props[n->nprops++];
     }
-    assert(len <= sizeof(p->data));
     p->name = name;
     p->len = len;
-    memcpy(p->data, data, len);
+    p->heap = malloc(len ? len : 1);
+    assert(p->heap);
+    if (len)
+        memcpy(p->heap, data, len);
 }
 
 static void hdel(const char *path, const char *name)
@@ -315,7 +317,7 @@ const void *adt_getprop(const void *tree, int node, const char *name, u32 *lenp)
         if (!strcmp(n->props[i].name, name)) {
             if (lenp)
                 *lenp = n->props[i].len;
-            return n->props[i].data;
+            return n->props[i].heap;
         }
     return NULL;
 }
@@ -3522,9 +3524,73 @@ static void g14d_27_handoff(void)
     assert(v && len == 12 && fdt32_ld(v) == 27 && fdt32_ld(v + 1) == 2 && !fdt32_ld(v + 2));
     assert(gpu26_phandle_node(dtbuf, &g14d_target, "power-domains") ==
            fdt_path_offset(dtbuf, "/soc/report@a"));
-    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") == 0);
-    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
     assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+}
+
+static void g14s_27_handoff(void)
+{
+    prepare_27_start();
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6020", sizeof("gpu,t6020"));
+    int entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "phandle", 0x99));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", T27_PS_PHANDLE));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6020"));
+    hset_u32(nub, "coredump-copy-buffer", 3 * SZ_16K);
+
+    /* Case 1: DT starts with GPU on ps_gfx; relink to pmp-gfx while marking ps_gfx. */
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]));
+    assert(gpu26_phandle_node(dtbuf, &g14s_target, "power-domains") ==
+           fdt_path_offset(dtbuf, "/soc/report@a"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
+
+    /* Case 2: DT already points GPU to pmp-gfx; still marks underlying ps_gfx. */
+    prepare_27_start();
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6020", sizeof("gpu,t6020"));
+    hset_u32(nub, "coredump-copy-buffer", 3 * SZ_16K);
+    entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "phandle", 0x99));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", T27_PS_PHANDLE));
+    gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6020"));
+    CHK(fdt_setprop_u32(dtbuf, gpu, "power-domains", 0x99));
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
+
+    /* Case 3: pmp-gfx with a dangling parent phandle is refused cleanly. */
+    prepare_27_start();
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6020", sizeof("gpu,t6020"));
+    hset_u32(nub, "coredump-copy-buffer", 3 * SZ_16K);
+    entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "phandle", 0x99));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", 0xdead));
+    gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6020"));
+    CHK(fdt_setprop_u32(dtbuf, gpu, "power-domains", 0x99));
+    static u8 before[sizeof(dtbuf)];
+    memcpy(before, dtbuf, sizeof(dtbuf));
+    assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
 }
 #endif
 
@@ -3593,9 +3659,50 @@ static void g14c_27_handoff(void)
     assert(t27_region_size("fw-data") == T27_DATA_SIZE + T27_RO_SIZE);
     assert(gpu26_phandle_node(dtbuf, &g14c_target, "power-domains") ==
            fdt_path_offset(dtbuf, "/soc/report@a"));
-    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") == 0);
-    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
     assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+}
+
+static void g14c_27_opp_overflow(void)
+{
+    prepare_g14c(g14c_uuids[0]);
+    struct perf_state ps[4][2];
+    for (size_t j = 0; j < ARRAY_SIZE(ps); j++) {
+        ps[j][0] = (struct perf_state){0, 125};
+        ps[j][1] = (struct perf_state){338000000, 650};
+    }
+    hset_u32("/arm-io/sgx", "perf-state-count", 2);
+    hset_u32("/arm-io/sgx", "perf-state-table-count", 4);
+    hset("/arm-io/sgx", "perf-states", ps, sizeof(ps));
+    hset("/arm-io/sgx", "perf-states-sram", ps, sizeof(ps));
+    const u64 aux[] = {1, 2, 650000, 24, 700000, 338000000};
+    hset("/arm-io/sgx", "cs-perf-states", aux, sizeof(aux));
+    hset("/arm-io/sgx", "afr-perf-states", aux, sizeof(aux));
+    mmio_set(SGX_BASE + 0xe01500, 0xffffffff, 0);
+    mmio_set(SGX_BASE + 0xe01504, 0xff, 0);
+    for (u64 addr = 0x29e2cc1f8; addr <= 0x29e2cc214; addr += 4)
+        mmio_set(addr, 0, 0);
+    fdt32_t zeros[4] = {0};
+    int opps = fdt_path_offset(dtbuf, "/opp-table-gpu"), opp;
+    CHK(opps);
+    int extra = fdt_add_subnode(dtbuf, opps, "opp02");
+    CHK(extra);
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        CHK(fdt_setprop(dtbuf, opp, "opp-microvolt", zeros, sizeof(zeros)));
+        CHK(fdt_setprop_u64(dtbuf, opp, "opp-hz", 0));
+        CHK(fdt_setprop_u32(dtbuf, opp, "opp-microwatt", 0));
+    }
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "status", "okay"));
+    CHK(fdt_setprop(dtbuf, gpu, "apple,core-leak-coef", zeros, sizeof(zeros)));
+    CHK(fdt_setprop(dtbuf, gpu, "apple,sram-leak-coef", zeros, sizeof(zeros)));
+    assert(run() == 0);
+    assert(log_has("Expected 2 operating points, but found more"));
+    assert(!strcmp(status_of(dtbuf, "gpu"), "disabled"));
 }
 
 static void g14c_27_aux_opp(void)
@@ -4533,9 +4640,11 @@ static const struct {
     {"g14s-27-pmp-domain", g14s_27_pmp_domain},
     {"g14c-27-identity", g14c_27_identity},
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    {"g14s-27-handoff", g14s_27_handoff},
     {"g14c-27-pmp-domain", g14c_27_pmp_domain},
     {"g14c-27-handoff", g14c_27_handoff},
     {"g14c-27-aux-opp", g14c_27_aux_opp},
+    {"g14c-27-opp-overflow", g14c_27_opp_overflow},
 #endif
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},

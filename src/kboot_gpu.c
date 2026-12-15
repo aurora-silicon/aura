@@ -5778,13 +5778,13 @@ int dt_set_gpu(void *dt)
         {
             fdt32_t volts[MAX_CLUSTERS];
 
-            for (u32 j = 0; j < perf_state_table_count; j++) {
-                volts[j] = cpu_to_fdt32(perf_states[i + j * perf_state_count].volt * 1000);
-            }
-
             if (i >= perf_state_count)
                 gpu_fail("FDT: GPU: Expected %d operating points, but found more\n",
                          perf_state_count);
+
+            for (u32 j = 0; j < perf_state_table_count; j++) {
+                volts[j] = cpu_to_fdt32(perf_states[i + j * perf_state_count].volt * 1000);
+            }
 
             if (fdt_setprop_inplace(dt, opp, "opp-microvolt", &volts,
                                     sizeof(u32) * perf_state_table_count))
