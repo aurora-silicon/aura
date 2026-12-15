@@ -22,8 +22,13 @@
 
 #ifndef NO_DISPLAY
 
+#ifdef ESP_STAGE2
+#define DISPLAY_STATUS_DELAY         20
+#define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 500 : 100)
+#else
 #define DISPLAY_STATUS_DELAY         100
 #define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 100 : 20)
+#endif
 
 #define COMPARE(a, b)                                                                              \
     if ((a) > (b)) {                                                                               \

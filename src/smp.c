@@ -1369,6 +1369,15 @@ static void smp_start_t8152(void)
         sysop("dsb sy");
         sysop("sev");
         unsigned int waited;
+#ifdef ESP_STAGE2
+        for (waited = 0; waited < 100000; waited++) {
+            sysop("dmb sy");
+            if (spin_table[i].flag)
+                break;
+            udelay(10);
+        }
+        if (waited == 100000) {
+#else
         for (waited = 0; waited < 1000; waited++) {
             sysop("dmb sy");
             if (spin_table[i].flag)
@@ -1376,6 +1385,7 @@ static void smp_start_t8152(void)
             udelay(1000);
         }
         if (waited == 1000) {
+#endif
             smp_start_fail_mask |= BIT(i);
             break;
         }
