@@ -510,9 +510,28 @@ static int gpu26_phandle_node(void *dt, const struct gpu26_target *t, const char
 /*
  * T6020 (M2 Pro) GPU firmware 27.2 waits for the GPU clusters, which the PMP grants only while the
  * soc-device GFX_ is requested. The DT keeps the GPU on ps_gfx, all that firmware 13.5 needs: put
- * the GPU on the PMP report entry of GFX_, which sits on the GPU's own domain, before that domain
- * is marked. A DT without the entry comes from a kernel that cannot start this firmware.
+ * the GPU on the PMP report entry of GFX_, which sits on the GPU's own PMGR domain, while marking
+ * the underlying PMGR domain itself. A DT without the entry comes from a kernel that cannot start
+ * this firmware.
  */
+static int gpu26_pmgr_domain(void *dt, const struct gpu26_target *t)
+{
+    int domain = gpu26_phandle_node(dt, t, "power-domains");
+    if (domain < 0 || !t->pmp_label)
+        return domain;
+
+    int len = 0;
+    const char *label = fdt_getprop(dt, domain, "label", &len);
+    if (!label || len != (int)strlen(t->pmp_label) + 1 || memcmp(label, t->pmp_label, len))
+        return domain;
+
+    const fdt32_t *parent = fdt_getprop(dt, domain, "power-domains", &len);
+    if (!parent || len != sizeof(*parent))
+        return -1;
+    int pmgr = fdt_node_offset_by_phandle(dt, fdt32_ld(parent));
+    return (pmgr < 0 || pmgr == domain) ? -1 : pmgr;
+}
+
 static int gpu26_pmp_domain(void *dt, const struct gpu26_target *t)
 {
     if (!t->pmp_label)
@@ -571,7 +590,7 @@ static int gpu26_enable(void *dt, void *arg)
         (fdt_node_check_compatible(dt, mailbox, t->mbox_compat) &&
          (!t->mbox_fallback || fdt_node_check_compatible(dt, mailbox, t->mbox_fallback))))
         bail("FDT: GPU: %s 27.2: GPU mailbox is not an AGX ASC mailbox\n", t->tag);
-    if (gpu26_phandle_node(dt, t, "power-domains") < 0)
+    if (gpu26_pmgr_domain(dt, t) < 0)
         bail("FDT: GPU: %s 27.2: GPU node has no single power domain\n", t->tag);
 
     u32 values[ARRAY_SIZE(gpu26_values)];
@@ -610,7 +629,7 @@ static int gpu26_enable(void *dt, void *arg)
     if (mailbox < 0 || fdt_setprop_string(dt, mailbox, "status", "okay"))
         bail("FDT: GPU: %s 27.2: cannot enable the GPU mailbox\n", t->tag);
     /* Firmware idles GFX itself. Do not let pmgr auto-gate it under the firmware. */
-    int domain = gpu26_phandle_node(dt, t, "power-domains");
+    int domain = gpu26_pmgr_domain(dt, t);
     if (domain < 0 || fdt_setprop_empty(dt, domain, "apple,no-auto-pm"))
         bail("FDT: GPU: %s 27.2: cannot mark the GPU power domain apple,no-auto-pm\n", t->tag);
     int gpu = gpu26_node(dt, t);
@@ -1088,7 +1107,7 @@ static int g14g_gpu_publish(void *dt, void *arg)
      * The firmware keeps running through suspend-to-idle, so pmgr must retain the GPU domain
      * across system sleep instead of gating it under the live ASC.
      */
-    int domain = gpu26_phandle_node(dt, h->fw.t, "power-domains");
+    int domain = gpu26_pmgr_domain(dt, h->fw.t);
     if (domain < 0 || fdt_setprop_empty(dt, domain, "apple,sleep-retained"))
         bail("FDT: GPU: %s cannot mark the GPU power domain apple,sleep-retained\n", tag);
 
