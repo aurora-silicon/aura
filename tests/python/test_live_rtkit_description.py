@@ -55,6 +55,7 @@ DISPLAY_FUNCTIONS = (
     "const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias)",
     "const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias)",
     "const struct rtkit_live_state *display_live_rtkit_state(const char **alias)",
+    "const char *display_scanout_dcp(void)",
 )
 
 HARNESS = r'''
@@ -83,8 +84,9 @@ static struct rtkit_live_state session = {
      {4, 1, 0x810000000, 0x80695c000, 0x4000}}};
 
 /* What display.c sees: this stage's own hand-on, or the private ADT an earlier stage left. */
-typedef struct { const char dcp_alias[8]; } display_config_t;
-static const display_config_t config = {"dcpext"};
+typedef struct { const char *dcp; const char dcp_alias[8]; } display_config_t;
+static const display_config_t config = {"/arm-io/dcpext0", "dcpext"};
+static const char *display_scanout;
 static bool handed_on, described = true, inherited;
 static u8 chosen_prop[2 * sizeof(struct display_live_rtkit_record)];
 static u32 chosen_len;
@@ -100,7 +102,13 @@ static const struct rtkit_live_state *dcp_live_rtkit_state(void)
 static bool display_inherited_live_heap(u64 *start) { (void)start; return inherited; }
 static int adt_path_offset(const void *tree, const char *path)
 {
-    return tree == adt && !strcmp(path, "/chosen") ? 8 : -1;
+    if (tree != adt)
+        return -1;
+    if (!strcmp(path, "/chosen"))
+        return 8;
+    if (chip_id == T8103 && (!strcmp(path, "/arm-io/dcp") || !strcmp(path, "/arm-io/dcpext")))
+        return 16;
+    return -1;
 }
 static const void *adt_getprop(const void *tree, int node, const char *name, u32 *len)
 {
@@ -192,8 +200,21 @@ int main(int argc, char **argv)
     }
     else if (!strcmp(argv[6], "local-undescribed"))
         handed_on = true, described = false;
-    else if (chain(argv[6]) < 0)
+    else if (!strcmp(argv[6], "scanout-local")) {
+        display_scanout = "/arm-io/dcpext1";
+        if (chain("chain") < 0)
+            return 4;
+    } else if (!strcmp(argv[6], "scanout-t8103-mismatch")) {
+        chip_id = T8103;
+        if (chain("chain-otheralias") < 0)
+            return 4;
+    } else if (!strcmp(argv[6], "scanout-none")) {
+        handed_on = false;
+        inherited = false;
+    } else if (chain(argv[6]) < 0)
         return 4;
+    const char *scanout = display_scanout_dcp();
+    printf("scanout_dcp=%s\n", scanout ? scanout : "(null)");
     int ret = dt_publish_live_rtkit(strtoull(argv[3], NULL, 0), strtoull(argv[4], NULL, 0));
     if (fdt_check_full(dt, fdt_totalsize(dt)))
         return 3;
@@ -475,3 +496,30 @@ def test_both_owners_publish_after_the_display_handoff():
             "dt_publish_live_rtkit(live_rtkit_lo, live_rtkit_hi))")
     assert text.count("dt_publish_live_rtkit(live_rtkit_lo") == 1
     assert prepare.index("dt_set_display()") < prepare.index(call)
+
+
+def test_display_scanout_dcp_reports_inherited_live_rtkit(harness):
+    # Stage 2 inheriting a live DCP from Stage 1 did not run a modeset itself, so
+    # display_scanout_dcp() resolves the inherited live RTKit alias to conf->dcp.
+    run, _ = _publish(harness, "scanout-chain", "chain")
+    assert run.returncode == 0, run.stdout
+    assert "scanout_dcp=/arm-io/dcpext0\n" in run.stdout
+
+    # Local modeset takes precedence over an inherited record.
+    run, _ = _publish(harness, "scanout-local", "scanout-local")
+    assert run.returncode == 0, run.stdout
+    assert "scanout_dcp=/arm-io/dcpext1\n" in run.stdout
+
+    # No local modeset and no inherited live heap -> NULL.
+    run, _ = _publish(harness, "scanout-none", "scanout-none")
+    assert "scanout_dcp=(null)\n" in run.stdout
+
+    # Inherited live heap with missing/corrupt/mismatched record -> NULL.
+    for bad in ("missing", "otheralias", "version", "nosession"):
+        run, _ = _publish(harness, "scanout-bad-" + bad, "chain-" + bad)
+        assert "scanout_dcp=(null)\n" in run.stdout, (bad, run.stdout)
+
+    # T8103 alias override ("dcp" accepted while conf->dcp_alias is "dcpext") must not
+    # misreport conf->dcp.
+    run, _ = _publish(harness, "scanout-t8103", "scanout-t8103-mismatch")
+    assert "scanout_dcp=(null)\n" in run.stdout

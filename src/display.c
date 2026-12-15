@@ -455,7 +455,16 @@ static void display_note_scanout(void)
 
 const char *display_scanout_dcp(void)
 {
-    return display_scanout;
+    if (display_scanout)
+        return display_scanout;
+
+    const char *alias = NULL;
+    if (display_inherited_live_rtkit_state(&alias) && alias) {
+        const display_config_t *conf = display_get_config();
+        if (conf && !strcmp(alias, conf->dcp_alias))
+            return conf->dcp;
+    }
+    return NULL;
 }
 
 /*

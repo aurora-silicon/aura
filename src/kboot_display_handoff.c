@@ -6918,38 +6918,86 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
 }
 
 /*
- * A board without a panel (the J775D, Mac Studio, M5 Ultra): its device tree has no dcp or disp0
- * alias, and its display subsystem scans out through one external engine's display DART (the
- * J775D's dcpext0: rear USB-C port 3). iBoot leaves the external engines running (on the J775D,
- * dcpext0..3 on die 0, dcpext4..7 on die 1). The scanout engine is handed off as t6050_ext_one()
- * hands off an engine beside a panel, in one transaction with the subsystem, and /vram, which holds
- * the boot framebuffer, becomes their "framebuffer". Only then is each other engine the device
- * tree describes handed off, on its own (the J775D's dcpext4 on die 1: the HDMI port). Each keeps
- * the bandwidth scratch its node names, in its own die's PMC metadata. The table row is the one of
+ * The external engine named by the active boot simple-framebuffer's `display` property:
+ *   >= 0  unique apple,t6050-dcpext engine matching ADT dcpextN
+ *   -2    no active boot simple-framebuffer, or it has no `display` property
+ *   -1    `display` property is present but malformed or does not resolve to a unique dcpextN
+ */
+static T6050_TEXT int t6050_simplefb_engine(void *dt)
+{
+    char path[48];
+    int len = 0;
+
+    snprintf(path, sizeof(path), "/chosen/framebuffer@%lx", kboot_fb_base());
+    int fb = kboot_fdt_path_exact(dt, path);
+    if (fb < 0 || fdt_node_check_compatible(dt, fb, "simple-framebuffer") ||
+        !t6050_available(dt, fb))
+        return -2;
+    const fdt32_t *ph = fdt_getprop(dt, fb, "display", &len);
+    if (!ph)
+        return -2;
+    if (len != 4)
+        return -1;
+    int node = fdt_node_offset_by_phandle(dt, fdt32_ld(ph));
+    if (node < 0 || fdt_node_check_compatible(dt, node, "apple,t6050-dcpext"))
+        return -1;
+    bool unique;
+    int n = t6050_ext_index(dt, node, &unique);
+    return n >= 0 && unique ? n : -1;
+}
+
+/*
+ * A board without a panel (Mac Studio: J775D, J775c): its device tree has no dcp or disp0 alias,
+ * and its display subsystem scans out through external engines' display DARTs. iBoot leaves the
+ * external engines running (on the J775D, dcpext0..3 on die 0, dcpext4..7 on die 1). The scanout
+ * engine is handed off as t6050_ext_one() hands off an engine beside a panel, in one transaction
+ * with the subsystem, and /vram, which holds the boot framebuffer, becomes their "framebuffer".
+ * Only then is each other engine the device tree describes handed off, on its own. Each keeps the
+ * bandwidth scratch its node names, in its own die's PMC metadata. The table row is the one of
  * this OS firmware and the image the scanout engine runs; every other engine handed off must run
  * that image too.
  *
- * The board is chosen by that property, not by name: this returns the engine whose display DART
- * (by the ADT's dart-dispextN) is the display subsystem's only one, or -1. An engine this stage
- * scanned out on itself comes first (t6050_scanout_engine()).
+ * The board is chosen by that property, not by name:
+ * - An engine whose live scanout aura owns or inherited comes first (t6050_scanout_engine()).
+ * - When the display subsystem lists a single display DART (stream 0), that engine is selected
+ *   unless an active boot simple-framebuffer's `display` property disagrees or is malformed.
+ * - When the display subsystem lists multiple display DARTs, an active boot simple-framebuffer's
+ *   `display` property must unambiguously name one unique apple,t6050-dcpext engine whose display
+ *   DART appears in `iommus` with stream 0; otherwise refuse (-1) without guessing.
  */
 static T6050_TEXT int t6050_headless_engine(void *dt)
 {
-    u32 len = 0;
+    int len = 0;
     char a[40];
 
     int disp = fdt_node_offset_by_compatible(dt, -1, "apple,display-subsystem");
-    const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", (int *)&len);
-    int dart =
-        io && len == 8 && !fdt32_ld(&io[1]) ? fdt_node_offset_by_phandle(dt, fdt32_ld(io)) : -1;
-    const fdt64_t *reg = dart < 0 ? NULL : fdt_getprop(dt, dart, "reg", (int *)&len);
-    if (!reg || len < 16)
+    const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", &len);
+    if (!io || len < 8 || (len % 8))
         return -1;
-    for (int n = 0; n < T6050_ENGINES; n++) {
-        u64 base;
-        snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", n);
-        if (!t6050_adt_reg(a, 0, &base, NULL) && base == fdt64_ld(&reg[0]))
-            return n;
+    int fb_engine = t6050_simplefb_engine(dt);
+    if (fb_engine == -1)
+        return -1;
+    if (len == 8) {
+        if (fdt32_ld(&io[1]))
+            return -1;
+        u32 ph = fdt32_ld(&io[0]);
+        for (int n = 0; n < T6050_ENGINES; n++) {
+            u64 base;
+            snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", n);
+            if (!t6050_adt_reg(a, 0, &base, NULL) && t6050_dart_at(dt, ph, base))
+                return fb_engine == -2 || fb_engine == n ? n : -1;
+        }
+        return -1;
+    }
+    if (fb_engine < 0)
+        return -1;
+    u64 base;
+    snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", fb_engine);
+    if (t6050_adt_reg(a, 0, &base, NULL))
+        return -1;
+    for (int i = 0; i < len / 4; i += 2) {
+        if (!fdt32_ld(&io[i + 1]) && t6050_dart_at(dt, fdt32_ld(&io[i]), base))
+            return fb_engine;
     }
     return -1;
 }
