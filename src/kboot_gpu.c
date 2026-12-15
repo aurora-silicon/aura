@@ -1696,6 +1696,7 @@ static const char *const g15_fw_seg_props[] = {
     "apple,firmware-segment-vas",
     "apple,firmware-segment-flags",
     "apple,m3-handoff-version",
+    "apple,gpu-handoff-version",
 };
 
 /* What g15_unset_fw_segs() needs to restore the DT. Reset by dt_set_gpu_g15(). */
@@ -2028,6 +2029,8 @@ static int g15_set_fw_segs_inner(void *dt, const char *gpu_path, const struct g1
         err = fdt_setprop(dt, gpu, "apple,firmware-segment-flags", flags, sizeof(flags));
     if (!err)
         err = fdt_setprop(dt, gpu, "apple,m3-handoff-version", &version, sizeof(version));
+    if (!err)
+        err = fdt_setprop(dt, gpu, "apple,gpu-handoff-version", &version, sizeof(version));
     if (err)
         bail("FDT: GPU: failed to set the gpu firmware segment properties (%d)\n", err);
 
@@ -4084,6 +4087,9 @@ static int dt_set_gpu_t6040(void *dt)
     int ret = fdt_delprop(dt, gpu, "apple,t6040-handoff-version");
     if (ret && ret != -FDT_ERR_NOTFOUND)
         return -1;
+    ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
     size_t touched = 0;
     int sgx_path[8];
     int sgx = adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path);
@@ -4271,7 +4277,8 @@ static int dt_set_gpu_t6040(void *dt)
     }
 
     gpu = fdt_path_offset(dt, "gpu");
-    if (fdt_setprop_u32(dt, gpu, "apple,t6040-handoff-version", 2))
+    if (fdt_setprop_u32(dt, gpu, "apple,gpu-handoff-version", 2) ||
+        fdt_setprop_u32(dt, gpu, "apple,t6040-handoff-version", 2))
         goto disable;
 
     printf("FDT: GPU: T6040 cores %u+%u, max power %u mW, OS firmware %s\n", active[0], active[1],
@@ -4286,8 +4293,13 @@ disable:
             return -1;
     }
     gpu = fdt_path_offset(dt, "gpu");
-    if (gpu >= 0 && fdt_setprop_string(dt, gpu, "status", "disabled"))
-        return -1;
+    if (gpu >= 0) {
+        ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
+        if (ret && ret != -FDT_ERR_NOTFOUND)
+            return -1;
+        if (fdt_setprop_string(dt, gpu, "status", "disabled"))
+            return -1;
+    }
     printf("FDT: GPU: invalid T6040 ADT, fuse or SGX data, disabling GPU\n");
     return 0;
 }
@@ -4336,6 +4348,9 @@ static int dt_set_gpu_t6041(void *dt)
         return 0;
 
     int ret = fdt_delprop(dt, gpu, "apple,t6041-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
+    ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
     if (ret && ret != -FDT_ERR_NOTFOUND)
         return -1;
     return fdt_setprop_string(dt, gpu, "status", "disabled") ? -1 : 0;
@@ -4457,6 +4472,9 @@ static __attribute__((noinline)) int dt_set_gpu_t6041(void *dt)
 
     /* Written last, so an older loader or an interrupted fill cannot leave a partial handoff. */
     int ret = fdt_delprop(dt, gpu, "apple,t6041-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
+    ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
     if (ret && ret != -FDT_ERR_NOTFOUND)
         return -1;
 
@@ -4637,7 +4655,8 @@ static __attribute__((noinline)) int dt_set_gpu_t6041(void *dt)
     }
 
     gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,t6041-handoff-version", 2))
+    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-handoff-version", 2) ||
+        fdt_setprop_u32(dt, gpu, "apple,t6041-handoff-version", 2))
         goto disable;
 
     printf("FDT: GPU: T6041 cores %u+%u+%u+%u, MCC mask %#x, max power %u mW, OS firmware %s\n",
@@ -4653,8 +4672,13 @@ disable:
             return -1;
     }
     gpu = fdt_path_offset(dt, "gpu");
-    if (gpu >= 0 && fdt_setprop_string(dt, gpu, "status", "disabled"))
-        return -1;
+    if (gpu >= 0) {
+        ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
+        if (ret && ret != -FDT_ERR_NOTFOUND)
+            return -1;
+        if (fdt_setprop_string(dt, gpu, "status", "disabled"))
+            return -1;
+    }
     printf("FDT: GPU: invalid T6041 ADT, fuse or SGX data, disabling GPU\n");
     return 0;
 }

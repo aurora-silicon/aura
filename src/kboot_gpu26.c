@@ -708,6 +708,7 @@ static int gpu26_publish_segments(void *dt, const struct t8122_gpu_fw *fw)
     }
     int gpu = gpu26_node(dt, t);
     if (gpu < 0 || fdt_setprop_u32(dt, gpu, t->handoff_version, fw->segments - 1) ||
+        fdt_setprop_u32(dt, gpu, "apple,gpu-handoff-version", fw->segments - 1) ||
         fdt_setprop(dt, gpu, "apple,firmware-segment-vas", vas, fw->segments * sizeof(vas[0])) ||
         fdt_setprop(dt, gpu, "apple,firmware-segment-flags", flags,
                     fw->segments * sizeof(flags[0])))
