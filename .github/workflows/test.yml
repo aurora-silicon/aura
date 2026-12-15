@@ -87,11 +87,15 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'llvm'
         env:
           USE_CLANG: '1'
-        run: PATH="$(llvm-config --prefix)/bin:$PATH" pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
+        run: |
+          CLEAN_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v linuxbrew | paste -sd: -)
+          PATH="$(llvm-config --prefix)/bin:$CLEAN_PATH" pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
 
       - name: Run pytest without clang
         if: matrix.compiler != 'llvm'
-        run: pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
+        run: |
+          CLEAN_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v linuxbrew | paste -sd: -)
+          PATH="$CLEAN_PATH" pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
 
       - name: Run T8122 GPU26 powered identity host test
         if: matrix.os == 'ubuntu-latest'

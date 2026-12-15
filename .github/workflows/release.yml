@@ -44,6 +44,7 @@ jobs:
           apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu gcc libc6-dev make python3 git rustup ca-certificates
           rustup default stable
           rustup target add aarch64-unknown-none-softfloat
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -57,7 +58,6 @@ jobs:
           # maintenance release that keeps VERSION, because the distributions' Stage 2 updaters
           # parse the Stage 1 version as <x.y.z>b<N> with an optional -g<commit>: it is labelled
           # VERSION-g<commit>, as a source build of that commit is. Any other tag is refused.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sha=${SOURCE_SHA:-$(git rev-parse HEAD)}
           if [ "$REF_TYPE" = tag ]; then
             version=$(cat VERSION)
