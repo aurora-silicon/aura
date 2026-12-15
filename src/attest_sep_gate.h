@@ -38,15 +38,34 @@ typedef uint64_t u64;
 #define ATTEST_SEP_EP_CONTROL        0x00U
 #define ATTEST_SEP_EP_SKS_DEFAULT    0x12U
 #define ATTEST_SEP_EP_BOOT           0xffU
+#define ATTEST_SEP_CTL_REPLY_TYPE    0x01U
 #define ATTEST_SEP_CTL_IN_ADDR       2U
 #define ATTEST_SEP_CTL_OUT_ADDR      3U
 #define ATTEST_SEP_CTL_IN_SIZE       4U
 #define ATTEST_SEP_CTL_OUT_SIZE      5U
 #define ATTEST_SKS_OP_PERFORM_OP     0x22U
+#define ATTEST_SKS_REPLY_BIT         0x80U
 #define ATTEST_SKS_IMAGE_HEADER_SIZE 0x50U
 #define ATTEST_SKS_IMAGE_HEADER_WIRE 0x54U
 #define ATTEST_SKS_IMAGE_OFF_VERSION 0x14U /* 4-byte hdr_size + 0x10 version field */
 #define ATTEST_SKS_PERFORM_FIXED_LEN 24U   /* u32 + u64 + i32 + u32 + u32 der_len */
+
+/* Apple ASC mailbox register offsets and status bits (matching src/asc.c). */
+#define ATTEST_SEP_MBOX_A2I_CTRL   0x110U
+#define ATTEST_SEP_MBOX_I2A_CTRL   0x114U
+#define ATTEST_SEP_MBOX_A2I_SEND0  0x800U
+#define ATTEST_SEP_MBOX_A2I_SEND1  0x808U
+#define ATTEST_SEP_MBOX_I2A_RECV0  0x830U
+#define ATTEST_SEP_MBOX_I2A_RECV1  0x838U
+#define ATTEST_SEP_MBOX_CTRL_FULL  (1U << 16)
+#define ATTEST_SEP_MBOX_CTRL_EMPTY (1U << 17)
+
+/* Disjoint EL2-private namespaces (Linux uses control tags 0x01..0x7e/0xe7, SKS seq 0x60..0x7f). */
+#define ATTEST_SEP_EL2_CTL_TAG_BASE 0xa0U
+#define ATTEST_SEP_EL2_CTL_TAG_MASK 0x0fU
+#define ATTEST_SEP_EL2_SEQ_BASE     0x10U
+#define ATTEST_SEP_EL2_SEQ_MASK     0x0fU
+#define ATTEST_SEP_GUEST_RX_CAP     16U
 
 /* System key types (skt wire values). */
 #define ATTEST_SEP_SYSKEY_SIK  1U
@@ -86,6 +105,21 @@ struct attest_sep_priv_range {
 /* Reads len bytes from guest-mapped SKS inbound IOVA into EL2-private dst. */
 typedef bool (*attest_sep_read_guest_fn)(void *ctx, u64 guest_iova, u8 *dst, size_t len);
 
+/* Hardware SEP ASC mailbox & DMA-cache callbacks for EL2-originated SKS calls. */
+struct attest_sep_hw_ops {
+    u32 (*read32)(void *ctx, u32 off);
+    u64 (*read64)(void *ctx, u32 off);
+    void (*write64)(void *ctx, u32 off, u64 val);
+    void (*clean_buf)(void *ctx, const void *buf, size_t len);
+    void (*inval_buf)(void *ctx, void *buf, size_t len);
+    u32 max_polls;
+};
+
+struct attest_sep_msg {
+    u64 msg0;
+    u64 msg1;
+};
+
 struct attest_sep_gate {
     u8 sks_ep;
     struct attest_sep_policy policy;
@@ -94,14 +128,27 @@ struct attest_sep_gate {
     struct attest_sep_priv_range priv[ATTEST_SEP_MAX_PRIV_RANGES];
     u32 n_priv;
 
-    /* EL2-private shadow buffer for anti-TOCTOU SKS inbound inspection/DMA. */
+    /* EL2-private shadow buffers for anti-TOCTOU SKS inbound/outbound DMA. */
     u64 shadow_iova;
     u8 *shadow_buf;
     u32 shadow_cap;
+    u64 shadow_out_iova;
+    u8 *shadow_out_buf;
+    u32 shadow_out_cap;
 
-    /* Guest-registered SKS inbound OOL buffer (tracked via EP_CONTROL ty 2/4). */
+    /* Guest-registered SKS OOL buffers (tracked via EP_CONTROL ty 2..5). */
     u64 guest_sks_in_iova;
     u32 guest_sks_in_size;
+    u64 guest_sks_out_iova;
+    u32 guest_sks_out_size;
+    u32 guest_sks_in_flight;
+
+    /* Interleaved guest RX FIFO ring populated while EL2 awaits its own SEP replies. */
+    struct attest_sep_msg guest_rx[ATTEST_SEP_GUEST_RX_CAP];
+    u8 guest_rx_head;
+    u8 guest_rx_count;
+    u8 el2_ctl_tag_next;
+    u8 el2_seq_next;
 
     attest_sep_read_guest_fn read_guest;
     void *read_ctx;
@@ -111,6 +158,7 @@ struct attest_sep_gate {
     u64 blocked_dak_attest;
     u64 blocked_syskey_mutate;
     u64 blocked_malformed;
+    u64 el2_oska_calls;
 };
 
 /* Initializes a gate with default enforcing policy (blocks guest oska(DAK) and osko). */
@@ -131,6 +179,24 @@ enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, size_t len,
 
 /* Mediates one guest write to SEP ASC A2I_SEND0 (*msg0_inout). */
 enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, u64 *msg0_inout);
+
+/*
+ * Mediates guest reads of SEP ASC I2A_CTRL / I2A_RECV0 / I2A_RECV1 (including
+ * 16-byte ldp at I2A_RECV0), draining any EL2-buffered guest_rx replies before
+ * hardware and updating guest_sks_in_flight on SKS replies.
+ */
+bool attest_sep_gate_mbox_recv(struct attest_sep_gate *gate, u32 off, u64 *val, int width,
+                               const struct attest_sep_hw_ops *hw, void *hw_ctx);
+
+/*
+ * Executes an EL2-originated SKS PERFORM_OPERATION (oska(9,2)) over the SEP ASC
+ * mailbox using EL2's private shadow_iova / shadow_out_iova buffers, buffering
+ * any interleaved non-matching guest replies into guest_rx and unconditionally
+ * restoring Linux's EP_SKS outbound OOL registration before returning.
+ */
+int attest_sep_channel_oska_exec(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                                 void *hw_ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,
+                                 size_t dev_cap, size_t *dev_len_out);
 
 /* Checks that [pa, pa + size) does not overlap any EL2-private RAM range (overflow-safe). */
 bool attest_sep_gate_dart_pa_allowed(const struct attest_sep_gate *gate, u64 pa, u64 size);

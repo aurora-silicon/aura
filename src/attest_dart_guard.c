@@ -151,6 +151,30 @@ static bool audit_guest_table_safe(struct attest_dart_guard *g, u64 guest_l1_pa)
                                    &g->stripped_ptes);
 }
 
+int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out_iova,
+                                     u64 shadow_out_pa)
+{
+    if (!g || !g->is_sep_dart || !g->shadow_l1 || !g->ops)
+        return -1;
+    if ((shadow_out_iova & (DART_G_PG_SIZE - 1)) || (shadow_out_pa & (DART_G_PG_SIZE - 1)) ||
+        shadow_out_iova == 0 || (shadow_out_iova & ~DART_G_LOW_MASK) != 0 || shadow_out_pa == 0 ||
+        shadow_out_iova == g->shadow_iova)
+        return -1;
+    /* Must share the same L1 slot as shadow_iova so both live in EL2's pinned_l2 page. */
+    if (((shadow_out_iova >> DART_G_L1_SHIFT) & 0x7ffULL) !=
+        ((g->shadow_iova >> DART_G_L1_SHIFT) & 0x7ffULL))
+        return -1;
+
+    g->shadow_out_iova = shadow_out_iova;
+    g->shadow_out_pa = shadow_out_pa;
+    if (attest_dart_guard_sync_shadow(g) != 0)
+        return -1;
+    g->ops->hw_write32(g->ops_ctx, DART_G_TLB_CMD,
+                       (DART_G_TLB_CMD_OP_SID << DART_G_TLB_CMD_OP_SHIFT) |
+                           (g->sep_sid & DART_G_TLB_CMD_STREAM));
+    return 0;
+}
+
 int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
 {
     if (!g || !g->is_sep_dart || !g->shadow_l1 || g->shadow_l2_count < 2)
@@ -158,6 +182,8 @@ int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
 
     u32 shadow_l1_idx = (u32)((g->shadow_iova >> DART_G_L1_SHIFT) & 0x7ffULL);
     u32 shadow_l2_idx = (u32)((g->shadow_iova >> DART_G_PG_SHIFT) & 0x7ffULL);
+    bool has_out = (g->shadow_out_pa != 0 && g->shadow_out_iova != 0);
+    u32 shadow_out_l2_idx = (u32)((g->shadow_out_iova >> DART_G_PG_SHIFT) & 0x7ffULL);
 
     /* Clear EL2 shadow L1 and reserve slot 0 of shadow_l2 pool exclusively for shadow_l1_idx. */
     memset(g->shadow_l1, 0, DART_G_PG_SIZE);
@@ -218,8 +244,9 @@ int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
             }
 
             for (u32 j = 0; j < DART_G_PTE_COUNT; j++) {
-                /* Never allow guest to alias EL2's reserved shadow_iova slot. */
-                if (l1_i == shadow_l1_idx && j == shadow_l2_idx) {
+                /* Never allow guest to alias EL2's reserved shadow IOVA slots. */
+                if (l1_i == shadow_l1_idx &&
+                    (j == shadow_l2_idx || (has_out && j == shadow_out_l2_idx))) {
                     if (g->scratch_page[j] & DART_G_PTE_VALID)
                         g->stripped_ptes++;
                     continue;
@@ -242,8 +269,10 @@ int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
         }
     }
 
-    /* Always pin EL2's private shadow_buf_pa at shadow_iova inside EL2-only pinned_l2. */
+    /* Always pin EL2's private shadow buffer(s) inside EL2-only pinned_l2. */
     pinned_l2[shadow_l2_idx] = dart_pa_to_pte(g->shadow_buf_pa, DART_G_PTE_LEAF_FLAGS);
+    if (has_out)
+        pinned_l2[shadow_out_l2_idx] = dart_pa_to_pte(g->shadow_out_pa, DART_G_PTE_LEAF_FLAGS);
     dart_clean(g, pinned_l2, DART_G_PG_SIZE);
     g->shadow_l1[shadow_l1_idx] = dart_pa_to_pte(pinned_l2_pa, DART_G_PTE_VALID);
     dart_clean(g, g->shadow_l1, DART_G_PG_SIZE);
@@ -258,8 +287,9 @@ u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova)
         return 0;
 
     u64 low = iova & DART_G_LOW_MASK;
-    /* Refuse translation of EL2's reserved shadow_iova slot so guest can never self-alias it. */
-    if ((low & ~(DART_G_PG_SIZE - 1)) == g->shadow_iova)
+    u64 low_pg = low & ~(DART_G_PG_SIZE - 1);
+    /* Refuse translation of EL2's reserved shadow IOVA slots so guest can never self-alias them. */
+    if (low_pg == g->shadow_iova || (g->shadow_out_pa != 0 && low_pg == g->shadow_out_iova))
         return 0;
 
     u32 l1_idx = (u32)((low >> DART_G_L1_SHIFT) & 0x7ffULL);

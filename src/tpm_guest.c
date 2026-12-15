@@ -200,6 +200,7 @@ static struct {
     u64 sep_latched_msg0;
     bool sep_msg0_valid;
     u8 *sep_shadow;
+    u8 *sep_shadow_out;
     u64 pcr_gen;
     u64 impl[TPMG_MAX_IMPL];
     int n_impl;
@@ -2514,11 +2515,68 @@ static bool tpmg_sep_read_guest(void *ctx, u64 guest_iova, u8 *dst, size_t len)
     return true;
 }
 
+static u32 tpmg_sep_hw_read32(void *ctx, u32 off)
+{
+    UNUSED(ctx);
+    return read32(tpmg.sep_mbox + off);
+}
+
+static u64 tpmg_sep_hw_read64(void *ctx, u32 off)
+{
+    UNUSED(ctx);
+    return read64(tpmg.sep_mbox + off);
+}
+
+static void tpmg_sep_hw_write64(void *ctx, u32 off, u64 val)
+{
+    UNUSED(ctx);
+    write64(tpmg.sep_mbox + off, val);
+}
+
+static void tpmg_sep_hw_clean(void *ctx, const void *buf, size_t len)
+{
+    UNUSED(ctx);
+    dc_cvac_range((void *)buf, len);
+    sysop("dsb sy");
+}
+
+static void tpmg_sep_hw_inval(void *ctx, void *buf, size_t len)
+{
+    UNUSED(ctx);
+    dc_civac_range(buf, len);
+    sysop("dsb sy");
+}
+
+static const struct attest_sep_hw_ops tpmg_sep_hw_ops = {
+    .read32 = tpmg_sep_hw_read32,
+    .read64 = tpmg_sep_hw_read64,
+    .write64 = tpmg_sep_hw_write64,
+    .clean_buf = tpmg_sep_hw_clean,
+    .inval_buf = tpmg_sep_hw_inval,
+    .max_polls = 2000000U,
+};
+
 static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     static u32 denied_logged;
     u64 off = addr - tpmg.sep_mbox;
     u64 access_size = width <= 4 ? (1ULL << width) : 0ULL;
+
+    /*
+     * Mediated receive path (I2A_CTRL, I2A_RECV0, I2A_RECV1):
+     * drains EL2's interleaved guest_rx FIFO ring before hardware so EL2-originated
+     * SEP calls never lose Touch ID, xART, FileVault, or HWRNG replies.
+     */
+    if (!write && tpmg.sep_gate &&
+        (off == ATTEST_SEP_MBOX_I2A_CTRL || off == ATTEST_SEP_MBOX_I2A_RECV0 ||
+         off == ATTEST_SEP_MBOX_I2A_RECV1)) {
+        spin_lock(&tpmg_sep_lock);
+        bool handled =
+            attest_sep_gate_mbox_recv(tpmg.sep_gate, (u32)off, val, width, &tpmg_sep_hw_ops, NULL);
+        spin_unlock(&tpmg_sep_lock);
+        if (handled)
+            return true;
+    }
 
     /*
      * Mediated send window [A2I_SEND0, A2I_SEND1 + 8):
@@ -2681,13 +2739,14 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
         return;
 
     tpmg.sep_gate = calloc(1, sizeof(*tpmg.sep_gate));
-    tpmg.sep_shadow = memalign(SZ_16K, SZ_16K);
+    tpmg.sep_shadow = memalign(SZ_16K, 2 * SZ_16K);
     if (!tpmg.sep_gate || !tpmg.sep_shadow) {
         tpmg.sep_gate = NULL;
         return;
     }
-    memset(tpmg.sep_shadow, 0, SZ_16K);
-    dc_cvac_range(tpmg.sep_shadow, SZ_16K);
+    tpmg.sep_shadow_out = tpmg.sep_shadow + SZ_16K;
+    memset(tpmg.sep_shadow, 0, 2 * SZ_16K);
+    dc_cvac_range(tpmg.sep_shadow, 2 * SZ_16K);
     tpmg.sep_mbox = sep_pa + TPMG_ASC_MBOX_OFF;
     tpmg.sep_dart = dart_pa;
     tpmg.sep_sid = sid;
@@ -2721,6 +2780,8 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas, 8,
                                DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow, scratch, &tpmg_dart_ops,
                                &tpmg.sep_dart) != 0 ||
+        attest_dart_guard_set_shadow_out(dg, DART_G_SHADOW_OUT_IOVA, (u64)tpmg.sep_shadow_out) !=
+            0 ||
         hv_map_hook(tpmg.sep_dart, tpmg_sep_dart_hook, SZ_16K) != 0 ||
         hv_map_hook(tpmg.sep_mbox, tpmg_sep_mbox_hook, SZ_16K) != 0) {
         tpmg.sep_gate = NULL;
@@ -2728,6 +2789,9 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     }
     tpmg.sep_dart_guard = dg;
     tpmg.sep_gate->shadow_iova = DART_G_SHADOW_IOVA;
+    tpmg.sep_gate->shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    tpmg.sep_gate->shadow_out_buf = tpmg.sep_shadow_out;
+    tpmg.sep_gate->shadow_out_cap = SZ_16K;
     printf("TPMG-SEP: mbox=0x%lx dart=0x%lx sid=%u\n", tpmg.sep_mbox, tpmg.sep_dart, tpmg.sep_sid);
 }
 
@@ -2936,11 +3000,23 @@ static int tpmg_eng_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_l
     return rc;
 }
 
+static int tpmg_eng_sep_oska_exec(void *ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,
+                                  size_t dev_cap, size_t *dev_len_out)
+{
+    UNUSED(ctx);
+    if (!tpmg.sep_gate || !tpmg.sep_mbox)
+        return -1;
+    /* Lock order: tpmg_attest_lock -> tpmg_sep_lock. */
+    spin_lock(&tpmg_sep_lock);
+    int rc = attest_sep_channel_oska_exec(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL, ool_in, ool_len,
+                                          dev_out, dev_cap, dev_len_out);
+    spin_unlock(&tpmg_sep_lock);
+    return rc;
+}
+
 static const struct attest_engine_ops tpmg_eng_ops = {
     .tpm_exec = tpmg_eng_tpm_exec,
-    /* EL2-originated SEP SKS oska(9,2) channel remains unattached until persistent EL2 ref-key
-     * provisioning lands (keeping eng->sep_ready=false and BEGIN fail-closed PREREQ=-3). */
-    .sep_oska_exec = NULL,
+    .sep_oska_exec = tpmg_eng_sep_oska_exec,
 };
 
 static u64 tpmg_attest_now(void *ctx)

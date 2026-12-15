@@ -646,10 +646,249 @@ static void test_sep_mediation_gate(void)
     struct attest_sep_gate m4_gate;
     attest_sep_gate_init(&m4_gate, 0x800000000ULL, 0x400000ULL, DART_G_SHADOW_IOVA, shadow,
                          sizeof(shadow), mock_read_guest, &gm);
+    m4_gate.shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    m4_gate.shadow_out_cap = 16384;
     u64 m4_in = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
                 ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000200000ULL >> 12) << 32);
     assert(attest_sep_gate_mbox_send(&m4_gate, &m4_in) == ATTEST_SEP_ALLOW);
     assert((m4_in >> 32) == (0x1003fffc000ULL >> 12));
+
+    /* Guest cannot spoof EL2 reserved control tags (0xa0..0xaf) or SKS seqs (0x10..0x1f). */
+    u64 bad_tag = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_EL2_CTL_TAG_BASE << 8) |
+                  ((u64)ATTEST_SEP_CTL_OUT_SIZE << 16) | ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) |
+                  (4096ULL << 32);
+    assert(attest_sep_gate_mbox_send(&m4_gate, &bad_tag) == ATTEST_SEP_DENY_BOUNDS);
+
+    u64 bad_seq = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, ATTEST_SEP_EL2_SEQ_BASE, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &bad_seq) == ATTEST_SEP_DENY_BOUNDS);
+
+    /* Guest cannot register OUT_ADDR aliasing EL2 shadow_iova or shadow_out_iova. */
+    u64 alias_out = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) |
+                    ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x1003fff8000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&m4_gate, &alias_out) == ATTEST_SEP_DENY_BOUNDS);
+    u64 alias_in = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) |
+                   ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x1003fffc000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&m4_gate, &alias_in) == ATTEST_SEP_DENY_BOUNDS);
+}
+
+/* ---- EL2 SEP live channel + guest RX FIFO demux tests ---- */
+
+struct mock_sep_hw {
+    u64 cur_out_iova;
+    u32 cur_out_size;
+    struct attest_sep_msg rx[32];
+    u32 rx_head, rx_count;
+    u64 tx_log[16];
+    u32 tx_count;
+    u64 send_latched0;
+    bool inject_sks_err;
+    bool drop_sks_reply;
+    bool inject_interleaved;
+    u8 *shadow_out_buf;
+};
+
+static void mock_sep_hw_push_rx(struct mock_sep_hw *h, u64 m0, u64 m1)
+{
+    assert(h->rx_count < 32);
+    u32 idx = (h->rx_head + h->rx_count) & 31U;
+    h->rx[idx].msg0 = m0;
+    h->rx[idx].msg1 = m1;
+    h->rx_count++;
+}
+
+static u32 mock_sep_hw_read32(void *ctx, u32 off)
+{
+    struct mock_sep_hw *h = ctx;
+    if (off == ATTEST_SEP_MBOX_A2I_CTRL)
+        return 0; /* never full */
+    if (off == ATTEST_SEP_MBOX_I2A_CTRL)
+        return h->rx_count == 0 ? ATTEST_SEP_MBOX_CTRL_EMPTY : 0U;
+    return 0;
+}
+
+static u64 mock_sep_hw_read64(void *ctx, u32 off)
+{
+    struct mock_sep_hw *h = ctx;
+    if (off == ATTEST_SEP_MBOX_I2A_RECV0) {
+        assert(h->rx_count > 0);
+        return h->rx[h->rx_head].msg0;
+    }
+    if (off == ATTEST_SEP_MBOX_I2A_RECV1) {
+        assert(h->rx_count > 0);
+        u64 m1 = h->rx[h->rx_head].msg1;
+        h->rx_head = (h->rx_head + 1U) & 31U;
+        h->rx_count--;
+        return m1;
+    }
+    return 0;
+}
+
+static void mock_sep_hw_write64(void *ctx, u32 off, u64 val)
+{
+    struct mock_sep_hw *h = ctx;
+    if (off == ATTEST_SEP_MBOX_A2I_SEND0) {
+        h->send_latched0 = val;
+        return;
+    }
+    if (off != ATTEST_SEP_MBOX_A2I_SEND1)
+        return;
+
+    u64 m0 = h->send_latched0;
+    if (h->tx_count < 16)
+        h->tx_log[h->tx_count++] = m0;
+
+    u8 ep = (u8)(m0 & 0xffU);
+    u8 tag = (u8)((m0 >> 8) & 0xffU);
+    u8 ty = (u8)((m0 >> 16) & 0xffU);
+    u8 param = (u8)((m0 >> 24) & 0xffU);
+    u32 data = (u32)(m0 >> 32);
+
+    if (ep == ATTEST_SEP_EP_CONTROL && param == ATTEST_SEP_EP_SKS_DEFAULT) {
+        if (ty == ATTEST_SEP_CTL_OUT_SIZE)
+            h->cur_out_size = data;
+        else if (ty == ATTEST_SEP_CTL_OUT_ADDR)
+            h->cur_out_iova = (u64)data << 12;
+        u64 ack =
+            (u64)ATTEST_SEP_EP_CONTROL | ((u64)tag << 8) | ((u64)ATTEST_SEP_CTL_REPLY_TYPE << 16);
+        mock_sep_hw_push_rx(h, ack, 0);
+        return;
+    }
+
+    if (ep == ATTEST_SEP_EP_SKS_DEFAULT && tag == ATTEST_SKS_OP_PERFORM_OP) {
+        if (h->inject_interleaved) {
+            /* Interleaved Touch ID (EP_SBIO=0x08) and HWRNG (EP_CONTROL tag 0xe7) replies. */
+            mock_sep_hw_push_rx(h, 0x0000123400010008ULL, 0xaaaa5555ULL);
+            mock_sep_hw_push_rx(h, 0xdeadbeef0001e700ULL, 0x11223344ULL);
+        }
+        if (h->drop_sks_reply)
+            return;
+
+        /* Write a valid SKS reply image into EL2 shadow_out_buf (verify M4 fabric alias!). */
+        assert(h->cur_out_iova == 0x1003fff8000ULL);
+        u32 rsp_len = ATTEST_SKS_IMAGE_HEADER_WIRE + 8U + 16U;
+        memset(h->shadow_out_buf, 0, rsp_len);
+        h->shadow_out_buf[0] = ATTEST_SKS_IMAGE_HEADER_SIZE;
+        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 4] = 16U;
+        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 8] = 0x30U;
+        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 9] = 0x0eU;
+        memset(h->shadow_out_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 10, 0x7c, 14);
+
+        u8 status = h->inject_sks_err ? 5U : 0U;
+        u64 rsp0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                   ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) | ((u64)ty << 16) |
+                   ((u64)status << 24) | ((u64)rsp_len << 48);
+        mock_sep_hw_push_rx(h, rsp0, 0);
+    }
+}
+
+static void test_sep_el2_channel_and_demux(void)
+{
+    struct mock_guest_mem *gm = calloc(1, sizeof(*gm));
+    u8 *sh_in = calloc(1, 16384);
+    u8 *sh_out = calloc(1, 16384);
+    u8 *ool = calloc(1, 4096);
+    assert(gm && sh_in && sh_out && ool);
+    gm->base_iova = 0x10000200000ULL;
+    gm->size = sizeof(gm->buf);
+
+    struct attest_sep_gate gate;
+    attest_sep_gate_init(&gate, 0x800000000ULL, 0x400000ULL, DART_G_SHADOW_IOVA, sh_in, 16384,
+                         mock_read_guest, gm);
+    gate.shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    gate.shadow_out_buf = sh_out;
+    gate.shadow_out_cap = 16384;
+
+    /* Guest registers M4-aliased SKS inbound + outbound OOL buffers. */
+    u64 m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_SIZE << 16) |
+            ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (16384ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000200000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_SIZE << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (8192ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000240000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+
+    struct mock_sep_hw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.cur_out_iova = 0x10000240000ULL;
+    hw.cur_out_size = 8192U;
+    hw.shadow_out_buf = sh_out;
+    hw.inject_interleaved = true;
+
+    static const struct attest_sep_hw_ops hw_ops = {
+        .read32 = mock_sep_hw_read32,
+        .read64 = mock_sep_hw_read64,
+        .write64 = mock_sep_hw_write64,
+        .max_polls = 64,
+    };
+
+    static const u8 refkey[6] = {0x30, 0x04, 0x05, 0x00, 0x05, 0x00};
+    u8 binding_d[32];
+    memset(binding_d, 0x42, sizeof(binding_d));
+    size_t ool_len = 0;
+    assert(attest_engine_build_oska_dak_ool(0x1001U, refkey, sizeof(refkey), binding_d, ool, 4096,
+                                            &ool_len) == 0);
+
+    /* 1. Full EL2 oska(9,2) exchange with interleaved Touch ID & HWRNG replies. */
+    u8 dev_out[256];
+    size_t dev_len = 0;
+    assert(attest_sep_channel_oska_exec(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out),
+                                        &dev_len) == 0);
+    assert(dev_len == 16 && dev_out[0] == 0x30 && dev_out[1] == 0x0e && gate.el2_oska_calls == 1);
+    /* Linux outbound OOL registration must be restored and EL2 shadows zeroed. */
+    assert(hw.cur_out_iova == 0x10000240000ULL && hw.cur_out_size == 8192U);
+    for (size_t i = 0; i < 256; i++)
+        assert(sh_in[i] == 0 && sh_out[i] == 0);
+
+    /* Guest must see EMPTY==0 and drain both interleaved replies in exact FIFO order. */
+    assert(gate.guest_rx_count == 2);
+    u64 v[2] = {0, 0};
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_CTRL, v, 2, &hw_ops, &hw));
+    assert((v[0] & ATTEST_SEP_MBOX_CTRL_EMPTY) == 0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, v, 3, &hw_ops, &hw));
+    assert(v[0] == 0x0000123400010008ULL && gate.guest_rx_count == 2); /* peek does not pop */
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV1, v, 3, &hw_ops, &hw));
+    assert(v[0] == 0xaaaa5555ULL && gate.guest_rx_count == 1);
+    /* Drain 2nd buffered reply via 16-byte ldp at I2A_RECV0. */
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, v, 4, &hw_ops, &hw));
+    assert(v[0] == 0xdeadbeef0001e700ULL && v[1] == 0x11223344ULL && gate.guest_rx_count == 0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_CTRL, v, 2, &hw_ops, &hw));
+    assert((v[0] & ATTEST_SEP_MBOX_CTRL_EMPTY) != 0);
+
+    /* 2. Refusal while a guest SKS op is in flight, then success after guest drains its reply. */
+    gate.guest_sks_in_flight = 1;
+    assert(attest_sep_channel_oska_exec(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out),
+                                        &dev_len) == -1);
+    mock_sep_hw_push_rx(&hw,
+                        (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                            ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                            (0x60ULL << 16),
+                        0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, v, 4, &hw_ops, &hw));
+    assert(gate.guest_sks_in_flight == 0);
+
+    /* 3. Non-zero SEP status and timeout still restore Linux OUT_ADDR/OUT_SIZE and wipe shadows. */
+    hw.inject_interleaved = false;
+    hw.inject_sks_err = true;
+    assert(attest_sep_channel_oska_exec(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out),
+                                        &dev_len) == -1);
+    assert(hw.cur_out_iova == 0x10000240000ULL && hw.cur_out_size == 8192U);
+    assert(sh_in[0] == 0 && sh_out[0] == 0);
+
+    hw.inject_sks_err = false;
+    hw.drop_sks_reply = true;
+    assert(attest_sep_channel_oska_exec(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out),
+                                        &dev_len) == -1);
+    assert(hw.cur_out_iova == 0x10000240000ULL && hw.cur_out_size == 8192U);
+
+    free(ool);
+    free(sh_out);
+    free(sh_in);
+    free(gm);
 }
 
 /* ---- T8110 DART shadow page-table & DMA containment guard tests (P3) ---- */
@@ -775,18 +1014,23 @@ static void test_dart_sep_shadow_guard(void)
 
     assert(attest_dart_guard_init(g, true, 0, sl1, FAKE_SHADOW_L1_PA, sl2_vas, sl2_pas, 3,
                                   DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, &ops, env) == 0);
+    assert(attest_dart_guard_set_shadow_out(g, DART_G_SHADOW_OUT_IOVA,
+                                            FAKE_SHADOW_BUF + 0x4000ULL) == 0);
 
-    /* Init immediately adopts safe boot-time TTBR, switches HW to shadow_l1_pa, flushes TLB. */
+    /* Init + shadow_out pin both EL2 slots, switch HW to shadow_l1_pa, flush TLB. */
     assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
-    assert(env->tlb_flushes == 1);
+    assert(env->tlb_flushes == 2);
     assert(attest_dart_guard_translate(g, 0x00200000ULL) == FAKE_SAFE_DATA_PA);
     assert(attest_dart_guard_translate(g, 0x10000200000ULL) == FAKE_SAFE_DATA_PA);
-    /* Reserved shadow_iova is pinned in HW shadow_l2[0], and refused to guest translation. */
+    /* Reserved shadow_iova + shadow_out_iova are pinned in HW shadow_l2[0], refused to guest. */
     u32 sh_l1_idx = (u32)((DART_G_SHADOW_IOVA >> DART_G_L1_SHIFT) & 0x7ffU);
     u32 sh_l2_idx = (u32)((DART_G_SHADOW_IOVA >> DART_G_PG_SHIFT) & 0x7ffU);
+    u32 sh_out_l2_idx = (u32)((DART_G_SHADOW_OUT_IOVA >> DART_G_PG_SHIFT) & 0x7ffU);
     assert(sl1[sh_l1_idx] == test_mk_pte(FAKE_SHADOW_L2_0, DART_G_PTE_VALID));
     assert(sl2_0[sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+    assert(sl2_0[sh_out_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
     assert(attest_dart_guard_translate(g, DART_G_SHADOW_IOVA) == 0);
+    assert(attest_dart_guard_translate(g, DART_G_SHADOW_OUT_IOVA) == 0);
 
     /* PARAMS2 readback clears BYPASS bit while keeping other feature bits. */
     u64 v = 0;
@@ -833,22 +1077,25 @@ static void test_dart_sep_shadow_guard(void)
     assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, true, 2));
     assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
 
-    /* Guest plants: safe PTE + EL2 AK_priv PTE + hostile hijack on DART_G_SHADOW_IOVA. */
+    /* Guest plants: safe PTE + EL2 AK_priv PTE + hostile hijacks on both shadow IOVA slots. */
     env->guest_l1[sh_l1_idx] = test_mk_pte(FAKE_GUEST_L2B_PA, DART_G_PTE_VALID);
     env->guest_l2a[0x81] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
     env->guest_l2b[sh_l2_idx] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+    env->guest_l2b[sh_out_l2_idx] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
     env->guest_l2b[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
 
     v = test_mk_ttbr(FAKE_GUEST_L1_PA);
     assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, true, 2));
     assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
-    assert(g->stripped_ptes == 2);
-    /* Safe mappings survive; EL2 AK_priv stripped; shadow_iova stays pinned to EL2 shadow_buf. */
+    assert(g->stripped_ptes == 3);
+    /* Safe mappings survive; EL2 AK_priv stripped; both shadow IOVAs stay pinned to EL2 buffers. */
     assert(attest_dart_guard_translate(g, 0x00200000ULL) == FAKE_SAFE_DATA_PA);
     assert(attest_dart_guard_translate(g, 0x00204000ULL) == 0);
     assert(attest_dart_guard_translate(g, (u64)sh_l1_idx << DART_G_L1_SHIFT) == FAKE_SAFE_DATA_PA);
     assert(sl2_0[sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+    assert(sl2_0[sh_out_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
     assert(attest_dart_guard_translate(g, DART_G_SHADOW_IOVA) == 0);
+    assert(attest_dart_guard_translate(g, DART_G_SHADOW_OUT_IOVA) == 0);
 
     /* Non-SEP stream SID=20: clean table accepted, then L2 mutates to EL2 PA -> TLB_CMD kills it.
      */
@@ -1554,6 +1801,7 @@ int main(void)
     test_binding_vector_89();
     test_smccc_lifecycle_and_errors();
     test_sep_mediation_gate();
+    test_sep_el2_channel_and_demux();
     test_dart_sep_shadow_guard();
     test_platform_dma_guards();
     test_attest_engine_e2e_89();

@@ -8,6 +8,7 @@
  */
 
 #include "attest_sep_gate.h"
+#include "attest_engine.h"
 #include "attest_monitor.h"
 
 #ifdef ATTEST_MONITOR_HOST
@@ -244,6 +245,36 @@ void attest_sep_gate_init(struct attest_sep_gate *gate, u64 el2_priv_base, u64 e
     gate->read_ctx = read_ctx;
 }
 
+static bool sep_iova_aliases_el2_shadow(const struct attest_sep_gate *gate, u64 iova, u64 size)
+{
+    u64 low = iova & ((1ULL << 36) - 1ULL);
+    u64 span = size ? size : 0x4000ULL;
+    if (low > ((1ULL << 36) - 1ULL) - span)
+        return true;
+    u64 end = low + span;
+    if (gate->shadow_iova != 0) {
+        u64 s = gate->shadow_iova & ((1ULL << 36) - 1ULL);
+        u64 e = s + (gate->shadow_cap ? (u64)gate->shadow_cap : 0x4000ULL);
+        if (end > s && low < e)
+            return true;
+    }
+    if (gate->shadow_out_iova != 0) {
+        u64 s = gate->shadow_out_iova & ((1ULL << 36) - 1ULL);
+        u64 e = s + (gate->shadow_out_cap ? (u64)gate->shadow_out_cap : 0x4000ULL);
+        if (end > s && low < e)
+            return true;
+    }
+    return false;
+}
+
+static u64 sep_wire_shadow_iova(u64 shadow_iova, u64 guest_ref_iova)
+{
+    u64 wire = shadow_iova;
+    if ((wire & ~((1ULL << 36) - 1ULL)) == 0)
+        wire |= guest_ref_iova & ~((1ULL << 36) - 1ULL);
+    return wire;
+}
+
 enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, u64 *msg0_inout)
 {
     if (!gate || !msg0_inout)
@@ -256,28 +287,57 @@ enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, 
     u8 param = (u8)((msg0 >> 24) & 0xffU);
     u32 data = (u32)(msg0 >> 32);
 
-    /* Track guest SKS inbound OOL registration and redirect SEP to EL2 shadow IOVA when set. */
+    /* Reserve EL2 control tag window (0xa0..0xaf) so guest replies cannot alias EL2 control ops. */
+    if (ep == ATTEST_SEP_EP_CONTROL && (selector & 0xf0U) == ATTEST_SEP_EL2_CTL_TAG_BASE) {
+        gate->blocked_malformed++;
+        return ATTEST_SEP_DENY_BOUNDS;
+    }
+
+    /* Track guest SKS OOL registration and redirect SEP inbound to EL2 shadow IOVA when set. */
     if (ep == ATTEST_SEP_EP_CONTROL && param == gate->sks_ep) {
         if (ty == ATTEST_SEP_CTL_IN_ADDR) {
-            gate->guest_sks_in_iova = (u64)data << 12;
+            u64 in_iova = (u64)data << 12;
+            if (sep_iova_aliases_el2_shadow(gate, in_iova, gate->guest_sks_in_size)) {
+                gate->blocked_malformed++;
+                return ATTEST_SEP_DENY_BOUNDS;
+            }
+            gate->guest_sks_in_iova = in_iova;
             if (gate->shadow_iova != 0) {
                 if ((gate->shadow_iova & 0xfffULL) != 0 ||
                     (gate->shadow_iova >> 12) > 0xffffffffULL)
                     return ATTEST_SEP_DENY_BOUNDS;
-                /* Preserve Apple Silicon fabric alias bits (>= bit 36, e.g. 0x100_0000_0000 on
-                 * M4) from the guest window when shadow_iova is a low 36-bit DART DVA. */
-                u64 wire_shadow = gate->shadow_iova;
-                if ((wire_shadow & ~((1ULL << 36) - 1ULL)) == 0)
-                    wire_shadow |= gate->guest_sks_in_iova & ~((1ULL << 36) - 1ULL);
-                u64 shadow_field = wire_shadow >> 12;
-                *msg0_inout = (msg0 & 0xffffffffULL) | (shadow_field << 32);
+                u64 wire_shadow = sep_wire_shadow_iova(gate->shadow_iova, gate->guest_sks_in_iova);
+                *msg0_inout = (msg0 & 0xffffffffULL) | ((wire_shadow >> 12) << 32);
             }
             return ATTEST_SEP_ALLOW;
         }
         if (ty == ATTEST_SEP_CTL_IN_SIZE) {
+            if (gate->guest_sks_in_iova != 0 &&
+                sep_iova_aliases_el2_shadow(gate, gate->guest_sks_in_iova, data)) {
+                gate->blocked_malformed++;
+                return ATTEST_SEP_DENY_BOUNDS;
+            }
             gate->guest_sks_in_size = data;
             if (gate->shadow_iova != 0 && data > gate->shadow_cap)
                 *msg0_inout = (msg0 & 0xffffffffULL) | ((u64)gate->shadow_cap << 32);
+            return ATTEST_SEP_ALLOW;
+        }
+        if (ty == ATTEST_SEP_CTL_OUT_ADDR) {
+            u64 out_iova = (u64)data << 12;
+            if (sep_iova_aliases_el2_shadow(gate, out_iova, gate->guest_sks_out_size)) {
+                gate->blocked_malformed++;
+                return ATTEST_SEP_DENY_BOUNDS;
+            }
+            gate->guest_sks_out_iova = out_iova;
+            return ATTEST_SEP_ALLOW;
+        }
+        if (ty == ATTEST_SEP_CTL_OUT_SIZE) {
+            if (gate->guest_sks_out_iova != 0 &&
+                sep_iova_aliases_el2_shadow(gate, gate->guest_sks_out_iova, data)) {
+                gate->blocked_malformed++;
+                return ATTEST_SEP_DENY_BOUNDS;
+            }
+            gate->guest_sks_out_size = data;
             return ATTEST_SEP_ALLOW;
         }
         return ATTEST_SEP_ALLOW;
@@ -290,6 +350,12 @@ enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, 
 
     if (ep != gate->sks_ep)
         return ATTEST_SEP_ALLOW;
+
+    /* Reserve EL2 SKS sequence range (0x10..0x1f); Linux uses 0x60..0x7f. */
+    if ((ty & 0xf0U) == ATTEST_SEP_EL2_SEQ_BASE) {
+        gate->blocked_malformed++;
+        return ATTEST_SEP_DENY_BOUNDS;
+    }
 
     u32 image_len = (u32)((msg0 >> 48) & 0xffffU);
     if (!gate->shadow_buf || !gate->read_guest) {
@@ -326,7 +392,234 @@ enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, 
     }
 
     gate->allowed_sks_ops++;
+    gate->guest_sks_in_flight++;
     return ATTEST_SEP_ALLOW;
+}
+
+static void sep_observe_guest_rx(struct attest_sep_gate *gate, u64 msg0)
+{
+    u8 ep = (u8)(msg0 & 0xffU);
+    u8 sel = (u8)((msg0 >> 8) & 0xffU);
+    if (ep == gate->sks_ep && (sel & ATTEST_SKS_REPLY_BIT) != 0 && gate->guest_sks_in_flight > 0)
+        gate->guest_sks_in_flight--;
+}
+
+static bool sep_guest_rx_push(struct attest_sep_gate *gate, u64 msg0, u64 msg1)
+{
+    if (gate->guest_rx_count >= ATTEST_SEP_GUEST_RX_CAP)
+        return false;
+    u8 tail = (u8)((gate->guest_rx_head + gate->guest_rx_count) & (ATTEST_SEP_GUEST_RX_CAP - 1U));
+    gate->guest_rx[tail].msg0 = msg0;
+    gate->guest_rx[tail].msg1 = msg1;
+    gate->guest_rx_count++;
+    return true;
+}
+
+bool attest_sep_gate_mbox_recv(struct attest_sep_gate *gate, u32 off, u64 *val, int width,
+                               const struct attest_sep_hw_ops *hw, void *hw_ctx)
+{
+    if (!gate || !val || !hw || !hw->read32 || !hw->read64)
+        return false;
+
+    if (off == ATTEST_SEP_MBOX_I2A_CTRL && width == 2) {
+        u32 ctrl = hw->read32(hw_ctx, ATTEST_SEP_MBOX_I2A_CTRL);
+        if (gate->guest_rx_count > 0)
+            ctrl &= ~ATTEST_SEP_MBOX_CTRL_EMPTY;
+        *val = ctrl;
+        return true;
+    }
+
+    if (off == ATTEST_SEP_MBOX_I2A_RECV0 && width == 3) {
+        if (gate->guest_rx_count > 0) {
+            *val = gate->guest_rx[gate->guest_rx_head].msg0;
+            return true;
+        }
+        u64 m0 = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV0);
+        sep_observe_guest_rx(gate, m0);
+        *val = m0;
+        return true;
+    }
+
+    if (off == ATTEST_SEP_MBOX_I2A_RECV1 && width == 3) {
+        if (gate->guest_rx_count > 0) {
+            u64 m0 = gate->guest_rx[gate->guest_rx_head].msg0;
+            u64 m1 = gate->guest_rx[gate->guest_rx_head].msg1;
+            gate->guest_rx_head = (u8)((gate->guest_rx_head + 1U) & (ATTEST_SEP_GUEST_RX_CAP - 1U));
+            gate->guest_rx_count--;
+            sep_observe_guest_rx(gate, m0);
+            *val = m1;
+            return true;
+        }
+        *val = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV1);
+        return true;
+    }
+
+    if (off == ATTEST_SEP_MBOX_I2A_RECV0 && width == 4) {
+        if (gate->guest_rx_count > 0) {
+            u64 m0 = gate->guest_rx[gate->guest_rx_head].msg0;
+            u64 m1 = gate->guest_rx[gate->guest_rx_head].msg1;
+            gate->guest_rx_head = (u8)((gate->guest_rx_head + 1U) & (ATTEST_SEP_GUEST_RX_CAP - 1U));
+            gate->guest_rx_count--;
+            sep_observe_guest_rx(gate, m0);
+            val[0] = m0;
+            val[1] = m1;
+            return true;
+        }
+        u64 m0 = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV0);
+        u64 m1 = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV1);
+        sep_observe_guest_rx(gate, m0);
+        val[0] = m0;
+        val[1] = m1;
+        return true;
+    }
+
+    return false;
+}
+
+static bool sep_hw_send(const struct attest_sep_hw_ops *hw, void *hw_ctx, u64 msg0, u64 msg1)
+{
+    u32 limit = hw->max_polls ? hw->max_polls : 100000U;
+    for (u32 i = 0; i < limit; i++) {
+        if ((hw->read32(hw_ctx, ATTEST_SEP_MBOX_A2I_CTRL) & ATTEST_SEP_MBOX_CTRL_FULL) == 0) {
+            hw->write64(hw_ctx, ATTEST_SEP_MBOX_A2I_SEND0, msg0);
+            hw->write64(hw_ctx, ATTEST_SEP_MBOX_A2I_SEND1, msg1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Polls HW I2A FIFO for a message matching (msg0 & mask) == want, buffering non-matches. */
+static bool sep_hw_wait_reply(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                              void *hw_ctx, u64 mask, u64 want, u64 *msg0_out)
+{
+    u32 limit = hw->max_polls ? hw->max_polls : 100000U;
+    for (u32 i = 0; i < limit; i++) {
+        if ((hw->read32(hw_ctx, ATTEST_SEP_MBOX_I2A_CTRL) & ATTEST_SEP_MBOX_CTRL_EMPTY) != 0)
+            continue;
+        /* Stop popping HW FIFO if guest_rx has no room for a potential non-matching reply. */
+        if (gate->guest_rx_count >= ATTEST_SEP_GUEST_RX_CAP) {
+            u64 peek0 = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV0);
+            if ((peek0 & mask) != want)
+                return false;
+            (void)hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV1);
+            *msg0_out = peek0;
+            return true;
+        }
+        u64 m0 = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV0);
+        u64 m1 = hw->read64(hw_ctx, ATTEST_SEP_MBOX_I2A_RECV1);
+        if ((m0 & mask) == want) {
+            *msg0_out = m0;
+            return true;
+        }
+        if (!sep_guest_rx_push(gate, m0, m1))
+            return false;
+    }
+    return false;
+}
+
+static bool sep_hw_set_sks_out(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                               void *hw_ctx, u64 out_iova, u32 out_size)
+{
+    if ((out_iova & 0xfffULL) != 0 || (out_iova >> 12) > 0xffffffffULL || out_size == 0)
+        return false;
+
+    u8 tag_sz = (u8)(ATTEST_SEP_EL2_CTL_TAG_BASE |
+                     (gate->el2_ctl_tag_next++ & ATTEST_SEP_EL2_CTL_TAG_MASK));
+    u64 m_sz = (u64)ATTEST_SEP_EP_CONTROL | ((u64)tag_sz << 8) |
+               ((u64)ATTEST_SEP_CTL_OUT_SIZE << 16) | ((u64)gate->sks_ep << 24) |
+               ((u64)out_size << 32);
+    u64 want_sz =
+        (u64)ATTEST_SEP_EP_CONTROL | ((u64)tag_sz << 8) | ((u64)ATTEST_SEP_CTL_REPLY_TYPE << 16);
+    u64 ack = 0;
+    if (!sep_hw_send(hw, hw_ctx, m_sz, 0) ||
+        !sep_hw_wait_reply(gate, hw, hw_ctx, 0x00ffffffULL, want_sz, &ack))
+        return false;
+
+    u8 tag_ad = (u8)(ATTEST_SEP_EL2_CTL_TAG_BASE |
+                     (gate->el2_ctl_tag_next++ & ATTEST_SEP_EL2_CTL_TAG_MASK));
+    u64 m_ad = (u64)ATTEST_SEP_EP_CONTROL | ((u64)tag_ad << 8) |
+               ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) | ((u64)gate->sks_ep << 24) |
+               ((out_iova >> 12) << 32);
+    u64 want_ad =
+        (u64)ATTEST_SEP_EP_CONTROL | ((u64)tag_ad << 8) | ((u64)ATTEST_SEP_CTL_REPLY_TYPE << 16);
+    return sep_hw_send(hw, hw_ctx, m_ad, 0) &&
+           sep_hw_wait_reply(gate, hw, hw_ctx, 0x00ffffffULL, want_ad, &ack);
+}
+
+int attest_sep_channel_oska_exec(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                                 void *hw_ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,
+                                 size_t dev_cap, size_t *dev_len_out)
+{
+    if (!gate || !hw || !hw->read32 || !hw->read64 || !hw->write64 || !ool_in || !dev_out ||
+        !dev_len_out)
+        return -1;
+
+    /* Require fully registered guest SKS endpoints, EL2 shadows, idle guest SKS, and RX headroom.
+     */
+    if (!gate->shadow_buf || !gate->shadow_out_buf || gate->shadow_iova == 0 ||
+        gate->shadow_out_iova == 0 || gate->shadow_cap == 0 || gate->shadow_out_cap == 0 ||
+        gate->guest_sks_in_iova == 0 || gate->guest_sks_out_iova == 0 ||
+        gate->guest_sks_out_size == 0 || gate->guest_sks_in_flight != 0 ||
+        gate->guest_rx_count > ATTEST_SEP_GUEST_RX_CAP / 2U)
+        return -1;
+    if (ool_len < ATTEST_SKS_IMAGE_HEADER_WIRE || ool_len > gate->shadow_cap || ool_len > 0xffffU)
+        return -1;
+
+    memcpy(gate->shadow_buf, ool_in, ool_len);
+    if (ool_len < gate->shadow_cap)
+        memset(gate->shadow_buf + ool_len, 0, gate->shadow_cap - ool_len);
+    memset(gate->shadow_out_buf, 0, gate->shadow_out_cap);
+    if (hw->clean_buf) {
+        hw->clean_buf(hw_ctx, gate->shadow_buf, gate->shadow_cap);
+        hw->clean_buf(hw_ctx, gate->shadow_out_buf, gate->shadow_out_cap);
+    }
+
+    int rc = -1;
+    u64 shadow_out_wire = sep_wire_shadow_iova(gate->shadow_out_iova, gate->guest_sks_out_iova);
+    bool switched_out = sep_hw_set_sks_out(gate, hw, hw_ctx, shadow_out_wire, gate->shadow_out_cap);
+    if (!switched_out)
+        goto cleanup;
+
+    u8 seq = (u8)(ATTEST_SEP_EL2_SEQ_BASE | (gate->el2_seq_next++ & ATTEST_SEP_EL2_SEQ_MASK));
+    u64 req0 = (u64)gate->sks_ep | ((u64)ATTEST_SKS_OP_PERFORM_OP << 8) | ((u64)seq << 16) |
+               ((u64)ool_len << 48);
+    u64 want0 = (u64)gate->sks_ep | ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                ((u64)seq << 16);
+    u64 rsp0 = 0;
+
+    if (sep_hw_send(hw, hw_ctx, req0, 0) &&
+        sep_hw_wait_reply(gate, hw, hw_ctx, 0x00ffffffULL, want0, &rsp0)) {
+        u8 status = (u8)((rsp0 >> 24) & 0xffU);
+        u32 rsp_len = (u32)((rsp0 >> 48) & 0xffffU);
+        if (hw->inval_buf)
+            hw->inval_buf(hw_ctx, gate->shadow_out_buf, gate->shadow_out_cap);
+        if (status == 0 && rsp_len >= ATTEST_SKS_IMAGE_HEADER_WIRE &&
+            rsp_len <= gate->shadow_out_cap) {
+            const u8 *der = NULL;
+            size_t der_len = 0;
+            if (attest_engine_parse_sks_reply(gate->shadow_out_buf, rsp_len, &der, &der_len) == 0 &&
+                der_len <= dev_cap) {
+                memcpy(dev_out, der, der_len);
+                *dev_len_out = der_len;
+                gate->el2_oska_calls++;
+                rc = 0;
+            }
+        }
+    }
+
+cleanup:
+    /* Unconditionally restore Linux's EP_SKS outbound OOL registration and wipe EL2 shadows. */
+    if (switched_out)
+        (void)sep_hw_set_sks_out(gate, hw, hw_ctx, gate->guest_sks_out_iova,
+                                 gate->guest_sks_out_size);
+    attest_memzero_explicit(gate->shadow_buf, gate->shadow_cap);
+    attest_memzero_explicit(gate->shadow_out_buf, gate->shadow_out_cap);
+    if (hw->clean_buf) {
+        hw->clean_buf(hw_ctx, gate->shadow_buf, gate->shadow_cap);
+        hw->clean_buf(hw_ctx, gate->shadow_out_buf, gate->shadow_out_cap);
+    }
+    return rc;
 }
 
 bool attest_sep_gate_dart_pa_allowed(const struct attest_sep_gate *gate, u64 pa, u64 size)

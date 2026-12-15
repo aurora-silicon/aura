@@ -77,10 +77,12 @@ typedef uint64_t u64;
 #define DART_G_LOW_MASK  ((1ULL << 36) - 1ULL)     /* 36-bit two-level T8110 DVA */
 
 /*
- * Reserved EL2-only IOVA slot for dart-sep SKS inbound shadow buffer: top 16 KiB
- * of the 1 GiB window (strictly above typical apple,dma-range size 0x3ff00000).
+ * Reserved EL2-only IOVA slots for dart-sep SKS inbound/outbound shadow buffers:
+ * top two 16 KiB pages of the 1 GiB window (strictly above typical apple,dma-range
+ * size 0x3ff00000), sharing the same L1 slot (0x1f) and EL2 pinned L2 page.
  */
-#define DART_G_SHADOW_IOVA 0x3fffc000ULL
+#define DART_G_SHADOW_IOVA     0x3fffc000ULL
+#define DART_G_SHADOW_OUT_IOVA 0x3fff8000ULL
 
 /* Number of EL2-owned shadow L2 pages in the pool (covers up to 512 MiB of SEP IOVA space). */
 #define DART_G_SHADOW_L2_POOL 16U
@@ -114,9 +116,11 @@ struct attest_dart_guard {
     u64 shadow_l2_pa[DART_G_SHADOW_L2_POOL];
     u32 shadow_l2_count;
 
-    /* Pinned EL2-private SKS shadow buffer mapping (is_sep_dart only). */
+    /* Pinned EL2-private SKS shadow buffer mappings (is_sep_dart only). */
     u64 shadow_iova;
     u64 shadow_buf_pa;
+    u64 shadow_out_iova;
+    u64 shadow_out_pa;
 
     /* Guest's programmed L1 PAs per stream (kept in EL2; HW gets shadow_l1_pa for sep_sid). */
     u64 guest_l1_pa[DART_G_MAX_SIDS];
@@ -147,6 +151,13 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
                            const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
                            u64 shadow_buf_pa, u64 *scratch_page, const struct dart_guard_ops *ops,
                            void *ops_ctx);
+
+/*
+ * Pins an additional EL2-private outbound SKS shadow buffer at shadow_out_iova
+ * (adjacent to shadow_iova inside the same pinned L2 page) and refreshes HW TLB.
+ */
+int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out_iova,
+                                     u64 shadow_out_pa);
 
 /*
  * Synchronizes EL2's shadow L1/L2 for sep_sid from guest_l1_pa[sep_sid],
