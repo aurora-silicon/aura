@@ -107,10 +107,24 @@ static inline uint64_t ftpm_gxf_status(void)
 	return v;
 }
 
-static inline void ftpm_spin_lock(volatile uint32_t *lock)
+/*
+ * What the calling CPU writes to the state lock: the top of its GL2 stack
+ * slot, which no other CPU shares. The abort path uses it to tell whether the
+ * call it is unwinding holds the lock.
+ */
+static inline uint32_t ftpm_cpu_token(void)
+{
+	uintptr_t sp;
+
+	asm volatile("mov %0, sp" : "=r"(sp));
+	sp = (sp + GL2_FTPM_CPU_STACK_SIZE - 1) &
+	     ~(uintptr_t)(GL2_FTPM_CPU_STACK_SIZE - 1);
+	return (uint32_t)sp | 1U;
+}
+
+static inline void ftpm_spin_lock(volatile uint32_t *lock, uint32_t token)
 {
 	uint32_t val, status;
-	uint32_t one = 1;
 
 	asm volatile(
 		"1: ldaxr %w0, [%2]\n"
@@ -122,7 +136,7 @@ static inline void ftpm_spin_lock(volatile uint32_t *lock)
 		"   b     1b\n"
 		"3:\n"
 		: "=&r"(val), "=&r"(status)
-		: "r"(lock), "r"(one)
+		: "r"(lock), "r"(token)
 		: "memory");
 }
 
@@ -810,6 +824,7 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
 	struct gl2_ftpm_mailbox *mb = (struct gl2_ftpm_mailbox *)(base + GL2_FTPM_MBOX_OFF);
+	uint32_t token = ftpm_cpu_token();
 	int64_t ret = -38; /* -ENOSYS */
 
 	(void)arg2;
@@ -836,7 +851,7 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 
 		if (arg0 < 10 || arg0 > GL2_FTPM_MAX_TPM_BUF)
 			return -22;
-		ftpm_spin_lock(&st->lock);
+		ftpm_spin_lock(&st->lock, token);
 		ftpm_memcpy(st->scratch_cmd, mb->cmd_buf, cmd_len);
 		int rlen = ftpm_process_tpm2(st, ro, st->scratch_cmd, cmd_len,
 					     st->scratch_resp);
@@ -858,19 +873,19 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 	}
 
 	case GL2_FTPM_OP_QUOTE:
-		ftpm_spin_lock(&st->lock);
+		ftpm_spin_lock(&st->lock, token);
 		ret = ftpm_op_quote(st, ro, mb, (uint32_t)arg0);
 		ftpm_spin_unlock(&st->lock);
 		return ret;
 
 	case GL2_FTPM_OP_SEAL:
-		ftpm_spin_lock(&st->lock);
+		ftpm_spin_lock(&st->lock, token);
 		ret = ftpm_op_seal(st, mb, (uint32_t)arg0, (uint32_t)arg1);
 		ftpm_spin_unlock(&st->lock);
 		return ret;
 
 	case GL2_FTPM_OP_UNSEAL:
-		ftpm_spin_lock(&st->lock);
+		ftpm_spin_lock(&st->lock, token);
 		ret = ftpm_op_unseal(st, mb, (uint32_t)arg0);
 		ftpm_spin_unlock(&st->lock);
 		return ret;
@@ -878,4 +893,21 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 	default:
 		return -38; /* -ENOSYS */
 	}
+}
+
+/*
+ * Called by the abort stub with the stack reset to the entry frame, before it
+ * returns -EFAULT to the caller: a call that faulted while it held the state
+ * lock would otherwise leave every later call, on every CPU, spinning on it.
+ */
+void gl2_ftpm_abort_cleanup(uintptr_t base)
+{
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+
+	if (st->lock != ftpm_cpu_token())
+		return;
+
+	ftpm_zero(st->scratch_cmd, sizeof(st->scratch_cmd));
+	ftpm_zero(st->scratch_resp, sizeof(st->scratch_resp));
+	ftpm_spin_unlock(&st->lock);
 }
