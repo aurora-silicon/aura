@@ -44,11 +44,11 @@ static void dart_clean(struct attest_dart_guard *g, const void *va, size_t len)
 int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
                            u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
                            const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
-                           u64 shadow_buf_pa, u64 *scratch_page, const struct dart_guard_ops *ops,
-                           void *ops_ctx)
+                           u64 shadow_buf_pa, u64 *scratch_page, u64 *scratch_l2,
+                           const struct dart_guard_ops *ops, void *ops_ctx)
 {
     if (!g || !ops || !ops->pa_safe || !ops->read_page || !ops->hw_read32 || !ops->hw_write32 ||
-        !scratch_page)
+        !scratch_page || !scratch_l2 || scratch_page == scratch_l2)
         return -1;
     if (is_sep_dart) {
         if (sep_sid >= DART_G_MAX_SIDS || !shadow_l1 || (shadow_l1_pa & (DART_G_PG_SIZE - 1)) ||
@@ -62,7 +62,9 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
     memset(g, 0, sizeof(*g));
     g->is_sep_dart = is_sep_dart;
     g->sep_sid = sep_sid;
+    g->num_sids = DART_G_MAX_SIDS;
     g->scratch_page = scratch_page;
+    g->scratch_l2 = scratch_l2;
     g->ops = ops;
     g->ops_ctx = ops_ctx;
 
@@ -103,17 +105,16 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
 }
 
 /* Shared 2-level DART guest table audit (T8110/T6000 and legacy T8020). */
-bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_page,
-                             u64 l1_pa, bool legacy_t8020, u64 *stripped_ptes)
+bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_l1,
+                             u64 *scratch_l2, u64 l1_pa, bool legacy_t8020, u64 *stripped_ptes)
 {
-    if (!ops->pa_safe(ops_ctx, l1_pa, DART_G_PG_SIZE) ||
-        !ops->read_page(ops_ctx, l1_pa, scratch_page))
+    if (!scratch_l1 || !scratch_l2 || scratch_l1 == scratch_l2 ||
+        !ops->pa_safe(ops_ctx, l1_pa, DART_G_PG_SIZE) ||
+        !ops->read_page(ops_ctx, l1_pa, scratch_l1))
         return false;
 
-    u64 l2_pas[32];
-    u32 n_l2 = 0;
     for (u32 i = 0; i < DART_G_PTE_COUNT; i++) {
-        u64 l1e = scratch_page[i];
+        u64 l1e = scratch_l1[i];
         if (!(l1e & DART_G_PTE_VALID))
             continue;
         u64 l2_pa = legacy_t8020 ? (l1e & 0x000000ffffffc000ULL) : dart_pte_to_pa(l1e);
@@ -122,16 +123,10 @@ bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u6
                 (*stripped_ptes)++;
             return false;
         }
-        if (n_l2 >= 32)
-            return false;
-        l2_pas[n_l2++] = l2_pa;
-    }
-
-    for (u32 k = 0; k < n_l2; k++) {
-        if (!ops->read_page(ops_ctx, l2_pas[k], scratch_page))
+        if (!ops->read_page(ops_ctx, l2_pa, scratch_l2))
             return false;
         for (u32 j = 0; j < DART_G_PTE_COUNT; j++) {
-            u64 pte = scratch_page[j];
+            u64 pte = scratch_l2[j];
             if (!(pte & DART_G_PTE_VALID))
                 continue;
             u64 page_pa = legacy_t8020 ? (pte & 0x000000ffffffc000ULL) : dart_pte_to_pa(pte);
@@ -147,8 +142,30 @@ bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u6
 
 static bool audit_guest_table_safe(struct attest_dart_guard *g, u64 guest_l1_pa)
 {
-    return attest_dart_audit_l1_l2(g->ops, g->ops_ctx, g->scratch_page, guest_l1_pa, false,
-                                   &g->stripped_ptes);
+    return attest_dart_audit_l1_l2(g->ops, g->ops_ctx, g->scratch_page, g->scratch_l2, guest_l1_pa,
+                                   false, &g->stripped_ptes);
+}
+
+/* Lazily adopts pre-existing boot-time HW TTBRs on first write when the peripheral is powered on.
+ */
+static void dart_t8110_lazy_sync_hw(struct attest_dart_guard *g)
+{
+    if (g->synced_hw)
+        return;
+    u32 n_sids = g->ops->hw_read32(g->ops_ctx, DART_G_PARAMS4) & DART_G_PARAMS4_SIDS;
+    if (n_sids == 0 || n_sids > DART_G_MAX_SIDS)
+        n_sids = DART_G_MAX_SIDS;
+    g->num_sids = n_sids;
+    for (u32 sid = 0; sid < n_sids; sid++) {
+        if (g->is_sep_dart && sid == g->sep_sid)
+            continue;
+        u32 cur = g->ops->hw_read32(g->ops_ctx, DART_G_TTBR_BASE + 4U * sid);
+        if (cur & DART_G_TTBR_VALID) {
+            g->guest_l1_pa[sid] = dart_ttbr_to_pa(cur);
+            g->guest_ttbr_valid[sid] = true;
+        }
+    }
+    g->synced_hw = true;
 }
 
 int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out_iova,
@@ -350,6 +367,8 @@ bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool
         return true;
     }
 
+    dart_t8110_lazy_sync_hw(g);
+
     u32 wval = (u32)*val;
 
     /* 1. TCR[0..255]: forbid bypass (DART/DAPF), 4-level walk, and remap on dart-sep. */
@@ -389,14 +408,20 @@ bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool
             g->guest_l1_pa[sid] = l1_pa;
             g->guest_ttbr_valid[sid] = valid;
         }
-    } else if (off == DART_G_TLB_CMD) {
-        /* 3. TLB_CMD (0x80): re-sync EL2 shadow tables and re-audit active guest streams. */
-        u32 op = (wval & DART_G_TLB_CMD_OP_MASK) >> DART_G_TLB_CMD_OP_SHIFT;
-        u32 target_sid = wval & DART_G_TLB_CMD_STREAM;
-        if (g->is_sep_dart && (op != DART_G_TLB_CMD_OP_SID || target_sid == g->sep_sid))
-            attest_dart_guard_sync_shadow(g);
+    } else if (off == DART_G_TLB_CMD || off == DART_G_CTC_FLUSH) {
+        /* 3. TLB_CMD (0x80) / CTC_FLUSH (0x600): re-sync EL2 shadow tables & re-audit streams. */
+        if (g->is_sep_dart) {
+            if (off == DART_G_CTC_FLUSH) {
+                attest_dart_guard_sync_shadow(g);
+            } else {
+                u32 op = (wval & DART_G_TLB_CMD_OP_MASK) >> DART_G_TLB_CMD_OP_SHIFT;
+                u32 target_sid = wval & DART_G_TLB_CMD_STREAM;
+                if (op != DART_G_TLB_CMD_OP_SID || target_sid == g->sep_sid)
+                    attest_dart_guard_sync_shadow(g);
+            }
+        }
 
-        for (u32 sid = 0; sid < DART_G_MAX_SIDS; sid++) {
+        for (u32 sid = 0; sid < g->num_sids; sid++) {
             if (g->is_sep_dart && sid == g->sep_sid)
                 continue;
             if (g->guest_ttbr_valid[sid] && !audit_guest_table_safe(g, g->guest_l1_pa[sid])) {

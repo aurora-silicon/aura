@@ -319,7 +319,8 @@ static int check_attest_in_el2(void)
     u64 *sl2_vas[2] = {q_sl2_0, q_sl2_1};
     u64 sl2_pas[2] = {0x8f0020000ULL, 0x8f0024000ULL};
     if (attest_dart_guard_init(&q_dart_guard, true, 0, q_sl1, 0x8f0010000ULL, sl2_vas, sl2_pas, 2,
-                               DART_G_SHADOW_IOVA, 0x8f0030000ULL, q_scratch, &q_dops, NULL) != 0)
+                               DART_G_SHADOW_IOVA, 0x8f0030000ULL, q_scratch, q_sl2_1, &q_dops,
+                               NULL) != 0)
         return 25;
 
     u64 dv = DART_G_TCR_BYPASS_DART;
@@ -360,7 +361,8 @@ static int check_attest_in_el2(void)
         .hw_write64 = q_uat_write64,
     };
     struct attest_uat_guard q_uat;
-    if (attest_uat_guard_init(&q_uat, true, q_sl1, q_sl2_0, q_sl2_1, &q_uops, NULL) != 0)
+    if (attest_uat_guard_init(&q_uat, ATTEST_UAT_TTBAT, DART_G_PG_SIZE, q_sl1, q_sl2_0, q_sl2_1,
+                              &q_uops, NULL) != 0)
         return 31;
     q_gl1[0] = 0x820004000ULL | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
     q_gl2[0] = 0x800004000ULL | UAT_G_DESC_VALID; /* unsafe L2 block hitting EL2 */
@@ -368,6 +370,17 @@ static int check_attest_in_el2(void)
     attest_uat_guard_mmio(&q_uat, 0, &dv, true, 3);
     if (q_uat_ttbat[0] != 0 || q_uat.blocked_unsafe != 1)
         return 32;
+
+    /* G15/G16/G17 shared-L2 guard blocks L3 table pointing into EL2; multi-page L1 root blocks
+     * writes to firmware subtable pages (off >= 16 KiB). */
+    struct attest_uat_guard q_uat_l2;
+    if (attest_uat_guard_init(&q_uat_l2, ATTEST_UAT_L2_TABLE, DART_G_PG_SIZE, q_sl1, q_sl2_0,
+                              q_sl2_1, &q_uops, NULL) != 0)
+        return 34;
+    dv = 0x800004000ULL | UAT_G_DESC_VALID;
+    attest_uat_guard_mmio(&q_uat_l2, 0, &dv, true, 3);
+    if (q_uat_ttbat[0] != 0 || q_uat_l2.blocked_unsafe != 1)
+        return 35;
 
     static const u8 el2_rk[6] = {0x30, 0x04, 0x05, 0x00, 0x05, 0x00};
     size_t ool_len = 0;

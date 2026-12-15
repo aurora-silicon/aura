@@ -14,7 +14,7 @@ SETUP = r'''
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define _base 0x800000000UL
 #define _end 0x800400000UL
-static struct { void *log; void *attest_bounce; } tpmg;
+static struct { void *log; void *attest_bounce; u64 tis_base; } tpmg;
 static u8 output[6 * SZ_16K], logbuf[TPMG_LOG_SIZE], bouncebuf[ATTEST_PAGE_SIZE], captured[sizeof(output)];
 static size_t captured_size;
 static int allocation;

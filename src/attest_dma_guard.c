@@ -26,19 +26,38 @@ static u64 t8020_ttbr_to_pa(u32 ttbr)
 
 static bool t8020_audit_table_safe(struct attest_dart_t8020_guard *g, u64 l1_pa)
 {
-    return attest_dart_audit_l1_l2(g->ops, g->ops_ctx, g->scratch_page, l1_pa, !g->is_t6000,
-                                   &g->stripped_ptes);
+    return attest_dart_audit_l1_l2(g->ops, g->ops_ctx, g->scratch_page, g->scratch_l2, l1_pa,
+                                   !g->is_t6000, &g->stripped_ptes);
+}
+
+static void t8020_lazy_sync_hw(struct attest_dart_t8020_guard *g)
+{
+    if (g->synced_hw)
+        return;
+    for (u32 sid = 0; sid < DART_T8020_G_MAX_SIDS; sid++) {
+        for (u32 slot = 0; slot < DART_T8020_G_TTBR_PER_SID; slot++) {
+            u32 reg = DART_T8020_G_TTBR_BASE + 4U * (sid * DART_T8020_G_TTBR_PER_SID + slot);
+            u32 cur = g->ops->hw_read32(g->ops_ctx, reg);
+            if (cur & DART_T8020_G_TTBR_VALID) {
+                g->guest_l1_pa[sid][slot] = t8020_ttbr_to_pa(cur);
+                g->guest_ttbr_valid[sid][slot] = true;
+            }
+        }
+    }
+    g->synced_hw = true;
 }
 
 int attest_dart_t8020_guard_init(struct attest_dart_t8020_guard *g, bool is_t6000,
-                                 u64 *scratch_page, const struct dart_guard_ops *ops, void *ops_ctx)
+                                 u64 *scratch_page, u64 *scratch_l2,
+                                 const struct dart_guard_ops *ops, void *ops_ctx)
 {
-    if (!g || !scratch_page || !ops || !ops->pa_safe || !ops->read_page || !ops->hw_read32 ||
-        !ops->hw_write32)
+    if (!g || !scratch_page || !scratch_l2 || scratch_page == scratch_l2 || !ops || !ops->pa_safe ||
+        !ops->read_page || !ops->hw_read32 || !ops->hw_write32)
         return -1;
     memset(g, 0, sizeof(*g));
     g->is_t6000 = is_t6000;
     g->scratch_page = scratch_page;
+    g->scratch_l2 = scratch_l2;
     g->ops = ops;
     g->ops_ctx = ops_ctx;
     return 0;
@@ -60,6 +79,8 @@ bool attest_dart_t8020_guard_mmio(struct attest_dart_t8020_guard *g, u32 off, u6
         *val = g->ops->hw_read32(g->ops_ctx, off);
         return true;
     }
+
+    t8020_lazy_sync_hw(g);
 
     u32 wval = (u32)*val;
 
@@ -243,6 +264,28 @@ bool attest_sart_guard_mmio(struct attest_sart_guard *g, u32 off, u64 *val, bool
  * 3. Apple AGX GPU UAT Guard (TTBAT + Shared Root ARM64-16K Page Tables)
  * ======================================================================== */
 
+/* Audits one ARM64-16K L2 descriptor (32 MiB block or L3 leaf table page). */
+static bool uat_audit_l2_entry(struct attest_uat_guard *g, u64 l2e, u32 *tables_visited)
+{
+    if (!(l2e & UAT_G_DESC_VALID))
+        return true;
+    u64 l2_target = l2e & UAT_G_PA_MASK;
+    if (!(l2e & UAT_G_DESC_TABLE))
+        return g->ops->pa_safe(g->ops_ctx, l2_target, 1ULL << 25);
+    if (++(*tables_visited) > UAT_G_MAX_TABLES)
+        return false;
+    if (!g->ops->pa_safe(g->ops_ctx, l2_target, DART_G_PG_SIZE) ||
+        !g->ops->read_page(g->ops_ctx, l2_target, g->scratch[2]))
+        return false;
+    for (u32 k = 0; k < DART_G_PTE_COUNT; k++) {
+        u64 l3e = g->scratch[2][k];
+        if ((l3e & UAT_G_DESC_VALID) &&
+            !g->ops->pa_safe(g->ops_ctx, l3e & UAT_G_PA_MASK, DART_G_PG_SIZE))
+            return false;
+    }
+    return true;
+}
+
 /* Audits one ARM64-16K L1 descriptor (block or L2->L3 table subtree) with shared table budget. */
 static bool uat_audit_l1_entry(struct attest_uat_guard *g, u64 l1e, u32 *tables_visited)
 {
@@ -258,26 +301,8 @@ static bool uat_audit_l1_entry(struct attest_uat_guard *g, u64 l1e, u32 *tables_
         return false;
 
     for (u32 j = 0; j < DART_G_PTE_COUNT; j++) {
-        u64 l2e = g->scratch[1][j];
-        if (!(l2e & UAT_G_DESC_VALID))
-            continue;
-        u64 l2_target = l2e & UAT_G_PA_MASK;
-        if (!(l2e & UAT_G_DESC_TABLE)) {
-            if (!g->ops->pa_safe(g->ops_ctx, l2_target, 1ULL << 25))
-                return false;
-            continue;
-        }
-        if (++(*tables_visited) > UAT_G_MAX_TABLES)
+        if (!uat_audit_l2_entry(g, g->scratch[1][j], tables_visited))
             return false;
-        if (!g->ops->pa_safe(g->ops_ctx, l2_target, DART_G_PG_SIZE) ||
-            !g->ops->read_page(g->ops_ctx, l2_target, g->scratch[2]))
-            return false;
-        for (u32 k = 0; k < DART_G_PTE_COUNT; k++) {
-            u64 l3e = g->scratch[2][k];
-            if ((l3e & UAT_G_DESC_VALID) &&
-                !g->ops->pa_safe(g->ops_ctx, l3e & UAT_G_PA_MASK, DART_G_PG_SIZE))
-                return false;
-        }
     }
     return true;
 }
@@ -296,14 +321,20 @@ static bool uat_audit_l1_tree(struct attest_uat_guard *g, u64 l1_pa)
     return true;
 }
 
-int attest_uat_guard_init(struct attest_uat_guard *g, bool is_ttbat, u64 *scratch0, u64 *scratch1,
-                          u64 *scratch2, const struct uat_guard_ops *ops, void *ops_ctx)
+int attest_uat_guard_init(struct attest_uat_guard *g, enum attest_uat_role role, u32 region_size,
+                          u64 *scratch0, u64 *scratch1, u64 *scratch2,
+                          const struct uat_guard_ops *ops, void *ops_ctx)
 {
     if (!g || !scratch0 || !scratch1 || !scratch2 || !ops || !ops->pa_safe || !ops->read_page ||
         !ops->hw_read64 || !ops->hw_write64)
         return -1;
+    if (role != ATTEST_UAT_TTBAT && role != ATTEST_UAT_L1_ROOT && role != ATTEST_UAT_L2_TABLE)
+        return -1;
+    if (region_size < DART_G_PG_SIZE || (region_size & (DART_G_PG_SIZE - 1)))
+        return -1;
     memset(g, 0, sizeof(*g));
-    g->is_ttbat = is_ttbat;
+    g->role = role;
+    g->region_size = region_size;
     g->scratch[0] = scratch0;
     g->scratch[1] = scratch1;
     g->scratch[2] = scratch2;
@@ -317,20 +348,20 @@ bool attest_uat_guard_mmio(struct attest_uat_guard *g, u32 off, u64 *val, bool w
     if (!g || !val || !g->ops)
         return false;
 
-    /* UAT TTBAT and L1 root entries are 64-bit aligned; reject sub-64b/unaligned writes. */
-    if (write && (width != 3 || (off & 7U) != 0 || off >= DART_G_PG_SIZE)) {
+    /* UAT TTBAT, L1 root, and L2 entries are 64-bit aligned; reject sub-64b/unaligned writes. */
+    if (write && (width != 3 || (off & 7U) != 0 || off >= g->region_size)) {
         g->blocked_malformed++;
         return true;
     }
     if (!write) {
-        if (width != 3 || (off & 7U) != 0 || off >= DART_G_PG_SIZE)
+        if (width != 3 || (off & 7U) != 0 || off >= g->region_size)
             return false;
         *val = g->ops->hw_read64(g->ops_ctx, off);
         return true;
     }
 
     u64 wval = *val;
-    if (g->is_ttbat) {
+    if (g->role == ATTEST_UAT_TTBAT) {
         if (off >= UAT_G_TTBAT_BYTES) {
             g->blocked_malformed++;
             return true;
@@ -342,9 +373,24 @@ bool attest_uat_guard_mmio(struct attest_uat_guard *g, u32 off, u64 *val, bool w
                 return true;
             }
         }
-    } else {
+    } else if (g->role == ATTEST_UAT_L1_ROOT) {
+        /* Pages 1..N-1 of gfx-shared-region hold firmware-owned immutable L2/L3 subtables. */
+        if (off >= DART_G_PG_SIZE) {
+            g->blocked_unsafe++;
+            return true;
+        }
         u32 tables_visited = 0;
         if (!uat_audit_l1_entry(g, wval, &tables_visited)) {
+            g->blocked_unsafe++;
+            return true;
+        }
+    } else {
+        if (off >= DART_G_PG_SIZE) {
+            g->blocked_unsafe++;
+            return true;
+        }
+        u32 tables_visited = 0;
+        if (!uat_audit_l2_entry(g, wval, &tables_visited)) {
             g->blocked_unsafe++;
             return true;
         }

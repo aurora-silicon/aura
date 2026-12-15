@@ -47,6 +47,8 @@ typedef uint64_t u64;
 /* T8110 DART register offsets and bit definitions (matching src/dart.c). */
 #define DART_G_PARAMS2          0x0004U
 #define DART_G_PARAMS2_BYPASS   0x00000001U
+#define DART_G_PARAMS4          0x000cU
+#define DART_G_PARAMS4_SIDS     0x000001ffU
 #define DART_G_TLB_CMD          0x0080U
 #define DART_G_TLB_CMD_OP_MASK  0x00000700U
 #define DART_G_TLB_CMD_OP_SHIFT 8U
@@ -55,6 +57,7 @@ typedef uint64_t u64;
 #define DART_G_TLB_CMD_STREAM   0x000000ffU
 #define DART_G_PROTECT_START    0x0200U /* PROTECT (0x200)..DIAG_LOCK (0x210) */
 #define DART_G_PROTECT_END      0x0214U
+#define DART_G_CTC_FLUSH        0x0600U
 #define DART_G_TCR_BASE         0x1000U
 #define DART_G_TTBR_BASE        0x1400U
 #define DART_G_MAX_SIDS         256U
@@ -125,10 +128,13 @@ struct attest_dart_guard {
     /* Guest's programmed L1 PAs per stream (kept in EL2; HW gets shadow_l1_pa for sep_sid). */
     u64 guest_l1_pa[DART_G_MAX_SIDS];
     bool guest_ttbr_valid[DART_G_MAX_SIDS];
+    bool synced_hw;
+    u32 num_sids;
     u32 shadow_ttbr_val;
 
-    /* Scratch page in EL2 carve-out for reading guest L1/L2 without stack blowup. */
+    /* Scratch pages in EL2 carve-out for reading guest L1/L2 without stack blowup. */
     u64 *scratch_page;
+    u64 *scratch_l2;
 
     const struct dart_guard_ops *ops;
     void *ops_ctx;
@@ -149,8 +155,8 @@ struct attest_dart_guard {
 int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
                            u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
                            const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
-                           u64 shadow_buf_pa, u64 *scratch_page, const struct dart_guard_ops *ops,
-                           void *ops_ctx);
+                           u64 shadow_buf_pa, u64 *scratch_page, u64 *scratch_l2,
+                           const struct dart_guard_ops *ops, void *ops_ctx);
 
 /*
  * Pins an additional EL2-private outbound SKS shadow buffer at shadow_out_iova
@@ -175,9 +181,11 @@ u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova);
 /*
  * Audits a 2-level DART guest page-table tree rooted at l1_pa.
  * legacy_t8020=true uses GENMASK(39,14) PTE extraction; false uses T8110/T6000 GENMASK(39,10)<<14.
+ * scratch_l2 (distinct 16 KiB page from scratch_l1) allows auditing all 2048 L1 entries without
+ * any artificial L2 table cap.
  */
-bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_page,
-                             u64 l1_pa, bool legacy_t8020, u64 *stripped_ptes);
+bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_l1,
+                             u64 *scratch_l2, u64 l1_pa, bool legacy_t8020, u64 *stripped_ptes);
 
 /*
  * Handles one trapped guest MMIO access to a guarded T8110 DART control page.

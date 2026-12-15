@@ -68,7 +68,7 @@ extern uint64_t vaddr_bits; /* hv_vm.c */
 #define TPMG_CARVE_SIZE   (16UL << 20)
 #define TPMG_LOG_SIZE     (64UL << 10)
 #define TPMG_MAX_IMPL     16
-#define TPMG_MAX_DMA_DEVS 64
+#define TPMG_MAX_DMA_DEVS 128
 
 enum tpmg_dma_kind {
     TPMG_DMA_NONE = 0,
@@ -80,6 +80,7 @@ enum tpmg_dma_kind {
 
 struct tpmg_dma_dev {
     u64 base;
+    u64 size;
     enum tpmg_dma_kind kind;
     void *guard;
 };
@@ -184,6 +185,7 @@ static struct {
     void *dt;
     u8 *log;
     u8 *attest_bounce; /* 16 KiB guest-owned coherent bounce page ("AAT1") */
+    u64 tis_base;      /* Active TIS MMIO window (TPM_GUEST_TIS_BASE or free fallback on M4+) */
     struct attest_monitor *attest_mon;
     struct attest_engine *attest_eng;
     struct attest_sep_gate *sep_gate;
@@ -1182,7 +1184,7 @@ static void tpmg_smoke_run(bool s2)
     memset(sm.buf, 0, SMOKE_BUF);
     memcpy(sm.buf, tpmg_smoke_stub_start, tpmg_smoke_stub_end - tpmg_smoke_stub_start);
     ((u64 *)(sm.buf + 0x7f00))[0] = mmio;
-    ((u64 *)(sm.buf + 0x7f00))[1] = s2 ? TPM_GUEST_TIS_BASE : 0;
+    ((u64 *)(sm.buf + 0x7f00))[1] = s2 ? (tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE) : 0;
     dc_civac_range(sm.buf, SMOKE_BUF);
     sysop("dsb sy");
     sysop("ic ialluis");
@@ -1897,12 +1899,13 @@ static int tpmg_dt_psci(void *dt)
 
 __attribute__((unused)) static int tpmg_dt_tpm(void *dt, u64 log, u32 log_phandle)
 {
+    u64 tis = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
     char name[32];
-    snprintf(name, sizeof(name), "tpm@%lx", TPM_GUEST_TIS_BASE);
+    snprintf(name, sizeof(name), "tpm@%lx", tis);
     int node = fdt_add_subnode(dt, 0, name);
     if (node < 0)
         return node;
-    fdt64_t reg[2] = {cpu_to_fdt64(TPM_GUEST_TIS_BASE), cpu_to_fdt64(TPMG_TIS_SIZE)};
+    fdt64_t reg[2] = {cpu_to_fdt64(tis), cpu_to_fdt64(TPMG_TIS_SIZE)};
     int ret = fdt_setprop_string(dt, node, "compatible", "tcg,tpm-tis-mmio");
     if (!ret)
         ret = fdt_setprop(dt, node, "reg", reg, sizeof(reg));
@@ -2009,8 +2012,9 @@ static void *tpmg_prepare_dt(void *src)
 
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen >= 0) {
+        u64 tis = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
         char what[64];
-        snprintf(what, sizeof(what), "p1 %s tis@%lx", tpmg_backend_name(), TPM_GUEST_TIS_BASE);
+        snprintf(what, sizeof(what), "p1 %s tis@%lx", tpmg_backend_name(), tis);
         /* The measured tree includes alignment padding. Inserting this property before
          * rng-seed can leave seed bytes there after the seed itself is zeroed for PCR 1. */
         void *data;
@@ -2303,7 +2307,7 @@ static bool tpmg_wdt_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
 static bool tpmg_tis_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     static bool seen;
-    u32 off = addr - TPM_GUEST_TIS_BASE;
+    u32 off = (u32)(addr - (tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE));
     unsigned size = 1 << width;
 
     UNUSED(ctx);
@@ -2379,18 +2383,15 @@ static bool tpmg_entry_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write
 }
 
 /* No ADT node may claim the TIS window on this Mac. */
-static bool tpmg_tis_window_free_walk(int *path, int depth)
+static bool tpmg_tis_window_free_walk(int *path, int depth, u64 tis_base)
 {
     int node = path[depth - 1];
     for (int i = 0; i < 16; i++) {
         u64 a, s;
         if (adt_get_reg(adt, path, "reg", i, &a, &s) < 0)
             break;
-        if (a < TPM_GUEST_TIS_BASE + TPMG_TIS_SIZE && TPM_GUEST_TIS_BASE < a + (s ? s : 1)) {
-            printf("TPMG: %s reg %d [0x%lx, +0x%lx) overlaps the TIS window\n",
-                   adt_get_name(adt, node), i, a, s);
+        if (a < tis_base + TPMG_TIS_SIZE && tis_base < a + (s ? s : 1))
             return false;
-        }
     }
     if (depth >= 7)
         return true;
@@ -2399,28 +2400,59 @@ static bool tpmg_tis_window_free_walk(int *path, int depth)
     {
         path[depth] = child;
         path[depth + 1] = 0;
-        if (!tpmg_tis_window_free_walk(path, depth + 1))
+        if (!tpmg_tis_window_free_walk(path, depth + 1, tis_base))
             return false;
     }
     path[depth] = 0;
     return true;
 }
 
-static bool tpmg_tis_window_free(void)
+static bool tpmg_tis_window_free_at(u64 tis_base)
 {
-    int path[8] = {0};
-    path[0] = adt_path_offset(adt, "/arm-io");
-    if (path[0] < 0)
-        return false;
-    int node = path[0];
-    ADT_FOREACH_CHILD(adt, node)
-    {
-        path[1] = node;
-        path[2] = 0;
-        if (!tpmg_tis_window_free_walk(path, 2))
-            return false;
+    static const char *const roots[] = {"/arm-io", "/arm-io-die1", "/arm-io-die2", "/arm-io-die3"};
+    bool found_root = false;
+    for (size_t r = 0; r < ARRAY_SIZE(roots); r++) {
+        int path[8] = {0};
+        path[0] = adt_path_offset(adt, roots[r]);
+        if (path[0] < 0)
+            continue;
+        found_root = true;
+        int node = path[0];
+        ADT_FOREACH_CHILD(adt, node)
+        {
+            path[1] = node;
+            path[2] = 0;
+            if (!tpmg_tis_window_free_walk(path, 2, tis_base))
+                return false;
+        }
     }
-    return true;
+    return found_root;
+}
+
+static bool tpmg_select_tis_base(void)
+{
+    /*
+     * Prefer TPM_GUEST_TIS_BASE (0x250000000, M1-M3 default); on SoCs where an
+     * ADT node occupies 0x250000000 (e.g. T6040 error-handler), fall back to
+     * free 16 KiB-aligned addresses inside the same 0x2_0000_0000..0x3_0000_0000
+     * MMIO window.
+     */
+    static const u64 candidates[] = {
+        TPM_GUEST_TIS_BASE,
+        0x252000000UL,
+        0x24e000000UL,
+        0x2f0000000UL,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(candidates); i++) {
+        if (tpmg_tis_window_free_at(candidates[i])) {
+            tpmg.tis_base = candidates[i];
+            if (candidates[i] != TPM_GUEST_TIS_BASE)
+                printf("TPMG: TIS window 0x%lx occupied; placed at 0x%lx\n", TPM_GUEST_TIS_BASE,
+                       tpmg.tis_base);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Each core's cpu-impl-reg from the ADT, as smp.c reads it (RVBAR at +0). */
@@ -2757,13 +2789,13 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
                          tpmg_sep_read_guest, NULL);
     attest_sep_gate_add_priv_range(tpmg.sep_gate, tpmg.carve_base, TPMG_CARVE_SIZE);
 
-    /* Allocate EL2-owned shadow L1 + scratch + 8 L2 tables in one 16 KiB-aligned slab. */
+    /* Allocate EL2-owned shadow L1 + two scratch pages + 8 L2 tables in one 16 KiB-aligned slab. */
     if (read32(dart_pa + DART_G_PROTECT_START) & 1) {
         tpmg.sep_gate = NULL;
         return;
     }
     struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
-    u8 *slab = memalign(SZ_16K, 10 * SZ_16K);
+    u8 *slab = memalign(SZ_16K, 11 * SZ_16K);
     u64 *sl2_vas[8];
     u64 sl2_pas[8];
     if (!dg || !slab) {
@@ -2772,14 +2804,15 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     }
     u64 *sl1 = (u64 *)slab;
     u64 *scratch = (u64 *)(slab + SZ_16K);
+    u64 *scratch_l2 = (u64 *)(slab + 2 * SZ_16K);
     for (u32 i = 0; i < 8; i++) {
-        sl2_vas[i] = (u64 *)(slab + (2 + i) * SZ_16K);
+        sl2_vas[i] = (u64 *)(slab + (3 + i) * SZ_16K);
         sl2_pas[i] = (u64)sl2_vas[i];
     }
 
     if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas, 8,
-                               DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow, scratch, &tpmg_dart_ops,
-                               &tpmg.sep_dart) != 0 ||
+                               DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow, scratch, scratch_l2,
+                               &tpmg_dart_ops, &tpmg.sep_dart) != 0 ||
         attest_dart_guard_set_shadow_out(dg, DART_G_SHADOW_OUT_IOVA, (u64)tpmg.sep_shadow_out) !=
             0 ||
         hv_map_hook(tpmg.sep_dart, tpmg_sep_dart_hook, SZ_16K) != 0 ||
@@ -2819,13 +2852,14 @@ static const struct uat_guard_ops tpmg_uat_ops = {
 static bool tpmg_dma_mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     UNUSED(ctx);
-    u64 page = ALIGN_DOWN(addr, SZ_16K);
-    u32 off = (u32)(addr - page);
     spin_lock(&tpmg_dma_lock);
     bool handled = false;
     for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
-        if (tpmg.dma_devs[i].base != page)
+        u64 base = tpmg.dma_devs[i].base;
+        u64 size = tpmg.dma_devs[i].size;
+        if (addr < base || addr >= base + size)
             continue;
+        u32 off = (u32)(addr - base);
         switch (tpmg.dma_devs[i].kind) {
             case TPMG_DMA_DART_T8110:
                 handled = attest_dart_guard_mmio((struct attest_dart_guard *)tpmg.dma_devs[i].guard,
@@ -2853,27 +2887,164 @@ static bool tpmg_dma_mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
     return handled;
 }
 
-static bool tpmg_dma_page_registered(u64 page)
+static bool tpmg_dma_range_registered(u64 base, u64 size)
 {
-    if (page == tpmg.sep_dart)
+    if (!size || base > UINT64_MAX - size)
+        return true;
+    u64 end = base + size;
+    if (tpmg.sep_dart && end > tpmg.sep_dart && base < tpmg.sep_dart + SZ_16K)
         return true;
     for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
-        if (tpmg.dma_devs[i].base == page)
+        u64 db = tpmg.dma_devs[i].base;
+        u64 de = db + tpmg.dma_devs[i].size;
+        if (end > db && base < de)
             return true;
     }
     return false;
 }
 
-static bool tpmg_dma_register(u64 pa, enum tpmg_dma_kind kind, void *guard)
+static bool tpmg_dma_register(u64 pa, u64 size, enum tpmg_dma_kind kind, void *guard)
 {
-    if (!guard || tpmg.n_dma_devs >= TPMG_MAX_DMA_DEVS ||
-        hv_map_hook(pa, tpmg_dma_mmio_hook, SZ_16K) != 0)
+    if (!guard || !size || (pa & (SZ_16K - 1)) || (size & (SZ_16K - 1)) ||
+        tpmg.n_dma_devs >= TPMG_MAX_DMA_DEVS || hv_map_hook(pa, tpmg_dma_mmio_hook, size) != 0)
         return false;
     struct tpmg_dma_dev *slot = &tpmg.dma_devs[tpmg.n_dma_devs++];
     slot->base = pa;
+    slot->size = size;
     slot->kind = kind;
     slot->guard = guard;
     return true;
+}
+
+static void tpmg_dma_hook_uat_region(int sgx, const char *base_prop, const char *size_prop,
+                                     enum attest_uat_role role, bool required, u32 *unguarded)
+{
+    u64 upa = 0, usz = SZ_16K;
+    int blen = ADT_GETPROP(adt, sgx, base_prop, &upa);
+    if (blen < 0) {
+        if (required)
+            (*unguarded)++;
+        return;
+    }
+    if (blen != sizeof(upa) || !upa || (upa & (SZ_16K - 1))) {
+        (*unguarded)++;
+        return;
+    }
+    u64 prop_sz = 0;
+    if (size_prop && ADT_GETPROP(adt, sgx, size_prop, &prop_sz) == sizeof(prop_sz)) {
+        if (!prop_sz || prop_sz > (16UL << 20)) {
+            (*unguarded)++;
+            return;
+        }
+        usz = ALIGN_UP(prop_sz, SZ_16K);
+    }
+    if (tpmg_dma_range_registered(upa, usz))
+        return;
+    struct attest_uat_guard *ug =
+        tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS ? calloc(1, sizeof(*ug)) : NULL;
+    if (ug && attest_uat_guard_init(ug, role, (u32)usz, tpmg.dma_scratch[0], tpmg.dma_scratch[1],
+                                    tpmg.dma_scratch[2], &tpmg_uat_ops,
+                                    &tpmg.dma_devs[tpmg.n_dma_devs].base) != 0)
+        ug = NULL;
+    if (!tpmg_dma_register(upa, usz, TPMG_DMA_UAT, ug))
+        (*unguarded)++;
+}
+
+static bool tpmg_adt_compat_prefix(int node, const char *prefix)
+{
+    u32 len = 0;
+    const char *comp = adt_getprop(adt, node, "compatible", &len);
+    size_t plen = strlen(prefix);
+    if (!comp || !len)
+        return false;
+    u32 off = 0;
+    while (off < len) {
+        const char *s = comp + off;
+        size_t slen = strnlen(s, len - off);
+        if (slen >= plen && !memcmp(s, prefix, plen))
+            return true;
+        off += (u32)slen + 1U;
+    }
+    return false;
+}
+
+static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
+{
+    int parent = cpath[depth - 1];
+    int child = parent;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        cpath[depth] = child;
+        cpath[depth + 1] = 0;
+
+        bool is_t8110 = adt_is_compatible(adt, child, "dart,t8110");
+        bool is_t8020 = adt_is_compatible(adt, child, "dart,t8020");
+        bool is_t6000 = adt_is_compatible(adt, child, "dart,t6000");
+        bool is_gen3 = adt_is_compatible(adt, child, "dart,gen3");
+        const u32 *sart_ver_prop = adt_getprop(adt, child, "sart-version", NULL);
+        bool is_sart = (sart_ver_prop != NULL) || adt_is_compatible(adt, child, "sart,t8015");
+        bool is_unknown_iommu =
+            !is_t8110 && !is_t8020 && !is_t6000 && !is_gen3 && !is_sart &&
+            (tpmg_adt_compat_prefix(child, "dart,") || tpmg_adt_compat_prefix(child, "sart,"));
+
+        if (is_gen3 || is_unknown_iommu) {
+            (*unguarded)++;
+        } else if (is_t8110 || is_t8020 || is_t6000 || is_sart) {
+            u64 pa = 0, sz = 0;
+            if (adt_get_reg(adt, cpath, "reg", 0, &pa, &sz) < 0 || !pa || (pa & (SZ_16K - 1))) {
+                (*unguarded)++;
+            } else if (!tpmg_dma_range_registered(pa, SZ_16K)) {
+                void *guard = NULL;
+                enum tpmg_dma_kind kind = TPMG_DMA_NONE;
+                u64 *base_ptr = tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS
+                                    ? &tpmg.dma_devs[tpmg.n_dma_devs].base
+                                    : NULL;
+                if (base_ptr) {
+                    if (is_t8110) {
+                        struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
+                        if (dg && attest_dart_guard_init(dg, false, 0, NULL, 0, NULL, NULL, 0, 0, 0,
+                                                         tpmg.dma_scratch[0], tpmg.dma_scratch[1],
+                                                         &tpmg_dart_ops, base_ptr) == 0) {
+                            guard = dg;
+                            kind = TPMG_DMA_DART_T8110;
+                        }
+                    } else if (is_t8020 || is_t6000) {
+                        struct attest_dart_t8020_guard *dg = calloc(1, sizeof(*dg));
+                        if (dg && attest_dart_t8020_guard_init(dg, is_t6000, tpmg.dma_scratch[0],
+                                                               tpmg.dma_scratch[1], &tpmg_dart_ops,
+                                                               base_ptr) == 0) {
+                            guard = dg;
+                            kind = TPMG_DMA_DART_T8020;
+                        }
+                    } else {
+                        struct attest_sart_guard *sg = calloc(1, sizeof(*sg));
+                        if (sg && attest_sart_guard_init(sg, sart_ver_prop ? *sart_ver_prop : 0U,
+                                                         &tpmg_dart_ops, base_ptr) == 0) {
+                            guard = sg;
+                            kind = TPMG_DMA_SART;
+                        }
+                    }
+                }
+                if (!tpmg_dma_register(pa, SZ_16K, kind, guard))
+                    (*unguarded)++;
+            }
+        }
+
+        const char *name = adt_get_name(adt, child);
+        if (name && !strcmp(name, "sgx")) {
+            tpmg_dma_hook_uat_region(child, "gpu-region-base", "gpu-region-size", ATTEST_UAT_TTBAT,
+                                     true, unguarded);
+            tpmg_dma_hook_uat_region(child, "gfx-shared-region-base", "gfx-shared-region-size",
+                                     ATTEST_UAT_L1_ROOT, true, unguarded);
+            tpmg_dma_hook_uat_region(child, "gfx-shared-l2-region-base",
+                                     "gfx-shared-l2-region-size", ATTEST_UAT_L2_TABLE, false,
+                                     unguarded);
+        }
+
+        if (depth < 5)
+            tpmg_dma_walk_adt(cpath, depth + 1, unguarded);
+    }
+    cpath[depth] = 0;
 }
 
 static void tpmg_dma_guards_setup(void)
@@ -2889,100 +3060,23 @@ static void tpmg_dma_guards_setup(void)
     for (u32 i = 0; i < 3; i++)
         tpmg.dma_scratch[i] = (u64 *)(scratch_slab + i * SZ_16K);
 
+    static const char *const roots[] = {"/arm-io", "/arm-io-die1", "/arm-io-die2", "/arm-io-die3"};
     u32 unguarded = 0;
-    int cpath[8] = {0};
-    int armio = adt_path_offset_trace(adt, "/arm-io", cpath);
-    if (armio < 0)
+    bool found_root = false;
+    for (size_t r = 0; r < ARRAY_SIZE(roots); r++) {
+        int cpath[8] = {0};
+        int armio = adt_path_offset_trace(adt, roots[r], cpath);
+        if (armio < 0)
+            continue;
+        found_root = true;
+        int depth = 0;
+        while (depth < 6 && cpath[depth])
+            depth++;
+        if (depth > 0 && depth < 6)
+            tpmg_dma_walk_adt(cpath, depth, &unguarded);
+    }
+    if (!found_root)
         return;
-    int depth = 0;
-    while (depth < 6 && cpath[depth])
-        depth++;
-
-    /* Walk /arm-io children and hook every DART (T8110/T8020/T6000) and SART (v0/v2/v3/v4)
-     * lazily without touching MMIO on potentially power-gated peripherals. */
-    int child = armio;
-    ADT_FOREACH_CHILD(adt, child)
-    {
-        bool is_t8110 = adt_is_compatible(adt, child, "dart,t8110");
-        bool is_t8020 = adt_is_compatible(adt, child, "dart,t8020");
-        bool is_t6000 = adt_is_compatible(adt, child, "dart,t6000");
-        bool is_gen3 = adt_is_compatible(adt, child, "dart,gen3");
-        const u32 *sart_ver_prop = adt_getprop(adt, child, "sart-version", NULL);
-        bool is_sart = (sart_ver_prop != NULL) || adt_is_compatible(adt, child, "sart,t8015");
-
-        if (!is_t8110 && !is_t8020 && !is_t6000 && !is_gen3 && !is_sart)
-            continue;
-        if (is_gen3) {
-            unguarded++;
-            continue;
-        }
-
-        cpath[depth] = child;
-        cpath[depth + 1] = 0;
-        u64 pa = 0, sz = 0;
-        if (adt_get_reg(adt, cpath, "reg", 0, &pa, &sz) < 0 || !pa || (pa & (SZ_16K - 1))) {
-            unguarded++;
-            continue;
-        }
-        if (tpmg_dma_page_registered(pa))
-            continue;
-
-        void *guard = NULL;
-        enum tpmg_dma_kind kind = TPMG_DMA_NONE;
-        u64 *base_ptr =
-            tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS ? &tpmg.dma_devs[tpmg.n_dma_devs].base : NULL;
-        if (base_ptr) {
-            if (is_t8110) {
-                struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
-                if (dg &&
-                    attest_dart_guard_init(dg, false, 0, NULL, 0, NULL, NULL, 0, 0, 0,
-                                           tpmg.dma_scratch[0], &tpmg_dart_ops, base_ptr) == 0) {
-                    guard = dg;
-                    kind = TPMG_DMA_DART_T8110;
-                }
-            } else if (is_t8020 || is_t6000) {
-                struct attest_dart_t8020_guard *dg = calloc(1, sizeof(*dg));
-                if (dg && attest_dart_t8020_guard_init(dg, is_t6000, tpmg.dma_scratch[0],
-                                                       &tpmg_dart_ops, base_ptr) == 0) {
-                    guard = dg;
-                    kind = TPMG_DMA_DART_T8020;
-                }
-            } else {
-                struct attest_sart_guard *sg = calloc(1, sizeof(*sg));
-                if (sg && attest_sart_guard_init(sg, sart_ver_prop ? *sart_ver_prop : 0U,
-                                                 &tpmg_dart_ops, base_ptr) == 0) {
-                    guard = sg;
-                    kind = TPMG_DMA_SART;
-                }
-            }
-        }
-        if (!tpmg_dma_register(pa, kind, guard))
-            unguarded++;
-    }
-
-    /* Hook AGX GPU UAT TTBAT (gpu-region-base) and shared root (gfx-shared-region-base). */
-    int sgx = adt_path_offset_trace(adt, "/arm-io/sgx", cpath);
-    if (sgx >= 0) {
-        static const char *const uat_props[2] = {"gpu-region-base", "gfx-shared-region-base"};
-        for (u32 k = 0; k < 2; k++) {
-            u64 upa = 0;
-            if (ADT_GETPROP(adt, sgx, uat_props[k], &upa) != sizeof(upa) || !upa ||
-                (upa & (SZ_16K - 1))) {
-                unguarded++;
-                continue;
-            }
-            if (tpmg_dma_page_registered(upa))
-                continue;
-            struct attest_uat_guard *ug =
-                tpmg.n_dma_devs < TPMG_MAX_DMA_DEVS ? calloc(1, sizeof(*ug)) : NULL;
-            if (ug && attest_uat_guard_init(ug, k == 0, tpmg.dma_scratch[0], tpmg.dma_scratch[1],
-                                            tpmg.dma_scratch[2], &tpmg_uat_ops,
-                                            &tpmg.dma_devs[tpmg.n_dma_devs].base) != 0)
-                ug = NULL;
-            if (!tpmg_dma_register(upa, TPMG_DMA_UAT, ug))
-                unguarded++;
-        }
-    }
 
     tpmg.dma_isolated = (tpmg.sep_dart_guard != NULL) && (unguarded == 0);
     printf("TPMG-DMA: devs=%u unguarded=%u iso=%d\n", tpmg.n_dma_devs, unguarded,
@@ -3139,7 +3233,8 @@ static int tpmg_build_stage2(void)
         hv_unmap(tpmg.carve_base, TPMG_CARVE_SIZE)) /* tables are allocated as this runs */
         return -1;
 
-    if (hv_map_hook(TPM_GUEST_TIS_BASE, tpmg_tis_hook, ALIGN_UP(TPMG_TIS_SIZE, SZ_16K)))
+    u64 tis_base = tpmg.tis_base ? tpmg.tis_base : TPM_GUEST_TIS_BASE;
+    if (hv_map_hook(tis_base, tpmg_tis_hook, ALIGN_UP(TPMG_TIS_SIZE, SZ_16K)))
         return -1;
 
 #ifdef TPMG_LINUX_DIAG
@@ -3171,8 +3266,8 @@ static int tpmg_build_stage2(void)
     }
     printf("TPMG: stage 2 identity [0, 0x%lx) less aura [0x%lx, 0x%lx) and [0x%lx, 0x%lx); TIS "
            "at 0x%lx; %d RVBAR pages filtered\n",
-           ipa_end, img, img_end, tpmg.carve_base, tpmg.carve_base + TPMG_CARVE_SIZE,
-           TPM_GUEST_TIS_BASE, npages);
+           ipa_end, img, img_end, tpmg.carve_base, tpmg.carve_base + TPMG_CARVE_SIZE, tis_base,
+           npages);
     tpmg_sep_gate_setup(img, img_end - img);
     if (tpmg.attest_eng && tpmg.sep_shadow) {
         tpmg.attest_eng->ool_scratch = tpmg.sep_shadow;
@@ -4350,7 +4445,7 @@ static u64 tpmg_boot_entry(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 #endif
     printf("TPMG: aura %s stays at EL2; next stage %p, tree %p\n", aura_version, tpmg.os_entry,
            tpmg.os_dt);
-    if (!tpmg_tis_window_free())
+    if (!tpmg_select_tis_base())
         tpmg_fail("the TIS window is not free on this Mac");
     tpmg_crumb(CP_TIS_FREE);
 

@@ -34,9 +34,11 @@
 
 struct attest_dart_t8020_guard {
     bool is_t6000; /* true: GENMASK(39,10) PTE offset; false: GENMASK(39,14) */
+    bool synced_hw;
     u64 guest_l1_pa[DART_T8020_G_MAX_SIDS][DART_T8020_G_TTBR_PER_SID];
     bool guest_ttbr_valid[DART_T8020_G_MAX_SIDS][DART_T8020_G_TTBR_PER_SID];
     u64 *scratch_page;
+    u64 *scratch_l2;
     const struct dart_guard_ops *ops;
     void *ops_ctx;
 
@@ -47,8 +49,8 @@ struct attest_dart_t8020_guard {
 };
 
 int attest_dart_t8020_guard_init(struct attest_dart_t8020_guard *g, bool is_t6000,
-                                 u64 *scratch_page, const struct dart_guard_ops *ops,
-                                 void *ops_ctx);
+                                 u64 *scratch_page, u64 *scratch_l2,
+                                 const struct dart_guard_ops *ops, void *ops_ctx);
 bool attest_dart_t8020_guard_mmio(struct attest_dart_t8020_guard *g, u32 off, u64 *val, bool write,
                                   int width);
 
@@ -80,7 +82,17 @@ bool attest_sart_guard_mmio(struct attest_sart_guard *g, u32 off, u64 *val, bool
 #define UAT_G_DESC_TABLE  0x0000000000000002ULL
 #define UAT_G_PA_MASK     0x0000ffffffffc000ULL /* bits [47:14] (16 KiB aligned) */
 #define UAT_G_TTBAT_BYTES 1024U                 /* 64 contexts * 16 bytes {ttb0, ttb1} */
-#define UAT_G_MAX_TABLES  64U                   /* bounded audit cap per trapped write */
+#define UAT_G_MAX_TABLES  512U                  /* bounded audit cap per trapped write */
+
+enum attest_uat_role {
+    /* gpu-region / uat-ttbs: 64-context TTBAT {ttb0, ttb1} pointing to ARM64-16K L1 roots. */
+    ATTEST_UAT_TTBAT = 0,
+    /* gfx-shared-region / uat-pagetables: page 0 is shared L1 root; pages 1..N-1 (e.g. 0x40000 on
+     * G15/G16/G17) hold firmware-owned immutable L2/L3 tables (read-only to guest). */
+    ATTEST_UAT_L1_ROOT = 1,
+    /* gfx-shared-l2-region / uat-l2-pagetables (G15/G16/G17): shared L2 pointing to RAM L3s. */
+    ATTEST_UAT_L2_TABLE = 2,
+};
 
 typedef u64 (*uat_guard_read64_fn)(void *ctx, u32 off);
 typedef void (*uat_guard_write64_fn)(void *ctx, u32 off, u64 val);
@@ -93,8 +105,8 @@ struct uat_guard_ops {
 };
 
 struct attest_uat_guard {
-    /* true: uat-ttbs TTBAT page (ttb0/ttb1 pointers to L1); false: uat-pagetables L1 root page */
-    bool is_ttbat;
+    enum attest_uat_role role;
+    u32 region_size;
     u64 *scratch[3]; /* 3 EL2 scratch pages for bounded L1/L2/L3 walk without recursion */
     const struct uat_guard_ops *ops;
     void *ops_ctx;
@@ -104,8 +116,9 @@ struct attest_uat_guard {
     u64 audited_writes;
 };
 
-int attest_uat_guard_init(struct attest_uat_guard *g, bool is_ttbat, u64 *scratch0, u64 *scratch1,
-                          u64 *scratch2, const struct uat_guard_ops *ops, void *ops_ctx);
+int attest_uat_guard_init(struct attest_uat_guard *g, enum attest_uat_role role, u32 region_size,
+                          u64 *scratch0, u64 *scratch1, u64 *scratch2,
+                          const struct uat_guard_ops *ops, void *ops_ctx);
 bool attest_uat_guard_mmio(struct attest_uat_guard *g, u32 off, u64 *val, bool write, int width);
 
 #endif

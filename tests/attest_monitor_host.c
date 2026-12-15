@@ -1014,7 +1014,8 @@ static void test_dart_sep_shadow_guard(void)
     u64 *sl2_1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
     u64 *sl2_2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
     u64 *scratch = calloc(DART_G_PTE_COUNT, sizeof(u64));
-    assert(env && g && sl1 && sl2_0 && sl2_1 && sl2_2 && scratch);
+    u64 *scratch_l2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    assert(env && g && sl1 && sl2_0 && sl2_1 && sl2_2 && scratch && scratch_l2);
 
     u64 *sl2_vas[3] = {sl2_0, sl2_1, sl2_2};
     u64 sl2_pas[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
@@ -1026,7 +1027,8 @@ static void test_dart_sep_shadow_guard(void)
     env->regs[DART_G_TTBR_BASE / 4U] = test_mk_ttbr(FAKE_GUEST_L1_PA);
 
     assert(attest_dart_guard_init(g, true, 0, sl1, FAKE_SHADOW_L1_PA, sl2_vas, sl2_pas, 3,
-                                  DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, &ops, env) == 0);
+                                  DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, scratch_l2, &ops,
+                                  env) == 0);
     assert(attest_dart_guard_set_shadow_out(g, DART_G_SHADOW_OUT_IOVA,
                                             FAKE_SHADOW_BUF + 0x4000ULL) == 0);
 
@@ -1125,6 +1127,34 @@ static void test_dart_sep_shadow_guard(void)
     assert(env->regs[(DART_G_TTBR_BASE + 4U * 20U) / 4U] == 0);
     assert(!g->guest_ttbr_valid[20]);
 
+    /* Non-SEP T8110 DART: lazy boot-time HW TTBR adoption on SID=255 + >32 L2 entries (>1 GiB) +
+     * CTC_FLUSH (0x600) catches mutated boot-inherited table! */
+    struct attest_dart_guard *ng = calloc(1, sizeof(*ng));
+    assert(ng);
+    memset(env, 0, sizeof(*env));
+    env->regs[DART_G_PARAMS4 / 4U] = 256U;
+    for (u32 k = 0; k < 40U; k++)
+        env->guest_l1b[k] = test_mk_pte(FAKE_GUEST_L2C_PA, DART_G_PTE_VALID);
+    env->guest_l2c[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+    env->guest_l2c[1] = 0;
+    /* Pre-seed HW TTBR[255] as if iBoot left it active before guard init (zero init reads). */
+    env->regs[(DART_G_TTBR_BASE + 4U * 255U) / 4U] = test_mk_ttbr(FAKE_GUEST_L1B_PA);
+    assert(attest_dart_guard_init(ng, false, 0, NULL, 0, NULL, NULL, 0, 0, 0, scratch, scratch_l2,
+                                  &ops, env) == 0);
+    assert(!ng->synced_hw);
+    /* Clean 40-L2-entry (>1 GiB) table survives CTC_FLUSH after lazy HW adoption. */
+    v = 1U;
+    assert(attest_dart_guard_mmio(ng, DART_G_CTC_FLUSH, &v, true, 2));
+    assert(ng->synced_hw && ng->guest_ttbr_valid[255]);
+    assert(env->regs[(DART_G_TTBR_BASE + 4U * 255U) / 4U] == test_mk_ttbr(FAKE_GUEST_L1B_PA));
+    /* Now mutate boot-inherited L2 to hit EL2 AK_priv -> CTC_FLUSH kills TTBR[255]! */
+    env->guest_l2c[1] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
+    v = 1U;
+    assert(attest_dart_guard_mmio(ng, DART_G_CTC_FLUSH, &v, true, 2));
+    assert(env->regs[(DART_G_TTBR_BASE + 4U * 255U) / 4U] == 0 && !ng->guest_ttbr_valid[255]);
+
+    free(ng);
+    free(scratch_l2);
     free(scratch);
     free(sl2_2);
     free(sl2_1);
@@ -1138,7 +1168,8 @@ static void test_dart_sep_shadow_guard(void)
 
 struct fake_uat_env {
     u64 ttbat[DART_G_PTE_COUNT];
-    u64 shared_root[DART_G_PTE_COUNT];
+    u64 shared_root[DART_G_PTE_COUNT * 2]; /* 32 KiB: page 0 L1 root, page 1 FW subtable */
+    u64 shared_l2[DART_G_PTE_COUNT];
     u64 l1[DART_G_PTE_COUNT];
     u64 l2[DART_G_PTE_COUNT];
     u64 l3[DART_G_PTE_COUNT];
@@ -1182,6 +1213,18 @@ static void fake_uat_write64_root(void *ctx, u32 off, u64 val)
     e->shared_root[off / 8U] = val;
 }
 
+static u64 fake_uat_read64_l2(void *ctx, u32 off)
+{
+    struct fake_uat_env *e = ctx;
+    return e->shared_l2[off / 8U];
+}
+
+static void fake_uat_write64_l2(void *ctx, u32 off, u64 val)
+{
+    struct fake_uat_env *e = ctx;
+    e->shared_l2[off / 8U] = val;
+}
+
 static void test_platform_dma_guards(void)
 {
     static const struct dart_guard_ops dops = {
@@ -1196,8 +1239,9 @@ static void test_platform_dma_guards(void)
     struct fake_dart_env *env = calloc(1, sizeof(*env));
     struct attest_dart_t8020_guard *tg = calloc(1, sizeof(*tg));
     u64 *scratch = calloc(DART_G_PTE_COUNT, sizeof(u64));
-    assert(env && tg && scratch);
-    assert(attest_dart_t8020_guard_init(tg, true, scratch, &dops, env) == 0);
+    u64 *scratch_l2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    assert(env && tg && scratch && scratch_l2);
+    assert(attest_dart_t8020_guard_init(tg, true, scratch, scratch_l2, &dops, env) == 0);
 
     u64 v = DART_T8020_G_TCR_BYPASS_DART;
     assert(attest_dart_t8020_guard_mmio(tg, DART_T8020_G_TCR_BASE, &v, true, 2));
@@ -1274,10 +1318,20 @@ static void test_platform_dma_guards(void)
         .hw_read64 = fake_uat_read64_root,
         .hw_write64 = fake_uat_write64_root,
     };
+    static const struct uat_guard_ops uops_l2 = {
+        .pa_safe = fake_dart_pa_safe,
+        .read_page = fake_uat_read_page,
+        .hw_read64 = fake_uat_read64_l2,
+        .hw_write64 = fake_uat_write64_l2,
+    };
 
-    struct attest_uat_guard ug_ttbat, ug_root;
-    assert(attest_uat_guard_init(&ug_ttbat, true, us0, us1, us2, &uops_ttbat, uenv) == 0);
-    assert(attest_uat_guard_init(&ug_root, false, us0, us1, us2, &uops_root, uenv) == 0);
+    struct attest_uat_guard ug_ttbat, ug_root, ug_l2;
+    assert(attest_uat_guard_init(&ug_ttbat, ATTEST_UAT_TTBAT, DART_G_PG_SIZE, us0, us1, us2,
+                                 &uops_ttbat, uenv) == 0);
+    assert(attest_uat_guard_init(&ug_root, ATTEST_UAT_L1_ROOT, 2U * DART_G_PG_SIZE, us0, us1, us2,
+                                 &uops_root, uenv) == 0);
+    assert(attest_uat_guard_init(&ug_l2, ATTEST_UAT_L2_TABLE, DART_G_PG_SIZE, us0, us1, us2,
+                                 &uops_l2, uenv) == 0);
 
     uenv->l1[0] = FAKE_GUEST_L2A_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
     uenv->l2[0] = FAKE_GUEST_L2B_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
@@ -1288,16 +1342,35 @@ static void test_platform_dma_guards(void)
     assert(attest_uat_guard_mmio(&ug_ttbat, 0, &v, true, 3));
     assert(uenv->ttbat[0] == v && ug_ttbat.audited_writes == 1);
 
-    /* Plant EL2 AK_priv leaf in L3 -> TTBAT write REFUSED! */
+    /* G15/G16/G17 shared L2 table: safe L3 table pointer -> ALLOWED. */
+    v = FAKE_GUEST_L2B_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_l2, 0, &v, true, 3));
+    assert(uenv->shared_l2[0] == v && ug_l2.audited_writes == 1);
+
+    /* Multi-page gfx-shared-region (0x40000 on G16): reads of FW subtable page +0x4000 pass,
+     * writes to FW subtable page +0x4000 are REFUSED fail-closed! */
+    uenv->shared_root[DART_G_PTE_COUNT] = 0x123456789abcdef0ULL;
+    v = 0;
+    assert(attest_uat_guard_mmio(&ug_root, DART_G_PG_SIZE, &v, false, 3));
+    assert(v == 0x123456789abcdef0ULL);
+    v = FAKE_SAFE_DATA_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_root, DART_G_PG_SIZE, &v, true, 3));
+    assert(uenv->shared_root[DART_G_PTE_COUNT] == 0x123456789abcdef0ULL &&
+           ug_root.blocked_unsafe == 1);
+
+    /* Plant EL2 AK_priv leaf in L3 -> TTBAT, L1 root, AND shared L2 writes ALL REFUSED! */
     uenv->l3[1] = FAKE_EL2_AK_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
     v = FAKE_GUEST_L1_PA | UAT_G_DESC_VALID;
     assert(attest_uat_guard_mmio(&ug_ttbat, 16, &v, true, 3));
     assert(uenv->ttbat[2] == 0 && ug_ttbat.blocked_unsafe == 1);
 
-    /* Same unsafe L2->L3 tree written into uat-pagetables shared L1 root -> REFUSED! */
     v = FAKE_GUEST_L2A_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
     assert(attest_uat_guard_mmio(&ug_root, 16, &v, true, 3));
-    assert(uenv->shared_root[2] == 0 && ug_root.blocked_unsafe == 1);
+    assert(uenv->shared_root[2] == 0 && ug_root.blocked_unsafe == 2);
+
+    v = FAKE_GUEST_L2B_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_l2, 8, &v, true, 3));
+    assert(uenv->shared_l2[1] == 0 && ug_l2.blocked_unsafe == 1);
 
     /* Sub-64-bit write to TTBAT -> REFUSED fail-closed! */
     v = FAKE_GUEST_L1_PA | UAT_G_DESC_VALID;
@@ -1308,6 +1381,7 @@ static void test_platform_dma_guards(void)
     free(us1);
     free(us0);
     free(uenv);
+    free(scratch_l2);
     free(scratch);
     free(tg);
     free(env);
