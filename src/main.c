@@ -95,6 +95,31 @@ void get_device_info(void)
     printf("\n");
 }
 
+static void watchdog_init(void)
+{
+    wdt_disable();
+    if (aura_trial_enabled() && wdt_arm_trial())
+        printf("WDT: could not arm the trial watchdog\n");
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    else if (!aura_trial_enabled() && wdt_arm_boot())
+        printf("WDT: could not arm the boot watchdog\n");
+    else if (!aura_trial_enabled())
+        printf("WDT: boot watchdog armed (%u s)\n", WDT_BOOT_SECONDS);
+#elif defined(CHAINLOADING) && !defined(BRINGUP)
+    /*
+     * Stage 2 on a plain boot takes Stage 1's boot watchdog over with a fresh period: a stop
+     * anywhere before the hand-off (storage that never answers, a display or payload step that
+     * never returns) would otherwise wait for the power button. The hand-off disarms it again
+     * (U-Boot and GRUB menus may wait for a person; U-Boot runs its own watchdog), and so does
+     * the first host request. A debug boot has someone at the Mac.
+     */
+    else if (!aura_trial_enabled() && !aura_debug_enabled() && wdt_arm_boot())
+        printf("WDT: could not arm the boot watchdog\n");
+    else if (!aura_trial_enabled() && !aura_debug_enabled())
+        printf("WDT: boot watchdog armed until the hand-off (%u s)\n", WDT_BOOT_SECONDS);
+#endif
+}
+
 /* Stage 1 runs at most one proxy window per boot: from its config or an aura-proxy request. */
 static bool stage1_window_done;
 static enum stage1_proxy_result stage1_window_result = STAGE1_PROXY_TIMEOUT;
@@ -353,7 +378,7 @@ static void j873g_run_proxy(void)
      * may be initialized here; secondary CPUs remain parked for the proxy. */
     printf("T8152: bring-up with native SMP (board 0x%x)\n", board_id);
     mmu_init();
-    wdt_disable();
+    watchdog_init();
     if (smp_init() < 0)
         panic("Unsupported T8152 CPU topology\n");
     /* Its SPMI port controllers need time in S0 before j873g_debugport_check() reads them. */
@@ -439,27 +464,7 @@ void aura_main(void)
     aic_init();
     smp_init();
 #endif
-    wdt_disable();
-    if (aura_trial_enabled() && wdt_arm_trial())
-        printf("WDT: could not arm the trial watchdog\n");
-#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
-    else if (!aura_trial_enabled() && wdt_arm_boot())
-        printf("WDT: could not arm the boot watchdog\n");
-    else if (!aura_trial_enabled())
-        printf("WDT: boot watchdog armed (%u s)\n", WDT_BOOT_SECONDS);
-#elif defined(CHAINLOADING) && !defined(BRINGUP)
-    /*
-     * Stage 2 on a plain boot takes Stage 1's boot watchdog over with a fresh period: a stop
-     * anywhere before the hand-off (storage that never answers, a display or payload step that
-     * never returns) would otherwise wait for the power button. The hand-off disarms it again
-     * (U-Boot and GRUB menus may wait for a person; U-Boot runs its own watchdog), and so does
-     * the first host request. A debug boot has someone at the Mac.
-     */
-    else if (!aura_trial_enabled() && !aura_debug_enabled() && wdt_arm_boot())
-        printf("WDT: could not arm the boot watchdog\n");
-    else if (!aura_trial_enabled() && !aura_debug_enabled())
-        printf("WDT: boot watchdog armed until the hand-off (%u s)\n", WDT_BOOT_SECONDS);
-#endif
+    watchdog_init();
 #ifndef BRINGUP
     if (pmgr_init() && chip_id == T8140)
         panic("T8140 PMGR initialization failed\n");
