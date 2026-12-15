@@ -31,8 +31,6 @@ extern const char *const aura_version;
 #define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
 #define SYS_RNDR_REG             sys_reg(3, 3, 2, 4, 0)
 #define ARM64_IMAGE_MAGIC        0x644d5241U /* "ARM\x64" */
-#define MAX_KERNEL_HASH_SIZE     (64U * 1024U * 1024U)
-#define MAX_INITRD_HASH_SIZE     (128U * 1024U * 1024U)
 
 static bool cpu_supports_gl2_ftpm(void)
 {
@@ -307,10 +305,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		memcpy(&img_sz, kp + 16, 8);
 		if (magic == ARM64_IMAGE_MAGIC && img_sz >= 0x1000 &&
 		    img_sz <= 0x20000000ULL) {
-			size_t hlen = img_sz > MAX_KERNEL_HASH_SIZE ?
-				MAX_KERNEL_HASH_SIZE : (size_t)img_sz;
+			/* All of it: an unmeasured tail could hold anything. */
 			gl2_ftpm_boot_extend(st, ro, 4, GL2_FTPM_EV_KERNEL_IMG,
-					     kp, hlen, "aura:next-stage-image");
+					     kp, (size_t)img_sz, "aura:next-stage-image");
 		}
 	}
 
@@ -327,8 +324,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		u64 initrd_start = 0, initrd_end = 0;
 		if (read_fdt_u64_prop(fdt, chosen, "linux,initrd-start", &initrd_start) &&
 		    read_fdt_u64_prop(fdt, chosen, "linux,initrd-end", &initrd_end) &&
-		    initrd_end > initrd_start &&
-		    (initrd_end - initrd_start) <= MAX_INITRD_HASH_SIZE) {
+		    initrd_end > initrd_start) {
 			gl2_ftpm_boot_extend(st, ro, 9, GL2_FTPM_EV_INITRD,
 					     (const void *)(uintptr_t)initrd_start,
 					     (size_t)(initrd_end - initrd_start),
