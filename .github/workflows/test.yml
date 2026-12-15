@@ -26,7 +26,7 @@ jobs:
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
           (matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-latest') &&
-          'namespace-profile-default' || matrix.os }}
+          'namespace-profile-linux-amd64-build' || matrix.os }}
 
     strategy:
       matrix:

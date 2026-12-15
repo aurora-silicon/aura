@@ -29,7 +29,7 @@ jobs:
       ${{ github.repository == 'aurora-silicon/aura' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          'namespace-profile-default' || 'ubuntu-latest' }}
+          'namespace-profile-linux-amd64-build' || 'ubuntu-latest' }}
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: z
       # Shared flags. BUILDSTD builds core/alloc from source (the Makefile exports RUSTC_BOOTSTRAP=1),
