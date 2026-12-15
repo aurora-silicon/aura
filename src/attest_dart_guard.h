@@ -162,6 +162,13 @@ int attest_dart_guard_sync_shadow(struct attest_dart_guard *g);
 u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova);
 
 /*
+ * Audits a 2-level DART guest page-table tree rooted at l1_pa.
+ * legacy_t8020=true uses GENMASK(39,14) PTE extraction; false uses T8110/T6000 GENMASK(39,10)<<14.
+ */
+bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_page,
+                             u64 l1_pa, bool legacy_t8020, u64 *stripped_ptes);
+
+/*
  * Handles one trapped guest MMIO access to a guarded T8110 DART control page.
  * Returns true if handled (either forwarded safely or refused fail-closed).
  */

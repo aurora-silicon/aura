@@ -361,6 +361,9 @@ TPMG_DEFS := $(if $(TPMG_CRUMB_PA),-DTPMG_CRUMB_PA=$(TPMG_CRUMB_PA)UL) \
 	$(if $(TPMG_SAMPLE_FIRST_MS),-DTPMG_SAMPLE_FIRST_MS=$(TPMG_SAMPLE_FIRST_MS)) \
 	$(if $(TPMG_SAMPLE_BUDGET_MS),-DTPMG_SAMPLE_BUDGET_MS=$(TPMG_SAMPLE_BUDGET_MS))
 ifneq ($(TPM_ENGINE_LIB),)
+ifeq ($(ESP_STAGE2):$(SECBOOT):$(SECBOOT_FLAVOUR):$(USE_CLANG),1:enforce:secure:1)
+LDFLAGS += --icf=safe
+endif
 # The enforcing Secure Stage 2 must fit the normal placement limit.
 ifneq ($(ESP_STAGE2):$(SECBOOT):$(SECBOOT_FLAVOUR),1:enforce:secure)
 # The engine (~220 KiB code and data) takes the image past aura-raw.ld's _file_limit, which keeps

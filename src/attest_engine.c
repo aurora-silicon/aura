@@ -72,8 +72,8 @@ static const u8 pcr_select_89[10] = {0x00, 0x00, 0x00, 0x01, 0x00, 0x0b, 0x03, 0
 /* Empty PWAP authorization session (9 bytes). */
 static const u8 pwap_empty[9] = {0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00};
 
-AURA_XTEXT int attest_engine_build_p256_spki(const u8 *x, size_t x_len, const u8 *y, size_t y_len,
-                                             u8 spki_out[ATTEST_AK_SPKI_LEN])
+int attest_engine_build_p256_spki(const u8 *x, size_t x_len, const u8 *y, size_t y_len,
+                                  u8 spki_out[ATTEST_AK_SPKI_LEN])
 {
     if (!x || !y || !spki_out || x_len == 0 || x_len > 32 || y_len == 0 || y_len > 32)
         return -1;
@@ -237,8 +237,8 @@ static int tpm2_create_ak(struct attest_engine *eng)
     return 0;
 }
 
-AURA_XTEXT int attest_engine_init(struct attest_engine *eng, const struct attest_engine_ops *ops,
-                                  void *ops_ctx, bool create_ak)
+int attest_engine_init(struct attest_engine *eng, const struct attest_engine_ops *ops,
+                       void *ops_ctx, bool create_ak)
 {
     if (!eng || !ops || !ops->tpm_exec)
         return -1;
@@ -250,8 +250,8 @@ AURA_XTEXT int attest_engine_init(struct attest_engine *eng, const struct attest
     return 0;
 }
 
-AURA_XTEXT void attest_engine_set_sep_key(struct attest_engine *eng, u32 keybag_handle,
-                                          const u8 *refkey, size_t refkey_len)
+void attest_engine_set_sep_key(struct attest_engine *eng, u32 keybag_handle, const u8 *refkey,
+                               size_t refkey_len)
 {
     if (!eng)
         return;
@@ -311,7 +311,7 @@ static int tpm2_pcr_read_batch(struct attest_engine *eng, u8 mask0, u8 mask1, u8
     return pos == rsp_len ? 0 : -1;
 }
 
-AURA_XTEXT int attest_engine_read_pcrs(struct attest_engine *eng, u8 pcrs_out[ATTEST_PCR_COUNT][32])
+int attest_engine_read_pcrs(struct attest_engine *eng, u8 pcrs_out[ATTEST_PCR_COUNT][32])
 {
     if (!eng || !eng->ops || !eng->ops->tpm_exec || !pcrs_out)
         return -1;
@@ -374,9 +374,9 @@ static bool verify_tpms_attest(const u8 *msg, u32 len, const u8 nonce[ATTEST_NON
     return memcmp(msg + pos, expected_pcr_digest, 32) == 0;
 }
 
-AURA_XTEXT int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN],
-                                   const u8 expected_pcr_digest[32], u8 *tpms_out, u32 tpms_cap,
-                                   u32 *tpms_len_out, u8 *sig_out, u32 sig_cap, u32 *sig_len_out)
+int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN],
+                        const u8 expected_pcr_digest[32], u8 *tpms_out, u32 tpms_cap,
+                        u32 *tpms_len_out, u8 *sig_out, u32 sig_cap, u32 *sig_len_out)
 {
     if (!eng || !eng->ak_ready || !eng->ops || !eng->ops->tpm_exec || !nonce ||
         !expected_pcr_digest || !tpms_out || !tpms_len_out || !sig_out || !sig_len_out)
@@ -508,9 +508,9 @@ static size_t der_wr_kv_pair(u8 *p, const char *key, u8 vtag, const u8 *val, siz
     return pos;
 }
 
-AURA_XTEXT int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey,
-                                                size_t refkey_len, const u8 binding_d[32],
-                                                u8 *ool_out, size_t ool_cap, size_t *ool_len_out)
+int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t refkey_len,
+                                     const u8 binding_d[32], u8 *ool_out, size_t ool_cap,
+                                     size_t *ool_len_out)
 {
     if (!refkey || refkey_len == 0 || refkey_len > 2048 || !binding_d || !ool_out || !ool_len_out)
         return -1;
@@ -558,8 +558,8 @@ AURA_XTEXT int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *ref
     return 0;
 }
 
-AURA_XTEXT s64 attest_engine_run(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN],
-                                 u8 *bundle_out, u32 bundle_cap, u32 *bundle_len_out)
+s64 attest_engine_run(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN], u8 *bundle_out,
+                      u32 bundle_cap, u32 *bundle_len_out)
 {
     if (!eng || !nonce || !bundle_out || !bundle_len_out)
         return ATTEST_ST_BAD_ARGS;

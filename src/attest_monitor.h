@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Aurora EL2 attestation monitor v1 (proposed contract: aurora-platform#89).
+ * Aurora EL2 attestation monitor v1 (contract: aurora-platform#89).
  *
  * Implements:
  * - Challenge binding: d = SHA-256("Aurora/EL2/AK-Binding/v1\0" || N || K || P)
@@ -34,7 +34,7 @@ typedef int64_t s64;
 #include "types.h"
 #endif
 
-/* Proposed SMCCC64 vendor hypervisor fast call IDs (aurora-platform#89). */
+/* Agreed SMCCC64 vendor hypervisor fast call IDs (aurora-platform#89). */
 #define ATTEST_SMC_INFO  0xc600a710UL
 #define ATTEST_SMC_BEGIN 0xc600a711UL
 #define ATTEST_SMC_READ  0xc600a712UL
@@ -119,7 +119,7 @@ struct attest_monitor {
 void attest_memzero_explicit(void *ptr, size_t len);
 
 /*
- * Computes the proposed v1 binding digest:
+ * Computes the v1 binding digest (aurora-platform#89):
  *   K = SHA-256(ak_spki_der[91])
  *   P = SHA-256(pcrs[0..12] concatenated)
  *   d = SHA-256("Aurora/EL2/AK-Binding/v1\0" || nonce[32] || K[32] || P[32])

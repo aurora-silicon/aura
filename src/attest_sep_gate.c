@@ -25,7 +25,9 @@
 
 static u32 sep_get_le32(const u8 *p)
 {
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+    u32 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
 }
 
 static bool der_next_tlv(const u8 *buf, size_t end, size_t *pos, u8 *tag_out, const u8 **val_out,
@@ -85,8 +87,8 @@ static bool der_parse_u32(const u8 *val, size_t len, u32 *out)
     return true;
 }
 
-AURA_XTEXT enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, size_t len,
-                                                               const struct attest_sep_policy *pol)
+enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, size_t len,
+                                                    const struct attest_sep_policy *pol)
 {
     if (!der || !pol || len < 2)
         return ATTEST_SEP_DENY_MALFORMED;
@@ -138,22 +140,25 @@ AURA_XTEXT enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, si
             if (seen_op || val_tag != DER_TAG_UTF8 || val_len == 0)
                 return ATTEST_SEP_DENY_MALFORMED;
             seen_op = true;
-            if (val_len == 4 && memcmp(val_bytes, "oska", 4) == 0)
-                op_is_oska = true;
-            else if (val_len == 4 &&
-                     (memcmp(val_bytes, "osko", 4) == 0 || memcmp(val_bytes, "osks", 4) == 0))
-                op_is_osko = true;
-        } else if (key_len == 3 && memcmp(key_bytes, "skt", 3) == 0) {
-            if (seen_skt || val_tag != DER_TAG_INTEGER ||
-                !der_parse_u32(val_bytes, val_len, &skt_val))
-                return ATTEST_SEP_DENY_MALFORMED;
-            seen_skt = true;
-        } else if (key_len == 3 && memcmp(key_bytes, "skg", 3) == 0) {
-            u32 skg_tmp = 0;
-            if (seen_skg || val_tag != DER_TAG_INTEGER ||
-                !der_parse_u32(val_bytes, val_len, &skg_tmp))
-                return ATTEST_SEP_DENY_MALFORMED;
-            seen_skg = true;
+            if (val_len == 4 && val_bytes[0] == 'o' && val_bytes[1] == 's' && val_bytes[2] == 'k') {
+                if (val_bytes[3] == 'a')
+                    op_is_oska = true;
+                else if (val_bytes[3] == 'o' || val_bytes[3] == 's')
+                    op_is_osko = true;
+            }
+        } else if (key_len == 3 && key_bytes[0] == 's' && key_bytes[1] == 'k') {
+            u32 tmp = 0;
+            if (key_bytes[2] == 't') {
+                if (seen_skt || val_tag != DER_TAG_INTEGER ||
+                    !der_parse_u32(val_bytes, val_len, &skt_val))
+                    return ATTEST_SEP_DENY_MALFORMED;
+                seen_skt = true;
+            } else if (key_bytes[2] == 'g') {
+                if (seen_skg || val_tag != DER_TAG_INTEGER ||
+                    !der_parse_u32(val_bytes, val_len, &tmp))
+                    return ATTEST_SEP_DENY_MALFORMED;
+                seen_skg = true;
+            }
         }
     }
 
@@ -173,8 +178,8 @@ AURA_XTEXT enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, si
     return ATTEST_SEP_ALLOW;
 }
 
-AURA_XTEXT enum attest_sep_verdict
-attest_sep_gate_inspect_sks_ool(const u8 *img, size_t len, const struct attest_sep_policy *pol)
+enum attest_sep_verdict attest_sep_gate_inspect_sks_ool(const u8 *img, size_t len,
+                                                        const struct attest_sep_policy *pol)
 {
     if (!img || !pol)
         return ATTEST_SEP_DENY_MALFORMED;
@@ -208,7 +213,7 @@ attest_sep_gate_inspect_sks_ool(const u8 *img, size_t len, const struct attest_s
     return attest_sep_gate_inspect_der(body + ATTEST_SKS_PERFORM_FIXED_LEN, der_len, pol);
 }
 
-AURA_XTEXT int attest_sep_gate_add_priv_range(struct attest_sep_gate *gate, u64 base, u64 size)
+int attest_sep_gate_add_priv_range(struct attest_sep_gate *gate, u64 base, u64 size)
 {
     if (!gate || size == 0 || base > UINT64_MAX - size)
         return -1;
@@ -220,10 +225,9 @@ AURA_XTEXT int attest_sep_gate_add_priv_range(struct attest_sep_gate *gate, u64 
     return 0;
 }
 
-AURA_XTEXT void attest_sep_gate_init(struct attest_sep_gate *gate, u64 el2_priv_base,
-                                     u64 el2_priv_size, u64 shadow_iova, u8 *shadow_buf,
-                                     u32 shadow_cap, attest_sep_read_guest_fn read_guest,
-                                     void *read_ctx)
+void attest_sep_gate_init(struct attest_sep_gate *gate, u64 el2_priv_base, u64 el2_priv_size,
+                          u64 shadow_iova, u8 *shadow_buf, u32 shadow_cap,
+                          attest_sep_read_guest_fn read_guest, void *read_ctx)
 {
     memset(gate, 0, sizeof(*gate));
     gate->sks_ep = ATTEST_SEP_EP_SKS_DEFAULT;
@@ -240,8 +244,7 @@ AURA_XTEXT void attest_sep_gate_init(struct attest_sep_gate *gate, u64 el2_priv_
     gate->read_ctx = read_ctx;
 }
 
-AURA_XTEXT enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate,
-                                                             u64 *msg0_inout)
+enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, u64 *msg0_inout)
 {
     if (!gate || !msg0_inout)
         return ATTEST_SEP_DENY_MALFORMED;
@@ -326,8 +329,7 @@ AURA_XTEXT enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_g
     return ATTEST_SEP_ALLOW;
 }
 
-AURA_XTEXT bool attest_sep_gate_dart_pa_allowed(const struct attest_sep_gate *gate, u64 pa,
-                                                u64 size)
+bool attest_sep_gate_dart_pa_allowed(const struct attest_sep_gate *gate, u64 pa, u64 size)
 {
     if (!gate || size == 0)
         return false;

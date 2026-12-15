@@ -51,40 +51,34 @@ static const u8 p256_spki_prefix[26] = {
 
 static u16 get_le16(const u8 *p)
 {
-    return (u16)p[0] | ((u16)p[1] << 8);
+    u16 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
 }
 
 static u32 get_le32(const u8 *p)
 {
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
-
-static u64 get_le64(const u8 *p)
-{
-    return (u64)get_le32(p) | ((u64)get_le32(p + 4) << 32);
+    u32 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
 }
 
 static void put_le16(u8 *p, u16 v)
 {
-    p[0] = (u8)(v & 0xffU);
-    p[1] = (u8)((v >> 8) & 0xffU);
+    memcpy(p, &v, sizeof(v));
 }
 
 static void put_le32(u8 *p, u32 v)
 {
-    p[0] = (u8)(v & 0xffU);
-    p[1] = (u8)((v >> 8) & 0xffU);
-    p[2] = (u8)((v >> 16) & 0xffU);
-    p[3] = (u8)((v >> 24) & 0xffU);
+    memcpy(p, &v, sizeof(v));
 }
 
 static void put_le64(u8 *p, u64 v)
 {
-    put_le32(p, (u32)(v & 0xffffffffUL));
-    put_le32(p + 4, (u32)(v >> 32));
+    memcpy(p, &v, sizeof(v));
 }
 
-AURA_XTEXT void attest_memzero_explicit(void *ptr, size_t len)
+void attest_memzero_explicit(void *ptr, size_t len)
 {
     volatile u8 *p = (volatile u8 *)ptr;
     for (size_t i = 0; i < len; i++)
@@ -108,12 +102,11 @@ static bool unused_regs_zero(const u64 regs[8], int first_unused)
     return true;
 }
 
-AURA_XTEXT int attest_compute_binding_d(const u8 nonce[ATTEST_NONCE_LEN],
-                                        const u8 ak_spki_der[ATTEST_AK_SPKI_LEN],
-                                        const u8 pcrs[ATTEST_PCR_COUNT][ATTEST_SHA256_LEN],
-                                        u8 ak_hash_out[ATTEST_SHA256_LEN],
-                                        u8 composite_out[ATTEST_SHA256_LEN],
-                                        u8 d_out[ATTEST_SHA256_LEN])
+int attest_compute_binding_d(const u8 nonce[ATTEST_NONCE_LEN],
+                             const u8 ak_spki_der[ATTEST_AK_SPKI_LEN],
+                             const u8 pcrs[ATTEST_PCR_COUNT][ATTEST_SHA256_LEN],
+                             u8 ak_hash_out[ATTEST_SHA256_LEN], u8 composite_out[ATTEST_SHA256_LEN],
+                             u8 d_out[ATTEST_SHA256_LEN])
 {
     if (!nonce || !ak_spki_der || !pcrs || !d_out)
         return -1;
@@ -151,7 +144,7 @@ AURA_XTEXT int attest_compute_binding_d(const u8 nonce[ATTEST_NONCE_LEN],
     return 0;
 }
 
-AURA_XTEXT int attest_monitor_validate_bundle(const u8 *buf, u32 total_len)
+int attest_monitor_validate_bundle(const u8 *buf, u32 total_len)
 {
     if (!buf || total_len < ATTEST_BUNDLE_MIN || total_len > ATTEST_BUNDLE_MAX)
         return -1;
@@ -174,9 +167,8 @@ AURA_XTEXT int attest_monitor_validate_bundle(const u8 *buf, u32 total_len)
     return 0;
 }
 
-AURA_XTEXT int attest_monitor_pack_bundle(const u8 *tpms, u32 tpms_len, const u8 *sig, u32 sig_len,
-                                          const u8 *device, u32 device_len, u8 *out, u32 out_cap,
-                                          u32 *out_len)
+int attest_monitor_pack_bundle(const u8 *tpms, u32 tpms_len, const u8 *sig, u32 sig_len,
+                               const u8 *device, u32 device_len, u8 *out, u32 out_cap, u32 *out_len)
 {
     if (!tpms || !sig || !device || !out || !out_len)
         return -1;
@@ -236,9 +228,8 @@ static u64 alloc_tx_id(struct attest_monitor *mon)
     return id;
 }
 
-AURA_XTEXT int attest_monitor_init(struct attest_monitor *mon, u64 bounce_ipa, u8 *bounce_va,
-                                   u64 cntfrq_hz, u64 initial_tx_seed,
-                                   const struct attest_monitor_ops *ops, void *ops_ctx)
+int attest_monitor_init(struct attest_monitor *mon, u64 bounce_ipa, u8 *bounce_va, u64 cntfrq_hz,
+                        u64 initial_tx_seed, const struct attest_monitor_ops *ops, void *ops_ctx)
 {
     if (!mon || !bounce_va || !ops || !ops->now_ticks || !ops->get_state || !ops->begin_collect ||
         !ops->poll_collect)
@@ -258,6 +249,20 @@ AURA_XTEXT int attest_monitor_init(struct attest_monitor *mon, u64 bounce_ipa, u
     return 0;
 }
 
+static bool mon_state_unchanged(struct attest_monitor *mon)
+{
+    struct attest_state_snapshot cur;
+    memset(&cur, 0, sizeof(cur));
+    mon->ops->get_state(mon->ops_ctx, &cur);
+    return cur.prereqs_met && cur.boot_epoch == mon->tx_snap.boot_epoch &&
+           cur.key_gen == mon->tx_snap.key_gen && cur.pcr_gen == mon->tx_snap.pcr_gen;
+}
+
+static bool mon_ipa_ok(const struct attest_monitor *mon, u64 ipa)
+{
+    return ipa == mon->bounce_ipa && (ipa & (ATTEST_PAGE_SIZE - 1)) == 0;
+}
+
 static s64 handle_info(struct attest_monitor *mon, u64 regs[8])
 {
     (void)mon;
@@ -272,19 +277,14 @@ static s64 handle_info(struct attest_monitor *mon, u64 regs[8])
 
 static s64 handle_begin(struct attest_monitor *mon, u64 regs[8])
 {
-    if (!unused_regs_zero(regs, 2))
-        return ATTEST_ST_BAD_ARGS;
-
-    u64 ipa = regs[1];
-    if (ipa != mon->bounce_ipa || (ipa & (ATTEST_PAGE_SIZE - 1)) != 0)
+    if (!unused_regs_zero(regs, 2) || !mon_ipa_ok(mon, regs[1]))
         return ATTEST_ST_BAD_ARGS;
 
     u64 now = mon->ops->now_ticks(mon->ops_ctx);
     if (mon->tx_active) {
-        if (tx_expired(mon, now))
-            tx_clear(mon, true);
-        else
+        if (!tx_expired(mon, now))
             return ATTEST_ST_BUSY;
+        tx_clear(mon, true);
     }
 
     struct attest_state_snapshot snap;
@@ -299,48 +299,35 @@ static s64 handle_begin(struct attest_monitor *mon, u64 regs[8])
     memcpy(hdr, mon->bounce, ATTEST_HDR_LEN);
 
     if (get_le32(hdr + 0) != ATTEST_MAGIC || get_le16(hdr + 4) != ATTEST_ABI_VERSION ||
-        get_le16(hdr + 6) != ATTEST_HDR_LEN || get_le64(hdr + 8) != 0 || get_le32(hdr + 16) != 0 ||
-        get_le32(hdr + 20) != 0 || get_le32(hdr + 24) != 0 || get_le32(hdr + 28) != 0)
-        return ATTEST_ST_BAD_ARGS;
-
-    /* Reject an all-zero challenge N and any non-zero data bytes on BEGIN. */
-    if (bytes_all_zero(hdr + 32, ATTEST_NONCE_LEN))
-        return ATTEST_ST_BAD_ARGS;
-    if (!bytes_all_zero(mon->bounce + ATTEST_HDR_LEN, ATTEST_CHUNK_MAX))
+        get_le16(hdr + 6) != ATTEST_HDR_LEN || !bytes_all_zero(hdr + 8, 24) ||
+        bytes_all_zero(hdr + 32, ATTEST_NONCE_LEN) ||
+        !bytes_all_zero(mon->bounce + ATTEST_HDR_LEN, ATTEST_CHUNK_MAX))
         return ATTEST_ST_BAD_ARGS;
 
     u64 id = alloc_tx_id(mon);
     s64 st = mon->ops->begin_collect(mon->ops_ctx, id, hdr + 32, &snap);
-    if (st != ATTEST_ST_OK) {
-        attest_memzero_explicit(hdr, sizeof(hdr));
-        return st;
+    if (st == ATTEST_ST_OK) {
+        mon->tx_active = true;
+        mon->tx_ready = false;
+        mon->tx_id = id;
+        mon->tx_start_ticks = now;
+        mon->tx_snap = snap;
+        memcpy(mon->tx_nonce, hdr + 32, ATTEST_NONCE_LEN);
+        mon->tx_bundle_len = 0;
+        mon->tx_expected_off = 0;
+        regs[1] = id;
     }
-
-    mon->tx_active = true;
-    mon->tx_ready = false;
-    mon->tx_id = id;
-    mon->tx_start_ticks = now;
-    mon->tx_snap = snap;
-    memcpy(mon->tx_nonce, hdr + 32, ATTEST_NONCE_LEN);
-    mon->tx_bundle_len = 0;
-    mon->tx_expected_off = 0;
     attest_memzero_explicit(hdr, sizeof(hdr));
-
-    regs[1] = id;
-    return ATTEST_ST_OK;
+    return st;
 }
 
 static s64 handle_read(struct attest_monitor *mon, u64 regs[8])
 {
-    if (!unused_regs_zero(regs, 4))
+    if (!unused_regs_zero(regs, 4) || !mon_ipa_ok(mon, regs[1]))
         return ATTEST_ST_BAD_ARGS;
 
-    u64 ipa = regs[1];
     u64 id = regs[2];
     u64 off64 = regs[3];
-
-    if (ipa != mon->bounce_ipa || (ipa & (ATTEST_PAGE_SIZE - 1)) != 0)
-        return ATTEST_ST_BAD_ARGS;
     if (!mon->tx_active || id == 0 || id != mon->tx_id)
         return ATTEST_ST_UNKNOWN_TX;
 
@@ -350,11 +337,7 @@ static s64 handle_read(struct attest_monitor *mon, u64 regs[8])
         return ATTEST_ST_UNKNOWN_TX;
     }
 
-    struct attest_state_snapshot cur;
-    memset(&cur, 0, sizeof(cur));
-    mon->ops->get_state(mon->ops_ctx, &cur);
-    if (!cur.prereqs_met || cur.boot_epoch != mon->tx_snap.boot_epoch ||
-        cur.key_gen != mon->tx_snap.key_gen || cur.pcr_gen != mon->tx_snap.pcr_gen) {
+    if (!mon_state_unchanged(mon)) {
         tx_clear(mon, true);
         return ATTEST_ST_STATE_CHANGED;
     }
@@ -381,10 +364,7 @@ static s64 handle_read(struct attest_monitor *mon, u64 regs[8])
             return ATTEST_ST_INTERNAL;
         }
         /* Re-verify boot/key/PCR state immediately after poll_collect() completes. */
-        memset(&cur, 0, sizeof(cur));
-        mon->ops->get_state(mon->ops_ctx, &cur);
-        if (!cur.prereqs_met || cur.boot_epoch != mon->tx_snap.boot_epoch ||
-            cur.key_gen != mon->tx_snap.key_gen || cur.pcr_gen != mon->tx_snap.pcr_gen) {
+        if (!mon_state_unchanged(mon)) {
             tx_clear(mon, true);
             return ATTEST_ST_STATE_CHANGED;
         }
@@ -439,40 +419,46 @@ static s64 handle_close(struct attest_monitor *mon, u64 regs[8])
     return expired ? ATTEST_ST_UNKNOWN_TX : ATTEST_ST_OK;
 }
 
-AURA_XTEXT bool attest_monitor_call(struct attest_monitor *mon, u64 regs[8])
+bool attest_monitor_call(struct attest_monitor *mon, u64 regs[8])
 {
     if (!mon || !regs)
         return false;
 
     u64 fid = regs[0];
     s64 st;
+    u64 out[3] = {0, 0, 0};
 
     switch (fid) {
         case ATTEST_SMC_INFO:
             st = handle_info(mon, regs);
-            if (st != ATTEST_ST_OK)
-                regs[1] = regs[2] = regs[3] = 0;
+            if (st == ATTEST_ST_OK) {
+                out[0] = regs[1];
+                out[1] = regs[2];
+                out[2] = regs[3];
+            }
             break;
         case ATTEST_SMC_BEGIN:
             st = handle_begin(mon, regs);
-            if (st != ATTEST_ST_OK)
-                regs[1] = 0;
-            regs[2] = regs[3] = 0;
+            if (st == ATTEST_ST_OK)
+                out[0] = regs[1];
             break;
         case ATTEST_SMC_READ:
             st = handle_read(mon, regs);
-            if (st != ATTEST_ST_OK)
-                regs[1] = regs[2] = 0;
-            regs[3] = 0;
+            if (st == ATTEST_ST_OK) {
+                out[0] = regs[1];
+                out[1] = regs[2];
+            }
             break;
         case ATTEST_SMC_CLOSE:
             st = handle_close(mon, regs);
-            regs[1] = regs[2] = regs[3] = 0;
             break;
         default:
             return false;
     }
 
     regs[0] = (u64)st;
+    regs[1] = out[0];
+    regs[2] = out[1];
+    regs[3] = out[2];
     return true;
 }

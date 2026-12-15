@@ -68,8 +68,7 @@ synthetic boot measurements, test signatures and disposable software TPM keys.
 The QEMU command above is the self-contained component check for this branch.
 It requires no archived evidence, signing identity or device data.
 
-Work on the [proposed monitor binding](https://github.com/aurora-silicon/aurora-platform/pull/89)
-still needs a reviewed call interface, exclusive SEP mailbox mediation and
-a Linux guest driver. The guest currently retains mailbox and DMA access.
-Exclusive key use, isolation, real event provenance, suspend and resume,
-placement, and physical boot and refusal tests remain open.
+Work on the [monitor binding v1 contract](https://github.com/aurora-silicon/aurora-platform/pull/89)
+aligns the `0xc600a710..0xc600a713` SMCCC64 interface, exclusive SEP mailbox mediation and
+the Linux guest driver. Exclusive key custody, persistent AK storage, real event provenance,
+suspend and resume, placement, and physical boot and refusal tests remain open.

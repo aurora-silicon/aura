@@ -41,11 +41,11 @@ static void dart_clean(struct attest_dart_guard *g, const void *va, size_t len)
         g->ops->clean_pt(g->ops_ctx, va, len);
 }
 
-AURA_XTEXT int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
-                                      u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
-                                      const u64 *shadow_l2_pas, u32 shadow_l2_count,
-                                      u64 shadow_iova, u64 shadow_buf_pa, u64 *scratch_page,
-                                      const struct dart_guard_ops *ops, void *ops_ctx)
+int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
+                           u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
+                           const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
+                           u64 shadow_buf_pa, u64 *scratch_page, const struct dart_guard_ops *ops,
+                           void *ops_ctx)
 {
     if (!g || !ops || !ops->pa_safe || !ops->read_page || !ops->hw_read32 || !ops->hw_write32 ||
         !scratch_page)
@@ -102,25 +102,24 @@ AURA_XTEXT int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_d
     return 0;
 }
 
-/* Audits a guest L1+L2 table in place for non-SEP streams; rejects if ANY PTE targets unsafe PA. */
-static bool audit_guest_table_safe(struct attest_dart_guard *g, u64 guest_l1_pa)
+/* Shared 2-level DART guest table audit (T8110/T6000 and legacy T8020). */
+bool attest_dart_audit_l1_l2(const struct dart_guard_ops *ops, void *ops_ctx, u64 *scratch_page,
+                             u64 l1_pa, bool legacy_t8020, u64 *stripped_ptes)
 {
-    if (!g->ops->pa_safe(g->ops_ctx, guest_l1_pa, DART_G_PG_SIZE))
+    if (!ops->pa_safe(ops_ctx, l1_pa, DART_G_PG_SIZE) ||
+        !ops->read_page(ops_ctx, l1_pa, scratch_page))
         return false;
 
-    if (!g->ops->read_page(g->ops_ctx, guest_l1_pa, g->scratch_page))
-        return false;
-
-    /* Snapshot valid L2 PAs before reusing scratch_page (cap to keep stack tiny). */
     u64 l2_pas[32];
     u32 n_l2 = 0;
     for (u32 i = 0; i < DART_G_PTE_COUNT; i++) {
-        u64 l1e = g->scratch_page[i];
+        u64 l1e = scratch_page[i];
         if (!(l1e & DART_G_PTE_VALID))
             continue;
-        u64 l2_pa = dart_pte_to_pa(l1e);
-        if (!g->ops->pa_safe(g->ops_ctx, l2_pa, DART_G_PG_SIZE)) {
-            g->stripped_ptes++;
+        u64 l2_pa = legacy_t8020 ? (l1e & 0x000000ffffffc000ULL) : dart_pte_to_pa(l1e);
+        if (!ops->pa_safe(ops_ctx, l2_pa, DART_G_PG_SIZE)) {
+            if (stripped_ptes)
+                (*stripped_ptes)++;
             return false;
         }
         if (n_l2 >= 32)
@@ -129,15 +128,16 @@ static bool audit_guest_table_safe(struct attest_dart_guard *g, u64 guest_l1_pa)
     }
 
     for (u32 k = 0; k < n_l2; k++) {
-        if (!g->ops->read_page(g->ops_ctx, l2_pas[k], g->scratch_page))
+        if (!ops->read_page(ops_ctx, l2_pas[k], scratch_page))
             return false;
         for (u32 j = 0; j < DART_G_PTE_COUNT; j++) {
-            u64 pte = g->scratch_page[j];
+            u64 pte = scratch_page[j];
             if (!(pte & DART_G_PTE_VALID))
                 continue;
-            u64 page_pa = dart_pte_to_pa(pte);
-            if (!g->ops->pa_safe(g->ops_ctx, page_pa, DART_G_PG_SIZE)) {
-                g->stripped_ptes++;
+            u64 page_pa = legacy_t8020 ? (pte & 0x000000ffffffc000ULL) : dart_pte_to_pa(pte);
+            if (!ops->pa_safe(ops_ctx, page_pa, DART_G_PG_SIZE)) {
+                if (stripped_ptes)
+                    (*stripped_ptes)++;
                 return false;
             }
         }
@@ -145,7 +145,13 @@ static bool audit_guest_table_safe(struct attest_dart_guard *g, u64 guest_l1_pa)
     return true;
 }
 
-AURA_XTEXT int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
+static bool audit_guest_table_safe(struct attest_dart_guard *g, u64 guest_l1_pa)
+{
+    return attest_dart_audit_l1_l2(g->ops, g->ops_ctx, g->scratch_page, guest_l1_pa, false,
+                                   &g->stripped_ptes);
+}
+
+int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
 {
     if (!g || !g->is_sep_dart || !g->shadow_l1 || g->shadow_l2_count < 2)
         return -1;
@@ -246,7 +252,7 @@ AURA_XTEXT int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
     return 0;
 }
 
-AURA_XTEXT u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova)
+u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova)
 {
     if (!g || !g->is_sep_dart || !g->shadow_l1)
         return 0;
@@ -283,8 +289,7 @@ AURA_XTEXT u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u6
     return page_pa | (low & (DART_G_PG_SIZE - 1));
 }
 
-AURA_XTEXT bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool write,
-                                       int width)
+bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool write, int width)
 {
     if (!g || !val || !g->ops)
         return false;
@@ -331,12 +336,8 @@ AURA_XTEXT bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64
             g->blocked_remap++;
             return true;
         }
-        g->ops->hw_write32(g->ops_ctx, off, wval);
-        return true;
-    }
-
-    /* 2. TTBR[0..255]: shadow-translate sep_sid; validate guest tables on all other streams. */
-    if (off >= DART_G_TTBR_BASE && off < DART_G_TTBR_BASE + 4U * DART_G_MAX_SIDS) {
+    } else if (off >= DART_G_TTBR_BASE && off < DART_G_TTBR_BASE + 4U * DART_G_MAX_SIDS) {
+        /* 2. TTBR[0..255]: shadow-translate sep_sid; validate guest tables on all other streams. */
         u32 sid = (off - DART_G_TTBR_BASE) / 4U;
         bool valid = (wval & DART_G_TTBR_VALID) != 0;
         u64 l1_pa = valid ? dart_ttbr_to_pa(wval) : 0;
@@ -345,55 +346,41 @@ AURA_XTEXT bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64
             g->blocked_bad_ttbr++;
             return true;
         }
-
         if (g->is_sep_dart && sid == g->sep_sid) {
             g->guest_l1_pa[sid] = l1_pa;
             g->guest_ttbr_valid[sid] = valid;
             attest_dart_guard_sync_shadow(g);
-            /* Always program EL2's shadow L1 into hardware, never guest's writable L1. */
-            g->ops->hw_write32(g->ops_ctx, off, g->shadow_ttbr_val);
-            return true;
+            wval = g->shadow_ttbr_val;
+        } else {
+            if (valid && !audit_guest_table_safe(g, l1_pa)) {
+                g->blocked_bad_ttbr++;
+                return true;
+            }
+            g->guest_l1_pa[sid] = l1_pa;
+            g->guest_ttbr_valid[sid] = valid;
         }
-
-        if (valid && !audit_guest_table_safe(g, l1_pa)) {
-            g->blocked_bad_ttbr++;
-            return true;
-        }
-        g->guest_l1_pa[sid] = l1_pa;
-        g->guest_ttbr_valid[sid] = valid;
-        g->ops->hw_write32(g->ops_ctx, off, wval);
-        return true;
-    }
-
-    /* 3. TLB_CMD (0x80): re-sync EL2 shadow page tables before forwarding invalidation. */
-    if (off == DART_G_TLB_CMD) {
+    } else if (off == DART_G_TLB_CMD) {
+        /* 3. TLB_CMD (0x80): re-sync EL2 shadow tables and re-audit active guest streams. */
         u32 op = (wval & DART_G_TLB_CMD_OP_MASK) >> DART_G_TLB_CMD_OP_SHIFT;
         u32 target_sid = wval & DART_G_TLB_CMD_STREAM;
         if (g->is_sep_dart && (op != DART_G_TLB_CMD_OP_SID || target_sid == g->sep_sid))
             attest_dart_guard_sync_shadow(g);
 
-        /* Re-audit all non-shadowed active guest streams before mappings go live. */
         for (u32 sid = 0; sid < DART_G_MAX_SIDS; sid++) {
             if (g->is_sep_dart && sid == g->sep_sid)
                 continue;
             if (g->guest_ttbr_valid[sid] && !audit_guest_table_safe(g, g->guest_l1_pa[sid])) {
                 g->blocked_bad_ttbr++;
-                /* Disable offending stream in hardware before completing TLB invalidation. */
                 g->ops->hw_write32(g->ops_ctx, DART_G_TTBR_BASE + 4U * sid, 0);
                 g->guest_ttbr_valid[sid] = false;
             }
         }
-        g->ops->hw_write32(g->ops_ctx, off, wval);
-        return true;
-    }
-
-    /* 4. PROTECT / UNPROTECT / PROTECT_LOCK / DIAG_LOCK (0x200..0x210): deny guest writes. */
-    if (off >= DART_G_PROTECT_START && off < DART_G_PROTECT_END) {
+    } else if (off >= DART_G_PROTECT_START && off < DART_G_PROTECT_END) {
+        /* 4. PROTECT / UNPROTECT / PROTECT_LOCK / DIAG_LOCK (0x200..0x210): deny guest writes. */
         g->blocked_bad_ttbr++;
         return true;
     }
 
-    /* All other control/status registers (ENABLE_STREAMS, ERROR, TLB_START/END, etc.). */
     g->ops->hw_write32(g->ops_ctx, off, wval);
     return true;
 }
