@@ -1067,6 +1067,55 @@ void mmu_publish_secondary(void)
     sysop("dsb sy");
 }
 
+#ifdef TPM_GUEST
+static u64 *mmu_clone_table(const u64 *src, size_t entries, int level, size_t *pages)
+{
+    u64 *dst = memalign(PAGE_SIZE, entries * sizeof(u64));
+    if (!dst)
+        return NULL;
+    (*pages)++;
+    for (size_t i = 0; i < entries; i++) {
+        u64 pte = src[i];
+        if (level < 3 && IS_PTE(pte) && FIELD_GET(PTE_TYPE, pte) == PTE_TABLE) {
+            u64 *child_src = (u64 *)(pte & PTE_TARGET_MASK);
+            size_t child_n = level == 0 ? ENTRIES_PER_L1_TABLE
+                             : level == 1 ? ENTRIES_PER_L2_TABLE
+                                          : ENTRIES_PER_L3_TABLE;
+            u64 *child_dst = mmu_clone_table(child_src, child_n, level + 1, pages);
+            if (!child_dst)
+                return NULL;
+            pte = (pte & ~PTE_TARGET_MASK) | ((u64)child_dst & PTE_TARGET_MASK);
+        }
+        dst[i] = pte;
+    }
+    dc_cvac_range(dst, entries * sizeof(u64));
+    return dst;
+}
+
+/*
+ * Move aura's EL2 translation tables into the current allocator (the TPM_GUEST carve-out) so
+ * they live outside guest RAM and are unreachable through the guest's stage 2.
+ */
+int mmu_relocate_pagetables(void)
+{
+    size_t pages = 0;
+    u64 *new_l0 = mmu_clone_table(mmu_pt_L0, ENTRIES_PER_L0_TABLE, 0, &pages);
+    if (!new_l0)
+        return -1;
+    sysop("dsb ishst");
+    mmu_pt_L0 = new_l0;
+    dc_cvac_range(&mmu_pt_L0, sizeof(mmu_pt_L0));
+    msr(TTBR0_EL1, (uintptr_t)mmu_pt_L0);
+    msr(TTBR1_EL1, (uintptr_t)mmu_pt_L0);
+    sysop("dsb ishst");
+    sysop("tlbi vmalle1is");
+    sysop("dsb ish");
+    sysop("isb");
+    printf("MMU: relocated EL2 page tables (%zu tables) to %p\n", pages, new_l0);
+    return 0;
+}
+#endif
+
 void mmu_init_secondary_local(void)
 {
     mmu_configure();

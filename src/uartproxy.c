@@ -342,6 +342,11 @@ static bool proxy_request_tracks_smp(u64 op)
 
 int uartproxy_run(struct uartproxy_msg_start *start)
 {
+#if defined(ESP_STAGE2) && defined(TPM_GUEST) && defined(SECBOOT_ENFORCE) && \
+    defined(SECBOOT_SECURE_FLAVOUR)
+    /* Match the secure flavour's no-host-session policy in the resident guest too. */
+    return -1;
+#endif
     int ret;
     int running = 1;
     size_t bytes;

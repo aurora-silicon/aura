@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "../build/build_cfg.h"
+
 /*
  * Proxy-driven FEAT_NV2 probe entry. It lives in the image because a
  * secondary CPU on T8140 can execute at EL2 only inside the boot object; the
@@ -201,4 +203,8 @@ _v_lower_sync:
     ldp x0, x1, [sp], #16
     eret
 9:  ldp x0, x1, [sp], #16
+#ifdef TPM_GUEST
+    b _v_tpmg_lower_sync            // tpm_guest_asm.S: nv2_handle_sync, then a fallback
+#else
     b _v_sp0_sync                   // clears PAN again, then the usual path
+#endif
