@@ -428,12 +428,19 @@ int smc_adt_function_reset_keep_awake(const char *path, u32 settle_ms)
         ret = smc_adt_function_write(smc, &fn, level);
         mdelay(settle_ms);
     }
-    rtkit_free(smc->rtkit);
-    asc_free(smc->asc);
-    free(smc);
+    smc_detach(smc);
     printf("SMC: %s function-reset %c%c%c%c released (awake): %d\n", path, fn.key >> 24,
            fn.key >> 16, fn.key >> 8, fn.key, ret);
     return ret ? -1 : 0;
+}
+
+void smc_detach(smc_dev_t *smc)
+{
+    if (!smc)
+        return;
+    rtkit_free(smc->rtkit);
+    asc_free(smc->asc);
+    free(smc);
 }
 
 /* Set an ADT SMC function (pKW4/pKW8) other than function-reset to one level. */

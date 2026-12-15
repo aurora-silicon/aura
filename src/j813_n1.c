@@ -129,9 +129,9 @@ static int j813_port0_endpoint(struct j813_endpoint *ep)
     return j813_perst(APCIE_PORT, &ep->perst);
 }
 
-static int j813_endpoint_reset(const struct j813_endpoint *ep)
+static int j813_endpoint_reset(const struct j813_endpoint *ep, bool relink)
 {
-    smc_dev_t *smc = smc_init();
+    smc_dev_t *smc = relink ? smc_init_adopt_timed(2 * USEC_PER_SEC) : smc_init();
     int ret = 0;
 
     if (!smc)
@@ -140,7 +140,10 @@ static int j813_endpoint_reset(const struct j813_endpoint *ep)
         ret = smc_adt_function_write(smc, &ep->reset, level);
         mdelay(50);
     }
-    smc_shutdown(smc);
+    if (relink)
+        smc_detach(smc);
+    else
+        smc_shutdown(smc);
     return ret;
 }
 
@@ -207,11 +210,11 @@ static int j813_n1_fabric(const struct j813_n1_regs *r)
     return 0;
 }
 
-static int j813_n1_finish(const struct j813_n1_regs *r, bool *port_ready)
+static int j813_n1_finish(const struct j813_n1_regs *r, bool *port_ready, bool relink)
 {
     int before = exc_count;
     u64 ecam = r->ecam, port = r->port, lane = r->lane;
-    if (j813_endpoint_reset(&r->ep)) {
+    if (j813_endpoint_reset(&r->ep, relink)) {
         printf("j813-n1: SMC radio reset release failed\n");
         return -1;
     }
@@ -286,7 +289,7 @@ static int j813_n1_link(void)
     struct j813_n1_regs r;
     if (j813_n1_regs(&r) || pmgr_adt_power_enable(APCIE) || j813_n1_fabric(&r))
         return -1;
-    return j813_n1_finish(&r, NULL);
+    return j813_n1_finish(&r, NULL, false);
 }
 
 int j813_n1_prepare(void *dt)
@@ -382,7 +385,7 @@ int j813_n1_relink_windows(bool *port_ready)
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
     exc_guard = GUARD_MARK | GUARD_SILENT;
-    int result = j813_n1_finish(&r, port_ready);
+    int result = j813_n1_finish(&r, port_ready, true);
     sysop("dsb sy");
     sysop("isb");
     exc_guard = saved;
@@ -401,7 +404,7 @@ int j813_n1_finish_windows(bool *port_ready)
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
     exc_guard = GUARD_MARK | GUARD_SILENT;
-    int result = j813_n1_finish(&r, port_ready);
+    int result = j813_n1_finish(&r, port_ready, false);
     sysop("dsb sy");
     sysop("isb");
     exc_guard = saved;
