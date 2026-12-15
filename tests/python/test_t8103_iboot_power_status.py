@@ -280,11 +280,11 @@ int main(int argc, char **argv)
         /* Every status query fails: no modeset, as before. */
         setup(8, -1, -1);
         ret = display_configure(NULL);
-        assert(ret == 0 && hpd_calls == 20 && !timing_requested);
+        assert(ret == 0 && hpd_calls == DISPLAY_STATUS_RETRIES(0) && !timing_requested);
     } else if (!strcmp(c, "not-connected")) {
         setup(8, 0, 0);
         ret = display_configure(NULL);
-        assert(ret == 0 && hpd_calls == 20 && !timing_requested);
+        assert(ret == 0 && hpd_calls == DISPLAY_STATUS_RETRIES(0) && !timing_requested);
     } else if (!strcmp(c, "malformed-setter-reply")) {
         /* A partial setter reply stays an error and never reaches the modeset. */
         setup(4, 1, 1);
@@ -295,7 +295,7 @@ int main(int argc, char **argv)
         setup(8, 1, 1);
         hpd_empty = 1;
         ret = display_configure(NULL);
-        assert(ret == 0 && hpd_calls == 20 && !timing_requested);
+        assert(ret == 0 && hpd_calls == DISPLAY_STATUS_RETRIES(0) && !timing_requested);
     } else if (!strcmp(c, "direct-empty-power-observed")) {
         /* Runtime observation: J293 AFKEPV1 SET_POWER answered with zero bytes. */
         direct = true; direct_bytes = 0; direct_len = 0; direct_error = 0;
