@@ -57,9 +57,10 @@ Set `/chosen/bootargs` to:
 earlycon=dockchannel,0x38812c000 console=tty0 console=ttyDC0 keep_bootcon maxcpus=1 nokaslr rdinit=/init panic=0
 ```
 
-`kboot_prepare_dt` reserves the MTE tag store at the top of RAM from Linux
-(`/reserved-memory/mte-tag-storage@...`, no-map). If it can't confirm where the
-store is, it appends `arm64.nomte` and sets `/chosen/aurora,mte` to the reason.
+MTE needs no argument. `kboot_prepare_dt` reserves the tag store at the top of
+RAM (`/reserved-memory/mte-tag-storage@<base>`, `no-map`) and ends `/memory` at
+its base; if it cannot, it logs `kboot: MTE off: <reason>`, sets
+`/chosen/aurora,mte`, and the kernel keeps MTE off because the node is missing.
 
 Set the initrd range, `/chosen/stdout-path=serial0:1500000n8`, and the U-Boot
 configuration `bootcmd=booti <Image-address> <initrd-address>:<size> $fdtcontroladdr`,

@@ -58,12 +58,6 @@
 #define S2R_ARM_AFTER_S   (sptm_virt_s2r_arm_s ? sptm_virt_s2r_arm_s : 45)
 #define S2R_REARM_AFTER_S 3
 
-/* The S2R timer start in pmgr-aon-pst: the last step of XNU's quiesceHW. */
-#define S2R_TIMER_OFF 0x4000
-
-/* The always-on NUB's AP wake-source status words. */
-#define S2R_NUB_WAKE_WORDS 8
-
 static struct s2r_soc s2r_soc_adt;
 static const struct s2r_soc *s2r_soc;
 /* Phandles of the USB PHYs whose ports the host hid from the guest for aura's link. */
@@ -988,8 +982,11 @@ static bool s2r_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
 
     bool first;
     const char *what = s2r_page_name(addr & ~0x3fffUL, &first);
-    bool timer = write && width <= 3 && *val == 1 && !strcmp(what, "pmgr-aon-pst") &&
-                 (addr & 0x7fff) == S2R_TIMER_OFF && s2r_armed();
+    /* A passive trace's S2R timer (T6031) is one register in a longer aon_pst: that one only. */
+    bool timer = write && width <= 3 && *val == 1 && s2r_armed() &&
+                 (s2r_soc && s2r_soc->passive
+                      ? width == 2 && addr == s2r_soc->stop_timer
+                      : !strcmp(what, "pmgr-aon-pst") && (addr & 0x7fff) == S2R_TIMER_OFF);
     /* AURA_S2R_GO_COUNT here too (J813): after n go-mode wakes, the next commit stops like stop
      * mode, so the ring holds the sleep, the wake and the next entry for the proxy to read. */
     if (timer &&
@@ -1090,7 +1087,9 @@ static bool s2r_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int w
     if (first && !sptm_virt_s2r_quiet)
         printf("SPTM-virt[s2r]: first access to %s page 0x%lx: %s 0x%lx <- 0x%lx pc 0x%lx\n", what,
                addr & ~0x3fffUL, write ? "wr" : "rd", addr, *val, ctx->elr);
-    if (!s2r_armed())
+    /* A passive trace has no per-core rules (its timer start stopped above), even on a page
+     * auractl armed by a sleep block's name. */
+    if (!s2r_armed() || (s2r_soc && s2r_soc->passive))
         return true;
     if (timer) {
         s2r_timer_cpu = smp_id();
@@ -1698,6 +1697,57 @@ static void s2r_no_sleep_setup(bool cdc, u64 flags, const char *missing)
             (unsigned long)sptm_virt_s2r_nrec, (unsigned long)sptm_virt_s2r_ring);
 }
 
+/*
+ * A chip whose sleep's wake is not known yet (T6031): the debug link's domains kept as with no
+ * sleep path and, with TRACE, the PS groups and the cores' windows recorded as the guest uses
+ * them (FULL: all of them, else the cores' only). With the S2R timer known, its start stops the
+ * trace in the proxy before it is performed (stop mode); nothing commits a sleep.
+ */
+static void s2r_passive_setup(bool cdc, u64 flags)
+{
+    u64 refused = flags & (SPTM_VIRT_S2R_GO | SPTM_VIRT_S2R_DROP_USB | SPTM_VIRT_S2R_MEM);
+
+    if (refused)
+        printf("SPTM-virt[s2r]: the sleep's wake is not known here; GO (0x2), DROP_USB (0x10) "
+               "and MEM (0x100) off, passive trace only\n");
+    sptm_virt_flags &= ~refused;
+    flags &= ~refused;
+    for (int i = 0; i < s2r_soc->n_skipped; i++)
+        printf("SPTM-virt[s2r]: the ADT gives no %s; not traced\n", s2r_soc->skipped[i]);
+    if ((flags & SPTM_VIRT_S2R) && !s2r_ring_alloc(S2R_RING_BYTES_BIG)) {
+        printf("SPTM-virt[s2r]: no memory for the ring; passive trace off\n");
+        sptm_virt_flags &= ~SPTM_VIRT_S2R;
+    } else if (flags & SPTM_VIRT_S2R) {
+        for (int i = 0; i < s2r_soc->n_trace; i++) {
+            const struct s2r_trace_blk *b = &s2r_soc->trace[i];
+            if (!(flags & SPTM_VIRT_S2R_FULL) && strcmp(b->what, "cpu-impl") &&
+                strcmp(b->what, "s2r-timer"))
+                continue;
+            printf("SPTM-virt[s2r]: capture %s 0x%lx + 0x%lx\n", b->what, b->base, b->size);
+            if (!s2r_hook_capture(b))
+                break;
+            if (!strcmp(b->what, "s2r-timer"))
+                s2r_arm_at = mrs(CNTPCT_EL0) + S2R_ARM_AFTER_S * mrs(CNTFRQ_EL0);
+        }
+        if (flags & SPTM_VIRT_S2R_COPROC)
+            s2r_t6050_coproc(false);
+        s2r_marker("PASSIVE", sptm_virt_s2r_pages + s2r_n_cp_pages);
+        if (s2r_arm_at)
+            printf("SPTM-virt[s2r]: passive trace: %u pages, %lu-record ring at 0x%lx; 32-bit "
+                   "[0x%lx]=1 stops in the proxy (PRECOMMIT STOP) after %u s\n",
+                   sptm_virt_s2r_pages, sptm_virt_s2r_nrec, (u64)sptm_virt_s2r_ring,
+                   s2r_soc->stop_timer, S2R_ARM_AFTER_S);
+        else
+            printf("SPTM-virt[s2r]: passive trace: %u pages, %lu-record ring at 0x%lx; no sleep "
+                   "commit is watched\n",
+                   sptm_virt_s2r_pages, sptm_virt_s2r_nrec, (u64)sptm_virt_s2r_ring);
+    }
+    /* After the trace, whose names the link's pages keep: s2r_hook_range skips a hooked page. */
+    s2r_keep_always = cdc;
+    if (cdc)
+        s2r_keep_setup();
+}
+
 /* cdc: the proxy runs over the DWC3 CDC link, whose domains are kept on even without the trace. */
 void sptm_virt_s2r_setup(bool cdc)
 {
@@ -1710,6 +1760,10 @@ void sptm_virt_s2r_setup(bool cdc)
         return;
     }
     s2r_soc = &s2r_soc_adt;
+    if (s2r_soc->passive) {
+        s2r_passive_setup(cdc, flags);
+        return;
+    }
     u64 sleep_flags = SPTM_VIRT_S2R | SPTM_VIRT_S2R_GO | SPTM_VIRT_S2R_FULL | SPTM_VIRT_S2R_COPROC |
                       SPTM_VIRT_S2R_DROP_USB | SPTM_VIRT_S2R_MEM;
     u64 passive_ok =
@@ -2004,11 +2058,17 @@ void sptm_virt_s2r_wake_trap(u64 esr, u64 elr, bool in_gl)
                "reset on cpu%d\n",
                s2r_wake_count, smp_id(), frq ? (now - s2r_wake_t) * 1000000 / frq : 0,
                s2r_wake_cpu);
-        if (s2r_soc->nub_wake_status) {
-            printf("SPTM-virt[s2r]: AON wake-source status 0x%lx..+0x1c:",
-                   s2r_soc->nub_wake_status);
-            for (int i = 0; i < S2R_NUB_WAKE_WORDS; i++)
-                printf(" %08x", read32(s2r_soc->nub_wake_status + 4 * i));
+        /* Read each status word once so the banner and ring describe the same wake. */
+        u32 status[9];
+        u32 words =
+            s2r_soc->nub_wake_status ? min(s2r_soc->nub_wake_words, (u32)ARRAY_SIZE(status)) : 0;
+        if (words) {
+            printf("SPTM-virt[s2r]: AON wake-source status 0x%lx..+0x%x:", s2r_soc->nub_wake_status,
+                   4 * (words - 1));
+            for (u32 i = 0; i < words; i++) {
+                status[i] = read32(s2r_soc->nub_wake_status + 4 * i);
+                printf(" %08x", status[i]);
+            }
             printf("\n");
         }
         s2r_aic_dump("wake");
@@ -2026,12 +2086,9 @@ void sptm_virt_s2r_wake_trap(u64 esr, u64 elr, bool in_gl)
          * before it does; the same registers are read at the commit (CREG). */
         if (sptm_virt_s2r_crumbs & 512)
             s2r_regs_snapshot("WREG");
-        if (s2r_soc->nub_wake_status)
-            for (int i = 0; i < S2R_NUB_WAKE_WORDS; i++) {
-                u32 v = read32(s2r_soc->nub_wake_status + 4 * i);
-                if (v)
-                    s2r_marker("WAKESRC", ((u64)i << 32) | v);
-            }
+        for (u32 i = 0; i < words; i++)
+            if (status[i])
+                s2r_marker("WAKESRC", ((u64)i << 32) | status[i]);
     }
     if (s2r_wake_traps && s2r_take(&s2r_wake_traps))
         printf("S2R-WAKE-TRAP c%d %s EC 0x%02lx iss 0x%06lx pc 0x%lx\n", smp_id(),

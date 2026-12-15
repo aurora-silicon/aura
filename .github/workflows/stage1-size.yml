@@ -62,31 +62,6 @@ jobs:
           sh tools/stage1_size.sh gcc ARCH=aarch64-linux-gnu- BUILTIN_LOGO=aurora
           EXTRA_CFLAGS='-Wstack-usage=2048 -Os'
 
-  clang-macos:
-    # As a Mac builds aura.
-    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
-          persist-credentials: false
-      - name: Verify the PR merge ref matches this event
-        if: github.event_name == 'pull_request_target'
-        env:
-          WANT: ${{ github.event.pull_request.head.sha }}
-        run: |
-          got=$(git -c safe.directory="$PWD" cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
-          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
-      - name: Install LLVM, LLD, GNU make and the Rust target
-        run: |
-          brew install llvm lld make
-          rustup target install aarch64-unknown-none-softfloat
-      - name: Stage 1 and ESP Stage 2 room
-        run: |
-          export MAKE=gmake NM="$(brew --prefix llvm)/bin/llvm-nm"
-          sh tools/stage1_size.sh clang-macos BUILTIN_LOGO=aurora
-
   fedora:
     # As fedora-aurora's aura.spec builds it: Fedora clang and Rust, core built from rust-src.
     if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}

@@ -16,6 +16,15 @@ static u64 dt_read_cells(const fdt32_t *cells, int count)
 
 void dt_parse_ranges(void *dt, int node, struct dt_ranges_tbl *ranges)
 {
+    if (!ranges)
+        return;
+
+    for (int i = 0; i < DT_MAX_RANGES; i++)
+        ranges[i] = (struct dt_ranges_tbl){0};
+
+    if (!dt || node < 0)
+        return;
+
     int len;
     const fdt32_t *cells = fdt_getprop(dt, node, "ranges", &len);
     int parent = fdt_parent_offset(dt, node);
@@ -32,7 +41,11 @@ void dt_parse_ranges(void *dt, int node, struct dt_ranges_tbl *ranges)
         return;
 
     int stride = child_ac + parent_ac + child_sc;
-    int num_entries = len / (int)(stride * sizeof(fdt32_t));
+    int entry_size = stride * (int)sizeof(fdt32_t);
+    if (len % entry_size)
+        return;
+
+    int num_entries = len / entry_size;
     int idx = 0;
 
     for (int i = 0; i < num_entries && idx < DT_MAX_RANGES; i++, cells += stride) {
@@ -48,12 +61,19 @@ void dt_parse_ranges(void *dt, int node, struct dt_ranges_tbl *ranges)
 
 u64 dt_translate_address(struct dt_ranges_tbl *ranges, u64 addr)
 {
+    if (!ranges)
+        return addr;
+
     for (int idx = 0; idx < DT_MAX_RANGES; ++idx) {
         if (ranges[idx].size == 0)
             break;
         /* An offset into the window, so that a window that ends at 2^64 does not wrap */
-        if (addr >= ranges[idx].start && addr - ranges[idx].start < ranges[idx].size)
-            return ranges[idx].parent + (addr - ranges[idx].start);
+        if (addr >= ranges[idx].start && addr - ranges[idx].start < ranges[idx].size) {
+            u64 offset = addr - ranges[idx].start;
+            if (offset > ~(u64)0 - ranges[idx].parent)
+                return 0;
+            return ranges[idx].parent + offset;
+        }
     }
 
     return addr;
@@ -67,12 +87,20 @@ u64 dt_translate_address(struct dt_ranges_tbl *ranges, u64 addr)
 bool dt_reg_address(void *dt, int bus, int node, u64 *addr)
 {
     int len;
-    int ac = fdt_address_cells(dt, bus);
-    int sc = fdt_size_cells(dt, bus);
-    const fdt32_t *reg = fdt_getprop(dt, node, "reg", &len);
-    int entry_size = (ac + sc) * sizeof(*reg);
+    int ac, sc, entry_size;
+    const fdt32_t *reg;
 
-    if (ac < 1 || ac > 2 || sc < 0 || sc > 2 || !reg || len < entry_size || len % entry_size)
+    if (!dt || !addr || bus < 0 || node < 0)
+        return false;
+
+    ac = fdt_address_cells(dt, bus);
+    sc = fdt_size_cells(dt, bus);
+    if (ac < 1 || ac > 2 || sc < 0 || sc > 2)
+        return false;
+
+    reg = fdt_getprop(dt, node, "reg", &len);
+    entry_size = (ac + sc) * (int)sizeof(*reg);
+    if (!reg || len < entry_size || len % entry_size)
         return false;
 
     *addr = dt_read_cells(reg, ac);
@@ -88,14 +116,19 @@ bool dt_reg_address(void *dt, int bus, int node, u64 *addr)
  * their soc's ranges. Below the root's children that is logged, since the
  * address is then matched against the next bus's ranges as if it already were
  * one of that bus's addresses. 0 if a bus has no ranges, a width is not one or
- * two cells, or the reg or a ranges is not a whole number of entries.
+ * two cells, the reg or a ranges is not a whole number of entries, or a parent
+ * translation wraps 64-bit address space.
  */
 u64 dt_get_address(void *dt, int node)
 {
-    int bus = fdt_parent_offset(dt, node);
+    int bus;
     int len;
     u64 addr;
 
+    if (!dt || node < 0)
+        return 0;
+
+    bus = fdt_parent_offset(dt, node);
     if (bus < 0 || !dt_reg_address(dt, bus, node, &addr))
         return 0;
 
@@ -104,7 +137,7 @@ u64 dt_get_address(void *dt, int node)
         int parent = fdt_parent_offset(dt, bus);
         const fdt32_t *ranges = fdt_getprop(dt, bus, "ranges", &len);
 
-        if (parent < 0 || !ranges)
+        if (parent < 0 || !ranges || len < 0)
             return 0;
         if (len) {
             int child_ac = fdt_address_cells(dt, bus);
@@ -115,10 +148,11 @@ u64 dt_get_address(void *dt, int node)
                 return 0;
 
             int stride = child_ac + parent_ac + child_sc;
-            if (len % (int)(stride * sizeof(*ranges)))
+            int entry_size = stride * (int)sizeof(*ranges);
+            if (len % entry_size)
                 return 0;
 
-            int num_entries = len / (int)(stride * sizeof(*ranges));
+            int num_entries = len / entry_size;
             int i;
 
             for (i = 0; i < num_entries; i++, ranges += stride) {
@@ -126,13 +160,23 @@ u64 dt_get_address(void *dt, int node)
                 u64 size = dt_read_cells(ranges + child_ac + parent_ac, child_sc);
 
                 if (addr >= start && addr - start < size) {
-                    addr = dt_read_cells(ranges + child_ac, parent_ac) + (addr - start);
+                    u64 parent_base = dt_read_cells(ranges + child_ac, parent_ac);
+                    u64 offset = addr - start;
+                    if (offset > ~(u64)0 - parent_base)
+                        return 0;
+                    addr = parent_base + offset;
                     break;
                 }
             }
-            if (i == num_entries && parent > 0)
-                printf("FDT: %s: 0x%lx is outside the ranges of %s\n", fdt_get_name(dt, node, NULL),
-                       addr, fdt_get_name(dt, bus, NULL));
+            if (i == num_entries && parent > 0) {
+                const char *node_name = fdt_get_name(dt, node, NULL);
+                const char *bus_name = fdt_get_name(dt, bus, NULL);
+                (void)node_name;
+                (void)bus_name;
+                printf("FDT: %s: 0x%lx is outside the ranges of %s\n",
+                       node_name ? node_name : "<unknown>", addr,
+                       bus_name ? bus_name : "<unknown>");
+            }
         }
         bus = parent;
     }

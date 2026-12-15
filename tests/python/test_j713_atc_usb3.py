@@ -8,7 +8,7 @@ import subprocess
 def test_j713_atc_usb3_bundle_and_atomic_rejection(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/kboot_atc.c").read_text()
-    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_info {")]
+    definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_hw {")]
     table = source[source.index("static const struct adt_tunable_info atc_tunables_t8132_usb3[]"):
                    source.index("static const struct adt_tunable_info atc_tunables_t8130[]")]
     start = source.index("static int dt_append_atc_tunable(")

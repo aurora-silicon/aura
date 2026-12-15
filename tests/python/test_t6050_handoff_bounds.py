@@ -544,8 +544,12 @@ static int headless(int argc, char **argv)
     u64 no_pt_region = arg(argc, argv, "no_pt_region", 0);
     u64 dup_ext = arg(argc, argv, "dup_ext", 0);
     /* scanout=1: this stage scanned out on dcpext0; other=1: the device tree gave the display
-     * subsystem another engine's display DART (iommu@38a308000) */
+     * subsystem another engine's display DART (iommu@38a308000); multi_iommu=1: two display DARTs
+     * in display-subsystem iommus; stream0: stream ID for PH_DART_DISP; fb_mode: simplefb state */
     u64 scanout = arg(argc, argv, "scanout", 0), other = arg(argc, argv, "other", 0);
+    u64 multi_iommu = arg(argc, argv, "multi_iommu", 0);
+    u64 stream0 = arg(argc, argv, "stream0", 0);
+    u64 fb_mode = arg(argc, argv, "fb_mode", 0);
     const char *nub = "/arm-io/dcpext0/iop-dcpext0-nub";
 
     bool fw272 = arg(argc, argv, "fw272", 0);
@@ -586,16 +590,32 @@ static int headless(int argc, char **argv)
     OK(fdt_setprop_u32(dt, 0, "#size-cells", 2));
     int chosen_node = fdt_add_subnode(dt, 0, "chosen");
     OK(chosen_node);
-    if (scanout) {
+    if (scanout || fb_mode) {
         char fbname[48];
         snprintf(fbname, sizeof(fbname), "framebuffer@%lx", (unsigned long)kboot_fb_base());
         int fbn = fdt_add_subnode(dt, chosen_node, fbname);
         OK(fbn);
         OK(fdt_setprop_string(dt, fbn, "compatible", "simple-framebuffer"));
-        dt_set_display_scanout("/arm-io/dcpext0");
-    } else {
-        dt_set_display_scanout(NULL);
+        if (fb_mode == 1)
+            OK(fdt_setprop_u32(dt, fbn, "display", 11));
+        else if (fb_mode == 3) {
+            OK(fdt_setprop_string(dt, fbn, "status", "disabled"));
+            OK(fdt_setprop_u32(dt, fbn, "display", 11));
+        } else if (fb_mode == 4)
+            OK(fdt_setprop_empty(dt, fbn, "display"));
+        else if (fb_mode == 5)
+            fdt_u32s(dt, fbn, "display", 2, 11, 11, 0, 0);
+        else if (fb_mode == 6)
+            OK(fdt_setprop_u32(dt, fbn, "display", PH_DART_DISP));
+        else if (fb_mode == 7)
+            OK(fdt_setprop_u32(dt, fbn, "display", 12));
+        else if (fb_mode == 8)
+            OK(fdt_setprop_u32(dt, fbn, "display", 0xdeadbeefU));
     }
+    if (scanout)
+        dt_set_display_scanout("/arm-io/dcpext0");
+    else
+        dt_set_display_scanout(NULL);
     OK(fdt_add_subnode(dt, 0, "reserved-memory"));
     int soc = fdt_add_subnode(dt, 0, "soc");
     OK(soc);
@@ -610,14 +630,18 @@ static int headless(int argc, char **argv)
         fdt_u32s(dt, d, "apple,dma-range", 4, VM_BASE >> 32, (u32)VM_BASE, VM_SIZE >> 32,
                  (u32)VM_SIZE);
     }
-    if (other) {
+    if (other || multi_iommu) {
         int d = fdt_dev(dt, soc, "iommu@38a308000", 0x38a308000UL, 9);
+        OK(fdt_setprop_string(dt, d, "compatible", "apple,t8110-dart"));
+    }
+    if (other && multi_iommu) {
+        int d = fdt_dev(dt, soc, "iommu@38b308000", 0x38b308000UL, 10);
         OK(fdt_setprop_string(dt, d, "compatible", "apple,t8110-dart"));
     }
     fdt_dev(dt, soc, "mbox@389c08000", COPROC + T6050_MBOX, PH_MBOX);
     int pmc = fdt_dev(dt, soc, "pmc-metadata@510f00000", PMC, PH_PMC);
     fdt_reg(dt, pmc, PMC, arg(argc, argv, "dtmeta", meta_size));
-    int ext = fdt_dev(dt, soc, "dcpext@389c00000", COPROC, 0);
+    int ext = fdt_dev(dt, soc, "dcpext@389c00000", COPROC, fb_mode ? 11 : 0);
     OK(fdt_setprop_string(dt, ext, "compatible", "apple,t6050-dcpext"));
     fdt_u32s(dt, ext, "iommus", 2, PH_DART_DCP, 23, 0, 0);
     fdt_u32s(dt, ext, "mboxes", 1, PH_MBOX, 0, 0, 0);
@@ -625,6 +649,12 @@ static int headless(int argc, char **argv)
     int piodma = fdt_add_subnode(dt, ext, "piodma");
     OK(piodma);
     fdt_u32s(dt, piodma, "iommus", 2, PH_DART_DISP, 16, 0, 0);
+    if (fb_mode == 7) {
+        reg("/arm-io/dcpext1", 0, 0x38ac00000UL, 0x4000);
+        reg("/arm-io/dart-dispext1", 0, 0x38a308000UL, 0x4000);
+        int ext1 = fdt_dev(dt, soc, "dcpext@38ac00000", 0x38ac00000UL, 12);
+        OK(fdt_setprop_string(dt, ext1, "compatible", "apple,t6050-dcpext"));
+    }
     if (dup_ext) {
         int dup = fdt_dev(dt, soc, "dcpext-dup@389c00000", COPROC, 0);
         OK(fdt_setprop_string(dt, dup, "compatible", "apple,t6050-dcpext"));
@@ -638,7 +668,14 @@ static int headless(int argc, char **argv)
     OK(disp);
     OK(fdt_setprop_string(dt, disp, "compatible", "apple,display-subsystem"));
     OK(fdt_setprop_string(dt, disp, "status", "disabled"));
-    fdt_u32s(dt, disp, "iommus", 2, other ? 9 : PH_DART_DISP, 0, 0, 0);
+    if (multi_iommu) {
+        if (other)
+            fdt_u32s(dt, disp, "iommus", 4, 9, 0, 10, 0);
+        else
+            fdt_u32s(dt, disp, "iommus", 4, PH_DART_DISP, (u32)stream0, 9, 0);
+    } else {
+        fdt_u32s(dt, disp, "iommus", 2, other ? 9 : PH_DART_DISP, (u32)stream0, 0, 0);
+    }
 
     bool typec = arg(argc, argv, "typec", 0);
     if (typec)
@@ -1601,6 +1638,58 @@ def test_scanout_engine_already_in_the_subsystem(host):
     r = headless(host, scanout=1)
     handed_off(r)
     assert r.iommus == [2, 0] and r.simplefb == "engine", r.log
+
+
+def test_scanout_engine_with_multi_iommu_subsystem(host):
+    """An active/inherited scanout engine hands off cleanly against a multi-IOMMU
+    display-subsystem without duplicating its display DART."""
+    r = headless(host, scanout=1, multi_iommu=1)
+    handed_off(r)
+    assert r.iommus == [2, 0, 9, 0] and r.simplefb == "engine", r.log
+    assert not r.said("its display DART added")
+
+
+def test_headless_multi_iommu_uses_unambiguous_simplefb_display(host):
+    """Without an aura scanout, a multi-IOMMU display-subsystem selects the engine only when an
+    active boot simple-framebuffer explicitly names a unique dcpext engine whose display DART is
+    listed with stream 0."""
+    r = headless(host, multi_iommu=1, fb_mode=1)
+    handed_off(r)
+
+
+@pytest.mark.parametrize("case,kwargs", [
+    ("no-simplefb", dict(multi_iommu=1)),
+    ("missing-display-prop", dict(multi_iommu=1, fb_mode=2)),
+    ("disabled-simplefb", dict(multi_iommu=1, fb_mode=3)),
+    ("empty-display-prop", dict(multi_iommu=1, fb_mode=4)),
+    ("two-cell-display-prop", dict(multi_iommu=1, fb_mode=5)),
+    ("non-dcpext-display-target", dict(multi_iommu=1, fb_mode=6)),
+    ("bad-phandle-display-target", dict(multi_iommu=1, fb_mode=8)),
+    ("duplicate-dcpext-target", dict(multi_iommu=1, fb_mode=1, dup_ext=1)),
+    ("dart-not-in-iommus", dict(multi_iommu=1, other=1, fb_mode=1)),
+    ("nonzero-stream-id", dict(multi_iommu=1, stream0=1, fb_mode=1)),
+])
+def test_headless_multi_iommu_refuses_ambiguous_cases(host, case, kwargs):
+    """Ambiguous, malformed, disabled, or unmatched multi-IOMMU trees never guess an engine."""
+    r = headless(host, **kwargs)
+    assert r.state["engine"] == "disabled" and r.state["subsystem"] == "disabled", (case, r.log)
+    assert r.state["chosen"] == "none", (case, r.log)
+    assert not r.said("handed off"), (case, r.log)
+
+
+def test_headless_single_iommu_checks_simplefb_display_consistency(host):
+    """Single-IOMMU trees accept a matching simplefb display and refuse a disagreeing or
+    malformed one."""
+    # Matching display = <&dcpext0> passes.
+    r = headless(host, fb_mode=1)
+    handed_off(r)
+
+    # Disagreeing display = <&dcpext1> or malformed display refuses instead of guessing.
+    for fb_mode in (4, 5, 6, 7, 8):
+        r = headless(host, fb_mode=fb_mode)
+        assert r.state["engine"] == "disabled" and r.state["subsystem"] == "disabled", (fb_mode, r.log)
+        assert r.state["chosen"] == "none", (fb_mode, r.log)
+        assert not r.said("handed off"), (fb_mode, r.log)
 
 
 @pytest.mark.parametrize("stride,height,taken", FB_GEOMETRIES)

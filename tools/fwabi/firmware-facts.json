@@ -427,6 +427,30 @@
   },
   {
    "build": "26B123",
+   "image": "armfw_g13x",
+   "uuids": [
+    "3BAD6BBD-6D18-3427-9776-1A0C02008A05",
+    "880C4EF1-9C13-347F-A841-59CFD839C7A3"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g14c",
+   "uuids": [
+    "05D9A046-205D-31EF-AF72-BF9DE702984C",
+    "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g14d",
+   "uuids": [
+    "5AA73472-544A-385C-B001-B3646635DBD6",
+    "120B9BD3-E792-31A2-A308-CB83A79A523C"
+   ]
+  },
+  {
+   "build": "26B123",
    "image": "armfw_g14g",
    "uuids": [
     "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
@@ -446,6 +470,14 @@
    "uuids": [
     "87E2E970-B383-304E-BE0A-9D6888A8379B",
     "72FEEEBD-EBEE-3556-99FE-9CF5922235F2"
+   ]
+  },
+  {
+   "build": "26B123",
+   "image": "armfw_g15d",
+   "uuids": [
+    "3222C3EF-23C3-3C04-9070-94ED8D59100B",
+    "FAA12FBE-4253-31AB-811F-A8B6F280D9A2"
    ]
   },
   {
@@ -476,6 +508,30 @@
   },
   {
    "build": "26B131",
+   "image": "armfw_g13x",
+   "uuids": [
+    "3BAD6BBD-6D18-3427-9776-1A0C02008A05",
+    "880C4EF1-9C13-347F-A841-59CFD839C7A3"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14c",
+   "uuids": [
+    "05D9A046-205D-31EF-AF72-BF9DE702984C",
+    "8BE3E80A-BEF2-3F87-9A3C-8632CC1B2D17"
+   ]
+  },
+  {
+   "build": "26B131",
+   "image": "armfw_g14d",
+   "uuids": [
+    "5AA73472-544A-385C-B001-B3646635DBD6",
+    "120B9BD3-E792-31A2-A308-CB83A79A523C"
+   ]
+  },
+  {
+   "build": "26B131",
    "image": "armfw_g14g",
    "uuids": [
     "7081A69E-82EE-3F2A-AE8F-93A98CCD49E0",
@@ -499,6 +555,14 @@
   },
   {
    "build": "26B131",
+   "image": "armfw_g15d",
+   "uuids": [
+    "3222C3EF-23C3-3C04-9070-94ED8D59100B",
+    "FAA12FBE-4253-31AB-811F-A8B6F280D9A2"
+   ]
+  },
+  {
+   "build": "26B131",
    "image": "armfw_g15g",
    "uuids": [
     "DEBBB516-FEE1-3AD5-BD22-79039A01A85E",
@@ -515,6 +579,30 @@
    ]
   }
  ],
+ "gpu_nub_text": {
+  "26B123": {
+   "g13g": "0x50000",
+   "g13x": "0x54000",
+   "g14c": "0x5c000",
+   "g14d": "0x5c000",
+   "g14g": "0x60000",
+   "g14s": "0x5c000",
+   "g15c": "0x60000",
+   "g15d": "0x64000",
+   "g15s": "0x60000"
+  },
+  "26B131": {
+   "g13g": "0x50000",
+   "g13x": "0x54000",
+   "g14c": "0x5c000",
+   "g14d": "0x5c000",
+   "g14g": "0x60000",
+   "g14s": "0x5c000",
+   "g15c": "0x60000",
+   "g15d": "0x64000",
+   "g15s": "0x60000"
+  }
+ },
  "dcp_builds": [
   {
    "build": "21E230",

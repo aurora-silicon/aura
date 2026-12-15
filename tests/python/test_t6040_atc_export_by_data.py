@@ -585,6 +585,7 @@ def host_atc(tmp_path_factory):
     if sys.platform == "darwin":
         code = code.replace('section(".init.t6050")', 'section("__TEXT,__t6050_init")')
     (src / "kboot_atc.c").write_text(code)
+    shutil.copy(REPO / "src/atc_fuses_t8103.c", src / "atc_fuses_t8103.c")
     shutil.copy(REPO / "tests/t6030_host/utils.h", src / "utils.h")
     shutil.copy(REPO / "tests/t8122_display_host/malloc.h", src / "malloc.h")
     # As in test_t6041_atc_usb2_device.py: a host-safe types.h (macOS SDK typedef collisions).
@@ -624,6 +625,7 @@ def host_atc(tmp_path_factory):
             str(src / "types.h"),
             str(src / "harness.c"),
             str(src / "kboot_atc.c"),
+            str(src / "atc_fuses_t8103.c"),
             *(str(REPO / "src/libfdt" / f) for f in LIBFDT),
             "-o",
             str(binary),

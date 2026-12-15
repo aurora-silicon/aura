@@ -199,6 +199,13 @@ AURA_XTEXT static void ctl_catalogue(void)
     ctl_add_blk("nub-ap-ctrl", SOC_BLK(nub_ap));
     ctl_add_blk("clkgen", SOC_BLK(clkgen));
 #undef SOC_BLK
+    for (u32 i = 0; soc && i < ARRAY_SIZE(soc->aon_win); i++) {
+        if (!soc->aon_win[i].size)
+            continue;
+        char name[16] = "pmgr-aon-win0";
+        name[12] += i;
+        ctl_add_blk(name, &soc->aon_win[i]);
+    }
     for (u32 i = 0; i < 2; i++)
         ctl_add("pms-pmc", soc ? soc->pms_pmc[i] : 0, PG);
     u32 planes = soc && soc->amcc ? min(soc->amcc_planes, 8) : 0;
@@ -206,8 +213,15 @@ AURA_XTEXT static void ctl_catalogue(void)
         ctl_add("amcc", 0, 0);
     for (u32 i = 0; i < planes; i++)
         ctl_add("amcc", ALIGN_DOWN(soc->amcc, PG) + ((u64)i << 18), PG);
-    /* A sleep that is the S2R timer's start alone: its PS groups and the cores' windows. */
-    for (int i = 0; soc && soc->timer_only && i < soc->n_trace; i++)
+    /* AMCCs listed whole (T6031), for a range armed inside one. */
+    for (int i = 0; soc && i < soc->n_amcc_win; i++) {
+        char name[8] = "amcc0";
+        name[4] += i;
+        ctl_add(name, soc->amcc_win[i].base, soc->amcc_win[i].size);
+    }
+    /* A sleep that is the S2R timer's start alone, or a passive trace: its PS groups and the
+     * cores' windows. */
+    for (int i = 0; soc && (soc->timer_only || soc->passive) && i < soc->n_trace; i++)
         ctl_add(soc->trace[i].what, soc->trace[i].base, soc->trace[i].size);
     if (soc && soc->timer_only)
         ctl_add("s2r-timer", ALIGN_DOWN(soc->stop_timer, PG), PG);

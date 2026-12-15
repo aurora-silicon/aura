@@ -156,7 +156,7 @@ const void *fdt_offset_ptr(const void *fdt, int offset, unsigned int len)
 
 uint32_t fdt_next_tag(const void *fdt, int startoffset, int *nextoffset)
 {
-	const fdt32_t *tagp, *lenp;
+	const void *tagp, *lenp;
 	uint32_t tag, len, sum;
 	int offset = startoffset;
 	const char *p;
@@ -165,7 +165,7 @@ uint32_t fdt_next_tag(const void *fdt, int startoffset, int *nextoffset)
 	tagp = fdt_offset_ptr(fdt, offset, FDT_TAGSIZE);
 	if (!can_assume(VALID_DTB) && !tagp)
 		return FDT_END; /* premature end */
-	tag = fdt32_to_cpu(*tagp);
+	tag = fdt32_ld(tagp);
 	offset += FDT_TAGSIZE;
 
 	*nextoffset = -FDT_ERR_BADSTRUCTURE;
@@ -180,11 +180,11 @@ uint32_t fdt_next_tag(const void *fdt, int startoffset, int *nextoffset)
 		break;
 
 	case FDT_PROP:
-		lenp = fdt_offset_ptr(fdt, offset, sizeof(*lenp));
+		lenp = fdt_offset_ptr(fdt, offset, sizeof(fdt32_t));
 		if (!can_assume(VALID_DTB) && !lenp)
 			return FDT_END; /* premature end */
 
-		len = fdt32_to_cpu(*lenp);
+		len = fdt32_ld(lenp);
 		sum = len + offset;
 		if (!can_assume(VALID_DTB) &&
 		    (INT_MAX <= sum || sum < (uint32_t) offset))

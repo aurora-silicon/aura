@@ -7,6 +7,7 @@
  * the always-on area; each block is the reg entry at its place in one of them. The PMS is the
  * PMGR's 16 MiB entry, the AMCC the mcc entry its amcc-reg-idx names. A chip whose reg list lacks
  * a block that marks the sleep gets no sleep path; one that only the trace reads is skipped.
+ * A chip whose sleep commit is not known yet gets its blocks traced and nothing else (passive).
  */
 
 #include "sptm_virt_s2r_soc.h"
@@ -44,12 +45,49 @@ static const struct s2r_place s2r_places[] = {
     PLACE(clkgen, false, false, -0x700000, 0),
 };
 
+/*
+ * T6031 (J516C, 27.2 ADT), passive: its aon + 0x54000, where T6030 starts the S2R timer, is
+ * /arm-io/wdt reg[0]. Its S2R timer is reg[55] + 0x4000 instead (aon + 0x340000, 0x14000 long):
+ * macOS starts it with a 32-bit write of 1 there (traced on J516C: withheld, the machine stays
+ * up; performed, it sleeps). The PMGR's cluster-ctl-offset (0x18000) places cluster_ctl, its
+ * misc-cores-offset (0x88000, the cores' start words) falls in soc_misc and its pwrgate-regs word
+ * at PS + 0x28ab4 in pwrgate. clkgen is reg[3], nub_ap reg[5], soc_ps reg[37] and the always-on
+ * windows reg[45..47].
+ */
+static const struct s2r_place s2r_places_t6031[] = {
+    PLACE(soc_misc, false, false, 0x80000, 0x1c000),
+    PLACE(soc_ps, false, false, 0, 0x8000),
+    PLACE(pwrgate, false, false, 0x28000, 0x4000),
+    PLACE(cluster_ctl, false, false, 0x18000, 0x4000),
+    PLACE(aon, true, false, 0, 0x68000),
+    PLACE(nub_ap, true, false, -0x27c000, 0x54),
+    PLACE(clkgen, false, false, -0x2800000, 0),
+    PLACE(aon_win[0], true, false, 0x40000, 0x10000),
+    PLACE(aon_win[1], true, false, 0x5c000, 0x4000),
+    PLACE(aon_win[2], true, false, 0x50000, 0x4000),
+    PLACE(aon_pst, true, false, 0x340000, 0x14000),
+};
+
+/* An mcc without amcc-reg-idx whose reg entries [first, first + count) are its AMCCs' windows. */
+static const struct {
+    const char *compatible;
+    u32 first, count;
+} s2r_amcc_windows[] = {
+    {"mcc,t6031", 3, 8},
+};
+
 #define S2R_CLKGEN_MIN 0x60000 /* the DCS and mux pages sit below this */
 #define S2R_PMS_SIZE   0x1000000
 #define S2R_PMC_PAGE0  0x800000
 #define S2R_PMC_PAGE1  0x8a8000
 #define S2R_NUB_WAKE   0x28
 #define S2R_AMCC_ERR   0x25000
+
+/* T6031's nub_ap (reg[5], 0x54 long): 9 AP wake mask words from +0xc, then 9 status words, which
+ * macOS reads once after a wake (traced on J516C). */
+#define S2R_NUB_WAKE_T6031       0x30
+#define S2R_NUB_WAKE_WORDS       8
+#define S2R_NUB_WAKE_WORDS_T6031 9
 
 static u32 s2r_u32(const void *adt, int node, const char *name, u32 dflt)
 {
@@ -192,6 +230,35 @@ static const struct {
     {"pmgr1,t6050", 11, 0x4000},
 };
 
+/* Each PS group's reg entry once (a PMGR may list several groups in one entry), then the cores'
+ * windows. */
+static int s2r_trace_groups(const void *adt, int *path, const u32 *ps, u32 n_ps, u32 n_reg,
+                            struct s2r_soc *out, const char **missing)
+{
+    *missing = "PMGR PS groups";
+    for (u32 i = 0; i < n_ps; i++) {
+        u64 a, s;
+        if (ps[3 * i] >= n_reg || adt_get_reg(adt, path, "reg", ps[3 * i], &a, &s) < 0 ||
+            (s & 0x3fff) || ps[3 * i + 1] >= s || s2r_trace_add(a, s, "pmgr-ps", true, out) < 0)
+            return -1;
+    }
+    *missing = "CPU, ACC and CPM windows";
+    return s2r_trace_cpus(adt, out);
+}
+
+/* Whether any of [base, base + size)'s pages holds an /arm-io/wdt register. */
+static bool s2r_on_wdt(const void *adt, u64 base, u64 size)
+{
+    int path[8];
+    u64 a, s;
+    if (adt_path_offset_trace(adt, "/arm-io/wdt", path) < 0)
+        return false;
+    for (int i = 0; adt_get_reg(adt, path, "reg", i, &a, &s) >= 0; i++)
+        if ((a & ~0x3fffUL) < base + size && base < ALIGN_UP(a + s, 0x4000))
+            return true;
+    return false;
+}
+
 static int s2r_timer_only_trace(const void *adt, int *path, const u32 *ps, u32 n_ps, u32 n_reg,
                                 u32 timer_reg, u32 timer_off, struct s2r_soc *out,
                                 const char **missing)
@@ -208,6 +275,9 @@ static int s2r_timer_only_trace(const void *adt, int *path, const u32 *ps, u32 n
     if (timer->size < timer_off + 4)
         return -1;
     out->stop_timer = timer->base + timer_off;
+    *missing = "S2R timer clear of /arm-io/wdt";
+    if (s2r_on_wdt(adt, out->stop_timer & ~0x3fffUL, 0x4000))
+        return -1;
     *missing = "CPU, ACC and CPM windows";
     if (s2r_trace_cpus(adt, out) < 0)
         return -1;
@@ -245,6 +315,10 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
             return s2r_timer_only_trace(adt, path, ps, n_ps, n_reg, s2r_timer_only[i].reg,
                                         s2r_timer_only[i].off, out, missing);
 
+    bool passive = adt_is_compatible(adt, node, "pmgr1,t6031");
+    const struct s2r_place *places = passive ? s2r_places_t6031 : s2r_places;
+    size_t n_places = passive ? ARRAY_SIZE(s2r_places_t6031) : ARRAY_SIZE(s2r_places);
+
     /* The first group is the PS area, the first other one the always-on area. */
     u64 area[2] = {0, 0}, sz;
     u32 ps_idx = ps[0];
@@ -254,8 +328,8 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
         if (ps[3 * i] != ps_idx && adt_get_reg(adt, path, "reg", ps[3 * i], &area[1], &sz) < 0)
             return -1;
 
-    for (size_t p = 0; p < ARRAY_SIZE(s2r_places); p++) {
-        const struct s2r_place *pl = &s2r_places[p];
+    for (size_t p = 0; p < n_places; p++) {
+        const struct s2r_place *pl = &places[p];
         struct s2r_blk *blk = (void *)((u8 *)out + pl->field);
         u64 want = area[pl->aon] + pl->offset;
         for (u32 i = 0; i < n_reg && area[pl->aon] && !blk->base; i++) {
@@ -291,6 +365,26 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
             out->skipped[out->n_skipped++] = pl->what;
     }
 
+    /*
+     * The commit is never on a page the reset guard owns: any S2R_TIMER_OFF page of aon_pst, or
+     * a passive trace's one timer register, S2R_TIMER_OFF into the block.
+     */
+    *missing = "S2R timer clear of /arm-io/wdt";
+    u64 timer =
+        passive && out->aon_pst.size >= S2R_TIMER_OFF + 4 ? out->aon_pst.base + S2R_TIMER_OFF : 0;
+    if (timer && s2r_on_wdt(adt, timer & ~0x3fffUL, 0x4000))
+        return -1;
+    for (u64 pg = out->aon_pst.base & ~0x3fffUL;
+         !passive && pg < out->aon_pst.base + out->aon_pst.size; pg += 0x4000)
+        if ((pg & 0x7fff) == S2R_TIMER_OFF && s2r_on_wdt(adt, pg, 0x4000))
+            return -1;
+    if (passive && s2r_trace_groups(adt, path, ps, n_ps, n_reg, out, missing) < 0)
+        return -1;
+    out->passive = passive;
+    /* A passive trace stops before the S2R timer's start: one page of its own in the budget. */
+    if (timer && s2r_trace_add(timer, 0x4000, "s2r-timer", false, out) == 0)
+        out->stop_timer = timer;
+
     /* The PMS's PMC pages: in the PMGR's only 16 MiB entry. */
     for (u32 i = 0, n = 0; i < n_reg; i++) {
         u64 a, s;
@@ -301,8 +395,12 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
     }
     if (!out->pms_pmc[0] && out->n_skipped < (int)ARRAY_SIZE(out->skipped))
         out->skipped[out->n_skipped++] = "PMS";
-    if (out->nub_ap.base)
-        out->nub_wake_status = out->nub_ap.base + S2R_NUB_WAKE;
+    u64 wake_off = passive ? S2R_NUB_WAKE_T6031 : S2R_NUB_WAKE;
+    u32 wake_words = passive ? S2R_NUB_WAKE_WORDS_T6031 : S2R_NUB_WAKE_WORDS;
+    if (out->nub_ap.base && (!passive || wake_off + 4 * wake_words <= out->nub_ap.size)) {
+        out->nub_wake_status = out->nub_ap.base + wake_off;
+        out->nub_wake_words = wake_words;
+    }
 
     /* No amcc-reg-idx: the AMCC quiesce is not available, nothing else needs it. */
     node = adt_path_offset_trace(adt, "/arm-io/mcc", path);
@@ -314,9 +412,19 @@ int s2r_soc_from_adt(const void *adt, const u32 *link_phys, int n_phys, struct s
         out->amcc_planes =
             s2r_u32(adt, node, "amcc-count", 1) * s2r_u32(adt, node, "dcs-count-per-amcc", 1);
     }
+    for (size_t i = 0; node >= 0 && !out->amcc && i < ARRAY_SIZE(s2r_amcc_windows); i++) {
+        if (!adt_is_compatible(adt, node, s2r_amcc_windows[i].compatible))
+            continue;
+        for (u32 r = 0; r < s2r_amcc_windows[i].count && r < S2R_AMCC_WINDOWS; r++) {
+            if (adt_get_reg(adt, path, "reg", s2r_amcc_windows[i].first + r, &a, &s) < 0)
+                break;
+            out->amcc_win[out->n_amcc_win++] = (struct s2r_blk){a, s};
+        }
+    }
 
+    /* A passive trace needs no debug link: one found is kept on as with no sleep path. */
     *missing = "debug-link USB port";
-    if (s2r_link_from_adt(adt, link_phys, n_phys, out) < 0)
+    if (s2r_link_from_adt(adt, link_phys, n_phys, out) < 0 && !passive)
         return -1;
     *missing = NULL;
     return 0;
