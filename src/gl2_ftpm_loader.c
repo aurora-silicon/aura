@@ -13,6 +13,7 @@
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_sha256.h"
 
+#include "adt.h"
 #include "cpu_regs.h"
 #include "ctxr_exec.h"
 #include "heapblock.h"
@@ -31,6 +32,7 @@ extern const char *const aura_version;
 #define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
 #define SYS_RNDR_REG             sys_reg(3, 3, 2, 4, 0)
 #define ARM64_IMAGE_MAGIC        0x644d5241U /* "ARM\x64" */
+#define MAX_OS_SEED_SIZE         256
 
 static bool cpu_supports_gl2_ftpm(void)
 {
@@ -73,8 +75,92 @@ static bool try_rndr(u64 *out)
 	return true;
 }
 
+/*
+ * The monitor's keys need entropy, and no CPU this runs on has RNDR: the timer
+ * and the addresses mixed in below are no secret, and boot_epoch publishes the
+ * first timer read. /chosen/rng-seed is what this boot has (from the SEP, or
+ * iBoot's seed), so take it from there, and then replace what the OS is handed
+ * with one-way derivations of it: the OS must not hold the monitor's seed.
+ * The OS is handed the ADT too, where iBoot's seed is /chosen/random-seed, so
+ * that copy is replaced the same way: a tree prepared again after a failed
+ * handoff still finds a seed there.
+ * Fails if the tree has no seed to take.
+ */
+static int gl2_ftpm_take_boot_entropy(void *fdt, u8 key[32])
+{
+	static const char dom[] = "Aurora/GL2-fTPM/BootEntropy/v1";
+	static const char os_rng[] = "Aurora/GL2-fTPM/OS-rng-seed/v1";
+	static const char os_kaslr[] = "Aurora/GL2-fTPM/OS-kaslr-seed/v1";
+	static const char os_adt[] = "Aurora/GL2-fTPM/OS-adt-seed/v1";
+	struct ftpm_sha256_ctx ctx;
+	u8 out[MAX_OS_SEED_SIZE];
+	u8 msg[sizeof(os_kaslr) + 4];
+	u8 blk[32];
+	int len = 0, klen = 0;
+	int ret = -1;
+
+	int chosen = fdt_path_offset(fdt, "/chosen");
+	if (chosen < 0)
+		return -1;
+
+	const void *seed = fdt_getprop(fdt, chosen, "rng-seed", &len);
+	if (!seed || len < 32 || len > MAX_OS_SEED_SIZE)
+		return -1;
+	const void *kaslr = fdt_getprop(fdt, chosen, "kaslr-seed", &klen);
+
+	ftpm_sha256_init(&ctx);
+	ftpm_sha256_update(&ctx, dom, sizeof(dom));
+	ftpm_sha256_update(&ctx, seed, len);
+	if (kaslr && klen > 0)
+		ftpm_sha256_update(&ctx, kaslr, klen);
+	ftpm_sha256_final(&ctx, key);
+	for (size_t i = 0; i < sizeof(ctx); i++)
+		((volatile u8 *)&ctx)[i] = 0;
+
+	memcpy(msg, os_rng, sizeof(os_rng));
+	for (int off = 0; off < len; off += 32) {
+		int take = len - off < 32 ? len - off : 32;
+
+		ftpm_put_be32(msg + sizeof(os_rng), off / 32);
+		ftpm_hmac_sha256(key, msg, sizeof(os_rng) + 4, blk);
+		memcpy(out + off, blk, take);
+	}
+	if (fdt_setprop_inplace(fdt, chosen, "rng-seed", out, len))
+		goto out;
+
+	if (kaslr && klen > 0 && klen <= 32) {
+		ftpm_hmac_sha256(key, os_kaslr, sizeof(os_kaslr), blk);
+		if (fdt_setprop_inplace(fdt, chosen, "kaslr-seed", blk, klen))
+			goto out;
+	}
+
+	int anode = adt_path_offset(adt, "/chosen");
+	u32 alen = 0;
+	const void *aseed = anode < 0 ? NULL : adt_getprop(adt, anode, "random-seed", &alen);
+
+	memcpy(msg, os_adt, sizeof(os_adt));
+	for (u32 off = 0; aseed && off < alen; off += 32) {
+		u32 take = alen - off < 32 ? alen - off : 32;
+
+		ftpm_put_be32(msg + sizeof(os_adt), off / 32);
+		ftpm_hmac_sha256(key, msg, sizeof(os_adt) + 4, blk);
+		memcpy((u8 *)aseed + off, blk, take);
+	}
+	ret = 0;
+out:
+	for (size_t i = 0; i < sizeof(out); i++)
+		((volatile u8 *)out)[i] = 0;
+	for (size_t i = 0; i < sizeof(blk); i++)
+		((volatile u8 *)blk)[i] = 0;
+	if (ret)
+		for (int i = 0; i < 32; i++)
+			((volatile u8 *)key)[i] = 0;
+	return ret;
+}
+
 static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			       struct gl2_ftpm_ro_view *ro,
+			       const u8 entropy[32],
 			       u64 carveout_pa, const void *fdt,
 			       const void *kernel)
 {
@@ -101,6 +187,7 @@ static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 
 	ftpm_sha256_init(&ctx);
 	ftpm_sha256_update(&ctx, "Aurora/GL2-fTPM/MasterSeed/v1", 30);
+	ftpm_sha256_update(&ctx, entropy, 32);
 	ftpm_sha256_update(&ctx, vals, sizeof(vals));
 	if (aura_version)
 		ftpm_sha256_update(&ctx, aura_version, strlen(aura_version));
@@ -246,6 +333,12 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	u8 *base = NULL;
 	u64 phys = 0;
 	u64 ctxr_base = 0, ctxr_size = 0;
+	u8 entropy[32];
+
+	if (gl2_ftpm_take_boot_entropy(fdt, entropy)) {
+		printf("GL2-fTPM: no usable /chosen/rng-seed to key the monitor from\n");
+		return -1;
+	}
 
 	/*
 	 * On CTXR-confined Macs (M4/M5), secondary CPUs can only fetch
@@ -277,7 +370,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
 
-	gl2_ftpm_seed_keys(st, ro, phys, fdt, kernel);
+	gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
+	for (int i = 0; i < 32; i++)
+		((volatile u8 *)entropy)[i] = 0;
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
 		printf("GL2-fTPM: failed to publish DT nodes\n");
