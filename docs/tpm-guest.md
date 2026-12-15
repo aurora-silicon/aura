@@ -74,11 +74,21 @@ guest's stage-1 attributes in charge), except:
   images are redirected to `DART_G_SHADOW_IOVA`, copied into EL2 shadow memory, cleaned to PoC,
   and inspected fail-closed (blocking `EP_BOOT`, `osks`, `osko`, non-UIK `oska`, and malformed
   DER). Non-SEP DARTs and GPU UAT containment remain open before enabling `prereqs_met`.
-- **Attestation interface (`attest_monitor.c`)**: `tpmg_psci_smc()` dispatches the proposed
-  `aurora-platform#89` SMCCC64 calls `0xc600a710..0xc600a713` (`INFO`, `BEGIN`, `READ`, `CLOSE`)
-  over the negotiated `/psci` `smc` conduit against the 16 KiB `AAT1` bounce page. `INFO` reports
-  v1 capabilities; `BEGIN` fails closed with `PREREQ (-3)` in prototype builds until protected AK
-  custody and full DMA isolation land.
+- **Platform-wide DMA containment (`attest_dart_guard.c`, `attest_dma_guard.c`)**:
+  `tpmg_dma_guards_setup()` walks `/arm-io/*` and hooks every sibling T8110, T8020, and T6000
+  DART (`0x0000..0x3fff`, lazy without boot-time MMIO reads on power-gated controllers), every
+  Apple SART (`sart-version` 0/2/3/4, trapping NVMe DMA windows), and `/arm-io/sgx` GPU UAT
+  `TTBAT` (`gpu-region-base`) + shared kernel root (`gfx-shared-region-base`). Any unguarded
+  controller (such as M5 `dart,gen3`) keeps `dma_isolated = false` fail-closed.
+- **Attestation monitor & execution engine (`attest_monitor.c`, `attest_engine.c`)**:
+  `tpmg_psci_smc()` dispatches the agreed `aurora-platform#89` SMCCC64 calls
+  `0xc600a710..0xc600a713` (`INFO`, `BEGIN`, `READ`, `CLOSE`) over the negotiated `/psci` `smc`
+  conduit against the 16 KiB `AAT1` bounce page. `attest_engine.c` implements Locality-3
+  `TPM2_CreatePrimary` (non-exportable P-256 ECDSA AK -> 91-byte DER SPKI), two-batch
+  `TPM2_PCR_Read` (13 `#89` PCRs with `pcrUpdateCounter` pin), `TPM2_Quote` verification against
+  `N` and `P`, and canonical EL2-originated SKS `oska(9,2)` framing (`salt = d`). `BEGIN` stays
+  fail-closed (`PREREQ = -3`) until persistent AK custody, EL2 SEP ref-key provisioning, and
+  physical `TPM_GUEST=1` validation are complete.
 
 Everything else is the guest's, the AIC, PMGR, watchdogs and DARTs/UAT included (D3's P3 takes
 the DARTs and the GPU's UAT from it; until then a guest with DMA can still remap DARTs or reach

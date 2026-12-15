@@ -2,6 +2,8 @@
 #include <string.h>
 
 #include "attest_dart_guard.h"
+#include "attest_dma_guard.h"
+#include "attest_engine.h"
 #include "attest_monitor.h"
 #include "attest_sep_gate.h"
 #include "tpm_guest_backend.h"
@@ -22,6 +24,19 @@ static u64 q_scratch[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_gl1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_gl2[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u32 q_dart_regs[0x4000U / 4U];
+static u64 q_uat_ttbat[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+
+static u64 q_uat_read64(void *ctx, u32 off)
+{
+    (void)ctx;
+    return q_uat_ttbat[off / 8U];
+}
+
+static void q_uat_write64(void *ctx, u32 off, u64 val)
+{
+    (void)ctx;
+    q_uat_ttbat[off / 8U] = val;
+}
 
 static bool q_dart_pa_safe(void *ctx, u64 pa, u64 size)
 {
@@ -323,6 +338,44 @@ static int check_attest_in_el2(void)
         attest_dart_guard_translate(&q_dart_guard, 0x00004000ULL) != 0 ||
         attest_dart_guard_translate(&q_dart_guard, DART_G_SHADOW_IOVA) != 0)
         return 28;
+
+    /* 5. SARTv3 guard (NVMe) + GPU UAT guard + EL2 oska(9,2) canonical builder in EL2. */
+    memset(q_dart_regs, 0, sizeof(q_dart_regs));
+    struct attest_sart_guard q_sart;
+    if (attest_sart_guard_init(&q_sart, 3, &q_dops, NULL) != 0)
+        return 29;
+    dv = 0x800004000ULL >> 12; /* EL2 AK_priv PA */
+    attest_sart_guard_mmio(&q_sart, 0x40U, &dv, true, 2);
+    dv = 0x4000U >> 12;
+    attest_sart_guard_mmio(&q_sart, 0x80U, &dv, true, 2);
+    dv = 0xffU;
+    attest_sart_guard_mmio(&q_sart, 0x00U, &dv, true, 2);
+    if (q_dart_regs[0] != 0 || q_sart.blocked_unsafe != 1)
+        return 30;
+
+    static const struct uat_guard_ops q_uops = {
+        .pa_safe = q_dart_pa_safe,
+        .read_page = q_dart_read_page,
+        .hw_read64 = q_uat_read64,
+        .hw_write64 = q_uat_write64,
+    };
+    struct attest_uat_guard q_uat;
+    if (attest_uat_guard_init(&q_uat, true, q_sl1, q_sl2_0, q_sl2_1, &q_uops, NULL) != 0)
+        return 31;
+    q_gl1[0] = 0x820004000ULL | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    q_gl2[0] = 0x800004000ULL | UAT_G_DESC_VALID; /* unsafe L2 block hitting EL2 */
+    dv = 0x820000000ULL | UAT_G_DESC_VALID;
+    attest_uat_guard_mmio(&q_uat, 0, &dv, true, 3);
+    if (q_uat_ttbat[0] != 0 || q_uat.blocked_unsafe != 1)
+        return 32;
+
+    static const u8 el2_rk[16] = {1, 2, 3, 4};
+    size_t ool_len = 0;
+    if (attest_engine_build_oska_dak_ool(0x1001U, el2_rk, sizeof(el2_rk), got_d, q_shadow,
+                                         sizeof(q_shadow), &ool_len) != 0 ||
+        attest_sep_gate_inspect_sks_ool(q_shadow, ool_len, &gate.policy) !=
+            ATTEST_SEP_DENY_DAK_ATTEST)
+        return 33;
 
     return 0;
 }

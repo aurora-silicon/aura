@@ -12,6 +12,8 @@
 #include <string.h>
 
 #include "attest_dart_guard.h"
+#include "attest_dma_guard.h"
+#include "attest_engine.h"
 #include "attest_monitor.h"
 #include "attest_sep_gate.h"
 #include "sha256.h"
@@ -872,12 +874,484 @@ static void test_dart_sep_shadow_guard(void)
     free(env);
 }
 
+/* ---- T8020/T6000 DART, SART v0/v2/v3/v4, and GPU UAT guard tests ---- */
+
+struct fake_uat_env {
+    u64 ttbat[DART_G_PTE_COUNT];
+    u64 shared_root[DART_G_PTE_COUNT];
+    u64 l1[DART_G_PTE_COUNT];
+    u64 l2[DART_G_PTE_COUNT];
+    u64 l3[DART_G_PTE_COUNT];
+};
+
+static bool fake_uat_read_page(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT])
+{
+    struct fake_uat_env *e = ctx;
+    if (pa == FAKE_GUEST_L1_PA)
+        memcpy(dst, e->l1, DART_G_PG_SIZE);
+    else if (pa == FAKE_GUEST_L2A_PA)
+        memcpy(dst, e->l2, DART_G_PG_SIZE);
+    else if (pa == FAKE_GUEST_L2B_PA)
+        memcpy(dst, e->l3, DART_G_PG_SIZE);
+    else
+        return false;
+    return true;
+}
+
+static u64 fake_uat_read64_ttbat(void *ctx, u32 off)
+{
+    struct fake_uat_env *e = ctx;
+    return e->ttbat[off / 8U];
+}
+
+static void fake_uat_write64_ttbat(void *ctx, u32 off, u64 val)
+{
+    struct fake_uat_env *e = ctx;
+    e->ttbat[off / 8U] = val;
+}
+
+static u64 fake_uat_read64_root(void *ctx, u32 off)
+{
+    struct fake_uat_env *e = ctx;
+    return e->shared_root[off / 8U];
+}
+
+static void fake_uat_write64_root(void *ctx, u32 off, u64 val)
+{
+    struct fake_uat_env *e = ctx;
+    e->shared_root[off / 8U] = val;
+}
+
+static void test_platform_dma_guards(void)
+{
+    static const struct dart_guard_ops dops = {
+        .pa_safe = fake_dart_pa_safe,
+        .read_page = fake_dart_read_page,
+        .hw_read32 = fake_dart_hw_read32,
+        .hw_write32 = fake_dart_hw_write32,
+        .clean_pt = fake_dart_clean_pt,
+    };
+
+    /* 1. T8020/T6000 DART guard (M1 family): block bypass, CONFIG, unsafe TTBR, L2 mutation. */
+    struct fake_dart_env *env = calloc(1, sizeof(*env));
+    struct attest_dart_t8020_guard *tg = calloc(1, sizeof(*tg));
+    u64 *scratch = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    assert(env && tg && scratch);
+    assert(attest_dart_t8020_guard_init(tg, true, scratch, &dops, env) == 0);
+
+    u64 v = DART_T8020_G_TCR_BYPASS_DART;
+    assert(attest_dart_t8020_guard_mmio(tg, DART_T8020_G_TCR_BASE, &v, true, 2));
+    assert(env->regs[DART_T8020_G_TCR_BASE / 4U] == 0 && tg->blocked_bypass == 1);
+    v = 0;
+    assert(attest_dart_t8020_guard_mmio(tg, DART_T8020_G_CONFIG, &v, true, 2));
+    assert(tg->blocked_config == 1);
+
+    env->guest_l1[0] = test_mk_pte(FAKE_GUEST_L2A_PA, DART_G_PTE_VALID);
+    env->guest_l2a[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+    u32 t8020_ttbr = DART_T8020_G_TTBR_VALID | (u32)(FAKE_GUEST_L1_PA >> 12);
+    v = t8020_ttbr;
+    assert(attest_dart_t8020_guard_mmio(tg, DART_T8020_G_TTBR_BASE, &v, true, 2));
+    assert(env->regs[DART_T8020_G_TTBR_BASE / 4U] == t8020_ttbr);
+
+    /* Mutate guest_l2a[1] to target EL2 AK_priv -> STREAM_COMMAND invalidate disables TTBR! */
+    env->guest_l2a[1] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
+    v = DART_T8020_G_STREAM_CMD_INVAL;
+    assert(attest_dart_t8020_guard_mmio(tg, DART_T8020_G_STREAM_CMD, &v, true, 2));
+    assert(env->regs[DART_T8020_G_TTBR_BASE / 4U] == 0 && tg->blocked_bad_ttbr == 1);
+
+    /* 2. SARTv3 & SARTv4 guard (NVMe ANS2): allow safe window, block EL2 overlap & live resize. */
+    memset(env, 0, sizeof(*env));
+    struct attest_sart_guard sg;
+    assert(attest_sart_guard_init(&sg, 3, &dops, env) == 0);
+    assert(!sg.synced_hw); /* lazy adoption: zero MMIO reads at init! */
+
+    /* Program safe SARTv3 slot 0: [0x820100000, +64 KiB) with flags=0xff -> ALLOWED. */
+    v = FAKE_SAFE_DATA_PA >> 12;
+    assert(attest_sart_guard_mmio(&sg, 0x40U, &v, true, 2));
+    v = 0x10000U >> 12;
+    assert(attest_sart_guard_mmio(&sg, 0x80U, &v, true, 2));
+    v = 0xffU;
+    assert(attest_sart_guard_mmio(&sg, 0x00U, &v, true, 2));
+    assert(env->regs[0] == 0xffU && sg.blocked_unsafe == 0);
+
+    /* Attempt to retarget LIVE slot 0 PADDR to EL2 AK_priv -> REFUSED before HW write! */
+    v = FAKE_EL2_AK_PA >> 12;
+    assert(attest_sart_guard_mmio(&sg, 0x40U, &v, true, 2));
+    assert(env->regs[0x40U / 4U] == (u32)(FAKE_SAFE_DATA_PA >> 12) && sg.blocked_unsafe == 1);
+
+    /* Attempt to expand LIVE slot 0 SIZE into EL2 carve-out [0x8f0000000) -> REFUSED! */
+    v = 0x100000000ULL >> 12;
+    assert(attest_sart_guard_mmio(&sg, 0x80U, &v, true, 2));
+    assert(env->regs[0x80U / 4U] == (0x10000U >> 12) && sg.blocked_unsafe == 2);
+
+    /* SARTv4 slot 23 (beyond v3's 16 slots): unsafe range targeting EL2 refused! */
+    memset(env, 0, sizeof(*env));
+    assert(attest_sart_guard_init(&sg, 4, &dops, env) == 0);
+    v = FAKE_EL2_AK_PA >> 12;
+    assert(attest_sart_guard_mmio(&sg, 0x60U + 4U * 23U, &v, true, 2));
+    v = 0x4000U >> 12;
+    assert(attest_sart_guard_mmio(&sg, 0xc0U + 4U * 23U, &v, true, 2));
+    v = 0xffU;
+    assert(attest_sart_guard_mmio(&sg, 4U * 23U, &v, true, 2));
+    assert(env->regs[23] == 0 && sg.blocked_unsafe == 1);
+
+    /* 3. GPU UAT guard (TTBAT + shared L1 root): allow safe 3-level tree, block EL2 leaf/block. */
+    struct fake_uat_env *uenv = calloc(1, sizeof(*uenv));
+    u64 *us0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *us1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *us2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    assert(uenv && us0 && us1 && us2);
+
+    static const struct uat_guard_ops uops_ttbat = {
+        .pa_safe = fake_dart_pa_safe,
+        .read_page = fake_uat_read_page,
+        .hw_read64 = fake_uat_read64_ttbat,
+        .hw_write64 = fake_uat_write64_ttbat,
+    };
+    static const struct uat_guard_ops uops_root = {
+        .pa_safe = fake_dart_pa_safe,
+        .read_page = fake_uat_read_page,
+        .hw_read64 = fake_uat_read64_root,
+        .hw_write64 = fake_uat_write64_root,
+    };
+
+    struct attest_uat_guard ug_ttbat, ug_root;
+    assert(attest_uat_guard_init(&ug_ttbat, true, us0, us1, us2, &uops_ttbat, uenv) == 0);
+    assert(attest_uat_guard_init(&ug_root, false, us0, us1, us2, &uops_root, uenv) == 0);
+
+    uenv->l1[0] = FAKE_GUEST_L2A_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    uenv->l2[0] = FAKE_GUEST_L2B_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    uenv->l3[0] = FAKE_SAFE_DATA_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+
+    /* Valid 3-level GPU VM context written to TTBAT[0].ttb0 -> ALLOWED. */
+    v = FAKE_GUEST_L1_PA | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_ttbat, 0, &v, true, 3));
+    assert(uenv->ttbat[0] == v && ug_ttbat.audited_writes == 1);
+
+    /* Plant EL2 AK_priv leaf in L3 -> TTBAT write REFUSED! */
+    uenv->l3[1] = FAKE_EL2_AK_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    v = FAKE_GUEST_L1_PA | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_ttbat, 16, &v, true, 3));
+    assert(uenv->ttbat[2] == 0 && ug_ttbat.blocked_unsafe == 1);
+
+    /* Same unsafe L2->L3 tree written into uat-pagetables shared L1 root -> REFUSED! */
+    v = FAKE_GUEST_L2A_PA | UAT_G_DESC_TABLE | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_root, 16, &v, true, 3));
+    assert(uenv->shared_root[2] == 0 && ug_root.blocked_unsafe == 1);
+
+    /* Sub-64-bit write to TTBAT -> REFUSED fail-closed! */
+    v = FAKE_GUEST_L1_PA | UAT_G_DESC_VALID;
+    assert(attest_uat_guard_mmio(&ug_ttbat, 0, &v, true, 2));
+    assert(ug_ttbat.blocked_malformed == 1);
+
+    free(us2);
+    free(us1);
+    free(us0);
+    free(uenv);
+    free(scratch);
+    free(tg);
+    free(env);
+}
+
+/* ---- EL2 Attestation Engine (#89 TPM2 AK/PCR/Quote + SEP oska(9,2)) tests ---- */
+
+struct fake_tpm_sep_env {
+    u8 pcrs[ATTEST_PCR_COUNT][32];
+    u32 pcr_counter;
+    bool bump_pcr_mid_read;
+    u8 last_sep_ool[4096];
+    size_t last_sep_ool_len;
+    u8 captured_binding_d[32];
+};
+
+static void wr_be16_t(u8 *p, u16 v)
+{
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)v;
+}
+
+static void wr_be32_t(u8 *p, u32 v)
+{
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)(v >> 16);
+    p[2] = (u8)(v >> 8);
+    p[3] = (u8)v;
+}
+
+static u32 rd_be32_t(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static int mock_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp,
+                         size_t rsp_cap, size_t *rsp_len)
+{
+    struct fake_tpm_sep_env *e = ctx;
+    assert(locality == ATTEST_TPM_LOCALITY_EL2 && cmd_len >= 10);
+    u32 cc = rd_be32_t(cmd + 6);
+
+    if (cc == 0x00000131U) {
+        /* TPM2_CreatePrimary -> return #89 vector.json P-256 generator (G_x, G_y). */
+        static const u8 gx[32] = {0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6,
+                                  0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb,
+                                  0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96};
+        static const u8 gy[32] = {0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb,
+                                  0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31,
+                                  0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5};
+        u8 pub[96];
+        size_t p = 0;
+        wr_be16_t(pub + p, ATTEST_TPM_ALG_ECC);
+        p += 2;
+        wr_be16_t(pub + p, ATTEST_TPM_ALG_SHA256);
+        p += 2;
+        wr_be32_t(pub + p, 0x00050072U);
+        p += 4;
+        wr_be16_t(pub + p, 0);
+        p += 2;
+        wr_be16_t(pub + p, ATTEST_TPM_ALG_NULL);
+        p += 2;
+        wr_be16_t(pub + p, ATTEST_TPM_ALG_ECDSA);
+        p += 2;
+        wr_be16_t(pub + p, ATTEST_TPM_ALG_SHA256);
+        p += 2;
+        wr_be16_t(pub + p, ATTEST_TPM_ECC_NIST_P256);
+        p += 2;
+        wr_be16_t(pub + p, ATTEST_TPM_ALG_NULL);
+        p += 2;
+        wr_be16_t(pub + p, 32);
+        p += 2;
+        memcpy(pub + p, gx, 32);
+        p += 32;
+        wr_be16_t(pub + p, 32);
+        p += 2;
+        memcpy(pub + p, gy, 32);
+        p += 32;
+
+        size_t pos = 0;
+        wr_be16_t(rsp + pos, 0x8002U);
+        pos += 2;
+        pos += 4;
+        wr_be32_t(rsp + pos, 0);
+        pos += 4;
+        wr_be32_t(rsp + pos, 0x80000001U); /* handle */
+        pos += 4;
+        wr_be32_t(rsp + pos, (u32)(2 + p));
+        pos += 4;
+        wr_be16_t(rsp + pos, (u16)p);
+        pos += 2;
+        memcpy(rsp + pos, pub, p);
+        pos += p;
+        wr_be32_t(rsp + 2, (u32)pos);
+        assert(pos <= rsp_cap);
+        *rsp_len = pos;
+        return 0;
+    }
+
+    if (cc == 0x0000017eU) {
+        /* TPM2_PCR_Read: mask0=0xff -> 8 digests [0..7]; mask1=0x5e -> 5 digests [8..12]. */
+        u8 m0 = cmd[17], m1 = cmd[18], m2 = cmd[19];
+        u32 start = (m0 == 0xffU) ? 0U : 8U;
+        u32 count = (m0 == 0xffU) ? 8U : 5U;
+        if (m1 == 0x5eU && e->bump_pcr_mid_read)
+            e->pcr_counter++;
+        size_t pos = 0;
+        wr_be16_t(rsp + pos, 0x8001U);
+        pos += 2;
+        pos += 4;
+        wr_be32_t(rsp + pos, 0);
+        pos += 4;
+        wr_be32_t(rsp + pos, e->pcr_counter);
+        pos += 4;
+        wr_be32_t(rsp + pos, 1U);
+        pos += 4;
+        wr_be16_t(rsp + pos, ATTEST_TPM_ALG_SHA256);
+        pos += 2;
+        rsp[pos++] = 3U;
+        rsp[pos++] = m0;
+        rsp[pos++] = m1;
+        rsp[pos++] = m2;
+        wr_be32_t(rsp + pos, count);
+        pos += 4;
+        for (u32 i = 0; i < count; i++) {
+            wr_be16_t(rsp + pos, 32U);
+            pos += 2;
+            memcpy(rsp + pos, e->pcrs[start + i], 32);
+            pos += 32;
+        }
+        wr_be32_t(rsp + 2, (u32)pos);
+        assert(pos <= rsp_cap);
+        *rsp_len = pos;
+        return 0;
+    }
+
+    if (cc == 0x00000158U) {
+        /* TPM2_Quote: build exact TPMS_ATTEST (extraData=N, pcrSelect=#89, pcrDigest=P) + sig. */
+        const u8 *nonce = cmd + 10 + 4 + 4 + 9 + 2;
+        u8 comp[32];
+        sha256(e->pcrs, sizeof(e->pcrs), comp);
+
+        u8 tpms[256];
+        size_t t = 0;
+        wr_be32_t(tpms + t, 0xff544347U);
+        t += 4;
+        wr_be16_t(tpms + t, 0x8018U);
+        t += 2;
+        wr_be16_t(tpms + t, 4U);
+        t += 2;
+        memset(tpms + t, 0xaa, 4);
+        t += 4;
+        wr_be16_t(tpms + t, 32U);
+        t += 2;
+        memcpy(tpms + t, nonce, 32);
+        t += 32;
+        memset(tpms + t, 0x11, 25); /* clockInfo + firmwareVersion */
+        t += 25;
+        static const u8 sel[10] = {0, 0, 0, 1, 0, 0x0b, 3, 0xff, 0x5e, 0};
+        memcpy(tpms + t, sel, sizeof(sel));
+        t += sizeof(sel);
+        wr_be16_t(tpms + t, 32U);
+        t += 2;
+        memcpy(tpms + t, comp, 32);
+        t += 32;
+
+        u8 sig[72];
+        size_t s = 0;
+        wr_be16_t(sig + s, ATTEST_TPM_ALG_ECDSA);
+        s += 2;
+        wr_be16_t(sig + s, ATTEST_TPM_ALG_SHA256);
+        s += 2;
+        wr_be16_t(sig + s, 32U);
+        s += 2;
+        memset(sig + s, 0x22, 32);
+        s += 32;
+        wr_be16_t(sig + s, 32U);
+        s += 2;
+        memset(sig + s, 0x33, 32);
+        s += 32;
+
+        size_t pos = 0;
+        wr_be16_t(rsp + pos, 0x8002U);
+        pos += 2;
+        pos += 4;
+        wr_be32_t(rsp + pos, 0);
+        pos += 4;
+        wr_be32_t(rsp + pos, (u32)(2 + t + s));
+        pos += 4;
+        wr_be16_t(rsp + pos, (u16)t);
+        pos += 2;
+        memcpy(rsp + pos, tpms, t);
+        pos += t;
+        memcpy(rsp + pos, sig, s);
+        pos += s;
+        wr_be32_t(rsp + 2, (u32)pos);
+        assert(pos <= rsp_cap);
+        *rsp_len = pos;
+        return 0;
+    }
+
+    return -1;
+}
+
+static int mock_sep_oska_exec(void *ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,
+                              size_t dev_cap, size_t *dev_len_out)
+{
+    struct fake_tpm_sep_env *e = ctx;
+    assert(ool_len <= sizeof(e->last_sep_ool));
+    memcpy(e->last_sep_ool, ool_in, ool_len);
+    e->last_sep_ool_len = ool_len;
+
+    /* Self-check against our guest SEP gate: MUST parse cleanly as canonical oska(DAK=9)! */
+    struct attest_sep_policy pol = {
+        .blocked_oska_skt_mask = ~(1U << ATTEST_SEP_SYSKEY_UIK),
+        .block_syskey_mutate = true,
+        .block_boot_ep = true,
+    };
+    assert(attest_sep_gate_inspect_sks_ool(ool_in, ool_len, &pol) == ATTEST_SEP_DENY_DAK_ATTEST);
+
+    /* Extract salt (32B binding_d) right after UTF8String "salt" + OCTET STRING (0x04, 0x20). */
+    const u8 marker[8] = {0x0c, 0x04, 's', 'a', 'l', 't', 0x04, 0x20};
+    bool found = false;
+    for (size_t i = 0; i + sizeof(marker) + 32 <= ool_len; i++) {
+        if (memcmp(ool_in + i, marker, sizeof(marker)) == 0) {
+            memcpy(e->captured_binding_d, ool_in + i + sizeof(marker), 32);
+            found = true;
+            break;
+        }
+    }
+    assert(found);
+
+    assert(dev_cap >= 128);
+    dev_out[0] = 0x30;
+    dev_out[1] = 0x7e;
+    memset(dev_out + 2, 0x5a, 126);
+    *dev_len_out = 128;
+    return 0;
+}
+
+static void test_attest_engine_e2e_89(void)
+{
+    static const u32 idxs[ATTEST_PCR_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14};
+    struct fake_tpm_sep_env env;
+    memset(&env, 0, sizeof(env));
+    env.pcr_counter = 42;
+    for (u32 i = 0; i < ATTEST_PCR_COUNT; i++)
+        memset(env.pcrs[i], (int)idxs[i], 32);
+
+    static const struct attest_engine_ops ops = {
+        .tpm_exec = mock_tpm_exec,
+        .sep_oska_exec = mock_sep_oska_exec,
+    };
+
+    struct attest_engine eng;
+    assert(attest_engine_init(&eng, &ops, &env, true) == 0);
+    assert(eng.ak_ready && eng.ak_handle == 0x80000001U);
+
+    /* Verify AK SPKI & ak_hash match #89 vector.json byte-for-byte! */
+    u8 want_ak_hash[32], want_d[32];
+    hex_to_bytes("5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3", want_ak_hash,
+                 32);
+    hex_to_bytes("4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef", want_d, 32);
+    assert(memcmp(eng.ak_hash, want_ak_hash, 32) == 0);
+
+    /* Before SEP refkey is provisioned, engine fails closed with PREREQ (-3). */
+    u8 nonce[32];
+    for (u32 i = 0; i < 32; i++)
+        nonce[i] = (u8)i;
+    u8 *bundle = calloc(1, ATTEST_BUNDLE_MAX);
+    u8 *scratch = calloc(1, ATTEST_PAGE_SIZE);
+    assert(bundle && scratch);
+    u32 blen = 0;
+    assert(attest_engine_run(&eng, nonce, bundle, ATTEST_BUNDLE_MAX, &blen) == ATTEST_ST_PREREQ);
+
+    /* Provision EL2 refkey + scratch and run full #89 end-to-end attestation! */
+    static const u8 refkey[64] = {0xde, 0xad, 0xbe, 0xef};
+    eng.ool_scratch = scratch;
+    eng.ool_scratch_cap = ATTEST_PAGE_SIZE;
+    attest_engine_set_sep_key(&eng, 0x1001U, refkey, sizeof(refkey));
+    assert(attest_engine_run(&eng, nonce, bundle, ATTEST_BUNDLE_MAX, &blen) == ATTEST_ST_OK);
+    assert(attest_monitor_validate_bundle(bundle, blen) == 0);
+    /* Verify SEP oska(9,2) received exact #89 vector.json binding digest d in "salt"! */
+    assert(memcmp(env.captured_binding_d, want_d, 32) == 0);
+    /* Verify EL2 OOL scratch was wiped after SEP call. */
+    for (size_t i = 0; i < env.last_sep_ool_len; i++)
+        assert(scratch[i] == 0);
+
+    /* Mid-PCR-read counter bump fails closed with INTERNAL (-9). */
+    env.bump_pcr_mid_read = true;
+    assert(attest_engine_run(&eng, nonce, bundle, ATTEST_BUNDLE_MAX, &blen) == ATTEST_ST_INTERNAL);
+
+    free(scratch);
+    free(bundle);
+}
+
 int main(void)
 {
     test_binding_vector_89();
     test_smccc_lifecycle_and_errors();
     test_sep_mediation_gate();
     test_dart_sep_shadow_guard();
+    test_platform_dma_guards();
+    test_attest_engine_e2e_89();
     printf("attest_monitor_host: all tests passed\n");
     return 0;
 }

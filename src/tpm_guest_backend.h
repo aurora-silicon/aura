@@ -28,6 +28,11 @@ int tpmg_backend_init(const u8 seed[32], u8 *startup_locality);
 /* Extend a PCR's SHA-256 bank at the monitor's locality. 0 on success. */
 int tpmg_backend_extend(unsigned pcr, const u8 digest[32]);
 
+/* Execute a raw TPM 2.0 command at the given locality (for EL2 monitor attestation). 0 on success.
+ */
+int tpmg_backend_exec(u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp, size_t rsp_cap,
+                      size_t *rsp_len);
+
 /* The TIS window, offset 0 to 0x4fff (five 4 KiB localities); size 1, 2, 4 or 8 bytes. Only
  * locality 0 is the guest's: tpm_guest.c filters the rest before it calls these. */
 u64 tpmg_backend_tis_read(u32 off, unsigned size);

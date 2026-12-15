@@ -24,6 +24,8 @@
 #include "adt.h"
 #include "arm_cpu_regs.h"
 #include "attest_dart_guard.h"
+#include "attest_dma_guard.h"
+#include "attest_engine.h"
 #include "attest_monitor.h"
 #include "attest_sep_gate.h"
 #include "cpu_regs.h"
@@ -63,9 +65,24 @@ extern uint64_t vaddr_bits; /* hv_vm.c */
 /* aura's memory after the hand-off: stage-2 tables, NV pages, anything allocated from then on.
  * Taken from the top of RAM before the device tree's /memory is written, so the guest never has
  * it as RAM, and unmapped from its stage 2. */
-#define TPMG_CARVE_SIZE (16UL << 20)
-#define TPMG_LOG_SIZE   (64UL << 10)
-#define TPMG_MAX_IMPL   16
+#define TPMG_CARVE_SIZE   (16UL << 20)
+#define TPMG_LOG_SIZE     (64UL << 10)
+#define TPMG_MAX_IMPL     16
+#define TPMG_MAX_DMA_DEVS 64
+
+enum tpmg_dma_kind {
+    TPMG_DMA_NONE = 0,
+    TPMG_DMA_DART_T8110,
+    TPMG_DMA_DART_T8020,
+    TPMG_DMA_SART,
+    TPMG_DMA_UAT,
+};
+
+struct tpmg_dma_dev {
+    u64 base;
+    enum tpmg_dma_kind kind;
+    void *guard;
+};
 
 volatile bool tpmg_live;
 /* TPMG_TRAP_SW: the guest's data-cache set/way operations trap to aura (tpmg_sw_op). */
@@ -168,8 +185,15 @@ static struct {
     u8 *log;
     u8 *attest_bounce; /* 16 KiB guest-owned coherent bounce page ("AAT1") */
     struct attest_monitor *attest_mon;
+    struct attest_engine *attest_eng;
     struct attest_sep_gate *sep_gate;
     struct attest_dart_guard *sep_dart_guard;
+    struct tpmg_dma_dev *dma_devs;
+    u32 n_dma_devs;
+    u64 *dma_scratch[3];
+    bool dma_isolated;
+    u8 attest_tx_nonce[ATTEST_NONCE_LEN];
+    bool attest_tx_active;
     u64 sep_mbox, sep_dart;
     u32 sep_sid;
     bool sep_sid_valid;
@@ -205,6 +229,7 @@ static DECLARE_SPINLOCK(tpmg_psci_lock);
 static DECLARE_SPINLOCK(tpmg_attest_lock);
 static DECLARE_SPINLOCK(tpmg_sep_lock);
 static DECLARE_SPINLOCK(tpmg_dart_lock);
+static DECLARE_SPINLOCK(tpmg_dma_lock);
 
 /* ---- breadcrumbs (bring-up builds) ----
  * TPMG_CRUMB_PA=<pa>: a 512-byte record at a fixed physical address inside the carve-out, cleaned
@@ -2755,6 +2780,245 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
            tpmg.sep_mbox, tpmg.sep_dart, tpmg.sep_sid, shadow_iova);
 }
 
+static u64 tpmg_uat_read64_cb(void *ctx, u32 off)
+{
+    u64 base = *(const u64 *)ctx;
+    return read64(base + off);
+}
+
+static void tpmg_uat_write64_cb(void *ctx, u32 off, u64 val)
+{
+    u64 base = *(const u64 *)ctx;
+    write64(base + off, val);
+    dc_cvac_range((void *)(base + off), sizeof(u64));
+    sysop("dsb sy");
+}
+
+static const struct uat_guard_ops tpmg_uat_ops = {
+    .pa_safe = tpmg_dart_pa_safe_cb,
+    .read_page = tpmg_dart_read_page_cb,
+    .hw_read64 = tpmg_uat_read64_cb,
+    .hw_write64 = tpmg_uat_write64_cb,
+};
+
+static bool tpmg_dma_mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    u64 page = ALIGN_DOWN(addr, SZ_16K);
+    u32 off = (u32)(addr - page);
+    spin_lock(&tpmg_dma_lock);
+    bool handled = false;
+    for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
+        if (tpmg.dma_devs[i].base != page)
+            continue;
+        switch (tpmg.dma_devs[i].kind) {
+            case TPMG_DMA_DART_T8110:
+                handled = attest_dart_guard_mmio((struct attest_dart_guard *)tpmg.dma_devs[i].guard,
+                                                 off, val, write, width);
+                break;
+            case TPMG_DMA_DART_T8020:
+                handled = attest_dart_t8020_guard_mmio(
+                    (struct attest_dart_t8020_guard *)tpmg.dma_devs[i].guard, off, val, write,
+                    width);
+                break;
+            case TPMG_DMA_SART:
+                handled = attest_sart_guard_mmio((struct attest_sart_guard *)tpmg.dma_devs[i].guard,
+                                                 off, val, write, width);
+                break;
+            case TPMG_DMA_UAT:
+                handled = attest_uat_guard_mmio((struct attest_uat_guard *)tpmg.dma_devs[i].guard,
+                                                off, val, write, width);
+                break;
+            default:
+                break;
+        }
+        break;
+    }
+    spin_unlock(&tpmg_dma_lock);
+    return handled;
+}
+
+static bool tpmg_dma_page_registered(u64 page)
+{
+    if (page == tpmg.sep_dart)
+        return true;
+    for (u32 i = 0; i < tpmg.n_dma_devs; i++) {
+        if (tpmg.dma_devs[i].base == page)
+            return true;
+    }
+    return false;
+}
+
+static void tpmg_dma_guards_setup(void)
+{
+    tpmg.dma_isolated = false;
+    if (!tpmg.sep_gate)
+        return;
+
+    tpmg.dma_devs = calloc(TPMG_MAX_DMA_DEVS, sizeof(*tpmg.dma_devs));
+    for (u32 i = 0; i < 3; i++)
+        tpmg.dma_scratch[i] = memalign(SZ_16K, SZ_16K);
+    if (!tpmg.dma_devs || !tpmg.dma_scratch[0] || !tpmg.dma_scratch[1] || !tpmg.dma_scratch[2]) {
+        printf("TPMG-DMA: out of EL2 carve-out memory for DMA guards\n");
+        return;
+    }
+
+    u32 n_dart = 0, n_sart = 0, n_uat = 0, unguarded = 0;
+    int armio_path[8];
+    int armio = adt_path_offset_trace(adt, "/arm-io", armio_path);
+    if (armio < 0)
+        return;
+
+    /* Walk all /arm-io children and hook every DART (T8110/T8020/T6000) and SART (v0/v2/v3/v4)
+     * without touching hardware MMIO on potentially power-gated peripherals. */
+    int child = armio;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        bool is_t8110 = adt_is_compatible(adt, child, "dart,t8110");
+        bool is_t8020 = adt_is_compatible(adt, child, "dart,t8020");
+        bool is_t6000 = adt_is_compatible(adt, child, "dart,t6000");
+        bool is_gen3 = adt_is_compatible(adt, child, "dart,gen3");
+        const u32 *sart_ver_prop = adt_getprop(adt, child, "sart-version", NULL);
+        bool is_sart = (sart_ver_prop != NULL) || adt_is_compatible(adt, child, "sart,t8015");
+
+        if (!is_t8110 && !is_t8020 && !is_t6000 && !is_gen3 && !is_sart)
+            continue;
+        if (is_gen3) {
+            unguarded++;
+            continue;
+        }
+
+        const char *cname = adt_get_name(adt, child);
+        if (!cname) {
+            unguarded++;
+            continue;
+        }
+        char full[96];
+        snprintf(full, sizeof(full), "/arm-io/%s", cname);
+        int cpath[8];
+        u64 pa = 0, sz = 0;
+        if (adt_path_offset_trace(adt, full, cpath) < 0 ||
+            adt_get_reg(adt, cpath, "reg", 0, &pa, &sz) < 0 || !pa || (pa & (SZ_16K - 1))) {
+            unguarded++;
+            continue;
+        }
+        if (tpmg_dma_page_registered(pa))
+            continue;
+        if (tpmg.n_dma_devs >= TPMG_MAX_DMA_DEVS) {
+            unguarded++;
+            continue;
+        }
+
+        struct tpmg_dma_dev *slot = &tpmg.dma_devs[tpmg.n_dma_devs];
+        slot->base = pa;
+        if (is_t8110) {
+            struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
+            if (!dg ||
+                attest_dart_guard_init(dg, false, 0, NULL, 0, NULL, NULL, 0, 0, 0,
+                                       tpmg.dma_scratch[0], &tpmg_dart_ops, &slot->base) != 0 ||
+                hv_map_hook(pa, tpmg_dma_mmio_hook, SZ_16K) != 0) {
+                unguarded++;
+                continue;
+            }
+            slot->kind = TPMG_DMA_DART_T8110;
+            slot->guard = dg;
+            tpmg.n_dma_devs++;
+            n_dart++;
+        } else if (is_t8020 || is_t6000) {
+            struct attest_dart_t8020_guard *dg = calloc(1, sizeof(*dg));
+            if (!dg ||
+                attest_dart_t8020_guard_init(dg, is_t6000, tpmg.dma_scratch[0], &tpmg_dart_ops,
+                                             &slot->base) != 0 ||
+                hv_map_hook(pa, tpmg_dma_mmio_hook, SZ_16K) != 0) {
+                unguarded++;
+                continue;
+            }
+            slot->kind = TPMG_DMA_DART_T8020;
+            slot->guard = dg;
+            tpmg.n_dma_devs++;
+            n_dart++;
+        } else if (is_sart) {
+            u32 sver = sart_ver_prop ? *sart_ver_prop : 0U;
+            struct attest_sart_guard *sg = calloc(1, sizeof(*sg));
+            if (!sg || attest_sart_guard_init(sg, sver, &tpmg_dart_ops, &slot->base) != 0 ||
+                hv_map_hook(pa, tpmg_dma_mmio_hook, SZ_16K) != 0) {
+                unguarded++;
+                continue;
+            }
+            slot->kind = TPMG_DMA_SART;
+            slot->guard = sg;
+            tpmg.n_dma_devs++;
+            n_sart++;
+        }
+    }
+
+    /* Hook AGX GPU UAT TTBAT (gpu-region-base) and shared root (gfx-shared-region-base). */
+    int sgx_path[8];
+    int sgx = adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path);
+    if (sgx >= 0) {
+        static const struct {
+            const char *prop;
+            bool is_ttbat;
+        } uat_pages[2] = {
+            {"gpu-region-base", true},
+            {"gfx-shared-region-base", false},
+        };
+        for (u32 k = 0; k < 2; k++) {
+            u64 upa = 0;
+            if (ADT_GETPROP(adt, sgx, uat_pages[k].prop, &upa) != sizeof(upa) || !upa ||
+                (upa & (SZ_16K - 1))) {
+                unguarded++;
+                continue;
+            }
+            if (tpmg_dma_page_registered(upa))
+                continue;
+            if (tpmg.n_dma_devs >= TPMG_MAX_DMA_DEVS) {
+                unguarded++;
+                continue;
+            }
+            struct tpmg_dma_dev *slot = &tpmg.dma_devs[tpmg.n_dma_devs];
+            slot->base = upa;
+            struct attest_uat_guard *ug = calloc(1, sizeof(*ug));
+            if (!ug ||
+                attest_uat_guard_init(ug, uat_pages[k].is_ttbat, tpmg.dma_scratch[0],
+                                      tpmg.dma_scratch[1], tpmg.dma_scratch[2], &tpmg_uat_ops,
+                                      &slot->base) != 0 ||
+                hv_map_hook(upa, tpmg_dma_mmio_hook, SZ_16K) != 0) {
+                unguarded++;
+                continue;
+            }
+            slot->kind = TPMG_DMA_UAT;
+            slot->guard = ug;
+            tpmg.n_dma_devs++;
+            n_uat++;
+        }
+    }
+
+    tpmg.dma_isolated = (tpmg.sep_dart_guard != NULL) && (unguarded == 0);
+    printf("TPMG-DMA: guarded %u DARTs (+dart-sep=%d), %u SARTs, %u UAT pages, %u unguarded "
+           "(isolated=%d)\n",
+           n_dart, tpmg.sep_dart_guard ? 1 : 0, n_sart, n_uat, unguarded,
+           tpmg.dma_isolated ? 1 : 0);
+}
+
+static int tpmg_eng_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp_out,
+                             size_t rsp_cap, size_t *rsp_len_out)
+{
+    UNUSED(ctx);
+    /* Lock order: tpmg_attest_lock -> tpmg_tis_lock. */
+    spin_lock(&tpmg_tis_lock);
+    int rc = tpmg_backend_exec(locality, cmd, cmd_len, rsp_out, rsp_cap, rsp_len_out);
+    spin_unlock(&tpmg_tis_lock);
+    return rc;
+}
+
+static const struct attest_engine_ops tpmg_eng_ops = {
+    .tpm_exec = tpmg_eng_tpm_exec,
+    /* EL2-originated SEP SKS oska(9,2) channel remains unattached until persistent EL2 ref-key
+     * provisioning lands (keeping eng->sep_ready=false and BEGIN fail-closed PREREQ=-3). */
+    .sep_oska_exec = NULL,
+};
+
 static u64 tpmg_attest_now(void *ctx)
 {
     UNUSED(ctx);
@@ -2769,8 +3033,11 @@ static void tpmg_attest_get_state(void *ctx, struct attest_state_snapshot *out)
     out->boot_epoch = 1;
     out->key_gen = 1;
     out->pcr_gen = tpmg.pcr_gen;
-    /* Fail closed in prototype builds: no protected AK custody or full P3 DMA isolation yet. */
-    out->prereqs_met = false;
+    /* Fail closed unless full DMA isolation, SEP gate, dart-sep shadow, AK, and EL2 SEP key hold.
+     */
+    out->prereqs_met = tpmg.dma_isolated && tpmg.sep_gate != NULL && tpmg.sep_dart_guard != NULL &&
+                       tpmg.attest_eng != NULL && tpmg.attest_eng->ak_ready &&
+                       tpmg.attest_eng->sep_ready;
     spin_unlock(&tpmg_tis_lock);
 }
 
@@ -2779,9 +3046,11 @@ static s64 tpmg_attest_begin_collect(void *ctx, u64 tx_id, const u8 nonce[ATTEST
 {
     UNUSED(ctx);
     UNUSED(tx_id);
-    UNUSED(nonce);
-    UNUSED(snap);
-    return ATTEST_ST_PREREQ;
+    if (!snap || !snap->prereqs_met || !tpmg.attest_eng)
+        return ATTEST_ST_PREREQ;
+    memcpy(tpmg.attest_tx_nonce, nonce, ATTEST_NONCE_LEN);
+    tpmg.attest_tx_active = true;
+    return ATTEST_ST_OK;
 }
 
 static s64 tpmg_attest_poll_collect(void *ctx, u64 tx_id, u8 *bundle_out, u32 bundle_cap,
@@ -2789,10 +3058,18 @@ static s64 tpmg_attest_poll_collect(void *ctx, u64 tx_id, u8 *bundle_out, u32 bu
 {
     UNUSED(ctx);
     UNUSED(tx_id);
-    UNUSED(bundle_out);
-    UNUSED(bundle_cap);
-    UNUSED(bundle_len_out);
-    return ATTEST_ST_PREREQ;
+    if (!tpmg.attest_tx_active || !tpmg.attest_eng)
+        return ATTEST_ST_PREREQ;
+    return attest_engine_run(tpmg.attest_eng, tpmg.attest_tx_nonce, bundle_out, bundle_cap,
+                             bundle_len_out);
+}
+
+static void tpmg_attest_close_tx(void *ctx, u64 tx_id)
+{
+    UNUSED(ctx);
+    UNUSED(tx_id);
+    attest_memzero_explicit(tpmg.attest_tx_nonce, sizeof(tpmg.attest_tx_nonce));
+    tpmg.attest_tx_active = false;
 }
 
 static const struct attest_monitor_ops tpmg_attest_ops = {
@@ -2800,7 +3077,7 @@ static const struct attest_monitor_ops tpmg_attest_ops = {
     .get_state = tpmg_attest_get_state,
     .begin_collect = tpmg_attest_begin_collect,
     .poll_collect = tpmg_attest_poll_collect,
-    .close_tx = NULL,
+    .close_tx = tpmg_attest_close_tx,
 };
 
 static void tpmg_attest_setup(void)
@@ -2808,10 +3085,18 @@ static void tpmg_attest_setup(void)
     if (!tpmg.attest_bounce)
         return;
     tpmg.attest_mon = calloc(1, sizeof(*tpmg.attest_mon));
-    if (!tpmg.attest_mon) {
+    tpmg.attest_eng = calloc(1, sizeof(*tpmg.attest_eng));
+    if (!tpmg.attest_mon || !tpmg.attest_eng) {
         printf("TPMG-ATTEST: out of EL2 carve-out memory for monitor state\n");
+        tpmg.attest_mon = NULL;
+        tpmg.attest_eng = NULL;
         return;
     }
+    /* Provision Locality-3 P-256 AK when a real TPM engine backend is linked; stub fails cleanly.
+     */
+    if (attest_engine_init(tpmg.attest_eng, &tpmg_eng_ops, NULL, tpmg.backend_ok) != 0)
+        attest_engine_init(tpmg.attest_eng, &tpmg_eng_ops, NULL, false);
+
     u64 seed = mrs(CNTPCT_EL0) ^ ((u64)tpmg.seed[0] << 32) ^ ((u64)tpmg.seed[1] << 40);
     if (attest_monitor_init(tpmg.attest_mon, (u64)tpmg.attest_bounce, tpmg.attest_bounce,
                             mrs(CNTFRQ_EL0), seed, &tpmg_attest_ops, NULL)) {
@@ -2819,8 +3104,9 @@ static void tpmg_attest_setup(void)
         tpmg.attest_mon = NULL;
         return;
     }
-    printf("TPMG-ATTEST: SMCCC64 v1 ready on bounce IPA 0x%lx (prereqs=unmet, fail-closed)\n",
-           (u64)tpmg.attest_bounce);
+    printf("TPMG-ATTEST: SMCCC64 v1 ready on bounce IPA 0x%lx (ak=%d sep=%d, fail-closed)\n",
+           (u64)tpmg.attest_bounce, tpmg.attest_eng->ak_ready ? 1 : 0,
+           tpmg.attest_eng->sep_ready ? 1 : 0);
 }
 
 static int tpmg_build_stage2(void)
@@ -2889,6 +3175,11 @@ static int tpmg_build_stage2(void)
            ipa_end, img, img_end, tpmg.carve_base, tpmg.carve_base + TPMG_CARVE_SIZE,
            TPM_GUEST_TIS_BASE, npages);
     tpmg_sep_gate_setup(img, img_end - img);
+    if (tpmg.attest_eng && tpmg.sep_shadow) {
+        tpmg.attest_eng->ool_scratch = tpmg.sep_shadow;
+        tpmg.attest_eng->ool_scratch_cap = SZ_16K;
+    }
+    tpmg_dma_guards_setup();
 
 #ifdef TPMG_DC_CONSOLE
     /* The KIS console channel stays mapped to the guest: on the J413 it is Linux's ttyDC0

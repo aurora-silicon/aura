@@ -172,6 +172,12 @@ int tpmg_backend_extend(unsigned pcr, const u8 digest[32])
     return ret;
 }
 
+int tpmg_backend_exec(u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp, size_t rsp_cap,
+                      size_t *rsp_len)
+{
+    return tpm_engine_execute(locality, cmd, cmd_len, rsp, rsp_cap, rsp_len);
+}
+
 u64 tpmg_backend_tis_read(u32 off, unsigned size)
 {
     return tpm_tis_mmio_read(off, size);

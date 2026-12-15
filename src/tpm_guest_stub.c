@@ -61,6 +61,18 @@ int tpmg_backend_extend(unsigned pcr, const u8 digest[32])
     return -1; /* no TPM behind the stub */
 }
 
+int tpmg_backend_exec(u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp, size_t rsp_cap,
+                      size_t *rsp_len)
+{
+    UNUSED(locality);
+    UNUSED(cmd);
+    UNUSED(cmd_len);
+    UNUSED(rsp);
+    UNUSED(rsp_cap);
+    UNUSED(rsp_len);
+    return -1; /* no TPM behind the stub */
+}
+
 const char *tpmg_backend_name(void)
 {
     return "stub";
