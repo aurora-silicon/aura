@@ -3321,12 +3321,12 @@ void hv_exc_irq(struct exc_info *ctx)
                 aic_set_mask(irq, true);
                 return;
             }
+            hv_gic_cpuif_set_pending(guest_irq);
             if (!gic_cpuif_aic_logged[smp_id()]) {
                 gic_cpuif_aic_logged[smp_id()] = true;
-                printf("HV: T8152: AIC line %u -> INTID %u at EL2 on CPU %d\n", irq, guest_irq,
-                       (int)smp_id());
+                printf("HV: T8152: AIC line %u -> INTID %u at EL2 on CPU %d (irouter=0x%lx)\n",
+                       irq, guest_irq, (int)smp_id(), hv_vgic3_spi_route(guest_irq));
             }
-            hv_gic_cpuif_set_pending(guest_irq);
         }
         return;
     }

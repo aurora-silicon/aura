@@ -1775,7 +1775,7 @@ class HV(Reloadable):
                 raise ValueError("t8152-pmu-undef is a T8152 guest compatibility")
             elif (self.windows_guest_ram is not None or self.windows_ipi != "poll" or
                   (self.windows_gic_cpuif != "carrier" and
-                   self.adt["/chosen"].chip_id not in (0x8103, 0x8142, 0x8152, 0x6031, 0x6034)) or
+                   self.adt["/chosen"].chip_id not in (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034)) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
                   self.windows_usb not in ("disabled", *USB_ADT_PROFILES) or
@@ -2515,7 +2515,7 @@ class HV(Reloadable):
 
         if self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
-            shared_proxy_usb4 = getattr(self, "windows_usb", None) in ("j813-v1", "j516c-v1")
+            shared_proxy_usb4 = getattr(self, "windows_usb", None) in ("j813-v1", "j516c-v1", "j514s-v1")
             if shared_proxy_usb4:
                 # Same-port Aura USB2 proxy + guest USB4/Thunderbolt split:
                 # Keep usb-drd%d and dart-usb%d hidden/owned by Aura for the live USB2 CDC proxy,

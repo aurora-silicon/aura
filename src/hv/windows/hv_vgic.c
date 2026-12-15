@@ -2271,24 +2271,32 @@ u64 hv_vgic3_get_igrpen1(void)
 
 #define V2M_BASE_T6031      0x00000000FFFFF000UL
 #define V2M_SPI_BASE_T6031  136U
+/* T6030 error-handler uses AIC lines 135/137/139/141; [142..235] is free. */
+#define V2M_SPI_BASE_T6030  144U
 #define V2M_SPI_COUNT_T6031 16U
 
-extern void hv_t8152_gic_raise(u64 cpu, u32 intid);
+static u32 v2m_spi_base(void)
+{
+    return (chip_id == T6030) ? V2M_SPI_BASE_T6030 : V2M_SPI_BASE_T6031;
+}
+
+extern void hv_gic_cpuif_set_pending(u32 intid);
 
 static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     (void)ctx;
     (void)width;
     u64 off = addr - V2M_BASE_T6031;
+    u32 spi_base = v2m_spi_base();
 
     if (write) {
         if (off == 0x040) {
             /* MSI_SETSPI_NS: software trigger for SPI in [SPIBase, SPIBase + SPICount). */
             u32 intid = (u32)(*val & 0x3ffU);
-            if (intid >= V2M_SPI_BASE_T6031 &&
-                intid < V2M_SPI_BASE_T6031 + V2M_SPI_COUNT_T6031 &&
+            if (intid >= spi_base &&
+                intid < spi_base + V2M_SPI_COUNT_T6031 &&
                 hv_vgic3_spi_enabled(intid)) {
-                hv_t8152_gic_raise(smp_id(), intid);
+                hv_gic_cpuif_set_pending(intid);
             }
         }
         return true;
@@ -2296,7 +2304,7 @@ static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, boo
 
     switch (off) {
         case 0x008: /* MSI_TYPER: [25:16]=BaseSPI, [9:0]=NumSPIs */
-            *val = ((u64)V2M_SPI_BASE_T6031 << 16) | (u64)V2M_SPI_COUNT_T6031;
+            *val = ((u64)spi_base << 16) | (u64)V2M_SPI_COUNT_T6031;
             break;
         case 0xFCC: /* MSI_IIDR: Implementer=0x43B (ARM Ltd) */
             *val = 0x0000043BULL;
@@ -2560,11 +2568,12 @@ void hv_vgicv3_init(void)
     hv_map_hook(its_base, handle_vgic_its_access, 0x10000);
 #endif
 
-    if (chip_id == T6031 || chip_id == T6034 || chip_id == T8152 ||
+    if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8152 ||
         (chip_id == T8103 && hv_windows_nested_el2_enabled())) {
+        u32 spi_base = v2m_spi_base();
         printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
-               V2M_BASE_T6031, V2M_SPI_BASE_T6031,
-               V2M_SPI_BASE_T6031 + V2M_SPI_COUNT_T6031 - 1);
+               V2M_BASE_T6031, spi_base,
+               spi_base + V2M_SPI_COUNT_T6031 - 1);
         hv_map_hook(V2M_BASE_T6031, handle_vgic_v2m_access, 0x1000);
     }
 

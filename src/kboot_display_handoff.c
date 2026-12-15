@@ -305,6 +305,10 @@ static const struct dcp_fw dcp_fws_t6030[] = {
      .os_fw_name = "27.2",
      .uuid = "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E",
      .dispext_resources = true},
+    {.os_fw = V27_3,
+     .os_fw_name = "27.3",
+     .uuid = "5132B063-E8F0-3D80-8F33-076F3E8314CF",
+     .dispext_resources = true},
 };
 
 static const struct dcp_soc dcp_soc_t6030 = {

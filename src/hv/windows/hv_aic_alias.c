@@ -406,14 +406,67 @@ static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
     {990, 1091}, /* dart-usb0: USB0 DART fault */
     {989, 1149}, /* dart-usb1: USB1 DART fault */
     {988, 1207}, /* dart-usb2: USB2 DART fault */
+    /* USB4 / ACIO / TBT PCIe (all 21 physical lines >= 1024; 971/972 skipped for apr) */
+    {987, 1131}, /* acio-cpu0: ACIO0 RTKit mailbox recv-not-empty */
+    {986, 1130}, /* acio-cpu0: ACIO0 RTKit mailbox recv-empty */
+    {985, 1111}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {984, 1099}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {983, 1126}, /* dart-acio0: ACIO0 DART fault */
+    {982, 1076}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {981, 1077}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {980, 1189}, /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty */
+    {979, 1188}, /* acio-cpu1: ACIO1 RTKit mailbox recv-empty */
+    {978, 1169}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {977, 1157}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {976, 1184}, /* dart-acio1: ACIO1 DART fault */
+    {975, 1134}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {974, 1135}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {973, 1247}, /* acio-cpu2: ACIO2 RTKit mailbox recv-not-empty */
+    {970, 1246}, /* acio-cpu2: ACIO2 RTKit mailbox recv-empty */
+    {969, 1227}, /* acio2: USB4/TBT NHI RX ring 0 */
+    {968, 1215}, /* acio2: USB4/TBT NHI TX ring 0 */
+    {967, 1242}, /* dart-acio2: ACIO2 DART fault */
+    {966, 1192}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {965, 1193}, /* dart-apciec2: TBT PCIe2 DART fault */
+    /* Identity-mapped < 1020 peripherals owned by Windows */
     {851, 851},  /* ans: internal NVMe storage (< 1020 identity) */
     {866, 866},  /* uart0: serial console COM0 (< 1020 identity) */
     {939, 939},  /* dockchannel-mtp: keyboard + trackpad (< 1020 identity) */
     {937, 937},  /* dart-mtp: MTP DART fault (< 1020 identity) */
     {509, 509},  /* nub-spmi-a0: Type-C ACE3 HPM0/HPM1 (< 1020 identity) */
     {511, 511},  /* nub-spmi-a1: Type-C ACE3 HPM2 (< 1020 identity) */
-    {591, 591},  /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
-    {818, 818},  /* sgx: GPU ASC (< 1020 identity) */
+    {592, 592},  /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
+    {835, 835},  /* gfx-asc: G15S GPU ASC recv-not-empty (< 1020 identity) */
+    {888, 888},  /* admac-sio: MCA0 audio DMA (< 1020 identity) */
+    {881, 881},  /* mca0: speaker audio cluster 0 (< 1020 identity) */
+    {883, 883},  /* mca2: headset jack audio cluster 2 (< 1020 identity) */
+    {891, 891},  /* i2c2: CS42L84 headset jack codec (< 1020 identity) */
+    {901, 901},  /* dart-sio: SIO DART fault (< 1020 identity) */
+    {359, 359},  /* isp: ISP15 FaceTime camera IPC mailbox (< 1020 identity) */
+    {364, 364},  /* dart-isp: ISP DART fault (< 1020 identity) */
+    {576, 576},  /* ane: H15 Neural Engine IRQ (< 1020 identity) */
+    {577, 577},  /* dart-ane: ANE DART fault (< 1020 identity) */
+    /*
+     * apcie GICv2m PCIe MSI vectors (BCM4388 Wi-Fi/BT + GL9755 SDXC under FEAT_NV2 GICv3).
+     * Live J514s ADT uses 135/137/139/141 for error-handler; [142..235] is completely free.
+     * SPIs 144..159 are < 256 (PORT_T602X_MSIMAP) and map to apcie msi-vector-offset 1342..1357.
+     */
+    {144, 1342}, /* apcie MSI vector 0 */
+    {145, 1343}, /* apcie MSI vector 1 */
+    {146, 1344}, /* apcie MSI vector 2 */
+    {147, 1345}, /* apcie MSI vector 3 */
+    {148, 1346}, /* apcie MSI vector 4 */
+    {149, 1347}, /* apcie MSI vector 5 */
+    {150, 1348}, /* apcie MSI vector 6 */
+    {151, 1349}, /* apcie MSI vector 7 */
+    {152, 1350}, /* apcie MSI vector 8 */
+    {153, 1351}, /* apcie MSI vector 9 */
+    {154, 1352}, /* apcie MSI vector 10 */
+    {155, 1353}, /* apcie MSI vector 11 */
+    {156, 1354}, /* apcie MSI vector 12 */
+    {157, 1355}, /* apcie MSI vector 13 */
+    {158, 1356}, /* apcie MSI vector 14 */
+    {159, 1357}, /* apcie MSI vector 15 */
 };
 
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)

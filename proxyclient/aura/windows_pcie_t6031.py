@@ -125,7 +125,7 @@ def prepare_j516c_pcie_handoff(hv):
 
     use_gicv2m = bool(getattr(hv, "windows_nested_el2", False))
     msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
-    v2m_spi_base = 136
+    v2m_spi_base = 144 if pcie_profile == "j514s-v1" else 136
     v2m_spi_count = 16
 
     def _program_port_msi(pbase):
