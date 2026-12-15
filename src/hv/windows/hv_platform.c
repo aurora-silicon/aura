@@ -267,6 +267,25 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
+        /*
+         * T6001 (M1 Max). Same Firestorm/Icestorm cores and caps as generic
+         * T6000, except adt_36bit_va: tested with the ADT at the 42-bit alias.
+         */
+        .chip_id = T6001,
+        .board_id = 0,
+        .name = "T6001",
+        .lower_tick_when_fb_paused = true,
+        .trap_el1_cntp_timer = true,
+        .smc_trap_chicken = true,
+        .poll_timer_rearm = true,
+        .t6000_boot_pstate = true,
+        .supports_sysreg_fastpath = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
         /* J313 (MacBookAir10,1 / T8103 M1, board-id 0x26, 36-bit VA) */
         .chip_id = T8103,
         .board_id = 0x26,

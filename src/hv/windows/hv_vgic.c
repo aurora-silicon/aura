@@ -2442,11 +2442,21 @@ void hv_vgicv3_init(void)
         //     redist_base = REDIST_BASE_36_BIT;
         //     its_base = ITS_BASE_36_BIT;
         //     break;
-        case T6000:
         case T6001:
+            /*
+             * M1 Max: 42-bit GIC bases. On T6001 atc-phy2 has a 16 MiB register
+             * window at 0xF00000000, so the 36-bit distributor would shadow it.
+             */
+            dist_base = DIST_BASE_42_BIT;
+            redist_base = REDIST_BASE_42_BIT;
+            its_base = ITS_BASE_42_BIT;
+            num_cpus = hv_vgic_live_cpu_count();
+            break;
+        case T6000:
         case T6002:
-            // M1 Pro / Max / Ultra (G13X; Ultra is a multi-die part). All share
-            // the 42-bit GIC bases. The core count is ADT-derived via
+            // M1 Pro / Ultra (G13X; Ultra is a multi-die part; M1 Max has its own
+            // case above). Both use
+            // the 36-bit GIC bases. The core count is ADT-derived via
             // smp_cpu_count(), never a chip_id literal: M1 Pro alone ships as an
             // 8-core (6P+2E) or 10-core (8P+2E) bin under a single chip_id, so a
             // hard-coded value is wrong for at least one bin.
