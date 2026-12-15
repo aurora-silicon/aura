@@ -58,8 +58,22 @@ void *_reset_stack SMP_SHARED;
 void *_reset_stack_el1 SMP_SHARED;
 
 #define DUMMY_STACK_SIZE 0x1000
-u8 dummy_stack[DUMMY_STACK_SIZE];     // Highest EL
-u8 dummy_stack_el1[DUMMY_STACK_SIZE]; // EL1 stack if EL3 exists
+#if defined(ESP_STAGE2) && defined(PACK_LOGS)
+/* cpu_reset loads these tops directly into SP if the per-CPU lookup misses.
+ * Packed images have a different layout. Do not rely on incidental padding. */
+#define RESET_STACK_ALIGN ALIGNED(16)
+#else
+#define RESET_STACK_ALIGN
+#endif
+u8 dummy_stack[DUMMY_STACK_SIZE] RESET_STACK_ALIGN;     // Highest EL
+u8 dummy_stack_el1[DUMMY_STACK_SIZE] RESET_STACK_ALIGN; // EL1 stack if EL3 exists
+
+#if defined(ESP_STAGE2) && defined(PACK_LOGS)
+_Static_assert(__alignof__(dummy_stack) >= 16 && sizeof(dummy_stack) % 16 == 0,
+               "unaligned reset stack top");
+_Static_assert(__alignof__(dummy_stack_el1) >= 16 && sizeof(dummy_stack_el1) % 16 == 0,
+               "unaligned EL1 reset stack top");
+#endif
 
 #ifdef SMP_HEAP_STACKS
 /*
