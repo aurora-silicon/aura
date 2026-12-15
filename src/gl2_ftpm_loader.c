@@ -354,6 +354,29 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	    ctxr_size >= (64ULL * SZ_1M)) {
 		phys = ctxr_base + ctxr_size - (8ULL * SZ_1M);
 		base = (u8 *)(uintptr_t)phys;
+
+		/*
+		 * Nothing allocated this spot: kboot_move_to_exec_window() put
+		 * the next stage at the bottom of the window, and an image
+		 * that reaches up here (its BSS included) would share it.
+		 */
+		if (kernel) {
+			const u8 *kp = (const u8 *)kernel;
+			u64 kstart = (u64)(uintptr_t)kernel;
+			u32 magic = 0;
+			u64 img_sz = 0;
+
+			memcpy(&magic, kp + 56, 4);
+			memcpy(&img_sz, kp + 16, 8);
+			if (magic == ARM64_IMAGE_MAGIC && kstart < phys + GL2_FTPM_TOTAL_SIZE &&
+			    kstart + img_sz > phys) {
+				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
+				       kstart, img_sz, phys);
+				for (int i = 0; i < 32; i++)
+					((volatile u8 *)entropy)[i] = 0;
+				return -1;
+			}
+		}
 	} else {
 		base = heapblock_alloc_aligned(GL2_FTPM_TOTAL_SIZE, SZ_16K);
 		phys = (u64)(uintptr_t)base;
