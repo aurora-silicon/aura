@@ -62,13 +62,18 @@ guest's stage-1 attributes in charge), except:
   guest from pointing a core's reset at its own code and resetting it into EL2 (D3 3.2). The PMGR
   CPU start block stays the guest's: with RVBAR kept, any core it stops and starts resets into aura,
   where it parks off (PSCI `AFFINITY_INFO` then says off; `CPU_ON` brings it back).
-- **SEP mailbox mediated (`attest_sep_gate.c`)**: the 16 KiB page holding `/arm-io/sep` ASC mailbox
-  (`+0x8000`) is hooked in stage 2. Writes to `A2I_SEND0` on `EP_SKS` (`0x12`) are snapshotted
-  through `dart-sep` live tables into an EL2-private shadow buffer in the carve-out (rejecting any
-  `dart-sep` target overlapping aura's image or carve-out) and parsed fail-closed: direct guest
-  `oska(DAK=9)`, `osko` system-key mutation, and malformed SKS DER are refused before reaching the
-  enclave, while non-SKS endpoints (Touch ID, xART, HWRNG) and non-DAK SKS ops pass through. Full
-  anti-TOCTOU shadow IOVA enforcement still requires `dart-sep` MMIO trapping (P3).
+- **SEP mailbox + `dart-sep` shadow containment (`attest_sep_gate.c`, `attest_dart_guard.c`)**:
+  the 16 KiB pages holding `/arm-io/sep` ASC mailbox (`+0x8000`) and T8110 `/arm-io/dart-sep`
+  control registers (`0x0000..0x3fff`) are hooked in stage 2. On unlocked T8110 `dart-sep`, EL2
+  maintains private shadow L1/L2 page tables in the unmapped carve-out for SEP's hardware stream:
+  guest bypass (`BYPASS_DART`/`BYPASS_DAPF`), 4-level mode, `TCR_REMAP`, `PROTECT` writes, and
+  unsafe `TTBR`/PTEs targeting EL2 or TZ0/TZ2 are refused or stripped, while EL2 pins
+  `DART_G_SHADOW_IOVA` (`0x3fffc000`, preserving high fabric alias bits such as `0x100_0000_0000`)
+  to EL2's private SKS inbound shadow buffer. Writes to `A2I_SEND0..SEND1` are latched and
+  atomically committed on `A2I_SEND1` (refusing sub-64b/unaligned writes); `EP_SKS` inbound OOL
+  images are redirected to `DART_G_SHADOW_IOVA`, copied into EL2 shadow memory, cleaned to PoC,
+  and inspected fail-closed (blocking `EP_BOOT`, `osks`, `osko`, non-UIK `oska`, and malformed
+  DER). Non-SEP DARTs and GPU UAT containment remain open before enabling `prereqs_met`.
 - **Attestation interface (`attest_monitor.c`)**: `tpmg_psci_smc()` dispatches the proposed
   `aurora-platform#89` SMCCC64 calls `0xc600a710..0xc600a713` (`INFO`, `BEGIN`, `READ`, `CLOSE`)
   over the negotiated `/psci` `smc` conduit against the 16 KiB `AAT1` bounce page. `INFO` reports

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Host check of the EL2 attestation monitor v1 (src/attest_monitor.c) and
-# SEP mediation gate (src/attest_sep_gate.c) under ASan + UBSan.
+# Host check of the EL2 attestation monitor v1 (src/attest_monitor.c),
+# SEP mediation gate (src/attest_sep_gate.c), and T8110 DART shadow guard
+# (src/attest_dart_guard.c) under ASan + UBSan.
 #
 #   sh tests/run-attest-monitor.sh
 set -eu
@@ -9,6 +10,6 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 cflags="-std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
     -fno-sanitize-recover=undefined -DATTEST_MONITOR_HOST -Isrc"
-${CC:-cc} $cflags tests/attest_monitor_host.c src/attest_monitor.c src/attest_sep_gate.c src/sha256.c \
-    -o "$tmp/attest-monitor-host"
+${CC:-cc} $cflags tests/attest_monitor_host.c src/attest_monitor.c src/attest_sep_gate.c \
+    src/attest_dart_guard.c src/sha256.c -o "$tmp/attest-monitor-host"
 "$tmp/attest-monitor-host"

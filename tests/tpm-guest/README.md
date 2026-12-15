@@ -21,11 +21,13 @@ virtualization enabled and no network. Run only the locally built fixture.
 It uses semihosting to return a status to the host. The test requires both
 a clean exit and a success message from the emulated UART.
 
-Expected output is `EL2 guest components passed: TCR, event log, TIS stub TPM_RC_FAILURE, #89 binding/SMCCC64, SEP gate`.
+Expected output is `EL2 guest components passed: TCR, event log, TIS stub TPM_RC_FAILURE, #89 binding/SMCCC64, SEP gate, DART guard`.
 The fixture checks CurrentEL, an address size conversion, an event log
 entry, a TPM2_Startup transaction through the stub FIFO, the proposed `#89`
-binding vector and SMCCC64 bounce-page state machine, and the SEP mediation
-gate (`oska(DAK)` refusal and `dart-sep` EL2-RAM containment). The stub always
+binding vector and SMCCC64 bounce-page state machine, the SEP mediation
+gate (`oska(DAK)` refusal and `dart-sep` EL2-RAM containment), and the T8110
+`dart-sep` shadow page-table guard (`shadow_iova` pinning and unsafe-PTE
+stripping). The stub always
 returns TPM_RC_FAILURE. This checks the response framing. QEMU virt does
 not provide the Apple platform needed to execute the full monitor boot path.
 The check does not exercise the live MMIO trap, run the TPM engine or issue a quote.

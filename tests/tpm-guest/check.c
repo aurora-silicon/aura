@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <string.h>
 
+#include "attest_dart_guard.h"
 #include "attest_monitor.h"
 #include "attest_sep_gate.h"
 #include "tpm_guest_backend.h"
@@ -9,10 +10,55 @@
 
 /* Static BSS fixtures so EL2 stack stays small under QEMU virt. */
 static struct attest_monitor q_mon;
+static struct attest_dart_guard q_dart_guard;
 static u8 q_bounce[ATTEST_PAGE_SIZE] ALIGNED(ATTEST_PAGE_SIZE);
 static u8 q_shadow[4096] ALIGNED(64);
 static u8 q_guest_ool[4096] ALIGNED(64);
 static u8 q_assembled[ATTEST_BUNDLE_MAX];
+static u64 q_sl1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_sl2_0[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_sl2_1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_scratch[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_gl1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_gl2[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u32 q_dart_regs[0x4000U / 4U];
+
+static bool q_dart_pa_safe(void *ctx, u64 pa, u64 size)
+{
+    (void)ctx;
+    if (size == 0 || pa > UINT64_MAX - size)
+        return false;
+    u64 end = pa + size;
+    if (end > 0x800000000ULL && pa < 0x800400000ULL)
+        return false;
+    if (end > 0x8f0000000ULL && pa < 0x8f1000000ULL)
+        return false;
+    return pa >= 0x820000000ULL && end <= 0x8e0000000ULL;
+}
+
+static bool q_dart_read_page(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT])
+{
+    (void)ctx;
+    if (pa == 0x820000000ULL)
+        memcpy(dst, q_gl1, DART_G_PG_SIZE);
+    else if (pa == 0x820004000ULL)
+        memcpy(dst, q_gl2, DART_G_PG_SIZE);
+    else
+        return false;
+    return true;
+}
+
+static u32 q_dart_hw_read32(void *ctx, u32 off)
+{
+    (void)ctx;
+    return q_dart_regs[off / 4U];
+}
+
+static void q_dart_hw_write32(void *ctx, u32 off, u32 val)
+{
+    (void)ctx;
+    q_dart_regs[off / 4U] = val;
+}
 
 static struct {
     u64 ticks;
@@ -246,6 +292,37 @@ static int check_attest_in_el2(void)
         ATTEST_SEP_SYSKEY_UIK;
     if (attest_sep_gate_mbox_send(&gate, &sks_msg) != ATTEST_SEP_ALLOW)
         return 24;
+
+    /* 4. T8110 dart-sep shadow guard: strip EL2 AK PTE, pin shadow_iova, block bypass/remap. */
+    static const struct dart_guard_ops q_dops = {
+        .pa_safe = q_dart_pa_safe,
+        .read_page = q_dart_read_page,
+        .hw_read32 = q_dart_hw_read32,
+        .hw_write32 = q_dart_hw_write32,
+        .clean_pt = NULL,
+    };
+    u64 *sl2_vas[2] = {q_sl2_0, q_sl2_1};
+    u64 sl2_pas[2] = {0x8f0020000ULL, 0x8f0024000ULL};
+    if (attest_dart_guard_init(&q_dart_guard, true, 0, q_sl1, 0x8f0010000ULL, sl2_vas, sl2_pas, 2,
+                               DART_G_SHADOW_IOVA, 0x8f0030000ULL, q_scratch, &q_dops, NULL) != 0)
+        return 25;
+
+    u64 dv = DART_G_TCR_BYPASS_DART;
+    if (!attest_dart_guard_mmio(&q_dart_guard, DART_G_TCR_BASE, &dv, true, 2) ||
+        q_dart_regs[DART_G_TCR_BASE / 4U] != 0 || q_dart_guard.blocked_bypass != 1)
+        return 26;
+
+    q_gl1[0] = (((0x820004000ULL >> 14) & 0x3fffffffULL) << 10) | DART_G_PTE_VALID;
+    q_gl2[0] = (((0x820100000ULL >> 14) & 0x3fffffffULL) << 10) | DART_G_PTE_LEAF_FLAGS;
+    q_gl2[1] = (((0x800004000ULL >> 14) & 0x3fffffffULL) << 10) | DART_G_PTE_LEAF_FLAGS;
+    dv = (u32)(((0x820000000ULL >> 14) & 0x0fffffffULL) << 2) | DART_G_TTBR_VALID;
+    if (!attest_dart_guard_mmio(&q_dart_guard, DART_G_TTBR_BASE, &dv, true, 2))
+        return 27;
+    if (q_dart_regs[DART_G_TTBR_BASE / 4U] != q_dart_guard.shadow_ttbr_val ||
+        attest_dart_guard_translate(&q_dart_guard, 0x00000000ULL) != 0x820100000ULL ||
+        attest_dart_guard_translate(&q_dart_guard, 0x00004000ULL) != 0 ||
+        attest_dart_guard_translate(&q_dart_guard, DART_G_SHADOW_IOVA) != 0)
+        return 28;
 
     return 0;
 }

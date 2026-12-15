@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "attest_dart_guard.h"
 #include "attest_monitor.h"
 #include "attest_sep_gate.h"
 #include "sha256.h"
@@ -638,6 +639,237 @@ static void test_sep_mediation_gate(void)
         assert(attest_sep_gate_inspect_sks_ool(gm.buf, ilen, &gate.policy) ==
                ATTEST_SEP_DENY_MALFORMED);
     }
+
+    /* High fabric alias preservation (e.g. M4 0x100_0000_0000) when shadow_iova is 36-bit. */
+    struct attest_sep_gate m4_gate;
+    attest_sep_gate_init(&m4_gate, 0x800000000ULL, 0x400000ULL, DART_G_SHADOW_IOVA, shadow,
+                         sizeof(shadow), mock_read_guest, &gm);
+    u64 m4_in = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
+                ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000200000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&m4_gate, &m4_in) == ATTEST_SEP_ALLOW);
+    assert((m4_in >> 32) == (0x1003fffc000ULL >> 12));
+}
+
+/* ---- T8110 DART shadow page-table & DMA containment guard tests (P3) ---- */
+
+#define FAKE_DART_REGS_SZ 0x4000U
+#define FAKE_GUEST_L1_PA  0x820000000ULL
+#define FAKE_GUEST_L2A_PA 0x820004000ULL
+#define FAKE_GUEST_L2B_PA 0x820008000ULL
+#define FAKE_GUEST_L1B_PA 0x82000c000ULL
+#define FAKE_GUEST_L2C_PA 0x820010000ULL
+#define FAKE_SAFE_DATA_PA 0x820100000ULL
+#define FAKE_EL2_AK_PA    0x800004000ULL
+#define FAKE_SHADOW_L1_PA 0x8f0010000ULL
+#define FAKE_SHADOW_L2_0  0x8f0020000ULL
+#define FAKE_SHADOW_L2_1  0x8f0024000ULL
+#define FAKE_SHADOW_L2_2  0x8f0028000ULL
+#define FAKE_SHADOW_BUF   0x8f0030000ULL
+
+struct fake_dart_env {
+    u32 regs[FAKE_DART_REGS_SZ / 4U];
+    u64 guest_l1[DART_G_PTE_COUNT];
+    u64 guest_l2a[DART_G_PTE_COUNT];
+    u64 guest_l2b[DART_G_PTE_COUNT];
+    u64 guest_l1b[DART_G_PTE_COUNT];
+    u64 guest_l2c[DART_G_PTE_COUNT];
+    u32 cleans;
+    u32 tlb_flushes;
+};
+
+static u64 test_mk_pte(u64 pa, u64 flags)
+{
+    return (((pa >> DART_G_PG_SHIFT) & 0x3fffffffULL) << 10) | flags;
+}
+
+static u32 test_mk_ttbr(u64 pa)
+{
+    return (u32)(((pa >> DART_G_PG_SHIFT) & 0x0fffffffULL) << 2) | DART_G_TTBR_VALID;
+}
+
+static bool fake_dart_pa_safe(void *ctx, u64 pa, u64 size)
+{
+    (void)ctx;
+    if (size == 0 || pa > UINT64_MAX - size)
+        return false;
+    /* Block EL2 image [0x800000000, 0x800400000) and EL2 carve-out [0x8f0000000, 0x8f1000000). */
+    u64 end = pa + size;
+    if (end > 0x800000000ULL && pa < 0x800400000ULL)
+        return false;
+    if (end > 0x8f0000000ULL && pa < 0x8f1000000ULL)
+        return false;
+    return pa >= 0x820000000ULL && end <= 0x8e0000000ULL;
+}
+
+static bool fake_dart_read_page(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT])
+{
+    struct fake_dart_env *e = ctx;
+    if (pa == FAKE_GUEST_L1_PA)
+        memcpy(dst, e->guest_l1, DART_G_PG_SIZE);
+    else if (pa == FAKE_GUEST_L2A_PA)
+        memcpy(dst, e->guest_l2a, DART_G_PG_SIZE);
+    else if (pa == FAKE_GUEST_L2B_PA)
+        memcpy(dst, e->guest_l2b, DART_G_PG_SIZE);
+    else if (pa == FAKE_GUEST_L1B_PA)
+        memcpy(dst, e->guest_l1b, DART_G_PG_SIZE);
+    else if (pa == FAKE_GUEST_L2C_PA)
+        memcpy(dst, e->guest_l2c, DART_G_PG_SIZE);
+    else
+        return false;
+    return true;
+}
+
+static u32 fake_dart_hw_read32(void *ctx, u32 off)
+{
+    struct fake_dart_env *e = ctx;
+    assert(off < FAKE_DART_REGS_SZ && (off & 3U) == 0);
+    return e->regs[off / 4U];
+}
+
+static void fake_dart_hw_write32(void *ctx, u32 off, u32 val)
+{
+    struct fake_dart_env *e = ctx;
+    assert(off < FAKE_DART_REGS_SZ && (off & 3U) == 0);
+    e->regs[off / 4U] = val;
+    if (off == DART_G_TLB_CMD)
+        e->tlb_flushes++;
+}
+
+static void fake_dart_clean_pt(void *ctx, const void *va, size_t len)
+{
+    struct fake_dart_env *e = ctx;
+    (void)va;
+    assert(len == DART_G_PG_SIZE);
+    e->cleans++;
+}
+
+static void test_dart_sep_shadow_guard(void)
+{
+    static const struct dart_guard_ops ops = {
+        .pa_safe = fake_dart_pa_safe,
+        .read_page = fake_dart_read_page,
+        .hw_read32 = fake_dart_hw_read32,
+        .hw_write32 = fake_dart_hw_write32,
+        .clean_pt = fake_dart_clean_pt,
+    };
+
+    struct fake_dart_env *env = calloc(1, sizeof(*env));
+    struct attest_dart_guard *g = calloc(1, sizeof(*g));
+    u64 *sl1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl2_0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl2_1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl2_2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *scratch = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    assert(env && g && sl1 && sl2_0 && sl2_1 && sl2_2 && scratch);
+
+    u64 *sl2_vas[3] = {sl2_0, sl2_1, sl2_2};
+    u64 sl2_pas[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
+
+    /* Pre-seed boot-time TTBR[0] + PARAMS2 with BYPASS advertised in hardware. */
+    env->regs[DART_G_PARAMS2 / 4U] = DART_G_PARAMS2_BYPASS | 0x10U;
+    env->guest_l1[0] = test_mk_pte(FAKE_GUEST_L2A_PA, DART_G_PTE_VALID);
+    env->guest_l2a[0x80] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+    env->regs[DART_G_TTBR_BASE / 4U] = test_mk_ttbr(FAKE_GUEST_L1_PA);
+
+    assert(attest_dart_guard_init(g, true, 0, sl1, FAKE_SHADOW_L1_PA, sl2_vas, sl2_pas, 3,
+                                  DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, &ops, env) == 0);
+
+    /* Init immediately adopts safe boot-time TTBR, switches HW to shadow_l1_pa, flushes TLB. */
+    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+    assert(env->tlb_flushes == 1);
+    assert(attest_dart_guard_translate(g, 0x00200000ULL) == FAKE_SAFE_DATA_PA);
+    assert(attest_dart_guard_translate(g, 0x10000200000ULL) == FAKE_SAFE_DATA_PA);
+    /* Reserved shadow_iova is pinned in HW shadow_l2[0], and refused to guest translation. */
+    u32 sh_l1_idx = (u32)((DART_G_SHADOW_IOVA >> DART_G_L1_SHIFT) & 0x7ffU);
+    u32 sh_l2_idx = (u32)((DART_G_SHADOW_IOVA >> DART_G_PG_SHIFT) & 0x7ffU);
+    assert(sl1[sh_l1_idx] == test_mk_pte(FAKE_SHADOW_L2_0, DART_G_PTE_VALID));
+    assert(sl2_0[sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+    assert(attest_dart_guard_translate(g, DART_G_SHADOW_IOVA) == 0);
+
+    /* PARAMS2 readback clears BYPASS bit while keeping other feature bits. */
+    u64 v = 0;
+    assert(attest_dart_guard_mmio(g, DART_G_PARAMS2, &v, false, 2));
+    assert(v == 0x10U);
+
+    /* Guest TTBR[0] readback returns virtual guest_l1_pa, NEVER EL2's shadow_l1_pa. */
+    assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, false, 2));
+    assert(v == test_mk_ttbr(FAKE_GUEST_L1_PA));
+
+    /* TCR bypass (DART/DAPF/combo), 4-level walk, and remap on ANY dart-sep stream refused. */
+    u32 bad_tcrs[] = {DART_G_TCR_BYPASS_DART, DART_G_TCR_BYPASS_DART | DART_G_TCR_TRANSLATE,
+                      DART_G_TCR_BYPASS_DAPF, DART_G_TCR_FOUR_LEVEL | DART_G_TCR_TRANSLATE,
+                      DART_G_TCR_REMAP_EN | DART_G_TCR_TRANSLATE};
+    for (size_t i = 0; i < sizeof(bad_tcrs) / sizeof(bad_tcrs[0]); i++) {
+        v = bad_tcrs[i];
+        assert(attest_dart_guard_mmio(g, DART_G_TCR_BASE, &v, true, 2));
+        assert(env->regs[DART_G_TCR_BASE / 4U] == 0);
+    }
+    /* Remap on high sibling SID=200 is ALSO refused (covers all 256 T8110 streams). */
+    v = DART_G_TCR_REMAP_EN | DART_G_TCR_TRANSLATE;
+    assert(attest_dart_guard_mmio(g, DART_G_TCR_BASE + 4U * 200U, &v, true, 2));
+    assert(env->regs[(DART_G_TCR_BASE + 4U * 200U) / 4U] == 0);
+    assert(g->blocked_bypass == 3 && g->blocked_remap == 2);
+
+    /* Plain translate enable succeeds. */
+    v = DART_G_TCR_TRANSLATE;
+    assert(attest_dart_guard_mmio(g, DART_G_TCR_BASE, &v, true, 2));
+    assert(env->regs[DART_G_TCR_BASE / 4U] == DART_G_TCR_TRANSLATE);
+
+    /* PROTECT/UNPROTECT/PROTECT_LOCK/DIAG_LOCK and sub-32b/unaligned writes refused. */
+    u32 prot_offs[] = {0x200U, 0x204U, 0x208U, 0x210U};
+    for (size_t i = 0; i < sizeof(prot_offs) / sizeof(prot_offs[0]); i++) {
+        v = 1;
+        assert(attest_dart_guard_mmio(g, prot_offs[i], &v, true, 2));
+        assert(env->regs[prot_offs[i] / 4U] == 0);
+    }
+    v = DART_G_TCR_BYPASS_DART;
+    assert(attest_dart_guard_mmio(g, DART_G_TCR_BASE, &v, true, 0));
+    assert(attest_dart_guard_mmio(g, DART_G_TCR_BASE + 1U, &v, true, 2));
+
+    /* Unsafe TTBR pointing into EL2 RAM refused. */
+    v = test_mk_ttbr(FAKE_EL2_AK_PA);
+    assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, true, 2));
+    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+
+    /* Guest plants: safe PTE + EL2 AK_priv PTE + hostile hijack on DART_G_SHADOW_IOVA. */
+    env->guest_l1[sh_l1_idx] = test_mk_pte(FAKE_GUEST_L2B_PA, DART_G_PTE_VALID);
+    env->guest_l2a[0x81] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
+    env->guest_l2b[sh_l2_idx] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+    env->guest_l2b[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+
+    v = test_mk_ttbr(FAKE_GUEST_L1_PA);
+    assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, true, 2));
+    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+    assert(g->stripped_ptes == 2);
+    /* Safe mappings survive; EL2 AK_priv stripped; shadow_iova stays pinned to EL2 shadow_buf. */
+    assert(attest_dart_guard_translate(g, 0x00200000ULL) == FAKE_SAFE_DATA_PA);
+    assert(attest_dart_guard_translate(g, 0x00204000ULL) == 0);
+    assert(attest_dart_guard_translate(g, (u64)sh_l1_idx << DART_G_L1_SHIFT) == FAKE_SAFE_DATA_PA);
+    assert(sl2_0[sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+    assert(attest_dart_guard_translate(g, DART_G_SHADOW_IOVA) == 0);
+
+    /* Non-SEP stream SID=20: clean table accepted, then L2 mutates to EL2 PA -> TLB_CMD kills it.
+     */
+    env->guest_l1b[0] = test_mk_pte(FAKE_GUEST_L2C_PA, DART_G_PTE_VALID);
+    env->guest_l2c[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
+    v = test_mk_ttbr(FAKE_GUEST_L1B_PA);
+    assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE + 4U * 20U, &v, true, 2));
+    assert(env->regs[(DART_G_TTBR_BASE + 4U * 20U) / 4U] == test_mk_ttbr(FAKE_GUEST_L1B_PA));
+
+    /* Guest now mutates guest_l2c[1] to target EL2 AK_priv and issues TLB_CMD flush. */
+    env->guest_l2c[1] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
+    v = (DART_G_TLB_CMD_OP_ALL << DART_G_TLB_CMD_OP_SHIFT);
+    assert(attest_dart_guard_mmio(g, DART_G_TLB_CMD, &v, true, 2));
+    assert(env->regs[(DART_G_TTBR_BASE + 4U * 20U) / 4U] == 0);
+    assert(!g->guest_ttbr_valid[20]);
+
+    free(scratch);
+    free(sl2_2);
+    free(sl2_1);
+    free(sl2_0);
+    free(sl1);
+    free(g);
+    free(env);
 }
 
 int main(void)
@@ -645,6 +877,7 @@ int main(void)
     test_binding_vector_89();
     test_smccc_lifecycle_and_errors();
     test_sep_mediation_gate();
+    test_dart_sep_shadow_guard();
     printf("attest_monitor_host: all tests passed\n");
     return 0;
 }

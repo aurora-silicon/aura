@@ -23,6 +23,7 @@
 #include "tpm_guest.h"
 #include "adt.h"
 #include "arm_cpu_regs.h"
+#include "attest_dart_guard.h"
 #include "attest_monitor.h"
 #include "attest_sep_gate.h"
 #include "cpu_regs.h"
@@ -168,6 +169,7 @@ static struct {
     u8 *attest_bounce; /* 16 KiB guest-owned coherent bounce page ("AAT1") */
     struct attest_monitor *attest_mon;
     struct attest_sep_gate *sep_gate;
+    struct attest_dart_guard *sep_dart_guard;
     u64 sep_mbox, sep_dart;
     u32 sep_sid;
     bool sep_sid_valid;
@@ -202,6 +204,7 @@ static DECLARE_SPINLOCK(tpmg_con_lock);
 static DECLARE_SPINLOCK(tpmg_psci_lock);
 static DECLARE_SPINLOCK(tpmg_attest_lock);
 static DECLARE_SPINLOCK(tpmg_sep_lock);
+static DECLARE_SPINLOCK(tpmg_dart_lock);
 
 /* ---- breadcrumbs (bring-up builds) ----
  * TPMG_CRUMB_PA=<pa>: a 512-byte record at a fixed physical address inside the carve-out, cleaned
@@ -2450,10 +2453,22 @@ static bool tpmg_sep_pa_safe(u64 pa, u64 size)
 
 static u64 tpmg_sep_dart_translate(u64 iova)
 {
-    if (!tpmg.sep_dart || !tpmg.sep_sid_valid || tpmg.sep_sid >= 16)
+    if (!tpmg.sep_dart || !tpmg.sep_sid_valid || tpmg.sep_sid >= DART_G_MAX_SIDS)
         return 0;
 
-    /* Resolve SEP's actual hardware SID (following T8110 TCR_REMAP if set). */
+    if (tpmg.sep_dart_guard) {
+        /* Lock order: tpmg_sep_lock -> tpmg_dart_lock. Walk EL2's validated shadow tables. */
+        spin_lock(&tpmg_dart_lock);
+        u64 pa = attest_dart_guard_translate(tpmg.sep_dart_guard, iova);
+        if (!pa) {
+            attest_dart_guard_sync_shadow(tpmg.sep_dart_guard);
+            pa = attest_dart_guard_translate(tpmg.sep_dart_guard, iova);
+        }
+        spin_unlock(&tpmg_dart_lock);
+        return pa;
+    }
+
+    /* Fallback when dart-sep shadow guard is inactive (e.g. locked DART). */
     u32 sid = tpmg.sep_sid;
     u32 tcr = read32(tpmg.sep_dart + TPMG_T8110_TCR + 4 * sid);
     if (tcr & TPMG_T8110_TCR_REMAP) {
@@ -2465,10 +2480,10 @@ static u64 tpmg_sep_dart_translate(u64 iova)
         u64 page = iova & ~(SZ_16K - 1);
         return tpmg_sep_pa_safe(page, SZ_16K) ? iova : 0;
     }
+
     u32 ttbr = read32(tpmg.sep_dart + TPMG_T8110_TTBR + 4 * sid);
     if (!(tcr & 1) || !(ttbr & 1))
         return 0;
-
     u64 l1 = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
     if (!tpmg_sep_pa_safe(l1, SZ_16K))
         return 0;
@@ -2547,6 +2562,11 @@ static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
             }
             enum attest_sep_verdict v = attest_sep_gate_mbox_send(tpmg.sep_gate, &msg0);
             if (v == ATTEST_SEP_ALLOW) {
+                /* Clean EL2 shadow buffer to DRAM before SEP DMA reads via shadow_iova. */
+                if (tpmg.sep_shadow) {
+                    dc_cvac_range(tpmg.sep_shadow, SZ_16K);
+                    sysop("dsb sy");
+                }
                 write64(tpmg.sep_mbox + TPMG_A2I_SEND0, msg0);
                 write64(tpmg.sep_mbox + TPMG_A2I_SEND1, msg1);
             } else if (denied_logged++ < 16) {
@@ -2592,12 +2612,67 @@ static bool tpmg_sep_find_sid(int sep_node, int dart_node, u32 *sid_out)
     {
         u32 ph = 0, reg = 0;
         if (ADT_GETPROP(adt, child, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent &&
-            ADT_GETPROP(adt, child, "reg", &reg) == sizeof(reg) && reg < 16) {
+            ADT_GETPROP(adt, child, "reg", &reg) == sizeof(reg) && reg < DART_G_MAX_SIDS) {
             *sid_out = reg;
             return true;
         }
     }
     return false;
+}
+
+static bool tpmg_dart_pa_safe_cb(void *ctx, u64 pa, u64 size)
+{
+    UNUSED(ctx);
+    return tpmg_sep_pa_safe(pa, size);
+}
+
+static bool tpmg_dart_read_page_cb(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT])
+{
+    UNUSED(ctx);
+    if (!tpmg_sep_pa_safe(pa, SZ_16K))
+        return false;
+    sysop("dsb ish");
+    memcpy(dst, (const void *)pa, SZ_16K);
+    return true;
+}
+
+static u32 tpmg_dart_hw_read32_cb(void *ctx, u32 off)
+{
+    u64 base = *(const u64 *)ctx;
+    return read32(base + off);
+}
+
+static void tpmg_dart_hw_write32_cb(void *ctx, u32 off, u32 val)
+{
+    u64 base = *(const u64 *)ctx;
+    write32(base + off, val);
+}
+
+static void tpmg_dart_clean_pt_cb(void *ctx, const void *va, size_t len)
+{
+    UNUSED(ctx);
+    dc_cvac_range((void *)va, len);
+    sysop("dsb sy");
+}
+
+static const struct dart_guard_ops tpmg_dart_ops = {
+    .pa_safe = tpmg_dart_pa_safe_cb,
+    .read_page = tpmg_dart_read_page_cb,
+    .hw_read32 = tpmg_dart_hw_read32_cb,
+    .hw_write32 = tpmg_dart_hw_write32_cb,
+    .clean_pt = tpmg_dart_clean_pt_cb,
+};
+
+static bool tpmg_sep_dart_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    if (!tpmg.sep_dart_guard)
+        return false;
+    u32 off = (u32)(addr - tpmg.sep_dart);
+    spin_lock(&tpmg_dart_lock);
+    bool ok = attest_dart_guard_mmio(tpmg.sep_dart_guard, off, val, write, width);
+    spin_unlock(&tpmg_dart_lock);
+    return ok;
 }
 
 static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
@@ -2629,24 +2704,55 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
         tpmg.sep_gate = NULL;
         return;
     }
+    memset(tpmg.sep_shadow, 0, SZ_16K);
+    dc_cvac_range(tpmg.sep_shadow, SZ_16K);
     tpmg.sep_mbox = sep_pa + TPMG_ASC_MBOX_OFF;
     tpmg.sep_dart = dart_pa;
     tpmg.sep_sid = sid;
     tpmg.sep_sid_valid = true;
 
-    /* shadow_iova=0 until dart-sep MMIO trapping (P3) owns a dedicated EL2 IOVA slot. */
+    /* Initialize SEP gate priv ranges before syncing shadow tables (pa_safe uses sep_gate). */
     attest_sep_gate_init(tpmg.sep_gate, img_base, img_size, 0, tpmg.sep_shadow, SZ_16K,
                          tpmg_sep_read_guest, NULL);
     attest_sep_gate_add_priv_range(tpmg.sep_gate, tpmg.carve_base, TPMG_CARVE_SIZE);
+
+    /* Allocate EL2-owned shadow L1 + 8 L2 tables for unlocked T8110 dart-sep containment. */
+    u64 shadow_iova = 0;
+    bool dart_unlocked = !(read32(dart_pa + DART_G_PROTECT_START) & 1);
+    struct attest_dart_guard *dg = dart_unlocked ? calloc(1, sizeof(*dg)) : NULL;
+    u64 *sl1 = dart_unlocked ? memalign(SZ_16K, SZ_16K) : NULL;
+    u64 *scratch = dart_unlocked ? memalign(SZ_16K, SZ_16K) : NULL;
+    u64 *sl2_vas[8] = {0};
+    u64 sl2_pas[8] = {0};
+    bool sl2_ok = dart_unlocked && dg && sl1 && scratch;
+    for (u32 i = 0; i < 8 && sl2_ok; i++) {
+        sl2_vas[i] = memalign(SZ_16K, SZ_16K);
+        if (!sl2_vas[i])
+            sl2_ok = false;
+        else
+            sl2_pas[i] = (u64)sl2_vas[i];
+    }
+
+    if (sl2_ok &&
+        attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas, 8,
+                               DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow, scratch, &tpmg_dart_ops,
+                               &tpmg.sep_dart) == 0 &&
+        hv_map_hook(tpmg.sep_dart, tpmg_sep_dart_hook, SZ_16K) == 0) {
+        tpmg.sep_dart_guard = dg;
+        shadow_iova = DART_G_SHADOW_IOVA;
+        tpmg.sep_gate->shadow_iova = shadow_iova;
+    } else {
+        printf("TPMG-SEP: dart-sep shadow guard unavailable (%s); keeping shadow_iova=0\n",
+               dart_unlocked ? "init/hook failed" : "DART locked");
+    }
 
     if (hv_map_hook(tpmg.sep_mbox, tpmg_sep_mbox_hook, SZ_16K)) {
         printf("TPMG-SEP: failed to hook SEP mailbox 0x%lx\n", tpmg.sep_mbox);
         tpmg.sep_gate = NULL;
         return;
     }
-    printf("TPMG-SEP: hooked SEP mailbox 0x%lx (dart-sep 0x%lx sid %u), blocking guest "
-           "oska(non-UIK)/osko/osks/EP_BOOT\n",
-           tpmg.sep_mbox, tpmg.sep_dart, tpmg.sep_sid);
+    printf("TPMG-SEP: hooked SEP mailbox 0x%lx + dart-sep 0x%lx (sid %u, shadow_iova=0x%lx)\n",
+           tpmg.sep_mbox, tpmg.sep_dart, tpmg.sep_sid, shadow_iova);
 }
 
 static u64 tpmg_attest_now(void *ctx)

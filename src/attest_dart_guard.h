@@ -1,0 +1,170 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * EL2 T8110 DART DMA containment and dart-sep shadow page-table guard (P3).
+ *
+ * Enforces hardware DMA isolation prerequisites for aurora-platform#89:
+ *
+ * 1. Traps guest MMIO accesses to the T8110 DART control page (0x0000..0x3fff):
+ *    - Masks PARAMS2_BYPASS on reads and refuses TCR writes setting
+ *      BYPASS_DART, BYPASS_DAPF, or FOUR_LEVEL on all 256 streams.
+ *    - Refuses TCR_REMAP_EN on any stream of dart-sep so no sibling stream
+ *      can alias sep_sid.
+ *    - Refuses unaligned or sub-32-bit writes, and refuses guest writes to
+ *      PROTECT / UNPROTECT / PROTECT_LOCK / DIAG_LOCK (0x200..0x210).
+ *    - Refuses guest TTBR writes pointing L1 outside safe guest DRAM
+ *      (blocking EL2 image, EL2 carve-out, and TZ0/TZ2 carveouts).
+ *
+ * 2. Maintains EL2-owned shadow L1 + L2 page tables in unmapped EL2 carve-out
+ *    RAM for dart-sep's hardware stream (sep_sid):
+ *    - Hardware TTBR[sep_sid] ALWAYS points to EL2's private shadow_l1 (never
+ *      to guest-writable RAM), eliminating multi-core guest PTE race attacks.
+ *    - On init, TTBR[sep_sid], and TLB_CMD writes, mirrors only validated safe
+ *      guest PTEs (stripping any PTE overlapping EL2-private RAM, TZ0/TZ2, or
+ *      the EL2-reserved shadow_iova slot) and pins shadow_iova -> sep_shadow_pa
+ *      (EL2-private SKS inbound shadow buffer) inside EL2's shadow L2.
+ *    - Enables true anti-TOCTOU EP_SKS mediation: SEP hardware DMAs inbound SKS
+ *      requests exclusively from EL2-private shadow memory via shadow_iova.
+ */
+
+#ifndef ATTEST_DART_GUARD_H
+#define ATTEST_DART_GUARD_H
+
+#ifdef ATTEST_MONITOR_HOST
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#ifndef AURA_XTEXT
+#define AURA_XTEXT
+#endif
+#else
+#include "types.h"
+#endif
+
+/* T8110 DART register offsets and bit definitions (matching src/dart.c). */
+#define DART_G_PARAMS2          0x0004U
+#define DART_G_PARAMS2_BYPASS   0x00000001U
+#define DART_G_TLB_CMD          0x0080U
+#define DART_G_TLB_CMD_OP_MASK  0x00000700U
+#define DART_G_TLB_CMD_OP_SHIFT 8U
+#define DART_G_TLB_CMD_OP_ALL   0U
+#define DART_G_TLB_CMD_OP_SID   1U
+#define DART_G_TLB_CMD_STREAM   0x000000ffU
+#define DART_G_PROTECT_START    0x0200U /* PROTECT (0x200)..DIAG_LOCK (0x210) */
+#define DART_G_PROTECT_END      0x0214U
+#define DART_G_TCR_BASE         0x1000U
+#define DART_G_TTBR_BASE        0x1400U
+#define DART_G_MAX_SIDS         256U
+
+#define DART_G_TCR_TRANSLATE   0x00000001U /* BIT(0) */
+#define DART_G_TCR_BYPASS_DART 0x00000002U /* BIT(1) */
+#define DART_G_TCR_BYPASS_DAPF 0x00000004U /* BIT(2) */
+#define DART_G_TCR_FOUR_LEVEL  0x00000008U /* BIT(3) */
+#define DART_G_TCR_REMAP_EN    0x00000080U /* BIT(7) */
+
+#define DART_G_TTBR_VALID 0x00000001U
+#define DART_G_PTE_VALID  0x0000000000000001ULL
+/* T8110/Gen3 valid leaf PTE flags: SP_START=0, SP_END=0xfff (bits 51:40), VALID (bit 0). */
+#define DART_G_PTE_LEAF_FLAGS ((0xfffULL << 40) | DART_G_PTE_VALID)
+
+#define DART_G_PG_SHIFT  14U
+#define DART_G_PG_SIZE   (1ULL << DART_G_PG_SHIFT) /* 16 KiB */
+#define DART_G_L1_SHIFT  25U                       /* 32 MiB per L1 slot */
+#define DART_G_PTE_COUNT 2048U                     /* 16 KiB / 8 B */
+#define DART_G_LOW_MASK  ((1ULL << 36) - 1ULL)     /* 36-bit two-level T8110 DVA */
+
+/*
+ * Reserved EL2-only IOVA slot for dart-sep SKS inbound shadow buffer: top 16 KiB
+ * of the 1 GiB window (strictly above typical apple,dma-range size 0x3ff00000).
+ */
+#define DART_G_SHADOW_IOVA 0x3fffc000ULL
+
+/* Number of EL2-owned shadow L2 pages in the pool (covers up to 512 MiB of SEP IOVA space). */
+#define DART_G_SHADOW_L2_POOL 16U
+
+/* Checks whether [pa, pa + size) is safe guest DRAM (not EL2 image, carve-out, or TZ). */
+typedef bool (*dart_guard_pa_safe_fn)(void *ctx, u64 pa, u64 size);
+/* Reads a 16 KiB guest page at physical address pa into EL2 dst. */
+typedef bool (*dart_guard_read_page_fn)(void *ctx, u64 pa, u64 dst[DART_G_PTE_COUNT]);
+/* Performs a real 32-bit MMIO read/write on the underlying DART hardware. */
+typedef u32 (*dart_guard_hw_read32_fn)(void *ctx, u32 off);
+typedef void (*dart_guard_hw_write32_fn)(void *ctx, u32 off, u32 val);
+/* Cleans EL2 shadow page table memory to PoC so hardware DART sees updated PTEs. */
+typedef void (*dart_guard_clean_pt_fn)(void *ctx, const void *va, size_t len);
+
+struct dart_guard_ops {
+    dart_guard_pa_safe_fn pa_safe;
+    dart_guard_read_page_fn read_page;
+    dart_guard_hw_read32_fn hw_read32;
+    dart_guard_hw_write32_fn hw_write32;
+    dart_guard_clean_pt_fn clean_pt;
+};
+
+struct attest_dart_guard {
+    bool is_sep_dart;
+    u32 sep_sid;
+
+    /* EL2-owned shadow L1 + L2 pool (in unmapped EL2 carve-out; NULL for audit-only DARTs). */
+    u64 *shadow_l1;
+    u64 shadow_l1_pa;
+    u64 *shadow_l2[DART_G_SHADOW_L2_POOL];
+    u64 shadow_l2_pa[DART_G_SHADOW_L2_POOL];
+    u32 shadow_l2_count;
+
+    /* Pinned EL2-private SKS shadow buffer mapping (is_sep_dart only). */
+    u64 shadow_iova;
+    u64 shadow_buf_pa;
+
+    /* Guest's programmed L1 PAs per stream (kept in EL2; HW gets shadow_l1_pa for sep_sid). */
+    u64 guest_l1_pa[DART_G_MAX_SIDS];
+    bool guest_ttbr_valid[DART_G_MAX_SIDS];
+    u32 shadow_ttbr_val;
+
+    /* Scratch page in EL2 carve-out for reading guest L1/L2 without stack blowup. */
+    u64 *scratch_page;
+
+    const struct dart_guard_ops *ops;
+    void *ops_ctx;
+
+    /* Telemetry counters. */
+    u64 blocked_bypass;
+    u64 blocked_remap;
+    u64 blocked_bad_ttbr;
+    u64 stripped_ptes;
+    u64 shadow_syncs;
+};
+
+/*
+ * Initializes a T8110 DART guard. For dart-sep, adopts any pre-existing safe
+ * hardware TTBR[sep_sid], builds EL2's shadow L1/L2 with pinned shadow_iova,
+ * installs shadow_l1_pa into HW TTBR[sep_sid], and invalidates sep_sid TLB.
+ */
+int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
+                           u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
+                           const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
+                           u64 shadow_buf_pa, u64 *scratch_page, const struct dart_guard_ops *ops,
+                           void *ops_ctx);
+
+/*
+ * Synchronizes EL2's shadow L1/L2 for sep_sid from guest_l1_pa[sep_sid],
+ * stripping any PTE targeting unsafe PA or shadow_iova, and pinning
+ * shadow_iova -> shadow_buf_pa. Returns 0 on success, -1 on failure.
+ */
+int attest_dart_guard_sync_shadow(struct attest_dart_guard *g);
+
+/*
+ * Translates a guest SEP IOVA through EL2's validated shadow L1/L2 tables.
+ * Refuses the EL2-reserved shadow_iova slot and returns 0 if unmapped or unsafe.
+ */
+u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova);
+
+/*
+ * Handles one trapped guest MMIO access to a guarded T8110 DART control page.
+ * Returns true if handled (either forwarded safely or refused fail-closed).
+ */
+bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool write, int width);
+
+#endif

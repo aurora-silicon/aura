@@ -261,7 +261,12 @@ AURA_XTEXT enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_g
                 if ((gate->shadow_iova & 0xfffULL) != 0 ||
                     (gate->shadow_iova >> 12) > 0xffffffffULL)
                     return ATTEST_SEP_DENY_BOUNDS;
-                u64 shadow_field = gate->shadow_iova >> 12;
+                /* Preserve Apple Silicon fabric alias bits (>= bit 36, e.g. 0x100_0000_0000 on
+                 * M4) from the guest window when shadow_iova is a low 36-bit DART DVA. */
+                u64 wire_shadow = gate->shadow_iova;
+                if ((wire_shadow & ~((1ULL << 36) - 1ULL)) == 0)
+                    wire_shadow |= gate->guest_sks_in_iova & ~((1ULL << 36) - 1ULL);
+                u64 shadow_field = wire_shadow >> 12;
                 *msg0_inout = (msg0 & 0xffffffffULL) | (shadow_field << 32);
             }
             return ATTEST_SEP_ALLOW;
