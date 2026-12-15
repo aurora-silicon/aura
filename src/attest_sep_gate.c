@@ -389,6 +389,15 @@ enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_gate *gate, 
                 gate->blocked_malformed++;
             return v;
         }
+        if (!gate->guest_sks_bag_seen) {
+            u32 env = sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 16);
+            if (env == 2U || env == 3U) {
+                gate->guest_sks_keybag_handle =
+                    sep_get_le32(gate->shadow_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 12);
+                gate->guest_sks_envelope_ver = env;
+                gate->guest_sks_bag_seen = true;
+            }
+        }
     }
 
     gate->allowed_sks_ops++;

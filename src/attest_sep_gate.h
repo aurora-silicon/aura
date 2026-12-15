@@ -143,6 +143,11 @@ struct attest_sep_gate {
     u32 guest_sks_out_size;
     u32 guest_sks_in_flight;
 
+    /* Passively observed from the first allowed guest PERFORM_OP (0x22) image. */
+    u32 guest_sks_keybag_handle;
+    u32 guest_sks_envelope_ver;
+    bool guest_sks_bag_seen;
+
     /* Interleaved guest RX FIFO ring populated while EL2 awaits its own SEP replies. */
     struct attest_sep_msg guest_rx[ATTEST_SEP_GUEST_RX_CAP];
     u8 guest_rx_head;

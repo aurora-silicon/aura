@@ -57,6 +57,7 @@ struct attest_engine {
     /* EL2-owned SKS identity keybag handle + ref-key blob for oska(9,2). */
     bool sep_ready;
     u32 sks_keybag_handle;
+    u32 sks_envelope_ver;
     const u8 *el2_refkey;
     size_t el2_refkey_len;
 
@@ -101,6 +102,22 @@ int attest_engine_read_pcrs(struct attest_engine *eng, u8 pcrs_out[ATTEST_PCR_CO
 int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN],
                         const u8 expected_pcr_digest[32], u8 *tpms_out, u32 tpms_cap,
                         u32 *tpms_len_out, u8 *sig_out, u32 sig_cap, u32 *sig_len_out);
+
+/*
+ * Builds a canonical key-sorted SKS V1 PERFORM_OP OOL image for ephemeral EL2 ref-key creation
+ * ("o"="oc", "bc"=9, "kt"=5 for envelope v2 Variant5 or "kt"=4 for envelope v3 Sepos13) matching
+ * drivers/soc/apple/refkey.rs.
+ */
+int attest_engine_build_create_refkey_ool(u32 keybag_handle, u32 envelope_ver, u8 *ool_out,
+                                          size_t ool_cap, size_t *ool_len_out);
+
+/*
+ * Provisions an EL2-owned ephemeral SEP ref-key via sep_oska_exec() into caller-supplied EL2 RAM
+ * (refkey_buf), validates that the returned blob is a single canonical DER SET (0x31), and arms
+ * eng->sep_ready on success. Fails closed and wipes refkey_buf on any error.
+ */
+int attest_engine_provision_refkey(struct attest_engine *eng, u32 keybag_handle, u32 envelope_ver,
+                                   u8 *refkey_buf, size_t refkey_cap);
 
 /*
  * Builds a canonical key-sorted SKS V1 PERFORM_OP OOL image for oska(DAK=9, gen=2) matching

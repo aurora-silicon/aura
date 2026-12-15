@@ -573,13 +573,104 @@ static bool der_single_tlv_exact(const u8 *buf, size_t len)
 #define ATTEST_SKS_HDR_TRAILER_OFF 0x4cU /* 4 + 0x48 (OFF_TRAILER) */
 #define ATTEST_SKS_HDR_DIGEST_HEAD (ATTEST_SKS_HDR_TRAILER_OFF - ATTEST_SKS_HDR_DIGEST_FROM)
 
-int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t refkey_len,
-                                     const u8 binding_d[32], u8 *ool_out, size_t ool_cap,
-                                     size_t *ool_len_out)
+static int sks_seal_perform_op_ool(u32 keybag_handle, u32 envelope_ver, size_t der_total,
+                                   u8 *ool_out, size_t ool_total, size_t *ool_len_out)
+{
+    wr_le32(ool_out + 0, ATTEST_SKS_IMAGE_HEADER_SIZE);
+    wr_le32(ool_out + ATTEST_SKS_IMAGE_OFF_VERSION, 1U);
+    u8 *body = ool_out + ATTEST_SKS_IMAGE_HEADER_WIRE;
+    wr_le32(body + 0, 0U); /* variant */
+    wr_le64(body + 4, ATTEST_SKS_CLIENT_ID);
+    wr_le32(body + 12, keybag_handle);
+    wr_le32(body + 16, envelope_ver);
+    wr_le32(body + 20, (u32)der_total);
+
+    /* Compute V1 SKS image digest: first 16 bytes of SHA-256(hdr[0x10..0x48] || body) in-place
+     * by temporarily shifting the 56-byte head across the 8-byte zero trailer (zero extra RAM). */
+    u8 hdr_digest[32];
+    memmove(ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8, ool_out + ATTEST_SKS_HDR_DIGEST_FROM,
+            ATTEST_SKS_HDR_DIGEST_HEAD);
+    eng_sha256(ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8,
+               ool_total - (ATTEST_SKS_HDR_DIGEST_FROM + 8), hdr_digest);
+    memmove(ool_out + ATTEST_SKS_HDR_DIGEST_FROM, ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8,
+            ATTEST_SKS_HDR_DIGEST_HEAD);
+    memset(ool_out + ATTEST_SKS_HDR_TRAILER_OFF, 0, 8);
+    memcpy(ool_out + 4, hdr_digest, 16);
+
+    *ool_len_out = ool_total;
+    return 0;
+}
+
+int attest_engine_build_create_refkey_ool(u32 keybag_handle, u32 envelope_ver, u8 *ool_out,
+                                          size_t ool_cap, size_t *ool_len_out)
+{
+    if (!ool_out || !ool_len_out || (envelope_ver != 2U && envelope_ver != 3U))
+        return -1;
+
+    static const u8 op_oc[2] = {'o', 'c'};
+    static const u8 val_bc[1] = {9U};
+    u8 val_kt[1] = {(u8)(envelope_ver == 3U ? 4U : 5U)};
+
+    /* Canonical lexicographical order matching drivers/soc/apple/refkey.rs: "bc", "kt", "o". */
+    const size_t set_inner = 9U + 9U + 9U;
+    const size_t der_total = 2U + set_inner;
+    const size_t pad = ((size_t)0 - der_total) & 3U;
+    const size_t ool_total =
+        ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN + der_total + pad;
+    if (ool_total > ool_cap)
+        return -1;
+
+    memset(ool_out, 0, ool_total);
+    u8 *der = ool_out + ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN;
+    size_t pos = 0;
+    der[pos++] = 0x31; /* SET */
+    pos += der_wr_len(der + pos, set_inner);
+    pos += der_wr_kv_pair(der + pos, "bc", 0x02, val_bc, sizeof(val_bc));
+    pos += der_wr_kv_pair(der + pos, "kt", 0x02, val_kt, sizeof(val_kt));
+    pos += der_wr_kv_pair(der + pos, "o", 0x0c, op_oc, sizeof(op_oc));
+    if (pos != der_total)
+        return -1;
+
+    return sks_seal_perform_op_ool(keybag_handle, envelope_ver, der_total, ool_out, ool_total,
+                                   ool_len_out);
+}
+
+int attest_engine_provision_refkey(struct attest_engine *eng, u32 keybag_handle, u32 envelope_ver,
+                                   u8 *refkey_buf, size_t refkey_cap)
+{
+    if (!eng || !eng->ops || !eng->ops->sep_oska_exec || !refkey_buf || refkey_cap < 2U)
+        return -1;
+
+    u8 ool[160];
+    size_t ool_len = 0;
+    if (attest_engine_build_create_refkey_ool(keybag_handle, envelope_ver, ool, sizeof(ool),
+                                              &ool_len) != 0)
+        return -1;
+
+    size_t cap = refkey_cap > 2048U ? 2048U : refkey_cap;
+    size_t rk_len = 0;
+    int rc = eng->ops->sep_oska_exec(eng->ops_ctx, ool, ool_len, refkey_buf, cap, &rk_len);
+    attest_memzero_explicit(ool, sizeof(ool));
+    if (rc != 0 || rk_len < 2U || rk_len > cap || refkey_buf[0] != 0x31U ||
+        !der_single_tlv_exact(refkey_buf, rk_len)) {
+        attest_memzero_explicit(refkey_buf, refkey_cap);
+        return -1;
+    }
+
+    eng->sks_envelope_ver = envelope_ver;
+    attest_engine_set_sep_key(eng, keybag_handle, refkey_buf, rk_len);
+    return 0;
+}
+
+static int build_oska_dak_ool_env(u32 keybag_handle, u32 envelope_ver, const u8 *refkey,
+                                  size_t refkey_len, const u8 binding_d[32], u8 *ool_out,
+                                  size_t ool_cap, size_t *ool_len_out)
 {
     if (!refkey || refkey_len < 2 || refkey_len > 2048 ||
         !der_single_tlv_exact(refkey, refkey_len) || !binding_d || !ool_out || !ool_len_out)
         return -1;
+    if (envelope_ver == 0)
+        envelope_ver = ATTEST_SKS_REFKEY_ENVELOPE;
 
     /* Compute exact inner DER length for keys in strict lexicographical order matching
      * drivers/soc/apple/{der,refkey}.rs: "o", "rk" (raw DER), "salt", "skg", "skt". */
@@ -602,16 +693,7 @@ int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t
         return -1;
 
     memset(ool_out, 0, ool_total);
-    wr_le32(ool_out + 0, ATTEST_SKS_IMAGE_HEADER_SIZE);
-    wr_le32(ool_out + ATTEST_SKS_IMAGE_OFF_VERSION, 1U);
-    u8 *body = ool_out + ATTEST_SKS_IMAGE_HEADER_WIRE;
-    wr_le32(body + 0, 0U); /* variant */
-    wr_le64(body + 4, ATTEST_SKS_CLIENT_ID);
-    wr_le32(body + 12, keybag_handle);
-    wr_le32(body + 16, ATTEST_SKS_REFKEY_ENVELOPE);
-    wr_le32(body + 20, (u32)der_total);
-
-    u8 *der = body + ATTEST_SKS_PERFORM_FIXED_LEN;
+    u8 *der = ool_out + ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN;
     size_t pos = 0;
     der[pos++] = 0x31; /* SET */
     pos += der_wr_len(der + pos, set_inner);
@@ -623,20 +705,16 @@ int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t
     if (pos != der_total)
         return -1;
 
-    /* Compute V1 SKS image digest: first 16 bytes of SHA-256(hdr[0x10..0x48] || body) in-place
-     * by temporarily shifting the 56-byte head across the 8-byte zero trailer (zero extra RAM). */
-    u8 hdr_digest[32];
-    memmove(ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8, ool_out + ATTEST_SKS_HDR_DIGEST_FROM,
-            ATTEST_SKS_HDR_DIGEST_HEAD);
-    eng_sha256(ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8,
-               ool_total - (ATTEST_SKS_HDR_DIGEST_FROM + 8), hdr_digest);
-    memmove(ool_out + ATTEST_SKS_HDR_DIGEST_FROM, ool_out + ATTEST_SKS_HDR_DIGEST_FROM + 8,
-            ATTEST_SKS_HDR_DIGEST_HEAD);
-    memset(ool_out + ATTEST_SKS_HDR_TRAILER_OFF, 0, 8);
-    memcpy(ool_out + 4, hdr_digest, 16);
+    return sks_seal_perform_op_ool(keybag_handle, envelope_ver, der_total, ool_out, ool_total,
+                                   ool_len_out);
+}
 
-    *ool_len_out = ool_total;
-    return 0;
+int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t refkey_len,
+                                     const u8 binding_d[32], u8 *ool_out, size_t ool_cap,
+                                     size_t *ool_len_out)
+{
+    return build_oska_dak_ool_env(keybag_handle, ATTEST_SKS_REFKEY_ENVELOPE, refkey, refkey_len,
+                                  binding_d, ool_out, ool_cap, ool_len_out);
 }
 
 int attest_engine_parse_sks_reply(const u8 *img, size_t img_len, const u8 **blob_out,
@@ -716,9 +794,8 @@ s64 attest_engine_run(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN
     }
 
     size_t ool_len = 0;
-    if (attest_engine_build_oska_dak_ool(eng->sks_keybag_handle, eng->el2_refkey,
-                                         eng->el2_refkey_len, binding_d, ool_buf, ool_cap,
-                                         &ool_len) != 0)
+    if (build_oska_dak_ool_env(eng->sks_keybag_handle, eng->sks_envelope_ver, eng->el2_refkey,
+                               eng->el2_refkey_len, binding_d, ool_buf, ool_cap, &ool_len) != 0)
         return ATTEST_ST_INTERNAL;
 
     size_t dev_len = 0;

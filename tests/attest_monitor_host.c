@@ -684,6 +684,8 @@ struct mock_sep_hw {
     bool inject_sks_err;
     bool drop_sks_reply;
     bool inject_interleaved;
+    bool reply_as_refkey;
+    bool inject_bad_refkey;
     u8 *shadow_out_buf;
 };
 
@@ -765,13 +767,24 @@ static void mock_sep_hw_write64(void *ctx, u32 off, u64 val)
 
         /* Write a valid SKS reply image into EL2 shadow_out_buf (verify M4 fabric alias!). */
         assert(h->cur_out_iova == 0x1003fff8000ULL);
-        u32 rsp_len = ATTEST_SKS_IMAGE_HEADER_WIRE + 8U + 16U;
+        u32 payload_len = h->reply_as_refkey ? 6U : 16U;
+        u32 rsp_len = ATTEST_SKS_IMAGE_HEADER_WIRE + 8U + payload_len;
         memset(h->shadow_out_buf, 0, rsp_len);
         h->shadow_out_buf[0] = ATTEST_SKS_IMAGE_HEADER_SIZE;
-        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 4] = 16U;
-        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 8] = 0x30U;
-        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 9] = 0x0eU;
-        memset(h->shadow_out_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 10, 0x7c, 14);
+        h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 4] = (u8)payload_len;
+        if (h->reply_as_refkey) {
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 8] =
+                h->inject_bad_refkey ? 0x30U : 0x31U;
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 9] = 0x04U;
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 10] = 0x05U;
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 11] = 0x00U;
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 12] = 0x05U;
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 13] = 0x00U;
+        } else {
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 8] = 0x30U;
+            h->shadow_out_buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 9] = 0x0eU;
+            memset(h->shadow_out_buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 10, 0x7c, 14);
+        }
 
         u8 status = h->inject_sks_err ? 5U : 0U;
         u64 rsp0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
@@ -1796,12 +1809,199 @@ static void test_attest_engine_e2e_89(void)
     free(bundle);
 }
 
+struct mock_live_sep_ctx {
+    struct attest_sep_gate *gate;
+    struct mock_sep_hw *hw;
+    const struct attest_sep_hw_ops *hw_ops;
+    struct fake_tpm_sep_env *tpm_env;
+};
+
+static int mock_live_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, u8 *rsp_out,
+                              size_t rsp_cap, size_t *rsp_len_out)
+{
+    struct mock_live_sep_ctx *c = ctx;
+    return mock_tpm_exec(c->tpm_env, locality, cmd, cmd_len, rsp_out, rsp_cap, rsp_len_out);
+}
+
+static int mock_live_sep_exec(void *ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,
+                              size_t dev_cap, size_t *dev_len_out)
+{
+    struct mock_live_sep_ctx *c = ctx;
+    /* Inspect whether EL2 sent "oc" or "oska" to switch mock SEP reply framing cleanly. */
+    const u8 mk_oc[6] = {0x0c, 0x01, 'o', 0x0c, 0x02, 'o'};
+    bool is_oc = false;
+    for (size_t i = ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN;
+         i + sizeof(mk_oc) + 1 <= ool_len; i++) {
+        if (memcmp(ool_in + i, mk_oc, sizeof(mk_oc)) == 0 && ool_in[i + sizeof(mk_oc)] == 'c')
+            is_oc = true;
+    }
+    c->hw->reply_as_refkey = is_oc;
+    return attest_sep_channel_oska_exec(c->gate, c->hw_ops, c->hw, ool_in, ool_len, dev_out,
+                                        dev_cap, dev_len_out);
+}
+
+static void test_sep_el2_refkey_provision_and_attest(void)
+{
+    /* 1. Verify canonical SKS V1 "oc" OOL builder for Variant5 (env=2 -> kt=5) & Sepos13 (env=3 ->
+     * kt=4). */
+    u8 ool[160];
+    size_t ool_len = 0;
+    assert(attest_engine_build_create_refkey_ool(0x1001U, 2U, ool, sizeof(ool), &ool_len) == 0);
+    assert(ool_len == ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN + 32U);
+    /* Verify V1 16-byte truncated SHA-256 header digest over hdr[0x10..0x48] || body. */
+    u8 preimage[160];
+    memcpy(preimage, ool + 0x14, 0x38);
+    memcpy(preimage + 0x38, ool + 0x54, ool_len - 0x54);
+    u8 digest[32];
+    sha256(preimage, 0x38 + (ool_len - 0x54), digest);
+    assert(memcmp(ool + 4, digest, 16) == 0);
+    /* Verify canonical DER SET { bc=9, kt=5, o="oc" } exact bytes. */
+    static const u8 want_v5[29] = {
+        0x31, 0x1b, 0x30, 0x07, 0x0c, 0x02, 'b',  'c',  0x02, 0x01, 0x09, 0x30, 0x07, 0x0c, 0x02,
+        'k',  't',  0x02, 0x01, 0x05, 0x30, 0x07, 0x0c, 0x01, 'o',  0x0c, 0x02, 'o',  'c',
+    };
+    assert(memcmp(ool + ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN, want_v5,
+                  sizeof(want_v5)) == 0);
+
+    /* Sepos13 (env=3 -> kt=4). */
+    assert(attest_engine_build_create_refkey_ool(0xfffcU, 3U, ool, sizeof(ool), &ool_len) == 0);
+    assert(ool[ATTEST_SKS_IMAGE_HEADER_WIRE + 16] == 3U);
+    assert(ool[ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN + 19] == 4U);
+
+    /* Reject unsupported envelopes and undersized buffer. */
+    assert(attest_engine_build_create_refkey_ool(0x1001U, 0U, ool, sizeof(ool), &ool_len) != 0);
+    assert(attest_engine_build_create_refkey_ool(0x1001U, 1U, ool, sizeof(ool), &ool_len) != 0);
+    assert(attest_engine_build_create_refkey_ool(0x1001U, 4U, ool, sizeof(ool), &ool_len) != 0);
+    assert(attest_engine_build_create_refkey_ool(0x1001U, 2U, ool, 100U, &ool_len) != 0);
+
+    /* 2. Passive keybag/envelope latch from allowed guest PERFORM_OP + live EL2 refkey provision ->
+     * attest_engine_run() over attest_sep_channel_oska_exec(). */
+    struct mock_guest_mem *gm = calloc(1, sizeof(*gm));
+    u8 *sh_in = calloc(1, 16384);
+    u8 *sh_out = calloc(1, 16384);
+    u8 *bundle = calloc(1, ATTEST_BUNDLE_MAX);
+    assert(gm && sh_in && sh_out && bundle);
+    gm->base_iova = 0x10000200000ULL;
+    gm->size = sizeof(gm->buf);
+
+    struct attest_sep_gate gate;
+    attest_sep_gate_init(&gate, 0x800000000ULL, 0x400000ULL, DART_G_SHADOW_IOVA, sh_in, 16384,
+                         mock_read_guest, gm);
+    gate.shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    gate.shadow_out_buf = sh_out;
+    gate.shadow_out_cap = 16384;
+
+    u64 m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_SIZE << 16) |
+            ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (16384ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000200000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_SIZE << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (8192ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000240000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+
+    /* Guest sends an allowed SKS PERFORM_OP ("osgn") with keybag_handle=0x1001, envelope=2. */
+    assert(!gate.guest_sks_bag_seen);
+    u8 guest_der[128];
+    size_t dlen = build_der_dict("osgn", false, 0, false, 0, guest_der);
+    size_t ilen = build_sks_perform_img(guest_der, dlen, gm->buf, sizeof(gm->buf));
+    gm->buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 12] = 0x01;
+    gm->buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 13] = 0x10;
+    gm->buf[ATTEST_SKS_IMAGE_HEADER_WIRE + 16] = 2U;
+    u64 gmsg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 0x60U, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &gmsg) == ATTEST_SEP_ALLOW);
+    assert(gate.guest_sks_bag_seen && gate.guest_sks_keybag_handle == 0x1001U &&
+           gate.guest_sks_envelope_ver == 2U);
+    /* Guest drains its own SKS reply so guest_sks_in_flight returns to 0. */
+    struct mock_sep_hw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.cur_out_iova = 0x10000240000ULL;
+    hw.cur_out_size = 8192U;
+    hw.shadow_out_buf = sh_out;
+    static const struct attest_sep_hw_ops hw_ops = {
+        .read32 = mock_sep_hw_read32,
+        .read64 = mock_sep_hw_read64,
+        .write64 = mock_sep_hw_write64,
+        .max_polls = 64,
+    };
+    mock_sep_hw_push_rx(&hw,
+                        (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                            ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                            (0x60ULL << 16),
+                        0);
+    u64 rxv[2] = {0, 0};
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rxv, 4, &hw_ops, &hw));
+    assert(gate.guest_sks_in_flight == 0);
+
+    static const u32 idxs[ATTEST_PCR_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14};
+    struct fake_tpm_sep_env tpm_env;
+    memset(&tpm_env, 0, sizeof(tpm_env));
+    tpm_env.pcr_counter = 7;
+    for (u32 i = 0; i < ATTEST_PCR_COUNT; i++)
+        memset(tpm_env.pcrs[i], (int)idxs[i], 32);
+
+    struct mock_live_sep_ctx lctx = {
+        .gate = &gate,
+        .hw = &hw,
+        .hw_ops = &hw_ops,
+        .tpm_env = &tpm_env,
+    };
+    static const struct attest_engine_ops lops = {
+        .tpm_exec = mock_live_tpm_exec,
+        .sep_oska_exec = mock_live_sep_exec,
+    };
+    struct attest_engine eng;
+    assert(attest_engine_init(&eng, &lops, &lctx, true) == 0);
+    assert(!eng.sep_ready);
+
+    /* Non-SET (0x30) ref-key reply fails closed and wipes EL2 refkey_buf. */
+    u8 el2_rk[64];
+    memset(el2_rk, 0xaa, sizeof(el2_rk));
+    hw.inject_bad_refkey = true;
+    assert(attest_engine_provision_refkey(&eng, gate.guest_sks_keybag_handle,
+                                          gate.guest_sks_envelope_ver, el2_rk,
+                                          sizeof(el2_rk)) != 0);
+    assert(!eng.sep_ready);
+    for (size_t i = 0; i < sizeof(el2_rk); i++)
+        assert(el2_rk[i] == 0);
+    hw.inject_bad_refkey = false;
+
+    /* Valid DER SET ref-key reply provisions EL2 ref-key and enables full #89 attest_engine_run().
+     */
+    hw.inject_interleaved = true;
+    assert(attest_engine_provision_refkey(&eng, gate.guest_sks_keybag_handle,
+                                          gate.guest_sks_envelope_ver, el2_rk,
+                                          sizeof(el2_rk)) == 0);
+    assert(eng.sep_ready && eng.el2_refkey == el2_rk && eng.el2_refkey_len == 6U &&
+           eng.sks_envelope_ver == 2U);
+    assert(gate.guest_rx_count == 2); /* interleaved Touch ID + HWRNG preserved */
+
+    u8 nonce[32];
+    for (u32 i = 0; i < 32; i++)
+        nonce[i] = (u8)i;
+    u32 blen = 0;
+    assert(attest_engine_run(&eng, nonce, bundle, ATTEST_BUNDLE_MAX, &blen) == ATTEST_ST_OK);
+    assert(attest_monitor_validate_bundle(bundle, blen) == 0);
+    assert(hw.cur_out_iova == 0x10000240000ULL && hw.cur_out_size == 8192U);
+    assert(gate.guest_rx_count == 4);
+
+    free(bundle);
+    free(sh_out);
+    free(sh_in);
+    free(gm);
+}
+
 int main(void)
 {
     test_binding_vector_89();
     test_smccc_lifecycle_and_errors();
     test_sep_mediation_gate();
     test_sep_el2_channel_and_demux();
+    test_sep_el2_refkey_provision_and_attest();
     test_dart_sep_shadow_guard();
     test_platform_dma_guards();
     test_attest_engine_e2e_89();
