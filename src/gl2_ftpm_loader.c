@@ -14,6 +14,7 @@
 #include "gl2_ftpm_sha256.h"
 
 #include "cpu_regs.h"
+#include "ctxr_exec.h"
 #include "heapblock.h"
 #include "memory.h"
 #include "soc.h"
@@ -35,7 +36,15 @@ extern const char *const aura_version;
 
 static bool cpu_supports_gl2_ftpm(void)
 {
-	if (!in_el2() || !supports_gxf())
+	if (!in_el2())
+		return false;
+
+	/*
+	 * Check hardware GXF support directly rather than supports_gxf():
+	 * Aura does not enable mmu_sprr for its own boot MMU on M4/M5, even
+	 * though Linux enables Apple SPRR and GXF on those cores.
+	 */
+	if (!(mrs(AIDR_EL1) & AIDR_EL1_GXF))
 		return false;
 
 	/* Skip CPUs with FEAT_S1PIE, where Linux does not use Apple SPRR. */
@@ -236,8 +245,28 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		return -1;
 	}
 
-	u8 *base = heapblock_alloc_aligned(GL2_FTPM_TOTAL_SIZE, SZ_16K);
-	u64 phys = (u64)(uintptr_t)base;
+	u8 *base = NULL;
+	u64 phys = 0;
+	u64 ctxr_base = 0, ctxr_size = 0;
+
+	/*
+	 * On CTXR-confined Macs (M4/M5), secondary CPUs can only fetch
+	 * privileged instructions inside CTXR_D, and Linux's
+	 * execmem_confine_arch_verify() verifies every PTE_PXN=0 mapping lies
+	 * inside aurora,ctxr-exec-window. Place the 336 KiB no-map carveout
+	 * 8 MiB below the top of the OS exec window (leaving the top 8 MiB for
+	 * U-Boot relocation and the lower window for Linux); Linux's
+	 * ctxr_snapshot_free() automatically excludes no-map reserved-memory
+	 * from the executable pool.
+	 */
+	if (ctxr_exec_window(&ctxr_base, &ctxr_size) &&
+	    ctxr_size >= (64ULL * SZ_1M)) {
+		phys = ctxr_base + ctxr_size - (8ULL * SZ_1M);
+		base = (u8 *)(uintptr_t)phys;
+	} else {
+		base = heapblock_alloc_aligned(GL2_FTPM_TOTAL_SIZE, SZ_16K);
+		phys = (u64)(uintptr_t)base;
+	}
 
 	memset(base, 0, GL2_FTPM_TOTAL_SIZE);
 	memcpy(base + GL2_FTPM_CODE_OFF, gl2_ftpm_blob_start, blob_size);
