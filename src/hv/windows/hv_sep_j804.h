@@ -79,7 +79,7 @@ struct j804_mesa_handoff {
     u32 sid0_tcr_after;
     u32 sid0_ttbr_after;
     u32 dart_enable_after;
-    u32 reserved;
+    u32 board_tag; /* 4 lowercase ASCII bytes from ADT target-type (e.g. "j815"), 0 = j804 */
 };
 
 typedef bool (*j804_sep_block_read_fn)(void *opaque, u64 lba, u32 count, void *buf);

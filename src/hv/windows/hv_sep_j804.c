@@ -1048,6 +1048,28 @@ int hv_sep_j804_prepare(void)
     h->arena_size = HV_MESA_ARENA_SIZE;
     h->spi_clk_hz = 24000000U;
 
+    /* Encode 4-char lowercase board tag from ADT /target-type (e.g. "J815AP" -> "j815"). */
+    {
+        u32 tlen = 0;
+        const char *tt = adt_getprop(adt, 0, "target-type", &tlen);
+        if (tt && tlen >= 4) {
+            u32 tag = 0;
+            bool ok = true;
+            for (u32 i = 0; i < 4; i++) {
+                char c = tt[i];
+                if (c >= 'A' && c <= 'Z')
+                    c = (char)(c - 'A' + 'a');
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
+                    ok = false;
+                    break;
+                }
+                tag |= ((u32)(u8)c) << (8U * i);
+            }
+            if (ok)
+                h->board_tag = tag;
+        }
+    }
+
     /* Copy lpol and ibot manifests into the 64 KiB RO handoff region. */
     u32 off = 0x1000U;
     memcpy(sep_handoff_buf + off, (const void *)lpol[0], lpol[1]);
