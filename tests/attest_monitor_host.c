@@ -1059,6 +1059,18 @@ struct fake_tpm_sep_env {
     u8 pcrs[ATTEST_PCR_COUNT][32];
     u32 pcr_counter;
     bool bump_pcr_mid_read;
+    /* TPM2_Quote retry/error injection knobs */
+    u32 quote_calls;
+    u32 quote_retry_remaining;
+    bool quote_inject_error;
+    u16 quote_err_tag;
+    u32 quote_err_hdr_len;
+    size_t quote_err_wire_len;
+    u32 quote_err_rc;
+    int quote_fail_transport_on_call;
+    bool quote_corrupt_ok_hdr_len;
+    u8 first_quote_cmd[96];
+    size_t first_quote_cmd_len;
     u8 last_sep_ool[4096];
     size_t last_sep_ool_len;
     u8 captured_binding_d[32];
@@ -1141,7 +1153,7 @@ static int mock_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, 
         pos += 2;
         memcpy(rsp + pos, pub, p);
         pos += p;
-        wr_be32_t(rsp + 2, (u32)pos);
+        wr_be32_t(rsp + 2, e->quote_corrupt_ok_hdr_len ? (u32)(pos + 4) : (u32)pos);
         assert(pos <= rsp_cap);
         *rsp_len = pos;
         return 0;
@@ -1178,13 +1190,48 @@ static int mock_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, 
             memcpy(rsp + pos, e->pcrs[start + i], 32);
             pos += 32;
         }
-        wr_be32_t(rsp + 2, (u32)pos);
+        wr_be32_t(rsp + 2, e->quote_corrupt_ok_hdr_len ? (u32)(pos + 4) : (u32)pos);
         assert(pos <= rsp_cap);
         *rsp_len = pos;
         return 0;
     }
 
     if (cc == 0x00000158U) {
+        e->quote_calls++;
+        if (e->quote_calls == 1) {
+            assert(cmd_len <= sizeof(e->first_quote_cmd));
+            memcpy(e->first_quote_cmd, cmd, cmd_len);
+            e->first_quote_cmd_len = cmd_len;
+        } else {
+            /* Every retry must resubmit the exact byte-identical command buffer. */
+            assert(cmd_len == e->first_quote_cmd_len);
+            assert(memcmp(cmd, e->first_quote_cmd, cmd_len) == 0);
+        }
+
+        if (e->quote_fail_transport_on_call > 0 &&
+            (int)e->quote_calls == e->quote_fail_transport_on_call)
+            return -1;
+
+        if (e->quote_inject_error) {
+            size_t wlen = e->quote_err_wire_len;
+            assert(wlen >= 10 && wlen <= rsp_cap);
+            memset(rsp, 0, wlen);
+            wr_be16_t(rsp, e->quote_err_tag);
+            wr_be32_t(rsp + 2, e->quote_err_hdr_len);
+            wr_be32_t(rsp + 6, e->quote_err_rc);
+            *rsp_len = wlen;
+            return 0;
+        }
+
+        if (e->quote_retry_remaining > 0) {
+            e->quote_retry_remaining--;
+            wr_be16_t(rsp, 0x8001U);
+            wr_be32_t(rsp + 2, 10U);
+            wr_be32_t(rsp + 6, 0x922U);
+            *rsp_len = 10U;
+            return 0;
+        }
+
         /* TPM2_Quote: build exact TPMS_ATTEST (extraData=N, pcrSelect=#89, pcrDigest=P) + sig. */
         const u8 *nonce = cmd + 10 + 4 + 4 + 9 + 2;
         u8 comp[32];
@@ -1243,7 +1290,7 @@ static int mock_tpm_exec(void *ctx, u8 locality, const u8 *cmd, size_t cmd_len, 
         pos += t;
         memcpy(rsp + pos, sig, s);
         pos += s;
-        wr_be32_t(rsp + 2, (u32)pos);
+        wr_be32_t(rsp + 2, e->quote_corrupt_ok_hdr_len ? (u32)(pos + 4) : (u32)pos);
         assert(pos <= rsp_cap);
         *rsp_len = pos;
         return 0;
@@ -1399,6 +1446,104 @@ static void test_attest_engine_e2e_89(void)
     /* Mid-PCR-read counter bump fails closed with INTERNAL (-9). */
     env.bump_pcr_mid_read = true;
     assert(attest_engine_run(&eng, nonce, bundle, ATTEST_BUNDLE_MAX, &blen) == ATTEST_ST_INTERNAL);
+    env.bump_pcr_mid_read = false;
+
+    /* TPM_RC_RETRY (0x922) handling in attest_engine_quote(): bounded, exact, byte-identical. */
+    u8 pcr_comp[32];
+    sha256(env.pcrs, sizeof(env.pcrs), pcr_comp);
+    u8 tpms_buf[ATTEST_TPMS_MAX];
+    u8 sig_buf[ATTEST_SIG_MAX];
+    u32 tpms_len = 0, sig_len = 0;
+
+    /* 1. Normal path: 0 retries -> single submission. */
+    env.quote_calls = 0;
+    env.quote_retry_remaining = 0;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == 0);
+    assert(env.quote_calls == 1);
+
+    /* 2. Single TPM_RC_RETRY -> succeeds on 2nd byte-identical submission. */
+    env.quote_calls = 0;
+    env.quote_retry_remaining = 1;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == 0);
+    assert(env.quote_calls == 2 && env.quote_retry_remaining == 0);
+
+    /* 3. Maximum 4 retries -> succeeds on 5th byte-identical submission. */
+    env.quote_calls = 0;
+    env.quote_retry_remaining = 4;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == 0);
+    assert(env.quote_calls == 5 && env.quote_retry_remaining == 0);
+
+    /* 4. Exhaustion: 5 retries -> fails closed after exactly 5 submissions. */
+    env.quote_calls = 0;
+    env.quote_retry_remaining = 5;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 5 && env.quote_retry_remaining == 0);
+
+    /* 5. Non-RETRY TPM error (TPM_RC_FAILURE 0x101) -> stops immediately after 1 call. */
+    env.quote_calls = 0;
+    env.quote_inject_error = true;
+    env.quote_err_tag = 0x8001U;
+    env.quote_err_hdr_len = 10U;
+    env.quote_err_wire_len = 10U;
+    env.quote_err_rc = 0x101U;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 1);
+
+    /* 6. Wrong tag (0x8002) with rc=0x922 -> not retried, stops after 1 call. */
+    env.quote_calls = 0;
+    env.quote_err_tag = 0x8002U;
+    env.quote_err_rc = 0x922U;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 1);
+
+    /* 7. Inconsistent header responseSize (12 != 10) with rc=0x922 -> not retried. */
+    env.quote_calls = 0;
+    env.quote_err_tag = 0x8001U;
+    env.quote_err_hdr_len = 12U;
+    env.quote_err_wire_len = 10U;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 1);
+
+    /* 8. Trailing bytes (wire_len=12 != 10) with rc=0x922 -> not retried. */
+    env.quote_calls = 0;
+    env.quote_err_hdr_len = 10U;
+    env.quote_err_wire_len = 12U;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 1);
+    env.quote_inject_error = false;
+
+    /* 9. Transport failure on 1st call and after 1 retry -> stops immediately. */
+    env.quote_calls = 0;
+    env.quote_retry_remaining = 3;
+    env.quote_fail_transport_on_call = 1;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 1);
+
+    env.quote_calls = 0;
+    env.quote_retry_remaining = 3;
+    env.quote_fail_transport_on_call = 2;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 2);
+    env.quote_fail_transport_on_call = 0;
+    env.quote_retry_remaining = 0;
+
+    /* 10. Success response with mismatched header responseSize -> rejected fail-closed. */
+    env.quote_calls = 0;
+    env.quote_corrupt_ok_hdr_len = true;
+    assert(attest_engine_quote(&eng, nonce, pcr_comp, tpms_buf, sizeof(tpms_buf), &tpms_len,
+                               sig_buf, sizeof(sig_buf), &sig_len) == -1);
+    assert(env.quote_calls == 1);
+    env.quote_corrupt_ok_hdr_len = false;
 
     free(scratch);
     free(bundle);

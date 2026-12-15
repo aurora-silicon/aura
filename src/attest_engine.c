@@ -424,12 +424,25 @@ int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_L
     pos += sizeof(pcr_select_89);
     wr_be32(cmd + 2, (u32)pos);
 
+    /*
+     * Freestanding TPM2 implementations may return TPM_RC_RETRY (0x922) as a
+     * 10-byte TPM_ST_NO_SESSIONS response on the first TPM2_Quote after boot.
+     * Retry only that exact 10-byte response with the identical command buffer,
+     * nonce, PCR selection, and EL2 locality, capped at 5 total submissions.
+     */
     size_t rsp_len = 0;
-    if (eng->ops->tpm_exec(eng->ops_ctx, ATTEST_TPM_LOCALITY_EL2, cmd, pos, rsp, sizeof(rsp),
-                           &rsp_len) != 0)
-        return -1;
+    for (unsigned attempt = 0; attempt < 5; ++attempt) {
+        rsp_len = 0;
+        if (eng->ops->tpm_exec(eng->ops_ctx, ATTEST_TPM_LOCALITY_EL2, cmd, pos, rsp, sizeof(rsp),
+                               &rsp_len) != 0)
+            return -1;
+        if (rsp_len != 10 || rd_be16(rsp) != 0x8001U || rd_be32(rsp + 2) != 10 ||
+            rd_be32(rsp + 6) != 0x922U)
+            break;
+    }
     /* Header(10) + parameterSize(4) + quoted.size(2). */
-    if (rsp_len < 16 || rd_be32(rsp + 6) != 0)
+    if (rsp_len < 16 || rd_be16(rsp) != 0x8002U || rd_be32(rsp + 2) != rsp_len ||
+        rd_be32(rsp + 6) != 0)
         return -1;
     u32 param_sz = rd_be32(rsp + 10);
     if (param_sz > rsp_len - 14 || param_sz < 10)
