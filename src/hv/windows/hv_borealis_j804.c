@@ -528,7 +528,7 @@ static int borealis_j804_map_inherited_dart_tables(u64 dart_base, u32 sid, u64 d
         seen[(*seen_n)++] = leaf_pa;
         if (hv_t8152_gpu_fw_allow(leaf_pa, SZ_16K, true, dram_lo, dram_hi,
                                   "J804 inherited display DART L2") < 0 ||
-            hv_map_hw(leaf_pa, leaf_pa, SZ_16K) < 0)
+            hv_map_hw_ro(leaf_pa, leaf_pa, SZ_16K) < 0)
             return -1;
     }
     return 0;
@@ -606,7 +606,8 @@ static int borealis_j804_prepare_gpu_disp(void)
         }
         if (hv_t8152_gpu_fw_allow(rbase, rsize, fw_regions[i].read_only, dram_base,
                                   dram_base + dram_size, fw_regions[i].label) < 0 ||
-            hv_map_hw(rbase, rbase, rsize) < 0)
+            (fw_regions[i].read_only ? hv_map_hw_ro(rbase, rbase, rsize) :
+                                       hv_map_hw(rbase, rbase, rsize)) < 0)
             return -1;
     }
 
