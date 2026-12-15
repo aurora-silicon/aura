@@ -9,7 +9,6 @@
 #include "smp.h"
 #include "sptm_virt.h"
 #include "types.h"
-#include "utils.h"
 #include "vsprintf.h"
 #include "xnuboot.h"
 
@@ -78,7 +77,6 @@ int debug_printf(const char *fmt, ...)
     char buffer[512];
     static bool line_start = true;
     int prefix = 0, i;
-
     /* Each line carries the time since power-on, from the architectural counter. */
     if (line_start) {
         u64 freq = mrs(CNTFRQ_EL0);
@@ -87,13 +85,15 @@ int debug_printf(const char *fmt, ...)
                           (unsigned long)(us % 1000000));
     }
     va_start(args, fmt);
+#ifdef PACK_LOGS
+    char message[LOG_CAP];
+    fmt = log_format(fmt, &args, message);
+#endif
     i = vsnprintf(buffer + prefix, sizeof(buffer) - prefix, fmt, args);
     va_end(args);
     i = min(i + prefix, (int)(sizeof(buffer) - 1));
     line_start = i > 0 && buffer[i - 1] == '\n';
-
     iodev_console_write(buffer, i);
-
     return i - prefix;
 }
 
