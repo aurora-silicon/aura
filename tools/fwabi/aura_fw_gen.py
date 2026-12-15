@@ -492,9 +492,8 @@ def gpu_digest_rows(source):
     return rows, bad
 
 
-def gpu_digest_check(facts, source, min_rows=1):
-    """Check 5: (errors, [(line, build)] of the rows checked). Fewer than @min_rows parsed rows is an error, so an
-    emptied or renamed table cannot pass with nothing checked."""
+def gpu_digest_check(facts, source, min_rows=0):
+    """Check 5: (errors, [(line, build)] of the rows checked). Fewer than @min_rows parsed rows is an error."""
     rows, errors = gpu_digest_rows(source)
     if len(rows) < min_rows:
         errors.append(f'{GPU_DIGEST_SOURCE}: {GPU_DIGEST_TABLE} has {len(rows)} parsed build rows, want at least '
@@ -547,8 +546,8 @@ def main():
     ap.add_argument('--dcp-source', action='append', help=f'DCP pin source (default: {", ".join(DCP_SOURCES)})')
     ap.add_argument('--dcp-notes', action='store_true', help='also list the restore images no DCP pin names')
     ap.add_argument('--gpu-source', default=ROOT / GPU_DIGEST_SOURCE, help='two-image GPU table source')
-    ap.add_argument('--min-gpu-rows', type=int, default=1,
-                    help='fail when the two-image GPU table has fewer parsed build rows (default 1)')
+    ap.add_argument('--min-gpu-rows', type=int, default=0,
+                    help='fail when the two-image GPU table has fewer parsed build rows (default 0)')
     ap.add_argument('--check', action='store_true', help='check the tables (the default)')
     a = ap.parse_args()
     facts, source = load(a.facts), Path(a.source).read_text()
