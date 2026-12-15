@@ -380,6 +380,14 @@ static s64 handle_read(struct attest_monitor *mon, u64 regs[8])
             tx_clear(mon, true);
             return ATTEST_ST_INTERNAL;
         }
+        /* Re-verify boot/key/PCR state immediately after poll_collect() completes. */
+        memset(&cur, 0, sizeof(cur));
+        mon->ops->get_state(mon->ops_ctx, &cur);
+        if (!cur.prereqs_met || cur.boot_epoch != mon->tx_snap.boot_epoch ||
+            cur.key_gen != mon->tx_snap.key_gen || cur.pcr_gen != mon->tx_snap.pcr_gen) {
+            tx_clear(mon, true);
+            return ATTEST_ST_STATE_CHANGED;
+        }
         mon->tx_bundle_len = total;
         mon->tx_expected_off = 0;
         mon->tx_ready = true;

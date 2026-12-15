@@ -37,6 +37,7 @@ typedef uint64_t u64;
 /* Public SEP wire constants matching Linux drivers/soc/apple/{proto,sks,image}.rs. */
 #define ATTEST_SEP_EP_CONTROL        0x00U
 #define ATTEST_SEP_EP_SKS_DEFAULT    0x12U
+#define ATTEST_SEP_EP_BOOT           0xffU
 #define ATTEST_SEP_CTL_IN_ADDR       2U
 #define ATTEST_SEP_CTL_OUT_ADDR      3U
 #define ATTEST_SEP_CTL_IN_SIZE       4U
@@ -44,7 +45,8 @@ typedef uint64_t u64;
 #define ATTEST_SKS_OP_PERFORM_OP     0x22U
 #define ATTEST_SKS_IMAGE_HEADER_SIZE 0x50U
 #define ATTEST_SKS_IMAGE_HEADER_WIRE 0x54U
-#define ATTEST_SKS_PERFORM_FIXED_LEN 24U /* u32 + u64 + i32 + u32 + u32 der_len */
+#define ATTEST_SKS_IMAGE_OFF_VERSION 0x14U /* 4-byte hdr_size + 0x10 version field */
+#define ATTEST_SKS_PERFORM_FIXED_LEN 24U   /* u32 + u64 + i32 + u32 + u32 der_len */
 
 /* System key types (skt wire values). */
 #define ATTEST_SEP_SYSKEY_SIK  1U
@@ -61,13 +63,19 @@ enum attest_sep_verdict {
     ATTEST_SEP_DENY_SYSKEY_MUTATE = 2,
     ATTEST_SEP_DENY_MALFORMED = 3,
     ATTEST_SEP_DENY_BOUNDS = 4,
+    ATTEST_SEP_DENY_BOOT_EP = 5,
 };
 
 struct attest_sep_policy {
-    /* Bitmask of system-key types blocked from direct guest oska (default: BIT(9) = DAK). */
+    /*
+     * Bitmask of system-key types blocked from direct guest oska.
+     * Default blocks everything except UIK(2) (specifically SIK/OIK/DAK/SDAK).
+     */
     u32 blocked_oska_skt_mask;
-    /* Block direct guest system-key generation rotation / obliteration (osko). */
+    /* Block direct guest system-key mutation/seed ops (osko, osks). */
     bool block_syskey_mutate;
+    /* Block direct guest writes to EP_BOOT (0xFF). */
+    bool block_boot_ep;
 };
 
 struct attest_sep_priv_range {

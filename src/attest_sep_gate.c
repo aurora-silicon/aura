@@ -140,7 +140,8 @@ AURA_XTEXT enum attest_sep_verdict attest_sep_gate_inspect_der(const u8 *der, si
             seen_op = true;
             if (val_len == 4 && memcmp(val_bytes, "oska", 4) == 0)
                 op_is_oska = true;
-            else if (val_len == 4 && memcmp(val_bytes, "osko", 4) == 0)
+            else if (val_len == 4 &&
+                     (memcmp(val_bytes, "osko", 4) == 0 || memcmp(val_bytes, "osks", 4) == 0))
                 op_is_osko = true;
         } else if (key_len == 3 && memcmp(key_bytes, "skt", 3) == 0) {
             if (seen_skt || val_tag != DER_TAG_INTEGER ||
@@ -186,6 +187,10 @@ attest_sep_gate_inspect_sks_ool(const u8 *img, size_t len, const struct attest_s
     if (hdr_size != ATTEST_SKS_IMAGE_HEADER_SIZE)
         return ATTEST_SEP_DENY_MALFORMED;
 
+    u32 hdr_ver = sep_get_le32(img + ATTEST_SKS_IMAGE_OFF_VERSION);
+    if (hdr_ver != 1U && hdr_ver != 2U)
+        return ATTEST_SEP_DENY_MALFORMED;
+
     const u8 *body = img + ATTEST_SKS_IMAGE_HEADER_WIRE;
     u32 der_len = sep_get_le32(body + 20);
     if (der_len < 2 || der_len > len - min_len)
@@ -222,8 +227,10 @@ AURA_XTEXT void attest_sep_gate_init(struct attest_sep_gate *gate, u64 el2_priv_
 {
     memset(gate, 0, sizeof(*gate));
     gate->sks_ep = ATTEST_SEP_EP_SKS_DEFAULT;
-    gate->policy.blocked_oska_skt_mask = 1U << ATTEST_SEP_SYSKEY_DAK;
+    /* Allow direct guest oska only for UIK(2); block SIK/OIK/DAK/SDAK and unknown skt. */
+    gate->policy.blocked_oska_skt_mask = ~(1U << ATTEST_SEP_SYSKEY_UIK);
     gate->policy.block_syskey_mutate = true;
+    gate->policy.block_boot_ep = true;
     if (el2_priv_size != 0)
         attest_sep_gate_add_priv_range(gate, el2_priv_base, el2_priv_size);
     gate->shadow_iova = shadow_iova;
@@ -266,6 +273,11 @@ AURA_XTEXT enum attest_sep_verdict attest_sep_gate_mbox_send(struct attest_sep_g
             return ATTEST_SEP_ALLOW;
         }
         return ATTEST_SEP_ALLOW;
+    }
+
+    if (ep == ATTEST_SEP_EP_BOOT && gate->policy.block_boot_ep) {
+        gate->blocked_malformed++;
+        return ATTEST_SEP_DENY_BOOT_EP;
     }
 
     if (ep != gate->sks_ep)

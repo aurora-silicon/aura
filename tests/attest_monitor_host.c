@@ -104,6 +104,7 @@ struct mock_backend {
     u64 ticks;
     struct attest_state_snapshot state;
     u32 pending_left;
+    bool bump_pcr_during_poll;
     s64 force_poll_status;
     u32 force_oversized_len;
     u32 tpms_len;
@@ -167,6 +168,10 @@ static s64 mock_poll(void *ctx, u64 tx_id, u8 *bundle_out, u32 bundle_cap, u32 *
     free(sig);
     free(dev);
     assert(rc == 0);
+    if (b->bump_pcr_during_poll) {
+        b->bump_pcr_during_poll = false;
+        b->state.pcr_gen++;
+    }
     return ATTEST_ST_OK;
 }
 
@@ -374,6 +379,23 @@ static void test_smccc_lifecycle_and_errors(void)
     assert((s64)regs[0] == ATTEST_ST_STATE_CHANGED);
     assert(be.close_count == 3);
 
+    /* PCR generation change mid-poll_collect() MUST also trigger STATE_CHANGED. */
+    be.bump_pcr_during_poll = true;
+    prep_begin_page(bounce, nonce);
+    memset(regs, 0, sizeof(regs));
+    regs[0] = ATTEST_SMC_BEGIN;
+    regs[1] = ipa;
+    assert(attest_monitor_call(mon, regs));
+    u64 tx3b = regs[1];
+    memset(regs, 0, sizeof(regs));
+    regs[0] = ATTEST_SMC_READ;
+    regs[1] = ipa;
+    regs[2] = tx3b;
+    regs[3] = 0;
+    assert(attest_monitor_call(mon, regs));
+    assert((s64)regs[0] == ATTEST_ST_STATE_CHANGED);
+    assert(be.close_count == 4);
+
     /* Oversized bundle -> TOO_LARGE. */
     be.force_oversized_len = ATTEST_BUNDLE_MAX + 1;
     prep_begin_page(bounce, nonce);
@@ -389,7 +411,7 @@ static void test_smccc_lifecycle_and_errors(void)
     regs[3] = 0;
     assert(attest_monitor_call(mon, regs));
     assert((s64)regs[0] == ATTEST_ST_TOO_LARGE);
-    assert(be.close_count == 4);
+    assert(be.close_count == 5);
 
     free(assembled);
     free(mon);
@@ -537,6 +559,30 @@ static void test_sep_mediation_gate(void)
     msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 2, (u16)ilen);
     assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_SYSKEY_MUTATE);
     assert(gate.blocked_syskey_mutate == 1);
+
+    /* Direct guest osks, non-UIK oska (SIK/OIK/SDAK), EP_BOOT, and bad SKS hdr_ver blocked. */
+    dlen = build_der_dict("osks", true, ATTEST_SEP_SYSKEY_DAK, true, 2, der);
+    ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+    msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 2, (u16)ilen);
+    assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_SYSKEY_MUTATE);
+
+    for (u32 k = 0; k < 3; k++) {
+        static const u32 blocked_skts[3] = {ATTEST_SEP_SYSKEY_SIK, ATTEST_SEP_SYSKEY_OIK,
+                                            ATTEST_SEP_SYSKEY_SDAK};
+        dlen = build_der_dict("oska", true, blocked_skts[k], true, 2, der);
+        ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+        msg = make_sks_msg(ATTEST_SKS_OP_PERFORM_OP, 2, (u16)ilen);
+        assert(attest_sep_gate_mbox_send(&gate, &msg) == ATTEST_SEP_DENY_DAK_ATTEST);
+    }
+
+    u64 boot_msg = (u64)ATTEST_SEP_EP_BOOT | (0x01ULL << 16);
+    assert(attest_sep_gate_mbox_send(&gate, &boot_msg) == ATTEST_SEP_DENY_BOOT_EP);
+
+    dlen = build_der_dict("osgn", false, 0, false, 0, der);
+    ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));
+    wr_le32(gm.buf + ATTEST_SKS_IMAGE_OFF_VERSION, 99);
+    assert(attest_sep_gate_inspect_sks_ool(gm.buf, ilen, &gate.policy) ==
+           ATTEST_SEP_DENY_MALFORMED);
 
     dlen = build_der_dict("oska", true, ATTEST_SEP_SYSKEY_UIK, true, 2, der);
     ilen = build_sks_perform_img(der, dlen, gm.buf, sizeof(gm.buf));

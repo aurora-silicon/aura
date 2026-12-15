@@ -169,6 +169,10 @@ static struct {
     struct attest_monitor *attest_mon;
     struct attest_sep_gate *sep_gate;
     u64 sep_mbox, sep_dart;
+    u32 sep_sid;
+    bool sep_sid_valid;
+    u64 sep_latched_msg0;
+    bool sep_msg0_valid;
     u8 *sep_shadow;
     u64 pcr_gen;
     u64 impl[TPMG_MAX_IMPL];
@@ -2413,53 +2417,82 @@ static void tpmg_find_rvbars(void)
  * mapping overlapping aura's image or carve-out), and blocks direct guest
  * oska(DAK=9), osko system-key mutations, and malformed SKS DER fail-closed.
  */
-#define TPMG_ASC_MBOX_OFF 0x8000UL
-#define TPMG_A2I_SEND0    0x800UL
-#define TPMG_T8110_TCR    0x1000UL
-#define TPMG_T8110_TTBR   0x1400UL
+#define TPMG_ASC_MBOX_OFF      0x8000UL
+#define TPMG_A2I_SEND0         0x800UL
+#define TPMG_A2I_SEND1         0x808UL
+#define TPMG_T8110_TCR         0x1000UL
+#define TPMG_T8110_TCR_REMAP   BIT(7)
+#define TPMG_T8110_TCR_REMAP_S 8U
+#define TPMG_T8110_TCR_REMAP_M 0xfU
+#define TPMG_T8110_TTBR        0x1400UL
+
+/* Checks that [pa, pa + size) is inside guest DRAM, outside EL2-private RAM, and outside TZ. */
+static bool tpmg_sep_pa_safe(u64 pa, u64 size)
+{
+    if (!size || !ram_base || !mem_size_actual)
+        return false;
+    if (pa > UINT64_MAX - size)
+        return false;
+    u64 ram_end = ram_base + mem_size_actual;
+    if (pa < ram_base || pa + size > ram_end)
+        return false;
+    if (!attest_sep_gate_dart_pa_allowed(tpmg.sep_gate, pa, size))
+        return false;
+    u64 end = pa + size;
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
+        u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
+        if (ce > cb && end > cb && pa < ce)
+            return false;
+    }
+    return true;
+}
 
 static u64 tpmg_sep_dart_translate(u64 iova)
 {
-    if (!tpmg.sep_dart || !ram_base || !mem_size_actual)
+    if (!tpmg.sep_dart || !tpmg.sep_sid_valid || tpmg.sep_sid >= 16)
         return 0;
-    u64 ram_end = ram_base + mem_size_actual;
-    for (u32 sid = 0; sid < 16; sid++) {
-        u32 tcr = read32(tpmg.sep_dart + TPMG_T8110_TCR + 4 * sid);
-        u32 ttbr = read32(tpmg.sep_dart + TPMG_T8110_TTBR + 4 * sid);
-        if ((tcr & 3) == 2) {
-            if (iova >= ram_base && iova < ram_end &&
-                attest_sep_gate_dart_pa_allowed(tpmg.sep_gate, iova & ~(SZ_16K - 1), SZ_16K))
-                return iova;
-            return 0;
-        }
-        if (!(tcr & 1) || !(ttbr & 1))
-            continue;
-        u64 l1 = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
-        if (l1 < ram_base || l1 >= ram_end)
-            continue;
-        u64 i = (iova >> 25) & 0x7ff, j = (iova >> 14) & 0x7ff;
-        u64 pte = ((const volatile u64 *)l1)[i];
-        if (!(pte & 1))
-            continue;
-        u64 l2 = ((pte >> 10) & GENMASK(29, 0)) << 14;
-        if (l2 < ram_base || l2 >= ram_end)
-            continue;
-        pte = ((const volatile u64 *)l2)[j];
-        if (!(pte & 1))
-            continue;
-        u64 page_pa = ((pte >> 10) & GENMASK(29, 0)) << 14;
-        if (page_pa < ram_base || page_pa >= ram_end)
-            continue;
-        if (!attest_sep_gate_dart_pa_allowed(tpmg.sep_gate, page_pa, SZ_16K))
-            return 0;
-        return page_pa | (iova & (SZ_16K - 1));
+
+    /* Resolve SEP's actual hardware SID (following T8110 TCR_REMAP if set). */
+    u32 sid = tpmg.sep_sid;
+    u32 tcr = read32(tpmg.sep_dart + TPMG_T8110_TCR + 4 * sid);
+    if (tcr & TPMG_T8110_TCR_REMAP) {
+        sid = (tcr >> TPMG_T8110_TCR_REMAP_S) & TPMG_T8110_TCR_REMAP_M;
+        tcr = read32(tpmg.sep_dart + TPMG_T8110_TCR + 4 * sid);
     }
-    return 0;
+
+    if ((tcr & 3) == 2) {
+        u64 page = iova & ~(SZ_16K - 1);
+        return tpmg_sep_pa_safe(page, SZ_16K) ? iova : 0;
+    }
+    u32 ttbr = read32(tpmg.sep_dart + TPMG_T8110_TTBR + 4 * sid);
+    if (!(tcr & 1) || !(ttbr & 1))
+        return 0;
+
+    u64 l1 = (u64)((ttbr >> 2) & GENMASK(27, 0)) << 14;
+    if (!tpmg_sep_pa_safe(l1, SZ_16K))
+        return 0;
+    u64 i = (iova >> 25) & 0x7ff, j = (iova >> 14) & 0x7ff;
+    u64 pte = ((const volatile u64 *)l1)[i];
+    if (!(pte & 1))
+        return 0;
+    u64 l2 = ((pte >> 10) & GENMASK(29, 0)) << 14;
+    if (!tpmg_sep_pa_safe(l2, SZ_16K))
+        return 0;
+    pte = ((const volatile u64 *)l2)[j];
+    if (!(pte & 1))
+        return 0;
+    u64 page_pa = ((pte >> 10) & GENMASK(29, 0)) << 14;
+    if (!tpmg_sep_pa_safe(page_pa, SZ_16K))
+        return 0;
+    return page_pa | (iova & (SZ_16K - 1));
 }
 
 static bool tpmg_sep_read_guest(void *ctx, u64 guest_iova, u8 *dst, size_t len)
 {
     UNUSED(ctx);
+    if (len > UINT64_MAX - guest_iova)
+        return false;
     size_t done = 0;
     while (done < len) {
         u64 cur_iova = guest_iova + done;
@@ -2479,17 +2512,57 @@ static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
 {
     static u32 denied_logged;
     u64 off = addr - tpmg.sep_mbox;
+    u64 access_size = width <= 4 ? (1ULL << width) : 0ULL;
 
-    if (write && off == TPMG_A2I_SEND0 && width >= 3 && tpmg.sep_gate) {
+    /*
+     * Mediated send window [A2I_SEND0, A2I_SEND1 + 8):
+     * - Reject any sub-64-bit or unaligned write fail-closed.
+     * - Latch A2I_SEND0 in EL2 software state (never written to HW alone).
+     * - Inspect and atomically commit SEND0+SEND1 on A2I_SEND1 (or 16B stp).
+     */
+    if (write && tpmg.sep_gate && off < TPMG_A2I_SEND1 + 8 && off + access_size > TPMG_A2I_SEND0) {
         spin_lock(&tpmg_sep_lock);
-        enum attest_sep_verdict v = attest_sep_gate_mbox_send(tpmg.sep_gate, &val[0]);
-        spin_unlock(&tpmg_sep_lock);
-        if (v != ATTEST_SEP_ALLOW) {
-            if (denied_logged++ < 16)
-                printf("TPMG-SEP: refused guest SKS mailbox write msg0=0x%lx verdict=%u pc=0x%lx\n",
-                       val[0], (unsigned)v, ctx->elr);
+        if (off == TPMG_A2I_SEND0 && width == 3) {
+            tpmg.sep_latched_msg0 = val[0];
+            tpmg.sep_msg0_valid = true;
+            spin_unlock(&tpmg_sep_lock);
             return true;
         }
+        if ((off == TPMG_A2I_SEND1 && width == 3) || (off == TPMG_A2I_SEND0 && width == 4)) {
+            u64 msg0, msg1;
+            if (width == 4) {
+                msg0 = val[0];
+                msg1 = val[1];
+                tpmg.sep_msg0_valid = false;
+            } else {
+                if (!tpmg.sep_msg0_valid) {
+                    spin_unlock(&tpmg_sep_lock);
+                    if (denied_logged++ < 16)
+                        printf("TPMG-SEP: refused orphan A2I_SEND1 write pc=0x%lx\n", ctx->elr);
+                    return true;
+                }
+                msg0 = tpmg.sep_latched_msg0;
+                msg1 = val[0];
+                tpmg.sep_msg0_valid = false;
+            }
+            enum attest_sep_verdict v = attest_sep_gate_mbox_send(tpmg.sep_gate, &msg0);
+            if (v == ATTEST_SEP_ALLOW) {
+                write64(tpmg.sep_mbox + TPMG_A2I_SEND0, msg0);
+                write64(tpmg.sep_mbox + TPMG_A2I_SEND1, msg1);
+            } else if (denied_logged++ < 16) {
+                printf("TPMG-SEP: refused guest SEP send msg0=0x%lx verdict=%u pc=0x%lx\n", msg0,
+                       (unsigned)v, ctx->elr);
+            }
+            spin_unlock(&tpmg_sep_lock);
+            return true;
+        }
+        /* Any sub-64-bit or unaligned write into [A2I_SEND0, A2I_SEND1+8) is refused. */
+        tpmg.sep_msg0_valid = false;
+        spin_unlock(&tpmg_sep_lock);
+        if (denied_logged++ < 16)
+            printf("TPMG-SEP: refused sub-64b/unaligned send off=0x%lx width=%d pc=0x%lx\n", off,
+                   width, ctx->elr);
+        return true;
     }
 
     if (width == 4) {
@@ -2508,13 +2581,32 @@ static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
     return true;
 }
 
+/* Resolves SEP's hardware DART SID from ADT /arm-io/sep iommu-parent -> dart-sep mapper reg. */
+static bool tpmg_sep_find_sid(int sep_node, int dart_node, u32 *sid_out)
+{
+    u32 parent = 0;
+    if (ADT_GETPROP(adt, sep_node, "iommu-parent", &parent) != sizeof(parent))
+        return false;
+    int child = dart_node;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        u32 ph = 0, reg = 0;
+        if (ADT_GETPROP(adt, child, "AAPL,phandle", &ph) == sizeof(ph) && ph == parent &&
+            ADT_GETPROP(adt, child, "reg", &reg) == sizeof(reg) && reg < 16) {
+            *sid_out = reg;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
 {
     int p[8];
     u64 sep_pa = 0, sep_sz = 0, dart_pa = 0, dart_sz = 0;
 
-    if (adt_path_offset_trace(adt, "/arm-io/sep", p) < 0 ||
-        adt_get_reg(adt, p, "reg", 0, &sep_pa, &sep_sz) < 0 || !sep_pa) {
+    int snode = adt_path_offset_trace(adt, "/arm-io/sep", p);
+    if (snode < 0 || adt_get_reg(adt, p, "reg", 0, &sep_pa, &sep_sz) < 0 || !sep_pa) {
         printf("TPMG-SEP: no /arm-io/sep reg 0; SEP mailbox mediation off\n");
         return;
     }
@@ -2522,6 +2614,11 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     if (dnode < 0 || adt_get_reg(adt, p, "reg", 0, &dart_pa, &dart_sz) < 0 ||
         !adt_is_compatible(adt, dnode, "dart,t8110")) {
         printf("TPMG-SEP: no T8110 /arm-io/dart-sep; SEP mailbox mediation off\n");
+        return;
+    }
+    u32 sid = 0;
+    if (!tpmg_sep_find_sid(snode, dnode, &sid)) {
+        printf("TPMG-SEP: could not resolve /arm-io/sep SID from ADT; fail-closed off\n");
         return;
     }
 
@@ -2534,6 +2631,8 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     }
     tpmg.sep_mbox = sep_pa + TPMG_ASC_MBOX_OFF;
     tpmg.sep_dart = dart_pa;
+    tpmg.sep_sid = sid;
+    tpmg.sep_sid_valid = true;
 
     /* shadow_iova=0 until dart-sep MMIO trapping (P3) owns a dedicated EL2 IOVA slot. */
     attest_sep_gate_init(tpmg.sep_gate, img_base, img_size, 0, tpmg.sep_shadow, SZ_16K,
@@ -2545,8 +2644,9 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
         tpmg.sep_gate = NULL;
         return;
     }
-    printf("TPMG-SEP: hooked SEP mailbox 0x%lx (dart-sep 0x%lx), blocking guest oska(DAK)/osko\n",
-           tpmg.sep_mbox, tpmg.sep_dart);
+    printf("TPMG-SEP: hooked SEP mailbox 0x%lx (dart-sep 0x%lx sid %u), blocking guest "
+           "oska(non-UIK)/osko/osks/EP_BOOT\n",
+           tpmg.sep_mbox, tpmg.sep_dart, tpmg.sep_sid);
 }
 
 static u64 tpmg_attest_now(void *ctx)
@@ -2558,11 +2658,14 @@ static u64 tpmg_attest_now(void *ctx)
 static void tpmg_attest_get_state(void *ctx, struct attest_state_snapshot *out)
 {
     UNUSED(ctx);
+    /* Fixed lock order: tpmg_attest_lock -> tpmg_tis_lock. */
+    spin_lock(&tpmg_tis_lock);
     out->boot_epoch = 1;
     out->key_gen = 1;
     out->pcr_gen = tpmg.pcr_gen;
-    /* Fail closed in prototype builds: no protected AK custody or exclusive DMA isolation yet. */
+    /* Fail closed in prototype builds: no protected AK custody or full P3 DMA isolation yet. */
     out->prereqs_met = false;
+    spin_unlock(&tpmg_tis_lock);
 }
 
 static s64 tpmg_attest_begin_collect(void *ctx, u64 tx_id, const u8 nonce[ATTEST_NONCE_LEN],

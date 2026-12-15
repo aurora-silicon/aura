@@ -229,6 +229,7 @@ static int check_attest_in_el2(void)
     };
     memset(q_guest_ool, 0, sizeof(q_guest_ool));
     q_wr_le32(q_guest_ool + 0, ATTEST_SKS_IMAGE_HEADER_SIZE);
+    q_wr_le32(q_guest_ool + ATTEST_SKS_IMAGE_OFF_VERSION, 1);
     q_wr_le32(q_guest_ool + ATTEST_SKS_IMAGE_HEADER_WIRE + 20, sizeof(dak_der));
     memcpy(q_guest_ool + ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN, dak_der,
            sizeof(dak_der));
