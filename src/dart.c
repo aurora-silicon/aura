@@ -543,10 +543,13 @@ dart_dev_t *dart_gen3_init_adt_cold(const char *path, int instance, int device)
 }
 
 /*
- * Resolve an unprotected Gen3 DART stream into a minimal dart_dev_t that is enough for register
- * writes and dart_gen3_tlb_invalidate().
+ * Resolve a Gen3 DART stream into a minimal dart_dev_t.  Callers that mutate stream
+ * registers (quiesce) require an unprotected DART; aperture-only TLBI callers may set
+ * allow_protected=true to invalidate iBoot-locked display DARTs because TLBI only reads
+ * DART_GEN3_ROUTE and writes the TLBI aperture.
  */
-static int dart_gen3_stream_adt(const char *path, int instance, int device, dart_dev_t *out)
+static int dart_gen3_stream_adt(const char *path, int instance, int device, bool allow_protected,
+                                dart_dev_t *out)
 {
     int dart_path[8];
     int node = adt_path_offset_trace(adt, path, dart_path);
@@ -564,7 +567,8 @@ static int dart_gen3_stream_adt(const char *path, int instance, int device, dart
         offset > size - 16 || (offset & 15))
         return -1;
 
-    if (read32(base + DART_T8110_PROTECT) | read32(base + DART_T8110_PROTECT + 8)) {
+    if (!allow_protected &&
+        (read32(base + DART_T8110_PROTECT) | read32(base + DART_T8110_PROTECT + 8))) {
         printf("dart: %s is protected; cannot change stream %d\n", path, device);
         return -1;
     }
@@ -583,10 +587,20 @@ static int dart_gen3_stream_adt(const char *path, int instance, int device, dart
 int dart_gen3_tlbi_adt(const char *path, int instance, int device)
 {
     dart_dev_t d;
-    if (dart_gen3_stream_adt(path, instance, device, &d))
+    if (dart_gen3_stream_adt(path, instance, device, false, &d))
         return -1;
     dart_gen3_tlb_invalidate(&d);
-    return 0;
+    return d.failed ? -1 : 0;
+}
+
+/* Invalidate one Gen3 stream's TLB through the aperture on an iBoot-locked DART (e.g. display). */
+int dart_gen3_tlbi_locked_adt(const char *path, int instance, int device)
+{
+    dart_dev_t d;
+    if (dart_gen3_stream_adt(path, instance, device, true, &d))
+        return -1;
+    dart_gen3_tlb_invalidate(&d);
+    return d.failed ? -1 : 0;
 }
 
 /*
@@ -597,13 +611,15 @@ int dart_gen3_tlbi_adt(const char *path, int instance, int device)
 int dart_gen3_quiesce_adt(const char *path, int instance, int device)
 {
     dart_dev_t d;
-    if (dart_gen3_stream_adt(path, instance, device, &d))
+    if (dart_gen3_stream_adt(path, instance, device, false, &d))
         return -1;
 
     write32(d.regs + DART_T8110_DISABLE_STREAMS + 4 * (device >> 5), BIT(device & 31));
     write32(d.regs + DART_T8110_TTBR_OFF + 4 * device, 0);
     write32(d.regs + DART_T8110_TCR_OFF + 4 * device, DART_T8110_TCR_TRANSLATE_ENABLE);
     dart_gen3_tlb_invalidate(&d);
+    if (d.failed)
+        return -1;
 
     printf("dart: quiesced Gen3 SID %d at 0x%lx\n", device, d.regs);
     return 0;

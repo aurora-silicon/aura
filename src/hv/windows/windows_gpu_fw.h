@@ -14,6 +14,9 @@
 #define HV_WINDOWS_GPU_FW_PROPERTY "aura,windows-gpu-fw-v1"
 
 #define T8142_GPU_FW_26B123 0x0026b123U
+#define T8152_GPU_FW_26A428 0x0026a428U
+#define T8152_GPU_FW_26B123 0x0026b123U
+#define T8152_GPU_FW_PUBLIC 0x00815201U
 
 struct windows_gpu_fw {
     u32 build;

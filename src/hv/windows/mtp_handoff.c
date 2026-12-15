@@ -11,6 +11,9 @@
 #include "exception.h"
 #include "heapblock.h"
 #include "hv.h"
+#ifdef AURA_WINDOWS
+#include "hv_mtp_t8152.h"
+#endif
 #include "iova.h"
 #include "memory.h"
 #include "pmgr.h"
@@ -331,6 +334,10 @@ bool hv_windows_mtp_map_guest(void)
 {
     if (!hv_windows_mtp_enabled())
         return true;
+#ifdef AURA_WINDOWS
+    if (chip_id == T8152 && board_id == 0x22)
+        return hv_mtp_t8152_unified_map_guest();
+#endif
     if (!mtp.board || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE) ||
         hv_map_hw(MTP_STAGE_DVA, mtp.board->stage_pa, MTP_STAGE_SIZE) < 0)
@@ -342,6 +349,10 @@ bool hv_windows_mtp_map_guest(void)
 
 bool hv_windows_mtp_stop(void)
 {
+#ifdef AURA_WINDOWS
+    if (chip_id == T8152 && board_id == 0x22)
+        return hv_mtp_t8152_unified_stop();
+#endif
     if (!mtp.owned)
         return true;
     if (mtp.stopped)
@@ -373,6 +384,10 @@ bool hv_windows_mtp_prepare(void)
 {
     if (!hv_windows_mtp_enabled())
         return true;
+#ifdef AURA_WINDOWS
+    if (chip_id == T8152 && board_id == 0x22)
+        return hv_mtp_t8152_unified_prepare();
+#endif
     if (mtp.attempted)
         return false;
     mtp.attempted = true;
@@ -484,6 +499,12 @@ fail:
 
 void hv_windows_mtp_poll(void)
 {
+#ifdef AURA_WINDOWS
+    if (chip_id == T8152 && board_id == 0x22) {
+        hv_mtp_t8152_unified_poll();
+        return;
+    }
+#endif
     if (!__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) || !mtp.rtkit)
         return;
     u64 now = hv_host_counter();
@@ -503,6 +524,15 @@ void hv_windows_mtp_poll(void)
 
 void hv_windows_mtp_report(void)
 {
+#ifdef AURA_WINDOWS
+    if (chip_id == T8152 && board_id == 0x22) {
+        if (hv_mtp_t8152_unified_failed() && hv_windows_mtp_enabled()) {
+            printf("mtp-handoff: J804 unified MTP failed; aborting guest\n");
+            hv_windows_abort_guest();
+        }
+        return;
+    }
+#endif
     if (__atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE) && hv_windows_mtp_enabled()) {
         printf("mtp-handoff: RTKit service failed; aborting guest\n");
         hv_windows_abort_guest();

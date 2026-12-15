@@ -35,13 +35,13 @@
  * Carrier exceptions: the BGRA shadow, the ADT, and G0's GPU entries (eight admitted firmware
  * regions, the handoff page), with room for what G1/G2 add.
  */
-#define T8152_MAX_ALLOW     64
+#define T8152_MAX_ALLOW     96
 /*
  * AIC, usb-drd1/3 xHCI (D4), Borealis SMC/KBL/Audio/ISP/SEP/SDXC/AVE/ANE/AVD, J804 N1
- * (ECAM/DART/port/PHY/BAR), and room for G1's measured sgx sub-ranges and ASC wrapper pages
- * (16 KiB granular, so each nested hole splits a window; WINDOWS-GPU-PLAN.md critic correction 1).
+ * (ECAM/DART/port/PHY/BAR), unified GPU+Display windows, and room for G1's measured sgx
+ * sub-ranges and ASC wrapper pages.
  */
-#define T8152_MAX_MMIO      128
+#define T8152_MAX_MMIO      160
 /*
  * D4: the xHCI register file at the start of a usb-drd node's reg 0 (dwc3 core.h
  * DWC3_XHCI_REGS_START/END 0x0..0x7fff; the dwc3 globals start at +0xc100).  Two 16 KiB pages.
@@ -745,8 +745,16 @@ int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool read_only, const char *name)
         return 0; /* not T8152, or refused already */
     u64 end = pa + size;
     if (!size || pa > UINT64_MAX - size || (pa | size | ipa) & (T8152_PAGE - 1) ||
-        !inside(pa, end, dram_start, dram_end) || deny_hit(pa, end) ||
-        allow_count >= T8152_MAX_ALLOW) {
+        !inside(pa, end, dram_start, dram_end) || deny_hit(pa, end)) {
+        printf("HV: T8152: exception %s [0x%lx, 0x%lx) refused\n", name, pa, end);
+        return -1;
+    }
+    for (unsigned int i = 0; i < allow_count; i++) {
+        if (allow[i].ipa == ipa && allow[i].start == pa && allow[i].end == end &&
+            allow[i].read_only == read_only)
+            return 0;
+    }
+    if (allow_count >= T8152_MAX_ALLOW) {
         printf("HV: T8152: exception %s [0x%lx, 0x%lx) refused\n", name, pa, end);
         return -1;
     }
@@ -944,6 +952,29 @@ static bool borealis_carvable_deny(const char *name)
                     !strcmp(name, "dart-ane"));
 }
 
+/*
+ * Unified 4-tier J804 direct-hardware carvable denylist entries: explicitly excludes
+ * qspi, sep, wdt, pmgr/pmgr-child, gpio0, and port 0 (usb-drd0 / atc-phy0 / dart-usb0,
+ * which carry the Aura USB proxy).
+ */
+static bool unified_carvable_deny(const char *name)
+{
+    return name && (!strcmp(name, "ans") || !strcmp(name, "sart-ans") || !strcmp(name, "mtp") ||
+                    !strcmp(name, "usb-drd1") || !strcmp(name, "usb-drd3") ||
+                    !strcmp(name, "atc-phy1") || !strcmp(name, "atc-phy3") ||
+                    !strcmp(name, "dart-usb1") || !strcmp(name, "dart-usb3") ||
+                    !strcmp(name, "acio1") || !strcmp(name, "acio3") ||
+                    !strcmp(name, "acio-cpu1") || !strcmp(name, "acio-cpu3") ||
+                    !strcmp(name, "dart-acio1") || !strcmp(name, "dart-acio3") ||
+                    !strcmp(name, "apciec1") || !strcmp(name, "apciec3") ||
+                    !strcmp(name, "dart-apciec1") || !strcmp(name, "dart-apciec3") ||
+                    !strcmp(name, "nub-spmi-a0") || !strcmp(name, "nub-spmi-a1") ||
+                    !strcmp(name, "aop-gpio") || !strcmp(name, "dcp") ||
+                    !strcmp(name, "dart-dcp") || !strcmp(name, "dart-disp0") ||
+                    !strcmp(name, "disp0") || !strcmp(name, "sgx") ||
+                    !strcmp(name, "gfx-asc") || !strcmp(name, "gfx1-asc"));
+}
+
 static bool borealis_carveout_conflict(u64 base, u64 end, const char *name)
 {
     static const char *const maps[] = {"/chosen/carveout-memory-map", "/chosen/memory-map"};
@@ -973,10 +1004,11 @@ static bool borealis_carveout_conflict(u64 base, u64 end, const char *name)
  * identity Device-nGnRnE via hv_map_hw().  Refuses DRAM, guest RAM, carve-outs, CTXR/CTRR,
  * QSPI/SEP/WDT/usb-drd/PMGR/GPIO/other critical denylist entries without mutating policy state.
  */
-int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
+static int mmio_allow_carved(u64 base, u64 size, const char *name,
+                             bool (*carvable)(const char *))
 {
     if (!name)
-        name = "Borealis MMIO";
+        name = "T8152 MMIO";
     if (!armed || !ram_set) {
         printf("HV: T8152: %s refused: the policy is not armed or guest RAM is not set\n", name);
         return -1;
@@ -1035,7 +1067,7 @@ int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
     for (unsigned int i = 0; i < deny_count; i++) {
         if (!overlaps(base, end, deny[i].start, deny[i].end))
             continue;
-        if (!borealis_carvable_deny(deny[i].name)) {
+        if (!carvable(deny[i].name)) {
             printf("HV: T8152: %s [0x%lx, 0x%lx) refused: overlaps protected denylist entry %s "
                    "[0x%lx, 0x%lx)\n",
                    name, base, end, deny[i].name ? deny[i].name : "(unnamed)", deny[i].start,
@@ -1086,6 +1118,16 @@ int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
 
     printf("HV: T8152: %s [0x%lx, 0x%lx) allowed and mapped (Device-nGnRnE)\n", name, base, end);
     return 0;
+}
+
+int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
+{
+    return mmio_allow_carved(base, size, name ? name : "Borealis MMIO", borealis_carvable_deny);
+}
+
+int hv_t8152_unified_mmio_allow(u64 base, u64 size, const char *name)
+{
+    return mmio_allow_carved(base, size, name ? name : "Unified J804 MMIO", unified_carvable_deny);
 }
 
 static const struct t8152_range *mmio_hit(u64 start, u64 end)

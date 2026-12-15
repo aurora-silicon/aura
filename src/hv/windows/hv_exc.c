@@ -3074,6 +3074,7 @@ void hv_exc_sync(struct exc_info *ctx)
                        hv_avd_j804_tlbi_hvc(ctx->regs) || hv_ave_j804_tlbi_hvc(ctx->regs) ||
                        hv_ane_j804_tlbi_hvc(ctx->regs) ||
                        hv_borealis_j804_media_caps_hvc(ctx->regs) ||
+                       hv_borealis_j804_disp_tlbi_hvc(ctx->regs) ||
                        hv_sep_j804_xart_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:

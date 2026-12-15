@@ -7,6 +7,7 @@
  */
 
 #include "hv_isp_j804.h"
+#include "hv_borealis_j804.h"
 #include "adt.h"
 #include "dapf.h"
 #include "exception.h"
@@ -421,7 +422,7 @@ int hv_isp_j804_prepare(void)
         return -1;
     }
 
-    if (!hv_gpu_mbox_hooked()) {
+    if (!hv_gpu_mbox_hooked() && !hv_borealis_j804_postoffice_hooked()) {
         if (hv_map_hook(J804_POSTOFFICE_PAGE, isp_mbox_standalone_hook, SZ_16K) < 0) {
             printf("HV: T8152 ISP: post-office mailbox hook failed\n");
             return -1;

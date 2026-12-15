@@ -76,4 +76,16 @@ s64 hv_mtp_t8152_probe(u32 ms);
 void hv_mtp_t8152_report(void);
 void hv_mtp_t8152_fatal_report(void);
 
+/*
+ * Unified 4-tier J804 direct SCM-over-RTKit handoff (called by mtp_handoff.c when
+ * chip_id == T8152 && board_id == 0x22). Hands the live TX/RX/WAKE rings, 1 MiB FW
+ * staging window (IPA 0x10040700000 -> PA 0x10020700000), and ASCWrap-v8 mailbox page
+ * (0x314710000) directly to Windows AppleMtpHid.sys (ACPI\NTAS0050).
+ */
+bool hv_mtp_t8152_unified_prepare(void);
+bool hv_mtp_t8152_unified_map_guest(void);
+bool hv_mtp_t8152_unified_stop(void);
+void hv_mtp_t8152_unified_poll(void);
+bool hv_mtp_t8152_unified_failed(void);
+
 #endif

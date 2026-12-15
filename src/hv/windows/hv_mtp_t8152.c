@@ -9,6 +9,7 @@
 #include "adt.h"
 #include "asc.h"
 #include "exception.h"
+#include "heapblock.h"
 #include "hv.h"
 #include "hv_input.h"
 #include "hv_t8152.h"
@@ -19,6 +20,7 @@
 #include "soc.h"
 #include "string.h"
 #include "utils.h"
+#include "xnuboot.h"
 
 #define MTP_ASC_REG2      0x314700000UL
 #define MTP_POLL_US       1000u
@@ -931,4 +933,179 @@ void hv_mtp_t8152_fatal_report(void)
            "writes %u failed %u\n",
            (int)mb.tp_live, mb.tp_reason, mb.tp_step, mb.tp_frames, mb.tp_bad, smc_pcio_writes,
            smc_pcio_failed);
+}
+
+/* ---- Unified 4-tier J804 direct SCM-over-RTKit handoff (ACPI\NTAS0050) ----------------- */
+
+#define MTP_UNIFIED_AREA_PA    0x10020000000ULL
+#define MTP_UNIFIED_MBOX_PAGE  0x314710000ULL
+#define MTP_UNIFIED_MBOX_SIZE  0x4000ULL
+
+static bool unified_ready;
+static bool unified_failed;
+static bool unified_stopped;
+
+static bool unified_overlaps(u64 a, u64 alen, u64 b, u64 blen)
+{
+    return alen && blen && a < b + blen && b < a + alen;
+}
+
+static bool unified_area_valid(u64 base)
+{
+    u64 end = base + MTP_AREA_SIZE;
+    if (cur_boot_args.mem_size < MTP_AREA_SIZE ||
+        cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size ||
+        base < cur_boot_args.phys_base ||
+        end > cur_boot_args.phys_base + cur_boot_args.mem_size ||
+        heapblock_high_water() > base)
+        return false;
+    u64 adt_pa =
+        (uintptr_t)cur_boot_args.devtree - cur_boot_args.virt_base + cur_boot_args.phys_base;
+    if (adt_pa > UINT64_MAX - cur_boot_args.devtree_size ||
+        unified_overlaps(base, MTP_AREA_SIZE, adt_pa, cur_boot_args.devtree_size))
+        return false;
+    int mm = adt_path_offset(adt, "/chosen/memory-map");
+    if (mm < 0)
+        return false;
+    static const char *const names[] = {"SEPFW", "TrustCache", "preoslog"};
+    for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+        u32 length;
+        const void *p = adt_getprop(adt, mm, names[i], &length);
+        if (!p)
+            continue;
+        u64 range[2];
+        if (length != sizeof(range))
+            return false;
+        memcpy(range, p, sizeof(range));
+        if (range[0] > UINT64_MAX - range[1] ||
+            unified_overlaps(base, MTP_AREA_SIZE, range[0], range[1]))
+            return false;
+    }
+    return true;
+}
+
+bool hv_mtp_t8152_unified_map_guest(void)
+{
+    if (!__atomic_load_n(&unified_ready, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE))
+        return false;
+
+    u64 tx_pa = area_pa + MTP_AREA_TX;
+    u64 rx_pa = area_pa + MTP_AREA_RX;
+    u64 wake_pa = area_pa + MTP_AREA_WAKE;
+    u64 fw_pa = area_pa + MTP_AREA_FW;
+
+    /*
+     * Expose ONLY the TX/RX/WAKE rings and the 1 MiB FW staging window to Windows
+     * AppleMtpHid.sys; keep dart-sbr stream-4 page tables (+0x10000) and the RTKit
+     * buffer pool (+0x504000) unmapped from stage 2.
+     */
+    if (hv_t8152_allow(tx_pa, tx_pa, MTP_RING_BYTES, false, "MTP SCM TX ring") < 0 ||
+        hv_map_hw(tx_pa, tx_pa, MTP_RING_BYTES) < 0 ||
+        hv_t8152_allow(rx_pa, rx_pa, MTP_RING_BYTES, false, "MTP SCM RX ring") < 0 ||
+        hv_map_hw(rx_pa, rx_pa, MTP_RING_BYTES) < 0 ||
+        hv_t8152_allow(wake_pa, wake_pa, MTP_WAKE_BYTES, false, "MTP SCM wake ring") < 0 ||
+        hv_map_hw(wake_pa, wake_pa, MTP_WAKE_BYTES) < 0 ||
+        hv_t8152_allow(MTP_UNIFIED_FW_DVA, fw_pa, MTP_UNIFIED_FW_SIZE, false,
+                       "MTP SCM FW staging") < 0 ||
+        hv_map_hw(MTP_UNIFIED_FW_DVA, fw_pa, MTP_UNIFIED_FW_SIZE) < 0)
+        return false;
+
+    /* Carve and map the ASCWrap-v8 mailbox page once guest RAM is bound (before verify). */
+    u64 ram_base_tmp = 0, ram_size_tmp = 0;
+    if (hv_t8152_guest_ram(&ram_base_tmp, &ram_size_tmp)) {
+        if (hv_t8152_unified_mmio_allow(MTP_UNIFIED_MBOX_PAGE, MTP_UNIFIED_MBOX_SIZE,
+                                        "MTP ASCWrap-v8 mailbox") < 0)
+            return false;
+    }
+
+    printf("mtp-handoff: J804 unified SCM stage2 tx=0x%lx rx=0x%lx wake=0x%lx fw=0x%lx->0x%lx\n",
+           (unsigned long)tx_pa, (unsigned long)rx_pa, (unsigned long)wake_pa,
+           (unsigned long)MTP_UNIFIED_FW_DVA, (unsigned long)fw_pa);
+    return true;
+}
+
+bool hv_mtp_t8152_unified_prepare(void)
+{
+    if (session_used) {
+        printf("mtp-handoff: J804 unified MTP prepare refused: once per session\n");
+        return false;
+    }
+    session_used = true;
+    freq_mhz = mrs(CNTFRQ_EL0) / 1000000;
+    if (!freq_mhz)
+        freq_mhz = 24;
+
+    if (!identity() || !unified_area_valid(MTP_UNIFIED_AREA_PA)) {
+        printf("mtp-handoff: J804 unified identity or 8 MiB carveout check failed\n");
+        __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    area_pa = MTP_UNIFIED_AREA_PA;
+    asc = asc_init("/arm-io/mtp");
+    if (!asc || !prepare_area()) {
+        printf("mtp-handoff: J804 unified ASC init or Normal-NC ring setup failed\n");
+        __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    /* Zero and clean the 1 MiB FW staging / telemetry window before mapping into SID 4. */
+    memset((void *)(area_pa + MTP_AREA_FW), 0, MTP_UNIFIED_FW_SIZE);
+    dc_cvac_range((void *)(area_pa + MTP_AREA_FW), MTP_UNIFIED_FW_SIZE);
+    sysop("dsb sy");
+
+    int rc = mtp_bringup_handoff_scm(&mb, &ops, area_pa, (void *)area_pa);
+    if (rc != MTP_E_NONE) {
+        printf("mtp-handoff: J804 unified SCM bring-up failed (state=0x%x reason=%u)\n",
+               mb.state, mb.reason);
+        __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    __atomic_store_n(&unified_ready, true, __ATOMIC_RELEASE);
+    if (!hv_mtp_t8152_unified_map_guest()) {
+        __atomic_store_n(&unified_ready, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    printf("mtp-handoff: J804 unified SCM-over-RTKit ready (tx=0x%lx rx=0x%lx wake=0x%lx fw=0x%lx)\n",
+           (unsigned long)mb.tx_dva, (unsigned long)mb.rx_dva, (unsigned long)mb.wake_dva,
+           (unsigned long)mb.fw_dva);
+    return true;
+}
+
+bool hv_mtp_t8152_unified_stop(void)
+{
+    if (!__atomic_load_n(&unified_ready, __ATOMIC_ACQUIRE) && !unified_stopped)
+        return !__atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&unified_ready, false, __ATOMIC_RELEASE);
+    if (unified_stopped)
+        return !__atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);
+    if (asc) {
+        int before = exc_count;
+        enum exc_guard_t saved = exc_guard;
+        exc_guard = GUARD_MARK | GUARD_SILENT;
+        asc_cpu_stop(asc);
+        sysop("dsb sy");
+        exc_guard = saved;
+        if (exc_count != before || asc_cpu_running(asc))
+            __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+    }
+    unified_stopped = true;
+    return !__atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);
+}
+
+void hv_mtp_t8152_unified_poll(void)
+{
+    /*
+     * Windows AppleMtpHid.sys owns the ASCWrap-v8 mailbox (0x314710080) and live
+     * SCM rings exclusively once handed off; Aura must not race on the mailbox FIFO.
+     */
+}
+
+bool hv_mtp_t8152_unified_failed(void)
+{
+    return __atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);
 }

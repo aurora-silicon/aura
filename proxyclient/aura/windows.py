@@ -86,10 +86,13 @@ MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
 MTP_RESERVED_BASE = 0x10020000000
 MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_SIZE = 0x200000
+MTP_RESERVED_SIZE_J804 = 0x800000
 MTP_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
     "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
     "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
+    "j804-v1": {"chip_id": 0x8152, "model": "Mac18,1", "reserved_base": MTP_RESERVED_BASE,
+                "reserved_size": MTP_RESERVED_SIZE_J804},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
@@ -100,6 +103,7 @@ USB_ADT_PROFILES = {
     "j813-v1": (0x8142, "Mac17,3"),
     "j815-v1": (0x8142, "Mac17,4"),
     "j704-v1": (0x8142, "Mac17,2"),
+    "j804-v1": (0x8152, "Mac18,1"),
     "j516c-v1": (0x6031, "Mac15,9"),
     "j514s-v1": (0x6030, "Mac15,6"),
     "j316s-v1": (0x6000, "MacBookPro18,1"),
@@ -109,6 +113,11 @@ USB_ADT_PROFILES = {
 def mtp_reserved_base(profile):
     require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
     return MTP_PROFILES[profile]["reserved_base"]
+
+
+def mtp_reserved_size(profile):
+    require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
+    return MTP_PROFILES[profile].get("reserved_size", MTP_RESERVED_SIZE)
 MAX_IMAGE = 1024 * 1024 * 1024
 N1_PROPERTY = "aura,windows-n1-v1"
 N1_BYTES = 128
@@ -145,6 +154,7 @@ UNIFIED_DISPLAY_PROFILES = {
     "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
+    "j804-v1": {"chip_id": 0x8152, "board_id": 0x22, "model": "Mac18,1"},
 }
 T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
@@ -163,6 +173,13 @@ J813_CPU_OPP_KHZ = (
     (1308000, 1608000, 1932000, 2220000, 2508000, 2820000, 3072000,
      3300000, 3516000, 3720000, 3876000, 4020000, 4176000, 4248000,
      4272000, 4332000, 4428000, 4416000, 4464000),
+)
+# Retained J804 (T8152) PMGR ADT frequencies (matches src/hv/windows/hv_cppc.c).
+J804_CPU_OPP_KHZ = (
+    (972000, 1152000, 1584000, 1980000, 2304000, 2640000, 2940000),
+    (1440000, 1728000, 2040000, 2340000, 2640000, 2940000, 3216000,
+     3468000, 3696000, 3924000, 4092000, 4272000, 4416000, 4476000,
+     4512000, 4536000, 4584000, 4644000, 4692000, 4788000),
 )
 ECPU_HANDOFF_STATE = 2
 ECPU_LAST_STATE = ECPU_HANDOFF_STATE + len(J813_CPU_OPP_KHZ[0]) - 1
@@ -231,12 +248,6 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if t8152:
         require(gic_cpuif == "software", "T8152: gic_cpuif carrier is refused (measurement (f): "
                 "GIC_CPUIF_UNDEF); the software CPU interface is required")
-    if nested_el2 or gic_cpuif != "carrier":
-        rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
-        require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
-        require(rules & T8152_GIC_TRAPALL, "resident lacks the trapped software GIC CPU interface")
-        if nested_el2:
-            require(rules & CAPS2_NESTED_EL2, "resident lacks FEAT_NV2 nested virtualization support")
     if t8152 or ipi != "poll":
         rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
         require(rules & T8152_POLICY, "resident lacks the T8152 stage-2 policy; "
@@ -250,6 +261,12 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
         require(rules & T8152_GIC_TRAPALL, "resident lacks the T8152 trapped software GIC CPU "
                 "interface; never run a J804 guest on it")
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
+    if nested_el2 or gic_cpuif != "carrier":
+        rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
+        require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
+        require(rules & T8152_GIC_TRAPALL, "resident lacks the trapped software GIC CPU interface")
+        if nested_el2:
+            require(rules & CAPS2_NESTED_EL2, "resident lacks FEAT_NV2 nested virtualization support")
     return value & 0xffff
 
 
@@ -477,7 +494,7 @@ def plan_profile(filename):
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
-    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1"),
+    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1", "j804-v1"),
             "unsupported N1 handoff profile")
     if n1 in ("j813-v1", "j813-acquire-v1"):
         require(chip == 0x8142 and model == "Mac17,3",
@@ -485,6 +502,9 @@ def plan_profile(filename):
     elif n1 in ("j815-v1", "j815-acquire-v1"):
         require(chip == 0x8142 and model == "Mac17,4",
                 "J815 N1 handoff requires chip 0x8142 and model Mac17,4")
+    elif n1 == "j804-v1":
+        require(chip == 0x8152 and model == "Mac18,1",
+                "J804 N1 handoff requires chip 0x8152 and model Mac18,1")
     mtp = profile.get("mtp", "disabled")
     if mtp == "rtkit-handoff":
         mtp = next((k for k, v in MTP_PROFILES.items()
@@ -498,13 +518,15 @@ def plan_profile(filename):
     if cpufreq == "boot-dvfs":
         cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1",
                    (0x6030, "Mac15,6"): "j514s-boot-v1"}.get((chip, model), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
-                        "j514s-boot-v1"),
+    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
+                        "j516c-boot-v1", "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
     require(cpufreq != "j815-manual-v1" or (chip == 0x8142 and model == "Mac17,4"),
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
+    require(cpufreq != "j804-manual-v1" or (chip == 0x8152 and model == "Mac18,1"),
+            "j804-manual-v1 CPU frequency handoff requires chip 0x8152 and model Mac18,1")
     require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
             "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
     require(cpufreq != "j514s-boot-v1" or (chip == 0x6030 and model == "Mac15,6"),
@@ -556,7 +578,7 @@ def plan_profile(filename):
         # This reservation is owned by the device ABI, not an optional hint.
         require("aura-mtp-handoff" not in names, "aura-mtp-handoff is an automatic reservation")
         reserved.append({"name": "aura-mtp-handoff", "base": mtp_reserved_base(mtp),
-                         "size": MTP_RESERVED_SIZE})
+                         "size": mtp_reserved_size(mtp)})
     tso = profile.get("tso", False)
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
@@ -643,7 +665,8 @@ def t8152_profile_fields(profile, chip, framebuffer, compatibility, n1, mtp, res
     require(framebuffer == "bgra-shadow", "T8152 requires framebuffer bgra-shadow")
     require(compatibility in ("none", T8152_PMU_UNDEF),
             "T8152 takes guest_compatibility none or t8152-pmu-undef")
-    require(n1 == "disabled" and mtp == "disabled", "T8152 has no N1 or MTP handoff")
+    require(n1 in ("disabled", "j804-v1") and mtp in ("disabled", "j804-v1"),
+            "T8152 only supports disabled or j804-v1 for N1 and MTP handoff")
     require(not reserved, "T8152 profiles take no reserved_memory; guest_ram is the whole guest")
     return (base, top), ipi, on_reset, gic_cpuif
 
@@ -810,7 +833,7 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
     mtp = getattr(plan, "mtp", "disabled")
     if mtp != "disabled":
         mtp_base = mtp_reserved_base(mtp)
-        mtp_end = mtp_base + MTP_RESERVED_SIZE
+        mtp_end = mtp_base + mtp_reserved_size(mtp)
         if aura_limit <= mtp_base < proxy_base + PROXY_HEAP_SIZE:
             mtp_gap = (mtp_base, mtp_end)
             proxy_base = _aligned(mtp_end, 0x10000)
@@ -858,8 +881,8 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j516c-boot-v1",
-                       "j514s-boot-v1"),
+    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
+                       "j516c-boot-v1", "j514s-boot-v1"),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
@@ -871,17 +894,20 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
         require((chip, board, model) == (0x6030, 0x04, "Mac15,6"),
                 "j514s-boot-v1 CPU frequency boot policy requires the exact J514s target")
         return None
+    expected_opps = J813_CPU_OPP_KHZ
     if policy == "j815-manual-v1":
         require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),
                 "CPU frequency ownership requires the exact J815 target")
+    elif policy == "j804-manual-v1":
+        require((chip, board, model) == (0x8152, 0x22, "Mac18,1"),
+                "CPU frequency ownership requires the exact J804 target")
+        expected_opps = J804_CPU_OPP_KHZ
     else:
         require((chip, board, model) == (0x8142, 0x24, "Mac17,3"),
                 "CPU frequency ownership requires the exact J813 target")
     require(isinstance(opp_tables, (list, tuple)) and len(opp_tables) == 2,
             "CPU frequency handoff requires both firmware OPP tables")
-    # J815 shares J813's T8142 CPU OPP table; _require_opp_table() checks it
-    # against the firmware's own ADT OPP tables before admitting handoff.
-    for table, expected in zip(opp_tables, J813_CPU_OPP_KHZ):
+    for table, expected in zip(opp_tables, expected_opps):
         _require_opp_table(table, expected)
     return struct.pack("<I", 1)
 
@@ -1212,6 +1238,9 @@ class HardwareSession:
                         ("live ADT", self._identity_adt_physical, args.devtree_size)]
             if args.video.base and args.video.stride and args.video.height:
                 occupied.append(("scanout", args.video.base, args.video.stride * args.video.height))
+            if plan.mtp != "disabled":
+                occupied.append(("aura-mtp-handoff", mtp_reserved_base(plan.mtp),
+                                 mtp_reserved_size(plan.mtp)))
             t8152_check_window(preflight.adt, args, *guest_ram, occupied)
         preflight._windows_adt_blob()
         if plan.ecpu_boot_state:

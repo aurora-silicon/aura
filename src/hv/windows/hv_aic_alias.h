@@ -88,4 +88,12 @@ int hv_aic_alias_t8152_gpu(const u32 lines[4], bool live);
  */
 int hv_aic_alias_t8152_ane(u32 line, bool live);
 
+/*
+ * T8152 unified 4-tier direct mode: publish the 16 canonical AIC3 aliases matching
+ * Mu T8152FamilyPkg/AcpiTables/CSRT.aslc and Glass AppleAic/aic3_platform.c plus
+ * the two < 1020 SPMI identity entries; false withdraws them (restoring carrier-only
+ * dynamic slot ownership).
+ */
+void hv_aic_alias_t8152_unified(bool live);
+
 #endif
