@@ -103,6 +103,7 @@ static size_t mcc_carveout_count;
 
 /* heapblock */
 static void *heap_base;
+static void *heap_limit;
 static uintptr_t heapblock_high_water(void) { return (uintptr_t)heap_base; }
 ''' + "%(raise_base)s" + r'''
 
@@ -1171,6 +1172,7 @@ struct mcc_carveout { u64 base, size; };
 static struct mcc_carveout mcc_carveouts[1];
 static size_t mcc_carveout_count;
 static void *heap_base;
+static void *heap_limit;
 static uintptr_t heapblock_high_water(void) { return (uintptr_t)heap_base; }
 ''' + function(heap, "heapblock_raise_base") + r'''
 struct adt_property { char name[32]; u32 size; u8 value[16]; };
