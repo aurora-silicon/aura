@@ -1478,15 +1478,15 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_SWITCH_USER_ROOT:
 			if (arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
+			else {
+				bool mon_sw = (caller_ctx[3] & 1ULL) != 0;
+
 				res.rc = gl2_pt_switch_user_root_ctx(pt, cpu_id, arg0, arg1,
 								     arg2, arg3,
-								     (pt->mon_ttbr0 != 0) ?
-								     &caller_ctx[0] : NULL,
-								     (pt->mon_ttbr0 != 0) ?
-								     &caller_ctx[1] : NULL,
-								     (pt->mon_ttbr0 != 0) ?
-								     &caller_ctx[2] : NULL);
+								     mon_sw ? &caller_ctx[0] : NULL,
+								     mon_sw ? &caller_ctx[1] : NULL,
+								     mon_sw ? &caller_ctx[2] : NULL);
+			}
 			break;
 
 		case GL2_PT_OP_ARM_CPU: {
@@ -1494,15 +1494,16 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				res.rc = GL2_PT_ERR_INVAL;
 				break;
 			}
+			bool mon_sw = (caller_ctx[3] & 1ULL) != 0;
 			struct gl2_pt_arm_regs cur_regs = {
-				.tcr_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[1] : ftpm_tcr_el1(),
+				.tcr_el1 = mon_sw ? caller_ctx[1] : ftpm_tcr_el1(),
 				.sctlr_el1 = ftpm_sctlr_el1(),
 				.mair_el1 = ftpm_mair_el1(),
 				.hcr_el2 = ftpm_hcr_el2(),
 				.hcrx_el2 = ftpm_hcrx_el2(),
 				.vbar_el1 = ftpm_vbar_el1(),
-				.ttbr0_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[0] : ftpm_ttbr0_el1(),
-				.ttbr1_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[2] : ftpm_ttbr1_el1(),
+				.ttbr0_el1 = mon_sw ? caller_ctx[0] : ftpm_ttbr0_el1(),
+				.ttbr1_el1 = mon_sw ? caller_ctx[2] : ftpm_ttbr1_el1(),
 				.sprr_perm_el1 = ftpm_sprr_perm_el1(),
 				.sprr_perm_el0 = ftpm_sprr_perm_el0(),
 				.sprr_umask0 = ftpm_sprr_umask0(),
@@ -1519,7 +1520,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				res.rc = GL2_PT_ERR_INVAL;
 			else
 				res.rc = gl2_pt_set_tcr(pt, cpu_id, arg0,
-							(pt->mon_ttbr0 != 0) ?
+							(caller_ctx[3] & 1ULL) ?
 							&caller_ctx[1] : NULL);
 			break;
 
@@ -1576,14 +1577,17 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_PREPARE_SLEEP:
 			if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
+			else {
+				bool mon_sw = (caller_ctx[3] & 1ULL) != 0;
+
 				res.rc = gl2_pt_prepare_sleep_ex(
 					pt, cpu_id, arg0,
-					(pt->mon_ttbr0 != 0) ? &caller_ctx[0] : NULL,
-					(pt->mon_ttbr0 != 0) ? &caller_ctx[1] : NULL,
+					mon_sw ? &caller_ctx[0] : NULL,
+					mon_sw ? &caller_ctx[1] : NULL,
 					(const void *)(base + GL2_FTPM_STACKS_OFF +
 						       (uintptr_t)cpu_id * GL2_FTPM_CPU_STACK_SIZE),
 					GL2_FTPM_CPU_STACK_SIZE);
+			}
 			break;
 
 		case GL2_PT_OP_SET_USER_PERM:

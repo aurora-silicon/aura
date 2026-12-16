@@ -29,6 +29,16 @@
  */
 #define GL2_FRAME_SIZE			208
 #define GL2_FRAME_LIVE			0x474c3246	/* "GL2F" */
+/*
+ * Bitmask of opcodes in 0x0100..0x011F that never access mon_ttbr0 (frame table
+ * or RAM linear map): 0x0100 VERSION, 0x0101 GET_CAPS, 0x0102 SET_LAYOUT,
+ * 0x010B PARK, 0x010E SET_SCTLR, 0x010F SET_MAIR, 0x0110 SET_HCR,
+ * 0x0119 SET_USER_PERM, 0x011C GET_STATS, 0x011D GET_LAST_ERR.
+ * In addition, 0x0112 ENTER_GUEST_CTX (x1 == 0) and 0x0113 LEAVE_GUEST_CTX
+ * ((x1 & 1) == 0), plus fTPM ops (< 0x0100), never access mon_ttbr0.
+ */
+#define GL2_PT_NO_MON_TTBR0_MASK_LO	0xC807
+#define GL2_PT_NO_MON_TTBR0_MASK_HI	0x3201
 
 /* Fixed offsets inside struct gl2_pt_state (verified by _Static_assert in C) */
 #define GL2_PT_OFF_MON_TTBR0		0x10
@@ -460,6 +470,32 @@ gl2_ftpm_vectors:
 	str	x20, [sp, #104]
 .Lbc_enter_skip:
 
+	/*
+	 * Lean path: skip TTBR0_EL1 -> mon_ttbr0 switch (and avoid reading
+	 * TTBR0/TCR/TTBR1) for operations that only touch upper-half monitor
+	 * memory and system registers (e.g. ENTER_GUEST_CTX(s2=0),
+	 * LEAVE_GUEST_CTX(!UNPIN_S2), SET_SCTLR, SET_HCR, SET_USER_PERM,
+	 * VERSION, GET_CAPS, fTPM).
+	 */
+	cmp	x0, #GL2_PT_OP_BASE
+	b.lo	.Lmon_ttbr0_not_needed
+	sub	x10, x0, #GL2_PT_OP_BASE
+	cmp	x10, #32
+	b.hs	.Lmon_ttbr0_needed
+	movz	x11, #GL2_PT_NO_MON_TTBR0_MASK_LO
+	movk	x11, #GL2_PT_NO_MON_TTBR0_MASK_HI, lsl #16
+	lsr	x11, x11, x10
+	tbnz	x11, #0, .Lmon_ttbr0_not_needed
+	cmp	x10, #(GL2_PT_OP_ENTER_GUEST_CTX - GL2_PT_OP_BASE)
+	b.ne	1f
+	cbz	x1, .Lmon_ttbr0_not_needed
+	b	.Lmon_ttbr0_needed
+1:
+	cmp	x10, #(GL2_PT_OP_LEAVE_GUEST_CTX - GL2_PT_OP_BASE)
+	b.ne	.Lmon_ttbr0_needed
+	tbz	x1, #0, .Lmon_ttbr0_not_needed
+
+.Lmon_ttbr0_needed:
 	add	x10, x9, #(GL2_PT_STATE_OFF >> 12), lsl #12
 	add	x10, x10, #(GL2_PT_STATE_OFF & 0xfff)
 	ldr	x11, [x10, #GL2_PT_OFF_MON_TTBR0]
