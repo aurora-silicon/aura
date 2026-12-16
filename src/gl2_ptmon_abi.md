@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.2)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.3)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -31,7 +31,8 @@ and installed the GL2 exception vectors.
   * Callee-saved registers `x19`..`x30`, the caller's GL1 exception context, and
     caller `TTBR0_EL1` / `TCR_EL1` are preserved across the call (except that a
     successful `GL2_PT_OP_SWITCH_USER_ROOT` updates the restored `TTBR0_EL1`
-    and a successful `GL2_PT_OP_SET_TCR` updates the restored `TCR_EL1`).
+    and, on granule/`T0SZ` change, the restored `TCR_EL1`; and a successful
+    `GL2_PT_OP_SET_TCR` updates the restored `TCR_EL1`).
   * Scratch registers `x2`..`x18` are zeroed before `gexit`.
   * The exit path executes `gexit` directly and **never clears `GXF_CONFIG_EL1`**
     or disables GXF after arming.
@@ -54,10 +55,12 @@ and installed the GL2 exception vectors.
     required SPRR permissions (`CODE`: `G:RX N:--`; `STATE`: `G:RW N:--`;
     `RO_VIEW`: `G:RW N:RO`; `MAILBOX`: `G:RW N:RW`; `STACKS`: `G:RW N:--`).
   * It then permanently freezes every L3 table page mapping that window
-    (`GL2_FR_FROZEN`) and every ancestor table slot `(table_pa, index)` on the
-    path from `kernel_root_pa` down to those L3 pages (`frozen_path[]`). No
-    subsequent `WRITE_ENTRY`, `WRITE_BATCH`, `XCHG_ENTRY`, `CMPXCHG_ENTRY`, or
-    `RETYPE` may alter any frozen L3 page or frozen ancestor slot (`-EACCES`).
+    (`GL2_FR_FROZEN`) and **only** the specific ancestor table slots
+    `(table_pa, index)` on the path from `kernel_root_pa` down to those L3
+    pages (`frozen_path[]`). Sibling slots in shared L0/L1/L2 parent tables
+    remain writable for ordinary kernel mappings. No subsequent `WRITE_ENTRY`,
+    `WRITE_BATCH`, `WRITE_RANGE`, `XCHG_ENTRY`, `CMPXCHG_ENTRY`, or `RETYPE`
+    may alter any frozen L3 page or frozen ancestor slot (`-EACCES`).
 * **Faults:**
   * Any synchronous exception taken inside the monitor unwinds to the entry
     frame, runs `gl2_pt_abort_cleanup` (rolling back any in-progress `ADOPT`,
@@ -101,33 +104,60 @@ renumbered or changed incompatibly within a major ABI version.
 
 ### 2.1 Single-machine probe observations (not a hardware specification)
 
-The ABI v1.2 arming and register-mediation model is motivated by a single set
-of test-image probes run on **one M4 MacBook Air on one secondary CPU**. These
-are empirical observations on that single machine, not an architectural
+The ABI v1.2/v1.3 arming and register-mediation model is motivated by two
+test-image probe runs on **one M4 MacBook Air on secondary CPUs**. These are
+empirical observations on that single machine, not an architectural
 specification, and must not be assumed to hold across other SoCs or revisions
 until verified:
 
 * **A. EL2 system-register write blocking under GXF:** While GXF is enabled on
-  a CPU (with SPRR configuration locked as today), EL2 writes to `HCR_EL2`,
+  a CPU (with SPRR configuration locked), EL2 writes to `HCR_EL2`, `HCRX_EL2`,
   `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`, `VTTBR_EL2`,
   and `VTCR_EL2` take an undefined-instruction exception at EL2 (even writing
   back the same value). With GXF disabled they succeed. Not blocked in either
   state: `VBAR_EL1`, `ELR_EL1`, `TPIDR_EL1`, `CPACR_EL1`, `MDCR_EL2`,
-  `CONTEXTIDR_EL1`, `SCTLR_EL12`, `TTBR0_EL12`.
-* **B. `GXF_CONFIG_EL1` lock bits (written from GL2):**
+  `CONTEXTIDR_EL1`, `VNCR_EL2`, fine-grained trap registers (`HFG*`),
+  `CPTR_EL2`, `CNTHCTL_EL2`, `VMPIDR_EL2`, `VPIDR_EL2`, `HSTR_EL2`, and tested
+  guest `_EL12` registers (`SCTLR_EL12`, `TTBR0_EL12`, `TTBR1_EL12`,
+  `TCR_EL12`, `MAIR_EL12`, `VBAR_EL12`, `CPACR_EL12`, `ESR_EL12`, `FAR_EL12`,
+  `ELR_EL12`, `SPSR_EL12`). `TCR2_EL1`, `SCTLR2_EL1`, PIE, and POE are not
+  implemented on that CPU.
+* **A2. GL2 writes to blocked registers (second probe run):** From GL2 with
+  GXF enabled, same-value writes to `HCR_EL2`, `TTBR0_EL1`, `TTBR1_EL1`,
+  `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`, `VTTBR_EL2`, and `VTCR_EL2` all succeed,
+  and a changed `TTBR0_EL1` written from GL2 is observed by EL2 after `gexit`.
+* **B. `GXF_CONFIG_EL1` (`s3_6_c15_c1_2`) bits (written from GL2):**
+  * Bit 0 (`GL2_GXF_CONFIG_EN`): enables GXF.
   * Bit 3 (`GL2_GXF_CONFIG_LOCK_EL2`): traps EL2 writes to `GXF_ENTER_EL1`,
     `GXF_ABORT_EL1`, and `GXF_CONFIG_EL1`; GL2 can clear bit 3 again.
   * Bit 5 (`GL2_GXF_CONFIG_LOCK_STICKY`): same EL2 trapping, plus sticky — GL2
     cannot clear bit 5 and subsequent GL2 writes to `GXF_CONFIG_EL1` trap.
-  * Bits 1, 2, and 4 stick when set and showed no observed effect; bits 6+ were
-    not tested.
-* **C. SPRR registers from EL2 with GXF enabled:** `SPRR_PERM_EL0` and
-  `SPRR_UMASK0` remain writable from EL2; `SPRR_CONFIG_EL1` writes trap once
-  locked; `SPRR_PERM_EL1` (`SPRR_KERNEL`) writes are ignored.
-* **D. Guest entry:** `eret` from GL2 with saved state `EL1h` was an illegal
-  return (stayed in GL2). Guests are therefore entered from EL2 (`eret`) and
-  exit back to EL2; the monitor mediates only the blocked control-register
-  writes around the world switch.
+  * Bits 1, 2, 4, and 6 (tested individually on fresh CPUs in the second probe
+    run): read back and clear cleanly when cleared by GL2, and do not block
+    kernel writes to the GL registers (with bit 4 set, an EL2 read of
+    `VBAR_GL1` succeeded where it otherwise traps). An earlier note describing
+    bits 1, 2, and 4 as sticky was an ordering artifact of the first probe run.
+  * Bits 7..63: did not read back when tested one at a time from GL2.
+* **C. `SPRR_CONFIG_EL1` (`s3_6_c15_c1_0`) bits (walked on an unlocked CPU in
+  the second probe run):**
+  * Bit 0 (`GL2_SPRR_CONFIG_EN`): enables SPRR.
+  * Bit 2 (`GL2_SPRR_CONFIG_LOCK_CONFIG`): sticky lock on `SPRR_CONFIG_EL1`
+    itself (a subsequent clearing write faulted).
+  * Bit 4 (`GL2_SPRR_CONFIG_LOCK_USER_PERM`): causes EL2 writes to
+    `SPRR_PERM_EL0` to be silently ignored and EL2 writes to `SPRR_UMASK0` to
+    trap.
+  * Bit 5 (`GL2_SPRR_CONFIG_LOCK_KERNEL_PERM`): causes EL2 writes to
+    `SPRR_PERM_EL1` (`SPRR_KERNEL`) to be silently ignored.
+  * Bits 1, 3, 6, and 7: read back and clear with no observed effect.
+  * Bits 8..63: did not read back.
+  * With `GXF_CONFIG_EL1` bit 3 alone (without `SPRR_CONFIG_EL1` bit 4),
+    `SPRR_PERM_EL0` and `SPRR_UMASK0` remain writable from EL2.
+* **D. Guest entry and guest Stage-1 writes:** `eret` from GL2 with saved
+  state `EL1h` was an illegal return (stayed in GL2). Guests are therefore
+  entered from EL2 (`eret`) and exit back to EL2; the monitor mediates only
+  the blocked control-register writes around the world switch. A guest writing
+  its own Stage-1 registers with host GXF enabled and locked is not trapped
+  and causes no exit.
 * **E. Guest `genter`:** A guest executing `genter` at guest EL1 or EL0 takes
   an undefined-instruction exception inside the guest; the monitor is not
   entered.
@@ -139,24 +169,26 @@ until verified:
 Before relying on this monitor for security on any target machine, probe and
 confirm:
 
-1. **GL2 writes of every blocked register:** Confirm that GL2 itself can write
-   `HCR_EL2`, `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`,
-   `VTTBR_EL2`, and `VTCR_EL2` while GXF is enabled and bit 3 is set, and that
-   VHE redirection of `TTBR0_EL1`/`TTBR1_EL1`/`TCR_EL1`/`SCTLR_EL1`/`MAIR_EL1`
-   applies from GL2 under `HCR_EL2.E2H == 1`.
-2. **GL2 Stage-2 TLBI sequence:** Confirm `TLBI ALLE1IS`, `TLBI VMALLS12E1IS`,
-   `TLBI IPAS2E1IS`/`IPAS2LE1IS`, and temporary `HCR_EL2.TGE=0` + `TLBI VMALLE1IS`
-   from GL2 behave as architecturally specified while `E2H=1` and GXF is active.
-3. **Untested `GXF_CONFIG_EL1` bits:** Probe bits 6 and above of `GXF_CONFIG_EL1`
-   for side effects or sticky behavior.
-4. **Untested system registers from Fact A:** Check EL2 writability under GXF
-   for remaining translation/hypervisor/debug registers (`TTBR1_EL12`,
-   `TCR_EL12`, `MAIR_EL12`, `VBAR_EL12`, `VBAR_EL2`, `AMAIR_EL1`, `SCTLR_EL2`,
-   `TTBR0_EL2`, `TTBR1_EL2`, `TCR_EL2`, `MAIR_EL2`, `HACR_EL2`, `HSTR_EL2`,
-   `CPTR_EL2`, `CNTHCTL_EL2`, `SPRR_PERM_EL0` effect on `AP[1]==0` slots).
-5. **Cross-SoC verification:** Repeat probes A–E on all target Apple Silicon
+1. **GL2 write to `SPRR_PERM_EL0` with `SPRR_CONFIG_EL1` bit 4 set:** Confirm
+   whether GL2 itself can still write `SPRR_PERM_EL0` (`s3_6_c15_c1_5`) after
+   `SPRR_CONFIG_EL1` bits `{0, 2, 4, 5}` are locked (required for
+   `GL2_PT_OP_SET_USER_PERM` to update JIT user permissions at run time), and
+   confirm whether EL2 `LDTR`/`STTR` on `TTBR1` `AP[1]==0` slots consults
+   `SPRR_PERM_EL0`.
+2. **GL2 write to `HCRX_EL2`:** Confirm GL2 can write `HCRX_EL2`
+   (`s3_4_c1_c2_2`) with GXF enabled and bit 3 set (same pattern as the 8
+   registers already verified in A2).
+3. **GL2 Stage-2 TLBI sequence and local `TLBI ALLE2`:** Confirm `TLBI ALLE1IS`,
+   `TLBI ALLE2`, `TLBI VMALLS12E1IS`, `TLBI IPAS2E1IS`/`IPAS2LE1IS`, and
+   temporary `HCR_EL2.TGE=0` + `TLBI VMALLE1IS` from GL2 behave as
+   architecturally specified while `E2H=1` and GXF is active.
+4. **Nested-virt `VNCR_EL2` permission domain:** Confirm that `NV2` memory
+   redirections via `VNCR_EL2` are checked against normal EL2 SPRR permissions
+   (never GL2 permissions) and therefore cannot reach `N:--` or `N:RO` monitor
+   or page-table frames.
+5. **Cross-SoC verification:** Repeat probes A–F on all target Apple Silicon
    generations (e.g. M1/J313, M4/J713, M5/J716c) and across both P-cores and
-   E-cores, including deep-sleep / CPU-offline resume behavior.
+   E-cores, including deep-sleep / CPU-offline resume and locked-RVBAR wake.
 
 ---
 
@@ -213,27 +245,52 @@ A CPU is considered **armed** iff its state is `GL2_PT_CPU_ARMED` or
 `ENTER_GUEST_CTX`, `LEAVE_GUEST_CTX`, `STAGE2_TLBI`, `SET_CPU_START`,
 `PREPARE_SLEEP`) require the calling CPU to be armed (`-EPERM` otherwise).
 
-#### Boot CPU arming (`GL2_PT_OP_ARM_CPU(0)`)
+#### Boot CPU single hand-over moment (`SET_LAYOUT -> ADOPT -> ARM_CPU`)
 
-Once `GL2_PT_OP_SET_LAYOUT` and `GL2_PT_OP_ADOPT` have completed (`active == 1`),
-arming captures the host baseline (`host_tcr_el1`, `host_sctlr_el1`,
-`host_mair_el1`, `host_hcr_el2`), validates `SPRR_CONFIG_EL1` lock,
-`SPRR_PERM_EL1`, `TTBR1_EL1[47:0] == kernel_root_pa`, `HCR_EL2` (`E2H=1`,
-`TGE=1`, `VM=0`), `SCTLR_EL1.M == 1`, `TCR_EL1` (16 KiB `TG0`/`TG1`, `EPD1=0`,
-`DS=0`, `A1 == asid_in_ttbr1`, valid `T0SZ`/`T1SZ`), and `TTBR0_EL1` (must be
-a typed `USER` root if `EPD0 == 0`; `ASID != mon_asid`). It then:
+Before the boot CPU is armed (while the early kernel is still trusted to bring
+up its own initial page tables, `TTBR1_EL1`, `TCR_EL1`, `MAIR_EL1`, and
+`SCTLR_EL1`, and while all secondary CPUs remain parked in the bootloader's
+monitor-owned reset wait loop), hand-over occurs in a single linear sequence on
+the boot CPU:
 
-1. Clears `VTTBR_EL2 = 0`.
-2. Installs `VBAR_GL1`, `GXF_ABORT_EL1`, and `GXF_ENTER_EL1` to the monitor's
-   fixed handlers.
-3. Sets `GXF_CONFIG_EL1` to `GL2_GXF_CONFIG_EN | GL2_GXF_CONFIG_LOCK_EL2`
-   (bit 0 | bit 3).
-   * Build-time opt-in `GL2_PT_USE_STICKY_GXF_LOCK` selects bit 5
-     (`GL2_GXF_CONFIG_LOCK_STICKY`) instead of bit 3. Bit 5 is **not** enabled
-     by default because it permanently locks out GL2 writes to `GXF_CONFIG_EL1`
-     as well.
-4. Transitions the CPU to `GL2_PT_CPU_ARMED` and sets its bit in
-   `armed_cpu_mask`. Calling `ARM_CPU(0)` again returns `-EBUSY`.
+1. `gl2_ftpm_setup` (`0x0000`) installs the boot CPU's GL2 stack and vectors.
+2. `GL2_PT_OP_SET_LAYOUT` fixes `user_root_level`, `kernel_root_level`,
+   `asid_in_ttbr1`, `SPRR_PERM_EL1`, and the register policy masks.
+3. `GL2_PT_OP_ADOPT` walks and types the live kernel page-table tree, freezes
+   the monitor's upper-half L3 table page(s) and parent path slots, issues
+   `TLBI ALLE2IS + ALLE1IS`, and sets `active = 1`.
+4. `GL2_PT_OP_ARM_CPU(0)` captures the host baseline (`host_tcr_el1`,
+   `host_sctlr_el1`, `host_mair_el1`, `host_hcr_el2`, `host_hcrx_el2`,
+   `host_sprr_perm_el0`), verifies:
+   * `SPRR_CONFIG_EL1` has `EN | LOCK_CONFIG | LOCK_KERNEL_PERM | LOCK_USER_PERM`
+     (bits 0, 2, 4, 5) permanently locked.
+   * `SPRR_PERM_EL1 == pt->sprr_perm_el1` and
+     `(SPRR_PERM_EL0 & 0x0000FFFF0000FFFF) == 0` (all `AP[1]==0` slots `EL0:---`).
+   * `TTBR1_EL1[47:14] == kernel_root_pa`, `SCTLR_EL1.M == 1`, `HCR_EL2` has
+     `E2H=1, TGE=1, VM=0`, `TCR_EL1` has 16 KiB `TG0`/`TG1`, `EPD1=0`, `DS=0`,
+     `A1 == asid_in_ttbr1`, valid `T0SZ`/`T1SZ`, and (if `EPD0 == 0`)
+     `TTBR0_EL1` is a typed `USER` root with `ASID != mon_asid`.
+   It then clears `VTTBR_EL2 = 0`, installs `VBAR_GL1`/`GXF_ABORT_EL1`/
+   `GXF_ENTER_EL1`, sets `GXF_CONFIG_EL1 = GL2_GXF_CONFIG_EN | GL2_GXF_CONFIG_LOCK_EL2`
+   (bit 0 | bit 3; build-time opt-in `GL2_PT_USE_STICKY_GXF_LOCK` selects bit 5
+   instead, which is off by default because it also locks out GL2 writes to
+   `GXF_CONFIG_EL1`), transitions the boot CPU to `GL2_PT_CPU_ARMED`, and sets
+   its bit in `armed_cpu_mask`. Calling `ARM_CPU(0)` again returns `-EBUSY`.
+
+**What the monitor verifies vs. what measured boot covers:**
+* **Verified by the monitor at hand-over:** Every live kernel page-table page,
+  leaf permission, W^X invariant, monitor carveout exclusion, frozen upper-half
+  monitor window, hardware `SPRR_CONFIG_EL1` locks, `SPRR_PERM_EL1`/`EL0`
+  invariants, and the architectural host baseline registers above.
+* **Not verifiable by the monitor (covered by measured boot):** That the early
+  kernel image and init code executing before `ARM_CPU(0)` were untampered,
+  that the initial `KERNEL_EXEC` text pages contain legitimate code (initial
+  kernel text is measured before hand-over rather than scanned retroactively by
+  `ADOPT`), and that early boot did not configure unmonitored DMA/IOMMU engines
+  maliciously. Aura's fTPM measured boot closes this gap by extending the
+  bootloader binary (PCR 0), handoff FDT and command line (PCR 1), kernel image
+  (PCR 4), and boot configuration / initramfs (PCRs 8–9) before transferring
+  control to the kernel.
 
 ### 3.3 Secondary-CPU start, sleep entry, and deep-sleep wake sequences
 
@@ -313,18 +370,49 @@ Before powering off a core or entering deep sleep:
      `GXF_CONFIG_EL1` only upon actual power-off, and wake returns through the
      bootloader reset vector above.
 
-#### Reset-vector protection prerequisites
-For this arming order to hold against a hostile kernel:
-* The bootloader's reset image, any locked-RVBAR relay page, and its reset
-  stack/shared pages must be typed `GL2_PT_FRAME_MONITOR` (never kernel
-  writable), and kernel-writable `spin_table` / `s2r_mailbox` handoffs must be
-  replaced by `GL2_PT_OP_SET_CPU_START`.
-* On M4/M5+ SoCs (`apple_sysregs_unlocked == false`), iBoot locks `RVBAR_LOCK`
-  on every core's `cpu->impl_reg`. On A7–M3 SoCs (`apple_sysregs_unlocked ==
-  true`), `cpu->impl_reg` (`RVBAR` MMIO) is unlocked and PMGR `CPU_START` is
-  reachable via MMIO; closing reset redirection on A7–M3 requires verifying
-  whether `RVBAR_LOCK` can be latched permanently or blocking kernel mappings
-  of the per-CPU `RVBAR` and PMGR `CPU_START` MMIO pages.
+#### Reset-vector protection and boot-time loader memory layout
+
+For the arming order to hold against a hostile kernel, Aura gates page-table
+monitor activation behind BOTH a build-time flag (`GL2_PTMON=1`, default OFF)
+and a runtime boot option (`aura-ptmon`, default OFF), plus a **hardware lock
+check** (no chip-name table):
+
+* Every valid CPU's hardware `RVBAR_LOCK` bit (bit 0 of `cpu->impl_reg`) must
+  already be set by earlier boot stages (`smp_all_rvbars_locked()`). If any
+  CPU's `RVBAR` is unlocked, the loader refuses to enable page-table features
+  with an explicit diagnostic and leaves only the fTPM active.
+* **Frame-table sizing and placement:** One 8-byte record per 16 KiB frame of
+  total DRAM (`dram-base`/`dram-size`), allocated via `top_of_memory_alloc()`
+  as pure data outside the CTXR executable window, together with `mon_ttbr0`:
+
+  | Machine RAM | 16 KiB Frames | Frame Table Size | `mon_ttbr0` Tables |
+  | ---: | ---: | ---: | ---: |
+  | 16 GiB | 1,048,576 | 8 MiB | 48–80 KiB (3–5 pages) |
+  | 24 GiB | 1,572,864 | 12 MiB | 48–80 KiB (3–5 pages) |
+  | 32 GiB | 2,097,152 | 16 MiB | 48–80 KiB (3–5 pages) |
+  | 64 GiB | 4,194,304 | 32 MiB | 48–80 KiB (3–5 pages) |
+  | 128 GiB | 8,388,608 | 64 MiB | 64–96 KiB (4–6 pages) |
+
+* **Monitor-owned regions (`GL2_PT_FRAME_MONITOR` at boot):**
+  * Monitor carveout `CODE` (`0x00000..0x10000`), `STATE` (`0x10000..0x20000`),
+    `RO_VIEW` (`0x20000..0x30000`), and `STACKS` (`0x34000..0x54000`). The
+    16 KiB fTPM `MAILBOX` (`0x30000..0x34000`) stays `ORDINARY` so the fTPM
+    driver can write commands while the monitor's upper-half frozen window
+    enforces its exact mapping.
+  * The frame table and `mon_ttbr0` page-table pages.
+  * The resident Stage 2 bootloader image `[_base, _end)` (which includes
+    `.bss.smp_shared`, `spin_table`, `s2r_mailbox`, `kernel_park`, and the
+    16 KiB `gl2_ptmon_reset_trampoline` page), any locked-RVBAR relay page,
+    `relocated_from`, and all secondary CPU reset stacks.
+* **Removal of kernel-writable start addresses:** When `GL2_PTMON` is active,
+  the loader strips `cpu-release-addr` from `/cpus/cpu@*` and deletes
+  `/chosen/aurora,s2r-mailbox` from the handoff FDT before PCR 1 measurement.
+  Secondary start and deep-sleep wake run exclusively through
+  `GL2_PT_OP_SET_CPU_START` -> `gl2_ptmon_reset_wait_and_enter()` ->
+  `gl2_ptmon_reset_trampoline` -> `gl2_ftpm_reset_entry` (blob offset
+  `0x0500`), which locks `SPRR_CONFIG_EL1` (bits `{0, 2, 4, 5}`), switches
+  `GXF_ENTER_EL1` to `0x0100`, locks `GXF_CONFIG_EL1` bit 3, installs the
+  validated start request, and `gexit`s directly into `KERNEL_EXEC` text.
 
 ### 3.4 TLB invalidation and out-of-scope hardware
 
@@ -347,7 +435,7 @@ For this arming order to hold against a hostile kernel:
 
 ## 4. Architectural Model, Permission Decoding, and Validation Rules
 
-### 4.1 Stage-1 SPRR permission decoding and `SPRR_PERM_EL0` independence
+### 4.1 Stage-1 SPRR permission decoding and `SPRR_PERM_EL0` locking decision
 
 Under Apple SPRR, a Stage-1 leaf descriptor's 4-bit slot index (`0..15`) is
 formed from four architecture-defined Stage-1 PTE bits:
@@ -360,20 +448,32 @@ where `AP[2]` = bit 7 (`PTE_AP_RO`), `AP[1]` = bit 6 (`PTE_AP_EL0`),
 `PXN` = bit 53, `UXN` = bit 54.
 
 The validator decodes privileged permissions **solely from hardware-locked
-`SPRR_PERM_EL1`** (`s3_6_c15_c1_6`, verified locked via `SPRR_CONFIG_EL1`
-`EN | LOCK_CONFIG | LOCK_KERNEL_PERM`):
+`SPRR_PERM_EL1`** (`s3_6_c15_c1_6`):
 
 * `nib_el1 = (SPRR_PERM_EL1 >> (slot * 4)) & 0xF` -> normal privileged (`k_rwx`)
   and guarded (`g_rwx`) permissions.
-* **Independence from unlocked `SPRR_PERM_EL0`:** Any Stage-1 leaf with
-  `AP[1] == 1` (`PTE_AP_EL0`) is conservatively treated as **always potentially
-  user-writable**, regardless of `SPRR_PERM_EL0`.
-* **Remaining `SPRR_PERM_EL0` exposure (Fact C):** `SPRR_PERM_EL0` and
-  `SPRR_UMASK0` remain writable from EL2 with GXF on. Closing this completely
-  requires verifying on hardware that `SPRR_PERM_EL0` cannot grant access on
-  `AP[1] == 0` slots (or locking/mediating `SPRR_PERM_EL0`).
+* **Why `SPRR_PERM_EL0` is locked (not left unlocked):** Even though no
+  `MONITOR` frame is ever mapped in any user (`TTBR0`) table and every
+  `AP[1] == 1` leaf is already treated as potentially user-writable, a hostile
+  kernel executing at EL2 under VHE (`E2H=1`) can execute unprivileged load/store
+  instructions (`LDTR`/`STTR`) against **upper-half (`TTBR1`)** virtual
+  addresses whose leaves use `AP[1] == 0` slots (such as `STATE`/`STACKS` in
+  slot 1, read-only page-table pages in slots 8/11, or `KERNEL_EXEC` pages in
+  slot 10). If `SPRR_PERM_EL0` remained writable by EL2, a hostile kernel could
+  program `EL0:RW` into slot 1, 8, 10, or 11 and read or overwrite `STATE`,
+  page tables, or approved kernel code with `LDTR`/`STTR`.
+* **Mitigation:** `SPRR_CONFIG_EL1` is locked with all four bits
+  `EN | LOCK_CONFIG | LOCK_USER_PERM | LOCK_KERNEL_PERM` (`0x35`, bits
+  `{0, 2, 4, 5}`). `ARM_CPU` verifies bit 4 is set and that all eight
+  `AP[1] == 0` nibbles (slots `0..3` and `8..11`, mask `0x0000FFFF0000FFFF`)
+  are `0` (`EL0:---`). Runtime EL0 JIT permission switches use
+  `GL2_PT_OP_SET_USER_PERM` (`0x0119`), which enforces the same zero mask on
+  slots `0..3` and `8..11` while allowing arbitrary EL0 permissions on user
+  slots `4..7` and `12..15` (`AP[1] == 1`). (Hardware probe item 1 in §2.2
+  verifies that GL2 itself can still write `SPRR_PERM_EL0` after bit 4 is set.)
 
-Architectural `DBM` (PTE bit 51) is also treated as potentially writable:
+Architectural `DBM` (PTE bit 51) and user slots (`AP[1] == 1`) are always
+treated as potentially writable:
 
 * `writable = (k_rwx & W) || (pte & PTE_AP_EL0) || (pte & PTE_DBM)`
 * `k_exec   = (k_rwx & X)`
@@ -416,27 +516,82 @@ and use standard AArch64 Stage-2 attributes (not SPRR slots):
   * **Passed through untouched:** `MemAttr[5:2]`, `S2AP[1]` (`[6]`), `SH[9:8]`,
     `AF[10]`, `XN[54:53]`, and software bits **`[58:55]`**.
 
-### 4.4 Exact page-table validation rules
+### 4.4 Exact page-table validation rules and alternate user granules
 
-1. **Target table slot:** `table_pa` must be 16 KiB aligned, in managed RAM,
-   typed `GL2_PT_FRAME_PT` or `GL2_PT_FRAME_S2_PT`, NOT frozen (`GL2_FR_FROZEN == 0`),
-   NOT a frozen monitor-window path slot (`frozen_path[]`), with
-   `frame.pt_level == expected_level` and `index < max_entries(expected_level)`
-   (`2` at L0, `2048` at L1..L3).
-2. **Table entries (L0..L2, `Valid=1, Type=1`):** `[49:48] == 0` and `[63:59] == 0`;
-   target PA must be in RAM and typed with the **same table type** (`PT -> PT`
-   with matching `root_kind`; `S2_PT -> S2_PT`), with
-   `child.pt_level == parent.pt_level + 1`. Increments `child.parent_ref_cnt`.
+#### Declared OS-side contract (ABI requirements)
+* **Whole-frame 16 KiB roots:** Every 16 KiB Stage-1 (`PT`) or Stage-2 (`S2_PT`)
+  root table must occupy one dedicated 16 KiB physical frame (no sub-page slab
+  sharing of 16-byte L0 roots). A 4 KiB user root occupies one 4 KiB sub-table
+  inside a `USER_4K_PT` frame; a 64 KiB user root occupies one 64 KiB-aligned
+  4-frame `USER_64K_PT` table.
+* **Zero-filled pages on retype:** Freshly allocated table pages (16 KiB,
+  4 KiB, or 64 KiB) must arrive zero-filled before `GL2_PT_OP_RETYPE`; the
+  monitor verifies zero-fill via `mon_ttbr0`.
+* **Strict table attributes and contiguous hint:** Early kernel mappings omit
+  hierarchical table attributes `[63:59]` and `Contiguous` bit 52, so both
+  `ADOPT` and runtime validation strictly require `[63:59] == 0` on table
+  descriptors and `bit[52] == 0` on leaf descriptors.
+
+#### Alternate user translation granules (4 KiB and 64 KiB — ZERO extra memory)
+On a 16 KiB host kernel, user processes (`TTBR0_EL1`) may use 4 KiB (for
+example, x86 emulation) or 64 KiB translation granules. Both fit inside the
+existing 8-byte-per-16-KiB-frame record with **0 bytes of additional RAM**:
+
+* **`GL2_PT_FRAME_USER_4K_PT` (`type = 5`, 4 KiB user granule):**
+  * One 16 KiB frame holds up to **4 × 4 KiB user sub-tables** (offsets
+    `0x0000`, `0x1000`, `0x2000`, `0x3000`, 512 entries per level at L0..L3).
+  * Frame record bit layout: `[2:0]=5`, `[3]=PT_LOCK`, `[4]=TYPE_LOCK`,
+    `[20:5]` = 4 × 4-bit sub-table descriptors (`[1:0]=level`, `[2]=is_root`,
+    `[3]=typed`), `[35:21]` = 15-bit frame-wide sum of `parent_ref_cnt`,
+    `[47:36]` = 12-bit frame-wide sum of `valid_cnt` (`<= 2048`), `[63:48]` =
+    16-bit frame-wide sum of `root_pin_cnt`.
+  * **Tradeoff documented:** Because `parent_ref_cnt` is frame-wide, a 4 KiB
+    sub-table can be reused at the same level as soon as its 512 entries are
+    cleared, while changing a sub-slot's level or returning the 16 KiB frame to
+    `ORDINARY` requires all 4 sub-tables in that frame to drain to
+    `ref_cnt == 0 && valid_cnt == 0 && aux_cnt == 0` (matching per-level 4 KiB
+    slab caches; storing per-sub-table refcounts independently would require a
+    +2 B/frame = +16 MiB side array on 128 GiB).
+  * **Leaf geometry:** L3 maps a 4 KiB page (`OA[47:12]`) whose type check and
+    `ref_cnt` apply to the containing 16 KiB frame (up to 4 leaves from one
+    table cleanly increment `ref_cnt` by 4); L2 maps a 2 MiB block (`128` 16 KiB
+    frames, `OA[47:21]`, `[20:12] == 0`); L1 1 GiB blocks (`65,536` frames) are
+    refused (`-EINVAL`) to bound non-preemptible GL2 latency.
+  * **Architectural assumptions (pending final Linux 4K geometry write-up):**
+    Standard ARMv8-A `DS=0` 48-bit VA/PA starting levels (`T0SZ` in `16..24`
+    for L0, `25..33` for L1, `34..39` for L2) and 4 KiB-aligned `TTBR0_EL1.BADDR`.
+* **`GL2_PT_FRAME_USER_64K_PT` (`type = 6`, 64 KiB user granule):**
+  * Spans **4 contiguous 16 KiB frames** (64 KiB aligned). Head frame 0 carries
+    `PT_LOCK`, `parent_ref_cnt`, `root_pin_cnt`, `is_root`, and `valid_cnt` for
+    slots `0..2047`; tail frames 1..3 set `GL2_FR_64K_TAIL` (`bit[7]`) and hold
+    `valid_cnt` for slots `2048..4095`, `4096..6143`, and `6144..8191`.
+  * **Geometry (`DS=0`, levels 1..3):** L1 has 64 entries (`T0SZ` `16..21`,
+    tables only), L2 has 8192 entries (`T0SZ` `22..34`, tables or 512 MiB blocks
+    = `32,768` frames), L3 has 8192 entries (`T0SZ` `35..39`, 64 KiB pages = 4
+    frames, `[15:12] == 0`).
+
+#### Validation rules
+1. **Target table slot:** `table_pa` must be aligned to its table granule
+   (16 KiB for `PT`/`S2_PT`, 4 KiB for `USER_4K_PT`, 64 KiB head frame for
+   `USER_64K_PT`), in managed RAM, NOT frozen (`GL2_FR_FROZEN == 0`), NOT a
+   frozen monitor-window path slot (`frozen_path[]`), with matching level and
+   `index < max_entries`.
+2. **Table entries (L0..L2, `Valid=1, Type=1`):** `[49:48] == 0` and `[63:59] == 0`
+   (and `[15:12] == 0` for 64 KiB); target PA must be in RAM and typed with the
+   **same table type** (`PT -> PT` with matching `root_kind`; `S2_PT -> S2_PT`;
+   `USER_4K_PT -> typed USER_4K_PT sub-table`; `USER_64K_PT -> head USER_64K_PT`),
+   with `child.level == parent.level + 1`. Increments `child.parent_ref_cnt`.
 3. **Architectural descriptor legality:** L0/L1 block descriptors, L3 reserved
    descriptors (`Valid=1, Type=0`), and `Contiguous` (bit 52) are rejected
    (`-EINVAL`).
-4. **Stage-1 W^X:** No Stage-1 leaf may have both `k_exec` and `writable` (`-EACCES`).
+4. **Stage-1 W^X:** No Stage-1 leaf (16 KiB, 4 KiB, or 64 KiB) may have both
+   `k_exec` and `writable` (`-EACCES`).
 5. **Monitor-owned frames (`MONITOR`):**
-   * Stage-1 (post-activation): never mappable at all (`-EACCES`).
+   * Stage-1 (post-activation, any granule): never mappable at all (`-EACCES`).
    * Stage-2: **never mappable at all**, even read-only (`-EACCES`).
    * Initial activation `ADOPT` with `ALLOW_MONITOR_GL`: permits pre-existing
      `N:--` mappings (and `G:RW, N:RO` for `RO_VIEW`) inside the frozen window.
-6. **Page-table frames (`PT` and `S2_PT`, including frozen frames):**
+6. **Page-table frames (`PT`, `S2_PT`, `USER_4K_PT`, `USER_64K_PT`):**
    * Stage-1: never `writable`, `k_exec`, or `g_exec` (`-EACCES`).
    * Stage-2: never `s2_writable` (`-EACCES`).
 7. **Privileged-executable frames (`KERNEL_EXEC`):**
@@ -448,13 +603,13 @@ and use standard AArch64 Stage-2 attributes (not SPRR slots):
 8. **Ordinary frames (`ORDINARY`):**
    * Stage-1: `k_exec` and `g_exec` forbidden (`-EACCES`); `writable` increments `w_map_cnt`.
    * Stage-2: allowed; `s2_writable` increments `w_map_cnt` (preventing retype
-     to `PT`/`S2_PT`/`KERNEL_EXEC` while a guest holds a writable mapping).
+     to any PT type or `KERNEL_EXEC` while a guest holds a writable mapping).
 9. **Non-RAM (MMIO) leaves:** Must not partially overlap RAM (`-EINVAL`), must
    not overlap monitor carveout / frame table / monitor `TTBR0` tables
    (`-EACCES`), and (for Stage-1) must not set `k_exec` or `g_exec` (`-EACCES`).
-10. **L2 32 MiB block leaves (Stage-1 and Stage-2):** Validated and
-    reference-counted across all 2048 covered 16 KiB frames (32 MiB aligned,
-    `[24:14] == 0`), with full rollback on failure.
+10. **Multi-frame leaves (64 KiB pages; 16K/32 MiB, 4K/2 MiB, 64K/512 MiB L2
+    blocks):** Validated and reference-counted across every covered 16 KiB
+    frame, with full rollback on failure.
 
 ---
 
@@ -468,12 +623,12 @@ the value captured when the first CPU arms (`GL2_PT_OP_ARM_CPU`).
 
 | Bits | Field | Why mutable on a VHE host | Additional invariant |
 | --- | --- | --- | --- |
-| `[5:0]` | `T0SZ` | Identity-map and lower-half VA size adjustments | When `EPD0 == 0`, must stay within the single starting-level range for `user_root_level` (`[16,16]` L0, `[17,27]` L1, `[28,38]` L2, `[39,48]` L3) to prevent level-confusion attacks; when `EPD0 == 1`, `[16,48]`. |
-| `[7]` | `EPD0` | Lower-half walk disable used by `TTBR0` PAN / uaccess paths | None (disables lower-half walks when `1`). |
+| `[5:0]` | `T0SZ` | Identity-map and lower-half VA size adjustments | When `EPD0 == 0`, must stay within the single starting-level range for the CPU's active `(user_granule, user_root_level)`; when `EPD0 == 1`, `[16,48]`. |
+| `[7]` | `EPD0` | Lower-half walk disable used by `TTBR0` PAN / uaccess paths | When `EPD0 == 0`, requires an active validated user root (`active_user_root_pa != 0`). |
+| `[15:14]` | `TG0` | Alternate user granule (`16K` / `4K` / `64K`) | Changed atomically by `GL2_PT_OP_SWITCH_USER_ROOT`; `SET_TCR` permits `TG0` only when matching the CPU's active user root granule (or `16K` while `EPD0 == 1`). |
 
-All other bits (`TG0`, `TG1`, `T1SZ`, `A1`, `EPD1`, `IRGN*`/`ORGN*`/`SH*`,
-`IPS`, `AS`, `TBI*`, `HA`, `HD`, `HPD*`, `DS`, etc.) are **immutable** after
-arming.
+All other bits (`TG1`, `T1SZ`, `A1`, `EPD1`, `IRGN*`/`ORGN*`/`SH*`, `IPS`,
+`AS`, `TBI*`, `HA`, `HD`, `HPD*`, `DS`, etc.) are **immutable** after arming.
 
 ### 5.2 `SCTLR_EL1` (`GL2_PT_SCTLR_MUTABLE_MASK = 0x000017C8C8002000`)
 
@@ -496,31 +651,51 @@ All other bits (`M` MMU enable, `C`/`I` caches, `WXN`, `SPAN`, `EE`, `UCI`,
 
 Zero mutable bits. `GL2_PT_OP_SET_MAIR` accepts **only** `mair_el1 == host_mair_el1`.
 
-### 5.4 `HCR_EL2` (`MUST_SET = 0x000000048038003B`, `MUST_CLR = 0x00002C0008001000`)
+### 5.4 `HCR_EL2` (`MUST_SET = 0x0000000400300003`, `MUST_CLR = 0x0000000008000000`) and `HCRX_EL2`
 
-`GL2_PT_OP_SET_HCR` permits only two classes:
-1. **Host class:** exact match `hcr_el2 == host_hcr_el2`.
-2. **Guest class:** requires an active validated Stage-2 root on the calling
-   CPU (`active_s2_root_pa != 0`), all `MUST_SET` bits = `1`, and all
+The `HCR_EL2` policy enforces **only** what is required for monitor safety —
+never host-comfort choices that vary across kernel/KVM versions, and **fully
+permitting nested virtualization (`NV`, `NV1`, `NV2`) and `DC`**.
+
+`GL2_PT_OP_SET_HCR` permits three classes:
+1. **Class 1 — Host baseline:** exact match `hcr_el2 == host_hcr_el2`
+   (`E2H=1, TGE=1, VM=0`).
+2. **Class 2 — Host Stage-2 maintenance:**
+   `(host_hcr_el2 & ~TGE) | MUST_SET`, gated on an active validated Stage-2
+   root (`active_s2_root_pa != 0`). Used by KVM outside guest runs around
+   guest address-translation (`AT`) and `TLBI` sequences.
+3. **Class 3 — General guest class (including nested virtualization):** gated
+   on `active_s2_root_pa != 0`, requiring all `MUST_SET` bits = `1` and all
    `MUST_CLR` bits = `0`:
 
-| Bit | Field | Class | Justification |
+| Bit | Field | Class | Monitor-safety justification |
 | ---: | --- | --- | --- |
-| `0` | `VM` | `MUST_SET` | Enables Stage-2 translation for guest EL1&0 so all guest accesses pass through validated `S2_PT` tables. |
-| `1` | `SWIO` | `MUST_SET` | Promotes guest set/way cache invalidations to clean+invalidate so a guest cannot discard host dirty lines. |
-| `3` | `FMO` | `MUST_SET` | Routes physical FIQs to host EL2, never directly to the guest. |
-| `4` | `IMO` | `MUST_SET` | Routes physical IRQs to host EL2. |
-| `5` | `AMO` | `MUST_SET` | Routes physical SErrors to host EL2. |
-| `19` | `TSC` | `MUST_SET` | Traps guest `SMC` instructions to host EL2. |
-| `20` | `TIDCP` | `MUST_SET` | Traps guest IMPLEMENTATION DEFINED system-register accesses (including Apple SPRR/GXF impdef space) to host EL2. |
-| `21` | `TACR` | `MUST_SET` | Traps guest writes to `ACTLR_EL1` (implementation-defined auxiliary controls). |
-| `31` | `RW` | `MUST_SET` | Keeps guest EL1 in AArch64 execution state. |
-| `34` | `E2H` | `MUST_SET` | Preserves VHE host translation regime across guest exits and monitor calls. |
-| `12` | `DC` | `MUST_CLR` | Prevents default-cacheable mode from bypassing Stage-1/Stage-2 semantics. |
-| `27` | `TGE` | `MUST_CLR` | Must be clear in guest context so EL1&0 uses Stage-2 rather than host EL2&0. |
-| `42` | `NV` | `MUST_CLR` | Disables nested virtualization in guest EL1. |
-| `43` | `NV1` | `MUST_CLR` | Disables nested virtualization EL1 trap redirection. |
-| `45` | `NV2` | `MUST_CLR` | Disables nested virtualization VNCR redirection. |
+| `0` | `VM` | `MUST_SET` | Mandatory whenever `TGE == 0`: enforces validated Stage-2 translation for EL1&0 so code at EL1 cannot access arbitrary physical memory via an unvalidated guest Stage-1 table. |
+| `1` | `SWIO` | `MUST_SET` | Promotes guest set/way cache invalidations to clean+invalidate so a guest cannot discard dirty monitor/host cache lines in RAM. |
+| `20` | `TIDCP` | `MUST_SET` | Traps EL1/EL0 IMPLEMENTATION DEFINED system-register accesses (including Apple SPRR/GXF impdef encoding space) to EL2. |
+| `21` | `TACR` | `MUST_SET` | Traps guest accesses to `ACTLR_EL1` (implementation-defined auxiliary CPU controls). |
+| `34` | `E2H` | `MUST_SET` | Preserves the VHE EL2&0 translation regime under the host kernel and monitor at all times; clearing `E2H` would switch the EL2 translation regime out from under the host/monitor. |
+| `27` | `TGE` | `MUST_CLR` | Must be `0` in guest/maintenance context so EL1&0 executes under Stage-2 rather than host EL2&0. |
+
+* **Explicitly unconstrained bits:**
+  * `NV[42]`, `NV1[43]`, `NV2[45]`, `DC[12]`: affect only guest EL1 behavior
+    under an enforced Stage-2 translation. With `NV2`, guest EL1 register
+    accesses redirect to memory at `VNCR_EL2`, which is a **host EL2&0 virtual
+    address** translated through the host kernel's monitor-validated tables
+    (and `VNCR_EL2` was observed unblocked at EL2 in probe run 2). `VNCR_EL2`
+    therefore needs no monitor value check; probe item 4 in §2.2 confirms
+    hardware applies normal EL2 (never GL2) SPRR permissions to `VNCR_EL2`
+    memory accesses.
+  * `FMO[3]`, `IMO[4]`, `AMO[5]`, `TSC[19]`, `RW[31]`: affect host/KVM guest
+    interrupt routing, `SMC` trapping, and guest width (host comfort, not
+    monitor integrity — a guest cannot enter GL2 or bypass Stage-2 regardless),
+    so KVM may set or clear them freely across kernel versions.
+* **`HCRX_EL2` (`s3_4_c1_c2_2`, mediated when `FEAT_HCX` is implemented):**
+  Observed blocked at EL2 under GXF in probe run 2. Mediated in a single call
+  alongside `HCR_EL2` via `ENTER_GUEST_CTX` (`x5 = guest_hcrx_el2`) and
+  `LEAVE_GUEST_CTX` (restores `host_hcrx_el2`). No guest `HCRX_EL2` bit can
+  weaken EL2 VHE, Stage-2 enforcement, or GL2/SPRR isolation, so all guest
+  `HCRX_EL2` values are accepted once `active_s2_root_pa != 0`.
 
 ### 5.5 `VTCR_EL2` invariants
 
@@ -541,16 +716,17 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010002` for v1.2), `x1 = feature_flags`
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010003` for v1.3), `x1 = feature_flags`
   (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
   `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
-  `STAGE2`, `CPU_LIFECYCLE`).
+  `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
+  `WRITE_RANGE`).
 
 ### `0x0101` — `GL2_PT_OP_GET_CAPS`
-* **Arguments:** `x1 = cap_id` (`0..11`: `MAX_BATCH`, `GRANULE_SHIFT`,
+* **Arguments:** `x1 = cap_id` (`0..12`: `MAX_BATCH`, `GRANULE_SHIFT`,
   `RAM_BASE`, `RAM_SIZE`, `FRAME_TABLE_PA`, `FRAME_TABLE_SIZE`, `MAX_CPUS`,
   `MON_ASID`, `TCR_MUTABLE_MASK`, `SCTLR_MUTABLE_MASK`, `HCR_GUEST_MUST_SET`,
-  `HCR_GUEST_MUST_CLR`)
+  `HCR_GUEST_MUST_CLR`, `MAX_RANGE`)
 * **Returns:** `x0 = 0, x1 = value`; or `x0 = -EINVAL, x1 = 0`.
 
 ### `0x0102` — `GL2_PT_OP_SET_LAYOUT`
@@ -573,18 +749,29 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
   `kernel_root_pa`, issues `TLBI ALLE2IS + ALLE1IS`, and commits `active = 1`.
 
 ### `0x0104` — `GL2_PT_OP_RETYPE`
-* **Arguments:** `x1 = page_pa`, `x2 = new_type` (`PT`, `S2_PT`, or `ORDINARY`),
-  `x3 = pt_level`, `x4 = pt_flags`
+* **Arguments:** `x1 = page_pa`, `x2 = new_type` (`PT`, `S2_PT`, `USER_4K_PT`,
+  `USER_64K_PT`, or `ORDINARY`), `x3 = pt_level`, `x4 = pt_flags`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Transitions:**
-  * `ORDINARY -> PT`: requires `w_map_cnt == 0`, issues `TLBI ALLE2IS + ALLE1IS`,
-    verifies page is all-zero via monitor `TTBR0`, commits `PT`.
-  * `ORDINARY -> S2_PT`: `pt_flags` may set only `GL2_PT_RETYPE_IS_ROOT`
-    (`RETYPE_KERNEL` rejected with `-EINVAL`); requires `w_map_cnt == 0`,
-    issues `TLBI ALLE2IS + ALLE1IS`, verifies all-zero, commits `S2_PT`.
-  * `PT -> ORDINARY` / `S2_PT -> ORDINARY`: requires `!GL2_FR_FROZEN`,
-    `parent_ref_cnt == 0`, `root_pin_cnt == 0`, `valid_cnt == 0`; issues
-    `TLBI ALLE2IS + ALLE1IS`, commits `ORDINARY`.
+  * `ORDINARY -> PT`: 16 KiB aligned; requires `w_map_cnt == 0`, issues
+    `TLBI ALLE2IS + ALLE1IS`, verifies all 2048 words are zero via `mon_ttbr0`,
+    commits `PT`.
+  * `ORDINARY -> S2_PT`: 16 KiB aligned; `pt_flags` may set only
+    `GL2_PT_RETYPE_IS_ROOT`; requires `w_map_cnt == 0`, issues
+    `TLBI ALLE2IS + ALLE1IS`, verifies all-zero, commits `S2_PT`.
+  * `ORDINARY/USER_4K_PT -> USER_4K_PT`: 4 KiB aligned `sub_pa`, `pt_level` in
+    `0..3`, `pt_flags` only `0` or `GL2_PT_RETYPE_IS_ROOT`. First sub-table in
+    an `ORDINARY` 16 KiB frame requires `w_map_cnt == 0`, flushes TLBs, and
+    verifies the full 16 KiB frame is zeroed; activating an untyped sibling
+    4 KiB slot in an existing `USER_4K_PT` frame verifies its 512 words are
+    zeroed without needing a TLBI.
+  * `ORDINARY -> USER_64K_PT`: 64 KiB aligned, `pt_level` in `1..3`, `pt_flags`
+    only `0` or `GL2_PT_RETYPE_IS_ROOT`. Locks all 4 contiguous 16 KiB frames
+    in ascending order, requires all 4 `ORDINARY` with `w_map_cnt == 0`,
+    flushes TLBs, verifies all 8192 words are zeroed, marks head + 3 tails.
+  * `PT / S2_PT / USER_4K_PT / USER_64K_PT -> ORDINARY`: requires `!GL2_FR_FROZEN`,
+    `parent_ref_cnt == 0`, `root_pin_cnt == 0`, `valid_cnt == 0` (across all 4
+    frames for `USER_64K_PT`); issues `TLBI ALLE2IS + ALLE1IS`, commits `ORDINARY`.
   * `KERNEL_EXEC -> ORDINARY`: requires `x_map_cnt == 0`; issues
     `TLBI ALLE2IS + ALLE1IS`, commits `ORDINARY`.
 
@@ -611,17 +798,25 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
   `-err, 0` on validation error.
 
 ### `0x0109` — `GL2_PT_OP_SWITCH_USER_ROOT`
-* **Arguments:** `x1 = root_pa`, `x2 = asid` (16-bit ASID in `[15:0]`; `[63:16]` must be `0`; `CnP` is always `0`)
+* **Arguments:** `x1 = root_pa`, `x2 = asid` (16-bit ASID in `[15:0]`; `[63:16]`
+  must be `0`; `CnP` is always `0`), `x3 = granule_cfg` (`0` = default 16 KiB
+  root at `user_root_level` with baseline `T0SZ`; or
+  `GL2_PT_SWITCH_USE_GRANULE | (granule << 8) | t0sz` where `granule` is
+  `GL2_PT_GRANULE_16K (0)`, `4K (1)`, or `64K (2)`), `x4..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, calling CPU is armed (`ARMED` or `REARMED`; `-EPERM` before arming).
 * **Semantics:** Rejects `asid > 0xFFFF` (`-EINVAL`) and `asid == mon_asid`
-  (`-EACCES`). Validates and pins `root_pa` as a `USER` root at `user_root_level`.
-  * **Default (`asid_in_ttbr1 == 0`, one register written):** sets restored
-    `TTBR0_EL1 = (asid << 48) | root_pa` (`CnP = 0`). `TTBR1_EL1` never changes
-    at run time.
-  * **Optional (`asid_in_ttbr1 == 1` via `GL2_PT_LAYOUT_ASID_IN_TTBR1`):**
-    writes `TTBR1_EL1 = (asid << 48) | kernel_root_pa` and sets restored
-    `TTBR0_EL1 = root_pa` (`CnP = 0`).
+  (`-EACCES`). Validates and pins `root_pa` as a typed user root for `granule`,
+  and validates `t0sz` against `(granule, root_level)`.
+  * **Default (`asid_in_ttbr1 == 0`, one register written on same-granule switch):**
+    sets restored `TTBR0_EL1 = (asid << 48) | (root_pa & baddr_mask)` (`CnP = 0`,
+    with 4 KiB / 16 KiB / 64 KiB `baddr_mask`). `TTBR1_EL1` never changes at run time.
+  * **Optional (`asid_in_ttbr1 == 1`):** writes `TTBR1_EL1 = (asid << 48) | kernel_root_pa`
+    and sets restored `TTBR0_EL1 = root_pa & baddr_mask`.
+  * **Granule or `T0SZ` change:** updates the restored `TCR_EL1` (`TG0` and
+    `T0SZ` fields) and executes a local `TLBI ALLE2` (`dsb nsh; tlbi alle2; dsb nsh; isb`)
+    in the same monitor call. Same-granule switches (`16K -> 16K`) pay zero
+    `TCR_EL1` or `TLBI` overhead.
   * Unpins the previous `active_user_root_pa` on this CPU.
 
 ### `0x010A` — `GL2_PT_OP_APPROVE_EXEC`
@@ -669,9 +864,11 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 * **Arguments:** `x1 = hcr_el2`, `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
-* **Semantics:** Permits `hcr_el2 == host_hcr_el2` (sets `in_guest_ctx = 0`) OR
-  a guest-class value satisfying `MUST_SET`/`MUST_CLR` (§5.4) while
-  `active_s2_root_pa != 0` (sets `in_guest_ctx = 1`). Writes `HCR_EL2` + `isb`.
+* **Semantics:** Permits Class 1 (`hcr_el2 == host_hcr_el2`, clears
+  `in_guest_ctx`), Class 2 (host Stage-2 maintenance `(host_hcr_el2 & ~TGE) | MUST_SET`,
+  requires `active_s2_root_pa != 0`), or Class 3 (general guest class including
+  nested virtualization `NV`/`NV1`/`NV2`/`DC`, requires `active_s2_root_pa != 0`,
+  sets `in_guest_ctx = 1`). Writes `HCR_EL2` + `isb`.
 
 ### `0x0111` — `GL2_PT_OP_SET_STAGE2`
 * **Arguments:** `x1 = s2_root_pa`, `x2 = vttbr_meta` (`VMID[63:48] | CnP[0]`),
@@ -686,21 +883,23 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 
 ### `0x0112` — `GL2_PT_OP_ENTER_GUEST_CTX`
 * **Arguments:** `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = vtcr_el2`,
-  `x4 = guest_hcr_el2`, `x5 = 0`
+  `x4 = guest_hcr_el2`, `x5 = guest_hcrx_el2`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
 * **Semantics:** Combined single-call world-switch entry. Validates `vtcr_el2`,
-  `guest_hcr_el2` (guest class §5.4), and `s2_root_pa` all-or-nothing, pins
-  `s2_root_pa`, writes `VTCR_EL2`, `VTTBR_EL2`, and `HCR_EL2` + `isb`, sets
-  `in_guest_ctx = 1`, and unpins any previous Stage-2 root. The host kernel
-  then executes `eret` at EL2 to enter the guest (Fact D).
+  `guest_hcr_el2` (Class 2/3 §5.4), and `s2_root_pa` all-or-nothing, pins
+  `s2_root_pa`, writes `VTCR_EL2`, `VTTBR_EL2`, `HCR_EL2`, and (when `FEAT_HCX`
+  is implemented) `HCRX_EL2` + `isb`, sets `in_guest_ctx = 1`, and unpins any
+  previous Stage-2 root. The host kernel then executes `eret` at EL2 to enter
+  the guest (Fact D).
 
 ### `0x0113` — `GL2_PT_OP_LEAVE_GUEST_CTX`
 * **Arguments:** `x1 = leave_flags` (`0` or `GL2_PT_LEAVE_UNPIN_S2`), `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
 * **Semantics:** Combined single-call world-switch exit. Restores
-  `HCR_EL2 = host_hcr_el2` + `isb` and clears `in_guest_ctx = 0`. When
+  `HCR_EL2 = host_hcr_el2` and (when `FEAT_HCX` is implemented)
+  `HCRX_EL2 = host_hcrx_el2` + `isb`, and clears `in_guest_ctx = 0`. When
   `GL2_PT_LEAVE_UNPIN_S2` is set, also writes `VTTBR_EL2 = 0` + `isb` and
   unpins `active_s2_root_pa`.
 
@@ -748,15 +947,71 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
   to `GL2_PT_CPU_PARKED_SLEEP`, and leaves `GXF_CONFIG_EL1` locked (§3.3).
 
 ### `0x0117` — `GL2_PT_OP_DEV_TLBI` *(Reserved / Planned)*
-* **Status:** Reserved opcode number; returns `GL2_PT_ERR_NOSYS (-38)` in v1.2.
+* **Status:** Reserved opcode number; returns `GL2_PT_ERR_NOSYS (-38)` in v1.3.
 * **Planned semantics:** On behalf of the kernel, clears `HCR_EL2.TGE`, writes
   two command words to a fixed device register address registered at layout
   time, issues one specific TLB invalidation instruction, and restores
   `HCR_EL2`.
 
 ### `0x0118` — `GL2_PT_OP_DEV_TLBI_BATCH` *(Reserved / Planned)*
-* **Status:** Reserved opcode number; returns `GL2_PT_ERR_NOSYS (-38)` in v1.2.
+* **Status:** Reserved opcode number; returns `GL2_PT_ERR_NOSYS (-38)` in v1.3.
 * **Planned semantics:** Batched form of `GL2_PT_OP_DEV_TLBI`.
+
+### `0x0119` — `GL2_PT_OP_SET_USER_PERM`
+* **Arguments:** `x1 = sprr_perm_el0`, `x2..x5 = 0`
+* **Returns:** `x0 = 0` or negative error, `x1 = 0`
+* **Preconditions:** `active`, calling CPU is armed (`-EPERM` before arming).
+* **Semantics:** Enforces `(sprr_perm_el0 & 0x0000FFFF0000FFFF) == 0` (every
+  kernel-only `AP[1] == 0` slot `0..3` and `8..11` must remain `EL0:---`;
+  `-EACCES` otherwise), allowing arbitrary EL0 permissions on user slots
+  `4..7` and `12..15` (such as fast JIT RW/RX toggles). Writes `SPRR_PERM_EL0`
+  + `isb`.
+
+### `0x011A` — `GL2_PT_OP_WRITE_RANGE`
+* **Arguments:**
+  * `x1 = table_pa` (aligned to table granule: 16 KiB `PT`/`S2_PT`, 4 KiB
+    `USER_4K_PT`, or 64 KiB `USER_64K_PT`)
+  * `x2 = start_idx | (count << 32)` (`1 <= count <= GL2_PT_MAX_RANGE = 512`,
+    `start_idx + count <= max_entries`)
+  * `x3 = arg0`, `x4 = arg1` (mode-specific below)
+  * `x5 = expected_level[1:0] | (mode[7:0] << 8)`
+* **Returns:**
+  * On success: `x0 = 0`, `x1 = accum_bits | (modified_valid_leaves << 32)`
+    where `accum_bits` is the bitwise OR across all modified valid leaves of:
+    `GL2_PT_RANGE_ACC_AF` (`bit[0]`, old `AF`), `GL2_PT_RANGE_ACC_DIRTY`
+    (`bit[1]`, Stage-1 `!AP_RO` or Stage-2 `S2AP_WRITE`), and
+    `GL2_PT_RANGE_ACC_DBM` (`bit[2]`, old `DBM`).
+  * On failure: `x0 = -err`, `x1 = failing relative index (0..count-1)`; the
+    table is **completely unchanged** (all-or-nothing via two-phase acquire
+    under `PT_LOCK`, using zero caller buffer copies and zero scratch memory).
+* **Modes (`x5[15:8]`):**
+  * `GL2_PT_RANGE_SET` (`0`): `arg0 = first_pte`, `arg1 = pa_stride` (OA-aligned
+    stride, checked against 48-bit OA overflow). Writes `first_pte + i * pa_stride`
+    to `tbl[start_idx + i]`.
+  * `GL2_PT_RANGE_CLEAR` (`1`): `arg0 = 0`, `arg1 = 0`. Clears
+    `tbl[start_idx .. start_idx + count - 1]` to `0`, releasing all old
+    references and returning accumulated old `AF`/`DIRTY`/`DBM`.
+  * `GL2_PT_RANGE_CHPROT` (`2`, covers both write-protect and general protection
+    changes): `arg0 = clear_mask`, `arg1 = set_mask` (neither may touch `VALID`,
+    `TYPE`, or OA bits `[49:12]`). Skips invalid slots, rejects table
+    descriptors (`-EINVAL`), updates every valid leaf to
+    `(old_pte & ~clear_mask) | set_mask` after full validation, and returns
+    accumulated old `AF`/`DIRTY`/`DBM`.
+* **Execution-time bound and splitting (2048-entry table analysis):**
+  * GL2 executes with interrupts masked (`DAIF = 0xf`) and holds per-frame
+    `PT_LOCK`, so calls are **not preemptible** and must be bounded by splitting
+    in the caller.
+  * Each L3 leaf entry performs ~1 atomic CAS in Phase 1 + 1 atomic exchange +
+    1 atomic CAS in Phase 2 (~30–50 ns on L1/L2-hit frame table, ~100–150 ns on
+    DRAM miss). An unsplit full 16 KiB L3 table (2048 entries) would take
+    ~100–300 µs non-preemptibly. Capping `GL2_PT_MAX_RANGE = 512` (1 full 4 KiB
+    table per call; 4 calls for a full 16 KiB table) bounds worst-case L3
+    non-preemptible time to **~25–75 µs** per call, letting the kernel take
+    interrupts between chunks.
+  * For L2 block entries, each 4 KiB L2 block touches 128 frames and each
+    16 KiB L2 block touches 2048 frames, so block range calls are capped at
+    `GL2_PT_MAX_RANGE_BLOCK_4K = 16` (at most 2048 frames) for 4 KiB L2 blocks
+    and `1` entry for 16 KiB / 64 KiB / Stage-2 L2 blocks.
 
 ---
 
