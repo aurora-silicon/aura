@@ -241,18 +241,19 @@ gl2_ftpm_abort:
 	ldp	x24, x25, [sp], #16	/* FAR_GL1, live */
 	ldp	x26, x27, [sp], #16	/* caller_ttbr0 (may be updated by SWITCH_USER_ROOT), caller_tcr */
 
-	/* Restore caller TTBR0_EL1 and TCR_EL1 if monitor TTBR0 is configured */
+	/* Restore caller TCR_EL1 and TTBR0_EL1 if monitor TTBR0 is configured */
 	adrp	x9, gl2_ftpm_code_base
 	movz	x10, #(GL2_PT_STATE_OFF >> 16), lsl #16
 	movk	x10, #(GL2_PT_STATE_OFF & 0xffff)
 	add	x10, x9, x10
 	ldr	x11, [x10, #GL2_PT_OFF_MON_TTBR0]
 	cbz	x11, .Lmon_ttbr0_restored
-	msr	ttbr0_el1, x26
 	mrs	x12, tcr_el1
 	cmp	x12, x27
-	b.eq	.Lmon_ttbr0_restored
+	b.eq	.Lmon_tcr_restored
 	msr	tcr_el1, x27
+.Lmon_tcr_restored:
+	msr	ttbr0_el1, x26
 .Lmon_ttbr0_restored:
 
 	ldp	x22, x23, [sp], #16

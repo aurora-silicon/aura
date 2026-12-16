@@ -325,6 +325,7 @@ struct gl2_pt_arm_regs {
 	uint64_t ttbr1_el1;
 	uint64_t sprr_perm_el1;
 	uint64_t sprr_perm_el0;
+	uint64_t sprr_umask0;
 	uint32_t sprr_el1_locked;
 	uint32_t sprr_el0_locked;
 };
@@ -411,6 +412,9 @@ struct gl2_pt_state {
 	uint64_t host_hcr_el2;
 	uint64_t host_hcrx_el2;
 	uint64_t host_sprr_perm_el0;
+	uint64_t host_sprr_umask0;
+	uint32_t mode;             /* GL2_PT_MODE_OFF / REGS / FULL */
+	uint32_t host_ttbr1_cnp;   /* Boot CPU TTBR1_EL1.CnP bit (0 or 1) */
 	uint64_t tcr_mutable_mask;
 	uint64_t sctlr_mutable_mask;
 	uint64_t hcr_guest_must_set;
@@ -467,12 +471,17 @@ int gl2_pt_init_state(struct gl2_pt_state *pt, const struct gl2_pt_boot_info *bo
 		      uint64_t sprr_perm_el1);
 int gl2_pt_mark_monitor_range(struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 void gl2_pt_register_cpu(struct gl2_pt_state *pt, uint32_t cpu_id);
+void gl2_pt_diag_init(struct gl2_pt_diag_view *diag, uint32_t mode);
+void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
+			uint64_t op, uint64_t arg0, uint64_t arg1, int64_t rc);
 
 /* Core monitor operations (opcodes 0x0100..0x010B) */
 int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       uint64_t *features_out);
 int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 			uint64_t *val_out);
+int64_t gl2_pt_set_layout_ex(struct gl2_pt_state *pt, uint64_t layout_flags,
+			     uint64_t sprr_perm_el1, uint64_t monitor_va_base);
 int64_t gl2_pt_set_layout(struct gl2_pt_state *pt, uint64_t layout_flags,
 			  uint64_t sprr_perm_el1);
 int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -495,6 +504,11 @@ int64_t gl2_pt_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t table_pa, uint64_t index,
 			     uint64_t expected_old_pte, uint64_t new_pte,
 			     uint64_t expected_level, uint64_t *actual_old_out);
+int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t root_pa, uint64_t asid_and_flags,
+				   uint64_t arg2, uint64_t arg3,
+				   uint64_t *caller_ttbr0_slot,
+				   uint64_t *caller_tcr_slot);
 int64_t gl2_pt_switch_user_root(struct gl2_pt_state *pt, uint32_t cpu_id,
 				uint64_t root_pa, uint64_t asid,
 				uint64_t granule_cfg,
@@ -546,6 +560,14 @@ int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       gl2_pt_arm_hw_fn arm_hw_fn, void *arm_hw_opaque,
 			       struct gl2_pt_cpu_start_req *req_out);
+int64_t gl2_pt_get_stats(const struct gl2_pt_state *pt,
+			 struct gl2_pt_diag_view *diag, uint32_t cpu_id,
+			 uint64_t target_cpu, uint64_t op_sel, uint64_t flags,
+			 uint64_t *val_out);
+int64_t gl2_pt_get_last_err(const struct gl2_pt_state *pt,
+			    struct gl2_pt_diag_view *diag, uint32_t cpu_id,
+			    uint64_t target_cpu, uint64_t field, uint64_t flags,
+			    uint64_t *val_out);
 
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
