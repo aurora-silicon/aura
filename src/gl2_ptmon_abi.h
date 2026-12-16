@@ -297,11 +297,15 @@
 					 GL2_SPRR_CONFIG_LOCK_USER_PERM)
 
 /*
- * Kernel-only SPRR slots (AP[1] == 0: slots 0..3 and 8..11). These nibbles
- * MUST be zero (EL0:---) in SPRR_PERM_EL0 so neither EL0 nor EL2 LDTR/STTR
- * can ever access MONITOR, PT, S2_PT, or KERNEL_EXEC frames.
+ * Kernel-only SPRR slots (slots 0..3, 8, 10, 11). These nibbles MUST be zero
+ * (EL0:---) in SPRR_PERM_EL0 so neither EL0 nor EL2 can ever access MONITOR,
+ * PT, S2_PT, or KERNEL_EXEC frames via user permissions. Slot 9 (AP[2]=1,
+ * AP[1]=0, UXN=0, PXN=1, unused in SPRR_PERM_EL1) may be 0x0 (---) or 0x9
+ * (EL0 execute-only, zero R/W) for user execute-only mappings.
  */
-#define GL2_SPRR_EL0_KERNEL_SLOTS_MASK	_GL2_PT_ULL(0x0000FFFF0000FFFF)
+#define GL2_SPRR_EL0_KERNEL_SLOTS_MASK	_GL2_PT_ULL(0x0000FF0F0000FFFF)
+#define GL2_SPRR_EL0_SLOT9_SHIFT	_GL2_PT_U(36)
+#define GL2_SPRR_EL0_SLOT9_EXEC_ONLY	_GL2_PT_U(9)
 
 /*
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):

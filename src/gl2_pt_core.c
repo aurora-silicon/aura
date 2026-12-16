@@ -4154,6 +4154,20 @@ static int gl2_pt_validate_vtcr(uint64_t vtcr, uint32_t *root_level_out)
 	return GL2_PT_OK;
 }
 
+static inline bool gl2_pt_sprr_el0_valid(const struct gl2_pt_state *pt,
+					 uint64_t sprr_perm_el0)
+{
+	if ((sprr_perm_el0 & GL2_SPRR_EL0_KERNEL_SLOTS_MASK) != 0)
+		return false;
+	uint32_t nib9 = (uint32_t)((sprr_perm_el0 >> GL2_SPRR_EL0_SLOT9_SHIFT) & 0xFULL);
+
+	if (nib9 == 0U)
+		return true;
+	/* Slot 9 may be EL0 execute-only (0x9) only when kernel SPRR slot 9 is unused (0) */
+	return nib9 == GL2_SPRR_EL0_SLOT9_EXEC_ONLY &&
+	       ((pt->sprr_perm_el1 >> GL2_SPRR_EL0_SLOT9_SHIFT) & 0xFULL) == 0ULL;
+}
+
 static bool gl2_pt_hcr_guest_valid(const struct gl2_pt_state *pt, uint64_t hcr)
 {
 	return (hcr & pt->hcr_guest_must_set) == pt->hcr_guest_must_set &&
@@ -4204,7 +4218,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	/* Verify core architectural invariants on the calling CPU */
 	if (cur_regs->sprr_perm_el1 != pt->sprr_perm_el1 ||
-	    (cur_regs->sprr_perm_el0 & GL2_SPRR_EL0_KERNEL_SLOTS_MASK) != 0 ||
+	    !gl2_pt_sprr_el0_valid(pt, cur_regs->sprr_perm_el0) ||
 	    cur_kroot == 0 ||
 	    ((!gl2_pt_is_regs_mode(pt) || has_baseline) && cur_kroot != pt->kernel_root_pa) ||
 	    (has_baseline && cur_kroot_cnp != pt->host_ttbr1_cnp) ||
@@ -5032,11 +5046,10 @@ int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_PERM;
 
 	/*
-	 * All AP[1]==0 (kernel-only) slots 0..3 and 8..11 MUST remain 0
-	 * (EL0:---) so neither EL0 nor EL2 LDTR/STTR can access MONITOR,
-	 * PT, S2_PT, or KERNEL_EXEC frames.
+	 * Kernel/monitor slots 0..3, 8, 10, 11 must remain 0 (EL0:---), and
+	 * slot 9 may only be 0 (---) or 9 (EL0 execute-only, when unused in EL1).
 	 */
-	if ((sprr_perm_el0 & GL2_SPRR_EL0_KERNEL_SLOTS_MASK) != 0)
+	if (!gl2_pt_sprr_el0_valid(pt, sprr_perm_el0))
 		return GL2_PT_ERR_ACCES;
 
 	gl2_pt_write_sprr_el0(pt, sprr_perm_el0);

@@ -109,7 +109,7 @@ records `(rc, op, arg0, arg1, ++seq)` for that CPU.
 | `0x0115` | `SET_CPU_START` | `x1 = target_cpu`, `x2 = req_pa`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Copies 64-byte `gl2_pt_cpu_start_req` via `mon_ttbr0`; validates `kernel_root_pa`, `mair`, `tcr` (`EPD0=1`), `sctlr`, `vbar` (2 KiB aligned), `entry_va` (4 B aligned, non-zero); **skips** `KERNEL_EXEC` walk; cleans to PoC + `sev` | Same, plus refuses `MONITOR` `req_pa` and walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
 | `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = host_sctlr & ~C`, `VTTBR = 0`, transitions CPU to `PARKED_SLEEP` (GXF stays locked) | Same, plus unpins active `USER` and `S2_PT` roots |
 | `0x0117`..`0x0118` | `DEV_TLBI` / `_BATCH` | *(reserved)* | `x0 = -38` (`ENOSYS`) | Reserved for planned DART Gen3 TLBI | Reserved |
-| `0x0119` | `SET_USER_PERM` | `x1 = sprr_perm_el0` | `x0 = 0`, `x1 = 0` | Enforces `(x1 & 0x0000FFFF0000FFFF) == 0` (kernel slots `0..3, 8..11` stay `EL0:---`); writes `SPRR_PERM_EL0` | Identical |
+| `0x0119` | `SET_USER_PERM` | `x1 = sprr_perm_el0` | `x0 = 0`, `x1 = 0` | Enforces kernel slots `0..3, 8, 10, 11` (`0x0000FF0F0000FFFF`) stay `0` and slot 9 is `0` or `9` (EL0 execute-only when EL1 slot 9 is `0`); writes `SPRR_PERM_EL0` | Identical |
 | `0x011A` | `WRITE_RANGE` | `x1..x5` | `x0 = -95` (`REGS`) / `0`, `x1 = acc/fail` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Compact range SET/CLEAR/CHPROT |
 | `0x011B` | `AT_EXEC` | `x1 = req_pa`, `x2 = flags (0)` | `x0 = 0`, `x1 = PAR_EL1` | Copies `gl2_pt_at_req` via `mon_ttbr0`; validates `at_op`, `hcr` (`E2H\|VM`, `!TGE`), `vtcr`; accepts **any** aligned `s2_root_pa`; runs `AT` in GL2 and restores host state | Same, plus refuses `MONITOR` `req_pa` and pins typed `S2_PT` root |
 | `0x011C` | `GET_STATS` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = op (0x0100..0x011F)` / `0` (total calls) / `1` (total errors), `x3 = flags` (`BIT(0)` = reset CPU counters) | `x0 = 0`, `x1 = count` | Reads (or resets) per-CPU per-op counter | Identical |
@@ -606,11 +606,13 @@ The validator decodes privileged permissions **solely from hardware-locked
   on the boot CPU by early kernel init before `gl2_ftpm_setup(..., 2)`, and on
   every secondary CPU start and deep-sleep wake by the bootloader reset path
   from the `host_sprr_umask0` value captured at boot-CPU `ARM_CPU`. `ARM_CPU`
-  verifies bit 4 is set and that all eight `AP[1] == 0` nibbles (slots `0..3`
-  and `8..11`, mask `0x0000FFFF0000FFFF`) are `0` (`EL0:---`). Runtime EL0
-  permission updates use `GL2_PT_OP_SET_USER_PERM` (`0x0119`), which enforces
-  the same zero mask on slots `0..3` and `8..11` while allowing arbitrary EL0
-  permissions on user slots `4..7` and `12..15`.
+  verifies bit 4 is set, that all seven kernel/monitor nibbles (slots `0..3`,
+  `8`, `10`, and `11`, mask `0x0000FF0F0000FFFF`) are `0` (`EL0:---`), and
+  that slot `9` (`AP[2]=1, AP[1]=0, UXN=0, PXN=1`, used for user execute-only
+  `PAGE_EXECONLY`) is either `0` or `9` (`EL0:X`, zero read/write, permitted
+  only when `SPRR_PERM_EL1` slot 9 is `0`). Runtime EL0 permission updates use
+  `GL2_PT_OP_SET_USER_PERM` (`0x0119`), which enforces the same rule while
+  allowing arbitrary EL0 permissions on user slots `4..7` and `12..15`.
 
 Architectural `DBM` (PTE bit 51) and user slots (`AP[1] == 1`) are always
 treated as potentially writable:
@@ -1129,9 +1131,10 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 * **Arguments:** `x1 = sprr_perm_el0`, `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, calling CPU is armed (`-EPERM` before arming).
-* **Semantics:** Enforces `(sprr_perm_el0 & 0x0000FFFF0000FFFF) == 0` (every
-  kernel-only `AP[1] == 0` slot `0..3` and `8..11` must remain `EL0:---`;
-  `-EACCES` otherwise), allowing arbitrary EL0 permissions on user slots
+* **Semantics:** Enforces `(sprr_perm_el0 & 0x0000FF0F0000FFFF) == 0` (every
+  kernel/monitor slot `0..3`, `8`, `10`, `11` must remain `EL0:---`) and slot
+  `9` in `{0, 9}` (execute-only permitted only when `SPRR_PERM_EL1` slot 9 is
+  `0`; `-EACCES` otherwise), allowing arbitrary EL0 permissions on user slots
   `4..7` and `12..15` (such as fast JIT RW/RX toggles). Writes `SPRR_PERM_EL0`
   + `isb`.
 
