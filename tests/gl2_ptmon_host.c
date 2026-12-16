@@ -2654,10 +2654,10 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 
 	env_init(&env);
 
-	/* Version is v1.5 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
+	/* Version is v1.6 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010005LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010006LL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -2711,13 +2711,12 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | late_bits) == GL2_PT_OK);
 	assert(env.last_sctlr == (base.sctlr_el1 | late_bits));
 
-	/* Forbidden SCTLR bits remain strictly rejected */
+	/* Forbidden SCTLR bits remain strictly rejected (SPAN is tested separately as clear-only) */
 	const uint64_t forbidden_bits[] = {
 		1ULL << 0,  /* M */
 		1ULL << 2,  /* C */
 		1ULL << 12, /* I */
 		1ULL << 19, /* WXN */
-		1ULL << 23, /* SPAN */
 		1ULL << 24, /* E0E */
 		1ULL << 25, /* EE */
 		1ULL << 57, /* EPAN */
@@ -2922,6 +2921,269 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	env_destroy(&env);
 }
 
+static void env_init_regs(struct test_env *env)
+{
+	memset(env, 0, sizeof(*env));
+	assert(posix_memalign((void **)&env->ram, GL2_PT_PAGE_SIZE, TEST_RAM_SIZE) == 0);
+	memset(env->ram, 0, TEST_RAM_SIZE);
+	uint64_t need = gl2_pt_mon_ttbr0_bytes(TEST_RAM_BASE, TEST_RAM_SIZE, 0ULL, false);
+	struct gl2_pt_boot_info rboot = {
+		.ram_base = TEST_RAM_BASE,
+		.ram_size = TEST_RAM_SIZE,
+		.carveout_pa = TEST_RAM_BASE,
+		.carveout_size = 0x54000ULL,
+		.frame_count = TEST_RAM_PAGES,
+		.mon_ttbr0_pa = TEST_RAM_BASE + 0x200000ULL,
+		.mon_ttbr0_size = need,
+		.mon_phys_va_base = (uint64_t)(uintptr_t)env->ram,
+		.mon_asid = TEST_MON_ASID,
+		.mode = GL2_PT_MODE_REGS,
+	};
+	assert(gl2_pt_init_boot(&env->pt, &rboot) == GL2_PT_OK);
+	env->pt.host_ops = &TEST_HOST_OPS;
+	env->pt.host_opaque = env;
+	assert(gl2_pt_set_layout_ex(&env->pt, 0ULL, TEST_SPRR_EL1,
+				    0xFFFF800000100000ULL) == GL2_PT_OK);
+}
+
+static void test_oneway_register_policies_v16(void)
+{
+	const uint64_t bit_span = 1ULL << 23;  /* SCTLR_EL1.SPAN (clear-only 1->0) */
+	const uint64_t bit_ha = 1ULL << 39;    /* TCR_EL1.HA (immutable from baseline) */
+	const uint64_t bit_hd = 1ULL << 40;    /* TCR_EL1.HD (set-only 0->1, REGS only) */
+	const uint64_t bit_e0pd1 = 1ULL << 56; /* TCR_EL1.E0PD1 (set-only 0->1, FULL & REGS) */
+
+	/* --- Part 1: FULL mode --- */
+	struct test_env env;
+
+	env_init(&env);
+
+	uint64_t cap = 0;
+
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_TCR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == GL2_PT_TCR_SET_ONLY_FULL && cap == bit_e0pd1);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_TCR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == 0ULL);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == 0ULL);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == GL2_PT_SCTLR_CLR_ONLY_MASK && cap == bit_span);
+	assert((GL2_PT_TCR_MUTABLE_MASK & GL2_PT_TCR_SET_ONLY_REGS) == 0ULL);
+	assert((GL2_PT_SCTLR_MUTABLE_MASK & GL2_PT_SCTLR_CLR_ONLY_MASK) == 0ULL);
+
+	const uint64_t pfn_kroot = 100;
+	const uint64_t pfn_kl1 = 101;
+	const uint64_t pfn_kl2 = 102;
+	const uint64_t pfn_kl3 = 103;
+	const uint64_t pfn_kexec = 110;
+	const uint64_t pfn_uroot = 115;
+	const uint64_t pfn_req = 120;
+	struct scan_cfg scan = { .reject_word = 0, .pages_scanned = 0 };
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_uroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_kexec), 1, 0,
+				   test_exec_scanner, &scan, NULL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kroot), 0,
+				  mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0,
+				  mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0,
+				  mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 10,
+				  mk_l3_pte(pfn_pa(pfn_kexec), PTE_SLOT10_KRX), 3) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	/* Boot baseline: SPAN=1, HA=1, HD=0, E0PD1=0 */
+	base.sctlr_el1 |= bit_span;
+	base.tcr_el1 = (base.tcr_el1 | bit_ha) & ~(bit_hd | bit_e0pd1);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	/* SPAN: 1 -> 0 accepted; once latched, 0 -> 1 refused; 0 -> 0 idempotent */
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_span) == GL2_PT_OK);
+	assert((env.last_sctlr & bit_span) == 0ULL);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_span) == GL2_PT_OK);
+
+	/* E0PD1: 0 -> 1 accepted; once latched, 1 -> 0 refused */
+	uint64_t slot_tcr = base.tcr_el1;
+
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 | bit_e0pd1, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & bit_e0pd1) == bit_e0pd1);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 | bit_e0pd1, &slot_tcr) == GL2_PT_OK);
+
+	/* HD: 0 -> 1 refused in FULL mode; HA cannot be cleared */
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 | bit_e0pd1 | bit_hd, &slot_tcr) ==
+	       GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 0, (base.tcr_el1 | bit_e0pd1) & ~bit_ha, &slot_tcr) ==
+	       GL2_PT_ERR_ACCES);
+
+	/* SWITCH_USER_ROOT(TCR_MASK) preserves latched E0PD1 and refuses clearing it or setting HD */
+	uint64_t slot_ttbr0 = 0;
+
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_uroot),
+					  7ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_EPD0, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & bit_e0pd1) == bit_e0pd1);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_uroot),
+					  7ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  bit_e0pd1, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_uroot),
+					  7ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  0ULL, bit_hd,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+
+	/* SET_CPU_START for fresh secondary CPU 1 accepts post-feature SPAN=0, E0PD1=1; refuses HD=1 */
+	struct gl2_pt_cpu_start_req *sreq = (struct gl2_pt_cpu_start_req *)pfn_va(&env, pfn_req);
+
+	memset(sreq, 0, sizeof(*sreq));
+	sreq->kernel_root_pa = pfn_pa(pfn_kroot);
+	sreq->tcr_el1 = (base.tcr_el1 | GL2_TCR_EPD0 | bit_e0pd1 | bit_hd);
+	sreq->mair_el1 = base.mair_el1;
+	sreq->sctlr_el1 = base.sctlr_el1 & ~bit_span;
+	sreq->vbar_el1 = 0xFFFF800000000800ULL;
+	sreq->entry_va = 0xFFFF000000000000ULL + (10ULL << GL2_PT_PAGE_SHIFT);
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_ERR_ACCES);
+
+	sreq->tcr_el1 = (base.tcr_el1 | GL2_TCR_EPD0 | bit_e0pd1);
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_OK);
+
+	struct gl2_pt_cpu_start_req entered;
+
+	assert(gl2_pt_cpu_reset_enter(&env.pt, 1, host_arm_hw, &env, &entered) == GL2_PT_OK);
+	assert((entered.sctlr_el1 & bit_span) == 0ULL);
+	assert((entered.tcr_el1 & bit_e0pd1) == bit_e0pd1);
+
+	/* CPU 1 has SPAN=0 and E0PD1=1 latched: cannot revert either */
+	uint64_t cpu1_tcr = entered.tcr_el1;
+
+	assert(gl2_pt_set_sctlr(&env.pt, 1, base.sctlr_el1) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 1, base.tcr_el1 | GL2_TCR_EPD0, &cpu1_tcr) ==
+	       GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 1, entered.tcr_el1 | bit_hd, &cpu1_tcr) ==
+	       GL2_PT_ERR_ACCES);
+
+	/* PREPARE_SLEEP preserves SPAN=0 and latched bits survive across sleep/wake */
+	assert(gl2_pt_prepare_sleep(&env.pt, 1, 0) == GL2_PT_OK);
+	assert((env.last_sctlr & GL2_SCTLR_C) == 0ULL);
+	assert((env.last_sctlr & bit_span) == 0ULL);
+
+	/* Cannot revert SPAN or E0PD1 via SET_CPU_START or ARM_CPU(REARM) after sleep */
+	sreq->sctlr_el1 = base.sctlr_el1; /* SPAN=1 reversion */
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_ERR_ACCES);
+	sreq->sctlr_el1 = base.sctlr_el1 & ~bit_span;
+	sreq->tcr_el1 = base.tcr_el1 | GL2_TCR_EPD0; /* E0PD1=0 reversion */
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_ERR_ACCES);
+
+	struct gl2_pt_arm_regs rearm = base;
+
+	rearm.sctlr_el1 = base.sctlr_el1; /* SPAN=1 reversion */
+	rearm.tcr_el1 = base.tcr_el1 | bit_e0pd1;
+	assert(gl2_pt_arm_cpu(&env.pt, 1, GL2_PT_ARM_REARM, &rearm, host_arm_hw, &env) ==
+	       GL2_PT_ERR_ACCES);
+	rearm.sctlr_el1 = base.sctlr_el1 & ~bit_span;
+	rearm.tcr_el1 = base.tcr_el1; /* E0PD1=0 reversion */
+	assert(gl2_pt_arm_cpu(&env.pt, 1, GL2_PT_ARM_REARM, &rearm, host_arm_hw, &env) ==
+	       GL2_PT_ERR_ACCES);
+	rearm.tcr_el1 = base.tcr_el1 | bit_e0pd1;
+	assert(gl2_pt_arm_cpu(&env.pt, 1, GL2_PT_ARM_REARM, &rearm, host_arm_hw, &env) ==
+	       GL2_PT_OK);
+	env_destroy(&env);
+
+	/* --- Part 2: Baseline already tightened at boot (SPAN=0, E0PD1=1) --- */
+	env_init(&env);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+	base.sctlr_el1 &= ~bit_span;
+	base.tcr_el1 |= bit_e0pd1;
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | bit_span) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~bit_e0pd1, NULL) == GL2_PT_ERR_ACCES);
+	env_destroy(&env);
+
+	/* --- Part 3: REGS mode (HD 0->1 allowed one-way in addition to SPAN & E0PD1) --- */
+	env_init_regs(&env);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_TCR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == GL2_PT_TCR_SET_ONLY_REGS && cap == (bit_hd | bit_e0pd1));
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_TCR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == 0ULL);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == 0ULL);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
+	       cap == bit_span);
+
+	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+	base.sctlr_el1 |= bit_span;
+	base.tcr_el1 = (base.tcr_el1 | bit_ha) & ~(bit_hd | bit_e0pd1);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	/* SPAN 1->0 allowed, 0->1 refused */
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_span) == GL2_PT_OK);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1) == GL2_PT_ERR_ACCES);
+
+	/* HD 0->1 and E0PD1 0->1 allowed; reverting either refused */
+	slot_tcr = base.tcr_el1;
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 | bit_hd, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & bit_hd) == bit_hd);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr | bit_e0pd1, &slot_tcr) == GL2_PT_OK);
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr & ~bit_hd, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr & ~bit_e0pd1, &slot_tcr) == GL2_PT_ERR_ACCES);
+
+	/* SWITCH_USER_ROOT(TCR_MASK) preserves HD|E0PD1 and refuses clearing HD */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_uroot),
+					  9ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_EPD0, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & (bit_hd | bit_e0pd1)) == (bit_hd | bit_e0pd1));
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_uroot),
+					  9ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  bit_hd, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+
+	/* Secondary start in REGS mode accepts SPAN=0, HD=1, E0PD1=1 and latches them */
+	sreq = (struct gl2_pt_cpu_start_req *)pfn_va(&env, pfn_req);
+	memset(sreq, 0, sizeof(*sreq));
+	sreq->kernel_root_pa = pfn_pa(pfn_kroot);
+	sreq->tcr_el1 = base.tcr_el1 | GL2_TCR_EPD0 | bit_hd | bit_e0pd1;
+	sreq->mair_el1 = base.mair_el1;
+	sreq->sctlr_el1 = base.sctlr_el1 & ~bit_span;
+	sreq->vbar_el1 = 0xFFFF800000000800ULL;
+	sreq->entry_va = 0xFFFF000000000000ULL + (10ULL << GL2_PT_PAGE_SHIFT);
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_OK);
+	assert(gl2_pt_cpu_reset_enter(&env.pt, 1, host_arm_hw, &env, &entered) == GL2_PT_OK);
+	assert(gl2_pt_set_tcr(&env.pt, 1, entered.tcr_el1 & ~bit_hd, NULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 1, entered.tcr_el1 & ~bit_e0pd1, NULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_sctlr(&env.pt, 1, entered.sctlr_el1 | bit_span) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_prepare_sleep(&env.pt, 1, 0) == GL2_PT_OK);
+	sreq->tcr_el1 = base.tcr_el1 | GL2_TCR_EPD0 | bit_e0pd1; /* HD=0 reversion */
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_ERR_ACCES);
+	env_destroy(&env);
+
+	/* REGS mode with HD=1 already set in baseline: 1->0 immediately refused */
+	env_init_regs(&env);
+	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+	base.tcr_el1 |= bit_hd;
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~bit_hd, NULL) == GL2_PT_ERR_ACCES);
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -2943,6 +3205,7 @@ int main(void)
 	test_nonvital_blob_verify_and_fallback();
 	test_ptmon_mode_parser_and_precedence();
 	test_concatenated_stage2_roots_and_sctlr_late_bits();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.5)\n");
+	test_oneway_register_policies_v16();
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.6)\n");
 	return 0;
 }

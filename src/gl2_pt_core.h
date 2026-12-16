@@ -385,6 +385,8 @@ struct gl2_pt_cpu_state {
 	uint64_t adopt_root_pa;
 	uint64_t adopt_typed_count;
 	uint64_t adopt_leaves_done;
+	uint64_t tcr_oneway_latched;   /* One-way TCR_EL1 bits latched on this CPU */
+	uint64_t sctlr_oneway_latched; /* One-way SCTLR_EL1 bits latched on this CPU */
 	struct gl2_pt_cpu_start_req start_req;
 	uint64_t held_pfns[GL2_PT_MAX_BATCH];
 	struct gl2_pt_batch_entry batch_entries[GL2_PT_MAX_BATCH];
@@ -417,7 +419,11 @@ struct gl2_pt_state {
 	uint32_t mode;             /* GL2_PT_MODE_OFF / REGS / FULL */
 	uint32_t host_ttbr1_cnp;   /* Boot CPU TTBR1_EL1.CnP bit (0 or 1) */
 	uint64_t tcr_mutable_mask;
+	uint64_t tcr_set_only_mask;
+	uint64_t tcr_clr_only_mask;
 	uint64_t sctlr_mutable_mask;
+	uint64_t sctlr_set_only_mask;
+	uint64_t sctlr_clr_only_mask;
 	uint64_t hcr_guest_must_set;
 	uint64_t hcr_guest_must_clr;
 	struct gl2_pt_boot_info boot;
