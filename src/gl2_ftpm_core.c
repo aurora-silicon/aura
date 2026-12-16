@@ -123,19 +123,19 @@ static inline uint64_t ftpm_sprr_config(void)
 	return v;
 }
 
-static inline uint64_t ftpm_sprr_perm_el0(void)
-{
-	uint64_t v;
-
-	asm volatile("mrs %0, s3_6_c15_c1_5" : "=r"(v));
-	return v;
-}
-
 static inline uint64_t ftpm_sprr_perm_el1(void)
 {
 	uint64_t v;
 
 	asm volatile("mrs %0, s3_6_c15_c1_6" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_hcr_el2(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, hcr_el2" : "=r"(v));
 	return v;
 }
 
@@ -887,19 +887,21 @@ static inline bool ftpm_sprr_el1_locked(void)
 	return (ftpm_sprr_config() & 0x23ULL) == 0x23ULL;
 }
 
+static inline bool ftpm_vhe_enabled(void)
+{
+	/* HCR_EL2.E2H (bit 34): required for EL2&0 TLBI ALLE2IS and VHE sysregs */
+	return (ftpm_hcr_el2() & (1ULL << 34)) != 0;
+}
+
 static int64_t gl2_pt_dispatch_set_layout(struct gl2_ftpm_state *st,
 					  struct gl2_pt_state *pt,
-					  uint32_t token, uint64_t phys_map_va,
-					  uint64_t frame_table_va,
-					  uint64_t layout_flags)
+					  uint32_t token, uint64_t layout_flags)
 {
-	if (!ftpm_sprr_el1_locked())
+	if (!ftpm_sprr_el1_locked() || !ftpm_vhe_enabled())
 		return GL2_PT_ERR_PERM;
 
 	ftpm_spin_lock(&st->lock, token);
-	int64_t rc = gl2_pt_set_layout(pt, (uintptr_t)phys_map_va,
-				       (uintptr_t)frame_table_va, layout_flags,
-				       ftpm_sprr_perm_el1(), ftpm_sprr_perm_el0());
+	int64_t rc = gl2_pt_set_layout(pt, layout_flags, ftpm_sprr_perm_el1());
 	ftpm_spin_unlock(&st->lock);
 	return rc;
 }
@@ -907,26 +909,24 @@ static int64_t gl2_pt_dispatch_set_layout(struct gl2_ftpm_state *st,
 static int64_t gl2_pt_dispatch_adopt(struct gl2_ftpm_state *st,
 				     struct gl2_pt_state *pt,
 				     uint32_t token, uint32_t cpu_id,
+				     uintptr_t code_base,
 				     uint64_t root_pa, uint64_t flags)
 {
-	if (!ftpm_sprr_el1_locked())
+	if (!ftpm_sprr_el1_locked() || !ftpm_vhe_enabled())
 		return GL2_PT_ERR_PERM;
 
-	if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
-		ftpm_spin_lock(&st->lock, token);
-		int64_t rc = gl2_pt_activate_and_adopt(pt, cpu_id, root_pa, flags, true);
-
-		ftpm_spin_unlock(&st->lock);
-		return rc;
-	}
-
-	return gl2_pt_adopt(pt, cpu_id, root_pa, flags);
+	ftpm_spin_lock(&st->lock, token);
+	int64_t rc = gl2_pt_activate_and_adopt(pt, cpu_id, root_pa, flags,
+					       (uint64_t)code_base);
+	ftpm_spin_unlock(&st->lock);
+	return rc;
 }
 
 struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 					  uint64_t arg0, uint64_t arg1,
 					  uint64_t arg2, uint64_t arg3,
-					  uint64_t arg4)
+					  uint64_t arg4,
+					  uint64_t *caller_ttbr0_slot)
 {
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
@@ -1017,15 +1017,35 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		return res;
 
 	case GL2_PT_OP_SET_LAYOUT:
-		res.rc = gl2_pt_dispatch_set_layout(st, pt, token, arg0, arg1, arg2);
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_dispatch_set_layout(st, pt, token, arg0);
 		return res;
 
 	case GL2_PT_OP_ADOPT:
+		if (arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
 		res.rc = gl2_pt_dispatch_adopt(st, pt, token, ftpm_cpu_id(base),
-					       arg0, arg1);
+					       base, arg0, arg1);
+		return res;
+
+	case GL2_PT_OP_PARK:
+		if (arg0 != 0 || arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_park(pt, ftpm_cpu_id(base));
 		return res;
 
 	case GL2_PT_OP_RETYPE:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
@@ -1034,6 +1054,10 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		return res;
 
 	case GL2_PT_OP_WRITE_ENTRY:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
@@ -1042,6 +1066,10 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		return res;
 
 	case GL2_PT_OP_WRITE_BATCH:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
@@ -1050,6 +1078,10 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		return res;
 
 	case GL2_PT_OP_XCHG_ENTRY:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
@@ -1059,6 +1091,10 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		return res;
 
 	case GL2_PT_OP_CMPXCHG_ENTRY:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
@@ -1068,14 +1104,23 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		return res;
 
 	case GL2_PT_OP_SWITCH_USER_ROOT:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
 		}
-		res.rc = gl2_pt_switch_user_root(pt, ftpm_cpu_id(base), arg0, arg1);
+		res.rc = gl2_pt_switch_user_root(pt, ftpm_cpu_id(base), arg0, arg1,
+						 (pt->mon_ttbr0 != 0) ? caller_ttbr0_slot : NULL);
 		return res;
 
 	case GL2_PT_OP_APPROVE_EXEC:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
 		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;

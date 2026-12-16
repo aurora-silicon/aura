@@ -322,25 +322,33 @@ static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *
 }
 
 /*
- * Stub: dynamic frame-table reservation for the GL2 page-table monitor.
+ * Stub: dynamic frame-table and monitor-TTBR0 reservation for the GL2
+ * page-table monitor.
  *
  * The frame table holds one 8-byte record per 16 KiB physical RAM frame
  * (0.0488% of RAM: 4 MiB on 8 GB, 64 MiB on 128 GB, 256 MiB on 512 GB).
  * Because it is pure monitor data (SPRR slot 1: G:RW, N:--) and too large for
  * the CTXR executable window on M4/M5, it must be reserved as a second no-map
- * carveout in regular RAM outside the CTXR exec window:
- *   1. Reserve ft_bytes = gl2_pt_frame_table_bytes(ram_size), 16 KiB aligned,
- *      clear of kernel/initrd/FDT and CTXR exec window.
- *   2. Zero the frame table and pre-mark monitor-owned frames (Region 0 CODE,
- *      STATE, STACKS and all of Region 1 frame table) as GL2_PT_FRAME_MONITOR.
- *   3. Record frame_table_pa and frame_table_size in pt->boot and publish the
- *      hardware-neutral DT nodes described in src/gl2_ptmon_abi.md
- *      (/reserved-memory/gl2-ptmon-frame-table@<pa> + /firmware/gl2-ptmon).
- *   4. Clean the frame table to PoC before handoff.
+ * carveout in regular RAM outside the CTXR exec window, together with a tiny
+ * monitor-owned TTBR0 table tree (~64 KiB for 128 GiB RAM using 32 MiB L2
+ * blocks with nG=1, SPRR slot 1 G:RW N:--) so the monitor never relies on
+ * kernel-controlled translations:
+ *   1. Reserve ft_bytes = gl2_pt_frame_table_bytes(ram_size) + mon_ttbr0_size,
+ *      16 KiB aligned, clear of kernel/initrd/FDT and CTXR exec window.
+ *   2. Build mon_ttbr0 mapping [ram_base, +ram_size) and frame_table at fixed
+ *      lower-half VAs (mon_phys_va_base, mon_ft_va_base) with nG=1, G:RW N:--.
+ *   3. Zero the frame table and pre-mark monitor-owned frames (Region 0 CODE,
+ *      STATE, RO_VIEW, STACKS — leaving MAILBOX ORDINARY — plus Region 1 frame
+ *      table and mon_ttbr0 table pages) as GL2_PT_FRAME_MONITOR.
+ *   4. Populate pt->boot (including mon_ttbr0_pa, mon_phys_va_base,
+ *      mon_ft_va_base, mon_asid) and pt->mon_ttbr0/mon_tcr_clr/mon_tcr_set,
+ *      and publish the hardware-neutral DT nodes described in
+ *      src/gl2_ptmon_abi.md.
+ *   5. Clean the frame table and mon_ttbr0 pages to PoC before handoff.
  *
  * Left as a stub until the OS driver maps the second carveout; leaving
- * frame_table_pa == 0 keeps GL2_PT_FEAT_READY == 0 (discoverable via
- * GL2_PT_OP_VERSION) while existing fTPM operations continue unchanged.
+ * frame_table_pa == 0 and mon_ttbr0 == 0 keeps GL2_PT_FEAT_READY == 0 and
+ * leaves entry TTBR0 switching bypassed so existing fTPM calls are unaffected.
  */
 static void gl2_pt_loader_init_stub(struct gl2_pt_state *pt, u64 carveout_pa)
 {
@@ -350,6 +358,9 @@ static void gl2_pt_loader_init_stub(struct gl2_pt_state *pt, u64 carveout_pa)
 	pt->magic = GL2_PT_STATE_MAGIC;
 	pt->active = 0;
 	pt->layout_set = 0;
+	pt->mon_ttbr0 = 0;
+	pt->mon_tcr_clr = GL2_MON_TCR_CLR;
+	pt->mon_tcr_set = GL2_MON_TCR_SET;
 	pt->boot.ram_base = ram_base;
 	pt->boot.ram_size = ram_size;
 	pt->boot.carveout_pa = carveout_pa;
@@ -359,6 +370,11 @@ static void gl2_pt_loader_init_stub(struct gl2_pt_state *pt, u64 carveout_pa)
 	pt->boot.frame_count = ram_size >> GL2_PT_PAGE_SHIFT;
 	pt->boot.user_root_level = 0;
 	pt->boot.kernel_root_level = 0;
+	pt->boot.mon_ttbr0_pa = 0;
+	pt->boot.mon_ttbr0_size = 0;
+	pt->boot.mon_phys_va_base = 0;
+	pt->boot.mon_ft_va_base = 0;
+	pt->boot.mon_asid = 0xFFFFU;
 }
 
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
