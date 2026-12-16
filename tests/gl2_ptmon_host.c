@@ -6227,6 +6227,97 @@ static void test_guest_vbar_and_full_stage2(void)
 	env_destroy(&env);
 }
 
+static void test_switch_user_root_pin_reuse(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+	uint64_t kroot = 40, pfn_uroot1 = 44, pfn_uroot2 = 45;
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(kroot), false);
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_uroot1), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_uroot2), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(kroot);
+	setup_test_vbars(&env, kroot, false);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	uint64_t slot_ttbr0 = 0;
+	uint64_t slot_tcr = base.tcr_el1 & ~GL2_TCR_EPD0;
+
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_uroot1), 5ULL, 0, 0,
+					   &slot_ttbr0, &slot_tcr, NULL) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_uroot1]) == 1U);
+	assert(slot_ttbr0 == ((5ULL << 48) | pfn_pa(pfn_uroot1)));
+
+	/* Same root with new ASID + CnP reuses pin cleanly */
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_uroot1),
+					   6ULL | GL2_PT_SWITCH_F_CNP, 0, 0,
+					   &slot_ttbr0, &slot_tcr, NULL) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_uroot1]) == 1U);
+	assert(slot_ttbr0 == ((6ULL << 48) | pfn_pa(pfn_uroot1) | 1ULL));
+
+	/* Same root with invalid T0SZ (17 for 16K L0) refused without dropping pin */
+	uint64_t bad_t0sz_cfg = GL2_PT_SWITCH_USE_GRANULE |
+				((uint64_t)GL2_PT_GRANULE_16K << GL2_PT_SWITCH_GRANULE_SHIFT) | 17U;
+
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_uroot1), 7ULL,
+					   bad_t0sz_cfg, 0, &slot_ttbr0, &slot_tcr, NULL) ==
+	       GL2_PT_ERR_ACCES);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_uroot1]) == 1U);
+
+	/* Same root with wrong granule (4K) refused without dropping pin */
+	uint64_t bad_gran_cfg = GL2_PT_SWITCH_USE_GRANULE |
+				((uint64_t)GL2_PT_GRANULE_4K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16U;
+
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_uroot1), 7ULL,
+					   bad_gran_cfg, 0, &slot_ttbr0, &slot_tcr, NULL) ==
+	       GL2_PT_ERR_ACCES);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_uroot1]) == 1U);
+
+	/*
+	 * Verify SET_TCR(EPD0=1, 16K) on a pinned 4K root cannot fool same-root
+	 * pin reuse into accepting the 4K root as 16K (pinned_user_root_granule
+	 * stays 4K).
+	 */
+	uint64_t pfn_u4 = 48;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u4), GL2_PT_FRAME_USER_4K_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	uint64_t ok_4k_cfg = GL2_PT_SWITCH_USE_GRANULE |
+			     ((uint64_t)GL2_PT_GRANULE_4K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16U;
+
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_u4), 9ULL,
+					   ok_4k_cfg, 0,
+					   &slot_ttbr0, &slot_tcr, NULL) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_uroot1]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 1U);
+	uint64_t tcr_epd0_16k = (slot_tcr & ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
+				GL2_TCR_EPD0 | GL2_TCR_TG0_16K | 16ULL;
+
+	assert(gl2_pt_set_tcr(&env.pt, 0, tcr_epd0_16k, &slot_tcr) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_u4),
+					   9ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					   GL2_TCR_EPD0, 0ULL,
+					   &slot_ttbr0, &slot_tcr, NULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 1U);
+
+	/* Switch to uroot2 (explicit 16K) drops u4 pin and pins uroot2 */
+	uint64_t ok_16k_cfg = GL2_PT_SWITCH_USE_GRANULE |
+			      ((uint64_t)GL2_PT_GRANULE_16K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16U;
+
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_uroot2), 8ULL,
+					   ok_16k_cfg, 0,
+					   &slot_ttbr0, &slot_tcr, NULL) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_uroot2]) == 1U);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -6267,6 +6358,7 @@ int main(void)
 	test_adopt_refusal_diag_and_zero_partial_state();
 	test_mon_ttbr0_no_block_ctrr_ctxr_splitting();
 	test_guest_vbar_and_full_stage2();
+	test_switch_user_root_pin_reuse();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.13)\n");
 	return 0;
 }

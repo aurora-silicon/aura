@@ -171,6 +171,16 @@ static inline void gl2_pt_write_tcr(struct gl2_pt_state *pt, uint64_t tcr)
 #endif
 }
 
+static inline void gl2_pt_prefetch_r(const void *addr)
+{
+	__builtin_prefetch(addr, 0, 3);
+}
+
+static inline void gl2_pt_prefetch_w(const void *addr)
+{
+	__builtin_prefetch(addr, 1, 3);
+}
+
 static inline void gl2_pt_write_sctlr(struct gl2_pt_state *pt, uint64_t sctlr)
 {
 #ifdef GL2_PT_HOST
@@ -4621,6 +4631,22 @@ int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (pt->asid_in_ttbr1 && pt->kernel_root_pa == 0)
 		return GL2_PT_ERR_IO;
 
+	uint64_t prev_root = cpu->active_user_root_pa;
+
+	if (!gl2_pt_is_regs_mode(pt) && root_pa != prev_root) {
+		uint64_t *frames = gl2_pt_frames(pt);
+		uint64_t new_fpa = root_pa & ~GL2_PT_PAGE_MASK;
+
+		if (gl2_pt_pa_in_ram(pt, new_fpa))
+			gl2_pt_prefetch_w(&frames[gl2_pt_pa_to_pfn(pt, new_fpa)]);
+		if (prev_root != 0ULL) {
+			uint64_t prev_fpa = prev_root & ~GL2_PT_PAGE_MASK;
+
+			if (gl2_pt_pa_in_ram(pt, prev_fpa))
+				gl2_pt_prefetch_w(&frames[gl2_pt_pa_to_pfn(pt, prev_fpa)]);
+		}
+	}
+
 	uint64_t cur_tcr_latched = __atomic_load_n(&cpu->tcr_oneway_latched, __ATOMIC_ACQUIRE);
 	uint64_t next_tcr_latched = cur_tcr_latched;
 	uint64_t base_tcr = (pt->host_tcr_el1 | (cur_tcr_latched & pt->tcr_set_only_mask)) &
@@ -4691,6 +4717,8 @@ int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 			      (granule == GL2_PT_GRANULE_64K) ? GL2_PTE_64K_OA_MASK :
 			      GL2_PTE_OA_MASK;
 
+	bool reused_pin = false;
+
 	if (gl2_pt_is_regs_mode(pt)) {
 		/*
 		 * In REGS mode there is no frame table, so accept the
@@ -4705,19 +4733,40 @@ int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 		if (t0sz < 16U || t0sz > 48U)
 			return GL2_PT_ERR_ACCES;
 	} else {
-		int rc = gl2_pt_pin_user_root_gran(pt, root_pa, granule,
-						   !explicit_cfg && !use_tcr_mask &&
-						   granule == GL2_PT_GRANULE_16K,
-						   &root_level);
-		if (rc != GL2_PT_OK)
-			return rc;
+		bool check_default_level = !explicit_cfg && !use_tcr_mask &&
+					   granule == GL2_PT_GRANULE_16K;
 
-		bool t0sz_ok = (new_tcr & GL2_TCR_EPD0) ?
-			       (t0sz >= 16U && t0sz <= 48U) :
-			       gl2_pt_t0sz_valid_for_granule(granule, root_level, t0sz);
-		if (!t0sz_ok) {
-			gl2_pt_unpin_root(pt, root_pa);
-			return GL2_PT_ERR_ACCES;
+		if (root_pa != 0ULL && root_pa == prev_root &&
+		    granule == cpu->pinned_user_root_granule &&
+		    (!check_default_level ||
+		     cpu->active_user_root_level == pt->boot.user_root_level)) {
+			/*
+			 * CPU already holds an aux_cnt pin on prev_root for this
+			 * exact granule (pinned_user_root_granule is never mutated
+			 * by SET_TCR), preventing RETYPE from altering its
+			 * type/level/is_root.
+			 */
+			root_level = cpu->active_user_root_level;
+			bool t0sz_ok = (new_tcr & GL2_TCR_EPD0) ?
+				       (t0sz >= 16U && t0sz <= 48U) :
+				       gl2_pt_t0sz_valid_for_granule(granule, root_level, t0sz);
+			if (!t0sz_ok)
+				return GL2_PT_ERR_ACCES;
+			reused_pin = true;
+		} else {
+			int rc = gl2_pt_pin_user_root_gran(pt, root_pa, granule,
+							   check_default_level,
+							   &root_level);
+			if (rc != GL2_PT_OK)
+				return rc;
+
+			bool t0sz_ok = (new_tcr & GL2_TCR_EPD0) ?
+				       (t0sz >= 16U && t0sz <= 48U) :
+				       gl2_pt_t0sz_valid_for_granule(granule, root_level, t0sz);
+			if (!t0sz_ok) {
+				gl2_pt_unpin_root(pt, root_pa);
+				return GL2_PT_ERR_ACCES;
+			}
 		}
 	}
 
@@ -4742,23 +4791,36 @@ int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 		gl2_pt_write_ttbr0(pt, new_ttbr0);
 
 	if (tcr_changed) {
-		if (caller_tcr_slot)
+		if (caller_tcr_slot) {
 			*caller_tcr_slot = new_tcr;
-		else
+#ifdef GL2_PT_HOST
+			if (((new_tcr ^ cur_tcr) & ~GL2_TCR_EPD0) != 0ULL)
+				gl2_pt_tlbi_local(pt);
+#endif
+			/*
+			 * On GL2 hardware with caller_tcr_slot != NULL, entry
+			 * and/or exit BBM in gl2_ftpm_entry.S is guaranteed to
+			 * run dsb nsh; tlbi alle2; dsb nsh; isb with EPD0=1
+			 * whenever ((new_tcr ^ cur_tcr) & ~EPD0) != 0 (by
+			 * transitivity: mon_tcr cannot match both cur_tcr and
+			 * new_tcr on the differing non-EPD0 bit).
+			 */
+		} else {
 			gl2_pt_write_tcr(pt, new_tcr);
-		if (((new_tcr ^ cur_tcr) & ~GL2_TCR_EPD0) != 0ULL)
-			gl2_pt_tlbi_local(pt);
+			if (((new_tcr ^ cur_tcr) & ~GL2_TCR_EPD0) != 0ULL)
+				gl2_pt_tlbi_local(pt);
+		}
 	}
-
-	uint64_t prev_root = cpu->active_user_root_pa;
 
 	cpu->active_user_root_pa = root_pa;
 	cpu->active_user_granule = (uint8_t)granule;
 	cpu->pinned_user_root_granule = (uint8_t)granule;
 	cpu->active_user_root_level = (uint8_t)root_level;
 	cpu->active_user_t0sz = (uint8_t)t0sz;
-	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
-	gl2_pt_unpin_root(pt, prev_root);
+	if (next_tcr_latched != cur_tcr_latched)
+		__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
+	if (!reused_pin)
+		gl2_pt_unpin_root(pt, prev_root);
 	return GL2_PT_OK;
 }
 
