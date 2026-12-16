@@ -133,50 +133,52 @@
 /*
  * 64-bit per-frame record layout stored in the dynamically sized frame table
  * (one uint64_t per 16 KiB physical RAM frame, 8 B / 16 KiB = 0.0488% of RAM;
- *  ZERO extra memory for 4 KiB and 64 KiB alternate user granules):
+ *  ZERO extra memory for 4 KiB and 64 KiB alternate user granules and reserved
+ *  DMA frame types):
  *
- *   Standard types (ORDINARY, PT, KERNEL_EXEC, MONITOR, S2_PT, USER_64K_PT):
- *   [2:0]   type          (0..6)
- *   [3]     PT_LOCK       (serializes PTE edits inside a PT page; head for 64K)
- *   [4]     TYPE_LOCK     (serializes frame type transitions)
- *   [6:5]   pt_level      (0..3 for PT/S2_PT; 1..3 for USER_64K_PT)
- *   [7]     pt_root_kind  (PT: 0=USER, 1=KERNEL; USER_64K_PT: 0=head, 1=tail)
- *   [8]     pt_is_root    (1 if PT/S2_PT/USER_64K_PT head may be a table root)
- *   [9]     FROZEN        (1 if PT page maps the monitor window: immutable)
- *   [35:10] ref_cnt       (26 bits: w_map_cnt / parent_ref_cnt / x_map_cnt)
+ *   Standard types (ORDINARY, PT, KERNEL_EXEC, MONITOR, S2_PT, USER_64K_PT,
+ *                   reserved DART_PT / GPU_UAT_PT / NVMMU_TCB):
+ *   [3:0]   type          (0..15; 0..6 active, 7..9 reserved DMA)
+ *   [4]     PT_LOCK       (serializes PTE edits inside a PT page; head for 64K)
+ *   [5]     TYPE_LOCK     (serializes frame type transitions)
+ *   [7:6]   pt_level      (0..3 for PT/S2_PT; 1..3 for USER_64K_PT)
+ *   [8]     pt_root_kind  (PT: 0=USER, 1=KERNEL; USER_64K_PT: 0=head, 1=tail)
+ *   [9]     pt_is_root    (1 if PT/S2_PT/USER_64K_PT head may be a table root)
+ *   [10]    FROZEN        (1 if PT page maps the monitor window: immutable)
+ *   [35:11] ref_cnt       (25 bits: w_map_cnt / parent_ref_cnt / x_map_cnt)
  *   [47:36] valid_cnt     (12 bits: 0..2048 valid PTEs in this 16 KiB page/quarter)
  *   [63:48] aux_cnt       (16 bits: root_pin_cnt for PT/S2_PT/USER_64K_PT head)
  *
  *   GL2_PT_FRAME_USER_4K_PT (type == 5, four 4 KiB user sub-tables per 16 KiB frame):
- *   [2:0]   type = 5
- *   [3]     PT_LOCK       (serializes PTE edits across the 4 sub-tables)
- *   [4]     TYPE_LOCK     (serializes frame and sub-table type transitions)
- *   [20:5]  sub_meta      (4 x 4-bit nibbles, s=0..3 at bit 5+4*s:
+ *   [3:0]   type = 5
+ *   [4]     PT_LOCK       (serializes PTE edits across the 4 sub-tables)
+ *   [5]     TYPE_LOCK     (serializes frame and sub-table type transitions)
+ *   [21:6]  sub_meta      (4 x 4-bit nibbles, s=0..3 at bit 6+4*s:
  *                          [1:0]=level(0..3), [2]=is_root, [3]=typed)
- *   [35:21] ref_cnt       (15 bits: sum of parent_ref_cnt across the 4 sub-tables)
+ *   [35:22] ref_cnt       (14 bits: sum of parent_ref_cnt across the 4 sub-tables)
  *   [47:36] valid_cnt     (12 bits: sum of valid PTEs across the 4 sub-tables, <=2048)
  *   [63:48] aux_cnt       (16 bits: sum of root_pin_cnt across the 4 sub-tables)
  */
 #define GL2_FR_TYPE_SHIFT		0U
-#define GL2_FR_TYPE_MASK		0x7ULL
-#define GL2_FR_PT_LOCK			(1ULL << 3)
-#define GL2_FR_TYPE_LOCK		(1ULL << 4)
-#define GL2_FR_LEVEL_SHIFT		5U
+#define GL2_FR_TYPE_MASK		0xFULL
+#define GL2_FR_PT_LOCK			(1ULL << 4)
+#define GL2_FR_TYPE_LOCK		(1ULL << 5)
+#define GL2_FR_LEVEL_SHIFT		6U
 #define GL2_FR_LEVEL_MASK		(0x3ULL << GL2_FR_LEVEL_SHIFT)
-#define GL2_FR_ROOT_KIND_BIT		(1ULL << 7)
-#define GL2_FR_64K_TAIL			(1ULL << 7)
-#define GL2_FR_IS_ROOT_BIT		(1ULL << 8)
-#define GL2_FR_FROZEN			(1ULL << 9)
-#define GL2_FR_REF_SHIFT		10U
-#define GL2_FR_REF_MAX			0x3FFFFFFULL
+#define GL2_FR_ROOT_KIND_BIT		(1ULL << 8)
+#define GL2_FR_64K_TAIL			(1ULL << 8)
+#define GL2_FR_IS_ROOT_BIT		(1ULL << 9)
+#define GL2_FR_FROZEN			(1ULL << 10)
+#define GL2_FR_REF_SHIFT		11U
+#define GL2_FR_REF_MAX			0x1FFFFFFULL
 #define GL2_FR_REF_MASK			(GL2_FR_REF_MAX << GL2_FR_REF_SHIFT)
-#define GL2_FR_4K_SUB_BASE_SHIFT	5U
+#define GL2_FR_4K_SUB_BASE_SHIFT	6U
 #define GL2_FR_4K_SUB_MASK		0xFULL
 #define GL2_FR_4K_SUB_TYPED		0x8U
 #define GL2_FR_4K_SUB_ROOT		0x4U
 #define GL2_FR_4K_SUB_LVL_MASK		0x3U
-#define GL2_FR_4K_REF_SHIFT		21U
-#define GL2_FR_4K_REF_MAX		0x7FFFULL
+#define GL2_FR_4K_REF_SHIFT		22U
+#define GL2_FR_4K_REF_MAX		0x3FFFULL
 #define GL2_FR_4K_REF_MASK		(GL2_FR_4K_REF_MAX << GL2_FR_4K_REF_SHIFT)
 #define GL2_FR_VALID_SHIFT		36U
 #define GL2_FR_VALID_MAX		0xFFFULL
@@ -280,6 +282,13 @@ static inline bool gl2_fr_is_pt_type(uint32_t type)
 	       type == GL2_PT_FRAME_USER_4K_PT || type == GL2_PT_FRAME_USER_64K_PT;
 }
 
+static inline bool gl2_fr_is_dma_reserved_type(uint32_t type)
+{
+	return type == GL2_PT_FRAME_DART_PT ||
+	       type == GL2_PT_FRAME_GPU_UAT_PT ||
+	       type == GL2_PT_FRAME_NVMMU_TCB;
+}
+
 static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_kind,
 				   bool is_root, uint32_t ref_cnt, uint32_t valid_cnt,
 				   uint32_t aux_cnt)
@@ -336,6 +345,7 @@ struct gl2_pt_host_ops {
 	void (*write_sprr_el0)(uint64_t sprr_perm_el0, void *opaque);
 	void (*s2_tlbi)(uint64_t vttbr, uint64_t tlbi_op,
 			uint64_t arg0, uint64_t arg1, void *opaque);
+	uint64_t (*at_exec)(const struct gl2_pt_at_req *req, void *opaque);
 };
 #endif
 
@@ -524,6 +534,8 @@ int64_t gl2_pt_leave_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t s2_root_pa, uint64_t vttbr_meta,
 			   uint64_t tlbi_op, uint64_t arg0, uint64_t arg1);
+int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
+		       uint64_t req_pa, uint64_t flags, uint64_t *par_out);
 int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t target_cpu_id, uint64_t req_pa,
 			     uint64_t flags);

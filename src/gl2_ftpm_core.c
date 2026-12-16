@@ -1457,6 +1457,22 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 					    arg4, &res.val);
 		return res;
 
+	case GL2_PT_OP_AT_EXEC:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_at_exec(pt, ftpm_cpu_id(base), arg0, arg1, &res.val);
+		return res;
+
 	default:
 		res.rc = GL2_PT_ERR_NOSYS;
 		return res;

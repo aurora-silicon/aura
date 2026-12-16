@@ -103,6 +103,10 @@ struct test_env {
 	uint64_t vtcr_writes;
 	uint64_t sprr_el0_writes;
 	uint64_t s2_tlbi_calls;
+	uint64_t at_exec_calls;
+	uint32_t last_at_op;
+	uint64_t last_at_hcr;
+	uint64_t last_at_vaddr;
 	uint64_t arm_hw_calls;
 };
 
@@ -219,6 +223,17 @@ static void host_arm_hw(void *opaque)
 	env->arm_hw_calls++;
 }
 
+static uint64_t host_at_exec(const struct gl2_pt_at_req *req, void *opaque)
+{
+	struct test_env *env = (struct test_env *)opaque;
+
+	env->at_exec_calls++;
+	env->last_at_op = req->at_op;
+	env->last_at_hcr = req->hcr_el2;
+	env->last_at_vaddr = req->vaddr;
+	return 0x0000000100040000ULL; /* synthetic successful PAR_EL1 (F=0) */
+}
+
 static const struct gl2_pt_host_ops TEST_HOST_OPS = {
 	.tlbi_all = host_tlbi_all,
 	.tlbi_local = host_tlbi_local,
@@ -233,6 +248,7 @@ static const struct gl2_pt_host_ops TEST_HOST_OPS = {
 	.write_vtcr = host_write_vtcr,
 	.write_sprr_el0 = host_write_sprr_el0,
 	.s2_tlbi = host_s2_tlbi,
+	.at_exec = host_at_exec,
 };
 
 /* Valid baseline VHE host registers (16 KiB TG0/TG1, 48-bit VA, EPD0=1, ASID in TTBR0) */
@@ -1470,14 +1486,22 @@ static void test_round4_nested_virt_hcr_hcrx_and_user_perm(void)
 	assert(gl2_pt_version(&env.pt, GL2_PT_FEAT_LOCKED_EL1 | GL2_PT_FEAT_LOCKED_EL0, &feat) ==
 	       (int64_t)GL2_PT_ABI_VERSION);
 	assert((feat & (GL2_PT_FEAT_LOCKED_EL0 | GL2_PT_FEAT_HCRX |
-			GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE)) ==
+			GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
+			GL2_PT_FEAT_AT_EXEC)) ==
 	       (GL2_PT_FEAT_LOCKED_EL0 | GL2_PT_FEAT_HCRX |
-		GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE));
+		GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
+		GL2_PT_FEAT_AT_EXEC));
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_RANGE, &val) == GL2_PT_OK &&
 	       val == GL2_PT_MAX_RANGE);
 
+	/* Reserved DMA frame types return -ENOSYS on RETYPE */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_DART_PT, 0, 0) == GL2_PT_ERR_NOSYS);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_GPU_UAT_PT, 0, 0) == GL2_PT_ERR_NOSYS);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_NVMMU_TCB, 0, 0) == GL2_PT_ERR_NOSYS);
+
 	const uint64_t pfn_kroot = 170;
 	const uint64_t pfn_s2root = 171;
+	const uint64_t pfn_at_req = 172;
 
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
 			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
@@ -1512,37 +1536,96 @@ static void test_round4_nested_virt_hcr_hcrx_and_user_perm(void)
 		       (is_kern_slot ? GL2_PT_ERR_ACCES : GL2_PT_OK));
 	}
 
-	/* Class 2 host Stage-2 maintenance HCR (host_hcr & ~TGE | MUST_SET): needs S2 root */
-	uint64_t maint_hcr = (base.hcr_el2 & ~GL2_HCR_TGE) | GL2_PT_HCR_GUEST_MUST_SET;
+	/*
+	 * Free-standing SET_HCR MUST reject transient KVM windows:
+	 *   - TLB maintenance window (host & ~TGE: VM=0, TIDCP=0)
+	 *   - vEL2 AT fast path ((host & ~TGE) | VM: TIDCP=0)
+	 */
+	uint64_t tlb_window_hcr = base.hcr_el2 & ~GL2_HCR_TGE;
+	uint64_t at_vel2_hcr = (base.hcr_el2 & ~GL2_HCR_TGE) | GL2_HCR_VM |
+			       (1ULL << 42) | (1ULL << 43); /* +NV|NV1, TIDCP=0 */
 	uint64_t vtcr_l1 = mk_valid_vtcr(1, 24);
 
-	assert(gl2_pt_set_hcr(&env.pt, 0, maint_hcr) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48), vtcr_l1) == GL2_PT_OK);
-	assert(gl2_pt_set_hcr(&env.pt, 0, maint_hcr) == GL2_PT_OK);
-	assert(env.last_hcr == maint_hcr);
-	assert(gl2_pt_set_hcr(&env.pt, 0, base.hcr_el2) == GL2_PT_OK);
+	assert(gl2_pt_set_hcr(&env.pt, 0, tlb_window_hcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_hcr(&env.pt, 0, at_vel2_hcr) == GL2_PT_ERR_ACCES);
 
-	/* Class 3 nested virtualization guest HCR: NV|NV1|NV2|DC set, host-comfort bits clear! */
+	/* Guest class: nested virt NV|NV1|NV2|DC set, TACR[21] & host-comfort bits clear! */
 	uint64_t nv_hcr = GL2_PT_HCR_GUEST_MUST_SET |
 			  (1ULL << 12) | /* DC */
 			  (1ULL << 42) | /* NV */
 			  (1ULL << 43) | /* NV1 */
 			  (1ULL << 45);  /* NV2 */
-	/* Confirm host-comfort bits FMO[3], IMO[4], AMO[5], TSC[19], RW[31] are NOT required */
+	/* Confirm TACR[21] and host-comfort bits FMO[3], IMO[4], AMO[5], TSC[19], RW[31] are NOT required */
 	assert((nv_hcr & ((1ULL << 3) | (1ULL << 4) | (1ULL << 5) |
-			  (1ULL << 19) | (1ULL << 31))) == 0);
+			  (1ULL << 19) | (1ULL << 21) | (1ULL << 31))) == 0);
 	assert(gl2_pt_set_hcr(&env.pt, 0, nv_hcr) == GL2_PT_OK);
 	assert(env.last_hcr == nv_hcr && env.pt.cpus[0].in_guest_ctx == 1);
+	assert(gl2_pt_set_hcr(&env.pt, 0, base.hcr_el2) == GL2_PT_OK);
 
-	/* ENTER_GUEST_CTX / LEAVE_GUEST_CTX with nested virt HCR + custom HCRX_EL2 */
+	/* Split load_stage2 + enter_guest (s2_root_pa=0 reuses active S2) + LEAVE_SKIP_HCRX */
 	uint64_t guest_hcrx = (1ULL << 0) | (1ULL << 2) | (1ULL << 11);
+	uint64_t hcrx_before = env.hcrx_writes;
 
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, 0, 0, 0, nv_hcr, guest_hcrx) == GL2_PT_OK);
+	assert(env.last_hcr == nv_hcr && env.last_hcrx == guest_hcrx &&
+	       env.hcrx_writes == hcrx_before + 1);
+	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, GL2_PT_LEAVE_SKIP_HCRX) == GL2_PT_OK);
+	assert(env.last_hcr == base.hcr_el2 && env.hcrx_writes == hcrx_before + 1);
+
+	/* Combined ENTER_GUEST_CTX / LEAVE_GUEST_CTX restores host HCRX */
 	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2root), (5ULL << 48),
 				      vtcr_l1, nv_hcr, guest_hcrx) == GL2_PT_OK);
 	assert(env.last_hcr == nv_hcr && env.last_hcrx == guest_hcrx);
 	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, GL2_PT_LEAVE_UNPIN_S2) == GL2_PT_OK);
 	assert(env.last_hcr == base.hcr_el2 && env.last_hcrx == base.hcrx_el2 &&
 	       env.last_vttbr == 0);
+
+	/* Extended STAGE2_TLBI ops: IPA_NSH, CPU_CTX (with s2_root=0), and nested S1E2 */
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48),
+				  GL2_PT_S2_TLBI_IPA_NSH, 0x20000ULL, 0) == GL2_PT_OK);
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, 0, 0, GL2_PT_S2_TLBI_CPU_CTX, 0, 0) == GL2_PT_OK);
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48),
+				  GL2_PT_S2_TLBI_S1E2, 0x1000ULL,
+				  GL2_PT_S1E2_TLBI_RVALE1IS) == GL2_PT_OK);
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48),
+				  GL2_PT_S2_TLBI_S1E2, 0x1000ULL, 99) == GL2_PT_ERR_INVAL);
+
+	/* GL2_PT_OP_AT_EXEC: vEL2 AT fast path (TIDCP=0 allowed ONLY inside AT_EXEC) */
+	struct gl2_pt_at_req *at = (struct gl2_pt_at_req *)pfn_va(&env, pfn_at_req);
+	uint64_t par = 0;
+
+	memset(at, 0, sizeof(*at));
+	at->s2_root_pa = pfn_pa(pfn_s2root);
+	at->vttbr_meta = (6ULL << 48);
+	at->vtcr_el2 = vtcr_l1;
+	at->hcr_el2 = at_vel2_hcr;
+	at->vaddr = 0x40000000ULL;
+	at->at_op = GL2_PT_AT_S1E1RP;
+	at->flags = GL2_PT_AT_F_SWITCH_S2 | GL2_PT_AT_F_PAN;
+
+	/* Negative AT_EXEC cases: MONITOR req_pa, VM=0, TGE=1, missing active S2 when !SWITCH_S2 */
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(4), 0, &par) == GL2_PT_ERR_ACCES);
+	at->hcr_el2 = tlb_window_hcr; /* VM=0 refused even inside AT_EXEC */
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_at_req), 0, &par) == GL2_PT_ERR_ACCES);
+	at->hcr_el2 = base.hcr_el2; /* TGE=1 refused */
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_at_req), 0, &par) == GL2_PT_ERR_ACCES);
+	at->hcr_el2 = at_vel2_hcr;
+	at->flags = 0;
+	at->s2_root_pa = 0;
+	at->vttbr_meta = 0;
+	at->vtcr_el2 = 0;
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_at_req), 0, &par) == GL2_PT_ERR_ACCES); /* no active S2 */
+
+	/* Valid AT_EXEC with SWITCH_S2: executes, returns PAR_EL1, unpins transient S2 root */
+	at->s2_root_pa = pfn_pa(pfn_s2root);
+	at->vttbr_meta = (6ULL << 48);
+	at->vtcr_el2 = vtcr_l1;
+	at->flags = GL2_PT_AT_F_SWITCH_S2 | GL2_PT_AT_F_PAN;
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_at_req), 0, &par) == GL2_PT_OK);
+	assert(par == 0x0000000100040000ULL && env.at_exec_calls == 1 &&
+	       env.last_at_op == GL2_PT_AT_S1E1RP && env.last_at_hcr == at_vel2_hcr);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2root]) == 0);
 
 	env_destroy(&env);
 }

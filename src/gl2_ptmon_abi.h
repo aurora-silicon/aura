@@ -79,11 +79,22 @@
 #define GL2_PT_OP_STAGE2_TLBI		_GL2_PT_ULL(0x0114) /* x1=s2_root_pa, x2=vttbr_meta, x3=op, x4=arg0, x5=arg1 */
 #define GL2_PT_OP_SET_CPU_START		_GL2_PT_ULL(0x0115) /* x1=target_cpu, x2=req_pa, x3=flags */
 #define GL2_PT_OP_PREPARE_SLEEP		_GL2_PT_ULL(0x0116) /* x1=flags (0): SCTLR.C=0, unpin, park CPU */
-/* Reserved opcodes for planned device-facing register write + TLBI (returns -ENOSYS) */
-#define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: TGE=0, 2 MMIO words, TLBI, restore HCR */
-#define GL2_PT_OP_DEV_TLBI_BATCH	_GL2_PT_ULL(0x0118) /* RESERVED: batched form of GL2_PT_OP_DEV_TLBI */
+/* Reserved opcodes for planned DMA mediation (all return -ENOSYS in v1.3) */
+#define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: DART Gen3 TLBI (1 entry) */
+#define GL2_PT_OP_DART_GEN3_TLBI	GL2_PT_OP_DEV_TLBI
+#define GL2_PT_OP_DEV_TLBI_BATCH	_GL2_PT_ULL(0x0118) /* RESERVED: DART Gen3 TLBI (batched) */
+#define GL2_PT_OP_DART_GEN3_TLBI_BATCH	GL2_PT_OP_DEV_TLBI_BATCH
 #define GL2_PT_OP_SET_USER_PERM		_GL2_PT_ULL(0x0119) /* x1=sprr_perm_el0 (AP[1]==0 slots must be 0) */
 #define GL2_PT_OP_WRITE_RANGE		_GL2_PT_ULL(0x011A) /* x1=tbl_pa, x2=idx|cnt<<32, x3=a0, x4=a1, x5=lvl|mode<<8 -> x1=acc/fail */
+#define GL2_PT_OP_AT_EXEC		_GL2_PT_ULL(0x011B) /* x1=req_pa, x2=flags -> x1=par_el1 */
+
+/* Reserved DMA mediation opcode ranges (all return -ENOSYS in v1.3) */
+#define GL2_PT_OP_DART_BASE		_GL2_PT_ULL(0x0120) /* 0x0120..0x012F: Apple DART IOMMU tables & regs */
+#define GL2_PT_OP_DART_END		_GL2_PT_ULL(0x012F)
+#define GL2_PT_OP_GPU_UAT_BASE		_GL2_PT_ULL(0x0130) /* 0x0130..0x013F: GPU UAT tables & TTBAT */
+#define GL2_PT_OP_GPU_UAT_END		_GL2_PT_ULL(0x013F)
+#define GL2_PT_OP_NVME_DMA_BASE		_GL2_PT_ULL(0x0140) /* 0x0140..0x014F: ANS2 SART & NVMMU TCB queues */
+#define GL2_PT_OP_NVME_DMA_END		_GL2_PT_ULL(0x014F)
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -104,6 +115,7 @@
 #define GL2_PT_FEAT_HCRX		(_GL2_PT_ULL(1) << 15) /* ENTER/LEAVE_GUEST_CTX mediate HCRX_EL2 */
 #define GL2_PT_FEAT_ALT_GRANULES	(_GL2_PT_ULL(1) << 16) /* 4 KiB and 64 KiB user translation granules */
 #define GL2_PT_FEAT_WRITE_RANGE		(_GL2_PT_ULL(1) << 17) /* GL2_PT_OP_WRITE_RANGE compact range ops */
+#define GL2_PT_FEAT_AT_EXEC		(_GL2_PT_ULL(1) << 18) /* GL2_PT_OP_AT_EXEC mediated AT sequence */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -132,7 +144,7 @@
 #define GL2_PT_ERR_NOSYS		(-38) /* Unsupported op, unreserved frame table, or unattached scanner */
 #define GL2_PT_ERR_OVERFLOW		(-75) /* Reference or root-pin count overflow */
 
-/* Physical frame types (one 8-byte record per 16 KiB RAM frame) */
+/* Physical frame types (4-bit type field in 8-byte record per 16 KiB RAM frame) */
 #define GL2_PT_FRAME_ORDINARY		_GL2_PT_U(0)
 #define GL2_PT_FRAME_PT			_GL2_PT_U(1) /* Stage-1 16 KiB page-table page */
 #define GL2_PT_FRAME_KERNEL_EXEC	_GL2_PT_U(2)
@@ -140,6 +152,10 @@
 #define GL2_PT_FRAME_S2_PT		_GL2_PT_U(4) /* Stage-2 (guest IPA->PA) 16 KiB page-table page */
 #define GL2_PT_FRAME_USER_4K_PT		_GL2_PT_U(5) /* 16 KiB frame holding up to 4 x 4 KiB user sub-tables */
 #define GL2_PT_FRAME_USER_64K_PT	_GL2_PT_U(6) /* 4 contiguous 16 KiB frames = one 64 KiB user table */
+/* Reserved DMA mediation frame types (kernel-RO; RETYPE returns -ENOSYS in v1.3) */
+#define GL2_PT_FRAME_DART_PT		_GL2_PT_U(7) /* RESERVED: Apple DART IOMMU page-table page */
+#define GL2_PT_FRAME_GPU_UAT_PT		_GL2_PT_U(8) /* RESERVED: GPU UAT page-table / TTBAT page */
+#define GL2_PT_FRAME_NVMMU_TCB		_GL2_PT_U(9) /* RESERVED: ANS2 NVMMU queue-table (TCB) page */
 
 /* User translation granules for GL2_PT_OP_SWITCH_USER_ROOT (x3) */
 #define GL2_PT_GRANULE_16K		_GL2_PT_U(0)
@@ -176,14 +192,41 @@
 
 /* GL2_PT_OP_LEAVE_GUEST_CTX flags (x1) */
 #define GL2_PT_LEAVE_UNPIN_S2		(_GL2_PT_ULL(1) << 0) /* Clear VTTBR_EL2 and unpin active S2 root */
+#define GL2_PT_LEAVE_SKIP_HCRX		(_GL2_PT_ULL(1) << 1) /* Skip HCRX_EL2 restore (not written on enter) */
 
 /* GL2_PT_OP_STAGE2_TLBI operations (x3) and flags */
 #define GL2_PT_S2_TLBI_VMALLS12		_GL2_PT_ULL(0) /* Invalidate all S1+S2 entries for VMID */
 #define GL2_PT_S2_TLBI_IPA		_GL2_PT_ULL(1) /* x4=ipa_op(IPA[55:12]), x5=flags */
 #define GL2_PT_S2_TLBI_IPA_RANGE	_GL2_PT_ULL(2) /* x4=start_ipa>>12, x5=count | flags<<32 */
+#define GL2_PT_S2_TLBI_IPA_NSH		_GL2_PT_ULL(3) /* Local IPAS2E1 + VMALLE1 (NSH) */
+#define GL2_PT_S2_TLBI_CPU_CTX		_GL2_PT_ULL(4) /* Local VMALLE1 + IC IALLU (NSH) */
+#define GL2_PT_S2_TLBI_S1E2		_GL2_PT_ULL(5) /* Nested S1E2: x4=va_op, x5=GL2_PT_S1E2_TLBI_* */
 #define GL2_PT_S2_TLBI_F_LEAF		(_GL2_PT_ULL(1) << 0) /* Use IPAS2LE1IS (leaf only) */
 #define GL2_PT_S2_TLBI_F_SKIP_S1	(_GL2_PT_ULL(1) << 1) /* Skip follow-up guest VMALLE1IS */
 #define GL2_PT_S2_TLBI_MAX_PAGES	_GL2_PT_U(512)
+
+/* Sub-op selectors passed in x5 for GL2_PT_S2_TLBI_S1E2 (OS-neutral) */
+#define GL2_PT_S1E2_TLBI_VMALLE1IS	_GL2_PT_ULL(0)
+#define GL2_PT_S1E2_TLBI_VAE1IS		_GL2_PT_ULL(1)
+#define GL2_PT_S1E2_TLBI_VALE1IS	_GL2_PT_ULL(2)
+#define GL2_PT_S1E2_TLBI_ASIDE1IS	_GL2_PT_ULL(3)
+#define GL2_PT_S1E2_TLBI_VAAE1IS	_GL2_PT_ULL(4)
+#define GL2_PT_S1E2_TLBI_VAALE1IS	_GL2_PT_ULL(5)
+#define GL2_PT_S1E2_TLBI_RVAE1IS	_GL2_PT_ULL(6)
+#define GL2_PT_S1E2_TLBI_RVALE1IS	_GL2_PT_ULL(7)
+#define GL2_PT_S1E2_TLBI_RVAAE1IS	_GL2_PT_ULL(8)
+#define GL2_PT_S1E2_TLBI_RVAALE1IS	_GL2_PT_ULL(9)
+
+/* GL2_PT_OP_AT_EXEC operations (struct gl2_pt_at_req.at_op) and flags */
+#define GL2_PT_AT_S1E1R			_GL2_PT_U(0)
+#define GL2_PT_AT_S1E1W			_GL2_PT_U(1)
+#define GL2_PT_AT_S1E0R			_GL2_PT_U(2)
+#define GL2_PT_AT_S1E0W			_GL2_PT_U(3)
+#define GL2_PT_AT_S1E1RP		_GL2_PT_U(4)
+#define GL2_PT_AT_S1E1WP		_GL2_PT_U(5)
+#define GL2_PT_AT_S1E1A			_GL2_PT_U(6)
+#define GL2_PT_AT_F_PAN			(_GL2_PT_U(1) << 0) /* Guest PSTATE.PAN for S1E1RP/WP */
+#define GL2_PT_AT_F_SWITCH_S2		(_GL2_PT_U(1) << 1) /* Temporarily switch VTCR/VTTBR */
 
 /*
  * GXF_CONFIG_EL1 (s3_6_c15_c1_2) bits (single-machine M4 observations; see
@@ -227,16 +270,19 @@
 
 /*
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
- *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by user_root_level when EPD0=0) | EPD0[7]
+ *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by active user granule/level when EPD0=0) | EPD0[7]
  *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] |
  *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44]
- *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | TIDCP[20] | TACR[21] | E2H[34]
+ *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | TIDCP[20] | E2H[34]
  *                      MUST_CLR = TGE[27]
- *                      (NV, NV1, NV2, DC, interrupt routing, TSC, RW are unconstrained)
+ *                      (TACR[21] cleared on purpose for guests on this hardware;
+ *                       NV, NV1, NV2, DC, AT, TTLB, FMO/IMO/AMO, TSC, RW unconstrained;
+ *                       TLB-maintenance TGE=0/VM=0/TIDCP=0 and AT-vEL2 TIDCP=0 exist
+ *                       exclusively inside GL2_PT_OP_STAGE2_TLBI and GL2_PT_OP_AT_EXEC)
  */
 #define GL2_PT_TCR_MUTABLE_MASK		_GL2_PT_ULL(0x00000000000000BF)
 #define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x000017C8C8002000)
-#define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x0000000400300003)
+#define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x0000000400100003)
 #define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x0000000008000000)
 
 /* Standard monitor-private TTBR0 lower-half VA bases (64 GiB aligned under L0[0]) */
@@ -301,6 +347,23 @@ struct gl2_pt_cpu_start_req {
 	uint64_t entry_va;
 	uint64_t context_arg;
 	uint64_t flags;
+};
+
+/*
+ * Mediated AT instruction request passed by physical address to GL2_PT_OP_AT_EXEC.
+ * Layout is fixed across ABI v1.x (64 bytes, naturally aligned).
+ * Runs wholly inside GL2 (no guest instructions execute), restoring host HCR_EL2
+ * and any switched Stage-2 context before returning PAR_EL1 in x1.
+ */
+struct gl2_pt_at_req {
+	uint64_t s2_root_pa;
+	uint64_t vttbr_meta;
+	uint64_t vtcr_el2;
+	uint64_t hcr_el2;
+	uint64_t vaddr;
+	uint32_t at_op;
+	uint32_t flags;
+	uint64_t reserved[2];
 };
 
 /*

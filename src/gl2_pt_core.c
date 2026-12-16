@@ -21,6 +21,8 @@
 
 #include "gl2_pt_core.h"
 
+#ifndef GL2_PT_LOADER
+
 static inline void gl2_pt_cpu_relax(void)
 {
 #ifdef GL2_PT_HOST
@@ -204,20 +206,38 @@ static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
 	if (pt->host_ops && pt->host_ops->s2_tlbi)
 		pt->host_ops->s2_tlbi(vttbr, tlbi_op, arg0, arg1, pt->host_opaque);
 #else
-	(void)pt;
-	uint64_t saved_vttbr;
+	uint64_t saved_vttbr = 0;
+	uint64_t saved_hcr;
 
-	__asm__ volatile("mrs %0, vttbr_el2" : "=r"(saved_vttbr));
-	if (saved_vttbr != vttbr)
-		__asm__ volatile("msr vttbr_el2, %0\n\tisb\n\t" :: "r"(vttbr) : "memory");
+	if (vttbr != 0) {
+		__asm__ volatile("mrs %0, vttbr_el2" : "=r"(saved_vttbr));
+		if (saved_vttbr != vttbr)
+			__asm__ volatile("msr vttbr_el2, %0\n\tisb\n\t" :: "r"(vttbr) : "memory");
+	}
 
-	if (tlbi_op == GL2_PT_S2_TLBI_VMALLS12) {
+	/*
+	 * Enter the monitor-internal TLB maintenance window (TGE=0, VM=0,
+	 * TIDCP=0): never returned to EL2; host_hcr_el2 is unconditionally
+	 * restored before exit (and on synchronous abort).
+	 */
+	__asm__ volatile("mrs %0, hcr_el2" : "=r"(saved_hcr));
+	if (saved_hcr & GL2_HCR_TGE) {
+		uint64_t notge = saved_hcr & ~GL2_HCR_TGE;
+
+		__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(notge) : "memory");
+	}
+
+	switch (tlbi_op) {
+	case GL2_PT_S2_TLBI_VMALLS12:
 		__asm__ volatile("dsb ish\n\t"
 				 "tlbi vmalls12e1is\n\t"
 				 "dsb ish\n\t"
 				 "isb\n\t"
 				 ::: "memory");
-	} else {
+		break;
+
+	case GL2_PT_S2_TLBI_IPA:
+	case GL2_PT_S2_TLBI_IPA_RANGE: {
 		uint32_t count = 1U;
 		uint64_t flags = arg1;
 
@@ -235,29 +255,155 @@ static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
 				__asm__ volatile("tlbi ipas2e1is, %0" :: "r"(ipa) : "memory");
 		}
 		__asm__ volatile("dsb ish" ::: "memory");
-
-		if (!(flags & GL2_PT_S2_TLBI_F_SKIP_S1)) {
-			uint64_t saved_hcr;
-
-			__asm__ volatile("mrs %0, hcr_el2" : "=r"(saved_hcr));
-			if (saved_hcr & GL2_HCR_TGE) {
-				uint64_t notge = saved_hcr & ~GL2_HCR_TGE;
-
-				__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t"
-						 :: "r"(notge) : "memory");
-			}
+		if (!(flags & GL2_PT_S2_TLBI_F_SKIP_S1))
 			__asm__ volatile("tlbi vmalle1is\n\tdsb ish\n\t" ::: "memory");
-			if (saved_hcr & GL2_HCR_TGE)
-				__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t"
-						 :: "r"(saved_hcr) : "memory");
-		}
 		__asm__ volatile("isb" ::: "memory");
+		break;
 	}
 
-	if (saved_vttbr != vttbr)
+	case GL2_PT_S2_TLBI_IPA_NSH:
+		__asm__ volatile("dsb nsh" ::: "memory");
+		if (arg1 & GL2_PT_S2_TLBI_F_LEAF)
+			__asm__ volatile("tlbi ipas2le1, %0" :: "r"(arg0) : "memory");
+		else
+			__asm__ volatile("tlbi ipas2e1, %0" :: "r"(arg0) : "memory");
+		__asm__ volatile("dsb nsh" ::: "memory");
+		if (!(arg1 & GL2_PT_S2_TLBI_F_SKIP_S1))
+			__asm__ volatile("tlbi vmalle1\n\tdsb nsh\n\t" ::: "memory");
+		__asm__ volatile("isb" ::: "memory");
+		break;
+
+	case GL2_PT_S2_TLBI_CPU_CTX:
+		__asm__ volatile("tlbi vmalle1\n\t"
+				 "ic iallu\n\t"
+				 "dsb nsh\n\t"
+				 "isb\n\t"
+				 ::: "memory");
+		break;
+
+	case GL2_PT_S2_TLBI_S1E2:
+		switch (arg1) {
+		case GL2_PT_S1E2_TLBI_VMALLE1IS:
+			__asm__ volatile("tlbi vmalle1is" ::: "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_VAE1IS:
+			__asm__ volatile("tlbi vae1is, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_VALE1IS:
+			__asm__ volatile("tlbi vale1is, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_ASIDE1IS:
+			__asm__ volatile("tlbi aside1is, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_VAAE1IS:
+			__asm__ volatile("tlbi vaae1is, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_VAALE1IS:
+			__asm__ volatile("tlbi vaale1is, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_RVAE1IS:
+			__asm__ volatile("sys #0, c8, c2, #1, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_RVALE1IS:
+			__asm__ volatile("sys #0, c8, c2, #5, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_RVAAE1IS:
+			__asm__ volatile("sys #0, c8, c2, #3, %0" :: "r"(arg0) : "memory");
+			break;
+		case GL2_PT_S1E2_TLBI_RVAALE1IS:
+			__asm__ volatile("sys #0, c8, c2, #7, %0" :: "r"(arg0) : "memory");
+			break;
+		default:
+			break;
+		}
+		__asm__ volatile("dsb ish\n\tisb\n\t" ::: "memory");
+		break;
+
+	default:
+		break;
+	}
+
+	if (saved_hcr & GL2_HCR_TGE)
+		__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(saved_hcr) : "memory");
+	if (vttbr != 0 && saved_vttbr != vttbr)
 		__asm__ volatile("msr vttbr_el2, %0\n\tisb\n\t" :: "r"(saved_vttbr) : "memory");
+	(void)pt;
 #endif
 }
+
+static uint64_t gl2_pt_do_at_exec(struct gl2_pt_state *pt,
+				  const struct gl2_pt_at_req *req,
+				  uint64_t vttbr)
+{
+#ifdef GL2_PT_HOST
+	(void)vttbr;
+	if (pt->host_ops && pt->host_ops->at_exec)
+		return pt->host_ops->at_exec(req, pt->host_opaque);
+	return 1ULL;
+#else
+	uint64_t saved_vttbr = 0, saved_vtcr = 0;
+	uint64_t saved_hcr;
+	uint64_t par = 1ULL; /* PAR_EL1.F */
+
+	if (req->flags & GL2_PT_AT_F_SWITCH_S2) {
+		__asm__ volatile("mrs %0, vttbr_el2" : "=r"(saved_vttbr));
+		__asm__ volatile("mrs %0, vtcr_el2" : "=r"(saved_vtcr));
+		__asm__ volatile("msr vtcr_el2, %0\n\tmsr vttbr_el2, %1\n\tisb\n\t"
+				 :: "r"(req->vtcr_el2), "r"(vttbr) : "memory");
+	}
+
+	__asm__ volatile("mrs %0, hcr_el2" : "=r"(saved_hcr));
+	__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(req->hcr_el2) : "memory");
+
+	if (req->at_op == GL2_PT_AT_S1E1RP || req->at_op == GL2_PT_AT_S1E1WP) {
+		uint64_t saved_pan;
+		uint64_t guest_pan = (req->flags & GL2_PT_AT_F_PAN) ? (1ULL << 22) : 0ULL;
+
+		__asm__ volatile("mrs %0, s3_0_c4_c2_3" : "=r"(saved_pan));
+		__asm__ volatile("msr s3_0_c4_c2_3, %0\n\tisb\n\t" :: "r"(guest_pan) : "memory");
+		if (req->at_op == GL2_PT_AT_S1E1RP)
+			__asm__ volatile("sys #0, c7, c9, #0, %0\n\tisb\n\t"
+					 :: "r"(req->vaddr) : "memory");
+		else
+			__asm__ volatile("sys #0, c7, c9, #1, %0\n\tisb\n\t"
+					 :: "r"(req->vaddr) : "memory");
+		__asm__ volatile("mrs %0, par_el1" : "=r"(par));
+		__asm__ volatile("msr s3_0_c4_c2_3, %0\n\tisb\n\t" :: "r"(saved_pan) : "memory");
+	} else {
+		switch (req->at_op) {
+		case GL2_PT_AT_S1E1R:
+			__asm__ volatile("at s1e1r, %0\n\tisb\n\t" :: "r"(req->vaddr) : "memory");
+			break;
+		case GL2_PT_AT_S1E1W:
+			__asm__ volatile("at s1e1w, %0\n\tisb\n\t" :: "r"(req->vaddr) : "memory");
+			break;
+		case GL2_PT_AT_S1E0R:
+			__asm__ volatile("at s1e0r, %0\n\tisb\n\t" :: "r"(req->vaddr) : "memory");
+			break;
+		case GL2_PT_AT_S1E0W:
+			__asm__ volatile("at s1e0w, %0\n\tisb\n\t" :: "r"(req->vaddr) : "memory");
+			break;
+		case GL2_PT_AT_S1E1A:
+			__asm__ volatile("sys #0, c7, c9, #2, %0\n\tisb\n\t"
+					 :: "r"(req->vaddr) : "memory");
+			break;
+		default:
+			break;
+		}
+		__asm__ volatile("mrs %0, par_el1" : "=r"(par));
+	}
+
+	__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(saved_hcr) : "memory");
+	if (req->flags & GL2_PT_AT_F_SWITCH_S2) {
+		__asm__ volatile("msr vttbr_el2, %0\n\tmsr vtcr_el2, %1\n\tisb\n\t"
+				 :: "r"(saved_vttbr), "r"(saved_vtcr) : "memory");
+	}
+	(void)pt;
+	return par;
+#endif
+}
+
+#endif /* !GL2_PT_LOADER */
 
 static inline uint64_t *gl2_pt_frames(const struct gl2_pt_state *pt)
 {
@@ -286,12 +432,6 @@ static inline bool gl2_pt_boot_ready(const struct gl2_pt_state *pt)
 	return pt->boot.frame_table_size >= gl2_pt_frame_table_bytes(pt->boot.ram_size);
 }
 
-static inline bool gl2_pt_pa_in_ram(const struct gl2_pt_state *pt, uint64_t pa)
-{
-	return pa >= pt->boot.ram_base &&
-	       (pa - pt->boot.ram_base) < pt->boot.ram_size;
-}
-
 static inline bool gl2_pt_range_in_ram(const struct gl2_pt_state *pt,
 				       uint64_t pa, uint64_t size)
 {
@@ -318,6 +458,14 @@ static inline bool gl2_pt_ranges_overlap(uint64_t a_start, uint64_t a_size,
 static inline uint64_t gl2_pt_pa_to_pfn(const struct gl2_pt_state *pt, uint64_t pa)
 {
 	return (pa - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT;
+}
+
+#ifndef GL2_PT_LOADER
+
+static inline bool gl2_pt_pa_in_ram(const struct gl2_pt_state *pt, uint64_t pa)
+{
+	return pa >= pt->boot.ram_base &&
+	       (pa - pt->boot.ram_base) < pt->boot.ram_size;
 }
 
 static inline void *gl2_pt_pa_to_va(const struct gl2_pt_state *pt, uint64_t pa)
@@ -627,6 +775,9 @@ static int gl2_pt_acquire_single_leaf_frame(struct gl2_pt_state *pt, uint64_t pf
 		case GL2_PT_FRAME_S2_PT:
 		case GL2_PT_FRAME_USER_4K_PT:
 		case GL2_PT_FRAME_USER_64K_PT:
+		case GL2_PT_FRAME_DART_PT:
+		case GL2_PT_FRAME_GPU_UAT_PT:
+		case GL2_PT_FRAME_NVMMU_TCB:
 			if (perm->writable || perm->k_exec || (perm->g_rwx & GL2_SPRR_X))
 				return GL2_PT_ERR_ACCES;
 			return GL2_PT_OK;
@@ -791,7 +942,7 @@ static int gl2_pt_validate_and_acquire_leaf_gran(struct gl2_pt_state *pt,
 
 			if (type == GL2_PT_FRAME_MONITOR && !allow_mon_gl)
 				return GL2_PT_ERR_ACCES;
-			if (gl2_fr_is_pt_type(type) &&
+			if ((gl2_fr_is_pt_type(type) || gl2_fr_is_dma_reserved_type(type)) &&
 			    (perm.writable || perm.k_exec || (perm.g_rwx & GL2_SPRR_X)))
 				return GL2_PT_ERR_ACCES;
 			if (type == GL2_PT_FRAME_KERNEL_EXEC && perm.writable)
@@ -900,6 +1051,9 @@ static int gl2_pt_s2_acquire_single_leaf_frame(struct gl2_pt_state *pt, uint64_t
 		case GL2_PT_FRAME_S2_PT:
 		case GL2_PT_FRAME_USER_4K_PT:
 		case GL2_PT_FRAME_USER_64K_PT:
+		case GL2_PT_FRAME_DART_PT:
+		case GL2_PT_FRAME_GPU_UAT_PT:
+		case GL2_PT_FRAME_NVMMU_TCB:
 		case GL2_PT_FRAME_KERNEL_EXEC:
 			if (s2_writable)
 				return GL2_PT_ERR_ACCES;
@@ -974,8 +1128,8 @@ static int gl2_pt_s2_validate_and_acquire_leaf(struct gl2_pt_state *pt,
 			if (type == GL2_PT_FRAME_MONITOR)
 				return GL2_PT_ERR_ACCES;
 			if (s2_writable &&
-			    (gl2_fr_is_pt_type(type) || type == GL2_PT_FRAME_KERNEL_EXEC ||
-			     gl2_fr_is_frozen(cur)))
+			    (gl2_fr_is_pt_type(type) || gl2_fr_is_dma_reserved_type(type) ||
+			     type == GL2_PT_FRAME_KERNEL_EXEC || gl2_fr_is_frozen(cur)))
 				return GL2_PT_ERR_ACCES;
 		}
 
@@ -1161,6 +1315,8 @@ static void gl2_pt_release_entry(struct gl2_pt_state *pt, uint32_t table_type,
 
 	gl2_pt_release_leaf_gran(pt, table_type, level, pte);
 }
+
+#endif /* !GL2_PT_LOADER */
 
 /* --- Boot & state initialization helpers --- */
 
@@ -1480,6 +1636,8 @@ void gl2_pt_register_cpu(struct gl2_pt_state *pt, uint32_t cpu_id)
 	__atomic_fetch_or(&pt->setup_cpu_mask, 1U << cpu_id, __ATOMIC_RELEASE);
 }
 
+#ifndef GL2_PT_LOADER
+
 /* --- Monitor upper-half window verification & freezing --- */
 
 static bool gl2_pt_check_monitor_page_perm(const struct gl2_pt_state *pt,
@@ -1620,7 +1778,8 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 			GL2_PT_FEAT_EXEC_REVOKE | GL2_PT_FEAT_PARK |
 			GL2_PT_FEAT_ARM_GXF | GL2_PT_FEAT_REG_OPS | GL2_PT_FEAT_STAGE2 |
 			GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
-			GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE;
+			GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
+			GL2_PT_FEAT_AT_EXEC;
 
 	feat |= (hw_features & (GL2_PT_FEAT_EXEC_APPROVE |
 				GL2_PT_FEAT_LOCKED_EL1 |
@@ -2254,6 +2413,8 @@ int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
 
+	if (gl2_fr_is_dma_reserved_type((uint32_t)new_type))
+		return GL2_PT_ERR_NOSYS;
 	if (new_type == GL2_PT_FRAME_USER_4K_PT)
 		return gl2_pt_retype_to_user_4k(pt, cpu, page_pa, pt_level, pt_flags);
 	if (new_type == GL2_PT_FRAME_USER_64K_PT)
@@ -3927,7 +4088,7 @@ int64_t gl2_pt_set_hcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
 
-	/* Class 1: exact host baseline (E2H=1, TGE=1, VM=0) */
+	/* Class 1: exact host baseline (E2H=1, TGE=1, VM=0, TIDCP=0) */
 	if (hcr_el2 == pt->host_hcr_el2) {
 		gl2_pt_write_hcr(pt, hcr_el2);
 		cpu->in_guest_ctx = 0;
@@ -3935,19 +4096,18 @@ int64_t gl2_pt_set_hcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 	}
 
 	/*
-	 * Classes 2 & 3 (TGE=0) require an active validated Stage-2 root so
-	 * EL1 cannot execute with unvalidated Stage-1 and no Stage-2.
-	 *   - Class 2: host baseline with TGE cleared and VM|SWIO|TIDCP|TACR
-	 *              set (used by KVM outside guest runs around AT/TLBI).
-	 *   - Class 3: general guest HCR (including nested virt NV/NV1/NV2
-	 *              and DC) satisfying MUST_SET and MUST_CLR.
+	 * Guest class (ordinary, nested vEL2 E2H=1/0, nested L2 with optional
+	 * DC=1 and TACR=0): requires an active validated Stage-2 root plus
+	 * E2H=1, TGE=0, VM=1, SWIO=1, TIDCP=1.
+	 *
+	 * KVM's transient TGE=0 windows with VM=0 (TLB maintenance) or TIDCP=0
+	 * (vEL2 AT fast path) are NEVER permitted via free-standing SET_HCR;
+	 * they execute exclusively inside GL2_PT_OP_STAGE2_TLBI and
+	 * GL2_PT_OP_AT_EXEC and always restore host_hcr_el2 before exit.
 	 */
 	if (cpu->active_s2_root_pa == 0)
 		return GL2_PT_ERR_ACCES;
-
-	uint64_t host_s2_maint = (pt->host_hcr_el2 & ~GL2_HCR_TGE) | pt->hcr_guest_must_set;
-
-	if (hcr_el2 != host_s2_maint && !gl2_pt_hcr_guest_valid(pt, hcr_el2))
+	if (!gl2_pt_hcr_guest_valid(pt, hcr_el2))
 		return GL2_PT_ERR_ACCES;
 
 	gl2_pt_write_hcr(pt, hcr_el2);
@@ -4020,9 +4180,24 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_PERM;
 	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if (s2_root_pa == 0 || (vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
-		return GL2_PT_ERR_INVAL;
 	if (!gl2_pt_hw_has_hcx() && guest_hcrx_el2 != 0)
+		return GL2_PT_ERR_INVAL;
+	if (!gl2_pt_hcr_guest_valid(pt, guest_hcr_el2))
+		return GL2_PT_ERR_ACCES;
+
+	if (s2_root_pa == 0) {
+		/* Reuse already-loaded Stage-2 root (KVM split load_stage2 + enter_guest) */
+		if (vttbr_meta != 0 || vtcr_el2 != 0)
+			return GL2_PT_ERR_INVAL;
+		if (cpu->active_s2_root_pa == 0)
+			return GL2_PT_ERR_ACCES;
+		gl2_pt_write_hcrx(pt, guest_hcrx_el2);
+		gl2_pt_write_hcr(pt, guest_hcr_el2);
+		cpu->in_guest_ctx = 1U;
+		return GL2_PT_OK;
+	}
+
+	if ((vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
 
 	uint32_t req_level = 0;
@@ -4030,8 +4205,6 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	if (rc != GL2_PT_OK)
 		return rc;
-	if (!gl2_pt_hcr_guest_valid(pt, guest_hcr_el2))
-		return GL2_PT_ERR_ACCES;
 
 	rc = gl2_pt_pin_s2_root(pt, s2_root_pa, true, req_level);
 	if (rc != GL2_PT_OK)
@@ -4064,10 +4237,11 @@ int64_t gl2_pt_leave_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_PERM;
 	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if ((leave_flags & ~GL2_PT_LEAVE_UNPIN_S2) != 0)
+	if ((leave_flags & ~(GL2_PT_LEAVE_UNPIN_S2 | GL2_PT_LEAVE_SKIP_HCRX)) != 0)
 		return GL2_PT_ERR_INVAL;
 
-	gl2_pt_write_hcrx(pt, pt->host_hcrx_el2);
+	if (!(leave_flags & GL2_PT_LEAVE_SKIP_HCRX))
+		gl2_pt_write_hcrx(pt, pt->host_hcrx_el2);
 	gl2_pt_write_hcr(pt, pt->host_hcr_el2);
 	cpu->in_guest_ctx = 0;
 
@@ -4094,17 +4268,18 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_INVAL;
 	if (!gl2_pt_cpu_state_is_armed(__atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE)))
 		return GL2_PT_ERR_PERM;
-	if (s2_root_pa == 0 || (vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
+	if ((vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
 
 	switch (tlbi_op) {
 	case GL2_PT_S2_TLBI_VMALLS12:
-		if (arg0 != 0 || arg1 != 0)
+		if (s2_root_pa == 0 || arg0 != 0 || arg1 != 0)
 			return GL2_PT_ERR_INVAL;
 		break;
 
 	case GL2_PT_S2_TLBI_IPA:
-		if ((arg0 >> 36) != 0 || (arg1 & ~known_tlbi_flags) != 0)
+	case GL2_PT_S2_TLBI_IPA_NSH:
+		if (s2_root_pa == 0 || (arg0 >> 36) != 0 || (arg1 & ~known_tlbi_flags) != 0)
 			return GL2_PT_ERR_INVAL;
 		break;
 
@@ -4112,7 +4287,7 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 		uint32_t count = (uint32_t)(arg1 & 0xFFFFFFFFULL);
 		uint64_t flags = arg1 >> 32;
 
-		if (count == 0 || count > GL2_PT_S2_TLBI_MAX_PAGES ||
+		if (s2_root_pa == 0 || count == 0 || count > GL2_PT_S2_TLBI_MAX_PAGES ||
 		    (flags & ~known_tlbi_flags) != 0 ||
 		    (arg0 & 3ULL) != 0 ||
 		    (arg0 >> 36) != 0 ||
@@ -4121,20 +4296,119 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 		break;
 	}
 
+	case GL2_PT_S2_TLBI_CPU_CTX:
+		if (arg0 != 0 || arg1 != 0)
+			return GL2_PT_ERR_INVAL;
+		if (s2_root_pa == 0 && vttbr_meta != 0)
+			return GL2_PT_ERR_INVAL;
+		break;
+
+	case GL2_PT_S2_TLBI_S1E2:
+		if (s2_root_pa == 0 || arg1 > GL2_PT_S1E2_TLBI_RVAALE1IS)
+			return GL2_PT_ERR_INVAL;
+		break;
+
 	default:
 		return GL2_PT_ERR_INVAL;
 	}
 
-	int rc = gl2_pt_pin_s2_root(pt, s2_root_pa, false, 0U);
+	uint64_t vttbr = 0;
 
-	if (rc != GL2_PT_OK)
-		return rc;
+	if (s2_root_pa != 0) {
+		int rc = gl2_pt_pin_s2_root(pt, s2_root_pa, false, 0U);
 
-	uint64_t vttbr = (vttbr_meta & GL2_VTTBR_META_MASK) |
-			 (s2_root_pa & GL2_PTE_OA_MASK);
+		if (rc != GL2_PT_OK)
+			return rc;
+		vttbr = (vttbr_meta & GL2_VTTBR_META_MASK) |
+			(s2_root_pa & GL2_PTE_OA_MASK);
+	}
 
 	gl2_pt_do_s2_tlbi(pt, vttbr, tlbi_op, arg0, arg1);
-	gl2_pt_unpin_root(pt, s2_root_pa);
+	if (s2_root_pa != 0)
+		gl2_pt_unpin_root(pt, s2_root_pa);
+	return GL2_PT_OK;
+}
+
+/* --- Operation 0x011B: AT_EXEC (mediated guest/nested AT instruction) --- */
+
+int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
+		       uint64_t req_pa, uint64_t flags, uint64_t *par_out)
+{
+	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
+
+	if (par_out)
+		*par_out = 1ULL; /* PAR_EL1.F */
+	if (!pt || !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_IO;
+	if (!cpu || flags != 0 || (req_pa & 7ULL) != 0)
+		return GL2_PT_ERR_INVAL;
+	if (!gl2_pt_cpu_state_is_armed(__atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE)))
+		return GL2_PT_ERR_PERM;
+	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_IO;
+	if (!gl2_pt_range_in_ram(pt, req_pa, sizeof(struct gl2_pt_at_req)))
+		return GL2_PT_ERR_FAULT;
+
+	uint64_t *frames = gl2_pt_frames(pt);
+	uint64_t first_pfn = gl2_pt_pa_to_pfn(pt, req_pa & ~GL2_PT_PAGE_MASK);
+	uint64_t last_pfn = gl2_pt_pa_to_pfn(pt, (req_pa + sizeof(struct gl2_pt_at_req) - 1ULL) &
+						 ~GL2_PT_PAGE_MASK);
+
+	for (uint64_t p = first_pfn; p <= last_pfn; p++) {
+		if (gl2_fr_type(__atomic_load_n(&frames[p], __ATOMIC_ACQUIRE)) == GL2_PT_FRAME_MONITOR)
+			return GL2_PT_ERR_ACCES;
+	}
+
+	struct gl2_pt_at_req req;
+	const uint8_t *src = (const uint8_t *)gl2_pt_pa_to_va(pt, req_pa);
+	uint8_t *dst = (uint8_t *)&req;
+
+	for (size_t b = 0; b < sizeof(req); b++)
+		dst[b] = src[b];
+
+	if (req.at_op > GL2_PT_AT_S1E1A ||
+	    (req.flags & ~(GL2_PT_AT_F_PAN | GL2_PT_AT_F_SWITCH_S2)) != 0 ||
+	    req.reserved[0] != 0 || req.reserved[1] != 0)
+		return GL2_PT_ERR_INVAL;
+
+	/*
+	 * AT_EXEC runs wholly inside GL2 with zero guest instructions executed,
+	 * so TIDCP=0 (KVM's vEL2 AT fast path: (host & ~TGE) | VM [| NV | NV1])
+	 * is safe here provided E2H=1, TGE=0, VM=1 and a validated Stage-2 root
+	 * is installed for the AT instruction.
+	 */
+	if ((req.hcr_el2 & (GL2_HCR_E2H | GL2_HCR_VM)) != (GL2_HCR_E2H | GL2_HCR_VM) ||
+	    (req.hcr_el2 & GL2_HCR_TGE) != 0)
+		return GL2_PT_ERR_ACCES;
+
+	uint64_t vttbr = 0;
+
+	if (req.flags & GL2_PT_AT_F_SWITCH_S2) {
+		if (req.s2_root_pa == 0 || (req.vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
+			return GL2_PT_ERR_INVAL;
+		uint32_t req_level = 0;
+		int rc = gl2_pt_validate_vtcr(req.vtcr_el2, &req_level);
+
+		if (rc != GL2_PT_OK)
+			return rc;
+		rc = gl2_pt_pin_s2_root(pt, req.s2_root_pa, true, req_level);
+		if (rc != GL2_PT_OK)
+			return rc;
+		vttbr = (req.vttbr_meta & GL2_VTTBR_META_MASK) |
+			(req.s2_root_pa & GL2_PTE_OA_MASK);
+	} else {
+		if (req.s2_root_pa != 0 || req.vttbr_meta != 0 || req.vtcr_el2 != 0)
+			return GL2_PT_ERR_INVAL;
+		if (cpu->active_s2_root_pa == 0)
+			return GL2_PT_ERR_ACCES;
+	}
+
+	uint64_t par = gl2_pt_do_at_exec(pt, &req, vttbr);
+
+	if (req.flags & GL2_PT_AT_F_SWITCH_S2)
+		gl2_pt_unpin_root(pt, req.s2_root_pa);
+	if (par_out)
+		*par_out = par;
 	return GL2_PT_OK;
 }
 
@@ -4452,4 +4726,11 @@ void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id)
 
 	if (__atomic_load_n(&pt->adopt_lock, __ATOMIC_RELAXED) == cpu_id + 1U)
 		gl2_pt_adopt_lock_release(pt);
+
+	/* Never allow a fault inside STAGE2_TLBI or AT_EXEC to leak TGE=0 */
+	if (__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE) &&
+	    !cpu->in_guest_ctx)
+		gl2_pt_write_hcr(pt, pt->host_hcr_el2);
 }
+
+#endif /* !GL2_PT_LOADER */

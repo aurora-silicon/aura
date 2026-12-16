@@ -186,7 +186,11 @@ confirm:
    redirections via `VNCR_EL2` are checked against normal EL2 SPRR permissions
    (never GL2 permissions) and therefore cannot reach `N:--` or `N:RO` monitor
    or page-table frames.
-5. **Cross-SoC verification:** Repeat probes A–F on all target Apple Silicon
+5. **DART Gen3 TLBI from GL2 (probe P6):** Probe run 2 already confirmed GL2
+   can write `HCR_EL2` with GXF on; on T8152/Gen3 hardware, confirm whether
+   `TLBI VALE1OS, xzr` from GL2 still requires `HCR_EL2.TGE=0` (or whether GL2
+   `TGE=1` or an alternate encoding snoops Gen3 without toggling `TGE`).
+6. **Cross-SoC verification:** Repeat probes A–F on all target Apple Silicon
    generations (e.g. M1/J313, M4/J713, M5/J716c) and across both P-cores and
    E-cores, including deep-sleep / CPU-offline resume and locked-RVBAR wake.
 
@@ -651,51 +655,53 @@ All other bits (`M` MMU enable, `C`/`I` caches, `WXN`, `SPAN`, `EE`, `UCI`,
 
 Zero mutable bits. `GL2_PT_OP_SET_MAIR` accepts **only** `mair_el1 == host_mair_el1`.
 
-### 5.4 `HCR_EL2` (`MUST_SET = 0x0000000400300003`, `MUST_CLR = 0x0000000008000000`) and `HCRX_EL2`
+### 5.4 `HCR_EL2` (`MUST_SET = 0x0000000400100003`, `MUST_CLR = 0x0000000008000000`) and `HCRX_EL2`
 
 The `HCR_EL2` policy enforces **only** what is required for monitor safety —
-never host-comfort choices that vary across kernel/KVM versions, and **fully
-permitting nested virtualization (`NV`, `NV1`, `NV2`) and `DC`**.
+aligned with the exact table of `HCR_EL2` values KVM installs on VHE Apple
+Silicon (ordinary guests, nested vEL2 with `E2H=1` or `E2H=0` + `NV1`, nested
+L2 with optional `DC=1`, TLB maintenance windows, and vEL2 `AT` fast paths):
 
-`GL2_PT_OP_SET_HCR` permits three classes:
-1. **Class 1 — Host baseline:** exact match `hcr_el2 == host_hcr_el2`
-   (`E2H=1, TGE=1, VM=0`).
-2. **Class 2 — Host Stage-2 maintenance:**
-   `(host_hcr_el2 & ~TGE) | MUST_SET`, gated on an active validated Stage-2
-   root (`active_s2_root_pa != 0`). Used by KVM outside guest runs around
-   guest address-translation (`AT`) and `TLBI` sequences.
-3. **Class 3 — General guest class (including nested virtualization):** gated
-   on `active_s2_root_pa != 0`, requiring all `MUST_SET` bits = `1` and all
-   `MUST_CLR` bits = `0`:
+| Class | `HCR_EL2` Shape | Permitted Via | Safety Argument |
+| --- | --- | --- | --- |
+| **Host constant** | `RW\|TGE\|E2H\|AMO\|IMO\|FMO` (`TIDCP=0`, `VM=0`) | `SET_HCR`, `LEAVE_GUEST_CTX` | Exact boot baseline; `TGE=1` keeps EL2&0 under monitor-validated host tables. |
+| **Guest (ordinary, vEL2, nested L2)** | `E2H=1, TGE=0, VM=1, SWIO=1, TIDCP=1` (`TACR=0` allowed; `NV`, `NV1`, `NV2`, `DC`, `AT`, `TTLB`, `FMO`/`IMO`/`AMO`/`TSC`/`RW` unconstrained) | `SET_HCR`, `ENTER_GUEST_CTX` (with `active_s2_root_pa != 0`) | `E2H=1` preserves host regime; `VM=1` enforces validated Stage-2; `SWIO=1` prevents dirty cache discard; `TIDCP=1` traps EL1/EL0 impdef regs. `TACR` (bit 21) is intentionally cleared for guests on this hardware when ACTLR virtualization is active. |
+| **TLB maintenance window** | `host_hcr & ~TGE` (`TGE=0, VM=0, TIDCP=0`) | **`GL2_PT_OP_STAGE2_TLBI` ONLY** (never free-standing `SET_HCR`) | Cannot safely be returned to EL2 (EL1 could execute without Stage-2); executes wholly inside non-preemptible GL2 and unconditionally restores `host_hcr_el2` before `gexit` and on abort. |
+| **vEL2 `AT` fast path** | `(host_hcr & ~TGE) \| VM` `[ \| NV \| NV1 ]` (`TIDCP=0`) | **`GL2_PT_OP_AT_EXEC` ONLY** (never free-standing `SET_HCR`) | Cannot safely be returned to EL2 (`TIDCP=0`); executes a single `AT` instruction wholly inside GL2 with zero guest execution and unconditionally restores `host_hcr_el2` before `gexit` and on abort. |
 
-| Bit | Field | Class | Monitor-safety justification |
-| ---: | --- | --- | --- |
-| `0` | `VM` | `MUST_SET` | Mandatory whenever `TGE == 0`: enforces validated Stage-2 translation for EL1&0 so code at EL1 cannot access arbitrary physical memory via an unvalidated guest Stage-1 table. |
-| `1` | `SWIO` | `MUST_SET` | Promotes guest set/way cache invalidations to clean+invalidate so a guest cannot discard dirty monitor/host cache lines in RAM. |
-| `20` | `TIDCP` | `MUST_SET` | Traps EL1/EL0 IMPLEMENTATION DEFINED system-register accesses (including Apple SPRR/GXF impdef encoding space) to EL2. |
-| `21` | `TACR` | `MUST_SET` | Traps guest accesses to `ACTLR_EL1` (implementation-defined auxiliary CPU controls). |
-| `34` | `E2H` | `MUST_SET` | Preserves the VHE EL2&0 translation regime under the host kernel and monitor at all times; clearing `E2H` would switch the EL2 translation regime out from under the host/monitor. |
-| `27` | `TGE` | `MUST_CLR` | Must be `0` in guest/maintenance context so EL1&0 executes under Stage-2 rather than host EL2&0. |
-
-* **Explicitly unconstrained bits:**
-  * `NV[42]`, `NV1[43]`, `NV2[45]`, `DC[12]`: affect only guest EL1 behavior
-    under an enforced Stage-2 translation. With `NV2`, guest EL1 register
-    accesses redirect to memory at `VNCR_EL2`, which is a **host EL2&0 virtual
-    address** translated through the host kernel's monitor-validated tables
-    (and `VNCR_EL2` was observed unblocked at EL2 in probe run 2). `VNCR_EL2`
-    therefore needs no monitor value check; probe item 4 in §2.2 confirms
-    hardware applies normal EL2 (never GL2) SPRR permissions to `VNCR_EL2`
-    memory accesses.
-  * `FMO[3]`, `IMO[4]`, `AMO[5]`, `TSC[19]`, `RW[31]`: affect host/KVM guest
-    interrupt routing, `SMC` trapping, and guest width (host comfort, not
-    monitor integrity — a guest cannot enter GL2 or bypass Stage-2 regardless),
-    so KVM may set or clear them freely across kernel versions.
+* **Explicitly unconstrained bits in Guest class:**
+  * `NV[42]`, `NV1[43]`, `NV2[45]`, `DC[12]`, `AT`, `TTLB`: affect only guest
+    EL1 behavior under an enforced Stage-2 (`VM=1`). With `NV2`, guest EL1
+    register accesses redirect to memory at `VNCR_EL2`, which is a **host
+    EL2&0 virtual address** translated through the host kernel's
+    monitor-validated tables (and `VNCR_EL2` was observed unblocked at EL2 in
+    probe run 2). `VNCR_EL2` therefore needs no monitor value check; probe
+    item 4 in §2.2 confirms hardware applies normal EL2 (never GL2) SPRR
+    permissions to `VNCR_EL2` memory accesses.
+  * `TACR[21]`: cleared for guests on purpose on this hardware; impdef
+    protection is enforced via `TIDCP` (bit 20), not `TACR`.
+  * `FMO[3]`, `IMO[4]`, `AMO[5]`, `TSC[19]`, `RW[31]`: host/KVM choices that
+    do not weaken monitor isolation.
 * **`HCRX_EL2` (`s3_4_c1_c2_2`, mediated when `FEAT_HCX` is implemented):**
-  Observed blocked at EL2 under GXF in probe run 2. Mediated in a single call
+  Observed blocked at EL2 under GXF in probe run 2. Host baseline is boot-time
+  (`MSCEn|TCR2En|EnFPM` + feature bits); guests get per-vCPU values; nothing
+  in KVM writes `HCRX_EL2` outside enter/leave. Mediated in a single call
   alongside `HCR_EL2` via `ENTER_GUEST_CTX` (`x5 = guest_hcrx_el2`) and
-  `LEAVE_GUEST_CTX` (restores `host_hcrx_el2`). No guest `HCRX_EL2` bit can
-  weaken EL2 VHE, Stage-2 enforcement, or GL2/SPRR isolation, so all guest
-  `HCRX_EL2` values are accepted once `active_s2_root_pa != 0`.
+  `LEAVE_GUEST_CTX` (restores `host_hcrx_el2` unless `GL2_PT_LEAVE_SKIP_HCRX`
+  is set). All guest `HCRX_EL2` bits are accepted once `active_s2_root_pa != 0`.
+
+### 5.6 Observed call rates (M4 MacBook Air pass-through measurements)
+
+To size batching and keep hot-path mediation overhead minimal:
+* **KVM selftest suite:** ~7.08 M guest entries, ~3.2 M `load_stage2`, ~2.6 M
+  `tlb_exec`, and ~10.3 M Stage-2 entry operations. This motivates single-call
+  `ENTER_GUEST_CTX` (both combined and split-`SET_STAGE2` reuse),
+  `LEAVE_GUEST_CTX`, `STAGE2_TLBI`, `AT_EXEC`, and `WRITE_RANGE` (512 entries/call).
+* **Host kernel:** ~170 k/s `SCTLR_EL1` writes under a pipe benchmark (~1.1 k/s
+  idle desktop) before funnel reduction — `GL2_PT_OP_SET_SCTLR` stays lock-free
+  and zero-walk (~15 instructions inside GL2). User-granule switches combine
+  root + ASID + `TCR_EL1.TG0`/`T0SZ` + local TLBI into one `SWITCH_USER_ROOT`
+  call instead of three separate blocked register writes.
 
 ### 5.5 `VTCR_EL2` invariants
 
@@ -720,7 +726,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
   (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
   `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
   `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
-  `WRITE_RANGE`).
+  `WRITE_RANGE`, `AT_EXEC`).
 
 ### `0x0101` — `GL2_PT_OP_GET_CAPS`
 * **Arguments:** `x1 = cap_id` (`0..12`: `MAX_BATCH`, `GRANULE_SHIFT`,
@@ -864,63 +870,73 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 * **Arguments:** `x1 = hcr_el2`, `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
-* **Semantics:** Permits Class 1 (`hcr_el2 == host_hcr_el2`, clears
-  `in_guest_ctx`), Class 2 (host Stage-2 maintenance `(host_hcr_el2 & ~TGE) | MUST_SET`,
-  requires `active_s2_root_pa != 0`), or Class 3 (general guest class including
-  nested virtualization `NV`/`NV1`/`NV2`/`DC`, requires `active_s2_root_pa != 0`,
-  sets `in_guest_ctx = 1`). Writes `HCR_EL2` + `isb`.
+* **Semantics:** Permits **only** the exact host baseline (`hcr_el2 == host_hcr_el2`,
+  clears `in_guest_ctx`) OR the Guest class (`VM|SWIO|TIDCP|E2H` set, `TGE=0`,
+  `active_s2_root_pa != 0`, sets `in_guest_ctx = 1`). Refuses transient
+  `VM=0`/`TIDCP=0` windows (which run exclusively inside `STAGE2_TLBI` and
+  `AT_EXEC`). Writes `HCR_EL2` + `isb`.
 
 ### `0x0111` — `GL2_PT_OP_SET_STAGE2`
 * **Arguments:** `x1 = s2_root_pa`, `x2 = vttbr_meta` (`VMID[63:48] | CnP[0]`),
   `x3 = vtcr_el2`, `x4..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
-* **Semantics:** If `s2_root_pa == 0` (requires `vttbr_meta == 0`, `vtcr_el2 == 0`,
-  and `!in_guest_ctx`), writes `VTTBR_EL2 = 0` and unpins `active_s2_root_pa`.
+* **Semantics:** Maps directly to KVM's `load_stage2(vtcr, vttbr)`. If
+  `s2_root_pa == 0` (requires `vttbr_meta == 0`, `vtcr_el2 == 0`, and
+  `!in_guest_ctx`), writes `VTTBR_EL2 = 0` and unpins `active_s2_root_pa`.
   Otherwise validates `vtcr_el2` (§5.5), validates and pins `s2_root_pa`
   (`S2_PT`, `is_root`, level matching `VTCR_EL2.SL0`), writes `VTCR_EL2` and
   `VTTBR_EL2` + `isb`, and unpins the previous Stage-2 root.
 
 ### `0x0112` — `GL2_PT_OP_ENTER_GUEST_CTX`
-* **Arguments:** `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = vtcr_el2`,
+* **Arguments:** `x1 = s2_root_pa` (or `0` to reuse the already-loaded
+  `active_s2_root_pa` from `SET_STAGE2`), `x2 = vttbr_meta`, `x3 = vtcr_el2`,
   `x4 = guest_hcr_el2`, `x5 = guest_hcrx_el2`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
-* **Semantics:** Combined single-call world-switch entry. Validates `vtcr_el2`,
-  `guest_hcr_el2` (Class 2/3 §5.4), and `s2_root_pa` all-or-nothing, pins
-  `s2_root_pa`, writes `VTCR_EL2`, `VTTBR_EL2`, `HCR_EL2`, and (when `FEAT_HCX`
-  is implemented) `HCRX_EL2` + `isb`, sets `in_guest_ctx = 1`, and unpins any
-  previous Stage-2 root. The host kernel then executes `eret` at EL2 to enter
-  the guest (Fact D).
+* **Semantics:** Combined single-call world-switch entry (also supports KVM's
+  split `load_stage2` + `enter_guest` by passing `x1=x2=x3=0`). Validates
+  `guest_hcr_el2` (Guest class §5.4) and (when `s2_root_pa != 0`) `vtcr_el2`
+  and `s2_root_pa` all-or-nothing, writes `VTCR_EL2`/`VTTBR_EL2` (if
+  `s2_root_pa != 0`), `HCRX_EL2` (when `FEAT_HCX` is implemented), and
+  `HCR_EL2` + `isb`, and sets `in_guest_ctx = 1`. The host kernel then
+  executes `eret` at EL2 to enter the guest (Fact D).
 
 ### `0x0113` — `GL2_PT_OP_LEAVE_GUEST_CTX`
-* **Arguments:** `x1 = leave_flags` (`0` or `GL2_PT_LEAVE_UNPIN_S2`), `x2..x5 = 0`
+* **Arguments:** `x1 = leave_flags` (`GL2_PT_LEAVE_UNPIN_S2` | `GL2_PT_LEAVE_SKIP_HCRX`), `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
 * **Semantics:** Combined single-call world-switch exit. Restores
-  `HCR_EL2 = host_hcr_el2` and (when `FEAT_HCX` is implemented)
-  `HCRX_EL2 = host_hcrx_el2` + `isb`, and clears `in_guest_ctx = 0`. When
+  `HCRX_EL2 = host_hcrx_el2` (unless `SKIP_HCRX` is set) and
+  `HCR_EL2 = host_hcr_el2` + `isb`, and clears `in_guest_ctx = 0`. When
   `GL2_PT_LEAVE_UNPIN_S2` is set, also writes `VTTBR_EL2 = 0` + `isb` and
   unpins `active_s2_root_pa`.
 
 ### `0x0114` — `GL2_PT_OP_STAGE2_TLBI`
-* **Arguments:** `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op`,
-  `x4 = arg0`, `x5 = arg1`
+* **Arguments:** `x1 = s2_root_pa` (required except for `CPU_CTX`, where `0` is
+  allowed), `x2 = vttbr_meta`, `x3 = tlbi_op`, `x4 = arg0`, `x5 = arg1`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
-* **Semantics:** Combined Stage-2 context switch + TLB invalidation + restore
-  in a single monitor call. Transiently validates and pins `s2_root_pa` (`S2_PT`,
-  `is_root`), temporarily loads `VTTBR_EL2 = (vttbr_meta & GL2_VTTBR_META_MASK)
-  | s2_root_pa`, performs the requested invalidation, restores `VTTBR_EL2` (and
-  `HCR_EL2` if `TGE` was temporarily cleared), and unpins `s2_root_pa`:
+* **Semantics:** Combined Stage-2 context switch + monitor-internal `TGE=0`
+  TLB maintenance window + restore in a single call (covers all 6 KVM
+  `tlb_exec` sequences). Temporarily installs `VTTBR_EL2` (when `s2_root_pa != 0`)
+  and clears `HCR_EL2.TGE` strictly inside GL2, executes the requested
+  operation, and unconditionally restores `host_hcr_el2` and `VTTBR_EL2` + `isb`
+  before returning:
   * `GL2_PT_S2_TLBI_VMALLS12` (`0`, `arg0 = 0, arg1 = 0`): `tlbi vmalls12e1is`.
   * `GL2_PT_S2_TLBI_IPA` (`1`, `arg0 = IPA[55:12]`, `arg1 = flags`):
-    `tlbi ipas2e1is` (or `ipas2le1is` if `F_LEAF`), followed by guest
-    `tlbi vmalle1is` (with `TGE` cleared around it) unless `F_SKIP_S1` is set.
+    `tlbi ipas2e1is`/`ipas2le1is` + guest `tlbi vmalle1is` (unless `F_SKIP_S1`).
   * `GL2_PT_S2_TLBI_IPA_RANGE` (`2`, `arg0 = start_ipa >> 12`,
-    `arg1 = (flags << 32) | count` with `1 <= count <= 512`, 16 KiB steps):
-    issues `ipas2e1is` / `ipas2le1is` for each 16 KiB page in the range,
-    followed by a single guest `tlbi vmalle1is` unless `F_SKIP_S1` is set.
+    `arg1 = (flags << 32) | count`, `1 <= count <= 512`): 16 KiB-stepped
+    `ipas2e1is`/`ipas2le1is` + guest `tlbi vmalle1is` (unless `F_SKIP_S1`).
+  * `GL2_PT_S2_TLBI_IPA_NSH` (`3`, `arg0 = IPA[55:12]`, `arg1 = flags`):
+    local `tlbi ipas2e1`/`ipas2le1` + `dsb nsh` + `tlbi vmalle1` (unless `F_SKIP_S1`).
+  * `GL2_PT_S2_TLBI_CPU_CTX` (`4`, `arg0 = 0, arg1 = 0`): local `tlbi vmalle1`
+    + `ic iallu` + `dsb nsh` + `isb`.
+  * `GL2_PT_S2_TLBI_S1E2` (`5`, `arg0 = va_operand`, `arg1 = GL2_PT_S1E2_TLBI_*`
+    `0..9`): emulated nested guest S1E2 invalidation (`vmalle1is`, `vae1is`,
+    `vale1is`, `aside1is`, `vaae1is`, `vaale1is`, `rvae1is`, `rvale1is`,
+    `rvaae1is`, `rvaale1is`) + `dsb ish` + `isb`.
 
 ### `0x0115` — `GL2_PT_OP_SET_CPU_START`
 * **Arguments:** `x1 = target_cpu_id`, `x2 = req_pa` (8-byte aligned physical
@@ -946,16 +962,32 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
   unpins active `USER` and `S2_PT` roots on this CPU, transitions `cpu_state`
   to `GL2_PT_CPU_PARKED_SLEEP`, and leaves `GXF_CONFIG_EL1` locked (§3.3).
 
-### `0x0117` — `GL2_PT_OP_DEV_TLBI` *(Reserved / Planned)*
-* **Status:** Reserved opcode number; returns `GL2_PT_ERR_NOSYS (-38)` in v1.3.
-* **Planned semantics:** On behalf of the kernel, clears `HCR_EL2.TGE`, writes
-  two command words to a fixed device register address registered at layout
-  time, issues one specific TLB invalidation instruction, and restores
-  `HCR_EL2`.
-
-### `0x0118` — `GL2_PT_OP_DEV_TLBI_BATCH` *(Reserved / Planned)*
-* **Status:** Reserved opcode number; returns `GL2_PT_ERR_NOSYS (-38)` in v1.3.
-* **Planned semantics:** Batched form of `GL2_PT_OP_DEV_TLBI`.
+### `0x0117` — `GL2_PT_OP_DART_GEN3_TLBI` / `0x0118` — `GL2_PT_OP_DART_GEN3_TLBI_BATCH` *(Specified, Not Yet Built)*
+* **Status:** Reserved opcode numbers (`GL2_PT_OP_DEV_TLBI` / `GL2_PT_OP_DEV_TLBI_BATCH`);
+  return `GL2_PT_ERR_NOSYS (-38)` in v1.3.
+* **Specification (DART Gen3 TLB flush):**
+  * **Why in GL2:** On DART Gen3 hardware, flushing a DART TLB requires clearing
+    `HCR_EL2.TGE`, writing a 128-bit command pair `(lo, hi)` via `stp` to the
+    DART's shared TLBI MMIO aperture, issuing `dsb ish; tlbi vale1os, xzr; dsb osh`,
+    and restoring `HCR_EL2`. Because EL2 writes to `HCR_EL2` trap under GXF
+    while GL2 writes to `HCR_EL2` succeed (probe run 2), this sequence lives in
+    the monitor as a single validated call.
+  * **Arguments (`0x0117` single):** `x1 = dart_id` (registered from boot DT;
+    maps in monitor-private state to the DART's fixed TLBI aperture PA, stream
+    count, and firmware-locked L1 range), `x2 = op | (sid << 16)` (`op = 1`
+    `OP_SID` or `op = 3` `OP_RANGE`; `OP_ALL` forbidden on firmware-shared
+    locked DARTs), `x3 = start_iova` (16 KiB aligned, `< 2^42`), `x4 = end_iova`
+    (`start <= end < 2^42`, 0 for `OP_SID`).
+  * **Arguments (`0x0118` batch):** `x1 = req_pa` (array of `(dart_id, op, sid,
+    start, end)` descriptors copied via `mon_ttbr0`, refusing `MONITOR` frames),
+    `x2 = count` (bounded `1..MAX_BATCH`).
+  * **Execution inside GL2:** Validates `dart_id`, admitted `sid < num_streams`,
+    and (for locked/firmware-shared DARTs) that `[start, end]` does not overlap
+    firmware-owned L1 slots; acquires a monitor-private Gen3 TLBI spinlock
+    (replacing the kernel spinlock across DARTs sharing the aperture); clears
+    `HCR_EL2.TGE` (`isb`); executes `stp lo, hi, [dart_tlbi_va]`, `dsb ish`,
+    `tlbi vale1os, xzr`, `dsb osh` for every entry; restores `HCR_EL2 = host_hcr_el2`
+    + `isb`; releases the spinlock; returns `0`.
 
 ### `0x0119` — `GL2_PT_OP_SET_USER_PERM`
 * **Arguments:** `x1 = sprr_perm_el0`, `x2..x5 = 0`
@@ -1012,6 +1044,47 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
     16 KiB L2 block touches 2048 frames, so block range calls are capped at
     `GL2_PT_MAX_RANGE_BLOCK_4K = 16` (at most 2048 frames) for 4 KiB L2 blocks
     and `1` entry for 16 KiB / 64 KiB / Stage-2 L2 blocks.
+
+### `0x011B` — `GL2_PT_OP_AT_EXEC`
+* **Arguments:** `x1 = req_pa` (8-byte aligned PA of 64-byte `struct gl2_pt_at_req`
+  in RAM), `x2 = flags` (`0`), `x3..x5 = 0`
+* **Returns:** `x0 = 0`, `x1 = PAR_EL1` (or `PAR_EL1.F = 1` on translation fault);
+  negative `GL2_PT_ERR_*` and `x1 = 1` on validation failure.
+* **Preconditions:** `active`, `host_baseline_captured`, calling CPU armed.
+* **Semantics:** Copies `struct gl2_pt_at_req` via `mon_ttbr0` (refusing
+  `MONITOR` frames), validates `at_op` (`S1E1R/W/A/RP/WP`, `S1E0R/W`),
+  validates `hcr_el2` (`E2H=1, TGE=0, VM=1`; permits `TIDCP=0` and `NV|NV1`
+  exclusively inside `AT_EXEC` for KVM's vEL2 AT fast path), optionally pins
+  and switches `VTCR_EL2`/`VTTBR_EL2` (`GL2_PT_AT_F_SWITCH_S2`; else requires
+  `active_s2_root_pa != 0`), switches `HCR_EL2` (and `PSTATE.PAN` for
+  `S1E1RP`/`S1E1WP`), executes the single `AT` instruction, reads `PAR_EL1`,
+  and unconditionally restores `host_hcr_el2` (and previous `VTCR`/`VTTBR`
+  and `PAN`) before returning.
+
+### `0x0120..0x014F` — Reserved Device DMA Mediation Opcodes & Frame Types *(Not Yet Built)*
+To prepare for full DMA isolation without renumbering the ABI:
+* **Reserved frame types (4-bit `type` field in the existing 8-byte frame
+  record; zero extra RAM; `RETYPE` returns `-ENOSYS` in v1.3, leaf validator
+  treats them as kernel-RO / non-executable):**
+  * `GL2_PT_FRAME_DART_PT` (`7`): Apple DART IOMMU page-table page.
+  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`): GPU UAT page-table / TTBAT page.
+  * `GL2_PT_FRAME_NVMMU_TCB` (`9`): ANS2 NVMe NVMMU queue-table (TCB) page.
+* **Reserved opcode blocks (all return `-ENOSYS` in v1.3):**
+  * `0x0120..0x012F`: Apple DART IOMMU table updates, `TTBR`/`TCR` programming,
+    TLBI, and deep-sleep resume validation.
+  * `0x0130..0x013F`: GPU UAT table updates (`ALLOC`/`FREE`/`LINK`/batched
+    `MAP`/`UNMAP`/`REPROT`) and `TTBAT` updates (zero submission-path calls).
+  * `0x0140..0x014F`: ANS2 SART (`ADD`/`REMOVE`/`REPLAY`) and NVMMU TCB
+    (`INIT`/`SUBMIT_BATCH`/`INVAL_BATCH`) mediation.
+* **Mandatory EL2 MMIO unmapping requirement for DMA mediation:** Once DMA
+  mediation is enabled, the CPU Stage-1 validator **must deny EL2 writable
+  mappings** of all device MMIO pages controlling DMA translation, bypass,
+  locks, or power-domain resets — specifically every DART register window
+  (including disabled/unadmitted DARTs), DAPF/GAPF windows, the Gen3 TLBI
+  aperture, SART MMIO, ANS2 NVMMU control registers (`0x28100`), PCIe
+  `PORT_RID2SID` pages where bypass SIDs exist, DMA-domain PMGR / `PS_PROT` /
+  `ps-wr-dis` pages, sensitive GPU `sgx`/`asc` pages, and unadmitted DMA
+  blocks (`admac_leap_s`, `apple,dart-smmu`).
 
 ---
 

@@ -476,7 +476,7 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-GL2_FTPM_CFLAGS := -Os -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
+GL2_FTPM_CFLAGS := -Oz -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
 	-ffreestanding -fno-builtin -fno-stack-protector -mstrict-align -march=armv8.2-a \
 	-mgeneral-regs-only -nostdinc -isystem $(shell $(CC) -print-file-name=include) \
 	-isystem sysinc -Isrc
@@ -499,7 +499,7 @@ build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h
 build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/../build/build_cfg.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(CFLAGS) -DGL2_PT_LOADER -o $@ $<
+	$(QUIET)$(CC) -c $(CFLAGS) -Oz -DGL2_PT_LOADER -o $@ $<
 
 build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
 	$(QUIET)echo "  LD    $@"
@@ -515,6 +515,7 @@ build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin
 # The virtualized SPTM's objects are a development tool.
 build/sptm_virt.o: CFLAGS += -Oz
 build/sptm_virt_%.o: CFLAGS += -Oz
+build/gl2_ftpm_loader.o: CFLAGS += -Oz
 # Run-once OS handoff code. kboot_gpu.o, kboot_gpu_t8152.o and kboot_gpu_m4.o use BASE_CFLAGS.
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz
