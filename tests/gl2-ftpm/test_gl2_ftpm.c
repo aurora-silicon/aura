@@ -1083,22 +1083,30 @@ int main(int argc, char **argv)
 		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, 1ULL << 34, 0, 0, 1, NULL) == 0);
 		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, 0ULL, 0, 0, 1, NULL) == -1);
 
-		/* SWITCH_MM: enforcing is already 1 from test 13 -> unpromoted normal_pa1 refused, PT_L0 allowed! */
+		/* SWITCH_MM: enforcing is already 1 from test 13 -> BOTH reserved & new must be promoted PT_L0/L1! */
 		uint64_t normal_pa0 = st->ppl.dram_base + 0x100000ULL;
 		uint64_t normal_pa1 = st->ppl.dram_base + 0x104000ULL;
 		uint64_t pgd_pa = st->ppl.dram_base + 0x108000ULL;
-		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pgd_pa, GL2_PPL_TYPE_PT_L0) == 0);
+		uint64_t res_pgd_pa = st->ppl.dram_base + 0x10c000ULL;
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pgd_pa, GL2_PPL_TYPE_PT_L0_USER) == 0);
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, res_pgd_pa, GL2_PPL_TYPE_PT_L0) == 0);
 		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, normal_pa1,
 				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1); /* unpromoted PA refused under enforce */
 		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, normal_pa0,
-				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == 0); /* reserved==new allowed */
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1); /* Finding A: normal==normal MUST be refused! */
 		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, pgd_pa,
-				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == 0); /* PT_L0 allowed */
-		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, pgd_pa,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1); /* unpromoted reserved refused */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, res_pgd_pa, normal_pa1,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1); /* unpromoted new refused (fails closed) */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, res_pgd_pa, res_pgd_pa,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == 0); /* promoted reserved==reserved allowed */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, res_pgd_pa, pgd_pa,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == 0); /* promoted PT_L0_USER allowed */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, res_pgd_pa, pgd_pa,
 				2ULL << 14, 1, NULL) == 0);
-		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, pgd_pa,
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, res_pgd_pa, pgd_pa,
 				1ULL << 22, 1, NULL) == -1); /* bad TG0 bits */
-		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0,
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, res_pgd_pa,
 				st->ppl.carveout_pa + GL2_FTPM_STATE_OFF,
 				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1);
 
@@ -1361,9 +1369,13 @@ int main(int argc, char **argv)
 			assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
 					GL2_PPL_TYPE_PT_L3, 1, NULL) == -16); /* WRC == 16 */
 
-			/* PA mismatch in MODE_MODIFY_PROT refused (-22) */
+			/* PA mismatch (both 16 KiB and 4 KiB sub-page offset [13:12]) refused (-22) */
 			breq[0].entry_va = (uintptr_t)&pt_l3_user[0];
 			breq[0].new_val = (pa_vic + GL2_FTPM_PAGE_SIZE) | user_ro;
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+					GL2_PTE_SW_DIRTY_SPRR, 1, &bdone) == -22);
+			breq[0].new_val = (pa_vic + 0x1000ULL) | user_ro;
 			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
 					1U | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
 					GL2_PTE_SW_DIRTY_SPRR, 1, &bdone) == -22);
@@ -1427,13 +1439,24 @@ int main(int argc, char **argv)
 		/* Guest-writable page cannot be promoted to host PT */
 		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
 				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
-		/* S2_PT_DEMOTE clears live leaf, releases WRC, restores Slot 3 */
+		/* Finding F: mismatched Stage-2 level refused & bogus S2_PT_DEMOTE level_hint ignored */
+		assert(call_gl2(GL2_PPL_OP_WRITE_S2_PTE, (uintptr_t)&s2_l3[1],
+				pa_vic | s2_leaf_rw, 2, 1, NULL) == -1); /* already bound to L3 */
+		/* S2_PT_DEMOTE with bogus level_hint=1 still uses monitor-bound L3 and releases WRC */
 		assert(call_gl2(GL2_PPL_OP_S2_PT_DEMOTE, (uintptr_t)s2_l3, (uintptr_t)&lin_l3[7],
-				3, 1, NULL) == 0);
+				1, 1, NULL) == 0);
 		assert(s2_l3[0] == 0ULL);
 		assert(gl2_ppl_pte_sprr_slot(lin_l3[7]) == 3U);
 		assert(call_gl2(GL2_PPL_OP_S2_PT_DEMOTE, (uintptr_t)s2_pgd, (uintptr_t)&lin_l3[6],
 				2, 1, NULL) == 0);
+		/* Finding 2: PT_PROMOTE of a pre-filled non-zero page MUST be refused under enforcing */
+		victim[17] = pa_vic | slot3;
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -22);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[4]) == 3U);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, pa_vic, 0, 0, 1, NULL) == GL2_PPL_TYPE_NORMAL);
+		victim[17] = 0ULL;
+
 		/* Victim is now clean and promotable again */
 		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
 				GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
