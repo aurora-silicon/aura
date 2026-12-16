@@ -139,6 +139,46 @@ static inline uint64_t ftpm_hcr_el2(void)
 	return v;
 }
 
+static inline uint64_t ftpm_tcr_el1(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, tcr_el1" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_sctlr_el1(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, sctlr_el1" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_mair_el1(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, mair_el1" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_ttbr0_el1(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, ttbr0_el1" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_ttbr1_el1(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, ttbr1_el1" : "=r"(v));
+	return v;
+}
+
 static inline uint32_t ftpm_cpu_id(uintptr_t base)
 {
 	uintptr_t sp;
@@ -893,6 +933,34 @@ static inline bool ftpm_vhe_enabled(void)
 	return (ftpm_hcr_el2() & (1ULL << 34)) != 0;
 }
 
+/*
+ * Default GXF_CONFIG_EL1 lock bit: bit 3 (GL2_GXF_CONFIG_LOCK_EL2) traps EL2
+ * writes to GXF_ENTER/GXF_ABORT/GXF_CONFIG while leaving GL2 writable.
+ * Opt-in build flag GL2_PT_USE_STICKY_GXF_LOCK selects bit 5 (sticky lock,
+ * which also locks out subsequent GL2 writes to GXF_CONFIG_EL1).
+ */
+#ifdef GL2_PT_USE_STICKY_GXF_LOCK
+#define GL2_PT_GXF_LOCK_BIT		GL2_GXF_CONFIG_LOCK_STICKY
+#else
+#define GL2_PT_GXF_LOCK_BIT		GL2_GXF_CONFIG_LOCK_EL2
+#endif
+
+static void ftpm_arm_gxf_hw(void *opaque)
+{
+	uintptr_t base = (uintptr_t)opaque;
+	uint64_t vbar = (uint64_t)(base + GL2_FTPM_VECTORS_OFF);
+	uint64_t abort_v = (uint64_t)(base + GL2_FTPM_ABORT_OFF);
+	uint64_t enter_v = (uint64_t)(base + GL2_FTPM_ENTRY_OFF);
+	uint64_t gxf_cfg;
+
+	asm volatile("msr s3_6_c15_c10_2, %0" :: "r"(vbar) : "memory");
+	asm volatile("msr s3_6_c15_c8_2, %0"  :: "r"(abort_v) : "memory");
+	asm volatile("msr s3_6_c15_c8_1, %0"  :: "r"(enter_v) : "memory");
+	asm volatile("mrs %0, s3_6_c15_c1_2"  : "=r"(gxf_cfg));
+	gxf_cfg |= GL2_GXF_CONFIG_EN | GL2_PT_GXF_LOCK_BIT;
+	asm volatile("msr s3_6_c15_c1_2, %0\n\tisb" :: "r"(gxf_cfg) : "memory");
+}
+
 static int64_t gl2_pt_dispatch_set_layout(struct gl2_ftpm_state *st,
 					  struct gl2_pt_state *pt,
 					  uint32_t token, uint64_t layout_flags)
@@ -926,7 +994,7 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 					  uint64_t arg0, uint64_t arg1,
 					  uint64_t arg2, uint64_t arg3,
 					  uint64_t arg4,
-					  uint64_t *caller_ttbr0_slot)
+					  uint64_t *caller_ctx)
 {
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
@@ -1112,8 +1180,12 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
 		}
+		if (arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
 		res.rc = gl2_pt_switch_user_root(pt, ftpm_cpu_id(base), arg0, arg1,
-						 (pt->mon_ttbr0 != 0) ? caller_ttbr0_slot : NULL);
+						 (pt->mon_ttbr0 != 0) ? &caller_ctx[0] : NULL);
 		return res;
 
 	case GL2_PT_OP_APPROVE_EXEC:
@@ -1127,6 +1199,197 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		}
 		res.rc = gl2_pt_approve_exec(pt, ftpm_cpu_id(base), arg0, arg1, arg2,
 					     gl2_pt_scan_exec_page_stub, NULL, &res.val);
+		return res;
+
+	case GL2_PT_OP_ARM_CPU: {
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		struct gl2_pt_arm_regs cur_regs = {
+			.tcr_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[1] : ftpm_tcr_el1(),
+			.sctlr_el1 = ftpm_sctlr_el1(),
+			.mair_el1 = ftpm_mair_el1(),
+			.hcr_el2 = ftpm_hcr_el2(),
+			.ttbr0_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[0] : ftpm_ttbr0_el1(),
+			.ttbr1_el1 = ftpm_ttbr1_el1(),
+			.sprr_perm_el1 = ftpm_sprr_perm_el1(),
+			.sprr_el1_locked = ftpm_sprr_el1_locked() ? 1U : 0U,
+			.reserved0 = 0U,
+		};
+		res.rc = gl2_pt_arm_cpu(pt, ftpm_cpu_id(base), arg0, &cur_regs,
+					ftpm_arm_gxf_hw, (void *)base);
+		return res;
+	}
+
+	case GL2_PT_OP_SET_TCR:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_tcr(pt, ftpm_cpu_id(base), arg0,
+					(pt->mon_ttbr0 != 0) ? &caller_ctx[1] : NULL);
+		return res;
+
+	case GL2_PT_OP_SET_SCTLR:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_sctlr(pt, ftpm_cpu_id(base), arg0);
+		return res;
+
+	case GL2_PT_OP_SET_MAIR:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_mair(pt, ftpm_cpu_id(base), arg0);
+		return res;
+
+	case GL2_PT_OP_SET_HCR:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_hcr(pt, ftpm_cpu_id(base), arg0);
+		return res;
+
+	case GL2_PT_OP_SET_STAGE2:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_stage2(pt, ftpm_cpu_id(base), arg0, arg1, arg2);
+		return res;
+
+	case GL2_PT_OP_ENTER_GUEST_CTX:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_enter_guest_ctx(pt, ftpm_cpu_id(base), arg0, arg1, arg2, arg3);
+		return res;
+
+	case GL2_PT_OP_LEAVE_GUEST_CTX:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_leave_guest_ctx(pt, ftpm_cpu_id(base), arg0);
+		return res;
+
+	case GL2_PT_OP_STAGE2_TLBI:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		res.rc = gl2_pt_stage2_tlbi(pt, ftpm_cpu_id(base), arg0, arg1, arg2, arg3, arg4);
+		return res;
+
+	case GL2_PT_OP_SET_CPU_START:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_cpu_start(pt, ftpm_cpu_id(base), arg0, arg1, arg2);
+		return res;
+
+	case GL2_PT_OP_PREPARE_SLEEP:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_prepare_sleep(pt, ftpm_cpu_id(base), arg0);
+		return res;
+
+	case GL2_PT_OP_DEV_TLBI:
+	case GL2_PT_OP_DEV_TLBI_BATCH:
+		res.rc = GL2_PT_ERR_NOSYS;
 		return res;
 
 	default:

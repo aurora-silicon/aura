@@ -361,6 +361,10 @@ static void gl2_pt_loader_init_stub(struct gl2_pt_state *pt, u64 carveout_pa)
 	pt->mon_ttbr0 = 0;
 	pt->mon_tcr_clr = GL2_MON_TCR_CLR;
 	pt->mon_tcr_set = GL2_MON_TCR_SET;
+	pt->tcr_mutable_mask = GL2_PT_TCR_MUTABLE_MASK;
+	pt->sctlr_mutable_mask = GL2_PT_SCTLR_MUTABLE_MASK;
+	pt->hcr_guest_must_set = GL2_PT_HCR_GUEST_MUST_SET;
+	pt->hcr_guest_must_clr = GL2_PT_HCR_GUEST_MUST_CLR;
 	pt->boot.ram_base = ram_base;
 	pt->boot.ram_size = ram_size;
 	pt->boot.carveout_pa = carveout_pa;
