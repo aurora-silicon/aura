@@ -53,6 +53,7 @@ const u8 sep_csr_slot_uuid[SEP_CSR_SLOT_UUID_LEN] = {
             (tp)->dma_from_dev((tp)->ctx, (a), (n));                                               \
     } while (0)
 #define TP_XARM(tp, h, m0, m1) ((tp)->xarm_service ? (tp)->xarm_service((tp), (h), (m0), (m1)) : -1)
+#define TP_XARM_READY(tp, h)   ((tp)->xarm_ready ? (tp)->xarm_ready((tp), (h)) : 0)
 #else
 static int asc_tp_send(void *ctx, u64 msg0, u32 msg1);
 static int asc_tp_recv(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us);
@@ -62,6 +63,7 @@ static int asc_tp_recv(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us);
 #define TP_DMA_TO(tp, a, n)     dc_cvac_range((a), (n))
 #define TP_DMA_FROM(tp, a, n)   dc_civac_range((a), (n))
 #define TP_XARM(tp, h, m0, m1)  sep_xarm_service((tp), (h), (m0), (m1))
+#define TP_XARM_READY(tp, h)    sep_xarm_release_query((tp), (h))
 #endif
 
 static const u8 mbl_domain_prefix[14] = "AURORA-MBL-V1";
@@ -1063,7 +1065,8 @@ SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
                              h->xarm_out_iova, h->xarm_size, &tag))
         return -1;
     h->flags |= SEP_HANDOFF_FLAG_XARM_OOL_LIVE;
-    if (wait_for_endpoint(tp, h, SEP_CSR_EP_SKS, 5000000) ||
+    /* Like Linux, answer the protected-data query only once the SEP can read our replies. */
+    if (TP_XARM_READY(tp, h) || wait_for_endpoint(tp, h, SEP_CSR_EP_SKS, 5000000) ||
         sep_csr_register_ool(tp, h, SEP_CSR_EP_SKS, h->sks_in_iova, h->sks_size, h->sks_out_iova,
                              SEP_HANDOFF_SKS_OUT_DECLARED, &tag))
         return -1;
@@ -1324,6 +1327,34 @@ SEP_CSR_EXPORT int sep_csr_export_fdt(void *dt, const struct sep_csr_handoff *h)
     return 0;
 }
 
+/*
+ * Records the xART requests Stage 2 answered for this boot under /chosen/aurora,sep-csr-xarm, so
+ * a boot where the SEP was refused something can be told apart from one where it was not.
+ */
+SEP_CSR_EXPORT int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *xc)
+{
+#ifdef SEP_CSR_HOST
+    if (!dt || !xc)
+        return -1;
+#endif
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (chosen < 0)
+        return -1;
+    int node = fdt_add_subnode(dt, chosen, "aurora,sep-csr-xarm");
+    if (node < 0)
+        return -1;
+    u32 n = xc->log_count < SEP_XARM_LOG_MAX ? xc->log_count : SEP_XARM_LOG_MAX;
+    if (fdt_setprop_u32(dt, node, "requests", xc->log_count) ||
+        fdt_setprop_u32(dt, node, "refused", xc->refused) || fdt_setprop(dt, node, "log", NULL, 0))
+        return -1;
+    for (u32 i = 0; i < n; i++) {
+        if (fdt_appendprop_u64(dt, node, "log", xc->log[i][0]) ||
+            fdt_appendprop_u64(dt, node, "log", xc->log[i][1]))
+            return -1;
+    }
+    return 0;
+}
+
 /* ---- Stage 2 bare-metal runtime attach & handoff ---- */
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1417,11 +1448,11 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
     if (!asc)
         goto out;
 
-    struct sep_xarm_ctx xarm_ctx = {
-        .store = &xarm_store,
-        .xarm_in = (void *)h->xarm_in_pa,
-        .xarm_out = (void *)h->xarm_out_pa,
-    };
+    static struct sep_xarm_ctx xarm_ctx;
+    memset(&xarm_ctx, 0, sizeof(xarm_ctx));
+    xarm_ctx.store = &xarm_store;
+    xarm_ctx.xarm_in = (void *)h->xarm_in_pa;
+    xarm_ctx.xarm_out = (void *)h->xarm_out_pa;
     int ulen = 0;
     const char *uuid_str = fdt_getprop(dt, chosen, "apfs-preboot-uuid", &ulen);
     if (uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, xarm_ctx.os_uuid))
@@ -1436,6 +1467,10 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
     if (!ret)
         printf("SEP CSR: locked flags=0x%x (%u ev, %u eps)\n", h->csr_slot_flags, log->count,
                h->discovered_endpoint_count);
+    if (xarm_ctx.refused)
+        printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
+    if (sep_csr_export_xarm_log(dt, &xarm_ctx))
+        printf("SEP CSR: xART log not exported\n");
 out:
     sep_xarm_free(&xarm_store);
     return ret;
@@ -1482,9 +1517,12 @@ int sep_csr_stage2_finish(void *dt)
         return -1;
 
     /* A supplied DT cannot assert live state for this boot. */
-    int stale = fdt_subnode_offset(dt, chosen, "aurora,sep-handoff");
-    if (stale >= 0 && fdt_del_node(dt, stale))
-        return -1;
+    static const char stale_nodes[] = "aurora,sep-handoff\0aurora,sep-csr-xarm\0";
+    for (const char *p = stale_nodes; *p; p += strlen(p) + 1) {
+        int stale = fdt_subnode_offset(dt, chosen, p);
+        if (stale >= 0 && fdt_del_node(dt, stale))
+            return -1;
+    }
 
     bool required;
     u32 flags;

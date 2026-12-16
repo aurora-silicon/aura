@@ -191,6 +191,8 @@ struct sep_csr_transport {
     void *ctx;
     void *xarm_ctx;
     sep_csr_xarm_service_fn xarm_service;
+    /* Called once the xARM buffers are registered, to answer requests held back until then. */
+    int (*xarm_ready)(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h);
     int (*send_msg)(void *ctx, u64 msg0, u32 msg1);
     int (*recv_msg)(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us);
     u64 (*now_us)(void *ctx);
@@ -256,6 +258,8 @@ int sep_csr_attach_and_lock(const struct sep_csr_transport *tp, struct sep_csr_h
 int sep_csr_dma_window(const void *dt, u64 *base, u64 *offset);
 void sep_csr_layout_region(struct sep_csr_handoff *h, u64 region_pa, u64 iova_base, u32 shmem_size);
 int sep_csr_export_fdt(void *dt, const struct sep_csr_handoff *h);
+struct sep_xarm_ctx;
+int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *xc);
 #endif
 
 /* Global Stage 2 measurement accumulator */

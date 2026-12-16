@@ -514,6 +514,8 @@ struct mock_sep {
     bool serviced;
     bool reject_xarm;
     bool empty_reply;
+    bool query_early;
+    u32 ready_calls;
     bool timeout;
     size_t extra_configs;
     u8 sks_in[SEP_HANDOFF_SKS_SIZE];
@@ -551,8 +553,14 @@ static int mock_send(void *ctx, u64 msg0, u32 msg1)
             mock_push_rx(m, discovery(initial_eps[i], 0));
             mock_push_rx(m, discovery(initial_eps[i], 1));
         }
+        /* The SEP can ask about protected data before its xARM buffers are registered. */
+        if (m->query_early)
+            mock_push_rx(m, (u64)SEP_CSR_EP_XARM | (0x41ULL << 8) |
+                                ((u64)SEP_XARM_OP_QUERY_PROTECTED << 16));
         return 0;
     }
+    if (ep == SEP_CSR_EP_XARM)
+        return 0;
     if (ep == SEP_CSR_EP_CONTROL) {
         u8 tag = (u8)((msg0 >> 8) & 0xffu);
         mock_push_rx(m, (u64)SEP_CSR_EP_CONTROL | ((u64)tag << 8) | (0x01ULL << 16));
@@ -641,6 +649,14 @@ static int mock_xarm(const struct sep_csr_transport *tp, const struct sep_csr_ha
     assert(!memcmp(h->discovered_endpoints, initial_eps, 7));
     m->serviced = true;
     return m->reject_xarm ? -1 : 0;
+}
+
+static int mock_xarm_ready(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h)
+{
+    struct mock_sep *m = tp->ctx;
+    assert(h->flags == (SEP_HANDOFF_FLAG_SHMEM_LIVE | SEP_HANDOFF_FLAG_XARM_OOL_LIVE));
+    m->ready_calls++;
+    return 0;
 }
 
 #define SEP_PATH     "/soc/sep@3aa600000"
@@ -752,6 +768,10 @@ static void test_attach_policy(void)
     assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
     check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
           "default boot omits SEP handoff");
+    assert(fdt_add_subnode(dt, chosen, "aurora,sep-csr-xarm") >= 0);
+    check(!sep_csr_stage2_finish(dt) &&
+              fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm") == -FDT_ERR_NOTFOUND,
+          "a supplied xART log is removed");
     assert(fdt_add_subnode(dt, chosen, "aurora,sep-handoff") >= 0);
     assert(!fdt_setprop_string(dt, chosen, "aurora,sep-csr-attach", "ro"));
     check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
@@ -988,6 +1008,7 @@ static void test_shmem_and_mock_attach(void)
               !h.flags,
           "missing xART provider refuses before SET_SHMEM");
     tp.xarm_service = mock_xarm;
+    tp.xarm_ready = mock_xarm_ready;
     for (int mode = 0; mode < 3; mode++) {
         struct sep_csr_handoff failed = h;
         memset(mock, 0, sizeof(*mock));
@@ -1002,7 +1023,8 @@ static void test_shmem_and_mock_attach(void)
     memset(mock, 0, sizeof(*mock));
     sep_sha384_init(&mock->ratchet_ctx);
     check(!sep_csr_attach_and_lock(&tp, &h, &log, mock->sks_in, mock->sks_out) && mock->serviced &&
-              mock->now_us == 1770000 && h.flags == SEP_HANDOFF_LIVE_FLAGS,
+              mock->now_us == 1770000 && h.flags == SEP_HANDOFF_LIVE_FLAGS &&
+              mock->ready_calls == 1,
           "Probe D2 xARM service precedes delayed SKS discovery and lock");
     check(h.discovered_endpoint_count == 8 && h.discovered_endpoints[7] == 0x12 &&
               h.discovered_message_count == 16,
@@ -1053,6 +1075,51 @@ static void test_shmem_and_mock_attach(void)
     check(mock->sks_calls == 1 && mock->seen_flags[0] == 0x00 && mock->locked &&
               memcmp(mock->latched_digest, ro_log.final_digest, 48) == 0,
           "mock single-shot RO latched exact digest with flags=0x00");
+
+    /* The real xARM service holds an early protected-data query until the buffers are live. */
+    memset(mock, 0, sizeof(*mock));
+    sep_sha384_init(&mock->ratchet_ctx);
+    mock->query_early = true;
+    mock->serviced = true;
+    static u8 e2e_in[SEP_HANDOFF_XARM_SIZE], e2e_out[SEP_HANDOFF_XARM_SIZE];
+    memset(e2e_out, SEP_XARM_POISON_OUT, sizeof(e2e_out));
+    struct sep_xarm_ctx e2e_xc = {
+        .xarm_in = e2e_in, .xarm_out = e2e_out, .os_uuid = {1, 2, 3}, .has_os_uuid = true};
+    struct sep_csr_transport real_tp = tp;
+    real_tp.xarm_ctx = &e2e_xc;
+    real_tp.xarm_service = sep_xarm_service;
+    real_tp.xarm_ready = sep_xarm_release_query;
+    struct sep_csr_handoff h_e2e;
+    sep_csr_layout_region(&h_e2e, 0x8a0000000ULL, SEP_HANDOFF_DEFAULT_IOVA_BASE,
+                          SEP_HANDOFF_SHMEM_SIZE_DEFAULT);
+    h_e2e.mbl_size = mbl_len;
+    check(!sep_csr_attach_and_lock(&real_tp, &h_e2e, &ro_log, mock->sks_in, mock->sks_out),
+          "attach with the real xARM service locks");
+    size_t reg = SIZE_MAX, query = SIZE_MAX, uuid = SIZE_MAX;
+    for (size_t i = 0; i < mock->sent_cnt; i++) {
+        u64 m0 = mock->sent_msgs[i];
+        if ((u8)m0 == SEP_CSR_EP_CONTROL && (u8)(m0 >> 24) == SEP_CSR_EP_XARM &&
+            (u8)(m0 >> 16) == 3)
+            reg = i;
+        if ((u8)m0 == SEP_CSR_EP_XARM && (u8)(m0 >> 8) == 0x41)
+            query = i;
+        if ((u8)m0 == SEP_CSR_EP_XARM && (u8)(m0 >> 8) == 0x42)
+            uuid = i;
+    }
+    check(reg != SIZE_MAX && query != SIZE_MAX && query > reg &&
+              (u8)(mock->sent_msgs[query] >> 16) == SEP_XARM_STATUS_OK &&
+              (u8)(mock->sent_msgs[query] >> 40) == 1,
+          "early QUERY_PROTECTED is answered only after the xARM buffers are registered");
+    check(uuid != SIZE_MAX && uuid > query &&
+              (u8)(mock->sent_msgs[uuid] >> 16) == SEP_XARM_STATUS_OK &&
+              !memcmp(e2e_in, e2e_xc.os_uuid, 16),
+          "GET_OS_UUID after registration is served, not refused");
+    check(!e2e_xc.query_deferred && e2e_xc.log_count == 2 && !e2e_xc.refused &&
+              e2e_xc.log[0][0] == ((u64)SEP_CSR_EP_XARM | (0x41ULL << 8) |
+                                   ((u64)SEP_XARM_OP_QUERY_PROTECTED << 16)) &&
+              e2e_xc.log[0][1] == mock->sent_msgs[query] &&
+              e2e_xc.log[1][1] == mock->sent_msgs[uuid],
+          "xART log records both requests with their replies and no refusals");
     free(mock);
 
     /* The warm firmware split removes both sepfw properties before handoff. */
@@ -1383,17 +1450,86 @@ static void test_xarm_apfs_and_service(void)
               xarm_out[0] == SEP_XARM_POISON_OUT,
           "xarm SESSION_READ serves live record and re-poisons outbound buffer");
 
-    /* Writes and deletes are strictly refused (RO) */
+    /* Writes are refused (RO) */
     u64 wr =
         SEP_CSR_EP_XARM | (11ULL << 8) | ((u64)SEP_XARM_OP_SESSION_WRITE << 16) | (32ULL << 24);
     check(!sep_xarm_service(&tp, &h, wr, 0) && ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED,
           "xarm SESSION_WRITE refused with STATUS_FAILED (read-only)");
+
+    /* Deleting a record that is not stored succeeds, as in Linux: there is nothing to remove. */
+    const u8 gone_uuid[16] = {0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    memcpy(xarm_out, gone_uuid, 16);
+    u64 del = SEP_CSR_EP_XARM | (13ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) |
+              (16ULL << 24) | (1ULL << 40);
+    check(!sep_xarm_service(&tp, &h, del, 0) && ((cap.msg0 >> 16) & 0xff) == 0 &&
+              ((cap.msg0 >> 24) & 0xffff) == 0 && ((cap.msg0 >> 8) & 0xff) == 13 &&
+              xarm_out[0] == SEP_XARM_POISON_OUT,
+          "xarm SESSION_DELETE of an absent record replies OK and re-poisons");
+
+    /* Same UUID in the other session family (kind 3) is also absent. */
+    memcpy(xarm_out, sess_uuid, 16);
+    u64 del3 =
+        SEP_CSR_EP_XARM | (14ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) | (16ULL << 24);
+    check(!sep_xarm_service(&tp, &h, del3, 0) && ((cap.msg0 >> 16) & 0xff) == 0,
+          "xarm SESSION_DELETE picks the session family from arg0");
+
+    /* Deleting a stored record would change xART, so it is refused. */
+    memcpy(xarm_out, sess_uuid, 16);
+    u64 del4 = SEP_CSR_EP_XARM | (15ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) |
+               (16ULL << 24) | (1ULL << 40);
+    check(!sep_xarm_service(&tp, &h, del4, 0) &&
+              ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED &&
+              xarm_out[0] == SEP_XARM_POISON_OUT,
+          "xarm SESSION_DELETE of a stored record is refused");
+
+    u64 short_del =
+        SEP_CSR_EP_XARM | (16ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) | (8ULL << 24);
+    check(!sep_xarm_service(&tp, &h, short_del, 0) &&
+              ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED,
+          "xarm SESSION_DELETE shorter than a UUID is refused");
 
     /* Silent notify sends no reply */
     int before = cap.sent;
     u64 nf = SEP_CSR_EP_XARM | (12ULL << 8) | ((u64)SEP_XARM_OP_NOTIFY_FIRST << 16);
     check(!sep_xarm_service(&tp, &h, nf, 0) && cap.sent == before,
           "xarm silent notify sends no reply");
+
+    /* Every reply is logged; refusals are counted. */
+    check(xc.log_count == 9 && xc.refused == 3 && xc.log[7][0] == del4 &&
+              (u8)(xc.log[7][1] >> 16) == SEP_XARM_STATUS_FAILED && xc.log[5][0] == del,
+          "xarm log holds each request and reply and counts refusals");
+
+    u8 dt[4096] ALIGNED(8);
+    assert(!fdt_create(dt, sizeof(dt)) && !fdt_finish_reservemap(dt) && !fdt_begin_node(dt, "") &&
+           !fdt_begin_node(dt, "chosen") && !fdt_end_node(dt) && !fdt_end_node(dt) &&
+           !fdt_finish(dt) && !fdt_open_into(dt, dt, sizeof(dt)));
+    check(!sep_csr_export_xarm_log(dt, &xc), "xarm log exports to the DT");
+    int node = fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm"), len;
+    const fdt32_t *p32 = fdt_getprop(dt, node, "requests", &len);
+    bool ok = p32 && len == 4 && fdt32_ld(p32) == 9;
+    p32 = fdt_getprop(dt, node, "refused", &len);
+    ok = ok && p32 && len == 4 && fdt32_ld(p32) == 3;
+    const fdt64_t *p64 = fdt_getprop(dt, node, "log", &len);
+    ok = ok && p64 && len == 9 * 16 && fdt64_ld(&p64[14]) == del4 &&
+         fdt64_ld(&p64[15]) == xc.log[7][1];
+    check(ok, "DT xarm log carries request count, refusals and request/reply pairs");
+
+    /* Before the buffers are registered, only the protected-data query waits; reads fail. */
+    struct sep_xarm_ctx early = {.store = &store, .xarm_in = xarm_in, .xarm_out = xarm_out};
+    tp.xarm_ctx = &early;
+    struct sep_csr_handoff cold = {.xarm_size = 512};
+    before = cap.sent;
+    check(!sep_xarm_service(&tp, &cold, q, 0) && cap.sent == before && early.query_deferred,
+          "xarm QUERY_PROTECTED waits while the buffers are not registered");
+    check(!sep_xarm_service(&tp, &cold, rr, 0) && cap.sent == before + 1 &&
+              ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED,
+          "xarm reads before the buffers are registered are refused");
+    check(!sep_xarm_release_query(&tp, &h) && cap.sent == before + 2 &&
+              ((cap.msg0 >> 8) & 0xff) == 7 && ((cap.msg0 >> 16) & 0xff) == 0 &&
+              ((cap.msg0 >> 40) & 0xff) == 1 && !early.query_deferred,
+          "held QUERY_PROTECTED is answered once the buffers are registered");
+    check(!sep_xarm_release_query(&tp, &h) && cap.sent == before + 2,
+          "nothing more is sent when no query is held");
 
     sep_xarm_free(&store);
     free(img);

@@ -557,6 +557,53 @@ static bool ool_await_written(const struct sep_csr_transport *tp, void *buf, siz
     return false;
 }
 
+static int xarm_reply(const struct sep_csr_transport *tp, struct sep_xarm_ctx *xc, u64 req,
+                      u8 status, u16 reply_len, u8 reply_arg0)
+{
+    u8 tag = (u8)(req >> 8);
+    u64 reply = (u64)SEP_CSR_EP_XARM | ((u64)tag << 8) | ((u64)status << 16) |
+                ((u64)reply_len << 24) | ((u64)reply_arg0 << 40);
+    if (xc->log_count < SEP_XARM_LOG_MAX) {
+        xc->log[xc->log_count][0] = req;
+        xc->log[xc->log_count][1] = reply;
+    }
+    xc->log_count++;
+    if (status != SEP_XARM_STATUS_OK)
+        xc->refused++;
+#ifdef SEP_CSR_HOST
+    return tp->send_msg(tp->ctx, reply, 0);
+#else
+    struct asc_message msg = {.msg0 = reply, .msg1 = 0};
+    return asc_send(tp->ctx, &msg) ? 0 : -1;
+#endif
+}
+
+/* Takes the request bytes out of the outbound buffer and poisons it for the next request. */
+static bool xarm_take_request(const struct sep_csr_transport *tp, const struct sep_xarm_ctx *xc,
+                              const struct sep_csr_handoff *h, u16 req_len, u8 uuid[16])
+{
+#ifdef SEP_CSR_HOST
+    if (!xc->xarm_out)
+        return false;
+#endif
+    if (req_len < 16u || req_len > h->xarm_size || !ool_await_written(tp, xc->xarm_out, req_len))
+        return false;
+    memcpy(uuid, xc->xarm_out, 16u);
+    memset(xc->xarm_out, SEP_XARM_POISON_OUT, req_len);
+#ifdef SEP_CSR_HOST
+    if (tp->dma_to_dev)
+        tp->dma_to_dev(tp->ctx, xc->xarm_out, req_len);
+#else
+    dc_cvac_range(xc->xarm_out, req_len);
+#endif
+    return true;
+}
+
+/*
+ * Answers the SEP's xART requests the way Linux does in its read-only phase: reads come from the
+ * snapshot, the protected-data query waits for the buffers, and deleting a record that is not in
+ * the store succeeds. Writes, and deletes of stored records, are refused.
+ */
 int sep_xarm_service(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h, u64 msg0,
                      u32 msg1)
 {
@@ -566,97 +613,99 @@ int sep_xarm_service(const struct sep_csr_transport *tp, const struct sep_csr_ha
         return -1;
 #endif
 
-    const struct sep_xarm_ctx *xc = tp->xarm_ctx;
-    u8 tag = (u8)(msg0 >> 8), op = (u8)(msg0 >> 16), arg0 = (u8)(msg0 >> 40);
+    struct sep_xarm_ctx *xc = tp->xarm_ctx;
+    u8 op = (u8)(msg0 >> 16), arg0 = (u8)(msg0 >> 40);
     u16 req_len = (u16)((msg0 >> 24) & 0xffffu);
 
     if (op >= SEP_XARM_OP_NOTIFY_FIRST && op <= SEP_XARM_OP_NOTIFY_LAST)
         return 0;
 
-    u8 status = SEP_XARM_STATUS_FAILED, reply_arg0 = 0;
-    u16 reply_len = 0;
-    size_t flush_len = 0;
+    bool live = (h->flags & SEP_HANDOFF_FLAG_XARM_OOL_LIVE)
+#ifdef SEP_CSR_HOST
+                && xc->xarm_in
+#endif
+        ;
 
     if (op == SEP_XARM_OP_QUERY_PROTECTED) {
-        status = SEP_XARM_STATUS_OK;
-        reply_arg0 = 1u;
-    } else if ((h->flags & SEP_HANDOFF_FLAG_XARM_OOL_LIVE)
-#ifdef SEP_CSR_HOST
-               && xc->xarm_in
-#endif
-    ) {
-        const u8 *src = NULL;
-        size_t prefix = 0, src_len = 0;
-        if (op == SEP_XARM_OP_GET_OS_UUID) {
-            if (!xc->has_os_uuid) {
-                status = SEP_XARM_STATUS_UNAVAILABLE;
-            } else {
-                src = xc->os_uuid;
-                src_len = 16u;
-            }
-        } else if (
-#ifdef SEP_CSR_HOST
-            xc->store &&
-#endif
-            (op == SEP_XARM_OP_ROOT_READ || op == SEP_XARM_OP_SESSION_READ)) {
-            u8 uuid[16] = {0};
-            u8 kind = (u8)(1u + (arg0 & 1u));
-            bool ok = true;
-            if (op == SEP_XARM_OP_SESSION_READ) {
-                kind = (u8)(3u + (arg0 & 1u));
-                ok =
-#ifdef SEP_CSR_HOST
-                    xc->xarm_out && h->xarm_size >= 16u &&
-#endif
-                    req_len == 16u && ool_await_written(tp, xc->xarm_out, 16u);
-                if (ok) {
-                    memcpy(uuid, xc->xarm_out, 16u);
-                    memset(xc->xarm_out, SEP_XARM_POISON_OUT, 16u);
-#ifdef SEP_CSR_HOST
-                    if (tp->dma_to_dev)
-                        tp->dma_to_dev(tp->ctx, xc->xarm_out, 16u);
-#else
-                    dc_cvac_range(xc->xarm_out, 16u);
-#endif
-                }
-            } else {
-                prefix = XARM_ROOT_READ_PREFIX;
-            }
-            if (ok) {
-                int idx = find_record_idx(xc->store, kind, uuid);
-                if (idx < 0) {
-                    status = SEP_XARM_STATUS_OK;
-                } else {
-                    src = xc->store->records[idx].data;
-                    src_len = xc->store->records[idx].len;
-                }
-            }
+        if (!live) {
+            xc->query_deferred = true;
+            xc->query_req = msg0;
+            return 0;
         }
-        if (src && prefix + src_len <= h->xarm_size) {
-            memset(xc->xarm_in, 0, prefix);
-            memcpy((u8 *)xc->xarm_in + prefix, src, src_len);
-            flush_len = prefix + src_len;
-            reply_len = (op == SEP_XARM_OP_GET_OS_UUID) ? req_len : (u16)flush_len;
-            status = SEP_XARM_STATUS_OK;
+        return xarm_reply(tp, xc, msg0, SEP_XARM_STATUS_OK, 0, 1u);
+    }
+    if (!live)
+        return xarm_reply(tp, xc, msg0, SEP_XARM_STATUS_FAILED, 0, 0);
+
+    u8 status = SEP_XARM_STATUS_FAILED;
+    u16 reply_len = 0;
+    const u8 *src = NULL;
+    size_t prefix = 0, src_len = 0;
+    u8 uuid[16] = {0};
+
+    if (op == SEP_XARM_OP_GET_OS_UUID) {
+        if (!xc->has_os_uuid) {
+            status = SEP_XARM_STATUS_UNAVAILABLE;
+        } else {
+            src = xc->os_uuid;
+            src_len = 16u;
+        }
+    } else if (
+#ifdef SEP_CSR_HOST
+        xc->store &&
+#endif
+        (op == SEP_XARM_OP_ROOT_READ || op == SEP_XARM_OP_SESSION_READ ||
+         op == SEP_XARM_OP_SESSION_DELETE)) {
+        u8 kind = (u8)(1u + (arg0 & 1u));
+        bool ok = true;
+        if (op == SEP_XARM_OP_ROOT_READ) {
+            prefix = XARM_ROOT_READ_PREFIX;
+        } else {
+            kind = (u8)(3u + (arg0 & 1u));
+            ok = (op != SEP_XARM_OP_SESSION_READ || req_len == 16u) &&
+                 xarm_take_request(tp, xc, h, req_len, uuid);
+        }
+        if (ok) {
+            int idx = find_record_idx(xc->store, kind, uuid);
+            if (idx < 0) {
+                /* Nothing stored: an empty read, or a delete with nothing to do. */
+                status = SEP_XARM_STATUS_OK;
+            } else if (op != SEP_XARM_OP_SESSION_DELETE) {
+                src = xc->store->records[idx].data;
+                src_len = xc->store->records[idx].len;
+            }
         }
     }
 
-    if (flush_len) {
+    if (src && prefix + src_len <= h->xarm_size) {
+        memset(xc->xarm_in, 0, prefix);
+        memcpy((u8 *)xc->xarm_in + prefix, src, src_len);
+        size_t flush_len = prefix + src_len;
 #ifdef SEP_CSR_HOST
         if (tp->dma_to_dev)
             tp->dma_to_dev(tp->ctx, xc->xarm_in, flush_len);
 #else
         dc_cvac_range(xc->xarm_in, flush_len);
 #endif
+        reply_len = (op == SEP_XARM_OP_GET_OS_UUID) ? req_len : (u16)flush_len;
+        status = SEP_XARM_STATUS_OK;
     }
-    u64 reply = (u64)SEP_CSR_EP_XARM | ((u64)tag << 8) | ((u64)status << 16) |
-                ((u64)reply_len << 24) | ((u64)reply_arg0 << 40);
+    return xarm_reply(tp, xc, msg0, status, reply_len, 0);
+}
+
+/* Answers a protected-data query held back until the xARM buffers were registered. */
+int sep_xarm_release_query(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h)
+{
 #ifdef SEP_CSR_HOST
-    return tp->send_msg(tp->ctx, reply, 0);
-#else
-    struct asc_message msg = {.msg0 = reply, .msg1 = 0};
-    return asc_send(tp->ctx, &msg) ? 0 : -1;
+    if (!tp || !tp->send_msg || !tp->xarm_ctx || !h)
+        return -1;
 #endif
+    (void)h;
+    struct sep_xarm_ctx *xc = tp->xarm_ctx;
+    if (!xc->query_deferred)
+        return 0;
+    xc->query_deferred = false;
+    return xarm_reply(tp, xc, xc->query_req, SEP_XARM_STATUS_OK, 0, 1u);
 }
 
 int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_running,
