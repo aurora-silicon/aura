@@ -45,7 +45,7 @@ def test_t8142_standalone_publishes_the_contract():
     gate = t8142.index("if (hv_windows_s0ix_requested) {")
     s0ix = t8142.index("HV_WINDOWS_S0IX_PROPERTY")
     assert psci < gate < s0ix
-    assert t8142.count('"/chosen"') == 3  # GPU firmware, CPU_SUSPEND, S0ix
+    assert t8142.count('"/chosen"') == 4  # GPU firmware, CPU_SUSPEND, S0ix, hibernation writes
     rest = fn[fn.index("} else if (chip_id == T8152) {"):]
     assert "HV_WINDOWS_S0IX_PROPERTY" not in rest
     assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in rest

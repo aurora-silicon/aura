@@ -30,6 +30,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size);
 bool hv_standalone_mu_active(void);
 /* winsleep=1 (payload.c): offer Modern Standby to a T8142 standalone Mu guest; see hv.c. */
 void hv_windows_set_s0ix(bool on);
+/* winhib=1 (payload.c): prepare a T8142 standalone Mu boot for Windows hibernation; see hv.c. */
+void hv_windows_set_hib(bool on);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 /* The SoC has no architectural PMUv3 bank: EL1 accesses UNDEF (T8142, T8152). */
@@ -50,9 +52,9 @@ bool hv_windows_can_prepare_device(void);
 bool hv_windows_guest_entered(void);
 /*
  * flush_and_reboot(), after hv_ahci_nvme_reset_close(): on a board whose guest drives ANS itself
- * (hv_soc_caps guest_owns_ans), the controller shutdown that guest's writes need, through CC.SHN
- * (nvme_guest_controller_shutdown()), once the guest has been entered. True on every other
- * board and before guest entry; false: park.
+ * (hv_soc_caps guest_owns_ans, or a T8142 winhib=1 boot), the controller shutdown that guest's
+ * writes need, through CC.SHN (nvme_guest_controller_shutdown()), once the guest has been
+ * entered. True on every other board and before guest entry; false: park.
  */
 bool hv_guest_nvme_reset_close(void);
 void hv_windows_quarantine(void);
