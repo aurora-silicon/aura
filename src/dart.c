@@ -2038,3 +2038,25 @@ u64 dart_vm_base(dart_dev_t *dart)
 {
     return dart->vm_base;
 }
+
+/*
+ * Switch a T8110 stream this handle set up itself (not adopted, not locked, root still empty) to
+ * the three-table walk, which translates the full 42-bit IOVA. A client whose DMA window sits above
+ * 36 bits (the T8142 PMP's starts at 1 TiB) needs it; Linux programs the same TCR for such a
+ * window.
+ */
+int dart_t8110_use_three_tables(dart_dev_t *dart)
+{
+    if (!dart || dart->failed || dart->locked || dart->keep || dart->type != DART_T8110 ||
+        dart->three_tables || !dart->l1[0])
+        return -1;
+    for (u32 i = 0; i < SZ_16K / sizeof(u64); i++) {
+        if (dart->l1[0][i] & DART_PTE_VALID)
+            return -1;
+    }
+    dart->three_tables = true;
+    dart->vm_base &= DART_THREE_TABLE_IOVA_MASK;
+    write32(DART_TCR(dart), DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL);
+    dart->params->tlb_invalidate(dart);
+    return dart->failed ? -1 : 0;
+}
