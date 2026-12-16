@@ -1767,7 +1767,7 @@ int sep_csr_stage2_finish(void *dt)
     u32 flags;
     stage2_attach_policy(dt, chosen, &required, &flags);
     if (!payload_takes_sep_handoff(dt)) {
-        printf("SEP CSR: payload DT declares no SEP handoff support; leaving the SEP to the kernel\n");
+        printf("SEP CSR: payload DT has no SEP handoff support; SEP left to the kernel\n");
         return required ? -1 : 0;
     }
     if (g_csr_log.record_failed) {
