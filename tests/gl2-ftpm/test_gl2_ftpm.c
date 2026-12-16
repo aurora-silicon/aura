@@ -34,6 +34,34 @@
 
 static uint8_t carveout[GL2_FTPM_TOTAL_SIZE] __attribute__((aligned(16384)));
 
+/* Mock 64 MiB DRAM arena for Open-PPL host tests */
+#define MOCK_DRAM_BASE		0x100000000ULL
+#define MOCK_DRAM_PAGES		64U
+static uint8_t mock_dram[MOCK_DRAM_PAGES * GL2_FTPM_PAGE_SIZE] __attribute__((aligned(16384)));
+
+static int mock_va_to_pa(uint64_t va, int want_write, uint64_t *pa_out)
+{
+	uintptr_t cbase = (uintptr_t)carveout;
+	uintptr_t mbase = (uintptr_t)mock_dram;
+
+	(void)want_write;
+	if (va >= cbase && va < cbase + sizeof(carveout)) {
+		*pa_out = (MOCK_DRAM_BASE + 0x1000000ULL) + (va - cbase);
+		return 0;
+	}
+	if (va >= mbase && va < mbase + sizeof(mock_dram)) {
+		*pa_out = MOCK_DRAM_BASE + (va - mbase);
+		return 0;
+	}
+	return -14;
+}
+
+static int64_t call_gl2(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2,
+			uint64_t slot, uint64_t *out_x1)
+{
+	return gl2_ftpm_dispatch((uintptr_t)carveout, op, a0, a1, a2, slot, out_x1);
+}
+
 static void hex_print(FILE *f, const uint8_t *p, size_t n)
 {
 	for (size_t i = 0; i < n; i++)
@@ -56,6 +84,27 @@ static void init_test_env(struct gl2_ftpm_state **st_out,
 	ro->magic = GL2_FTPM_RO_MAGIC;
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
+
+	/* Initialize Open-PPL DRAM & carveout ownership map */
+	memset(mock_dram, 0, sizeof(mock_dram));
+	gl2_ppl_host_va_to_pa_fn = mock_va_to_pa;
+	st->ppl.dram_base = MOCK_DRAM_BASE;
+	st->ppl.dram_size = 0x2000000ULL; /* 32 MiB covering mock_dram + carveout */
+	st->ppl.max_pages = st->ppl.dram_size >> 14;
+	st->ppl.carveout_pa = MOCK_DRAM_BASE + 0x1000000ULL;
+	st->ppl.carveout_size = GL2_FTPM_TOTAL_SIZE;
+	ro->ppl_dram_base = st->ppl.dram_base;
+	ro->ppl_dram_size = st->ppl.dram_size;
+	for (uint64_t off = 0; off < GL2_FTPM_TOTAL_SIZE; off += GL2_FTPM_PAGE_SIZE) {
+		uint8_t t = GL2_PPL_TYPE_PRIVATE;
+
+		if (off >= GL2_FTPM_RO_OFF && off < GL2_FTPM_RO_OFF + GL2_FTPM_RO_SIZE)
+			t = GL2_PPL_TYPE_RO_VIEW;
+		else if (off >= GL2_FTPM_MBOX_OFF && off < GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE)
+			t = GL2_PPL_TYPE_MAILBOX;
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st,
+					st->ppl.carveout_pa + off, t) == 0);
+	}
 
 	uint8_t seed[32];
 
@@ -101,8 +150,7 @@ static uint32_t submit_tpm2(struct gl2_ftpm_mailbox *mb, const uint8_t *cmd,
 			    size_t len, uint8_t *resp_out, size_t *rlen_out)
 {
 	memcpy(mb->cmd_buf, cmd, len);
-	int64_t rc = gl2_ftpm_dispatch((uintptr_t)carveout,
-				       GL2_FTPM_OP_SUBMIT_TPM2, len, 0, 0, 1);
+	int64_t rc = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, len, 0, 0, 1, NULL);
 
 	assert(rc >= 10 && rc <= GL2_FTPM_MAX_TPM_BUF);
 	if (resp_out)
@@ -121,10 +169,9 @@ int main(int argc, char **argv)
 	init_test_env(&st, &ro, &mb);
 
 	/* 1. PING + INFO + bad slot check */
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0, 1) ==
-	       GL2_FTPM_PING_MAGIC);
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0, 0) == -22);
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0, 33) == -22);
+	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, 1, NULL) == GL2_FTPM_PING_MAGIC);
+	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, 0, NULL) == -22);
+	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, 33, NULL) == -22);
 
 	/* 2. TPM2_SelfTest (includes SHA-256 + P-256 ECDSA KAT) */
 	uint8_t cmd_selftest[11] = {
@@ -184,20 +231,17 @@ int main(int argc, char **argv)
 
 	/* 5. GL2_FTPM_OP_ATTEST_QUOTE negative checks */
 	memset(mb->cmd_buf, 0, 32);
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_ATTEST_QUOTE,
-				 0, 0, 0, 1) == -22);
+	assert(call_gl2(GL2_FTPM_OP_ATTEST_QUOTE, 0, 0, 0, 1, NULL) == -22);
 	uint8_t nonce[32];
 
 	for (size_t i = 0; i < 32; i++)
 		nonce[i] = (uint8_t)(0x10U + i);
 	memcpy(mb->cmd_buf, nonce, 32);
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_ATTEST_QUOTE,
-				 1, 0, 0, 1) == -22);
+	assert(call_gl2(GL2_FTPM_OP_ATTEST_QUOTE, 1, 0, 0, 1, NULL) == -22);
 
 	/* 6. GL2_FTPM_OP_ATTEST_QUOTE positive + full ECDSA P-256 verification */
 	memcpy(mb->cmd_buf, nonce, 32);
-	int64_t ar = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_ATTEST_QUOTE,
-				       0, 0, 0, 1);
+	int64_t ar = call_gl2(GL2_FTPM_OP_ATTEST_QUOTE, 0, 0, 0, 1, NULL);
 
 	assert(ar == (int64_t)sizeof(struct gl2_ftpm_attest_reply));
 	struct gl2_ftpm_attest_reply rep;
@@ -223,8 +267,7 @@ int main(int argc, char **argv)
 
 	/* 7. Remotely verifiable ECDSA GL2_FTPM_OP_QUOTE */
 	memcpy(mb->cmd_buf, nonce, 32);
-	int64_t qr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_QUOTE,
-				       0x93, 0, 0, 1);
+	int64_t qr = call_gl2(GL2_FTPM_OP_QUOTE, 0x93, 0, 0, 1, NULL);
 
 	assert(qr == (int64_t)sizeof(struct gl2_ftpm_quote));
 	struct gl2_ftpm_quote q;
@@ -249,15 +292,13 @@ int main(int argc, char **argv)
 	size_t slen = strlen(secret);
 
 	memcpy(mb->cmd_buf, secret, slen);
-	int64_t sealed_len = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SEAL,
-					       (1U << 10), slen, 0, 1);
+	int64_t sealed_len = call_gl2(GL2_FTPM_OP_SEAL, (1U << 10), slen, 0, 1, NULL);
 	assert(sealed_len == (int64_t)(sizeof(struct gl2_ftpm_sealed_hdr) + slen));
 	uint8_t sealed[256];
 
 	memcpy(sealed, mb->resp_buf, (size_t)sealed_len);
 	memcpy(mb->cmd_buf, sealed, (size_t)sealed_len);
-	int64_t ulen = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_UNSEAL,
-					 (uint64_t)sealed_len, 0, 0, 1);
+	int64_t ulen = call_gl2(GL2_FTPM_OP_UNSEAL, (uint64_t)sealed_len, 0, 0, 1, NULL);
 	assert(ulen == (int64_t)slen);
 	assert(memcmp(mb->resp_buf, secret, slen) == 0);
 
@@ -266,8 +307,7 @@ int main(int argc, char **argv)
 
 	ftpm_pcr_extend_locked(st, ro, 10, ext, GL2_FTPM_EV_RUNTIME_EXT, "pcr10");
 	memcpy(mb->cmd_buf, sealed, (size_t)sealed_len);
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_UNSEAL,
-				 (uint64_t)sealed_len, 0, 0, 1) == -13);
+	assert(call_gl2(GL2_FTPM_OP_UNSEAL, (uint64_t)sealed_len, 0, 0, 1, NULL) == -13);
 
 	/* 9. TPM_PT_TOTAL_COMMANDS (0x129) for /dev/tpmrm0 */
 	{
@@ -276,13 +316,11 @@ int main(int argc, char **argv)
 			0, 0, 0, 6, 0, 0, 0x01, 0x29, 0, 0, 0, 1
 		};
 		memcpy(mb->cmd_buf, cap_cmd, sizeof(cap_cmd));
-		int64_t clen = gl2_ftpm_dispatch((uintptr_t)carveout,
-						 GL2_FTPM_OP_SUBMIT_TPM2,
-						 sizeof(cap_cmd), 0, 0, 1);
+		int64_t clen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, sizeof(cap_cmd), 0, 0, 1, NULL);
 		assert(clen == 27);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == 0);
 		assert(ftpm_get_be32(mb->resp_buf + 19) == 0x129U);
-		assert(ftpm_get_be32(mb->resp_buf + 23) == 9U);
+		assert(ftpm_get_be32(mb->resp_buf + 23) == 25U);
 	}
 
 	/* 10. Two-pass PCR_Extend: malformed 2nd digest MUST leave PCR 16 untouched */
@@ -301,9 +339,7 @@ int main(int argc, char **argv)
 		memset(bad_ext + 20, 0x77, 32);
 		bad_ext[52] = 0x00; bad_ext[53] = 0x0b; /* 2nd: SHA-256 (truncated 8B!) */
 		memcpy(mb->cmd_buf, bad_ext, sizeof(bad_ext));
-		int64_t rlen = gl2_ftpm_dispatch((uintptr_t)carveout,
-						 GL2_FTPM_OP_SUBMIT_TPM2,
-						 sizeof(bad_ext), 0, 0, 1);
+		int64_t rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, sizeof(bad_ext), 0, 0, 1, NULL);
 		assert(rlen == 10);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == 0x84U); /* TPM2_RC_VALUE */
 		assert(memcmp(before, st->pcrs[16], 32) == 0);
@@ -357,6 +393,699 @@ int main(int argc, char **argv)
 				assert(matched == (int)c);
 			}
 		}
+	}
+
+	/* 13. Open-PPL: PA ownership, PT_PROMOTE/DEMOTE, PTE validation, MMIO & enforcing */
+	{
+		uint64_t x1 = 0;
+
+		/* Query carveout ownership types */
+		assert(call_gl2(GL2_PPL_OP_INFO, 0, 0, 0, 1, &x1) == GL2_PPL_CAP_PRESENT);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_FTPM_STATE_OFF,
+				0, 0, 1, NULL) == GL2_PPL_TYPE_PRIVATE);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_FTPM_RO_OFF,
+				0, 0, 1, NULL) == GL2_PPL_TYPE_RO_VIEW);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_FTPM_MBOX_OFF,
+				0, 0, 1, NULL) == GL2_PPL_TYPE_MAILBOX);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_PPL_TABLE_OFF,
+				0, 0, 1, NULL) == GL2_PPL_TYPE_PRIVATE);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, MOCK_DRAM_BASE, 0, 0, 1, NULL) ==
+		       GL2_PPL_TYPE_NORMAL);
+
+		/*
+		 * Page 0 = mock linear-map L3 table holding PTEs for mock_dram pages
+		 * Page 1 = candidate L3 PT page to promote
+		 * Page 2 = candidate L2 PT page to promote
+		 * Page 3 = normal data page
+		 */
+		uint64_t *lin_l3 = (uint64_t *)(mock_dram + 0 * GL2_FTPM_PAGE_SIZE);
+		uint64_t *pt_l3 = (uint64_t *)(mock_dram + 1 * GL2_FTPM_PAGE_SIZE);
+		uint64_t *pt_l2 = (uint64_t *)(mock_dram + 2 * GL2_FTPM_PAGE_SIZE);
+		uint64_t pa_p0 = MOCK_DRAM_BASE + 0 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_p1 = MOCK_DRAM_BASE + 1 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_p2 = MOCK_DRAM_BASE + 2 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_p3 = MOCK_DRAM_BASE + 3 * GL2_FTPM_PAGE_SIZE;
+
+		/* Slot 3 (N:RW): AP[2]=0, AP[1]=0, UXN=1, PXN=1, DBM=1, valid+page=3 */
+		uint64_t slot3_flags = GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE | 3ULL;
+		uint64_t slot11_flags = GL2_PTE_RDONLY | GL2_PTE_PXN | GL2_PTE_UXN | 3ULL;
+		uint64_t slot0_flags = 3ULL; /* G:RX, N:-- */
+		uint64_t slot1_flags = GL2_PTE_PXN | 3ULL; /* G:RW, N:-- */
+		uint64_t slot8_flags = GL2_PTE_RDONLY | 3ULL; /* G:RW, N:RO */
+
+		lin_l3[0] = pa_p0 | slot3_flags;
+		lin_l3[1] = pa_p1 | slot3_flags;
+		lin_l3[2] = pa_p2 | slot3_flags;
+		lin_l3[3] = pa_p3 | slot3_flags;
+
+		/* Promote Page 0 (lin_l3 itself), Page 1 (PT_L3), Page 2 (PT_L2) */
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)lin_l3,
+				(uintptr_t)&lin_l3[0], GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[0]) == 8U);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)pt_l3,
+				(uintptr_t)&lin_l3[1], GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[1]) == 8U);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)pt_l2,
+				(uintptr_t)&lin_l3[2], GL2_PPL_TYPE_PT_L2, 1, NULL) == 0);
+		assert(ro->ppl_pt_pages == 3U);
+
+		/* Register a protected MMIO range (mock DART at 0x200000000ULL, 16 KiB) */
+		uint64_t dart_pa = 0x200000000ULL;
+
+		assert(call_gl2(GL2_PPL_OP_REGISTER_MMIO, dart_pa, GL2_FTPM_PAGE_SIZE,
+				GL2_PPL_MMIO_KIND_DART, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, dart_pa, 0, 0, 1, NULL) ==
+		       (0x100 | GL2_PPL_MMIO_KIND_DART));
+
+		/* Confused-deputy check: WRITE_PTE into GL2 STATE MUST fail even before enforcing */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&st->magic, 0, 3, 1, NULL) == -1);
+
+		/* Valid L3 write to normal Page 3 via Slot 3 */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[0],
+				pa_p3 | slot3_flags, 3, 1, NULL) == 0);
+		assert(pt_l3[0] == (pa_p3 | slot3_flags));
+
+		/* Valid CMPXCHG + XCHG returning exact old PTE in x1 */
+		assert(call_gl2(GL2_PPL_OP_CMPXCHG_PTE, (uintptr_t)&pt_l3[0],
+				pa_p3 | slot3_flags, pa_p3 | slot11_flags, 1, &x1) == 0);
+		assert(x1 == (pa_p3 | slot3_flags));
+		assert(pt_l3[0] == (pa_p3 | slot11_flags));
+
+		assert(call_gl2(GL2_PPL_OP_XCHG_PTE, (uintptr_t)&pt_l3[0],
+				pa_p3 | slot3_flags, 0, 1, &x1) == 0);
+		assert(x1 == (pa_p3 | slot11_flags));
+
+		/* Adversarial L3 refusals: */
+		/* a) Alias GL2 STATE as N:RW or N:RO -> REFUSED */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				(st->ppl.carveout_pa + GL2_FTPM_STATE_OFF) | slot3_flags,
+				3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				(st->ppl.carveout_pa + GL2_FTPM_STATE_OFF) | slot11_flags,
+				3, 1, NULL) == -1);
+		/* b) Forge GL2 SPRR slots 0, 1, 8 onto NORMAL page -> REFUSED */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				pa_p3 | slot0_flags, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				pa_p3 | slot1_flags, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				pa_p3 | slot8_flags, 3, 1, NULL) == -1);
+		/* c) Writable alias of promoted PT page -> REFUSED; DBM+RO -> REFUSED; pure RO -> OK */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				pa_p1 | slot3_flags, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				pa_p1 | slot11_flags | GL2_PTE_WRITE, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1],
+				pa_p1 | slot11_flags, 3, 1, NULL) == 0);
+		/* d) Protected MMIO mapping -> REFUSED */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[2],
+				dart_pa | slot3_flags, 3, 1, NULL) == -1);
+		/* e) L2 table descriptor pointing to PT_L3 (even with bits [54:53]=0) -> OK! */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[0],
+				pa_p1 | 3ULL, 2, 1, NULL) == 0);
+		/* f) L2 32 MiB block overlapping PT pages -> REFUSED */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[1],
+				MOCK_DRAM_BASE | GL2_PTE_PXN | GL2_PTE_UXN | 1ULL,
+				2, 1, NULL) == -1);
+
+		/* Non-zero PT_DEMOTE MUST fail (-EBUSY = -16) */
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)pt_l3,
+				(uintptr_t)&lin_l3[1], 0, 1, NULL) == -16);
+
+		/* Enable monotonic enforcement -> normal-page target rejected, PT target accepted */
+		assert(call_gl2(GL2_PPL_OP_SET_ENFORCE, 1, 0, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)(mock_dram + 3 * GL2_FTPM_PAGE_SIZE),
+				0, 3, 1, NULL) == -1);
+		/* L2 table pointing to NORMAL page refused under enforcing */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[1],
+				pa_p3 | 3ULL, 2, 1, NULL) == -1);
+
+		/* Clear pt_l3 entries -> clean PT_DEMOTE restores Slot 3 and NORMAL */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[0], 0, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[1], 0, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)pt_l3,
+				(uintptr_t)&lin_l3[1], 0, 1, NULL) == 0);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[1]) == 3U);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, pa_p1, 0, 0, 1, NULL) == GL2_PPL_TYPE_NORMAL);
+
+		/* Register/HCR/TTBR0 & abort rwlock cleanup checks */
+		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, 0, 0, 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, GL2_HCR_E2H, 0, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PROBE_REG, GL2_PPL_REG_GXF_CONFIG, 0, 0, 1, &x1) == 0);
+		assert(x1 == 0x1000ULL);
+		gl2_ppl_write_lock(st, 4);
+		assert(st->ppl.rwlock == GL2_PPL_RWLOCK_WRITER);
+		gl2_ftpm_abort_cleanup((uintptr_t)carveout, 4);
+		assert(st->ppl.rwlock == 0U && st->ppl.cpu_lock_mode[3] == 0U);
+	}
+
+	/* 14. Full TPM 2.0 SSO hierarchy, PolicyPCR Unseal, ContextSave/Load, NV & NVRAM persistence */
+	{
+		uint8_t cmd[2048];
+		uint32_t p;
+
+		/* Helper macro: append password session auth (RS_PW, empty pw) */
+		#define APPEND_PW_AUTH(buf, pos) do { \
+			ftpm_put_be32((buf) + (pos), 9); (pos) += 4; \
+			ftpm_put_be32((buf) + (pos), TPM2_RS_PW); (pos) += 4; \
+			ftpm_put_be16((buf) + (pos), 0); (pos) += 2; \
+			(buf)[(pos)++] = 0; \
+			ftpm_put_be16((buf) + (pos), 0); (pos) += 2; \
+		} while (0)
+
+		/* 14a. CreatePrimary (SRK P-256 storage key under RH_OWNER) */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		/* inSensitive: empty */
+		ftpm_put_be16(cmd + p, 4); p += 2;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		/* inPublic: ECC SHA256 restricted|decrypt|userWithAuth */
+		uint8_t srk_tmpl[16];
+		ftpm_put_be16(srk_tmpl + 0, TPM2_ALG_ECC);
+		ftpm_put_be16(srk_tmpl + 2, TPM2_ALG_SHA256);
+		ftpm_put_be32(srk_tmpl + 4, TPMA_OBJ_RESTRICTED | TPMA_OBJ_DECRYPT | TPMA_OBJ_USER_WITH_AUTH);
+		ftpm_put_be16(srk_tmpl + 8, 0);
+		ftpm_put_be16(cmd + p, 10); p += 2;
+		memcpy(cmd + p, srk_tmpl, 10); p += 10;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CREATE_PRIMARY);
+		memcpy(mb->cmd_buf, cmd, p);
+		int64_t rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen > 30 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t srk_h = ftpm_get_be32(mb->resp_buf + 10);
+		assert((srk_h & 0xFF000000U) == 0x80000000U && srk_h != GL2_FTPM_AK_HANDLE);
+
+		/* 14b. Create + Load child ECC P-256 signing key under SRK */
+		p = 10;
+		ftpm_put_be32(cmd + p, srk_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, 4); p += 2;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		uint8_t sign_tmpl[10];
+		ftpm_put_be16(sign_tmpl + 0, TPM2_ALG_ECC);
+		ftpm_put_be16(sign_tmpl + 2, TPM2_ALG_SHA256);
+		ftpm_put_be32(sign_tmpl + 4, TPMA_OBJ_SIGN | TPMA_OBJ_USER_WITH_AUTH);
+		ftpm_put_be16(sign_tmpl + 8, 0);
+		ftpm_put_be16(cmd + p, 10); p += 2;
+		memcpy(cmd + p, sign_tmpl, 10); p += 10;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CREATE);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen > 100 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t roff = 14; /* skip hdr(10) + paramSize(4) */
+		uint16_t priv_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+		uint8_t child_priv[512];
+		assert(priv_len <= sizeof(child_priv));
+		memcpy(child_priv, mb->resp_buf + roff, priv_len); roff += priv_len;
+		uint16_t pub_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+		uint8_t child_pub[256];
+		assert(pub_len <= sizeof(child_pub));
+		memcpy(child_pub, mb->resp_buf + roff, pub_len);
+
+		/* Load child signing key */
+		p = 10;
+		ftpm_put_be32(cmd + p, srk_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, priv_len); p += 2;
+		memcpy(cmd + p, child_priv, priv_len); p += priv_len;
+		ftpm_put_be16(cmd + p, pub_len); p += 2;
+		memcpy(cmd + p, child_pub, pub_len); p += pub_len;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_LOAD);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen > 20 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t sign_h = ftpm_get_be32(mb->resp_buf + 10);
+
+		/* Sign a 32B digest and verify ECDSA P-256 signature with loaded pubkey */
+		uint8_t msg_digest[32];
+		ftpm_sha256_once((const uint8_t *)"sso-oidc-token-2026", 19, msg_digest);
+		p = 10;
+		ftpm_put_be32(cmd + p, sign_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, 32); p += 2;
+		memcpy(cmd + p, msg_digest, 32); p += 32;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_SIGN);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen == 91 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		const uint8_t *sig_r = mb->resp_buf + 20;
+		const uint8_t *sig_s = mb->resp_buf + 54;
+		const uint8_t *pub_x = child_pub + pub_len - 66;
+		const uint8_t *pub_y = child_pub + pub_len - 32;
+		assert(ftpm_p256_ecdsa_verify(pub_x, pub_y, msg_digest, sig_r, sig_s) == 0);
+
+		/* Adversarial: Sign(AK 0x80000000) MUST be refused! */
+		ftpm_put_be32(cmd + 10, GL2_FTPM_AK_HANDLE);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen == 10 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_HANDLE);
+
+		/* 14c. ContextSave + FlushContext + ContextLoad (for Linux /dev/tpmrm0!) */
+		p = 10;
+		ftpm_put_be32(cmd + p, sign_h); p += 4;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_SAVE);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen > 60 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint8_t saved_ctx[1024];
+		uint32_t saved_ctx_len = (uint32_t)(rlen - 10);
+		assert(saved_ctx_len <= sizeof(saved_ctx));
+		memcpy(saved_ctx, mb->resp_buf + 10, saved_ctx_len);
+
+		/* Flush original transient object, verify ContextSave on missing -> TPM2_RC_REFERENCE_H0 */
+		ftpm_put_be32(cmd + 6, TPM2_CC_FLUSH_CONTEXT);
+		memcpy(mb->cmd_buf, cmd, 14);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, 14, 0, 0, 1, NULL) == 10);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_SAVE);
+		memcpy(mb->cmd_buf, cmd, 14);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, 14, 0, 0, 1, NULL) == 10);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_REFERENCE_H0);
+
+		/* Tampered ContextLoad MUST fail with TPM2_RC_INTEGRITY */
+		p = 10;
+		memcpy(cmd + p, saved_ctx, saved_ctx_len);
+		cmd[p + saved_ctx_len - 1] ^= 0x01;
+		p += saved_ctx_len;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_LOAD);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 10);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_INTEGRITY);
+
+		/* Valid ContextLoad restores key & Sign still verifies! */
+		cmd[10 + saved_ctx_len - 1] ^= 0x01;
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 14);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		sign_h = ftpm_get_be32(mb->resp_buf + 10);
+
+		/* 14d. Trial PolicyPCR -> Create KEYEDHASH -> Load -> PolicyPCR Unseal (pass, then fail on extend) */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+		ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+		ftpm_put_be16(cmd + p, 16); p += 2;
+		memset(cmd + p, 0x42, 16); p += 16; /* nonceCaller */
+		ftpm_put_be16(cmd + p, 0); p += 2;  /* encryptedSalt */
+		cmd[p++] = TPM2_SE_TRIAL;
+		ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen == 48 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t trial_sh = ftpm_get_be32(mb->resp_buf + 10);
+
+		/* PolicyPCR on PCR 0 + PCR 10 */
+		p = 10;
+		ftpm_put_be32(cmd + p, trial_sh); p += 4;
+		ftpm_put_be16(cmd + p, 0); p += 2; /* empty expected digest -> use live PCRs */
+		ftpm_put_be32(cmd + p, 1); p += 4; /* 1 bank */
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		cmd[p++] = 3; cmd[p++] = 0x01; cmd[p++] = 0x04; cmd[p++] = 0x00; /* PCR 0 & 10 */
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_PCR);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 10);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		/* PolicyGetDigest */
+		p = 14;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_GET_DIGEST);
+		ftpm_put_be32(cmd + 10, trial_sh);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 44);
+		uint8_t pcr_policy[32];
+		memcpy(pcr_policy, mb->resp_buf + 12, 32);
+
+		/* Create KEYEDHASH sealed secret bound to pcr_policy (NO userWithAuth!) */
+		const char *secret_str = "luks-root-passphrase-2026";
+		uint16_t secret_len = (uint16_t)strlen(secret_str);
+		p = 10;
+		ftpm_put_be32(cmd + p, srk_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, (uint16_t)(4 + secret_len)); p += 2;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be16(cmd + p, secret_len); p += 2;
+		memcpy(cmd + p, secret_str, secret_len); p += secret_len;
+		ftpm_put_be16(cmd + p, 42); p += 2;
+		ftpm_put_be16(cmd + p, TPM2_ALG_KEYEDHASH); p += 2;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		ftpm_put_be32(cmd + p, TPMA_OBJ_FIXED_TPM | TPMA_OBJ_FIXED_PARENT); p += 4;
+		ftpm_put_be16(cmd + p, 32); p += 2;
+		memcpy(cmd + p, pcr_policy, 32); p += 32;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CREATE);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen > 100 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		roff = 14;
+		uint16_t kh_priv_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+		uint8_t kh_priv[512];
+		memcpy(kh_priv, mb->resp_buf + roff, kh_priv_len); roff += kh_priv_len;
+		uint16_t kh_pub_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+		uint8_t kh_pub[256];
+		memcpy(kh_pub, mb->resp_buf + roff, kh_pub_len);
+
+		/* Load KEYEDHASH */
+		p = 10;
+		ftpm_put_be32(cmd + p, srk_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, kh_priv_len); p += 2;
+		memcpy(cmd + p, kh_priv, kh_priv_len); p += kh_priv_len;
+		ftpm_put_be16(cmd + p, kh_pub_len); p += 2;
+		memcpy(cmd + p, kh_pub, kh_pub_len); p += kh_pub_len;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_LOAD);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) > 20);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t kh_h = ftpm_get_be32(mb->resp_buf + 10);
+
+		/* StartAuthSession(POLICY) + PolicyPCR + ContextSave/Load session + Unseal PASS */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+		ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+		ftpm_put_be16(cmd + p, 16); p += 2;
+		memset(cmd + p, 0x43, 16); p += 16;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		cmd[p++] = TPM2_SE_POLICY;
+		ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 48);
+		uint32_t pol_sh = ftpm_get_be32(mb->resp_buf + 10);
+
+		p = 10;
+		ftpm_put_be32(cmd + p, pol_sh); p += 4;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be32(cmd + p, 1); p += 4;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		cmd[p++] = 3; cmd[p++] = 0x01; cmd[p++] = 0x04; cmd[p++] = 0x00;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_PCR);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 10);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		/* Verify session ContextSave/Load preserves exact handle pol_sh */
+		p = 14;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_SAVE);
+		ftpm_put_be32(cmd + 10, pol_sh);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen > 60 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t sctx_len = (uint32_t)(rlen - 10);
+		memcpy(saved_ctx, mb->resp_buf + 10, sctx_len);
+		p = 10 + sctx_len;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_LOAD);
+		memcpy(cmd + 10, saved_ctx, sctx_len);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 14);
+		assert(ftpm_get_be32(mb->resp_buf + 10) == pol_sh);
+
+		/* Unseal with valid PolicyPCR session -> exact secret! */
+		p = 10;
+		ftpm_put_be32(cmd + p, kh_h); p += 4;
+		ftpm_put_be32(cmd + p, 9); p += 4;
+		ftpm_put_be32(cmd + p, pol_sh); p += 4;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		cmd[p++] = 0; /* auto-flush session */
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_UNSEAL);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen == (int64_t)(10 + 4 + 2 + secret_len + 5));
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		assert(ftpm_get_be16(mb->resp_buf + 14) == secret_len);
+		assert(memcmp(mb->resp_buf + 16, secret_str, secret_len) == 0);
+
+		/* Mutate PCR 10 -> fresh PolicyPCR + Unseal MUST FAIL with TPM2_RC_POLICY_FAIL */
+		uint8_t mut[32];
+		memset(mut, 0xEE, 32);
+		ftpm_pcr_extend_locked(st, ro, 10, mut, GL2_FTPM_EV_RUNTIME_EXT, "pcr10-mutate");
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+		ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+		ftpm_put_be16(cmd + p, 16); p += 2;
+		memset(cmd + p, 0x44, 16); p += 16;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		cmd[p++] = TPM2_SE_POLICY;
+		ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 48);
+		uint32_t pol_sh2 = ftpm_get_be32(mb->resp_buf + 10);
+
+		p = 10;
+		ftpm_put_be32(cmd + p, pol_sh2); p += 4;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be32(cmd + p, 1); p += 4;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		cmd[p++] = 3; cmd[p++] = 0x01; cmd[p++] = 0x04; cmd[p++] = 0x00;
+		ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_PCR);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 10);
+
+		p = 10;
+		ftpm_put_be32(cmd + p, kh_h); p += 4;
+		ftpm_put_be32(cmd + p, 9); p += 4;
+		ftpm_put_be32(cmd + p, pol_sh2); p += 4;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		cmd[p++] = 0;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_UNSEAL);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 10);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_POLICY_FAIL);
+
+		/* 14e. EvictControl(0x81000002) + NV_Define/Write/Read/ReadPublic */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		ftpm_put_be32(cmd + p, sign_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be32(cmd + p, 0x81000002U); p += 4;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_EVICT_CONTROL);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 19);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		/* NV_DefineSpace 0x01500001 (64 bytes) */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, 0); p += 2; /* auth len */
+		ftpm_put_be16(cmd + p, 14); p += 2; /* publicInfo len */
+		ftpm_put_be32(cmd + p, 0x01500001U); p += 4;
+		ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+		ftpm_put_be32(cmd + p, (1U << 1) | (1U << 17) | (1U << 18)); p += 4;
+		ftpm_put_be16(cmd + p, 0); p += 2; /* policy len */
+		ftpm_put_be16(cmd + p, 64); p += 2; /* dataSize */
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_NV_DEFINE_SPACE);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 19);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		/* NV_Write + NV_Read + NV_ReadPublic */
+		const char *nv_msg = "aurora-sso-device-cert-record-v1";
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		ftpm_put_be32(cmd + p, 0x01500001U); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, (uint16_t)strlen(nv_msg)); p += 2;
+		memcpy(cmd + p, nv_msg, strlen(nv_msg)); p += (uint32_t)strlen(nv_msg);
+		ftpm_put_be16(cmd + p, 0); p += 2; /* offset */
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_NV_WRITE);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 19);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		/* 14f. EXPORT_NVRAM -> simulate cold reboot wipe -> IMPORT_NVRAM (wrong key/tamper refused, right key restores!) */
+		uint8_t wrap_key[32], wrong_key[32];
+		memset(wrap_key, 0x5A, 32);
+		memset(wrong_key, 0xA5, 32);
+		memcpy(mb->cmd_buf, wrap_key, 32);
+		int64_t nv_blob_len = call_gl2(GL2_FTPM_OP_EXPORT_NVRAM, 0, 0, 0, 1, NULL);
+		assert(nv_blob_len > 64 && nv_blob_len < 3000);
+		uint8_t nv_blob[3072];
+		memcpy(nv_blob, mb->resp_buf, (size_t)nv_blob_len);
+
+		/* Wipe all objects & NV slots (simulates reboot!) */
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->nv, 0, sizeof(st->nv));
+
+		/* Wrong wrap key MUST return -1 (-EPERM) */
+		memcpy(mb->cmd_buf, wrong_key, 32);
+		memcpy(mb->cmd_buf + 32, nv_blob, (size_t)nv_blob_len);
+		assert(call_gl2(GL2_FTPM_OP_IMPORT_NVRAM, (uint64_t)nv_blob_len, 0, 0, 1, NULL) == -1);
+
+		/* Tampered ciphertext byte MUST return -1 */
+		memcpy(mb->cmd_buf, wrap_key, 32);
+		memcpy(mb->cmd_buf + 32, nv_blob, (size_t)nv_blob_len);
+		mb->cmd_buf[32 + nv_blob_len - 1] ^= 0x80;
+		assert(call_gl2(GL2_FTPM_OP_IMPORT_NVRAM, (uint64_t)nv_blob_len, 0, 0, 1, NULL) == -1);
+
+		/* Real wrap key restores 0x81000002 + 0x01500001 (= 2 items) */
+		mb->cmd_buf[32 + nv_blob_len - 1] ^= 0x80;
+		assert(call_gl2(GL2_FTPM_OP_IMPORT_NVRAM, (uint64_t)nv_blob_len, 0, 0, 1, NULL) == 2);
+
+		/* Sign with restored persistent key 0x81000002 -> ECDSA verifies! */
+		p = 10;
+		ftpm_put_be32(cmd + p, 0x81000002U); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, 32); p += 2;
+		memcpy(cmd + p, msg_digest, 32); p += 32;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_SIGN);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(rlen == 91 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		assert(ftpm_p256_ecdsa_verify(pub_x, pub_y, msg_digest, mb->resp_buf + 20, mb->resp_buf + 54) == 0);
+
+		/* NV_Read from restored 0x01500001 -> exact payload! */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		ftpm_put_be32(cmd + p, 0x01500001U); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, (uint16_t)strlen(nv_msg)); p += 2;
+		ftpm_put_be16(cmd + p, 0); p += 2;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_NV_READ);
+		memcpy(mb->cmd_buf, cmd, p);
+		rlen = call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		assert(ftpm_get_be16(mb->resp_buf + 14) == strlen(nv_msg));
+		assert(memcmp(mb->resp_buf + 16, nv_msg, strlen(nv_msg)) == 0);
+
+		/* NV_UndefineSpace 0x01500001 */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		ftpm_put_be32(cmd + p, 0x01500001U); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_NV_UNDEFINE_SPACE);
+		memcpy(mb->cmd_buf, cmd, p);
+		assert(call_gl2(GL2_FTPM_OP_SUBMIT_TPM2, p, 0, 0, 1, NULL) == 19);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		#undef APPEND_PW_AUTH
+	}
+
+	/* 15. Open-PPL GXF=0x29 5-reg guard & M2C DMA-guard opcodes */
+	{
+		uint64_t rb = 0;
+
+		/* SET_TCR: TG0 + T0SZ permitted; T1SZ / A1 / EPD1 strictly refused */
+		assert(call_gl2(GL2_PPL_OP_SET_TCR, 0x3fULL, 16ULL, 0, 1, &rb) == 0);
+		assert(call_gl2(GL2_PPL_OP_SET_TCR, 3ULL << 14, 2ULL << 14, 0, 1, &rb) == 0);
+		assert(call_gl2(GL2_PPL_OP_SET_TCR, 1ULL << 22, 0, 0, 1, &rb) == -1); /* A1 */
+		assert(call_gl2(GL2_PPL_OP_SET_TCR, 0x3fULL << 16, 16ULL << 16, 0, 1, &rb) == -1); /* T1SZ */
+
+		/* SET_SCTLR: TIDCP/EnIA/TCF0 permitted; clearing M(0)/C(2)/I(12)/WXN(19) refused */
+		assert(call_gl2(GL2_PPL_OP_SET_SCTLR, 0, 1ULL << 63, 0, 1, &rb) == 0); /* TIDCP */
+		assert(call_gl2(GL2_PPL_OP_SET_SCTLR, 1ULL << 31, 0, 0, 1, &rb) == 0); /* EnIA */
+		assert(call_gl2(GL2_PPL_OP_SET_SCTLR, 1ULL << 0, 0, 0, 1, &rb) == -1); /* clear M */
+		assert(call_gl2(GL2_PPL_OP_SET_SCTLR, 1ULL << 2, 0, 0, 1, &rb) == -1); /* clear C */
+		assert(call_gl2(GL2_PPL_OP_SET_SCTLR, 1ULL << 12, 0, 0, 1, &rb) == -1); /* clear I */
+		assert(call_gl2(GL2_PPL_OP_SET_SCTLR, 0, 1ULL << 19, 0, 1, &rb) == -1); /* WXN */
+
+		/* WRITE_HCR: must preserve E2H */
+		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, 1ULL << 34, 0, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, 0ULL, 0, 0, 1, NULL) == -1);
+
+		/* SWITCH_MM: enforcing is already 1 from test 13 -> unpromoted normal_pa1 refused, PT_L0 allowed! */
+		uint64_t normal_pa0 = st->ppl.dram_base + 0x100000ULL;
+		uint64_t normal_pa1 = st->ppl.dram_base + 0x104000ULL;
+		uint64_t pgd_pa = st->ppl.dram_base + 0x108000ULL;
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pgd_pa, GL2_PPL_TYPE_PT_L0) == 0);
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, normal_pa1,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1); /* unpromoted PA refused under enforce */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, normal_pa0,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == 0); /* reserved==new allowed */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, pgd_pa,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == 0); /* PT_L0 allowed */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, pgd_pa,
+				2ULL << 14, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0, pgd_pa,
+				1ULL << 22, 1, NULL) == -1); /* bad TG0 bits */
+		assert(call_gl2(GL2_PPL_OP_SWITCH_MM, normal_pa0,
+				st->ppl.carveout_pa + GL2_FTPM_STATE_OFF,
+				GL2_PPL_SWITCH_MM_KEEP_TG0, 1, NULL) == -1);
+
+		/* DMA_CHECK_PA + DMA_GUARD MMIO rules */
+		uint64_t dart_pa = 0x410000000ULL;
+		uint64_t kf_dma = ((uint64_t)GL2_PPL_MMIO_FLAG_DMA_GUARD << 16) |
+				  GL2_PPL_MMIO_KIND_DART;
+		assert(call_gl2(GL2_PPL_OP_REGISTER_MMIO, dart_pa, 0x20000ULL, kf_dma, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, normal_pa0, 0x4000ULL, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, pgd_pa, 0x4000ULL, 0, 1, NULL) == -1); /* PT_L0 DMA refused! */
+		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, st->ppl.carveout_pa + GL2_FTPM_STATE_OFF,
+				0x4000ULL, 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, dart_pa, 0x4000ULL, 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, dart_pa + 0x1c000ULL, 0x4000ULL, 0, 1, NULL) == -1);
+		/* DMA_GUARD MMIO: kernel device RW (slot 3) allowed; EL0 user / exec refused */
+		assert(gl2_ppl_validate_desc((uintptr_t)carveout, st, GL2_PPL_TYPE_PT_L3,
+					     dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
+					     GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE, 3) == 0);
+		assert(gl2_ppl_validate_desc((uintptr_t)carveout, st, GL2_PPL_TYPE_PT_L3,
+					     dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
+					     GL2_PTE_USER | GL2_PTE_PXN | GL2_PTE_UXN, 3) == -1);
+		assert(gl2_ppl_validate_desc((uintptr_t)carveout, st, GL2_PPL_TYPE_PT_L3,
+					     dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
+					     GL2_PTE_UXN, 3) == -1); /* slot 2 = K:RX */
+
+		/* LOAD_STAGE2 + WRITE_HCRX: allow normal DRAM / zero vttbr, refuse carveout & MMIO */
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, 0ULL, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, normal_pa0, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL,
+				st->ppl.carveout_pa + GL2_FTPM_STATE_OFF, 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, dart_pa, 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_HCRX, 0ULL, 0, 0, 1, NULL) == 0);
 	}
 
 	/* Optional JSON dump for Python cryptography independent verification */

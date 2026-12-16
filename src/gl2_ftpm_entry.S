@@ -197,7 +197,8 @@ gl2_ftpm_entry:
 	lsr	x5, x11, #GL2_FTPM_CPU_STACK_SHIFT
 	add	x5, x5, #1
 
-	/* Shift args: (base_va, op, arg0, arg1, arg2, cpu_slot_1based) */
+	/* Shift args: (base_va, op, arg0, arg1, arg2, cpu_slot_1based, &out_x1) */
+	add	x6, sp, #0x88
 	mov	x4, x3
 	mov	x3, x2
 	mov	x2, x1
@@ -213,7 +214,7 @@ gl2_ftpm_entry:
 .Lrestore_and_exit:
 	ldp	x9,  x10, [sp, #0x60]
 	ldp	x11, x12, [sp, #0x70]
-	ldp	x13, x14, [sp, #0x80]
+	ldp	x13, x1,  [sp, #0x80]	/* x13 = FAR_GL1, x1 = out_x1 (0 for fTPM/abort) */
 	msr	s3_6_c15_c10_3, x9	/* SPSR_GL1 */
 	msr	s3_6_c15_c10_4, x10	/* ASPSR_GL1 */
 	msr	s3_6_c15_c10_5, x11	/* ESR_GL1 */
@@ -227,9 +228,11 @@ gl2_ftpm_entry:
 	ldp	x27, x28, [sp, #0x40]
 	ldp	x29, x30, [sp, #0x50]
 	add	sp, sp, #144
+	b	.Lscrub_x2_gexit
 
 .Lscrub_gexit:
 	mov	x1, xzr
+.Lscrub_x2_gexit:
 	mov	x2, xzr
 	mov	x3, xzr
 	mov	x4, xzr
@@ -251,14 +254,24 @@ gl2_ftpm_entry:
 	GEXIT
 
 /*
- * Offset 0x0400: Safe GL2 abort handler with owner-scoped spinlock release
- * and full callee-saved register / GL1 exception context restoration.
+ * Offset 0x0400: Safe GL2 abort handler and VBAR_GL1 exception forwarder.
+ *  - Active GL2 call abort (TPIDR_GL1 != 0): owner-scoped lock release,
+ *    restore callee-saved & GL1 exception context, return -EFAULT.
+ *  - Guarded-mode fault without frame (ASPSR_GL1.GUARDED == 1): halt.
+ *  - Normal-EL2/EL0 exception routed to VBAR_GL1 (ASPSR_GL1.GUARDED == 0):
+ *    record diagnostic telemetry in ro and transparently forward to the
+ *    matching Linux VBAR_EL1 + vec_off vector via GEXIT with ELR/SPSR/ESR/FAR
+ *    intact and x0..x30 completely preserved.
  */
 .org GL2_FTPM_ABORT_OFF
 .globl gl2_ftpm_abort
 gl2_ftpm_abort:
 	msr	daifset, #0xf
+	stp	x9, x10, [sp, #-16]!
+	mov	x10, #0x200		/* default EL2h sync offset */
 
+gl2_ftpm_vec_common:
+	msr	daifset, #0xf
 	mrs	x9, s3_6_c15_c10_1	/* TPIDR_GL1 */
 	cbz	x9, .Labort_bare
 	msr	s3_6_c15_c10_1, xzr
@@ -276,25 +289,143 @@ gl2_ftpm_abort:
 
 	bl	gl2_ftpm_abort_cleanup
 
+	str	xzr, [sp, #0x88]	/* clear out_x1 on abort */
 	mov	x0, #-14		/* -EFAULT */
 	b	.Lrestore_and_exit
 
 .Labort_bare:
-	/*
-	 * No active GL2 entry frame: ELR_GL1/SPSR_GL1 describe a fault inside
-	 * GL2 itself, so gexit would return into a GL2 N:-- code page in
-	 * normal EL2. Halt here instead.
-	 */
+	str	x11, [sp, #-16]!
+	mrs	x11, s3_6_c15_c10_4	/* ASPSR_GL1 */
+	tbnz	x11, #0, .Labort_halt	/* fault inside GL2 -> halt */
+
+	/* Record diagnostic telemetry in RO view */
+	adrp	x9, gl2_ftpm_code_base
+	add	x9, x9, #GL2_FTPM_RO_OFF
+	mrs	x11, s3_6_c15_c10_5	/* ESR_GL1 */
+	str	x11, [x9, #GL2_RO_OFF_TRAP_ESR]
+	mrs	x11, s3_6_c15_c10_6	/* ELR_GL1 */
+	str	x11, [x9, #GL2_RO_OFF_TRAP_ELR]
+	ldr	x11, [x9, #GL2_RO_OFF_TRAP_CNT]
+	add	x11, x11, #1
+	str	x11, [x9, #GL2_RO_OFF_TRAP_CNT]
+
+	/* Copy hardware exception state from GL1 regs to EL1(VHE EL2) regs */
+	mrs	x11, s3_6_c15_c10_6	/* ELR_GL1 -> ELR_EL1 */
+	msr	elr_el1, x11
+	mrs	x11, s3_6_c15_c10_3	/* SPSR_GL1 -> SPSR_EL1 */
+	msr	spsr_el1, x11
+	mrs	x11, s3_6_c15_c10_5	/* ESR_GL1 -> ESR_EL1 */
+	msr	esr_el1, x11
+	mrs	x11, s3_6_c15_c10_7	/* FAR_GL1 -> FAR_EL1 */
+	msr	far_el1, x11
+
+	/* Target Linux VBAR_EL1 + vec_off (x10) in normal EL2h with DAIF masked */
+	mrs	x11, vbar_el1
+	add	x11, x11, x10
+	msr	s3_6_c15_c10_6, x11	/* ELR_GL1 = Linux vector */
+	msr	s3_6_c15_c10_4, xzr	/* ASPSR_GL1 = 0 (normal EL2) */
+	mrs	x9, currentel
+	mov	x11, #0x3c1		/* DAIF | SPx */
+	orr	x11, x11, x9		/* CurrentEL | DAIF | SPx (0x3c9) */
+	mrs	x9, sctlr_el1
+	tbnz	x9, #23, 1f		/* SPAN == 1 -> leave PAN=0 */
+	orr	x11, x11, #(1 << 22)	/* SPAN == 0 -> set PSTATE.PAN=1 */
+1:
+	msr	s3_6_c15_c10_3, x11	/* SPSR_GL1 */
+
+	ldr	x11, [sp], #16
+	ldp	x9, x10, [sp], #16
+	isb
+	GEXIT
+
+.Labort_halt:
 	wfe
-	b	.Labort_bare
+	b	.Labort_halt
+
+/*
+ * Offset 0x0600: Pre-OS direct call entry for U-Boot EFI_TCG2_PROTOCOL.
+ * Permanently refuses (-EPERM) once SPRR_CONFIG_EL1 is non-zero (OS boot).
+ * Calling convention: int64_t fn(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2)
+ */
+.org GL2_FTPM_PREOS_OFF
+.globl gl2_ftpm_preos_entry
+gl2_ftpm_preos_entry:
+	mrs	x9, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
+	cbnz	x9, .Lpreos_eperm
+
+	/* Switch to private pre-OS stack (slot 0 top) while preserving caller SP & x19..x30 */
+	adrp	x9, gl2_ftpm_code_base
+	movz	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	movk	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	add	x10, x9, x10
+	add	x10, x10, #GL2_FTPM_CPU_STACK_SIZE
+
+	mov	x11, sp
+	mov	sp, x10
+	sub	sp, sp, #144
+	stp	x19, x20, [sp, #0x00]
+	stp	x21, x22, [sp, #0x10]
+	stp	x23, x24, [sp, #0x20]
+	stp	x25, x26, [sp, #0x30]
+	stp	x27, x28, [sp, #0x40]
+	stp	x29, x30, [sp, #0x50]
+	stp	x11, x18, [sp, #0x60]	/* preserve caller SP and platform reg x18 (U-Boot gd) */
+	stp	xzr, xzr, [sp, #0x70]
+
+	/* (base_va, op, arg0, arg1, arg2, cpu_slot=1, &out_x1) */
+	add	x6, sp, #0x70
+	mov	x5, #1
+	mov	x4, x3
+	mov	x3, x2
+	mov	x2, x1
+	mov	x1, x0
+	mov	x0, x9
+	bl	gl2_ftpm_dispatch
+
+	ldp	x11, x18, [sp, #0x60]
+	ldp	x29, x30, [sp, #0x50]
+	ldp	x27, x28, [sp, #0x40]
+	ldp	x25, x26, [sp, #0x30]
+	ldp	x23, x24, [sp, #0x20]
+	ldp	x21, x22, [sp, #0x10]
+	ldp	x19, x20, [sp, #0x00]
+	mov	sp, x11
+	ret
+
+.Lpreos_eperm:
+	mov	x0, #-1
+	ret
 
 /*
  * Offset 0x0800: 2 KiB-aligned GL2 vector table for VBAR_GL1.
+ * Each of the 16 vectors preserves caller registers and passes its exact
+ * vector offset (0x000..0x780) in x10 so normal-EL2/EL0 exceptions forward
+ * 1-to-1 to Linux's VBAR_EL1 + vec_off.
  */
+.macro gl2_vec off
+	.balign 0x80
+	msr	daifset, #0xf
+	stp	x9, x10, [sp, #-16]!
+	mov	x10, #\off
+	b	gl2_ftpm_vec_common
+.endm
+
 .org GL2_FTPM_VECTORS_OFF
 .globl gl2_ftpm_vectors
 gl2_ftpm_vectors:
-	.rept 16
-	b	gl2_ftpm_abort
-	.balign 0x80
-	.endr
+	gl2_vec 0x000
+	gl2_vec 0x080
+	gl2_vec 0x100
+	gl2_vec 0x180
+	gl2_vec 0x200
+	gl2_vec 0x280
+	gl2_vec 0x300
+	gl2_vec 0x380
+	gl2_vec 0x400
+	gl2_vec 0x480
+	gl2_vec 0x500
+	gl2_vec 0x580
+	gl2_vec 0x600
+	gl2_vec 0x680
+	gl2_vec 0x700
+	gl2_vec 0x780

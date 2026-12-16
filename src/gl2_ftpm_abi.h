@@ -6,14 +6,18 @@
  * Shared ABI between Aura's resident GL2 fTPM monitor and the Linux
  * tpm_apple_gl2 + aurora-attest drivers.
  *
- * Contiguous 720 KiB (45 x 16 KiB) physical carveout, mapped by Linux into
+ * Contiguous 4816 KiB (301 x 16 KiB) physical carveout, mapped by Linux into
  * one contiguous kernel VA window with per-region hardware SPRR permissions:
  *
- *   [0x00000, 0x10000)  CODE     64 KiB  SPRR slot 0  (G:RX, N:--)
- *   [0x10000, 0x20000)  STATE    64 KiB  SPRR slot 1  (G:RW, N:--)
- *   [0x20000, 0x30000)  RO_VIEW  64 KiB  SPRR slot 8  (G:RW, N:RO)
- *   [0x30000, 0x34000)  MAILBOX  16 KiB  SPRR slot 3  (G:RW, N:RW)
- *   [0x34000, 0xb4000)  STACKS  512 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x00000, 0x10000)   CODE       64 KiB  SPRR slot 0  (G:RX, N:--)
+ *   [0x10000, 0x20000)   STATE      64 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x20000, 0x30000)   RO_VIEW    64 KiB  SPRR slot 8  (G:RW, N:RO)
+ *   [0x30000, 0x34000)   MAILBOX    16 KiB  SPRR slot 3  (G:RW, N:RW)
+ *   [0x34000, 0xb4000)   STACKS    512 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0xb4000, 0x4b4000)  PPL_TABLE   4 MiB  SPRR slot 1  (G:RW, N:--)
+ *
+ * PPL_TABLE stores a 4-bit physical page ownership tag per 16 KiB DRAM page,
+ * covering up to 128 GiB of physical memory inside GL2-private RAM.
  *
  * Per-CPU GL2 stacks are 16 KiB each (32 x 16 KiB = 512 KiB) and are assigned
  * strictly inside GL2 from hardware MPIDR_EL1 affinity (never caller-supplied).
@@ -40,7 +44,10 @@
 #define GL2_FTPM_MBOX_SIZE	_GL2_U(0x04000)
 #define GL2_FTPM_STACKS_OFF	_GL2_U(0x34000)
 #define GL2_FTPM_STACKS_SIZE	_GL2_U(0x80000)
-#define GL2_FTPM_TOTAL_SIZE	_GL2_U(0xb4000)
+#define GL2_PPL_TABLE_OFF	_GL2_U(0xb4000)
+#define GL2_PPL_TABLE_SIZE	_GL2_U(0x400000) /* 4 MiB = 8M x 4-bit entries = 128 GiB */
+#define GL2_PPL_MAX_PAGES	_GL2_U(0x800000)
+#define GL2_FTPM_TOTAL_SIZE	_GL2_U(0x4b4000)
 
 #define GL2_FTPM_MAX_CPUS	_GL2_U(32)
 #define GL2_FTPM_CPU_STACK_SIZE	_GL2_U(0x4000) /* 16 KiB per CPU, 32 * 16 KiB = 512 KiB */
@@ -50,6 +57,7 @@
 #define GL2_FTPM_SETUP_OFF	_GL2_U(0x0000)
 #define GL2_FTPM_ENTRY_OFF	_GL2_U(0x0200)
 #define GL2_FTPM_ABORT_OFF	_GL2_U(0x0400)
+#define GL2_FTPM_PREOS_OFF	_GL2_U(0x0600)
 #define GL2_FTPM_VECTORS_OFF	_GL2_U(0x0800)
 
 /* Offsets inside struct gl2_ftpm_state needed by gl2_ftpm_entry.S */
@@ -58,6 +66,11 @@
 #define GL2_STATE_OFF_CPU_LOCK		_GL2_U(0x0c)
 #define GL2_STATE_OFF_CPU_MPIDR		_GL2_U(0x10)
 
+/* Offsets inside struct gl2_ftpm_ro_view needed by gl2_ftpm_entry.S */
+#define GL2_RO_OFF_TRAP_CNT		_GL2_U(0x6400)
+#define GL2_RO_OFF_TRAP_ESR		_GL2_U(0x6408)
+#define GL2_RO_OFF_TRAP_ELR		_GL2_U(0x6410)
+
 /* Magics */
 #define GL2_FTPM_STATE_MAGIC	0x474c3253U /* "GL2S" */
 #define GL2_FTPM_RO_MAGIC	0x474c3252U /* "GL2R" */
@@ -65,7 +78,7 @@
 #define GL2_FTPM_BLOB_MAGIC	0x474c3242U /* "GL2B" */
 #define GL2_FTPM_QUOTE_MAGIC	0x474c3251U /* "GL2Q" */
 #define GL2_FTPM_ATTEST_MAGIC	0x474c3241U /* "GL2A" */
-#define GL2_FTPM_ABI_VERSION	2U
+#define GL2_FTPM_ABI_VERSION	3U
 
 /* Hardware-backed non-exportable NIST P-256 AK handle exposed to Locality 0 */
 #define GL2_FTPM_AK_HANDLE	0x80000000U
@@ -92,6 +105,79 @@
 #define GL2_FTPM_OP_SEAL		4ULL /* x1 = pcr_mask, x2 = plaintext_len */
 #define GL2_FTPM_OP_UNSEAL		5ULL /* x1 = blob_len */
 #define GL2_FTPM_OP_ATTEST_QUOTE	6ULL /* x1 = flags (must be 0); 32B nonce in cmd_buf */
+#define GL2_FTPM_OP_EXPORT_NVRAM	7ULL /* x1 = 0; 32B SEP wrap key in cmd_buf -> AEAD NVRAM blob */
+#define GL2_FTPM_OP_IMPORT_NVRAM	8ULL /* x1 = blob_len; 32B wrap key + blob in cmd_buf */
+
+/* Open-PPL (GL2 Page-Table & MMIO Monitor) opcodes passed in x0 */
+#define GL2_PPL_OP_INFO			16ULL /* returns caps/flags in x0, counts in x1 */
+#define GL2_PPL_OP_LOCK_GXF		17ULL /* x1 = mask to OR into GXF_CONFIG_EL1; x1_out = readback */
+#define GL2_PPL_OP_LOCK_VMSA		18ULL /* x1 = mask to OR into VMSA_LOCK_EL1; x1_out = readback */
+#define GL2_PPL_OP_SET_TTBR0		19ULL /* x1 = new TTBR0_EL1; x1_out = readback */
+#define GL2_PPL_OP_WRITE_PTE		20ULL /* x1 = entry_va, x2 = new_val, x3 = level */
+#define GL2_PPL_OP_CMPXCHG_PTE		21ULL /* x1 = entry_va, x2 = old_val, x3 = new_val; x1_out = prev */
+#define GL2_PPL_OP_XCHG_PTE		22ULL /* x1 = entry_va, x2 = new_val; x1_out = prev */
+#define GL2_PPL_OP_PT_PROMOTE		23ULL /* x1 = linear_va, x2 = linear_pte_va, x3 = pt_type */
+#define GL2_PPL_OP_PT_DEMOTE		24ULL /* x1 = linear_va, x2 = linear_pte_va */
+#define GL2_PPL_OP_REGISTER_MMIO	25ULL /* x1 = pa_base, x2 = size, x3 = kind | (flags << 16) */
+#define GL2_PPL_OP_SET_ENFORCE		26ULL /* x1 = 1 (monotonic latch) */
+#define GL2_PPL_OP_WRITE_HCR		27ULL /* x1 = new HCR_EL2 (must preserve HCR_E2H) */
+#define GL2_PPL_OP_QUERY_PA		28ULL /* x1 = pa; returns GL2_PPL_TYPE_* or 0x100|kind */
+#define GL2_PPL_OP_PROBE_REG		29ULL /* x1 = reg_id (0..6); x1_out = sysreg value */
+#define GL2_PPL_OP_SET_TTBR1		30ULL /* x1 = new TTBR1_EL1 (ASID-only); x1_out = readback */
+#define GL2_PPL_OP_CLEAR_VMSA		31ULL /* x1 = 0; clears VMSA_LOCK_EL1 if unlocked; x1_out = rb */
+#define GL2_PPL_OP_WRITE_GXF		32ULL /* x1 = exact GXF_CONFIG_EL1 (bit0 must be 1); x1_out = rb */
+#define GL2_PPL_OP_SET_TCR		33ULL /* x1 = clear_mask, x2 = set_val (TG0/T0SZ only); x1_out = rb */
+#define GL2_PPL_OP_SET_SCTLR		34ULL /* x1 = clear_mask, x2 = set_val (EL0/TIDCP/PAC/MTE only); x1_out = rb */
+#define GL2_PPL_OP_SWITCH_MM		35ULL /* x1 = reserved_ttbr0, x2 = new_ttbr0, x3 = tg0 or ~0ULL */
+#define GL2_PPL_OP_DMA_CHECK_PA		36ULL /* x1 = pa, x2 = size; returns 0 or -EPERM */
+#define GL2_PPL_OP_LOAD_STAGE2		37ULL /* x1 = vtcr_el2, x2 = vttbr_el2 */
+#define GL2_PPL_OP_WRITE_HCRX		38ULL /* x1 = hcrx_el2 */
+
+#define GL2_PPL_SWITCH_MM_KEEP_TG0	(~0ULL)
+
+/* 4-bit physical page ownership types stored in PPL_TABLE */
+#define GL2_PPL_TYPE_NORMAL		0U
+#define GL2_PPL_TYPE_PT_L0		1U
+#define GL2_PPL_TYPE_PT_L1		2U
+#define GL2_PPL_TYPE_PT_L2		3U
+#define GL2_PPL_TYPE_PT_L3		4U
+#define GL2_PPL_TYPE_PRIVATE		6U
+#define GL2_PPL_TYPE_RO_VIEW		7U
+#define GL2_PPL_TYPE_MAILBOX		8U
+#define GL2_PPL_TYPE_RESERVED		15U
+
+/* TPM 2.0 SSO object, policy session, and NV storage limits (in STATE) */
+#define GL2_FTPM_MAX_OBJECTS		16U
+#define GL2_FTPM_MAX_SESSIONS		8U
+#define GL2_FTPM_MAX_NV			8U
+#define GL2_FTPM_NV_MAX_DATA		512U
+#define GL2_FTPM_OBJ_PUB_MAX		128U
+#define GL2_FTPM_OBJ_SECRET_MAX		128U
+#define GL2_FTPM_NVRAM_MAGIC		0x474c324eU /* "GL2N" */
+
+/* Protected MMIO classes & flags */
+#define GL2_PPL_MAX_MMIO		96U
+#define GL2_PPL_MMIO_KIND_DART		1U
+#define GL2_PPL_MMIO_KIND_SART		2U
+#define GL2_PPL_MMIO_KIND_SEP		3U
+#define GL2_PPL_MMIO_KIND_GPU_UAT	4U
+#define GL2_PPL_MMIO_FLAG_ALLOW_RO	(1U << 0)
+#define GL2_PPL_MMIO_FLAG_DMA_GUARD	(1U << 1)
+
+/* Probe register IDs for GL2_PPL_OP_PROBE_REG */
+#define GL2_PPL_REG_GXF_CONFIG		0ULL
+#define GL2_PPL_REG_VMSA_LOCK		1ULL
+#define GL2_PPL_REG_SPRR_CONFIG		2ULL
+#define GL2_PPL_REG_TTBR0		3ULL
+#define GL2_PPL_REG_TTBR1		4ULL
+#define GL2_PPL_REG_HCR_EL2		5ULL
+#define GL2_PPL_REG_SPR_LOCKDOWN	6ULL
+
+/* GL2_PPL_OP_INFO feature/state flags returned in x0 */
+#define GL2_PPL_CAP_PRESENT		(1ULL << 0)
+#define GL2_PPL_CAP_ENFORCING		(1ULL << 1)
+#define GL2_PPL_CAP_GXF_LOCKED		(1ULL << 2)
+#define GL2_PPL_CAP_VMSA_LOCKED		(1ULL << 3)
 
 /* Event types */
 #define GL2_FTPM_EV_AURA_CODE	1U
@@ -138,6 +224,89 @@ struct gl2_ftpm_ro_view {
 	uint8_t pcrs[GL2_FTPM_PCR_COUNT][GL2_FTPM_SHA256_SIZE];
 	struct gl2_ftpm_event log[GL2_FTPM_MAX_EVENTS];
 	uint8_t tcg_log[GL2_FTPM_TCG_LOG_CAP]; /* Standard TCG 2.0 Crypto-Agile event log */
+	/* Open-PPL live telemetry (updated by GL2, read-only to EL2) */
+	uint32_t ppl_enforcing;
+	uint32_t ppl_pt_pages;
+	uint32_t ppl_mmio_count;
+	uint32_t ppl_gxf_locked;
+	uint32_t ppl_vmsa_locked;
+	uint32_t ppl_reserved0;
+	uint64_t ppl_dram_base;
+	uint64_t ppl_dram_size;
+	uint64_t ppl_pte_writes;
+	uint64_t ppl_pte_rejected;
+	uint64_t ppl_gxf_config;
+	uint64_t ppl_vmsa_lock;
+	uint64_t ppl_trap_count;
+	uint64_t ppl_last_trap_esr;
+	uint64_t ppl_last_trap_elr;
+};
+
+struct gl2_ppl_mmio_range {
+	uint64_t base;
+	uint64_t size;
+	uint32_t kind;
+	uint32_t flags;
+};
+
+struct gl2_ppl_state {
+	uint32_t rwlock;		/* bit 31 = writer, bits 30:0 = readers */
+	uint32_t enforcing;		/* 0 = bringup/audit, 1 = monotonic enforcing */
+	uint32_t gxf_locked;
+	uint32_t vmsa_locked;
+	uint32_t mmio_count;
+	uint32_t pt_pages;
+	uint64_t dram_base;
+	uint64_t dram_size;
+	uint64_t max_pages;
+	uint64_t carveout_pa;
+	uint64_t carveout_size;
+	uint64_t gxf_lock_val;
+	uint64_t vmsa_lock_val;
+	uint8_t cpu_lock_mode[GL2_FTPM_MAX_CPUS]; /* 0=none, 1=read, 2=write */
+	struct gl2_ppl_mmio_range mmio[GL2_PPL_MAX_MMIO];
+};
+
+struct gl2_ftpm_obj {
+	uint32_t handle;
+	uint32_t parent_handle;
+	uint32_t attrs;
+	uint16_t type;
+	uint16_t pub_len;
+	uint16_t secret_len;
+	uint16_t auth_len;
+	uint8_t auth_policy[GL2_FTPM_SHA256_SIZE];
+	uint8_t auth_value[GL2_FTPM_SHA256_SIZE];
+	uint8_t priv[32];
+	uint8_t pub_x[32];
+	uint8_t pub_y[32];
+	uint8_t secret[GL2_FTPM_OBJ_SECRET_MAX];
+	uint8_t name[GL2_FTPM_AK_NAME_LEN];
+	uint8_t pad[2];
+	uint8_t pub_blob[GL2_FTPM_OBJ_PUB_MAX];
+};
+
+struct gl2_ftpm_session {
+	uint32_t handle;
+	uint8_t active;
+	uint8_t type; /* 0x01 = policy, 0x03 = trial */
+	uint8_t pad[2];
+	uint8_t digest[GL2_FTPM_SHA256_SIZE];
+	uint8_t nonce_tpm[GL2_FTPM_SHA256_SIZE];
+};
+
+struct gl2_ftpm_nv {
+	uint32_t handle;
+	uint32_t attrs;
+	uint16_t data_size;
+	uint16_t auth_len;
+	uint8_t written;
+	uint8_t write_locked;
+	uint8_t read_locked;
+	uint8_t pad;
+	uint8_t auth_policy[GL2_FTPM_SHA256_SIZE];
+	uint8_t auth_value[GL2_FTPM_SHA256_SIZE];
+	uint8_t data[GL2_FTPM_NV_MAX_DATA];
 };
 
 /* Lives in STATE (G:RW, N:--): completely unreadable and unwritable by normal EL2. */
@@ -165,6 +334,12 @@ struct gl2_ftpm_state {
 	uint8_t pcrs[GL2_FTPM_PCR_COUNT][GL2_FTPM_SHA256_SIZE];
 	uint8_t scratch_cmd[GL2_FTPM_MAX_TPM_BUF];
 	uint8_t scratch_resp[GL2_FTPM_MAX_TPM_BUF];
+	struct gl2_ppl_state ppl;
+	uint32_t next_transient_seq;
+	uint32_t nvram_gen;
+	struct gl2_ftpm_obj objects[GL2_FTPM_MAX_OBJECTS];
+	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
+	struct gl2_ftpm_nv nv[GL2_FTPM_MAX_NV];
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */

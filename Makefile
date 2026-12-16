@@ -463,7 +463,7 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-GL2_FTPM_CFLAGS := -Os -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
+GL2_FTPM_CFLAGS := $(if $(filter 1,$(USE_CLANG)),-Oz,-Os) -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
 	-ffreestanding -fno-builtin -fno-stack-protector -mstrict-align -march=armv8.2-a \
 	-mgeneral-regs-only -nostdinc -isystem $(shell $(CC) -print-file-name=include) \
 	-isystem sysinc -Isrc
@@ -473,7 +473,7 @@ build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ppl.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<

@@ -29,6 +29,7 @@
 #include "string.h"
 #include "types.h"
 #include "utils.h"
+#include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
 
@@ -344,6 +345,243 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	return rc;
 }
 
+static u64 fdt_read_cells(const fdt32_t *p, int cells)
+{
+	u64 v = 0;
+
+	for (int i = 0; i < cells; i++)
+		v = (v << 32) | (u64)fdt32_to_cpu(p[i]);
+	return v;
+}
+
+static bool fdt_translate_one(const void *fdt, int parent, int ac, int sc,
+			      u64 addr, u64 size, u64 *out_pa)
+{
+	if (parent <= 0) {
+		*out_pa = addr;
+		return true;
+	}
+
+	int rlen = 0;
+	const fdt32_t *rng = fdt_getprop(fdt, parent, "ranges", &rlen);
+
+	if (!rng)
+		return false;
+	if (rlen == 0) {
+		*out_pa = addr;
+		return true;
+	}
+
+	int pac = fdt_address_cells(fdt, fdt_parent_offset(fdt, parent));
+
+	if (pac < 1 || pac > 2)
+		pac = 2;
+	int stride = (ac + pac + sc) * 4;
+
+	if (stride <= 0)
+		return false;
+	for (int off = 0; off + stride <= rlen; off += stride) {
+		const fdt32_t *e = rng + (off / 4);
+		u64 cbase = fdt_read_cells(e, ac);
+		u64 pbase = fdt_read_cells(e + ac, pac);
+		u64 rsize = fdt_read_cells(e + ac + pac, sc);
+
+		if (addr >= cbase && addr - cbase <= rsize &&
+		    size <= rsize - (addr - cbase)) {
+			*out_pa = pbase + (addr - cbase);
+			return true;
+		}
+	}
+	return false;
+}
+
+static u32 gl2_ftpm_classify_mmio_compat(const char *compat, int len)
+{
+	int pos = 0;
+
+	while (pos < len) {
+		const char *s = compat + pos;
+		size_t slen = strnlen(s, (size_t)(len - pos));
+
+		if (slen >= 5 && strncmp(s, "apple,", 6) == 0) {
+			if (strstr(s, "dart"))
+				return GL2_PPL_MMIO_KIND_DART;
+			if (strstr(s, "sart"))
+				return GL2_PPL_MMIO_KIND_SART;
+			if (strcmp(s, "apple,sep") == 0 || strstr(s, "-sep"))
+				return GL2_PPL_MMIO_KIND_SEP;
+			if (strstr(s, "agx"))
+				return GL2_PPL_MMIO_KIND_GPU_UAT;
+		}
+		pos += (int)slen + 1;
+	}
+	return 0;
+}
+
+static void gl2_ftpm_add_mmio_boot(struct gl2_ftpm_state *st,
+				   struct gl2_ftpm_ro_view *ro,
+				   u64 pa, u64 size, u32 kind)
+{
+	if (!size || pa > UINT64_MAX - size)
+		return;
+
+	u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
+	u64 aligned_pa = pa & ~mask;
+	u64 end = (pa + size + mask) & ~mask;
+
+	if (end <= aligned_pa)
+		return;
+	u64 aligned_sz = end - aligned_pa;
+
+	for (u32 i = 0; i < st->ppl.mmio_count && i < GL2_PPL_MAX_MMIO; i++) {
+		if (st->ppl.mmio[i].base == aligned_pa &&
+		    st->ppl.mmio[i].size == aligned_sz)
+			return;
+	}
+	if (st->ppl.mmio_count >= GL2_PPL_MAX_MMIO)
+		return;
+
+	struct gl2_ppl_mmio_range *r = &st->ppl.mmio[st->ppl.mmio_count++];
+
+	r->base = aligned_pa;
+	r->size = aligned_sz;
+	r->kind = kind;
+	r->flags = GL2_PPL_MMIO_FLAG_DMA_GUARD;
+	ro->ppl_mmio_count = st->ppl.mmio_count;
+}
+
+static void gl2_ftpm_register_fdt_mmio(struct gl2_ftpm_state *st,
+				       struct gl2_ftpm_ro_view *ro,
+				       const void *fdt)
+{
+	int depth = 0;
+	int parents[8] = { 0 };
+
+	for (int node = fdt_next_node(fdt, 0, &depth);
+	     node >= 0 && depth > 0;
+	     node = fdt_next_node(fdt, node, &depth)) {
+		if (depth < 8)
+			parents[depth] = node;
+		if (depth > 3)
+			continue;
+
+		int clen = 0;
+		const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+
+		if (!compat || clen <= 0)
+			continue;
+
+		u32 kind = gl2_ftpm_classify_mmio_compat(compat, clen);
+
+		if (!kind)
+			continue;
+
+		int parent = parents[depth - 1];
+		int ac = fdt_address_cells(fdt, parent);
+		int sc = fdt_size_cells(fdt, parent);
+
+		if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
+			continue;
+
+		int rlen = 0;
+		const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &rlen);
+
+		if (!reg || rlen <= 0)
+			continue;
+
+		int stride = (ac + sc) * 4;
+
+		for (int off = 0; off + stride <= rlen; off += stride) {
+			const fdt32_t *e = reg + (off / 4);
+			u64 addr = fdt_read_cells(e, ac);
+			u64 size = fdt_read_cells(e + ac, sc);
+			u64 pa = 0;
+
+			if (!size)
+				continue;
+			if (!fdt_translate_one(fdt, parent, ac, sc, addr, size, &pa))
+				continue;
+			gl2_ftpm_add_mmio_boot(st, ro, pa, size, kind);
+		}
+	}
+}
+
+static void gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
+			      struct gl2_ftpm_ro_view *ro, const void *fdt,
+			      u64 phys)
+{
+	u64 dram_base = cur_boot_args.phys_base;
+	u64 dram_end = dram_base + (mem_size_actual ? mem_size_actual : cur_boot_args.mem_size);
+
+	/* Union with FDT /memory* ranges so every Linux DRAM page is covered. */
+	int sub;
+
+	fdt_for_each_subnode(sub, fdt, 0) {
+		const char *dtype = fdt_getprop(fdt, sub, "device_type", NULL);
+
+		if (!dtype || strcmp(dtype, "memory") != 0)
+			continue;
+		int rlen = 0;
+		const fdt64_t *reg = fdt_getprop(fdt, sub, "reg", &rlen);
+
+		if (!reg || rlen < 16)
+			continue;
+		for (int i = 0; i + 16 <= rlen; i += 16) {
+			u64 b = fdt64_to_cpu(reg[i / 8]);
+			u64 s = fdt64_to_cpu(reg[i / 8 + 1]);
+
+			if (!s || b > UINT64_MAX - s)
+				continue;
+			if (!dram_base || b < dram_base)
+				dram_base = b;
+			if (b + s > dram_end)
+				dram_end = b + s;
+		}
+	}
+
+	u64 dram_size = (dram_end > dram_base) ? (dram_end - dram_base) : 0;
+	u64 max_pages = (dram_size + GL2_FTPM_PAGE_SIZE - 1ULL) >> 14;
+
+	if (max_pages > GL2_PPL_MAX_PAGES)
+		max_pages = GL2_PPL_MAX_PAGES;
+
+	st->ppl.dram_base = dram_base;
+	st->ppl.dram_size = dram_size;
+	st->ppl.max_pages = max_pages;
+	st->ppl.carveout_pa = phys;
+	st->ppl.carveout_size = GL2_FTPM_TOTAL_SIZE;
+	ro->ppl_dram_base = dram_base;
+	ro->ppl_dram_size = dram_size;
+
+	/* Pre-populate PPL_TABLE entries for the GL2 monitor carveout itself. */
+	u8 *tbl = base + GL2_PPL_TABLE_OFF;
+
+	for (u64 off = 0; off < GL2_FTPM_TOTAL_SIZE; off += GL2_FTPM_PAGE_SIZE) {
+		u64 pa = phys + off;
+
+		if (pa < dram_base || pa - dram_base >= dram_size)
+			continue;
+		u64 idx = (pa - dram_base) >> 14;
+
+		if (idx >= max_pages)
+			continue;
+
+		u8 type = GL2_PPL_TYPE_PRIVATE;
+
+		if (off >= GL2_FTPM_RO_OFF && off < GL2_FTPM_RO_OFF + GL2_FTPM_RO_SIZE)
+			type = GL2_PPL_TYPE_RO_VIEW;
+		else if (off >= GL2_FTPM_MBOX_OFF && off < GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE)
+			type = GL2_PPL_TYPE_MAILBOX;
+
+		if (idx & 1ULL)
+			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0x0fU) | (type << 4));
+		else
+			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0xf0U) | type);
+	}
+
+	gl2_ftpm_register_fdt_mmio(st, ro, fdt);
+}
+
 static void gl2_ftpm_init_cpu_slots(struct gl2_ftpm_state *st)
 {
 	/*
@@ -538,14 +776,6 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		return -1;
 	}
 
-	u8 blob_hash[GL2_FTPM_SHA256_SIZE];
-
-	ftpm_sha256_once(gl2_ftpm_blob_start, blob_size, blob_hash);
-	if (memcmp(blob_hash, gl2_ftpm_blob_sha256, sizeof(blob_hash)) != 0) {
-		printf("GL2-fTPM: resident blob SHA-256 mismatch (corrupted stage2 tail?)\n");
-		return -1;
-	}
-
 	u8 *base = NULL;
 	u64 phys = 0;
 	u64 ctxr_base = 0, ctxr_size = 0;
@@ -584,6 +814,16 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	memset(base, 0, GL2_FTPM_TOTAL_SIZE);
 	memcpy(base + GL2_FTPM_CODE_OFF, gl2_ftpm_blob_start, blob_size);
 
+	u8 blob_hash[GL2_FTPM_SHA256_SIZE];
+
+	ftpm_sha256_once(base + GL2_FTPM_CODE_OFF, blob_size, blob_hash);
+	if (memcmp(blob_hash, gl2_ftpm_blob_sha256, sizeof(blob_hash)) != 0) {
+		printf("GL2-fTPM: resident blob SHA-256 mismatch after copy (corrupted stage2 tail?)\n");
+		p256_wipe(boot_entropy, sizeof(boot_entropy));
+		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
+		return -1;
+	}
+
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
 
@@ -594,6 +834,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->secboot_enforcing = secboot_enforcing() ? 1U : 0U;
 
 	gl2_ftpm_init_cpu_slots(st);
+	gl2_ftpm_init_ppl(base, st, ro, fdt, phys);
 	gl2_ftpm_tcg_log_init(ro);
 
 	int seed_rc = gl2_ftpm_seed_keys(st, ro, boot_entropy, phys, fdt, kernel);
@@ -612,7 +853,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 	/* PCR 0: Aura resident GL2 fTPM code + Aura build version */
 	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE, TCG_EV_POST_CODE,
-			     gl2_ftpm_blob_start, blob_size, "aura:gl2-ftpm-code");
+			     base + GL2_FTPM_CODE_OFF, blob_size, "aura:gl2-ftpm-code");
 	if (aura_version && aura_version[0])
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER, TCG_EV_S_CRTM_VERSION,
 				     aura_version, strlen(aura_version), "aura:version");
@@ -675,8 +916,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	sysop("dsb sy");
 	ic_ialluis();
 
-	printf("GL2-fTPM: installed at 0x%lx (%u KiB, blob %zu B, mask 0x%x, %u events, tcg_log %u B)\n",
+	printf("GL2-fTPM: installed at 0x%lx (%u KiB, blob %zu B, mask 0x%x, %u events, tcg_log %u B, ppl_mmio %u)\n",
 	       phys, GL2_FTPM_TOTAL_SIZE >> 10, blob_size,
-	       ro->boot_measured_mask, ro->event_count, ro->tcg_log_len);
+	       ro->boot_measured_mask, ro->event_count, ro->tcg_log_len,
+	       ro->ppl_mmio_count);
 	return 0;
 }
