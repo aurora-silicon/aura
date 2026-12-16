@@ -3,7 +3,7 @@
  * Aura Stage 2 boot-time installer for the resident GL2 fTPM monitor.
  * Allocates a 336 KiB 16 KiB-aligned no-map carveout, copies the PIC GL2
  * monitor binary, seeds private keys in STATE, measures boot artifacts into
- * PCRs 0, 1, 4, 8, and 9, publishes /reserved-memory and /aura-gl2-ftpm in
+ * PCRs 0, 1, 4, 7, 8, and 9, publishes /reserved-memory and /aura-gl2-ftpm in
  * the handoff FDT, and cleans caches before Linux takes over.
  */
 
@@ -11,7 +11,9 @@
 
 #include "gl2_ftpm_loader.h"
 #include "gl2_ftpm_abi.h"
-#include "gl2_ftpm_sha256.h"
+#include "gl2_ftpm_ak.h"
+#include "gl2_ftpm_log.h"
+#include "secboot.h"
 #ifdef GL2_PTMON
 #include "boot_options.h"
 #include "gl2_pt_core.h"
@@ -174,7 +176,7 @@ out:
 	return ret;
 }
 
-static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
+static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			       struct gl2_ftpm_ro_view *ro,
 			       const u8 entropy[32],
 			       u64 carveout_pa, const void *fdt,
@@ -210,17 +212,14 @@ static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	ftpm_sha256_final(&ctx, master);
 
 	/* Derive isolated private keys kept strictly in G:RW, N:-- STATE */
-	ftpm_hmac_sha256(master, "AK", 2, st->ak);
 	ftpm_hmac_sha256(master, "SK", 2, st->sk);
 	ftpm_hmac_sha256(master, "DRBG", 4, st->drbg_key);
 
-	/* Publish only a one-way public fingerprint of AK in RO_VIEW */
-	static const char ak_dom[] = "Aurora/GL2-fTPM/AK-ID/v1";
-
-	ftpm_sha256_init(&ctx);
-	ftpm_sha256_update(&ctx, ak_dom, sizeof(ak_dom));
-	ftpm_sha256_update(&ctx, st->ak, sizeof(st->ak));
-	ftpm_sha256_final(&ctx, ro->ak_id);
+	u8 ak_seed[32];
+	ftpm_hmac_sha256(master, "AK-P256", 7, ak_seed);
+	int rc = ftpm_init_ak(st, ro, ak_seed);
+	p256_wipe(ak_seed, sizeof(ak_seed));
+	p256_wipe(&ctx, sizeof(ctx));
 
 	st->boot_epoch = vals[0];
 	ro->boot_epoch = vals[0];
@@ -229,6 +228,7 @@ static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 		((volatile u8 *)master)[i] = 0;
 	for (i = 0; i < 12; i++)
 		((volatile u64 *)vals)[i] = 0;
+	return rc;
 }
 
 static void gl2_ftpm_boot_extend(struct gl2_ftpm_state *st,
@@ -962,11 +962,18 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
 
-	gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
+	int key_rc = gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
 	for (int i = 0; i < 32; i++)
 		((volatile u8 *)entropy)[i] = 0;
 
+	if (key_rc) {
+		p256_wipe(st, sizeof(*st));
+		printf("GL2-fTPM: could not initialize attestation key\n");
+		return -1;
+	}
+
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
+		p256_wipe(st, sizeof(*st));
 		printf("GL2-fTPM: failed to publish DT nodes\n");
 		return -1;
 	}
@@ -1067,6 +1074,14 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		}
 	}
 
+	/* PCR 7 records this stage's policy, independently of earlier stages. */
+#if defined(SECBOOT_AUDIT) || defined(SECBOOT_ENFORCE)
+	const char *policy = secboot_enforcing() ? "secboot=enforce" : "secboot=audit";
+#else
+	const char *policy = "secboot=off";
+#endif
+	gl2_ftpm_boot_extend(st, ro, 7, GL2_FTPM_EV_SECBOOT, policy, strlen(policy), policy);
+
 	/* PCR 8 & 9: /chosen bootargs and initrd (when booting Linux directly) */
 	int chosen = fdt_path_offset(fdt, "/chosen");
 	if (chosen >= 0) {
@@ -1087,6 +1102,10 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 					     "aura:initrd");
 		}
 	}
+
+	gl2_ftpm_boot_log(ro);
+	ro->attest_version = GL2_FTPM_ATTEST_VERSION;
+	ro->attest_magic = GL2_FTPM_ATTEST_MAGIC;
 
 	dc_cvac_range(base, GL2_FTPM_TOTAL_SIZE);
 	dc_cvac_range(fdt, fdt_totalsize(fdt));

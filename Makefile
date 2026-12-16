@@ -486,7 +486,7 @@ build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
@@ -510,7 +510,7 @@ build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<

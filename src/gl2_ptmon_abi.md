@@ -65,6 +65,43 @@ resident images, the loader and the Linux consumer together. An older client
 must be able to identify an unsupported layout before using v1 offsets.
 Changing the page-table operation version alone cannot signal that change.
 
+### fTPM attestation and boot log
+
+The first 16 KiB of RO_VIEW holds the original PCR mirror, the event array
+and an append-only ABI extension. All offsets here are relative to RO_VIEW.
+At `0x2348`, three little-endian 32-bit fields give the magic `0x474c3241`,
+extension version `1` and boot log length in bytes. Check both magic and
+version before use. The TCG log starts at `0x2354` and holds up to 6144 bytes.
+An older image leaves the extension zeroed. The fTPM layout version stays 1.
+
+The loader serializes the boot events after measuring the selected image,
+requested mode and any fallback. PCR 7 measures the ASCII Stage 2 policy
+(`secboot=off`, `secboot=audit` or `secboot=enforce`, without a NUL). The log
+begins with a Spec ID Event03 record for SHA-256. Each EV_EVENT_TAG contains
+the Aura event type and up to 36 description bytes. Replay the recorded
+digests. Descriptions label measurements and generally differ from the
+measured bytes. This snapshot ends at Stage 2, so prefer a complete EFI log
+when available. Runtime PCR extensions still update the live PCR mirror.
+
+For a quote, serialize access to the shared mailbox, put a nonzero 32-byte
+challenge in `cmd_buf` and invoke opcode 6 with zero flags. Opcode 3 is
+retired. The 348-byte reply contains the same magic and version followed by
+a 32-byte binding digest, 91-byte DER SubjectPublicKeyInfo, 145-byte
+TPMS_ATTEST and 72-byte TPMT_SIGNATURE, with no padding. The TPM structures
+are big-endian. The attestation key at handle `0x80000000` is regenerated on
+each boot. Its SPKI SHA-256 is the public `ak_id`. ReadPublic and the quote
+derive the key name from the same TPMT_PUBLIC encoding.
+
+The quote signs the challenge and the SHA-256 composite of PCRs 0–7, 9–12
+and 14. The binding is SHA-256 over the NUL-terminated ASCII domain
+`Aurora/EL2/AK-Binding/v1`, challenge, SPKI hash and PCR composite, in that
+order. Verify the signature, challenge, selected PCRs, key name and binding
+independently. This interface supplies no device certificate or proof of SEP
+endorsement. The clock is boot-relative and its safe bit is clear.
+
+Run `sh tests/run-gl2-ftpm.sh` with Python cryptography installed to exercise
+the mailbox, signature verification and log replay.
+
 ### Bring-up lifecycle (`GL2_PT_MODE_REGS`)
 
 1. **Discovery:** Read `/firmware/gl2-ptmon` (`compatible = "aurora,gl2-ptmon-v1"`,

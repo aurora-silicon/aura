@@ -64,16 +64,20 @@ gl2_ftpm_code_base:
 
 /*
  * Offset 0x0000: One-shot per-CPU GL2 initialization entry.
- *   x0 = top of this CPU's GL2 stack slot: a multiple of
+ *   x0 = ptmon only: top of this CPU's GL2 stack slot, a multiple of
  *        GL2_FTPM_CPU_STACK_SIZE inside (CODE + STACKS_OFF, CODE + TOTAL_SIZE]
  *   x1 = if nonzero, lock SPRR_CONFIG (LOCK_CONFIG | LOCK_KERNEL_PERM)
  */
 .globl gl2_ftpm_setup
 gl2_ftpm_setup:
+#ifndef GL2_PTMON_BLOB
+	msr	daifset, #0xf
+#endif
 	adrp	x9, gl2_ftpm_code_base
 	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
 	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
 	add	x10, x9, x10
+#ifdef GL2_PTMON_BLOB
 	movz	x11, #(GL2_FTPM_TOTAL_SIZE >> 16), lsl #16
 	movk	x11, #(GL2_FTPM_TOTAL_SIZE & 0xffff)
 	add	x11, x9, x11
@@ -88,7 +92,6 @@ gl2_ftpm_setup:
 
 	mov	sp, x0
 
-#ifdef GL2_PTMON_BLOB
 	/* Register the slot immediately below the stack top in pt->setup_cpu_mask */
 	sub	x12, x0, x10
 	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
@@ -104,6 +107,42 @@ gl2_ftpm_setup:
 	orr	w15, w15, w13
 	stlxr	w12, w15, [x14]
 	cbnz	w12, .Lsetup_reg_loop
+#else
+	/*
+	 * The standalone fTPM has no Linux CPU-ID dependency. Claim a private
+	 * stack by Aff3:Aff2:Aff1:Aff0, including on multi-die systems. Slots
+	 * start at zero and are never recycled. Repeated setup therefore finds
+	 * the same slot before the first empty entry, even after sleep.
+	 */
+	mrs	x12, mpidr_el1
+	and	x13, x12, #0xffffff
+	ubfx	x12, x12, #32, #8
+	orr	x12, x13, x12, lsl #32
+	orr	x12, x12, #(1 << 31)	/* occupied, even for affinity zero */
+	add	x11, x9, #GL2_FTPM_STATE_OFF
+	add	x11, x11, #GL2_FTPM_CPU_MAP_OFF
+	mov	x13, #0
+.Lslot_retry:
+	ldaxr	x14, [x11]
+	cmp	x14, x12
+	b.eq	.Lslot_found
+	cbnz	x14, .Lslot_next
+	stlxr	w14, x12, [x11]
+	cbnz	w14, .Lslot_retry
+	b	.Lslot_found
+.Lslot_next:
+	add	x11, x11, #8
+	add	x13, x13, #1
+	cmp	x13, #GL2_FTPM_MAX_CPUS
+	b.lo	.Lslot_retry
+	clrex
+	mov	x0, #-34		/* -ERANGE */
+	b	.Lslot_exit
+.Lslot_found:
+	clrex
+	add	x13, x13, #1
+	add	x10, x10, x13, lsl #GL2_FTPM_CPU_STACK_SHIFT
+	mov	sp, x10
 #endif
 
 	/* Point VBAR_GL1, GXF_ABORT_EL1, and GXF_ENTER_EL1 at fixed GL2 handlers */
@@ -150,12 +189,17 @@ gl2_ftpm_setup:
 1:
 	isb
 	mov	x0, #0
+.Lslot_exit:
 	mov	x9, xzr
 	mov	x10, xzr
 	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
 #endif
 	GEXIT
 
+#ifdef GL2_PTMON_BLOB
 .Lsetup_bad:
 	mov	x0, #-22		/* -EINVAL */
 	mov	x9, xzr
@@ -163,7 +207,6 @@ gl2_ftpm_setup:
 	mov	x11, xzr
 	GEXIT
 
-#ifdef GL2_PTMON_BLOB
 /*
  * Offset 0x0100: Fixed GL2 opcode switchboard (sole GXF_ENTER_EL1 target).
  *   x0 = opcode (GL2_FTPM_OP_* / GL2_PT_OP_*)
@@ -211,6 +254,7 @@ gl2_ftpm_reset_entry:
 .org GL2_FTPM_ENTRY_OFF
 .globl gl2_ftpm_entry
 gl2_ftpm_entry:
+	msr	daifset, #0xf
 	stp	x29, x30, [sp, #-16]!
 	stp	x27, x28, [sp, #-16]!
 	stp	x25, x26, [sp, #-16]!
