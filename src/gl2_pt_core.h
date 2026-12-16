@@ -350,6 +350,7 @@ struct gl2_pt_host_ops {
 	void (*write_sprr_el0)(uint64_t sprr_perm_el0, void *opaque);
 	void (*s2_tlbi)(uint64_t vttbr, uint64_t tlbi_op,
 			uint64_t arg0, uint64_t arg1, void *opaque);
+	void (*s2_tlbi_vtcr)(uint64_t vtcr, void *opaque);
 	uint64_t (*at_exec)(const struct gl2_pt_at_req *req, void *opaque);
 };
 #endif
@@ -387,6 +388,7 @@ struct gl2_pt_cpu_state {
 	uint8_t active_user_root_level;  /* Level of active user root */
 	uint8_t active_user_t0sz;       /* Active TCR_EL1.T0SZ */
 	uint8_t active_s2_root_pages;   /* Concatenated Stage-2 root pages (0 or 1..16) */
+	uint8_t sleep_disabled_dcache;  /* 1 if PREPARE_SLEEP cleared SCTLR_EL1.C */
 	uint64_t adopt_root_pa;
 	uint64_t adopt_typed_count;
 	uint64_t adopt_leaves_done;
@@ -590,9 +592,9 @@ int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t target_cpu_id, uint64_t req_pa,
 			     uint64_t flags);
 int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
-				uint64_t flags,
-				uint64_t *caller_ttbr0_slot,
-				uint64_t *caller_tcr_slot);
+				uint64_t flags, uint64_t *caller_ttbr0_slot,
+				uint64_t *caller_tcr_slot,
+				const void *stack_base, size_t stack_size);
 int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t flags);
 int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,

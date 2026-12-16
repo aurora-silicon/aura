@@ -1550,7 +1550,10 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				res.rc = gl2_pt_prepare_sleep_ex(
 					pt, cpu_id, arg0,
 					(pt->mon_ttbr0 != 0) ? &caller_ctx[0] : NULL,
-					(pt->mon_ttbr0 != 0) ? &caller_ctx[1] : NULL);
+					(pt->mon_ttbr0 != 0) ? &caller_ctx[1] : NULL,
+					(const void *)(base + GL2_FTPM_STACKS_OFF +
+						       (uintptr_t)cpu_id * GL2_FTPM_CPU_STACK_SIZE),
+					GL2_FTPM_CPU_STACK_SIZE);
 			break;
 
 		case GL2_PT_OP_SET_USER_PERM:

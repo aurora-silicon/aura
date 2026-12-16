@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.8)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.9)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -150,7 +150,7 @@ the mailbox, signature verification and log replay.
    final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
    6 and transitions the CPU to `REARMED`.
 
-### Complete opcode table (ABI v1.8, `0x0100..0x011E`)
+### Complete opcode table (ABI v1.9, `0x0100..0x011E`)
 
 Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
 be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
@@ -182,9 +182,9 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x0111` | `SET_STAGE2` | `x1 = s2_root_pa` (`0` = clear), `x2 = vttbr_meta`, `x3 = vtcr_el2` | `x0 = 0`, `x1 = 0` | Validates `vttbr_meta` and `vtcr_el2` (`TG0=16K, DS=0, SL2=0, PS<=48b`, concatenated `N` in `{1,2,4,8,16}`); accepts **any** `N * 16 KiB`-aligned `s2_root_pa` | Same, plus pins all `N` contiguous typed `S2_PT` root pages matching `VTCR.SL0` |
 | `0x0112` | `ENTER_GUEST_CTX` | `x1 = s2_root_pa` (`0` = reuse), `x2 = vttbr_meta`, `x3 = vtcr`, `x4 = hcr`, `x5 = hcrx` | `x0 = 0`, `x1 = 0` | Structural checks on `hcr` (guest class), `hcrx`, `vtcr`, `vttbr_meta`; accepts **any** aligned `s2_root_pa`; writes `VTCR`/`VTTBR`/`HCRX`/`HCR` | Same, plus pins typed `S2_PT` root |
 | `0x0113` | `LEAVE_GUEST_CTX` | `x1 = flags` (`BIT(0)` unpin S2, `BIT(1)` skip HCRX) | `x0 = 0`, `x1 = 0` | Restores `host_hcrx_el2` (unless `SKIP_HCRX`) and `host_hcr_el2`; clears `VTTBR_EL2` if `UNPIN_S2` | Same, plus unpins `S2_PT` root |
-| `0x0114` | `STAGE2_TLBI` | `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op (0..5)`, `x4 = arg0`, `x5 = arg1` | `x0 = 0`, `x1 = 0` | Validates `tlbi_op`/`args`/`vttbr_meta`; accepts **any** aligned `s2_root_pa`; runs `TGE=0` TLBI in GL2 and restores `host_hcr_el2`/`VTTBR_EL2` | Same, plus pins typed `S2_PT` root |
+| `0x0114` | `STAGE2_TLBI` | `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op [| HAS_VTCR | (vtcr32 << 32)]`, `x4 = arg0`, `x5 = arg1` | `x0 = 0`, `x1 = 0` | Validates `tlbi_op`/`args`/`vttbr_meta` (and optional `VTCR_EL2[31:0]` when `HAS_VTCR` set); accepts aligned `s2_root_pa`; runs `TGE=0` TLBI in GL2 and restores `host_hcr_el2`/`VTTBR_EL2`/`VTCR_EL2` | Same, plus pins all validated `S2_PT` root pages |
 | `0x0115` | `SET_CPU_START` | `x1 = target_cpu` (dense FDT logical slot), `x2 = req_pa`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Copies 64-byte `gl2_pt_cpu_start_req` via `mon_ttbr0`; validates `kernel_root_pa`, `mair`, `tcr` (`EPD0=1` + one-way policy), `sctlr` (one-way policy), `vbar` (2 KiB aligned), `entry_va` (4 B aligned, non-zero); **skips** `KERNEL_EXEC` walk; cleans to PoC + `sev` | Same (refusing `HD`), plus refuses `MONITOR` `req_pa` and walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
-| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = (host_sctlr with latched one-way bits) & ~C`, `VTTBR = 0`, sets `TCR.EPD0 = 1` (with baseline 16 KiB `TG0`/`T0SZ`), clears `TTBR0 = 0`, flushes local TLB, transitions CPU to `PARKED_SLEEP` (GXF stays locked; latched one-way state retained) | Same, and drops active `USER` and `S2_PT` root pins only after walks are disabled and local TLB is flushed |
+| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0 \| DISABLE_DCACHE \| ABORT)` | `x0 = 0`, `x1 = 0` | Clears `VTTBR = 0`, sets `TCR.EPD0 = 1` (baseline 16 KiB `TG0`/`T0SZ`), clears `TTBR0 = 0`, flushes local TLB, transitions to `PARKED_SLEEP` (keeping `SCTLR.C = 1` unless `DISABLE_DCACHE` is set, which cleans-and-invalidates the GL2 stack + CPU state to PoC first); `ABORT` returns `PARKED_SLEEP -> REARMED` with `EPD0 = 1`/`TTBR0 = 0` and restores `SCTLR.C` if cleared | Same, and drops active `USER` and `S2_PT` root pins only after walks are disabled and local TLB is flushed |
 | `0x0117`..`0x0118` | `DEV_TLBI` / `_BATCH` | *(reserved)* | `x0 = -38` (`ENOSYS`) | Reserved for planned DART Gen3 TLBI | Reserved |
 | `0x0119` | `SET_USER_PERM` | `x1 = sprr_perm_el0` | `x0 = 0`, `x1 = 0` | Enforces kernel slots `0..3, 8, 10, 11` (`0x0000FF0F0000FFFF`) stay `0` and slot 9 is `0` or `9` (EL0 execute-only when EL1 slot 9 is `0`); writes `SPRR_PERM_EL0` | Identical |
 | `0x011A` | `WRITE_RANGE` | `x1..x5` | `x0 = -95` (`REGS`) / `0`, `x1 = acc/fail` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Compact range SET/CLEAR/CHPROT |
@@ -712,24 +712,46 @@ memory, never writable by the kernel):
    The boot CPU's `SET_CPU_START` caller can poll `diag->cpu_reset[target_cpu]`
    and read `crash_record` to diagnose the failure without resetting the host.
 
-#### Sleep / power-down entry (`GL2_PT_OP_PREPARE_SLEEP`)
+#### Sleep / power-down entry and abort recovery (`GL2_PT_OP_PREPARE_SLEEP`)
 Before powering off a core or entering deep sleep:
 1. The CPU must leave any guest context (`GL2_PT_OP_LEAVE_GUEST_CTX`) and
    register its wake target via `GL2_PT_OP_SET_CPU_START`.
-2. The CPU calls `GL2_PT_OP_PREPARE_SLEEP(0)`. The monitor:
-   * Writes `SCTLR_EL1 = ((pt->host_sctlr_el1 | latched_set) & ~latched_clr) & ~SCTLR_C`
-     (disabling the data cache while preserving latched one-way bits such as
-     `SPAN == 0`, so the kernel can execute its final cache clean/invalidate
-     and `wfi` without writing `SCTLR_EL1` directly).
-   * Clears `VTTBR_EL2 = 0` and unpins any active `USER` and `S2_PT` roots on
-     this CPU.
-   * Transitions `cpu_state` to `GL2_PT_CPU_PARKED_SLEEP` and clears `cpu_id`
-     from `armed_cpu_mask`, while **retaining** the CPU's latched one-way
-     `TCR_EL1`/`SCTLR_EL1` state so wake cannot revert them.
+2. The CPU calls `GL2_PT_OP_PREPARE_SLEEP(flags)` (`0` or
+   `GL2_PT_SLEEP_F_DISABLE_DCACHE = BIT(0)`). The monitor:
+   * Clears `VTTBR_EL2 = 0`, disables `TTBR0` walks (`EPD0 = 1`, `TTBR0_EL1 = 0`),
+     and unpins any active `USER` and `S2_PT` roots (including all concatenated
+     Stage-2 root pages) on this CPU.
+   * Transitions `cpu_state` to `GL2_PT_CPU_PARKED_SLEEP`, clears `cpu_id`
+     from `armed_cpu_mask`, retains the CPU's latched one-way `TCR_EL1` /
+     `SCTLR_EL1` state, and cleans the per-CPU monitor state to PoC so a
+     subsequent MMU-off wake observes coherent DRAM.
+   * By default (`flags == 0`), **keeps `SCTLR_EL1.C == 1`** so platforms that
+     clean caches and execute final `wfi` with D-cache enabled never expose the
+     GL2 return epilogue to `C == 0` cache bypasses. When
+     `GL2_PT_SLEEP_F_DISABLE_DCACHE` is explicitly requested, the monitor
+     cleans-and-invalidates the CPU's GL2 stack slot and monitor state to PoC
+     first, then writes `SCTLR_EL1 = ((host_sctlr | latched_set) & ~latched_clr) & ~SCTLR_C`.
    * **Leaves `GXF_CONFIG_EL1` locked** so nothing can alter translation
      control on the way down to `wfi`/power-off; hardware reset clears
      `GXF_CONFIG_EL1` only upon actual power-off, and wake returns through the
      bootloader reset vector above.
+3. **Aborted suspend (`GL2_PT_SLEEP_F_ABORT = BIT(1)`):** If suspend is aborted
+   after `PREPARE_SLEEP` without the core losing power, the CPU calls
+   `GL2_PT_OP_PREPARE_SLEEP(GL2_PT_SLEEP_F_ABORT)`. The monitor transitions
+   `PARKED_SLEEP -> REARMED`, restores `SCTLR_EL1.C = 1` if `DISABLE_DCACHE`
+   had cleared it, clears `start_req_valid = 0` so no stale wake request
+   lingers, and re-adds `cpu_id` to `armed_cpu_mask` (with `EPD0 = 1` /
+   `TTBR0 = 0` until the caller restores its user address space).
+4. **Reset consumption and wake-before-sleep race:** Each reset/wake through
+   `gl2_ftpm_reset_entry` consumes `start_req_valid = 0` after validation so
+   subsequent wakes always require a fresh `SET_CPU_START`. Because
+   `gl2_ftpm_reset_entry` is reachable only after a hardware reset clears the
+   locked GXF state, if a CPU resets with a freshly registered
+   `start_req_valid == 1` before `PREPARE_SLEEP` completed (still `ARMED` or
+   `REARMED`), the reset handler unpins any leftover user and Stage-2 roots,
+   clears `in_guest_ctx`, consumes `start_req_valid`, and transitions to
+   `REARMED`. Reset entry without a registered start request is always refused
+   (`-EBUSY` if armed, `-EIO` otherwise).
 
 #### Reset-vector protection and boot-time loader memory layout
 
@@ -1193,7 +1215,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010008` for v1.8; backwards-compatible with v1.4–v1.7 callers), `x1 = feature_flags`
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010009` for v1.9; backwards-compatible with v1.4–v1.8 callers), `x1 = feature_flags`
   (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
   `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
   `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
@@ -1404,15 +1426,21 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 
 ### `0x0114` — `GL2_PT_OP_STAGE2_TLBI`
 * **Arguments:** `x1 = s2_root_pa` (required except for `CPU_CTX`, where `0` is
-  allowed), `x2 = vttbr_meta`, `x3 = tlbi_op`, `x4 = arg0`, `x5 = arg1`
+  allowed), `x2 = vttbr_meta`, `x3 = tlbi_op [| GL2_PT_S2_TLBI_OP_HAS_VTCR | (vtcr_el2[31:0] << 32)]`,
+  `x4 = arg0`, `x5 = arg1`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
 * **Semantics:** Combined Stage-2 context switch + monitor-internal `TGE=0`
   TLB maintenance window + restore in a single call (covers all 6 KVM
-  `tlb_exec` sequences). Temporarily installs `VTTBR_EL2` (when `s2_root_pa != 0`)
-  and clears `HCR_EL2.TGE` strictly inside GL2, executes the requested
-  operation, and unconditionally restores `host_hcr_el2` and `VTTBR_EL2` + `isb`
-  before returning:
+  `tlb_exec` sequences). When `GL2_PT_S2_TLBI_OP_HAS_VTCR` (bit 31 of `x3`,
+  added in ABI v1.9) is set, `x3[63:32]` carries `VTCR_EL2[31:0]` (validated
+  via the same 16 KiB `VTCR_EL2` rules, pinning all `N` concatenated Stage-2
+  root pages in `FULL` mode and temporarily installing `VTCR_EL2` around the
+  TLBI so cross-VM or post-wake maintenance never runs with stale `VS`/`TG0`
+  geometry). Temporarily installs `VTCR_EL2` (if `HAS_VTCR`), `VTTBR_EL2`
+  (when `s2_root_pa != 0`), and clears `HCR_EL2.TGE` strictly inside GL2,
+  executes the requested operation, and unconditionally restores `host_hcr_el2`,
+  `VTTBR_EL2`, and `VTCR_EL2` + `isb` before returning:
   * `GL2_PT_S2_TLBI_VMALLS12` (`0`, `arg0 = 0, arg1 = 0`): `tlbi vmalls12e1is`.
   * `GL2_PT_S2_TLBI_IPA` (`1`, `arg0 = IPA[55:12]`, `arg1 = flags`):
     `tlbi ipas2e1is`/`ipas2le1is` + guest `tlbi vmalle1is` (unless `F_SKIP_S1`).
@@ -1452,21 +1480,34 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   failure (`status & GL2_PT_RESET_ST_FAILED`, with full details in `RO_VIEW + 0x8000`).
 
 ### `0x0116` — `GL2_PT_OP_PREPARE_SLEEP`
-* **Arguments:** `x1 = flags` (`0`), `x2..x5 = 0`
+* **Arguments:** `x1 = flags` (`0`, `GL2_PT_SLEEP_F_DISABLE_DCACHE = BIT(0)`,
+  or `GL2_PT_SLEEP_F_ABORT = BIT(1)`), `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
-* **Preconditions:** `active`, `host_baseline_captured`, calling CPU is armed
-  (`-EPERM`), and `!in_guest_ctx` (`-EBUSY`).
-* **Semantics:** Writes `SCTLR_EL1 = ((host_sctlr_el1 | latched_set) & ~latched_clr) & ~SCTLR_C`
-  (disables data cache while preserving latched one-way bits for the kernel's
-  final cache clean and `wfi`), clears `VTTBR_EL2 = 0` (with `isb`), sets
-  `TCR_EL1.EPD0 = 1` (resetting `TG0`/`T0SZ` to the 16 KiB host baseline),
-  clears `TTBR0_EL1 = 0`, issues a local EL2&0 TLB invalidation, and only then
-  unpins active `USER` and `S2_PT` roots on this CPU. Transitions `cpu_state`
-  to `GL2_PT_CPU_PARKED_SLEEP` (retaining latched one-way state) and leaves
-  `GXF_CONFIG_EL1` locked (§3.3). Callers must run strictly from upper-half
-  kernel text (`TTBR1_EL1`) after `PREPARE_SLEEP` returns, and if sleep does
-  not power the CPU down, must re-arm and reinstall a user root before using
-  lower-half addresses.
+* **Preconditions:**
+  * Sleep entry (`0` or `DISABLE_DCACHE`): `active`, `host_baseline_captured`,
+    calling CPU is armed (`-EPERM`), and `!in_guest_ctx` (`-EBUSY`).
+  * Sleep abort (`ABORT`, mutually exclusive with `DISABLE_DCACHE`): `active`,
+    `host_baseline_captured`, calling CPU is `PARKED_SLEEP` (`-EPERM` otherwise).
+* **Semantics:**
+  * Sleep entry clears `VTTBR_EL2 = 0` (`isb`), sets `TCR_EL1.EPD0 = 1`
+    (resetting `TG0`/`T0SZ` to the 16 KiB host baseline), clears
+    `TTBR0_EL1 = 0`, issues a local EL2&0 TLB invalidation, and only then
+    unpins active `USER` and `S2_PT` roots (including all concatenated
+    Stage-2 root pages), transitions `cpu_state` to `GL2_PT_CPU_PARKED_SLEEP`
+    (retaining latched one-way state), cleans per-CPU monitor state to PoC,
+    and leaves `GXF_CONFIG_EL1` locked. With `flags == 0`, `SCTLR_EL1.C`
+    remains `1`. With `GL2_PT_SLEEP_F_DISABLE_DCACHE`, the monitor
+    cleans-and-invalidates the CPU's GL2 stack slot and state to PoC before
+    writing `SCTLR_EL1 = ((host_sctlr_el1 | latched_set) & ~latched_clr) & ~SCTLR_C`.
+    Callers must execute strictly from upper-half kernel text (`TTBR1_EL1`)
+    after `PREPARE_SLEEP` returns.
+  * Sleep abort (`GL2_PT_SLEEP_F_ABORT`) restores `SCTLR_EL1.C = 1` if
+    `DISABLE_DCACHE` had cleared it, clears `start_req_valid = 0`, enforces
+    the lower-half disabled state (`VTTBR = 0`, `EPD0 = 1`, 16 KiB baseline
+    `TG0`/`T0SZ`, `TTBR0 = 0`, `pinned_user_root_granule = 16K`), transitions
+    `PARKED_SLEEP -> REARMED`, re-sets `cpu_id` in `armed_cpu_mask`, and
+    cleans per-CPU state to PoC. The caller must install a user root via
+    `SWITCH_USER_ROOT` before re-enabling lower-half walks.
 
 ### `0x0117` — `GL2_PT_OP_DART_GEN3_TLBI` / `0x0118` — `GL2_PT_OP_DART_GEN3_TLBI_BATCH` *(Specified, Not Yet Built)*
 * **Status:** Reserved opcode numbers (`GL2_PT_OP_DEV_TLBI` / `GL2_PT_OP_DEV_TLBI_BATCH`);

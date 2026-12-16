@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(8)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(9)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -76,9 +76,9 @@
 #define GL2_PT_OP_SET_STAGE2		_GL2_PT_ULL(0x0111) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr_el2 */
 #define GL2_PT_OP_ENTER_GUEST_CTX	_GL2_PT_ULL(0x0112) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr, x4=hcr, x5=hcrx */
 #define GL2_PT_OP_LEAVE_GUEST_CTX	_GL2_PT_ULL(0x0113) /* x1=leave_flags (BIT(0)=unpin_s2) */
-#define GL2_PT_OP_STAGE2_TLBI		_GL2_PT_ULL(0x0114) /* x1=s2_root_pa, x2=vttbr_meta, x3=op, x4=arg0, x5=arg1 */
+#define GL2_PT_OP_STAGE2_TLBI		_GL2_PT_ULL(0x0114) /* x1=s2_root_pa, x2=vttbr_meta, x3=op[|HAS_VTCR|vtcr<<32], x4=arg0, x5=arg1 */
 #define GL2_PT_OP_SET_CPU_START		_GL2_PT_ULL(0x0115) /* x1=target_cpu, x2=req_pa, x3=flags */
-#define GL2_PT_OP_PREPARE_SLEEP		_GL2_PT_ULL(0x0116) /* x1=flags (0): SCTLR.C=0, unpin, park CPU */
+#define GL2_PT_OP_PREPARE_SLEEP		_GL2_PT_ULL(0x0116) /* x1=flags (0|DISABLE_DCACHE|ABORT): unpin/park or abort sleep */
 /* Reserved opcodes for planned DMA mediation (all return -ENOSYS in v1.4) */
 #define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: DART Gen3 TLBI (1 entry) */
 #define GL2_PT_OP_DART_GEN3_TLBI	GL2_PT_OP_DEV_TLBI
@@ -279,6 +279,10 @@
 /* GL2_PT_OP_ARM_CPU flags (x1) */
 #define GL2_PT_ARM_REARM		(_GL2_PT_ULL(1) << 0) /* Re-arm from PARKED_SLEEP on wake */
 
+/* GL2_PT_OP_PREPARE_SLEEP flags (x1, ABI v1.9) */
+#define GL2_PT_SLEEP_F_DISABLE_DCACHE	(_GL2_PT_ULL(1) << 0) /* Clean GL2 stack to PoC and clear SCTLR_EL1.C */
+#define GL2_PT_SLEEP_F_ABORT		(_GL2_PT_ULL(1) << 1) /* Abort sleep: PARKED_SLEEP -> REARMED */
+
 /* GL2_PT_OP_LEAVE_GUEST_CTX flags (x1) */
 #define GL2_PT_LEAVE_UNPIN_S2		(_GL2_PT_ULL(1) << 0) /* Clear VTTBR_EL2 and unpin active S2 root */
 #define GL2_PT_LEAVE_SKIP_HCRX		(_GL2_PT_ULL(1) << 1) /* Skip HCRX_EL2 restore (not written on enter) */
@@ -293,6 +297,9 @@
 #define GL2_PT_S2_TLBI_F_LEAF		(_GL2_PT_ULL(1) << 0) /* Use IPAS2LE1IS (leaf only) */
 #define GL2_PT_S2_TLBI_F_SKIP_S1	(_GL2_PT_ULL(1) << 1) /* Skip follow-up guest VMALLE1IS */
 #define GL2_PT_S2_TLBI_MAX_PAGES	_GL2_PT_U(512)
+#define GL2_PT_S2_TLBI_OP_MASK		_GL2_PT_ULL(0xFF)
+#define GL2_PT_S2_TLBI_OP_HAS_VTCR	(_GL2_PT_ULL(1) << 31) /* x3[63:32] carries VTCR_EL2[31:0] (ABI v1.9) */
+#define GL2_PT_S2_TLBI_VTCR_SHIFT	_GL2_PT_U(32)
 
 /* Sub-op selectors passed in x5 for GL2_PT_S2_TLBI_S1E2 (OS-neutral) */
 #define GL2_PT_S1E2_TLBI_VMALLE1IS	_GL2_PT_ULL(0)

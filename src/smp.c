@@ -759,7 +759,19 @@ void smp_s2r_return_to_os(void)
         if ((mrs(MPIDR_EL1) & 0xFFFFFF) != (boot_cpu_mpidr & 0xFFFFFF))
             gl2_ptmon_reset_fail_and_park(5 /* GL2_PT_ABORT_RESET_BAD_MPIDR */,
                                           0, boot_cpu_mpidr & 0xFFFFFF);
+        dockchannel_uart_try_puts("aura: S2R wake (ptmon), resuming the OS");
         smp_s2r_pcie_reinit();
+        if ((chip_id == T6020 || chip_id == T6021) && cpu_features->apple_sysregs_unlocked) {
+            u64 target = (u64)_vectors_start;
+            for (int i = 0; i < MAX_CPUS; i++) {
+                const struct cpu_info *cpu = &cpu_info[i];
+                if (i == boot_cpu_idx || !cpu->valid)
+                    continue;
+                if (!(read64(cpu->impl_reg) & RVBAR_LOCK))
+                    write64(cpu->impl_reg, target);
+            }
+            sysop("dsb sy");
+        }
         gl2_ptmon_reset_wait_and_enter(boot_cpu_idx, true);
     }
 #endif

@@ -56,6 +56,21 @@ static inline void gl2_pt_clean_poc(const void *addr, size_t len)
 #endif
 }
 
+static inline void gl2_pt_clean_inval_poc(const void *addr, size_t len)
+{
+#ifdef GL2_PT_HOST
+	(void)addr;
+	(void)len;
+#else
+	uintptr_t start = (uintptr_t)addr & ~(uintptr_t)63U;
+	uintptr_t end = ((uintptr_t)addr + len + 63U) & ~(uintptr_t)63U;
+
+	for (uintptr_t p = start; p < end; p += 64U)
+		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
 static inline void gl2_pt_tlbi_all(struct gl2_pt_state *pt)
 {
 #ifdef GL2_PT_HOST
@@ -220,15 +235,24 @@ static inline void gl2_pt_write_vtcr(struct gl2_pt_state *pt, uint64_t vtcr)
 }
 
 static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
+			      bool has_vtcr, uint64_t vtcr_el2,
 			      uint64_t tlbi_op, uint64_t arg0, uint64_t arg1)
 {
 #ifdef GL2_PT_HOST
+	if (has_vtcr && pt->host_ops && pt->host_ops->s2_tlbi_vtcr)
+		pt->host_ops->s2_tlbi_vtcr(vtcr_el2, pt->host_opaque);
 	if (pt->host_ops && pt->host_ops->s2_tlbi)
 		pt->host_ops->s2_tlbi(vttbr, tlbi_op, arg0, arg1, pt->host_opaque);
 #else
+	uint64_t saved_vtcr = 0;
 	uint64_t saved_vttbr = 0;
 	uint64_t saved_hcr;
 
+	if (has_vtcr) {
+		__asm__ volatile("mrs %0, vtcr_el2" : "=r"(saved_vtcr));
+		if (saved_vtcr != vtcr_el2)
+			__asm__ volatile("msr vtcr_el2, %0\n\tisb\n\t" :: "r"(vtcr_el2) : "memory");
+	}
 	if (vttbr != 0) {
 		__asm__ volatile("mrs %0, vttbr_el2" : "=r"(saved_vttbr));
 		if (saved_vttbr != vttbr)
@@ -347,6 +371,8 @@ static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
 		__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(saved_hcr) : "memory");
 	if (vttbr != 0 && saved_vttbr != vttbr)
 		__asm__ volatile("msr vttbr_el2, %0\n\tisb\n\t" :: "r"(saved_vttbr) : "memory");
+	if (has_vtcr && saved_vtcr != vtcr_el2)
+		__asm__ volatile("msr vtcr_el2, %0\n\tisb\n\t" :: "r"(saved_vtcr) : "memory");
 	(void)pt;
 #endif
 }
@@ -4920,7 +4946,18 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if ((vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
 
-	switch (tlbi_op) {
+	bool has_vtcr = (tlbi_op & GL2_PT_S2_TLBI_OP_HAS_VTCR) != 0;
+	uint64_t vtcr_el2 = has_vtcr ? (tlbi_op >> GL2_PT_S2_TLBI_VTCR_SHIFT) : 0ULL;
+	uint64_t op = tlbi_op & GL2_PT_S2_TLBI_OP_MASK;
+
+	if (has_vtcr) {
+		if ((tlbi_op & ~0xFFFFFFFF800000FFULL) != 0 || s2_root_pa == 0)
+			return GL2_PT_ERR_INVAL;
+	} else if (tlbi_op != op) {
+		return GL2_PT_ERR_INVAL;
+	}
+
+	switch (op) {
 	case GL2_PT_S2_TLBI_VMALLS12:
 		if (s2_root_pa == 0 || arg0 != 0 || arg1 != 0)
 			return GL2_PT_ERR_INVAL;
@@ -4965,15 +5002,26 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint32_t tlbi_pages = 0;
 
 	if (s2_root_pa != 0) {
-		tlbi_pages = (s2_root_pa == cpu->active_s2_root_pa &&
-			      cpu->active_s2_root_pages > 0) ?
-			     (uint32_t)cpu->active_s2_root_pages : 1U;
+		uint32_t req_level = 0;
+		bool check_level = false;
+
+		if (has_vtcr) {
+			int vrc = gl2_pt_validate_vtcr(vtcr_el2, &req_level, &tlbi_pages);
+
+			if (vrc != GL2_PT_OK)
+				return vrc;
+			check_level = true;
+		} else {
+			tlbi_pages = (s2_root_pa == cpu->active_s2_root_pa &&
+				      cpu->active_s2_root_pages > 0) ?
+				     (uint32_t)cpu->active_s2_root_pages : 1U;
+		}
 		if (gl2_pt_is_regs_mode(pt)) {
 			if (!gl2_pt_s2_root_span_valid(s2_root_pa, tlbi_pages))
 				return GL2_PT_ERR_INVAL;
 		} else {
 			int rc = gl2_pt_pin_s2_root_pages(pt, s2_root_pa, tlbi_pages,
-							  false, 0U);
+							  check_level, req_level);
 
 			if (rc != GL2_PT_OK)
 				return rc;
@@ -4982,7 +5030,7 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 			(s2_root_pa & GL2_PTE_OA_MASK);
 	}
 
-	gl2_pt_do_s2_tlbi(pt, vttbr, tlbi_op, arg0, arg1);
+	gl2_pt_do_s2_tlbi(pt, vttbr, has_vtcr, vtcr_el2, op, arg0, arg1);
 	if (s2_root_pa != 0)
 		gl2_pt_unpin_s2_root_pages(pt, s2_root_pa, tlbi_pages);
 	return GL2_PT_OK;
@@ -5247,20 +5295,84 @@ int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 }
 
 int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
-				uint64_t flags,
-				uint64_t *caller_ttbr0_slot,
-				uint64_t *caller_tcr_slot)
+				uint64_t flags, uint64_t *caller_ttbr0_slot,
+				uint64_t *caller_tcr_slot,
+				const void *stack_base, size_t stack_size)
 {
+	const uint64_t known_flags = GL2_PT_SLEEP_F_DISABLE_DCACHE | GL2_PT_SLEEP_F_ABORT;
 	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
 
 	if (!pt || !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if (!cpu || flags != 0)
+	if (!cpu || (flags & ~known_flags) != 0)
+		return GL2_PT_ERR_INVAL;
+	if ((flags & GL2_PT_SLEEP_F_ABORT) && (flags & GL2_PT_SLEEP_F_DISABLE_DCACHE))
 		return GL2_PT_ERR_INVAL;
 
 	gl2_pt_adopt_lock_acquire(pt, cpu_id);
 
-	if (!gl2_pt_cpu_state_is_armed(__atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE))) {
+	uint32_t cur_state = __atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE);
+
+	if (flags & GL2_PT_SLEEP_F_ABORT) {
+		if (cur_state != GL2_PT_CPU_PARKED_SLEEP) {
+			gl2_pt_adopt_lock_release(pt);
+			return GL2_PT_ERR_PERM;
+		}
+		if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE)) {
+			gl2_pt_adopt_lock_release(pt);
+			return GL2_PT_ERR_IO;
+		}
+		if (cpu->sleep_disabled_dcache) {
+			uint64_t cur_sctlr_latched = __atomic_load_n(&cpu->sctlr_oneway_latched,
+								     __ATOMIC_ACQUIRE);
+			uint64_t resume_sctlr = (pt->host_sctlr_el1 |
+						 (cur_sctlr_latched & pt->sctlr_set_only_mask)) &
+						~(cur_sctlr_latched & pt->sctlr_clr_only_mask);
+
+			gl2_pt_write_sctlr(pt, resume_sctlr);
+			cpu->sleep_disabled_dcache = 0;
+		}
+		__atomic_store_n(&cpu->start_req_valid, 0U, __ATOMIC_RELEASE);
+		/*
+		 * Enforce the sleep-parked lower-half invariant (EPD0=1,
+		 * baseline 16 KiB TG0/T0SZ, TTBR0=0, VTTBR=0) when leaving
+		 * PARKED_SLEEP via ABORT so the CPU cannot resume walking an
+		 * unpinned user root until a subsequent SWITCH_USER_ROOT.
+		 */
+		uint64_t abort_t0sz = pt->host_tcr_el1 & GL2_TCR_T0SZ_MASK;
+
+		gl2_pt_write_vttbr(pt, 0ULL);
+		if (caller_tcr_slot) {
+			*caller_tcr_slot = (*caller_tcr_slot &
+					    ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
+					   GL2_TCR_TG0_16K | abort_t0sz | GL2_TCR_EPD0;
+		} else {
+			uint64_t cur_tcr_latched = __atomic_load_n(&cpu->tcr_oneway_latched,
+								   __ATOMIC_ACQUIRE);
+			uint64_t abort_tcr = (((pt->host_tcr_el1 |
+						(cur_tcr_latched & pt->tcr_set_only_mask)) &
+					       ~(cur_tcr_latched & pt->tcr_clr_only_mask)) &
+					      ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
+					     GL2_TCR_TG0_16K | abort_t0sz | GL2_TCR_EPD0;
+			gl2_pt_write_tcr(pt, abort_tcr);
+		}
+		if (caller_ttbr0_slot)
+			*caller_ttbr0_slot = 0ULL;
+		else
+			gl2_pt_write_ttbr0(pt, 0ULL);
+		cpu->active_user_root_pa = 0;
+		cpu->active_user_granule = GL2_PT_GRANULE_16K;
+		cpu->pinned_user_root_granule = GL2_PT_GRANULE_16K;
+		cpu->active_user_t0sz = (uint8_t)abort_t0sz;
+		__atomic_store_n(&cpu->cpu_state, GL2_PT_CPU_REARMED, __ATOMIC_RELEASE);
+		__atomic_fetch_or(&pt->armed_cpu_mask, 1U << cpu_id, __ATOMIC_RELEASE);
+		gl2_pt_clean_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
+		gl2_pt_clean_poc(&pt->armed_cpu_mask, sizeof(pt->armed_cpu_mask));
+		gl2_pt_adopt_lock_release(pt);
+		return GL2_PT_OK;
+	}
+
+	if (!gl2_pt_cpu_state_is_armed(cur_state)) {
 		gl2_pt_adopt_lock_release(pt);
 		return GL2_PT_ERR_PERM;
 	}
@@ -5272,14 +5384,6 @@ int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 		gl2_pt_adopt_lock_release(pt);
 		return GL2_PT_ERR_BUSY;
 	}
-
-	/* Disable data cache in SCTLR_EL1 before final clean/wfi; preserve latched one-way bits */
-	uint64_t cur_sctlr_latched = __atomic_load_n(&cpu->sctlr_oneway_latched, __ATOMIC_ACQUIRE);
-	uint64_t sleep_sctlr = ((pt->host_sctlr_el1 |
-				 (cur_sctlr_latched & pt->sctlr_set_only_mask)) &
-				~(cur_sctlr_latched & pt->sctlr_clr_only_mask)) &
-			       ~GL2_SCTLR_C;
-	gl2_pt_write_sctlr(pt, sleep_sctlr);
 
 	/*
 	 * Make this CPU unable to walk prev_s2 or prev_user BEFORE dropping
@@ -5323,11 +5427,41 @@ int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	cpu->active_user_t0sz = (uint8_t)host_t0sz;
 	cpu->active_s2_root_pa = 0;
 	cpu->active_s2_root_pages = 0;
+	cpu->sleep_disabled_dcache = (flags & GL2_PT_SLEEP_F_DISABLE_DCACHE) ? 1U : 0U;
 	__atomic_store_n(&cpu->cpu_state, GL2_PT_CPU_PARKED_SLEEP, __ATOMIC_RELEASE);
 	__atomic_fetch_and(&pt->armed_cpu_mask, ~(1U << cpu_id), __ATOMIC_RELEASE);
 
 	gl2_pt_unpin_root(pt, prev_user);
 	gl2_pt_unpin_s2_root_pages(pt, prev_s2, prev_s2_pages);
+
+	if (flags & GL2_PT_SLEEP_F_DISABLE_DCACHE) {
+		/*
+		 * Clean-and-invalidate this CPU's monitor state and GL2 stack
+		 * slot to PoC BEFORE clearing SCTLR_EL1.C so the return stub
+		 * popping saved registers with C=0 reads coherent DRAM lines.
+		 */
+		gl2_pt_clean_inval_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
+		gl2_pt_clean_inval_poc(&pt->armed_cpu_mask, sizeof(pt->armed_cpu_mask));
+		if (stack_base && stack_size)
+			gl2_pt_clean_inval_poc(stack_base, stack_size);
+
+		uint64_t cur_sctlr_latched = __atomic_load_n(&cpu->sctlr_oneway_latched,
+							     __ATOMIC_ACQUIRE);
+		uint64_t sleep_sctlr = ((pt->host_sctlr_el1 |
+					 (cur_sctlr_latched & pt->sctlr_set_only_mask)) &
+					~(cur_sctlr_latched & pt->sctlr_clr_only_mask)) &
+				       ~GL2_SCTLR_C;
+		gl2_pt_write_sctlr(pt, sleep_sctlr);
+	} else {
+		/*
+		 * Default (flags == 0): keep SCTLR_EL1.C == 1 so platforms
+		 * that clean caches and enter deep WFI with D-cache enabled
+		 * never expose the GL2 return epilogue to C=0 bypasses.
+		 */
+		gl2_pt_clean_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
+		gl2_pt_clean_poc(&pt->armed_cpu_mask, sizeof(pt->armed_cpu_mask));
+	}
+
 	gl2_pt_adopt_lock_release(pt);
 	return GL2_PT_OK;
 }
@@ -5335,7 +5469,7 @@ int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t flags)
 {
-	return gl2_pt_prepare_sleep_ex(pt, cpu_id, flags, NULL, NULL);
+	return gl2_pt_prepare_sleep_ex(pt, cpu_id, flags, NULL, NULL, NULL, 0);
 }
 
 int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -5355,13 +5489,18 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	uint32_t st = __atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE);
 
-	if (gl2_pt_cpu_state_is_armed(st)) {
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_BUSY;
-	}
+	/*
+	 * Every reset/wake entry consumes a fresh SET_CPU_START request. If no
+	 * request is registered, refuse with -EBUSY when armed or -EIO when
+	 * never-started/parked. If a fresh request IS registered while the CPU
+	 * is still ARMED/REARMED (for example, a hardware reset/wake arrived
+	 * before PREPARE_SLEEP completed), safely unpin any leftover roots and
+	 * re-arm: gl2_ftpm_reset_entry is reachable only after hardware reset
+	 * clears the locked GXF state.
+	 */
 	if (!__atomic_load_n(&cpu->start_req_valid, __ATOMIC_ACQUIRE)) {
 		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_IO;
+		return gl2_pt_cpu_state_is_armed(st) ? GL2_PT_ERR_BUSY : GL2_PT_ERR_IO;
 	}
 
 	struct gl2_pt_cpu_start_req req = cpu->start_req;
@@ -5374,6 +5513,10 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 		gl2_pt_adopt_lock_release(pt);
 		return rc;
 	}
+
+	uint64_t prev_user = cpu->active_user_root_pa;
+	uint64_t prev_s2 = cpu->active_s2_root_pa;
+	uint32_t prev_s2_pages = cpu->active_s2_root_pages;
 
 	gl2_pt_write_vttbr(pt, 0ULL);
 	if (arm_hw_fn)
@@ -5391,13 +5534,20 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 	cpu->active_s2_root_pa = 0;
 	cpu->active_s2_root_pages = 0;
 	cpu->in_guest_ctx = 0;
+	cpu->sleep_disabled_dcache = 0;
+	__atomic_store_n(&cpu->start_req_valid, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu->sctlr_oneway_latched, next_sctlr_latched, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu->cpu_state,
-			 (st == GL2_PT_CPU_PARKED_SLEEP) ?
-			 GL2_PT_CPU_REARMED : GL2_PT_CPU_ARMED,
+			 (st == GL2_PT_CPU_NEVER_STARTED) ?
+			 GL2_PT_CPU_ARMED : GL2_PT_CPU_REARMED,
 			 __ATOMIC_RELEASE);
 	__atomic_fetch_or(&pt->armed_cpu_mask, 1U << cpu_id, __ATOMIC_RELEASE);
+
+	gl2_pt_unpin_root(pt, prev_user);
+	gl2_pt_unpin_s2_root_pages(pt, prev_s2, prev_s2_pages);
+	gl2_pt_clean_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
+	gl2_pt_clean_poc(&pt->armed_cpu_mask, sizeof(pt->armed_cpu_mask));
 
 	if (req_out)
 		*req_out = req;
@@ -5444,6 +5594,8 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			return GL2_PT_ERR_ACCES;
 		__atomic_store_n(&pt->panic_entry_va, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&pt->panic_arg, 0ULL, __ATOMIC_RELEASE);
+		gl2_pt_clean_poc(&pt->panic_entry_va,
+				 sizeof(pt->panic_entry_va) + sizeof(pt->panic_arg));
 		return GL2_PT_OK;
 	}
 
@@ -5462,6 +5614,8 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	__atomic_store_n(&pt->panic_arg, panic_arg, __ATOMIC_RELAXED);
 	__atomic_store_n(&pt->panic_entry_va, entry_va, __ATOMIC_RELEASE);
+	gl2_pt_clean_poc(&pt->panic_entry_va,
+			 sizeof(pt->panic_entry_va) + sizeof(pt->panic_arg));
 	return GL2_PT_OK;
 }
 
