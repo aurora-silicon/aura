@@ -1,10 +1,15 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 /*
  * Aura Stage 2 boot-time installer for the resident GL2 fTPM monitor.
- * Allocates a 336 KiB 16 KiB-aligned no-map carveout, copies the PIC GL2
- * monitor binary, seeds private keys in STATE, measures boot artifacts into
- * PCRs 0, 1, 4, 8, and 9, publishes /reserved-memory and /aura-gl2-ftpm in
- * the handoff FDT, and cleans caches before Linux takes over.
+ *
+ * Allocates a 720 KiB 16 KiB-aligned no-map carveout inside CTXR_D (checking
+ * against overlap with FDT, kernel, initrd, and existing /reserved-memory),
+ * copies the PIC GL2 monitor binary, seeds a non-exportable NIST P-256 AK and
+ * DRBG/sealing keys in STATE from Apple SEP hardware RNG + RNDR + CNTPCT,
+ * pre-populates per-CPU MPIDR slots from ADT, measures boot artifacts into
+ * PCRs 0, 1, 4, 7, 8, and 9 plus a standard TCG 2.0 Crypto-Agile event log,
+ * publishes /reserved-memory and /aura-gl2-ftpm in the handoff FDT, and
+ * cleans caches before handing off to the next stage.
  */
 
 #include "../build/build_cfg.h"
@@ -12,12 +17,14 @@
 #include "gl2_ftpm_loader.h"
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_sha256.h"
+#include "gl2_ftpm_p256.h"
 
 #include "adt.h"
 #include "cpu_regs.h"
 #include "ctxr_exec.h"
 #include "heapblock.h"
 #include "memory.h"
+#include "secboot.h"
 #include "soc.h"
 #include "string.h"
 #include "types.h"
@@ -30,9 +37,21 @@ extern const u8 gl2_ftpm_blob_end[];
 extern const char *const aura_version;
 
 #define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
-#define SYS_RNDR_REG             sys_reg(3, 3, 2, 4, 0)
 #define ARM64_IMAGE_MAGIC        0x644d5241U /* "ARM\x64" */
-#define MAX_OS_SEED_SIZE         256
+#define MAX_OS_SEED_SIZE         256U
+
+/* Standard TCG PC Client PFP event types */
+#define TCG_EV_NO_ACTION          0x00000003U
+#define TCG_EV_SEPARATOR          0x00000004U
+#define TCG_EV_ACTION             0x00000005U
+#define TCG_EV_EVENT_TAG          0x00000006U
+#define TCG_EV_S_CRTM_VERSION     0x00000008U
+#define TCG_EV_POST_CODE          0x00000001U
+#define TCG_EV_EFI_ACTION         0x80000007U
+#define TCG_EV_EFI_VARIABLE_BOOT  0x80000002U
+
+#define TCG_ALG_SHA256            0x000BU
+#define TPM2_AK_OBJECT_ATTRS_LDR  0x00050072U
 
 static bool cpu_supports_gl2_ftpm(void)
 {
@@ -75,16 +94,109 @@ static bool try_rndr(u64 *out)
 	return true;
 }
 
+static void put_le16(u8 *p, u16 v)
+{
+	p[0] = (u8)(v & 0xff);
+	p[1] = (u8)((v >> 8) & 0xff);
+}
+
+static void put_le32(u8 *p, u32 v)
+{
+	p[0] = (u8)(v & 0xff);
+	p[1] = (u8)((v >> 8) & 0xff);
+	p[2] = (u8)((v >> 16) & 0xff);
+	p[3] = (u8)((v >> 24) & 0xff);
+}
+
+static void gl2_ftpm_tcg_log_init(struct gl2_ftpm_ro_view *ro)
+{
+	/*
+	 * Emit standard TCG PC Client PFP v1.05 Spec ID Event03 header
+	 * (EV_NO_ACTION on PCR 0, 1 digest algorithm: SHA-256 = 0x000B / 32B)
+	 * so Linux's tpm_read_log_of / binary_bios_measurements parses it natively.
+	 */
+	static const u8 spec_sig[16] = "Spec ID Event03";
+	u8 ev_data[33];
+	u32 pos = 0;
+
+	memset(ev_data, 0, sizeof(ev_data));
+	memcpy(ev_data + 0, spec_sig, 16);
+	put_le32(ev_data + 16, 0); /* platformClass = PC Client */
+	ev_data[20] = 0;           /* specVersionMinor */
+	ev_data[21] = 2;           /* specVersionMajor */
+	ev_data[22] = 105;         /* specErrata */
+	ev_data[23] = 2;           /* uintnSize = 64-bit */
+	put_le32(ev_data + 24, 1); /* numberOfAlgorithms = 1 */
+	put_le16(ev_data + 28, TCG_ALG_SHA256);
+	put_le16(ev_data + 30, 32);
+	ev_data[32] = 0;           /* vendorInfoSize = 0 */
+
+	/* Legacy TCG_PCR_EVENT header: pcr(4) + type(4) + sha1(20) + size(4) + data(33) = 65B */
+	if (32U + sizeof(ev_data) > GL2_FTPM_TCG_LOG_CAP)
+		return;
+
+	put_le32(ro->tcg_log + pos, 0);                 pos += 4;
+	put_le32(ro->tcg_log + pos, TCG_EV_NO_ACTION);  pos += 4;
+	memset(ro->tcg_log + pos, 0, 20);               pos += 20;
+	put_le32(ro->tcg_log + pos, sizeof(ev_data));   pos += 4;
+	memcpy(ro->tcg_log + pos, ev_data, sizeof(ev_data));
+	pos += sizeof(ev_data);
+	ro->tcg_log_len = pos;
+}
+
+static void gl2_ftpm_tcg_log_append(struct gl2_ftpm_ro_view *ro, u32 pcr,
+				    u32 tcg_ev_type, const u8 digest[32],
+				    const char *desc)
+{
+	u32 dlen = desc ? (u32)strlen(desc) : 0;
+	/* TCG_PCR_EVENT2: pcr(4) + type(4) + count(4) + alg(2) + digest(32) + esize(4) + data */
+	u32 need = 4U + 4U + 4U + 2U + 32U + 4U + dlen;
+
+	if (ro->tcg_log_len > GL2_FTPM_TCG_LOG_CAP ||
+	    need > GL2_FTPM_TCG_LOG_CAP - ro->tcg_log_len)
+		return;
+
+	u8 *p = ro->tcg_log + ro->tcg_log_len;
+
+	put_le32(p + 0, pcr);
+	put_le32(p + 4, tcg_ev_type);
+	put_le32(p + 8, 1); /* digest count = 1 (SHA-256) */
+	put_le16(p + 12, TCG_ALG_SHA256);
+	memcpy(p + 14, digest, 32);
+	put_le32(p + 46, dlen);
+	if (dlen)
+		memcpy(p + 50, desc, dlen);
+	ro->tcg_log_len += need;
+}
+
+static void gl2_ftpm_compute_ak_name(struct gl2_ftpm_state *st)
+{
+	u8 pub[96];
+	size_t pos = 0;
+
+	ftpm_put_be16(pub + pos, 0x0023U); pos += 2; /* TPM_ALG_ECC */
+	ftpm_put_be16(pub + pos, 0x000BU); pos += 2; /* TPM_ALG_SHA256 */
+	ftpm_put_be32(pub + pos, TPM2_AK_OBJECT_ATTRS_LDR); pos += 4;
+	ftpm_put_be16(pub + pos, 0);       pos += 2; /* authPolicy */
+	ftpm_put_be16(pub + pos, 0x0010U); pos += 2; /* symmetric = NULL */
+	ftpm_put_be16(pub + pos, 0x0018U); pos += 2; /* scheme = ECDSA */
+	ftpm_put_be16(pub + pos, 0x000BU); pos += 2; /* scheme.hashAlg = SHA256 */
+	ftpm_put_be16(pub + pos, 0x0003U); pos += 2; /* curve = NIST_P256 */
+	ftpm_put_be16(pub + pos, 0x0010U); pos += 2; /* kdf = NULL */
+	ftpm_put_be16(pub + pos, 32);      pos += 2;
+	memcpy(pub + pos, st->ak_pub_x, 32); pos += 32;
+	ftpm_put_be16(pub + pos, 32);      pos += 2;
+	memcpy(pub + pos, st->ak_pub_y, 32); pos += 32;
+
+	ftpm_put_be16(st->ak_name, 0x000BU); /* nameAlg = SHA256 */
+	ftpm_sha256_once(pub, pos, st->ak_name + 2);
+}
+
 /*
- * The monitor's keys need entropy, and no CPU this runs on has RNDR: the timer
- * and the addresses mixed in below are no secret, and boot_epoch publishes the
- * first timer read. /chosen/rng-seed is what this boot has (from the SEP, or
- * iBoot's seed), so take it from there, and then replace what the OS is handed
- * with one-way derivations of it: the OS must not hold the monitor's seed.
- * The OS is handed the ADT too, where iBoot's seed is /chosen/random-seed, so
- * that copy is replaced the same way: a tree prepared again after a failed
- * handoff still finds a seed there.
- * Fails if the tree has no seed to take.
+ * Derive a monitor-private boot entropy block from FDT /chosen/rng-seed (or
+ * ADT /chosen/random-seed when FDT has none), then replace the FDT rng-seed,
+ * FDT kaslr-seed, and ADT random-seed handed to the OS with one-way
+ * derivations so the OS can never recompute GL2's master seed.
  */
 static int gl2_ftpm_take_boot_entropy(void *fdt, u8 key[32])
 {
@@ -96,80 +208,84 @@ static int gl2_ftpm_take_boot_entropy(void *fdt, u8 key[32])
 	u8 out[MAX_OS_SEED_SIZE];
 	u8 msg[sizeof(os_kaslr) + 4];
 	u8 blk[32];
-	int len = 0, klen = 0;
+	int fdt_chosen = fdt_path_offset(fdt, "/chosen");
+	int flen = 0, klen = 0;
+	const void *fseed = fdt_chosen < 0 ? NULL : fdt_getprop(fdt, fdt_chosen, "rng-seed", &flen);
+	const void *kaslr = fdt_chosen < 0 ? NULL : fdt_getprop(fdt, fdt_chosen, "kaslr-seed", &klen);
+	int anode = adt ? adt_path_offset(adt, "/chosen") : -1;
+	u32 alen = 0;
+	const void *aseed = anode < 0 ? NULL : adt_getprop(adt, anode, "random-seed", &alen);
+	bool have_fdt = (fseed && flen >= 32 && (u32)flen <= MAX_OS_SEED_SIZE);
+	bool have_adt = (aseed && alen >= 32);
 	int ret = -1;
 
-	int chosen = fdt_path_offset(fdt, "/chosen");
-	if (chosen < 0)
+	if (!have_fdt && !have_adt)
 		return -1;
-
-	const void *seed = fdt_getprop(fdt, chosen, "rng-seed", &len);
-	if (!seed || len < 32 || len > MAX_OS_SEED_SIZE)
-		return -1;
-	const void *kaslr = fdt_getprop(fdt, chosen, "kaslr-seed", &klen);
 
 	ftpm_sha256_init(&ctx);
 	ftpm_sha256_update(&ctx, dom, sizeof(dom));
-	ftpm_sha256_update(&ctx, seed, len);
+	if (have_fdt)
+		ftpm_sha256_update(&ctx, fseed, (size_t)flen);
 	if (kaslr && klen > 0)
-		ftpm_sha256_update(&ctx, kaslr, klen);
+		ftpm_sha256_update(&ctx, kaslr, (size_t)klen);
+	if (have_adt)
+		ftpm_sha256_update(&ctx, aseed, alen);
 	ftpm_sha256_final(&ctx, key);
-	for (size_t i = 0; i < sizeof(ctx); i++)
-		((volatile u8 *)&ctx)[i] = 0;
+	p256_wipe(&ctx, sizeof(ctx));
 
-	memcpy(msg, os_rng, sizeof(os_rng));
-	for (int off = 0; off < len; off += 32) {
-		int take = len - off < 32 ? len - off : 32;
+	if (have_fdt) {
+		memcpy(msg, os_rng, sizeof(os_rng));
+		for (int off = 0; off < flen; off += 32) {
+			int take = flen - off < 32 ? flen - off : 32;
 
-		ftpm_put_be32(msg + sizeof(os_rng), off / 32);
-		ftpm_hmac_sha256(key, msg, sizeof(os_rng) + 4, blk);
-		memcpy(out + off, blk, take);
-	}
-	if (fdt_setprop_inplace(fdt, chosen, "rng-seed", out, len))
-		goto out;
-
-	if (kaslr && klen > 0 && klen <= 32) {
-		ftpm_hmac_sha256(key, os_kaslr, sizeof(os_kaslr), blk);
-		if (fdt_setprop_inplace(fdt, chosen, "kaslr-seed", blk, klen))
+			ftpm_put_be32(msg + sizeof(os_rng), (u32)(off / 32));
+			ftpm_hmac_sha256(key, msg, sizeof(os_rng) + 4, blk);
+			memcpy(out + off, blk, (size_t)take);
+		}
+		if (fdt_setprop_inplace(fdt, fdt_chosen, "rng-seed", out, flen))
 			goto out;
 	}
 
-	int anode = adt_path_offset(adt, "/chosen");
-	u32 alen = 0;
-	const void *aseed = anode < 0 ? NULL : adt_getprop(adt, anode, "random-seed", &alen);
-
-	memcpy(msg, os_adt, sizeof(os_adt));
-	for (u32 off = 0; aseed && off < alen; off += 32) {
-		u32 take = alen - off < 32 ? alen - off : 32;
-
-		ftpm_put_be32(msg + sizeof(os_adt), off / 32);
-		ftpm_hmac_sha256(key, msg, sizeof(os_adt) + 4, blk);
-		memcpy((u8 *)aseed + off, blk, take);
+	if (fdt_chosen >= 0 && kaslr && klen > 0 && klen <= 32) {
+		ftpm_hmac_sha256(key, os_kaslr, sizeof(os_kaslr), blk);
+		if (fdt_setprop_inplace(fdt, fdt_chosen, "kaslr-seed", blk, klen))
+			goto out;
 	}
+
+	if (have_adt) {
+		memcpy(msg, os_adt, sizeof(os_adt));
+		for (u32 off = 0; off < alen; off += 32) {
+			u32 take = alen - off < 32 ? alen - off : 32;
+
+			ftpm_put_be32(msg + sizeof(os_adt), off / 32);
+			ftpm_hmac_sha256(key, msg, sizeof(os_adt) + 4, blk);
+			memcpy((u8 *)aseed + off, blk, take);
+		}
+	}
+
 	ret = 0;
 out:
-	for (size_t i = 0; i < sizeof(out); i++)
-		((volatile u8 *)out)[i] = 0;
-	for (size_t i = 0; i < sizeof(blk); i++)
-		((volatile u8 *)blk)[i] = 0;
+	p256_wipe(out, sizeof(out));
+	p256_wipe(blk, sizeof(blk));
 	if (ret)
-		for (int i = 0; i < 32; i++)
-			((volatile u8 *)key)[i] = 0;
+		p256_wipe(key, 32);
 	return ret;
 }
 
-static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
-			       struct gl2_ftpm_ro_view *ro,
-			       const u8 entropy[32],
-			       u64 carveout_pa, const void *fdt,
-			       const void *kernel)
+static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
+			      struct gl2_ftpm_ro_view *ro,
+			      const u8 boot_entropy[32],
+			      u64 carveout_pa, const void *fdt,
+			      const void *kernel)
 {
 	struct ftpm_sha256_ctx ctx;
 	u8 master[32];
+	u8 ak_seed[32];
 	u64 vals[12];
 	int i;
 
 	memset(vals, 0, sizeof(vals));
+
 	vals[0] = mrs(CNTPCT_EL0);
 	vals[1] = chip_id;
 	vals[2] = board_id;
@@ -186,38 +302,81 @@ static void gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	}
 
 	ftpm_sha256_init(&ctx);
-	ftpm_sha256_update(&ctx, "Aurora/GL2-fTPM/MasterSeed/v1", 30);
-	ftpm_sha256_update(&ctx, entropy, 32);
+	ftpm_sha256_update(&ctx, "Aurora/GL2-fTPM/MasterSeed/v2", 30);
+	ftpm_sha256_update(&ctx, boot_entropy, 32);
 	ftpm_sha256_update(&ctx, vals, sizeof(vals));
 	if (aura_version)
 		ftpm_sha256_update(&ctx, aura_version, strlen(aura_version));
 	ftpm_sha256_final(&ctx, master);
+	p256_wipe(&ctx, sizeof(ctx));
 
 	/* Derive isolated private keys kept strictly in G:RW, N:-- STATE */
-	ftpm_hmac_sha256(master, "AK", 2, st->ak);
+	ftpm_hmac_sha256(master, "AK-P256", 7, ak_seed);
 	ftpm_hmac_sha256(master, "SK", 2, st->sk);
 	ftpm_hmac_sha256(master, "DRBG", 4, st->drbg_key);
 
-	/* Publish only a one-way public fingerprint of AK in RO_VIEW */
-	static const char ak_dom[] = "Aurora/GL2-fTPM/AK-ID/v1";
+	/* Generate real non-exportable NIST P-256 Attestation Key */
+	int rc = ftpm_p256_keygen(ak_seed, st->ak_priv, st->ak_pub_x, st->ak_pub_y);
 
-	ftpm_sha256_init(&ctx);
-	ftpm_sha256_update(&ctx, ak_dom, sizeof(ak_dom));
-	ftpm_sha256_update(&ctx, st->ak, sizeof(st->ak));
-	ftpm_sha256_final(&ctx, ro->ak_id);
+	if (rc == 0) {
+		ftpm_p256_encode_spki(st->ak_pub_x, st->ak_pub_y, st->ak_spki);
+		ftpm_sha256_once(st->ak_spki, GL2_FTPM_AK_SPKI_LEN, st->ak_hash);
+		gl2_ftpm_compute_ak_name(st);
+
+		/* Publish only public SPKI and SHA-256(SPKI) fingerprint in RO_VIEW */
+		ro->ak_spki_len = GL2_FTPM_AK_SPKI_LEN;
+		memcpy(ro->ak_spki, st->ak_spki, GL2_FTPM_AK_SPKI_LEN);
+		memcpy(ro->ak_id, st->ak_hash, GL2_FTPM_SHA256_SIZE);
+	}
 
 	st->boot_epoch = vals[0];
 	ro->boot_epoch = vals[0];
 
-	for (i = 0; i < 32; i++)
-		((volatile u8 *)master)[i] = 0;
-	for (i = 0; i < 12; i++)
-		((volatile u64 *)vals)[i] = 0;
+	p256_wipe(master, sizeof(master));
+	p256_wipe(ak_seed, sizeof(ak_seed));
+	p256_wipe(vals, sizeof(vals));
+
+	if (rc != 0)
+		printf("GL2-fTPM: failed to generate P-256 AK\n");
+	else
+		printf("GL2-fTPM: provisioned P-256 AK (re-derived OS seeds)\n");
+	return rc;
+}
+
+static void gl2_ftpm_populate_mpidrs(struct gl2_ftpm_state *st)
+{
+	for (u32 i = 0; i < GL2_FTPM_MAX_CPUS; i++)
+		st->cpu_mpidr[i] = GL2_FTPM_MPIDR_EMPTY;
+
+	if (!adt)
+		return;
+
+	int cpus = adt_path_offset(adt, "/cpus");
+
+	if (cpus < 0)
+		return;
+
+	u32 slot = 0;
+
+	ADT_FOREACH_CHILD(adt, cpus) {
+		u64 reg = 0;
+
+		if (slot >= GL2_FTPM_MAX_CPUS)
+			break;
+		if (ADT_GETPROP(adt, cpus, "reg", &reg) == sizeof(reg)) {
+			st->cpu_mpidr[slot++] = reg & 0x00ff00ffffffULL;
+		} else {
+			u32 reg32 = 0;
+
+			if (ADT_GETPROP(adt, cpus, "reg", &reg32) == sizeof(reg32))
+				st->cpu_mpidr[slot++] = (u64)reg32 & 0x00ff00ffffffULL;
+		}
+	}
 }
 
 static void gl2_ftpm_boot_extend(struct gl2_ftpm_state *st,
 				 struct gl2_ftpm_ro_view *ro,
-				 u32 pcr, u32 ev_type,
+				 u32 pcr, u32 ev_type, u32 tcg_ev_type,
 				 const void *data, size_t len,
 				 const char *desc)
 {
@@ -248,6 +407,98 @@ static void gl2_ftpm_boot_extend(struct gl2_ftpm_state *st,
 			memcpy(ev->desc, desc, n);
 		}
 	}
+
+	gl2_ftpm_tcg_log_append(ro, pcr, tcg_ev_type, digest, desc);
+}
+
+static bool ranges_overlap(u64 a_start, u64 a_size, u64 b_start, u64 b_size)
+{
+	if (!a_size || !b_size)
+		return false;
+	u64 a_end = a_start + a_size;
+	u64 b_end = b_start + b_size;
+
+	if (a_end < a_start || b_end < b_start)
+		return true;
+	return a_start < b_end && b_start < a_end;
+}
+
+static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *out)
+{
+	int len = 0;
+	const void *val = fdt_getprop(fdt, node, prop, &len);
+
+	if (!val)
+		return false;
+	if (len == 8) {
+		fdt64_t v;
+
+		memcpy(&v, val, 8);
+		*out = fdt64_to_cpu(v);
+		return true;
+	}
+	if (len == 4) {
+		fdt32_t v;
+
+		memcpy(&v, val, 4);
+		*out = fdt32_to_cpu(v);
+		return true;
+	}
+	return false;
+}
+
+static bool gl2_ftpm_region_clear(const void *fdt, const void *kernel, u64 phys)
+{
+	u64 size = GL2_FTPM_TOTAL_SIZE;
+
+	if (ranges_overlap(phys, size, (u64)(uintptr_t)fdt, fdt_totalsize(fdt)))
+		return false;
+
+	if (kernel) {
+		const u8 *kp = (const u8 *)kernel;
+		u32 magic = 0;
+		u64 img_sz = 0;
+
+		memcpy(&magic, kp + 56, 4);
+		memcpy(&img_sz, kp + 16, 8);
+		if (magic == ARM64_IMAGE_MAGIC && img_sz >= 0x1000 &&
+		    img_sz <= 0x20000000ULL &&
+		    ranges_overlap(phys, size, (u64)(uintptr_t)kernel, img_sz))
+			return false;
+	}
+
+	int chosen = fdt_path_offset(fdt, "/chosen");
+
+	if (chosen >= 0) {
+		u64 initrd_start = 0, initrd_end = 0;
+
+		if (read_fdt_u64_prop(fdt, chosen, "linux,initrd-start", &initrd_start) &&
+		    read_fdt_u64_prop(fdt, chosen, "linux,initrd-end", &initrd_end) &&
+		    initrd_end > initrd_start &&
+		    ranges_overlap(phys, size, initrd_start, initrd_end - initrd_start))
+			return false;
+	}
+
+	int resv = fdt_path_offset(fdt, "/reserved-memory");
+
+	if (resv >= 0) {
+		int sub;
+
+		fdt_for_each_subnode(sub, fdt, resv) {
+			int rlen = 0;
+			const fdt64_t *reg = fdt_getprop(fdt, sub, "reg", &rlen);
+
+			if (reg && rlen >= 16) {
+				u64 rbase = fdt64_to_cpu(reg[0]);
+				u64 rsize = fdt64_to_cpu(reg[1]);
+
+				if (ranges_overlap(phys, size, rbase, rsize))
+					return false;
+			}
+		}
+	}
+
+	return true;
 }
 
 static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys)
@@ -295,30 +546,6 @@ static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys)
 	return 0;
 }
 
-static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *out)
-{
-	int len = 0;
-	const void *val = fdt_getprop(fdt, node, prop, &len);
-
-	if (!val)
-		return false;
-	if (len == 8) {
-		fdt64_t v;
-
-		memcpy(&v, val, 8);
-		*out = fdt64_to_cpu(v);
-		return true;
-	}
-	if (len == 4) {
-		fdt32_t v;
-
-		memcpy(&v, val, 4);
-		*out = fdt32_to_cpu(v);
-		return true;
-	}
-	return false;
-}
-
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 {
 	if (!cpu_supports_gl2_ftpm())
@@ -333,10 +560,10 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	u8 *base = NULL;
 	u64 phys = 0;
 	u64 ctxr_base = 0, ctxr_size = 0;
-	u8 entropy[32];
+	u8 boot_entropy[32];
 
-	if (gl2_ftpm_take_boot_entropy(fdt, entropy)) {
-		printf("GL2-fTPM: no usable /chosen/rng-seed to key the monitor from\n");
+	if (gl2_ftpm_take_boot_entropy(fdt, boot_entropy)) {
+		printf("GL2-fTPM: no usable boot random seed to key monitor\n");
 		return -1;
 	}
 
@@ -344,39 +571,22 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	 * On CTXR-confined Macs (M4/M5), secondary CPUs can only fetch
 	 * privileged instructions inside CTXR_D, and Linux's
 	 * execmem_confine_arch_verify() verifies every PTE_PXN=0 mapping lies
-	 * inside aurora,ctxr-exec-window. Place the 336 KiB no-map carveout
-	 * 8 MiB below the top of the OS exec window (leaving the top 8 MiB for
-	 * U-Boot relocation and the lower window for Linux); Linux's
-	 * ctxr_snapshot_free() automatically excludes no-map reserved-memory
-	 * from the executable pool.
+	 * inside aurora,ctxr-exec-window. Place the 720 KiB no-map carveout
+	 * 8 MiB below the top of the OS exec window after verifying zero
+	 * overlap with FDT, kernel, initrd, or existing reserved-memory nodes.
 	 */
 	if (ctxr_exec_window(&ctxr_base, &ctxr_size) &&
 	    ctxr_size >= (64ULL * SZ_1M)) {
-		phys = ctxr_base + ctxr_size - (8ULL * SZ_1M);
-		base = (u8 *)(uintptr_t)phys;
+		u64 cand = ALIGN_DOWN(ctxr_base + ctxr_size - (8ULL * SZ_1M), SZ_16K);
 
-		/*
-		 * Nothing allocated this spot: kboot_move_to_exec_window() put
-		 * the next stage at the bottom of the window, and an image
-		 * that reaches up here (its BSS included) would share it.
-		 */
-		if (kernel) {
-			const u8 *kp = (const u8 *)kernel;
-			u64 kstart = (u64)(uintptr_t)kernel;
-			u32 magic = 0;
-			u64 img_sz = 0;
-
-			memcpy(&magic, kp + 56, 4);
-			memcpy(&img_sz, kp + 16, 8);
-			if (magic == ARM64_IMAGE_MAGIC && kstart < phys + GL2_FTPM_TOTAL_SIZE &&
-			    kstart + img_sz > phys) {
-				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
-				       kstart, img_sz, phys);
-				for (int i = 0; i < 32; i++)
-					((volatile u8 *)entropy)[i] = 0;
-				return -1;
-			}
+		if (!gl2_ftpm_region_clear(fdt, kernel, cand)) {
+			printf("GL2-fTPM: CTXR placement 0x%lx overlaps active boot region\n",
+			       cand);
+			p256_wipe(boot_entropy, sizeof(boot_entropy));
+			return -1;
 		}
+		phys = cand;
+		base = (u8 *)(uintptr_t)phys;
 	} else {
 		base = heapblock_alloc_aligned(GL2_FTPM_TOTAL_SIZE, SZ_16K);
 		phys = (u64)(uintptr_t)base;
@@ -392,25 +602,34 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->magic = GL2_FTPM_RO_MAGIC;
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
+	ro->secboot_enforcing = secboot_enforcing() ? 1U : 0U;
 
-	gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
-	for (int i = 0; i < 32; i++)
-		((volatile u8 *)entropy)[i] = 0;
+	gl2_ftpm_populate_mpidrs(st);
+	gl2_ftpm_tcg_log_init(ro);
+
+	int seed_rc = gl2_ftpm_seed_keys(st, ro, boot_entropy, phys, fdt, kernel);
+
+	p256_wipe(boot_entropy, sizeof(boot_entropy));
+	if (seed_rc) {
+		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
+		return -1;
+	}
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
 		printf("GL2-fTPM: failed to publish DT nodes\n");
+		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
 		return -1;
 	}
 
 	/* PCR 0: Aura resident GL2 fTPM code + Aura build version */
-	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE, TCG_EV_POST_CODE,
 			     gl2_ftpm_blob_start, blob_size, "aura:gl2-ftpm-code");
 	if (aura_version && aura_version[0])
-		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER, TCG_EV_S_CRTM_VERSION,
 				     aura_version, strlen(aura_version), "aura:version");
 
 	/* PCR 1: Final packed FDT handed to next stage */
-	gl2_ftpm_boot_extend(st, ro, 1, GL2_FTPM_EV_LINUX_FDT,
+	gl2_ftpm_boot_extend(st, ro, 1, GL2_FTPM_EV_LINUX_FDT, TCG_EV_EVENT_TAG,
 			     fdt, fdt_totalsize(fdt), "aura:handoff-fdt");
 
 	/* PCR 4: Next-stage ARM64 Image (Linux kernel or U-Boot) */
@@ -423,10 +642,20 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		memcpy(&img_sz, kp + 16, 8);
 		if (magic == ARM64_IMAGE_MAGIC && img_sz >= 0x1000 &&
 		    img_sz <= 0x20000000ULL) {
-			/* All of it: an unmeasured tail could hold anything. */
+			/* Hash the entire next-stage image so no unmeasured tail remains. */
 			gl2_ftpm_boot_extend(st, ro, 4, GL2_FTPM_EV_KERNEL_IMG,
-					     kp, (size_t)img_sz, "aura:next-stage-image");
+					     TCG_EV_EFI_ACTION, kp, (size_t)img_sz,
+					     "aura:next-stage-image");
 		}
+	}
+
+	/* PCR 7: Stage 2 secure boot enforcement state */
+	{
+		const char *sb_state = ro->secboot_enforcing ?
+			"secboot=enforce" : "secboot=audit";
+		gl2_ftpm_boot_extend(st, ro, 7, GL2_FTPM_EV_SECBOOT,
+				     TCG_EV_EFI_VARIABLE_BOOT, sb_state,
+				     strlen(sb_state), "aura:secboot-policy");
 	}
 
 	/* PCR 8 & 9: /chosen bootargs and initrd (when booting Linux directly) */
@@ -437,13 +666,15 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 		if (bootargs && blen > 0)
 			gl2_ftpm_boot_extend(st, ro, 8, GL2_FTPM_EV_BOOTARGS,
-					     bootargs, (size_t)blen, "aura:bootargs");
+					     TCG_EV_ACTION, bootargs, (size_t)blen,
+					     "aura:bootargs");
 
 		u64 initrd_start = 0, initrd_end = 0;
 		if (read_fdt_u64_prop(fdt, chosen, "linux,initrd-start", &initrd_start) &&
 		    read_fdt_u64_prop(fdt, chosen, "linux,initrd-end", &initrd_end) &&
 		    initrd_end > initrd_start) {
 			gl2_ftpm_boot_extend(st, ro, 9, GL2_FTPM_EV_INITRD,
+					     TCG_EV_ACTION,
 					     (const void *)(uintptr_t)initrd_start,
 					     (size_t)(initrd_end - initrd_start),
 					     "aura:initrd");
@@ -455,8 +686,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	sysop("dsb sy");
 	ic_ialluis();
 
-	printf("GL2-fTPM: installed at 0x%lx (%u KiB, blob %zu B, mask 0x%x, %u events)\n",
+	printf("GL2-fTPM: installed at 0x%lx (%u KiB, blob %zu B, mask 0x%x, %u events, tcg_log %u B)\n",
 	       phys, GL2_FTPM_TOTAL_SIZE >> 10, blob_size,
-	       ro->boot_measured_mask, ro->event_count);
+	       ro->boot_measured_mask, ro->event_count, ro->tcg_log_len);
 	return 0;
 }

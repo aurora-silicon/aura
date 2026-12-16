@@ -6,6 +6,16 @@
  *   - STATE   at base + 0x10000 (SPRR slot 1: G:RW, N:--)
  *   - RO_VIEW at base + 0x20000 (SPRR slot 8: G:RW, N:RO)
  *   - MAILBOX at base + 0x30000 (SPRR slot 3: G:RW, N:RW)
+ *
+ * Implements:
+ *   - Hardware-seeded, non-exportable NIST P-256 ECDSA AK at handle 0x80000000
+ *   - Real TCG TPM 2.0 Locality-0 command processor with adversarial policy
+ *     enforcement (refuses PCR_Allocate, Clear, FlushContext(AK), Quote(AK),
+ *     HierarchyChangeAuth from Locality 0)
+ *   - aurora-platform#89 attestation quote (TPMS_ATTEST + ECDSA P-256
+ *     TPMT_SIGNATURE + domain-separated binding digest d)
+ *   - Remotely verifiable ECDSA P-256 GL2 quote and PCR-bound AEAD Seal/Unseal
+ *   - Owner-tracked spinlock synchronized with gl2_ftpm_abort unwinding
  */
 
 #include <stddef.h>
@@ -13,36 +23,78 @@
 
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_sha256.h"
+#include "gl2_ftpm_p256.h"
+
+/* Enforce ABI offsets shared with gl2_ftpm_entry.S at compile time */
+_Static_assert(offsetof(struct gl2_ftpm_state, magic) == GL2_STATE_OFF_MAGIC,
+	       "magic offset mismatch");
+_Static_assert(offsetof(struct gl2_ftpm_state, lock) == GL2_STATE_OFF_LOCK,
+	       "lock offset mismatch");
+_Static_assert(offsetof(struct gl2_ftpm_state, lock_owner_slot) == GL2_STATE_OFF_LOCK_OWNER,
+	       "lock_owner_slot offset mismatch");
+_Static_assert(offsetof(struct gl2_ftpm_state, cpu_table_lock) == GL2_STATE_OFF_CPU_LOCK,
+	       "cpu_table_lock offset mismatch");
+_Static_assert(offsetof(struct gl2_ftpm_state, cpu_mpidr) == GL2_STATE_OFF_CPU_MPIDR,
+	       "cpu_mpidr offset mismatch");
+_Static_assert(sizeof(struct gl2_ftpm_state) <= GL2_FTPM_STATE_SIZE,
+	       "gl2_ftpm_state exceeds 64 KiB STATE slot");
+_Static_assert(sizeof(struct gl2_ftpm_ro_view) <= GL2_FTPM_RO_SIZE,
+	       "gl2_ftpm_ro_view exceeds 64 KiB RO_VIEW slot");
+_Static_assert(sizeof(struct gl2_ftpm_mailbox) <= GL2_FTPM_MBOX_SIZE,
+	       "gl2_ftpm_mailbox exceeds 16 KiB MAILBOX slot");
+_Static_assert(sizeof(struct gl2_ftpm_attest_reply) <= GL2_FTPM_MAX_TPM_BUF,
+	       "gl2_ftpm_attest_reply exceeds resp_buf");
+_Static_assert((offsetof(struct gl2_ftpm_state, scratch_cmd) & 7U) == 0,
+	       "scratch_cmd must be 8-byte aligned");
+_Static_assert((offsetof(struct gl2_ftpm_state, scratch_resp) & 7U) == 0,
+	       "scratch_resp must be 8-byte aligned");
 
 /* TPM 2.0 constants */
 #define TPM2_ST_NO_SESSIONS		0x8001U
 #define TPM2_ST_SESSIONS		0x8002U
 
 #define TPM2_RC_SUCCESS			0x00000000U
+#define TPM2_RC_HANDLE			0x0000008BU
+#define TPM2_RC_VALUE			0x00000084U
 #define TPM2_RC_FAILURE			0x00000101U
 #define TPM2_RC_COMMAND_SIZE		0x00000142U
 #define TPM2_RC_COMMAND_CODE		0x00000143U
-#define TPM2_RC_VALUE			0x00000084U
 
+#define TPM2_CC_CLEAR			0x00000126U
+#define TPM2_CC_PCR_ALLOCATE		0x0000012BU
+#define TPM2_CC_HIERARCHY_CHANGE_AUTH	0x00000129U
 #define TPM2_CC_SELF_TEST		0x00000143U
 #define TPM2_CC_STARTUP			0x00000144U
 #define TPM2_CC_SHUTDOWN		0x00000145U
+#define TPM2_CC_QUOTE			0x00000158U
 #define TPM2_CC_FLUSH_CONTEXT		0x00000165U
+#define TPM2_CC_READ_PUBLIC		0x00000173U
 #define TPM2_CC_GET_CAPABILITY		0x0000017AU
 #define TPM2_CC_GET_RANDOM		0x0000017BU
 #define TPM2_CC_PCR_READ		0x0000017EU
 #define TPM2_CC_PCR_EXTEND		0x00000182U
 
 #define TPM2_CAP_ALGS			0x00000000U
+#define TPM2_CAP_HANDLES		0x00000001U
 #define TPM2_CAP_COMMANDS		0x00000002U
 #define TPM2_CAP_PCRS			0x00000005U
 #define TPM2_CAP_TPM_PROPERTIES		0x00000006U
 
-#define TPM2_ALG_HMAC			0x0005U
 #define TPM2_ALG_SHA1			0x0004U
+#define TPM2_ALG_HMAC			0x0005U
 #define TPM2_ALG_SHA256			0x000BU
 #define TPM2_ALG_SHA384			0x000CU
 #define TPM2_ALG_SHA512			0x000DU
+#define TPM2_ALG_NULL			0x0010U
+#define TPM2_ALG_ECDSA			0x0018U
+#define TPM2_ALG_ECC			0x0023U
+#define TPM2_ECC_NIST_P256		0x0003U
+
+#define TPM2_GENERATED_VALUE		0xff544347U
+#define TPM2_ST_ATTEST_QUOTE		0x8018U
+
+/* TPMA_OBJECT for restricted signing P-256 AK: fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|restricted|sign */
+#define TPM2_AK_OBJECT_ATTRS		0x00050072U
 
 static void ftpm_memcpy(void *dst, const void *src, size_t n)
 {
@@ -61,6 +113,7 @@ static void ftpm_memset(void *dst, uint8_t v, size_t n)
 		*d++ = v;
 }
 
+#ifndef GL2_FTPM_HOST_TEST
 /* Provide freestanding libcalls in case the compiler synthesizes them. */
 void *memcpy(void *dst, const void *src, size_t n)
 {
@@ -73,6 +126,7 @@ void *memset(void *dst, int c, size_t n)
 	ftpm_memset(dst, (uint8_t)c, n);
 	return dst;
 }
+#endif
 
 static void ftpm_zero(volatile void *dst, size_t n)
 {
@@ -91,40 +145,50 @@ static int ftpm_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
 	return diff == 0;
 }
 
+static int ftpm_is_all_zero(const uint8_t *p, size_t n)
+{
+	uint8_t acc = 0;
+
+	while (n--)
+		acc |= *p++;
+	return acc == 0;
+}
+
 static inline uint64_t ftpm_cntpct(void)
 {
+#ifdef GL2_FTPM_HOST_TEST
+	static uint64_t fake_cnt = 1000;
+
+	return ++fake_cnt;
+#else
 	uint64_t v;
 
 	asm volatile("mrs %0, cntpct_el0" : "=r"(v));
 	return v;
+#endif
 }
 
 static inline uint64_t ftpm_gxf_status(void)
 {
+#ifdef GL2_FTPM_HOST_TEST
+	return 1ULL;
+#else
 	uint64_t v;
 
 	asm volatile("mrs %0, s3_6_c15_c8_0" : "=r"(v));
 	return v;
+#endif
 }
 
-/*
- * What the calling CPU writes to the state lock: the top of its GL2 stack
- * slot, which no other CPU shares. The abort path uses it to tell whether the
- * call it is unwinding holds the lock.
- */
-static inline uint32_t ftpm_cpu_token(void)
+static inline void ftpm_spin_lock(struct gl2_ftpm_state *st, uint32_t slot_1based)
 {
-	uintptr_t sp;
-
-	asm volatile("mov %0, sp" : "=r"(sp));
-	sp = (sp + GL2_FTPM_CPU_STACK_SIZE - 1) &
-	     ~(uintptr_t)(GL2_FTPM_CPU_STACK_SIZE - 1);
-	return (uint32_t)sp | 1U;
-}
-
-static inline void ftpm_spin_lock(volatile uint32_t *lock, uint32_t token)
-{
+#ifdef GL2_FTPM_HOST_TEST
+	st->lock = 1;
+	st->lock_owner_slot = slot_1based;
+#else
 	uint32_t val, status;
+	uint32_t one = 1;
+	volatile uint32_t *lock = &st->lock;
 
 	asm volatile(
 		"1: ldaxr %w0, [%2]\n"
@@ -136,13 +200,28 @@ static inline void ftpm_spin_lock(volatile uint32_t *lock, uint32_t token)
 		"   b     1b\n"
 		"3:\n"
 		: "=&r"(val), "=&r"(status)
-		: "r"(lock), "r"(token)
+		: "r"(lock), "r"(one)
 		: "memory");
+	st->lock_owner_slot = slot_1based;
+#endif
 }
 
-static inline void ftpm_spin_unlock(volatile uint32_t *lock)
+static inline void ftpm_spin_unlock(struct gl2_ftpm_state *st)
 {
+	st->lock_owner_slot = 0;
+#ifdef GL2_FTPM_HOST_TEST
+	st->lock = 0;
+#else
+	volatile uint32_t *lock = &st->lock;
+
 	asm volatile("stlr wzr, [%0]\nsev\n" :: "r"(lock) : "memory");
+#endif
+}
+
+static void ftpm_put_be64(uint8_t *p, uint64_t v)
+{
+	ftpm_put_be32(p, (uint32_t)(v >> 32));
+	ftpm_put_be32(p + 4, (uint32_t)v);
 }
 
 static void ftpm_drbg_bytes(struct gl2_ftpm_state *st, uint8_t *out, size_t len)
@@ -169,6 +248,32 @@ static void ftpm_drbg_bytes(struct gl2_ftpm_state *st, uint8_t *out, size_t len)
 	}
 	ftpm_zero(blk, sizeof(blk));
 	ftpm_zero(input, sizeof(input));
+}
+
+/*
+ * Build exact TCG TPMT_PUBLIC (88 bytes) for the GL2 non-exportable restricted
+ * NIST P-256 ECDSA AK at handle 0x80000000.
+ */
+static size_t ftpm_encode_ak_public(const struct gl2_ftpm_state *st, uint8_t out[96])
+{
+	size_t pos = 0;
+
+	ftpm_put_be16(out + pos, TPM2_ALG_ECC);		pos += 2;
+	ftpm_put_be16(out + pos, TPM2_ALG_SHA256);	pos += 2;
+	ftpm_put_be32(out + pos, TPM2_AK_OBJECT_ATTRS);	pos += 4;
+	ftpm_put_be16(out + pos, 0);			pos += 2; /* authPolicy len */
+	/* TPMS_ECC_PARMS */
+	ftpm_put_be16(out + pos, TPM2_ALG_NULL);	pos += 2; /* symmetric */
+	ftpm_put_be16(out + pos, TPM2_ALG_ECDSA);	pos += 2; /* scheme */
+	ftpm_put_be16(out + pos, TPM2_ALG_SHA256);	pos += 2; /* scheme.hashAlg */
+	ftpm_put_be16(out + pos, TPM2_ECC_NIST_P256);	pos += 2; /* curveID */
+	ftpm_put_be16(out + pos, TPM2_ALG_NULL);	pos += 2; /* kdf */
+	/* TPMS_ECC_POINT */
+	ftpm_put_be16(out + pos, 32);			pos += 2;
+	ftpm_memcpy(out + pos, st->ak_pub_x, 32);	pos += 32;
+	ftpm_put_be16(out + pos, 32);			pos += 2;
+	ftpm_memcpy(out + pos, st->ak_pub_y, 32);	pos += 32;
+	return pos; /* 88 bytes */
 }
 
 static void ftpm_pcr_extend_locked(struct gl2_ftpm_state *st,
@@ -214,19 +319,34 @@ static int ftpm_tpm2_err(uint8_t *resp, uint32_t rc)
 
 static int ftpm_tpm2_selftest(uint8_t *resp)
 {
-	/* FIPS 180-4 SHA-256("abc") known-answer test */
+	/* 1. FIPS 180-4 SHA-256("abc") known-answer test */
 	static const uint8_t abc[3] = { 'a', 'b', 'c' };
-	static const uint8_t expected[32] = {
+	static const uint8_t expected_sha[32] = {
 		0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
 		0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
 		0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
 		0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
 	};
-	uint8_t out[32];
+	/* 2. NIST P-256 ECDSA sign + verify KAT */
+	static const uint8_t kat_seed[32] = {
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+		0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10,
+		0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90,
+	};
+	uint8_t out[32], priv[32], px[32], py[32], sig_r[32], sig_s[32];
 
 	ftpm_sha256_once(abc, 3, out);
-	if (!ftpm_ct_eq(out, expected, 32))
+	if (!ftpm_ct_eq(out, expected_sha, 32))
 		return ftpm_tpm2_err(resp, TPM2_RC_FAILURE);
+
+	if (ftpm_p256_keygen(kat_seed, priv, px, py) != 0 ||
+	    ftpm_p256_ecdsa_sign(priv, expected_sha, NULL, sig_r, sig_s) != 0 ||
+	    ftpm_p256_ecdsa_verify(px, py, expected_sha, sig_r, sig_s) != 0) {
+		ftpm_zero(priv, sizeof(priv));
+		return ftpm_tpm2_err(resp, TPM2_RC_FAILURE);
+	}
+	ftpm_zero(priv, sizeof(priv));
 
 	ftpm_put_be16(resp + 0, TPM2_ST_NO_SESSIONS);
 	ftpm_put_be32(resp + 2, 10);
@@ -242,10 +362,11 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		TPM2_CC_STARTUP,
 		TPM2_CC_SHUTDOWN,
 		TPM2_CC_FLUSH_CONTEXT,
+		TPM2_CC_READ_PUBLIC | (1U << 25), /* cHandles = 1 */
 		TPM2_CC_GET_CAPABILITY,
 		TPM2_CC_GET_RANDOM,
 		TPM2_CC_PCR_READ,
-		TPM2_CC_PCR_EXTEND | (1U << 25), /* cHandles = 1 */
+		TPM2_CC_PCR_EXTEND | (1U << 25),  /* cHandles = 1 */
 	};
 	static const struct {
 		uint32_t prop;
@@ -254,14 +375,14 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		{ 0x100U, 0x322E3000U }, /* FAMILY_INDICATOR "2.0\0" */
 		{ 0x101U, 0U },          /* LEVEL */
 		{ 0x102U, 159U },        /* REVISION 1.59 */
-		{ 0x103U, 349U },        /* DAY_OF_YEAR */
+		{ 0x103U, 350U },        /* DAY_OF_YEAR */
 		{ 0x104U, 2026U },       /* YEAR */
 		{ 0x105U, 0x41555241U }, /* MANUFACTURER "AURA" */
 		{ 0x106U, 0x474C3220U }, /* VENDOR_STRING_1 "GL2 " */
 		{ 0x107U, 0x6654504DU }, /* VENDOR_STRING_2 "fTPM" */
 		{ 0x10AU, 1U },          /* VENDOR_TPM_TYPE */
 		{ 0x10BU, 0x00010000U }, /* FIRMWARE_VERSION_1 */
-		{ 0x10CU, 0x00000001U }, /* FIRMWARE_VERSION_2 */
+		{ 0x10CU, 0x00000002U }, /* FIRMWARE_VERSION_2 */
 		{ 0x10DU, GL2_FTPM_MAX_TPM_BUF }, /* INPUT_BUFFER */
 		{ 0x10EU, 3U },          /* HR_TRANSIENT_MIN */
 		{ 0x10FU, 7U },          /* HR_PERSISTENT_MIN */
@@ -312,6 +433,17 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 			n++;
 		}
 		ftpm_put_be32(resp + cnt_pos, n);
+	} else if (cap == TPM2_CAP_HANDLES) {
+		if ((prop & 0xFF000000U) == 0x80000000U &&
+		    prop <= GL2_FTPM_AK_HANDLE && max_cnt >= 1U) {
+			ftpm_put_be32(resp + pos, 1U);
+			pos += 4;
+			ftpm_put_be32(resp + pos, GL2_FTPM_AK_HANDLE);
+			pos += 4;
+		} else {
+			ftpm_put_be32(resp + pos, 0U);
+			pos += 4;
+		}
 	} else if (cap == TPM2_CAP_PCRS) {
 		ftpm_put_be32(resp + pos, 1); /* 1 bank: SHA-256 */
 		pos += 4;
@@ -348,12 +480,15 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		} algs[] = {
 			{ TPM2_ALG_HMAC, 0x00000004U },   /* hash + signing */
 			{ TPM2_ALG_SHA256, 0x00000004U }, /* hash */
+			{ TPM2_ALG_ECDSA, 0x00000009U },  /* asymmetric + signing */
+			{ TPM2_ALG_ECC, 0x00000009U },    /* asymmetric + object */
 		};
 		uint32_t cnt_pos = pos;
 		uint32_t n = 0;
+		size_t total = sizeof(algs) / sizeof(algs[0]);
 
 		pos += 4;
-		for (size_t i = 0; i < 2; i++) {
+		for (size_t i = 0; i < total; i++) {
 			if (algs[i].alg < prop)
 				continue;
 			if (n >= max_cnt) {
@@ -373,6 +508,46 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 	}
 
 	resp[10] = more;
+	ftpm_put_be16(resp + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(resp + 2, pos);
+	ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
+	return (int)pos;
+}
+
+static int ftpm_tpm2_read_public(struct gl2_ftpm_state *st, const uint8_t *cmd,
+				 uint32_t cmd_len, uint8_t *resp)
+{
+	uint8_t pub[96];
+
+	if (cmd_len < 14)
+		return ftpm_tpm2_err(resp, TPM2_RC_COMMAND_SIZE);
+
+	uint32_t handle = ftpm_get_be32(cmd + 10);
+
+	if (handle != GL2_FTPM_AK_HANDLE)
+		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+
+	size_t pub_len = ftpm_encode_ak_public(st, pub);
+	uint32_t pos = 10;
+
+	/* TPM2B_PUBLIC outPublic */
+	ftpm_put_be16(resp + pos, (uint16_t)pub_len);
+	pos += 2;
+	ftpm_memcpy(resp + pos, pub, pub_len);
+	pos += (uint32_t)pub_len;
+
+	/* TPM2B_NAME name */
+	ftpm_put_be16(resp + pos, GL2_FTPM_AK_NAME_LEN);
+	pos += 2;
+	ftpm_memcpy(resp + pos, st->ak_name, GL2_FTPM_AK_NAME_LEN);
+	pos += GL2_FTPM_AK_NAME_LEN;
+
+	/* TPM2B_NAME qualifiedName (use ak_name) */
+	ftpm_put_be16(resp + pos, GL2_FTPM_AK_NAME_LEN);
+	pos += 2;
+	ftpm_memcpy(resp + pos, st->ak_name, GL2_FTPM_AK_NAME_LEN);
+	pos += GL2_FTPM_AK_NAME_LEN;
+
 	ftpm_put_be16(resp + 0, TPM2_ST_NO_SESSIONS);
 	ftpm_put_be32(resp + 2, pos);
 	ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
@@ -433,10 +608,10 @@ static int ftpm_tpm2_pcr_read(struct gl2_ftpm_state *st,
 		if (!(req_mask[p >> 3] & (1U << (p & 7))))
 			continue;
 		out_mask[p >> 3] |= (uint8_t)(1U << (p & 7));
-		ftpm_put_be16(resp + pos, GL2_FTPM_SHA256_SIZE);
+		ftpm_put_be16(resp + pos, 32);
 		pos += 2;
-		ftpm_memcpy(resp + pos, st->pcrs[p], GL2_FTPM_SHA256_SIZE);
-		pos += GL2_FTPM_SHA256_SIZE;
+		ftpm_memcpy(resp + pos, st->pcrs[p], 32);
+		pos += 32;
 		dig_cnt++;
 	}
 
@@ -474,10 +649,10 @@ static int ftpm_tpm2_pcr_extend(struct gl2_ftpm_state *st,
 {
 	uint32_t pos = 10;
 
-	if (cmd_len < 18)
+	if (pos + 4 > cmd_len)
 		return ftpm_tpm2_err(resp, TPM2_RC_COMMAND_SIZE);
-
 	uint32_t handle = ftpm_get_be32(cmd + pos);
+
 	pos += 4;
 	if (handle >= GL2_FTPM_PCR_COUNT)
 		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
@@ -501,7 +676,7 @@ static int ftpm_tpm2_pcr_extend(struct gl2_ftpm_state *st,
 	if (cnt > 8)
 		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
 
-	/* Check the whole digest list before any of it changes a PCR. */
+	/* Validate the full digest list before mutating any PCR. */
 	uint32_t list_pos = pos;
 
 	for (int pass = 0; pass < 2; pass++) {
@@ -582,6 +757,24 @@ static int ftpm_tpm2_get_random(struct gl2_ftpm_state *st, uint16_t tag,
 	return (int)out_pos;
 }
 
+static int ftpm_tpm2_flush_context(const uint8_t *cmd, uint32_t cmd_len,
+				   uint8_t *resp)
+{
+	if (cmd_len < 14)
+		return ftpm_tpm2_err(resp, TPM2_RC_COMMAND_SIZE);
+
+	uint32_t handle = ftpm_get_be32(cmd + 10);
+
+	/* Protect GL2-resident AK from Locality-0 eviction */
+	if (handle == GL2_FTPM_AK_HANDLE)
+		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+
+	ftpm_put_be16(resp + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(resp + 2, 10);
+	ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
+	return 10;
+}
+
 static int ftpm_process_tpm2(struct gl2_ftpm_state *st,
 			     struct gl2_ftpm_ro_view *ro,
 			     const uint8_t *cmd, uint32_t cmd_len,
@@ -615,10 +808,9 @@ static int ftpm_process_tpm2(struct gl2_ftpm_state *st,
 		ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
 		return 10;
 	case TPM2_CC_FLUSH_CONTEXT:
-		ftpm_put_be16(resp + 0, TPM2_ST_NO_SESSIONS);
-		ftpm_put_be32(resp + 2, 10);
-		ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
-		return 10;
+		return ftpm_tpm2_flush_context(cmd, size, resp);
+	case TPM2_CC_READ_PUBLIC:
+		return ftpm_tpm2_read_public(st, cmd, size, resp);
 	case TPM2_CC_SELF_TEST:
 		return ftpm_tpm2_selftest(resp);
 	case TPM2_CC_GET_CAPABILITY:
@@ -629,6 +821,12 @@ static int ftpm_process_tpm2(struct gl2_ftpm_state *st,
 		return ftpm_tpm2_pcr_extend(st, ro, tag, cmd, size, resp);
 	case TPM2_CC_GET_RANDOM:
 		return ftpm_tpm2_get_random(st, tag, cmd, size, resp);
+	/* Locality-0 adversarial policy: direct AK Quote & hierarchy mutations refused */
+	case TPM2_CC_QUOTE:
+	case TPM2_CC_HIERARCHY_CHANGE_AUTH:
+		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+	case TPM2_CC_PCR_ALLOCATE:
+	case TPM2_CC_CLEAR:
 	default:
 		return ftpm_tpm2_err(resp, TPM2_RC_COMMAND_CODE);
 	}
@@ -650,14 +848,19 @@ static void ftpm_hash_selected_pcrs(struct gl2_ftpm_state *st, uint32_t mask,
 	ftpm_sha256_final(&ctx, out);
 }
 
+/*
+ * Remotely verifiable ECDSA P-256 GL2 quote signed by ak_priv inside STATE.
+ * Verified externally with ro->ak_spki over SHA-256("Aurora/GL2-fTPM/Quote/v2" || body).
+ */
 static int64_t ftpm_op_quote(struct gl2_ftpm_state *st,
 			     struct gl2_ftpm_ro_view *ro,
 			     struct gl2_ftpm_mailbox *mb,
 			     uint32_t pcr_mask)
 {
-	static const char domain[] = "Aurora/GL2-fTPM/Quote/v1";
+	static const char domain[] = "Aurora/GL2-fTPM/Quote/v2";
 	struct gl2_ftpm_quote q;
-	uint8_t msg[sizeof(domain) + sizeof(struct gl2_ftpm_quote) - 32];
+	struct ftpm_sha256_ctx ctx;
+	uint8_t digest[32], hedge[32];
 	uint32_t mask = pcr_mask & ((1U << GL2_FTPM_PCR_COUNT) - 1U);
 
 	ftpm_memset(&q, 0, sizeof(q));
@@ -666,18 +869,147 @@ static int64_t ftpm_op_quote(struct gl2_ftpm_state *st,
 	q.pcr_mask = mask;
 	q.pcr_gen = ro->pcr_gen;
 	q.boot_epoch = st->boot_epoch;
-	ftpm_memcpy(q.ak_id, ro->ak_id, 32);
+	ftpm_memcpy(q.ak_id, st->ak_hash, 32);
 	ftpm_memcpy(q.nonce, mb->cmd_buf, 32);
 	ftpm_hash_selected_pcrs(st, mask, q.pcr_digest);
 
-	ftpm_memcpy(msg, domain, sizeof(domain));
-	ftpm_memcpy(msg + sizeof(domain), &q, sizeof(q) - 32);
-	ftpm_hmac_sha256(st->ak, msg, sizeof(msg), q.mac);
+	ftpm_sha256_init(&ctx);
+	ftpm_sha256_update(&ctx, domain, sizeof(domain));
+	ftpm_sha256_update(&ctx, &q, offsetof(struct gl2_ftpm_quote, sig_r));
+	ftpm_sha256_final(&ctx, digest);
+
+	ftpm_drbg_bytes(st, hedge, sizeof(hedge));
+	if (ftpm_p256_ecdsa_sign(st->ak_priv, digest, hedge, q.sig_r, q.sig_s) != 0) {
+		ftpm_zero(digest, sizeof(digest));
+		ftpm_zero(hedge, sizeof(hedge));
+		return -5; /* -EIO */
+	}
 
 	ftpm_memcpy(mb->resp_buf, &q, sizeof(q));
-	mb->resp_len = sizeof(q);
-	ftpm_zero(msg, sizeof(msg));
+	mb->resp_len = (uint32_t)sizeof(q);
+	ftpm_zero(digest, sizeof(digest));
+	ftpm_zero(hedge, sizeof(hedge));
 	return (int64_t)sizeof(q);
+}
+
+/*
+ * Exact aurora-platform#89 attestation quote inside GL2:
+ *   1. Refuses all-zero 32-byte server challenge N or non-zero flags.
+ *   2. Computes P = SHA-256(PCR[0..7, 9..12, 14]) (13 PCRs).
+ *   3. Builds exact 145-byte TCG TPMS_ATTEST with qualifyingData = N and
+ *      pcrSelect = 00000001000b03ff5e00.
+ *   4. Signs SHA-256(TPMS_ATTEST) with non-exportable P-256 ak_priv into exact
+ *      72-byte TCG TPMT_SIGNATURE.
+ *   5. Computes d = SHA-256("Aurora/EL2/AK-Binding/v1\0" || N || H(AK_SPKI) || P).
+ */
+static int64_t ftpm_op_attest_quote(struct gl2_ftpm_state *st,
+				    struct gl2_ftpm_mailbox *mb,
+				    uint64_t flags)
+{
+	static const uint8_t pcr_idx_89[13] = {
+		0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14,
+	};
+	static const uint8_t pcr_select_89[10] = {
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x0b, 0x03, 0xff, 0x5e, 0x00,
+	};
+	static const uint8_t attest_domain_v1[25] = {
+		'A', 'u', 'r', 'o', 'r', 'a', '/', 'E', 'L', '2', '/', 'A', 'K',
+		'-', 'B', 'i', 'n', 'd', 'i', 'n', 'g', '/', 'v', '1', 0x00,
+	};
+	uint8_t nonce[32];
+	uint8_t tpms_hash[32];
+	uint8_t hedge[32];
+	uint8_t sig_r[32], sig_s[32];
+	struct ftpm_sha256_ctx ctx;
+	struct gl2_ftpm_attest_reply rep_buf;
+	struct gl2_ftpm_attest_reply *rep = &rep_buf;
+
+	if (flags != 0ULL)
+		return -22; /* -EINVAL */
+
+	/* Anti-TOCTOU copy of 32-byte server challenge N into GL2 stack */
+	ftpm_memcpy(nonce, mb->cmd_buf, sizeof(nonce));
+	if (ftpm_is_all_zero(nonce, sizeof(nonce)))
+		return -22; /* -EINVAL */
+
+	ftpm_memset(rep, 0, sizeof(*rep));
+	rep->magic = GL2_FTPM_ATTEST_MAGIC;
+	rep->version = GL2_FTPM_ABI_VERSION;
+	rep->ak_spki_len = GL2_FTPM_AK_SPKI_LEN;
+	ftpm_memcpy(rep->ak_spki, st->ak_spki, GL2_FTPM_AK_SPKI_LEN);
+
+	/* Compute composite P = SHA-256(PCR[0] || ... || PCR[14]) over exact 13 #89 PCRs */
+	ftpm_sha256_init(&ctx);
+	for (size_t i = 0; i < sizeof(pcr_idx_89); i++)
+		ftpm_sha256_update(&ctx, st->pcrs[pcr_idx_89[i]], 32);
+	ftpm_sha256_final(&ctx, rep->pcr_digest);
+
+	/* Compute d = SHA-256("Aurora/EL2/AK-Binding/v1\0" || N || H(AK_SPKI) || P) */
+	ftpm_sha256_init(&ctx);
+	ftpm_sha256_update(&ctx, attest_domain_v1, sizeof(attest_domain_v1));
+	ftpm_sha256_update(&ctx, nonce, sizeof(nonce));
+	ftpm_sha256_update(&ctx, st->ak_hash, 32);
+	ftpm_sha256_update(&ctx, rep->pcr_digest, 32);
+	ftpm_sha256_final(&ctx, rep->binding_digest);
+
+	/* Build exact 145-byte TCG TPMS_ATTEST */
+	uint32_t pos = 0;
+	uint8_t *t = rep->tpms;
+
+	ftpm_put_be32(t + pos, TPM2_GENERATED_VALUE);	pos += 4;
+	ftpm_put_be16(t + pos, TPM2_ST_ATTEST_QUOTE);	pos += 2;
+	/* qualifiedSigner: TPM2B_NAME */
+	ftpm_put_be16(t + pos, GL2_FTPM_AK_NAME_LEN);	pos += 2;
+	ftpm_memcpy(t + pos, st->ak_name, GL2_FTPM_AK_NAME_LEN);
+	pos += GL2_FTPM_AK_NAME_LEN;
+	/* extraData: TPM2B_DATA = N */
+	ftpm_put_be16(t + pos, 32);			pos += 2;
+	ftpm_memcpy(t + pos, nonce, 32);		pos += 32;
+	/* clockInfo: TPMS_CLOCK_INFO (17 bytes) */
+	ftpm_put_be64(t + pos, ftpm_cntpct() - st->boot_epoch);
+	pos += 8;
+	ftpm_put_be32(t + pos, st->reset_count);	pos += 4;
+	ftpm_put_be32(t + pos, st->restart_count);	pos += 4;
+	t[pos++] = 1; /* safe = YES */
+	/* firmwareVersion (8 bytes) */
+	ftpm_put_be64(t + pos, 0x0001000000000002ULL);	pos += 8;
+	/* attested.quote: TPMS_QUOTE_INFO */
+	ftpm_memcpy(t + pos, pcr_select_89, sizeof(pcr_select_89));
+	pos += (uint32_t)sizeof(pcr_select_89);
+	ftpm_put_be16(t + pos, 32);			pos += 2;
+	ftpm_memcpy(t + pos, rep->pcr_digest, 32);	pos += 32;
+	rep->tpms_len = pos; /* 145 bytes */
+
+	/* Sign SHA-256(TPMS_ATTEST) with ak_priv -> exact 72-byte TPMT_SIGNATURE */
+	ftpm_sha256_once(rep->tpms, rep->tpms_len, tpms_hash);
+	ftpm_drbg_bytes(st, hedge, sizeof(hedge));
+	if (ftpm_p256_ecdsa_sign(st->ak_priv, tpms_hash, hedge, sig_r, sig_s) != 0) {
+		ftpm_zero(rep, sizeof(*rep));
+		ftpm_zero(tpms_hash, sizeof(tpms_hash));
+		ftpm_zero(hedge, sizeof(hedge));
+		return -5;
+	}
+
+	uint32_t spos = 0;
+
+	ftpm_put_be16(rep->sig + spos, TPM2_ALG_ECDSA);	spos += 2;
+	ftpm_put_be16(rep->sig + spos, TPM2_ALG_SHA256); spos += 2;
+	ftpm_put_be16(rep->sig + spos, 32);		spos += 2;
+	ftpm_memcpy(rep->sig + spos, sig_r, 32);	spos += 32;
+	ftpm_put_be16(rep->sig + spos, 32);		spos += 2;
+	ftpm_memcpy(rep->sig + spos, sig_s, 32);	spos += 32;
+	rep->sig_len = spos; /* 72 bytes */
+
+	ftpm_memcpy(mb->resp_buf, rep, sizeof(*rep));
+	mb->resp_len = (uint32_t)sizeof(*rep);
+
+	ftpm_zero(rep, sizeof(*rep));
+	ftpm_zero(tpms_hash, sizeof(tpms_hash));
+	ftpm_zero(hedge, sizeof(hedge));
+	ftpm_zero(sig_r, sizeof(sig_r));
+	ftpm_zero(sig_s, sizeof(sig_s));
+	ftpm_zero(nonce, sizeof(nonce));
+	return (int64_t)sizeof(*rep);
 }
 
 static void ftpm_derive_seal_keys(struct gl2_ftpm_state *st, uint32_t mask,
@@ -819,12 +1151,12 @@ static int64_t ftpm_op_unseal(struct gl2_ftpm_state *st,
 }
 
 int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
-			  uint64_t arg1, uint64_t arg2)
+			  uint64_t arg1, uint64_t arg2, uint64_t cpu_slot_1based)
 {
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
 	struct gl2_ftpm_mailbox *mb = (struct gl2_ftpm_mailbox *)(base + GL2_FTPM_MBOX_OFF);
-	uint32_t token = ftpm_cpu_token();
+	uint32_t slot = (uint32_t)cpu_slot_1based;
 	int64_t ret = -38; /* -ENOSYS */
 
 	(void)arg2;
@@ -835,6 +1167,9 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 
 	if (st->magic != GL2_FTPM_STATE_MAGIC || ro->magic != GL2_FTPM_RO_MAGIC)
 		return -5; /* -EIO */
+
+	if (slot == 0 || slot > GL2_FTPM_MAX_CPUS)
+		return -22; /* -EINVAL */
 
 	switch (op) {
 	case GL2_FTPM_OP_PING:
@@ -851,7 +1186,7 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 
 		if (arg0 < 10 || arg0 > GL2_FTPM_MAX_TPM_BUF)
 			return -22;
-		ftpm_spin_lock(&st->lock, token);
+		ftpm_spin_lock(st, slot);
 		ftpm_memcpy(st->scratch_cmd, mb->cmd_buf, cmd_len);
 		int rlen = ftpm_process_tpm2(st, ro, st->scratch_cmd, cmd_len,
 					     st->scratch_resp);
@@ -868,46 +1203,35 @@ int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 		ftpm_zero(st->scratch_cmd, cmd_len);
 		if (rlen > 0)
 			ftpm_zero(st->scratch_resp, (size_t)rlen);
-		ftpm_spin_unlock(&st->lock);
+		ftpm_spin_unlock(st);
 		return ret;
 	}
 
 	case GL2_FTPM_OP_QUOTE:
-		ftpm_spin_lock(&st->lock, token);
+		ftpm_spin_lock(st, slot);
 		ret = ftpm_op_quote(st, ro, mb, (uint32_t)arg0);
-		ftpm_spin_unlock(&st->lock);
+		ftpm_spin_unlock(st);
 		return ret;
 
 	case GL2_FTPM_OP_SEAL:
-		ftpm_spin_lock(&st->lock, token);
+		ftpm_spin_lock(st, slot);
 		ret = ftpm_op_seal(st, mb, (uint32_t)arg0, (uint32_t)arg1);
-		ftpm_spin_unlock(&st->lock);
+		ftpm_spin_unlock(st);
 		return ret;
 
 	case GL2_FTPM_OP_UNSEAL:
-		ftpm_spin_lock(&st->lock, token);
+		ftpm_spin_lock(st, slot);
 		ret = ftpm_op_unseal(st, mb, (uint32_t)arg0);
-		ftpm_spin_unlock(&st->lock);
+		ftpm_spin_unlock(st);
+		return ret;
+
+	case GL2_FTPM_OP_ATTEST_QUOTE:
+		ftpm_spin_lock(st, slot);
+		ret = ftpm_op_attest_quote(st, mb, arg0);
+		ftpm_spin_unlock(st);
 		return ret;
 
 	default:
 		return -38; /* -ENOSYS */
 	}
-}
-
-/*
- * Called by the abort stub with the stack reset to the entry frame, before it
- * returns -EFAULT to the caller: a call that faulted while it held the state
- * lock would otherwise leave every later call, on every CPU, spinning on it.
- */
-void gl2_ftpm_abort_cleanup(uintptr_t base)
-{
-	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
-
-	if (st->lock != ftpm_cpu_token())
-		return;
-
-	ftpm_zero(st->scratch_cmd, sizeof(st->scratch_cmd));
-	ftpm_zero(st->scratch_resp, sizeof(st->scratch_resp));
-	ftpm_spin_unlock(&st->lock);
 }
