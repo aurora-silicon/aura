@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(1)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(2)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -57,31 +57,53 @@
 #define GL2_PT_OP_WRITE_BATCH		_GL2_PT_ULL(0x0106) /* x1=batch_pa, x2=cnt, x3=flags -> x1=fail_idx */
 #define GL2_PT_OP_XCHG_ENTRY		_GL2_PT_ULL(0x0107) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl -> x1=old */
 #define GL2_PT_OP_CMPXCHG_ENTRY		_GL2_PT_ULL(0x0108) /* x1=tbl_pa, x2=idx, x3=old, x4=new, x5=lvl -> x1=actual */
-#define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=ttbr0_meta */
+#define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=asid[15:0] (CnP=0) */
 #define GL2_PT_OP_APPROVE_EXEC		_GL2_PT_ULL(0x010A) /* x1=start_pa, x2=pages, x3=flags -> x1=fail_idx */
 #define GL2_PT_OP_PARK			_GL2_PT_ULL(0x010B) /* Park secondary CPU during activation */
+#define GL2_PT_OP_ARM_CPU		_GL2_PT_ULL(0x010C) /* x1=arm_flags (0=arm, BIT(0)=rearm) */
+#define GL2_PT_OP_SET_TCR		_GL2_PT_ULL(0x010D) /* x1=tcr_el1 */
+#define GL2_PT_OP_SET_SCTLR		_GL2_PT_ULL(0x010E) /* x1=sctlr_el1 */
+#define GL2_PT_OP_SET_MAIR		_GL2_PT_ULL(0x010F) /* x1=mair_el1 (must equal baseline) */
+#define GL2_PT_OP_SET_HCR		_GL2_PT_ULL(0x0110) /* x1=hcr_el2 (host baseline or guest class) */
+#define GL2_PT_OP_SET_STAGE2		_GL2_PT_ULL(0x0111) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr_el2 */
+#define GL2_PT_OP_ENTER_GUEST_CTX	_GL2_PT_ULL(0x0112) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr, x4=guest_hcr */
+#define GL2_PT_OP_LEAVE_GUEST_CTX	_GL2_PT_ULL(0x0113) /* x1=leave_flags (BIT(0)=unpin_s2) */
+#define GL2_PT_OP_STAGE2_TLBI		_GL2_PT_ULL(0x0114) /* x1=s2_root_pa, x2=vttbr_meta, x3=op, x4=arg0, x5=arg1 */
+#define GL2_PT_OP_SET_CPU_START		_GL2_PT_ULL(0x0115) /* x1=target_cpu, x2=req_pa, x3=flags */
+#define GL2_PT_OP_PREPARE_SLEEP		_GL2_PT_ULL(0x0116) /* x1=flags (0): SCTLR.C=0, unpin, park CPU */
+/* Reserved opcodes for planned device-facing register write + TLBI (returns -ENOSYS) */
+#define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: TGE=0, 2 MMIO words, TLBI, restore HCR */
+#define GL2_PT_OP_DEV_TLBI_BATCH	_GL2_PT_ULL(0x0118) /* RESERVED: batched form of GL2_PT_OP_DEV_TLBI */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
-#define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0) /* 32 MiB L2 block leaves validated per-frame */
-#define GL2_PT_FEAT_BATCH		(_GL2_PT_ULL(1) << 1) /* All-or-nothing WRITE_BATCH supported */
-#define GL2_PT_FEAT_XCHG		(_GL2_PT_ULL(1) << 2) /* XCHG_ENTRY and CMPXCHG_ENTRY supported */
-#define GL2_PT_FEAT_EXEC_APPROVE	(_GL2_PT_ULL(1) << 3) /* APPROVE_EXEC backed by live code scanner */
-#define GL2_PT_FEAT_READY		(_GL2_PT_ULL(1) << 4) /* Frame table + monitor TTBR0 reserved */
-#define GL2_PT_FEAT_ACTIVE		(_GL2_PT_ULL(1) << 5) /* Kernel root adopted; enforcement active */
-#define GL2_PT_FEAT_LOCKED_EL1		(_GL2_PT_ULL(1) << 6) /* Hardware SPRR_CONFIG + KERNEL_PERM locked */
-#define GL2_PT_FEAT_EXEC_REVOKE		(_GL2_PT_ULL(1) << 7) /* RETYPE(KERNEL_EXEC -> ORDINARY) supported */
-#define GL2_PT_FEAT_MON_TTBR0		(_GL2_PT_ULL(1) << 8) /* Monitor uses private TTBR0 for RAM/FT access */
-#define GL2_PT_FEAT_PARK		(_GL2_PT_ULL(1) << 9) /* GL2_PT_OP_PARK activation barrier supported */
+#define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
+#define GL2_PT_FEAT_BATCH		(_GL2_PT_ULL(1) << 1)  /* All-or-nothing WRITE_BATCH supported */
+#define GL2_PT_FEAT_XCHG		(_GL2_PT_ULL(1) << 2)  /* XCHG_ENTRY and CMPXCHG_ENTRY supported */
+#define GL2_PT_FEAT_EXEC_APPROVE	(_GL2_PT_ULL(1) << 3)  /* APPROVE_EXEC backed by live code scanner */
+#define GL2_PT_FEAT_READY		(_GL2_PT_ULL(1) << 4)  /* Frame table + monitor TTBR0 reserved */
+#define GL2_PT_FEAT_ACTIVE		(_GL2_PT_ULL(1) << 5)  /* Kernel root adopted; enforcement active */
+#define GL2_PT_FEAT_LOCKED_EL1		(_GL2_PT_ULL(1) << 6)  /* Hardware SPRR_CONFIG + KERNEL_PERM locked */
+#define GL2_PT_FEAT_EXEC_REVOKE		(_GL2_PT_ULL(1) << 7)  /* RETYPE(KERNEL_EXEC -> ORDINARY) supported */
+#define GL2_PT_FEAT_MON_TTBR0		(_GL2_PT_ULL(1) << 8)  /* Monitor uses private TTBR0 for RAM/FT access */
+#define GL2_PT_FEAT_PARK		(_GL2_PT_ULL(1) << 9)  /* GL2_PT_OP_PARK activation barrier supported */
+#define GL2_PT_FEAT_ARM_GXF		(_GL2_PT_ULL(1) << 10) /* Per-CPU GXF lock arming (GL2_PT_OP_ARM_CPU) */
+#define GL2_PT_FEAT_REG_OPS		(_GL2_PT_ULL(1) << 11) /* Mediated TCR/SCTLR/MAIR/HCR ops */
+#define GL2_PT_FEAT_STAGE2		(_GL2_PT_ULL(1) << 12) /* Stage-2 tables, VTCR/VTTBR, guest switch & TLBI */
+#define GL2_PT_FEAT_CPU_LIFECYCLE	(_GL2_PT_ULL(1) << 13) /* SET_CPU_START & PREPARE_SLEEP lifecycle ops */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
-#define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0) /* Maximum entries per WRITE_BATCH */
-#define GL2_PT_CAP_GRANULE_SHIFT	_GL2_PT_ULL(1) /* Translation granule log2 bytes (14) */
-#define GL2_PT_CAP_RAM_BASE		_GL2_PT_ULL(2) /* Physical start of managed RAM */
-#define GL2_PT_CAP_RAM_SIZE		_GL2_PT_ULL(3) /* Managed RAM span in bytes */
-#define GL2_PT_CAP_FRAME_TABLE_PA	_GL2_PT_ULL(4) /* Physical base of frame table (0 if unreserved) */
-#define GL2_PT_CAP_FRAME_TABLE_SIZE	_GL2_PT_ULL(5) /* Reserved frame table bytes (0 if unreserved) */
-#define GL2_PT_CAP_MAX_CPUS		_GL2_PT_ULL(6) /* Maximum CPUs supported by monitor */
-#define GL2_PT_CAP_MON_ASID		_GL2_PT_ULL(7) /* Reserved ASID for monitor private TTBR0 */
+#define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
+#define GL2_PT_CAP_GRANULE_SHIFT	_GL2_PT_ULL(1)  /* Translation granule log2 bytes (14) */
+#define GL2_PT_CAP_RAM_BASE		_GL2_PT_ULL(2)  /* Physical start of managed RAM */
+#define GL2_PT_CAP_RAM_SIZE		_GL2_PT_ULL(3)  /* Managed RAM span in bytes */
+#define GL2_PT_CAP_FRAME_TABLE_PA	_GL2_PT_ULL(4)  /* Physical base of frame table (0 if unreserved) */
+#define GL2_PT_CAP_FRAME_TABLE_SIZE	_GL2_PT_ULL(5)  /* Reserved frame table bytes (0 if unreserved) */
+#define GL2_PT_CAP_MAX_CPUS		_GL2_PT_ULL(6)  /* Maximum CPUs supported by monitor */
+#define GL2_PT_CAP_MON_ASID		_GL2_PT_ULL(7)  /* Reserved ASID for monitor private TTBR0 */
+#define GL2_PT_CAP_TCR_MUTABLE_MASK	_GL2_PT_ULL(8)  /* Runtime-mutable bits in TCR_EL1 */
+#define GL2_PT_CAP_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(9)  /* Runtime-mutable bits in SCTLR_EL1 */
+#define GL2_PT_CAP_HCR_GUEST_MUST_SET	_GL2_PT_ULL(10) /* Bits required to be 1 in guest HCR_EL2 */
+#define GL2_PT_CAP_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(11) /* Bits required to be 0 in guest HCR_EL2 */
 
 /* Explicit status / error codes (match POSIX negative errno magnitudes) */
 #define GL2_PT_OK			0
@@ -97,9 +119,54 @@
 
 /* Physical frame types (one 8-byte record per 16 KiB RAM frame) */
 #define GL2_PT_FRAME_ORDINARY		_GL2_PT_U(0)
-#define GL2_PT_FRAME_PT			_GL2_PT_U(1)
+#define GL2_PT_FRAME_PT			_GL2_PT_U(1) /* Stage-1 page-table page */
 #define GL2_PT_FRAME_KERNEL_EXEC	_GL2_PT_U(2)
 #define GL2_PT_FRAME_MONITOR		_GL2_PT_U(3)
+#define GL2_PT_FRAME_S2_PT		_GL2_PT_U(4) /* Stage-2 (guest IPA->PA) page-table page */
+
+/* Per-CPU lifecycle state machine */
+#define GL2_PT_CPU_NEVER_STARTED	_GL2_PT_U(0) /* Not yet armed since boot */
+#define GL2_PT_CPU_ARMED		_GL2_PT_U(1) /* Armed and running under GXF lock */
+#define GL2_PT_CPU_PARKED_SLEEP		_GL2_PT_U(2) /* Parked via PREPARE_SLEEP for power-down */
+#define GL2_PT_CPU_REARMED		_GL2_PT_U(3) /* Re-armed after wake from deep sleep/offline */
+
+/* GL2_PT_OP_ARM_CPU flags (x1) */
+#define GL2_PT_ARM_REARM		(_GL2_PT_ULL(1) << 0) /* Re-arm from PARKED_SLEEP on wake */
+
+/* GL2_PT_OP_LEAVE_GUEST_CTX flags (x1) */
+#define GL2_PT_LEAVE_UNPIN_S2		(_GL2_PT_ULL(1) << 0) /* Clear VTTBR_EL2 and unpin active S2 root */
+
+/* GL2_PT_OP_STAGE2_TLBI operations (x3) and flags */
+#define GL2_PT_S2_TLBI_VMALLS12		_GL2_PT_ULL(0) /* Invalidate all S1+S2 entries for VMID */
+#define GL2_PT_S2_TLBI_IPA		_GL2_PT_ULL(1) /* x4=ipa_op(IPA[55:12]), x5=flags */
+#define GL2_PT_S2_TLBI_IPA_RANGE	_GL2_PT_ULL(2) /* x4=start_ipa>>12, x5=count | flags<<32 */
+#define GL2_PT_S2_TLBI_F_LEAF		(_GL2_PT_ULL(1) << 0) /* Use IPAS2LE1IS (leaf only) */
+#define GL2_PT_S2_TLBI_F_SKIP_S1	(_GL2_PT_ULL(1) << 1) /* Skip follow-up guest VMALLE1IS */
+#define GL2_PT_S2_TLBI_MAX_PAGES	_GL2_PT_U(512)
+
+/*
+ * GXF_CONFIG_EL1 lock bits (single-machine M4 observation; see gl2_ptmon_abi.md):
+ *   bit 0: GXF enabled
+ *   bit 3: EL2 lock (traps EL2 writes to GXF_ENTER/ABORT/CONFIG; GL2 can clear)
+ *   bit 5: sticky lock (same, plus traps later GL2 writes; opt-in only)
+ */
+#define GL2_GXF_CONFIG_EN		(_GL2_PT_ULL(1) << 0)
+#define GL2_GXF_CONFIG_LOCK_EL2		(_GL2_PT_ULL(1) << 3)
+#define GL2_GXF_CONFIG_LOCK_STICKY	(_GL2_PT_ULL(1) << 5)
+
+/*
+ * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
+ *   TCR_EL1 mutable  : T0SZ[5:0] (subject to >= min_t0sz) | EPD0[7]
+ *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] |
+ *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44]
+ *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | FMO[3] | IMO[4] | AMO[5] |
+ *                                 TSC[19] | TIDCP[20] | TACR[21] | RW[31] | E2H[34]
+ *                      MUST_CLR = DC[12] | TGE[27] | NV[42] | NV1[43] | NV2[45]
+ */
+#define GL2_PT_TCR_MUTABLE_MASK		_GL2_PT_ULL(0x00000000000000BF)
+#define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x000017C8C8002000)
+#define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x000000048038003B)
+#define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x00002C0008001000)
 
 /* Translation table root domains (TTBR0 vs TTBR1) */
 #define GL2_PT_ROOT_USER		_GL2_PT_U(0) /* Lower VA space (TTBR0) */
@@ -138,6 +205,27 @@ struct gl2_pt_batch_entry {
 	uint64_t new_pte;
 	uint32_t index;
 	uint32_t expected_level;
+};
+
+/*
+ * Per-CPU start/wake request passed by physical address to GL2_PT_OP_SET_CPU_START.
+ * Layout is fixed across ABI v1.x (64 bytes, naturally aligned).
+ *
+ * The bootloader reset vector arms and locks GXF on the waking/starting CPU,
+ * installs these monitor-validated register values, turns the MMU on with
+ * kernel_root_pa, and enters the kernel at entry_va (which must translate in
+ * kernel_root_pa to a GL2_PT_FRAME_KERNEL_EXEC frame with k_exec permission)
+ * with x0 = context_arg.
+ */
+struct gl2_pt_cpu_start_req {
+	uint64_t kernel_root_pa;
+	uint64_t tcr_el1;
+	uint64_t mair_el1;
+	uint64_t sctlr_el1;
+	uint64_t vbar_el1;
+	uint64_t entry_va;
+	uint64_t context_arg;
+	uint64_t flags;
 };
 
 /*
