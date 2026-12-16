@@ -650,42 +650,22 @@ static inline bool gl2_pt_is_frozen_path_slot(const struct gl2_pt_state *pt,
  * Decode 4-bit SPRR permission nibbles (matches enum SPRR_val_t in
  * src/memory.c and sprr_el_rwx[] / sprr_gl_rwx[] in src/hv/hv_sprr.c).
  */
-static uint8_t gl2_pt_sprr_el_rwx(uint32_t nibble)
+static inline __attribute__((always_inline)) uint8_t
+gl2_pt_sprr_el_rwx(uint32_t nibble)
 {
-	static const uint8_t tbl[16] = {
-		0,
-		GL2_SPRR_R | GL2_SPRR_X,
-		GL2_SPRR_R,
-		GL2_SPRR_R | GL2_SPRR_W,
-		0,
-		GL2_SPRR_R | GL2_SPRR_X,
-		GL2_SPRR_R,
-		0,
-		0,
-		GL2_SPRR_X,
-		GL2_SPRR_R,
-		GL2_SPRR_R | GL2_SPRR_W,
-		0,
-		GL2_SPRR_R | GL2_SPRR_X,
-		GL2_SPRR_R,
-		GL2_SPRR_R | GL2_SPRR_W,
-	};
-
-	return tbl[nibble & 0xFU];
+	/*
+	 * 4-bit packed LUT for nibbles 0..15 (exact match to hv_sprr.c):
+	 *   0:0, 1:RX(5), 2:R(4), 3:RW(6), 4:0, 5:RX(5), 6:R(4), 7:0,
+	 *   8:0, 9:X(1), 10:R(4), 11:RW(6), 12:0, 13:RX(5), 14:R(4), 15:RW(6)
+	 */
+	return (uint8_t)((0x6450641004506450ULL >> ((nibble & 0xFU) * 4U)) & 0xFU);
 }
 
-static uint8_t gl2_pt_sprr_gl_rwx(uint32_t nibble)
+static inline __attribute__((always_inline)) uint8_t
+gl2_pt_sprr_gl_rwx(uint32_t nibble)
 {
-	static const uint8_t tbl[16] = {
-		0, 0, 0, 0,
-		GL2_SPRR_R | GL2_SPRR_X, GL2_SPRR_R | GL2_SPRR_X,
-		GL2_SPRR_R | GL2_SPRR_X, GL2_SPRR_R | GL2_SPRR_X,
-		GL2_SPRR_R, GL2_SPRR_R, GL2_SPRR_R, GL2_SPRR_R,
-		GL2_SPRR_R | GL2_SPRR_W, GL2_SPRR_R | GL2_SPRR_W,
-		GL2_SPRR_R | GL2_SPRR_W, GL2_SPRR_R | GL2_SPRR_W,
-	};
-
-	return tbl[nibble & 0xFU];
+	/* 0..3:0, 4..7:RX(5), 8..11:R(4), 12..15:RW(6) */
+	return (uint8_t)((0x6450U >> (nibble & 0xCU)) & 0xFU);
 }
 
 struct gl2_pt_leaf_perm {
@@ -702,8 +682,8 @@ struct gl2_pt_leaf_perm {
  * architecture-defined PTE bits. Independent of unlocked SPRR_PERM_EL0:
  * any user-accessible slot (AP[1] == 1) is conservatively treated as writable.
  */
-static struct gl2_pt_leaf_perm gl2_pt_decode_leaf_perm(const struct gl2_pt_state *pt,
-						       uint64_t pte)
+static inline __attribute__((always_inline)) struct gl2_pt_leaf_perm
+gl2_pt_decode_leaf_perm(const struct gl2_pt_state *pt, uint64_t pte)
 {
 	struct gl2_pt_leaf_perm p;
 	uint32_t slot = gl2_pt_sprr_slot(pte);
@@ -747,8 +727,8 @@ static inline void gl2_pt_adopt_lock_release(struct gl2_pt_state *pt)
 	__atomic_store_n(&pt->adopt_lock, 0U, __ATOMIC_RELEASE);
 }
 
-static int gl2_pt_lock_pt_frame(struct gl2_pt_state *pt, uint64_t pfn,
-				uint64_t *fr_out)
+static inline __attribute__((always_inline)) int
+gl2_pt_lock_pt_frame(struct gl2_pt_state *pt, uint64_t pfn, uint64_t *fr_out)
 {
 	uint64_t *frames = gl2_pt_frames(pt);
 
@@ -3581,9 +3561,10 @@ struct gl2_pt_table_info {
 	uint32_t max_entries;
 };
 
-static int gl2_pt_table_check_and_info(uint64_t fr, uint64_t table_pa,
-				       uint32_t expected_level,
-				       struct gl2_pt_table_info *info)
+static inline __attribute__((always_inline)) int
+gl2_pt_table_check_and_info(uint64_t fr, uint64_t table_pa,
+			    uint32_t expected_level,
+			    struct gl2_pt_table_info *info)
 {
 	uint32_t type = gl2_fr_type(fr);
 
@@ -5010,12 +4991,13 @@ static uint64_t gl2_pt_reg_oneway_initial(uint64_t val, uint64_t set_only_mask,
 	return (val & set_only_mask) | (~val & clr_only_mask);
 }
 
-static bool gl2_pt_reg_policy_check(uint64_t val, uint64_t baseline,
-				    uint64_t mutable_mask,
-				    uint64_t set_only_mask,
-				    uint64_t clr_only_mask,
-				    uint64_t latched,
-				    uint64_t *next_latched_out)
+static inline __attribute__((always_inline)) bool
+gl2_pt_reg_policy_check(uint64_t val, uint64_t baseline,
+			uint64_t mutable_mask,
+			uint64_t set_only_mask,
+			uint64_t clr_only_mask,
+			uint64_t latched,
+			uint64_t *next_latched_out)
 {
 	uint64_t allowed = mutable_mask | set_only_mask | clr_only_mask;
 

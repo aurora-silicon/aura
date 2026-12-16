@@ -882,7 +882,7 @@ static int ftpm_tpm2_flush_context(const uint8_t *cmd, uint32_t cmd_len,
 	return 10;
 }
 
-static int ftpm_process_tpm2(struct gl2_ftpm_state *st,
+static __attribute__((noinline)) int ftpm_process_tpm2(struct gl2_ftpm_state *st,
 			     struct gl2_ftpm_ro_view *ro,
 			     const uint8_t *cmd, uint32_t cmd_len,
 			     uint8_t *resp)
@@ -1125,9 +1125,9 @@ static void ftpm_xor_stream(const uint8_t enc_key[32], const uint8_t *in,
 	ftpm_zero(ks, sizeof(ks));
 }
 
-static int64_t ftpm_op_seal(struct gl2_ftpm_state *st,
-			    struct gl2_ftpm_mailbox *mb,
-			    uint32_t pcr_mask, uint32_t pt_len)
+static __attribute__((noinline)) int64_t ftpm_op_seal(struct gl2_ftpm_state *st,
+						      struct gl2_ftpm_mailbox *mb,
+						      uint32_t pcr_mask, uint32_t pt_len)
 {
 	struct gl2_ftpm_sealed_hdr hdr;
 	uint8_t enc_key[32], mac_key[32];
@@ -1166,9 +1166,9 @@ static int64_t ftpm_op_seal(struct gl2_ftpm_state *st,
 	return (int64_t)total;
 }
 
-static int64_t ftpm_op_unseal(struct gl2_ftpm_state *st,
-			      struct gl2_ftpm_mailbox *mb,
-			      uint32_t blob_len)
+static __attribute__((noinline)) int64_t ftpm_op_unseal(struct gl2_ftpm_state *st,
+							struct gl2_ftpm_mailbox *mb,
+							uint32_t blob_len)
 {
 	struct gl2_ftpm_sealed_hdr hdr;
 	uint8_t enc_key[32], mac_key[32], expect_mac[32];

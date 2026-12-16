@@ -46,6 +46,7 @@ CC := $(TOOLCHAIN)clang $(CLANG_TARGET)
 AS := $(TOOLCHAIN)clang $(CLANG_TARGET)
 LD := $(LLDDIR)ld.lld
 OBJCOPY := $(TOOLCHAIN)llvm-objcopy
+OBJDUMP := $(TOOLCHAIN)llvm-objdump
 CLANG_FORMAT ?= $(TOOLCHAIN)clang-format
 EXTRA_CFLAGS ?=
 else
@@ -53,6 +54,7 @@ CC := $(TOOLCHAIN)$(ARCH)gcc
 AS := $(TOOLCHAIN)$(ARCH)gcc
 LD := $(TOOLCHAIN)$(ARCH)ld
 OBJCOPY := $(TOOLCHAIN)$(ARCH)objcopy
+OBJDUMP := $(TOOLCHAIN)$(ARCH)objdump
 CLANG_FORMAT ?= clang-format
 EXTRA_CFLAGS ?= -Wstack-usage=2048
 endif
@@ -488,6 +490,17 @@ GL2_FTPM_CFLAGS := -Oz -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC
 	-mgeneral-regs-only -nostdinc -isystem $(shell $(CC) -print-file-name=include) \
 	-isystem sysinc -Isrc
 
+# The GL2 page-table monitor core (gl2_pt_core.o) runs on every page-table
+# update and guest world switch and lives outside the vital Stage 2 prefix
+# (64 KiB CODE window). Compile gl2_pt_core.o with -Os (and -mno-outline on
+# Clang so hot paths avoid OUTLINED_FUNCTION_* stubs), while keeping
+# gl2_ptmon_core.o (which also hosts fTPM P-256 attestation), gl2_pt_insn_scan.o,
+# and gl2_pt_loader_core.o at -Oz so gl2_ptmon_blob.bin fits the 64 KiB cap.
+GL2_PTMON_OPT_CFLAGS := $(filter-out -Oz,$(GL2_FTPM_CFLAGS)) -Os \
+	$(if $(filter 1,$(USE_CLANG)),-mno-outline)
+GL2_PTMON_MAX_STACK ?= 3072
+GL2_PTMON_MAX_PT_STACK ?= 2048
+
 build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)echo "  AS    $@"
 	$(QUIET)mkdir -p build
@@ -517,29 +530,30 @@ build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h
+build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+	$(QUIET)$(CC) -c $(GL2_PTMON_OPT_CFLAGS) -fstack-usage -o $@ $<
 
-build/gl2_pt_insn_scan.o: src/gl2_pt_insn_scan.c src/gl2_pt_insn_scan.h src/gl2_ptmon_abi.h
+build/gl2_pt_insn_scan.o: src/gl2_pt_insn_scan.c src/gl2_pt_insn_scan.h src/gl2_ptmon_abi.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -o $@ $<
 
 build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/../build/build_cfg.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(CFLAGS) -Oz -DGL2_PT_LOADER -o $@ $<
 
-build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o src/gl2_ftpm.ld
+build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o src/gl2_ftpm.ld tools/gl2_ptmon_stack_check.py
 	$(QUIET)echo "  LD    $@"
 	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o
+	$(QUIET)python3 tools/gl2_ptmon_stack_check.py --elf $@ --objdump $(OBJDUMP) --max-bytes $(GL2_PTMON_MAX_STACK) --max-pt-bytes $(GL2_PTMON_MAX_PT_STACK) build/gl2_ptmon_core.su build/gl2_pt_core.su build/gl2_pt_insn_scan.su
 
 build/gl2_ptmon_blob.bin: build/gl2_ptmon_blob.elf
 	$(QUIET)echo "  BIN   $@"
