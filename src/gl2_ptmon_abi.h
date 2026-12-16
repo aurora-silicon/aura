@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(10)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(11)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -125,6 +125,7 @@
 #define GL2_PT_FEAT_DIAG		(_GL2_PT_ULL(1) << 20) /* Per-CPU call counters & last-error diagnostics */
 #define GL2_PT_FEAT_CRASH_REC		(_GL2_PT_ULL(1) << 21) /* RO_VIEW crash record, breadcrumbs & SET_PANIC_ENTRY */
 #define GL2_PT_FEAT_PATCH_EXEC		(_GL2_PT_ULL(1) << 22) /* GL2_PT_OP_PATCH_EXEC mediated text patching */
+#define GL2_PT_FEAT_ADOPT_DIAG		(_GL2_PT_ULL(1) << 23) /* Structured ADOPT refusal diag in RO_VIEW + GET_LAST_ERR */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -205,6 +206,7 @@
 #define GL2_PT_DIAG_RO_OFF		_GL2_PT_U(0x4000)     /* Sub-offset inside 64 KiB RO_VIEW */
 #define GL2_PT_DIAG_OP_SLOTS		_GL2_PT_U(32)         /* Opcodes 0x0100..0x011F */
 #define GL2_PT_DIAG_RESET_OFF		_GL2_PT_U(10304)      /* offsetof(gl2_pt_diag_view, cpu_reset) */
+#define GL2_PT_DIAG_ADOPT_OFF		_GL2_PT_U(10816)      /* offsetof(gl2_pt_diag_view, adopt_fail), ABI v1.11 */
 #define GL2_PT_BREADCRUMB_OP_MASK	_GL2_PT_ULL(0xFFFF)
 #define GL2_PT_BREADCRUMB_SEQ_SHIFT	_GL2_PT_U(16)
 
@@ -260,7 +262,24 @@
 #define GL2_PT_ERR_INFO_SEQ		_GL2_PT_ULL(3) /* x1 = last_err_seq (monotonic error count) */
 #define GL2_PT_ERR_INFO_CODE		_GL2_PT_ULL(4) /* x1 = (uint64_t)(int64_t)last_err */
 #define GL2_PT_ERR_INFO_OP		_GL2_PT_ULL(5) /* x1 = last_err_op */
+#define GL2_PT_ERR_INFO_ADOPT_PA	_GL2_PT_ULL(6) /* x1 = adopt_fail.fail_pa (exact insn PA on FORBID_INSN) */
+#define GL2_PT_ERR_INFO_ADOPT_VA	_GL2_PT_ULL(7) /* x1 = adopt_fail.fail_va (mapped VA if known, else 0) */
+#define GL2_PT_ERR_INFO_ADOPT_RULE	_GL2_PT_ULL(8) /* x1 = rule_id[15:0]|reason[23:16]|level[31:24]|seq[63:32] */
+#define GL2_PT_ERR_INFO_ADOPT_INSN	_GL2_PT_ULL(9) /* x1 = adopt_fail.insn (32-bit A64 word, or 0) */
+#define GL2_PT_ERR_INFO_ADOPT_PTE	_GL2_PT_ULL(10) /* x1 = adopt_fail.pte (offending descriptor, or 0) */
 #define GL2_PT_ERR_F_CLEAR		(_GL2_PT_ULL(1) << 0)
+
+/* ADOPT refusal reason codes (gl2_pt_adopt_diag.reason, ABI v1.11) */
+#define GL2_PT_ADOPT_REASON_NONE	_GL2_PT_U(0) /* No recorded ADOPT refusal */
+#define GL2_PT_ADOPT_REASON_PRECOND	_GL2_PT_U(1) /* Precondition, flags, active, or CPUs not parked */
+#define GL2_PT_ADOPT_REASON_MONITOR_WIN	_GL2_PT_U(2) /* Monitor upper-half window verification/freeze failed */
+#define GL2_PT_ADOPT_REASON_TABLE_ATTR	_GL2_PT_U(3) /* Non-zero table attrs [63:59] or high OA [49:48] */
+#define GL2_PT_ADOPT_REASON_TABLE_CLAIM	_GL2_PT_U(4) /* Root/child table PA bad, out-of-RAM, busy, or typed */
+#define GL2_PT_ADOPT_REASON_LEAF_GEOM	_GL2_PT_U(5) /* Invalid leaf type, CONT, alignment, high OA, partial RAM */
+#define GL2_PT_ADOPT_REASON_LEAF_WX	_GL2_PT_U(6) /* W^X violation (writable + kernel-executable) */
+#define GL2_PT_ADOPT_REASON_LEAF_FRAME	_GL2_PT_U(7) /* Disallowed frame type/perm (MONITOR, PT, MMIO X, ref!=0) */
+#define GL2_PT_ADOPT_REASON_FORBID_INSN	_GL2_PT_U(8) /* Executable frame contains FORBID instruction */
+#define GL2_PT_ADOPT_LEVEL_NA		_GL2_PT_U(0xFFFFFFFF)
 
 /* GL2_PT_OP_WRITE_RANGE modes (x5[15:8]) and accumulated return bits (x1) */
 #define GL2_PT_RANGE_SET		_GL2_PT_U(0) /* Write first_pte + i * pa_stride */
@@ -539,6 +558,24 @@ struct gl2_pt_cpu_reset_diag {
 	uint64_t mpidr;  /* Hardware MPIDR_EL1 of the core occupying this slot */
 };
 
+/*
+ * Structured last-ADOPT-refusal diagnostic (64 bytes, naturally aligned).
+ * Appended to gl2_pt_diag_view at offset GL2_PT_DIAG_ADOPT_OFF (10816) in
+ * ABI v1.11 so all v1.8..v1.10 offsets remain unchanged.
+ */
+struct gl2_pt_adopt_diag {
+	uint64_t seq;      /* +0x00: Monotonic ADOPT refusal sequence (0 if none) */
+	int64_t err;       /* +0x08: Returned negative GL2_PT_ERR_* (0 if none) */
+	uint64_t fail_pa;  /* +0x10: Failing PA (exact insn PA on FORBID_INSN) */
+	uint64_t fail_va;  /* +0x18: Mapped VA if known (exact insn VA on FORBID_INSN), else 0 */
+	uint64_t pte;      /* +0x20: Offending PTE or table descriptor (0 if N/A) */
+	uint32_t rule_id;  /* +0x28: GL2_IR_* scanner rule ID on FORBID_INSN, else 0 */
+	uint32_t insn;     /* +0x2C: Offending 32-bit A64 word on FORBID_INSN, else 0 */
+	uint32_t reason;   /* +0x30: GL2_PT_ADOPT_REASON_* */
+	uint32_t level;    /* +0x34: Table level (0..3, or GL2_PT_ADOPT_LEVEL_NA) */
+	uint64_t reserved; /* +0x38: Reserved (0), pads struct to 64 bytes */
+};
+
 struct gl2_pt_diag_view {
 	uint32_t magic;              /* GL2_PT_DIAG_MAGIC ("GL2D") */
 	uint32_t abi_version;        /* GL2_PT_ABI_VERSION */
@@ -549,6 +586,7 @@ struct gl2_pt_diag_view {
 	uint64_t reserved[5];        /* Pad header to 64 bytes */
 	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
 	struct gl2_pt_cpu_reset_diag cpu_reset[GL2_PT_MAX_CPUS]; /* +10304 (0x2840), ABI v1.8 */
+	struct gl2_pt_adopt_diag adopt_fail;                     /* +10816 (0x2A40), ABI v1.11 */
 };
 
 /*

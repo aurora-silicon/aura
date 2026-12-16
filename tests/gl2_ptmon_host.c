@@ -2716,7 +2716,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	/* Version is v1.7 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000ALL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000BLL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -3459,7 +3459,7 @@ static void test_crash_record_panic_entry_and_breadcrumbs(void)
 
 	uint64_t feat = 0, cap = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000ALL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000BLL);
 	assert((feat & GL2_PT_FEAT_CRASH_REC) != 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_CRASH_RO_OFF, &cap) == GL2_PT_OK &&
 	       cap == GL2_PT_CRASH_RO_OFF && cap == 0x8000ULL);
@@ -3745,7 +3745,7 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 static void test_secondary_reset_diag_v18(void)
 {
 	/* ABI v1.8 diag layout preserves all v1.4..v1.7 offsets and appends cpu_reset[32]. */
-	assert(GL2_PT_ABI_VERSION == 0x0001000AULL);
+	assert(GL2_PT_ABI_VERSION == 0x0001000BULL);
 	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
 	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
@@ -5506,6 +5506,176 @@ static void test_mon_tcr_preserves_a1_and_deferred_ttbr1_switch(void)
 	env_destroy(&env);
 }
 
+static void test_adopt_refusal_diag_and_zero_partial_state(void)
+{
+	struct test_env env;
+	struct gl2_pt_diag_view diag;
+	const uint64_t mon_va = 0xFFFF000000000000ULL;
+	const uint64_t text_va0 = 0xFFFF000000080000ULL; /* L3[32] */
+	const uint64_t text_va1 = 0xFFFF000000084000ULL; /* L3[33] */
+	const uint64_t text_va2 = 0xFFFF000000088000ULL; /* L3[34] */
+	const uint64_t blk_va = 0xFFFF000002000000ULL;   /* L2[1]: 32 MiB block */
+	const uint32_t insn_nop = 0xD503201FU;
+	const uint32_t insn_vbar_el1 = GL2_PT_ENC_MSR(3, 0, 12, 0, 0);
+	const uint32_t insn_dc_isw = GL2_PT_ENC_SYS(0, 7, 6, 2);
+	const uint64_t adopt_flags = GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+				     GL2_PT_ADOPT_ALLOW_MONITOR_GL;
+	uint64_t pfn_l0 = 40, pfn_l1 = 41, pfn_l2 = 42, pfn_l3 = 43;
+	uint64_t pfn_t0 = 60, pfn_t1 = 61;
+	uint64_t pfn_blk = 2048;
+
+	env_init_pre_activate(&env);
+	gl2_pt_diag_init(&diag, GL2_PT_MODE_FULL);
+	gl2_pt_register_cpu(&env.pt, 0);
+	assert(gl2_pt_set_layout_ex(&env.pt, 0, TEST_SPRR_EL1, mon_va) == GL2_PT_OK);
+
+	uint64_t feat = 0;
+
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000BLL);
+	assert((feat & GL2_PT_FEAT_ADOPT_DIAG) != 0ULL);
+
+	/* Snapshot entire frame table before any ADOPT attempts */
+	size_t ft_bytes = (size_t)(env.pt.boot.frame_count * sizeof(uint64_t));
+	uint64_t *ft_snap = malloc(ft_bytes);
+
+	assert(ft_snap != NULL);
+	memcpy(ft_snap, env.frames, ft_bytes);
+
+	pfn_va(&env, pfn_l0)[0] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	map_valid_monitor_window(&env, pfn_l3, 0);
+
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++) {
+		((uint32_t *)pfn_va(&env, pfn_t0))[i] = insn_nop;
+		((uint32_t *)pfn_va(&env, pfn_t1))[i] = insn_nop;
+	}
+
+	/* 1. L3 FORBID instruction refusal -> exact insn PA/VA/rule/word + zero partial state */
+	pfn_va(&env, pfn_l3)[32] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3)[33] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT10_KRX);
+	((uint32_t *)pfn_va(&env, pfn_t1))[37] = insn_vbar_el1; /* byte offset 0x94 */
+
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	gl2_pt_diag_sync_adopt(&env.pt, &diag);
+
+	/* Zero partial state */
+	assert(memcmp(env.frames, ft_snap, ft_bytes) == 0);
+	assert(env.pt.active == 0U && env.pt.kernel_root_pa == 0ULL);
+	assert(env.pt.frozen_path_count == 0U);
+	assert(env.pt.cpus[0].adopt_in_progress == 0U && env.pt.cpus[0].adopt_root_pa == 0ULL &&
+	       env.pt.cpus[0].adopt_typed_count == 0ULL && env.pt.cpus[0].adopt_leaves_done == 0ULL);
+
+	/* Verify RO_VIEW adopt_fail */
+	assert(diag.adopt_fail.seq == 1ULL);
+	assert(diag.adopt_fail.err == GL2_PT_ERR_ACCES);
+	assert(diag.adopt_fail.fail_pa == pfn_pa(pfn_t1) + 37ULL * 4ULL);
+	assert(diag.adopt_fail.fail_va == text_va1 + 37ULL * 4ULL);
+	assert(diag.adopt_fail.pte == pfn_va(&env, pfn_l3)[33]);
+	assert(diag.adopt_fail.rule_id == GL2_IR_VBAR_EL1);
+	assert(diag.adopt_fail.insn == insn_vbar_el1);
+	assert(diag.adopt_fail.reason == GL2_PT_ADOPT_REASON_FORBID_INSN);
+	assert(diag.adopt_fail.level == 3U);
+
+	/* Verify GET_LAST_ERR fields 6..10 match RO_VIEW */
+	uint64_t val = 0;
+
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_ADOPT_PA, 0, &val) == GL2_PT_OK &&
+	       val == pfn_pa(pfn_t1) + 37ULL * 4ULL);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_ADOPT_VA, 0, &val) == GL2_PT_OK &&
+	       val == text_va1 + 37ULL * 4ULL);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_ADOPT_RULE, 0, &val) == GL2_PT_OK &&
+	       (val & 0xFFFFULL) == GL2_IR_VBAR_EL1 &&
+	       ((val >> 16) & 0xFFULL) == GL2_PT_ADOPT_REASON_FORBID_INSN &&
+	       ((val >> 24) & 0xFFULL) == 3ULL &&
+	       (val >> 32) == 1ULL);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_ADOPT_INSN, 0, &val) == GL2_PT_OK &&
+	       val == insn_vbar_el1);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_ADOPT_PTE, 0, &val) == GL2_PT_OK &&
+	       val == pfn_va(&env, pfn_l3)[33]);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_ADOPT_PA, GL2_PT_ERR_F_CLEAR, &val) ==
+	       GL2_PT_ERR_INVAL);
+
+	/* 2. 32 MiB L2 block FORBID hit inside sub-frame 17, word 42 -> exact PA/VA + full rollback */
+	((uint32_t *)pfn_va(&env, pfn_t1))[37] = insn_nop;
+	pfn_va(&env, pfn_l2)[1] = mk_l2_blk_pte(pfn_pa(pfn_blk), PTE_SLOT10_KRX);
+	((uint32_t *)pfn_va(&env, pfn_blk + 17))[42] = insn_dc_isw;
+
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	gl2_pt_diag_sync_adopt(&env.pt, &diag);
+	assert(memcmp(env.frames, ft_snap, ft_bytes) == 0);
+	assert(env.pt.active == 0U && env.pt.frozen_path_count == 0U);
+	assert(diag.adopt_fail.seq == 2ULL);
+	assert(diag.adopt_fail.fail_pa == pfn_pa(pfn_blk + 17) + 42ULL * 4ULL);
+	assert(diag.adopt_fail.fail_va == blk_va + (17ULL << GL2_PT_PAGE_SHIFT) + 42ULL * 4ULL);
+	assert(diag.adopt_fail.rule_id == GL2_IR_DC_ISW);
+	assert(diag.adopt_fail.insn == insn_dc_isw);
+	assert(diag.adopt_fail.reason == GL2_PT_ADOPT_REASON_FORBID_INSN);
+	assert(diag.adopt_fail.level == 2U);
+	assert(diag.adopt_fail.pte == pfn_va(&env, pfn_l2)[1]);
+
+	/* 3. Non-scanner refusal: W^X alias conflict (writable alias after exec) */
+	((uint32_t *)pfn_va(&env, pfn_blk + 17))[42] = insn_nop;
+	pfn_va(&env, pfn_l2)[1] = 0ULL;
+	pfn_va(&env, pfn_l3)[34] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT3_KRW);
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	gl2_pt_diag_sync_adopt(&env.pt, &diag);
+	assert(memcmp(env.frames, ft_snap, ft_bytes) == 0);
+	assert(diag.adopt_fail.seq == 3ULL);
+	assert(diag.adopt_fail.fail_pa == pfn_pa(pfn_t0));
+	assert(diag.adopt_fail.fail_va == text_va2);
+	assert(diag.adopt_fail.rule_id == 0U && diag.adopt_fail.insn == 0U);
+	assert(diag.adopt_fail.reason == GL2_PT_ADOPT_REASON_LEAF_FRAME);
+	assert(diag.adopt_fail.level == 3U);
+
+	/* 4. Non-scanner refusal: bad monitor window (PXNTable bit 59 on monitor path) */
+	pfn_va(&env, pfn_l3)[34] = 0ULL;
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2)) | (1ULL << 59);
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_INVAL);
+	gl2_pt_diag_sync_adopt(&env.pt, &diag);
+	assert(memcmp(env.frames, ft_snap, ft_bytes) == 0);
+	assert(diag.adopt_fail.seq == 4ULL);
+	assert(diag.adopt_fail.reason == GL2_PT_ADOPT_REASON_MONITOR_WIN);
+	assert(diag.adopt_fail.fail_va == mon_va);
+	assert(diag.adopt_fail.rule_id == 0U && diag.adopt_fail.insn == 0U);
+	assert(diag.adopt_fail.level == 1U);
+
+	/* 5. Non-scanner refusal: Pass-1 bad table attribute bit (PXNTable) on non-monitor sibling */
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l1)[1] = mk_table_pte(pfn_pa(44)) | (1ULL << 59);
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_INVAL);
+	gl2_pt_diag_sync_adopt(&env.pt, &diag);
+	assert(memcmp(env.frames, ft_snap, ft_bytes) == 0);
+	assert(diag.adopt_fail.seq == 5ULL);
+	assert(diag.adopt_fail.reason == GL2_PT_ADOPT_REASON_TABLE_ATTR);
+	assert(diag.adopt_fail.fail_pa == pfn_pa(pfn_l1));
+	assert(diag.adopt_fail.fail_va == mon_va + (1ULL << 36));
+	assert(diag.adopt_fail.rule_id == 0U && diag.adopt_fail.insn == 0U);
+	assert(diag.adopt_fail.level == 1U);
+
+	/* 6. Clean retry after fixing the table succeeds with no stale rollback residue */
+	pfn_va(&env, pfn_l1)[1] = 0ULL;
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_OK);
+	assert(env.pt.active == 1U && env.pt.kernel_root_pa == pfn_pa(pfn_l0));
+	assert(gl2_pt_set_panic_entry(&env.pt, 0, text_va0, 0x55ULL) == GL2_PT_OK);
+
+	free(ft_snap);
+	env_destroy(&env);
+}
+
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -5543,6 +5713,7 @@ int main(void)
 	test_adopt_kernel_text_promotion_and_rollback();
 	test_patch_exec_and_exec_reclamation_lifecycle();
 	test_mon_tcr_preserves_a1_and_deferred_ttbr1_switch();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.10)\n");
+	test_adopt_refusal_diag_and_zero_partial_state();
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.11)\n");
 	return 0;
 }

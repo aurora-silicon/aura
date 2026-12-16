@@ -443,6 +443,7 @@ struct gl2_pt_state {
 	uint32_t frozen_path_count;
 	uint32_t frozen_pad;
 	struct gl2_pt_frozen_slot frozen_path[GL2_PT_MAX_FROZEN_PATH];
+	struct gl2_pt_adopt_diag adopt_fail;
 #ifdef GL2_PT_HOST
 	const struct gl2_pt_host_ops *host_ops;
 	void *host_opaque;
@@ -513,6 +514,10 @@ static inline void gl2_pt_diag_init(struct gl2_pt_diag_view *diag, uint32_t mode
 
 void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			uint64_t op, uint64_t arg0, uint64_t arg1, int64_t rc);
+void gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt,
+			    struct gl2_pt_diag_view *diag);
+void gl2_pt_record_adopt_precond_fail(struct gl2_pt_state *pt, int64_t err,
+				      uint64_t root_pa);
 
 /* Core monitor operations (opcodes 0x0100..0x010B) */
 int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,

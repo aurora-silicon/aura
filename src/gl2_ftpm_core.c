@@ -30,7 +30,9 @@ _Static_assert(offsetof(struct gl2_pt_diag_view, cpus) == 64 &&
 	       offsetof(struct gl2_pt_cpu_diag, last_op_completed) == 312 &&
 	       offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF &&
 	       sizeof(struct gl2_pt_cpu_reset_diag) == 16 &&
-	       sizeof(struct gl2_pt_diag_view) == 10816,
+	       offsetof(struct gl2_pt_diag_view, adopt_fail) == GL2_PT_DIAG_ADOPT_OFF &&
+	       sizeof(struct gl2_pt_adopt_diag) == 64 &&
+	       sizeof(struct gl2_pt_diag_view) == 10880,
 	       "gl2_pt_diag_view offsets mismatch with entry assembly");
 _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF &&
 	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&
@@ -1286,18 +1288,27 @@ static int64_t gl2_pt_dispatch_set_layout(struct gl2_ftpm_state *st,
 
 static int64_t gl2_pt_dispatch_adopt(struct gl2_ftpm_state *st,
 				     struct gl2_pt_state *pt,
+				     struct gl2_pt_diag_view *diag,
 				     uint32_t token, uint32_t cpu_id,
 				     uintptr_t code_base,
 				     uint64_t root_pa, uint64_t flags)
 {
-	if (pt->mode == GL2_PT_MODE_REGS)
+	if (pt->mode == GL2_PT_MODE_REGS) {
+		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_OPNOTSUPP, root_pa);
+		gl2_pt_diag_sync_adopt(pt, diag);
 		return GL2_PT_ERR_OPNOTSUPP;
-	if (!ftpm_sprr_el1_locked() || !ftpm_vhe_enabled())
+	}
+	if (!ftpm_sprr_el1_locked() || !ftpm_vhe_enabled()) {
+		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_PERM, root_pa);
+		gl2_pt_diag_sync_adopt(pt, diag);
 		return GL2_PT_ERR_PERM;
+	}
 
 	ftpm_spin_lock(&st->lock, token);
 	int64_t rc = gl2_pt_activate_and_adopt(pt, cpu_id, root_pa, flags,
 					       (uint64_t)code_base);
+	if (rc < 0)
+		gl2_pt_diag_sync_adopt(pt, diag);
 	ftpm_spin_unlock(&st->lock);
 	return rc;
 }
@@ -1361,10 +1372,14 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		break;
 
 	case GL2_PT_OP_ADOPT:
-		if (arg2 != 0 || arg3 != 0 || arg4 != 0)
+		if (arg2 != 0 || arg3 != 0 || arg4 != 0) {
 			res.rc = GL2_PT_ERR_INVAL;
-		else
-			res.rc = gl2_pt_dispatch_adopt(st, pt, token, cpu_id, base, arg0, arg1);
+			gl2_pt_record_adopt_precond_fail(pt, res.rc, arg0);
+			gl2_pt_diag_sync_adopt(pt, diag);
+		} else {
+			res.rc = gl2_pt_dispatch_adopt(st, pt, diag, token, cpu_id, base,
+						       arg0, arg1);
+		}
 		break;
 
 	case GL2_PT_OP_PARK:
