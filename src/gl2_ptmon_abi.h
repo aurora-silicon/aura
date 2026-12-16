@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(11)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(12)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -100,6 +100,7 @@
 #define GL2_PT_OP_GPU_UAT_END		_GL2_PT_ULL(0x013F)
 #define GL2_PT_OP_NVME_DMA_BASE		_GL2_PT_ULL(0x0140) /* 0x0140..0x014F: ANS2 SART & NVMMU TCB queues */
 #define GL2_PT_OP_NVME_DMA_END		_GL2_PT_ULL(0x014F)
+#define GL2_PT_OP_SET_GUEST_VBAR	_GL2_PT_ULL(0x0150) /* x1=vbar_va, x2=slot(0..3), x3=flags(0) */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -126,6 +127,7 @@
 #define GL2_PT_FEAT_CRASH_REC		(_GL2_PT_ULL(1) << 21) /* RO_VIEW crash record, breadcrumbs & SET_PANIC_ENTRY */
 #define GL2_PT_FEAT_PATCH_EXEC		(_GL2_PT_ULL(1) << 22) /* GL2_PT_OP_PATCH_EXEC mediated text patching */
 #define GL2_PT_FEAT_ADOPT_DIAG		(_GL2_PT_ULL(1) << 23) /* Structured ADOPT refusal diag in RO_VIEW + GET_LAST_ERR */
+#define GL2_PT_FEAT_GUEST_VBAR		(_GL2_PT_ULL(1) << 24) /* Pre-arming SET_GUEST_VBAR + atomic VBAR swap on guest ctx */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -151,6 +153,7 @@
 #define GL2_PT_CAP_CRASH_RO_OFF		_GL2_PT_ULL(20) /* Offset of gl2_pt_crash_record inside RO_VIEW */
 #define GL2_PT_CAP_CRASH_RO_SIZE	_GL2_PT_ULL(21) /* Byte size of struct gl2_pt_crash_record (128) */
 #define GL2_PT_CAP_MAX_PATCH_WORDS	_GL2_PT_ULL(22) /* Maximum 32-bit words per PATCH_EXEC call (64) */
+#define GL2_PT_CAP_GUEST_VBAR_SLOTS	_GL2_PT_ULL(23) /* Number of guest VBAR_EL1 registration slots (4) */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -305,6 +308,11 @@
 /* GL2_PT_OP_PREPARE_SLEEP flags (x1, ABI v1.9) */
 #define GL2_PT_SLEEP_F_DISABLE_DCACHE	(_GL2_PT_ULL(1) << 0) /* Clean GL2 stack to PoC and clear SCTLR_EL1.C */
 #define GL2_PT_SLEEP_F_ABORT		(_GL2_PT_ULL(1) << 1) /* Abort sleep: PARKED_SLEEP -> REARMED */
+
+/* GL2_PT_OP_ENTER_GUEST_CTX guest VBAR slot selector (in x2 bits [2:1], ABI v1.12) */
+#define GL2_PT_MAX_GUEST_VBAR_SLOTS	_GL2_PT_U(4)
+#define GL2_PT_ENTER_VBAR_SLOT_SHIFT	_GL2_PT_U(1)
+#define GL2_PT_ENTER_VBAR_SLOT_MASK	(_GL2_PT_ULL(0x3) << 1)
 
 /* GL2_PT_OP_LEAVE_GUEST_CTX flags (x1) */
 #define GL2_PT_LEAVE_UNPIN_S2		(_GL2_PT_ULL(1) << 0) /* Clear VTTBR_EL2 and unpin active S2 root */

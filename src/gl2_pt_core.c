@@ -228,6 +228,17 @@ static inline void gl2_pt_write_hcrx(struct gl2_pt_state *pt, uint64_t hcrx)
 #endif
 }
 
+static inline void gl2_pt_write_vbar(struct gl2_pt_state *pt, uint64_t vbar)
+{
+#ifdef GL2_PT_HOST
+	if (pt->host_ops && pt->host_ops->write_vbar)
+		pt->host_ops->write_vbar(vbar, pt->host_opaque);
+#else
+	(void)pt;
+	__asm__ volatile("msr vbar_el1, %0\n\tisb\n\t" :: "r"(vbar) : "memory");
+#endif
+}
+
 static inline void gl2_pt_write_sprr_el0(struct gl2_pt_state *pt, uint64_t val)
 {
 #ifdef GL2_PT_HOST
@@ -2507,7 +2518,8 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		feat = GL2_PT_FEAT_ARM_GXF | GL2_PT_FEAT_REG_OPS | GL2_PT_FEAT_STAGE2 |
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_AT_EXEC |
-		       GL2_PT_FEAT_REGS_MODE | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC;
+		       GL2_PT_FEAT_REGS_MODE | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC |
+		       GL2_PT_FEAT_GUEST_VBAR;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	} else {
@@ -2517,7 +2529,8 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
 		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC |
-		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG;
+		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG |
+		       GL2_PT_FEAT_GUEST_VBAR;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	}
@@ -2615,6 +2628,9 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 		break;
 	case GL2_PT_CAP_MAX_PATCH_WORDS:
 		val = GL2_PT_MAX_PATCH_WORDS;
+		break;
+	case GL2_PT_CAP_GUEST_VBAR_SLOTS:
+		val = GL2_PT_MAX_GUEST_VBAR_SLOTS;
 		break;
 	default:
 		return GL2_PT_ERR_INVAL;
@@ -4939,10 +4955,18 @@ static inline bool gl2_pt_sprr_el0_valid(const struct gl2_pt_state *pt,
 	       ((pt->sprr_perm_el1 >> GL2_SPRR_EL0_SLOT9_SHIFT) & 0xFULL) == 0ULL;
 }
 
+static int gl2_pt_verify_kernel_exec_va(const struct gl2_pt_state *pt, uint64_t va);
+static int gl2_pt_pin_kernel_exec_va(struct gl2_pt_state *pt, uint64_t va);
+
 static bool gl2_pt_hcr_guest_valid(const struct gl2_pt_state *pt, uint64_t hcr)
 {
 	return (hcr & pt->hcr_guest_must_set) == pt->hcr_guest_must_set &&
 	       (hcr & pt->hcr_guest_must_clr) == 0ULL;
+}
+
+static inline bool gl2_pt_vbar_va_well_formed(uint64_t vbar)
+{
+	return vbar != 0ULL && (vbar & 0x7FFULL) == 0ULL && (vbar >> 48) == 0xFFFFULL;
 }
 
 int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -4990,6 +5014,9 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	/* Verify core architectural invariants on the calling CPU */
 	if (cur_regs->sprr_perm_el1 != pt->sprr_perm_el1 ||
 	    !gl2_pt_sprr_el0_valid(pt, cur_regs->sprr_perm_el0) ||
+	    !gl2_pt_vbar_va_well_formed(cur_regs->vbar_el1) ||
+	    (arm_flags == GL2_PT_ARM_REARM && cpu->host_vbar_el1 != 0 &&
+	     cur_regs->vbar_el1 != cpu->host_vbar_el1) ||
 	    cur_kroot == 0 ||
 	    ((!gl2_pt_is_regs_mode(pt) || has_baseline) && cur_kroot != pt->kernel_root_pa) ||
 	    (has_baseline && cur_kroot_cnp != pt->host_ttbr1_cnp) ||
@@ -4997,6 +5024,12 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	    !(cur_regs->hcr_el2 & GL2_HCR_E2H) ||
 	    !(cur_regs->hcr_el2 & GL2_HCR_TGE) ||
 	    (cur_regs->hcr_el2 & GL2_HCR_VM)) {
+		gl2_pt_adopt_lock_release(pt);
+		return GL2_PT_ERR_ACCES;
+	}
+
+	if (!gl2_pt_is_regs_mode(pt) &&
+	    gl2_pt_verify_kernel_exec_va(pt, cur_regs->vbar_el1) != GL2_PT_OK) {
 		gl2_pt_adopt_lock_release(pt);
 		return GL2_PT_ERR_ACCES;
 	}
@@ -5083,6 +5116,16 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	}
 
 	if (!has_baseline) {
+		if (!gl2_pt_is_regs_mode(pt)) {
+			int vrc = gl2_pt_pin_kernel_exec_va(pt, cur_regs->vbar_el1);
+
+			if (vrc != GL2_PT_OK) {
+				if (armed_user_root != 0)
+					gl2_pt_unpin_root(pt, armed_user_root);
+				gl2_pt_adopt_lock_release(pt);
+				return vrc;
+			}
+		}
 		if (gl2_pt_is_regs_mode(pt))
 			pt->kernel_root_pa = cur_kroot;
 		pt->host_ttbr1_cnp = cur_kroot_cnp;
@@ -5091,10 +5134,21 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		pt->host_mair_el1 = cur_regs->mair_el1;
 		pt->host_hcr_el2 = cur_regs->hcr_el2;
 		pt->host_hcrx_el2 = cur_regs->hcrx_el2;
+		pt->host_vbar_el1 = cur_regs->vbar_el1;
 		pt->host_sprr_perm_el0 = cur_regs->sprr_perm_el0;
 		pt->host_sprr_umask0 = cur_regs->sprr_umask0;
 		__atomic_store_n(&pt->host_baseline_captured, 1U, __ATOMIC_RELEASE);
 		gl2_pt_clean_poc(pt, offsetof(struct gl2_pt_state, cpus));
+	} else if (!gl2_pt_is_regs_mode(pt) && cpu->host_vbar_el1 == 0 &&
+		   cur_regs->vbar_el1 != pt->host_vbar_el1) {
+		int vrc = gl2_pt_pin_kernel_exec_va(pt, cur_regs->vbar_el1);
+
+		if (vrc != GL2_PT_OK) {
+			if (armed_user_root != 0)
+				gl2_pt_unpin_root(pt, armed_user_root);
+			gl2_pt_adopt_lock_release(pt);
+			return vrc;
+		}
 	}
 
 	/* Ensure no stale Stage-2 root remains installed before locking GXF */
@@ -5113,6 +5167,8 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	cpu->active_s2_root_pa = 0;
 	cpu->active_s2_root_pages = 0;
 	cpu->in_guest_ctx = 0;
+	cpu->host_vbar_el1 = cur_regs->vbar_el1;
+	cpu->guest_vbar_active = 0;
 	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu->sctlr_oneway_latched, next_sctlr_latched, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu->cpu_state,
@@ -5265,6 +5321,10 @@ int64_t gl2_pt_set_hcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 	/* Class 1: exact host baseline (E2H=1, TGE=1, VM=0, TIDCP=0) */
 	if (hcr_el2 == pt->host_hcr_el2) {
 		gl2_pt_write_hcr(pt, hcr_el2);
+		if (cpu->guest_vbar_active && cpu->host_vbar_el1 != 0) {
+			gl2_pt_write_vbar(pt, cpu->host_vbar_el1);
+			cpu->guest_vbar_active = 0;
+		}
 		cpu->in_guest_ctx = 0;
 		return GL2_PT_OK;
 	}
@@ -5284,7 +5344,18 @@ int64_t gl2_pt_set_hcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!gl2_pt_hcr_guest_valid(pt, hcr_el2))
 		return GL2_PT_ERR_ACCES;
 
+	uint64_t gvbar = __atomic_load_n(&pt->guest_vbar_el1[0], __ATOMIC_ACQUIRE);
+
+	if (gvbar == 0 && !gl2_pt_is_regs_mode(pt))
+		return GL2_PT_ERR_ACCES;
+	if (gvbar != 0 && cpu->host_vbar_el1 == 0)
+		return GL2_PT_ERR_IO;
+
 	gl2_pt_write_hcr(pt, hcr_el2);
+	if (gvbar != 0) {
+		gl2_pt_write_vbar(pt, gvbar);
+		cpu->guest_vbar_active = 1U;
+	}
 	cpu->in_guest_ctx = 1U;
 	return GL2_PT_OK;
 }
@@ -5368,19 +5439,35 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!gl2_pt_hcr_guest_valid(pt, guest_hcr_el2))
 		return GL2_PT_ERR_ACCES;
 
+	uint32_t vbar_slot = (uint32_t)((vttbr_meta & GL2_PT_ENTER_VBAR_SLOT_MASK) >>
+					GL2_PT_ENTER_VBAR_SLOT_SHIFT);
+	uint64_t clean_vttbr_meta = vttbr_meta & ~GL2_PT_ENTER_VBAR_SLOT_MASK;
+	uint64_t gvbar = __atomic_load_n(&pt->guest_vbar_el1[vbar_slot], __ATOMIC_ACQUIRE);
+
+	if (gvbar == 0) {
+		if (!gl2_pt_is_regs_mode(pt) || vbar_slot != 0)
+			return GL2_PT_ERR_ACCES;
+	} else if (cpu->host_vbar_el1 == 0) {
+		return GL2_PT_ERR_IO;
+	}
+
 	if (s2_root_pa == 0) {
 		/* Reuse already-loaded Stage-2 root (KVM split load_stage2 + enter_guest) */
-		if (vttbr_meta != 0 || vtcr_el2 != 0)
+		if (clean_vttbr_meta != 0 || vtcr_el2 != 0)
 			return GL2_PT_ERR_INVAL;
 		if (cpu->active_s2_root_pa == 0)
 			return GL2_PT_ERR_ACCES;
 		gl2_pt_write_hcrx(pt, guest_hcrx_el2);
 		gl2_pt_write_hcr(pt, guest_hcr_el2);
+		if (gvbar != 0) {
+			gl2_pt_write_vbar(pt, gvbar);
+			cpu->guest_vbar_active = 1U;
+		}
 		cpu->in_guest_ctx = 1U;
 		return GL2_PT_OK;
 	}
 
-	if ((vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
+	if ((clean_vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
 
 	uint32_t req_level = 0, req_pages = 0;
@@ -5398,7 +5485,7 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 			return rc;
 	}
 
-	uint64_t new_vttbr = (vttbr_meta & GL2_VTTBR_META_MASK) |
+	uint64_t new_vttbr = (clean_vttbr_meta & GL2_VTTBR_META_MASK) |
 			     (s2_root_pa & GL2_PTE_OA_MASK);
 	uint64_t prev = cpu->active_s2_root_pa;
 	uint32_t prev_pages = cpu->active_s2_root_pages;
@@ -5407,6 +5494,10 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	gl2_pt_write_vttbr(pt, new_vttbr);
 	gl2_pt_write_hcrx(pt, guest_hcrx_el2);
 	gl2_pt_write_hcr(pt, guest_hcr_el2);
+	if (gvbar != 0) {
+		gl2_pt_write_vbar(pt, gvbar);
+		cpu->guest_vbar_active = 1U;
+	}
 	cpu->active_s2_root_pa = s2_root_pa;
 	cpu->active_s2_root_pages = (uint8_t)req_pages;
 	cpu->in_guest_ctx = 1U;
@@ -5433,6 +5524,10 @@ int64_t gl2_pt_leave_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!(leave_flags & GL2_PT_LEAVE_SKIP_HCRX))
 		gl2_pt_write_hcrx(pt, pt->host_hcrx_el2);
 	gl2_pt_write_hcr(pt, pt->host_hcr_el2);
+	if (cpu->guest_vbar_active && cpu->host_vbar_el1 != 0) {
+		gl2_pt_write_vbar(pt, cpu->host_vbar_el1);
+		cpu->guest_vbar_active = 0;
+	}
 	cpu->in_guest_ctx = 0;
 
 	if (leave_flags & GL2_PT_LEAVE_UNPIN_S2) {
@@ -5721,7 +5816,7 @@ static int gl2_pt_validate_start_req(const struct gl2_pt_state *pt,
 
 	if (req->flags != 0)
 		return GL2_PT_ERR_INVAL;
-	if ((req->vbar_el1 & 0x7FFULL) != 0 || (req->entry_va & 3ULL) != 0 ||
+	if (!gl2_pt_vbar_va_well_formed(req->vbar_el1) || (req->entry_va & 3ULL) != 0 ||
 	    req->entry_va == 0)
 		return GL2_PT_ERR_INVAL;
 	if ((req->kernel_root_pa & ~(GL2_PTE_OA_MASK | 1ULL)) != 0 ||
@@ -5750,6 +5845,10 @@ static int gl2_pt_validate_start_req(const struct gl2_pt_state *pt,
 
 	if (gl2_pt_is_regs_mode(pt))
 		return GL2_PT_OK;
+	int vrc = gl2_pt_verify_kernel_exec_va(pt, req->vbar_el1);
+
+	if (vrc != GL2_PT_OK)
+		return vrc;
 	return gl2_pt_verify_kernel_exec_va(pt, req->entry_va);
 }
 
@@ -6051,6 +6150,8 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 	cpu->active_s2_root_pa = 0;
 	cpu->active_s2_root_pages = 0;
 	cpu->in_guest_ctx = 0;
+	cpu->host_vbar_el1 = req.vbar_el1;
+	cpu->guest_vbar_active = 0;
 	cpu->sleep_disabled_dcache = 0;
 	__atomic_store_n(&cpu->start_req_valid, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
@@ -6133,6 +6234,83 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 	__atomic_store_n(&pt->panic_entry_va, entry_va, __ATOMIC_RELEASE);
 	gl2_pt_clean_poc(&pt->panic_entry_va,
 			 sizeof(pt->panic_entry_va) + sizeof(pt->panic_arg));
+	return GL2_PT_OK;
+}
+
+/* --- Operation 0x0150: SET_GUEST_VBAR (pre-arming guest VBAR_EL1 registration) --- */
+
+static int gl2_pt_resolve_kernel_exec_va(const struct gl2_pt_state *pt, uint64_t va,
+					 uint64_t *page_pa_out);
+
+static int gl2_pt_pin_kernel_exec_va(struct gl2_pt_state *pt, uint64_t va)
+{
+	uint64_t page_pa = 0;
+	int rc = gl2_pt_resolve_kernel_exec_va(pt, va, &page_pa);
+
+	if (rc != GL2_PT_OK)
+		return GL2_PT_ERR_ACCES;
+
+	uint64_t *frames = gl2_pt_frames(pt);
+	uint64_t pfn = gl2_pt_pa_to_pfn(pt, page_pa);
+
+	for (;;) {
+		uint64_t cur = __atomic_load_n(&frames[pfn], __ATOMIC_ACQUIRE);
+
+		if (cur & GL2_FR_TYPE_LOCK) {
+			gl2_pt_cpu_relax();
+			continue;
+		}
+		if (gl2_fr_type(cur) != GL2_PT_FRAME_KERNEL_EXEC)
+			return GL2_PT_ERR_ACCES;
+
+		uint32_t ref = gl2_fr_ref_cnt(cur);
+
+		if (ref == 0)
+			return GL2_PT_ERR_ACCES;
+		if ((uint64_t)ref >= GL2_FR_REF_MAX)
+			return GL2_PT_ERR_OVERFLOW;
+
+		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1U);
+
+		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
+						false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return GL2_PT_OK;
+	}
+}
+
+int64_t gl2_pt_set_guest_vbar(struct gl2_pt_state *pt, uint32_t cpu_id,
+			      uint64_t vbar_va, uint64_t slot, uint64_t flags)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC ||
+	    !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_IO;
+	if (cpu_id >= GL2_PT_MAX_CPUS || slot >= GL2_PT_MAX_GUEST_VBAR_SLOTS ||
+	    flags != 0 || !gl2_pt_vbar_va_well_formed(vbar_va))
+		return GL2_PT_ERR_INVAL;
+
+	gl2_pt_adopt_lock_acquire(pt, cpu_id);
+
+	if (__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_ACQUIRE) != 0) {
+		gl2_pt_adopt_lock_release(pt);
+		return GL2_PT_ERR_ACCES;
+	}
+	if (pt->guest_vbar_el1[slot] != 0) {
+		gl2_pt_adopt_lock_release(pt);
+		return GL2_PT_ERR_BUSY;
+	}
+
+	if (!gl2_pt_is_regs_mode(pt)) {
+		int rc = gl2_pt_pin_kernel_exec_va(pt, vbar_va);
+
+		if (rc != GL2_PT_OK) {
+			gl2_pt_adopt_lock_release(pt);
+			return rc;
+		}
+	}
+
+	__atomic_store_n(&pt->guest_vbar_el1[slot], vbar_va, __ATOMIC_RELEASE);
+	gl2_pt_clean_poc(&pt->guest_vbar_el1[slot], sizeof(pt->guest_vbar_el1[slot]));
+	gl2_pt_adopt_lock_release(pt);
 	return GL2_PT_OK;
 }
 
@@ -6378,10 +6556,15 @@ void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id)
 	if (__atomic_load_n(&pt->adopt_lock, __ATOMIC_RELAXED) == cpu_id + 1U)
 		gl2_pt_adopt_lock_release(pt);
 
-	/* Never allow a fault inside STAGE2_TLBI or AT_EXEC to leak TGE=0 */
+	/* Never allow a fault inside STAGE2_TLBI or AT_EXEC to leak TGE=0 or guest VBAR */
 	if (__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE) &&
-	    !cpu->in_guest_ctx)
+	    !cpu->in_guest_ctx) {
 		gl2_pt_write_hcr(pt, pt->host_hcr_el2);
+		if (cpu->guest_vbar_active && cpu->host_vbar_el1 != 0) {
+			gl2_pt_write_vbar(pt, cpu->host_vbar_el1);
+			cpu->guest_vbar_active = 0;
+		}
+	}
 }
 
 #endif /* !GL2_PT_LOADER */

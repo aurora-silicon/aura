@@ -267,6 +267,14 @@ static inline uint64_t ftpm_mair_el1(void)
 	return v;
 }
 
+static inline uint64_t ftpm_vbar_el1(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, vbar_el1" : "=r"(v));
+	return v;
+}
+
 static inline uint64_t ftpm_ttbr0_el1(void)
 {
 	uint64_t v;
@@ -1364,6 +1372,15 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			res.rc = gl2_pt_set_panic_entry(pt, cpu_id, arg0, arg1);
 		break;
 
+	case GL2_PT_OP_SET_GUEST_VBAR:
+		if (!ftpm_vhe_enabled())
+			res.rc = GL2_PT_ERR_PERM;
+		else if (arg3 != 0 || arg4 != 0)
+			res.rc = GL2_PT_ERR_INVAL;
+		else
+			res.rc = gl2_pt_set_guest_vbar(pt, cpu_id, arg0, arg1, arg2);
+		break;
+
 	case GL2_PT_OP_SET_LAYOUT:
 		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
 			res.rc = GL2_PT_ERR_INVAL;
@@ -1484,6 +1501,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				.mair_el1 = ftpm_mair_el1(),
 				.hcr_el2 = ftpm_hcr_el2(),
 				.hcrx_el2 = ftpm_hcrx_el2(),
+				.vbar_el1 = ftpm_vbar_el1(),
 				.ttbr0_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[0] : ftpm_ttbr0_el1(),
 				.ttbr1_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[2] : ftpm_ttbr1_el1(),
 				.sprr_perm_el1 = ftpm_sprr_perm_el1(),

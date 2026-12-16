@@ -118,6 +118,8 @@
 #define GL2_PT_OFF_SETUP_CPU_MASK	0x28U
 #define GL2_PT_OFF_PANIC_ENTRY_VA	0x48U
 #define GL2_PT_OFF_PANIC_ARG		0x50U
+#define GL2_PT_OFF_HOST_HCR_EL2		0x78U
+#define GL2_PT_OFF_HOST_VBAR_EL1	0x88U
 
 /* Monitor carveout sub-region offsets (standard 336 KiB layout) */
 #define GL2_MON_WIN_TOTAL_SIZE		0x54000ULL
@@ -325,6 +327,7 @@ struct gl2_pt_arm_regs {
 	uint64_t mair_el1;
 	uint64_t hcr_el2;
 	uint64_t hcrx_el2;
+	uint64_t vbar_el1;
 	uint64_t ttbr0_el1;
 	uint64_t ttbr1_el1;
 	uint64_t sprr_perm_el1;
@@ -345,6 +348,7 @@ struct gl2_pt_host_ops {
 	void (*write_mair)(uint64_t mair, void *opaque);
 	void (*write_hcr)(uint64_t hcr, void *opaque);
 	void (*write_hcrx)(uint64_t hcrx, void *opaque);
+	void (*write_vbar)(uint64_t vbar, void *opaque);
 	void (*write_vttbr)(uint64_t vttbr, void *opaque);
 	void (*write_vtcr)(uint64_t vtcr, void *opaque);
 	void (*write_sprr_el0)(uint64_t sprr_perm_el0, void *opaque);
@@ -390,6 +394,8 @@ struct gl2_pt_cpu_state {
 	uint8_t active_user_t0sz;       /* Active TCR_EL1.T0SZ */
 	uint8_t active_s2_root_pages;   /* Concatenated Stage-2 root pages (0 or 1..16) */
 	uint8_t sleep_disabled_dcache;  /* 1 if PREPARE_SLEEP cleared SCTLR_EL1.C */
+	uint8_t guest_vbar_active;      /* 1 if VBAR_EL1 currently holds a guest vector base */
+	uint64_t host_vbar_el1;         /* Per-CPU validated host VBAR_EL1 restored on exit */
 	uint64_t adopt_root_pa;
 	uint64_t adopt_typed_count;
 	uint64_t adopt_leaves_done;
@@ -422,8 +428,10 @@ struct gl2_pt_state {
 	uint64_t host_tcr_el1;
 	uint64_t host_sctlr_el1;
 	uint64_t host_mair_el1;
-	uint64_t host_hcr_el2;
-	uint64_t host_hcrx_el2;
+	uint64_t host_hcr_el2;     /* +0x78 */
+	uint64_t host_hcrx_el2;    /* +0x80 */
+	uint64_t host_vbar_el1;    /* +0x88: boot-CPU host VBAR_EL1 (fallback on fatal abort) */
+	uint64_t guest_vbar_el1[GL2_PT_MAX_GUEST_VBAR_SLOTS]; /* Pre-arming registered guest VBARs */
 	uint64_t host_sprr_perm_el0;
 	uint64_t host_sprr_umask0;
 	uint32_t mode;             /* GL2_PT_MODE_OFF / REGS / FULL */
@@ -463,6 +471,10 @@ _Static_assert(offsetof(struct gl2_pt_state, panic_entry_va) == GL2_PT_OFF_PANIC
 	       "panic_entry_va offset mismatch with abort assembly");
 _Static_assert(offsetof(struct gl2_pt_state, panic_arg) == GL2_PT_OFF_PANIC_ARG,
 	       "panic_arg offset mismatch with abort assembly");
+_Static_assert(offsetof(struct gl2_pt_state, host_hcr_el2) == GL2_PT_OFF_HOST_HCR_EL2,
+	       "host_hcr_el2 offset mismatch with abort assembly");
+_Static_assert(offsetof(struct gl2_pt_state, host_vbar_el1) == GL2_PT_OFF_HOST_VBAR_EL1,
+	       "host_vbar_el1 offset mismatch with abort assembly");
 
 static inline uint64_t gl2_pt_frame_table_bytes(uint64_t ram_size)
 {
@@ -641,6 +653,8 @@ int64_t gl2_pt_get_last_err(const struct gl2_pt_state *pt,
 			    uint64_t *val_out);
 int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t entry_va, uint64_t panic_arg);
+int64_t gl2_pt_set_guest_vbar(struct gl2_pt_state *pt, uint32_t cpu_id,
+			      uint64_t vbar_va, uint64_t slot, uint64_t flags);
 int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t target_va, uint64_t insn_or_buf_pa,
 			  uint64_t word_count, uint64_t flags,

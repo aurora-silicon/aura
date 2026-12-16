@@ -36,6 +36,8 @@
 #define GL2_PT_OFF_SETUP_CPU_MASK	0x28
 #define GL2_PT_OFF_PANIC_ENTRY_VA	0x48
 #define GL2_PT_OFF_PANIC_ARG		0x50
+#define GL2_PT_OFF_HOST_HCR_EL2		0x78
+#define GL2_PT_OFF_HOST_VBAR_EL1	0x88
 
 /* Fixed offsets inside struct gl2_pt_diag_view / gl2_pt_cpu_diag */
 #define GL2_DIAG_OFF_CPUS		64
@@ -816,6 +818,16 @@ gl2_ftpm_vectors:
 	orr	w11, w11, #GL2_PT_CRASH_F_PANIC_REDIRECT
 	str	w11, [x16, #0x1C]
 	dsb	ishst
+
+	/* Restore host HCR_EL2 and VBAR_EL1 if captured (safe if abort occurred in guest ctx) */
+	ldr	x15, [x10, #GL2_PT_OFF_HOST_HCR_EL2]
+	cbz	x15, 1f
+	msr	hcr_el2, x15
+1:
+	ldr	x15, [x10, #GL2_PT_OFF_HOST_VBAR_EL1]
+	cbz	x15, 2f
+	msr	vbar_el1, x15
+2:
 
 	msr	s3_6_c15_c10_6, x14	/* ELR_GL1 = panic_entry_va */
 	mov	x15, #0x3c9		/* EL2h, DAIF masked */
