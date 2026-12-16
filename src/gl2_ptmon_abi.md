@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.5)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.6)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -80,7 +80,7 @@ treated as `off` and logged.
    final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
    6 and transitions the CPU to `REARMED`.
 
-### Complete opcode table (ABI v1.5, `0x0100..0x011D`)
+### Complete opcode table (ABI v1.6, `0x0100..0x011D`)
 
 Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
 be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
@@ -91,8 +91,8 @@ records `(rc, op, arg0, arg1, ++seq)` for that CPU.
 
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
-| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010005`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
-| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..15)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10304`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated |
+| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010006`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..19)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10304`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk + monitor-window freeze |
 | `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
@@ -104,16 +104,16 @@ records `(rc, op, arg0, arg1, ++seq)` for that CPU.
 | `0x010A` | `APPROVE_EXEC` | `x1 = start_pa`, `x2 = pages`, `x3 = flags` | `x0 = -95` (`REGS`) / `0`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Scanner-gated `ORDINARY -> KERNEL_EXEC` |
 | `0x010B` | `PARK` | `0..0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Secondary-CPU barrier during `ADOPT` |
 | `0x010C` | `ARM_CPU` | `x1 = arm_flags` (`0` = initial, `BIT(0)` = rearm) | `x0 = 0`, `x1 = 0` | Verifies VHE + SPRR EL1/EL0 locks + `SPRR_PERM_EL0` kernel slots zero + `TCR` invariants + `ASID != mon_asid`; captures `kernel_root_pa` & baseline (no `TTBR0` pin); arms GXF bit 3 | Same, plus verifies `TTBR1 == adopted kernel_root_pa` and pins active `TTBR0` root |
-| `0x010D` | `SET_TCR` | `x1 = tcr_el1` | `x0 = 0`, `x1 = 0` | Structural check: only `T0SZ[5:0] \| EPD0[7] \| TG0[15:14]` may differ from baseline; `TG0 != 11`; `T0SZ` in `16..48` | Same, plus `TG0`/`T0SZ` must match active pinned user root when `EPD0 == 0` |
-| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Only `GL2_PT_SCTLR_MUTABLE_MASK` (`0x980417D8C8002000`, incl. `BT1[36]`, `EnFPM[50]`, `MSCEn[59]`, `EnTP2[60]`, `TIDCP[63]`) may differ from baseline | Identical |
+| `0x010D` | `SET_TCR` | `x1 = tcr_el1` | `x0 = 0`, `x1 = 0` | Structural check: mutable `T0SZ[5:0] \| EPD0[7] \| TG0[15:14]` + one-way `0->1` `HD[40] \| E0PD1[56]` (latched per CPU, never cleared); `TG0 != 11`; `T0SZ` in `16..48` | Same, except `HD[40]` is **refused** (`E0PD1[56]` only), plus `TG0`/`T0SZ` must match active pinned user root when `EPD0 == 0` |
+| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Mutable `GL2_PT_SCTLR_MUTABLE_MASK` (`0x980417D8C8002000`) + one-way `1->0` `SPAN[23]` (latched per CPU, never reverted to `1`) | Identical |
 | `0x010F` | `SET_MAIR` | `x1 = mair_el1` | `x0 = 0`, `x1 = 0` | Must equal `host_mair_el1` baseline | Identical |
 | `0x0110` | `SET_HCR` | `x1 = hcr_el2` | `x0 = 0`, `x1 = 0` | Exact `host_hcr_el2`, or guest class (`E2H\|VM\|SWIO\|TIDCP` set, `TGE` clear) with `active_s2_root_pa != 0` | Identical (with validated Stage-2 root) |
 | `0x0111` | `SET_STAGE2` | `x1 = s2_root_pa` (`0` = clear), `x2 = vttbr_meta`, `x3 = vtcr_el2` | `x0 = 0`, `x1 = 0` | Validates `vttbr_meta` and `vtcr_el2` (`TG0=16K, DS=0, SL2=0, PS<=48b`, concatenated `N` in `{1,2,4,8,16}`); accepts **any** `N * 16 KiB`-aligned `s2_root_pa` | Same, plus pins all `N` contiguous typed `S2_PT` root pages matching `VTCR.SL0` |
 | `0x0112` | `ENTER_GUEST_CTX` | `x1 = s2_root_pa` (`0` = reuse), `x2 = vttbr_meta`, `x3 = vtcr`, `x4 = hcr`, `x5 = hcrx` | `x0 = 0`, `x1 = 0` | Structural checks on `hcr` (guest class), `hcrx`, `vtcr`, `vttbr_meta`; accepts **any** aligned `s2_root_pa`; writes `VTCR`/`VTTBR`/`HCRX`/`HCR` | Same, plus pins typed `S2_PT` root |
 | `0x0113` | `LEAVE_GUEST_CTX` | `x1 = flags` (`BIT(0)` unpin S2, `BIT(1)` skip HCRX) | `x0 = 0`, `x1 = 0` | Restores `host_hcrx_el2` (unless `SKIP_HCRX`) and `host_hcr_el2`; clears `VTTBR_EL2` if `UNPIN_S2` | Same, plus unpins `S2_PT` root |
 | `0x0114` | `STAGE2_TLBI` | `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op (0..5)`, `x4 = arg0`, `x5 = arg1` | `x0 = 0`, `x1 = 0` | Validates `tlbi_op`/`args`/`vttbr_meta`; accepts **any** aligned `s2_root_pa`; runs `TGE=0` TLBI in GL2 and restores `host_hcr_el2`/`VTTBR_EL2` | Same, plus pins typed `S2_PT` root |
-| `0x0115` | `SET_CPU_START` | `x1 = target_cpu`, `x2 = req_pa`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Copies 64-byte `gl2_pt_cpu_start_req` via `mon_ttbr0`; validates `kernel_root_pa`, `mair`, `tcr` (`EPD0=1`), `sctlr`, `vbar` (2 KiB aligned), `entry_va` (4 B aligned, non-zero); **skips** `KERNEL_EXEC` walk; cleans to PoC + `sev` | Same, plus refuses `MONITOR` `req_pa` and walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
-| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = host_sctlr & ~C`, `VTTBR = 0`, transitions CPU to `PARKED_SLEEP` (GXF stays locked) | Same, plus unpins active `USER` and `S2_PT` roots |
+| `0x0115` | `SET_CPU_START` | `x1 = target_cpu` (dense FDT logical slot), `x2 = req_pa`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Copies 64-byte `gl2_pt_cpu_start_req` via `mon_ttbr0`; validates `kernel_root_pa`, `mair`, `tcr` (`EPD0=1` + one-way policy), `sctlr` (one-way policy), `vbar` (2 KiB aligned), `entry_va` (4 B aligned, non-zero); **skips** `KERNEL_EXEC` walk; cleans to PoC + `sev` | Same (refusing `HD`), plus refuses `MONITOR` `req_pa` and walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
+| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = (host_sctlr with latched one-way bits) & ~C`, `VTTBR = 0`, transitions CPU to `PARKED_SLEEP` (GXF stays locked; latched one-way state retained) | Same, plus unpins active `USER` and `S2_PT` roots |
 | `0x0117`..`0x0118` | `DEV_TLBI` / `_BATCH` | *(reserved)* | `x0 = -38` (`ENOSYS`) | Reserved for planned DART Gen3 TLBI | Reserved |
 | `0x0119` | `SET_USER_PERM` | `x1 = sprr_perm_el0` | `x0 = 0`, `x1 = 0` | Enforces kernel slots `0..3, 8, 10, 11` (`0x0000FF0F0000FFFF`) stay `0` and slot 9 is `0` or `9` (EL0 execute-only when EL1 slot 9 is `0`); writes `SPRR_PERM_EL0` | Identical |
 | `0x011A` | `WRITE_RANGE` | `x1..x5` | `x0 = -95` (`REGS`) / `0`, `x1 = acc/fail` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Compact range SET/CLEAR/CHPROT |
@@ -446,18 +446,35 @@ both transitions:
 #### Registering a start/wake request (`GL2_PT_OP_SET_CPU_START`)
 From an already-armed CPU, the kernel calls
 `GL2_PT_OP_SET_CPU_START(target_cpu_id, req_pa, 0)` pointing at a 64-byte
-`struct gl2_pt_cpu_start_req` in RAM. The monitor reads it via monitor-owned
-`TTBR0` (refusing `MONITOR` frames) and validates every field against the same
-policy as runtime register ops:
-* `kernel_root_pa == pt->kernel_root_pa`
+`struct gl2_pt_cpu_start_req` in RAM. `target_cpu_id` is the **dense logical
+CPU slot** (`0..N-1`), where slot `0` is the boot CPU and slots `1..N-1` follow
+the exact order of remaining enabled `/cpus/cpu@*` nodes in the handoff FDT
+(matching Linux `of_parse_and_init_cpus()`, independent of any ADT `cpu-id`
+gaps). At boot, the bootloader records each slot's hardware MPIDR
+(`Aff3|Aff2|Aff1|Aff0`, `MPIDR_EL1 & 0xFF00FFFFFF`) in monitor-owned
+`.bss.smp_shared` memory (`GL2_PT_FRAME_MONITOR`); on reset/wake, each core
+looks up its own hardware `MPIDR_EL1` in that table to locate its dense slot
+(rebooting if unmapped).
+
+The monitor reads `req_pa` via monitor-owned `TTBR0` (refusing `MONITOR`
+frames in `FULL` mode) and validates every field against the same policy as
+runtime register ops:
+* `kernel_root_pa`: upper bits and OA `[47:14]` must equal `pt->kernel_root_pa`,
+  bit `0` (`CnP`) is rejected when `pt->host_ttbr1_cnp == 0`, and stored
+  `kernel_root_pa` is normalized to `pt->kernel_root_pa | pt->host_ttbr1_cnp`
+  (no runtime op replaces `TTBR1_EL1`'s root PA or `CnP` after `ARM_CPU`)
 * `mair_el1 == pt->host_mair_el1`
-* `tcr_el1` matches `pt->host_tcr_el1` outside `tcr_mutable_mask`, satisfies
-  `T0SZ` bounds, and has `EPD0 == 1` (lower-half walks disabled at entry until
-  the kernel switches to a typed user root)
-* `sctlr_el1` matches `pt->host_sctlr_el1` outside `sctlr_mutable_mask`
+* `tcr_el1` satisfies the `TCR_EL1` policy (§5.1: `tcr_mutable_mask`,
+  `tcr_set_only_mask`, `tcr_clr_only_mask`, and `target_cpu`'s already-latched
+  one-way bits), satisfies `T0SZ` bounds, and has `EPD0 == 1` (lower-half walks
+  disabled at entry until the kernel switches to a typed user root)
+* `sctlr_el1` satisfies the `SCTLR_EL1` policy (§5.2: `sctlr_mutable_mask`,
+  `sctlr_set_only_mask`, `sctlr_clr_only_mask`, and `target_cpu`'s
+  already-latched one-way bits)
 * `vbar_el1` is 2 KiB aligned
-* `entry_va` is 4-byte aligned and translates in `kernel_root_pa` to a RAM
-  frame typed `GL2_PT_FRAME_KERNEL_EXEC` with `k_exec == 1` and `!writable`
+* `entry_va` is 4-byte aligned, non-zero, and (in `FULL` mode) translates in
+  `kernel_root_pa` to a RAM frame typed `GL2_PT_FRAME_KERNEL_EXEC` with
+  `k_exec == 1` and `!writable`
 * `flags == 0`
 
 #### Reset-vector secondary-start and deep-sleep wake sequence (bootloader owned)
@@ -467,9 +484,11 @@ the bootloader's reset vector (which must live in `GL2_PT_FRAME_MONITOR`-typed
 memory, never writable by the kernel):
 
 1. With MMU off and interrupts masked (`DAIF = 0xf`), the reset stub runs
-   per-core hardware init (`init_cpu`), locates the CPU's monitor-private
-   slot and GL2 stack, and enters GL2 setup **before touching any kernel code
-   or mapping kernel tables**:
+   per-core hardware init (`init_cpu`), resolves the core's dense logical slot
+   `0..N-1` from its own hardware `MPIDR_EL1 & 0xFF00FFFFFF` via the
+   bootloader's monitor-owned MPIDR table (rebooting if unmapped), locates that
+   slot's monitor-private state and GL2 stack, and enters GL2 setup **before
+   touching any kernel code or mapping kernel tables**:
    * Programs `SPRR_PERM_EL1 = pt->sprr_perm_el1` and locks
      `SPRR_CONFIG_EL1` (`EN | LOCK_CONFIG | LOCK_KERNEL_PERM`).
    * Sets `VBAR_GL1`, `GXF_ABORT_EL1`, and `GXF_ENTER_EL1`.
@@ -478,9 +497,11 @@ memory, never writable by the kernel):
 2. Calls the monitor core's `gl2_pt_cpu_reset_enter(pt, cpu_id, ...)` which:
    * Verifies `cpu_state` is `NEVER_STARTED` or `PARKED_SLEEP` (rejecting
      already-armed CPUs) and `start_req_valid == 1`.
-   * Re-validates the stored `start_req` against `kernel_root_pa` and the
-     host baseline, and re-walks `kernel_root_pa` to confirm `entry_va` still
-     translates to a `GL2_PT_FRAME_KERNEL_EXEC` frame with `k_exec == 1`.
+   * Re-validates the stored `start_req` against `kernel_root_pa`, the host
+     baseline, and this CPU's latched one-way register bits, latches any newly
+     tightened one-way `TCR_EL1`/`SCTLR_EL1` bits from `start_req` onto this
+     CPU, and (in `FULL` mode) re-walks `kernel_root_pa` to confirm `entry_va`
+     still translates to a `GL2_PT_FRAME_KERNEL_EXEC` frame with `k_exec == 1`.
    * Transitions `NEVER_STARTED -> GL2_PT_CPU_ARMED` or
      `PARKED_SLEEP -> GL2_PT_CPU_REARMED` and sets `cpu_id` in `armed_cpu_mask`.
    * Issues `TLBI ALLE2IS + ALLE1IS`.
@@ -501,13 +522,15 @@ Before powering off a core or entering deep sleep:
 1. The CPU must leave any guest context (`GL2_PT_OP_LEAVE_GUEST_CTX`) and
    register its wake target via `GL2_PT_OP_SET_CPU_START`.
 2. The CPU calls `GL2_PT_OP_PREPARE_SLEEP(0)`. The monitor:
-   * Writes `SCTLR_EL1 = pt->host_sctlr_el1 & ~SCTLR_C` (disabling the data
-     cache so the kernel can execute its final cache clean/invalidate and
-     `wfi` without writing `SCTLR_EL1` directly).
+   * Writes `SCTLR_EL1 = ((pt->host_sctlr_el1 | latched_set) & ~latched_clr) & ~SCTLR_C`
+     (disabling the data cache while preserving latched one-way bits such as
+     `SPAN == 0`, so the kernel can execute its final cache clean/invalidate
+     and `wfi` without writing `SCTLR_EL1` directly).
    * Clears `VTTBR_EL2 = 0` and unpins any active `USER` and `S2_PT` roots on
      this CPU.
    * Transitions `cpu_state` to `GL2_PT_CPU_PARKED_SLEEP` and clears `cpu_id`
-     from `armed_cpu_mask`.
+     from `armed_cpu_mask`, while **retaining** the CPU's latched one-way
+     `TCR_EL1`/`SCTLR_EL1` state so wake cannot revert them.
    * **Leaves `GXF_CONFIG_EL1` locked** so nothing can alter translation
      control on the way down to `wfi`/power-off; hardware reset clears
      `GXF_CONFIG_EL1` only upon actual power-off, and wake returns through the
@@ -820,42 +843,57 @@ existing 8-byte-per-16-KiB-frame record with **0 bytes of additional RAM**:
 
 ## 5. System-Register Policy Masks (Fixed at Layout Time)
 
-The four policy masks below are fixed at `GL2_PT_OP_SET_LAYOUT` and exposed via
-`GL2_PT_OP_GET_CAPS` (`8..11`). Any bit outside the mutable masks must equal
-the value captured when the first CPU arms (`GL2_PT_OP_ARM_CPU`).
+The two-way mutable and HCR policy masks are fixed at `GL2_PT_OP_SET_LAYOUT`
+and exposed via `GL2_PT_OP_GET_CAPS` (`8..11`); one-way set-only (`0 -> 1`)
+and clear-only (`1 -> 0`) masks are exposed separately via `GL2_PT_OP_GET_CAPS`
+(`16..19`), keeping the existing mutable-mask semantics unchanged.
 
-### 5.1 `TCR_EL1` (`GL2_PT_TCR_MUTABLE_MASK = 0x00000000000000BF`)
+For any bit outside `(mutable | set_only | clr_only)`, the value must equal the
+baseline captured when the boot CPU runs `GL2_PT_OP_ARM_CPU`. For one-way bits:
+* **`set_only` (`0 -> 1`):** if `0` in baseline and not yet latched on this CPU,
+  may be written as `0` or `1`; once observed as `1` (at baseline, via
+  `SET_TCR`/`SET_SCTLR`, via `SWITCH_USER_ROOT(TCR_MASK)`, via `ARM_CPU`, or
+  upon entering via `gl2_pt_cpu_reset_enter()`), the bit is latched per CPU and
+  any later write with `0` (including via `SET_CPU_START` or `ARM_CPU(REARM)`
+  after sleep) is refused with `-EACCES`.
+* **`clr_only` (`1 -> 0`):** symmetric — may transition `1 -> 0` once per CPU,
+  and once `0` (at baseline or after transition) can never be set back to `1`.
 
-| Bits | Field | Why mutable on a VHE host | Additional invariant |
+### 5.1 `TCR_EL1` (`MUTABLE = 0xBF`, `SET_ONLY = E0PD1` in `FULL` / `HD|E0PD1` in `REGS`, `CLR_ONLY = 0`)
+
+| Bits | Field | Policy | Rationale & invariant |
 | --- | --- | --- | --- |
-| `[5:0]` | `T0SZ` | Identity-map and lower-half VA size adjustments | When `EPD0 == 0`, must stay within the single starting-level range for the CPU's active `(user_granule, user_root_level)`; when `EPD0 == 1`, `[16,48]`. |
-| `[7]` | `EPD0` | Lower-half walk disable used by `TTBR0` PAN / uaccess paths | When `EPD0 == 0`, requires an active validated user root (`active_user_root_pa != 0`). |
-| `[15:14]` | `TG0` | Alternate user granule (`16K` / `4K` / `64K`) | Changed atomically by `GL2_PT_OP_SWITCH_USER_ROOT`; `SET_TCR` permits `TG0` only when matching the CPU's active user root granule (or `16K` while `EPD0 == 1`). |
+| `[5:0]` | `T0SZ` | Mutable | Lower-half VA size adjustments. When `EPD0 == 0`, bounded to the active `(user_granule, user_root_level)`; when `EPD0 == 1`, `[16, 48]`. |
+| `[7]` | `EPD0` | Mutable | Lower-half walk disable used by `TTBR0` PAN / uaccess paths. When `EPD0 == 0`, requires an active validated user root (`active_user_root_pa != 0`). |
+| `[15:14]` | `TG0` | Mutable (guarded) | Alternate user granule (`16K` / `4K` / `64K`). Changed atomically by `SWITCH_USER_ROOT`; `SET_TCR` permits `TG0` only when matching the CPU's active user root granule (or `16K` while `EPD0 == 1`). |
+| `[40]` | `HD` | **Set-only (`0 -> 1`) in `REGS` mode ONLY; REFUSED in `FULL` mode** | Late enable (`cpu_enable_hw_dbm()`). `HA` (`[39]`) is already set in `__cpu_setup` before `ARM_CPU` (and hardware `AF` updates only set PTE bit 10, outside Apple SPRR slot bits). With `HD = 1`, hardware dirty-bit updates atomically clear `AP[2]` (bit 7) on `DBM = 1` leaves without monitor mediation. Because Apple SPRR indexes slots using `(AP[2]<<3) \| (AP[1]<<2) \| (UXN<<1) \| PXN`, clearing `AP[2]` shifts slots `8..15` down to `0..7` — e.g. slot 8 (`G:RW, N:RO`) becomes slot 0 (`G:RX, N:--`, guarded-executable!) on an `ORDINARY` frame. **Open item for `FULL` mode:** `HD` remains refused in `FULL` mode until `gl2_pt_decode_leaf_perm()` validates the union of `slot` and `slot & ~8` permissions whenever `DBM = 1` and concurrent `AP[2]` clearing is audited across `WRITE_RANGE(CHPROT)` / `WRITE_BATCH`. |
+| `[56]` | `E0PD1` | **Set-only (`0 -> 1`) in `FULL` and `REGS`** | Late enable (`cpu_enable_e0pd()`). Forces constant-time translation faults for EL0 accesses to `TTBR1_EL1` (strictly strengthens kernel isolation; never reverted to `0`). |
 
 All other bits (`TG1`, `T1SZ`, `A1`, `EPD1`, `IRGN*`/`ORGN*`/`SH*`, `IPS`,
-`AS`, `TBI*`, `HA`, `HD`, `HPD*`, `DS`, etc.) are **immutable** after arming.
+`AS`, `TBI*`, `HA`, `HPD*`, `DS`, etc.) are **immutable** after arming.
 
-### 5.2 `SCTLR_EL1` (`GL2_PT_SCTLR_MUTABLE_MASK = 0x000017C8C8002000`)
+### 5.2 `SCTLR_EL1` (`MUTABLE = 0x980417D8C8002000`, `SET_ONLY = 0`, `CLR_ONLY = 0x0000000000800000`)
 
-| Bits | Field | Why mutable on a VHE host |
-| --- | --- | --- |
-| `[13]` | `EnDB` | Per-task Pointer Authentication (data key B) |
-| `[27]` | `EnDA` | Per-task Pointer Authentication (data key A) |
-| `[30]` | `EnIB` | Per-task Pointer Authentication (instruction key B) |
-| `[31]` | `EnIA` | Per-task Pointer Authentication (instruction key A) |
-| `[35]` | `BT0` | Per-task Branch Target Identification for EL0 |
-| `[36]` | `BT1` | Late feature enable (`setup_system_features()`): EL1/EL2 BTI `PACIASP`/`PACIBSP` landing-pad rule (no translation/monitor effect) |
-| `[39:38]` | `TCF0` | Per-task MTE Tag Check Fault mode for EL0 |
-| `[41:40]` | `TCF` | Runtime MTE Tag Check Fault mode for EL1/EL2 |
-| `[42]` | `ATA0` | Per-task MTE Allocation Tag Access for EL0 |
-| `[44]` | `DSSBS` | Per-task Speculative Store Bypass Safe toggle |
-| `[50]` | `EnFPM` | Late feature enable (`FEAT_FPMR`): EL0 `FPMR` access gate (no translation/monitor effect) |
-| `[59]` | `MSCEn` | Late feature enable (`FEAT_MOPS`): EL0 `CPY*`/`SET*` enable under normal EL0 Stage-1 permissions (no translation/monitor effect) |
-| `[60]` | `EnTP2` | Late feature enable (`FEAT_SME`): EL0 `TPIDR2_EL0` access gate (no translation/monitor effect) |
-| `[63]` | `TIDCP` | Late feature enable (`FEAT_TIDCP1`): EL0 IMPDEF trap control |
+| Bits | Field | Policy | Why allowed on a VHE host |
+| --- | --- | --- | --- |
+| `[13]` | `EnDB` | Mutable | Per-task Pointer Authentication (data key B) |
+| `[23]` | `SPAN` | **Clear-only (`1 -> 0`)** | Late enable (`cpu_enable_pan()`): clearing `SPAN` enables automatic `PSTATE.PAN = 1` on exception entry to EL2 (strictly strengthens kernel privilege separation; never reverted to `1`). |
+| `[27]` | `EnDA` | Mutable | Per-task Pointer Authentication (data key A) |
+| `[30]` | `EnIB` | Mutable | Per-task Pointer Authentication (instruction key B) |
+| `[31]` | `EnIA` | Mutable | Per-task Pointer Authentication (instruction key A) |
+| `[35]` | `BT0` | Mutable | Per-task Branch Target Identification for EL0 |
+| `[36]` | `BT1` | Mutable | Late feature enable (`setup_system_features()`): EL1/EL2 BTI `PACIASP`/`PACIBSP` landing-pad rule (no translation/monitor effect) |
+| `[39:38]` | `TCF0` | Mutable | Per-task MTE Tag Check Fault mode for EL0 |
+| `[41:40]` | `TCF` | Mutable | Runtime MTE Tag Check Fault mode for EL1/EL2 |
+| `[42]` | `ATA0` | Mutable | Per-task MTE Allocation Tag Access for EL0 |
+| `[44]` | `DSSBS` | Mutable | Per-task Speculative Store Bypass Safe toggle |
+| `[50]` | `EnFPM` | Mutable | Late feature enable (`FEAT_FPMR`): EL0 `FPMR` access gate (no translation/monitor effect) |
+| `[59]` | `MSCEn` | Mutable | Late feature enable (`FEAT_MOPS`): EL0 `CPY*`/`SET*` enable under normal EL0 Stage-1 permissions (no translation/monitor effect) |
+| `[60]` | `EnTP2` | Mutable | Late feature enable (`FEAT_SME`): EL0 `TPIDR2_EL0` access gate (no translation/monitor effect) |
+| `[63]` | `TIDCP` | Mutable | Late feature enable (`FEAT_TIDCP1`): EL0 IMPDEF trap control |
 
-All other bits (`M` MMU enable, `C`/`I` caches, `WXN`, `SPAN`, `E0E`/`EE`,
-`UCI`, `UCT`, `EPAN`, etc.) are **immutable** after arming (`GL2_PT_SCTLR_MUTABLE_MASK = 0x980417D8C8002000`).
+All other bits (`M` MMU enable, `C`/`I` caches, `WXN`, `E0E`/`EE`, `UCI`,
+`UCT`, `EPAN`, etc.) are **immutable** after arming.
 
 ### 5.3 `MAIR_EL1`
 
@@ -941,17 +979,19 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010005` for v1.5; backwards-compatible with v1.4 callers), `x1 = feature_flags`
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010006` for v1.6; backwards-compatible with v1.4 and v1.5 callers), `x1 = feature_flags`
   (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
   `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
   `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
-  `WRITE_RANGE`, `AT_EXEC`).
+  `WRITE_RANGE`, `AT_EXEC`, `REGS_MODE`, `DIAG`).
 
 ### `0x0101` — `GL2_PT_OP_GET_CAPS`
-* **Arguments:** `x1 = cap_id` (`0..12`: `MAX_BATCH`, `GRANULE_SHIFT`,
+* **Arguments:** `x1 = cap_id` (`0..19`: `MAX_BATCH`, `GRANULE_SHIFT`,
   `RAM_BASE`, `RAM_SIZE`, `FRAME_TABLE_PA`, `FRAME_TABLE_SIZE`, `MAX_CPUS`,
   `MON_ASID`, `TCR_MUTABLE_MASK`, `SCTLR_MUTABLE_MASK`, `HCR_GUEST_MUST_SET`,
-  `HCR_GUEST_MUST_CLR`, `MAX_RANGE`)
+  `HCR_GUEST_MUST_CLR`, `MAX_RANGE`, `MODE`, `DIAG_RO_OFF`, `DIAG_RO_SIZE`,
+  `TCR_SET_ONLY_MASK`, `TCR_CLR_ONLY_MASK`, `SCTLR_SET_ONLY_MASK`,
+  `SCTLR_CLR_ONLY_MASK`)
 * **Returns:** `x0 = 0, x1 = value`; or `x0 = -EINVAL, x1 = 0`.
 
 ### `0x0102` — `GL2_PT_OP_SET_LAYOUT`
@@ -1068,15 +1108,20 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 * **Arguments:** `x1 = tcr_el1`, `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1` (`-EPERM` before arming).
-* **Semantics:** Enforces `((tcr_el1 ^ host_tcr_el1) & ~tcr_mutable_mask) == 0`
-  and `T0SZ` bounds (§5.1). Updates the caller's restored `TCR_EL1`.
+* **Semantics:** Enforces `tcr_mutable_mask | GL2_TCR_TG0_MASK`, mode-specific
+  `tcr_set_only_mask` (`E0PD1` in `FULL`, `HD|E0PD1` in `REGS`),
+  `tcr_clr_only_mask`, per-CPU latched one-way state, and `T0SZ`/`TG0` bounds
+  (§5.1). Updates the caller's restored `TCR_EL1` and latches any newly set
+  one-way bits on this CPU.
 
 ### `0x010E` — `GL2_PT_OP_SET_SCTLR`
 * **Arguments:** `x1 = sctlr_el1`, `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
-* **Semantics:** Enforces `((sctlr_el1 ^ host_sctlr_el1) & ~sctlr_mutable_mask) == 0`
-  (§5.2) and writes `SCTLR_EL1` + `isb`.
+* **Semantics:** Enforces `sctlr_mutable_mask`, `sctlr_set_only_mask`,
+  `sctlr_clr_only_mask` (`SPAN` `1 -> 0`), and per-CPU latched one-way state
+  (§5.2). Writes `SCTLR_EL1` + `isb` and latches any newly transitioned one-way
+  bits on this CPU.
 
 ### `0x010F` — `GL2_PT_OP_SET_MAIR`
 * **Arguments:** `x1 = mair_el1`, `x2..x5 = 0`
@@ -1159,28 +1204,35 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
     `rvaae1is`, `rvaale1is`) + `dsb ish` + `isb`.
 
 ### `0x0115` — `GL2_PT_OP_SET_CPU_START`
-* **Arguments:** `x1 = target_cpu_id`, `x2 = req_pa` (8-byte aligned physical
-  address of `struct gl2_pt_cpu_start_req` in RAM), `x3 = flags` (`0`), `x4..x5 = 0`
+* **Arguments:** `x1 = target_cpu_id` (dense logical CPU slot `0..N-1` matching
+  handoff FDT `/cpus/cpu@*` order with boot CPU at slot `0`), `x2 = req_pa`
+  (8-byte aligned physical address of `struct gl2_pt_cpu_start_req` in RAM),
+  `x3 = flags` (`0`), `x4..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `host_baseline_captured`, calling CPU is armed
   (`-EPERM` before arming).
 * **Semantics:** Copies `struct gl2_pt_cpu_start_req` through monitor-owned
-  `TTBR0` (refusing `MONITOR` frames), validates `kernel_root_pa`, `mair_el1`,
-  `tcr_el1` (requiring `EPD0 == 1`), `sctlr_el1`, `vbar_el1` (2 KiB aligned),
-  and walks `kernel_root_pa` to verify `entry_va` translates to a
+  `TTBR0` (refusing `MONITOR` frames in `FULL` mode), validates
+  `kernel_root_pa` (including `CnP` consistency with `host_ttbr1_cnp`),
+  `mair_el1`, `tcr_el1` (requiring `EPD0 == 1` and obeying one-way policy +
+  `target_cpu`'s latched bits), `sctlr_el1` (obeying one-way policy +
+  `target_cpu`'s latched bits), `vbar_el1` (2 KiB aligned), and (in `FULL`
+  mode) walks `kernel_root_pa` to verify `entry_va` translates to a
   `GL2_PT_FRAME_KERNEL_EXEC` frame with `k_exec == 1` and `!writable`. Stores
   the validated request in monitor-private per-CPU state for the bootloader's
-  reset-vector secondary-start and wake paths (§3.3).
+  MPIDR-indexed reset-vector secondary-start and wake paths (§3.3).
 
 ### `0x0116` — `GL2_PT_OP_PREPARE_SLEEP`
 * **Arguments:** `x1 = flags` (`0`), `x2..x5 = 0`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `host_baseline_captured`, calling CPU is armed
   (`-EPERM`), and `!in_guest_ctx` (`-EBUSY`).
-* **Semantics:** Writes `SCTLR_EL1 = host_sctlr_el1 & ~SCTLR_C` (disables data
-  cache for the kernel's final cache clean and `wfi`), clears `VTTBR_EL2 = 0`,
-  unpins active `USER` and `S2_PT` roots on this CPU, transitions `cpu_state`
-  to `GL2_PT_CPU_PARKED_SLEEP`, and leaves `GXF_CONFIG_EL1` locked (§3.3).
+* **Semantics:** Writes `SCTLR_EL1 = ((host_sctlr_el1 | latched_set) & ~latched_clr) & ~SCTLR_C`
+  (disables data cache while preserving latched one-way bits for the kernel's
+  final cache clean and `wfi`), clears `VTTBR_EL2 = 0`, unpins active `USER`
+  and `S2_PT` roots on this CPU, transitions `cpu_state` to
+  `GL2_PT_CPU_PARKED_SLEEP` (retaining latched one-way state), and leaves
+  `GXF_CONFIG_EL1` locked (§3.3).
 
 ### `0x0117` — `GL2_PT_OP_DART_GEN3_TLBI` / `0x0118` — `GL2_PT_OP_DART_GEN3_TLBI_BATCH` *(Specified, Not Yet Built)*
 * **Status:** Reserved opcode numbers (`GL2_PT_OP_DEV_TLBI` / `GL2_PT_OP_DEV_TLBI_BATCH`);
