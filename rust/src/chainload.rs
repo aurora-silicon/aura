@@ -429,9 +429,12 @@ pub unsafe extern "C" fn rust_free_image(image: *mut c_void, size: c_size_t) {
     }
 }
 
+#[cfg(feature = "esp_log")]
 const ESP_LOG_PATH: &str = "headless/aura.log";
+#[cfg(feature = "esp_log")]
 const ESP_LOG_MAX_BYTES: usize = 64 * 1024;
 
+#[cfg(feature = "esp_log")]
 fn write_extents_padded(
     dev: &mut impl crate::trial::Blocks,
     base_lba: u64,
@@ -499,6 +502,7 @@ fn write_extents_padded(
 
 /// Best-effort pre-handoff console checkpoint to an existing preallocated `headless/aura.log` on the
 /// ESP `raw_uuid` while NVMe is running. Silent no-op (`-1`) if the file is absent.
+#[cfg(feature = "esp_log")]
 #[no_mangle]
 pub unsafe extern "C" fn rust_dump_esp_log(
     raw_uuid: *const c_char,
@@ -539,7 +543,7 @@ pub unsafe extern "C" fn rust_dump_esp_log(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "esp_log"))]
 mod esp_log_tests {
     use super::*;
     use crate::nvme::{SectorBuffer, SECTOR_SIZE};
