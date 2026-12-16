@@ -18,6 +18,9 @@
 #ifdef SPTM_VIRT
 #include "nv2.h"
 #endif
+#ifdef GL2_PTMON
+#include "gl2_ftpm_loader.h"
+#endif
 
 #define EL0_STACK_SIZE 0x4000
 
@@ -292,6 +295,14 @@ void exc_sync(u64 *regs)
     u64 spsr = in_gl ? mrs(SYS_IMP_APL_SPSR_GL1) : (el3 ? mrs(SPSR_EL3) : mrs(SPSR_EL1));
     u64 esr = in_gl ? mrs(SYS_IMP_APL_ESR_GL1) : (el3 ? mrs(ESR_EL3) : mrs(ESR_EL1));
     u64 elr = in_gl ? mrs(SYS_IMP_APL_ELR_GL1) : (el3 ? mrs(ELR_EL3) : mrs(ELR_EL1));
+
+#ifdef GL2_PTMON
+    if (gl2_ptmon_is_enabled() && (exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
+        u64 far = in_gl ? mrs(SYS_IMP_APL_FAR_GL1) :
+                          (el3 ? mrs(FAR_EL3) : (in_el2() ? mrs(FAR_EL2) : mrs(FAR_EL1)));
+        gl2_ptmon_secondary_exc_park(esr, elr, far, spsr, (u64)regs + 256, 0);
+    }
+#endif
 
     u32 elsp = spsr & SPSR_M_EL;
     u32 ec = (esr & ESR_EC) >> ESR_EC_SHIFT;
@@ -607,6 +618,15 @@ void exc_serr(u64 *regs)
 #ifdef SPTM_VIRT
     if (nv2_handle_async(regs, 3))
         return;
+#endif
+#ifdef GL2_PTMON
+    if (gl2_ptmon_is_enabled() && (exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
+        u64 esr = in_el2() ? mrs(ESR_EL2) : mrs(ESR_EL1);
+        u64 elr = in_el2() ? mrs(ELR_EL2) : mrs(ELR_EL1);
+        u64 far = in_el2() ? mrs(FAR_EL2) : mrs(FAR_EL1);
+        u64 spsr = in_el2() ? mrs(SPSR_EL2) : mrs(SPSR_EL1);
+        gl2_ptmon_secondary_exc_park(esr, elr, far, spsr, (u64)regs + 256, 1);
+    }
 #endif
 
     if (!(exc_guard & GUARD_SILENT))

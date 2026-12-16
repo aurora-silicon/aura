@@ -28,8 +28,11 @@ _Static_assert(sizeof(struct gl2_pt_cpu_diag) == 320,
 	       "gl2_pt_cpu_diag stride mismatch with ABI");
 _Static_assert(offsetof(struct gl2_pt_diag_view, cpus) == 64 &&
 	       offsetof(struct gl2_pt_cpu_diag, last_op_entered) == 304 &&
-	       offsetof(struct gl2_pt_cpu_diag, last_op_completed) == 312,
-	       "gl2_pt_cpu_diag breadcrumb offsets mismatch with entry assembly");
+	       offsetof(struct gl2_pt_cpu_diag, last_op_completed) == 312 &&
+	       offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF &&
+	       sizeof(struct gl2_pt_cpu_reset_diag) == 16 &&
+	       sizeof(struct gl2_pt_diag_view) == 10816,
+	       "gl2_pt_diag_view offsets mismatch with entry assembly");
 _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF &&
 	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&
 	       sizeof(struct gl2_pt_crash_record) == GL2_PT_CRASH_RO_SIZE,

@@ -2657,7 +2657,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	/* Version is v1.7 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010007LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010008LL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -3400,7 +3400,7 @@ static void test_crash_record_panic_entry_and_breadcrumbs(void)
 
 	uint64_t feat = 0, cap = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010007LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010008LL);
 	assert((feat & GL2_PT_FEAT_CRASH_REC) != 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_CRASH_RO_OFF, &cap) == GL2_PT_OK &&
 	       cap == GL2_PT_CRASH_RO_OFF && cap == 0x8000ULL);
@@ -3709,6 +3709,6 @@ int main(void)
 	test_regs_natural_l0_alignment_and_full_strictness();
 	test_crash_record_panic_entry_and_breadcrumbs();
 	test_stage2_16k_sl0_linux_ipa_modes();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.7)\n");
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }

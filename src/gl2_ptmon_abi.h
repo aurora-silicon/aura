@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(7)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(8)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -200,8 +200,21 @@
 #define GL2_PT_DIAG_MAGIC		_GL2_PT_U(0x474c3244) /* "GL2D" */
 #define GL2_PT_DIAG_RO_OFF		_GL2_PT_U(0x4000)     /* Sub-offset inside 64 KiB RO_VIEW */
 #define GL2_PT_DIAG_OP_SLOTS		_GL2_PT_U(32)         /* Opcodes 0x0100..0x011F */
+#define GL2_PT_DIAG_RESET_OFF		_GL2_PT_U(10304)      /* offsetof(gl2_pt_diag_view, cpu_reset) */
 #define GL2_PT_BREADCRUMB_OP_MASK	_GL2_PT_ULL(0xFFFF)
 #define GL2_PT_BREADCRUMB_SEQ_SHIFT	_GL2_PT_U(16)
+
+/* Per-slot secondary/wake reset status in gl2_pt_diag_view.cpu_reset[slot].status */
+#define GL2_PT_RESET_ST_MASK		_GL2_PT_ULL(0xFF)
+#define GL2_PT_RESET_ST_NONE		_GL2_PT_U(0)    /* Not yet in reset wait loop */
+#define GL2_PT_RESET_ST_WAITING		_GL2_PT_U(1)    /* Parked in WFE wait for SET_CPU_START */
+#define GL2_PT_RESET_ST_PREP_MMU	_GL2_PT_U(2)    /* Woke from WFE; installing EL2/SPRR/MMU */
+#define GL2_PT_RESET_ST_TRAMPOLINE	_GL2_PT_U(3)    /* Entering MMU-on/GXF/genter trampoline */
+#define GL2_PT_RESET_ST_IN_GL2		_GL2_PT_U(4)    /* Entered gl2_ftpm_reset_entry in GL2 */
+#define GL2_PT_RESET_ST_ARMED		_GL2_PT_U(5)    /* Armed & gexiting to kernel entry_va */
+#define GL2_PT_RESET_ST_FAILED		_GL2_PT_U(0x80) /* Bit 7: failed and parked (no reboot) */
+#define GL2_PT_RESET_REASON_SHIFT	_GL2_PT_U(8)    /* Bits [15:8]: GL2_PT_ABORT_RESET_* */
+#define GL2_PT_RESET_DETAIL_SHIFT	_GL2_PT_U(16)   /* Bits [63:16]: rc / stage / ESR detail */
 
 /*
  * Monitor crash/abort record published in RO_VIEW (G:RW, N:RO) at offset
@@ -219,7 +232,10 @@
 #define GL2_PT_ABORT_SP_BELOW		_GL2_PT_U(1) /* sp <= STACKS_BASE */
 #define GL2_PT_ABORT_SP_ABOVE		_GL2_PT_U(2) /* sp > STACKS_END */
 #define GL2_PT_ABORT_NO_LIVE_FRAME	_GL2_PT_U(3) /* [frame + 8] != GL2_FRAME_LIVE */
-#define GL2_PT_ABORT_RESET_FAIL		_GL2_PT_U(4) /* gl2_ftpm_reset_entry failure */
+#define GL2_PT_ABORT_RESET_FAIL		_GL2_PT_U(4) /* gl2_ftpm_reset_entry / reset_enter failure */
+#define GL2_PT_ABORT_RESET_BAD_MPIDR	_GL2_PT_U(5) /* Secondary MPIDR not in CPU slot map */
+#define GL2_PT_ABORT_RESET_BAD_STATE	_GL2_PT_U(6) /* Bad pt->magic, wake state, or root PA */
+#define GL2_PT_ABORT_RESET_EXC		_GL2_PT_U(7) /* Unexpected EL2 exception in reset path */
 
 /* Exception vector source codes in gl2_pt_crash_record.vector_slot */
 /* 0x00..0x0F = VBAR_GL1 vector slot 0..15 */
@@ -492,6 +508,11 @@ struct gl2_pt_cpu_diag {
 	uint64_t last_op_completed;               /* Exit breadcrumb:  (seq << 16) | (op & 0xFFFF) */
 };
 
+struct gl2_pt_cpu_reset_diag {
+	uint64_t status; /* GL2_PT_RESET_ST_* | (reason << 8) | (detail << 16) */
+	uint64_t mpidr;  /* Hardware MPIDR_EL1 of the core occupying this slot */
+};
+
 struct gl2_pt_diag_view {
 	uint32_t magic;              /* GL2_PT_DIAG_MAGIC ("GL2D") */
 	uint32_t abi_version;        /* GL2_PT_ABI_VERSION */
@@ -501,6 +522,7 @@ struct gl2_pt_diag_view {
 	uint32_t cpu_stride;         /* sizeof(struct gl2_pt_cpu_diag) (320) */
 	uint64_t reserved[5];        /* Pad header to 64 bytes */
 	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
+	struct gl2_pt_cpu_reset_diag cpu_reset[GL2_PT_MAX_CPUS]; /* +10304 (0x2840), ABI v1.8 */
 };
 
 /*

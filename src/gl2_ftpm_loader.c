@@ -335,7 +335,8 @@ static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *
 }
 
 #ifdef GL2_PTMON
-extern void gl2_ptmon_reset_trampoline(u64 cpu_id, u64 host_sctlr) __attribute__((noreturn));
+extern void gl2_ptmon_reset_trampoline(u64 cpu_id, u64 host_sctlr, u64 reset_entry_va)
+	__attribute__((noreturn));
 
 /*
  * Physical base of the active 336 KiB monitor carveout and the hardware-MPIDR
@@ -356,12 +357,120 @@ u64 gl2_ptmon_carveout_pa(void)
 	return gl2_ptmon_carveout_shared;
 }
 
+static void gl2_ptmon_write_reset_status(u64 carveout_pa, int cpu_slot,
+					 u64 status, u64 mpidr)
+{
+	if (!carveout_pa || cpu_slot < 0 || cpu_slot >= (int)GL2_PT_MAX_CPUS)
+		return;
+
+	volatile struct gl2_pt_diag_view *diag =
+		(volatile struct gl2_pt_diag_view *)(uintptr_t)(carveout_pa +
+								GL2_FTPM_RO_OFF +
+								GL2_PT_DIAG_RO_OFF);
+	volatile struct gl2_pt_cpu_reset_diag *slot = &diag->cpu_reset[cpu_slot];
+
+	slot->mpidr = mpidr;
+	sysop("dsb sy");
+	slot->status = status;
+	sysop("dsb sy");
+	dc_civac_range((void *)(uintptr_t)slot, sizeof(*slot));
+	sysop("dsb sy");
+}
+
+static void gl2_ptmon_record_reset_crash(u64 carveout_pa, int cpu_slot,
+					 u32 check_failed, u64 op_stage,
+					 u64 mpidr, u64 detail,
+					 u64 esr, u64 elr, u64 far,
+					 u64 spsr, u64 sp_val)
+{
+	if (!carveout_pa)
+		return;
+
+	volatile struct gl2_pt_crash_record *rec =
+		(volatile struct gl2_pt_crash_record *)(uintptr_t)(carveout_pa +
+								   GL2_FTPM_RO_OFF +
+								   GL2_PT_CRASH_RO_OFF);
+
+	rec->seq = rec->seq + 1ULL;
+	rec->version = GL2_PT_CRASH_VERSION;
+	rec->cpu_slot = (cpu_slot >= 0 && cpu_slot < (int)GL2_PT_MAX_CPUS) ?
+			(u32)cpu_slot : GL2_PT_CRASH_CPU_INVALID;
+	rec->check_failed = check_failed;
+	rec->vector_slot = GL2_PT_VEC_RESET_FAIL;
+	rec->flags = 0;
+	rec->op = op_stage;
+	rec->arg0 = mpidr;
+	rec->arg1 = detail;
+	rec->esr_gl1 = esr;
+	rec->elr_gl1 = elr;
+	rec->far_gl1 = far;
+	rec->spsr_gl1 = spsr;
+	rec->aspsr_gl1 = 0;
+	rec->sp_at_abort = sp_val;
+	rec->orig_elr_gl1 = 0;
+	rec->orig_spsr_gl1 = 0;
+	rec->tcr_at_abort = mrs(TCR_EL1);
+	sysop("dsb sy");
+	rec->magic = GL2_PT_CRASH_MAGIC;
+	sysop("dsb sy");
+	dc_civac_range((void *)(uintptr_t)rec, sizeof(*rec));
+	sysop("dsb sy");
+}
+
+static void __attribute__((noreturn)) gl2_ptmon_park_forever(void)
+{
+	msr(DAIF, 0xf << 6);
+	for (;;)
+		sysop("wfe");
+}
+
+void gl2_ptmon_reset_fail_and_park(u32 check_failed, u64 stage, u64 detail)
+{
+	msr(DAIF, 0xf << 6);
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS, mpidr);
+	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (stage & 0x7FULL) |
+		 ((u64)(check_failed & 0xFFU) << GL2_PT_RESET_REASON_SHIFT) |
+		 (((u64)(u32)detail) << GL2_PT_RESET_DETAIL_SHIFT);
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
+	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, check_failed,
+				     stage, mpidr, detail,
+				     0, 0, 0, 0, 0);
+	gl2_ptmon_park_forever();
+}
+
+void gl2_ptmon_secondary_exc_park(u64 esr, u64 elr, u64 far, u64 spsr,
+				  u64 sp_val, u32 kind)
+{
+	msr(DAIF, 0xf << 6);
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS, mpidr);
+	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (u64)GL2_PT_RESET_ST_PREP_MMU |
+		 ((u64)GL2_PT_ABORT_RESET_EXC << GL2_PT_RESET_REASON_SHIFT) |
+		 (((u64)(u32)esr) << GL2_PT_RESET_DETAIL_SHIFT);
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
+	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, GL2_PT_ABORT_RESET_EXC,
+				     (u64)kind, mpidr,
+				     (cpu_slot >= 0) ? (u64)cpu_slot : ~0ULL,
+				     esr, elr, far, spsr, sp_val);
+	gl2_ptmon_park_forever();
+}
+
 /*
  * Locked-RVBAR reset-path entry for secondary CPU start and deep-sleep wake.
  * Waits in monitor-owned RAM for the armed kernel's GL2_PT_OP_SET_CPU_START
- * request, locks SPRR (EN|LOCK_CONFIG|LOCK_USER_PERM|LOCK_KERNEL_PERM), loads
- * mon_ttbr0 + kernel_root_pa, enables GXF, and enters gl2_ftpm_reset_entry
- * via the 16 KiB identity-mapped trampoline before any kernel instruction runs.
+ * request, locks SPRR (EN -> perms -> ALL_LOCK), loads mon_ttbr0 +
+ * kernel_root_pa, and enters gl2_ftpm_reset_entry via the 16 KiB identity-
+ * mapped trampoline before any kernel instruction runs. Never reboots on
+ * failure: records a crash record + per-slot reset status in RO_VIEW and parks.
  */
 void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 {
@@ -372,15 +481,20 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 		mmu_disable();
 
 	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
 	sysop("dmb ld");
 	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
-						 GL2_PT_MAX_CPUS,
-						 mrs(MPIDR_EL1));
+						 GL2_PT_MAX_CPUS, mpidr);
 	if (!carveout_pa || cpu_slot < 0 || cpu_slot >= (int)GL2_PT_MAX_CPUS)
-		reboot();
+		gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_MPIDR,
+					      GL2_PT_RESET_ST_NONE,
+					      (u64)(s64)cpu_slot);
 
 	volatile const struct gl2_pt_state *pt =
 		(volatile const struct gl2_pt_state *)(uintptr_t)(carveout_pa + GL2_PT_STATE_OFF);
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot,
+				     GL2_PT_RESET_ST_WAITING, mpidr);
 
 	for (;;) {
 		sysop("dmb ld");
@@ -391,13 +505,23 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 		u8 req_ok = pt->cpus[cpu_slot].start_req_valid;
 
 		if (magic != GL2_PT_STATE_MAGIC)
-			reboot();
+			gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_STATE,
+						      GL2_PT_RESET_ST_WAITING,
+						      (u64)magic);
 		if (is_wake && (!active || !base_ok || !mon_va || !req_ok))
-			reboot();
+			gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_STATE,
+						      GL2_PT_RESET_ST_WAITING,
+						      ((u64)active << 0) |
+						      ((u64)base_ok << 1) |
+						      ((u64)(mon_va != 0) << 2) |
+						      ((u64)req_ok << 3));
 		if (active && base_ok && mon_va && req_ok)
 			break;
 		sysop("wfe");
 	}
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot,
+				     GL2_PT_RESET_ST_PREP_MMU, mpidr);
 
 	sysop("dmb ld");
 	u64 mon_va = pt->monitor_va_base;
@@ -413,13 +537,22 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 	u64 sprr_umask0 = pt->host_sprr_umask0;
 
 	if (!pt->kernel_root_pa || !mon_ttbr0)
-		reboot();
+		gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_STATE,
+					      GL2_PT_RESET_ST_PREP_MMU,
+					      pt->kernel_root_pa ? 2ULL : 1ULL);
 
-	/* Install VHE host control + monitor TTBR0 + kernel TTBR1 before MMU on */
+	/* Install VHE host control + clean EL2 reset regs + monitor TTBR0 + kernel TTBR1 */
 	asm volatile("msr vttbr_el2, xzr" ::: "memory");
 	asm volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr) : "memory");
 	if (((mrs(ID_AA64MMFR1_EL1) >> 40) & 0xFULL) != 0)
 		asm volatile("msr s3_4_c1_c2_2, %0\n\tisb" :: "r"(hcrx) : "memory");
+
+	/* Match Linux init_el2_state architectural reset defaults for VHE EL2 */
+	asm volatile("msr cntvoff_el2, xzr" ::: "memory");
+	asm volatile("msr cnthctl_el2, %0" :: "r"(3ULL << 10) : "memory");
+	asm volatile("msr hstr_el2, xzr" ::: "memory");
+	asm volatile("msr vpidr_el2, %0" :: "r"(mrs(MIDR_EL1)) : "memory");
+	asm volatile("msr vmpidr_el2, %0" :: "r"(mpidr) : "memory");
 
 	asm volatile("msr mair_el1, %0" :: "r"(mair) : "memory");
 	asm volatile("msr ttbr1_el1, %0" :: "r"(kroot) : "memory");
@@ -427,26 +560,26 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 	asm volatile("msr tcr_el1, %0\n\tisb" :: "r"(mon_tcr) : "memory");
 
 	/*
-	 * Program SPRR_UMASK0 before locking SPRR_CONFIG_EL1 bit 4 (EL2 writes
-	 * to SPRR_UMASK0 trap once LOCK_USER_PERM is set), then lock all SPRR bits.
+	 * Enable SPRR first, then program SPRR_UMASK0 / SPRR_PERM_EL0 /
+	 * SPRR_PERM_EL1, then lock all SPRR_CONFIG_EL1 bits (matching Linux
+	 * apple_sprr_init and Aura mmu_init_sprr).
 	 */
-	asm volatile("msr s3_6_c15_c3_0, %0" :: "r"(sprr_umask0) : "memory");
-	asm volatile("msr s3_6_c15_c1_5, %0" :: "r"(sprr_el0) : "memory");
-	asm volatile("msr s3_6_c15_c1_6, %0" :: "r"(sprr_el1) : "memory");
+	asm volatile("msr s3_6_c15_c1_0, %0\n\tisb"
+		     :: "r"((u64)GL2_SPRR_CONFIG_EN) : "memory");
+	asm volatile("msr s3_6_c15_c3_0, %0\n\tisb" :: "r"(sprr_umask0) : "memory");
+	asm volatile("msr s3_6_c15_c1_5, %0\n\tisb" :: "r"(sprr_el0) : "memory");
+	asm volatile("msr s3_6_c15_c1_6, %0\n\tisb" :: "r"(sprr_el1) : "memory");
 	asm volatile("msr s3_6_c15_c1_0, %0\n\tisb"
 		     :: "r"((u64)GL2_SPRR_CONFIG_ALL_LOCK_MASK) : "memory");
 
 	/*
-	 * Point GXF_ENTER_EL1 at the one-shot reset entry, keeping GXF off
-	 * until gl2_ptmon_reset_trampoline has enabled the MMU via SCTLR_EL1.
+	 * Keep GXF disabled until the MMU is enabled in the trampoline so the
+	 * EL2 write to SCTLR_EL1 does not trap. Do NOT touch VBAR_GL1 or
+	 * GXF_ABORT_EL1 from normal EL2 (VBAR_GL1 traps outside GL2); the
+	 * trampoline sets GXF_CONFIG_EL1=EN and GXF_ENTER_EL1=reset_v right
+	 * before genter, and gl2_ftpm_reset_entry installs VBAR_GL1/GXF_ABORT
+	 * immediately inside GL2.
 	 */
-	u64 vbar = mon_va + GL2_FTPM_VECTORS_OFF;
-	u64 abort_v = mon_va + GL2_FTPM_ABORT_OFF;
-	u64 reset_v = mon_va + GL2_FTPM_RESET_OFF;
-
-	asm volatile("msr s3_6_c15_c10_2, %0" :: "r"(vbar) : "memory");
-	asm volatile("msr s3_6_c15_c8_2, %0"  :: "r"(abort_v) : "memory");
-	asm volatile("msr s3_6_c15_c8_1, %0"  :: "r"(reset_v) : "memory");
 	asm volatile("msr s3_6_c15_c1_2, xzr\n\tisb" ::: "memory");
 
 	/* Clear any stale local TLB entries before enabling MMU */
@@ -454,8 +587,11 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 	sysop("dsb nsh");
 	sysop("isb");
 
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot,
+				     GL2_PT_RESET_ST_TRAMPOLINE, mpidr);
+
 	/* Turn MMU on in the 16 KiB identity-mapped trampoline, enable GXF, and GENTER */
-	gl2_ptmon_reset_trampoline((u64)cpu_slot, sctlr);
+	gl2_ptmon_reset_trampoline((u64)cpu_slot, sctlr, mon_va + GL2_FTPM_RESET_OFF);
 }
 
 static void gl2_pt_get_dram_bounds(u64 *base_out, u64 *size_out)

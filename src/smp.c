@@ -757,7 +757,8 @@ void smp_s2r_return_to_os(void)
 #ifdef GL2_PTMON
     if (gl2_ptmon_is_enabled()) {
         if ((mrs(MPIDR_EL1) & 0xFFFFFF) != (boot_cpu_mpidr & 0xFFFFFF))
-            reboot();
+            gl2_ptmon_reset_fail_and_park(5 /* GL2_PT_ABORT_RESET_BAD_MPIDR */,
+                                          0, boot_cpu_mpidr & 0xFFFFFF);
         smp_s2r_pcie_reinit();
         gl2_ptmon_reset_wait_and_enter(boot_cpu_idx, true);
     }
