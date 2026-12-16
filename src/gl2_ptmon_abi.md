@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.4)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.5)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -27,11 +27,17 @@ frame-table access and does not depend on OS-private PTE encodings.
 
 ### Boot selection, discovery, and mode levels
 
-| Boot option | `GL2_PT_CAP_MODE` | DT `aurora,mode` | `GL2_PT_FEAT_REGS_MODE` | Semantics |
+Mode may be selected either on the iBoot command line (`aura-ptmon[=off|regs|on|full]`)
+or via a one-shot trial payload variable (`ptmon=off|regs|on|full`, built only
+when `GL2_PTMON=1`). Both share the same value parser (`aura_ptmon_parse_value()`);
+if both are present, the command line wins. An unknown value in either source is
+treated as `off` and logged.
+
+| Boot option / payload variable | `GL2_PT_CAP_MODE` | DT `aurora,mode` | `GL2_PT_FEAT_REGS_MODE` | Semantics |
 | --- | ---: | --- | :---: | --- |
-| *(absent)* or `aura-ptmon=off` | `0` (`OFF`) | *(no node)* | `0` | Default: page-table/register monitor off; fTPM unchanged |
-| `aura-ptmon=regs` | `1` (`REGS`) | `"regs"` | `1` | Register-level bring-up: GXF + SPRR arming, register/KVM/lifecycle ops, structural checks only, no frame table |
-| `aura-ptmon=on` / `full` / `aura-ptmon` | `2` (`FULL`) | `"full"` | `0` | Full enforcement: frame table, `ADOPT`, kernel-RO page tables, root/Stage-2 validation, W^X |
+| *(absent)*, `aura-ptmon=off`, or `ptmon=off` | `0` (`OFF`) | *(no node)* | `0` | Default: page-table/register monitor off; fTPM unchanged |
+| `aura-ptmon=regs` or `ptmon=regs` | `1` (`REGS`) | `"regs"` | `1` | Register-level bring-up: GXF + SPRR arming, register/KVM/lifecycle ops, structural checks only, no frame table |
+| `aura-ptmon=on`/`full`/`aura-ptmon`, or `ptmon=on`/`full` | `2` (`FULL`) | `"full"` | `0` | Full enforcement: frame table, `ADOPT`, kernel-RO page tables, root/Stage-2 validation, W^X |
 
 ### Bring-up lifecycle (`GL2_PT_MODE_REGS`)
 
@@ -74,7 +80,7 @@ frame-table access and does not depend on OS-private PTE encodings.
    final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
    6 and transitions the CPU to `REARMED`.
 
-### Complete opcode table (ABI v1.4, `0x0100..0x011D`)
+### Complete opcode table (ABI v1.5, `0x0100..0x011D`)
 
 Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
 be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
@@ -85,7 +91,7 @@ records `(rc, op, arg0, arg1, ++seq)` for that CPU.
 
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
-| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010004`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
+| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010005`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
 | `0x0101` | `GET_CAPS` | `x1 = cap_id (0..15)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10304`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk + monitor-window freeze |
@@ -99,10 +105,10 @@ records `(rc, op, arg0, arg1, ++seq)` for that CPU.
 | `0x010B` | `PARK` | `0..0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Secondary-CPU barrier during `ADOPT` |
 | `0x010C` | `ARM_CPU` | `x1 = arm_flags` (`0` = initial, `BIT(0)` = rearm) | `x0 = 0`, `x1 = 0` | Verifies VHE + SPRR EL1/EL0 locks + `SPRR_PERM_EL0` kernel slots zero + `TCR` invariants + `ASID != mon_asid`; captures `kernel_root_pa` & baseline (no `TTBR0` pin); arms GXF bit 3 | Same, plus verifies `TTBR1 == adopted kernel_root_pa` and pins active `TTBR0` root |
 | `0x010D` | `SET_TCR` | `x1 = tcr_el1` | `x0 = 0`, `x1 = 0` | Structural check: only `T0SZ[5:0] \| EPD0[7] \| TG0[15:14]` may differ from baseline; `TG0 != 11`; `T0SZ` in `16..48` | Same, plus `TG0`/`T0SZ` must match active pinned user root when `EPD0 == 0` |
-| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Only `GL2_PT_SCTLR_MUTABLE_MASK` (`0x800017C8C8002000`, incl. `TIDCP[63]`) may differ from baseline | Identical |
+| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Only `GL2_PT_SCTLR_MUTABLE_MASK` (`0x980417D8C8002000`, incl. `BT1[36]`, `EnFPM[50]`, `MSCEn[59]`, `EnTP2[60]`, `TIDCP[63]`) may differ from baseline | Identical |
 | `0x010F` | `SET_MAIR` | `x1 = mair_el1` | `x0 = 0`, `x1 = 0` | Must equal `host_mair_el1` baseline | Identical |
 | `0x0110` | `SET_HCR` | `x1 = hcr_el2` | `x0 = 0`, `x1 = 0` | Exact `host_hcr_el2`, or guest class (`E2H\|VM\|SWIO\|TIDCP` set, `TGE` clear) with `active_s2_root_pa != 0` | Identical (with validated Stage-2 root) |
-| `0x0111` | `SET_STAGE2` | `x1 = s2_root_pa` (`0` = clear), `x2 = vttbr_meta`, `x3 = vtcr_el2` | `x0 = 0`, `x1 = 0` | Validates `vttbr_meta` and `vtcr_el2` (`TG0=16K, DS=0, SL2=0, PS<=48b`); accepts **any** 16 KiB-aligned `s2_root_pa` | Same, plus pins typed `S2_PT` root matching `VTCR.SL0` |
+| `0x0111` | `SET_STAGE2` | `x1 = s2_root_pa` (`0` = clear), `x2 = vttbr_meta`, `x3 = vtcr_el2` | `x0 = 0`, `x1 = 0` | Validates `vttbr_meta` and `vtcr_el2` (`TG0=16K, DS=0, SL2=0, PS<=48b`, concatenated `N` in `{1,2,4,8,16}`); accepts **any** `N * 16 KiB`-aligned `s2_root_pa` | Same, plus pins all `N` contiguous typed `S2_PT` root pages matching `VTCR.SL0` |
 | `0x0112` | `ENTER_GUEST_CTX` | `x1 = s2_root_pa` (`0` = reuse), `x2 = vttbr_meta`, `x3 = vtcr`, `x4 = hcr`, `x5 = hcrx` | `x0 = 0`, `x1 = 0` | Structural checks on `hcr` (guest class), `hcrx`, `vtcr`, `vttbr_meta`; accepts **any** aligned `s2_root_pa`; writes `VTCR`/`VTTBR`/`HCRX`/`HCR` | Same, plus pins typed `S2_PT` root |
 | `0x0113` | `LEAVE_GUEST_CTX` | `x1 = flags` (`BIT(0)` unpin S2, `BIT(1)` skip HCRX) | `x0 = 0`, `x1 = 0` | Restores `host_hcrx_el2` (unless `SKIP_HCRX`) and `host_hcr_el2`; clears `VTTBR_EL2` if `UNPIN_S2` | Same, plus unpins `S2_PT` root |
 | `0x0114` | `STAGE2_TLBI` | `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op (0..5)`, `x4 = arg0`, `x5 = arg1` | `x0 = 0`, `x1 = 0` | Validates `tlbi_op`/`args`/`vttbr_meta`; accepts **any** aligned `s2_root_pa`; runs `TGE=0` TLBI in GL2 and restores `host_hcr_el2`/`VTTBR_EL2` | Same, plus pins typed `S2_PT` root |
@@ -531,15 +537,20 @@ check** (no chip-name table):
     `GL2_PTMON=1`. Stored uncompressed alongside the fonts and logos; its
     32-byte SHA-256 digest and exact byte length are generated at build time
     (`build/gl2_ptmon_blob_hash.h`) and kept inside vital `.rodata`.
-  * **Verify-before-use:** On machines where `aura-ptmon` is requested and all
-    CPUs have hardware-locked `RVBAR`, the loader verifies the non-vital blob's
-    exact length (`<= GL2_FTPM_CODE_SIZE`) and SHA-256 digest in constant time
-    (`gl2_ptmon_select_blob()` in `src/gl2_ptmon_select.h`) **before**
-    initializing page-table state or copying any bytes into `CODE`. Unverified
-    bytes past `_file_vital_end` are never decompressed, copied, or executed.
-    On mismatch (or on unlocked `RVBAR` or loader init failure), the loader
-    logs the reason, installs the vital fTPM-only blob instead, leaves
-    `/firmware/gl2-ptmon` unadvertised, and records a fallback event in PCR 0.
+  * **Stage-then-verify (verify what will execute):** On machines where
+    `aura-ptmon` / `ptmon=` is requested and all CPUs have hardware-locked
+    `RVBAR`, the loader copies the candidate bytes from `.nonvital.ptmon` into
+    the monitor `CODE` region first, zeroes any trailing bytes in `CODE`, and
+    verifies the exact length (`<= GL2_FTPM_CODE_SIZE`) and SHA-256 digest over
+    the **staged `CODE` copy** in constant time (`gl2_ptmon_stage_and_verify()`
+    in `src/gl2_ptmon_select.h`) **before** initializing page-table state. The
+    verified digest, the PCR 0 measurement, and the executing bytes are
+    therefore identical (with no second copy). Unverified bytes past
+    `_file_vital_end` are never decompressed or executed; on hash/size mismatch
+    or `gl2_pt_loader_init()` failure, the loader wipes the full 64 KiB `CODE`
+    region (`gl2_ptmon_wipe_code()`), logs the reason, decompresses the vital
+    fTPM-only blob into `CODE`, leaves `/firmware/gl2-ptmon` unadvertised, and
+    records a fallback event in PCR 0.
   * **Relocation and appended payloads:** Both `start.S` relocation paths copy
     the full non-vital file range (`[_base, _end)` for the staged `run_base`
     path on M4/M5 and `[_base, _file_end)` for `stage2_relocates`), and
@@ -552,21 +563,24 @@ check** (no chip-name table):
 
   | Boot mode / outcome | PCR 0 events (in order) | PCR 1 (`aura:handoff-fdt`) | PCR 4 / 8 / 9 |
   | --- | --- | --- | --- |
-  | Default (`aura-ptmon=off` or `GL2_PTMON=0`) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version` | FDT without `/firmware/gl2-ptmon` | Next-stage image / bootargs / initrd |
-  | `aura-ptmon=regs` (verified) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "regs"` | Same (PCR 8 includes `aura-ptmon=regs`) |
-  | `aura-ptmon=on` / `full` (verified) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "full"` | Same (PCR 8 includes `aura-ptmon=on`) |
-  | Fallback (`aura-ptmon` requested, refused or failed) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-fallback:<reason>` (`hash`, `rvbar`, or `init`) | FDT without `/firmware/gl2-ptmon` | Same |
+  | Default (`off` or `GL2_PTMON=0`) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version` | FDT without `/firmware/gl2-ptmon` | Next-stage image / bootargs / initrd |
+  | `regs` (verified; via `aura-ptmon=regs` or `ptmon=regs`) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:regs` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "regs"` | Same (PCR 8 reflects `/chosen/bootargs` only) |
+  | `full` (verified; via `aura-ptmon=on`/`full` or `ptmon=on`/`full`) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:full` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "full"` | Same (PCR 8 reflects `/chosen/bootargs` only) |
+  | Fallback (`regs`/`full` requested, refused or failed) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:<regs\|full>`<br>4. `aura:gl2-ptmon-fallback:<reason>` (`hash`, `rvbar`, or `init`) | FDT without `/firmware/gl2-ptmon` | Same |
 
-  * **Default-boot identity preserved:** When `aura-ptmon` is absent or `off`,
-    `GL2_PTMON=1` installs the exact same vital fTPM-only blob and extends the
-    exact same PCR 0 events (`aura:gl2-ftpm-code` + `aura:version`) as a
-    `GL2_PTMON=0` build, so PCR 0 is bit-for-bit identical.
-  * **Fallback visibility:** Any fallback when `aura-ptmon` was requested
-    extends PCR 0 with the ASCII reason string (`aura:gl2-ptmon-fallback:hash`,
-    `aura:gl2-ptmon-fallback:rvbar`, or `aura:gl2-ptmon-fallback:init`) and
-    records a matching entry in the `RO_VIEW` event log, making a downgrade
-    from requested ptmon to fTPM-only both visible in the log and
-    cryptographically distinct in PCR 0 from both default boot and active ptmon.
+  * **Default-boot identity preserved:** When the effective mode is `off`
+    (absent, explicit `off`, or unknown value treated as `off`), `GL2_PTMON=1`
+    installs the exact same vital fTPM-only blob and extends only
+    `aura:gl2-ftpm-code` + `aura:version` into PCR 0 — bit-for-bit identical to
+    a `GL2_PTMON=0` build.
+  * **Effective mode and fallback visibility:** Whenever the effective request
+    is non-off (`regs` or `full`, whether from the iBoot command line or from
+    the `ptmon=` payload variable, which is not in `/chosen/bootargs` / PCR 8),
+    PCR 0 and the `RO_VIEW` event log record `aura:gl2-ptmon-mode:<regs|full>`.
+    Any fallback then additionally extends PCR 0 with
+    `aura:gl2-ptmon-fallback:<hash|rvbar|init>`, making both the requested mode
+    and any downgrade visible in the event log and cryptographically distinct
+    in PCR 0.
 * **Frame-table sizing and placement:** One 8-byte record per 16 KiB frame of
   total DRAM (`dram-base`/`dram-size`), allocated via `heapblock_alloc_aligned()`
   as pure data outside the CTXR executable window, together with `mon_ttbr0`:
@@ -830,13 +844,18 @@ All other bits (`TG1`, `T1SZ`, `A1`, `EPD1`, `IRGN*`/`ORGN*`/`SH*`, `IPS`,
 | `[30]` | `EnIB` | Per-task Pointer Authentication (instruction key B) |
 | `[31]` | `EnIA` | Per-task Pointer Authentication (instruction key A) |
 | `[35]` | `BT0` | Per-task Branch Target Identification for EL0 |
+| `[36]` | `BT1` | Late feature enable (`setup_system_features()`): EL1/EL2 BTI `PACIASP`/`PACIBSP` landing-pad rule (no translation/monitor effect) |
 | `[39:38]` | `TCF0` | Per-task MTE Tag Check Fault mode for EL0 |
 | `[41:40]` | `TCF` | Runtime MTE Tag Check Fault mode for EL1/EL2 |
 | `[42]` | `ATA0` | Per-task MTE Allocation Tag Access for EL0 |
 | `[44]` | `DSSBS` | Per-task Speculative Store Bypass Safe toggle |
+| `[50]` | `EnFPM` | Late feature enable (`FEAT_FPMR`): EL0 `FPMR` access gate (no translation/monitor effect) |
+| `[59]` | `MSCEn` | Late feature enable (`FEAT_MOPS`): EL0 `CPY*`/`SET*` enable under normal EL0 Stage-1 permissions (no translation/monitor effect) |
+| `[60]` | `EnTP2` | Late feature enable (`FEAT_SME`): EL0 `TPIDR2_EL0` access gate (no translation/monitor effect) |
+| `[63]` | `TIDCP` | Late feature enable (`FEAT_TIDCP1`): EL0 IMPDEF trap control |
 
-All other bits (`M` MMU enable, `C`/`I` caches, `WXN`, `SPAN`, `EE`, `UCI`,
-`UCT`, `EPAN`, `BT`, etc.) are **immutable** after arming.
+All other bits (`M` MMU enable, `C`/`I` caches, `WXN`, `SPAN`, `E0E`/`EE`,
+`UCI`, `UCT`, `EPAN`, etc.) are **immutable** after arming (`GL2_PT_SCTLR_MUTABLE_MASK = 0x980417D8C8002000`).
 
 ### 5.3 `MAIR_EL1`
 
@@ -890,18 +909,31 @@ To size batching and keep hot-path mediation overhead minimal:
   root + ASID + `TCR_EL1.TG0`/`T0SZ` + local TLBI into one `SWITCH_USER_ROOT`
   call instead of three separate blocked register writes.
 
-### 5.5 `VTCR_EL2` invariants
+### 5.5 `VTCR_EL2` invariants and concatenated Stage-2 roots (ABI v1.5)
 
-Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
+Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
+(`GL2_PT_AT_F_SWITCH_S2`) must satisfy:
 * `TG0[15:14] == 0b10` (16 KiB Stage-2 granule).
 * `PS[18:16] <= 0b101` (at most 48-bit physical output address).
 * `DS[32] == 0` and `SL2[33] == 0` (48-bit OA, no level -1).
 * `SL0[7:6]` maps to starting level `L` (`0b10 -> L0`, `0b01 -> L1`,
-  `0b00 -> L2`, `0b11 -> L3`), `s2_root.pt_level == L`, and `T0SZ[5:0]` lies
-  within the **non-concatenated single-page root range** for level `L`
-  (`L0: [16,16]`, `L1: [17,27]`, `L2: [28,38]`, `L3: [39,48]`). Concatenated
-  Stage-2 roots are rejected (`-EINVAL`) in ABI v1.2 so one pinned 16 KiB frame
-  fully defines the root.
+  `0b00 -> L2`, `0b11 -> L3`), and `T0SZ[5:0]` (`IA = 64 - T0SZ`) lies in the
+  architectural 16 KiB Stage-2 window (allowing up to 16 concatenated initial
+  lookup tables, `N = 2^k` contiguous pages, `N * 16 KiB`-aligned):
+
+  | `SL0` | Start level `L` | Single-table `IA` | Valid `T0SZ` window | Concatenated root pages `N` | Required `s2_root_pa` alignment |
+  | :---: | :---: | :---: | :---: | --- | --- |
+  | `0b10` | `L0` | `48` | `16` | `1` (L0 never concatenates with `DS=0`) | `16 KiB` |
+  | `0b01` | `L1` | `37..47` | `16..27` | `T0SZ=16 -> 2`; `17..27 -> 1` | `N * 16 KiB` (`32 KiB` / `16 KiB`) |
+  | `0b00` | `L2` | `26..36` | `24..38` | `24 -> 16`, `25 -> 8`, `26 -> 4`, `27 -> 2`, `28..38 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
+  | `0b11` | `L3` | `16..25` | `35..48` | `35 -> 16`, `36 -> 8`, `37 -> 4`, `38 -> 2`, `39..48 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
+
+* In `FULL` mode, **every one of the `N` contiguous pages**
+  `[s2_root_pa, s2_root_pa + N * 16 KiB)` must be typed `GL2_PT_FRAME_S2_PT`
+  with `is_root == 1` and `pt_level == L`; all `N` pages are pinned and
+  unpinned together (rolling back earlier pages if any page fails). In `REGS`
+  mode, `N * 16 KiB` alignment and 48-bit range/overflow are checked
+  structurally.
 
 ---
 
@@ -909,7 +941,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010003` for v1.3), `x1 = feature_flags`
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010005` for v1.5; backwards-compatible with v1.4 callers), `x1 = feature_flags`
   (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
   `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
   `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
@@ -1071,9 +1103,10 @@ Every `VTCR_EL2` passed to `SET_STAGE2` or `ENTER_GUEST_CTX` must satisfy:
 * **Semantics:** Maps directly to KVM's `load_stage2(vtcr, vttbr)`. If
   `s2_root_pa == 0` (requires `vttbr_meta == 0`, `vtcr_el2 == 0`, and
   `!in_guest_ctx`), writes `VTTBR_EL2 = 0` and unpins `active_s2_root_pa`.
-  Otherwise validates `vtcr_el2` (§5.5), validates and pins `s2_root_pa`
-  (`S2_PT`, `is_root`, level matching `VTCR_EL2.SL0`), writes `VTCR_EL2` and
-  `VTTBR_EL2` + `isb`, and unpins the previous Stage-2 root.
+  Otherwise validates `vtcr_el2` (§5.5) to derive `(L, N)`, validates `N * 16 KiB`
+  alignment, pins all `N` contiguous pages `[s2_root_pa, +N*16 KiB)` (`S2_PT`,
+  `is_root`, level `L`, all-or-nothing), writes `VTCR_EL2` and `VTTBR_EL2` +
+  `isb`, and unpins all pages of the previous Stage-2 root.
 
 ### `0x0112` — `GL2_PT_OP_ENTER_GUEST_CTX`
 * **Arguments:** `x1 = s2_root_pa` (or `0` to reuse the already-loaded
