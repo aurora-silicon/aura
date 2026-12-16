@@ -154,4 +154,79 @@ static inline const char *gl2_ptmon_fallback_event_desc(enum gl2_ptmon_blob_choi
 	}
 }
 
+/*
+ * Hardware MPIDR (Aff3|Aff2|Aff1|Aff0, matching Linux MPIDR_HWID_BITMASK) to
+ * dense logical CPU slot (0..max_cpus-1) mapping.
+ *
+ * Slot 0 is always the boot CPU's hardware MPIDR; slots 1..N-1 follow the exact
+ * order of remaining enabled /cpus/cpu@* nodes in the handoff FDT, matching
+ * Linux arch/arm64/kernel/smp.c::of_parse_and_init_cpus(). This decouples the
+ * monitor's per-CPU slot index (used by GL2_PT_OP_SET_CPU_START and the reset
+ * vector) from ADT cpu-id gaps (e.g. missing ADT cpu9 on J616s).
+ */
+#define GL2_PTMON_MPIDR_MASK		0xFF00FFFFFFULL
+#define GL2_PTMON_MPIDR_INVALID		(~0ULL)
+
+static inline size_t gl2_ptmon_cpu_map_build(uint64_t *slot_mpidr,
+					     size_t max_cpus,
+					     uint64_t boot_mpidr,
+					     const uint64_t *fdt_mpidrs,
+					     size_t fdt_count)
+{
+	if (!slot_mpidr || max_cpus == 0)
+		return 0;
+
+	for (size_t i = 0; i < max_cpus; i++)
+		slot_mpidr[i] = GL2_PTMON_MPIDR_INVALID;
+
+	uint64_t boot_hwid = boot_mpidr & GL2_PTMON_MPIDR_MASK;
+
+	slot_mpidr[0] = boot_hwid;
+	size_t count = 1;
+
+	if (!fdt_mpidrs)
+		return count;
+
+	for (size_t i = 0; i < fdt_count; i++) {
+		uint64_t hwid = fdt_mpidrs[i];
+
+		if ((hwid & ~GL2_PTMON_MPIDR_MASK) != 0ULL)
+			continue;
+		if (hwid == boot_hwid)
+			continue;
+
+		bool dup = false;
+
+		for (size_t j = 0; j < count; j++) {
+			if (slot_mpidr[j] == hwid) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		if (count >= max_cpus)
+			break;
+		slot_mpidr[count++] = hwid;
+	}
+
+	return count;
+}
+
+static inline int gl2_ptmon_lookup_cpu_slot(const uint64_t *slot_mpidr,
+					    size_t max_cpus,
+					    uint64_t mpidr)
+{
+	if (!slot_mpidr)
+		return -1;
+
+	uint64_t hwid = mpidr & GL2_PTMON_MPIDR_MASK;
+
+	for (size_t i = 0; i < max_cpus; i++) {
+		if (slot_mpidr[i] == hwid)
+			return (int)i;
+	}
+	return -1;
+}
+
 #endif /* __GL2_PTMON_SELECT_H__ */

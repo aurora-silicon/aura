@@ -3184,6 +3184,101 @@ static void test_oneway_register_policies_v16(void)
 	env_destroy(&env);
 }
 
+static void test_mpidr_cpu_slot_map_with_gap(void)
+{
+	/*
+	 * Simulate a 15-core topology with an ADT gap (like J616s where ADT
+	 * cpu9 is missing): ADT cpu0..cpu8 (0x000..0x003, 0x10100..0x10104)
+	 * and ADT cpu10..cpu15 (0x10200..0x10205). FDT holds the 15 surviving
+	 * /cpus/cpu@* nodes in dense order; Linux assigns logical CPUs 0..14.
+	 */
+	const uint64_t fdt_mpidrs[15] = {
+		0x000000ULL, 0x000001ULL, 0x000002ULL, 0x000003ULL, /* ADT 0..3 -> slots 0..3 */
+		0x010100ULL, 0x010101ULL, 0x010102ULL, 0x010103ULL, 0x010104ULL, /* ADT 4..8 -> slots 4..8 */
+		/* ADT 9 (0x010105) absent */
+		0x010200ULL, 0x010201ULL, 0x010202ULL, 0x010203ULL, 0x010204ULL, 0x010205ULL, /* ADT 10..15 -> slots 9..14 */
+	};
+	const uint64_t mpidr_res1 = 0x80000000ULL; /* Hardware MPIDR_EL1 bit 31 RES1 */
+	uint64_t slot_map[GL2_PT_MAX_CPUS];
+
+	size_t n = gl2_ptmon_cpu_map_build(slot_map, GL2_PT_MAX_CPUS,
+					   mpidr_res1 | fdt_mpidrs[0],
+					   fdt_mpidrs, 15);
+	assert(n == 15);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x000000ULL) == 0);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010104ULL) == 8);
+	/* ADT cpu10 maps to Linux dense logical slot 9; ADT cpu15 maps to slot 14 */
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010200ULL) == 9);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010205ULL) == 14);
+	/* Absent ADT cpu9 and unknown MPIDR are refused */
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010105ULL) == -1);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x099999ULL) == -1);
+	for (size_t i = 15; i < GL2_PT_MAX_CPUS; i++)
+		assert(slot_map[i] == GL2_PTMON_MPIDR_INVALID);
+
+	/* Boot CPU at non-zero FDT position still gets slot 0; duplicates/invalid skipped */
+	const uint64_t non_zero_boot[6] = {
+		0x010100ULL,
+		0x010101ULL,
+		0x000002ULL,          /* boot CPU appears 3rd in FDT */
+		0x010101ULL,          /* duplicate */
+		(1ULL << 40) | 0x10U, /* invalid bits outside MPIDR_HWID_BITMASK */
+		0x010200ULL,
+	};
+	n = gl2_ptmon_cpu_map_build(slot_map, GL2_PT_MAX_CPUS,
+				    mpidr_res1 | 0x000002ULL,
+				    non_zero_boot, 6);
+	assert(n == 4);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x000002ULL) == 0);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010100ULL) == 1);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010101ULL) == 2);
+	assert(gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS, mpidr_res1 | 0x010200ULL) == 3);
+
+	/* End-to-end: SET_CPU_START(logical 9) -> ADT cpu10 wakes via MPIDR lookup -> slot 9 */
+	n = gl2_ptmon_cpu_map_build(slot_map, GL2_PT_MAX_CPUS,
+				    mpidr_res1 | fdt_mpidrs[0],
+				    fdt_mpidrs, 15);
+	assert(n == 15);
+
+	struct test_env env;
+
+	env_init_regs(&env);
+	const uint64_t pfn_kroot = 100;
+	const uint64_t pfn_req = 120;
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	struct gl2_pt_cpu_start_req *sreq = (struct gl2_pt_cpu_start_req *)pfn_va(&env, pfn_req);
+
+	memset(sreq, 0, sizeof(*sreq));
+	sreq->kernel_root_pa = pfn_pa(pfn_kroot);
+	sreq->tcr_el1 = base.tcr_el1 | GL2_TCR_EPD0;
+	sreq->mair_el1 = base.mair_el1;
+	sreq->sctlr_el1 = base.sctlr_el1;
+	sreq->vbar_el1 = 0xFFFF800000000800ULL;
+	sreq->entry_va = 0xFFFF000000000000ULL + (10ULL << GL2_PT_PAGE_SHIFT);
+	sreq->context_arg = 0xCAFE0009ULL;
+
+	/* Linux passes logical CPU 9 (the core at ADT cpu10, MPIDR 0x010200) */
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 9, pfn_pa(pfn_req), 0) == GL2_PT_OK);
+
+	int resolved_slot = gl2_ptmon_lookup_cpu_slot(slot_map, GL2_PT_MAX_CPUS,
+						      mpidr_res1 | 0x010200ULL);
+	assert(resolved_slot == 9);
+	/* Using raw ADT index 10 would have missed the staged start request */
+	assert(gl2_pt_cpu_reset_enter(&env.pt, 10, host_arm_hw, &env, NULL) == GL2_PT_ERR_IO);
+
+	struct gl2_pt_cpu_start_req entered;
+
+	assert(gl2_pt_cpu_reset_enter(&env.pt, (uint32_t)resolved_slot,
+				      host_arm_hw, &env, &entered) == GL2_PT_OK);
+	assert(entered.context_arg == 0xCAFE0009ULL);
+	assert(env.pt.cpus[9].cpu_state == GL2_PT_CPU_ARMED);
+	assert(env.pt.cpus[10].cpu_state == GL2_PT_CPU_NEVER_STARTED);
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -3206,6 +3301,7 @@ int main(void)
 	test_ptmon_mode_parser_and_precedence();
 	test_concatenated_stage2_roots_and_sctlr_late_bits();
 	test_oneway_register_policies_v16();
+	test_mpidr_cpu_slot_map_with_gap();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.6)\n");
 	return 0;
 }

@@ -338,11 +338,13 @@ static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *
 extern void gl2_ptmon_reset_trampoline(u64 cpu_id, u64 host_sctlr) __attribute__((noreturn));
 
 /*
- * Physical base of the active 336 KiB monitor carveout when page-table
- * monitoring is enabled at boot. Lives in .bss.smp_shared (mapped uncached
- * and typed GL2_PT_FRAME_MONITOR) so MMU-off reset paths can read it safely.
+ * Physical base of the active 336 KiB monitor carveout and the hardware-MPIDR
+ * to dense FDT logical CPU slot map when page-table monitoring is enabled at
+ * boot. Both live in .bss.smp_shared (mapped uncached and typed
+ * GL2_PT_FRAME_MONITOR) so MMU-off reset paths can read them safely.
  */
 static u64 gl2_ptmon_carveout_shared __attribute__((section(".bss.smp_shared")));
+static u64 gl2_ptmon_cpu_mpidr[GL2_PT_MAX_CPUS] __attribute__((section(".bss.smp_shared")));
 
 bool gl2_ptmon_is_enabled(void)
 {
@@ -361,15 +363,20 @@ u64 gl2_ptmon_carveout_pa(void)
  * mon_ttbr0 + kernel_root_pa, enables GXF, and enters gl2_ftpm_reset_entry
  * via the 16 KiB identity-mapped trampoline before any kernel instruction runs.
  */
-void gl2_ptmon_reset_wait_and_enter(int cpu_id, bool is_wake)
+void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 {
+	(void)adt_cpu_id;
 	msr(DAIF, 0xf << 6);
 
 	if (mmu_active())
 		mmu_disable();
 
 	u64 carveout_pa = gl2_ptmon_carveout_shared;
-	if (!carveout_pa || cpu_id < 0 || cpu_id >= (int)GL2_PT_MAX_CPUS)
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS,
+						 mrs(MPIDR_EL1));
+	if (!carveout_pa || cpu_slot < 0 || cpu_slot >= (int)GL2_PT_MAX_CPUS)
 		reboot();
 
 	volatile const struct gl2_pt_state *pt =
@@ -381,7 +388,7 @@ void gl2_ptmon_reset_wait_and_enter(int cpu_id, bool is_wake)
 		u32 active = pt->active;
 		u32 base_ok = pt->host_baseline_captured;
 		u64 mon_va = pt->monitor_va_base;
-		u8 req_ok = pt->cpus[cpu_id].start_req_valid;
+		u8 req_ok = pt->cpus[cpu_slot].start_req_valid;
 
 		if (magic != GL2_PT_STATE_MAGIC)
 			reboot();
@@ -448,7 +455,7 @@ void gl2_ptmon_reset_wait_and_enter(int cpu_id, bool is_wake)
 	sysop("isb");
 
 	/* Turn MMU on in the 16 KiB identity-mapped trampoline, enable GXF, and GENTER */
-	gl2_ptmon_reset_trampoline((u64)cpu_id, sctlr);
+	gl2_ptmon_reset_trampoline((u64)cpu_slot, sctlr);
 }
 
 static void gl2_pt_get_dram_bounds(u64 *base_out, u64 *size_out)
@@ -577,10 +584,14 @@ static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 		goto fail;
 
 	/*
-	 * Remove kernel-writable start/wake addresses from the handoff FDT:
-	 * with ptmon active (regs or full), secondary start and S2R wake go
-	 * exclusively through GL2_PT_OP_SET_CPU_START.
+	 * Remove kernel-writable start/wake addresses from the handoff FDT and
+	 * build the hardware-MPIDR -> dense FDT logical CPU slot table matching
+	 * Linux of_parse_and_init_cpus() (boot CPU at slot 0, remaining enabled
+	 * /cpus/cpu@* nodes in FDT order at slots 1..N-1).
 	 */
+	u64 dt_mpidrs[GL2_PT_MAX_CPUS];
+	size_t n_dt_cpus = 0;
+
 	int cpus = fdt_path_offset(fdt, "/cpus");
 	if (cpus >= 0) {
 		int cnode;
@@ -589,10 +600,23 @@ static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 			if (!cname || strncmp(cname, "cpu@", 4) != 0)
 				continue;
 			fdt_delprop(fdt, cnode, "cpu-release-addr");
+			const char *status = fdt_getprop(fdt, cnode, "status", NULL);
+			if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
+				continue;
+			u64 reg_mpidr = 0;
+			if (!read_fdt_u64_prop(fdt, cnode, "reg", &reg_mpidr))
+				goto fail;
+			if (n_dt_cpus >= GL2_PT_MAX_CPUS)
+				goto fail;
+			dt_mpidrs[n_dt_cpus++] = reg_mpidr;
 			if (fdt_setprop_string(fdt, cnode, "enable-method", "aurora,gl2-ptmon"))
 				goto fail;
 		}
 	}
+	if (n_dt_cpus == 0)
+		goto fail;
+	gl2_ptmon_cpu_map_build(gl2_ptmon_cpu_mpidr, GL2_PT_MAX_CPUS,
+				mrs(MPIDR_EL1), dt_mpidrs, n_dt_cpus);
 
 	int chosen = fdt_path_offset(fdt, "/chosen");
 	if (chosen >= 0) {
@@ -746,8 +770,14 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		goto fail;
 	}
 
-	gl2_ptmon_carveout_shared = carveout_pa;
+	/*
+	 * Publish MPIDR->slot map and page tables to PoC before making
+	 * gl2_ptmon_carveout_shared non-zero for waiting secondary CPUs.
+	 */
 	dc_cvac_range(region, total_size);
+	dc_cvac_range(gl2_ptmon_cpu_mpidr, sizeof(gl2_ptmon_cpu_mpidr));
+	sysop("dsb sy");
+	gl2_ptmon_carveout_shared = carveout_pa;
 	dc_cvac_range(&gl2_ptmon_carveout_shared, sizeof(gl2_ptmon_carveout_shared));
 	sysop("dsb sy");
 	/* Wake any secondary CPU already parked in smp_secondary_entry() WFE loop */
@@ -763,6 +793,9 @@ fail:
 	memset(pt, 0, sizeof(*pt));
 	memset(diag, 0, sizeof(*diag));
 	gl2_ptmon_carveout_shared = 0;
+	for (size_t i = 0; i < GL2_PT_MAX_CPUS; i++)
+		gl2_ptmon_cpu_mpidr[i] = GL2_PTMON_MPIDR_INVALID;
+	dc_cvac_range(gl2_ptmon_cpu_mpidr, sizeof(gl2_ptmon_cpu_mpidr));
 	return false;
 }
 #endif /* GL2_PTMON */
