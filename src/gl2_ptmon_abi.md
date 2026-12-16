@@ -184,7 +184,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x0113` | `LEAVE_GUEST_CTX` | `x1 = flags` (`BIT(0)` unpin S2, `BIT(1)` skip HCRX) | `x0 = 0`, `x1 = 0` | Restores `host_hcrx_el2` (unless `SKIP_HCRX`) and `host_hcr_el2`; clears `VTTBR_EL2` if `UNPIN_S2` | Same, plus unpins `S2_PT` root |
 | `0x0114` | `STAGE2_TLBI` | `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op (0..5)`, `x4 = arg0`, `x5 = arg1` | `x0 = 0`, `x1 = 0` | Validates `tlbi_op`/`args`/`vttbr_meta`; accepts **any** aligned `s2_root_pa`; runs `TGE=0` TLBI in GL2 and restores `host_hcr_el2`/`VTTBR_EL2` | Same, plus pins typed `S2_PT` root |
 | `0x0115` | `SET_CPU_START` | `x1 = target_cpu` (dense FDT logical slot), `x2 = req_pa`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Copies 64-byte `gl2_pt_cpu_start_req` via `mon_ttbr0`; validates `kernel_root_pa`, `mair`, `tcr` (`EPD0=1` + one-way policy), `sctlr` (one-way policy), `vbar` (2 KiB aligned), `entry_va` (4 B aligned, non-zero); **skips** `KERNEL_EXEC` walk; cleans to PoC + `sev` | Same (refusing `HD`), plus refuses `MONITOR` `req_pa` and walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
-| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = (host_sctlr with latched one-way bits) & ~C`, `VTTBR = 0`, transitions CPU to `PARKED_SLEEP` (GXF stays locked; latched one-way state retained) | Same, plus unpins active `USER` and `S2_PT` roots |
+| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = (host_sctlr with latched one-way bits) & ~C`, `VTTBR = 0`, sets `TCR.EPD0 = 1` (with baseline 16 KiB `TG0`/`T0SZ`), clears `TTBR0 = 0`, flushes local TLB, transitions CPU to `PARKED_SLEEP` (GXF stays locked; latched one-way state retained) | Same, and drops active `USER` and `S2_PT` root pins only after walks are disabled and local TLB is flushed |
 | `0x0117`..`0x0118` | `DEV_TLBI` / `_BATCH` | *(reserved)* | `x0 = -38` (`ENOSYS`) | Reserved for planned DART Gen3 TLBI | Reserved |
 | `0x0119` | `SET_USER_PERM` | `x1 = sprr_perm_el0` | `x0 = 0`, `x1 = 0` | Enforces kernel slots `0..3, 8, 10, 11` (`0x0000FF0F0000FFFF`) stay `0` and slot 9 is `0` or `9` (EL0 execute-only when EL1 slot 9 is `0`); writes `SPRR_PERM_EL0` | Identical |
 | `0x011A` | `WRITE_RANGE` | `x1..x5` | `x0 = -95` (`REGS`) / `0`, `x1 = acc/fail` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Compact range SET/CLEAR/CHPROT |
@@ -1458,10 +1458,15 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   (`-EPERM`), and `!in_guest_ctx` (`-EBUSY`).
 * **Semantics:** Writes `SCTLR_EL1 = ((host_sctlr_el1 | latched_set) & ~latched_clr) & ~SCTLR_C`
   (disables data cache while preserving latched one-way bits for the kernel's
-  final cache clean and `wfi`), clears `VTTBR_EL2 = 0`, unpins active `USER`
-  and `S2_PT` roots on this CPU, transitions `cpu_state` to
-  `GL2_PT_CPU_PARKED_SLEEP` (retaining latched one-way state), and leaves
-  `GXF_CONFIG_EL1` locked (§3.3).
+  final cache clean and `wfi`), clears `VTTBR_EL2 = 0` (with `isb`), sets
+  `TCR_EL1.EPD0 = 1` (resetting `TG0`/`T0SZ` to the 16 KiB host baseline),
+  clears `TTBR0_EL1 = 0`, issues a local EL2&0 TLB invalidation, and only then
+  unpins active `USER` and `S2_PT` roots on this CPU. Transitions `cpu_state`
+  to `GL2_PT_CPU_PARKED_SLEEP` (retaining latched one-way state) and leaves
+  `GXF_CONFIG_EL1` locked (§3.3). Callers must run strictly from upper-half
+  kernel text (`TTBR1_EL1`) after `PREPARE_SLEEP` returns, and if sleep does
+  not power the CPU down, must re-arm and reinstall a user root before using
+  lower-half addresses.
 
 ### `0x0117` — `GL2_PT_OP_DART_GEN3_TLBI` / `0x0118` — `GL2_PT_OP_DART_GEN3_TLBI_BATCH` *(Specified, Not Yet Built)*
 * **Status:** Reserved opcode numbers (`GL2_PT_OP_DEV_TLBI` / `GL2_PT_OP_DEV_TLBI_BATCH`);

@@ -5246,8 +5246,10 @@ int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 	return GL2_PT_OK;
 }
 
-int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
-			     uint64_t flags)
+int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+				uint64_t flags,
+				uint64_t *caller_ttbr0_slot,
+				uint64_t *caller_tcr_slot)
 {
 	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
 
@@ -5278,7 +5280,37 @@ int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 				~(cur_sctlr_latched & pt->sctlr_clr_only_mask)) &
 			       ~GL2_SCTLR_C;
 	gl2_pt_write_sctlr(pt, sleep_sctlr);
+
+	/*
+	 * Make this CPU unable to walk prev_s2 or prev_user BEFORE dropping
+	 * their root pins: clear and synchronize VTTBR_EL2, set EPD0=1 (with
+	 * baseline 16 KiB TG0/T0SZ) and clear TTBR0_EL1=0, then flush local
+	 * TLBs. A CPU that continues running instead of powering down cannot
+	 * walk an unpinned or subsequently retyped root.
+	 */
 	gl2_pt_write_vttbr(pt, 0ULL);
+
+	uint64_t host_t0sz = pt->host_tcr_el1 & GL2_TCR_T0SZ_MASK;
+
+	if (caller_tcr_slot) {
+		*caller_tcr_slot = (*caller_tcr_slot & ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
+				   GL2_TCR_TG0_16K | host_t0sz | GL2_TCR_EPD0;
+	} else {
+		uint64_t cur_tcr_latched = __atomic_load_n(&cpu->tcr_oneway_latched,
+							   __ATOMIC_ACQUIRE);
+		uint64_t sleep_tcr = (((pt->host_tcr_el1 |
+					(cur_tcr_latched & pt->tcr_set_only_mask)) &
+				       ~(cur_tcr_latched & pt->tcr_clr_only_mask)) &
+				      ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
+				     GL2_TCR_TG0_16K | host_t0sz | GL2_TCR_EPD0;
+		gl2_pt_write_tcr(pt, sleep_tcr);
+	}
+	if (caller_ttbr0_slot)
+		*caller_ttbr0_slot = 0ULL;
+	else
+		gl2_pt_write_ttbr0(pt, 0ULL);
+
+	gl2_pt_tlbi_local(pt);
 
 	uint64_t prev_user = cpu->active_user_root_pa;
 	uint64_t prev_s2 = cpu->active_s2_root_pa;
@@ -5288,7 +5320,7 @@ int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 	cpu->active_user_granule = GL2_PT_GRANULE_16K;
 	cpu->pinned_user_root_granule = GL2_PT_GRANULE_16K;
 	cpu->active_user_root_level = (uint8_t)pt->boot.user_root_level;
-	cpu->active_user_t0sz = (uint8_t)(pt->host_tcr_el1 & GL2_TCR_T0SZ_MASK);
+	cpu->active_user_t0sz = (uint8_t)host_t0sz;
 	cpu->active_s2_root_pa = 0;
 	cpu->active_s2_root_pages = 0;
 	__atomic_store_n(&cpu->cpu_state, GL2_PT_CPU_PARKED_SLEEP, __ATOMIC_RELEASE);
@@ -5298,6 +5330,12 @@ int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 	gl2_pt_unpin_s2_root_pages(pt, prev_s2, prev_s2_pages);
 	gl2_pt_adopt_lock_release(pt);
 	return GL2_PT_OK;
+}
+
+int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
+			     uint64_t flags)
+{
+	return gl2_pt_prepare_sleep_ex(pt, cpu_id, flags, NULL, NULL);
 }
 
 int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
