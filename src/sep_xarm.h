@@ -50,7 +50,10 @@ struct sep_xarm_ctx {
     void *xarm_out;
     u8 os_uuid[16];
     bool has_os_uuid;
-    /* QUERY_PROTECTED waits for the xARM buffers, as in Linux. */
+    /*
+     * QUERY_PROTECTED waits for the xARM buffers, as in Linux. Like Linux's deferred_query, one
+     * query is held: a second before registration replaces the first, whose tag goes unanswered.
+     */
     bool query_deferred;
     u64 query_req;
     u32 refused;
