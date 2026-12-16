@@ -346,6 +346,9 @@ extern void gl2_ptmon_reset_trampoline(u64 cpu_id, u64 host_sctlr, u64 reset_ent
  */
 static u64 gl2_ptmon_carveout_shared __attribute__((section(".bss.smp_shared")));
 static u64 gl2_ptmon_cpu_mpidr[GL2_PT_MAX_CPUS] __attribute__((section(".bss.smp_shared")));
+static volatile u32 gl2_ptmon_handoff_done __attribute__((section(".bss.smp_shared")));
+static volatile u32 gl2_ptmon_boot_reset_active __attribute__((section(".bss.smp_shared")));
+static volatile u32 gl2_ptmon_secondary_reset_active __attribute__((section(".bss.smp_shared")));
 
 bool gl2_ptmon_is_enabled(void)
 {
@@ -355,6 +358,42 @@ bool gl2_ptmon_is_enabled(void)
 u64 gl2_ptmon_carveout_pa(void)
 {
 	return gl2_ptmon_carveout_shared;
+}
+
+void gl2_ptmon_mark_handoff(void)
+{
+	if (!gl2_ptmon_carveout_shared)
+		return;
+	gl2_ptmon_handoff_done = 1;
+	dc_cvac_range((void *)&gl2_ptmon_handoff_done, sizeof(gl2_ptmon_handoff_done));
+	sysop("dsb sy");
+}
+
+bool gl2_ptmon_is_handoff_done(void)
+{
+	return gl2_ptmon_carveout_shared != 0 && gl2_ptmon_handoff_done != 0;
+}
+
+void gl2_ptmon_enter_boot_reset(void)
+{
+	if (!gl2_ptmon_carveout_shared || !gl2_ptmon_handoff_done)
+		return;
+	gl2_ptmon_boot_reset_active = 1;
+	dc_civac_range((void *)&gl2_ptmon_boot_reset_active,
+		       sizeof(gl2_ptmon_boot_reset_active));
+	sysop("dsb sy");
+}
+
+bool gl2_ptmon_should_park_current_exc(bool guard_off)
+{
+	bool is_boot = is_boot_cpu() != 0;
+	bool on_reset = is_boot ? (gl2_ptmon_boot_reset_active != 0) :
+				  (gl2_ptmon_secondary_reset_active != 0);
+
+	return gl2_ptmon_should_park_el2_exc(gl2_ptmon_carveout_shared != 0,
+					     guard_off, is_boot,
+					     gl2_ptmon_handoff_done != 0,
+					     on_reset);
 }
 
 static void gl2_ptmon_write_reset_status(u64 carveout_pa, int cpu_slot,
@@ -476,6 +515,14 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 {
 	(void)adt_cpu_id;
 	msr(DAIF, 0xf << 6);
+
+	if (is_boot_cpu()) {
+		if (is_wake)
+			gl2_ptmon_boot_reset_active = 1;
+	} else {
+		gl2_ptmon_secondary_reset_active = 1;
+	}
+	sysop("dsb sy");
 
 	if (mmu_active())
 		mmu_disable();
@@ -778,6 +825,9 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       enum aura_ptmon_mode req_mode)
 {
 	gl2_ptmon_carveout_shared = 0;
+	gl2_ptmon_handoff_done = 0;
+	gl2_ptmon_boot_reset_active = 0;
+	gl2_ptmon_secondary_reset_active = 0;
 
 	bool regs_only = (req_mode == AURA_PTMON_REGS);
 	u32 abi_mode = regs_only ? GL2_PT_MODE_REGS : GL2_PT_MODE_FULL;
@@ -929,6 +979,9 @@ fail:
 	memset(pt, 0, sizeof(*pt));
 	memset(diag, 0, sizeof(*diag));
 	gl2_ptmon_carveout_shared = 0;
+	gl2_ptmon_handoff_done = 0;
+	gl2_ptmon_boot_reset_active = 0;
+	gl2_ptmon_secondary_reset_active = 0;
 	for (size_t i = 0; i < GL2_PT_MAX_CPUS; i++)
 		gl2_ptmon_cpu_mpidr[i] = GL2_PTMON_MPIDR_INVALID;
 	dc_cvac_range(gl2_ptmon_cpu_mpidr, sizeof(gl2_ptmon_cpu_mpidr));

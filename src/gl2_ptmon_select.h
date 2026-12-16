@@ -229,4 +229,29 @@ static inline int gl2_ptmon_lookup_cpu_slot(const uint64_t *slot_mpidr,
 	return -1;
 }
 
+/*
+ * Decide whether an unhandled Stage 2 EL2 synchronous or SError exception
+ * should park the failing CPU in WFE with a RO_VIEW crash record rather than
+ * printing to the boot console and rebooting.
+ *
+ * The boot CPU MUST keep normal Stage 2 print-and-reboot behavior between
+ * monitor installation and kernel hand-off (otherwise a Stage 2 shutdown fault
+ * on a non-trial boot hangs silently with interrupts masked). Parking applies
+ * only to CPUs on the locked reset path: secondary cores after entering the
+ * reset wait/entry loop (or any secondary after hand-off), and the boot CPU
+ * once it re-enters Aura via RVBAR on deep-sleep wake after kernel hand-off.
+ */
+static inline bool gl2_ptmon_should_park_el2_exc(bool ptmon_enabled,
+						 bool guard_off,
+						 bool is_boot_cpu,
+						 bool handoff_done,
+						 bool on_reset_path)
+{
+	if (!ptmon_enabled || !guard_off)
+		return false;
+	if (!is_boot_cpu)
+		return on_reset_path || handoff_done;
+	return handoff_done && on_reset_path;
+}
+
 #endif /* __GL2_PTMON_SELECT_H__ */

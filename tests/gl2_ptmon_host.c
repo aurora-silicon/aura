@@ -3778,6 +3778,41 @@ static void test_secondary_reset_diag_v18(void)
 	env_destroy(&env);
 }
 
+static void test_el2_exc_park_predicate(void)
+{
+	/* Disabled monitor or active exc_guard never parks */
+	for (int b = 0; b <= 1; b++) {
+		for (int h = 0; h <= 1; h++) {
+			for (int r = 0; r <= 1; r++) {
+				assert(!gl2_ptmon_should_park_el2_exc(false, true, b, h, r));
+				assert(!gl2_ptmon_should_park_el2_exc(true, false, b, h, r));
+				assert(!gl2_ptmon_should_park_el2_exc(false, false, b, h, r));
+			}
+		}
+	}
+
+	/*
+	 * Boot CPU inside Stage 2 between gl2_ftpm_install() and kernel hand-off:
+	 * must NOT park (keeps normal Stage 2 print + reboot).
+	 */
+	assert(!gl2_ptmon_should_park_el2_exc(true, true, true, false, false));
+	assert(!gl2_ptmon_should_park_el2_exc(true, true, true, false, true));
+
+	/* Boot CPU right after hand-off before RVBAR S2R re-entry: must NOT park */
+	assert(!gl2_ptmon_should_park_el2_exc(true, true, true, true, false));
+
+	/* Boot CPU on deep-sleep RVBAR wake after hand-off: MUST park */
+	assert(gl2_ptmon_should_park_el2_exc(true, true, true, true, true));
+
+	/* Secondary CPU before entering reset path and before hand-off: does not park */
+	assert(!gl2_ptmon_should_park_el2_exc(true, true, false, false, false));
+
+	/* Secondary CPU on locked reset path (before or after hand-off) or post-handoff wake: MUST park */
+	assert(gl2_ptmon_should_park_el2_exc(true, true, false, false, true));
+	assert(gl2_ptmon_should_park_el2_exc(true, true, false, true, false));
+	assert(gl2_ptmon_should_park_el2_exc(true, true, false, true, true));
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -3805,6 +3840,7 @@ int main(void)
 	test_crash_record_panic_entry_and_breadcrumbs();
 	test_stage2_16k_sl0_linux_ipa_modes();
 	test_secondary_reset_diag_v18();
+	test_el2_exc_park_predicate();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }

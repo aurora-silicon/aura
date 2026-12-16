@@ -18,9 +18,7 @@
 #ifdef SPTM_VIRT
 #include "nv2.h"
 #endif
-#ifdef GL2_PTMON
 #include "gl2_ftpm_loader.h"
-#endif
 
 #define EL0_STACK_SIZE 0x4000
 
@@ -181,7 +179,7 @@ void exception_initialize(void)
      * virtualized SPTM's guest is live must not take the guest's interrupts at EL2. A core back
      * from a system sleep returns to the OS that slept, which owns every interrupt source by
      * then: nothing may be taken here on the way back. */
-    bool s2r = smp_s2r_published();
+    bool s2r = smp_s2r_published() || gl2_ptmon_is_handoff_done();
     if (is_boot_cpu() && chip_id != T8152 && !sptm_virt_guest_live && !s2r)
         msr(DAIF, 0 << 6); // Enable SError, IRQ and FIQ
     else if (s2r)
@@ -297,7 +295,7 @@ void exc_sync(u64 *regs)
     u64 elr = in_gl ? mrs(SYS_IMP_APL_ELR_GL1) : (el3 ? mrs(ELR_EL3) : mrs(ELR_EL1));
 
 #ifdef GL2_PTMON
-    if (gl2_ptmon_is_enabled() && (exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
+    if (gl2_ptmon_should_park_current_exc((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF)) {
         u64 far = in_gl ? mrs(SYS_IMP_APL_FAR_GL1) :
                           (el3 ? mrs(FAR_EL3) : (in_el2() ? mrs(FAR_EL2) : mrs(FAR_EL1)));
         gl2_ptmon_secondary_exc_park(esr, elr, far, spsr, (u64)regs + 256, 0);
@@ -620,7 +618,7 @@ void exc_serr(u64 *regs)
         return;
 #endif
 #ifdef GL2_PTMON
-    if (gl2_ptmon_is_enabled() && (exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
+    if (gl2_ptmon_should_park_current_exc((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF)) {
         u64 esr = in_el2() ? mrs(ESR_EL2) : mrs(ESR_EL1);
         u64 elr = in_el2() ? mrs(ELR_EL2) : mrs(ELR_EL1);
         u64 far = in_el2() ? mrs(FAR_EL2) : mrs(FAR_EL1);
