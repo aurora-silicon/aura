@@ -5,8 +5,12 @@ static bool debug_enabled;
 static bool console_requested;
 static bool proxy_requested;
 static bool trial_running;
-static enum aura_ptmon_mode ptmon_mode;
 static bool is_stage1;
+static bool ptmon_cmdline_set;
+static enum aura_ptmon_mode ptmon_cmdline_mode;
+static bool ptmon_cmdline_invalid;
+static bool ptmon_var_set;
+static enum aura_ptmon_mode ptmon_var_mode;
 
 static bool boot_space(char c)
 {
@@ -49,17 +53,43 @@ static bool token_eq(const char *s, size_t len, const char *lit)
     return i == len && !lit[i];
 }
 
-static enum aura_ptmon_mode parse_ptmon_mode(const char *line, size_t capacity)
+bool aura_ptmon_parse_value(const char *val, size_t len, enum aura_ptmon_mode *out)
 {
     enum aura_ptmon_mode mode = AURA_PTMON_OFF;
+    bool ok = false;
+
+    if (val) {
+        if (token_eq(val, len, "off")) {
+            mode = AURA_PTMON_OFF;
+            ok = true;
+        } else if (token_eq(val, len, "regs")) {
+            mode = AURA_PTMON_REGS;
+            ok = true;
+        } else if (token_eq(val, len, "on") || token_eq(val, len, "full")) {
+            mode = AURA_PTMON_FULL;
+            ok = true;
+        }
+    }
+    if (out)
+        *out = mode;
+    return ok;
+}
+
+void boot_options_init_ptmon(const char *line, size_t capacity)
+{
+    ptmon_cmdline_set = false;
+    ptmon_cmdline_mode = AURA_PTMON_OFF;
+    ptmon_cmdline_invalid = false;
+    ptmon_var_set = false;
+    ptmon_var_mode = AURA_PTMON_OFF;
 
     if (!line)
-        return mode;
+        return;
     size_t length = 0;
     while (length < capacity && line[length])
         length++;
     if (length == capacity)
-        return mode;
+        return;
     for (size_t pos = 0; pos < length;) {
         if (boot_space(line[pos])) {
             pos++;
@@ -70,17 +100,39 @@ static enum aura_ptmon_mode parse_ptmon_mode(const char *line, size_t capacity)
             end++;
         size_t tlen = end - pos;
         const char *tok = line + pos;
-        if (token_eq(tok, tlen, "aura-ptmon") ||
-            token_eq(tok, tlen, "aura-ptmon=on") ||
-            token_eq(tok, tlen, "aura-ptmon=full"))
-            mode = AURA_PTMON_FULL;
-        else if (token_eq(tok, tlen, "aura-ptmon=regs"))
-            mode = AURA_PTMON_REGS;
-        else if (token_eq(tok, tlen, "aura-ptmon=off"))
-            mode = AURA_PTMON_OFF;
+        if (token_eq(tok, tlen, "aura-ptmon")) {
+            ptmon_cmdline_set = true;
+            ptmon_cmdline_mode = AURA_PTMON_FULL;
+            ptmon_cmdline_invalid = false;
+        } else if (tlen >= 11 && token_eq(tok, 11, "aura-ptmon=")) {
+            enum aura_ptmon_mode mode = AURA_PTMON_OFF;
+            bool ok = aura_ptmon_parse_value(tok + 11, tlen - 11, &mode);
+            ptmon_cmdline_set = true;
+            ptmon_cmdline_mode = mode;
+            ptmon_cmdline_invalid = !ok;
+        }
         pos = end;
     }
-    return mode;
+}
+
+bool boot_options_set_ptmon_var(const char *val)
+{
+    size_t len = 0;
+
+    if (val) {
+        while (val[len])
+            len++;
+    }
+    enum aura_ptmon_mode mode = AURA_PTMON_OFF;
+    bool ok = aura_ptmon_parse_value(val, len, &mode);
+    ptmon_var_set = true;
+    ptmon_var_mode = mode;
+    return ok;
+}
+
+bool aura_ptmon_cmdline_invalid(void)
+{
+    return ptmon_cmdline_invalid;
 }
 
 void boot_options_init(const char *line, size_t capacity)
@@ -89,7 +141,6 @@ void boot_options_init(const char *line, size_t capacity)
     console_requested = boot_option_present(line, capacity, "aura-console");
     proxy_requested = boot_option_present(line, capacity, "aura-proxy");
     trial_running = boot_option_present(line, capacity, "aura-trial");
-    ptmon_mode = parse_ptmon_mode(line, capacity);
     is_stage1 = true;
 }
 
@@ -136,12 +187,16 @@ void boot_options_set_trial(bool trial)
 
 enum aura_ptmon_mode aura_ptmon_mode(void)
 {
-    return ptmon_mode;
+    if (ptmon_cmdline_set)
+        return ptmon_cmdline_mode;
+    if (ptmon_var_set)
+        return ptmon_var_mode;
+    return AURA_PTMON_OFF;
 }
 
 bool aura_ptmon_enabled(void)
 {
-    return ptmon_mode != AURA_PTMON_OFF;
+    return aura_ptmon_mode() != AURA_PTMON_OFF;
 }
 
 bool boot_options_append(char *line, size_t capacity, const char *option)

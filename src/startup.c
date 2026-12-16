@@ -224,6 +224,9 @@ void _start_c(void *boot_args, void *base)
                               : cur_boot_args.revision == 2 ? CMDLINE_LENGTH_RV2
                                                             : CMDLINE_LENGTH_RV3;
     boot_options_init(cur_boot_args.rv3.cmdline, command_capacity);
+#ifdef GL2_PTMON
+    boot_options_init_ptmon(cur_boot_args.rv3.cmdline, command_capacity);
+#endif
 #ifdef ESP_STAGE2
     boot_options_set_stage1(false);
 #endif

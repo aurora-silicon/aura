@@ -850,12 +850,21 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	}
 
 	bool use_ptmon = false;
+	const char *mode_desc = NULL;
 	const char *fallback_desc = NULL;
 	size_t blob_size = 0;
 
 #ifdef GL2_PTMON
+	if (aura_ptmon_cmdline_invalid())
+		printf("GL2-PTMon: unknown aura-ptmon command-line value, treating as off\n");
+
 	enum aura_ptmon_mode req_mode = aura_ptmon_mode();
 	bool ptmon_req = (req_mode != AURA_PTMON_OFF);
+	if (req_mode == AURA_PTMON_REGS)
+		mode_desc = "aura:gl2-ptmon-mode:regs";
+	else if (req_mode == AURA_PTMON_FULL)
+		mode_desc = "aura:gl2-ptmon-mode:full";
+
 	size_t ptmon_len = (size_t)(gl2_ptmon_blob_end - gl2_ptmon_blob_start);
 	enum gl2_ptmon_blob_choice choice = gl2_ptmon_stage_and_verify(
 		ptmon_req,
@@ -909,6 +918,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	if (aura_version && aura_version[0])
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
 				     aura_version, strlen(aura_version), "aura:version");
+	if (mode_desc)
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+				     mode_desc, strlen(mode_desc), mode_desc);
 	if (fallback_desc)
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
 				     fallback_desc, strlen(fallback_desc), fallback_desc);

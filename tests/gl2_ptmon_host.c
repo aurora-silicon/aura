@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "boot_options.h"
 #include "gl2_pt_core.h"
 #include "gl2_ptmon_select.h"
 
@@ -2562,6 +2563,91 @@ static void test_nonvital_blob_verify_and_fallback(void)
 		assert(code_buf[i] == 0);
 }
 
+static void test_ptmon_mode_parser_and_precedence(void)
+{
+	enum aura_ptmon_mode mode = AURA_PTMON_FULL;
+
+	/* Shared value parser: off | regs | on | full */
+	assert(aura_ptmon_parse_value("off", 3, &mode) && mode == AURA_PTMON_OFF);
+	assert(aura_ptmon_parse_value("regs", 4, &mode) && mode == AURA_PTMON_REGS);
+	assert(aura_ptmon_parse_value("on", 2, &mode) && mode == AURA_PTMON_FULL);
+	assert(aura_ptmon_parse_value("full", 4, &mode) && mode == AURA_PTMON_FULL);
+
+	/* Unknown / empty / prefix-only values fail and yield OFF */
+	mode = AURA_PTMON_FULL;
+	assert(!aura_ptmon_parse_value("", 0, &mode) && mode == AURA_PTMON_OFF);
+	assert(!aura_ptmon_parse_value("bogus", 5, &mode) && mode == AURA_PTMON_OFF);
+	assert(!aura_ptmon_parse_value("regs2", 5, &mode) && mode == AURA_PTMON_OFF);
+	assert(!aura_ptmon_parse_value(NULL, 0, &mode) && mode == AURA_PTMON_OFF);
+
+	/* Payload variable alone (no command-line option) */
+	boot_options_init_ptmon("quiet splash", 13);
+	assert(aura_ptmon_mode() == AURA_PTMON_OFF && !aura_ptmon_enabled());
+	assert(!aura_ptmon_cmdline_invalid());
+
+	assert(boot_options_set_ptmon_var("regs"));
+	assert(aura_ptmon_mode() == AURA_PTMON_REGS && aura_ptmon_enabled());
+
+	/* Later duplicate payload variable overrides earlier one */
+	assert(boot_options_set_ptmon_var("full"));
+	assert(aura_ptmon_mode() == AURA_PTMON_FULL);
+	assert(boot_options_set_ptmon_var("on"));
+	assert(aura_ptmon_mode() == AURA_PTMON_FULL);
+	assert(boot_options_set_ptmon_var("off"));
+	assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+
+	/* Unknown payload variable returns false and forces OFF */
+	assert(boot_options_set_ptmon_var("regs"));
+	assert(!boot_options_set_ptmon_var("invalid"));
+	assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+
+	/* Command line wins when both are present (including explicit aura-ptmon=off) */
+	boot_options_init_ptmon("aura-ptmon=off", 15);
+	assert(!aura_ptmon_cmdline_invalid());
+	assert(boot_options_set_ptmon_var("regs"));
+	assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+
+	boot_options_init_ptmon("aura-ptmon=regs", 16);
+	assert(!aura_ptmon_cmdline_invalid());
+	assert(boot_options_set_ptmon_var("full"));
+	assert(aura_ptmon_mode() == AURA_PTMON_REGS);
+
+	boot_options_init_ptmon("aura-ptmon", 11);
+	assert(!aura_ptmon_cmdline_invalid());
+	assert(boot_options_set_ptmon_var("off"));
+	assert(aura_ptmon_mode() == AURA_PTMON_FULL);
+
+	/* Unknown command-line value is treated as OFF, flagged invalid, and still wins over var */
+	boot_options_init_ptmon("aura-ptmon=nope", 16);
+	assert(aura_ptmon_cmdline_invalid());
+	assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+	assert(boot_options_set_ptmon_var("regs"));
+	assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+
+	/* Valid later command-line token clears invalid flag */
+	boot_options_init_ptmon("aura-ptmon=nope aura-ptmon=regs", 32);
+	assert(!aura_ptmon_cmdline_invalid());
+	assert(aura_ptmon_mode() == AURA_PTMON_REGS);
+
+	/* PCR 0 mode-event distinction: regs vs full vs default */
+	uint8_t pcr0_regs[32] = { 0 };
+	uint8_t pcr0_full[32] = { 0 };
+	const char *blob_stub = "ptmon-code";
+	const char *ver = "aura-test-v1";
+	const char *m_regs = "aura:gl2-ptmon-mode:regs";
+	const char *m_full = "aura:gl2-ptmon-mode:full";
+
+	sim_pcr0_extend(pcr0_regs, blob_stub, strlen(blob_stub));
+	sim_pcr0_extend(pcr0_regs, ver, strlen(ver));
+	sim_pcr0_extend(pcr0_regs, m_regs, strlen(m_regs));
+
+	sim_pcr0_extend(pcr0_full, blob_stub, strlen(blob_stub));
+	sim_pcr0_extend(pcr0_full, ver, strlen(ver));
+	sim_pcr0_extend(pcr0_full, m_full, strlen(m_full));
+
+	assert(memcmp(pcr0_regs, pcr0_full, 32) != 0);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -2581,6 +2667,7 @@ int main(void)
 	test_switch_user_root_tcr_mask_and_cnp();
 	test_per_cpu_diag_counters_and_last_err();
 	test_nonvital_blob_verify_and_fallback();
+	test_ptmon_mode_parser_and_precedence();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.4)\n");
 	return 0;
 }
