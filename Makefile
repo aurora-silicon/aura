@@ -226,6 +226,13 @@ CFG += SPTM_VIRT_ESP
 CARGO_FLAGS += --features sptm_virt_esp
 endif
 
+# Development option (default off): enable the GL2 page-table monitor
+# boot-time loader and locked-RVBAR reset handoff when aura-ptmon is also
+# passed on the boot command line. Stage 2 only.
+ifeq ($(GL2_PTMON),1)
+CFG += GL2_PTMON
+endif
+
 # Shipped Stage 1 (CHAINLOADING=1 without ESP_STAGE2=1 or SPTM_VIRT=1): storage, debug-USB proxy,
 # boot watchdog, chainload, and display bring-up. Linux OS handoff (kboot, FDT, GPU/ISP/SIO/SEP,
 # PCIe FDT/T6050, boot=, mitigations, cpufreq, T8152 Linux prep), HV, DAPF, GXF, and XZ stay in
@@ -412,6 +419,12 @@ endif
 ifeq ($(SPTM_VIRT_ESP),1)
 OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
 endif
+ifeq ($(GL2_PTMON),1)
+ifeq ($(STAGE1_BUILD),1)
+$(error GL2_PTMON requires a Stage 2 build (ESP_STAGE2=1))
+endif
+OBJECTS += gl2_pt_loader_core.o gl2_pt_dt.o gl2_ptmon_blob.o
+endif
 
 ifeq ($(STAGE1_BUILD),1)
 FP_OBJECTS :=
@@ -463,7 +476,7 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-GL2_FTPM_CFLAGS := -Os -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
+GL2_FTPM_CFLAGS := -Oz -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
 	-ffreestanding -fno-builtin -fno-stack-protector -mstrict-align -march=armv8.2-a \
 	-mgeneral-regs-only -nostdinc -isystem $(shell $(CC) -print-file-name=include) \
 	-isystem sysinc -Isrc
@@ -486,12 +499,58 @@ build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
 	$(QUIET)echo "  BIN   $@"
 	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
 
-build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin
+build/gl2_ftpm_blob.bin.gz: build/gl2_ftpm_blob.bin
+	$(QUIET)echo "  GZIP  $@"
+	$(QUIET)gzip -9 -n -c $< > $@
+
+build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin.gz
+
+build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
+	$(QUIET)echo "  AS    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
+
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
+
+build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/../build/build_cfg.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(CFLAGS) -Oz -DGL2_PT_LOADER -o $@ $<
+
+build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
+	$(QUIET)echo "  LD    $@"
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o
+
+build/gl2_ptmon_blob.bin: build/gl2_ptmon_blob.elf
+	$(QUIET)echo "  BIN   $@"
+	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
+
+build/gl2_ptmon_blob_hash.h: build/gl2_ptmon_blob.bin
+	$(QUIET)echo "  HASH  $@"
+	$(QUIET)python3 -c 'import hashlib, pathlib, sys; d = pathlib.Path(sys.argv[1]).read_bytes(); h = hashlib.sha256(d).digest(); out = ["/* Generated from " + sys.argv[1] + " */", "#ifndef __GL2_PTMON_BLOB_HASH_H__", "#define __GL2_PTMON_BLOB_HASH_H__", f"#define GL2_PTMON_BLOB_SIZE {len(d)}U", "static const uint8_t gl2_ptmon_blob_sha256[32] = {"] + ["\t" + ", ".join(f"0x{b:02x}U" for b in h[i:i+8]) + "," for i in range(0, 32, 8)] + ["};", "#endif"]; pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n")' $< $@
+
+build/gl2_ptmon_blob.o: build/gl2_ptmon_blob.bin
+
+ifeq ($(GL2_PTMON),1)
+build/gl2_ftpm_loader.o: build/gl2_ptmon_blob_hash.h
+ifeq ($(PACK_LOGS),1)
+build/gl2_ftpm_loader.i: build/gl2_ptmon_blob_hash.h
+endif
+endif
 
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.
 build/sptm_virt.o: CFLAGS += -Oz
 build/sptm_virt_%.o: CFLAGS += -Oz
+build/gl2_ftpm_loader.o: CFLAGS += -Oz
 # Run-once OS handoff code. kboot_gpu.o, kboot_gpu_t8152.o and kboot_gpu_m4.o use BASE_CFLAGS.
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz

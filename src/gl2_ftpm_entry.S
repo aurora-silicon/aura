@@ -1,9 +1,46 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
 #include "gl2_ftpm_abi.h"
+#ifdef GL2_PTMON_BLOB
+#include "gl2_ptmon_abi.h"
+#endif
 
 #define GEXIT .long 0x00201400
 
+#ifdef GL2_PTMON_BLOB
+/*
+ * What gl2_ftpm_entry keeps on the GL2 stack for the length of a call:
+ * x19-x30, original (op, arg0, arg1) + entry breadcrumb, GL1 exception
+ * context, saved caller (TTBR0_EL1, TCR_EL1), and the live-frame sentinel.
+ * An exception inside the monitor overwrites GL1 context, so the abort stub
+ * records the crash record in RO_VIEW, unwinds to this frame, and restores
+ * caller TTBR0_EL1 and TCR_EL1 before returning -EFAULT.
+ *
+ * Layout from sp at entry to gl2_ftpm_dispatch (total = 192 bytes):
+ *   [sp +   0] FAR_GL1          [sp +   8] GL2_FRAME_LIVE
+ *   [sp +  16] caller_ttbr0     [sp +  24] caller_tcr
+ *   [sp +  32] ESR_GL1          [sp +  40] ELR_GL1
+ *   [sp +  48] SPSR_GL1         [sp +  56] ASPSR_GL1
+ *   [sp +  64] orig_op          [sp +  72] orig_arg0
+ *   [sp +  80] orig_arg1        [sp +  88] entry_breadcrumb
+ *   [sp +  96..191] x19..x30
+ */
+#define GL2_FRAME_SIZE			192
+#define GL2_FRAME_LIVE			0x474c3246	/* "GL2F" */
+
+/* Fixed offsets inside struct gl2_pt_state (verified by _Static_assert in C) */
+#define GL2_PT_OFF_MON_TTBR0		0x10
+#define GL2_PT_OFF_MON_TCR_CLR		0x18
+#define GL2_PT_OFF_MON_TCR_SET		0x20
+#define GL2_PT_OFF_SETUP_CPU_MASK	0x28
+#define GL2_PT_OFF_PANIC_ENTRY_VA	0x48
+#define GL2_PT_OFF_PANIC_ARG		0x50
+
+/* Fixed offsets inside struct gl2_pt_diag_view / gl2_pt_cpu_diag */
+#define GL2_DIAG_OFF_CPUS		64
+#define GL2_DIAG_CPU_OFF_ENTERED	304
+#define GL2_DIAG_CPU_OFF_COMPLETED	312
+#else
 /*
  * What gl2_ftpm_entry keeps on the GL2 stack for the length of a call: x19-x30
  * and the GL1 exception context of the genter. An exception taken inside the
@@ -11,6 +48,7 @@
  */
 #define GL2_FRAME_SIZE	144
 #define GL2_FRAME_LIVE	0x474c3246	/* "GL2F" */
+#endif
 
 /*
  * Self-contained position-independent GL2 entry stub.
@@ -50,6 +88,24 @@ gl2_ftpm_setup:
 
 	mov	sp, x0
 
+#ifdef GL2_PTMON_BLOB
+	/* Register the slot immediately below the stack top in pt->setup_cpu_mask */
+	sub	x12, x0, x10
+	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
+	sub	x12, x12, #1
+	mov	w13, #1
+	lsl	w13, w13, w12
+	movz	x14, #(GL2_PT_STATE_OFF >> 16), lsl #16
+	movk	x14, #(GL2_PT_STATE_OFF & 0xffff)
+	add	x14, x9, x14
+	add	x14, x14, #GL2_PT_OFF_SETUP_CPU_MASK
+.Lsetup_reg_loop:
+	ldaxr	w15, [x14]
+	orr	w15, w15, w13
+	stlxr	w12, w15, [x14]
+	cbnz	w12, .Lsetup_reg_loop
+#endif
+
 	/* Point VBAR_GL1, GXF_ABORT_EL1, and GXF_ENTER_EL1 at fixed GL2 handlers */
 	add	x10, x9, #GL2_FTPM_VECTORS_OFF
 	msr	s3_6_c15_c10_2, x10	/* VBAR_GL1 */
@@ -58,6 +114,33 @@ gl2_ftpm_setup:
 	add	x10, x9, #GL2_FTPM_ENTRY_OFF
 	msr	s3_6_c15_c8_1, x10	/* GXF_ENTER_EL1 */
 
+#ifdef GL2_PTMON_BLOB
+	/*
+	 * Optionally lock SPRR_CONFIG:
+	 *   x1 == 0: unlocked
+	 *   x1 == 1: LOCK_CONFIG (bit 2) | LOCK_KERNEL_PERM (bit 5) [fTPM compat]
+	 *   x1 >= 2: LOCK_CONFIG (bit 2) | LOCK_USER_PERM (bit 4) | LOCK_KERNEL_PERM (bit 5)
+	 */
+	cbz	x1, 1f
+	mrs	x10, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
+	orr	x10, x10, #0x4		/* LOCK_CONFIG (bit 2, sticky) */
+	orr	x10, x10, #0x20		/* LOCK_KERNEL_PERM (bit 5) */
+	cmp	x1, #2
+	b.lo	2f
+	orr	x10, x10, #0x10		/* LOCK_USER_PERM (bit 4) */
+2:
+	msr	s3_6_c15_c1_0, x10
+1:
+	isb
+	mov	x0, #0
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+#else
 	/* Optionally lock SPRR_CONFIG + KERNEL_PERM while keeping USER_PERM unlocked */
 	cbz	x1, 1f
 	mrs	x10, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
@@ -70,6 +153,7 @@ gl2_ftpm_setup:
 	mov	x9, xzr
 	mov	x10, xzr
 	mov	x11, xzr
+#endif
 	GEXIT
 
 .Lsetup_bad:
@@ -79,6 +163,43 @@ gl2_ftpm_setup:
 	mov	x11, xzr
 	GEXIT
 
+#ifdef GL2_PTMON_BLOB
+/*
+ * Offset 0x0100: Fixed GL2 opcode switchboard (sole GXF_ENTER_EL1 target).
+ *   x0 = opcode (GL2_FTPM_OP_* / GL2_PT_OP_*)
+ *   x1..x5 = arg0..arg4
+ * Returns int64_t status in x0 and uint64_t aux value in x1; scrubs x2-x18.
+ */
+.org GL2_FTPM_ENTRY_OFF
+.globl gl2_ftpm_entry
+gl2_ftpm_entry:
+	b	.Lgl2_entry_body
+
+/*
+ * Offset 0x0200: Direct GXF_ABORT_EL1 entry stub. Tags vector_slot as
+ * GL2_PT_VEC_GXF_ABORT (0x10) and branches to the shared abort handler in .text.
+ */
+.org GL2_FTPM_ABORT_OFF
+.globl gl2_ftpm_abort
+gl2_ftpm_abort:
+	mov	x15, #GL2_PT_VEC_GXF_ABORT
+	b	.Lgl2_abort_common
+
+/*
+ * Offset 0x0500: Bootloader reset-vector GL2 entry for secondary CPU start
+ * and deep-sleep wake (never reachable from an armed kernel: GXF_ENTER_EL1
+ * is switched to GL2_FTPM_ENTRY_OFF and locked before GEXIT).
+ *
+ * Entered via genter from gl2_ptmon_reset_trampoline with:
+ *   x0 = cpu_id (0..GL2_FTPM_MAX_CPUS - 1)
+ *   MMU on (TTBR1 = kernel_root_pa, TTBR0 = mon_ttbr0), SPRR locked (all),
+ *   GXF_CONFIG_EL1 = EN.
+ */
+.org GL2_FTPM_RESET_OFF
+.globl gl2_ftpm_reset_entry
+gl2_ftpm_reset_entry:
+	b	.Lgl2_reset_body
+#else /* !GL2_PTMON_BLOB: fTPM-only monitor */
 /*
  * Offset 0x0100: Fixed GL2 opcode switchboard (sole GXF_ENTER_EL1 target).
  *   x0 = opcode (GL2_FTPM_OP_*)
@@ -200,6 +321,7 @@ gl2_ftpm_abort:
 
 .Labort_dead:
 	b	.Labort_dead
+#endif /* GL2_PTMON_BLOB */
 
 /*
  * Offset 0x0800: 2 KiB-aligned GL2 vector table for VBAR_GL1.
@@ -207,7 +329,618 @@ gl2_ftpm_abort:
 .org GL2_FTPM_VECTORS_OFF
 .globl gl2_ftpm_vectors
 gl2_ftpm_vectors:
+#ifdef GL2_PTMON_BLOB
+	.macro gl2_vec slot
+	mov	x15, #\slot
+	b	.Lgl2_abort_common
+	.balign 0x80
+	.endm
+	gl2_vec 0
+	gl2_vec 1
+	gl2_vec 2
+	gl2_vec 3
+	gl2_vec 4
+	gl2_vec 5
+	gl2_vec 6
+	gl2_vec 7
+	gl2_vec 8
+	gl2_vec 9
+	gl2_vec 10
+	gl2_vec 11
+	gl2_vec 12
+	gl2_vec 13
+	gl2_vec 14
+	gl2_vec 15
+
+/*
+ * Monitor entry prologue, exit epilogue, register-only crash recorder, and
+ * non-silent abort/reset recovery live in .text (starts at 0x1000 inside the
+ * same 64 KiB CODE slot) so fixed .entry offsets never collide.
+ */
+.section .text, "ax"
+
+.Lgl2_entry_body:
+	/*
+	 * Mask all asynchronous exceptions (D, A, I, F) immediately on GL2
+	 * entry so SError or Debug cannot interrupt the prologue/epilogue
+	 * outside GL2_FRAME_LIVE. GEXIT restores caller PSTATE from SPSR_GL1.
+	 */
+	msr	daifset, #0xf
+
+	stp	x29, x30, [sp, #-16]!
+	stp	x27, x28, [sp, #-16]!
+	stp	x25, x26, [sp, #-16]!
+	stp	x23, x24, [sp, #-16]!
+	stp	x21, x22, [sp, #-16]!
+	stp	x19, x20, [sp, #-16]!
+
+	/* Record original (op, arg0, arg1) + breadcrumb slot on frame */
+	stp	x2, xzr, [sp, #-16]!
+	stp	x0, x1, [sp, #-16]!
+
+	/* Preserve GL1 exception context and caller TTBR0_EL1 / TCR_EL1 */
+	mrs	x20, s3_6_c15_c10_3	/* SPSR_GL1 */
+	mrs	x21, s3_6_c15_c10_4	/* ASPSR_GL1 */
+	mrs	x22, s3_6_c15_c10_5	/* ESR_GL1 */
+	mrs	x23, s3_6_c15_c10_6	/* ELR_GL1 */
+	mrs	x24, s3_6_c15_c10_7	/* FAR_GL1 */
+	mrs	x26, ttbr0_el1
+	mrs	x27, tcr_el1
+	stp	x20, x21, [sp, #-16]!
+	stp	x22, x23, [sp, #-16]!
+	stp	x26, x27, [sp, #-16]!	/* [sp + 16] after next push = caller_ttbr0 */
+	movz	x25, #(GL2_FRAME_LIVE >> 16), lsl #16
+	movk	x25, #(GL2_FRAME_LIVE & 0xffff)
+	stp	x24, x25, [sp, #-16]!	/* last: the frame is whole from here */
+
+	adrp	x9, gl2_ftpm_code_base
+
+	/*
+	 * Per-CPU liveness breadcrumb in RO_VIEW: write (seq << 16) | (op & 0xffff)
+	 * to diag->cpus[cpu_id].last_op_entered and save on the entry frame so
+	 * .Lgl2_return can mark last_op_completed. Always on (~2-4 ns).
+	 */
+	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	add	x10, x9, x10
+	mov	x11, sp
+	add	x11, x11, #GL2_FRAME_SIZE
+	sub	x12, x11, x10
+	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
+	sub	x12, x12, #1
+	cmp	x12, #GL2_FTPM_MAX_CPUS
+	b.hs	.Lbc_enter_skip
+	movz	x13, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF) >> 16), lsl #16
+	movk	x13, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF) & 0xffff)
+	add	x13, x9, x13
+	add	x13, x13, #GL2_DIAG_OFF_CPUS
+	lsl	x14, x12, #8
+	add	x14, x14, x12, lsl #6	/* cpu_id * 320 */
+	add	x13, x13, x14
+	ldr	x14, [x13, #GL2_DIAG_CPU_OFF_ENTERED]
+	lsr	x14, x14, #16
+	add	x14, x14, #1
+	lsl	x14, x14, #16
+	bfxil	x14, x0, #0, #16
+	str	x14, [x13, #GL2_DIAG_CPU_OFF_ENTERED]
+	str	x14, [sp, #88]
+.Lbc_enter_skip:
+
+	/*
+	 * Switch TTBR0_EL1 to the monitor's own immutable physical/frame-table
+	 * tables (when configured in STATE). No TLBI needed on the fast path
+	 * (caller_tcr == mon_tcr): entries are nG=1 under reserved mon_asid
+	 * with SPRR G:RW, N:--.
+	 */
+	movz	x10, #(GL2_PT_STATE_OFF >> 16), lsl #16
+	movk	x10, #(GL2_PT_STATE_OFF & 0xffff)
+	add	x10, x9, x10
+	ldr	x11, [x10, #GL2_PT_OFF_MON_TTBR0]
+	cbz	x11, .Lmon_ttbr0_skip
+	ldr	x12, [x10, #GL2_PT_OFF_MON_TCR_CLR]
+	ldr	x13, [x10, #GL2_PT_OFF_MON_TCR_SET]
+	bic	x14, x27, x12
+	orr	x14, x14, x13
+	cmp	x14, x27
+	b.eq	.Lmon_tcr_same
+	/*
+	 * Break-before-make when caller TCR_EL1 differs from mon_tcr:
+	 * disable TTBR0 walks (EPD0=1), flush local EL2&0 TLB while EPD0=1
+	 * whenever any non-EPD0 geometry bit changes, then install mon_ttbr0
+	 * and mon_tcr so old- and new-granule entries never coexist.
+	 */
+	eor	x15, x14, x27
+	orr	x12, x27, #0x80
+	msr	tcr_el1, x12
+	isb
+	bic	x15, x15, #0x80
+	cbz	x15, .Lmon_entry_no_tlbi
+	dsb	nsh
+	tlbi	alle2
+	dsb	nsh
+	isb
+.Lmon_entry_no_tlbi:
+	msr	ttbr0_el1, x11
+	isb
+	msr	tcr_el1, x14
+	isb
+	b	.Lmon_ttbr0_skip
+.Lmon_tcr_same:
+	msr	ttbr0_el1, x11
+	isb
+.Lmon_ttbr0_skip:
+
+	/* Shift args: (base, op, arg0, arg1, arg2, arg3, arg4, &caller_ttbr0) */
+	add	x7, sp, #16
+	mov	x6, x5
+	mov	x5, x4
+	mov	x4, x3
+	mov	x3, x2
+	mov	x2, x1
+	mov	x1, x0
+	mov	x0, x9
+
+	bl	gl2_ftpm_dispatch
+
+.Lgl2_return:
+	adrp	x9, gl2_ftpm_code_base
+
+	/* Complete per-CPU liveness breadcrumb in RO_VIEW */
+	ldr	x14, [sp, #88]
+	cbz	x14, .Lbc_exit_skip
+	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	add	x10, x9, x10
+	mov	x11, sp
+	add	x11, x11, #GL2_FRAME_SIZE
+	sub	x12, x11, x10
+	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
+	sub	x12, x12, #1
+	cmp	x12, #GL2_FTPM_MAX_CPUS
+	b.hs	.Lbc_exit_skip
+	movz	x13, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF) >> 16), lsl #16
+	movk	x13, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF) & 0xffff)
+	add	x13, x9, x13
+	add	x13, x13, #GL2_DIAG_OFF_CPUS
+	lsl	x15, x12, #8
+	add	x15, x15, x12, lsl #6	/* cpu_id * 320 */
+	add	x13, x13, x15
+	str	x14, [x13, #GL2_DIAG_CPU_OFF_COMPLETED]
+.Lbc_exit_skip:
+
+	str	xzr, [sp, #8]		/* the frame is no longer live */
+	ldp	x24, x25, [sp], #16	/* FAR_GL1, live */
+	ldp	x26, x27, [sp], #16	/* caller_ttbr0 (may be updated by SWITCH_USER_ROOT), caller_tcr */
+
+	/* Restore caller TCR_EL1 and TTBR0_EL1 if monitor TTBR0 is configured */
+	movz	x10, #(GL2_PT_STATE_OFF >> 16), lsl #16
+	movk	x10, #(GL2_PT_STATE_OFF & 0xffff)
+	add	x10, x9, x10
+	ldr	x11, [x10, #GL2_PT_OFF_MON_TTBR0]
+	cbz	x11, .Lmon_ttbr0_restored
+	mrs	x12, tcr_el1
+	cmp	x12, x27
+	b.eq	.Lmon_tcr_restored
+	/*
+	 * Break-before-make restoring caller TCR_EL1 and TTBR0_EL1:
+	 * set EPD0=1, flush local EL2&0 TLB while EPD0=1 whenever any non-EPD0
+	 * geometry bit changed, then install caller TTBR0_EL1 and TCR_EL1.
+	 */
+	eor	x15, x12, x27
+	orr	x13, x12, #0x80
+	msr	tcr_el1, x13
+	isb
+	bic	x15, x15, #0x80
+	cbz	x15, .Lmon_exit_no_tlbi
+	dsb	nsh
+	tlbi	alle2
+	dsb	nsh
+	isb
+.Lmon_exit_no_tlbi:
+	msr	ttbr0_el1, x26
+	isb
+	msr	tcr_el1, x27
+	isb
+	b	.Lmon_ttbr0_restored
+.Lmon_tcr_restored:
+	msr	ttbr0_el1, x26
+.Lmon_ttbr0_restored:
+
+	ldp	x22, x23, [sp], #16
+	ldp	x20, x21, [sp], #16
+	msr	s3_6_c15_c10_3, x20	/* SPSR_GL1 */
+	msr	s3_6_c15_c10_4, x21	/* ASPSR_GL1 */
+	msr	s3_6_c15_c10_5, x22	/* ESR_GL1 */
+	msr	s3_6_c15_c10_6, x23	/* ELR_GL1 */
+	msr	s3_6_c15_c10_7, x24	/* FAR_GL1 */
+
+	add	sp, sp, #32		/* skip orig_op, orig_arg0, orig_arg1, breadcrumb */
+	ldp	x19, x20, [sp], #16
+	ldp	x21, x22, [sp], #16
+	ldp	x23, x24, [sp], #16
+	ldp	x25, x26, [sp], #16
+	ldp	x27, x28, [sp], #16
+	ldp	x29, x30, [sp], #16
+
+	/* Scrub caller-saved scratch registers (x0=rc, x1=aux returned by dispatch) */
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	mov	x6, xzr
+	mov	x7, xzr
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+	mov	x16, xzr
+	mov	x17, xzr
+	mov	x18, xzr
+
+	isb
+	GEXIT
+
+/*
+ * Shared GL2 abort/exception handler (registers only until stack is proven).
+ * Input: x15 = vector_slot (0..15 from VBAR_GL1, 0x10 from GXF_ABORT_EL1).
+ *
+ * 1. Classifies SP and live-frame sentinel using registers only.
+ * 2. Writes full struct gl2_pt_crash_record into RO_VIEW + GL2_PT_CRASH_RO_OFF.
+ * 3. If the entry frame is intact: unwinds stack, runs gl2_ftpm_abort_cleanup,
+ *    and returns -EFAULT via .Lgl2_return.
+ * 4. If the entry frame is NOT intact (e.g. GXF_ABORT_EL1 from EL2/EL0 or
+ *    corrupted stack): redirects via gexit to pt->panic_entry_va in EL2h with
+ *    x0 = &crash_record and x1 = pt->panic_arg when registered, else halts
+ *    with the crash record published in RO_VIEW.
+ */
+.Lgl2_abort_common:
+	msr	daifset, #0xf
+	adrp	x9, gl2_ftpm_code_base
+	movz	x16, #((GL2_FTPM_RO_OFF + GL2_PT_CRASH_RO_OFF) >> 16), lsl #16
+	movk	x16, #((GL2_FTPM_RO_OFF + GL2_PT_CRASH_RO_OFF) & 0xffff)
+	add	x16, x9, x16		/* x16 = &crash_record in RO_VIEW */
+
+	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	add	x10, x9, x10		/* x10 = STACKS_BASE */
+	movz	x11, #(GL2_FTPM_TOTAL_SIZE >> 16), lsl #16
+	movk	x11, #(GL2_FTPM_TOTAL_SIZE & 0xffff)
+	add	x11, x9, x11		/* x11 = STACKS_END */
+	mov	x12, sp			/* x12 = original sp_at_abort */
+
+	cmp	x12, x10
+	b.ls	.Labort_sp_below
+	cmp	x12, x11
+	b.hi	.Labort_sp_above
+
+	/* SP is inside (STACKS_BASE, STACKS_END]: derive slot & candidate frame */
+	add	x13, x12, #(GL2_FTPM_CPU_STACK_SIZE - 1)
+	and	x13, x13, #~(GL2_FTPM_CPU_STACK_SIZE - 1)
+	sub	x18, x13, x10
+	lsr	x18, x18, #GL2_FTPM_CPU_STACK_SHIFT
+	sub	x18, x18, #1		/* w18 = cpu_slot (0..31) */
+	sub	x13, x13, #GL2_FRAME_SIZE /* x13 = aligned frame base */
+	ldr	x14, [x13, #8]
+	movz	x10, #(GL2_FRAME_LIVE >> 16), lsl #16
+	movk	x10, #(GL2_FRAME_LIVE & 0xffff)
+	cmp	x14, x10
+	b.ne	.Labort_no_frame
+	mov	w17, #GL2_PT_ABORT_OK_EFAULT
+	b	.Labort_record
+
+.Labort_sp_below:
+	mov	w17, #GL2_PT_ABORT_SP_BELOW
+	mvn	w18, wzr
+	mov	x13, xzr
+	b	.Labort_record
+
+.Labort_sp_above:
+	mov	w17, #GL2_PT_ABORT_SP_ABOVE
+	mvn	w18, wzr
+	mov	x13, xzr
+	b	.Labort_record
+
+.Labort_no_frame:
+	mov	w17, #GL2_PT_ABORT_NO_LIVE_FRAME
+
+.Labort_record:
+	ldr	x10, [x16, #0x08]	/* seq */
+	add	x10, x10, #1
+	str	x10, [x16, #0x08]
+	mov	w10, #GL2_PT_CRASH_VERSION
+	str	w10, [x16, #0x04]
+	str	w18, [x16, #0x10]	/* cpu_slot */
+	str	w17, [x16, #0x14]	/* check_failed */
+	str	w15, [x16, #0x18]	/* vector_slot */
+
+	cbnz	w17, .Labort_rec_raw_args
+	/* Frame is intact at x13: record original call op/arg0/arg1 and caller ELR/SPSR */
+	ldr	x10, [x13, #64]
+	str	x10, [x16, #0x20]	/* orig_op */
+	ldr	x10, [x13, #72]
+	str	x10, [x16, #0x28]	/* orig_arg0 */
+	ldr	x10, [x13, #80]
+	str	x10, [x16, #0x30]	/* orig_arg1 */
+	ldr	x10, [x13, #40]
+	str	x10, [x16, #0x68]	/* orig_elr_gl1 */
+	ldr	x10, [x13, #48]
+	str	x10, [x16, #0x70]	/* orig_spsr_gl1 */
+	mov	w11, #GL2_PT_CRASH_F_INTACT_FRAME
+	b	.Labort_rec_sysregs
+
+.Labort_rec_raw_args:
+	str	x0, [x16, #0x20]
+	str	x1, [x16, #0x28]
+	str	x2, [x16, #0x30]
+	str	xzr, [x16, #0x68]
+	str	xzr, [x16, #0x70]
+	mov	w11, wzr
+
+.Labort_rec_sysregs:
+	mrs	x10, s3_6_c15_c10_5	/* ESR_GL1 */
+	str	x10, [x16, #0x38]
+	mrs	x10, s3_6_c15_c10_6	/* ELR_GL1 */
+	str	x10, [x16, #0x40]
+	mrs	x10, s3_6_c15_c10_7	/* FAR_GL1 */
+	str	x10, [x16, #0x48]
+	mrs	x10, s3_6_c15_c10_3	/* SPSR_GL1 */
+	str	x10, [x16, #0x50]
+	mrs	x10, s3_6_c15_c10_4	/* ASPSR_GL1 */
+	str	x10, [x16, #0x58]
+	tbz	x10, #0, 1f
+	orr	w11, w11, #GL2_PT_CRASH_F_FROM_GUARDED
+1:
+	str	x12, [x16, #0x60]	/* sp_at_abort */
+	mrs	x10, tcr_el1
+	str	x10, [x16, #0x78]	/* tcr_at_abort */
+	str	w11, [x16, #0x1C]	/* flags */
+	movz	w10, #(GL2_PT_CRASH_MAGIC >> 16), lsl #16
+	movk	w10, #(GL2_PT_CRASH_MAGIC & 0xffff)
+	stlr	w10, [x16]		/* publish magic with release semantics */
+	dsb	ishst
+
+	cbnz	w17, .Labort_fatal
+
+	/* Intact entry frame: unwind, clean up locks, and return -EFAULT */
+	mov	sp, x13
+	mov	x0, x9
+	bl	gl2_ftpm_abort_cleanup
+	mov	x0, #-14		/* -EFAULT */
+	mov	x1, xzr
+	b	.Lgl2_return
+
+.Labort_fatal:
+	/*
+	 * Non-intact frame (GXF_ABORT_EL1 from EL2/EL0, prologue/epilogue fault,
+	 * or bad SP): redirect via GEXIT to the kernel's registered panic entry
+	 * in EL2h (preserving kernel SP_EL2 and SP_EL0=current) with
+	 * x0 = &crash_record (RO_VIEW VA) and x1 = panic_arg.
+	 */
+	movz	x10, #(GL2_PT_STATE_OFF >> 16), lsl #16
+	movk	x10, #(GL2_PT_STATE_OFF & 0xffff)
+	add	x10, x9, x10
+	ldr	x14, [x10, #GL2_PT_OFF_PANIC_ENTRY_VA]
+	cbz	x14, .Labort_halt
+	ldr	x13, [x10, #GL2_PT_OFF_PANIC_ARG]
+	orr	w11, w11, #GL2_PT_CRASH_F_PANIC_REDIRECT
+	str	w11, [x16, #0x1C]
+	dsb	ishst
+
+	msr	s3_6_c15_c10_6, x14	/* ELR_GL1 = panic_entry_va */
+	mov	x15, #0x3c9		/* EL2h, DAIF masked */
+	msr	s3_6_c15_c10_3, x15	/* SPSR_GL1 */
+	msr	s3_6_c15_c10_4, xzr	/* ASPSR_GL1 = normal world (G=0) */
+	mov	x0, x16			/* x0 = RO_VIEW VA of crash record */
+	mov	x1, x13			/* x1 = kernel panic_arg */
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	mov	x6, xzr
+	mov	x7, xzr
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+	mov	x16, xzr
+	mov	x17, xzr
+	mov	x18, xzr
+	isb
+	GEXIT
+
+.Labort_halt:
+	wfe
+	b	.Labort_halt
+
+.Lgl2_reset_body:
+	msr	daifset, #0xf
+	adrp	x19, gl2_ftpm_code_base
+
+	/* Arm GL2 exception vectors immediately upon entering GL2 */
+	add	x10, x19, #GL2_FTPM_VECTORS_OFF
+	msr	s3_6_c15_c10_2, x10	/* VBAR_GL1 */
+	add	x10, x19, #GL2_FTPM_ABORT_OFF
+	msr	s3_6_c15_c8_2, x10	/* GXF_ABORT_EL1 */
+	isb
+
+	mov	x20, x0
+	cmp	x0, #GL2_FTPM_MAX_CPUS
+	b.hs	.Lreset_dead
+
+	/* Record IN_GL2 milestone and MPIDR in diag->cpu_reset[cpu_slot] */
+	movz	x16, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF + GL2_PT_DIAG_RESET_OFF) >> 16), lsl #16
+	movk	x16, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF + GL2_PT_DIAG_RESET_OFF) & 0xffff)
+	add	x16, x19, x16
+	add	x16, x16, x20, lsl #4
+	mrs	x10, mpidr_el1
+	str	x10, [x16, #8]
+	mov	x10, #GL2_PT_RESET_ST_IN_GL2
+	stlr	x10, [x16]
+
+	/* Set SP to top of this CPU's 4 KiB GL2 stack slot */
+	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	add	x10, x19, x10
+	add	x11, x20, #1
+	lsl	x11, x11, #GL2_FTPM_CPU_STACK_SHIFT
+	add	sp, x10, x11
+
+	/* Register cpu_id in pt->setup_cpu_mask */
+	mov	w13, #1
+	lsl	w13, w13, w20
+	movz	x14, #(GL2_PT_STATE_OFF >> 16), lsl #16
+	movk	x14, #(GL2_PT_STATE_OFF & 0xffff)
+	add	x14, x19, x14
+	add	x14, x14, #GL2_PT_OFF_SETUP_CPU_MASK
+.Lreset_reg_loop:
+	ldaxr	w15, [x14]
+	orr	w15, w15, w13
+	stlxr	w12, w15, [x14]
+	cbnz	w12, .Lreset_reg_loop
+
+	/* Allocate 64-byte struct gl2_pt_cpu_start_req on stack and validate */
+	sub	sp, sp, #64
+	mov	x0, x19
+	mov	x1, x20
+	mov	x2, sp
+	bl	gl2_ftpm_reset_dispatch
+	cbnz	x0, .Lreset_dead
+
+	/* Record ARMED milestone in diag->cpu_reset[cpu_slot] */
+	movz	x16, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF + GL2_PT_DIAG_RESET_OFF) >> 16), lsl #16
+	movk	x16, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF + GL2_PT_DIAG_RESET_OFF) & 0xffff)
+	add	x16, x19, x16
+	add	x16, x16, x20, lsl #4
+	mov	x10, #GL2_PT_RESET_ST_ARMED
+	stlr	x10, [x16]
+
+	/* Install validated kernel start state (EPD0=1 before clearing TTBR0), GEXIT to entry_va */
+	ldp	x1, x2, [sp, #0]	/* kernel_root_pa, tcr_el1 */
+	ldp	x3, x4, [sp, #16]	/* mair_el1, sctlr_el1 */
+	ldp	x5, x6, [sp, #32]	/* vbar_el1, entry_va */
+	ldr	x0, [sp, #48]		/* context_arg -> x0 for kernel entry */
+	add	sp, sp, #64
+
+	msr	vttbr_el2, xzr
+	msr	tcr_el1, x2		/* req.tcr_el1 has EPD0=1 */
+	isb
+	msr	ttbr0_el1, xzr
+	msr	ttbr1_el1, x1
+	msr	mair_el1, x3
+	msr	vbar_el1, x5
+	msr	sctlr_el1, x4
+	msr	s3_6_c15_c10_6, x6	/* ELR_GL1 = req.entry_va */
+	mov	x9, #0x3c9		/* EL2h, DAIF masked */
+	msr	s3_6_c15_c10_3, x9	/* SPSR_GL1 */
+	msr	s3_6_c15_c10_4, xzr	/* ASPSR_GL1 = normal world (G=0) */
+
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	mov	x6, xzr
+	mov	x7, xzr
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+	mov	x16, xzr
+	mov	x17, xzr
+	mov	x18, xzr
+	mov	x19, xzr
+	mov	x20, xzr
+	mov	x21, xzr
+	mov	x22, xzr
+	mov	x23, xzr
+	mov	x24, xzr
+	mov	x25, xzr
+	mov	x26, xzr
+	mov	x27, xzr
+	mov	x28, xzr
+	mov	x29, xzr
+	mov	x30, xzr
+	isb
+	GEXIT
+
+.Lreset_dead:
+	/* Record secondary/wake reset-entry failure into cpu_reset[slot] & RO_VIEW crash record */
+	mrs	x21, mpidr_el1
+	cmp	x20, #GL2_FTPM_MAX_CPUS
+	b.hs	.Lreset_dead_skip_slot
+	movz	x16, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF + GL2_PT_DIAG_RESET_OFF) >> 16), lsl #16
+	movk	x16, #((GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF + GL2_PT_DIAG_RESET_OFF) & 0xffff)
+	add	x16, x19, x16
+	add	x16, x16, x20, lsl #4
+	str	x21, [x16, #8]
+	mov	x10, #(GL2_PT_RESET_ST_FAILED | GL2_PT_RESET_ST_IN_GL2 | (GL2_PT_ABORT_RESET_FAIL << GL2_PT_RESET_REASON_SHIFT))
+	mov	w11, w0
+	orr	x10, x10, x11, lsl #GL2_PT_RESET_DETAIL_SHIFT
+	stlr	x10, [x16]
+.Lreset_dead_skip_slot:
+	movz	x16, #((GL2_FTPM_RO_OFF + GL2_PT_CRASH_RO_OFF) >> 16), lsl #16
+	movk	x16, #((GL2_FTPM_RO_OFF + GL2_PT_CRASH_RO_OFF) & 0xffff)
+	add	x16, x19, x16
+	ldr	x10, [x16, #0x08]
+	add	x10, x10, #1
+	str	x10, [x16, #0x08]
+	mov	w10, #GL2_PT_CRASH_VERSION
+	str	w10, [x16, #0x04]
+	cmp	x20, #GL2_FTPM_MAX_CPUS
+	b.lo	1f
+	mvn	w18, wzr
+	b	2f
+1:
+	mov	w18, w20
+2:
+	str	w18, [x16, #0x10]	/* cpu_slot */
+	mov	w10, #GL2_PT_ABORT_RESET_FAIL
+	str	w10, [x16, #0x14]	/* check_failed */
+	mov	w10, #GL2_PT_VEC_RESET_FAIL
+	str	w10, [x16, #0x18]	/* vector_slot */
+	mov	w10, #GL2_PT_CRASH_F_FROM_GUARDED
+	str	w10, [x16, #0x1C]	/* flags */
+	str	x0, [x16, #0x20]	/* op = reset_dispatch rc (or bad cpu_id) */
+	str	x21, [x16, #0x28]	/* arg0 = MPIDR_EL1 */
+	str	x20, [x16, #0x30]	/* arg1 = cpu_slot */
+	mrs	x10, s3_6_c15_c10_5
+	str	x10, [x16, #0x38]	/* ESR_GL1 */
+	mrs	x10, s3_6_c15_c10_6
+	str	x10, [x16, #0x40]	/* ELR_GL1 */
+	mrs	x10, s3_6_c15_c10_7
+	str	x10, [x16, #0x48]	/* FAR_GL1 */
+	mrs	x10, s3_6_c15_c10_3
+	str	x10, [x16, #0x50]	/* SPSR_GL1 */
+	mrs	x10, s3_6_c15_c10_4
+	str	x10, [x16, #0x58]	/* ASPSR_GL1 */
+	mov	x10, sp
+	str	x10, [x16, #0x60]	/* sp_at_abort */
+	str	xzr, [x16, #0x68]
+	str	xzr, [x16, #0x70]
+	mrs	x10, tcr_el1
+	str	x10, [x16, #0x78]	/* tcr_at_abort */
+	movz	w10, #(GL2_PT_CRASH_MAGIC >> 16), lsl #16
+	movk	w10, #(GL2_PT_CRASH_MAGIC & 0xffff)
+	stlr	w10, [x16]
+	dsb	ishst
+.Lreset_halt:
+	wfe
+	b	.Lreset_halt
+#else
 	.rept 16
 	b	gl2_ftpm_abort
 	.balign 0x80
 	.endr
+#endif

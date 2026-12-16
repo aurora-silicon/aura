@@ -122,11 +122,14 @@ SECTIONS {
         *(.got)
         _got_end = .;
         /*
-         * Pixel data last: the fonts and the compressed logos are only drawn, so they are all
-         * that may lie where the DCP __OS_LOG buffer starts (see _file_limit). A logo that the DCP
-         * overwrites fails its gzip check and is left blank.
+         * Non-vital data last: the hash-verified page-table monitor blob (used only on machines
+         * with hardware-locked RVBAR, which have no DCP __OS_LOG buffer at _file_limit) and the
+         * pixel data (fonts and compressed logos) sit past _file_vital_end. A corrupted monitor
+         * blob fails its SHA-256 check against the vital digest and falls back to the vital
+         * fTPM-only monitor; a corrupted logo fails its gzip check and is left blank.
          */
         _file_vital_end = .;
+        *(.nonvital .nonvital.*)
         *font.o(.data)
         *font_retina.o(.data)
         *_48.o(.data .rodata)

@@ -8,6 +8,9 @@
 #include "cpu_regs.h"
 #include "ctxr_exec.h"
 #include "dockchannel_uart.h"
+#ifdef GL2_PTMON
+#include "gl2_ftpm_loader.h"
+#endif
 #include "iodev.h"
 #include "malloc.h"
 #include "memory.h"
@@ -635,6 +638,28 @@ bool smp_resets_return_here(void)
 }
 
 /*
+ * Hardware-property check (no chip-name list): returns true iff every valid
+ * CPU's RVBAR register has RVBAR_LOCK (bit 0) latched by earlier boot stages
+ * and resets return into this image.
+ */
+bool smp_all_rvbars_locked(void)
+{
+    if (!smp_initialized || boot_cpu_idx < 0)
+        return false;
+
+    int found = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        const struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (!(read64(cpu->impl_reg) & RVBAR_LOCK))
+            return false;
+        found++;
+    }
+    return found > 0 && smp_resets_return_here();
+}
+
+/*
  * An OS at EL2 powers cores off and suspends itself, and the locked RVBAR brings every
  * core back here. A secondary needs only its spin table entry, which still holds the
  * OS's release target. The boot core takes resume_pa. Linux reads this layout in
@@ -728,6 +753,16 @@ void smp_s2r_return_to_os(void)
 
     /* exception_initialize() left everything masked; the OS expects it so. */
     msr(DAIF, 0xf << 6);
+
+#ifdef GL2_PTMON
+    if (gl2_ptmon_is_enabled()) {
+        if ((mrs(MPIDR_EL1) & 0xFFFFFF) != (boot_cpu_mpidr & 0xFFFFFF))
+            gl2_ptmon_reset_fail_and_park(5 /* GL2_PT_ABORT_RESET_BAD_MPIDR */,
+                                          0, boot_cpu_mpidr & 0xFFFFFF);
+        smp_s2r_pcie_reinit();
+        gl2_ptmon_reset_wait_and_enter(boot_cpu_idx, true);
+    }
+#endif
 
     /* A reset the OS didn't arm: reboot rather than guess what state it's in. */
     bool armed = entry && (mrs(MPIDR_EL1) & 0xFFFFFF) == s2r_mailbox.boot_mpidr;
@@ -852,6 +887,10 @@ void smp_secondary_entry(void)
 
     while (1) {
         while (!(target = me->target)) {
+#ifdef GL2_PTMON
+            if (gl2_ptmon_is_enabled())
+                gl2_ptmon_reset_wait_and_enter(index, false);
+#endif
             if (wfe_mode) {
                 sysop("wfe");
             } else {

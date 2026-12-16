@@ -12,22 +12,38 @@
 #include "gl2_ftpm_loader.h"
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_sha256.h"
+#ifdef GL2_PTMON
+#include "boot_options.h"
+#include "gl2_pt_core.h"
+#include "gl2_pt_dt.h"
+#include "gl2_ptmon_select.h"
+#include "../build/gl2_ptmon_blob_hash.h"
+#endif
 
 #include "adt.h"
 #include "cpu_regs.h"
 #include "ctxr_exec.h"
 #include "heapblock.h"
 #include "memory.h"
+#include "smp.h"
 #include "soc.h"
 #include "string.h"
 #include "types.h"
 #include "utils.h"
+#include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
+#include "tinf/tinf.h"
 
 extern const u8 gl2_ftpm_blob_start[];
 extern const u8 gl2_ftpm_blob_end[];
+#ifdef GL2_PTMON
+extern const u8 gl2_ptmon_blob_start[];
+extern const u8 gl2_ptmon_blob_end[];
+#endif
 extern const char *const aura_version;
+extern u64 mem_size_actual;
+extern u64 relocated_from;
 
 #define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
 #define SYS_RNDR_REG             sys_reg(3, 3, 2, 4, 0)
@@ -319,14 +335,568 @@ static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *
 	return false;
 }
 
+#ifdef GL2_PTMON
+extern void gl2_ptmon_reset_trampoline(u64 cpu_id, u64 host_sctlr, u64 reset_entry_va)
+	__attribute__((noreturn));
+
+/*
+ * Physical base of the active 336 KiB monitor carveout and the hardware-MPIDR
+ * to dense FDT logical CPU slot map when page-table monitoring is enabled at
+ * boot. Both live in .bss.smp_shared (mapped uncached and typed
+ * GL2_PT_FRAME_MONITOR) so MMU-off reset paths can read them safely.
+ */
+static u64 gl2_ptmon_carveout_shared __attribute__((section(".bss.smp_shared")));
+static u64 gl2_ptmon_cpu_mpidr[GL2_PT_MAX_CPUS] __attribute__((section(".bss.smp_shared")));
+static volatile u32 gl2_ptmon_handoff_done __attribute__((section(".bss.smp_shared")));
+static volatile u32 gl2_ptmon_boot_reset_active __attribute__((section(".bss.smp_shared")));
+static volatile u32 gl2_ptmon_secondary_reset_active __attribute__((section(".bss.smp_shared")));
+
+bool gl2_ptmon_is_enabled(void)
+{
+	return gl2_ptmon_carveout_shared != 0;
+}
+
+u64 gl2_ptmon_carveout_pa(void)
+{
+	return gl2_ptmon_carveout_shared;
+}
+
+void gl2_ptmon_mark_handoff(void)
+{
+	if (!gl2_ptmon_carveout_shared)
+		return;
+	gl2_ptmon_handoff_done = 1;
+	dc_cvac_range((void *)&gl2_ptmon_handoff_done, sizeof(gl2_ptmon_handoff_done));
+	sysop("dsb sy");
+}
+
+bool gl2_ptmon_is_handoff_done(void)
+{
+	return gl2_ptmon_carveout_shared != 0 && gl2_ptmon_handoff_done != 0;
+}
+
+void gl2_ptmon_enter_boot_reset(void)
+{
+	if (!gl2_ptmon_carveout_shared || !gl2_ptmon_handoff_done)
+		return;
+	gl2_ptmon_boot_reset_active = 1;
+	dc_civac_range((void *)&gl2_ptmon_boot_reset_active,
+		       sizeof(gl2_ptmon_boot_reset_active));
+	sysop("dsb sy");
+}
+
+bool gl2_ptmon_should_park_current_exc(bool guard_off)
+{
+	bool is_boot = is_boot_cpu() != 0;
+	bool on_reset = is_boot ? (gl2_ptmon_boot_reset_active != 0) :
+				  (gl2_ptmon_secondary_reset_active != 0);
+
+	return gl2_ptmon_should_park_el2_exc(gl2_ptmon_carveout_shared != 0,
+					     guard_off, is_boot,
+					     gl2_ptmon_handoff_done != 0,
+					     on_reset);
+}
+
+static void gl2_ptmon_write_reset_status(u64 carveout_pa, int cpu_slot,
+					 u64 status, u64 mpidr)
+{
+	if (!carveout_pa || cpu_slot < 0 || cpu_slot >= (int)GL2_PT_MAX_CPUS)
+		return;
+
+	volatile struct gl2_pt_diag_view *diag =
+		(volatile struct gl2_pt_diag_view *)(uintptr_t)(carveout_pa +
+								GL2_FTPM_RO_OFF +
+								GL2_PT_DIAG_RO_OFF);
+	volatile struct gl2_pt_cpu_reset_diag *slot = &diag->cpu_reset[cpu_slot];
+
+	slot->mpidr = mpidr;
+	sysop("dsb sy");
+	slot->status = status;
+	sysop("dsb sy");
+	dc_civac_range((void *)(uintptr_t)slot, sizeof(*slot));
+	sysop("dsb sy");
+}
+
+static void gl2_ptmon_record_reset_crash(u64 carveout_pa, int cpu_slot,
+					 u32 check_failed, u64 op_stage,
+					 u64 mpidr, u64 detail,
+					 u64 esr, u64 elr, u64 far,
+					 u64 spsr, u64 sp_val)
+{
+	if (!carveout_pa)
+		return;
+
+	volatile struct gl2_pt_crash_record *rec =
+		(volatile struct gl2_pt_crash_record *)(uintptr_t)(carveout_pa +
+								   GL2_FTPM_RO_OFF +
+								   GL2_PT_CRASH_RO_OFF);
+
+	rec->seq = rec->seq + 1ULL;
+	rec->version = GL2_PT_CRASH_VERSION;
+	rec->cpu_slot = (cpu_slot >= 0 && cpu_slot < (int)GL2_PT_MAX_CPUS) ?
+			(u32)cpu_slot : GL2_PT_CRASH_CPU_INVALID;
+	rec->check_failed = check_failed;
+	rec->vector_slot = GL2_PT_VEC_RESET_FAIL;
+	rec->flags = 0;
+	rec->op = op_stage;
+	rec->arg0 = mpidr;
+	rec->arg1 = detail;
+	rec->esr_gl1 = esr;
+	rec->elr_gl1 = elr;
+	rec->far_gl1 = far;
+	rec->spsr_gl1 = spsr;
+	rec->aspsr_gl1 = 0;
+	rec->sp_at_abort = sp_val;
+	rec->orig_elr_gl1 = 0;
+	rec->orig_spsr_gl1 = 0;
+	rec->tcr_at_abort = mrs(TCR_EL1);
+	sysop("dsb sy");
+	rec->magic = GL2_PT_CRASH_MAGIC;
+	sysop("dsb sy");
+	dc_civac_range((void *)(uintptr_t)rec, sizeof(*rec));
+	sysop("dsb sy");
+}
+
+static void __attribute__((noreturn)) gl2_ptmon_park_forever(void)
+{
+	msr(DAIF, 0xf << 6);
+	for (;;)
+		sysop("wfe");
+}
+
+void gl2_ptmon_reset_fail_and_park(u32 check_failed, u64 stage, u64 detail)
+{
+	msr(DAIF, 0xf << 6);
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS, mpidr);
+	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (stage & 0x7FULL) |
+		 ((u64)(check_failed & 0xFFU) << GL2_PT_RESET_REASON_SHIFT) |
+		 (((u64)(u32)detail) << GL2_PT_RESET_DETAIL_SHIFT);
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
+	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, check_failed,
+				     stage, mpidr, detail,
+				     0, 0, 0, 0, 0);
+	gl2_ptmon_park_forever();
+}
+
+void gl2_ptmon_secondary_exc_park(u64 esr, u64 elr, u64 far, u64 spsr,
+				  u64 sp_val, u32 kind)
+{
+	msr(DAIF, 0xf << 6);
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS, mpidr);
+	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (u64)GL2_PT_RESET_ST_PREP_MMU |
+		 ((u64)GL2_PT_ABORT_RESET_EXC << GL2_PT_RESET_REASON_SHIFT) |
+		 (((u64)(u32)esr) << GL2_PT_RESET_DETAIL_SHIFT);
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
+	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, GL2_PT_ABORT_RESET_EXC,
+				     (u64)kind, mpidr,
+				     (cpu_slot >= 0) ? (u64)cpu_slot : ~0ULL,
+				     esr, elr, far, spsr, sp_val);
+	gl2_ptmon_park_forever();
+}
+
+/*
+ * Locked-RVBAR reset-path entry for secondary CPU start and deep-sleep wake.
+ * Waits in monitor-owned RAM for the armed kernel's GL2_PT_OP_SET_CPU_START
+ * request, locks SPRR (EN -> perms -> ALL_LOCK), loads mon_ttbr0 +
+ * kernel_root_pa, and enters gl2_ftpm_reset_entry via the 16 KiB identity-
+ * mapped trampoline before any kernel instruction runs. Never reboots on
+ * failure: records a crash record + per-slot reset status in RO_VIEW and parks.
+ */
+void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
+{
+	(void)adt_cpu_id;
+	msr(DAIF, 0xf << 6);
+
+	if (is_boot_cpu()) {
+		if (is_wake)
+			gl2_ptmon_boot_reset_active = 1;
+	} else {
+		gl2_ptmon_secondary_reset_active = 1;
+	}
+	sysop("dsb sy");
+
+	if (mmu_active())
+		mmu_disable();
+
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS, mpidr);
+	if (!carveout_pa || cpu_slot < 0 || cpu_slot >= (int)GL2_PT_MAX_CPUS)
+		gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_MPIDR,
+					      GL2_PT_RESET_ST_NONE,
+					      (u64)(s64)cpu_slot);
+
+	volatile const struct gl2_pt_state *pt =
+		(volatile const struct gl2_pt_state *)(uintptr_t)(carveout_pa + GL2_PT_STATE_OFF);
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot,
+				     GL2_PT_RESET_ST_WAITING, mpidr);
+
+	for (;;) {
+		sysop("dmb ld");
+		u32 magic = pt->magic;
+		u32 active = pt->active;
+		u32 base_ok = pt->host_baseline_captured;
+		u64 mon_va = pt->monitor_va_base;
+		u8 req_ok = pt->cpus[cpu_slot].start_req_valid;
+
+		if (magic != GL2_PT_STATE_MAGIC)
+			gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_STATE,
+						      GL2_PT_RESET_ST_WAITING,
+						      (u64)magic);
+		if (is_wake && (!active || !base_ok || !mon_va || !req_ok))
+			gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_STATE,
+						      GL2_PT_RESET_ST_WAITING,
+						      ((u64)active << 0) |
+						      ((u64)base_ok << 1) |
+						      ((u64)(mon_va != 0) << 2) |
+						      ((u64)req_ok << 3));
+		if (active && base_ok && mon_va && req_ok)
+			break;
+		sysop("wfe");
+	}
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot,
+				     GL2_PT_RESET_ST_PREP_MMU, mpidr);
+
+	sysop("dmb ld");
+	u64 mon_va = pt->monitor_va_base;
+	u64 kroot = pt->kernel_root_pa | (u64)pt->host_ttbr1_cnp;
+	u64 mon_ttbr0 = pt->mon_ttbr0;
+	u64 mon_tcr = (pt->host_tcr_el1 & ~pt->mon_tcr_clr) | pt->mon_tcr_set;
+	u64 mair = pt->host_mair_el1;
+	u64 hcr = pt->host_hcr_el2;
+	u64 hcrx = pt->host_hcrx_el2;
+	u64 sctlr = pt->host_sctlr_el1;
+	u64 sprr_el1 = pt->sprr_perm_el1;
+	u64 sprr_el0 = pt->host_sprr_perm_el0;
+	u64 sprr_umask0 = pt->host_sprr_umask0;
+
+	if (!pt->kernel_root_pa || !mon_ttbr0)
+		gl2_ptmon_reset_fail_and_park(GL2_PT_ABORT_RESET_BAD_STATE,
+					      GL2_PT_RESET_ST_PREP_MMU,
+					      pt->kernel_root_pa ? 2ULL : 1ULL);
+
+	/* Install VHE host control + clean EL2 reset regs + monitor TTBR0 + kernel TTBR1 */
+	asm volatile("msr vttbr_el2, xzr" ::: "memory");
+	asm volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr) : "memory");
+	if (((mrs(ID_AA64MMFR1_EL1) >> 40) & 0xFULL) != 0)
+		asm volatile("msr s3_4_c1_c2_2, %0\n\tisb" :: "r"(hcrx) : "memory");
+
+	/* Match Linux init_el2_state architectural reset defaults for VHE EL2 */
+	asm volatile("msr cntvoff_el2, xzr" ::: "memory");
+	asm volatile("msr cnthctl_el2, %0" :: "r"(3ULL << 10) : "memory");
+	asm volatile("msr hstr_el2, xzr" ::: "memory");
+	asm volatile("msr vpidr_el2, %0" :: "r"(mrs(MIDR_EL1)) : "memory");
+	asm volatile("msr vmpidr_el2, %0" :: "r"(mpidr) : "memory");
+
+	asm volatile("msr mair_el1, %0" :: "r"(mair) : "memory");
+	asm volatile("msr ttbr1_el1, %0" :: "r"(kroot) : "memory");
+	asm volatile("msr ttbr0_el1, %0" :: "r"(mon_ttbr0) : "memory");
+	asm volatile("msr tcr_el1, %0\n\tisb" :: "r"(mon_tcr) : "memory");
+
+	/*
+	 * Enable SPRR first, then program SPRR_UMASK0 / SPRR_PERM_EL0 /
+	 * SPRR_PERM_EL1, then lock all SPRR_CONFIG_EL1 bits (matching Linux
+	 * apple_sprr_init and Aura mmu_init_sprr).
+	 */
+	asm volatile("msr s3_6_c15_c1_0, %0\n\tisb"
+		     :: "r"((u64)GL2_SPRR_CONFIG_EN) : "memory");
+	asm volatile("msr s3_6_c15_c3_0, %0\n\tisb" :: "r"(sprr_umask0) : "memory");
+	asm volatile("msr s3_6_c15_c1_5, %0\n\tisb" :: "r"(sprr_el0) : "memory");
+	asm volatile("msr s3_6_c15_c1_6, %0\n\tisb" :: "r"(sprr_el1) : "memory");
+	asm volatile("msr s3_6_c15_c1_0, %0\n\tisb"
+		     :: "r"((u64)GL2_SPRR_CONFIG_ALL_LOCK_MASK) : "memory");
+
+	/*
+	 * Keep GXF disabled until the MMU is enabled in the trampoline so the
+	 * EL2 write to SCTLR_EL1 does not trap. Do NOT touch VBAR_GL1 or
+	 * GXF_ABORT_EL1 from normal EL2 (VBAR_GL1 traps outside GL2); the
+	 * trampoline sets GXF_CONFIG_EL1=EN and GXF_ENTER_EL1=reset_v right
+	 * before genter, and gl2_ftpm_reset_entry installs VBAR_GL1/GXF_ABORT
+	 * immediately inside GL2.
+	 */
+	asm volatile("msr s3_6_c15_c1_2, xzr\n\tisb" ::: "memory");
+
+	/* Clear any stale local TLB entries before enabling MMU */
+	sysop("tlbi alle2");
+	sysop("dsb nsh");
+	sysop("isb");
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot,
+				     GL2_PT_RESET_ST_TRAMPOLINE, mpidr);
+
+	/* Turn MMU on in the 16 KiB identity-mapped trampoline, enable GXF, and GENTER */
+	gl2_ptmon_reset_trampoline((u64)cpu_slot, sctlr, mon_va + GL2_FTPM_RESET_OFF);
+}
+
+static void gl2_pt_get_dram_bounds(u64 *base_out, u64 *size_out)
+{
+	u64 dram_base = 0, dram_size = 0;
+	int anode = adt_path_offset(adt, "/chosen");
+
+	if (anode >= 0) {
+		if (ADT_GETPROP(adt, anode, "dram-base", &dram_base) < 0)
+			dram_base = 0;
+		if (ADT_GETPROP(adt, anode, "dram-size", &dram_size) < 0)
+			dram_size = 0;
+	}
+	if (!dram_base)
+		dram_base = cur_boot_args.phys_base;
+	if (!dram_size)
+		dram_size = mem_size_actual ? mem_size_actual : cur_boot_args.mem_size;
+
+	u64 lo = ALIGN_DOWN(dram_base, GL2_PT_PAGE_SIZE);
+	u64 hi = ALIGN_UP(dram_base + dram_size, GL2_PT_PAGE_SIZE);
+	u64 usable_lo = ALIGN_DOWN(cur_boot_args.phys_base, GL2_PT_PAGE_SIZE);
+	u64 usable_hi = ALIGN_UP(cur_boot_args.phys_base + cur_boot_args.mem_size,
+				 GL2_PT_PAGE_SIZE);
+
+	if (usable_lo < lo)
+		lo = usable_lo;
+	if (usable_hi > hi)
+		hi = usable_hi;
+
+	*base_out = lo;
+	*size_out = hi - lo;
+}
+
+static void gl2_pt_mark_range_clamped(struct gl2_pt_state *pt, u64 pa, u64 size)
+{
+	if (!size || pa > UINT64_MAX - size)
+		return;
+
+	u64 start = ALIGN_DOWN(pa, GL2_PT_PAGE_SIZE);
+	u64 end = ALIGN_UP(pa + size, GL2_PT_PAGE_SIZE);
+	u64 ram_lo = pt->boot.ram_base;
+	u64 ram_hi = ram_lo + pt->boot.ram_size;
+
+	if (start < ram_lo)
+		start = ram_lo;
+	if (end > ram_hi)
+		end = ram_hi;
+	if (end > start)
+		gl2_pt_mark_monitor_range(pt, start, end - start);
+}
+
+static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
+			     u64 aux_pa, u64 aux_size, u32 mode, u64 usable_end)
+{
+	/*
+	 * Aura's malloc panics on exhaustion. Borrow the unused heap tail
+	 * after the page-aligned tables instead. gl2_pt_publish_dt_tx() and
+	 * libfdt allocate nothing and retain no references to this buffer.
+	 */
+	u64 start = heapblock_high_water();
+	if (fdt_bufsize <= 0 || start >= usable_end || (u64)fdt_bufsize > usable_end - start)
+		return -1;
+
+	void *scratch = heapblock_alloc(0);
+	u64 dt_mpidrs[GL2_PT_MAX_CPUS];
+	size_t n_dt_cpus = 0;
+	int rc = gl2_pt_publish_dt_tx(fdt, scratch, fdt_bufsize, mon_pa,
+				      aux_pa, aux_size, mode,
+				      dt_mpidrs, GL2_PT_MAX_CPUS, &n_dt_cpus);
+	if (rc != 0)
+		return -1;
+
+	gl2_ptmon_cpu_map_build(gl2_ptmon_cpu_mpidr, GL2_PT_MAX_CPUS,
+				mrs(MPIDR_EL1), dt_mpidrs, n_dt_cpus);
+	return 0;
+}
+
+static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
+			       struct gl2_pt_diag_view *diag,
+			       u64 carveout_pa,
+			       void *fdt, int fdt_bufsize, u64 tramp_pa,
+			       enum aura_ptmon_mode req_mode)
+{
+	gl2_ptmon_carveout_shared = 0;
+	gl2_ptmon_handoff_done = 0;
+	gl2_ptmon_boot_reset_active = 0;
+	gl2_ptmon_secondary_reset_active = 0;
+
+	bool regs_only = (req_mode == AURA_PTMON_REGS);
+	u32 abi_mode = regs_only ? GL2_PT_MODE_REGS : GL2_PT_MODE_FULL;
+
+	u64 dram_base = 0, dram_size = 0;
+	gl2_pt_get_dram_bounds(&dram_base, &dram_size);
+
+	u64 ft_size = regs_only ? 0ULL : gl2_pt_frame_table_bytes(dram_size);
+	u64 mon_ttbr0_size = gl2_pt_mon_ttbr0_bytes(dram_base, dram_size, ft_size,
+						    tramp_pa != 0);
+	u64 total_size = ft_size + mon_ttbr0_size;
+
+	if ((!regs_only && !ft_size) || !mon_ttbr0_size || total_size < ft_size) {
+		printf("GL2-PTMon: bad RAM geometry 0x%lx +0x%lx\n", dram_base, dram_size);
+		goto fail;
+	}
+
+	/* Place frame table + mon_ttbr0 in regular RAM outside the CTXR exec window */
+	u64 ctxr_base = 0, ctxr_size = 0;
+	if (ctxr_exec_window(&ctxr_base, &ctxr_size)) {
+		u64 ctxr_end = ALIGN_UP(ctxr_base + ctxr_size, GL2_PT_PAGE_SIZE);
+		if (heapblock_high_water() < ctxr_end && !heapblock_raise_base(ctxr_end)) {
+			printf("GL2-PTMon: cannot place tables above exec window\n");
+			goto fail;
+		}
+	}
+
+	u64 alloc_start = ALIGN_UP(heapblock_high_water(), GL2_PT_PAGE_SIZE);
+	u64 usable_end = cur_boot_args.phys_base + cur_boot_args.mem_size;
+	u64 hlim = heapblock_limit();
+	if (hlim && hlim < usable_end)
+		usable_end = hlim;
+	if (alloc_start >= usable_end || total_size > usable_end - alloc_start) {
+		printf("GL2-PTMon: OOM for tables (%lu KiB)\n", (unsigned long)(total_size >> 10));
+		goto fail;
+	}
+
+	u8 *region = heapblock_alloc_aligned(total_size, GL2_PT_PAGE_SIZE);
+	u64 aux_pa = (u64)(uintptr_t)region;
+	u64 ft_pa = regs_only ? 0ULL : aux_pa;
+	u64 mon_ttbr0_pa = aux_pa + ft_size;
+
+	if (!regs_only) {
+		/* Zero frame table: all RAM frames start as GL2_PT_FRAME_ORDINARY */
+		memset(region, 0, ft_size);
+	}
+
+	int rc = gl2_pt_build_mon_ttbr0(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
+					dram_base, dram_size, ft_pa, ft_size,
+					GL2_PT_MON_PHYS_VA_BASE,
+					regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE,
+					tramp_pa);
+	if (rc != GL2_PT_OK) {
+		printf("GL2-PTMon: mon_ttbr0 build failed (%d)\n", rc);
+		goto fail;
+	}
+
+	struct gl2_pt_boot_info boot;
+	memset(&boot, 0, sizeof(boot));
+	boot.ram_base = dram_base;
+	boot.ram_size = dram_size;
+	boot.carveout_pa = carveout_pa;
+	boot.carveout_size = GL2_FTPM_TOTAL_SIZE;
+	boot.frame_table_pa = ft_pa;
+	boot.frame_table_size = ft_size;
+	boot.frame_count = dram_size >> GL2_PT_PAGE_SHIFT;
+	boot.user_root_level = 0;
+	boot.kernel_root_level = 0;
+	boot.mon_ttbr0_pa = mon_ttbr0_pa;
+	boot.mon_ttbr0_size = mon_ttbr0_size;
+	boot.mon_phys_va_base = GL2_PT_MON_PHYS_VA_BASE;
+	boot.mon_ft_va_base = regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE;
+	boot.mon_asid = 0xFFFFU;
+	boot.mode = abi_mode;
+
+	if (gl2_pt_init_boot(pt, &boot) != GL2_PT_OK)
+		goto fail;
+
+	if (!regs_only) {
+		/* Temporarily point frame_table_va at identity-mapped ft_pa while marking frames */
+		pt->frame_table_va = (uintptr_t)ft_pa;
+
+		/* 1. Monitor 336 KiB carveout (CODE, STATE, RO_VIEW, STACKS; MAILBOX stays ORDINARY) */
+		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
+		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STATE_OFF, GL2_FTPM_STATE_SIZE);
+		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_RO_OFF, GL2_FTPM_RO_SIZE);
+		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STACKS_OFF, GL2_FTPM_STACKS_SIZE);
+
+		/* 2. Frame table + monitor-owned TTBR0 table pages */
+		gl2_pt_mark_range_clamped(pt, ft_pa, total_size);
+
+		/* 3. Bootloader resident image (vectors, reset code, .bss.smp_shared, spin_table, s2r_mailbox) */
+		gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)_base,
+					  (u64)(uintptr_t)_end - (u64)(uintptr_t)_base);
+
+		/* 4. Locked-RVBAR relay page and relocated old vector page */
+		u64 relay = smp_rvbar_relay();
+		if (relay)
+			gl2_pt_mark_range_clamped(pt, ALIGN_DOWN(relay, GL2_PT_PAGE_SIZE),
+						  GL2_PT_PAGE_SIZE);
+		if (relocated_from)
+			gl2_pt_mark_range_clamped(pt, ALIGN_DOWN(relocated_from, GL2_PT_PAGE_SIZE),
+						  GL2_PT_PAGE_SIZE);
+
+		/* 5. Out-of-image secondary CPU stacks / spin-table block */
+		u64 smp_blk = 0, smp_blk_sz = 0;
+		if (smp_secondary_block(&smp_blk, &smp_blk_sz))
+			gl2_pt_mark_range_clamped(pt, smp_blk, smp_blk_sz);
+#ifdef SMP_HEAP_STACKS
+		for (int i = 0; i < SECONDARY_STACKS; i++) {
+			if (secondary_stacks[i])
+				gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)secondary_stacks[i],
+							  SECONDARY_STACK_SIZE);
+		}
+#endif
+
+		/* Restore GL2 runtime monitor-TTBR0 virtual address for frame table */
+		pt->frame_table_va = (uintptr_t)GL2_PT_MON_FT_VA_BASE;
+	}
+
+	pt->phys_map_va_base = (uintptr_t)GL2_PT_MON_PHYS_VA_BASE;
+	gl2_pt_diag_init(diag, abi_mode);
+
+	if (gl2_pt_publish_dt(fdt, fdt_bufsize, carveout_pa, aux_pa, total_size, abi_mode,
+			      usable_end)) {
+		printf("GL2-PTMon: DT publish failed\n");
+		goto fail;
+	}
+
+	/*
+	 * Publish MPIDR->slot map and page tables to PoC before making
+	 * gl2_ptmon_carveout_shared non-zero for waiting secondary CPUs.
+	 */
+	dc_cvac_range(region, total_size);
+	dc_cvac_range(gl2_ptmon_cpu_mpidr, sizeof(gl2_ptmon_cpu_mpidr));
+	sysop("dsb sy");
+	gl2_ptmon_carveout_shared = carveout_pa;
+	dc_cvac_range(&gl2_ptmon_carveout_shared, sizeof(gl2_ptmon_carveout_shared));
+	sysop("dsb sy");
+	/* Wake any secondary CPU already parked in smp_secondary_entry() WFE loop */
+	sysop("sev");
+
+	printf("GL2-PTMon: %s (RAM 0x%lx +0x%lx, FT %lu KiB, ttbr0 0x%lx %lu KiB)\n",
+	       regs_only ? "regs" : "full", dram_base, dram_size,
+	       (unsigned long)(ft_size >> 10), mon_ttbr0_pa,
+	       (unsigned long)(mon_ttbr0_size >> 10));
+	return true;
+
+fail:
+	memset(pt, 0, sizeof(*pt));
+	memset(diag, 0, sizeof(*diag));
+	gl2_ptmon_carveout_shared = 0;
+	gl2_ptmon_handoff_done = 0;
+	gl2_ptmon_boot_reset_active = 0;
+	gl2_ptmon_secondary_reset_active = 0;
+	for (size_t i = 0; i < GL2_PT_MAX_CPUS; i++)
+		gl2_ptmon_cpu_mpidr[i] = GL2_PTMON_MPIDR_INVALID;
+	dc_cvac_range(gl2_ptmon_cpu_mpidr, sizeof(gl2_ptmon_cpu_mpidr));
+	return false;
+}
+#endif /* GL2_PTMON */
+
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 {
 	if (!cpu_supports_gl2_ftpm())
 		return 0;
 
-	size_t blob_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
-	if (blob_size == 0 || blob_size > GL2_FTPM_CODE_SIZE) {
-		printf("GL2-fTPM: invalid resident blob size %zu\n", blob_size);
+	size_t gz_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
+	if (gz_size == 0 || gz_size > GL2_FTPM_CODE_SIZE) {
+		printf("GL2-fTPM: invalid compressed resident blob size %zu\n", gz_size);
 		return -1;
 	}
 
@@ -383,7 +953,6 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	}
 
 	memset(base, 0, GL2_FTPM_TOTAL_SIZE);
-	memcpy(base + GL2_FTPM_CODE_OFF, gl2_ftpm_blob_start, blob_size);
 
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
@@ -402,12 +971,81 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		return -1;
 	}
 
-	/* PCR 0: Aura resident GL2 fTPM code + Aura build version */
+	bool use_ptmon = false;
+	const char *mode_desc = NULL;
+	const char *fallback_desc = NULL;
+	size_t blob_size = 0;
+
+#ifdef GL2_PTMON
+	if (aura_ptmon_cmdline_invalid())
+		printf("GL2-PTMon: unknown aura-ptmon command-line value, treating as off\n");
+
+	enum aura_ptmon_mode req_mode = aura_ptmon_mode();
+	bool ptmon_req = (req_mode != AURA_PTMON_OFF);
+	if (req_mode == AURA_PTMON_REGS)
+		mode_desc = "aura:gl2-ptmon-mode:regs";
+	else if (req_mode == AURA_PTMON_FULL)
+		mode_desc = "aura:gl2-ptmon-mode:full";
+
+	size_t ptmon_len = (size_t)(gl2_ptmon_blob_end - gl2_ptmon_blob_start);
+	enum gl2_ptmon_blob_choice choice = gl2_ptmon_stage_and_verify(
+		ptmon_req,
+		ptmon_req && smp_all_rvbars_locked(),
+		base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE,
+		gl2_ptmon_blob_start, ptmon_len,
+		gl2_ptmon_blob_sha256, GL2_PTMON_BLOB_SIZE, NULL);
+
+	if (choice == GL2_PTMON_BLOB_PTMON) {
+		struct gl2_pt_state *pt = (struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
+		struct gl2_pt_diag_view *diag =
+			(struct gl2_pt_diag_view *)(base + GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF);
+		u64 tramp_pa = ALIGN_DOWN((u64)(uintptr_t)gl2_ptmon_reset_trampoline,
+					  GL2_PT_PAGE_SIZE);
+
+		if (gl2_pt_loader_init(pt, diag, phys, fdt, fdt_bufsize, tramp_pa, req_mode)) {
+			/* Verified bytes are already staged in CODE; no second copy. */
+			blob_size = GL2_PTMON_BLOB_SIZE;
+			use_ptmon = true;
+		} else {
+			gl2_ptmon_wipe_code(base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
+			fallback_desc = "aura:gl2-ptmon-fallback:init";
+		}
+	} else if (choice == GL2_PTMON_BLOB_FALLBACK_RVBAR) {
+		printf("GL2-PTMon: refused (RVBAR unlocked); using fTPM-only monitor\n");
+		fallback_desc = gl2_ptmon_fallback_event_desc(choice);
+	} else if (choice == GL2_PTMON_BLOB_FALLBACK_HASH) {
+		printf("GL2-PTMon: non-vital blob hash mismatch; using fTPM-only monitor\n");
+		fallback_desc = gl2_ptmon_fallback_event_desc(choice);
+	}
+#endif
+
+	if (!use_ptmon) {
+		unsigned int dec_size = GL2_FTPM_CODE_SIZE;
+		unsigned int src_len = (unsigned int)gz_size;
+
+		if (tinf_gzip_uncompress(base + GL2_FTPM_CODE_OFF, &dec_size,
+					 gl2_ftpm_blob_start, &src_len) != TINF_OK ||
+		    dec_size == 0 || dec_size > GL2_FTPM_CODE_SIZE) {
+			printf("GL2-fTPM: failed to decompress resident blob\n");
+			memset(st, 0, sizeof(*st));
+			return -1;
+		}
+		blob_size = dec_size;
+	}
+
+	/* PCR 0: Aura resident GL2 monitor code + Aura build version */
 	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
-			     gl2_ftpm_blob_start, blob_size, "aura:gl2-ftpm-code");
+			     base + GL2_FTPM_CODE_OFF, blob_size,
+			     use_ptmon ? "aura:gl2-ptmon-code" : "aura:gl2-ftpm-code");
 	if (aura_version && aura_version[0])
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
 				     aura_version, strlen(aura_version), "aura:version");
+	if (mode_desc)
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+				     mode_desc, strlen(mode_desc), mode_desc);
+	if (fallback_desc)
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+				     fallback_desc, strlen(fallback_desc), fallback_desc);
 
 	/* PCR 1: Final packed FDT handed to next stage */
 	gl2_ftpm_boot_extend(st, ro, 1, GL2_FTPM_EV_LINUX_FDT,

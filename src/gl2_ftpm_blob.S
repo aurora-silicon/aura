@@ -4,5 +4,5 @@
 .globl gl2_ftpm_blob_start
 .globl gl2_ftpm_blob_end
 gl2_ftpm_blob_start:
-	.incbin "build/gl2_ftpm_blob.bin"
+	.incbin "build/gl2_ftpm_blob.bin.gz"
 gl2_ftpm_blob_end:

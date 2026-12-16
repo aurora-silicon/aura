@@ -28,6 +28,8 @@
 #define GL2_FTPM_CODE_SIZE	_GL2_U(0x10000)
 #define GL2_FTPM_STATE_OFF	_GL2_U(0x10000)
 #define GL2_FTPM_STATE_SIZE	_GL2_U(0x10000)
+#define GL2_PT_STATE_SUBOFF	_GL2_U(0x02800) /* sub-offset inside STATE for page-table monitor */
+#define GL2_PT_STATE_OFF	(GL2_FTPM_STATE_OFF + GL2_PT_STATE_SUBOFF)
 #define GL2_FTPM_RO_OFF		_GL2_U(0x20000)
 #define GL2_FTPM_RO_SIZE	_GL2_U(0x10000)
 #define GL2_FTPM_MBOX_OFF	_GL2_U(0x30000)
@@ -37,12 +39,14 @@
 #define GL2_FTPM_TOTAL_SIZE	_GL2_U(0x54000)
 
 #define GL2_FTPM_MAX_CPUS	_GL2_U(32)
-#define GL2_FTPM_CPU_STACK_SIZE	_GL2_U(0x1000) /* 4 KiB per CPU, 32 * 4 KiB = 128 KiB */
+#define GL2_FTPM_CPU_STACK_SHIFT _GL2_U(12)
+#define GL2_FTPM_CPU_STACK_SIZE	(_GL2_U(1) << GL2_FTPM_CPU_STACK_SHIFT)
 
 /* Fixed entry points inside CODE (offsets from CODE base) */
 #define GL2_FTPM_SETUP_OFF	_GL2_U(0x0000)
 #define GL2_FTPM_ENTRY_OFF	_GL2_U(0x0100)
 #define GL2_FTPM_ABORT_OFF	_GL2_U(0x0200)
+#define GL2_FTPM_RESET_OFF	_GL2_U(0x0500)
 #define GL2_FTPM_VECTORS_OFF	_GL2_U(0x0800)
 
 /* Magics */
@@ -61,7 +65,8 @@
 #define GL2_FTPM_MAX_TPM_BUF	4096U
 #define GL2_FTPM_MAX_SEAL_LEN	1024U
 
-/* Fixed genter opcodes passed in x0 */
+/* Fixed genter opcodes passed in x0 (0x0000..0x00FF reserved for fTPM;
+ * 0x0100..0x01FF reserved for page-table monitor, see gl2_ptmon_abi.h) */
 #define GL2_FTPM_OP_PING	0ULL
 #define GL2_FTPM_OP_SUBMIT_TPM2	1ULL /* x1 = cmd_len */
 #define GL2_FTPM_OP_INFO	2ULL
@@ -130,6 +135,24 @@ struct gl2_ftpm_mailbox {
 	uint8_t cmd_buf[GL2_FTPM_MAX_TPM_BUF];
 	uint8_t resp_buf[GL2_FTPM_MAX_TPM_BUF];
 };
+
+/* Both resident blobs and the loader must agree on the entire v1 window. */
+_Static_assert(GL2_FTPM_CODE_OFF == 0 &&
+	       GL2_FTPM_CODE_OFF + GL2_FTPM_CODE_SIZE == GL2_FTPM_STATE_OFF &&
+	       GL2_FTPM_STATE_OFF + GL2_FTPM_STATE_SIZE == GL2_FTPM_RO_OFF &&
+	       GL2_FTPM_RO_OFF + GL2_FTPM_RO_SIZE == GL2_FTPM_MBOX_OFF &&
+	       GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE == GL2_FTPM_STACKS_OFF &&
+	       GL2_FTPM_STACKS_OFF + GL2_FTPM_STACKS_SIZE == GL2_FTPM_TOTAL_SIZE,
+	       "GL2 carveout regions must be contiguous");
+_Static_assert(GL2_FTPM_MAX_CPUS * GL2_FTPM_CPU_STACK_SIZE == GL2_FTPM_STACKS_SIZE &&
+	       GL2_FTPM_STACKS_OFF % GL2_FTPM_CPU_STACK_SIZE == 0,
+	       "GL2 stack slots must be aligned and fill STACKS");
+_Static_assert(sizeof(struct gl2_ftpm_state) <= GL2_PT_STATE_SUBOFF,
+	       "fTPM state overlaps page-table monitor state");
+_Static_assert(sizeof(struct gl2_ftpm_ro_view) <= GL2_FTPM_RO_SIZE,
+	       "fTPM view exceeds RO_VIEW");
+_Static_assert(sizeof(struct gl2_ftpm_mailbox) <= GL2_FTPM_MBOX_SIZE,
+	       "fTPM mailbox exceeds MAILBOX");
 
 struct gl2_ftpm_quote {
 	uint32_t magic;

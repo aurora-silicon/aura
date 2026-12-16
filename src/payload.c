@@ -323,6 +323,9 @@ static const char *const config_names[] = {
 #ifdef SPTM_VIRT_ESP
     "macos=",
 #endif
+#ifdef GL2_PTMON
+    "ptmon=",
+#endif
 };
 
 /* The start of a line of a variable m1n1 knows */
@@ -459,6 +462,11 @@ static bool check_var(u8 **p, size_t size)
 
         kboot_request_hibernate_layout(on);
         kboot_request_hibernate_resume_boot(on);
+#ifdef GL2_PTMON
+    } else if (IS_VAR("ptmon=")) {
+        if (!boot_options_set_ptmon_var(val))
+            printf("Payload: unknown ptmon=%s, treating as off\n", val);
+#endif
 #endif
     } else {
         printf("Unknown variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);

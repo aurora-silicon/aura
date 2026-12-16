@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "../build/build_cfg.h"
 #include "gxf.h"
 #include "cpu_regs.h"
 #include "exception.h"
@@ -256,3 +257,32 @@ _gxf_exc_unk:
     mov w0, '\n'
     bl debug_putc
     b reboot
+
+#ifdef GL2_PTMON
+/*
+ * 16 KiB-identity-mapped reset trampoline (mapped N:RX in mon_ttbr0 only).
+ * Entered with MMU off, GXF off (so the EL2 write to SCTLR_EL1 does not trap),
+ * SPRR_CONFIG_EL1 locked (EN|LOCK_CONFIG|LOCK_USER|LOCK_KERNEL), TTBR0_EL1 =
+ * mon_ttbr0, and TTBR1_EL1 = kernel_root_pa. Turns the MMU on, immediately
+ * enables GXF, points GXF_ENTER_EL1 at gl2_ftpm_reset_entry, and executes
+ * genter before any kernel instruction can run.
+ *   x0 = cpu_id
+ *   x1 = host_sctlr_el1 (MMU on)
+ *   x2 = mon_va + GL2_FTPM_RESET_OFF (GXF_ENTER_EL1 target)
+ */
+.balign 32
+.globl gl2_ptmon_reset_trampoline
+.type gl2_ptmon_reset_trampoline, @function
+gl2_ptmon_reset_trampoline:
+    msr sctlr_el1, x1
+    isb
+    mov x3, #1
+    msr s3_6_c15_c1_2, x3       /* GL2_GXF_CONFIG_EN */
+    isb
+    msr s3_6_c15_c8_1, x2       /* GXF_ENTER_EL1 = gl2_ftpm_reset_entry */
+    isb
+    genter
+1:
+    wfe
+    b 1b
+#endif

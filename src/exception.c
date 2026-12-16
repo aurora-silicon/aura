@@ -18,6 +18,7 @@
 #ifdef SPTM_VIRT
 #include "nv2.h"
 #endif
+#include "gl2_ftpm_loader.h"
 
 #define EL0_STACK_SIZE 0x4000
 
@@ -179,6 +180,9 @@ void exception_initialize(void)
      * from a system sleep returns to the OS that slept, which owns every interrupt source by
      * then: nothing may be taken here on the way back. */
     bool s2r = smp_s2r_published();
+#ifdef GL2_PTMON
+    s2r = s2r || gl2_ptmon_is_handoff_done();
+#endif
     if (is_boot_cpu() && chip_id != T8152 && !sptm_virt_guest_live && !s2r)
         msr(DAIF, 0 << 6); // Enable SError, IRQ and FIQ
     else if (s2r)
@@ -292,6 +296,14 @@ void exc_sync(u64 *regs)
     u64 spsr = in_gl ? mrs(SYS_IMP_APL_SPSR_GL1) : (el3 ? mrs(SPSR_EL3) : mrs(SPSR_EL1));
     u64 esr = in_gl ? mrs(SYS_IMP_APL_ESR_GL1) : (el3 ? mrs(ESR_EL3) : mrs(ESR_EL1));
     u64 elr = in_gl ? mrs(SYS_IMP_APL_ELR_GL1) : (el3 ? mrs(ELR_EL3) : mrs(ELR_EL1));
+
+#ifdef GL2_PTMON
+    if (gl2_ptmon_should_park_current_exc((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF)) {
+        u64 far = in_gl ? mrs(SYS_IMP_APL_FAR_GL1) :
+                          (el3 ? mrs(FAR_EL3) : (in_el2() ? mrs(FAR_EL2) : mrs(FAR_EL1)));
+        gl2_ptmon_secondary_exc_park(esr, elr, far, spsr, (u64)regs + 256, 0);
+    }
+#endif
 
     u32 elsp = spsr & SPSR_M_EL;
     u32 ec = (esr & ESR_EC) >> ESR_EC_SHIFT;
@@ -607,6 +619,15 @@ void exc_serr(u64 *regs)
 #ifdef SPTM_VIRT
     if (nv2_handle_async(regs, 3))
         return;
+#endif
+#ifdef GL2_PTMON
+    if (gl2_ptmon_should_park_current_exc((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF)) {
+        u64 esr = in_el2() ? mrs(ESR_EL2) : mrs(ESR_EL1);
+        u64 elr = in_el2() ? mrs(ELR_EL2) : mrs(ELR_EL1);
+        u64 far = in_el2() ? mrs(FAR_EL2) : mrs(FAR_EL1);
+        u64 spsr = in_el2() ? mrs(SPSR_EL2) : mrs(SPSR_EL1);
+        gl2_ptmon_secondary_exc_park(esr, elr, far, spsr, (u64)regs + 256, 1);
+    }
 #endif
 
     if (!(exc_guard & GUARD_SILENT))

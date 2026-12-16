@@ -16,6 +16,7 @@
 #include "exception.h"
 #include "fb.h"
 #include "firmware.h"
+#include "gl2_ftpm_loader.h"
 #include "gxf.h"
 #include "heapblock.h"
 #include "j873.h"
@@ -595,6 +596,7 @@ next_stage:
     stage1_log_flush();
 #endif
 
+    gl2_ptmon_mark_handoff();
     next_stage.entry(next_stage.args[0], next_stage.args[1], next_stage.args[2], next_stage.args[3],
                      next_stage.args[4]);
 

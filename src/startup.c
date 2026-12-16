@@ -8,6 +8,7 @@
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "firmware.h"
+#include "gl2_ftpm_loader.h"
 #include "midr.h"
 #include "smp.h"
 #include "sptm_virt.h"
@@ -223,6 +224,9 @@ void _start_c(void *boot_args, void *base)
                               : cur_boot_args.revision == 2 ? CMDLINE_LENGTH_RV2
                                                             : CMDLINE_LENGTH_RV3;
     boot_options_init(cur_boot_args.rv3.cmdline, command_capacity);
+#ifdef GL2_PTMON
+    boot_options_init_ptmon(cur_boot_args.rv3.cmdline, command_capacity);
+#endif
 #ifdef ESP_STAGE2
     boot_options_set_stage1(false);
 #endif
@@ -311,7 +315,12 @@ void _cpu_reset_c(void *stack)
      * so secondaries stay off the console. Once the S2R mailbox is out, the OS owns
      * the UART and the display, so the boot CPU stays quiet too.
      */
-    bool quiet = !is_boot_cpu() || smp_s2r_published();
+#ifdef GL2_PTMON
+    if (is_boot_cpu() && gl2_ptmon_is_handoff_done())
+        gl2_ptmon_enter_boot_reset();
+#endif
+
+    bool quiet = !is_boot_cpu() || smp_s2r_published() || gl2_ptmon_is_handoff_done();
     if (!quiet) {
         uart_puts("RVBAR entry on primary CPU");
 
@@ -331,7 +340,7 @@ void _cpu_reset_c(void *stack)
 
     if (!is_boot_cpu())
         smp_secondary_entry();
-    else if (smp_s2r_published())
+    else if (smp_s2r_published() || gl2_ptmon_is_enabled())
         smp_s2r_return_to_os();
     else
         aura_main();
