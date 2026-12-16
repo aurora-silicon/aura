@@ -8,6 +8,7 @@
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "firmware.h"
+#include "gl2_ftpm_loader.h"
 #include "midr.h"
 #include "smp.h"
 #include "sptm_virt.h"
@@ -331,7 +332,7 @@ void _cpu_reset_c(void *stack)
 
     if (!is_boot_cpu())
         smp_secondary_entry();
-    else if (smp_s2r_published())
+    else if (smp_s2r_published() || gl2_ptmon_is_enabled())
         smp_s2r_return_to_os();
     else
         aura_main();

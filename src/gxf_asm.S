@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "../build/build_cfg.h"
 #include "gxf.h"
 #include "cpu_regs.h"
 #include "exception.h"
@@ -256,3 +257,24 @@ _gxf_exc_unk:
     mov w0, '\n'
     bl debug_putc
     b reboot
+
+#ifdef GL2_PTMON
+/*
+ * 16 KiB-identity-mapped reset trampoline (mapped N:RX in mon_ttbr0 only).
+ * Entered with MMU off, SPRR_CONFIG_EL1 locked (EN|LOCK_CONFIG|LOCK_USER|LOCK_KERNEL),
+ * GXF_CONFIG_EL1 = EN, TTBR0_EL1 = mon_ttbr0, TTBR1_EL1 = kernel_root_pa,
+ * GXF_ENTER_EL1 = monitor_va_base + GL2_FTPM_RESET_OFF.
+ *   x0 = cpu_id
+ *   x1 = host_sctlr_el1 (MMU on)
+ */
+.balign 32
+.globl gl2_ptmon_reset_trampoline
+.type gl2_ptmon_reset_trampoline, @function
+gl2_ptmon_reset_trampoline:
+    msr sctlr_el1, x1
+    isb
+    genter
+1:
+    wfe
+    b 1b
+#endif

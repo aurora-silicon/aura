@@ -386,6 +386,8 @@ static void gl2_pt_loader_init_stub(struct gl2_pt_state *pt, u64 carveout_pa)
 }
 
 #ifdef GL2_PTMON
+extern void gl2_ptmon_reset_trampoline(u64 cpu_id, u64 host_sctlr) __attribute__((noreturn));
+
 /*
  * Physical base of the active 336 KiB monitor carveout when page-table
  * monitoring is enabled at boot. Lives in .bss.smp_shared (mapped uncached
@@ -401,6 +403,96 @@ bool gl2_ptmon_is_enabled(void)
 u64 gl2_ptmon_carveout_pa(void)
 {
 	return gl2_ptmon_carveout_shared;
+}
+
+/*
+ * Locked-RVBAR reset-path entry for secondary CPU start and deep-sleep wake.
+ * Waits in monitor-owned RAM for the armed kernel's GL2_PT_OP_SET_CPU_START
+ * request, locks SPRR (EN|LOCK_CONFIG|LOCK_USER_PERM|LOCK_KERNEL_PERM), loads
+ * mon_ttbr0 + kernel_root_pa, enables GXF, and enters gl2_ftpm_reset_entry
+ * via the 16 KiB identity-mapped trampoline before any kernel instruction runs.
+ */
+void gl2_ptmon_reset_wait_and_enter(int cpu_id, bool is_wake)
+{
+	msr(DAIF, 0xf << 6);
+
+	if (mmu_active())
+		mmu_disable();
+
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	if (!carveout_pa || cpu_id < 0 || cpu_id >= (int)GL2_PT_MAX_CPUS)
+		reboot();
+
+	volatile const struct gl2_pt_state *pt =
+		(volatile const struct gl2_pt_state *)(uintptr_t)(carveout_pa + GL2_PT_STATE_OFF);
+
+	for (;;) {
+		sysop("dmb ld");
+		u32 magic = pt->magic;
+		u32 active = pt->active;
+		u32 base_ok = pt->host_baseline_captured;
+		u64 mon_va = pt->monitor_va_base;
+		u8 req_ok = pt->cpus[cpu_id].start_req_valid;
+
+		if (magic != GL2_PT_STATE_MAGIC)
+			reboot();
+		if (is_wake && (!active || !base_ok || !mon_va || !req_ok))
+			reboot();
+		if (active && base_ok && mon_va && req_ok)
+			break;
+		sysop("wfe");
+	}
+
+	sysop("dmb ld");
+	u64 mon_va = pt->monitor_va_base;
+	u64 kroot = pt->kernel_root_pa;
+	u64 mon_ttbr0 = pt->mon_ttbr0;
+	u64 mon_tcr = (pt->host_tcr_el1 & ~pt->mon_tcr_clr) | pt->mon_tcr_set;
+	u64 mair = pt->host_mair_el1;
+	u64 hcr = pt->host_hcr_el2;
+	u64 hcrx = pt->host_hcrx_el2;
+	u64 sctlr = pt->host_sctlr_el1;
+	u64 sprr_el1 = pt->sprr_perm_el1;
+	u64 sprr_el0 = pt->host_sprr_perm_el0;
+
+	if (!kroot || !mon_ttbr0)
+		reboot();
+
+	/* Install VHE host control + monitor TTBR0 + kernel TTBR1 before MMU on */
+	asm volatile("msr vttbr_el2, xzr" ::: "memory");
+	asm volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr) : "memory");
+	if (((mrs(ID_AA64MMFR1_EL1) >> 40) & 0xFULL) != 0)
+		asm volatile("msr s3_4_c1_c2_2, %0\n\tisb" :: "r"(hcrx) : "memory");
+
+	asm volatile("msr mair_el1, %0" :: "r"(mair) : "memory");
+	asm volatile("msr ttbr1_el1, %0" :: "r"(kroot) : "memory");
+	asm volatile("msr ttbr0_el1, %0" :: "r"(mon_ttbr0) : "memory");
+	asm volatile("msr tcr_el1, %0\n\tisb" :: "r"(mon_tcr) : "memory");
+
+	/* Program and permanently lock SPRR (EN|LOCK_CONFIG|LOCK_USER|LOCK_KERNEL) */
+	asm volatile("msr s3_6_c15_c1_5, %0" :: "r"(sprr_el0) : "memory");
+	asm volatile("msr s3_6_c15_c1_6, %0" :: "r"(sprr_el1) : "memory");
+	asm volatile("msr s3_6_c15_c1_0, %0\n\tisb"
+		     :: "r"((u64)GL2_SPRR_CONFIG_ALL_LOCK_MASK) : "memory");
+
+	/* Point GXF_ENTER_EL1 at the one-shot reset entry and enable GXF */
+	u64 vbar = mon_va + GL2_FTPM_VECTORS_OFF;
+	u64 abort_v = mon_va + GL2_FTPM_ABORT_OFF;
+	u64 reset_v = mon_va + GL2_FTPM_RESET_OFF;
+
+	asm volatile("msr s3_6_c15_c10_2, %0" :: "r"(vbar) : "memory");
+	asm volatile("msr s3_6_c15_c8_2, %0"  :: "r"(abort_v) : "memory");
+	asm volatile("msr s3_6_c15_c8_1, %0"  :: "r"(reset_v) : "memory");
+	asm volatile("msr s3_6_c15_c1_2, %0\n\tisb"
+		     :: "r"((u64)GL2_GXF_CONFIG_EN) : "memory");
+
+	/* Clear any stale local TLB entries before enabling MMU */
+	sysop("tlbi alle2");
+	sysop("dsb nsh");
+	sysop("isb");
+
+	/* Turn MMU on in the 16 KiB identity-mapped trampoline and GENTER into GL2 */
+	gl2_ptmon_reset_trampoline((u64)cpu_id, sctlr);
 }
 
 static void gl2_pt_get_dram_bounds(u64 *base_out, u64 *size_out)
@@ -693,6 +785,8 @@ static void gl2_pt_loader_init(struct gl2_pt_state *pt, u64 carveout_pa,
 	dc_cvac_range(region, total_size);
 	dc_cvac_range(&gl2_ptmon_carveout_shared, sizeof(gl2_ptmon_carveout_shared));
 	sysop("dsb sy");
+	/* Wake any secondary CPU already parked in smp_secondary_entry() WFE loop */
+	sysop("sev");
 
 	printf("GL2-PTMon: enabled (RAM 0x%lx +0x%lx, FT 0x%lx %lu KiB, mon_ttbr0 0x%lx %lu KiB)\n",
 	       dram_base, dram_size, ft_pa, (unsigned long)(ft_size >> 10),
@@ -785,7 +879,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	}
 
 #ifdef GL2_PTMON
-	gl2_pt_loader_init(pt, phys, fdt, fdt_bufsize, 0);
+	gl2_pt_loader_init(pt, phys, fdt, fdt_bufsize,
+			   ALIGN_DOWN((u64)(uintptr_t)gl2_ptmon_reset_trampoline,
+				      GL2_PT_PAGE_SIZE));
 #else
 	gl2_pt_loader_init_stub(pt, phys);
 #endif

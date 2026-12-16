@@ -293,6 +293,108 @@ gl2_ftpm_abort:
 	GEXIT
 
 /*
+ * Offset 0x0500: Bootloader reset-vector GL2 entry for secondary CPU start
+ * and deep-sleep wake (never reachable from an armed kernel: GXF_ENTER_EL1
+ * is switched to GL2_FTPM_ENTRY_OFF and locked before GEXIT).
+ *
+ * Entered via genter from gl2_ptmon_reset_trampoline with:
+ *   x0 = cpu_id (0..GL2_FTPM_MAX_CPUS - 1)
+ *   MMU on (TTBR1 = kernel_root_pa, TTBR0 = mon_ttbr0), SPRR locked (all),
+ *   GXF_CONFIG_EL1 = EN.
+ */
+.org GL2_FTPM_RESET_OFF
+.globl gl2_ftpm_reset_entry
+gl2_ftpm_reset_entry:
+	cmp	x0, #GL2_FTPM_MAX_CPUS
+	b.hs	.Lreset_dead
+	mov	x20, x0
+	adrp	x19, gl2_ftpm_code_base
+
+	/* Set SP to top of this CPU's 4 KiB GL2 stack slot */
+	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	add	x10, x19, x10
+	add	x11, x20, #1
+	lsl	x11, x11, #12
+	add	sp, x10, x11
+
+	/* Register cpu_id in pt->setup_cpu_mask */
+	mov	w13, #1
+	lsl	w13, w13, w20
+	movz	x14, #(GL2_PT_STATE_OFF >> 16), lsl #16
+	movk	x14, #(GL2_PT_STATE_OFF & 0xffff)
+	add	x14, x19, x14
+	add	x14, x14, #GL2_PT_OFF_SETUP_CPU_MASK
+.Lreset_reg_loop:
+	ldaxr	w15, [x14]
+	orr	w15, w15, w13
+	stlxr	w12, w15, [x14]
+	cbnz	w12, .Lreset_reg_loop
+
+	/* Allocate 64-byte struct gl2_pt_cpu_start_req on stack and validate */
+	sub	sp, sp, #64
+	mov	x0, x19
+	mov	x1, x20
+	mov	x2, sp
+	bl	gl2_ftpm_reset_dispatch
+	cbnz	x0, .Lreset_dead
+
+	/* Install validated kernel start state, leave mon_ttbr0, GEXIT to entry_va */
+	ldp	x1, x2, [sp, #0]	/* kernel_root_pa, tcr_el1 */
+	ldp	x3, x4, [sp, #16]	/* mair_el1, sctlr_el1 */
+	ldp	x5, x6, [sp, #32]	/* vbar_el1, entry_va */
+	ldr	x0, [sp, #48]		/* context_arg -> x0 for kernel entry */
+	add	sp, sp, #64
+
+	msr	vttbr_el2, xzr
+	msr	ttbr0_el1, xzr
+	msr	ttbr1_el1, x1
+	msr	mair_el1, x3
+	msr	tcr_el1, x2
+	msr	vbar_el1, x5
+	msr	sctlr_el1, x4
+	msr	s3_6_c15_c10_6, x6	/* ELR_GL1 = req.entry_va */
+	mov	x9, #0x3c9		/* EL2h, DAIF masked */
+	msr	s3_6_c15_c10_3, x9	/* SPSR_GL1 */
+
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	mov	x6, xzr
+	mov	x7, xzr
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+	mov	x16, xzr
+	mov	x17, xzr
+	mov	x18, xzr
+	mov	x19, xzr
+	mov	x20, xzr
+	mov	x21, xzr
+	mov	x22, xzr
+	mov	x23, xzr
+	mov	x24, xzr
+	mov	x25, xzr
+	mov	x26, xzr
+	mov	x27, xzr
+	mov	x28, xzr
+	mov	x29, xzr
+	mov	x30, xzr
+	isb
+	GEXIT
+
+.Lreset_dead:
+	wfe
+	b	.Lreset_dead
+
+/*
  * Offset 0x0800: 2 KiB-aligned GL2 vector table for VBAR_GL1.
  */
 .org GL2_FTPM_VECTORS_OFF

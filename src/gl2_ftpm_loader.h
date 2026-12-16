@@ -10,6 +10,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel);
 #ifdef GL2_PTMON
 bool gl2_ptmon_is_enabled(void);
 u64 gl2_ptmon_carveout_pa(void);
+void gl2_ptmon_reset_wait_and_enter(int cpu_id, bool is_wake) __attribute__((noreturn));
 #else
 static inline bool gl2_ptmon_is_enabled(void)
 {

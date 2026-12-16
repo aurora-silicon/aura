@@ -21,6 +21,16 @@ _Static_assert(GL2_PT_STATE_SUBOFF + sizeof(struct gl2_pt_state) <= GL2_FTPM_STA
 	       "gl2_pt_state exceeds 64 KiB STATE region");
 _Static_assert(GL2_PT_MAX_CPUS == GL2_FTPM_MAX_CPUS,
 	       "GL2_PT_MAX_CPUS must match GL2_FTPM_MAX_CPUS");
+_Static_assert(sizeof(struct gl2_pt_cpu_start_req) == 64,
+	       "gl2_pt_cpu_start_req size mismatch with reset entry assembly");
+_Static_assert(offsetof(struct gl2_pt_cpu_start_req, kernel_root_pa) == 0 &&
+	       offsetof(struct gl2_pt_cpu_start_req, tcr_el1) == 8 &&
+	       offsetof(struct gl2_pt_cpu_start_req, mair_el1) == 16 &&
+	       offsetof(struct gl2_pt_cpu_start_req, sctlr_el1) == 24 &&
+	       offsetof(struct gl2_pt_cpu_start_req, vbar_el1) == 32 &&
+	       offsetof(struct gl2_pt_cpu_start_req, entry_va) == 40 &&
+	       offsetof(struct gl2_pt_cpu_start_req, context_arg) == 48,
+	       "gl2_pt_cpu_start_req field offsets mismatch with reset entry assembly");
 
 /* TPM 2.0 constants */
 #define TPM2_ST_NO_SESSIONS		0x8001U
@@ -1437,6 +1447,27 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 		res.rc = GL2_PT_ERR_NOSYS;
 		return res;
 	}
+}
+
+/*
+ * Called by gl2_ftpm_reset_entry (offset 0x0500) during locked-RVBAR secondary
+ * CPU start or deep-sleep wake. Verifies GL2 + VHE + full SPRR lock, validates
+ * the stored per-CPU start request via gl2_pt_cpu_reset_enter(), switches
+ * GXF_ENTER_EL1 to the normal opcode switchboard, and sets GXF_CONFIG_EL1
+ * bit 3 (lock) before returning to assembly for GEXIT into kernel text.
+ */
+int64_t gl2_ftpm_reset_dispatch(uintptr_t base, uint32_t cpu_id,
+				struct gl2_pt_cpu_start_req *req_out)
+{
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+	struct gl2_pt_state *pt = (struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
+
+	if (!(ftpm_gxf_status() & 1ULL) || !ftpm_vhe_enabled() || !ftpm_sprr_el0_locked())
+		return GL2_PT_ERR_PERM;
+	if (st->magic != GL2_FTPM_STATE_MAGIC)
+		return GL2_PT_ERR_IO;
+
+	return gl2_pt_cpu_reset_enter(pt, cpu_id, ftpm_arm_gxf_hw, (void *)base, req_out);
 }
 
 /*
