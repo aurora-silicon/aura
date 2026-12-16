@@ -265,6 +265,8 @@ int hv_tick_owner(void);
 u64 hv_host_counter(void);
 void hv_arm_tick(bool secondary);
 void hv_arm_wfi_wake(void);
+/* A guest WFI or CPU_SUSPEND: wait at EL2 on the unlocked fast path (hv_exc.c). */
+void hv_guest_idle_wait(void);
 
 /*
  * Scanlines converted per call from the guest's BGRA shadow into the panel's
