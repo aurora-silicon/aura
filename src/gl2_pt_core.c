@@ -4019,12 +4019,24 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	}
 
 	uint32_t root_level = pt->boot.user_root_level;
-	uint64_t align_mask = (granule == GL2_PT_GRANULE_4K) ? GL2_PT_4K_MASK :
-			      (granule == GL2_PT_GRANULE_64K) ? GL2_PT_64K_MASK :
-			      GL2_PT_PAGE_MASK;
+	bool regs_16k_l0 = gl2_pt_is_regs_mode(pt) &&
+			   granule == GL2_PT_GRANULE_16K &&
+			   t0sz == 16U;
+	uint64_t baddr_mask = regs_16k_l0 ? GL2_PTE_L0_16K_OA_MASK :
+			      (granule == GL2_PT_GRANULE_4K) ? GL2_PTE_4K_OA_MASK :
+			      (granule == GL2_PT_GRANULE_64K) ? GL2_PTE_64K_OA_MASK :
+			      GL2_PTE_OA_MASK;
 
 	if (gl2_pt_is_regs_mode(pt)) {
-		if ((root_pa & align_mask) != 0 || (root_pa & GL2_PTE_HIGH_OA_MASK) != 0)
+		/*
+		 * In REGS mode there is no frame table, so accept the
+		 * architecturally natural 16-byte alignment of a 2-entry 16 KiB
+		 * L0 root (T0SZ=16, e.g. Linux pgd_cache slab roots) while
+		 * rejecting any out-of-range high bits or sub-granule
+		 * misalignment for other geometries. FULL mode still requires
+		 * whole-frame roots.
+		 */
+		if ((root_pa & ~baddr_mask) != 0)
 			return GL2_PT_ERR_INVAL;
 		if (t0sz < 16U || t0sz > 48U)
 			return GL2_PT_ERR_ACCES;
@@ -4044,9 +4056,6 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 		}
 	}
 
-	uint64_t baddr_mask = (granule == GL2_PT_GRANULE_4K) ? GL2_PTE_4K_OA_MASK :
-			      (granule == GL2_PT_GRANULE_64K) ? GL2_PTE_64K_OA_MASK :
-			      GL2_PTE_OA_MASK;
 	uint64_t new_ttbr0;
 
 	if (pt->asid_in_ttbr1) {
@@ -4433,7 +4442,10 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint64_t armed_user_root = 0;
 
 	if (!(tcr & GL2_TCR_EPD0)) {
-		uint64_t ttbr0_pa = cur_regs->ttbr0_el1 & GL2_PTE_OA_MASK;
+		uint64_t ttbr0_mask = (gl2_pt_is_regs_mode(pt) &&
+				       (tcr & GL2_TCR_T0SZ_MASK) == 16ULL) ?
+				      GL2_PTE_L0_16K_OA_MASK : GL2_PTE_OA_MASK;
+		uint64_t ttbr0_pa = cur_regs->ttbr0_el1 & ttbr0_mask;
 
 		if (!gl2_pt_is_regs_mode(pt)) {
 			int rc = gl2_pt_pin_user_root(pt, ttbr0_pa);

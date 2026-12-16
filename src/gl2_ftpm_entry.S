@@ -207,6 +207,13 @@ gl2_ftpm_abort:
  * 2 KiB-aligned vector table).
  */
 .Lgl2_entry_body:
+	/*
+	 * Mask all asynchronous exceptions (D, A, I, F) immediately on GL2
+	 * entry so SError or Debug cannot interrupt the prologue/epilogue
+	 * outside GL2_FRAME_LIVE. GEXIT restores caller PSTATE from SPSR_GL1.
+	 */
+	msr	daifset, #0xf
+
 	stp	x29, x30, [sp, #-16]!
 	stp	x27, x28, [sp, #-16]!
 	stp	x25, x26, [sp, #-16]!
@@ -246,7 +253,26 @@ gl2_ftpm_abort:
 	orr	x14, x14, x13
 	cmp	x14, x27
 	b.eq	.Lmon_tcr_same
+	/*
+	 * Break-before-make when caller TCR_EL1 differs from mon_tcr:
+	 * disable TTBR0 walks (EPD0=1), install mon_ttbr0, install mon_tcr,
+	 * and flush local EL2&0 TLB if any non-EPD0 geometry bit changed.
+	 */
+	eor	x15, x14, x27
+	orr	x12, x27, #0x80
+	msr	tcr_el1, x12
+	isb
+	msr	ttbr0_el1, x11
+	isb
 	msr	tcr_el1, x14
+	isb
+	bic	x15, x15, #0x80
+	cbz	x15, .Lmon_ttbr0_skip
+	dsb	nsh
+	tlbi	alle2
+	dsb	nsh
+	isb
+	b	.Lmon_ttbr0_skip
 .Lmon_tcr_same:
 	msr	ttbr0_el1, x11
 	isb
@@ -279,7 +305,26 @@ gl2_ftpm_abort:
 	mrs	x12, tcr_el1
 	cmp	x12, x27
 	b.eq	.Lmon_tcr_restored
+	/*
+	 * Break-before-make restoring caller TCR_EL1 and TTBR0_EL1:
+	 * set EPD0=1, install caller TTBR0_EL1, install caller TCR_EL1,
+	 * and flush local EL2&0 TLB if TG0/T0SZ/A1 changed.
+	 */
+	eor	x15, x12, x27
+	orr	x13, x12, #0x80
+	msr	tcr_el1, x13
+	isb
+	msr	ttbr0_el1, x26
+	isb
 	msr	tcr_el1, x27
+	isb
+	bic	x15, x15, #0x80
+	cbz	x15, .Lmon_ttbr0_restored
+	dsb	nsh
+	tlbi	alle2
+	dsb	nsh
+	isb
+	b	.Lmon_ttbr0_restored
 .Lmon_tcr_restored:
 	msr	ttbr0_el1, x26
 .Lmon_ttbr0_restored:
