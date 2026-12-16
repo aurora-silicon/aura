@@ -4988,8 +4988,9 @@ static AURA_XTEXT int dt_set_gpu_t6050(void *dt)
                min(step, 1));
         return 0;
     }
-    printf("FDT: GPU: T6050 enabled, fw-text %#lx+%#lx, fw-data %#lx+%#lx\n", r[8], r[9], r[10],
-           r[11]);
+    printf("FDT: GPU: T6050 enabled, fw-text %#llx+%#llx, fw-data %#llx+%#llx\n",
+           (unsigned long long)r[8], (unsigned long long)r[9], (unsigned long long)r[10],
+           (unsigned long long)r[11]);
     /*
      * The driver tries the build of the reported release first. Without the hint it walks its
      * table in order and logs each earlier build as not admitted before it finds this one.
