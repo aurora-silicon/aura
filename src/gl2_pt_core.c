@@ -1701,6 +1701,66 @@ void gl2_pt_register_cpu(struct gl2_pt_state *pt, uint32_t cpu_id)
 
 #ifndef GL2_PT_LOADER
 
+void gl2_pt_diag_enter(struct gl2_pt_diag_view *diag, uint32_t cpu_id, uint64_t op)
+{
+	if (!diag || diag->magic != GL2_PT_DIAG_MAGIC || cpu_id >= GL2_PT_MAX_CPUS)
+		return;
+
+	struct gl2_pt_cpu_diag *c = &diag->cpus[cpu_id];
+	uint64_t prev = __atomic_load_n(&c->last_op_entered, __ATOMIC_RELAXED);
+	uint64_t seq = (prev >> GL2_PT_BREADCRUMB_SEQ_SHIFT) + 1ULL;
+	uint64_t word = (seq << GL2_PT_BREADCRUMB_SEQ_SHIFT) | (op & GL2_PT_BREADCRUMB_OP_MASK);
+
+	__atomic_store_n(&c->last_op_entered, word, __ATOMIC_RELEASE);
+}
+
+void gl2_pt_diag_exit(struct gl2_pt_diag_view *diag, uint32_t cpu_id)
+{
+	if (!diag || diag->magic != GL2_PT_DIAG_MAGIC || cpu_id >= GL2_PT_MAX_CPUS)
+		return;
+
+	struct gl2_pt_cpu_diag *c = &diag->cpus[cpu_id];
+	uint64_t entered = __atomic_load_n(&c->last_op_entered, __ATOMIC_RELAXED);
+
+	__atomic_store_n(&c->last_op_completed, entered, __ATOMIC_RELEASE);
+}
+
+void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,
+			       uint32_t cpu_slot, uint32_t check_failed,
+			       uint32_t vector_slot, uint32_t flags,
+			       uint64_t op, uint64_t arg0, uint64_t arg1,
+			       uint64_t esr_gl1, uint64_t elr_gl1,
+			       uint64_t far_gl1, uint64_t spsr_gl1,
+			       uint64_t aspsr_gl1, uint64_t sp_at_abort,
+			       uint64_t orig_elr_gl1, uint64_t orig_spsr_gl1,
+			       uint64_t tcr_at_abort)
+{
+	if (!rec)
+		return;
+
+	uint64_t seq = __atomic_load_n(&rec->seq, __ATOMIC_RELAXED) + 1ULL;
+
+	__atomic_store_n(&rec->seq, seq, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->version, GL2_PT_CRASH_VERSION, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->cpu_slot, cpu_slot, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->check_failed, check_failed, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->vector_slot, vector_slot, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->flags, flags, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->op, op, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->arg0, arg0, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->arg1, arg1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->esr_gl1, esr_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->elr_gl1, elr_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->far_gl1, far_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->spsr_gl1, spsr_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->aspsr_gl1, aspsr_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->sp_at_abort, sp_at_abort, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->orig_elr_gl1, orig_elr_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->orig_spsr_gl1, orig_spsr_gl1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->tcr_at_abort, tcr_at_abort, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->magic, GL2_PT_CRASH_MAGIC, __ATOMIC_RELEASE);
+}
+
 void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			uint64_t op, uint64_t arg0, uint64_t arg1, int64_t rc)
 {
@@ -1977,7 +2037,7 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		feat = GL2_PT_FEAT_ARM_GXF | GL2_PT_FEAT_REG_OPS | GL2_PT_FEAT_STAGE2 |
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_AT_EXEC |
-		       GL2_PT_FEAT_REGS_MODE | GL2_PT_FEAT_DIAG;
+		       GL2_PT_FEAT_REGS_MODE | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	} else {
@@ -1986,7 +2046,7 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_ARM_GXF | GL2_PT_FEAT_REG_OPS | GL2_PT_FEAT_STAGE2 |
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
-		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG;
+		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC;
 		feat |= (hw_features & (GL2_PT_FEAT_EXEC_APPROVE |
 					GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
@@ -2076,6 +2136,12 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 		break;
 	case GL2_PT_CAP_SCTLR_CLR_ONLY_MASK:
 		val = pt->sctlr_clr_only_mask;
+		break;
+	case GL2_PT_CAP_CRASH_RO_OFF:
+		val = GL2_PT_CRASH_RO_OFF;
+		break;
+	case GL2_PT_CAP_CRASH_RO_SIZE:
+		val = (uint64_t)sizeof(struct gl2_pt_crash_record);
 		break;
 	default:
 		return GL2_PT_ERR_INVAL;
@@ -5291,6 +5357,43 @@ int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_ACCES;
 
 	gl2_pt_write_sprr_el0(pt, sprr_perm_el0);
+	return GL2_PT_OK;
+}
+
+int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
+			       uint64_t entry_va, uint64_t panic_arg)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC ||
+	    !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_IO;
+	if (cpu_id >= GL2_PT_MAX_CPUS)
+		return GL2_PT_ERR_INVAL;
+
+	if (entry_va == 0) {
+		if (panic_arg != 0)
+			return GL2_PT_ERR_INVAL;
+		if (__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_ACQUIRE) != 0)
+			return GL2_PT_ERR_ACCES;
+		__atomic_store_n(&pt->panic_entry_va, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&pt->panic_arg, 0ULL, __ATOMIC_RELEASE);
+		return GL2_PT_OK;
+	}
+
+	if ((entry_va & 3ULL) != 0)
+		return GL2_PT_ERR_INVAL;
+	/* Must be an upper-half (TTBR1) kernel virtual address */
+	if ((entry_va >> 48) != 0xFFFFULL)
+		return GL2_PT_ERR_INVAL;
+
+	if (!gl2_pt_is_regs_mode(pt)) {
+		int rc = gl2_pt_verify_kernel_exec_va(pt, entry_va);
+
+		if (rc != GL2_PT_OK)
+			return rc;
+	}
+
+	__atomic_store_n(&pt->panic_arg, panic_arg, __ATOMIC_RELAXED);
+	__atomic_store_n(&pt->panic_entry_va, entry_va, __ATOMIC_RELEASE);
 	return GL2_PT_OK;
 }
 

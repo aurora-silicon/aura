@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(6)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(7)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -89,6 +89,7 @@
 #define GL2_PT_OP_AT_EXEC		_GL2_PT_ULL(0x011B) /* x1=req_pa, x2=flags -> x1=par_el1 */
 #define GL2_PT_OP_GET_STATS		_GL2_PT_ULL(0x011C) /* x1=cpu/SELF, x2=op/0/1, x3=flags -> x1=count */
 #define GL2_PT_OP_GET_LAST_ERR		_GL2_PT_ULL(0x011D) /* x1=cpu/SELF, x2=field, x3=flags -> x1=val */
+#define GL2_PT_OP_SET_PANIC_ENTRY	_GL2_PT_ULL(0x011E) /* x1=panic_entry_va, x2=panic_arg */
 
 /* Reserved DMA mediation opcode ranges (all return -ENOSYS in v1.4) */
 #define GL2_PT_OP_DART_BASE		_GL2_PT_ULL(0x0120) /* 0x0120..0x012F: Apple DART IOMMU tables & regs */
@@ -120,6 +121,7 @@
 #define GL2_PT_FEAT_AT_EXEC		(_GL2_PT_ULL(1) << 18) /* GL2_PT_OP_AT_EXEC mediated AT sequence */
 #define GL2_PT_FEAT_REGS_MODE		(_GL2_PT_ULL(1) << 19) /* Bring-up regs-only mode (NO security guarantee) */
 #define GL2_PT_FEAT_DIAG		(_GL2_PT_ULL(1) << 20) /* Per-CPU call counters & last-error diagnostics */
+#define GL2_PT_FEAT_CRASH_REC		(_GL2_PT_ULL(1) << 21) /* RO_VIEW crash record, breadcrumbs & SET_PANIC_ENTRY */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -142,6 +144,8 @@
 #define GL2_PT_CAP_TCR_CLR_ONLY_MASK	_GL2_PT_ULL(17) /* One-way 1->0 bits in TCR_EL1 */
 #define GL2_PT_CAP_SCTLR_SET_ONLY_MASK	_GL2_PT_ULL(18) /* One-way 0->1 bits in SCTLR_EL1 */
 #define GL2_PT_CAP_SCTLR_CLR_ONLY_MASK	_GL2_PT_ULL(19) /* One-way 1->0 bits in SCTLR_EL1 */
+#define GL2_PT_CAP_CRASH_RO_OFF		_GL2_PT_ULL(20) /* Offset of gl2_pt_crash_record inside RO_VIEW */
+#define GL2_PT_CAP_CRASH_RO_SIZE	_GL2_PT_ULL(21) /* Byte size of struct gl2_pt_crash_record (128) */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -196,6 +200,36 @@
 #define GL2_PT_DIAG_MAGIC		_GL2_PT_U(0x474c3244) /* "GL2D" */
 #define GL2_PT_DIAG_RO_OFF		_GL2_PT_U(0x4000)     /* Sub-offset inside 64 KiB RO_VIEW */
 #define GL2_PT_DIAG_OP_SLOTS		_GL2_PT_U(32)         /* Opcodes 0x0100..0x011F */
+#define GL2_PT_BREADCRUMB_OP_MASK	_GL2_PT_ULL(0xFFFF)
+#define GL2_PT_BREADCRUMB_SEQ_SHIFT	_GL2_PT_U(16)
+
+/*
+ * Monitor crash/abort record published in RO_VIEW (G:RW, N:RO) at offset
+ * GL2_PT_CRASH_RO_OFF (32 KiB into RO_VIEW, CODE + 0x28000). Written by the
+ * GL2 abort handler using registers only before any stack check or unwind.
+ */
+#define GL2_PT_CRASH_MAGIC		_GL2_PT_U(0x474c3243) /* "GL2C" */
+#define GL2_PT_CRASH_VERSION		_GL2_PT_U(1)
+#define GL2_PT_CRASH_RO_OFF		_GL2_PT_U(0x8000)     /* Sub-offset inside 64 KiB RO_VIEW */
+#define GL2_PT_CRASH_RO_SIZE		_GL2_PT_U(128)
+#define GL2_PT_CRASH_CPU_INVALID	_GL2_PT_U(0xFFFFFFFF)
+
+/* Abort classification codes in gl2_pt_crash_record.check_failed */
+#define GL2_PT_ABORT_OK_EFAULT		_GL2_PT_U(0) /* Intact frame; unwound and returned -EFAULT */
+#define GL2_PT_ABORT_SP_BELOW		_GL2_PT_U(1) /* sp <= STACKS_BASE */
+#define GL2_PT_ABORT_SP_ABOVE		_GL2_PT_U(2) /* sp > STACKS_END */
+#define GL2_PT_ABORT_NO_LIVE_FRAME	_GL2_PT_U(3) /* [frame + 8] != GL2_FRAME_LIVE */
+#define GL2_PT_ABORT_RESET_FAIL		_GL2_PT_U(4) /* gl2_ftpm_reset_entry failure */
+
+/* Exception vector source codes in gl2_pt_crash_record.vector_slot */
+/* 0x00..0x0F = VBAR_GL1 vector slot 0..15 */
+#define GL2_PT_VEC_GXF_ABORT		_GL2_PT_U(0x10) /* Direct GXF_ABORT_EL1 entry (0x0200) */
+#define GL2_PT_VEC_RESET_FAIL		_GL2_PT_U(0x11) /* Secondary/wake reset entry failure */
+
+/* Bitmask flags in gl2_pt_crash_record.flags */
+#define GL2_PT_CRASH_F_PANIC_REDIRECT	_GL2_PT_U(1 << 0) /* Redirected via gexit to panic_entry_va */
+#define GL2_PT_CRASH_F_FROM_GUARDED	_GL2_PT_U(1 << 1) /* ASPSR_GL1 bit 0 set (fault in GL2) */
+#define GL2_PT_CRASH_F_INTACT_FRAME	_GL2_PT_U(1 << 2) /* Entry frame was intact (GL2_FRAME_LIVE) */
 #define GL2_PT_CPU_SELF			_GL2_PT_ULL(0xFFFFFFFF)
 #define GL2_PT_STAT_TOTAL_CALLS		_GL2_PT_ULL(0)
 #define GL2_PT_STAT_TOTAL_ERRORS	_GL2_PT_ULL(1)
@@ -454,7 +488,8 @@ struct gl2_pt_cpu_diag {
 	uint64_t last_err_arg1;                   /* x2 of last refused call */
 	uint64_t last_err_seq;                    /* Monotonic refusal count on this CPU */
 	uint64_t total_calls;                     /* Total 0x0100..0x01FF calls on this CPU */
-	uint64_t reserved[2];
+	uint64_t last_op_entered;                 /* Entry breadcrumb: (seq << 16) | (op & 0xFFFF) */
+	uint64_t last_op_completed;               /* Exit breadcrumb:  (seq << 16) | (op & 0xFFFF) */
 };
 
 struct gl2_pt_diag_view {
@@ -466,6 +501,33 @@ struct gl2_pt_diag_view {
 	uint32_t cpu_stride;         /* sizeof(struct gl2_pt_cpu_diag) (320) */
 	uint64_t reserved[5];        /* Pad header to 64 bytes */
 	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
+};
+
+/*
+ * Hardware-abort / unexpected-exception crash record in RO_VIEW at offset
+ * GL2_PT_CRASH_RO_OFF (128 bytes, naturally aligned). Written by gl2_ftpm_abort
+ * before stack unwind or panic-entry redirection.
+ */
+struct gl2_pt_crash_record {
+	uint32_t magic;         /* +0x00: GL2_PT_CRASH_MAGIC ("GL2C"), 0 if no abort */
+	uint32_t version;       /* +0x04: GL2_PT_CRASH_VERSION (1) */
+	uint64_t seq;           /* +0x08: Monotonic abort sequence (1, 2, ...) */
+	uint32_t cpu_slot;      /* +0x10: 0..31 if sp inside STACKS, else 0xFFFFFFFF */
+	uint32_t check_failed;  /* +0x14: GL2_PT_ABORT_* classification */
+	uint32_t vector_slot;   /* +0x18: 0..15 (VBAR_GL1), 0x10 (GXF_ABORT_EL1), 0x11 (reset) */
+	uint32_t flags;         /* +0x1C: GL2_PT_CRASH_F_* bitmask */
+	uint64_t op;            /* +0x20: In-flight op (intact frame) or x0 at abort */
+	uint64_t arg0;          /* +0x28: In-flight arg0 (intact frame) or x1 at abort */
+	uint64_t arg1;          /* +0x30: In-flight arg1 (intact frame) or x2 at abort */
+	uint64_t esr_gl1;       /* +0x38: ESR_GL1 at abort entry */
+	uint64_t elr_gl1;       /* +0x40: ELR_GL1 at abort entry */
+	uint64_t far_gl1;       /* +0x48: FAR_GL1 at abort entry */
+	uint64_t spsr_gl1;      /* +0x50: SPSR_GL1 at abort entry */
+	uint64_t aspsr_gl1;     /* +0x58: ASPSR_GL1 at abort entry */
+	uint64_t sp_at_abort;   /* +0x60: SP_GL2 at abort entry */
+	uint64_t orig_elr_gl1;  /* +0x68: Caller ELR_GL1 from live frame (0 if none) */
+	uint64_t orig_spsr_gl1; /* +0x70: Caller SPSR_GL1 from live frame (0 if none) */
+	uint64_t tcr_at_abort;  /* +0x78: TCR_EL1 at abort entry */
 };
 
 #endif /* !__ASSEMBLER__ */

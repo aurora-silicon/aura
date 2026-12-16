@@ -111,11 +111,13 @@
 #define GL2_MON_TCR_CLR			0x0040FFBFULL
 #define GL2_MON_TCR_SET			0x0000B510ULL
 
-/* Fixed byte offsets inside struct gl2_pt_state read by entry assembly */
+/* Fixed byte offsets inside struct gl2_pt_state read by entry/abort assembly */
 #define GL2_PT_OFF_MON_TTBR0		0x10U
 #define GL2_PT_OFF_MON_TCR_CLR		0x18U
 #define GL2_PT_OFF_MON_TCR_SET		0x20U
 #define GL2_PT_OFF_SETUP_CPU_MASK	0x28U
+#define GL2_PT_OFF_PANIC_ENTRY_VA	0x48U
+#define GL2_PT_OFF_PANIC_ARG		0x50U
 
 /* Monitor carveout sub-region offsets (standard 336 KiB layout) */
 #define GL2_MON_WIN_TOTAL_SIZE		0x54000ULL
@@ -409,6 +411,8 @@ struct gl2_pt_state {
 	uint32_t asid_in_ttbr1;    /* +0x34: 1 if OS keeps active ASID in TTBR1_EL1 */
 	uint64_t kernel_root_pa;   /* +0x38: adopted kernel TTBR1 root PA */
 	uint64_t monitor_va_base;  /* +0x40: frozen upper-half monitor CODE VA base */
+	uint64_t panic_entry_va;   /* +0x48: kernel-registered non-intact abort panic entry */
+	uint64_t panic_arg;        /* +0x50: opaque cookie passed in x1 to panic_entry_va */
 	uint32_t armed_cpu_mask;   /* bitmask of CPUs currently armed with GXF lock */
 	uint32_t host_baseline_captured;
 	uint64_t host_tcr_el1;
@@ -450,6 +454,10 @@ _Static_assert(offsetof(struct gl2_pt_state, mon_tcr_set) == GL2_PT_OFF_MON_TCR_
 	       "mon_tcr_set offset mismatch with entry assembly");
 _Static_assert(offsetof(struct gl2_pt_state, setup_cpu_mask) == GL2_PT_OFF_SETUP_CPU_MASK,
 	       "setup_cpu_mask offset mismatch with entry assembly");
+_Static_assert(offsetof(struct gl2_pt_state, panic_entry_va) == GL2_PT_OFF_PANIC_ENTRY_VA,
+	       "panic_entry_va offset mismatch with abort assembly");
+_Static_assert(offsetof(struct gl2_pt_state, panic_arg) == GL2_PT_OFF_PANIC_ARG,
+	       "panic_arg offset mismatch with abort assembly");
 
 static inline uint64_t gl2_pt_frame_table_bytes(uint64_t ram_size)
 {
@@ -595,6 +603,19 @@ int64_t gl2_pt_get_last_err(const struct gl2_pt_state *pt,
 			    struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			    uint64_t target_cpu, uint64_t field, uint64_t flags,
 			    uint64_t *val_out);
+int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
+			       uint64_t entry_va, uint64_t panic_arg);
+void gl2_pt_diag_enter(struct gl2_pt_diag_view *diag, uint32_t cpu_id, uint64_t op);
+void gl2_pt_diag_exit(struct gl2_pt_diag_view *diag, uint32_t cpu_id);
+void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,
+			       uint32_t cpu_slot, uint32_t check_failed,
+			       uint32_t vector_slot, uint32_t flags,
+			       uint64_t op, uint64_t arg0, uint64_t arg1,
+			       uint64_t esr_gl1, uint64_t elr_gl1,
+			       uint64_t far_gl1, uint64_t spsr_gl1,
+			       uint64_t aspsr_gl1, uint64_t sp_at_abort,
+			       uint64_t orig_elr_gl1, uint64_t orig_spsr_gl1,
+			       uint64_t tcr_at_abort);
 
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);

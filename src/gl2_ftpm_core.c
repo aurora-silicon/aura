@@ -26,6 +26,34 @@ _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_FTPM_
 	       "gl2_pt_diag_view exceeds 64 KiB RO_VIEW region");
 _Static_assert(sizeof(struct gl2_pt_cpu_diag) == 320,
 	       "gl2_pt_cpu_diag stride mismatch with ABI");
+_Static_assert(offsetof(struct gl2_pt_diag_view, cpus) == 64 &&
+	       offsetof(struct gl2_pt_cpu_diag, last_op_entered) == 304 &&
+	       offsetof(struct gl2_pt_cpu_diag, last_op_completed) == 312,
+	       "gl2_pt_cpu_diag breadcrumb offsets mismatch with entry assembly");
+_Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF &&
+	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&
+	       sizeof(struct gl2_pt_crash_record) == GL2_PT_CRASH_RO_SIZE,
+	       "gl2_pt_crash_record placement/size mismatch in RO_VIEW");
+_Static_assert(offsetof(struct gl2_pt_crash_record, magic) == 0x00 &&
+	       offsetof(struct gl2_pt_crash_record, version) == 0x04 &&
+	       offsetof(struct gl2_pt_crash_record, seq) == 0x08 &&
+	       offsetof(struct gl2_pt_crash_record, cpu_slot) == 0x10 &&
+	       offsetof(struct gl2_pt_crash_record, check_failed) == 0x14 &&
+	       offsetof(struct gl2_pt_crash_record, vector_slot) == 0x18 &&
+	       offsetof(struct gl2_pt_crash_record, flags) == 0x1C &&
+	       offsetof(struct gl2_pt_crash_record, op) == 0x20 &&
+	       offsetof(struct gl2_pt_crash_record, arg0) == 0x28 &&
+	       offsetof(struct gl2_pt_crash_record, arg1) == 0x30 &&
+	       offsetof(struct gl2_pt_crash_record, esr_gl1) == 0x38 &&
+	       offsetof(struct gl2_pt_crash_record, elr_gl1) == 0x40 &&
+	       offsetof(struct gl2_pt_crash_record, far_gl1) == 0x48 &&
+	       offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50 &&
+	       offsetof(struct gl2_pt_crash_record, aspsr_gl1) == 0x58 &&
+	       offsetof(struct gl2_pt_crash_record, sp_at_abort) == 0x60 &&
+	       offsetof(struct gl2_pt_crash_record, orig_elr_gl1) == 0x68 &&
+	       offsetof(struct gl2_pt_crash_record, orig_spsr_gl1) == 0x70 &&
+	       offsetof(struct gl2_pt_crash_record, tcr_at_abort) == 0x78,
+	       "gl2_pt_crash_record field offsets mismatch with abort assembly");
 _Static_assert(GL2_PT_MAX_CPUS == GL2_FTPM_MAX_CPUS,
 	       "GL2_PT_MAX_CPUS must match GL2_FTPM_MAX_CPUS");
 _Static_assert(sizeof(struct gl2_pt_cpu_start_req) == 64,
@@ -1088,6 +1116,15 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			res.rc = GL2_PT_ERR_INVAL;
 		else
 			res.rc = gl2_pt_get_last_err(pt, diag, cpu_id, arg0, arg1, arg2, &res.val);
+		break;
+
+	case GL2_PT_OP_SET_PANIC_ENTRY:
+		if (!ftpm_vhe_enabled())
+			res.rc = GL2_PT_ERR_PERM;
+		else if (arg2 != 0 || arg3 != 0 || arg4 != 0)
+			res.rc = GL2_PT_ERR_INVAL;
+		else
+			res.rc = gl2_pt_set_panic_entry(pt, cpu_id, arg0, arg1);
 		break;
 
 	case GL2_PT_OP_SET_LAYOUT:

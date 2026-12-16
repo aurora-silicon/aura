@@ -2654,10 +2654,10 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 
 	env_init(&env);
 
-	/* Version is v1.6 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
+	/* Version is v1.7 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010006LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010007LL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -3302,6 +3302,6 @@ int main(void)
 	test_concatenated_stage2_roots_and_sctlr_late_bits();
 	test_oneway_register_policies_v16();
 	test_mpidr_cpu_slot_map_with_gap();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.6)\n");
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.7)\n");
 	return 0;
 }
