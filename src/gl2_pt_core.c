@@ -4030,8 +4030,6 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (pt->asid_in_ttbr1 && pt->kernel_root_pa == 0)
 		return GL2_PT_ERR_IO;
 
-	uint32_t granule = GL2_PT_GRANULE_16K;
-	uint32_t t0sz = (uint32_t)(pt->host_tcr_el1 & GL2_TCR_T0SZ_MASK);
 	uint64_t cur_tcr_latched = __atomic_load_n(&cpu->tcr_oneway_latched, __ATOMIC_ACQUIRE);
 	uint64_t next_tcr_latched = cur_tcr_latched;
 	uint64_t base_tcr = (pt->host_tcr_el1 | (cur_tcr_latched & pt->tcr_set_only_mask)) &
@@ -4040,6 +4038,17 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   ((base_tcr & ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
 			    gl2_pt_tg0_for_granule(cpu->active_user_granule) |
 			    (uint64_t)cpu->active_user_t0sz);
+	uint32_t granule = cpu->active_user_granule;
+	uint32_t t0sz = cpu->active_user_t0sz;
+
+	if (caller_tcr_slot) {
+		uint32_t slot_gran;
+
+		if (gl2_pt_granule_from_tg0(cur_tcr & GL2_TCR_TG0_MASK, &slot_gran))
+			granule = slot_gran;
+		t0sz = (uint32_t)(cur_tcr & GL2_TCR_T0SZ_MASK);
+	}
+
 	uint64_t new_tcr = cur_tcr;
 	bool explicit_cfg = false;
 	bool tcr_changed = false;
@@ -4075,12 +4084,9 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 			if (granule > GL2_PT_GRANULE_64K)
 				return GL2_PT_ERR_INVAL;
 			t0sz = (uint32_t)(granule_cfg & GL2_PT_SWITCH_T0SZ_MASK);
-		}
-		tcr_changed = (granule != cpu->active_user_granule) ||
-			      (explicit_cfg && t0sz != cpu->active_user_t0sz);
-		if (tcr_changed) {
 			new_tcr = (cur_tcr & ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK)) |
 				  gl2_pt_tg0_for_granule(granule) | (uint64_t)t0sz;
+			tcr_changed = (new_tcr != cur_tcr);
 		}
 	}
 
@@ -4108,7 +4114,8 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 			return GL2_PT_ERR_ACCES;
 	} else {
 		int rc = gl2_pt_pin_user_root_gran(pt, root_pa, granule,
-						   !explicit_cfg && !use_tcr_mask,
+						   !explicit_cfg && !use_tcr_mask &&
+						   granule == GL2_PT_GRANULE_16K,
 						   &root_level);
 		if (rc != GL2_PT_OK)
 			return rc;
@@ -4601,9 +4608,10 @@ int64_t gl2_pt_set_tcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint32_t t0sz = (uint32_t)(tcr_el1 & GL2_TCR_T0SZ_MASK);
 	uint32_t new_gran = cpu->active_user_granule;
 
+	if (!gl2_pt_granule_from_tg0(got_tg0, &new_gran))
+		return GL2_PT_ERR_INVAL;
+
 	if (gl2_pt_is_regs_mode(pt)) {
-		if (!gl2_pt_granule_from_tg0(got_tg0, &new_gran))
-			return GL2_PT_ERR_INVAL;
 		if (t0sz < 16U || t0sz > 48U)
 			return GL2_PT_ERR_ACCES;
 	} else {
@@ -5322,8 +5330,11 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 		arm_hw_fn(arm_hw_opaque);
 	gl2_pt_tlbi_all(pt);
 
+	uint32_t reset_gran = GL2_PT_GRANULE_16K;
+
+	(void)gl2_pt_granule_from_tg0(req.tcr_el1 & GL2_TCR_TG0_MASK, &reset_gran);
 	cpu->active_user_root_pa = 0;
-	cpu->active_user_granule = GL2_PT_GRANULE_16K;
+	cpu->active_user_granule = (uint8_t)reset_gran;
 	cpu->active_user_root_level = (uint8_t)pt->boot.user_root_level;
 	cpu->active_user_t0sz = (uint8_t)(req.tcr_el1 & GL2_TCR_T0SZ_MASK);
 	cpu->active_s2_root_pa = 0;

@@ -1889,13 +1889,27 @@ static void test_round4_alt_user_granules_4k_and_64k(void)
 	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr & ~GL2_TCR_EPD0, &slot_tcr) == GL2_PT_OK);
 	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~GL2_TCR_EPD0, &slot_tcr) == GL2_PT_ERR_ACCES);
 
-	/* Switch back to 16K user root (cfg=0): restores TG0=16K + T0SZ=16 + local TLBI */
+	/* Same-granule 4K -> 4K switch with cfg=0 preserves TG0=4K + T0SZ=25 and skips local TLBI */
+	assert(gl2_pt_switch_user_root(&env.pt, 0, sub1_l1, 77, 0,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == ((77ULL << 48) | sub1_l1));
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert((slot_tcr & GL2_TCR_T0SZ_MASK) == 25ULL);
+	assert(env.tlbi_local_count == loc_before + 1);
+	/* 16K root refused with cfg=0 while 4K granule is active */
 	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 8, 0,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+
+	/* Explicit switch back to 16K user root: restores TG0=16K + T0SZ=16 + local TLBI */
+	uint64_t cfg_16k_l0 = GL2_PT_SWITCH_USE_GRANULE |
+			      ((uint64_t)GL2_PT_GRANULE_16K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16ULL;
+
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 8, cfg_16k_l0,
 				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
 	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
 	assert((slot_tcr & GL2_TCR_T0SZ_MASK) == 16ULL);
 	assert(env.tlbi_local_count == loc_before + 2);
-	/* Same-granule 16K -> 16K switch does NOT trigger local TLBI */
+	/* Same-granule 16K -> 16K switch (cfg=0) preserves 16K and does NOT trigger local TLBI */
 	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 9, 0,
 				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
 	assert(env.tlbi_local_count == loc_before + 2);
@@ -1948,8 +1962,9 @@ static void test_round4_alt_user_granules_4k_and_64k(void)
 	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_64k_l1), 10, cfg_64k_l1,
 				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
 	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_64K);
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 11, 0,
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 11, cfg_16k_l0,
 				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
 
 	/* Retype 64K L3 blocked while quarter 2 still has valid_cnt == 1, succeeds once cleared */
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l2), 0, 0, 2) == GL2_PT_OK);
@@ -3813,6 +3828,142 @@ static void test_el2_exc_park_predicate(void)
 	assert(gl2_ptmon_should_park_el2_exc(true, true, false, true, true));
 }
 
+static void test_switch_user_root_preserves_4k_granule(void)
+{
+	/*
+	 * Regression test for 4K fork / exec (activate_mm) same-granule switches:
+	 * when CPU is already in TG0=4K, Linux cpu_do_switch_mm() sees
+	 * cpu_mm_tg0_mismatch() == false and calls SWITCH_USER_ROOT without
+	 * GL2_PT_SWITCH_F_TCR_MASK (x3=0, x4=0). The monitor MUST preserve
+	 * TCR_EL1 (TG0=4K, T0SZ, HD, E0PD1) instead of reverting TG0 to 16K.
+	 */
+	const uint64_t bit_hd = 1ULL << 40;
+	const uint64_t bit_e0pd1 = 1ULL << 56;
+	struct test_env env;
+
+	/* --- Part 1: REGS mode (16K -> 4K -> 4K -> reserved -> 4K -> 16K) --- */
+	env_init_regs(&env);
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(100), false);
+
+	base.tcr_el1 &= ~(bit_hd | bit_e0pd1);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	uint64_t slot_ttbr0 = 0;
+	uint64_t slot_tcr = base.tcr_el1 & ~GL2_TCR_EPD0;
+
+	/* Latch HD and E0PD1 via SET_TCR as setup_system_features() does */
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr | bit_hd | bit_e0pd1, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & (bit_hd | bit_e0pd1)) == (bit_hd | bit_e0pd1));
+
+	const uint64_t mm_a_4k = pfn_pa(200) + 0x1000ULL;
+	const uint64_t mm_b_4k = pfn_pa(200) + 0x2000ULL;
+	const uint64_t mm_c_4k = pfn_pa(200) + 0x3000ULL;
+	const uint64_t reserved_pgd = pfn_pa(201);
+	const uint64_t mm_16k = pfn_pa(202) + 0x10ULL; /* 16-byte slab L0 root */
+
+	/* Step 1: 16K -> 4K via F_TCR_MASK (cpu_mm_tg0_mismatch == true) */
+	uint64_t loc0 = env.tlbi_local_count;
+
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, mm_a_4k,
+					  10ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_TG0_MASK, GL2_TCR_TG0_4K,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == ((10ULL << 48) | mm_a_4k));
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert((slot_tcr & (bit_hd | bit_e0pd1)) == (bit_hd | bit_e0pd1));
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_4K);
+	assert(env.tlbi_local_count == loc0 + 1);
+
+	/* Step 2: 4K -> 4K fork/activate_mm WITHOUT F_TCR_MASK (x3=0, x4=0) */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, mm_b_4k, 12ULL, 0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == ((12ULL << 48) | mm_b_4k));
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert((slot_tcr & GL2_TCR_T0SZ_MASK) == 16ULL);
+	assert((slot_tcr & (bit_hd | bit_e0pd1)) == (bit_hd | bit_e0pd1));
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_4K);
+	assert(env.tlbi_local_count == loc0 + 1); /* no redundant TLBI */
+
+	/* Step 3: sub-4K aligned root rejected while TG0=4K */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, mm_16k, 14ULL, 0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_INVAL);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+
+	/* Step 4: set_reserved_ttbr0_nosync (x2=0, x3=0, x4=0) preserves TG0=4K */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, reserved_pgd, 0ULL, 0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == reserved_pgd);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert(env.tlbi_local_count == loc0 + 1);
+
+	/* Step 5: back to another 4K root without F_TCR_MASK */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, mm_c_4k, 16ULL, 0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == ((16ULL << 48) | mm_c_4k));
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+
+	/* Step 6: 4K -> 16K via F_TCR_MASK restores TG0=16K and accepts 16-byte slab root */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, mm_16k,
+					  18ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_TG0_MASK, GL2_TCR_TG0_16K,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == ((18ULL << 48) | mm_16k));
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
+	assert((slot_tcr & (bit_hd | bit_e0pd1)) == (bit_hd | bit_e0pd1));
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_16K);
+	assert(env.tlbi_local_count == loc0 + 2);
+	env_destroy(&env);
+
+	/* --- Part 2: FULL mode 4K -> 4K switch (cfg=0) pins new 4K root & unpins old --- */
+	env_init(&env);
+	const uint64_t pfn_kroot = 100;
+	const uint64_t pfn_4k_a = 210;
+	const uint64_t pfn_4k_b = 211;
+	const uint64_t pfn_u16 = 212;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_4k_a) + 0x1000ULL,
+			     GL2_PT_FRAME_USER_4K_PT, 0, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_4k_b) + 0x2000ULL,
+			     GL2_PT_FRAME_USER_4K_PT, 0, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u16), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+
+	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	slot_tcr = base.tcr_el1 & ~GL2_TCR_EPD0;
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_4k_a) + 0x1000ULL,
+					  20ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_TG0_MASK, GL2_TCR_TG0_4K,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_4k_a]) == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_4k_b]) == 0U);
+
+	/* Switch to second 4K root without F_TCR_MASK */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_4k_b) + 0x2000ULL,
+					  22ULL, 0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_4k_a]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_4k_b]) == 1U);
+
+	/* 16K root refused while 4K active without F_TCR_MASK; succeeds with F_TCR_MASK */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u16),
+					  24ULL, 0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u16),
+					  24ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_TG0_MASK, GL2_TCR_TG0_16K,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_4k_b]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u16]) == 1U);
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -3841,6 +3992,7 @@ int main(void)
 	test_stage2_16k_sl0_linux_ipa_modes();
 	test_secondary_reset_diag_v18();
 	test_el2_exc_park_predicate();
+	test_switch_user_root_preserves_4k_granule();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }

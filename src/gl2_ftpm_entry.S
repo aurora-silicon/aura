@@ -445,22 +445,24 @@ gl2_ftpm_vectors:
 	b.eq	.Lmon_tcr_same
 	/*
 	 * Break-before-make when caller TCR_EL1 differs from mon_tcr:
-	 * disable TTBR0 walks (EPD0=1), install mon_ttbr0, install mon_tcr,
-	 * and flush local EL2&0 TLB if any non-EPD0 geometry bit changed.
+	 * disable TTBR0 walks (EPD0=1), flush local EL2&0 TLB while EPD0=1
+	 * whenever any non-EPD0 geometry bit changes, then install mon_ttbr0
+	 * and mon_tcr so old- and new-granule entries never coexist.
 	 */
 	eor	x15, x14, x27
 	orr	x12, x27, #0x80
 	msr	tcr_el1, x12
 	isb
-	msr	ttbr0_el1, x11
-	isb
-	msr	tcr_el1, x14
-	isb
 	bic	x15, x15, #0x80
-	cbz	x15, .Lmon_ttbr0_skip
+	cbz	x15, .Lmon_entry_no_tlbi
 	dsb	nsh
 	tlbi	alle2
 	dsb	nsh
+	isb
+.Lmon_entry_no_tlbi:
+	msr	ttbr0_el1, x11
+	isb
+	msr	tcr_el1, x14
 	isb
 	b	.Lmon_ttbr0_skip
 .Lmon_tcr_same:
@@ -521,22 +523,23 @@ gl2_ftpm_vectors:
 	b.eq	.Lmon_tcr_restored
 	/*
 	 * Break-before-make restoring caller TCR_EL1 and TTBR0_EL1:
-	 * set EPD0=1, install caller TTBR0_EL1, install caller TCR_EL1,
-	 * and flush local EL2&0 TLB if TG0/T0SZ/A1 changed.
+	 * set EPD0=1, flush local EL2&0 TLB while EPD0=1 whenever any non-EPD0
+	 * geometry bit changed, then install caller TTBR0_EL1 and TCR_EL1.
 	 */
 	eor	x15, x12, x27
 	orr	x13, x12, #0x80
 	msr	tcr_el1, x13
 	isb
-	msr	ttbr0_el1, x26
-	isb
-	msr	tcr_el1, x27
-	isb
 	bic	x15, x15, #0x80
-	cbz	x15, .Lmon_ttbr0_restored
+	cbz	x15, .Lmon_exit_no_tlbi
 	dsb	nsh
 	tlbi	alle2
 	dsb	nsh
+	isb
+.Lmon_exit_no_tlbi:
+	msr	ttbr0_el1, x26
+	isb
+	msr	tcr_el1, x27
 	isb
 	b	.Lmon_ttbr0_restored
 .Lmon_tcr_restored:

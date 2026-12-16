@@ -251,9 +251,9 @@ and installed the GL2 exception vectors.
     (`caller_tcr == mon_tcr`). Whenever `caller_tcr != mon_tcr` (for example on
     4 KiB or 64 KiB user granules, or across a `TG0`/`T0SZ` transition), the
     entry and exit stubs use architectural break-before-make (`TCR_EL1.EPD0=1`
-    + `isb` -> `TTBR0_EL1` -> `isb` -> target `TCR_EL1` -> `isb`), followed by
-    a local `TLBI ALLE2` (`dsb nsh; tlbi alle2; dsb nsh; isb`) whenever any
-    non-`EPD0` geometry bit changed.
+    + `isb` -> local `TLBI ALLE2` while `EPD0=1` if any non-`EPD0` geometry bit
+    changed -> `TTBR0_EL1` + `isb` -> target `TCR_EL1` + `isb`), so old- and
+    new-granule TLB entries never coexist.
   * The entry stub immediately masks all asynchronous exceptions
     (`msr daifset, #0xf`) on entry so `SError` or `Debug` cannot interrupt the
     prologue or epilogue outside `GL2_FRAME_LIVE`.
@@ -1210,9 +1210,10 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 ### `0x0109` — `GL2_PT_OP_SWITCH_USER_ROOT`
 * **Arguments:**
   * v1.3 form (`x2` bit 17 clear): `x1 = root_pa`, `x2 = asid[15:0] | CNP[16]`,
-    `x3 = granule_cfg` (`0` = default 16 KiB root at `user_root_level` with
-    baseline `T0SZ`; or `GL2_PT_SWITCH_USE_GRANULE | (granule << 8) | t0sz`),
-    `x4 = 0`, `x5 = 0`.
+    `x3 = granule_cfg` (`0` = **preserve** the calling CPU's current `TCR_EL1`
+    `TG0`/`T0SZ` unchanged for same-granule switches, including 4 KiB -> 4 KiB;
+    or `GL2_PT_SWITCH_USE_GRANULE | (granule << 8) | t0sz` to switch granule or
+    `T0SZ` explicitly), `x4 = 0`, `x5 = 0`.
   * v1.4 form (`x2` bit 17 `GL2_PT_SWITCH_F_TCR_MASK` set): `x1 = root_pa`,
     `x2 = asid[15:0] | CNP[16] | TCR_MASK[17]`, `x3 = tcr_clear`, `x4 = tcr_set`,
     `x5 = 0`.
@@ -1234,10 +1235,9 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
     and sets restored `TTBR0_EL1 = (root_pa & baddr_mask) | cnp`.
   * **Granule or `T0SZ` change:** updates the restored `TCR_EL1` (`TG0`, `T0SZ`,
     `EPD0`, and any permitted one-way bits); `.Lgl2_return` performs
-    break-before-make (`EPD0=1` -> `TTBR0_EL1` -> `TCR_EL1`) and executes a
-    local `TLBI ALLE2` (`dsb nsh; tlbi alle2; dsb nsh; isb`) **after**
-    installing the new `TCR_EL1` when any non-`EPD0` bit changed. Same-granule
-    switches (`16K -> 16K`) pay zero `TCR_EL1` or `TLBI` overhead.
+    break-before-make (`EPD0=1` -> local `TLBI ALLE2` while `EPD0=1` if any
+    non-`EPD0` bit changed -> `TTBR0_EL1` -> `TCR_EL1`). Same-granule switches
+    (`16K -> 16K` or `4K -> 4K` with `granule_cfg = 0`) leave `TCR_EL1` untouched.
   * Unpins the previous `active_user_root_pa` on this CPU in `FULL` mode.
 
 ### `0x010A` — `GL2_PT_OP_APPROVE_EXEC`
