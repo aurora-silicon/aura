@@ -507,10 +507,12 @@ static void gl2_ftpm_register_fdt_mmio(struct gl2_ftpm_state *st,
 }
 
 static bool ranges_overlap(u64 a_start, u64 a_size, u64 b_start, u64 b_size);
+static bool gl2_ftpm_region_clear_range(const void *fdt, const void *kernel,
+					u64 phys, u64 size);
 
-static int gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
+static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 			     struct gl2_ftpm_ro_view *ro, const void *fdt,
-			     u64 phys)
+			     const void *kernel, u64 phys)
 {
 	u64 dram_base = cur_boot_args.phys_base;
 	u64 dram_end = dram_base + (mem_size_actual ? mem_size_actual : cur_boot_args.mem_size);
@@ -555,8 +557,55 @@ static int gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
 	ro->ppl_dram_base = dram_base;
 	ro->ppl_dram_size = dram_size;
 
-	/* Pre-populate PPL_TABLE entries for the GL2 monitor carveout itself. */
-	u8 *tbl = base + GL2_PPL_TABLE_OFF;
+	/*
+	 * Allocate dynamically sized PPL metadata (PPL_TABLE + PPL_WRC) in
+	 * general DRAM outside the CTXR exec window so only the 720 KiB core
+	 * consumes CTXR exec space.
+	 */
+	u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
+	u64 tbl_bytes = (max_pages + 1ULL) >> 1;
+	u64 tbl_size = (tbl_bytes + mask) & ~mask;
+	u64 wrc_size = ((max_pages * sizeof(uint16_t)) + mask) & ~mask;
+
+	if (tbl_size == 0)
+		tbl_size = GL2_FTPM_PAGE_SIZE;
+	if (tbl_size > GL2_PPL_TABLE_MAX_SIZE)
+		tbl_size = GL2_PPL_TABLE_MAX_SIZE;
+	if (wrc_size == 0)
+		wrc_size = GL2_FTPM_PAGE_SIZE;
+	if (wrc_size > GL2_PPL_WRC_MAX_SIZE)
+		wrc_size = GL2_PPL_WRC_MAX_SIZE;
+	u64 meta_size = tbl_size + wrc_size;
+
+	if (meta_size > GL2_PPL_META_MAX_SIZE) {
+		printf("GL2-fTPM: PPL metadata size 0x%lx exceeds cap\n", meta_size);
+		return -1;
+	}
+
+	u8 *meta = heapblock_alloc_aligned((size_t)meta_size, SZ_16K);
+
+	if (!meta) {
+		printf("GL2-fTPM: failed to allocate %lu KiB PPL metadata\n",
+		       meta_size >> 10);
+		return -1;
+	}
+	u64 meta_pa = (u64)(uintptr_t)meta;
+
+	if (ranges_overlap(meta_pa, meta_size, phys, GL2_FTPM_TOTAL_SIZE) ||
+	    !gl2_ftpm_region_clear_range(fdt, kernel, meta_pa, meta_size)) {
+		printf("GL2-fTPM: PPL metadata 0x%lx+%lu KiB overlaps reserved region\n",
+		       meta_pa, meta_size >> 10);
+		return -1;
+	}
+	memset(meta, 0, (size_t)meta_size);
+	st->ppl.meta_pa = meta_pa;
+	st->ppl.meta_size = meta_size;
+	st->ppl.tbl_size = tbl_size;
+	st->ppl.wrc_off = GL2_PPL_TABLE_OFF + tbl_size;
+	st->ppl.wrc_size = wrc_size;
+
+	/* Pre-populate PPL_TABLE entries for the GL2 core carveout and PPL metadata. */
+	u8 *tbl = meta;
 
 	for (u64 off = 0; off < GL2_FTPM_TOTAL_SIZE; off += GL2_FTPM_PAGE_SIZE) {
 		u64 pa = phys + off;
@@ -565,7 +614,7 @@ static int gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
 			continue;
 		u64 idx = (pa - dram_base) >> 14;
 
-		if (idx >= max_pages)
+		if (idx >= max_pages || (idx >> 1) >= tbl_size)
 			continue;
 
 		u8 type = GL2_PPL_TYPE_PRIVATE;
@@ -581,41 +630,14 @@ static int gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
 			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0xf0U) | type);
 	}
 
-	/* Allocate companion per-page WRC table in general DRAM (outside CTXR). */
-	u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
-	u64 wrc_size = ((max_pages * sizeof(uint16_t)) + mask) & ~mask;
-
-	if (wrc_size > GL2_PPL_WRC_MAX_SIZE)
-		wrc_size = GL2_PPL_WRC_MAX_SIZE;
-	if (wrc_size == 0)
-		wrc_size = GL2_FTPM_PAGE_SIZE;
-
-	u8 *wrc = heapblock_alloc_aligned((size_t)wrc_size, SZ_16K);
-
-	if (!wrc) {
-		printf("GL2-fTPM: failed to allocate %lu KiB PPL WRC table\n",
-		       wrc_size >> 10);
-		return -1;
-	}
-	u64 wrc_pa = (u64)(uintptr_t)wrc;
-
-	if (ranges_overlap(wrc_pa, wrc_size, phys, GL2_FTPM_TOTAL_SIZE)) {
-		printf("GL2-fTPM: PPL WRC table 0x%lx overlaps carveout\n", wrc_pa);
-		return -1;
-	}
-	memset(wrc, 0, (size_t)wrc_size);
-	dc_cvac_range(wrc, (size_t)wrc_size);
-	st->ppl.wrc_pa = wrc_pa;
-	st->ppl.wrc_size = wrc_size;
-
-	for (u64 off = 0; off < wrc_size; off += GL2_FTPM_PAGE_SIZE) {
-		u64 pa = wrc_pa + off;
+	for (u64 off = 0; off < meta_size; off += GL2_FTPM_PAGE_SIZE) {
+		u64 pa = meta_pa + off;
 
 		if (pa < dram_base || pa - dram_base >= dram_size)
 			continue;
 		u64 idx = (pa - dram_base) >> 14;
 
-		if (idx >= max_pages)
+		if (idx >= max_pages || (idx >> 1) >= tbl_size)
 			continue;
 		if (idx & 1ULL)
 			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0x0fU) |
@@ -625,6 +647,7 @@ static int gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
 					     GL2_PPL_TYPE_PRIVATE);
 	}
 
+	dc_cvac_range(meta, (size_t)meta_size);
 	gl2_ftpm_register_fdt_mmio(st, ro, fdt);
 	return 0;
 }
@@ -713,9 +736,9 @@ static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *
 	return false;
 }
 
-static bool gl2_ftpm_region_clear(const void *fdt, const void *kernel, u64 phys)
+static bool gl2_ftpm_region_clear_range(const void *fdt, const void *kernel,
+					u64 phys, u64 size)
 {
-	u64 size = GL2_FTPM_TOTAL_SIZE;
 
 	if (ranges_overlap(phys, size, (u64)(uintptr_t)fdt, fdt_totalsize(fdt)))
 		return false;
@@ -768,7 +791,7 @@ static bool gl2_ftpm_region_clear(const void *fdt, const void *kernel, u64 phys)
 }
 
 static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys,
-				 u64 wrc_pa, u64 wrc_size)
+				 u64 meta_pa, u64 meta_size)
 {
 	if (fdt_open_into(fdt, fdt, fdt_bufsize))
 		return -1;
@@ -796,20 +819,20 @@ static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys,
 	    fdt_setprop_empty(fdt, rnode, "no-map"))
 		return -1;
 
-	if (wrc_size) {
-		char wname[64];
+	if (meta_size) {
+		char mname[64];
 
-		snprintf(wname, sizeof(wname), "aura-gl2-ppl-wrc@%lx", wrc_pa);
-		int wnode = fdt_subnode_offset(fdt, resv, wname);
+		snprintf(mname, sizeof(mname), "aura-gl2-ppl-meta@%lx", meta_pa);
+		int mnode = fdt_subnode_offset(fdt, resv, mname);
 
-		if (wnode < 0)
-			wnode = fdt_add_subnode(fdt, resv, wname);
-		if (wnode < 0)
+		if (mnode < 0)
+			mnode = fdt_add_subnode(fdt, resv, mname);
+		if (mnode < 0)
 			return -1;
-		fdt64_t wreg[2] = { cpu_to_fdt64(wrc_pa), cpu_to_fdt64(wrc_size) };
+		fdt64_t mreg[2] = { cpu_to_fdt64(meta_pa), cpu_to_fdt64(meta_size) };
 
-		if (fdt_setprop(fdt, wnode, "reg", wreg, sizeof(wreg)) ||
-		    fdt_setprop_empty(fdt, wnode, "no-map"))
+		if (fdt_setprop(fdt, mnode, "reg", mreg, sizeof(mreg)) ||
+		    fdt_setprop_empty(fdt, mnode, "no-map"))
 			return -1;
 	}
 
@@ -821,9 +844,9 @@ static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys,
 
 	fdt64_t dreg[4] = {
 		cpu_to_fdt64(phys), cpu_to_fdt64(GL2_FTPM_TOTAL_SIZE),
-		cpu_to_fdt64(wrc_pa), cpu_to_fdt64(wrc_size),
+		cpu_to_fdt64(meta_pa), cpu_to_fdt64(meta_size),
 	};
-	size_t dreg_sz = wrc_size ? sizeof(dreg) : sizeof(reg);
+	size_t dreg_sz = meta_size ? sizeof(dreg) : sizeof(reg);
 
 	if (fdt_setprop_string(fdt, dnode, "compatible", "aurora,gl2-ftpm-v1") ||
 	    fdt_setprop(fdt, dnode, "reg", dreg, (int)dreg_sz) ||
@@ -866,12 +889,24 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	 * overlap with FDT, kernel, initrd, or existing reserved-memory nodes.
 	 */
 	if (ctxr_exec_window(&ctxr_base, &ctxr_size) &&
-	    ctxr_size >= (64ULL * SZ_1M)) {
-		u64 cand = ALIGN_DOWN(ctxr_base + ctxr_size - (8ULL * SZ_1M), SZ_16K);
+	    ctxr_size >= (16ULL * SZ_1M)) {
+		u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
+		u64 cand = 0;
 
-		if (!gl2_ftpm_region_clear(fdt, kernel, cand)) {
-			printf("GL2-fTPM: CTXR placement 0x%lx overlaps active boot region\n",
-			       cand);
+		/* Probe downward from ctxr_top - 2 MiB in 2 MiB steps to stay clear of reservations. */
+		for (u64 off = 2ULL * SZ_1M; off <= 8ULL * SZ_1M && off < ctxr_size;
+		     off += 2ULL * SZ_1M) {
+			u64 try_pa = (ctxr_base + ctxr_size - off) & ~mask;
+
+			if (gl2_ftpm_region_clear_range(fdt, kernel, try_pa,
+							GL2_FTPM_TOTAL_SIZE)) {
+				cand = try_pa;
+				break;
+			}
+		}
+		if (!cand) {
+			printf("GL2-fTPM: no clear 720 KiB CTXR placement in 0x%lx+%lu MiB\n",
+			       ctxr_base, ctxr_size >> 20);
 			p256_wipe(boot_entropy, sizeof(boot_entropy));
 			return -1;
 		}
@@ -905,7 +940,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->secboot_enforcing = secboot_enforcing() ? 1U : 0U;
 
 	gl2_ftpm_init_cpu_slots(st);
-	if (gl2_ftpm_init_ppl(base, st, ro, fdt, phys)) {
+	if (gl2_ftpm_init_ppl(st, ro, fdt, kernel, phys)) {
 		p256_wipe(boot_entropy, sizeof(boot_entropy));
 		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
 		return -1;
@@ -921,7 +956,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	}
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys,
-				  st->ppl.wrc_pa, st->ppl.wrc_size)) {
+				  st->ppl.meta_pa, st->ppl.meta_size)) {
 		printf("GL2-fTPM: failed to publish DT nodes\n");
 		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
 		return -1;
@@ -992,8 +1027,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	sysop("dsb sy");
 	ic_ialluis();
 
-	printf("GL2-fTPM: installed at 0x%lx (%u KiB, blob %zu B, mask 0x%x, %u events, tcg_log %u B, ppl_mmio %u)\n",
-	       phys, GL2_FTPM_TOTAL_SIZE >> 10, blob_size,
+	printf("GL2-fTPM: installed at 0x%lx (%u KiB core, ppl_meta 0x%lx+%lu KiB, blob %zu B, mask 0x%x, %u events, tcg_log %u B, ppl_mmio %u)\n",
+	       phys, GL2_FTPM_TOTAL_SIZE >> 10, st->ppl.meta_pa,
+	       st->ppl.meta_size >> 10, blob_size,
 	       ro->boot_measured_mask, ro->event_count, ro->tcg_log_len,
 	       ro->ppl_mmio_count);
 	return 0;

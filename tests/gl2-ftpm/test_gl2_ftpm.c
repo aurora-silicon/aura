@@ -88,6 +88,7 @@ static void init_test_env(struct gl2_ftpm_state **st_out,
 	/* Initialize Open-PPL DRAM & carveout ownership map */
 	memset(mock_dram, 0, sizeof(mock_dram));
 	memset(gl2_ppl_host_wrc_buf, 0, sizeof(gl2_ppl_host_wrc_buf));
+	memset(gl2_ppl_host_tbl_buf, 0, sizeof(gl2_ppl_host_tbl_buf));
 	gl2_ppl_host_va_to_pa_fn = mock_va_to_pa;
 	st->ppl.dram_base = MOCK_DRAM_BASE;
 	st->ppl.dram_size = 0x2000000ULL; /* 32 MiB covering mock_dram + carveout */
@@ -408,7 +409,7 @@ int main(int argc, char **argv)
 				0, 0, 1, NULL) == GL2_PPL_TYPE_RO_VIEW);
 		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_FTPM_MBOX_OFF,
 				0, 0, 1, NULL) == GL2_PPL_TYPE_MAILBOX);
-		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_PPL_TABLE_OFF,
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, st->ppl.carveout_pa + GL2_FTPM_STACKS_OFF,
 				0, 0, 1, NULL) == GL2_PPL_TYPE_PRIVATE);
 		assert(call_gl2(GL2_PPL_OP_QUERY_PA, MOCK_DRAM_BASE, 0, 0, 1, NULL) ==
 		       GL2_PPL_TYPE_NORMAL);
@@ -1097,7 +1098,7 @@ int main(int argc, char **argv)
 	 *     - Same-PA writable-to-writable rewrite does not double-count WRC.
 	 *     - Failed CMPXCHG_PTE leaves WRC unchanged; XCHG_PTE accounts cleanly.
 	 *     - Covering L2 (32 MiB) and L1 (64 GiB) writable blocks block PT_PROMOTE.
-	 *     - Contiguous base + GL2_PPL_WRC_OFF table and wrc_pa PRIVATE guards work.
+	 *     - Contiguous base + GL2_PPL_TABLE_OFF (PPL_TABLE + PPL_WRC) and meta_pa PRIVATE guards work.
 	 */
 	{
 		uint64_t slot3 = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE;
@@ -1183,22 +1184,28 @@ int main(int argc, char **argv)
 				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
 		st->ppl.l1_wrc[34 >> 22] = 0U;
 
-		/* Contiguous base + GL2_PPL_WRC_OFF table & wrc_pa PRIVATE/DMA/Stage-2 guards */
-		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x10000U);
+		/* Contiguous base + GL2_PPL_TABLE_OFF (PPL_TABLE + PPL_WRC) & meta_pa PRIVATE guards */
+		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x20000U);
 		assert(big != NULL);
 		memcpy(big, carveout, GL2_FTPM_TOTAL_SIZE);
 		struct gl2_ftpm_state *bst = (struct gl2_ftpm_state *)(big + GL2_FTPM_STATE_OFF);
-		uint64_t wrc_pa = MOCK_DRAM_BASE + 0x2400000ULL;
-		bst->ppl.wrc_pa = wrc_pa;
+		uint64_t meta_pa = MOCK_DRAM_BASE + 0x2400000ULL;
+		bst->ppl.meta_pa = meta_pa;
+		bst->ppl.tbl_size = 0x10000U;
+		bst->ppl.wrc_off = GL2_PPL_TABLE_OFF + 0x10000U;
 		bst->ppl.wrc_size = 0x10000U;
-		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, wrc_pa, 0, 0, 1, NULL) ==
+		bst->ppl.meta_size = 0x20000U;
+		memcpy(big + GL2_PPL_TABLE_OFF, gl2_ppl_host_tbl_buf, sizeof(gl2_ppl_host_tbl_buf));
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, meta_pa, 0, 0, 1, NULL) ==
 		       GL2_PPL_TYPE_PRIVATE);
-		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, wrc_pa, 0x4000ULL,
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, meta_pa + 0x10000ULL,
+					 0, 0, 1, NULL) == GL2_PPL_TYPE_PRIVATE);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, meta_pa, 0x20000ULL,
 					 0, 1, NULL) == -1);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL,
-					 wrc_pa, 0, 1, NULL) == -1);
+					 meta_pa, 0, 1, NULL) == -1);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[6],
-					 wrc_pa | slot3, 3, 1, NULL) == -1);
+					 meta_pa | slot3, 3, 1, NULL) == -1);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[6],
 					 pa_vic | slot3, 3, 1, NULL) == 0);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim,

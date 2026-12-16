@@ -61,6 +61,8 @@
 static int (*gl2_ppl_host_va_to_pa_fn)(uint64_t va, int want_write, uint64_t *pa_out);
 /* Fallback L3 WRC buffer when a host harness keeps wrc_size == 0 (covers 1 GiB). */
 static uint16_t gl2_ppl_host_wrc_buf[65536];
+/* Fallback 4-bit type table when a host harness keeps tbl_size == 0 (covers 1 GiB). */
+static uint8_t gl2_ppl_host_tbl_buf[32768];
 #endif
 
 static inline int gl2_ppl_type_is_pt(uint8_t t)
@@ -342,6 +344,20 @@ static inline int gl2_ppl_pa_to_idx(const struct gl2_ftpm_state *st,
 	return 0;
 }
 
+static inline uint8_t *gl2_ppl_tbl_ptr(uintptr_t base,
+				       const struct gl2_ftpm_state *st,
+				       uint64_t byte_off)
+{
+	if (st->ppl.tbl_size > byte_off &&
+	    st->ppl.meta_size >= st->ppl.tbl_size)
+		return (uint8_t *)(uintptr_t)(base + GL2_PPL_TABLE_OFF);
+#ifdef GL2_FTPM_HOST_TEST
+	if (st->ppl.tbl_size == 0ULL && byte_off < sizeof(gl2_ppl_host_tbl_buf))
+		return gl2_ppl_host_tbl_buf;
+#endif
+	return NULL;
+}
+
 static inline uint8_t gl2_ppl_get_type(uintptr_t base,
 				       const struct gl2_ftpm_state *st,
 				       uint64_t pa)
@@ -359,9 +375,9 @@ static inline uint8_t gl2_ppl_get_type(uintptr_t base,
 		return GL2_PPL_TYPE_PRIVATE;
 	}
 
-	if (st->ppl.wrc_size &&
-	    pa >= st->ppl.wrc_pa &&
-	    pa - st->ppl.wrc_pa < st->ppl.wrc_size)
+	if (st->ppl.meta_size && st->ppl.meta_pa &&
+	    pa >= st->ppl.meta_pa &&
+	    pa - st->ppl.meta_pa < st->ppl.meta_size)
 		return GL2_PPL_TYPE_PRIVATE;
 
 	uint64_t idx = 0;
@@ -371,7 +387,10 @@ static inline uint8_t gl2_ppl_get_type(uintptr_t base,
 		return GL2_PPL_TYPE_NORMAL;
 	}
 
-	const uint8_t *tbl = (const uint8_t *)(base + GL2_PPL_TABLE_OFF);
+	const uint8_t *tbl = gl2_ppl_tbl_ptr(base, st, idx >> 1);
+
+	if (!tbl)
+		return GL2_PPL_TYPE_RESERVED;
 	uint8_t byte = tbl[idx >> 1];
 
 	return (uint8_t)((idx & 1ULL) ? (byte >> 4) : (byte & 0x0fU));
@@ -386,7 +405,10 @@ static inline int gl2_ppl_set_type(uintptr_t base,
 	if (gl2_ppl_pa_to_idx(st, pa, &idx) != 0)
 		return -34; /* -ERANGE */
 
-	uint8_t *tbl = (uint8_t *)(base + GL2_PPL_TABLE_OFF);
+	uint8_t *tbl = gl2_ppl_tbl_ptr(base, st, idx >> 1);
+
+	if (!tbl)
+		return -34;
 	uint8_t byte = tbl[idx >> 1];
 
 	if (idx & 1ULL)
@@ -421,8 +443,11 @@ static inline uint16_t *gl2_ppl_l3_wrc_slot(uintptr_t base,
 {
 	if (idx >= st->ppl.max_pages || idx >= GL2_PPL_MAX_PAGES)
 		return NULL;
-	if (st->ppl.wrc_size >= (idx + 1ULL) * sizeof(uint16_t))
-		return (uint16_t *)(uintptr_t)(base + GL2_PPL_WRC_OFF) + idx;
+	if (st->ppl.wrc_size >= (idx + 1ULL) * sizeof(uint16_t) &&
+	    st->ppl.meta_size >= st->ppl.wrc_size &&
+	    st->ppl.wrc_off >= GL2_PPL_TABLE_OFF &&
+	    st->ppl.wrc_off - GL2_PPL_TABLE_OFF <= st->ppl.meta_size - st->ppl.wrc_size)
+		return (uint16_t *)(uintptr_t)(base + st->ppl.wrc_off) + idx;
 #ifdef GL2_FTPM_HOST_TEST
 	if (st->ppl.wrc_size == 0ULL && idx < 65536ULL)
 		return &gl2_ppl_host_wrc_buf[idx];
@@ -654,8 +679,8 @@ static int gl2_ppl_block_range_clean(uintptr_t base,
 	    gl2_ppl_ranges_overlap(pa, size, st->ppl.carveout_pa, st->ppl.carveout_size))
 		return 0;
 
-	if (st->ppl.wrc_size &&
-	    gl2_ppl_ranges_overlap(pa, size, st->ppl.wrc_pa, st->ppl.wrc_size))
+	if (st->ppl.meta_size && st->ppl.meta_pa &&
+	    gl2_ppl_ranges_overlap(pa, size, st->ppl.meta_pa, st->ppl.meta_size))
 		return 0;
 
 	if (gl2_ppl_find_mmio(st, pa, size) != NULL)
@@ -680,7 +705,10 @@ static int gl2_ppl_block_range_clean(uintptr_t base,
 	if (idx_end > st->ppl.max_pages || idx_end > GL2_PPL_MAX_PAGES)
 		return 0;
 
-	const uint8_t *tbl = (const uint8_t *)(base + GL2_PPL_TABLE_OFF);
+	const uint8_t *tbl = gl2_ppl_tbl_ptr(base, st, (idx_end - 1ULL) >> 1);
+
+	if (!tbl)
+		return 0;
 
 	/* Fast path: aligned byte scan */
 	if ((idx_start & 1ULL) == 0ULL && (idx_end & 1ULL) == 0ULL) {

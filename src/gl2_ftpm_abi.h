@@ -6,18 +6,26 @@
  * Shared ABI between Aura's resident GL2 fTPM monitor and the Linux
  * tpm_apple_gl2 + aurora-attest drivers.
  *
- * Contiguous 4816 KiB (301 x 16 KiB) physical carveout, mapped by Linux into
- * one contiguous kernel VA window with per-region hardware SPRR permissions:
+ * Contiguous 720 KiB (45 x 16 KiB) core physical carveout (placed inside the
+ * hardware-locked CTXR exec window on M4/M5 so secondary CPUs can fetch CODE),
+ * plus a dynamically sized PPL metadata carveout (reg tuple 1, allocated in
+ * general DRAM outside CTXR, no-map) mapped by Linux contiguously right after
+ * STACKS inside one kernel VA window with per-region hardware SPRR permissions:
  *
+ *   reg[0] (core, 720 KiB):
  *   [0x00000, 0x10000)   CODE       64 KiB  SPRR slot 0  (G:RX, N:--)
  *   [0x10000, 0x20000)   STATE      64 KiB  SPRR slot 1  (G:RW, N:--)
  *   [0x20000, 0x30000)   RO_VIEW    64 KiB  SPRR slot 8  (G:RW, N:RO)
  *   [0x30000, 0x34000)   MAILBOX    16 KiB  SPRR slot 3  (G:RW, N:RW)
  *   [0x34000, 0xb4000)   STACKS    512 KiB  SPRR slot 1  (G:RW, N:--)
- *   [0xb4000, 0x4b4000)  PPL_TABLE   4 MiB  SPRR slot 1  (G:RW, N:--)
  *
- * PPL_TABLE stores a 4-bit physical page ownership tag per 16 KiB DRAM page,
- * covering up to 128 GiB of physical memory inside GL2-private RAM.
+ *   reg[1] (ppl_meta, general DRAM, <= 20 MiB, mapped at base + 0xb4000):
+ *   [0xb4000, +tbl_size) PPL_TABLE   4-bit page ownership tag per 16 KiB page
+ *   [+tbl_size, +wrc_sz) PPL_WRC    16-bit writable-mapping refcount per page
+ *
+ * Together PPL_TABLE + PPL_WRC cover up to 128 GiB of physical DRAM (2.5 MiB
+ * on 16 GiB, 7.5 MiB on 48 GiB, 20 MiB on 128 GiB) without consuming the CTXR
+ * executable window.
  *
  * Per-CPU GL2 stacks are 16 KiB each (32 x 16 KiB = 512 KiB) and are assigned
  * strictly inside GL2 from hardware MPIDR_EL1 affinity (never caller-supplied).
@@ -44,18 +52,18 @@
 #define GL2_FTPM_MBOX_SIZE	_GL2_U(0x04000)
 #define GL2_FTPM_STACKS_OFF	_GL2_U(0x34000)
 #define GL2_FTPM_STACKS_SIZE	_GL2_U(0x80000)
-#define GL2_PPL_TABLE_OFF	_GL2_U(0xb4000)
-#define GL2_PPL_TABLE_SIZE	_GL2_U(0x400000) /* 4 MiB = 8M x 4-bit entries = 128 GiB */
-#define GL2_PPL_MAX_PAGES	_GL2_U(0x800000)
-#define GL2_FTPM_TOTAL_SIZE	_GL2_U(0x4b4000)
+#define GL2_FTPM_CORE_SIZE	_GL2_U(0xb4000)   /* 720 KiB core (CTXR-resident) */
+#define GL2_FTPM_TOTAL_SIZE	GL2_FTPM_CORE_SIZE
 
 /*
- * Companion per-page writable-mapping refcount (WRC) table allocated in
- * general DRAM (outside the CTXR exec window) and mapped by Linux contiguously
- * right after PPL_TABLE as SPRR slot 1 (G:RW, N:--).
+ * Dynamically sized PPL metadata region (reg tuple 1, general DRAM outside
+ * CTXR) mapped contiguously at base + GL2_PPL_TABLE_OFF as SPRR slot 1.
  */
-#define GL2_PPL_WRC_OFF		GL2_FTPM_TOTAL_SIZE
+#define GL2_PPL_TABLE_OFF	GL2_FTPM_CORE_SIZE
+#define GL2_PPL_TABLE_MAX_SIZE	_GL2_U(0x400000)  /* 4 MiB = 8M x 4-bit entries = 128 GiB */
 #define GL2_PPL_WRC_MAX_SIZE	_GL2_U(0x1000000) /* 16 MiB = 8M x uint16_t = 128 GiB */
+#define GL2_PPL_META_MAX_SIZE	_GL2_U(0x1400000) /* 20 MiB max (PPL_TABLE + PPL_WRC) */
+#define GL2_PPL_MAX_PAGES	_GL2_U(0x800000)
 #define GL2_PPL_L2_WRC_COUNT	_GL2_U(4096)      /* 128 GiB / 32 MiB L2 blocks */
 #define GL2_PPL_L1_WRC_COUNT	_GL2_U(8)         /* up to 512 GiB / 64 GiB L1 blocks */
 
@@ -271,7 +279,10 @@ struct gl2_ppl_state {
 	uint64_t max_pages;
 	uint64_t carveout_pa;
 	uint64_t carveout_size;
-	uint64_t wrc_pa;
+	uint64_t meta_pa;
+	uint64_t meta_size;
+	uint64_t tbl_size;
+	uint64_t wrc_off;
 	uint64_t wrc_size;
 	uint64_t gxf_lock_val;
 	uint64_t vmsa_lock_val;
