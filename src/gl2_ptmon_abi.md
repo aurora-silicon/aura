@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.12)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.13)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -154,7 +154,7 @@ the mailbox, signature verification and log replay.
    final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
    6 and transitions the CPU to `REARMED`.
 
-### Complete opcode table (ABI v1.12, `0x0100..0x011F`, `0x0150`)
+### Complete opcode table (ABI v1.13, `0x0100..0x011F`, `0x0150`)
 
 Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
 be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
@@ -166,8 +166,8 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
-| `0x0100` | `VERSION` | `0..0` | `x0 = 0x0001000C`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0`, `GUEST_VBAR` (PT/scanner bits clear) | All supported feature bits including `EXEC_APPROVE`, `PATCH_EXEC`, `ADOPT_DIAG`, and `GUEST_VBAR` (`REGS_MODE = 0`) |
-| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..23)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_PATCH_WORDS = 64`, `GUEST_VBAR_SLOTS = 4`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_PATCH_WORDS = 64`, `GUEST_VBAR_SLOTS = 4`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
+| `0x0100` | `VERSION` | `0..0` | `x0 = 0x0001000D`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0`, `GUEST_VBAR` (PT/scanner bits clear; bits 22..23 reserved for v1.9 DMA) | All supported feature bits including `EXEC_APPROVE`, `PATCH_EXEC` (bit 24), `ADOPT_DIAG` (bit 25), and `GUEST_VBAR` (bit 26) (`REGS_MODE = 0`; bits 22..23 reserved for v1.9 DMA) |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..21, 25..26; 22..24 reserved for v1.9 DMA)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk, monitor-window freeze, and initial kernel-text scan + promotion (`ORDINARY -> KERNEL_EXEC`) |
 | `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
@@ -194,7 +194,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x011A` | `WRITE_RANGE` | `x1..x5` | `x0 = -95` (`REGS`) / `0`, `x1 = acc/fail` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Compact range SET/CLEAR/CHPROT |
 | `0x011B` | `AT_EXEC` | `x1 = req_pa`, `x2 = flags (0)` | `x0 = 0`, `x1 = PAR_EL1` | Copies `gl2_pt_at_req` via `mon_ttbr0`; validates `at_op`, `hcr` (`E2H\|VM`, `!TGE`), `vtcr`; accepts **any** aligned `s2_root_pa`; runs `AT` in GL2 and restores host state | Same, plus refuses `MONITOR` `req_pa` and pins typed `S2_PT` root |
 | `0x011C` | `GET_STATS` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = op (0x0100..0x011F)` / `0` (total calls) / `1` (total errors), `x3 = flags` (`BIT(0)` = reset CPU counters) | `x0 = 0`, `x1 = count` | Reads (or resets) per-CPU per-op counter | Identical |
-| `0x011D` | `GET_LAST_ERR` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = field` (`0`=summary, `1`=arg0, `2`=arg1, `3`=seq, `4`=code, `5`=op; ABI v1.11: `6`=adopt_pa, `7`=adopt_va, `8`=adopt_rule, `9`=adopt_insn, `10`=adopt_pte), `x3 = flags` (`BIT(0)` = clear, fields `0..5` only) | `x0 = 0`, `x1 = val` | Returns last refusal details (`field=0`: `err32 \| op16<<32 \| seq16<<48`) or structured `ADOPT` refusal fields (`6..10`) without debugger | Identical |
+| `0x011D` | `GET_LAST_ERR` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = field` (`0`=summary, `1`=arg0, `2`=arg1, `3`=seq, `4`=code, `5`=op; ABI v1.12: `6`=adopt_pa, `7`=adopt_va, `8`=adopt_rule, `9`=adopt_insn, `10`=adopt_pte), `x3 = flags` (`BIT(0)` = clear, fields `0..5` only) | `x0 = 0`, `x1 = val` | Returns last refusal details (`field=0`: `err32 \| op16<<32 \| seq16<<48`) or structured `ADOPT` refusal fields (`6..10`) without debugger | Identical |
 | `0x011E` | `SET_PANIC_ENTRY` | `x1 = entry_va` (`0` = clear before arming), `x2 = panic_arg`, `x3..x5 = 0` | `x0 = 0`, `x1 = 0` | Registers kernel upper-half panic entry for non-intact GL2 aborts (`GXF_ABORT_EL1`, bad SP); 4-byte aligned upper-half VA | Same, plus walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
 | `0x011F` | `PATCH_EXEC` | `x1 = target_va`, `x2 = insn \| buf_pa \| u64`, `x3 = word_count`, `x4 = flags`, `x5 = 0` | `x0 = -95` (`REGS`) / `0`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Mediated write to a `KERNEL_EXEC` frame (single word, 1..64 word range/fill, or 64-bit literal) via `mon_ttbr0` after instruction scanning + D-cache/I-cache maintenance |
 | `0x0150` | `SET_GUEST_VBAR` | `x1 = vbar_va`, `x2 = slot (0..3)`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Pre-arming write-once registration of canonical 2 KiB-aligned upper-half guest `VBAR_EL1` (`-EACCES` once any CPU is armed, `-EBUSY` if slot already set) | Same, plus walks `kernel_root_pa` to verify `KERNEL_EXEC` (`k_exec && !writable`) and pins the frame (`ref_cnt += 1`) against demotion |
@@ -213,8 +213,8 @@ speed without making `genter` calls:
    `last_err_op`, `last_err_arg0`, `last_err_arg1`, `last_err_seq`,
    `total_calls`), two always-on 64-bit liveness breadcrumbs, (appended at
    offset `GL2_PT_DIAG_RESET_OFF = 10304` in ABI v1.8) `struct gl2_pt_cpu_reset_diag cpu_reset[32]`,
-   and (appended at offset `GL2_PT_DIAG_ADOPT_OFF = 10816` in ABI v1.11,
-   preserving all v1.4–v1.10 offsets) `struct gl2_pt_adopt_diag adopt_fail`
+   and (appended at offset `GL2_PT_DIAG_ADOPT_OFF = 10816` in ABI v1.12,
+   preserving all v1.4–v1.11 offsets) `struct gl2_pt_adopt_diag adopt_fail`
    (64 bytes: `seq`, `err`, `fail_pa`, `fail_va`, `pte`, `rule_id`, `insn`,
    `reason`, `level`, `reserved`):
    * `last_op_entered` (`+304`): written in `gl2_ftpm_entry` immediately after
@@ -1239,21 +1239,18 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x0001000C` for v1.12; backwards-compatible with v1.4–v1.11 callers), `x1 = feature_flags`
-  (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
-  `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
-  `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
-  `WRITE_RANGE`, `AT_EXEC`, `REGS_MODE`, `DIAG`, `CRASH_REC`, `PATCH_EXEC`,
-  `ADOPT_DIAG`, `GUEST_VBAR`).
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x0001000D` for v1.13; backwards-compatible with v1.4–v1.12 callers; v1.9 reserved for DMA isolation), `x1 = feature_flags`
+  (`L2_BLOCKS`..`CRASH_REC` on bits `0..21`; bits `22..23` reserved for v1.9 DMA;
+  `PATCH_EXEC` bit 24, `ADOPT_DIAG` bit 25, `GUEST_VBAR` bit 26).
 
 ### `0x0101` — `GL2_PT_OP_GET_CAPS`
-* **Arguments:** `x1 = cap_id` (`0..23`: `MAX_BATCH`, `GRANULE_SHIFT`,
+* **Arguments:** `x1 = cap_id` (`0..21`: `MAX_BATCH`, `GRANULE_SHIFT`,
   `RAM_BASE`, `RAM_SIZE`, `FRAME_TABLE_PA`, `FRAME_TABLE_SIZE`, `MAX_CPUS`,
   `MON_ASID`, `TCR_MUTABLE_MASK`, `SCTLR_MUTABLE_MASK`, `HCR_GUEST_MUST_SET`,
   `HCR_GUEST_MUST_CLR`, `MAX_RANGE`, `MODE`, `DIAG_RO_OFF`, `DIAG_RO_SIZE`,
   `TCR_SET_ONLY_MASK`, `TCR_CLR_ONLY_MASK`, `SCTLR_SET_ONLY_MASK`,
-  `SCTLR_CLR_ONLY_MASK`, `CRASH_RO_OFF`, `CRASH_RO_SIZE`, `MAX_PATCH_WORDS`,
-  `GUEST_VBAR_SLOTS`)
+  `SCTLR_CLR_ONLY_MASK`, `CRASH_RO_OFF`, `CRASH_RO_SIZE`; `22..24` reserved
+  for v1.9 DMA; `25`: `MAX_PATCH_WORDS`, `26`: `GUEST_VBAR_SLOTS`)
 * **Returns:** `x0 = 0, x1 = value`; or `x0 = -EINVAL, x1 = 0`.
 
 ### `0x0102` — `GL2_PT_OP_SET_LAYOUT`
@@ -1274,7 +1271,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   page(s) and ancestor path slots, adopts all kernel Stage-1 table pages and
   leaf references iteratively (with full fault rollback), records
   `kernel_root_pa`, issues `TLBI ALLE2IS + ALLE1IS`, and commits `active = 1`.
-* **Initial kernel-text promotion (ABI v1.10):** During Pass 2 of `ADOPT`,
+* **Initial kernel-text promotion (ABI v1.11):** During Pass 2 of `ADOPT`,
   any `GL2_PT_FRAME_ORDINARY` frame mapped by a kernel-executable leaf
   (`k_exec == 1 && !writable`, including both `G:--, N:RX` and `G:RX, N:RX`
   kernel RX slots; GL2-only executable mappings with `k_exec == 0 && g_exec == 1`
@@ -1290,7 +1287,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   in the adopted initial kernel text, and `RETYPE(pa, ORDINARY, 0, 0)` can
   later reclaim `init` text frames (`free_initmem()`) once all executable
   mappings are cleared (`x_map_cnt == 0`).
-* **Self-describing refusal diagnostics and zero-partial-state rollback (ABI v1.11, `GL2_PT_FEAT_ADOPT_DIAG`):**
+* **Self-describing refusal diagnostics and zero-partial-state rollback (ABI v1.12, `GL2_PT_FEAT_ADOPT_DIAG`):**
   Whenever `ADOPT` returns a negative error, the monitor leaves **zero partial
   state**: the entire frame table is restored byte-for-byte (all Pass-1 table
   claims, `GL2_FR_FROZEN` bits, Pass-2 refcounts, and promoted `KERNEL_EXEC`
@@ -1528,7 +1525,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 * **Arguments:** `x1 = s2_root_pa` (or `0` to reuse the already-loaded
   `active_s2_root_pa` from `SET_STAGE2`), `x2 = vttbr_meta | (vbar_slot << 1)`
   (`VMID[63:48] | vbar_slot[2:1] | CnP[0]`; bits `[2:1]` select registered guest
-  `VBAR_EL1` slot `0..3`, ABI v1.12; pass `0` for slot 0), `x3 = vtcr_el2`,
+  `VBAR_EL1` slot `0..3`, ABI v1.13; pass `0` for slot 0), `x3 = vtcr_el2`,
   `x4 = guest_hcr_el2`, `x5 = guest_hcrx_el2`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`. In `FULL` mode, `guest_vbar_el1[vbar_slot]`
@@ -1568,7 +1565,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 * **Semantics:** Combined Stage-2 context switch + monitor-internal `TGE=0`
   TLB maintenance window + restore in a single call (covers all 6 KVM
   `tlb_exec` sequences). When `GL2_PT_S2_TLBI_OP_HAS_VTCR` (bit 31 of `x3`,
-  added in ABI v1.9) is set, `x3[63:32]` carries `VTCR_EL2[31:0]` (validated
+  added in ABI v1.10) is set, `x3[63:32]` carries `VTCR_EL2[31:0]` (validated
   via the same 16 KiB `VTCR_EL2` rules, pinning all `N` concatenated Stage-2
   root pages in `FULL` mode and temporarily installing `VTCR_EL2` around the
   TLBI so cross-VM or post-wake maintenance never runs with stale `VS`/`TG0`
@@ -1768,7 +1765,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
     stack pointer rather than the kernel's `current` task pointer, so a Linux
     panic stub must account for that before calling helpers that read `current`.
 
-### `0x011F` — `GL2_PT_OP_PATCH_EXEC` *(ABI v1.10)*
+### `0x011F` — `GL2_PT_OP_PATCH_EXEC` *(ABI v1.11)*
 * **Arguments:**
   * `x1 = target_va`: upper-half kernel VA (`(target_va >> 48) == 0xFFFF`),
     4-byte aligned (8-byte aligned when `GL2_PT_PATCH_F_LITERAL64` is set).
@@ -1857,7 +1854,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
      patterns belongs in a non-executable `ORDINARY` RO frame rather than in a
      `KERNEL_EXEC` frame.
 
-### `0x0150` — `GL2_PT_OP_SET_GUEST_VBAR` *(ABI v1.12, `GL2_PT_FEAT_GUEST_VBAR`)*
+### `0x0150` — `GL2_PT_OP_SET_GUEST_VBAR` *(ABI v1.13, `GL2_PT_FEAT_GUEST_VBAR`)*
 * **Arguments:** `x1 = vbar_va`, `x2 = slot` (`0..GL2_PT_MAX_GUEST_VBAR_SLOTS - 1`,
   i.e. `0..3`), `x3 = flags` (`0`), `x4..x5 = 0`
 * **Returns:** `x0 = 0, x1 = 0` on success, or negative `GL2_PT_ERR_*`:

@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(12)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(13)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -125,9 +125,10 @@
 #define GL2_PT_FEAT_REGS_MODE		(_GL2_PT_ULL(1) << 19) /* Bring-up regs-only mode (NO security guarantee) */
 #define GL2_PT_FEAT_DIAG		(_GL2_PT_ULL(1) << 20) /* Per-CPU call counters & last-error diagnostics */
 #define GL2_PT_FEAT_CRASH_REC		(_GL2_PT_ULL(1) << 21) /* RO_VIEW crash record, breadcrumbs & SET_PANIC_ENTRY */
-#define GL2_PT_FEAT_PATCH_EXEC		(_GL2_PT_ULL(1) << 22) /* GL2_PT_OP_PATCH_EXEC mediated text patching */
-#define GL2_PT_FEAT_ADOPT_DIAG		(_GL2_PT_ULL(1) << 23) /* Structured ADOPT refusal diag in RO_VIEW + GET_LAST_ERR */
-#define GL2_PT_FEAT_GUEST_VBAR		(_GL2_PT_ULL(1) << 24) /* Pre-arming SET_GUEST_VBAR + atomic VBAR swap on guest ctx */
+/* Bits 22..23 reserved for ABI v1.9 DMA isolation (DART/SART) */
+#define GL2_PT_FEAT_PATCH_EXEC		(_GL2_PT_ULL(1) << 24) /* GL2_PT_OP_PATCH_EXEC mediated text patching */
+#define GL2_PT_FEAT_ADOPT_DIAG		(_GL2_PT_ULL(1) << 25) /* Structured ADOPT refusal diag in RO_VIEW + GET_LAST_ERR */
+#define GL2_PT_FEAT_GUEST_VBAR		(_GL2_PT_ULL(1) << 26) /* Pre-arming SET_GUEST_VBAR + atomic VBAR swap on guest ctx */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -152,8 +153,9 @@
 #define GL2_PT_CAP_SCTLR_CLR_ONLY_MASK	_GL2_PT_ULL(19) /* One-way 1->0 bits in SCTLR_EL1 */
 #define GL2_PT_CAP_CRASH_RO_OFF		_GL2_PT_ULL(20) /* Offset of gl2_pt_crash_record inside RO_VIEW */
 #define GL2_PT_CAP_CRASH_RO_SIZE	_GL2_PT_ULL(21) /* Byte size of struct gl2_pt_crash_record (128) */
-#define GL2_PT_CAP_MAX_PATCH_WORDS	_GL2_PT_ULL(22) /* Maximum 32-bit words per PATCH_EXEC call (64) */
-#define GL2_PT_CAP_GUEST_VBAR_SLOTS	_GL2_PT_ULL(23) /* Number of guest VBAR_EL1 registration slots (4) */
+/* Capability keys 22..24 reserved for ABI v1.9 DMA isolation (DART/SART) */
+#define GL2_PT_CAP_MAX_PATCH_WORDS	_GL2_PT_ULL(25) /* Maximum 32-bit words per PATCH_EXEC call (64) */
+#define GL2_PT_CAP_GUEST_VBAR_SLOTS	_GL2_PT_ULL(26) /* Number of guest VBAR_EL1 registration slots (4) */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -209,7 +211,7 @@
 #define GL2_PT_DIAG_RO_OFF		_GL2_PT_U(0x4000)     /* Sub-offset inside 64 KiB RO_VIEW */
 #define GL2_PT_DIAG_OP_SLOTS		_GL2_PT_U(32)         /* Opcodes 0x0100..0x011F */
 #define GL2_PT_DIAG_RESET_OFF		_GL2_PT_U(10304)      /* offsetof(gl2_pt_diag_view, cpu_reset) */
-#define GL2_PT_DIAG_ADOPT_OFF		_GL2_PT_U(10816)      /* offsetof(gl2_pt_diag_view, adopt_fail), ABI v1.11 */
+#define GL2_PT_DIAG_ADOPT_OFF		_GL2_PT_U(10816)      /* offsetof(gl2_pt_diag_view, adopt_fail), ABI v1.12 */
 #define GL2_PT_BREADCRUMB_OP_MASK	_GL2_PT_ULL(0xFFFF)
 #define GL2_PT_BREADCRUMB_SEQ_SHIFT	_GL2_PT_U(16)
 
@@ -272,7 +274,7 @@
 #define GL2_PT_ERR_INFO_ADOPT_PTE	_GL2_PT_ULL(10) /* x1 = adopt_fail.pte (offending descriptor, or 0) */
 #define GL2_PT_ERR_F_CLEAR		(_GL2_PT_ULL(1) << 0)
 
-/* ADOPT refusal reason codes (gl2_pt_adopt_diag.reason, ABI v1.11) */
+/* ADOPT refusal reason codes (gl2_pt_adopt_diag.reason, ABI v1.12) */
 #define GL2_PT_ADOPT_REASON_NONE	_GL2_PT_U(0) /* No recorded ADOPT refusal */
 #define GL2_PT_ADOPT_REASON_PRECOND	_GL2_PT_U(1) /* Precondition, flags, active, or CPUs not parked */
 #define GL2_PT_ADOPT_REASON_MONITOR_WIN	_GL2_PT_U(2) /* Monitor upper-half window verification/freeze failed */
@@ -305,11 +307,11 @@
 /* GL2_PT_OP_ARM_CPU flags (x1) */
 #define GL2_PT_ARM_REARM		(_GL2_PT_ULL(1) << 0) /* Re-arm from PARKED_SLEEP on wake */
 
-/* GL2_PT_OP_PREPARE_SLEEP flags (x1, ABI v1.9) */
+/* GL2_PT_OP_PREPARE_SLEEP flags (x1, ABI v1.10) */
 #define GL2_PT_SLEEP_F_DISABLE_DCACHE	(_GL2_PT_ULL(1) << 0) /* Clean GL2 stack to PoC and clear SCTLR_EL1.C */
 #define GL2_PT_SLEEP_F_ABORT		(_GL2_PT_ULL(1) << 1) /* Abort sleep: PARKED_SLEEP -> REARMED */
 
-/* GL2_PT_OP_ENTER_GUEST_CTX guest VBAR slot selector (in x2 bits [2:1], ABI v1.12) */
+/* GL2_PT_OP_ENTER_GUEST_CTX guest VBAR slot selector (in x2 bits [2:1], ABI v1.13) */
 #define GL2_PT_MAX_GUEST_VBAR_SLOTS	_GL2_PT_U(4)
 #define GL2_PT_ENTER_VBAR_SLOT_SHIFT	_GL2_PT_U(1)
 #define GL2_PT_ENTER_VBAR_SLOT_MASK	(_GL2_PT_ULL(0x3) << 1)
@@ -329,7 +331,7 @@
 #define GL2_PT_S2_TLBI_F_SKIP_S1	(_GL2_PT_ULL(1) << 1) /* Skip follow-up guest VMALLE1IS */
 #define GL2_PT_S2_TLBI_MAX_PAGES	_GL2_PT_U(512)
 #define GL2_PT_S2_TLBI_OP_MASK		_GL2_PT_ULL(0xFF)
-#define GL2_PT_S2_TLBI_OP_HAS_VTCR	(_GL2_PT_ULL(1) << 31) /* x3[63:32] carries VTCR_EL2[31:0] (ABI v1.9) */
+#define GL2_PT_S2_TLBI_OP_HAS_VTCR	(_GL2_PT_ULL(1) << 31) /* x3[63:32] carries VTCR_EL2[31:0] (ABI v1.10) */
 #define GL2_PT_S2_TLBI_VTCR_SHIFT	_GL2_PT_U(32)
 
 /* Sub-op selectors passed in x5 for GL2_PT_S2_TLBI_S1E2 (OS-neutral) */
@@ -356,7 +358,7 @@
 #define GL2_PT_AT_F_SWITCH_S2		(_GL2_PT_U(1) << 1) /* Temporarily switch VTCR/VTTBR */
 
 /*
- * GL2_PT_OP_PATCH_EXEC flags (x4, ABI v1.10; mutually exclusive modes):
+ * GL2_PT_OP_PATCH_EXEC flags (x4, ABI v1.11; mutually exclusive modes):
  *   0                      : single inline 32-bit A64 word in x2[31:0], x3 == 1
  *   GL2_PT_PATCH_F_RANGE   : copy x3 (1..64) 32-bit words from RAM PA x2
  *   GL2_PT_PATCH_F_FILL    : fill x3 (1..64) 32-bit words with inline x2[31:0]
@@ -569,7 +571,7 @@ struct gl2_pt_cpu_reset_diag {
 /*
  * Structured last-ADOPT-refusal diagnostic (64 bytes, naturally aligned).
  * Appended to gl2_pt_diag_view at offset GL2_PT_DIAG_ADOPT_OFF (10816) in
- * ABI v1.11 so all v1.8..v1.10 offsets remain unchanged.
+ * ABI v1.12 so all v1.8..v1.11 offsets remain unchanged.
  */
 struct gl2_pt_adopt_diag {
 	uint64_t seq;      /* +0x00: Monotonic ADOPT refusal sequence (0 if none) */
@@ -594,7 +596,7 @@ struct gl2_pt_diag_view {
 	uint64_t reserved[5];        /* Pad header to 64 bytes */
 	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
 	struct gl2_pt_cpu_reset_diag cpu_reset[GL2_PT_MAX_CPUS]; /* +10304 (0x2840), ABI v1.8 */
-	struct gl2_pt_adopt_diag adopt_fail;                     /* +10816 (0x2A40), ABI v1.11 */
+	struct gl2_pt_adopt_diag adopt_fail;                     /* +10816 (0x2A40), ABI v1.12 */
 };
 
 /*

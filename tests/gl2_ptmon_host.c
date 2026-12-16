@@ -2818,7 +2818,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	/* Version is v1.7 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000CLL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000DLL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -3565,7 +3565,7 @@ static void test_crash_record_panic_entry_and_breadcrumbs(void)
 
 	uint64_t feat = 0, cap = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000CLL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000DLL);
 	assert((feat & GL2_PT_FEAT_CRASH_REC) != 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_CRASH_RO_OFF, &cap) == GL2_PT_OK &&
 	       cap == GL2_PT_CRASH_RO_OFF && cap == 0x8000ULL);
@@ -3852,7 +3852,7 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 static void test_secondary_reset_diag_v18(void)
 {
 	/* ABI v1.8..v1.11 diag layout preserves all v1.4..v1.10 offsets and appends cpu_reset[32] + adopt_fail. */
-	assert(GL2_PT_ABI_VERSION == 0x0001000CULL);
+	assert(GL2_PT_ABI_VERSION == 0x0001000DULL);
 	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
 	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
@@ -4946,7 +4946,7 @@ static void test_sleep_abort_pre_sleep_wake_and_s2_tlbi_vtcr(void)
 	assert(env.pt.cpus[0].start_req_valid == 0);
 	assert(out_req.entry_va == entry_va && out_req.context_arg == 0xBEEFULL);
 
-	/* --- Part 2: STAGE2_TLBI with HAS_VTCR (ABI v1.9) --- */
+	/* --- Part 2: STAGE2_TLBI with HAS_VTCR (ABI v1.10) --- */
 	uint64_t op_with_vtcr = GL2_PT_S2_TLBI_VMALLS12 | GL2_PT_S2_TLBI_OP_HAS_VTCR |
 				(vtcr_l2_16p << GL2_PT_S2_TLBI_VTCR_SHIFT);
 	uint64_t vtcr_calls_before = env.s2_tlbi_vtcr_calls;
@@ -5643,7 +5643,7 @@ static void test_adopt_refusal_diag_and_zero_partial_state(void)
 
 	uint64_t feat = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000CLL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000DLL);
 	assert((feat & GL2_PT_FEAT_ADOPT_DIAG) != 0ULL);
 
 	/* Snapshot entire frame table before any ADOPT attempts */
@@ -5906,7 +5906,7 @@ static void test_mon_ttbr0_no_block_ctrr_ctxr_splitting(void)
 	free(tbl_mem);
 }
 
-/* --- ABI v1.12: Guest VBAR_EL1 mediation + end-to-end FULL-mode Stage-2 KVM lifecycle --- */
+/* --- ABI v1.13: Guest VBAR_EL1 mediation + end-to-end FULL-mode Stage-2 KVM lifecycle --- */
 
 static void test_guest_vbar_and_full_stage2(void)
 {
@@ -5915,7 +5915,11 @@ static void test_guest_vbar_and_full_stage2(void)
 
 	/* --- Part 1: Pre-active refusal, version/caps, fail-closed FULL mode without registration --- */
 	env_init_pre_activate(&env);
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000CLL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000DLL);
+	assert((feat & ((1ULL << 22) | (1ULL << 23))) == 0ULL);
+	assert(gl2_pt_get_caps(&env.pt, 22, &cap) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_get_caps(&env.pt, 23, &cap) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_get_caps(&env.pt, 24, &cap) == GL2_PT_ERR_INVAL);
 	assert((feat & GL2_PT_FEAT_GUEST_VBAR) != 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_GUEST_VBAR_SLOTS, &cap) == GL2_PT_OK);
 	assert(cap == GL2_PT_MAX_GUEST_VBAR_SLOTS && cap == 4ULL);
@@ -6194,7 +6198,7 @@ static void test_guest_vbar_and_full_stage2(void)
 
 	/* --- Part 4: REGS mode guest VBAR backward-compat + opt-in registration --- */
 	env_init_regs(&env);
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000CLL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000DLL);
 	assert((feat & GL2_PT_FEAT_GUEST_VBAR) != 0ULL);
 	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
 	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
@@ -6263,6 +6267,6 @@ int main(void)
 	test_adopt_refusal_diag_and_zero_partial_state();
 	test_mon_ttbr0_no_block_ctrr_ctxr_splitting();
 	test_guest_vbar_and_full_stage2();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.12)\n");
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.13)\n");
 	return 0;
 }
