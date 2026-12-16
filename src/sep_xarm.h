@@ -41,12 +41,24 @@ struct sep_xarm_store {
     u32 count;
 };
 
+/* Every request answered before Linux takes over, for /chosen/aurora,sep-csr-xarm-log. */
+#define SEP_XARM_LOG_MAX 64u
+
 struct sep_xarm_ctx {
     const struct sep_xarm_store *store;
     void *xarm_in;
     void *xarm_out;
     u8 os_uuid[16];
     bool has_os_uuid;
+    /*
+     * QUERY_PROTECTED waits for the xARM buffers, as in Linux. Like Linux's deferred_query, one
+     * query is held: a second before registration replaces the first, whose tag goes unanswered.
+     */
+    bool query_deferred;
+    u64 query_req;
+    u32 refused;
+    u32 log_count;
+    u64 log[SEP_XARM_LOG_MAX][2];
 };
 
 struct sep_xarm_nvme_ops {
@@ -64,6 +76,7 @@ int sep_xarm_load(sep_xarm_read_fn read_blocks, void *read_ctx, struct sep_xarm_
 void sep_xarm_free(struct sep_xarm_store *store);
 int sep_xarm_service(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h, u64 msg0,
                      u32 msg1);
+int sep_xarm_release_query(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h);
 int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_running,
                                 u64 *retained_hi, struct sep_xarm_store *store);
 

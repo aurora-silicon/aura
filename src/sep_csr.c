@@ -53,6 +53,7 @@ const u8 sep_csr_slot_uuid[SEP_CSR_SLOT_UUID_LEN] = {
             (tp)->dma_from_dev((tp)->ctx, (a), (n));                                               \
     } while (0)
 #define TP_XARM(tp, h, m0, m1) ((tp)->xarm_service ? (tp)->xarm_service((tp), (h), (m0), (m1)) : -1)
+#define TP_XARM_READY(tp, h)   ((tp)->xarm_ready ? (tp)->xarm_ready((tp), (h)) : 0)
 #else
 static int asc_tp_send(void *ctx, u64 msg0, u32 msg1);
 static int asc_tp_recv(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us);
@@ -62,6 +63,7 @@ static int asc_tp_recv(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us);
 #define TP_DMA_TO(tp, a, n)     dc_cvac_range((a), (n))
 #define TP_DMA_FROM(tp, a, n)   dc_civac_range((a), (n))
 #define TP_XARM(tp, h, m0, m1)  sep_xarm_service((tp), (h), (m0), (m1))
+#define TP_XARM_READY(tp, h)    sep_xarm_release_query((tp), (h))
 #endif
 
 static const u8 mbl_domain_prefix[14] = "AURORA-MBL-V1";
@@ -1063,7 +1065,8 @@ SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
                              h->xarm_out_iova, h->xarm_size, &tag))
         return -1;
     h->flags |= SEP_HANDOFF_FLAG_XARM_OOL_LIVE;
-    if (wait_for_endpoint(tp, h, SEP_CSR_EP_SKS, 5000000) ||
+    /* Like Linux, answer the protected-data query only once the SEP can read our replies. */
+    if (TP_XARM_READY(tp, h) || wait_for_endpoint(tp, h, SEP_CSR_EP_SKS, 5000000) ||
         sep_csr_register_ool(tp, h, SEP_CSR_EP_SKS, h->sks_in_iova, h->sks_size, h->sks_out_iova,
                              SEP_HANDOFF_SKS_OUT_DECLARED, &tag))
         return -1;
@@ -1324,6 +1327,62 @@ SEP_CSR_EXPORT int sep_csr_export_fdt(void *dt, const struct sep_csr_handoff *h)
     return 0;
 }
 
+/*
+ * Records the xART requests Stage 2 answered for this boot under /chosen/aurora,sep-csr-xarm, so
+ * a boot where the SEP was refused something can be told apart from one where it was not.
+ */
+SEP_CSR_EXPORT int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *xc)
+{
+#ifdef SEP_CSR_HOST
+    if (!dt || !xc)
+        return -1;
+#endif
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (chosen < 0)
+        return -1;
+    int node = fdt_add_subnode(dt, chosen, "aurora,sep-csr-xarm");
+    if (node < 0)
+        return -1;
+    u32 n = xc->log_count < SEP_XARM_LOG_MAX ? xc->log_count : SEP_XARM_LOG_MAX;
+    if (fdt_setprop_u32(dt, node, "requests", xc->log_count) ||
+        fdt_setprop_u32(dt, node, "refused", xc->refused) || fdt_setprop(dt, node, "log", NULL, 0))
+        return -1;
+    for (u32 i = 0; i < n; i++) {
+        if (fdt_appendprop_u64(dt, node, "log", xc->log[i][0]) ||
+            fdt_appendprop_u64(dt, node, "log", xc->log[i][1]))
+            return -1;
+    }
+    return 0;
+}
+
+/*
+ * Reserves the SEP DART's page tables, then reads the OS identity the SEP asks for over xARM.
+ * The reservations move every node stored after /reserved-memory, and creating /reserved-memory
+ * moves all of the root's children, so /chosen is looked up only once they are in place.
+ */
+SEP_CSR_EXPORT int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
+                                                  struct sep_xarm_ctx *xc)
+{
+#ifdef SEP_CSR_HOST
+    if (!dt || (count && !pages) || !xc)
+        return -1;
+#endif
+    if (count) {
+        int parent = ensure_reserved_memory_node(dt);
+        if (parent < 0)
+            return -1;
+        for (size_t i = 0; i < count; i++) {
+            if (add_nomap_resv(dt, parent, "dart", pages[i], SZ_16K) < 0)
+                return -1;
+        }
+    }
+    int ulen = 0;
+    const char *uuid_str =
+        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "apfs-preboot-uuid", &ulen);
+    xc->has_os_uuid = uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, xc->os_uuid);
+    return 0;
+}
+
 /* ---- Stage 2 bare-metal runtime attach & handoff ---- */
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1358,8 +1417,8 @@ static bool stage2_warm_sep_present(void)
 }
 
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
-static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h,
-                                 const struct sep_csr_log *log, u64 offset)
+static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const struct sep_csr_log *log,
+                                 u64 offset)
 {
     int sep_node = sep_node_offset(dt);
     if (sep_node < 0)
@@ -1397,17 +1456,11 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
 
     u64 dart_pages[16];
     size_t dart_page_cnt = 0;
-    if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt))
+    static struct sep_xarm_ctx xarm_ctx;
+    memset(&xarm_ctx, 0, sizeof(xarm_ctx));
+    if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt) ||
+        sep_csr_reserve_dart_read_uuid(dt, dart_pages, dart_page_cnt, &xarm_ctx))
         goto out;
-    if (dart_page_cnt) {
-        int parent = ensure_reserved_memory_node(dt);
-        if (parent < 0)
-            goto out;
-        for (size_t i = 0; i < dart_page_cnt; i++) {
-            if (add_nomap_resv(dt, parent, "dart", dart_pages[i], SZ_16K) < 0)
-                goto out;
-        }
-    }
 
     memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
     dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
@@ -1417,15 +1470,9 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
     if (!asc)
         goto out;
 
-    struct sep_xarm_ctx xarm_ctx = {
-        .store = &xarm_store,
-        .xarm_in = (void *)h->xarm_in_pa,
-        .xarm_out = (void *)h->xarm_out_pa,
-    };
-    int ulen = 0;
-    const char *uuid_str = fdt_getprop(dt, chosen, "apfs-preboot-uuid", &ulen);
-    if (uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, xarm_ctx.os_uuid))
-        xarm_ctx.has_os_uuid = true;
+    xarm_ctx.store = &xarm_store;
+    xarm_ctx.xarm_in = (void *)h->xarm_in_pa;
+    xarm_ctx.xarm_out = (void *)h->xarm_out_pa;
 
     struct sep_csr_transport tp = {
         .ctx = asc,
@@ -1436,6 +1483,10 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
     if (!ret)
         printf("SEP CSR: locked flags=0x%x (%u ev, %u eps)\n", h->csr_slot_flags, log->count,
                h->discovered_endpoint_count);
+    if (xarm_ctx.refused)
+        printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
+    if (sep_csr_export_xarm_log(dt, &xarm_ctx))
+        printf("SEP CSR: xART log not exported\n");
 out:
     sep_xarm_free(&xarm_store);
     return ret;
@@ -1482,9 +1533,12 @@ int sep_csr_stage2_finish(void *dt)
         return -1;
 
     /* A supplied DT cannot assert live state for this boot. */
-    int stale = fdt_subnode_offset(dt, chosen, "aurora,sep-handoff");
-    if (stale >= 0 && fdt_del_node(dt, stale))
-        return -1;
+    static const char stale_nodes[] = "aurora,sep-handoff\0aurora,sep-csr-xarm\0";
+    for (const char *p = stale_nodes; *p; p += strlen(p) + 1) {
+        int stale = fdt_subnode_offset(dt, chosen, p);
+        if (stale >= 0 && fdt_del_node(dt, stale))
+            return -1;
+    }
 
     bool required;
     u32 flags;
@@ -1514,7 +1568,7 @@ int sep_csr_stage2_finish(void *dt)
     dc_cvac_range((void *)h.region_pa, h.region_size);
 
     /* Once we take ownership, Linux cannot safely retry a partial attach. */
-    int ret = stage2_try_attach_sep(dt, chosen, &h, &g_csr_log, offset);
+    int ret = stage2_try_attach_sep(dt, &h, &g_csr_log, offset);
     if (ret > 0)
         return required ? -1 : 0;
     if (ret < 0)
