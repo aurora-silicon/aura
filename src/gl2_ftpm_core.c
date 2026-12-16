@@ -1547,7 +1547,10 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
 			else
-				res.rc = gl2_pt_prepare_sleep(pt, cpu_id, arg0);
+				res.rc = gl2_pt_prepare_sleep_ex(
+					pt, cpu_id, arg0,
+					(pt->mon_ttbr0 != 0) ? &caller_ctx[0] : NULL,
+					(pt->mon_ttbr0 != 0) ? &caller_ctx[1] : NULL);
 			break;
 
 		case GL2_PT_OP_SET_USER_PERM:

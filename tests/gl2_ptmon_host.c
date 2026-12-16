@@ -4139,6 +4139,148 @@ static void test_transactional_dt_publish_and_rollback(void)
 	assert(fdt_path_offset(fdt, "/reserved-memory/aurora-gl2-ptmon-ttbr0@810000000") >= 0);
 }
 
+static void test_prepare_sleep_disables_walks_before_unpin(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	const uint64_t pfn_kroot = 40;
+	const uint64_t pfn_u16 = 300;
+	const uint64_t pfn_u4 = 304;
+	const uint64_t pfn_s2 = 308;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u16), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u4), GL2_PT_FRAME_USER_4K_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+	assert(gl2_pt_arm_cpu(&env.pt, 1, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	/*
+	 * Attack reproducer (mon_ttbr0 / caller_ctx slot path):
+	 *   1) CPU 0 installs 4 KiB user root A (EPD0=0, TG0=4K) and Stage-2 root S2.
+	 *   2) While pinned, CPU 1 cannot retype A or S2 to ORDINARY (-EBUSY).
+	 *   3) CPU 0 calls PREPARE_SLEEP and returns without actually powering down.
+	 *   4) Saved caller state MUST have EPD0=1, TG0=16K, TTBR0=0, VTTBR=0 and
+	 *      a local TLBI executed before pins drop, so CPU 0 cannot walk A or S2
+	 *      when CPU 1 subsequently retypes A and S2 to ORDINARY.
+	 */
+	uint64_t slot_ttbr0 = 0;
+	uint64_t slot_tcr = base.tcr_el1;
+	uint64_t cfg_4k = GL2_PT_SWITCH_USE_GRANULE |
+			  ((uint64_t)GL2_PT_GRANULE_4K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16ULL;
+
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u4), 10ULL,
+					  cfg_4k, 0ULL, &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	/* Enable lower-half walks (EPD0=0) on CPU 0 */
+	slot_tcr &= ~GL2_TCR_EPD0;
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_EPD0) == 0ULL);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert((slot_ttbr0 & GL2_PTE_4K_OA_MASK) == pfn_pa(pfn_u4));
+
+	uint64_t vtcr_l0 = mk_valid_vtcr(0, 16);
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2), 1ULL << 48, vtcr_l0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2]) == 1U);
+	assert(gl2_pt_retype(&env.pt, 1, pfn_pa(pfn_u4), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_retype(&env.pt, 1, pfn_pa(pfn_s2), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+
+	/* Error cases must not clobber caller slots or pins */
+	uint64_t saved_tcr = slot_tcr, saved_ttbr0 = slot_ttbr0;
+
+	assert(gl2_pt_prepare_sleep_ex(&env.pt, 0, 1ULL, &slot_ttbr0, &slot_tcr) ==
+	       GL2_PT_ERR_INVAL);
+	assert(slot_tcr == saved_tcr && slot_ttbr0 == saved_ttbr0);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 1U &&
+	       gl2_fr_aux_cnt(env.frames[pfn_s2]) == 1U);
+
+	/* Refused while in_guest_ctx != 0 without modifying slots or pins */
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, 0, 0, 0, GL2_PT_HCR_GUEST_MUST_SET, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_prepare_sleep_ex(&env.pt, 0, 0, &slot_ttbr0, &slot_tcr) ==
+	       GL2_PT_ERR_BUSY);
+	assert(slot_tcr == saved_tcr && slot_ttbr0 == saved_ttbr0);
+	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, 0) == GL2_PT_OK);
+
+	/* Now call PREPARE_SLEEP on CPU 0 */
+	uint64_t tlbi_local_before = env.tlbi_local_count;
+
+	assert(gl2_pt_prepare_sleep_ex(&env.pt, 0, 0, &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == 0ULL);
+	assert((slot_tcr & GL2_TCR_EPD0) != 0ULL);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
+	assert((slot_tcr & GL2_TCR_T0SZ_MASK) == (base.tcr_el1 & GL2_TCR_T0SZ_MASK));
+	assert(env.last_vttbr == 0ULL);
+	assert((env.last_sctlr & GL2_SCTLR_C) == 0ULL);
+	assert(env.tlbi_local_count == tlbi_local_before + 1U);
+	assert(env.pt.cpus[0].active_user_root_pa == 0ULL);
+	assert(env.pt.cpus[0].active_s2_root_pa == 0ULL);
+	assert(env.pt.cpus[0].cpu_state == GL2_PT_CPU_PARKED_SLEEP);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2]) == 0U);
+
+	/* CPU 1 can now safely retype both A and S2 to ORDINARY; CPU 0 cannot walk them */
+	assert(gl2_pt_retype(&env.pt, 1, pfn_pa(pfn_u4), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 1, pfn_pa(pfn_s2), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+
+	/* Parked CPU 0 cannot re-enable EPD0=0 or switch roots until re-armed */
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr & ~GL2_TCR_EPD0, &slot_tcr) == GL2_PT_ERR_PERM);
+	assert((slot_tcr & GL2_TCR_EPD0) != 0ULL && slot_ttbr0 == 0ULL);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u16), 11ULL,
+					  0ULL, 0ULL, &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_PERM);
+
+	/* Re-arming CPU 0 with the retyped ORDINARY frame A and EPD0=0 is refused */
+	struct gl2_pt_arm_regs bad_rearm = base;
+
+	bad_rearm.tcr_el1 &= ~GL2_TCR_EPD0;
+	bad_rearm.ttbr0_el1 = pfn_pa(pfn_u4);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, GL2_PT_ARM_REARM, &bad_rearm,
+			      host_arm_hw, &env) == GL2_PT_ERR_ACCES);
+
+	/* Re-arming CPU 0 with its returned state (EPD0=1, TTBR0=0) succeeds */
+	struct gl2_pt_arm_regs ok_rearm = base;
+
+	ok_rearm.tcr_el1 = slot_tcr;
+	ok_rearm.ttbr0_el1 = slot_ttbr0;
+	assert(gl2_pt_arm_cpu(&env.pt, 0, GL2_PT_ARM_REARM, &ok_rearm,
+			      host_arm_hw, &env) == GL2_PT_OK);
+
+	/* Direct-write path (caller slots NULL, mon_ttbr0 == 0): verifies direct TCR/TTBR0/TLBI */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u16), 12ULL,
+					  0ULL, 0ULL, NULL, NULL) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u16]) == 1U);
+	env.last_ttbr0 = pfn_pa(pfn_u16);
+	env.last_tcr = base.tcr_el1 & ~GL2_TCR_EPD0;
+	tlbi_local_before = env.tlbi_local_count;
+
+	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_OK);
+	assert(env.last_ttbr0 == 0ULL);
+	assert((env.last_tcr & GL2_TCR_EPD0) != 0ULL);
+	assert((env.last_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
+	assert(env.last_vttbr == 0ULL);
+	assert(env.tlbi_local_count == tlbi_local_before + 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u16]) == 0U);
+	assert(gl2_pt_retype(&env.pt, 1, pfn_pa(pfn_u16), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -4169,6 +4311,7 @@ int main(void)
 	test_el2_exc_park_predicate();
 	test_switch_user_root_preserves_4k_granule();
 	test_transactional_dt_publish_and_rollback();
+	test_prepare_sleep_disables_walks_before_unpin();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }

@@ -588,6 +588,10 @@ int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t target_cpu_id, uint64_t req_pa,
 			     uint64_t flags);
+int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+				uint64_t flags,
+				uint64_t *caller_ttbr0_slot,
+				uint64_t *caller_tcr_slot);
 int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t flags);
 int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
