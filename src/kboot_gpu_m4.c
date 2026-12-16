@@ -74,6 +74,9 @@ static int publish_gpu_m4(void *dt)
     int ret = fdt_delprop(dt, gpu, "apple,g16-handoff-version");
     if (ret && ret != -FDT_ERR_NOTFOUND)
         return ret;
+    ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return ret;
 
     int sgx_path[8], asc_path[8];
     int sgx = adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path);
@@ -168,7 +171,8 @@ static int publish_gpu_m4(void *dt)
     gpu = fdt_path_offset(dt, "gpu");
     if (fdt_setprop(dt, gpu, "apple,firmware-segment-vas", vas, fw.count * sizeof(vas[0])) ||
         fdt_setprop(dt, gpu, "apple,firmware-segment-flags", flags, fw.count * sizeof(flags[0])) ||
-        fdt_setprop_u32(dt, gpu, "apple,g16-handoff-version", shape + 1))
+        fdt_setprop_u32(dt, gpu, "apple,g16-handoff-version", shape + 1) ||
+        fdt_setprop_u32(dt, gpu, "apple,gpu-handoff-version", shape + 1))
         return -1;
     printf("FDT: GPU: published M4 G16 memory resources (%u firmware segments) without starting "
            "the GPU\n",
@@ -189,8 +193,8 @@ int dt_set_gpu_m4(void *dt)
     /* Native graphics is optional. Never admit a partially refreshed epoch,
      * but keep the firmware framebuffer and unrelated boot devices usable.
      * Reservations already published are conservative and may remain. */
-    const char *properties[] = {"apple,g16-handoff-version", "apple,firmware-segment-vas",
-                                "apple,firmware-segment-flags"};
+    const char *properties[] = {"apple,g16-handoff-version", "apple,gpu-handoff-version",
+                                "apple,firmware-segment-vas", "apple,firmware-segment-flags"};
     gpu = fdt_path_offset(dt, "gpu");
     for (unsigned i = 0; i < sizeof(properties) / sizeof(properties[0]); i++) {
         int ret = fdt_delprop(dt, gpu, properties[i]);
