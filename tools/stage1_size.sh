@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Link every Stage 1 flavour and both Linux ESP Stage 2 variants with one toolchain and check how much room
+# Link every Stage 1 flavour and the Linux ESP Stage 2 variants with one toolchain and check how much room
 # each has left before the DCP log buffer (aura-raw.ld, tools/stage1_room.py). CI runs it with each
 # distribution's toolchain (.github/workflows/stage1-size.yml):
 #
@@ -39,7 +39,7 @@ check() {
 		fi
 	done
 	# The optional monitor must only appear in its own Stage 2 image.
-	if [ "$name" = esp-stage2-ptmon ]; then
+	if [ "${name#esp-stage2-ptmon}" != "$name" ]; then
 		syms="$syms --require gl2_ptmon_blob_start --require gl2_ptmon_reset_trampoline"
 	else
 		syms="$syms --forbid gl2_ptmon_blob_start --forbid gl2_ptmon_reset_trampoline"
@@ -84,6 +84,12 @@ check stage1-dev-audit 0 no stage1 "$@" SECBOOT=audit
 # The Linux ESP Stage 2 that ships: it has the code Stage 1 has no room for, below the same limit.
 check esp-stage2 4096 yes esp-stage2 "$@" ESP_STAGE2=1
 check esp-stage2-ptmon 4096 yes esp-stage2 "$@" ESP_STAGE2=1 GL2_PTMON=1
+
+# Exercise the combined footprint of the signature verifier and both GL2 images.
+for mode in audit enforce; do
+	check "esp-stage2-ptmon-$mode" 4096 yes esp-stage2 "$@" ESP_STAGE2=1 GL2_PTMON=1 \
+		SECBOOT="$mode" SECBOOT_TEST_KEY=1
+done
 
 $MAKE clean >/dev/null 2>&1
 exit $status

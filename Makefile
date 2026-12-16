@@ -81,6 +81,13 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
+# The combined verifier and dual-monitor image crosses the next 16 KiB
+# alignment boundary without packing. Keep both resident images available.
+ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
+ifneq ($(filter audit enforce,$(SECBOOT)),)
+PACK_LOGS ?= 1
+endif
+endif
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS
 endif
