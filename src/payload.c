@@ -223,6 +223,9 @@ static void *load_cpio(void *p, size_t size)
         return NULL;
     }
 
+#ifdef ESP_STAGE2
+    secboot_measure("initramfs", p, size, SECBOOT_MEASURED);
+#endif
     kboot_set_initrd(p, size);
     return ((u8 *)p) + size;
 }
