@@ -1263,6 +1263,12 @@ static void ftpm_arm_gxf_hw(void *opaque)
 	asm volatile("msr s3_6_c15_c1_2, %0\n\tisb" :: "r"(gxf_cfg) : "memory");
 }
 
+/* TU-local trampoline avoids emitting a cross-TU GOT entry under -fPIC */
+static int ftpm_scan_exec_page(uint64_t pa, const void *page_va, void *opaque)
+{
+	return gl2_pt_scan_exec_page(pa, page_va, opaque);
+}
+
 static int64_t gl2_pt_dispatch_set_layout(struct gl2_ftpm_state *st,
 					  struct gl2_pt_state *pt,
 					  uint32_t token, uintptr_t code_base,
@@ -1406,7 +1412,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			break;
 		case GL2_PT_OP_APPROVE_EXEC:
 			res.rc = gl2_pt_approve_exec(pt, cpu_id, arg0, arg1, arg2,
-						     gl2_pt_scan_exec_page, NULL, &res.val);
+						     ftpm_scan_exec_page, NULL, &res.val);
 			break;
 		case GL2_PT_OP_WRITE_RANGE:
 			res.rc = gl2_pt_write_range(pt, cpu_id, arg0, arg1, arg2, arg3,
