@@ -23,6 +23,8 @@
 
 #ifndef GL2_PT_LOADER
 
+#include "gl2_pt_insn_scan.h"
+
 static inline void gl2_pt_cpu_relax(void)
 {
 #ifdef GL2_PT_HOST
@@ -68,6 +70,31 @@ static inline void gl2_pt_clean_inval_poc(const void *addr, size_t len)
 	for (uintptr_t p = start; p < end; p += 64U)
 		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
 	__asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static inline void gl2_pt_sync_exec_pou(const struct gl2_pt_state *pt,
+					const void *addr, size_t len)
+{
+#ifdef GL2_PT_HOST
+	if (pt && pt->host_ops && pt->host_ops->sync_icache)
+		pt->host_ops->sync_icache(addr, len, pt->host_opaque);
+#else
+	(void)pt;
+	uint64_t ctr = 0;
+
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	uintptr_t line = (uintptr_t)4U << ((ctr >> 16) & 0xFU);
+	uintptr_t start = (uintptr_t)addr & ~(line - 1U);
+	uintptr_t end = (uintptr_t)addr + len;
+
+	for (uintptr_t p = start; p < end; p += line)
+		__asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+	__asm__ volatile("dsb ish\n\t"
+			 "ic ialluis\n\t"
+			 "dsb ish\n\t"
+			 "isb\n\t"
+			 ::: "memory");
 #endif
 }
 
@@ -778,6 +805,34 @@ static void gl2_pt_release_frame_ref(struct gl2_pt_state *pt, uint64_t pfn)
 	}
 }
 
+/*
+ * Roll back an executable leaf reference acquired during ADOPT: decrements
+ * x_map_cnt and reverts KERNEL_EXEC -> ORDINARY once the last adopted exec
+ * reference drops to 0 (safe because no pre-existing KERNEL_EXEC frames exist
+ * before ADOPT completes).
+ */
+static void gl2_pt_adopt_release_exec_frame(struct gl2_pt_state *pt, uint64_t pfn)
+{
+	uint64_t *frames = gl2_pt_frames(pt);
+
+	for (;;) {
+		uint64_t cur = __atomic_load_n(&frames[pfn], __ATOMIC_RELAXED);
+
+		if (gl2_fr_type(cur) != GL2_PT_FRAME_KERNEL_EXEC)
+			return;
+		uint32_t ref = gl2_fr_ref_cnt(cur);
+
+		if (ref == 0)
+			return;
+		uint64_t next = (ref == 1U) ?
+				gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, 0, 0, 0) :
+				gl2_fr_with_ref_cnt(cur, ref - 1U);
+		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
+						false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+			return;
+	}
+}
+
 /* --- Leaf and table entry validation + refcount acquire/release --- */
 
 static inline bool gl2_pt_is_ro_view_pa(const struct gl2_pt_state *pt, uint64_t pa)
@@ -847,6 +902,21 @@ static int gl2_pt_acquire_single_leaf_frame(struct gl2_pt_state *pt, uint64_t pf
 			break;
 
 		case GL2_PT_FRAME_ORDINARY:
+			if (in_adopt && root_kind == GL2_PT_ROOT_KERNEL &&
+			    perm->k_exec && !perm->writable) {
+				if (gl2_fr_ref_cnt(cur) != 0)
+					return GL2_PT_ERR_ACCES;
+				if (gl2_pt_scan_exec_page(pa, gl2_pt_pa_to_va(pt, pa), NULL) !=
+				    GL2_PT_OK)
+					return GL2_PT_ERR_ACCES;
+				uint64_t exec_fr = gl2_fr_make(GL2_PT_FRAME_KERNEL_EXEC,
+							       0, 0, false, 1U, 0, 0);
+				if (__atomic_compare_exchange_n(&frames[pfn], &cur, exec_fr,
+								false, __ATOMIC_ACQ_REL,
+								__ATOMIC_RELAXED))
+					return GL2_PT_OK;
+				continue;
+			}
 			if (perm->k_exec || (perm->g_rwx & GL2_SPRR_X))
 				return GL2_PT_ERR_ACCES;
 			if (!perm->writable)
@@ -1004,9 +1074,15 @@ static int gl2_pt_validate_and_acquire_leaf_gran(struct gl2_pt_state *pt,
 				return GL2_PT_ERR_ACCES;
 			if (type == GL2_PT_FRAME_KERNEL_EXEC && perm.writable)
 				return GL2_PT_ERR_ACCES;
-			if (type == GL2_PT_FRAME_ORDINARY &&
-			    (perm.k_exec || (perm.g_rwx & GL2_SPRR_X)))
-				return GL2_PT_ERR_ACCES;
+			if (type == GL2_PT_FRAME_ORDINARY) {
+				if (perm.k_exec) {
+					if (!in_adopt || root_kind != GL2_PT_ROOT_KERNEL ||
+					    perm.writable || gl2_fr_ref_cnt(cur) != 0)
+						return GL2_PT_ERR_ACCES;
+				} else if (perm.g_rwx & GL2_SPRR_X) {
+					return GL2_PT_ERR_ACCES;
+				}
+			}
 		}
 
 		for (uint64_t i = 0; i < nframes; i++) {
@@ -1017,8 +1093,15 @@ static int gl2_pt_validate_and_acquire_leaf_gran(struct gl2_pt_state *pt,
 				for (uint64_t j = 0; j < i; j++) {
 					uint64_t cur = __atomic_load_n(&frames[base_pfn + j],
 								       __ATOMIC_RELAXED);
-					if (gl2_pt_leaf_frame_holds_ref(gl2_fr_type(cur), &perm))
-						gl2_pt_release_frame_ref(pt, base_pfn + j);
+					uint32_t ctype = gl2_fr_type(cur);
+
+					if (gl2_pt_leaf_frame_holds_ref(ctype, &perm)) {
+						if (in_adopt && ctype == GL2_PT_FRAME_KERNEL_EXEC &&
+						    perm.k_exec)
+							gl2_pt_adopt_release_exec_frame(pt, base_pfn + j);
+						else
+							gl2_pt_release_frame_ref(pt, base_pfn + j);
+					}
 				}
 				return rc;
 			}
@@ -1077,9 +1160,34 @@ static void gl2_pt_release_leaf_gran(struct gl2_pt_state *pt, uint32_t table_typ
 	}
 }
 
-static void gl2_pt_release_leaf(struct gl2_pt_state *pt, uint32_t level, uint64_t pte)
+static void gl2_pt_adopt_release_leaf(struct gl2_pt_state *pt, uint32_t level, uint64_t pte)
 {
-	gl2_pt_release_leaf_gran(pt, GL2_PT_FRAME_PT, level, pte);
+	uint64_t pa, size, nframes;
+
+	if (!(pte & GL2_PTE_VALID))
+		return;
+	if (gl2_pt_decode_leaf_geom(GL2_PT_FRAME_PT, level, pte, &pa, &size, &nframes) != GL2_PT_OK)
+		return;
+	if (!gl2_pt_range_in_ram(pt, pa, size))
+		return;
+
+	struct gl2_pt_leaf_perm perm = gl2_pt_decode_leaf_perm(pt, pte);
+
+	if (!perm.writable && !perm.k_exec)
+		return;
+
+	uint64_t *frames = gl2_pt_frames(pt);
+	uint64_t base_pfn = gl2_pt_pa_to_pfn(pt, pa);
+
+	for (uint64_t i = 0; i < nframes; i++) {
+		uint64_t cur = __atomic_load_n(&frames[base_pfn + i], __ATOMIC_RELAXED);
+		uint32_t ctype = gl2_fr_type(cur);
+
+		if (ctype == GL2_PT_FRAME_KERNEL_EXEC && perm.k_exec)
+			gl2_pt_adopt_release_exec_frame(pt, base_pfn + i);
+		else if (gl2_pt_leaf_frame_holds_ref(ctype, &perm))
+			gl2_pt_release_frame_ref(pt, base_pfn + i);
+	}
 }
 
 /* --- Stage-2 leaf validation + refcount acquire/release --- */
@@ -2072,7 +2180,8 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_ARM_GXF | GL2_PT_FEAT_REG_OPS | GL2_PT_FEAT_STAGE2 |
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
-		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC;
+		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC |
+		       GL2_PT_FEAT_PATCH_EXEC;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	}
@@ -2167,6 +2276,9 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 		break;
 	case GL2_PT_CAP_CRASH_RO_SIZE:
 		val = (uint64_t)sizeof(struct gl2_pt_crash_record);
+		break;
+	case GL2_PT_CAP_MAX_PATCH_WORDS:
+		val = GL2_PT_MAX_PATCH_WORDS;
 		break;
 	default:
 		return GL2_PT_ERR_INVAL;
@@ -2324,7 +2436,7 @@ static void gl2_pt_adopt_rollback_leaves(struct gl2_pt_state *pt, uint64_t root_
 			stack[depth].valid_cnt = 0;
 			stack[depth].level = (uint8_t)child_lvl;
 		} else {
-			gl2_pt_release_leaf(pt, wf->level, pte);
+			gl2_pt_adopt_release_leaf(pt, wf->level, pte);
 			undone++;
 		}
 	}
@@ -5615,6 +5727,193 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 	__atomic_store_n(&pt->panic_entry_va, entry_va, __ATOMIC_RELEASE);
 	gl2_pt_clean_poc(&pt->panic_entry_va,
 			 sizeof(pt->panic_entry_va) + sizeof(pt->panic_arg));
+	return GL2_PT_OK;
+}
+
+/* --- Operation 0x011F: PATCH_EXEC (mediated text patching in FULL mode) --- */
+
+static int gl2_pt_resolve_kernel_exec_va(const struct gl2_pt_state *pt, uint64_t va,
+					 uint64_t *page_pa_out)
+{
+	static const uint8_t lvl_shift[4] = { 47U, 36U, 25U, 14U };
+	uint64_t tbl_pa = pt->kernel_root_pa;
+
+	if (tbl_pa == 0 || !gl2_pt_pa_in_ram(pt, tbl_pa))
+		return GL2_PT_ERR_IO;
+
+	for (uint32_t lvl = pt->boot.kernel_root_level; lvl <= 3U; lvl++) {
+		uint32_t idx = (uint32_t)((va >> lvl_shift[lvl]) &
+					  (gl2_pt_max_entries(lvl) - 1U));
+		const uint64_t *tbl = (const uint64_t *)gl2_pt_pa_to_va(pt, tbl_pa);
+		uint64_t pte = __atomic_load_n(&tbl[idx], __ATOMIC_ACQUIRE);
+
+		if (!(pte & GL2_PTE_VALID) || (pte & GL2_PTE_HIGH_OA_MASK))
+			return GL2_PT_ERR_FAULT;
+
+		if (lvl < 3U && (pte & GL2_PTE_TYPE_TABLE_PAGE)) {
+			if (pte & GL2_PTE_TABLE_ATTR_MASK)
+				return GL2_PT_ERR_FAULT;
+			tbl_pa = pte & GL2_PTE_OA_MASK;
+			if (!gl2_pt_pa_in_ram(pt, tbl_pa))
+				return GL2_PT_ERR_FAULT;
+			continue;
+		}
+
+		uint64_t target_pa;
+
+		if (lvl == 3U && (pte & GL2_PTE_TYPE_TABLE_PAGE)) {
+			target_pa = pte & GL2_PTE_OA_MASK;
+		} else if (lvl == 2U && !(pte & GL2_PTE_TYPE_TABLE_PAGE) &&
+			   !(pte & GL2_PTE_L2_BLOCK_LOW_OA)) {
+			uint64_t block_pa = pte & GL2_PTE_L2_BLOCK_OA_MASK;
+
+			target_pa = block_pa + ((va & GL2_PT_L2_BLOCK_MASK) & ~GL2_PT_PAGE_MASK);
+		} else {
+			return GL2_PT_ERR_FAULT;
+		}
+
+		if (!gl2_pt_pa_in_ram(pt, target_pa))
+			return GL2_PT_ERR_FAULT;
+
+		struct gl2_pt_leaf_perm perm = gl2_pt_decode_leaf_perm(pt, pte);
+
+		if (!perm.k_exec || perm.writable)
+			return GL2_PT_ERR_PERM;
+
+		*page_pa_out = target_pa;
+		return GL2_PT_OK;
+	}
+
+	return GL2_PT_ERR_FAULT;
+}
+
+int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
+			  uint64_t target_va, uint64_t insn_or_buf_pa,
+			  uint64_t word_count, uint64_t flags,
+			  uint64_t *fail_idx_out)
+{
+	if (fail_idx_out)
+		*fail_idx_out = 0;
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
+		return GL2_PT_ERR_IO;
+	if (gl2_pt_is_regs_mode(pt))
+		return GL2_PT_ERR_OPNOTSUPP;
+	if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_IO;
+
+	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
+
+	if (!cpu)
+		return GL2_PT_ERR_INVAL;
+	if ((flags & ~GL2_PT_PATCH_FLAGS_MASK) != 0)
+		return GL2_PT_ERR_INVAL;
+	/* At most one mode flag may be set */
+	if ((flags & (flags - 1ULL)) != 0)
+		return GL2_PT_ERR_INVAL;
+	if ((target_va >> 48) != 0xFFFFULL)
+		return GL2_PT_ERR_INVAL;
+
+	if (flags == 0ULL) {
+		if ((target_va & 3ULL) != 0 || word_count != 1ULL ||
+		    (insn_or_buf_pa >> 32) != 0)
+			return GL2_PT_ERR_INVAL;
+	} else if (flags == GL2_PT_PATCH_F_RANGE) {
+		if ((target_va & 3ULL) != 0 || word_count == 0 ||
+		    word_count > GL2_PT_MAX_PATCH_WORDS || (insn_or_buf_pa & 3ULL) != 0)
+			return GL2_PT_ERR_INVAL;
+	} else if (flags == GL2_PT_PATCH_F_FILL) {
+		if ((target_va & 3ULL) != 0 || word_count == 0 ||
+		    word_count > GL2_PT_MAX_PATCH_WORDS || (insn_or_buf_pa >> 32) != 0)
+			return GL2_PT_ERR_INVAL;
+	} else { /* GL2_PT_PATCH_F_LITERAL64 */
+		if ((target_va & 7ULL) != 0 || word_count != 2ULL)
+			return GL2_PT_ERR_INVAL;
+	}
+
+	uint64_t byte_len = word_count * 4ULL;
+	uint64_t page_off = target_va & GL2_PT_PAGE_MASK;
+
+	if (page_off + byte_len > GL2_PT_PAGE_SIZE)
+		return GL2_PT_ERR_INVAL;
+
+	/* Stage into private stack buffer before scanning (eliminates TOCTOU on RANGE) */
+	uint32_t words[GL2_PT_MAX_PATCH_WORDS];
+
+	if (flags == 0ULL) {
+		words[0] = (uint32_t)insn_or_buf_pa;
+	} else if (flags == GL2_PT_PATCH_F_FILL) {
+		uint32_t fill = (uint32_t)insn_or_buf_pa;
+
+		for (uint64_t i = 0; i < word_count; i++)
+			words[i] = fill;
+	} else if (flags == GL2_PT_PATCH_F_LITERAL64) {
+		words[0] = (uint32_t)(insn_or_buf_pa & 0xFFFFFFFFULL);
+		words[1] = (uint32_t)(insn_or_buf_pa >> 32);
+	} else { /* GL2_PT_PATCH_F_RANGE */
+		if (!gl2_pt_range_in_ram(pt, insn_or_buf_pa, byte_len))
+			return GL2_PT_ERR_FAULT;
+
+		uint64_t *frames = gl2_pt_frames(pt);
+		uint64_t first_pfn = gl2_pt_pa_to_pfn(pt, insn_or_buf_pa & ~GL2_PT_PAGE_MASK);
+		uint64_t last_pfn = gl2_pt_pa_to_pfn(pt,
+					(insn_or_buf_pa + byte_len - 1ULL) & ~GL2_PT_PAGE_MASK);
+
+		for (uint64_t p = first_pfn; p <= last_pfn; p++) {
+			if (gl2_fr_type(__atomic_load_n(&frames[p], __ATOMIC_ACQUIRE)) ==
+			    GL2_PT_FRAME_MONITOR)
+				return GL2_PT_ERR_PERM;
+		}
+
+		const uint32_t *src = (const uint32_t *)gl2_pt_pa_to_va(pt, insn_or_buf_pa);
+
+		for (uint64_t i = 0; i < word_count; i++)
+			words[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+	}
+
+	size_t fail_idx = 0;
+
+	if (gl2_pt_insn_scan_words(words, (size_t)word_count, GL2_PT_INSN_RULE_FORBID,
+				   &fail_idx, NULL)) {
+		if (fail_idx_out)
+			*fail_idx_out = (uint64_t)fail_idx;
+		return GL2_PT_ERR_ACCES;
+	}
+
+	uint64_t target_page_pa = 0;
+	int rc = gl2_pt_resolve_kernel_exec_va(pt, target_va, &target_page_pa);
+
+	if (rc != GL2_PT_OK)
+		return rc;
+
+	uint64_t target_pfn = gl2_pt_pa_to_pfn(pt, target_page_pa);
+	uint64_t cur = gl2_pt_lock_type_frame(pt, target_pfn);
+
+	cpu->held_pfns[0] = target_pfn;
+	cpu->held_lock_bits = GL2_FR_TYPE_LOCK;
+	cpu->held_lock_count = 1U;
+
+	if (gl2_fr_type(cur) != GL2_PT_FRAME_KERNEL_EXEC || gl2_fr_ref_cnt(cur) == 0) {
+		gl2_pt_unlock_type_frame(pt, target_pfn);
+		cpu->held_lock_count = 0;
+		return GL2_PT_ERR_PERM;
+	}
+
+	uint8_t *dst_page = (uint8_t *)gl2_pt_pa_to_va(pt, target_page_pa);
+	void *dst = dst_page + page_off;
+
+	if (flags == GL2_PT_PATCH_F_LITERAL64) {
+		__atomic_store_n((uint64_t *)dst, insn_or_buf_pa, __ATOMIC_RELEASE);
+	} else {
+		uint32_t *dst32 = (uint32_t *)dst;
+
+		for (uint64_t i = 0; i < word_count; i++)
+			__atomic_store_n(&dst32[i], words[i], __ATOMIC_RELEASE);
+	}
+
+	gl2_pt_sync_exec_pou(pt, dst, (size_t)byte_len);
+
+	gl2_pt_unlock_type_frame(pt, target_pfn);
+	cpu->held_lock_count = 0;
 	return GL2_PT_OK;
 }
 

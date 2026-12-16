@@ -1562,6 +1562,19 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		}
 		break;
 
+	case GL2_PT_OP_PATCH_EXEC:
+		if (pt->mode == GL2_PT_MODE_REGS)
+			res.rc = GL2_PT_ERR_OPNOTSUPP;
+		else if (!ftpm_vhe_enabled())
+			res.rc = GL2_PT_ERR_PERM;
+		else if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
+			res.rc = GL2_PT_ERR_IO;
+		else if (arg4 != 0)
+			res.rc = GL2_PT_ERR_INVAL;
+		else
+			res.rc = gl2_pt_patch_exec(pt, cpu_id, arg0, arg1, arg2, arg3, &res.val);
+		break;
+
 	case GL2_PT_OP_DEV_TLBI:
 	case GL2_PT_OP_DEV_TLBI_BATCH:
 	default:

@@ -352,6 +352,7 @@ struct gl2_pt_host_ops {
 			uint64_t arg0, uint64_t arg1, void *opaque);
 	void (*s2_tlbi_vtcr)(uint64_t vtcr, void *opaque);
 	uint64_t (*at_exec)(const struct gl2_pt_at_req *req, void *opaque);
+	void (*sync_icache)(const void *addr, size_t len, void *opaque);
 };
 #endif
 
@@ -612,6 +613,10 @@ int64_t gl2_pt_get_last_err(const struct gl2_pt_state *pt,
 			    uint64_t *val_out);
 int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t entry_va, uint64_t panic_arg);
+int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
+			  uint64_t target_va, uint64_t insn_or_buf_pa,
+			  uint64_t word_count, uint64_t flags,
+			  uint64_t *fail_idx_out);
 void gl2_pt_diag_enter(struct gl2_pt_diag_view *diag, uint32_t cpu_id, uint64_t op);
 void gl2_pt_diag_exit(struct gl2_pt_diag_view *diag, uint32_t cpu_id);
 void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,

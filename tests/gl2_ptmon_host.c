@@ -43,6 +43,7 @@
 static const uint64_t TEST_SPRR_EL1 =
 	SPRR_SET(0, 4) |
 	SPRR_SET(1, 12) |
+	SPRR_SET(2, 5) |
 	SPRR_SET(3, 15) |
 	SPRR_SET(6, 9) |
 	SPRR_SET(7, 10) |
@@ -53,6 +54,7 @@ static const uint64_t TEST_SPRR_EL1 =
 
 #define PTE_SLOT0_GL_RX		(0ULL)
 #define PTE_SLOT1_GL_RW		(GL2_PTE_PXN)
+#define PTE_SLOT2_KRX_GLRX	(GL2_PTE_UXN)
 #define PTE_SLOT3_KRW		(GL2_PTE_UXN | GL2_PTE_PXN)
 #define PTE_SLOT6_WX_CONFLICT	(GL2_PTE_AP_EL0 | GL2_PTE_UXN)
 #define PTE_SLOT7_URW		(GL2_PTE_AP_EL0 | GL2_PTE_UXN | GL2_PTE_PXN)
@@ -120,6 +122,9 @@ struct test_env {
 	uint64_t last_at_hcr;
 	uint64_t last_at_vaddr;
 	uint64_t arm_hw_calls;
+	uint64_t sync_icache_calls;
+	const void *last_sync_icache_addr;
+	size_t last_sync_icache_len;
 };
 
 static void host_tlbi_all(void *opaque)
@@ -258,6 +263,15 @@ static uint64_t host_at_exec(const struct gl2_pt_at_req *req, void *opaque)
 	return 0x0000000100040000ULL; /* synthetic successful PAR_EL1 (F=0) */
 }
 
+static void host_sync_icache(const void *addr, size_t len, void *opaque)
+{
+	struct test_env *env = (struct test_env *)opaque;
+
+	env->sync_icache_calls++;
+	env->last_sync_icache_addr = addr;
+	env->last_sync_icache_len = len;
+}
+
 static const struct gl2_pt_host_ops TEST_HOST_OPS = {
 	.tlbi_all = host_tlbi_all,
 	.tlbi_local = host_tlbi_local,
@@ -274,6 +288,7 @@ static const struct gl2_pt_host_ops TEST_HOST_OPS = {
 	.s2_tlbi = host_s2_tlbi,
 	.s2_tlbi_vtcr = host_s2_tlbi_vtcr,
 	.at_exec = host_at_exec,
+	.sync_icache = host_sync_icache,
 };
 
 /* Valid baseline VHE host registers (16 KiB TG0/TG1, 48-bit VA, EPD0=1, ASID in TTBR0) */
@@ -5050,6 +5065,359 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 	env_destroy(&env);
 }
 
+static void test_adopt_kernel_text_promotion_and_rollback(void)
+{
+	struct test_env env;
+	const uint64_t mon_va = 0xFFFF000000000000ULL; /* L0[0], L1[0], L2[0], L3[0..20] */
+	const uint64_t text_va0 = 0xFFFF000000080000ULL; /* L3[32] */
+	const uint64_t text_va1 = 0xFFFF000000084000ULL; /* L3[33] */
+	const uint64_t text_va2 = 0xFFFF000000088000ULL; /* L3[34] (alias of text0) */
+	const uint64_t blk_va = 0xFFFF000002000000ULL; /* L2[1]: 32 MiB exec block */
+	const uint32_t insn_nop = 0xD503201FU;
+	const uint32_t insn_vbar_el1 = GL2_PT_ENC_MSR(3, 0, 12, 0, 0);
+	const uint32_t insn_dc_isw = GL2_PT_ENC_SYS(0, 7, 6, 2);
+
+	/* 1. Successful ADOPT promoting L3 (G:--/N:RX & G:RX/N:RX) + double-map + 32 MiB L2 block */
+	env_init_pre_activate(&env);
+	gl2_pt_register_cpu(&env.pt, 0);
+	assert(gl2_pt_set_layout_ex(&env.pt, 0, TEST_SPRR_EL1, mon_va) == GL2_PT_OK);
+
+	uint64_t pfn_l0 = 40, pfn_l1 = 41, pfn_l2 = 42, pfn_l3 = 43;
+	uint64_t pfn_t0 = 60, pfn_t1 = 61, pfn_rw = 62;
+	uint64_t pfn_blk = 2048; /* 32 MiB aligned (2048..4095) */
+
+	pfn_va(&env, pfn_l0)[0] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	pfn_va(&env, pfn_l2)[1] = mk_l2_blk_pte(pfn_pa(pfn_blk), PTE_SLOT10_KRX);
+	map_valid_monitor_window(&env, pfn_l3, 0);
+
+	/* Populate clean text pages and 32 MiB block */
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++) {
+		((uint32_t *)pfn_va(&env, pfn_t0))[i] = insn_nop;
+		((uint32_t *)pfn_va(&env, pfn_t1))[i] = insn_nop;
+	}
+	/* L3[32]=t0 (G:--,N:RX), L3[33]=t1 (G:RX,N:RX), L3[34]=t0 alias (x_map_cnt=2), L3[35]=rw */
+	pfn_va(&env, pfn_l3)[32] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3)[33] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT2_KRX_GLRX);
+	pfn_va(&env, pfn_l3)[34] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3)[35] = mk_l3_pte(pfn_pa(pfn_rw), PTE_SLOT3_KRW);
+	/* RO non-exec linear alias of t1 must also be accepted without bumping x_map_cnt */
+	pfn_va(&env, pfn_l3)[36] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT11_KRO);
+
+	uint64_t adopt_flags = GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+			       GL2_PT_ADOPT_ALLOW_MONITOR_GL;
+
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_OK);
+	assert(gl2_fr_type(env.frames[pfn_t0]) == GL2_PT_FRAME_KERNEL_EXEC);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_t0]) == 2U);
+	assert(gl2_fr_type(env.frames[pfn_t1]) == GL2_PT_FRAME_KERNEL_EXEC);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_t1]) == 1U);
+	assert(gl2_fr_type(env.frames[pfn_rw]) == GL2_PT_FRAME_ORDINARY);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_rw]) == 1U);
+	assert(gl2_fr_type(env.frames[pfn_blk]) == GL2_PT_FRAME_KERNEL_EXEC);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_blk]) == 1U);
+	assert(gl2_fr_type(env.frames[pfn_blk + 2047]) == GL2_PT_FRAME_KERNEL_EXEC);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_blk + 2047]) == 1U);
+
+	/* SET_PANIC_ENTRY accepts adopted text (both L3 slots and L2 block) and rejects RW */
+	assert(gl2_pt_set_panic_entry(&env.pt, 0, text_va0, 0x11ULL) == GL2_PT_OK);
+	assert(gl2_pt_set_panic_entry(&env.pt, 0, text_va1, 0x22ULL) == GL2_PT_OK);
+	assert(gl2_pt_set_panic_entry(&env.pt, 0, text_va2, 0x33ULL) == GL2_PT_OK);
+	assert(gl2_pt_set_panic_entry(&env.pt, 0, blk_va + 0x10000ULL, 0x44ULL) == GL2_PT_OK);
+	assert(gl2_pt_set_panic_entry(&env.pt, 0, 0xFFFF00000008C000ULL, 0) == GL2_PT_ERR_ACCES);
+	env_destroy(&env);
+
+	/* 2. ADOPT rollback: writable alias BEFORE exec leaf -> -EACCES, all frames ORDINARY */
+	env_init_pre_activate(&env);
+	gl2_pt_register_cpu(&env.pt, 0);
+	assert(gl2_pt_set_layout_ex(&env.pt, 0, TEST_SPRR_EL1, mon_va) == GL2_PT_OK);
+	pfn_va(&env, pfn_l0)[0] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	map_valid_monitor_window(&env, pfn_l3, 0);
+	pfn_va(&env, pfn_l3)[32] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3)[33] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT3_KRW);
+	pfn_va(&env, pfn_l3)[34] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT10_KRX); /* W^X conflict */
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env.pt.active == 0U);
+	assert(env.frames[pfn_t0] == 0ULL && env.frames[pfn_t1] == 0ULL);
+	assert(env.frames[pfn_l0] == 0ULL && env.frames[pfn_l3] == 0ULL);
+	env_destroy(&env);
+
+	/* 3. ADOPT rollback: writable alias AFTER exec leaf -> -EACCES, promoted frame reverted */
+	env_init_pre_activate(&env);
+	gl2_pt_register_cpu(&env.pt, 0);
+	assert(gl2_pt_set_layout_ex(&env.pt, 0, TEST_SPRR_EL1, mon_va) == GL2_PT_OK);
+	pfn_va(&env, pfn_l0)[0] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	map_valid_monitor_window(&env, pfn_l3, 0);
+	pfn_va(&env, pfn_l3)[32] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3)[33] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX); /* x_map_cnt=2 */
+	pfn_va(&env, pfn_l3)[34] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT3_KRW);  /* conflict after */
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env.pt.active == 0U);
+	assert(env.frames[pfn_t0] == 0ULL);
+	assert(env.frames[pfn_l0] == 0ULL && env.frames[pfn_l3] == 0ULL);
+	env_destroy(&env);
+
+	/* 4. ADOPT rollback: forbidden instruction in text frame & mid-block L2 failure */
+	env_init_pre_activate(&env);
+	gl2_pt_register_cpu(&env.pt, 0);
+	assert(gl2_pt_set_layout_ex(&env.pt, 0, TEST_SPRR_EL1, mon_va) == GL2_PT_OK);
+	pfn_va(&env, pfn_l0)[0] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	pfn_va(&env, pfn_l2)[1] = mk_l2_blk_pte(pfn_pa(pfn_blk), PTE_SLOT10_KRX);
+	map_valid_monitor_window(&env, pfn_l3, 0);
+	pfn_va(&env, pfn_l3)[32] = mk_l3_pte(pfn_pa(pfn_t0), PTE_SLOT10_KRX);
+	((uint32_t *)pfn_va(&env, pfn_blk + 17))[42] = insn_dc_isw; /* fail inside L2 block */
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env.pt.active == 0U);
+	assert(env.frames[pfn_t0] == 0ULL);
+	for (uint64_t i = 0; i < 32ULL; i++)
+		assert(env.frames[pfn_blk + i] == 0ULL);
+
+	/* GL2-only executable slot (G:RX, N:--) on ORDINARY RAM still refused */
+	pfn_va(&env, pfn_l2)[1] = 0ULL;
+	pfn_va(&env, pfn_l3)[33] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT0_GL_RX);
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env.frames[pfn_t0] == 0ULL && env.frames[pfn_t1] == 0ULL);
+
+	/* Forbidden instruction in L3 text page -> -EACCES + clean rollback */
+	pfn_va(&env, pfn_l3)[33] = mk_l3_pte(pfn_pa(pfn_t1), PTE_SLOT10_KRX);
+	((uint32_t *)pfn_va(&env, pfn_t1))[4095] = insn_vbar_el1;
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0), adopt_flags, mon_va) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env.frames[pfn_t0] == 0ULL && env.frames[pfn_t1] == 0ULL);
+
+	/* Mid-ADOPT abort cleanup rolls back promoted KERNEL_EXEC frames */
+	((uint32_t *)pfn_va(&env, pfn_t1))[4095] = insn_nop;
+	env.frames[pfn_l0] = gl2_fr_make(GL2_PT_FRAME_PT, 0, GL2_PT_ROOT_KERNEL, true, 0, 0, 0) |
+			     GL2_FR_PT_LOCK | GL2_FR_TYPE_LOCK;
+	env.frames[pfn_l1] = gl2_fr_make(GL2_PT_FRAME_PT, 1, GL2_PT_ROOT_KERNEL, false, 1, 0, 0) |
+			     GL2_FR_PT_LOCK | GL2_FR_TYPE_LOCK;
+	env.frames[pfn_l2] = gl2_fr_make(GL2_PT_FRAME_PT, 2, GL2_PT_ROOT_KERNEL, false, 1, 0, 0) |
+			     GL2_FR_PT_LOCK | GL2_FR_TYPE_LOCK;
+	env.frames[pfn_l3] = gl2_fr_make(GL2_PT_FRAME_PT, 3, GL2_PT_ROOT_KERNEL, false, 1, 0, 0) |
+			     GL2_FR_PT_LOCK | GL2_FR_TYPE_LOCK;
+	env.frames[pfn_t0] = gl2_fr_make(GL2_PT_FRAME_KERNEL_EXEC, 0, 0, false, 1, 0, 0);
+	env.pt.cpus[0].adopt_root_pa = pfn_pa(pfn_l0);
+	env.pt.cpus[0].adopt_root_level = 0;
+	env.pt.cpus[0].adopt_typed_count = 4;
+	env.pt.cpus[0].adopt_leaves_done = 22; /* 21 monitor window leaves + L3[32] (t0) */
+	env.pt.cpus[0].adopt_in_progress = 1;
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert(env.frames[pfn_t0] == 0ULL);
+	assert(env.frames[pfn_l0] == 0ULL && env.frames[pfn_l3] == 0ULL);
+	env_destroy(&env);
+}
+
+static void test_patch_exec_and_exec_reclamation_lifecycle(void)
+{
+	struct test_env env;
+	const uint64_t mon_va = 0xFFFF000000000000ULL;      /* L2[0] -> pfn_l3 (frozen) */
+	const uint64_t init_va = 0xFFFF000002000000ULL;     /* L2[1] -> pfn_l3_kern[0]: .init.text */
+	const uint64_t text_va = 0xFFFF000002004000ULL;     /* L2[1] -> pfn_l3_kern[1]: .text */
+	const uint64_t rw_va = 0xFFFF000002008000ULL;       /* L2[1] -> pfn_l3_kern[2]: ORDINARY RW */
+	const uint64_t ro_va = 0xFFFF00000200C000ULL;       /* L2[1] -> pfn_l3_kern[3]: ORDINARY RO */
+	const uint64_t mod_va = 0xFFFF000002010000ULL;      /* L2[1] -> pfn_l3_kern[4]: dynamic module/BPF */
+	const uint64_t unmapped_va = 0xFFFF000002014000ULL; /* L2[1] -> pfn_l3_kern[5]: unmapped */
+	const uint32_t insn_nop = 0xD503201FU;
+	const uint32_t insn_ret = 0xD65F03C0U;
+	const uint32_t insn_brk = 0xD4200000U;
+	const uint32_t insn_vbar_el1 = GL2_PT_ENC_MSR(3, 0, 12, 0, 0);
+	const uint32_t insn_dc_isw = GL2_PT_ENC_SYS(0, 7, 6, 2);
+	uint64_t feat = 0, cap = 0, fail_idx = 99;
+
+	/* 1. REGS mode refuses PATCH_EXEC (-EOPNOTSUPP) and clears FEAT_PATCH_EXEC */
+	env_init_pre_activate(&env);
+	env.pt.mode = GL2_PT_MODE_REGS;
+	assert(gl2_pt_version(&env.pt, 0, &feat) == (int64_t)GL2_PT_ABI_VERSION);
+	assert((feat & GL2_PT_FEAT_PATCH_EXEC) == 0);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_PATCH_WORDS, &cap) == GL2_PT_OK);
+	assert(cap == GL2_PT_MAX_PATCH_WORDS);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, insn_nop, 1, 0, &fail_idx) ==
+	       GL2_PT_ERR_OPNOTSUPP);
+	env_destroy(&env);
+
+	/* 2. FULL mode: FEAT_PATCH_EXEC advertised, -EIO before ADOPT */
+	env_init_pre_activate(&env);
+	gl2_pt_register_cpu(&env.pt, 0);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == (int64_t)GL2_PT_ABI_VERSION);
+	assert((feat & GL2_PT_FEAT_PATCH_EXEC) != 0);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_PATCH_WORDS, &cap) == GL2_PT_OK);
+	assert(cap == 64ULL);
+	assert(gl2_pt_set_layout_ex(&env.pt, 0, TEST_SPRR_EL1, mon_va) == GL2_PT_OK);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, insn_nop, 1, 0, &fail_idx) ==
+	       GL2_PT_ERR_IO);
+
+	uint64_t pfn_l0 = 40, pfn_l1 = 41, pfn_l2 = 42, pfn_l3 = 43, pfn_l3_kern = 44;
+	uint64_t pfn_init = 70, pfn_text = 71, pfn_rw = 72, pfn_ro = 73;
+	uint64_t pfn_mod = 74, pfn_buf = 75;
+
+	pfn_va(&env, pfn_l0)[0] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	pfn_va(&env, pfn_l2)[1] = mk_table_pte(pfn_pa(pfn_l3_kern));
+	map_valid_monitor_window(&env, pfn_l3, 0);
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++) {
+		((uint32_t *)pfn_va(&env, pfn_init))[i] = insn_nop;
+		((uint32_t *)pfn_va(&env, pfn_text))[i] = insn_nop;
+	}
+	pfn_va(&env, pfn_l3_kern)[0] = mk_l3_pte(pfn_pa(pfn_init), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3_kern)[1] = mk_l3_pte(pfn_pa(pfn_text), PTE_SLOT10_KRX);
+	pfn_va(&env, pfn_l3_kern)[2] = mk_l3_pte(pfn_pa(pfn_rw), PTE_SLOT3_KRW);
+	pfn_va(&env, pfn_l3_kern)[3] = mk_l3_pte(pfn_pa(pfn_ro), PTE_SLOT11_KRO);
+
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0),
+					 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+					 GL2_PT_ADOPT_ALLOW_MONITOR_GL, mon_va) == GL2_PT_OK);
+
+	/* 3. Single-word inline PATCH_EXEC + D/I-cache sync */
+	uint32_t *text_words = (uint32_t *)pfn_va(&env, pfn_text);
+
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 16, insn_ret, 1, 0, &fail_idx) ==
+	       GL2_PT_OK);
+	assert(fail_idx == 0ULL);
+	assert(text_words[4] == insn_ret);
+	assert(env.sync_icache_calls == 1ULL);
+	assert(env.last_sync_icache_addr == &text_words[4]);
+	assert(env.last_sync_icache_len == 4U);
+
+	/* 4. GL2_PT_PATCH_F_RANGE (all-or-nothing + full 64-word max) */
+	uint32_t *buf_words = (uint32_t *)pfn_va(&env, pfn_buf);
+
+	for (uint32_t i = 0; i < GL2_PT_MAX_PATCH_WORDS; i++)
+		buf_words[i] = (i & 1U) ? insn_ret : insn_brk;
+	buf_words[19] = insn_vbar_el1;
+	/* Scanner rejects word 19 -> -EACCES, fail_idx=19, target completely unchanged */
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 64, pfn_pa(pfn_buf),
+				 GL2_PT_MAX_PATCH_WORDS, GL2_PT_PATCH_F_RANGE, &fail_idx) ==
+	       GL2_PT_ERR_ACCES);
+	assert(fail_idx == 19ULL);
+	for (uint32_t i = 0; i < GL2_PT_MAX_PATCH_WORDS; i++)
+		assert(text_words[16 + i] == insn_nop);
+	assert(env.sync_icache_calls == 1ULL);
+
+	/* Clean word 19 -> full 64-word range succeeds */
+	buf_words[19] = insn_nop;
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 64, pfn_pa(pfn_buf),
+				 GL2_PT_MAX_PATCH_WORDS, GL2_PT_PATCH_F_RANGE, &fail_idx) ==
+	       GL2_PT_OK);
+	assert(fail_idx == 0ULL);
+	for (uint32_t i = 0; i < GL2_PT_MAX_PATCH_WORDS; i++)
+		assert(text_words[16 + i] == buf_words[i]);
+	assert(env.sync_icache_calls == 2ULL);
+	assert(env.last_sync_icache_len == GL2_PT_MAX_PATCH_WORDS * 4U);
+
+	/* 5. GL2_PT_PATCH_F_FILL */
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 512, insn_dc_isw, 8,
+				 GL2_PT_PATCH_F_FILL, &fail_idx) == GL2_PT_ERR_ACCES);
+	assert(fail_idx == 0ULL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 512, insn_brk, 8,
+				 GL2_PT_PATCH_F_FILL, &fail_idx) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 8U; i++)
+		assert(text_words[128 + i] == insn_brk);
+	assert(env.sync_icache_calls == 3ULL);
+	assert(env.last_sync_icache_len == 32U);
+
+	/* 6. GL2_PT_PATCH_F_LITERAL64 (valid canonical ptr + forbidden low/high 32-bit halves) */
+	uint64_t lit_ok = 0xFFFF800012345678ULL;
+	uint64_t lit_bad_lo = (0xFFFF8000ULL << 32) | (uint64_t)insn_vbar_el1;
+	uint64_t lit_bad_hi = ((uint64_t)insn_dc_isw << 32) | 0x12345678ULL;
+
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 1024, lit_bad_lo, 2,
+				 GL2_PT_PATCH_F_LITERAL64, &fail_idx) == GL2_PT_ERR_ACCES);
+	assert(fail_idx == 0ULL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 1024, lit_bad_hi, 2,
+				 GL2_PT_PATCH_F_LITERAL64, &fail_idx) == GL2_PT_ERR_ACCES);
+	assert(fail_idx == 1ULL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 1024, lit_ok, 2,
+				 GL2_PT_PATCH_F_LITERAL64, &fail_idx) == GL2_PT_OK);
+	assert(pfn_va(&env, pfn_text)[1024 / 8] == lit_ok);
+	assert(env.sync_icache_calls == 4ULL);
+	assert(env.last_sync_icache_len == 8U);
+
+	/* 7. Distinguishable refusal codes (-EINVAL, -EFAULT, -EPERM, -EACCES) */
+	/* -EINVAL: bad counts, conflicting/unknown flags, alignment, lower-half VA, cross-page */
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, insn_nop, 0, 0, NULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, insn_nop, 2, 0, NULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, (1ULL << 32) | insn_nop, 1, 0, NULL) ==
+	       GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 2, insn_nop, 1, 0, NULL) ==
+	       GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, 0x0000100000000000ULL, insn_nop, 1, 0, NULL) ==
+	       GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, pfn_pa(pfn_buf), 65,
+				 GL2_PT_PATCH_F_RANGE, NULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, pfn_pa(pfn_buf) + 2, 1,
+				 GL2_PT_PATCH_F_RANGE, NULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, insn_nop, 4,
+				 GL2_PT_PATCH_F_RANGE | GL2_PT_PATCH_F_FILL, NULL) ==
+	       GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, insn_nop, 1, (1ULL << 7), NULL) ==
+	       GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + 4, lit_ok, 2,
+				 GL2_PT_PATCH_F_LITERAL64, NULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, lit_ok, 1,
+				 GL2_PT_PATCH_F_LITERAL64, NULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va + GL2_PT_PAGE_SIZE - 4, insn_nop, 2,
+				 GL2_PT_PATCH_F_FILL, NULL) == GL2_PT_ERR_INVAL);
+
+	/* -EFAULT: unmapped target VA or out-of-RAM RANGE buf_pa */
+	assert(gl2_pt_patch_exec(&env.pt, 0, unmapped_va, insn_nop, 1, 0, NULL) ==
+	       GL2_PT_ERR_FAULT);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, TEST_RAM_BASE + TEST_RAM_SIZE, 1,
+				 GL2_PT_PATCH_F_RANGE, NULL) == GL2_PT_ERR_FAULT);
+
+	/* -EPERM: non-exec target (ORDINARY RW/RO, MONITOR CODE) or MONITOR buf_pa */
+	assert(gl2_pt_patch_exec(&env.pt, 0, rw_va, insn_nop, 1, 0, NULL) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_patch_exec(&env.pt, 0, ro_va, insn_nop, 1, 0, NULL) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_patch_exec(&env.pt, 0, mon_va, insn_nop, 1, 0, NULL) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_patch_exec(&env.pt, 0, text_va, pfn_pa(4), 1,
+				 GL2_PT_PATCH_F_RANGE, NULL) == GL2_PT_ERR_PERM);
+
+	/* 8. Reverse transition KERNEL_EXEC -> ORDINARY: free_initmem() on adopted .init.text */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_init), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3_kern), 0, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_init]) == 0U);
+	assert(gl2_pt_patch_exec(&env.pt, 0, init_va, insn_nop, 1, 0, NULL) == GL2_PT_ERR_FAULT);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_init), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_fr_type(env.frames[pfn_init]) == GL2_PT_FRAME_ORDINARY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3_kern), 0,
+				  mk_l3_pte(pfn_pa(pfn_init), PTE_SLOT3_KRW), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_init]) == 1U);
+	assert(gl2_pt_patch_exec(&env.pt, 0, init_va, insn_nop, 1, 0, NULL) == GL2_PT_ERR_PERM);
+
+	/* 9. Dynamic module / BPF lifecycle: APPROVE_EXEC -> map RX -> PATCH_EXEC -> unmap -> RETYPE -> RW */
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++)
+		((uint32_t *)pfn_va(&env, pfn_mod))[i] = insn_nop;
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_mod), 1, 0,
+				   gl2_pt_scan_exec_page, NULL, NULL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3_kern), 4,
+				  mk_l3_pte(pfn_pa(pfn_mod), PTE_SLOT10_KRX), 3) == GL2_PT_OK);
+	assert(gl2_pt_patch_exec(&env.pt, 0, mod_va, insn_ret, 1, 0, NULL) == GL2_PT_OK);
+	assert(((uint32_t *)pfn_va(&env, pfn_mod))[0] == insn_ret);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_mod), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3_kern), 4, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_mod), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3_kern), 4,
+				  mk_l3_pte(pfn_pa(pfn_mod), PTE_SLOT3_KRW), 3) == GL2_PT_OK);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -5084,6 +5452,8 @@ int main(void)
 	test_prepare_sleep_disables_walks_before_unpin();
 	test_sleep_abort_pre_sleep_wake_and_s2_tlbi_vtcr();
 	test_insn_scanner_policy_and_approve_exec();
+	test_adopt_kernel_text_promotion_and_rollback();
+	test_patch_exec_and_exec_reclamation_lifecycle();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.10)\n");
 	return 0;
 }
