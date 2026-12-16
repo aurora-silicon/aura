@@ -182,11 +182,14 @@ int pmu_set_win_note(u8 step)
     return chip_id == T8142 ? pmu_win_note(note, true) : -1;
 }
 
-int pmu_read_win_note(u8 *step)
+int pmu_take_win_note(u8 *step)
 {
     u8 note[2] = {0};
     if (chip_id != T8142 || pmu_win_note(note, false) || note[0] != PMU_WIN_NOTE_TAG)
         return -1;
     *step = note[1];
+    u8 clear[2] = {0, 0};
+    if (pmu_win_note(clear, true))
+        printf("pmu: Windows exit note not cleared\n");
     return 0;
 }

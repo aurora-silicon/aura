@@ -77,8 +77,13 @@ static u32 wdt_arm_wd2(u64 primary, u64 reconfig, u32 ticks)
 {
     u32 r3 = read32(reconfig);
     write32(primary + WDT_WD2_CTL, 0);
-    /* While IRQ_EN is set the block ignores a new count: the disarm must land first. */
+#ifndef STAGE1
+    /*
+     * While IRQ_EN is set the block ignores a new count: the disarm must land first.  Not in
+     * Stage 1, whose image stays as enrolled; it arms WD2 once, on a watchdog nobody armed yet.
+     */
     (void)read32(primary + WDT_WD2_CTL);
+#endif
     write32(primary + WDT_WD2_BITE, 0xffffffffu);
     write32(primary + WDT_WD2_COUNT, 0);
     write32(primary + WDT_WD2_BARK, ticks);

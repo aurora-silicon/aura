@@ -12,7 +12,8 @@ int pmu_read_boot_record(u8 *counts, u8 *error_stage);
 int pmu_prepare_shutdown(bool off);
 /*
  * The last step a Windows session's exit reached, kept in two PMU note bytes that survive a reset
- * and a held power button (tools: win-exit-stage.sh). Reading returns -1 without such a note.
+ * and a held power button. Taking it reads and clears it, so a boot that ends before the next
+ * session cannot report this one again; -1 without such a note.
  */
 #define PMU_WIN_RUNNING     0x40 /* the guest runs: no SYSTEM_OFF/RESET has reached aura */
 #define PMU_WIN_RESET       0x42 /* SYSTEM_RESET reached aura, the backstop watchdog was tried */
@@ -21,6 +22,6 @@ int pmu_prepare_shutdown(bool off);
 #define PMU_WIN_PHRA        0x46 /* about to ask the SMC for the restart (MBSE = phra) */
 #define PMU_WIN_WDT         0x47 /* the SMC did not restart the Mac: watchdog reset */
 int pmu_set_win_note(u8 step);
-int pmu_read_win_note(u8 *step);
+int pmu_take_win_note(u8 *step);
 
 #endif
