@@ -84,6 +84,7 @@ int main(void)
         int gpu = fdt_add_subnode(blob, 0, "gpu"); assert(gpu >= 0);
         assert(!fdt_setprop_string(blob, gpu, "compatible", "apple,agx-t8132"));
         assert(!fdt_setprop_u32(blob, gpu, "apple,g16-handoff-version", 99));
+        assert(!fdt_setprop_u32(blob, gpu, "apple,gpu-handoff-version", 99));
         int aliases = fdt_add_subnode(blob, 0, "aliases"); assert(aliases >= 0);
         assert(!fdt_setprop_string(blob, aliases, "gpu", "/gpu"));
         int fb = fdt_add_subnode(blob, 0, "framebuffer"); assert(fb >= 0);
@@ -121,16 +122,20 @@ int main(void)
         gpu = fdt_path_offset(blob, "/gpu");
         int len;
         const fdt32_t *version = fdt_getprop(blob, gpu, "apple,g16-handoff-version", &len);
+        int glen = 0;
+        const fdt32_t *gversion = fdt_getprop(blob, gpu, "apple,gpu-handoff-version", &glen);
         if (fault == 12) {
             /* Another GPU's node is left to its own handoff, untouched. */
-            assert(!result && version && fdt32_to_cpu(*version) == 99 && !fdt_num_mem_rsv(blob));
+            assert(!result && version && fdt32_to_cpu(*version) == 99 && gversion &&
+                   fdt32_to_cpu(*gversion) == 99 && !fdt_num_mem_rsv(blob));
             assert(!fdt_getprop(blob, gpu, "status", NULL));
         } else if (fault && fault < 13) {
-            assert(!result && !version && !fdt_num_mem_rsv(blob));
+            assert(!result && !version && !gversion && !fdt_num_mem_rsv(blob));
             const char *status = fdt_getprop(blob, gpu, "status", NULL);
             assert(status && !strcmp(status, "disabled"));
         } else {
             assert(!result && version && len == 4 && fdt32_to_cpu(*version) == 1);
+            assert(gversion && glen == 4 && fdt32_to_cpu(*gversion) == 1);
             assert(fdt_num_mem_rsv(blob) == 6);
             for (unsigned i = 0; i < 6; i++) {
                 char path[80]; snprintf(path, sizeof(path), "/reserved-memory/%s", regions[i]);

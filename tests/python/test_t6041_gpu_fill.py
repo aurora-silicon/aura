@@ -500,6 +500,8 @@ int main(void)
            fdt32_ld(&version[2]) == 2);
     const fdt32_t *hver = fdt_getprop(dt, gpu, "apple,t6041-handoff-version", &len);
     assert(hver && len == 4 && fdt32_ld(hver) == 2);
+    const fdt32_t *ghver = fdt_getprop(dt, gpu, "apple,gpu-handoff-version", &len);
+    assert(ghver && len == 4 && fdt32_ld(ghver) == 2);
     const fdt32_t *mcc = fdt_getprop(dt, gpu, "apple,active-mcc-bit-vector", &len);
     assert(mcc && len == 4 && fdt32_ld(mcc) == 0x3f);
     const fdt64_t *cmask = fdt_getprop(dt, gpu, "apple,core-mask", &len);
