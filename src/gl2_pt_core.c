@@ -3045,14 +3045,16 @@ int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_IO;
 	if (!cpu || flags != 0)
 		return GL2_PT_ERR_INVAL;
-	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
-		return GL2_PT_ERR_IO;
 
 	gl2_pt_adopt_lock_acquire(pt, cpu_id);
 
 	if (!gl2_pt_cpu_state_is_armed(__atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE))) {
 		gl2_pt_adopt_lock_release(pt);
 		return GL2_PT_ERR_PERM;
+	}
+	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE)) {
+		gl2_pt_adopt_lock_release(pt);
+		return GL2_PT_ERR_IO;
 	}
 	if (cpu->in_guest_ctx) {
 		gl2_pt_adopt_lock_release(pt);
