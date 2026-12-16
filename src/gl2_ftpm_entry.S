@@ -153,25 +153,29 @@ gl2_ftpm_setup:
 	add	x10, x9, #GL2_FTPM_ENTRY_OFF
 	msr	s3_6_c15_c8_1, x10	/* GXF_ENTER_EL1 */
 
-#ifdef GL2_PTMON_BLOB
 	/*
 	 * Optionally lock SPRR_CONFIG:
 	 *   x1 == 0: unlocked
 	 *   x1 == 1: LOCK_CONFIG (bit 2) | LOCK_KERNEL_PERM (bit 5) [fTPM compat]
-	 *   x1 >= 2: LOCK_CONFIG (bit 2) | LOCK_USER_PERM (bit 4) | LOCK_KERNEL_PERM (bit 5)
+	 *   x1 >= 2: also lock user permissions in the ptmon image
 	 */
 	cbz	x1, 1f
 	mrs	x10, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
 	orr	x10, x10, #0x4		/* LOCK_CONFIG (bit 2, sticky) */
 	orr	x10, x10, #0x20		/* LOCK_KERNEL_PERM (bit 5) */
+#ifdef GL2_PTMON_BLOB
 	cmp	x1, #2
 	b.lo	2f
 	orr	x10, x10, #0x10		/* LOCK_USER_PERM (bit 4) */
 2:
+#endif
 	msr	s3_6_c15_c1_0, x10
 1:
 	isb
 	mov	x0, #0
+#ifndef GL2_PTMON_BLOB
+.Lslot_exit:
+#endif
 	mov	x9, xzr
 	mov	x10, xzr
 	mov	x11, xzr
@@ -179,24 +183,6 @@ gl2_ftpm_setup:
 	mov	x13, xzr
 	mov	x14, xzr
 	mov	x15, xzr
-#else
-	/* Optionally lock SPRR_CONFIG + KERNEL_PERM while keeping USER_PERM unlocked */
-	cbz	x1, 1f
-	mrs	x10, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
-	orr	x10, x10, #0x2		/* LOCK_CONFIG (bit 1) */
-	orr	x10, x10, #0x20		/* LOCK_KERNEL_PERM (bit 5) */
-	msr	s3_6_c15_c1_0, x10
-1:
-	isb
-	mov	x0, #0
-.Lslot_exit:
-	mov	x9, xzr
-	mov	x10, xzr
-	mov	x11, xzr
-	mov	x12, xzr
-	mov	x13, xzr
-	mov	x14, xzr
-#endif
 	GEXIT
 
 #ifdef GL2_PTMON_BLOB
