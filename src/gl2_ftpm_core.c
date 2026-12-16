@@ -13,6 +13,7 @@
 
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_sha256.h"
+#ifdef GL2_PTMON_BLOB
 #include "gl2_pt_core.h"
 
 _Static_assert(sizeof(struct gl2_ftpm_state) <= GL2_PT_STATE_SUBOFF,
@@ -37,6 +38,7 @@ _Static_assert(offsetof(struct gl2_pt_cpu_start_req, kernel_root_pa) == 0 &&
 	       offsetof(struct gl2_pt_cpu_start_req, entry_va) == 40 &&
 	       offsetof(struct gl2_pt_cpu_start_req, context_arg) == 48,
 	       "gl2_pt_cpu_start_req field offsets mismatch with reset entry assembly");
+#endif
 
 /* TPM 2.0 constants */
 #define TPM2_ST_NO_SESSIONS		0x8001U
@@ -131,6 +133,7 @@ static inline uint64_t ftpm_gxf_status(void)
 	return v;
 }
 
+#ifdef GL2_PTMON_BLOB
 static inline uint64_t ftpm_sprr_config(void)
 {
 	uint64_t v;
@@ -234,6 +237,7 @@ static inline uint32_t ftpm_cpu_id(uintptr_t base)
 		return GL2_FTPM_MAX_CPUS;
 	return (uint32_t)((sp - stacks) / GL2_FTPM_CPU_STACK_SIZE) - 1U;
 }
+#endif /* GL2_PTMON_BLOB */
 
 /*
  * What the calling CPU writes to the state lock: the top of its GL2 stack
@@ -946,6 +950,7 @@ static int64_t ftpm_op_unseal(struct gl2_ftpm_state *st,
 	return (int64_t)hdr.data_len;
 }
 
+#ifdef GL2_PTMON_BLOB
 struct gl2_dispatch_ret {
 	int64_t rc;
 	uint64_t val;
@@ -1443,3 +1448,98 @@ void gl2_ftpm_abort_cleanup(uintptr_t base)
 	ftpm_zero(st->scratch_resp, sizeof(st->scratch_resp));
 	ftpm_spin_unlock(&st->lock);
 }
+#else /* !GL2_PTMON_BLOB: fTPM-only monitor */
+int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
+			  uint64_t arg1, uint64_t arg2)
+{
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
+	struct gl2_ftpm_mailbox *mb = (struct gl2_ftpm_mailbox *)(base + GL2_FTPM_MBOX_OFF);
+	uint32_t token = ftpm_cpu_token();
+	int64_t ret = -38; /* -ENOSYS */
+
+	(void)arg2;
+
+	/* Verify we are genuinely executing inside hardware Guarded Mode (GL2) */
+	if (!(ftpm_gxf_status() & 1ULL))
+		return -1;
+
+	if (st->magic != GL2_FTPM_STATE_MAGIC || ro->magic != GL2_FTPM_RO_MAGIC)
+		return -5; /* -EIO */
+
+	switch (op) {
+	case GL2_FTPM_OP_PING:
+		return (int64_t)GL2_FTPM_PING_MAGIC;
+
+	case GL2_FTPM_OP_INFO:
+		return ((int64_t)ro->version << 48) |
+		       ((int64_t)(ro->cmd_count & 0xFFFFFFULL) << 24) |
+		       ((int64_t)(ro->pcr_gen & 0xFFFFULL) << 8) |
+		       (int64_t)(ro->event_count & 0xFFULL);
+
+	case GL2_FTPM_OP_SUBMIT_TPM2: {
+		uint32_t cmd_len = (uint32_t)arg0;
+
+		if (arg0 < 10 || arg0 > GL2_FTPM_MAX_TPM_BUF)
+			return -22;
+		ftpm_spin_lock(&st->lock, token);
+		ftpm_memcpy(st->scratch_cmd, mb->cmd_buf, cmd_len);
+		int rlen = ftpm_process_tpm2(st, ro, st->scratch_cmd, cmd_len,
+					     st->scratch_resp);
+		if (rlen > 0 && rlen <= (int)GL2_FTPM_MAX_TPM_BUF) {
+			ftpm_memcpy(mb->resp_buf, st->scratch_resp, (size_t)rlen);
+			mb->resp_len = (uint32_t)rlen;
+			mb->req_seq++;
+			mb->last_rc = 0;
+			ret = rlen;
+		} else {
+			mb->last_rc = -5;
+			ret = -5;
+		}
+		ftpm_zero(st->scratch_cmd, cmd_len);
+		if (rlen > 0)
+			ftpm_zero(st->scratch_resp, (size_t)rlen);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+	}
+
+	case GL2_FTPM_OP_QUOTE:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_quote(st, ro, mb, (uint32_t)arg0);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+
+	case GL2_FTPM_OP_SEAL:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_seal(st, mb, (uint32_t)arg0, (uint32_t)arg1);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+
+	case GL2_FTPM_OP_UNSEAL:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_unseal(st, mb, (uint32_t)arg0);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+
+	default:
+		return -38; /* -ENOSYS */
+	}
+}
+
+/*
+ * Called by the abort stub with the stack reset to the entry frame, before it
+ * returns -EFAULT to the caller: a call that faulted while it held the state
+ * lock would otherwise leave every later call, on every CPU, spinning on it.
+ */
+void gl2_ftpm_abort_cleanup(uintptr_t base)
+{
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+
+	if (st->lock != ftpm_cpu_token())
+		return;
+
+	ftpm_zero(st->scratch_cmd, sizeof(st->scratch_cmd));
+	ftpm_zero(st->scratch_resp, sizeof(st->scratch_resp));
+	ftpm_spin_unlock(&st->lock);
+}
+#endif /* GL2_PTMON_BLOB */

@@ -423,7 +423,7 @@ ifeq ($(GL2_PTMON),1)
 ifeq ($(STAGE1_BUILD),1)
 $(error GL2_PTMON requires a Stage 2 build (ESP_STAGE2=1))
 endif
-OBJECTS += gl2_pt_loader_core.o
+OBJECTS += gl2_pt_loader_core.o gl2_ptmon_blob.o
 endif
 
 ifeq ($(STAGE1_BUILD),1)
@@ -486,10 +486,34 @@ build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld
+	$(QUIET)echo "  LD    $@"
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o
+
+build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
+	$(QUIET)echo "  BIN   $@"
+	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
+
+build/gl2_ftpm_blob.bin.gz: build/gl2_ftpm_blob.bin
+	$(QUIET)echo "  GZIP  $@"
+	$(QUIET)gzip -9 -n -c $< > $@
+
+build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin.gz
+
+build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
+	$(QUIET)echo "  AS    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
+
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
 build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h
 	$(QUIET)echo "  CC    $@"
@@ -501,19 +525,26 @@ build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_ab
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(CFLAGS) -Oz -DGL2_PT_LOADER -o $@ $<
 
-build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
+build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
 	$(QUIET)echo "  LD    $@"
-	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o build/gl2_pt_core.o
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o
 
-build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
+build/gl2_ptmon_blob.bin: build/gl2_ptmon_blob.elf
 	$(QUIET)echo "  BIN   $@"
 	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
 
-build/gl2_ftpm_blob.bin.gz: build/gl2_ftpm_blob.bin
-	$(QUIET)echo "  GZIP  $@"
-	$(QUIET)gzip -9 -n -c $< > $@
+build/gl2_ptmon_blob_hash.h: build/gl2_ptmon_blob.bin
+	$(QUIET)echo "  HASH  $@"
+	$(QUIET)python3 -c 'import hashlib, pathlib, sys; d = pathlib.Path(sys.argv[1]).read_bytes(); h = hashlib.sha256(d).digest(); out = ["/* Generated from " + sys.argv[1] + " */", "#ifndef __GL2_PTMON_BLOB_HASH_H__", "#define __GL2_PTMON_BLOB_HASH_H__", f"#define GL2_PTMON_BLOB_SIZE {len(d)}U", "static const uint8_t gl2_ptmon_blob_sha256[32] = {"] + ["\t" + ", ".join(f"0x{b:02x}U" for b in h[i:i+8]) + "," for i in range(0, 32, 8)] + ["};", "#endif"]; pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n")' $< $@
 
-build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin.gz
+build/gl2_ptmon_blob.o: build/gl2_ptmon_blob.bin
+
+ifeq ($(GL2_PTMON),1)
+build/gl2_ftpm_loader.o: build/gl2_ptmon_blob_hash.h
+ifeq ($(PACK_LOGS),1)
+build/gl2_ftpm_loader.i: build/gl2_ptmon_blob_hash.h
+endif
+endif
 
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.

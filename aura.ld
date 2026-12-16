@@ -197,6 +197,7 @@ SECTIONS {
     .data : ALIGN(0x10000) {
         *(.data)
         *(.data.*)
+        *(.nonvital .nonvital.*)
         . = ALIGN(8);
         _got_start = .;
         *(.got)
