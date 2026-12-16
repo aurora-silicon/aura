@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Link every Stage 1 flavour and the Linux ESP Stage 2 with one toolchain and check how much room
+# Link every Stage 1 flavour and both Linux ESP Stage 2 variants with one toolchain and check how much room
 # each has left before the DCP log buffer (aura-raw.ld, tools/stage1_room.py). CI runs it with each
 # distribution's toolchain (.github/workflows/stage1-size.yml):
 #
@@ -21,7 +21,7 @@ JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 WARN=${WARN:-8192}
 # Built into the ESP Stage 2 only (ESP_STAGE2): a Stage 1 that links one of these fails, and so
 # does an ESP Stage 2 that does not.
-STAGE2_ONLY='dt_set_dcpext_handoff kboot_prepare_dt kboot_boot boot_storage_load rust_fill_gpu_initdata rust_usb4_router_uuid isp_init sio_setup_fwdata pcie_t6050_init hv_init dapf_init cpufreq_init j873_usb_prep XzDecode gxf_init'
+STAGE2_ONLY='dt_set_dcpext_handoff kboot_prepare_dt kboot_boot boot_storage_load rust_fill_gpu_initdata rust_usb4_router_uuid isp_init sio_setup_fwdata pcie_t6050_init hv_init dapf_init cpufreq_init j873_usb_prep XzDecode gxf_init gl2_ftpm_blob_start'
 # Linked into Stage 1 with STAGE1_DISPLAY=1 (default) and omitted with STAGE1_DISPLAY=0.
 STAGE1_DISPLAY_SYMS='dcp_init atc_t8103_find_dp_port dptx_phy_init afk_init'
 status=0
@@ -38,6 +38,12 @@ check() {
 			syms="$syms --forbid $sym"
 		fi
 	done
+	# The optional monitor must only appear in its own Stage 2 image.
+	if [ "$name" = esp-stage2-ptmon ]; then
+		syms="$syms --require gl2_ptmon_blob_start --require gl2_ptmon_reset_trampoline"
+	else
+		syms="$syms --forbid gl2_ptmon_blob_start --forbid gl2_ptmon_reset_trampoline"
+	fi
 	if [ "$stage" = stage1 ]; then
 		syms="$syms --require dcp_init"
 	elif [ "$stage" = stage1-nodisplay ]; then
@@ -77,6 +83,7 @@ check stage1-secure-enforce 8192 yes stage1 "$@" SECBOOT=enforce SECBOOT_FLAVOUR
 check stage1-dev-audit 0 no stage1 "$@" SECBOOT=audit
 # The Linux ESP Stage 2 that ships: it has the code Stage 1 has no room for, below the same limit.
 check esp-stage2 4096 yes esp-stage2 "$@" ESP_STAGE2=1
+check esp-stage2-ptmon 4096 yes esp-stage2 "$@" ESP_STAGE2=1 GL2_PTMON=1
 
 $MAKE clean >/dev/null 2>&1
 exit $status
