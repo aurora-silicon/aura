@@ -87,6 +87,7 @@ static void init_test_env(struct gl2_ftpm_state **st_out,
 
 	/* Initialize Open-PPL DRAM & carveout ownership map */
 	memset(mock_dram, 0, sizeof(mock_dram));
+	memset(gl2_ppl_host_wrc_buf, 0, sizeof(gl2_ppl_host_wrc_buf));
 	gl2_ppl_host_va_to_pa_fn = mock_va_to_pa;
 	st->ppl.dram_base = MOCK_DRAM_BASE;
 	st->ppl.dram_size = 0x2000000ULL; /* 32 MiB covering mock_dram + carveout */
@@ -1086,6 +1087,131 @@ int main(int argc, char **argv)
 				st->ppl.carveout_pa + GL2_FTPM_STATE_OFF, 0, 1, NULL) == -1);
 		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, dart_pa, 0, 1, NULL) == -1);
 		assert(call_gl2(GL2_PPL_OP_WRITE_HCRX, 0ULL, 0, 0, 1, NULL) == 0);
+	}
+
+	/*
+	 * 15. Open-PPL pre-promotion writable alias & L1/L2 block alias tests:
+	 *     - Existing writable L3 alias blocks PT_PROMOTE (-16 / -EBUSY).
+	 *     - Downgrading linear leaf to RO while alias lives still blocks (-16).
+	 *     - Clearing alias lets PT_PROMOTE succeed, and PT_DEMOTE restores WRC=1.
+	 *     - Same-PA writable-to-writable rewrite does not double-count WRC.
+	 *     - Failed CMPXCHG_PTE leaves WRC unchanged; XCHG_PTE accounts cleanly.
+	 *     - Covering L2 (32 MiB) and L1 (64 GiB) writable blocks block PT_PROMOTE.
+	 *     - Contiguous base + GL2_PPL_WRC_OFF table and wrc_pa PRIVATE guards work.
+	 */
+	{
+		uint64_t slot3 = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE;
+		uint64_t slot11 = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_RDONLY | GL2_PTE_PXN | GL2_PTE_UXN;
+		uint64_t blk3 = GL2_PTE_VALID | GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE;
+
+		/* Allocate clean mock pages: 32=lin_l3, 33=pt_l3, 34=victim, 35=pt_l2, 36=pt_l1 */
+		uint64_t *lin_l3 = (uint64_t *)(mock_dram + 32 * GL2_FTPM_PAGE_SIZE);
+		uint64_t *pt_l3 = (uint64_t *)(mock_dram + 33 * GL2_FTPM_PAGE_SIZE);
+		uint8_t *victim = mock_dram + 34 * GL2_FTPM_PAGE_SIZE;
+		uint64_t *pt_l2 = (uint64_t *)(mock_dram + 35 * GL2_FTPM_PAGE_SIZE);
+		uint64_t *pt_l1 = (uint64_t *)(mock_dram + 36 * GL2_FTPM_PAGE_SIZE);
+		uint64_t pa_lin = MOCK_DRAM_BASE + 32 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_pt3 = MOCK_DRAM_BASE + 33 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_vic = MOCK_DRAM_BASE + 34 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_pt2 = MOCK_DRAM_BASE + 35 * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_pt1 = MOCK_DRAM_BASE + 36 * GL2_FTPM_PAGE_SIZE;
+
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pa_lin, GL2_PPL_TYPE_PT_L3) == 0);
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pa_pt3, GL2_PPL_TYPE_PT_L3) == 0);
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pa_pt2, GL2_PPL_TYPE_PT_L2) == 0);
+		assert(gl2_ppl_set_type((uintptr_t)carveout, st, pa_pt1, GL2_PPL_TYPE_PT_L1) == 0);
+		lin_l3[4] = pa_vic | slot3; /* pre-existing single linear mapping (wrc=1) */
+
+		assert(call_gl2(GL2_PPL_OP_SET_ENFORCE, 1, 0, 0, 1, NULL) == 0);
+
+		/* Exact reproducer: create writable alias while victim is NORMAL -> PT_PROMOTE MUST return -16 */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[5], pa_vic | slot3, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, pa_vic, 0, 0, 1, NULL) == GL2_PPL_TYPE_NORMAL);
+
+		/* Same-PA writable-to-writable rewrite (e.g. AF bit 10) must not leak/double-count */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[5], pa_vic | slot3 | (1ULL << 10),
+				3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+
+		/* Downgrading linear leaf to RO while pt_l3[5] stays writable MUST still return -16 */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&lin_l3[4], pa_vic | slot11, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+
+		/* Clearing the alias leaves wrc=0 with RO linear leaf -> PT_PROMOTE succeeds! */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[5], 0ULL, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_QUERY_PA, pa_vic, 0, 0, 1, NULL) == GL2_PPL_TYPE_PT_L3);
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				0, 1, NULL) == 0);
+
+		/* Failed CMPXCHG must not mutate WRC; successful XCHG must account accurately */
+		uint64_t prev = 0;
+		assert(call_gl2(GL2_PPL_OP_CMPXCHG_PTE, (uintptr_t)&pt_l3[5], 0xdeadULL,
+				pa_vic | slot3, 1, &prev) == 0);
+		assert(prev == 0ULL);
+		assert(call_gl2(GL2_PPL_OP_XCHG_PTE, (uintptr_t)&pt_l3[5], pa_vic | slot3, 0, 1, &prev) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		assert(call_gl2(GL2_PPL_OP_XCHG_PTE, (uintptr_t)&pt_l3[5], pa_vic | slot11, 0, 1, &prev) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				0, 1, NULL) == 0);
+
+		/* L2 (32 MiB) & L1 (64 GiB) writable block alias tests (use clean 32 MiB slice in fresh arena) */
+		st->ppl.dram_size = 0x4000000ULL; /* 64 MiB */
+		st->ppl.max_pages = st->ppl.dram_size >> 14;
+		/* Move victim check via clean L2 block covering [0x102000000, 0x104000000) */
+		uint64_t b2_pa = MOCK_DRAM_BASE + 0x2000000ULL;
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[0], b2_pa | blk3, 2, 1, NULL) == 0);
+		assert(st->ppl.l2_wrc[(b2_pa - MOCK_DRAM_BASE) >> 25] == 1U);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[0], 0ULL, 2, 1, NULL) == 0);
+		assert(st->ppl.l2_wrc[(b2_pa - MOCK_DRAM_BASE) >> 25] == 0U);
+
+		/* Direct L2/L1 block-nonzero gate on PT_PROMOTE */
+		st->ppl.l2_wrc[34 >> 11] = 1U;
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		st->ppl.l2_wrc[34 >> 11] = 0U;
+		st->ppl.l1_wrc[34 >> 22] = 1U;
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		st->ppl.l1_wrc[34 >> 22] = 0U;
+
+		/* Contiguous base + GL2_PPL_WRC_OFF table & wrc_pa PRIVATE/DMA/Stage-2 guards */
+		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x10000U);
+		assert(big != NULL);
+		memcpy(big, carveout, GL2_FTPM_TOTAL_SIZE);
+		struct gl2_ftpm_state *bst = (struct gl2_ftpm_state *)(big + GL2_FTPM_STATE_OFF);
+		uint64_t wrc_pa = MOCK_DRAM_BASE + 0x2400000ULL;
+		bst->ppl.wrc_pa = wrc_pa;
+		bst->ppl.wrc_size = 0x10000U;
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, wrc_pa, 0, 0, 1, NULL) ==
+		       GL2_PPL_TYPE_PRIVATE);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, wrc_pa, 0x4000ULL,
+					 0, 1, NULL) == -1);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL,
+					 wrc_pa, 0, 1, NULL) == -1);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[6],
+					 wrc_pa | slot3, 3, 1, NULL) == -1);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[6],
+					 pa_vic | slot3, 3, 1, NULL) == 0);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim,
+					 (uintptr_t)&lin_l3[4], GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[6],
+					 0ULL, 3, 1, NULL) == 0);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim,
+					 (uintptr_t)&lin_l3[4], GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim,
+					 (uintptr_t)&lin_l3[4], 0, 1, NULL) == 0);
+		free(big);
+		(void)pt_l1;
+		(void)pa_pt1;
 	}
 
 	/* Optional JSON dump for Python cryptography independent verification */

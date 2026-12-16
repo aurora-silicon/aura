@@ -49,6 +49,16 @@
 #define GL2_PPL_MAX_PAGES	_GL2_U(0x800000)
 #define GL2_FTPM_TOTAL_SIZE	_GL2_U(0x4b4000)
 
+/*
+ * Companion per-page writable-mapping refcount (WRC) table allocated in
+ * general DRAM (outside the CTXR exec window) and mapped by Linux contiguously
+ * right after PPL_TABLE as SPRR slot 1 (G:RW, N:--).
+ */
+#define GL2_PPL_WRC_OFF		GL2_FTPM_TOTAL_SIZE
+#define GL2_PPL_WRC_MAX_SIZE	_GL2_U(0x1000000) /* 16 MiB = 8M x uint16_t = 128 GiB */
+#define GL2_PPL_L2_WRC_COUNT	_GL2_U(4096)      /* 128 GiB / 32 MiB L2 blocks */
+#define GL2_PPL_L1_WRC_COUNT	_GL2_U(8)         /* up to 512 GiB / 64 GiB L1 blocks */
+
 #define GL2_FTPM_MAX_CPUS	_GL2_U(32)
 #define GL2_FTPM_CPU_STACK_SIZE	_GL2_U(0x4000) /* 16 KiB per CPU, 32 * 16 KiB = 512 KiB */
 #define GL2_FTPM_CPU_STACK_SHIFT _GL2_U(14)
@@ -261,9 +271,13 @@ struct gl2_ppl_state {
 	uint64_t max_pages;
 	uint64_t carveout_pa;
 	uint64_t carveout_size;
+	uint64_t wrc_pa;
+	uint64_t wrc_size;
 	uint64_t gxf_lock_val;
 	uint64_t vmsa_lock_val;
 	uint8_t cpu_lock_mode[GL2_FTPM_MAX_CPUS]; /* 0=none, 1=read, 2=write */
+	uint16_t l2_wrc[GL2_PPL_L2_WRC_COUNT];
+	uint16_t l1_wrc[GL2_PPL_L1_WRC_COUNT];
 	struct gl2_ppl_mmio_range mmio[GL2_PPL_MAX_MMIO];
 };
 
@@ -341,6 +355,9 @@ struct gl2_ftpm_state {
 	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
 	struct gl2_ftpm_nv nv[GL2_FTPM_MAX_NV];
 };
+
+_Static_assert(sizeof(struct gl2_ftpm_state) <= GL2_FTPM_STATE_SIZE,
+	       "struct gl2_ftpm_state exceeds GL2_FTPM_STATE_SIZE");
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */
 struct gl2_ftpm_mailbox {

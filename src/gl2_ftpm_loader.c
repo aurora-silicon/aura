@@ -506,9 +506,11 @@ static void gl2_ftpm_register_fdt_mmio(struct gl2_ftpm_state *st,
 	}
 }
 
-static void gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
-			      struct gl2_ftpm_ro_view *ro, const void *fdt,
-			      u64 phys)
+static bool ranges_overlap(u64 a_start, u64 a_size, u64 b_start, u64 b_size);
+
+static int gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
+			     struct gl2_ftpm_ro_view *ro, const void *fdt,
+			     u64 phys)
 {
 	u64 dram_base = cur_boot_args.phys_base;
 	u64 dram_end = dram_base + (mem_size_actual ? mem_size_actual : cur_boot_args.mem_size);
@@ -579,7 +581,52 @@ static void gl2_ftpm_init_ppl(u8 *base, struct gl2_ftpm_state *st,
 			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0xf0U) | type);
 	}
 
+	/* Allocate companion per-page WRC table in general DRAM (outside CTXR). */
+	u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
+	u64 wrc_size = ((max_pages * sizeof(uint16_t)) + mask) & ~mask;
+
+	if (wrc_size > GL2_PPL_WRC_MAX_SIZE)
+		wrc_size = GL2_PPL_WRC_MAX_SIZE;
+	if (wrc_size == 0)
+		wrc_size = GL2_FTPM_PAGE_SIZE;
+
+	u8 *wrc = heapblock_alloc_aligned((size_t)wrc_size, SZ_16K);
+
+	if (!wrc) {
+		printf("GL2-fTPM: failed to allocate %lu KiB PPL WRC table\n",
+		       wrc_size >> 10);
+		return -1;
+	}
+	u64 wrc_pa = (u64)(uintptr_t)wrc;
+
+	if (ranges_overlap(wrc_pa, wrc_size, phys, GL2_FTPM_TOTAL_SIZE)) {
+		printf("GL2-fTPM: PPL WRC table 0x%lx overlaps carveout\n", wrc_pa);
+		return -1;
+	}
+	memset(wrc, 0, (size_t)wrc_size);
+	dc_cvac_range(wrc, (size_t)wrc_size);
+	st->ppl.wrc_pa = wrc_pa;
+	st->ppl.wrc_size = wrc_size;
+
+	for (u64 off = 0; off < wrc_size; off += GL2_FTPM_PAGE_SIZE) {
+		u64 pa = wrc_pa + off;
+
+		if (pa < dram_base || pa - dram_base >= dram_size)
+			continue;
+		u64 idx = (pa - dram_base) >> 14;
+
+		if (idx >= max_pages)
+			continue;
+		if (idx & 1ULL)
+			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0x0fU) |
+					     (GL2_PPL_TYPE_PRIVATE << 4));
+		else
+			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0xf0U) |
+					     GL2_PPL_TYPE_PRIVATE);
+	}
+
 	gl2_ftpm_register_fdt_mmio(st, ro, fdt);
+	return 0;
 }
 
 static void gl2_ftpm_init_cpu_slots(struct gl2_ftpm_state *st)
@@ -720,7 +767,8 @@ static bool gl2_ftpm_region_clear(const void *fdt, const void *kernel, u64 phys)
 	return true;
 }
 
-static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys)
+static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys,
+				 u64 wrc_pa, u64 wrc_size)
 {
 	if (fdt_open_into(fdt, fdt, fdt_bufsize))
 		return -1;
@@ -748,14 +796,37 @@ static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys)
 	    fdt_setprop_empty(fdt, rnode, "no-map"))
 		return -1;
 
+	if (wrc_size) {
+		char wname[64];
+
+		snprintf(wname, sizeof(wname), "aura-gl2-ppl-wrc@%lx", wrc_pa);
+		int wnode = fdt_subnode_offset(fdt, resv, wname);
+
+		if (wnode < 0)
+			wnode = fdt_add_subnode(fdt, resv, wname);
+		if (wnode < 0)
+			return -1;
+		fdt64_t wreg[2] = { cpu_to_fdt64(wrc_pa), cpu_to_fdt64(wrc_size) };
+
+		if (fdt_setprop(fdt, wnode, "reg", wreg, sizeof(wreg)) ||
+		    fdt_setprop_empty(fdt, wnode, "no-map"))
+			return -1;
+	}
+
 	int dnode = fdt_path_offset(fdt, "/aura-gl2-ftpm");
 	if (dnode < 0)
 		dnode = fdt_add_subnode(fdt, 0, "aura-gl2-ftpm");
 	if (dnode < 0)
 		return -1;
 
+	fdt64_t dreg[4] = {
+		cpu_to_fdt64(phys), cpu_to_fdt64(GL2_FTPM_TOTAL_SIZE),
+		cpu_to_fdt64(wrc_pa), cpu_to_fdt64(wrc_size),
+	};
+	size_t dreg_sz = wrc_size ? sizeof(dreg) : sizeof(reg);
+
 	if (fdt_setprop_string(fdt, dnode, "compatible", "aurora,gl2-ftpm-v1") ||
-	    fdt_setprop(fdt, dnode, "reg", reg, sizeof(reg)) ||
+	    fdt_setprop(fdt, dnode, "reg", dreg, (int)dreg_sz) ||
 	    fdt_setprop_string(fdt, dnode, "status", "okay"))
 		return -1;
 
@@ -834,7 +905,11 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->secboot_enforcing = secboot_enforcing() ? 1U : 0U;
 
 	gl2_ftpm_init_cpu_slots(st);
-	gl2_ftpm_init_ppl(base, st, ro, fdt, phys);
+	if (gl2_ftpm_init_ppl(base, st, ro, fdt, phys)) {
+		p256_wipe(boot_entropy, sizeof(boot_entropy));
+		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
+		return -1;
+	}
 	gl2_ftpm_tcg_log_init(ro);
 
 	int seed_rc = gl2_ftpm_seed_keys(st, ro, boot_entropy, phys, fdt, kernel);
@@ -845,7 +920,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		return -1;
 	}
 
-	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
+	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys,
+				  st->ppl.wrc_pa, st->ppl.wrc_size)) {
 		printf("GL2-fTPM: failed to publish DT nodes\n");
 		p256_wipe(base, GL2_FTPM_TOTAL_SIZE);
 		return -1;
