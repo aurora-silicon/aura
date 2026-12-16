@@ -430,11 +430,6 @@ static inline uint64_t *gl2_pt_frames(const struct gl2_pt_state *pt)
 	return (uint64_t *)pt->frame_table_va;
 }
 
-static inline bool gl2_pt_is_regs_mode(const struct gl2_pt_state *pt)
-{
-	return pt != NULL && pt->mode == GL2_PT_MODE_REGS;
-}
-
 static inline bool gl2_pt_boot_ready(const struct gl2_pt_state *pt)
 {
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
@@ -492,6 +487,11 @@ static inline uint64_t gl2_pt_pa_to_pfn(const struct gl2_pt_state *pt, uint64_t 
 }
 
 #ifndef GL2_PT_LOADER
+
+static inline bool gl2_pt_is_regs_mode(const struct gl2_pt_state *pt)
+{
+	return pt != NULL && pt->mode == GL2_PT_MODE_REGS;
+}
 
 static inline bool gl2_pt_pa_in_ram(const struct gl2_pt_state *pt, uint64_t pa)
 {
