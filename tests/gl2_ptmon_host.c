@@ -6568,6 +6568,172 @@ static void test_wref_fastpath_differential(void)
 	env_destroy(&es);
 }
 
+static void test_batch_range_chprot_and_abort_valid_cnt(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	const uint64_t pfn_l3 = 70, pfn_s2_l3 = 71, pfn_batch = 72;
+	const uint64_t pfn_kexec = 73, pfn_d0 = 80, pfn_d1 = 81, pfn_d2 = 82;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_l3), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_l3), GL2_PT_FRAME_S2_PT, 3, 0) == GL2_PT_OK);
+
+	uint32_t *kw = (uint32_t *)pfn_va(&env, pfn_kexec);
+
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++)
+		kw[i] = 0xD503201FU;
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_kexec), 1, 0,
+				   gl2_pt_scan_exec_page, NULL, NULL) == GL2_PT_OK);
+
+	uint64_t u_rw = mk_l3_pte(pfn_pa(pfn_d0), PTE_SLOT7_URW);
+	uint64_t u_ro = mk_l3_pte(pfn_pa(pfn_d0), PTE_SLOT15_URO);
+	uint64_t u_rw_noaf = u_rw & ~GL2_PTE_AF;
+	uint64_t s2_rw = pfn_pa(pfn_d0) | GL2_S2PTE_READ | GL2_S2PTE_WRITE |
+			 GL2_PTE_DBM | GL2_PTE_AF | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+	uint64_t aux = 0;
+
+	/* --- Part 1: WRITE_BATCH coalesced valid_cnt, duplicate slot, rollback, unaligned --- */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 0, u_rw, 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 1,
+				  mk_l3_pte(pfn_pa(pfn_d1), PTE_SLOT7_URW), 3) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 2U);
+
+	struct gl2_pt_batch_entry *b = (struct gl2_pt_batch_entry *)pfn_va(&env, pfn_batch);
+
+	b[0] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3), u_ro, 0, 3 };
+	b[1] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3), u_rw_noaf, 0, 3 };
+	b[2] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3), 0ULL, 1, 3 };
+	b[3] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3),
+					    mk_l3_pte(pfn_pa(pfn_d2), PTE_SLOT7_URW), 2, 3 };
+	assert(gl2_pt_write_batch(&env.pt, 0, pfn_pa(pfn_batch), 4, 0, &aux) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 2U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_d0]) == 1U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_d1]) == 0U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_d2]) == 1U);
+
+	/* Rollback after mix of reused + cleared + installed + bad entry at index 3 */
+	b[0] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3), u_ro, 0, 3 };
+	b[1] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3), 0ULL, 2, 3 };
+	b[2] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_s2_l3), s2_rw, 0, 3 };
+	b[3] = (struct gl2_pt_batch_entry){ pfn_pa(pfn_l3),
+					    mk_l3_pte(pfn_pa(pfn_d0), PTE_SLOT10_KRX), 3, 3 };
+	assert(gl2_pt_write_batch(&env.pt, 0, pfn_pa(pfn_batch), 4, 0, &aux) == GL2_PT_ERR_ACCES);
+	assert(aux == 3ULL);
+	assert(pfn_va(&env, pfn_l3)[0] == u_rw_noaf);
+	assert(pfn_va(&env, pfn_l3)[2] == mk_l3_pte(pfn_pa(pfn_d2), PTE_SLOT7_URW));
+	assert(pfn_va(&env, pfn_s2_l3)[0] == 0ULL);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 2U);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_s2_l3]) == 0U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_d0]) == 1U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_d2]) == 1U);
+
+	/* Unaligned batch_pa (+1 byte) exercises byte-copy fallback */
+	uint8_t *unaligned_dst = ((uint8_t *)pfn_va(&env, pfn_batch)) + 1;
+	struct gl2_pt_batch_entry ube[2] = {
+		{ pfn_pa(pfn_l3), 0ULL, 0, 3 },
+		{ pfn_pa(pfn_l3), 0ULL, 2, 3 },
+	};
+
+	memcpy(unaligned_dst, ube, sizeof(ube));
+	assert(gl2_pt_write_batch(&env.pt, 0, pfn_pa(pfn_batch) + 1ULL, 2, 0, &aux) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 0U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_d0]) == 0U && gl2_fr_ref_cnt(env.frames[pfn_d2]) == 0U);
+
+	/* --- Part 2: WRITE_RANGE SET / CHPROT (CAS + wref reuse + rollback) / CLEAR --- */
+	uint64_t r_start_cnt = 10ULL | (8ULL << 32);
+
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), r_start_cnt,
+				  mk_l3_pte(pfn_pa(pfn_d0), PTE_SLOT7_URW),
+				  GL2_PT_PAGE_SIZE,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_SET << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 8U);
+	for (uint32_t i = 0; i < 8U; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_d0 + i]) == 1U);
+
+	/* CHPROT toggling AP_RO + clearing AF across 8 writable user slots */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), r_start_cnt,
+				  GL2_PTE_AF, GL2_PTE_AP_RO,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CHPROT << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	assert((aux >> GL2_PT_RANGE_ACC_CNT_SHIFT) == 8ULL);
+	for (uint32_t i = 0; i < 8U; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_d0 + i]) == 1U);
+
+	/* CHPROT rollback when slot 15 is KERNEL_EXEC RO and clear_mask clears AP_RO */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 15,
+				  mk_l3_pte(pfn_pa(pfn_kexec), PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), r_start_cnt,
+				  GL2_PTE_AP_RO, 0ULL,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CHPROT << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_ERR_ACCES);
+	assert(aux == 5ULL);
+	for (uint32_t i = 0; i < 8U; i++) {
+		if (i != 5U)
+			assert(gl2_fr_ref_cnt(env.frames[pfn_d0 + i]) == 1U);
+	}
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 15,
+				  mk_l3_pte(pfn_pa(pfn_d0 + 5U), PTE_SLOT7_URW), 3) == GL2_PT_OK);
+
+	/* Stage-2 CHPROT DBM/S2PTE_WRITE round-trip (RW -> RO -> RW -> clear) */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_s2_l3), 0ULL | (4ULL << 32),
+				  s2_rw, GL2_PT_PAGE_SIZE,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_SET << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_s2_l3), 0ULL | (4ULL << 32),
+				  GL2_S2PTE_WRITE | GL2_PTE_DBM, 0ULL,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CHPROT << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 4U; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_d0 + i]) == 1U); /* only S1 holds ref */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_s2_l3), 0ULL | (4ULL << 32),
+				  0ULL, GL2_S2PTE_WRITE | GL2_PTE_DBM,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CHPROT << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 4U; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_d0 + i]) == 2U); /* S1 + S2 */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_s2_l3), 0ULL | (4ULL << 32),
+				  0, 0,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CLEAR << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_s2_l3]) == 0U);
+
+	/* Install swap entry at slot 18, leave 19..21 zero, CLEAR 10..21 */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 18, 0x123400ULL, 3) == GL2_PT_OK);
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), 10ULL | (12ULL << 32), 0, 0,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CLEAR << GL2_PT_RANGE_MODE_SHIFT),
+				  &aux) == GL2_PT_OK);
+	assert((aux >> GL2_PT_RANGE_ACC_CNT_SHIFT) == 8ULL);
+	assert(pfn_va(&env, pfn_l3)[18] == 0ULL);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 0U);
+	for (uint32_t i = 0; i < 8U; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_d0 + i]) == 0U);
+
+	/* --- Part 3: Abort cleanup flushes pending deferred valid_cnt deltas --- */
+	env.frames[pfn_l3] |= GL2_FR_PT_LOCK;
+	env.frames[pfn_s2_l3] |= GL2_FR_PT_LOCK;
+	/* Give pfn_s2_l3 an initial valid_cnt of 5 and simulate -2 clear before abort */
+	env.frames[pfn_s2_l3] += (5ULL << GL2_FR_VALID_SHIFT);
+	env.pt.cpus[0].held_pfns[0] = pfn_l3;
+	env.pt.cpus[0].held_valid_deltas[0] = 4;
+	env.pt.cpus[0].held_pfns[1] = pfn_s2_l3;
+	env.pt.cpus[0].held_valid_deltas[1] = -2;
+	env.pt.cpus[0].held_lock_bits = GL2_FR_PT_LOCK;
+	env.pt.cpus[0].held_lock_count = 2U;
+
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert((env.frames[pfn_l3] & GL2_FR_PT_LOCK) == 0ULL);
+	assert((env.frames[pfn_s2_l3] & GL2_FR_PT_LOCK) == 0ULL);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 4U);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_s2_l3]) == 3U);
+	assert(env.pt.cpus[0].held_valid_deltas[0] == 0);
+	assert(env.pt.cpus[0].held_valid_deltas[1] == 0);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -6610,6 +6776,7 @@ int main(void)
 	test_guest_vbar_and_full_stage2();
 	test_switch_user_root_pin_reuse();
 	test_wref_fastpath_differential();
+	test_batch_range_chprot_and_abort_valid_cnt();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.13)\n");
 	return 0;
 }

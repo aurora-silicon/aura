@@ -403,6 +403,7 @@ struct gl2_pt_cpu_state {
 	uint64_t sctlr_oneway_latched; /* One-way SCTLR_EL1 bits latched on this CPU */
 	struct gl2_pt_cpu_start_req start_req;
 	uint64_t held_pfns[GL2_PT_MAX_BATCH];
+	int16_t held_valid_deltas[GL2_PT_MAX_BATCH]; /* Deferred PT valid_cnt deltas for abort cleanup */
 	struct gl2_pt_batch_entry batch_entries[GL2_PT_MAX_BATCH];
 	uint64_t batch_old_ptes[GL2_PT_MAX_BATCH];
 };
