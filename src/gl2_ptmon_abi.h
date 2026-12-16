@@ -27,15 +27,23 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(2)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(3)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
 #define GL2_PT_PAGE_SHIFT		_GL2_PT_U(14) /* 16 KiB translation granule */
 #define GL2_PT_PAGE_SIZE		(_GL2_PT_ULL(1) << GL2_PT_PAGE_SHIFT)
 #define GL2_PT_PAGE_MASK		(GL2_PT_PAGE_SIZE - _GL2_PT_ULL(1))
+#define GL2_PT_4K_SHIFT			_GL2_PT_U(12) /* 4 KiB alternate user granule */
+#define GL2_PT_4K_SIZE			(_GL2_PT_ULL(1) << GL2_PT_4K_SHIFT)
+#define GL2_PT_4K_MASK			(GL2_PT_4K_SIZE - _GL2_PT_ULL(1))
+#define GL2_PT_64K_SHIFT		_GL2_PT_U(16) /* 64 KiB alternate user granule */
+#define GL2_PT_64K_SIZE			(_GL2_PT_ULL(1) << GL2_PT_64K_SHIFT)
+#define GL2_PT_64K_MASK			(GL2_PT_64K_SIZE - _GL2_PT_ULL(1))
 #define GL2_PT_MAX_CPUS			_GL2_PT_U(32)
 #define GL2_PT_MAX_BATCH		_GL2_PT_U(32)
+#define GL2_PT_MAX_RANGE		_GL2_PT_U(512) /* Max entries per WRITE_RANGE call */
+#define GL2_PT_MAX_RANGE_BLOCK_4K	_GL2_PT_U(16)  /* Max 2 MiB block entries per WRITE_RANGE */
 
 #define GL2_PT_STATE_MAGIC		_GL2_PT_U(0x474c3250) /* "GL2P" */
 
@@ -57,7 +65,7 @@
 #define GL2_PT_OP_WRITE_BATCH		_GL2_PT_ULL(0x0106) /* x1=batch_pa, x2=cnt, x3=flags -> x1=fail_idx */
 #define GL2_PT_OP_XCHG_ENTRY		_GL2_PT_ULL(0x0107) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl -> x1=old */
 #define GL2_PT_OP_CMPXCHG_ENTRY		_GL2_PT_ULL(0x0108) /* x1=tbl_pa, x2=idx, x3=old, x4=new, x5=lvl -> x1=actual */
-#define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=asid[15:0] (CnP=0) */
+#define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=asid[15:0], x3=gran_cfg (0=16K) */
 #define GL2_PT_OP_APPROVE_EXEC		_GL2_PT_ULL(0x010A) /* x1=start_pa, x2=pages, x3=flags -> x1=fail_idx */
 #define GL2_PT_OP_PARK			_GL2_PT_ULL(0x010B) /* Park secondary CPU during activation */
 #define GL2_PT_OP_ARM_CPU		_GL2_PT_ULL(0x010C) /* x1=arm_flags (0=arm, BIT(0)=rearm) */
@@ -75,6 +83,7 @@
 #define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: TGE=0, 2 MMIO words, TLBI, restore HCR */
 #define GL2_PT_OP_DEV_TLBI_BATCH	_GL2_PT_ULL(0x0118) /* RESERVED: batched form of GL2_PT_OP_DEV_TLBI */
 #define GL2_PT_OP_SET_USER_PERM		_GL2_PT_ULL(0x0119) /* x1=sprr_perm_el0 (AP[1]==0 slots must be 0) */
+#define GL2_PT_OP_WRITE_RANGE		_GL2_PT_ULL(0x011A) /* x1=tbl_pa, x2=idx|cnt<<32, x3=a0, x4=a1, x5=lvl|mode<<8 -> x1=acc/fail */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -93,6 +102,8 @@
 #define GL2_PT_FEAT_CPU_LIFECYCLE	(_GL2_PT_ULL(1) << 13) /* SET_CPU_START & PREPARE_SLEEP lifecycle ops */
 #define GL2_PT_FEAT_LOCKED_EL0		(_GL2_PT_ULL(1) << 14) /* Hardware SPRR_CONFIG + USER_PERM locked */
 #define GL2_PT_FEAT_HCRX		(_GL2_PT_ULL(1) << 15) /* ENTER/LEAVE_GUEST_CTX mediate HCRX_EL2 */
+#define GL2_PT_FEAT_ALT_GRANULES	(_GL2_PT_ULL(1) << 16) /* 4 KiB and 64 KiB user translation granules */
+#define GL2_PT_FEAT_WRITE_RANGE		(_GL2_PT_ULL(1) << 17) /* GL2_PT_OP_WRITE_RANGE compact range ops */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -107,6 +118,7 @@
 #define GL2_PT_CAP_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(9)  /* Runtime-mutable bits in SCTLR_EL1 */
 #define GL2_PT_CAP_HCR_GUEST_MUST_SET	_GL2_PT_ULL(10) /* Bits required to be 1 in guest HCR_EL2 */
 #define GL2_PT_CAP_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(11) /* Bits required to be 0 in guest HCR_EL2 */
+#define GL2_PT_CAP_MAX_RANGE		_GL2_PT_ULL(12) /* Maximum entries per WRITE_RANGE */
 
 /* Explicit status / error codes (match POSIX negative errno magnitudes) */
 #define GL2_PT_OK			0
@@ -122,10 +134,36 @@
 
 /* Physical frame types (one 8-byte record per 16 KiB RAM frame) */
 #define GL2_PT_FRAME_ORDINARY		_GL2_PT_U(0)
-#define GL2_PT_FRAME_PT			_GL2_PT_U(1) /* Stage-1 page-table page */
+#define GL2_PT_FRAME_PT			_GL2_PT_U(1) /* Stage-1 16 KiB page-table page */
 #define GL2_PT_FRAME_KERNEL_EXEC	_GL2_PT_U(2)
 #define GL2_PT_FRAME_MONITOR		_GL2_PT_U(3)
-#define GL2_PT_FRAME_S2_PT		_GL2_PT_U(4) /* Stage-2 (guest IPA->PA) page-table page */
+#define GL2_PT_FRAME_S2_PT		_GL2_PT_U(4) /* Stage-2 (guest IPA->PA) 16 KiB page-table page */
+#define GL2_PT_FRAME_USER_4K_PT		_GL2_PT_U(5) /* 16 KiB frame holding up to 4 x 4 KiB user sub-tables */
+#define GL2_PT_FRAME_USER_64K_PT	_GL2_PT_U(6) /* 4 contiguous 16 KiB frames = one 64 KiB user table */
+
+/* User translation granules for GL2_PT_OP_SWITCH_USER_ROOT (x3) */
+#define GL2_PT_GRANULE_16K		_GL2_PT_U(0)
+#define GL2_PT_GRANULE_4K		_GL2_PT_U(1)
+#define GL2_PT_GRANULE_64K		_GL2_PT_U(2)
+#define GL2_PT_SWITCH_T0SZ_MASK		_GL2_PT_ULL(0x3F)
+#define GL2_PT_SWITCH_GRANULE_SHIFT	_GL2_PT_U(8)
+#define GL2_PT_SWITCH_GRANULE_MASK	(_GL2_PT_ULL(0x3) << 8)
+#define GL2_PT_SWITCH_USE_GRANULE	(_GL2_PT_ULL(1) << 16)
+#define GL2_PT_SWITCH_CFG_MASK		(GL2_PT_SWITCH_USE_GRANULE | \
+					 GL2_PT_SWITCH_GRANULE_MASK | \
+					 GL2_PT_SWITCH_T0SZ_MASK)
+
+/* GL2_PT_OP_WRITE_RANGE modes (x5[15:8]) and accumulated return bits (x1) */
+#define GL2_PT_RANGE_SET		_GL2_PT_U(0) /* Write first_pte + i * pa_stride */
+#define GL2_PT_RANGE_CLEAR		_GL2_PT_U(1) /* Clear slots to 0, return old AF/dirty/DBM */
+#define GL2_PT_RANGE_CHPROT		_GL2_PT_U(2) /* Update valid leaves: (old & ~clr) | set */
+#define GL2_PT_RANGE_LEVEL_MASK		_GL2_PT_ULL(0x3)
+#define GL2_PT_RANGE_MODE_SHIFT		_GL2_PT_U(8)
+#define GL2_PT_RANGE_MODE_MASK		(_GL2_PT_ULL(0xFF) << 8)
+#define GL2_PT_RANGE_ACC_AF		(_GL2_PT_ULL(1) << 0) /* Old leaf had AF (bit 10) set */
+#define GL2_PT_RANGE_ACC_DIRTY		(_GL2_PT_ULL(1) << 1) /* Old leaf was writable/dirty */
+#define GL2_PT_RANGE_ACC_DBM		(_GL2_PT_ULL(1) << 2) /* Old leaf had DBM (bit 51) set */
+#define GL2_PT_RANGE_ACC_CNT_SHIFT	_GL2_PT_U(32)         /* Bits [63:32]: valid leaves modified */
 
 /* Per-CPU lifecycle state machine */
 #define GL2_PT_CPU_NEVER_STARTED	_GL2_PT_U(0) /* Not yet armed since boot */

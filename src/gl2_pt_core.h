@@ -14,12 +14,25 @@
 
 #include "gl2_ptmon_abi.h"
 
-/* 16 KiB granule, 48-bit VA/PA architectural constants */
+/* 16 KiB, 4 KiB, and 64 KiB granule 48-bit VA/PA architectural constants */
 #define GL2_PT_ENTRIES_PER_PAGE		2048U
 #define GL2_PT_L0_ENTRIES		2U
 #define GL2_PT_L2_BLOCK_PAGES		2048ULL
 #define GL2_PT_L2_BLOCK_SIZE		(GL2_PT_L2_BLOCK_PAGES << GL2_PT_PAGE_SHIFT)
 #define GL2_PT_L2_BLOCK_MASK		(GL2_PT_L2_BLOCK_SIZE - 1ULL)
+
+#define GL2_PT_4K_ENTRIES		512U
+#define GL2_PT_4K_SUBS_PER_FRAME	4U
+#define GL2_PT_4K_L2_BLOCK_PAGES	128ULL   /* 2 MiB = 128 x 16 KiB frames */
+#define GL2_PT_4K_L2_BLOCK_SIZE		(1ULL << 21)
+#define GL2_PT_4K_L2_BLOCK_MASK		(GL2_PT_4K_L2_BLOCK_SIZE - 1ULL)
+
+#define GL2_PT_64K_L1_ENTRIES		64U
+#define GL2_PT_64K_ENTRIES		8192U
+#define GL2_PT_64K_FRAMES		4ULL     /* 64 KiB = 4 x 16 KiB frames */
+#define GL2_PT_64K_L2_BLOCK_PAGES	32768ULL /* 512 MiB = 32768 x 16 KiB frames */
+#define GL2_PT_64K_L2_BLOCK_SIZE	(1ULL << 29)
+#define GL2_PT_64K_L2_BLOCK_MASK	(GL2_PT_64K_L2_BLOCK_SIZE - 1ULL)
 
 /* AArch64 Stage-1 descriptor bits */
 #define GL2_PTE_VALID			(1ULL << 0)
@@ -36,10 +49,20 @@
 /* Hierarchical table attributes [63:59]: NSTable, APTable, UXNTable, PXNTable */
 #define GL2_PTE_TABLE_ATTR_MASK		0xF800000000000000ULL
 
-#define GL2_PTE_OA_MASK			0x0000FFFFFFFFC000ULL /* bits [47:14] */
+#define GL2_PTE_OA_MASK			0x0000FFFFFFFFC000ULL /* 16K OA [47:14] */
+#define GL2_PTE_4K_OA_MASK		0x0000FFFFFFFFF000ULL /* 4K OA [47:12] */
+#define GL2_PTE_64K_OA_MASK		0x0000FFFFFFFF0000ULL /* 64K OA [47:16] */
+#define GL2_PTE_64K_LOW_OA		0x000000000000F000ULL /* 64K bits [15:12] RES0 (DS=0) */
 #define GL2_PTE_HIGH_OA_MASK		0x0003000000000000ULL /* bits [49:48] RES0 */
-#define GL2_PTE_L2_BLOCK_OA_MASK	0x0000FFFFFE000000ULL /* bits [47:25] */
+#define GL2_PTE_L2_BLOCK_OA_MASK	0x0000FFFFFE000000ULL /* 16K L2 32 MiB [47:25] */
 #define GL2_PTE_L2_BLOCK_LOW_OA		0x0000000001FFC000ULL /* bits [24:14] RES0 */
+#define GL2_PTE_4K_L2_BLOCK_OA_MASK	0x0000FFFFFFE00000ULL /* 4K L2 2 MiB [47:21] */
+#define GL2_PTE_4K_L2_BLOCK_LOW_OA	0x00000000001FF000ULL /* bits [20:12] RES0 */
+#define GL2_PTE_64K_L2_BLOCK_OA_MASK	0x0000FFFFE0000000ULL /* 64K L2 512 MiB [47:29] */
+#define GL2_PTE_64K_L2_BLOCK_LOW_OA	0x000000001FFFF000ULL /* bits [28:12] RES0 */
+/* Bits forbidden in WRITE_RANGE CHPROT clear/set masks: VALID, TYPE, OA[49:12] */
+#define GL2_PTE_CHPROT_FORBIDDEN_MASK	(GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE | \
+					 0x0003FFFFFFFFF000ULL)
 
 /* AArch64 Stage-2 descriptor permission bits */
 #define GL2_S2PTE_READ			(1ULL << 6)  /* S2AP[1] */
@@ -53,6 +76,8 @@
 #define GL2_TCR_T0SZ_MASK		0x3FULL
 #define GL2_TCR_EPD0			(1ULL << 7)
 #define GL2_TCR_TG0_MASK		(0x3ULL << 14)
+#define GL2_TCR_TG0_4K			(0x0ULL << 14)
+#define GL2_TCR_TG0_64K			(0x1ULL << 14)
 #define GL2_TCR_TG0_16K			(0x2ULL << 14)
 #define GL2_TCR_T1SZ_SHIFT		16U
 #define GL2_TCR_T1SZ_MASK		(0x3FULL << 16)
@@ -107,19 +132,30 @@
 
 /*
  * 64-bit per-frame record layout stored in the dynamically sized frame table
- * (one uint64_t per 16 KiB physical RAM frame, 8 B / 16 KiB = 0.0488% of RAM):
+ * (one uint64_t per 16 KiB physical RAM frame, 8 B / 16 KiB = 0.0488% of RAM;
+ *  ZERO extra memory for 4 KiB and 64 KiB alternate user granules):
  *
- *   [2:0]   type          (GL2_PT_FRAME_ORDINARY / PT / KERNEL_EXEC / MONITOR)
- *   [3]     PT_LOCK       (serializes PTE edits inside a PT page)
+ *   Standard types (ORDINARY, PT, KERNEL_EXEC, MONITOR, S2_PT, USER_64K_PT):
+ *   [2:0]   type          (0..6)
+ *   [3]     PT_LOCK       (serializes PTE edits inside a PT page; head for 64K)
  *   [4]     TYPE_LOCK     (serializes frame type transitions)
- *   [6:5]   pt_level      (0..3, valid when type == PT)
- *   [7]     pt_root_kind  (0 = USER/TTBR0, 1 = KERNEL/TTBR1, when type == PT)
- *   [8]     pt_is_root    (1 if PT page is permitted as a table root)
+ *   [6:5]   pt_level      (0..3 for PT/S2_PT; 1..3 for USER_64K_PT)
+ *   [7]     pt_root_kind  (PT: 0=USER, 1=KERNEL; USER_64K_PT: 0=head, 1=tail)
+ *   [8]     pt_is_root    (1 if PT/S2_PT/USER_64K_PT head may be a table root)
  *   [9]     FROZEN        (1 if PT page maps the monitor window: immutable)
- *   [35:10] ref_cnt       (26 bits: w_map_cnt for ORDINARY, parent_ref_cnt for PT,
- *                          x_map_cnt for KERNEL_EXEC, 0 for MONITOR)
- *   [47:36] valid_cnt     (12 bits: 0..2048 valid PTEs in a PT page)
- *   [63:48] aux_cnt       (16 bits: root_pin_cnt for PT)
+ *   [35:10] ref_cnt       (26 bits: w_map_cnt / parent_ref_cnt / x_map_cnt)
+ *   [47:36] valid_cnt     (12 bits: 0..2048 valid PTEs in this 16 KiB page/quarter)
+ *   [63:48] aux_cnt       (16 bits: root_pin_cnt for PT/S2_PT/USER_64K_PT head)
+ *
+ *   GL2_PT_FRAME_USER_4K_PT (type == 5, four 4 KiB user sub-tables per 16 KiB frame):
+ *   [2:0]   type = 5
+ *   [3]     PT_LOCK       (serializes PTE edits across the 4 sub-tables)
+ *   [4]     TYPE_LOCK     (serializes frame and sub-table type transitions)
+ *   [20:5]  sub_meta      (4 x 4-bit nibbles, s=0..3 at bit 5+4*s:
+ *                          [1:0]=level(0..3), [2]=is_root, [3]=typed)
+ *   [35:21] ref_cnt       (15 bits: sum of parent_ref_cnt across the 4 sub-tables)
+ *   [47:36] valid_cnt     (12 bits: sum of valid PTEs across the 4 sub-tables, <=2048)
+ *   [63:48] aux_cnt       (16 bits: sum of root_pin_cnt across the 4 sub-tables)
  */
 #define GL2_FR_TYPE_SHIFT		0U
 #define GL2_FR_TYPE_MASK		0x7ULL
@@ -128,11 +164,20 @@
 #define GL2_FR_LEVEL_SHIFT		5U
 #define GL2_FR_LEVEL_MASK		(0x3ULL << GL2_FR_LEVEL_SHIFT)
 #define GL2_FR_ROOT_KIND_BIT		(1ULL << 7)
+#define GL2_FR_64K_TAIL			(1ULL << 7)
 #define GL2_FR_IS_ROOT_BIT		(1ULL << 8)
 #define GL2_FR_FROZEN			(1ULL << 9)
 #define GL2_FR_REF_SHIFT		10U
 #define GL2_FR_REF_MAX			0x3FFFFFFULL
 #define GL2_FR_REF_MASK			(GL2_FR_REF_MAX << GL2_FR_REF_SHIFT)
+#define GL2_FR_4K_SUB_BASE_SHIFT	5U
+#define GL2_FR_4K_SUB_MASK		0xFULL
+#define GL2_FR_4K_SUB_TYPED		0x8U
+#define GL2_FR_4K_SUB_ROOT		0x4U
+#define GL2_FR_4K_SUB_LVL_MASK		0x3U
+#define GL2_FR_4K_REF_SHIFT		21U
+#define GL2_FR_4K_REF_MAX		0x7FFFULL
+#define GL2_FR_4K_REF_MASK		(GL2_FR_4K_REF_MAX << GL2_FR_4K_REF_SHIFT)
 #define GL2_FR_VALID_SHIFT		36U
 #define GL2_FR_VALID_MAX		0xFFFULL
 #define GL2_FR_VALID_MASK		(GL2_FR_VALID_MAX << GL2_FR_VALID_SHIFT)
@@ -167,7 +212,55 @@ static inline bool gl2_fr_is_frozen(uint64_t fr)
 
 static inline uint32_t gl2_fr_ref_cnt(uint64_t fr)
 {
+	if (gl2_fr_type(fr) == GL2_PT_FRAME_USER_4K_PT)
+		return (uint32_t)((fr & GL2_FR_4K_REF_MASK) >> GL2_FR_4K_REF_SHIFT);
 	return (uint32_t)((fr & GL2_FR_REF_MASK) >> GL2_FR_REF_SHIFT);
+}
+
+static inline uint64_t gl2_fr_ref_max(uint32_t type)
+{
+	return (type == GL2_PT_FRAME_USER_4K_PT) ? GL2_FR_4K_REF_MAX : GL2_FR_REF_MAX;
+}
+
+static inline uint64_t gl2_fr_with_ref_cnt(uint64_t fr, uint32_t new_ref)
+{
+	if (gl2_fr_type(fr) == GL2_PT_FRAME_USER_4K_PT)
+		return (fr & ~GL2_FR_4K_REF_MASK) |
+		       (((uint64_t)new_ref & GL2_FR_4K_REF_MAX) << GL2_FR_4K_REF_SHIFT);
+	return (fr & ~GL2_FR_REF_MASK) |
+	       (((uint64_t)new_ref & GL2_FR_REF_MAX) << GL2_FR_REF_SHIFT);
+}
+
+static inline uint32_t gl2_fr_4k_sub_meta(uint64_t fr, uint32_t sub_idx)
+{
+	return (uint32_t)((fr >> (GL2_FR_4K_SUB_BASE_SHIFT + (sub_idx * 4U))) &
+			  GL2_FR_4K_SUB_MASK);
+}
+
+static inline bool gl2_fr_4k_sub_is_typed(uint64_t fr, uint32_t sub_idx)
+{
+	return (gl2_fr_4k_sub_meta(fr, sub_idx) & GL2_FR_4K_SUB_TYPED) != 0;
+}
+
+static inline bool gl2_fr_4k_sub_is_root(uint64_t fr, uint32_t sub_idx)
+{
+	return (gl2_fr_4k_sub_meta(fr, sub_idx) & GL2_FR_4K_SUB_ROOT) != 0;
+}
+
+static inline uint32_t gl2_fr_4k_sub_level(uint64_t fr, uint32_t sub_idx)
+{
+	return gl2_fr_4k_sub_meta(fr, sub_idx) & GL2_FR_4K_SUB_LVL_MASK;
+}
+
+static inline uint64_t gl2_fr_4k_set_sub(uint64_t fr, uint32_t sub_idx,
+					 uint32_t level, bool is_root)
+{
+	uint32_t shift = GL2_FR_4K_SUB_BASE_SHIFT + (sub_idx * 4U);
+	uint64_t nib = (uint64_t)(GL2_FR_4K_SUB_TYPED |
+				  (is_root ? GL2_FR_4K_SUB_ROOT : 0U) |
+				  (level & GL2_FR_4K_SUB_LVL_MASK));
+
+	return (fr & ~(GL2_FR_4K_SUB_MASK << shift)) | (nib << shift);
 }
 
 static inline uint32_t gl2_fr_valid_cnt(uint64_t fr)
@@ -182,7 +275,8 @@ static inline uint32_t gl2_fr_aux_cnt(uint64_t fr)
 
 static inline bool gl2_fr_is_pt_type(uint32_t type)
 {
-	return type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT;
+	return type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT ||
+	       type == GL2_PT_FRAME_USER_4K_PT || type == GL2_PT_FRAME_USER_64K_PT;
 }
 
 static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_kind,
@@ -191,10 +285,13 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 {
 	uint64_t v = ((uint64_t)type & GL2_FR_TYPE_MASK) << GL2_FR_TYPE_SHIFT;
 
-	if (gl2_fr_is_pt_type(type)) {
+	if (type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT ||
+	    type == GL2_PT_FRAME_USER_64K_PT) {
 		v |= ((uint64_t)level & 0x3ULL) << GL2_FR_LEVEL_SHIFT;
 		if (type == GL2_PT_FRAME_PT && root_kind == GL2_PT_ROOT_KERNEL)
 			v |= GL2_FR_ROOT_KIND_BIT;
+		if (type == GL2_PT_FRAME_USER_64K_PT && root_kind != 0)
+			v |= GL2_FR_64K_TAIL;
 		if (is_root)
 			v |= GL2_FR_IS_ROOT_BIT;
 		v |= ((uint64_t)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT;
@@ -225,6 +322,7 @@ struct gl2_pt_arm_regs {
 #ifdef GL2_PT_HOST
 struct gl2_pt_host_ops {
 	void (*tlbi_all)(void *opaque);
+	void (*tlbi_local)(void *opaque);
 	void (*write_ttbr0)(uint64_t ttbr0, void *opaque);
 	void (*write_ttbr1)(uint64_t ttbr1, void *opaque);
 	void (*write_tcr)(uint64_t tcr, void *opaque);
@@ -268,7 +366,9 @@ struct gl2_pt_cpu_state {
 	uint8_t cpu_state;       /* GL2_PT_CPU_NEVER_STARTED / ARMED / PARKED_SLEEP / REARMED */
 	uint8_t in_guest_ctx;
 	uint8_t start_req_valid;
-	uint8_t cpu_pad[3];
+	uint8_t active_user_granule;    /* GL2_PT_GRANULE_16K / 4K / 64K */
+	uint8_t active_user_root_level; /* Level of active user root */
+	uint8_t active_user_t0sz;       /* Active TCR_EL1.T0SZ */
 	uint64_t adopt_root_pa;
 	uint64_t adopt_typed_count;
 	uint64_t adopt_leaves_done;
@@ -386,7 +486,13 @@ int64_t gl2_pt_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t expected_level, uint64_t *actual_old_out);
 int64_t gl2_pt_switch_user_root(struct gl2_pt_state *pt, uint32_t cpu_id,
 				uint64_t root_pa, uint64_t asid,
-				uint64_t *caller_ttbr0_slot);
+				uint64_t granule_cfg,
+				uint64_t *caller_ttbr0_slot,
+				uint64_t *caller_tcr_slot);
+int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
+			   uint64_t table_pa, uint64_t start_and_count,
+			   uint64_t arg0, uint64_t arg1,
+			   uint64_t level_and_mode, uint64_t *aux_out);
 int64_t gl2_pt_approve_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			    uint64_t start_pa, uint64_t page_count,
 			    uint64_t flags, gl2_pt_exec_scan_fn scan_fn,

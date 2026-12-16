@@ -1217,12 +1217,13 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
 		}
-		if (arg2 != 0 || arg3 != 0 || arg4 != 0) {
+		if (arg3 != 0 || arg4 != 0) {
 			res.rc = GL2_PT_ERR_INVAL;
 			return res;
 		}
-		res.rc = gl2_pt_switch_user_root(pt, ftpm_cpu_id(base), arg0, arg1,
-						 (pt->mon_ttbr0 != 0) ? &caller_ctx[0] : NULL);
+		res.rc = gl2_pt_switch_user_root(pt, ftpm_cpu_id(base), arg0, arg1, arg2,
+						 (pt->mon_ttbr0 != 0) ? &caller_ctx[0] : NULL,
+						 (pt->mon_ttbr0 != 0) ? &caller_ctx[1] : NULL);
 		return res;
 
 	case GL2_PT_OP_APPROVE_EXEC:
@@ -1441,6 +1442,19 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 			return res;
 		}
 		res.rc = gl2_pt_set_user_perm(pt, ftpm_cpu_id(base), arg0);
+		return res;
+
+	case GL2_PT_OP_WRITE_RANGE:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		res.rc = gl2_pt_write_range(pt, ftpm_cpu_id(base), arg0, arg1, arg2, arg3,
+					    arg4, &res.val);
 		return res;
 
 	default:
