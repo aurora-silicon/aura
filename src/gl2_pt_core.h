@@ -471,7 +471,25 @@ int gl2_pt_init_state(struct gl2_pt_state *pt, const struct gl2_pt_boot_info *bo
 		      uint64_t sprr_perm_el1);
 int gl2_pt_mark_monitor_range(struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 void gl2_pt_register_cpu(struct gl2_pt_state *pt, uint32_t cpu_id);
-void gl2_pt_diag_init(struct gl2_pt_diag_view *diag, uint32_t mode);
+
+static inline void gl2_pt_diag_init(struct gl2_pt_diag_view *diag, uint32_t mode)
+{
+	if (!diag)
+		return;
+
+	uint8_t *p = (uint8_t *)diag;
+
+	for (size_t i = 0; i < sizeof(*diag); i++)
+		p[i] = 0;
+
+	diag->magic = GL2_PT_DIAG_MAGIC;
+	diag->abi_version = GL2_PT_ABI_VERSION;
+	diag->mode = mode;
+	diag->max_cpus = GL2_PT_MAX_CPUS;
+	diag->op_slots = GL2_PT_DIAG_OP_SLOTS;
+	diag->cpu_stride = (uint32_t)sizeof(struct gl2_pt_cpu_diag);
+}
+
 void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			uint64_t op, uint64_t arg0, uint64_t arg1, int64_t rc);
 

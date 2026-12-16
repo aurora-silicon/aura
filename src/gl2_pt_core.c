@@ -1688,24 +1688,6 @@ void gl2_pt_register_cpu(struct gl2_pt_state *pt, uint32_t cpu_id)
 	__atomic_fetch_or(&pt->setup_cpu_mask, 1U << cpu_id, __ATOMIC_RELEASE);
 }
 
-void gl2_pt_diag_init(struct gl2_pt_diag_view *diag, uint32_t mode)
-{
-	if (!diag)
-		return;
-
-	uint8_t *p = (uint8_t *)diag;
-
-	for (size_t i = 0; i < sizeof(*diag); i++)
-		p[i] = 0;
-
-	diag->magic = GL2_PT_DIAG_MAGIC;
-	diag->abi_version = GL2_PT_ABI_VERSION;
-	diag->mode = mode;
-	diag->max_cpus = GL2_PT_MAX_CPUS;
-	diag->op_slots = GL2_PT_DIAG_OP_SLOTS;
-	diag->cpu_stride = (uint32_t)sizeof(struct gl2_pt_cpu_diag);
-}
-
 #ifndef GL2_PT_LOADER
 
 void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,

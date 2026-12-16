@@ -5,7 +5,7 @@ static bool debug_enabled;
 static bool console_requested;
 static bool proxy_requested;
 static bool trial_running;
-static bool ptmon_requested;
+static enum aura_ptmon_mode ptmon_mode;
 static bool is_stage1;
 
 static bool boot_space(char c)
@@ -40,13 +40,56 @@ bool boot_option_present(const char *line, size_t capacity, const char *option)
     return false;
 }
 
+static bool token_eq(const char *s, size_t len, const char *lit)
+{
+    size_t i = 0;
+
+    while (i < len && lit[i] && s[i] == lit[i])
+        i++;
+    return i == len && !lit[i];
+}
+
+static enum aura_ptmon_mode parse_ptmon_mode(const char *line, size_t capacity)
+{
+    enum aura_ptmon_mode mode = AURA_PTMON_OFF;
+
+    if (!line)
+        return mode;
+    size_t length = 0;
+    while (length < capacity && line[length])
+        length++;
+    if (length == capacity)
+        return mode;
+    for (size_t pos = 0; pos < length;) {
+        if (boot_space(line[pos])) {
+            pos++;
+            continue;
+        }
+        size_t end = pos;
+        while (end < length && !boot_space(line[end]))
+            end++;
+        size_t tlen = end - pos;
+        const char *tok = line + pos;
+        if (token_eq(tok, tlen, "aura-ptmon") ||
+            token_eq(tok, tlen, "aura-ptmon=on") ||
+            token_eq(tok, tlen, "aura-ptmon=full"))
+            mode = AURA_PTMON_FULL;
+        else if (token_eq(tok, tlen, "aura-ptmon=regs"))
+            mode = AURA_PTMON_REGS;
+        else if (token_eq(tok, tlen, "aura-ptmon=off"))
+            mode = AURA_PTMON_OFF;
+        pos = end;
+    }
+    return mode;
+}
+
 void boot_options_init(const char *line, size_t capacity)
 {
     debug_enabled = boot_option_present(line, capacity, "aura-debug");
     console_requested = boot_option_present(line, capacity, "aura-console");
     proxy_requested = boot_option_present(line, capacity, "aura-proxy");
     trial_running = boot_option_present(line, capacity, "aura-trial");
-    ptmon_requested = boot_option_present(line, capacity, "aura-ptmon");
+    ptmon_mode = parse_ptmon_mode(line, capacity);
     is_stage1 = true;
 }
 
@@ -91,9 +134,14 @@ void boot_options_set_trial(bool trial)
     trial_running = trial;
 }
 
+enum aura_ptmon_mode aura_ptmon_mode(void)
+{
+    return ptmon_mode;
+}
+
 bool aura_ptmon_enabled(void)
 {
-    return ptmon_requested;
+    return ptmon_mode != AURA_PTMON_OFF;
 }
 
 bool boot_options_append(char *line, size_t capacity, const char *option)
