@@ -209,10 +209,9 @@ separate log reservation.
 
 ### Fitting the Stage 2 diagnostic strings
 
-An ESP Stage 2 build can add `PACK_LOGS=1` to reduce space below the DCP log
-buffer. It defaults to `1` for `ESP_STAGE2=1` builds with `SECBOOT=audit` or
-`SECBOOT=enforce` (overridable with `PACK_LOGS=0`) and stays off by default
-otherwise. Keep the same linker assertions and check
+An ESP Stage 2 build defaults to `PACK_LOGS=1` to keep diagnostic strings well
+below the DCP log buffer (overridable with `PACK_LOGS=0`); non-`ESP_STAGE2`
+builds leave `PACK_LOGS` off. Keep the same linker assertions and check
 the resulting image with `python3 tools/stage1_room.py build/aura-raw.elf`.
 Changing this setting changes the image. Sign and measure the exact build
 selected for deployment.

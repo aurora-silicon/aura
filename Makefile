@@ -82,9 +82,7 @@ CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
 ifeq ($(ESP_STAGE2),1)
-ifneq ($(filter audit enforce,$(SECBOOT)),)
 PACK_LOGS ?= 1
-endif
 endif
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS
