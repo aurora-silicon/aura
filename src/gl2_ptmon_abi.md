@@ -518,8 +518,57 @@ check** (no chip-name table):
   already be set by earlier boot stages (`smp_all_rvbars_locked()`). If any
   CPU's `RVBAR` is unlocked, the loader refuses to enable page-table features
   with an explicit diagnostic and leaves only the fTPM active.
+* **Dual-blob Stage 2 image layout and SHA-256 verification:**
+  * The Stage 2 linker script (`aura-raw.ld`) keeps the `_file_limit = 0x120000`
+    vital ceiling unchanged (protecting vital code/data from the panel DCP
+    `__OS_LOG` buffer on unlocked-RVBAR machines).
+  * **Vital blob (`gl2_ftpm_blob.bin.gz` in `.rodata`, below `_file_vital_end`):**
+    A strictly fTPM-only resident monitor compiled identically whether
+    `GL2_PTMON` is enabled or disabled. Used on every machine when
+    `aura-ptmon` is off or refused.
+  * **Non-vital blob (`gl2_ptmon_blob.bin` in `.nonvital.ptmon`, after
+    `_file_vital_end` and before `_file_end`):** Present only when
+    `GL2_PTMON=1`. Stored uncompressed alongside the fonts and logos; its
+    32-byte SHA-256 digest and exact byte length are generated at build time
+    (`build/gl2_ptmon_blob_hash.h`) and kept inside vital `.rodata`.
+  * **Verify-before-use:** On machines where `aura-ptmon` is requested and all
+    CPUs have hardware-locked `RVBAR`, the loader verifies the non-vital blob's
+    exact length (`<= GL2_FTPM_CODE_SIZE`) and SHA-256 digest in constant time
+    (`gl2_ptmon_select_blob()` in `src/gl2_ptmon_select.h`) **before**
+    initializing page-table state or copying any bytes into `CODE`. Unverified
+    bytes past `_file_vital_end` are never decompressed, copied, or executed.
+    On mismatch (or on unlocked `RVBAR` or loader init failure), the loader
+    logs the reason, installs the vital fTPM-only blob instead, leaves
+    `/firmware/gl2-ptmon` unadvertised, and records a fallback event in PCR 0.
+  * **Relocation and appended payloads:** Both `start.S` relocation paths copy
+    the full non-vital file range (`[_base, _end)` for the staged `run_base`
+    path on M4/M5 and `[_base, _file_end)` for `stage2_relocates`), and
+    `payload_start()` (`src/payload.c`) locates appended payloads at
+    `(relocated_from ? relocated_from : _base) + (_payload_start - _base)`
+    where `_payload_start == _end == _base + _image_footprint`. Growing the
+    non-vital blob shifts `_file_end`, `_end`, `_payload_start`, and
+    `_image_footprint` uniformly in 16 KiB steps without affecting vital room.
+* **Measured-boot consequences (PCRs and `RO_VIEW` event log):**
+
+  | Boot mode / outcome | PCR 0 events (in order) | PCR 1 (`aura:handoff-fdt`) | PCR 4 / 8 / 9 |
+  | --- | --- | --- | --- |
+  | Default (`aura-ptmon=off` or `GL2_PTMON=0`) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version` | FDT without `/firmware/gl2-ptmon` | Next-stage image / bootargs / initrd |
+  | `aura-ptmon=regs` (verified) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "regs"` | Same (PCR 8 includes `aura-ptmon=regs`) |
+  | `aura-ptmon=on` / `full` (verified) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "full"` | Same (PCR 8 includes `aura-ptmon=on`) |
+  | Fallback (`aura-ptmon` requested, refused or failed) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-fallback:<reason>` (`hash`, `rvbar`, or `init`) | FDT without `/firmware/gl2-ptmon` | Same |
+
+  * **Default-boot identity preserved:** When `aura-ptmon` is absent or `off`,
+    `GL2_PTMON=1` installs the exact same vital fTPM-only blob and extends the
+    exact same PCR 0 events (`aura:gl2-ftpm-code` + `aura:version`) as a
+    `GL2_PTMON=0` build, so PCR 0 is bit-for-bit identical.
+  * **Fallback visibility:** Any fallback when `aura-ptmon` was requested
+    extends PCR 0 with the ASCII reason string (`aura:gl2-ptmon-fallback:hash`,
+    `aura:gl2-ptmon-fallback:rvbar`, or `aura:gl2-ptmon-fallback:init`) and
+    records a matching entry in the `RO_VIEW` event log, making a downgrade
+    from requested ptmon to fTPM-only both visible in the log and
+    cryptographically distinct in PCR 0 from both default boot and active ptmon.
 * **Frame-table sizing and placement:** One 8-byte record per 16 KiB frame of
-  total DRAM (`dram-base`/`dram-size`), allocated via `top_of_memory_alloc()`
+  total DRAM (`dram-base`/`dram-size`), allocated via `heapblock_alloc_aligned()`
   as pure data outside the CTXR executable window, together with `mon_ttbr0`:
 
   | Machine RAM | 16 KiB Frames | Frame Table Size | `mon_ttbr0` Tables |
