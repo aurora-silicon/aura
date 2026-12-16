@@ -1634,6 +1634,23 @@ static void hv_windows_standalone_prepare_restart(void)
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
+
+/*
+ * Sleep contract with Mu (T8142).  HV_WINDOWS_PSCI_SUSPEND_PROPERTY is always published: this aura
+ * answers PSCI CPU_SUSPEND (hv_psci_suspend_cpu()), so firmware may describe _LPI states that use
+ * it.  HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=1: Mu then sets the FADT
+ * LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern Standby.  Without it Windows has no
+ * sleep state, as before.
+ */
+#define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"
+#define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"
+
+static bool hv_windows_s0ix_requested;
+
+void hv_windows_set_s0ix(bool on)
+{
+    hv_windows_s0ix_requested = on;
+}
 #define HV_J313_GPU_REGION_COUNT            7
 #define HV_J313_GPU_TEXT_SIZE               0x50000ULL
 #define HV_J313_GPU_DATA_SIZE               0x9C000ULL
@@ -1935,6 +1952,18 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
             printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+        }
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_PSCI_SUSPEND_PROPERTY);
+        if (hv_windows_s0ix_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_S0IX_PROPERTY, &one, sizeof(one)))
+                printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
     } else if (chip_id == T8152) {
         u32 one = 1;
