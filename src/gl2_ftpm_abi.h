@@ -42,6 +42,9 @@
 #define GL2_FTPM_CPU_STACK_SHIFT _GL2_U(12)
 #define GL2_FTPM_CPU_STACK_SIZE	(_GL2_U(1) << GL2_FTPM_CPU_STACK_SHIFT)
 
+/* Private array of affinity claims for the standalone fTPM setup stub. */
+#define GL2_FTPM_CPU_MAP_OFF	_GL2_U(8)
+
 /* Fixed entry points inside CODE (offsets from CODE base) */
 #define GL2_FTPM_SETUP_OFF	_GL2_U(0x0000)
 #define GL2_FTPM_ENTRY_OFF	_GL2_U(0x0100)
@@ -54,8 +57,17 @@
 #define GL2_FTPM_RO_MAGIC	0x474c3252U /* "GL2R" */
 #define GL2_FTPM_PING_MAGIC	0x474c3254U /* "GL2T" */
 #define GL2_FTPM_BLOB_MAGIC	0x474c3242U /* "GL2B" */
-#define GL2_FTPM_QUOTE_MAGIC	0x474c3251U /* "GL2Q" */
 #define GL2_FTPM_ABI_VERSION	1U
+
+/* Attestation uses the existing v1 mailbox and its own wire version. */
+#define GL2_FTPM_ATTEST_MAGIC   0x474c3241U /* "GL2A" */
+#define GL2_FTPM_ATTEST_VERSION 1U
+#define GL2_FTPM_AK_HANDLE      0x80000000U
+#define GL2_FTPM_AK_SPKI_LEN    91U
+#define GL2_FTPM_AK_NAME_LEN    34U
+#define GL2_FTPM_ATTEST_TPMS_LEN 145U
+#define GL2_FTPM_ATTEST_SIG_LEN 72U
+#define GL2_FTPM_TCG_LOG_CAP    6144U
 
 /* PCR and log limits */
 #define GL2_FTPM_PCR_COUNT	24U
@@ -70,9 +82,11 @@
 #define GL2_FTPM_OP_PING	0ULL
 #define GL2_FTPM_OP_SUBMIT_TPM2	1ULL /* x1 = cmd_len */
 #define GL2_FTPM_OP_INFO	2ULL
-#define GL2_FTPM_OP_QUOTE	3ULL /* x1 = pcr_mask; 32-byte nonce in cmd_buf */
+/* 3 was the retired private HMAC quote. */
 #define GL2_FTPM_OP_SEAL	4ULL /* x1 = pcr_mask, x2 = plaintext_len; plaintext in cmd_buf */
 #define GL2_FTPM_OP_UNSEAL	5ULL /* x1 = blob_len; sealed blob in cmd_buf */
+
+#define GL2_FTPM_OP_ATTEST_QUOTE 6ULL /* x1 = 0, 32-byte challenge in cmd_buf */
 
 /* Event types */
 #define GL2_FTPM_EV_AURA_CODE	1U
@@ -82,9 +96,11 @@
 #define GL2_FTPM_EV_BOOTARGS	5U
 #define GL2_FTPM_EV_INITRD	6U
 #define GL2_FTPM_EV_RUNTIME_EXT	7U
+#define GL2_FTPM_EV_SECBOOT	8U
 
 #ifndef __ASSEMBLER__
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct gl2_ftpm_event {
@@ -93,6 +109,16 @@ struct gl2_ftpm_event {
 	uint64_t seq;
 	uint8_t digest[GL2_FTPM_SHA256_SIZE];
 	char desc[GL2_FTPM_EVENT_DESC_LEN];
+};
+
+/* Structured reply from GL2_FTPM_OP_ATTEST_QUOTE (exact aurora-platform#89 wire data). */
+struct gl2_ftpm_attest_reply {
+	uint32_t magic;
+	uint32_t version;
+	uint8_t binding_digest[GL2_FTPM_SHA256_SIZE];
+	uint8_t ak_spki[GL2_FTPM_AK_SPKI_LEN];
+	uint8_t tpms[GL2_FTPM_ATTEST_TPMS_LEN];
+	uint8_t sig[GL2_FTPM_ATTEST_SIG_LEN];
 };
 
 /* Lives in RO_VIEW (G:RW, N:RO): readable by EL2 at native RAM speed, unwritable by EL2. */
@@ -105,25 +131,40 @@ struct gl2_ftpm_ro_view {
 	uint32_t boot_measured_mask;
 	uint64_t cmd_count;
 	uint64_t boot_epoch;
-	uint8_t ak_id[GL2_FTPM_SHA256_SIZE];
+	uint8_t ak_id[GL2_FTPM_SHA256_SIZE]; /* SHA-256 of DER SPKI */
 	uint8_t pcrs[GL2_FTPM_PCR_COUNT][GL2_FTPM_SHA256_SIZE];
 	struct gl2_ftpm_event log[GL2_FTPM_MAX_EVENTS];
+
+	/* End of the original v1 view. Zero magic means no extension. */
+	uint32_t attest_magic;
+	uint32_t attest_version;
+	uint32_t tcg_log_len;
+	uint8_t tcg_log[GL2_FTPM_TCG_LOG_CAP];
 };
 
 /* Lives in STATE (G:RW, N:--): completely unreadable and unwritable by normal EL2. */
 struct gl2_ftpm_state {
 	uint32_t magic;
 	uint32_t lock;
+	uint64_t cpu_mpidr[GL2_FTPM_MAX_CPUS];
 	uint32_t started;
 	uint32_t shutdown;
 	uint64_t drbg_counter;
 	uint64_t boot_epoch;
-	uint8_t ak[GL2_FTPM_SHA256_SIZE];
 	uint8_t sk[GL2_FTPM_SHA256_SIZE];
 	uint8_t drbg_key[GL2_FTPM_SHA256_SIZE];
 	uint8_t pcrs[GL2_FTPM_PCR_COUNT][GL2_FTPM_SHA256_SIZE];
 	uint8_t scratch_cmd[GL2_FTPM_MAX_TPM_BUF];
-	uint8_t scratch_resp[GL2_FTPM_MAX_TPM_BUF];
+	union {
+		uint8_t scratch_resp[GL2_FTPM_MAX_TPM_BUF];
+		struct gl2_ftpm_attest_reply attest;
+	};
+	uint8_t ak_priv[32];
+	uint8_t ak_pub_x[32];
+	uint8_t ak_pub_y[32];
+	uint8_t ak_spki[GL2_FTPM_AK_SPKI_LEN];
+	uint8_t ak_hash[GL2_FTPM_SHA256_SIZE];
+	uint8_t ak_name[GL2_FTPM_AK_NAME_LEN];
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */
@@ -147,24 +188,19 @@ _Static_assert(GL2_FTPM_CODE_OFF == 0 &&
 _Static_assert(GL2_FTPM_MAX_CPUS * GL2_FTPM_CPU_STACK_SIZE == GL2_FTPM_STACKS_SIZE &&
 	       GL2_FTPM_STACKS_OFF % GL2_FTPM_CPU_STACK_SIZE == 0,
 	       "GL2 stack slots must be aligned and fill STACKS");
+_Static_assert(offsetof(struct gl2_ftpm_state, cpu_mpidr) == GL2_FTPM_CPU_MAP_OFF,
+	       "fTPM CPU claims must match setup assembly");
 _Static_assert(sizeof(struct gl2_ftpm_state) <= GL2_PT_STATE_SUBOFF,
 	       "fTPM state overlaps page-table monitor state");
-_Static_assert(sizeof(struct gl2_ftpm_ro_view) <= GL2_FTPM_RO_SIZE,
-	       "fTPM view exceeds RO_VIEW");
+_Static_assert(offsetof(struct gl2_ftpm_ro_view, attest_magic) == 0x2348 &&
+	       offsetof(struct gl2_ftpm_ro_view, tcg_log) == 0x2354 &&
+	       sizeof(struct gl2_ftpm_ro_view) <= GL2_FTPM_PAGE_SIZE,
+	       "preserve v1 RO layout and leave ptmon diagnostics untouched");
+_Static_assert(sizeof(struct gl2_ftpm_attest_reply) == 348 &&
+	       sizeof(struct gl2_ftpm_attest_reply) <= GL2_FTPM_MAX_TPM_BUF,
+	       "attestation reply must fit the v1 mailbox");
 _Static_assert(sizeof(struct gl2_ftpm_mailbox) <= GL2_FTPM_MBOX_SIZE,
 	       "fTPM mailbox exceeds MAILBOX");
-
-struct gl2_ftpm_quote {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t pcr_mask;
-	uint32_t pcr_gen;
-	uint64_t boot_epoch;
-	uint8_t ak_id[GL2_FTPM_SHA256_SIZE];
-	uint8_t nonce[GL2_FTPM_SHA256_SIZE];
-	uint8_t pcr_digest[GL2_FTPM_SHA256_SIZE];
-	uint8_t mac[GL2_FTPM_SHA256_SIZE];
-};
 
 struct gl2_ftpm_sealed_hdr {
 	uint32_t magic;
