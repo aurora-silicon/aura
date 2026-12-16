@@ -207,7 +207,8 @@ static inline bool gl2_fr_is_root(uint64_t fr)
 
 static inline bool gl2_fr_is_frozen(uint64_t fr)
 {
-	return (fr & GL2_FR_FROZEN) != 0;
+	/* Bit 9 is sub1.level[0] in GL2_PT_FRAME_USER_4K_PT; only non-4K frames can be frozen */
+	return gl2_fr_type(fr) != GL2_PT_FRAME_USER_4K_PT && (fr & GL2_FR_FROZEN) != 0;
 }
 
 static inline uint32_t gl2_fr_ref_cnt(uint64_t fr)

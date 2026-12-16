@@ -77,14 +77,17 @@ struct test_env {
 	uint8_t *ram;
 	uint64_t *frames;
 	uint64_t tlbi_count;
+	uint64_t tlbi_local_count;
 	uint64_t last_ttbr0;
 	uint64_t last_ttbr1;
 	uint64_t last_tcr;
 	uint64_t last_sctlr;
 	uint64_t last_mair;
 	uint64_t last_hcr;
+	uint64_t last_hcrx;
 	uint64_t last_vttbr;
 	uint64_t last_vtcr;
+	uint64_t last_sprr_el0;
 	uint64_t last_s2_tlbi_vttbr;
 	uint64_t last_s2_tlbi_op;
 	uint64_t last_s2_tlbi_arg0;
@@ -95,8 +98,10 @@ struct test_env {
 	uint64_t sctlr_writes;
 	uint64_t mair_writes;
 	uint64_t hcr_writes;
+	uint64_t hcrx_writes;
 	uint64_t vttbr_writes;
 	uint64_t vtcr_writes;
+	uint64_t sprr_el0_writes;
 	uint64_t s2_tlbi_calls;
 	uint64_t arm_hw_calls;
 };
@@ -106,6 +111,13 @@ static void host_tlbi_all(void *opaque)
 	struct test_env *env = (struct test_env *)opaque;
 
 	env->tlbi_count++;
+}
+
+static void host_tlbi_local(void *opaque)
+{
+	struct test_env *env = (struct test_env *)opaque;
+
+	env->tlbi_local_count++;
 }
 
 static void host_write_ttbr0(uint64_t ttbr0, void *opaque)
@@ -156,6 +168,14 @@ static void host_write_hcr(uint64_t hcr, void *opaque)
 	env->hcr_writes++;
 }
 
+static void host_write_hcrx(uint64_t hcrx, void *opaque)
+{
+	struct test_env *env = (struct test_env *)opaque;
+
+	env->last_hcrx = hcrx;
+	env->hcrx_writes++;
+}
+
 static void host_write_vttbr(uint64_t vttbr, void *opaque)
 {
 	struct test_env *env = (struct test_env *)opaque;
@@ -170,6 +190,14 @@ static void host_write_vtcr(uint64_t vtcr, void *opaque)
 
 	env->last_vtcr = vtcr;
 	env->vtcr_writes++;
+}
+
+static void host_write_sprr_el0(uint64_t val, void *opaque)
+{
+	struct test_env *env = (struct test_env *)opaque;
+
+	env->last_sprr_el0 = val;
+	env->sprr_el0_writes++;
 }
 
 static void host_s2_tlbi(uint64_t vttbr, uint64_t tlbi_op,
@@ -193,14 +221,17 @@ static void host_arm_hw(void *opaque)
 
 static const struct gl2_pt_host_ops TEST_HOST_OPS = {
 	.tlbi_all = host_tlbi_all,
+	.tlbi_local = host_tlbi_local,
 	.write_ttbr0 = host_write_ttbr0,
 	.write_ttbr1 = host_write_ttbr1,
 	.write_tcr = host_write_tcr,
 	.write_sctlr = host_write_sctlr,
 	.write_mair = host_write_mair,
 	.write_hcr = host_write_hcr,
+	.write_hcrx = host_write_hcrx,
 	.write_vttbr = host_write_vttbr,
 	.write_vtcr = host_write_vtcr,
+	.write_sprr_el0 = host_write_sprr_el0,
 	.s2_tlbi = host_s2_tlbi,
 };
 
@@ -217,10 +248,13 @@ static struct gl2_pt_arm_regs make_valid_host_regs(uint64_t kernel_root_pa, bool
 	r.sctlr_el1 = GL2_SCTLR_M | GL2_SCTLR_C | (1ULL << 12) | (1ULL << 23); /* M|C|I|SPAN */
 	r.mair_el1 = 0x000000BB0400FF44ULL;
 	r.hcr_el2 = GL2_HCR_E2H | GL2_HCR_TGE | (1ULL << 31); /* E2H|TGE|RW */
+	r.hcrx_el2 = 0x0000000000000003ULL; /* sample host HCRX baseline */
 	r.ttbr0_el1 = 0ULL;
 	r.ttbr1_el1 = kernel_root_pa;
 	r.sprr_perm_el1 = TEST_SPRR_EL1;
+	r.sprr_perm_el0 = SPRR_SET(7, 3) | SPRR_SET(15, 2); /* AP[1]==0 slots strictly 0 */
 	r.sprr_el1_locked = 1U;
+	r.sprr_el0_locked = 1U;
 	return r;
 }
 
@@ -878,8 +912,8 @@ static void test_core_rules_blocks_batches_and_asid_modes(void)
 
 	env.pt.kernel_root_pa = pfn_pa(pfn_l0);
 	/* Before arming -> -EPERM */
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), 42ULL, &caller_slot) ==
-	       GL2_PT_ERR_PERM);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), 42ULL, 0,
+				       &caller_slot, NULL) == GL2_PT_ERR_PERM);
 	assert(caller_slot == 0x1234ULL);
 
 	struct gl2_pt_arm_regs host_regs = make_valid_host_regs(pfn_pa(pfn_l0), false);
@@ -887,16 +921,17 @@ static void test_core_rules_blocks_batches_and_asid_modes(void)
 	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &host_regs, host_arm_hw, &env) == GL2_PT_OK);
 
 	/* Reserved mon_asid and out-of-range ASID (> 0xFFFF) refused */
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), TEST_MON_ASID, &caller_slot) ==
-	       GL2_PT_ERR_ACCES);
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), (1ULL << 16), &caller_slot) ==
-	       GL2_PT_ERR_INVAL);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), TEST_MON_ASID, 0,
+				       &caller_slot, NULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), (1ULL << 16), 0,
+				       &caller_slot, NULL) == GL2_PT_ERR_INVAL);
 	assert(caller_slot == 0x1234ULL);
 
 	/* Default (ASID in TTBR0, CnP=0): single register write, TTBR1 untouched */
 	uint64_t ttbr1_cnt = env.ttbr1_writes;
 
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), 42ULL, &caller_slot) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), 42ULL, 0,
+				       &caller_slot, NULL) == GL2_PT_OK);
 	assert(caller_slot == ((42ULL << 48) | pfn_pa(pfn_u1)));
 	assert((caller_slot & 1ULL) == 0); /* CnP == 0 */
 	assert(env.ttbr1_writes == ttbr1_cnt);
@@ -904,15 +939,17 @@ static void test_core_rules_blocks_batches_and_asid_modes(void)
 
 	/* Optional ASID-in-TTBR1 mode: TTBR0 carries root_pa (CnP=0) and TTBR1 carries ASID|kernel_root_pa */
 	env.pt.asid_in_ttbr1 = 1U;
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u2), TEST_MON_ASID, &caller_slot) ==
-	       GL2_PT_ERR_ACCES);
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u2), 77ULL, &caller_slot) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u2), TEST_MON_ASID, 0,
+				       &caller_slot, NULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u2), 77ULL, 0,
+				       &caller_slot, NULL) == GL2_PT_OK);
 	assert(caller_slot == pfn_pa(pfn_u2));
 	assert(env.last_ttbr1 == ((77ULL << 48) | pfn_pa(pfn_l0)));
 	assert(gl2_fr_aux_cnt(env.frames[pfn_u1]) == 0 && gl2_fr_aux_cnt(env.frames[pfn_u2]) == 1);
 
 	/* ASID 0 also updates TTBR1 in ASID-in-TTBR1 mode */
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), 0ULL, &caller_slot) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u1), 0ULL, 0,
+				       &caller_slot, NULL) == GL2_PT_OK);
 	assert(caller_slot == pfn_pa(pfn_u1) && env.last_ttbr1 == pfn_pa(pfn_l0));
 
 	env_destroy(&env);
@@ -963,17 +1000,19 @@ static void test_round3_arming_and_register_ops(void)
 	uint64_t caller_ttbr0 = 0;
 
 	/* Every mediated op MUST refuse with -EPERM before CPU 0 is armed */
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_uroot), 1, &caller_ttbr0) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_uroot), 1, 0,
+				       &caller_ttbr0, &caller_tcr) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1, &caller_tcr) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_set_mair(&env.pt, 0, base.mair_el1) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_set_hcr(&env.pt, 0, base.hcr_el2) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2root), 0, vtcr_l1) == GL2_PT_ERR_PERM);
-	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2root), 0, vtcr_l1, guest_hcr) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2root), 0, vtcr_l1, guest_hcr, 0) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, 0) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), 0, GL2_PT_S2_TLBI_VMALLS12, 0, 0) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_ERR_PERM);
 	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_set_user_perm(&env.pt, 0, base.sprr_perm_el0) == GL2_PT_ERR_PERM);
 
 	/* ARM_CPU negative checks */
 	struct gl2_pt_arm_regs bad = base;
@@ -1019,7 +1058,8 @@ static void test_round3_arming_and_register_ops(void)
 	assert(caller_tcr == tcr_epd0_t24);
 
 	/* Switch to user root, then EPD0=0 requires T0SZ == 16 for L0 user_root_level (prevents level confusion!) */
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_uroot), 5, &caller_ttbr0) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_uroot), 5, 0,
+				       &caller_ttbr0, &caller_tcr) == GL2_PT_OK);
 	assert(gl2_pt_set_tcr(&env.pt, 0, tcr_epd0_t24 & ~GL2_TCR_EPD0, &caller_tcr) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~GL2_TCR_EPD0, &caller_tcr) == GL2_PT_OK);
 	assert(caller_tcr == (base.tcr_el1 & ~GL2_TCR_EPD0));
@@ -1203,22 +1243,23 @@ static void test_round3_stage2_and_guest_world_switch(void)
 
 	/* ENTER_GUEST_CTX: all-or-nothing on bad HCR */
 	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta, vtcr_l1,
-				      guest_hcr & ~GL2_HCR_VM) == GL2_PT_ERR_ACCES);
+				      guest_hcr & ~GL2_HCR_VM, 0x55ULL) == GL2_PT_ERR_ACCES);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 0 && env.pt.cpus[0].in_guest_ctx == 0);
 
-	/* ENTER_GUEST_CTX success: writes VTCR + VTTBR + HCR in one call, pins root */
+	/* ENTER_GUEST_CTX success: writes VTCR + VTTBR + HCR + HCRX in one call, pins root */
 	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta, vtcr_l1,
-				      guest_hcr) == GL2_PT_OK);
+				      guest_hcr, 0x55ULL) == GL2_PT_OK);
 	assert(env.last_vtcr == vtcr_l1);
 	assert(env.last_vttbr == (vmid_meta | pfn_pa(pfn_s2_l1)));
-	assert(env.last_hcr == guest_hcr);
+	assert(env.last_hcr == guest_hcr && env.last_hcrx == 0x55ULL);
 	assert(env.pt.cpus[0].in_guest_ctx == 1 && gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 1);
 	/* Cannot unpin S2 root via SET_STAGE2(0) while in_guest_ctx */
 	assert(gl2_pt_set_stage2(&env.pt, 0, 0, 0, 0) == GL2_PT_ERR_BUSY);
 
-	/* LEAVE_GUEST_CTX(0) restores host HCR while keeping S2 root pinned */
+	/* LEAVE_GUEST_CTX(0) restores host HCR and HCRX while keeping S2 root pinned */
 	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, 0) == GL2_PT_OK);
-	assert(env.last_hcr == base.hcr_el2 && env.pt.cpus[0].in_guest_ctx == 0);
+	assert(env.last_hcr == base.hcr_el2 && env.last_hcrx == base.hcrx_el2 &&
+	       env.pt.cpus[0].in_guest_ctx == 0);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 1);
 
 	/* LEAVE_GUEST_CTX(UNPIN_S2) clears VTTBR and unpins S2 root */
@@ -1368,9 +1409,11 @@ static void test_round3_cpu_start_sleep_and_reset_lifecycle(void)
 	/* Pin user + S2 roots on CPU 0, enter guest ctx: PREPARE_SLEEP refused while in guest ctx */
 	uint64_t slot0 = 0;
 
-	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_uroot), 11, &slot0) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_uroot), 11, 0,
+				       &slot0, NULL) == GL2_PT_OK);
 	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2root), (2ULL << 48),
-				      mk_valid_vtcr(1, 24), GL2_PT_HCR_GUEST_MUST_SET) == GL2_PT_OK);
+				      mk_valid_vtcr(1, 24), GL2_PT_HCR_GUEST_MUST_SET,
+				      0xAAULL) == GL2_PT_OK);
 	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_ERR_BUSY);
 	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, 0) == GL2_PT_OK);
 
@@ -1414,6 +1457,510 @@ static void test_round3_cpu_start_sleep_and_reset_lifecycle(void)
 	env_destroy(&env);
 }
 
+/* --- Round 4: Nested virt HCR_EL2 (3 classes), HCRX_EL2, SPRR_PERM_EL0 lock --- */
+
+static void test_round4_nested_virt_hcr_hcrx_and_user_perm(void)
+{
+	struct test_env env;
+	uint64_t feat = 0, val = 0;
+
+	env_init(&env);
+
+	/* Verify v1.3 features and CAP_MAX_RANGE */
+	assert(gl2_pt_version(&env.pt, GL2_PT_FEAT_LOCKED_EL1 | GL2_PT_FEAT_LOCKED_EL0, &feat) ==
+	       (int64_t)GL2_PT_ABI_VERSION);
+	assert((feat & (GL2_PT_FEAT_LOCKED_EL0 | GL2_PT_FEAT_HCRX |
+			GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE)) ==
+	       (GL2_PT_FEAT_LOCKED_EL0 | GL2_PT_FEAT_HCRX |
+		GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE));
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_RANGE, &val) == GL2_PT_OK &&
+	       val == GL2_PT_MAX_RANGE);
+
+	const uint64_t pfn_kroot = 170;
+	const uint64_t pfn_s2root = 171;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2root), GL2_PT_FRAME_S2_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+	struct gl2_pt_arm_regs bad = base;
+
+	/* ARM_CPU rejects unlocked SPRR_PERM_EL0 (-EPERM) and non-zero AP[1]==0 slot (-EACCES) */
+	bad.sprr_el0_locked = 0;
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &bad, host_arm_hw, &env) == GL2_PT_ERR_PERM);
+	bad = base;
+	bad.sprr_perm_el0 |= SPRR_SET(1, 3); /* slot 1 is AP[1]==0 STATE/STACKS! */
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &bad, host_arm_hw, &env) == GL2_PT_ERR_ACCES);
+	bad = base;
+	bad.sprr_perm_el0 |= SPRR_SET(8, 3); /* slot 8 is AP[1]==0 PT! */
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &bad, host_arm_hw, &env) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	/* SET_USER_PERM allows arbitrary user AP[1]==1 slots, refuses ANY AP[1]==0 slot */
+	uint64_t jit_el0 = SPRR_SET(4, 1) | SPRR_SET(5, 3) | SPRR_SET(7, 3) |
+			   SPRR_SET(12, 2) | SPRR_SET(15, 2);
+	assert(gl2_pt_set_user_perm(&env.pt, 0, jit_el0) == GL2_PT_OK);
+	assert(env.last_sprr_el0 == jit_el0 && env.sprr_el0_writes == 1);
+	for (uint32_t s = 0; s < 16; s++) {
+		bool is_kern_slot = (s < 4) || (s >= 8 && s < 12);
+		uint64_t cand = jit_el0 | SPRR_SET(s, 3);
+
+		assert(gl2_pt_set_user_perm(&env.pt, 0, cand) ==
+		       (is_kern_slot ? GL2_PT_ERR_ACCES : GL2_PT_OK));
+	}
+
+	/* Class 2 host Stage-2 maintenance HCR (host_hcr & ~TGE | MUST_SET): needs S2 root */
+	uint64_t maint_hcr = (base.hcr_el2 & ~GL2_HCR_TGE) | GL2_PT_HCR_GUEST_MUST_SET;
+	uint64_t vtcr_l1 = mk_valid_vtcr(1, 24);
+
+	assert(gl2_pt_set_hcr(&env.pt, 0, maint_hcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48), vtcr_l1) == GL2_PT_OK);
+	assert(gl2_pt_set_hcr(&env.pt, 0, maint_hcr) == GL2_PT_OK);
+	assert(env.last_hcr == maint_hcr);
+	assert(gl2_pt_set_hcr(&env.pt, 0, base.hcr_el2) == GL2_PT_OK);
+
+	/* Class 3 nested virtualization guest HCR: NV|NV1|NV2|DC set, host-comfort bits clear! */
+	uint64_t nv_hcr = GL2_PT_HCR_GUEST_MUST_SET |
+			  (1ULL << 12) | /* DC */
+			  (1ULL << 42) | /* NV */
+			  (1ULL << 43) | /* NV1 */
+			  (1ULL << 45);  /* NV2 */
+	/* Confirm host-comfort bits FMO[3], IMO[4], AMO[5], TSC[19], RW[31] are NOT required */
+	assert((nv_hcr & ((1ULL << 3) | (1ULL << 4) | (1ULL << 5) |
+			  (1ULL << 19) | (1ULL << 31))) == 0);
+	assert(gl2_pt_set_hcr(&env.pt, 0, nv_hcr) == GL2_PT_OK);
+	assert(env.last_hcr == nv_hcr && env.pt.cpus[0].in_guest_ctx == 1);
+
+	/* ENTER_GUEST_CTX / LEAVE_GUEST_CTX with nested virt HCR + custom HCRX_EL2 */
+	uint64_t guest_hcrx = (1ULL << 0) | (1ULL << 2) | (1ULL << 11);
+
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2root), (5ULL << 48),
+				      vtcr_l1, nv_hcr, guest_hcrx) == GL2_PT_OK);
+	assert(env.last_hcr == nv_hcr && env.last_hcrx == guest_hcrx);
+	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, GL2_PT_LEAVE_UNPIN_S2) == GL2_PT_OK);
+	assert(env.last_hcr == base.hcr_el2 && env.last_hcrx == base.hcrx_el2 &&
+	       env.last_vttbr == 0);
+
+	env_destroy(&env);
+}
+
+/* --- Round 4: mon_ttbr0 builder (16..128 GiB sizing + walk) & frozen shared parents --- */
+
+static void test_round4_mon_ttbr0_builder_and_frozen_siblings(void)
+{
+	/* Verify exact frame-table sizes for 16, 24, 32, 64, and 128 GiB machines */
+	const uint64_t gib = 1ULL << 30;
+
+	assert(gl2_pt_frame_table_bytes(16ULL * gib) == (8ULL << 20));
+	assert(gl2_pt_frame_table_bytes(24ULL * gib) == (12ULL << 20));
+	assert(gl2_pt_frame_table_bytes(32ULL * gib) == (16ULL << 20));
+	assert(gl2_pt_frame_table_bytes(64ULL * gib) == (32ULL << 20));
+	assert(gl2_pt_frame_table_bytes(128ULL * gib) == (64ULL << 20));
+
+	/* Verify mon_ttbr0_bytes for all 5 sizes (with & without reset trampoline) */
+	const uint64_t sizes_gib[5] = { 16, 24, 32, 64, 128 };
+
+	for (int i = 0; i < 5; i++) {
+		uint64_t ram_sz = sizes_gib[i] * gib;
+		uint64_t ft_sz = gl2_pt_frame_table_bytes(ram_sz);
+		uint64_t mt_no_tramp = gl2_pt_mon_ttbr0_bytes(0x10000000000ULL, ram_sz, ft_sz, false);
+		uint64_t mt_tramp = gl2_pt_mon_ttbr0_bytes(0x10000000000ULL, ram_sz, ft_sz, true);
+
+		assert(mt_no_tramp >= 3ULL * GL2_PT_PAGE_SIZE && mt_no_tramp <= 8ULL * GL2_PT_PAGE_SIZE);
+		assert(mt_tramp == mt_no_tramp + 2ULL * GL2_PT_PAGE_SIZE);
+	}
+
+	/* Build real mon_ttbr0 for 96 MiB synthetic RAM + 64 KiB FT + 16 KiB trampoline */
+	uint64_t ram_base = TEST_RAM_BASE;
+	uint64_t ram_size = TEST_RAM_SIZE;
+	uint64_t ft_pa = ram_base + (100ULL << GL2_PT_PAGE_SHIFT);
+	uint64_t ft_size = 4ULL << GL2_PT_PAGE_SHIFT; /* 64 KiB */
+	uint64_t tramp_pa = ram_base + (200ULL << GL2_PT_PAGE_SHIFT);
+	uint64_t tbl_bytes = gl2_pt_mon_ttbr0_bytes(ram_base, ram_size, ft_size, true);
+	uint8_t *tbl_mem = NULL;
+
+	assert(posix_memalign((void **)&tbl_mem, GL2_PT_PAGE_SIZE, tbl_bytes) == 0);
+	uint64_t tbl_pa = ram_base + (300ULL << GL2_PT_PAGE_SHIFT);
+
+	assert(gl2_pt_build_mon_ttbr0(tbl_mem, tbl_pa, tbl_bytes,
+				      ram_base, ram_size, ft_pa, ft_size,
+				      GL2_PT_MON_PHYS_VA_BASE, GL2_PT_MON_FT_VA_BASE,
+				      tramp_pa) == GL2_PT_OK);
+
+	/* Walk L0 -> L1 -> L2 for PHYS VA (32 MiB block, G:RW N:--, nG=1) */
+	const uint64_t *l0 = (const uint64_t *)tbl_mem;
+	uint64_t l0e = l0[0];
+
+	assert((l0e & (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE)) ==
+	       (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE));
+	const uint64_t *l1 = (const uint64_t *)(tbl_mem + ((l0e & GL2_PTE_OA_MASK) - tbl_pa));
+	uint32_t phys_l1_idx = (uint32_t)((GL2_PT_MON_PHYS_VA_BASE >> 36) & 0x7FFU);
+	uint64_t l1_phys = l1[phys_l1_idx];
+
+	assert((l1_phys & (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE)) ==
+	       (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE));
+	const uint64_t *l2_phys = (const uint64_t *)(tbl_mem + ((l1_phys & GL2_PTE_OA_MASK) - tbl_pa));
+	uint64_t blk0 = l2_phys[0];
+
+	assert((blk0 & 3ULL) == GL2_PTE_VALID);
+	assert((blk0 & GL2_PTE_L2_BLOCK_OA_MASK) == ram_base);
+	assert((blk0 & GL2_PTE_NG) != 0 && gl2_pt_sprr_slot(blk0) == 1U);
+
+	/* Walk L0 -> L1 -> L2 -> L3 for reset trampoline VA == tramp_pa (slot 10 N:RX, nG=1) */
+	uint32_t tr_l1_idx = (uint32_t)((tramp_pa >> 36) & 0x7FFU);
+	uint32_t tr_l2_idx = (uint32_t)((tramp_pa >> 25) & 0x7FFU);
+	uint32_t tr_l3_idx = (uint32_t)((tramp_pa >> 14) & 0x7FFU);
+	const uint64_t *l2_tr = (const uint64_t *)(tbl_mem + ((l1[tr_l1_idx] & GL2_PTE_OA_MASK) - tbl_pa));
+	const uint64_t *l3_tr = (const uint64_t *)(tbl_mem + ((l2_tr[tr_l2_idx] & GL2_PTE_OA_MASK) - tbl_pa));
+	uint64_t tr_pte = l3_tr[tr_l3_idx];
+
+	assert((tr_pte & (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE)) ==
+	       (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE));
+	assert((tr_pte & GL2_PTE_OA_MASK) == tramp_pa);
+	assert((tr_pte & GL2_PTE_NG) != 0 && gl2_pt_sprr_slot(tr_pte) == 10U);
+	free(tbl_mem);
+
+	/* Frozen window: shared L0/L1/L2 parent sibling slots MUST remain writable! */
+	struct test_env env;
+
+	env_init_pre_activate(&env);
+	assert(gl2_pt_set_layout(&env.pt, 0, TEST_SPRR_EL1) == GL2_PT_OK);
+	gl2_pt_register_cpu(&env.pt, 0);
+
+	const uint64_t mon_va = 0xFFFF800000000000ULL;
+	const uint64_t pfn_l0 = 32;
+	const uint64_t pfn_l1 = 33;
+	const uint64_t pfn_l2 = 34;
+	const uint64_t pfn_l3 = 35;
+	const uint64_t pfn_sib_l1 = 36;
+	const uint64_t pfn_sib_l2 = 37;
+	const uint64_t pfn_sib_l3 = 38;
+
+	pfn_va(&env, pfn_l0)[1] = mk_table_pte(pfn_pa(pfn_l1));
+	pfn_va(&env, pfn_l1)[0] = mk_table_pte(pfn_pa(pfn_l2));
+	pfn_va(&env, pfn_l2)[0] = mk_table_pte(pfn_pa(pfn_l3));
+	map_valid_monitor_window(&env, pfn_l3, 0);
+	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0),
+					 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+					 GL2_PT_ADOPT_ALLOW_MONITOR_GL, mon_va) == GL2_PT_OK);
+
+	/* Retype sibling tables and link them into non-frozen slots of shared L0, L1, and L2! */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_sib_l1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_sib_l2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_sib_l3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+
+	/* Frozen slots (L0[1], L1[0], L2[0]) refused; sibling slots (L0[0], L1[1], L2[1]) succeed! */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l0), 1, 0, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l0), 0, mk_table_pte(pfn_pa(pfn_sib_l1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l1), 0, 0, 1) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l1), 1, mk_table_pte(pfn_pa(pfn_sib_l2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l2), 0, 0, 2) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l2), 1, mk_table_pte(pfn_pa(pfn_sib_l3)), 2) == GL2_PT_OK);
+	/* Entire monitor L3 table (32 MiB reserved) is frozen */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 500, 0, 3) == GL2_PT_ERR_ACCES);
+
+	env_destroy(&env);
+}
+
+/* --- Round 4: Alternate user granules (4 KiB sub-tables & 64 KiB 4-frame tables) --- */
+
+static uint64_t mk_4k_table_pte(uint64_t child_pa)
+{
+	return (child_pa & GL2_PTE_4K_OA_MASK) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+}
+
+static uint64_t mk_4k_l3_pte(uint64_t pa_4k, uint64_t perm_bits)
+{
+	return (pa_4k & GL2_PTE_4K_OA_MASK) | perm_bits | PTE_AF |
+	       GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+}
+
+static uint64_t mk_4k_l2_blk_pte(uint64_t pa_2m, uint64_t perm_bits)
+{
+	return (pa_2m & GL2_PTE_4K_L2_BLOCK_OA_MASK) | perm_bits | PTE_AF | GL2_PTE_VALID;
+}
+
+static uint64_t mk_64k_table_pte(uint64_t child_pa)
+{
+	return (child_pa & GL2_PTE_64K_OA_MASK) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+}
+
+static uint64_t mk_64k_l3_pte(uint64_t pa_64k, uint64_t perm_bits)
+{
+	return (pa_64k & GL2_PTE_64K_OA_MASK) | perm_bits | PTE_AF |
+	       GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+}
+
+static void test_round4_alt_user_granules_4k_and_64k(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	const uint64_t pfn_kroot = 180;
+	const uint64_t pfn_u16_root = 181;
+	const uint64_t pfn_4k_slab = 182; /* 1 x 16 KiB frame holding 4 x 4 KiB sub-tables! */
+	const uint64_t pfn_ord = 183;
+	const uint64_t pfn_exec = 184;
+	const uint64_t pfn_2m_base = 256; /* 256 * 16 KiB = 4 MiB -> 2 MiB aligned! */
+	struct scan_cfg scan = { .reject_word = 0, .pages_scanned = 0 };
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u16_root), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_exec), 1, 0,
+				   test_exec_scanner, &scan, NULL) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+
+	/* --- 4 KiB user granule: 4 mixed-level sub-tables inside ONE 16 KiB frame --- */
+	uint64_t sub0_l0 = pfn_pa(pfn_4k_slab) + 0x0000ULL;
+	uint64_t sub1_l1 = pfn_pa(pfn_4k_slab) + 0x1000ULL;
+	uint64_t sub2_l2 = pfn_pa(pfn_4k_slab) + 0x2000ULL;
+	uint64_t sub3_l3 = pfn_pa(pfn_4k_slab) + 0x3000ULL;
+
+	assert(gl2_pt_retype(&env.pt, 0, sub0_l0, GL2_PT_FRAME_USER_4K_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, sub1_l1, GL2_PT_FRAME_USER_4K_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, sub2_l2, GL2_PT_FRAME_USER_4K_PT, 2, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, sub3_l3, GL2_PT_FRAME_USER_4K_PT, 3, 0) == GL2_PT_OK);
+	/* Double-typing an active 4K sub-slot fails (-EBUSY) */
+	assert(gl2_pt_retype(&env.pt, 0, sub3_l3, GL2_PT_FRAME_USER_4K_PT, 3, 0) == GL2_PT_ERR_BUSY);
+
+	/* Link L0 -> L1 -> L2 -> L3 using 4 KiB sub-table addresses */
+	assert(gl2_pt_write_entry(&env.pt, 0, sub0_l0, 0, mk_4k_table_pte(sub1_l1), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub1_l1, 0, mk_4k_table_pte(sub2_l2), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub2_l2, 0, mk_4k_table_pte(sub3_l3), 2) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_4k_slab]) == 3);
+	/* Index >= 512 refused for 4K sub-table */
+	assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, 512, 0, 3) == GL2_PT_ERR_INVAL);
+	/* 4K L1 1 GiB block refused (-EINVAL) */
+	assert(gl2_pt_write_entry(&env.pt, 0, sub1_l1, 1,
+				  (0x100000000ULL) | PTE_SLOT7_URW | PTE_AF | GL2_PTE_VALID,
+				  1) == GL2_PT_ERR_INVAL);
+
+	/* Map all 4 x 4 KiB quarters of ONE 16 KiB ORDINARY frame -> ref_cnt == 4! */
+	for (uint32_t q = 0; q < 4; q++) {
+		uint64_t pa4k = pfn_pa(pfn_ord) + ((uint64_t)q << 12);
+
+		assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, q,
+					  mk_4k_l3_pte(pa4k, PTE_SLOT7_URW), 3) == GL2_PT_OK);
+	}
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 4);
+	/* Reject MONITOR, USER_4K_PT writable, KERNEL_EXEC writable, ORDINARY k_exec */
+	assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, 4,
+				  mk_4k_l3_pte(pfn_pa(0), PTE_SLOT11_KRO), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, 4,
+				  mk_4k_l3_pte(sub3_l3, PTE_SLOT7_URW), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, 4,
+				  mk_4k_l3_pte(pfn_pa(pfn_exec), PTE_SLOT7_URW), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, 4,
+				  mk_4k_l3_pte(pfn_pa(pfn_ord), PTE_SLOT10_KRX), 3) == GL2_PT_ERR_ACCES);
+
+	/* 4K L2 2 MiB block (128 x 16 KiB frames) */
+	assert(gl2_pt_write_entry(&env.pt, 0, sub2_l2, 1,
+				  mk_4k_l2_blk_pte(pfn_pa(pfn_2m_base), PTE_SLOT7_URW), 2) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_2m_base]) == 1 &&
+	       gl2_fr_ref_cnt(env.frames[pfn_2m_base + 127]) == 1);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub2_l2, 1, 0, 2) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_2m_base]) == 0 &&
+	       gl2_fr_ref_cnt(env.frames[pfn_2m_base + 127]) == 0);
+
+	/* Arm CPU 0 and test SWITCH_USER_ROOT 16K -> 4K (L1 at offset +0x1000, T0SZ=25) -> 16K */
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	uint64_t slot_ttbr0 = 0;
+	uint64_t slot_tcr = base.tcr_el1 & ~GL2_TCR_EPD0;
+	uint64_t cfg_4k_l1 = GL2_PT_SWITCH_USE_GRANULE |
+			     ((uint64_t)GL2_PT_GRANULE_4K << GL2_PT_SWITCH_GRANULE_SHIFT) | 25ULL;
+	uint64_t cfg_4k_bad_t0sz = GL2_PT_SWITCH_USE_GRANULE |
+				   ((uint64_t)GL2_PT_GRANULE_4K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16ULL;
+
+	/* T0SZ=16 invalid for 4K L1 root (requires 25..33) */
+	assert(gl2_pt_switch_user_root(&env.pt, 0, sub1_l1, 7, cfg_4k_bad_t0sz,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+	/* Valid switch to 4K L1 root at +0x1000: preserves bits [13:12], sets TG0=4K + T0SZ=25 + local TLBI */
+	uint64_t loc_before = env.tlbi_local_count;
+
+	assert(gl2_pt_switch_user_root(&env.pt, 0, sub1_l1, 7, cfg_4k_l1,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(slot_ttbr0 == ((7ULL << 48) | sub1_l1));
+	assert((slot_ttbr0 & 0x3000ULL) == 0x1000ULL);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert((slot_tcr & GL2_TCR_T0SZ_MASK) == 25ULL);
+	assert(env.tlbi_local_count == loc_before + 1);
+
+	/* SET_TCR while 4K root active: toggling EPD0 with TG0=4K works; TG0=16K with EPD0=0 refused */
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr | GL2_TCR_EPD0, &slot_tcr) == GL2_PT_OK);
+	assert(gl2_pt_set_tcr(&env.pt, 0, slot_tcr & ~GL2_TCR_EPD0, &slot_tcr) == GL2_PT_OK);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~GL2_TCR_EPD0, &slot_tcr) == GL2_PT_ERR_ACCES);
+
+	/* Switch back to 16K user root (cfg=0): restores TG0=16K + T0SZ=16 + local TLBI */
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 8, 0,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_16K);
+	assert((slot_tcr & GL2_TCR_T0SZ_MASK) == 16ULL);
+	assert(env.tlbi_local_count == loc_before + 2);
+	/* Same-granule 16K -> 16K switch does NOT trigger local TLBI */
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 9, 0,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(env.tlbi_local_count == loc_before + 2);
+
+	/* Clear 4K tree and verify retype back to ORDINARY requires empty+unlinked+unpinned */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_4k_slab), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
+	for (uint32_t q = 0; q < 4; q++)
+		assert(gl2_pt_write_entry(&env.pt, 0, sub3_l3, q, 0, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 0);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub2_l2, 0, 0, 2) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub1_l1, 0, 0, 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, sub0_l0, 0, 0, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_4k_slab), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	assert(gl2_fr_type(env.frames[pfn_4k_slab]) == GL2_PT_FRAME_ORDINARY);
+
+	/* --- 64 KiB user granule: 4 contiguous 16 KiB frames (64 KiB aligned) --- */
+	const uint64_t pfn_64k_l1 = 400; /* 400 % 4 == 0 -> 64 KiB aligned */
+	const uint64_t pfn_64k_l2 = 404;
+	const uint64_t pfn_64k_l3 = 408;
+	const uint64_t pfn_64k_data = 412;
+
+	/* Unaligned or L0 rejected */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l1 + 1), GL2_PT_FRAME_USER_64K_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l1), GL2_PT_FRAME_USER_64K_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l1), GL2_PT_FRAME_USER_64K_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l2), GL2_PT_FRAME_USER_64K_PT, 2, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l3), GL2_PT_FRAME_USER_64K_PT, 3, 0) == GL2_PT_OK);
+	/* Tail frame direct write rejected */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l3 + 1), 0, 0, 3) == GL2_PT_ERR_INVAL);
+
+	/* Link L1 -> L2 -> L3 and write 64 KiB leaves at slot 0 (quarter 0) and slot 5000 (quarter 2) */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l1), 0, mk_64k_table_pte(pfn_pa(pfn_64k_l2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l2), 0, mk_64k_table_pte(pfn_pa(pfn_64k_l3)), 2) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l3), 0,
+				  mk_64k_l3_pte(pfn_pa(pfn_64k_data), PTE_SLOT7_URW), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l3), 5000,
+				  mk_64k_l3_pte(pfn_pa(pfn_64k_data), PTE_SLOT7_URW), 3) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_64k_l3 + 0]) == 1);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_64k_l3 + 2]) == 1);
+	for (uint32_t q = 0; q < 4; q++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_64k_data + q]) == 2);
+
+	/* Switch to 64 KiB user root (L1, T0SZ=16) */
+	uint64_t cfg_64k_l1 = GL2_PT_SWITCH_USE_GRANULE |
+			      ((uint64_t)GL2_PT_GRANULE_64K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16ULL;
+
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_64k_l1), 10, cfg_64k_l1,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_64K);
+	assert(gl2_pt_switch_user_root(&env.pt, 0, pfn_pa(pfn_u16_root), 11, 0,
+				       &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+
+	/* Retype 64K L3 blocked while quarter 2 still has valid_cnt == 1, succeeds once cleared */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l2), 0, 0, 2) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l3), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_64k_l3), 5000, 0, 3) == GL2_PT_OK);
+	for (uint32_t q = 0; q < 4; q++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_64k_data + q]) == 0);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_64k_l3), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	for (uint32_t q = 0; q < 4; q++)
+		assert(gl2_fr_type(env.frames[pfn_64k_l3 + q]) == GL2_PT_FRAME_ORDINARY);
+
+	env_destroy(&env);
+}
+
+/* --- Round 4: GL2_PT_OP_WRITE_RANGE (SET / CLEAR / CHPROT + rollback + bounds) --- */
+
+static void test_round4_write_range_set_clear_chprot(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	const uint64_t pfn_l2 = 500;
+	const uint64_t pfn_l3 = 501;
+	const uint64_t pfn_run = 510; /* 8 ordinary frames: 510..517 */
+	uint64_t aux = 0;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_l2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_l3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+
+	/* Bounds enforcement: count == 0, count > MAX_RANGE (513), > 1 L2 32 MiB block */
+	uint64_t mode_set_l3 = 3ULL | ((uint64_t)GL2_PT_RANGE_SET << GL2_PT_RANGE_MODE_SHIFT);
+	uint64_t mode_clr_l3 = 3ULL | ((uint64_t)GL2_PT_RANGE_CLEAR << GL2_PT_RANGE_MODE_SHIFT);
+	uint64_t mode_chp_l3 = 3ULL | ((uint64_t)GL2_PT_RANGE_CHPROT << GL2_PT_RANGE_MODE_SHIFT);
+	uint64_t mode_set_l2 = 2ULL | ((uint64_t)GL2_PT_RANGE_SET << GL2_PT_RANGE_MODE_SHIFT);
+
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (0ULL << 32) | 0ULL,
+				  0, 0, mode_set_l3, &aux) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), ((uint64_t)(GL2_PT_MAX_RANGE + 1U) << 32) | 0ULL,
+				  0, 0, mode_clr_l3, &aux) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l2), (2ULL << 32) | 0ULL,
+				  mk_l2_blk_pte(pfn_pa(2048), PTE_SLOT3_KRW), GL2_PT_L2_BLOCK_SIZE,
+				  mode_set_l2, &aux) == GL2_PT_ERR_INVAL);
+
+	/* SET all-or-nothing rollback: stride hits MONITOR frame (PFN 13 STACKS) at relative index 1 */
+	uint64_t bad_first = mk_l3_pte(pfn_pa(12), PTE_SLOT3_KRW); /* 12=MBOX(ord), 13=STACK(mon), 14=STACK(mon) */
+
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (3ULL << 32) | 10ULL,
+				  bad_first, GL2_PT_PAGE_SIZE, mode_set_l3, &aux) == GL2_PT_ERR_ACCES);
+	assert(aux == 1 && pfn_va(&env, pfn_l3)[10] == 0 && gl2_fr_ref_cnt(env.frames[12]) == 0);
+
+	/* SET 8 contiguous L3 pages with KRW + DBM + AF */
+	uint64_t first_krw = mk_l3_pte(pfn_pa(pfn_run), PTE_SLOT3_KRW) | GL2_PTE_DBM;
+
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (8ULL << 32) | 10ULL,
+				  first_krw, GL2_PT_PAGE_SIZE, mode_set_l3, &aux) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 8);
+	for (uint32_t i = 0; i < 8; i++) {
+		assert(pfn_va(&env, pfn_l3)[10 + i] == (first_krw + (uint64_t)i * GL2_PT_PAGE_SIZE));
+		assert(gl2_fr_ref_cnt(env.frames[pfn_run + i]) == 1);
+	}
+
+	/* CHPROT forbidden OA/VALID mask rejected */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (8ULL << 32) | 10ULL,
+				  0, GL2_PT_PAGE_SIZE, mode_chp_l3, &aux) == GL2_PT_ERR_INVAL);
+
+	/* CHPROT write-protect (clear DBM, set AP_RO -> slot 11 KRO) across slots 8..19 (includes holes!) */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (12ULL << 32) | 8ULL,
+				  GL2_PTE_DBM, GL2_PTE_AP_RO, mode_chp_l3, &aux) == GL2_PT_OK);
+	assert((aux & (GL2_PT_RANGE_ACC_AF | GL2_PT_RANGE_ACC_DIRTY | GL2_PT_RANGE_ACC_DBM)) ==
+	       (GL2_PT_RANGE_ACC_AF | GL2_PT_RANGE_ACC_DIRTY | GL2_PT_RANGE_ACC_DBM));
+	assert((aux >> GL2_PT_RANGE_ACC_CNT_SHIFT) == 8ULL);
+	for (uint32_t i = 0; i < 8; i++) {
+		assert(gl2_fr_ref_cnt(env.frames[pfn_run + i]) == 0);
+		assert((pfn_va(&env, pfn_l3)[10 + i] & GL2_PTE_AP_RO) != 0);
+	}
+
+	/* CHPROT attempting illegal KRX on ORDINARY pages fails all-or-nothing */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (8ULL << 32) | 10ULL,
+				  GL2_PTE_PXN, 0, mode_chp_l3, &aux) == GL2_PT_ERR_ACCES);
+	assert(aux == 0 && (pfn_va(&env, pfn_l3)[10] & GL2_PTE_PXN) != 0);
+
+	/* CLEAR slots 8..19 -> zeroes all 8 leaves, returns AF (not DIRTY since write-protected) + count 8 */
+	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (12ULL << 32) | 8ULL,
+				  0, 0, mode_clr_l3, &aux) == GL2_PT_OK);
+	assert((aux & (GL2_PT_RANGE_ACC_AF | GL2_PT_RANGE_ACC_DIRTY | GL2_PT_RANGE_ACC_DBM)) ==
+	       GL2_PT_RANGE_ACC_AF);
+	assert((aux >> GL2_PT_RANGE_ACC_CNT_SHIFT) == 8ULL);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_l3]) == 0);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -1425,6 +1972,10 @@ int main(void)
 	test_round3_arming_and_register_ops();
 	test_round3_stage2_and_guest_world_switch();
 	test_round3_cpu_start_sleep_and_reset_lifecycle();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.2)\n");
+	test_round4_nested_virt_hcr_hcrx_and_user_perm();
+	test_round4_mon_ttbr0_builder_and_frozen_siblings();
+	test_round4_alt_user_granules_4k_and_64k();
+	test_round4_write_range_set_clear_chprot();
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.3)\n");
 	return 0;
 }
