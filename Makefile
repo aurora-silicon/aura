@@ -242,6 +242,9 @@ STAGE1_BUILD := 1
 CFG += STAGE1
 endif
 endif
+ifneq ($(STAGE1_BUILD),1)
+CARGO_FLAGS += --features esp_log
+endif
 endif
 
 # Stage 1 DCP/display bring-up (e.g. Mac mini / Mac Studio desktops where iBoot does not
