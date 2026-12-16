@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(9)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(10)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -44,6 +44,7 @@
 #define GL2_PT_MAX_BATCH		_GL2_PT_U(32)
 #define GL2_PT_MAX_RANGE		_GL2_PT_U(512) /* Max entries per WRITE_RANGE call */
 #define GL2_PT_MAX_RANGE_BLOCK_4K	_GL2_PT_U(16)  /* Max 2 MiB block entries per WRITE_RANGE */
+#define GL2_PT_MAX_PATCH_WORDS		_GL2_PT_U(64)  /* Max 32-bit words (256 B) per PATCH_EXEC call */
 
 #define GL2_PT_STATE_MAGIC		_GL2_PT_U(0x474c3250) /* "GL2P" */
 
@@ -90,6 +91,7 @@
 #define GL2_PT_OP_GET_STATS		_GL2_PT_ULL(0x011C) /* x1=cpu/SELF, x2=op/0/1, x3=flags -> x1=count */
 #define GL2_PT_OP_GET_LAST_ERR		_GL2_PT_ULL(0x011D) /* x1=cpu/SELF, x2=field, x3=flags -> x1=val */
 #define GL2_PT_OP_SET_PANIC_ENTRY	_GL2_PT_ULL(0x011E) /* x1=panic_entry_va, x2=panic_arg */
+#define GL2_PT_OP_PATCH_EXEC		_GL2_PT_ULL(0x011F) /* x1=va, x2=insn|buf_pa|u64, x3=cnt, x4=flags -> x1=fail_idx */
 
 /* Reserved DMA mediation opcode ranges (all return -ENOSYS in v1.4) */
 #define GL2_PT_OP_DART_BASE		_GL2_PT_ULL(0x0120) /* 0x0120..0x012F: Apple DART IOMMU tables & regs */
@@ -122,6 +124,7 @@
 #define GL2_PT_FEAT_REGS_MODE		(_GL2_PT_ULL(1) << 19) /* Bring-up regs-only mode (NO security guarantee) */
 #define GL2_PT_FEAT_DIAG		(_GL2_PT_ULL(1) << 20) /* Per-CPU call counters & last-error diagnostics */
 #define GL2_PT_FEAT_CRASH_REC		(_GL2_PT_ULL(1) << 21) /* RO_VIEW crash record, breadcrumbs & SET_PANIC_ENTRY */
+#define GL2_PT_FEAT_PATCH_EXEC		(_GL2_PT_ULL(1) << 22) /* GL2_PT_OP_PATCH_EXEC mediated text patching */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -146,6 +149,7 @@
 #define GL2_PT_CAP_SCTLR_CLR_ONLY_MASK	_GL2_PT_ULL(19) /* One-way 1->0 bits in SCTLR_EL1 */
 #define GL2_PT_CAP_CRASH_RO_OFF		_GL2_PT_ULL(20) /* Offset of gl2_pt_crash_record inside RO_VIEW */
 #define GL2_PT_CAP_CRASH_RO_SIZE	_GL2_PT_ULL(21) /* Byte size of struct gl2_pt_crash_record (128) */
+#define GL2_PT_CAP_MAX_PATCH_WORDS	_GL2_PT_ULL(22) /* Maximum 32-bit words per PATCH_EXEC call (64) */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -323,6 +327,21 @@
 #define GL2_PT_AT_S1E1A			_GL2_PT_U(6)
 #define GL2_PT_AT_F_PAN			(_GL2_PT_U(1) << 0) /* Guest PSTATE.PAN for S1E1RP/WP */
 #define GL2_PT_AT_F_SWITCH_S2		(_GL2_PT_U(1) << 1) /* Temporarily switch VTCR/VTTBR */
+
+/*
+ * GL2_PT_OP_PATCH_EXEC flags (x4, ABI v1.10; mutually exclusive modes):
+ *   0                      : single inline 32-bit A64 word in x2[31:0], x3 == 1
+ *   GL2_PT_PATCH_F_RANGE   : copy x3 (1..64) 32-bit words from RAM PA x2
+ *   GL2_PT_PATCH_F_FILL    : fill x3 (1..64) 32-bit words with inline x2[31:0]
+ *   GL2_PT_PATCH_F_LITERAL64: single atomic 64-bit literal in x2, x3 == 2,
+ *                            8-byte aligned target_va; both 32-bit halves scanned
+ */
+#define GL2_PT_PATCH_F_RANGE		(_GL2_PT_ULL(1) << 0)
+#define GL2_PT_PATCH_F_FILL		(_GL2_PT_ULL(1) << 1)
+#define GL2_PT_PATCH_F_LITERAL64	(_GL2_PT_ULL(1) << 2)
+#define GL2_PT_PATCH_FLAGS_MASK		(GL2_PT_PATCH_F_RANGE | \
+					 GL2_PT_PATCH_F_FILL | \
+					 GL2_PT_PATCH_F_LITERAL64)
 
 /*
  * GXF_CONFIG_EL1 (s3_6_c15_c1_2) bits (single-machine M4 observations; see
