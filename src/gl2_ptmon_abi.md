@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.3)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.4)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -9,6 +9,122 @@ physical frame addresses, AArch64 Stage-1 and Stage-2 translation levels
 (0–3), raw 64-bit descriptor values, and architecture-defined control and
 permission fields. It does not accept OS virtual addresses for RAM or
 frame-table access and does not depend on OS-private PTE encodings.
+
+---
+
+## Register-level bring-up: kernel contract
+
+> **NO SECURITY GUARANTEE IN `REGS` MODE:** The register-level bring-up mode
+> (`GL2_PT_MODE_REGS = 1`, selected by boot option `aura-ptmon=regs`) provides
+> **no security isolation against a hostile kernel**. It does not take
+> ownership of kernel page tables, does not make page tables read-only, and
+> does not validate user roots, Stage-2 roots, or executable frames. It exists
+> solely to prove hardware arming, register mediation, secondary-CPU start,
+> sleep/wake, and call rates before page-table mediation is enabled. A kernel
+> backend **must** query `GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)` (or check
+> `GL2_PT_FEAT_REGS_MODE` from `GL2_PT_OP_VERSION`) and refuse to claim
+> protection when `mode == GL2_PT_MODE_REGS`.
+
+### Boot selection, discovery, and mode levels
+
+| Boot option | `GL2_PT_CAP_MODE` | DT `aurora,mode` | `GL2_PT_FEAT_REGS_MODE` | Semantics |
+| --- | ---: | --- | :---: | --- |
+| *(absent)* or `aura-ptmon=off` | `0` (`OFF`) | *(no node)* | `0` | Default: page-table/register monitor off; fTPM unchanged |
+| `aura-ptmon=regs` | `1` (`REGS`) | `"regs"` | `1` | Register-level bring-up: GXF + SPRR arming, register/KVM/lifecycle ops, structural checks only, no frame table |
+| `aura-ptmon=on` / `full` / `aura-ptmon` | `2` (`FULL`) | `"full"` | `0` | Full enforcement: frame table, `ADOPT`, kernel-RO page tables, root/Stage-2 validation, W^X |
+
+### Bring-up lifecycle (`GL2_PT_MODE_REGS`)
+
+1. **Discovery:** Read `/firmware/gl2-ptmon` (`compatible = "aurora,gl2-ptmon-v1"`,
+   `memory-region-names = "monitor", "mon-ttbr0"`, `aurora,mode = "regs"`).
+   Map the 336 KiB `monitor` carveout into the kernel's upper-half VA window
+   with the standard SPRR slots (`CODE` G:RX N:--, `STATE` G:RW N:--,
+   `RO_VIEW` G:RW N:RO, `MAILBOX` G:RW N:RW, `STACKS` G:RW N:--).
+2. **Per-CPU setup on boot CPU (before arming):** Program `SPRR_UMASK0`
+   (`s3_6_c15_c3_0`, e.g. `0x800` on `FEAT_TIDCP1` CPUs, `0` otherwise) and
+   `SPRR_PERM_EL0`/`SPRR_PERM_EL1`, then call `gl2_ftpm_setup(stack_top, 2)`
+   at offset `0x0000` (installs GL2 vectors and locks `SPRR_CONFIG_EL1` with
+   `EN | LOCK_CONFIG | LOCK_USER_PERM | LOCK_KERNEL_PERM`).
+3. **Probe version & mode:** Call `GL2_PT_OP_VERSION` (`0x0100`) — verify
+   `version >= 0x00010004`, `READY == 1`, `REGS_MODE == 1`, `DIAG == 1` — and
+   `GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)` -> `1` (`GL2_PT_MODE_REGS`).
+4. **Layout hand-over (no `ADOPT`):** Call `GL2_PT_OP_SET_LAYOUT(layout_flags)`
+   (`0x0102`) with `user_root_level`, `kernel_root_level`, and optional
+   `ASID_IN_TTBR1` (default `0`: ASID in `TTBR0_EL1`). In `REGS` mode,
+   `SET_LAYOUT` records `monitor_va_base` and activates the monitor immediately
+   (do **not** call `GL2_PT_OP_ADOPT`; it returns `-EOPNOTSUPP`).
+5. **Arm boot CPU:** Call `GL2_PT_OP_ARM_CPU(0)` (`0x010C`). Captures host
+   baseline (`TTBR1_EL1` root + `CnP`, `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`,
+   `HCR_EL2`, `HCRX_EL2`, `SPRR_PERM_EL0`, `SPRR_UMASK0`), cleans baseline to
+   PoC for MMU-off reset paths, and sets `GXF_CONFIG_EL1` bit 3. From this
+   point on, any direct EL2 write to `HCR_EL2`, `HCRX_EL2`, `TTBR0_EL1`,
+   `TTBR1_EL1`, `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`, `VTTBR_EL2`, or `VTCR_EL2`
+   traps at EL2.
+6. **Secondary CPU start:** Populate a 64-byte `struct gl2_pt_cpu_start_req` in
+   RAM and call `GL2_PT_OP_SET_CPU_START(target_cpu, req_pa, 0)` (`0x0115`).
+   The bootloader's locked-RVBAR reset stub wakes from `WFE`, programs
+   `SPRR_UMASK0`/`SPRR_PERM_EL0`/`SPRR_PERM_EL1`, locks `SPRR_CONFIG_EL1`,
+   enables the MMU on `mon_ttbr0` + `kernel_root_pa`, enables GXF, enters
+   `gl2_ftpm_reset_entry` (`0x0500`) which locks `GXF_CONFIG_EL1` bit 3 and
+   marks the CPU `ARMED`, installs the validated start request, and `gexit`s to
+   `req.entry_va` in `EL2h` with `x0 = req.context_arg`.
+7. **Sleep entry & deep-sleep wake:** On power-down, register the wake request
+   via `GL2_PT_OP_SET_CPU_START`, then call `GL2_PT_OP_PREPARE_SLEEP(0)`
+   (`0x0116`) to clear `SCTLR_EL1.C` and transition to `PARKED_SLEEP` before
+   final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
+   6 and transitions the CPU to `REARMED`.
+
+### Complete opcode table (ABI v1.4, `0x0100..0x011D`)
+
+Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
+be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
+failure), `x1 = aux` (`0` unless noted); preserves `x19..x30`, scrubs `x2..x18`.
+Every `0x0100..0x011F` call increments the calling CPU's counter in
+`RO_VIEW + 0x4000`, and every negative return (except `GET_LAST_ERR` itself)
+records `(rc, op, arg0, arg1, ++seq)` for that CPU.
+
+| Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
+| --- | --- | --- | --- | --- | --- |
+| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010004`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..15)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10304`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated |
+| `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
+| `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk + monitor-window freeze |
+| `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
+| `0x0105` | `WRITE_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = pte`, `x4 = lvl` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Validated single PTE write |
+| `0x0106` | `WRITE_BATCH` | `x1 = batch_pa`, `x2 = cnt`, `x3 = flags` | `x0 = -95` (`REGS`) / `0`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | All-or-nothing batch PTE write |
+| `0x0107` | `XCHG_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = pte`, `x4 = lvl` | `x0 = -95` (`REGS`) / `0`, `x1 = old` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Validated atomic PTE exchange |
+| `0x0108` | `CMPXCHG_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = old`, `x4 = new`, `x5 = lvl` | `x0 = -95` (`REGS`) / `0`, `x1 = actual` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Validated atomic PTE CAS |
+| `0x0109` | `SWITCH_USER_ROOT` | v1.3: `x1=root_pa, x2=asid[15:0], x3=gran_cfg, x4=0`<br>v1.4 (`x2` bit 17 set): `x1=root_pa, x2=asid[15:0] \| CNP[16] \| TCR_MASK[17], x3=tcr_clear, x4=tcr_set` | `x0 = 0`, `x1 = 0` | Structural checks: refuses `mon_asid`, validates `new_tcr` mutable bits (`T0SZ\|EPD0\|TG0`) & `TG0 != 11`, accepts **any** aligned `root_pa` (incl. `0`/reserved); local TLBI if TCR changed | Plus pins typed `USER` root (`16K`/`4K`/`64K`) and bounds `T0SZ` to root level |
+| `0x010A` | `APPROVE_EXEC` | `x1 = start_pa`, `x2 = pages`, `x3 = flags` | `x0 = -95` (`REGS`) / `0`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Scanner-gated `ORDINARY -> KERNEL_EXEC` |
+| `0x010B` | `PARK` | `0..0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Secondary-CPU barrier during `ADOPT` |
+| `0x010C` | `ARM_CPU` | `x1 = arm_flags` (`0` = initial, `BIT(0)` = rearm) | `x0 = 0`, `x1 = 0` | Verifies VHE + SPRR EL1/EL0 locks + `SPRR_PERM_EL0` kernel slots zero + `TCR` invariants + `ASID != mon_asid`; captures `kernel_root_pa` & baseline (no `TTBR0` pin); arms GXF bit 3 | Same, plus verifies `TTBR1 == adopted kernel_root_pa` and pins active `TTBR0` root |
+| `0x010D` | `SET_TCR` | `x1 = tcr_el1` | `x0 = 0`, `x1 = 0` | Structural check: only `T0SZ[5:0] \| EPD0[7] \| TG0[15:14]` may differ from baseline; `TG0 != 11`; `T0SZ` in `16..48` | Same, plus `TG0`/`T0SZ` must match active pinned user root when `EPD0 == 0` |
+| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Only `GL2_PT_SCTLR_MUTABLE_MASK` (`0x800017C8C8002000`, incl. `TIDCP[63]`) may differ from baseline | Identical |
+| `0x010F` | `SET_MAIR` | `x1 = mair_el1` | `x0 = 0`, `x1 = 0` | Must equal `host_mair_el1` baseline | Identical |
+| `0x0110` | `SET_HCR` | `x1 = hcr_el2` | `x0 = 0`, `x1 = 0` | Exact `host_hcr_el2`, or guest class (`E2H\|VM\|SWIO\|TIDCP` set, `TGE` clear) with `active_s2_root_pa != 0` | Identical (with validated Stage-2 root) |
+| `0x0111` | `SET_STAGE2` | `x1 = s2_root_pa` (`0` = clear), `x2 = vttbr_meta`, `x3 = vtcr_el2` | `x0 = 0`, `x1 = 0` | Validates `vttbr_meta` and `vtcr_el2` (`TG0=16K, DS=0, SL2=0, PS<=48b`); accepts **any** 16 KiB-aligned `s2_root_pa` | Same, plus pins typed `S2_PT` root matching `VTCR.SL0` |
+| `0x0112` | `ENTER_GUEST_CTX` | `x1 = s2_root_pa` (`0` = reuse), `x2 = vttbr_meta`, `x3 = vtcr`, `x4 = hcr`, `x5 = hcrx` | `x0 = 0`, `x1 = 0` | Structural checks on `hcr` (guest class), `hcrx`, `vtcr`, `vttbr_meta`; accepts **any** aligned `s2_root_pa`; writes `VTCR`/`VTTBR`/`HCRX`/`HCR` | Same, plus pins typed `S2_PT` root |
+| `0x0113` | `LEAVE_GUEST_CTX` | `x1 = flags` (`BIT(0)` unpin S2, `BIT(1)` skip HCRX) | `x0 = 0`, `x1 = 0` | Restores `host_hcrx_el2` (unless `SKIP_HCRX`) and `host_hcr_el2`; clears `VTTBR_EL2` if `UNPIN_S2` | Same, plus unpins `S2_PT` root |
+| `0x0114` | `STAGE2_TLBI` | `x1 = s2_root_pa`, `x2 = vttbr_meta`, `x3 = tlbi_op (0..5)`, `x4 = arg0`, `x5 = arg1` | `x0 = 0`, `x1 = 0` | Validates `tlbi_op`/`args`/`vttbr_meta`; accepts **any** aligned `s2_root_pa`; runs `TGE=0` TLBI in GL2 and restores `host_hcr_el2`/`VTTBR_EL2` | Same, plus pins typed `S2_PT` root |
+| `0x0115` | `SET_CPU_START` | `x1 = target_cpu`, `x2 = req_pa`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Copies 64-byte `gl2_pt_cpu_start_req` via `mon_ttbr0`; validates `kernel_root_pa`, `mair`, `tcr` (`EPD0=1`), `sctlr`, `vbar` (2 KiB aligned), `entry_va` (4 B aligned, non-zero); **skips** `KERNEL_EXEC` walk; cleans to PoC + `sev` | Same, plus refuses `MONITOR` `req_pa` and walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
+| `0x0116` | `PREPARE_SLEEP` | `x1 = flags (0)` | `x0 = 0`, `x1 = 0` | Writes `SCTLR = host_sctlr & ~C`, `VTTBR = 0`, transitions CPU to `PARKED_SLEEP` (GXF stays locked) | Same, plus unpins active `USER` and `S2_PT` roots |
+| `0x0117`..`0x0118` | `DEV_TLBI` / `_BATCH` | *(reserved)* | `x0 = -38` (`ENOSYS`) | Reserved for planned DART Gen3 TLBI | Reserved |
+| `0x0119` | `SET_USER_PERM` | `x1 = sprr_perm_el0` | `x0 = 0`, `x1 = 0` | Enforces `(x1 & 0x0000FFFF0000FFFF) == 0` (kernel slots `0..3, 8..11` stay `EL0:---`); writes `SPRR_PERM_EL0` | Identical |
+| `0x011A` | `WRITE_RANGE` | `x1..x5` | `x0 = -95` (`REGS`) / `0`, `x1 = acc/fail` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Compact range SET/CLEAR/CHPROT |
+| `0x011B` | `AT_EXEC` | `x1 = req_pa`, `x2 = flags (0)` | `x0 = 0`, `x1 = PAR_EL1` | Copies `gl2_pt_at_req` via `mon_ttbr0`; validates `at_op`, `hcr` (`E2H\|VM`, `!TGE`), `vtcr`; accepts **any** aligned `s2_root_pa`; runs `AT` in GL2 and restores host state | Same, plus refuses `MONITOR` `req_pa` and pins typed `S2_PT` root |
+| `0x011C` | `GET_STATS` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = op (0x0100..0x011F)` / `0` (total calls) / `1` (total errors), `x3 = flags` (`BIT(0)` = reset CPU counters) | `x0 = 0`, `x1 = count` | Reads (or resets) per-CPU per-op counter | Identical |
+| `0x011D` | `GET_LAST_ERR` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = field` (`0`=summary, `1`=arg0, `2`=arg1, `3`=seq, `4`=code, `5`=op), `x3 = flags` (`BIT(0)` = clear) | `x0 = 0`, `x1 = val` | Returns last refusal details (`field=0`: `err32 \| op16<<32 \| seq16<<48`) without debugger | Identical |
+
+### Direct read-only diagnostics (`RO_VIEW + 0x4000`)
+
+In addition to `GET_STATS` (`0x011C`) and `GET_LAST_ERR` (`0x011D`), the monitor
+publishes `struct gl2_pt_diag_view` (`magic = 0x474c3244` `"GL2D"`, size `10304`
+bytes, discoverable via `GL2_PT_CAP_DIAG_RO_OFF` and `GL2_PT_CAP_DIAG_RO_SIZE`)
+inside the `RO_VIEW` carveout (`carveout_base + 0x24000`, SPRR slot 8 `G:RW,
+N:RO`). The kernel can read every CPU's 32 per-opcode 64-bit call counters and
+last-error record (`last_err`, `last_err_op`, `last_err_arg0`, `last_err_arg1`,
+`last_err_seq`, `total_calls`) directly at native memory speed without making
+any `genter` calls or perturbing the counters.
 
 ---
 
@@ -95,8 +211,9 @@ renumbered or changed incompatibly within a major ABI version.
 | `GL2_PT_ERR_FAULT` | `-14` | Hardware abort or physical address outside managed RAM |
 | `GL2_PT_ERR_BUSY` | `-16` | Frame referenced/non-empty/already typed, CPUs unparked, already active/armed, or in guest ctx |
 | `GL2_PT_ERR_INVAL` | `-22` | Bad argument, alignment, level, index, flags, table attrs, `VTCR_EL2`, or non-zero page |
-| `GL2_PT_ERR_NOSYS` | `-38` | Unsupported opcode, unreserved frame table, or unattached scanner |
+| `GL2_PT_ERR_NOSYS` | `-38` | Unsupported opcode, monitor `OFF`, or unattached scanner |
 | `GL2_PT_ERR_OVERFLOW` | `-75` | Mapping, parent, or root-pin reference count overflow |
+| `GL2_PT_ERR_OPNOTSUPP` | `-95` | Operation unavailable in active mode (e.g. page-table ops in `GL2_PT_MODE_REGS`) |
 
 ---
 
@@ -104,11 +221,11 @@ renumbered or changed incompatibly within a major ABI version.
 
 ### 2.1 Single-machine probe observations (not a hardware specification)
 
-The ABI v1.2/v1.3 arming and register-mediation model is motivated by two
-test-image probe runs on **one M4 MacBook Air on secondary CPUs**. These are
-empirical observations on that single machine, not an architectural
-specification, and must not be assumed to hold across other SoCs or revisions
-until verified:
+The ABI v1.2–v1.4 arming, register-mediation, and DMA-boundary model is
+motivated by test-image probe runs on **one M4 MacBook Air (J713)** on
+secondary CPUs (sets 1–3 and DMA probes, 2026-12-15). These are empirical
+observations on that single machine, not an architectural specification, and
+must not be assumed to hold across other SoCs or revisions until verified:
 
 * **A. EL2 system-register write blocking under GXF:** While GXF is enabled on
   a CPU (with SPRR configuration locked), EL2 writes to `HCR_EL2`, `HCRX_EL2`,
@@ -122,30 +239,33 @@ until verified:
   `TCR_EL12`, `MAIR_EL12`, `VBAR_EL12`, `CPACR_EL12`, `ESR_EL12`, `FAR_EL12`,
   `ELR_EL12`, `SPSR_EL12`). `TCR2_EL1`, `SCTLR2_EL1`, PIE, and POE are not
   implemented on that CPU.
-* **A2. GL2 writes to blocked registers (second probe run):** From GL2 with
-  GXF enabled, same-value writes to `HCR_EL2`, `TTBR0_EL1`, `TTBR1_EL1`,
-  `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`, `VTTBR_EL2`, and `VTCR_EL2` all succeed,
-  and a changed `TTBR0_EL1` written from GL2 is observed by EL2 after `gexit`.
+* **A2. GL2 writes to blocked registers (probe sets 2 & 3):** From GL2 with GXF
+  enabled and `GXF_CONFIG_EL1` bit 3 set, writes to `HCR_EL2`, `HCRX_EL2`,
+  `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`, `VTTBR_EL2`,
+  and `VTCR_EL2` all succeed, and changed values (`TTBR0_EL1`, `HCRX_EL2`)
+  written from GL2 are observed by EL2 after `gexit`.
 * **B. `GXF_CONFIG_EL1` (`s3_6_c15_c1_2`) bits (written from GL2):**
   * Bit 0 (`GL2_GXF_CONFIG_EN`): enables GXF.
   * Bit 3 (`GL2_GXF_CONFIG_LOCK_EL2`): traps EL2 writes to `GXF_ENTER_EL1`,
     `GXF_ABORT_EL1`, and `GXF_CONFIG_EL1`; GL2 can clear bit 3 again.
   * Bit 5 (`GL2_GXF_CONFIG_LOCK_STICKY`): same EL2 trapping, plus sticky — GL2
     cannot clear bit 5 and subsequent GL2 writes to `GXF_CONFIG_EL1` trap.
-  * Bits 1, 2, 4, and 6 (tested individually on fresh CPUs in the second probe
-    run): read back and clear cleanly when cleared by GL2, and do not block
-    kernel writes to the GL registers (with bit 4 set, an EL2 read of
-    `VBAR_GL1` succeeded where it otherwise traps). An earlier note describing
-    bits 1, 2, and 4 as sticky was an ordering artifact of the first probe run.
+  * Bits 1, 2, 4, and 6 (tested individually on fresh CPUs in probe set 2):
+    read back and clear cleanly when cleared by GL2, and do not block kernel
+    writes to the GL registers (with bit 4 set, an EL2 read of `VBAR_GL1`
+    succeeded where it otherwise traps). An earlier note describing bits 1, 2,
+    and 4 as sticky was an ordering artifact of probe set 1.
   * Bits 7..63: did not read back when tested one at a time from GL2.
-* **C. `SPRR_CONFIG_EL1` (`s3_6_c15_c1_0`) bits (walked on an unlocked CPU in
-  the second probe run):**
+* **C. `SPRR_CONFIG_EL1` (`s3_6_c15_c1_0`) bits (probe sets 2 & 3):**
   * Bit 0 (`GL2_SPRR_CONFIG_EN`): enables SPRR.
   * Bit 2 (`GL2_SPRR_CONFIG_LOCK_CONFIG`): sticky lock on `SPRR_CONFIG_EL1`
     itself (a subsequent clearing write faulted).
-  * Bit 4 (`GL2_SPRR_CONFIG_LOCK_USER_PERM`): causes EL2 writes to
-    `SPRR_PERM_EL0` to be silently ignored and EL2 writes to `SPRR_UMASK0` to
-    trap.
+  * Bit 4 (`GL2_SPRR_CONFIG_LOCK_USER_PERM`): EL2 writes to `SPRR_PERM_EL0` are
+    silently ignored and EL2 writes to `SPRR_UMASK0` trap; **GL2 writes to
+    `SPRR_PERM_EL0` succeed and EL2 sees the new value**; **EL0 can still read
+    and write `SPRR_UPERM_EL0` and toggle a JIT page between writable and
+    executable identically to when bit 4 is clear**, provided `SPRR_UMASK0` is
+    programmed before bit 4 is locked.
   * Bit 5 (`GL2_SPRR_CONFIG_LOCK_KERNEL_PERM`): causes EL2 writes to
     `SPRR_PERM_EL1` (`SPRR_KERNEL`) to be silently ignored.
   * Bits 1, 3, 6, and 7: read back and clear with no observed effect.
@@ -163,36 +283,49 @@ until verified:
   entered.
 * **F. Call latency:** An empty `genter`/`gexit` round trip measured ~76 ns on
   one core type and ~134 ns on the other on that machine.
+* **G. GL2 `TLBI`, `AT`, and `gexit` redirection (probe set 3):**
+  * From GL2, `TLBI ALLE1IS`, `VMALLS12E1IS`, `IPAS2E1IS`, `VALE1IS`, `ALLE2`,
+    and `AT S1E1R` all execute both with `HCR_EL2.TGE == 1` and with `TGE`
+    cleared inside GL2 (and `HCR_EL2` restored cleanly).
+  * `gexit` to a different kernel address works in `EL2h`, and in `EL2t` with
+    a new stack pointer (validating the secondary/wake reset-entry handoff).
+* **H. EL2 `LDTR`/`STTR` against `AP[1]==0` pages (probe set 3):** The probe
+  crashed the machine immediately with no output or log and was not rerun. This
+  question remains **unanswered**; with `SPRR_CONFIG_EL1` bit 4 locked, it no
+  longer decides anything.
+* **I. DART and SART DMA probes (`dart_scaler0`, 2026-12-15):**
+  * DART `PROTECT_LOCK` is sticky from EL2 and blocks `TCR` (including bypass
+    and remap), while `TTBR`, stream enable/disable, and `TLB_CMD` remain
+    writable.
+  * Read-only EL2 mapping of DART register pages works cleanly: reads succeed,
+    stores take a clean permission fault, and the register is unchanged.
+  * Therefore the planned DMA mediation design maps DART register pages
+    read-only to EL2 and mediates DART register writes through the monitor.
+  * SART: no hardware lock register was found.
+* **J. Linux pass-through call rates (measured on M4 Air):** With user-root
+  `CnP` dropped (`ARM64_VMSA_CAP_NO_USER_CNP`), every address-space switch is
+  a single `SWITCH_USER_ROOT` call (carrying `root_pa`, `asid`, `cnp`, and
+  optional `tcr_clear`/`tcr_set` for granule switches), and `SCTLR_EL1` is
+  written ~a dozen times per workload rather than per context switch.
 
-### 2.2 Required hardware probes before trusting enforcement
+### 2.2 Remaining hardware probes before trusting full enforcement
 
-Before relying on this monitor for security on any target machine, probe and
-confirm:
+Items resolved by probe set 3 (GL2 writes to `SPRR_PERM_EL0` under bit 4, EL0
+JIT toggling under bit 4, GL2 `HCRX_EL2` writes, GL2 `TLBI`/`AT` execution, and
+`gexit` target redirection) have been moved to §2.1. Remaining open probes:
 
-1. **GL2 write to `SPRR_PERM_EL0` with `SPRR_CONFIG_EL1` bit 4 set:** Confirm
-   whether GL2 itself can still write `SPRR_PERM_EL0` (`s3_6_c15_c1_5`) after
-   `SPRR_CONFIG_EL1` bits `{0, 2, 4, 5}` are locked (required for
-   `GL2_PT_OP_SET_USER_PERM` to update JIT user permissions at run time), and
-   confirm whether EL2 `LDTR`/`STTR` on `TTBR1` `AP[1]==0` slots consults
-   `SPRR_PERM_EL0`.
-2. **GL2 write to `HCRX_EL2`:** Confirm GL2 can write `HCRX_EL2`
-   (`s3_4_c1_c2_2`) with GXF enabled and bit 3 set (same pattern as the 8
-   registers already verified in A2).
-3. **GL2 Stage-2 TLBI sequence and local `TLBI ALLE2`:** Confirm `TLBI ALLE1IS`,
-   `TLBI ALLE2`, `TLBI VMALLS12E1IS`, `TLBI IPAS2E1IS`/`IPAS2LE1IS`, and
-   temporary `HCR_EL2.TGE=0` + `TLBI VMALLE1IS` from GL2 behave as
-   architecturally specified while `E2H=1` and GXF is active.
-4. **Nested-virt `VNCR_EL2` permission domain:** Confirm that `NV2` memory
+1. **Nested-virt `VNCR_EL2` permission domain:** Confirm that `NV2` memory
    redirections via `VNCR_EL2` are checked against normal EL2 SPRR permissions
    (never GL2 permissions) and therefore cannot reach `N:--` or `N:RO` monitor
    or page-table frames.
-5. **DART Gen3 TLBI from GL2 (probe P6):** Probe run 2 already confirmed GL2
-   can write `HCR_EL2` with GXF on; on T8152/Gen3 hardware, confirm whether
-   `TLBI VALE1OS, xzr` from GL2 still requires `HCR_EL2.TGE=0` (or whether GL2
-   `TGE=1` or an alternate encoding snoops Gen3 without toggling `TGE`).
-6. **Cross-SoC verification:** Repeat probes A–F on all target Apple Silicon
-   generations (e.g. M1/J313, M4/J713, M5/J716c) and across both P-cores and
-   E-cores, including deep-sleep / CPU-offline resume and locked-RVBAR wake.
+2. **DART Gen3 `TLBI VALE1OS` from GL2:** On Gen3 DART hardware, confirm
+   whether `TLBI VALE1OS, xzr` from GL2 still requires clearing `HCR_EL2.TGE`
+   around the command pair write and `tlbi`.
+3. **Cross-SoC and full-lifecycle verification:** Repeat probes A–G on all
+   target Apple Silicon generations (M1/J313, M4/J713, M5/J716c) across both
+   P-cores and E-cores, and prove the `aura-ptmon=regs` boot hand-over,
+   secondary-CPU start, `PREPARE_SLEEP`, and locked-RVBAR deep-sleep wake path
+   end-to-end on hardware.
 
 ---
 
@@ -456,25 +589,28 @@ The validator decodes privileged permissions **solely from hardware-locked
 
 * `nib_el1 = (SPRR_PERM_EL1 >> (slot * 4)) & 0xF` -> normal privileged (`k_rwx`)
   and guarded (`g_rwx`) permissions.
-* **Why `SPRR_PERM_EL0` is locked (not left unlocked):** Even though no
-  `MONITOR` frame is ever mapped in any user (`TTBR0`) table and every
-  `AP[1] == 1` leaf is already treated as potentially user-writable, a hostile
-  kernel executing at EL2 under VHE (`E2H=1`) can execute unprivileged load/store
-  instructions (`LDTR`/`STTR`) against **upper-half (`TTBR1`)** virtual
-  addresses whose leaves use `AP[1] == 0` slots (such as `STATE`/`STACKS` in
-  slot 1, read-only page-table pages in slots 8/11, or `KERNEL_EXEC` pages in
-  slot 10). If `SPRR_PERM_EL0` remained writable by EL2, a hostile kernel could
-  program `EL0:RW` into slot 1, 8, 10, or 11 and read or overwrite `STATE`,
-  page tables, or approved kernel code with `LDTR`/`STTR`.
-* **Mitigation:** `SPRR_CONFIG_EL1` is locked with all four bits
-  `EN | LOCK_CONFIG | LOCK_USER_PERM | LOCK_KERNEL_PERM` (`0x35`, bits
-  `{0, 2, 4, 5}`). `ARM_CPU` verifies bit 4 is set and that all eight
-  `AP[1] == 0` nibbles (slots `0..3` and `8..11`, mask `0x0000FFFF0000FFFF`)
-  are `0` (`EL0:---`). Runtime EL0 JIT permission switches use
-  `GL2_PT_OP_SET_USER_PERM` (`0x0119`), which enforces the same zero mask on
-  slots `0..3` and `8..11` while allowing arbitrary EL0 permissions on user
-  slots `4..7` and `12..15` (`AP[1] == 1`). (Hardware probe item 1 in §2.2
-  verifies that GL2 itself can still write `SPRR_PERM_EL0` after bit 4 is set.)
+* **Why `SPRR_PERM_EL0` is locked (conservative lock, confirmed compatible with
+  EL0 JIT):** Under VHE (`E2H=1`), unprivileged load/store instructions
+  (`LDTR`/`STTR`) executed at EL2 can target upper-half (`TTBR1`) `AP[1] == 0`
+  slots; a hardware probe of `LDTR`/`STTR` against `AP[1] == 0` pages with
+  modified `SPRR_PERM_EL0` crashed the test machine immediately with no output
+  and remains unanswered (§2.1 H). Locking `SPRR_CONFIG_EL1` bit 4
+  (`LOCK_USER_PERM`) eliminates that question regardless of hardware behavior,
+  and probe set 3 (§2.1 C) confirmed that with bit 4 set, GL2 can still write
+  `SPRR_PERM_EL0` and EL0 can still read/write `SPRR_UPERM_EL0` to toggle JIT
+  pages between writable and executable at zero runtime overhead.
+* **Lock and `SPRR_UMASK0` ordering:** `SPRR_CONFIG_EL1` is locked with all
+  four bits `EN | LOCK_CONFIG | LOCK_USER_PERM | LOCK_KERNEL_PERM` (`0x35`,
+  bits `{0, 2, 4, 5}`). Because EL2 writes to `SPRR_UMASK0` (`s3_6_c15_c3_0`)
+  trap once bit 4 is set, `SPRR_UMASK0` **must** be programmed before locking:
+  on the boot CPU by early kernel init before `gl2_ftpm_setup(..., 2)`, and on
+  every secondary CPU start and deep-sleep wake by the bootloader reset path
+  from the `host_sprr_umask0` value captured at boot-CPU `ARM_CPU`. `ARM_CPU`
+  verifies bit 4 is set and that all eight `AP[1] == 0` nibbles (slots `0..3`
+  and `8..11`, mask `0x0000FFFF0000FFFF`) are `0` (`EL0:---`). Runtime EL0
+  permission updates use `GL2_PT_OP_SET_USER_PERM` (`0x0119`), which enforces
+  the same zero mask on slots `0..3` and `8..11` while allowing arbitrary EL0
+  permissions on user slots `4..7` and `12..15`.
 
 Architectural `DBM` (PTE bit 51) and user slots (`AP[1] == 1`) are always
 treated as potentially writable:
@@ -1076,15 +1212,16 @@ To prepare for full DMA isolation without renumbering the ABI:
     `MAP`/`UNMAP`/`REPROT`) and `TTBAT` updates (zero submission-path calls).
   * `0x0140..0x014F`: ANS2 SART (`ADD`/`REMOVE`/`REPLAY`) and NVMMU TCB
     (`INIT`/`SUBMIT_BATCH`/`INVAL_BATCH`) mediation.
-* **Mandatory EL2 MMIO unmapping requirement for DMA mediation:** Once DMA
-  mediation is enabled, the CPU Stage-1 validator **must deny EL2 writable
-  mappings** of all device MMIO pages controlling DMA translation, bypass,
-  locks, or power-domain resets — specifically every DART register window
-  (including disabled/unadmitted DARTs), DAPF/GAPF windows, the Gen3 TLBI
-  aperture, SART MMIO, ANS2 NVMMU control registers (`0x28100`), PCIe
-  `PORT_RID2SID` pages where bypass SIDs exist, DMA-domain PMGR / `PS_PROT` /
-  `ps-wr-dis` pages, sensitive GPU `sgx`/`asc` pages, and unadmitted DMA
-  blocks (`admac_leap_s`, `apple,dart-smmu`).
+* **DART register-page boundary (confirmed by 2026-12-15 DMA probes):** Because
+  DART `PROTECT_LOCK` blocks `TCR` (bypass/remap) while leaving `TTBR`, stream
+  enable/disable, and `TLB_CMD` writable from EL2, and read-only EL2 mapping of
+  DART MMIO works cleanly (reads succeed, stores take a clean permission fault),
+  the DMA mediation design maps DART register pages **read-only to EL2** and
+  mediates DART register writes through the monitor. All other DMA translation
+  control MMIO windows (DAPF/GAPF, Gen3 TLBI aperture, SART MMIO, ANS2 NVMMU
+  control `0x28100`, PCIe `PORT_RID2SID`, DMA-domain PMGR / `PS_PROT` /
+  `ps-wr-dis`, sensitive GPU `sgx`/`asc`, and unadmitted DMA blocks) must
+  likewise deny EL2 writable mappings once DMA mediation is enabled.
 
 ---
 
@@ -1094,17 +1231,20 @@ Properties describe what the monitor provides — never a SoC or machine model.
 
 ### 7.1 Reserved memory regions (`/reserved-memory`, all `no-map`)
 1. `monitor`: fixed 336 KiB region (`CODE`, `STATE`, `RO_VIEW`, `MAILBOX`, `STACKS`).
-2. `frame-table`: dynamically sized `ALIGN_UP((ram_size / granule_size) * 8, granule_size)`
-   pure-data region outside the CTXR executable window, plus the small
-   monitor-owned `TTBR0` table pages (`~64 KiB` for 128 GiB RAM, marked
-   `GL2_PT_FRAME_MONITOR`; does not need to be mapped by the OS).
+2. In `FULL` mode (`aura-ptmon=on`): `frame-table`: dynamically sized
+   `ALIGN_UP((ram_size / granule_size) * 8, granule_size)` pure-data region
+   outside the CTXR executable window, plus the small monitor-owned `TTBR0`
+   table pages (`~64 KiB` for 128 GiB RAM, marked `GL2_PT_FRAME_MONITOR`).
+   In `REGS` mode (`aura-ptmon=regs`): `mon-ttbr0`: only the small monitor-owned
+   `TTBR0` table pages (`~48–64 KiB`; no frame table is allocated).
 
 ### 7.2 Service node (`/firmware/gl2-ptmon`)
 * `compatible = "aurora,gl2-ptmon-v1"`
-* `memory-region = <&gl2_monitor>, <&gl2_ptmon_ft>`
-* `memory-region-names = "monitor", "frame-table"`
+* `aurora,mode = "regs"` *(bring-up only, NO security guarantee)* or `"full"`
+* `memory-region = <&gl2_monitor>, <&gl2_ptmon_ft>` *(or `<&gl2_monitor>, <&gl2_ptmon_ttbr0>` in `regs` mode)*
+* `memory-region-names = "monitor", "frame-table"` *(or `"monitor", "mon-ttbr0"` in `regs` mode)*
 * `aurora,granule-size = <0x4000>`
-* `aurora,frame-record-size = <8>`
+* `aurora,frame-record-size = <8>` *(present in `full` mode)*
 * `aurora,entry-offsets = <0x0 0x100>`
 * `aurora,max-cpus = <32>`
 * `status = "okay"`

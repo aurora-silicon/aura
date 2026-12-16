@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(3)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(4)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -65,7 +65,7 @@
 #define GL2_PT_OP_WRITE_BATCH		_GL2_PT_ULL(0x0106) /* x1=batch_pa, x2=cnt, x3=flags -> x1=fail_idx */
 #define GL2_PT_OP_XCHG_ENTRY		_GL2_PT_ULL(0x0107) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl -> x1=old */
 #define GL2_PT_OP_CMPXCHG_ENTRY		_GL2_PT_ULL(0x0108) /* x1=tbl_pa, x2=idx, x3=old, x4=new, x5=lvl -> x1=actual */
-#define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=asid[15:0], x3=gran_cfg (0=16K) */
+#define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=asid|flags, x3=gran_cfg/tcr_clr, x4=0/tcr_set */
 #define GL2_PT_OP_APPROVE_EXEC		_GL2_PT_ULL(0x010A) /* x1=start_pa, x2=pages, x3=flags -> x1=fail_idx */
 #define GL2_PT_OP_PARK			_GL2_PT_ULL(0x010B) /* Park secondary CPU during activation */
 #define GL2_PT_OP_ARM_CPU		_GL2_PT_ULL(0x010C) /* x1=arm_flags (0=arm, BIT(0)=rearm) */
@@ -79,7 +79,7 @@
 #define GL2_PT_OP_STAGE2_TLBI		_GL2_PT_ULL(0x0114) /* x1=s2_root_pa, x2=vttbr_meta, x3=op, x4=arg0, x5=arg1 */
 #define GL2_PT_OP_SET_CPU_START		_GL2_PT_ULL(0x0115) /* x1=target_cpu, x2=req_pa, x3=flags */
 #define GL2_PT_OP_PREPARE_SLEEP		_GL2_PT_ULL(0x0116) /* x1=flags (0): SCTLR.C=0, unpin, park CPU */
-/* Reserved opcodes for planned DMA mediation (all return -ENOSYS in v1.3) */
+/* Reserved opcodes for planned DMA mediation (all return -ENOSYS in v1.4) */
 #define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: DART Gen3 TLBI (1 entry) */
 #define GL2_PT_OP_DART_GEN3_TLBI	GL2_PT_OP_DEV_TLBI
 #define GL2_PT_OP_DEV_TLBI_BATCH	_GL2_PT_ULL(0x0118) /* RESERVED: DART Gen3 TLBI (batched) */
@@ -87,8 +87,10 @@
 #define GL2_PT_OP_SET_USER_PERM		_GL2_PT_ULL(0x0119) /* x1=sprr_perm_el0 (AP[1]==0 slots must be 0) */
 #define GL2_PT_OP_WRITE_RANGE		_GL2_PT_ULL(0x011A) /* x1=tbl_pa, x2=idx|cnt<<32, x3=a0, x4=a1, x5=lvl|mode<<8 -> x1=acc/fail */
 #define GL2_PT_OP_AT_EXEC		_GL2_PT_ULL(0x011B) /* x1=req_pa, x2=flags -> x1=par_el1 */
+#define GL2_PT_OP_GET_STATS		_GL2_PT_ULL(0x011C) /* x1=cpu/SELF, x2=op/0/1, x3=flags -> x1=count */
+#define GL2_PT_OP_GET_LAST_ERR		_GL2_PT_ULL(0x011D) /* x1=cpu/SELF, x2=field, x3=flags -> x1=val */
 
-/* Reserved DMA mediation opcode ranges (all return -ENOSYS in v1.3) */
+/* Reserved DMA mediation opcode ranges (all return -ENOSYS in v1.4) */
 #define GL2_PT_OP_DART_BASE		_GL2_PT_ULL(0x0120) /* 0x0120..0x012F: Apple DART IOMMU tables & regs */
 #define GL2_PT_OP_DART_END		_GL2_PT_ULL(0x012F)
 #define GL2_PT_OP_GPU_UAT_BASE		_GL2_PT_ULL(0x0130) /* 0x0130..0x013F: GPU UAT tables & TTBAT */
@@ -116,6 +118,8 @@
 #define GL2_PT_FEAT_ALT_GRANULES	(_GL2_PT_ULL(1) << 16) /* 4 KiB and 64 KiB user translation granules */
 #define GL2_PT_FEAT_WRITE_RANGE		(_GL2_PT_ULL(1) << 17) /* GL2_PT_OP_WRITE_RANGE compact range ops */
 #define GL2_PT_FEAT_AT_EXEC		(_GL2_PT_ULL(1) << 18) /* GL2_PT_OP_AT_EXEC mediated AT sequence */
+#define GL2_PT_FEAT_REGS_MODE		(_GL2_PT_ULL(1) << 19) /* Bring-up regs-only mode (NO security guarantee) */
+#define GL2_PT_FEAT_DIAG		(_GL2_PT_ULL(1) << 20) /* Per-CPU call counters & last-error diagnostics */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -131,6 +135,14 @@
 #define GL2_PT_CAP_HCR_GUEST_MUST_SET	_GL2_PT_ULL(10) /* Bits required to be 1 in guest HCR_EL2 */
 #define GL2_PT_CAP_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(11) /* Bits required to be 0 in guest HCR_EL2 */
 #define GL2_PT_CAP_MAX_RANGE		_GL2_PT_ULL(12) /* Maximum entries per WRITE_RANGE */
+#define GL2_PT_CAP_MODE			_GL2_PT_ULL(13) /* Active mode: GL2_PT_MODE_OFF/REGS/FULL */
+#define GL2_PT_CAP_DIAG_RO_OFF		_GL2_PT_ULL(14) /* Offset of gl2_pt_diag_view inside RO_VIEW */
+#define GL2_PT_CAP_DIAG_RO_SIZE		_GL2_PT_ULL(15) /* Byte size of struct gl2_pt_diag_view */
+
+/* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
+#define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
+#define GL2_PT_MODE_REGS		_GL2_PT_U(1) /* Register bring-up only (NO security guarantee) */
+#define GL2_PT_MODE_FULL		_GL2_PT_U(2) /* Full page-table and register enforcement */
 
 /* Explicit status / error codes (match POSIX negative errno magnitudes) */
 #define GL2_PT_OK			0
@@ -143,6 +155,7 @@
 #define GL2_PT_ERR_INVAL		(-22) /* Invalid argument, alignment, level, index, or non-zero page */
 #define GL2_PT_ERR_NOSYS		(-38) /* Unsupported op, unreserved frame table, or unattached scanner */
 #define GL2_PT_ERR_OVERFLOW		(-75) /* Reference or root-pin count overflow */
+#define GL2_PT_ERR_OPNOTSUPP		(-95) /* Operation unavailable in current mode (e.g. PT op in REGS mode) */
 
 /* Physical frame types (4-bit type field in 8-byte record per 16 KiB RAM frame) */
 #define GL2_PT_FRAME_ORDINARY		_GL2_PT_U(0)
@@ -157,10 +170,16 @@
 #define GL2_PT_FRAME_GPU_UAT_PT		_GL2_PT_U(8) /* RESERVED: GPU UAT page-table / TTBAT page */
 #define GL2_PT_FRAME_NVMMU_TCB		_GL2_PT_U(9) /* RESERVED: ANS2 NVMMU queue-table (TCB) page */
 
-/* User translation granules for GL2_PT_OP_SWITCH_USER_ROOT (x3) */
+/* User translation granules and flags for GL2_PT_OP_SWITCH_USER_ROOT (x2, x3, x4) */
 #define GL2_PT_GRANULE_16K		_GL2_PT_U(0)
 #define GL2_PT_GRANULE_4K		_GL2_PT_U(1)
 #define GL2_PT_GRANULE_64K		_GL2_PT_U(2)
+#define GL2_PT_SWITCH_ASID_MASK		_GL2_PT_ULL(0xFFFF)
+#define GL2_PT_SWITCH_F_CNP		(_GL2_PT_ULL(1) << 16) /* Set TTBR0_EL1.CnP (x2 flag) */
+#define GL2_PT_SWITCH_F_TCR_MASK	(_GL2_PT_ULL(1) << 17) /* x3=tcr_clear, x4=tcr_set (x2 flag) */
+#define GL2_PT_SWITCH_X2_MASK		(GL2_PT_SWITCH_ASID_MASK | \
+					 GL2_PT_SWITCH_F_CNP | \
+					 GL2_PT_SWITCH_F_TCR_MASK)
 #define GL2_PT_SWITCH_T0SZ_MASK		_GL2_PT_ULL(0x3F)
 #define GL2_PT_SWITCH_GRANULE_SHIFT	_GL2_PT_U(8)
 #define GL2_PT_SWITCH_GRANULE_MASK	(_GL2_PT_ULL(0x3) << 8)
@@ -168,6 +187,22 @@
 #define GL2_PT_SWITCH_CFG_MASK		(GL2_PT_SWITCH_USE_GRANULE | \
 					 GL2_PT_SWITCH_GRANULE_MASK | \
 					 GL2_PT_SWITCH_T0SZ_MASK)
+
+/* Per-CPU diagnostics (GET_STATS / GET_LAST_ERR and RO_VIEW + GL2_PT_DIAG_RO_OFF) */
+#define GL2_PT_DIAG_MAGIC		_GL2_PT_U(0x474c3244) /* "GL2D" */
+#define GL2_PT_DIAG_RO_OFF		_GL2_PT_U(0x4000)     /* Sub-offset inside 64 KiB RO_VIEW */
+#define GL2_PT_DIAG_OP_SLOTS		_GL2_PT_U(32)         /* Opcodes 0x0100..0x011F */
+#define GL2_PT_CPU_SELF			_GL2_PT_ULL(0xFFFFFFFF)
+#define GL2_PT_STAT_TOTAL_CALLS		_GL2_PT_ULL(0)
+#define GL2_PT_STAT_TOTAL_ERRORS	_GL2_PT_ULL(1)
+#define GL2_PT_STAT_F_RESET		(_GL2_PT_ULL(1) << 0)
+#define GL2_PT_ERR_INFO_SUMMARY		_GL2_PT_ULL(0) /* x1 = err32 | op16<<32 | seq16<<48 */
+#define GL2_PT_ERR_INFO_ARG0		_GL2_PT_ULL(1) /* x1 = last_err_arg0 */
+#define GL2_PT_ERR_INFO_ARG1		_GL2_PT_ULL(2) /* x1 = last_err_arg1 */
+#define GL2_PT_ERR_INFO_SEQ		_GL2_PT_ULL(3) /* x1 = last_err_seq (monotonic error count) */
+#define GL2_PT_ERR_INFO_CODE		_GL2_PT_ULL(4) /* x1 = (uint64_t)(int64_t)last_err */
+#define GL2_PT_ERR_INFO_OP		_GL2_PT_ULL(5) /* x1 = last_err_op */
+#define GL2_PT_ERR_F_CLEAR		(_GL2_PT_ULL(1) << 0)
 
 /* GL2_PT_OP_WRITE_RANGE modes (x5[15:8]) and accumulated return bits (x1) */
 #define GL2_PT_RANGE_SET		_GL2_PT_U(0) /* Write first_pte + i * pa_stride */
@@ -272,7 +307,7 @@
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
  *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by active user granule/level when EPD0=0) | EPD0[7]
  *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] |
- *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44]
+ *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44] | TIDCP[63]
  *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | TIDCP[20] | E2H[34]
  *                      MUST_CLR = TGE[27]
  *                      (TACR[21] cleared on purpose for guests on this hardware;
@@ -281,7 +316,7 @@
  *                       exclusively inside GL2_PT_OP_STAGE2_TLBI and GL2_PT_OP_AT_EXEC)
  */
 #define GL2_PT_TCR_MUTABLE_MASK		_GL2_PT_ULL(0x00000000000000BF)
-#define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x000017C8C8002000)
+#define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x800017C8C8002000)
 #define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x0000000400100003)
 #define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x0000000008000000)
 
@@ -385,7 +420,34 @@ struct gl2_pt_boot_info {
 	uint64_t mon_phys_va_base;   /* Lower-half VA mapping ram_base inside mon_ttbr0 */
 	uint64_t mon_ft_va_base;     /* Lower-half VA mapping frame_table_pa inside mon_ttbr0 */
 	uint32_t mon_asid;           /* Reserved 16-bit ASID for mon_ttbr0 (never OS-assigned) */
-	uint32_t reserved0;
+	uint32_t mode;               /* GL2_PT_MODE_OFF / REGS / FULL (0=FULL if ft!=0 else OFF) */
+};
+
+/*
+ * Per-CPU call counters and last-refusal diagnostics published inside the
+ * monitor's RO_VIEW carveout at offset GL2_PT_DIAG_RO_OFF (G:RW, N:RO).
+ * Also readable via GL2_PT_OP_GET_STATS and GL2_PT_OP_GET_LAST_ERR.
+ */
+struct gl2_pt_cpu_diag {
+	uint64_t op_counts[GL2_PT_DIAG_OP_SLOTS]; /* Per-opcode count for 0x0100..0x011F */
+	int64_t last_err;                         /* Last negative GL2_PT_ERR_* (0 if none) */
+	uint64_t last_err_op;                     /* Opcode of last refused call */
+	uint64_t last_err_arg0;                   /* x1 of last refused call */
+	uint64_t last_err_arg1;                   /* x2 of last refused call */
+	uint64_t last_err_seq;                    /* Monotonic refusal count on this CPU */
+	uint64_t total_calls;                     /* Total 0x0100..0x01FF calls on this CPU */
+	uint64_t reserved[2];
+};
+
+struct gl2_pt_diag_view {
+	uint32_t magic;              /* GL2_PT_DIAG_MAGIC ("GL2D") */
+	uint32_t abi_version;        /* GL2_PT_ABI_VERSION */
+	uint32_t mode;               /* GL2_PT_MODE_OFF / REGS / FULL */
+	uint32_t max_cpus;           /* GL2_PT_MAX_CPUS (32) */
+	uint32_t op_slots;           /* GL2_PT_DIAG_OP_SLOTS (32) */
+	uint32_t cpu_stride;         /* sizeof(struct gl2_pt_cpu_diag) (320) */
+	uint64_t reserved[5];        /* Pad header to 64 bytes */
+	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
 };
 
 #endif /* !__ASSEMBLER__ */
