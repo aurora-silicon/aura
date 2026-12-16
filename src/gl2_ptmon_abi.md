@@ -39,6 +39,32 @@ treated as `off` and logged.
 | `aura-ptmon=regs` or `ptmon=regs` | `1` (`REGS`) | `"regs"` | `1` | Register-level bring-up: GXF + SPRR arming, register/KVM/lifecycle ops, structural checks only, no frame table |
 | `aura-ptmon=on`/`full`/`aura-ptmon`, or `ptmon=on`/`full` | `2` (`FULL`) | `"full"` | `0` | Full enforcement: frame table, `ADOPT`, kernel-RO page tables, root/Stage-2 validation, W^X |
 
+### Shared layout and future TPM revisions
+
+The fTPM v1 layout stays fixed across off, fallback, register and full modes.
+Both blobs use the same 336 KiB reservation and stack geometry. Offsets below
+are relative to the base of that reservation. The end is exclusive.
+
+| Range | Owner and use |
+| --- | --- |
+| `0x00000–0x10000` | One resident image, selected at boot |
+| `0x10000–0x12800` | Private fTPM state, including command scratch |
+| `0x12800–0x20000` | Private page-table monitor state |
+| `0x20000–0x24000` | Read-only fTPM view and event log |
+| `0x24000–0x28000` | Monitor diagnostics and reset milestones |
+| `0x28000–0x30000` | 128-byte crash record followed by reserved space |
+| `0x30000–0x34000` | Shared fTPM mailbox |
+| `0x34000–0x54000` | 32 private CPU stacks of 4 KiB each |
+
+The auxiliary frame table and monitor translation tables stay in their own
+reservation. The Linux driver and assembly entry points depend on this layout
+before the first capability query. A larger TPM log, more private state or
+larger CPU stacks that exceed these ranges require a new **layout version**
+advertised in the handoff tree before Linux maps the monitor. Update both
+resident images, the loader and the Linux consumer together. An older client
+must be able to identify an unsupported layout before using v1 offsets.
+Changing the page-table operation version alone cannot signal that change.
+
 ### Bring-up lifecycle (`GL2_PT_MODE_REGS`)
 
 1. **Discovery:** Read `/firmware/gl2-ptmon` (`compatible = "aurora,gl2-ptmon-v1"`,

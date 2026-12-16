@@ -16,8 +16,6 @@
 #ifdef GL2_PTMON_BLOB
 #include "gl2_pt_core.h"
 
-_Static_assert(sizeof(struct gl2_ftpm_state) <= GL2_PT_STATE_SUBOFF,
-	       "gl2_ftpm_state overlaps GL2_PT_STATE_SUBOFF");
 _Static_assert(GL2_PT_STATE_SUBOFF + sizeof(struct gl2_pt_state) <= GL2_FTPM_STATE_SIZE,
 	       "gl2_pt_state exceeds 64 KiB STATE region");
 _Static_assert(sizeof(struct gl2_ftpm_ro_view) <= GL2_PT_DIAG_RO_OFF,

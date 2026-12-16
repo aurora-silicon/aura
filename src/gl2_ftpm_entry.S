@@ -89,9 +89,9 @@ gl2_ftpm_setup:
 	mov	sp, x0
 
 #ifdef GL2_PTMON_BLOB
-	/* Register cpu_id = ((sp - stacks_base) >> 12) - 1 in pt->setup_cpu_mask */
+	/* Register the slot immediately below the stack top in pt->setup_cpu_mask */
 	sub	x12, x0, x10
-	lsr	x12, x12, #12
+	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
 	sub	x12, x12, #1
 	mov	w13, #1
 	lsl	w13, w13, w12
@@ -406,7 +406,7 @@ gl2_ftpm_vectors:
 	mov	x11, sp
 	add	x11, x11, #GL2_FRAME_SIZE
 	sub	x12, x11, x10
-	lsr	x12, x12, #12
+	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
 	sub	x12, x12, #1
 	cmp	x12, #GL2_FTPM_MAX_CPUS
 	b.hs	.Lbc_enter_skip
@@ -494,7 +494,7 @@ gl2_ftpm_vectors:
 	mov	x11, sp
 	add	x11, x11, #GL2_FRAME_SIZE
 	sub	x12, x11, x10
-	lsr	x12, x12, #12
+	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
 	sub	x12, x12, #1
 	cmp	x12, #GL2_FTPM_MAX_CPUS
 	b.hs	.Lbc_exit_skip
@@ -621,7 +621,7 @@ gl2_ftpm_vectors:
 	add	x13, x12, #(GL2_FTPM_CPU_STACK_SIZE - 1)
 	and	x13, x13, #~(GL2_FTPM_CPU_STACK_SIZE - 1)
 	sub	x18, x13, x10
-	lsr	x18, x18, #12
+	lsr	x18, x18, #GL2_FTPM_CPU_STACK_SHIFT
 	sub	x18, x18, #1		/* w18 = cpu_slot (0..31) */
 	sub	x13, x13, #GL2_FRAME_SIZE /* x13 = aligned frame base */
 	ldr	x14, [x13, #8]
@@ -790,7 +790,7 @@ gl2_ftpm_vectors:
 	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
 	add	x10, x19, x10
 	add	x11, x20, #1
-	lsl	x11, x11, #12
+	lsl	x11, x11, #GL2_FTPM_CPU_STACK_SHIFT
 	add	sp, x10, x11
 
 	/* Register cpu_id in pt->setup_cpu_mask */
