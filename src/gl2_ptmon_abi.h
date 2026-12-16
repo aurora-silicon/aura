@@ -156,17 +156,21 @@
 
 /*
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
- *   TCR_EL1 mutable  : T0SZ[5:0] (subject to >= min_t0sz) | EPD0[7]
+ *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by user_root_level when EPD0=0) | EPD0[7]
  *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] |
  *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44]
- *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | FMO[3] | IMO[4] | AMO[5] |
- *                                 TSC[19] | TIDCP[20] | TACR[21] | RW[31] | E2H[34]
- *                      MUST_CLR = DC[12] | TGE[27] | NV[42] | NV1[43] | NV2[45]
+ *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | TIDCP[20] | TACR[21] | E2H[34]
+ *                      MUST_CLR = TGE[27]
+ *                      (NV, NV1, NV2, DC, interrupt routing, TSC, RW are unconstrained)
  */
 #define GL2_PT_TCR_MUTABLE_MASK		_GL2_PT_ULL(0x00000000000000BF)
 #define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x000017C8C8002000)
-#define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x000000048038003B)
-#define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x00002C0008001000)
+#define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x0000000400300003)
+#define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x0000000008000000)
+
+/* Standard monitor-private TTBR0 lower-half VA bases (64 GiB aligned under L0[0]) */
+#define GL2_PT_MON_PHYS_VA_BASE		_GL2_PT_ULL(0x0000200000000000) /* 32 TiB: linear RAM */
+#define GL2_PT_MON_FT_VA_BASE		_GL2_PT_ULL(0x0000400000000000) /* 64 TiB: frame table */
 
 /* Translation table root domains (TTBR0 vs TTBR1) */
 #define GL2_PT_ROOT_USER		_GL2_PT_U(0) /* Lower VA space (TTBR0) */

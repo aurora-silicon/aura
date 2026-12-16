@@ -26,6 +26,9 @@
 #define GL2_PTE_TYPE_TABLE_PAGE		(1ULL << 1)
 #define GL2_PTE_AP_EL0			(1ULL << 6)  /* AP[1] */
 #define GL2_PTE_AP_RO			(1ULL << 7)  /* AP[2] */
+#define GL2_PTE_SH_IS			(3ULL << 8)  /* Inner Shareable */
+#define GL2_PTE_AF			(1ULL << 10) /* Access Flag */
+#define GL2_PTE_NG			(1ULL << 11) /* Non-Global (ASID-tagged) */
 #define GL2_PTE_DBM			(1ULL << 51) /* Hardware Dirty Bit Modifier */
 #define GL2_PTE_CONT			(1ULL << 52) /* Contiguous TLB hint */
 #define GL2_PTE_PXN			(1ULL << 53)
@@ -284,6 +287,7 @@ struct gl2_pt_state {
 	uint32_t park_abort;       /* +0x30: non-zero releases parked CPUs on abort */
 	uint32_t asid_in_ttbr1;    /* +0x34: 1 if OS keeps active ASID in TTBR1_EL1 */
 	uint64_t kernel_root_pa;   /* +0x38: adopted kernel TTBR1 root PA */
+	uint64_t monitor_va_base;  /* +0x40: frozen upper-half monitor CODE VA base */
 	uint32_t armed_cpu_mask;   /* bitmask of CPUs currently armed with GXF lock */
 	uint32_t host_baseline_captured;
 	uint64_t host_tcr_el1;
@@ -333,7 +337,14 @@ static inline uint32_t gl2_pt_sprr_slot(uint64_t pte)
 	       ((pte & GL2_PTE_PXN)    ? 1U : 0U);
 }
 
-/* Boot initialization and setup helpers */
+/* Boot initialization, mon_ttbr0 builder, and setup helpers */
+uint64_t gl2_pt_mon_ttbr0_bytes(uint64_t ram_base, uint64_t ram_size,
+				uint64_t ft_size, bool has_trampoline);
+int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
+			   uint64_t tables_size, uint64_t ram_base,
+			   uint64_t ram_size, uint64_t ft_pa, uint64_t ft_size,
+			   uint64_t phys_va_base, uint64_t ft_va_base,
+			   uint64_t tramp_pa);
 int gl2_pt_init_boot(struct gl2_pt_state *pt, const struct gl2_pt_boot_info *boot);
 int gl2_pt_init_state(struct gl2_pt_state *pt, const struct gl2_pt_boot_info *boot,
 		      uint64_t sprr_perm_el1);
