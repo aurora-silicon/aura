@@ -473,14 +473,19 @@ build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld
+build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
 	$(QUIET)echo "  LD    $@"
-	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o build/gl2_pt_core.o
 
 build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
 	$(QUIET)echo "  BIN   $@"

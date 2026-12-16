@@ -12,6 +12,7 @@
 #include "gl2_ftpm_loader.h"
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_sha256.h"
+#include "gl2_pt_core.h"
 
 #include "adt.h"
 #include "cpu_regs.h"
@@ -22,6 +23,7 @@
 #include "string.h"
 #include "types.h"
 #include "utils.h"
+#include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
 
@@ -319,6 +321,46 @@ static bool read_fdt_u64_prop(const void *fdt, int node, const char *prop, u64 *
 	return false;
 }
 
+/*
+ * Stub: dynamic frame-table reservation for the GL2 page-table monitor.
+ *
+ * The frame table holds one 8-byte record per 16 KiB physical RAM frame
+ * (0.0488% of RAM: 4 MiB on 8 GB, 64 MiB on 128 GB, 256 MiB on 512 GB).
+ * Because it is pure monitor data (SPRR slot 1: G:RW, N:--) and too large for
+ * the CTXR executable window on M4/M5, it must be reserved as a second no-map
+ * carveout in regular RAM outside the CTXR exec window:
+ *   1. Reserve ft_bytes = gl2_pt_frame_table_bytes(ram_size), 16 KiB aligned,
+ *      clear of kernel/initrd/FDT and CTXR exec window.
+ *   2. Zero the frame table and pre-mark monitor-owned frames (Region 0 CODE,
+ *      STATE, STACKS and all of Region 1 frame table) as GL2_PT_FRAME_MONITOR.
+ *   3. Record frame_table_pa and frame_table_size in pt->boot and publish the
+ *      hardware-neutral DT nodes described in src/gl2_ptmon_abi.md
+ *      (/reserved-memory/gl2-ptmon-frame-table@<pa> + /firmware/gl2-ptmon).
+ *   4. Clean the frame table to PoC before handoff.
+ *
+ * Left as a stub until the OS driver maps the second carveout; leaving
+ * frame_table_pa == 0 keeps GL2_PT_FEAT_READY == 0 (discoverable via
+ * GL2_PT_OP_VERSION) while existing fTPM operations continue unchanged.
+ */
+static void gl2_pt_loader_init_stub(struct gl2_pt_state *pt, u64 carveout_pa)
+{
+	u64 ram_base = cur_boot_args.phys_base;
+	u64 ram_size = cur_boot_args.mem_size;
+
+	pt->magic = GL2_PT_STATE_MAGIC;
+	pt->active = 0;
+	pt->layout_set = 0;
+	pt->boot.ram_base = ram_base;
+	pt->boot.ram_size = ram_size;
+	pt->boot.carveout_pa = carveout_pa;
+	pt->boot.carveout_size = GL2_FTPM_TOTAL_SIZE;
+	pt->boot.frame_table_pa = 0;
+	pt->boot.frame_table_size = 0;
+	pt->boot.frame_count = ram_size >> GL2_PT_PAGE_SHIFT;
+	pt->boot.user_root_level = 0;
+	pt->boot.kernel_root_level = 0;
+}
+
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 {
 	if (!cpu_supports_gl2_ftpm())
@@ -387,11 +429,13 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
+	struct gl2_pt_state *pt = (struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
 
 	st->magic = GL2_FTPM_STATE_MAGIC;
 	ro->magic = GL2_FTPM_RO_MAGIC;
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
+	gl2_pt_loader_init_stub(pt, phys);
 
 	gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
 	for (int i = 0; i < 32; i++)

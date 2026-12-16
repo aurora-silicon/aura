@@ -81,11 +81,14 @@ gl2_ftpm_setup:
 
 /*
  * Offset 0x0100: Fixed GL2 opcode switchboard (sole GXF_ENTER_EL1 target).
- *   x0 = opcode (GL2_FTPM_OP_*)
+ *   x0 = opcode (GL2_FTPM_OP_* / GL2_PT_OP_*)
  *   x1 = arg0
  *   x2 = arg1
  *   x3 = arg2
- * Returns int64_t status/length in x0; scrubs scratch registers on gexit.
+ *   x4 = arg3
+ *   x5 = arg4
+ * Returns int64_t status/length in x0 and uint64_t auxiliary value in x1;
+ * scrubs scratch registers x2-x18 on gexit.
  */
 .org GL2_FTPM_ENTRY_OFF
 .globl gl2_ftpm_entry
@@ -109,7 +112,9 @@ gl2_ftpm_entry:
 	movk	x25, #(GL2_FRAME_LIVE & 0xffff)
 	stp	x24, x25, [sp, #-16]!	/* last: the frame is whole from here */
 
-	/* Shift args: (base_va, op, arg0, arg1, arg2) */
+	/* Shift args: (base_va, op, arg0, arg1, arg2, arg3, arg4) */
+	mov	x6, x5
+	mov	x5, x4
 	mov	x4, x3
 	mov	x3, x2
 	mov	x2, x1
@@ -136,8 +141,7 @@ gl2_ftpm_entry:
 	ldp	x27, x28, [sp], #16
 	ldp	x29, x30, [sp], #16
 
-	/* Scrub caller-saved scratch registers before returning to normal EL2 */
-	mov	x1, xzr
+	/* Scrub caller-saved scratch registers (x0=rc, x1=aux returned by dispatch) */
 	mov	x2, xzr
 	mov	x3, xzr
 	mov	x4, xzr
@@ -196,6 +200,7 @@ gl2_ftpm_abort:
 	mov	x0, x9
 	bl	gl2_ftpm_abort_cleanup
 	mov	x0, #-14		/* -EFAULT */
+	mov	x1, xzr
 	b	.Lgl2_return
 
 .Labort_dead:

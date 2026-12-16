@@ -28,6 +28,8 @@
 #define GL2_FTPM_CODE_SIZE	_GL2_U(0x10000)
 #define GL2_FTPM_STATE_OFF	_GL2_U(0x10000)
 #define GL2_FTPM_STATE_SIZE	_GL2_U(0x10000)
+#define GL2_PT_STATE_SUBOFF	_GL2_U(0x02800) /* sub-offset inside STATE for page-table monitor */
+#define GL2_PT_STATE_OFF	_GL2_U(0x12800) /* CODE + STATE_OFF + GL2_PT_STATE_SUBOFF */
 #define GL2_FTPM_RO_OFF		_GL2_U(0x20000)
 #define GL2_FTPM_RO_SIZE	_GL2_U(0x10000)
 #define GL2_FTPM_MBOX_OFF	_GL2_U(0x30000)
@@ -61,7 +63,8 @@
 #define GL2_FTPM_MAX_TPM_BUF	4096U
 #define GL2_FTPM_MAX_SEAL_LEN	1024U
 
-/* Fixed genter opcodes passed in x0 */
+/* Fixed genter opcodes passed in x0 (0x0000..0x00FF reserved for fTPM;
+ * 0x0100..0x01FF reserved for page-table monitor, see gl2_ptmon_abi.h) */
 #define GL2_FTPM_OP_PING	0ULL
 #define GL2_FTPM_OP_SUBMIT_TPM2	1ULL /* x1 = cmd_len */
 #define GL2_FTPM_OP_INFO	2ULL
