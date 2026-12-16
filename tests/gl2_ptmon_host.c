@@ -12,10 +12,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "boot_options.h"
 #include "gl2_pt_core.h"
 #include "gl2_pt_dt.h"
+#include "gl2_pt_insn_scan.h"
 #include "gl2_ptmon_select.h"
 #include "libfdt/libfdt.h"
 
@@ -2699,7 +2701,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	/* Version is v1.7 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010009LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000ALL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -3442,7 +3444,7 @@ static void test_crash_record_panic_entry_and_breadcrumbs(void)
 
 	uint64_t feat = 0, cap = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010009LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x0001000ALL);
 	assert((feat & GL2_PT_FEAT_CRASH_REC) != 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_CRASH_RO_OFF, &cap) == GL2_PT_OK &&
 	       cap == GL2_PT_CRASH_RO_OFF && cap == 0x8000ULL);
@@ -3728,7 +3730,7 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 static void test_secondary_reset_diag_v18(void)
 {
 	/* ABI v1.8 diag layout preserves all v1.4..v1.7 offsets and appends cpu_reset[32]. */
-	assert(GL2_PT_ABI_VERSION == 0x00010009ULL);
+	assert(GL2_PT_ABI_VERSION == 0x0001000AULL);
 	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
 	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
@@ -4854,6 +4856,199 @@ static void test_sleep_abort_pre_sleep_wake_and_s2_tlbi_vtcr(void)
 	env_destroy(&env);
 }
 
+static void test_insn_scanner_policy_and_approve_exec(void)
+{
+	size_t nrules = 0;
+	const struct gl2_pt_insn_rule *rules = gl2_pt_insn_policy_rules(&nrules);
+	size_t forbid_cnt = 0, report_cnt = 0;
+
+	assert(rules != NULL && nrules == 55U);
+
+	/* 1. Every rule passes invariant checks and matches all 32 Rt values */
+	for (size_t i = 0; i < nrules; i++) {
+		const struct gl2_pt_insn_rule *r = &rules[i];
+
+		assert((r->value & ~r->mask) == 0U);
+		assert((r->flags & GL2_PT_INSN_RULE_ANY) != 0U);
+		assert((r->flags & ~GL2_PT_INSN_RULE_ANY) == 0U);
+		assert((r->mask & GL2_PT_INSN_FAST_MASK) == GL2_PT_INSN_FAST_MASK);
+		assert((r->value & GL2_PT_INSN_FAST_MASK) == GL2_PT_INSN_FAST_VALUE);
+
+		if (r->flags & GL2_PT_INSN_RULE_FORBID)
+			forbid_cnt++;
+		if (r->flags & GL2_PT_INSN_RULE_REPORT)
+			report_cnt++;
+
+		for (uint32_t rt = 0; rt < 32U; rt++) {
+			uint32_t insn = r->value | rt;
+			const struct gl2_pt_insn_rule *m =
+				gl2_pt_insn_match(insn, GL2_PT_INSN_RULE_ANY);
+
+			assert(m == r);
+		}
+	}
+	assert(forbid_cnt == 44U && report_cnt == 11U);
+
+	/* 2. Exact FORBID vs REPORT split (matching Apple GL2/SPRR policy) */
+	uint32_t sprr_user = GL2_PT_ENC_MSR(3, 6, 15, 1, 5) | 1U;
+	uint32_t sprr_umask0 = GL2_PT_ENC_MSR(3, 6, 15, 3, 0) | 2U;
+	uint32_t vbar_el1 = GL2_PT_ENC_MSR(3, 0, 12, 0, 0) | 3U;
+	uint32_t vbar_el2 = GL2_PT_ENC_MSR(3, 4, 12, 0, 0) | 4U;
+	uint32_t gxf_enter = GL2_PT_ENC_MSR(3, 6, 15, 8, 1) | 5U;
+	uint32_t gxf_cfg = GL2_PT_ENC_MSR(3, 6, 15, 1, 2) | 6U;
+	uint32_t dc_isw = GL2_PT_ENC_SYS(0, 7, 6, 2) | 7U;
+	uint32_t msrr_ttbr0 = GL2_PT_ENC_MSRR(3, 0, 2, 0, 0) | 8U;
+
+	assert(gl2_pt_insn_match(sprr_user, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_APPLE_SPRR_USER);
+	assert(gl2_pt_insn_match(sprr_umask0, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_APPLE_SPRR_UMASK0);
+	assert(gl2_pt_insn_match(vbar_el1, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_VBAR_EL1);
+	assert(gl2_pt_insn_match(vbar_el2, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_VBAR_EL2);
+	assert(gl2_pt_insn_match(gxf_enter, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_APPLE_GXF_ENTER);
+	assert(gl2_pt_insn_match(gxf_cfg, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_APPLE_GXF_CONFIG);
+	assert(gl2_pt_insn_match(dc_isw, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_DC_ISW);
+	assert(gl2_pt_insn_match(msrr_ttbr0, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_MSRR_TTBR0_EL1);
+
+	/* Hardware-blocked/locked instructions must be REPORT, not FORBID */
+	static const uint32_t report_insns[] = {
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 0) | 0U, /* SYS_APPLE_SPRR_CONFIG */
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 6) | 1U, /* SYS_APPLE_SPRR_KERNEL */
+		GL2_PT_ENC_MSR(3, 0,  2, 0, 0) | 2U, /* TTBR0_EL1 */
+		GL2_PT_ENC_MSR(3, 0,  2, 0, 1) | 3U, /* TTBR1_EL1 */
+		GL2_PT_ENC_MSR(3, 0,  2, 0, 2) | 4U, /* TCR_EL1 */
+		GL2_PT_ENC_MSR(3, 0,  1, 0, 0) | 5U, /* SCTLR_EL1 */
+		GL2_PT_ENC_MSR(3, 0, 10, 2, 0) | 6U, /* MAIR_EL1 */
+		GL2_PT_ENC_MSR(3, 4,  2, 1, 0) | 7U, /* VTTBR_EL2 */
+		GL2_PT_ENC_MSR(3, 4,  2, 1, 2) | 8U, /* VTCR_EL2 */
+		GL2_PT_ENC_MSR(3, 4,  1, 1, 0) | 9U, /* HCR_EL2 */
+		GL2_PT_ENC_MSR(3, 4,  1, 2, 2) | 10U,/* HCRX_EL2 */
+	};
+
+	for (size_t i = 0; i < sizeof(report_insns) / sizeof(report_insns[0]); i++) {
+		assert(gl2_pt_insn_match(report_insns[i], GL2_PT_INSN_RULE_FORBID) == NULL);
+		assert(gl2_pt_insn_match(report_insns[i], GL2_PT_INSN_RULE_REPORT) != NULL);
+	}
+
+	/* 3. Near-misses: genter, MRS/MRRS reads, _EL12 guest bank, DC CISW/IVAC, ALU/NOP */
+	static const uint32_t allowed_insns[] = {
+		0x00201420U,                                  /* genter #0 */
+		0xD503201FU,                                  /* nop */
+		0xD65F03C0U,                                  /* ret */
+		0x91000000U,                                  /* add x0, x0, #0 */
+		/* MRS reads (bit 21 = 1) of Apple SPRR/GXF and VHE sysregs */
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 0) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 2) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 5) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 6) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 6, 15, 3, 0) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 6, 15, 8, 1) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 0, 12, 0, 0) | (1U << 21),
+		GL2_PT_ENC_MSR(3, 4, 12, 0, 0) | (1U << 21),
+		GL2_PT_ENC_MSRR(3, 0, 2, 0, 0) | (1U << 21),  /* MRRS TTBR0_EL1 */
+		/* Adjacent CRm/op2 encodings */
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 1),
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 3),
+		GL2_PT_ENC_MSR(3, 6, 15, 1, 4),
+		GL2_PT_ENC_MSR(3, 6, 15, 8, 3),
+		/* _EL12 guest bank aliases (op1 = 5) */
+		GL2_PT_ENC_MSR(3, 5,  2, 0, 0),
+		GL2_PT_ENC_MSR(3, 5,  1, 0, 0),
+		GL2_PT_ENC_MSR(3, 5, 12, 0, 0),
+		/* Safe DC ops (DC CISW, DC CSW, DC CIVAC, DC IVAC, DC CVAU) */
+		GL2_PT_ENC_SYS(0, 7, 14, 2),                  /* DC CISW */
+		GL2_PT_ENC_SYS(0, 7, 10, 2),                  /* DC CSW */
+		GL2_PT_ENC_SYS(3, 7, 14, 1),                  /* DC CIVAC */
+		GL2_PT_ENC_SYS(0, 7,  6, 1),                  /* DC IVAC */
+		GL2_PT_ENC_SYS(3, 7, 11, 1),                  /* DC CVAU */
+	};
+
+	for (size_t i = 0; i < sizeof(allowed_insns) / sizeof(allowed_insns[0]); i++)
+		assert(gl2_pt_insn_match(allowed_insns[i], GL2_PT_INSN_RULE_ANY) == NULL);
+
+	/* 4. Unaligned straddling bytes (offsets 1..3) do not falsely trigger */
+	uint8_t straddle[12];
+
+	memset(straddle, 0, sizeof(straddle));
+	for (size_t shift = 1; shift <= 3U; shift++) {
+		memset(straddle, 0, sizeof(straddle));
+		straddle[shift + 0] = (uint8_t)(vbar_el1 & 0xFFU);
+		straddle[shift + 1] = (uint8_t)((vbar_el1 >> 8) & 0xFFU);
+		straddle[shift + 2] = (uint8_t)((vbar_el1 >> 16) & 0xFFU);
+		straddle[shift + 3] = (uint8_t)((vbar_el1 >> 24) & 0xFFU);
+		assert(!gl2_pt_insn_scan_buf(straddle, sizeof(straddle),
+					     GL2_PT_INSN_RULE_FORBID, NULL));
+	}
+	/* Trailing <4 bytes ignored */
+	uint8_t tail_only[7];
+
+	memset(tail_only, 0, sizeof(tail_only));
+	tail_only[4] = (uint8_t)(vbar_el1 & 0xFFU);
+	tail_only[5] = (uint8_t)((vbar_el1 >> 8) & 0xFFU);
+	tail_only[6] = (uint8_t)((vbar_el1 >> 16) & 0xFFU);
+	assert(!gl2_pt_insn_scan_buf(tail_only, sizeof(tail_only),
+				     GL2_PT_INSN_RULE_FORBID, NULL));
+
+	/* 5. 16 KiB frame boundary (offset 0 and last word offset 16380) + APPROVE_EXEC */
+	struct test_env env;
+	uint64_t aux = 0;
+
+	env_init(&env);
+
+	uint64_t feat = 0;
+
+	assert(gl2_pt_version(&env.pt, 0, &feat) == (int64_t)GL2_PT_ABI_VERSION);
+	assert((feat & GL2_PT_FEAT_EXEC_APPROVE) != 0);
+
+	uint64_t pfn_base = 1200;
+	uint32_t *p0 = (uint32_t *)pfn_va(&env, pfn_base);
+	uint32_t *p1 = (uint32_t *)pfn_va(&env, pfn_base + 1);
+	uint32_t *p2 = (uint32_t *)pfn_va(&env, pfn_base + 2);
+
+	/* Fill 3 pages with valid code + REPORT instructions + genter */
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++) {
+		p0[i] = 0xD503201FU; /* nop */
+		p1[i] = 0xD503201FU;
+		p2[i] = 0xD503201FU;
+	}
+	p0[0] = 0x00201420U;                   /* genter #0 */
+	p0[1] = report_insns[2];               /* msr ttbr0_el1 (REPORT only) */
+	p1[4095] = report_insns[9];            /* msr hcr_el2 at last word (REPORT only) */
+
+	/* Forbidden word at the very last 4-byte slot of page 2 (offset 16380) */
+	p2[4095] = vbar_el1;
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_base), 3, 0,
+				   gl2_pt_scan_exec_page, NULL, &aux) == GL2_PT_ERR_ACCES);
+	assert(aux == 2ULL);
+	for (uint32_t i = 0; i < 3U; i++)
+		assert(gl2_fr_type(env.frames[pfn_base + i]) == GL2_PT_FRAME_ORDINARY);
+
+	/* Forbidden word at offset 0 of page 0 (e.g. embedded literal matching DC ISW) */
+	p2[4095] = 0xD503201FU;
+	p0[0] = dc_isw;
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_base), 3, 0,
+				   gl2_pt_scan_exec_page, NULL, &aux) == GL2_PT_ERR_ACCES);
+	assert(aux == 0ULL);
+
+	/* Clean all 3 pages -> APPROVE_EXEC promotes all 3 to KERNEL_EXEC */
+	p0[0] = 0x00201420U;
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_base), 3, 0,
+				   gl2_pt_scan_exec_page, NULL, &aux) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 3U; i++)
+		assert(gl2_fr_type(env.frames[pfn_base + i]) == GL2_PT_FRAME_KERNEL_EXEC);
+
+	/* Host scan cost measurement (1000 x 16 KiB frames) */
+	struct timespec ts0, ts1;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts0);
+	for (int iter = 0; iter < 1000; iter++)
+		assert(gl2_pt_scan_exec_page(pfn_pa(pfn_base), p0, NULL) == GL2_PT_OK);
+	clock_gettime(CLOCK_MONOTONIC, &ts1);
+	double ns_per_page = ((double)(ts1.tv_sec - ts0.tv_sec) * 1e9 +
+			      (double)(ts1.tv_nsec - ts0.tv_nsec)) / 1000.0;
+	printf("INFO: gl2_pt_scan_exec_page host cost: %.1f ns / 16 KiB frame (4096 words)\n",
+	       ns_per_page);
+
+	env_destroy(&env);
+}
 
 int main(void)
 {
@@ -4888,6 +5083,7 @@ int main(void)
 	test_set_tcr_granule_confusion_refused();
 	test_prepare_sleep_disables_walks_before_unpin();
 	test_sleep_abort_pre_sleep_wake_and_s2_tlbi_vtcr();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.9)\n");
+	test_insn_scanner_policy_and_approve_exec();
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.10)\n");
 	return 0;
 }

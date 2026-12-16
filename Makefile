@@ -517,12 +517,17 @@ build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_ptmon_abi.h
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h
+build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_pt_insn_scan.o: src/gl2_pt_insn_scan.c src/gl2_pt_insn_scan.h src/gl2_ptmon_abi.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
@@ -532,9 +537,9 @@ build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_ab
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(CFLAGS) -Oz -DGL2_PT_LOADER -o $@ $<
 
-build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
+build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o src/gl2_ftpm.ld
 	$(QUIET)echo "  LD    $@"
-	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o
 
 build/gl2_ptmon_blob.bin: build/gl2_ptmon_blob.elf
 	$(QUIET)echo "  BIN   $@"

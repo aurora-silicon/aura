@@ -15,6 +15,7 @@
 #include "gl2_ftpm_ak.h"
 #ifdef GL2_PTMON_BLOB
 #include "gl2_pt_core.h"
+#include "gl2_pt_insn_scan.h"
 
 _Static_assert(GL2_PT_STATE_SUBOFF + sizeof(struct gl2_pt_state) <= GL2_FTPM_STATE_SIZE,
 	       "gl2_pt_state exceeds 64 KiB STATE region");
@@ -1214,18 +1215,6 @@ struct gl2_dispatch_ret {
 	uint64_t val;
 };
 
-/*
- * Placeholder hook for the kernel-executable instruction scanner (implemented
- * separately). Fails closed (-ENOSYS) until the scanner is wired in.
- */
-static int gl2_pt_scan_exec_page_stub(uint64_t pa, const void *page_va, void *opaque)
-{
-	(void)pa;
-	(void)page_va;
-	(void)opaque;
-	return GL2_PT_ERR_NOSYS;
-}
-
 static inline bool ftpm_sprr_el1_locked(void)
 {
 	/* EN (bit 0) | LOCK_CONFIG (bit 2) | LOCK_KERNEL_PERM (bit 5) */
@@ -1323,7 +1312,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 
 	switch (op) {
 	case GL2_PT_OP_VERSION: {
-		uint64_t hw_feat = (ftpm_sprr_el1_locked() ? GL2_PT_FEAT_LOCKED_EL1 : 0ULL) |
+		uint64_t hw_feat = GL2_PT_FEAT_EXEC_APPROVE |
+				   (ftpm_sprr_el1_locked() ? GL2_PT_FEAT_LOCKED_EL1 : 0ULL) |
 				   (ftpm_sprr_el0_locked() ? GL2_PT_FEAT_LOCKED_EL0 : 0ULL);
 
 		res.rc = gl2_pt_version(pt, hw_feat, &res.val);
@@ -1416,7 +1406,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			break;
 		case GL2_PT_OP_APPROVE_EXEC:
 			res.rc = gl2_pt_approve_exec(pt, cpu_id, arg0, arg1, arg2,
-						     gl2_pt_scan_exec_page_stub, NULL, &res.val);
+						     gl2_pt_scan_exec_page, NULL, &res.val);
 			break;
 		case GL2_PT_OP_WRITE_RANGE:
 			res.rc = gl2_pt_write_range(pt, cpu_id, arg0, arg1, arg2, arg3,

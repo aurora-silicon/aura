@@ -1368,13 +1368,15 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   issues `TLBI ALLE2IS + ALLE1IS`, scans every 16 KiB frame via monitor
   `TTBR0`, and commits `GL2_PT_FRAME_KERNEL_EXEC` all-or-nothing.
 * **Built-in instruction scanner semantics (`APPROVE_EXEC`, `ADOPT`, `PATCH_EXEC`):**
-  * **Rule policy (50 rules total: 39 enforced `FORBID`, 11 non-blocking `REPORT`):**
+  * **Rule policy (55 rules total: 44 enforced `FORBID`, 11 non-blocking `REPORT`):**
     * Matches the Apple Silicon GL2/SPRR + architectural EL2 VHE policy table
-      with a coarse pre-filter `(word & 0xFFA00000) == 0xD5000000` (system
-      instructions `MSR`, `MSRR`, and `SYS`, with `Rt[4:0]` masked out so writes
-      from any register match; `MRS` reads, `genter`, `_EL12` guest banks, and
-      all non-system instructions pass in a single mask/compare).
-    * **Enforced (`FORBID`, 39 rules -> rejected with `-EACCES`):**
+      with a coarse pre-filter `(word & 0xFFA80000) == 0xD5080000` (system
+      instructions `MSR`/`MSRR` with `op0=3` and `SYS` with `op0=1`, with
+      `Rt[4:0]` masked out so writes from any register match; `NOP`/`BTI`/
+      `PACIASP`/`DSB`/`ISB`/`MSR DAIF*` (`op0=0`), `MRS`/`MRRS` reads,
+      `genter`, `_EL12` guest banks, and all non-system instructions pass in a
+      single mask/compare).
+    * **Enforced (`FORBID`, 44 rules -> rejected with `-EACCES`):**
       * Unblocked / security-critical writes: `SYS_APPLE_SPRR_USER` (3,6,15,1,5),
         `SYS_APPLE_SPRR_UMASK0` (3,6,15,3,0), `VBAR_EL1` (3,0,12,0,0),
         `VBAR_EL2` (3,4,12,0,0).
@@ -1410,11 +1412,12 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
     16 KiB frame boundary, so each 16 KiB frame is validated completely and
     independently.
   * **Scan cost per 16 KiB frame:** One linear pass over 4096 `uint32_t` words
-    with a single `(word & 0xFFA00000) == 0xD5000000` branch on the fast path
-    (only matching ~0.2% of words in typical A64 code, which then check the
-    39 `FORBID` rules). At 16 KiB per frame this touches 256 cache lines (L1/L2
-    hit ~4–6 µs on Apple M4/M5 at ~3–4 GHz; ~10–15 µs cold from DRAM, and
-    ~1–3 µs measured on the x86_64 host test harness).
+    with a single `(word & 0xFFA80000) == 0xD5080000` branch on the fast path
+    (skipping `NOP`/`BTI`/`PACIASP`/`DSB`/`ISB`/`MRS` and non-system
+    instructions in one mask/compare; only `MSR(op0=3)`/`MSRR`/`SYS` hits
+    check the 44 `FORBID` rules). At 16 KiB per frame this touches 256 cache
+    lines (L1/L2 hit ~2–4 µs on Apple M4/M5 at ~3–4 GHz; ~8–12 µs cold from
+    DRAM).
 
 ### `0x010B` — `GL2_PT_OP_PARK`
 * **Arguments:** none (`x1..x5 = 0`)
