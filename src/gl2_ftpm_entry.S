@@ -89,11 +89,20 @@ gl2_ftpm_setup:
 	add	x10, x9, #GL2_FTPM_ENTRY_OFF
 	msr	s3_6_c15_c8_1, x10	/* GXF_ENTER_EL1 */
 
-	/* Optionally lock SPRR_CONFIG + KERNEL_PERM while keeping USER_PERM unlocked */
+	/*
+	 * Optionally lock SPRR_CONFIG:
+	 *   x1 == 0: unlocked
+	 *   x1 == 1: LOCK_CONFIG (bit 2) | LOCK_KERNEL_PERM (bit 5) [fTPM compat]
+	 *   x1 >= 2: LOCK_CONFIG (bit 2) | LOCK_USER_PERM (bit 4) | LOCK_KERNEL_PERM (bit 5)
+	 */
 	cbz	x1, 1f
 	mrs	x10, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
-	orr	x10, x10, #0x2		/* LOCK_CONFIG (bit 1) */
+	orr	x10, x10, #0x4		/* LOCK_CONFIG (bit 2, sticky) */
 	orr	x10, x10, #0x20		/* LOCK_KERNEL_PERM (bit 5) */
+	cmp	x1, #2
+	b.lo	2f
+	orr	x10, x10, #0x10		/* LOCK_USER_PERM (bit 4) */
+2:
 	msr	s3_6_c15_c1_0, x10
 1:
 	isb

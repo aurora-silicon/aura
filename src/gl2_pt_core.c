@@ -122,6 +122,41 @@ static inline void gl2_pt_write_hcr(struct gl2_pt_state *pt, uint64_t hcr)
 #endif
 }
 
+static inline bool gl2_pt_hw_has_hcx(void)
+{
+#ifdef GL2_PT_HOST
+	return true;
+#else
+	uint64_t mmfr1;
+
+	__asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+	return ((mmfr1 >> 40) & 0xFULL) != 0;
+#endif
+}
+
+static inline void gl2_pt_write_hcrx(struct gl2_pt_state *pt, uint64_t hcrx)
+{
+#ifdef GL2_PT_HOST
+	if (pt->host_ops && pt->host_ops->write_hcrx)
+		pt->host_ops->write_hcrx(hcrx, pt->host_opaque);
+#else
+	(void)pt;
+	if (gl2_pt_hw_has_hcx())
+		__asm__ volatile("msr s3_4_c1_c2_2, %0\n\tisb\n\t" :: "r"(hcrx) : "memory");
+#endif
+}
+
+static inline void gl2_pt_write_sprr_el0(struct gl2_pt_state *pt, uint64_t val)
+{
+#ifdef GL2_PT_HOST
+	if (pt->host_ops && pt->host_ops->write_sprr_el0)
+		pt->host_ops->write_sprr_el0(val, pt->host_opaque);
+#else
+	(void)pt;
+	__asm__ volatile("msr s3_6_c15_c1_5, %0\n\tisb\n\t" :: "r"(val) : "memory");
+#endif
+}
+
 static inline void gl2_pt_write_vttbr(struct gl2_pt_state *pt, uint64_t vttbr)
 {
 #ifdef GL2_PT_HOST
@@ -1001,6 +1036,8 @@ static void gl2_pt_release_entry(struct gl2_pt_state *pt, uint32_t table_type,
 
 /* --- Boot & state initialization helpers --- */
 
+#if defined(GL2_PT_HOST) || defined(GL2_PT_LOADER)
+
 #define GL2_MON_L1_SPAN			(1ULL << 36) /* 64 GiB per L1 entry */
 
 uint64_t gl2_pt_mon_ttbr0_bytes(uint64_t ram_base, uint64_t ram_size,
@@ -1239,6 +1276,8 @@ int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
 	return GL2_PT_OK;
 }
 
+#endif /* GL2_PT_HOST || GL2_PT_LOADER */
+
 int gl2_pt_init_boot(struct gl2_pt_state *pt, const struct gl2_pt_boot_info *boot)
 {
 	if (!pt || !boot)
@@ -1452,9 +1491,11 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 	uint64_t feat = GL2_PT_FEAT_L2_BLOCKS | GL2_PT_FEAT_BATCH | GL2_PT_FEAT_XCHG |
 			GL2_PT_FEAT_EXEC_REVOKE | GL2_PT_FEAT_PARK |
 			GL2_PT_FEAT_ARM_GXF | GL2_PT_FEAT_REG_OPS | GL2_PT_FEAT_STAGE2 |
-			GL2_PT_FEAT_CPU_LIFECYCLE;
+			GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX;
 
-	feat |= (hw_features & (GL2_PT_FEAT_EXEC_APPROVE | GL2_PT_FEAT_LOCKED_EL1));
+	feat |= (hw_features & (GL2_PT_FEAT_EXEC_APPROVE |
+				GL2_PT_FEAT_LOCKED_EL1 |
+				GL2_PT_FEAT_LOCKED_EL0));
 	if (gl2_pt_boot_ready(pt)) {
 		feat |= GL2_PT_FEAT_READY;
 		if (pt->mon_ttbr0 != 0)
@@ -2751,7 +2792,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_INVAL;
 	if (!cur_regs)
 		return GL2_PT_ERR_INVAL;
-	if (!cur_regs->sprr_el1_locked)
+	if (!cur_regs->sprr_el1_locked || !cur_regs->sprr_el0_locked)
 		return GL2_PT_ERR_PERM;
 	if (pt->kernel_root_pa == 0)
 		return GL2_PT_ERR_IO;
@@ -2777,6 +2818,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	/* Verify core architectural invariants on the calling CPU */
 	if (cur_regs->sprr_perm_el1 != pt->sprr_perm_el1 ||
+	    (cur_regs->sprr_perm_el0 & GL2_SPRR_EL0_KERNEL_SLOTS_MASK) != 0 ||
 	    (cur_regs->ttbr1_el1 & GL2_PTE_OA_MASK) != pt->kernel_root_pa ||
 	    !(cur_regs->sctlr_el1 & GL2_SCTLR_M) ||
 	    !(cur_regs->hcr_el2 & GL2_HCR_E2H) ||
@@ -2816,6 +2858,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (has_baseline) {
 		if (cur_regs->mair_el1 != pt->host_mair_el1 ||
 		    cur_regs->hcr_el2 != pt->host_hcr_el2 ||
+		    cur_regs->hcrx_el2 != pt->host_hcrx_el2 ||
 		    ((tcr ^ pt->host_tcr_el1) & ~pt->tcr_mutable_mask) != 0 ||
 		    ((cur_regs->sctlr_el1 ^ pt->host_sctlr_el1) & ~pt->sctlr_mutable_mask) != 0) {
 			gl2_pt_adopt_lock_release(pt);
@@ -2841,6 +2884,8 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		pt->host_sctlr_el1 = cur_regs->sctlr_el1;
 		pt->host_mair_el1 = cur_regs->mair_el1;
 		pt->host_hcr_el2 = cur_regs->hcr_el2;
+		pt->host_hcrx_el2 = cur_regs->hcrx_el2;
+		pt->host_sprr_perm_el0 = cur_regs->sprr_perm_el0;
 		__atomic_store_n(&pt->host_baseline_captured, 1U, __ATOMIC_RELEASE);
 	}
 
@@ -3031,7 +3076,8 @@ int64_t gl2_pt_set_stage2(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t s2_root_pa, uint64_t vttbr_meta,
-			       uint64_t vtcr_el2, uint64_t guest_hcr_el2)
+			       uint64_t vtcr_el2, uint64_t guest_hcr_el2,
+			       uint64_t guest_hcrx_el2)
 {
 	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
 
@@ -3044,6 +3090,8 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
 	if (s2_root_pa == 0 || (vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
+		return GL2_PT_ERR_INVAL;
+	if (!gl2_pt_hw_has_hcx() && guest_hcrx_el2 != 0)
 		return GL2_PT_ERR_INVAL;
 
 	uint32_t req_level = 0;
@@ -3064,6 +3112,7 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	gl2_pt_write_vtcr(pt, vtcr_el2);
 	gl2_pt_write_vttbr(pt, new_vttbr);
+	gl2_pt_write_hcrx(pt, guest_hcrx_el2);
 	gl2_pt_write_hcr(pt, guest_hcr_el2);
 	cpu->active_s2_root_pa = s2_root_pa;
 	cpu->in_guest_ctx = 1U;
@@ -3087,6 +3136,7 @@ int64_t gl2_pt_leave_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if ((leave_flags & ~GL2_PT_LEAVE_UNPIN_S2) != 0)
 		return GL2_PT_ERR_INVAL;
 
+	gl2_pt_write_hcrx(pt, pt->host_hcrx_el2);
 	gl2_pt_write_hcr(pt, pt->host_hcr_el2);
 	cpu->in_guest_ctx = 0;
 
@@ -3384,6 +3434,30 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (req_out)
 		*req_out = req;
 	gl2_pt_adopt_lock_release(pt);
+	return GL2_PT_OK;
+}
+
+int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
+			     uint64_t sprr_perm_el0)
+{
+	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
+
+	if (!pt || !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_IO;
+	if (!cpu)
+		return GL2_PT_ERR_INVAL;
+	if (!gl2_pt_cpu_state_is_armed(__atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE)))
+		return GL2_PT_ERR_PERM;
+
+	/*
+	 * All AP[1]==0 (kernel-only) slots 0..3 and 8..11 MUST remain 0
+	 * (EL0:---) so neither EL0 nor EL2 LDTR/STTR can access MONITOR,
+	 * PT, S2_PT, or KERNEL_EXEC frames.
+	 */
+	if ((sprr_perm_el0 & GL2_SPRR_EL0_KERNEL_SLOTS_MASK) != 0)
+		return GL2_PT_ERR_ACCES;
+
+	gl2_pt_write_sprr_el0(pt, sprr_perm_el0);
 	return GL2_PT_OK;
 }
 

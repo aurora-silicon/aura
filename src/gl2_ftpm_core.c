@@ -123,6 +123,14 @@ static inline uint64_t ftpm_sprr_config(void)
 	return v;
 }
 
+static inline uint64_t ftpm_sprr_perm_el0(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, s3_6_c15_c1_5" : "=r"(v));
+	return v;
+}
+
 static inline uint64_t ftpm_sprr_perm_el1(void)
 {
 	uint64_t v;
@@ -136,6 +144,16 @@ static inline uint64_t ftpm_hcr_el2(void)
 	uint64_t v;
 
 	asm volatile("mrs %0, hcr_el2" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_hcrx_el2(void)
+{
+	uint64_t mmfr1, v = 0;
+
+	asm volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+	if (((mmfr1 >> 40) & 0xFULL) != 0)
+		asm volatile("mrs %0, s3_4_c1_c2_2" : "=r"(v));
 	return v;
 }
 
@@ -923,8 +941,16 @@ static int gl2_pt_scan_exec_page_stub(uint64_t pa, const void *page_va, void *op
 
 static inline bool ftpm_sprr_el1_locked(void)
 {
-	/* EN (bit 0) | LOCK_CONFIG (bit 1) | LOCK_KERNEL_PERM (bit 5) */
-	return (ftpm_sprr_config() & 0x23ULL) == 0x23ULL;
+	/* EN (bit 0) | LOCK_CONFIG (bit 2) | LOCK_KERNEL_PERM (bit 5) */
+	return (ftpm_sprr_config() & GL2_SPRR_CONFIG_EL1_LOCK_MASK) ==
+	       GL2_SPRR_CONFIG_EL1_LOCK_MASK;
+}
+
+static inline bool ftpm_sprr_el0_locked(void)
+{
+	/* EN (bit 0) | LOCK_CONFIG (bit 2) | LOCK_USER_PERM (bit 4) | LOCK_KERNEL_PERM (bit 5) */
+	return (ftpm_sprr_config() & GL2_SPRR_CONFIG_ALL_LOCK_MASK) ==
+	       GL2_SPRR_CONFIG_ALL_LOCK_MASK;
 }
 
 static inline bool ftpm_vhe_enabled(void)
@@ -1074,7 +1100,8 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 
 	/* Page-table monitor service (opcode range 0x0100..0x01FF) */
 	case GL2_PT_OP_VERSION: {
-		uint64_t hw_feat = ftpm_sprr_el1_locked() ? GL2_PT_FEAT_LOCKED_EL1 : 0ULL;
+		uint64_t hw_feat = (ftpm_sprr_el1_locked() ? GL2_PT_FEAT_LOCKED_EL1 : 0ULL) |
+				   (ftpm_sprr_el0_locked() ? GL2_PT_FEAT_LOCKED_EL0 : 0ULL);
 
 		res.rc = gl2_pt_version(pt, hw_feat, &res.val);
 		return res;
@@ -1219,11 +1246,13 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 			.sctlr_el1 = ftpm_sctlr_el1(),
 			.mair_el1 = ftpm_mair_el1(),
 			.hcr_el2 = ftpm_hcr_el2(),
+			.hcrx_el2 = ftpm_hcrx_el2(),
 			.ttbr0_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[0] : ftpm_ttbr0_el1(),
 			.ttbr1_el1 = ftpm_ttbr1_el1(),
 			.sprr_perm_el1 = ftpm_sprr_perm_el1(),
+			.sprr_perm_el0 = ftpm_sprr_perm_el0(),
 			.sprr_el1_locked = ftpm_sprr_el1_locked() ? 1U : 0U,
-			.reserved0 = 0U,
+			.sprr_el0_locked = ftpm_sprr_el0_locked() ? 1U : 0U,
 		};
 		res.rc = gl2_pt_arm_cpu(pt, ftpm_cpu_id(base), arg0, &cur_regs,
 					ftpm_arm_gxf_hw, (void *)base);
@@ -1320,11 +1349,7 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 			res.rc = GL2_PT_ERR_NOSYS;
 			return res;
 		}
-		if (arg4 != 0) {
-			res.rc = GL2_PT_ERR_INVAL;
-			return res;
-		}
-		res.rc = gl2_pt_enter_guest_ctx(pt, ftpm_cpu_id(base), arg0, arg1, arg2, arg3);
+		res.rc = gl2_pt_enter_guest_ctx(pt, ftpm_cpu_id(base), arg0, arg1, arg2, arg3, arg4);
 		return res;
 
 	case GL2_PT_OP_LEAVE_GUEST_CTX:
@@ -1390,6 +1415,22 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 	case GL2_PT_OP_DEV_TLBI:
 	case GL2_PT_OP_DEV_TLBI_BATCH:
 		res.rc = GL2_PT_ERR_NOSYS;
+		return res;
+
+	case GL2_PT_OP_SET_USER_PERM:
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			return res;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			return res;
+		}
+		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0) {
+			res.rc = GL2_PT_ERR_INVAL;
+			return res;
+		}
+		res.rc = gl2_pt_set_user_perm(pt, ftpm_cpu_id(base), arg0);
 		return res;
 
 	default:

@@ -213,11 +213,13 @@ struct gl2_pt_arm_regs {
 	uint64_t sctlr_el1;
 	uint64_t mair_el1;
 	uint64_t hcr_el2;
+	uint64_t hcrx_el2;
 	uint64_t ttbr0_el1;
 	uint64_t ttbr1_el1;
 	uint64_t sprr_perm_el1;
+	uint64_t sprr_perm_el0;
 	uint32_t sprr_el1_locked;
-	uint32_t reserved0;
+	uint32_t sprr_el0_locked;
 };
 
 #ifdef GL2_PT_HOST
@@ -229,8 +231,10 @@ struct gl2_pt_host_ops {
 	void (*write_sctlr)(uint64_t sctlr, void *opaque);
 	void (*write_mair)(uint64_t mair, void *opaque);
 	void (*write_hcr)(uint64_t hcr, void *opaque);
+	void (*write_hcrx)(uint64_t hcrx, void *opaque);
 	void (*write_vttbr)(uint64_t vttbr, void *opaque);
 	void (*write_vtcr)(uint64_t vtcr, void *opaque);
+	void (*write_sprr_el0)(uint64_t sprr_perm_el0, void *opaque);
 	void (*s2_tlbi)(uint64_t vttbr, uint64_t tlbi_op,
 			uint64_t arg0, uint64_t arg1, void *opaque);
 };
@@ -294,6 +298,8 @@ struct gl2_pt_state {
 	uint64_t host_sctlr_el1;
 	uint64_t host_mair_el1;
 	uint64_t host_hcr_el2;
+	uint64_t host_hcrx_el2;
+	uint64_t host_sprr_perm_el0;
 	uint64_t tcr_mutable_mask;
 	uint64_t sctlr_mutable_mask;
 	uint64_t hcr_guest_must_set;
@@ -404,7 +410,8 @@ int64_t gl2_pt_set_stage2(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t vtcr_el2);
 int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t s2_root_pa, uint64_t vttbr_meta,
-			       uint64_t vtcr_el2, uint64_t guest_hcr_el2);
+			       uint64_t vtcr_el2, uint64_t guest_hcr_el2,
+			       uint64_t guest_hcrx_el2);
 int64_t gl2_pt_leave_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t leave_flags);
 int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -415,6 +422,8 @@ int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t flags);
 int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t flags);
+int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
+			     uint64_t sprr_perm_el0);
 int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       gl2_pt_arm_hw_fn arm_hw_fn, void *arm_hw_opaque,
 			       struct gl2_pt_cpu_start_req *req_out);

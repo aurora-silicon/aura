@@ -66,7 +66,7 @@
 #define GL2_PT_OP_SET_MAIR		_GL2_PT_ULL(0x010F) /* x1=mair_el1 (must equal baseline) */
 #define GL2_PT_OP_SET_HCR		_GL2_PT_ULL(0x0110) /* x1=hcr_el2 (host baseline or guest class) */
 #define GL2_PT_OP_SET_STAGE2		_GL2_PT_ULL(0x0111) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr_el2 */
-#define GL2_PT_OP_ENTER_GUEST_CTX	_GL2_PT_ULL(0x0112) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr, x4=guest_hcr */
+#define GL2_PT_OP_ENTER_GUEST_CTX	_GL2_PT_ULL(0x0112) /* x1=s2_root_pa, x2=vttbr_meta, x3=vtcr, x4=hcr, x5=hcrx */
 #define GL2_PT_OP_LEAVE_GUEST_CTX	_GL2_PT_ULL(0x0113) /* x1=leave_flags (BIT(0)=unpin_s2) */
 #define GL2_PT_OP_STAGE2_TLBI		_GL2_PT_ULL(0x0114) /* x1=s2_root_pa, x2=vttbr_meta, x3=op, x4=arg0, x5=arg1 */
 #define GL2_PT_OP_SET_CPU_START		_GL2_PT_ULL(0x0115) /* x1=target_cpu, x2=req_pa, x3=flags */
@@ -74,6 +74,7 @@
 /* Reserved opcodes for planned device-facing register write + TLBI (returns -ENOSYS) */
 #define GL2_PT_OP_DEV_TLBI		_GL2_PT_ULL(0x0117) /* RESERVED: TGE=0, 2 MMIO words, TLBI, restore HCR */
 #define GL2_PT_OP_DEV_TLBI_BATCH	_GL2_PT_ULL(0x0118) /* RESERVED: batched form of GL2_PT_OP_DEV_TLBI */
+#define GL2_PT_OP_SET_USER_PERM		_GL2_PT_ULL(0x0119) /* x1=sprr_perm_el0 (AP[1]==0 slots must be 0) */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -90,6 +91,8 @@
 #define GL2_PT_FEAT_REG_OPS		(_GL2_PT_ULL(1) << 11) /* Mediated TCR/SCTLR/MAIR/HCR ops */
 #define GL2_PT_FEAT_STAGE2		(_GL2_PT_ULL(1) << 12) /* Stage-2 tables, VTCR/VTTBR, guest switch & TLBI */
 #define GL2_PT_FEAT_CPU_LIFECYCLE	(_GL2_PT_ULL(1) << 13) /* SET_CPU_START & PREPARE_SLEEP lifecycle ops */
+#define GL2_PT_FEAT_LOCKED_EL0		(_GL2_PT_ULL(1) << 14) /* Hardware SPRR_CONFIG + USER_PERM locked */
+#define GL2_PT_FEAT_HCRX		(_GL2_PT_ULL(1) << 15) /* ENTER/LEAVE_GUEST_CTX mediate HCRX_EL2 */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -145,14 +148,44 @@
 #define GL2_PT_S2_TLBI_MAX_PAGES	_GL2_PT_U(512)
 
 /*
- * GXF_CONFIG_EL1 lock bits (single-machine M4 observation; see gl2_ptmon_abi.md):
+ * GXF_CONFIG_EL1 (s3_6_c15_c1_2) bits (single-machine M4 observations; see
+ * gl2_ptmon_abi.md — not an architectural specification):
  *   bit 0: GXF enabled
+ *   bits 1, 2, 4, 6: read back and clearable from GL2; no lock effect observed
+ *                    (bit 4 allowed EL2 read of VBAR_GL1)
  *   bit 3: EL2 lock (traps EL2 writes to GXF_ENTER/ABORT/CONFIG; GL2 can clear)
  *   bit 5: sticky lock (same, plus traps later GL2 writes; opt-in only)
  */
 #define GL2_GXF_CONFIG_EN		(_GL2_PT_ULL(1) << 0)
 #define GL2_GXF_CONFIG_LOCK_EL2		(_GL2_PT_ULL(1) << 3)
 #define GL2_GXF_CONFIG_LOCK_STICKY	(_GL2_PT_ULL(1) << 5)
+
+/*
+ * SPRR_CONFIG_EL1 (s3_6_c15_c1_0) bits (single-machine M4 observations; see
+ * gl2_ptmon_abi.md — not an architectural specification):
+ *   bit 0: SPRR enabled
+ *   bits 1, 3, 6, 7: read back and clearable; no effect observed on M4
+ *   bit 2: sticky lock on SPRR_CONFIG_EL1 itself (subsequent writes fault)
+ *   bit 4: ignores EL2 writes to SPRR_PERM_EL0 and traps writes to SPRR_UMASK0
+ *   bit 5: ignores EL2 writes to SPRR_PERM_EL1
+ *   bits 8..63: did not read back
+ */
+#define GL2_SPRR_CONFIG_EN		(_GL2_PT_ULL(1) << 0)
+#define GL2_SPRR_CONFIG_LOCK_CONFIG	(_GL2_PT_ULL(1) << 2)
+#define GL2_SPRR_CONFIG_LOCK_USER_PERM	(_GL2_PT_ULL(1) << 4)
+#define GL2_SPRR_CONFIG_LOCK_KERNEL_PERM (_GL2_PT_ULL(1) << 5)
+#define GL2_SPRR_CONFIG_EL1_LOCK_MASK	(GL2_SPRR_CONFIG_EN | \
+					 GL2_SPRR_CONFIG_LOCK_CONFIG | \
+					 GL2_SPRR_CONFIG_LOCK_KERNEL_PERM)
+#define GL2_SPRR_CONFIG_ALL_LOCK_MASK	(GL2_SPRR_CONFIG_EL1_LOCK_MASK | \
+					 GL2_SPRR_CONFIG_LOCK_USER_PERM)
+
+/*
+ * Kernel-only SPRR slots (AP[1] == 0: slots 0..3 and 8..11). These nibbles
+ * MUST be zero (EL0:---) in SPRR_PERM_EL0 so neither EL0 nor EL2 LDTR/STTR
+ * can ever access MONITOR, PT, S2_PT, or KERNEL_EXEC frames.
+ */
+#define GL2_SPRR_EL0_KERNEL_SLOTS_MASK	_GL2_PT_ULL(0x0000FFFF0000FFFF)
 
 /*
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
