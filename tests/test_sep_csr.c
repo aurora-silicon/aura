@@ -694,6 +694,7 @@ static void build_fixture(void *dt, int size, bool neo)
     assert(!fdt_property_u32(dt, "memory-region", 1));
     assert(!fdt_property_string(dt, "memory-region-names", "sepfw"));
     assert(!fdt_property(dt, "iommus", iommus, sizeof(iommus)));
+    assert(!fdt_property_u32(dt, "aurora,sep-handoff-version", 1));
     if (!neo)
         assert(!fdt_property(dt, "apple,dma-range", range, sizeof(range)));
     assert(!fdt_end_node(dt));
@@ -757,6 +758,41 @@ static void test_secboot_import(void)
         secboot_measure(name, "x", 1, SECBOOT_MEASURED);
     }
     check(sep_csr_get_log()->record_failed, "boot-security log overflow prevents sealing");
+}
+
+static void test_attach_kernel_gate(void)
+{
+    u8 dt[16384] ALIGNED(8);
+    build_fixture(dt, sizeof(dt), false);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep");
+    assert(sep >= 0 && !fdt_delprop(dt, sep, "aurora,sep-handoff-version"));
+    sep_csr_reset();
+    assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
+    assert(fdt_add_subnode(dt, chosen, "aurora,sep-handoff") >= 0);
+    check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
+          "pre-handoff kernel DT: no attach, boot continues, stale handoff removed");
+    sep_csr_record_failed();
+    check(!sep_csr_stage2_finish(dt), "pre-handoff kernel DT: no seal, so an incomplete log does not block boot");
+    assert(!fdt_setprop_empty(dt, chosen, "aurora,sep-csr-required"));
+    check(sep_csr_stage2_finish(dt), "required policy fails closed when the kernel cannot take the handoff");
+    assert(!fdt_delprop(dt, chosen, "aurora,sep-csr-required"));
+    /* Stage 2 configuration in /chosen cannot stand in for the kernel's own declaration. */
+    assert(!fdt_setprop_u32(dt, chosen, "aurora,sep-handoff-version", 1));
+    assert(!fdt_setprop_string(dt, chosen, "aurora,sep-csr-attach", "ro"));
+    sep_csr_reset();
+    assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
+    sep_csr_record_failed();
+    check(!sep_csr_stage2_finish(dt), "/chosen cannot assert kernel handoff support");
+    sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
+    assert(!fdt_setprop_u32(dt, sep, "aurora,sep-handoff-version", 0));
+    check(!sep_csr_stage2_finish(dt), "handoff version 0 is not support");
+    sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
+    assert(!fdt_setprop_empty(dt, sep, "aurora,sep-handoff-version"));
+    check(!sep_csr_stage2_finish(dt), "malformed handoff version is not support");
+    sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
+    assert(!fdt_setprop_u32(dt, sep, "aurora,sep-handoff-version", 2));
+    check(sep_csr_stage2_finish(dt), "newer kernel version still takes the v1 handoff path (fails closed here on the incomplete log)");
 }
 
 static void test_attach_policy(void)
@@ -1769,6 +1805,7 @@ int main(int argc, char **argv)
     test_sks_wire_encoding();
     test_secboot_import();
     test_attach_policy();
+    test_attach_kernel_gate();
     test_dart_reservation_keeps_os_uuid();
     test_shmem_and_mock_attach();
     test_xarm_apfs_and_service();
