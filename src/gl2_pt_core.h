@@ -480,9 +480,26 @@ static inline uint32_t gl2_pt_sprr_slot(uint64_t pte)
 	       ((pte & GL2_PTE_PXN)    ? 1U : 0U);
 }
 
+/* Physical address range [start, end) that must not be covered by an L2 block */
+struct gl2_pt_pa_range {
+	uint64_t start;
+	uint64_t end;
+};
+
 /* Boot initialization, mon_ttbr0 builder, and setup helpers */
+uint64_t gl2_pt_mon_ttbr0_bytes_ex(uint64_t ram_base, uint64_t ram_size,
+				   uint64_t ft_size, bool has_trampoline,
+				   const struct gl2_pt_pa_range *no_block_ranges,
+				   size_t no_block_count);
 uint64_t gl2_pt_mon_ttbr0_bytes(uint64_t ram_base, uint64_t ram_size,
 				uint64_t ft_size, bool has_trampoline);
+int gl2_pt_build_mon_ttbr0_ex(void *tables_va, uint64_t tables_pa,
+			      uint64_t tables_size, uint64_t ram_base,
+			      uint64_t ram_size, uint64_t ft_pa, uint64_t ft_size,
+			      uint64_t phys_va_base, uint64_t ft_va_base,
+			      uint64_t tramp_pa,
+			      const struct gl2_pt_pa_range *no_block_ranges,
+			      size_t no_block_count);
 int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
 			   uint64_t tables_size, uint64_t ram_base,
 			   uint64_t ram_size, uint64_t ft_pa, uint64_t ft_size,

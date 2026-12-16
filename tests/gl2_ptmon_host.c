@@ -5675,6 +5675,124 @@ static void test_adopt_refusal_diag_and_zero_partial_state(void)
 	env_destroy(&env);
 }
 
+static void test_mon_ttbr0_no_block_ctrr_ctxr_splitting(void)
+{
+	/*
+	 * Regression test for secondary-CPU level-2 address size faults (DFSC=0x02)
+	 * when mon_ttbr0 maps a 32 MiB L2 block over an armed CTRR/CTXR physical
+	 * range. Models J713's 32 MiB blocks:
+	 *   - [0x10000000000, 0x10007400000): pre-_base (blocks 0..3)
+	 *   - [0x10007400000, 0x1000f600000): CTXR_D exec window (blocks 3..7)
+	 *   - [0x1000fe6c000, 0x1000fe78000): CTRR_C 48 KiB RO (block 7)
+	 *   - [0x10018040000, 0x10018050000): isolated CTRR range (block 12)
+	 *   - [0x1001c000000, 0x1001c000000): empty range (block 14 stays L2 block)
+	 */
+	const uint64_t ram_base = 0x10000000000ULL;
+	const uint64_t ram_size = 16ULL * GL2_PT_L2_BLOCK_SIZE; /* 512 MiB */
+	const uint64_t ft_pa = ram_base + (10ULL * GL2_PT_L2_BLOCK_SIZE);
+	const uint64_t ft_size = gl2_pt_frame_table_bytes(ram_size);
+	const uint64_t tramp_pa = ram_base + (11ULL * GL2_PT_L2_BLOCK_SIZE);
+	const struct gl2_pt_pa_range no_block[] = {
+		{ ram_base, ram_base + 0x07400000ULL },
+		{ ram_base + 0x07400000ULL, ram_base + 0x0f600000ULL },
+		{ ram_base + 0x0fe6c000ULL, ram_base + 0x0fe78000ULL },
+		{ ram_base + 0x18040000ULL, ram_base + 0x18050000ULL },
+		{ ram_base + 0x1c000000ULL, ram_base + 0x1c000000ULL },
+	};
+	const size_t n_no_block = sizeof(no_block) / sizeof(no_block[0]);
+
+	/* Invalid arguments rejected */
+	assert(gl2_pt_mon_ttbr0_bytes_ex(ram_base, ram_size, ft_size, true, NULL, 1) == 0);
+	assert(gl2_pt_mon_ttbr0_bytes_ex(UINT64_MAX - 0x3FFFULL, 0x8000ULL, 0, false,
+					 no_block, n_no_block) == 0);
+
+	/* Exactly 9 distinct L2 blocks overlap (0..7 and 12); blocks 3 & 7 deduplicated */
+	uint64_t base_bytes = gl2_pt_mon_ttbr0_bytes(ram_base, ram_size, ft_size, true);
+	uint64_t split_bytes = gl2_pt_mon_ttbr0_bytes_ex(ram_base, ram_size, ft_size, true,
+							 no_block, n_no_block);
+
+	assert(base_bytes > 0);
+	assert(split_bytes == base_bytes + 9ULL * GL2_PT_PAGE_SIZE);
+
+	uint8_t *tbl_mem = NULL;
+
+	assert(posix_memalign((void **)&tbl_mem, GL2_PT_PAGE_SIZE, split_bytes) == 0);
+	uint64_t tbl_pa = ram_base + (10ULL * GL2_PT_L2_BLOCK_SIZE) + ft_size;
+
+	/* Undersized buffer and NULL ranges with non-zero count must fail */
+	assert(gl2_pt_build_mon_ttbr0_ex(tbl_mem, tbl_pa, split_bytes - GL2_PT_PAGE_SIZE,
+					 ram_base, ram_size, ft_pa, ft_size,
+					 GL2_PT_MON_PHYS_VA_BASE, GL2_PT_MON_FT_VA_BASE,
+					 tramp_pa, no_block, n_no_block) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_build_mon_ttbr0_ex(tbl_mem, tbl_pa, split_bytes,
+					 ram_base, ram_size, ft_pa, ft_size,
+					 GL2_PT_MON_PHYS_VA_BASE, GL2_PT_MON_FT_VA_BASE,
+					 tramp_pa, NULL, 1) == GL2_PT_ERR_INVAL);
+
+	assert(gl2_pt_build_mon_ttbr0_ex(tbl_mem, tbl_pa, split_bytes,
+					 ram_base, ram_size, ft_pa, ft_size,
+					 GL2_PT_MON_PHYS_VA_BASE, GL2_PT_MON_FT_VA_BASE,
+					 tramp_pa, no_block, n_no_block) == GL2_PT_OK);
+
+	const uint64_t *l0 = (const uint64_t *)tbl_mem;
+	const uint64_t *l1 = (const uint64_t *)(tbl_mem + ((l0[0] & GL2_PTE_OA_MASK) - tbl_pa));
+	uint32_t phys_l1_idx = (uint32_t)((GL2_PT_MON_PHYS_VA_BASE >> 36) & 0x7FFU);
+	const uint64_t *l2 = (const uint64_t *)(tbl_mem + ((l1[phys_l1_idx] & GL2_PTE_OA_MASK) - tbl_pa));
+
+	for (uint32_t blk = 0; blk < 16U; blk++) {
+		uint64_t blk_pa = ram_base + ((uint64_t)blk * GL2_PT_L2_BLOCK_SIZE);
+		uint64_t blk_end = blk_pa + GL2_PT_L2_BLOCK_SIZE;
+		bool expect_l3 = (blk <= 7U || blk == 12U);
+		uint64_t l2e = l2[blk];
+
+		if (expect_l3) {
+			/* Must be L2 table descriptor pointing to a full 2048-entry L3 page */
+			assert((l2e & 3ULL) == (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE));
+			uint64_t l3_pa = l2e & GL2_PTE_OA_MASK;
+
+			assert(l3_pa >= tbl_pa && l3_pa + GL2_PT_PAGE_SIZE <= tbl_pa + split_bytes);
+			const uint64_t *l3 = (const uint64_t *)(tbl_mem + (l3_pa - tbl_pa));
+
+			for (uint32_t j = 0; j < GL2_PT_ENTRIES_PER_PAGE; j++) {
+				uint64_t pte = l3[j];
+				uint64_t want_pa = blk_pa + ((uint64_t)j << GL2_PT_PAGE_SHIFT);
+
+				assert((pte & 3ULL) == (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE));
+				assert((pte & GL2_PTE_OA_MASK) == want_pa);
+				assert((pte & GL2_PTE_NG) != 0 && (pte & GL2_PTE_AF) != 0);
+				assert((pte & GL2_PTE_SH_IS) == GL2_PTE_SH_IS);
+				assert(gl2_pt_sprr_slot(pte) == 1U);
+			}
+		} else {
+			/* Must stay a 32 MiB L2 block and must not overlap any no_block range */
+			assert((l2e & 3ULL) == GL2_PTE_VALID);
+			assert((l2e & GL2_PTE_L2_BLOCK_OA_MASK) == blk_pa);
+			assert((l2e & GL2_PTE_NG) != 0 && gl2_pt_sprr_slot(l2e) == 1U);
+			for (size_t r = 0; r < n_no_block; r++) {
+				if (no_block[r].end <= no_block[r].start)
+					continue;
+				assert(!(blk_pa < no_block[r].end && blk_end > no_block[r].start));
+			}
+		}
+	}
+
+	/* Walk exact J713 faulting VAs (block 3 kernel text, block 7 module/BPF pool) */
+	const uint64_t probe_offs[3] = { 0x077b8000ULL, 0x0ef94000ULL, 0x0f540000ULL };
+
+	for (size_t i = 0; i < 3; i++) {
+		uint64_t va = GL2_PT_MON_PHYS_VA_BASE + probe_offs[i];
+		uint32_t l2_i = (uint32_t)((va >> 25) & 0x7FFU);
+		uint32_t l3_i = (uint32_t)((va >> 14) & 0x7FFU);
+
+		assert((l2[l2_i] & 3ULL) == (GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE));
+		const uint64_t *l3 = (const uint64_t *)(tbl_mem + ((l2[l2_i] & GL2_PTE_OA_MASK) - tbl_pa));
+
+		assert((l3[l3_i] & GL2_PTE_OA_MASK) == ram_base + probe_offs[i]);
+		assert(gl2_pt_sprr_slot(l3[l3_i]) == 1U);
+	}
+
+	free(tbl_mem);
+}
 
 int main(void)
 {
@@ -5714,6 +5832,7 @@ int main(void)
 	test_patch_exec_and_exec_reclamation_lifecycle();
 	test_mon_tcr_preserves_a1_and_deferred_ttbr1_switch();
 	test_adopt_refusal_diag_and_zero_partial_state();
+	test_mon_ttbr0_no_block_ctrr_ctxr_splitting();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.11)\n");
 	return 0;
 }

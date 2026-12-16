@@ -1679,25 +1679,59 @@ static void gl2_pt_release_entry(struct gl2_pt_state *pt, uint32_t table_type,
 
 #define GL2_MON_L1_SPAN			(1ULL << 36) /* 64 GiB per L1 entry */
 
-uint64_t gl2_pt_mon_ttbr0_bytes(uint64_t ram_base, uint64_t ram_size,
-				uint64_t ft_size, bool has_trampoline)
+static bool gl2_mon_block_needs_l3(uint64_t blk_pa,
+				   const struct gl2_pt_pa_range *ranges,
+				   size_t count)
+{
+	if (!ranges || count == 0 || blk_pa > UINT64_MAX - GL2_PT_L2_BLOCK_SIZE)
+		return false;
+
+	uint64_t blk_end = blk_pa + GL2_PT_L2_BLOCK_SIZE;
+
+	for (size_t i = 0; i < count; i++) {
+		if (ranges[i].end <= ranges[i].start)
+			continue;
+		if (blk_pa < ranges[i].end && blk_end > ranges[i].start)
+			return true;
+	}
+	return false;
+}
+
+uint64_t gl2_pt_mon_ttbr0_bytes_ex(uint64_t ram_base, uint64_t ram_size,
+				   uint64_t ft_size, bool has_trampoline,
+				   const struct gl2_pt_pa_range *no_block_ranges,
+				   size_t no_block_count)
 {
 	if (ram_size == 0 ||
+	    ram_base > UINT64_MAX - ram_size ||
 	    (ram_base & GL2_PT_PAGE_MASK) != 0 ||
 	    (ram_size & GL2_PT_PAGE_MASK) != 0 ||
-	    (ft_size & GL2_PT_PAGE_MASK) != 0)
+	    (ft_size & GL2_PT_PAGE_MASK) != 0 ||
+	    (no_block_count != 0 && !no_block_ranges))
 		return 0;
 
 	/* L0 + L1 */
 	uint64_t pages = 2ULL;
 
-	/* RAM window L2 pages (64 GiB each) + L3 pages for edges (or all if unaligned) */
+	/* RAM window L2 pages (64 GiB each) + L3 pages for split/edge blocks */
 	uint64_t ram_l2 = (ram_size + GL2_MON_L1_SPAN - 1ULL) / GL2_MON_L1_SPAN;
 
 	pages += ram_l2;
 	if ((ram_base & GL2_PT_L2_BLOCK_MASK) == 0) {
-		if ((ram_size & GL2_PT_L2_BLOCK_MASK) != 0)
-			pages += 1ULL; /* tail L3 */
+		for (uint64_t off = 0; off < ram_size; ) {
+			uint64_t rem = ram_size - off;
+
+			if (rem >= GL2_PT_L2_BLOCK_SIZE) {
+				if (gl2_mon_block_needs_l3(ram_base + off,
+							   no_block_ranges,
+							   no_block_count))
+					pages += 1ULL;
+				off += GL2_PT_L2_BLOCK_SIZE;
+			} else {
+				pages += 1ULL; /* tail L3 */
+				break;
+			}
+		}
 	} else {
 		/* Fallback: full L3 coverage if ram_base is not 32 MiB aligned */
 		pages += (ram_size + GL2_PT_L2_BLOCK_SIZE - 1ULL) / GL2_PT_L2_BLOCK_SIZE + 1ULL;
@@ -1716,6 +1750,13 @@ uint64_t gl2_pt_mon_ttbr0_bytes(uint64_t ram_base, uint64_t ram_size,
 		pages += 2ULL;
 
 	return pages << GL2_PT_PAGE_SHIFT;
+}
+
+uint64_t gl2_pt_mon_ttbr0_bytes(uint64_t ram_base, uint64_t ram_size,
+				uint64_t ft_size, bool has_trampoline)
+{
+	return gl2_pt_mon_ttbr0_bytes_ex(ram_base, ram_size, ft_size,
+					 has_trampoline, NULL, 0);
 }
 
 struct gl2_mon_pt_alloc {
@@ -1827,21 +1868,25 @@ static int gl2_mon_map_l3_page(struct gl2_mon_pt_alloc *a, uint64_t *l1_va,
 	return GL2_PT_OK;
 }
 
-int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
-			   uint64_t tables_size, uint64_t ram_base,
-			   uint64_t ram_size, uint64_t ft_pa, uint64_t ft_size,
-			   uint64_t phys_va_base, uint64_t ft_va_base,
-			   uint64_t tramp_pa)
+int gl2_pt_build_mon_ttbr0_ex(void *tables_va, uint64_t tables_pa,
+			      uint64_t tables_size, uint64_t ram_base,
+			      uint64_t ram_size, uint64_t ft_pa, uint64_t ft_size,
+			      uint64_t phys_va_base, uint64_t ft_va_base,
+			      uint64_t tramp_pa,
+			      const struct gl2_pt_pa_range *no_block_ranges,
+			      size_t no_block_count)
 {
 	if (!tables_va ||
 	    (tables_pa & GL2_PT_PAGE_MASK) != 0 ||
 	    (tables_size & GL2_PT_PAGE_MASK) != 0 ||
 	    (ram_base & GL2_PT_PAGE_MASK) != 0 ||
 	    (ram_size & GL2_PT_PAGE_MASK) != 0 || ram_size == 0 ||
+	    ram_base > UINT64_MAX - ram_size ||
 	    (ft_pa & GL2_PT_PAGE_MASK) != 0 ||
 	    (ft_size & GL2_PT_PAGE_MASK) != 0 ||
 	    (phys_va_base & (GL2_MON_L1_SPAN - 1ULL)) != 0 ||
-	    (ft_va_base & (GL2_MON_L1_SPAN - 1ULL)) != 0)
+	    (ft_va_base & (GL2_MON_L1_SPAN - 1ULL)) != 0 ||
+	    (no_block_count != 0 && !no_block_ranges))
 		return GL2_PT_ERR_INVAL;
 
 	if (ft_size == 0) {
@@ -1867,7 +1912,10 @@ int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
 			return GL2_PT_ERR_INVAL;
 	}
 
-	uint64_t need = gl2_pt_mon_ttbr0_bytes(ram_base, ram_size, ft_size, tramp_pa != 0);
+	uint64_t need = gl2_pt_mon_ttbr0_bytes_ex(ram_base, ram_size, ft_size,
+						  tramp_pa != 0,
+						  no_block_ranges,
+						  no_block_count);
 
 	if (need == 0 || tables_size < need)
 		return GL2_PT_ERR_INVAL;
@@ -1896,7 +1944,8 @@ int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
 		int rc;
 
 		if (((va | pa) & GL2_PT_L2_BLOCK_MASK) == 0 &&
-		    (ram_size - off) >= GL2_PT_L2_BLOCK_SIZE) {
+		    (ram_size - off) >= GL2_PT_L2_BLOCK_SIZE &&
+		    !gl2_mon_block_needs_l3(pa, no_block_ranges, no_block_count)) {
 			rc = gl2_mon_map_l2_block(&alloc, l1_va, va, pa, GL2_PTE_PXN);
 			off += GL2_PT_L2_BLOCK_SIZE;
 		} else {
@@ -1924,6 +1973,18 @@ int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
 	}
 
 	return GL2_PT_OK;
+}
+
+int gl2_pt_build_mon_ttbr0(void *tables_va, uint64_t tables_pa,
+			   uint64_t tables_size, uint64_t ram_base,
+			   uint64_t ram_size, uint64_t ft_pa, uint64_t ft_size,
+			   uint64_t phys_va_base, uint64_t ft_va_base,
+			   uint64_t tramp_pa)
+{
+	return gl2_pt_build_mon_ttbr0_ex(tables_va, tables_pa, tables_size,
+					 ram_base, ram_size, ft_pa, ft_size,
+					 phys_va_base, ft_va_base, tramp_pa,
+					 NULL, 0);
 }
 
 #endif /* GL2_PT_HOST || GL2_PT_LOADER */
