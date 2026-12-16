@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "boot_options.h"
 
+#if !__STDC_HOSTED__
+#include "../build/build_cfg.h"
+#endif
+
 static bool debug_enabled;
 static bool console_requested;
 static bool proxy_requested;
 static bool trial_running;
 static bool is_stage1;
+#if defined(GL2_PTMON) || defined(GL2_PT_HOST)
 static bool ptmon_cmdline_set;
 static enum aura_ptmon_mode ptmon_cmdline_mode;
 static bool ptmon_cmdline_invalid;
 static bool ptmon_var_set;
 static enum aura_ptmon_mode ptmon_var_mode;
+#endif
 
 static bool boot_space(char c)
 {
@@ -44,6 +50,7 @@ bool boot_option_present(const char *line, size_t capacity, const char *option)
     return false;
 }
 
+#if defined(GL2_PTMON) || defined(GL2_PT_HOST)
 static bool token_eq(const char *s, size_t len, const char *lit)
 {
     size_t i = 0;
@@ -134,6 +141,7 @@ bool aura_ptmon_cmdline_invalid(void)
 {
     return ptmon_cmdline_invalid;
 }
+#endif
 
 void boot_options_init(const char *line, size_t capacity)
 {
@@ -185,6 +193,7 @@ void boot_options_set_trial(bool trial)
     trial_running = trial;
 }
 
+#if defined(GL2_PTMON) || defined(GL2_PT_HOST)
 enum aura_ptmon_mode aura_ptmon_mode(void)
 {
     if (ptmon_cmdline_set)
@@ -198,6 +207,7 @@ bool aura_ptmon_enabled(void)
 {
     return aura_ptmon_mode() != AURA_PTMON_OFF;
 }
+#endif
 
 bool boot_options_append(char *line, size_t capacity, const char *option)
 {

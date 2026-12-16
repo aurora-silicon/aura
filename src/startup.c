@@ -315,8 +315,10 @@ void _cpu_reset_c(void *stack)
      * so secondaries stay off the console. Once the S2R mailbox is out, the OS owns
      * the UART and the display, so the boot CPU stays quiet too.
      */
+#ifdef GL2_PTMON
     if (is_boot_cpu() && gl2_ptmon_is_handoff_done())
         gl2_ptmon_enter_boot_reset();
+#endif
 
     bool quiet = !is_boot_cpu() || smp_s2r_published() || gl2_ptmon_is_handoff_done();
     if (!quiet) {

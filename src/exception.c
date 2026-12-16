@@ -179,7 +179,10 @@ void exception_initialize(void)
      * virtualized SPTM's guest is live must not take the guest's interrupts at EL2. A core back
      * from a system sleep returns to the OS that slept, which owns every interrupt source by
      * then: nothing may be taken here on the way back. */
-    bool s2r = smp_s2r_published() || gl2_ptmon_is_handoff_done();
+    bool s2r = smp_s2r_published();
+#ifdef GL2_PTMON
+    s2r = s2r || gl2_ptmon_is_handoff_done();
+#endif
     if (is_boot_cpu() && chip_id != T8152 && !sptm_virt_guest_live && !s2r)
         msr(DAIF, 0 << 6); // Enable SError, IRQ and FIQ
     else if (s2r)
