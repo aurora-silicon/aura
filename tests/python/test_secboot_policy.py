@@ -114,6 +114,26 @@ u32 aura_secboot_verify(const u8 *body, size_t body_len, const u8 *covered, size
     memcpy(key_id, verify_key_id, 8);
     return verify_verdict;
 }
+static u32 verify_hybrid_calls;
+static u32 verify_hybrid_min_sv;
+void aura_secboot_hybrid_key_id(const u8 *ed25519_pk, const u8 *mldsa65_pk, u8 out[8])
+{
+    for (int i = 0; i < 8; i++)
+        out[i] = (u8)(ed25519_pk[i] ^ mldsa65_pk[i]);
+}
+u32 aura_secboot_verify_hybrid(const u8 *body, size_t body_len, const u8 *covered,
+                               size_t covered_len, const u8 *ed25519_pk, const u8 *mldsa65_pk,
+                               u32 min_security_version, u32 form, u8 *digest,
+                               u32 *security_version, u8 *key_id)
+{
+    verify_hybrid_calls++;
+    verify_hybrid_min_sv = min_security_version;
+    verify_form = form;
+    memset(digest, 0x5a, 32);
+    *security_version = 1;
+    aura_secboot_hybrid_key_id(ed25519_pk, mldsa65_pk, key_id);
+    return verify_verdict;
+}
 '''
 
 
@@ -647,3 +667,51 @@ def test_the_harness_builds_for_a_darwin_host():
     assert 'section(".data.stage1_config")' in source
     assert 'section("__DATA,stage1_config")' in host_source(source, "darwin")
     assert host_source(source, "linux") == source
+
+
+def test_stage1_pq_key_block_enforces_and_blocks_classical_downgrade(tmp_path):
+    """AURORA-S1-KEY02 enables hybrid AURSIG02 verification, min_secver, and KEY_FLAG_REQUIRE_PQ."""
+    driver = r'''
+    int main(void) {
+    /* Fill AURORA-S1-KEY02 with 1 slot, min_security_version = 7, ENFORCE | REQUIRE_PQ. */
+    pq_key_block.count = 1;
+    pq_key_block.min_security_version = 7;
+    pq_key_block.flags = KEY_FLAG_ENFORCE | KEY_FLAG_REQUIRE_PQ;
+    memset(pq_key_block.slots[0].ed25519, 0x11, 32);
+    memset(pq_key_block.slots[0].mldsa65, 0x22, MLDSA65_PK_LEN);
+    pq_key_block.crc32 = tinf_crc32(&pq_key_block.version,
+                                    offsetof(struct secboot_pq_key_block, crc32) -
+                                        offsetof(struct secboot_pq_key_block, version));
+    assert(secboot_enforcing());
+
+    static u8 image[0x2000];
+    memset(image, 0xab, 0x100);
+    /* Classical AURSIG01 must be rejected when KEY_FLAG_REQUIRE_PQ is set. */
+    u32 rsize = 0x1000;
+    memcpy(image + 0x100, "aura_sig", 8);
+    memcpy(image + 0x108, &rsize, 4);
+    memcpy(image + 0x10c, "AURSIG01", 8);
+    u64 off = 0x100;
+    memcpy(image + 0x1100, &off, 8);
+    memcpy(image + 0x1108, "AURSIGT1", 8);
+    verify_verdict = SECBOOT_VERIFIED;
+    size_t sz = 0x1110;
+    char *vars[4];
+    size_t vcnt = 0;
+    assert(secboot_check_chainload(image, &sz, vars, &vcnt, 4) < 0);
+    assert(verify_hybrid_calls == 0);
+
+    /* Hybrid AURSIG02 routes to aura_secboot_verify_hybrid with min_security_version = 7. */
+    memcpy(image + 0x10c, "AURSIG02", 8);
+    sz = 0x1110;
+    vcnt = 0;
+    assert(secboot_check_chainload(image, &sz, vars, &vcnt, 4) == 0);
+    assert(verify_hybrid_calls == 1);
+    assert(verify_hybrid_min_sv == 7);
+    assert(verify_form == SIG_FORM_IMAGE);
+    printf("ok\n");
+    return 0;
+    }
+    '''
+    exe = build(tmp_path, "pq_key_block", ["CHAINLOADING", "SECBOOT_AUDIT"], driver, one_unit=True)
+    assert run(exe).endswith("ok\n")
