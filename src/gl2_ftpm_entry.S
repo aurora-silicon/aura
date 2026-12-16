@@ -16,16 +16,17 @@
  * records the crash record in RO_VIEW, unwinds to this frame, and restores
  * caller TTBR0_EL1 and TCR_EL1 before returning -EFAULT.
  *
- * Layout from sp at entry to gl2_ftpm_dispatch (total = 192 bytes):
+ * Layout from sp at entry to gl2_ftpm_dispatch (total = 208 bytes):
  *   [sp +   0] FAR_GL1          [sp +   8] GL2_FRAME_LIVE
  *   [sp +  16] caller_ttbr0     [sp +  24] caller_tcr
- *   [sp +  32] ESR_GL1          [sp +  40] ELR_GL1
- *   [sp +  48] SPSR_GL1         [sp +  56] ASPSR_GL1
- *   [sp +  64] orig_op          [sp +  72] orig_arg0
- *   [sp +  80] orig_arg1        [sp +  88] entry_breadcrumb
- *   [sp +  96..191] x19..x30
+ *   [sp +  32] caller_ttbr1     [sp +  40] reserved (0)
+ *   [sp +  48] ESR_GL1          [sp +  56] ELR_GL1
+ *   [sp +  64] SPSR_GL1         [sp +  72] ASPSR_GL1
+ *   [sp +  80] orig_op          [sp +  88] orig_arg0
+ *   [sp +  96] orig_arg1        [sp + 104] entry_breadcrumb
+ *   [sp + 112..207] x19..x30
  */
-#define GL2_FRAME_SIZE			192
+#define GL2_FRAME_SIZE			208
 #define GL2_FRAME_LIVE			0x474c3246	/* "GL2F" */
 
 /* Fixed offsets inside struct gl2_pt_state (verified by _Static_assert in C) */
@@ -408,7 +409,7 @@ gl2_ftpm_vectors:
 	stp	x2, xzr, [sp, #-16]!
 	stp	x0, x1, [sp, #-16]!
 
-	/* Preserve GL1 exception context and caller TTBR0_EL1 / TCR_EL1 */
+	/* Preserve GL1 exception context and caller TTBR0_EL1 / TCR_EL1 / TTBR1_EL1 */
 	mrs	x20, s3_6_c15_c10_3	/* SPSR_GL1 */
 	mrs	x21, s3_6_c15_c10_4	/* ASPSR_GL1 */
 	mrs	x22, s3_6_c15_c10_5	/* ESR_GL1 */
@@ -416,8 +417,10 @@ gl2_ftpm_vectors:
 	mrs	x24, s3_6_c15_c10_7	/* FAR_GL1 */
 	mrs	x26, ttbr0_el1
 	mrs	x27, tcr_el1
+	mrs	x28, ttbr1_el1
 	stp	x20, x21, [sp, #-16]!
 	stp	x22, x23, [sp, #-16]!
+	stp	x28, xzr, [sp, #-16]!	/* [sp + 32] after pushes = caller_ttbr1 */
 	stp	x26, x27, [sp, #-16]!	/* [sp + 16] after next push = caller_ttbr0 */
 	movz	x25, #(GL2_FRAME_LIVE >> 16), lsl #16
 	movk	x25, #(GL2_FRAME_LIVE & 0xffff)
@@ -453,14 +456,16 @@ gl2_ftpm_vectors:
 	lsl	x14, x14, #16
 	bfxil	x14, x0, #0, #16
 	str	x14, [x13, #GL2_DIAG_CPU_OFF_ENTERED]
-	str	x14, [sp, #88]
+	str	x14, [sp, #104]
 .Lbc_enter_skip:
 
 	/*
 	 * Switch TTBR0_EL1 to the monitor's own immutable physical/frame-table
-	 * tables (when configured in STATE). No TLBI needed on the fast path
-	 * (caller_tcr == mon_tcr): entries are nG=1 under reserved mon_asid
-	 * with SPRR G:RW, N:--.
+	 * tables (when configured in STATE). Preserve TCR_EL1.A1 so both A1=0
+	 * (ASID in TTBR0_EL1) and A1=1 (ASID in TTBR1_EL1, stock Linux) isolate
+	 * monitor translations under reserved mon_asid with nG=1 and SPRR
+	 * G:RW, N:-- without flushing TLBs when lower-half geometry matches
+	 * 16 KiB / T0SZ=16.
 	 */
 	movz	x10, #(GL2_PT_STATE_OFF >> 16), lsl #16
 	movk	x10, #(GL2_PT_STATE_OFF & 0xffff)
@@ -469,34 +474,61 @@ gl2_ftpm_vectors:
 	cbz	x11, .Lmon_ttbr0_skip
 	ldr	x12, [x10, #GL2_PT_OFF_MON_TCR_CLR]
 	ldr	x13, [x10, #GL2_PT_OFF_MON_TCR_SET]
-	bic	x14, x27, x12
+	bic	x14, x27, x12		/* mon_tcr (preserves caller A1) */
 	orr	x14, x14, x13
-	cmp	x14, x27
-	b.eq	.Lmon_tcr_same
-	/*
-	 * Break-before-make when caller TCR_EL1 differs from mon_tcr:
-	 * disable TTBR0 walks (EPD0=1), flush local EL2&0 TLB while EPD0=1
-	 * whenever any non-EPD0 geometry bit changes, then install mon_ttbr0
-	 * and mon_tcr so old- and new-granule entries never coexist.
-	 */
 	eor	x15, x14, x27
+	bic	x15, x15, #0x80		/* non-EPD0 geometry difference */
+	tbnz	x27, #22, .Lmon_enter_a1_1
+
+	/* A1 == 0: ASID is in TTBR0_EL1 (atomic BADDR+ASID switch) */
+	cmp	x14, x27
+	b.eq	.Lmon_a1_0_fast
+	cbz	x15, .Lmon_a1_0_epd0_only
+	/* Geometry change (e.g. 4K -> 16K): BBM + local TLBI while EPD0=1 */
 	orr	x12, x27, #0x80
 	msr	tcr_el1, x12
 	isb
-	bic	x15, x15, #0x80
-	cbz	x15, .Lmon_entry_no_tlbi
 	dsb	nsh
 	tlbi	alle2
 	dsb	nsh
 	isb
-.Lmon_entry_no_tlbi:
+.Lmon_a1_0_epd0_only:
 	msr	ttbr0_el1, x11
 	isb
 	msr	tcr_el1, x14
 	isb
 	b	.Lmon_ttbr0_skip
-.Lmon_tcr_same:
+.Lmon_a1_0_fast:
 	msr	ttbr0_el1, x11
+	isb
+	b	.Lmon_ttbr0_skip
+
+.Lmon_enter_a1_1:
+	/*
+	 * A1 == 1: ASID is in TTBR1_EL1. Disable TTBR0 walks (EPD0=1) first so
+	 * neither (user_pgd, mon_asid) nor (mon_ttbr0, user_asid) can ever be
+	 * walked into the TLB, switch TTBR1.ASID -> mon_asid (keeping kernel
+	 * root BADDR unchanged) and TTBR0 -> mon_ttbr0, then clear EPD0=0.
+	 * Local TLBI runs only if a non-EPD0 geometry bit changed.
+	 */
+	lsr	x12, x11, #48
+	mov	x13, x28
+	bfi	x13, x12, #48, #16	/* (mon_asid << 48) | caller_ttbr1[47:0] */
+	tbnz	x27, #7, .Lmon_a1_1_epd0_set
+	orr	x12, x27, #0x80
+	msr	tcr_el1, x12
+	isb
+.Lmon_a1_1_epd0_set:
+	cbz	x15, .Lmon_a1_1_no_tlbi
+	dsb	nsh
+	tlbi	alle2
+	dsb	nsh
+	isb
+.Lmon_a1_1_no_tlbi:
+	msr	ttbr1_el1, x13
+	msr	ttbr0_el1, x11
+	isb
+	msr	tcr_el1, x14
 	isb
 .Lmon_ttbr0_skip:
 
@@ -516,7 +548,7 @@ gl2_ftpm_vectors:
 	adrp	x9, gl2_ftpm_code_base
 
 	/* Complete per-CPU liveness breadcrumb in RO_VIEW */
-	ldr	x14, [sp, #88]
+	ldr	x14, [sp, #104]
 	cbz	x14, .Lbc_exit_skip
 	movz	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
 	movk	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
@@ -540,40 +572,65 @@ gl2_ftpm_vectors:
 
 	str	xzr, [sp, #8]		/* the frame is no longer live */
 	ldp	x24, x25, [sp], #16	/* FAR_GL1, live */
-	ldp	x26, x27, [sp], #16	/* caller_ttbr0 (may be updated by SWITCH_USER_ROOT), caller_tcr */
+	ldp	x26, x27, [sp], #16	/* caller_ttbr0, caller_tcr (may be updated by dispatch) */
+	ldp	x28, x10, [sp], #16	/* caller_ttbr1 (may be updated by SWITCH_USER_ROOT), pad */
 
-	/* Restore caller TCR_EL1 and TTBR0_EL1 if monitor TTBR0 is configured */
+	/* Restore caller TCR_EL1, TTBR1_EL1 (when A1=1), and TTBR0_EL1 */
 	movz	x10, #(GL2_PT_STATE_OFF >> 16), lsl #16
 	movk	x10, #(GL2_PT_STATE_OFF & 0xffff)
 	add	x10, x9, x10
 	ldr	x11, [x10, #GL2_PT_OFF_MON_TTBR0]
 	cbz	x11, .Lmon_ttbr0_restored
 	mrs	x12, tcr_el1
-	cmp	x12, x27
-	b.eq	.Lmon_tcr_restored
-	/*
-	 * Break-before-make restoring caller TCR_EL1 and TTBR0_EL1:
-	 * set EPD0=1, flush local EL2&0 TLB while EPD0=1 whenever any non-EPD0
-	 * geometry bit changed, then install caller TTBR0_EL1 and TCR_EL1.
-	 */
 	eor	x15, x12, x27
+	bic	x15, x15, #0x80		/* non-EPD0 geometry difference */
+	tbnz	x27, #22, .Lmon_exit_a1_1
+
+	/* A1 == 0 exit */
+	cmp	x12, x27
+	b.eq	.Lmon_exit_a1_0_fast
 	orr	x13, x12, #0x80
 	msr	tcr_el1, x13
 	isb
-	bic	x15, x15, #0x80
-	cbz	x15, .Lmon_exit_no_tlbi
+	cbz	x15, .Lmon_exit_a1_0_no_tlbi
 	dsb	nsh
 	tlbi	alle2
 	dsb	nsh
 	isb
-.Lmon_exit_no_tlbi:
+.Lmon_exit_a1_0_no_tlbi:
 	msr	ttbr0_el1, x26
 	isb
+	cmp	x13, x27
+	b.eq	.Lmon_ttbr0_restored
 	msr	tcr_el1, x27
 	isb
 	b	.Lmon_ttbr0_restored
-.Lmon_tcr_restored:
+.Lmon_exit_a1_0_fast:
 	msr	ttbr0_el1, x26
+	b	.Lmon_ttbr0_restored
+
+.Lmon_exit_a1_1:
+	/*
+	 * A1 == 1 exit: set EPD0=1 so mon_ttbr0 cannot be walked under caller
+	 * ASID or caller TTBR0 under mon_asid, flush local TLB only if non-EPD0
+	 * geometry changed, restore TTBR1_EL1 (ASID) and TTBR0_EL1, then TCR.
+	 */
+	orr	x13, x12, #0x80
+	msr	tcr_el1, x13
+	isb
+	cbz	x15, .Lmon_exit_a1_1_no_tlbi
+	dsb	nsh
+	tlbi	alle2
+	dsb	nsh
+	isb
+.Lmon_exit_a1_1_no_tlbi:
+	msr	ttbr1_el1, x28
+	msr	ttbr0_el1, x26
+	isb
+	cmp	x13, x27
+	b.eq	.Lmon_ttbr0_restored
+	msr	tcr_el1, x27
+	isb
 .Lmon_ttbr0_restored:
 
 	ldp	x22, x23, [sp], #16
@@ -689,15 +746,15 @@ gl2_ftpm_vectors:
 
 	cbnz	w17, .Labort_rec_raw_args
 	/* Frame is intact at x13: record original call op/arg0/arg1 and caller ELR/SPSR */
-	ldr	x10, [x13, #64]
-	str	x10, [x16, #0x20]	/* orig_op */
-	ldr	x10, [x13, #72]
-	str	x10, [x16, #0x28]	/* orig_arg0 */
 	ldr	x10, [x13, #80]
+	str	x10, [x16, #0x20]	/* orig_op */
+	ldr	x10, [x13, #88]
+	str	x10, [x16, #0x28]	/* orig_arg0 */
+	ldr	x10, [x13, #96]
 	str	x10, [x16, #0x30]	/* orig_arg1 */
-	ldr	x10, [x13, #40]
+	ldr	x10, [x13, #56]
 	str	x10, [x16, #0x68]	/* orig_elr_gl1 */
-	ldr	x10, [x13, #48]
+	ldr	x10, [x13, #64]
 	str	x10, [x16, #0x70]	/* orig_spsr_gl1 */
 	mov	w11, #GL2_PT_CRASH_F_INTACT_FRAME
 	b	.Labort_rec_sysregs

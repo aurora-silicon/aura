@@ -308,20 +308,33 @@ and installed the GL2 exception vectors.
   * The monitor never dereferences RAM, page tables, caller batch buffers, or
     its frame table through any kernel-controlled translation.
   * When `mon_ttbr0` is configured by the bootloader, the GL2 entry stub saves
-    caller `TTBR0_EL1` and `TCR_EL1` on the GL2 stack, loads the monitor's own
-    immutable `TTBR0` root (built in monitor-owned `GL2_PT_FRAME_MONITOR` pages,
-    mapping RAM and the frame table with `nG=1` and SPRR slot 1 `G:RW, N:--`
-    under a reserved ASID `mon_asid` with `TCR_EL1` configured for `EPD0=0`,
-    `A1=0`, `TG0=16 KiB`, `T0SZ=16`, Inner Shareable WB-WA), and restores
-    caller `TTBR0_EL1` and `TCR_EL1` on exit (including on abort).
-  * Because `mon_ttbr0` entries are non-global (`nG=1`) under reserved
-    `mon_asid` and carry `N:--`, no `TLBI` is needed on the fast path
-    (`caller_tcr == mon_tcr`). Whenever `caller_tcr != mon_tcr` (for example on
-    4 KiB or 64 KiB user granules, or across a `TG0`/`T0SZ` transition), the
-    entry and exit stubs use architectural break-before-make (`TCR_EL1.EPD0=1`
-    + `isb` -> local `TLBI ALLE2` while `EPD0=1` if any non-`EPD0` geometry bit
-    changed -> `TTBR0_EL1` + `isb` -> target `TCR_EL1` + `isb`), so old- and
-    new-granule TLB entries never coexist.
+    caller `TTBR0_EL1`, `TCR_EL1`, and `TTBR1_EL1` on the GL2 stack and loads
+    the monitor's own immutable `TTBR0` root (built in monitor-owned
+    `GL2_PT_FRAME_MONITOR` pages, mapping RAM and the frame table with `nG=1`
+    and SPRR slot 1 `G:RW, N:--` under reserved `mon_asid`, with `TCR_EL1`
+    configured for `EPD0=0`, `TG0=16 KiB`, `T0SZ=16`, Inner Shareable WB-WA,
+    and **`A1` preserved unchanged** from the caller), restoring caller
+    `TTBR1_EL1`, `TTBR0_EL1`, and `TCR_EL1` on exit (including on abort).
+  * **Flush-free entry and exit for both `A1=0` and `A1=1`:**
+    * When `caller_tcr.A1 == 0` (ASID in `TTBR0_EL1`) and lower-half geometry
+      matches `16 KiB / T0SZ=16`, `msr ttbr0_el1, mon_ttbr0; isb` atomically
+      switches both `BADDR` and `ASID` to `mon_asid` with zero `TLBI` (and zero
+      `MSR TCR_EL1` when `EPD0=0`).
+    * When `caller_tcr.A1 == 1` (ASID in `TTBR1_EL1`, stock Linux arm64), the
+      entry stub preserves `A1=1`, disables `TTBR0` walks (`TCR_EL1.EPD0=1; isb`)
+      if not already set so neither `(user_pgd, mon_asid)` nor
+      `(mon_ttbr0, user_asid)` can be speculatively walked into the TLB,
+      switches `TTBR1_EL1[63:48]` to `mon_asid` (keeping `TTBR1_EL1[47:0]`
+      kernel root `BADDR` identical) and `TTBR0_EL1` to `mon_ttbr0`, then clears
+      `EPD0=0`. Exit symmetrically sets `EPD0=1; isb`, restores `TTBR1_EL1`
+      (updated in the frame slot by `SWITCH_USER_ROOT` when `asid_in_ttbr1=1`)
+      and `TTBR0_EL1`, then restores `TCR_EL1`. Because `A1` and all geometry
+      bits stay unchanged, **zero `TLBI` is issued on entry or exit** for
+      16 KiB calls.
+    * Whenever a non-`EPD0` geometry bit actually differs (e.g., 4 KiB or
+      64 KiB user granules or a `TG0`/`T0SZ` transition), entry and exit issue
+      a local `TLBI ALLE2` while `EPD0=1` so old- and new-granule TLB entries
+      never coexist.
   * The entry stub immediately masks all asynchronous exceptions
     (`msr daifset, #0xf`) on entry so `SError` or `Debug` cannot interrupt the
     prologue or epilogue outside `GL2_FRAME_LIVE`.

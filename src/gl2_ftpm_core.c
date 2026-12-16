@@ -1442,12 +1442,14 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			if (arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
 			else
-				res.rc = gl2_pt_switch_user_root_ex(pt, cpu_id, arg0, arg1,
-								    arg2, arg3,
-								    (pt->mon_ttbr0 != 0) ?
-								    &caller_ctx[0] : NULL,
-								    (pt->mon_ttbr0 != 0) ?
-								    &caller_ctx[1] : NULL);
+				res.rc = gl2_pt_switch_user_root_ctx(pt, cpu_id, arg0, arg1,
+								     arg2, arg3,
+								     (pt->mon_ttbr0 != 0) ?
+								     &caller_ctx[0] : NULL,
+								     (pt->mon_ttbr0 != 0) ?
+								     &caller_ctx[1] : NULL,
+								     (pt->mon_ttbr0 != 0) ?
+								     &caller_ctx[2] : NULL);
 			break;
 
 		case GL2_PT_OP_ARM_CPU: {
@@ -1462,7 +1464,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				.hcr_el2 = ftpm_hcr_el2(),
 				.hcrx_el2 = ftpm_hcrx_el2(),
 				.ttbr0_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[0] : ftpm_ttbr0_el1(),
-				.ttbr1_el1 = ftpm_ttbr1_el1(),
+				.ttbr1_el1 = (pt->mon_ttbr0 != 0) ? caller_ctx[2] : ftpm_ttbr1_el1(),
 				.sprr_perm_el1 = ftpm_sprr_perm_el1(),
 				.sprr_perm_el0 = ftpm_sprr_perm_el0(),
 				.sprr_umask0 = ftpm_sprr_umask0(),

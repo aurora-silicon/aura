@@ -4140,11 +4140,12 @@ static bool gl2_pt_granule_from_tg0(uint64_t tg0, uint32_t *gran_out)
 	return false;
 }
 
-int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
-				   uint64_t root_pa, uint64_t asid_and_flags,
-				   uint64_t arg2, uint64_t arg3,
-				   uint64_t *caller_ttbr0_slot,
-				   uint64_t *caller_tcr_slot)
+int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
+				    uint64_t root_pa, uint64_t asid_and_flags,
+				    uint64_t arg2, uint64_t arg3,
+				    uint64_t *caller_ttbr0_slot,
+				    uint64_t *caller_tcr_slot,
+				    uint64_t *caller_ttbr1_slot)
 {
 	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
 
@@ -4274,7 +4275,10 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 		uint64_t new_ttbr1 = (asid << 48) |
 				     (pt->kernel_root_pa & GL2_PTE_OA_MASK) |
 				     (uint64_t)pt->host_ttbr1_cnp;
-		gl2_pt_write_ttbr1(pt, new_ttbr1);
+		if (caller_ttbr1_slot)
+			*caller_ttbr1_slot = new_ttbr1;
+		else
+			gl2_pt_write_ttbr1(pt, new_ttbr1);
 	} else {
 		new_ttbr0 = (asid << 48) | (root_pa & baddr_mask) | (cnp ? 1ULL : 0ULL);
 	}
@@ -4289,7 +4293,8 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 			*caller_tcr_slot = new_tcr;
 		else
 			gl2_pt_write_tcr(pt, new_tcr);
-		gl2_pt_tlbi_local(pt);
+		if (((new_tcr ^ cur_tcr) & ~GL2_TCR_EPD0) != 0ULL)
+			gl2_pt_tlbi_local(pt);
 	}
 
 	uint64_t prev_root = cpu->active_user_root_pa;
@@ -4302,6 +4307,17 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
 	gl2_pt_unpin_root(pt, prev_root);
 	return GL2_PT_OK;
+}
+
+int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t root_pa, uint64_t asid_and_flags,
+				   uint64_t arg2, uint64_t arg3,
+				   uint64_t *caller_ttbr0_slot,
+				   uint64_t *caller_tcr_slot)
+{
+	return gl2_pt_switch_user_root_ctx(pt, cpu_id, root_pa, asid_and_flags,
+					   arg2, arg3, caller_ttbr0_slot,
+					   caller_tcr_slot, NULL);
 }
 
 int64_t gl2_pt_switch_user_root(struct gl2_pt_state *pt, uint32_t cpu_id,

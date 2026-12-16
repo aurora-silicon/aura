@@ -107,8 +107,8 @@
 #define GL2_VTCR_DS			(1ULL << 32)
 #define GL2_VTCR_SL2			(1ULL << 33)
 
-/* TCR_EL1 masks for monitor-owned TTBR0 (EPD0=0, A1=0, TG0=16K, T0SZ=16, IS WB-WA) */
-#define GL2_MON_TCR_CLR			0x0040FFBFULL
+/* TCR_EL1 masks for monitor-owned TTBR0 (EPD0=0, TG0=16K, T0SZ=16, IS WB-WA; preserves A1) */
+#define GL2_MON_TCR_CLR			0x0000FFBFULL
 #define GL2_MON_TCR_SET			0x0000B510ULL
 
 /* Fixed byte offsets inside struct gl2_pt_state read by entry/abort assembly */
@@ -543,6 +543,12 @@ int64_t gl2_pt_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t table_pa, uint64_t index,
 			     uint64_t expected_old_pte, uint64_t new_pte,
 			     uint64_t expected_level, uint64_t *actual_old_out);
+int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
+				    uint64_t root_pa, uint64_t asid_and_flags,
+				    uint64_t arg2, uint64_t arg3,
+				    uint64_t *caller_ttbr0_slot,
+				    uint64_t *caller_tcr_slot,
+				    uint64_t *caller_ttbr1_slot);
 int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 				   uint64_t root_pa, uint64_t asid_and_flags,
 				   uint64_t arg2, uint64_t arg3,

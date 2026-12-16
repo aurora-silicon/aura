@@ -5418,6 +5418,94 @@ static void test_patch_exec_and_exec_reclamation_lifecycle(void)
 	env_destroy(&env);
 }
 
+static void test_mon_tcr_preserves_a1_and_deferred_ttbr1_switch(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+	gl2_pt_register_cpu(&env.pt, 0);
+
+	/* 1. mon_tcr_clr must NOT clear A1 so stock Linux (A1=1) takes zero TLBI */
+	assert((env.pt.mon_tcr_clr & GL2_TCR_A1) == 0ULL);
+
+	const uint64_t linux_tcr_a1_user =
+		16ULL | GL2_TCR_TG0_16K | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
+		(16ULL << GL2_TCR_T1SZ_SHIFT) | GL2_TCR_TG1_16K | GL2_TCR_A1 |
+		(5ULL << 32) | (1ULL << 36);
+	const uint64_t linux_tcr_a1_kthread = linux_tcr_a1_user | GL2_TCR_EPD0;
+	const uint64_t linux_tcr_a1_4k = (linux_tcr_a1_user & ~GL2_TCR_TG0_MASK) | GL2_TCR_TG0_4K;
+
+	uint64_t mon_u = (linux_tcr_a1_user & ~env.pt.mon_tcr_clr) | env.pt.mon_tcr_set;
+	uint64_t mon_k = (linux_tcr_a1_kthread & ~env.pt.mon_tcr_clr) | env.pt.mon_tcr_set;
+	uint64_t mon_4k = (linux_tcr_a1_4k & ~env.pt.mon_tcr_clr) | env.pt.mon_tcr_set;
+
+	assert((mon_u & GL2_TCR_A1) == GL2_TCR_A1);
+	assert(((mon_u ^ linux_tcr_a1_user) & ~GL2_TCR_EPD0) == 0ULL);
+	assert(mon_u == linux_tcr_a1_user);
+	assert(((mon_k ^ linux_tcr_a1_kthread) & ~GL2_TCR_EPD0) == 0ULL);
+	assert(((mon_4k ^ linux_tcr_a1_4k) & ~GL2_TCR_EPD0) == GL2_TCR_TG0_16K);
+
+	/* 2. A1=1 SWITCH_USER_ROOT updates deferred caller_ttbr1_slot without live TTBR1 write */
+	uint64_t pfn_k0 = 90, pfn_u0 = 91, pfn_u1 = 92, pfn_4k = 93;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_k0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u1), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_4k), GL2_PT_FRAME_USER_4K_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+
+	env.pt.kernel_root_pa = pfn_pa(pfn_k0);
+	env.pt.asid_in_ttbr1 = 1U;
+
+	struct gl2_pt_arm_regs host_regs = make_valid_host_regs(pfn_pa(pfn_k0), true);
+
+	host_regs.tcr_el1 = linux_tcr_a1_kthread;
+	host_regs.ttbr1_el1 = (7ULL << 48) | pfn_pa(pfn_k0);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &host_regs, host_arm_hw, &env) == GL2_PT_OK);
+
+	uint64_t slot_ttbr0 = pfn_pa(pfn_u0);
+	uint64_t slot_tcr = linux_tcr_a1_user;
+	uint64_t slot_ttbr1 = (7ULL << 48) | pfn_pa(pfn_k0);
+	uint64_t loc_before = env.tlbi_local_count;
+
+	/* Same-granule switch under A1=1: updates deferred slot_ttbr1 + slot_ttbr0, zero TLBI */
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_u1), 42ULL, 0ULL, 0ULL,
+					   &slot_ttbr0, &slot_tcr, &slot_ttbr1) == GL2_PT_OK);
+	assert(slot_ttbr0 == pfn_pa(pfn_u1));
+	assert(slot_ttbr1 == ((42ULL << 48) | pfn_pa(pfn_k0)));
+	assert(env.ttbr1_writes == 0ULL);
+	assert(env.tlbi_local_count == loc_before);
+
+	/* Reserved mon_asid still rejected under A1=1 without mutating slots */
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_u0), TEST_MON_ASID, 0ULL, 0ULL,
+					   &slot_ttbr0, &slot_tcr, &slot_ttbr1) ==
+	       GL2_PT_ERR_ACCES);
+	assert(slot_ttbr1 == ((42ULL << 48) | pfn_pa(pfn_k0)));
+
+	/* EPD0-only toggle under A1=1: updates slot_tcr, ZERO local TLBI */
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_u0),
+					   43ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					   0ULL, GL2_TCR_EPD0,
+					   &slot_ttbr0, &slot_tcr, &slot_ttbr1) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_EPD0) == GL2_TCR_EPD0);
+	assert(slot_ttbr1 == ((43ULL << 48) | pfn_pa(pfn_k0)));
+	assert(env.tlbi_local_count == loc_before);
+
+	/* 16K -> 4K granule switch DOES trigger local TLBI */
+	assert(gl2_pt_switch_user_root_ctx(&env.pt, 0, pfn_pa(pfn_4k),
+					   44ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					   GL2_TCR_TG0_MASK | GL2_TCR_EPD0, GL2_TCR_TG0_4K,
+					   &slot_ttbr0, &slot_tcr, &slot_ttbr1) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+	assert(slot_ttbr1 == ((44ULL << 48) | pfn_pa(pfn_k0)));
+	assert(env.tlbi_local_count == loc_before + 1ULL);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -5454,6 +5542,7 @@ int main(void)
 	test_insn_scanner_policy_and_approve_exec();
 	test_adopt_kernel_text_promotion_and_rollback();
 	test_patch_exec_and_exec_reclamation_lifecycle();
+	test_mon_tcr_preserves_a1_and_deferred_ttbr1_switch();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.10)\n");
 	return 0;
 }
