@@ -1325,7 +1325,6 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 						       struct gl2_ftpm_state *st,
 						       struct gl2_pt_state *pt,
 						       struct gl2_pt_diag_view *diag,
-						       uint32_t token,
 						       uint32_t cpu_id,
 						       uint64_t op,
 						       uint64_t arg0, uint64_t arg1,
@@ -1385,7 +1384,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
 			res.rc = GL2_PT_ERR_INVAL;
 		else
-			res.rc = gl2_pt_dispatch_set_layout(st, pt, token, base, arg0);
+			res.rc = gl2_pt_dispatch_set_layout(st, pt, ftpm_cpu_token(), base, arg0);
 		break;
 
 	case GL2_PT_OP_ADOPT:
@@ -1394,7 +1393,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			gl2_pt_record_adopt_precond_fail(pt, res.rc, arg0);
 			gl2_pt_diag_sync_adopt(pt, diag);
 		} else {
-			res.rc = gl2_pt_dispatch_adopt(st, pt, diag, token, cpu_id, base,
+			res.rc = gl2_pt_dispatch_adopt(st, pt, diag, ftpm_cpu_token(), cpu_id, base,
 						       arg0, arg1);
 		}
 		break;
@@ -1638,7 +1637,6 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 	struct gl2_ftpm_mailbox *mb = (struct gl2_ftpm_mailbox *)(base + GL2_FTPM_MBOX_OFF);
 	struct gl2_pt_state *pt = (struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
 	struct gl2_dispatch_ret res = { GL2_PT_ERR_NOSYS, 0ULL };
-	uint32_t token = ftpm_cpu_token();
 
 	/* Verify we are genuinely executing inside hardware Guarded Mode (GL2) */
 	if (!(ftpm_gxf_status() & 1ULL)) {
@@ -1655,11 +1653,15 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 	if (op >= GL2_PT_OP_BASE && op <= 0x01FFULL) {
 		struct gl2_pt_diag_view *diag =
 			(struct gl2_pt_diag_view *)(base + GL2_FTPM_RO_OFF + GL2_PT_DIAG_RO_OFF);
-		return gl2_pt_dispatch_service(base, st, pt, diag, token,
-					       ftpm_cpu_id(base), op,
+		uint32_t cpu_id = (uint32_t)(caller_ctx[3] >> 32);
+
+		return gl2_pt_dispatch_service(base, st, pt, diag,
+					       cpu_id, op,
 					       arg0, arg1, arg2, arg3, arg4,
 					       caller_ctx);
 	}
+
+	uint32_t token = ftpm_cpu_token();
 
 	switch (op) {
 	case GL2_FTPM_OP_PING:

@@ -2165,11 +2165,20 @@ void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 
 	struct gl2_pt_cpu_diag *c = &diag->cpus[cpu_id];
 
+	/*
+	 * Each cpu_id slot is written solely by that CPU while running in GL2
+	 * with DAIF masked, so relaxed single-copy-atomic load/add/store avoids
+	 * two LSE ldadd RMWs per monitor call while keeping cross-CPU reads clean.
+	 */
 	if (op >= GL2_PT_OP_BASE && op < GL2_PT_OP_BASE + GL2_PT_DIAG_OP_SLOTS) {
-		__atomic_fetch_add(&c->op_counts[op - GL2_PT_OP_BASE], 1ULL,
-				   __ATOMIC_RELAXED);
+		uint64_t *slot = &c->op_counts[op - GL2_PT_OP_BASE];
+
+		__atomic_store_n(slot, __atomic_load_n(slot, __ATOMIC_RELAXED) + 1ULL,
+				 __ATOMIC_RELAXED);
 	}
-	__atomic_fetch_add(&c->total_calls, 1ULL, __ATOMIC_RELAXED);
+	__atomic_store_n(&c->total_calls,
+			 __atomic_load_n(&c->total_calls, __ATOMIC_RELAXED) + 1ULL,
+			 __ATOMIC_RELAXED);
 
 	if (rc < 0 && op != GL2_PT_OP_GET_LAST_ERR) {
 		__atomic_store_n(&c->last_err, rc, __ATOMIC_RELAXED);
