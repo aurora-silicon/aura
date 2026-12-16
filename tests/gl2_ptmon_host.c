@@ -293,10 +293,10 @@ static uint64_t mk_s2_l2_blk_pte(uint64_t pa, bool read, bool write)
 	       PTE_AF | GL2_PTE_VALID;
 }
 
-/* Valid 16 KiB Stage-2 VTCR_EL2 for a single non-concatenated root at level 0..3 */
+/* Valid 16 KiB Stage-2 VTCR_EL2 for level 0..3 (ARMv8-A 16 KiB: SL0 = 3 - level) */
 static uint64_t mk_valid_vtcr(uint32_t level, uint32_t t0sz)
 {
-	static const uint64_t lvl_to_sl0[4] = { 2ULL, 1ULL, 0ULL, 3ULL };
+	static const uint64_t lvl_to_sl0[4] = { 3ULL, 2ULL, 1ULL, 0ULL };
 
 	return (uint64_t)t0sz |
 	       (lvl_to_sl0[level] << GL2_VTCR_SL0_SHIFT) |
@@ -2177,7 +2177,7 @@ static void test_regs_mode_lifecycle_and_structural_checks(void)
 
 	/* Stage-2 & KVM ops accept any aligned root while enforcing HCR/VTCR checks */
 	uint64_t s2_untyped = pfn_pa(90);
-	uint64_t vtcr_l1 = GL2_VTCR_TG0_16K | (1ULL << GL2_VTCR_SL0_SHIFT) | 24ULL;
+	uint64_t vtcr_l1 = GL2_VTCR_TG0_16K | (2ULL << GL2_VTCR_SL0_SHIFT) | 24ULL;
 	uint64_t guest_hcr = (1ULL << 34) | (1ULL << 20) | (1ULL << 1) | (1ULL << 0);
 
 	assert(gl2_pt_set_stage2(&env.pt, 0, s2_untyped, (5ULL << 48), vtcr_l1) == GL2_PT_OK);
@@ -2741,7 +2741,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	/* --- Concatenated Stage-2 roots (16 KiB granule, FULL mode) --- */
 	uint64_t vmid_meta = (12ULL << 48);
 	uint64_t guest_hcr = GL2_PT_HCR_GUEST_MUST_SET;
-	uint64_t vtcr_l2_16 = mk_valid_vtcr(2, 24); /* SL0=0 (L2), T0SZ=24 -> 40-bit IPA, 16 pages */
+	uint64_t vtcr_l2_16 = mk_valid_vtcr(2, 24); /* SL0=1 (L2), T0SZ=24 -> 40-bit IPA, 16 pages */
 
 	/* Type all 16 contiguous pages as S2_PT L2 roots */
 	for (uint32_t i = 0; i < 16; i++) {
@@ -3532,6 +3532,157 @@ static void test_crash_record_panic_entry_and_breadcrumbs(void)
 	env_destroy(&env);
 }
 
+/*
+ * Build a raw Linux KVM 16 KiB VTCR_EL2 directly from the architecture/Linux
+ * formula (SL0 = 3 - start_level, TG0 = 0b10, PS = 0b011 for 42-bit host)
+ * without going through mk_valid_vtcr().
+ */
+static uint64_t mk_linux_16k_vtcr(uint32_t ipa_bits, uint32_t start_level, uint32_t ps_code)
+{
+	uint64_t t0sz = 64ULL - (uint64_t)ipa_bits;
+	uint64_t sl0 = 3ULL - (uint64_t)start_level;
+
+	return t0sz |
+	       (sl0 << 6) |
+	       (1ULL << 8) |  /* IRGN0 WBWA */
+	       (1ULL << 10) | /* ORGN0 WBWA */
+	       (3ULL << 12) | /* SH0 Inner */
+	       (2ULL << 14) | /* TG0 16 KiB */
+	       ((uint64_t)ps_code << 16) |
+	       (1ULL << 19) | /* VS 16-bit VMID */
+	       (1ULL << 21) | /* HA */
+	       (1ULL << 31);  /* RES1 */
+}
+
+static void test_stage2_16k_sl0_linux_ipa_modes(void)
+{
+	struct test_env env;
+
+	/* --- Part 1: REGS mode with exact J713 KVM selftest addresses & VMIDs --- */
+	env_init_regs(&env);
+
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(100), false);
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	/*
+	 * Exact hardware calls from J713 (42-bit host PS=0b011, 16 KiB pages):
+	 *   x1 = 0x100c923c000 (16 KiB aligned, not 32 KiB aligned), x2 = 0x34000000000000
+	 *   x1 = 0x10120098000 (32 KiB aligned, not 64 KiB aligned), x2 = 0x2d000000000000
+	 */
+	const uint64_t root_16k = 0x100c923c000ULL;
+	const uint64_t meta_34  = 0x0034000000000000ULL;
+	const uint64_t root_32k = 0x10120098000ULL;
+	const uint64_t meta_2d  = 0x002d000000000000ULL;
+
+	/* VM_MODE_P36V48_* (IPA=36 -> T0SZ=28, L2, SL0=1, 1 page = 16 KiB align) */
+	uint64_t vtcr_p36 = mk_linux_16k_vtcr(36, 2, 3);
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34, vtcr_p36) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_32k, meta_2d, vtcr_p36) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+
+	/* IPA=42 (T0SZ=22, L1, SL0=2, 1 page = 16 KiB align) */
+	uint64_t vtcr_p42 = mk_linux_16k_vtcr(42, 1, 3);
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34, vtcr_p42) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_32k, meta_2d, vtcr_p42) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+
+	/* IPA=37 (T0SZ=27, L2, SL0=1, 2 concatenated pages = 32 KiB align) */
+	uint64_t vtcr_p37 = mk_linux_16k_vtcr(37, 2, 3);
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34, vtcr_p37) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_32k, meta_2d, vtcr_p37) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 2U);
+
+	/* IPA=40 (VM_MODE_P40V48_*: T0SZ=24, L2, SL0=1, 16 concatenated pages = 256 KiB align) */
+	uint64_t vtcr_p40 = mk_linux_16k_vtcr(40, 2, 3);
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34, vtcr_p40) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_32k, meta_2d, vtcr_p40) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0x100c9240000ULL, meta_34, vtcr_p40) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 16U);
+
+	/* Sweeping every Linux KVM IPA size 32..48 bits using Linux's exact stage2_pgtable_levels */
+	for (uint32_t ipa = 32; ipa <= 48; ipa++) {
+		/* Linux: lvls = max(2, ARM64_HW_PGTABLE_LEVELS(ipa - 4)), start = 4 - lvls */
+		uint32_t eff = ipa - 4U;
+		uint32_t lvls = (eff <= 25U) ? 1U :
+				(eff <= 36U) ? 2U :
+				(eff <= 47U) ? 3U : 4U;
+		if (lvls < 2U)
+			lvls = 2U;
+		uint32_t start_lvl = 4U - lvls;
+		uint32_t single_ia = (start_lvl == 0U) ? 48U :
+				     (start_lvl == 1U) ? 47U :
+				     (start_lvl == 2U) ? 36U : 25U;
+		uint32_t expect_pages = (ipa > single_ia) ? (1U << (ipa - single_ia)) : 1U;
+		uint64_t vtcr = mk_linux_16k_vtcr(ipa, start_lvl, 5);
+		uint64_t aligned_root = 0x10100000000ULL;
+
+		assert(gl2_pt_set_stage2(&env.pt, 0, aligned_root, meta_34, vtcr) == GL2_PT_OK);
+		assert(env.pt.cpus[0].active_s2_root_pages == expect_pages);
+		if (expect_pages > 1U) {
+			/* Off by one 16 KiB page fails architectural concatenated alignment */
+			assert(gl2_pt_set_stage2(&env.pt, 0, aligned_root + GL2_PT_PAGE_SIZE,
+						 meta_34, vtcr) == GL2_PT_ERR_INVAL);
+		}
+	}
+
+	/* Verify old 4 KiB SL0=0b00 with T0SZ=24 (40-bit IPA) is now rejected (SL0=0 is L3!) */
+	uint64_t bogus_4k_sl0_p40 = 24ULL | (0ULL << 6) | GL2_VTCR_TG0_16K |
+				    (3ULL << 16) | (1ULL << 19) | (1ULL << 31);
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0x10100000000ULL, meta_34,
+				 bogus_4k_sl0_p40) == GL2_PT_ERR_INVAL);
+	env_destroy(&env);
+
+	/* --- Part 2: FULL mode pins exact level & page count for SL0=1 (L2) and SL0=2 (L1) --- */
+	env_init(&env);
+	const uint64_t pfn_kroot = 100;
+	const uint64_t pfn_s2_l2 = 256; /* 256 KiB aligned */
+	const uint64_t pfn_s2_l1 = 280; /* 16 KiB aligned */
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_l2 + i),
+				     GL2_PT_FRAME_S2_PT, 2, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_l1),
+			     GL2_PT_FRAME_S2_PT, 1, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+
+	/* IPA=36 (SL0=1 -> L2, 1 page): pins page 0 only, refuses L1-typed page */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), meta_34, vtcr_p36) ==
+	       GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l2), meta_34, vtcr_p36) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l2]) == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l2 + 1]) == 0U);
+
+	/* IPA=40 (SL0=1 -> L2, 16 pages): pins all 16 L2 pages */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l2), meta_34, vtcr_p40) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 16U);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l2 + i]) == 1U);
+
+	/* IPA=42 (SL0=2 -> L1, 1 page): pins L1 page and unpins all 16 L2 pages */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), meta_2d, vtcr_p42) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 1U);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l2 + i]) == 0U);
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0, 0, 0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 0U);
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -3557,6 +3708,7 @@ int main(void)
 	test_mpidr_cpu_slot_map_with_gap();
 	test_regs_natural_l0_alignment_and_full_strictness();
 	test_crash_record_panic_entry_and_breadcrumbs();
+	test_stage2_16k_sl0_linux_ipa_modes();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.7)\n");
 	return 0;
 }

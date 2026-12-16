@@ -4326,8 +4326,14 @@ static bool gl2_pt_tcr_t0sz_ok(const struct gl2_pt_state *pt, uint64_t tcr)
 static int gl2_pt_validate_vtcr(uint64_t vtcr, uint32_t *root_level_out,
 				uint32_t *root_pages_out)
 {
-	static const uint8_t sl0_to_lvl[4] = { 2U, 1U, 0U, 3U };
-	static const uint8_t single_ia_bits[4] = { 58U, 47U, 36U, 25U };
+	/*
+	 * ARMv8-A 16 KiB Stage-2 granule (TG0=0b10, DS=0, SL2=0):
+	 *   SL0 = 3 - start_level  (0b00=L3, 0b01=L2, 0b10=L1, 0b11=L0)
+	 * Each 16 KiB level resolves 11 bits (2048 entries); L1/L2/L3 allow
+	 * up to 16 concatenated root pages (+4 IA bits), capped at 48-bit IA.
+	 */
+	static const uint8_t sl0_to_lvl[4] = { 3U, 2U, 1U, 0U };
+	static const uint8_t single_ia_bits[4] = { 48U, 47U, 36U, 25U };
 	static const uint8_t min_ia_bits[4] = { 48U, 37U, 26U, 16U };
 
 	if ((vtcr & GL2_VTCR_TG0_MASK) != GL2_VTCR_TG0_16K)
