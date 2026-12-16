@@ -449,7 +449,7 @@ struct gl2_pt_state {
 	uintptr_t frame_table_va;  /* monitor-owned VA for frame_table (from boot.mon_ft_va_base) */
 	uint64_t sprr_perm_el1;    /* latched hardware-locked SPRR_PERM_EL1 */
 	uint32_t frozen_path_count;
-	uint32_t frozen_pad;
+	uint32_t hw_has_hcx;       /* 0=unprobed, 1=absent, 2=FEAT_HCX present (cached ID_AA64MMFR1) */
 	struct gl2_pt_frozen_slot frozen_path[GL2_PT_MAX_FROZEN_PATH];
 	struct gl2_pt_adopt_diag adopt_fail;
 #ifdef GL2_PT_HOST

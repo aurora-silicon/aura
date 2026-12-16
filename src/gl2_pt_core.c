@@ -182,6 +182,17 @@ static inline void gl2_pt_write_sctlr(struct gl2_pt_state *pt, uint64_t sctlr)
 #endif
 }
 
+static inline void gl2_pt_write_sctlr_nosync(struct gl2_pt_state *pt, uint64_t sctlr)
+{
+#ifdef GL2_PT_HOST
+	gl2_pt_write_sctlr(pt, sctlr);
+#else
+	(void)pt;
+	/* Synchronized by .Lgl2_return's final isb before GEXIT (never touches M/C/I). */
+	__asm__ volatile("msr sctlr_el1, %0" :: "r"(sctlr) : "memory");
+#endif
+}
+
 static inline void gl2_pt_write_mair(struct gl2_pt_state *pt, uint64_t mair)
 {
 #ifdef GL2_PT_HOST
@@ -189,7 +200,8 @@ static inline void gl2_pt_write_mair(struct gl2_pt_state *pt, uint64_t mair)
 		pt->host_ops->write_mair(mair, pt->host_opaque);
 #else
 	(void)pt;
-	__asm__ volatile("msr mair_el1, %0\n\tisb\n\t" :: "r"(mair) : "memory");
+	/* Exact host baseline match; synchronized by .Lgl2_return's isb before GEXIT. */
+	__asm__ volatile("msr mair_el1, %0" :: "r"(mair) : "memory");
 #endif
 }
 
@@ -200,11 +212,12 @@ static inline void gl2_pt_write_hcr(struct gl2_pt_state *pt, uint64_t hcr)
 		pt->host_ops->write_hcr(hcr, pt->host_opaque);
 #else
 	(void)pt;
-	__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(hcr) : "memory");
+	/* Does not affect GL2 translation or vectors; synchronized by .Lgl2_return's isb. */
+	__asm__ volatile("msr hcr_el2, %0" :: "r"(hcr) : "memory");
 #endif
 }
 
-static inline bool gl2_pt_hw_has_hcx(void)
+static inline bool gl2_pt_hw_probe_hcx(void)
 {
 #ifdef GL2_PT_HOST
 	return true;
@@ -216,15 +229,22 @@ static inline bool gl2_pt_hw_has_hcx(void)
 #endif
 }
 
+static inline bool gl2_pt_hw_has_hcx(const struct gl2_pt_state *pt)
+{
+	if (pt && pt->hw_has_hcx != 0U)
+		return pt->hw_has_hcx == 2U;
+	return gl2_pt_hw_probe_hcx();
+}
+
 static inline void gl2_pt_write_hcrx(struct gl2_pt_state *pt, uint64_t hcrx)
 {
 #ifdef GL2_PT_HOST
 	if (pt->host_ops && pt->host_ops->write_hcrx)
 		pt->host_ops->write_hcrx(hcrx, pt->host_opaque);
 #else
-	(void)pt;
-	if (gl2_pt_hw_has_hcx())
-		__asm__ volatile("msr s3_4_c1_c2_2, %0\n\tisb\n\t" :: "r"(hcrx) : "memory");
+	if (gl2_pt_hw_has_hcx(pt))
+		/* Does not affect GL2; synchronized by .Lgl2_return's isb before GEXIT. */
+		__asm__ volatile("msr s3_4_c1_c2_2, %0" :: "r"(hcrx) : "memory");
 #endif
 }
 
@@ -235,7 +255,8 @@ static inline void gl2_pt_write_vbar(struct gl2_pt_state *pt, uint64_t vbar)
 		pt->host_ops->write_vbar(vbar, pt->host_opaque);
 #else
 	(void)pt;
-	__asm__ volatile("msr vbar_el1, %0\n\tisb\n\t" :: "r"(vbar) : "memory");
+	/* GL2 uses VBAR_GL1 (not VBAR_EL1); synchronized by .Lgl2_return's isb before GEXIT. */
+	__asm__ volatile("msr vbar_el1, %0" :: "r"(vbar) : "memory");
 #endif
 }
 
@@ -246,7 +267,8 @@ static inline void gl2_pt_write_sprr_el0(struct gl2_pt_state *pt, uint64_t val)
 		pt->host_ops->write_sprr_el0(val, pt->host_opaque);
 #else
 	(void)pt;
-	__asm__ volatile("msr s3_6_c15_c1_5, %0\n\tisb\n\t" :: "r"(val) : "memory");
+	/* Does not affect GL2; synchronized by .Lgl2_return's isb before GEXIT. */
+	__asm__ volatile("msr s3_6_c15_c1_5, %0" :: "r"(val) : "memory");
 #endif
 }
 
@@ -261,6 +283,17 @@ static inline void gl2_pt_write_vttbr(struct gl2_pt_state *pt, uint64_t vttbr)
 #endif
 }
 
+static inline void gl2_pt_write_vttbr_nosync(struct gl2_pt_state *pt, uint64_t vttbr)
+{
+#ifdef GL2_PT_HOST
+	gl2_pt_write_vttbr(pt, vttbr);
+#else
+	(void)pt;
+	/* Used only when no different previous S2 root is unpinned; .Lgl2_return runs isb. */
+	__asm__ volatile("msr vttbr_el2, %0" :: "r"(vttbr) : "memory");
+#endif
+}
+
 static inline void gl2_pt_write_vtcr(struct gl2_pt_state *pt, uint64_t vtcr)
 {
 #ifdef GL2_PT_HOST
@@ -268,7 +301,8 @@ static inline void gl2_pt_write_vtcr(struct gl2_pt_state *pt, uint64_t vtcr)
 		pt->host_ops->write_vtcr(vtcr, pt->host_opaque);
 #else
 	(void)pt;
-	__asm__ volatile("msr vtcr_el2, %0\n\tisb\n\t" :: "r"(vtcr) : "memory");
+	/* Synchronized by following gl2_pt_write_vttbr() or .Lgl2_return's isb before GEXIT. */
+	__asm__ volatile("msr vtcr_el2, %0" :: "r"(vtcr) : "memory");
 #endif
 }
 
@@ -2062,6 +2096,9 @@ int gl2_pt_init_state(struct gl2_pt_state *pt, const struct gl2_pt_boot_info *bo
 		return GL2_PT_ERR_INVAL;
 
 	pt->sprr_perm_el1 = sprr_perm_el1;
+#ifndef GL2_PT_LOADER
+	pt->hw_has_hcx = gl2_pt_hw_probe_hcx() ? 2U : 1U;
+#endif
 	pt->layout_set = 1U;
 	pt->active = 1U;
 	return GL2_PT_OK;
@@ -2668,6 +2705,7 @@ int64_t gl2_pt_set_layout_ex(struct gl2_pt_state *pt, uint64_t layout_flags,
 						GL2_PT_LAYOUT_KERN_LVL_SHIFT);
 	pt->asid_in_ttbr1 = (layout_flags & GL2_PT_LAYOUT_ASID_IN_TTBR1) ? 1U : 0U;
 	pt->sprr_perm_el1 = sprr_perm_el1;
+	pt->hw_has_hcx = gl2_pt_hw_probe_hcx() ? 2U : 1U;
 	gl2_pt_init_policy_masks(pt);
 	if (monitor_va_base != 0)
 		pt->monitor_va_base = monitor_va_base;
@@ -5146,6 +5184,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		pt->host_vbar_el1 = cur_regs->vbar_el1;
 		pt->host_sprr_perm_el0 = cur_regs->sprr_perm_el0;
 		pt->host_sprr_umask0 = cur_regs->sprr_umask0;
+		pt->hw_has_hcx = gl2_pt_hw_probe_hcx() ? 2U : 1U;
 		__atomic_store_n(&pt->host_baseline_captured, 1U, __ATOMIC_RELEASE);
 		gl2_pt_clean_poc(pt, offsetof(struct gl2_pt_state, cpus));
 	} else if (!gl2_pt_is_regs_mode(pt) && cpu->host_vbar_el1 == 0 &&
@@ -5257,7 +5296,8 @@ int64_t gl2_pt_set_tcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 		gl2_pt_write_tcr(pt, tcr_el1);
 	cpu->active_user_granule = (uint8_t)new_gran;
 	cpu->active_user_t0sz = (uint8_t)t0sz;
-	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
+	if (next_tcr_latched != cur_tcr_latched)
+		__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
 
 	return GL2_PT_OK;
 }
@@ -5287,8 +5327,9 @@ int64_t gl2_pt_set_sctlr(struct gl2_pt_state *pt, uint32_t cpu_id,
 				     &next_sctlr_latched))
 		return GL2_PT_ERR_ACCES;
 
-	gl2_pt_write_sctlr(pt, sctlr_el1);
-	__atomic_store_n(&cpu->sctlr_oneway_latched, next_sctlr_latched, __ATOMIC_RELEASE);
+	gl2_pt_write_sctlr_nosync(pt, sctlr_el1);
+	if (next_sctlr_latched != cur_sctlr_latched)
+		__atomic_store_n(&cpu->sctlr_oneway_latched, next_sctlr_latched, __ATOMIC_RELEASE);
 	return GL2_PT_OK;
 }
 
@@ -5390,7 +5431,11 @@ int64_t gl2_pt_set_stage2(struct gl2_pt_state *pt, uint32_t cpu_id,
 		uint64_t prev = cpu->active_s2_root_pa;
 		uint32_t prev_pages = cpu->active_s2_root_pages;
 
-		gl2_pt_write_vttbr(pt, 0ULL);
+		/* Synchronize VTTBR_EL2=0 before releasing an active root's pin */
+		if (prev != 0)
+			gl2_pt_write_vttbr(pt, 0ULL);
+		else
+			gl2_pt_write_vttbr_nosync(pt, 0ULL);
 		cpu->active_s2_root_pa = 0;
 		cpu->active_s2_root_pages = 0;
 		gl2_pt_unpin_s2_root_pages(pt, prev, prev_pages);
@@ -5421,7 +5466,11 @@ int64_t gl2_pt_set_stage2(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint32_t prev_pages = cpu->active_s2_root_pages;
 
 	gl2_pt_write_vtcr(pt, vtcr_el2);
-	gl2_pt_write_vttbr(pt, new_vttbr);
+	/* Synchronize VTTBR_EL2 before unpinning a different previous Stage-2 root */
+	if (prev != 0 && (prev != s2_root_pa || prev_pages != req_pages))
+		gl2_pt_write_vttbr(pt, new_vttbr);
+	else
+		gl2_pt_write_vttbr_nosync(pt, new_vttbr);
 	cpu->active_s2_root_pa = s2_root_pa;
 	cpu->active_s2_root_pages = (uint8_t)req_pages;
 	gl2_pt_unpin_s2_root_pages(pt, prev, prev_pages);
@@ -5443,7 +5492,7 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_PERM;
 	if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if (!gl2_pt_hw_has_hcx() && guest_hcrx_el2 != 0)
+	if (!gl2_pt_hw_has_hcx(pt) && guest_hcrx_el2 != 0)
 		return GL2_PT_ERR_INVAL;
 	if (!gl2_pt_hcr_guest_valid(pt, guest_hcr_el2))
 		return GL2_PT_ERR_ACCES;
@@ -5500,7 +5549,11 @@ int64_t gl2_pt_enter_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint32_t prev_pages = cpu->active_s2_root_pages;
 
 	gl2_pt_write_vtcr(pt, vtcr_el2);
-	gl2_pt_write_vttbr(pt, new_vttbr);
+	/* Synchronize VTTBR_EL2 before unpinning a different previous Stage-2 root */
+	if (prev != 0 && (prev != s2_root_pa || prev_pages != req_pages))
+		gl2_pt_write_vttbr(pt, new_vttbr);
+	else
+		gl2_pt_write_vttbr_nosync(pt, new_vttbr);
 	gl2_pt_write_hcrx(pt, guest_hcrx_el2);
 	gl2_pt_write_hcr(pt, guest_hcr_el2);
 	if (gvbar != 0) {
@@ -5543,7 +5596,11 @@ int64_t gl2_pt_leave_guest_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 		uint64_t prev = cpu->active_s2_root_pa;
 		uint32_t prev_pages = cpu->active_s2_root_pages;
 
-		gl2_pt_write_vttbr(pt, 0ULL);
+		/* Synchronize VTTBR_EL2=0 before releasing an active root's pin */
+		if (prev != 0)
+			gl2_pt_write_vttbr(pt, 0ULL);
+		else
+			gl2_pt_write_vttbr_nosync(pt, 0ULL);
 		cpu->active_s2_root_pa = 0;
 		cpu->active_s2_root_pages = 0;
 		gl2_pt_unpin_s2_root_pages(pt, prev, prev_pages);
