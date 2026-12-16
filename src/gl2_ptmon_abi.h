@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(0)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(1)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -50,8 +50,8 @@
 #define GL2_PT_OP_BASE			_GL2_PT_ULL(0x0100)
 #define GL2_PT_OP_VERSION		_GL2_PT_ULL(0x0100) /* -> x0=version, x1=features */
 #define GL2_PT_OP_GET_CAPS		_GL2_PT_ULL(0x0101) /* x1=cap_id -> x0=0, x1=val */
-#define GL2_PT_OP_SET_LAYOUT		_GL2_PT_ULL(0x0102) /* x1=phys_map_va, x2=ft_va, x3=flags */
-#define GL2_PT_OP_ADOPT			_GL2_PT_ULL(0x0103) /* x1=root_pa, x2=flags */
+#define GL2_PT_OP_SET_LAYOUT		_GL2_PT_ULL(0x0102) /* x1=layout_flags */
+#define GL2_PT_OP_ADOPT			_GL2_PT_ULL(0x0103) /* x1=root_pa, x2=flags (activation only) */
 #define GL2_PT_OP_RETYPE		_GL2_PT_ULL(0x0104) /* x1=page_pa, x2=type, x3=lvl, x4=flags */
 #define GL2_PT_OP_WRITE_ENTRY		_GL2_PT_ULL(0x0105) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl */
 #define GL2_PT_OP_WRITE_BATCH		_GL2_PT_ULL(0x0106) /* x1=batch_pa, x2=cnt, x3=flags -> x1=fail_idx */
@@ -59,15 +59,19 @@
 #define GL2_PT_OP_CMPXCHG_ENTRY		_GL2_PT_ULL(0x0108) /* x1=tbl_pa, x2=idx, x3=old, x4=new, x5=lvl -> x1=actual */
 #define GL2_PT_OP_SWITCH_USER_ROOT	_GL2_PT_ULL(0x0109) /* x1=root_pa, x2=ttbr0_meta */
 #define GL2_PT_OP_APPROVE_EXEC		_GL2_PT_ULL(0x010A) /* x1=start_pa, x2=pages, x3=flags -> x1=fail_idx */
+#define GL2_PT_OP_PARK			_GL2_PT_ULL(0x010B) /* Park secondary CPU during activation */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0) /* 32 MiB L2 block leaves validated per-frame */
 #define GL2_PT_FEAT_BATCH		(_GL2_PT_ULL(1) << 1) /* All-or-nothing WRITE_BATCH supported */
 #define GL2_PT_FEAT_XCHG		(_GL2_PT_ULL(1) << 2) /* XCHG_ENTRY and CMPXCHG_ENTRY supported */
 #define GL2_PT_FEAT_EXEC_APPROVE	(_GL2_PT_ULL(1) << 3) /* APPROVE_EXEC backed by live code scanner */
-#define GL2_PT_FEAT_READY		(_GL2_PT_ULL(1) << 4) /* Frame table reserved; ready for SET_LAYOUT/ADOPT */
+#define GL2_PT_FEAT_READY		(_GL2_PT_ULL(1) << 4) /* Frame table + monitor TTBR0 reserved */
 #define GL2_PT_FEAT_ACTIVE		(_GL2_PT_ULL(1) << 5) /* Kernel root adopted; enforcement active */
 #define GL2_PT_FEAT_LOCKED_EL1		(_GL2_PT_ULL(1) << 6) /* Hardware SPRR_CONFIG + KERNEL_PERM locked */
+#define GL2_PT_FEAT_EXEC_REVOKE		(_GL2_PT_ULL(1) << 7) /* RETYPE(KERNEL_EXEC -> ORDINARY) supported */
+#define GL2_PT_FEAT_MON_TTBR0		(_GL2_PT_ULL(1) << 8) /* Monitor uses private TTBR0 for RAM/FT access */
+#define GL2_PT_FEAT_PARK		(_GL2_PT_ULL(1) << 9) /* GL2_PT_OP_PARK activation barrier supported */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0) /* Maximum entries per WRITE_BATCH */
@@ -77,6 +81,7 @@
 #define GL2_PT_CAP_FRAME_TABLE_PA	_GL2_PT_ULL(4) /* Physical base of frame table (0 if unreserved) */
 #define GL2_PT_CAP_FRAME_TABLE_SIZE	_GL2_PT_ULL(5) /* Reserved frame table bytes (0 if unreserved) */
 #define GL2_PT_CAP_MAX_CPUS		_GL2_PT_ULL(6) /* Maximum CPUs supported by monitor */
+#define GL2_PT_CAP_MON_ASID		_GL2_PT_ULL(7) /* Reserved ASID for monitor private TTBR0 */
 
 /* Explicit status / error codes (match POSIX negative errno magnitudes) */
 #define GL2_PT_OK			0
@@ -100,12 +105,15 @@
 #define GL2_PT_ROOT_USER		_GL2_PT_U(0) /* Lower VA space (TTBR0) */
 #define GL2_PT_ROOT_KERNEL		_GL2_PT_U(1) /* Upper VA space (TTBR1) */
 
-/* GL2_PT_OP_SET_LAYOUT flags (x3) */
+/* GL2_PT_OP_SET_LAYOUT flags (x1) */
 #define GL2_PT_LAYOUT_USER_LVL_SHIFT	_GL2_PT_U(0)
 #define GL2_PT_LAYOUT_USER_LVL_MASK	_GL2_PT_ULL(0x3)
 #define GL2_PT_LAYOUT_KERN_LVL_SHIFT	_GL2_PT_U(2)
 #define GL2_PT_LAYOUT_KERN_LVL_MASK	(_GL2_PT_ULL(0x3) << 2)
-#define GL2_PT_LAYOUT_FLAGS_MASK	(GL2_PT_LAYOUT_USER_LVL_MASK | GL2_PT_LAYOUT_KERN_LVL_MASK)
+#define GL2_PT_LAYOUT_ASID_IN_TTBR1	(_GL2_PT_ULL(1) << 4) /* OS holds active ASID in TTBR1_EL1 */
+#define GL2_PT_LAYOUT_FLAGS_MASK	(GL2_PT_LAYOUT_USER_LVL_MASK | \
+					 GL2_PT_LAYOUT_KERN_LVL_MASK | \
+					 GL2_PT_LAYOUT_ASID_IN_TTBR1)
 
 /* GL2_PT_OP_ADOPT flags (x2) */
 #define GL2_PT_ADOPT_LEVEL_MASK		_GL2_PT_ULL(0x3) /* bits [1:0]: root table level (0..3) */
@@ -146,6 +154,12 @@ struct gl2_pt_boot_info {
 	uint64_t frame_count;
 	uint32_t user_root_level;
 	uint32_t kernel_root_level;
+	uint64_t mon_ttbr0_pa;       /* L0 root of monitor-owned private TTBR0 tables */
+	uint64_t mon_ttbr0_size;     /* Total bytes of monitor TTBR0 table pages */
+	uint64_t mon_phys_va_base;   /* Lower-half VA mapping ram_base inside mon_ttbr0 */
+	uint64_t mon_ft_va_base;     /* Lower-half VA mapping frame_table_pa inside mon_ttbr0 */
+	uint32_t mon_asid;           /* Reserved 16-bit ASID for mon_ttbr0 (never OS-assigned) */
+	uint32_t reserved0;
 };
 
 #endif /* !__ASSEMBLER__ */
