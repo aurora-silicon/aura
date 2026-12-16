@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.7)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.8)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -68,19 +68,26 @@ treated as `off` and logged.
    traps at EL2.
 6. **Secondary CPU start:** Populate a 64-byte `struct gl2_pt_cpu_start_req` in
    RAM and call `GL2_PT_OP_SET_CPU_START(target_cpu, req_pa, 0)` (`0x0115`).
-   The bootloader's locked-RVBAR reset stub wakes from `WFE`, programs
-   `SPRR_UMASK0`/`SPRR_PERM_EL0`/`SPRR_PERM_EL1`, locks `SPRR_CONFIG_EL1`,
-   enables the MMU on `mon_ttbr0` + `kernel_root_pa`, enables GXF, enters
-   `gl2_ftpm_reset_entry` (`0x0500`) which locks `GXF_CONFIG_EL1` bit 3 and
-   marks the CPU `ARMED`, installs the validated start request, and `gexit`s to
-   `req.entry_va` in `EL2h` with `x0 = req.context_arg`.
+   The bootloader's locked-RVBAR reset stub wakes from `WFE`, enables
+   `SPRR_CONFIG_EL1.EN`, programs `SPRR_UMASK0`/`SPRR_PERM_EL0`/`SPRR_PERM_EL1`,
+   locks `SPRR_CONFIG_EL1` (`0x35`), initializes clean VHE EL2 defaults, and
+   branches to `gl2_ptmon_reset_trampoline` (which enables the MMU on
+   `mon_ttbr0` + `kernel_root_pa`, sets `GXF_CONFIG_EL1 = 1`, sets
+   `GXF_ENTER_EL1 = mon_va + 0x0500`, and executes `genter`). Inside GL2,
+   `gl2_ftpm_reset_entry` (`0x0500`) installs `VBAR_GL1` and `GXF_ABORT_EL1`,
+   switches `GXF_ENTER_EL1` to `0x0100`, locks `GXF_CONFIG_EL1` bit 3, marks
+   the CPU `ARMED`, installs the validated start request, and `gexit`s to
+   `req.entry_va` in `EL2h` with `x0 = req.context_arg`. Any failure before
+   hand-off records `diag->cpu_reset[slot]` and `crash_record` (with the core's
+   `MPIDR_EL1`) to PoC and parks the failing core in `WFE` without rebooting so
+   the boot CPU can poll `RO_VIEW` and report the exact failure.
 7. **Sleep entry & deep-sleep wake:** On power-down, register the wake request
    via `GL2_PT_OP_SET_CPU_START`, then call `GL2_PT_OP_PREPARE_SLEEP(0)`
    (`0x0116`) to clear `SCTLR_EL1.C` and transition to `PARKED_SLEEP` before
    final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
    6 and transitions the CPU to `REARMED`.
 
-### Complete opcode table (ABI v1.7, `0x0100..0x011E`)
+### Complete opcode table (ABI v1.8, `0x0100..0x011E`)
 
 Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
 be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
@@ -92,8 +99,8 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
-| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010007`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
-| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..21)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10304`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
+| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010008`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..21)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10816`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10816`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk + monitor-window freeze |
 | `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
@@ -130,16 +137,34 @@ publishes two structures inside the `RO_VIEW` carveout (`carveout_base + 0x20000
 SPRR slot 8 `G:RW, N:RO`) that the kernel can read directly at native memory
 speed without making `genter` calls:
 
-1. **Per-CPU diagnostics and liveness breadcrumbs (`RO_VIEW + 0x4000`, `10304` bytes):**
+1. **Per-CPU diagnostics, liveness breadcrumbs, and reset-path status (`RO_VIEW + 0x4000`, `10816` bytes):**
    `struct gl2_pt_diag_view` (`magic = 0x474c3244` `"GL2D"`, discoverable via
-   `GL2_PT_CAP_DIAG_RO_OFF` and `GL2_PT_CAP_DIAG_RO_SIZE`) holds each CPU's 32
-   per-opcode 64-bit call counters, last-error record (`last_err`, `last_err_op`,
-   `last_err_arg0`, `last_err_arg1`, `last_err_seq`, `total_calls`), and two
-   always-on 64-bit liveness breadcrumbs:
+   `GL2_PT_CAP_DIAG_RO_OFF` and `GL2_PT_CAP_DIAG_RO_SIZE = 10816`) holds each
+   CPU's 32 per-opcode 64-bit call counters, last-error record (`last_err`,
+   `last_err_op`, `last_err_arg0`, `last_err_arg1`, `last_err_seq`,
+   `total_calls`), two always-on 64-bit liveness breadcrumbs, and (appended at
+   offset `GL2_PT_DIAG_RESET_OFF = 10304` in ABI v1.8, preserving all v1.4–v1.7
+   offsets) `struct gl2_pt_cpu_reset_diag cpu_reset[32]`:
    * `last_op_entered` (`+304`): written in `gl2_ftpm_entry` immediately after
      the entry frame is live as `(++seq << 16) | (op & 0xFFFF)`.
    * `last_op_completed` (`+312`): written in `.Lgl2_return` immediately before
      restoring caller context with the same `(seq << 16) | (op & 0xFFFF)`.
+   * `cpu_reset[slot]` (`+10304 + slot * 16`, 16 bytes per slot: `uint64_t status`,
+     `uint64_t mpidr`): updated by each secondary/waking core across the reset
+     hand-off and cleaned to PoC while the MMU is off so an armed boot CPU can
+     poll progress after `SET_CPU_START` without `genter` calls:
+     * Healthy milestones (bit 7 clear): `0 = NONE`, `1 = WAITING` (parked in
+       reset `WFE` loop), `2 = PREP_MMU` (woke on `start_req`, configuring
+       SPRR/EL2), `3 = TRAMPOLINE` (entering `gl2_ptmon_reset_trampoline` to
+       enable MMU + GXF), `4 = IN_GL2` (entered `gl2_ftpm_reset_entry`),
+       `5 = ARMED` (`gl2_pt_cpu_reset_enter` succeeded; entering kernel text).
+     * Failure encoding (bit 7 `GL2_PT_RESET_ST_FAILED = 0x80` set):
+       `0x80 | (stage & 0x7F) | ((reason & 0xFF) << 8) | ((uint64_t)(uint32_t)detail << 16)`,
+       where `reason` is one of `GL2_PT_ABORT_RESET_FAIL (4)` (with negative
+       `rc` in `detail`), `GL2_PT_ABORT_RESET_BAD_MPIDR (5)`,
+       `GL2_PT_ABORT_RESET_BAD_STATE (6)` (bad `start_req` / baseline /
+       mon_ttbr0), or `GL2_PT_ABORT_RESET_EXC (7)` (EL2 sync/SError exception
+       during reset, with `ESR_EL2` in `detail`).
    * **Cost:** two cached L1 stores on the CPU's own cache line (~2–4 ns total);
      always enabled. If a CPU hangs inside GL2, another CPU (or a panic handler)
      sees `last_op_entered != last_op_completed` and immediately identifies the
@@ -149,16 +174,23 @@ speed without making `genter` calls:
    discoverable via `GL2_PT_CAP_CRASH_RO_OFF = 0x8000` and
    `GL2_PT_CAP_CRASH_RO_SIZE = 128`, advertised by `GL2_PT_FEAT_CRASH_REC`).
    Written by the GL2 abort/vector entry (`gl2_ftpm_entry.S`) using **registers
-   only** before touching or trusting the GL2 stack:
+   only** before touching or trusting the GL2 stack, and also populated by the
+   non-rebooting secondary reset failure handler (cleaned to PoC before parking
+   in `WFE`):
    * Records `magic`, `version`, monotonic `seq`, `cpu_slot` (`0..31` or
      `0xFFFFFFFF`), `check_failed` (`0`=intact frame `-EFAULT`, `1`=SP below
      `STACKS`, `2`=SP above `STACKS`, `3`=no `GL2_FRAME_LIVE` sentinel,
-     `4`=reset-entry failure), `vector_slot` (`0..15` for `VBAR_GL1`, `0x10` for
-     direct `GXF_ABORT_EL1`, `0x11` for reset-entry failure), `flags`
-     (`PANIC_REDIRECT`, `FROM_GUARDED`, `INTACT_FRAME`), `op`, `arg0`, `arg1`,
-     `esr_gl1`, `elr_gl1`, `far_gl1`, `spsr_gl1`, `aspsr_gl1`, `sp_at_abort`,
-     `orig_elr_gl1`, `orig_spsr_gl1`, and `tcr_at_abort`, published with
-     `stlr` + `dsb ishst`.
+     `4`=reset-entry `gl2_pt_cpu_reset_enter` failure, `5`=reset unmapped
+     MPIDR, `6`=reset invalid state/baseline/carveout, `7`=reset-path EL2
+     exception), `vector_slot` (`0..15` for `VBAR_GL1`, `0x10` for direct
+     `GXF_ABORT_EL1`, `0x11` for reset-entry failure), `flags`
+     (`PANIC_REDIRECT`, `FROM_GUARDED`, `INTACT_FRAME`), `op`, `arg0` (holds
+     the failing core's `MPIDR_EL1` for all `GL2_PT_VEC_RESET_FAIL` records),
+     `arg1` (stage/detail on reset failure), `esr_gl1` (or `ESR_EL2` on EL2
+     reset exception), `elr_gl1` (or `ELR_EL2`), `far_gl1` (or `FAR_EL2`),
+     `spsr_gl1` (or `SPSR_EL2`), `aspsr_gl1`, `sp_at_abort`, `orig_elr_gl1`,
+     `orig_spsr_gl1`, and `tcr_at_abort`, published with `stlr` + `dsb ishst`
+     (plus `dc civac` + `dsb sy` when written with MMU off).
    * **Intact entry frame (`check_failed == 0`):** preserves the existing
      `-EFAULT` unwind path so the kernel can also inspect the crash record right
      after observing `-14`.
@@ -524,7 +556,8 @@ gaps). At boot, the bootloader records each slot's hardware MPIDR
 (`Aff3|Aff2|Aff1|Aff0`, `MPIDR_EL1 & 0xFF00FFFFFF`) in monitor-owned
 `.bss.smp_shared` memory (`GL2_PT_FRAME_MONITOR`); on reset/wake, each core
 looks up its own hardware `MPIDR_EL1` in that table to locate its dense slot
-(rebooting if unmapped).
+(if unmapped, it records `GL2_PT_ABORT_RESET_BAD_MPIDR` with its `MPIDR_EL1`
+in `RO_VIEW` and parks in `WFE` without rebooting).
 
 The monitor reads `req_pa` via monitor-owned `TTBR0` (refusing `MONITOR`
 frames in `FULL` mode) and validates every field against the same policy as
@@ -556,36 +589,65 @@ memory, never writable by the kernel):
 1. With MMU off and interrupts masked (`DAIF = 0xf`), the reset stub runs
    per-core hardware init (`init_cpu`), resolves the core's dense logical slot
    `0..N-1` from its own hardware `MPIDR_EL1 & 0xFF00FFFFFF` via the
-   bootloader's monitor-owned MPIDR table (rebooting if unmapped), locates that
-   slot's monitor-private state and GL2 stack, and enters GL2 setup **before
-   touching any kernel code or mapping kernel tables**:
-   * Programs `SPRR_PERM_EL1 = pt->sprr_perm_el1` and locks
-     `SPRR_CONFIG_EL1` (`EN | LOCK_CONFIG | LOCK_KERNEL_PERM`).
-   * Sets `VBAR_GL1`, `GXF_ABORT_EL1`, and `GXF_ENTER_EL1`.
-   * Sets `GXF_CONFIG_EL1 = GL2_GXF_CONFIG_EN | GL2_GXF_CONFIG_LOCK_EL2`
-     (arming and locking GXF before any kernel instruction can execute).
-2. Calls the monitor core's `gl2_pt_cpu_reset_enter(pt, cpu_id, ...)` which:
-   * Verifies `cpu_state` is `NEVER_STARTED` or `PARKED_SLEEP` (rejecting
-     already-armed CPUs) and `start_req_valid == 1`.
-   * Re-validates the stored `start_req` against `kernel_root_pa`, the host
-     baseline, and this CPU's latched one-way register bits, latches any newly
-     tightened one-way `TCR_EL1`/`SCTLR_EL1` bits from `start_req` onto this
-     CPU, and (in `FULL` mode) re-walks `kernel_root_pa` to confirm `entry_va`
-     still translates to a `GL2_PT_FRAME_KERNEL_EXEC` frame with `k_exec == 1`.
-   * Transitions `NEVER_STARTED -> GL2_PT_CPU_ARMED` or
-     `PARKED_SLEEP -> GL2_PT_CPU_REARMED` and sets `cpu_id` in `armed_cpu_mask`.
-   * Issues `TLBI ALLE2IS + ALLE1IS`.
-3. Still inside GL2, the reset stub installs the validated registers:
+   bootloader's monitor-owned MPIDR table (parking in `WFE` with a
+   `GL2_PT_ABORT_RESET_BAD_MPIDR` crash record if unmapped), publishes
+   `GL2_PT_RESET_ST_WAITING` in `RO_VIEW` `diag->cpu_reset[slot]`, and waits
+   for `start_req_valid == 1` (cleaning the core's state to PoC). Once woken:
+   * Publishes `GL2_PT_RESET_ST_PREP_MMU`.
+   * Enables `SPRR_CONFIG_EL1 = GL2_SPRR_CONFIG_EN` (`0x1`) + `isb` **first**,
+     then writes `SPRR_UMASK0 = host_sprr_umask0`,
+     `SPRR_PERM_EL0 = host_sprr_perm_el0`, and `SPRR_PERM_EL1 = pt->sprr_perm_el1`
+     + `isb`, then permanently locks `SPRR_CONFIG_EL1` (`0x35`,
+     `EN | LOCK_CONFIG | LOCK_USER_PERM | LOCK_KERNEL_PERM`) + `isb`.
+   * Initializes clean VHE EL2 reset defaults (`CNTVOFF_EL2 = 0`,
+     `CNTHCTL_EL2 = 0xc00` (`3 << 10`), `HSTR_EL2 = 0`, `VPIDR_EL2 = MIDR_EL1`,
+     `VMPIDR_EL2 = MPIDR_EL1`), `VTTBR_EL2 = 0`, `HCR_EL2 = host_hcr_el2`,
+     `HCRX_EL2 = host_hcrx_el2` (if `FEAT_HCX`), `MAIR_EL1`, `TCR_EL1`
+     (with `EPD0 = 0`, `TG0 = 16 KiB`, `T0SZ = 16`, `A1 = 0`), `TTBR0_EL1 = mon_ttbr0`,
+     and `TTBR1_EL1 = kernel_root_pa`.
+   * Publishes `GL2_PT_RESET_ST_TRAMPOLINE` and branches to the identity-mapped
+     `gl2_ptmon_reset_trampoline` page: enables `SCTLR_EL1` (MMU + caches ON) +
+     `isb`, sets `GXF_CONFIG_EL1 = GL2_GXF_CONFIG_EN` (`1`) + `isb`, sets
+     `GXF_ENTER_EL1 = monitor_va_base + GL2_FTPM_RESET_OFF` (`0x0500`) + `isb`,
+     and executes `genter` (never writing GL2-only registers such as `VBAR_GL1`
+     or `GXF_ABORT_EL1` from normal EL2).
+2. Inside GL2, `gl2_ftpm_reset_entry` (`0x0500`):
+   * Immediately installs `VBAR_GL1` (`monitor_va_base + 0x0800`),
+     `GXF_ABORT_EL1` (`monitor_va_base + 0x0700`), and switches `GXF_ENTER_EL1`
+     to `monitor_va_base + 0x0100`, then sets
+     `GXF_CONFIG_EL1 = GL2_GXF_CONFIG_EN | GL2_GXF_CONFIG_LOCK_EL2` (`0x9`, or
+     sticky bit 5 when built with `GL2_PT_USE_STICKY_GXF_LOCK`) + `isb` —
+     arming and locking GXF before any kernel instruction can execute.
+   * Publishes `GL2_PT_RESET_ST_IN_GL2` in `diag->cpu_reset[slot]` and calls
+     `gl2_pt_cpu_reset_enter(pt, cpu_id, ...)`, which:
+     * Verifies `cpu_state` is `NEVER_STARTED` or `PARKED_SLEEP` (rejecting
+       already-armed CPUs) and `start_req_valid == 1`.
+     * Re-validates the stored `start_req` against `kernel_root_pa`, the host
+       baseline, and this CPU's latched one-way register bits, latches any newly
+       tightened one-way `TCR_EL1`/`SCTLR_EL1` bits from `start_req` onto this
+       CPU, and (in `FULL` mode) re-walks `kernel_root_pa` to confirm `entry_va`
+       still translates to a `GL2_PT_FRAME_KERNEL_EXEC` frame with `k_exec == 1`.
+     * Transitions `NEVER_STARTED -> GL2_PT_CPU_ARMED` or
+       `PARKED_SLEEP -> GL2_PT_CPU_REARMED` and sets `cpu_id` in `armed_cpu_mask`.
+     * Issues `TLBI ALLE2IS + ALLE1IS`.
+3. Still inside GL2, the reset stub publishes `GL2_PT_RESET_ST_ARMED` in
+   `diag->cpu_reset[slot]` and installs the validated registers:
    * `VTTBR_EL2 = 0`, `HCR_EL2 = pt->host_hcr_el2`
-   * `MAIR_EL1 = req.mair_el1`, `TCR_EL1 = req.tcr_el1`,
-     `TTBR0_EL1 = 0`, `TTBR1_EL1 = pt->kernel_root_pa`,
-     `VBAR_EL1 = req.vbar_el1`
-   * `SCTLR_EL1 = req.sctlr_el1` (turning the MMU and caches ON with the
-     adopted kernel root) + `isb`
+   * `MAIR_EL1 = req.mair_el1`, `TCR_EL1 = req.tcr_el1` (`EPD0 == 1`) + `isb`,
+     `TTBR0_EL1 = 0`, `TTBR1_EL1 = req.kernel_root_pa`, `VBAR_EL1 = req.vbar_el1`
+   * `SCTLR_EL1 = req.sctlr_el1` + `isb`
 4. Sets `ELR_GL1 = req.entry_va`, `SPSR_GL1 = EL2h (DAIF masked)`,
    `x0 = req.context_arg`, scrubs all other scratch registers, and executes
    `gexit` directly into approved kernel text at `req.entry_va` — already
    armed, MMU on, and GXF locked.
+5. **Non-rebooting failure path:** If any pre-GL2 check, EL2 synchronous/SError
+   exception, or `gl2_pt_cpu_reset_enter()` check fails, the failing core
+   writes `GL2_PT_RESET_ST_FAILED | stage | (reason << 8) | (detail << 16)` to
+   `diag->cpu_reset[slot]`, writes a `GL2_PT_VEC_RESET_FAIL` crash record to
+   `RO_VIEW + 0x8000` (with its `MPIDR_EL1` in `arg0`), cleans both lines to
+   PoC, and parks in an infinite `WFE` loop rather than triggering `reboot()`.
+   The boot CPU's `SET_CPU_START` caller can poll `diag->cpu_reset[target_cpu]`
+   and read `crash_record` to diagnose the failure without resetting the host.
 
 #### Sleep / power-down entry (`GL2_PT_OP_PREPARE_SLEEP`)
 Before powering off a core or entering deep sleep:
@@ -1017,24 +1079,37 @@ To size batching and keep hot-path mediation overhead minimal:
   root + ASID + `TCR_EL1.TG0`/`T0SZ` + local TLBI into one `SWITCH_USER_ROOT`
   call instead of three separate blocked register writes.
 
-### 5.5 `VTCR_EL2` invariants and concatenated Stage-2 roots (ABI v1.5)
+### 5.5 `VTCR_EL2` invariants and concatenated Stage-2 roots (ABI v1.5 / fixed 16 KiB `SL0` in v1.8)
 
 Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 (`GL2_PT_AT_F_SWITCH_S2`) must satisfy:
 * `TG0[15:14] == 0b10` (16 KiB Stage-2 granule).
 * `PS[18:16] <= 0b101` (at most 48-bit physical output address).
 * `DS[32] == 0` and `SL2[33] == 0` (48-bit OA, no level -1).
-* `SL0[7:6]` maps to starting level `L` (`0b10 -> L0`, `0b01 -> L1`,
-  `0b00 -> L2`, `0b11 -> L3`), and `T0SZ[5:0]` (`IA = 64 - T0SZ`) lies in the
+* Under ARMv8-A (`DDI 0487`, `VTCR_EL2.SL0` for 16 KiB granule with `DS = 0, SL2 = 0`),
+  `SL0[7:6]` encodes `start_level = 3 - SL0` (`0b11 -> L0`, `0b10 -> L1`,
+  `0b01 -> L2`, `0b00 -> L3`), and `T0SZ[5:0]` (`IA = 64 - T0SZ`) lies in the
   architectural 16 KiB Stage-2 window (allowing up to 16 concatenated initial
   lookup tables, `N = 2^k` contiguous pages, `N * 16 KiB`-aligned):
 
   | `SL0` | Start level `L` | Single-table `IA` | Valid `T0SZ` window | Concatenated root pages `N` | Required `s2_root_pa` alignment |
   | :---: | :---: | :---: | :---: | --- | --- |
-  | `0b10` | `L0` | `48` | `16` | `1` (L0 never concatenates with `DS=0`) | `16 KiB` |
-  | `0b01` | `L1` | `37..47` | `16..27` | `T0SZ=16 -> 2`; `17..27 -> 1` | `N * 16 KiB` (`32 KiB` / `16 KiB`) |
-  | `0b00` | `L2` | `26..36` | `24..38` | `24 -> 16`, `25 -> 8`, `26 -> 4`, `27 -> 2`, `28..38 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
-  | `0b11` | `L3` | `16..25` | `35..48` | `35 -> 16`, `36 -> 8`, `37 -> 4`, `38 -> 2`, `39..48 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
+  | `0b11` | `L0` | `48` | `16` | `1` (L0 never concatenates with `DS=0`) | `16 KiB` |
+  | `0b10` | `L1` | `37..47` | `16..27` | `T0SZ=16 -> 2`; `17..27 -> 1` | `N * 16 KiB` (`32 KiB` / `16 KiB`) |
+  | `0b01` | `L2` | `26..36` | `24..38` | `24 -> 16`, `25 -> 8`, `26 -> 4`, `27 -> 2`, `28..38 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
+  | `0b00` | `L3` | `16..25` | `35..48` | `35 -> 16`, `36 -> 8`, `37 -> 4`, `38 -> 2`, `39..48 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
+
+* **Linux KVM 16 KiB selection table (`kvm_get_vtcr()`, `IPA = 32..48`):**
+
+  | Guest `IPA` bits | `T0SZ` | `SL0` (`start_level`) | Root pages `N` | Required `s2_root_pa` alignment |
+  | :---: | :---: | :---: | :---: | :---: |
+  | `32..36` | `32..28` | `0b01` (`L2`) | `1` | `16 KiB` (`0x4000`) |
+  | `37` | `27` | `0b01` (`L2`) | `2` | `32 KiB` (`0x8000`) |
+  | `38` | `26` | `0b01` (`L2`) | `4` | `64 KiB` (`0x10000`) |
+  | `39` | `25` | `0b01` (`L2`) | `8` | `128 KiB` (`0x20000`) |
+  | `40` | `24` | `0b01` (`L2`) | `16` | `256 KiB` (`0x40000`) |
+  | `41..47` | `23..17` | `0b10` (`L1`) | `1` | `16 KiB` (`0x4000`) |
+  | `48` | `16` | `0b10` (`L1`) | `2` | `32 KiB` (`0x8000`) |
 
 * In `FULL` mode, **every one of the `N` contiguous pages**
   `[s2_root_pa, s2_root_pa + N * 16 KiB)` must be typed `GL2_PT_FRAME_S2_PT`
@@ -1049,7 +1124,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010007` for v1.7; backwards-compatible with v1.4–v1.6 callers), `x1 = feature_flags`
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x00010008` for v1.8; backwards-compatible with v1.4–v1.7 callers), `x1 = feature_flags`
   (`L2_BLOCKS`, `BATCH`, `XCHG`, `EXEC_APPROVE`, `READY`, `ACTIVE`,
   `LOCKED_EL1`, `EXEC_REVOKE`, `MON_TTBR0`, `PARK`, `ARM_GXF`, `REG_OPS`,
   `STAGE2`, `CPU_LIFECYCLE`, `LOCKED_EL0`, `HCRX`, `ALT_GRANULES`,
@@ -1301,7 +1376,11 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   mode) walks `kernel_root_pa` to verify `entry_va` translates to a
   `GL2_PT_FRAME_KERNEL_EXEC` frame with `k_exec == 1` and `!writable`. Stores
   the validated request in monitor-private per-CPU state for the bootloader's
-  MPIDR-indexed reset-vector secondary-start and wake paths (§3.3).
+  MPIDR-indexed reset-vector secondary-start and wake paths (§3.3). After
+  returning `0`, the caller may poll `RO_VIEW + 0x4000 + 10304 + target_cpu*16`
+  (`diag->cpu_reset[target_cpu].status`) to observe bring-up milestones
+  (`WAITING -> PREP_MMU -> TRAMPOLINE -> IN_GL2 -> ARMED`) or a non-rebooting
+  failure (`status & GL2_PT_RESET_ST_FAILED`, with full details in `RO_VIEW + 0x8000`).
 
 ### `0x0116` — `GL2_PT_OP_PREPARE_SLEEP`
 * **Arguments:** `x1 = flags` (`0`), `x2..x5 = 0`

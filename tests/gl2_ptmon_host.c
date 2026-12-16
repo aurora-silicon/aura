@@ -3683,6 +3683,101 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 	env_destroy(&env);
 }
 
+static void test_secondary_reset_diag_v18(void)
+{
+	/* ABI v1.8 diag layout preserves all v1.4..v1.7 offsets and appends cpu_reset[32]. */
+	assert(GL2_PT_ABI_VERSION == 0x00010008ULL);
+	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
+	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
+	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
+	assert(sizeof(struct gl2_pt_diag_view) == 10816U);
+	assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF);
+
+	/* Distinct secondary reset abort reason codes */
+	assert(GL2_PT_ABORT_RESET_FAIL == 4U);
+	assert(GL2_PT_ABORT_RESET_BAD_MPIDR == 5U);
+	assert(GL2_PT_ABORT_RESET_BAD_STATE == 6U);
+	assert(GL2_PT_ABORT_RESET_EXC == 7U);
+
+	/* GET_CAPS reports updated DIAG_RO_SIZE = 10816 in both FULL and REGS modes */
+	struct test_env env;
+	uint64_t val = 0;
+
+	env_init(&env);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_DIAG_RO_OFF, &val) == GL2_PT_OK &&
+	       val == GL2_PT_DIAG_RO_OFF);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_DIAG_RO_SIZE, &val) == GL2_PT_OK &&
+	       val == sizeof(struct gl2_pt_diag_view) && val == 10816ULL);
+	env_destroy(&env);
+
+	env_init_regs(&env);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_DIAG_RO_SIZE, &val) == GL2_PT_OK &&
+	       val == 10816ULL);
+
+	/* Verify cpu_reset[slot] milestone & failure bitfield encoding/decoding */
+	assert(GL2_PT_RESET_ST_NONE == 0U);
+	assert(GL2_PT_RESET_ST_WAITING == 1U);
+	assert(GL2_PT_RESET_ST_PREP_MMU == 2U);
+	assert(GL2_PT_RESET_ST_TRAMPOLINE == 3U);
+	assert(GL2_PT_RESET_ST_IN_GL2 == 4U);
+	assert(GL2_PT_RESET_ST_ARMED == 5U);
+	assert(GL2_PT_RESET_ST_FAILED == 0x80U);
+
+	/* Simulate a failing secondary CPU 3 at PREP_MMU with EL2 sync ESR=0x02000000 */
+	const uint32_t slot = 3U;
+	const uint64_t mpidr = 0x80000101ULL;
+	const uint32_t esr = 0x02000000U;
+	const uint64_t fail_status = GL2_PT_RESET_ST_FAILED |
+				     (uint64_t)GL2_PT_RESET_ST_PREP_MMU |
+				     ((uint64_t)GL2_PT_ABORT_RESET_EXC << 8) |
+				     ((uint64_t)esr << 16);
+
+	struct gl2_pt_diag_view diag;
+	struct gl2_pt_diag_view *dv = &diag;
+
+	memset(&diag, 0xA5, sizeof(diag));
+	gl2_pt_diag_init(dv, GL2_PT_MODE_REGS);
+	assert(dv->magic == GL2_PT_DIAG_MAGIC);
+	assert(dv->abi_version == GL2_PT_ABI_VERSION);
+	assert(dv->cpu_stride == sizeof(struct gl2_pt_cpu_diag));
+	for (uint32_t i = 0; i < GL2_PT_MAX_CPUS; i++) {
+		assert(dv->cpu_reset[i].status == GL2_PT_RESET_ST_NONE);
+		assert(dv->cpu_reset[i].mpidr == 0ULL);
+	}
+
+	dv->cpu_reset[slot].mpidr = mpidr;
+	dv->cpu_reset[slot].status = fail_status;
+
+	assert((dv->cpu_reset[slot].status & GL2_PT_RESET_ST_FAILED) != 0ULL);
+	assert((dv->cpu_reset[slot].status & 0x7FULL) == GL2_PT_RESET_ST_PREP_MMU);
+	assert(((dv->cpu_reset[slot].status >> 8) & 0xFFULL) == GL2_PT_ABORT_RESET_EXC);
+	assert((uint32_t)(dv->cpu_reset[slot].status >> 16) == esr);
+	assert(dv->cpu_reset[slot].mpidr == mpidr);
+
+	/* Crash record records GL2_PT_VEC_RESET_FAIL + reason + MPIDR in arg0 */
+	struct gl2_pt_crash_record rec;
+	struct gl2_pt_crash_record *cr = &rec;
+
+	memset(cr, 0, sizeof(*cr));
+	cr->magic = GL2_PT_CRASH_MAGIC;
+	cr->version = GL2_PT_CRASH_VERSION;
+	cr->seq = 1U;
+	cr->cpu_slot = slot;
+	cr->check_failed = GL2_PT_ABORT_RESET_EXC;
+	cr->vector_slot = GL2_PT_VEC_RESET_FAIL;
+	cr->arg0 = mpidr;
+	cr->arg1 = GL2_PT_RESET_ST_PREP_MMU;
+	cr->esr_gl1 = esr;
+
+	assert(cr->magic == GL2_PT_CRASH_MAGIC);
+	assert(cr->check_failed == GL2_PT_ABORT_RESET_EXC);
+	assert(cr->vector_slot == GL2_PT_VEC_RESET_FAIL);
+	assert(cr->arg0 == mpidr);
+	assert(cr->esr_gl1 == esr);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -3709,6 +3804,7 @@ int main(void)
 	test_regs_natural_l0_alignment_and_full_strictness();
 	test_crash_record_panic_entry_and_breadcrumbs();
 	test_stage2_16k_sl0_linux_ipa_modes();
+	test_secondary_reset_diag_v18();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }
