@@ -857,9 +857,10 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	enum aura_ptmon_mode req_mode = aura_ptmon_mode();
 	bool ptmon_req = (req_mode != AURA_PTMON_OFF);
 	size_t ptmon_len = (size_t)(gl2_ptmon_blob_end - gl2_ptmon_blob_start);
-	enum gl2_ptmon_blob_choice choice = gl2_ptmon_select_blob(
+	enum gl2_ptmon_blob_choice choice = gl2_ptmon_stage_and_verify(
 		ptmon_req,
 		ptmon_req && smp_all_rvbars_locked(),
+		base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE,
 		gl2_ptmon_blob_start, ptmon_len,
 		gl2_ptmon_blob_sha256, GL2_PTMON_BLOB_SIZE, NULL);
 
@@ -871,11 +872,11 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 					  GL2_PT_PAGE_SIZE);
 
 		if (gl2_pt_loader_init(pt, diag, phys, fdt, fdt_bufsize, tramp_pa, req_mode)) {
-			memcpy(base + GL2_FTPM_CODE_OFF, gl2_ptmon_blob_start,
-			       GL2_PTMON_BLOB_SIZE);
+			/* Verified bytes are already staged in CODE; no second copy. */
 			blob_size = GL2_PTMON_BLOB_SIZE;
 			use_ptmon = true;
 		} else {
+			gl2_ptmon_wipe_code(base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
 			fallback_desc = "aura:gl2-ptmon-fallback:init";
 		}
 	} else if (choice == GL2_PTMON_BLOB_FALLBACK_RVBAR) {

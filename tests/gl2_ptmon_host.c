@@ -2494,6 +2494,72 @@ static void test_nonvital_blob_verify_and_fallback(void)
 	assert(memcmp(pcr0_default, pcr0_ptmon, 32) != 0);
 	assert(memcmp(pcr0_default, pcr0_fallback, 32) != 0);
 	assert(memcmp(pcr0_ptmon, pcr0_fallback, 32) != 0);
+
+	/* 7. Copy-to-CODE-then-hash: verify staged bytes, wipe CODE on failure */
+	uint8_t code_buf[8192];
+
+	/* 7a. Default-off and RVBAR-unlocked leave CODE untouched and never read source */
+	memset(code_buf, 0xCC, sizeof(code_buf));
+	assert(gl2_ptmon_stage_and_verify(false, true, code_buf, sizeof(code_buf),
+					  NULL, sizeof(ptmon_blob), expected_sha,
+					  sizeof(ptmon_blob), NULL) == GL2_PTMON_BLOB_FTPM_ONLY);
+	assert(code_buf[0] == 0xCC && code_buf[sizeof(code_buf) - 1] == 0xCC);
+	assert(gl2_ptmon_stage_and_verify(true, false, code_buf, sizeof(code_buf),
+					  NULL, sizeof(ptmon_blob), expected_sha,
+					  sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_RVBAR);
+	assert(code_buf[0] == 0xCC && code_buf[sizeof(code_buf) - 1] == 0xCC);
+
+	/* 7b. Valid stage-and-verify copies into CODE, zeroes tail, and verifies staged copy */
+	memset(code_buf, 0xEE, sizeof(code_buf));
+	memset(actual_sha, 0, sizeof(actual_sha));
+	assert(gl2_ptmon_stage_and_verify(true, true, code_buf, sizeof(code_buf),
+					  ptmon_blob, sizeof(ptmon_blob), expected_sha,
+					  sizeof(ptmon_blob), actual_sha) == GL2_PTMON_BLOB_PTMON);
+	assert(memcmp(actual_sha, expected_sha, 32) == 0);
+	assert(memcmp(code_buf, ptmon_blob, sizeof(ptmon_blob)) == 0);
+	for (size_t i = sizeof(ptmon_blob); i < sizeof(code_buf); i++)
+		assert(code_buf[i] == 0);
+
+	/* 7c. Source mutation after copy into CODE does not affect staged verification */
+	uint8_t src_copy[sizeof(ptmon_blob)];
+
+	memcpy(src_copy, ptmon_blob, sizeof(ptmon_blob));
+	memset(code_buf, 0, sizeof(code_buf));
+	memcpy(code_buf, src_copy, sizeof(src_copy));
+	/* Mutate the source buffer after copy (simulates non-vital memory changing post-copy) */
+	src_copy[0] ^= 0xFFU;
+	src_copy[sizeof(src_copy) - 1] ^= 0xFFU;
+	assert(gl2_ptmon_verify_staged(code_buf, sizeof(ptmon_blob), expected_sha,
+				       sizeof(ptmon_blob), actual_sha));
+	assert(memcmp(actual_sha, expected_sha, 32) == 0);
+
+	/* 7d. Corrupted candidate fails verification and wipes entire CODE before fallback */
+	memset(code_buf, 0xDD, sizeof(code_buf));
+	assert(gl2_ptmon_stage_and_verify(true, true, code_buf, sizeof(code_buf),
+					  src_copy, sizeof(src_copy), expected_sha,
+					  sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	for (size_t i = 0; i < sizeof(code_buf); i++)
+		assert(code_buf[i] == 0);
+
+	/* 7e. Length mismatch also wipes pre-existing contents of CODE before fallback */
+	memset(code_buf, 0xBB, sizeof(code_buf));
+	assert(gl2_ptmon_stage_and_verify(true, true, code_buf, sizeof(code_buf),
+					  ptmon_blob, sizeof(ptmon_blob) - 1, expected_sha,
+					  sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	for (size_t i = 0; i < sizeof(code_buf); i++)
+		assert(code_buf[i] == 0);
+
+	/* 7f. Simulated loader-init failure after staging wipes entire CODE before fallback */
+	assert(gl2_ptmon_stage_and_verify(true, true, code_buf, sizeof(code_buf),
+					  ptmon_blob, sizeof(ptmon_blob), expected_sha,
+					  sizeof(ptmon_blob), NULL) == GL2_PTMON_BLOB_PTMON);
+	assert(code_buf[0] == ptmon_blob[0]);
+	gl2_ptmon_wipe_code(code_buf, sizeof(code_buf));
+	for (size_t i = 0; i < sizeof(code_buf); i++)
+		assert(code_buf[i] == 0);
 }
 
 int main(void)
