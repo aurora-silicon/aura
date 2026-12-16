@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(4)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(5)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -310,8 +310,9 @@
 /*
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
  *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by active user granule/level when EPD0=0) | EPD0[7]
- *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] |
- *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44] | TIDCP[63]
+ *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] | BT1[36] |
+ *                      TCF0[39:38] | TCF[41:40] | ATA0[42] | DSSBS[44] | EnFPM[50] |
+ *                      MSCEn[59] | EnTP2[60] | TIDCP[63]
  *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | TIDCP[20] | E2H[34]
  *                      MUST_CLR = TGE[27]
  *                      (TACR[21] cleared on purpose for guests on this hardware;
@@ -320,7 +321,7 @@
  *                       exclusively inside GL2_PT_OP_STAGE2_TLBI and GL2_PT_OP_AT_EXEC)
  */
 #define GL2_PT_TCR_MUTABLE_MASK		_GL2_PT_ULL(0x00000000000000BF)
-#define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x800017C8C8002000)
+#define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x980417D8C8002000)
 #define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x0000000400100003)
 #define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x0000000008000000)
 

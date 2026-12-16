@@ -381,6 +381,7 @@ struct gl2_pt_cpu_state {
 	uint8_t active_user_granule;    /* GL2_PT_GRANULE_16K / 4K / 64K */
 	uint8_t active_user_root_level; /* Level of active user root */
 	uint8_t active_user_t0sz;       /* Active TCR_EL1.T0SZ */
+	uint8_t active_s2_root_pages;   /* Concatenated Stage-2 root pages (0 or 1..16) */
 	uint64_t adopt_root_pa;
 	uint64_t adopt_typed_count;
 	uint64_t adopt_leaves_done;

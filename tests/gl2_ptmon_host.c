@@ -1243,7 +1243,7 @@ static void test_round3_stage2_and_guest_world_switch(void)
 	uint64_t guest_hcr = GL2_PT_HCR_GUEST_MUST_SET;
 	uint64_t vmid_meta = (9ULL << 48);
 
-	/* Bad VTCR_EL2 cases: 4K granule, DS=1, SL2=1, PS=6, concatenated L1 (T0SZ=16), wrong root level */
+	/* Bad VTCR_EL2 cases: 4K granule, DS=1, SL2=1, PS=6, T0SZ out of L1 window (28), wrong root level */
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
 				 (vtcr_l1 & ~GL2_VTCR_TG0_MASK)) == GL2_PT_ERR_INVAL);
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
@@ -1253,7 +1253,7 @@ static void test_round3_stage2_and_guest_world_switch(void)
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
 				 (vtcr_l1 & ~GL2_VTCR_PS_MASK) | (6ULL << GL2_VTCR_PS_SHIFT)) == GL2_PT_ERR_INVAL);
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
-				 mk_valid_vtcr(1, 16)) == GL2_PT_ERR_INVAL); /* concatenated L1 refused */
+				 mk_valid_vtcr(1, 28)) == GL2_PT_ERR_INVAL); /* T0SZ=28 out of L1 [16..27] */
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
 				 mk_valid_vtcr(0, 16)) == GL2_PT_ERR_ACCES); /* L0 VTCR vs L1 root */
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_nonroot), vmid_meta, vtcr_l1) == GL2_PT_ERR_ACCES);
@@ -2648,6 +2648,280 @@ static void test_ptmon_mode_parser_and_precedence(void)
 	assert(memcmp(pcr0_regs, pcr0_full, 32) != 0);
 }
 
+static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	/* Version is v1.5 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
+	uint64_t feat = 0, sctlr_mask = 0;
+
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010005LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
+	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
+	assert(sctlr_mask == 0x980417D8C8002000ULL);
+
+	const uint64_t pfn_kroot = 100;
+	const uint64_t pfn_kl1 = 101;
+	const uint64_t pfn_kl2 = 102;
+	const uint64_t pfn_kl3 = 103;
+	const uint64_t pfn_kexec = 110;
+	const uint64_t pfn_req = 120;
+	/* Align 16-page Stage-2 root block to 256 KiB (16 frames) */
+	const uint64_t pfn_s2_base = 256;
+	struct scan_cfg scan = { .reject_word = 0, .pages_scanned = 0 };
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_kexec), 1, 0,
+				   test_exec_scanner, &scan, NULL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kroot), 0,
+				  mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0,
+				  mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0,
+				  mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 10,
+				  mk_l3_pte(pfn_pa(pfn_kexec), PTE_SLOT10_KRX), 3) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	/* Clear the four late-enabled SCTLR bits in baseline to simulate early boot arming */
+	const uint64_t late_bits = (1ULL << 36) | /* BT1 */
+				   (1ULL << 50) | /* EnFPM */
+				   (1ULL << 59) | /* MSCEn */
+				   (1ULL << 60);  /* EnTP2 */
+	base.sctlr_el1 &= ~late_bits;
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	/* --- SCTLR_EL1 late feature enables --- */
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | (1ULL << 36)) == GL2_PT_OK);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | (1ULL << 50)) == GL2_PT_OK);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | (1ULL << 59)) == GL2_PT_OK);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | (1ULL << 60)) == GL2_PT_OK);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | late_bits) == GL2_PT_OK);
+	assert(env.last_sctlr == (base.sctlr_el1 | late_bits));
+
+	/* Forbidden SCTLR bits remain strictly rejected */
+	const uint64_t forbidden_bits[] = {
+		1ULL << 0,  /* M */
+		1ULL << 2,  /* C */
+		1ULL << 12, /* I */
+		1ULL << 19, /* WXN */
+		1ULL << 23, /* SPAN */
+		1ULL << 24, /* E0E */
+		1ULL << 25, /* EE */
+		1ULL << 57, /* EPAN */
+	};
+	for (size_t i = 0; i < sizeof(forbidden_bits) / sizeof(forbidden_bits[0]); i++) {
+		assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 ^ forbidden_bits[i]) ==
+		       GL2_PT_ERR_ACCES);
+	}
+
+	/* SET_CPU_START accepts post-setup_system_features() SCTLR_EL1 with all 4 bits set */
+	struct gl2_pt_cpu_start_req *sreq = (struct gl2_pt_cpu_start_req *)pfn_va(&env, pfn_req);
+
+	memset(sreq, 0, sizeof(*sreq));
+	sreq->kernel_root_pa = pfn_pa(pfn_kroot);
+	sreq->tcr_el1 = base.tcr_el1 | GL2_TCR_EPD0;
+	sreq->mair_el1 = base.mair_el1;
+	sreq->sctlr_el1 = base.sctlr_el1 | late_bits;
+	sreq->vbar_el1 = 0xFFFF800000000800ULL;
+	sreq->entry_va = 0xFFFF000000000000ULL + (10ULL << GL2_PT_PAGE_SHIFT);
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 1, pfn_pa(pfn_req), 0) == GL2_PT_OK);
+
+	/* --- Concatenated Stage-2 roots (16 KiB granule, FULL mode) --- */
+	uint64_t vmid_meta = (12ULL << 48);
+	uint64_t guest_hcr = GL2_PT_HCR_GUEST_MUST_SET;
+	uint64_t vtcr_l2_16 = mk_valid_vtcr(2, 24); /* SL0=0 (L2), T0SZ=24 -> 40-bit IPA, 16 pages */
+
+	/* Type all 16 contiguous pages as S2_PT L2 roots */
+	for (uint32_t i = 0; i < 16; i++) {
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_S2_PT, 2, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	}
+
+	/* Misaligned base (16 KiB aligned, not 256 KiB aligned) refused for 16-page root */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base + 1), vmid_meta,
+				 vtcr_l2_16) == GL2_PT_ERR_INVAL);
+
+	/* Off-by-one T0SZ boundaries at L2: 23 (needs 32 pages) and 39 (0 bits at L2) refused */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 23)) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 39)) == GL2_PT_ERR_INVAL);
+
+	/* Off-by-one T0SZ at L0 (15, 17), L1 (15, 28), L3 (34, 49) refused */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(0, 15)) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(0, 17)) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(1, 15)) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(1, 28)) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(3, 34)) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(3, 49)) == GL2_PT_ERR_INVAL);
+
+	/* Valid L2 T0SZ=24 (16 pages): pins all 16 pages together */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 vtcr_l2_16) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 16U);
+	for (uint32_t i = 0; i < 16; i++) {
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 1U);
+		/* Cannot retype any pinned page of the 16 back to ORDINARY */
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
+	}
+
+	/* STAGE2_TLBI on active 16-page root keeps all 16 pin counts balanced at 1 */
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				  GL2_PT_S2_TLBI_VMALLS12, 0, 0) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 1U);
+
+	/* ENTER_GUEST_CTX + LEAVE_GUEST_CTX(UNPIN_S2) unpins all 16 pages */
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, 0, 0, 0, guest_hcr, 0) == GL2_PT_OK);
+	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, GL2_PT_LEAVE_UNPIN_S2) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pa == 0);
+	assert(env.pt.cpus[0].active_s2_root_pages == 0);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 0U);
+
+	/* AT_EXEC(SWITCH_S2) with 16-page root pins and unpins all 16 */
+	struct gl2_pt_at_req *atreq = (struct gl2_pt_at_req *)pfn_va(&env, pfn_req);
+
+	memset(atreq, 0, sizeof(*atreq));
+	atreq->at_op = GL2_PT_AT_S1E1R;
+	atreq->vaddr = 0x1000ULL;
+	atreq->hcr_el2 = GL2_HCR_E2H | GL2_HCR_VM;
+	atreq->s2_root_pa = pfn_pa(pfn_s2_base);
+	atreq->vttbr_meta = vmid_meta;
+	atreq->vtcr_el2 = vtcr_l2_16;
+	atreq->flags = GL2_PT_AT_F_SWITCH_S2;
+	uint64_t par = 0;
+
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_req), 0, &par) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 0U);
+
+	/* Other valid L2 concatenated counts: T0SZ=25 (8), 26 (4), 27 (2), 28 (1), 38 (1) */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 25)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 8U);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == (i < 8 ? 1U : 0U));
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 26)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 4U);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == (i < 4 ? 1U : 0U));
+
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 27)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 2U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 38)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0, 0, 0) == GL2_PT_OK);
+
+	/* One page of the 16 has wrong type -> refused and earlier pages rolled back to 0 pins */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + 11),
+			     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 vtcr_l2_16) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				      vtcr_l2_16, guest_hcr, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_req), 0, &par) == GL2_PT_ERR_ACCES);
+	for (uint32_t i = 0; i < 16; i++)
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 0U);
+
+	/* Restore page 11, load 16-page root, then PREPARE_SLEEP unpins all 16 */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + 11),
+			     GL2_PT_FRAME_S2_PT, 2, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 vtcr_l2_16) == GL2_PT_OK);
+	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 16; i++) {
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 0U);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	}
+
+	/* Verify concatenated L1 (T0SZ=16 -> 2 pages) and L3 (T0SZ=35 -> 16 pages, T0SZ=48 -> 1) */
+	assert(gl2_pt_arm_cpu(&env.pt, 0, GL2_PT_ARM_REARM, &base, host_arm_hw, &env) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 2; i++) {
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_S2_PT, 1, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	}
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(1, 16)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 2U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0, 0, 0) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 2; i++) {
+		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 0U);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	}
+
+	for (uint32_t i = 0; i < 16; i++) {
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_S2_PT, 3, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	}
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(3, 35)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 16U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(3, 48)) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_s2_root_pages == 1U);
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0, 0, 0) == GL2_PT_OK);
+
+	env_destroy(&env);
+
+	/* REGS mode structural alignment check for concatenated 16-page Stage-2 root */
+	memset(&env, 0, sizeof(env));
+	assert(posix_memalign((void **)&env.ram, GL2_PT_PAGE_SIZE, TEST_RAM_SIZE) == 0);
+	memset(env.ram, 0, TEST_RAM_SIZE);
+	uint64_t need = gl2_pt_mon_ttbr0_bytes(TEST_RAM_BASE, TEST_RAM_SIZE, 0ULL, false);
+	struct gl2_pt_boot_info rboot = {
+		.ram_base = TEST_RAM_BASE,
+		.ram_size = TEST_RAM_SIZE,
+		.carveout_pa = TEST_RAM_BASE,
+		.carveout_size = 0x54000ULL,
+		.frame_count = TEST_RAM_PAGES,
+		.mon_ttbr0_pa = TEST_RAM_BASE + 0x200000ULL,
+		.mon_ttbr0_size = need,
+		.mon_phys_va_base = (uint64_t)(uintptr_t)env.ram,
+		.mon_asid = TEST_MON_ASID,
+		.mode = GL2_PT_MODE_REGS,
+	};
+	assert(gl2_pt_init_boot(&env.pt, &rboot) == GL2_PT_OK);
+	env.pt.host_ops = &TEST_HOST_OPS;
+	env.pt.host_opaque = &env;
+	assert(gl2_pt_set_layout_ex(&env.pt, 0ULL, TEST_SPRR_EL1,
+				    0xFFFF800000100000ULL) == GL2_PT_OK);
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 vtcr_l2_16) == GL2_PT_OK);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base + 1), vmid_meta,
+				 vtcr_l2_16) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
+				 mk_valid_vtcr(2, 23)) == GL2_PT_ERR_INVAL);
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -2668,6 +2942,7 @@ int main(void)
 	test_per_cpu_diag_counters_and_last_err();
 	test_nonvital_blob_verify_and_fallback();
 	test_ptmon_mode_parser_and_precedence();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.4)\n");
+	test_concatenated_stage2_roots_and_sctlr_late_bits();
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.5)\n");
 	return 0;
 }
