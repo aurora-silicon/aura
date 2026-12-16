@@ -62,8 +62,8 @@ SECTIONS {
         _text_content_end = .;
     } :text
     .rodata : {
-        /* The compressed logos are .rodata (Makefile), but they go with the pixel data below. */
-        *(EXCLUDE_FILE(*_48.o *_128.o *_256.o) .rodata)
+        /* The compressed logos and GL2 fTPM blob are .rodata, placed past _file_vital_end below. */
+        *(EXCLUDE_FILE(*_48.o *_128.o *_256.o *gl2_ftpm_blob.o) .rodata)
         *(.rodata.*)
         . = ALIGN(8);
     } :text
@@ -115,16 +115,17 @@ SECTIONS {
     _rodata_end = .;
     _data_start = .;
     .data : ALIGN(_layout_step) {
-        *(EXCLUDE_FILE(*_48.o *_128.o *_256.o *font.o *font_retina.o) .data)
+        *(EXCLUDE_FILE(*_48.o *_128.o *_256.o *font.o *font_retina.o *gl2_ftpm_blob.o) .data)
         *(.data.*)
         . = ALIGN(8);
         _got_start = .;
         *(.got)
         _got_end = .;
         /*
-         * Pixel data last: the fonts and the compressed logos are only drawn, so they are all
-         * that may lie where the DCP __OS_LOG buffer starts (see _file_limit). A logo that the DCP
-         * overwrites fails its gzip check and is left blank.
+         * Pixel data and integrity-checked resident blobs last: the fonts and compressed logos
+         * are only drawn (a DCP overwrite fails gzip), and gl2_ftpm_blob.o is copied into its
+         * carveout by gl2_ftpm_install() only after checking its SHA-256 against
+         * gl2_ftpm_blob_sha256 (stored in .rodata.gl2_ftpm_sha256 below _file_vital_end).
          */
         _file_vital_end = .;
         *font.o(.data)
@@ -132,6 +133,8 @@ SECTIONS {
         *_48.o(.data .rodata)
         *_128.o(.data .rodata)
         *_256.o(.data .rodata)
+        . = ALIGN(16);
+        *gl2_ftpm_blob.o(.data .rodata)
         . = ALIGN(_layout_step);
         _file_end = .;
     } :data

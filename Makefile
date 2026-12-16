@@ -486,7 +486,11 @@ build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
 	$(QUIET)echo "  BIN   $@"
 	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
 
-build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin
+build/gl2_ftpm_blob.sha256: build/gl2_ftpm_blob.bin
+	$(QUIET)echo "  SHA   $@"
+	$(QUIET)python3 -c 'import hashlib,pathlib,sys; pathlib.Path(sys.argv[2]).write_bytes(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).digest())' $< $@
+
+build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin build/gl2_ftpm_blob.sha256
 
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.

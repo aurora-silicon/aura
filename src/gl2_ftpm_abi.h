@@ -17,6 +17,9 @@
  *
  * Per-CPU GL2 stacks are 16 KiB each (32 x 16 KiB = 512 KiB) and are assigned
  * strictly inside GL2 from hardware MPIDR_EL1 affinity (never caller-supplied).
+ * Current ABI v2 caps active CPUs at GL2_FTPM_MAX_CPUS (32); CPUs beyond 32
+ * receive -ERANGE from gl2_ftpm_setup until a future ABI bump sizes the table
+ * dynamically from the ADT.
  */
 
 #ifdef __ASSEMBLER__

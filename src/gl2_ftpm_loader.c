@@ -34,6 +34,7 @@
 
 extern const u8 gl2_ftpm_blob_start[];
 extern const u8 gl2_ftpm_blob_end[];
+extern const u8 gl2_ftpm_blob_sha256[GL2_FTPM_SHA256_SIZE];
 extern const char *const aura_version;
 
 #define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
@@ -534,6 +535,14 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	size_t blob_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
 	if (blob_size == 0 || blob_size > GL2_FTPM_CODE_SIZE) {
 		printf("GL2-fTPM: invalid resident blob size %zu\n", blob_size);
+		return -1;
+	}
+
+	u8 blob_hash[GL2_FTPM_SHA256_SIZE];
+
+	ftpm_sha256_once(gl2_ftpm_blob_start, blob_size, blob_hash);
+	if (memcmp(blob_hash, gl2_ftpm_blob_sha256, sizeof(blob_hash)) != 0) {
+		printf("GL2-fTPM: resident blob SHA-256 mismatch (corrupted stage2 tail?)\n");
 		return -1;
 	}
 
