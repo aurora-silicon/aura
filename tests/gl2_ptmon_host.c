@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "gl2_pt_core.h"
+#include "gl2_ptmon_select.h"
 
 #define TEST_RAM_BASE		0x100000000ULL
 #define TEST_RAM_PAGES		6144ULL
@@ -2385,6 +2386,116 @@ static void test_per_cpu_diag_counters_and_last_err(void)
 	env_destroy(&env);
 }
 
+static void sim_pcr0_extend(uint8_t pcr0[32], const void *data, size_t len)
+{
+	uint8_t d[32];
+	uint8_t pair[64];
+
+	ftpm_sha256_once(data, len, d);
+	memcpy(pair, pcr0, 32);
+	memcpy(pair + 32, d, 32);
+	ftpm_sha256_once(pair, 64, pcr0);
+}
+
+static void test_nonvital_blob_verify_and_fallback(void)
+{
+	uint8_t ftpm_blob[256];
+	uint8_t ptmon_blob[4096];
+	uint8_t expected_sha[32];
+	uint8_t actual_sha[32];
+	const char *ver = "aura-test-v1";
+
+	for (size_t i = 0; i < sizeof(ftpm_blob); i++)
+		ftpm_blob[i] = (uint8_t)(0xA5U ^ i);
+	for (size_t i = 0; i < sizeof(ptmon_blob); i++)
+		ptmon_blob[i] = (uint8_t)((i * 37U + 13U) & 0xFFU);
+
+	ftpm_sha256_once(ptmon_blob, sizeof(ptmon_blob), expected_sha);
+
+	/* 1. Default boot (ptmon_requested == false): never touches ptmon_blob, no fallback event */
+	assert(gl2_ptmon_select_blob(false, false, NULL, 0, NULL, 0, NULL) ==
+	       GL2_PTMON_BLOB_FTPM_ONLY);
+	assert(gl2_ptmon_select_blob(false, true, NULL, sizeof(ptmon_blob),
+				     expected_sha, sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FTPM_ONLY);
+	assert(gl2_ptmon_fallback_event_desc(GL2_PTMON_BLOB_FTPM_ONLY) == NULL);
+
+	/* 2. Unlocked RVBAR: refuses before reading ptmon_blob, records rvbar fallback event */
+	assert(gl2_ptmon_select_blob(true, false, NULL, sizeof(ptmon_blob),
+				     expected_sha, sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_RVBAR);
+	assert(strcmp(gl2_ptmon_fallback_event_desc(GL2_PTMON_BLOB_FALLBACK_RVBAR),
+		      "aura:gl2-ptmon-fallback:rvbar") == 0);
+
+	/* 3. Valid non-vital ptmon blob with locked RVBAR: verified and selected */
+	memset(actual_sha, 0, sizeof(actual_sha));
+	assert(gl2_ptmon_select_blob(true, true, ptmon_blob, sizeof(ptmon_blob),
+				     expected_sha, sizeof(ptmon_blob), actual_sha) ==
+	       GL2_PTMON_BLOB_PTMON);
+	assert(memcmp(actual_sha, expected_sha, 32) == 0);
+	assert(gl2_ptmon_fallback_event_desc(GL2_PTMON_BLOB_PTMON) == NULL);
+
+	/* 4. Single-bit corruption at start, middle, and end -> hash mismatch fallback */
+	const size_t flip_offsets[3] = { 0, sizeof(ptmon_blob) / 2, sizeof(ptmon_blob) - 1 };
+
+	for (size_t k = 0; k < 3; k++) {
+		size_t off = flip_offsets[k];
+
+		ptmon_blob[off] ^= 0x01U;
+		memset(actual_sha, 0, sizeof(actual_sha));
+		assert(gl2_ptmon_select_blob(true, true, ptmon_blob, sizeof(ptmon_blob),
+					     expected_sha, sizeof(ptmon_blob), actual_sha) ==
+		       GL2_PTMON_BLOB_FALLBACK_HASH);
+		assert(memcmp(actual_sha, expected_sha, 32) != 0);
+		assert(strcmp(gl2_ptmon_fallback_event_desc(GL2_PTMON_BLOB_FALLBACK_HASH),
+			      "aura:gl2-ptmon-fallback:hash") == 0);
+		ptmon_blob[off] ^= 0x01U;
+	}
+
+	/* 5. Length, size-cap, and NULL checks fail closed to hash fallback */
+	assert(gl2_ptmon_select_blob(true, true, ptmon_blob, sizeof(ptmon_blob) - 1,
+				     expected_sha, sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	assert(gl2_ptmon_select_blob(true, true, ptmon_blob, sizeof(ptmon_blob) + 1,
+				     expected_sha, sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	assert(gl2_ptmon_select_blob(true, true, ptmon_blob, 0, expected_sha, 0, NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	assert(gl2_ptmon_select_blob(true, true, ptmon_blob, GL2_FTPM_CODE_SIZE + 1,
+				     expected_sha, GL2_FTPM_CODE_SIZE + 1, NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	assert(gl2_ptmon_select_blob(true, true, NULL, sizeof(ptmon_blob),
+				     expected_sha, sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+	assert(gl2_ptmon_select_blob(true, true, ptmon_blob, sizeof(ptmon_blob),
+				     NULL, sizeof(ptmon_blob), NULL) ==
+	       GL2_PTMON_BLOB_FALLBACK_HASH);
+
+	/* 6. End-to-end PCR 0 measurement distinction: default vs ptmon vs hash fallback */
+	uint8_t pcr0_default[32] = { 0 };
+	uint8_t pcr0_ptmon[32] = { 0 };
+	uint8_t pcr0_fallback[32] = { 0 };
+
+	/* Default boot (vital fTPM-only blob + version) */
+	sim_pcr0_extend(pcr0_default, ftpm_blob, sizeof(ftpm_blob));
+	sim_pcr0_extend(pcr0_default, ver, strlen(ver));
+
+	/* Verified ptmon boot (non-vital ptmon blob + version) */
+	sim_pcr0_extend(pcr0_ptmon, ptmon_blob, sizeof(ptmon_blob));
+	sim_pcr0_extend(pcr0_ptmon, ver, strlen(ver));
+
+	/* Hash-mismatch fallback (vital fTPM-only blob + version + fallback event) */
+	const char *fb = gl2_ptmon_fallback_event_desc(GL2_PTMON_BLOB_FALLBACK_HASH);
+
+	sim_pcr0_extend(pcr0_fallback, ftpm_blob, sizeof(ftpm_blob));
+	sim_pcr0_extend(pcr0_fallback, ver, strlen(ver));
+	sim_pcr0_extend(pcr0_fallback, fb, strlen(fb));
+
+	assert(memcmp(pcr0_default, pcr0_ptmon, 32) != 0);
+	assert(memcmp(pcr0_default, pcr0_fallback, 32) != 0);
+	assert(memcmp(pcr0_ptmon, pcr0_fallback, 32) != 0);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -2403,6 +2514,7 @@ int main(void)
 	test_regs_mode_lifecycle_and_structural_checks();
 	test_switch_user_root_tcr_mask_and_cnp();
 	test_per_cpu_diag_counters_and_last_err();
+	test_nonvital_blob_verify_and_fallback();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.4)\n");
 	return 0;
 }
