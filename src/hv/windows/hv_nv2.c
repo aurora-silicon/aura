@@ -1523,6 +1523,7 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
             if (imm == 0x4d31 || imm >= 0x4e00)
                 return HV_NV2_NOT_HANDLED;
             if (imm == 0 && (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC ||
+                             ctx->regs[0] == HV_STANDBY_CTL_MAGIC ||
                              ctx->regs[0] == HV_DEEP_WFI_MAGIC ||
                              ctx->regs[0] == HV_NV2_CTL_MAGIC ||
                              ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||

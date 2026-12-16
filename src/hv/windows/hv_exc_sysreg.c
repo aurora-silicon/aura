@@ -1405,6 +1405,10 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
     }
+    if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
+        ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
+        return true;
+    }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {
         if (ctx->regs[1] == HV_DEEP_WFI_ENTER &&
             (chip_id == T6031 ||

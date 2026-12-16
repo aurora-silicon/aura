@@ -267,6 +267,8 @@ void hv_arm_tick(bool secondary);
 void hv_arm_wfi_wake(void);
 /* A guest WFI or CPU_SUSPEND: wait at EL2 on the unlocked fast path (hv_exc.c). */
 void hv_guest_idle_wait(void);
+bool hv_standby_wake_supported(void);
+u64 hv_standby_ctl(u64 op);
 
 /*
  * Scanlines converted per call from the guest's BGRA shadow into the panel's
@@ -309,6 +311,18 @@ void hv_guest_idle_wait(void);
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
+#define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
+
+/*
+ * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
+ * a guest WFI held at EL2 is bounded at HV_STANDBY_WFI_WAKE_RATE instead of HV_WFI_WAKE_RATE
+ * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); QUERY
+ * returns the state in bit 0 and the number of entries in bits 32..63.
+ */
+#define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
+#define HV_STANDBY_CTL_QUERY        0ULL
+#define HV_STANDBY_CTL_ENTER        1ULL
+#define HV_STANDBY_CTL_EXIT         2ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
