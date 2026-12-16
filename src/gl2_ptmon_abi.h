@@ -159,6 +159,7 @@
 #define GL2_PT_CAP_MAX_DMA_MMIO		_GL2_PT_ULL(22) /* Maximum registered DART/SART MMIO windows */
 #define GL2_PT_CAP_DMA_MMIO_COUNT	_GL2_PT_ULL(23) /* Currently registered DART/SART MMIO windows */
 #define GL2_PT_CAP_MAX_DMA_TTBR_PINS	_GL2_PT_ULL(24) /* Maximum active pinned DART TTBR roots */
+#define GL2_PT_CAP_MAX_DMA_TLBI_PINS	_GL2_PT_ULL(25) /* Maximum deferred DART TLBI quarantine pins */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -177,6 +178,7 @@
 #define GL2_PT_ERR_NOSYS		(-38) /* Unsupported op, unreserved frame table, or unattached scanner */
 #define GL2_PT_ERR_OVERFLOW		(-75) /* Reference or root-pin count overflow */
 #define GL2_PT_ERR_OPNOTSUPP		(-95) /* Operation unavailable in current mode (e.g. PT op in REGS mode) */
+#define GL2_PT_ERR_TIMEDOUT		(-110) /* Hardware poll timed out (e.g. DART TLB invalidate busy) */
 
 /* Physical frame types (4-bit type field in 8-byte record per 16 KiB RAM frame) */
 #define GL2_PT_FRAME_ORDINARY		_GL2_PT_U(0)
@@ -431,12 +433,17 @@
 #define GL2_PT_RETYPE_DART2		(_GL2_PT_ULL(1) << 2) /* DART_PT: 0=DART1 (T8020), 1=DART2 (T8110) */
 
 /* DMA mediation constants (0x0120..0x0124, 0x0140..0x0142) */
-#define GL2_PT_MAX_DMA_MMIO		_GL2_PT_U(64)
+#define GL2_PT_MAX_DMA_MMIO		_GL2_PT_U(128)
 #define GL2_PT_MAX_DMA_TTBR_PINS	_GL2_PT_U(256)
+#define GL2_PT_MAX_DMA_TLBI_PINS	_GL2_PT_U(64)
 
 /* GL2_PT_OP_DART_REGISTER_MMIO flags (x3) */
-#define GL2_PT_DART_MMIO_F_T8110	(_GL2_PT_ULL(1) << 0) /* T8110/DART2 register layout (else T8020/DART1) */
-#define GL2_PT_DART_MMIO_FLAGS_MASK	GL2_PT_DART_MMIO_F_T8110
+#define GL2_PT_DART_MMIO_F_T8110	(_GL2_PT_ULL(1) << 0) /* T8110 MMIO layout (else T8020/T6000) */
+#define GL2_PT_DART_MMIO_F_DART2_FMT	(_GL2_PT_ULL(1) << 1) /* DART2 PTE format (e.g. T6000 or T8110) */
+#define GL2_PT_DART_MMIO_F_T8020_USB4	(_GL2_PT_ULL(1) << 2) /* 64-stream T8020 USB4 MMIO layout */
+#define GL2_PT_DART_MMIO_FLAGS_MASK	(GL2_PT_DART_MMIO_F_T8110 | \
+					 GL2_PT_DART_MMIO_F_DART2_FMT | \
+					 GL2_PT_DART_MMIO_F_T8020_USB4)
 
 /* GL2_PT_OP_SART_REGISTER_MMIO flags (x3) */
 #define GL2_PT_SART_MMIO_F_V2		(_GL2_PT_ULL(1) << 0) /* SARTv2 (24-bit size in CONFIG) */

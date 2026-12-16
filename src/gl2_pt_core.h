@@ -373,19 +373,32 @@ struct gl2_pt_host_ops {
 
 struct gl2_pt_dma_mmio_range {
 	uint64_t pa_base;
-	uint64_t size;
-	uint32_t kind;
-	uint32_t flags;
+	uint64_t stream_select; /* Last T8020/T6000/USB4 STREAM_SELECT bitmap */
+	uint32_t size;
+	uint16_t kind;
+	uint16_t flags;
+};
+
+/*
+ * Deferred DART IOTLB pin release record: keeps a DMA-derived refcount
+ * (ORDINARY leaf, child DART_PT link, or root TTBR aux_cnt) pinned until
+ * every active TTBR slot in need_pins[4] completes a verified DART TLB flush.
+ */
+struct gl2_pt_dma_tlbi_pin {
+	uint32_t pfn_and_kind; /* [29:0]=pfn, bit 30=is_dart_pt, bit 31=is_aux */
+	uint32_t pad;
+	uint64_t need_pins[4]; /* 256-bit mask matching ttbr_pins[0..255] */
 };
 
 struct gl2_pt_dma_state {
 	uint32_t lock;
 	uint32_t mmio_count;
 	uint32_t ttbr_pin_count;
-	uint32_t pad;
+	uint32_t tlbi_pin_count;
 	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];
-	/* Packed active TTBR pin: [63:32]=root_pfn, [31:16]=reg_off, [15:8]=mmio_idx, [0]=used */
+	/* Packed TTBR pin: [63:32]=root_pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
 	uint64_t ttbr_pins[GL2_PT_MAX_DMA_TTBR_PINS];
+	struct gl2_pt_dma_tlbi_pin tlbi_pins[GL2_PT_MAX_DMA_TLBI_PINS];
 };
 
 struct gl2_pt_frozen_slot {

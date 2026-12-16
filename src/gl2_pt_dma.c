@@ -36,19 +36,37 @@
 #define GL2_DART2_MAX_PA		(1ULL << 42)
 
 /* DART MMIO register windows */
+#define GL2_DART1_STREAM_CMD		0x20ULL
+#define GL2_DART1_STREAM_CMD_BUSY	(1U << 2)
+#define GL2_DART1_STREAM_CMD_INV	(1U << 20)
+#define GL2_DART1_STREAM_SEL0		0x34ULL
+#define GL2_DART1_STREAM_SEL1		0x38ULL
 #define GL2_DART1_TCR_BASE		0x100ULL
 #define GL2_DART1_TCR_END		0x140ULL
+#define GL2_DART1_USB4_TCR_END		0x200ULL
 #define GL2_DART1_TCR_BYPASS_MASK	((1U << 8) | (1U << 12))
 #define GL2_DART1_TTBR_BASE		0x200ULL
-#define GL2_DART1_TTBR_END		0x500ULL
+#define GL2_DART1_TTBR_END		0x300ULL
+#define GL2_DART1_USB4_TTBR_BASE	0x400ULL
+#define GL2_DART1_USB4_TTBR_END		0x800ULL
 #define GL2_DART1_TTBR_VALID		(1U << 31)
 
+#define GL2_DART2_TLB_CMD		0x80ULL
+#define GL2_DART2_TLB_CMD_BUSY		(1U << 31)
+#define GL2_DART2_TLB_CMD_RANGE		(1U << 14)
+#define GL2_DART2_TLB_CMD_OP_SHIFT	8U
+#define GL2_DART2_TLB_CMD_OP_MASK	0x7U
+#define GL2_DART2_TLB_CMD_OP_ALL	0U
+#define GL2_DART2_TLB_CMD_OP_SID	1U
+#define GL2_DART2_TLB_CMD_SID_MASK	0xFFU
 #define GL2_DART2_TCR_BASE		0x1000ULL
 #define GL2_DART2_TCR_END		0x1400ULL
 #define GL2_DART2_TCR_BYPASS_MASK	(0x2U | 0x4U)
 #define GL2_DART2_TTBR_BASE		0x1400ULL
 #define GL2_DART2_TTBR_END		0x1800ULL
 #define GL2_DART2_TTBR_VALID		(1U << 0)
+
+#define GL2_DART_TLBI_POLL_MAX		1000000U
 
 /* SART MMIO register windows (16 entries x 4 bytes each) */
 #define GL2_SART_CFG_END		0x40ULL
@@ -59,8 +77,9 @@
 #define GL2_SART_ARRAY_BYTES		64ULL
 #define GL2_SART_SHIFT			12U
 
-/* Packed ttbr_pins[] encoding: [63:32]=pfn, [31:16]=reg_off, [15:8]=mmio_idx, [0]=used */
+/* Packed ttbr_pins[] encoding: [63:32]=pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
 #define GL2_TTBR_PIN_USED		(1ULL << 0)
+#define GL2_TTBR_PIN_ZOMBIE		(1ULL << 1)
 #define GL2_TTBR_PIN_IDX_SHIFT		8U
 #define GL2_TTBR_PIN_IDX_MASK		(0xFFULL << 8)
 #define GL2_TTBR_PIN_OFF_SHIFT		16U
@@ -69,6 +88,14 @@
 #define GL2_TTBR_PIN_KEY_MASK		(GL2_TTBR_PIN_USED | \
 					 GL2_TTBR_PIN_IDX_MASK | \
 					 GL2_TTBR_PIN_OFF_MASK)
+
+/* Packed tlbi_pins[].pfn_and_kind bits */
+#define GL2_TLBI_PIN_PFN_MASK		0x3FFFFFFFU
+#define GL2_TLBI_PIN_DART_PT		(1U << 30)
+#define GL2_TLBI_PIN_AUX		(1U << 31)
+
+/* Non-root DART_PT parent PFN capacity (26 bits = 1 TiB RAM) */
+#define GL2_DART_PARENT_PFN_MAX		(1ULL << 26)
 
 static inline void gl2_dma_cpu_relax(void)
 {
@@ -369,6 +396,205 @@ static void gl2_dma_unpin_dart_root(struct gl2_pt_state *pt, uint64_t pfn)
 	}
 }
 
+static void gl2_dma_unlink_child_dart_pt(struct gl2_pt_state *pt, uint64_t child_pfn)
+{
+	uint64_t *frames = gl2_dma_frames(pt);
+
+	for (;;) {
+		uint64_t cur = __atomic_load_n(&frames[child_pfn], __ATOMIC_RELAXED);
+
+		if (gl2_fr_type(cur) != GL2_PT_FRAME_DART_PT || gl2_fr_is_root(cur))
+			return;
+		uint64_t next = cur & ~(GL2_FR_REF_MASK | GL2_FR_AUX_MASK);
+
+		if (__atomic_compare_exchange_n(&frames[child_pfn], &cur, next,
+						false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+			return;
+	}
+}
+
+static bool gl2_dma_child_dart_pt_parent(uint64_t fr, uint64_t *parent_pfn_out)
+{
+	uint32_t ref = gl2_fr_ref_cnt(fr);
+
+	if ((ref & 1U) == 0U)
+		return false;
+	*parent_pfn_out = ((uint64_t)(ref >> 1)) |
+			  (((uint64_t)(gl2_fr_aux_cnt(fr) & 3U)) << 24);
+	return true;
+}
+
+static uint32_t gl2_dma_ttbr_slot_sid(const struct gl2_pt_state *pt, uint64_t entry)
+{
+	uint32_t mmio_idx = (uint32_t)((entry & GL2_TTBR_PIN_IDX_MASK) >> GL2_TTBR_PIN_IDX_SHIFT);
+	uint64_t reg_off = (entry & GL2_TTBR_PIN_OFF_MASK) >> GL2_TTBR_PIN_OFF_SHIFT;
+	uint32_t flags = (mmio_idx < GL2_PT_MAX_DMA_MMIO) ? pt->dma.mmio[mmio_idx].flags : 0U;
+
+	if (flags & GL2_PT_DART_MMIO_F_T8110)
+		return (uint32_t)((reg_off - GL2_DART2_TTBR_BASE) >> 2);
+	if (flags & GL2_PT_DART_MMIO_F_T8020_USB4)
+		return (uint32_t)((reg_off - GL2_DART1_USB4_TTBR_BASE) >> 4);
+	return (uint32_t)((reg_off - GL2_DART1_TTBR_BASE) >> 4);
+}
+
+static bool gl2_dma_table_need_pins_locked(const struct gl2_pt_state *pt,
+					   uint64_t table_pfn,
+					   uint64_t need_pins[4])
+{
+	const uint64_t *frames = gl2_dma_frames(pt);
+	uint64_t cur_pfn = table_pfn;
+
+	need_pins[0] = 0ULL;
+	need_pins[1] = 0ULL;
+	need_pins[2] = 0ULL;
+	need_pins[3] = 0ULL;
+
+	for (uint32_t hop = 0; hop < 3U; hop++) {
+		if (cur_pfn >= pt->boot.frame_count)
+			return false;
+		uint64_t fr = __atomic_load_n(&frames[cur_pfn], __ATOMIC_ACQUIRE);
+
+		if (gl2_fr_type(fr) != GL2_PT_FRAME_DART_PT)
+			return false;
+		if (gl2_fr_is_root(fr)) {
+			if (gl2_fr_aux_cnt(fr) == 0U)
+				return false;
+
+			bool any = false;
+
+			for (uint32_t s = 0; s < GL2_PT_MAX_DMA_TTBR_PINS; s++) {
+				uint64_t entry = pt->dma.ttbr_pins[s];
+
+				if (!(entry & GL2_TTBR_PIN_USED) ||
+				    (entry & GL2_TTBR_PIN_ZOMBIE))
+					continue;
+				if ((entry >> GL2_TTBR_PIN_PFN_SHIFT) == cur_pfn) {
+					need_pins[s >> 6] |= (1ULL << (s & 63U));
+					any = true;
+				}
+			}
+			return any;
+		}
+		if (!gl2_dma_child_dart_pt_parent(fr, &cur_pfn))
+			return false;
+	}
+	return false;
+}
+
+static void gl2_dma_release_tlbi_pin(struct gl2_pt_state *pt, uint32_t pfn_and_kind)
+{
+	uint64_t pfn = (uint64_t)(pfn_and_kind & GL2_TLBI_PIN_PFN_MASK);
+
+	if (pfn_and_kind & GL2_TLBI_PIN_AUX)
+		gl2_dma_unpin_dart_root(pt, pfn);
+	else if (pfn_and_kind & GL2_TLBI_PIN_DART_PT)
+		gl2_dma_unlink_child_dart_pt(pt, pfn);
+	else
+		gl2_dma_release_frame_ref(pt, pfn);
+}
+
+static void gl2_dma_queue_tlbi_pin_locked(struct gl2_pt_state *pt,
+					  uint32_t pfn_and_kind,
+					  const uint64_t need_pins[4])
+{
+	uint32_t idx = pt->dma.tlbi_pin_count;
+
+	if (idx >= GL2_PT_MAX_DMA_TLBI_PINS)
+		return;
+	pt->dma.tlbi_pins[idx].pfn_and_kind = pfn_and_kind;
+	pt->dma.tlbi_pins[idx].pad = 0U;
+	pt->dma.tlbi_pins[idx].need_pins[0] = need_pins[0];
+	pt->dma.tlbi_pins[idx].need_pins[1] = need_pins[1];
+	pt->dma.tlbi_pins[idx].need_pins[2] = need_pins[2];
+	pt->dma.tlbi_pins[idx].need_pins[3] = need_pins[3];
+	pt->dma.tlbi_pin_count = idx + 1U;
+}
+
+static void gl2_dma_drain_tlbi_locked(struct gl2_pt_state *pt,
+				      uint32_t mmio_idx,
+				      bool all_sids,
+				      bool use_sid_mask,
+				      uint64_t sid_mask,
+				      uint32_t single_sid)
+{
+	if (pt->dma.tlbi_pin_count == 0U)
+		return;
+
+	uint64_t clear_mask[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+
+	for (uint32_t s = 0; s < GL2_PT_MAX_DMA_TTBR_PINS; s++) {
+		uint64_t entry = pt->dma.ttbr_pins[s];
+
+		if (!(entry & GL2_TTBR_PIN_USED))
+			continue;
+		uint32_t slot_idx = (uint32_t)((entry & GL2_TTBR_PIN_IDX_MASK) >>
+					       GL2_TTBR_PIN_IDX_SHIFT);
+		if (slot_idx != mmio_idx)
+			continue;
+		if (all_sids) {
+			clear_mask[s >> 6] |= (1ULL << (s & 63U));
+		} else {
+			uint32_t sid = gl2_dma_ttbr_slot_sid(pt, entry);
+
+			if (use_sid_mask) {
+				if (sid < 64U && (sid_mask & (1ULL << sid)))
+					clear_mask[s >> 6] |= (1ULL << (s & 63U));
+			} else if (sid == single_sid) {
+				clear_mask[s >> 6] |= (1ULL << (s & 63U));
+			}
+		}
+	}
+
+	if ((clear_mask[0] | clear_mask[1] | clear_mask[2] | clear_mask[3]) == 0ULL)
+		return;
+
+	uint32_t i = 0U;
+
+	while (i < pt->dma.tlbi_pin_count) {
+		struct gl2_pt_dma_tlbi_pin *pin = &pt->dma.tlbi_pins[i];
+
+		pin->need_pins[0] &= ~clear_mask[0];
+		pin->need_pins[1] &= ~clear_mask[1];
+		pin->need_pins[2] &= ~clear_mask[2];
+		pin->need_pins[3] &= ~clear_mask[3];
+
+		if ((pin->need_pins[0] | pin->need_pins[1] |
+		     pin->need_pins[2] | pin->need_pins[3]) == 0ULL) {
+			uint32_t pfn_and_kind = pin->pfn_and_kind;
+			uint32_t last = pt->dma.tlbi_pin_count - 1U;
+
+			if (i != last)
+				pt->dma.tlbi_pins[i] = pt->dma.tlbi_pins[last];
+			pt->dma.tlbi_pins[last].pfn_and_kind = 0U;
+			pt->dma.tlbi_pins[last].need_pins[0] = 0ULL;
+			pt->dma.tlbi_pins[last].need_pins[1] = 0ULL;
+			pt->dma.tlbi_pins[last].need_pins[2] = 0ULL;
+			pt->dma.tlbi_pins[last].need_pins[3] = 0ULL;
+			pt->dma.tlbi_pin_count = last;
+			gl2_dma_release_tlbi_pin(pt, pfn_and_kind);
+		} else {
+			i++;
+		}
+	}
+
+	/* Reclaim any ZOMBIE TTBR slots no longer referenced by pending TLBI pins */
+	uint64_t still_used[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+
+	for (uint32_t j = 0; j < pt->dma.tlbi_pin_count; j++) {
+		still_used[0] |= pt->dma.tlbi_pins[j].need_pins[0];
+		still_used[1] |= pt->dma.tlbi_pins[j].need_pins[1];
+		still_used[2] |= pt->dma.tlbi_pins[j].need_pins[2];
+		still_used[3] |= pt->dma.tlbi_pins[j].need_pins[3];
+	}
+	for (uint32_t s = 0; s < GL2_PT_MAX_DMA_TTBR_PINS; s++) {
+		uint64_t entry = pt->dma.ttbr_pins[s];
+
+		if ((entry & GL2_TTBR_PIN_ZOMBIE) &&
+		    !(still_used[s >> 6] & (1ULL << (s & 63U))))
+			pt->dma.ttbr_pins[s] = 0ULL;
+	}
+}
+
 /* --- GL2_PT_FRAME_DART_PT ownership transitions --- */
 
 int64_t gl2_pt_dma_retype_to_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -501,8 +727,8 @@ static inline uint64_t gl2_dart_pte_with_pa(uint64_t template_pte, uint64_t pa,
 	return (template_pte & ~GL2_DART1_PADDR_MASK) | (pa & GL2_DART1_PADDR_MASK);
 }
 
-static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint32_t level,
-				      bool is_dart2, uint64_t pte,
+static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint64_t parent_pfn,
+				      uint32_t level, bool is_dart2, uint64_t pte,
 				      bool allow_mmio)
 {
 	if (!(pte & GL2_DART_PTE_VALID))
@@ -510,12 +736,14 @@ static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint32_t level,
 
 	uint64_t pa = gl2_dart_pte_to_pa(pte, is_dart2);
 
-	/* Branch entry (level 1 or 2): must target a child DART_PT at level + 1 */
+	/* Branch entry (level 1 or 2): must target an unlinked child DART_PT at level + 1 */
 	if (level < 3U) {
 		if ((pa & GL2_PT_PAGE_MASK) != 0)
 			return GL2_PT_ERR_INVAL;
 		if (!gl2_dma_pa_in_ram(pt, pa))
 			return GL2_PT_ERR_FAULT;
+		if (parent_pfn >= GL2_DART_PARENT_PFN_MAX)
+			return GL2_PT_ERR_OVERFLOW;
 
 		uint64_t child_pfn = gl2_dma_pa_to_pfn(pt, pa);
 		uint64_t *frames = gl2_dma_frames(pt);
@@ -528,16 +756,18 @@ static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint32_t level,
 				continue;
 			}
 			if (gl2_fr_type(cur) != GL2_PT_FRAME_DART_PT ||
+			    gl2_fr_is_root(cur) ||
 			    gl2_fr_level(cur) != level + 1U ||
 			    gl2_fr_is_dart2(cur) != is_dart2)
 				return GL2_PT_ERR_ACCES;
 
-			uint32_t ref = gl2_fr_ref_cnt(cur);
+			if (gl2_fr_ref_cnt(cur) != 0U || gl2_fr_aux_cnt(cur) != 0U)
+				return GL2_PT_ERR_BUSY;
 
-			if ((uint64_t)ref >= GL2_FR_REF_MAX)
-				return GL2_PT_ERR_OVERFLOW;
-
-			uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1U);
+			uint32_t enc_ref = 1U | (uint32_t)((parent_pfn & 0xFFFFFFULL) << 1);
+			uint32_t enc_aux = (uint32_t)((parent_pfn >> 24) & 0x3ULL);
+			uint64_t next = (gl2_fr_with_ref_cnt(cur, enc_ref) & ~GL2_FR_AUX_MASK) |
+					(((uint64_t)enc_aux) << GL2_FR_AUX_SHIFT);
 
 			if (__atomic_compare_exchange_n(&frames[child_pfn], &cur, next,
 							false, __ATOMIC_ACQ_REL,
@@ -592,27 +822,47 @@ static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint32_t level,
 	return GL2_PT_OK;
 }
 
-static void gl2_dma_release_dart_entry(struct gl2_pt_state *pt, uint32_t level,
-				       bool is_dart2, uint64_t pte)
+static bool gl2_dma_entry_to_tlbi_pin(const struct gl2_pt_state *pt, uint32_t level,
+				      bool is_dart2, uint64_t pte,
+				      uint32_t *pin_out)
 {
 	if (!(pte & GL2_DART_PTE_VALID))
-		return;
+		return false;
 
 	uint64_t pa = gl2_dart_pte_to_pa(pte, is_dart2);
 
 	if (level < 3U) {
-		if ((pa & GL2_PT_PAGE_MASK) == 0 && gl2_dma_pa_in_ram(pt, pa))
-			gl2_dma_release_frame_ref(pt, gl2_dma_pa_to_pfn(pt, pa));
-		return;
+		if ((pa & GL2_PT_PAGE_MASK) != 0 || !gl2_dma_pa_in_ram(pt, pa))
+			return false;
+		uint64_t pfn = gl2_dma_pa_to_pfn(pt, pa);
+
+		if (pfn > GL2_TLBI_PIN_PFN_MASK)
+			return false;
+		*pin_out = ((uint32_t)pfn) | GL2_TLBI_PIN_DART_PT;
+		return true;
 	}
 
 	uint64_t leaf_size = is_dart2 ? GL2_PT_PAGE_SIZE : GL2_PT_4K_SIZE;
 
-	if (gl2_dma_range_in_ram(pt, pa, leaf_size)) {
-		uint64_t frame_pa = pa & ~GL2_PT_PAGE_MASK;
+	if (!gl2_dma_range_in_ram(pt, pa, leaf_size))
+		return false;
 
-		gl2_dma_release_frame_ref(pt, gl2_dma_pa_to_pfn(pt, frame_pa));
-	}
+	uint64_t frame_pa = pa & ~GL2_PT_PAGE_MASK;
+	uint64_t pfn = gl2_dma_pa_to_pfn(pt, frame_pa);
+
+	if (pfn > GL2_TLBI_PIN_PFN_MASK)
+		return false;
+	*pin_out = (uint32_t)pfn;
+	return true;
+}
+
+static void gl2_dma_release_dart_entry_now(struct gl2_pt_state *pt, uint32_t level,
+					   bool is_dart2, uint64_t pte)
+{
+	uint32_t pin = 0U;
+
+	if (gl2_dma_entry_to_tlbi_pin(pt, level, is_dart2, pte, &pin))
+		gl2_dma_release_tlbi_pin(pt, pin);
 }
 
 int64_t gl2_pt_dma_dart_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -660,7 +910,7 @@ int64_t gl2_pt_dma_dart_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	bool is_dart2 = gl2_fr_is_dart2(fr);
 
-	rc = gl2_dma_acquire_dart_entry(pt, expected_level, is_dart2, new_pte, allow_mmio);
+	rc = gl2_dma_acquire_dart_entry(pt, pfn, expected_level, is_dart2, new_pte, allow_mmio);
 	if (rc != GL2_PT_OK) {
 		gl2_dma_unlock_dart_pt_frame(pt, pfn);
 		cpu->held_lock_count = 0;
@@ -668,12 +918,41 @@ int64_t gl2_pt_dma_dart_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 	}
 
 	uint64_t *tbl = (uint64_t *)gl2_dma_pa_to_va(pt, table_pa);
-	uint64_t old_pte = __atomic_exchange_n(&tbl[index], new_pte, __ATOMIC_ACQ_REL);
+	uint64_t cur_old = __atomic_load_n(&tbl[index], __ATOMIC_ACQUIRE);
+	uint32_t old_pin = 0U;
+	bool old_has_pin = gl2_dma_entry_to_tlbi_pin(pt, expected_level, is_dart2,
+						     cur_old, &old_pin);
 
-	gl2_dma_adjust_valid_cnt(pt, pfn,
-				 (old_pte & GL2_DART_PTE_VALID) != 0,
-				 (new_pte & GL2_DART_PTE_VALID) != 0);
-	gl2_dma_release_dart_entry(pt, expected_level, is_dart2, old_pte);
+	if (old_has_pin) {
+		uint64_t need_pins[4];
+
+		gl2_dma_lock_acquire(pt, cpu_id);
+		bool live = gl2_dma_table_need_pins_locked(pt, pfn, need_pins);
+
+		if (live && pt->dma.tlbi_pin_count >= GL2_PT_MAX_DMA_TLBI_PINS) {
+			gl2_dma_lock_release(pt);
+			gl2_dma_release_dart_entry_now(pt, expected_level, is_dart2, new_pte);
+			gl2_dma_unlock_dart_pt_frame(pt, pfn);
+			cpu->held_lock_count = 0;
+			return GL2_PT_ERR_AGAIN;
+		}
+		uint64_t old_pte = __atomic_exchange_n(&tbl[index], new_pte, __ATOMIC_ACQ_REL);
+
+		gl2_dma_adjust_valid_cnt(pt, pfn,
+					 (old_pte & GL2_DART_PTE_VALID) != 0,
+					 (new_pte & GL2_DART_PTE_VALID) != 0);
+		if (live)
+			gl2_dma_queue_tlbi_pin_locked(pt, old_pin, need_pins);
+		gl2_dma_lock_release(pt);
+		if (!live)
+			gl2_dma_release_tlbi_pin(pt, old_pin);
+	} else {
+		uint64_t old_pte = __atomic_exchange_n(&tbl[index], new_pte, __ATOMIC_ACQ_REL);
+
+		gl2_dma_adjust_valid_cnt(pt, pfn,
+					 (old_pte & GL2_DART_PTE_VALID) != 0,
+					 (new_pte & GL2_DART_PTE_VALID) != 0);
+	}
 
 	gl2_dma_unlock_dart_pt_frame(pt, pfn);
 	cpu->held_lock_count = 0;
@@ -740,18 +1019,40 @@ int64_t gl2_pt_dma_dart_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	bool is_dart2 = gl2_fr_is_dart2(fr);
 
-	rc = gl2_dma_acquire_dart_entry(pt, expected_level, is_dart2, new_pte, allow_mmio);
+	rc = gl2_dma_acquire_dart_entry(pt, pfn, expected_level, is_dart2, new_pte, allow_mmio);
 	if (rc != GL2_PT_OK) {
 		gl2_dma_unlock_dart_pt_frame(pt, pfn);
 		cpu->held_lock_count = 0;
 		return rc;
 	}
 
+	uint32_t old_pin = 0U;
+	bool old_has_pin = gl2_dma_entry_to_tlbi_pin(pt, expected_level, is_dart2,
+						     expected_old_pte, &old_pin);
+	uint64_t need_pins[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+	bool live = false;
+
+	if (old_has_pin) {
+		gl2_dma_lock_acquire(pt, cpu_id);
+		live = gl2_dma_table_need_pins_locked(pt, pfn, need_pins);
+		if (live && pt->dma.tlbi_pin_count >= GL2_PT_MAX_DMA_TLBI_PINS) {
+			gl2_dma_lock_release(pt);
+			gl2_dma_release_dart_entry_now(pt, expected_level, is_dart2, new_pte);
+			gl2_dma_unlock_dart_pt_frame(pt, pfn);
+			cpu->held_lock_count = 0;
+			if (actual_old_out)
+				*actual_old_out = expected_old_pte;
+			return GL2_PT_ERR_AGAIN;
+		}
+	}
+
 	uint64_t observed = expected_old_pte;
 
 	if (!__atomic_compare_exchange_n(&tbl[index], &observed, new_pte,
 					 false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		gl2_dma_release_dart_entry(pt, expected_level, is_dart2, new_pte);
+		if (old_has_pin)
+			gl2_dma_lock_release(pt);
+		gl2_dma_release_dart_entry_now(pt, expected_level, is_dart2, new_pte);
 		gl2_dma_unlock_dart_pt_frame(pt, pfn);
 		cpu->held_lock_count = 0;
 		if (actual_old_out)
@@ -762,7 +1063,13 @@ int64_t gl2_pt_dma_dart_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 	gl2_dma_adjust_valid_cnt(pt, pfn,
 				 (expected_old_pte & GL2_DART_PTE_VALID) != 0,
 				 (new_pte & GL2_DART_PTE_VALID) != 0);
-	gl2_dma_release_dart_entry(pt, expected_level, is_dart2, expected_old_pte);
+	if (old_has_pin) {
+		if (live)
+			gl2_dma_queue_tlbi_pin_locked(pt, old_pin, need_pins);
+		gl2_dma_lock_release(pt);
+		if (!live)
+			gl2_dma_release_tlbi_pin(pt, old_pin);
+	}
 
 	gl2_dma_unlock_dart_pt_frame(pt, pfn);
 	cpu->held_lock_count = 0;
@@ -836,14 +1143,45 @@ int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint64_t *tbl = (uint64_t *)gl2_dma_pa_to_va(pt, table_pa);
 
 	if (mode == GL2_PT_DART_RANGE_CLEAR) {
-		uint32_t cleared_valid = 0;
+		uint32_t need_slots = 0U;
+
+		for (uint32_t i = 0; i < count; i++) {
+			uint64_t cur_pte = __atomic_load_n(&tbl[start_idx + i], __ATOMIC_ACQUIRE);
+			uint32_t tmp_pin = 0U;
+
+			if (gl2_dma_entry_to_tlbi_pin(pt, 3U, is_dart2, cur_pte, &tmp_pin))
+				need_slots++;
+		}
+
+		uint64_t need_pins[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+		bool live = false;
+
+		if (need_slots > 0U) {
+			gl2_dma_lock_acquire(pt, cpu_id);
+			live = gl2_dma_table_need_pins_locked(pt, pfn, need_pins);
+			if (live && need_slots > (GL2_PT_MAX_DMA_TLBI_PINS - pt->dma.tlbi_pin_count)) {
+				gl2_dma_lock_release(pt);
+				gl2_dma_unlock_dart_pt_frame(pt, pfn);
+				cpu->held_lock_count = 0;
+				return GL2_PT_ERR_AGAIN;
+			}
+		}
+
+		uint32_t cleared_valid = 0U;
 
 		for (uint32_t i = 0; i < count; i++) {
 			uint64_t old_pte = __atomic_exchange_n(&tbl[start_idx + i],
 							       0ULL, __ATOMIC_ACQ_REL);
 			if (old_pte & GL2_DART_PTE_VALID) {
+				uint32_t old_pin = 0U;
+
 				cleared_valid++;
-				gl2_dma_release_dart_entry(pt, 3U, is_dart2, old_pte);
+				if (gl2_dma_entry_to_tlbi_pin(pt, 3U, is_dart2, old_pte, &old_pin)) {
+					if (live)
+						gl2_dma_queue_tlbi_pin_locked(pt, old_pin, need_pins);
+					else
+						gl2_dma_release_tlbi_pin(pt, old_pin);
+				}
 			}
 		}
 		if (cleared_valid) {
@@ -851,6 +1189,8 @@ int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 					   ((uint64_t)cleared_valid) << GL2_FR_VALID_SHIFT,
 					   __ATOMIC_RELAXED);
 		}
+		if (need_slots > 0U)
+			gl2_dma_lock_release(pt);
 		gl2_dma_unlock_dart_pt_frame(pt, pfn);
 		cpu->held_lock_count = 0;
 		return GL2_PT_OK;
@@ -880,13 +1220,13 @@ int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 		uint64_t cur_pa = base_pa + ((uint64_t)i) * pa_step;
 		uint64_t cur_pte = gl2_dart_pte_with_pa(first_pte, cur_pa, is_dart2);
 
-		rc = gl2_dma_acquire_dart_entry(pt, 3U, is_dart2, cur_pte, allow_mmio);
+		rc = gl2_dma_acquire_dart_entry(pt, pfn, 3U, is_dart2, cur_pte, allow_mmio);
 		if (rc != GL2_PT_OK) {
 			for (uint32_t j = 0; j < i; j++) {
 				uint64_t rb_pa = base_pa + ((uint64_t)j) * pa_step;
 				uint64_t rb_pte = gl2_dart_pte_with_pa(first_pte, rb_pa, is_dart2);
 
-				gl2_dma_release_dart_entry(pt, 3U, is_dart2, rb_pte);
+				gl2_dma_release_dart_entry_now(pt, 3U, is_dart2, rb_pte);
 			}
 			gl2_dma_unlock_dart_pt_frame(pt, pfn);
 			cpu->held_lock_count = 0;
@@ -896,8 +1236,38 @@ int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 		}
 	}
 
-	/* Phase 2: install entries, update valid_cnt, release displaced old entries */
-	uint32_t added_valid = 0;
+	/* Phase 2: check deferred TLBI capacity for any displaced valid RAM leaves */
+	uint32_t need_slots = 0U;
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t cur_old = __atomic_load_n(&tbl[start_idx + i], __ATOMIC_ACQUIRE);
+		uint32_t tmp_pin = 0U;
+
+		if (gl2_dma_entry_to_tlbi_pin(pt, 3U, is_dart2, cur_old, &tmp_pin))
+			need_slots++;
+	}
+
+	uint64_t need_pins[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+	bool live = false;
+
+	if (need_slots > 0U) {
+		gl2_dma_lock_acquire(pt, cpu_id);
+		live = gl2_dma_table_need_pins_locked(pt, pfn, need_pins);
+		if (live && need_slots > (GL2_PT_MAX_DMA_TLBI_PINS - pt->dma.tlbi_pin_count)) {
+			gl2_dma_lock_release(pt);
+			for (uint32_t j = 0; j < count; j++) {
+				uint64_t rb_pa = base_pa + ((uint64_t)j) * pa_step;
+				uint64_t rb_pte = gl2_dart_pte_with_pa(first_pte, rb_pa, is_dart2);
+
+				gl2_dma_release_dart_entry_now(pt, 3U, is_dart2, rb_pte);
+			}
+			gl2_dma_unlock_dart_pt_frame(pt, pfn);
+			cpu->held_lock_count = 0;
+			return GL2_PT_ERR_AGAIN;
+		}
+	}
+
+	uint32_t added_valid = 0U;
 
 	for (uint32_t i = 0; i < count; i++) {
 		uint64_t cur_pa = base_pa + ((uint64_t)i) * pa_step;
@@ -905,16 +1275,26 @@ int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 		uint64_t old_pte = __atomic_exchange_n(&tbl[start_idx + i], cur_pte,
 						       __ATOMIC_ACQ_REL);
 
-		if (old_pte & GL2_DART_PTE_VALID)
-			gl2_dma_release_dart_entry(pt, 3U, is_dart2, old_pte);
-		else
+		if (old_pte & GL2_DART_PTE_VALID) {
+			uint32_t old_pin = 0U;
+
+			if (gl2_dma_entry_to_tlbi_pin(pt, 3U, is_dart2, old_pte, &old_pin)) {
+				if (live)
+					gl2_dma_queue_tlbi_pin_locked(pt, old_pin, need_pins);
+				else
+					gl2_dma_release_tlbi_pin(pt, old_pin);
+			}
+		} else {
 			added_valid++;
+		}
 	}
 	if (added_valid) {
 		__atomic_fetch_add(&gl2_dma_frames(pt)[pfn],
 				   ((uint64_t)added_valid) << GL2_FR_VALID_SHIFT,
 				   __ATOMIC_RELAXED);
 	}
+	if (need_slots > 0U)
+		gl2_dma_lock_release(pt);
 
 	gl2_dma_unlock_dart_pt_frame(pt, pfn);
 	cpu->held_lock_count = 0;
@@ -1111,7 +1491,7 @@ static inline void gl2_dma_hw_write32(struct gl2_pt_state *pt,
 #else
 	(void)pt;
 	(void)pa;
-	__asm__ volatile("dsb st" ::: "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(uintptr_t)mmio_va = val;
 	__asm__ volatile("dsb sy" ::: "memory");
 #endif
@@ -1128,7 +1508,7 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 		       GL2_PT_ERR_OPNOTSUPP : GL2_PT_ERR_IO;
 	if (cpu_id >= GL2_PT_MAX_CPUS)
 		return GL2_PT_ERR_INVAL;
-	if (size == 0 || (pa_base & GL2_PT_PAGE_MASK) != 0 ||
+	if (size == 0 || size > 0xFFFF0000ULL || (pa_base & GL2_PT_PAGE_MASK) != 0 ||
 	    (size & GL2_PT_PAGE_MASK) != 0 ||
 	    pa_base > UINT64_MAX - (size - 1ULL))
 		return GL2_PT_ERR_INVAL;
@@ -1162,9 +1542,10 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 	}
 
 	pt->dma.mmio[cnt].pa_base = pa_base;
-	pt->dma.mmio[cnt].size = size;
-	pt->dma.mmio[cnt].kind = kind;
-	pt->dma.mmio[cnt].flags = flags;
+	pt->dma.mmio[cnt].size = (uint32_t)size;
+	pt->dma.mmio[cnt].kind = (uint16_t)kind;
+	pt->dma.mmio[cnt].flags = (uint16_t)flags;
+	pt->dma.mmio[cnt].stream_select = 0ULL;
 	__atomic_store_n(&pt->dma.mmio_count, cnt + 1U, __ATOMIC_RELEASE);
 
 	gl2_dma_lock_release(pt);
@@ -1177,6 +1558,9 @@ int64_t gl2_pt_dma_dart_register_mmio(struct gl2_pt_state *pt, uint32_t cpu_id,
 				      uint64_t flags)
 {
 	if ((flags & ~GL2_PT_DART_MMIO_FLAGS_MASK) != 0)
+		return GL2_PT_ERR_INVAL;
+	/* T8110 and T8020_USB4 describe mutually exclusive register layouts */
+	if ((flags & GL2_PT_DART_MMIO_F_T8110) && (flags & GL2_PT_DART_MMIO_F_T8020_USB4))
 		return GL2_PT_ERR_INVAL;
 	return gl2_dma_register_mmio_common(pt, cpu_id, pa_base, size,
 					    GL2_PT_DMA_MMIO_KIND_DART,
@@ -1224,11 +1608,12 @@ gl2_dma_find_mmio(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size,
 
 static int64_t gl2_dma_dart_write_ttbr_locked(struct gl2_pt_state *pt,
 					      uint32_t mmio_idx, uint64_t off,
-					      bool is_dart2, uint64_t mmio_va,
-					      uint64_t pa, uint32_t val)
+					      bool is_t8110_reg, bool is_dart2_fmt,
+					      uint64_t mmio_va, uint64_t pa,
+					      uint32_t val)
 {
-	bool valid = is_dart2 ? ((val & GL2_DART2_TTBR_VALID) != 0) :
-				((val & GL2_DART1_TTBR_VALID) != 0);
+	bool valid = is_t8110_reg ? ((val & GL2_DART2_TTBR_VALID) != 0) :
+				    ((val & GL2_DART1_TTBR_VALID) != 0);
 	uint64_t key = GL2_TTBR_PIN_USED |
 		       (((uint64_t)mmio_idx & 0xFFULL) << GL2_TTBR_PIN_IDX_SHIFT) |
 		       ((off & 0xFFFFULL) << GL2_TTBR_PIN_OFF_SHIFT);
@@ -1250,21 +1635,33 @@ static int64_t gl2_dma_dart_write_ttbr_locked(struct gl2_pt_state *pt,
 		}
 	}
 
-	if (!valid) {
-		gl2_dma_hw_write32(pt, mmio_va, pa, val);
-		if (existing_slot >= 0) {
-			uint64_t old_pfn = pt->dma.ttbr_pins[existing_slot] >> GL2_TTBR_PIN_PFN_SHIFT;
+	bool existing_active = (existing_slot >= 0) &&
+			       !(pt->dma.ttbr_pins[existing_slot] & GL2_TTBR_PIN_ZOMBIE);
 
-			pt->dma.ttbr_pins[existing_slot] = 0ULL;
+	if (!valid) {
+		if (existing_active && pt->dma.tlbi_pin_count >= GL2_PT_MAX_DMA_TLBI_PINS)
+			return GL2_PT_ERR_AGAIN;
+
+		gl2_dma_hw_write32(pt, mmio_va, pa, val);
+		if (existing_active) {
+			uint64_t old_pfn = pt->dma.ttbr_pins[existing_slot] >> GL2_TTBR_PIN_PFN_SHIFT;
+			uint64_t need_pins[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+
+			need_pins[(uint32_t)existing_slot >> 6] =
+				(1ULL << ((uint32_t)existing_slot & 63U));
+			/* Keep slot identity as ZOMBIE and hold root aux_cnt until TLB flush */
+			pt->dma.ttbr_pins[existing_slot] = key | GL2_TTBR_PIN_ZOMBIE;
 			if (pt->dma.ttbr_pin_count > 0)
 				pt->dma.ttbr_pin_count--;
-			gl2_dma_unpin_dart_root(pt, old_pfn);
+			gl2_dma_queue_tlbi_pin_locked(pt,
+						      ((uint32_t)old_pfn) | GL2_TLBI_PIN_AUX,
+						      need_pins);
 		}
 		return GL2_PT_OK;
 	}
 
-	uint64_t tt_pa = is_dart2 ? (((uint64_t)(val >> 2)) << 14) :
-				    (((uint64_t)(val & 0x7FFFFFFFU)) << 12);
+	uint64_t tt_pa = is_t8110_reg ? (((uint64_t)(val >> 2)) << 14) :
+					(((uint64_t)(val & 0x7FFFFFFFU)) << 12);
 
 	if ((tt_pa & GL2_PT_PAGE_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
@@ -1273,11 +1670,11 @@ static int64_t gl2_dma_dart_write_ttbr_locked(struct gl2_pt_state *pt,
 
 	uint64_t new_pfn = gl2_dma_pa_to_pfn(pt, tt_pa);
 
-	if (new_pfn > 0xFFFFFFFFULL)
+	if (new_pfn > GL2_TLBI_PIN_PFN_MASK)
 		return GL2_PT_ERR_OVERFLOW;
 
-	/* Idempotent reprogram of same root (e.g. runtime PM or S2R resume) */
-	if (existing_slot >= 0) {
+	/* Idempotent reprogram of same active root (e.g. runtime PM or S2R resume) */
+	if (existing_active) {
 		uint64_t old_pfn = pt->dma.ttbr_pins[existing_slot] >> GL2_TTBR_PIN_PFN_SHIFT;
 
 		if (old_pfn == new_pfn) {
@@ -1286,32 +1683,55 @@ static int64_t gl2_dma_dart_write_ttbr_locked(struct gl2_pt_state *pt,
 
 			if (gl2_fr_type(fr) != GL2_PT_FRAME_DART_PT ||
 			    !gl2_fr_is_root(fr) ||
-			    gl2_fr_is_dart2(fr) != is_dart2)
+			    gl2_fr_is_dart2(fr) != is_dart2_fmt)
 				return GL2_PT_ERR_ACCES;
 			gl2_dma_hw_write32(pt, mmio_va, pa, val);
 			return GL2_PT_OK;
 		}
-	} else if (free_slot < 0) {
+		if (pt->dma.tlbi_pin_count >= GL2_PT_MAX_DMA_TLBI_PINS)
+			return GL2_PT_ERR_AGAIN;
+	} else if (existing_slot < 0 && free_slot < 0) {
 		return GL2_PT_ERR_OVERFLOW;
 	}
 
-	int rc = gl2_dma_pin_dart_root(pt, new_pfn, is_dart2);
+	int rc = gl2_dma_pin_dart_root(pt, new_pfn, is_dart2_fmt);
 
 	if (rc != GL2_PT_OK)
 		return rc;
 
 	gl2_dma_hw_write32(pt, mmio_va, pa, val);
 
-	if (existing_slot >= 0) {
+	if (existing_active) {
 		uint64_t old_pfn = pt->dma.ttbr_pins[existing_slot] >> GL2_TTBR_PIN_PFN_SHIFT;
+		uint64_t need_pins[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
 
+		need_pins[(uint32_t)existing_slot >> 6] =
+			(1ULL << ((uint32_t)existing_slot & 63U));
 		pt->dma.ttbr_pins[existing_slot] = key | (new_pfn << GL2_TTBR_PIN_PFN_SHIFT);
-		gl2_dma_unpin_dart_root(pt, old_pfn);
+		gl2_dma_queue_tlbi_pin_locked(pt,
+					      ((uint32_t)old_pfn) | GL2_TLBI_PIN_AUX,
+					      need_pins);
+	} else if (existing_slot >= 0) {
+		/* Reusing a ZOMBIE slot for the exact same (mmio_idx, reg_off) */
+		pt->dma.ttbr_pins[existing_slot] = key | (new_pfn << GL2_TTBR_PIN_PFN_SHIFT);
+		pt->dma.ttbr_pin_count++;
 	} else {
 		pt->dma.ttbr_pins[free_slot] = key | (new_pfn << GL2_TTBR_PIN_PFN_SHIFT);
 		pt->dma.ttbr_pin_count++;
 	}
 	return GL2_PT_OK;
+}
+
+static int64_t gl2_dma_dart_poll_clear(const struct gl2_pt_state *pt,
+				       uint64_t mmio_va, uint64_t pa,
+				       uint32_t busy_mask)
+{
+	for (uint32_t i = 0; i < GL2_DART_TLBI_POLL_MAX; i++) {
+		if ((gl2_dma_hw_read32(pt, mmio_va, pa) & busy_mask) == 0U)
+			return GL2_PT_OK;
+		gl2_dma_cpu_relax();
+	}
+	return GL2_PT_ERR_TIMEDOUT;
 }
 
 int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -1340,9 +1760,12 @@ int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	uint64_t off = pa - r->pa_base;
 	uint32_t val = (uint32_t)val64;
-	bool is_dart2 = (r->flags & GL2_PT_DART_MMIO_F_T8110) != 0;
+	bool is_t8110_reg = (r->flags & GL2_PT_DART_MMIO_F_T8110) != 0;
+	bool is_usb4_reg = (r->flags & GL2_PT_DART_MMIO_F_T8020_USB4) != 0;
+	bool is_dart2_fmt = is_t8110_reg ||
+			    ((r->flags & GL2_PT_DART_MMIO_F_DART2_FMT) != 0);
 
-	if (is_dart2) {
+	if (is_t8110_reg) {
 		if (off >= GL2_DART2_TCR_BASE && off < GL2_DART2_TCR_END) {
 			if (val & GL2_DART2_TCR_BYPASS_MASK)
 				return GL2_PT_ERR_ACCES;
@@ -1351,27 +1774,84 @@ int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 		}
 		if (off >= GL2_DART2_TTBR_BASE && off < GL2_DART2_TTBR_END) {
 			gl2_dma_lock_acquire(pt, cpu_id);
-			int64_t ret = gl2_dma_dart_write_ttbr_locked(pt, mmio_idx, off, true,
+			int64_t ret = gl2_dma_dart_write_ttbr_locked(pt, mmio_idx, off,
+								     true, is_dart2_fmt,
 								     mmio_va, pa, val);
 			gl2_dma_lock_release(pt);
 			return ret;
+		}
+		if (off == GL2_DART2_TLB_CMD) {
+			gl2_dma_hw_write32(pt, mmio_va, pa, val);
+			if (!(val & GL2_DART2_TLB_CMD_RANGE)) {
+				uint32_t op = (val >> GL2_DART2_TLB_CMD_OP_SHIFT) &
+					      GL2_DART2_TLB_CMD_OP_MASK;
+				if (op == GL2_DART2_TLB_CMD_OP_ALL ||
+				    op == GL2_DART2_TLB_CMD_OP_SID) {
+					int64_t prc = gl2_dma_dart_poll_clear(
+						pt, mmio_va, pa, GL2_DART2_TLB_CMD_BUSY);
+					if (prc != GL2_PT_OK)
+						return prc;
+					gl2_dma_lock_acquire(pt, cpu_id);
+					gl2_dma_drain_tlbi_locked(
+						pt, mmio_idx,
+						op == GL2_DART2_TLB_CMD_OP_ALL,
+						false, 0ULL,
+						val & GL2_DART2_TLB_CMD_SID_MASK);
+					gl2_dma_lock_release(pt);
+				}
+			}
+			return GL2_PT_OK;
 		}
 		gl2_dma_hw_write32(pt, mmio_va, pa, val);
 		return GL2_PT_OK;
 	}
 
-	if (off >= GL2_DART1_TCR_BASE && off < GL2_DART1_TCR_END) {
+	uint64_t tcr_end = is_usb4_reg ? GL2_DART1_USB4_TCR_END : GL2_DART1_TCR_END;
+	uint64_t ttbr_base = is_usb4_reg ? GL2_DART1_USB4_TTBR_BASE : GL2_DART1_TTBR_BASE;
+	uint64_t ttbr_end = is_usb4_reg ? GL2_DART1_USB4_TTBR_END : GL2_DART1_TTBR_END;
+
+	if (off >= GL2_DART1_TCR_BASE && off < tcr_end) {
 		if (val & GL2_DART1_TCR_BYPASS_MASK)
 			return GL2_PT_ERR_ACCES;
 		gl2_dma_hw_write32(pt, mmio_va, pa, val);
 		return GL2_PT_OK;
 	}
-	if (off >= GL2_DART1_TTBR_BASE && off < GL2_DART1_TTBR_END) {
+	if (off >= ttbr_base && off < ttbr_end) {
 		gl2_dma_lock_acquire(pt, cpu_id);
-		int64_t ret = gl2_dma_dart_write_ttbr_locked(pt, mmio_idx, off, false,
+		int64_t ret = gl2_dma_dart_write_ttbr_locked(pt, mmio_idx, off,
+							     false, is_dart2_fmt,
 							     mmio_va, pa, val);
 		gl2_dma_lock_release(pt);
 		return ret;
+	}
+	if (off == GL2_DART1_STREAM_SEL0 || (is_usb4_reg && off == GL2_DART1_STREAM_SEL1)) {
+		gl2_dma_lock_acquire(pt, cpu_id);
+		gl2_dma_hw_write32(pt, mmio_va, pa, val);
+		if (off == GL2_DART1_STREAM_SEL0) {
+			pt->dma.mmio[mmio_idx].stream_select =
+				(pt->dma.mmio[mmio_idx].stream_select & 0xFFFFFFFF00000000ULL) |
+				(uint64_t)val;
+		} else {
+			pt->dma.mmio[mmio_idx].stream_select =
+				(pt->dma.mmio[mmio_idx].stream_select & 0x00000000FFFFFFFFULL) |
+				(((uint64_t)val) << 32);
+		}
+		gl2_dma_lock_release(pt);
+		return GL2_PT_OK;
+	}
+	if (off == GL2_DART1_STREAM_CMD) {
+		gl2_dma_hw_write32(pt, mmio_va, pa, val);
+		if (val & GL2_DART1_STREAM_CMD_INV) {
+			int64_t prc = gl2_dma_dart_poll_clear(pt, mmio_va, pa,
+							      GL2_DART1_STREAM_CMD_BUSY);
+			if (prc != GL2_PT_OK)
+				return prc;
+			gl2_dma_lock_acquire(pt, cpu_id);
+			uint64_t sel = pt->dma.mmio[mmio_idx].stream_select;
+			gl2_dma_drain_tlbi_locked(pt, mmio_idx, false, true, sel, 0U);
+			gl2_dma_lock_release(pt);
+		}
+		return GL2_PT_OK;
 	}
 	gl2_dma_hw_write32(pt, mmio_va, pa, val);
 	return GL2_PT_OK;

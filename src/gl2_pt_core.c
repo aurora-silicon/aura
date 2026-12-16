@@ -2157,6 +2157,9 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 	case GL2_PT_CAP_MAX_DMA_TTBR_PINS:
 		val = GL2_PT_MAX_DMA_TTBR_PINS;
 		break;
+	case GL2_PT_CAP_MAX_DMA_TLBI_PINS:
+		val = GL2_PT_MAX_DMA_TLBI_PINS;
+		break;
 	default:
 		return GL2_PT_ERR_INVAL;
 	}
