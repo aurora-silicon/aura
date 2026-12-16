@@ -5,6 +5,7 @@ static bool debug_enabled;
 static bool console_requested;
 static bool proxy_requested;
 static bool trial_running;
+static bool ptmon_requested;
 static bool is_stage1;
 
 static bool boot_space(char c)
@@ -45,6 +46,7 @@ void boot_options_init(const char *line, size_t capacity)
     console_requested = boot_option_present(line, capacity, "aura-console");
     proxy_requested = boot_option_present(line, capacity, "aura-proxy");
     trial_running = boot_option_present(line, capacity, "aura-trial");
+    ptmon_requested = boot_option_present(line, capacity, "aura-ptmon");
     is_stage1 = true;
 }
 
@@ -87,6 +89,11 @@ bool aura_trial_enabled(void)
 void boot_options_set_trial(bool trial)
 {
     trial_running = trial;
+}
+
+bool aura_ptmon_enabled(void)
+{
+    return ptmon_requested;
 }
 
 bool boot_options_append(char *line, size_t capacity, const char *option)

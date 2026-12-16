@@ -635,6 +635,28 @@ bool smp_resets_return_here(void)
 }
 
 /*
+ * Hardware-property check (no chip-name list): returns true iff every valid
+ * CPU's RVBAR register has RVBAR_LOCK (bit 0) latched by earlier boot stages
+ * and resets return into this image.
+ */
+bool smp_all_rvbars_locked(void)
+{
+    if (!smp_initialized || boot_cpu_idx < 0)
+        return false;
+
+    int found = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        const struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (!(read64(cpu->impl_reg) & RVBAR_LOCK))
+            return false;
+        found++;
+    }
+    return found > 0 && smp_resets_return_here();
+}
+
+/*
  * An OS at EL2 powers cores off and suspends itself, and the locked RVBAR brings every
  * core back here. A secondary needs only its spin table entry, which still holds the
  * OS's release target. The boot core takes resume_pa. Linux reads this layout in

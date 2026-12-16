@@ -226,6 +226,13 @@ CFG += SPTM_VIRT_ESP
 CARGO_FLAGS += --features sptm_virt_esp
 endif
 
+# Development option (default off): enable the GL2 page-table monitor
+# boot-time loader and locked-RVBAR reset handoff when aura-ptmon is also
+# passed on the boot command line. Stage 2 only.
+ifeq ($(GL2_PTMON),1)
+CFG += GL2_PTMON
+endif
+
 # Shipped Stage 1 (CHAINLOADING=1 without ESP_STAGE2=1 or SPTM_VIRT=1): storage, debug-USB proxy,
 # boot watchdog, chainload, and display bring-up. Linux OS handoff (kboot, FDT, GPU/ISP/SIO/SEP,
 # PCIe FDT/T6050, boot=, mitigations, cpufreq, T8152 Linux prep), HV, DAPF, GXF, and XZ stay in
@@ -412,6 +419,12 @@ endif
 ifeq ($(SPTM_VIRT_ESP),1)
 OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
 endif
+ifeq ($(GL2_PTMON),1)
+ifeq ($(STAGE1_BUILD),1)
+$(error GL2_PTMON requires a Stage 2 build (ESP_STAGE2=1))
+endif
+OBJECTS += gl2_pt_loader_core.o
+endif
 
 ifeq ($(STAGE1_BUILD),1)
 FP_OBJECTS :=
@@ -482,6 +495,11 @@ build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+
+build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/../build/build_cfg.h
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(CFLAGS) -DGL2_PT_LOADER -o $@ $<
 
 build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o build/gl2_pt_core.o src/gl2_ftpm.ld
 	$(QUIET)echo "  LD    $@"
