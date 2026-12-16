@@ -154,6 +154,9 @@ gl2_ftpm_setup:
 .org GL2_FTPM_ENTRY_OFF
 .globl gl2_ftpm_entry
 gl2_ftpm_entry:
+	cmp	x0, #GL2_PPL_OP_INFO
+	b.hs	gl2_ppl_fast_entry
+
 	msr	daifset, #0xf
 
 	sub	sp, sp, #144
@@ -350,6 +353,8 @@ gl2_ftpm_vec_common:
 .org GL2_FTPM_PREOS_OFF
 .globl gl2_ftpm_preos_entry
 gl2_ftpm_preos_entry:
+	cmp	x0, #GL2_PPL_OP_INFO
+	b.hs	.Lpreos_eperm
 	mrs	x9, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
 	cbnz	x9, .Lpreos_eperm
 
@@ -429,3 +434,88 @@ gl2_ftpm_vectors:
 	gl2_vec 0x680
 	gl2_vec 0x700
 	gl2_vec 0x780
+
+/*
+ * Fast-path GL2 entry for Open-PPL opcodes (op >= GL2_PPL_OP_INFO).
+ *
+ * Uses the exact same 144-byte stack frame layout as gl2_ftpm_entry so
+ * gl2_ftpm_abort -> .Lrestore_and_exit unwinds seamlessly on any faulting
+ * caller VA, while skipping PSTATE.DIT toggling, ESR/FAR save-restore,
+ * normal-path MSR *_GL1 rewrites (untouched when no abort occurs), and
+ * redundant pre-GEXIT ISB barriers.
+ */
+.section .text, "ax"
+.balign 16
+.globl gl2_ppl_fast_entry
+gl2_ppl_fast_entry:
+	msr	daifset, #0xf
+
+	sub	sp, sp, #144
+	stp	x19, x20, [sp, #0x00]
+	stp	x21, x22, [sp, #0x10]
+	stp	x23, x24, [sp, #0x20]
+	stp	x25, x26, [sp, #0x30]
+	stp	x27, x28, [sp, #0x40]
+	stp	x29, x30, [sp, #0x50]
+
+	/* Save return context solely for abort recovery via .Lrestore_and_exit */
+	mrs	x9,  s3_6_c15_c10_3	/* SPSR_GL1 */
+	mrs	x10, s3_6_c15_c10_4	/* ASPSR_GL1 */
+	mrs	x12, s3_6_c15_c10_6	/* ELR_GL1 */
+	stp	x9,  x10, [sp, #0x60]
+	stp	xzr, x12, [sp, #0x70]
+	stp	xzr, xzr, [sp, #0x80]
+
+	mov	x9, sp
+	msr	s3_6_c15_c10_1, x9	/* TPIDR_GL1 = active abort frame */
+
+	/* Compute 1-based CPU slot from hardware-assigned GL2 stack address */
+	adrp	x9, gl2_ftpm_code_base
+	movz	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	movk	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	add	x10, x9, x10
+	mov	x11, sp
+	sub	x11, x11, x10
+	lsr	x5, x11, #GL2_FTPM_CPU_STACK_SHIFT
+	add	x5, x5, #1
+
+	/* (base_va, op, arg0, arg1, arg2, cpu_slot_1based, &out_x1) */
+	add	x6, sp, #0x88
+	mov	x4, x3
+	mov	x3, x2
+	mov	x2, x1
+	mov	x1, x0
+	mov	x0, x9
+
+	bl	gl2_ppl_entry_dispatch
+
+	/* Disarm abort frame pointer; GEXIT synchronizes context on return */
+	msr	s3_6_c15_c10_1, xzr	/* TPIDR_GL1 */
+
+	ldr	x1, [sp, #0x88]		/* out_x1 */
+	ldp	x19, x20, [sp, #0x00]
+	ldp	x21, x22, [sp, #0x10]
+	ldp	x23, x24, [sp, #0x20]
+	ldp	x25, x26, [sp, #0x30]
+	ldp	x27, x28, [sp, #0x40]
+	ldp	x29, x30, [sp, #0x50]
+	add	sp, sp, #144
+
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	mov	x6, xzr
+	mov	x7, xzr
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+	mov	x16, xzr
+	mov	x17, xzr
+	mov	x18, xzr
+	GEXIT

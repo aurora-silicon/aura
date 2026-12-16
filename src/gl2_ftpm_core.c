@@ -245,7 +245,7 @@ void gl2_ftpm_abort_cleanup(uintptr_t base, uint64_t cpu_slot_1based)
 	if (st->magic != GL2_FTPM_STATE_MAGIC || slot == 0 || slot > GL2_FTPM_MAX_CPUS)
 		return;
 
-	gl2_ppl_abort_unlock(st, slot);
+	gl2_ppl_abort_unlock(base, st, slot);
 
 	if (st->lock != slot)
 		return;
@@ -1306,6 +1306,36 @@ static int64_t ftpm_op_unseal(struct gl2_ftpm_state *st,
 	ftpm_zero(st->scratch_cmd, blob_len);
 	ftpm_zero(st->scratch_resp, hdr.data_len);
 	return (int64_t)hdr.data_len;
+}
+
+/*
+ * Dedicated fast entry dispatcher for Open-PPL opcodes (op >= GL2_PPL_OP_INFO).
+ * Reachable only via GXF_ENTER_EL1 (gl2_ppl_fast_entry), where hardware GXF
+ * guarantees SPRR is active so GXF_STATUS_EL1 can be checked directly.
+ */
+int64_t gl2_ppl_entry_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
+			       uint64_t arg1, uint64_t arg2,
+			       uint64_t cpu_slot_1based, uint64_t *out_x1);
+int64_t gl2_ppl_entry_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
+			       uint64_t arg1, uint64_t arg2,
+			       uint64_t cpu_slot_1based, uint64_t *out_x1)
+{
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
+	uint32_t slot = (uint32_t)cpu_slot_1based;
+	uint64_t local_x1 = 0;
+
+	if (!out_x1)
+		out_x1 = &local_x1;
+
+	if (!(ftpm_gxf_status() & 1ULL))
+		return -1;
+	if (st->magic != GL2_FTPM_STATE_MAGIC || ro->magic != GL2_FTPM_RO_MAGIC)
+		return -5; /* -EIO */
+	if (slot == 0 || slot > GL2_FTPM_MAX_CPUS)
+		return -22; /* -EINVAL */
+
+	return gl2_ppl_dispatch(base, st, ro, op, arg0, arg1, arg2, slot, out_x1);
 }
 
 int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,

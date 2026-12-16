@@ -19,14 +19,13 @@
  *   [0x30000, 0x34000)   MAILBOX    16 KiB  SPRR slot 3  (G:RW, N:RW)
  *   [0x34000, 0xb4000)   STACKS    512 KiB  SPRR slot 1  (G:RW, N:--)
  *
- *   reg[1] (ppl_meta, general DRAM, <= 80 MiB, mapped at base + 0xb4000):
- *   [0xb4000, +tbl_size)           PPL_TABLE   4-bit ownership tag per 16 KiB page
- *   [+tbl_size, +wrc_size)         PPL_WRC     16-bit L3 writable refcount per page
- *   [+tbl+wrc, +l2_wrc_size)       PPL_L2_WRC  16-bit L2 (32 MiB) block refcount
+ *   reg[1] (ppl_meta, general DRAM, <= 128 MiB, mapped at base + 0xb4000):
+ *   [0xb4000, +fte_size)           PPL_FTE     32-bit atomic frame entry (lock+type+WRC)
+ *   [+fte_size, +l2_wrc_size)      PPL_L2_WRC  16-bit L2 (32 MiB) block refcount
  *
- * Together PPL_TABLE + PPL_WRC + PPL_L2_WRC scale dynamically up to 512 GiB of
- * physical DRAM (~2.5 MiB on 16 GiB, ~7.5 MiB on 48 GiB, ~80 MiB on 512 GiB)
- * without consuming the CTXR executable window.
+ * Together PPL_FTE + PPL_L2_WRC scale dynamically up to 512 GiB of physical
+ * DRAM (~4 MiB on 16 GiB, ~12 MiB on 48 GiB, ~128 MiB on 512 GiB) without
+ * consuming the CTXR executable window.
  *
  * Per-CPU GL2 stacks are 8 KiB each (64 x 8 KiB = 512 KiB) and are assigned
  * strictly inside GL2 from hardware MPIDR_EL1 affinity (never caller-supplied),
@@ -60,10 +59,9 @@
  * CTXR) mapped contiguously at base + GL2_PPL_TABLE_OFF as SPRR slot 1.
  */
 #define GL2_PPL_TABLE_OFF	GL2_FTPM_CORE_SIZE
-#define GL2_PPL_TABLE_MAX_SIZE	_GL2_U(0x1000000) /* 16 MiB = 32M x 4-bit entries = 512 GiB */
-#define GL2_PPL_WRC_MAX_SIZE	_GL2_U(0x4000000) /* 64 MiB = 32M x uint16_t = 512 GiB */
+#define GL2_PPL_FTE_MAX_SIZE	_GL2_U(0x8000000) /* 128 MiB = 32M x uint32_t = 512 GiB */
 #define GL2_PPL_L2_WRC_MAX_SIZE	_GL2_U(0x8000)    /* 32 KiB = 16384 x uint16_t = 512 GiB */
-#define GL2_PPL_META_MAX_SIZE	_GL2_U(0x5008000) /* ~80 MiB max (TABLE + WRC + L2_WRC) */
+#define GL2_PPL_META_MAX_SIZE	_GL2_U(0x8008000) /* ~128 MiB max (FTE + L2_WRC) */
 #define GL2_PPL_MAX_PAGES	_GL2_U(0x2000000) /* 32M x 16 KiB = 512 GiB */
 #define GL2_PPL_L2_WRC_COUNT	_GL2_U(16384)     /* 512 GiB / 32 MiB L2 blocks */
 #define GL2_PPL_L1_WRC_COUNT	_GL2_U(8)         /* 512 GiB / 64 GiB L1 blocks */
@@ -156,6 +154,12 @@
 #define GL2_PPL_OP_MMIO_WRITE32		41ULL /* x1 = mmio_va, x2 = val32, x3 = flags (0) */
 #define GL2_PPL_OP_LOCK_MMIO_VA		42ULL /* x1 = mmio_va, x2 = pte_va -> SPRR Slot 8 (G:RW, N:RO) */
 #define GL2_PPL_OP_S2_PT_DEMOTE		43ULL /* x1 = linear_va, x2 = linear_pte_va, x3 = level */
+#define GL2_PPL_OP_WRITE_PTE_BATCH	44ULL /* x1 = req_va, x2 = count | (mode << 16), x3 = flags */
+
+#define GL2_PPL_BATCH_MAX		128U  /* matches ARM64 16 KiB CONT_PTES */
+#define GL2_PPL_BATCH_MODE_WRITE	0U    /* xchg(*entry_va, new_val) */
+#define GL2_PPL_BATCH_MODE_MODIFY_PROT	1U    /* cmpxchg preserving HW AF/dirty */
+#define GL2_PPL_BATCH_MODE_CLEAR	2U    /* xchg(*entry_va, 0), returns prev in new_val */
 
 #define GL2_PPL_SWITCH_MM_KEEP_TG0	(~0ULL)
 
@@ -171,6 +175,9 @@
 #define GL2_PPL_TYPE_RO_VIEW		7U
 #define GL2_PPL_TYPE_MAILBOX		8U
 #define GL2_PPL_TYPE_S2_PT		9U
+#define GL2_PPL_TYPE_PT_L0_USER		10U
+#define GL2_PPL_TYPE_PT_L1_USER		11U
+#define GL2_PPL_TYPE_PT_L2_USER		12U
 #define GL2_PPL_TYPE_RESERVED		15U
 
 /* TPM 2.0 SSO object, policy session, and NV storage limits (in STATE) */
@@ -285,13 +292,50 @@ struct gl2_ppl_mmio_range {
 	uint32_t flags;
 };
 
+struct gl2_ppl_pte_batch_entry {
+	uint64_t entry_va;
+	uint64_t new_val;
+};
+
+/*
+ * Unified 32-bit per-16 KiB-page frame table entry in reg[1] (SPRR Slot 1):
+ *   pin_lock: bit 0 = exclusive retype lock (PT_PROMOTE/PT_DEMOTE),
+ *             bits [15:1] = shared pin count (+2 per concurrent PTE writer).
+ *   type_wrc: bits [3:0] = GL2_PPL_TYPE_*,
+ *             bits [15:4] = 12-bit zero-biased writable refcount
+ *                           (0x000 = 1, 0x001..0xffd = 2..4094,
+ *                            0xffe = 0, 0xfff = sticky saturated).
+ * Zero-initialized memory represents { pin_lock = 0, NORMAL, wrc = 1 }.
+ */
+struct gl2_ppl_fte {
+	uint16_t pin_lock;
+	uint16_t type_wrc;
+};
+
+#define GL2_PPL_WRC_MAX_RAW	0xffdU
+#define GL2_PPL_WRC_ZERO	0xffeU
+#define GL2_PPL_WRC_SAT		0xfffU
+
+struct gl2_ppl_cpu_slot {
+	uint64_t pinned_idx_p1; /* 1-based FTE index shared-pinned (+2), 0 = none */
+	uint64_t excl_idx_p1;   /* 1-based FTE index excl-locked (bit 0), 0 = none */
+	uint64_t pte_writes;
+	uint64_t mmio_writes;
+	uint64_t pad[4];
+} __attribute__((aligned(64)));
+
 struct gl2_ppl_state {
-	uint32_t rwlock;		/* bit 31 = writer, bits 30:0 = readers */
+	uint32_t kern_lock;		/* exclusive spinlock for rare kernel PT / retype ops */
+	uint32_t kern_lock_owner;	/* 1-based CPU slot holding kern_lock (for abort recovery) */
 	uint32_t enforcing;		/* 0 = bringup/audit, 1 = monotonic enforcing */
 	uint32_t gxf_locked;
 	uint32_t vmsa_locked;
 	uint32_t mmio_count;
 	uint32_t pt_pages;
+	uint32_t s2_pt_pages;
+	uint32_t mmio_locked_pages;
+	uint32_t has_linear_va_offset;
+	uint32_t linear_spine_pinned;
 	uint64_t dram_base;
 	uint64_t dram_size;
 	uint64_t max_pages;
@@ -299,21 +343,26 @@ struct gl2_ppl_state {
 	uint64_t carveout_size;
 	uint64_t meta_pa;
 	uint64_t meta_size;
-	uint64_t tbl_size;
-	uint64_t wrc_off;
-	uint64_t wrc_size;
+	uint64_t fte_size;
 	uint64_t l2_wrc_off;
 	uint64_t l2_wrc_size;
 	uint64_t gxf_lock_val;
 	uint64_t vmsa_lock_val;
-	uint32_t s2_pt_pages;
-	uint32_t mmio_locked_pages;
 	uint64_t linear_va_offset;
-	uint32_t has_linear_va_offset;
-	uint32_t linear_va_pad;
-	uint8_t cpu_lock_mode[GL2_FTPM_MAX_CPUS]; /* 0=none, 1=read, 2=write */
+	uint64_t mmio_max_end;		/* highest registered MMIO end PA for O(1) reject */
+	/* Immutable linear-map spine verified & pinned at SET_ENFORCE */
+	uint64_t lin_l0_pa;
+	uint64_t lin_l1_pa;
+	uint64_t lin_l2_pa[GL2_PPL_L1_WRC_COUNT];
+	uint16_t lin_l0_idx;
+	uint16_t lin_l1_first;
+	uint16_t lin_l1_last;
+	uint16_t lin_l2_count;
+	uint16_t lin_l2_first[GL2_PPL_L1_WRC_COUNT];
+	uint16_t lin_l2_last[GL2_PPL_L1_WRC_COUNT];
 	uint16_t l1_wrc[GL2_PPL_L1_WRC_COUNT];
 	struct gl2_ppl_mmio_range mmio[GL2_PPL_MAX_MMIO];
+	struct gl2_ppl_cpu_slot cpu[GL2_FTPM_MAX_CPUS];
 };
 
 struct gl2_ftpm_obj {

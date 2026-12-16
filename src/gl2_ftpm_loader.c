@@ -463,6 +463,8 @@ static void gl2_ftpm_add_mmio_boot(struct gl2_ftpm_state *st,
 	r->size = aligned_sz;
 	r->kind = kind;
 	r->flags = flags;
+	if (end > st->ppl.mmio_max_end)
+		st->ppl.mmio_max_end = end;
 	ro->ppl_mmio_count = st->ppl.mmio_count;
 }
 
@@ -576,30 +578,24 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 	ro->ppl_dram_size = dram_size;
 
 	/*
-	 * Allocate dynamically sized PPL metadata (PPL_TABLE + PPL_WRC +
+	 * Allocate dynamically sized PPL metadata (unified 32-bit PPL_FTE +
 	 * PPL_L2_WRC) in general DRAM outside the CTXR exec window so only the
 	 * 720 KiB core consumes CTXR exec space while scaling up to 512 GiB.
 	 */
 	u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
-	u64 tbl_bytes = (max_pages + 1ULL) >> 1;
-	u64 tbl_size = (tbl_bytes + mask) & ~mask;
-	u64 wrc_size = ((max_pages * sizeof(uint16_t)) + mask) & ~mask;
+	u64 fte_size = ((max_pages * sizeof(struct gl2_ppl_fte)) + mask) & ~mask;
 	u64 l2_blocks = (max_pages + 2047ULL) >> 11;
 	u64 l2_wrc_size = ((l2_blocks * sizeof(uint16_t)) + mask) & ~mask;
 
-	if (tbl_size == 0)
-		tbl_size = GL2_FTPM_PAGE_SIZE;
-	if (tbl_size > GL2_PPL_TABLE_MAX_SIZE)
-		tbl_size = GL2_PPL_TABLE_MAX_SIZE;
-	if (wrc_size == 0)
-		wrc_size = GL2_FTPM_PAGE_SIZE;
-	if (wrc_size > GL2_PPL_WRC_MAX_SIZE)
-		wrc_size = GL2_PPL_WRC_MAX_SIZE;
+	if (fte_size == 0)
+		fte_size = GL2_FTPM_PAGE_SIZE;
+	if (fte_size > GL2_PPL_FTE_MAX_SIZE)
+		fte_size = GL2_PPL_FTE_MAX_SIZE;
 	if (l2_wrc_size == 0)
 		l2_wrc_size = GL2_FTPM_PAGE_SIZE;
 	if (l2_wrc_size > GL2_PPL_L2_WRC_MAX_SIZE)
 		l2_wrc_size = GL2_PPL_L2_WRC_MAX_SIZE;
-	u64 meta_size = tbl_size + wrc_size + l2_wrc_size;
+	u64 meta_size = fte_size + l2_wrc_size;
 
 	if (meta_size > GL2_PPL_META_MAX_SIZE) {
 		printf("GL2-fTPM: PPL metadata size 0x%lx exceeds cap\n", meta_size);
@@ -624,14 +620,13 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 	memset(meta, 0, (size_t)meta_size);
 	st->ppl.meta_pa = meta_pa;
 	st->ppl.meta_size = meta_size;
-	st->ppl.tbl_size = tbl_size;
-	st->ppl.wrc_off = GL2_PPL_TABLE_OFF + tbl_size;
-	st->ppl.wrc_size = wrc_size;
-	st->ppl.l2_wrc_off = GL2_PPL_TABLE_OFF + tbl_size + wrc_size;
+	st->ppl.fte_size = fte_size;
+	st->ppl.l2_wrc_off = GL2_PPL_TABLE_OFF + fte_size;
 	st->ppl.l2_wrc_size = l2_wrc_size;
 
-	/* Pre-populate PPL_TABLE entries for the GL2 core carveout and PPL metadata. */
-	u8 *tbl = meta;
+	/* Pre-populate PPL_FTE entries for the GL2 core carveout and PPL metadata. */
+	struct gl2_ppl_fte *fte = (struct gl2_ppl_fte *)meta;
+	u64 fte_entries = fte_size / sizeof(struct gl2_ppl_fte);
 
 	for (u64 off = 0; off < GL2_FTPM_TOTAL_SIZE; off += GL2_FTPM_PAGE_SIZE) {
 		u64 pa = phys + off;
@@ -640,7 +635,7 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 			continue;
 		u64 idx = (pa - dram_base) >> 14;
 
-		if (idx >= max_pages || (idx >> 1) >= tbl_size)
+		if (idx >= max_pages || idx >= fte_entries)
 			continue;
 
 		u8 type = GL2_PPL_TYPE_PRIVATE;
@@ -650,10 +645,7 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 		else if (off >= GL2_FTPM_MBOX_OFF && off < GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE)
 			type = GL2_PPL_TYPE_MAILBOX;
 
-		if (idx & 1ULL)
-			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0x0fU) | (type << 4));
-		else
-			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0xf0U) | type);
+		fte[idx].type_wrc = (u16)((GL2_PPL_WRC_ZERO << 4) | type);
 	}
 
 	for (u64 off = 0; off < meta_size; off += GL2_FTPM_PAGE_SIZE) {
@@ -663,14 +655,9 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 			continue;
 		u64 idx = (pa - dram_base) >> 14;
 
-		if (idx >= max_pages || (idx >> 1) >= tbl_size)
+		if (idx >= max_pages || idx >= fte_entries)
 			continue;
-		if (idx & 1ULL)
-			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0x0fU) |
-					     (GL2_PPL_TYPE_PRIVATE << 4));
-		else
-			tbl[idx >> 1] = (u8)((tbl[idx >> 1] & 0xf0U) |
-					     GL2_PPL_TYPE_PRIVATE);
+		fte[idx].type_wrc = (u16)((GL2_PPL_WRC_ZERO << 4) | GL2_PPL_TYPE_PRIVATE);
 	}
 
 	dc_cvac_range(meta, (size_t)meta_size);

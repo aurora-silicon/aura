@@ -104,8 +104,7 @@ static void init_test_env(struct gl2_ftpm_state **st_out,
 	memset(mock_dram, 0, sizeof(mock_dram));
 	memset(mock_dart_mmio, 0, sizeof(mock_dart_mmio));
 	memset(mock_sart_mmio, 0, sizeof(mock_sart_mmio));
-	memset(gl2_ppl_host_wrc_buf, 0, sizeof(gl2_ppl_host_wrc_buf));
-	memset(gl2_ppl_host_tbl_buf, 0, sizeof(gl2_ppl_host_tbl_buf));
+	memset(gl2_ppl_host_fte_buf, 0, sizeof(gl2_ppl_host_fte_buf));
 	memset(gl2_ppl_host_l2_wrc_buf, 0, sizeof(gl2_ppl_host_l2_wrc_buf));
 	gl2_ppl_host_va_to_pa_fn = mock_va_to_pa;
 	st->ppl.dram_base = MOCK_DRAM_BASE;
@@ -529,9 +528,11 @@ int main(int argc, char **argv)
 				MOCK_DRAM_BASE | GL2_PTE_PXN | GL2_PTE_UXN | 1ULL,
 				2, 1, NULL) == -1);
 
-		/* Non-zero PT_DEMOTE MUST fail (-EBUSY = -16) */
+		/* Non-zero PT_DEMOTE MUST fail (-EBUSY = -16) and report cur_type in x1 */
+		x1 = 0;
 		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)pt_l3,
-				(uintptr_t)&lin_l3[1], 0, 1, NULL) == -16);
+				(uintptr_t)&lin_l3[1], 0, 1, &x1) == -16);
+		assert(x1 == GL2_PPL_TYPE_PT_L3);
 
 		/* Enable monotonic enforcement -> normal-page target rejected, PT target accepted */
 		assert(call_gl2(GL2_PPL_OP_SET_ENFORCE, 1, 0, 0, 1, NULL) == 0);
@@ -549,15 +550,38 @@ int main(int argc, char **argv)
 		assert(gl2_ppl_pte_sprr_slot(lin_l3[1]) == 3U);
 		assert(call_gl2(GL2_PPL_OP_QUERY_PA, pa_p1, 0, 0, 1, NULL) == GL2_PPL_TYPE_NORMAL);
 
-		/* Register/HCR/TTBR0 & abort rwlock cleanup checks */
+		/* Register/HCR/TTBR0 & abort lock/pin cleanup checks */
 		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, 0, 0, 0, 1, NULL) == -1);
 		assert(call_gl2(GL2_PPL_OP_WRITE_HCR, GL2_HCR_E2H, 0, 0, 1, NULL) == 0);
 		assert(call_gl2(GL2_PPL_OP_PROBE_REG, GL2_PPL_REG_GXF_CONFIG, 0, 0, 1, &x1) == 0);
 		assert(x1 == 0x1000ULL);
-		gl2_ppl_write_lock(st, 4);
-		assert(st->ppl.rwlock == GL2_PPL_RWLOCK_WRITER);
+		gl2_ppl_kern_lock(st, 4);
+		assert(st->ppl.kern_lock == 1U && st->ppl.kern_lock_owner == 4U);
 		gl2_ftpm_abort_cleanup((uintptr_t)carveout, 4);
-		assert(st->ppl.rwlock == 0U && st->ppl.cpu_lock_mode[3] == 0U);
+		assert(st->ppl.kern_lock == 0U && st->ppl.kern_lock_owner == 0U);
+
+		/* Abort cleanup of shared pin & exclusive FTE lock */
+		struct gl2_ppl_fte *f2 = gl2_ppl_fte_ptr((uintptr_t)carveout, st, 2ULL);
+		assert(f2 != NULL);
+		assert(gl2_ppl_fte_pin_type(f2, GL2_PPL_TYPE_PT_L2, st, 6, 2ULL) == 1);
+		assert(f2->pin_lock == 2U && st->ppl.cpu[5].pinned_idx_p1 == 3ULL);
+		gl2_ftpm_abort_cleanup((uintptr_t)carveout, 6);
+		assert(f2->pin_lock == 0U && st->ppl.cpu[5].pinned_idx_p1 == 0ULL);
+
+		gl2_ppl_fte_lock_excl(f2, st, 7, 2ULL);
+		assert(f2->pin_lock == 1U && st->ppl.cpu[6].excl_idx_p1 == 3ULL);
+		gl2_ftpm_abort_cleanup((uintptr_t)carveout, 7);
+		assert(f2->pin_lock == 0U && st->ppl.cpu[6].excl_idx_p1 == 0ULL);
+
+		/* Slot-8 immutability: WRITE_PTE must refuse overwriting promoted PT leaf */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&lin_l3[2],
+				0ULL, 3, 1, NULL) == -1);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[2]) == 8U);
+
+		/* OP_INFO flushes per-CPU PTE write counters into ro->ppl_pte_writes */
+		assert(call_gl2(GL2_PPL_OP_INFO, 0, 0, 0, 1, &x1) ==
+		       (GL2_PPL_CAP_PRESENT | GL2_PPL_CAP_ENFORCING));
+		assert(ro->ppl_pte_writes > 0ULL);
 	}
 
 	/* 14. Full TPM 2.0 SSO hierarchy, PolicyPCR Unseal, ContextSave/Load, NV & NVRAM persistence */
@@ -1238,6 +1262,127 @@ int main(int argc, char **argv)
 				GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
 		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
 				0, 1, NULL) == 0);
+		/*
+		 * GL2_PPL_OP_WRITE_PTE_BATCH (128-entry user L3 batching):
+		 *  - MODE_WRITE (128 entries -> exact PTEs + WRC blocks PT_PROMOTE)
+		 *  - MODE_MODIFY_PROT (RW->RO, RO->RW, RW->PROT_NONE->RW, AF+HW-DBM dirty preservation,
+		 *    PA mismatch refused, invalid flags refused, PT_L3_KERN refused)
+		 *  - MODE_CLEAR (returns prev in req[i].new_val, releases WRC -> PT_PROMOTE succeeds)
+		 *  - Confused-deputy req_va in STATE / RO_VIEW / PT_L3_USER / MMIO refused!
+		 */
+		{
+			struct gl2_ppl_pte_batch_entry *breq =
+				(struct gl2_ppl_pte_batch_entry *)(mock_dram + 43U * GL2_FTPM_PAGE_SIZE);
+			uint64_t user_ro = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_USER |
+					   GL2_PTE_RDONLY | GL2_PTE_PXN | GL2_PTE_UXN;
+			uint64_t user_none = GL2_PTE_PRESENT_INVALID | GL2_PTE_RDONLY |
+					     GL2_PTE_PXN | GL2_PTE_UXN;
+			uint64_t bdone = 0;
+
+			/* Confused-deputy: req_va inside carveout/STATE/PT_L3_USER/MMIO must be refused */
+			breq[0].entry_va = (uintptr_t)&pt_l3_user[0];
+			breq[0].new_val = pa_vic | user_rw;
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)st,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16), 0, 1, &bdone) == -1);
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)pt_l3_user,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16), 0, 1, &bdone) == -1);
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)mock_dart_mmio,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16), 0, 1, &bdone) == -1);
+			/* MODE_CLEAR on PT_L3_KERN or crossing page boundary refused */
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)&pt_l3[0],
+					4U | ((uint64_t)GL2_PPL_BATCH_MODE_CLEAR << 16), 0, 1, &bdone) == -1);
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)&pt_l3_user[2046],
+					4U | ((uint64_t)GL2_PPL_BATCH_MODE_CLEAR << 16), 0, 1, &bdone) == -22);
+			/* Invalid count / flags / mode refused */
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					0U | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16), 0, 1, &bdone) == -22);
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					129U | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16), 0, 1, &bdone) == -22);
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+					(1ULL << 55), 1, &bdone) == -22); /* bit 55 forbidden on SPRR! */
+			/* PT_L3_KERN refused by batch (user L3 only) */
+			breq[0].entry_va = (uintptr_t)&pt_l3[0];
+			breq[0].new_val = pa_vic | user_rw;
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16), 0, 1, &bdone) == -1);
+
+			/* 128-entry MODE_WRITE (with AF + HW DBM dirty on even entries) */
+			for (uint32_t bi = 0; bi < GL2_PPL_BATCH_MAX; bi++) {
+				breq[bi].entry_va = (uintptr_t)&pt_l3_user[bi];
+				breq[bi].new_val = pa_vic | user_rw | ((bi & 1U) ? 0ULL : GL2_PTE_AF);
+			}
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					GL2_PPL_BATCH_MAX | ((uint64_t)GL2_PPL_BATCH_MODE_WRITE << 16),
+					0, 1, &bdone) == 0);
+			assert(bdone == GL2_PPL_BATCH_MAX);
+			assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+					GL2_PPL_TYPE_PT_L3, 1, NULL) == -16); /* WRC == 128! */
+
+			/* MODE_MODIFY_PROT: RW -> RO with SPRR PTE_DIRTY (bit 57) + AF preservation */
+			for (uint32_t bi = 0; bi < GL2_PPL_BATCH_MAX; bi++) {
+				breq[bi].entry_va = (uintptr_t)&pt_l3_user[bi];
+				breq[bi].new_val = pa_vic | user_ro;
+			}
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					GL2_PPL_BATCH_MAX | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+					GL2_PTE_SW_DIRTY_SPRR, 1, &bdone) == 0);
+			assert(bdone == GL2_PPL_BATCH_MAX);
+			for (uint32_t bi = 0; bi < GL2_PPL_BATCH_MAX; bi++) {
+				uint64_t exp = pa_vic | user_ro | GL2_PTE_SW_DIRTY_SPRR |
+					       ((bi & 1U) ? 0ULL : GL2_PTE_AF);
+				assert(pt_l3_user[bi] == exp);
+			}
+			/* All 128 WRCs released -> victim is now promotable! */
+			assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+					GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+			assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+					0, 1, NULL) == 0);
+
+			/* MODE_MODIFY_PROT: RO -> PROT_NONE -> RW round-trip */
+			for (uint32_t bi = 0; bi < 16U; bi++) {
+				breq[bi].entry_va = (uintptr_t)&pt_l3_user[bi];
+				breq[bi].new_val = pa_vic | user_none;
+			}
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					16U | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+					GL2_PTE_SW_DIRTY_SPRR, 1, &bdone) == 0);
+			assert(bdone == 16U && !(pt_l3_user[0] & GL2_PTE_VALID) &&
+			       (pt_l3_user[0] & GL2_PTE_PRESENT_INVALID) &&
+			       (pt_l3_user[0] & GL2_PTE_SW_DIRTY_SPRR));
+			for (uint32_t bi = 0; bi < 16U; bi++) {
+				breq[bi].entry_va = (uintptr_t)&pt_l3_user[bi];
+				breq[bi].new_val = pa_vic | user_rw;
+			}
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					16U | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+					GL2_PTE_SW_DIRTY_SPRR, 1, &bdone) == 0);
+			assert(bdone == 16U && (pt_l3_user[0] & GL2_PTE_VALID));
+			assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+					GL2_PPL_TYPE_PT_L3, 1, NULL) == -16); /* WRC == 16 */
+
+			/* PA mismatch in MODE_MODIFY_PROT refused (-22) */
+			breq[0].entry_va = (uintptr_t)&pt_l3_user[0];
+			breq[0].new_val = (pa_vic + GL2_FTPM_PAGE_SIZE) | user_ro;
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)breq,
+					1U | ((uint64_t)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+					GL2_PTE_SW_DIRTY_SPRR, 1, &bdone) == -22);
+
+			/* MODE_CLEAR clears all 128 contiguous entries, folds AF+dirty into *out_x1, releases WRC */
+			uint64_t folded = 0;
+			assert(call_gl2(GL2_PPL_OP_WRITE_PTE_BATCH, (uintptr_t)&pt_l3_user[0],
+					GL2_PPL_BATCH_MAX | ((uint64_t)GL2_PPL_BATCH_MODE_CLEAR << 16),
+					GL2_PTE_SW_DIRTY_SPRR, 1, &folded) == 0);
+			assert((folded & GL2_PTE_ADDR_MASK) == pa_vic &&
+			       (folded & GL2_PTE_AF) &&
+			       (folded & GL2_PTE_SW_DIRTY_SPRR));
+			for (uint32_t bi = 0; bi < GL2_PPL_BATCH_MAX; bi++)
+				assert(pt_l3_user[bi] == 0ULL);
+			assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+					GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+			assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+					0, 1, NULL) == 0);
+		}
 		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)pt_l3_user, (uintptr_t)&lin_l3[5],
 				0, 1, NULL) == 0);
 
@@ -1354,25 +1499,23 @@ int main(int argc, char **argv)
 		/* Non-MMIO VA rejected by MMIO_WRITE32 */
 		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)victim, 0x42U, 0, 1, NULL) == -1);
 
-		/* Contiguous base + GL2_PPL_TABLE_OFF (PPL_TABLE + PPL_WRC + PPL_L2_WRC) & meta_pa PRIVATE guards */
-		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x24000U);
+		/* Contiguous base + GL2_PPL_TABLE_OFF (PPL_FTE + PPL_L2_WRC) & meta_pa PRIVATE guards */
+		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x44000U);
 		assert(big != NULL);
 		memcpy(big, carveout, GL2_FTPM_TOTAL_SIZE);
 		struct gl2_ftpm_state *bst = (struct gl2_ftpm_state *)(big + GL2_FTPM_STATE_OFF);
 		uint64_t meta_pa = MOCK_DRAM_BASE + 0x2400000ULL;
 		bst->ppl.meta_pa = meta_pa;
-		bst->ppl.tbl_size = 0x10000U;
-		bst->ppl.wrc_off = GL2_PPL_TABLE_OFF + 0x10000U;
-		bst->ppl.wrc_size = 0x10000U;
-		bst->ppl.l2_wrc_off = GL2_PPL_TABLE_OFF + 0x20000U;
+		bst->ppl.fte_size = 0x40000U; /* 65536 x 4B */
+		bst->ppl.l2_wrc_off = GL2_PPL_TABLE_OFF + 0x40000U;
 		bst->ppl.l2_wrc_size = 0x4000U;
-		bst->ppl.meta_size = 0x24000U;
-		memcpy(big + GL2_PPL_TABLE_OFF, gl2_ppl_host_tbl_buf, sizeof(gl2_ppl_host_tbl_buf));
+		bst->ppl.meta_size = 0x44000U;
+		memcpy(big + GL2_PPL_TABLE_OFF, gl2_ppl_host_fte_buf, 0x40000U);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, meta_pa, 0, 0, 1, NULL) ==
 		       GL2_PPL_TYPE_PRIVATE);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, meta_pa + 0x10000ULL,
 					 0, 0, 1, NULL) == GL2_PPL_TYPE_PRIVATE);
-		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, meta_pa, 0x24000ULL,
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, meta_pa, 0x44000ULL,
 					 0, 1, NULL) == -1);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL,
 					 meta_pa, 0, 1, NULL) == -1);
