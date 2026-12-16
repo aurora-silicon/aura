@@ -4401,7 +4401,10 @@ static int dt_copy_pciec_tunables(const char *adt_path, const char *dt_alias)
 err:
     for (size_t i = 0; i < sizeof(pciec_tunables) / sizeof(*pciec_tunables); ++i)
         fdt_delprop(dt, fdt_node, pciec_tunables[i].fdt_name);
-    fdt_delprop(dt, fdt_port_node, pciec_port_tunable.fdt_name);
+    /* Editing the parent's properties moved its port node: find it again. */
+    fdt_port_node = fdt_first_subnode(dt, fdt_node);
+    if (fdt_port_node >= 0)
+        fdt_delprop(dt, fdt_port_node, pciec_port_tunable.fdt_name);
 
     return -1;
 }
