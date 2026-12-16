@@ -177,6 +177,14 @@ gl2_ftpm_entry:
 	/* Record active frame pointer in TPIDR_GL1 for abort unwinding */
 	mov	x9, sp
 	msr	s3_6_c15_c10_1, x9	/* TPIDR_GL1 */
+
+	/* Enable Data Independent Timing (PSTATE.DIT) when supported; gexit restores caller PSTATE */
+	mrs	x9, id_aa64pfr0_el1
+	ubfx	x9, x9, #48, #4
+	cbz	x9, 1f
+	mov	x9, #(1 << 24)
+	msr	s3_3_c4_c2_5, x9	/* DIT */
+1:
 	isb
 
 	/* Compute 1-based CPU slot from GL2 stack address */
@@ -257,30 +265,28 @@ gl2_ftpm_abort:
 	isb
 	mov	sp, x9
 
-	/* Release st->lock ONLY if owned by this CPU slot */
-	adrp	x10, gl2_ftpm_code_base
+	/* Release st->lock and wipe scratch buffers ONLY if owned by this CPU slot */
+	adrp	x0, gl2_ftpm_code_base
 	movz	x11, #(GL2_FTPM_STACKS_OFF & 0xffff)
 	movk	x11, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
-	add	x11, x10, x11
-	sub	x12, x9, x11
-	lsr	x12, x12, #GL2_FTPM_CPU_STACK_SHIFT
-	add	x12, x12, #1		/* this CPU's 1-based slot */
+	add	x11, x0, x11
+	sub	x1, x9, x11
+	lsr	x1, x1, #GL2_FTPM_CPU_STACK_SHIFT
+	add	x1, x1, #1		/* this CPU's 1-based slot */
 
-	add	x13, x10, #GL2_FTPM_STATE_OFF
-	ldr	w14, [x13, #GL2_STATE_OFF_LOCK_OWNER]
-	cmp	w14, w12
-	b.ne	1f
-	str	wzr, [x13, #GL2_STATE_OFF_LOCK_OWNER]
-	add	x14, x13, #GL2_STATE_OFF_LOCK
-	stlr	wzr, [x14]
-	sev
-1:
+	bl	gl2_ftpm_abort_cleanup
+
 	mov	x0, #-14		/* -EFAULT */
 	b	.Lrestore_and_exit
 
 .Labort_bare:
-	mov	x0, #-14		/* -EFAULT */
-	b	.Lscrub_gexit
+	/*
+	 * No active GL2 entry frame: ELR_GL1/SPSR_GL1 describe a fault inside
+	 * GL2 itself, so gexit would return into a GL2 N:-- code page in
+	 * normal EL2. Halt here instead.
+	 */
+	wfe
+	b	.Labort_bare
 
 /*
  * Offset 0x0800: 2 KiB-aligned GL2 vector table for VBAR_GL1.

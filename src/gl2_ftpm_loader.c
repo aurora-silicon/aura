@@ -6,8 +6,8 @@
  * against overlap with FDT, kernel, initrd, and existing /reserved-memory),
  * copies the PIC GL2 monitor binary, seeds a non-exportable NIST P-256 AK and
  * DRBG/sealing keys in STATE from Apple SEP hardware RNG + RNDR + CNTPCT,
- * pre-populates per-CPU MPIDR slots from ADT, measures boot artifacts into
- * PCRs 0, 1, 4, 7, 8, and 9 plus a standard TCG 2.0 Crypto-Agile event log,
+ * initializes empty per-CPU MPIDR slots for hardware MPIDR_EL1 claiming,
+ * measures boot artifacts into PCRs 0, 1, 4, 7, 8, and 9 plus a standard TCG 2.0
  * publishes /reserved-memory and /aura-gl2-ftpm in the handoff FDT, and
  * cleans caches before handing off to the next stage.
  */
@@ -343,35 +343,15 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	return rc;
 }
 
-static void gl2_ftpm_populate_mpidrs(struct gl2_ftpm_state *st)
+static void gl2_ftpm_init_cpu_slots(struct gl2_ftpm_state *st)
 {
+	/*
+	 * Leave all slots empty so each online CPU claims its own slot using
+	 * its live hardware MPIDR_EL1 (including Aff2 on multi-cluster /
+	 * multi-die SoCs) and re-matches the same slot across S2R wake.
+	 */
 	for (u32 i = 0; i < GL2_FTPM_MAX_CPUS; i++)
 		st->cpu_mpidr[i] = GL2_FTPM_MPIDR_EMPTY;
-
-	if (!adt)
-		return;
-
-	int cpus = adt_path_offset(adt, "/cpus");
-
-	if (cpus < 0)
-		return;
-
-	u32 slot = 0;
-
-	ADT_FOREACH_CHILD(adt, cpus) {
-		u64 reg = 0;
-
-		if (slot >= GL2_FTPM_MAX_CPUS)
-			break;
-		if (ADT_GETPROP(adt, cpus, "reg", &reg) == sizeof(reg)) {
-			st->cpu_mpidr[slot++] = reg & 0x00ff00ffffffULL;
-		} else {
-			u32 reg32 = 0;
-
-			if (ADT_GETPROP(adt, cpus, "reg", &reg32) == sizeof(reg32))
-				st->cpu_mpidr[slot++] = (u64)reg32 & 0x00ff00ffffffULL;
-		}
-	}
 }
 
 static void gl2_ftpm_boot_extend(struct gl2_ftpm_state *st,
@@ -604,7 +584,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
 	ro->secboot_enforcing = secboot_enforcing() ? 1U : 0U;
 
-	gl2_ftpm_populate_mpidrs(st);
+	gl2_ftpm_init_cpu_slots(st);
 	gl2_ftpm_tcg_log_init(ro);
 
 	int seed_rc = gl2_ftpm_seed_keys(st, ro, boot_entropy, phys, fdt, kernel);

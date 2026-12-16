@@ -52,7 +52,6 @@
 /* Offsets inside struct gl2_ftpm_state needed by gl2_ftpm_entry.S */
 #define GL2_STATE_OFF_MAGIC		_GL2_U(0x00)
 #define GL2_STATE_OFF_LOCK		_GL2_U(0x04)
-#define GL2_STATE_OFF_LOCK_OWNER	_GL2_U(0x08)
 #define GL2_STATE_OFF_CPU_LOCK		_GL2_U(0x0c)
 #define GL2_STATE_OFF_CPU_MPIDR		_GL2_U(0x10)
 
@@ -141,8 +140,8 @@ struct gl2_ftpm_ro_view {
 /* Lives in STATE (G:RW, N:--): completely unreadable and unwritable by normal EL2. */
 struct gl2_ftpm_state {
 	uint32_t magic;			/* 0x00 */
-	uint32_t lock;			/* 0x04 */
-	uint32_t lock_owner_slot;	/* 0x08: 1-based slot holding lock, 0 = unlocked */
+	uint32_t lock;			/* 0x04: 0 = unlocked, 1..32 = owning CPU slot */
+	uint32_t lock_pad;		/* 0x08 */
 	uint32_t cpu_table_lock;	/* 0x0c */
 	uint64_t cpu_mpidr[GL2_FTPM_MAX_CPUS]; /* 0x10..0x110 */
 	uint32_t started;

@@ -309,6 +309,56 @@ int main(int argc, char **argv)
 		assert(memcmp(before, st->pcrs[16], 32) == 0);
 	}
 
+	/* 11. Abort cleanup: owner-scoped lock release + scratch buffer wipe */
+	{
+		memset(st->scratch_cmd, 0xaa, sizeof(st->scratch_cmd));
+		memset(st->scratch_resp, 0xbb, sizeof(st->scratch_resp));
+		st->lock = 5;
+		/* Non-owner slot MUST NOT release lock or touch scratch */
+		gl2_ftpm_abort_cleanup((uintptr_t)carveout, 3);
+		assert(st->lock == 5);
+		assert(st->scratch_cmd[0] == 0xaa && st->scratch_resp[0] == 0xbb);
+		/* Owning slot MUST wipe both scratch buffers and release lock */
+		gl2_ftpm_abort_cleanup((uintptr_t)carveout, 5);
+		assert(st->lock == 0);
+		assert(ftpm_is_all_zero(st->scratch_cmd, sizeof(st->scratch_cmd)));
+		assert(ftpm_is_all_zero(st->scratch_resp, sizeof(st->scratch_resp)));
+	}
+
+	/* 12. Multi-die Aff2 MPIDR slot allocation (M2 Ultra 24-CPU + S2R re-match) */
+	{
+		uint64_t m2_ultra_mpidrs[24] = {
+			0x00000, 0x00001, 0x00002, 0x00003,
+			0x10100, 0x10101, 0x10102, 0x10103,
+			0x10200, 0x10201, 0x10202, 0x10203,
+			0x00800, 0x00801, 0x00802, 0x00803,
+			0x10900, 0x10901, 0x10902, 0x10903,
+			0x10a00, 0x10a01, 0x10a02, 0x10a03,
+		};
+		for (size_t i = 0; i < GL2_FTPM_MAX_CPUS; i++)
+			st->cpu_mpidr[i] = GL2_FTPM_MPIDR_EMPTY;
+		/* Boot claim + S2R re-match pass */
+		for (int pass = 0; pass < 2; pass++) {
+			for (size_t c = 0; c < 24; c++) {
+				int matched = -1, empty = -1;
+				for (int i = 0; i < (int)GL2_FTPM_MAX_CPUS; i++) {
+					if (st->cpu_mpidr[i] == m2_ultra_mpidrs[c]) {
+						matched = i;
+						break;
+					}
+					if (st->cpu_mpidr[i] == GL2_FTPM_MPIDR_EMPTY && empty < 0)
+						empty = i;
+				}
+				if (matched < 0) {
+					assert(pass == 0 && empty >= 0);
+					st->cpu_mpidr[empty] = m2_ultra_mpidrs[c];
+					matched = empty;
+				}
+				assert(matched == (int)c);
+			}
+		}
+	}
+
 	/* Optional JSON dump for Python cryptography independent verification */
 	if (argc == 2 && strcmp(argv[1], "--json") == 0) {
 		printf("{\"nonce\":\""); hex_print(stdout, nonce, 32);

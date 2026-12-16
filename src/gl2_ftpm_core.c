@@ -30,8 +30,6 @@ _Static_assert(offsetof(struct gl2_ftpm_state, magic) == GL2_STATE_OFF_MAGIC,
 	       "magic offset mismatch");
 _Static_assert(offsetof(struct gl2_ftpm_state, lock) == GL2_STATE_OFF_LOCK,
 	       "lock offset mismatch");
-_Static_assert(offsetof(struct gl2_ftpm_state, lock_owner_slot) == GL2_STATE_OFF_LOCK_OWNER,
-	       "lock_owner_slot offset mismatch");
 _Static_assert(offsetof(struct gl2_ftpm_state, cpu_table_lock) == GL2_STATE_OFF_CPU_LOCK,
 	       "cpu_table_lock offset mismatch");
 _Static_assert(offsetof(struct gl2_ftpm_state, cpu_mpidr) == GL2_STATE_OFF_CPU_MPIDR,
@@ -183,13 +181,12 @@ static inline uint64_t ftpm_gxf_status(void)
 static inline void ftpm_spin_lock(struct gl2_ftpm_state *st, uint32_t slot_1based)
 {
 #ifdef GL2_FTPM_HOST_TEST
-	st->lock = 1;
-	st->lock_owner_slot = slot_1based;
+	st->lock = slot_1based;
 #else
 	uint32_t val, status;
-	uint32_t one = 1;
 	volatile uint32_t *lock = &st->lock;
 
+	/* Fold the 1-based owning CPU slot directly into st->lock atomically. */
 	asm volatile(
 		"1: ldaxr %w0, [%2]\n"
 		"   cbnz  %w0, 2f\n"
@@ -200,15 +197,13 @@ static inline void ftpm_spin_lock(struct gl2_ftpm_state *st, uint32_t slot_1base
 		"   b     1b\n"
 		"3:\n"
 		: "=&r"(val), "=&r"(status)
-		: "r"(lock), "r"(one)
+		: "r"(lock), "r"(slot_1based)
 		: "memory");
-	st->lock_owner_slot = slot_1based;
 #endif
 }
 
 static inline void ftpm_spin_unlock(struct gl2_ftpm_state *st)
 {
-	st->lock_owner_slot = 0;
 #ifdef GL2_FTPM_HOST_TEST
 	st->lock = 0;
 #else
@@ -216,6 +211,26 @@ static inline void ftpm_spin_unlock(struct gl2_ftpm_state *st)
 
 	asm volatile("stlr wzr, [%0]\nsev\n" :: "r"(lock) : "memory");
 #endif
+}
+
+/*
+ * Called from gl2_ftpm_abort (with TPIDR_GL1 cleared) to scrub transient
+ * scratch buffers and release st->lock iff this CPU slot holds it.
+ */
+void gl2_ftpm_abort_cleanup(uintptr_t base, uint64_t cpu_slot_1based);
+void gl2_ftpm_abort_cleanup(uintptr_t base, uint64_t cpu_slot_1based)
+{
+	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
+	uint32_t slot = (uint32_t)cpu_slot_1based;
+
+	if (st->magic != GL2_FTPM_STATE_MAGIC || slot == 0 || slot > GL2_FTPM_MAX_CPUS)
+		return;
+	if (st->lock != slot)
+		return;
+
+	ftpm_zero(st->scratch_cmd, sizeof(st->scratch_cmd));
+	ftpm_zero(st->scratch_resp, sizeof(st->scratch_resp));
+	ftpm_spin_unlock(st);
 }
 
 static void ftpm_put_be64(uint8_t *p, uint64_t v)

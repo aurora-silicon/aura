@@ -141,10 +141,16 @@ static inline uint64_t p256_is_zero(const struct p256_fe *a)
 	return x ^ 1ULL;
 }
 
+static inline uint64_t p256_barrier(uint64_t v)
+{
+	__asm__ volatile("" : "+r"(v));
+	return v;
+}
+
 static inline void p256_cmov(struct p256_fe *dst, const struct p256_fe *src,
 			     uint64_t cond)
 {
-	uint64_t mask = 0ULL - (cond & 1ULL);
+	uint64_t mask = p256_barrier(0ULL - (cond & 1ULL));
 
 	for (int i = 0; i < 4; i++)
 		dst->v[i] ^= mask & (dst->v[i] ^ src->v[i]);
@@ -196,7 +202,7 @@ static inline void p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
 	uint64_t borrow = p256_sub_raw(red, sum, mod->m);
 	/* Use reduced value iff carry == 1 or borrow == 0 */
 	uint64_t use_red = carry | (borrow ^ 1ULL);
-	uint64_t mask = 0ULL - use_red;
+	uint64_t mask = p256_barrier(0ULL - use_red);
 
 	for (int i = 0; i < 4; i++)
 		out->v[i] = (sum[i] & ~mask) | (red[i] & mask);
@@ -209,7 +215,7 @@ static inline void p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
 {
 	uint64_t diff[4], fixed[4];
 	uint64_t borrow = p256_sub_raw(diff, a->v, b->v);
-	uint64_t mask = 0ULL - borrow;
+	uint64_t mask = p256_barrier(0ULL - borrow);
 
 	p256_add_raw(fixed, diff, mod->m);
 	for (int i = 0; i < 4; i++)
@@ -255,7 +261,7 @@ static void p256_mont_mul(struct p256_fe *out, const struct p256_fe *a,
 
 	uint64_t borrow = p256_sub_raw(red, t, mod->m);
 	uint64_t use_red = t[4] | (borrow ^ 1ULL);
-	uint64_t mask = 0ULL - use_red;
+	uint64_t mask = p256_barrier(0ULL - use_red);
 
 	for (int i = 0; i < 4; i++)
 		out->v[i] = (t[i] & ~mask) | (red[i] & mask);
@@ -296,6 +302,8 @@ static void p256_mont_pow(struct p256_fe *out, const struct p256_fe *base_m,
 		p256_cmov(&acc, &tmp, b);
 	}
 	*out = acc;
+	p256_wipe(&acc, sizeof(acc));
+	p256_wipe(&tmp, sizeof(tmp));
 }
 
 static inline void p256_fp_add(struct p256_fe *o, const struct p256_fe *a,
@@ -475,7 +483,7 @@ static inline void p256_reduce_n_once(struct p256_fe *a)
 {
 	uint64_t red[4];
 	uint64_t borrow = p256_sub_raw(red, a->v, ftpm_p256_mod_n.m);
-	uint64_t mask = 0ULL - (borrow ^ 1ULL);
+	uint64_t mask = p256_barrier(0ULL - (borrow ^ 1ULL));
 
 	for (int i = 0; i < 4; i++)
 		a->v[i] = (a->v[i] & ~mask) | (red[i] & mask);
@@ -645,6 +653,7 @@ static __attribute__((unused)) int ftpm_p256_ecdsa_sign(const uint8_t priv_bytes
 
 						p256_sub_raw(neg_s.v, ftpm_p256_mod_n.m, s.v);
 						p256_cmov(&s, &neg_s, high_s);
+						p256_wipe(&neg_s, sizeof(neg_s));
 						p256_to_be(r_out, &r);
 						p256_to_be(s_out, &s);
 						ok = 1;
@@ -667,6 +676,13 @@ static __attribute__((unused)) int ftpm_p256_ecdsa_sign(const uint8_t priv_bytes
 	p256_wipe(&dm, sizeof(dm));
 	p256_wipe(&km, sizeof(km));
 	p256_wipe(&kinv_m, sizeof(kinv_m));
+	p256_wipe(&tmp, sizeof(tmp));
+	p256_wipe(&sm, sizeof(sm));
+	p256_wipe(&rm, sizeof(rm));
+	p256_wipe(&zm, sizeof(zm));
+	p256_wipe(&z, sizeof(z));
+	p256_wipe(&s, sizeof(s));
+	p256_wipe(&r, sizeof(r));
 	p256_wipe(&rpt, sizeof(rpt));
 	p256_wipe(k_mac, sizeof(k_mac));
 	p256_wipe(v_mac, sizeof(v_mac));
