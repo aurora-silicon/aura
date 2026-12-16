@@ -6318,6 +6318,256 @@ static void test_switch_user_root_pin_reuse(void)
 	env_destroy(&env);
 }
 
+static uint64_t diff_make_s1_pte(uint64_t pa, uint32_t slot, uint64_t extra_flags)
+{
+	uint64_t pte = pa | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE | extra_flags;
+
+	if (slot & 1U)
+		pte |= (1ULL << 6);  /* AP[1] */
+	if (slot & 2U)
+		pte |= (1ULL << 7);  /* AP[2] */
+	if (slot & 4U)
+		pte |= (1ULL << 53); /* PXN */
+	if (slot & 8U)
+		pte |= (1ULL << 54); /* UXN */
+	return pte;
+}
+
+static void diff_check_pair(struct test_env *ef, struct test_env *es,
+			    uint64_t tbl_pa, uint64_t tbl_pfn,
+			    const uint64_t *watch_pfns, size_t n_watch,
+			    uint64_t old_pte, uint64_t new_pte)
+{
+	uint64_t out_f = 0, out_s = 0;
+
+	/* Reset slot 0 on both environments via full path so starting state matches */
+	gl2_pt_host_disable_wref_fastpath = true;
+	assert(gl2_pt_write_entry(&ef->pt, 0, tbl_pa, 0, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&es->pt, 0, tbl_pa, 0, 0ULL, 3) == GL2_PT_OK);
+
+	int64_t init_f = gl2_pt_write_entry(&ef->pt, 0, tbl_pa, 0, old_pte, 3);
+	int64_t init_s = gl2_pt_write_entry(&es->pt, 0, tbl_pa, 0, old_pte, 3);
+
+	assert(init_f == init_s);
+	if (init_f != GL2_PT_OK)
+		return; /* Illegal initial PTE can never exist in a validated table */
+
+	/* 1) XCHG_ENTRY (also covers WRITE_ENTRY) */
+	gl2_pt_host_disable_wref_fastpath = false;
+	int64_t rc_f = gl2_pt_xchg_entry(&ef->pt, 0, tbl_pa, 0, new_pte, 3, &out_f);
+
+	gl2_pt_host_disable_wref_fastpath = true;
+	int64_t rc_s = gl2_pt_xchg_entry(&es->pt, 0, tbl_pa, 0, new_pte, 3, &out_s);
+
+	assert(rc_f == rc_s);
+	assert(out_f == out_s);
+	assert(*(const uint64_t *)(ef->ram + (tbl_pa - TEST_RAM_BASE)) ==
+	       *(const uint64_t *)(es->ram + (tbl_pa - TEST_RAM_BASE)));
+	assert(ef->frames[tbl_pfn] == es->frames[tbl_pfn]);
+	for (size_t w = 0; w < n_watch; w++)
+		assert(ef->frames[watch_pfns[w]] == es->frames[watch_pfns[w]]);
+
+	/* Restore old_pte on both via full path and test CMPXCHG_ENTRY (match + mismatch) */
+	gl2_pt_host_disable_wref_fastpath = true;
+	assert(gl2_pt_write_entry(&ef->pt, 0, tbl_pa, 0, old_pte, 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&es->pt, 0, tbl_pa, 0, old_pte, 3) == GL2_PT_OK);
+
+	/* Mismatch check */
+	uint64_t wrong_old = old_pte ^ (1ULL << 55);
+
+	gl2_pt_host_disable_wref_fastpath = false;
+	rc_f = gl2_pt_cmpxchg_entry(&ef->pt, 0, tbl_pa, 0, wrong_old, new_pte, 3, &out_f);
+	gl2_pt_host_disable_wref_fastpath = true;
+	rc_s = gl2_pt_cmpxchg_entry(&es->pt, 0, tbl_pa, 0, wrong_old, new_pte, 3, &out_s);
+	assert(rc_f == rc_s && out_f == out_s);
+
+	/* Match check */
+	gl2_pt_host_disable_wref_fastpath = false;
+	rc_f = gl2_pt_cmpxchg_entry(&ef->pt, 0, tbl_pa, 0, old_pte, new_pte, 3, &out_f);
+	gl2_pt_host_disable_wref_fastpath = true;
+	rc_s = gl2_pt_cmpxchg_entry(&es->pt, 0, tbl_pa, 0, old_pte, new_pte, 3, &out_s);
+
+	assert(rc_f == rc_s);
+	assert(out_f == out_s);
+	assert(*(const uint64_t *)(ef->ram + (tbl_pa - TEST_RAM_BASE)) ==
+	       *(const uint64_t *)(es->ram + (tbl_pa - TEST_RAM_BASE)));
+	assert(ef->frames[tbl_pfn] == es->frames[tbl_pfn]);
+	for (size_t w = 0; w < n_watch; w++)
+		assert(ef->frames[watch_pfns[w]] == es->frames[watch_pfns[w]]);
+}
+
+static void diff_setup_env(struct test_env *e, uint64_t pfn_u16, uint64_t pfn_k16,
+			   uint64_t pfn_u4, uint64_t pfn_s2,
+			   uint64_t pfn_kexec, uint64_t pfn_pt, uint64_t pfn_mon)
+{
+	env_init(e);
+	assert(gl2_pt_retype(&e->pt, 0, pfn_pa(pfn_u16), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&e->pt, 0, pfn_pa(pfn_k16), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&e->pt, 0, pfn_pa(pfn_u4), GL2_PT_FRAME_USER_4K_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&e->pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&e->pt, 0, pfn_pa(pfn_pt), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	/* Populate valid NOPs and approve pfn_kexec as KERNEL_EXEC */
+	uint32_t *kwords = (uint32_t *)pfn_va(e, pfn_kexec);
+
+	for (uint32_t i = 0; i < GL2_PT_PAGE_SIZE / 4U; i++)
+		kwords[i] = 0xD503201FU;
+	assert(gl2_pt_approve_exec(&e->pt, 0, pfn_pa(pfn_kexec), 1, 0,
+				   gl2_pt_scan_exec_page, NULL, NULL) == GL2_PT_OK);
+	/* Mark pfn_mon as MONITOR */
+	e->frames[pfn_mon] = gl2_fr_make(GL2_PT_FRAME_MONITOR, 0, 0, false, 0, 0, 0);
+}
+
+static void test_wref_fastpath_differential(void)
+{
+	struct test_env ef, es;
+	const uint64_t pfn_u16 = 60, pfn_k16 = 61, pfn_u4 = 62, pfn_s2 = 63;
+	const uint64_t pfn_ord_a = 64, pfn_ord_b = 65;
+	const uint64_t pfn_kexec = 66, pfn_pt = 67, pfn_mon = 68;
+	const uint64_t mmio_pa = 0x200000000ULL;
+	const uint64_t watch[] = { pfn_ord_a, pfn_ord_b, pfn_kexec, pfn_pt, pfn_u4, pfn_s2, pfn_mon };
+	const size_t n_watch = sizeof(watch) / sizeof(watch[0]);
+
+	diff_setup_env(&ef, pfn_u16, pfn_k16, pfn_u4, pfn_s2, pfn_kexec, pfn_pt, pfn_mon);
+	diff_setup_env(&es, pfn_u16, pfn_k16, pfn_u4, pfn_s2, pfn_kexec, pfn_pt, pfn_mon);
+
+	gl2_pt_host_wref_reuse_hits = 0;
+
+	/* --- 1. Stage-1 16 KiB (user & kernel L3) --- */
+	uint64_t s1_olds[64];
+	size_t n_s1_olds = 0;
+
+	s1_olds[n_s1_olds++] = 0ULL;
+	s1_olds[n_s1_olds++] = 0x123400ULL; /* swap entry (VALID=0) */
+	for (uint32_t slot = 0; slot < 16U; slot++) {
+		s1_olds[n_s1_olds++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), slot, GL2_PTE_AF);
+		if (slot == 3U || slot == 7U || slot == 11U || slot == 15U)
+			s1_olds[n_s1_olds++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), slot,
+								GL2_PTE_AF | GL2_PTE_DBM);
+	}
+	s1_olds[n_s1_olds++] = diff_make_s1_pte(pfn_pa(pfn_kexec), 9U, GL2_PTE_AF);
+	s1_olds[n_s1_olds++] = diff_make_s1_pte(pfn_pa(pfn_kexec), 11U, GL2_PTE_AF);
+	s1_olds[n_s1_olds++] = diff_make_s1_pte(pfn_pa(pfn_pt), 11U, GL2_PTE_AF);
+	s1_olds[n_s1_olds++] = diff_make_s1_pte(mmio_pa, 15U, GL2_PTE_AF);
+
+	uint64_t s1_news[96];
+	size_t n_s1_news = 0;
+
+	s1_news[n_s1_news++] = 0ULL;
+	s1_news[n_s1_news++] = 0x567800ULL; /* swap entry */
+	for (uint32_t slot = 0; slot < 16U; slot++) {
+		s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), slot,
+							GL2_PTE_AF | GL2_PTE_NG | (1ULL << 55) | (4ULL << 2));
+		if (slot == 3U || slot == 7U || slot == 10U || slot == 11U || slot == 14U || slot == 15U)
+			s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), slot,
+								GL2_PTE_DBM);
+	}
+	/* Edge flags on same frame: block type (bit 1=0), CONT, HIGH_OA */
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), 15U, GL2_PTE_AF) & ~GL2_PTE_TYPE_TABLE_PAGE;
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), 15U, GL2_PTE_AF | GL2_PTE_CONT);
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), 15U, GL2_PTE_AF | (1ULL << 48));
+	/* Different frames / types */
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_b), 15U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_kexec), 9U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_kexec), 15U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_pt), 15U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_pt), 11U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(pfn_pa(pfn_mon), 11U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(mmio_pa, 15U, GL2_PTE_AF);
+	s1_news[n_s1_news++] = diff_make_s1_pte(mmio_pa, 9U, GL2_PTE_AF);
+
+	for (size_t oi = 0; oi < n_s1_olds; oi++) {
+		for (size_t ni = 0; ni < n_s1_news; ni++) {
+			diff_check_pair(&ef, &es, pfn_pa(pfn_u16), pfn_u16,
+					watch, n_watch, s1_olds[oi], s1_news[ni]);
+			diff_check_pair(&ef, &es, pfn_pa(pfn_k16), pfn_k16,
+					watch, n_watch, s1_olds[oi], s1_news[ni]);
+		}
+	}
+
+	/* --- 2. Stage-1 4 KiB user L3 (including different 4 KiB sub-pages in same 16 KiB frame) --- */
+	uint64_t u4_olds[24];
+	size_t n_u4_olds = 0;
+
+	u4_olds[n_u4_olds++] = 0ULL;
+	for (uint32_t slot = 0; slot < 16U; slot += 2U)
+		u4_olds[n_u4_olds++] = diff_make_s1_pte(pfn_pa(pfn_ord_a), slot, GL2_PTE_AF);
+	u4_olds[n_u4_olds++] = diff_make_s1_pte(pfn_pa(pfn_ord_a) + 0x1000ULL, 7U, GL2_PTE_AF);
+	u4_olds[n_u4_olds++] = diff_make_s1_pte(pfn_pa(pfn_ord_a) + 0x2000ULL, 15U, GL2_PTE_AF | GL2_PTE_DBM);
+
+	uint64_t u4_news[32];
+	size_t n_u4_news = 0;
+
+	u4_news[n_u4_news++] = 0ULL;
+	for (uint32_t slot = 0; slot < 16U; slot++)
+		u4_news[n_u4_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a) + ((slot & 3U) * 0x1000ULL),
+							slot, GL2_PTE_AF);
+	u4_news[n_u4_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_a) + 0x3000ULL, 7U, GL2_PTE_AF | GL2_PTE_CONT);
+	u4_news[n_u4_news++] = diff_make_s1_pte(pfn_pa(pfn_ord_b) + 0x1000ULL, 7U, GL2_PTE_AF);
+	u4_news[n_u4_news++] = diff_make_s1_pte(pfn_pa(pfn_pt), 11U, GL2_PTE_AF);
+	u4_news[n_u4_news++] = diff_make_s1_pte(pfn_pa(pfn_mon), 11U, GL2_PTE_AF);
+	u4_news[n_u4_news++] = diff_make_s1_pte(mmio_pa, 15U, GL2_PTE_AF);
+
+	for (size_t oi = 0; oi < n_u4_olds; oi++) {
+		for (size_t ni = 0; ni < n_u4_news; ni++) {
+			diff_check_pair(&ef, &es, pfn_pa(pfn_u4), pfn_u4,
+					watch, n_watch, u4_olds[oi], u4_news[ni]);
+		}
+	}
+
+	/* --- 3. Stage-2 16 KiB L3 --- */
+	uint64_t s2_entries[40];
+	size_t n_s2 = 0;
+
+	s2_entries[n_s2++] = 0ULL;
+	s2_entries[n_s2++] = 0x800ULL; /* invalid locked PTE */
+	for (uint32_t s2ap = 0; s2ap < 4U; s2ap++) {
+		for (uint32_t dbm = 0; dbm < 2U; dbm++) {
+			uint64_t attrs = ((uint64_t)s2ap << 6) |
+					 (dbm ? GL2_PTE_DBM : 0ULL) |
+					 GL2_PTE_AF | (0xFU << 2);
+			s2_entries[n_s2++] = pfn_pa(pfn_ord_a) | GL2_PTE_VALID |
+					     GL2_PTE_TYPE_TABLE_PAGE | attrs;
+		}
+	}
+	s2_entries[n_s2++] = pfn_pa(pfn_ord_a) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | (2ULL << 53) | (1ULL << 55);
+	s2_entries[n_s2++] = pfn_pa(pfn_ord_a) | GL2_PTE_VALID | GL2_S2PTE_WRITE; /* block at L3 */
+	s2_entries[n_s2++] = pfn_pa(pfn_ord_a) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | GL2_PTE_CONT;
+	s2_entries[n_s2++] = pfn_pa(pfn_ord_a) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | (1ULL << 48);
+	s2_entries[n_s2++] = pfn_pa(pfn_ord_b) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | GL2_PTE_AF;
+	s2_entries[n_s2++] = pfn_pa(pfn_kexec) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     (1ULL << 6) | GL2_PTE_AF;
+	s2_entries[n_s2++] = pfn_pa(pfn_kexec) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | GL2_PTE_AF;
+	s2_entries[n_s2++] = pfn_pa(pfn_pt) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     (1ULL << 6) | GL2_PTE_AF;
+	s2_entries[n_s2++] = pfn_pa(pfn_pt) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | GL2_PTE_AF;
+	s2_entries[n_s2++] = pfn_pa(pfn_mon) | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     (1ULL << 6) | GL2_PTE_AF;
+	s2_entries[n_s2++] = mmio_pa | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE |
+			     GL2_S2PTE_WRITE | GL2_PTE_AF;
+
+	for (size_t oi = 0; oi < n_s2; oi++) {
+		for (size_t ni = 0; ni < n_s2; ni++) {
+			diff_check_pair(&ef, &es, pfn_pa(pfn_s2), pfn_s2,
+					watch, n_watch, s2_entries[oi], s2_entries[ni]);
+		}
+	}
+
+	gl2_pt_host_disable_wref_fastpath = false;
+	printf("INFO: differential wref fast-path vs full-path: %llu reuse hits matched bit-for-bit\n",
+	       (unsigned long long)gl2_pt_host_wref_reuse_hits);
+	assert(gl2_pt_host_wref_reuse_hits >= 500ULL);
+
+	env_destroy(&ef);
+	env_destroy(&es);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -6359,6 +6609,7 @@ int main(void)
 	test_mon_ttbr0_no_block_ctrr_ctxr_splitting();
 	test_guest_vbar_and_full_stage2();
 	test_switch_user_root_pin_reuse();
+	test_wref_fastpath_differential();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.13)\n");
 	return 0;
 }

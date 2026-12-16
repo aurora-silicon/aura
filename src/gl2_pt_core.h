@@ -674,4 +674,10 @@ void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
 
+#ifdef GL2_PT_HOST
+/* Host-only test controls for differential fast-path vs full-path testing */
+extern bool gl2_pt_host_disable_wref_fastpath;
+extern uint64_t gl2_pt_host_wref_reuse_hits;
+#endif
+
 #endif /* __GL2_PT_CORE_H__ */
