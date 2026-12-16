@@ -28,6 +28,7 @@
 #include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
+#include "tinf/tinf.h"
 
 extern const u8 gl2_ftpm_blob_start[];
 extern const u8 gl2_ftpm_blob_end[];
@@ -799,9 +800,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	if (!cpu_supports_gl2_ftpm())
 		return 0;
 
-	size_t blob_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
-	if (blob_size == 0 || blob_size > GL2_FTPM_CODE_SIZE) {
-		printf("GL2-fTPM: invalid resident blob size %zu\n", blob_size);
+	size_t gz_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
+	if (gz_size == 0 || gz_size > GL2_FTPM_CODE_SIZE) {
+		printf("GL2-fTPM: invalid compressed resident blob size %zu\n", gz_size);
 		return -1;
 	}
 
@@ -858,7 +859,17 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	}
 
 	memset(base, 0, GL2_FTPM_TOTAL_SIZE);
-	memcpy(base + GL2_FTPM_CODE_OFF, gl2_ftpm_blob_start, blob_size);
+	unsigned int dec_size = GL2_FTPM_CODE_SIZE;
+	unsigned int src_len = (unsigned int)gz_size;
+	if (tinf_gzip_uncompress(base + GL2_FTPM_CODE_OFF, &dec_size,
+				 gl2_ftpm_blob_start, &src_len) != TINF_OK ||
+	    dec_size == 0 || dec_size > GL2_FTPM_CODE_SIZE) {
+		printf("GL2-fTPM: failed to decompress resident blob\n");
+		for (int i = 0; i < 32; i++)
+			((volatile u8 *)entropy)[i] = 0;
+		return -1;
+	}
+	size_t blob_size = dec_size;
 
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
@@ -888,7 +899,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 	/* PCR 0: Aura resident GL2 fTPM code + Aura build version */
 	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
-			     gl2_ftpm_blob_start, blob_size, "aura:gl2-ftpm-code");
+			     base + GL2_FTPM_CODE_OFF, blob_size, "aura:gl2-ftpm-code");
 	if (aura_version && aura_version[0])
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
 				     aura_version, strlen(aura_version), "aura:version");

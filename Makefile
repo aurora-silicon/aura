@@ -509,7 +509,11 @@ build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
 	$(QUIET)echo "  BIN   $@"
 	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
 
-build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin
+build/gl2_ftpm_blob.bin.gz: build/gl2_ftpm_blob.bin
+	$(QUIET)echo "  GZIP  $@"
+	$(QUIET)gzip -9 -n -c $< > $@
+
+build/gl2_ftpm_blob.o: build/gl2_ftpm_blob.bin.gz
 
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.
