@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "wdt.h"
 #include "adt.h"
 #include "memory.h"
@@ -21,6 +23,9 @@
 
 #define WDT_RECONFIG_MASK (3u << 4)
 #define WDT_RECONFIG_WD2  (1u << 4)
+/* The low byte is the firmware's: bit 0 halts instead of resetting, bit 3 is "no AWL". */
+#define WDT_RECONFIG_LOW    0xffu
+#define WDT_RECONFIG_NO_AWL (1u << 3)
 
 static u64 wdt_base = 0;
 static u64 wdt_reconfig = 0;
@@ -72,6 +77,8 @@ static u32 wdt_arm_wd2(u64 primary, u64 reconfig, u32 ticks)
 {
     u32 r3 = read32(reconfig);
     write32(primary + WDT_WD2_CTL, 0);
+    /* While IRQ_EN is set the block ignores a new count: the disarm must land first. */
+    (void)read32(primary + WDT_WD2_CTL);
     write32(primary + WDT_WD2_BITE, 0xffffffffu);
     write32(primary + WDT_WD2_COUNT, 0);
     write32(primary + WDT_WD2_BARK, ticks);
@@ -84,6 +91,32 @@ static u32 wdt_arm_wd2(u64 primary, u64 reconfig, u32 ticks)
     sysop("dsb sy");
     return r3;
 }
+
+#ifdef ESP_STAGE2
+/*
+ * Simple-reconfig WD2 off with no cold-reset route left (aura#791). On J773g, a WD2 left with
+ * WD2_CTL = 0 and reg[3] bits 5:4 = 01 still reset the Mac 178 s after Stage 2 armed it. 00 routes
+ * a bark nowhere: Linux's sleep rows bark WD2 in that state with no reset. Every later owner routes
+ * it again when it arms (wdt_arm_wd2(), Linux's apple_wdt at probe), so nothing is put back. The
+ * bark and bite also go to their limit, and the count and a latched bark are cleared.
+ */
+static void wdt_disarm_wd2(u64 primary, u64 reconfig)
+{
+    write32(primary + WDT_WD2_CTL, 0);
+    sysop("dsb sy");
+    write32(reconfig, read32(reconfig) & ~WDT_RECONFIG_MASK);
+    sysop("dsb sy");
+    write32(primary + WDT_WD2_BARK, 0xffffffffu);
+    write32(primary + WDT_WD2_BITE, 0xffffffffu);
+    write32(primary + WDT_WD2_COUNT, 0);
+    write32(primary + WDT_WD2_CTL, WDT_CTL_IRQ_STATUS);
+    sysop("dsb sy");
+
+    u32 ctl = read32(primary + WDT_WD2_CTL), r3 = read32(reconfig);
+    if ((ctl & WDT_CTL_IRQ_EN) || (r3 & WDT_RECONFIG_MASK))
+        printf("WDT: WD2 not off after the disarm: ctl %#x reconfig %#x\n", ctl, r3);
+}
+#endif
 
 void wdt_disable(void)
 {
@@ -105,7 +138,11 @@ void wdt_disable(void)
     write32(primary + WDT_CTL, 0);
     u64 reconfig = 0;
     if (wdt_has_simple_reconfig(node, path, primary_size, &reconfig)) {
+#ifdef ESP_STAGE2
+        wdt_disarm_wd2(primary, reconfig);
+#else
         write32(primary + WDT_WD2_CTL, 0);
+#endif
         wdt_set_addrs(primary, reconfig);
     } else {
         wdt_set_addrs(primary, 0);
@@ -166,6 +203,39 @@ void wdt_reboot(void)
     write32(wdt_base + WDT_ALARM, 0x100000);
     write32(wdt_base + WDT_COUNT, 0);
     write32(wdt_base + WDT_CTL, WDT_CTL_RESET_EN);
+}
+
+#define WDT_RETRY_WAIT_MS 500
+#define WDT_RETRY_WD2     4
+
+/*
+ * wdt_reboot() for a restart that has nothing left to protect: it does not trust one bark. Where
+ * WD2 is routed to the simple-reconfig reset, later tries also program the routing word's whole low
+ * byte as Linux's apple_wdt does (no halt-on-expiration, no AWL). WD1's RESET_EN comes last: it can
+ * stall such a machine instead of resetting it (J775D), and nothing runs after a stall.
+ */
+void wdt_reboot_retry(void)
+{
+    for (unsigned i = 0;; i++) {
+        wdt_reboot();
+        mdelay(WDT_RETRY_WAIT_MS);
+        if (!wdt_base)
+            continue;
+        if (wdt_reconfig) {
+            write32(wdt_reconfig, (read32(wdt_reconfig) & ~WDT_RECONFIG_LOW) | WDT_RECONFIG_NO_AWL |
+                                      WDT_RECONFIG_WD2);
+            sysop("dsb sy");
+            wdt_arm_wd2(wdt_base, wdt_reconfig, 0x100000);
+            mdelay(WDT_RETRY_WAIT_MS);
+            if (i + 1 < WDT_RETRY_WD2)
+                continue;
+        }
+        write32(wdt_base + WDT_CTL, WDT_CTL_RESET_EN);
+        write32(wdt_base + WDT_ALARM, 0);
+        write32(wdt_base + WDT_COUNT, 0);
+        sysop("dsb sy");
+        mdelay(WDT_RETRY_WAIT_MS);
+    }
 }
 
 /*
@@ -319,6 +389,37 @@ int wdt_arm_seconds(unsigned seconds)
     if (!ret)
         wdt_boot_armed = false;
     return ret;
+}
+
+/*
+ * A watchdog for a path that has to end in a reset (Windows' SYSTEM_RESET). wdt_arm() refuses
+ * whenever the secondary watchdog reads non-zero or a readback differs. Here the secondary is
+ * cleared first, as wdt_disable() does, and if the checked arm still refuses on a simple-reconfig
+ * layout, WD2 is armed the way wdt_reboot() arms it, without the readback.
+ * 1: the checked arm took, 0: the unchecked WD2 arm was written, -1: no watchdog to arm.
+ */
+int wdt_arm_backstop(unsigned seconds)
+{
+    int path[8];
+    int node = adt_path_offset_trace(adt, "/arm-io/wdt", path);
+    u64 primary, primary_size, secondary, secondary_size, reconfig = 0;
+
+    if (seconds < 1 || seconds > 178 || node < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &primary, &primary_size) || (primary & 3))
+        return -1;
+    if (!adt_get_reg(adt, path, "reg", 2, &secondary, &secondary_size) && secondary_size == 4 &&
+        !(secondary & 3) && read32(secondary)) {
+        write32(secondary, 0);
+        sysop("dsb sy");
+    }
+    if (!wdt_arm_seconds(seconds))
+        return 1;
+    if (!wdt_has_simple_reconfig(node, path, primary_size, &reconfig))
+        return -1;
+    wdt_arm_wd2(primary, reconfig, seconds * 24000000u);
+    wdt_set_addrs(primary, reconfig);
+    wdt_boot_armed = false;
+    return 0;
 }
 
 /*

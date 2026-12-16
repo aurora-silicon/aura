@@ -1567,6 +1567,10 @@ static void hv_t8103_prepare_board(bool standalone)
 #define SMC_MBSE_OFFW 0x6f666677U /* offw */
 #define SMC_MBSE_OFF1 0x6f666631U /* off1 */
 #define SMC_MBSE_REST 0x72657374U /* rest */
+#define SMC_MBSE_PHRA 0x70687261U /* phra */
+
+/* Every step of a restart (2 s SMC waits, the NVMe close) fits in this, or the watchdog resets. */
+#define HV_WINDOWS_RESTART_BACKSTOP_S 20
 
 static void hv_windows_standalone_power_off(void)
 {
@@ -1599,19 +1603,46 @@ static void hv_windows_standalone_power_off(void)
     }
     printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
     pmu_prepare_shutdown(false);
-    smc_shutdown(smc);
+    /* The SMC must stay awake for the reset that follows, see hv_windows_standalone_restart(). */
+    smc_detach(smc);
 }
 
-static void hv_windows_standalone_prepare_restart(void)
+/*
+ * PSCI SYSTEM_RESET, in the order of Linux's macsmc-reboot and apple_wdt: MBSE = rest, the PMU
+ * flags, then, with the disk closed, MBSE = phra, which makes the SMC restart the Mac; the
+ * watchdog (flush_and_reboot()) only if it does not. The SMC's RTKit session is never shut down on
+ * this path: on the simple-reconfig machines the watchdog's bark goes through the SMC, and one
+ * put to sleep first left the Mac neither running nor restarted, with a black panel (J815).
+ *
+ * Windows has closed its disks before this call, so from the first line a watchdog bounds the
+ * rest, and a fault here goes on to the reset instead of parking.
+ */
+static void hv_windows_standalone_restart(void)
 {
-    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart. */
+    int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
+    reboot_set_guest_restart();
+    pmu_set_win_note(PMU_WIN_RESET);
+    printf("HV: standalone restart: watchdog %s\n",
+           armed > 0 ? "armed" : armed == 0 ? "armed, not read back" : "not available");
+
     pmu_prepare_shutdown(false);
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (!smc)
+        printf("HV: standalone restart: SMC unavailable\n");
+    else if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+        printf("HV: standalone restart: MBSE = rest failed\n");
+
+    pmu_set_win_note(hv_ahci_nvme_reset_close() ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
+
     if (smc) {
-        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
-            printf("HV: standalone restart: MBSE = rest failed\n");
-        smc_shutdown(smc);
+        pmu_set_win_note(PMU_WIN_PHRA);
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
+            printf("HV: standalone restart: MBSE = phra failed\n");
+        else
+            mdelay(1000);
+        smc_detach(smc);
     }
+    pmu_set_win_note(PMU_WIN_WDT);
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
@@ -2077,13 +2108,14 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #ifdef ESP_STAGE2
     hv_logstrip_start();
 #endif
+    pmu_set_win_note(PMU_WIN_RUNNING);
     int ret = hv_start(mu_base, regs);
     if (ret == 2) {
 #ifdef ESP_STAGE2
         hv_logstrip_clean_exit();
 #endif
         printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
-        hv_windows_standalone_prepare_restart();
+        hv_windows_standalone_restart();
         flush_and_reboot();
         return ret;
     }
