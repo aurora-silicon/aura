@@ -1871,7 +1871,6 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             int idx;
         } pmp_fences[] = {
             {"/arm-io/pmp", 0},
-            {"/arm-io/pmp", 2},
             {"/arm-io/dart-pmp", 0},
         };
         for (size_t i = 0; i < ARRAY_SIZE(pmp_fences); i++) {
@@ -1885,6 +1884,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                        pmp_fences[i].idx, start, end);
                 hv_unmap(start, end - start);
             }
+        }
+        /* The SRAM is the region the ADT's iop-pmp-nub names (region-base/region-size). */
+        u64 sram = 0, sram_size = 0;
+        if (hv_pmp_t8142_sram(&sram, &sram_size)) {
+            u64 start = ALIGN_DOWN(sram, SZ_16K);
+            u64 end = ALIGN_UP(sram + sram_size, SZ_16K);
+            printf("HV: standalone fence-unmap PMP SRAM 0x%lx..0x%lx\n", start, end);
+            hv_unmap(start, end - start);
+        } else {
+            printf("HV: standalone T8142 PMP SRAM not named by the ADT; not fenced\n");
         }
     }
 

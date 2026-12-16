@@ -21,6 +21,9 @@ void hv_pmp_t8142_poll(void);
 /* Mailbox service from the guest WFI exit (off the big lock, 1 ms floor, one servicer). */
 void hv_pmp_t8142_idle_poll(void);
 void hv_pmp_t8142_report(void);
+/* The PMP SRAM as the ADT's iop-pmp-nub names it (region-base/size); false if not T8142 or absent.
+ */
+bool hv_pmp_t8142_sram(u64 *base, u64 *size);
 
 /*
  * Read-only status HVC for the guest's camera driver (AppleIsp), J804 ISP TLBI HVC style:
@@ -48,7 +51,8 @@ bool hv_pmp_t8142_status_hvc(u64 regs[4]);
  *        [31:16] messages during the start,
  *        [47:32] syslog lines, [63:48] unknown messages
  *   x2, x3 = 16 bytes of the last syslog line at chunk * 16 (NUL padded)
- *   chunk 0xFF instead: x2 = the PMP report status word (0x3803c0010) as EL2 last read it at poll
+ *   chunk 0xFF instead: x2 = the PMP report status word (/arm-io/pmgr reg[41] + 0x10, 0 if
+ * that reg is not the report page) as EL2 last read it at poll
  * time, x3 = [31:0] good reads, [47:32] faulting reads, [63:48] messages serviced after the start
  * loop
  */

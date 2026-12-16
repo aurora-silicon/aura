@@ -128,7 +128,14 @@ static const char *const pmp_nub_skip[] = {
 };
 
 static bool pmp_prepared;
+/*
+ * pmp_ready: the start completed (endpoint 0x20 started, no crash). Only this is reported as a
+ * running PMP: hv_pmp_t8142_running(), /chosen/aura,windows-pmp-v1 and the HVC running bits.
+ * pmp_service_active: EL2 services the mailbox from the tick and the WFI exit. Also set after a
+ * failed start while the ASC CPU still runs, so its mailbox keeps draining.
+ */
 static bool pmp_ready;
+static bool pmp_service_active;
 static asc_dev_t *pmp_asc;
 static u64 pmp_asc_cpu;
 static dart_dev_t *pmp_dart;
@@ -153,8 +160,18 @@ static u32 pmp_stage;
 static u32 pmp_boot_rx;
 static u32 pmp_started_seen;
 static char pmp_last_syslog[96];
-/* The PMP report status word as EL2 reads it (the guest's camera driver reads the same word). */
-#define PMP_REPORT_STATUS_PA 0x3803c0010UL
+/*
+ * The PMP report status word as EL2 reads it (the guest's camera driver reads the same word). It
+ * sits at +0x10 in the PMP report page (on T8132 Linux's DT names the same page, at the same
+ * address, apple,t8132-pmp-v2-report). The T8142 ADT lists that page as /arm-io/pmgr reg[41]
+ * (0x20000 bytes) on J704, J813 and J815. If that reg is missing or has another size, the tick
+ * skips the read.
+ */
+#define PMP_REPORT_PATH       "/arm-io/pmgr"
+#define PMP_REPORT_REG        41
+#define PMP_REPORT_REG_SIZE   0x20000UL
+#define PMP_REPORT_STATUS_OFF 0x10UL
+static u64 pmp_report_pa;
 static u64 pmp_report_word;
 /*
  * T8142's primary tick runs at 1 Hz (slow_primary_tick), far too slow for a PMP that waits on each
@@ -202,7 +219,7 @@ enum {
 static bool pmp_send(u32 ep, u64 msg0)
 {
     struct asc_message m = {.msg0 = msg0, .msg1 = ep};
-    u64 deadline = timeout_calculate(pmp_ready ? 2000 : 500000);
+    u64 deadline = timeout_calculate(pmp_service_active ? 2000 : 500000);
     while (!asc_can_send(pmp_asc)) {
         if (timeout_expired(deadline)) {
             pmp_send_fail++;
@@ -518,7 +535,7 @@ static void pmp_handle_msg(u32 ep, u64 msg)
         }
 
         case RTKIT_EP_CRASHLOG:
-            if (type == MSG_BUF_REQ && !pmp_ready) {
+            if (type == MSG_BUF_REQ && !pmp_service_active) {
                 pmp_buffer_request(ep, msg);
             } else {
                 if (!pmp_crashed)
@@ -591,7 +608,7 @@ static void pmp_service(int budget)
 /* From the guest's WFI exit, off the big lock (hv_exc.c). */
 void hv_pmp_t8142_idle_poll(void)
 {
-    if (!__atomic_load_n(&pmp_ready, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&pmp_service_active, __ATOMIC_ACQUIRE))
         return;
     u64 now = hv_host_counter();
     if (now < __atomic_load_n(&pmp_next_idle_poll, __ATOMIC_RELAXED))
@@ -609,18 +626,18 @@ void hv_pmp_t8142_idle_poll(void)
 
 void hv_pmp_t8142_poll(void)
 {
-    if (!pmp_ready)
+    if (!pmp_service_active)
         return;
     if (!__atomic_exchange_n(&pmp_busy, 1, __ATOMIC_ACQUIRE)) {
         pmp_service(16);
         __atomic_store_n(&pmp_busy, 0, __ATOMIC_RELEASE);
     }
     /* Diagnostics only: a fault here is skipped and counted, never fatal. */
-    if (pmp_report_faults < 4) {
+    if (pmp_report_pa && pmp_report_faults < 4) {
         enum exc_guard_t saved = exc_guard;
         int before = exc_count;
         exc_guard = GUARD_SKIP | GUARD_SILENT;
-        u64 w = read64(PMP_REPORT_STATUS_PA);
+        u64 w = read64(pmp_report_pa);
         exc_guard = saved;
         if (exc_count == before) {
             pmp_report_word = w;
@@ -672,13 +689,14 @@ bool hv_pmp_t8142_diag_hvc(u64 regs[4])
 void hv_pmp_t8142_report(void)
 {
     static u64 next;
-    if (!pmp_ready || (next && !timeout_expired(next)))
+    if (!pmp_service_active || (next && !timeout_expired(next)))
         return;
     next = timeout_calculate(60 * 1000000);
-    printf("HV: T8142 PMP: rx=%u ioregs=%u (adt %u, missing %u) unk=%u sendfail=%u pool=%lu KiB "
+    printf("HV: T8142 PMP: %s rx=%u ioregs=%u (adt %u, missing %u) unk=%u sendfail=%u pool=%lu KiB "
            "crashed=%d ctrl=0x%x\n",
-           pmp_poll_rx, pmp_ioreg_count, pmp_ioreg_hits, pmp_ioreg_misses, pmp_unk_count,
-           pmp_send_fail, pmp_pool_off >> 10, pmp_crashed, read32(pmp_asc_cpu + ASC_CPU_CONTROL));
+           pmp_ready ? "running" : "start failed, mailbox serviced", pmp_poll_rx, pmp_ioreg_count,
+           pmp_ioreg_hits, pmp_ioreg_misses, pmp_unk_count, pmp_send_fail, pmp_pool_off >> 10,
+           pmp_crashed, read32(pmp_asc_cpu + ASC_CPU_CONTROL));
 }
 
 static bool pmp_patch_bootargs(void)
@@ -768,10 +786,57 @@ static bool pmp_power(const char *path)
             (!(length % 4) && pmgr_adt_power_enable(path) >= 0 && pmgr_adt_is_powered(path) == 1));
 }
 
-static bool pmp_resources(u32 *sid, u64 *vm_base)
+/* The SRAM is the pmp reg the nub's region-base/region-size names. */
+static bool pmp_find_sram(u64 *base, u64 *size, bool verbose)
 {
     int path[8];
-    int pmp = adt_path_offset_trace(adt, PMP_PATH, path);
+    int nub = adt_path_offset(adt, PMP_NUB_PATH);
+    u64 rbase = 0, rsize = 0;
+    if (nub < 0 || adt_path_offset_trace(adt, PMP_PATH, path) < 0 ||
+        ADT_GETPROP(adt, nub, "region-base", &rbase) < 0 ||
+        ADT_GETPROP(adt, nub, "region-size", &rsize) < 0 || !rsize) {
+        if (verbose)
+            printf("HV: T8142 PMP: iop-pmp-nub has no 64-bit region-base/region-size\n");
+        return false;
+    }
+    for (int i = 0; i < 8; i++) {
+        u64 b, s;
+        if (adt_get_reg(adt, path, "reg", i, &b, &s) < 0)
+            break;
+        if (b == rbase && s == rsize) {
+            *base = b;
+            *size = s;
+            return true;
+        }
+    }
+    if (verbose)
+        printf("HV: T8142 PMP: no pmp reg matches region-base 0x%lx/0x%lx\n", rbase, rsize);
+    return false;
+}
+
+bool hv_pmp_t8142_sram(u64 *base, u64 *size)
+{
+    return chip_id == T8142 && pmp_find_sram(base, size, false);
+}
+
+/* The report page (see PMP_REPORT_PATH). Diagnostics only: a miss leaves pmp_report_pa 0. */
+static void pmp_find_report(void)
+{
+    int path[8];
+    u64 base = 0, size = 0;
+    if (adt_path_offset_trace(adt, PMP_REPORT_PATH, path) < 0 ||
+        adt_get_reg(adt, path, "reg", PMP_REPORT_REG, &base, &size) < 0 ||
+        size != PMP_REPORT_REG_SIZE || (base & (SZ_16K - 1))) {
+        printf("HV: T8142 PMP: %s reg[%d] is not the report page; status word not read\n",
+               PMP_REPORT_PATH, PMP_REPORT_REG);
+        return;
+    }
+    pmp_report_pa = base + PMP_REPORT_STATUS_OFF;
+}
+
+static bool pmp_resources(u32 *sid, u64 *vm_base)
+{
+    int pmp = adt_path_offset(adt, PMP_PATH);
     int dart = adt_path_offset(adt, PMP_DART_PATH);
     int mapper = adt_path_offset(adt, PMP_MAPPER);
     pmp_nub_node = adt_path_offset(adt, PMP_NUB_PATH);
@@ -794,24 +859,11 @@ static bool pmp_resources(u32 *sid, u64 *vm_base)
         printf("HV: T8142 PMP: dart-pmp vm-base unusable\n");
         return false;
     }
-    /* The SRAM is the pmp reg the nub's region-base/region-size names. */
-    u64 rbase = 0, rsize = 0;
-    if (ADT_GETPROP(adt, pmp_nub_node, "region-base", &rbase) < 0 ||
-        ADT_GETPROP(adt, pmp_nub_node, "region-size", &rsize) < 0) {
-        printf("HV: T8142 PMP: iop-pmp-nub has no 64-bit region-base/region-size\n");
+    if (!pmp_find_sram(&pmp_sram_base, &pmp_sram_size, true))
         return false;
-    }
-    for (int i = 0; i < 8; i++) {
-        u64 base, size;
-        if (adt_get_reg(adt, path, "reg", i, &base, &size) < 0)
-            break;
-        if (base == rbase && size == rsize) {
-            pmp_sram_base = base;
-            pmp_sram_size = size;
-        }
-    }
-    if (!pmp_sram_base || pmp_sram_size < PMP_BOOTARGS_SIZE + 4) {
-        printf("HV: T8142 PMP: no reg matches region-base 0x%lx/0x%lx\n", rbase, rsize);
+    if (pmp_sram_size < PMP_BOOTARGS_SIZE + 4) {
+        printf("HV: T8142 PMP: SRAM 0x%lx/0x%lx too small for the boot arguments\n", pmp_sram_base,
+               pmp_sram_size);
         return false;
     }
     return true;
@@ -830,6 +882,7 @@ int hv_pmp_t8142_prepare(void)
     u64 vm_base = 0;
     if (!pmp_resources(&sid, &vm_base))
         return -1;
+    pmp_find_report();
     pmp_stage = PMP_STAGE_POWER;
 
     int before = exc_count;
@@ -960,12 +1013,19 @@ int hv_pmp_t8142_prepare(void)
                read32(pmp_asc_cpu + ASC_CPU_CONTROL), read32(pmp_asc_cpu + ASC_CPU_STATUS));
         for (u32 i = 0; i < rx_cnt && i < 16; i++)
             printf("HV: T8142 PMP:   rx[%u] ep=0x%02x msg=0x%016lx\n", i, rx_eps[i], rx_msgs[i]);
-        /* Keep servicing a CPU that runs: a full mailbox would stall it either way. */
-        pmp_ready = asc_cpu_running(pmp_asc) && !pmp_crashed;
+        /*
+         * Keep servicing a CPU that runs: a full mailbox would stall it either way. It is still
+         * not a running PMP (pmp_ready stays false), so the guest is told there is none.
+         */
+        bool serviced = asc_cpu_running(pmp_asc) && !pmp_crashed;
+        __atomic_store_n(&pmp_service_active, serviced, __ATOMIC_RELEASE);
+        if (serviced)
+            printf("HV: T8142 PMP: ASC CPU still runs: mailbox serviced, PMP reported absent\n");
         return -1;
     }
 
     pmp_ready = true;
+    __atomic_store_n(&pmp_service_active, true, __ATOMIC_RELEASE);
     pmp_stage = PMP_STAGE_RUNNING;
     printf("HV: T8142 PMP: running (rx=%u, %u ioregs / %u from the ADT / %u missing, epbm=0x%lx, "
            "pool %lu KiB, ctrl=0x%x)\n",
