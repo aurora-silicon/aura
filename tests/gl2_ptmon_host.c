@@ -4075,17 +4075,24 @@ static void test_transactional_dt_publish_and_rollback(void)
 				    mpidrs, GL2_PT_MAX_CPUS, &n_cpus) == -1);
 	assert_fdt_fallback_intact(fdt, orig, orig_sz);
 
+	assert(gl2_pt_publish_dt_tx(fdt, fdt, (int)sizeof(fdt), mon_pa,
+				    aux_pa, aux_size, GL2_PT_MODE_REGS,
+				    mpidrs, GL2_PT_MAX_CPUS, &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, orig, orig_sz);
+
 	/* 4. Exhaustive FDT_ERR_NOSPACE sweep across every intermediate failure boundary */
 	bool saw_fail = false;
 	bool saw_pass = false;
 
-	for (int limit = (int)orig_sz; limit <= (int)orig_sz + 2048; limit += 16) {
+	for (int limit = (int)orig_sz; limit <= (int)orig_sz + 2048; limit++) {
 		memcpy(fdt, orig, orig_sz);
 		n_cpus = 0xdeadU;
 		int rc = gl2_pt_publish_dt_tx(fdt, scratch, limit, mon_pa,
 					      aux_pa, aux_size, GL2_PT_MODE_FULL,
 					      mpidrs, GL2_PT_MAX_CPUS, &n_cpus);
 		if (rc != 0) {
+			for (size_t i = 0; i < GL2_PT_MAX_CPUS; i++)
+				assert(mpidrs[i] == UINT64_C(0xaaaaaaaaaaaaaaaa));
 			saw_fail = true;
 			assert_fdt_fallback_intact(fdt, orig, orig_sz);
 			assert(n_cpus == 0xdeadU);

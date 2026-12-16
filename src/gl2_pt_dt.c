@@ -17,33 +17,11 @@
 #include "gl2_pt_dt.h"
 #include "libfdt/libfdt.h"
 
-static bool gl2_dt_format_hex_name(char *buf, size_t cap,
-				   const char *prefix, uint64_t val)
-{
-	static const char hex[] = "0123456789abcdef";
-	size_t plen = 0;
-
-	while (prefix[plen] != '\0')
-		plen++;
-
-	char digits[16];
-	size_t ndigits = 0;
-
-	do {
-		digits[ndigits++] = hex[val & 0xFULL];
-		val >>= 4;
-	} while (val != 0);
-
-	if (plen + ndigits + 1U > cap)
-		return false;
-
-	for (size_t i = 0; i < plen; i++)
-		buf[i] = prefix[i];
-	for (size_t i = 0; i < ndigits; i++)
-		buf[plen + i] = digits[ndigits - 1U - i];
-	buf[plen + ndigits] = '\0';
-	return true;
-}
+#ifdef GL2_PT_HOST
+#include <stdio.h>
+#else
+#include "utils.h"
+#endif
 
 static bool gl2_dt_read_u64_prop(const void *fdt, int node, const char *prop,
 				 uint64_t *out)
@@ -75,7 +53,7 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 			 uint32_t mode, uint64_t *dt_mpidrs_out,
 			 size_t max_cpus, size_t *n_dt_cpus_out)
 {
-	if (!fdt || !scratch || fdt_bufsize <= 0 ||
+	if (!fdt || !scratch || fdt == scratch || fdt_bufsize <= 0 ||
 	    !dt_mpidrs_out || !n_dt_cpus_out || max_cpus == 0 ||
 	    (mode != GL2_PT_MODE_REGS && mode != GL2_PT_MODE_FULL))
 		return -1;
@@ -98,10 +76,7 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 
 	char mon_name[64];
 
-	if (!gl2_dt_format_hex_name(mon_name, sizeof(mon_name),
-				    "aura-gl2-ftpm@", mon_pa))
-		return -1;
-
+	snprintf(mon_name, sizeof(mon_name), "aura-gl2-ftpm@%lx", (unsigned long)mon_pa);
 	int mon_rnode = fdt_subnode_offset(scratch, resv, mon_name);
 
 	if (mon_rnode < 0)
@@ -118,12 +93,9 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 	bool regs_only = (mode == GL2_PT_MODE_REGS);
 	char aux_name[64];
 
-	if (!gl2_dt_format_hex_name(aux_name, sizeof(aux_name),
-				    regs_only ? "aurora-gl2-ptmon-ttbr0@"
-					      : "aurora-gl2-ptmon-ft@",
-				    aux_pa))
-		return -1;
-
+	snprintf(aux_name, sizeof(aux_name), "%s@%lx",
+		 regs_only ? "aurora-gl2-ptmon-ttbr0" : "aurora-gl2-ptmon-ft",
+		 (unsigned long)aux_pa);
 	int aux_rnode = fdt_subnode_offset(scratch, resv, aux_name);
 
 	if (aux_rnode < 0)
@@ -190,7 +162,9 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 
 			if (!cname || strncmp(cname, "cpu@", 4) != 0)
 				continue;
-			fdt_delprop(scratch, cnode, "cpu-release-addr");
+			int rc = fdt_delprop(scratch, cnode, "cpu-release-addr");
+			if (rc && rc != -FDT_ERR_NOTFOUND)
+				return -1;
 			const char *status = fdt_getprop(scratch, cnode, "status", NULL);
 
 			if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
@@ -206,6 +180,8 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 					       "aurora,gl2-ptmon"))
 				return -1;
 		}
+		if (cnode != -FDT_ERR_NOTFOUND)
+			return -1;
 	}
 	if (n_dt_cpus == 0)
 		return -1;
@@ -213,7 +189,9 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 	int chosen = fdt_path_offset(scratch, "/chosen");
 
 	if (chosen >= 0) {
-		fdt_delprop(scratch, chosen, "aurora,s2r-mailbox");
+		int rc = fdt_delprop(scratch, chosen, "aurora,s2r-mailbox");
+		if (rc && rc != -FDT_ERR_NOTFOUND)
+			return -1;
 		if (fdt_setprop_string(scratch, chosen, "aurora,s2r-method",
 				       "aurora,gl2-ptmon"))
 			return -1;
@@ -227,7 +205,7 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 	if (new_total == 0 || new_total > (uint32_t)fdt_bufsize)
 		return -1;
 
-	/* Commit atomically after the final failure point */
+	/* No fallible operations after this point. */
 	memcpy(fdt, scratch, new_total);
 	for (size_t i = 0; i < n_dt_cpus; i++)
 		dt_mpidrs_out[i] = dt_mpidrs[i];

@@ -706,6 +706,12 @@ check** (no chip-name table):
     region (`gl2_ptmon_wipe_code()`), logs the reason, decompresses the vital
     fTPM-only blob into `CODE`, leaves `/firmware/gl2-ptmon` unadvertised, and
     records a fallback event in PCR 0.
+  * **Device-tree handoff.** The loader starts from the packed fTPM-only tree.
+    It stages the auxiliary reservation, monitor node, CPU enable methods and
+    sleep handoff together in temporary space. Only a successful final pack
+    commits those changes and the CPU map. A failed initialization preserves
+    the original CPU release addresses and sleep mailbox, and PCR 1 measures
+    that same fTPM-only tree.
   * **Relocation and appended payloads:** Both `start.S` relocation paths copy
     the full non-vital file range (`[_base, _end)` for the staged `run_base`
     path on M4/M5 and `[_base, _file_end)` for `stage2_relocates`), and

@@ -9,7 +9,7 @@
  * Transactionally publish the GL2 page-table monitor device-tree nodes and
  * CPU/S2R handoff properties into @fdt.
  *
- * All FDT mutations are staged into caller-supplied @scratch (at least
+ * All FDT mutations are staged into a separate, non-overlapping @scratch buffer (at least
  * @fdt_bufsize bytes) and packed before copying back into @fdt. On any failure
  * (invalid FDT, missing /reserved-memory or aura-gl2-ftpm node, missing CPU
  * reg property, zero enabled CPUs, out of FDT buffer space, or pack failure),

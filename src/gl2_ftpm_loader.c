@@ -17,7 +17,6 @@
 #include "gl2_pt_core.h"
 #include "gl2_pt_dt.h"
 #include "gl2_ptmon_select.h"
-#include "malloc.h"
 #include "../build/gl2_ptmon_blob_hash.h"
 #endif
 
@@ -693,21 +692,23 @@ static void gl2_pt_mark_range_clamped(struct gl2_pt_state *pt, u64 pa, u64 size)
 }
 
 static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
-			     u64 aux_pa, u64 aux_size, u32 mode)
+			     u64 aux_pa, u64 aux_size, u32 mode, u64 usable_end)
 {
-	if (!fdt || fdt_bufsize <= 0)
+	/*
+	 * Aura's malloc panics on exhaustion. Borrow the unused heap tail
+	 * after the page-aligned tables instead. gl2_pt_publish_dt_tx() and
+	 * libfdt allocate nothing and retain no references to this buffer.
+	 */
+	u64 start = heapblock_high_water();
+	if (fdt_bufsize <= 0 || start >= usable_end || (u64)fdt_bufsize > usable_end - start)
 		return -1;
 
-	void *scratch = malloc((size_t)fdt_bufsize);
-	if (!scratch)
-		return -1;
-
+	void *scratch = heapblock_alloc(0);
 	u64 dt_mpidrs[GL2_PT_MAX_CPUS];
 	size_t n_dt_cpus = 0;
 	int rc = gl2_pt_publish_dt_tx(fdt, scratch, fdt_bufsize, mon_pa,
 				      aux_pa, aux_size, mode,
 				      dt_mpidrs, GL2_PT_MAX_CPUS, &n_dt_cpus);
-	free(scratch);
 	if (rc != 0)
 		return -1;
 
@@ -849,7 +850,8 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	pt->phys_map_va_base = (uintptr_t)GL2_PT_MON_PHYS_VA_BASE;
 	gl2_pt_diag_init(diag, abi_mode);
 
-	if (gl2_pt_publish_dt(fdt, fdt_bufsize, carveout_pa, aux_pa, total_size, abi_mode)) {
+	if (gl2_pt_publish_dt(fdt, fdt_bufsize, carveout_pa, aux_pa, total_size, abi_mode,
+			      usable_end)) {
 		printf("GL2-PTMon: DT publish failed\n");
 		goto fail;
 	}
