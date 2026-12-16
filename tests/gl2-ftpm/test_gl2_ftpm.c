@@ -39,10 +39,17 @@ static uint8_t carveout[GL2_FTPM_TOTAL_SIZE] __attribute__((aligned(16384)));
 #define MOCK_DRAM_PAGES		64U
 static uint8_t mock_dram[MOCK_DRAM_PAGES * GL2_FTPM_PAGE_SIZE] __attribute__((aligned(16384)));
 
+#define MOCK_DART_MMIO_PA	0x500300000ULL
+#define MOCK_SART_MMIO_PA	0x2bc000000ULL
+static uint8_t mock_dart_mmio[GL2_FTPM_PAGE_SIZE] __attribute__((aligned(16384)));
+static uint8_t mock_sart_mmio[GL2_FTPM_PAGE_SIZE] __attribute__((aligned(16384)));
+
 static int mock_va_to_pa(uint64_t va, int want_write, uint64_t *pa_out)
 {
 	uintptr_t cbase = (uintptr_t)carveout;
 	uintptr_t mbase = (uintptr_t)mock_dram;
+	uintptr_t dbase = (uintptr_t)mock_dart_mmio;
+	uintptr_t sbase = (uintptr_t)mock_sart_mmio;
 
 	(void)want_write;
 	if (va >= cbase && va < cbase + sizeof(carveout)) {
@@ -51,6 +58,14 @@ static int mock_va_to_pa(uint64_t va, int want_write, uint64_t *pa_out)
 	}
 	if (va >= mbase && va < mbase + sizeof(mock_dram)) {
 		*pa_out = MOCK_DRAM_BASE + (va - mbase);
+		return 0;
+	}
+	if (va >= dbase && va < dbase + sizeof(mock_dart_mmio)) {
+		*pa_out = MOCK_DART_MMIO_PA + (va - dbase);
+		return 0;
+	}
+	if (va >= sbase && va < sbase + sizeof(mock_sart_mmio)) {
+		*pa_out = MOCK_SART_MMIO_PA + (va - sbase);
 		return 0;
 	}
 	return -14;
@@ -87,8 +102,11 @@ static void init_test_env(struct gl2_ftpm_state **st_out,
 
 	/* Initialize Open-PPL DRAM & carveout ownership map */
 	memset(mock_dram, 0, sizeof(mock_dram));
+	memset(mock_dart_mmio, 0, sizeof(mock_dart_mmio));
+	memset(mock_sart_mmio, 0, sizeof(mock_sart_mmio));
 	memset(gl2_ppl_host_wrc_buf, 0, sizeof(gl2_ppl_host_wrc_buf));
 	memset(gl2_ppl_host_tbl_buf, 0, sizeof(gl2_ppl_host_tbl_buf));
+	memset(gl2_ppl_host_l2_wrc_buf, 0, sizeof(gl2_ppl_host_l2_wrc_buf));
 	gl2_ppl_host_va_to_pa_fn = mock_va_to_pa;
 	st->ppl.dram_base = MOCK_DRAM_BASE;
 	st->ppl.dram_size = 0x2000000ULL; /* 32 MiB covering mock_dram + carveout */
@@ -172,8 +190,9 @@ int main(int argc, char **argv)
 
 	/* 1. PING + INFO + bad slot check */
 	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, 1, NULL) == GL2_FTPM_PING_MAGIC);
+	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, GL2_FTPM_MAX_CPUS, NULL) == GL2_FTPM_PING_MAGIC);
 	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, 0, NULL) == -22);
-	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, 33, NULL) == -22);
+	assert(call_gl2(GL2_FTPM_OP_PING, 0, 0, 0, GL2_FTPM_MAX_CPUS + 1U, NULL) == -22);
 
 	/* 2. TPM2_SelfTest (includes SHA-256 + P-256 ECDSA KAT) */
 	uint8_t cmd_selftest[11] = {
@@ -1071,19 +1090,21 @@ int main(int argc, char **argv)
 		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, dart_pa, 0x4000ULL, 0, 1, NULL) == -1);
 		assert(call_gl2(GL2_PPL_OP_DMA_CHECK_PA, dart_pa + 0x1c000ULL, 0x4000ULL, 0, 1, NULL) == -1);
 		/* DMA_GUARD MMIO: kernel device RW (slot 3) allowed; EL0 user / exec refused */
+		uint64_t dv1 = dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
+			       GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE;
+		uint64_t dv2 = dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
+			       GL2_PTE_USER | GL2_PTE_PXN | GL2_PTE_UXN;
+		uint64_t dv3 = dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_UXN;
 		assert(gl2_ppl_validate_desc((uintptr_t)carveout, st, GL2_PPL_TYPE_PT_L3,
-					     dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
-					     GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE, 3) == 0);
+					     &dv1, 3) == 0);
 		assert(gl2_ppl_validate_desc((uintptr_t)carveout, st, GL2_PPL_TYPE_PT_L3,
-					     dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
-					     GL2_PTE_USER | GL2_PTE_PXN | GL2_PTE_UXN, 3) == -1);
+					     &dv2, 3) == -1);
 		assert(gl2_ppl_validate_desc((uintptr_t)carveout, st, GL2_PPL_TYPE_PT_L3,
-					     dart_pa | GL2_PTE_VALID | GL2_PTE_TABLE |
-					     GL2_PTE_UXN, 3) == -1); /* slot 2 = K:RX */
+					     &dv3, 3) == -1); /* slot 2 = K:RX */
 
-		/* LOAD_STAGE2 + WRITE_HCRX: allow normal DRAM / zero vttbr, refuse carveout & MMIO */
+		/* LOAD_STAGE2 + WRITE_HCRX: allow zero vttbr, refuse NORMAL under enforcing, carveout & MMIO */
 		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, 0ULL, 0, 1, NULL) == 0);
-		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, normal_pa0, 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, normal_pa0, 0, 1, NULL) == -1);
 		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL,
 				st->ppl.carveout_pa + GL2_FTPM_STATE_OFF, 0, 1, NULL) == -1);
 		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, dart_pa, 0, 1, NULL) == -1);
@@ -1170,22 +1191,171 @@ int main(int argc, char **argv)
 		/* Move victim check via clean L2 block covering [0x102000000, 0x104000000) */
 		uint64_t b2_pa = MOCK_DRAM_BASE + 0x2000000ULL;
 		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[0], b2_pa | blk3, 2, 1, NULL) == 0);
-		assert(st->ppl.l2_wrc[(b2_pa - MOCK_DRAM_BASE) >> 25] == 1U);
+		assert(gl2_ppl_host_l2_wrc_buf[(b2_pa - MOCK_DRAM_BASE) >> 25] == 1U);
 		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l2[0], 0ULL, 2, 1, NULL) == 0);
-		assert(st->ppl.l2_wrc[(b2_pa - MOCK_DRAM_BASE) >> 25] == 0U);
+		assert(gl2_ppl_host_l2_wrc_buf[(b2_pa - MOCK_DRAM_BASE) >> 25] == 0U);
 
 		/* Direct L2/L1 block-nonzero gate on PT_PROMOTE */
-		st->ppl.l2_wrc[34 >> 11] = 1U;
+		gl2_ppl_host_l2_wrc_buf[34 >> 11] = 1U;
 		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
 				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
-		st->ppl.l2_wrc[34 >> 11] = 0U;
+		gl2_ppl_host_l2_wrc_buf[34 >> 11] = 0U;
 		st->ppl.l1_wrc[34 >> 22] = 1U;
 		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
 				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
 		st->ppl.l1_wrc[34 >> 22] = 0U;
 
-		/* Contiguous base + GL2_PPL_TABLE_OFF (PPL_TABLE + PPL_WRC) & meta_pa PRIVATE guards */
-		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x20000U);
+		/*
+		 * Parallel PT_L3_USER fast path (read_lock + lock-free WRC):
+		 *  - Promote page 35 as PT_L3_USER
+		 *  - User writable leaf (PTE_USER | Slot 7) & EL0 exec-only (Slot 9) succeed
+		 *  - Kernel-only writable (Slot 3 without PTE_USER) is refused
+		 *  - Failed CMPXCHG on PT_L3_USER does not leak WRC
+		 */
+		uint64_t *pt_l3_user = (uint64_t *)(mock_dram + 40U * GL2_FTPM_PAGE_SIZE);
+		uint64_t pa_u3 = MOCK_DRAM_BASE + 40U * GL2_FTPM_PAGE_SIZE;
+		uint64_t user_rw = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_USER |
+				   GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE;
+		uint64_t user_xo = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_PTE_RDONLY | GL2_PTE_PXN;
+
+		lin_l3[5] = pa_u3 | slot3;
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)pt_l3_user, (uintptr_t)&lin_l3[5],
+				GL2_PPL_TYPE_PT_L3_USER, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3_user[0],
+				pa_vic | slot3, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3_user[0],
+				pa_vic | user_xo, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3_user[0],
+				pa_vic | user_rw, 3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		assert(call_gl2(GL2_PPL_OP_CMPXCHG_PTE, (uintptr_t)&pt_l3_user[1],
+				0x1234ULL, pa_vic | user_rw, 1, &prev) == 0);
+		assert(prev == 0ULL);
+		assert(call_gl2(GL2_PPL_OP_XCHG_PTE, (uintptr_t)&pt_l3_user[0],
+				0ULL, 0, 1, &prev) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)pt_l3_user, (uintptr_t)&lin_l3[5],
+				0, 1, NULL) == 0);
+
+		/*
+		 * KVM Stage-2 PT protection (GL2_PPL_TYPE_S2_PT):
+		 *  - LOAD_STAGE2 under enforcing refuses NORMAL page, accepts S2_PT
+		 *  - WRITE_S2_PTE / CMPXCHG_S2_PTE refuse carveout, PT_*, and MMIO
+		 *  - Stage-2 writable leaf blocks host PT_PROMOTE via WRC
+		 *  - S2_PT_DEMOTE clears live entries, decrements WRC, restores Slot 3
+		 */
+		uint64_t *s2_pgd = (uint64_t *)(mock_dram + 41U * GL2_FTPM_PAGE_SIZE);
+		uint64_t *s2_l3 = (uint64_t *)(mock_dram + 42U * GL2_FTPM_PAGE_SIZE);
+		uint64_t pa_s2_pgd = MOCK_DRAM_BASE + 41U * GL2_FTPM_PAGE_SIZE;
+		uint64_t pa_s2_l3 = MOCK_DRAM_BASE + 42U * GL2_FTPM_PAGE_SIZE;
+		uint64_t s2_leaf_rw = GL2_PTE_VALID | GL2_PTE_TABLE | GL2_S2PTE_WRITABLE;
+		uint64_t s2_table = GL2_PTE_VALID | GL2_PTE_TABLE;
+
+		lin_l3[6] = pa_s2_pgd | slot3;
+		lin_l3[7] = pa_s2_l3 | slot3;
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, pa_s2_pgd, 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)s2_pgd, (uintptr_t)&lin_l3[6],
+				GL2_PPL_TYPE_S2_PT, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)s2_l3, (uintptr_t)&lin_l3[7],
+				GL2_PPL_TYPE_S2_PT, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL, pa_s2_pgd, 0, 1, NULL) == 0);
+		/* Stage-1 PTE op must not write into S2_PT */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&s2_l3[0],
+				pa_vic | slot3, 3, 1, NULL) == -1);
+		/* Stage-2 table -> S2_PT succeeds; -> NORMAL or Stage-1 PT refused */
+		assert(call_gl2(GL2_PPL_OP_WRITE_S2_PTE, (uintptr_t)&s2_pgd[0],
+				pa_s2_l3 | s2_table, 2, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_WRITE_S2_PTE, (uintptr_t)&s2_pgd[1],
+				pa_vic | s2_table, 2, 1, NULL) == -1);
+		/* Stage-2 leaf -> carveout / Stage-1 PT refused; -> NORMAL succeeds */
+		assert(call_gl2(GL2_PPL_OP_WRITE_S2_PTE, (uintptr_t)&s2_l3[0],
+				st->ppl.carveout_pa | s2_leaf_rw, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_WRITE_S2_PTE, (uintptr_t)&s2_l3[0],
+				pa_pt3 | s2_leaf_rw, 3, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_CMPXCHG_S2_PTE, ((uintptr_t)&s2_l3[0]) | 3ULL,
+				0ULL, pa_vic | s2_leaf_rw, 1, &prev) == 0);
+		assert(prev == 0ULL && s2_l3[0] == (pa_vic | s2_leaf_rw));
+		/* Guest-writable page cannot be promoted to host PT */
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == -16);
+		/* S2_PT_DEMOTE clears live leaf, releases WRC, restores Slot 3 */
+		assert(call_gl2(GL2_PPL_OP_S2_PT_DEMOTE, (uintptr_t)s2_l3, (uintptr_t)&lin_l3[7],
+				3, 1, NULL) == 0);
+		assert(s2_l3[0] == 0ULL);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[7]) == 3U);
+		assert(call_gl2(GL2_PPL_OP_S2_PT_DEMOTE, (uintptr_t)s2_pgd, (uintptr_t)&lin_l3[6],
+				2, 1, NULL) == 0);
+		/* Victim is now clean and promotable again */
+		assert(call_gl2(GL2_PPL_OP_PT_PROMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				GL2_PPL_TYPE_PT_L3, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_PT_DEMOTE, (uintptr_t)victim, (uintptr_t)&lin_l3[4],
+				0, 1, NULL) == 0);
+
+		/*
+		 * Hardware DART & SART MMIO Slot-8 lockdown & GL2_PPL_OP_MMIO_WRITE32:
+		 *  - Register T8110 DART & SARTv3 with GL2_PPL_MMIO_FLAG_GL2_MEDIATED
+		 *  - Post-enforcing L3 Slot-3 write to mediated MMIO auto-downgrades to Slot 8
+		 *  - LOCK_MMIO_VA converts existing Slot-3 DART/SART mapping to Slot 8
+		 *  - DART T8110: bypass TCR refused; carveout TTBR refused; normal TTBR passes
+		 *  - SARTv3: carveout PADDR refused; size overlapping carveout refused; clean passes
+		 */
+		uint32_t dart_flags = GL2_PPL_MMIO_FLAG_DMA_GUARD |
+				      GL2_PPL_MMIO_FLAG_GL2_MEDIATED |
+				      GL2_PPL_MMIO_FLAG_DART_T8110;
+		uint32_t sart_flags = GL2_PPL_MMIO_FLAG_DMA_GUARD |
+				      GL2_PPL_MMIO_FLAG_GL2_MEDIATED;
+
+		assert(call_gl2(GL2_PPL_OP_REGISTER_MMIO, MOCK_DART_MMIO_PA, GL2_FTPM_PAGE_SIZE,
+				GL2_PPL_MMIO_KIND_DART | ((uint64_t)dart_flags << 16), 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_REGISTER_MMIO, MOCK_SART_MMIO_PA, GL2_FTPM_PAGE_SIZE,
+				GL2_PPL_MMIO_KIND_SART | ((uint64_t)sart_flags << 16), 1, NULL) == 0);
+
+		/* Auto Slot-8 downgrade when mapping mediated MMIO under enforcing */
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[7],
+				MOCK_DART_MMIO_PA | slot3, 3, 1, NULL) == 0);
+		assert(gl2_ppl_pte_sprr_slot(pt_l3[7]) == 8U);
+		assert(call_gl2(GL2_PPL_OP_WRITE_PTE, (uintptr_t)&pt_l3[7], 0ULL, 3, 1, NULL) == 0);
+
+		/* LOCK_MMIO_VA on existing pre-enforcing Slot-3 mappings */
+		lin_l3[8] = MOCK_DART_MMIO_PA | slot3;
+		lin_l3[9] = MOCK_SART_MMIO_PA | slot3;
+		assert(call_gl2(GL2_PPL_OP_LOCK_MMIO_VA, (uintptr_t)mock_dart_mmio,
+				(uintptr_t)&lin_l3[8], 0, 1, NULL) == 0);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[8]) == 8U);
+		assert(call_gl2(GL2_PPL_OP_LOCK_MMIO_VA, (uintptr_t)mock_sart_mmio,
+				(uintptr_t)&lin_l3[9], 0, 1, NULL) == 0);
+		assert(gl2_ppl_pte_sprr_slot(lin_l3[9]) == 8U);
+
+		/* T8110 DART mediated writes */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_dart_mmio + 0x1000),
+				0x1U, 0, 1, NULL) == 0); /* TRANSLATE_ENABLE OK */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_dart_mmio + 0x1000),
+				0x2U, 0, 1, NULL) == -1); /* BYPASS_DART refused */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_dart_mmio + 0x1400),
+				(uint32_t)(((st->ppl.carveout_pa >> 14) << 2) | 1U),
+				0, 1, NULL) == -1); /* Carveout TTBR refused */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_dart_mmio + 0x1400),
+				(uint32_t)(((pa_vic >> 14) << 2) | 1U),
+				0, 1, NULL) == 0); /* Normal DRAM TTBR allowed */
+
+		/* SARTv3 mediated writes */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_sart_mmio + 0x40),
+				(uint32_t)(st->ppl.carveout_pa >> 12), 0, 1, NULL) == -1);
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_sart_mmio + 0x40),
+				(uint32_t)(pa_vic >> 12), 0, 1, NULL) == 0);
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_sart_mmio + 0x80),
+				(uint32_t)(0x2000000ULL >> 12), 0, 1, NULL) == -1); /* Overlaps carveout */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)(mock_sart_mmio + 0x80),
+				(uint32_t)(GL2_FTPM_PAGE_SIZE >> 12), 0, 1, NULL) == 0); /* Clean 16 KiB */
+		/* Non-MMIO VA rejected by MMIO_WRITE32 */
+		assert(call_gl2(GL2_PPL_OP_MMIO_WRITE32, (uintptr_t)victim, 0x42U, 0, 1, NULL) == -1);
+
+		/* Contiguous base + GL2_PPL_TABLE_OFF (PPL_TABLE + PPL_WRC + PPL_L2_WRC) & meta_pa PRIVATE guards */
+		uint8_t *big = calloc(1, GL2_FTPM_TOTAL_SIZE + 0x24000U);
 		assert(big != NULL);
 		memcpy(big, carveout, GL2_FTPM_TOTAL_SIZE);
 		struct gl2_ftpm_state *bst = (struct gl2_ftpm_state *)(big + GL2_FTPM_STATE_OFF);
@@ -1194,13 +1364,15 @@ int main(int argc, char **argv)
 		bst->ppl.tbl_size = 0x10000U;
 		bst->ppl.wrc_off = GL2_PPL_TABLE_OFF + 0x10000U;
 		bst->ppl.wrc_size = 0x10000U;
-		bst->ppl.meta_size = 0x20000U;
+		bst->ppl.l2_wrc_off = GL2_PPL_TABLE_OFF + 0x20000U;
+		bst->ppl.l2_wrc_size = 0x4000U;
+		bst->ppl.meta_size = 0x24000U;
 		memcpy(big + GL2_PPL_TABLE_OFF, gl2_ppl_host_tbl_buf, sizeof(gl2_ppl_host_tbl_buf));
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, meta_pa, 0, 0, 1, NULL) ==
 		       GL2_PPL_TYPE_PRIVATE);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_QUERY_PA, meta_pa + 0x10000ULL,
 					 0, 0, 1, NULL) == GL2_PPL_TYPE_PRIVATE);
-		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, meta_pa, 0x20000ULL,
+		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_DMA_CHECK_PA, meta_pa, 0x24000ULL,
 					 0, 1, NULL) == -1);
 		assert(gl2_ftpm_dispatch((uintptr_t)big, GL2_PPL_OP_LOAD_STAGE2, 0x80023558ULL,
 					 meta_pa, 0, 1, NULL) == -1);

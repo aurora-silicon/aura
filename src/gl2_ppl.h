@@ -32,6 +32,8 @@
 #define GL2_L1_BLOCK_SIZE	0x1000000000ULL       /* 64 GiB L1 block (16 KiB granule) */
 #define GL2_L1_BLOCK_MASK	(~(GL2_L1_BLOCK_SIZE - 1ULL))
 
+#define GL2_S2PTE_WRITABLE	(1ULL << 7)           /* Stage-2 S2AP[1] (guest write) */
+
 #define GL2_HCR_E2H		(1ULL << 34)
 #define GL2_GXF_CONFIG_VALID	0x7fULL
 #define GL2_VMSA_LOCK_VALID	0x800000000000001fULL
@@ -63,11 +65,30 @@ static int (*gl2_ppl_host_va_to_pa_fn)(uint64_t va, int want_write, uint64_t *pa
 static uint16_t gl2_ppl_host_wrc_buf[65536];
 /* Fallback 4-bit type table when a host harness keeps tbl_size == 0 (covers 1 GiB). */
 static uint8_t gl2_ppl_host_tbl_buf[32768];
+/* Fallback L2 block WRC buffer when a host harness keeps l2_wrc_size == 0. */
+static uint16_t gl2_ppl_host_l2_wrc_buf[GL2_PPL_L2_WRC_COUNT];
 #endif
 
 static inline int gl2_ppl_type_is_pt(uint8_t t)
 {
-	return t >= GL2_PPL_TYPE_PT_L0 && t <= GL2_PPL_TYPE_PT_L3;
+	return t >= GL2_PPL_TYPE_PT_L0 && t <= GL2_PPL_TYPE_PT_L3_USER;
+}
+
+static inline int gl2_ppl_type_is_pt_l3(uint8_t t)
+{
+	return t == GL2_PPL_TYPE_PT_L3_KERN || t == GL2_PPL_TYPE_PT_L3_USER;
+}
+
+static inline int gl2_ppl_type_is_any_pt(uint8_t t)
+{
+	return gl2_ppl_type_is_pt(t) || t == GL2_PPL_TYPE_S2_PT;
+}
+
+static inline uint32_t gl2_ppl_pt_level(uint8_t t)
+{
+	if (t == GL2_PPL_TYPE_PT_L3_USER)
+		return 3U;
+	return (uint32_t)(t - GL2_PPL_TYPE_PT_L0);
 }
 
 static inline uint32_t gl2_ppl_pte_sprr_slot(uint64_t pte)
@@ -270,6 +291,18 @@ static inline void gl2_ppl_tlbi_all(void)
 	asm volatile(
 		"dsb ishst\n"
 		"tlbi vmalle1is\n"
+		"dsb ish\n"
+		"isb\n"
+		::: "memory");
+#endif
+}
+
+static inline void gl2_ppl_tlbi_s12_all(void)
+{
+#ifndef GL2_FTPM_HOST_TEST
+	asm volatile(
+		"dsb ishst\n"
+		"tlbi vmalls12e1is\n"
 		"dsb ish\n"
 		"isb\n"
 		::: "memory");
@@ -484,6 +517,31 @@ static inline void gl2_ppl_l3_wrc_set_raw(uintptr_t base,
 		*slot = raw;
 }
 
+static inline uint16_t *gl2_ppl_l2_wrc_ptr(uintptr_t base,
+					   const struct gl2_ftpm_state *st,
+					   uint32_t *len_out)
+{
+	if (st->ppl.l2_wrc_size >= sizeof(uint16_t) &&
+	    st->ppl.meta_size >= st->ppl.l2_wrc_size &&
+	    st->ppl.l2_wrc_off >= GL2_PPL_TABLE_OFF &&
+	    st->ppl.l2_wrc_off - GL2_PPL_TABLE_OFF <= st->ppl.meta_size - st->ppl.l2_wrc_size) {
+		uint64_t n = st->ppl.l2_wrc_size / sizeof(uint16_t);
+
+		if (n > GL2_PPL_L2_WRC_COUNT)
+			n = GL2_PPL_L2_WRC_COUNT;
+		*len_out = (uint32_t)n;
+		return (uint16_t *)(uintptr_t)(base + st->ppl.l2_wrc_off);
+	}
+#ifdef GL2_FTPM_HOST_TEST
+	if (st->ppl.l2_wrc_size == 0ULL) {
+		*len_out = GL2_PPL_L2_WRC_COUNT;
+		return gl2_ppl_host_l2_wrc_buf;
+	}
+#endif
+	*len_out = 0U;
+	return NULL;
+}
+
 static inline void gl2_ppl_l3_wrc_inc(uintptr_t base,
 				      const struct gl2_ftpm_state *st,
 				      uint64_t pa)
@@ -496,6 +554,7 @@ static inline void gl2_ppl_l3_wrc_inc(uintptr_t base,
 
 	if (!slot)
 		return;
+#ifdef GL2_FTPM_HOST_TEST
 	uint16_t raw = *slot;
 
 	if (raw == GL2_PPL_WRC_SAT)
@@ -506,6 +565,33 @@ static inline void gl2_ppl_l3_wrc_inc(uintptr_t base,
 		*slot = GL2_PPL_WRC_SAT;
 	else
 		*slot = (uint16_t)(raw + 1U);
+#else
+	volatile uint16_t *p = slot;
+	uint32_t raw, next, status;
+
+	asm volatile(
+		"1: ldaxrh %w0, [%3]\n"
+		"   cmp    %w0, %w4\n"		/* GL2_PPL_WRC_SAT */
+		"   b.eq   2f\n"
+		"   cmp    %w0, %w5\n"		/* GL2_PPL_WRC_ZERO */
+		"   b.ne   3f\n"
+		"   mov    %w1, #0\n"
+		"   b      4f\n"
+		"3: cmp    %w0, %w6\n"		/* GL2_PPL_WRC_MAX_RAW */
+		"   b.hs   5f\n"
+		"   add    %w1, %w0, #1\n"
+		"   b      4f\n"
+		"5: mov    %w1, %w4\n"
+		"4: stlxrh %w2, %w1, [%3]\n"
+		"   cbnz   %w2, 1b\n"
+		"   b      6f\n"
+		"2: clrex\n"
+		"6:\n"
+		: "=&r"(raw), "=&r"(next), "=&r"(status)
+		: "r"(p), "r"(GL2_PPL_WRC_SAT), "r"(GL2_PPL_WRC_ZERO),
+		  "r"(GL2_PPL_WRC_MAX_RAW)
+		: "memory", "cc");
+#endif
 }
 
 static inline void gl2_ppl_l3_wrc_dec(uintptr_t base,
@@ -520,6 +606,7 @@ static inline void gl2_ppl_l3_wrc_dec(uintptr_t base,
 
 	if (!slot)
 		return;
+#ifdef GL2_FTPM_HOST_TEST
 	uint16_t raw = *slot;
 
 	if (raw == GL2_PPL_WRC_ZERO || raw == GL2_PPL_WRC_SAT)
@@ -528,6 +615,29 @@ static inline void gl2_ppl_l3_wrc_dec(uintptr_t base,
 		*slot = GL2_PPL_WRC_ZERO;
 	else
 		*slot = (uint16_t)(raw - 1U);
+#else
+	volatile uint16_t *p = slot;
+	uint32_t raw, next, status;
+
+	asm volatile(
+		"1: ldaxrh %w0, [%3]\n"
+		"   cmp    %w0, %w4\n"		/* GL2_PPL_WRC_SAT */
+		"   b.eq   2f\n"
+		"   cmp    %w0, %w5\n"		/* GL2_PPL_WRC_ZERO */
+		"   b.eq   2f\n"
+		"   cbnz   %w0, 3f\n"
+		"   mov    %w1, %w5\n"
+		"   b      4f\n"
+		"3: sub    %w1, %w0, #1\n"
+		"4: stlxrh %w2, %w1, [%3]\n"
+		"   cbnz   %w2, 1b\n"
+		"   b      6f\n"
+		"2: clrex\n"
+		"6:\n"
+		: "=&r"(raw), "=&r"(next), "=&r"(status)
+		: "r"(p), "r"(GL2_PPL_WRC_SAT), "r"(GL2_PPL_WRC_ZERO)
+		: "memory", "cc");
+#endif
 }
 
 static inline void gl2_ppl_block_wrc_update(struct gl2_ftpm_state *st,
@@ -535,7 +645,7 @@ static inline void gl2_ppl_block_wrc_update(struct gl2_ftpm_state *st,
 					    uint32_t shift, uint16_t *arr,
 					    uint32_t arr_len, int delta)
 {
-	if (!st->ppl.dram_size || !st->ppl.max_pages)
+	if (!arr || !arr_len || !st->ppl.dram_size || !st->ppl.max_pages)
 		return;
 	uint64_t dram_base = st->ppl.dram_base;
 	uint64_t dram_end = dram_base + (st->ppl.max_pages << 14);
@@ -567,15 +677,18 @@ static inline void gl2_ppl_block_wrc_update(struct gl2_ftpm_state *st,
 	}
 }
 
-static inline int gl2_ppl_block_wrc_nonzero(const struct gl2_ftpm_state *st,
+static inline int gl2_ppl_block_wrc_nonzero(uintptr_t base,
+					    const struct gl2_ftpm_state *st,
 					    uint64_t idx)
 {
 	uint64_t b2 = idx >> 11; /* 32 MiB / 16 KiB = 2048 = 1 << 11 */
 	uint64_t b1 = idx >> 22; /* 64 GiB / 16 KiB = 4M = 1 << 22 */
+	uint32_t l2_len = 0U;
+	const uint16_t *l2 = gl2_ppl_l2_wrc_ptr(base, st, &l2_len);
 
-	if (b2 >= GL2_PPL_L2_WRC_COUNT || b1 >= GL2_PPL_L1_WRC_COUNT)
+	if (!l2 || b2 >= l2_len || b1 >= GL2_PPL_L1_WRC_COUNT)
 		return 1;
-	return st->ppl.l2_wrc[b2] != 0U || st->ppl.l1_wrc[b1] != 0U;
+	return l2[b2] != 0U || st->ppl.l1_wrc[b1] != 0U;
 }
 
 /*
@@ -590,7 +703,7 @@ static inline void gl2_ppl_wrc_account(uintptr_t base,
 	if (!gl2_ppl_type_is_pt(entry_type))
 		return;
 
-	uint32_t level = (uint32_t)(entry_type - GL2_PPL_TYPE_PT_L0);
+	uint32_t level = gl2_ppl_pt_level(entry_type);
 	uint64_t want_dtype = (level == 3U) ? 3ULL : 1ULL;
 
 	if (level == 0U)
@@ -619,12 +732,15 @@ static inline void gl2_ppl_wrc_account(uintptr_t base,
 		if (new_w)
 			gl2_ppl_l3_wrc_inc(base, st, new_pa);
 	} else if (level == 2U) {
+		uint32_t l2_len = 0U;
+		uint16_t *l2 = gl2_ppl_l2_wrc_ptr(base, st, &l2_len);
+
 		if (old_w)
 			gl2_ppl_block_wrc_update(st, old_pa, GL2_L2_BLOCK_SIZE, 11U,
-						 st->ppl.l2_wrc, GL2_PPL_L2_WRC_COUNT, -1);
+						 l2, l2_len, -1);
 		if (new_w)
 			gl2_ppl_block_wrc_update(st, new_pa, GL2_L2_BLOCK_SIZE, 11U,
-						 st->ppl.l2_wrc, GL2_PPL_L2_WRC_COUNT, 1);
+						 l2, l2_len, 1);
 	} else {
 		if (old_w)
 			gl2_ppl_block_wrc_update(st, old_pa, GL2_L1_BLOCK_SIZE, 22U,
@@ -637,9 +753,12 @@ static inline void gl2_ppl_wrc_account(uintptr_t base,
 
 /*
  * Flush stale EL1/EL2 TLB entries before dropping write_lock whenever a mediated
- * write clears or changes the target PA of a valid page-table branch or a
- * non-user (kernel) leaf mapping a promoted PT page, preventing concurrent
+ * write clears or changes the target PA of a valid kernel page-table branch or
+ * a non-user (kernel) leaf mapping a promoted PT page, preventing concurrent
  * translation-to-store redirection across CPUs.
+ *
+ * PT_L3_USER and PT_L2 entries pointing solely at PT_L3_USER children cannot
+ * alter kernel (TTBR1) translations and skip the global broadcast TLBI.
  */
 static inline void gl2_ppl_maybe_tlbi_pt_remap(uintptr_t base,
 					       const struct gl2_ftpm_state *st,
@@ -647,10 +766,12 @@ static inline void gl2_ppl_maybe_tlbi_pt_remap(uintptr_t base,
 					       uint64_t prev_val,
 					       uint64_t new_val)
 {
-	if (!gl2_ppl_type_is_pt(entry_type) || !(prev_val & GL2_PTE_VALID))
+	if (!gl2_ppl_type_is_pt(entry_type) ||
+	    entry_type == GL2_PPL_TYPE_PT_L3_USER ||
+	    !(prev_val & GL2_PTE_VALID))
 		return;
 
-	uint32_t level = (uint32_t)(entry_type - GL2_PPL_TYPE_PT_L0);
+	uint32_t level = gl2_ppl_pt_level(entry_type);
 	uint64_t old_pa = prev_val & GL2_PTE_ADDR_MASK;
 	int pa_changed = !(new_val & GL2_PTE_VALID) ||
 			 ((new_val & GL2_PTE_ADDR_MASK) != old_pa) ||
@@ -659,11 +780,16 @@ static inline void gl2_ppl_maybe_tlbi_pt_remap(uintptr_t base,
 	if (!pa_changed)
 		return;
 	if (level < 3U) {
+		/* Unlinking a user-only L3 table cannot remap any kernel VA. */
+		if (level == 2U &&
+		    (prev_val & GL2_PTE_TYPE_MASK) == 3ULL &&
+		    gl2_ppl_get_type(base, st, old_pa) == GL2_PPL_TYPE_PT_L3_USER)
+			return;
 		gl2_ppl_tlbi_all();
 		return;
 	}
 	if (!(prev_val & GL2_PTE_USER) &&
-	    gl2_ppl_type_is_pt(gl2_ppl_get_type(base, st, old_pa)))
+	    gl2_ppl_type_is_any_pt(gl2_ppl_get_type(base, st, old_pa)))
 		gl2_ppl_tlbi_all();
 }
 
@@ -737,26 +863,32 @@ static int gl2_ppl_block_range_clean(uintptr_t base,
 /*
  * Validate a candidate 64-bit ARM64 descriptor before writing it into a page
  * table at entry_pa (whose authoritative ownership type is entry_type).
+ * May rewrite *val_inout from Slot 3 -> Slot 8 (G:RW, N:RO) for enforcing
+ * GL2-mediated MMIO (DART/SART) kernel mappings so EL2 never holds a writable
+ * alias while readl() remains native.
  * Caller must hold ppl_read_lock (or ppl_write_lock).
  */
 static int gl2_ppl_validate_desc(uintptr_t base,
 				 const struct gl2_ftpm_state *st,
-				 uint8_t entry_type, uint64_t val,
+				 uint8_t entry_type, uint64_t *val_inout,
 				 uint32_t hint_level)
 {
+	uint64_t val = *val_inout;
+
 	/* Invalid / swap / PROT_NONE descriptors are always safe to write. */
 	if (!(val & GL2_PTE_VALID))
 		return 0;
 
 	/*
 	 * Authoritative page-table level:
-	 * Once a page is promoted to PT_L0..PT_L3, NEVER trust caller hint_level.
-	 * During bringup (entry_type == NORMAL, enforcing == 0), use hint_level.
+	 * Once a page is promoted to PT_L0..PT_L3_{KERN,USER}, NEVER trust
+	 * caller hint_level. During bringup (entry_type == NORMAL,
+	 * enforcing == 0), use hint_level.
 	 */
 	uint32_t level;
 
 	if (gl2_ppl_type_is_pt(entry_type))
-		level = (uint32_t)(entry_type - GL2_PPL_TYPE_PT_L0);
+		level = gl2_ppl_pt_level(entry_type);
 	else
 		level = hint_level <= 3U ? hint_level : 3U;
 
@@ -768,7 +900,7 @@ static int gl2_ppl_validate_desc(uintptr_t base,
 	 * is authoritatively promoted to PT_L0..PT_L3, treat a valid block
 	 * descriptor (bits [1:0] == 0b01) arriving with hint_level == 3 as an
 	 * L2 block and still enforce full 32 MiB clean-range + SPRR checks.
-	 * Once promoted to PT_L3, bits [1:0] == 0b01 remains strictly refused.
+	 * Once promoted to PT_L3_{KERN,USER}, bits [1:0] == 0b01 is refused.
 	 */
 	if (!gl2_ppl_type_is_pt(entry_type) && level == 3U && dtype == 1ULL)
 		level = 2U;
@@ -781,6 +913,7 @@ static int gl2_ppl_validate_desc(uintptr_t base,
 		if (child_type == GL2_PPL_TYPE_PRIVATE ||
 		    child_type == GL2_PPL_TYPE_RO_VIEW ||
 		    child_type == GL2_PPL_TYPE_MAILBOX ||
+		    child_type == GL2_PPL_TYPE_S2_PT ||
 		    child_type == GL2_PPL_TYPE_RESERVED)
 			return -1; /* -EPERM */
 
@@ -789,10 +922,15 @@ static int gl2_ppl_validate_desc(uintptr_t base,
 
 		if (st->ppl.enforcing) {
 			/* Child MUST be a promoted PT page strictly deeper than parent */
-			uint8_t expected_child = (uint8_t)(GL2_PPL_TYPE_PT_L0 + level + 1U);
+			if (level == 2U) {
+				if (!gl2_ppl_type_is_pt_l3(child_type))
+					return -1;
+			} else {
+				uint8_t expected_child = (uint8_t)(GL2_PPL_TYPE_PT_L0 + level + 1U);
 
-			if (child_type != expected_child)
-				return -1;
+				if (child_type != expected_child)
+					return -1;
+			}
 		}
 		return 0;
 	}
@@ -829,8 +967,36 @@ static int gl2_ppl_validate_desc(uintptr_t base,
 		if (gl2_ppl_slot_is_gl2_reserved(slot))
 			return -1;
 
+		/*
+		 * PT_L3_USER pages hold EL0 user mappings (which run lock-free
+		 * under read_lock without a broadcast kernel TLBI). Never allow
+		 * a non-user kernel-writable or kernel-executable leaf inside
+		 * PT_L3_USER (EL0 execute-only slot 9 / RO slot 11 stay allowed).
+		 */
+		if (entry_type == GL2_PPL_TYPE_PT_L3_USER &&
+		    !(val & GL2_PTE_USER) &&
+		    (writable || !(val & GL2_PTE_PXN)))
+			return -1;
+
 		mmio = gl2_ppl_find_mmio(st, pa, GL2_FTPM_PAGE_SIZE);
 		if (mmio) {
+			if (mmio->flags & GL2_PPL_MMIO_FLAG_GL2_MEDIATED) {
+				if (exec || (val & GL2_PTE_USER))
+					return -1;
+				if (st->ppl.enforcing && writable) {
+					/*
+					 * Transparently enforce hardware Slot 8
+					 * (G:RW, N:RO) on any post-lockdown
+					 * DART/SART ioremap() so EL2 readl()
+					 * works natively while direct writel()
+					 * faults in silicon.
+					 */
+					*val_inout = (val & ~(GL2_PTE_USER | GL2_PTE_WRITE |
+							      GL2_PTE_PXN | GL2_PTE_UXN)) |
+						     GL2_PTE_RDONLY;
+				}
+				return 0;
+			}
 			if (mmio->flags & GL2_PPL_MMIO_FLAG_DMA_GUARD) {
 				/*
 				 * DMA-engine / SEP / GPU MMIO windows: permit normal
@@ -855,7 +1021,9 @@ static int gl2_ppl_validate_desc(uintptr_t base,
 		case GL2_PPL_TYPE_PT_L0:
 		case GL2_PPL_TYPE_PT_L1:
 		case GL2_PPL_TYPE_PT_L2:
-		case GL2_PPL_TYPE_PT_L3:
+		case GL2_PPL_TYPE_PT_L3_KERN:
+		case GL2_PPL_TYPE_PT_L3_USER:
+		case GL2_PPL_TYPE_S2_PT:
 		case GL2_PPL_TYPE_RO_VIEW:
 			/* Read-only, non-executable aliases of PT pages / RO_VIEW are allowed. */
 			return (writable || exec) ? -1 : 0;
@@ -890,9 +1058,9 @@ static int gl2_ppl_check_entry_target(uintptr_t base,
 		return rc;
 
 	/*
-	 * Unconditional anti-confused-deputy guard: NEVER allow PTE ops to
-	 * write into GL2 PRIVATE/RO_VIEW/MAILBOX/RESERVED or protected MMIO,
-	 * even while enforcing == 0 during bringup.
+	 * Unconditional anti-confused-deputy guard: NEVER allow Stage-1 PTE
+	 * ops to write into GL2 PRIVATE/RO_VIEW/MAILBOX/RESERVED/S2_PT or
+	 * protected MMIO, even while enforcing == 0 during bringup.
 	 */
 	if (gl2_ppl_find_mmio(st, pa, 8ULL) != NULL)
 		return -1;
@@ -902,6 +1070,7 @@ static int gl2_ppl_check_entry_target(uintptr_t base,
 	if (etype == GL2_PPL_TYPE_PRIVATE ||
 	    etype == GL2_PPL_TYPE_RO_VIEW ||
 	    etype == GL2_PPL_TYPE_MAILBOX ||
+	    etype == GL2_PPL_TYPE_S2_PT ||
 	    etype == GL2_PPL_TYPE_RESERVED)
 		return -1;
 
@@ -913,6 +1082,12 @@ static int gl2_ppl_check_entry_target(uintptr_t base,
 	return 0;
 }
 
+static inline int gl2_ppl_l3_leaf_writable(uint64_t val)
+{
+	return ((val & GL2_PTE_TYPE_MASK) == 3ULL) &&
+	       gl2_ppl_slot_writable(val, gl2_ppl_pte_sprr_slot(val));
+}
+
 static int64_t gl2_ppl_op_write_pte(uintptr_t base, struct gl2_ftpm_state *st,
 				    struct gl2_ftpm_ro_view *ro, uint32_t slot,
 				    uint64_t entry_va, uint64_t new_val,
@@ -922,10 +1097,45 @@ static int64_t gl2_ppl_op_write_pte(uintptr_t base, struct gl2_ftpm_state *st,
 	uint8_t entry_type = 0;
 	int rc;
 
+	/*
+	 * Parallel lock-free fast path for promoted user L3 page tables:
+	 * Under read_lock, no kernel VA remap, PT_PROMOTE, or PT_DEMOTE can
+	 * run concurrently (all take write_lock). Incrementing new_pa WRC
+	 * before atomic xchg guarantees zero WRC underflow across concurrent
+	 * cores updating the same PTE, with zero broadcast TLBI.
+	 */
+	gl2_ppl_read_lock(st, slot);
+	rc = gl2_ppl_check_entry_target(base, st, entry_va, &entry_pa, &entry_type);
+	if (rc == 0 && entry_type == GL2_PPL_TYPE_PT_L3_USER) {
+		rc = gl2_ppl_validate_desc(base, st, entry_type, &new_val, 3U);
+		if (rc == 0) {
+			int new_w = gl2_ppl_l3_leaf_writable(new_val);
+			uint64_t new_pa = new_val & GL2_PTE_ADDR_MASK;
+
+			if (new_w)
+				gl2_ppl_l3_wrc_inc(base, st, new_pa);
+			uint64_t prev = gl2_ppl_xchg_u64(
+				(volatile uint64_t *)(uintptr_t)entry_va, new_val);
+
+			if (gl2_ppl_l3_leaf_writable(prev))
+				gl2_ppl_l3_wrc_dec(base, st, prev & GL2_PTE_ADDR_MASK);
+			gl2_ppl_atomic_inc_u64(&ro->ppl_pte_writes);
+		} else {
+			gl2_ppl_atomic_inc_u64(&ro->ppl_pte_rejected);
+		}
+		gl2_ppl_read_unlock(st, slot);
+		return rc;
+	}
+	gl2_ppl_read_unlock(st, slot);
+	if (rc != 0) {
+		gl2_ppl_atomic_inc_u64(&ro->ppl_pte_rejected);
+		return rc;
+	}
+
 	gl2_ppl_write_lock(st, slot);
 	rc = gl2_ppl_check_entry_target(base, st, entry_va, &entry_pa, &entry_type);
 	if (rc == 0)
-		rc = gl2_ppl_validate_desc(base, st, entry_type, new_val,
+		rc = gl2_ppl_validate_desc(base, st, entry_type, &new_val,
 					   (uint32_t)level_hint);
 	if (rc == 0) {
 		uint64_t prev = gl2_ppl_xchg_u64((volatile uint64_t *)(uintptr_t)entry_va,
@@ -941,6 +1151,33 @@ static int64_t gl2_ppl_op_write_pte(uintptr_t base, struct gl2_ftpm_state *st,
 	return rc;
 }
 
+static inline uint64_t gl2_ppl_cmpxchg_u64(volatile uint64_t *p,
+					   uint64_t old_val, uint64_t new_val)
+{
+	uint64_t prev = 0;
+#ifdef GL2_FTPM_HOST_TEST
+	prev = *p;
+	if (prev == old_val)
+		*p = new_val;
+#else
+	uint32_t status;
+
+	asm volatile(
+		"1: ldxr  %0, [%2]\n"
+		"   cmp   %0, %3\n"
+		"   b.ne  2f\n"
+		"   stxr  %w1, %4, [%2]\n"
+		"   cbnz  %w1, 1b\n"
+		"   b     3f\n"
+		"2: clrex\n"
+		"3:\n"
+		: "=&r"(prev), "=&r"(status)
+		: "r"(p), "r"(old_val), "r"(new_val)
+		: "memory", "cc");
+#endif
+	return prev;
+}
+
 static int64_t gl2_ppl_op_cmpxchg_pte(uintptr_t base, struct gl2_ftpm_state *st,
 				      struct gl2_ftpm_ro_view *ro, uint32_t slot,
 				      uint64_t entry_va, uint64_t old_val,
@@ -951,32 +1188,46 @@ static int64_t gl2_ppl_op_cmpxchg_pte(uintptr_t base, struct gl2_ftpm_state *st,
 	uint64_t prev = 0;
 	int rc;
 
+	gl2_ppl_read_lock(st, slot);
+	rc = gl2_ppl_check_entry_target(base, st, entry_va, &entry_pa, &entry_type);
+	if (rc == 0 && entry_type == GL2_PPL_TYPE_PT_L3_USER) {
+		rc = gl2_ppl_validate_desc(base, st, entry_type, &new_val, 3U);
+		if (rc == 0) {
+			int new_w = gl2_ppl_l3_leaf_writable(new_val);
+			uint64_t new_pa = new_val & GL2_PTE_ADDR_MASK;
+
+			if (new_w)
+				gl2_ppl_l3_wrc_inc(base, st, new_pa);
+			prev = gl2_ppl_cmpxchg_u64(
+				(volatile uint64_t *)(uintptr_t)entry_va,
+				old_val, new_val);
+			if (prev == old_val) {
+				if (gl2_ppl_l3_leaf_writable(prev))
+					gl2_ppl_l3_wrc_dec(base, st, prev & GL2_PTE_ADDR_MASK);
+			} else if (new_w) {
+				gl2_ppl_l3_wrc_dec(base, st, new_pa);
+			}
+			*out_x1 = prev;
+			gl2_ppl_atomic_inc_u64(&ro->ppl_pte_writes);
+		} else {
+			gl2_ppl_atomic_inc_u64(&ro->ppl_pte_rejected);
+		}
+		gl2_ppl_read_unlock(st, slot);
+		return rc;
+	}
+	gl2_ppl_read_unlock(st, slot);
+	if (rc != 0) {
+		gl2_ppl_atomic_inc_u64(&ro->ppl_pte_rejected);
+		return rc;
+	}
+
 	gl2_ppl_write_lock(st, slot);
 	rc = gl2_ppl_check_entry_target(base, st, entry_va, &entry_pa, &entry_type);
 	if (rc == 0)
-		rc = gl2_ppl_validate_desc(base, st, entry_type, new_val, 3U);
+		rc = gl2_ppl_validate_desc(base, st, entry_type, &new_val, 3U);
 	if (rc == 0) {
-		volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)entry_va;
-#ifdef GL2_FTPM_HOST_TEST
-		prev = *p;
-		if (prev == old_val)
-			*p = new_val;
-#else
-		uint32_t status;
-
-		asm volatile(
-			"1: ldxr  %0, [%2]\n"
-			"   cmp   %0, %3\n"
-			"   b.ne  2f\n"
-			"   stxr  %w1, %4, [%2]\n"
-			"   cbnz  %w1, 1b\n"
-			"   b     3f\n"
-			"2: clrex\n"
-			"3:\n"
-			: "=&r"(prev), "=&r"(status)
-			: "r"(p), "r"(old_val), "r"(new_val)
-			: "memory", "cc");
-#endif
+		prev = gl2_ppl_cmpxchg_u64((volatile uint64_t *)(uintptr_t)entry_va,
+					   old_val, new_val);
 		if (prev == old_val) {
 			gl2_ppl_wrc_account(base, st, entry_type, prev, new_val);
 			gl2_ppl_maybe_tlbi_pt_remap(base, st, entry_type, prev, new_val);
@@ -1000,10 +1251,38 @@ static int64_t gl2_ppl_op_xchg_pte(uintptr_t base, struct gl2_ftpm_state *st,
 	uint64_t prev = 0;
 	int rc;
 
+	gl2_ppl_read_lock(st, slot);
+	rc = gl2_ppl_check_entry_target(base, st, entry_va, &entry_pa, &entry_type);
+	if (rc == 0 && entry_type == GL2_PPL_TYPE_PT_L3_USER) {
+		rc = gl2_ppl_validate_desc(base, st, entry_type, &new_val, 3U);
+		if (rc == 0) {
+			int new_w = gl2_ppl_l3_leaf_writable(new_val);
+			uint64_t new_pa = new_val & GL2_PTE_ADDR_MASK;
+
+			if (new_w)
+				gl2_ppl_l3_wrc_inc(base, st, new_pa);
+			prev = gl2_ppl_xchg_u64(
+				(volatile uint64_t *)(uintptr_t)entry_va, new_val);
+			if (gl2_ppl_l3_leaf_writable(prev))
+				gl2_ppl_l3_wrc_dec(base, st, prev & GL2_PTE_ADDR_MASK);
+			*out_x1 = prev;
+			gl2_ppl_atomic_inc_u64(&ro->ppl_pte_writes);
+		} else {
+			gl2_ppl_atomic_inc_u64(&ro->ppl_pte_rejected);
+		}
+		gl2_ppl_read_unlock(st, slot);
+		return rc;
+	}
+	gl2_ppl_read_unlock(st, slot);
+	if (rc != 0) {
+		gl2_ppl_atomic_inc_u64(&ro->ppl_pte_rejected);
+		return rc;
+	}
+
 	gl2_ppl_write_lock(st, slot);
 	rc = gl2_ppl_check_entry_target(base, st, entry_va, &entry_pa, &entry_type);
 	if (rc == 0)
-		rc = gl2_ppl_validate_desc(base, st, entry_type, new_val, 3U);
+		rc = gl2_ppl_validate_desc(base, st, entry_type, &new_val, 3U);
 	if (rc == 0) {
 		prev = gl2_ppl_xchg_u64((volatile uint64_t *)(uintptr_t)entry_va,
 					new_val);
@@ -1019,8 +1298,9 @@ static int64_t gl2_ppl_op_xchg_pte(uintptr_t base, struct gl2_ftpm_state *st,
 }
 
 /*
- * Promote a 16 KiB DRAM page from NORMAL -> PT_L{0..3} and convert its linear
- * map leaf PTE from Slot 3 (N:RW) to Slot 8 (G:RW, N:RO) + TLBI.
+ * Promote a 16 KiB DRAM page from NORMAL -> PT_L{0..3}_{KERN,USER} or S2_PT
+ * and convert its linear-map leaf PTE from Slot 3 (N:RW) to Slot 8 (G:RW, N:RO)
+ * + TLBI.
  */
 static int64_t gl2_ppl_op_pt_promote(uintptr_t base, struct gl2_ftpm_state *st,
 				     struct gl2_ftpm_ro_view *ro, uint32_t slot,
@@ -1032,7 +1312,7 @@ static int64_t gl2_ppl_op_pt_promote(uintptr_t base, struct gl2_ftpm_state *st,
 	uint8_t pte_page_type = 0;
 	int rc;
 
-	if (!gl2_ppl_type_is_pt(pt_type))
+	if (!gl2_ppl_type_is_any_pt(pt_type))
 		return -22;
 	if ((linear_va & (GL2_FTPM_PAGE_SIZE - 1ULL)) != 0ULL)
 		return -22;
@@ -1067,7 +1347,7 @@ static int64_t gl2_ppl_op_pt_promote(uintptr_t base, struct gl2_ftpm_state *st,
 	rc = gl2_ppl_check_entry_target(base, st, linear_pte_va, &pte_pa, &pte_page_type);
 	if (rc != 0)
 		goto out;
-	if (st->ppl.enforcing && pte_page_type != GL2_PPL_TYPE_PT_L3) {
+	if (st->ppl.enforcing && pte_page_type != GL2_PPL_TYPE_PT_L3_KERN) {
 		rc = -1;
 		goto out;
 	}
@@ -1084,14 +1364,18 @@ static int64_t gl2_ppl_op_pt_promote(uintptr_t base, struct gl2_ftpm_state *st,
 	/*
 	 * Refuse promotion if any writable alias (other than the single linear
 	 * leaf being converted here) or covering L1/L2 writable block exists.
+	 * Before enforcing == 1, pages already marked RO by early boot (e.g.
+	 * swapper_pg_dir / reserved_pg_dir via mark_rodata_ro()) still carry
+	 * their initial zero-biased WRC count of 1 until converted to Slot 8.
 	 */
 	uint32_t expected_wrc =
 		gl2_ppl_slot_writable(cur, gl2_ppl_pte_sprr_slot(cur)) ? 1U : 0U;
 	uint32_t cur_wrc = 0U;
 
 	if (gl2_ppl_l3_wrc_get(base, st, idx, &cur_wrc) != 0 ||
-	    cur_wrc != expected_wrc ||
-	    gl2_ppl_block_wrc_nonzero(st, idx)) {
+	    (cur_wrc != expected_wrc &&
+	     !(!st->ppl.enforcing && expected_wrc == 0U && cur_wrc == 1U)) ||
+	    gl2_ppl_block_wrc_nonzero(base, st, idx)) {
 		rc = -16; /* -EBUSY */
 		goto out;
 	}
@@ -1111,8 +1395,19 @@ static int64_t gl2_ppl_op_pt_promote(uintptr_t base, struct gl2_ftpm_state *st,
 	*ptep = slot8;
 	gl2_ppl_l3_wrc_set_raw(base, st, idx, GL2_PPL_WRC_ZERO);
 	gl2_ppl_tlbi_va(linear_va);
-	st->ppl.pt_pages++;
-	ro->ppl_pt_pages = st->ppl.pt_pages;
+#ifndef GL2_FTPM_HOST_TEST
+	if (!st->ppl.has_linear_va_offset) {
+		st->ppl.linear_va_offset = linear_va - page_pa;
+		st->ppl.has_linear_va_offset = 1U;
+	}
+#endif
+	if (pt_type == GL2_PPL_TYPE_S2_PT) {
+		st->ppl.s2_pt_pages++;
+		ro->ppl_s2_pt_pages = st->ppl.s2_pt_pages;
+	} else {
+		st->ppl.pt_pages++;
+		ro->ppl_pt_pages = st->ppl.pt_pages;
+	}
 	rc = 0;
 
 out:
@@ -1129,7 +1424,7 @@ static int64_t gl2_ppl_op_pt_demote(uintptr_t base, struct gl2_ftpm_state *st,
 				    uint64_t linear_va, uint64_t linear_pte_va)
 {
 	uint64_t page_pa = 0, pte_pa = 0;
-	uint8_t pte_page_type = 0;
+	uint8_t pte_page_type = 0, cur_type = 0;
 	int rc;
 
 	if ((linear_va & (GL2_FTPM_PAGE_SIZE - 1ULL)) != 0ULL)
@@ -1144,7 +1439,8 @@ static int64_t gl2_ppl_op_pt_demote(uintptr_t base, struct gl2_ftpm_state *st,
 	rc = gl2_ppl_va_to_pa(linear_va, 0, &page_pa);
 	if (rc != 0)
 		goto out;
-	if (!gl2_ppl_type_is_pt(gl2_ppl_get_type(base, st, page_pa))) {
+	cur_type = gl2_ppl_get_type(base, st, page_pa);
+	if (!gl2_ppl_type_is_any_pt(cur_type)) {
 		rc = -22;
 		goto out;
 	}
@@ -1152,7 +1448,7 @@ static int64_t gl2_ppl_op_pt_demote(uintptr_t base, struct gl2_ftpm_state *st,
 	rc = gl2_ppl_check_entry_target(base, st, linear_pte_va, &pte_pa, &pte_page_type);
 	if (rc != 0)
 		goto out;
-	if (st->ppl.enforcing && pte_page_type != GL2_PPL_TYPE_PT_L3) {
+	if (st->ppl.enforcing && pte_page_type != GL2_PPL_TYPE_PT_L3_KERN) {
 		rc = -1;
 		goto out;
 	}
@@ -1194,9 +1490,15 @@ static int64_t gl2_ppl_op_pt_demote(uintptr_t base, struct gl2_ftpm_state *st,
 
 	*ptep = slot3;
 	gl2_ppl_tlbi_va(linear_va);
-	if (st->ppl.pt_pages > 0)
-		st->ppl.pt_pages--;
-	ro->ppl_pt_pages = st->ppl.pt_pages;
+	if (cur_type == GL2_PPL_TYPE_S2_PT) {
+		if (st->ppl.s2_pt_pages > 0)
+			st->ppl.s2_pt_pages--;
+		ro->ppl_s2_pt_pages = st->ppl.s2_pt_pages;
+	} else {
+		if (st->ppl.pt_pages > 0)
+			st->ppl.pt_pages--;
+		ro->ppl_pt_pages = st->ppl.pt_pages;
+	}
 	rc = 0;
 
 out:
@@ -1245,7 +1547,59 @@ out:
 	return rc;
 }
 
-static int64_t gl2_ppl_op_set_enforce(struct gl2_ftpm_state *st,
+/*
+ * Authoritatively rebuild exact L3/L2/L1 writable-mapping refcounts from all
+ * promoted Slot-8 page tables right before latching enforcing == 1, capturing
+ * every pre-lockdown vmalloc/kimage/vmap alias so later vfree() decrements back
+ * to WRC == 1 instead of underflowing to 0 and breaking PT_PROMOTE on reuse.
+ */
+static void gl2_ppl_rebuild_wrc(uintptr_t base, struct gl2_ftpm_state *st)
+{
+	if (!st->ppl.has_linear_va_offset || !st->ppl.max_pages)
+		return;
+
+	uint32_t l2_len = 0U;
+	uint16_t *l2 = gl2_ppl_l2_wrc_ptr(base, st, &l2_len);
+
+	for (uint64_t i = 0; i < st->ppl.max_pages; i++)
+		gl2_ppl_l3_wrc_set_raw(base, st, i, GL2_PPL_WRC_ZERO);
+	if (l2) {
+		for (uint32_t i = 0; i < l2_len; i++)
+			l2[i] = 0U;
+	}
+	for (uint32_t i = 0; i < GL2_PPL_L1_WRC_COUNT; i++)
+		st->ppl.l1_wrc[i] = 0U;
+
+	for (uint64_t idx = 0; idx < st->ppl.max_pages; idx++) {
+		uint64_t pt_pa = st->ppl.dram_base + (idx << 14);
+		uint8_t t = gl2_ppl_get_type(base, st, pt_pa);
+
+		if (t != GL2_PPL_TYPE_PT_L1 &&
+		    t != GL2_PPL_TYPE_PT_L2 &&
+		    t != GL2_PPL_TYPE_PT_L3_KERN &&
+		    t != GL2_PPL_TYPE_PT_L3_USER)
+			continue;
+
+		uint64_t pt_va = pt_pa + st->ppl.linear_va_offset;
+		uint64_t chk_pa = 0;
+
+		if (gl2_ppl_va_to_pa(pt_va, 0, &chk_pa) != 0 || chk_pa != pt_pa)
+			continue;
+
+		const volatile uint64_t *entries =
+			(const volatile uint64_t *)(uintptr_t)pt_va;
+
+		for (size_t j = 0; j < GL2_FTPM_PAGE_SIZE / sizeof(uint64_t); j++) {
+			uint64_t e = entries[j];
+
+			if (e & GL2_PTE_VALID)
+				gl2_ppl_wrc_account(base, st, t, 0ULL, e);
+		}
+	}
+}
+
+static int64_t gl2_ppl_op_set_enforce(uintptr_t base,
+				      struct gl2_ftpm_state *st,
 				      struct gl2_ftpm_ro_view *ro,
 				      uint32_t slot, uint64_t enable)
 {
@@ -1253,6 +1607,8 @@ static int64_t gl2_ppl_op_set_enforce(struct gl2_ftpm_state *st,
 		return -22;
 
 	gl2_ppl_write_lock(st, slot);
+	if (!st->ppl.enforcing)
+		gl2_ppl_rebuild_wrc(base, st);
 	st->ppl.enforcing = 1U;
 	ro->ppl_enforcing = 1U;
 	gl2_ppl_write_unlock(st, slot);
@@ -1530,6 +1886,8 @@ static int64_t gl2_ppl_op_load_stage2(uintptr_t base,
 			    t == GL2_PPL_TYPE_MAILBOX ||
 			    t == GL2_PPL_TYPE_RESERVED)
 				rc = -1;
+			else if (st->ppl.enforcing && t != GL2_PPL_TYPE_S2_PT)
+				rc = -1;
 		}
 		gl2_ppl_read_unlock(st, slot);
 		if (rc != 0)
@@ -1546,6 +1904,615 @@ static int64_t gl2_ppl_op_load_stage2(uintptr_t base,
 	(void)vtcr;
 #endif
 	return 0;
+}
+
+static int gl2_ppl_check_s2_entry_target(uintptr_t base,
+					 const struct gl2_ftpm_state *st,
+					 uint64_t entry_va,
+					 uint64_t *entry_pa_out,
+					 uint8_t *entry_type_out)
+{
+	if ((entry_va & 7ULL) != 0ULL)
+		return -22;
+#ifndef GL2_FTPM_HOST_TEST
+	if (entry_va < 0xffff000000000000ULL)
+		return -14;
+#endif
+	uint64_t pa = 0;
+	int rc = gl2_ppl_va_to_pa(entry_va, 1, &pa);
+
+	if (rc != 0)
+		return rc;
+
+	if (gl2_ppl_find_mmio(st, pa, 8ULL) != NULL)
+		return -1;
+
+	uint8_t etype = gl2_ppl_get_type(base, st, pa);
+
+	if (etype == GL2_PPL_TYPE_PRIVATE ||
+	    etype == GL2_PPL_TYPE_RO_VIEW ||
+	    etype == GL2_PPL_TYPE_MAILBOX ||
+	    etype == GL2_PPL_TYPE_RESERVED ||
+	    gl2_ppl_type_is_pt(etype))
+		return -1;
+
+	if (st->ppl.enforcing && etype != GL2_PPL_TYPE_S2_PT)
+		return -1;
+
+	*entry_pa_out = pa;
+	*entry_type_out = etype;
+	return 0;
+}
+
+static int gl2_ppl_validate_s2_desc(uintptr_t base,
+				    const struct gl2_ftpm_state *st,
+				    uint64_t val, uint32_t level)
+{
+	if (!(val & GL2_PTE_VALID))
+		return 0;
+	if (level > 3U)
+		return -22;
+
+	uint64_t dtype = val & GL2_PTE_TYPE_MASK;
+
+	/* Stage-2 Table descriptor (L0/L1/L2, bits [1:0] == 0b11) */
+	if (level < 3U && dtype == 3ULL) {
+		uint64_t child_pa = val & GL2_PTE_ADDR_MASK;
+		uint8_t child_type = gl2_ppl_get_type(base, st, child_pa);
+
+		if (gl2_ppl_find_mmio(st, child_pa, GL2_FTPM_PAGE_SIZE) != NULL)
+			return -1;
+		if (child_type == GL2_PPL_TYPE_PRIVATE ||
+		    child_type == GL2_PPL_TYPE_RO_VIEW ||
+		    child_type == GL2_PPL_TYPE_MAILBOX ||
+		    child_type == GL2_PPL_TYPE_RESERVED ||
+		    gl2_ppl_type_is_pt(child_type))
+			return -1;
+		if (st->ppl.enforcing && child_type != GL2_PPL_TYPE_S2_PT)
+			return -1;
+		return 0;
+	}
+
+	/* Stage-2 Block descriptor (L1/L2, bits [1:0] == 0b01) */
+	if ((level == 1U || level == 2U) && dtype == 1ULL) {
+		uint64_t bsize = (level == 1U) ? GL2_L1_BLOCK_SIZE : GL2_L2_BLOCK_SIZE;
+		uint64_t bpa = (val & GL2_PTE_ADDR_MASK) &
+			       ((level == 1U) ? GL2_L1_BLOCK_MASK : GL2_L2_BLOCK_MASK);
+
+		if (!gl2_ppl_block_range_clean(base, st, bpa, bsize))
+			return -1;
+		return 0;
+	}
+
+	/* Stage-2 Level-3 Page leaf (bits [1:0] == 0b11): guest may only map NORMAL DRAM */
+	if (level == 3U && dtype == 3ULL) {
+		uint64_t pa = val & GL2_PTE_ADDR_MASK;
+
+		if (gl2_ppl_find_mmio(st, pa, GL2_FTPM_PAGE_SIZE) != NULL)
+			return -1;
+		if (gl2_ppl_get_type(base, st, pa) != GL2_PPL_TYPE_NORMAL)
+			return -1;
+		return 0;
+	}
+
+	return -22;
+}
+
+static inline int gl2_ppl_s2_l3_writable(uint64_t val)
+{
+	return ((val & GL2_PTE_TYPE_MASK) == 3ULL) &&
+	       ((val & GL2_S2PTE_WRITABLE) != 0ULL);
+}
+
+static inline void gl2_ppl_s2_wrc_account(uintptr_t base,
+					  struct gl2_ftpm_state *st,
+					  uint8_t entry_type, uint32_t level,
+					  uint64_t prev_val, uint64_t new_val)
+{
+	if (entry_type != GL2_PPL_TYPE_S2_PT || level == 0U || level > 3U)
+		return;
+
+	uint64_t want_dtype = (level == 3U) ? 3ULL : 1ULL;
+	int old_w = ((prev_val & GL2_PTE_TYPE_MASK) == want_dtype) &&
+		    ((prev_val & GL2_S2PTE_WRITABLE) != 0ULL);
+	int new_w = ((new_val & GL2_PTE_TYPE_MASK) == want_dtype) &&
+		    ((new_val & GL2_S2PTE_WRITABLE) != 0ULL);
+
+	if (!old_w && !new_w)
+		return;
+
+	uint64_t mask = (level == 3U) ? GL2_PTE_ADDR_MASK :
+			(level == 2U) ? (GL2_PTE_ADDR_MASK & GL2_L2_BLOCK_MASK) :
+					(GL2_PTE_ADDR_MASK & GL2_L1_BLOCK_MASK);
+	uint64_t old_pa = prev_val & mask;
+	uint64_t new_pa = new_val & mask;
+
+	if (old_w && new_w && old_pa == new_pa)
+		return;
+
+	if (level == 3U) {
+		if (old_w)
+			gl2_ppl_l3_wrc_dec(base, st, old_pa);
+		if (new_w)
+			gl2_ppl_l3_wrc_inc(base, st, new_pa);
+	} else if (level == 2U) {
+		uint32_t l2_len = 0U;
+		uint16_t *l2 = gl2_ppl_l2_wrc_ptr(base, st, &l2_len);
+
+		if (old_w)
+			gl2_ppl_block_wrc_update(st, old_pa, GL2_L2_BLOCK_SIZE, 11U,
+						 l2, l2_len, -1);
+		if (new_w)
+			gl2_ppl_block_wrc_update(st, new_pa, GL2_L2_BLOCK_SIZE, 11U,
+						 l2, l2_len, 1);
+	} else {
+		if (old_w)
+			gl2_ppl_block_wrc_update(st, old_pa, GL2_L1_BLOCK_SIZE, 22U,
+						 st->ppl.l1_wrc, GL2_PPL_L1_WRC_COUNT, -1);
+		if (new_w)
+			gl2_ppl_block_wrc_update(st, new_pa, GL2_L1_BLOCK_SIZE, 22U,
+						 st->ppl.l1_wrc, GL2_PPL_L1_WRC_COUNT, 1);
+	}
+}
+
+static int64_t gl2_ppl_op_write_s2_pte(uintptr_t base, struct gl2_ftpm_state *st,
+				       struct gl2_ftpm_ro_view *ro, uint32_t slot,
+				       uint64_t entry_va, uint64_t new_val,
+				       uint64_t level_u64)
+{
+	uint32_t level = (uint32_t)level_u64;
+	uint64_t entry_pa = 0;
+	uint8_t entry_type = 0;
+	int rc;
+
+	if (level > 3U)
+		return -22;
+
+	if (level == 3U) {
+		gl2_ppl_read_lock(st, slot);
+		rc = gl2_ppl_check_s2_entry_target(base, st, entry_va,
+						   &entry_pa, &entry_type);
+		if (rc == 0 && entry_type == GL2_PPL_TYPE_S2_PT) {
+			rc = gl2_ppl_validate_s2_desc(base, st, new_val, 3U);
+			if (rc == 0) {
+				int new_w = gl2_ppl_s2_l3_writable(new_val);
+				uint64_t new_pa = new_val & GL2_PTE_ADDR_MASK;
+
+				if (new_w)
+					gl2_ppl_l3_wrc_inc(base, st, new_pa);
+				uint64_t prev = gl2_ppl_xchg_u64(
+					(volatile uint64_t *)(uintptr_t)entry_va,
+					new_val);
+
+				if (gl2_ppl_s2_l3_writable(prev))
+					gl2_ppl_l3_wrc_dec(base, st,
+							   prev & GL2_PTE_ADDR_MASK);
+				gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_writes);
+			} else {
+				gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_rejected);
+			}
+			gl2_ppl_read_unlock(st, slot);
+			return rc;
+		}
+		gl2_ppl_read_unlock(st, slot);
+		if (rc != 0) {
+			gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_rejected);
+			return rc;
+		}
+	}
+
+	gl2_ppl_write_lock(st, slot);
+	rc = gl2_ppl_check_s2_entry_target(base, st, entry_va, &entry_pa, &entry_type);
+	if (rc == 0)
+		rc = gl2_ppl_validate_s2_desc(base, st, new_val, level);
+	if (rc == 0) {
+		uint64_t prev = gl2_ppl_xchg_u64((volatile uint64_t *)(uintptr_t)entry_va,
+						 new_val);
+
+		gl2_ppl_s2_wrc_account(base, st, entry_type, level, prev, new_val);
+		gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_writes);
+	} else {
+		gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_rejected);
+	}
+	gl2_ppl_write_unlock(st, slot);
+	return rc;
+}
+
+static int64_t gl2_ppl_op_cmpxchg_s2_pte(uintptr_t base, struct gl2_ftpm_state *st,
+					 struct gl2_ftpm_ro_view *ro, uint32_t slot,
+					 uint64_t entry_va_lvl, uint64_t old_val,
+					 uint64_t new_val, uint64_t *out_x1)
+{
+	uint32_t level = (uint32_t)(entry_va_lvl & 3ULL);
+	uint64_t entry_va = entry_va_lvl & ~3ULL;
+	uint64_t entry_pa = 0;
+	uint8_t entry_type = 0;
+	uint64_t prev = 0;
+	int rc;
+
+	if (level == 3U) {
+		gl2_ppl_read_lock(st, slot);
+		rc = gl2_ppl_check_s2_entry_target(base, st, entry_va,
+						   &entry_pa, &entry_type);
+		if (rc == 0 && entry_type == GL2_PPL_TYPE_S2_PT) {
+			rc = gl2_ppl_validate_s2_desc(base, st, new_val, 3U);
+			if (rc == 0) {
+				int new_w = gl2_ppl_s2_l3_writable(new_val);
+				uint64_t new_pa = new_val & GL2_PTE_ADDR_MASK;
+
+				if (new_w)
+					gl2_ppl_l3_wrc_inc(base, st, new_pa);
+				prev = gl2_ppl_cmpxchg_u64(
+					(volatile uint64_t *)(uintptr_t)entry_va,
+					old_val, new_val);
+				if (prev == old_val) {
+					if (gl2_ppl_s2_l3_writable(prev))
+						gl2_ppl_l3_wrc_dec(base, st,
+								   prev & GL2_PTE_ADDR_MASK);
+				} else if (new_w) {
+					gl2_ppl_l3_wrc_dec(base, st, new_pa);
+				}
+				*out_x1 = prev;
+				gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_writes);
+			} else {
+				gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_rejected);
+			}
+			gl2_ppl_read_unlock(st, slot);
+			return rc;
+		}
+		gl2_ppl_read_unlock(st, slot);
+		if (rc != 0) {
+			gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_rejected);
+			return rc;
+		}
+	}
+
+	gl2_ppl_write_lock(st, slot);
+	rc = gl2_ppl_check_s2_entry_target(base, st, entry_va, &entry_pa, &entry_type);
+	if (rc == 0)
+		rc = gl2_ppl_validate_s2_desc(base, st, new_val, level);
+	if (rc == 0) {
+		prev = gl2_ppl_cmpxchg_u64((volatile uint64_t *)(uintptr_t)entry_va,
+					   old_val, new_val);
+		if (prev == old_val)
+			gl2_ppl_s2_wrc_account(base, st, entry_type, level, prev, new_val);
+		*out_x1 = prev;
+		gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_writes);
+	} else {
+		gl2_ppl_atomic_inc_u64(&ro->ppl_s2_pte_rejected);
+	}
+	gl2_ppl_write_unlock(st, slot);
+	return rc;
+}
+
+/*
+ * Zero an unlinked KVM Stage-2 page-table page inside GL2 (accounting WRC
+ * decrements for any remaining writable guest leaves/blocks), flush Stage-1/2
+ * TLBs if needed, and restore its linear-map PTE from Slot 8 -> Slot 3.
+ */
+static int64_t gl2_ppl_op_s2_pt_demote(uintptr_t base, struct gl2_ftpm_state *st,
+				       struct gl2_ftpm_ro_view *ro, uint32_t slot,
+				       uint64_t linear_va, uint64_t linear_pte_va,
+				       uint64_t level_hint)
+{
+	uint64_t page_pa = 0, pte_pa = 0;
+	uint8_t pte_page_type = 0;
+	int rc;
+
+	if ((linear_va & (GL2_FTPM_PAGE_SIZE - 1ULL)) != 0ULL)
+		return -22;
+#ifndef GL2_FTPM_HOST_TEST
+	if (linear_va < 0xffff000000000000ULL)
+		return -14;
+#endif
+
+	gl2_ppl_write_lock(st, slot);
+
+	rc = gl2_ppl_va_to_pa(linear_va, 0, &page_pa);
+	if (rc != 0)
+		goto out;
+	if (gl2_ppl_get_type(base, st, page_pa) != GL2_PPL_TYPE_S2_PT) {
+		rc = -22;
+		goto out;
+	}
+
+	rc = gl2_ppl_check_entry_target(base, st, linear_pte_va, &pte_pa, &pte_page_type);
+	if (rc != 0)
+		goto out;
+	if (st->ppl.enforcing && pte_page_type != GL2_PPL_TYPE_PT_L3_KERN) {
+		rc = -1;
+		goto out;
+	}
+
+	volatile uint64_t *ptep = (volatile uint64_t *)(uintptr_t)linear_pte_va;
+	uint64_t cur = *ptep;
+
+	if ((cur & GL2_PTE_TYPE_MASK) != 3ULL ||
+	    (cur & GL2_PTE_ADDR_MASK) != page_pa ||
+	    gl2_ppl_pte_sprr_slot(cur) != 8U) {
+		rc = -22;
+		goto out;
+	}
+
+	volatile uint64_t *entries = (volatile uint64_t *)(uintptr_t)linear_va;
+	int had_valid = 0;
+	uint32_t l2_len = 0U;
+	uint16_t *l2 = gl2_ppl_l2_wrc_ptr(base, st, &l2_len);
+
+	for (size_t i = 0; i < GL2_FTPM_PAGE_SIZE / sizeof(uint64_t); i++) {
+		uint64_t v = entries[i];
+
+		if (!v)
+			continue;
+		if (v & GL2_PTE_VALID) {
+			uint64_t dtype = v & GL2_PTE_TYPE_MASK;
+
+			had_valid = 1;
+			if (dtype == 3ULL && (v & GL2_S2PTE_WRITABLE)) {
+				uint64_t target = v & GL2_PTE_ADDR_MASK;
+
+				if (gl2_ppl_get_type(base, st, target) == GL2_PPL_TYPE_NORMAL)
+					gl2_ppl_l3_wrc_dec(base, st, target);
+			} else if (dtype == 1ULL && (v & GL2_S2PTE_WRITABLE)) {
+				if (level_hint == 1ULL) {
+					uint64_t bpa = (v & GL2_PTE_ADDR_MASK) & GL2_L1_BLOCK_MASK;
+
+					gl2_ppl_block_wrc_update(st, bpa, GL2_L1_BLOCK_SIZE, 22U,
+								 st->ppl.l1_wrc,
+								 GL2_PPL_L1_WRC_COUNT, -1);
+				} else {
+					uint64_t bpa = (v & GL2_PTE_ADDR_MASK) & GL2_L2_BLOCK_MASK;
+
+					gl2_ppl_block_wrc_update(st, bpa, GL2_L2_BLOCK_SIZE, 11U,
+								 l2, l2_len, -1);
+				}
+			}
+		}
+		entries[i] = 0ULL;
+	}
+	if (had_valid)
+		gl2_ppl_tlbi_s12_all();
+
+	uint64_t slot3 = (cur & ~(GL2_PTE_RDONLY | GL2_PTE_USER)) |
+			 GL2_PTE_PXN | GL2_PTE_UXN | GL2_PTE_WRITE;
+
+	rc = gl2_ppl_set_type(base, st, page_pa, GL2_PPL_TYPE_NORMAL);
+	if (rc != 0)
+		goto out;
+
+	uint64_t dem_idx = 0;
+
+	if (gl2_ppl_pa_to_idx(st, page_pa, &dem_idx) == 0)
+		gl2_ppl_l3_wrc_set_raw(base, st, dem_idx, 0U);
+
+	*ptep = slot3;
+	gl2_ppl_tlbi_va(linear_va);
+	if (st->ppl.s2_pt_pages > 0)
+		st->ppl.s2_pt_pages--;
+	ro->ppl_s2_pt_pages = st->ppl.s2_pt_pages;
+	rc = 0;
+
+out:
+	gl2_ppl_write_unlock(st, slot);
+	return rc;
+}
+
+/*
+ * Lock an already-mapped DART/SART MMIO page in EL2 to SPRR Slot 8 (G:RW, N:RO)
+ * while preserving its Device-nGnRnE AttrIndx, so EL2 readl() runs natively and
+ * any direct EL2 writel() triggers a hardware permission fault.
+ */
+static int64_t gl2_ppl_op_lock_mmio_va(uintptr_t base, struct gl2_ftpm_state *st,
+				       struct gl2_ftpm_ro_view *ro, uint32_t slot,
+				       uint64_t mmio_va, uint64_t pte_va)
+{
+	uint64_t mmio_pa = 0, pte_pa = 0;
+	uint8_t pte_page_type = 0;
+	int rc;
+
+	if ((mmio_va & (GL2_FTPM_PAGE_SIZE - 1ULL)) != 0ULL)
+		return -22;
+#ifndef GL2_FTPM_HOST_TEST
+	if (mmio_va < 0xffff000000000000ULL)
+		return -14;
+#endif
+
+	gl2_ppl_write_lock(st, slot);
+
+	rc = gl2_ppl_va_to_pa(mmio_va, 0, &mmio_pa);
+	if (rc != 0)
+		goto out;
+	if ((mmio_pa & (GL2_FTPM_PAGE_SIZE - 1ULL)) != 0ULL) {
+		rc = -22;
+		goto out;
+	}
+
+	const struct gl2_ppl_mmio_range *mmio =
+		gl2_ppl_find_mmio(st, mmio_pa, GL2_FTPM_PAGE_SIZE);
+
+	if (!mmio || !(mmio->flags & GL2_PPL_MMIO_FLAG_GL2_MEDIATED)) {
+		rc = -1;
+		goto out;
+	}
+
+	rc = gl2_ppl_check_entry_target(base, st, pte_va, &pte_pa, &pte_page_type);
+	if (rc != 0)
+		goto out;
+	if (st->ppl.enforcing && pte_page_type != GL2_PPL_TYPE_PT_L3_KERN) {
+		rc = -1;
+		goto out;
+	}
+
+	volatile uint64_t *ptep = (volatile uint64_t *)(uintptr_t)pte_va;
+	uint64_t cur = *ptep;
+
+	if ((cur & GL2_PTE_TYPE_MASK) != 3ULL ||
+	    (cur & GL2_PTE_ADDR_MASK) != mmio_pa) {
+		rc = -22;
+		goto out;
+	}
+
+	if (gl2_ppl_pte_sprr_slot(cur) == 8U) {
+		rc = 0; /* Already locked to Slot 8 */
+		goto out;
+	}
+
+	uint64_t slot8 = (cur & ~(GL2_PTE_USER | GL2_PTE_WRITE | GL2_PTE_PXN | GL2_PTE_UXN)) |
+			 GL2_PTE_RDONLY;
+
+	*ptep = slot8;
+	gl2_ppl_tlbi_va(mmio_va);
+	st->ppl.mmio_locked_pages++;
+	ro->ppl_mmio_locked_pages = st->ppl.mmio_locked_pages;
+	rc = 0;
+
+out:
+	gl2_ppl_write_unlock(st, slot);
+	return rc;
+}
+
+static int gl2_ppl_validate_mmio_write32(uintptr_t base,
+					 const struct gl2_ftpm_state *st,
+					 const struct gl2_ppl_mmio_range *mmio,
+					 uint64_t mmio_va, uint64_t pa,
+					 uint32_t val)
+{
+	uint64_t off = pa - mmio->base;
+
+	if (mmio->kind == GL2_PPL_MMIO_KIND_DART) {
+		if (mmio->flags & GL2_PPL_MMIO_FLAG_DART_T8110) {
+			/* T8110/Gen2+ TCR: 0x1000..0x13fc */
+			if (off >= 0x1000ULL && off < 0x1400ULL) {
+				if (st->ppl.enforcing && (val & (0x2U | 0x4U)))
+					return -1;
+				return 0;
+			}
+			/* T8110/Gen2+ TTBR: 0x1400..0x17fc */
+			if (off >= 0x1400ULL && off < 0x1800ULL) {
+				if (val & 1U) {
+					uint64_t tt_pa = ((uint64_t)(val >> 2) << 14);
+
+					if (!gl2_ppl_block_range_clean(base, st, tt_pa,
+								       GL2_FTPM_PAGE_SIZE))
+						return -1;
+				}
+				return 0;
+			}
+			return 0;
+		}
+
+		/* T8020/T6000 TCR: 0x100..0x13c */
+		if (off >= 0x100ULL && off < 0x140ULL) {
+			if (st->ppl.enforcing && (val & ((1U << 8) | (1U << 12))))
+				return -1;
+			return 0;
+		}
+		/* T8020/T6000 TTBR & USB4 TTBR: 0x200..0x4fc */
+		if (off >= 0x200ULL && off < 0x500ULL) {
+			if (val & (1U << 31)) {
+				uint64_t tt_pa = ((uint64_t)(val & 0x7fffffffU) << 12);
+
+				if (!gl2_ppl_block_range_clean(base, st, tt_pa,
+							       GL2_FTPM_PAGE_SIZE))
+					return -1;
+			}
+			return 0;
+		}
+		return 0;
+	}
+
+	if (mmio->kind == GL2_PPL_MMIO_KIND_SART) {
+		uint64_t paddr_base = (mmio->flags & GL2_PPL_MMIO_FLAG_SART_V4) ?
+				      0x60ULL : 0x40ULL;
+		uint64_t size_base = (mmio->flags & GL2_PPL_MMIO_FLAG_SART_V4) ?
+				     0xc0ULL : 0x80ULL;
+
+		/* PADDR[0..15] */
+		if (off >= paddr_base && off < paddr_base + 64ULL) {
+			if (val != 0U) {
+				uint64_t s_pa = (uint64_t)val << 12;
+
+				if (!gl2_ppl_block_range_clean(base, st, s_pa,
+							       GL2_FTPM_PAGE_SIZE))
+					return -1;
+			}
+			return 0;
+		}
+		/* SIZE[0..15] (SARTv3/v4): cross-check full [paddr, paddr + size) */
+		if (off >= size_base && off < size_base + 64ULL) {
+			if (val != 0U) {
+				uint32_t p_reg = *(const volatile uint32_t *)
+					(uintptr_t)(mmio_va - (size_base - paddr_base));
+
+				if (p_reg != 0U) {
+					uint64_t s_pa = (uint64_t)p_reg << 12;
+					uint64_t s_sz = (uint64_t)val << 12;
+
+					if (!gl2_ppl_block_range_clean(base, st, s_pa, s_sz))
+						return -1;
+				}
+			}
+			return 0;
+		}
+		/* CONFIG[0..15] (SARTv0/v2 embed size in low bits when flags in [31:24]) */
+		if (off < 0x40ULL && (val & 0xff000000U)) {
+			uint32_t sz_field = val & 0x00ffffffU;
+			uint32_t p_reg = *(const volatile uint32_t *)
+				(uintptr_t)(mmio_va + paddr_base);
+
+			if (sz_field != 0U && p_reg != 0U) {
+				uint64_t s_pa = (uint64_t)p_reg << 12;
+				uint64_t s_sz = (uint64_t)sz_field << 12;
+
+				if (!gl2_ppl_block_range_clean(base, st, s_pa, s_sz))
+					return -1;
+			}
+			return 0;
+		}
+		return 0;
+	}
+
+	return -1;
+}
+
+static int64_t gl2_ppl_op_mmio_write32(uintptr_t base, struct gl2_ftpm_state *st,
+				       struct gl2_ftpm_ro_view *ro, uint32_t slot,
+				       uint64_t mmio_va, uint64_t val64,
+				       uint64_t flags)
+{
+	uint64_t pa = 0;
+	int rc;
+
+	if (flags != 0ULL || (mmio_va & 3ULL) != 0ULL || val64 > 0xffffffffULL)
+		return -22;
+#ifndef GL2_FTPM_HOST_TEST
+	if (mmio_va < 0xffff000000000000ULL)
+		return -14;
+#endif
+
+	gl2_ppl_read_lock(st, slot);
+	rc = gl2_ppl_va_to_pa(mmio_va, 1, &pa);
+	if (rc == 0) {
+		const struct gl2_ppl_mmio_range *mmio =
+			gl2_ppl_find_mmio(st, pa, 4ULL);
+
+		if (!mmio || !(mmio->flags & GL2_PPL_MMIO_FLAG_GL2_MEDIATED))
+			rc = -1;
+		else
+			rc = gl2_ppl_validate_mmio_write32(base, st, mmio, mmio_va,
+							   pa, (uint32_t)val64);
+	}
+	if (rc == 0) {
+		*(volatile uint32_t *)(uintptr_t)mmio_va = (uint32_t)val64;
+#ifndef GL2_FTPM_HOST_TEST
+		asm volatile("dsb sy\n" ::: "memory");
+#endif
+		gl2_ppl_atomic_inc_u64(&ro->ppl_mmio_writes);
+	} else {
+		gl2_ppl_atomic_inc_u64(&ro->ppl_mmio_rejected);
+	}
+	gl2_ppl_read_unlock(st, slot);
+	return rc;
 }
 
 static int64_t gl2_ppl_op_write_hcrx(uint64_t hcrx)
@@ -1646,7 +2613,7 @@ static int64_t gl2_ppl_dispatch(uintptr_t base, struct gl2_ftpm_state *st,
 		return gl2_ppl_op_register_mmio(st, ro, slot, arg0, arg1, arg2);
 
 	case GL2_PPL_OP_SET_ENFORCE:
-		return gl2_ppl_op_set_enforce(st, ro, slot, arg0);
+		return gl2_ppl_op_set_enforce(base, st, ro, slot, arg0);
 
 	case GL2_PPL_OP_WRITE_HCR:
 		return gl2_ppl_op_write_hcr(arg0);
@@ -1706,6 +2673,21 @@ static int64_t gl2_ppl_dispatch(uintptr_t base, struct gl2_ftpm_state *st,
 
 	case GL2_PPL_OP_WRITE_HCRX:
 		return gl2_ppl_op_write_hcrx(arg0);
+
+	case GL2_PPL_OP_WRITE_S2_PTE:
+		return gl2_ppl_op_write_s2_pte(base, st, ro, slot, arg0, arg1, arg2);
+
+	case GL2_PPL_OP_CMPXCHG_S2_PTE:
+		return gl2_ppl_op_cmpxchg_s2_pte(base, st, ro, slot, arg0, arg1, arg2, out_x1);
+
+	case GL2_PPL_OP_MMIO_WRITE32:
+		return gl2_ppl_op_mmio_write32(base, st, ro, slot, arg0, arg1, arg2);
+
+	case GL2_PPL_OP_LOCK_MMIO_VA:
+		return gl2_ppl_op_lock_mmio_va(base, st, ro, slot, arg0, arg1);
+
+	case GL2_PPL_OP_S2_PT_DEMOTE:
+		return gl2_ppl_op_s2_pt_demote(base, st, ro, slot, arg0, arg1, arg2);
 
 	default:
 		return -38; /* -ENOSYS */

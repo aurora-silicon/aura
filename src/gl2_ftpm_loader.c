@@ -395,19 +395,35 @@ static bool fdt_translate_one(const void *fdt, int parent, int ac, int sc,
 	return false;
 }
 
-static u32 gl2_ftpm_classify_mmio_compat(const char *compat, int len)
+static u32 gl2_ftpm_classify_mmio_compat(const char *compat, int len, u32 *flags_out)
 {
 	int pos = 0;
 
+	*flags_out = GL2_PPL_MMIO_FLAG_DMA_GUARD;
 	while (pos < len) {
 		const char *s = compat + pos;
 		size_t slen = strnlen(s, (size_t)(len - pos));
 
 		if (slen >= 5 && strncmp(s, "apple,", 6) == 0) {
-			if (strstr(s, "dart"))
+			if (strstr(s, "dart")) {
+				u32 flags = GL2_PPL_MMIO_FLAG_DMA_GUARD |
+					    GL2_PPL_MMIO_FLAG_GL2_MEDIATED;
+
+				if (!strstr(s, "t8020") && !strstr(s, "t8103") &&
+				    !strstr(s, "t6000"))
+					flags |= GL2_PPL_MMIO_FLAG_DART_T8110;
+				*flags_out = flags;
 				return GL2_PPL_MMIO_KIND_DART;
-			if (strstr(s, "sart"))
+			}
+			if (strstr(s, "sart")) {
+				u32 flags = GL2_PPL_MMIO_FLAG_DMA_GUARD |
+					    GL2_PPL_MMIO_FLAG_GL2_MEDIATED;
+
+				if (strstr(s, "t6050") || strstr(s, "t8152"))
+					flags |= GL2_PPL_MMIO_FLAG_SART_V4;
+				*flags_out = flags;
 				return GL2_PPL_MMIO_KIND_SART;
+			}
 			if (strcmp(s, "apple,sep") == 0 || strstr(s, "-sep"))
 				return GL2_PPL_MMIO_KIND_SEP;
 			if (strstr(s, "agx"))
@@ -420,7 +436,7 @@ static u32 gl2_ftpm_classify_mmio_compat(const char *compat, int len)
 
 static void gl2_ftpm_add_mmio_boot(struct gl2_ftpm_state *st,
 				   struct gl2_ftpm_ro_view *ro,
-				   u64 pa, u64 size, u32 kind)
+				   u64 pa, u64 size, u32 kind, u32 flags)
 {
 	if (!size || pa > UINT64_MAX - size)
 		return;
@@ -446,7 +462,7 @@ static void gl2_ftpm_add_mmio_boot(struct gl2_ftpm_state *st,
 	r->base = aligned_pa;
 	r->size = aligned_sz;
 	r->kind = kind;
-	r->flags = GL2_PPL_MMIO_FLAG_DMA_GUARD;
+	r->flags = flags;
 	ro->ppl_mmio_count = st->ppl.mmio_count;
 }
 
@@ -471,7 +487,8 @@ static void gl2_ftpm_register_fdt_mmio(struct gl2_ftpm_state *st,
 		if (!compat || clen <= 0)
 			continue;
 
-		u32 kind = gl2_ftpm_classify_mmio_compat(compat, clen);
+		u32 base_flags = GL2_PPL_MMIO_FLAG_DMA_GUARD;
+		u32 kind = gl2_ftpm_classify_mmio_compat(compat, clen, &base_flags);
 
 		if (!kind)
 			continue;
@@ -496,12 +513,13 @@ static void gl2_ftpm_register_fdt_mmio(struct gl2_ftpm_state *st,
 			u64 addr = fdt_read_cells(e, ac);
 			u64 size = fdt_read_cells(e + ac, sc);
 			u64 pa = 0;
+			u32 rflags = (off == 0) ? base_flags : GL2_PPL_MMIO_FLAG_DMA_GUARD;
 
 			if (!size)
 				continue;
 			if (!fdt_translate_one(fdt, parent, ac, sc, addr, size, &pa))
 				continue;
-			gl2_ftpm_add_mmio_boot(st, ro, pa, size, kind);
+			gl2_ftpm_add_mmio_boot(st, ro, pa, size, kind, rflags);
 		}
 	}
 }
@@ -558,14 +576,16 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 	ro->ppl_dram_size = dram_size;
 
 	/*
-	 * Allocate dynamically sized PPL metadata (PPL_TABLE + PPL_WRC) in
-	 * general DRAM outside the CTXR exec window so only the 720 KiB core
-	 * consumes CTXR exec space.
+	 * Allocate dynamically sized PPL metadata (PPL_TABLE + PPL_WRC +
+	 * PPL_L2_WRC) in general DRAM outside the CTXR exec window so only the
+	 * 720 KiB core consumes CTXR exec space while scaling up to 512 GiB.
 	 */
 	u64 mask = (u64)GL2_FTPM_PAGE_SIZE - 1ULL;
 	u64 tbl_bytes = (max_pages + 1ULL) >> 1;
 	u64 tbl_size = (tbl_bytes + mask) & ~mask;
 	u64 wrc_size = ((max_pages * sizeof(uint16_t)) + mask) & ~mask;
+	u64 l2_blocks = (max_pages + 2047ULL) >> 11;
+	u64 l2_wrc_size = ((l2_blocks * sizeof(uint16_t)) + mask) & ~mask;
 
 	if (tbl_size == 0)
 		tbl_size = GL2_FTPM_PAGE_SIZE;
@@ -575,7 +595,11 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 		wrc_size = GL2_FTPM_PAGE_SIZE;
 	if (wrc_size > GL2_PPL_WRC_MAX_SIZE)
 		wrc_size = GL2_PPL_WRC_MAX_SIZE;
-	u64 meta_size = tbl_size + wrc_size;
+	if (l2_wrc_size == 0)
+		l2_wrc_size = GL2_FTPM_PAGE_SIZE;
+	if (l2_wrc_size > GL2_PPL_L2_WRC_MAX_SIZE)
+		l2_wrc_size = GL2_PPL_L2_WRC_MAX_SIZE;
+	u64 meta_size = tbl_size + wrc_size + l2_wrc_size;
 
 	if (meta_size > GL2_PPL_META_MAX_SIZE) {
 		printf("GL2-fTPM: PPL metadata size 0x%lx exceeds cap\n", meta_size);
@@ -603,6 +627,8 @@ static int gl2_ftpm_init_ppl(struct gl2_ftpm_state *st,
 	st->ppl.tbl_size = tbl_size;
 	st->ppl.wrc_off = GL2_PPL_TABLE_OFF + tbl_size;
 	st->ppl.wrc_size = wrc_size;
+	st->ppl.l2_wrc_off = GL2_PPL_TABLE_OFF + tbl_size + wrc_size;
+	st->ppl.l2_wrc_size = l2_wrc_size;
 
 	/* Pre-populate PPL_TABLE entries for the GL2 core carveout and PPL metadata. */
 	u8 *tbl = meta;
