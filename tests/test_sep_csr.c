@@ -1218,6 +1218,33 @@ static int xarm_cap_send(void *ctx, u64 msg0, u32 msg1)
     return 0;
 }
 
+/* The attach adds DART reservations before it reads the OS UUID; /chosen may move under it. */
+static void test_os_uuid_after_reservations(void)
+{
+    /* J713/J413 order: /reserved-memory before /chosen (build_fixture() has the J615 order). */
+    u8 dt[4096] ALIGNED(8), uuid[16];
+    assert(!fdt_create(dt, sizeof(dt)));
+    assert(!fdt_finish_reservemap(dt));
+    assert(!fdt_begin_node(dt, ""));
+    assert(!fdt_begin_node(dt, "reserved-memory"));
+    assert(!fdt_end_node(dt));
+    assert(!fdt_begin_node(dt, "chosen"));
+    assert(!fdt_end_node(dt));
+    assert(!fdt_end_node(dt));
+    assert(!fdt_finish(dt));
+    assert(!fdt_open_into(dt, dt, sizeof(dt)));
+    check(!sep_csr_os_uuid(dt, uuid), "no apfs-preboot-uuid gives no OS UUID");
+    int chosen = fdt_path_offset(dt, "/chosen");
+    assert(chosen >= 0 && !fdt_setprop_string(dt, chosen, "apfs-preboot-uuid",
+                                              "01234567-89ab-cdef-0123-456789abcdef"));
+    assert(fdt_add_subnode(dt, fdt_path_offset(dt, "/reserved-memory"), "aurora-sep-dart@4000") >= 0);
+    check(fdt_path_offset(dt, "/chosen") != chosen,
+          "a reservation before /chosen moves its offset (J713/J413 tree order)");
+    memset(uuid, 0, sizeof(uuid));
+    check(sep_csr_os_uuid(dt, uuid) && uuid[0] == 0x01 && uuid[15] == 0xef,
+          "OS UUID still found after a reservation moved /chosen");
+}
+
 static void test_xarm_apfs_and_service(void)
 {
     u8 parsed_uuid[16];
@@ -1708,6 +1735,7 @@ int main(int argc, char **argv)
     test_attach_policy();
     test_shmem_and_mock_attach();
     test_xarm_apfs_and_service();
+    test_os_uuid_after_reservations();
     test_xarm_nvme_handoff_policy();
 
     if (failures) {

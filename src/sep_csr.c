@@ -1355,6 +1355,19 @@ SEP_CSR_EXPORT int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *
     return 0;
 }
 
+/*
+ * Reads the OS volume UUID the SEP asks for (xARM GET_OS_UUID) from /chosen/apfs-preboot-uuid.
+ * Looks /chosen up itself: the attach adds DART reservations under /reserved-memory first, and on
+ * trees where /reserved-memory comes before /chosen that moves /chosen.
+ */
+SEP_CSR_EXPORT bool sep_csr_os_uuid(const void *dt, u8 out[16])
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int len = 0;
+    const char *text = chosen >= 0 ? fdt_getprop(dt, chosen, "apfs-preboot-uuid", &len) : NULL;
+    return text && !sep_xarm_parse_uuid(text, len, out);
+}
+
 /* ---- Stage 2 bare-metal runtime attach & handoff ---- */
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1389,7 +1402,7 @@ static bool stage2_warm_sep_present(void)
 }
 
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
-static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h,
+static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h,
                                  const struct sep_csr_log *log, u64 offset)
 {
     int sep_node = sep_node_offset(dt);
@@ -1453,10 +1466,7 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
     xarm_ctx.store = &xarm_store;
     xarm_ctx.xarm_in = (void *)h->xarm_in_pa;
     xarm_ctx.xarm_out = (void *)h->xarm_out_pa;
-    int ulen = 0;
-    const char *uuid_str = fdt_getprop(dt, chosen, "apfs-preboot-uuid", &ulen);
-    if (uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, xarm_ctx.os_uuid))
-        xarm_ctx.has_os_uuid = true;
+    xarm_ctx.has_os_uuid = sep_csr_os_uuid(dt, xarm_ctx.os_uuid);
 
     struct sep_csr_transport tp = {
         .ctx = asc,
@@ -1552,7 +1562,7 @@ int sep_csr_stage2_finish(void *dt)
     dc_cvac_range((void *)h.region_pa, h.region_size);
 
     /* Once we take ownership, Linux cannot safely retry a partial attach. */
-    int ret = stage2_try_attach_sep(dt, chosen, &h, &g_csr_log, offset);
+    int ret = stage2_try_attach_sep(dt, &h, &g_csr_log, offset);
     if (ret > 0)
         return required ? -1 : 0;
     if (ret < 0)
