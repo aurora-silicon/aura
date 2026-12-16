@@ -167,6 +167,36 @@ U-Boot (`EFI_AURORA_MEASURE`) adds an entry for every EFI image it loads.
 The record is only as good as the first stage that enforces: a stage nobody
 verified can write anything here.
 
+## Stage 2 SEP measured boot
+
+Stage 2 records component bytes in AURMBL01 using SHA-384. The embedded
+`initramfs` event covers the bytes passed to the kernel. The `stage1-info`
+event covers iBoot's trusted boot policy measurement when present.
+Each imported `aurora,measure-N` becomes a type 2 event named `prev-stage-N`
+with the original verdict. Its input is the exact seven-field property
+value, including the loading stage, policy, `next-stage`, verdict, key ID,
+security version and lowercase SHA-256 hex, separated by semicolons and
+excluding the terminating NUL. The loading stage supplies that evidence
+for the image it loaded. Stage 2 cannot reconstruct the original image
+from its SHA-256 digest. Imports occur at DT export, after the payload
+measurements and before the policy and command line. Missing evidence
+produces no corresponding event. Appraisers must require each expected
+component explicitly.
+
+On warm-boot SEP Macs (`sepfw-booted` in ADT), Stage 2 attaches SEP by default
+using its read-only NVMe/APFS xART (`xarm`) provider and ratchet-locks the
+measured boot log (`flags=0x06`) before Linux boots. The optional `/chosen`
+properties `aurora,no-sep-csr`, `aurora,sep-csr=0|off|false`, or
+`aurora,sep-csr-attach=0|off|false` opt out and leave SEP untouched for Linux.
+Setting `aurora,sep-csr-attach` to `ro` or `once` selects a write-once slot
+(`flags=0x00`). The boolean `aurora,sep-csr-required` forces attach and stops
+boot if unavailable, including under enforce. On cold-boot SEP Macs (such as
+M1 without `sepfw-booted`) or when xART is unavailable, optional attach leaves
+SEP untouched. Incomplete measurements prevent sealing. Once attach starts, a
+failure stops boot. Only a confirmed lock publishes `aurora,sep-handoff`, with
+five DMA reservations, any Aura-allocated DART page-table reservations, and a
+separate log reservation.
+
 ## What a stage that does not enforce trusts
 
 - The ESP. A Stage 1 that does not enforce starts whatever Stage 2 the ESP
@@ -181,7 +211,9 @@ verified can write anything here.
 ### Fitting the Stage 2 diagnostic strings
 
 An ESP Stage 2 build can add `PACK_LOGS=1` to reduce space below the DCP log
-buffer. The option is off by default. Keep the same linker assertions and check
+buffer. It defaults to `1` for `ESP_STAGE2=1` builds with `SECBOOT=audit` or
+`SECBOOT=enforce` (overridable with `PACK_LOGS=0`) and stays off by default
+otherwise. Keep the same linker assertions and check
 the resulting image with `python3 tools/stage1_room.py build/aura-raw.elf`.
 Changing this setting changes the image. Sign and measure the exact build
 selected for deployment.
