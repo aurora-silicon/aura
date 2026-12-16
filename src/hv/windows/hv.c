@@ -1615,7 +1615,9 @@ static void hv_windows_standalone_power_off(void)
  * put to sleep first left the Mac neither running nor restarted, with a black panel (J815).
  *
  * Windows has closed its disks before this call, so from the first line a watchdog bounds the
- * rest, and a fault here goes on to the reset instead of parking.
+ * rest, and a fault here goes on to the reset instead of parking. The one exception is a guest
+ * that drives ANS itself (J514s): MBSE = phra waits for its controller's shutdown. Without it,
+ * flush_and_reboot() parks with the same warning as before, until the backstop resets the Mac.
  */
 static void hv_windows_standalone_restart(void)
 {
@@ -1632,9 +1634,12 @@ static void hv_windows_standalone_restart(void)
     else if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
         printf("HV: standalone restart: MBSE = rest failed\n");
 
-    pmu_set_win_note(hv_ahci_nvme_reset_close() ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
+    /* A guest that drives ANS itself (J514s): no MBSE = phra before its controller's CC.SHN. */
+    bool guest_nvme_down = hv_guest_nvme_reset_close();
+    bool nvme_down = hv_ahci_nvme_reset_close() && guest_nvme_down;
+    pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
 
-    if (smc) {
+    if (smc && guest_nvme_down) {
         pmu_set_win_note(PMU_WIN_PHRA);
         if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
             printf("HV: standalone restart: MBSE = phra failed\n");
