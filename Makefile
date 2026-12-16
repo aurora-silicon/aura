@@ -423,7 +423,7 @@ ifeq ($(GL2_PTMON),1)
 ifeq ($(STAGE1_BUILD),1)
 $(error GL2_PTMON requires a Stage 2 build (ESP_STAGE2=1))
 endif
-OBJECTS += gl2_pt_loader_core.o gl2_ptmon_blob.o
+OBJECTS += gl2_pt_loader_core.o gl2_pt_dt.o gl2_ptmon_blob.o
 endif
 
 ifeq ($(STAGE1_BUILD),1)

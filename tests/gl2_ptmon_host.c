@@ -15,7 +15,9 @@
 
 #include "boot_options.h"
 #include "gl2_pt_core.h"
+#include "gl2_pt_dt.h"
 #include "gl2_ptmon_select.h"
+#include "libfdt/libfdt.h"
 
 #define TEST_RAM_BASE		0x100000000ULL
 #define TEST_RAM_PAGES		6144ULL
@@ -3964,6 +3966,172 @@ static void test_switch_user_root_preserves_4k_granule(void)
 	env_destroy(&env);
 }
 
+static void build_test_handoff_fdt(void *buf, int bufsize, uint64_t mon_pa,
+				   bool drop_cpu2_reg, bool disable_all_cpus)
+{
+	assert(fdt_create_empty_tree(buf, bufsize) == 0);
+
+	int resv = fdt_add_subnode(buf, 0, "reserved-memory");
+	assert(resv >= 0);
+	assert(fdt_setprop_u32(buf, resv, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(buf, resv, "#size-cells", 2) == 0);
+	assert(fdt_setprop_empty(buf, resv, "ranges") == 0);
+
+	char mon_name[64];
+	snprintf(mon_name, sizeof(mon_name), "aura-gl2-ftpm@%lx", (unsigned long)mon_pa);
+	int mnode = fdt_add_subnode(buf, resv, mon_name);
+	assert(mnode >= 0);
+	fdt64_t mreg[2] = { cpu_to_fdt64(mon_pa), cpu_to_fdt64(0x54000ULL) };
+	assert(fdt_setprop(buf, mnode, "reg", mreg, sizeof(mreg)) == 0);
+	assert(fdt_setprop_empty(buf, mnode, "no-map") == 0);
+
+	int cpus = fdt_add_subnode(buf, 0, "cpus");
+	assert(cpus >= 0);
+	/* fdt_add_subnode prepends, so add 2..0 to get FDT order cpu@0, cpu@1, cpu@2 */
+	for (int idx = 2; idx >= 0; idx--) {
+		uint32_t i = (uint32_t)idx;
+		char cname[32];
+		snprintf(cname, sizeof(cname), "cpu@%u", i);
+		int cnode = fdt_add_subnode(buf, cpus, cname);
+		assert(cnode >= 0);
+		if (!(drop_cpu2_reg && i == 2U))
+			assert(fdt_setprop_u64(buf, cnode, "reg", 0x100ULL + i) == 0);
+		assert(fdt_setprop_string(buf, cnode, "enable-method", "spin-table") == 0);
+		assert(fdt_setprop_u64(buf, cnode, "cpu-release-addr",
+				       0x900000000ULL + (i * 0x1000ULL)) == 0);
+		if (disable_all_cpus)
+			assert(fdt_setprop_string(buf, cnode, "status", "disabled") == 0);
+	}
+
+	int chosen = fdt_add_subnode(buf, 0, "chosen");
+	assert(chosen >= 0);
+	assert(fdt_setprop_u64(buf, chosen, "aurora,s2r-mailbox", 0x910000000ULL) == 0);
+
+	assert(fdt_pack(buf) == 0);
+}
+
+static void assert_fdt_fallback_intact(const void *fdt, const void *orig, uint32_t orig_size)
+{
+	assert(fdt_check_header(fdt) == 0);
+	assert(fdt_totalsize(fdt) == orig_size);
+	assert(memcmp(fdt, orig, orig_size) == 0);
+
+	assert(fdt_path_offset(fdt, "/firmware/gl2-ptmon") < 0);
+	for (uint32_t i = 0; i < 3U; i++) {
+		char path[32];
+		snprintf(path, sizeof(path), "/cpus/cpu@%u", i);
+		int cnode = fdt_path_offset(fdt, path);
+		assert(cnode >= 0);
+		const char *em = fdt_getprop(fdt, cnode, "enable-method", NULL);
+		assert(em != NULL && strcmp(em, "spin-table") == 0);
+		int rlen = 0;
+		const void *ra = fdt_getprop(fdt, cnode, "cpu-release-addr", &rlen);
+		assert(ra != NULL && rlen == 8);
+	}
+	int chosen = fdt_path_offset(fdt, "/chosen");
+	assert(chosen >= 0);
+	int mlen = 0;
+	assert(fdt_getprop(fdt, chosen, "aurora,s2r-mailbox", &mlen) != NULL && mlen == 8);
+	assert(fdt_getprop(fdt, chosen, "aurora,s2r-method", NULL) == NULL);
+}
+
+static void test_transactional_dt_publish_and_rollback(void)
+{
+	const uint64_t mon_pa = 0x800800000ULL;
+	const uint64_t aux_pa = 0x810000000ULL;
+	const uint64_t aux_size = 0x400000ULL;
+	uint8_t fdt[8192];
+	uint8_t orig[8192];
+	uint8_t scratch[8192];
+	uint64_t mpidrs[GL2_PT_MAX_CPUS];
+	size_t n_cpus = 0xdeadU;
+
+	/* 1. Mid-CPU-loop failure (CPU 2 missing reg after CPUs 0..1 mutated in scratch) */
+	build_test_handoff_fdt(fdt, sizeof(fdt), mon_pa, true, false);
+	uint32_t orig_sz = fdt_totalsize(fdt);
+	memcpy(orig, fdt, orig_sz);
+	memset(mpidrs, 0xAA, sizeof(mpidrs));
+	assert(gl2_pt_publish_dt_tx(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				    aux_pa, aux_size, GL2_PT_MODE_FULL,
+				    mpidrs, GL2_PT_MAX_CPUS, &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, orig, orig_sz);
+	assert(n_cpus == 0xdeadU);
+
+	/* 2. Zero enabled CPUs -> fails cleanly with FDT untouched */
+	build_test_handoff_fdt(fdt, sizeof(fdt), mon_pa, false, true);
+	orig_sz = fdt_totalsize(fdt);
+	memcpy(orig, fdt, orig_sz);
+	assert(gl2_pt_publish_dt_tx(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				    aux_pa, aux_size, GL2_PT_MODE_FULL,
+				    mpidrs, GL2_PT_MAX_CPUS, &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, orig, orig_sz);
+
+	/* 3. NULL scratch (simulates OOM) -> fails cleanly with FDT untouched */
+	build_test_handoff_fdt(fdt, sizeof(fdt), mon_pa, false, false);
+	orig_sz = fdt_totalsize(fdt);
+	memcpy(orig, fdt, orig_sz);
+	assert(gl2_pt_publish_dt_tx(fdt, NULL, (int)sizeof(fdt), mon_pa,
+				    aux_pa, aux_size, GL2_PT_MODE_FULL,
+				    mpidrs, GL2_PT_MAX_CPUS, &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, orig, orig_sz);
+
+	/* 4. Exhaustive FDT_ERR_NOSPACE sweep across every intermediate failure boundary */
+	bool saw_fail = false;
+	bool saw_pass = false;
+
+	for (int limit = (int)orig_sz; limit <= (int)orig_sz + 2048; limit += 16) {
+		memcpy(fdt, orig, orig_sz);
+		n_cpus = 0xdeadU;
+		int rc = gl2_pt_publish_dt_tx(fdt, scratch, limit, mon_pa,
+					      aux_pa, aux_size, GL2_PT_MODE_FULL,
+					      mpidrs, GL2_PT_MAX_CPUS, &n_cpus);
+		if (rc != 0) {
+			saw_fail = true;
+			assert_fdt_fallback_intact(fdt, orig, orig_sz);
+			assert(n_cpus == 0xdeadU);
+		} else {
+			saw_pass = true;
+			assert(fdt_check_header(fdt) == 0);
+			assert(fdt_totalsize(fdt) <= (uint32_t)limit);
+			assert(n_cpus == 3U);
+			assert(mpidrs[0] == 0x100ULL && mpidrs[1] == 0x101ULL &&
+			       mpidrs[2] == 0x102ULL);
+			int pnode = fdt_path_offset(fdt, "/firmware/gl2-ptmon");
+			assert(pnode >= 0);
+			const char *mode_s = fdt_getprop(fdt, pnode, "aurora,mode", NULL);
+			assert(mode_s != NULL && strcmp(mode_s, "full") == 0);
+			for (uint32_t i = 0; i < 3U; i++) {
+				char path[32];
+				snprintf(path, sizeof(path), "/cpus/cpu@%u", i);
+				int cnode = fdt_path_offset(fdt, path);
+				assert(cnode >= 0);
+				assert(fdt_getprop(fdt, cnode, "cpu-release-addr", NULL) == NULL);
+				const char *em = fdt_getprop(fdt, cnode, "enable-method", NULL);
+				assert(em != NULL && strcmp(em, "aurora,gl2-ptmon") == 0);
+			}
+			int chosen = fdt_path_offset(fdt, "/chosen");
+			assert(chosen >= 0);
+			assert(fdt_getprop(fdt, chosen, "aurora,s2r-mailbox", NULL) == NULL);
+			const char *sm = fdt_getprop(fdt, chosen, "aurora,s2r-method", NULL);
+			assert(sm != NULL && strcmp(sm, "aurora,gl2-ptmon") == 0);
+			break;
+		}
+	}
+	assert(saw_fail && saw_pass);
+
+	/* 5. REGS mode publishes aurora,mode="regs" and mon-ttbr0 reserved region */
+	memcpy(fdt, orig, orig_sz);
+	assert(gl2_pt_publish_dt_tx(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				    aux_pa, 0x10000ULL, GL2_PT_MODE_REGS,
+				    mpidrs, GL2_PT_MAX_CPUS, &n_cpus) == 0);
+	int pnode = fdt_path_offset(fdt, "/firmware/gl2-ptmon");
+	assert(pnode >= 0);
+	const char *mode_s = fdt_getprop(fdt, pnode, "aurora,mode", NULL);
+	assert(mode_s != NULL && strcmp(mode_s, "regs") == 0);
+	assert(fdt_getprop(fdt, pnode, "aurora,frame-record-size", NULL) == NULL);
+	assert(fdt_path_offset(fdt, "/reserved-memory/aurora-gl2-ptmon-ttbr0@810000000") >= 0);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -3993,6 +4161,7 @@ int main(void)
 	test_secondary_reset_diag_v18();
 	test_el2_exc_park_predicate();
 	test_switch_user_root_preserves_4k_granule();
+	test_transactional_dt_publish_and_rollback();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }

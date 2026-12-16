@@ -15,7 +15,9 @@
 #ifdef GL2_PTMON
 #include "boot_options.h"
 #include "gl2_pt_core.h"
+#include "gl2_pt_dt.h"
 #include "gl2_ptmon_select.h"
+#include "malloc.h"
 #include "../build/gl2_ptmon_blob_hash.h"
 #endif
 
@@ -693,129 +695,25 @@ static void gl2_pt_mark_range_clamped(struct gl2_pt_state *pt, u64 pa, u64 size)
 static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 			     u64 aux_pa, u64 aux_size, u32 mode)
 {
-	if (fdt_open_into(fdt, fdt, fdt_bufsize))
+	if (!fdt || fdt_bufsize <= 0)
 		return -1;
 
-	int resv = fdt_path_offset(fdt, "/reserved-memory");
-	if (resv < 0)
-		goto fail;
+	void *scratch = malloc((size_t)fdt_bufsize);
+	if (!scratch)
+		return -1;
 
-	char mon_name[64];
-	snprintf(mon_name, sizeof(mon_name), "aura-gl2-ftpm@%lx", mon_pa);
-	int mon_rnode = fdt_subnode_offset(fdt, resv, mon_name);
-	if (mon_rnode < 0)
-		goto fail;
-
-	u32 mon_ph = fdt_get_phandle(fdt, mon_rnode);
-	if (!mon_ph || mon_ph == UINT32_MAX) {
-		if (fdt_generate_phandle(fdt, &mon_ph) ||
-		    fdt_setprop_u32(fdt, mon_rnode, "phandle", mon_ph))
-			goto fail;
-	}
-
-	bool regs_only = (mode == GL2_PT_MODE_REGS);
-	char aux_name[64];
-	snprintf(aux_name, sizeof(aux_name),
-		 regs_only ? "aurora-gl2-ptmon-ttbr0@%lx" : "aurora-gl2-ptmon-ft@%lx",
-		 aux_pa);
-	int aux_rnode = fdt_subnode_offset(fdt, resv, aux_name);
-	if (aux_rnode < 0)
-		aux_rnode = fdt_add_subnode(fdt, resv, aux_name);
-	if (aux_rnode < 0)
-		goto fail;
-
-	u32 aux_ph = 0;
-	fdt64_t aux_reg[2] = { cpu_to_fdt64(aux_pa), cpu_to_fdt64(aux_size) };
-	if (fdt_generate_phandle(fdt, &aux_ph) ||
-	    fdt_setprop_u32(fdt, aux_rnode, "phandle", aux_ph) ||
-	    fdt_setprop(fdt, aux_rnode, "reg", aux_reg, sizeof(aux_reg)) ||
-	    fdt_setprop_empty(fdt, aux_rnode, "no-map"))
-		goto fail;
-
-	int fw = fdt_path_offset(fdt, "/firmware");
-	if (fw < 0)
-		fw = fdt_add_subnode(fdt, 0, "firmware");
-	if (fw < 0)
-		goto fail;
-
-	int pnode = fdt_subnode_offset(fdt, fw, "gl2-ptmon");
-	if (pnode < 0)
-		pnode = fdt_add_subnode(fdt, fw, "gl2-ptmon");
-	if (pnode < 0)
-		goto fail;
-
-	static const char full_mem_names[] = "monitor\0frame-table";
-	static const char regs_mem_names[] = "monitor\0mon-ttbr0";
-	fdt32_t mem_regs[2] = { cpu_to_fdt32(mon_ph), cpu_to_fdt32(aux_ph) };
-	fdt32_t entry_offs[2] = {
-		cpu_to_fdt32(GL2_FTPM_SETUP_OFF),
-		cpu_to_fdt32(GL2_FTPM_ENTRY_OFF),
-	};
-
-	if (fdt_setprop_string(fdt, pnode, "compatible", "aurora,gl2-ptmon-v1") ||
-	    fdt_setprop_string(fdt, pnode, "aurora,mode", regs_only ? "regs" : "full") ||
-	    fdt_setprop(fdt, pnode, "memory-region", mem_regs, sizeof(mem_regs)) ||
-	    fdt_setprop(fdt, pnode, "memory-region-names",
-			regs_only ? regs_mem_names : full_mem_names,
-			regs_only ? sizeof(regs_mem_names) : sizeof(full_mem_names)) ||
-	    fdt_setprop_u32(fdt, pnode, "aurora,granule-size", GL2_PT_PAGE_SIZE) ||
-	    (!regs_only &&
-	     fdt_setprop_u32(fdt, pnode, "aurora,frame-record-size", sizeof(uint64_t))) ||
-	    fdt_setprop(fdt, pnode, "aurora,entry-offsets", entry_offs, sizeof(entry_offs)) ||
-	    fdt_setprop_u32(fdt, pnode, "aurora,max-cpus", GL2_PT_MAX_CPUS) ||
-	    fdt_setprop_string(fdt, pnode, "status", "okay"))
-		goto fail;
-
-	/*
-	 * Remove kernel-writable start/wake addresses from the handoff FDT and
-	 * build the hardware-MPIDR -> dense FDT logical CPU slot table matching
-	 * Linux of_parse_and_init_cpus() (boot CPU at slot 0, remaining enabled
-	 * /cpus/cpu@* nodes in FDT order at slots 1..N-1).
-	 */
 	u64 dt_mpidrs[GL2_PT_MAX_CPUS];
 	size_t n_dt_cpus = 0;
+	int rc = gl2_pt_publish_dt_tx(fdt, scratch, fdt_bufsize, mon_pa,
+				      aux_pa, aux_size, mode,
+				      dt_mpidrs, GL2_PT_MAX_CPUS, &n_dt_cpus);
+	free(scratch);
+	if (rc != 0)
+		return -1;
 
-	int cpus = fdt_path_offset(fdt, "/cpus");
-	if (cpus >= 0) {
-		int cnode;
-		fdt_for_each_subnode(cnode, fdt, cpus) {
-			const char *cname = fdt_get_name(fdt, cnode, NULL);
-			if (!cname || strncmp(cname, "cpu@", 4) != 0)
-				continue;
-			fdt_delprop(fdt, cnode, "cpu-release-addr");
-			const char *status = fdt_getprop(fdt, cnode, "status", NULL);
-			if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
-				continue;
-			u64 reg_mpidr = 0;
-			if (!read_fdt_u64_prop(fdt, cnode, "reg", &reg_mpidr))
-				goto fail;
-			if (n_dt_cpus >= GL2_PT_MAX_CPUS)
-				goto fail;
-			dt_mpidrs[n_dt_cpus++] = reg_mpidr;
-			if (fdt_setprop_string(fdt, cnode, "enable-method", "aurora,gl2-ptmon"))
-				goto fail;
-		}
-	}
-	if (n_dt_cpus == 0)
-		goto fail;
 	gl2_ptmon_cpu_map_build(gl2_ptmon_cpu_mpidr, GL2_PT_MAX_CPUS,
 				mrs(MPIDR_EL1), dt_mpidrs, n_dt_cpus);
-
-	int chosen = fdt_path_offset(fdt, "/chosen");
-	if (chosen >= 0) {
-		fdt_delprop(fdt, chosen, "aurora,s2r-mailbox");
-		if (fdt_setprop_string(fdt, chosen, "aurora,s2r-method", "aurora,gl2-ptmon"))
-			goto fail;
-	}
-
-	return fdt_pack(fdt) ? -1 : 0;
-
-fail:
-	pnode = fdt_path_offset(fdt, "/firmware/gl2-ptmon");
-	if (pnode >= 0)
-		fdt_del_node(fdt, pnode);
-	fdt_pack(fdt);
-	return -1;
+	return 0;
 }
 
 static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
