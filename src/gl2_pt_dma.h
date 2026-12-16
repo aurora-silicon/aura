@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
+#ifndef __GL2_PT_DMA_H__
+#define __GL2_PT_DMA_H__
+
+/*
+ * Freestanding DMA isolation module for the GL2 page-table monitor:
+ *   - GL2_PT_FRAME_DART_PT ownership (promote/demote with zero-check and refcounts)
+ *   - Mediated DART page-table writes (WRITE_ENTRY, CMPXCHG_ENTRY, WRITE_RANGE)
+ *   - DART and SART MMIO registration, Stage-1/Stage-2 RO lockdown, and mediated
+ *     32-bit register writes (TCR bypass block, TTBR root pinning, SART bounds)
+ *   - GL2_PT_OP_DMA_CHECK_PA physical DMA target validation
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "gl2_pt_core.h"
+
+/* Lock-free overlap check used by Stage-1 and Stage-2 leaf validators */
+bool gl2_pt_dma_mmio_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
+
+/* Called from gl2_pt_retype() for GL2_PT_FRAME_DART_PT transitions */
+int64_t gl2_pt_dma_retype_to_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
+				     uint64_t page_pa, uint64_t pt_level,
+				     uint64_t pt_flags);
+int64_t gl2_pt_dma_retype_from_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
+				       uint64_t page_pa);
+
+/* DART mediation operations (0x0120..0x0124) */
+int64_t gl2_pt_dma_dart_register_mmio(struct gl2_pt_state *pt, uint32_t cpu_id,
+				      uint64_t pa_base, uint64_t size,
+				      uint64_t flags);
+int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
+				     uint64_t mmio_va, uint64_t val64,
+				     uint64_t flags);
+int64_t gl2_pt_dma_dart_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
+				    uint64_t table_pa, uint64_t index,
+				    uint64_t new_pte, uint64_t level_and_flags);
+int64_t gl2_pt_dma_dart_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
+				      uint64_t table_pa, uint64_t index,
+				      uint64_t expected_old_pte, uint64_t new_pte,
+				      uint64_t level_and_flags,
+				      uint64_t *actual_old_out);
+int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
+				    uint64_t table_pa, uint64_t start_and_count,
+				    uint64_t first_pte, uint64_t pa_step,
+				    uint64_t mode_and_flags,
+				    uint64_t *fail_idx_out);
+
+/* SART and general DMA mediation operations (0x0140..0x0142) */
+int64_t gl2_pt_dma_sart_register_mmio(struct gl2_pt_state *pt, uint32_t cpu_id,
+				      uint64_t pa_base, uint64_t size,
+				      uint64_t flags);
+int64_t gl2_pt_dma_sart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
+				     uint64_t mmio_va, uint64_t val64,
+				     uint64_t flags);
+int64_t gl2_pt_dma_check_pa(const struct gl2_pt_state *pt, uint64_t pa,
+			    uint64_t size, uint64_t flags);
+
+/* Abort cleanup hook: release pt->dma.lock if held by the faulting CPU */
+void gl2_pt_dma_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
+
+#endif /* __GL2_PT_DMA_H__ */

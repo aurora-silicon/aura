@@ -1,4 +1,4 @@
-# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.8)
+# GL2 Page-Table Monitor Firmware Interface Specification (ABI v1.9)
 
 This document is the normative specification for the AArch64 Guarded Level 2
 (GL2) page-table and system-register monitor interface defined in
@@ -150,7 +150,7 @@ the mailbox, signature verification and log replay.
    final cache clean and `wfi`. On wake, the bootloader reset stub re-runs step
    6 and transitions the CPU to `REARMED`.
 
-### Complete opcode table (ABI v1.8, `0x0100..0x011E`)
+### Complete opcode table (ABI v1.9, `0x0100..0x0142`)
 
 Calling convention: `x0 = opcode`, `x1..x5 = arg0..arg4` (unused arguments must
 be `0`); returns `x0 = status` (`>= 0` on success, negative `GL2_PT_ERR_*` on
@@ -162,8 +162,8 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
-| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010008`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT bits clear) | All supported feature bits (`REGS_MODE = 0`) |
-| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..21)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10816`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10816`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
+| `0x0100` | `VERSION` | `0..0` | `x0 = 0x00010009`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0` (PT and DMA bits clear) | All supported feature bits including `DMA_DART` (`BIT(22)`) and `DMA_SART` (`BIT(23)`) (`REGS_MODE = 0`) |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..24)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10816`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_DMA_MMIO = 64`, `DMA_MMIO_COUNT = 0`, `MAX_DMA_TTBR_PINS = 256`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10816`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_DMA_MMIO = 64`, `DMA_MMIO_COUNT`, `MAX_DMA_TTBR_PINS = 256`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk + monitor-window freeze |
 | `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
@@ -192,6 +192,14 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x011C` | `GET_STATS` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = op (0x0100..0x011F)` / `0` (total calls) / `1` (total errors), `x3 = flags` (`BIT(0)` = reset CPU counters) | `x0 = 0`, `x1 = count` | Reads (or resets) per-CPU per-op counter | Identical |
 | `0x011D` | `GET_LAST_ERR` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = field` (`0`=summary, `1`=arg0, `2`=arg1, `3`=seq, `4`=code, `5`=op), `x3 = flags` (`BIT(0)` = clear) | `x0 = 0`, `x1 = val` | Returns last refusal details (`field=0`: `err32 \| op16<<32 \| seq16<<48`) without debugger | Identical |
 | `0x011E` | `SET_PANIC_ENTRY` | `x1 = entry_va` (`0` = clear before arming), `x2 = panic_arg`, `x3..x5 = 0` | `x0 = 0`, `x1 = 0` | Registers kernel upper-half panic entry for non-intact GL2 aborts (`GXF_ABORT_EL1`, bad SP); 4-byte aligned upper-half VA | Same, plus walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
+| `0x0120` | `DART_REGISTER_MMIO` | `x1 = pa_base`, `x2 = size`, `x3 = flags` (`BIT(0)` = T8110/DART2, else T8020/DART1) | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Registers a 16 KiB-aligned DART MMIO window outside RAM/monitor carveouts; rejects Stage-1 writable and Stage-2 mappings overlapping it (idempotent on exact match) |
+| `0x0121` | `DART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RW (SPRR slot 8) inside a registered DART window; rejects TCR bypass bits, requires valid `TTBR` to target a `GL2_PT_FRAME_DART_PT` root of matching format and pins its `aux_cnt` idempotently |
+| `0x0122` | `DART_WRITE_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = new_pte`, `x4 = lvl[1:0] \| F_MMIO[8]` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Writes a validated DART branch (`lvl 1..2 -> DART_PT` child at `lvl+1` with matching format) or leaf (`lvl 3 -> ORDINARY` RAM pinned against retype, or non-sensitive MMIO when `F_MMIO` set) |
+| `0x0123` | `DART_CMPXCHG_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = old`, `x4 = new`, `x5 = lvl[1:0] \| F_MMIO[8]` | `x0 = -95` (`REGS`) / `0` or `-11`, `x1 = actual` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Atomic validated CAS on a `GL2_PT_FRAME_DART_PT` slot (rolls back acquired ref on `-EAGAIN`) |
+| `0x0124` | `DART_WRITE_RANGE` | `x1 = tbl_pa`, `x2 = idx \| cnt<<32`, `x3 = first_pte`, `x4 = pa_step`, `x5 = mode[7:0] \| F_MMIO[8]` | `x0 = -95` (`REGS`) / `0`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | All-or-nothing leaf `SET` (mode 0) or `CLEAR` (mode 1) for up to `GL2_PT_MAX_RANGE` (512) contiguous entries in a level-3 `DART_PT` page |
+| `0x0140` | `SART_REGISTER_MMIO` | `x1 = pa_base`, `x2 = size`, `x3 = flags` (`0`=v0, `BIT(0)`=v2, `BIT(1)`=v3, `BIT(2)`=v4) | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Registers a 16 KiB-aligned SART MMIO window outside RAM/monitor carveouts; rejects Stage-1 writable and Stage-2 mappings overlapping it |
+| `0x0141` | `SART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RW inside a registered SART window and validates every enabled SARTv0/v2/v3/v4 region strictly against `GL2_PT_FRAME_ORDINARY` RAM |
+| `0x0142` | `DMA_CHECK_PA` | `x1 = pa`, `x2 = size`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Returns `0` iff `[pa, pa + size)` lies wholly in tracked non-frozen `GL2_PT_FRAME_ORDINARY` RAM |
 
 ### Direct read-only diagnostics, liveness breadcrumbs, and crash record (`RO_VIEW`)
 
