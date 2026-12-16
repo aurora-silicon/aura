@@ -6734,6 +6734,241 @@ static void test_batch_range_chprot_and_abort_valid_cnt(void)
 	env_destroy(&env);
 }
 
+struct wide_ref_worker_arg {
+	struct gl2_pt_state *pt;
+	uint32_t cpu_id;
+	uint64_t l3_pa;
+	uint64_t target_pa;
+	uint32_t iters;
+};
+
+static void *wide_ref_worker(void *opaque)
+{
+	struct wide_ref_worker_arg *w = (struct wide_ref_worker_arg *)opaque;
+	uint64_t pte_uro = mk_l3_pte(w->target_pa, PTE_SLOT15_URO);
+	uint64_t pte_urw = mk_l3_pte(w->target_pa, PTE_SLOT7_URW);
+
+	for (uint32_t i = 0; i < w->iters; i++) {
+		/* Map 4 slots (+4), unmap 2 (-2), map 2 (+2), unmap 4 (-4): net 0 */
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 0, pte_uro, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 1, pte_urw, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 2, pte_uro, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 3, pte_urw, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 0, 0, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 2, 0, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 4, pte_uro, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 5, pte_urw, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 1, 0, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 3, 0, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 4, 0, 3) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(w->pt, w->cpu_id, w->l3_pa, 5, 0, 3) == GL2_PT_OK);
+		if ((i & 0x3FU) == 0U) {
+			/* Retype MUST stay refused while high-bit ref_cnt > 0 */
+			assert(gl2_pt_retype(w->pt, w->cpu_id, w->target_pa,
+					     GL2_PT_FRAME_PT, 3, 0) == GL2_PT_ERR_BUSY);
+		}
+	}
+	return NULL;
+}
+
+static void test_wide_ordinary_refcnt(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	const uint64_t pfn_kroot = 40;
+	const uint64_t pfn_kl3 = 41;
+	const uint64_t pfn_ul2 = 42;
+	const uint64_t pfn_ul3 = 43;
+	const uint64_t pfn_s2l2 = 44;
+	const uint64_t pfn_s2l3 = 45;
+	const uint64_t pfn_u4l2 = 46;
+	const uint64_t pfn_u4l3 = 47;
+	const uint64_t pfn_ord = 50;
+	const uint64_t pfn_kexec = 51;
+	const uint64_t pfn_worker_l3[4] = { 60, 61, 62, 63 };
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ul2), GL2_PT_FRAME_PT, 2, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ul3), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2l2), GL2_PT_FRAME_S2_PT, 2, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2l3), GL2_PT_FRAME_S2_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u4l2), GL2_PT_FRAME_USER_4K_PT, 2, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u4l3), GL2_PT_FRAME_USER_4K_PT, 3, 0) ==
+	       GL2_PT_OK);
+	for (uint32_t c = 0; c < 4U; c++) {
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_worker_l3[c]),
+				     GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	}
+
+	struct scan_cfg scan = { 0 };
+
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_kexec), 1, 0,
+				   test_exec_scanner, &scan, NULL) == GL2_PT_OK);
+
+	/* 1) ORDINARY counts above 2^25 (and across 2^32) via Stage-1 URO and Stage-2 writable */
+	assert(gl2_fr_ref_max(GL2_PT_FRAME_ORDINARY) == GL2_FR_WIDE_REF_MAX);
+	assert(gl2_fr_ref_max(GL2_PT_FRAME_KERNEL_EXEC) == GL2_FR_WIDE_REF_MAX);
+
+	env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false,
+					  GL2_FR_REF_MAX, 0, 0);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == GL2_FR_REF_MAX);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_ord]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_ord]) == 0U);
+	assert(!gl2_fr_is_frozen(env.frames[pfn_ord]));
+
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0,
+				  mk_l3_pte(pfn_pa(pfn_ord), PTE_SLOT15_URO), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == GL2_FR_REF_MAX + 1ULL); /* 2^25 */
+	assert(gl2_fr_valid_cnt(env.frames[pfn_ord]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_ord]) == 0U);
+
+	/* Stage-2 writable acquire must also preserve and increment wide ref_cnt above 2^25 */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 0,
+				  mk_s2_l3_pte(pfn_pa(pfn_ord), true, true, false), 3) ==
+	       GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == GL2_FR_REF_MAX + 2ULL);
+
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == GL2_FR_REF_MAX);
+
+	/* Cross 2^32 boundary: zero 32-bit truncation in Stage-1 or Stage-2 */
+	env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false,
+					  0xFFFFFFFFULL, 0, 0);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0,
+				  mk_l3_pte(pfn_pa(pfn_ord), PTE_SLOT15_URO), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 0x100000000ULL);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 0,
+				  mk_s2_l3_pte(pfn_pa(pfn_ord), true, true, false), 3) ==
+	       GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 0x100000001ULL);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 0xFFFFFFFFULL);
+
+	/* Exact 53-bit ceiling still refuses with -EOVERFLOW without wrapping */
+	env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false,
+					  GL2_FR_WIDE_REF_MAX, 0, 0);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0,
+				  mk_l3_pte(pfn_pa(pfn_ord), PTE_SLOT15_URO), 3) ==
+	       GL2_PT_ERR_OVERFLOW);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 0,
+				  mk_s2_l3_pte(pfn_pa(pfn_ord), true, true, false), 3) ==
+	       GL2_PT_ERR_OVERFLOW);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == GL2_FR_WIDE_REF_MAX);
+
+	/* KERNEL_EXEC also supports wide ref_cnt above 2^25 */
+	env.frames[pfn_kexec] = gl2_fr_make(GL2_PT_FRAME_KERNEL_EXEC, 0, 0, false,
+					    GL2_FR_REF_MAX, 0, 0);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(pfn_pa(pfn_kexec), PTE_SLOT10_KRX), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_kexec]) == GL2_FR_REF_MAX + 1ULL);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kexec), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_kexec]) == GL2_FR_REF_MAX);
+	env.frames[pfn_kexec] = gl2_fr_make(GL2_PT_FRAME_KERNEL_EXEC, 0, 0, false, 0, 0, 0);
+
+	/* 2) Retype refused whenever any bit of the 53-bit ref_cnt is non-zero */
+	const uint64_t high_only_refs[] = { 1ULL << 25, 1ULL << 32, 1ULL << 52 };
+
+	for (size_t i = 0; i < sizeof(high_only_refs) / sizeof(high_only_refs[0]); i++) {
+		env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false,
+						  high_only_refs[i], 0, 0);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) ==
+		       GL2_PT_ERR_BUSY);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_USER_4K_PT, 3, 0) ==
+		       GL2_PT_ERR_BUSY);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_S2_PT, 3, 0) ==
+		       GL2_PT_ERR_BUSY);
+		assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_ord), 1, 0,
+					   test_exec_scanner, &scan, NULL) == GL2_PT_ERR_BUSY);
+	}
+
+	/* 3) Concurrent mixed inc/dec across 4 threads crossing 2^32 stays exact */
+	const uint64_t seed_ref = 0xFFFFFFF0ULL;
+
+	env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, seed_ref, 0, 0);
+	pthread_t tids[4];
+	struct wide_ref_worker_arg wargs[4];
+
+	for (uint32_t c = 0; c < 4U; c++) {
+		wargs[c] = (struct wide_ref_worker_arg){
+			.pt = &env.pt,
+			.cpu_id = c,
+			.l3_pa = pfn_pa(pfn_worker_l3[c]),
+			.target_pa = pfn_pa(pfn_ord),
+			.iters = 1000U,
+		};
+		assert(pthread_create(&tids[c], NULL, wide_ref_worker, &wargs[c]) == 0);
+	}
+	for (uint32_t c = 0; c < 4U; c++)
+		assert(pthread_join(tids[c], NULL) == 0);
+
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == seed_ref);
+	assert((env.frames[pfn_ord] & 0x7FFULL) == GL2_PT_FRAME_ORDINARY);
+
+	/* Return count to 0 via live map/unmap and verify retype succeeds only at 0 */
+	env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, 0, 0, 0);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0,
+				  mk_l3_pte(pfn_pa(pfn_ord), PTE_SLOT15_URO), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 1ULL);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul3), 0, 0, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 0ULL);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+
+	/* 4) Narrow-layout PT types remain completely unaffected (25-bit PT/S2_PT, 14-bit 4K) */
+	assert(gl2_fr_ref_max(GL2_PT_FRAME_PT) == GL2_FR_REF_MAX);
+	assert(gl2_fr_ref_max(GL2_PT_FRAME_S2_PT) == GL2_FR_REF_MAX);
+	assert(gl2_fr_ref_max(GL2_PT_FRAME_USER_64K_PT) == GL2_FR_REF_MAX);
+	assert(gl2_fr_ref_max(GL2_PT_FRAME_USER_4K_PT) == GL2_FR_4K_REF_MAX);
+
+	env.frames[pfn_ul3] = gl2_fr_make(GL2_PT_FRAME_PT, 3, GL2_PT_ROOT_USER, false,
+					  GL2_FR_REF_MAX, 5U, 2U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ul3]) == GL2_FR_REF_MAX);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_ul3]) == 5U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_ul3]) == 2U);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_ul2), 0,
+				  mk_table_pte(pfn_pa(pfn_ul3)), 2) == GL2_PT_ERR_OVERFLOW);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ul3]) == GL2_FR_REF_MAX);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_ul3]) == 5U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_ul3]) == 2U);
+
+	env.frames[pfn_s2l3] = gl2_fr_make(GL2_PT_FRAME_S2_PT, 3, 0, false,
+					   GL2_FR_REF_MAX, 7U, 3U);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l2), 0,
+				  mk_table_pte(pfn_pa(pfn_s2l3)), 2) == GL2_PT_ERR_OVERFLOW);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_s2l3]) == GL2_FR_REF_MAX);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_s2l3]) == 7U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2l3]) == 3U);
+
+	/* 4K user PT keeps 14-bit ref_cnt + intact sub_meta/valid_cnt/aux_cnt */
+	uint64_t fr4k = env.frames[pfn_u4l3];
+
+	fr4k = (fr4k & ~(GL2_FR_VALID_MASK | GL2_FR_AUX_MASK)) |
+	       (9ULL << GL2_FR_VALID_SHIFT) | (4ULL << GL2_FR_AUX_SHIFT);
+	fr4k = gl2_fr_with_ref_cnt(fr4k, GL2_FR_4K_REF_MAX);
+	env.frames[pfn_u4l3] = fr4k;
+	assert(gl2_fr_ref_cnt(env.frames[pfn_u4l3]) == GL2_FR_4K_REF_MAX);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_u4l3]) == 9U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4l3]) == 4U);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_u4l2), 0,
+				  mk_table_pte(pfn_pa(pfn_u4l3)), 2) == GL2_PT_ERR_OVERFLOW);
+	assert(env.frames[pfn_u4l3] == fr4k);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -6777,6 +7012,7 @@ int main(void)
 	test_switch_user_root_pin_reuse();
 	test_wref_fastpath_differential();
 	test_batch_range_chprot_and_abort_valid_cnt();
+	test_wide_ordinary_refcnt();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.13)\n");
 	return 0;
 }

@@ -142,16 +142,23 @@
  *  ZERO extra memory for 4 KiB and 64 KiB alternate user granules and reserved
  *  DMA frame types):
  *
- *   Standard types (ORDINARY, PT, KERNEL_EXEC, MONITOR, S2_PT, USER_64K_PT,
- *                   reserved DART_PT / GPU_UAT_PT / NVMMU_TCB):
- *   [3:0]   type          (0..15; 0..6 active, 7..9 reserved DMA)
+ *   Wide-ref leaf types (ORDINARY, KERNEL_EXEC — never PT/root/frozen):
+ *   [3:0]   type          (0=ORDINARY, 2=KERNEL_EXEC)
+ *   [4]     reserved 0    (PT_LOCK unused)
+ *   [5]     TYPE_LOCK     (serializes frame type transitions)
+ *   [10:6]  reserved 0    (level/root_kind/is_root/FROZEN unused)
+ *   [63:11] ref_cnt       (53 bits: w_map_cnt / x_map_cnt; max 2^53 - 1)
+ *
+ *   Standard PT / DMA types (PT, MONITOR, S2_PT, USER_64K_PT,
+ *                            reserved DART_PT / GPU_UAT_PT / NVMMU_TCB):
+ *   [3:0]   type          (1, 3, 4, 6; 7..9 reserved DMA)
  *   [4]     PT_LOCK       (serializes PTE edits inside a PT page; head for 64K)
  *   [5]     TYPE_LOCK     (serializes frame type transitions)
  *   [7:6]   pt_level      (0..3 for PT/S2_PT; 1..3 for USER_64K_PT)
  *   [8]     pt_root_kind  (PT: 0=USER, 1=KERNEL; USER_64K_PT: 0=head, 1=tail)
  *   [9]     pt_is_root    (1 if PT/S2_PT/USER_64K_PT head may be a table root)
  *   [10]    FROZEN        (1 if PT page maps the monitor window: immutable)
- *   [35:11] ref_cnt       (25 bits: w_map_cnt / parent_ref_cnt / x_map_cnt)
+ *   [35:11] ref_cnt       (25 bits: parent_ref_cnt / reserved DMA)
  *   [47:36] valid_cnt     (12 bits: 0..2048 valid PTEs in this 16 KiB page/quarter)
  *   [63:48] aux_cnt       (16 bits: root_pin_cnt for PT/S2_PT/USER_64K_PT head)
  *
@@ -178,6 +185,8 @@
 #define GL2_FR_REF_SHIFT		11U
 #define GL2_FR_REF_MAX			0x1FFFFFFULL
 #define GL2_FR_REF_MASK			(GL2_FR_REF_MAX << GL2_FR_REF_SHIFT)
+#define GL2_FR_WIDE_REF_MAX		0x001FFFFFFFFFFFFFULL
+#define GL2_FR_WIDE_REF_MASK		(GL2_FR_WIDE_REF_MAX << GL2_FR_REF_SHIFT)
 #define GL2_FR_4K_SUB_BASE_SHIFT	6U
 #define GL2_FR_4K_SUB_MASK		0xFULL
 #define GL2_FR_4K_SUB_TYPED		0x8U
@@ -219,25 +228,41 @@ static inline bool gl2_fr_is_frozen(uint64_t fr)
 	return gl2_fr_type(fr) != GL2_PT_FRAME_USER_4K_PT && (fr & GL2_FR_FROZEN) != 0;
 }
 
-static inline uint32_t gl2_fr_ref_cnt(uint64_t fr)
+static inline bool gl2_fr_has_wide_ref(uint32_t type)
 {
-	if (gl2_fr_type(fr) == GL2_PT_FRAME_USER_4K_PT)
-		return (uint32_t)((fr & GL2_FR_4K_REF_MASK) >> GL2_FR_4K_REF_SHIFT);
-	return (uint32_t)((fr & GL2_FR_REF_MASK) >> GL2_FR_REF_SHIFT);
+	return type == GL2_PT_FRAME_ORDINARY || type == GL2_PT_FRAME_KERNEL_EXEC;
+}
+
+static inline uint64_t gl2_fr_ref_cnt(uint64_t fr)
+{
+	uint32_t type = gl2_fr_type(fr);
+
+	if (gl2_fr_has_wide_ref(type))
+		return (fr & GL2_FR_WIDE_REF_MASK) >> GL2_FR_REF_SHIFT;
+	if (type == GL2_PT_FRAME_USER_4K_PT)
+		return (fr & GL2_FR_4K_REF_MASK) >> GL2_FR_4K_REF_SHIFT;
+	return (fr & GL2_FR_REF_MASK) >> GL2_FR_REF_SHIFT;
 }
 
 static inline uint64_t gl2_fr_ref_max(uint32_t type)
 {
+	if (gl2_fr_has_wide_ref(type))
+		return GL2_FR_WIDE_REF_MAX;
 	return (type == GL2_PT_FRAME_USER_4K_PT) ? GL2_FR_4K_REF_MAX : GL2_FR_REF_MAX;
 }
 
-static inline uint64_t gl2_fr_with_ref_cnt(uint64_t fr, uint32_t new_ref)
+static inline uint64_t gl2_fr_with_ref_cnt(uint64_t fr, uint64_t new_ref)
 {
-	if (gl2_fr_type(fr) == GL2_PT_FRAME_USER_4K_PT)
+	uint32_t type = gl2_fr_type(fr);
+
+	if (gl2_fr_has_wide_ref(type))
+		return (fr & ~GL2_FR_WIDE_REF_MASK) |
+		       ((new_ref & GL2_FR_WIDE_REF_MAX) << GL2_FR_REF_SHIFT);
+	if (type == GL2_PT_FRAME_USER_4K_PT)
 		return (fr & ~GL2_FR_4K_REF_MASK) |
-		       (((uint64_t)new_ref & GL2_FR_4K_REF_MAX) << GL2_FR_4K_REF_SHIFT);
+		       ((new_ref & GL2_FR_4K_REF_MAX) << GL2_FR_4K_REF_SHIFT);
 	return (fr & ~GL2_FR_REF_MASK) |
-	       (((uint64_t)new_ref & GL2_FR_REF_MAX) << GL2_FR_REF_SHIFT);
+	       ((new_ref & GL2_FR_REF_MAX) << GL2_FR_REF_SHIFT);
 }
 
 static inline uint32_t gl2_fr_4k_sub_meta(uint64_t fr, uint32_t sub_idx)
@@ -274,11 +299,15 @@ static inline uint64_t gl2_fr_4k_set_sub(uint64_t fr, uint32_t sub_idx,
 
 static inline uint32_t gl2_fr_valid_cnt(uint64_t fr)
 {
+	if (gl2_fr_has_wide_ref(gl2_fr_type(fr)))
+		return 0U;
 	return (uint32_t)((fr & GL2_FR_VALID_MASK) >> GL2_FR_VALID_SHIFT);
 }
 
 static inline uint32_t gl2_fr_aux_cnt(uint64_t fr)
 {
+	if (gl2_fr_has_wide_ref(gl2_fr_type(fr)))
+		return 0U;
 	return (uint32_t)((fr & GL2_FR_AUX_MASK) >> GL2_FR_AUX_SHIFT);
 }
 
@@ -296,7 +325,7 @@ static inline bool gl2_fr_is_dma_reserved_type(uint32_t type)
 }
 
 static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_kind,
-				   bool is_root, uint32_t ref_cnt, uint32_t valid_cnt,
+				   bool is_root, uint64_t ref_cnt, uint32_t valid_cnt,
 				   uint32_t aux_cnt)
 {
 	uint64_t v = ((uint64_t)type & GL2_FR_TYPE_MASK) << GL2_FR_TYPE_SHIFT;
@@ -313,8 +342,7 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 		v |= ((uint64_t)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT;
 		v |= ((uint64_t)aux_cnt & GL2_FR_AUX_MAX) << GL2_FR_AUX_SHIFT;
 	}
-	v |= ((uint64_t)ref_cnt & GL2_FR_REF_MAX) << GL2_FR_REF_SHIFT;
-	return v;
+	return gl2_fr_with_ref_cnt(v, ref_cnt);
 }
 
 typedef int (*gl2_pt_exec_scan_fn)(uint64_t pa, const void *page_va, void *opaque);

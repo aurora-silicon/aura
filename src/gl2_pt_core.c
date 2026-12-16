@@ -874,11 +874,11 @@ static void gl2_pt_release_frame_ref(struct gl2_pt_state *pt, uint64_t pfn)
 
 	for (;;) {
 		uint64_t cur = __atomic_load_n(&frames[pfn], __ATOMIC_RELAXED);
-		uint32_t ref = gl2_fr_ref_cnt(cur);
+		uint64_t ref = gl2_fr_ref_cnt(cur);
 
 		if (ref == 0)
 			return;
-		uint64_t next = gl2_fr_with_ref_cnt(cur, ref - 1U);
+		uint64_t next = gl2_fr_with_ref_cnt(cur, ref - 1ULL);
 		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
 						false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
 			return;
@@ -900,13 +900,13 @@ static void gl2_pt_adopt_release_exec_frame(struct gl2_pt_state *pt, uint64_t pf
 
 		if (gl2_fr_type(cur) != GL2_PT_FRAME_KERNEL_EXEC)
 			return;
-		uint32_t ref = gl2_fr_ref_cnt(cur);
+		uint64_t ref = gl2_fr_ref_cnt(cur);
 
 		if (ref == 0)
 			return;
-		uint64_t next = (ref == 1U) ?
+		uint64_t next = (ref == 1ULL) ?
 				gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, 0, 0, 0) :
-				gl2_fr_with_ref_cnt(cur, ref - 1U);
+				gl2_fr_with_ref_cnt(cur, ref - 1ULL);
 		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
 						false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
 			return;
@@ -1154,17 +1154,16 @@ static int gl2_pt_acquire_single_leaf_frame(struct gl2_pt_state *pt, uint64_t pf
 			return GL2_PT_ERR_ACCES;
 		}
 
-		uint32_t ref = gl2_fr_ref_cnt(cur);
+		uint64_t ref = gl2_fr_ref_cnt(cur);
 
-		if ((uint64_t)ref >= GL2_FR_REF_MAX) {
+		if (ref >= gl2_fr_ref_max(type)) {
 			if (fail_out) {
 				fail_out->reason = GL2_PT_ADOPT_REASON_LEAF_FRAME;
 				fail_out->frame_pa = pa;
 			}
 			return GL2_PT_ERR_OVERFLOW;
 		}
-		uint64_t next = (cur & ~GL2_FR_REF_MASK) |
-				(((uint64_t)(ref + 1U)) << GL2_FR_REF_SHIFT);
+		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1ULL);
 		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
 						false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 			return GL2_PT_OK;
@@ -1505,12 +1504,11 @@ static int gl2_pt_s2_acquire_single_leaf_frame(struct gl2_pt_state *pt, uint64_t
 			return GL2_PT_ERR_ACCES;
 		}
 
-		uint32_t ref = gl2_fr_ref_cnt(cur);
+		uint64_t ref = gl2_fr_ref_cnt(cur);
 
-		if ((uint64_t)ref >= GL2_FR_REF_MAX)
+		if (ref >= gl2_fr_ref_max(type))
 			return GL2_PT_ERR_OVERFLOW;
-		uint64_t next = (cur & ~GL2_FR_REF_MASK) |
-				(((uint64_t)(ref + 1U)) << GL2_FR_REF_SHIFT);
+		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1ULL);
 		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
 						false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 			return GL2_PT_OK;
@@ -1691,11 +1689,11 @@ static int gl2_pt_validate_and_acquire_table(struct gl2_pt_state *pt,
 				return GL2_PT_ERR_ACCES;
 		}
 
-		uint32_t ref = gl2_fr_ref_cnt(cur);
+		uint64_t ref = gl2_fr_ref_cnt(cur);
 
-		if ((uint64_t)ref >= ref_max)
+		if (ref >= ref_max)
 			return GL2_PT_ERR_OVERFLOW;
-		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1U);
+		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1ULL);
 		if (__atomic_compare_exchange_n(&frames[child_pfn], &cur, next,
 						false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 			return GL2_PT_OK;
@@ -6824,14 +6822,14 @@ static int gl2_pt_pin_kernel_exec_va(struct gl2_pt_state *pt, uint64_t va)
 		if (gl2_fr_type(cur) != GL2_PT_FRAME_KERNEL_EXEC)
 			return GL2_PT_ERR_ACCES;
 
-		uint32_t ref = gl2_fr_ref_cnt(cur);
+		uint64_t ref = gl2_fr_ref_cnt(cur);
 
 		if (ref == 0)
 			return GL2_PT_ERR_ACCES;
-		if ((uint64_t)ref >= GL2_FR_REF_MAX)
+		if (ref >= gl2_fr_ref_max(GL2_PT_FRAME_KERNEL_EXEC))
 			return GL2_PT_ERR_OVERFLOW;
 
-		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1U);
+		uint64_t next = gl2_fr_with_ref_cnt(cur, ref + 1ULL);
 
 		if (__atomic_compare_exchange_n(&frames[pfn], &cur, next,
 						false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
