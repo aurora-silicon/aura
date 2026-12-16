@@ -1455,17 +1455,11 @@ static bool prop_in(const void *dt, int node, const char *prop, const char *list
     return false;
 }
 
-static bool stage2_requested(const void *dt, int chosen, bool *required, u32 *flags)
+static void stage2_attach_policy(const void *dt, int chosen, bool *required, u32 *flags)
 {
     *required = fdt_getprop(dt, chosen, "aurora,sep-csr-required", NULL) != NULL;
     *flags = prop_in(dt, chosen, "aurora,sep-csr-attach", "ro\0once\0") ? SEP_CSR_FLAG_NONE
                                                                         : SEP_CSR_FLAG_RACHET_LOCK;
-    if (*required)
-        return true;
-    static const char off[] = "0\0off\0false\0";
-    return !fdt_getprop(dt, chosen, "aurora,no-sep-csr", NULL) &&
-           !prop_in(dt, chosen, "aurora,sep-csr", off) &&
-           !prop_in(dt, chosen, "aurora,sep-csr-attach", off);
 }
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1473,11 +1467,8 @@ static u64 stage2_region;
 
 void sep_csr_stage2_reserve(const void *dt)
 {
-    int chosen = fdt_path_offset(dt, "/chosen");
-    bool required;
-    u32 flags;
     stage2_region = 0;
-    if (stage2_warm_sep_present() && chosen >= 0 && stage2_requested(dt, chosen, &required, &flags))
+    if (stage2_warm_sep_present() && dt && fdt_path_offset(dt, "/chosen") >= 0)
         stage2_region = top_of_memory_alloc(SEP_HANDOFF_TOTAL_SIZE);
 }
 #endif
@@ -1497,8 +1488,7 @@ int sep_csr_stage2_finish(void *dt)
 
     bool required;
     u32 flags;
-    if (!stage2_requested(dt, chosen, &required, &flags))
-        return 0;
+    stage2_attach_policy(dt, chosen, &required, &flags);
     if (g_csr_log.record_failed) {
         printf("SEP CSR: incomplete log\n");
         return -1;

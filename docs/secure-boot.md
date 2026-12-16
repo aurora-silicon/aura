@@ -183,16 +183,15 @@ measurements and before the policy and command line. Missing evidence
 produces no corresponding event. Appraisers must require each expected
 component explicitly.
 
-On warm-boot SEP Macs (`sepfw-booted` in ADT), Stage 2 attaches SEP by default
+On warm-boot SEP Macs (`sepfw-booted` in ADT), Stage 2 always attaches SEP
 using its read-only NVMe/APFS xART (`xarm`) provider and ratchet-locks the
-measured boot log (`flags=0x06`) before Linux boots. The optional `/chosen`
-properties `aurora,no-sep-csr`, `aurora,sep-csr=0|off|false`, or
-`aurora,sep-csr-attach=0|off|false` opt out and leave SEP untouched for Linux.
-Setting `aurora,sep-csr-attach` to `ro` or `once` selects a write-once slot
-(`flags=0x00`). The boolean `aurora,sep-csr-required` forces attach and stops
-boot if unavailable, including under enforce. On cold-boot SEP Macs (such as
-M1 without `sepfw-booted`) or when xART is unavailable, optional attach leaves
-SEP untouched. Incomplete measurements prevent sealing. Once attach starts, a
+measured boot log (`flags=0x06`) before Linux boots; measured boot has no
+opt-out. Setting `aurora,sep-csr-attach` to `ro` or `once` selects a
+write-once slot (`flags=0x00`). The opt-in boolean `aurora,sep-csr-required`
+forces attach and stops boot if unavailable, including under enforce (enforcing
+secure boot itself remains opt-in). On cold-boot SEP Macs (such as M1 without
+`sepfw-booted`) or when xART is unavailable, non-required attach leaves SEP
+untouched. Incomplete measurements prevent sealing. Once attach starts, a
 failure stops boot. Only a confirmed lock publishes `aurora,sep-handoff`, with
 five DMA reservations, any Aura-allocated DART page-table reservations, and a
 separate log reservation.

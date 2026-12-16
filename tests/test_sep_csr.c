@@ -766,18 +766,17 @@ static void test_attach_policy(void)
     assert(!fdt_setprop_empty(dt, chosen, "aurora,sep-csr-attach"));
     sep_csr_record_failed();
     check(sep_csr_stage2_finish(dt), "incomplete global log fails closed");
+    /* Measured boot is always on: legacy opt-out properties are ignored and still fail closed. */
     assert(fdt_add_subnode(dt, chosen, "aurora,sep-handoff") >= 0);
     assert(!fdt_setprop_empty(dt, chosen, "aurora,no-sep-csr"));
-    check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
-          "aurora,no-sep-csr opts out cleanly and strips stale handoff");
+    check(sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
+          "aurora,no-sep-csr cannot opt out and still strips stale handoff");
     assert(!fdt_delprop(dt, chosen, "aurora,no-sep-csr"));
     assert(!fdt_setprop_string(dt, chosen, "aurora,sep-csr", "0"));
-    check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
-          "aurora,sep-csr=0 opts out cleanly");
+    check(sep_csr_stage2_finish(dt), "aurora,sep-csr=0 cannot opt out");
     assert(!fdt_delprop(dt, chosen, "aurora,sep-csr"));
     assert(!fdt_setprop_string(dt, chosen, "aurora,sep-csr-attach", "off"));
-    check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
-          "aurora,sep-csr-attach=off opts out cleanly");
+    check(sep_csr_stage2_finish(dt), "aurora,sep-csr-attach=off cannot opt out");
     assert(!fdt_delprop(dt, chosen, "aurora,sep-csr-attach"));
     sep_csr_reset();
 
