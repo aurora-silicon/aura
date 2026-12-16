@@ -260,6 +260,8 @@ void sep_csr_layout_region(struct sep_csr_handoff *h, u64 region_pa, u64 iova_ba
 int sep_csr_export_fdt(void *dt, const struct sep_csr_handoff *h);
 struct sep_xarm_ctx;
 int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *xc);
+int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
+                                   struct sep_xarm_ctx *xc);
 #endif
 
 /* Global Stage 2 measurement accumulator */

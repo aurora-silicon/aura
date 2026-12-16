@@ -1692,6 +1692,69 @@ static void test_xarm_nvme_handoff_policy(void)
           "nvme_shutdown failure frees loaded xART store and returns -1");
 }
 
+/*
+ * Builds a DT whose root children are /reserved-memory (when resv_first is set), /chosen with an
+ * APFS preboot UUID, then /reserved-memory (when resv_last is set).
+ */
+static void build_uuid_fixture(void *dt, int size, bool resv_first, bool resv_last)
+{
+    static const char uuid[] = "01234567-89ab-cdef-0123-456789abcdef";
+    assert(!fdt_create(dt, size));
+    assert(!fdt_finish_reservemap(dt));
+    assert(!fdt_begin_node(dt, ""));
+    for (int pass = 0; pass < 3; pass++) {
+        if ((pass == 0 && resv_first) || (pass == 2 && resv_last)) {
+            assert(!fdt_begin_node(dt, "reserved-memory"));
+            assert(!fdt_property_u32(dt, "#address-cells", 2));
+            assert(!fdt_property_u32(dt, "#size-cells", 2));
+            assert(!fdt_property(dt, "ranges", "", 0));
+            assert(!fdt_end_node(dt));
+        } else if (pass == 1) {
+            assert(!fdt_begin_node(dt, "chosen"));
+            assert(!fdt_property(dt, "apfs-preboot-uuid", uuid, sizeof(uuid)));
+            assert(!fdt_end_node(dt));
+        }
+    }
+    assert(!fdt_end_node(dt));
+    assert(!fdt_finish(dt));
+    assert(!fdt_open_into(dt, dt, size));
+}
+
+/* J713 and J413 put /reserved-memory before /chosen: reserving the DART tables moves /chosen. */
+static void test_dart_reservation_keeps_os_uuid(void)
+{
+    static const u8 want[16] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    static const char *const layouts[] = {"/reserved-memory before /chosen",
+                                          "/reserved-memory after /chosen",
+                                          "no /reserved-memory yet"};
+    const u64 pages[3] = {0x9f0000000ULL, 0x9f0004000ULL, 0x9f0008000ULL};
+    for (int layout = 0; layout < 3; layout++) {
+        u8 dt[16384] ALIGNED(8);
+        build_uuid_fixture(dt, sizeof(dt), layout == 0, layout == 1);
+        int before = fdt_path_offset(dt, "/chosen");
+        struct sep_xarm_ctx xc = {0};
+        int ret = sep_csr_reserve_dart_read_uuid(dt, pages, 3, &xc);
+        int resv = fdt_path_offset(dt, "/reserved-memory");
+        char msg[96];
+        snprintf(msg, sizeof(msg), "DART tables reserved and OS UUID still read (%s)",
+                 layouts[layout]);
+        check(!ret && xc.has_os_uuid && !memcmp(xc.os_uuid, want, 16) && resv >= 0 &&
+                  fdt_subnode_offset(dt, resv, "aurora-sep-dart@9f0004000") >= 0,
+              msg);
+        if (layout != 1)
+            check(fdt_path_offset(dt, "/chosen") != before, "the reservations moved /chosen");
+    }
+
+    u8 dt[16384] ALIGNED(8);
+    build_uuid_fixture(dt, sizeof(dt), true, false);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    assert(!fdt_delprop(dt, chosen, "apfs-preboot-uuid"));
+    struct sep_xarm_ctx xc = {.has_os_uuid = true};
+    check(!sep_csr_reserve_dart_read_uuid(dt, pages, 0, &xc) && !xc.has_os_uuid,
+          "no preboot UUID leaves the OS UUID unavailable");
+}
+
 int main(int argc, char **argv)
 {
     const char *dump_path = NULL;
@@ -1706,6 +1769,7 @@ int main(int argc, char **argv)
     test_sks_wire_encoding();
     test_secboot_import();
     test_attach_policy();
+    test_dart_reservation_keeps_os_uuid();
     test_shmem_and_mock_attach();
     test_xarm_apfs_and_service();
     test_xarm_nvme_handoff_policy();

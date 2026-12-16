@@ -1355,6 +1355,34 @@ SEP_CSR_EXPORT int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *
     return 0;
 }
 
+/*
+ * Reserves the SEP DART's page tables, then reads the OS identity the SEP asks for over xARM.
+ * The reservations move every node stored after /reserved-memory, and creating /reserved-memory
+ * moves all of the root's children, so /chosen is looked up only once they are in place.
+ */
+SEP_CSR_EXPORT int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
+                                                  struct sep_xarm_ctx *xc)
+{
+#ifdef SEP_CSR_HOST
+    if (!dt || (count && !pages) || !xc)
+        return -1;
+#endif
+    if (count) {
+        int parent = ensure_reserved_memory_node(dt);
+        if (parent < 0)
+            return -1;
+        for (size_t i = 0; i < count; i++) {
+            if (add_nomap_resv(dt, parent, "dart", pages[i], SZ_16K) < 0)
+                return -1;
+        }
+    }
+    int ulen = 0;
+    const char *uuid_str =
+        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "apfs-preboot-uuid", &ulen);
+    xc->has_os_uuid = uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, xc->os_uuid);
+    return 0;
+}
+
 /* ---- Stage 2 bare-metal runtime attach & handoff ---- */
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1389,8 +1417,8 @@ static bool stage2_warm_sep_present(void)
 }
 
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
-static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h,
-                                 const struct sep_csr_log *log, u64 offset)
+static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const struct sep_csr_log *log,
+                                 u64 offset)
 {
     int sep_node = sep_node_offset(dt);
     if (sep_node < 0)
@@ -1428,17 +1456,11 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
 
     u64 dart_pages[16];
     size_t dart_page_cnt = 0;
-    if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt))
+    static struct sep_xarm_ctx xarm_ctx;
+    memset(&xarm_ctx, 0, sizeof(xarm_ctx));
+    if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt) ||
+        sep_csr_reserve_dart_read_uuid(dt, dart_pages, dart_page_cnt, &xarm_ctx))
         goto out;
-    if (dart_page_cnt) {
-        int parent = ensure_reserved_memory_node(dt);
-        if (parent < 0)
-            goto out;
-        for (size_t i = 0; i < dart_page_cnt; i++) {
-            if (add_nomap_resv(dt, parent, "dart", dart_pages[i], SZ_16K) < 0)
-                goto out;
-        }
-    }
 
     memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
     dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
@@ -1448,15 +1470,9 @@ static int stage2_try_attach_sep(void *dt, int chosen, struct sep_csr_handoff *h
     if (!asc)
         goto out;
 
-    static struct sep_xarm_ctx xarm_ctx;
-    memset(&xarm_ctx, 0, sizeof(xarm_ctx));
     xarm_ctx.store = &xarm_store;
     xarm_ctx.xarm_in = (void *)h->xarm_in_pa;
     xarm_ctx.xarm_out = (void *)h->xarm_out_pa;
-    int ulen = 0;
-    const char *uuid_str = fdt_getprop(dt, chosen, "apfs-preboot-uuid", &ulen);
-    if (uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, xarm_ctx.os_uuid))
-        xarm_ctx.has_os_uuid = true;
 
     struct sep_csr_transport tp = {
         .ctx = asc,
@@ -1552,7 +1568,7 @@ int sep_csr_stage2_finish(void *dt)
     dc_cvac_range((void *)h.region_pa, h.region_size);
 
     /* Once we take ownership, Linux cannot safely retry a partial attach. */
-    int ret = stage2_try_attach_sep(dt, chosen, &h, &g_csr_log, offset);
+    int ret = stage2_try_attach_sep(dt, &h, &g_csr_log, offset);
     if (ret > 0)
         return required ? -1 : 0;
     if (ret < 0)
