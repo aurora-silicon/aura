@@ -1682,6 +1682,23 @@ static int stage2_esp_os_identity(const void *dt, u8 uuid[16], bool *found)
     return ret ? 1 : 0;
 }
 
+struct stage2_esp_os_identity_req {
+    const void *dt;
+    u8 uuid[16];
+    bool found;
+    int ret;
+};
+
+/*
+ * Runs inside the xART loader's NVMe window: on M1-M3 Stage 2 powers NVMe only around that load
+ * and shuts it down again, so a read before or after it cannot reach the ESP.
+ */
+static void stage2_esp_os_identity_while_up(void *arg)
+{
+    struct stage2_esp_os_identity_req *req = arg;
+    req->ret = stage2_esp_os_identity(req->dt, req->uuid, &req->found);
+}
+
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
 static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const struct sep_csr_log *log,
                                  u64 offset)
@@ -1695,11 +1712,6 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
     const void *ipis = fdt_getprop(dt, sep_node, "iboot-manifest", &ipis_len);
     const fdt32_t *iommus = fdt_getprop(dt, sep_node, "iommus", &ilen);
     if (!opla || opla_len <= 0 || !ipis || ipis_len <= 0 || !iommus || ilen < 8)
-        return 1;
-
-    u8 esp_os_uuid[16];
-    bool esp_os_uuid_found;
-    if (stage2_esp_os_identity(dt, esp_os_uuid, &esp_os_uuid_found))
         return 1;
 
     /* Cold SEP: check the firmware image now, while the SEP can still be left to Linux. */
@@ -1718,11 +1730,20 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         }
     }
 
+    struct stage2_esp_os_identity_req esp_id = {.dt = dt};
     static struct sep_xarm_store xarm_store;
-    if (sep_xarm_load_nvme(&xarm_store)) {
+    int xart_ret = sep_xarm_load_nvme(&xarm_store, stage2_esp_os_identity_while_up, &esp_id);
+    if (esp_id.ret) {
+        if (!xart_ret)
+            sep_xarm_free(&xarm_store);
+        return 1;
+    }
+    if (xart_ret) {
         printf("SEP CSR: xART unavailable\n");
         return 1;
     }
+    const u8 *esp_os_uuid = esp_id.uuid;
+    bool esp_os_uuid_found = esp_id.found;
 
     int ret = 1;
     if (sep_csr_build_shmem((void *)h->shmem_pa, h->shmem_size, is_m1_sep() ? "CNIP" : "CINP", opla,
@@ -1751,7 +1772,7 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         sep_csr_reserve_dart_read_uuid(dt, dart_pages, dart_page_cnt, &xarm_ctx))
         goto out;
     if (esp_os_uuid_found) {
-        memcpy(xarm_ctx.os_uuid, esp_os_uuid, sizeof(esp_os_uuid));
+        memcpy(xarm_ctx.os_uuid, esp_os_uuid, sizeof(xarm_ctx.os_uuid));
         xarm_ctx.has_os_uuid = true;
     }
 

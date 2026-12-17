@@ -67,6 +67,9 @@ struct sep_xarm_nvme_ops {
     bool (*post_m4)(void);
     u64 (*high_water)(void);
     int (*load)(struct sep_xarm_store *store);
+    /* Optional: runs once NVMe is up and before the xART load; its result is the caller's. */
+    void (*while_up)(void *arg);
+    void *while_up_arg;
 };
 
 int sep_xarm_parse_uuid(const char *text, int len, u8 out[16]);
@@ -81,7 +84,7 @@ int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_
                                 u64 *retained_hi, struct sep_xarm_store *store);
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
-int sep_xarm_load_nvme(struct sep_xarm_store *store);
+int sep_xarm_load_nvme(struct sep_xarm_store *store, void (*while_up)(void *arg), void *arg);
 u64 sep_xarm_nvme_retained_hi(void);
 #endif
 
