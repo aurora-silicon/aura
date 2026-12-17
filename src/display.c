@@ -994,10 +994,10 @@ int display_configure(const char *config)
     return 1;
 }
 
-static int display_init_t8152_hdmi(void)
+static int display_init_t8152_hdmi(const display_config_t *cfg)
 {
-    printf("display: trying HDMI (dptx-phy)\n");
-    t8152_config = &display_config_j873_hdmi;
+    printf("display: trying HDMI (dptx-phy via %s)\n", cfg->dcp);
+    t8152_config = cfg;
 
     int ret = display_configure(NULL);
 
@@ -1183,7 +1183,7 @@ static int display_init_t8152(void)
     dptx_phy_t *phy = usbc_port ? dptx_phy_init(usbc_port, 0) : NULL;
     if (!phy) {
         printf("display: No supported USB-C display connected\n");
-        return display_init_t8152_hdmi();
+        return display_init_t8152_hdmi(&display_config_j873_hdmi);
     }
 
     if (display_start_dcp() < 0) {
@@ -1224,12 +1224,13 @@ fail:
     printf("display: USB-C initialization failed, trying HDMI\n");
     if (dcp->dptx_ep)
         dcp_dptx_disconnect(dcp->dptx_ep, 0);
-    /* Stop a failed route and fall back to built-in HDMI. */
+    /* Stop a failed route on /arm-io/dcp and fall back to built-in HDMI on
+     * /arm-io/dcpext0 so we do not try to re-boot the already-started base DCP. */
     dcp->phy = NULL;
     display_shutdown(DCP_QUIESCED);
     dptx_phy_shutdown(phy);
     dcp = NULL;
-    return display_init_t8152_hdmi();
+    return display_init_t8152_hdmi(&display_config_j873_hdmi_ext);
 }
 
 /*
