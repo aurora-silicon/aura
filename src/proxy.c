@@ -124,6 +124,8 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 reply->status = S_ERROR;
                 break;
             }
+            /* A chainload is not a Linux kboot; clear any stale prepare_dt request. */
+            nvme_keep_for_kboot(false);
             // forcefully restore tps6598x IRQs
             usb_hpm_restore_irqs(1);
             iodev_console_flush();
@@ -492,6 +494,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             if (kboot_boot((void *)request->args[0]) == 0)
                 return 1;
             reply->status = S_ERROR; /* refused: the caller sees it */
+            nvme_keep_for_kboot(false);
 #endif
             break;
         case P_KBOOT_SET_CHOSEN:
@@ -504,13 +507,19 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
 #ifdef SPTM_VIRT
             panic("proxy: P_KBOOT_PREPARE_DT is gated out of SPTM_VIRT builds\n");
 #else
+            /* Decided before the tree is built: it describes ANS as running or as powered off. */
+            if (nvme_keep_for_kboot(true))
+                printf("kboot: keeping this stage's ANS session running for Linux to adopt\n");
             reply->retval = kboot_prepare_dt((void *)request->args[0]);
+            if (reply->retval)
+                nvme_keep_for_kboot(false);
 #endif
             break;
         case P_KBOOT_SET_UBOOT:
             reply->retval = kboot_set_uboot((void *)request->args[0], (void *)request->args[1]);
             break;
         case P_KBOOT_BOOT_STORAGE:
+            nvme_keep_for_kboot(false);
             if (payload_boot_storage((const char *)request->args[0]) == 0)
                 return 1;
             reply->status = S_ERROR;
@@ -879,8 +888,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             }
 #endif
             if (request->opcode == P_NVME_INIT) {
+                nvme_keep_for_kboot(false);
                 reply->retval = nvme_init();
             } else if (request->opcode == P_NVME_SHUTDOWN) {
+                nvme_keep_for_kboot(false);
                 if (!nvme_shutdown())
                     reply->status = S_ERROR;
             } else if (request->opcode == P_NVME_READ) {

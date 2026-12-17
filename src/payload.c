@@ -233,6 +233,9 @@ static void *load_cpio(void *p, size_t size)
         return NULL;
     }
 
+#ifdef ESP_STAGE2
+    secboot_measure("initramfs", p, size, SECBOOT_MEASURED);
+#endif
     kboot_set_initrd(p, size);
     return ((u8 *)p) + size;
 }
@@ -897,10 +900,14 @@ int payload_run(void)
             printf("SMP: refusing payload handoff with missing CPUs\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("after_smp_start_secondaries");
         if (mitigations_perform()) {
             printf("Mitigations: refusing payload handoff with incomplete CPU initialization\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("after_mitigations");
         if (enable_tso) {
             kboot_delete_chosen("apple,tso");
             do_enable_tso();
@@ -949,6 +956,8 @@ int payload_run(void)
             printf("Failed to prepare FDT!\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("before_kernel_jump");
 
         if (kboot_boot(kernel))
             goto boot_failed;
@@ -961,6 +970,8 @@ int payload_run(void)
             kboot_set_initrd(NULL, 0);
         if (nvme_keep_running_for_linux) {
             nvme_keep_running_for_linux = false;
+            boot_storage_log_checkpoint("payload_boot_failed");
+            boot_storage_clear_esp_log();
             nvme_shutdown();
         }
         return -1;
