@@ -10,7 +10,7 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     paths:
       - .github/workflows/release.yml
       - tools/package_release.py
@@ -41,10 +41,13 @@ jobs:
           REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
           REF_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          # A tag names its release: v<VERSION> is labelled VERSION. v<VERSION>.<n> is a
-          # maintenance release that keeps VERSION, because the distributions' Stage 2 updaters
+          # A tag names its release: v<VERSION> is labelled VERSION. In a maintenance release
+          # v<VERSION>.<n>, Stage 1 keeps VERSION, because the distributions' Stage 2 updaters
           # parse the Stage 1 version as <x.y.z>b<N> with an optional -g<commit>: it is labelled
-          # VERSION-g<commit>, as a source build of that commit is. Any other tag is refused.
+          # VERSION-g<commit>, as a source build of that commit is. Its Stage 2 is labelled
+          # VERSION.<n>, as the distributions build it, so their updaters order it above the
+          # Stage 2 it replaces and can ship the release's aura.bin unchanged. Any other tag is
+          # refused.
           sha=${SOURCE_SHA:-$(git rev-parse HEAD)}
           if [ "$REF_TYPE" = tag ]; then
             version=$(cat VERSION)
@@ -52,24 +55,28 @@ jobs:
             n=${name#"$version".}
             if [ "$REF_NAME" = "v$version" ]; then
               label=$version
+              stage2=$label
             elif [ "$REF_NAME" = "v$version.$n" ] && [ -n "$n" ] && [ -z "${n//[0-9]/}" ]; then
               label="$version-g${sha:0:8}"
+              stage2="$version.$n"
             else
               echo "tag $REF_NAME is neither v$version nor v$version.<n>" >&2
               exit 1
             fi
           else
             label="dev-${sha:0:12}"
+            stage2=$label
           fi
           echo "AURA_VERSION_TAG=$label" >> "$GITHUB_ENV"
+          echo "AURA_STAGE2_VERSION_TAG=$stage2" >> "$GITHUB_ENV"
       - name: Build and package both stages
         run: |
           for stage in stage1 stage2; do
-            esp=0
-            if [ "$stage" = stage2 ]; then esp=1; fi
+            esp=0 label=$AURA_VERSION_TAG
+            if [ "$stage" = stage2 ]; then esp=1 label=$AURA_STAGE2_VERSION_TAG; fi
             make clean
-            make -j2 ARCH=aarch64-linux-gnu- RELEASE=1 CHAINLOADING=1 ESP_STAGE2="$esp"
-            python3 tools/package_release.py --version "$AURA_VERSION_TAG" --variant "$stage" --compiler aarch64-linux-gnu-gcc
+            AURA_VERSION_TAG="$label" make -j2 ARCH=aarch64-linux-gnu- RELEASE=1 CHAINLOADING=1 ESP_STAGE2="$esp"
+            python3 tools/package_release.py --version "$label" --variant "$stage" --compiler aarch64-linux-gnu-gcc
           done
           cd dist
           sha256sum --check SHA256SUMS

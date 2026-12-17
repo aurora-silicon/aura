@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 """The label the release workflow builds a ref under, run from the workflow itself.
 
-A tag names its release. v<VERSION> is the release and is labelled VERSION. v<VERSION>.<n> is a
-maintenance release that keeps VERSION, because the distributions' Stage 2 updaters parse the
-Stage 1 version as <x.y.z>b<N> with an optional -g<commit>. It is labelled VERSION-g<commit>, as
-a source build of that commit is. Any other tag is refused. A branch build is dev-<commit>.
+A tag names its release. v<VERSION> is the release and is labelled VERSION. In a maintenance
+release v<VERSION>.<n>, Stage 1 keeps VERSION, because the distributions' Stage 2 updaters parse
+the Stage 1 version as <x.y.z>b<N> with an optional -g<commit>: it is labelled VERSION-g<commit>,
+as a source build of that commit is. Its Stage 2 is labelled VERSION.<n>, as the distributions
+build it. Any other tag is refused. A branch build is dev-<commit>.
 """
 from pathlib import Path
 import re
@@ -26,7 +27,7 @@ def select_step():
     return "\n".join(line[indent:] for line in run.splitlines() if line.strip()) + "\n"
 
 
-def label(tmp_path, ref_type, ref_name, version="1.0.0b14"):
+def label(tmp_path, ref_type, ref_name, version="1.0.0b14", name="AURA_VERSION_TAG"):
     (tmp_path / "VERSION").write_text(version + "\n")
     env_file = tmp_path / "github_env"
     env_file.write_text("")
@@ -36,7 +37,7 @@ def label(tmp_path, ref_type, ref_name, version="1.0.0b14"):
              "SOURCE_SHA": SHA, "GITHUB_ENV": str(env_file)})
     if result.returncode:
         return None
-    found = re.findall(r"^AURA_VERSION_TAG=(.*)$", env_file.read_text(), re.M)
+    found = re.findall(rf"^{name}=(.*)$", env_file.read_text(), re.M)
     assert len(found) == 1
     return found[0]
 
@@ -56,9 +57,42 @@ def test_release_tag_is_labelled_version(tmp_path):
     assert label(tmp_path, "tag", "v1.0.0b14") == "1.0.0b14"
 
 
+def stage2_label(tmp_path, ref_type, ref_name, version="1.0.0b14"):
+    return label(tmp_path, ref_type, ref_name, version, name="AURA_STAGE2_VERSION_TAG")
+
+
 def test_maintenance_tag_keeps_the_parsed_label(tmp_path):
     assert label(tmp_path, "tag", "v1.0.0b14.1") == "1.0.0b14-g3ff77894"
     assert label(tmp_path, "tag", "v1.0.0b14.12") == "1.0.0b14-g3ff77894"
+
+
+# aura_release() in the distributions' update-aura/update-m1n1 bootchain.py orders Stage 2
+# versions: 1.0.0b13 < 1.0.0b13-<n>-g... < 1.0.0b13.1. They build a maintenance release's Stage 2
+# as VERSION.<n>; a release image labelled VERSION-g<commit> would sort below it and be held
+# as a downgrade.
+STAGE2_PATTERN = r"(\d+)\.(\d+)\.(\d+)b(\d+)(?:\.(\d+))?"
+
+
+def test_maintenance_tag_labels_stage2_with_its_point_release(tmp_path):
+    assert stage2_label(tmp_path, "tag", "v1.0.0b14.1") == "1.0.0b14.1"
+    assert stage2_label(tmp_path, "tag", "v1.0.0b14.12") == "1.0.0b14.12"
+    for name in ("v1.0.0b14.1", "v1.0.0b14.12"):
+        assert re.fullmatch(STAGE2_PATTERN, stage2_label(tmp_path, "tag", name)), name
+
+
+def test_release_and_branch_builds_label_both_stages_alike(tmp_path):
+    assert stage2_label(tmp_path, "tag", "v1.0.0b14") == "1.0.0b14"
+    assert stage2_label(tmp_path, "branch", "main") == "dev-3ff778945672"
+    assert stage2_label(tmp_path, "tag", "v1.0.0b14.x") is None
+
+
+def test_each_stage_is_built_and_packaged_under_its_own_label():
+    text = WORKFLOW.read_text()
+    start = text.index("- name: Build and package both stages")
+    step = text[start:text.index("- uses:", start)]
+    assert 'if [ "$stage" = stage2 ]; then esp=1 label=$AURA_STAGE2_VERSION_TAG; fi' in step
+    assert 'AURA_VERSION_TAG="$label" make ' in step
+    assert '--version "$label"' in step
 
 
 def test_other_tags_are_refused(tmp_path):
