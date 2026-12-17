@@ -1421,7 +1421,7 @@ satisfy:
   issues `TLBI ALLE2IS + ALLE1IS`, scans every 16 KiB frame via monitor
   `TTBR0`, and commits `GL2_PT_FRAME_KERNEL_EXEC` all-or-nothing.
 * **Built-in instruction scanner semantics (`APPROVE_EXEC`, `ADOPT`, `PATCH_EXEC`):**
-  * **Rule policy (77 rules total: 66 enforced `FORBID`, 11 non-blocking `REPORT`):**
+  * **Rule policy (79 rules total: 68 enforced `FORBID`, 11 non-blocking `REPORT`):**
     * All three paths (`APPROVE_EXEC`, `ADOPT`, and `PATCH_EXEC`) enforce the
       same monitor instruction policy: reject writes (`MSR`/`MSRR` with `op0=3`)
       to GL-banked, GXF, SPRR, lockdown, and unblocked architectural VHE
@@ -1432,7 +1432,7 @@ satisfy:
       `PACIASP`/`DSB`/`ISB`/`MSR DAIF*` (`op0=0`), `MRS`/`MRRS` reads,
       `genter`, standard architectural `_EL12` guest banks, and all non-system
       instructions pass in a single mask/compare.
-    * **Enforced (`FORBID`, 66 rules -> rejected with `-EACCES`, write-only `MSR`/`MSRR` and `SYS`):**
+    * **Enforced (`FORBID`, 68 rules -> rejected with `-EACCES`, write-only `MSR`/`MSRR` and `SYS`):**
       * Unblocked / security-critical writes: `SPRR_PERM_EL0` (3,6,15,1,5),
         `SPRR_UMASK0` (3,6,15,3,0), `VBAR_EL1` (3,0,12,0,0),
         `VBAR_EL2` (3,4,12,0,0).
@@ -1454,7 +1454,8 @@ satisfy:
         `GXF_ENTER_EL12` (3,6,15,15,2), `GXF_ABORT_EL12` (3,6,15,15,3),
         `SPRR_PERM_EL12` (3,6,15,15,7), `SPRR_PERM_EL02` (3,4,15,5,2),
         `SPR_LOCKDOWN_EL2` (3,4,15,0,5), `SPR_LOCKDOWN_EL1` (3,4,15,0,6),
-        `AHCR_EL2` (3,4,15,12,1).
+        `AHCR_EL2` (3,4,15,12,1), `VMSA_LOCK_EL1` (3,4,15,1,2),
+        `VMSA_LOCK_EL12` (3,4,15,2,6).
       * Architectural VHE aliases and extensions: `PIRE0_EL1/2`, `PIR_EL1/2`,
         `TTBR0/1_EL2`, `MSRR TTBR0/1_EL1`, `MSRR TTBR0/1_EL2`, `TCR_EL2`,
         `TCR2_EL1/2`, `TCRALIAS_EL1`, `TCR2ALIAS_EL1`, `SCTLR_EL2`,
@@ -1493,7 +1494,7 @@ satisfy:
     with a single `(word & 0xFFA80000) == 0xD5080000` branch on the fast path
     (skipping `NOP`/`BTI`/`PACIASP`/`DSB`/`ISB`/`MRS` and non-system
     instructions in one mask/compare; only `MSR(op0=3)`/`MSRR`/`SYS` hits
-    check the 66 `FORBID` rules). At 16 KiB per frame this touches 256 cache
+    check the 68 `FORBID` rules). At 16 KiB per frame this touches 256 cache
     lines (L1/L2 hit ~2–4 µs on Apple M4/M5 at ~3–4 GHz; ~8–12 µs cold from
     DRAM).
 

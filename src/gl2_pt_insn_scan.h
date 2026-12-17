@@ -57,7 +57,7 @@ struct gl2_pt_insn_hit {
 	uint16_t flags;
 };
 
-/* Numeric identifiers for all 77 GL2 page-table monitor scanner rules */
+/* Numeric identifiers for all 79 GL2 page-table monitor scanner rules */
 enum gl2_pt_insn_rule_id {
 	GL2_IR_NONE = 0,
 	/* SPRR, GXF, and GL-banked control registers */
@@ -147,6 +147,9 @@ enum gl2_pt_insn_rule_id {
 	GL2_IR_DC_ISW,
 	GL2_IR_DC_IGSW,
 	GL2_IR_DC_IGDSW,
+	/* Apple VMSA lock controls (appended to preserve existing rule IDs) */
+	GL2_IR_APPLE_VMSA_LOCK_EL1,
+	GL2_IR_APPLE_VMSA_LOCK_EL12,
 };
 
 /* Match a single 32-bit A64 instruction against the policy table */
