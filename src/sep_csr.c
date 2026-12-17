@@ -25,7 +25,6 @@
 #include "dart.h"
 #include "memory.h"
 #include "soc.h"
-#include "stage1_config.h"
 #include "string.h"
 #include "utils.h"
 #endif
@@ -1656,18 +1655,26 @@ int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_re
                     size_t trial_capacity);
 void rust_free_image(void *image, size_t size);
 
-static int stage2_esp_os_identity(u8 uuid[16], bool *found)
+/* The ESP is the one Stage 1 names in /chosen; Stage 2 has no Stage 1 config block of its own. */
+static int stage2_esp_os_identity(const void *dt, u8 uuid[16], bool *found)
 {
-    const char *esp = stage1_config_esp_uuid();
+    int esp_len = 0;
+    const char *esp =
+        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,efi-system-partition", &esp_len);
     char spec[64];
     void *data = NULL;
     size_t size = 0;
 
     *found = false;
-    if (!esp || snprintf(spec, sizeof(spec), "%s;aurora/sep-os-identity", esp) >= (int)sizeof(spec))
+    if (!esp || esp_len != 37 || esp[36] ||
+        snprintf(spec, sizeof(spec), "%s;aurora/sep-os-identity", esp) >= (int)sizeof(spec)) {
+        printf("SEP CSR: no Stage 1 ESP in /chosen; OS identity from apfs-preboot-uuid\n");
         return 0;
-    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data)
+    }
+    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data) {
+        printf("SEP CSR: no ESP OS identity file; OS identity from apfs-preboot-uuid\n");
         return 0;
+    }
     int ret = sep_csr_os_identity_file(data, size, uuid, found);
     rust_free_image(data, size);
     printf(ret ? "SEP CSR: ESP OS identity file is malformed\n"
@@ -1692,7 +1699,7 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
 
     u8 esp_os_uuid[16];
     bool esp_os_uuid_found;
-    if (stage2_esp_os_identity(esp_os_uuid, &esp_os_uuid_found))
+    if (stage2_esp_os_identity(dt, esp_os_uuid, &esp_os_uuid_found))
         return 1;
 
     /* Cold SEP: check the firmware image now, while the SEP can still be left to Linux. */
@@ -1784,6 +1791,13 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
     if (sep_csr_export_xarm_log(dt, &xarm_ctx))
         printf("SEP CSR: xART log not exported\n");
+    /* Which identity the enclave got (never the value), so a row can tell the sources apart. */
+    int xarm_node = fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm");
+    if (xarm_node >= 0 && fdt_setprop_string(dt, xarm_node, "os-identity-source",
+                                             esp_os_uuid_found      ? "esp"
+                                             : xarm_ctx.has_os_uuid ? "chosen"
+                                                                    : "none"))
+        printf("SEP CSR: OS identity source not exported\n");
 out:
     sep_xarm_free(&xarm_store);
     return ret;
