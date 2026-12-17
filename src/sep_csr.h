@@ -76,6 +76,9 @@
     (SEP_HANDOFF_SHMEM_SIZE_DEFAULT + 2u * SEP_HANDOFF_XARM_SIZE + 2u * SEP_HANDOFF_SKS_SIZE +     \
      SEP_HANDOFF_MBL_CAP)
 #define SEP_HANDOFF_DEFAULT_IOVA_BASE 0x10000004000ULL
+/* First-generation SEP DART (t8103/t6000) with no apple,dma-range: 32-bit IOVAs above 0. */
+#define SEP_HANDOFF_NO_WINDOW_IOVA_BASE 0x4000ULL
+#define SEP_HANDOFF_NO_WINDOW_IOVA_END  (1ULL << 32)
 
 /* Event types recorded in AURMBL01 entries */
 enum aurora_mbl_event_type {

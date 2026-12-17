@@ -1399,6 +1399,26 @@ static void test_cold_sep_boot(void)
     check(!sep_csr_dma_window(dt, &wb, &wo) && sep_csr_cold_fw_iova(dt, size, &iova),
           "cold: a DMA window too small for the firmware refuses only the cold path");
 
+    /* No declared window on a later DART: the BIT(40) default, as before. */
+    assert(!fdt_delprop(dt, sep, "apple,dma-range"));
+    int dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6020-dart"));
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_DEFAULT_IOVA_BASE,
+          "cold: a later DART with no declared window keeps the BIT(40) default");
+    /* A first-generation DART that declares no window (M1 family): 32-bit IOVAs from 16 KiB. */
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6000-dart"));
+    sep = fdt_path_offset(dt, SEP_PATH);
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_NO_WINDOW_IOVA_BASE && !wo &&
+              !sep_csr_cold_fw_iova(dt, size, &iova) &&
+              iova ==
+                  SEP_HANDOFF_NO_WINDOW_IOVA_BASE + SEP_HANDOFF_TOTAL_SIZE - SEP_HANDOFF_MBL_CAP,
+          "cold: no declared window gives a 32-bit window at 16 KiB, firmware after the buffers");
+    check(sep_csr_cold_fw_iova(dt, (1ULL << 32) - 0x10000, &iova),
+          "cold: a firmware image that would cross 4 GiB without a declared window is refused");
+    sep = fdt_path_offset(dt, SEP_PATH);
+    fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
+
     reg[0] = cpu_to_fdt64(0x9f0002000ULL);
     assert(!fdt_setprop(dt, fw, "reg", reg, sizeof(reg)));
     check(sep_csr_cold_fw_region(dt, &pa, &size), "cold: unaligned firmware region refused");

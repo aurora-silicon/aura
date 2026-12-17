@@ -1264,15 +1264,29 @@ static int dma_window_span(const void *dt, u64 *base, u64 *offset, u64 bytes)
 
     /* Linux adds dma-offset at the DART only. SEP and iommu-addresses use bus IOVAs. */
     *offset = off ? get_be64((const u8 *)off) : 0;
-    *base = range ? get_be64((const u8 *)range) : SEP_HANDOFF_DEFAULT_IOVA_BASE;
+    /*
+     * No declared window: the first-generation DARTs (apple,t8103-dart and apple,t6000-dart, the
+     * M1-family SEP DARTs) take plain 32-bit IOVAs, as Linux maps them with a 32-bit DMA mask, so
+     * the window is one 16 KiB page above 0 up to 4 GiB. Later DARTs keep the BIT(40) default.
+     */
+    bool v1 = dart >= 0 && (!fdt_node_check_compatible(dt, dart, "apple,t8103-dart") ||
+                            !fdt_node_check_compatible(dt, dart, "apple,t6000-dart"));
+    u64 rlen;
+    if (range) {
+        *base = get_be64((const u8 *)range);
+        rlen = get_be64((const u8 *)(range + 1));
+    } else if (v1) {
+        *base = SEP_HANDOFF_NO_WINDOW_IOVA_BASE;
+        rlen = SEP_HANDOFF_NO_WINDOW_IOVA_END - SEP_HANDOFF_NO_WINDOW_IOVA_BASE;
+    } else {
+        *base = SEP_HANDOFF_DEFAULT_IOVA_BASE;
+        rlen = UINT64_MAX;
+    }
     if (!bytes || bytes > (1ULL << 44) || !*base || ((*base | *offset) & (SZ_16K - 1)) ||
         *base > (1ULL << 44) - bytes || *offset > UINT64_MAX - *base - bytes)
         return -1;
-    if (range) {
-        u64 rlen = get_be64((const u8 *)(range + 1));
-        if (rlen < bytes || rlen > UINT64_MAX - *base - *offset)
-            return -1;
-    }
+    if (rlen < bytes || (range && rlen > UINT64_MAX - *base - *offset))
+        return -1;
     return 0;
 }
 
