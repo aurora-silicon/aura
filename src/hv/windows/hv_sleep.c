@@ -360,7 +360,8 @@ const struct hv_sleep_soc_desc *hv_sleep_soc_desc_get(void)
 
 bool hv_sleep_supported(void)
 {
-    return hv_standby_wake_supported() && hv_sleep_soc_desc_get() != NULL;
+    return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
+           hv_sleep_soc_desc_get() != NULL;
 }
 
 static u64 hv_sleep_deadline_ticks(u32 timeout_us)
@@ -888,8 +889,7 @@ static u64 hv_sleep_enter_idle(void)
 {
     if (!__atomic_load_n(&hv_sleep_prepared, __ATOMIC_ACQUIRE) || mrs(ISR_EL1) != 0 ||
         (mrs(HCR_EL2) & (HCR_VI | HCR_VF)) != 0 ||
-        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) != 0 ||
-        hv_windows_nested_el2_enabled() || chip_id == T8152)
+        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) != 0 || chip_id == T8152)
         return 0;
 
     u64 t0 = mrs(CNTVCT_EL0);
@@ -899,7 +899,7 @@ static u64 hv_sleep_enter_idle(void)
 #else
         hv_deep_wfi_guest();
 #endif
-    } else if (!cpu_features->apple_sysregs_unlocked && chip_id != T8152) {
+    } else if (chip_id != T8152) {
 #ifdef HV_SLEEP_HOST_TEST
         hv_sleep_host_el2_wfi_hook();
 #else

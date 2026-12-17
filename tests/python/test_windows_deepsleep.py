@@ -150,6 +150,14 @@ static u64 mock_wfi_tick_step = 5000ULL;
 #define HCR_VI BIT(7)
 #define HCR_VF BIT(6)
 
+struct hv_soc_caps {
+    bool supports_standby_wake;
+};
+static struct hv_soc_caps mock_soc_caps = { .supports_standby_wake = true };
+static bool mock_fast_ipi = true;
+
+static const struct hv_soc_caps *hv_soc_caps_get(void) { return &mock_soc_caps; }
+static bool hv_fast_ipi(void) { return mock_fast_ipi; }
 static bool hv_standby_wake_supported(void) { return mock_standby_wake_supported; }
 static bool hv_windows_nested_el2_enabled(void) { return mock_nested_el2; }
 static void hv_standby_pacing_enter(u32 client) { UNUSED(client); mock_pacing_enter_calls++; mock_pacing_active = 1; }
@@ -299,7 +307,7 @@ static void hv_sleep_host_deep_wfi_hook(void)
 
 static void hv_sleep_host_el2_wfi_hook(void)
 {
-    assert(!cpu_features->apple_sysregs_unlocked);
+    assert(!cpu_features->apple_sysregs_unlocked || hv_windows_nested_el2_enabled());
     assert(chip_id != T8152);
     hv_arm_wfi_wake();
     mock_el2_wfi_calls++;
@@ -314,6 +322,8 @@ static void reset_sleep_runtime(void)
     regs_reset();
     hv_rendezvous_pending = 0;
     mock_standby_wake_supported = true;
+    mock_soc_caps.supports_standby_wake = true;
+    mock_fast_ipi = true;
     mock_nested_el2 = false;
     mock_pacing_enter_calls = 0;
     mock_pacing_exit_calls = 0;
@@ -599,9 +609,32 @@ int main(void)
     chip_id = T8152;
     mock_features.apple_sysregs_unlocked = false;
     mock_standby_wake_supported = false;
+    mock_soc_caps.supports_standby_wake = false;
     assert(hv_sleep_ctl(HV_SLEEP_CTL_PREPARE) == 0);
     assert(hv_sleep_ctl(HV_SLEEP_CTL_ENTER_IDLE) == 0);
     assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
+
+    /* 8. T6031 under nested_el2=true (Hyper-V/VBS): PREPARE powers off SLC, ENTER_IDLE uses EL2 WFI (not CYC_OVRD WFI_MODE=3) */
+    reset_sleep_runtime();
+    chip_id = T6031;
+    mock_features.apple_sysregs_unlocked = true;
+    mock_nested_el2 = true;
+    mock_mcast_status_on = 0x18c0;
+    for (int a = 0; a < 8; a++) {
+        u64 amcc = 0x220000000ULL + (u64)a * 0x2000000ULL;
+        for (int p = 0; p < 4; p++) {
+            u64 pl = amcc + (u64)p * 0x40000ULL;
+            reg_seed(pl + 0x1c00ULL, 1);
+            reg_seed(pl + 0x1c04ULL, 0x18c0);
+        }
+    }
+    assert(hv_sleep_supported());
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_PREPARE) == 1);
+    assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 32) & 0xffffffULL) == 1);
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_ENTER_IDLE) == 1);
+    assert(mock_deep_wfi_calls == 0 && mock_el2_wfi_calls == 1);
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
+    assert(read32(0x220000000ULL + 0x1c1c00ULL) == 1);
 
     puts("ok");
     return 0;
