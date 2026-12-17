@@ -4139,6 +4139,351 @@ static void test_transactional_dt_publish_and_rollback(void)
 	assert(fdt_path_offset(fdt, "/reserved-memory/aurora-gl2-ptmon-ttbr0@810000000") >= 0);
 }
 
+static void test_set_tcr_granule_confusion_refused(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	uint64_t pfn_kroot = 40;
+	uint64_t pfn_u16 = 300; /* 64 KiB aligned */
+	uint64_t pfn_u64 = 304; /* 64 KiB aligned (4 x 16 KiB frames: 304..307) */
+	uint64_t pfn_u4 = 308;  /* 64 KiB aligned so cross-granule checks hit frame type */
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u16), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u4), GL2_PT_FRAME_USER_4K_PT, 0,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u64), GL2_PT_FRAME_USER_64K_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	uint64_t slot_ttbr0 = 0;
+	uint64_t slot_tcr = base.tcr_el1;
+	uint64_t base_tcr_no_geom = base.tcr_el1 & ~(GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK |
+						     GL2_TCR_EPD0);
+
+	/*
+	 * 4 KiB root attack & regression checks:
+	 *   1) Install 4 KiB L0 root R4 (TG0=4K, T0SZ=16, EPD0=0).
+	 *   2) SET_TCR(EPD0=1, TG0=16K, T0SZ=16): allowed while walks disabled,
+	 *      must NOT overwrite pinned_user_root_granule.
+	 *   3a) SET_TCR(EPD0=0, TG0=16K, T0SZ=16): reproduces the e179db20 bug;
+	 *       must be refused -EACCES with TCR and granule state unchanged.
+	 *   3b) SWITCH_USER_ROOT(R4, ...): regression coverage (already refused
+	 *       at e179db20 because SWITCH_USER_ROOT re-validates R4's type).
+	 *   4) SET_TCR(EPD0=0, TG0=4K, T0SZ=16): legitimate restore succeeds.
+	 */
+	uint64_t cfg_4k = GL2_PT_SWITCH_USE_GRANULE |
+			  ((uint64_t)GL2_PT_GRANULE_4K << GL2_PT_SWITCH_GRANULE_SHIFT) | 16ULL;
+
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u4), 10ULL,
+					  cfg_4k, 0ULL, &slot_ttbr0, &slot_tcr) ==
+	       GL2_PT_OK);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_4K);
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_4K);
+
+	uint64_t tcr_epd0_16k = base_tcr_no_geom | GL2_TCR_EPD0 | GL2_TCR_TG0_16K | 16ULL;
+
+	assert(gl2_pt_set_tcr(&env.pt, 0, tcr_epd0_16k, &slot_tcr) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_16K);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_4K);
+
+	/* 3a: SET_TCR -> SET_TCR(EPD0=0, TG0=16K) attack refused */
+	assert(gl2_pt_set_tcr(&env.pt, 0, base_tcr_no_geom | GL2_TCR_TG0_16K | 16ULL,
+			      &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert((slot_tcr & GL2_TCR_EPD0) != 0ULL);
+
+	/* 3b: SET_TCR -> SWITCH_USER_ROOT(R4, clear EPD0 while TG0=16K) attack refused */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u4),
+					  10ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_EPD0, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u4), 10ULL,
+					  0ULL, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 1U);
+
+	/* 4: Re-enabling EPD0=0 with the pinned 4K granule succeeds */
+	assert(gl2_pt_set_tcr(&env.pt, 0, base_tcr_no_geom | GL2_TCR_TG0_4K | 16ULL,
+			      &slot_tcr) == GL2_PT_OK);
+	assert((slot_tcr & GL2_TCR_EPD0) == 0ULL && (slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
+
+	/*
+	 * 64 KiB L1 root (T0SZ=17 is valid for both 64K L1 and 16K L1):
+	 * SET_TCR -> SET_TCR reproduces the e179db20 bug; SWITCH_USER_ROOT is
+	 * regression coverage.
+	 */
+	uint64_t cfg_64k = GL2_PT_SWITCH_USE_GRANULE |
+			   ((uint64_t)GL2_PT_GRANULE_64K << GL2_PT_SWITCH_GRANULE_SHIFT) | 17ULL;
+
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u64), 11ULL,
+					  cfg_64k, 0ULL, &slot_ttbr0, &slot_tcr) ==
+	       GL2_PT_OK);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_64K);
+
+	uint64_t tcr_epd0_16k_17 = base_tcr_no_geom | GL2_TCR_EPD0 | GL2_TCR_TG0_16K | 17ULL;
+
+	assert(gl2_pt_set_tcr(&env.pt, 0, tcr_epd0_16k_17, &slot_tcr) == GL2_PT_OK);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_64K);
+
+	assert(gl2_pt_set_tcr(&env.pt, 0, base_tcr_no_geom | GL2_TCR_TG0_16K | 17ULL,
+			      &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u64),
+					  11ULL | GL2_PT_SWITCH_F_TCR_MASK,
+					  GL2_TCR_EPD0, 0ULL,
+					  &slot_ttbr0, &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_tcr(&env.pt, 0, base_tcr_no_geom | GL2_TCR_TG0_64K | 17ULL,
+			      &slot_tcr) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_u64]) == 1U);
+
+	/*
+	 * Exhaustive matrix: all 18 (pinned granule x requested TG0 x EPD0)
+	 * combinations, each run directly and after a SET_TCR(EPD0=1, 16K) park
+	 * step, through both SET_TCR and SWITCH_USER_ROOT. On every refusal,
+	 * verify saved TCR/TTBR0 and both granule fields remain unchanged.
+	 */
+	const struct {
+		uint32_t gran;
+		uint64_t tg0;
+		uint64_t pa;
+		uint64_t t0sz;
+	} roots[3] = {
+		{ GL2_PT_GRANULE_16K, GL2_TCR_TG0_16K, pfn_pa(pfn_u16), 16ULL },
+		{ GL2_PT_GRANULE_4K,  GL2_TCR_TG0_4K,  pfn_pa(pfn_u4),  16ULL },
+		{ GL2_PT_GRANULE_64K, GL2_TCR_TG0_64K, pfn_pa(pfn_u64), 17ULL },
+	};
+	const uint64_t req_tg0s[3] = { GL2_TCR_TG0_16K, GL2_TCR_TG0_4K, GL2_TCR_TG0_64K };
+	const uint32_t req_grans[3] = { GL2_PT_GRANULE_16K, GL2_PT_GRANULE_4K, GL2_PT_GRANULE_64K };
+
+	for (uint32_t p = 0; p < 3U; p++) {
+		for (uint32_t pre_16k = 0; pre_16k < 2U; pre_16k++) {
+			for (uint32_t r = 0; r < 3U; r++) {
+				for (uint32_t epd0 = 0; epd0 < 2U; epd0++) {
+					/* Pin root[p] with EPD0=0 and its exact granule */
+					uint64_t pin_set = roots[p].tg0 | roots[p].t0sz;
+					uint64_t pin_clr = GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK |
+							   GL2_TCR_EPD0;
+
+					assert(gl2_pt_switch_user_root_ex(&env.pt, 0, roots[p].pa,
+									  20ULL | GL2_PT_SWITCH_F_TCR_MASK,
+									  pin_clr, pin_set,
+									  &slot_ttbr0, &slot_tcr) ==
+					       GL2_PT_OK);
+					assert(env.pt.cpus[0].pinned_user_root_granule ==
+					       roots[p].gran);
+
+					if (pre_16k) {
+						uint64_t park_tcr = base_tcr_no_geom |
+								    GL2_TCR_EPD0 |
+								    GL2_TCR_TG0_16K |
+								    roots[p].t0sz;
+
+						assert(gl2_pt_set_tcr(&env.pt, 0, park_tcr,
+								      &slot_tcr) == GL2_PT_OK);
+						assert(env.pt.cpus[0].pinned_user_root_granule ==
+						       roots[p].gran);
+					}
+
+					uint64_t saved_tcr_before = slot_tcr;
+					uint64_t saved_ttbr0_before = slot_ttbr0;
+					uint8_t pinned_before = env.pt.cpus[0].pinned_user_root_granule;
+					uint8_t active_before = env.pt.cpus[0].active_user_granule;
+
+					/* Expected SET_TCR verdict */
+					bool want_set_tcr = epd0 ?
+							    (req_grans[r] == roots[p].gran ||
+							     req_grans[r] == GL2_PT_GRANULE_16K) :
+							    (req_grans[r] == roots[p].gran);
+					uint64_t try_tcr = base_tcr_no_geom | req_tg0s[r] |
+							   roots[p].t0sz |
+							   (epd0 ? GL2_TCR_EPD0 : 0ULL);
+					int64_t rc_tcr = gl2_pt_set_tcr(&env.pt, 0, try_tcr,
+									&slot_tcr);
+
+					assert(rc_tcr == (want_set_tcr ? GL2_PT_OK : GL2_PT_ERR_ACCES));
+					if (!want_set_tcr) {
+						assert(slot_tcr == saved_tcr_before);
+						assert(slot_ttbr0 == saved_ttbr0_before);
+						assert(env.pt.cpus[0].pinned_user_root_granule ==
+						       pinned_before);
+						assert(env.pt.cpus[0].active_user_granule ==
+						       active_before);
+					}
+
+					/* Re-establish state before testing SWITCH_USER_ROOT */
+					assert(gl2_pt_switch_user_root_ex(&env.pt, 0, roots[p].pa,
+									  20ULL | GL2_PT_SWITCH_F_TCR_MASK,
+									  pin_clr, pin_set,
+									  &slot_ttbr0, &slot_tcr) ==
+					       GL2_PT_OK);
+					if (pre_16k) {
+						uint64_t park_tcr = base_tcr_no_geom |
+								    GL2_TCR_EPD0 |
+								    GL2_TCR_TG0_16K |
+								    roots[p].t0sz;
+
+						assert(gl2_pt_set_tcr(&env.pt, 0, park_tcr,
+								      &slot_tcr) == GL2_PT_OK);
+					}
+
+					saved_tcr_before = slot_tcr;
+					saved_ttbr0_before = slot_ttbr0;
+					pinned_before = env.pt.cpus[0].pinned_user_root_granule;
+					active_before = env.pt.cpus[0].active_user_granule;
+
+					/*
+					 * SWITCH_USER_ROOT always pins/validates root[p] against
+					 * requested TG0, so only req_grans[r] == roots[p].gran
+					 * is ever valid (even with EPD0=1).
+					 */
+					uint64_t sw_clr = GL2_TCR_TG0_MASK | GL2_TCR_T0SZ_MASK |
+							  GL2_TCR_EPD0;
+					uint64_t sw_set = req_tg0s[r] | roots[p].t0sz |
+							  (epd0 ? GL2_TCR_EPD0 : 0ULL);
+					int64_t rc_sw = gl2_pt_switch_user_root_ex(
+						&env.pt, 0, roots[p].pa,
+						21ULL | GL2_PT_SWITCH_F_TCR_MASK,
+						sw_clr, sw_set, &slot_ttbr0, &slot_tcr);
+
+					assert(rc_sw == ((req_grans[r] == roots[p].gran) ?
+							 GL2_PT_OK : GL2_PT_ERR_ACCES));
+					if (req_grans[r] != roots[p].gran) {
+						assert(slot_tcr == saved_tcr_before);
+						assert(slot_ttbr0 == saved_ttbr0_before);
+						assert(env.pt.cpus[0].pinned_user_root_granule ==
+						       pinned_before);
+						assert(env.pt.cpus[0].active_user_granule ==
+						       active_before);
+					}
+				}
+			}
+		}
+	}
+
+	/*
+	 * Reserved TG0 encoding (0b11) in caller_tcr_slot must be refused with
+	 * -EINVAL by SWITCH_USER_ROOT rather than falling back to active_user_granule.
+	 */
+	{
+		uint64_t bad_tcr = base_tcr_no_geom | GL2_TCR_EPD0 | (3ULL << 14) | 16ULL;
+		uint64_t bad_ttbr0 = slot_ttbr0;
+		uint8_t p_before = env.pt.cpus[0].pinned_user_root_granule;
+		uint8_t a_before = env.pt.cpus[0].active_user_granule;
+
+		assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u16), 22ULL,
+						  0ULL, 0ULL, &bad_ttbr0, &bad_tcr) ==
+		       GL2_PT_ERR_INVAL);
+		assert(bad_tcr == (base_tcr_no_geom | GL2_TCR_EPD0 | (3ULL << 14) | 16ULL));
+		assert(bad_ttbr0 == slot_ttbr0);
+		assert(env.pt.cpus[0].pinned_user_root_granule == p_before);
+		assert(env.pt.cpus[0].active_user_granule == a_before);
+	}
+
+	/*
+	 * Lifecycle reset checks (no root pinned, sleep -> re-arm, sleep -> reset):
+	 * Pin 4K root, park via PREPARE_SLEEP, then verify both ARM_CPU(REARM)
+	 * and CPU_RESET_ENTER reset pinned_user_root_granule back to 16K so
+	 * SET_TCR with TG0=4K or TG0=64K (either EPD0 value) is refused.
+	 */
+	uint64_t pfn_kl1 = 310, pfn_kl2 = 311, pfn_kl3 = 312, pfn_ktext = 313, pfn_req = 314;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	struct scan_cfg scan_ok = { 0 };
+
+	assert(gl2_pt_approve_exec(&env.pt, 0, pfn_pa(pfn_ktext), 1, 0,
+				   test_exec_scanner, &scan_ok, NULL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kroot), 0,
+				  mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0,
+				  mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0,
+				  mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(pfn_pa(pfn_ktext), PTE_SLOT10_KRX), 3) == GL2_PT_OK);
+
+	/* 1) Pin 4K root -> PREPARE_SLEEP -> ARM_CPU(REARM) */
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u4), 23ULL,
+					  cfg_4k, 0ULL, &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_4K);
+	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_user_root_pa == 0ULL);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_16K);
+
+	struct gl2_pt_arm_regs wake_regs = base;
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, GL2_PT_ARM_REARM, &wake_regs,
+			      host_arm_hw, &env) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_user_root_pa == 0ULL);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_16K);
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_16K);
+
+	/* No root pinned: TG0=4K and TG0=64K refused for both EPD0=0 and EPD0=1; 16K EPD0=0 refused */
+	slot_tcr = base.tcr_el1;
+	for (uint32_t r = 0; r < 3U; r++) {
+		for (uint32_t epd0 = 0; epd0 < 2U; epd0++) {
+			bool want_ok = (epd0 == 1U && req_grans[r] == GL2_PT_GRANULE_16K);
+			uint64_t try_tcr = base_tcr_no_geom | req_tg0s[r] | 16ULL |
+					   (epd0 ? GL2_TCR_EPD0 : 0ULL);
+			uint64_t tcr_before = slot_tcr;
+
+			assert(gl2_pt_set_tcr(&env.pt, 0, try_tcr, &slot_tcr) ==
+			       (want_ok ? GL2_PT_OK : GL2_PT_ERR_ACCES));
+			if (!want_ok) {
+				assert(slot_tcr == tcr_before);
+				assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_16K);
+				assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_16K);
+			}
+		}
+	}
+
+	/* 2) Pin 4K root -> SET_CPU_START -> PREPARE_SLEEP -> CPU_RESET_ENTER */
+	struct gl2_pt_cpu_start_req *sreq = (struct gl2_pt_cpu_start_req *)pfn_va(&env, pfn_req);
+
+	*sreq = (struct gl2_pt_cpu_start_req){
+		.kernel_root_pa = pfn_pa(pfn_kroot),
+		.tcr_el1 = base.tcr_el1,
+		.mair_el1 = base.mair_el1,
+		.sctlr_el1 = base.sctlr_el1,
+		.vbar_el1 = 0xFFFF000000008000ULL,
+		.entry_va = 0xFFFF000000000000ULL + (1ULL << GL2_PT_PAGE_SHIFT),
+		.context_arg = 0x12345678ULL,
+		.flags = 0,
+	};
+	assert(gl2_pt_set_cpu_start(&env.pt, 0, 0, pfn_pa(pfn_req), 0) == GL2_PT_OK);
+	assert(gl2_pt_switch_user_root_ex(&env.pt, 0, pfn_pa(pfn_u4), 24ULL,
+					  cfg_4k, 0ULL, &slot_ttbr0, &slot_tcr) == GL2_PT_OK);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_4K);
+	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_OK);
+
+	struct gl2_pt_cpu_start_req out_req;
+
+	assert(gl2_pt_cpu_reset_enter(&env.pt, 0, host_arm_hw, &env, &out_req) == GL2_PT_OK);
+	assert(env.pt.cpus[0].active_user_root_pa == 0ULL);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_16K);
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_16K);
+
+	slot_tcr = out_req.tcr_el1;
+	assert(gl2_pt_set_tcr(&env.pt, 0, base_tcr_no_geom | GL2_TCR_EPD0 | GL2_TCR_TG0_4K | 16ULL,
+			      &slot_tcr) == GL2_PT_ERR_ACCES);
+	assert(slot_tcr == out_req.tcr_el1);
+	assert(env.pt.cpus[0].pinned_user_root_granule == GL2_PT_GRANULE_16K);
+	assert(env.pt.cpus[0].active_user_granule == GL2_PT_GRANULE_16K);
+
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -4169,6 +4514,7 @@ int main(void)
 	test_el2_exc_park_predicate();
 	test_switch_user_root_preserves_4k_granule();
 	test_transactional_dt_publish_and_rollback();
+	test_set_tcr_granule_confusion_refused();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.8)\n");
 	return 0;
 }

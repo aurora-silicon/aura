@@ -4044,8 +4044,9 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (caller_tcr_slot) {
 		uint32_t slot_gran;
 
-		if (gl2_pt_granule_from_tg0(cur_tcr & GL2_TCR_TG0_MASK, &slot_gran))
-			granule = slot_gran;
+		if (!gl2_pt_granule_from_tg0(cur_tcr & GL2_TCR_TG0_MASK, &slot_gran))
+			return GL2_PT_ERR_INVAL;
+		granule = slot_gran;
 		t0sz = (uint32_t)(cur_tcr & GL2_TCR_T0SZ_MASK);
 	}
 
@@ -4158,6 +4159,7 @@ int64_t gl2_pt_switch_user_root_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	cpu->active_user_root_pa = root_pa;
 	cpu->active_user_granule = (uint8_t)granule;
+	cpu->pinned_user_root_granule = (uint8_t)granule;
 	cpu->active_user_root_level = (uint8_t)root_level;
 	cpu->active_user_t0sz = (uint8_t)t0sz;
 	__atomic_store_n(&cpu->tcr_oneway_latched, next_tcr_latched, __ATOMIC_RELEASE);
@@ -4562,6 +4564,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	cpu->active_user_root_pa = armed_user_root;
 	cpu->active_user_granule = GL2_PT_GRANULE_16K;
+	cpu->pinned_user_root_granule = GL2_PT_GRANULE_16K;
 	cpu->active_user_root_level = (uint8_t)pt->boot.user_root_level;
 	cpu->active_user_t0sz = (uint8_t)(cur_regs->tcr_el1 & GL2_TCR_T0SZ_MASK);
 	cpu->active_s2_root_pa = 0;
@@ -4615,7 +4618,15 @@ int64_t gl2_pt_set_tcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 		if (t0sz < 16U || t0sz > 48U)
 			return GL2_PT_ERR_ACCES;
 	} else {
-		uint64_t req_tg0 = gl2_pt_tg0_for_granule(cpu->active_user_granule);
+		/*
+		 * Validate against the granule active_user_root_pa was actually
+		 * pinned as (pinned_user_root_granule), NOT active_user_granule:
+		 * a prior SET_TCR(EPD0=1, TG0=16K) updates live TG0 without
+		 * changing the pinned TTBR0 root, so EPD0=0 must still match
+		 * the pinned root's granule to prevent 4K/64K vs 16K walk confusion.
+		 */
+		uint32_t pinned_gran = cpu->pinned_user_root_granule;
+		uint64_t req_tg0 = gl2_pt_tg0_for_granule(pinned_gran);
 
 		if (tcr_el1 & GL2_TCR_EPD0) {
 			if (got_tg0 != req_tg0 && got_tg0 != GL2_TCR_TG0_16K)
@@ -4626,7 +4637,7 @@ int64_t gl2_pt_set_tcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 			/* Do not enable lower-half walks without a matching active user root */
 			if (cpu->active_user_root_pa == 0 || got_tg0 != req_tg0)
 				return GL2_PT_ERR_ACCES;
-			if (!gl2_pt_t0sz_valid_for_granule(cpu->active_user_granule,
+			if (!gl2_pt_t0sz_valid_for_granule(pinned_gran,
 							   cpu->active_user_root_level, t0sz))
 				return GL2_PT_ERR_ACCES;
 		}
@@ -5275,6 +5286,7 @@ int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	cpu->active_user_root_pa = 0;
 	cpu->active_user_granule = GL2_PT_GRANULE_16K;
+	cpu->pinned_user_root_granule = GL2_PT_GRANULE_16K;
 	cpu->active_user_root_level = (uint8_t)pt->boot.user_root_level;
 	cpu->active_user_t0sz = (uint8_t)(pt->host_tcr_el1 & GL2_TCR_T0SZ_MASK);
 	cpu->active_s2_root_pa = 0;
@@ -5335,6 +5347,7 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 	(void)gl2_pt_granule_from_tg0(req.tcr_el1 & GL2_TCR_TG0_MASK, &reset_gran);
 	cpu->active_user_root_pa = 0;
 	cpu->active_user_granule = (uint8_t)reset_gran;
+	cpu->pinned_user_root_granule = GL2_PT_GRANULE_16K;
 	cpu->active_user_root_level = (uint8_t)pt->boot.user_root_level;
 	cpu->active_user_t0sz = (uint8_t)(req.tcr_el1 & GL2_TCR_T0SZ_MASK);
 	cpu->active_s2_root_pa = 0;

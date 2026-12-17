@@ -363,7 +363,7 @@
 
 /*
  * Fixed register policy masks (see gl2_ptmon_abi.md for per-bit rationale):
- *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by active user granule/level when EPD0=0) | EPD0[7]
+ *   TCR_EL1 mutable  : T0SZ[5:0] (bounded by pinned user root granule/level when EPD0=0) | EPD0[7]
  *   TCR_EL1 set-only : E0PD1[56] (FULL & REGS), HD[40] (REGS only; refused in FULL)
  *   TCR_EL1 clr-only : none (0)
  *   SCTLR_EL1 mutable: EnDB[13] | EnDA[27] | EnIB[30] | EnIA[31] | BT0[35] | BT1[36] |

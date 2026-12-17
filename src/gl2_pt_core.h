@@ -382,8 +382,9 @@ struct gl2_pt_cpu_state {
 	uint8_t cpu_state;       /* GL2_PT_CPU_NEVER_STARTED / ARMED / PARKED_SLEEP / REARMED */
 	uint8_t in_guest_ctx;
 	uint8_t start_req_valid;
-	uint8_t active_user_granule;    /* GL2_PT_GRANULE_16K / 4K / 64K */
-	uint8_t active_user_root_level; /* Level of active user root */
+	uint8_t active_user_granule;     /* Live TCR_EL1.TG0: GL2_PT_GRANULE_16K / 4K / 64K */
+	uint8_t pinned_user_root_granule; /* Granule active_user_root_pa was pinned as */
+	uint8_t active_user_root_level;  /* Level of active user root */
 	uint8_t active_user_t0sz;       /* Active TCR_EL1.T0SZ */
 	uint8_t active_s2_root_pages;   /* Concatenated Stage-2 root pages (0 or 1..16) */
 	uint64_t adopt_root_pa;
