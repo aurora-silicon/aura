@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_exc_internal.h"
+#include "usb.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -1402,6 +1403,10 @@ static void hv_deep_wfi_guest(void)
 bool hv_handle_aura_call(struct exc_info *ctx) {
     if (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_USB_PROXY_CTL_MAGIC) {
+        ctx->regs[0] = usb_proxy_ctl_request(ctx->regs[1]);
         return true;
     }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {

@@ -165,6 +165,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
+        .restore_proxy_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .init_t6031_dapf = true,
         .alias_port2_axi2af = true,

@@ -139,6 +139,15 @@ typedef struct dwc3_dev {
 #if !USB_DWC3_SUPERSPEED
     /* Bulk max packet size for the connected speed: 512 at high speed, 64 at full speed. */
     u16 bulk_mps;
+#ifdef AURA_WINDOWS
+    bool host_configured;
+    bool reattach_requested;
+    bool reattach_paused;
+    u8 reattach_state;
+    u64 reattach_ts_ms;
+    u64 last_auto_reattach_ms;
+    u64 last_usb_event_ms;
+#endif
 #endif
 #if USB_DWC3_SUPERSPEED
     bool reset_in_progress;
@@ -936,6 +945,8 @@ static void usb_dwc3_ep0_handle_standard_device(dwc3_dev_t *dev,
                         usb_dwc3_close_pipe(dev, i);
 #if USB_DWC3_SUPERSPEED
                     dev->cdc_reconfigure = true;
+#elif defined(AURA_WINDOWS)
+                    dev->host_configured = false;
 #endif
                     break;
                 case 1:
@@ -962,6 +973,9 @@ static void usb_dwc3_ep0_handle_standard_device(dwc3_dev_t *dev,
                     set32(dev->regs + DWC3_DALEPENA, DWC3_DALEPENA_EP(USB_LEP_CDC_INTR_IN_2));
 #if USB_DWC3_SUPERSPEED
                     dev->cdc_ever_configured = true;
+#elif defined(AURA_WINDOWS)
+                    dev->host_configured = true;
+                    dev->last_usb_event_ms = ticks_to_msecs(get_ticks());
 #endif
                     dev->ep0_state = USB_DWC3_EP0_STATE_DATA_SEND_STATUS;
                     break;
@@ -1136,6 +1150,9 @@ static void usb_dwc3_ep0_handle_setup(dwc3_dev_t *dev)
 {
     const union usb_setup_packet *setup = dev->endpoints[0].xfer_buffer;
     dev->ep0_three_stage = !!setup->raw.wLength;
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+    dev->last_usb_event_ms = ticks_to_msecs(get_ticks());
+#endif
 
     switch (setup->raw.bmRequestType & USB_REQUEST_TYPE_MASK) {
         case USB_REQUEST_TYPE_STANDARD:
@@ -1700,9 +1717,16 @@ static void usb_dwc3_handle_event_dev(dwc3_dev_t *dev, const struct dwc3_event_d
     usb_debug_printf("device event: %s (0x%02x)\n", name, event.type);
     switch (event.type) {
         case DWC3_DEVT_USBRST:
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+            dev->last_usb_event_ms = ticks_to_msecs(get_ticks());
+#endif
             usb_dwc3_handle_event_usbrst(dev, true);
             break;
         case DWC3_DEVT_DISCONN:
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+            dev->host_configured = false;
+            dev->last_usb_event_ms = ticks_to_msecs(get_ticks());
+#endif
             usb_dwc3_handle_event_usbrst(dev, true);
 #if USB_DWC3_SUPERSPEED
             if (dev->primary_was_open)
@@ -1710,6 +1734,9 @@ static void usb_dwc3_handle_event_dev(dwc3_dev_t *dev, const struct dwc3_event_d
 #endif
             break;
         case DWC3_DEVT_CONNECTDONE:
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+            dev->last_usb_event_ms = ticks_to_msecs(get_ticks());
+#endif
             usb_dwc3_handle_event_connect_done(dev);
             break;
         default:
@@ -1866,11 +1893,285 @@ void usb_dwc3_handle_events(dwc3_dev_t *dev)
                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return;
     usb_dwc3_handle_events_once(dev);
+#ifdef AURA_WINDOWS
+    /*
+     * Under post-DCP 100 Hz (10 ms) host ticks, hot-plugging a USB host after
+     * boot can stretch a multi-stage EP0 control transfer (notably SET_ADDRESS,
+     * which has a 50 ms status-stage budget) across several 10 ms ticks. When
+     * an EP0 transfer is actively in flight, poll briefly for follow-up events
+     * so each control stage completes promptly while idle ticks pay zero cost.
+     */
+    if (!dev->failed && !dev->shutting_down && dev->ep0_state != USB_DWC3_EP0_STATE_IDLE &&
+        dev->ep0_state != USB_DWC3_EP0_STATE_SETUP_HANDLE) {
+        u64 deadline = timeout_calculate(500);
+        while (!dev->failed && !dev->shutting_down && dev->ep0_state != USB_DWC3_EP0_STATE_IDLE &&
+               dev->ep0_state != USB_DWC3_EP0_STATE_SETUP_HANDLE && !timeout_expired(deadline)) {
+            usb_dwc3_handle_events_once(dev);
+        }
+    }
+#endif
     __atomic_store_n(&dev->events_owner, 0, __ATOMIC_RELEASE);
 }
 
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+#include "usb.h"
+
+enum hs_reattach_state {
+    HS_REATTACH_IDLE = 0,
+    HS_REATTACH_DETACHED = 1,
+    HS_REATTACH_PHY_OFF_WAIT = 2,
+    HS_REATTACH_PHY_ON_WAIT = 3,
+    HS_REATTACH_DWC3_RESET_WAIT = 4,
+};
+
+#define HS_REATTACH_PHY_OFF_MS  30U
+#define HS_REATTACH_PHY_ON_MS   10U
+#define HS_REATTACH_RST_MAX_MS  500U
+#define HS_REATTACH_AUTO_MS     2500U
+
+static void usb_dwc3_hs_reattach_halt(dwc3_dev_t *dev)
+{
+    for (int i = 0; i < CDC_ACM_PIPE_MAX; i++) {
+        dev->pipe[i].ready = false;
+        if (dev->pipe[i].host2device)
+            dev->pipe[i].host2device->read = dev->pipe[i].host2device->write;
+        if (dev->pipe[i].device2host)
+            dev->pipe[i].device2host->read = dev->pipe[i].device2host->write;
+    }
+
+    for (int i = 0; i < MAX_ENDPOINTS; i++) {
+        if (dev->endpoints[i].xfer_in_progress)
+            usb_dwc3_end_transfer(dev, i);
+        dev->endpoints[i].xfer_in_progress = false;
+        dev->endpoints[i].resource_index = 0;
+        dev->endpoints[i].zlp_pending = false;
+        dev->endpoints[i].stalled = false;
+        dev->endpoints[i].trb_count = 0;
+        dev->endpoints[i].completed_trbs = 0;
+        dev->endpoints[i].transfer_length = 0;
+    }
+    dev->ep0_state = USB_DWC3_EP0_STATE_IDLE;
+
+    write32(dev->regs + DWC3_DEVTEN, 0);
+    write32(dev->regs + DWC3_DALEPENA, 0);
+    clear32(dev->regs + DWC3_DCTL, DWC3_DCTL_RUN_STOP);
+    (void)poll32(dev->regs + DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT, 5000);
+
+    u32 stale = read32(dev->regs + DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
+    if (stale)
+        write32(dev->regs + DWC3_GEVNTCOUNT(0), stale);
+    (void)read32(dev->regs + DWC3_GEVNTCOUNT(0));
+    dev->evt_buffer_offset = 0;
+
+    usb_proxy_phy_power_off();
+}
+
+static int usb_dwc3_hs_reattach_restart_dwc3(dwc3_dev_t *dev)
+{
+    for (int i = 0; i < MAX_ENDPOINTS; i++) {
+        dev->endpoints[i].xfer_in_progress = false;
+        dev->endpoints[i].resource_index = 0;
+        dev->endpoints[i].zlp_pending = false;
+        dev->endpoints[i].stalled = false;
+        dev->endpoints[i].trb_count = 0;
+        dev->endpoints[i].completed_trbs = 0;
+        dev->endpoints[i].transfer_length = 0;
+        memset(dev->endpoints[i].xfer_buffer, 0, XFER_BUFFER_BYTES_PER_EP);
+        memset(dev->endpoints[i].trb, 0, TRBS_PER_EP * sizeof(struct dwc3_trb));
+    }
+
+    clear32(dev->regs + DWC3_GUSB2PHYCFG(0),
+            DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM);
+    clear32(dev->regs + DWC3_GUSB3PIPECTL(0), DWC3_GUSB3PIPECTL_SUSPHY);
+    set32(dev->regs + DWC3_GCTL, DWC3_GCTL_DSBLCLKGTNG);
+    clear32(dev->regs + DWC3_GCTL, DWC3_GCTL_SCALEDOWN_MASK | DWC3_GCTL_DISSCRAMBLE);
+    mask32(dev->regs + DWC3_GCTL, DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_OTG),
+           DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE));
+
+    dev->bulk_mps = CDC_BULK_PACKET_SIZE;
+    mask32(dev->regs + DWC3_DCFG, DWC3_DCFG_SPEED_MASK | DWC3_DCFG_DEVADDR_MASK,
+           usb_dwc3_usb2_full_speed ? DWC3_DCFG_FULLSPEED2 : DWC3_DCFG_HIGHSPEED);
+
+    if (usb_dwc3_command(dev, DWC3_DGCMD_SET_SCRATCHPAD_ADDR_LO, SCRATCHPAD_IOVA) ||
+        usb_dwc3_command(dev, DWC3_DGCMD_SET_SCRATCHPAD_ADDR_HI, 0))
+        return -1;
+
+    write32(dev->regs + DWC3_GEVNTADRLO(0), EVENT_BUFFER_IOVA);
+    write32(dev->regs + DWC3_GEVNTADRHI(0), 0);
+    write32(dev->regs + DWC3_GEVNTSIZ(0), DWC3_EVENT_BUFFERS_SIZE);
+    write32(dev->regs + DWC3_GEVNTCOUNT(0), 0);
+    dev->evt_buffer_offset = 0;
+
+    write32(dev->regs + DWC3_DEVTEN,
+            DWC3_DEVTEN_DISCONNEVTEN | DWC3_DEVTEN_USBRSTEN | DWC3_DEVTEN_CONNECTDONEEN);
+
+    if (usb_dwc3_ep_command(dev, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
+        usb_dwc3_ep_configure(dev, USB_LEP_CTRL_OUT, DWC3_DEPCMD_TYPE_CONTROL,
+                              CDC_CONTROL_PACKET_SIZE) ||
+        usb_dwc3_ep_configure(dev, USB_LEP_CTRL_IN, DWC3_DEPCMD_TYPE_CONTROL,
+                              CDC_CONTROL_PACKET_SIZE))
+        return -1;
+
+    for (int i = 0; i < CDC_ACM_PIPE_MAX; i++) {
+        if (usb_dwc3_ep_configure(dev, dev->pipe[i].ep_intr, DWC3_DEPCMD_TYPE_INTR, 64) ||
+            usb_dwc3_ep_configure(dev, dev->pipe[i].ep_in, DWC3_DEPCMD_TYPE_BULK,
+                                  CDC_BULK_PACKET_SIZE) ||
+            usb_dwc3_ep_configure(dev, dev->pipe[i].ep_out, DWC3_DEPCMD_TYPE_BULK,
+                                  CDC_BULK_PACKET_SIZE))
+            return -1;
+    }
+
+    dev->ep0_state = USB_DWC3_EP0_STATE_IDLE;
+    write32(dev->regs + DWC3_DALEPENA,
+            DWC3_DALEPENA_EP(USB_LEP_CTRL_IN) | DWC3_DALEPENA_EP(USB_LEP_CTRL_OUT));
+    clear32(dev->regs + DWC3_DCTL, DWC3_DCTL_KEEP_CONNECT | DWC3_DCTL_ULSTCHNGREQ_MASK);
+    set32(dev->regs + DWC3_DCTL, DWC3_DCTL_RUN_STOP);
+    return 0;
+}
+
+void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
+{
+    if (!dev || dev->failed || dev->shutting_down)
+        return;
+
+    u64 now_ms = ticks_to_msecs(get_ticks());
+    switch (action) {
+        case USB_DWC3_PROXY_CTL_REATTACH:
+            dev->host_configured = false;
+            dev->reattach_paused = false;
+            dev->reattach_requested = true;
+            break;
+        case USB_DWC3_PROXY_CTL_REATTACH_IF_UNSEEN:
+            if (!dev->host_configured) {
+                dev->reattach_paused = false;
+                dev->reattach_requested = true;
+            }
+            break;
+        case USB_DWC3_PROXY_CTL_DETACH:
+            dev->host_configured = false;
+            dev->reattach_paused = true;
+            dev->reattach_requested = false;
+            if (dev->reattach_state != HS_REATTACH_DETACHED)
+                usb_dwc3_hs_reattach_halt(dev);
+            dev->reattach_state = HS_REATTACH_DETACHED;
+            dev->reattach_ts_ms = now_ms;
+            dev->last_auto_reattach_ms = now_ms;
+            break;
+        case USB_DWC3_PROXY_CTL_PAUSE:
+            dev->host_configured = false;
+            dev->reattach_paused = true;
+            dev->reattach_requested = false;
+            if (dev->reattach_state != HS_REATTACH_DETACHED)
+                usb_dwc3_hs_reattach_halt(dev);
+            dev->reattach_state = HS_REATTACH_DETACHED;
+            dev->reattach_ts_ms = now_ms;
+            break;
+        default:
+            break;
+    }
+}
+
+/* Returns true while the controller is halted/resetting (skip event-buffer polling). */
+static bool usb_dwc3_hs_service_reattach(dwc3_dev_t *dev)
+{
+    if (dev->failed || dev->shutting_down)
+        return false;
+
+    u64 now_ms = ticks_to_msecs(get_ticks());
+
+    switch (dev->reattach_state) {
+        case HS_REATTACH_PHY_OFF_WAIT:
+            if (now_ms - dev->reattach_ts_ms < HS_REATTACH_PHY_OFF_MS)
+                return true;
+            usb_proxy_phy_power_on_begin();
+            dev->reattach_state = HS_REATTACH_PHY_ON_WAIT;
+            dev->reattach_ts_ms = now_ms;
+            return true;
+
+        case HS_REATTACH_PHY_ON_WAIT:
+            if (now_ms - dev->reattach_ts_ms < HS_REATTACH_PHY_ON_MS)
+                return true;
+            usb_proxy_phy_power_on_finish();
+            mask32(dev->regs + DWC3_DCTL, DWC3_DCTL_RUN_STOP | DWC3_DCTL_ULSTCHNGREQ_MASK,
+                   DWC3_DCTL_CSFTRST);
+            dev->reattach_state = HS_REATTACH_DWC3_RESET_WAIT;
+            dev->reattach_ts_ms = now_ms;
+            return true;
+
+        case HS_REATTACH_DWC3_RESET_WAIT:
+            if (read32(dev->regs + DWC3_DCTL) & DWC3_DCTL_CSFTRST) {
+                if (now_ms - dev->reattach_ts_ms < HS_REATTACH_RST_MAX_MS)
+                    return true;
+                usb_debug_printf("HS reattach CSFTRST timed out; retrying next cycle\n");
+                usb_dwc3_hs_reattach_halt(dev);
+                dev->reattach_state = HS_REATTACH_DETACHED;
+                dev->reattach_ts_ms = now_ms;
+                dev->last_auto_reattach_ms = now_ms;
+                return true;
+            }
+            if (usb_dwc3_hs_reattach_restart_dwc3(dev)) {
+                usb_debug_printf("HS reattach DWC3 restart failed; retrying next cycle\n");
+                usb_dwc3_hs_reattach_halt(dev);
+                dev->reattach_state = HS_REATTACH_DETACHED;
+                dev->reattach_ts_ms = now_ms;
+                dev->last_auto_reattach_ms = now_ms;
+                return true;
+            }
+            dev->reattach_state = HS_REATTACH_IDLE;
+            dev->last_auto_reattach_ms = now_ms;
+            return false;
+
+        case HS_REATTACH_DETACHED:
+            if (dev->reattach_requested) {
+                dev->reattach_requested = false;
+                if (now_ms - dev->reattach_ts_ms >= HS_REATTACH_PHY_OFF_MS) {
+                    usb_proxy_phy_power_on_begin();
+                    dev->reattach_state = HS_REATTACH_PHY_ON_WAIT;
+                    dev->reattach_ts_ms = now_ms;
+                } else {
+                    dev->reattach_state = HS_REATTACH_PHY_OFF_WAIT;
+                }
+                return true;
+            }
+            if (!dev->reattach_paused && usb_proxy_phy_supported() &&
+                now_ms - dev->last_auto_reattach_ms >= HS_REATTACH_AUTO_MS) {
+                usb_proxy_phy_power_on_begin();
+                dev->reattach_state = HS_REATTACH_PHY_ON_WAIT;
+                dev->reattach_ts_ms = now_ms;
+                return true;
+            }
+            return true;
+
+        case HS_REATTACH_IDLE:
+        default:
+            if (dev->reattach_requested) {
+                dev->reattach_requested = false;
+                usb_dwc3_hs_reattach_halt(dev);
+                dev->reattach_state = HS_REATTACH_PHY_OFF_WAIT;
+                dev->reattach_ts_ms = now_ms;
+                return true;
+            }
+            if (!dev->host_configured && !dev->reattach_paused && usb_proxy_phy_supported() &&
+                (dev->ep0_state == USB_DWC3_EP0_STATE_IDLE ||
+                 dev->ep0_state == USB_DWC3_EP0_STATE_SETUP_HANDLE) &&
+                now_ms - dev->last_auto_reattach_ms >= HS_REATTACH_AUTO_MS &&
+                now_ms - dev->last_usb_event_ms >= HS_REATTACH_AUTO_MS) {
+                usb_dwc3_hs_reattach_halt(dev);
+                dev->reattach_state = HS_REATTACH_PHY_OFF_WAIT;
+                dev->reattach_ts_ms = now_ms;
+                return true;
+            }
+            return false;
+    }
+}
+#endif
+
 static void usb_dwc3_handle_events_once(dwc3_dev_t *dev)
 {
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+    if (usb_dwc3_hs_service_reattach(dev))
+        return;
+#endif
     u32 count = read32(dev->regs + DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
     if (!count) {
 #if USB_DWC3_SUPERSPEED
@@ -2013,10 +2314,17 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
     clear32(dev->regs + DWC3_GCTL, DWC3_GCTL_CORESOFTRESET);
     usb_cdc_wait_us(100000);
 
-#if USB_DWC3_SUPERSPEED
-    clear32(dev->regs + DWC3_GUSB2PHYCFG(0), DWC3_GUSB2PHYCFG_SUSPHY);
+    /*
+     * Keep both PHYs and the DWC3 core out of auto-suspend/clock-gating so an
+     * unplugged device-mode gadget stays awake and enumerates when a host cable
+     * is hot-plugged later (a suspended Apple ATC USB2 PHY will not wake).
+     */
+    clear32(dev->regs + DWC3_GUSB2PHYCFG(0),
+            DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM);
     clear32(dev->regs + DWC3_GUSB3PIPECTL(0), DWC3_GUSB3PIPECTL_SUSPHY);
+    set32(dev->regs + DWC3_GCTL, DWC3_GCTL_DSBLCLKGTNG);
 
+#if USB_DWC3_SUPERSPEED
     int nump =
         usb_cdc_nump(read32(dev->regs + DWC3_GHWPARAMS0), read32(dev->regs + DWC3_GHWPARAMS7));
     if (nump < 1) {
@@ -2118,6 +2426,10 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
 
     /* and finally kick the device controller to go live! */
     set32(dev->regs + DWC3_DCTL, DWC3_DCTL_RUN_STOP);
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+    dev->last_auto_reattach_ms = ticks_to_msecs(get_ticks());
+    dev->last_usb_event_ms = dev->last_auto_reattach_ms;
+#endif
 
     return dev;
 

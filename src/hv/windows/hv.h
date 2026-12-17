@@ -307,6 +307,14 @@ void hv_arm_wfi_wake(void);
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
+#define HV_AURA_CAP_USB_PROXY_CTL   BIT(2)
+
+/* Vendor HVC to notify Aura's USB2 CDC proxy of port plug/unplug/UFP-swap events. */
+#define HV_USB_PROXY_CTL_MAGIC              0x4155524155534250ULL /* "AURAUSBP" */
+#define HV_USB_PROXY_CTL_REATTACH           1ULL
+#define HV_USB_PROXY_CTL_REATTACH_IF_UNSEEN 2ULL
+#define HV_USB_PROXY_CTL_DETACH             3ULL
+#define HV_USB_PROXY_CTL_PAUSE              4ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
