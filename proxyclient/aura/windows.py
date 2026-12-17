@@ -95,6 +95,7 @@ MTP_PROFILES = {
                 "reserved_size": MTP_RESERVED_SIZE_J804},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j613-v1": {"chip_id": 0x8122, "model": "Mac15,12", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
 
 # `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
@@ -106,6 +107,7 @@ USB_ADT_PROFILES = {
     "j804-v1": (0x8152, "Mac18,1"),
     "j516c-v1": (0x6031, "Mac15,9"),
     "j514s-v1": (0x6030, "Mac15,6"),
+    "j613-v1": (0x8122, "Mac15,12"),
     "j316s-v1": (0x6000, "MacBookPro18,1"),
 }
 

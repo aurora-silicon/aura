@@ -45,11 +45,12 @@ def test_j514s_caps_row():
         assert field(row, name) == "true", name
 
 
-def test_only_j514s_claims_the_guest_owns_ans():
+def test_only_j514s_and_j613_claim_the_guest_owns_ans():
     # The flag makes the reset path park unless CC.SHN completes: it must not spread to a board
     # whose guest never touched ANS (T8152 denies it) without a hardware run.
     rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "guest_owns_ans") == "true"]
-    assert rows == [j514s_row()]
+    assert [(field(r, "chip_id"), field(r, "board_id")) for r in rows] == [
+        ("T6030", "0x04"), ("T8122", "0x30")]
 
 
 # ---- profile ----------------------------------------------------------------------------------

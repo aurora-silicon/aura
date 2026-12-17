@@ -306,7 +306,7 @@ void hv_kick_cpu(int cpu)
  * never follow writes that NVMe has not committed, so:
  *
  *  - on T8152 the stage-2 denylist keeps ANS and SART out of the guest;
- *  - where the guest does own ANS (J514s maps all of /arm-io, hv_soc_caps
+ *  - where the guest does own ANS (J514s and J613 map all of /arm-io, hv_soc_caps
  *    guest_owns_ans), flush_and_reboot() shuts that controller down through
  *    CC.SHN once the guest has been entered (hv_guest_nvme_reset_close());
  *    other boards that map all of /arm-io do not set the flag yet;
