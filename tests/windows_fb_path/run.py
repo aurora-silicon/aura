@@ -12,7 +12,7 @@ BASE = 'c470c5404126ea95a81087d1e50fb5a27a7db088'
 SELFTEST = ['hv_fb_selftest_step', 'hv_fb_selftest_mmu_on', 'hv_fb_selftest_remote', 'hv_fb_selftest_on',
             'hv_fb_selftest_mpidr', 'hv_fb_selftest_class', 'hv_fb_selftest_cross', 'hv_fb_selftest_cpus',
             'hv_fb_selftest']
-FUNCTIONS = SELFTEST + ['hv_fb_init', 'hv_fb_convert_slice', 'hv_fb_idle_due', 'hv_fb_convert_idle', 'hv_fb_report']
+FUNCTIONS = SELFTEST + ['hv_fb_notch_height', 'hv_fb_init', 'hv_fb_convert_slice', 'hv_fb_idle_due', 'hv_fb_convert_idle', 'hv_fb_report']
 DEFINES = ['HV_FB_SLICE_IDLE', 'HV_FB_SLICE_TICK', 'HV_FB_SLICE_STEP', 'HV_FB_IDLE_FPS']
 VARIANTS = ['normal', 'maintenance-noop', 'maintenance-not-broadcast', 'maintenance-cluster-only', 'lines-32-bytes',
             'too-few-cpus', 'guest-owned-cpus', 'secondary-mmu-on', 'secondary-fault', 'secondary-hangs-writing']
@@ -27,6 +27,9 @@ MUTATIONS = [  # (name, [(old, new, occurrence: 1 = first, -1 = last, 0 = every)
     ('pending-interrupt-ignored', [('if (mrs(ISR_EL1) || !hv_fb_idle_due())', 'if (!hv_fb_idle_due())', 1)]),
     ('conversion-changed', [('(((p >> 8) & 0xff) << 12)', '(((p >> 8) & 0xff) << 13)', 2)]),  # 1 = old, 2 = new, 3 = e2e
     ('cost-line-dropped', [('printf("HV: fb cost:', 'if (0) printf("HV: fb cost:', 1)]),
+    ('notch-scanout-not-moved', [('(u32 *)gba->video.base + hidden * hv_fb_stride_px', '(u32 *)gba->video.base', 1)]),
+    ('notch-height-kept', [('    gba->video.height = height;\n', '', 1)]),
+    ('notch-rows-not-cleared', [('memset((void *)gba->video.base, 0, hidden * gba->video.stride);', '(void)0;', 1)]),
     # The start-up self-test.
     ('selftest-skipped', [('if (hv_fb_source_cached && !hv_fb_selftest()) {', 'if (0 && !hv_fb_selftest()) {', 1)]),
     ('selftest-verdict-ignored', [('    if (failed) {\n        hv_fb_source = hv_fb_shadow;\n        hv_fb_source_cached = false;\n    }\n', '', 1)]),
