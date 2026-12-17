@@ -717,6 +717,8 @@ int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_
     if (started_here && !ops->init())
         return -1;
     u64 after_init = started_here && ops->high_water ? ops->high_water() : 0;
+    if (ops->while_up)
+        ops->while_up(ops->while_up_arg);
     int ret = ops->load(store);
     if (started_here) {
         /*
@@ -752,14 +754,16 @@ static int sep_xarm_load_default(struct sep_xarm_store *store)
     return sep_xarm_load(NULL, NULL, store);
 }
 
-int sep_xarm_load_nvme(struct sep_xarm_store *store)
+int sep_xarm_load_nvme(struct sep_xarm_store *store, void (*while_up)(void *arg), void *arg)
 {
-    static const struct sep_xarm_nvme_ops ops = {
+    const struct sep_xarm_nvme_ops ops = {
         .init = nvme_init,
         .shutdown = nvme_shutdown,
         .post_m4 = nvme_post_m4,
         .high_water = sep_xarm_heap_high_water,
         .load = sep_xarm_load_default,
+        .while_up = while_up,
+        .while_up_arg = arg,
     };
     return sep_xarm_load_nvme_with_ops(&ops, &nvme_keep_running_for_linux, &sep_xarm_retained_hi,
                                        store);

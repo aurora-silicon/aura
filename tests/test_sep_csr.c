@@ -1633,6 +1633,10 @@ struct mock_xarm_nvme_state {
     int init_calls;
     int shutdown_calls;
     bool keep_running_at_shutdown;
+    int load_calls;
+    int while_up_calls;
+    bool while_up_saw_nvme_up;
+    bool while_up_before_load;
 };
 
 static struct mock_xarm_nvme_state g_nvme_mock;
@@ -1665,6 +1669,7 @@ static u64 mock_nvme_high_water(void)
 
 static int mock_nvme_load(struct sep_xarm_store *store)
 {
+    g_nvme_mock.load_calls++;
     memset(store, 0, sizeof(*store));
     /* Simulate transient xART scan allocation past nvme_init() high water. */
     g_nvme_mock.hw_current += 0x100000ULL;
@@ -1675,6 +1680,15 @@ static int mock_nvme_load(struct sep_xarm_store *store)
         store->count = 1;
     }
     return g_nvme_mock.load_ret;
+}
+
+static void mock_nvme_while_up(void *arg)
+{
+    (void)arg;
+    g_nvme_mock.while_up_calls++;
+    g_nvme_mock.while_up_saw_nvme_up =
+        *g_nvme_mock.keep_running_ptr || g_nvme_mock.init_calls > g_nvme_mock.shutdown_calls;
+    g_nvme_mock.while_up_before_load = g_nvme_mock.load_calls == 0;
 }
 
 static void test_xarm_nvme_handoff_policy(void)
@@ -1776,6 +1790,40 @@ static void test_xarm_nvme_handoff_policy(void)
               store.count == 0 && g_nvme_mock.shutdown_calls == 1 && keep &&
               retained_hi == 0x802600000ULL,
           "nvme_shutdown failure frees loaded xART store and returns -1");
+
+    /* 6. The while_up hook (ESP OS identity read) runs inside the NVMe window, before the load. */
+    struct sep_xarm_nvme_ops hooked = ops;
+    hooked.while_up = mock_nvme_while_up;
+    keep = false;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = false,
+        .init_ok = true,
+        .shutdown_ok = true,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == 0 &&
+              g_nvme_mock.while_up_calls == 1 && g_nvme_mock.while_up_saw_nvme_up &&
+              g_nvme_mock.while_up_before_load && g_nvme_mock.shutdown_calls == 1,
+          "M1-M3: while_up runs once after nvme_init, before the xART load and the shutdown");
+    keep = false;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = false,
+        .init_ok = false,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == -1 &&
+              g_nvme_mock.while_up_calls == 0,
+          "while_up does not run when nvme_init fails");
+    keep = true;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = true,
+        .init_ok = true,
+        .shutdown_ok = true,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == 0 &&
+              g_nvme_mock.while_up_calls == 1 && g_nvme_mock.init_calls == 0,
+          "already-live NVMe: while_up still runs, without a second init");
 }
 
 /*
