@@ -1399,22 +1399,21 @@ int display_init(void)
 }
 
 /*
- * Hand one T8152 display controller over as iBoot would: display powered off, AFK endpoints
- * stopped, RTKit running. The next owner, an aura stage or Linux, starts its own session on the
- * running core. A session handed on live fails there: the firmware asks the new owner for a
- * buffer it never mapped and crashes before any endpoint can be stopped (aura#419). A stage
- * that only adopted the display has nothing to hand over here (iboot is NULL); the stage that
- * started the session ran this at its own boundary.
+ * Hand one T8152 display controller over with its AFK endpoints stopped and RTKit running, while
+ * leaving the display pipe lit so U-Boot and GRUB keep showing the framebuffer. The next owner,
+ * an aura stage or Linux, starts its own session on the running core; Linux powers the pipe off
+ * before attaching its scanout DART (aurora-silicon/linux#6685). A session handed on with live
+ * endpoints fails there: the firmware asks the new owner for a buffer it never mapped and crashes
+ * before any endpoint can be stopped (aura#419). A stage that only adopted the display has
+ * nothing to hand over here (iboot is NULL); the stage that started the session ran this at its
+ * own boundary.
  */
 static int display_handoff_one_t8152(const char *what)
 {
     if (!iboot)
         return 0;
-    /* The next owner starts a new iBoot session, which drops the surface: a pipe still
-     * running then fetches from a null base and the DCP takes an NMI. Power it off first. */
-    if (dcp_ib_set_power(iboot, false) < 0)
-        printf("display: failed to power off the %s display for the hand-off\n", what);
-    /* An endpoint that does not stop stays registered and is reported as live. */
+    /* Keep the display lit across U-Boot/GRUB while stopping the iBoot and AFK endpoints.
+     * An endpoint that does not stop stays registered and is reported as live. */
     dcp_ib_shutdown(iboot);
     iboot = NULL;
     printf("display: stopping the %s DCP's endpoints, RTKit stays on\n", what);
