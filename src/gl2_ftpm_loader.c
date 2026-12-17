@@ -717,6 +717,56 @@ static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 	return 0;
 }
 
+/*
+ * Collect physical ranges where a 32 MiB L2 block in mon_ttbr0 must be split
+ * into L3 16 KiB pages. Secondary CPUs on Apple silicon take a level-2 address
+ * size fault (DFSC=0x02) on any L2 block whose output range crosses or contains
+ * an armed CTRR/CTXR range, through any virtual alias including mon_ttbr0.
+ */
+static size_t gl2_pt_collect_no_block_ranges(u64 dram_base, u64 ctxr_base,
+					     u64 ctxr_size,
+					     struct gl2_pt_pa_range *out,
+					     size_t max_out)
+{
+	static const enum ctxr_range hw_ranges[] = {
+		CTXR_RANGE_A, CTXR_RANGE_B, CTXR_RANGE_C, CTXR_RANGE_D,
+		CTRR_RANGE_C, CTRR_RANGE_D,
+	};
+	size_t n = 0;
+	u64 start = 0, end = 0;
+
+	/* Mirror mmu_map(): keep everything below aura's _base at L3 (covers M1-M3 CTRR_A/B) */
+	if ((u64)(uintptr_t)_base > dram_base && n < max_out) {
+		out[n].start = dram_base;
+		out[n].end = (u64)(uintptr_t)_base;
+		n++;
+	}
+
+	if (memory_fw_ro_range(&start, &end) > 0 && end > start && n < max_out) {
+		out[n].start = start;
+		out[n].end = end;
+		n++;
+	}
+
+	size_t hw_cnt = cpu_features->apple_sysregs_unlocked ? 4U : ARRAY_SIZE(hw_ranges);
+
+	for (size_t i = 0; i < hw_cnt && n < max_out; i++) {
+		if (ctxr_range(hw_ranges[i], &start, &end) && end > start) {
+			out[n].start = start;
+			out[n].end = end;
+			n++;
+		}
+	}
+
+	if (ctxr_size != 0 && ctxr_base <= UINT64_MAX - ctxr_size && n < max_out) {
+		out[n].start = ctxr_base;
+		out[n].end = ctxr_base + ctxr_size;
+		n++;
+	}
+
+	return n;
+}
+
 static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag,
 			       u64 carveout_pa,
@@ -734,9 +784,20 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	u64 dram_base = 0, dram_size = 0;
 	gl2_pt_get_dram_bounds(&dram_base, &dram_size);
 
+	/* Query CTXR exec window before sizing mon_ttbr0 so L2 blocks over it split to L3 */
+	u64 ctxr_base = 0, ctxr_size = 0;
+	bool has_ctxr_win = ctxr_exec_window(&ctxr_base, &ctxr_size);
+
+	struct gl2_pt_pa_range no_block[10];
+	size_t no_block_cnt = gl2_pt_collect_no_block_ranges(dram_base,
+							     has_ctxr_win ? ctxr_base : 0ULL,
+							     has_ctxr_win ? ctxr_size : 0ULL,
+							     no_block, ARRAY_SIZE(no_block));
+
 	u64 ft_size = regs_only ? 0ULL : gl2_pt_frame_table_bytes(dram_size);
-	u64 mon_ttbr0_size = gl2_pt_mon_ttbr0_bytes(dram_base, dram_size, ft_size,
-						    tramp_pa != 0);
+	u64 mon_ttbr0_size = gl2_pt_mon_ttbr0_bytes_ex(dram_base, dram_size, ft_size,
+						       tramp_pa != 0,
+						       no_block, no_block_cnt);
 	u64 total_size = ft_size + mon_ttbr0_size;
 
 	if ((!regs_only && !ft_size) || !mon_ttbr0_size || total_size < ft_size) {
@@ -745,8 +806,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	}
 
 	/* Place frame table + mon_ttbr0 in regular RAM outside the CTXR exec window */
-	u64 ctxr_base = 0, ctxr_size = 0;
-	if (ctxr_exec_window(&ctxr_base, &ctxr_size)) {
+	if (has_ctxr_win) {
 		u64 ctxr_end = ALIGN_UP(ctxr_base + ctxr_size, GL2_PT_PAGE_SIZE);
 		if (heapblock_high_water() < ctxr_end && !heapblock_raise_base(ctxr_end)) {
 			printf("GL2-PTMon: cannot place tables above exec window\n");
@@ -774,11 +834,11 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		memset(region, 0, ft_size);
 	}
 
-	int rc = gl2_pt_build_mon_ttbr0(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
-					dram_base, dram_size, ft_pa, ft_size,
-					GL2_PT_MON_PHYS_VA_BASE,
-					regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE,
-					tramp_pa);
+	int rc = gl2_pt_build_mon_ttbr0_ex(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
+					   dram_base, dram_size, ft_pa, ft_size,
+					   GL2_PT_MON_PHYS_VA_BASE,
+					   regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE,
+					   tramp_pa, no_block, no_block_cnt);
 	if (rc != GL2_PT_OK) {
 		printf("GL2-PTMon: mon_ttbr0 build failed (%d)\n", rc);
 		goto fail;
