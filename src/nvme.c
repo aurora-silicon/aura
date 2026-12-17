@@ -1502,6 +1502,10 @@ bool nvme_guest_controller_shutdown(void)
         return false;
     }
     int powered = pmgr_adt_is_powered("/arm-io/ans");
+    if (powered < 0)
+        powered = pmgr_name_is_powered(0, "ANS2");
+    if (powered < 0)
+        powered = pmgr_name_is_powered(0, "ANS");
     if (powered == 0) {
         printf("nvme: guest controller shutdown: ANS is powered off; nothing in flight\n");
         return true;
