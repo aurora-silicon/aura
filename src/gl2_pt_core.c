@@ -5424,29 +5424,30 @@ static bool gl2_pt_tcr_t0sz_ok(const struct gl2_pt_state *pt, uint64_t tcr)
 
 /*
  * Validate VTCR_EL2 for the 16 KiB granule (TG0=0b10, DS=0, SL2=0, max 48-bit
- * IPA/OA), deriving start level and architectural concatenated root page count
+ * IPA/OA), enforcing the explicit allowlist (GL2_VTCR_ALLOWED_MASK) and
+ * deriving start level and architectural concatenated root page count
  * (N in {1, 2, 4, 8, 16}):
- *   - SL0=2 (L0): IA=48 (T0SZ=16), N=1 (no concatenation at L0 with DS=0)
- *   - SL0=1 (L1): IA in [37..48] (T0SZ in [16..27]): T0SZ=16 -> N=2, 17..27 -> N=1
- *   - SL0=0 (L2): IA in [26..40] (T0SZ in [24..38]): 24->16, 25->8, 26->4, 27->2, 28..38->1
- *   - SL0=3 (L3): IA in [16..29] (T0SZ in [35..48]): 35->16, 36->8, 37->4, 38->2, 39..48->1
+ *   - SL0=0b11: RESERVED for 16 KiB granule while DS=0 (rejected)
+ *   - SL0=0b10 (L1): IA in [37..48] (T0SZ in [16..27]): T0SZ=16 -> N=2, 17..27 -> N=1
+ *   - SL0=0b01 (L2): IA in [26..40] (T0SZ in [24..38]): 24->16, 25->8, 26->4, 27->2, 28..38->1
+ *   - SL0=0b00 (L3): IA in [16..29] (T0SZ in [35..48]): 35->16, 36->8, 37->4, 38->2, 39..48->1
  */
 static int gl2_pt_validate_vtcr(uint64_t vtcr, uint32_t *root_level_out,
 				uint32_t *root_pages_out)
 {
 	/*
 	 * ARMv8-A 16 KiB Stage-2 granule (TG0=0b10, DS=0, SL2=0):
-	 *   SL0 = 3 - start_level  (0b00=L3, 0b01=L2, 0b10=L1, 0b11=L0)
+	 *   SL0 = 3 - start_level  (0b00=L3, 0b01=L2, 0b10=L1; 0b11 is reserved)
 	 * Each 16 KiB level resolves 11 bits (2048 entries); L1/L2/L3 allow
 	 * up to 16 concatenated root pages (+4 IA bits), capped at 48-bit IA.
 	 */
-	static const uint8_t sl0_to_lvl[4] = { 3U, 2U, 1U, 0U };
-	static const uint8_t single_ia_bits[4] = { 48U, 47U, 36U, 25U };
-	static const uint8_t min_ia_bits[4] = { 48U, 37U, 26U, 16U };
+	static const uint8_t sl0_to_lvl[3] = { 3U, 2U, 1U };
+	static const uint8_t single_ia_bits[4] = { 0U, 47U, 36U, 25U };
+	static const uint8_t min_ia_bits[4] = { 0U, 37U, 26U, 16U };
 
-	if ((vtcr & GL2_VTCR_TG0_MASK) != GL2_VTCR_TG0_16K)
+	if ((vtcr & ~GL2_VTCR_ALLOWED_MASK) != 0ULL)
 		return GL2_PT_ERR_INVAL;
-	if (vtcr & (GL2_VTCR_DS | GL2_VTCR_SL2))
+	if ((vtcr & GL2_VTCR_TG0_MASK) != GL2_VTCR_TG0_16K)
 		return GL2_PT_ERR_INVAL;
 
 	uint32_t ps = (uint32_t)((vtcr & GL2_VTCR_PS_MASK) >> GL2_VTCR_PS_SHIFT);
@@ -5455,6 +5456,11 @@ static int gl2_pt_validate_vtcr(uint64_t vtcr, uint32_t *root_level_out,
 		return GL2_PT_ERR_INVAL;
 
 	uint32_t sl0 = (uint32_t)((vtcr & GL2_VTCR_SL0_MASK) >> GL2_VTCR_SL0_SHIFT);
+
+	/* SL0=0b11 is reserved for 16 KiB granule unless FEAT_LPA2 (DS=1) is enabled */
+	if (sl0 == 3U)
+		return GL2_PT_ERR_INVAL;
+
 	uint32_t lvl = sl0_to_lvl[sl0];
 	uint32_t t0sz = (uint32_t)(vtcr & GL2_VTCR_T0SZ_MASK);
 
@@ -5462,7 +5468,7 @@ static int gl2_pt_validate_vtcr(uint64_t vtcr, uint32_t *root_level_out,
 		return GL2_PT_ERR_INVAL;
 
 	uint32_t ia_bits = 64U - t0sz;
-	uint32_t max_ia = (lvl == 0U) ? 48U : (single_ia_bits[lvl] + 4U);
+	uint32_t max_ia = single_ia_bits[lvl] + 4U;
 
 	if (max_ia > 48U)
 		max_ia = 48U;
@@ -6182,10 +6188,18 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 			if (vrc != GL2_PT_OK)
 				return vrc;
 			check_level = true;
+		} else if (s2_root_pa == cpu->active_s2_root_pa &&
+			   cpu->active_s2_root_pages > 0) {
+			tlbi_pages = (uint32_t)cpu->active_s2_root_pages;
+		} else if (gl2_pt_is_regs_mode(pt)) {
+			tlbi_pages = 1U;
 		} else {
-			tlbi_pages = (s2_root_pa == cpu->active_s2_root_pa &&
-				      cpu->active_s2_root_pages > 0) ?
-				     (uint32_t)cpu->active_s2_root_pages : 1U;
+			/*
+			 * In FULL mode, a non-active Stage-2 root requires
+			 * HAS_VTCR so the monitor validates and pins all N
+			 * concatenated root pages and switches VTCR_EL2.
+			 */
+			return GL2_PT_ERR_INVAL;
 		}
 		if (gl2_pt_is_regs_mode(pt)) {
 			if (!gl2_pt_s2_root_span_valid(s2_root_pa, tlbi_pages))

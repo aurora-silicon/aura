@@ -1196,20 +1196,32 @@ To size batching and keep hot-path mediation overhead minimal:
 
 ### 5.5 `VTCR_EL2` invariants and concatenated Stage-2 roots (ABI v1.5 / fixed 16 KiB `SL0` in v1.8)
 
-Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
-(`GL2_PT_AT_F_SWITCH_S2`) must satisfy:
-* `TG0[15:14] == 0b10` (16 KiB Stage-2 granule).
-* `PS[18:16] <= 0b101` (at most 48-bit physical output address).
-* `DS[32] == 0` and `SL2[33] == 0` (48-bit OA, no level -1).
+Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, `STAGE2_TLBI`
+(`GL2_PT_S2_TLBI_OP_HAS_VTCR`), or `AT_EXEC` (`GL2_PT_AT_F_SWITCH_S2`) must
+satisfy:
+* **Strict allowlist (`GL2_VTCR_ALLOWED_MASK = 0x802FFFFF`):** only the
+  following bits may be non-zero; any other bit (including `HD[22]`,
+  `HWU59..62[28:25]`, `NSW/NSA[30:29]`, `DS[32]`, `SL2[33]`, `S2PIE`, `S2POE`,
+  `D128`, `TL0`/`TL1`/`AssuredOnly`/`GCSH`/`HAFT`/`HDBSS`, and all RES0 bits)
+  is refused with `-EINVAL`:
+  * `T0SZ[5:0]` (validated per `SL0` window below)
+  * `SL0[7:6]` (validated below; `0b11` rejected while `DS = 0`)
+  * `IRGN0[9:8]`, `ORGN0[11:10]`, `SH0[13:12]` (walk cacheability/shareability)
+  * `TG0[15:14]` (must equal `0b10`, 16 KiB Stage-2 granule)
+  * `PS[18:16]` (must be `<= 0b101`, at most 48-bit physical output address)
+  * `VS[19]` (8-bit or 16-bit VMID size)
+  * `HA[21]` (hardware Access Flag update)
+  * `RES1[31]` (architectural RES1 bit)
 * Under ARMv8-A (`DDI 0487`, `VTCR_EL2.SL0` for 16 KiB granule with `DS = 0, SL2 = 0`),
-  `SL0[7:6]` encodes `start_level = 3 - SL0` (`0b11 -> L0`, `0b10 -> L1`,
-  `0b01 -> L2`, `0b00 -> L3`), and `T0SZ[5:0]` (`IA = 64 - T0SZ`) lies in the
+  `SL0[7:6]` encodes `start_level = 3 - SL0` (`0b10 -> L1`, `0b01 -> L2`,
+  `0b00 -> L3`; `0b11` is **reserved** without `FEAT_LPA2`/`DS = 1` and is
+  refused with `-EINVAL`), and `T0SZ[5:0]` (`IA = 64 - T0SZ`) lies in the
   architectural 16 KiB Stage-2 window (allowing up to 16 concatenated initial
   lookup tables, `N = 2^k` contiguous pages, `N * 16 KiB`-aligned):
 
   | `SL0` | Start level `L` | Single-table `IA` | Valid `T0SZ` window | Concatenated root pages `N` | Required `s2_root_pa` alignment |
   | :---: | :---: | :---: | :---: | --- | --- |
-  | `0b11` | `L0` | `48` | `16` | `1` (L0 never concatenates with `DS=0`) | `16 KiB` |
+  | `0b11` | *(reserved)* | — | *(rejected while `DS=0`)* | — | — |
   | `0b10` | `L1` | `37..47` | `16..27` | `T0SZ=16 -> 2`; `17..27 -> 1` | `N * 16 KiB` (`32 KiB` / `16 KiB`) |
   | `0b01` | `L2` | `26..36` | `24..38` | `24 -> 16`, `25 -> 8`, `26 -> 4`, `27 -> 2`, `28..38 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
   | `0b00` | `L3` | `16..25` | `35..48` | `35 -> 16`, `36 -> 8`, `37 -> 4`, `38 -> 2`, `39..48 -> 1` | `N * 16 KiB` (`256 KiB`..`16 KiB`) |
@@ -1586,7 +1598,12 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   allowed), `x2 = vttbr_meta`, `x3 = tlbi_op [| GL2_PT_S2_TLBI_OP_HAS_VTCR | (vtcr_el2[31:0] << 32)]`,
   `x4 = arg0`, `x5 = arg1`
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
-* **Preconditions:** `active`, `cpu->armed == 1`.
+* **Preconditions:** `active`, `cpu->armed == 1`. In `FULL` mode, when
+  `s2_root_pa != 0` and `s2_root_pa != cpu->active_s2_root_pa` (or no Stage-2
+  root is active on this CPU), `GL2_PT_S2_TLBI_OP_HAS_VTCR` is **required**
+  (`-EINVAL` otherwise) so the monitor derives and pins all `N` concatenated
+  root pages and installs the matching `VTCR_EL2`. In `REGS` mode, omitting
+  `HAS_VTCR` remains accepted for compatibility with `v1.4`–`v1.8` callers.
 * **Semantics:** Combined Stage-2 context switch + monitor-internal `TGE=0`
   TLB maintenance window + restore in a single call (covers all 6 KVM
   `tlb_exec` sequences). When `GL2_PT_S2_TLBI_OP_HAS_VTCR` (bit 31 of `x3`,

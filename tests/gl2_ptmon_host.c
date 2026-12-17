@@ -1388,7 +1388,9 @@ static void test_round3_stage2_and_guest_world_switch(void)
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
 				 mk_valid_vtcr(1, 28)) == GL2_PT_ERR_INVAL); /* T0SZ=28 out of L1 [16..27] */
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
-				 mk_valid_vtcr(0, 16)) == GL2_PT_ERR_ACCES); /* L0 VTCR vs L1 root */
+				 mk_valid_vtcr(0, 16)) == GL2_PT_ERR_INVAL); /* SL0=0b11 reserved w/o DS=1 */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
+				 mk_valid_vtcr(2, 28)) == GL2_PT_ERR_ACCES); /* L2 VTCR vs L1 root */
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_nonroot), vmid_meta, vtcr_l1) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_kroot), vmid_meta, vtcr_l1) == GL2_PT_ERR_ACCES);
 
@@ -1417,25 +1419,30 @@ static void test_round3_stage2_and_guest_world_switch(void)
 	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, GL2_PT_LEAVE_UNPIN_S2) == GL2_PT_OK);
 	assert(env.last_vttbr == 0 && gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 0);
 
-	/* STAGE2_TLBI: VMALLS12, IPA, IPA_RANGE + negative cases */
+	/* STAGE2_TLBI: non-active root in FULL mode requires HAS_VTCR (-EINVAL without) */
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
-				  GL2_PT_S2_TLBI_VMALLS12, 0, 0) == GL2_PT_OK);
+				  GL2_PT_S2_TLBI_VMALLS12, 0, 0) == GL2_PT_ERR_INVAL);
+	uint64_t vtcr_l1_pack = GL2_PT_S2_TLBI_OP_HAS_VTCR |
+				((vtcr_l1 & 0xFFFFFFFFULL) << GL2_PT_S2_TLBI_VTCR_SHIFT);
+
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
+				  GL2_PT_S2_TLBI_VMALLS12 | vtcr_l1_pack, 0, 0) == GL2_PT_OK);
 	assert(env.s2_tlbi_calls == 1 && env.last_s2_tlbi_vttbr == (vmid_meta | pfn_pa(pfn_s2_l1)));
 	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_l1]) == 0); /* transiently pinned & unpinned */
 
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
-				  GL2_PT_S2_TLBI_IPA, 0x10000ULL,
+				  GL2_PT_S2_TLBI_IPA | vtcr_l1_pack, 0x10000ULL,
 				  GL2_PT_S2_TLBI_F_LEAF) == GL2_PT_OK);
 	assert(env.s2_tlbi_calls == 2 && env.last_s2_tlbi_op == GL2_PT_S2_TLBI_IPA);
 
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
-				  GL2_PT_S2_TLBI_IPA_RANGE, 0x10000ULL,
+				  GL2_PT_S2_TLBI_IPA_RANGE | vtcr_l1_pack, 0x10000ULL,
 				  (GL2_PT_S2_TLBI_F_SKIP_S1 << 32) | 16ULL) == GL2_PT_OK);
 	assert(env.s2_tlbi_calls == 3 && env.last_s2_tlbi_op == GL2_PT_S2_TLBI_IPA_RANGE);
 
 	/* STAGE2_TLBI negative cases */
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_kroot), vmid_meta,
-				  GL2_PT_S2_TLBI_VMALLS12, 0, 0) == GL2_PT_ERR_ACCES);
+				  GL2_PT_S2_TLBI_VMALLS12 | vtcr_l1_pack, 0, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
 				  99, 0, 0) == GL2_PT_ERR_INVAL);
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_l1), vmid_meta,
@@ -1723,14 +1730,19 @@ static void test_round4_nested_virt_hcr_hcrx_and_user_perm(void)
 	       env.last_vttbr == 0);
 
 	/* Extended STAGE2_TLBI ops: IPA_NSH, CPU_CTX (with s2_root=0), and nested S1E2 */
+	uint64_t vtcr_l1_pack = GL2_PT_S2_TLBI_OP_HAS_VTCR |
+				((vtcr_l1 & 0xFFFFFFFFULL) << GL2_PT_S2_TLBI_VTCR_SHIFT);
+
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48),
-				  GL2_PT_S2_TLBI_IPA_NSH, 0x20000ULL, 0) == GL2_PT_OK);
+				  GL2_PT_S2_TLBI_IPA_NSH | vtcr_l1_pack, 0x20000ULL, 0) ==
+	       GL2_PT_OK);
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, 0, 0, GL2_PT_S2_TLBI_CPU_CTX, 0, 0) == GL2_PT_OK);
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48),
-				  GL2_PT_S2_TLBI_S1E2, 0x1000ULL,
+				  GL2_PT_S2_TLBI_S1E2 | vtcr_l1_pack, 0x1000ULL,
 				  GL2_PT_S1E2_TLBI_RVALE1IS) == GL2_PT_OK);
 	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2root), (4ULL << 48),
-				  GL2_PT_S2_TLBI_S1E2, 0x1000ULL, 99) == GL2_PT_ERR_INVAL);
+				  GL2_PT_S2_TLBI_S1E2 | vtcr_l1_pack, 0x1000ULL, 99) ==
+	       GL2_PT_ERR_INVAL);
 
 	/* GL2_PT_OP_AT_EXEC: vEL2 AT fast path (TIDCP=0 allowed ONLY inside AT_EXEC) */
 	struct gl2_pt_at_req *at = (struct gl2_pt_at_req *)pfn_va(&env, pfn_at_req);
@@ -3771,6 +3783,37 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 	assert(gl2_pt_set_stage2(&env.pt, 0, 0x100c9240000ULL, meta_34, vtcr_p40) == GL2_PT_OK);
 	assert(env.pt.cpus[0].active_s2_root_pages == 16U);
 
+	/* Reserved SL0=0b11 without DS=1 and unknown/unsupported VTCR_EL2 bits refused */
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34,
+				 mk_linux_16k_vtcr(48, 0, 3)) == GL2_PT_ERR_INVAL);
+	static const uint64_t bad_vtcr_bits[] = {
+		(1ULL << 20), /* RES0 bit 20 */
+		(1ULL << 22), /* HD */
+		(1ULL << 25), /* HWU59 */
+		(1ULL << 29), /* NSW */
+		(1ULL << 30), /* NSA */
+		(1ULL << 32), /* DS */
+		(1ULL << 33), /* SL2 */
+		(1ULL << 35), /* S2PIE */
+		(1ULL << 36), /* S2POE */
+		(1ULL << 38), /* D128 */
+		(1ULL << 40), /* HAFT / upper reserved */
+	};
+
+	for (size_t i = 0; i < sizeof(bad_vtcr_bits) / sizeof(bad_vtcr_bits[0]); i++) {
+		assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34,
+					 vtcr_p42 | bad_vtcr_bits[i]) == GL2_PT_ERR_INVAL);
+	}
+	/* Real Linux KVM VTCR_EL2 values on Apple Silicon (42b PS=3 and 48b PS=5) accepted */
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0x100c9240000ULL, meta_34,
+				 0x802BB558ULL) == GL2_PT_OK); /* IPA=40, L2, 16p, PS=3 */
+	assert(gl2_pt_set_stage2(&env.pt, 0, 0x100c9240000ULL, meta_34,
+				 0x802DB558ULL) == GL2_PT_OK); /* IPA=40, L2, 16p, PS=5 */
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_16k, meta_34,
+				 0x802DB596ULL) == GL2_PT_OK); /* IPA=42, L1, 1p, PS=5 */
+	assert(gl2_pt_set_stage2(&env.pt, 0, root_32k, meta_2d,
+				 0x802DB590ULL) == GL2_PT_OK); /* IPA=48, L1, 2p, PS=5 */
+
 	/* Sweeping every Linux KVM IPA size 32..48 bits using Linux's exact stage2_pgtable_levels */
 	for (uint32_t ipa = 32; ipa <= 48; ipa++) {
 		/* Linux: lvls = max(2, ARM64_HW_PGTABLE_LEVELS(ipa - 4)), start = 4 - lvls */
@@ -4652,7 +4695,7 @@ static void test_prepare_sleep_disables_walks_before_unpin(void)
 			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_u4), GL2_PT_FRAME_USER_4K_PT, 0,
 			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
-	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 0,
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 1,
 			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
 
 	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
@@ -4685,9 +4728,9 @@ static void test_prepare_sleep_disables_walks_before_unpin(void)
 	assert((slot_tcr & GL2_TCR_TG0_MASK) == GL2_TCR_TG0_4K);
 	assert((slot_ttbr0 & GL2_PTE_4K_OA_MASK) == pfn_pa(pfn_u4));
 
-	uint64_t vtcr_l0 = mk_valid_vtcr(0, 16);
+	uint64_t vtcr_l1 = mk_valid_vtcr(1, 24);
 
-	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2), 1ULL << 48, vtcr_l0) == GL2_PT_OK);
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2), 1ULL << 48, vtcr_l1) == GL2_PT_OK);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_u4]) == 1U);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_s2]) == 1U);
 	assert(gl2_pt_retype(&env.pt, 1, pfn_pa(pfn_u4), GL2_PT_FRAME_ORDINARY, 0, 0) ==

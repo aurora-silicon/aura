@@ -99,13 +99,31 @@
 #define GL2_VTCR_T0SZ_MASK		0x3FULL
 #define GL2_VTCR_SL0_SHIFT		6U
 #define GL2_VTCR_SL0_MASK		(0x3ULL << 6)
+#define GL2_VTCR_IRGN0_MASK		(0x3ULL << 8)
+#define GL2_VTCR_ORGN0_MASK		(0x3ULL << 10)
+#define GL2_VTCR_SH0_MASK		(0x3ULL << 12)
 #define GL2_VTCR_TG0_MASK		(0x3ULL << 14)
 #define GL2_VTCR_TG0_16K		(0x2ULL << 14)
 #define GL2_VTCR_PS_SHIFT		16U
 #define GL2_VTCR_PS_MASK		(0x7ULL << 16)
 #define GL2_VTCR_PS_MAX_48B		5U
+#define GL2_VTCR_VS			(1ULL << 19)
+#define GL2_VTCR_HA			(1ULL << 21)
+#define GL2_VTCR_RES1			(1ULL << 31)
 #define GL2_VTCR_DS			(1ULL << 32)
 #define GL2_VTCR_SL2			(1ULL << 33)
+/*
+ * Strict VTCR_EL2 allowlist for 16 KiB Stage-2 without LPA2/DS:
+ *   T0SZ[5:0], SL0[7:6], IRGN0[9:8], ORGN0[11:10], SH0[13:12], TG0[15:14],
+ *   PS[18:16], VS[19], HA[21], RES1[31].
+ * Rejects HD[22], HWU59..62[28:25], NSW/NSA[30:29], DS[32], SL2[33],
+ * S2PIE/S2POE/D128, and all other reserved or unsupported bits.
+ */
+#define GL2_VTCR_ALLOWED_MASK		(GL2_VTCR_T0SZ_MASK | GL2_VTCR_SL0_MASK | \
+					 GL2_VTCR_IRGN0_MASK | GL2_VTCR_ORGN0_MASK | \
+					 GL2_VTCR_SH0_MASK | GL2_VTCR_TG0_MASK | \
+					 GL2_VTCR_PS_MASK | GL2_VTCR_VS | \
+					 GL2_VTCR_HA | GL2_VTCR_RES1)
 
 /* TCR_EL1 masks for monitor-owned TTBR0 (EPD0=0, TG0=16K, T0SZ=16, IS WB-WA; preserves A1) */
 #define GL2_MON_TCR_CLR			0x0000FFBFULL
