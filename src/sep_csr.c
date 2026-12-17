@@ -25,6 +25,7 @@
 #include "dart.h"
 #include "memory.h"
 #include "soc.h"
+#include "stage1_config.h"
 #include "string.h"
 #include "utils.h"
 #endif
@@ -1383,6 +1384,27 @@ SEP_CSR_EXPORT int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, si
     return 0;
 }
 
+/*
+ * The SEP OS identity must be the one the kernel uses, or the enclave opens another anti-replay
+ * lane and refuses that OS's catacombs. A kernel pinned with apple_sep.os_uuid_hi/lo has the same
+ * identity mirrored to aurora/sep-os-identity on the Stage 1 ESP: one UUID, optionally ending in a
+ * newline. No file (data NULL) keeps /chosen/apfs-preboot-uuid; anything else is malformed (-1).
+ */
+SEP_CSR_EXPORT int sep_csr_os_identity_file(const void *data, size_t size, u8 uuid[16], bool *found)
+{
+    const char *text = data;
+
+    *found = false;
+    if (!text)
+        return 0;
+    if (size && text[size - 1] == '\n')
+        size--;
+    if (size != 36 || sep_xarm_parse_uuid(text, (int)size, uuid))
+        return -1;
+    *found = true;
+    return 0;
+}
+
 /* ---- Stage 2 bare-metal runtime attach & handoff ---- */
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1416,6 +1438,29 @@ static bool stage2_warm_sep_present(void)
     return sep_adt >= 0 && adt_getprop(adt, sep_adt, "sepfw-booted", NULL) != NULL;
 }
 
+int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
+                    size_t trial_capacity);
+void rust_free_image(void *image, size_t size);
+
+static int stage2_esp_os_identity(u8 uuid[16], bool *found)
+{
+    const char *esp = stage1_config_esp_uuid();
+    char spec[64];
+    void *data = NULL;
+    size_t size = 0;
+
+    *found = false;
+    if (!esp || snprintf(spec, sizeof(spec), "%s;aurora/sep-os-identity", esp) >= (int)sizeof(spec))
+        return 0;
+    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data)
+        return 0;
+    int ret = sep_csr_os_identity_file(data, size, uuid, found);
+    rust_free_image(data, size);
+    printf(ret ? "SEP CSR: ESP OS identity file is malformed\n"
+               : "SEP CSR: OS identity from the ESP\n");
+    return ret ? 1 : 0;
+}
+
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
 static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const struct sep_csr_log *log,
                                  u64 offset)
@@ -1429,6 +1474,11 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
     const void *ipis = fdt_getprop(dt, sep_node, "iboot-manifest", &ipis_len);
     const fdt32_t *iommus = fdt_getprop(dt, sep_node, "iommus", &ilen);
     if (!opla || opla_len <= 0 || !ipis || ipis_len <= 0 || !iommus || ilen < 8)
+        return 1;
+
+    u8 esp_os_uuid[16];
+    bool esp_os_uuid_found;
+    if (stage2_esp_os_identity(esp_os_uuid, &esp_os_uuid_found))
         return 1;
 
     static struct sep_xarm_store xarm_store;
@@ -1461,6 +1511,10 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
     if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt) ||
         sep_csr_reserve_dart_read_uuid(dt, dart_pages, dart_page_cnt, &xarm_ctx))
         goto out;
+    if (esp_os_uuid_found) {
+        memcpy(xarm_ctx.os_uuid, esp_os_uuid, sizeof(esp_os_uuid));
+        xarm_ctx.has_os_uuid = true;
+    }
 
     memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
     dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
