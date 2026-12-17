@@ -43,6 +43,9 @@ static inline u32 clear32(u64 a, u32 c) { return mask32(a, c, 0); }
 int poll32(u64 addr, u32 mask, u32 target, u32 timeout);
 static inline void mdelay(int ms) { (void)ms; }
 static inline void udelay(int us) { (void)us; }
+/* The harness sets each awaited register before the wait, so a deadline expires at once */
+static inline u64 timeout_calculate(u32 usec) { return usec; }
+static inline bool timeout_expired(u64 timeout) { (void)timeout; return true; }
 ''',
     "adt.h": r'''
 #pragma once

@@ -79,7 +79,8 @@ static const char *status(void)
 }
 int main(void)
 {
-    /* Any T8132 tree: a requested, halted AOP is handed over; any failed step disables it. */
+    /* Any T8132 tree: a requested, halted AOP is handed over; any failed step disables it, by
+     * overwriting its "okay" status with "fail" in place (dt_disable_aop: no new DT space). */
     static const char *const boards[] = {"apple,j713", "apple,j604", "apple,j623",
                                          "apple,j624", "apple,j715", "apple,j773g"};
     static unsigned char before[sizeof(blob)];
@@ -89,28 +90,61 @@ int main(void)
         assert(touched == 4 && dapf_writes == 1 && reserved == 2);
         assert(fdt_path_offset(dt, "/reserved-memory/asc-firmware@1") >= 0);
         assert(fdt_path_offset(dt, "/reserved-memory/asc-mmio@2") >= 0);
-        /* 1: no ASC. 2: segments. 3: windows. 4: the DAPF write itself, which comes last. */
-        for (int f = 1; f <= 4; f++) {
+        /* 1: no ASC (CPU state unknown -> refuse). 2: segments. 3: windows. 4: DAPF write. */
+        tree(boards[i], true);
+        fail = 1;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0);
+        assert(touched == 1 && !dapf_writes);
+        assert(fdt_path_offset(dt, "/reserved-memory/asc-firmware@1") < 0);
+        assert(fdt_path_offset(dt, "/reserved-memory/asc-mmio@2") < 0);
+        for (int f = 2; f <= 4; f++) {
             tree(boards[i], true);
             fail = f;
-            assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "disabled"));
+            assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "fail"));
             assert(touched == f && !dapf_writes);
             /* No reservation of a refused handoff stays in the tree. */
             assert(fdt_path_offset(dt, "/reserved-memory/asc-firmware@1") < 0);
             assert(fdt_path_offset(dt, "/reserved-memory/asc-mmio@2") < 0);
         }
+        /* Running AOP: disabling its node does not stop it -> refuse even on a packed FDT. */
         tree(boards[i], true);
         running = true;
-        assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "disabled") && touched == 1);
-        /* Not requested: the AOP is disabled, nothing is reserved and no hardware is touched.
-         * The tree is byte for byte the input with only that status changed. */
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes);
+        tree(boards[i], true);
+        assert(!fdt_pack(dt));
+        running = true;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes);
+        tree(boards[i], true);
+        assert(!fdt_pack(dt));
+        fail = 1;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes);
+        /* Packed FDT with halted AOP whose reservation fails: still disables in place safely. */
+        tree(boards[i], true);
+        assert(!fdt_pack(dt));
+        fail = 2;
+        assert(!dt_set_t8132_aop("/aop@390600000") && !strcmp(status(), "fail") && !dapf_writes);
+        /* Not requested: a halted AOP is disabled in place (only ASC state is checked;
+         * nothing is reserved and no DAPF write occurs). Running or unreadable AOP must
+         * still be refused even when handoff was not requested and the FDT is packed. */
         tree(boards[i], false);
         memcpy(before, blob, sizeof(blob));
-        assert(!fdt_setprop_string(before, fdt_path_offset(before, "/aop@390600000"), "status",
-                                   "disabled"));
-        assert(!dt_set_t8132_aop("/aop@390600000") && !touched && !reserved);
-        assert(!strcmp(status(), "disabled"));
+        assert(!fdt_setprop_inplace(before, fdt_path_offset(before, "/aop@390600000"), "status",
+                                    "fail", sizeof("fail")));
+        assert(!dt_set_t8132_aop("/aop@390600000") && touched == 1 && !dapf_writes && !reserved);
+        assert(!strcmp(status(), "fail"));
         assert(!memcmp(before, blob, fdt_off_dt_strings(before) + fdt_size_dt_strings(before)));
+        tree(boards[i], false);
+        assert(!fdt_pack(dt));
+        assert(!dt_set_t8132_aop("/aop@390600000") && touched == 1 && !dapf_writes && !reserved);
+        assert(!strcmp(status(), "fail"));
+        tree(boards[i], false);
+        assert(!fdt_pack(dt));
+        running = true;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes && !reserved);
+        tree(boards[i], false);
+        assert(!fdt_pack(dt));
+        fail = 1;
+        assert(dt_set_t8132_aop("/aop@390600000") < 0 && touched == 1 && !dapf_writes && !reserved);
     }
     return 0;
 }
@@ -122,6 +156,7 @@ def production():
     return (block(kboot, "static int dt_display_transaction(") + "\n"
             + "static const char *t8132_aop_path;\n"
             + block(kboot, "static int dt_set_t8132_aop_one(") + "\n"
+            + block(kboot, "static int dt_disable_aop(") + "\n"
             + block(kboot, "static int dt_set_t8132_aop(") + "\n")
 
 
