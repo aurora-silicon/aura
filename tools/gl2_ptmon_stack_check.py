@@ -68,30 +68,95 @@ def parse_call_graph(objdump_bin, elf_path):
     call_re = re.compile(
         r"\t(?:bl|b(?:\.[a-z]{2})?|cbn?z|tbn?z)\t.*<([^>+]+)>$"
     )
-    # Also parse `sub sp, sp, #0x...` in OUTLINED_FUNCTION_* or asm helpers that
-    # have no .su entry.
+    # Match any indirect call or branch (including pointer-authenticated forms).
+    indirect_re = re.compile(r"\t(blr|br)(?:a[ab]z?)?\t([xw]\d+|lr|xzr)\b")
+    # Track compiler intra-function switch jump tables (`adr xR, <cur+...>`
+    # followed by `add xR, xR, ...` then `br xR`) so genuine switch tables are
+    # distinguished from indirect tail-calls.
+    adr_jt_re = re.compile(r"\tadr\t(x\d+),\s*0x[0-9a-fA-F]+\s+<([^>+]+)\+0x[0-9a-fA-F]+>")
+    add_jt_re = re.compile(r"\tadd\t(x\d+),\s*(x\d+),")
+    dst_reg_re = re.compile(r"\t[a-z][a-z0-9.]*\t([xw]\d+),")
+    # Track stack allocations in asm / OUTLINED_FUNCTION_* helpers without .su:
+    # both `sub sp, sp, #N` and pre-index `stp/str ..., [sp, #-N]!`, balanced
+    # against `add sp, sp, #N` and post-index `ldp/ldr ..., [sp], #N`.
     sub_sp_re = re.compile(r"\tsub\tsp,\s*sp,\s*#(0x[0-9a-fA-F]+|\d+)")
+    pre_sp_re = re.compile(r"\t(?:stp|str[bh]?)\t.*\[sp,\s*#-(0x[0-9a-fA-F]+|\d+)\]!")
+    add_sp_re = re.compile(r"\tadd\tsp,\s*sp,\s*#(0x[0-9a-fA-F]+|\d+)")
+    post_sp_re = re.compile(r"\t(?:ldp|ldr[bh]?)\t.*\[sp\],\s*#(0x[0-9a-fA-F]+|\d+)")
 
     cur = None
     edges = {}
     asm_frames = {}
+    unknown_indirect = []
+    sp_depth = 0
+    adr_regs = set()
+    jt_regs = set()
+
     for line in out.splitlines():
         m = func_re.match(line)
         if m:
             cur = m.group(1)
             edges.setdefault(cur, set())
             asm_frames.setdefault(cur, 0)
+            sp_depth = 0
+            adr_regs = set()
+            jt_regs = set()
             continue
         if cur is None:
             continue
+
         sm = sub_sp_re.search(line)
         if sm:
-            val = int(sm.group(1), 0)
-            if val > asm_frames[cur]:
-                asm_frames[cur] = val
+            sp_depth += int(sm.group(1), 0)
+            if sp_depth > asm_frames[cur]:
+                asm_frames[cur] = sp_depth
+        pm = pre_sp_re.search(line)
+        if pm:
+            sp_depth += int(pm.group(1), 0)
+            if sp_depth > asm_frames[cur]:
+                asm_frames[cur] = sp_depth
+        am = add_sp_re.search(line)
+        if am:
+            sp_depth = max(0, sp_depth - int(am.group(1), 0))
+        lm = post_sp_re.search(line)
+        if lm:
+            sp_depth = max(0, sp_depth - int(lm.group(1), 0))
+
+        im = indirect_re.search(line)
+        if im:
+            op, reg = im.group(1), im.group(2)
+            if op == "blr":
+                if cur not in KNOWN_INDIRECT_EDGES:
+                    unknown_indirect.append((cur, line.strip()))
+                adr_regs.clear()
+                jt_regs.clear()
+            else:
+                if reg not in jt_regs and cur not in KNOWN_INDIRECT_EDGES:
+                    unknown_indirect.append((cur, line.strip()))
+            continue
+
+        # Update intra-function jump-table register tracking.
+        am_jt = adr_jt_re.search(line)
+        if am_jt and am_jt.group(2) == cur:
+            adr_regs.add(am_jt.group(1))
+            jt_regs.discard(am_jt.group(1))
+        else:
+            add_jt = add_jt_re.search(line)
+            if add_jt and add_jt.group(1) == add_jt.group(2) and add_jt.group(1) in adr_regs:
+                jt_regs.add(add_jt.group(1))
+            else:
+                dm = dst_reg_re.search(line)
+                if dm:
+                    dreg = "x" + dm.group(1)[1:]
+                    adr_regs.discard(dreg)
+                    jt_regs.discard(dreg)
+
         cm = call_re.search(line)
         if cm:
             tgt = cm.group(1)
+            if "\tbl\t" in line:
+                adr_regs.clear()
+                jt_regs.clear()
             if tgt != cur and not tgt.startswith(".L"):
                 edges[cur].add(tgt)
 
@@ -101,7 +166,7 @@ def parse_call_graph(objdump_bin, elf_path):
                 if t in edges:
                     edges[src].add(t)
 
-    return edges, asm_frames
+    return edges, asm_frames, unknown_indirect
 
 
 def compute_worst_depth(start, frames, asm_frames, edges, memo, visiting):
@@ -148,7 +213,14 @@ def main():
             )
         return 1
 
-    edges, asm_frames = parse_call_graph(args.objdump, args.elf)
+    edges, asm_frames, unknown_indirect = parse_call_graph(args.objdump, args.elf)
+    if unknown_indirect:
+        for fn, insn in unknown_indirect:
+            print(
+                f"ERROR: unknown indirect call/branch in {fn} (not in KNOWN_INDIRECT_EDGES): {insn}",
+                file=sys.stderr,
+            )
+        return 1
     memo = {}
     visiting = set()
 
