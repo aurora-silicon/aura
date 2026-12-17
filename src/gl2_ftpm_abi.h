@@ -50,6 +50,29 @@
 #define GL2_FTPM_ENTRY_OFF	_GL2_U(0x0100)
 #define GL2_FTPM_ABORT_OFF	_GL2_U(0x0200)
 #define GL2_FTPM_RESET_OFF	_GL2_U(0x0500)
+/*
+ * Pre-OS direct-call entry point (offset from CODE base).
+ *
+ * Discovery: advertised by a u32 "aurora,gl2-ftpm-preos-entry" property on the
+ * /aura-gl2-ftpm DT node ("compatible = \"aurora,gl2-ftpm-v1\""). Older ABI v1
+ * blobs omit this property and leave offset 0x0600 as zero padding, so callers
+ * must check the property before branching to it. GL2_FTPM_ABI_VERSION stays 1.
+ *
+ * Calling contract:
+ *   int64_t fn(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2);
+ *   - Permitted ops: GL2_FTPM_OP_PING (0), GL2_FTPM_OP_SUBMIT_TPM2 (1),
+ *     GL2_FTPM_OP_INFO (2). All other ops return -1 (-EPERM).
+ *   - Requires SPRR_CONFIG_EL1 == 0; once non-zero, returns -1 (-EPERM).
+ *   - Boot CPU only, one caller at a time (no concurrent calls or re-entry).
+ *   - MMU must be on with the entire 336 KiB carveout mapped as normal
+ *     cacheable memory at contiguous VAs.
+ *   - Masks DAIF for the duration of the call and restores caller DAIF on
+ *     return; preserves SP, x18, and x19..x30; scrubs x1..x17 on return.
+ *   - Fault hazard: no GL2 abort frame is armed for pre-OS calls. If a call
+ *     faults while holding st->lock (e.g. during SUBMIT_TPM2), the lock stays
+ *     held and subsequent OS calls that acquire it will hang.
+ */
+#define GL2_FTPM_PREOS_OFF	_GL2_U(0x0600)
 #define GL2_FTPM_VECTORS_OFF	_GL2_U(0x0800)
 
 /* Magics */

@@ -28,6 +28,7 @@ KNOWN_INDIRECT_EDGES = {
 # Fixed assembly entry-frame bytes pushed before calling C dispatch/handlers.
 ENTRY_FRAMES = {
     "gl2_ftpm_dispatch": ("gl2_ftpm_entry", 208),
+    "gl2_ftpm_preos_dispatch": ("gl2_ftpm_preos_entry", 128),
     "gl2_ftpm_reset_dispatch": ("gl2_ftpm_reset_entry", 128),
     "gl2_ftpm_abort_cleanup": ("gl2_ftpm_abort", 208),
 }
@@ -274,7 +275,7 @@ def main():
         for total, callee, chain in per_op:
             if callee.startswith("gl2_pt_") or callee.startswith("ftpm_"):
                 print(f"  {total:4d} B  {callee:34s}  {fmt_chain(chain)}")
-        for root_fn in ("gl2_ftpm_reset_dispatch", "gl2_ftpm_abort_cleanup"):
+        for root_fn in ("gl2_ftpm_preos_dispatch", "gl2_ftpm_reset_dispatch", "gl2_ftpm_abort_cleanup"):
             entry_name, entry_bytes = ENTRY_FRAMES[root_fn]
             d, c = memo[root_fn]
             print(f"  {entry_bytes + d:4d} B  {root_fn:34s}  {fmt_chain([(entry_name, entry_bytes)] + c)}")
