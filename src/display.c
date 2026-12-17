@@ -1003,8 +1003,8 @@ static int display_init_t8152_hdmi(const display_config_t *cfg)
 
     if (ret <= 0) {
         printf("display: HDMI initialization failed\n");
-        if (dcp)
-            display_shutdown(DCP_QUIESCED);
+        if (dcp && display_shutdown(DCP_QUIESCED) < 0)
+            return -1;
         dcp = NULL;
         iboot = NULL;
         t8152_config = &display_config_m1;
@@ -1224,10 +1224,12 @@ fail:
     printf("display: USB-C initialization failed, trying HDMI\n");
     if (dcp->dptx_ep)
         dcp_dptx_disconnect(dcp->dptx_ep, 0);
-    /* Stop a failed route on /arm-io/dcp and fall back to built-in HDMI on
-     * /arm-io/dcpext0 so we do not try to re-boot the already-started base DCP. */
+    /* Stop the failed USB-C route on /arm-io/dcp before releasing the PHY and
+     * falling back to built-in HDMI on /arm-io/dcpext0. If any endpoint stays
+     * live, retain dcp and phy so display_live_endpoints() still reports it. */
+    if (display_shutdown(DCP_QUIESCED) < 0)
+        return -1;
     dcp->phy = NULL;
-    display_shutdown(DCP_QUIESCED);
     dptx_phy_shutdown(phy);
     dcp = NULL;
     return display_init_t8152_hdmi(&display_config_j873_hdmi_ext);
