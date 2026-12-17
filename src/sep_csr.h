@@ -287,6 +287,7 @@ int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
 int sep_csr_cold_fw_region(const void *dt, u64 *pa, u64 *size);
 int sep_csr_cold_fw_iova(const void *dt, u64 fw_size, u64 *iova);
 int sep_csr_reserve_cold_fw(void *dt, u64 iova, u64 size);
+int sep_csr_os_identity_file(const void *data, size_t size, u8 uuid[16], bool *found);
 #endif
 
 /* Global Stage 2 measurement accumulator */

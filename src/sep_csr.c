@@ -1565,6 +1565,27 @@ SEP_CSR_EXPORT int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, si
     return 0;
 }
 
+/*
+ * The SEP OS identity must be the one the kernel uses, or the enclave opens another anti-replay
+ * lane and refuses that OS's catacombs. A kernel pinned with apple_sep.os_uuid_hi/lo has the same
+ * identity mirrored to aurora/sep-os-identity on the Stage 1 ESP: one UUID, optionally ending in a
+ * newline. No file (data NULL) keeps /chosen/apfs-preboot-uuid; anything else is malformed (-1).
+ */
+SEP_CSR_EXPORT int sep_csr_os_identity_file(const void *data, size_t size, u8 uuid[16], bool *found)
+{
+    const char *text = data;
+
+    *found = false;
+    if (!text)
+        return 0;
+    if (size && text[size - 1] == '\n')
+        size--;
+    if (size != 36 || sep_xarm_parse_uuid(text, (int)size, uuid))
+        return -1;
+    *found = true;
+    return 0;
+}
+
 /* ---- Stage 2 bare-metal runtime attach & handoff ---- */
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
@@ -1630,6 +1651,54 @@ static u32 stage2_cold_timeout_us(const void *dt, int sep_node)
     return v && v <= 60000 ? v * 1000u : SEP_CSR_COLD_BOOT_TIMEOUT_US;
 }
 
+int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
+                    size_t trial_capacity);
+void rust_free_image(void *image, size_t size);
+
+/* The ESP is the one Stage 1 names in /chosen; Stage 2 has no Stage 1 config block of its own. */
+static int stage2_esp_os_identity(const void *dt, u8 uuid[16], bool *found)
+{
+    int esp_len = 0;
+    const char *esp =
+        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,efi-system-partition", &esp_len);
+    char spec[64];
+    void *data = NULL;
+    size_t size = 0;
+
+    *found = false;
+    if (!esp || esp_len != 37 || esp[36] ||
+        snprintf(spec, sizeof(spec), "%s;aurora/sep-os-identity", esp) >= (int)sizeof(spec)) {
+        printf("SEP CSR: no Stage 1 ESP in /chosen; OS identity from apfs-preboot-uuid\n");
+        return 0;
+    }
+    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data) {
+        printf("SEP CSR: no ESP OS identity file; OS identity from apfs-preboot-uuid\n");
+        return 0;
+    }
+    int ret = sep_csr_os_identity_file(data, size, uuid, found);
+    rust_free_image(data, size);
+    printf(ret ? "SEP CSR: ESP OS identity file is malformed\n"
+               : "SEP CSR: OS identity from the ESP\n");
+    return ret ? 1 : 0;
+}
+
+struct stage2_esp_os_identity_req {
+    const void *dt;
+    u8 uuid[16];
+    bool found;
+    int ret;
+};
+
+/*
+ * Runs inside the xART loader's NVMe window: on M1-M3 Stage 2 powers NVMe only around that load
+ * and shuts it down again, so a read before or after it cannot reach the ESP.
+ */
+static void stage2_esp_os_identity_while_up(void *arg)
+{
+    struct stage2_esp_os_identity_req *req = arg;
+    req->ret = stage2_esp_os_identity(req->dt, req->uuid, &req->found);
+}
+
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
 static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const struct sep_csr_log *log,
                                  u64 offset)
@@ -1661,11 +1730,20 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         }
     }
 
+    struct stage2_esp_os_identity_req esp_id = {.dt = dt};
     static struct sep_xarm_store xarm_store;
-    if (sep_xarm_load_nvme(&xarm_store)) {
+    int xart_ret = sep_xarm_load_nvme(&xarm_store, stage2_esp_os_identity_while_up, &esp_id);
+    if (esp_id.ret) {
+        if (!xart_ret)
+            sep_xarm_free(&xarm_store);
+        return 1;
+    }
+    if (xart_ret) {
         printf("SEP CSR: xART unavailable\n");
         return 1;
     }
+    const u8 *esp_os_uuid = esp_id.uuid;
+    bool esp_os_uuid_found = esp_id.found;
 
     int ret = 1;
     if (sep_csr_build_shmem((void *)h->shmem_pa, h->shmem_size, is_m1_sep() ? "CNIP" : "CINP", opla,
@@ -1693,6 +1771,10 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
     if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt) ||
         sep_csr_reserve_dart_read_uuid(dt, dart_pages, dart_page_cnt, &xarm_ctx))
         goto out;
+    if (esp_os_uuid_found) {
+        memcpy(xarm_ctx.os_uuid, esp_os_uuid, sizeof(xarm_ctx.os_uuid));
+        xarm_ctx.has_os_uuid = true;
+    }
 
     memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
     dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
@@ -1730,6 +1812,13 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
     if (sep_csr_export_xarm_log(dt, &xarm_ctx))
         printf("SEP CSR: xART log not exported\n");
+    /* Which identity the enclave got (never the value), so a row can tell the sources apart. */
+    int xarm_node = fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm");
+    if (xarm_node >= 0 && fdt_setprop_string(dt, xarm_node, "os-identity-source",
+                                             esp_os_uuid_found      ? "esp"
+                                             : xarm_ctx.has_os_uuid ? "chosen"
+                                                                    : "none"))
+        printf("SEP CSR: OS identity source not exported\n");
 out:
     sep_xarm_free(&xarm_store);
     return ret;
