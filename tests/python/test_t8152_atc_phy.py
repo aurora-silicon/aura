@@ -144,9 +144,14 @@ static const void *adt_getprop(void *a, int node, const char *name, u32 *len)
     if (len) *len = 0;
     return NULL;
 }
+"""
+
+    check = r"""
 static int atc_tunable_check(atc_phy_t *phy, unsigned int index, bool apply)
 {
-    (void)phy; (void)index; (void)apply;
+    (void)phy; (void)apply;
+    assert(index < ARRAY_SIZE(tunables));
+    assert(tunables[index].name && tunables[index].size);
     return 0;
 }
 """
@@ -266,7 +271,7 @@ int main(void)
 }
 """
 
-    source = harness + decls + dp_setup + funcs + main
+    source = harness + decls + check + dp_setup + funcs + main
     exe = tmp_path / "t8152_atc_phy"
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o",
                     str(exe)], input=source, text=True, check=True)

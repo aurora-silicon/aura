@@ -448,7 +448,9 @@ typedef struct { const char *dcp; } display_config_t;
 static const display_config_t display_config_m1 = {"/arm-io/dcp"};
 static const display_config_t display_config_j873_hdmi = {"/arm-io/dcp"};
 static const display_config_t display_config_j873_hdmi_ext = {"/arm-io/dcpext0"};
-static struct { struct { u64 base; u64 width; u64 height; } video; } cur_boot_args;
+/* Model the target LP64 ABI even on hosts where uint64_t is unsigned long long. */
+_Static_assert(sizeof(unsigned long) == sizeof(u64), "expected LP64");
+static struct { struct { u64 base; unsigned long width, height; } video; } cur_boot_args;
 static dcp_dev_t *dcp;
 static dcp_iboot_if_t *iboot;
 static const display_config_t *t8152_config = &display_config_m1;
