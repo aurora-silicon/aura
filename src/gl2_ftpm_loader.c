@@ -20,6 +20,7 @@
 #include "gl2_pt_dt.h"
 #include "gl2_ptmon_select.h"
 #include "../build/gl2_ptmon_blob_hash.h"
+#include "../build/gl2_ptmon_dma_blob_hash.h"
 #endif
 
 #include "adt.h"
@@ -42,6 +43,8 @@ extern const u8 gl2_ftpm_blob_end[];
 #ifdef GL2_PTMON
 extern const u8 gl2_ptmon_blob_start[];
 extern const u8 gl2_ptmon_blob_end[];
+extern const u8 gl2_ptmon_dma_blob_start[];
+extern const u8 gl2_ptmon_dma_blob_end[];
 #endif
 extern const char *const aura_version;
 extern u64 mem_size_actual;
@@ -717,12 +720,92 @@ static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 	return 0;
 }
 
+/*
+ * Collect physical ranges where a 32 MiB L2 block in mon_ttbr0 must be split
+ * into L3 16 KiB pages. Secondary CPUs on Apple silicon take a level-2 address
+ * size fault (DFSC=0x02) on any L2 block whose output range crosses or contains
+ * an armed CTRR/CTXR range, through any virtual alias including mon_ttbr0.
+ */
+static size_t gl2_pt_collect_no_block_ranges(u64 dram_base, u64 ctxr_base,
+					     u64 ctxr_size,
+					     struct gl2_pt_pa_range *out,
+					     size_t max_out)
+{
+	static const enum ctxr_range hw_ranges[] = {
+		CTXR_RANGE_A, CTXR_RANGE_B, CTXR_RANGE_C, CTXR_RANGE_D,
+		CTRR_RANGE_C, CTRR_RANGE_D,
+	};
+	size_t n = 0;
+	u64 start = 0, end = 0;
+
+	/* Mirror mmu_map(): keep everything below aura's _base at L3 (covers M1-M3 CTRR_A/B) */
+	if ((u64)(uintptr_t)_base > dram_base && n < max_out) {
+		out[n].start = dram_base;
+		out[n].end = (u64)(uintptr_t)_base;
+		n++;
+	}
+
+	if (memory_fw_ro_range(&start, &end) > 0 && end > start && n < max_out) {
+		out[n].start = start;
+		out[n].end = end;
+		n++;
+	}
+
+	size_t hw_cnt = cpu_features->apple_sysregs_unlocked ? 4U : ARRAY_SIZE(hw_ranges);
+
+	for (size_t i = 0; i < hw_cnt && n < max_out; i++) {
+		if (ctxr_range(hw_ranges[i], &start, &end) && end > start) {
+			out[n].start = start;
+			out[n].end = end;
+			n++;
+		}
+	}
+
+	if (ctxr_size != 0 && ctxr_base <= UINT64_MAX - ctxr_size && n < max_out) {
+		out[n].start = ctxr_base;
+		out[n].end = ctxr_base + ctxr_size;
+		n++;
+	}
+
+	return n;
+}
+
+static int gl2_pt_add_dma_code_dt_node(void *fdt, int fdt_bufsize, u64 dma_code_pa)
+{
+	if (fdt_open_into(fdt, fdt, fdt_bufsize))
+		return -1;
+
+	int resv = fdt_path_offset(fdt, "/reserved-memory");
+	if (resv < 0)
+		return -1;
+
+	char name[64];
+	snprintf(name, sizeof(name), "aura-gl2-ptmon-dma@%lx", dma_code_pa);
+	int rnode = fdt_subnode_offset(fdt, resv, name);
+	if (rnode < 0)
+		rnode = fdt_add_subnode(fdt, resv, name);
+	if (rnode < 0)
+		return -1;
+
+	fdt64_t reg[2] = { cpu_to_fdt64(dma_code_pa), cpu_to_fdt64(GL2_PT_DMA_CODE_SIZE) };
+	if (fdt_setprop(fdt, rnode, "reg", reg, sizeof(reg)) ||
+	    fdt_setprop_empty(fdt, rnode, "no-map") ||
+	    fdt_pack(fdt))
+		return -1;
+	return 0;
+}
+
 static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag,
 			       u64 carveout_pa,
 			       void *fdt, int fdt_bufsize, u64 tramp_pa,
-			       enum aura_ptmon_mode req_mode)
+			       enum aura_ptmon_mode req_mode,
+			       u64 *dma_code_pa_out, size_t *dma_blob_size_out)
 {
+	if (dma_code_pa_out)
+		*dma_code_pa_out = 0;
+	if (dma_blob_size_out)
+		*dma_blob_size_out = 0;
 	gl2_ptmon_carveout_shared = 0;
 	gl2_ptmon_handoff_done = 0;
 	gl2_ptmon_boot_reset_active = 0;
@@ -734,19 +817,32 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	u64 dram_base = 0, dram_size = 0;
 	gl2_pt_get_dram_bounds(&dram_base, &dram_size);
 
-	u64 ft_size = regs_only ? 0ULL : gl2_pt_frame_table_bytes(dram_size);
-	u64 mon_ttbr0_size = gl2_pt_mon_ttbr0_bytes(dram_base, dram_size, ft_size,
-						    tramp_pa != 0);
-	u64 total_size = ft_size + mon_ttbr0_size;
+	/* Query CTXR exec window before sizing mon_ttbr0 so L2 blocks over it split to L3 */
+	u64 ctxr_base = 0, ctxr_size = 0;
+	bool has_ctxr_win = ctxr_exec_window(&ctxr_base, &ctxr_size);
 
-	if ((!regs_only && !ft_size) || !mon_ttbr0_size || total_size < ft_size) {
+	struct gl2_pt_pa_range no_block[10];
+	size_t no_block_cnt = gl2_pt_collect_no_block_ranges(dram_base,
+							     has_ctxr_win ? ctxr_base : 0ULL,
+							     has_ctxr_win ? ctxr_size : 0ULL,
+							     no_block, ARRAY_SIZE(no_block));
+
+	u64 ft_size = regs_only ? 0ULL : gl2_pt_frame_table_bytes(dram_size);
+	u64 mon_ttbr0_size = gl2_pt_mon_ttbr0_bytes_ex(dram_base, dram_size, ft_size,
+						       tramp_pa != 0,
+						       no_block, no_block_cnt);
+	/* FULL mode adds 3 pages: 16 KiB DMA state + 16 KiB MMIO L2 + 16 KiB MMIO L3 */
+	u64 dma_aux_size = regs_only ? 0ULL : (3ULL * GL2_PT_PAGE_SIZE);
+	u64 total_size = ft_size + mon_ttbr0_size + dma_aux_size;
+
+	if ((!regs_only && !ft_size) || !mon_ttbr0_size ||
+	    total_size < ft_size || total_size < mon_ttbr0_size) {
 		printf("GL2-PTMon: bad RAM geometry 0x%lx +0x%lx\n", dram_base, dram_size);
 		goto fail;
 	}
 
 	/* Place frame table + mon_ttbr0 in regular RAM outside the CTXR exec window */
-	u64 ctxr_base = 0, ctxr_size = 0;
-	if (ctxr_exec_window(&ctxr_base, &ctxr_size)) {
+	if (has_ctxr_win) {
 		u64 ctxr_end = ALIGN_UP(ctxr_base + ctxr_size, GL2_PT_PAGE_SIZE);
 		if (heapblock_high_water() < ctxr_end && !heapblock_raise_base(ctxr_end)) {
 			printf("GL2-PTMon: cannot place tables above exec window\n");
@@ -774,14 +870,85 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		memset(region, 0, ft_size);
 	}
 
-	int rc = gl2_pt_build_mon_ttbr0(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
-					dram_base, dram_size, ft_pa, ft_size,
-					GL2_PT_MON_PHYS_VA_BASE,
-					regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE,
-					tramp_pa);
+	int rc = gl2_pt_build_mon_ttbr0_ex(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
+					   dram_base, dram_size, ft_pa, ft_size,
+					   GL2_PT_MON_PHYS_VA_BASE,
+					   regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE,
+					   tramp_pa, no_block, no_block_cnt);
 	if (rc != GL2_PT_OK) {
 		printf("GL2-PTMon: mon_ttbr0 build failed (%d)\n", rc);
 		goto fail;
+	}
+
+	u64 dma_state_pa = 0ULL;
+	u64 dma_mmio_l2_pa = 0ULL;
+	u64 dma_mmio_l3_pa = 0ULL;
+	u64 dma_code_pa = 0ULL;
+
+	if (!regs_only) {
+		/*
+		 * Place the out-of-line 32 KiB G:RX DMA module inside CTXR_D right
+		 * above the 336 KiB fTPM/PTMon carveout on CTXR Macs (or in aligned
+		 * heap on M1..M3), SHA-256-verified before mapping into mon_ttbr0.
+		 */
+		size_t dma_len = (size_t)(gl2_ptmon_dma_blob_end - gl2_ptmon_dma_blob_start);
+		if (dma_len == 0 || dma_len != GL2_PTMON_DMA_BLOB_SIZE ||
+		    dma_len > GL2_PT_DMA_CODE_SIZE) {
+			printf("GL2-PTMon: invalid DMA module size %zu\n", dma_len);
+			goto fail;
+		}
+		if (has_ctxr_win && ctxr_size >= (64ULL * SZ_1M)) {
+			dma_code_pa = carveout_pa + GL2_FTPM_TOTAL_SIZE;
+		} else {
+			u8 *dma_code_mem = heapblock_alloc_aligned(GL2_PT_DMA_CODE_SIZE,
+								   GL2_PT_PAGE_SIZE);
+			dma_code_pa = (u64)(uintptr_t)dma_code_mem;
+		}
+
+		u8 *dma_code_dst = (u8 *)(uintptr_t)dma_code_pa;
+		u8 dma_digest[32];
+
+		memset(dma_code_dst, 0, GL2_PT_DMA_CODE_SIZE);
+		memcpy(dma_code_dst, gl2_ptmon_dma_blob_start, dma_len);
+		ftpm_sha256_once(dma_code_dst, dma_len, dma_digest);
+		if (memcmp(dma_digest, gl2_ptmon_dma_blob_sha256, 32) != 0) {
+			memset(dma_code_dst, 0, GL2_PT_DMA_CODE_SIZE);
+			printf("GL2-PTMon: DMA module hash mismatch\n");
+			goto fail;
+		}
+		dc_cvac_range(dma_code_dst, GL2_PT_DMA_CODE_SIZE);
+
+		u8 *dma_aux = region + ft_size + mon_ttbr0_size;
+
+		memset(dma_aux, 0, dma_aux_size);
+		dma_state_pa = aux_pa + ft_size + mon_ttbr0_size;
+		dma_mmio_l2_pa = dma_state_pa + GL2_PT_PAGE_SIZE;
+		dma_mmio_l3_pa = dma_mmio_l2_pa + GL2_PT_PAGE_SIZE;
+
+		/* Wire monitor-private DMA MMIO window at GL2_PT_MON_MMIO_VA_BASE (L1[0x600]) */
+		u64 *mon_l1 = (u64 *)(region + ft_size + GL2_PT_PAGE_SIZE);
+		u64 *mmio_l2 = (u64 *)(dma_aux + GL2_PT_PAGE_SIZE);
+		u64 *mmio_l3 = (u64 *)(dma_aux + 2ULL * GL2_PT_PAGE_SIZE);
+		u32 mmio_l1_idx = (u32)((GL2_PT_MON_MMIO_VA_BASE >> 36) & 0x7FFULL);
+
+		if (mon_l1[mmio_l1_idx] != 0ULL) {
+			printf("GL2-PTMon: mon_ttbr0 L1 slot 0x%x busy\n", mmio_l1_idx);
+			goto fail;
+		}
+		mon_l1[mmio_l1_idx] = (dma_mmio_l2_pa & GL2_PTE_OA_MASK) |
+				      GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+		mmio_l2[0] = (dma_mmio_l3_pa & GL2_PTE_OA_MASK) |
+			     GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+
+		/* Map the 32 KiB DMA module in top 2 L3 slots (2046..2047) as SPRR slot 0 (G:RX, N:--) */
+		for (u32 p = 0; p < (GL2_PT_DMA_CODE_SIZE >> GL2_PT_PAGE_SHIFT); p++) {
+			u64 pg_pa = dma_code_pa + ((u64)p << GL2_PT_PAGE_SHIFT);
+
+			mmio_l3[GL2_PT_DMA_CODE_L3_SLOT + p] =
+				(pg_pa & GL2_PTE_OA_MASK) |
+				GL2_PTE_NG | GL2_PTE_AF | GL2_PTE_SH_IS |
+				GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+		}
 	}
 
 	struct gl2_pt_boot_info boot;
@@ -815,8 +982,9 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_RO_OFF, GL2_FTPM_RO_SIZE);
 		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STACKS_OFF, GL2_FTPM_STACKS_SIZE);
 
-		/* 2. Frame table + monitor-owned TTBR0 table pages */
+		/* 2. Frame table + monitor-owned TTBR0 table pages + out-of-line DMA module */
 		gl2_pt_mark_range_clamped(pt, ft_pa, total_size);
+		gl2_pt_mark_range_clamped(pt, dma_code_pa, GL2_PT_DMA_CODE_SIZE);
 
 		/* 3. Bootloader resident image (vectors, reset code, .bss.smp_shared, spin_table, s2r_mailbox) */
 		gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)_base,
@@ -843,8 +1011,13 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		}
 #endif
 
-		/* Restore GL2 runtime monitor-TTBR0 virtual address for frame table */
+		/* Restore GL2 runtime monitor-TTBR0 virtual addresses */
 		pt->frame_table_va = (uintptr_t)GL2_PT_MON_FT_VA_BASE;
+		pt->dma_state_va = (uintptr_t)(GL2_PT_MON_PHYS_VA_BASE +
+					       (dma_state_pa - dram_base));
+		pt->dma_code_va = (uintptr_t)GL2_PT_MON_DMA_CODE_VA_BASE;
+		pt->dma_mmio_l3_pa = dma_mmio_l3_pa;
+		pt->dma_mmio_va_base = GL2_PT_MON_MMIO_VA_BASE;
 	}
 
 	pt->phys_map_va_base = (uintptr_t)GL2_PT_MON_PHYS_VA_BASE;
@@ -855,6 +1028,14 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		printf("GL2-PTMon: DT publish failed\n");
 		goto fail;
 	}
+	if (!regs_only && gl2_pt_add_dma_code_dt_node(fdt, fdt_bufsize, dma_code_pa)) {
+		printf("GL2-PTMon: DMA code DT publish failed\n");
+		goto fail;
+	}
+	if (dma_code_pa_out)
+		*dma_code_pa_out = dma_code_pa;
+	if (dma_blob_size_out)
+		*dma_blob_size_out = regs_only ? 0 : GL2_PTMON_DMA_BLOB_SIZE;
 
 	/*
 	 * Publish MPIDR->slot map and page tables to PoC before making
@@ -938,7 +1119,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 			memcpy(&magic, kp + 56, 4);
 			memcpy(&img_sz, kp + 16, 8);
-			if (magic == ARM64_IMAGE_MAGIC && kstart < phys + GL2_FTPM_TOTAL_SIZE &&
+			if (magic == ARM64_IMAGE_MAGIC &&
+			    kstart < phys + GL2_FTPM_TOTAL_SIZE + GL2_PT_DMA_CODE_SIZE &&
 			    kstart + img_sz > phys) {
 				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
 				       kstart, img_sz, phys);
@@ -982,6 +1164,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	const char *mode_desc = NULL;
 	const char *fallback_desc = NULL;
 	size_t blob_size = 0;
+	u64 dma_code_pa = 0;
+	size_t dma_blob_size = 0;
 
 #ifdef GL2_PTMON
 	if (aura_ptmon_cmdline_invalid())
@@ -1009,7 +1193,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		u64 tramp_pa = ALIGN_DOWN((u64)(uintptr_t)gl2_ptmon_reset_trampoline,
 					  GL2_PT_PAGE_SIZE);
 
-		if (gl2_pt_loader_init(pt, diag, phys, fdt, fdt_bufsize, tramp_pa, req_mode)) {
+		if (gl2_pt_loader_init(pt, diag, phys, fdt, fdt_bufsize, tramp_pa, req_mode,
+				       &dma_code_pa, &dma_blob_size)) {
 			/* Verified bytes are already staged in CODE; no second copy. */
 			blob_size = GL2_PTMON_BLOB_SIZE;
 			use_ptmon = true;
@@ -1044,6 +1229,10 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
 			     base + GL2_FTPM_CODE_OFF, blob_size,
 			     use_ptmon ? "aura:gl2-ptmon-code" : "aura:gl2-ftpm-code");
+	if (dma_code_pa && dma_blob_size)
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+				     (const void *)(uintptr_t)dma_code_pa, dma_blob_size,
+				     "aura:gl2-ptmon-dma-code");
 	if (aura_version && aura_version[0])
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
 				     aura_version, strlen(aura_version), "aura:version");

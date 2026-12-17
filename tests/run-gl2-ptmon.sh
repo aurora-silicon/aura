@@ -15,5 +15,5 @@ for f in fdt fdt_ro fdt_rw fdt_wip fdt_sw fdt_empty_tree fdt_strerror fdt_check;
     ${CC:-cc} $libfdt_cflags -c "src/libfdt/$f.c" -o "$tmp/$f.o"
     libfdt_objs="$libfdt_objs $tmp/$f.o"
 done
-${CC:-cc} $cflags tests/gl2_ptmon_host.c src/gl2_pt_core.c src/gl2_pt_dma.c src/gl2_pt_dt.c src/boot_options.c $libfdt_objs -o "$tmp/gl2-ptmon-host"
+${CC:-cc} $cflags tests/gl2_ptmon_host.c src/gl2_pt_core.c src/gl2_pt_dma.c src/gl2_pt_insn_scan.c src/gl2_pt_dt.c src/boot_options.c $libfdt_objs -o "$tmp/gl2-ptmon-host"
 "$tmp/gl2-ptmon-host"
