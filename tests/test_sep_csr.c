@@ -760,6 +760,53 @@ static void test_secboot_import(void)
     check(sep_csr_get_log()->record_failed, "boot-security log overflow prevents sealing");
 }
 
+static void test_os_identity_file(void)
+{
+    static const char good[] = "01234567-89ab-cdef-0123-456789abcdef";
+    static const u8 want[16] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    u8 uuid[16];
+    bool found = true;
+
+    memset(uuid, 0xee, sizeof(uuid));
+    check(!sep_csr_os_identity_file(NULL, 0, uuid, &found) && !found, "no ESP identity file");
+    check(uuid[0] == 0xee, "no file leaves the identity alone");
+
+    check(!sep_csr_os_identity_file(good, 36, uuid, &found) && found && !memcmp(uuid, want, 16),
+          "ESP identity without a newline");
+    char nl[37];
+    memcpy(nl, good, 36);
+    nl[36] = '\n';
+    found = false;
+    check(!sep_csr_os_identity_file(nl, 37, uuid, &found) && found && !memcmp(uuid, want, 16),
+          "ESP identity with one newline");
+
+    char bad[40];
+    static const size_t lens[] = {0, 1, 35, 38};
+    for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+        memset(bad, 'a', sizeof(bad));
+        memcpy(bad, good, lens[i] < 36 ? lens[i] : 36);
+        if (lens[i] > 36)
+            bad[36] = '\n', bad[37] = '\n';
+        found = true;
+        check(sep_csr_os_identity_file(bad, lens[i], uuid, &found) == -1 && !found,
+              "ESP identity of the wrong length is malformed");
+    }
+    memcpy(bad, good, 36);
+    bad[36] = '\r';
+    bad[37] = '\n';
+    check(sep_csr_os_identity_file(bad, 38, uuid, &found) == -1, "CRLF is malformed");
+    memcpy(bad, good, 36);
+    bad[8] = 'x';
+    check(sep_csr_os_identity_file(bad, 36, uuid, &found) == -1, "non-hex is malformed");
+    memcpy(bad, good, 36);
+    bad[8] = '0';
+    check(sep_csr_os_identity_file(bad, 36, uuid, &found) == -1, "missing dash is malformed");
+    memcpy(bad, good, 36);
+    bad[20] = '\0';
+    check(sep_csr_os_identity_file(bad, 36, uuid, &found) == -1, "embedded NUL is malformed");
+}
+
 static void test_attach_kernel_gate(void)
 {
     u8 dt[16384] ALIGNED(8);
@@ -773,9 +820,11 @@ static void test_attach_kernel_gate(void)
     check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
           "pre-handoff kernel DT: no attach, boot continues, stale handoff removed");
     sep_csr_record_failed();
-    check(!sep_csr_stage2_finish(dt), "pre-handoff kernel DT: no seal, so an incomplete log does not block boot");
+    check(!sep_csr_stage2_finish(dt),
+          "pre-handoff kernel DT: no seal, so an incomplete log does not block boot");
     assert(!fdt_setprop_empty(dt, chosen, "aurora,sep-csr-required"));
-    check(sep_csr_stage2_finish(dt), "required policy fails closed when the kernel cannot take the handoff");
+    check(sep_csr_stage2_finish(dt),
+          "required policy fails closed when the kernel cannot take the handoff");
     assert(!fdt_delprop(dt, chosen, "aurora,sep-csr-required"));
     /* Stage 2 configuration in /chosen cannot stand in for the kernel's own declaration. */
     assert(!fdt_setprop_u32(dt, chosen, "aurora,sep-handoff-version", 1));
@@ -792,7 +841,8 @@ static void test_attach_kernel_gate(void)
     check(!sep_csr_stage2_finish(dt), "malformed handoff version is not support");
     sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
     assert(!fdt_setprop_u32(dt, sep, "aurora,sep-handoff-version", 2));
-    check(sep_csr_stage2_finish(dt), "newer kernel version still takes the v1 handoff path (fails closed here on the incomplete log)");
+    check(sep_csr_stage2_finish(dt), "newer kernel version still takes the v1 handoff path (fails "
+                                     "closed here on the incomplete log)");
 }
 
 static void test_attach_policy(void)
@@ -1583,6 +1633,10 @@ struct mock_xarm_nvme_state {
     int init_calls;
     int shutdown_calls;
     bool keep_running_at_shutdown;
+    int load_calls;
+    int while_up_calls;
+    bool while_up_saw_nvme_up;
+    bool while_up_before_load;
 };
 
 static struct mock_xarm_nvme_state g_nvme_mock;
@@ -1615,6 +1669,7 @@ static u64 mock_nvme_high_water(void)
 
 static int mock_nvme_load(struct sep_xarm_store *store)
 {
+    g_nvme_mock.load_calls++;
     memset(store, 0, sizeof(*store));
     /* Simulate transient xART scan allocation past nvme_init() high water. */
     g_nvme_mock.hw_current += 0x100000ULL;
@@ -1625,6 +1680,15 @@ static int mock_nvme_load(struct sep_xarm_store *store)
         store->count = 1;
     }
     return g_nvme_mock.load_ret;
+}
+
+static void mock_nvme_while_up(void *arg)
+{
+    (void)arg;
+    g_nvme_mock.while_up_calls++;
+    g_nvme_mock.while_up_saw_nvme_up =
+        *g_nvme_mock.keep_running_ptr || g_nvme_mock.init_calls > g_nvme_mock.shutdown_calls;
+    g_nvme_mock.while_up_before_load = g_nvme_mock.load_calls == 0;
 }
 
 static void test_xarm_nvme_handoff_policy(void)
@@ -1726,6 +1790,40 @@ static void test_xarm_nvme_handoff_policy(void)
               store.count == 0 && g_nvme_mock.shutdown_calls == 1 && keep &&
               retained_hi == 0x802600000ULL,
           "nvme_shutdown failure frees loaded xART store and returns -1");
+
+    /* 6. The while_up hook (ESP OS identity read) runs inside the NVMe window, before the load. */
+    struct sep_xarm_nvme_ops hooked = ops;
+    hooked.while_up = mock_nvme_while_up;
+    keep = false;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = false,
+        .init_ok = true,
+        .shutdown_ok = true,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == 0 &&
+              g_nvme_mock.while_up_calls == 1 && g_nvme_mock.while_up_saw_nvme_up &&
+              g_nvme_mock.while_up_before_load && g_nvme_mock.shutdown_calls == 1,
+          "M1-M3: while_up runs once after nvme_init, before the xART load and the shutdown");
+    keep = false;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = false,
+        .init_ok = false,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == -1 &&
+              g_nvme_mock.while_up_calls == 0,
+          "while_up does not run when nvme_init fails");
+    keep = true;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = true,
+        .init_ok = true,
+        .shutdown_ok = true,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == 0 &&
+              g_nvme_mock.while_up_calls == 1 && g_nvme_mock.init_calls == 0,
+          "already-live NVMe: while_up still runs, without a second init");
 }
 
 /*
@@ -1806,6 +1904,7 @@ int main(int argc, char **argv)
     test_secboot_import();
     test_attach_policy();
     test_attach_kernel_gate();
+    test_os_identity_file();
     test_dart_reservation_keeps_os_uuid();
     test_shmem_and_mock_attach();
     test_xarm_apfs_and_service();

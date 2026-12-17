@@ -262,6 +262,7 @@ struct sep_xarm_ctx;
 int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *xc);
 int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
                                    struct sep_xarm_ctx *xc);
+int sep_csr_os_identity_file(const void *data, size_t size, u8 uuid[16], bool *found);
 #endif
 
 /* Global Stage 2 measurement accumulator */
