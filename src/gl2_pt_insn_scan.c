@@ -3,8 +3,8 @@
  * Freestanding AArch64 forbidden-instruction scanner for the GL2 page-table
  * monitor.
  *
- * Defines the monitor's executable-text instruction policy (77 rules:
- * 66 FORBID, 11 REPORT) covering GL-banked/GXF/SPRR registers, architectural
+ * Defines the monitor's executable-text instruction policy (79 rules:
+ * 68 FORBID, 11 REPORT) covering GL-banked/GXF/SPRR registers, architectural
  * EL2 VHE translation and exception-vector controls, and set/way invalidate
  * instructions, using pure integer descriptors (zero pointers -> zero PIC
  * relocations in the GL2 blob).
@@ -145,6 +145,9 @@ static const struct gl2_pt_insn_rule gl2_pt_policy_table[] = {
 	GL2_IR_SYS(GL2_IR_DC_ISW,             FORBID, 0,  7,  6, 2),
 	GL2_IR_SYS(GL2_IR_DC_IGSW,            FORBID, 0,  7,  6, 4),
 	GL2_IR_SYS(GL2_IR_DC_IGDSW,           FORBID, 0,  7,  6, 6),
+	/* Apple VMSA lock controls (appended to preserve existing rule IDs) */
+	GL2_IR_MSR(GL2_IR_APPLE_VMSA_LOCK_EL1,  FORBID, 3, 4, 15, 1, 2),
+	GL2_IR_MSR(GL2_IR_APPLE_VMSA_LOCK_EL12, FORBID, 3, 4, 15, 2, 6),
 };
 
 #undef FORBID

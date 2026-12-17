@@ -5031,7 +5031,7 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 	const struct gl2_pt_insn_rule *rules = gl2_pt_insn_policy_rules(&nrules);
 	size_t forbid_cnt = 0, report_cnt = 0;
 
-	assert(rules != NULL && nrules == 77U);
+	assert(rules != NULL && nrules == 79U);
 
 	/* 1. Every rule passes invariant checks and matches all 32 Rt values */
 	for (size_t i = 0; i < nrules; i++) {
@@ -5056,7 +5056,7 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 			assert(m == r);
 		}
 	}
-	assert(forbid_cnt == 66U && report_cnt == 11U);
+	assert(forbid_cnt == 68U && report_cnt == 11U);
 
 	/* 2. Exact FORBID vs REPORT split across the monitor instruction policy */
 	uint32_t sprr_user = GL2_PT_ENC_MSR(3, 6, 15, 1, 5) | 1U;
@@ -5104,6 +5104,8 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 		{ GL2_IR_APPLE_SPR_LOCKDOWN_EL2, GL2_PT_ENC_MSR(3, 4, 15,  0, 5) },
 		{ GL2_IR_APPLE_SPR_LOCKDOWN_EL1, GL2_PT_ENC_MSR(3, 4, 15,  0, 6) },
 		{ GL2_IR_APPLE_AHCR_EL2,         GL2_PT_ENC_MSR(3, 4, 15, 12, 1) },
+		{ GL2_IR_APPLE_VMSA_LOCK_EL1,    GL2_PT_ENC_MSR(3, 4, 15,  1, 2) },
+		{ GL2_IR_APPLE_VMSA_LOCK_EL12,   GL2_PT_ENC_MSR(3, 4, 15,  2, 6) },
 	};
 
 	for (size_t i = 0; i < sizeof(gl_forbid_cases) / sizeof(gl_forbid_cases[0]); i++) {
