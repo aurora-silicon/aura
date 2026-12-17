@@ -1458,10 +1458,29 @@ static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unus
 {
     (void)unused;
     if (tps6598x_powerup(tps) < 0)
-        printf("HV: T8103 HPM %s: SSPS 0 (powerup) failed\n", hpm_path);
+        printf("HV: %s HPM %s: SSPS 0 (powerup) failed\n", hv_soc_caps_get()->name, hpm_path);
     else
-        printf("HV: T8103 HPM %s: awake in S0 active state (VBUS sourcing enabled)\n", hpm_path);
+        printf("HV: %s HPM %s: awake in S0 active state (VBUS sourcing enabled)\n",
+               hv_soc_caps_get()->name, hpm_path);
     return HPM_ACTION_CONTINUE;
+}
+
+/*
+ * A standalone boot has no host to prepare the board, and the ESP path never runs usb_init().
+ * Power the built-in keyboard/trackpad SPI controller and wake every USB-C port controller from
+ * iBoot's sleep into S0, so the ports source VBUS for the guest. A part that is missing or does
+ * not answer is logged and skipped.
+ */
+static void hv_standalone_prepare_board(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (!caps->standalone_board_prep)
+        return;
+    if (pmgr_adt_power_enable("/arm-io/spi3") < 0)
+        printf("HV: %s: /arm-io/spi3 not powered; no built-in keyboard or trackpad\n", caps->name);
+    if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL) != HPM_FOREACH_MATCH)
+        printf("HV: %s: no USB-C port controller to wake\n", caps->name);
 }
 
 static bool t8103_board_prepared = false;
@@ -1799,6 +1818,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
+
+    hv_standalone_prepare_board();
 
     u64 flags = HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30 || chip_id == T8152)
