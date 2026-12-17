@@ -1417,10 +1417,19 @@ def prepare_windows_secboot(hv, mu_pa, mu_size, nvstore_pa=0, nvstore_size=0):
     prep = getattr(hv.p, "hv_windows_secboot_prepare", None)
     if prep is None:
         return None
+    dev = getattr(getattr(hv, "iface", None), "dev", None)
+    old_timeout = getattr(dev, "timeout", None)
+    timeout_bumped = False
+    if dev is not None and isinstance(old_timeout, (int, float)) and old_timeout < 30:
+        dev.timeout = 30
+        timeout_bumped = True
     try:
         handoff_pa = prep(mu_pa, mu_size, nvstore_pa, nvstore_size)
     except ProxyCommandError:
         return None
+    finally:
+        if timeout_bumped:
+            dev.timeout = old_timeout
     if not handoff_pa:
         return None
     blob = hv.iface.readmem(handoff_pa, SECBOOT_HANDOFF_SIZE)
