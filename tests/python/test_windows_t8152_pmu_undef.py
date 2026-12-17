@@ -83,8 +83,10 @@ def test_build_specific_diagnostics_and_sp_el0_repair_stay_t8142():
     exc = source("hv_exc.c")
     assert "if (chip_id != T8142 || !t8142_kernel_base)" in function_body(
         undef, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
-    assert "if (chip_id != T8142 || reported || !t8142_kernel_base)" in function_body(
-        undef, "void hv_check_t8142_bugcheck(void)")
+    # T8122 is admitted here only through a base whose own exports name KiBugCheckData.
+    check = function_body(undef, "void hv_check_t8142_bugcheck(void)")
+    assert "if ((chip_id != T8142 && chip_id != T8122) || reported || !t8142_kernel_base)" in check
+    assert "hv_nt_try_resolve_base(hv_find_guest_pe_base(vbar));" in check
     # The stuck-PC reporter in the wedge recovery reads the same build-specific RVA and
     # EPROCESS offsets; the recovery itself runs on T8152, so the reporter needs its own gate.
     assert "if (chip_id != T8142 || reported || !t8142_kernel_base)" in function_body(
@@ -120,7 +122,7 @@ def test_t8152_recovery_stays_inside_the_guest_ram_window():
 
 def test_recovery_console_lines_name_the_chip():
     exc = source("hv_exc_undef.c")
-    assert 'return chip_id == T8152 ? "T8152" : "T8142";' in function_body(
+    assert 'return chip_id == T8152 ? "T8152" : chip_id == T8122 ? "T8122" : "T8142";' in function_body(
         exc, "const char *hv_absent_pmu_chip(void)")
     region = exc[exc.index("static u64 hv_absent_pmu_translate("):
                  exc.index("void hv_report_t8142_gic_activity(void)")]
