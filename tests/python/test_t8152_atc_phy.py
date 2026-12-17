@@ -40,6 +40,7 @@ typedef uint64_t u64;
 #define TPS6598X_DATA_USB3_CONNECTION BIT(5)
 #define TPS6598X_DATA_DP_CONNECTION   BIT(8)
 #define TPS6598X_DATA_DP_SINK         BIT(9)
+#define TPS6598X_DATA_HPD_LEVEL       BIT(15)
 #define TPS6598X_DATA_TBT_CONNECTION  BIT(16)
 #define TPS6598X_DATA_USB4_CONNECTION BIT(23)
 
@@ -240,12 +241,19 @@ int main(void)
     assert(atc_port_by_path("/arm-io/atc-phy0")->index == 0);
     assert(!atc_port_by_path("/arm-io/atc-phy2"));
 
-    /* DP sink filtering: 4-lane DP and 2-lane DP+USB3 accepted; USB4/TBT/sink rejected. */
-    assert(atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION));
-    assert(atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_USB3_CONNECTION));
-    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_USB4_CONNECTION));
-    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_TBT_CONNECTION));
-    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_DP_SINK));
+    /* DP sink filtering: require HPD_LEVEL so empty USB-C HDMI hubs/dongles
+     * without an attached sink are skipped; reject USB4/TBT/DP sink ports. */
+    assert(atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL));
+    assert(atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL |
+                               TPS6598X_DATA_USB3_CONNECTION));
+    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION));
+    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_USB3_CONNECTION));
+    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL |
+                                TPS6598X_DATA_USB4_CONNECTION));
+    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL |
+                                TPS6598X_DATA_TBT_CONNECTION));
+    assert(!atc_data_is_dp_sink(TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL |
+                                TPS6598X_DATA_DP_SINK));
     assert(!atc_data_is_dp_sink(TPS6598X_DATA_USB3_CONNECTION));
 
     run_two_lane_case("/arm-io/atc-phy1", 1, false);

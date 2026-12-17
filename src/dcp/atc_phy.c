@@ -354,7 +354,7 @@ fail:
 
 static bool atc_data_is_dp_sink(u32 data_status)
 {
-    return (data_status & TPS6598X_DATA_DP_CONNECTION) &&
+    return (data_status & TPS6598X_DATA_DP_CONNECTION) && (data_status & TPS6598X_DATA_HPD_LEVEL) &&
            !(data_status & (TPS6598X_DATA_USB4_CONNECTION | TPS6598X_DATA_TBT_CONNECTION |
                             TPS6598X_DATA_DP_SINK));
 }
@@ -495,8 +495,7 @@ atc_phy_t *atc_phy_init(const char *path)
         if (d >= 4)
             memcpy(&data_status, data, sizeof(data_status));
         if (m != 4 || memcmp(mode, "APP ", 4) || s < 4 || d < 4 ||
-            ((status[0] & TPS6598X_STATUS_PLUG_PRESENT) &&
-             (data_status & TPS6598X_DATA_DP_CONNECTION)) ||
+            ((status[0] & TPS6598X_STATUS_PLUG_PRESENT) && atc_data_is_dp_sink(data_status)) ||
             timeout_expired(deadline))
             break;
         mdelay(50);
