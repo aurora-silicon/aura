@@ -30,6 +30,8 @@ void asc_i2a_enable(asc_dev_t *asc, bool on);
 u32 asc_cpu_status(asc_dev_t *asc);
 bool asc_recv(asc_dev_t *asc, struct asc_message *msg);
 bool rtkit_idle(rtkit_dev_t *rtk);
+bool rtkit_idle_late(rtkit_dev_t *rtk);
+bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec);
 int rtkit_probe_hello(asc_dev_t *asc);
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask);
 bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec);

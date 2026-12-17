@@ -83,6 +83,10 @@ CONFIG_T8152_FAST_IPI = 0x10000
 CONFIG_T8152_SOFT_GIC = 0x20000
 CONFIG_T8152_WFI = 0x40000  # real WFI at EL2, only after Phase 3 measurement (a)
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
+SECBOOT_PROPERTY = "aura,windows-secboot-v1"
+SECBOOT_HANDOFF_MAGIC = 0x31434553  # 'SEC1' LE
+SECBOOT_HANDOFF_VERSION = 1
+SECBOOT_HANDOFF_SIZE = 368
 MTP_RESERVED_BASE = 0x10020000000
 MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_SIZE = 0x200000
@@ -833,9 +837,10 @@ def predict_windows_layout(args, adt, heap_top, image_length):
     trust_base = adt_base + _aligned(args.devtree_size, 0x4000)
     guest_base = _aligned(trust_base + _aligned(trust_size, 0x4000), 0x10000)
     bootargs_offset = _aligned(image_length, 0x4000) + _aligned(sepfw_size, 0x4000) + preoslog_size
+    nvstore_offset = _aligned(bootargs_offset + 0x4000, 0x10000)
     return {"heap_top": heap_top, "adt_base": adt_base, "trust_base": trust_base,
             "guest_base": guest_base, "bootargs": guest_base + bootargs_offset,
-            "image_end": guest_base + bootargs_offset + 0x4000}
+            "image_end": guest_base + nvstore_offset + 0x80000}
 
 
 def validate_reserved_layout(guard, layout):
@@ -1358,6 +1363,13 @@ class HardwareSession:
             self.hv.set_bootargs(plan.boot_args)
         self.hv.load_raw(plan.image, plan.entry_offset)
         require(self.hv.guest_base % 0x10000 == 0, "Mu payload base is not 64-KiB aligned")
+        secboot = prepare_windows_secboot(
+            self.hv,
+            self.hv.guest_base,
+            len(plan.image),
+            getattr(self.hv, "windows_nvstore_pa", 0),
+            getattr(self.hv, "windows_nvstore_size", 0),
+        )
         cpufreq = {"profile": plan.cpufreq, "automatic_policy": False}
         if plan.ecpu_boot_state:
             cpufreq["ecpu_boot_state"] = plan.ecpu_boot_state  # applied by hv_start, not yet
@@ -1367,6 +1379,8 @@ class HardwareSession:
                   "n1": self.hv.windows_n1_handoff, "memory_preflight": self.hv.windows_memory_guard,
                   "mtp": {"profile": plan.mtp, "prepared": self.hv.windows_mtp_ready},
                   "cpufreq": cpufreq}
+        if secboot is not None:
+            record["secboot"] = secboot
         if plan.unified_display != "disabled":
             record["unified_display"] = plan.unified_display
         if getattr(self.hv, "windows_pcie_handoff", None) is not None:
@@ -1390,6 +1404,55 @@ class HardwareSession:
 
     def serial_summary(self):
         return self.serial_capture.summary() if self.serial_capture is not None else {"mode": "disabled"}
+
+
+def prepare_windows_secboot(hv, mu_pa, mu_size, nvstore_pa=0, nvstore_size=0):
+    """Prepare the resident Windows secboot/SEP CSR handoff and inject it into the guest ADT.
+
+    Backward-compatible with older resident Aura images: S_BADCMD (ProxyCommandError)
+    or missing proxy helper returns None without failing the launch.
+    """
+    from .proxy import ProxyCommandError
+
+    prep = getattr(hv.p, "hv_windows_secboot_prepare", None)
+    if prep is None:
+        return None
+    dev = getattr(getattr(hv, "iface", None), "dev", None)
+    old_timeout = getattr(dev, "timeout", None)
+    timeout_bumped = False
+    if dev is not None and isinstance(old_timeout, (int, float)) and old_timeout < 30:
+        dev.timeout = 30
+        timeout_bumped = True
+    try:
+        handoff_pa = prep(mu_pa, mu_size, nvstore_pa, nvstore_size)
+    except ProxyCommandError:
+        return None
+    finally:
+        if timeout_bumped:
+            dev.timeout = old_timeout
+    if not handoff_pa:
+        return None
+    blob = hv.iface.readmem(handoff_pa, SECBOOT_HANDOFF_SIZE)
+    if len(blob) != SECBOOT_HANDOFF_SIZE:
+        return None
+    magic, version, total_size, crc32, flags = struct.unpack_from("<IIIII", blob, 0)
+    if (magic != SECBOOT_HANDOFF_MAGIC or version != SECBOOT_HANDOFF_VERSION or
+            total_size != SECBOOT_HANDOFF_SIZE or
+            (zlib.crc32(blob[16:]) & 0xFFFFFFFF) != crc32):
+        return None
+    chosen_props = hv.adt["/chosen"]._properties
+    had_prev = SECBOOT_PROPERTY in chosen_props
+    prev = chosen_props.get(SECBOOT_PROPERTY)
+    chosen_props[SECBOOT_PROPERTY] = blob
+    try:
+        hv._windows_adt_blob()
+    except ValueError:
+        if had_prev:
+            chosen_props[SECBOOT_PROPERTY] = prev
+        else:
+            chosen_props.pop(SECBOOT_PROPERTY, None)
+        return None
+    return {"handoff_pa": hex(handoff_pa), "flags": hex(flags)}
 
 
 def _record_xfer(report, session, plan):

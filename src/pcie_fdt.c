@@ -509,19 +509,47 @@ static int pcie_apcie_tables_publish(void *dt, const char *apcie)
  * contract doesn't describe, and nothing is published (the driver then refuses a deep sleep).
  * Older ADTs call the CIO3 PLL's table apcie-cio3pllcore-tunables.
  */
-static const struct {
+struct pcie_gp_table {
     const char *adt;
     const char *adt_alt;
     const char *fdt;
     const char *window;
     int reg;
-} pcie_gp_tables[] = {
+};
+
+static const struct pcie_gp_table pcie_gp_tables_t6030[] = {
     {"apcie-axi2af-tunables", NULL, "apple,tunable-axi2af", "axi2af", 4},
     {"apcie-cio3pll-tunables", "apcie-cio3pllcore-tunables", "apple,tunable-cio3pll", "cio3pll", 5},
     {"apcie-pcieclkgen-tunables", NULL, "apple,tunable-clkgen", "clkgen", 6},
     {"apcie-phy-tunables", NULL, "apple,tunable-phy", "phy-block", 2},
     {"apcie-phy-ip-pll-tunables", NULL, "apple,tunable-phy-ip-pll", "phy-ip", 3},
     {"apcie-phy-ip-auspma-tunables", NULL, "apple,tunable-phy-ip-auspma", "phy-ip", 3},
+};
+
+/*
+ * The apcie,t6031 controller at /arm-io/apcie0 reports separate apcie-gp-axi2af-tunables
+ * and apcie-ge-axi2af-tunables. Its reg[4] is GP and reg[5] is GE, so the CIO3 PLL and clock
+ * generator follow at reg[6] and reg[7]. Export only the GP AXI2AF table. The two
+ * PHY IP tables share reg[3] and this layout has no generic apcie-phy-tunables.
+ */
+static const struct pcie_gp_table pcie_gp_tables_t6031[] = {
+    {"apcie-gp-axi2af-tunables", NULL, "apple,tunable-axi2af", "axi2af", 4},
+    {"apcie-cio3pllcore-tunables", NULL, "apple,tunable-cio3pll", "cio3pll", 6},
+    {"apcie-pcieclkgen-tunables", NULL, "apple,tunable-clkgen", "clkgen", 7},
+    {"apcie-phy-ip-pll-tunables", NULL, "apple,tunable-phy-ip-pll", "phy-ip", 3},
+    {"apcie-phy-ip-auspma-tunables", NULL, "apple,tunable-phy-ip-auspma", "phy-ip", 3},
+};
+
+static const struct pcie_gp_host {
+    const char *compatible;
+    const char *path;
+    const char *dt_compatible;
+    const struct pcie_gp_table *tables;
+    size_t n_tables;
+} pcie_gp_hosts[] = {
+    {"apcie,t6030", "/arm-io/apcie", NULL, pcie_gp_tables_t6030, ARRAY_SIZE(pcie_gp_tables_t6030)},
+    {"apcie,t6031", "/arm-io/apcie0", "apple,t6031-pcie", pcie_gp_tables_t6031,
+     ARRAY_SIZE(pcie_gp_tables_t6031)},
 };
 
 /* The DT host's window called name, which must be the ADT's reg[reg]. */
@@ -538,32 +566,32 @@ static bool pcie_gp_window_ok(void *dt, int host, int *path, const char *name, i
            ((u64)fdt32_to_cpu(cells[4 * idx + 2]) << 32 | fdt32_to_cpu(cells[4 * idx + 3])) == size;
 }
 
-static int pcie_gp_tables_publish(void *dt)
+static int pcie_gp_tables_publish(void *dt, const struct pcie_gp_host *gp)
 {
+    const struct pcie_gp_table *tables = gp->tables;
     int path[8];
-    int adt_node = adt_path_offset_trace(adt, "/arm-io/apcie", path);
+    int adt_node = adt_path_offset_trace(adt, gp->path, path);
     int host = adt_node < 0 ? -1 : pcie_apcie_host(dt, path);
     int records = 0;
 
     if (host < 0) {
-        printf("FDT: no PCIe host in the DT for /arm-io/apcie's tables\n");
+        printf("FDT: no PCIe host in the DT for %s's tables\n", gp->path);
         return -1;
     }
-    for (size_t i = 0; i < ARRAY_SIZE(pcie_gp_tables); i++)
-        if (!pcie_gp_window_ok(dt, host, path, pcie_gp_tables[i].window, pcie_gp_tables[i].reg)) {
-            printf("FDT: PCIe host has no %s window at the ADT's reg[%d]\n",
-                   pcie_gp_tables[i].window, pcie_gp_tables[i].reg);
+    for (size_t i = 0; i < gp->n_tables; i++)
+        if (!pcie_gp_window_ok(dt, host, path, tables[i].window, tables[i].reg)) {
+            printf("FDT: PCIe host has no %s window at the ADT's reg[%d]\n", tables[i].window,
+                   tables[i].reg);
             return -1;
         }
 
     /* Properties added to the host leave its offset as it is. */
-    for (size_t i = 0; i < ARRAY_SIZE(pcie_gp_tables); i++) {
-        const char *name = pcie_gp_tables[i].adt;
+    for (size_t i = 0; i < gp->n_tables; i++) {
+        const char *name = tables[i].adt;
 
-        if (pcie_gp_tables[i].adt_alt && !adt_getprop(adt, adt_node, name, NULL))
-            name = pcie_gp_tables[i].adt_alt;
-        int n = pcie_adt_table_fdt(dt, host, adt_node, path, name, pcie_gp_tables[i].fdt,
-                                   pcie_gp_tables[i].reg);
+        if (tables[i].adt_alt && !adt_getprop(adt, adt_node, name, NULL))
+            name = tables[i].adt_alt;
+        int n = pcie_adt_table_fdt(dt, host, adt_node, path, name, tables[i].fdt, tables[i].reg);
         if (n < 0)
             return -1;
         records += n;
@@ -574,11 +602,32 @@ static int pcie_gp_tables_publish(void *dt)
 /* Like pcie_apcie_tables_fdt(), for the GP host's tables: 0 on other SoCs. */
 static int pcie_gp_tables_fdt(void *dt, int capacity)
 {
-    int apcie = adt_path_offset(adt, "/arm-io/apcie");
+    const struct pcie_gp_host *gp = NULL;
 
-    /* T6030 only: no other M3 sleep driver reads these tables yet. */
-    if (apcie < 0 || !adt_is_compatible(adt, apcie, "apcie,t6030"))
+    /* Match the ADT controller, never a board or one of the tunnel hosts. */
+    for (size_t i = 0; i < ARRAY_SIZE(pcie_gp_hosts); i++) {
+        int apcie = adt_path_offset(adt, pcie_gp_hosts[i].path);
+        if (apcie >= 0 && adt_is_compatible(adt, apcie, pcie_gp_hosts[i].compatible)) {
+            gp = &pcie_gp_hosts[i];
+            break;
+        }
+    }
+    if (!gp)
         return 0;
+
+    /* The split GP/GE layout is opt-in. Older trees name only the ordinary port and PHY
+     * windows. Leave those alone without allocating or repacking a second tree. */
+    if (gp->dt_compatible) {
+        int path[8];
+        if (adt_path_offset_trace(adt, gp->path, path) < 0)
+            return -1;
+        int host = pcie_apcie_host(dt, path);
+        if (host < 0 || fdt_node_check_compatible(dt, host, gp->dt_compatible) ||
+            fdt_stringlist_search(dt, host, "reg-names", "axi2af") < 0)
+            return 0;
+        if (!pcie_gp_window_ok(dt, host, path, "rc", 1))
+            return -1;
+    }
     if (capacity <= 0 || (u32)capacity < fdt_totalsize(dt))
         return -1;
 
@@ -587,13 +636,13 @@ static int pcie_gp_tables_fdt(void *dt, int capacity)
         return -1;
     int ret = fdt_open_into(dt, staged, capacity);
     if (!ret)
-        ret = pcie_gp_tables_publish(staged);
+        ret = pcie_gp_tables_publish(staged, gp);
     if (ret >= 0) {
         if (fdt_pack(staged))
             ret = -1;
         else {
             memcpy(dt, staged, fdt_totalsize(staged));
-            printf("FDT: /arm-io/apcie GP tables published, %d records\n", ret);
+            printf("FDT: %s GP tables published, %d records\n", gp->path, ret);
         }
     }
     free(staged);

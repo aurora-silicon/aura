@@ -2636,6 +2636,14 @@ class HV(Reloadable):
         self.bootargs_off = image_size
         bootargs_size = 0x4000
         image_size += bootargs_size
+        self.windows_nvstore_pa = 0
+        self.windows_nvstore_size = 0
+        nvstore_off = 0
+        nvstore_size = 0
+        if self.windows:
+            nvstore_off = align_up(image_size, 0x10000)
+            nvstore_size = 0x80000
+            image_size = nvstore_off + nvstore_size
 
         print(f"Total region size: 0x{image_size:x} bytes")
 
@@ -2659,6 +2667,9 @@ class HV(Reloadable):
             # Arm UEFI runtime regions require 64-KiB alignment.
             guest_base = align_up(guest_base, 0x10000)
         self.guest_base = guest_base
+        if self.windows and nvstore_size:
+            self.windows_nvstore_pa = guest_base + nvstore_off
+            self.windows_nvstore_size = nvstore_size
         mem_top = ram_hi if t8152 else self.u.ba.phys_base + self.u.ba.mem_size
         mem_size = mem_top - phys_base
         if self.windows and (entryoffset < 0 or entryoffset >= len(image) or entryoffset % 4 or
