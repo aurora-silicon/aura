@@ -1409,22 +1409,40 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
   issues `TLBI ALLE2IS + ALLE1IS`, scans every 16 KiB frame via monitor
   `TTBR0`, and commits `GL2_PT_FRAME_KERNEL_EXEC` all-or-nothing.
 * **Built-in instruction scanner semantics (`APPROVE_EXEC`, `ADOPT`, `PATCH_EXEC`):**
-  * **Rule policy (55 rules total: 44 enforced `FORBID`, 11 non-blocking `REPORT`):**
-    * Matches the Apple Silicon GL2/SPRR + architectural EL2 VHE policy table
-      with a coarse pre-filter `(word & 0xFFA80000) == 0xD5080000` (system
-      instructions `MSR`/`MSRR` with `op0=3` and `SYS` with `op0=1`, with
+  * **Rule policy (77 rules total: 66 enforced `FORBID`, 11 non-blocking `REPORT`):**
+    * All three paths (`APPROVE_EXEC`, `ADOPT`, and `PATCH_EXEC`) enforce the
+      same monitor instruction policy: reject writes (`MSR`/`MSRR` with `op0=3`)
+      to GL-banked, GXF, SPRR, lockdown, and unblocked architectural VHE
+      translation/vector registers, plus unpermissioned set/way cache
+      invalidates (`SYS` with `op0=1`). A coarse pre-filter
+      `(word & 0xFFA80000) == 0xD5080000` checks `MSR`/`MSRR`/`SYS` with
       `Rt[4:0]` masked out so writes from any register match; `NOP`/`BTI`/
       `PACIASP`/`DSB`/`ISB`/`MSR DAIF*` (`op0=0`), `MRS`/`MRRS` reads,
-      `genter`, `_EL12` guest banks, and all non-system instructions pass in a
-      single mask/compare).
-    * **Enforced (`FORBID`, 44 rules -> rejected with `-EACCES`):**
-      * Unblocked / security-critical writes: `SYS_APPLE_SPRR_USER` (3,6,15,1,5),
-        `SYS_APPLE_SPRR_UMASK0` (3,6,15,3,0), `VBAR_EL1` (3,0,12,0,0),
+      `genter`, standard architectural `_EL12` guest banks, and all non-system
+      instructions pass in a single mask/compare.
+    * **Enforced (`FORBID`, 66 rules -> rejected with `-EACCES`, write-only `MSR`/`MSRR` and `SYS`):**
+      * Unblocked / security-critical writes: `SPRR_PERM_EL0` (3,6,15,1,5),
+        `SPRR_UMASK0` (3,6,15,3,0), `VBAR_EL1` (3,0,12,0,0),
         `VBAR_EL2` (3,4,12,0,0).
       * GL2 / GXF control registers (defence in depth alongside GXF lock):
-        `SYS_APPLE_GXF_CONFIG` (3,6,15,1,2), `SYS_APPLE_GXF_STATUS` (3,6,15,8,0),
-        `SYS_APPLE_GXF_ENTER` (3,6,15,8,1), `SYS_APPLE_GXF_ABORT` (3,6,15,8,2),
-        `SYS_APPLE_VBAR_GL1` (3,6,15,10,2).
+        `GXF_CONFIG_EL1` (3,6,15,1,2), `GXF_STATUS_EL1` (3,6,15,8,0),
+        `GXF_ENTER_EL1` (3,6,15,8,1), `GXF_ABORT_EL1` (3,6,15,8,2),
+        `VBAR_GL1` (3,6,15,10,2).
+      * GL1 / GL12-banked stack pointer and exception/fault registers (prevents
+        EL2 writes from redirecting the persistent GL stack pointer or
+        corrupting GL exception state): `SP_GL12` (3,6,15,10,0),
+        `TPIDR_GL1` (3,6,15,10,1), `SPSR_GL1` (3,6,15,10,3),
+        `ASPSR_GL1` (3,6,15,10,4), `ESR_GL1` (3,6,15,10,5),
+        `ELR_GL1` (3,6,15,10,6), `FAR_GL1` (3,6,15,10,7),
+        `VBAR_GL12` (3,6,15,9,2), `SPSR_GL12` (3,6,15,9,3),
+        `ASPSR_GL12` (3,6,15,9,4), `ESR_GL12` (3,6,15,9,5),
+        `ELR_GL12` (3,6,15,9,6), `FAR_GL12` (3,6,15,9,7),
+        `AFSR1_GL1` (3,6,15,0,1), `AFSR1_GL12` (3,6,15,0,3).
+      * GXF/SPRR `_EL12`/`_EL02` aliases and SPR/hypervisor lockdown controls:
+        `GXF_ENTER_EL12` (3,6,15,15,2), `GXF_ABORT_EL12` (3,6,15,15,3),
+        `SPRR_PERM_EL12` (3,6,15,15,7), `SPRR_PERM_EL02` (3,4,15,5,2),
+        `SPR_LOCKDOWN_EL2` (3,4,15,0,5), `SPR_LOCKDOWN_EL1` (3,4,15,0,6),
+        `AHCR_EL2` (3,4,15,12,1).
       * Architectural VHE aliases and extensions: `PIRE0_EL1/2`, `PIR_EL1/2`,
         `TTBR0/1_EL2`, `MSRR TTBR0/1_EL1`, `MSRR TTBR0/1_EL2`, `TCR_EL2`,
         `TCR2_EL1/2`, `TCRALIAS_EL1`, `TCR2ALIAS_EL1`, `SCTLR_EL2`,
@@ -1433,10 +1451,17 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
         `VSTTBR_EL2`, `MSRR VSTTBR_EL2`, `VSTCR_EL2`, `S2PIR_EL2`.
       * Unpermissioned set/way data-cache invalidate-only: `DC ISW` (1,0,7,6,2),
         `DC IGSW` (1,0,7,6,4), `DC IGDSW` (1,0,7,6,6).
-    * **Non-blocking (`REPORT`, 11 rules — observed hardware-blocked or locked
-      under GXF/SPRR while GL2 is active):** `SYS_APPLE_SPRR_CONFIG`,
-      `SYS_APPLE_SPRR_KERNEL`, `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`,
-      `SCTLR_EL1`, `MAIR_EL1`, `VTTBR_EL2`, `VTCR_EL2`, `HCR_EL2`, `HCRX_EL2`.
+    * **Non-blocking (`REPORT`, 11 rules):** `SPRR_CONFIG_EL1`,
+      `SPRR_PERM_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, `SCTLR_EL1`,
+      `MAIR_EL1`, `VTTBR_EL2`, `VTCR_EL2`, `HCR_EL2`, `HCRX_EL2`.
+      **Security precondition:** leaving the EL1/EL2 translation and control
+      encodings (`TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, `SCTLR_EL1`, `MAIR_EL1`,
+      `VTTBR_EL2`, `VTCR_EL2`, `HCR_EL2`, `HCRX_EL2`, `SPRR_CONFIG_EL1`,
+      `SPRR_PERM_EL1`) as `REPORT`-only rather than `FORBID` is safe **only**
+      because of the hardware lock/block behaviour recorded in §3.1 (each of
+      these writes is hardware-blocked or locked once `SPRR_CONFIG_EL1` and
+      `GXF_CONFIG_EL1` are armed on the CPU). On any hardware lacking that
+      block, these encodings would have to move to `FORBID`.
   * **Alignment and straddling:** AArch64 A64 instructions have fixed 32-bit
     width and mandatory 4-byte PC alignment; an instruction cannot straddle a
     4-byte boundary or a 16 KiB frame boundary. Every 16 KiB frame is scanned
@@ -1456,7 +1481,7 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
     with a single `(word & 0xFFA80000) == 0xD5080000` branch on the fast path
     (skipping `NOP`/`BTI`/`PACIASP`/`DSB`/`ISB`/`MRS` and non-system
     instructions in one mask/compare; only `MSR(op0=3)`/`MSRR`/`SYS` hits
-    check the 44 `FORBID` rules). At 16 KiB per frame this touches 256 cache
+    check the 66 `FORBID` rules). At 16 KiB per frame this touches 256 cache
     lines (L1/L2 hit ~2–4 µs on Apple M4/M5 at ~3–4 GHz; ~8–12 µs cold from
     DRAM).
 
@@ -1842,6 +1867,14 @@ Every `VTCR_EL2` passed to `SET_STAGE2`, `ENTER_GUEST_CTX`, or `AT_EXEC`
      `aarch64_insn_patch_text()`, kprobes) the kernel retains its existing
      `stop_machine()` / BRK-trap quiescence protocols while the monitor
      handles the privileged write and I-cache broadcast.
+     *Concurrent-modification residual:* because A64 instructions are fixed
+     32-bit aligned words and every replacement word is scanned before it is
+     written with an atomic 32-bit store (or 64-bit store for `LITERAL64`),
+     even if another CPU executes concurrently across an unquiesced multi-word
+     patch without stopping, every intermediate instruction state observable
+     in memory consists solely of previously approved words and newly scanned
+     words — no forbidden instruction encoding can be transiently synthesized;
+     no extra cross-CPU barrier is added in the monitor.
   8. **Literal / data patching inside executable pages (`aarch64_insn_write_literal_u64`):**
      Literals inside `KERNEL_EXEC` pages (e.g. ftrace, static-call, and BPF PLT
      64-bit function pointers) are **not** exempted from scanning:

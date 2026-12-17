@@ -4988,7 +4988,7 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 	const struct gl2_pt_insn_rule *rules = gl2_pt_insn_policy_rules(&nrules);
 	size_t forbid_cnt = 0, report_cnt = 0;
 
-	assert(rules != NULL && nrules == 55U);
+	assert(rules != NULL && nrules == 77U);
 
 	/* 1. Every rule passes invariant checks and matches all 32 Rt values */
 	for (size_t i = 0; i < nrules; i++) {
@@ -5013,9 +5013,9 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 			assert(m == r);
 		}
 	}
-	assert(forbid_cnt == 44U && report_cnt == 11U);
+	assert(forbid_cnt == 66U && report_cnt == 11U);
 
-	/* 2. Exact FORBID vs REPORT split (matching Apple GL2/SPRR policy) */
+	/* 2. Exact FORBID vs REPORT split across the monitor instruction policy */
 	uint32_t sprr_user = GL2_PT_ENC_MSR(3, 6, 15, 1, 5) | 1U;
 	uint32_t sprr_umask0 = GL2_PT_ENC_MSR(3, 6, 15, 3, 0) | 2U;
 	uint32_t vbar_el1 = GL2_PT_ENC_MSR(3, 0, 12, 0, 0) | 3U;
@@ -5033,6 +5033,57 @@ static void test_insn_scanner_policy_and_approve_exec(void)
 	assert(gl2_pt_insn_match(gxf_cfg, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_APPLE_GXF_CONFIG);
 	assert(gl2_pt_insn_match(dc_isw, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_DC_ISW);
 	assert(gl2_pt_insn_match(msrr_ttbr0, GL2_PT_INSN_RULE_FORBID)->id == GL2_IR_MSRR_TTBR0_EL1);
+
+	/* 2b. GL-banked, alias, and lockdown Apple system registers: MSR forbidden, MRS allowed */
+	static const struct {
+		uint16_t id;
+		uint32_t msr;
+	} gl_forbid_cases[] = {
+		{ GL2_IR_APPLE_SP_GL12,          GL2_PT_ENC_MSR(3, 6, 15, 10, 0) },
+		{ GL2_IR_APPLE_TPIDR_GL1,        GL2_PT_ENC_MSR(3, 6, 15, 10, 1) },
+		{ GL2_IR_APPLE_SPSR_GL1,         GL2_PT_ENC_MSR(3, 6, 15, 10, 3) },
+		{ GL2_IR_APPLE_ASPSR_GL1,        GL2_PT_ENC_MSR(3, 6, 15, 10, 4) },
+		{ GL2_IR_APPLE_ESR_GL1,          GL2_PT_ENC_MSR(3, 6, 15, 10, 5) },
+		{ GL2_IR_APPLE_ELR_GL1,          GL2_PT_ENC_MSR(3, 6, 15, 10, 6) },
+		{ GL2_IR_APPLE_FAR_GL1,          GL2_PT_ENC_MSR(3, 6, 15, 10, 7) },
+		{ GL2_IR_APPLE_VBAR_GL12,        GL2_PT_ENC_MSR(3, 6, 15,  9, 2) },
+		{ GL2_IR_APPLE_SPSR_GL12,        GL2_PT_ENC_MSR(3, 6, 15,  9, 3) },
+		{ GL2_IR_APPLE_ASPSR_GL12,       GL2_PT_ENC_MSR(3, 6, 15,  9, 4) },
+		{ GL2_IR_APPLE_ESR_GL12,         GL2_PT_ENC_MSR(3, 6, 15,  9, 5) },
+		{ GL2_IR_APPLE_ELR_GL12,         GL2_PT_ENC_MSR(3, 6, 15,  9, 6) },
+		{ GL2_IR_APPLE_FAR_GL12,         GL2_PT_ENC_MSR(3, 6, 15,  9, 7) },
+		{ GL2_IR_APPLE_AFSR1_GL1,        GL2_PT_ENC_MSR(3, 6, 15,  0, 1) },
+		{ GL2_IR_APPLE_AFSR1_GL12,       GL2_PT_ENC_MSR(3, 6, 15,  0, 3) },
+		{ GL2_IR_APPLE_GXF_ENTER_EL12,   GL2_PT_ENC_MSR(3, 6, 15, 15, 2) },
+		{ GL2_IR_APPLE_GXF_ABORT_EL12,   GL2_PT_ENC_MSR(3, 6, 15, 15, 3) },
+		{ GL2_IR_APPLE_SPRR_PERM_EL12,   GL2_PT_ENC_MSR(3, 6, 15, 15, 7) },
+		{ GL2_IR_APPLE_SPRR_PERM_EL02,   GL2_PT_ENC_MSR(3, 4, 15,  5, 2) },
+		{ GL2_IR_APPLE_SPR_LOCKDOWN_EL2, GL2_PT_ENC_MSR(3, 4, 15,  0, 5) },
+		{ GL2_IR_APPLE_SPR_LOCKDOWN_EL1, GL2_PT_ENC_MSR(3, 4, 15,  0, 6) },
+		{ GL2_IR_APPLE_AHCR_EL2,         GL2_PT_ENC_MSR(3, 4, 15, 12, 1) },
+	};
+
+	for (size_t i = 0; i < sizeof(gl_forbid_cases) / sizeof(gl_forbid_cases[0]); i++) {
+		uint32_t msr_w = gl_forbid_cases[i].msr | (uint32_t)(i & 31U);
+		uint32_t mrs_w = msr_w | (1U << 21); /* L=1: MRS read form */
+		const struct gl2_pt_insn_rule *m =
+			gl2_pt_insn_match(msr_w, GL2_PT_INSN_RULE_FORBID);
+
+		assert(m != NULL && m->id == gl_forbid_cases[i].id);
+		assert(gl2_pt_insn_match(mrs_w, GL2_PT_INSN_RULE_ANY) == NULL);
+	}
+
+	/* Neighbouring allowed Apple system registers must still pass */
+	static const uint32_t apple_allowed_msrs[] = {
+		GL2_PT_ENC_MSR(3, 6, 15,  8, 3) | 1U, /* ASPSR_EL1 */
+		GL2_PT_ENC_MSR(3, 6, 15, 14, 6) | 2U, /* ACTLR_EL12 */
+		GL2_PT_ENC_MSR(3, 4, 15,  1, 4) | 3U, /* AMX_CTL_EL1 */
+		GL2_PT_ENC_MSR(3, 6, 15,  2, 5) | 4U, /* AFPCR_EL0 */
+		GL2_PT_ENC_MSR(3, 4, 15, 10, 4) | 5U, /* SIQ_CFG_EL1 */
+	};
+
+	for (size_t i = 0; i < sizeof(apple_allowed_msrs) / sizeof(apple_allowed_msrs[0]); i++)
+		assert(gl2_pt_insn_match(apple_allowed_msrs[i], GL2_PT_INSN_RULE_ANY) == NULL);
 
 	/* Hardware-blocked/locked instructions must be REPORT, not FORBID */
 	static const uint32_t report_insns[] = {

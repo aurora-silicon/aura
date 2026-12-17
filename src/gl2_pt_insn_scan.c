@@ -3,9 +3,11 @@
  * Freestanding AArch64 forbidden-instruction scanner for the GL2 page-table
  * monitor.
  *
- * Implements the combined Apple Silicon GL2/SPRR and architectural EL2 VHE
- * instruction policy table (55 rules: 44 FORBID, 11 REPORT) using pure
- * integer descriptors (zero pointers -> zero PIC relocations in the GL2 blob).
+ * Defines the monitor's executable-text instruction policy (77 rules:
+ * 66 FORBID, 11 REPORT) covering GL-banked/GXF/SPRR registers, architectural
+ * EL2 VHE translation and exception-vector controls, and set/way invalidate
+ * instructions, using pure integer descriptors (zero pointers -> zero PIC
+ * relocations in the GL2 blob).
  *
  * AArch64 A64 instructions have fixed 32-bit width and 4-byte alignment; an
  * instruction cannot straddle a 4-byte or 16 KiB frame boundary. Every 4-byte
@@ -45,16 +47,40 @@
 #define REPORT	GL2_PT_INSN_RULE_REPORT
 
 static const struct gl2_pt_insn_rule gl2_pt_policy_table[] = {
-	/* Apple SPRR and GL2/GXF control registers (op0=3, op1=6, CRn=15) */
-	GL2_IR_MSR(GL2_IR_APPLE_SPRR_CONFIG,  REPORT, 3, 6, 15,  1, 0),
-	GL2_IR_MSR(GL2_IR_APPLE_GXF_CONFIG,   FORBID, 3, 6, 15,  1, 2),
-	GL2_IR_MSR(GL2_IR_APPLE_SPRR_USER,    FORBID, 3, 6, 15,  1, 5),
-	GL2_IR_MSR(GL2_IR_APPLE_SPRR_KERNEL,  REPORT, 3, 6, 15,  1, 6),
-	GL2_IR_MSR(GL2_IR_APPLE_SPRR_UMASK0,  FORBID, 3, 6, 15,  3, 0),
-	GL2_IR_MSR(GL2_IR_APPLE_GXF_STATUS,   FORBID, 3, 6, 15,  8, 0),
-	GL2_IR_MSR(GL2_IR_APPLE_GXF_ENTER,    FORBID, 3, 6, 15,  8, 1),
-	GL2_IR_MSR(GL2_IR_APPLE_GXF_ABORT,    FORBID, 3, 6, 15,  8, 2),
-	GL2_IR_MSR(GL2_IR_APPLE_VBAR_GL1,     FORBID, 3, 6, 15, 10, 2),
+	/* SPRR, GXF, and GL-banked control registers (op0=3, op1=6/4, CRn=15) */
+	GL2_IR_MSR(GL2_IR_APPLE_SPRR_CONFIG,      REPORT, 3, 6, 15,  1, 0),
+	GL2_IR_MSR(GL2_IR_APPLE_GXF_CONFIG,       FORBID, 3, 6, 15,  1, 2),
+	GL2_IR_MSR(GL2_IR_APPLE_SPRR_USER,        FORBID, 3, 6, 15,  1, 5),
+	GL2_IR_MSR(GL2_IR_APPLE_SPRR_KERNEL,      REPORT, 3, 6, 15,  1, 6),
+	GL2_IR_MSR(GL2_IR_APPLE_SPRR_UMASK0,      FORBID, 3, 6, 15,  3, 0),
+	GL2_IR_MSR(GL2_IR_APPLE_GXF_STATUS,       FORBID, 3, 6, 15,  8, 0),
+	GL2_IR_MSR(GL2_IR_APPLE_GXF_ENTER,        FORBID, 3, 6, 15,  8, 1),
+	GL2_IR_MSR(GL2_IR_APPLE_GXF_ABORT,        FORBID, 3, 6, 15,  8, 2),
+	GL2_IR_MSR(GL2_IR_APPLE_VBAR_GL1,         FORBID, 3, 6, 15, 10, 2),
+	/* GL1/GL12-banked stack pointer and exception/fault context */
+	GL2_IR_MSR(GL2_IR_APPLE_SP_GL12,          FORBID, 3, 6, 15, 10, 0),
+	GL2_IR_MSR(GL2_IR_APPLE_TPIDR_GL1,        FORBID, 3, 6, 15, 10, 1),
+	GL2_IR_MSR(GL2_IR_APPLE_SPSR_GL1,         FORBID, 3, 6, 15, 10, 3),
+	GL2_IR_MSR(GL2_IR_APPLE_ASPSR_GL1,        FORBID, 3, 6, 15, 10, 4),
+	GL2_IR_MSR(GL2_IR_APPLE_ESR_GL1,          FORBID, 3, 6, 15, 10, 5),
+	GL2_IR_MSR(GL2_IR_APPLE_ELR_GL1,          FORBID, 3, 6, 15, 10, 6),
+	GL2_IR_MSR(GL2_IR_APPLE_FAR_GL1,          FORBID, 3, 6, 15, 10, 7),
+	GL2_IR_MSR(GL2_IR_APPLE_VBAR_GL12,        FORBID, 3, 6, 15,  9, 2),
+	GL2_IR_MSR(GL2_IR_APPLE_SPSR_GL12,        FORBID, 3, 6, 15,  9, 3),
+	GL2_IR_MSR(GL2_IR_APPLE_ASPSR_GL12,       FORBID, 3, 6, 15,  9, 4),
+	GL2_IR_MSR(GL2_IR_APPLE_ESR_GL12,         FORBID, 3, 6, 15,  9, 5),
+	GL2_IR_MSR(GL2_IR_APPLE_ELR_GL12,         FORBID, 3, 6, 15,  9, 6),
+	GL2_IR_MSR(GL2_IR_APPLE_FAR_GL12,         FORBID, 3, 6, 15,  9, 7),
+	GL2_IR_MSR(GL2_IR_APPLE_AFSR1_GL1,        FORBID, 3, 6, 15,  0, 1),
+	GL2_IR_MSR(GL2_IR_APPLE_AFSR1_GL12,       FORBID, 3, 6, 15,  0, 3),
+	/* GXF/SPRR EL12/EL02 aliases and SPR/hypervisor lockdown controls */
+	GL2_IR_MSR(GL2_IR_APPLE_GXF_ENTER_EL12,   FORBID, 3, 6, 15, 15, 2),
+	GL2_IR_MSR(GL2_IR_APPLE_GXF_ABORT_EL12,   FORBID, 3, 6, 15, 15, 3),
+	GL2_IR_MSR(GL2_IR_APPLE_SPRR_PERM_EL12,   FORBID, 3, 6, 15, 15, 7),
+	GL2_IR_MSR(GL2_IR_APPLE_SPRR_PERM_EL02,   FORBID, 3, 4, 15,  5, 2),
+	GL2_IR_MSR(GL2_IR_APPLE_SPR_LOCKDOWN_EL2, FORBID, 3, 4, 15,  0, 5),
+	GL2_IR_MSR(GL2_IR_APPLE_SPR_LOCKDOWN_EL1, FORBID, 3, 4, 15,  0, 6),
+	GL2_IR_MSR(GL2_IR_APPLE_AHCR_EL2,         FORBID, 3, 4, 15, 12, 1),
 
 	/* Stage-1 Permission Indirection registers (FEAT_S1PIE) */
 	GL2_IR_MSR(GL2_IR_PIRE0_EL1,          FORBID, 3, 0, 10,  2, 2),
