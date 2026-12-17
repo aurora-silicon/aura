@@ -1506,6 +1506,22 @@ static bool prop_in(const void *dt, int node, const char *prop, const char *list
     return false;
 }
 
+/*
+ * Stage 2 attaches to the SEP only for a kernel that can take the session over.
+ * The payload DT (shipped with the kernel series) declares this with
+ * aurora,sep-handoff-version on the SEP node. Without it, behave like b21.x and
+ * leave the SEP for the kernel's own attach: an older kernel that registers again
+ * with an enclave Stage 2 already attached cannot open the key store.
+ * The signal must not come from Stage 2 configuration: /chosen is not consulted.
+ */
+static bool payload_takes_sep_handoff(const void *dt)
+{
+    int sep = sep_node_offset(dt);
+    int len;
+    const fdt32_t *v = sep < 0 ? NULL : fdt_getprop(dt, sep, "aurora,sep-handoff-version", &len);
+    return v && len == (int)sizeof(*v) && fdt32_to_cpu(*v) >= SEP_HANDOFF_VERSION;
+}
+
 static void stage2_attach_policy(const void *dt, int chosen, bool *required, u32 *flags)
 {
     *required = fdt_getprop(dt, chosen, "aurora,sep-csr-required", NULL) != NULL;
@@ -1519,7 +1535,8 @@ static u64 stage2_region;
 void sep_csr_stage2_reserve(const void *dt)
 {
     stage2_region = 0;
-    if (stage2_warm_sep_present() && dt && fdt_path_offset(dt, "/chosen") >= 0)
+    if (stage2_warm_sep_present() && dt && fdt_path_offset(dt, "/chosen") >= 0 &&
+        payload_takes_sep_handoff(dt))
         stage2_region = top_of_memory_alloc(SEP_HANDOFF_TOTAL_SIZE);
 }
 #endif
@@ -1543,6 +1560,10 @@ int sep_csr_stage2_finish(void *dt)
     bool required;
     u32 flags;
     stage2_attach_policy(dt, chosen, &required, &flags);
+    if (!payload_takes_sep_handoff(dt)) {
+        printf("SEP CSR: payload DT has no SEP handoff support; SEP left to the kernel\n");
+        return required ? -1 : 0;
+    }
     if (g_csr_log.record_failed) {
         printf("SEP CSR: incomplete log\n");
         return -1;
