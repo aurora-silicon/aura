@@ -218,7 +218,7 @@ static const u64 sha384_iv[8] = {
     0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL,
 };
 
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
 SEP_CSR_EXPORT void sep_sha384_init(struct sep_sha384_ctx *ctx)
 {
     memcpy(ctx->h, sha384_iv, sizeof(sha384_iv));
@@ -317,7 +317,7 @@ static struct sep_csr_log g_csr_log;
 static bool g_csr_log_inited;
 #endif
 
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
 static bool valid_component_label(const char *s, size_t *out_len)
 {
     if (!s || !s[0])
@@ -338,9 +338,7 @@ static bool valid_slot_flags(u32 flags)
 {
     return flags == SEP_CSR_FLAG_NONE || flags == SEP_CSR_FLAG_RACHET_LOCK;
 }
-#endif
 
-#ifdef SEP_CSR_HOST
 SEP_CSR_EXPORT void sep_csr_log_init(struct sep_csr_log *log)
 {
     if (!log)
@@ -405,7 +403,7 @@ SEP_CSR_EXPORT int sep_csr_record_digest_to(struct sep_csr_log *log, u32 event_t
                                             const u8 component_sha384[SEP_CSR_DIGEST_LEN])
 {
     size_t comp_len;
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
     if (!log || log->record_failed || !component_sha384 || log->finalized ||
         log->count >= AURORA_MBL_MAX_ENTRIES || data_len > UINT32_MAX ||
         !valid_component_label(component, &comp_len))
@@ -452,7 +450,7 @@ SEP_CSR_EXPORT int sep_csr_record_to(struct sep_csr_log *log, u32 event_type, u3
 SEP_CSR_EXPORT int sep_csr_finalize_log(struct sep_csr_log *log, u32 slot_flags, void *out_buf,
                                         size_t out_cap, size_t *out_len)
 {
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
     if (!log || log->record_failed || log->count == 0 || log->count > AURORA_MBL_MAX_ENTRIES ||
         !valid_slot_flags(slot_flags))
         return -1;
@@ -819,8 +817,8 @@ static bool has_discovered_ep(const struct sep_csr_handoff *h, u8 ep_id)
     return memchr(h->discovered_endpoints, ep_id, h->discovered_endpoint_count) != NULL;
 }
 
-static int handle_async_msg(const struct sep_csr_transport *tp, struct sep_csr_handoff *h, u64 msg0,
-                            u32 msg1)
+SEP_CSR_EXPORT int sep_csr_handle_async_msg(const struct sep_csr_transport *tp,
+                                            struct sep_csr_handoff *h, u64 msg0, u32 msg1)
 {
     u8 ep = (u8)msg0;
     u8 ty = (u8)(msg0 >> 16);
@@ -844,8 +842,8 @@ static int handle_async_msg(const struct sep_csr_transport *tp, struct sep_csr_h
     return 0;
 }
 
-static int wait_for_endpoint(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
-                             u8 endpoint, u32 timeout_us)
+SEP_CSR_EXPORT int sep_csr_wait_endpoint(const struct sep_csr_transport *tp,
+                                         struct sep_csr_handoff *h, u8 endpoint, u32 timeout_us)
 {
     u64 start = TP_NOW_US(tp);
     for (unsigned int i = 0; i < 256; i++) {
@@ -855,7 +853,7 @@ static int wait_for_endpoint(const struct sep_csr_transport *tp, struct sep_csr_
         u64 msg0;
         u32 msg1;
         if (elapsed >= timeout_us || TP_RECV(tp, &msg0, &msg1, timeout_us - elapsed) ||
-            handle_async_msg(tp, h, msg0, msg1))
+            sep_csr_handle_async_msg(tp, h, msg0, msg1))
             return -1;
     }
     return -1;
@@ -909,7 +907,7 @@ SEP_CSR_EXPORT int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct 
             return -1;
         /* Other endpoints are handled as Linux does (discovery is kept, the rest ignored). */
         if ((u8)msg0 != SEP_CSR_EP_BOOT) {
-            if (handle_async_msg(tp, h, msg0, msg1))
+            if (sep_csr_handle_async_msg(tp, h, msg0, msg1))
                 return -1;
             continue;
         }
@@ -953,7 +951,7 @@ SEP_CSR_EXPORT int sep_csr_register_shmem(const struct sep_csr_transport *tp,
         /* The cold handshake hands over the table itself; discovery starts after it. */
         if (sep_csr_cold_boot(tp, h))
             return -1;
-        return wait_for_endpoint(tp, h, SEP_CSR_EP_XARM, h->cold_timeout_us);
+        return sep_csr_wait_endpoint(tp, h, SEP_CSR_EP_XARM, h->cold_timeout_us);
     }
 
     u64 reg = sep_csr_encode_shmem_reg(h->shmem_iova, h->shmem_size);
@@ -961,14 +959,14 @@ SEP_CSR_EXPORT int sep_csr_register_shmem(const struct sep_csr_transport *tp,
         return -1;
     h->flags |= SEP_HANDOFF_FLAG_SHMEM_LIVE;
 
-    return wait_for_endpoint(tp, h, SEP_CSR_EP_XARM, settle_timeout_us);
+    return sep_csr_wait_endpoint(tp, h, SEP_CSR_EP_XARM, settle_timeout_us);
 }
 
 static int send_control_op(const struct sep_csr_transport *tp, struct sep_csr_handoff *h, u8 ty,
                            u8 param, u32 data, u8 *tag_counter)
 {
     u8 tag = (*tag_counter)++;
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
     if (tag == 0 || tag >= 0x7fu) {
         tag = 1u;
         *tag_counter = 2u;
@@ -990,7 +988,7 @@ static int send_control_op(const struct sep_csr_transport *tp, struct sep_csr_ha
         u8 rty = (u8)((r0 >> 16) & 0xffu);
         if (rep == SEP_CSR_EP_CONTROL && rty == 0x01u && rtag == tag)
             return 0;
-        if (handle_async_msg(tp, h, r0, r1))
+        if (sep_csr_handle_async_msg(tp, h, r0, r1))
             return -1;
     }
     return -1;
@@ -1066,7 +1064,7 @@ SEP_CSR_EXPORT int sep_csr_send_sealed_hash(const struct sep_csr_transport *tp,
             return -1;
         u8 rep = (u8)(r0 & 0xffu);
         if (rep != SEP_CSR_EP_SKS) {
-            if (handle_async_msg(tp, h, r0, r1))
+            if (sep_csr_handle_async_msg(tp, h, r0, r1))
                 return -1;
             continue;
         }
@@ -1094,7 +1092,7 @@ SEP_CSR_EXPORT int sep_csr_ratchet_and_lock(const struct sep_csr_transport *tp,
                                             const struct sep_csr_log *log, void *sks_in_buf,
                                             void *sks_out_buf, u32 target_flags)
 {
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
     if (!tp || !h || !log || log->record_failed || !log->finalized || log->count == 0 ||
         log->count > AURORA_MBL_MAX_ENTRIES || !valid_slot_flags(target_flags) ||
         target_flags != log->slot_flags)
@@ -1150,7 +1148,7 @@ SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
         return -1;
     h->flags |= SEP_HANDOFF_FLAG_XARM_OOL_LIVE;
     /* Like Linux, answer the protected-data query only once the SEP can read our replies. */
-    if (TP_XARM_READY(tp, h) || wait_for_endpoint(tp, h, SEP_CSR_EP_SKS, 5000000) ||
+    if (TP_XARM_READY(tp, h) || sep_csr_wait_endpoint(tp, h, SEP_CSR_EP_SKS, 5000000) ||
         sep_csr_register_ool(tp, h, SEP_CSR_EP_SKS, h->sks_in_iova, h->sks_size, h->sks_out_iova,
                              SEP_HANDOFF_SKS_OUT_DECLARED, &tag))
         return -1;
@@ -1586,9 +1584,9 @@ SEP_CSR_EXPORT int sep_csr_os_identity_file(const void *data, size_t size, u8 uu
     return 0;
 }
 
-/* ---- Stage 2 bare-metal runtime attach & handoff ---- */
+/* ---- Stage 2 & Windows bare-metal runtime attach & handoff ---- */
 
-#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
+#if (defined(ESP_STAGE2) || defined(AURA_WINDOWS)) && !defined(SEP_CSR_HOST)
 
 static int asc_tp_send(void *ctx, u64 msg0, u32 msg1)
 {
@@ -1607,6 +1605,10 @@ static int asc_tp_recv(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us)
     *msg1 = msg.msg1;
     return 0;
 }
+
+#endif
+
+#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
 
 static bool is_m1_sep(void)
 {

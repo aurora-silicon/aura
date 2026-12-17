@@ -220,14 +220,14 @@ struct sep_csr_transport {
     void (*dma_from_dev)(void *ctx, void *addr, size_t len);
 };
 
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
 #define SEP_CSR_EXPORT
 #else
 #define SEP_CSR_EXPORT static
 #endif
 
 /* Standalone SHA-384 primitives */
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
 void sep_sha384_init(struct sep_sha384_ctx *ctx);
 void sep_sha384_update(struct sep_sha384_ctx *ctx, const void *data, size_t len);
 void sep_sha384_final(struct sep_sha384_ctx *ctx, u8 out[SEP_CSR_DIGEST_LEN]);
@@ -243,9 +243,11 @@ int sep_csr_record_digest_to(struct sep_csr_log *log, u32 event_type, u32 verdic
                              const u8 component_sha384[SEP_CSR_DIGEST_LEN]);
 int sep_csr_finalize_log(struct sep_csr_log *log, u32 slot_flags, void *out_buf, size_t out_cap,
                          size_t *out_len);
+#ifdef SEP_CSR_HOST
 void sep_csr_reset(void);
 u32 sep_csr_count(void);
 const struct sep_csr_log *sep_csr_get_log(void);
+#endif
 
 /* Exact SKS sealed_hashes_set (EP 0x12, op 0x1a / sub_op 0x12) wire encoders & parser */
 int sep_csr_build_der(const u8 uuid[SEP_CSR_SLOT_UUID_LEN], u32 flags, const u8 *digest,
@@ -260,6 +262,10 @@ int sep_csr_parse_sks_response(const u8 *resp, size_t resp_len, s32 *sks_status)
 int sep_csr_build_shmem(void *buf, size_t capacity, const char first_fourcc[4], const void *opla,
                         size_t opla_len, const void *ipis, size_t ipis_len);
 u64 sep_csr_encode_shmem_reg(u64 iova, u32 size);
+int sep_csr_handle_async_msg(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
+                             u64 msg0, u32 msg1);
+int sep_csr_wait_endpoint(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
+                          u8 endpoint, u32 timeout_us);
 int sep_csr_register_shmem(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                            u32 settle_timeout_us);
 int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct sep_csr_handoff *h);

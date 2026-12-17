@@ -73,7 +73,7 @@ struct sep_xarm_nvme_ops {
 };
 
 int sep_xarm_parse_uuid(const char *text, int len, u8 out[16]);
-#ifdef SEP_CSR_HOST
+#if defined(SEP_CSR_HOST) || defined(AURA_WINDOWS)
 int sep_xarm_load(sep_xarm_read_fn read_blocks, void *read_ctx, struct sep_xarm_store *store);
 #endif
 void sep_xarm_free(struct sep_xarm_store *store);
@@ -83,7 +83,7 @@ int sep_xarm_release_query(const struct sep_csr_transport *tp, const struct sep_
 int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_running,
                                 u64 *retained_hi, struct sep_xarm_store *store);
 
-#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
+#if (defined(ESP_STAGE2) || defined(AURA_WINDOWS)) && !defined(SEP_CSR_HOST)
 int sep_xarm_load_nvme(struct sep_xarm_store *store, void (*while_up)(void *arg), void *arg);
 u64 sep_xarm_nvme_retained_hi(void);
 #endif

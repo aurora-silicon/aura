@@ -741,7 +741,7 @@ int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_
     return ret;
 }
 
-#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
+#if (defined(ESP_STAGE2) || defined(AURA_WINDOWS)) && !defined(SEP_CSR_HOST)
 static u64 sep_xarm_retained_hi;
 
 static u64 sep_xarm_heap_high_water(void)

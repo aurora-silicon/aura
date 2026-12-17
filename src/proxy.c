@@ -43,6 +43,7 @@
 
 #ifdef AURA_WINDOWS
 #include "hv/windows/hv_ahci_nvme.h"
+#include "hv/windows/hv_secboot.h"
 #include "hv/windows/hv_xfer.h"
 #include "hv/windows/windows_n1.h"
 #endif
@@ -977,6 +978,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
              * from the proxy heap, which the guest's memory map never covers;
              * hv_map_xfer() refuses anything it would have to replace. */
             reply->retval = hv_map_xfer(request->args[0], request->args[1], request->args[2]);
+            break;
+        case P_HV_WINDOWS_SECBOOT_PREPARE:
+            reply->retval = hv_windows_secboot_proxy_prepare(request->args[0], request->args[1],
+                                                             request->args[2], request->args[3]);
             break;
 #endif
 

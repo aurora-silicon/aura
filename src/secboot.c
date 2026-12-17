@@ -17,7 +17,7 @@
 
 #include "secboot.h"
 #include "adt.h"
-#ifdef ESP_STAGE2
+#if defined(ESP_STAGE2) || defined(AURA_WINDOWS)
 #include "sep_csr.h"
 #endif
 #include "string.h"
@@ -290,6 +290,12 @@ static enum secboot_verdict check_record(const u8 *record, size_t record_size, c
 
 /* An earlier stage enforced: it would not have started this one otherwise. */
 static bool chain_enforces;
+#ifdef AURA_WINDOWS
+static u8 win_s1_flavour;
+static bool win_s1_flavour_seen;
+static bool win_prev_seen;
+static bool win_prev_verified = true;
+#endif
 
 /*
  * Whether this stage refuses what is not verified: its own policy, or the policy of the stage
@@ -430,7 +436,21 @@ u8 *secboot_payload_next(u8 *p)
 
 void secboot_note_chosen(const char *line)
 {
-    /* chosen.aurora,measure-N=stage;policy;... */
+#ifdef AURA_WINDOWS
+    static const char flav_prefix[] = "chosen.aurora,stage1-flavour=";
+    if (!strncmp(line, flav_prefix, sizeof(flav_prefix) - 1)) {
+        const char *val = line + sizeof(flav_prefix) - 1;
+        if (!strcmp(val, "secure")) {
+            win_s1_flavour = 1u;
+            win_s1_flavour_seen = true;
+        } else if (!strcmp(val, "dev")) {
+            win_s1_flavour = 0u;
+            win_s1_flavour_seen = true;
+        }
+        return;
+    }
+#endif
+    /* chosen.aurora,measure-N=stage;policy;component;verdict;... */
     static const char prefix[] = "chosen.aurora,measure-";
     if (strncmp(line, prefix, sizeof(prefix) - 1))
         return;
@@ -441,6 +461,17 @@ void secboot_note_chosen(const char *line)
             printf("secboot: an earlier stage enforced; so does this one\n");
         chain_enforces = true;
     }
+#ifdef AURA_WINDOWS
+    win_prev_seen = true;
+    if (!f || strncmp(f + 1, "enforce;", 8)) {
+        win_prev_verified = false;
+    } else {
+        const char *comp = strchr(f + 1, ';');
+        const char *verd = comp ? strchr(comp + 1, ';') : NULL;
+        if (!verd || strncmp(verd + 1, "verified;", 9))
+            win_prev_verified = false;
+    }
+#endif
 }
 
 #ifndef SECBOOT_SECURE_FLAVOUR
@@ -537,6 +568,79 @@ int secboot_check_chainload(void *image, size_t *size, char **vars, size_t *var_
 #endif
     return 0;
 }
+
+#ifdef AURA_WINDOWS
+int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict *out_verdict)
+{
+    if (!image || !size || !*size)
+        return -1;
+    u8 *img = image;
+    size_t covered = *size;
+    struct measurement *m = add("u-boot", SECBOOT_UNSIGNED);
+    if (!m)
+        return -1;
+
+    if (*size >= 16 && !memcmp(img + *size - 8, TRAILER_MAGIC, 8)) {
+        u64 off;
+        memcpy(&off, img + *size - 16, 8);
+        if (off > 0 && off < *size - 16 && !memcmp(img + off, SIG_TAG, SIG_TAG_LEN)) {
+            covered = (size_t)off;
+#ifdef SECBOOT_CHECKS
+            m->verdict = check_record(img + off, *size - 16 - off, img, covered, SIG_FORM_IMAGE, m);
+#else
+            m->verdict = SECBOOT_MEASURED;
+#endif
+        } else {
+            m->verdict = SECBOOT_BAD_FORMAT;
+        }
+    }
+    if (m->verdict == SECBOOT_UNSIGNED || m->verdict == SECBOOT_MEASURED ||
+        m->verdict == SECBOOT_BAD_FORMAT)
+        aura_sha256(img, covered, m->sha256);
+
+    int ret = settle(m, "Windows Mu image");
+    if (out_verdict)
+        *out_verdict = m->verdict;
+    if (ret)
+        return ret;
+    *size = covered;
+
+    if (sep_csr_record(AURORA_MBL_EVENT_UBOOT, (u32)m->verdict, "u-boot", img, covered)) {
+        sep_csr_record_failed();
+        all_verified = false;
+        if (refuses_unverified())
+            return -1;
+    }
+    return 0;
+}
+
+void secboot_get_windows_summary(u8 *policy, u8 *state, u8 *s1_flav, u8 *s2_flav, bool *enforcing)
+{
+    bool enf = refuses_unverified();
+    u8 pol;
+#ifdef SECBOOT_CHECKS
+    pol = enf ? 2u : 1u;
+#else
+    pol = enf ? 2u : 0u;
+#endif
+    bool mine = all_verified && any_verified && enf;
+    bool prev_ok = win_prev_seen && win_prev_verified;
+    u8 st = (mine && prev_ok) ? 2u : mine ? 1u : 0u;
+    u8 own_flav = !strcmp(flavour_name, "secure") ? 1u : 0u;
+    u8 s1 = win_s1_flavour_seen ? win_s1_flavour : own_flav;
+
+    if (policy)
+        *policy = pol;
+    if (state)
+        *state = st;
+    if (s1_flav)
+        *s1_flav = s1;
+    if (s2_flav)
+        *s2_flav = own_flav;
+    if (enforcing)
+        *enforcing = enf;
+}
+#endif
 
 /* iBoot's account of the boot policy, copied as is (names prefixed apple,). */
 static const char *const adt_chosen_props[] = {

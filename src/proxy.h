@@ -208,6 +208,7 @@ typedef enum {
     /* Windows-only bulk host<->guest channel (src/hv/windows/hv_xfer.c); same
      * opcode as m1n1's j813 tree. Keep in sync with proxyclient/aura/proxy.py. */
     P_HV_MAP_XFER = 0x1700,
+    P_HV_WINDOWS_SECBOOT_PREPARE = 0x1701,
 } ProxyOp;
 
 /* D5: P_REBOOT args[0] that resets even after an unconfirmed NVMe close ("FORCE"). */

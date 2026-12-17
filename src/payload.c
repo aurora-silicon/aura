@@ -13,6 +13,7 @@
 #include "heapblock.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_secboot.h"
 #endif
 #include "nvme.h"
 #include "secboot.h"
@@ -797,6 +798,8 @@ int payload_run(void)
     if (winmu_spec) {
         void *mu_img = NULL;
         size_t mu_size = 0;
+        size_t mu_alloc_size = 0;
+        enum secboot_verdict mu_verdict = SECBOOT_UNSIGNED;
         next_stage.entry = NULL;
         printf("Payload: winmu=%s\n", winmu_spec);
         if (!nvme_init()) {
@@ -808,19 +811,82 @@ int payload_run(void)
             nvme_shutdown();
             return -1;
         }
-        /* ESP files carry no signature: enforce the same verified-handoff policy as boot=. */
-        if (!secboot_allow_unverified("an ESP winmu= image")) {
-            rust_free_image(mu_img, mu_size);
+        mu_alloc_size = mu_size;
+        if (secboot_check_windows_image(mu_img, &mu_size, &mu_verdict)) {
+            rust_free_image(mu_img, mu_alloc_size);
             nvme_shutdown();
             return -1;
         }
-        secboot_measure("esp-winmu", mu_img, mu_size, SECBOOT_UNSIGNED);
+        hv_windows_secboot_set_mu_verdict((u32)mu_verdict);
+
+        /*
+         * While NVMe is still up, pre-stage the highest-generation valid A/B authenticated
+         * UEFI variable store (\EFI\Aurora\authvars_{a,b}.bin) from the same ESP.
+         */
+        const char *semi = strchr(winmu_spec, ';');
+        if (semi && semi > winmu_spec && (size_t)(semi - winmu_spec) < 48) {
+            static const char *const slot_paths[2] = {
+                "EFI/Aurora/authvars_a.bin",
+                "EFI/Aurora/authvars_b.bin",
+            };
+            size_t uuid_len = (size_t)(semi - winmu_spec);
+            void *best_img = NULL;
+            size_t best_alloc_size = 0;
+            u64 best_gen = 0;
+            bool have_best = false;
+
+            for (int slot = 0; slot < 2; slot++) {
+                char av_spec[96];
+                if (snprintf(av_spec, sizeof(av_spec), "%.*s;%s", (int)uuid_len, winmu_spec,
+                             slot_paths[slot]) >= (int)sizeof(av_spec))
+                    continue;
+                void *av_img = NULL;
+                size_t av_size = 0;
+                if (rust_load_image(av_spec, &av_img, &av_size, NULL, NULL, 0) || !av_img)
+                    continue;
+                if (av_size == sizeof(struct aura_authvars_header) + AURA_AUTHVARS_STORE_SIZE) {
+                    struct aura_authvars_header hdr;
+                    memcpy(&hdr, av_img, sizeof(hdr));
+                    u32 hcrc =
+                        tinf_crc32(&hdr, offsetof(struct aura_authvars_header, header_crc32));
+                    const u8 *payload_bytes = (const u8 *)av_img + sizeof(hdr);
+                    u32 pcrc = tinf_crc32(payload_bytes, AURA_AUTHVARS_STORE_SIZE);
+                    if (hdr.magic == AURA_AUTHVARS_MAGIC && hdr.version == AURA_AUTHVARS_VERSION &&
+                        hdr.store_size == AURA_AUTHVARS_STORE_SIZE && hdr.header_crc32 == hcrc &&
+                        hdr.payload_crc32 == pcrc) {
+                        printf("Payload: authvars slot %c valid (gen=%lu)\n",
+                               slot == 0 ? 'a' : 'b', (unsigned long)hdr.generation);
+                        if (!have_best || hdr.generation > best_gen) {
+                            if (best_img)
+                                rust_free_image(best_img, best_alloc_size);
+                            best_img = av_img;
+                            best_alloc_size = av_size;
+                            best_gen = hdr.generation;
+                            have_best = true;
+                            av_img = NULL;
+                        }
+                    } else {
+                        printf("Payload: authvars slot %c invalid (magic=0x%x ver=%u size=0x%x)\n",
+                               slot == 0 ? 'a' : 'b', hdr.magic, hdr.version, hdr.store_size);
+                    }
+                }
+                if (av_img)
+                    rust_free_image(av_img, av_size);
+            }
+            if (have_best) {
+                hv_windows_secboot_set_nvstore((const u8 *)best_img +
+                                                   sizeof(struct aura_authvars_header),
+                                               AURA_AUTHVARS_STORE_SIZE, (u32)best_gen);
+                rust_free_image(best_img, best_alloc_size);
+            }
+        }
+
         if (!nvme_shutdown()) {
-            rust_free_image(mu_img, mu_size);
+            rust_free_image(mu_img, mu_alloc_size);
             return -1;
         }
         hv_boot_windows_mu_standalone(mu_img, mu_size);
-        rust_free_image(mu_img, mu_size);
+        rust_free_image(mu_img, mu_alloc_size);
         return -1;
     }
 #endif
