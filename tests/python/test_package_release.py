@@ -26,6 +26,7 @@ def build(tmp_path, monkeypatch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(name)
     (root / "build/build_tag.h").write_text('#define BUILD_TAG "fixture"\n')
+    (root / "build/aura.bin").write_bytes(b"image\0##aura_ver##fixture\0tail")
 
     def identify(command, **kwargs):
         if command[:2] == ["git", "status"]:
@@ -75,7 +76,7 @@ def test_failed_repack_preserves_published_assets(build, monkeypatch, failure):
     package("stage1")
     package("stage2")
     before = {path.name: path.read_bytes() for path in output.iterdir()}
-    (output.parent / "source/build/aura.bin").write_bytes(b"changed build image")
+    (output.parent / "source/build/aura.bin").write_bytes(b"changed build image\0##aura_ver##fixture\0")
     write = zipfile.ZipFile.write
     read_bytes = package_release.Path.read_bytes
 
@@ -100,3 +101,12 @@ def test_failed_repack_preserves_published_assets(build, monkeypatch, failure):
     assert {path.name: path.read_bytes() for path in output.iterdir()} == before
     package("stage2")
     assert set(path.name for path in output.iterdir()) == before.keys()
+
+
+@pytest.mark.parametrize("image", [b"no marker", b"##aura_ver##fixture-2\0", b"##aura_ver##1.0.0b21\0"])
+def test_image_must_report_the_requested_version(build, image):
+    output, package = build
+    (output.parent / "source/build/aura.bin").write_bytes(image)
+    with pytest.raises(SystemExit, match="does not report the requested release version"):
+        package("stage2")
+    assert not output.exists() or not list(output.glob("*.zip"))
