@@ -17,7 +17,9 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#ifndef NO_DISPLAY
 #include "dcp/atc_phy.h"
+#endif
 #include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
