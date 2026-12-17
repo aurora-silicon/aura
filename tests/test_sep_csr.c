@@ -1416,6 +1416,11 @@ static void test_cold_sep_boot(void)
           "cold: no declared window gives a 32-bit window at 16 KiB, firmware after the buffers");
     check(sep_csr_cold_fw_iova(dt, (1ULL << 32) - 0x10000, &iova),
           "cold: a firmware image that would cross 4 GiB without a declared window is refused");
+    /* The M1 (t8103) SEP DART is first-generation too. */
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t8103-dart"));
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_NO_WINDOW_IOVA_BASE && !wo,
+          "cold: a t8103 DART with no declared window gets the 32-bit window too");
     sep = fdt_path_offset(dt, SEP_PATH);
     fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
 
