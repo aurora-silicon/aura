@@ -11,6 +11,7 @@
 #include "hv.h"
 #include "hv_exc_internal.h"
 #include "hv_platform.h"
+#include "mcc.h"
 #include "soc.h"
 #include "utils.h"
 
@@ -146,6 +147,8 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .chip_id = T6030,
         .name = "T6030",
         .sleep_arch = HV_SLEEP_ARCH_CYC_DEEP_EL1,
+        .cluster_pwrgate_addrs = {0x350724000ULL, 0x350724060ULL},
+        .cluster_pwrgate_count = 2,
         .slc_mode = HV_SLC_RETAINED_MCAST,
         .slc_base = 0x220000000ULL,
         .slc_amcc_stride = 0x2000000ULL,
@@ -165,6 +168,8 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .chip_id = T6031,
         .name = "T6031",
         .sleep_arch = HV_SLEEP_ARCH_CYC_DEEP_EL1,
+        .cluster_pwrgate_addrs = {0x292828000ULL, 0x292828040ULL},
+        .cluster_pwrgate_count = 2,
         .slc_mode = HV_SLC_RETAINED_MCAST,
         .slc_base = 0x220000000ULL,
         .slc_amcc_stride = 0x2000000ULL,
@@ -316,6 +321,7 @@ static u32 hv_sleep_cpm_saved[HV_SLEEP_MAX_CPM_GATES];
 static u32 hv_sleep_aon_auto_mask;
 static u32 hv_sleep_aon_auto_saved[HV_SLEEP_MAX_S2IDLE_WORDS];
 static bool hv_sleep_slc_was_off;
+static u64 hv_sleep_slc_diag;
 static u32 hv_sleep_slc_saved_ways;
 static u32 hv_sleep_slc_saved_alloc_dis[HV_SLEEP_SLC_MAX_PLANES];
 static u32 hv_sleep_prepare_entries;
@@ -335,6 +341,7 @@ static void hv_sleep_reset_for_test(void)
     hv_sleep_aon_auto_mask = 0;
     memset(hv_sleep_aon_auto_saved, 0, sizeof(hv_sleep_aon_auto_saved));
     hv_sleep_slc_was_off = false;
+    hv_sleep_slc_diag = 0;
     hv_sleep_slc_saved_ways = 0;
     memset(hv_sleep_slc_saved_alloc_dis, 0, sizeof(hv_sleep_slc_saved_alloc_dis));
     hv_sleep_prepare_entries = 0;
@@ -432,7 +439,7 @@ void hv_sleep_init(void)
 {
     const struct hv_sleep_soc_desc *desc = hv_sleep_soc_desc_lookup(chip_id);
 
-    if (!desc || desc->chip_id != chip_id || !desc->cluster_pwrgate_count)
+    if (!desc || desc->chip_id != chip_id)
         return;
 
     bool applied = false;
@@ -455,6 +462,21 @@ void hv_sleep_init(void)
 
     if (applied)
         __atomic_store_n(&hv_sleep_cluster_pwrgate_applied, true, __ATOMIC_RELEASE);
+
+    /*
+     * On M3/M4 retained-multicast SLC SoCs (T8122, T6030, T6031, T8132), iBoot
+     * leaves the AMCC SLC planes disabled at handoff. Enable the cache before
+     * secondary CPUs enter the guest (matching Linux kboot) so Windows gets SLC
+     * performance and standby can cleanly power-cycle all planes.
+     */
+    if (desc->slc_mode == HV_SLC_RETAINED_MCAST) {
+        int rc = mcc_enable_cache();
+#ifndef HV_SLEEP_HOST_TEST
+        printf("HV sleep: %s SLC boot enable rc=%d\n", desc->name, rc);
+#else
+        UNUSED(rc);
+#endif
+    }
 }
 
 static void hv_sleep_slc_ways_off_locked(const struct hv_sleep_soc_desc *desc)
@@ -464,8 +486,10 @@ static void hv_sleep_slc_ways_off_locked(const struct hv_sleep_soc_desc *desc)
         return;
 
     u32 ways = read32(desc->slc_base + HV_MCC_CACHE_WAYS) & HV_MCC_CACHE_WAYS_MASK;
-    if (ways == 0)
+    if (ways == 0) {
+        hv_sleep_slc_diag = 0x100000000ULL | read32(desc->slc_base + HV_MCC_CACHE_WAYS);
         return;
+    }
 
     for (u32 p = 0; p < nr_planes; p++) {
         u64 pbase = desc->slc_base + (u64)p * desc->slc_plane_stride;
@@ -483,6 +507,8 @@ static void hv_sleep_slc_ways_off_locked(const struct hv_sleep_soc_desc *desc)
         u64 pbase = desc->slc_base + (u64)p * desc->slc_plane_stride;
         if (!hv_sleep_poll_u32_eq(pbase + HV_MCC_CACHE_FLUSH, HV_MCC_CACHE_FLUSH_BUSY, 0,
                                   HV_SLEEP_SLC_TIMEOUT_US)) {
+            hv_sleep_slc_diag =
+                0x8100000000000000ULL | ((u64)p << 32) | read32(pbase + HV_MCC_CACHE_FLUSH);
             for (u32 r = 0; r < nr_planes; r++) {
                 u64 rbase = desc->slc_base + (u64)r * desc->slc_plane_stride;
                 write32(rbase + HV_MCC_ALLOC_DISABLE, hv_sleep_slc_saved_alloc_dis[r]);
@@ -501,6 +527,8 @@ static void hv_sleep_slc_ways_off_locked(const struct hv_sleep_soc_desc *desc)
     for (u32 p = 0; p < nr_planes; p++) {
         u64 pbase = desc->slc_base + (u64)p * desc->slc_plane_stride;
         if (!hv_sleep_poll_ways_power(pbase + HV_MCC_CACHE_POWER, 0, HV_SLEEP_SLC_TIMEOUT_US)) {
+            hv_sleep_slc_diag =
+                0x8200000000000000ULL | ((u64)p << 32) | read32(pbase + HV_MCC_CACHE_POWER);
             for (u32 r = 0; r < nr_planes; r++) {
                 u64 rbase = desc->slc_base + (u64)r * desc->slc_plane_stride;
                 write32(rbase + HV_MCC_CACHE_WAYS, ways);
@@ -555,15 +583,16 @@ static void hv_sleep_slc_mcast_off_locked(const struct hv_sleep_soc_desc *desc)
     if (!desc->slc_base || !desc->slc_amcc_count || !desc->slc_planes_per_amcc)
         return;
 
-    /* Verify plane 0 and all planes are ON before issuing multicast disable. */
+    /* Verify all planes report ON status before issuing multicast disable. */
     for (u8 a = 0; a < desc->slc_amcc_count; a++) {
         u64 amcc = desc->slc_base + (u64)a * desc->slc_amcc_stride;
         for (u8 p = 0; p < desc->slc_planes_per_amcc; p++) {
             u64 pl = amcc + (u64)p * desc->slc_plane_stride;
-            u32 ctrl = read32(pl + HV_MCC_RET_CTRL);
             u32 status = read32(pl + HV_MCC_RET_STATUS);
-            if (ctrl != 1U || (status & HV_MCC_RET_STATUS_MASK) != desc->slc_status_on)
+            if ((status & HV_MCC_RET_STATUS_MASK) != desc->slc_status_on) {
+                hv_sleep_slc_diag = ((u64)read32(pl + HV_MCC_RET_CTRL) << 32) | status;
                 return;
+            }
         }
     }
 
@@ -578,6 +607,8 @@ static void hv_sleep_slc_mcast_off_locked(const struct hv_sleep_soc_desc *desc)
         for (u8 p = 0; p < desc->slc_planes_per_amcc; p++) {
             u64 pl = amcc + (u64)p * desc->slc_plane_stride;
             if (!hv_sleep_poll_u32_eq(pl + HV_MCC_RET_STATUS, ~0U, 0, HV_SLEEP_SLC_TIMEOUT_US)) {
+                hv_sleep_slc_diag = 0x8000000000000000ULL | ((u64)a << 40) | ((u64)p << 32) |
+                                    read32(pl + HV_MCC_RET_STATUS);
                 for (u8 ra = 0; ra < desc->slc_amcc_count; ra++) {
                     u64 ramcc = desc->slc_base + (u64)ra * desc->slc_amcc_stride;
                     write32(ramcc + HV_MCC_RET_MCAST_CTRL, 1);
@@ -874,14 +905,29 @@ static u64 hv_sleep_prepare(void)
     }
 
     hv_sleep_slc_was_off = false;
+    hv_sleep_slc_diag = 0;
     if (desc->slc_mode == HV_SLC_WAYS_OFF)
         hv_sleep_slc_ways_off_locked(desc);
     else if (desc->slc_mode == HV_SLC_RETAINED_MCAST)
         hv_sleep_slc_mcast_off_locked(desc);
 
-    __atomic_add_fetch(&hv_sleep_prepare_entries, 1, __ATOMIC_RELAXED);
+    u32 prep_n = __atomic_add_fetch(&hv_sleep_prepare_entries, 1, __ATOMIC_RELAXED);
+    u32 cpm_mask = hv_sleep_cpm_set_mask;
+    u32 aon_mask = hv_sleep_aon_auto_mask;
+    bool slc_off = hv_sleep_slc_was_off;
+    u64 slc_diag = hv_sleep_slc_diag;
     __atomic_store_n(&hv_sleep_prepared, true, __ATOMIC_RELEASE);
     spin_unlock(&hv_sleep_lock);
+#ifndef HV_SLEEP_HOST_TEST
+    printf("HV sleep: %s prepare #%u (cpm=0x%x aon=0x%x slc_off=%u diag=0x%lx)\n", desc->name,
+           prep_n, cpm_mask, aon_mask, slc_off ? 1U : 0U, slc_diag);
+#else
+    UNUSED(prep_n);
+    UNUSED(cpm_mask);
+    UNUSED(aon_mask);
+    UNUSED(slc_off);
+    UNUSED(slc_diag);
+#endif
     return 1;
 }
 
@@ -960,7 +1006,20 @@ static u64 hv_sleep_resume(void)
     __atomic_store_n(&hv_sleep_cpm_active, false, __ATOMIC_RELEASE);
 
     hv_standby_pacing_exit(HV_STANDBY_CLIENT_SLEEP);
+    u32 prep_n = __atomic_load_n(&hv_sleep_prepare_entries, __ATOMIC_RELAXED);
+    u32 deep_n = __atomic_load_n(&hv_sleep_deep_entries, __ATOMIC_RELAXED);
+    u32 slc_n = __atomic_load_n(&hv_sleep_slc_off_cycles, __ATOMIC_RELAXED);
+    u64 ticks = __atomic_load_n(&hv_sleep_total_ticks, __ATOMIC_RELAXED);
     spin_unlock(&hv_sleep_lock);
+#ifndef HV_SLEEP_HOST_TEST
+    printf("HV sleep: %s resume #%u (deep=%u slc_off_cycles=%u ticks=%lu)\n",
+           desc ? desc->name : "unknown", prep_n, deep_n, slc_n, ticks);
+#else
+    UNUSED(prep_n);
+    UNUSED(deep_n);
+    UNUSED(slc_n);
+    UNUSED(ticks);
+#endif
     return 1;
 }
 

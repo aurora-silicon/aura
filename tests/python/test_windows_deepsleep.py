@@ -141,6 +141,7 @@ static int mock_pacing_active = 0;
 static int mock_arm_wfi_wake_calls = 0;
 static int mock_deep_wfi_calls = 0;
 static int mock_el2_wfi_calls = 0;
+static int mock_mcc_enable_cache_calls = 0;
 static u64 mock_isr_el1 = 0;
 static u64 mock_hcr_el2 = 0;
 static u64 mock_cntfrq = 24000000ULL;
@@ -163,6 +164,7 @@ static bool hv_windows_nested_el2_enabled(void) { return mock_nested_el2; }
 static void hv_standby_pacing_enter(u32 client) { UNUSED(client); mock_pacing_enter_calls++; mock_pacing_active = 1; }
 static void hv_standby_pacing_exit(u32 client) { UNUSED(client); mock_pacing_exit_calls++; mock_pacing_active = 0; }
 static void hv_arm_wfi_wake(void) { mock_arm_wfi_wake_calls++; }
+static int mcc_enable_cache(void) { mock_mcc_enable_cache_calls++; return 0; }
 static u64 get_ticks(void) { return mock_cntvct; }
 static void udelay(u32 us) { mock_cntvct += (u64)us * (mock_cntfrq / 1000000ULL); }
 
@@ -331,6 +333,7 @@ static void reset_sleep_runtime(void)
     mock_arm_wfi_wake_calls = 0;
     mock_deep_wfi_calls = 0;
     mock_el2_wfi_calls = 0;
+    mock_mcc_enable_cache_calls = 0;
     mock_isr_el1 = 0;
     mock_hcr_el2 = 0;
     mock_cntvct = 1000000ULL;
@@ -407,17 +410,28 @@ int main(void)
            d8152->cluster_pwrgate_addrs[1] == 0x300724060ULL);
 
     const struct hv_sleep_soc_desc *d6031 = hv_sleep_soc_desc_lookup(T6031);
+    assert(d6031->cluster_pwrgate_count == 2 && d6031->cluster_pwrgate_addrs[0] == 0x292828000ULL &&
+           d6031->cluster_pwrgate_addrs[1] == 0x292828040ULL);
     assert(d6031->slc_mode == HV_SLC_RETAINED_MCAST && d6031->slc_amcc_count == 8 &&
            d6031->slc_amcc_stride == 0x2000000ULL && d6031->slc_planes_per_amcc == 4 &&
            d6031->slc_plane_stride == 0x40000ULL && d6031->slc_status_on == 0x18c0);
 
     const struct hv_sleep_soc_desc *d6030 = hv_sleep_soc_desc_lookup(T6030);
+    assert(d6030->cluster_pwrgate_count == 2 && d6030->cluster_pwrgate_addrs[0] == 0x350724000ULL &&
+           d6030->cluster_pwrgate_addrs[1] == 0x350724060ULL);
     assert(d6030->slc_mode == HV_SLC_RETAINED_MCAST && d6030->slc_amcc_count == 2 &&
            d6030->slc_planes_per_amcc == 3 && d6030->slc_status_on == 0x2100);
 
     const struct hv_sleep_soc_desc *d8122 = hv_sleep_soc_desc_lookup(T8122);
     assert(d8122->slc_mode == HV_SLC_RETAINED_MCAST && d8122->slc_amcc_count == 2 &&
            d8122->slc_planes_per_amcc == 2 && d8122->slc_status_on == 0x2100);
+
+    /* M1 (T8103) has neither cluster pwrgate nor retained-mcast SLC */
+    reset_sleep_runtime();
+    chip_id = T8103;
+    hv_sleep_init();
+    assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 1) & 1ULL) == 0);
+    assert(mock_mcc_enable_cache_calls == 0);
 
     /* 2. Test T8142 full lifecycle: init -> QUERY -> PREPARE (idempotent) -> ENTER_IDLE -> STATS -> RESUME */
     reset_sleep_runtime();
@@ -438,6 +452,7 @@ int main(void)
     hv_sleep_init();
     assert(read32(0x380724000ULL) == 0x80000005U);
     assert(read32(0x380724060ULL) == 0x80000007U);
+    assert(mock_mcc_enable_cache_calls == 0); /* T8142 uses HV_SLC_WAYS_OFF; iBoot enables ways */
 
     /* Before PREPARE, ENTER_IDLE must refuse */
     assert(hv_sleep_ctl(HV_SLEEP_CTL_ENTER_IDLE) == 0);
@@ -528,21 +543,27 @@ int main(void)
     }
     assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
 
-    /* 4. T6031 (M3 Max): retained multicast SLC (8 AMCCs x 4 planes, status_on=0x18c0) + CYC_OVRD WFI */
+    /* 4. T6031 (M3 Max): pwrgate + boot SLC enable + retained multicast SLC (8 AMCCs x 4 planes, status_on=0x18c0) + CYC_OVRD WFI */
     reset_sleep_runtime();
     chip_id = T6031;
     mock_features.apple_sysregs_unlocked = true;
     mock_mcast_status_on = 0x18c0;
+    reg_seed(0x292828000ULL, 0x00000000U);
+    reg_seed(0x292828040ULL, 0x00000000U);
     for (int a = 0; a < 8; a++) {
         u64 amcc = 0x220000000ULL + (u64)a * 0x2000000ULL;
         for (int p = 0; p < 4; p++) {
             u64 pl = amcc + (u64)p * 0x40000ULL;
-            reg_seed(pl + 0x1c00ULL, 1);
+            /* Verify mcast-off relies on status register (0x1c04) even if per-plane ctrl (0x1c00) is 0 */
+            reg_seed(pl + 0x1c00ULL, 0);
             reg_seed(pl + 0x1c04ULL, 0x18c0);
         }
     }
-    hv_sleep_init(); /* M3 has 0 cluster_pwrgate_addrs: must touch zero cluster gates */
-    assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 1) & 1ULL) == 0);
+    hv_sleep_init();
+    assert(read32(0x292828000ULL) == 0x80000000U);
+    assert(read32(0x292828040ULL) == 0x80000000U);
+    assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 1) & 1ULL) == 1);
+    assert(mock_mcc_enable_cache_calls == 1);
     assert(hv_sleep_ctl(HV_SLEEP_CTL_PREPARE) == 1);
     assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 32) & 0xffffffULL) == 1);
     for (int a = 0; a < 8; a++) {
