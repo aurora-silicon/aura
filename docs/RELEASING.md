@@ -15,7 +15,7 @@ Aura has its own version series, starting at `v0.1.0`. Keep feature work in the 
 
 Main-branch builds produce Actions artifacts but do not create GitHub releases. A manual dispatch also builds artifacts without publishing or creating a release. Re-running a tag build may replace assets on its existing draft; it preserves edited release notes.
 
-A tag build labels its images from the tag and `VERSION`. `v<VERSION>` is labelled `VERSION`. A maintenance tag `v<VERSION>.<n>` is labelled `VERSION-g<commit>`, which is what a source build of that commit carries: the distributions' Stage 2 updaters parse the Stage 1 version as `<x.y.z>b<N>` with an optional `-g<commit>`, so a maintenance release keeps `VERSION`. Any other tag is refused.
+A tag build labels its images from the tag and `VERSION`. `v<VERSION>` is labelled `VERSION`. In a maintenance tag `v<VERSION>.<n>`, Stage 1 is labelled `VERSION-g<commit>`, which is what a source build of that commit carries: the distributions' Stage 2 updaters parse the Stage 1 version as `<x.y.z>b<N>` with an optional `-g<commit>`, so a maintenance release keeps `VERSION`. Its Stage 2 is labelled `VERSION.<n>`, as the distributions build it: their updaters order `VERSION.<n>` above `VERSION-g<commit>`, so a Stage 2 labelled like Stage 1 would be held as a downgrade, and the distributions can ship the release's `aura.bin` unchanged. `tools/package_release.py` refuses an image whose `##aura_ver##` marker differs from `--version`. Any other tag is refused.
 
 To replace the assets of a draft that was built under a wrong label:
 

@@ -31,6 +31,9 @@ def main():
     tag = (build / "build_tag.h").read_text()
     if tag.strip() != f'#define BUILD_TAG "{args.version}"':
         raise SystemExit("Build version does not match the requested release")
+    # The version the image reports (main.c's ##aura_ver## marker) is the one the updaters read.
+    if f"##aura_ver##{args.version}\0".encode() not in (build / "aura.bin").read_bytes():
+        raise SystemExit("aura.bin does not report the requested release version")
     files = [build / n for n in ("aura.bin", "aura.macho", "build_cfg.h", "build_tag.h")]
     if args.variant == "stage1":
         files.append(build / "aura-boot.macho")
