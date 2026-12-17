@@ -368,6 +368,88 @@ gl2_ftpm_abort:
 #endif /* GL2_PTMON_BLOB */
 
 /*
+ * Offset 0x0600: Pre-OS direct call entry for boot firmware (e.g. U-Boot
+ * EFI_TCG2_PROTOCOL). Permanently refuses (-EPERM) once SPRR_CONFIG_EL1 is
+ * non-zero (OS boot) and permits only PING, SUBMIT_TPM2, and INFO.
+ * Masks DAIF across the call and restores the caller's DAIF before returning.
+ * See src/gl2_ftpm_abi.h and src/gl2_ptmon_abi.md for the full calling contract
+ * and fault semantics (boot CPU only, single caller, contiguous normal
+ * cacheable carveout mapping, no fault recovery on st->lock).
+ *
+ * Calling convention:
+ *   int64_t fn(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2)
+ */
+.org GL2_FTPM_PREOS_OFF
+.globl gl2_ftpm_preos_entry
+gl2_ftpm_preos_entry:
+	cmp	x0, #GL2_FTPM_OP_INFO
+	b.hi	.Lpreos_eperm
+	mrs	x9, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
+	cbnz	x9, .Lpreos_eperm
+
+	mrs	x12, daif
+	msr	daifset, #0xf
+
+	/* Switch to private pre-OS stack (slot 0 top) preserving SP, x18, x19..x30 */
+	adrp	x9, gl2_ftpm_code_base
+	movz	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	movk	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	add	x10, x9, x10
+	add	x10, x10, #GL2_FTPM_CPU_STACK_SIZE
+
+	mov	x11, sp
+	mov	sp, x10
+	sub	sp, sp, #128
+	stp	x19, x20, [sp, #0x00]
+	stp	x21, x22, [sp, #0x10]
+	stp	x23, x24, [sp, #0x20]
+	stp	x25, x26, [sp, #0x30]
+	stp	x27, x28, [sp, #0x40]
+	stp	x29, x30, [sp, #0x50]
+	stp	x11, x18, [sp, #0x60]	/* preserve caller SP and platform reg x18 */
+	stp	x12, xzr, [sp, #0x70]	/* preserve caller DAIF */
+
+	/* (base_va, op, arg0) */
+	mov	x2, x1
+	mov	x1, x0
+	mov	x0, x9
+	bl	gl2_ftpm_preos_dispatch
+
+	ldr	x12, [sp, #0x70]
+	ldp	x11, x18, [sp, #0x60]
+	ldp	x29, x30, [sp, #0x50]
+	ldp	x27, x28, [sp, #0x40]
+	ldp	x25, x26, [sp, #0x30]
+	ldp	x23, x24, [sp, #0x20]
+	ldp	x21, x22, [sp, #0x10]
+	ldp	x19, x20, [sp, #0x00]
+	mov	sp, x11
+	msr	daif, x12
+
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	mov	x6, xzr
+	mov	x7, xzr
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x10, xzr
+	mov	x11, xzr
+	mov	x12, xzr
+	mov	x13, xzr
+	mov	x14, xzr
+	mov	x15, xzr
+	mov	x16, xzr
+	mov	x17, xzr
+	ret
+
+.Lpreos_eperm:
+	mov	x0, #-1
+	ret
+
+/*
  * Offset 0x0800: 2 KiB-aligned GL2 vector table for VBAR_GL1.
  */
 .org GL2_FTPM_VECTORS_OFF

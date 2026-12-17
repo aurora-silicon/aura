@@ -287,6 +287,70 @@ int main(int argc, char **argv)
 	gl2_ftpm_boot_log(&full);
 	assert(full.tcg_log_len == 65 + 64 * (58 + 36));
 
+	/*
+	 * 13. Pre-OS dispatch vs normal GL2 dispatch:
+	 *   - gl2_ftpm_preos_dispatch() allows only PING/INFO/SUBMIT_TPM2 when
+	 *     SPRR_CONFIG_EL1 == 0 and refuses everything else (or SPRR != 0).
+	 *   - gl2_ftpm_dispatch() always requires GL2 (GXF_STATUS_EL1 bit 0),
+	 *     even when SPRR_CONFIG_EL1 == 0.
+	 */
+	{
+		static const uint64_t denied_ops[] = {
+			3ULL, GL2_FTPM_OP_SEAL, GL2_FTPM_OP_UNSEAL,
+			GL2_FTPM_OP_ATTEST_QUOTE, 7ULL, 0xFFULL,
+			0x0100ULL, 0x0101ULL, 0x0105ULL, 0x011FULL,
+			0x0150ULL, 0x01FFULL, 0x0200ULL, UINT64_MAX,
+		};
+		static const uint8_t get_random[] = {
+			0x80, 0x01, 0x00, 0x00, 0x00, 0x0c,
+			0x00, 0x00, 0x01, 0x7b, 0x00, 0x10,
+		};
+
+		ftpm_host_sprr_config = 0ULL;
+		ftpm_host_gxf_status = 0ULL;
+
+		/* Normal GL2 dispatch still fails closed without GL2. */
+		assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0) == -1);
+		assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_INFO, 0, 0, 0) == -1);
+		assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2, 0, 0, 0) ==
+		       -1);
+
+		/* Pre-OS dispatch allows PING, INFO, and SUBMIT_TPM2. */
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0) ==
+		       (int64_t)GL2_FTPM_PING_MAGIC);
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_INFO, 0) >> 48 ==
+		       1);
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2, 0) ==
+		       -22);
+		memcpy(mb->cmd_buf, get_random, sizeof(get_random));
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+					       sizeof(get_random)) == 28);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == 0);
+
+		for (size_t i = 0; i < sizeof(denied_ops) / sizeof(denied_ops[0]); i++)
+			assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, denied_ops[i], 0) ==
+			       -1);
+
+		/* Bad state/ro magic returns -EIO (-5). */
+		st->magic = 0;
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0) == -5);
+		st->magic = GL2_FTPM_STATE_MAGIC;
+
+		/* Once SPRR is enabled, pre-OS dispatch refuses even when GXF == 1. */
+		ftpm_host_sprr_config = 1ULL;
+		ftpm_host_gxf_status = 1ULL;
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0) == -1);
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_INFO, 0) == -1);
+		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+					       sizeof(get_random)) == -1);
+
+		/* Normal dispatch works again when GXF == 1 (even if SPRR were 0). */
+		ftpm_host_sprr_config = 0ULL;
+		assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0) ==
+		       (int64_t)GL2_FTPM_PING_MAGIC);
+		ftpm_host_sprr_config = 1ULL;
+	}
+
 	/* Optional JSON dump for Python cryptography independent verification */
 	if (argc == 2 && strcmp(argv[1], "--json") == 0) {
 		printf("{\"log\":\""); hex_print(stdout, ro->tcg_log, ro->tcg_log_len);

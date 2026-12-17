@@ -1982,3 +1982,32 @@ Properties describe what the monitor provides — never a SoC or machine model.
 * `aurora,entry-offsets = <0x0 0x100>`
 * `aurora,max-cpus = <32>`
 * `status = "okay"`
+
+#### Pre-OS direct-call entry (`/aura-gl2-ftpm`)
+
+Both the standalone fTPM blob and the page-table monitor blob expose an
+optional pre-OS entry point at `GL2_FTPM_PREOS_OFF` (`0x0600`) for boot
+firmware (such as U-Boot) running before the OS enables SPRR/GXF.
+
+* **Discovery:** Read the single-cell `u32` property
+  `aurora,gl2-ftpm-preos-entry` (value `<0x600>`) on the `/aura-gl2-ftpm` node
+  (`compatible = "aurora,gl2-ftpm-v1"`). `GL2_FTPM_ABI_VERSION` remains `1`.
+  Older ABI v1 blobs omit this property and leave offset `0x0600` as zero
+  padding; firmware must not branch to `0x0600` unless the property is present.
+* **Signature:** `int64_t fn(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2)`
+  called via ordinary `bl`/`blr` at `carveout_va + offset` (not `genter`).
+* **Allowed ops & gate:** Only `GL2_FTPM_OP_PING` (`0`),
+  `GL2_FTPM_OP_SUBMIT_TPM2` (`1`), and `GL2_FTPM_OP_INFO` (`2`) are accepted.
+  All other opcodes (including `SEAL`, `UNSEAL`, `ATTEST_QUOTE`, and `0x0100..0x01FF`)
+  and any call with `SPRR_CONFIG_EL1 != 0` return `-1` (`-EPERM`). The entry
+  calls a dedicated `gl2_ftpm_preos_dispatch()` helper; `gl2_ftpm_dispatch()`
+  remains unconditional on hardware GL2.
+* **Calling contract:** Boot CPU only; one caller at a time (no concurrent
+  calls or re-entry); MMU must be on with the entire 336 KiB carveout mapped as
+  normal cacheable memory at contiguous VAs. The entry masks `DAIF` for the
+  duration of the call, switches to the slot-0 private stack, restores the
+  caller's `DAIF`, `SP`, `x18`, and `x19..x30`, and scrubs `x1..x17` on return.
+* **Fault semantics:** No GL2 abort handler or exception frame is active during
+  a pre-OS call. If a call faults (for example, while `SUBMIT_TPM2` holds
+  `st->lock`), the lock remains held and later OS calls that acquire it will
+  hang permanently.

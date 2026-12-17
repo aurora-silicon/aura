@@ -302,6 +302,8 @@ static int gl2_ftpm_add_dt_nodes(void *fdt, int fdt_bufsize, u64 phys)
 
 	if (fdt_setprop_string(fdt, dnode, "compatible", "aurora,gl2-ftpm-v1") ||
 	    fdt_setprop(fdt, dnode, "reg", reg, sizeof(reg)) ||
+	    fdt_setprop_u32(fdt, dnode, "aurora,gl2-ftpm-preos-entry",
+			    GL2_FTPM_PREOS_OFF) ||
 	    fdt_setprop_string(fdt, dnode, "status", "okay"))
 		return -1;
 
