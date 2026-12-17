@@ -537,13 +537,16 @@ struct mock_sep {
 
 enum {
     COLD_OK,
+    COLD_STRAY_BEFORE_HANDOFF, /* accepted, as in Linux */
     COLD_NO_ACK2,
-    COLD_STRAY_BEFORE_HANDOFF,
     COLD_UNKNOWN_BOOT_TYPE,
     COLD_IMG4_ACK_EARLY,
     COLD_ACK2_REPEATED,
+    COLD_ACK1_AFTER_HANDOFF,
+    COLD_SET_SHMEM_SEND_FAILS,
     COLD_FAULTS,
 };
+#define COLD_FIRST_FAULT COLD_NO_ACK2
 
 static u64 boot_msg(u8 type)
 {
@@ -584,8 +587,12 @@ static int mock_send(void *ctx, u64 msg0, u32 msg1)
     if (ep == SEP_CSR_EP_SHMEM) {
         if (m->cold) {
             assert((u8)(msg0 >> 16) == SEP_CSR_SET_SHMEM);
-            mock_push_rx(m, boot_msg(m->cold_fault == COLD_ACK2_REPEATED ? SEP_CSR_BOOT_TZ0_ACK2
-                                                                         : SEP_CSR_BOOT_IMG4_ACK));
+            /* A late ack is followed by the real one, so only rejecting it at once fails. */
+            if (m->cold_fault == COLD_ACK2_REPEATED)
+                mock_push_rx(m, boot_msg(SEP_CSR_BOOT_TZ0_ACK2));
+            if (m->cold_fault == COLD_ACK1_AFTER_HANDOFF)
+                mock_push_rx(m, boot_msg(SEP_CSR_BOOT_TZ0_ACK1));
+            mock_push_rx(m, boot_msg(SEP_CSR_BOOT_IMG4_ACK));
         }
         for (size_t i = 0; i < m->extra_configs; i++)
             mock_push_rx(m, discovery(0, 1));
@@ -597,7 +604,8 @@ static int mock_send(void *ctx, u64 msg0, u32 msg1)
         if (m->query_early)
             mock_push_rx(m, (u64)SEP_CSR_EP_XARM | (0x41ULL << 8) |
                                 ((u64)SEP_XARM_OP_QUERY_PROTECTED << 16));
-        return 0;
+        /* An ambiguous failure: the SEP got the table but the send reported an error. */
+        return m->cold && m->cold_fault == COLD_SET_SHMEM_SEND_FAILS ? -1 : 0;
     }
     if (ep == SEP_CSR_EP_XARM)
         return 0;
@@ -1282,7 +1290,18 @@ static void test_cold_sep_boot(void)
     check(shmem_msgs == 1 && ok.discovered_endpoint_count == 8,
           "cold: no warm registration on top, discovery retained");
 
-    for (int fault = COLD_NO_ACK2; fault < COLD_FAULTS; fault++) {
+    memset(mock, 0, sizeof(*mock));
+    sep_sha384_init(&mock->ratchet_ctx);
+    mock->cold = true;
+    mock->cold_fault = COLD_STRAY_BEFORE_HANDOFF;
+    struct sep_csr_handoff stray = h;
+    stray.cold_fw_iova = fw_iova;
+    stray.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    check(!sep_csr_attach_and_lock(&tp, &stray, &log, mock->sks_in, mock->sks_out) &&
+              mock->locked && stray.discovered_message_count == 17,
+          "cold: a discovery message before the handoff is kept, as Linux does");
+
+    for (int fault = COLD_FIRST_FAULT; fault < COLD_FAULTS; fault++) {
         memset(mock, 0, sizeof(*mock));
         sep_sha384_init(&mock->ratchet_ctx);
         mock->cold = true;
@@ -1295,13 +1314,14 @@ static void test_cold_sep_boot(void)
         for (size_t i = 0; i < mock->sent_cnt; i++)
             img4_sent |=
                 mock->sent_msgs[i] == (boot_msg(SEP_CSR_BOOT_IMG4) | ((fw_iova >> 12) << 32));
+        bool handed = fault >= COLD_ACK2_REPEATED;
         check(ret && !mock->locked && !(failed.flags & SEP_HANDOFF_FLAG_CSR_LOCKED) &&
-                  img4_sent == (fault == COLD_ACK2_REPEATED),
-              "cold: missing ack, stray or unknown message, early IMG4 ack or repeated ack fails "
-              "closed without a lock");
+                  img4_sent == handed,
+              "cold: missing ack, unknown boot message, early IMG4 ack, repeated or late ack, or "
+              "a failed SET_SHMEM send fails closed without a lock");
     }
     /* The handshake itself fails at the faulty message, with at most one IMG4 sent. */
-    for (int fault = COLD_NO_ACK2; fault < COLD_FAULTS; fault++) {
+    for (int fault = COLD_FIRST_FAULT; fault < COLD_FAULTS; fault++) {
         memset(mock, 0, sizeof(*mock));
         mock->cold = true;
         mock->cold_fault = fault;
@@ -1313,10 +1333,35 @@ static void test_cold_sep_boot(void)
         for (size_t i = 0; i < mock->sent_cnt; i++)
             img4 += (u8)mock->sent_msgs[i] == SEP_CSR_EP_BOOT &&
                     (u8)(mock->sent_msgs[i] >> 16) == SEP_CSR_BOOT_IMG4;
-        check(ret && img4 == (fault == COLD_ACK2_REPEATED) &&
-                  !!(hs.flags & SEP_HANDOFF_FLAG_SHMEM_LIVE) == (fault == COLD_ACK2_REPEATED),
+        bool handed = fault >= COLD_ACK2_REPEATED;
+        check(ret && img4 == handed && !!(hs.flags & SEP_HANDOFF_FLAG_SHMEM_LIVE) == handed,
               "cold: the handshake rejects the faulty message itself");
     }
+
+    /* IOVAs travel as 32-bit page numbers: 2^44 is the first address that cannot. */
+    const u64 edge[] = {1ULL << 44, (1ULL << 44) - 0x1000};
+    for (size_t i = 0; i < 2; i++) {
+        for (int which = 0; which < 2; which++) {
+            memset(mock, 0, sizeof(*mock));
+            mock->cold = true;
+            mock->cold_fault = COLD_NO_ACK2;
+            struct sep_csr_handoff e = h;
+            e.cold_fw_iova = which ? fw_iova : edge[i];
+            e.shmem_iova = which ? edge[i] : base;
+            e.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+            check(sep_csr_cold_boot(&tp, &e) && (mock->sent_cnt == 0) == (i == 0),
+                  "cold: a firmware or table IOVA at 2^44 is refused before TZ0, below it is sent");
+        }
+    }
+
+    /* The decision itself: only no sepfw-booted at all plus a usable SEPFW range is cold. */
+    const u64 fwr[2] = {0x9f0000000ULL, 0x5b0000}, zero_base[2] = {0, 0x5b0000},
+              zero_len[2] = {0x9f0000000ULL, 0}, wrap[2] = {UINT64_MAX - 0x1000, 0x2000};
+    check(sep_csr_sep_is_cold(false, 16, fwr) && !sep_csr_sep_is_cold(true, 16, fwr) &&
+              !sep_csr_sep_is_cold(false, 8, fwr) && !sep_csr_sep_is_cold(false, -1, fwr) &&
+              !sep_csr_sep_is_cold(false, 16, zero_base) &&
+              !sep_csr_sep_is_cold(false, 16, zero_len) && !sep_csr_sep_is_cold(false, 16, wrap),
+          "cold: decided by sepfw-booted absence and a valid SEPFW range only");
     memset(mock, 0, sizeof(*mock));
     mock->cold = true;
     struct sep_csr_handoff hs = h;

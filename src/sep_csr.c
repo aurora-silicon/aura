@@ -869,6 +869,17 @@ static int wait_for_endpoint(const struct sep_csr_transport *tp, struct sep_csr_
  * can undo TZ0, so every argument is checked before it is sent; after it, any message out of
  * order, a timeout or a failed send fails closed and the caller stops the boot.
  */
+/*
+ * Cold means the firmware left the SEP image in memory and said nothing about starting it: no
+ * sepfw-booted property at all (any value, even 0, counts as possibly running) and a non-empty
+ * SEPFW range. Decided from this boot's ADT, never from a chip list.
+ */
+SEP_CSR_EXPORT bool sep_csr_sep_is_cold(bool has_sepfw_booted, int sepfw_len, const u64 sepfw[2])
+{
+    return !has_sepfw_booted && sepfw_len == (int)(2 * sizeof(u64)) && sepfw && sepfw[0] &&
+           sepfw[1] && sepfw[0] <= UINT64_MAX - sepfw[1];
+}
+
 SEP_CSR_EXPORT int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct sep_csr_handoff *h)
 {
 #ifdef SEP_CSR_HOST
@@ -896,9 +907,9 @@ SEP_CSR_EXPORT int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct 
         u32 msg1;
         if (elapsed >= budget || TP_RECV(tp, &msg0, &msg1, budget - (u32)elapsed))
             return -1;
-        /* The SEP has nowhere to talk to until it holds the table; discovery follows the ack. */
+        /* Other endpoints are handled as Linux does (discovery is kept, the rest ignored). */
         if ((u8)msg0 != SEP_CSR_EP_BOOT) {
-            if (!handed || handle_async_msg(tp, h, msg0, msg1))
+            if (handle_async_msg(tp, h, msg0, msg1))
                 return -1;
             continue;
         }
@@ -1583,10 +1594,18 @@ static bool stage2_cold_sep_loaded(u64 fw[2])
 {
     int sep_adt = adt_path_offset(adt, "/arm-io/sep");
     int mmap = adt_path_offset(adt, "/chosen/memory-map");
-    return sep_adt >= 0 && mmap >= 0 && !adt_getprop(adt, sep_adt, "sepfw-booted", NULL) &&
-           adt_getprop_copy(adt, mmap, "SEPFW", fw, 2 * sizeof(u64)) == 2 * sizeof(u64) && fw[0] &&
-           fw[1];
+    if (sep_adt < 0 || mmap < 0)
+        return false;
+    int len = adt_getprop_copy(adt, mmap, "SEPFW", fw, 2 * sizeof(u64));
+    return sep_csr_sep_is_cold(adt_getprop(adt, sep_adt, "sepfw-booted", NULL) != NULL, len, fw);
 }
+
+/*
+ * Set just before the first TZ0. The ADT cannot take a new sepfw-booted property, so a later
+ * attempt by this same Stage 2 (a second kboot from the proxy after a failure) is refused here.
+ * Chaining another Stage 2 after a cold start needs a reboot: it would see the SEP as cold.
+ */
+static bool stage2_cold_sep_started;
 
 /* Same property and default as Linux (apple,sep-boot-timeout-ms, 5 s). */
 static u32 stage2_cold_timeout_us(const void *dt, int sep_node)
@@ -1615,6 +1634,10 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
     /* Cold SEP: check the firmware image now, while the SEP can still be left to Linux. */
     u64 fw_pa = 0, fw_size = 0, fw_iova = 0;
     if (!stage2_warm_sep_present()) {
+        if (stage2_cold_sep_started) {
+            printf("SEP CSR: this Stage 2 already started the SEP; reboot first\n");
+            return -1;
+        }
         u64 adt_fw[2];
         if (!stage2_cold_sep_loaded(adt_fw) || sep_csr_cold_fw_region(dt, &fw_pa, &fw_size) ||
             fw_pa != adt_fw[0] || fw_size != adt_fw[1] ||
@@ -1675,6 +1698,7 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
     };
 
     if (fw_iova) {
+        stage2_cold_sep_started = true;
         h->cold_fw_iova = fw_iova;
         h->cold_timeout_us = stage2_cold_timeout_us(dt, sep_node_offset(dt));
         printf("SEP CSR: cold SEP, starting it (firmware 0x%llx+0x%llx at IOVA 0x%llx)\n",

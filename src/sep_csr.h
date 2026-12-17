@@ -260,6 +260,7 @@ u64 sep_csr_encode_shmem_reg(u64 iova, u32 size);
 int sep_csr_register_shmem(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                            u32 settle_timeout_us);
 int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct sep_csr_handoff *h);
+bool sep_csr_sep_is_cold(bool has_sepfw_booted, int sepfw_len, const u64 sepfw[2]);
 int sep_csr_register_ool(const struct sep_csr_transport *tp, struct sep_csr_handoff *h, u8 endpoint,
                          u64 in_iova, u32 in_size, u64 out_iova, u32 out_size, u8 *tag_counter);
 int sep_csr_send_sealed_hash(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
