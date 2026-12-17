@@ -806,6 +806,33 @@ static void test_secboot_import(void)
         secboot_measure(name, "x", 1, SECBOOT_MEASURED);
     }
     check(sep_csr_get_log()->record_failed, "boot-security log overflow prevents sealing");
+    /* Policy-off build always yields SECBOOT_MEASURED; verified vs measured differ in CSR. */
+    check(secboot_payload_verdict(prior, sizeof(prior) - 1) == SECBOOT_MEASURED,
+          "policy-off secboot_payload_verdict returns SECBOOT_MEASURED");
+    struct sep_csr_log log_v, log_m;
+    u8 wire_v[AURORA_MBL_HEADER_SIZE + 2 * AURORA_MBL_ENTRY_SIZE];
+    u8 wire_m[AURORA_MBL_HEADER_SIZE + 2 * AURORA_MBL_ENTRY_SIZE];
+    size_t len_v = 0, len_m = 0;
+    sep_csr_log_init(&log_v);
+    sep_csr_log_init(&log_m);
+    check(!sep_csr_record_to(&log_v, AURORA_MBL_EVENT_DTB, SECBOOT_VERIFIED, "dtb", "fdt", 3) &&
+              !sep_csr_record_to(&log_v, AURORA_MBL_EVENT_KERNEL, SECBOOT_VERIFIED, "kernel",
+                                 "uboot", 5) &&
+              !sep_csr_finalize_log(&log_v, SEP_CSR_FLAG_RACHET_LOCK, wire_v, sizeof(wire_v),
+                                    &len_v),
+          "verified payload log finalizes cleanly");
+    check(!sep_csr_record_to(&log_m, AURORA_MBL_EVENT_DTB, SECBOOT_MEASURED, "dtb", "fdt", 3) &&
+              !sep_csr_record_to(&log_m, AURORA_MBL_EVENT_KERNEL, SECBOOT_MEASURED, "kernel",
+                                 "uboot", 5) &&
+              !sep_csr_finalize_log(&log_m, SEP_CSR_FLAG_RACHET_LOCK, wire_m, sizeof(wire_m),
+                                    &len_m),
+          "measured payload log finalizes cleanly");
+    check(rd_le32(wire_v + AURORA_MBL_HEADER_SIZE + 8) == SECBOOT_VERIFIED &&
+              rd_le32(wire_v + AURORA_MBL_HEADER_SIZE + AURORA_MBL_ENTRY_SIZE + 8) ==
+                  SECBOOT_VERIFIED &&
+              rd_le32(wire_m + AURORA_MBL_HEADER_SIZE + 8) == SECBOOT_MEASURED &&
+              memcmp(log_v.final_digest, log_m.final_digest, SEP_CSR_DIGEST_LEN) != 0,
+          "SEP log binds VERIFIED (0) distinctly from MEASURED (6) into final CSR digest");
 }
 
 static void test_os_identity_file(void)
