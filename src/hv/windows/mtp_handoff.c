@@ -36,6 +36,9 @@
 #define DART_TTBR        0x1400
 #define DART_TLBI        0x80
 
+#ifndef T8122
+#define T8122 0x8122
+#endif
 #ifndef T6030
 #define T6030 0x6030
 #endif
@@ -163,6 +166,26 @@ static const struct mtp_board_profile mtp_boards[] = {
         .dapf_base = 0x37a80c000ULL,
         .dapf_size = 0x4000,
         .mtp_base = 0x37a400000ULL,
+        .mtp_size = 0x6c000,
+    },
+    {
+        .name = "J613",
+        .model = "Mac15,12",
+        .model_len = sizeof("Mac15,12"),
+        .chip_id = T8122,
+        .board_id = 0x30,
+        .dart_sid = 1,
+        .stage_pa = 0x10100000000ULL,
+        .sram_base = 0x2fac00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x2fab14000ULL,
+        .dock_cfg = 0x2fab30000ULL,
+        .dock_data = 0x2fab34000ULL,
+        .dart_base = 0x2fa808000ULL,
+        .dart_size = 0x4000,
+        .dapf_base = 0x2fa80c000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x2fa400000ULL,
         .mtp_size = 0x6c000,
     },
 };

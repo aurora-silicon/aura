@@ -197,6 +197,26 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
+        /*
+         * J613 (Mac15,12 / T8122 M3 MacBook Air 13"). Not an isolating mode, as J514s: the
+         * guest reaches the whole internal disk, so the reset path shuts its NVMe controller
+         * down (guest_owns_ans). Nested EL2, deep WFI, the sysreg fastpath and the DAPF setup
+         * stay off until each has run on the machine.
+         */
+        .chip_id = T8122,
+        .board_id = 0x30,
+        .name = "T8122",
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_mtp_handoff = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .hide_notch = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
         /* J804 (T8152) */
         .chip_id = T8152,
         .board_id = 0x22,

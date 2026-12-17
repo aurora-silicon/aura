@@ -82,6 +82,8 @@ int atc_phy_activate(atc_phy_t *p) { abort(); }
 int atc_phy_set_link_rate(atc_phy_t *p, u32 r) { abort(); }
 int atc_phy_set_route(atc_phy_t *p, bool e) { abort(); }
 int atc_phy_set_drive_settings(atc_phy_t *p, const struct dptx_drive_settings *s, u32 c) { abort(); }
+u32 atc_phy_dcp_output(const atc_phy_t *p) { abort(); }
+u32 atc_phy_max_lanes(const atc_phy_t *p) { abort(); }
 int atc_phy_deactivate(atc_phy_t *p) { abort(); }
 void atc_phy_shutdown(atc_phy_t *p) { abort(); }
 atc_t8103_phy_t *atc_t8103_phy_init(const char *p) { abort(); }

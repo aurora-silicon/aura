@@ -30,6 +30,7 @@
 #include "hv_sw_vel2.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#include "hv_secboot.h"
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -306,7 +307,7 @@ void hv_kick_cpu(int cpu)
  * never follow writes that NVMe has not committed, so:
  *
  *  - on T8152 the stage-2 denylist keeps ANS and SART out of the guest;
- *  - where the guest does own ANS (J514s maps all of /arm-io, hv_soc_caps
+ *  - where the guest does own ANS (J514s and J613 map all of /arm-io, hv_soc_caps
  *    guest_owns_ans), flush_and_reboot() shuts that controller down through
  *    CC.SHN once the guest has been entered (hv_guest_nvme_reset_close());
  *    other boards that map all of /arm-io do not set the flag yet;
@@ -1832,6 +1833,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
 
+    if (hv_windows_secboot_attach_sep() < 0) {
+        printf("HV: standalone secboot SEP attach failed\n");
+        standalone_mu_active = false;
+        return -1;
+    }
+
     if (hv_init() < 0) {
         printf("HV: standalone hv_init() failed\n");
         standalone_mu_active = false;
@@ -1929,6 +1936,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     cursor += ALIGN_UP(mu_size, SZ_16K);
     struct boot_args *guest_ba = (struct boot_args *)cursor;
     cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
+    u64 nvstore_pa = 0;
+    u32 nvstore_size = 0;
+    if (hv_windows_secboot_has_nvstore(&nvstore_size, NULL)) {
+        cursor = ALIGN_UP(cursor, SZ_16K);
+        nvstore_pa = cursor;
+        cursor += ALIGN_UP(nvstore_size, SZ_16K);
+    }
 
     if (guest_phys_base >= mem_top || cursor >= mem_top) {
         printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
@@ -1981,6 +1995,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("HV: standalone failed to insert /chosen/%s\n",
                    HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
         }
+    }
+    if (hv_windows_secboot_prepare(guest_adt, &guest_adt_size, adt_cap, mu_image, mu_size,
+                                   guest_phys_base, mem_top - guest_phys_base, nvstore_pa) < 0) {
+        printf("HV: standalone secboot handoff preparation failed\n");
+        standalone_mu_active = false;
+        return -1;
     }
     memcpy(mu_base, mu_image, mu_size);
 
@@ -2352,6 +2372,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
         printf("HV: T8142: audio setup failed (non-fatal)\n");
 #endif
+
+    hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
 
     /* T8152: wire Borealis (and any unified 4-tier direct pass-through) BEFORE verification. */
     if (caps->needs_t8152_preflight) {

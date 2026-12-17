@@ -9,6 +9,7 @@
 #include "hv_avd_j804.h"
 #include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
+#include "hv_secboot.h"
 #include "hv_sep_j804.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -2959,7 +2960,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_AVE_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
-                 ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
+                 ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
+                 ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL))
                 break;
             handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
                       hv_handle_aura_call(ctx) || hv_nv2_handle_l1_hvc(ctx) ||
@@ -3075,7 +3077,7 @@ void hv_exc_sync(struct exc_info *ctx)
                        hv_ane_j804_tlbi_hvc(ctx->regs) ||
                        hv_borealis_j804_media_caps_hvc(ctx->regs) ||
                        hv_borealis_j804_disp_tlbi_hvc(ctx->regs) ||
-                       hv_sep_j804_xart_hvc(ctx->regs));
+                       hv_sep_j804_xart_hvc(ctx->regs) || hv_windows_secboot_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');

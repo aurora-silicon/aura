@@ -810,7 +810,7 @@ u32 dptx_phy_max_link_rate(dptx_phy_t *phy)
     if (phy && (phy->type == DPTX_PHY_T8152_HDMI || phy->type == DPTX_PHY_T8103_ATC ||
                 phy->type == DPTX_PHY_T6050))
         return 8100;
-    if (phy && phy->type == DPTX_PHY_T8112)
+    if (phy && (phy->type == DPTX_PHY_T8112 || phy->type == DPTX_PHY_T8152_ATC))
         return 5400;
     return 2700;
 }
@@ -819,14 +819,16 @@ u32 dptx_phy_max_lane_count(dptx_phy_t *phy)
 {
     if (phy && phy->type == DPTX_PHY_T8103_ATC)
         return atc_t8103_phy_max_lanes(phy->atc_t8103);
+    if (phy && phy->type == DPTX_PHY_T8152_ATC)
+        return atc_phy_max_lanes(phy->atc);
     return DPTX_MAX_LANES;
 }
 
 /* Whether the phy runs at its highest rate only (every phy without its own PLL configurations). */
 bool dptx_phy_single_rate(dptx_phy_t *phy)
 {
-    return !phy || (phy->type != DPTX_PHY_T8152_HDMI && phy->type != DPTX_PHY_T8103_ATC &&
-                    phy->type != DPTX_PHY_T6050);
+    return !phy || (phy->type != DPTX_PHY_T8152_HDMI && phy->type != DPTX_PHY_T8152_ATC &&
+                    phy->type != DPTX_PHY_T8103_ATC && phy->type != DPTX_PHY_T6050);
 }
 
 u32 dptx_phy_dcp_output(dptx_phy_t *phy)
@@ -841,7 +843,7 @@ u32 dptx_phy_dcp_output(dptx_phy_t *phy)
         case DPTX_PHY_T602X:
             return 4;
         case DPTX_PHY_T8152_ATC:
-            return 3;
+            return atc_phy_dcp_output(phy->atc);
         case DPTX_PHY_T8152_HDMI:
             /* ADT dptx-phy dp-switch-dfp-endpoint = 4: J873g has no panel
              * and wires this phy to display-crossbar0's lpdptx slot
