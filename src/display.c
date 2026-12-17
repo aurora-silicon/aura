@@ -17,6 +17,7 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#include "dcp/atc_phy.h"
 #include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
@@ -1158,9 +1159,10 @@ static int display_init_t8152(void)
     return 0;
 #endif
 
-    /* This read-only probe checks J873g's ADT, ACE3 connection, lane mode and
-     * routing before any PHY writes. Other ports and USB4 docks stay untouched. */
-    dptx_phy_t *phy = dptx_phy_init("/arm-io/atc-phy3", 0);
+    /* Probe J873g's rear USB-C ports (ATC3, ATC1, ATC0) before any PHY writes.
+     * USB4/Thunderbolt docks stay untouched. */
+    const char *usbc_port = atc_phy_find_port();
+    dptx_phy_t *phy = usbc_port ? dptx_phy_init(usbc_port, 0) : NULL;
     if (!phy) {
         printf("display: No supported USB-C display connected\n");
         return display_init_t8152_hdmi();
@@ -1183,8 +1185,8 @@ static int display_init_t8152(void)
     if (dcp_connect_dptx(dcp) || dcp_dptx_hpd(dcp->dptx_ep, 0, true))
         goto fail;
 
-    /* Service firmware continuously while the qualified direct-DP route
-     * trains. Host round trips and idle delays interrupt this exchange. */
+    /* Service firmware continuously while the USB-C DP route trains. Host round
+     * trips and idle delays interrupt this exchange. */
     if (display_service_dcp(8000000) < 0)
         goto fail;
     int timing_cnt = 0, color_cnt = 0;
@@ -1193,9 +1195,7 @@ static int display_init_t8152(void)
     if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
         goto fail;
 
-    /* Start with the mode qualified for this route. Subsequent modesets use
-     * the common display path and retain the normal framebuffer console. */
-    if (display_configure("1280x720@60") > 0) {
+    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0) {
         printf("display: trying HDMI as second display (DCPEXT0)\n");
         if (display_configure_second("max") <= 0)
             printf("display: no second display\n");
@@ -1203,16 +1203,15 @@ static int display_init_t8152(void)
     }
 
 fail:
-    printf("display: USB-C initialization failed\n");
+    printf("display: USB-C initialization failed, trying HDMI\n");
     if (dcp->dptx_ep)
         dcp_dptx_disconnect(dcp->dptx_ep, 0);
-    /* Stop a failed route, but leave successful scanout running when the
-     * normal next-stage shutdown quiesces DCP. */
+    /* Stop a failed route and fall back to built-in HDMI. */
     dcp->phy = NULL;
     display_shutdown(DCP_QUIESCED);
     dptx_phy_shutdown(phy);
     dcp = NULL;
-    return -1;
+    return display_init_t8152_hdmi();
 }
 
 /*
@@ -1583,6 +1582,8 @@ int display_shutdown(dcp_shutdown_mode mode)
 {
     if (chip_id == T8152 && mode == DCP_HANDOFF)
         return display_handoff_t8152();
+    if (chip_id == T8152 && mode == DCP_QUIESCED)
+        return display_handoff_one_t8152("failed");
 
     /* Linux owns the live J700/J713 controllers, and T8152's outside DCP_HANDOFF. Keep the
      * inherited ASC session and scanout intact at both the Stage 1 and Linux boundaries. */
