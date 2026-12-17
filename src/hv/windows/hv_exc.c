@@ -2672,6 +2672,23 @@ void hv_guest_idle_wait(void)
 }
 
 /*
+ * Deep-retention guest idle wait for PSCI CPU_SUSPEND StateType == 1 on M1-M3
+ * cores where CYC_OVRD is unlocked and nested EL2 is off. Uses WFI_MODE=3 with
+ * full FP/SIMD save/restore and standby-aware wake timer arming.
+ */
+void hv_guest_deep_idle_wait(void)
+{
+    hv_el2_cause(HV_EL2_WFI);
+    hv_windows_mtp_poll();
+    hv_input_idle_poll();
+    if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
+        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
+        hv_fb_convert_idle();
+        hv_deep_wfi_guest();
+    }
+}
+
+/*
  * Perform a guest WFI at EL2.  See the HCR_EL2.TWI comment in hv_init() for why
  * this CPU cannot be trusted to run the instruction itself: it can return with
  * the general-purpose register file cleared, and the guest keeps live values in
@@ -3013,7 +3030,9 @@ void hv_exc_sync(struct exc_info *ctx)
         if (ec != ESR_EC_HVC)
             ctx->elr += 4;
         hv_set_elr(ctx->elr);
-        if (hv_nv2_cpu_in_vm() && ec == ESR_EC_WFI &&
+        if (hv_nv2_cpu_in_vm() &&
+            (ec == ESR_EC_WFI || ec == ESR_EC_SMC ||
+             (ec == ESR_EC_IMPDEF && ctx->afsr1 == 0x1c00000)) &&
             (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq())) {
             hv_nv2_child_exit_async(ctx, 1);
             hv_set_elr(ctx->elr);
@@ -3043,8 +3062,10 @@ void hv_exc_sync(struct exc_info *ctx)
         msr(SP_EL0, ctx->sp[0]);
         msr(SP_EL1, ctx->sp[1]);
         if (hv_nv2_cpu_in_vm() &&
-            (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq()))
+            (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq())) {
             hv_nv2_child_exit_async(ctx, 1);
+            hv_set_elr(ctx->elr);
+        }
         /*
          * This return path is invisible to hv_rendezvous(): hv_cpus_in_guest is
          * cleared only by hv_exc_entry() below, which we are about to skip.  A

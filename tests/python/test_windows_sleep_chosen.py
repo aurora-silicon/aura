@@ -34,18 +34,17 @@ def test_winsleep_accepts_only_one():
     assert "hv_windows_set_s0ix(val[0] == '1' && (val[1] == '\\0' || val[1] == '\\n'));" in m.group(1)
 
 
-def test_t8142_standalone_publishes_the_contract():
+def test_standalone_publishes_the_unified_sleep_contract():
     hv = (REPO / "src/hv/windows/hv.c").read_text()
     assert '#define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"' in hv
     assert '#define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"' in hv
     code = no_comments(hv)
     fn = code[code.index("int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)"):]
+    fn = fn[:fn.index("\n}\n")]
     t8142 = fn[fn.index("if (chip_id == T8142) {"):fn.index("} else if (chip_id == T8152) {")]
-    psci = t8142.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY")
-    gate = t8142.index("if (hv_windows_s0ix_requested) {")
-    s0ix = t8142.index("HV_WINDOWS_S0IX_PROPERTY")
-    assert psci < gate < s0ix
-    assert t8142.count('"/chosen"') == 4  # GPU firmware, CPU_SUSPEND, S0ix, hibernation writes
-    rest = fn[fn.index("} else if (chip_id == T8152) {"):]
-    assert "HV_WINDOWS_S0IX_PROPERTY" not in rest
-    assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in rest
+    assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in t8142
+    assert "HV_WINDOWS_S0IX_PROPERTY" not in t8142
+    psci = fn.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY")
+    gate = fn.index("if (hv_windows_s0ix_requested) {")
+    s0ix = fn.index("HV_WINDOWS_S0IX_PROPERTY")
+    assert fn.index("} else if (chip_id == T8152) {") < psci < gate < s0ix

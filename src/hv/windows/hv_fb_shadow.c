@@ -472,6 +472,8 @@ u64 hv_fb_shadow_ctl(u64 action)
             out_caps |= HV_AURA_CAP_DEEP_WFI;
         if (hv_standby_wake_supported())
             out_caps |= HV_AURA_CAP_STANDBY_WAKE;
+        if (hv_sleep_supported())
+            out_caps |= HV_AURA_CAP_SOC_SLEEP;
         return out_caps;
     }
     return prev;

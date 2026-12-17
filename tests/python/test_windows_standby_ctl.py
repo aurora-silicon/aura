@@ -89,10 +89,17 @@ def test_dispatch_caps_and_nested_passthrough():
     assert "ctx->regs[0] == HV_STANDBY_CTL_MAGIC ||" in nv2
 
 
-def test_only_t8142_rows_advertise_it():
+def test_m1_through_m5_rows_advertise_it_and_t8152_does_not():
     text = (WIN / "hv_platform.c").read_text()
     rows = re.findall(r"\{[^{}]*\.chip_id\s*=\s*(\w+)[^{}]*\}", text)
     blocks = re.findall(r"\{[^{}]*\.chip_id\s*=\s*\w+[^{}]*\}", text)
     flagged = [chip for chip, blk in zip(rows, blocks) if ".supports_standby_wake = true" in blk]
-    assert flagged == ["T8142"] * 3
+    unflagged = [chip for chip, blk in zip(rows, blocks) if ".supports_standby_wake = true" not in blk]
+    assert "T8152" not in flagged
+    assert set(unflagged) == {"0", "T8152"}
+    for chip in ("T8103", "T6000", "T6001", "T8112", "T6020", "T6021",
+                 "T8122", "T6030", "T6031", "T6032", "T6034",
+                 "T8132", "T6040", "T6041", "T8140", "T8142", "T6050"):
+        assert chip in flagged, chip
+    assert flagged.count("T8142") == 3
     assert rows.count("T8142") == 3
