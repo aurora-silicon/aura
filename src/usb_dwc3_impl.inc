@@ -2037,7 +2037,7 @@ static int usb_dwc3_hs_reattach_restart_dwc3(dwc3_dev_t *dev)
 
 void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
 {
-    if (!dev || dev->failed || dev->shutting_down)
+    if (!dev || dev->failed || dev->shutting_down || !usb_proxy_phy_supported())
         return;
     if (action < USB_DWC3_PROXY_CTL_REATTACH || action > USB_DWC3_PROXY_CTL_PAUSE)
         return;
@@ -2054,14 +2054,10 @@ void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
 /* Returns true while the controller is halted/resetting (skip event-buffer polling). */
 static bool usb_dwc3_hs_service_reattach(dwc3_dev_t *dev)
 {
-    if (dev->failed || dev->shutting_down)
+    if (dev->failed || dev->shutting_down || !usb_proxy_phy_supported())
         return false;
 
     u32 action = __atomic_exchange_n(&dev->pending_proxy_ctl, 0, __ATOMIC_ACQ_REL);
-    if (!action && !usb_proxy_phy_supported() && dev->reattach_state == HS_REATTACH_IDLE &&
-        !dev->reattach_requested)
-        return false;
-
     u64 now_ms = ticks_to_msecs(get_ticks());
 
     switch (action) {

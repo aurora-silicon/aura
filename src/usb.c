@@ -635,27 +635,29 @@ bool usb_proxy_phy_supported(void)
 
 void usb_proxy_phy_power_off(void)
 {
-    if (!usb0_proxy_phy_base)
+    if (!usb_proxy_phy_supported())
         return;
     usb_usb2phy_power_off_regs(usb0_proxy_phy_base);
 }
 
 void usb_proxy_phy_power_on_begin(void)
 {
-    if (!usb0_proxy_phy_base)
+    if (!usb_proxy_phy_supported())
         return;
     usb_usb2phy_power_on_device_begin_regs(usb0_proxy_phy_base, usb0_proxy_evt_base);
 }
 
 void usb_proxy_phy_power_on_finish(void)
 {
-    if (!usb0_proxy_phy_base)
+    if (!usb_proxy_phy_supported())
         return;
     usb_usb2phy_power_on_device_finish_regs(usb0_proxy_phy_base);
 }
 
 u64 usb_proxy_ctl_request(u64 action)
 {
+    if (!usb_proxy_phy_supported())
+        return 0;
     if (action < USB_DWC3_PROXY_CTL_REATTACH || action > USB_DWC3_PROXY_CTL_PAUSE)
         return 0;
     __atomic_store_n(&usb_proxy_pending_ctl, (u32)action, __ATOMIC_RELEASE);
@@ -664,6 +666,8 @@ u64 usb_proxy_ctl_request(u64 action)
 
 void usb_proxy_ctl_service(iodev_id_t iodev)
 {
+    if (!usb_proxy_phy_supported())
+        return;
     u32 action = __atomic_exchange_n(&usb_proxy_pending_ctl, 0, __ATOMIC_ACQ_REL);
     if (!action)
         return;
