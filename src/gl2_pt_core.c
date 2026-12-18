@@ -2648,7 +2648,7 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC |
 		       GL2_PT_FEAT_DMA_DART | GL2_PT_FEAT_DMA_SART |
 		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG |
-		       GL2_PT_FEAT_GUEST_VBAR;
+		       GL2_PT_FEAT_GUEST_VBAR | GL2_PT_FEAT_DMA_NVMMU;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	}
@@ -2773,6 +2773,9 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 		break;
 	case GL2_PT_CAP_DMA_LEAF_RO_SIZE:
 		val = (uint64_t)sizeof(struct gl2_pt_dma_leaf_view);
+		break;
+	case GL2_PT_CAP_MAX_DMA_NVMMU:
+		val = GL2_PT_MAX_DMA_NVMMU;
 		break;
 	default:
 		return GL2_PT_ERR_INVAL;
@@ -3429,6 +3432,8 @@ int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	if (new_type == GL2_PT_FRAME_DART_PT)
 		return gl2_pt_dma_retype_to_dart_pt(pt, cpu_id, page_pa, pt_level, pt_flags);
+	if (new_type == GL2_PT_FRAME_NVMMU_TCB)
+		return gl2_pt_dma_retype_to_nvmmu_tcb(pt, cpu_id, page_pa, pt_level, pt_flags);
 	if (gl2_fr_is_dma_reserved_type((uint32_t)new_type))
 		return GL2_PT_ERR_NOSYS;
 	if (new_type == GL2_PT_FRAME_USER_4K_PT)
@@ -3531,6 +3536,8 @@ int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 		if (ptype == GL2_PT_FRAME_DART_PT)
 			return gl2_pt_dma_retype_from_dart_pt(pt, cpu_id, page_pa);
+		if (ptype == GL2_PT_FRAME_NVMMU_TCB)
+			return gl2_pt_dma_retype_from_nvmmu_tcb(pt, cpu_id, page_pa);
 
 		if (ptype == GL2_PT_FRAME_KERNEL_EXEC) {
 			uint64_t cur = gl2_pt_lock_type_frame(pt, pfn);

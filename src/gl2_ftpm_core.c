@@ -48,6 +48,7 @@ _Static_assert(GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_P
 _Static_assert(GL2_DMA_INV_KIND_NONE == GL2_PT_DMA_MMIO_KIND_NONE &&
 	       GL2_DMA_INV_KIND_DART == GL2_PT_DMA_MMIO_KIND_DART &&
 	       GL2_DMA_INV_KIND_SART == GL2_PT_DMA_MMIO_KIND_SART &&
+	       GL2_DMA_INV_KIND_NVMMU == GL2_PT_DMA_MMIO_KIND_NVMMU &&
 	       GL2_DMA_INV_S_SCANNING == GL2_DMA_MMIO_S_SCANNING &&
 	       GL2_DMA_INV_S_READY == GL2_DMA_MMIO_S_READY &&
 	       GL2_DMA_INV_S_UNMEDIATED == GL2_DMA_MMIO_S_UNMEDIATED &&
@@ -1834,6 +1835,11 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 	case GL2_PT_OP_SART_REGISTER_MMIO:
 	case GL2_PT_OP_SART_WRITE_MMIO32:
 	case GL2_PT_OP_DMA_CHECK_PA:
+	case GL2_PT_OP_NVMMU_REGISTER_MMIO:
+	case GL2_PT_OP_NVMMU_CONFIG_QUEUE:
+	case GL2_PT_OP_NVMMU_SET_TCB:
+	case GL2_PT_OP_NVMMU_INVAL_TCB:
+	case GL2_PT_OP_NVMMU_RESET_CTRL:
 		if (pt->mode == GL2_PT_MODE_REGS) {
 			res.rc = GL2_PT_ERR_OPNOTSUPP;
 			break;
@@ -1906,6 +1912,43 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				res.rc = GL2_PT_ERR_INVAL;
 			else
 				res.rc = gl2_pt_dma_check_pa(pt, arg0, arg1, arg2);
+			break;
+		case GL2_PT_OP_NVMMU_REGISTER_MMIO:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else {
+				res.rc = gl2_pt_dma_nvmmu_register_mmio_ex(pt, cpu_id,
+									   arg0, arg1, arg2,
+									   arg3, &res.val);
+				gl2_ftpm_sync_dma_inv(pt, base, arg0);
+			}
+			break;
+		case GL2_PT_OP_NVMMU_CONFIG_QUEUE:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_config_queue(pt, cpu_id,
+								       arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_NVMMU_SET_TCB:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_set_tcb(pt, cpu_id,
+								  arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_NVMMU_INVAL_TCB:
+			if (arg2 != 0 || arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_inval_tcb(pt, cpu_id,
+								    arg0, arg1, &res.val);
+			break;
+		case GL2_PT_OP_NVMMU_RESET_CTRL:
+			if (arg2 != 0 || arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_reset_ctrl(pt, cpu_id, arg0, arg1);
 			break;
 		}
 		break;

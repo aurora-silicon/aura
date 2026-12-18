@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(14)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(15)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -93,7 +93,7 @@
 #define GL2_PT_OP_SET_PANIC_ENTRY	_GL2_PT_ULL(0x011E) /* x1=panic_entry_va, x2=panic_arg */
 #define GL2_PT_OP_PATCH_EXEC		_GL2_PT_ULL(0x011F) /* x1=va, x2=insn|buf_pa|u64, x3=cnt, x4=flags -> x1=fail_idx */
 
-/* DMA mediation opcode ranges (0x0120..0x014F; DART & SART active in v1.9) */
+/* DMA mediation opcode ranges (0x0120..0x014F; DART/SART active in v1.14, NVMMU in v1.15) */
 #define GL2_PT_OP_DART_BASE		_GL2_PT_ULL(0x0120) /* 0x0120..0x012F: Apple DART IOMMU tables & regs */
 #define GL2_PT_OP_DART_REGISTER_MMIO	_GL2_PT_ULL(0x0120) /* x1=pa_base, x2=size, x3=dart_flags */
 #define GL2_PT_OP_DART_WRITE_MMIO32	_GL2_PT_ULL(0x0121) /* x1=mmio_va, x2=val32, x3=flags(0) */
@@ -103,10 +103,15 @@
 #define GL2_PT_OP_DART_END		_GL2_PT_ULL(0x012F)
 #define GL2_PT_OP_GPU_UAT_BASE		_GL2_PT_ULL(0x0130) /* 0x0130..0x013F: GPU UAT tables & TTBAT (reserved) */
 #define GL2_PT_OP_GPU_UAT_END		_GL2_PT_ULL(0x013F)
-#define GL2_PT_OP_NVME_DMA_BASE		_GL2_PT_ULL(0x0140) /* 0x0140..0x014F: ANS2 SART & DMA checks */
+#define GL2_PT_OP_NVME_DMA_BASE		_GL2_PT_ULL(0x0140) /* 0x0140..0x014F: ANS2 SART, NVMMU & DMA checks */
 #define GL2_PT_OP_SART_REGISTER_MMIO	_GL2_PT_ULL(0x0140) /* x1=pa_base, x2=size, x3=sart_flags */
 #define GL2_PT_OP_SART_WRITE_MMIO32	_GL2_PT_ULL(0x0141) /* x1=mmio_va, x2=val32, x3=flags(0) */
 #define GL2_PT_OP_DMA_CHECK_PA		_GL2_PT_ULL(0x0142) /* x1=pa, x2=size, x3=flags(0) */
+#define GL2_PT_OP_NVMMU_REGISTER_MMIO	_GL2_PT_ULL(0x0143) /* x1=nvmmu_page_pa, x2=size, x3=flags, x4=ctrl_status_pa */
+#define GL2_PT_OP_NVMMU_CONFIG_QUEUE	_GL2_PT_ULL(0x0144) /* x1=nvmmu_page_pa, x2=qid|num<<8|flags<<16, x3=tcb_pa, x4=0 */
+#define GL2_PT_OP_NVMMU_SET_TCB		_GL2_PT_ULL(0x0145) /* x1=nvmmu_page_pa, x2=qid|tag<<8|nprps<<16|flags<<32, x3=req_pa, x4=shadow_prp_pa */
+#define GL2_PT_OP_NVMMU_INVAL_TCB	_GL2_PT_ULL(0x0146) /* x1=nvmmu_page_pa, x2=qid|tag<<8|flags<<16 -> x1=tcb_stat */
+#define GL2_PT_OP_NVMMU_RESET_CTRL	_GL2_PT_ULL(0x0147) /* x1=nvmmu_page_pa, x2=flags */
 #define GL2_PT_OP_NVME_DMA_END		_GL2_PT_ULL(0x014F)
 #define GL2_PT_OP_SET_GUEST_VBAR	_GL2_PT_ULL(0x0150) /* x1=vbar_va, x2=slot(0..3), x3=flags(0) */
 
@@ -138,6 +143,7 @@
 #define GL2_PT_FEAT_PATCH_EXEC		(_GL2_PT_ULL(1) << 24) /* GL2_PT_OP_PATCH_EXEC mediated text patching */
 #define GL2_PT_FEAT_ADOPT_DIAG		(_GL2_PT_ULL(1) << 25) /* Structured ADOPT refusal diag in RO_VIEW + GET_LAST_ERR */
 #define GL2_PT_FEAT_GUEST_VBAR		(_GL2_PT_ULL(1) << 26) /* Pre-arming SET_GUEST_VBAR + atomic VBAR swap on guest ctx */
+#define GL2_PT_FEAT_DMA_NVMMU		(_GL2_PT_ULL(1) << 27) /* ANS2 NVMMU TCB/PRP ownership, shadow PRP & MMIO mediation */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -172,6 +178,7 @@
 #define GL2_PT_CAP_DMA_INV_RO_SIZE	_GL2_PT_ULL(29) /* Byte size of struct gl2_pt_dma_inv_view */
 #define GL2_PT_CAP_DMA_LEAF_RO_OFF	_GL2_PT_ULL(30) /* Offset of gl2_pt_dma_leaf_view in RO_VIEW */
 #define GL2_PT_CAP_DMA_LEAF_RO_SIZE	_GL2_PT_ULL(31) /* Byte size of struct gl2_pt_dma_leaf_view */
+#define GL2_PT_CAP_MAX_DMA_NVMMU	_GL2_PT_ULL(32) /* Maximum registered ANS2 NVMMU controllers */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -200,10 +207,10 @@
 #define GL2_PT_FRAME_S2_PT		_GL2_PT_U(4) /* Stage-2 (guest IPA->PA) 16 KiB page-table page */
 #define GL2_PT_FRAME_USER_4K_PT		_GL2_PT_U(5) /* 16 KiB frame holding up to 4 x 4 KiB user sub-tables */
 #define GL2_PT_FRAME_USER_64K_PT	_GL2_PT_U(6) /* 4 contiguous 16 KiB frames = one 64 KiB user table */
-/* DMA mediation frame types (kernel-RO; DART_PT active in v1.9, GPU_UAT_PT/NVMMU_TCB reserved) */
+/* DMA mediation frame types (kernel-RO; DART_PT active in v1.14, NVMMU_TCB in v1.15) */
 #define GL2_PT_FRAME_DART_PT		_GL2_PT_U(7) /* Apple DART IOMMU page-table page */
 #define GL2_PT_FRAME_GPU_UAT_PT		_GL2_PT_U(8) /* RESERVED: GPU UAT page-table / TTBAT page */
-#define GL2_PT_FRAME_NVMMU_TCB		_GL2_PT_U(9) /* RESERVED: ANS2 NVMMU queue-table (TCB) page */
+#define GL2_PT_FRAME_NVMMU_TCB		_GL2_PT_U(9) /* ANS2 NVMMU TCB array or shadow PRP page */
 
 /* User translation granules and flags for GL2_PT_OP_SWITCH_USER_ROOT (x2, x3, x4) */
 #define GL2_PT_GRANULE_16K		_GL2_PT_U(0)
@@ -503,11 +510,34 @@
 #define GL2_PT_RETYPE_IS_ROOT		(_GL2_PT_ULL(1) << 1) /* Frame may be loaded as a table root */
 #define GL2_PT_RETYPE_DART2		(_GL2_PT_ULL(1) << 2) /* DART_PT: 0=DART1 (T8020), 1=DART2 (T8110) */
 
-/* DMA mediation constants (0x0120..0x0124, 0x0140..0x0142) */
+/* DMA mediation constants (0x0120..0x0124, 0x0140..0x0147) */
 #define GL2_PT_MAX_DMA_MMIO		_GL2_PT_U(128)
 #define GL2_PT_MAX_DMA_TTBR_PINS	_GL2_PT_U(256)
 #define GL2_PT_MAX_DMA_TLBI_PINS	_GL2_PT_U(256)
 #define GL2_PT_MAX_DMA_TLBI_PINS_PER_DART _GL2_PT_U(64)
+#define GL2_PT_MAX_DMA_NVMMU		_GL2_PT_U(2)
+#define GL2_PT_NVMMU_MAX_TAGS		_GL2_PT_U(64)
+#define GL2_PT_NVMMU_MAX_PRPS		_GL2_PT_U(2046) /* Fits in one 16 KiB shadow PRP page */
+
+/* GL2_PT_OP_RETYPE(GL2_PT_FRAME_NVMMU_TCB) role selector in pt_level (x3) */
+#define GL2_PT_NVMMU_ROLE_TCB		_GL2_PT_U(0) /* 64 x 128 B TCB table page */
+#define GL2_PT_NVMMU_ROLE_PRP		_GL2_PT_U(1) /* 16 KiB shadow PRP list page */
+
+/* GL2_PT_OP_NVMMU_REGISTER_MMIO flags (x3) */
+#define GL2_PT_NVMMU_MMIO_F_SECURE_LSQ	(_GL2_PT_ULL(1) << 0) /* SECURE_LINEAR_SQ_CTRL (+0x13c) */
+#define GL2_PT_NVMMU_MMIO_F_WRITEQ_32	(_GL2_PT_ULL(1) << 1) /* Program 64-bit TCB_BASE as lo/hi 32-bit writes */
+#define GL2_PT_NVMMU_MMIO_FLAGS_MASK	(GL2_PT_NVMMU_MMIO_F_SECURE_LSQ | \
+					 GL2_PT_NVMMU_MMIO_F_WRITEQ_32)
+
+/* GL2_PT_OP_NVMMU_CONFIG_QUEUE / SET_TCB / INVAL_TCB queue IDs and flags */
+#define GL2_PT_NVMMU_Q_ASQ		_GL2_PT_U(0)
+#define GL2_PT_NVMMU_Q_IOSQ		_GL2_PT_U(1)
+#define GL2_PT_NVMMU_CFG_F_ENABLE_LSQ	(_GL2_PT_ULL(1) << 0) /* Enable SECURE_LINEAR_SQ_CTRL (+0x13c) */
+#define GL2_PT_NVMMU_CFG_F_LSQ_ONLY	(_GL2_PT_ULL(1) << 1) /* Write SECURE_LINEAR_SQ_CTRL only (skip TCB_BASE) */
+#define GL2_PT_NVMMU_CFG_FLAGS_MASK	(GL2_PT_NVMMU_CFG_F_ENABLE_LSQ | \
+					 GL2_PT_NVMMU_CFG_F_LSQ_ONLY)
+#define GL2_PT_NVMMU_RESET_F_STOPPED	(_GL2_PT_ULL(1) << 0) /* Allow releasing stale TCBs after verified CC/CSTS stop */
+#define GL2_PT_NVMMU_RESET_FLAGS_MASK	GL2_PT_NVMMU_RESET_F_STOPPED
 
 /* GL2_PT_OP_DART_REGISTER_MMIO flags (x3) */
 #define GL2_PT_DART_MMIO_F_T8110	(_GL2_PT_ULL(1) << 0) /* T8110 MMIO layout (else T8020/T6000) */
@@ -587,6 +617,24 @@ struct gl2_pt_at_req {
 	uint32_t at_op;
 	uint32_t flags;
 	uint64_t reserved[2];
+};
+
+/*
+ * ANS2 NVMMU TCB template passed by physical address to GL2_PT_OP_NVMMU_SET_TCB.
+ * Layout matches hardware struct apple_nvmmu_tcb (128 bytes, naturally aligned).
+ */
+struct gl2_pt_nvmmu_tcb_req {
+	uint8_t opcode;
+	uint8_t dma_flags;
+	uint8_t command_id;
+	uint8_t unk0;
+	uint16_t length;
+	uint8_t unk1[18];
+	uint64_t prp1;
+	uint64_t prp2;
+	uint8_t unk2[16];
+	uint8_t aes_iv[8];
+	uint8_t aes_key[64];
 };
 
 /*
@@ -706,6 +754,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_KIND_NONE		_GL2_PT_U(0)
 #define GL2_DMA_INV_KIND_DART		_GL2_PT_U(1)
 #define GL2_DMA_INV_KIND_SART		_GL2_PT_U(2)
+#define GL2_DMA_INV_KIND_NVMMU		_GL2_PT_U(3)
 
 #define GL2_DMA_INV_S_SCANNING		(_GL2_PT_U(1) << 0)
 #define GL2_DMA_INV_S_READY		(_GL2_PT_U(1) << 1)

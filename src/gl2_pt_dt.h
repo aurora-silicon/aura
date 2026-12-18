@@ -100,6 +100,13 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 			     bool unmediated);
 
 /*
+ * Record the expected 16 KiB-aligned NVMe controller status register page
+ * paired with a mediated NVMMU register page prior to ADOPT and sealing.
+ */
+int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
+				uint64_t status_pa);
+
+/*
  * Add one 16 KiB-aligned non-RAM MMIO window to the sealed DART leaf allowlist
  * prior to ADOPT. Overlapping/adjacent ranges are merged. Returns 0 on success
  * (or when @pa_base+@size overlaps RAM, which is governed by ordinary-RAM

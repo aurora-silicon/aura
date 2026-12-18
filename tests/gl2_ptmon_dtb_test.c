@@ -572,7 +572,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		};
 
 		/* Pre-ADOPT: 16 mediated + 6 ro-sealed / 18 unmediated; deferred USB ranges are NOT RO. */
-		assert(inv_total == 40U && inv_total - inv_unmed == 22U && inv_unmed == 18U);
+		assert(inv_total == 41U && inv_total - inv_unmed == 23U && inv_unmed == 18U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(!gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
 		/* Run ADOPT: all 4 deferred USB DARTs promote -> 26 protected (20 mediated + 6 ro-sealed) / 14 unmediated. */
@@ -583,7 +583,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)
 				post_unmed++;
 		}
-		assert(post_unmed == 14U && inv_total - post_unmed == 26U);
+		assert(post_unmed == 14U && inv_total - post_unmed == 27U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
 		inv_unmed = post_unmed;
@@ -714,7 +714,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 	if (mode == SIM_OFF_J713) {
 		assert(sctx.expected_quiesced_cnt == 7U);
 		assert(sctx.forced_cnt == 1U);
-		assert(inv_total == 40U && inv_total - inv_unmed == 26U && inv_unmed == 14U);
+		assert(inv_total == 41U && inv_total - inv_unmed == 27U && inv_unmed == 14U);
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
@@ -780,15 +780,15 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		bool is_k114c = strstr(base, "k114c") != NULL;
 
 		if (is_j313)
-			assert(inv_total == 33U && inv_total - inv_unmed == 28U && inv_unmed == 5U);
+			assert(inv_total == 34U && inv_total - inv_unmed == 29U && inv_unmed == 5U);
 		if (is_j713)
-			assert(inv_total == 40U && inv_total - inv_unmed == 27U && inv_unmed == 13U);
+			assert(inv_total == 41U && inv_total - inv_unmed == 28U && inv_unmed == 13U);
 		if (is_j716c) {
 			static const uint64_t j716c_dis_nopd[] = {
 				0x412000000ULL, 0x410000000ULL,
 				0x413000000ULL, 0x48a180000ULL,
 			};
-			assert(inv_total == 58U && inv_total - inv_unmed == 29U && inv_unmed == 29U);
+			assert(inv_total == 59U && inv_total - inv_unmed == 30U && inv_unmed == 29U);
 			for (size_t k = 0; k < sizeof(j716c_dis_nopd) / sizeof(j716c_dis_nopd[0]); k++) {
 				bool found = false;
 
@@ -952,7 +952,11 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 						bool exact = (npa == r->pa_base && nsz == r->size);
 						bool contained = (npa >= r->pa_base &&
 								  npa + nsz <= r->pa_base + r->size);
-						if (!exact && !contained) {
+						bool is_nvmmu_slice = (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU &&
+								       strncmp(nm, "nvme@", 5) == 0 &&
+								       npa + 0x28000ULL == r->pa_base &&
+								       r->size == GL2_PT_PAGE_SIZE);
+						if (!exact && !contained && !is_nvmmu_slice) {
 							bool matched = false;
 
 							for (size_t e = 0; e < exp_reg_cnt; e++) {
@@ -1056,7 +1060,8 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			const char *nname = find_node_name_for_pa(fdt, r->pa_base, &okay);
 
 			printf("  [%02u] %-4s 0x%010lx+0x%-6x %-10s %-16s(%u) %-8s %s\n",
-			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
+			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
+				  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" : "dart",
 			       (unsigned long)r->pa_base, r->size,
 			       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 			       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
