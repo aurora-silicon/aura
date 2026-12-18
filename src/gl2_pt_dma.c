@@ -62,6 +62,9 @@
 
 #define GL2_DART2_PARAMS2		0x04ULL
 #define GL2_DART2_PARAMS2_CTC		(1U << 4)
+#define GL2_DART2_PARAMS3		0x08ULL
+#define GL2_DART2_PARAMS3_VER_MASK	0xFFFFU
+#define GL2_DART2_VER_V2		0x0202U
 #define GL2_DART2_PARAMS4		0x0CULL
 #define GL2_DART2_PARAMS4_NUM_SIDS_MASK	0x1FFU
 #define GL2_DART2_TLB_CMD		0x80ULL
@@ -2238,6 +2241,23 @@ static int gl2_dma_dart_adopt_live_ex(struct gl2_pt_state *pt, uint32_t mmio_idx
 			if (p2 & GL2_DART2_PARAMS2_CTC)
 				r->state |= GL2_DMA_MMIO_S_HAS_CTC;
 		}
+		if (r->size >= GL2_DART2_PARAMS3 + 4ULL) {
+			uint32_t p3 = gl2_dma_hw_read32(pt,
+							gl2_dma_range_mon_va(r, GL2_DART2_PARAMS3),
+							r->pa_base + GL2_DART2_PARAMS3);
+			uint16_t ver = (p3 != 0xFFFFFFFFU) ?
+				       (uint16_t)(p3 & GL2_DART2_PARAMS3_VER_MASK) : 0U;
+			uint16_t prev = __atomic_load_n(&pt->dma.mmio_version[mmio_idx],
+							__ATOMIC_ACQUIRE);
+
+			if (prev != 0U) {
+				if (ver != 0U && ver != prev)
+					return GL2_PT_ERR_ACCES;
+			} else if (ver != 0U) {
+				__atomic_store_n(&pt->dma.mmio_version[mmio_idx], ver,
+						 __ATOMIC_RELEASE);
+			}
+		}
 		uint32_t num_sids = 256U;
 
 		if (r->size >= 16ULL) {
@@ -2689,6 +2709,7 @@ gl2_dma_adopt_merge_defer_leaves_locked(struct gl2_pt_state *pt, uint32_t cnt,
 			r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_FAULT;
 			pt->dma.mmio_probe_flags[i] &=
 				(uint8_t)~GL2_DMA_PROBE_F_REPROBE_PROMOTED;
+			__atomic_store_n(&pt->dma.mmio_version[i], 0U, __ATOMIC_RELEASE);
 		}
 	}
 }
@@ -2740,6 +2761,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 				r->state = (uint16_t)((r->state & ~GL2_DMA_MMIO_S_DEFER_USB) |
 						      GL2_DMA_MMIO_S_UNMEDIATED);
 				r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LIVE_USB;
+				__atomic_store_n(&pt->dma.mmio_version[i], 0U, __ATOMIC_RELEASE);
 				continue;
 			}
 		}
@@ -2932,6 +2954,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 				r->reason = (uint8_t)(hw_locked ?
 						      GL2_DMA_INV_REASON_UNMED_LOCKED :
 						      GL2_DMA_INV_REASON_UNMED_FAULT);
+				__atomic_store_n(&pt->dma.mmio_version[i], 0U, __ATOMIC_RELEASE);
 				continue;
 			}
 			if (err_out) {
@@ -2960,6 +2983,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 								    GL2_DMA_MMIO_S_HAS_CTC)) |
 						      GL2_DMA_MMIO_S_UNMEDIATED);
 				r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LIVE_USB;
+				__atomic_store_n(&pt->dma.mmio_version[i], 0U, __ATOMIC_RELEASE);
 				continue;
 			}
 			r->state = (uint16_t)((r->state & ~(GL2_DMA_MMIO_S_UNMEDIATED |
@@ -2992,6 +3016,7 @@ fail:
 			rj->state = orig_state[j];
 			rj->reason = orig_reason[j];
 			pt->dma.mmio_probe_flags[j] = orig_pflags[j];
+			__atomic_store_n(&pt->dma.mmio_version[j], 0U, __ATOMIC_RELEASE);
 		} else if (rj->kind == GL2_PT_DMA_MMIO_KIND_SART) {
 			gl2_dma_rollback_sart_pins_locked(pt, j);
 			rj->state &= ~GL2_DMA_MMIO_S_SART_SNAP;
@@ -2999,6 +3024,7 @@ fail:
 			   !(rj->state & GL2_DMA_MMIO_S_READY)) {
 			gl2_dma_rollback_mmio_locked(pt, j);
 			rj->state &= ~(GL2_DMA_MMIO_S_HAS_CTC | GL2_DMA_MMIO_S_ADOPTED);
+			__atomic_store_n(&pt->dma.mmio_version[j], 0U, __ATOMIC_RELEASE);
 		}
 		if ((mapped_here[j >> 6] & (1ULL << (j & 63U))) != 0ULL) {
 			gl2_dma_unmap_mon_mmio_locked(pt, rj->mon_va_off, rj->size);
@@ -3176,8 +3202,10 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 		uint16_t clr_mask = (uint16_t)(GL2_DMA_MMIO_S_SCANNING |
 					       GL2_DMA_MMIO_S_READY);
 
-		if (!had_adopted || downgraded_unmed)
+		if (!had_adopted || downgraded_unmed) {
 			clr_mask |= (uint16_t)GL2_DMA_MMIO_S_HAS_CTC;
+			__atomic_store_n(&pt->dma.mmio_version[idx], 0U, __ATOMIC_RELEASE);
+		}
 		uint16_t fail_st = (uint16_t)(r->state & ~clr_mask);
 		if (hw_locked) {
 			/*
@@ -3696,26 +3724,48 @@ int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 		}
 		if (off == GL2_DART2_TLB_CMD) {
 			/*
-			 * Exact T8110 TLB_CMD allowlist (refuse everything else):
-			 *   0x0000: FLUSH_ALL (drains all streams)
-			 *   0x8000: V2 | FLUSH_ALL (drains all streams)
-			 *   0x0100..0x01FF: FLUSH_SID (sid in [7:0])
-			 *   0x8100..0x81FF: V2 | FLUSH_SID (sid in [7:0])
-			 *   0x2000: STT | FLUSH_ALL (pre-V2 powerdown; does NOT release pins)
-			 *   0xA000: V2 | STT | FLUSH_ALL (powerdown; accepted, does NOT release pins)
-			 *   0x0400: FLUSH_UNLOCK (sid == 0; accepted, does NOT release pins)
+			 * Version-gated T8110 TLB_CMD allowlist (refuse everything else).
+			 * Hardware version is PARAMS3[15:0], read by the monitor at
+			 * ADOPT/claim (0 = unknown):
+			 *   0x0000: FLUSH_ALL (accepted on every version, drains all)
+			 *   0x8000: V2 | FLUSH_ALL (ver >= 0x0202 only, drains all)
+			 *   0x0100..0x01FF: FLUSH_SID (ver known and < 0x0202, drains sid)
+			 *   0x8100..0x81FF: V2 | FLUSH_SID (ver >= 0x0202 only, drains sid)
+			 *   0x2000: STT | FLUSH_ALL (ver known and < 0x0202, non-drain)
+			 *   0xA000: V2 | STT | FLUSH_ALL (ver >= 0x0202 only, non-drain)
+			 *   0x0400: FLUSH_UNLOCK (sid == 0, non-drain)
 			 */
+			uint16_t ver = __atomic_load_n(&pt->dma.mmio_version[mmio_idx],
+						       __ATOMIC_ACQUIRE);
+			bool ver_known = (ver != 0U);
+			bool is_v2 = (ver >= GL2_DART2_VER_V2);
 			bool is_drain = false;
 			bool drain_all = false;
 			uint32_t sid = val & GL2_DART2_TLB_CMD_SID_MASK;
 
-			if (val == 0x0000U || val == 0x8000U) {
+			if (val == 0x0000U) {
 				is_drain = true;
 				drain_all = true;
-			} else if ((val & ~0xFFU) == 0x0100U || (val & ~0xFFU) == 0x8100U) {
+			} else if (val == 0x8000U) {
+				if (!is_v2)
+					return GL2_PT_ERR_ACCES;
 				is_drain = true;
-			} else if (val == 0x2000U || val == 0xA000U ||
-				   val == (GL2_DART2_TLB_CMD_OP_UNLOCK <<
+				drain_all = true;
+			} else if ((val & ~0xFFU) == 0x0100U) {
+				if (!ver_known || is_v2)
+					return GL2_PT_ERR_ACCES;
+				is_drain = true;
+			} else if ((val & ~0xFFU) == 0x8100U) {
+				if (!is_v2)
+					return GL2_PT_ERR_ACCES;
+				is_drain = true;
+			} else if (val == 0x2000U) {
+				if (!ver_known || is_v2)
+					return GL2_PT_ERR_ACCES;
+			} else if (val == 0xA000U) {
+				if (!is_v2)
+					return GL2_PT_ERR_ACCES;
+			} else if (val == (GL2_DART2_TLB_CMD_OP_UNLOCK <<
 					   GL2_DART2_TLB_CMD_OP_SHIFT)) {
 				is_drain = false;
 			} else {

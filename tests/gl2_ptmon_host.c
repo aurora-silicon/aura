@@ -7427,6 +7427,8 @@ static void test_dma_isolation_dart_and_sart(void)
 	test_inv_add(&env.pt, dart_usb4_pa, GL2_PT_PAGE_SIZE, GL2_PT_DMA_MMIO_KIND_DART,
 		     GL2_PT_DART_MMIO_F_T8020_USB4, false);
 
+	env.mmio_bank_base[0] = dart2_pa;
+	env.mmio_bank_regs[0][0x08 >> 2] = 0x0200U; /* pre-V2 T8110 PARAMS3 */
 	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, dart2_pa, GL2_PT_PAGE_SIZE,
 					     GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
 	/* Idempotent re-register OK; mismatched kind/flags ACCES */
@@ -7921,6 +7923,9 @@ static void test_dma_tlbi_seq_and_sel_snapshot(void)
 	test_inv_add(&env.pt, d2_pa, 0x4000ULL, GL2_PT_DMA_MMIO_KIND_DART,
 		     GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT, false);
 	test_inv_add(&env.pt, d1_pa, 0x4000ULL, GL2_PT_DMA_MMIO_KIND_DART, 0U, false);
+	env.mmio_bank_base[0] = d2_pa;
+	env.mmio_bank_base[1] = d1_pa;
+	env.mmio_bank_regs[0][0x08 >> 2] = 0x0200U; /* pre-V2 T8110 PARAMS3 */
 	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, d2_pa, 0x4000ULL,
 					     GL2_PT_DART_MMIO_F_T8110 |
 					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
@@ -7929,8 +7934,6 @@ static void test_dma_tlbi_seq_and_sel_snapshot(void)
 				  mk_l3_pte(d2_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
 				  mk_l3_pte(d1_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
-	env.mmio_bank_base[0] = d2_pa;
-	env.mmio_bank_base[1] = d1_pa;
 
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_r2), GL2_PT_FRAME_DART_PT, 2,
 			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_RETYPE_DART2) == GL2_PT_OK);
@@ -8193,6 +8196,10 @@ static void test_dma_remap_and_per_dart_quarantine(void)
 		     GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT, false);
 	test_inv_add(&env.pt, db_pa, 0x4000ULL, GL2_PT_DMA_MMIO_KIND_DART,
 		     GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT, false);
+	env.mmio_bank_base[0] = da_pa;
+	env.mmio_bank_base[1] = db_pa;
+	env.mmio_bank_regs[0][0x08 >> 2] = 0x0200U;
+	env.mmio_bank_regs[1][0x08 >> 2] = 0x0200U;
 	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, da_pa, 0x4000ULL,
 					     GL2_PT_DART_MMIO_F_T8110 |
 					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
@@ -8203,8 +8210,6 @@ static void test_dma_remap_and_per_dart_quarantine(void)
 				  mk_l3_pte(da_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
 				  mk_l3_pte(db_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
-	env.mmio_bank_base[0] = da_pa;
-	env.mmio_bank_base[1] = db_pa;
 
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ra), GL2_PT_FRAME_DART_PT, 2,
 			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_RETYPE_DART2) == GL2_PT_OK);
@@ -8465,8 +8470,9 @@ static __attribute__((noinline)) void test_dma_inventory_and_pin_hardening(void)
 		env.mmio_bank_base[4] = s4_pa;
 		env.mmio_bank_base[5] = s4_bad_pa;
 
-		/* Enable PARAMS2.CTC (bit 4) on d2_pa */
+		/* Enable PARAMS2.CTC (bit 4) and pre-V2 PARAMS3 on d2_pa */
 		env.mmio_bank_regs[0][0x04 >> 2] = (1U << 4);
+		env.mmio_bank_regs[0][0x08 >> 2] = 0x0200U;
 
 		test_inv_add(&env.pt, d2_pa, 0x8000ULL, GL2_PT_DMA_MMIO_KIND_DART,
 			     GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT, false);
@@ -8560,12 +8566,13 @@ static __attribute__((noinline)) void test_dma_inventory_and_pin_hardening(void)
 		assert(gl2_fr_aux_cnt(env.frames[pfn_lr0]) == 1U);
 		assert(env.pt.dma.mmio[2].remap_targets == 1ULL);
 
-		/* TLB_CMD allowlist + CTC-aware drain + DART1 SEL busy */
+		/* TLB_CMD allowlist (pre-V2) + CTC-aware drain + DART1 SEL busy */
 		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x0000U, 0) == GL2_PT_OK);
-		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x8000U, 0) == GL2_PT_OK);
-		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0xA000U, 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x8000U, 0) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0xA000U, 0) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x2000U, 0) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x0105U, 0) == GL2_PT_OK);
-		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x8105U, 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x8105U, 0) == GL2_PT_ERR_ACCES);
 		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x0400U, 0) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x0200U, 0) == GL2_PT_ERR_ACCES);
 		assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL, 0x8001U, 0) == GL2_PT_ERR_ACCES);
@@ -9132,6 +9139,7 @@ static __attribute__((noinline)) void test_dma_exempt_consumers_and_busy_gates(v
 	/* BUSY gates for 0x0400, 0xA000, CTC_FLUSH; 0xA000 does not drain pins */
 	env->mmio_bank_base[0] = pa_med;
 	env->mmio_bank_regs[0][0x04 >> 2] = (1U << 4); /* PARAMS2.CTC */
+	env->mmio_bank_regs[0][0x08 >> 2] = 0x0202U;   /* V2 T8110 PARAMS3 */
 	assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, pa_med, 0x4000ULL, t8110_f) == GL2_PT_OK);
 	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl3), 0,
 				  mk_l3_pte(pa_med, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
@@ -9744,6 +9752,7 @@ struct dma_mmio_ctx {
 	uint32_t ps_val[2];
 	uint64_t dart_pa[2];
 	uint32_t dart_reads[2];
+	uint32_t dart_version[2];
 	bool dart_locked[2];
 	bool ttbr_ro[2];
 	bool ttbr_partial_latch[2];
@@ -9805,6 +9814,8 @@ static uint32_t dma_host_mmio_read32(uint64_t mon_va, uint64_t pa, void *opaque)
 			}
 			if (off == 0x04ULL)
 				return c->has_ctc[i] ? (1U << 4) : 0U;
+			if (off == 0x08ULL)
+				return c->dart_version[i];
 			if (off == 0x0CULL)
 				return 4U;
 			if (off == 0x80ULL)
@@ -9971,6 +9982,8 @@ static __attribute__((noinline)) void test_dma_adopt_pins_and_ttbr_readback(void
 	mctx.ps_pa[1] = pa_ps1;
 	mctx.dart_pa[0] = pa_d0;
 	mctx.dart_pa[1] = pa_d1;
+	mctx.dart_version[0] = 0x0200U;
+	mctx.dart_version[1] = 0x0200U;
 	mctx.sid0_tcr[0] = 1U; /* T8110 TCR_TRANSLATE_EN */
 	mctx.sid0_ttbr[0] = (uint32_t)(((pfn_pa(pfn_r0) >> 14) << 2) | 1U);
 	hops.mmio_read32 = dma_host_mmio_read32;
@@ -10129,6 +10142,7 @@ static __attribute__((noinline)) void test_dma_adopt_pins_and_ttbr_readback(void
 	       GL2_PT_ERR_OPNOTSUPP);
 	assert((env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U);
 	assert((env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_ADOPTED) == 0U);
+	assert(env->pt.dma.mmio_version[0] == 0U);
 	assert(env->pt.dma.ttbr_pin_count == 1U);
 
 	/* gl2_pt_dma_adopt_finalize_ex reports IOMMU PA, subcode, and packed PD states */
@@ -10409,6 +10423,8 @@ static __attribute__((noinline)) void test_dma_deferred_usb_and_sart_v3_policy(v
 	mctx.ps_val[0] = 0xFFU;
 	mctx.dart_pa[0] = pa_d0;
 	mctx.dart_pa[1] = pa_d1;
+	mctx.dart_version[0] = 0x0200U;
+	mctx.dart_version[1] = 0x0200U;
 	mctx.dart_locked[1] = true; /* causes non-USB ADOPT failure */
 	env->pt.host_ops = &hops;
 	env->pt.host_opaque = &mctx;
@@ -10417,6 +10433,7 @@ static __attribute__((noinline)) void test_dma_deferred_usb_and_sart_v3_policy(v
 		(GL2_DMA_MMIO_S_UNMEDIATED | GL2_DMA_MMIO_S_DEFER_USB)) ==
 	       (GL2_DMA_MMIO_S_UNMEDIATED | GL2_DMA_MMIO_S_DEFER_USB));
 	assert(env->pt.dma.mmio_probe_flags[0] == 0U);
+	assert(env->pt.dma.mmio_version[0] == 0U);
 	assert(env->pt.dma.leaf_mmio_count == 0U);
 	env_destroy(env);
 
@@ -10635,6 +10652,241 @@ static __attribute__((noinline)) void test_dma_slot_tlbi_and_atomic_leaf_merge(v
 	free(env);
 }
 
+static __attribute__((noinline)) void test_dma_t8110_tlb_cmd_version_gate(void)
+{
+	static const uint32_t versions[] = { 0U, 0xFFFFFFFFU, 0x0200U, 0x0201U, 0x0202U, 0x0204U };
+	const uint64_t t8110_f = GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT;
+
+	for (size_t vi = 0; vi < sizeof(versions) / sizeof(versions[0]); vi++) {
+		struct test_env *env = calloc(1, sizeof(*env));
+		assert(env != NULL);
+		env_init_pre_activate(env);
+
+		const uint64_t dart_pa = 0x380000000ULL;
+		const uint64_t ps_pa = 0x23B700000ULL;
+		const uint64_t va_base = 0xFFFF000000000000ULL;
+		const uint64_t pfn_kl0 = 330, pfn_kl1 = 331, pfn_kl2 = 332, pfn_kl3 = 333;
+		const uint64_t pfn_r = 340, pfn_l3 = 341, pfn_leaf = 342;
+
+		assert(gl2_pt_dma_inventory_add(&env->pt, dart_pa, 0x4000ULL,
+						GL2_PT_DMA_MMIO_KIND_DART, t8110_f, false) == 0);
+		env->pt.dma.mmio[0].pd_start = 0U;
+		env->pt.dma.mmio[0].pd_count = 1U;
+		env->pt.dma.pd_psregs[0] = ps_pa;
+		env->pt.dma.pd_psreg_count = 1U;
+		env->pt.dma.inventory_sealed = 1U;
+		env->pt.active = 1U;
+
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+				     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+				     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+				     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+				     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl3), 0, mk_l3_pte(dart_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+		env->pt.kernel_root_pa = pfn_pa(pfn_kl0);
+		env->pt.active = 0U;
+
+		struct dma_mmio_ctx mctx;
+		struct gl2_pt_host_ops hops;
+
+		memset(&mctx, 0, sizeof(mctx));
+		memset(&hops, 0, sizeof(hops));
+		mctx.ps_pa[0] = ps_pa;
+		mctx.dart_pa[0] = dart_pa;
+		mctx.ps_val[0] = 0x00U; /* PWRGATE */
+		hops.mmio_read32 = dma_host_mmio_read32;
+		hops.mmio_write32 = dma_host_mmio_write32;
+		env->pt.host_ops = &hops;
+		env->pt.host_opaque = &mctx;
+
+		/* Power-gated at ADOPT: version stays 0 (unknown) until claim */
+		assert(gl2_pt_dma_adopt_finalize(&env->pt) == GL2_PT_OK);
+		assert(env->pt.dma.mmio_version[0] == 0U);
+		env->pt.active = 1U;
+
+		/* Power on and claim: monitor reads PARAMS3[15:0] (0xFFFFFFFF -> 0) */
+		mctx.ps_val[0] = 0xFFU;
+		mctx.dart_version[0] = versions[vi];
+		assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, dart_pa, 0x4000ULL, t8110_f) == GL2_PT_OK);
+		uint16_t want_ver = (versions[vi] != 0xFFFFFFFFU) ? (uint16_t)(versions[vi] & 0xFFFFU) : 0U;
+		assert(env->pt.dma.mmio_version[0] == want_ver);
+
+		bool known = (want_ver != 0U);
+		bool is_v2 = (want_ver >= 0x0202U);
+
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_r), GL2_PT_FRAME_DART_PT, 2,
+				     GL2_PT_RETYPE_DART2 | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_l3), GL2_PT_FRAME_DART_PT, 3,
+				     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_r), 0, mk_dart2_pte(pfn_pa(pfn_l3)), 2) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x1000ULL, 1U, 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x1400ULL,
+						    1U | ((uint32_t)(pfn_pa(pfn_r) >> 14) << 2), 0) == GL2_PT_OK);
+
+		static const struct {
+			uint32_t cmd;
+			int mode; /* 0=always, 1=pre-v2, 2=v2 */
+			bool drains;
+		} cases[] = {
+			{ 0x0000U, 0, true },
+			{ 0x8000U, 2, true },
+			{ 0x0100U, 1, true },
+			{ 0x8100U, 2, true },
+			{ 0x2000U, 1, false },
+			{ 0xA000U, 2, false },
+			{ 0x0400U, 0, false },
+		};
+
+		for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+			assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 0,
+							   mk_dart2_pte(pfn_pa(pfn_leaf)), 3) == GL2_PT_OK);
+			assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 0, 0ULL, 3) == GL2_PT_OK);
+			assert(env->pt.dma.tlbi_pin_count == 1U);
+
+			bool expect_ok = (cases[ci].mode == 0) ||
+					 (cases[ci].mode == 1 && known && !is_v2) ||
+					 (cases[ci].mode == 2 && is_v2);
+			int64_t rc = gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x80ULL,
+								  cases[ci].cmd, 0);
+			assert(rc == (expect_ok ? GL2_PT_OK : GL2_PT_ERR_ACCES));
+			if (expect_ok && cases[ci].drains) {
+				assert(env->pt.dma.tlbi_pin_count == 0U);
+			} else {
+				assert(env->pt.dma.tlbi_pin_count == 1U);
+				assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x80ULL,
+								    0x0000U, 0) == GL2_PT_OK);
+				assert(env->pt.dma.tlbi_pin_count == 0U);
+			}
+		}
+
+		env_destroy(env);
+		free(env);
+	}
+
+	/* Active V2 DART at ADOPT records version; claim mismatch refused; 0/all-ones keeps it;
+	 * V2 two-stream 0x8100|sid flush drains only the targeted stream;
+	 * deferred-USB downgrade paths clear mmio_version. */
+	{
+		struct test_env *env = calloc(1, sizeof(*env));
+		assert(env != NULL);
+		env_init_pre_activate(env);
+
+		const uint64_t dart_pa = 0x380000000ULL;
+		const uint64_t usb_pa = 0x380010000ULL;
+		const uint64_t ps_pa = 0x23B700000ULL;
+		const uint64_t va_base = 0xFFFF000000000000ULL;
+		const uint64_t pfn_kl0 = 330, pfn_kl1 = 331, pfn_kl2 = 332, pfn_kl3 = 333;
+		const uint64_t pfn_r = 340, pfn_l3a = 341, pfn_l3b = 342, pfn_la = 343, pfn_lb = 344;
+		const uint64_t pfn_r2 = 345;
+
+		assert(gl2_pt_dma_inventory_add(&env->pt, dart_pa, 0x4000ULL,
+						GL2_PT_DMA_MMIO_KIND_DART, t8110_f, false) == 0);
+		assert(gl2_pt_dma_inventory_add(&env->pt, usb_pa, 0x4000ULL,
+						GL2_PT_DMA_MMIO_KIND_DART, t8110_f, true) == 0);
+		env->pt.dma.mmio[0].state |= GL2_DMA_MMIO_S_PROBED;
+		env->pt.dma.mmio[0].pd_start = 0U;
+		env->pt.dma.mmio[0].pd_count = 1U;
+		env->pt.dma.mmio[1].state |= GL2_DMA_MMIO_S_DEFER_USB;
+		env->pt.dma.mmio[1].pd_start = 0U;
+		env->pt.dma.mmio[1].pd_count = 1U;
+		env->pt.dma.pd_psregs[0] = ps_pa;
+		env->pt.dma.pd_psreg_count = 1U;
+		env->pt.dma.inventory_sealed = 1U;
+		env->pt.active = 1U;
+
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+				     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+				     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+				     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+				     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+		assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_kl3), 0, mk_l3_pte(dart_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+		env->pt.kernel_root_pa = pfn_pa(pfn_kl0);
+		env->pt.active = 0U;
+
+		struct dma_mmio_ctx mctx;
+		struct gl2_pt_host_ops hops;
+
+		memset(&mctx, 0, sizeof(mctx));
+		memset(&hops, 0, sizeof(hops));
+		mctx.ps_pa[0] = ps_pa;
+		mctx.ps_val[0] = 0xFFU; /* ACTIVE */
+		mctx.dart_pa[0] = dart_pa;
+		mctx.dart_version[0] = 0x0202U;
+		/* Deferred USB DART reads 0x0202 then fails quiesce (tcr_ro) -> cleared to 0 */
+		mctx.dart_pa[1] = usb_pa;
+		mctx.dart_version[1] = 0x0202U;
+		mctx.sid0_tcr[1] = 1U;
+		mctx.tcr_ro[1] = true;
+		hops.mmio_read32 = dma_host_mmio_read32;
+		hops.mmio_write32 = dma_host_mmio_write32;
+		env->pt.host_ops = &hops;
+		env->pt.host_opaque = &mctx;
+
+		assert(gl2_pt_dma_adopt_finalize(&env->pt) == GL2_PT_OK);
+		assert(env->pt.dma.mmio_version[0] == 0x0202U);
+		assert((env->pt.dma.mmio[1].state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U);
+		assert(env->pt.dma.mmio_version[1] == 0U);
+
+		env->pt.active = 1U;
+		/* Claim re-read mismatch -> ACCES, keeps recorded 0x0202 */
+		mctx.dart_version[0] = 0x0200U;
+		assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, dart_pa, 0x4000ULL, t8110_f) == GL2_PT_ERR_ACCES);
+		assert(env->pt.dma.mmio_version[0] == 0x0202U);
+		assert((env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_READY) == 0U);
+
+		/* Claim re-read of 0 -> succeeds, keeps recorded 0x0202 */
+		mctx.dart_version[0] = 0U;
+		assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, dart_pa, 0x4000ULL, t8110_f) == GL2_PT_OK);
+		assert(env->pt.dma.mmio_version[0] == 0x0202U);
+
+		/* Two-stream V2 flush isolation: 0x8100 drains SID 0 only, SID 1 stays quarantined */
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_r), GL2_PT_FRAME_DART_PT, 2,
+				     GL2_PT_RETYPE_DART2 | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_r2), GL2_PT_FRAME_DART_PT, 2,
+				     GL2_PT_RETYPE_DART2 | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_l3a), GL2_PT_FRAME_DART_PT, 3,
+				     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_l3b), GL2_PT_FRAME_DART_PT, 3,
+				     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_r), 0, mk_dart2_pte(pfn_pa(pfn_l3a)), 2) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_r2), 0, mk_dart2_pte(pfn_pa(pfn_l3b)), 2) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_l3a), 0, mk_dart2_pte(pfn_pa(pfn_la)), 3) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_l3b), 0, mk_dart2_pte(pfn_pa(pfn_lb)), 3) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x1000ULL, 1U, 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x1004ULL, 1U, 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x1400ULL,
+						    1U | ((uint32_t)(pfn_pa(pfn_r) >> 14) << 2), 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x1404ULL,
+						    1U | ((uint32_t)(pfn_pa(pfn_r2) >> 14) << 2), 0) == GL2_PT_OK);
+
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_l3a), 0, 0ULL, 3) == GL2_PT_OK);
+		assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_l3b), 0, 0ULL, 3) == GL2_PT_OK);
+		assert(env->pt.dma.tlbi_pin_count == 2U);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x80ULL, 0x8100U, 0) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env->frames[pfn_la]) == 0ULL);
+		assert(gl2_fr_ref_cnt(env->frames[pfn_lb]) == 1ULL);
+		assert(env->pt.dma.tlbi_pin_count == 1U);
+		assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, va_base + 0x80ULL, 0x8101U, 0) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env->frames[pfn_lb]) == 0ULL);
+		assert(env->pt.dma.tlbi_pin_count == 0U);
+
+		env_destroy(env);
+		free(env);
+	}
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -10693,6 +10945,7 @@ int main(void)
 	test_dma_adopt_pins_and_ttbr_readback();
 	test_dma_deferred_usb_and_sart_v3_policy();
 	test_dma_slot_tlbi_and_atomic_leaf_merge();
+	test_dma_t8110_tlb_cmd_version_gate();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.14)\n");
 	return 0;
 }

@@ -531,6 +531,7 @@ struct gl2_pt_dma_state {
 	struct gl2_pt_dma_defer_leaf defer_leaf_mmio[GL2_PT_MAX_DMA_DEFER_LEAF];
 	uint64_t pd_psregs[GL2_PT_MAX_DMA_PD_REGS];
 	uint8_t mmio_probe_flags[GL2_PT_MAX_DMA_MMIO];
+	uint16_t mmio_version[GL2_PT_MAX_DMA_MMIO]; /* T8110 PARAMS3[15:0]; 0 = unknown */
 };
 
 struct gl2_pt_frozen_slot {
