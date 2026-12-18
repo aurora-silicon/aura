@@ -1368,8 +1368,7 @@ int hv_psci_suspend_cpu(uint64_t power_state, uint64_t cpu_reentry_addr, uint64_
     UNUSED(context);
     if (hv_psci_suspend_check(power_state) != 0)
         return PSCI_STATUS_INVALID_PARAMETERS;
-    if (hv_psci_suspend_is_powerdown(power_state) && cpu_features->apple_sysregs_unlocked &&
-        !hv_windows_nested_el2_enabled()) {
+    if (hv_psci_suspend_is_powerdown(power_state) && cpu_features->apple_sysregs_unlocked) {
         hv_guest_deep_idle_wait();
         return PSCI_STATUS_SUCCESS;
     }

@@ -2639,6 +2639,8 @@ void hv_guest_idle_wait(void)
     hv_input_idle_poll();
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
         return;
+    if (hv_nv2_cpu_armed() && !hv_nv2_cpu_in_vm() && hv_nv2_l1_has_pending_irq())
+        return;
     if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF))) {
         /*
          * Bound the wait.  A virtual interrupt does not end a WFI executed at
@@ -2664,23 +2666,31 @@ void hv_guest_idle_wait(void)
         /* Unlocked idle path, same as the slice above: this is where most of
          * the change detection actually happens, because an idle guest exits
          * here constantly and a busy one does not need watching as closely. */
-        hv_arm_wfi_wake();
-        if (hv_nv2_cpu_in_vm())
-            hv_nv2_child_sync_tick();
-        cpu_wfi_stateless();
+        if (hv_sleep_is_prepared() && chip_id != T8152) {
+            hv_sleep_idle_standby();
+        } else {
+            hv_arm_wfi_wake();
+            if (hv_nv2_cpu_in_vm())
+                hv_nv2_child_sync_tick();
+            cpu_wfi_stateless();
+        }
     }
 }
 
 /*
  * Deep-retention guest idle wait for PSCI CPU_SUSPEND StateType == 1 on M1-M3
- * cores where CYC_OVRD is unlocked and nested EL2 is off. Uses WFI_MODE=3 with
- * full FP/SIMD save/restore and standby-aware wake timer arming.
+ * cores where CYC_OVRD is unlocked. Uses WFI_MODE=3 with full FP/SIMD
+ * save/restore, NV2 timer sync, and standby-aware wake timer arming.
  */
 void hv_guest_deep_idle_wait(void)
 {
     hv_el2_cause(HV_EL2_WFI);
     hv_windows_mtp_poll();
     hv_input_idle_poll();
+    if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
+        return;
+    if (hv_nv2_cpu_armed() && !hv_nv2_cpu_in_vm() && hv_nv2_l1_has_pending_irq())
+        return;
     if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
         __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
         hv_fb_convert_idle();
@@ -3560,6 +3570,21 @@ void hv_exc_fiq(struct exc_info *ctx)
     if (!tick && hv_mask_pending_tick()) {
         tick = true;
         hv_el2_cause(HV_EL2_TICK);
+    }
+
+    /*
+     * On non-NV2 unlocked-CYC_OVRD SoCs (M1-M3), trap guest WFI lazily while
+     * Modern Standby is prepared so every core enters WFI_MODE(3) retention in
+     * hv_guest_idle_wait(), then restore native zero-trap WFI on resume.
+     */
+    if (tick && cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_wfe_trap &&
+        !hv_nv2_cpu_armed()) {
+        u64 hcr = mrs(HCR_EL2);
+        bool want_twi = hv_sleep_is_prepared();
+        if (want_twi && !(hcr & HCR_TWI))
+            hv_write_hcr(hcr | HCR_TWI);
+        else if (!want_twi && (hcr & HCR_TWI))
+            hv_write_hcr(hcr & ~HCR_TWI);
     }
 
     int interruptible_cpu = hv_pinned_cpu;

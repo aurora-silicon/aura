@@ -84,7 +84,8 @@ extern u64 vuart_tx_overruns;
  * mailbox and keyboard (hv_windows_mtp_poll(), hv_input_idle_poll()) and the shadow FB band.  At
  * 25 Hz a key or touchpad event still reaches the guest within 40 ms.
  */
-#define HV_STANDBY_WFI_WAKE_RATE 25
+#define HV_STANDBY_WFI_WAKE_RATE           25
+#define HV_STANDBY_SECONDARY_WFI_WAKE_RATE 1
 
 DECLARE_SPINLOCK(bhl);
 
@@ -3137,9 +3138,14 @@ void hv_set_elr(u64 val)
 void hv_arm_wfi_wake(void)
 {
     u64 wake = __atomic_load_n(&hv_wfi_wake_interval, __ATOMIC_RELAXED);
+    int primary = hv_pinned_cpu == -1 ? hv_tick_owner() : hv_pinned_cpu;
+    if (hv_sleep_is_prepared() && smp_id() != primary) {
+        u64 slow = mrs(CNTFRQ_EL0) / HV_STANDBY_SECONDARY_WFI_WAKE_RATE;
+        if (slow > wake)
+            wake = slow;
+    }
 
     if (hv_host_timer_uses_cnthp()) {
-        int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
         u64 interval = smp_id() == primary ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
                                            : hv_secondary_tick_interval;
         u64 now = hv_host_counter();
