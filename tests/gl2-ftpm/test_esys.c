@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Exercise the actual client marshaler against the in-memory mailbox. */
+/* Use the same client against the host mailbox or the Linux resource manager. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <tss2/tss2_esys.h>
 
+#ifdef GL2_TEST_DEVICE
+#include <tss2/tss2_tctildr.h>
+#else
 extern size_t test_submit(const uint8_t *cmd, size_t n, uint8_t *reply);
 static uint8_t reply[4096];
 static size_t pending;
@@ -32,9 +35,16 @@ static TSS2_RC receive(TSS2_TCTI_CONTEXT *ctx, size_t *n, uint8_t *buf, int32_t 
 	return TSS2_RC_SUCCESS;
 }
 
+#endif
+
 #define NONE ESYS_TR_NONE
 #define PW ESYS_TR_PASSWORD, NONE, NONE
-#define CHECK(call) do { TSS2_RC rc = (call); if (rc) fprintf(stderr, "%s returned %#x\n", #call, rc); assert(!rc); } while (0)
+#define CHECK(call) do { \
+		TSS2_RC rc = (call); \
+		if (rc) \
+			fprintf(stderr, "%s returned %#x\n", #call, rc); \
+		assert(!rc); \
+	} while (0)
 
 static ESYS_TR policy(ESYS_CONTEXT *ctx, TPM2_SE type)
 {
@@ -43,7 +53,7 @@ static ESYS_TR policy(ESYS_CONTEXT *ctx, TPM2_SE type)
 	TPML_PCR_SELECTION sel = {
 		.count = 1,
 		.pcrSelections = {{ .hash = TPM2_ALG_SHA256, .sizeofSelect = 3,
-				     .pcrSelect = {1, 4, 0} }},
+				     .pcrSelect = {0x81, 0, 0} }},
 	};
 	TPM2B_DIGEST live = {0};
 
@@ -53,11 +63,8 @@ static ESYS_TR policy(ESYS_CONTEXT *ctx, TPM2_SE type)
 	return session;
 }
 
-void test_esys(void)
+static void exercise_esys(TSS2_TCTI_CONTEXT *transport)
 {
-	TSS2_TCTI_CONTEXT_COMMON_V2 transport = {
-		.v1 = { .version = 2, .transmit = transmit, .receive = receive },
-	};
 	ESYS_CONTEXT *ctx = NULL;
 	ESYS_TR primary, child;
 	TPM2B_SENSITIVE_CREATE sensitive = {0};
@@ -78,7 +85,7 @@ void test_esys(void)
 		},
 	} };
 
-	CHECK(Esys_Initialize(&ctx, (TSS2_TCTI_CONTEXT *)&transport, NULL));
+	CHECK(Esys_Initialize(&ctx, transport, NULL));
 	CHECK(Esys_CreatePrimary(ctx, ESYS_TR_RH_OWNER, PW, &sensitive, &pub, &outside,
 				 &selection, &primary, NULL, NULL, NULL, NULL));
 	ESYS_TR trial = policy(ctx, TPM2_SE_TRIAL);
@@ -114,3 +121,24 @@ void test_esys(void)
 	Esys_Finalize(&ctx);
 	fprintf(stderr, "TPM2-TSS ESAPI policy unseal passed\n");
 }
+
+#ifdef GL2_TEST_DEVICE
+int main(void)
+{
+	TSS2_TCTI_CONTEXT *transport = NULL;
+
+	CHECK(Tss2_TctiLdr_Initialize("device:/dev/tpmrm0", &transport));
+	exercise_esys(transport);
+	Tss2_TctiLdr_Finalize(&transport);
+	return 0;
+}
+#else
+void test_esys(void)
+{
+	TSS2_TCTI_CONTEXT_COMMON_V2 transport = {
+		.v1 = { .version = 2, .transmit = transmit, .receive = receive },
+	};
+
+	exercise_esys((TSS2_TCTI_CONTEXT *)&transport);
+}
+#endif
