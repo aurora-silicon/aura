@@ -1133,6 +1133,44 @@ static int gl2_dt_collect_leaf_mmio(struct gl2_pt_state *pt, const void *fdt)
 	return 0;
 }
 
+static bool gl2_dt_node_enabled(const void *fdt, int node)
+{
+	int len = 0;
+	const char *status = fdt_getprop(fdt, node, "status", &len);
+
+	if (!status)
+		return len == -FDT_ERR_NOTFOUND;
+	return (len == 5 && memcmp(status, "okay", 5) == 0) ||
+	       (len == 3 && memcmp(status, "ok", 3) == 0);
+}
+
+static bool gl2_dt_has_probeable_sibling_dart(const void *fdt, int skip_node,
+					      uint64_t pa, uint64_t size)
+{
+	int node = -1;
+	int depth = 0;
+
+	while ((node = fdt_next_node(fdt, node, &depth)) >= 0) {
+		uint16_t kind = 0U, flags = 0U;
+		bool unmed = false;
+		uint64_t npa = 0ULL, nsz = 0ULL;
+
+		if (node == skip_node)
+			continue;
+		if (!gl2_dt_classify_node(fdt, node, &kind, &flags, &unmed) ||
+		    kind != GL2_PT_DMA_MMIO_KIND_DART)
+			continue;
+		if (!gl2_dt_read_reg0(fdt, node, &npa, &nsz) || npa != pa || nsz != size)
+			continue;
+		int plen = 0;
+		bool has_pd = fdt_getprop(fdt, node, "power-domains", &plen) && plen > 0;
+
+		if (gl2_dt_node_enabled(fdt, node) || has_pd)
+			return true;
+	}
+	return false;
+}
+
 int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				  gl2_pt_dart_probe_fn probe_fn,
 				  void *opaque, size_t *total_out,
@@ -1183,42 +1221,64 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			} else if (gl2_dt_dart_has_exempt_consumer(fdt, ph)) {
 				unmediated = true;
 				reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_CONSUMER;
-			} else if (probe_fn) {
-				bool may_inherit = gl2_dt_dart_has_usb_consumer(fdt, ph);
-				enum gl2_pt_dart_probe_result pr =
-					probe_fn(fdt, node, pa, size, flags, may_inherit, opaque);
+			} else {
+				bool is_disabled = !gl2_dt_node_enabled(fdt, node);
+				int pd_len = 0;
+				bool has_pd = fdt_getprop(fdt, node, "power-domains", &pd_len) &&
+					      pd_len > 0;
 
-				switch (pr) {
-				case GL2_DART_PROBE_MEDIATED:
-					probed = true;
-					reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED;
-					break;
-				case GL2_DART_PROBE_MEDIATED_QUIESCED:
-					probed = true;
-					reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED_QUIESCED;
-					break;
-				case GL2_DART_PROBE_DEFER_USB:
-					unmediated = true;
-					defer_usb = true;
-					reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LIVE_USB;
-					break;
-				case GL2_DART_PROBE_UNMEDIATED_LOCKED:
-					unmediated = true;
-					reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LOCKED;
-					break;
-				case GL2_DART_PROBE_UNMEDIATED_LIVE:
-					unmediated = true;
-					reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LIVE_USB;
-					break;
-				case GL2_DART_PROBE_UNMEDIATED_POWER_FAIL:
+				if (is_disabled && !has_pd) {
+					/*
+					 * Disabled node with no power-domains gives the loader no
+					 * evidence the block is clocked or any PMGR domain to
+					 * inspect/enable. Do not touch its registers (reading an
+					 * unclocked port DART can assert a sticky SError). If the
+					 * tree also carries an enabled or power-domain-bearing node
+					 * for the exact same reg[0], defer to that node instead of
+					 * raising a mediated-vs-unmediated duplicate conflict.
+					 */
+					if (gl2_dt_has_probeable_sibling_dart(fdt, node, pa, size))
+						continue;
 					unmediated = true;
 					reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_POWER_FAIL;
-					break;
-				case GL2_DART_PROBE_UNMEDIATED_FAULT:
-				default:
-					unmediated = true;
-					reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_FAULT;
-					break;
+				} else if (probe_fn) {
+					bool may_inherit = gl2_dt_dart_has_usb_consumer(fdt, ph);
+					enum gl2_pt_dart_probe_result pr =
+						probe_fn(fdt, node, pa, size, flags, may_inherit,
+							 opaque);
+
+					switch (pr) {
+					case GL2_DART_PROBE_MEDIATED:
+						probed = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED;
+						break;
+					case GL2_DART_PROBE_MEDIATED_QUIESCED:
+						probed = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED_QUIESCED;
+						break;
+					case GL2_DART_PROBE_DEFER_USB:
+						unmediated = true;
+						defer_usb = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LIVE_USB;
+						break;
+					case GL2_DART_PROBE_UNMEDIATED_LOCKED:
+						unmediated = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LOCKED;
+						break;
+					case GL2_DART_PROBE_UNMEDIATED_LIVE:
+						unmediated = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LIVE_USB;
+						break;
+					case GL2_DART_PROBE_UNMEDIATED_POWER_FAIL:
+						unmediated = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_POWER_FAIL;
+						break;
+					case GL2_DART_PROBE_UNMEDIATED_FAULT:
+					default:
+						unmediated = true;
+						reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_FAULT;
+						break;
+					}
 				}
 			}
 		}

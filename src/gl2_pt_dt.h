@@ -8,6 +8,71 @@
 
 struct gl2_pt_state;
 
+/*
+ * Maximum consecutive SErrors taken at the same return address (ELR) while a
+ * guarded DMA/PMGR probe is active before exc_serr() sets SPSR.A on return and
+ * latches exc_guard_serr_latched so a level-held SError cannot live-lock the
+ * loader. A different ELR resets the consecutive count so separate one-shot
+ * SErrors keep counting as ordinary probe faults.
+ */
+#define GL2_PT_PROBE_SERR_LIMIT 2U
+
+/* Architectural ISR_EL1.A bit: SError interrupt pending. */
+#define GL2_PT_ISR_EL1_A (1ULL << 8)
+
+/* Architectural DAIF.A bit (same bit position): SError mask. */
+#define GL2_PT_DAIF_A (1ULL << 8)
+
+/*
+ * Record one SError taken at @elr under a guarded probe. Returns true (and
+ * sets *@latched = true) once consecutive same-ELR SErrors reach @limit (when
+ * @limit > 0), signaling exc_serr() to mask SError (SPSR.A) on return.
+ */
+static inline bool gl2_pt_guard_serr_record(volatile uint32_t *count,
+					    volatile uint64_t *last_elr,
+					    uint32_t limit, uint64_t elr,
+					    volatile bool *latched)
+{
+	uint32_t c = (*count > 0U && *last_elr == elr) ? (*count + 1U) : 1U;
+
+	*last_elr = elr;
+	*count = c;
+	if (limit > 0U && c >= limit) {
+		if (latched)
+			*latched = true;
+		return true;
+	}
+	return false;
+}
+
+enum gl2_pt_serr_action {
+	GL2_PT_SERR_NONE = 0,       /* No SError latch; ordinary init failure */
+	GL2_PT_SERR_FALLBACK_FTPM,  /* Latched, ISR_EL1.A clear -> fTPM-only + dma-serror */
+	GL2_PT_SERR_REBOOT_TRIAL,   /* Latched, ISR_EL1.A set, trial boot -> reboot */
+	GL2_PT_SERR_STOP_PROXY,     /* Latched, ISR_EL1.A set, plain boot -> proxy fallback */
+};
+
+static inline enum gl2_pt_serr_action
+gl2_pt_serr_decide(bool latched, uint64_t isr_el1, bool is_trial)
+{
+	if (!latched)
+		return GL2_PT_SERR_NONE;
+	if ((isr_el1 & GL2_PT_ISR_EL1_A) == 0ULL)
+		return GL2_PT_SERR_FALLBACK_FTPM;
+	return is_trial ? GL2_PT_SERR_REBOOT_TRIAL : GL2_PT_SERR_STOP_PROXY;
+}
+
+/*
+ * Return true when the loader should clear DAIF.A after handling a probe
+ * SError latch: only on the fallback path (where ISR_EL1.A was read clear)
+ * and only when SError was unmasked before the probe guard was armed.
+ */
+static inline bool gl2_pt_serr_should_unmask(enum gl2_pt_serr_action act,
+					     bool saved_daif_a)
+{
+	return act == GL2_PT_SERR_FALLBACK_FTPM && !saved_daif_a;
+}
+
 enum gl2_pt_dart_probe_result {
 	GL2_DART_PROBE_MEDIATED = 0,          /* Clean at install; keep mediated */
 	GL2_DART_PROBE_MEDIATED_QUIESCED,     /* Unlocked; stale state quiesced; keep mediated */

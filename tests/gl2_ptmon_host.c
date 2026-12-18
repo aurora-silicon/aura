@@ -8321,11 +8321,27 @@ static __attribute__((noinline)) void test_dma_inventory_and_pin_hardening(void)
 		assert(fdt_setprop_u32(fdt, soc, "#size-cells", 2) == 0);
 		assert(fdt_setprop(fdt, soc, "ranges", NULL, 0) == 0);
 
-		/* 1. Mediated t8132-dart (even with status="disabled") */
+		/* PMGR power-state node so the disabled DART below stays probeable */
+		int pmgr = fdt_add_subnode(fdt, soc, "power-management@250000000");
+		assert(pmgr >= 0);
+		assert(fdt_setprop_string(fdt, pmgr, "compatible", "apple,t8103-pmgr") == 0);
+		assert(fdt_setprop_u32(fdt, pmgr, "#address-cells", 1) == 0);
+		assert(fdt_setprop_u32(fdt, pmgr, "#size-cells", 1) == 0);
+		test_dma_fdt_add_reg64(fdt, pmgr, 0x250000000ULL, 0x10000ULL);
+		int ps = fdt_add_subnode(fdt, pmgr, "power-controller@100");
+		assert(ps >= 0);
+		assert(fdt_setprop_string(fdt, ps, "compatible", "apple,pmgr-pwrstate") == 0);
+		assert(fdt_setprop_u32(fdt, ps, "#power-domain-cells", 0) == 0);
+		assert(fdt_setprop_u32(fdt, ps, "phandle", 0x99U) == 0);
+		fdt32_t ps_reg[2] = { cpu_to_fdt32(0x100U), cpu_to_fdt32(0x4U) };
+		assert(fdt_setprop(fdt, ps, "reg", ps_reg, sizeof(ps_reg)) == 0);
+
+		/* 1. Mediated t8132-dart (status="disabled" with a power domain) */
 		int n = fdt_add_subnode(fdt, soc, "iommu@260000000");
 		assert(n >= 0);
 		assert(fdt_setprop_string(fdt, n, "compatible", "apple,t8132-dart") == 0);
 		assert(fdt_setprop_string(fdt, n, "status", "disabled") == 0);
+		assert(fdt_setprop_u32(fdt, n, "power-domains", 0x99U) == 0);
 		test_dma_fdt_add_reg64(fdt, n, 0x260000000ULL, 0x8000ULL);
 
 		/* 2. Compat order: "apple,t6000-dart", "apple,t8110-dart" -> t6000 (DART2_FMT only) */
@@ -9233,6 +9249,376 @@ r5_reason_probe_cb(const void *fdt, int node, uint64_t pa, uint64_t size,
 	default:
 		return GL2_DART_PROBE_MEDIATED;
 	}
+}
+
+struct mock_unpowered_probe_ctx {
+	uint64_t probed_pas[8];
+	int probed_nodes[8];
+	size_t probed_cnt;
+	bool simulate_persistent_serr;
+	uint64_t serr_target_pa;
+	bool serr_latched;
+	uint32_t serr_iters;
+};
+
+static enum gl2_pt_dart_probe_result
+mock_unpowered_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
+		     uint32_t dart_flags, bool may_inherit_live, void *opaque)
+{
+	struct mock_unpowered_probe_ctx *ctx = (struct mock_unpowered_probe_ctx *)opaque;
+
+	(void)fdt;
+	(void)node;
+	(void)size;
+	(void)dart_flags;
+	(void)may_inherit_live;
+	if (ctx->serr_latched)
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
+	assert(ctx->probed_cnt < 8U);
+	ctx->probed_nodes[ctx->probed_cnt] = node;
+	ctx->probed_pas[ctx->probed_cnt++] = pa;
+	if (ctx->simulate_persistent_serr && pa == ctx->serr_target_pa) {
+		volatile uint32_t cnt = 0U;
+		volatile uint64_t last_elr = 0ULL;
+		volatile bool latched = false;
+		bool masked = false;
+
+		while (!masked && ctx->serr_iters < 100U) {
+			ctx->serr_iters++;
+			masked = gl2_pt_guard_serr_record(&cnt, &last_elr,
+							  GL2_PT_PROBE_SERR_LIMIT,
+							  0x10000100ULL, &latched);
+		}
+		assert(masked && latched);
+		ctx->serr_latched = true;
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
+	}
+	return GL2_DART_PROBE_MEDIATED;
+}
+
+static const struct gl2_pt_dma_mmio_range *
+find_inv_by_pa(const struct gl2_pt_state *pt, uint64_t pa)
+{
+	for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+		if (pt->dma.mmio[i].pa_base == pa)
+			return &pt->dma.mmio[i];
+	}
+	return NULL;
+}
+
+static __attribute__((noinline)) void test_dma_probe_unpowered_and_serr_guard(void)
+{
+	/* 1. gl2_pt_guard_serr_record(): unbounded, distinct-ELR, and same-ELR latch */
+	volatile uint32_t cnt = 0U;
+	volatile uint64_t last_elr = 0ULL;
+	volatile bool latched = false;
+
+	for (uint32_t i = 0; i < 10U; i++)
+		assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, 0U, 0x1000ULL, &latched));
+	assert(cnt == 10U && !latched);
+
+	/* Two or more different-ELR SErrors do not latch; count resets to 1 each time */
+	cnt = 0U; last_elr = 0ULL; latched = false;
+	for (uint32_t i = 0; i < 10U; i++) {
+		assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, GL2_PT_PROBE_SERR_LIMIT,
+						 0x2000ULL + (uint64_t)i * 4ULL, &latched));
+		assert(cnt == 1U && !latched);
+	}
+
+	/* Alternating ELRs never latch with limit=2 */
+	cnt = 0U; last_elr = 0ULL; latched = false;
+	for (uint32_t i = 0; i < 6U; i++) {
+		uint64_t elr = (i & 1U) ? 0x3004ULL : 0x3000ULL;
+		assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, 2U, elr, &latched));
+		assert(cnt == 1U && !latched);
+	}
+
+	/* Different ELR breaks a run below limit=3 */
+	cnt = 0U; last_elr = 0ULL; latched = false;
+	assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, 3U, 0x4000ULL, &latched));
+	assert(cnt == 1U && !latched);
+	assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, 3U, 0x4000ULL, &latched));
+	assert(cnt == 2U && !latched);
+	assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, 3U, 0x4004ULL, &latched));
+	assert(cnt == 1U && !latched);
+
+	/* ELR == 0 does not match initial uninitialized last_elr == 0 on first hit */
+	cnt = 0U; last_elr = 0ULL; latched = false;
+	assert(!gl2_pt_guard_serr_record(&cnt, &last_elr, 2U, 0ULL, &latched));
+	assert(cnt == 1U && !latched);
+	assert(gl2_pt_guard_serr_record(&cnt, &last_elr, 2U, 0ULL, &latched));
+	assert(cnt == 2U && latched);
+
+	/* Repeated same-ELR latches at GL2_PT_PROBE_SERR_LIMIT */
+	cnt = 0U; last_elr = 0ULL; latched = false;
+	bool masked = false;
+	uint32_t iters = 0U;
+	while (!masked && iters < 100U) {
+		iters++;
+		masked = gl2_pt_guard_serr_record(&cnt, &last_elr, GL2_PT_PROBE_SERR_LIMIT,
+						  0x5000ULL, &latched);
+	}
+	assert(masked && latched && cnt == GL2_PT_PROBE_SERR_LIMIT &&
+	       iters == GL2_PT_PROBE_SERR_LIMIT);
+
+	/* 1b. gl2_pt_serr_decide(): ISR_EL1.A decision seam (all outcomes) */
+	assert(gl2_pt_serr_decide(false, 0ULL, false) == GL2_PT_SERR_NONE);
+	assert(gl2_pt_serr_decide(false, GL2_PT_ISR_EL1_A, true) == GL2_PT_SERR_NONE);
+	assert(gl2_pt_serr_decide(true, 0ULL, false) == GL2_PT_SERR_FALLBACK_FTPM);
+	assert(gl2_pt_serr_decide(true, 0ULL, true) == GL2_PT_SERR_FALLBACK_FTPM);
+	assert(gl2_pt_serr_decide(true, 0xC0ULL, true) == GL2_PT_SERR_FALLBACK_FTPM);
+	assert(gl2_pt_serr_decide(true, GL2_PT_ISR_EL1_A, true) == GL2_PT_SERR_REBOOT_TRIAL);
+	assert(gl2_pt_serr_decide(true, GL2_PT_ISR_EL1_A | 0xC0ULL, true) ==
+	       GL2_PT_SERR_REBOOT_TRIAL);
+	assert(gl2_pt_serr_decide(true, GL2_PT_ISR_EL1_A, false) == GL2_PT_SERR_STOP_PROXY);
+	assert(gl2_pt_serr_decide(true, GL2_PT_ISR_EL1_A | 0x40ULL, false) ==
+	       GL2_PT_SERR_STOP_PROXY);
+
+	/* 1c. gl2_pt_serr_should_unmask(): restore DAIF.A only on fallback when saved clear */
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_NONE, false));
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_NONE, true));
+	assert(gl2_pt_serr_should_unmask(GL2_PT_SERR_FALLBACK_FTPM, false));
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_FALLBACK_FTPM, true));
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_REBOOT_TRIAL, false));
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_REBOOT_TRIAL, true));
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_STOP_PROXY, false));
+	assert(!gl2_pt_serr_should_unmask(GL2_PT_SERR_STOP_PROXY, true));
+
+	/* 2. DT classification rule: disabled + no/empty power-domains is never probed */
+	uint8_t fdt[8192];
+	assert(fdt_create_empty_tree(fdt, sizeof(fdt)) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#size-cells", 2) == 0);
+
+	int soc = fdt_add_subnode(fdt, 0, "soc");
+	assert(soc >= 0);
+	assert(fdt_setprop_u32(fdt, soc, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt, soc, "#size-cells", 2) == 0);
+	assert(fdt_setprop_empty(fdt, soc, "ranges") == 0);
+
+	int pmgr = fdt_add_subnode(fdt, soc, "power-management@280000000");
+	assert(pmgr >= 0);
+	assert(fdt_setprop_string(fdt, pmgr, "compatible", "apple,t8103-pmgr") == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#address-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#size-cells", 1) == 0);
+	fdt64_t pmgr_reg[2] = { cpu_to_fdt64(0x280000000ULL), cpu_to_fdt64(0x10000ULL) };
+	assert(fdt_setprop(fdt, pmgr, "reg", pmgr_reg, sizeof(pmgr_reg)) == 0);
+
+	int ps = fdt_add_subnode(fdt, pmgr, "power-controller@100");
+	assert(ps >= 0);
+	assert(fdt_setprop_string(fdt, ps, "compatible", "apple,pmgr-pwrstate") == 0);
+	assert(fdt_setprop_u32(fdt, ps, "#power-domain-cells", 0) == 0);
+	assert(fdt_setprop_u32(fdt, ps, "phandle", 0x42U) == 0);
+	fdt32_t ps_reg[2] = { cpu_to_fdt32(0x100U), cpu_to_fdt32(0x4U) };
+	assert(fdt_setprop(fdt, ps, "reg", ps_reg, sizeof(ps_reg)) == 0);
+
+	const uint64_t pa_dis_nopd = 0x412000000ULL;
+	const uint64_t pa_dis_emptypd = 0x413000000ULL;
+	const uint64_t pa_ok_nopd = 0x290fc0000ULL;
+	const uint64_t pa_dis_pd = 0x2889a0000ULL;
+	const uint64_t pa_implicit_ok = 0x290fd0000ULL;
+
+	int n;
+	fdt64_t dreg[2];
+
+	/* fdt_add_subnode prepends; add in reverse of desired visit order */
+	n = fdt_add_subnode(fdt, soc, "iommu@290fd0000");
+	assert(n >= 0);
+	assert(fdt_setprop_string(fdt, n, "compatible", "apple,t8110-dart") == 0);
+	dreg[0] = cpu_to_fdt64(pa_implicit_ok); dreg[1] = cpu_to_fdt64(0x20000ULL);
+	assert(fdt_setprop(fdt, n, "reg", dreg, sizeof(dreg)) == 0);
+
+	n = fdt_add_subnode(fdt, soc, "iommu@2889a0000");
+	assert(n >= 0);
+	assert(fdt_setprop_string(fdt, n, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_string(fdt, n, "status", "disabled") == 0);
+	assert(fdt_setprop_u32(fdt, n, "power-domains", 0x42U) == 0);
+	dreg[0] = cpu_to_fdt64(pa_dis_pd); dreg[1] = cpu_to_fdt64(0xc000ULL);
+	assert(fdt_setprop(fdt, n, "reg", dreg, sizeof(dreg)) == 0);
+
+	n = fdt_add_subnode(fdt, soc, "iommu@290fc0000");
+	assert(n >= 0);
+	assert(fdt_setprop_string(fdt, n, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_string(fdt, n, "status", "okay") == 0);
+	dreg[0] = cpu_to_fdt64(pa_ok_nopd); dreg[1] = cpu_to_fdt64(0xc000ULL);
+	assert(fdt_setprop(fdt, n, "reg", dreg, sizeof(dreg)) == 0);
+
+	n = fdt_add_subnode(fdt, soc, "iommu@413000000");
+	assert(n >= 0);
+	assert(fdt_setprop_string(fdt, n, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_string(fdt, n, "status", "disabled") == 0);
+	assert(fdt_setprop_empty(fdt, n, "power-domains") == 0);
+	dreg[0] = cpu_to_fdt64(pa_dis_emptypd); dreg[1] = cpu_to_fdt64(0x20000ULL);
+	assert(fdt_setprop(fdt, n, "reg", dreg, sizeof(dreg)) == 0);
+
+	n = fdt_add_subnode(fdt, soc, "iommu@412000000");
+	assert(n >= 0);
+	assert(fdt_setprop_string(fdt, n, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_string(fdt, n, "status", "disabled") == 0);
+	dreg[0] = cpu_to_fdt64(pa_dis_nopd); dreg[1] = cpu_to_fdt64(0x20000ULL);
+	assert(fdt_setprop(fdt, n, "reg", dreg, sizeof(dreg)) == 0);
+
+	assert(fdt_pack(fdt) == 0);
+
+	struct test_env env;
+	env_init_pre_activate(&env);
+	struct mock_unpowered_probe_ctx ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	size_t total = 0, unmed = 0;
+
+	assert(gl2_pt_dma_inventory_from_fdt(&env.pt, fdt, mock_unpowered_probe,
+					     &ctx, &total, &unmed) == 0);
+	assert(total == 5U && unmed == 2U);
+	assert(ctx.probed_cnt == 3U);
+	assert(ctx.probed_pas[0] == pa_ok_nopd &&
+	       ctx.probed_pas[1] == pa_dis_pd &&
+	       ctx.probed_pas[2] == pa_implicit_ok);
+
+	const struct gl2_pt_dma_mmio_range *r;
+	r = find_inv_by_pa(&env.pt, pa_dis_nopd);
+	assert(r && (r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+	       r->reason == GL2_DMA_INV_REASON_UNMED_POWER_FAIL);
+	r = find_inv_by_pa(&env.pt, pa_dis_emptypd);
+	assert(r && (r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+	       r->reason == GL2_DMA_INV_REASON_UNMED_POWER_FAIL);
+	r = find_inv_by_pa(&env.pt, pa_ok_nopd);
+	assert(r && !(r->state & GL2_DMA_MMIO_S_UNMEDIATED));
+	r = find_inv_by_pa(&env.pt, pa_dis_pd);
+	assert(r && !(r->state & GL2_DMA_MMIO_S_UNMEDIATED));
+	r = find_inv_by_pa(&env.pt, pa_implicit_ok);
+	assert(r && !(r->state & GL2_DMA_MMIO_S_UNMEDIATED));
+	env_destroy(&env);
+
+	/* 3. Persistent SError on first probed DART stops probing subsequent DARTs */
+	env_init_pre_activate(&env);
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.simulate_persistent_serr = true;
+	ctx.serr_target_pa = pa_ok_nopd;
+	total = 0; unmed = 0;
+
+	assert(gl2_pt_dma_inventory_from_fdt(&env.pt, fdt, mock_unpowered_probe,
+					     &ctx, &total, &unmed) == 0);
+	assert(ctx.serr_latched && ctx.serr_iters == GL2_PT_PROBE_SERR_LIMIT);
+	assert(ctx.probed_cnt == 1U && ctx.probed_pas[0] == pa_ok_nopd);
+	assert(total == 5U && unmed == 5U);
+	r = find_inv_by_pa(&env.pt, pa_ok_nopd);
+	assert(r && (r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+	       r->reason == GL2_DMA_INV_REASON_UNMED_FAULT);
+	r = find_inv_by_pa(&env.pt, pa_dis_pd);
+	assert(r && (r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+	       r->reason == GL2_DMA_INV_REASON_UNMED_FAULT);
+	env_destroy(&env);
+
+	/* 4. Exact-length status check: non-NUL-terminated "okay" (len 4) is disabled */
+	uint8_t fdt2[4096];
+	assert(fdt_create_empty_tree(fdt2, sizeof(fdt2)) == 0);
+	assert(fdt_setprop_u32(fdt2, 0, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt2, 0, "#size-cells", 2) == 0);
+	int soc2 = fdt_add_subnode(fdt2, 0, "soc");
+	assert(soc2 >= 0);
+	assert(fdt_setprop_u32(fdt2, soc2, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt2, soc2, "#size-cells", 2) == 0);
+	assert(fdt_setprop_empty(fdt2, soc2, "ranges") == 0);
+	int bad_st = fdt_add_subnode(fdt2, soc2, "iommu@414000000");
+	assert(bad_st >= 0);
+	assert(fdt_setprop_string(fdt2, bad_st, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop(fdt2, bad_st, "status", "okay", 4) == 0);
+	dreg[0] = cpu_to_fdt64(0x414000000ULL); dreg[1] = cpu_to_fdt64(0x20000ULL);
+	assert(fdt_setprop(fdt2, bad_st, "reg", dreg, sizeof(dreg)) == 0);
+	assert(fdt_pack(fdt2) == 0);
+
+	env_init_pre_activate(&env);
+	memset(&ctx, 0, sizeof(ctx));
+	total = 0; unmed = 0;
+	assert(gl2_pt_dma_inventory_from_fdt(&env.pt, fdt2, mock_unpowered_probe,
+					     &ctx, &total, &unmed) == 0);
+	assert(total == 1U && unmed == 1U && ctx.probed_cnt == 0U);
+	env_destroy(&env);
+
+	/* 5. Duplicate disabled placeholder + real PD sibling: visit-order independent */
+	uint16_t dup_state[2] = { 0, 0 };
+	uint8_t dup_reason[2] = { 0, 0 };
+	uint8_t dup_pdcnt[2] = { 0, 0 };
+	for (int order = 0; order < 2; order++) {
+		uint8_t dfdt[4096];
+		assert(fdt_create_empty_tree(dfdt, sizeof(dfdt)) == 0);
+		assert(fdt_setprop_u32(dfdt, 0, "#address-cells", 2) == 0);
+		assert(fdt_setprop_u32(dfdt, 0, "#size-cells", 2) == 0);
+		int dsoc = fdt_add_subnode(dfdt, 0, "soc-b");
+		assert(dsoc >= 0);
+		assert(fdt_setprop_u32(dfdt, dsoc, "#address-cells", 2) == 0);
+		assert(fdt_setprop_u32(dfdt, dsoc, "#size-cells", 2) == 0);
+		assert(fdt_setprop_empty(dfdt, dsoc, "ranges") == 0);
+		int dpmgr = fdt_add_subnode(dfdt, dsoc, "power-management@280000000");
+		assert(dpmgr >= 0);
+		assert(fdt_setprop_string(dfdt, dpmgr, "compatible", "apple,t8103-pmgr") == 0);
+		assert(fdt_setprop_u32(dfdt, dpmgr, "#address-cells", 1) == 0);
+		assert(fdt_setprop_u32(dfdt, dpmgr, "#size-cells", 1) == 0);
+		assert(fdt_setprop(dfdt, dpmgr, "reg", pmgr_reg, sizeof(pmgr_reg)) == 0);
+		int dps = fdt_add_subnode(dfdt, dpmgr, "power-controller@100");
+		assert(dps >= 0);
+		assert(fdt_setprop_string(dfdt, dps, "compatible", "apple,pmgr-pwrstate") == 0);
+		assert(fdt_setprop_u32(dfdt, dps, "#power-domain-cells", 0) == 0);
+		assert(fdt_setprop_u32(dfdt, dps, "phandle", 0x42U) == 0);
+		assert(fdt_setprop(dfdt, dps, "reg", ps_reg, sizeof(ps_reg)) == 0);
+
+		/* fdt_add_subnode prepends; add second node first so order controls visit order */
+		int dsoc2 = fdt_add_subnode(dfdt, 0, "soc-a");
+		assert(dsoc2 >= 0);
+		assert(fdt_setprop_u32(dfdt, dsoc2, "#address-cells", 2) == 0);
+		assert(fdt_setprop_u32(dfdt, dsoc2, "#size-cells", 2) == 0);
+		assert(fdt_setprop_empty(dfdt, dsoc2, "ranges") == 0);
+
+		const char *pnames[2] = {
+			order == 0 ? "soc-a" : "soc-b",
+			order == 0 ? "soc-b" : "soc-a",
+		};
+		int ph_parent = fdt_subnode_offset(dfdt, 0, pnames[0]);
+		assert(ph_parent >= 0);
+		int ph_node = fdt_add_subnode(dfdt, ph_parent, "iommu@411000000");
+		assert(ph_node >= 0);
+		assert(fdt_setprop_string(dfdt, ph_node, "compatible", "apple,t8110-dart") == 0);
+		assert(fdt_setprop_string(dfdt, ph_node, "status", "disabled") == 0);
+		dreg[0] = cpu_to_fdt64(0x411000000ULL); dreg[1] = cpu_to_fdt64(0x20000ULL);
+		assert(fdt_setprop(dfdt, ph_node, "reg", dreg, sizeof(dreg)) == 0);
+
+		int real_parent = fdt_subnode_offset(dfdt, 0, pnames[1]);
+		assert(real_parent >= 0);
+		int real_node = fdt_add_subnode(dfdt, real_parent, "iommu@411000000");
+		assert(real_node >= 0);
+		assert(fdt_setprop_string(dfdt, real_node, "compatible", "apple,t8110-dart") == 0);
+		assert(fdt_setprop_string(dfdt, real_node, "status", "disabled") == 0);
+		assert(fdt_setprop_u32(dfdt, real_node, "power-domains", 0x42U) == 0);
+		assert(fdt_setprop(dfdt, real_node, "reg", dreg, sizeof(dreg)) == 0);
+		assert(fdt_pack(dfdt) == 0);
+
+		int exp_ph_off = fdt_subnode_offset(dfdt, fdt_subnode_offset(dfdt, 0, pnames[0]),
+						    "iommu@411000000");
+		int exp_real_off = fdt_subnode_offset(dfdt, fdt_subnode_offset(dfdt, 0, pnames[1]),
+						      "iommu@411000000");
+		assert(exp_ph_off >= 0 && exp_real_off >= 0 && exp_ph_off != exp_real_off);
+		if (order == 0)
+			assert(exp_ph_off < exp_real_off);
+		else
+			assert(exp_real_off < exp_ph_off);
+
+		env_init_pre_activate(&env);
+		memset(&ctx, 0, sizeof(ctx));
+		total = 0; unmed = 0;
+		assert(gl2_pt_dma_inventory_from_fdt(&env.pt, dfdt, mock_unpowered_probe,
+						     &ctx, &total, &unmed) == 0);
+		assert(total == 1U && unmed == 0U && ctx.probed_cnt == 1U);
+		assert(ctx.probed_pas[0] == 0x411000000ULL);
+		assert(ctx.probed_nodes[0] == exp_real_off);
+		r = find_inv_by_pa(&env.pt, 0x411000000ULL);
+		assert(r && !(r->state & GL2_DMA_MMIO_S_UNMEDIATED) && r->pd_count == 1U);
+		dup_state[order] = r->state;
+		dup_reason[order] = r->reason;
+		dup_pdcnt[order] = r->pd_count;
+		env_destroy(&env);
+	}
+	assert(dup_state[0] == dup_state[1] && dup_reason[0] == dup_reason[1] &&
+	       dup_pdcnt[0] == dup_pdcnt[1]);
 }
 
 static __attribute__((noinline)) void test_dma_inventory_reasons_and_caps(void)
@@ -10941,6 +11327,7 @@ int main(void)
 	test_dma_boot_lock_and_tunable_policy();
 	test_dma_exempt_consumers_and_busy_gates();
 	test_dma_inventory_reasons_and_caps();
+	test_dma_probe_unpowered_and_serr_guard();
 	test_dma_fdt_ranges_leaf_and_adopt_gating();
 	test_dma_adopt_pins_and_ttbr_readback();
 	test_dma_deferred_usb_and_sart_v3_policy();
