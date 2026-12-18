@@ -1628,12 +1628,18 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 	case GL2_PT_OP_SART_REGISTER_MMIO:
 	case GL2_PT_OP_SART_WRITE_MMIO32:
 	case GL2_PT_OP_DMA_CHECK_PA:
+	case GL2_PT_OP_NVMMU_REGISTER_MMIO:
+	case GL2_PT_OP_NVMMU_CONFIG_QUEUE:
+	case GL2_PT_OP_NVMMU_SET_TCB:
+	case GL2_PT_OP_NVMMU_INVAL_TCB:
+	case GL2_PT_OP_NVMMU_RESET_CTRL:
 		if (pt->mode == GL2_PT_MODE_REGS)
 			res.rc = GL2_PT_ERR_OPNOTSUPP;
 		else if (!ftpm_vhe_enabled())
 			res.rc = GL2_PT_ERR_PERM;
 		else if (op != GL2_PT_OP_DART_REGISTER_MMIO &&
 			 op != GL2_PT_OP_SART_REGISTER_MMIO &&
+			 op != GL2_PT_OP_NVMMU_REGISTER_MMIO &&
 			 !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
 			res.rc = GL2_PT_ERR_IO;
 		else

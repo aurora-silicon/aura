@@ -199,6 +199,7 @@
 #define GL2_FR_ROOT_KIND_BIT		(1ULL << 8)
 #define GL2_FR_64K_TAIL			(1ULL << 8)
 #define GL2_FR_DART2			(1ULL << 8)
+#define GL2_FR_NVMMU_PRP		(1ULL << 8)
 #define GL2_FR_IS_ROOT_BIT		(1ULL << 9)
 #define GL2_FR_FROZEN			(1ULL << 10)
 #define GL2_FR_REF_SHIFT		11U
@@ -341,6 +342,11 @@ static inline bool gl2_fr_is_dart2(uint64_t fr)
 	return (fr & GL2_FR_DART2) != 0;
 }
 
+static inline bool gl2_fr_is_nvmmu_prp(uint64_t fr)
+{
+	return (fr & GL2_FR_NVMMU_PRP) != 0;
+}
+
 static inline bool gl2_fr_is_dma_reserved_type(uint32_t type)
 {
 	return type == GL2_PT_FRAME_DART_PT ||
@@ -355,7 +361,8 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 	uint64_t v = ((uint64_t)type & GL2_FR_TYPE_MASK) << GL2_FR_TYPE_SHIFT;
 
 	if (type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT ||
-	    type == GL2_PT_FRAME_USER_64K_PT || type == GL2_PT_FRAME_DART_PT) {
+	    type == GL2_PT_FRAME_USER_64K_PT || type == GL2_PT_FRAME_DART_PT ||
+	    type == GL2_PT_FRAME_NVMMU_TCB) {
 		v |= ((uint64_t)level & 0x3ULL) << GL2_FR_LEVEL_SHIFT;
 		if (type == GL2_PT_FRAME_PT && root_kind == GL2_PT_ROOT_KERNEL)
 			v |= GL2_FR_ROOT_KIND_BIT;
@@ -363,6 +370,8 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 			v |= GL2_FR_64K_TAIL;
 		if (type == GL2_PT_FRAME_DART_PT && root_kind != 0)
 			v |= GL2_FR_DART2;
+		if (type == GL2_PT_FRAME_NVMMU_TCB && root_kind != 0)
+			v |= GL2_FR_NVMMU_PRP;
 		if (is_root)
 			v |= GL2_FR_IS_ROOT_BIT;
 		v |= ((uint64_t)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT;
@@ -413,6 +422,7 @@ struct gl2_pt_host_ops {
 	void (*sync_icache)(const void *addr, size_t len, void *opaque);
 	uint32_t (*mmio_read32)(uint64_t pa, void *opaque);
 	void (*mmio_write32)(uint64_t pa, uint32_t val, void *opaque);
+	void (*mmio_write64)(uint64_t pa, uint64_t val, void *opaque);
 };
 #endif
 
@@ -420,6 +430,7 @@ struct gl2_pt_host_ops {
 #define GL2_PT_DMA_MMIO_KIND_NONE	0U
 #define GL2_PT_DMA_MMIO_KIND_DART	1U
 #define GL2_PT_DMA_MMIO_KIND_SART	2U
+#define GL2_PT_DMA_MMIO_KIND_NVMMU	3U
 
 struct gl2_pt_dma_mmio_range {
 	uint64_t pa_base;
@@ -457,6 +468,23 @@ struct gl2_pt_dma_tlbi_pin {
 };
 
 /*
+ * ANS2 NVMMU controller state: tracks programmed ASQ/IOSQ TCB table PAs,
+ * optional read-only CC/CSTS status window in mon_ttbr0, and 64 unified tag
+ * slots (packed: [63:32]=shadow_prp_pfn, [27:16]=nprps, [1]=qid, [0]=active).
+ */
+struct gl2_pt_dma_nvmmu_ctrl {
+	uint64_t tcb_pa[2];
+	uint64_t status_pa;
+	uint16_t mmio_idx;
+	uint16_t status_l3_slot;
+	uint8_t active;
+	uint8_t num_tcbs;
+	uint8_t has_status;
+	uint8_t pad;
+	uint64_t slots[GL2_PT_NVMMU_MAX_TAGS];
+};
+
+/*
  * Out-of-line 16 KiB monitor-private DMA state page (allocated in regular RAM
  * and typed GL2_PT_FRAME_MONITOR in FULL mode so struct gl2_pt_state stays well
  * within the fixed 64 KiB STATE region).
@@ -468,6 +496,8 @@ struct gl2_pt_dma_state {
 	uint32_t tlbi_pin_count;
 	uint32_t mmio_l3_next;
 	uint32_t sart_pin_count;
+	uint32_t nvmmu_count;
+	uint32_t pad0;
 	uint64_t user_mmio_seen; /* Monotonic flag: any writable/GL2-W non-RAM user leaf installed */
 	uint64_t s2_mmio_seen;   /* Monotonic flag: any non-RAM Stage-2 leaf installed */
 	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];
@@ -475,8 +505,11 @@ struct gl2_pt_dma_state {
 	uint64_t ttbr_pins[GL2_PT_MAX_DMA_TTBR_PINS];
 	struct gl2_pt_dma_tlbi_pin tlbi_pins[GL2_PT_MAX_DMA_TLBI_PINS];
 	struct gl2_pt_dma_sart_pin sart_pins[GL2_PT_MAX_DMA_SART_PINS];
+	struct gl2_pt_dma_nvmmu_ctrl nvmmu[GL2_PT_MAX_DMA_NVMMU];
 };
 
+_Static_assert(sizeof(struct gl2_pt_nvmmu_tcb_req) == 128U,
+	       "struct gl2_pt_nvmmu_tcb_req must be 128 bytes");
 _Static_assert(sizeof(struct gl2_pt_dma_state) <= GL2_PT_PAGE_SIZE,
 	       "struct gl2_pt_dma_state must fit within one 16 KiB monitor page");
 

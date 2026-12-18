@@ -1119,8 +1119,12 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 			memcpy(&magic, kp + 56, 4);
 			memcpy(&img_sz, kp + 16, 8);
+			u64 carveout_span = GL2_FTPM_TOTAL_SIZE;
+#ifdef GL2_PTMON
+			carveout_span += GL2_PT_DMA_CODE_SIZE;
+#endif
 			if (magic == ARM64_IMAGE_MAGIC &&
-			    kstart < phys + GL2_FTPM_TOTAL_SIZE + GL2_PT_DMA_CODE_SIZE &&
+			    kstart < phys + carveout_span &&
 			    kstart + img_sz > phys) {
 				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
 				       kstart, img_sz, phys);

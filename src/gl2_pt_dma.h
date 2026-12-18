@@ -18,10 +18,12 @@
 
 #include "gl2_pt_core.h"
 
-/* Internal dispatch opcodes passed to gl2_pt_dma_entry() alongside 0x0120..0x0142 */
+/* Internal dispatch opcodes passed to gl2_pt_dma_entry() alongside 0x0120..0x0147 */
 #define GL2_PT_DMA_INT_RETYPE_TO	0x1001ULL
 #define GL2_PT_DMA_INT_RETYPE_FROM	0x1002ULL
 #define GL2_PT_DMA_INT_ABORT_CLEANUP	0x1003ULL
+#define GL2_PT_DMA_INT_RETYPE_TO_NVMMU	0x1004ULL
+#define GL2_PT_DMA_INT_RETYPE_FROM_NVMMU 0x1005ULL
 
 struct gl2_pt_dma_call_args {
 	uint64_t a0;
@@ -140,6 +142,25 @@ int64_t gl2_pt_dma_sart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 				     uint64_t flags);
 int64_t gl2_pt_dma_check_pa(const struct gl2_pt_state *pt, uint64_t pa,
 			    uint64_t size, uint64_t flags);
+int64_t gl2_pt_dma_retype_to_nvmmu_tcb(struct gl2_pt_state *pt, uint32_t cpu_id,
+				       uint64_t page_pa, uint64_t role,
+				       uint64_t flags);
+int64_t gl2_pt_dma_retype_from_nvmmu_tcb(struct gl2_pt_state *pt, uint32_t cpu_id,
+					 uint64_t page_pa);
+int64_t gl2_pt_dma_nvmmu_register_mmio(struct gl2_pt_state *pt, uint32_t cpu_id,
+				       uint64_t pa_base, uint64_t size,
+				       uint64_t flags, uint64_t ctrl_status_pa);
+int64_t gl2_pt_dma_nvmmu_config_queue(struct gl2_pt_state *pt, uint32_t cpu_id,
+				      uint64_t pa_base, uint64_t cfg_packed,
+				      uint64_t tcb_pa, uint64_t flags2);
+int64_t gl2_pt_dma_nvmmu_set_tcb(struct gl2_pt_state *pt, uint32_t cpu_id,
+				 uint64_t pa_base, uint64_t slot_packed,
+				 uint64_t req_pa, uint64_t shadow_prp_pa);
+int64_t gl2_pt_dma_nvmmu_inval_tcb(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t pa_base, uint64_t slot_packed,
+				   uint64_t *stat_out);
+int64_t gl2_pt_dma_nvmmu_reset_ctrl(struct gl2_pt_state *pt, uint32_t cpu_id,
+				    uint64_t pa_base, uint64_t flags);
 void gl2_pt_dma_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
 
 #endif /* __GL2_PT_DMA_H__ */

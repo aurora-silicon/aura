@@ -1938,31 +1938,46 @@ satisfy:
   alongside `HCR_EL2` (`TGE=0`), and `LEAVE_GUEST_CTX` / `SET_HCR(host)` /
   abort recovery unconditionally restore the CPU's validated `host_vbar_el1`.
 
-### `0x0120..0x014F` — Reserved Device DMA Mediation Opcodes & Frame Types *(Not Yet Built)*
-To prepare for full DMA isolation without renumbering the ABI:
-* **Reserved frame types (4-bit `type` field in the existing 8-byte frame
-  record; zero extra RAM; `RETYPE` returns `-ENOSYS` in v1.3, leaf validator
-  treats them as kernel-RO / non-executable):**
-  * `GL2_PT_FRAME_DART_PT` (`7`): Apple DART IOMMU page-table page.
-  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`): GPU UAT page-table / TTBAT page.
-  * `GL2_PT_FRAME_NVMMU_TCB` (`9`): ANS2 NVMe NVMMU queue-table (TCB) page.
-* **Reserved opcode blocks (all return `-ENOSYS` in v1.3):**
-  * `0x0120..0x012F`: Apple DART IOMMU table updates, `TTBR`/`TCR` programming,
-    TLBI, and deep-sleep resume validation.
+### `0x0120..0x014F` — Device DMA Mediation Opcodes & Frame Types (v1.14–v1.15)
+* **Frame types (4-bit `type` field in the existing 8-byte frame record; leaf
+  validator enforces kernel-RO and non-executable in Stage-1 and denies Stage-2):**
+  * `GL2_PT_FRAME_DART_PT` (`7`, active in v1.14): Apple DART IOMMU page-table page.
+  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`, reserved for v1.16): GPU UAT page-table / TTBAT page.
+  * `GL2_PT_FRAME_NVMMU_TCB` (`9`, active in v1.15): ANS2 NVMe NVMMU queue-table (TCB)
+    or kernel-RO shadow PRP list page (`role`: `GL2_PT_NVMMU_ROLE_TCB = 0`,
+    `GL2_PT_NVMMU_ROLE_PRP = 1`).
+* **Implemented opcodes:**
+  * `0x0120..0x0124` (v1.14, `GL2_PT_FEAT_DMA_DART`): `DART_REGISTER_MMIO`,
+    `DART_WRITE_MMIO32`, `DART_WRITE_ENTRY`, `DART_CMPXCHG_ENTRY`, `DART_WRITE_RANGE`.
+  * `0x0140..0x0142` (v1.14, `GL2_PT_FEAT_DMA_SART`): `SART_REGISTER_MMIO`,
+    `SART_WRITE_MMIO32`, `DMA_CHECK_PA`.
+  * `0x0143..0x0147` (v1.15, `GL2_PT_FEAT_DMA_NVMMU`, `GL2_PT_CAP_MAX_DMA_NVMMU = 28`):
+    * `0x0143 NVMMU_REGISTER_MMIO(pa_base, size=16K, flags, ctrl_status_pa)`:
+      registers the 16 KiB NVMMU register page (rejects pre-existing writable
+      Stage-1 or any Stage-2 aliases; downgrades future Stage-1 mappings to RO)
+      and maps optional `ctrl_status_pa` RO (SPRR slot 11) in `mon_ttbr0` so
+      `RESET_CTRL(FORCE_STOPPED)` can verify hardware `CC.EN == 0 && CSTS.RDY == 0`.
+    * `0x0144 NVMMU_CONFIG_QUEUE(pa_base, qid|(num_tcbs<<8)|(flags<<16), tcb_pa, 0)`:
+      pins `GL2_PT_FRAME_NVMMU_TCB` (`ROLE_TCB`) base pages, programs
+      `NUM_TCBS`, `ASQ/IOSQ_TCB_BASE` (with optional `WRITEQ_32` split), and
+      optional `SECURE_LSQ_CTRL`.
+    * `0x0145 NVMMU_SET_TCB(pa_base, qid|(tag<<8)|(nprps<<16), req_pa, shadow_prp_pa)`:
+      snapshots the 128-byte `struct gl2_pt_nvmmu_tcb_req` once into GL2 stack
+      (zero TOCTOU), pins `prp1` and all `prp2` / PRP-list target pages in
+      `GL2_PT_FRAME_ORDINARY` (deduplicating adjacent 16 KiB PFNs), copies and
+      chains multi-page PRP lists (`nprps >= 3`, up to 2,046 entries) into a
+      kernel-RO `ROLE_PRP` shadow page with full mid-list rollback on error,
+      writes the validated TCB, and cleans to PoC (`dc cvac`) for non-coherent
+      ANS2 controllers.
+    * `0x0146 NVMMU_INVAL_TCB(pa_base, qid|(tag<<8), 0, 0) -> val = TCB_STAT`:
+      writes `TCB_INVAL`, reads `TCB_STAT`; only unpins data frames and scrubs
+      the TCB (including AES key material) + shadow PRP list when `TCB_STAT == 0`.
+    * `0x0147 NVMMU_RESET_CTRL(pa_base, flags, 0, 0)`: invalidates active tags
+      (or releases all pins after hardware-verifying `CC.EN == 0 && CSTS.RDY == 0`
+      when `GL2_PT_NVMMU_RESET_F_STOPPED` is set) and zeroes both TCB tables.
+* **Reserved opcode block:**
   * `0x0130..0x013F`: GPU UAT table updates (`ALLOC`/`FREE`/`LINK`/batched
-    `MAP`/`UNMAP`/`REPROT`) and `TTBAT` updates (zero submission-path calls).
-  * `0x0140..0x014F`: ANS2 SART (`ADD`/`REMOVE`/`REPLAY`) and NVMMU TCB
-    (`INIT`/`SUBMIT_BATCH`/`INVAL_BATCH`) mediation.
-* **DART register-page boundary (confirmed by 2026-12-15 DMA probes):** Because
-  DART `PROTECT_LOCK` blocks `TCR` (bypass/remap) while leaving `TTBR`, stream
-  enable/disable, and `TLB_CMD` writable from EL2, and read-only EL2 mapping of
-  DART MMIO works cleanly (reads succeed, stores take a clean permission fault),
-  the DMA mediation design maps DART register pages **read-only to EL2** and
-  mediates DART register writes through the monitor. All other DMA translation
-  control MMIO windows (DAPF/GAPF, Gen3 TLBI aperture, SART MMIO, ANS2 NVMMU
-  control `0x28100`, PCIe `PORT_RID2SID`, DMA-domain PMGR / `PS_PROT` /
-  `ps-wr-dis`, sensitive GPU `sgx`/`asc`, and unadmitted DMA blocks) must
-  likewise deny EL2 writable mappings once DMA mediation is enabled.
+    `MAP`/`UNMAP`/`REPROT`) and `TTBAT` updates (reserved for v1.16).
 
 ---
 
