@@ -747,8 +747,9 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		};
 		/*
 		 * Known enabled enclosing overlaps outside the three lab trees.
-		 * Every entry is explicitly justified; T8132 and T6040/T6041
-		 * split their ANE engine reg and must stay absent here.
+		 * Every entry is explicitly justified; T8112, T6020/T6021/T6022,
+		 * T8122, T6030, T6031, T8132, and T6040/T6041 all split their
+		 * ANE engine reg and must stay absent here.
 		 */
 		static const struct {
 			int reg_idx;
@@ -756,26 +757,6 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			uint64_t nsz;
 			uint64_t mpa;
 		} known_enabled_ov[] = {
-			/*
-			 * Unsplit 32 MiB ANE engine reg[0] on SoCs bound to the
-			 * ane_t6021 driver path (not yet split around DARTs):
-			 * T8112, T6020/T6021/T6022, T6030, T8122, T6031.
-			 */
-			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b800000ULL },
-			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b810000ULL },
-			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b820000ULL },
-			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285800000ULL },
-			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285810000ULL },
-			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285820000ULL },
-			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309800000ULL },
-			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309810000ULL },
-			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309820000ULL },
-			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311800000ULL },
-			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311810000ULL },
-			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311820000ULL },
-			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9800000ULL },
-			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9810000ULL },
-			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9820000ULL },
 			/*
 			 * DCP disp-0 reg[1]: never ioremapped by dcp.c (which
 			 * maps reg[0] and named ps/pmgr/pmc windows only). Its
