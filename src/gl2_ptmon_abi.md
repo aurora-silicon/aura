@@ -1938,17 +1938,40 @@ satisfy:
   alongside `HCR_EL2` (`TGE=0`), and `LEAVE_GUEST_CTX` / `SET_HCR(host)` /
   abort recovery unconditionally restore the CPU's validated `host_vbar_el1`.
 
-### `0x0120..0x014F` — Device DMA Mediation Opcodes & Frame Types (v1.14–v1.15)
+### `0x0120..0x014F` — Device DMA Mediation Opcodes & Frame Types (v1.14–v1.16)
 * **Frame types (4-bit `type` field in the existing 8-byte frame record; leaf
   validator enforces kernel-RO and non-executable in Stage-1 and denies Stage-2):**
   * `GL2_PT_FRAME_DART_PT` (`7`, active in v1.14): Apple DART IOMMU page-table page.
-  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`, reserved for v1.16): GPU UAT page-table / TTBAT page.
+  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`, active in v1.16): Apple GPU UAT page-table
+    (`level` 0=L3 leaf, 1=L2 branch, 2=L1 root) and reserved TTBAT / firmware
+    table pages (`GL2_FR_UAT_RESERVED`).
   * `GL2_PT_FRAME_NVMMU_TCB` (`9`, active in v1.15): ANS2 NVMe NVMMU queue-table (TCB)
     or kernel-RO shadow PRP list page (`role`: `GL2_PT_NVMMU_ROLE_TCB = 0`,
     `GL2_PT_NVMMU_ROLE_PRP = 1`).
 * **Implemented opcodes:**
   * `0x0120..0x0124` (v1.14, `GL2_PT_FEAT_DMA_DART`): `DART_REGISTER_MMIO`,
     `DART_WRITE_MMIO32`, `DART_WRITE_ENTRY`, `DART_CMPXCHG_ENTRY`, `DART_WRITE_RANGE`.
+  * `0x0130..0x0134` (v1.16, `GL2_PT_FEAT_DMA_GPU_UAT`, `GL2_PT_CAP_MAX_DMA_UAT = 29`):
+    * `0x0130 GPU_UAT_REGISTER(pa_base, size, role, flags)`: registers and
+      permanently pins bootloader-reserved `no-map` GPU UAT regions
+      (`GL2_PT_UAT_ROLE_TTBAT = 0`, `FW_ROOT = 1`, `RES_TABLE = 2`) in
+      `GL2_PT_FRAME_GPU_UAT_PT` (rejects pre-existing writable aliases,
+      enforces kernel-RO mappings, auto-discovers firmware L1/L2/L3 levels).
+    * `0x0131 GPU_UAT_SET_TTB(ttbat_pa, slot, ttb0, ttb1, flags)`: validates
+      TTBR valid bit, alignment, ASID tag, and L1-root `GPU_UAT_PT` ownership,
+      pins root `aux_cnt`, updates TTBAT atomically with optional PoC clean, and
+      quarantines replaced/cleared roots until outer-shareable GPU TLBI.
+    * `0x0132 GPU_UAT_WRITE_ENTRY(table_pa, idx, pte, level|flags)`: enforces
+      strict level hierarchy (`L1->L2`, `L2->L3`), pins `ORDINARY` RAM leaf
+      targets (or explicitly flagged non-sensitive MMIO outside monitor and
+      registered DMA windows), and quarantines unlinked frames until TLBI.
+    * `0x0133 GPU_UAT_WRITE_RANGE(table_pa, idx|cnt<<16|flags<<32, arg2, arg3)`:
+      batched L3 leaf `SET` (contiguous or single-page repeat with mid-range
+      rollback), `CLEAR`, and `REPROT` (strictly limited to `UAT_PROT_BITS`).
+    * `0x0134 GPU_UAT_TLBI(op, arg1, 0)`: executes outer-shareable GPU TLBI
+      (`TLBI_ALL` / `TLBI_ASID` via `tlbi vmalle1os` / `aside1os`) and drains
+      quarantined pins, or (`TLBI_INVAL_RESERVED`) cleans+invalidates registered
+      RO reserved tables via `mon_ttbr0` (`dc civac`) and rescans firmware levels.
   * `0x0140..0x0142` (v1.14, `GL2_PT_FEAT_DMA_SART`): `SART_REGISTER_MMIO`,
     `SART_WRITE_MMIO32`, `DMA_CHECK_PA`.
   * `0x0143..0x0147` (v1.15, `GL2_PT_FEAT_DMA_NVMMU`, `GL2_PT_CAP_MAX_DMA_NVMMU = 28`):
@@ -1975,9 +1998,6 @@ satisfy:
     * `0x0147 NVMMU_RESET_CTRL(pa_base, flags, 0, 0)`: invalidates active tags
       (or releases all pins after hardware-verifying `CC.EN == 0 && CSTS.RDY == 0`
       when `GL2_PT_NVMMU_RESET_F_STOPPED` is set) and zeroes both TCB tables.
-* **Reserved opcode block:**
-  * `0x0130..0x013F`: GPU UAT table updates (`ALLOC`/`FREE`/`LINK`/batched
-    `MAP`/`UNMAP`/`REPROT`) and `TTBAT` updates (reserved for v1.16).
 
 ---
 

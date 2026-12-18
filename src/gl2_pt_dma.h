@@ -24,6 +24,8 @@
 #define GL2_PT_DMA_INT_ABORT_CLEANUP	0x1003ULL
 #define GL2_PT_DMA_INT_RETYPE_TO_NVMMU	0x1004ULL
 #define GL2_PT_DMA_INT_RETYPE_FROM_NVMMU 0x1005ULL
+#define GL2_PT_DMA_INT_RETYPE_TO_UAT	0x1006ULL
+#define GL2_PT_DMA_INT_RETYPE_FROM_UAT	0x1007ULL
 
 struct gl2_pt_dma_call_args {
 	uint64_t a0;
@@ -161,6 +163,26 @@ int64_t gl2_pt_dma_nvmmu_inval_tcb(struct gl2_pt_state *pt, uint32_t cpu_id,
 				   uint64_t *stat_out);
 int64_t gl2_pt_dma_nvmmu_reset_ctrl(struct gl2_pt_state *pt, uint32_t cpu_id,
 				    uint64_t pa_base, uint64_t flags);
+int64_t gl2_pt_dma_retype_to_uat_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
+				    uint64_t page_pa, uint64_t level,
+				    uint64_t flags);
+int64_t gl2_pt_dma_retype_from_uat_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
+				      uint64_t page_pa);
+int64_t gl2_pt_dma_uat_register(struct gl2_pt_state *pt, uint32_t cpu_id,
+				uint64_t pa_base, uint64_t size,
+				uint64_t role, uint64_t flags);
+int64_t gl2_pt_dma_uat_set_ttb(struct gl2_pt_state *pt, uint32_t cpu_id,
+			       uint64_t ttbat_pa, uint64_t slot,
+			       uint64_t ttb0, uint64_t ttb1, uint64_t flags);
+int64_t gl2_pt_dma_uat_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t table_pa, uint64_t index,
+				   uint64_t pte_val, uint64_t level_and_flags);
+int64_t gl2_pt_dma_uat_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t table_pa, uint64_t packed,
+				   uint64_t arg2, uint64_t arg3);
+int64_t gl2_pt_dma_uat_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
+			    uint64_t op_and_flags, uint64_t arg1,
+			    uint64_t arg2);
 void gl2_pt_dma_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
 
 #endif /* __GL2_PT_DMA_H__ */

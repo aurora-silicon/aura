@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(15)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(16)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -101,7 +101,12 @@
 #define GL2_PT_OP_DART_CMPXCHG_ENTRY	_GL2_PT_ULL(0x0123) /* x1=tbl_pa, x2=idx, x3=old, x4=new, x5=lvl|flags -> x1=actual */
 #define GL2_PT_OP_DART_WRITE_RANGE	_GL2_PT_ULL(0x0124) /* x1=tbl_pa, x2=idx|cnt<<32, x3=first_pte, x4=pa_step, x5=mode|flags -> x1=fail_idx */
 #define GL2_PT_OP_DART_END		_GL2_PT_ULL(0x012F)
-#define GL2_PT_OP_GPU_UAT_BASE		_GL2_PT_ULL(0x0130) /* 0x0130..0x013F: GPU UAT tables & TTBAT (reserved) */
+#define GL2_PT_OP_GPU_UAT_BASE		_GL2_PT_ULL(0x0130) /* 0x0130..0x013F: GPU UAT tables & TTBAT */
+#define GL2_PT_OP_GPU_UAT_REGISTER	_GL2_PT_ULL(0x0130) /* x1=pa_base, x2=size, x3=role, x4=flags */
+#define GL2_PT_OP_GPU_UAT_SET_TTB	_GL2_PT_ULL(0x0131) /* x1=ttbat_pa, x2=slot, x3=ttb0, x4=ttb1, x5=flags */
+#define GL2_PT_OP_GPU_UAT_WRITE_ENTRY	_GL2_PT_ULL(0x0132) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl|flags */
+#define GL2_PT_OP_GPU_UAT_WRITE_RANGE	_GL2_PT_ULL(0x0133) /* x1=tbl_pa, x2=idx|cnt<<16|flags<<32, x3=arg2, x4=arg3 */
+#define GL2_PT_OP_GPU_UAT_TLBI		_GL2_PT_ULL(0x0134) /* x1=op|flags, x2=arg1, x3=arg2 */
 #define GL2_PT_OP_GPU_UAT_END		_GL2_PT_ULL(0x013F)
 #define GL2_PT_OP_NVME_DMA_BASE		_GL2_PT_ULL(0x0140) /* 0x0140..0x014F: ANS2 SART, NVMMU & DMA checks */
 #define GL2_PT_OP_SART_REGISTER_MMIO	_GL2_PT_ULL(0x0140) /* x1=pa_base, x2=size, x3=sart_flags */
@@ -144,6 +149,7 @@
 #define GL2_PT_FEAT_ADOPT_DIAG		(_GL2_PT_ULL(1) << 25) /* Structured ADOPT refusal diag in RO_VIEW + GET_LAST_ERR */
 #define GL2_PT_FEAT_GUEST_VBAR		(_GL2_PT_ULL(1) << 26) /* Pre-arming SET_GUEST_VBAR + atomic VBAR swap on guest ctx */
 #define GL2_PT_FEAT_DMA_NVMMU		(_GL2_PT_ULL(1) << 27) /* ANS2 NVMMU TCB/PRP ownership, shadow PRP & MMIO mediation */
+#define GL2_PT_FEAT_DMA_GPU_UAT		(_GL2_PT_ULL(1) << 28) /* GPU UAT page-table & TTBAT mediation */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -175,6 +181,7 @@
 #define GL2_PT_CAP_GUEST_VBAR_SLOTS	_GL2_PT_ULL(26) /* Number of guest VBAR_EL1 registration slots (4) */
 #define GL2_PT_CAP_MAX_DMA_TLBI_PINS	_GL2_PT_ULL(27) /* Maximum deferred DART TLBI quarantine pins */
 #define GL2_PT_CAP_MAX_DMA_NVMMU	_GL2_PT_ULL(28) /* Maximum registered ANS2 NVMMU controllers */
+#define GL2_PT_CAP_MAX_DMA_UAT		_GL2_PT_ULL(29) /* Maximum GPU UAT contexts (64) */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -506,6 +513,44 @@
 #define GL2_PT_MAX_DMA_NVMMU		_GL2_PT_U(2)
 #define GL2_PT_NVMMU_MAX_TAGS		_GL2_PT_U(64)
 #define GL2_PT_NVMMU_MAX_PRPS		_GL2_PT_U(2046) /* Fits in one 16 KiB shadow PRP page */
+#define GL2_PT_UAT_MAX_CTX		_GL2_PT_U(64)
+#define GL2_PT_UAT_MAX_REGIONS		_GL2_PT_U(4)
+#define GL2_PT_UAT_MAX_TLBI_PINS	_GL2_PT_U(256)
+
+/* GL2_PT_OP_RETYPE(GL2_PT_FRAME_GPU_UAT_PT) flags (x4) */
+#define GL2_PT_UAT_RETYPE_F_CLEAN_POC	(_GL2_PT_ULL(1) << 3) /* Clean zeroed page to PoC */
+
+/* GL2_PT_OP_GPU_UAT_REGISTER roles (x3) and flags (x4) */
+#define GL2_PT_UAT_ROLE_TTBAT		_GL2_PT_U(0) /* 16 KiB TTBAT page (64 ctx x 16 B) */
+#define GL2_PT_UAT_ROLE_FW_ROOT		_GL2_PT_U(1) /* Firmware pagetables region (page 0 = L1 root) */
+#define GL2_PT_UAT_ROLE_RES_TABLE	_GL2_PT_U(2) /* Reserved L2 table beneath kernel window */
+#define GL2_PT_UAT_REG_F_CLEAN_POC	(_GL2_PT_ULL(1) << 0) /* Non-coherent GPU: clean writes to PoC */
+#define GL2_PT_UAT_REG_OAS_SHIFT	_GL2_PT_U(8)          /* Optional OAS bits [15:8] (36..48; 0=42) */
+#define GL2_PT_UAT_REG_OAS_MASK		(_GL2_PT_ULL(0xFF) << 8)
+#define GL2_PT_UAT_REG_FLAGS_MASK	(GL2_PT_UAT_REG_F_CLEAN_POC | GL2_PT_UAT_REG_OAS_MASK)
+
+/* GL2_PT_OP_GPU_UAT_SET_TTB / WRITE_ENTRY / WRITE_RANGE flags */
+#define GL2_PT_UAT_LEVEL_MASK		_GL2_PT_ULL(0x3)      /* 0=L3 leaf, 1=L2 branch, 2=L1 root */
+#define GL2_PT_UAT_PTE_F_MMIO		(_GL2_PT_ULL(1) << 2) /* Leaf may map non-sensitive MMIO */
+#define GL2_PT_UAT_PTE_F_CLEAN_POC	(_GL2_PT_ULL(1) << 3) /* Clean written entry/range to PoC */
+#define GL2_PT_UAT_ENTRY_FLAGS_MASK	(GL2_PT_UAT_LEVEL_MASK | \
+					 GL2_PT_UAT_PTE_F_MMIO | \
+					 GL2_PT_UAT_PTE_F_CLEAN_POC)
+#define GL2_PT_UAT_TTB_FLAGS_MASK	GL2_PT_UAT_PTE_F_CLEAN_POC
+
+/* GL2_PT_OP_GPU_UAT_WRITE_RANGE modes (in bits [33:32] of x2) */
+#define GL2_PT_UAT_RANGE_SET		_GL2_PT_U(0) /* Write arg2 + i * arg3 (pa_step=0 or 16K) */
+#define GL2_PT_UAT_RANGE_CLEAR		_GL2_PT_U(1) /* Clear leaf slots to 0 */
+#define GL2_PT_UAT_RANGE_REPROT		_GL2_PT_U(2) /* Update prot bits: (old & ~arg2) | arg3 */
+#define GL2_PT_UAT_RANGE_MODE_MASK	_GL2_PT_ULL(0x3)
+#define GL2_PT_UAT_RANGE_FLAGS_MASK	(GL2_PT_UAT_RANGE_MODE_MASK | \
+					 GL2_PT_UAT_PTE_F_MMIO | \
+					 GL2_PT_UAT_PTE_F_CLEAN_POC)
+
+/* GL2_PT_OP_GPU_UAT_TLBI ops (x1[7:0]) */
+#define GL2_PT_UAT_TLBI_ALL		_GL2_PT_U(0) /* dsb sy; tlbi vmalle1os; dsb sy; drain all pins */
+#define GL2_PT_UAT_TLBI_ASID		_GL2_PT_U(1) /* dsb sy; tlbi aside1os, asid<<48; dsb sy */
+#define GL2_PT_UAT_TLBI_INVAL_RESERVED	_GL2_PT_U(2) /* dc civac registered FW/RES tables & rescan */
 
 /* GL2_PT_OP_RETYPE(GL2_PT_FRAME_NVMMU_TCB) role selector in pt_level (x3) */
 #define GL2_PT_NVMMU_ROLE_TCB		_GL2_PT_U(0) /* 64 x 128 B TCB table page */

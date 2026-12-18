@@ -1697,9 +1697,9 @@ static void test_round4_nested_virt_hcr_hcrx_and_user_perm(void)
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_RANGE, &val) == GL2_PT_OK &&
 	       val == GL2_PT_MAX_RANGE);
 
-	/* DART_PT (v1.9) and NVMMU_TCB (v1.15) active (bad level/role -> EINVAL); GPU_UAT_PT remains -ENOSYS */
+	/* DART_PT (v1.9), NVMMU_TCB (v1.15), and GPU_UAT_PT (v1.16) active (bad level/role -> EINVAL) */
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_DART_PT, 0, 0) == GL2_PT_ERR_INVAL);
-	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_GPU_UAT_PT, 0, 0) == GL2_PT_ERR_NOSYS);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_GPU_UAT_PT, 3, 0) == GL2_PT_ERR_INVAL);
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(175), GL2_PT_FRAME_NVMMU_TCB, 2, 0) == GL2_PT_ERR_INVAL);
 
 	const uint64_t pfn_kroot = 170;
@@ -3951,7 +3951,7 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 static void test_secondary_reset_diag_v18(void)
 {
 	/* ABI v1.8..v1.14 diag layout preserves all v1.4..v1.10 offsets and appends cpu_reset[32] + adopt_fail. */
-	assert(GL2_PT_ABI_VERSION == 0x0001000FULL);
+	assert(GL2_PT_ABI_VERSION == 0x00010010ULL);
 	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
 	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
@@ -8014,6 +8014,216 @@ static void test_dma_nvmmu_tcb_and_shadow_prp(void)
 	env_destroy(&env);
 }
 
+static void test_dma_gpu_uat(void)
+{
+	struct test_env env;
+	uint64_t feat = 0, cap = 0;
+
+	env_init(&env);
+
+	/* Kernel PT tree for alias / RO checks */
+	const uint64_t pfn_kl0 = 40;
+	const uint64_t pfn_kl1 = 41;
+	const uint64_t pfn_kl2 = 42;
+	const uint64_t pfn_kl3 = 43;
+	const uint64_t pfn_ttbat = 50;
+	const uint64_t pfn_fw_root = 52; /* 3 contiguous pages: L1 root, L2, L3 */
+	const uint64_t pfn_res_l2 = 56;
+	const uint64_t pfn_dyn_l1 = 60;
+	const uint64_t pfn_dyn_l2 = 61;
+	const uint64_t pfn_dyn_l3 = 62;
+	const uint64_t pfn_data_base = 80; /* 300 contiguous ORDINARY data frames */
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kl0);
+
+	/* 1. Version, feature bit, and capability */
+	assert(gl2_pt_version(&env.pt, GL2_PT_FEAT_LOCKED_EL1 | GL2_PT_FEAT_LOCKED_EL0, &feat) ==
+	       (int64_t)GL2_PT_ABI_VERSION);
+	assert((feat & GL2_PT_FEAT_DMA_GPU_UAT) != 0ULL);
+	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_DMA_UAT, &cap) == GL2_PT_OK);
+	assert(cap == GL2_PT_UAT_MAX_CTX);
+
+	/* 2. Pre-populate firmware FW_ROOT L1 -> L2 -> L3 and register TTBAT/FW_ROOT/RES_TABLE */
+	((uint64_t *)pfn_va(&env, pfn_fw_root))[0] = pfn_pa(pfn_fw_root + 1) | 3ULL;
+	((uint64_t *)pfn_va(&env, pfn_fw_root + 1))[0] = pfn_pa(pfn_fw_root + 2) | 3ULL;
+
+	/* Writable Stage-1 alias blocks GPU_UAT_REGISTER */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(pfn_pa(pfn_ttbat), PTE_SLOT3_KRW), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_register(&env.pt, 0, pfn_pa(pfn_ttbat), GL2_PT_PAGE_SIZE,
+				       GL2_PT_UAT_ROLE_TTBAT,
+				       GL2_PT_UAT_REG_F_CLEAN_POC) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1, 0ULL, 3) == GL2_PT_OK);
+
+	assert(gl2_pt_dma_uat_register(&env.pt, 0, pfn_pa(pfn_ttbat), GL2_PT_PAGE_SIZE,
+				       GL2_PT_UAT_ROLE_TTBAT,
+				       GL2_PT_UAT_REG_F_CLEAN_POC | (42ULL << 8)) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_register(&env.pt, 0, pfn_pa(pfn_fw_root), 3ULL * GL2_PT_PAGE_SIZE,
+				       GL2_PT_UAT_ROLE_FW_ROOT,
+				       GL2_PT_UAT_REG_F_CLEAN_POC) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_register(&env.pt, 0, pfn_pa(pfn_res_l2), GL2_PT_PAGE_SIZE,
+				       GL2_PT_UAT_ROLE_RES_TABLE,
+				       GL2_PT_UAT_REG_F_CLEAN_POC) == GL2_PT_OK);
+
+	/* Reserved frames are GPU_UAT_PT, kernel-RO only, non-demotable, levels auto-discovered */
+	assert(gl2_fr_type(env.frames[pfn_ttbat]) == GL2_PT_FRAME_GPU_UAT_PT);
+	assert(gl2_fr_level(env.frames[pfn_fw_root]) == 2U && gl2_fr_is_root(env.frames[pfn_fw_root]));
+	assert(gl2_fr_level(env.frames[pfn_fw_root + 1]) == 1U);
+	assert(gl2_fr_level(env.frames[pfn_fw_root + 2]) == 0U);
+	assert(gl2_fr_level(env.frames[pfn_res_l2]) == 1U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ttbat), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(pfn_pa(pfn_ttbat), PTE_SLOT3_KRW), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(pfn_pa(pfn_ttbat), PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1, 0ULL, 3) == GL2_PT_OK);
+
+	/* 3. Dynamic RETYPE L1/L2/L3 + zero verification */
+	((uint64_t *)pfn_va(&env, pfn_dyn_l1))[0] = 0xDEADBEEFULL;
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l1), GL2_PT_FRAME_GPU_UAT_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_ERR_INVAL);
+	((uint64_t *)pfn_va(&env, pfn_dyn_l1))[0] = 0ULL;
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l1), GL2_PT_FRAME_GPU_UAT_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_UAT_RETYPE_F_CLEAN_POC) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l2), GL2_PT_FRAME_GPU_UAT_PT, 1, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l3), GL2_PT_FRAME_GPU_UAT_PT, 0, 0) ==
+	       GL2_PT_OK);
+
+	/* 4. TTBAT mediation: rejects ORDINARY, non-root L2, bad ASID, missing valid bit */
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 0,
+				      pfn_pa(pfn_data_base) | 1ULL, 0ULL, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 0,
+				      pfn_pa(pfn_dyn_l2) | 1ULL, 0ULL, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 0,
+				      pfn_pa(pfn_dyn_l1), 0ULL, 0) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 2,
+				      pfn_pa(pfn_dyn_l1) | 1ULL | (3ULL << 48), 0ULL, 0) ==
+	       GL2_PT_ERR_INVAL);
+
+	/* Program slot 0 (kernel) and slot 1 (KERNEL_ALIAS_CTX) with shared roots */
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 0,
+				      pfn_pa(pfn_dyn_l1) | 1ULL,
+				      pfn_pa(pfn_fw_root) | 1ULL, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 1,
+				      pfn_pa(pfn_dyn_l1) | 1ULL | (1ULL << 48),
+				      pfn_pa(pfn_fw_root) | 1ULL | (1ULL << 48), 0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_dyn_l1]) == 2U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l1), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_BUSY);
+
+	/* 5. Branch links L1->L2 and L2->L3 (strict level check) */
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l1), 0,
+					  pfn_pa(pfn_dyn_l3) | 3ULL, 2ULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l1), 0,
+					  pfn_pa(pfn_dyn_l2) | 3ULL, 2ULL) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l2), 0,
+					  pfn_pa(pfn_dyn_l3) | 3ULL, 1ULL) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_dyn_l2]) == 1ULL);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_dyn_l3]) == 1ULL);
+
+	/* 6. Batched leaf SET (300 pages > 256 quarantine), REPROT, MMIO, rollback, CLEAR */
+	const uint64_t leaf_attr = (1ULL << 10) | (2ULL << 6) | (2ULL << 2) | (0x9ULL << 52) | 3ULL;
+	uint64_t set_packed = 0ULL | (300ULL << 16) | ((uint64_t)GL2_PT_UAT_RANGE_SET << 32);
+
+	assert(gl2_pt_dma_uat_write_range(&env.pt, 0, pfn_pa(pfn_dyn_l3), set_packed,
+					  pfn_pa(pfn_data_base) | leaf_attr,
+					  GL2_PT_PAGE_SIZE) == GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_dyn_l3]) == 300U);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_data_base]) == 1ULL);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_data_base + 299]) == 1ULL);
+	/* Mapped GPU buffer cannot be retyped to kernel PT while live */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_data_base), GL2_PT_FRAME_PT, 3, 0) ==
+	       GL2_PT_ERR_BUSY);
+
+	/* REPROT: rejects PA/type mask, updates only UAT_PROT_BITS */
+	uint64_t reprot_packed = 0ULL | (4ULL << 16) | ((uint64_t)GL2_PT_UAT_RANGE_REPROT << 32);
+
+	assert(gl2_pt_dma_uat_write_range(&env.pt, 0, pfn_pa(pfn_dyn_l3), reprot_packed,
+					  GL2_PT_PAGE_SIZE, 0ULL) == GL2_PT_ERR_INVAL);
+	assert(gl2_pt_dma_uat_write_range(&env.pt, 0, pfn_pa(pfn_dyn_l3), reprot_packed,
+					  0xFFF00000000000DCULL,
+					  (1ULL << 10) | (0ULL << 6) | (0xBULL << 52)) ==
+	       GL2_PT_OK);
+	assert((((uint64_t *)pfn_va(&env, pfn_dyn_l3))[0] & GL2_PTE_OA_MASK) == pfn_pa(pfn_data_base));
+	assert((((uint64_t *)pfn_va(&env, pfn_dyn_l3))[0] >> 52) == 0xBULL);
+
+	/* Non-RAM MMIO leaf: rejected without F_MMIO, rejected if overlapping DART MMIO, allowed otherwise */
+	const uint64_t gpu_mmio = 0x28a600000ULL;
+	const uint64_t dart_mmio = 0x500300000ULL;
+
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, dart_mmio, GL2_PT_PAGE_SIZE, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l3), 400,
+					  gpu_mmio | leaf_attr, 0ULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l3), 400,
+					  dart_mmio | leaf_attr,
+					  GL2_PT_UAT_PTE_F_MMIO) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l3), 400,
+					  gpu_mmio | leaf_attr,
+					  GL2_PT_UAT_PTE_F_MMIO) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l3), 400, 0ULL, 0ULL) ==
+	       GL2_PT_OK);
+
+	/* Mid-range rollback: range hitting typed GPU_UAT_PT frame at offset 2 leaves 0..1 unpinned */
+	uint64_t bad_set = 401ULL | (4ULL << 16) | ((uint64_t)GL2_PT_UAT_RANGE_SET << 32);
+
+	assert(gl2_pt_dma_uat_write_range(&env.pt, 0, pfn_pa(pfn_dyn_l3), bad_set,
+					  pfn_pa(pfn_dyn_l1 - 2) | leaf_attr,
+					  GL2_PT_PAGE_SIZE) == GL2_PT_ERR_ACCES);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_dyn_l1 - 2]) == 0ULL);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_dyn_l1 - 1]) == 0ULL);
+
+	/* Clear all 300 leaves (exercises >256 quarantine auto-drain) + explicit TLBI_ALL */
+	uint64_t clr_packed = 0ULL | (300ULL << 16) | ((uint64_t)GL2_PT_UAT_RANGE_CLEAR << 32);
+
+	assert(gl2_pt_dma_uat_write_range(&env.pt, 0, pfn_pa(pfn_dyn_l3), clr_packed, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_fr_valid_cnt(env.frames[pfn_dyn_l3]) == 0U);
+	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_data_base]) == 0ULL);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_data_base + 299]) == 0ULL);
+
+	/* 7. Tear down TTBAT + branch links and verify auto-drain untype back to ORDINARY */
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 0, 0, 0, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_set_ttb(&env.pt, 0, pfn_pa(pfn_ttbat), 1, 0, 0, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l2), 0, 0ULL, 1ULL) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l1), 0, 0ULL, 2ULL) ==
+	       GL2_PT_OK);
+	/* Auto-drain in retype_from_uat_pt drains pending quarantine cleanly */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l3), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l2), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dyn_l1), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) == GL2_PT_OK);
+
+	env_destroy(&env);
+
+	/* REGS mode omits GL2_PT_FEAT_DMA_GPU_UAT and refuses UAT ops */
+	env_init_regs(&env);
+	assert(gl2_pt_version(&env.pt, GL2_PT_FEAT_LOCKED_EL1 | GL2_PT_FEAT_LOCKED_EL0, &feat) ==
+	       (int64_t)GL2_PT_ABI_VERSION);
+	assert((feat & GL2_PT_FEAT_DMA_GPU_UAT) == 0ULL);
+	assert(gl2_pt_dma_uat_register(&env.pt, 0, pfn_pa(pfn_ttbat), GL2_PT_PAGE_SIZE,
+				       GL2_PT_UAT_ROLE_TTBAT, 0) == GL2_PT_ERR_OPNOTSUPP);
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -8060,6 +8270,7 @@ int main(void)
 	test_wide_ordinary_refcnt();
 	test_dma_isolation_dart_and_sart();
 	test_dma_nvmmu_tcb_and_shadow_prp();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.15)\n");
+	test_dma_gpu_uat();
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.16)\n");
 	return 0;
 }
