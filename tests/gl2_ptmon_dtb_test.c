@@ -405,7 +405,8 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 		 *    on by loader -> stale state quiesced -> restored off.
 		 *  - dwc3_{0,1}_dart_1 (402f80000, 40af80000): may_inherit_live,
 		 *    idle bypass -> quiesced.
-		 *  - aop_dart (390f00000): always-on, hardware-locked.
+		 *  - aop_dart (390f00000): unlocked, quiesced (hardware shows mediated).
+		 *  - pmp_dart (380300000): hardware-locked (hardware shows hw-locked).
 		 *  - mtp_dart (394800000): exempt-consumer (must not reach here).
 		 */
 		assert(pa != 0x394800000ULL);
@@ -416,6 +417,7 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 		case 0x48e8e0000ULL:
 		case 0x4210a0000ULL:
 		case 0x3ad060000ULL:
+		case 0x390f00000ULL:
 			ctx->expected_quiesced[ctx->expected_quiesced_cnt++] = pa;
 			return GL2_DART_PROBE_MEDIATED_QUIESCED;
 		case 0x402f80000ULL:
@@ -423,7 +425,7 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 			assert(may_inherit_live);
 			ctx->expected_quiesced[ctx->expected_quiesced_cnt++] = pa;
 			return GL2_DART_PROBE_MEDIATED_QUIESCED;
-		case 0x390f00000ULL:
+		case 0x380300000ULL:
 			ctx->forced_unmed[ctx->forced_cnt++] = pa;
 			return GL2_DART_PROBE_UNMEDIATED_LOCKED;
 		default:
@@ -586,16 +588,17 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		assert(found);
 	}
 	if (mode == SIM_OFF_J713) {
-		assert(sctx.expected_quiesced_cnt == 8U);
+		assert(sctx.expected_quiesced_cnt == 9U);
 		assert(sctx.forced_cnt == 1U);
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
 			       (mode == SIM_LIVE) ? "sim-live" : "sim-off-j713";
 
-	printf("%s: %s [%s]: inv=%zu (med=%zu unmed=%zu tun=%u) | enabled claims: dart_ok=%zu dart_unmed=%zu sart_ok=%zu small=%zu | failures=%d\n",
+	printf("%s: %s [%s]: inv=%zu (med=%zu unmed=%zu tun=%u leaf=%u pd=%u) | enabled claims: dart_ok=%zu dart_unmed=%zu sart_ok=%zu small=%zu | failures=%d\n",
 	       failures ? "FAIL" : "PASS", path, mode_str,
 	       inv_total, inv_total - inv_unmed, inv_unmed, pt->dma.tunable_count,
+	       pt->dma.leaf_mmio_count, pt->dma.pd_psreg_count,
 	       claimed_ok, claimed_unmed, sart_ok, skipped_small, failures);
 	if (dump_list) {
 		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {

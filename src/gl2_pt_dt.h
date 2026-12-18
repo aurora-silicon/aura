@@ -15,6 +15,7 @@ enum gl2_pt_dart_probe_result {
 	GL2_DART_PROBE_UNMEDIATED_LIVE,       /* Live stream inherited by active consumer */
 	GL2_DART_PROBE_UNMEDIATED_POWER_FAIL, /* Power domain missing, protected, or failed on */
 	GL2_DART_PROBE_UNMEDIATED_FAULT,      /* Guarded MMIO fault or stuck quiesce */
+	GL2_DART_PROBE_DEFER_USB,             /* Live USB stream; reprobe after usb shutdown */
 };
 
 typedef enum gl2_pt_dart_probe_result (*gl2_pt_dart_probe_fn)(
@@ -29,6 +30,27 @@ typedef enum gl2_pt_dart_probe_result (*gl2_pt_dart_probe_fn)(
 int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 			     uint64_t size, uint16_t kind, uint16_t flags,
 			     bool unmediated);
+
+/*
+ * Add one 16 KiB-aligned non-RAM MMIO window to the sealed DART leaf allowlist
+ * prior to ADOPT. Overlapping/adjacent ranges are merged. Returns 0 on success
+ * (or when @pa_base+@size overlaps RAM, which is governed by ordinary-RAM
+ * refcounts), or -1 on invalid geometry, sensitive overlap, sealed inventory,
+ * or overflow.
+ */
+int gl2_pt_dma_leaf_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			     uint64_t size);
+
+/*
+ * Inspect a PMGR power-domain FDT node and its power-domains ancestor chain
+ * (depth <= 16) for apple,firmware-owned, apple,consumer-switched, or
+ * apple,inherited-on. Returns true if the node or any ancestor is
+ * firmware-owned or consumer-switched (or if the ancestor chain is malformed/
+ * exceeds depth). Sets *@inherited_out to true if any node in the chain carries
+ * apple,inherited-on.
+ */
+bool gl2_dt_pmgr_domain_is_protected(const void *fdt, int ps_node,
+				     bool *inherited_out);
 
 /*
  * Walk the handoff FDT @fdt and record reg[0] of every DART and SART node in

@@ -701,6 +701,8 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_S_BOOT_INV		(_GL2_PT_U(1) << 4)
 #define GL2_DMA_INV_S_MON_MAPPED	(_GL2_PT_U(1) << 5)
 #define GL2_DMA_INV_S_SART_SNAP		(_GL2_PT_U(1) << 6)
+#define GL2_DMA_INV_S_PROBED		(_GL2_PT_U(1) << 7) /* Probed unlocked at install/handoff */
+#define GL2_DMA_INV_S_DEFER_USB		(_GL2_PT_U(1) << 8) /* Pending USB reprobe at handoff */
 
 #define GL2_DMA_INV_REASON_MEDIATED		_GL2_PT_U(0)  /* Clean at install (or SART) */
 #define GL2_DMA_INV_REASON_MEDIATED_QUIESCED	_GL2_PT_U(1)  /* Unlocked; stale state quiesced */

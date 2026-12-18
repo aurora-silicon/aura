@@ -83,12 +83,10 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
-# The combined verifier and dual-monitor image crosses the next 16 KiB
-# alignment boundary without packing. Keep both resident images available.
+# The dual-monitor ESP Stage 2 image (with or without SECBOOT) crosses the next
+# 16 KiB alignment boundary without log packing. Keep both resident images.
 ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
-ifneq ($(filter audit enforce,$(SECBOOT)),)
 PACK_LOGS ?= 1
-endif
 endif
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS

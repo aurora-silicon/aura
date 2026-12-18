@@ -178,8 +178,9 @@ static inline bool gl2_dma_range_in_ram(const struct gl2_pt_state *pt,
 	return off <= pt->boot.ram_size && size <= (pt->boot.ram_size - off);
 }
 
-static inline bool gl2_dma_ranges_overlap(uint64_t a_start, uint64_t a_size,
-					  uint64_t b_start, uint64_t b_size)
+static inline __attribute__((always_inline)) bool
+gl2_dma_ranges_overlap(uint64_t a_start, uint64_t a_size,
+		       uint64_t b_start, uint64_t b_size)
 {
 	if (a_size == 0 || b_size == 0)
 		return false;
@@ -1015,6 +1016,23 @@ static inline uint64_t gl2_dart_pte_with_pa(uint64_t template_pte, uint64_t pa,
 	return (template_pte & ~GL2_DART1_PADDR_MASK) | (pa & GL2_DART1_PADDR_MASK);
 }
 
+static bool gl2_dma_leaf_mmio_allowed(const struct gl2_pt_state *pt,
+				      uint64_t pa, uint64_t size)
+{
+	uint32_t cnt = pt->dma.leaf_mmio_count;
+
+	if (cnt > GL2_PT_MAX_DMA_LEAF_MMIO)
+		cnt = GL2_PT_MAX_DMA_LEAF_MMIO;
+	for (uint32_t i = 0; i < cnt; i++) {
+		uint64_t base = pt->dma.leaf_mmio[i].pa_base;
+		uint64_t esz = pt->dma.leaf_mmio[i].size;
+
+		if (pa >= base && (pa - base) <= esz && size <= esz - (pa - base))
+			return true;
+	}
+	return false;
+}
+
 static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint64_t parent_pfn,
 				      uint32_t level, bool is_dart2, uint64_t pte,
 				      bool allow_mmio)
@@ -1098,15 +1116,21 @@ static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint64_t parent_p
 		}
 	}
 
-	/* Non-RAM target: refuse partial RAM overlap, monitor carveouts, or registered DMA MMIO */
+	/*
+	 * Non-RAM target: refuse partial RAM overlap, monitor carveouts, and
+	 * registered DMA MMIO, then require containment in the sealed DT-derived
+	 * leaf_mmio[] allowlist. GL2_PT_DART_PTE_F_MMIO is accepted on level-3
+	 * calls for ABI compatibility but does not bypass the allowlist.
+	 */
+	(void)allow_mmio;
 	if (gl2_dma_ranges_overlap(pa, leaf_size, pt->boot.ram_base, pt->boot.ram_size))
 		return GL2_PT_ERR_INVAL;
-	if (!allow_mmio)
-		return GL2_PT_ERR_ACCES;
 	if (gl2_dma_ranges_overlap(pa, leaf_size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
 	    gl2_dma_ranges_overlap(pa, leaf_size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
 	    gl2_dma_ranges_overlap(pa, leaf_size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size) ||
 	    gl2_pt_dma_mmio_overlaps(pt, pa, leaf_size))
+		return GL2_PT_ERR_ACCES;
+	if (!gl2_dma_leaf_mmio_allowed(pt, pa, leaf_size))
 		return GL2_PT_ERR_ACCES;
 
 	return GL2_PT_OK;
@@ -2449,19 +2473,92 @@ void gl2_pt_dma_prepare_sleep(struct gl2_pt_state *pt)
 		pt->dma.mmio[i].stream_select = 0ULL;
 }
 
+static int gl2_dma_read_pmgr_ps_locked(struct gl2_pt_state *pt, uint64_t psreg_pa,
+				       uint32_t *val_out)
+{
+	uint64_t page_pa = psreg_pa & ~GL2_PT_PAGE_MASK;
+	uint64_t page_off = psreg_pa & GL2_PT_PAGE_MASK;
+	uint32_t mon_va_off = 0U;
+
+	if (page_off > GL2_PT_PAGE_SIZE - 4ULL)
+		return GL2_PT_ERR_INVAL;
+	int mrc = gl2_dma_map_mon_mmio_locked(pt, page_pa, GL2_PT_PAGE_SIZE, &mon_va_off);
+
+	if (mrc != GL2_PT_OK)
+		return mrc;
+	*val_out = gl2_dma_hw_read32(pt, GL2_PT_MON_MMIO_VA_BASE + (uint64_t)mon_va_off + page_off,
+				     psreg_pa);
+	gl2_dma_unmap_mon_mmio_locked(pt, mon_va_off, GL2_PT_PAGE_SIZE);
+	gl2_dma_tlbi_all(pt);
+	return GL2_PT_OK;
+}
+
 int64_t gl2_pt_dma_adopt_finalize(struct gl2_pt_state *pt)
 {
 	uint32_t cnt = pt->dma.mmio_count;
+	uint32_t pd_total = pt->dma.pd_psreg_count;
+	uint32_t orig_next_slot = pt->dma.mon_mmio_next_slot;
+	uint64_t mapped_here[2] = { 0ULL, 0ULL };
 
 	if (cnt > GL2_PT_MAX_DMA_MMIO)
 		cnt = GL2_PT_MAX_DMA_MMIO;
+	if (pd_total > GL2_PT_MAX_DMA_PD_REGS)
+		return GL2_PT_ERR_ACCES;
 
 	for (uint32_t i = 0; i < cnt; i++) {
 		struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 
-		if (r->kind != GL2_PT_DMA_MMIO_KIND_SART ||
-		    !(r->state & GL2_DMA_MMIO_S_BOOT_INV) ||
+		if (!(r->state & GL2_DMA_MMIO_S_BOOT_INV) ||
 		    (r->state & GL2_DMA_MMIO_S_UNMEDIATED))
+			continue;
+
+		if (r->kind == GL2_PT_DMA_MMIO_KIND_SART) {
+			if (!(r->state & GL2_DMA_MMIO_S_MON_MAPPED)) {
+				uint32_t mon_va_off = 0U;
+				int mrc = gl2_dma_map_mon_mmio_locked(pt, r->pa_base,
+								      r->size, &mon_va_off);
+				if (mrc != GL2_PT_OK)
+					goto fail;
+				r->mon_va_off = mon_va_off;
+				r->state |= GL2_DMA_MMIO_S_MON_MAPPED;
+				mapped_here[i >> 6] |= (1ULL << (i & 63U));
+			}
+			if (gl2_dma_sart_snapshot_boot_locked(pt, i) != GL2_PT_OK)
+				goto fail;
+			continue;
+		}
+
+		if (r->kind != GL2_PT_DMA_MMIO_KIND_DART ||
+		    (r->state & GL2_DMA_MMIO_S_READY))
+			continue;
+
+		/*
+		 * Check loader-recorded PMGR power-state registers read-only before
+		 * touching a mediated DART at ADOPT (closes the window between loader
+		 * install and kernel ADOPT, including intermediate stages such as U-Boot).
+		 * PWRGATE (0x0) discards register state and is skipped; CLKGATE (0x4)
+		 * or any non-ACTIVE state fails ADOPT because live state is unreadable.
+		 */
+		if ((uint32_t)r->pd_start > pd_total ||
+		    (uint32_t)r->pd_count > pd_total - (uint32_t)r->pd_start)
+			goto fail;
+
+		bool any_pwrgate = false;
+
+		for (uint32_t k = 0; k < (uint32_t)r->pd_count; k++) {
+			uint32_t pwr = 0U;
+			uint64_t ps_pa = pt->dma.pd_psregs[(uint32_t)r->pd_start + k];
+
+			if (gl2_dma_read_pmgr_ps_locked(pt, ps_pa, &pwr) != GL2_PT_OK)
+				goto fail;
+			uint32_t actual = (pwr >> 4) & 0xFU;
+
+			if (actual == 0U)
+				any_pwrgate = true;
+			else if (actual != 0xFU)
+				goto fail;
+		}
+		if (any_pwrgate)
 			continue;
 
 		if (!(r->state & GL2_DMA_MMIO_S_MON_MAPPED)) {
@@ -2472,11 +2569,12 @@ int64_t gl2_pt_dma_adopt_finalize(struct gl2_pt_state *pt)
 				goto fail;
 			r->mon_va_off = mon_va_off;
 			r->state |= GL2_DMA_MMIO_S_MON_MAPPED;
+			mapped_here[i >> 6] |= (1ULL << (i & 63U));
 		}
 
-		int src = gl2_dma_sart_snapshot_boot_locked(pt, i);
+		bool hw_locked = false;
 
-		if (src != GL2_PT_OK)
+		if (gl2_dma_dart_adopt_live_locked(pt, i, &hw_locked, NULL) != GL2_PT_OK)
 			goto fail;
 	}
 	return GL2_PT_OK;
@@ -2484,11 +2582,22 @@ fail:
 	for (uint32_t j = 0; j < cnt; j++) {
 		struct gl2_pt_dma_mmio_range *rj = &pt->dma.mmio[j];
 
-		if (rj->kind != GL2_PT_DMA_MMIO_KIND_SART)
-			continue;
-		gl2_dma_rollback_sart_pins_locked(pt, j);
-		rj->state &= ~GL2_DMA_MMIO_S_SART_SNAP;
+		if (rj->kind == GL2_PT_DMA_MMIO_KIND_SART) {
+			gl2_dma_rollback_sart_pins_locked(pt, j);
+			rj->state &= ~GL2_DMA_MMIO_S_SART_SNAP;
+		} else if (rj->kind == GL2_PT_DMA_MMIO_KIND_DART &&
+			   !(rj->state & GL2_DMA_MMIO_S_READY)) {
+			gl2_dma_rollback_mmio_locked(pt, j);
+			rj->state &= ~GL2_DMA_MMIO_S_HAS_CTC;
+		}
+		if ((mapped_here[j >> 6] & (1ULL << (j & 63U))) != 0ULL) {
+			gl2_dma_unmap_mon_mmio_locked(pt, rj->mon_va_off, rj->size);
+			rj->mon_va_off = 0U;
+			rj->state &= ~GL2_DMA_MMIO_S_MON_MAPPED;
+		}
 	}
+	pt->dma.mon_mmio_next_slot = orig_next_slot;
+	gl2_dma_tlbi_all(pt);
 	return GL2_PT_ERR_ACCES;
 }
 
@@ -2643,7 +2752,13 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 							   GL2_DMA_MMIO_S_READY |
 							   GL2_DMA_MMIO_S_HAS_CTC));
 		if (hw_locked) {
-			fail_st |= GL2_DMA_MMIO_S_UNMEDIATED;
+			/*
+			 * Only downgrade to UNMEDIATED if the loader never probed this
+			 * DART unlocked. A lock that appears after probing stays
+			 * read-only to the kernel while returning -EOPNOTSUPP.
+			 */
+			if (!(r->state & GL2_DMA_MMIO_S_PROBED))
+				fail_st |= GL2_DMA_MMIO_S_UNMEDIATED;
 			r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM;
 		}
 		__atomic_store_n(&r->state, fail_st, __ATOMIC_RELEASE);
