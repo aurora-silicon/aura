@@ -19,6 +19,7 @@
 #include "nv2.h"
 #endif
 #include "gl2_ftpm_loader.h"
+#include "gl2_pt_dt.h"
 
 #define EL0_STACK_SIZE 0x4000
 
@@ -32,6 +33,10 @@ volatile enum exc_guard_t exc_guard = GUARD_OFF;
 volatile int exc_count = 0;
 /* Syndrome of the last guarded exception, for proxy probes. */
 volatile u64 exc_last_esr, exc_last_afsr1;
+volatile uint32_t exc_guard_serr_count = 0;
+volatile uint32_t exc_guard_serr_limit = 0;
+volatile uint64_t exc_guard_serr_elr = 0;
+volatile bool exc_guard_serr_latched = false;
 
 void el0_ret(void);
 void el1_ret(void);
@@ -645,6 +650,35 @@ void exc_serr(u64 *regs)
     }
 
     exc_count++;
+    if (exc_guard_serr_limit > 0U) {
+        if (cpu_features->apple_sysregs_unlocked) {
+            u64 l2c_err_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+            msr(SYS_IMP_APL_L2C_ERR_STS, l2c_err_sts);
+        }
+
+        u64 elr;
+        if (in_gl12())
+            elr = mrs(SYS_IMP_APL_ELR_GL1);
+        else if (in_el3())
+            elr = mrs(ELR_EL3);
+        else if (in_el2())
+            elr = mrs(ELR_EL2);
+        else
+            elr = mrs(ELR_EL1);
+
+        if (gl2_pt_guard_serr_record(&exc_guard_serr_count, &exc_guard_serr_elr,
+                                     exc_guard_serr_limit, elr,
+                                     &exc_guard_serr_latched)) {
+            if (in_gl12())
+                msr(SYS_IMP_APL_SPSR_GL1, mrs(SYS_IMP_APL_SPSR_GL1) | SPSR_A);
+            else if (in_el3())
+                msr(SPSR_EL3, mrs(SPSR_EL3) | SPSR_A);
+            else if (in_el2())
+                msr(SPSR_EL2, mrs(SPSR_EL2) | SPSR_A);
+            else
+                msr(SPSR_EL1, mrs(SPSR_EL1) | SPSR_A);
+        }
+    }
 
     sysop("dsb sy");
     sysop("isb");

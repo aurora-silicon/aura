@@ -16,9 +16,12 @@
 #include "secboot.h"
 #ifdef GL2_PTMON
 #include "boot_options.h"
+#include "fb.h"
 #include "gl2_pt_core.h"
 #include "gl2_pt_dt.h"
 #include "gl2_ptmon_select.h"
+#include "proxy_fallback.h"
+#include "uartproxy.h"
 #include "../build/gl2_ptmon_blob_hash.h"
 #endif
 
@@ -677,30 +680,14 @@ static void gl2_pt_get_dram_bounds(u64 *base_out, u64 *size_out)
 	*size_out = hi - lo;
 }
 
-static void gl2_pt_mark_range_clamped(struct gl2_pt_state *pt, u64 pa, u64 size)
-{
-	if (!size || pa > UINT64_MAX - size)
-		return;
-
-	u64 start = ALIGN_DOWN(pa, GL2_PT_PAGE_SIZE);
-	u64 end = ALIGN_UP(pa + size, GL2_PT_PAGE_SIZE);
-	u64 ram_lo = pt->boot.ram_base;
-	u64 ram_hi = ram_lo + pt->boot.ram_size;
-
-	if (start < ram_lo)
-		start = ram_lo;
-	if (end > ram_hi)
-		end = ram_hi;
-	if (end > start)
-		gl2_pt_mark_monitor_range(pt, start, end - start);
-}
-
 static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
-			     u64 aux_pa, u64 aux_size, u32 mode, u64 usable_end)
+			     u64 aux_pa, u64 aux_size, u32 mode,
+			     const struct gl2_pt_pa_range *mon_ranges,
+			     size_t mon_range_cnt, u64 usable_end)
 {
 	/*
 	 * Aura's malloc panics on exhaustion. Borrow the unused heap tail
-	 * after the page-aligned tables instead. gl2_pt_publish_dt_tx() and
+	 * after the page-aligned tables instead. gl2_pt_publish_dt_tx_ex() and
 	 * libfdt allocate nothing and retain no references to this buffer.
 	 */
 	u64 start = heapblock_high_water();
@@ -710,9 +697,10 @@ static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 	void *scratch = heapblock_alloc(0);
 	u64 dt_mpidrs[GL2_PT_MAX_CPUS];
 	size_t n_dt_cpus = 0;
-	int rc = gl2_pt_publish_dt_tx(fdt, scratch, fdt_bufsize, mon_pa,
-				      aux_pa, aux_size, mode,
-				      dt_mpidrs, GL2_PT_MAX_CPUS, &n_dt_cpus);
+	int rc = gl2_pt_publish_dt_tx_ex(fdt, scratch, fdt_bufsize, mon_pa,
+					 aux_pa, aux_size, mode, mon_ranges,
+					 mon_range_cnt, dt_mpidrs,
+					 GL2_PT_MAX_CPUS, &n_dt_cpus);
 	if (rc != 0)
 		return -1;
 
@@ -830,7 +818,56 @@ struct gl2_pt_probe_log_entry {
 struct gl2_pt_probe_log {
 	struct gl2_pt_probe_log_entry entries[GL2_PT_MAX_DMA_MMIO];
 	size_t count;
+	bool serr_latched;
+	bool serr_saved_a;
+	u64 serr_pa;
+	u64 serr_isr;
 };
+
+static int gl2_pt_probe_guard_begin(enum exc_guard_t *prev_out, bool *saved_a_out)
+{
+	*prev_out = exc_guard;
+	*saved_a_out = (mrs(DAIF) & GL2_PT_DAIF_A) != 0ULL;
+	exc_guard_serr_count = 0U;
+	exc_guard_serr_elr = 0ULL;
+	exc_guard_serr_latched = false;
+	exc_guard_serr_limit = GL2_PT_PROBE_SERR_LIMIT;
+	/*
+	 * Arm the guard before draining so any SError still in flight from
+	 * unguarded PMGR writes is absorbed under GUARD_MARK | GUARD_SILENT
+	 * (matching prior behavior) rather than rebooting, and bounded if
+	 * level-held. Reset consecutive counts afterward so a one-shot stray
+	 * SError does not charge the probe or latch early; keep serr_latched
+	 * in case the drain itself masked PSTATE.A.
+	 */
+	exc_guard = GUARD_MARK | GUARD_SILENT;
+	sysop("dsb sy");
+	sysop("isb");
+	exc_guard_serr_count = 0U;
+	exc_guard_serr_elr = 0ULL;
+	return exc_count;
+}
+
+static bool gl2_pt_probe_guard_end(enum exc_guard_t prev, bool saved_a, int faults,
+				   struct gl2_pt_probe_log *plog, u64 pa)
+{
+	/* Drain any in-flight asynchronous SError while the guard is still armed. */
+	sysop("dsb sy");
+	sysop("isb");
+	bool latched = exc_guard_serr_latched;
+	bool faulted = (exc_count != faults) || latched;
+
+	if (latched && plog && !plog->serr_latched) {
+		plog->serr_latched = true;
+		plog->serr_saved_a = saved_a;
+		plog->serr_pa = pa;
+	}
+	exc_guard_serr_limit = 0U;
+	exc_guard_serr_count = 0U;
+	exc_guard_serr_elr = 0ULL;
+	exc_guard = prev;
+	return faulted;
+}
 
 static struct gl2_pt_probe_log gl2_pt_loader_probe_log;
 
@@ -975,6 +1012,11 @@ gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
 		if (size < 0x1800ULL)
 			return GL2_DART_PROBE_UNMEDIATED_FAULT;
 		u32 prot = read32(pa + 0x200ULL);
+
+		sysop("dsb sy");
+		sysop("isb");
+		if (exc_count != faults)
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
 		u32 plock = read32(pa + 0x208ULL);
 		u32 p2 = read32(pa + 0x04ULL);
 		u32 p4 = read32(pa + 0x0CULL);
@@ -1208,6 +1250,8 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			 bool may_inherit_live, void *opaque)
 {
 	struct gl2_pt_probe_log *plog = (struct gl2_pt_probe_log *)opaque;
+	if (plog && plog->serr_latched)
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
 	const char *node_name = fdt_get_name(fdt, node, NULL);
 
 	if (!node_name)
@@ -1268,20 +1312,26 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		}
 	}
 
-	enum exc_guard_t prev = exc_guard;
-	int faults = exc_count;
+	enum exc_guard_t prev = GUARD_OFF;
+	bool saved_a = false;
+	int faults = 0;
 	bool need_power = false;
 	u8 pre_ps[GL2_PT_PROBE_MAX_PDS];
 
 	memset(pre_ps, 0, sizeof(pre_ps));
 	if (n_pds > 0) {
-		exc_guard = GUARD_MARK | GUARD_SILENT;
+		faults = gl2_pt_probe_guard_begin(&prev, &saved_a);
+		if (exc_guard_serr_latched) {
+			gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
+			return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+		}
 		for (u32 i = 0; i < n_pds; i++) {
 			u32 pwr = read32(ps_addrs[i]);
 
 			sysop("dsb sy");
+			sysop("isb");
 			if (exc_count != faults) {
-				exc_guard = prev;
+				gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
 				printf("GL2-PTMon: DART %s (0x%lx) fault reading power-domain %s (0x%lx); marking unmediated\n",
 				       node_name, (unsigned long)pa, ps_names[i],
 				       (unsigned long)ps_addrs[i]);
@@ -1290,7 +1340,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			pre_ps[i] = (u8)((pwr >> 4) & 0xFU);
 			if (pre_ps[i] != 0xFU) {
 				if (ps_inherited[i]) {
-					exc_guard = prev;
+					gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
 					printf("GL2-PTMon: DART %s (0x%lx) inherited-on domain %s is off (0x%x); marking unmediated\n",
 					       node_name, (unsigned long)pa, ps_names[i], pwr);
 					return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
@@ -1299,7 +1349,8 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 				need_power = true;
 			}
 		}
-		exc_guard = prev;
+		if (gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa))
+			return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 	}
 
 	if (plog && plog->count < GL2_PT_MAX_DMA_MMIO) {
@@ -1330,16 +1381,19 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		}
 	}
 
-	faults = exc_count;
-	exc_guard = GUARD_MARK | GUARD_SILENT;
-	enum gl2_pt_dart_probe_result res =
+	faults = gl2_pt_probe_guard_begin(&prev, &saved_a);
+	enum gl2_pt_dart_probe_result res = exc_guard_serr_latched ?
+		GL2_DART_PROBE_UNMEDIATED_FAULT :
 		gl2_pt_loader_probe_dart_mmio(node_name, pa, size, dart_flags,
 					      may_inherit_live, true, NULL, NULL);
+	bool faulted = gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
 
-	if (res == GL2_DART_PROBE_UNMEDIATED_FAULT && exc_count != faults)
-		printf("GL2-PTMon: DART %s (0x%lx) faulted during probe; marking unmediated\n",
-		       node_name, (unsigned long)pa);
-	exc_guard = prev;
+	if (faulted) {
+		res = GL2_DART_PROBE_UNMEDIATED_FAULT;
+		printf("GL2-PTMon: DART %s (0x%lx) faulted during probe%s; marking unmediated\n",
+		       node_name, (unsigned long)pa,
+		       (plog && plog->serr_latched) ? " (SError latched)" : "");
+	}
 	if (did_power)
 		pmgr_restore_modes(&saved);
 	return res;
@@ -1462,43 +1516,61 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	if (gl2_pt_init_boot(pt, &boot) != GL2_PT_OK)
 		goto fail;
 
+	struct gl2_pt_pa_range mon_ranges[GL2_PT_MAX_MONITOR_NOMAP];
+	size_t mon_range_cnt = 0;
+
 	if (!regs_only) {
 		/* Temporarily point frame_table_va at identity-mapped ft_pa while marking frames */
 		pt->frame_table_va = (uintptr_t)ft_pa;
 
+		/*
+		 * Mark and record every monitor-owned address range through one
+		 * helper so frame-table typing and no-map /reserved-memory nodes
+		 * cannot drift apart on direct-boot (no EFI memory map) machines.
+		 */
+#define MARK_MON_RANGE(pa, sz)                                                                     \
+	do {                                                                                       \
+		if (gl2_pt_mark_and_record_monitor(pt, mon_ranges, &mon_range_cnt,                 \
+						   ARRAY_SIZE(mon_ranges), (pa), (sz)) != 0) {     \
+			printf("GL2-PTMon: failed to mark monitor address range 0x%lx +0x%lx\n",   \
+			       (unsigned long)(pa), (unsigned long)(sz));                          \
+			goto fail;                                                                 \
+		}                                                                                  \
+	} while (0)
+
 		/* 1. Monitor 336 KiB carveout (CODE, STATE, RO_VIEW, STACKS; MAILBOX stays ORDINARY) */
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STATE_OFF, GL2_FTPM_STATE_SIZE);
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_RO_OFF, GL2_FTPM_RO_SIZE);
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STACKS_OFF, GL2_FTPM_STACKS_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_STATE_OFF, GL2_FTPM_STATE_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_RO_OFF, GL2_FTPM_RO_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_STACKS_OFF, GL2_FTPM_STACKS_SIZE);
 
 		/* 2. Frame table + monitor-owned TTBR0 table pages */
-		gl2_pt_mark_range_clamped(pt, ft_pa, total_size);
+		MARK_MON_RANGE(ft_pa, total_size);
 
 		/* 3. Bootloader resident image (vectors, reset code, .bss.smp_shared, spin_table, s2r_mailbox) */
-		gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)_base,
-					  (u64)(uintptr_t)_end - (u64)(uintptr_t)_base);
+		MARK_MON_RANGE((u64)(uintptr_t)_base,
+			       (u64)(uintptr_t)_end - (u64)(uintptr_t)_base);
 
 		/* 4. Locked-RVBAR relay page and relocated old vector page */
 		u64 relay = smp_rvbar_relay();
 		if (relay)
-			gl2_pt_mark_range_clamped(pt, ALIGN_DOWN(relay, GL2_PT_PAGE_SIZE),
-						  GL2_PT_PAGE_SIZE);
+			MARK_MON_RANGE(ALIGN_DOWN(relay, GL2_PT_PAGE_SIZE), GL2_PT_PAGE_SIZE);
 		if (relocated_from)
-			gl2_pt_mark_range_clamped(pt, ALIGN_DOWN(relocated_from, GL2_PT_PAGE_SIZE),
-						  GL2_PT_PAGE_SIZE);
+			MARK_MON_RANGE(ALIGN_DOWN(relocated_from, GL2_PT_PAGE_SIZE),
+				       GL2_PT_PAGE_SIZE);
 
 		/* 5. Out-of-image secondary CPU stacks / spin-table block */
 		u64 smp_blk = 0, smp_blk_sz = 0;
 		if (smp_secondary_block(&smp_blk, &smp_blk_sz))
-			gl2_pt_mark_range_clamped(pt, smp_blk, smp_blk_sz);
+			MARK_MON_RANGE(smp_blk, smp_blk_sz);
 #ifdef SMP_HEAP_STACKS
 		for (int i = 0; i < SECONDARY_STACKS; i++) {
 			if (secondary_stacks[i])
-				gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)secondary_stacks[i],
-							  SECONDARY_STACK_SIZE);
+				MARK_MON_RANGE((u64)(uintptr_t)secondary_stacks[i],
+					       SECONDARY_STACK_SIZE);
 		}
 #endif
+#undef MARK_MON_RANGE
 
 		/* Restore GL2 runtime monitor-TTBR0 virtual address for frame table */
 		pt->frame_table_va = (uintptr_t)GL2_PT_MON_FT_VA_BASE;
@@ -1507,9 +1579,20 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		size_t inv_total = 0, inv_unmed = 0;
 
 		memset(&gl2_pt_loader_probe_log, 0, sizeof(gl2_pt_loader_probe_log));
-		if (gl2_pt_dma_inventory_from_fdt(pt, fdt, gl2_pt_loader_probe_dart,
-						  &gl2_pt_loader_probe_log,
-						  &inv_total, &inv_unmed) != 0) {
+		int inv_rc = gl2_pt_dma_inventory_from_fdt(pt, fdt, gl2_pt_loader_probe_dart,
+							   &gl2_pt_loader_probe_log,
+							   &inv_total, &inv_unmed);
+		if (gl2_pt_loader_probe_log.serr_latched) {
+			sysop("dsb sy");
+			sysop("isb");
+			gl2_pt_loader_probe_log.serr_isr = mrs(ISR_EL1);
+			printf("GL2-PTMon: SError latched during DMA probe (0x%lx, ISR_EL1=0x%lx); aborting monitor install\n",
+			       (unsigned long)gl2_pt_loader_probe_log.serr_pa,
+			       (unsigned long)gl2_pt_loader_probe_log.serr_isr);
+			gl2_pt_loader_record_dt_error(fdt, fdt_bufsize, "dma-serror");
+			goto fail;
+		}
+		if (inv_rc != 0) {
 			printf("GL2-PTMon: DMA MMIO inventory failed (overflow or conflict)\n");
 			gl2_pt_loader_record_dt_error(fdt, fdt_bufsize, "dma-inventory-failed");
 			goto fail;
@@ -1533,7 +1616,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	gl2_pt_diag_init(diag, abi_mode);
 
 	if (gl2_pt_publish_dt(fdt, fdt_bufsize, carveout_pa, aux_pa, total_size, abi_mode,
-			      usable_end)) {
+			      mon_ranges, mon_range_cnt, usable_end)) {
 		printf("GL2-PTMon: DT publish failed\n");
 		goto fail;
 	}
@@ -1668,6 +1751,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	size_t blob_size = 0;
 
 #ifdef GL2_PTMON
+	memset(&gl2_pt_loader_probe_log, 0, sizeof(gl2_pt_loader_probe_log));
 	if (aura_ptmon_cmdline_invalid())
 		printf("GL2-PTMon: unknown aura-ptmon command-line value, treating as off\n");
 
@@ -1706,7 +1790,45 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 			use_ptmon = true;
 		} else {
 			gl2_ptmon_wipe_code(base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
-			fallback_desc = "aura:gl2-ptmon-fallback:init";
+			switch (gl2_pt_serr_decide(gl2_pt_loader_probe_log.serr_latched,
+						   gl2_pt_loader_probe_log.serr_isr,
+						   aura_trial_enabled())) {
+			case GL2_PT_SERR_FALLBACK_FTPM:
+				if (gl2_pt_serr_should_unmask(
+					    GL2_PT_SERR_FALLBACK_FTPM,
+					    gl2_pt_loader_probe_log.serr_saved_a)) {
+					msr(DAIF, mrs(DAIF) & ~GL2_PT_DAIF_A);
+					sysop("isb");
+				}
+				printf("GL2-PTMon: SError latched during DMA probe at 0x%lx "
+				       "(ISR_EL1=0x%lx, A=0); none pending, falling back to fTPM-only\n",
+				       (unsigned long)gl2_pt_loader_probe_log.serr_pa,
+				       (unsigned long)gl2_pt_loader_probe_log.serr_isr);
+				fallback_desc = "aura:gl2-ptmon-fallback:dma-serror";
+				break;
+			case GL2_PT_SERR_REBOOT_TRIAL:
+				printf("GL2-PTMon: WARNING: SError still pending after DMA probe "
+				       "at 0x%lx (ISR_EL1=0x%lx); trial boot, rebooting to "
+				       "configured image\n",
+				       (unsigned long)gl2_pt_loader_probe_log.serr_pa,
+				       (unsigned long)gl2_pt_loader_probe_log.serr_isr);
+				flush_and_reboot();
+			case GL2_PT_SERR_STOP_PROXY:
+				fb_set_active(true);
+				printf("GL2-PTMon: WARNING: SError still pending after DMA probe "
+				       "at 0x%lx (ISR_EL1=0x%lx); refusing handoff\n",
+				       (unsigned long)gl2_pt_loader_probe_log.serr_pa,
+				       (unsigned long)gl2_pt_loader_probe_log.serr_isr);
+				if (!secboot_unrequested_proxy_allowed())
+					flush_and_reboot();
+				proxy_fallback("pending SError after DMA probe");
+				uartproxy_run(NULL);
+				panic("pending SError after DMA probe\n");
+			case GL2_PT_SERR_NONE:
+			default:
+				fallback_desc = "aura:gl2-ptmon-fallback:init";
+				break;
+			}
 		}
 	} else if (choice == GL2_PTMON_BLOB_FALLBACK_RVBAR) {
 		printf("GL2-PTMon: refused (RVBAR unlocked); using fTPM-only monitor\n");
