@@ -76,6 +76,16 @@ STUBS = r'''
 #include <stdio.h>
 #include <string.h>
 #include "secboot.h"
+#ifdef ESP_STAGE2
+#include "sep_csr.h"
+/* The sanitizer suite in run-sep-csr.sh covers the real recorder and DT import. */
+void sep_csr_record_failed(void) {}
+u32 sep_csr_event_type_for_component(const char *component) { return 0; }
+int sep_csr_record(u32 type, u32 verdict, const char *name, const void *data, size_t len)
+{
+    return 0;
+}
+#endif
 void *adt;
 int adt_path_offset(const void *a, const char *p) { return -1; }
 const void *adt_getprop(const void *a, int n, const char *p, u32 *l) { return NULL; }
@@ -130,6 +140,8 @@ def build(tmp_path, name, defines, test, key=None, one_unit=False):
     (stubs / "tinf").mkdir()
     (src.parent / "build").mkdir()
     shutil.copy(ROOT / "src/secboot.h", src / "secboot.h")
+    if "ESP_STAGE2" in defines:
+        shutil.copy(ROOT / "src/sep_csr.h", src / "sep_csr.h")
     (src / "secboot.c").write_text(host_source((ROOT / "src/secboot.c").read_text()))
     for f, text in HEADERS.items():
         (stubs / f).write_text(text)

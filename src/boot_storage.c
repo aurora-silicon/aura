@@ -7,6 +7,7 @@
 #include "boot_options.h"
 #include "boot_spec.h"
 #include "heapblock.h"
+#include "iodev.h"
 #include "kboot.h"
 #include "malloc.h"
 #include "nvme.h"
@@ -26,6 +27,7 @@
 int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
                     size_t trial_capacity);
 int rust_take_boot_trial(const char *uuid, char *buf, size_t capacity);
+int rust_dump_esp_log(const char *uuid, const void *data, size_t len);
 void rust_free_image(void *image, size_t size);
 
 static int boot_image_header(const void *data, size_t file_size, u64 *text_offset, u64 *image_size)
@@ -284,7 +286,38 @@ none:
     free(trial);
     return false;
 }
+
+static char esp_log_uuid[48];
+static bool esp_log_in_progress;
 #endif
+
+void boot_storage_clear_esp_log(void)
+{
+#ifdef CHAINLOADING
+    esp_log_uuid[0] = '\0';
+#endif
+}
+
+void boot_storage_log_checkpoint(const char *tag)
+{
+#ifdef CHAINLOADING
+    if (!esp_log_uuid[0] || esp_log_in_progress)
+        return;
+    esp_log_in_progress = true;
+    printf("boot-log: %s\n", tag ? tag : "checkpoint");
+    const size_t cap = 8192;
+    char *buf = malloc(cap);
+    if (buf) {
+        size_t len = iodev_console_snapshot(buf, cap);
+        if (len > 0)
+            rust_dump_esp_log(esp_log_uuid, buf, len);
+        free(buf);
+    }
+    esp_log_in_progress = false;
+#else
+    UNUSED(tag);
+#endif
+}
 
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt)
 {
@@ -323,6 +356,8 @@ int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fd
         printf("boot: NVMe did not start; not booting from storage\n");
         goto fail_specs;
     }
+    if (strlen(parsed.uuid) < sizeof(esp_log_uuid))
+        strcpy(esp_log_uuid, parsed.uuid);
     if (!boot_storage_trial(parsed.uuid, kernel, fdt) &&
         boot_storage_files(parsed.uuid, &parsed, kernel, fdt))
         goto fail;
@@ -331,8 +366,11 @@ int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fd
 
 fail:
     printf("boot: internal storage load failed; returning to proxy\n");
+    boot_storage_log_checkpoint("boot_storage_failed");
+    boot_storage_clear_esp_log();
     nvme_shutdown();
 fail_specs:
+    boot_storage_clear_esp_log();
     free(fields);
     return -1;
 #endif

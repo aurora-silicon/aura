@@ -13,6 +13,7 @@
 #include "hv_input.h"
 #include "hv_nv2.h"
 #include "hv_scanout.h"
+#include "hv_sleep.h"
 #include "hv_status.h"
 #include "hv_t8152.h"
 #include "hv_usb.h"
@@ -28,6 +29,10 @@ void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size);
 bool hv_standalone_mu_active(void);
+/* winsleep=1 (payload.c): offer Modern Standby to a standalone Mu guest; see hv.c. */
+void hv_windows_set_s0ix(bool on);
+/* winhib=1 (payload.c): prepare a standalone Mu boot for Windows hibernation; see hv.c. */
+void hv_windows_set_hib(bool on);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 /* The SoC has no architectural PMUv3 bank: EL1 accesses UNDEF (T8142, T8152). */
@@ -48,9 +53,9 @@ bool hv_windows_can_prepare_device(void);
 bool hv_windows_guest_entered(void);
 /*
  * flush_and_reboot(), after hv_ahci_nvme_reset_close(): on a board whose guest drives ANS itself
- * (hv_soc_caps guest_owns_ans), the controller shutdown that guest's writes need, through CC.SHN
- * (nvme_guest_controller_shutdown()), once the guest has been entered. True on every other
- * board and before guest entry; false: park.
+ * (hv_soc_caps guest_owns_ans, or a T8142 winhib=1 boot), the controller shutdown that guest's
+ * writes need, through CC.SHN (nvme_guest_controller_shutdown()), once the guest has been
+ * entered. True on every other board and before guest entry; false: park.
  */
 bool hv_guest_nvme_reset_close(void);
 void hv_windows_quarantine(void);
@@ -265,6 +270,15 @@ int hv_tick_owner(void);
 u64 hv_host_counter(void);
 void hv_arm_tick(bool secondary);
 void hv_arm_wfi_wake(void);
+/* A guest WFI or CPU_SUSPEND: wait at EL2 on the unlocked fast path (hv_exc.c). */
+void hv_guest_idle_wait(void);
+void hv_guest_deep_idle_wait(void);
+bool hv_standby_wake_supported(void);
+u64 hv_standby_ctl(u64 op);
+#define HV_STANDBY_CLIENT_STBY  BIT(0)
+#define HV_STANDBY_CLIENT_SLEEP BIT(1)
+void hv_standby_pacing_enter(u32 client);
+void hv_standby_pacing_exit(u32 client);
 
 /*
  * Scanlines converted per call from the guest's BGRA shadow into the panel's
@@ -307,7 +321,20 @@ void hv_arm_wfi_wake(void);
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
-#define HV_AURA_CAP_USB_PROXY_CTL   BIT(2)
+#define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
+#define HV_AURA_CAP_SOC_SLEEP       BIT(2)
+#define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
+
+/*
+ * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
+ * a guest WFI held at EL2 is bounded at HV_STANDBY_WFI_WAKE_RATE instead of HV_WFI_WAKE_RATE
+ * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); QUERY
+ * returns the state in bit 0 and the number of entries in bits 32..63.
+ */
+#define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
+#define HV_STANDBY_CTL_QUERY        0ULL
+#define HV_STANDBY_CTL_ENTER        1ULL
+#define HV_STANDBY_CTL_EXIT         2ULL
 
 /* Vendor HVC to notify Aura's USB2 CDC proxy of port plug/unplug/UFP-swap events. */
 #define HV_USB_PROXY_CTL_MAGIC              0x4155524155534250ULL /* "AURAUSBP" */

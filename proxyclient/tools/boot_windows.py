@@ -18,12 +18,17 @@ def main():
     parser.add_argument("--device", help="explicit resident Aura serial path; never inferred")
     parser.add_argument("--guest-serial-device", help="distinct dedicated guest CDC port for serial=cdc")
     parser.add_argument("--out", type=Path, help="new retained evidence directory (required for boot)")
+    parser.add_argument("--winsleep", action="store_true",
+                        help="publish /chosen/aura,windows-s0ix-v1 = 1 to offer Modern Standby")
+    parser.add_argument("--winhib", action="store_true",
+                        help="publish /chosen/aura,windows-hiber-write-v1 = 1 for S4 hibernation")
     args = parser.parse_args()
     if args.action == "boot":
         if not args.device or not args.out:
             parser.error("boot requires --device and --out")
         result = launch_profile(args.profile, args.device, args.out,
-                                guest_serial_device=args.guest_serial_device)
+                                guest_serial_device=args.guest_serial_device,
+                                winsleep=args.winsleep, winhib=args.winhib)
     else:
         plan = plan_profile(args.profile)
         result = {"result": "profile-valid", "hardware_accessed": False,

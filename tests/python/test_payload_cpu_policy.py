@@ -33,6 +33,8 @@ static struct mitigation mitigations[] = {{"test", true, false}};
 static void apply_mitigations(void) {}
 static void do_enable_tso(void) {}
 static void cpufreq_init(void) {}
+static bool nvme_keep_running_for_linux;
+static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 static bool smp_is_alive(int cpu) { return cpu > 0; }
 static int smp_start_secondaries(void) { return start_error; }
 static int smp_call4(int cpu, void *fn, u64 a, u64 b, u64 c, u64 d)

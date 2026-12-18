@@ -237,9 +237,10 @@ static int display_shutdown(int mode) { (void)mode; return 0; }
 static void fb_set_active(bool active) { (void)active; }
 static bool proxy_fallback(const char *why) { (void)why; return false; }
 static void mdelay(int ms) { (void)ms; }
+static bool aic_init(void) { return true; }
 #define NOOP(name) static void name(void) {}
 NOOP(firmware_init) NOOP(heapblock_init) NOOP(mmu_init) NOOP(mmu_shutdown)
-NOOP(aic_init) NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
+NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
 NOOP(j873_usb_prep) NOOP(j873_usb_wake_hpms) NOOP(j873_n1_power)
 NOOP(j873_sdreader_power) NOOP(j873_pcie_prep) NOOP(tps6598x_enable_debugusb)
 NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)

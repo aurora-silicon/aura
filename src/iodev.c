@@ -535,3 +535,32 @@ void *iodev_get_opaque(iodev_id_t id)
 
     return iodevs[id]->opaque;
 }
+
+#ifndef STAGE1
+size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    if (!dst || max_len == 0)
+        return 0;
+
+    bool do_lock = mmu_active();
+    if (do_lock)
+        spin_lock(&console_lock);
+
+    size_t avail = con_wp > CONSOLE_BUFFER_SIZE ? CONSOLE_BUFFER_SIZE : con_wp;
+    size_t copy = avail < max_len ? avail : max_len;
+    size_t start = con_wp - copy;
+    size_t done = 0;
+
+    while (done < copy) {
+        size_t pos = (start + done) % CONSOLE_BUFFER_SIZE;
+        size_t chunk = min(copy - done, CONSOLE_BUFFER_SIZE - pos);
+        memcpy(dst + done, &con_buf[pos], chunk);
+        done += chunk;
+    }
+
+    if (do_lock)
+        spin_unlock(&console_lock);
+
+    return copy;
+}
+#endif

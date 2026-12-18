@@ -11,6 +11,7 @@
 #include "hv_gic_cpuif.h"
 #include "hv_isp_j804.h"
 #include "hv_platform.h"
+#include "hv_secboot.h"
 #include "hv_sep_j804.h"
 #include "hv_shadow_s2.h"
 #include "hv_sw_vel2.h"
@@ -1523,6 +1524,8 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
             if (imm == 0x4d31 || imm >= 0x4e00)
                 return HV_NV2_NOT_HANDLED;
             if (imm == 0 && (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC ||
+                             ctx->regs[0] == HV_STANDBY_CTL_MAGIC ||
+                             ctx->regs[0] == HV_SLEEP_CTL_MAGIC ||
                              ctx->regs[0] == HV_DEEP_WFI_MAGIC ||
                              ctx->regs[0] == HV_NV2_CTL_MAGIC ||
                              ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
@@ -1534,7 +1537,8 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
                              ctx->regs[0] == HV_WINDOWS_J804_DISP_TLBI_CALL ||
                              ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
                              ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
-                             ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
+                             ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
+                             ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL))
                 return HV_NV2_NOT_HANDLED;
             /* Hyper-V HVC #1 / guest PSCI HVC #0 -> hand to L1 (hvaa64.exe). */
             hv_nv2_child_exit(c, ctx, 0, esr, false, 0);

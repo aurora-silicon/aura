@@ -77,13 +77,29 @@ int main(void)
     const char *regions[] = {"uat-ttbs", "uat-pagetables", "uat-handoff", "uat-shared-l2", "gpu-fw-text", "gpu-fw-data"};
     /* Board and release never decide: 13, another M4 Mac, publishes; 14, the J713 on 26.6, does
      * too; 11, the J715 on 26.6 with an ADT layout gpu_fw_layout() rejects, is refused. */
-    for (fault = 0; fault <= 14; fault++) {
+    for (fault = 0; fault <= 17; fault++) {
         os_firmware.version = fault == 14 ? V26_6 : V26_6_2;
         assert(!fdt_create_empty_tree(blob, sizeof(blob)));
         assert(!fdt_setprop_string(blob, 0, "compatible", fault == 13 ? "apple,j604" : "apple,j713"));
+        int mbox = fdt_add_subnode(blob, 0, "mailbox"); assert(mbox >= 0);
+        assert(!fdt_setprop_u32(blob, mbox, "phandle", 1));
+        fdt32_t dt_irqs[12] = {
+            cpu_to_fdt32(0), cpu_to_fdt32(993), cpu_to_fdt32(4),
+            cpu_to_fdt32(0), cpu_to_fdt32(994), cpu_to_fdt32(4),
+            cpu_to_fdt32(0), cpu_to_fdt32(995), cpu_to_fdt32(4),
+            cpu_to_fdt32(0), cpu_to_fdt32(996), cpu_to_fdt32(4),
+        };
+        assert(!fdt_setprop(blob, mbox, "interrupts", dt_irqs, sizeof(dt_irqs)));
         int gpu = fdt_add_subnode(blob, 0, "gpu"); assert(gpu >= 0);
         assert(!fdt_setprop_string(blob, gpu, "compatible", "apple,agx-t8132"));
+        fdt64_t dt_reg[4];
+        fdt64_st(&dt_reg[0], 0x302600000ULL); fdt64_st(&dt_reg[1], 0x4000ULL);
+        fdt64_st(&dt_reg[2], 0x300000000ULL); fdt64_st(&dt_reg[3], 0x4000000ULL);
+        assert(!fdt_setprop(blob, gpu, "reg", dt_reg, sizeof(dt_reg)));
+        assert(!fdt_setprop(blob, gpu, "reg-names", "asc\0sgx\0", 8));
+        assert(!fdt_setprop_u32(blob, gpu, "mboxes", 1));
         assert(!fdt_setprop_u32(blob, gpu, "apple,g16-handoff-version", 99));
+        assert(!fdt_setprop_u32(blob, gpu, "apple,gpu-handoff-version", 99));
         int aliases = fdt_add_subnode(blob, 0, "aliases"); assert(aliases >= 0);
         assert(!fdt_setprop_string(blob, aliases, "gpu", "/gpu"));
         int fb = fdt_add_subnode(blob, 0, "framebuffer"); assert(fb >= 0);
@@ -114,6 +130,18 @@ int main(void)
             gpu = fdt_path_offset(blob, "/gpu");
             assert(!fdt_setprop_string(blob, gpu, "compatible", "apple,unsupported-gpu"));
         }
+        if (fault == 15) {
+            segs[0].iova = 0xfffffd0000000000ULL;
+            segs[1].iova = 0xfffffd0000004000ULL;
+        }
+        if (fault == 16) {
+            segs[0].iova = 0x0000100000000000ULL;
+            segs[1].iova = 0x0000100000004000ULL;
+        }
+        if (fault == 17) {
+            segs[0].iova = 0xfffffc0000001000ULL;
+            segs[1].iova = 0xfffffc0000005000ULL;
+        }
         int result = dt_set_gpu_m4(blob);
         fb = fdt_path_offset(blob, "/framebuffer");
         const char *fb_status = fdt_getprop(blob, fb, "status", NULL);
@@ -121,16 +149,20 @@ int main(void)
         gpu = fdt_path_offset(blob, "/gpu");
         int len;
         const fdt32_t *version = fdt_getprop(blob, gpu, "apple,g16-handoff-version", &len);
+        int glen = 0;
+        const fdt32_t *gversion = fdt_getprop(blob, gpu, "apple,gpu-handoff-version", &glen);
         if (fault == 12) {
             /* Another GPU's node is left to its own handoff, untouched. */
-            assert(!result && version && fdt32_to_cpu(*version) == 99 && !fdt_num_mem_rsv(blob));
+            assert(!result && version && fdt32_to_cpu(*version) == 99 && gversion &&
+                   fdt32_to_cpu(*gversion) == 99 && !fdt_num_mem_rsv(blob));
             assert(!fdt_getprop(blob, gpu, "status", NULL));
-        } else if (fault && fault < 13) {
-            assert(!result && !version && !fdt_num_mem_rsv(blob));
+        } else if ((fault && fault < 13) || fault == 16 || fault == 17) {
+            assert(!result && !version && !gversion && !fdt_num_mem_rsv(blob));
             const char *status = fdt_getprop(blob, gpu, "status", NULL);
             assert(status && !strcmp(status, "disabled"));
         } else {
             assert(!result && version && len == 4 && fdt32_to_cpu(*version) == 1);
+            assert(gversion && glen == 4 && fdt32_to_cpu(*gversion) == 1);
             assert(fdt_num_mem_rsv(blob) == 6);
             for (unsigned i = 0; i < 6; i++) {
                 char path[80]; snprintf(path, sizeof(path), "/reserved-memory/%s", regions[i]);
