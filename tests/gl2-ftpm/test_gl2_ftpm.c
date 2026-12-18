@@ -98,15 +98,103 @@ size_t test_submit(const uint8_t *cmd, size_t n, uint8_t *reply)
 static size_t submit_wire(struct gl2_ftpm_mailbox *mb, const uint8_t *cmd, size_t len)
 {
 	size_t n;
+	uint8_t prefix[GL2_FTPM_MAX_TPM_BUF];
+	assert(len <= sizeof(prefix));
+	memcpy(prefix, cmd, len);
+	for (size_t i = 10; i < len; i++) {
+		ftpm_put_be32(prefix + 2, i);
+		assert(submit_tpm2(mb, prefix, i, NULL, NULL) != TPM2_RC_SUCCESS);
+	}
 	submit_tpm2(mb, cmd, len, NULL, &n);
 	assert(n == ftpm_get_be32(mb->resp_buf + 2));
 	return n;
+}
+
+static uint32_t handle_op(struct gl2_ftpm_mailbox *mb, uint32_t cc, uint32_t h)
+{
+	uint8_t cmd[14] = { 0x80, 1, 0, 0, 0, 14 };
+
+	ftpm_put_be32(cmd + 6, cc);
+	ftpm_put_be32(cmd + 10, h);
+	return submit_tpm2(mb, cmd, sizeof(cmd), NULL, NULL);
+}
+
+static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mailbox *mb)
+{
+	static const uint32_t refused[] = {
+		0x120, 0x122, 0x12a, 0x137, 0x14e, 0x169, /* EvictControl and NV commands */
+	};
+	struct gl2_ftpm_state before = *st;
+	uint8_t *pt = carveout + GL2_PT_STATE_OFF;
+
+	memset(pt, 0x5c, 64);
+	memset(mb->cmd_buf, 0xa5, sizeof(mb->cmd_buf));
+	/* No key-bearing export or import, including repeated or modified blobs. */
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 7, 0, 0, 0) == -38);
+	for (int i = 0; i < 3; i++) {
+		mb->cmd_buf[64] ^= i == 2;
+		assert(gl2_ftpm_dispatch((uintptr_t)carveout, 8, 688, 0, 0) == -38);
+	}
+	assert(!memcmp(st, &before, sizeof(before)));
+	for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+		assert(handle_op(mb, refused[i], TPM2_RH_OWNER) == TPM2_RC_COMMAND_CODE);
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 1, 4097, 0, 0) == -22);
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 1, (1ULL << 32) + 10, 0, 0) == -22);
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 4, 1, (1ULL << 32) + 1, 0) == -22);
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 5, (1ULL << 32) + 72, 0, 0) == -22);
+
+	/* Linux uses these attributes to translate handles across save/load. */
+	uint8_t cap[22] = { 0x80, 1, 0, 0, 0, 22, 0, 0, 1, 0x7a, 0, 0, 0, 2 };
+	ftpm_put_be32(cap + 18, UINT32_MAX);
+	assert(!submit_tpm2(mb, cap, sizeof(cap), NULL, NULL));
+	assert(ftpm_get_be32(mb->resp_buf + 15) == 19);
+	uint32_t last = 0;
+	for (unsigned i = 0; i < 19; i++) {
+		uint32_t attr = ftpm_get_be32(mb->resp_buf + 19 + i * 4);
+		uint32_t cc = attr & 0xffff;
+		assert(cc > last);
+		last = cc;
+		assert(!!(attr & (1U << 28)) == (cc == TPM2_CC_CREATE_PRIMARY ||
+			cc == TPM2_CC_LOAD || cc == TPM2_CC_START_AUTH_SESSION ||
+			cc == TPM2_CC_CONTEXT_LOAD));
+		if (cc == TPM2_CC_START_AUTH_SESSION)
+			assert(((attr >> 25) & 7) == 2);
+		for (unsigned j = 0; j < sizeof(refused) / sizeof(refused[0]); j++)
+			assert(cc != refused[j]);
+	}
+}
+
+static void test_stale_session(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
+			       struct gl2_ftpm_mailbox *mb, uint32_t h, uint8_t unseal[27])
+{
+	uint8_t load[60] = { 0x80, 1, 0, 0, 0, 60, 0, 0, 1, 0x61 };
+	assert(!handle_op(mb, TPM2_CC_CONTEXT_SAVE, h));
+	memcpy(load + 10, mb->resp_buf + 10, 50);
+	assert(submit_tpm2(mb, unseal, 27, NULL, NULL) == TPM2_RC_POLICY_FAIL);
+	load[59] ^= 1;
+	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_INTEGRITY);
+	load[59] ^= 1;
+	uint8_t d[32] = { 1 };
+	ftpm_pcr_extend_locked(st, ro, 10, d, GL2_FTPM_EV_RUNTIME_EXT, "saved");
+	assert(!submit_tpm2(mb, load, 60, NULL, NULL));
+	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_HANDLE);
+	assert(submit_tpm2(mb, unseal, 27, NULL, NULL) == TPM2_RC_PCR_CHANGED);
+	/* Even a generation wrap cannot clear the invalidation. */
+	uint32_t gen = ro->pcr_gen;
+	ro->pcr_gen = st->sessions[h - TPM2_POLICY_BASE].pcr_gen;
+	assert(submit_tpm2(mb, unseal, 27, NULL, NULL) == TPM2_RC_PCR_CHANGED);
+	ro->pcr_gen = gen;
+	assert(!handle_op(mb, TPM2_CC_CONTEXT_SAVE, h));
+	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_INTEGRITY);
+	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, h));
+	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_HANDLE);
 }
 
 static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 			 struct gl2_ftpm_mailbox *mb, uint8_t sign_pub[88], uint8_t signature[72])
 {
 	uint8_t cmd[2048];
+	test_storage_boundary(st, mb);
 	uint32_t p;
 
 	/* Helper macro: append password session auth (RS_PW, empty pw) */
@@ -246,6 +334,24 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	assert(submit_wire(mb, cmd, p) == 10);
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_INTEGRITY);
 
+	/* Reject authenticated records with malformed internal lengths or types. */
+	uint8_t invalid[1024];
+	struct gl2_ftpm_obj malformed;
+	memcpy(invalid, cmd, p);
+	assert(ftpm_unwrap(st, &malformed, saved_ctx, FTPM_CTX_HEADER));
+	malformed.pub_len = 255;
+	ftpm_wrap(st, &malformed, invalid + 10, FTPM_CTX_HEADER);
+	assert(submit_tpm2(mb, invalid, p, NULL, NULL) == TPM2_RC_INTEGRITY);
+	malformed.pub_len = pub_len;
+	malformed.secret_len = 255;
+	ftpm_wrap(st, &malformed, invalid + 10, FTPM_CTX_HEADER);
+	assert(submit_tpm2(mb, invalid, p, NULL, NULL) == TPM2_RC_INTEGRITY);
+	malformed.secret_len = 32;
+	malformed.pub[1] = 0xff;
+	ftpm_wrap(st, &malformed, invalid + 10, FTPM_CTX_HEADER);
+	assert(submit_tpm2(mb, invalid, p, NULL, NULL) == TPM2_RC_INTEGRITY);
+	assert(!ftpm_find_obj(st, sign_h));
+
 	/* Valid ContextLoad restores key */
 	cmd[10 + saved_ctx_len - 1] ^= 0x01;
 	assert(submit_wire(mb, cmd, p) == 14);
@@ -339,6 +445,25 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	assert(submit_wire(mb, cmd, p) > 20);
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
 	uint32_t kh_h = ftpm_get_be32(mb->resp_buf + 10);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_OBJECT_MEMORY);
+	cmd[p - 1] ^= 1;
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_INTEGRITY);
+	cmd[p - 1] ^= 1;
+	cmd[29] ^= 1;
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_INTEGRITY);
+	cmd[29] ^= 1;
+	st->sk[0] ^= 1;
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_INTEGRITY);
+	st->sk[0] ^= 1;
+	ftpm_put_be16(cmd + 27, UINT16_MAX);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SIZE);
+	ftpm_put_be32(cmd + 14, UINT32_MAX);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_AUTH_FAIL);
+	struct gl2_ftpm_obj *kh = ftpm_find_obj(st, kh_h);
+	kh->pub_len = 255;
+	assert(handle_op(mb, TPM2_CC_READ_PUBLIC, kh_h) == TPM2_RC_HANDLE);
+	kh->pub_len = kh_pub_len;
+	assert(!handle_op(mb, TPM2_CC_READ_PUBLIC, kh_h));
 
 	/* StartAuthSession(POLICY) + PolicyPCR + ContextSave/Load session + Unseal PASS */
 	p = 10;
@@ -355,6 +480,12 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
 	assert(submit_wire(mb, cmd, p) == 32);
 	uint32_t pol_sh = ftpm_get_be32(mb->resp_buf + 10);
+	assert(!submit_tpm2(mb, cmd, p, NULL, NULL));
+	uint32_t spare = ftpm_get_be32(mb->resp_buf + 10);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SESSION_MEMORY);
+	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, spare));
+	ftpm_put_be16(cmd + 18, UINT16_MAX);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SIZE);
 
 	p = 10;
 	ftpm_put_be32(cmd + p, pol_sh); p += 4;
@@ -392,16 +523,29 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	ftpm_put_be32(cmd + p, 9); p += 4;
 	ftpm_put_be32(cmd + p, pol_sh); p += 4;
 	ftpm_put_be16(cmd + p, 0); p += 2;
-	cmd[p++] = 0; /* auto-flush session */
+	cmd[p++] = 1; /* continue across an extend */
 	ftpm_put_be16(cmd + p, 0); p += 2;
 	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
 	ftpm_put_be32(cmd + 2, p);
 	ftpm_put_be32(cmd + 6, TPM2_CC_UNSEAL);
+	ftpm_put_be32(cmd + 18, trial_sh);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_POLICY_FAIL);
+	ftpm_put_be32(cmd + 18, TPM2_RS_PW);
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_POLICY_FAIL);
+	ftpm_put_be32(cmd + 18, pol_sh);
+	kh->secret_len = 255;
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+	kh->secret_len = secret_len;
+	cmd[24] = 0x21;
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_AUTH_FAIL);
+	cmd[24] = 1;
 	rlen = submit_wire(mb, cmd, p);
 	assert(rlen == (int64_t)(10 + 4 + 2 + secret_len + 5 + 16));
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
 	assert(ftpm_get_be16(mb->resp_buf + 14) == secret_len);
 	assert(memcmp(mb->resp_buf + 16, secret_str, secret_len) == 0);
+
+	test_stale_session(st, ro, mb, pol_sh, cmd);
 
 	/* Mutate PCR 10 -> fresh PolicyPCR + Unseal MUST FAIL with TPM2_RC_POLICY_FAIL */
 	uint8_t mut[32];
@@ -421,6 +565,15 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
 	assert(submit_wire(mb, cmd, p) == 32);
 	uint32_t pol_sh2 = ftpm_get_be32(mb->resp_buf + 10);
+
+	/* A real session cannot supply an arbitrary PCR digest like a trial. */
+	uint8_t wrong[58] = { 0x80, 1, 0, 0, 0, 58, 0, 0, 1, 0x7f };
+	ftpm_put_be32(wrong + 10, pol_sh2);
+	ftpm_put_be16(wrong + 14, 32);
+	memcpy(wrong + 48, (uint8_t[]){ 0, 0, 0, 1, 0, 11, 3, 1, 4, 0 }, 10);
+	assert(submit_tpm2(mb, wrong, sizeof(wrong), NULL, NULL) == TPM2_RC_VALUE);
+	wrong[53] = TPM2_ALG_SHA384;
+	assert(submit_tpm2(mb, wrong, sizeof(wrong), NULL, NULL) == TPM2_RC_VALUE);
 
 	p = 10;
 	ftpm_put_be32(cmd + p, pol_sh2); p += 4;
@@ -445,6 +598,10 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	ftpm_put_be32(cmd + 6, TPM2_CC_UNSEAL);
 	assert(submit_wire(mb, cmd, p) == 10);
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_POLICY_FAIL);
+	assert(ftpm_is_all_zero(st->scratch_cmd, sizeof(st->scratch_cmd)));
+	assert(ftpm_is_all_zero(st->scratch_resp, sizeof(st->scratch_resp)));
+	for (unsigned i = 0; i < 64; i++)
+		assert(carveout[GL2_PT_STATE_OFF + i] == 0x5c);
 #undef APPEND_PW_AUTH
 }
 
