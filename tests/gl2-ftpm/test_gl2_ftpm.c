@@ -83,6 +83,18 @@ static uint32_t submit_tpm2(struct gl2_ftpm_mailbox *mb, const uint8_t *cmd,
 	return ftpm_get_be32(mb->resp_buf + 6);
 }
 
+#ifdef HAVE_TSS2
+extern void test_esys(void);
+
+size_t test_submit(const uint8_t *cmd, size_t n, uint8_t *reply)
+{
+	struct gl2_ftpm_mailbox *mb = (void *)(carveout + GL2_FTPM_MBOX_OFF);
+	size_t len;
+	submit_tpm2(mb, cmd, n, reply, &len);
+	return len;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	struct gl2_ftpm_state *st;
@@ -350,6 +362,10 @@ int main(int argc, char **argv)
 		       (int64_t)GL2_FTPM_PING_MAGIC);
 		ftpm_host_sprr_config = 1ULL;
 	}
+
+#ifdef HAVE_TSS2
+	test_esys();
+#endif
 
 	/* Optional JSON dump for Python cryptography independent verification */
 	if (argc == 2 && strcmp(argv[1], "--json") == 0) {
