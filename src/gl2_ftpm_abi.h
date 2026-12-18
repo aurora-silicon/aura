@@ -64,7 +64,7 @@
  *     GL2_FTPM_OP_INFO (2). All other ops return -1 (-EPERM).
  *   - Requires SPRR_CONFIG_EL1 == 0; once non-zero, returns -1 (-EPERM).
  *   - Boot CPU only, one caller at a time (no concurrent calls or re-entry).
- *   - MMU must be on with the entire 336 KiB carveout mapped as normal
+ *   - MMU must be on with the entire 464 KiB carveout mapped as normal
  *     cacheable memory at contiguous VAs.
  *   - Masks DAIF for the duration of the call and restores caller DAIF on
  *     return; preserves SP, x18, and x19..x30; scrubs x1..x17 on return.
@@ -165,6 +165,29 @@ struct gl2_ftpm_ro_view {
 	uint8_t tcg_log[GL2_FTPM_TCG_LOG_CAP];
 };
 
+/* Private bookkeeping only. A zero public length or session type means free. */
+#define GL2_FTPM_MAX_OBJECTS	3U
+#define GL2_FTPM_MAX_SESSIONS	3U
+#define GL2_FTPM_SECRET_MAX	48U
+
+struct gl2_ftpm_obj {
+	uint8_t pub_len;
+	uint8_t secret_len;
+	uint8_t pub[90]; /* largest supported TPMT_PUBLIC is the storage primary */
+	uint8_t secret[GL2_FTPM_SECRET_MAX];
+	uint8_t parent_qn[34];
+};
+
+struct gl2_ftpm_session {
+	uint64_t saved; /* nonzero while a one-use context is outstanding */
+	uint32_t pcr_gen;
+	uint8_t type;
+	uint8_t bound;
+	uint8_t stale;
+	uint8_t nonce_len;
+	uint8_t digest[32];
+};
+
 /* Lives in STATE (G:RW, N:--): completely unreadable and unwritable by normal EL2. */
 struct gl2_ftpm_state {
 	uint32_t magic;
@@ -188,6 +211,9 @@ struct gl2_ftpm_state {
 	uint8_t ak_spki[GL2_FTPM_AK_SPKI_LEN];
 	uint8_t ak_hash[GL2_FTPM_SHA256_SIZE];
 	uint8_t ak_name[GL2_FTPM_AK_NAME_LEN];
+	struct gl2_ftpm_obj objects[GL2_FTPM_MAX_OBJECTS];
+	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
+	uint64_t context_seq;
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */

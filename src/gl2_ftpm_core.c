@@ -1376,8 +1376,8 @@ static int64_t ftpm_op_submit_tpm2(struct gl2_ftpm_state *st,
 		ret = -5;
 	}
 	ftpm_zero(st->scratch_cmd, cmd_len);
-	if (rlen > 0)
-		ftpm_zero(st->scratch_resp, (size_t)rlen);
+	/* Also discard partial results on error. Never use an unchecked length. */
+	ftpm_zero(st->scratch_resp, sizeof(st->scratch_resp));
 	ftpm_spin_unlock(&st->lock);
 	return ret;
 }
