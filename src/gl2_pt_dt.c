@@ -602,7 +602,7 @@ int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.carveout_pa, pt->boot.carveout_size) ||
 	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
 	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
-		return -1;
+		return -3;
 	uint32_t mcnt = pt->dma.mmio_count;
 
 	if (mcnt > GL2_PT_MAX_DMA_MMIO)
@@ -611,7 +611,7 @@ int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
 		if (pt->dma.mmio[i].kind != GL2_PT_DMA_MMIO_KIND_NONE &&
 		    gl2_dt_ranges_overlap(pstart, psize,
 					  pt->dma.mmio[i].pa_base, pt->dma.mmio[i].size))
-			return -1;
+			return -4;
 	}
 
 	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
@@ -619,26 +619,31 @@ int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
 
 	if (cnt > GL2_PT_MAX_DMA_UAT_MMIO)
 		return -1;
-	/* Merge overlapping or adjacent entries */
+	/* Coalesce with all overlapping or adjacent entries */
+	uint32_t dst = 0U;
+	bool merged = false;
+
 	for (uint32_t i = 0; i < cnt; i++) {
 		uint64_t e0 = u->mmio[i].pa_base;
 		uint64_t e1 = e0 + u->mmio[i].size;
 
 		if (pstart <= e1 && e0 <= pend) {
-			if (pstart < e0)
-				e0 = pstart;
-			if (pend > e1)
-				e1 = pend;
-			u->mmio[i].pa_base = e0;
-			u->mmio[i].size = e1 - e0;
-			return 0;
+			if (e0 < pstart)
+				pstart = e0;
+			if (e1 > pend)
+				pend = e1;
+			merged = true;
+			continue;
 		}
+		if (dst != i)
+			u->mmio[dst] = u->mmio[i];
+		dst++;
 	}
-	if (cnt >= GL2_PT_MAX_DMA_UAT_MMIO)
+	if (!merged && dst >= GL2_PT_MAX_DMA_UAT_MMIO)
 		return -2;
-	u->mmio[cnt].pa_base = pstart;
-	u->mmio[cnt].size = psize;
-	u->mmio_count = cnt + 1U;
+	u->mmio[dst].pa_base = pstart;
+	u->mmio[dst].size = pend - pstart;
+	u->mmio_count = dst + 1U;
 	return 0;
 }
 
@@ -1681,6 +1686,20 @@ static bool gl2_dt_has_probeable_sibling_dart(const void *fdt, int skip_node,
 	return false;
 }
 
+static const char *gl2_dt_uat_mmio_err_str(int rc)
+{
+	switch (rc) {
+	case -2:
+		return "allowlist full";
+	case -3:
+		return "overlaps RAM or monitor memory";
+	case -4:
+		return "overlaps inventoried IOMMU register range";
+	default:
+		return "invalid or overflow";
+	}
+}
+
 int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				  gl2_pt_dart_probe_fn probe_fn,
 				  void *opaque, size_t *total_out,
@@ -1905,8 +1924,6 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 		int clen = 0;
 		const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
 		bool is_agx = false;
-		uint8_t oas_bits = 42U;
-		uint8_t want_sec_root = 0U;
 
 		if (!compat || clen <= 0)
 			continue;
@@ -1916,16 +1933,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 			if (gl2_dt_starts_with(s, "apple,agx-")) {
 				is_agx = true;
-				if (strcmp(s, "apple,agx-t8103") == 0 ||
-				    strcmp(s, "apple,agx-t8112") == 0)
-					oas_bits = 40U;
-				if (strcmp(s, "apple,agx-t6050") == 0 ||
-				    strcmp(s, "apple,agx-g17c") == 0 ||
-				    strcmp(s, "apple,agx-g17s") == 0 ||
-				    strcmp(s, "apple,agx-t8140") == 0 ||
-				    strcmp(s, "apple,agx-t8142") == 0 ||
-				    strcmp(s, "apple,agx-t8152") == 0)
-					want_sec_root = 16U; /* 0x40000 */
+				break;
 			}
 			off += (int)slen + 1;
 		}
@@ -1935,20 +1943,63 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 		if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
 			continue;
+		const char *gname = fdt_get_name(fdt, node, NULL);
+
+		if (!gname)
+			gname = "gpu";
 
 		int olen = 0;
 		const fdt32_t *op = fdt_getprop(fdt, node, "apple,uat-oas", &olen);
 
-		if (op && olen == 4) {
-			uint32_t ov = fdt32_to_cpu(*op);
-
-			if (ov >= 36U && ov <= 48U)
-				oas_bits = (uint8_t)ov;
-			else
-				return -1;
+		if (!op) {
+			printf("gl2_ptmon: GPU node '%s' missing apple,uat-oas; marking GPU UAT unmediated\n",
+			       gname);
+			pt->dma.uat.unmediated = 1U;
+			pt->dma.uat.unmed_reason = GL2_DMA_INV_REASON_UNMED_MISSING_OAS;
+			pt->dma.uat.inv_count = 0U;
+			pt->dma.uat.inv_oas_bits = 0U;
+			pt->dma.uat.mmio_count = 0U;
+			continue;
 		}
-		if (gl2_pt_dma_uat_set_oas(pt, oas_bits) != 0)
+		if (olen != 4) {
+			printf("gl2_ptmon: GPU node '%s' invalid apple,uat-oas length %d\n",
+			       gname, olen);
 			return -1;
+		}
+		uint32_t ov = fdt32_to_cpu(*op);
+
+		if (ov < 36U || ov > 48U) {
+			printf("gl2_ptmon: GPU node '%s' invalid apple,uat-oas value %u\n",
+			       gname, ov);
+			return -1;
+		}
+		if (gl2_pt_dma_uat_set_oas(pt, (uint8_t)ov) != 0) {
+			printf("gl2_ptmon: GPU node '%s' conflicting apple,uat-oas %u\n",
+			       gname, ov);
+			return -1;
+		}
+
+		uint8_t want_sec_root = 0U;
+		int slen_p = 0;
+		const fdt32_t *sp = fdt_getprop(fdt, node, "apple,uat-secondary-root-offset",
+						&slen_p);
+
+		if (sp) {
+			if (slen_p != 4) {
+				printf("gl2_ptmon: GPU node '%s' invalid apple,uat-secondary-root-offset length %d\n",
+				       gname, slen_p);
+				return -1;
+			}
+			uint32_t soff = fdt32_to_cpu(*sp);
+
+			if (soff == 0U || (soff & GL2_PT_PAGE_MASK) != 0U ||
+			    (soff >> GL2_PT_PAGE_SHIFT) >= 64U) {
+				printf("gl2_ptmon: GPU node '%s' invalid apple,uat-secondary-root-offset 0x%x\n",
+				       gname, soff);
+				return -1;
+			}
+			want_sec_root = (uint8_t)(soff >> GL2_PT_PAGE_SHIFT);
+		}
 
 		/* Allowlist GPU node's own reg address ranges */
 		for (int ri = 0; ; ri++) {
@@ -1960,8 +2011,52 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				continue;
 			int mrc = gl2_pt_dma_uat_mmio_add(pt, rpa, rsz);
 
-			if (mrc == -2)
+			if (mrc != 0) {
+				printf("gl2_ptmon: GPU node '%s' reg[%d] 0x%lx+0x%lx refused: %s\n",
+				       gname, ri, (unsigned long)rpa, (unsigned long)rsz,
+				       gl2_dt_uat_mmio_err_str(mrc));
 				return -1;
+			}
+		}
+
+		/*
+		 * Allowlist CPU physical MMIO address ranges from apple,fw-mmio-ranges
+		 * (address/size pairs using parent cell sizes; not translated through
+		 * narrow parent bus ranges). Refuse any overlap loudly at seal time.
+		 */
+		int flen = 0;
+		const fdt32_t *fp = fdt_getprop(fdt, node, "apple,fw-mmio-ranges", &flen);
+
+		if (fp && flen > 0) {
+			int parent = fdt_parent_offset(fdt, node);
+			int ac = (parent >= 0) ? fdt_address_cells(fdt, parent) : -1;
+			int sc = (parent >= 0) ? fdt_size_cells(fdt, parent) : -1;
+			int entry_cells = ac + sc;
+
+			if (ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
+			    (flen % (entry_cells * 4)) != 0) {
+				printf("gl2_ptmon: GPU node '%s' malformed apple,fw-mmio-ranges (len=%d ac=%d sc=%d)\n",
+				       gname, flen, ac, sc);
+				return -1;
+			}
+			int nent = flen / (entry_cells * 4);
+
+			for (int fi = 0; fi < nent; fi++) {
+				const fdt32_t *fe = fp + fi * entry_cells;
+				uint64_t fpa = gl2_dt_read_cells(fe, ac);
+				uint64_t fsz = gl2_dt_read_cells(fe + ac, sc);
+
+				if (fsz == 0ULL)
+					continue;
+				int mrc = gl2_pt_dma_uat_mmio_add(pt, fpa, fsz);
+
+				if (mrc != 0) {
+					printf("gl2_ptmon: GPU node '%s' apple,fw-mmio-ranges[%d] 0x%lx+0x%lx refused: %s\n",
+					       gname, fi, (unsigned long)fpa, (unsigned long)fsz,
+					       gl2_dt_uat_mmio_err_str(mrc));
+					return -1;
+				}
+			}
 		}
 
 		/* Allowlist any /reserved-memory apple,asc-mmio targeting this GPU */
@@ -1985,8 +2080,14 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 					memcpy(&raw_ph, ia + off, sizeof(raw_ph));
 					if (fdt32_to_cpu(raw_ph) == gpu_ph) {
-						if (gl2_pt_dma_uat_mmio_add(pt, apa, asz) == -2)
+						int mrc = gl2_pt_dma_uat_mmio_add(pt, apa, asz);
+
+						if (mrc != 0) {
+							printf("gl2_ptmon: GPU node '%s' apple,asc-mmio 0x%lx+0x%lx refused: %s\n",
+							       gname, (unsigned long)apa, (unsigned long)asz,
+							       gl2_dt_uat_mmio_err_str(mrc));
 							return -1;
+						}
 						break;
 					}
 				}

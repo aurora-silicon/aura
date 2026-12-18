@@ -615,7 +615,8 @@ struct gl2_pt_dma_state {
 		uint8_t adopted;
 		uint8_t active;
 		uint8_t clean_poc;
-		uint8_t pad[2];
+		uint8_t unmediated;
+		uint8_t unmed_reason; /* GL2_DMA_INV_REASON_* when unmediated != 0 */
 		/* Bit 63 = valid pin, [29:0] = pinned root PFN */
 		uint64_t ttbat_pins[GL2_PT_UAT_MAX_CTX][2];
 		/* Bit 31 = is_aux (root aux_cnt), [29:0] = PFN */

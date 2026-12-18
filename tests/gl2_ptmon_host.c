@@ -7458,6 +7458,8 @@ static void test_uat_inv_add_ex(struct gl2_pt_state *pt, uint64_t pa,
 
 	pt->active = 0U;
 	pt->dma.inventory_sealed = 0U;
+	if (pt->dma.uat.inv_oas_bits == 0U)
+		assert(gl2_pt_dma_uat_set_oas(pt, 42U) == 0);
 	assert(gl2_pt_dma_uat_inventory_add_ex(pt, pa, size, role, sec_root) == 0);
 	pt->dma.inventory_sealed = saved_sealed;
 	pt->active = saved_active;
@@ -12419,6 +12421,27 @@ static void test_dma_gpu_uat(void)
 	test_inv_add(&env.pt, dart_mmio, GL2_PT_PAGE_SIZE, GL2_PT_DMA_MMIO_KIND_DART, 0, false);
 	test_inv_add(&env.pt, unmed_dart_mmio, GL2_PT_PAGE_SIZE, GL2_PT_DMA_MMIO_KIND_DART, 0, true);
 	test_inv_add(&env.pt, 0x500500000ULL, GL2_PT_PAGE_SIZE, GL2_PT_DMA_MMIO_KIND_NVMMU, 0, false);
+	/* Unsealed allowlist refusal codes & bridged-range coalescing */
+	{
+		uint32_t sa = env.pt.active, ss = env.pt.dma.inventory_sealed;
+
+		env.pt.active = 0U;
+		env.pt.dma.inventory_sealed = 0U;
+		assert(gl2_pt_dma_uat_mmio_add(&env.pt, env.pt.boot.ram_base,
+					       GL2_PT_PAGE_SIZE) == -3);
+		assert(gl2_pt_dma_uat_mmio_add(&env.pt, unmed_dart_mmio,
+					       GL2_PT_PAGE_SIZE) == -4);
+		uint32_t base_cnt = env.pt.dma.uat.mmio_count;
+
+		assert(gl2_pt_dma_uat_mmio_add(&env.pt, 0x2300d00000ULL, 0x4000ULL) == 0);
+		assert(gl2_pt_dma_uat_mmio_add(&env.pt, 0x2300d08000ULL, 0x4000ULL) == 0);
+		assert(env.pt.dma.uat.mmio_count == base_cnt + 2U);
+		/* Bridging middle page collapses all three into one */
+		assert(gl2_pt_dma_uat_mmio_add(&env.pt, 0x2300d04000ULL, 0x4000ULL) == 0);
+		assert(env.pt.dma.uat.mmio_count == base_cnt + 1U);
+		env.pt.dma.inventory_sealed = ss;
+		env.pt.active = sa;
+	}
 	assert(gl2_pt_dma_uat_mmio_add(&env.pt, unmed_dart_mmio, GL2_PT_PAGE_SIZE) == -1);
 	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l3), 400,
 					  gpu_mmio | leaf_attr, 0ULL) == GL2_PT_ERR_ACCES);

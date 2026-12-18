@@ -528,7 +528,7 @@
 #define GL2_PT_NVMMU_MAX_PRPS		_GL2_PT_U(2046) /* Fits in one 16 KiB shadow PRP page */
 #define GL2_PT_UAT_MAX_CTX		_GL2_PT_U(64)
 #define GL2_PT_UAT_MAX_REGIONS		_GL2_PT_U(4)
-#define GL2_PT_MAX_DMA_UAT_MMIO		_GL2_PT_U(32)
+#define GL2_PT_MAX_DMA_UAT_MMIO		_GL2_PT_U(64)
 #define GL2_PT_UAT_MAX_TLBI_PINS	_GL2_PT_U(256)
 
 /* GL2_PT_OP_RETYPE(GL2_PT_FRAME_GPU_UAT_PT) flags (x4) */
@@ -832,6 +832,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_REASON_UNMED_FAULT		_GL2_PT_U(9)  /* Guarded MMIO fault or stuck quiesce */
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	_GL2_PT_U(10) /* Hardware-locked discovered at claim */
 #define GL2_DMA_INV_REASON_RO_SEALED		_GL2_PT_U(11) /* Disabled range sealed read-only */
+#define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	_GL2_PT_U(12) /* GPU node missing apple,uat-oas */
 
 #define GL2_DMA_PROBE_F_DID_POWER	(_GL2_PT_U(1) << 0) /* Powered on PD(s) at install probe */
 #define GL2_DMA_PROBE_F_DEFERRED	(_GL2_PT_U(1) << 1) /* USB DART deferred at install */

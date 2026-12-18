@@ -6326,12 +6326,18 @@ static __attribute__((noinline)) int64_t gl2_dma_uat_adopt_finalize_locked(struc
 						 struct gl2_pt_dma_adopt_err *err_out)
 {
 	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
-	uint32_t eff_oas = gl2_dma_uat_oas_bits(u);
+
+	if (u->unmediated || u->inv_count == 0U)
+		return GL2_PT_OK;
+	if (u->inv_oas_bits < 36U || u->inv_oas_bits > 48U) {
+		u->unmediated = 1U;
+		u->unmed_reason = GL2_DMA_INV_REASON_UNMED_MISSING_OAS;
+		return GL2_PT_OK;
+	}
+	uint32_t eff_oas = u->inv_oas_bits;
 	uint64_t oas_mask = (eff_oas >= 64U) ? UINT64_MAX : ((1ULL << eff_oas) - 1ULL);
 
 	u->oas_mask = oas_mask;
-	if (u->inv_count == 0U)
-		return GL2_PT_OK;
 	if (u->inv_count > GL2_PT_UAT_MAX_REGIONS) {
 		if (err_out) {
 			err_out->code = GL2_DMA_ADOPT_ERR_UAT_ADOPT;
@@ -6553,6 +6559,10 @@ int64_t gl2_pt_dma_uat_register(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
 
+	if (u->unmediated) {
+		gl2_dma_lock_release(pt);
+		return GL2_PT_ERR_OPNOTSUPP;
+	}
 	if (!u->adopted) {
 		gl2_dma_lock_release(pt);
 		return GL2_PT_ERR_ACCES;
