@@ -58,6 +58,13 @@ def verify(data):
     der = utils.encode_dss_signature(int.from_bytes(sig[6:38], "big"), int.from_bytes(sig[40:], "big"))
     key.verify(der, quote, ec.ECDSA(hashes.SHA256()))
 
+    child, sig = data["sign_pub"], data["signature"]
+    assert len(child) == 88 and child != public and len(sig) == 72
+    point = b"\x04" + child[22:54] + child[56:88]
+    signer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+    der = utils.encode_dss_signature(int.from_bytes(sig[6:38], "big"), int.from_bytes(sig[40:], "big"))
+    signer.verify(der, b"sso-oidc-token-2026", ec.ECDSA(hashes.SHA256()))
+
 
 if __name__ == "__main__":
     if not __debug__:
