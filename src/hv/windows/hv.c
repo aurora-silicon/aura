@@ -1623,6 +1623,10 @@ static void hv_t8103_prepare_board(bool standalone)
 
 static void hv_windows_standalone_power_off(void)
 {
+    /* Windows blanks the display before SYSTEM_OFF, which can leave hv_sleep_prepared
+     * active (SLC off, s2idle_aon_auto set on NUB_SPMI0). Restore before NVMe/SMC/PMU. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
     bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
@@ -1652,18 +1656,21 @@ static void hv_windows_standalone_power_off(void)
     }
     printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
     pmu_prepare_shutdown(false);
-    smc_shutdown(smc);
+    smc_detach(smc);
 }
 
 static void hv_windows_standalone_prepare_restart(void)
 {
-    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart.
+     * Keep SMC awake (smc_detach) so watchdog / SMC reset paths never hang. */
     pmu_prepare_shutdown(false);
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
     if (smc) {
         if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
             printf("HV: standalone restart: MBSE = rest failed\n");
-        smc_shutdown(smc);
+        smc_detach(smc);
     }
 }
 
@@ -2228,6 +2235,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_logstrip_start();
 #endif
     int ret = hv_start(mu_base, regs);
+    /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
+     * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
+     * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     if (ret == 2) {
 #ifdef ESP_STAGE2
         hv_logstrip_clean_exit();
