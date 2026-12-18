@@ -378,6 +378,59 @@ bool gl2_pt_dma_is_gpu_fw_mem(const struct gl2_pt_state *pt, uint64_t pa, uint64
 	return false;
 }
 
+/*
+ * Diagnostic only: why a retype of the frame at @pa is refused as busy.
+ * Read without dma.lock, so the queue bits are a best-effort snapshot.
+ */
+uint64_t gl2_pt_dma_busy_cause(const struct gl2_pt_state *pt, uint64_t pa)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || !gl2_dma_pa_in_ram(pt, pa))
+		return 0ULL;
+
+	uint64_t pfn = gl2_dma_pa_to_pfn(pt, pa);
+	uint64_t fr = __atomic_load_n(&gl2_dma_frames((struct gl2_pt_state *)pt)[pfn],
+				      __ATOMIC_RELAXED);
+	uint64_t ref = gl2_fr_ref_cnt(fr);
+	uint64_t cause = (ref > 0xFFFFULL ? 0xFFFFULL : ref) |
+			 ((uint64_t)(gl2_fr_type(fr) & 0xFFU) << 16);
+
+	if (gl2_pt_dma_sart_overlaps(pt, pa, GL2_PT_PAGE_SIZE))
+		cause |= GL2_PT_BUSY_CAUSE_SART;
+	if (gl2_pt_dma_is_gpu_fw_mem(pt, pa, GL2_PT_PAGE_SIZE))
+		cause |= GL2_PT_BUSY_CAUSE_GPU_FW_MEM;
+
+	uint32_t ucnt = pt->dma.uat.tlbi_pin_count;
+
+	if (ucnt > GL2_PT_UAT_MAX_TLBI_PINS)
+		ucnt = GL2_PT_UAT_MAX_TLBI_PINS;
+	for (uint32_t i = 0; i < ucnt; i++) {
+		uint32_t e = pt->dma.uat.tlbi_pins[i];
+
+		if (!(e & (1U << 31)) && (uint64_t)(e & 0x3FFFFFFFU) == pfn) {
+			cause |= GL2_PT_BUSY_CAUSE_GPU_QUEUED;
+			break;
+		}
+	}
+
+	uint32_t dcnt = pt->dma.tlbi_pin_count;
+
+	if (dcnt > GL2_PT_MAX_DMA_TLBI_PINS)
+		dcnt = GL2_PT_MAX_DMA_TLBI_PINS;
+	for (uint32_t i = 0; i < dcnt; i++) {
+		const struct gl2_pt_dma_tlbi_pin *pin = &pt->dma.tlbi_pins[i];
+		uint64_t start = (uint64_t)(pin->pfn_and_kind & GL2_TLBI_PIN_PFN_MASK);
+
+		if (!(pin->pfn_and_kind & (GL2_TLBI_PIN_AUX | GL2_TLBI_PIN_DART_PT)) &&
+		    pfn >= start && pfn - start < (uint64_t)pin->count) {
+			cause |= GL2_PT_BUSY_CAUSE_DART_QUEUED;
+			break;
+		}
+	}
+	cause |= (uint64_t)(ucnt & 0xFFFFU) << 32;
+	cause |= (uint64_t)(dcnt & 0xFFFFU) << 48;
+	return cause;
+}
+
 static bool gl2_pt_dma_gpu_fw_mem_contains(const struct gl2_pt_dma_uat_state *u, uint64_t pa)
 {
 	uint32_t cnt = u->fw_mem_count;

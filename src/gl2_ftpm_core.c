@@ -1640,6 +1640,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		switch (op) {
 		case GL2_PT_OP_RETYPE:
 			res.rc = gl2_pt_retype(pt, cpu_id, arg0, arg1, arg2, arg3);
+			if (res.rc == GL2_PT_ERR_BUSY)
+				res.val = gl2_pt_dma_busy_cause(pt, arg0 & ~GL2_PT_PAGE_MASK);
 			break;
 		case GL2_PT_OP_WRITE_ENTRY:
 			res.rc = gl2_pt_write_entry(pt, cpu_id, arg0, arg1, arg2, arg3);

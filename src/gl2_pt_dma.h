@@ -20,6 +20,7 @@
 bool gl2_pt_dma_mmio_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 bool gl2_pt_dma_sart_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 bool gl2_pt_dma_is_gpu_fw_mem(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
+uint64_t gl2_pt_dma_busy_cause(const struct gl2_pt_state *pt, uint64_t pa);
 
 /* Called from gl2_pt_retype() for GL2_PT_FRAME_DART_PT transitions */
 int64_t gl2_pt_dma_retype_to_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,

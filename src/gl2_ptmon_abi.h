@@ -573,6 +573,16 @@
 #define GL2_PT_UAT_TLBI_ASID		_GL2_PT_U(1) /* dsb sy; tlbi aside1os, asid<<48; dsb sy */
 #define GL2_PT_UAT_TLBI_INVAL_RESERVED	_GL2_PT_U(2) /* dc civac registered FW/RES tables & rescan */
 
+/*
+ * RETYPE returning -EBUSY reports why in x1 (diagnostic, best effort):
+ * [15:0] frame reference count, [23:16] frame type, flag bits below,
+ * [47:32] queued GPU releases, [63:48] queued DART releases.
+ */
+#define GL2_PT_BUSY_CAUSE_SART		(_GL2_PT_ULL(1) << 24)
+#define GL2_PT_BUSY_CAUSE_GPU_FW_MEM	(_GL2_PT_ULL(1) << 25)
+#define GL2_PT_BUSY_CAUSE_GPU_QUEUED	(_GL2_PT_ULL(1) << 26)
+#define GL2_PT_BUSY_CAUSE_DART_QUEUED	(_GL2_PT_ULL(1) << 27)
+
 /* GL2_PT_OP_RETYPE(GL2_PT_FRAME_NVMMU_TCB) role selector in pt_level (x3) */
 #define GL2_PT_NVMMU_ROLE_TCB		_GL2_PT_U(0) /* 64 x 128 B TCB table page */
 #define GL2_PT_NVMMU_ROLE_PRP		_GL2_PT_U(1) /* 16 KiB shadow PRP list page */
