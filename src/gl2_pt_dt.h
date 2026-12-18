@@ -6,7 +6,75 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct gl2_pt_pa_range;
 struct gl2_pt_state;
+
+/*
+ * Maximum consecutive SErrors taken at the same return address (ELR) while a
+ * guarded DMA/PMGR probe is active before exc_serr() sets SPSR.A on return and
+ * latches exc_guard_serr_latched so a level-held SError cannot live-lock the
+ * loader. A different ELR resets the consecutive count so separate one-shot
+ * SErrors keep counting as ordinary probe faults.
+ */
+#define GL2_PT_PROBE_SERR_LIMIT 2U
+
+/* Architectural ISR_EL1.A bit: SError interrupt pending. */
+#define GL2_PT_ISR_EL1_A (1ULL << 8)
+
+/* Architectural DAIF.A bit (same bit position): SError mask. */
+#define GL2_PT_DAIF_A (1ULL << 8)
+
+/*
+ * Record one SError taken at @elr under a guarded probe. Returns true (and
+ * sets *@latched = true) once consecutive same-ELR SErrors reach @limit (when
+ * @limit > 0), signaling exc_serr() to mask SError (SPSR.A) on return.
+ */
+static inline bool gl2_pt_guard_serr_record(volatile uint32_t *count,
+					    volatile uint64_t *last_elr,
+					    uint32_t limit, uint64_t elr,
+					    volatile bool *latched)
+{
+	uint32_t c = (*count > 0U && *last_elr == elr) ? (*count + 1U) : 1U;
+
+	*last_elr = elr;
+	*count = c;
+	if (limit > 0U && c >= limit) {
+		if (latched)
+			*latched = true;
+		return true;
+	}
+	return false;
+}
+
+enum gl2_pt_serr_action {
+	GL2_PT_SERR_NONE = 0,       /* No SError latch; ordinary init failure */
+	GL2_PT_SERR_FALLBACK_FTPM,  /* Latched, ISR_EL1.A clear -> fTPM-only + dma-serror */
+	GL2_PT_SERR_REBOOT_TRIAL,   /* Latched, ISR_EL1.A set, trial boot -> reboot */
+	GL2_PT_SERR_STOP_PROXY,     /* Latched, ISR_EL1.A set, plain boot -> proxy fallback */
+};
+
+static inline enum gl2_pt_serr_action
+gl2_pt_serr_decide(bool latched, uint64_t isr_el1, bool is_trial)
+{
+	if (!latched)
+		return GL2_PT_SERR_NONE;
+	if ((isr_el1 & GL2_PT_ISR_EL1_A) == 0ULL)
+		return GL2_PT_SERR_FALLBACK_FTPM;
+	return is_trial ? GL2_PT_SERR_REBOOT_TRIAL : GL2_PT_SERR_STOP_PROXY;
+}
+
+/*
+ * Return true when the loader should clear DAIF.A after handling a probe
+ * SError latch: only on the fallback path (where ISR_EL1.A was read clear)
+ * and only when SError was unmasked before the probe guard was armed.
+ */
+static inline bool gl2_pt_serr_should_unmask(enum gl2_pt_serr_action act,
+					     bool saved_daif_a)
+{
+	return act == GL2_PT_SERR_FALLBACK_FTPM && !saved_daif_a;
+}
+
+#define GL2_PT_MAX_MONITOR_NOMAP 64U
 
 enum gl2_pt_dart_probe_result {
 	GL2_DART_PROBE_MEDIATED = 0,          /* Clean at install; keep mediated */
@@ -95,6 +163,40 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
  *
  * Returns 0 on success, -1 on failure.
  */
+/*
+ * Mark [@pa, @pa + @size) rounded outward to GL2_PT_PAGE_SIZE (and clamped to
+ * [@pt->boot.ram_base, @pt->boot.ram_base + @pt->boot.ram_size)) as
+ * monitor-owned in @pt's frame table, and insert the same clamped,
+ * page-aligned address range into @ranges (kept sorted, with overlapping and
+ * adjacent entries merged). Callers must pass the recorded list to
+ * gl2_pt_publish_dt_tx_ex() so monitor frame typing and no-map
+ * /reserved-memory publication cannot drift apart.
+ *
+ * Returns 0 on success (including an empty range or one entirely outside RAM),
+ * or -1 on invalid arguments, address overflow, list overflow, or frame-table
+ * marking failure.
+ */
+int gl2_pt_mark_and_record_monitor(struct gl2_pt_state *pt,
+				   struct gl2_pt_pa_range *ranges,
+				   size_t *count, size_t cap,
+				   uint64_t pa, uint64_t size);
+
+/*
+ * Like gl2_pt_publish_dt_tx(), and in GL2_PT_MODE_FULL additionally publishes
+ * a no-map /reserved-memory/aurora-gl2-ptmon-mon@<start> node for every
+ * uncovered page-aligned sub-range of @mon_ranges[0..@mon_range_cnt-1].
+ * Existing enabled no-map /reserved-memory nodes are subtracted so no
+ * duplicate or overlapping node is emitted; overlapping an existing enabled
+ * non-no-map node or a page-unaligned boundary inside a monitor address range
+ * fails closed without modifying @fdt. Ignored in GL2_PT_MODE_REGS.
+ */
+int gl2_pt_publish_dt_tx_ex(void *fdt, void *scratch, int fdt_bufsize,
+			    uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
+			    uint32_t mode,
+			    const struct gl2_pt_pa_range *mon_ranges,
+			    size_t mon_range_cnt, uint64_t *dt_mpidrs_out,
+			    size_t max_cpus, size_t *n_dt_cpus_out);
+
 int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 			 uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
 			 uint32_t mode, uint64_t *dt_mpidrs_out,
