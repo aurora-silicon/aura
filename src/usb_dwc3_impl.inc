@@ -29,6 +29,10 @@
 #include "usb_types.h"
 #include "utils.h"
 
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
+#include "usb.h"
+#endif
+
 #define MAX_ENDPOINTS     16
 #define CDC_BUFFER_SIZE   SZ_1M
 #define CDC_IO_TIMEOUT_MS 3000
@@ -140,6 +144,7 @@ typedef struct dwc3_dev {
     /* Bulk max packet size for the connected speed: 512 at high speed, 64 at full speed. */
     u16 bulk_mps;
 #ifdef AURA_WINDOWS
+    u32 pending_proxy_ctl;
     bool host_configured;
     bool reattach_requested;
     bool reattach_paused;
@@ -1893,15 +1898,17 @@ void usb_dwc3_handle_events(dwc3_dev_t *dev)
                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return;
     usb_dwc3_handle_events_once(dev);
-#ifdef AURA_WINDOWS
+#if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
     /*
      * Under post-DCP 100 Hz (10 ms) host ticks, hot-plugging a USB host after
      * boot can stretch a multi-stage EP0 control transfer (notably SET_ADDRESS,
      * which has a 50 ms status-stage budget) across several 10 ms ticks. When
-     * an EP0 transfer is actively in flight, poll briefly for follow-up events
-     * so each control stage completes promptly while idle ticks pay zero cost.
+     * an EP0 transfer is actively in flight on a proxy eUSB2 port, poll briefly
+     * for follow-up events so each control stage completes promptly while idle
+     * ticks pay zero cost.
      */
-    if (!dev->failed && !dev->shutting_down && dev->ep0_state != USB_DWC3_EP0_STATE_IDLE &&
+    if (usb_proxy_phy_supported() && !dev->failed && !dev->shutting_down &&
+        dev->ep0_state != USB_DWC3_EP0_STATE_IDLE &&
         dev->ep0_state != USB_DWC3_EP0_STATE_SETUP_HANDLE) {
         u64 deadline = timeout_calculate(500);
         while (!dev->failed && !dev->shutting_down && dev->ep0_state != USB_DWC3_EP0_STATE_IDLE &&
@@ -1914,7 +1921,6 @@ void usb_dwc3_handle_events(dwc3_dev_t *dev)
 }
 
 #if !USB_DWC3_SUPERSPEED && defined(AURA_WINDOWS)
-#include "usb.h"
 
 enum hs_reattach_state {
     HS_REATTACH_IDLE = 0,
@@ -2033,8 +2039,31 @@ void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
 {
     if (!dev || dev->failed || dev->shutting_down)
         return;
+    if (action < USB_DWC3_PROXY_CTL_REATTACH || action > USB_DWC3_PROXY_CTL_PAUSE)
+        return;
+
+    /*
+     * Defer all state transitions and controller halts to
+     * usb_dwc3_hs_service_reattach(), which runs under dev->events_owner
+     * (and iodev console_lock) so concurrent console writes on another CPU
+     * cannot race with a DETACH/PAUSE halt.
+     */
+    __atomic_store_n(&dev->pending_proxy_ctl, (u32)action, __ATOMIC_RELEASE);
+}
+
+/* Returns true while the controller is halted/resetting (skip event-buffer polling). */
+static bool usb_dwc3_hs_service_reattach(dwc3_dev_t *dev)
+{
+    if (dev->failed || dev->shutting_down)
+        return false;
+
+    u32 action = __atomic_exchange_n(&dev->pending_proxy_ctl, 0, __ATOMIC_ACQ_REL);
+    if (!action && !usb_proxy_phy_supported() && dev->reattach_state == HS_REATTACH_IDLE &&
+        !dev->reattach_requested)
+        return false;
 
     u64 now_ms = ticks_to_msecs(get_ticks());
+
     switch (action) {
         case USB_DWC3_PROXY_CTL_REATTACH:
             dev->host_configured = false;
@@ -2056,7 +2085,7 @@ void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
             dev->reattach_state = HS_REATTACH_DETACHED;
             dev->reattach_ts_ms = now_ms;
             dev->last_auto_reattach_ms = now_ms;
-            break;
+            return true;
         case USB_DWC3_PROXY_CTL_PAUSE:
             dev->host_configured = false;
             dev->reattach_paused = true;
@@ -2065,19 +2094,10 @@ void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
                 usb_dwc3_hs_reattach_halt(dev);
             dev->reattach_state = HS_REATTACH_DETACHED;
             dev->reattach_ts_ms = now_ms;
-            break;
+            return true;
         default:
             break;
     }
-}
-
-/* Returns true while the controller is halted/resetting (skip event-buffer polling). */
-static bool usb_dwc3_hs_service_reattach(dwc3_dev_t *dev)
-{
-    if (dev->failed || dev->shutting_down)
-        return false;
-
-    u64 now_ms = ticks_to_msecs(get_ticks());
 
     switch (dev->reattach_state) {
         case HS_REATTACH_PHY_OFF_WAIT:
@@ -2314,17 +2334,10 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
     clear32(dev->regs + DWC3_GCTL, DWC3_GCTL_CORESOFTRESET);
     usb_cdc_wait_us(100000);
 
-    /*
-     * Keep both PHYs and the DWC3 core out of auto-suspend/clock-gating so an
-     * unplugged device-mode gadget stays awake and enumerates when a host cable
-     * is hot-plugged later (a suspended Apple ATC USB2 PHY will not wake).
-     */
-    clear32(dev->regs + DWC3_GUSB2PHYCFG(0),
-            DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM);
-    clear32(dev->regs + DWC3_GUSB3PIPECTL(0), DWC3_GUSB3PIPECTL_SUSPHY);
-    set32(dev->regs + DWC3_GCTL, DWC3_GCTL_DSBLCLKGTNG);
-
 #if USB_DWC3_SUPERSPEED
+    clear32(dev->regs + DWC3_GUSB2PHYCFG(0), DWC3_GUSB2PHYCFG_SUSPHY);
+    clear32(dev->regs + DWC3_GUSB3PIPECTL(0), DWC3_GUSB3PIPECTL_SUSPHY);
+
     int nump =
         usb_cdc_nump(read32(dev->regs + DWC3_GHWPARAMS0), read32(dev->regs + DWC3_GHWPARAMS7));
     if (nump < 1) {
@@ -2334,6 +2347,19 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
     clear32(dev->regs + DWC3_GRXTHRCFG, CDC_GRXTHRCFG_PKTCNTSEL);
     mask32(dev->regs + DWC3_DCFG, CDC_DCFG_NUMP_MASK, CDC_DCFG_NUMP(nump));
     usb_debug_printf("NUMP=%d\n", nump);
+#elif defined(AURA_WINDOWS)
+    if (usb_proxy_phy_supported()) {
+        /*
+         * Keep the proxy-port eUSB2 PHY and DWC3 core out of auto-suspend and
+         * clock-gating so an unplugged device-mode gadget stays awake and
+         * enumerates when a host cable is hot-plugged later (a suspended Apple
+         * ATC USB2 PHY will not wake).
+         */
+        clear32(dev->regs + DWC3_GUSB2PHYCFG(0),
+                DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ENBLSLPM);
+        clear32(dev->regs + DWC3_GUSB3PIPECTL(0), DWC3_GUSB3PIPECTL_SUSPHY);
+        set32(dev->regs + DWC3_GCTL, DWC3_GCTL_DSBLCLKGTNG);
+    }
 #endif
 
     /* disable unused features */
