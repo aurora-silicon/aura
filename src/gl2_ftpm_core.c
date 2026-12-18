@@ -693,16 +693,23 @@ static int ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 	} else if (cap == TPM2_CAP_HANDLES) {
 		uint32_t n = 0;
 		uint32_t base = prop & 0xff000000U;
-		uint32_t count = base == TPM2_POLICY_BASE ? GL2_FTPM_MAX_SESSIONS :
+		/*
+		 * The 0x02 range lists loaded sessions by their policy handle,
+		 * the 0x03 range lists saved sessions by the 0x02 handle type.
+		 */
+		int sessions = base == TPM2_SAVED_BASE || base == TPM2_POLICY_BASE;
+		int saved = base == TPM2_POLICY_BASE;
+		uint32_t count = sessions ? GL2_FTPM_MAX_SESSIONS :
 				 base == GL2_FTPM_AK_HANDLE ? GL2_FTPM_MAX_OBJECTS + 1 : 0;
 
 		for (uint32_t i = 0; i < count; i++) {
 			uint32_t h = base + i;
 			if (h < prop)
 				continue;
-			if (base == TPM2_POLICY_BASE) {
-				if (!st->sessions[i].type || st->sessions[i].saved)
+			if (sessions) {
+				if (!st->sessions[i].type || !st->sessions[i].saved != !saved)
 					continue;
+				h = (saved ? TPM2_SAVED_BASE : TPM2_POLICY_BASE) + i;
 			} else if (i && !st->objects[i - 1].pub_len) {
 				continue;
 			}

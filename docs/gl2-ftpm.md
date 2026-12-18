@@ -46,7 +46,9 @@ slots exclude the resident AK. The three unsalted, unbound SHA-256 trial
 or policy sessions include saved sessions. Use a null symmetric definition
 and one SHA-256 PCR selection with a three-byte nonempty mask. A real
 PolicyPCR must match live PCRs. Extending any PCR invalidates existing
-PCR authorizations. Only saved sessions are one-use. Object contexts and
+PCR authorizations. A successful Unseal consumes the policy, so a continued
+session needs a new PolicyPCR. GetCapability lists loaded sessions in the
+0x02 range and saved ones in the 0x03 range. Only saved sessions are one-use. Object contexts and
 private blobs can be reloaded within a boot and always require fresh
 authorization to access their contents.
 

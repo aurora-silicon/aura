@@ -42,6 +42,8 @@
 #define TPM2_SE_TRIAL			0x03U
 #define TPM2_RC_PCR_CHANGED		0x128U
 #define TPM2_POLICY_BASE		0x03000000U
+/* GetCapability reports saved sessions under the HMAC handle type. */
+#define TPM2_SAVED_BASE		0x02000000U
 #define TPM2_OBJECT_BASE		(GL2_FTPM_AK_HANDLE + 1U)
 #define TPMA_OBJ_NO_DA			(1U << 10)
 #define FTPM_FIXED			(TPMA_OBJ_FIXED_TPM | TPMA_OBJ_FIXED_PARENT)
@@ -174,7 +176,7 @@ static uint32_t ftpm_kind(const struct gl2_ftpm_obj *obj)
 static void ftpm_qualified_name(const struct gl2_ftpm_obj *obj, uint8_t qn[34])
 {
 	uint8_t input[68];
-	uint32_t len = obj->pub_len == 90 ? 4 : 34;
+	uint32_t len = ftpm_template(obj->pub, obj->pub_len, 1) == FTPM_PRIMARY ? 4 : 34;
 
 	ftpm_memcpy(input, obj->parent_qn, len);
 	ftpm_compute_name(obj->pub, obj->pub_len, input + len);
@@ -562,8 +564,15 @@ static int ftpm_tpm2_unseal(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_
 	end += 2 + s->nonce_len;
 	resp[end++] = cont;
 	ftpm_put_be16(resp + end, 0);
-	if (!cont)
+	if (!cont) {
 		ftpm_zero(s, sizeof(*s));
+	} else {
+		/* A policy authorizes one command. Keep only the session itself. */
+		ftpm_zero(s->digest, sizeof(s->digest));
+		s->bound = 0;
+		s->stale = 0;
+		s->pcr_gen = 0;
+	}
 	ftpm_put_be16(resp, TPM2_ST_SESSIONS);
 	ftpm_put_be32(resp + 2, end + 2);
 	ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
@@ -644,6 +653,12 @@ static int ftpm_flush(struct gl2_ftpm_state *st, uint32_t h, uint8_t *resp)
 	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, h);
 	struct gl2_ftpm_session *s = ftpm_find_session(st, h);
 
+	/* A saved session may be flushed by the handle GetCapability lists. */
+	if (!s && (h & 0xff000000U) == TPM2_SAVED_BASE) {
+		s = ftpm_find_session(st, h - TPM2_SAVED_BASE + TPM2_POLICY_BASE);
+		if (s && !s->saved)
+			s = NULL;
+	}
 	if (obj)
 		ftpm_zero(obj, sizeof(*obj));
 	else if (s)

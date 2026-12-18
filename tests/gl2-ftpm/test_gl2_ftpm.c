@@ -164,12 +164,47 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 	}
 }
 
+static uint32_t policy_pcr(struct gl2_ftpm_mailbox *mb, uint32_t h)
+{
+	/* SHA-256 bank, PCRs 0 and 10, no caller digest. */
+	uint8_t cmd[26] = { 0x80, 1, 0, 0, 0, 26, 0, 0, 1, 0x7f, 0, 0, 0, 0,
+			    0, 0, 0, 0, 0, 1, 0, 11, 3, 1, 4, 0 };
+
+	ftpm_put_be32(cmd + 10, h);
+	return submit_tpm2(mb, cmd, sizeof(cmd), NULL, NULL);
+}
+
+/* Is want among the handles GetCapability(HANDLES) lists from prop? */
+static int cap_lists(struct gl2_ftpm_mailbox *mb, uint32_t prop, uint32_t want)
+{
+	uint8_t cmd[22] = { 0x80, 1, 0, 0, 0, 22, 0, 0, 1, 0x7a, 0, 0, 0, 1 };
+
+	ftpm_put_be32(cmd + 14, prop);
+	ftpm_put_be32(cmd + 18, 8);
+	assert(!submit_tpm2(mb, cmd, sizeof(cmd), NULL, NULL));
+	uint32_t n = ftpm_get_be32(mb->resp_buf + 15);
+	assert(n <= GL2_FTPM_MAX_SESSIONS);
+	for (uint32_t i = 0; i < n; i++)
+		if (ftpm_get_be32(mb->resp_buf + 19 + 4 * i) == want)
+			return 1;
+	return 0;
+}
+
 static void test_stale_session(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 			       struct gl2_ftpm_mailbox *mb, uint32_t h, uint8_t unseal[27])
 {
 	uint8_t load[60] = { 0x80, 1, 0, 0, 0, 60, 0, 0, 1, 0x61 };
+	uint32_t saved_h = h - TPM2_POLICY_BASE + TPM2_SAVED_BASE;
+
+	/* Loaded sessions list under 0x02 by policy handle, saved ones under 0x03. */
+	assert(cap_lists(mb, TPM2_SAVED_BASE, h));
+	assert(!cap_lists(mb, TPM2_POLICY_BASE, saved_h));
+	assert(handle_op(mb, TPM2_CC_FLUSH_CONTEXT, saved_h) == TPM2_RC_HANDLE);
 	assert(!handle_op(mb, TPM2_CC_CONTEXT_SAVE, h));
 	memcpy(load + 10, mb->resp_buf + 10, 50);
+	assert(!cap_lists(mb, TPM2_SAVED_BASE, h));
+	assert(cap_lists(mb, TPM2_POLICY_BASE, saved_h));
+	assert(!cap_lists(mb, saved_h + 0x01000001U, saved_h));
 	assert(submit_tpm2(mb, unseal, 27, NULL, NULL) == TPM2_RC_POLICY_FAIL);
 	load[59] ^= 1;
 	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_INTEGRITY);
@@ -186,7 +221,7 @@ static void test_stale_session(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_vie
 	ro->pcr_gen = gen;
 	assert(!handle_op(mb, TPM2_CC_CONTEXT_SAVE, h));
 	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_INTEGRITY);
-	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, h));
+	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, saved_h));
 	assert(submit_tpm2(mb, load, 60, NULL, NULL) == TPM2_RC_HANDLE);
 }
 
@@ -544,6 +579,47 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
 	assert(ftpm_get_be16(mb->resp_buf + 14) == secret_len);
 	assert(memcmp(mb->resp_buf + 16, secret_str, secret_len) == 0);
+
+	/* A continued session keeps its handle but not its authorization. */
+	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_POLICY_FAIL);
+	assert(ftpm_is_all_zero(st->sessions[pol_sh - TPM2_POLICY_BASE].digest, 32));
+	assert(!policy_pcr(mb, pol_sh));
+	/* The digest follows the specification's PolicyPCR update from zero. */
+	{
+		struct ftpm_sha256_ctx c;
+		uint8_t pcrs[32], want[32], zero[32] = { 0 };
+		static const uint8_t tail[] = { 0, 0, 1, 0x7f, 0, 0, 0, 1, 0, 11, 3, 1, 4, 0 };
+
+		ftpm_sha256_init(&c);
+		ftpm_sha256_update(&c, st->pcrs[0], 32);
+		ftpm_sha256_update(&c, st->pcrs[10], 32);
+		ftpm_sha256_final(&c, pcrs);
+		ftpm_sha256_init(&c);
+		ftpm_sha256_update(&c, zero, 32);
+		ftpm_sha256_update(&c, tail, sizeof(tail));
+		ftpm_sha256_update(&c, pcrs, 32);
+		ftpm_sha256_final(&c, want);
+		assert(!memcmp(st->sessions[pol_sh - TPM2_POLICY_BASE].digest, want, 32));
+	}
+	assert(!submit_tpm2(mb, cmd, p, NULL, NULL));
+	assert(!memcmp(mb->resp_buf + 16, secret_str, secret_len));
+	assert(!policy_pcr(mb, pol_sh));
+
+	/* Sign refuses a storage primary and a sealed object. */
+	{
+		uint8_t sign[71] = { 0x80, 2, 0, 0, 0, 71, 0, 0, 1, 0x5d };
+
+		ftpm_put_be32(sign + 14, 9);
+		ftpm_put_be32(sign + 18, TPM2_RS_PW);
+		ftpm_put_be16(sign + 27, 32);
+		ftpm_put_be16(sign + 61, TPM2_ALG_NULL);
+		ftpm_put_be16(sign + 63, 0x8024);
+		ftpm_put_be32(sign + 65, TPM2_RH_NULL);
+		ftpm_put_be32(sign + 10, srk_h);
+		assert(submit_tpm2(mb, sign, sizeof(sign), NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(sign + 10, kh_h);
+		assert(submit_tpm2(mb, sign, sizeof(sign), NULL, NULL) == TPM2_RC_HANDLE);
+	}
 
 	test_stale_session(st, ro, mb, pol_sh, cmd);
 
