@@ -40,6 +40,7 @@ int pmgr_adt_power_enable_traced(const char *path);
 struct pmgr_saved_mode {
     uintptr_t addr;
     u8 target;
+    bool auto_enable;
 };
 
 struct pmgr_saved_modes {
@@ -48,6 +49,7 @@ struct pmgr_saved_modes {
 };
 
 int pmgr_adt_power_enable_traced_saved(const char *path, struct pmgr_saved_modes *saved);
+int pmgr_psreg_power_enable_saved(uintptr_t psreg_addr, struct pmgr_saved_modes *saved);
 void pmgr_restore_modes(struct pmgr_saved_modes *saved);
 int pmgr_adt_power_enable_index(const char *path, u32 index);
 int pmgr_adt_power_disable_index(const char *path, u32 index);
