@@ -2708,7 +2708,7 @@ gl2_dma_adopt_merge_defer_leaves_locked(struct gl2_pt_state *pt, uint32_t cnt,
 					      GL2_DMA_MMIO_S_UNMEDIATED);
 			r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_FAULT;
 			pt->dma.mmio_probe_flags[i] &=
-				(uint8_t)~GL2_DMA_PROBE_F_REPROBE_PROMOTED;
+				(uint8_t)~GL2_DMA_PROBE_F_ADOPT_PROMOTED;
 			__atomic_store_n(&pt->dma.mmio_version[i], 0U, __ATOMIC_RELEASE);
 		}
 	}
@@ -2756,7 +2756,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 			orig_state[i] = r->state;
 			orig_reason[i] = r->reason;
 			orig_pflags[i] = pt->dma.mmio_probe_flags[i];
-			pt->dma.mmio_probe_flags[i] |= (uint8_t)GL2_DMA_PROBE_F_REPROBE_RAN;
+			pt->dma.mmio_probe_flags[i] |= (uint8_t)GL2_DMA_PROBE_F_ADOPT_RAN;
 			if (pt->dma.mmio_probe_flags[i] & GL2_DMA_PROBE_F_USB_RETAINED) {
 				r->state = (uint16_t)((r->state & ~GL2_DMA_MMIO_S_DEFER_USB) |
 						      GL2_DMA_MMIO_S_UNMEDIATED);
@@ -2881,8 +2881,8 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 								GL2_DMA_MMIO_S_DEFER_USB));
 					r->reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED;
 					pt->dma.mmio_probe_flags[i] |=
-						(uint8_t)(GL2_DMA_PROBE_F_REPROBE_PROMOTED |
-							  GL2_DMA_PROBE_F_REPROBE_POWERED);
+						(uint8_t)(GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+							  GL2_DMA_PROBE_F_ADOPT_GATED);
 				}
 			}
 			continue;
@@ -2936,10 +2936,10 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 			if (is_defer_usb) {
 				if (saw_tcr)
 					pt->dma.mmio_probe_flags[i] |=
-						(uint8_t)GL2_DMA_PROBE_F_REPROBE_SAW_TCR;
+						(uint8_t)GL2_DMA_PROBE_F_ADOPT_SAW_TCR;
 				if (saw_ttbr)
 					pt->dma.mmio_probe_flags[i] |=
-						(uint8_t)GL2_DMA_PROBE_F_REPROBE_SAW_TTBR;
+						(uint8_t)GL2_DMA_PROBE_F_ADOPT_SAW_TTBR;
 				gl2_dma_rollback_mmio_locked(pt, i);
 				if (mapped_this) {
 					gl2_dma_unmap_mon_mmio_locked(pt, r->mon_va_off, r->size);
@@ -2967,10 +2967,10 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 		if (is_defer_usb) {
 			if (saw_tcr)
 				pt->dma.mmio_probe_flags[i] |=
-					(uint8_t)GL2_DMA_PROBE_F_REPROBE_SAW_TCR;
+					(uint8_t)GL2_DMA_PROBE_F_ADOPT_SAW_TCR;
 			if (saw_ttbr)
 				pt->dma.mmio_probe_flags[i] |=
-					(uint8_t)GL2_DMA_PROBE_F_REPROBE_SAW_TTBR;
+					(uint8_t)GL2_DMA_PROBE_F_ADOPT_SAW_TTBR;
 			if (gl2_pt_scan_pt_for_mmio_alias(pt, 0U, r->pa_base, r->size)) {
 				if (mapped_this) {
 					gl2_dma_unmap_mon_mmio_locked(pt, r->mon_va_off, r->size);
@@ -2992,7 +2992,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 			r->reason = (uint8_t)((saw_tcr || saw_ttbr) ?
 					      GL2_DMA_INV_REASON_MEDIATED_QUIESCED :
 					      GL2_DMA_INV_REASON_MEDIATED);
-			pt->dma.mmio_probe_flags[i] |= (uint8_t)GL2_DMA_PROBE_F_REPROBE_PROMOTED;
+			pt->dma.mmio_probe_flags[i] |= (uint8_t)GL2_DMA_PROBE_F_ADOPT_PROMOTED;
 			continue;
 		}
 		r->state |= GL2_DMA_MMIO_S_ADOPTED;
