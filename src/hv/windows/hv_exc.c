@@ -2607,30 +2607,14 @@ static void hv_exc_exit(struct exc_info *ctx)
 }
 
 /*
- * Perform a guest WFI at EL2.  See the HCR_EL2.TWI comment in hv_init() for why
- * this CPU cannot be trusted to run the instruction itself: it can return with
- * the general-purpose register file cleared, and the guest keeps live values in
- * it across the wait.  Here the whole guest register set is already in the
- * exception frame and _hv_return reloads it, so the loss cannot reach EL1.
+ * The guest has nothing to run on this CPU: wait at EL2 for a physical wakeup, bounded by
+ * hv_arm_wfi_wake().  Shared by a trapped guest WFI and a PSCI CPU_SUSPEND (hv_psci.c), which
+ * both reach it from the unlocked fast path in hv_exc_sync() with the whole guest register set
+ * in the exception frame.
  */
-static bool hv_handle_wfx(struct exc_info *ctx)
+void hv_guest_idle_wait(void)
 {
-    /* ISS[1:0] "TI": 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET. */
-    if (FIELD_GET(ESR_ISS, ctx->esr) & 1) {
-        /*
-         * Only T8152 sets HCR_EL2.TWE (see hv_init()).  WFE and WFET may complete at any
-         * time (Arm ARM, wait for event), so finish it at once without sleeping: the guest
-         * loops and re-checks.  Elsewhere TWE is clear and this is never reached.
-         */
-        return chip_id == T8152;
-    }
-
-    wfi_trap_count[smp_id()]++;
     hv_el2_cause(HV_EL2_WFI);
-    if (!wfi_trap_logged) {
-        wfi_trap_logged = true;
-        printf("HV: first guest WFI held at EL2 on CPU %u, guest pc 0x%lx\n", smp_id(), ctx->elr);
-    }
 
     /*
      * Service the MTP IOP's mailbox here: still off the big hypervisor lock,
@@ -2654,7 +2638,7 @@ static bool hv_handle_wfx(struct exc_info *ctx)
     /* I1: the T8152 MTP keyboard, the same way (1 ms floor, one servicer, no SPI driven here). */
     hv_input_idle_poll();
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
-        return true;
+        return;
     if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF))) {
         /*
          * Bound the wait.  A virtual interrupt does not end a WFI executed at
@@ -2685,6 +2669,33 @@ static bool hv_handle_wfx(struct exc_info *ctx)
             hv_nv2_child_sync_tick();
         cpu_wfi_stateless();
     }
+}
+
+/*
+ * Perform a guest WFI at EL2.  See the HCR_EL2.TWI comment in hv_init() for why
+ * this CPU cannot be trusted to run the instruction itself: it can return with
+ * the general-purpose register file cleared, and the guest keeps live values in
+ * it across the wait.  Here the whole guest register set is already in the
+ * exception frame and _hv_return reloads it, so the loss cannot reach EL1.
+ */
+static bool hv_handle_wfx(struct exc_info *ctx)
+{
+    /* ISS[1:0] "TI": 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET. */
+    if (FIELD_GET(ESR_ISS, ctx->esr) & 1) {
+        /*
+         * Only T8152 sets HCR_EL2.TWE (see hv_init()).  WFE and WFET may complete at any
+         * time (Arm ARM, wait for event), so finish it at once without sleeping: the guest
+         * loops and re-checks.  Elsewhere TWE is clear and this is never reached.
+         */
+        return chip_id == T8152;
+    }
+
+    wfi_trap_count[smp_id()]++;
+    if (!wfi_trap_logged) {
+        wfi_trap_logged = true;
+        printf("HV: first guest WFI held at EL2 on CPU %u, guest pc 0x%lx\n", smp_id(), ctx->elr);
+    }
+    hv_guest_idle_wait();
 
     /*
      * Deliberately no hv_wdt_pet() here.  The watchdog timestamp is global, so

@@ -77,6 +77,15 @@ extern u64 vuart_tx_overruns;
  */
 #define HV_WFI_WAKE_RATE 250
 
+/*
+ * The same bound while the guest is in a Modern Standby epoch (HV_STANDBY_CTL_ENTER).  Only
+ * advertised where a guest timer or device interrupt is a physical FIQ/IRQ that ends the EL2 wait
+ * by itself (hv_standby_wake_supported()), so this wake paces only the idle-path polling: the MTP
+ * mailbox and keyboard (hv_windows_mtp_poll(), hv_input_idle_poll()) and the shadow FB band.  At
+ * 25 Hz a key or touchpad event still reaches the guest within 40 ms.
+ */
+#define HV_STANDBY_WFI_WAKE_RATE 25
+
 DECLARE_SPINLOCK(bhl);
 
 void hv_enter_guest(u64 x0, u64 x1, u64 x2, u64 x3, void *entry);
@@ -86,7 +95,9 @@ extern char _hv_vectors_start[0];
 
 u64 hv_tick_interval;
 u64 hv_secondary_tick_interval;
-u64 hv_wfi_wake_interval;
+u64 hv_wfi_wake_interval; /* written by hv_standby_ctl() at run time; read it atomically */
+static u32 hv_standby_active;
+static u32 hv_standby_entries;
 
 /* A WFI wake uses CNTHP too, but must not reset or impersonate its periodic deadline. */
 static struct hv_tick_deadline hv_periodic_deadlines[MAX_CPUS];
@@ -1643,6 +1654,23 @@ static void hv_windows_standalone_prepare_restart(void)
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
+
+/*
+ * Sleep contract with Mu (T8142).  HV_WINDOWS_PSCI_SUSPEND_PROPERTY is always published: this aura
+ * answers PSCI CPU_SUSPEND (hv_psci_suspend_cpu()), so firmware may describe _LPI states that use
+ * it.  HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=1: Mu then sets the FADT
+ * LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern Standby.  Without it Windows has no
+ * sleep state, as before.
+ */
+#define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"
+#define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"
+
+static bool hv_windows_s0ix_requested;
+
+void hv_windows_set_s0ix(bool on)
+{
+    hv_windows_s0ix_requested = on;
+}
 #define HV_J313_GPU_REGION_COUNT            7
 #define HV_J313_GPU_TEXT_SIZE               0x50000ULL
 #define HV_J313_GPU_DATA_SIZE               0x9C000ULL
@@ -1959,6 +1987,18 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
             printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+        }
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_PSCI_SUSPEND_PROPERTY);
+        if (hv_windows_s0ix_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_S0IX_PROPERTY, &one, sizeof(one)))
+                printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
     } else if (chip_id == T8152) {
         u32 one = 1;
@@ -3036,13 +3076,15 @@ void hv_set_elr(u64 val)
  */
 void hv_arm_wfi_wake(void)
 {
+    u64 wake = __atomic_load_n(&hv_wfi_wake_interval, __ATOMIC_RELAXED);
+
     if (hv_host_timer_uses_cnthp()) {
         int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
         u64 interval = smp_id() == primary ? hv_tick_interval : hv_secondary_tick_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
-        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, hv_wfi_wake_interval));
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, wake));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
         /* Never postpone an earlier armed host tick (e.g. T8152's 5 kHz scanout tick
@@ -3052,11 +3094,53 @@ void hv_arm_wfi_wake(void)
          * took short WFIs (< 1 ms), dropping guest vblank/scanout delivery to ~0.5 FPS. */
         u64 ctl = mrs(CNTP_CTL_EL0);
         s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
-        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)hv_wfi_wake_interval) {
-            hv_host_timer_write_tval(hv_wfi_wake_interval);
+        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)wake) {
+            hv_host_timer_write_tval(wake);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     }
+}
+
+/*
+ * The guest's Modern Standby epoch.  Offered only where guest timers are the real EL02 timers and
+ * cross-CPU kicks are Fast IPIs: there the WFI wake delivers no timer or IPI, it only paces the
+ * idle-path polling.  The polling-IPI carrier (no Fast IPI, hv_kick_cpu()) and nested EL2 depend
+ * on the full rate and never advertise it.
+ */
+bool hv_standby_wake_supported(void)
+{
+    return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
+           !hv_windows_nested_el2_enabled();
+}
+
+/* HV_STANDBY_CTL_*: see hv.h.  Reached from hv_handle_aura_call() on the unlocked fast path. */
+u64 hv_standby_ctl(u64 op)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    if (op == HV_STANDBY_CTL_QUERY)
+        return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
+               ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
+    if (op == HV_STANDBY_CTL_ENTER) {
+        if (!hv_standby_wake_supported())
+            return 0;
+        if (__atomic_exchange_n(&hv_standby_active, 1, __ATOMIC_ACQ_REL) == 0) {
+            __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_STANDBY_WFI_WAKE_RATE,
+                             __ATOMIC_RELAXED);
+            printf("HV: standby epoch entered (guest WFI wake %u Hz)\n", HV_STANDBY_WFI_WAKE_RATE);
+        }
+        return 1;
+    }
+    if (op == HV_STANDBY_CTL_EXIT) {
+        /* Never refused, so the full rate always comes back. */
+        if (__atomic_exchange_n(&hv_standby_active, 0, __ATOMIC_ACQ_REL) != 0) {
+            __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_WFI_WAKE_RATE, __ATOMIC_RELAXED);
+            printf("HV: standby epoch left (guest WFI wake %u Hz)\n", HV_WFI_WAKE_RATE);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 void hv_arm_tick(bool secondary)

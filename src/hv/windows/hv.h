@@ -28,6 +28,8 @@ void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size);
 bool hv_standalone_mu_active(void);
+/* winsleep=1 (payload.c): offer Modern Standby to a T8142 standalone Mu guest; see hv.c. */
+void hv_windows_set_s0ix(bool on);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 /* The SoC has no architectural PMUv3 bank: EL1 accesses UNDEF (T8142, T8152). */
@@ -265,6 +267,10 @@ int hv_tick_owner(void);
 u64 hv_host_counter(void);
 void hv_arm_tick(bool secondary);
 void hv_arm_wfi_wake(void);
+/* A guest WFI or CPU_SUSPEND: wait at EL2 on the unlocked fast path (hv_exc.c). */
+void hv_guest_idle_wait(void);
+bool hv_standby_wake_supported(void);
+u64 hv_standby_ctl(u64 op);
 
 /*
  * Scanlines converted per call from the guest's BGRA shadow into the panel's
@@ -307,6 +313,18 @@ void hv_arm_wfi_wake(void);
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
+#define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
+
+/*
+ * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
+ * a guest WFI held at EL2 is bounded at HV_STANDBY_WFI_WAKE_RATE instead of HV_WFI_WAKE_RATE
+ * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); QUERY
+ * returns the state in bit 0 and the number of entries in bits 32..63.
+ */
+#define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
+#define HV_STANDBY_CTL_QUERY        0ULL
+#define HV_STANDBY_CTL_ENTER        1ULL
+#define HV_STANDBY_CTL_EXIT         2ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */

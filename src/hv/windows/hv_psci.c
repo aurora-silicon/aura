@@ -30,6 +30,7 @@
 #include "guest_diag.h"
 #include "hv_platform.h"
 #include "hv_psci.h"
+#include "hv_psci_suspend.h"
 #include "malloc.h"
 #include "memory.h"
 #include "pcie.h"
@@ -41,6 +42,9 @@
 #include "uartproxy.h"
 #include "usb.h"
 #include "utils.h"
+
+_Static_assert(HV_PSCI_CPU_SUSPEND_SMC32 == PSCI_SUSPEND_CPU_ARM32_FUNCTION_ID, "CPU_SUSPEND ID");
+_Static_assert(HV_PSCI_CPU_SUSPEND_SMC64 == PSCI_SUSPEND_CPU_ARM64_FUNCTION_ID, "CPU_SUSPEND ID");
 
 //
 // PSCI variables.
@@ -309,8 +313,10 @@ void hv_psci_init(void)
 
     /* Public Windows bring-up exposes only implemented virtual CPU services.
      * CPU_OFF parks the core (hv_psci_turn_off_cpu()); nothing is powered
-     * off.  CPU_SUSPEND and memory protection are not implemented. */
+     * off.  CPU_SUSPEND is a guest idle wait (hv_psci_suspend_cpu()); memory
+     * protection is not implemented. */
     psci_capabilities = PSCI_GENERIC_CAPABILITY | define_psci_cap(PSCI_CPU_ON_ARM64_FUNCTION_ID) |
+                        define_psci_cap(PSCI_SUSPEND_CPU_ARM64_FUNCTION_ID) |
                         define_psci_cap(PSCI_CPU_OFF_FUNCTION_ID) |
                         define_psci_cap(PSCI_SYSTEM_POWEROFF_FUNCTION_ID) |
                         define_psci_cap(PSCI_SYSTEM_RESET_FUNCTION_ID);
@@ -1351,13 +1357,19 @@ exit_suspend:
  * - context - CPU context.
  *
  * Note that "context" is only valid if the desired state is power down, per ARM document DEN0022
+ *
+ * No state powers anything down (see hv_psci_suspend.h): a valid request waits like a trapped
+ * guest WFI and returns SUCCESS with the caller's registers intact, so the re-entry address and
+ * context are never used.  Reached on the unlocked fast path from hv_handle_smc().
  */
 int hv_psci_suspend_cpu(uint64_t power_state, uint64_t cpu_reentry_addr, uint64_t context)
 {
-    UNUSED(power_state);
     UNUSED(cpu_reentry_addr);
     UNUSED(context);
-    return PSCI_STATUS_NOT_SUPPORTED;
+    if (hv_psci_suspend_check(power_state) != 0)
+        return PSCI_STATUS_INVALID_PARAMETERS;
+    hv_guest_idle_wait();
+    return PSCI_STATUS_SUCCESS;
 }
 
 /*
@@ -1378,6 +1390,10 @@ int hv_psci_features(unsigned int function_id)
 {
     /* Exact IDs avoid accepting unrelated SMCs that share their low 5 bits. */
     switch (function_id) {
+        case PSCI_SUSPEND_CPU_ARM32_FUNCTION_ID:
+        case PSCI_SUSPEND_CPU_ARM64_FUNCTION_ID:
+            /* Original power_state format, platform-coordinated mode only. */
+            return HV_PSCI_SUSPEND_FEATURES;
         case PSCI_GET_VERSION_FUNCTION_ID:
         case PSCI_CPU_ON_ARM32_FUNCTION_ID:
         case PSCI_CPU_ON_ARM64_FUNCTION_ID:
@@ -1446,6 +1462,10 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
             break;
         case PSCI_FEATURES_FUNCTION_ID:
             result = hv_psci_features(a1);
+            break;
+        case PSCI_SUSPEND_CPU_ARM32_FUNCTION_ID:
+        case PSCI_SUSPEND_CPU_ARM64_FUNCTION_ID:
+            result = hv_psci_suspend_cpu(a1, a2, a3);
             break;
         case PSCI_CPU_ON_ARM32_FUNCTION_ID:
         case PSCI_CPU_ON_ARM64_FUNCTION_ID:

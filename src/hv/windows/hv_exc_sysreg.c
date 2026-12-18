@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_exc_internal.h"
+#include "hv_psci_suspend.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -1404,6 +1405,10 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
     }
+    if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
+        ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
+        return true;
+    }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {
         if (ctx->regs[1] == HV_DEEP_WFI_ENTER &&
             (chip_id == T6031 ||
@@ -1555,7 +1560,9 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
 bool hv_handle_smc(struct exc_info *ctx) {
     if (hv_handle_aura_call(ctx))
         return true;
-    printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
+    /* CPU_SUSPEND is the guest's idle path: logging each call would flood the console. */
+    if (!hv_psci_is_cpu_suspend(ctx->regs[0]))
+        printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
     bool handled_smc = hv_handle_psci_smc(ctx);
     return handled_smc;
 }
