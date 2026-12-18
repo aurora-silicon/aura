@@ -45,20 +45,20 @@ runtime operation to downgrade `GL2_PT_MODE_FULL` to `GL2_PT_MODE_REGS` or
 
 ### Shared layout and future TPM revisions
 
-The fTPM v1 layout stays fixed across off, fallback, register and full modes.
-Both blobs use the same 336 KiB reservation and stack geometry. Offsets below
+The fTPM v2 layout stays fixed across off, fallback, register and full modes.
+Both blobs use the same 464 KiB reservation and stack geometry. Offsets below
 are relative to the base of that reservation. The end is exclusive.
 
 | Range | Owner and use |
 | --- | --- |
-| `0x00000–0x10000` | One resident image, selected at boot |
-| `0x10000–0x12800` | Private fTPM state, including command scratch |
-| `0x12800–0x20000` | Private page-table monitor state |
-| `0x20000–0x24000` | Read-only fTPM view and event log |
-| `0x24000–0x28000` | Monitor diagnostics and reset milestones |
-| `0x28000–0x30000` | 128-byte crash record followed by reserved space |
-| `0x30000–0x34000` | Shared fTPM mailbox |
-| `0x34000–0x54000` | 32 private CPU stacks of 4 KiB each |
+| `0x00000–0x20000` | One resident image, selected at boot |
+| `0x20000–0x22800` | Private fTPM state, including command scratch |
+| `0x22800–0x40000` | Private page-table monitor state |
+| `0x40000–0x44000` | Read-only fTPM view and event log |
+| `0x44000–0x48000` | Monitor diagnostics and reset milestones |
+| `0x48000–0x50000` | 128-byte crash record followed by reserved space |
+| `0x50000–0x54000` | Shared fTPM mailbox |
+| `0x54000–0x74000` | 32 private CPU stacks of 4 KiB each |
 
 The auxiliary frame table and monitor translation tables stay in their own
 reservation. The Linux driver and assembly entry points depend on this layout
@@ -108,9 +108,9 @@ the mailbox, signature verification and log replay.
 
 ### Bring-up lifecycle (`GL2_PT_MODE_REGS`)
 
-1. **Discovery:** Read `/firmware/gl2-ptmon` (`compatible = "aurora,gl2-ptmon-v1"`,
+1. **Discovery:** Read `/firmware/gl2-ptmon` (`compatible = "aurora,gl2-ptmon-v2"`,
    `memory-region-names = "monitor", "mon-ttbr0"`, `aurora,mode = "regs"`).
-   Map the 336 KiB `monitor` carveout into the kernel's upper-half VA window
+   Map the 464 KiB `monitor` carveout into the kernel's upper-half VA window
    with the standard SPRR slots (`CODE` G:RX N:--, `STATE` G:RW N:--,
    `RO_VIEW` G:RW N:RO, `MAILBOX` G:RW N:RW, `STACKS` G:RW N:--).
 2. **Per-CPU setup on boot CPU (before arming):** Program `SPRR_UMASK0`
@@ -202,7 +202,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 ### Direct read-only diagnostics, liveness breadcrumbs, and crash record (`RO_VIEW`)
 
 In addition to `GET_STATS` (`0x011C`) and `GET_LAST_ERR` (`0x011D`), the monitor
-publishes two structures inside the `RO_VIEW` carveout (`carveout_base + 0x20000`,
+publishes two structures inside the `RO_VIEW` carveout (`carveout_base + 0x40000`,
 SPRR slot 8 `G:RW, N:RO`) that the kernel can read directly at native memory
 speed without making `genter` calls:
 
@@ -344,8 +344,8 @@ and installed the GL2 exception vectors.
     prologue or epilogue outside `GL2_FRAME_LIVE`.
 * **Frozen monitor upper-half window:**
   * At activation (`GL2_PT_OP_ADOPT`), the monitor verifies that every 16 KiB
-    page of its own running upper-half window `[code_base, code_base + 0x54000)`
-    translates at L3 to `[carveout_pa, carveout_pa + 0x54000)` with the exact
+    page of its own running upper-half window `[code_base, code_base + 0x74000)`
+    translates at L3 to `[carveout_pa, carveout_pa + 0x74000)` with the exact
     required SPRR permissions (`CODE`: `G:RX N:--`; `STATE`: `G:RW N:--`;
     `RO_VIEW`: `G:RW N:RO`; `MAILBOX`: `G:RW N:RW`; `STACKS`: `G:RW N:--`).
   * It then permanently freezes every L3 table page mapping that window
@@ -864,9 +864,9 @@ check** (no chip-name table):
   | 128 GiB | 8,388,608 | 64 MiB | 64–96 KiB (4–6 pages) |
 
 * **Monitor-owned regions (`GL2_PT_FRAME_MONITOR` at boot):**
-  * Monitor carveout `CODE` (`0x00000..0x10000`), `STATE` (`0x10000..0x20000`),
-    `RO_VIEW` (`0x20000..0x30000`), and `STACKS` (`0x34000..0x54000`). The
-    16 KiB fTPM `MAILBOX` (`0x30000..0x34000`) stays `ORDINARY` so the fTPM
+  * Monitor carveout `CODE` (`0x00000..0x20000`), `STATE` (`0x20000..0x40000`),
+    `RO_VIEW` (`0x40000..0x50000`), and `STACKS` (`0x54000..0x74000`). The
+    16 KiB fTPM `MAILBOX` (`0x50000..0x54000`) stays `ORDINARY` so the fTPM
     driver can write commands while the monitor's upper-half frozen window
     enforces its exact mapping.
   * The frame table and `mon_ttbr0` page-table pages.
@@ -1964,7 +1964,7 @@ To prepare for full DMA isolation without renumbering the ABI:
 Properties describe what the monitor provides — never a SoC or machine model.
 
 ### 7.1 Reserved memory regions (`/reserved-memory`, all `no-map`)
-1. `monitor`: fixed 336 KiB region (`CODE`, `STATE`, `RO_VIEW`, `MAILBOX`, `STACKS`).
+1. `monitor`: fixed 464 KiB region (`CODE`, `STATE`, `RO_VIEW`, `MAILBOX`, `STACKS`).
 2. In `FULL` mode (`aura-ptmon=on`): `frame-table`: dynamically sized
    `ALIGN_UP((ram_size / granule_size) * 8, granule_size)` pure-data region
    outside the CTXR executable window, plus the small monitor-owned `TTBR0`
@@ -1973,7 +1973,7 @@ Properties describe what the monitor provides — never a SoC or machine model.
    `TTBR0` table pages (`~48–64 KiB`; no frame table is allocated).
 
 ### 7.2 Service node (`/firmware/gl2-ptmon`)
-* `compatible = "aurora,gl2-ptmon-v1"`
+* `compatible = "aurora,gl2-ptmon-v2"`
 * `aurora,mode = "regs"` *(bring-up only, NO security guarantee)* or `"full"`
 * `memory-region = <&gl2_monitor>, <&gl2_ptmon_ft>` *(or `<&gl2_monitor>, <&gl2_ptmon_ttbr0>` in `regs` mode)*
 * `memory-region-names = "monitor", "frame-table"` *(or `"monitor", "mon-ttbr0"` in `regs` mode)*
@@ -1991,7 +1991,7 @@ firmware (such as U-Boot) running before the OS enables SPRR/GXF.
 
 * **Discovery:** Read the single-cell `u32` property
   `aurora,gl2-ftpm-preos-entry` (value `<0x600>`) on the `/aura-gl2-ftpm` node
-  (`compatible = "aurora,gl2-ftpm-v1"`). `GL2_FTPM_ABI_VERSION` remains `1`.
+  (`compatible = "aurora,gl2-ftpm-v2"`). `GL2_FTPM_ABI_VERSION` remains `1`.
   Older ABI v1 blobs omit this property and leave offset `0x0600` as zero
   padding; firmware must not branch to `0x0600` unless the property is present.
 * **Signature:** `int64_t fn(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2)`

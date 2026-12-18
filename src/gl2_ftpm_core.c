@@ -3,9 +3,9 @@
  * Self-contained, freestanding, position-independent GL2 resident fTPM monitor.
  * Runs exclusively in Apple Silicon Guarded Level 2 (GL2) inside SPRR slot 0
  * (G:RX, N:--), accessing:
- *   - STATE   at base + 0x10000 (SPRR slot 1: G:RW, N:--)
- *   - RO_VIEW at base + 0x20000 (SPRR slot 8: G:RW, N:RO)
- *   - MAILBOX at base + 0x30000 (SPRR slot 3: G:RW, N:RW)
+ *   - STATE   at base + 0x20000 (SPRR slot 1: G:RW, N:--)
+ *   - RO_VIEW at base + 0x40000 (SPRR slot 8: G:RW, N:RO)
+ *   - MAILBOX at base + 0x50000 (SPRR slot 3: G:RW, N:RW)
  */
 
 #include <stddef.h>
@@ -18,7 +18,7 @@
 #include "gl2_pt_insn_scan.h"
 
 _Static_assert(GL2_PT_STATE_SUBOFF + sizeof(struct gl2_pt_state) <= GL2_FTPM_STATE_SIZE,
-	       "gl2_pt_state exceeds 64 KiB STATE region");
+	       "gl2_pt_state exceeds 128 KiB STATE region");
 _Static_assert(sizeof(struct gl2_ftpm_ro_view) <= GL2_PT_DIAG_RO_OFF,
 	       "gl2_ftpm_ro_view overlaps GL2_PT_DIAG_RO_OFF");
 _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_FTPM_RO_SIZE,

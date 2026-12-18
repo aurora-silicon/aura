@@ -134,7 +134,7 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 		cpu_to_fdt32(GL2_FTPM_ENTRY_OFF),
 	};
 
-	if (fdt_setprop_string(scratch, pnode, "compatible", "aurora,gl2-ptmon-v1") ||
+	if (fdt_setprop_string(scratch, pnode, "compatible", "aurora,gl2-ptmon-v2") ||
 	    fdt_setprop_string(scratch, pnode, "aurora,mode", regs_only ? "regs" : "full") ||
 	    fdt_setprop(scratch, pnode, "memory-region", mem_regs, sizeof(mem_regs)) ||
 	    fdt_setprop(scratch, pnode, "memory-region-names",

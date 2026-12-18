@@ -30,7 +30,7 @@ SECTIONS {
 	ASSERT(SIZEOF(.bss)  == 0, "gl2_ftpm blob must not have .bss")
 	ASSERT(SIZEOF(.got)  == 0, "gl2_ftpm blob must not have .got")
 	ASSERT(SIZEOF(.rela) == 0, "gl2_ftpm blob must not have relocations")
-	ASSERT(_gl2_ftpm_blob_end <= 0x10000, "gl2_ftpm blob exceeds 64 KiB CODE slot")
+	ASSERT(_gl2_ftpm_blob_end <= 0x20000, "gl2_ftpm blob exceeds 128 KiB CODE slot")
 
 	/DISCARD/ : {
 		*(.comment)

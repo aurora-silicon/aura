@@ -381,10 +381,10 @@ static void *alloc_page_aligned(size_t size)
 
 /*
  * Standard test memory reservation inside synthetic RAM:
- *   PFN 0..20  : 336 KiB monitor carveout (CODE 0..3, STATE 4..7, RO_VIEW 8..11,
- *                MAILBOX 12 [ORDINARY], STACKS 13..20)
- *   PFN 21..23 : frame table (48 KiB = 3 pages)
- *   PFN 24..27 : monitor-owned TTBR0 table pages (4 pages)
+ *   PFN 0..28  : 464 KiB monitor carveout (CODE 0..7, STATE 8..15, RO_VIEW 16..19,
+ *                MAILBOX 20 [ORDINARY], STACKS 21..28)
+ *   PFN 6100..6102 : frame table (48 KiB = 3 pages)
+ *   PFN 6104..6107 : monitor-owned TTBR0 table pages (4 pages)
  */
 static void make_standard_boot(struct test_env *env, struct gl2_pt_boot_info *boot)
 {
@@ -392,14 +392,14 @@ static void make_standard_boot(struct test_env *env, struct gl2_pt_boot_info *bo
 	boot->ram_base = TEST_RAM_BASE;
 	boot->ram_size = TEST_RAM_SIZE;
 	boot->carveout_pa = pfn_pa(0);
-	boot->carveout_size = GL2_MON_WIN_TOTAL_SIZE; /* 21 pages: PFN 0..20 */
-	boot->frame_table_pa = pfn_pa(21);
-	boot->frame_table_size = gl2_pt_frame_table_bytes(TEST_RAM_SIZE); /* 3 pages: 21..23 */
+	boot->carveout_size = GL2_MON_WIN_TOTAL_SIZE; /* 29 pages: PFN 0..28 */
+	boot->frame_table_pa = pfn_pa(6100);
+	boot->frame_table_size = gl2_pt_frame_table_bytes(TEST_RAM_SIZE); /* 3 pages: 6100..6102 */
 	boot->frame_count = TEST_RAM_PAGES;
 	boot->user_root_level = 0;
 	boot->kernel_root_level = 0;
-	boot->mon_ttbr0_pa = pfn_pa(24);
-	boot->mon_ttbr0_size = 4ULL << GL2_PT_PAGE_SHIFT; /* PFN 24..27 */
+	boot->mon_ttbr0_pa = pfn_pa(6104);
+	boot->mon_ttbr0_size = 4ULL << GL2_PT_PAGE_SHIFT; /* PFN 6104..6107 */
 	boot->mon_phys_va_base = (uint64_t)(uintptr_t)env->ram;
 	boot->mon_ft_va_base = (uint64_t)(uintptr_t)env->frames;
 	boot->mon_asid = TEST_MON_ASID;
@@ -407,13 +407,13 @@ static void make_standard_boot(struct test_env *env, struct gl2_pt_boot_info *bo
 
 static void mark_standard_monitor_frames(struct test_env *env)
 {
-	/* CODE (0..3), STATE (4..7), RO_VIEW (8..11): MONITOR; MAILBOX (12): ORDINARY; STACKS (13..20): MONITOR */
-	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(0), 12ULL << GL2_PT_PAGE_SHIFT) == GL2_PT_OK);
-	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(13), 8ULL << GL2_PT_PAGE_SHIFT) == GL2_PT_OK);
-	/* Frame table (21..23) + monitor TTBR0 tables (24..27): MONITOR */
-	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(21),
+	/* CODE (0..7), STATE (8..15), RO_VIEW (16..19): MONITOR; MAILBOX (20): ORDINARY; STACKS (21..28): MONITOR */
+	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(0), 20ULL << GL2_PT_PAGE_SHIFT) == GL2_PT_OK);
+	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(21), 8ULL << GL2_PT_PAGE_SHIFT) == GL2_PT_OK);
+	/* Frame table (6100..6102) + monitor TTBR0 tables (6104..6107): MONITOR */
+	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(6100),
 					 gl2_pt_frame_table_bytes(TEST_RAM_SIZE)) == GL2_PT_OK);
-	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(24), 4ULL << GL2_PT_PAGE_SHIFT) == GL2_PT_OK);
+	assert(gl2_pt_mark_monitor_range(&env->pt, pfn_pa(6104), 4ULL << GL2_PT_PAGE_SHIFT) == GL2_PT_OK);
 }
 
 static void env_init_pre_activate(struct test_env *env)
@@ -529,19 +529,19 @@ static void setup_test_vbars(struct test_env *env, uint64_t pfn_kroot, bool reg_
 		assert(gl2_pt_set_guest_vbar(&env->pt, 0, TEST_GUEST_VBAR_VA, 0, 0) == GL2_PT_OK);
 }
 
-/* Populate L3 entries [0..20] with the valid 336 KiB monitor window mapping */
+/* Populate L3 entries [0..28] with the valid 464 KiB monitor window mapping */
 static void map_valid_monitor_window(struct test_env *env, uint64_t pfn_l3, uint32_t base_idx)
 {
 	uint64_t *l3 = pfn_va(env, pfn_l3);
 
-	for (uint32_t i = 0; i < 4; i++)
+	for (uint32_t i = 0; i < 8; i++)
 		l3[base_idx + i] = mk_l3_pte(pfn_pa(i), PTE_SLOT0_GL_RX);          /* CODE */
-	for (uint32_t i = 4; i < 8; i++)
+	for (uint32_t i = 8; i < 16; i++)
 		l3[base_idx + i] = mk_l3_pte(pfn_pa(i), PTE_SLOT1_GL_RW);          /* STATE */
-	for (uint32_t i = 8; i < 12; i++)
+	for (uint32_t i = 16; i < 20; i++)
 		l3[base_idx + i] = mk_l3_pte(pfn_pa(i), PTE_SLOT8_KRO_GLRW);       /* RO_VIEW */
-	l3[base_idx + 12] = mk_l3_pte(pfn_pa(12), PTE_SLOT3_KRW);                  /* MAILBOX */
-	for (uint32_t i = 13; i < 21; i++)
+	l3[base_idx + 20] = mk_l3_pte(pfn_pa(20), PTE_SLOT3_KRW);                  /* MAILBOX */
+	for (uint32_t i = 21; i < 29; i++)
 		l3[base_idx + i] = mk_l3_pte(pfn_pa(i), PTE_SLOT1_GL_RW);          /* STACKS */
 }
 
@@ -618,13 +618,13 @@ static void test_finding1_frozen_window_and_finding3_parking(void)
 	map_valid_monitor_window(&env, pfn_l3_mon, 10);
 
 	/* Tamper STATE permission (N:RW instead of N:--): activation MUST refuse! */
-	pfn_va(&env, pfn_l3_mon)[14] = mk_l3_pte(pfn_pa(4), PTE_SLOT3_KRW);
+	pfn_va(&env, pfn_l3_mon)[18] = mk_l3_pte(pfn_pa(8), PTE_SLOT3_KRW);
 	assert(gl2_pt_activate_and_adopt(&env.pt, 0, pfn_pa(pfn_l0),
 					 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
 					 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
 					 mon_va) == GL2_PT_ERR_ACCES);
 	assert(env.pt.active == 0 && env.frames[pfn_l0] == 0);
-	pfn_va(&env, pfn_l3_mon)[14] = mk_l3_pte(pfn_pa(4), PTE_SLOT1_GL_RW);
+	pfn_va(&env, pfn_l3_mon)[18] = mk_l3_pte(pfn_pa(8), PTE_SLOT1_GL_RW);
 
 	/* Finding 3: Register CPU 0 and CPU 1; activation MUST fail (-EBUSY) while CPU 1 is unparked */
 	gl2_pt_register_cpu(&env.pt, 0);
@@ -1016,9 +1016,9 @@ static void test_core_rules_blocks_batches_and_asid_modes(void)
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 1, sw_leaf, 3) == GL2_PT_OK);
 	assert(pfn_va(&env, pfn_l3)[1] == sw_leaf);
 
-	/* Monitor frames (including mon_ttbr0 tables PFN 24..27) unmappable */
+	/* Monitor frames (including mon_ttbr0 tables PFN 6104..6107) unmappable */
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 2,
-				  mk_l3_pte(pfn_pa(24), PTE_SLOT1_GL_RW), 3) == GL2_PT_ERR_ACCES);
+				  mk_l3_pte(pfn_pa(6104), PTE_SLOT1_GL_RW), 3) == GL2_PT_ERR_ACCES);
 
 	/* L2 32 MiB block: valid all-ORDINARY, rollback if covering MONITOR */
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_l2), 1,
@@ -1317,7 +1317,7 @@ static void test_round3_stage2_and_guest_world_switch(void)
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2_l3), 0,
 				  mk_s2_l3_pte(pfn_pa(4), true, true, false), 3) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2_l3), 0,
-				  mk_s2_l3_pte(pfn_pa(21), true, false, false), 3) == GL2_PT_ERR_ACCES);
+				  mk_s2_l3_pte(pfn_pa(6100), true, false, false), 3) == GL2_PT_ERR_ACCES);
 
 	/* Stage-2 leaf never maps PT, S2_PT, or KERNEL_EXEC writable (S2AP[2] or DBM) */
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2_l3), 1,
@@ -2164,12 +2164,12 @@ static void test_round4_write_range_set_clear_chprot(void)
 				  mk_l2_blk_pte(pfn_pa(2048), PTE_SLOT3_KRW), GL2_PT_L2_BLOCK_SIZE,
 				  mode_set_l2, &aux) == GL2_PT_ERR_INVAL);
 
-	/* SET all-or-nothing rollback: stride hits MONITOR frame (PFN 13 STACKS) at relative index 1 */
-	uint64_t bad_first = mk_l3_pte(pfn_pa(12), PTE_SLOT3_KRW); /* 12=MBOX(ord), 13=STACK(mon), 14=STACK(mon) */
+	/* SET all-or-nothing rollback: stride hits MONITOR frame (PFN 21 STACKS) at relative index 1 */
+	uint64_t bad_first = mk_l3_pte(pfn_pa(20), PTE_SLOT3_KRW); /* 20=MBOX(ord), 21=STACK(mon), 22=STACK(mon) */
 
 	assert(gl2_pt_write_range(&env.pt, 0, pfn_pa(pfn_l3), (3ULL << 32) | 10ULL,
 				  bad_first, GL2_PT_PAGE_SIZE, mode_set_l3, &aux) == GL2_PT_ERR_ACCES);
-	assert(aux == 1 && pfn_va(&env, pfn_l3)[10] == 0 && gl2_fr_ref_cnt(env.frames[12]) == 0);
+	assert(aux == 1 && pfn_va(&env, pfn_l3)[10] == 0 && gl2_fr_ref_cnt(env.frames[20]) == 0);
 
 	/* SET 8 contiguous L3 pages with KRW + DBM + AF */
 	uint64_t first_krw = mk_l3_pte(pfn_pa(pfn_run), PTE_SLOT3_KRW) | GL2_PTE_DBM;
@@ -3072,7 +3072,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 		.ram_base = TEST_RAM_BASE,
 		.ram_size = TEST_RAM_SIZE,
 		.carveout_pa = TEST_RAM_BASE,
-		.carveout_size = 0x54000ULL,
+		.carveout_size = 0x74000ULL,
 		.frame_count = TEST_RAM_PAGES,
 		.mon_ttbr0_pa = TEST_RAM_BASE + 0x200000ULL,
 		.mon_ttbr0_size = need,
@@ -3105,7 +3105,7 @@ static void env_init_regs(struct test_env *env)
 		.ram_base = TEST_RAM_BASE,
 		.ram_size = TEST_RAM_SIZE,
 		.carveout_pa = TEST_RAM_BASE,
-		.carveout_size = 0x54000ULL,
+		.carveout_size = 0x74000ULL,
 		.frame_count = TEST_RAM_PAGES,
 		.mon_ttbr0_pa = TEST_RAM_BASE + 0x200000ULL,
 		.mon_ttbr0_size = need,
@@ -4174,7 +4174,7 @@ static void build_test_handoff_fdt(void *buf, int bufsize, uint64_t mon_pa,
 	snprintf(mon_name, sizeof(mon_name), "aura-gl2-ftpm@%lx", (unsigned long)mon_pa);
 	int mnode = fdt_add_subnode(buf, resv, mon_name);
 	assert(mnode >= 0);
-	fdt64_t mreg[2] = { cpu_to_fdt64(mon_pa), cpu_to_fdt64(0x54000ULL) };
+	fdt64_t mreg[2] = { cpu_to_fdt64(mon_pa), cpu_to_fdt64(0x74000ULL) };
 	assert(fdt_setprop(buf, mnode, "reg", mreg, sizeof(mreg)) == 0);
 	assert(fdt_setprop_empty(buf, mnode, "no-map") == 0);
 
@@ -5418,7 +5418,7 @@ static void test_adopt_kernel_text_promotion_and_rollback(void)
 	env.pt.cpus[0].adopt_root_pa = pfn_pa(pfn_l0);
 	env.pt.cpus[0].adopt_root_level = 0;
 	env.pt.cpus[0].adopt_typed_count = 4;
-	env.pt.cpus[0].adopt_leaves_done = 22; /* 21 monitor window leaves + L3[32] (t0) */
+	env.pt.cpus[0].adopt_leaves_done = 30; /* 29 monitor window leaves + L3[32] (t0) */
 	env.pt.cpus[0].adopt_in_progress = 1;
 	gl2_pt_abort_cleanup(&env.pt, 0);
 	assert(env.frames[pfn_t0] == 0ULL);

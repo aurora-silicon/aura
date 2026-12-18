@@ -139,12 +139,12 @@
 #define GL2_PT_OFF_HOST_HCR_EL2		0x78U
 #define GL2_PT_OFF_HOST_VBAR_EL1	0x88U
 
-/* Monitor carveout sub-region offsets (standard 336 KiB layout) */
-#define GL2_MON_WIN_TOTAL_SIZE		0x54000ULL
-#define GL2_MON_WIN_CODE_END		0x10000ULL
-#define GL2_MON_WIN_STATE_END		0x20000ULL
-#define GL2_MON_WIN_RO_END		0x30000ULL
-#define GL2_MON_WIN_MBOX_END		0x34000ULL
+/* Monitor carveout sub-region offsets (v2 464 KiB layout) */
+#define GL2_MON_WIN_TOTAL_SIZE		0x74000ULL
+#define GL2_MON_WIN_CODE_END		0x20000ULL
+#define GL2_MON_WIN_STATE_END		0x40000ULL
+#define GL2_MON_WIN_RO_END		0x50000ULL
+#define GL2_MON_WIN_MBOX_END		0x54000ULL
 
 /* Maximum ancestor path slots (L0..L2) frozen for the monitor upper-half window */
 #define GL2_PT_MAX_FROZEN_PATH		8U
