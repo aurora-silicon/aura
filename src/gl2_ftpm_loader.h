@@ -10,6 +10,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel);
 #ifdef GL2_PTMON
 bool gl2_ptmon_is_enabled(void);
 u64 gl2_ptmon_carveout_pa(void);
+void gl2_ptmon_note_usb_retained(bool usb_stopped);
 void gl2_ptmon_mark_handoff(void);
 bool gl2_ptmon_is_handoff_done(void);
 void gl2_ptmon_enter_boot_reset(void);
@@ -28,6 +29,11 @@ static inline bool gl2_ptmon_is_enabled(void)
 static inline u64 gl2_ptmon_carveout_pa(void)
 {
 	return 0;
+}
+
+static inline void gl2_ptmon_note_usb_retained(bool usb_stopped)
+{
+	(void)usb_stopped;
 }
 
 static inline void gl2_ptmon_mark_handoff(void)

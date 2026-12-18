@@ -15,7 +15,7 @@ enum gl2_pt_dart_probe_result {
 	GL2_DART_PROBE_UNMEDIATED_LIVE,       /* Live stream inherited by active consumer */
 	GL2_DART_PROBE_UNMEDIATED_POWER_FAIL, /* Power domain missing, protected, or failed on */
 	GL2_DART_PROBE_UNMEDIATED_FAULT,      /* Guarded MMIO fault or stuck quiesce */
-	GL2_DART_PROBE_DEFER_USB,             /* Live USB stream; reprobe after usb shutdown */
+	GL2_DART_PROBE_DEFER_USB,             /* Live USB stream; decided at ADOPT */
 };
 
 typedef enum gl2_pt_dart_probe_result (*gl2_pt_dart_probe_fn)(
@@ -51,6 +51,22 @@ int gl2_pt_dma_leaf_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
  */
 bool gl2_dt_pmgr_domain_is_protected(const void *fdt, int ps_node,
 				     bool *inherited_out);
+
+/*
+ * Return true if @ps_node is compatible with either apple,t8103-pmgr-pwrstate
+ * or apple,pmgr-pwrstate (matching Linux's apple-pmgr-pwrstate driver).
+ */
+bool gl2_dt_is_pmgr_pwrstate(const void *fdt, int ps_node);
+
+/*
+ * Resolve the physical address of a PMGR power-state register from a
+ * PMGR power-state FDT node @ps_node by verifying its parent is compatible
+ * with apple,t8103-pmgr or apple,pmgr, translating the parent node's reg[0]
+ * through ancestor ranges, and adding @ps_node's reg[0] offset.
+ * Returns true on success with *@ps_pa_out set, or false if malformed,
+ * untranslatable, unaligned, or out of parent PMGR bounds.
+ */
+bool gl2_dt_read_pmgr_psreg(const void *fdt, int ps_node, uint64_t *ps_pa_out);
 
 /*
  * Walk the handoff FDT @fdt and record reg[0] of every DART and SART node in

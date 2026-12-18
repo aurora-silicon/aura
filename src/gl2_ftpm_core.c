@@ -54,8 +54,18 @@ _Static_assert(GL2_DMA_INV_KIND_NONE == GL2_PT_DMA_MMIO_KIND_NONE &&
 	       GL2_DMA_INV_S_HAS_CTC == GL2_DMA_MMIO_S_HAS_CTC &&
 	       GL2_DMA_INV_S_BOOT_INV == GL2_DMA_MMIO_S_BOOT_INV &&
 	       GL2_DMA_INV_S_MON_MAPPED == GL2_DMA_MMIO_S_MON_MAPPED &&
-	       GL2_DMA_INV_S_SART_SNAP == GL2_DMA_MMIO_S_SART_SNAP,
+	       GL2_DMA_INV_S_SART_SNAP == GL2_DMA_MMIO_S_SART_SNAP &&
+	       GL2_DMA_INV_S_PROBED == GL2_DMA_MMIO_S_PROBED &&
+	       GL2_DMA_INV_S_DEFER_USB == GL2_DMA_MMIO_S_DEFER_USB &&
+	       GL2_DMA_INV_S_ADOPTED == GL2_DMA_MMIO_S_ADOPTED &&
+	       GL2_DMA_INV_S_FAULTED == GL2_DMA_MMIO_S_FAULTED,
 	       "gl2_pt_dma_inv_view ABI constants mismatch internal DMA constants");
+_Static_assert(GL2_PT_DMA_INV_RO_OFF + sizeof(struct gl2_pt_dma_inv_view) <= GL2_PT_DMA_LEAF_RO_OFF &&
+	       GL2_PT_DMA_LEAF_RO_OFF + sizeof(struct gl2_pt_dma_leaf_view) <= GL2_FTPM_RO_SIZE &&
+	       sizeof(struct gl2_pt_dma_leaf_entry) == 16 &&
+	       sizeof(struct gl2_pt_dma_leaf_view) == GL2_PT_DMA_LEAF_RO_SIZE &&
+	       GL2_PT_DMA_LEAF_MAX_ENTRIES == GL2_PT_MAX_DMA_LEAF_MMIO,
+	       "gl2_pt_dma_leaf_view placement/size mismatch in RO_VIEW");
 _Static_assert(offsetof(struct gl2_pt_crash_record, magic) == 0x00 &&
 	       offsetof(struct gl2_pt_crash_record, version) == 0x04 &&
 	       offsetof(struct gl2_pt_crash_record, seq) == 0x08 &&
@@ -113,6 +123,50 @@ static void gl2_ftpm_sync_dma_inv(const struct gl2_pt_state *pt, uintptr_t base,
 			break;
 		}
 	}
+}
+
+static void gl2_ftpm_sync_dma_inv_all(const struct gl2_pt_state *pt, uintptr_t base)
+{
+	struct gl2_pt_dma_inv_view *view =
+		(struct gl2_pt_dma_inv_view *)(base + GL2_FTPM_RO_OFF +
+					       GL2_PT_DMA_INV_RO_OFF);
+	if (__atomic_load_n(&view->magic, __ATOMIC_ACQUIRE) != GL2_PT_DMA_INV_MAGIC)
+		return;
+	uint32_t cnt = __atomic_load_n(&pt->dma.mmio_count, __ATOMIC_ACQUIRE);
+
+	if (cnt > GL2_PT_DMA_INV_MAX_ENTRIES)
+		cnt = GL2_PT_DMA_INV_MAX_ENTRIES;
+	if (cnt > view->count)
+		cnt = view->count;
+	for (uint32_t i = 0; i < cnt; i++) {
+		uint16_t st = __atomic_load_n(&pt->dma.mmio[i].state, __ATOMIC_ACQUIRE);
+		uint8_t rsn = __atomic_load_n(&pt->dma.mmio[i].reason, __ATOMIC_ACQUIRE);
+		uint8_t pf = (uint8_t)(view->entries[i].probe_flags |
+				       __atomic_load_n(&pt->dma.mmio_probe_flags[i],
+						       __ATOMIC_ACQUIRE));
+
+		__atomic_store_n(&view->entries[i].probe_flags, pf, __ATOMIC_RELAXED);
+		__atomic_store_n(&view->entries[i].reason, rsn, __ATOMIC_RELEASE);
+		__atomic_store_n(&view->entries[i].state, st, __ATOMIC_RELEASE);
+	}
+}
+
+static void gl2_ftpm_sync_dma_leaf(const struct gl2_pt_state *pt, uintptr_t base)
+{
+	struct gl2_pt_dma_leaf_view *view =
+		(struct gl2_pt_dma_leaf_view *)(base + GL2_FTPM_RO_OFF +
+						GL2_PT_DMA_LEAF_RO_OFF);
+	if (__atomic_load_n(&view->magic, __ATOMIC_ACQUIRE) != GL2_PT_DMA_LEAF_MAGIC)
+		return;
+	uint32_t cnt = pt->dma.leaf_mmio_count;
+
+	if (cnt > GL2_PT_DMA_LEAF_MAX_ENTRIES)
+		cnt = GL2_PT_DMA_LEAF_MAX_ENTRIES;
+	for (uint32_t i = 0; i < cnt; i++) {
+		view->entries[i].pa_base = pt->dma.leaf_mmio[i].pa_base;
+		view->entries[i].size = pt->dma.leaf_mmio[i].size;
+	}
+	__atomic_store_n(&view->count, cnt, __ATOMIC_RELEASE);
 }
 #endif
 
@@ -1465,6 +1519,10 @@ static int64_t gl2_pt_dispatch_adopt(struct gl2_ftpm_state *st,
 					       (uint64_t)code_base);
 	if (rc < 0)
 		gl2_pt_diag_sync_adopt(pt, diag);
+	else {
+		gl2_ftpm_sync_dma_inv_all(pt, code_base);
+		gl2_ftpm_sync_dma_leaf(pt, code_base);
+	}
 	ftpm_spin_unlock(&st->lock);
 	return rc;
 }
@@ -1801,9 +1859,12 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_DART_WRITE_MMIO32:
 			if (arg3 != 0 || arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
+			else {
 				res.rc = gl2_pt_dma_dart_write_mmio32(pt, cpu_id,
 								      arg0, arg1, arg2);
+				if (res.rc == GL2_PT_ERR_ACCES)
+					gl2_ftpm_sync_dma_inv_all(pt, base);
+			}
 			break;
 		case GL2_PT_OP_DART_WRITE_ENTRY:
 			if (arg4 != 0)

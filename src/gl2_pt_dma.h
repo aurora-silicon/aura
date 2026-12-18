@@ -84,7 +84,16 @@ int64_t gl2_pt_dma_sart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_dma_check_pa(const struct gl2_pt_state *pt, uint64_t pa,
 			    uint64_t size, uint64_t flags);
 
-/* Called from gl2_pt_activate_and_adopt() to snapshot & pin SART boot entries */
+struct gl2_pt_dma_adopt_err {
+	uint64_t pa_base; /* Failing IOMMU reg[0] PA (0 if global) */
+	uint64_t detail;  /* Packed PD ACTUAL nibbles [31:0] | pd_count [39:32], or 0 */
+	uint32_t code;    /* GL2_DMA_ADOPT_ERR_* */
+	uint32_t pad;
+};
+
+/* Called from gl2_pt_activate_and_adopt() to snapshot SARTs and check live DARTs */
+int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
+				     struct gl2_pt_dma_adopt_err *err_out);
 int64_t gl2_pt_dma_adopt_finalize(struct gl2_pt_state *pt);
 
 /* Called from gl2_pt_prepare_sleep_ex() when the last CPU parks for sleep */

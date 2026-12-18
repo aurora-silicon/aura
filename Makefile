@@ -538,10 +538,11 @@ build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_pt_dma.h src/gl
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_PTMON_OPT_CFLAGS) -fstack-usage -o $@ $<
 
+# Pass -mno-outline on Clang so gl2_pt_dma.o does not gain a cross-function OUTLINED_FUNCTION_* edge into fTPM SHA-256 on the static PT stack check.
 build/gl2_pt_dma.o: src/gl2_pt_dma.c src/gl2_pt_dma.h src/gl2_pt_core.h src/gl2_ptmon_abi.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -o $@ $<
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) $(if $(filter 1,$(USE_CLANG)),-mno-outline) -fstack-usage -o $@ $<
 
 build/gl2_pt_insn_scan.o: src/gl2_pt_insn_scan.c src/gl2_pt_insn_scan.h src/gl2_ptmon_abi.h Makefile
 	$(QUIET)echo "  CC    $@"

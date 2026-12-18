@@ -818,8 +818,23 @@ static const char *gl2_pt_dma_reason_name(uint8_t reason)
 	}
 }
 
+struct gl2_pt_probe_log_entry {
+	u64 pa_base;
+	u8 pre_ps[GL2_PT_PROBE_MAX_PDS];
+	u8 n_pds;
+	bool did_power;
+};
+
+struct gl2_pt_probe_log {
+	struct gl2_pt_probe_log_entry entries[GL2_PT_MAX_DMA_MMIO];
+	size_t count;
+};
+
+static struct gl2_pt_probe_log gl2_pt_loader_probe_log;
+
 static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
-				   struct gl2_pt_dma_inv_view *view)
+				   struct gl2_pt_dma_inv_view *view,
+				   const struct gl2_pt_probe_log *plog)
 {
 	uint32_t cnt = pt->dma.mmio_count;
 
@@ -835,6 +850,52 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 	for (uint32_t i = 0; i < cnt; i++) {
 		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 		struct gl2_pt_dma_inv_entry *e = &view->entries[i];
+		char ps_buf[64];
+		uint8_t pflags = 0U;
+		uint8_t pre_ps_packed = (uint8_t)GL2_DMA_PRE_PS_NONE;
+		uint8_t pd_cnt = r->pd_count;
+
+		ps_buf[0] = '\0';
+		if (plog && r->kind == GL2_PT_DMA_MMIO_KIND_DART) {
+			for (size_t k = 0; k < plog->count; k++) {
+				const struct gl2_pt_probe_log_entry *pe = &plog->entries[k];
+
+				if (pe->pa_base != r->pa_base)
+					continue;
+				pd_cnt = pe->n_pds;
+				if (pe->did_power)
+					pflags |= (uint8_t)GL2_DMA_PROBE_F_DID_POWER;
+				if (pe->n_pds == 0U) {
+					snprintf(ps_buf, sizeof(ps_buf), " pre_ps=none");
+				} else {
+					u8 min_ps = pe->pre_ps[0];
+					u8 max_ps = pe->pre_ps[0];
+					int pos = snprintf(ps_buf, sizeof(ps_buf), " pre_ps=");
+
+					for (u8 p = 0; p < pe->n_pds; p++) {
+						if (pe->pre_ps[p] < min_ps)
+							min_ps = pe->pre_ps[p];
+						if (pe->pre_ps[p] > max_ps)
+							max_ps = pe->pre_ps[p];
+						if (pos > 0 && (size_t)pos < sizeof(ps_buf))
+							pos += snprintf(ps_buf + pos,
+									sizeof(ps_buf) - (size_t)pos,
+									"%s0x%x", p ? "," : "",
+									(unsigned int)pe->pre_ps[p]);
+					}
+					pre_ps_packed = (uint8_t)(((max_ps & 0xFU) << 4) |
+								  (min_ps & 0xFU));
+					if (pe->did_power && pos > 0 &&
+					    (size_t)pos < sizeof(ps_buf))
+						snprintf(ps_buf + pos,
+							 sizeof(ps_buf) - (size_t)pos,
+							 "(powered)");
+				}
+				break;
+			}
+		}
+		if (r->state & GL2_DMA_MMIO_S_DEFER_USB)
+			pflags |= (uint8_t)GL2_DMA_PROBE_F_DEFERRED;
 
 		e->pa_base = r->pa_base;
 		e->size = r->size;
@@ -843,14 +904,286 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		e->state = r->state;
 		e->tun_count = r->tun_count;
 		e->reason = r->reason;
-		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u\n",
+		e->probe_flags = pflags;
+		e->pre_ps = pre_ps_packed;
+		e->pd_count = pd_cnt;
+		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u pflags=0x%x%s\n",
 		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
 		       (unsigned long)r->pa_base, r->size,
 		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" : "mediated",
 		       gl2_pt_dma_reason_name(r->reason), (unsigned int)r->reason,
-		       (unsigned int)r->tun_count);
+		       (unsigned int)r->tun_count, (unsigned int)pflags, ps_buf);
 	}
 	__atomic_store_n(&view->magic, GL2_PT_DMA_INV_MAGIC, __ATOMIC_RELEASE);
+}
+
+static void gl2_pt_dma_leaf_publish(const struct gl2_pt_state *pt,
+				    struct gl2_pt_dma_leaf_view *view)
+{
+	uint32_t cnt = pt->dma.leaf_mmio_count;
+
+	if (cnt > GL2_PT_DMA_LEAF_MAX_ENTRIES)
+		cnt = GL2_PT_DMA_LEAF_MAX_ENTRIES;
+
+	memset(view, 0, sizeof(*view));
+	view->version = GL2_PT_DMA_LEAF_VERSION;
+	view->count = cnt;
+
+	uint32_t pd_total = pt->dma.pd_psreg_count;
+
+	if (pd_total > GL2_PT_MAX_DMA_PD_REGS)
+		pd_total = GL2_PT_MAX_DMA_PD_REGS;
+	for (uint32_t i = 0; i < cnt; i++) {
+		uint64_t lbase = pt->dma.leaf_mmio[i].pa_base;
+		uint64_t lsize = pt->dma.leaf_mmio[i].size;
+
+		view->entries[i].pa_base = lbase;
+		view->entries[i].size = lsize;
+		printf("GL2-PTMon: DMA leaf_mmio[%02u] 0x%09lx+0x%lx\n",
+		       i, (unsigned long)lbase, (unsigned long)lsize);
+		for (uint32_t k = 0; k < pd_total; k++) {
+			uint64_t ps_pg = pt->dma.pd_psregs[k] & ~GL2_PT_PAGE_MASK;
+
+			if (ps_pg >= lbase && ps_pg - lbase < lsize)
+				printf("GL2-PTMon: WARNING: leaf_mmio[%02u] 0x%09lx+0x%lx overlaps monitor-read pd_psreg[%u] 0x%09lx\n",
+				       i, (unsigned long)lbase, (unsigned long)lsize,
+				       k, (unsigned long)pt->dma.pd_psregs[k]);
+		}
+	}
+	__atomic_store_n(&view->magic, GL2_PT_DMA_LEAF_MAGIC, __ATOMIC_RELEASE);
+}
+
+static enum gl2_pt_dart_probe_result
+gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
+			      u32 dart_flags, bool may_inherit_live,
+			      bool defer_live, bool *saw_tcr_out,
+			      bool *saw_ttbr_out)
+{
+	int faults = exc_count;
+	bool is_t8110 = (dart_flags & GL2_PT_DART_MMIO_F_T8110) != 0U;
+	bool is_usb4 = (dart_flags & GL2_PT_DART_MMIO_F_T8020_USB4) != 0U;
+
+	if (saw_tcr_out)
+		*saw_tcr_out = false;
+	if (saw_ttbr_out)
+		*saw_ttbr_out = false;
+
+	if (is_t8110) {
+		if (size < 0x1800ULL)
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		u32 prot = read32(pa + 0x200ULL);
+		u32 plock = read32(pa + 0x208ULL);
+		u32 p2 = read32(pa + 0x04ULL);
+		u32 p4 = read32(pa + 0x0CULL);
+
+		sysop("dsb sy");
+		sysop("isb");
+		if (exc_count != faults)
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		if ((prot & plock & 1U) != 0U)
+			return GL2_DART_PROBE_UNMEDIATED_LOCKED;
+
+		bool has_ctc = (p2 & (1U << 4)) != 0U;
+		u32 num_sids = p4 & 0x1FFU;
+
+		if (num_sids == 0U || num_sids > 256U)
+			num_sids = 256U;
+
+		bool any_live = false;
+		bool any_active_xlat = false;
+
+		for (u32 sid = 0; sid < num_sids; sid++) {
+			u32 tcr = read32(pa + 0x1000ULL + ((u64)sid << 2));
+			u32 ttbr = read32(pa + 0x1400ULL + ((u64)sid << 2));
+
+			sysop("dsb sy");
+			if (exc_count != faults)
+				return GL2_DART_PROBE_UNMEDIATED_FAULT;
+			if (tcr != 0U || (ttbr & 1U) != 0U)
+				any_live = true;
+			if ((tcr & 1U) != 0U) {
+				any_active_xlat = true;
+				if (saw_tcr_out)
+					*saw_tcr_out = true;
+			}
+			if ((ttbr & 1U) != 0U) {
+				any_active_xlat = true;
+				if (saw_ttbr_out)
+					*saw_ttbr_out = true;
+			}
+		}
+		if (!any_live)
+			return GL2_DART_PROBE_MEDIATED;
+		if (may_inherit_live && any_active_xlat) {
+			if (defer_live)
+				return GL2_DART_PROBE_DEFER_USB;
+			printf("GL2-PTMon: DART %s (0x%lx) still has active live USB translation; keeping unmediated\n",
+			       node_name, (unsigned long)pa);
+			return GL2_DART_PROBE_UNMEDIATED_LIVE;
+		}
+		for (u32 sid = 0; sid < num_sids; sid++) {
+			u64 tcr_pa = pa + 0x1000ULL + ((u64)sid << 2);
+			u64 ttbr_pa = pa + 0x1400ULL + ((u64)sid << 2);
+
+			write32(tcr_pa, 0U);
+			write32(ttbr_pa, 0U);
+			sysop("dsb sy");
+			u32 rb_tcr = read32(tcr_pa);
+			u32 rb_ttbr = read32(ttbr_pa);
+
+			sysop("dsb sy");
+			if (exc_count != faults || rb_tcr != 0U || (rb_ttbr & 1U) != 0U) {
+				printf("GL2-PTMon: DART %s (0x%lx) failed to quiesce SID %u; marking unmediated\n",
+				       node_name, (unsigned long)pa, sid);
+				return GL2_DART_PROBE_UNMEDIATED_FAULT;
+			}
+		}
+		if (!gl2_pt_loader_poll_clear(pa + 0x80ULL, 1U << 31, faults))
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		write32(pa + 0x80ULL, 0x0000U);
+		sysop("dsb sy");
+		if (!gl2_pt_loader_poll_clear(pa + 0x80ULL, 1U << 31, faults))
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		if (has_ctc) {
+			write32(pa + 0x600ULL, 0U);
+			sysop("dsb sy");
+			if (!gl2_pt_loader_poll_clear(pa + 0x80ULL, 1U << 31, faults) ||
+			    (size >= 0x608ULL &&
+			     !gl2_pt_loader_poll_clear(pa + 0x604ULL, 1U << 0, faults)))
+				return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		}
+		return GL2_DART_PROBE_MEDIATED_QUIESCED;
+	}
+
+	/* T8020 / T6000 / USB4 */
+	u32 num_sids = is_usb4 ? 64U : 16U;
+	u64 ttbr_base = is_usb4 ? 0x400ULL : 0x200ULL;
+
+	if (size < ttbr_base + ((u64)num_sids << 4))
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
+	u32 cfg = read32(pa + 0x60ULL);
+
+	sysop("dsb sy");
+	sysop("isb");
+	if (exc_count != faults)
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
+	if ((cfg & (1U << 15)) != 0U)
+		return GL2_DART_PROBE_UNMEDIATED_LOCKED;
+
+	bool any_live = false;
+	bool any_active_xlat = false;
+
+	for (u32 sid = 0; sid < num_sids; sid++) {
+		u32 tcr = read32(pa + 0x100ULL + ((u64)sid << 2));
+
+		sysop("dsb sy");
+		if (exc_count != faults)
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		if (tcr != 0U)
+			any_live = true;
+		if ((tcr & (1U << 7)) != 0U) {
+			any_active_xlat = true;
+			if (saw_tcr_out)
+				*saw_tcr_out = true;
+		}
+		for (u32 idx = 0; idx < 4U; idx++) {
+			u32 ttbr = read32(pa + ttbr_base + ((u64)sid << 4) + ((u64)idx << 2));
+
+			sysop("dsb sy");
+			if (exc_count != faults)
+				return GL2_DART_PROBE_UNMEDIATED_FAULT;
+			if ((ttbr & (1U << 31)) != 0U) {
+				any_live = true;
+				any_active_xlat = true;
+				if (saw_ttbr_out)
+					*saw_ttbr_out = true;
+			}
+		}
+	}
+	if (!any_live)
+		return GL2_DART_PROBE_MEDIATED;
+	if (may_inherit_live && any_active_xlat) {
+		if (defer_live)
+			return GL2_DART_PROBE_DEFER_USB;
+		printf("GL2-PTMon: DART %s (0x%lx) still has active live USB translation; keeping unmediated\n",
+		       node_name, (unsigned long)pa);
+		return GL2_DART_PROBE_UNMEDIATED_LIVE;
+	}
+	for (u32 sid = 0; sid < num_sids; sid++) {
+		u64 tcr_pa = pa + 0x100ULL + ((u64)sid << 2);
+
+		write32(tcr_pa, 0U);
+		sysop("dsb sy");
+		if (exc_count != faults || read32(tcr_pa) != 0U)
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		for (u32 idx = 0; idx < 4U; idx++) {
+			u64 ttbr_pa = pa + ttbr_base + ((u64)sid << 4) + ((u64)idx << 2);
+
+			write32(ttbr_pa, 0U);
+			sysop("dsb sy");
+			if (exc_count != faults || (read32(ttbr_pa) & (1U << 31)) != 0U)
+				return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		}
+	}
+	if (!gl2_pt_loader_poll_clear(pa + 0x20ULL, 1U << 2, faults))
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
+	write32(pa + 0x34ULL, is_usb4 ? 0xFFFFFFFFU : 0xFFFFU);
+	if (is_usb4)
+		write32(pa + 0x38ULL, 0xFFFFFFFFU);
+	write32(pa + 0x20ULL, 1U << 20);
+	sysop("dsb sy");
+	if (!gl2_pt_loader_poll_clear(pa + 0x20ULL, 1U << 2, faults))
+		return GL2_DART_PROBE_UNMEDIATED_FAULT;
+	return GL2_DART_PROBE_MEDIATED_QUIESCED;
+}
+
+void gl2_ptmon_note_usb_retained(bool usb_stopped)
+{
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+
+	if (!carveout_pa)
+		return;
+
+	struct gl2_pt_state *pt =
+		(struct gl2_pt_state *)(uintptr_t)(carveout_pa + GL2_PT_STATE_OFF);
+	struct gl2_pt_dma_inv_view *inv_view =
+		(struct gl2_pt_dma_inv_view *)(uintptr_t)(carveout_pa + GL2_FTPM_RO_OFF +
+							  GL2_PT_DMA_INV_RO_OFF);
+	if (pt->magic != GL2_PT_STATE_MAGIC || pt->mode != GL2_PT_MODE_FULL || pt->active != 0U)
+		return;
+
+	/*
+	 * Deferred USB DARTs stay unmediated through U-Boot and are quiesced
+	 * and promoted by the monitor itself during ADOPT (after UEFI
+	 * ExitBootServices). Only record when usb_iodev_shutdown() left a
+	 * controller retaining DMA buffers so ADOPT keeps it unmediated.
+	 */
+	if (usb_stopped)
+		return;
+
+	uint32_t cnt = pt->dma.mmio_count;
+	bool updated = false;
+
+	if (cnt > GL2_PT_MAX_DMA_MMIO)
+		cnt = GL2_PT_MAX_DMA_MMIO;
+	for (uint32_t i = 0; i < cnt; i++) {
+		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if (r->kind != GL2_PT_DMA_MMIO_KIND_DART ||
+		    !(r->state & GL2_DMA_MMIO_S_DEFER_USB))
+			continue;
+		pt->dma.mmio_probe_flags[i] |= (uint8_t)GL2_DMA_PROBE_F_USB_RETAINED;
+		if (inv_view->magic == GL2_PT_DMA_INV_MAGIC && i < inv_view->count)
+			inv_view->entries[i].probe_flags |= (uint8_t)GL2_DMA_PROBE_F_USB_RETAINED;
+		printf("GL2-PTMon: DMA[%02u] usb 0x%09lx marked usb-retained (will stay unmediated at ADOPT)\n",
+		       i, (unsigned long)r->pa_base);
+		updated = true;
+	}
+	if (updated) {
+		dc_cvac_range(pt, sizeof(*pt));
+		dc_cvac_range(inv_view, sizeof(*inv_view));
+		sysop("dsb sy");
+	}
 }
 
 /*
@@ -871,7 +1204,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			 uint64_t size, uint32_t dart_flags,
 			 bool may_inherit_live, void *opaque)
 {
-	(void)opaque;
+	struct gl2_pt_probe_log *plog = (struct gl2_pt_probe_log *)opaque;
 	const char *node_name = fdt_get_name(fdt, node, NULL);
 
 	if (!node_name)
@@ -904,7 +1237,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			const fdt32_t *cells = (ps < 0) ? NULL :
 					       fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
 			if (ps < 0 || (cells && (clen != 4 || fdt32_ld(cells) != 0U)) ||
-			    fdt_node_check_compatible(fdt, ps, "apple,t8103-pmgr-pwrstate") != 0) {
+			    !gl2_dt_is_pmgr_pwrstate(fdt, ps)) {
 				printf("GL2-PTMon: DART %s (0x%lx) unsupported power-domain; marking unmediated\n",
 				       node_name, (unsigned long)pa);
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
@@ -913,28 +1246,20 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 
 			if (!pname)
 				pname = "<unnamed>";
-			if (fdt_getprop(fdt, ps, "apple,firmware-owned", NULL) ||
-			    fdt_getprop(fdt, ps, "apple,consumer-switched", NULL)) {
-				printf("GL2-PTMon: DART %s (0x%lx) power-domain %s is firmware/consumer-owned; marking unmediated\n",
+			if (gl2_dt_pmgr_domain_is_protected(fdt, ps, &ps_inherited[n_pds])) {
+				printf("GL2-PTMon: DART %s (0x%lx) power-domain %s (or ancestor) is firmware/consumer-owned; marking unmediated\n",
 				       node_name, (unsigned long)pa, pname);
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 			}
-			int rlen = 0, plen = 0;
-			const fdt32_t *reg = fdt_getprop(fdt, ps, "reg", &rlen);
-			int pmgr_node = fdt_parent_offset(fdt, ps);
-			const fdt32_t *preg = (pmgr_node < 0) ? NULL :
-					      fdt_getprop(fdt, pmgr_node, "reg", &plen);
-			u64 pmgr_base = (preg && plen >= 8) ?
-					(((u64)fdt32_ld(&preg[0]) << 32) | fdt32_ld(&preg[1])) : 0;
+			uint64_t ps_pa = 0ULL;
 
-			if (!reg || rlen < 4 || !pmgr_base) {
+			if (!gl2_dt_read_pmgr_psreg(fdt, ps, &ps_pa)) {
 				printf("GL2-PTMon: DART %s (0x%lx) invalid power-domain %s reg; marking unmediated\n",
 				       node_name, (unsigned long)pa, pname);
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 			}
-			ps_addrs[n_pds] = pmgr_base + fdt32_ld(reg);
+			ps_addrs[n_pds] = ps_pa;
 			ps_names[n_pds] = pname;
-			ps_inherited[n_pds] = fdt_getprop(fdt, ps, "apple,inherited-on", NULL) != NULL;
 			ps_needs_on[n_pds] = false;
 			n_pds++;
 		}
@@ -943,7 +1268,9 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	enum exc_guard_t prev = exc_guard;
 	int faults = exc_count;
 	bool need_power = false;
+	u8 pre_ps[GL2_PT_PROBE_MAX_PDS];
 
+	memset(pre_ps, 0, sizeof(pre_ps));
 	if (n_pds > 0) {
 		exc_guard = GUARD_MARK | GUARD_SILENT;
 		for (u32 i = 0; i < n_pds; i++) {
@@ -957,7 +1284,8 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 				       (unsigned long)ps_addrs[i]);
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 			}
-			if (((pwr >> 4) & 0xFU) != 0xFU) {
+			pre_ps[i] = (u8)((pwr >> 4) & 0xFU);
+			if (pre_ps[i] != 0xFU) {
 				if (ps_inherited[i]) {
 					exc_guard = prev;
 					printf("GL2-PTMon: DART %s (0x%lx) inherited-on domain %s is off (0x%x); marking unmediated\n",
@@ -969,6 +1297,15 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			}
 		}
 		exc_guard = prev;
+	}
+
+	if (plog && plog->count < GL2_PT_MAX_DMA_MMIO) {
+		struct gl2_pt_probe_log_entry *pe = &plog->entries[plog->count++];
+
+		pe->pa_base = pa;
+		pe->n_pds = (u8)n_pds;
+		pe->did_power = need_power;
+		memcpy(pe->pre_ps, pre_ps, sizeof(pre_ps));
 	}
 
 	struct pmgr_saved_modes saved;
@@ -991,205 +1328,11 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	}
 
 	faults = exc_count;
-	enum gl2_pt_dart_probe_result res = GL2_DART_PROBE_MEDIATED;
-	bool is_t8110 = (dart_flags & GL2_PT_DART_MMIO_F_T8110) != 0U;
-	bool is_usb4 = (dart_flags & GL2_PT_DART_MMIO_F_T8020_USB4) != 0U;
-
 	exc_guard = GUARD_MARK | GUARD_SILENT;
+	enum gl2_pt_dart_probe_result res =
+		gl2_pt_loader_probe_dart_mmio(node_name, pa, size, dart_flags,
+					      may_inherit_live, true, NULL, NULL);
 
-	if (is_t8110) {
-		if (size < 0x1800ULL) {
-			res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-			goto out;
-		}
-		u32 prot = read32(pa + 0x200ULL);
-		u32 plock = read32(pa + 0x208ULL);
-		u32 p2 = read32(pa + 0x04ULL);
-		u32 p4 = read32(pa + 0x0CULL);
-
-		sysop("dsb sy");
-		sysop("isb");
-		if (exc_count != faults) {
-			res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-			goto out;
-		}
-		if ((prot & plock & 1U) != 0U) {
-			res = GL2_DART_PROBE_UNMEDIATED_LOCKED;
-			goto out;
-		}
-
-		bool has_ctc = (p2 & (1U << 4)) != 0U;
-		u32 num_sids = p4 & 0x1FFU;
-
-		if (num_sids == 0U || num_sids > 256U)
-			num_sids = 256U;
-
-		bool any_live = false;
-		bool any_active_xlat = false;
-
-		for (u32 sid = 0; sid < num_sids; sid++) {
-			u32 tcr = read32(pa + 0x1000ULL + ((u64)sid << 2));
-			u32 ttbr = read32(pa + 0x1400ULL + ((u64)sid << 2));
-
-			sysop("dsb sy");
-			if (exc_count != faults) {
-				res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-				goto out;
-			}
-			if (tcr != 0U || (ttbr & 1U) != 0U)
-				any_live = true;
-			if ((tcr & 1U) != 0U || (ttbr & 1U) != 0U)
-				any_active_xlat = true;
-		}
-		if (!any_live)
-			goto out;
-		/*
-		 * For a USB DART whose controller may still be active until
-		 * usb_iodev_shutdown() (after gl2_ftpm_install()), do not wipe
-		 * an active translation/TTBR; leave it unmediated. A stream
-		 * already shut down to bypass (0x6) with TTBR=0 is quiesced.
-		 */
-		if (may_inherit_live && any_active_xlat) {
-			printf("GL2-PTMon: DART %s (0x%lx) has active live USB translation; marking unmediated\n",
-			       node_name, (unsigned long)pa);
-			res = GL2_DART_PROBE_UNMEDIATED_LIVE;
-			goto out;
-		}
-		for (u32 sid = 0; sid < num_sids; sid++) {
-			u64 tcr_pa = pa + 0x1000ULL + ((u64)sid << 2);
-			u64 ttbr_pa = pa + 0x1400ULL + ((u64)sid << 2);
-
-			write32(tcr_pa, 0U);
-			write32(ttbr_pa, 0U);
-			sysop("dsb sy");
-			u32 rb_tcr = read32(tcr_pa);
-			u32 rb_ttbr = read32(ttbr_pa);
-
-			sysop("dsb sy");
-			if (exc_count != faults || rb_tcr != 0U || (rb_ttbr & 1U) != 0U) {
-				printf("GL2-PTMon: DART %s (0x%lx) failed to quiesce SID %u; marking unmediated\n",
-				       node_name, (unsigned long)pa, sid);
-				res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-				goto out;
-			}
-		}
-		if (!gl2_pt_loader_poll_clear(pa + 0x80ULL, 1U << 31, faults)) {
-			res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-			goto out;
-		}
-		write32(pa + 0x80ULL, 0x0000U);
-		sysop("dsb sy");
-		if (!gl2_pt_loader_poll_clear(pa + 0x80ULL, 1U << 31, faults)) {
-			res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-			goto out;
-		}
-		if (has_ctc) {
-			write32(pa + 0x600ULL, 0U);
-			sysop("dsb sy");
-			if (!gl2_pt_loader_poll_clear(pa + 0x80ULL, 1U << 31, faults) ||
-			    (size >= 0x608ULL &&
-			     !gl2_pt_loader_poll_clear(pa + 0x604ULL, 1U << 0, faults))) {
-				res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-				goto out;
-			}
-		}
-		res = GL2_DART_PROBE_MEDIATED_QUIESCED;
-		goto out;
-	}
-
-	/* T8020 / T6000 / USB4 */
-	u32 num_sids = is_usb4 ? 64U : 16U;
-	u64 ttbr_base = is_usb4 ? 0x400ULL : 0x200ULL;
-
-	if (size < ttbr_base + ((u64)num_sids << 4)) {
-		res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-		goto out;
-	}
-	u32 cfg = read32(pa + 0x60ULL);
-
-	sysop("dsb sy");
-	sysop("isb");
-	if (exc_count != faults) {
-		res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-		goto out;
-	}
-	if ((cfg & (1U << 15)) != 0U) {
-		res = GL2_DART_PROBE_UNMEDIATED_LOCKED;
-		goto out;
-	}
-
-	bool any_live = false;
-	bool any_active_xlat = false;
-
-	for (u32 sid = 0; sid < num_sids; sid++) {
-		u32 tcr = read32(pa + 0x100ULL + ((u64)sid << 2));
-
-		sysop("dsb sy");
-		if (exc_count != faults) {
-			res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-			goto out;
-		}
-		if (tcr != 0U)
-			any_live = true;
-		if ((tcr & (1U << 7)) != 0U)
-			any_active_xlat = true;
-		for (u32 idx = 0; idx < 4U; idx++) {
-			u32 ttbr = read32(pa + ttbr_base + ((u64)sid << 4) + ((u64)idx << 2));
-
-			sysop("dsb sy");
-			if (exc_count != faults) {
-				res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-				goto out;
-			}
-			if ((ttbr & (1U << 31)) != 0U) {
-				any_live = true;
-				any_active_xlat = true;
-			}
-		}
-	}
-	if (!any_live)
-		goto out;
-	if (may_inherit_live && any_active_xlat) {
-		printf("GL2-PTMon: DART %s (0x%lx) has active live USB translation; marking unmediated\n",
-		       node_name, (unsigned long)pa);
-		res = GL2_DART_PROBE_UNMEDIATED_LIVE;
-		goto out;
-	}
-	for (u32 sid = 0; sid < num_sids; sid++) {
-		u64 tcr_pa = pa + 0x100ULL + ((u64)sid << 2);
-
-		write32(tcr_pa, 0U);
-		sysop("dsb sy");
-		if (exc_count != faults || read32(tcr_pa) != 0U) {
-			res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-			goto out;
-		}
-		for (u32 idx = 0; idx < 4U; idx++) {
-			u64 ttbr_pa = pa + ttbr_base + ((u64)sid << 4) + ((u64)idx << 2);
-
-			write32(ttbr_pa, 0U);
-			sysop("dsb sy");
-			if (exc_count != faults || (read32(ttbr_pa) & (1U << 31)) != 0U) {
-				res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-				goto out;
-			}
-		}
-	}
-	if (!gl2_pt_loader_poll_clear(pa + 0x20ULL, 1U << 2, faults)) {
-		res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-		goto out;
-	}
-	write32(pa + 0x34ULL, is_usb4 ? 0xFFFFFFFFU : 0xFFFFU);
-	if (is_usb4)
-		write32(pa + 0x38ULL, 0xFFFFFFFFU);
-	write32(pa + 0x20ULL, 1U << 20);
-	sysop("dsb sy");
-	if (!gl2_pt_loader_poll_clear(pa + 0x20ULL, 1U << 2, faults))
-		res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-	else
-		res = GL2_DART_PROBE_MEDIATED_QUIESCED;
-
-out:
 	if (res == GL2_DART_PROBE_UNMEDIATED_FAULT && exc_count != faults)
 		printf("GL2-PTMon: DART %s (0x%lx) faulted during probe; marking unmediated\n",
 		       node_name, (unsigned long)pa);
@@ -1217,6 +1360,7 @@ static void gl2_pt_loader_record_dt_error(void *fdt, int fdt_bufsize, const char
 static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag,
 			       struct gl2_pt_dma_inv_view *inv_view,
+			       struct gl2_pt_dma_leaf_view *leaf_view,
 			       u64 carveout_pa,
 			       void *fdt, int fdt_bufsize, u64 tramp_pa,
 			       enum aura_ptmon_mode req_mode)
@@ -1226,6 +1370,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	gl2_ptmon_boot_reset_active = 0;
 	gl2_ptmon_secondary_reset_active = 0;
 	memset(inv_view, 0, sizeof(*inv_view));
+	memset(leaf_view, 0, sizeof(*leaf_view));
 
 	bool regs_only = (req_mode == AURA_PTMON_REGS);
 	u32 abi_mode = regs_only ? GL2_PT_MODE_REGS : GL2_PT_MODE_FULL;
@@ -1358,17 +1503,21 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		/* Populate sealed boot-time DART/SART DMA MMIO inventory from handoff FDT */
 		size_t inv_total = 0, inv_unmed = 0;
 
+		memset(&gl2_pt_loader_probe_log, 0, sizeof(gl2_pt_loader_probe_log));
 		if (gl2_pt_dma_inventory_from_fdt(pt, fdt, gl2_pt_loader_probe_dart,
-						  NULL, &inv_total, &inv_unmed) != 0) {
+						  &gl2_pt_loader_probe_log,
+						  &inv_total, &inv_unmed) != 0) {
 			printf("GL2-PTMon: DMA MMIO inventory failed (overflow or conflict)\n");
 			gl2_pt_loader_record_dt_error(fdt, fdt_bufsize, "dma-inventory-failed");
 			goto fail;
 		}
-		printf("GL2-PTMon: DMA inventory %zu windows (%zu mediated, %zu unmediated, %u tunables%s)\n",
+		printf("GL2-PTMon: DMA inventory %zu windows (%zu mediated, %zu unmediated, %u tunables%s, %u leaf_mmio, %u pd_psregs)\n",
 		       inv_total, inv_total - inv_unmed, inv_unmed,
 		       pt->dma.tunable_count,
-		       pt->dma.tunable_overflow ? ", OVERFLOW" : "");
-		gl2_pt_dma_inv_publish(pt, inv_view);
+		       pt->dma.tunable_overflow ? ", OVERFLOW" : "",
+		       pt->dma.leaf_mmio_count, pt->dma.pd_psreg_count);
+		gl2_pt_dma_inv_publish(pt, inv_view, &gl2_pt_loader_probe_log);
+		gl2_pt_dma_leaf_publish(pt, leaf_view);
 	}
 
 	pt->phys_map_va_base = (uintptr_t)GL2_PT_MON_PHYS_VA_BASE;
@@ -1403,6 +1552,7 @@ fail:
 	memset(pt, 0, sizeof(*pt));
 	memset(diag, 0, sizeof(*diag));
 	memset(inv_view, 0, sizeof(*inv_view));
+	memset(leaf_view, 0, sizeof(*leaf_view));
 	gl2_ptmon_carveout_shared = 0;
 	gl2_ptmon_handoff_done = 0;
 	gl2_ptmon_boot_reset_active = 0;
@@ -1534,11 +1684,14 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		struct gl2_pt_dma_inv_view *inv_view =
 			(struct gl2_pt_dma_inv_view *)(base + GL2_FTPM_RO_OFF +
 						       GL2_PT_DMA_INV_RO_OFF);
+		struct gl2_pt_dma_leaf_view *leaf_view =
+			(struct gl2_pt_dma_leaf_view *)(base + GL2_FTPM_RO_OFF +
+							GL2_PT_DMA_LEAF_RO_OFF);
 		u64 tramp_pa = ALIGN_DOWN((u64)(uintptr_t)gl2_ptmon_reset_trampoline,
 					  GL2_PT_PAGE_SIZE);
 
-		if (gl2_pt_loader_init(pt, diag, inv_view, phys, fdt, fdt_bufsize, tramp_pa,
-				       req_mode)) {
+		if (gl2_pt_loader_init(pt, diag, inv_view, leaf_view, phys, fdt, fdt_bufsize,
+				       tramp_pa, req_mode)) {
 			/* Verified bytes are already staged in CODE; no second copy. */
 			blob_size = GL2_PTMON_BLOB_SIZE;
 			use_ptmon = true;

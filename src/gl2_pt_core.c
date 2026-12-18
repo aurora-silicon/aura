@@ -2768,6 +2768,12 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 	case GL2_PT_CAP_DMA_INV_RO_SIZE:
 		val = (uint64_t)sizeof(struct gl2_pt_dma_inv_view);
 		break;
+	case GL2_PT_CAP_DMA_LEAF_RO_OFF:
+		val = GL2_PT_DMA_LEAF_RO_OFF;
+		break;
+	case GL2_PT_CAP_DMA_LEAF_RO_SIZE:
+		val = (uint64_t)sizeof(struct gl2_pt_dma_leaf_view);
+		break;
 	default:
 		return GL2_PT_ERR_INVAL;
 	}
@@ -3191,11 +3197,13 @@ int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint32_t cpu_id,
 		goto fail_pass2;
 	}
 
-	/* Snapshot & pin inventoried SART boot entries before activating */
-	rc = gl2_pt_dma_adopt_finalize(pt);
+	/* Snapshot & pin inventoried SART boot entries and check live DARTs before activating */
+	struct gl2_pt_dma_adopt_err derr = { 0 };
+
+	rc = gl2_pt_dma_adopt_finalize_ex(pt, &derr);
 	if (rc != GL2_PT_OK) {
-		gl2_pt_record_adopt_fail(pt, rc, 0ULL, 0ULL, 0ULL,
-					 0U, 0U, GL2_PT_ADOPT_REASON_PRECOND,
+		gl2_pt_record_adopt_fail(pt, rc, derr.pa_base, derr.detail, 0ULL,
+					 derr.code, 0U, GL2_PT_ADOPT_REASON_DMA,
 					 GL2_PT_ADOPT_LEVEL_NA);
 		goto fail_pass2;
 	}
@@ -7180,6 +7188,7 @@ bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
 	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
 	uint64_t *frames = gl2_pt_frames(pt);
 	uint64_t count = pt->boot.frame_count;
+	bool need_lock = (__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) != 0U);
 	bool found = false;
 
 	if (!cpu)
@@ -7196,32 +7205,38 @@ bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
 		if (t == GL2_PT_FRAME_USER_64K_PT && (peek & GL2_FR_64K_TAIL))
 			continue;
 
-		/* Acquire PT_LOCK while ensuring frame type does not change underneath us */
-		uint64_t cur = 0;
+		/* Acquire PT_LOCK while active (during single-threaded ADOPT, PT_LOCK is already held). */
+		uint64_t cur = peek;
 
-		for (;;) {
-			cur = __atomic_load_n(&frames[pfn], __ATOMIC_RELAXED);
-			if (cur & (GL2_FR_TYPE_LOCK | GL2_FR_PT_LOCK)) {
-				gl2_pt_cpu_relax();
-				continue;
+		if (need_lock) {
+			for (;;) {
+				cur = __atomic_load_n(&frames[pfn], __ATOMIC_RELAXED);
+				if (cur & (GL2_FR_TYPE_LOCK | GL2_FR_PT_LOCK)) {
+					gl2_pt_cpu_relax();
+					continue;
+				}
+				t = gl2_fr_type(cur);
+				if (t != GL2_PT_FRAME_PT && t != GL2_PT_FRAME_S2_PT &&
+				    t != GL2_PT_FRAME_USER_4K_PT && t != GL2_PT_FRAME_USER_64K_PT &&
+				    t != GL2_PT_FRAME_DART_PT)
+					break;
+				if (__atomic_compare_exchange_n(&frames[pfn], &cur,
+								cur | GL2_FR_PT_LOCK,
+								false, __ATOMIC_ACQUIRE,
+								__ATOMIC_RELAXED))
+					break;
 			}
-			t = gl2_fr_type(cur);
-			if (t != GL2_PT_FRAME_PT && t != GL2_PT_FRAME_S2_PT &&
-			    t != GL2_PT_FRAME_USER_4K_PT && t != GL2_PT_FRAME_USER_64K_PT &&
-			    t != GL2_PT_FRAME_DART_PT)
-				break;
-			if (__atomic_compare_exchange_n(&frames[pfn], &cur, cur | GL2_FR_PT_LOCK,
-							false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-				break;
 		}
 		if (t != GL2_PT_FRAME_PT && t != GL2_PT_FRAME_S2_PT &&
 		    t != GL2_PT_FRAME_USER_4K_PT && t != GL2_PT_FRAME_USER_64K_PT &&
 		    t != GL2_PT_FRAME_DART_PT)
 			continue;
 
-		cpu->held_pfns[0] = pfn;
-		cpu->held_lock_bits = GL2_FR_PT_LOCK;
-		cpu->held_lock_count = 1U;
+		if (need_lock) {
+			cpu->held_pfns[0] = pfn;
+			cpu->held_lock_bits = GL2_FR_PT_LOCK;
+			cpu->held_lock_count = 1U;
+		}
 
 		uint64_t tbl_pa = pt->boot.ram_base + (pfn << GL2_PT_PAGE_SHIFT);
 		const uint64_t *tbl = (const uint64_t *)gl2_pt_pa_to_va(pt, tbl_pa);
@@ -7322,8 +7337,10 @@ bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
 			}
 		}
 
-		__atomic_fetch_and(&frames[pfn], ~GL2_FR_PT_LOCK, __ATOMIC_RELEASE);
-		cpu->held_lock_count = 0U;
+		if (need_lock) {
+			__atomic_fetch_and(&frames[pfn], ~GL2_FR_PT_LOCK, __ATOMIC_RELEASE);
+			cpu->held_lock_count = 0U;
+		}
 	}
 	return found;
 }

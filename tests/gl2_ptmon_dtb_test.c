@@ -70,8 +70,8 @@ static uint64_t read_cells(const fdt32_t *p, int ncells)
 	return v;
 }
 
-static bool read_reg0_translated(const void *fdt, int node,
-				 uint64_t *pa_out, uint64_t *sz_out)
+static bool read_reg_idx_translated(const void *fdt, int node, int idx,
+				    uint64_t *pa_out, uint64_t *sz_out)
 {
 	int parent = fdt_parent_offset(fdt, node);
 
@@ -85,12 +85,13 @@ static bool read_reg0_translated(const void *fdt, int node,
 
 	int len = 0;
 	const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &len);
+	int tuple = ac + sc;
 
-	if (!reg || len < (ac + sc) * 4)
+	if (!reg || idx < 0 || (idx + 1) * tuple * 4 > len)
 		return false;
 
-	uint64_t addr = read_cells(reg, ac);
-	uint64_t size = read_cells(reg + ac, sc);
+	uint64_t addr = read_cells(reg + idx * tuple, ac);
+	uint64_t size = read_cells(reg + idx * tuple + ac, sc);
 	int cur = parent;
 
 	while (cur > 0) {
@@ -135,6 +136,12 @@ static bool read_reg0_translated(const void *fdt, int node,
 	*pa_out = addr;
 	*sz_out = size;
 	return true;
+}
+
+static bool read_reg0_translated(const void *fdt, int node,
+				 uint64_t *pa_out, uint64_t *sz_out)
+{
+	return read_reg_idx_translated(fdt, node, 0, pa_out, sz_out);
 }
 
 /*
@@ -242,7 +249,8 @@ static bool dart_expected_exempt(const void *fdt, int node,
 	if (has_compat(fdt, node, "apple,t6000-display-dart") ||
 	    has_compat(fdt, node, "apple,t6050-isp-dart") ||
 	    has_compat(fdt, node, "apple,t8140-ane-dart") ||
-	    has_compat(fdt, node, "apple,t8142-ane-dart"))
+	    has_compat(fdt, node, "apple,t8142-ane-dart") ||
+	    has_compat(fdt, node, "apple,t8152-dart"))
 		return true;
 	if (fdt_getprop(fdt, node, "apple,bypass-sids", NULL) ||
 	    fdt_getprop(fdt, node, "apple,bypass-handoff-streams", NULL) ||
@@ -380,12 +388,35 @@ enum sim_mode {
 
 struct sim_probe_ctx {
 	enum sim_mode mode;
-	uint64_t forced_unmed[8];
+	uint64_t forced_unmed[32];
 	size_t forced_cnt;
 	uint64_t expected_quiesced[16];
 	size_t expected_quiesced_cnt;
 	size_t probed;
 };
+
+static bool dart_has_non_pmgr_pd(const void *fdt, int node)
+{
+	int len = 0;
+	const fdt32_t *pd = fdt_getprop(fdt, node, "power-domains", &len);
+
+	if (!pd)
+		return false;
+	if (len <= 0 || (len % 4) != 0)
+		return true;
+	int nwords = len / 4;
+
+	for (int i = 0; i < nwords; i++) {
+		int ps = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(pd[i]));
+		int clen = 0;
+		const fdt32_t *cells = (ps < 0) ? NULL :
+				       fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
+		if (ps < 0 || (cells && (clen != 4 || fdt32_to_cpu(*cells) != 0U)) ||
+		    !gl2_dt_is_pmgr_pwrstate(fdt, ps))
+			return true;
+	}
+	return false;
+}
 
 static enum gl2_pt_dart_probe_result
 sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
@@ -393,18 +424,25 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 {
 	struct sim_probe_ctx *ctx = (struct sim_probe_ctx *)opaque;
 
-	(void)fdt;
-	(void)node;
 	(void)size;
 	(void)dart_flags;
+	/* Mirror gl2_ftpm_loader.c: non-PMGR power-domains return POWER_FAIL. */
+	if (dart_has_non_pmgr_pd(fdt, node)) {
+		assert(ctx->forced_cnt < sizeof(ctx->forced_unmed) / sizeof(ctx->forced_unmed[0]));
+		ctx->forced_unmed[ctx->forced_cnt++] = pa;
+		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+	}
+	if (ctx->mode == SIM_CLEAN)
+		return GL2_DART_PROBE_MEDIATED;
 	if (ctx->mode == SIM_OFF_J713) {
 		/*
 		 * First-boot failing J713 DARTs:
 		 *  - ANE (501800000, 501840000), ISP (48e8c0000, 48e8e0000),
 		 *    AVE (4210a0000), SIO (3ad060000): off at install -> powered
 		 *    on by loader -> stale state quiesced -> restored off.
-		 *  - dwc3_{0,1}_dart_1 (402f80000, 40af80000): may_inherit_live,
-		 *    idle bypass -> quiesced.
+		 *  - dwc3_{0,1}_dart_{0,1} (402f00000, 402f80000, 40af00000,
+		 *    40af80000): may_inherit_live, hardware keeps all four as
+		 *    unmediated live-usb (16 mediated / 24 unmediated total).
 		 *  - aop_dart (390f00000): unlocked, quiesced (hardware shows mediated).
 		 *  - pmp_dart (380300000): hardware-locked (hardware shows hw-locked).
 		 *  - mtp_dart (394800000): exempt-consumer (must not reach here).
@@ -420,11 +458,12 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 		case 0x390f00000ULL:
 			ctx->expected_quiesced[ctx->expected_quiesced_cnt++] = pa;
 			return GL2_DART_PROBE_MEDIATED_QUIESCED;
+		case 0x402f00000ULL:
 		case 0x402f80000ULL:
+		case 0x40af00000ULL:
 		case 0x40af80000ULL:
 			assert(may_inherit_live);
-			ctx->expected_quiesced[ctx->expected_quiesced_cnt++] = pa;
-			return GL2_DART_PROBE_MEDIATED_QUIESCED;
+			return GL2_DART_PROBE_DEFER_USB;
 		case 0x380300000ULL:
 			ctx->forced_unmed[ctx->forced_cnt++] = pa;
 			return GL2_DART_PROBE_UNMEDIATED_LOCKED;
@@ -462,7 +501,7 @@ static bool pa_in_list(uint64_t pa, const uint64_t *list, size_t cnt)
 }
 
 static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
-			  bool dump_list)
+			  bool dump_list, bool audit_overlaps)
 {
 	struct gl2_pt_state *pt = calloc(1, sizeof(*pt));
 	size_t ft_bytes = (size_t)gl2_pt_frame_table_bytes(DTB_RAM_SIZE);
@@ -497,9 +536,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 
 	memset(&sctx, 0, sizeof(sctx));
 	sctx.mode = mode;
-	if (gl2_pt_dma_inventory_from_fdt(pt, fdt,
-					  (mode != SIM_CLEAN) ? sim_live_probe : NULL,
-					  (mode != SIM_CLEAN) ? &sctx : NULL,
+	if (gl2_pt_dma_inventory_from_fdt(pt, fdt, sim_live_probe, &sctx,
 					  &inv_total, &inv_unmed) != 0) {
 		fprintf(stderr, "FAIL: %s: gl2_pt_dma_inventory_from_fdt failed\n", path);
 		free(frames);
@@ -508,6 +545,28 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		return 1;
 	}
 	assert(pt->dma.tunable_overflow == 0U);
+	if (mode == SIM_OFF_J713) {
+		static const uint64_t usb_pas[4] = {
+			0x402f00000ULL, 0x402f80000ULL, 0x40af00000ULL, 0x40af80000ULL,
+		};
+
+		/* Pre-ADOPT: 16 mediated / 24 unmediated; deferred USB windows are NOT RO. */
+		assert(inv_total == 40U && inv_total - inv_unmed == 16U && inv_unmed == 24U);
+		for (size_t u = 0; u < 4U; u++)
+			assert(!gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
+		/* Run ADOPT: all 4 deferred USB DARTs promote -> 20 mediated / 20 unmediated. */
+		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
+		size_t post_unmed = 0U;
+
+		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)
+				post_unmed++;
+		}
+		assert(post_unmed == 20U && inv_total - post_unmed == 20U);
+		for (size_t u = 0; u < 4U; u++)
+			assert(gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
+		inv_unmed = post_unmed;
+	}
 	pt->active = 1U;
 
 	size_t claimed_ok = 0, claimed_unmed = 0, skipped_small = 0, sart_ok = 0;
@@ -549,8 +608,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		}
 
 		bool expect_exempt = dart_expected_exempt(fdt, node, m, size) ||
-				     (mode != SIM_CLEAN && pa_in_list(pa, sctx.forced_unmed,
-								      sctx.forced_cnt));
+				     pa_in_list(pa, sctx.forced_unmed, sctx.forced_cnt);
 
 		rc = gl2_pt_dma_dart_register_mmio_ex(pt, 0, pa, size, m->flags, &detail);
 		if (expect_exempt) {
@@ -587,9 +645,55 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		}
 		assert(found);
 	}
+	/*
+	 * Verify the monitor's RO-protected overlap predicate covers
+	 * every byte of each mediated inventory window and NO neighboring page
+	 * outside an inventoried mediated DART/SART block (including 0x5018a4000,
+	 * ANE scratch inside the 32 MiB ane@500000000 MMIO window).
+	 */
+	for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if (r->state & GL2_DMA_MMIO_S_UNMEDIATED)
+			continue;
+		assert(gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+		uint64_t probes[2] = {
+			(r->pa_base >= 0x4000ULL) ? (r->pa_base - 0x4000ULL) : 0ULL,
+			r->pa_base + r->size,
+		};
+		for (int p = 0; p < 2; p++) {
+			uint64_t pg = probes[p];
+
+			if (!pg)
+				continue;
+			bool in_other = false;
+
+			for (uint32_t j = 0; j < pt->dma.mmio_count; j++) {
+				const struct gl2_pt_dma_mmio_range *rj = &pt->dma.mmio[j];
+
+				if (rj->state & GL2_DMA_MMIO_S_UNMEDIATED)
+					continue;
+				if (pg < rj->pa_base + rj->size && pg + 0x4000ULL > rj->pa_base) {
+					in_other = true;
+					break;
+				}
+			}
+			if (!in_other && gl2_pt_dma_mmio_overlaps(pt, pg, 0x4000ULL)) {
+				fprintf(stderr, "FAIL: %s: RO overlap leaked outside mediated window %#lx+%#x onto %#lx\n",
+					path, (unsigned long)r->pa_base, r->size, (unsigned long)pg);
+				failures++;
+			}
+		}
+	}
+	if (gl2_pt_dma_mmio_overlaps(pt, 0x5018a4000ULL, 0x4000ULL)) {
+		fprintf(stderr, "FAIL: %s: RO overlap covers non-IOMMU ANE page 0x5018a4000\n", path);
+		failures++;
+	}
+
 	if (mode == SIM_OFF_J713) {
-		assert(sctx.expected_quiesced_cnt == 9U);
+		assert(sctx.expected_quiesced_cnt == 7U);
 		assert(sctx.forced_cnt == 1U);
+		assert(inv_total == 40U && inv_total - inv_unmed == 20U && inv_unmed == 20U);
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
@@ -600,6 +704,182 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 	       inv_total, inv_total - inv_unmed, inv_unmed, pt->dma.tunable_count,
 	       pt->dma.leaf_mmio_count, pt->dma.pd_psreg_count,
 	       claimed_ok, claimed_unmed, sart_ok, skipped_small, failures);
+	if (mode == SIM_CLEAN) {
+		/* Assert exact REG-OVERLAP and LEAF-PD-OVERLAP sets per tree. */
+		struct exp_reg_ov {
+			uint64_t npa;
+			uint64_t nsz;
+			uint64_t mpa;
+			bool seen;
+		};
+		struct exp_reg_ov j716c_exp[] = {
+			{ 0x2b0000000ULL, 0x4000000ULL, 0x2b2180000ULL, false },
+			{ 0x488000000ULL, 0x4000000ULL, 0x48a180000ULL, false },
+			{ 0x390000000ULL, 0x4000000ULL, 0x392180000ULL, false },
+			{ 0x300000000ULL, 0x4000000ULL, 0x302180000ULL, false },
+			{ 0x304000000ULL, 0x4000000ULL, 0x306180000ULL, false },
+		};
+		/*
+		 * Known enabled enclosing overlaps outside the three lab trees.
+		 * Every entry is explicitly justified; T8132 and T6040/T6041
+		 * split their ANE engine reg and must stay absent here.
+		 */
+		static const struct {
+			int reg_idx;
+			uint64_t npa;
+			uint64_t nsz;
+			uint64_t mpa;
+		} known_enabled_ov[] = {
+			/*
+			 * Unsplit 32 MiB ANE engine reg[0] on SoCs bound to the
+			 * ane_t6021 driver path (not yet split around DARTs):
+			 * T8112, T6020/T6021/T6022, T6030, T8122, T6031.
+			 */
+			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b800000ULL },
+			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b810000ULL },
+			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b820000ULL },
+			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285800000ULL },
+			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285810000ULL },
+			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285820000ULL },
+			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309800000ULL },
+			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309810000ULL },
+			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309820000ULL },
+			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311800000ULL },
+			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311810000ULL },
+			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311820000ULL },
+			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9800000ULL },
+			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9810000ULL },
+			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9820000ULL },
+			/*
+			 * DCP disp-0 reg[1]: never ioremapped by dcp.c (which
+			 * maps reg[0] and named ps/pmgr/pmc windows only). Its
+			 * reachability through the unmediated display IOMMU is
+			 * covered by the residual-exposure section of
+			 * src/gl2_ptmon_abi.md.
+			 */
+			{ 1, 0x288000000ULL, 0x4000000ULL, 0x289300000ULL },
+			{ 1, 0x314000000ULL, 0x4000000ULL, 0x315300000ULL },
+			{ 1, 0x48c000000ULL, 0x4000000ULL, 0x48d300000ULL },
+			{ 1, 0x50c000000ULL, 0x4000000ULL, 0x50d300000ULL },
+			{ 1, 0x2288000000ULL, 0x4000000ULL, 0x2289300000ULL },
+		};
+		const char *base = strrchr(path, '/');
+
+		base = base ? base + 1 : path;
+		bool is_j313 = strstr(base, "j313") != NULL;
+		bool is_j713 = strstr(base, "j713") != NULL;
+		bool is_j716c = strstr(base, "j716c") != NULL;
+		struct exp_reg_ov *exp_reg = is_j716c ? j716c_exp : NULL;
+		size_t exp_reg_cnt = is_j716c ? (sizeof(j716c_exp) / sizeof(j716c_exp[0])) : 0U;
+		size_t exp_leaf_pd_cnt = is_j713 ? 15U : 0U;
+		size_t got_leaf_pd_cnt = 0U;
+		int off = -1, depth = 0;
+
+		while ((off = fdt_next_node(fdt, off, &depth)) >= 0) {
+			const char *nm = fdt_get_name(fdt, off, NULL);
+
+			if (!nm || strncmp(nm, "memory", 6) == 0 ||
+			    strncmp(nm, "reserved-memory", 15) == 0)
+				continue;
+			for (int ri = 0; ri < 32; ri++) {
+				uint64_t npa = 0, nsz = 0;
+
+				if (!read_reg_idx_translated(fdt, off, ri, &npa, &nsz))
+					break;
+				if (!nsz)
+					continue;
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->state & GL2_DMA_MMIO_S_UNMEDIATED)
+						continue;
+					if (npa < r->pa_base + r->size && npa + nsz > r->pa_base) {
+						bool exact = (npa == r->pa_base && nsz == r->size);
+						bool contained = (npa >= r->pa_base &&
+								  npa + nsz <= r->pa_base + r->size);
+						if (!exact && !contained) {
+							bool matched = false;
+
+							for (size_t e = 0; e < exp_reg_cnt; e++) {
+								if (!exp_reg[e].seen &&
+								    exp_reg[e].npa == npa &&
+								    exp_reg[e].nsz == nsz &&
+								    exp_reg[e].mpa == r->pa_base) {
+									exp_reg[e].seen = true;
+									matched = true;
+									break;
+								}
+							}
+							if (audit_overlaps)
+								printf("  REG-OVERLAP %s reg[%d]=0x%lx+0x%lx (%s) overlaps mediated[%u] 0x%lx+0x%x\n",
+								       nm, ri, (unsigned long)npa,
+								       (unsigned long)nsz,
+								       node_okay(fdt, off) ? "okay" : "disabled",
+								       i, (unsigned long)r->pa_base, r->size);
+							if (!matched && (is_j313 || is_j713 || is_j716c)) {
+								fprintf(stderr, "FAIL: %s: unexpected REG-OVERLAP %s reg[%d]=0x%lx+0x%lx -> mediated 0x%lx\n",
+									path, nm, ri, (unsigned long)npa,
+									(unsigned long)nsz,
+									(unsigned long)r->pa_base);
+								failures++;
+							} else if (!(is_j313 || is_j713 || is_j716c) &&
+								   node_okay(fdt, off)) {
+								bool known = false;
+
+								for (size_t e = 0; e < sizeof(known_enabled_ov) / sizeof(known_enabled_ov[0]); e++) {
+									if (known_enabled_ov[e].reg_idx == ri &&
+									    known_enabled_ov[e].npa == npa &&
+									    known_enabled_ov[e].nsz == nsz &&
+									    known_enabled_ov[e].mpa == r->pa_base) {
+										known = true;
+										break;
+									}
+								}
+								if (!known) {
+									fprintf(stderr, "FAIL: %s: unexpected enabled REG-OVERLAP %s reg[%d]=0x%lx+0x%lx -> mediated 0x%lx\n",
+										path, nm, ri, (unsigned long)npa,
+										(unsigned long)nsz,
+										(unsigned long)r->pa_base);
+									failures++;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for (size_t e = 0; e < exp_reg_cnt; e++) {
+			if (!exp_reg[e].seen) {
+				fprintf(stderr, "FAIL: %s: missing expected REG-OVERLAP 0x%lx+0x%lx -> 0x%lx\n",
+					path, (unsigned long)exp_reg[e].npa,
+					(unsigned long)exp_reg[e].nsz,
+					(unsigned long)exp_reg[e].mpa);
+				failures++;
+			}
+		}
+		for (uint32_t i = 0; i < pt->dma.leaf_mmio_count; i++) {
+			uint64_t lb = pt->dma.leaf_mmio[i].pa_base;
+			uint64_t ls = pt->dma.leaf_mmio[i].size;
+
+			for (uint32_t k = 0; k < pt->dma.pd_psreg_count; k++) {
+				uint64_t ps = pt->dma.pd_psregs[k];
+				uint64_t pg = ps & ~0x3FFFULL;
+
+				if (pg >= lb && pg - lb < ls) {
+					got_leaf_pd_cnt++;
+					if (audit_overlaps)
+						printf("  LEAF-PD-OVERLAP leaf[%u]=0x%lx+0x%lx overlaps pd_psreg[%u]=0x%lx\n",
+						       i, (unsigned long)lb, (unsigned long)ls,
+						       k, (unsigned long)ps);
+				}
+			}
+		}
+		if ((is_j313 || is_j713 || is_j716c) && got_leaf_pd_cnt != exp_leaf_pd_cnt) {
+			fprintf(stderr, "FAIL: %s: LEAF-PD-OVERLAP count %zu != expected %zu\n",
+				path, got_leaf_pd_cnt, exp_leaf_pd_cnt);
+			failures++;
+		}
+	}
 	if (dump_list) {
 		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
 			const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
@@ -631,12 +911,15 @@ static int check_dtb(const char *path, bool dump_list)
 		free(fdt);
 		return 1;
 	}
-	bool is_j713 = strstr(path, "j713") != NULL;
-	int rc = check_dtb_pass(path, fdt, SIM_CLEAN, dump_list && !is_j713) |
-		 check_dtb_pass(path, fdt, SIM_LIVE, false);
+	const char *base = strrchr(path, '/');
+
+	base = base ? base + 1 : path;
+	bool is_j713 = strstr(base, "j713") != NULL;
+	int rc = check_dtb_pass(path, fdt, SIM_CLEAN, dump_list && !is_j713, dump_list) |
+		 check_dtb_pass(path, fdt, SIM_LIVE, false, false);
 
 	if (is_j713)
-		rc |= check_dtb_pass(path, fdt, SIM_OFF_J713, dump_list);
+		rc |= check_dtb_pass(path, fdt, SIM_OFF_J713, dump_list, false);
 
 	free(fdt);
 	return rc;

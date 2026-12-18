@@ -432,7 +432,9 @@ struct gl2_pt_host_ops {
 #define GL2_DMA_MMIO_S_MON_MAPPED	(1U << 5) /* Mapped into monitor mon_ttbr0 */
 #define GL2_DMA_MMIO_S_SART_SNAP	(1U << 6) /* SART boot entries snapshotted */
 #define GL2_DMA_MMIO_S_PROBED		(1U << 7) /* Probed unlocked at install/handoff */
-#define GL2_DMA_MMIO_S_DEFER_USB	(1U << 8) /* Live USB DART awaiting handoff reprobe */
+#define GL2_DMA_MMIO_S_DEFER_USB	(1U << 8) /* Live USB DART, decided at ADOPT */
+#define GL2_DMA_MMIO_S_ADOPTED		(1U << 9) /* DART processed and pinned by ADOPT finalize */
+#define GL2_DMA_MMIO_S_FAULTED		(1U << 10) /* Latched faulted after unrecoverable TTBR mismatch */
 
 struct gl2_pt_dma_mmio_range {
 	uint64_t pa_base;
@@ -470,6 +472,7 @@ struct gl2_pt_dma_tlbi_pin {
 #define GL2_PT_MAX_DMA_SART_PINS	64U
 #define GL2_PT_MAX_DMA_TUNABLES		1024U
 #define GL2_PT_MAX_DMA_LEAF_MMIO	128U
+#define GL2_PT_MAX_DMA_DEFER_LEAF	16U
 #define GL2_PT_MAX_DMA_PD_REGS		128U
 
 struct gl2_pt_dma_tunable {
@@ -481,6 +484,13 @@ struct gl2_pt_dma_tunable {
 struct gl2_pt_dma_leaf_mmio {
 	uint64_t pa_base;
 	uint64_t size;
+};
+
+struct gl2_pt_dma_defer_leaf {
+	uint64_t pa_base;
+	uint64_t size;
+	uint32_t mmio_idx; /* Deferred USB DART that owns this conditional leaf range */
+	uint32_t pad;
 };
 
 #define GL2_SART_PIN_ACTIVE		(1U << 0)
@@ -507,6 +517,7 @@ struct gl2_pt_dma_state {
 	uint32_t tunable_count;    /* Used entries in tunables[] */
 	uint32_t tunable_overflow; /* 1 if FDT contained more tunables than fit */
 	uint32_t leaf_mmio_count;  /* Used entries in leaf_mmio[] */
+	uint32_t defer_leaf_count; /* Used entries in defer_leaf_mmio[] */
 	uint32_t pd_psreg_count;   /* Used entries in pd_psregs[] */
 	uint64_t mon_mmio_l3_pa;
 	uint64_t tlbi_seq;
@@ -517,7 +528,9 @@ struct gl2_pt_dma_state {
 	struct gl2_pt_dma_sart_pin sart_pins[GL2_PT_MAX_DMA_SART_PINS];
 	struct gl2_pt_dma_tunable tunables[GL2_PT_MAX_DMA_TUNABLES];
 	struct gl2_pt_dma_leaf_mmio leaf_mmio[GL2_PT_MAX_DMA_LEAF_MMIO];
+	struct gl2_pt_dma_defer_leaf defer_leaf_mmio[GL2_PT_MAX_DMA_DEFER_LEAF];
 	uint64_t pd_psregs[GL2_PT_MAX_DMA_PD_REGS];
+	uint8_t mmio_probe_flags[GL2_PT_MAX_DMA_MMIO];
 };
 
 struct gl2_pt_frozen_slot {
@@ -839,6 +852,75 @@ bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
+
+/*
+ * Insert [pa_base, pa_base + size) into a sorted, disjoint, coalesced array of
+ * leaf MMIO ranges without relying on libc memmove (shared by loader and blob).
+ * Returns 0 on success or -1 on invalid range or capacity overflow.
+ */
+static inline int gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
+					      uint32_t *cnt_io, uint32_t max_cnt,
+					      uint64_t pa_base, uint64_t size)
+{
+	if (!arr || !cnt_io || size == 0ULL || pa_base > UINT64_MAX - (size - 1ULL))
+		return -1;
+	uint32_t cnt = *cnt_io;
+
+	if (cnt > max_cnt)
+		return -1;
+	uint64_t new_start = pa_base;
+	uint64_t new_end = pa_base + (size - 1ULL);
+	uint32_t ins = 0U;
+	uint32_t merge_cnt = 0U;
+
+	while (ins < cnt) {
+		uint64_t e_end = arr[ins].pa_base + (arr[ins].size - 1ULL);
+
+		if (e_end < new_start && (new_start - e_end) > 1ULL)
+			ins++;
+		else
+			break;
+	}
+	uint32_t cur = ins;
+
+	while (cur < cnt) {
+		uint64_t e_start = arr[cur].pa_base;
+		uint64_t e_end = e_start + (arr[cur].size - 1ULL);
+
+		if (new_end < e_start && (e_start - new_end) > 1ULL)
+			break;
+		if (e_start < new_start)
+			new_start = e_start;
+		if (e_end > new_end)
+			new_end = e_end;
+		merge_cnt++;
+		cur++;
+	}
+	if ((new_end - new_start) == UINT64_MAX)
+		return -1;
+	uint64_t new_size = (new_end - new_start) + 1ULL;
+
+	if (merge_cnt == 0U) {
+		if (cnt >= max_cnt)
+			return -1;
+		for (uint32_t k = cnt; k > ins; k--)
+			arr[k] = arr[k - 1U];
+		arr[ins].pa_base = new_start;
+		arr[ins].size = new_size;
+		*cnt_io = cnt + 1U;
+	} else {
+		arr[ins].pa_base = new_start;
+		arr[ins].size = new_size;
+		if (merge_cnt > 1U) {
+			uint32_t drop = merge_cnt - 1U;
+
+			for (uint32_t k = ins + 1U; k + drop < cnt; k++)
+				arr[k] = arr[k + drop];
+			*cnt_io = cnt - drop;
+		}
+	}
+	return 0;
+}
 
 #ifdef GL2_PT_HOST
 /* Host-only test controls for differential fast-path vs full-path testing */
