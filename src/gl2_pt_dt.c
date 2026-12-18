@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "gl2_ftpm_abi.h"
+#include "gl2_pt_core.h"
 #include "gl2_ptmon_abi.h"
 #include "gl2_pt_dt.h"
 #include "libfdt/libfdt.h"
@@ -210,5 +211,427 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 	for (size_t i = 0; i < n_dt_cpus; i++)
 		dt_mpidrs_out[i] = dt_mpidrs[i];
 	*n_dt_cpus_out = n_dt_cpus;
+	return 0;
+}
+
+/* --- Boot-time DART/SART DMA MMIO inventory from handoff FDT --- */
+
+static bool gl2_dt_ranges_overlap(uint64_t a0, uint64_t asz,
+				  uint64_t b0, uint64_t bsz)
+{
+	if (asz == 0ULL || bsz == 0ULL)
+		return false;
+	uint64_t a1 = (a0 > UINT64_MAX - (asz - 1ULL)) ? UINT64_MAX : a0 + (asz - 1ULL);
+	uint64_t b1 = (b0 > UINT64_MAX - (bsz - 1ULL)) ? UINT64_MAX : b0 + (bsz - 1ULL);
+
+	return a0 <= b1 && b0 <= a1;
+}
+
+int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			     uint64_t size, uint16_t kind, uint16_t flags,
+			     bool unmediated)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	if (kind != GL2_PT_DMA_MMIO_KIND_DART && kind != GL2_PT_DMA_MMIO_KIND_SART)
+		return -1;
+	if (size == 0ULL || size > 0xFFFF0000ULL ||
+	    pa_base > UINT64_MAX - (size - 1ULL))
+		return -1;
+	if (!unmediated &&
+	    ((pa_base & GL2_PT_PAGE_MASK) != 0ULL || (size & GL2_PT_PAGE_MASK) != 0ULL))
+		return -1;
+	if (!unmediated &&
+	    (gl2_dt_ranges_overlap(pa_base, size, pt->boot.ram_base, pt->boot.ram_size) ||
+	     gl2_dt_ranges_overlap(pa_base, size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	     gl2_dt_ranges_overlap(pa_base, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	     gl2_dt_ranges_overlap(pa_base, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size)))
+		return -1;
+
+	uint32_t cnt = pt->dma.mmio_count;
+
+	for (uint32_t i = 0; i < cnt; i++) {
+		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if (r->pa_base == pa_base && r->size == size && r->kind == kind) {
+			bool r_unmed = (r->state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U;
+
+			if (r_unmed == unmediated && (r_unmed || r->flags == flags))
+				return 0;
+			return -1;
+		}
+		if (!unmediated && !(r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+		    gl2_dt_ranges_overlap(pa_base, size, r->pa_base, r->size))
+			return -1;
+	}
+	if (cnt >= GL2_PT_MAX_DMA_MMIO)
+		return -1;
+
+	struct gl2_pt_dma_mmio_range *dst = &pt->dma.mmio[cnt];
+
+	memset(dst, 0, sizeof(*dst));
+	dst->pa_base = pa_base;
+	dst->size = (uint32_t)size;
+	dst->kind = kind;
+	dst->flags = flags;
+	dst->state = GL2_DMA_MMIO_S_BOOT_INV | (unmediated ? GL2_DMA_MMIO_S_UNMEDIATED : 0U);
+	pt->dma.mmio_count = cnt + 1U;
+	return 0;
+}
+
+static bool gl2_dt_ends_with(const char *s, const char *suf)
+{
+	size_t sl = strlen(s);
+	size_t fl = strlen(suf);
+
+	return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+}
+
+static bool gl2_dt_starts_with(const char *s, const char *pre)
+{
+	return strncmp(s, pre, strlen(pre)) == 0;
+}
+
+static bool gl2_dt_node_okay(const void *fdt, int node)
+{
+	const char *st = fdt_getprop(fdt, node, "status", NULL);
+
+	return !st || strcmp(st, "okay") == 0 || strcmp(st, "ok") == 0;
+}
+
+static uint64_t gl2_dt_read_cells(const fdt32_t *p, int ncells)
+{
+	uint64_t v = 0ULL;
+
+	for (int i = 0; i < ncells; i++)
+		v = (v << 32) | (uint64_t)fdt32_to_cpu(p[i]);
+	return v;
+}
+
+static bool gl2_dt_read_reg0(const void *fdt, int node,
+			     uint64_t *pa_out, uint64_t *sz_out)
+{
+	int parent = fdt_parent_offset(fdt, node);
+
+	if (parent < 0)
+		return false;
+	int ac = fdt_address_cells(fdt, parent);
+	int sc = fdt_size_cells(fdt, parent);
+
+	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
+		return false;
+
+	int len = 0;
+	const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &len);
+
+	if (!reg || len < (ac + sc) * 4)
+		return false;
+
+	uint64_t addr = gl2_dt_read_cells(reg, ac);
+	uint64_t size = gl2_dt_read_cells(reg + ac, sc);
+
+	/* Translate iteratively through ancestor 'ranges' properties */
+	int cur = parent;
+
+	while (cur > 0) {
+		int gp = fdt_parent_offset(fdt, cur);
+
+		if (gp < 0)
+			return false;
+		int rlen = 0;
+		const fdt32_t *ranges = fdt_getprop(fdt, cur, "ranges", &rlen);
+
+		if (ranges && rlen > 0) {
+			int pac = fdt_address_cells(fdt, gp);
+
+			if (pac < 1 || pac > 2)
+				return false;
+			int stride = ac + pac + sc;
+			int nwords = rlen / 4;
+			bool mapped = false;
+
+			for (int i = 0; i + stride <= nwords; i += stride) {
+				uint64_t cbase = gl2_dt_read_cells(ranges + i, ac);
+				uint64_t pbase = gl2_dt_read_cells(ranges + i + ac, pac);
+				uint64_t rsz = gl2_dt_read_cells(ranges + i + ac + pac, sc);
+
+				if (addr >= cbase && (addr - cbase) < rsz) {
+					if (pbase > UINT64_MAX - (addr - cbase))
+						return false;
+					addr = pbase + (addr - cbase);
+					mapped = true;
+					break;
+				}
+			}
+			if (!mapped)
+				return false;
+			ac = pac;
+		}
+		sc = fdt_size_cells(fdt, gp);
+		if (sc < 1 || sc > 2)
+			sc = 2;
+		cur = gp;
+	}
+
+	*pa_out = addr;
+	*sz_out = size;
+	return true;
+}
+
+static bool gl2_dt_node_is_exempt_consumer_self(const void *fdt, int node)
+{
+	int clen = 0;
+	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+
+	if (compat && clen > 0 && compat[clen - 1] == '\0') {
+		int pos = 0;
+
+		while (pos < clen) {
+			const char *c = compat + pos;
+
+			if (strcmp(c, "apple,display-subsystem") == 0 ||
+			    gl2_dt_ends_with(c, "-dcp") ||
+			    gl2_dt_ends_with(c, "-dcpext") ||
+			    strcmp(c, "apple,dcp") == 0 ||
+			    strcmp(c, "apple,dcpext") == 0)
+				return true;
+			pos += (int)strlen(c) + 1;
+		}
+	}
+
+	const char *handoff = fdt_getprop(fdt, node, "apple,rtkit-handoff", NULL);
+
+	if (handoff &&
+	    (strcmp(handoff, "mtp-live-v1") == 0 || strcmp(handoff, "dcp-live-v1") == 0))
+		return true;
+	return false;
+}
+
+static bool gl2_dt_dart_has_exempt_consumer(const void *fdt, uint32_t dart_ph)
+{
+	if (dart_ph == 0U || dart_ph == UINT32_MAX)
+		return false;
+
+	int node = -1;
+	int depth = 0;
+
+	while ((node = fdt_next_node(fdt, node, &depth)) >= 0) {
+		if (!gl2_dt_node_okay(fdt, node))
+			continue;
+		int ilen = 0;
+		const fdt32_t *iommus = fdt_getprop(fdt, node, "iommus", &ilen);
+
+		if (!iommus || ilen < 4)
+			continue;
+
+		bool is_exempt = gl2_dt_node_is_exempt_consumer_self(fdt, node);
+
+		if (!is_exempt) {
+			int par = fdt_parent_offset(fdt, node);
+
+			if (par > 0 && gl2_dt_node_is_exempt_consumer_self(fdt, par))
+				is_exempt = true;
+		}
+		if (!is_exempt)
+			continue;
+
+		int nwords = ilen / 4;
+		int i = 0;
+
+		while (i < nwords) {
+			uint32_t ph = fdt32_to_cpu(iommus[i++]);
+
+			if (ph == dart_ph)
+				return true;
+			int tgt = fdt_node_offset_by_phandle(fdt, ph);
+			int cells = 1;
+
+			if (tgt >= 0) {
+				int clen = 0;
+				const fdt32_t *cp = fdt_getprop(fdt, tgt, "#iommu-cells", &clen);
+
+				if (cp && clen == 4)
+					cells = (int)fdt32_to_cpu(*cp);
+			}
+			if (cells < 0)
+				break;
+			i += cells;
+		}
+	}
+	return false;
+}
+
+static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
+				 uint16_t *flags_out, bool *unmed_compat_out)
+{
+	int clen = 0;
+	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+
+	if (!compat || clen <= 0 || compat[clen - 1] != '\0')
+		return false;
+
+	bool saw_dart = false;
+	bool saw_sart = false;
+	bool force_unmed = false;
+	int pos = 0;
+
+	/* First pass: inspect all compat strings for explicit exempt/specific tags */
+	while (pos < clen) {
+		const char *c = compat + pos;
+
+		if (gl2_dt_starts_with(c, "apple,")) {
+			if (gl2_dt_ends_with(c, "-dart") || gl2_dt_ends_with(c, "-dart-gen3") ||
+			    gl2_dt_ends_with(c, "-dart-smmu"))
+				saw_dart = true;
+			if (gl2_dt_ends_with(c, "-sart"))
+				saw_sart = true;
+			if (strcmp(c, "apple,t6000-display-dart") == 0 ||
+			    strcmp(c, "apple,t8140-ane-dart") == 0 ||
+			    strcmp(c, "apple,t8142-ane-dart") == 0 ||
+			    gl2_dt_ends_with(c, "-dart-gen3") ||
+			    gl2_dt_ends_with(c, "-dart-smmu") ||
+			    (gl2_dt_starts_with(c, "apple,t8152-") && gl2_dt_ends_with(c, "-dart")))
+				force_unmed = true;
+		}
+		pos += (int)strlen(c) + 1;
+	}
+
+	if (!saw_dart && !saw_sart)
+		return false;
+
+	if (force_unmed) {
+		*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART : GL2_PT_DMA_MMIO_KIND_SART;
+		*flags_out = 0U;
+		*unmed_compat_out = true;
+		return true;
+	}
+
+	/* Second pass: match most-specific compatible in node order (matches Linux __of_match_node) */
+	pos = 0;
+	while (pos < clen) {
+		const char *c = compat + pos;
+
+		if (saw_dart) {
+			if (strcmp(c, "apple,t8103-dart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_DART;
+				*flags_out = 0U;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t8103-usb4-dart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_DART;
+				*flags_out = (uint16_t)GL2_PT_DART_MMIO_F_T8020_USB4;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t6000-dart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_DART;
+				*flags_out = (uint16_t)GL2_PT_DART_MMIO_F_DART2_FMT;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t8110-dart") == 0 ||
+			    strcmp(c, "apple,t8132-dart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_DART;
+				*flags_out = (uint16_t)(GL2_PT_DART_MMIO_F_T8110 |
+							GL2_PT_DART_MMIO_F_DART2_FMT);
+				*unmed_compat_out = false;
+				return true;
+			}
+		} else {
+			if (strcmp(c, "apple,t6050-sart") == 0 ||
+			    strcmp(c, "apple,t8152-sart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_SART;
+				*flags_out = (uint16_t)GL2_PT_SART_MMIO_F_V4;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t6000-sart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_SART;
+				*flags_out = (uint16_t)GL2_PT_SART_MMIO_F_V3;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t8103-sart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_SART;
+				*flags_out = (uint16_t)GL2_PT_SART_MMIO_F_V2;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t8015-sart") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_SART;
+				*flags_out = 0U;
+				*unmed_compat_out = false;
+				return true;
+			}
+		}
+		pos += (int)strlen(c) + 1;
+	}
+
+	/* Unknown DART/SART variant: record as unmediated (unsupported layout) */
+	*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART : GL2_PT_DMA_MMIO_KIND_SART;
+	*flags_out = 0U;
+	*unmed_compat_out = true;
+	return true;
+}
+
+int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
+				  gl2_pt_dart_locked_fn is_locked_fn,
+				  void *opaque, size_t *total_out,
+				  size_t *unmediated_out)
+{
+	if (!pt || !fdt || fdt_check_header(fdt) != 0)
+		return -1;
+
+	size_t total = 0, unmed = 0;
+	int node = -1;
+	int depth = 0;
+
+	while ((node = fdt_next_node(fdt, node, &depth)) >= 0) {
+		uint16_t kind = 0U, flags = 0U;
+		bool unmediated = false;
+
+		if (!gl2_dt_classify_node(fdt, node, &kind, &flags, &unmediated))
+			continue;
+
+		uint64_t pa = 0ULL, size = 0ULL;
+
+		if (!gl2_dt_read_reg0(fdt, node, &pa, &size))
+			continue;
+
+		if (size < GL2_PT_PAGE_SIZE || (pa & GL2_PT_PAGE_MASK) != 0ULL ||
+		    (size & GL2_PT_PAGE_MASK) != 0ULL)
+			unmediated = true;
+
+		if (kind == GL2_PT_DMA_MMIO_KIND_DART && !unmediated) {
+			if (fdt_getprop(fdt, node, "apple,bypass-sids", NULL) ||
+			    fdt_getprop(fdt, node, "apple,bypass-handoff-streams", NULL) ||
+			    fdt_getprop(fdt, node, "apple,retain-translation", NULL) ||
+			    fdt_getprop(fdt, node, "apple,managed-sids", NULL) ||
+			    fdt_getprop(fdt, node, "apple,clock-protection", NULL) ||
+			    gl2_dt_dart_has_exempt_consumer(fdt, fdt_get_phandle(fdt, node)))
+				unmediated = true;
+			else if (is_locked_fn &&
+				 is_locked_fn(fdt, node, pa, size, flags, opaque))
+				unmediated = true;
+		}
+
+		uint32_t before = pt->dma.mmio_count;
+
+		if (gl2_pt_dma_inventory_add(pt, pa, size, kind, flags, unmediated) != 0)
+			return -1;
+		if (pt->dma.mmio_count > before) {
+			total++;
+			if (unmediated)
+				unmed++;
+		}
+	}
+
+	pt->dma.inventory_sealed = 1U;
+	if (total_out)
+		*total_out = total;
+	if (unmediated_out)
+		*unmediated_out = unmed;
 	return 0;
 }

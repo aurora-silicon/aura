@@ -452,8 +452,9 @@ struct gl2_pt_dma_mmio_range {
  * completes a verified CTC flush).
  */
 struct gl2_pt_dma_tlbi_pin {
-	uint32_t pfn_and_kind; /* [29:0]=pfn, bit 30=is_dart_pt, bit 31=is_aux */
-	uint32_t pad;
+	uint32_t pfn_and_kind; /* [29:0]=start_pfn, bit 30=is_dart_pt, bit 31=is_aux */
+	uint16_t count;        /* Number of contiguous PFNs (>= 1) */
+	uint16_t pad;
 	uint64_t seq;          /* Monotonic tlbi_seq assigned when queued */
 	uint64_t need_pins[4]; /* 256-bit mask matching ttbr_pins[0..255] */
 	uint64_t need_ctc[2];  /* 128-bit mask matching mmio[0..127] */
@@ -481,6 +482,7 @@ struct gl2_pt_dma_state {
 	uint32_t tlbi_pin_count;
 	uint32_t mon_mmio_next_slot;
 	uint32_t sart_pin_count;
+	uint32_t inventory_sealed; /* 1 once loader finishes populating boot DMA inventory */
 	uint64_t mon_mmio_l3_pa;
 	uint64_t tlbi_seq;
 	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];

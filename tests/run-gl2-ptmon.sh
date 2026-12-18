@@ -11,7 +11,7 @@ cflags="-std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,unde
 libfdt_cflags="-std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer
     -fno-sanitize-recover=undefined -Isrc"
 libfdt_objs=""
-for f in fdt fdt_ro fdt_rw fdt_wip fdt_sw fdt_empty_tree fdt_strerror fdt_check; do
+for f in fdt fdt_ro fdt_rw fdt_wip fdt_sw fdt_empty_tree fdt_strerror fdt_check fdt_addresses; do
     ${CC:-cc} $libfdt_cflags -c "src/libfdt/$f.c" -o "$tmp/$f.o"
     libfdt_objs="$libfdt_objs $tmp/$f.o"
 done

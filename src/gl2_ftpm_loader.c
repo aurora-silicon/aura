@@ -25,6 +25,7 @@
 #include "adt.h"
 #include "cpu_regs.h"
 #include "ctxr_exec.h"
+#include "exception.h"
 #include "heapblock.h"
 #include "memory.h"
 #include "smp.h"
@@ -769,6 +770,55 @@ static size_t gl2_pt_collect_no_block_ranges(u64 dram_base, u64 ctxr_base,
 	return n;
 }
 
+static bool gl2_pt_loader_dart_is_locked(const void *fdt, int node, uint64_t pa,
+					 uint64_t size, uint32_t dart_flags,
+					 void *opaque)
+{
+	(void)opaque;
+	int len = 0;
+	const fdt32_t *pd = fdt_getprop(fdt, node, "power-domains", &len);
+	int ps = (pd && len >= 4) ? fdt_node_offset_by_phandle(fdt, fdt32_ld(pd)) : -1;
+	const fdt32_t *reg = (ps < 0) ? NULL : fdt_getprop(fdt, ps, "reg", &len);
+
+	if (!reg || len < 4 ||
+	    fdt_node_check_compatible(fdt, ps, "apple,t8103-pmgr-pwrstate") != 0)
+		return false;
+
+	int pmgr_node = fdt_parent_offset(fdt, ps);
+	const fdt32_t *preg = (pmgr_node < 0) ? NULL : fdt_getprop(fdt, pmgr_node, "reg", &len);
+
+	if (!preg || len < 8)
+		return false;
+	u64 pmgr_base = ((u64)fdt32_ld(&preg[0]) << 32) | fdt32_ld(&preg[1]);
+
+	if (!pmgr_base)
+		return false;
+
+	enum exc_guard_t prev = exc_guard;
+	int faults = exc_count;
+	bool locked = false;
+
+	exc_guard = GUARD_MARK | GUARD_SILENT;
+	u32 pwr = read32(pmgr_base + fdt32_ld(reg));
+
+	if (exc_count == faults && ((pwr >> 4) & 0xFU) == 0xFU) {
+		bool is_t8110 = (dart_flags & GL2_PT_DART_MMIO_F_T8110) != 0U;
+		u64 lock_off = is_t8110 ? 0x200ULL : 0x60ULL;
+		u32 lock_bit = is_t8110 ? (1U << 0) : (1U << 15);
+
+		if (size >= lock_off + 4ULL) {
+			u32 v = read32(pa + lock_off);
+
+			sysop("dsb sy");
+			sysop("isb");
+			if (exc_count == faults && (v & lock_bit) != 0U)
+				locked = true;
+		}
+	}
+	exc_guard = prev;
+	return locked;
+}
+
 static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag,
 			       u64 carveout_pa,
@@ -907,6 +957,17 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 
 		/* Restore GL2 runtime monitor-TTBR0 virtual address for frame table */
 		pt->frame_table_va = (uintptr_t)GL2_PT_MON_FT_VA_BASE;
+
+		/* Populate sealed boot-time DART/SART DMA MMIO inventory from handoff FDT */
+		size_t inv_total = 0, inv_unmed = 0;
+
+		if (gl2_pt_dma_inventory_from_fdt(pt, fdt, gl2_pt_loader_dart_is_locked,
+						  NULL, &inv_total, &inv_unmed) != 0) {
+			printf("GL2-PTMon: DMA MMIO inventory failed (overflow or conflict)\n");
+			goto fail;
+		}
+		printf("GL2-PTMon: DMA inventory %zu windows (%zu mediated, %zu unmediated)\n",
+		       inv_total, inv_total - inv_unmed, inv_unmed);
 	}
 
 	pt->phys_map_va_base = (uintptr_t)GL2_PT_MON_PHYS_VA_BASE;

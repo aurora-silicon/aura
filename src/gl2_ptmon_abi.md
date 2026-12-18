@@ -167,7 +167,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
 | `0x0100` | `VERSION` | `0..0` | `x0 = 0x0001000E`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0`, `GUEST_VBAR` (PT/scanner/DMA bits clear) | All supported feature bits including `EXEC_APPROVE`, `DMA_DART` (bit 22), `DMA_SART` (bit 23), `PATCH_EXEC` (bit 24), `ADOPT_DIAG` (bit 25), and `GUEST_VBAR` (bit 26) (`REGS_MODE = 0`) |
-| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..27)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23) = 0`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 64`, `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23)`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 64`, `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..27)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23) = 0`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 256` (64 per DART; coalesced range records), `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 10880`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23)`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 256` (64 per DART; coalesced range records), `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk, monitor-window freeze, and initial kernel-text scan + promotion (`ORDINARY -> KERNEL_EXEC`) |
 | `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
@@ -197,13 +197,13 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x011D` | `GET_LAST_ERR` | `x1 = target_cpu` (or `0xFFFFFFFF` = self), `x2 = field` (`0`=summary, `1`=arg0, `2`=arg1, `3`=seq, `4`=code, `5`=op; ABI v1.12: `6`=adopt_pa, `7`=adopt_va, `8`=adopt_rule, `9`=adopt_insn, `10`=adopt_pte), `x3 = flags` (`BIT(0)` = clear, fields `0..5` only) | `x0 = 0`, `x1 = val` | Returns last refusal details (`field=0`: `err32 \| op16<<32 \| seq16<<48`) or structured `ADOPT` refusal fields (`6..10`) without debugger | Identical |
 | `0x011E` | `SET_PANIC_ENTRY` | `x1 = entry_va` (`0` = clear before arming), `x2 = panic_arg`, `x3..x5 = 0` | `x0 = 0`, `x1 = 0` | Registers kernel upper-half panic entry for non-intact GL2 aborts (`GXF_ABORT_EL1`, bad SP); 4-byte aligned upper-half VA | Same, plus walks `kernel_root_pa` to verify `entry_va` maps to `KERNEL_EXEC` |
 | `0x011F` | `PATCH_EXEC` | `x1 = target_va`, `x2 = insn \| buf_pa \| u64`, `x3 = word_count`, `x4 = flags`, `x5 = 0` | `x0 = -95` (`REGS`) / `0`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Mediated write to a `KERNEL_EXEC` frame (single word, 1..64 word range/fill, or 64-bit literal) via `mon_ttbr0` after instruction scanning + D-cache/I-cache maintenance |
-| `0x0120` | `DART_REGISTER_MMIO` | `x1 = pa_base`, `x2 = size`, `x3 = flags` (`BIT(0)` = T8110 layout, `BIT(1)` = DART2 PTE format, `BIT(2)` = T8020 USB4 64-stream layout) | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Registers a 16 KiB-aligned DART MMIO window outside RAM/monitor carveouts (up to `GL2_PT_MAX_DMA_MMIO` = 128); rejects Stage-1 writable and Stage-2 mappings overlapping it (idempotent on exact match) |
-| `0x0121` | `DART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RW (SPRR slot 8) inside a registered DART window; rejects TCR bypass bits, pins valid `TTBR` `DART_PT` roots idempotently, defers old-root unpins until a completed non-range TLB invalidate (`BUSY == 0`), and drains matching per-(DART, SID) deferred PTE/TTBR pins on verified TLB flush completion |
+| `0x0120` | `DART_REGISTER_MMIO` | `x1 = pa_base`, `x2 = size`, `x3 = flags` (`BIT(0)` = T8110 layout, `BIT(1)` = DART2 PTE format, `BIT(2)` = T8020 USB4 64-stream layout) | `x0 = -95` (`REGS` or unmediated) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Claim-only after `ADOPT`: matches an exact entry in the loader-built sealed DART/SART inventory (up to `GL2_PT_MAX_DMA_MMIO` = 128). Returns `-EOPNOTSUPP (-95)` if the loader marked the entry `UNMEDIATED`, `-EACCES (-13)` if absent or kind/flags mismatch. Flushes kernel TLBs, scans Stage-1/Stage-2 tables to reject writable or Stage-2 aliases, probes live TTBR/TCR/remap state, and maps the window into `mon_ttbr0` (idempotent once ready) |
+| `0x0121` | `DART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RO (SPRR slot 11, `G:R, N:RO`) inside a claimed DART window, then accesses hardware strictly through `mon_ttbr0` (never dereferencing `mmio_va`). Enforces per-layout offset, TCR bit, and exact `TLB_CMD` allowlists; rejects bypass bits and T8110 remap+translate/4L; pins valid `TTBR` `DART_PT` roots at matching depth; defers old-root and live-PTE unpins until a verified flush completes (requiring `CTC_FLUSH` `0x600` for non-leaf pins on `PARAMS2.CTC` DARTs) |
 | `0x0122` | `DART_WRITE_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = new_pte`, `x4 = lvl[1:0] \| F_MMIO[8]` | `x0 = -95` (`REGS`) / `0` or `-11` (`AGAIN`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Writes a validated DART branch (`lvl 1..2 ->` unlinked `DART_PT` child at `lvl+1` with matching format, strict tree) or leaf (`lvl 3 -> ORDINARY` RAM pinned against retype, or non-sensitive MMIO when `F_MMIO` set); displaced pins on live-TTBR tables remain held until matching DART TLB flush completes |
 | `0x0123` | `DART_CMPXCHG_ENTRY` | `x1 = tbl_pa`, `x2 = idx`, `x3 = old`, `x4 = new`, `x5 = lvl[1:0] \| F_MMIO[8]` | `x0 = -95` (`REGS`) / `0` or `-11`, `x1 = actual` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Atomic validated CAS on a `GL2_PT_FRAME_DART_PT` slot (rolls back acquired ref on `-EAGAIN`; defers displaced pin release on live tables until TLB flush) |
 | `0x0124` | `DART_WRITE_RANGE` | `x1 = tbl_pa`, `x2 = idx \| cnt<<32`, `x3 = first_pte`, `x4 = pa_step`, `x5 = mode[7:0] \| F_MMIO[8]` | `x0 = -95` (`REGS`) / `0` or `-11`, `x1 = fail_idx` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | All-or-nothing leaf `SET` (mode 0) or `CLEAR` (mode 1) for up to `GL2_PT_MAX_RANGE` (512) contiguous entries; returns `-EAGAIN` before mutating if deferred TLBI quarantine lacks capacity for live-table releases |
-| `0x0140` | `SART_REGISTER_MMIO` | `x1 = pa_base`, `x2 = size`, `x3 = flags` (`0`=v0, `BIT(0)`=v2, `BIT(1)`=v3, `BIT(2)`=v4) | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Registers a 16 KiB-aligned SART MMIO window outside RAM/monitor carveouts; rejects Stage-1 writable and Stage-2 mappings overlapping it |
-| `0x0141` | `SART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RW inside a registered SART window and validates every enabled SARTv0/v2/v3/v4 region strictly against `GL2_PT_FRAME_ORDINARY` RAM |
+| `0x0140` | `SART_REGISTER_MMIO` | `x1 = pa_base`, `x2 = size`, `x3 = flags` (`0`=v0, `BIT(0)`=v2, `BIT(1)`=v3, `BIT(2)`=v4) | `x0 = -95` (`REGS` or unmediated) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Claim-only after `ADOPT`: matches an exact entry in the loader-built sealed inventory (`-EOPNOTSUPP` if unmediated, `-EACCES` if absent or mismatch). Non-unmediated SART windows have their boot entries snapshotted and pinned at `ADOPT`; claim verifies no Stage-1 writable or Stage-2 aliases exist |
+| `0x0141` | `SART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RO (SPRR slot 11, `G:R, N:RO`) inside a claimed SART window, then accesses hardware strictly through `mon_ttbr0`. Allows only per-version `CONFIG`/`PADDR`/`SIZE` offsets, rejects unknown `CONFIG` bits and active zero-size entries (`flags != 0 && size == 0`), and validates/pins every enabled SARTv0/v2/v3/v4 region against `GL2_PT_FRAME_ORDINARY` RAM (or pre-existing non-RAM boot regions) |
 | `0x0142` | `DMA_CHECK_PA` | `x1 = pa`, `x2 = size`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Returns `0` iff `[pa, pa + size)` lies wholly in tracked non-frozen `GL2_PT_FRAME_ORDINARY` RAM |
 | `0x0150` | `SET_GUEST_VBAR` | `x1 = vbar_va`, `x2 = slot (0..3)`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Pre-arming write-once registration of canonical 2 KiB-aligned upper-half guest `VBAR_EL1` (`-EACCES` once any CPU is armed, `-EBUSY` if slot already set) | Same, plus walks `kernel_root_pa` to verify `KERNEL_EXEC` (`k_exec && !writable`) and pins the frame (`ref_cnt += 1`) against demotion |
 
@@ -1259,8 +1259,8 @@ satisfy:
 
 ### `0x0100` — `GL2_PT_OP_VERSION`
 * **Arguments:** none
-* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x0001000D` for v1.13; backwards-compatible with v1.4–v1.12 callers; v1.9 reserved for DMA isolation), `x1 = feature_flags`
-  (`L2_BLOCKS`..`CRASH_REC` on bits `0..21`; bits `22..23` reserved for v1.9 DMA;
+* **Returns:** `x0 = GL2_PT_ABI_VERSION` (`0x0001000E` for v1.14; backwards-compatible with v1.4–v1.13 callers), `x1 = feature_flags`
+  (`L2_BLOCKS`..`CRASH_REC` on bits `0..21`; `DMA_DART` bit 22, `DMA_SART` bit 23;
   `PATCH_EXEC` bit 24, `ADOPT_DIAG` bit 25, `GUEST_VBAR` bit 26).
 
 ### `0x0101` — `GL2_PT_OP_GET_CAPS`
@@ -1269,8 +1269,10 @@ satisfy:
   `MON_ASID`, `TCR_MUTABLE_MASK`, `SCTLR_MUTABLE_MASK`, `HCR_GUEST_MUST_SET`,
   `HCR_GUEST_MUST_CLR`, `MAX_RANGE`, `MODE`, `DIAG_RO_OFF`, `DIAG_RO_SIZE`,
   `TCR_SET_ONLY_MASK`, `TCR_CLR_ONLY_MASK`, `SCTLR_SET_ONLY_MASK`,
-  `SCTLR_CLR_ONLY_MASK`, `CRASH_RO_OFF`, `CRASH_RO_SIZE`; `22..24` reserved
-  for v1.9 DMA; `25`: `MAX_PATCH_WORDS`, `26`: `GUEST_VBAR_SLOTS`)
+  `SCTLR_CLR_ONLY_MASK`, `CRASH_RO_OFF`, `CRASH_RO_SIZE`, `22`: `MAX_DMA_MMIO`,
+  `23`: `DMA_MMIO_COUNT`, `24`: `MAX_DMA_TTBR_PINS`, `25`: `MAX_PATCH_WORDS`,
+  `26`: `GUEST_VBAR_SLOTS`, `27`: `MAX_DMA_TLBI_PINS` (`256` total, `64` per
+  DART))
 * **Returns:** `x0 = 0, x1 = value`; or `x0 = -EINVAL, x1 = 0`.
 
 ### `0x0102` — `GL2_PT_OP_SET_LAYOUT`
@@ -1939,31 +1941,17 @@ satisfy:
   alongside `HCR_EL2` (`TGE=0`), and `LEAVE_GUEST_CTX` / `SET_HCR(host)` /
   abort recovery unconditionally restore the CPU's validated `host_vbar_el1`.
 
-### `0x0120..0x014F` — Reserved Device DMA Mediation Opcodes & Frame Types *(Not Yet Built)*
-To prepare for full DMA isolation without renumbering the ABI:
-* **Reserved frame types (4-bit `type` field in the existing 8-byte frame
-  record; zero extra RAM; `RETYPE` returns `-ENOSYS` in v1.3, leaf validator
-  treats them as kernel-RO / non-executable):**
-  * `GL2_PT_FRAME_DART_PT` (`7`): Apple DART IOMMU page-table page.
-  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`): GPU UAT page-table / TTBAT page.
-  * `GL2_PT_FRAME_NVMMU_TCB` (`9`): ANS2 NVMe NVMMU queue-table (TCB) page.
-* **Reserved opcode blocks (all return `-ENOSYS` in v1.3):**
-  * `0x0120..0x012F`: Apple DART IOMMU table updates, `TTBR`/`TCR` programming,
-    TLBI, and deep-sleep resume validation.
-  * `0x0130..0x013F`: GPU UAT table updates (`ALLOC`/`FREE`/`LINK`/batched
-    `MAP`/`UNMAP`/`REPROT`) and `TTBAT` updates (zero submission-path calls).
-  * `0x0140..0x014F`: ANS2 SART (`ADD`/`REMOVE`/`REPLAY`) and NVMMU TCB
-    (`INIT`/`SUBMIT_BATCH`/`INVAL_BATCH`) mediation.
-* **DART register-page boundary (confirmed by 2026-12-15 DMA probes):** Because
-  DART `PROTECT_LOCK` blocks `TCR` (bypass/remap) while leaving `TTBR`, stream
-  enable/disable, and `TLB_CMD` writable from EL2, and read-only EL2 mapping of
-  DART MMIO works cleanly (reads succeed, stores take a clean permission fault),
-  the DMA mediation design maps DART register pages **read-only to EL2** and
-  mediates DART register writes through the monitor. All other DMA translation
-  control MMIO windows (DAPF/GAPF, Gen3 TLBI aperture, SART MMIO, ANS2 NVMMU
-  control `0x28100`, PCIe `PORT_RID2SID`, DMA-domain PMGR / `PS_PROT` /
-  `ps-wr-dis`, sensitive GPU `sgx`/`asc`, and unadmitted DMA blocks) must
-  likewise deny EL2 writable mappings once DMA mediation is enabled.
+### `0x0120..0x014F` — Device DMA Mediation Opcodes & Frame Types (DART/SART Active in v1.14; GPU/NVMMU Reserved)
+* **Frame types (4-bit `type` field in the existing 8-byte frame record; leaf validator treats them as kernel-RO / non-executable):**
+  * `GL2_PT_FRAME_DART_PT` (`7`): Apple DART IOMMU page-table page (active).
+  * `GL2_PT_FRAME_GPU_UAT_PT` (`8`): GPU UAT page-table / TTBAT page (reserved, `-ENOSYS`).
+  * `GL2_PT_FRAME_NVMMU_TCB` (`9`): ANS2 NVMe NVMMU queue-table (TCB) page (reserved, `-ENOSYS`).
+* **Opcode blocks:**
+  * `0x0120..0x0124`: Apple DART IOMMU claim, mediated MMIO write, and validated single/CAS/range PTE updates (active in v1.14; `0x0125..0x012F` reserved).
+  * `0x0130..0x013F`: GPU UAT table updates (reserved, `-ENOSYS`).
+  * `0x0140..0x0142`: ANS2 SART claim, mediated MMIO write, and `DMA_CHECK_PA` (active in v1.14; `0x0143..0x014F` reserved).
+* **Loader-built sealed inventory & DART/SART boundary:** Stage 2 walks the final kernel device tree at monitor install time and seals the full DART/SART MMIO inventory before handing control to the kernel (including `disabled` nodes). From `ADOPT` onward, every non-unmediated inventoried window is protected against Stage-1 writable (must use SPRR slot 11 `G:R, N:RO`) and Stage-2 mappings, and all non-unmediated SART boot entries are snapshotted and pinned at `ADOPT`. `DART_REGISTER_MMIO` / `SART_REGISTER_MMIO` are strictly claim-only against that inventory.
+* **Unmediated DART boundary (residual exposure):** An `UNMEDIATED` DART (display/DCP, firmware-locked, bypass-stream, retained-translation, managed-SID, clock-protected, live coprocessor, Gen3/SMMU, ANE/unrecognized layout, or undersized/unaligned window) is **not** tracked by the monitor. Its page-table frames and MMIO registers are left outside mediation, so a device behind an unmediated DART (or a compromised kernel programming that DART's tables/registers) can map any RAM or MMIO reachable on its fabric — including protected monitor/kernel frames, a mediated DART's page-table frames, or a mediated DART's register window. Similarly, GPU UAT (`0x0130..0x013F`), ANS2 NVMMU (`0x0143..0x014F`), Gen3 TLBI (`0x0117..0x0118`), and PCIe `PORT_RID2SID` / DAPF / GAPF / PMGR power-domain control are not yet mediated in v1.14.
 
 ---
 

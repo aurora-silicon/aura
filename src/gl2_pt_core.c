@@ -3185,6 +3185,15 @@ int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint32_t cpu_id,
 		goto fail_pass2;
 	}
 
+	/* Snapshot & pin inventoried SART boot entries before activating */
+	rc = gl2_pt_dma_adopt_finalize(pt);
+	if (rc != GL2_PT_OK) {
+		gl2_pt_record_adopt_fail(pt, rc, 0ULL, 0ULL, 0ULL,
+					 0U, 0U, GL2_PT_ADOPT_REASON_PRECOND,
+					 GL2_PT_ADOPT_LEVEL_NA);
+		goto fail_pass2;
+	}
+
 	/* Pass 3: optionally pin root, unlock tables, flush TLBs, activate */
 	if (flags & GL2_PT_ADOPT_PIN_ROOT) {
 		uint64_t root_pfn = gl2_pt_pa_to_pfn(pt, root_pa);
@@ -3199,6 +3208,9 @@ int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint32_t cpu_id,
 	gl2_pt_tlbi_all(pt);
 	__atomic_store_n(&pt->active, 1U, __ATOMIC_RELEASE);
 	gl2_pt_clean_poc(pt, offsetof(struct gl2_pt_state, cpus));
+	gl2_pt_clean_poc(&pt->dma, sizeof(pt->dma));
+	if (pt->dma.mon_mmio_l3_pa != 0ULL)
+		gl2_pt_clean_poc(gl2_pt_pa_to_va(pt, pt->dma.mon_mmio_l3_pa), GL2_PT_PAGE_SIZE);
 	gl2_pt_adopt_lock_release(pt);
 	return GL2_PT_OK;
 
@@ -6697,8 +6709,13 @@ int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 		 */
 		gl2_pt_clean_inval_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
 		gl2_pt_clean_inval_poc(&pt->armed_cpu_mask, sizeof(pt->armed_cpu_mask));
-		if (__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_RELAXED) == 0U)
+		if (__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_RELAXED) == 0U) {
+			gl2_pt_dma_prepare_sleep(pt);
 			gl2_pt_clean_inval_poc(&pt->dma, sizeof(pt->dma));
+			if (pt->dma.mon_mmio_l3_pa != 0ULL)
+				gl2_pt_clean_inval_poc(gl2_pt_pa_to_va(pt, pt->dma.mon_mmio_l3_pa),
+						       GL2_PT_PAGE_SIZE);
+		}
 		if (stack_base && stack_size)
 			gl2_pt_clean_inval_poc(stack_base, stack_size);
 
@@ -6717,8 +6734,13 @@ int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 		 */
 		gl2_pt_clean_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
 		gl2_pt_clean_poc(&pt->armed_cpu_mask, sizeof(pt->armed_cpu_mask));
-		if (__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_RELAXED) == 0U)
+		if (__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_RELAXED) == 0U) {
+			gl2_pt_dma_prepare_sleep(pt);
 			gl2_pt_clean_poc(&pt->dma, sizeof(pt->dma));
+			if (pt->dma.mon_mmio_l3_pa != 0ULL)
+				gl2_pt_clean_poc(gl2_pt_pa_to_va(pt, pt->dma.mon_mmio_l3_pa),
+						 GL2_PT_PAGE_SIZE);
+		}
 	}
 
 	gl2_pt_adopt_lock_release(pt);
