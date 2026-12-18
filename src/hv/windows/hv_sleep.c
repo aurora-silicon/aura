@@ -170,6 +170,8 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sleep_arch = HV_SLEEP_ARCH_CYC_DEEP_EL1,
         .cluster_pwrgate_addrs = {0x350724000ULL, 0x350724060ULL},
         .cluster_pwrgate_count = 2,
+        .cpm_pwrgate_addrs = {0x3507240c0ULL, 0x3507240c8ULL},
+        .cpm_pwrgate_count = 2,
         .slc_mode = HV_SLC_RETAINED_MCAST,
         .slc_base = 0x220000000ULL,
         .slc_amcc_stride = 0x2000000ULL,
@@ -177,6 +179,16 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .slc_amcc_count = 2,
         .slc_planes_per_amcc = 3,
         .slc_status_on = 0x2100,
+        .dcs_base = 0x220400000ULL,
+        .dcs_amcc_stride = 0x2000000ULL,
+        .dcs_ch_stride = 0x200000ULL,
+        .dcs_reg_off = 0x18,
+        .dcs_amcc_count = 2,
+        .dcs_ch_per_amcc = 6,
+        /* Exclude DEBUG_GATED (0x0), NUB_SPI0 (0x88), NUB_OCLA (0x90), NUB_FABRIC (0xa0),
+         * NUB_SRAM (0xa8), DEBUG_SWITCH (0xb0), and ATC*_USB* (0xb8..0xf0) in live-S0 standby. */
+        .s2idle_aon_auto = {0x58, 0x60, 0x68, 0x70, 0x78, 0x98},
+        .s2idle_aon_auto_count = 6,
         .commit_pa = 0x3642d4000ULL,
         .wdt_pa = 0x3642b0000ULL,
         .wake_pa = 0x364004000ULL,
@@ -395,6 +407,23 @@ static const u32 t8142_ps_aon_boot_auto[] = {
 };
 
 /*
+ * T6030 (M3 Pro) PMGR boot AUTO_ENABLE tables (Linux sleep-t6030.h & sleep-t6030-ps.h,
+ * filtered to the same passive peripheral & bus domains as T6031 safe in live S0/S0ix).
+ * Strictly excludes live-S0 PMP/PMS/SIO/NUB/PCIe/display/NVMe domains (PMS_C1PPT 0x160,
+ * SOC_DPE 0x170, SIO 0x1b8, DISP_SYS 0x1c0, SIO_CPU 0x1d0, DISP_FE 0x258, DPTX_PHY 0x408,
+ * PMP 0x4c8, PMS_SRAM 0x4d0, APCIE_GP 0x500, ANS 0x510, APCIE_ST 0x568, SEP 0xc00,
+ * DEBUG_GATED 0x0, NUB_SPI0 0x88, NUB_OCLA 0x90, NUB_FABRIC 0xa0, NUB_SRAM 0xa8,
+ * DEBUG_SWITCH 0xb0, ATC*_USB* 0xb8..0xf0).
+ */
+static const u32 t6030_ps_boot_auto[] = {
+    0x110, 0x118, 0x120, 0x238, 0x240, 0x248, 0x250, 0x298,
+    0x2a0, 0x2a8, 0x2b0, 0x2b8, 0x2c0, 0x2c8, 0x2d0,
+};
+static const u32 t6030_ps_aon_boot_auto[] = {
+    0x058, 0x060, 0x068, 0x070, 0x078, 0x098,
+};
+
+/*
  * T6031 (M3 Max) PMGR boot AUTO_ENABLE tables (Linux sleep-t6031-tables.h:718-759,
  * filtered to passive peripheral & bus domains safe in live S0/S0ix).
  * Strictly excludes live-S0 PMP/PMS/SIO/NUB/PCIe domains (APCIE_GP 0x108,
@@ -594,22 +623,30 @@ static bool hv_sleep_ensure_device_window(u64 base, size_t size)
 }
 
 /*
- * Initialize all 3 T6031 (M3 Max) cluster CPM blocks (E, P0, P1) at boot so
- * hardware cluster power-gating works in idle and Modern Standby (matching
- * Linux sleep-t6031.h:t6031_cpm_boot_init()).
+ * Initialize T6030 (2-cluster: E, P) or T6031 (3-cluster: E, P0, P1) CPM blocks
+ * at boot so hardware cluster power-gating works in idle and Modern Standby
+ * (matching Linux sleep-t6030.h:t6030_cpm_init() / sleep-t6031.h:t6031_cpm_boot_init()).
  */
-static void hv_sleep_t6031_cpm_boot_init(void)
+static void hv_sleep_t603x_cpm_boot_init(u32 chip, u32 cluster_count)
 {
     u32 inited = 0;
 
-    for (u32 c = 0; c < T6031_CPM_CLUSTER_COUNT; c++) {
+    if (cluster_count > T6031_CPM_CLUSTER_COUNT)
+        cluster_count = T6031_CPM_CLUSTER_COUNT;
+
+    for (u32 c = 0; c < cluster_count; c++) {
         u64 base = t6031_cpm_bases[c];
         if (!hv_sleep_ensure_device_window(base, T6031_CPM_WINDOW_SIZE))
             continue;
 
         write64(base + T6031_CPM_CNT0, 0);
         write64(base + T6031_CPM_CNT1, 0);
-        write64(base + T6031_CPM_CTL, T6031_CPM_CTL_DEFAULT);
+        if (chip == T6030) {
+            u64 ctl = read64(base + T6031_CPM_CTL);
+            write64(base + T6031_CPM_CTL, ctl ? ctl : T6031_CPM_CTL_DEFAULT);
+        } else {
+            write64(base + T6031_CPM_CTL, T6031_CPM_CTL_DEFAULT);
+        }
         write64(base + T6031_CPM_B63_0, read64(base + T6031_CPM_B63_0) | T6031_CPM_B63);
         write64(base + T6031_CPM_B63_1, read64(base + T6031_CPM_B63_1) | T6031_CPM_B63);
         write64(base + T6031_CPM_B63_2, read64(base + T6031_CPM_B63_2) | T6031_CPM_B63);
@@ -625,8 +662,7 @@ static void hv_sleep_t6031_cpm_boot_init(void)
     if (inited)
         sysop("dsb sy");
 #ifndef HV_SLEEP_HOST_TEST
-    printf("HV sleep: T6031 CPM boot init applied (%u/%u clusters)\n", inited,
-           T6031_CPM_CLUSTER_COUNT);
+    printf("HV sleep: T%x CPM boot init applied (%u/%u clusters)\n", chip, inited, cluster_count);
 #else
     UNUSED(inited);
 #endif
@@ -703,6 +739,17 @@ static void hv_sleep_pmgr_boot_auto_init(const struct hv_sleep_soc_desc *desc)
                 if (hv_sleep_ps_set_auto(desc->ps_aon_pa + t8142_ps_aon_boot_auto[i]))
                     count++;
         }
+    } else if (desc->chip_id == T6030) {
+        if (desc->ps_pa) {
+            for (size_t i = 0; i < ARRAY_SIZE(t6030_ps_boot_auto); i++)
+                if (hv_sleep_ps_set_auto(desc->ps_pa + t6030_ps_boot_auto[i]))
+                    count++;
+        }
+        if (desc->ps_aon_pa) {
+            for (size_t i = 0; i < ARRAY_SIZE(t6030_ps_aon_boot_auto); i++)
+                if (hv_sleep_ps_set_auto(desc->ps_aon_pa + t6030_ps_aon_boot_auto[i]))
+                    count++;
+        }
     } else if (desc->chip_id == T6031) {
         if (desc->ps_pa) {
             for (size_t i = 0; i < ARRAY_SIZE(t6031_ps0_boot_auto); i++)
@@ -764,8 +811,10 @@ void hv_sleep_init(void)
     if (applied)
         __atomic_store_n(&hv_sleep_cluster_pwrgate_applied, true, __ATOMIC_RELEASE);
 
-    if (desc->chip_id == T6031)
-        hv_sleep_t6031_cpm_boot_init();
+    if (desc->chip_id == T6030)
+        hv_sleep_t603x_cpm_boot_init(T6030, 2);
+    else if (desc->chip_id == T6031)
+        hv_sleep_t603x_cpm_boot_init(T6031, T6031_CPM_CLUSTER_COUNT);
 
     hv_sleep_dcs_pg_init(desc);
     hv_sleep_pmgr_boot_auto_init(desc);

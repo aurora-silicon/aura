@@ -486,8 +486,18 @@ int main(void)
     const struct hv_sleep_soc_desc *d6030 = hv_sleep_soc_desc_lookup(T6030);
     assert(d6030->cluster_pwrgate_count == 2 && d6030->cluster_pwrgate_addrs[0] == 0x350724000ULL &&
            d6030->cluster_pwrgate_addrs[1] == 0x350724060ULL);
+    assert(d6030->cpm_pwrgate_count == 2 && d6030->cpm_pwrgate_addrs[0] == 0x3507240c0ULL &&
+           d6030->cpm_pwrgate_addrs[1] == 0x3507240c8ULL);
     assert(d6030->slc_mode == HV_SLC_RETAINED_MCAST && d6030->slc_amcc_count == 2 &&
            d6030->slc_planes_per_amcc == 3 && d6030->slc_status_on == 0x2100);
+    assert(d6030->dcs_base == 0x220400000ULL && d6030->dcs_amcc_count == 2 &&
+           d6030->dcs_ch_per_amcc == 6 && d6030->dcs_reg_off == 0x18);
+    assert(d6030->s2idle_aon_auto_count == 6);
+    for (u8 i = 0; i < d6030->s2idle_aon_auto_count; i++)
+        assert(d6030->s2idle_aon_auto[i] != 0x0 && d6030->s2idle_aon_auto[i] != 0x88 &&
+               d6030->s2idle_aon_auto[i] != 0x90 && d6030->s2idle_aon_auto[i] != 0xa0 &&
+               d6030->s2idle_aon_auto[i] != 0xa8 && d6030->s2idle_aon_auto[i] != 0xb0 &&
+               d6030->s2idle_aon_auto[i] < 0xb8);
 
     const struct hv_sleep_soc_desc *d8122 = hv_sleep_soc_desc_lookup(T8122);
     assert(d8122->slc_mode == HV_SLC_RETAINED_MCAST && d8122->slc_amcc_count == 2 &&
@@ -795,6 +805,89 @@ int main(void)
     /* PMP-owned perf-soc/DCS stay untouched across resume too */
     assert(reg_find(0x29020c000ULL, false)->writes == 0);
     assert(reg_find(0x29020c400ULL, false)->writes == 0);
+    assert(read32(0x220000000ULL + 0x1c1c00ULL) == 1);
+
+    /* 8b. T6030 (M3 Pro / J514s): 2-cluster CPM boot init, 12-ch DCS BIT(12), PMGR boot_auto,
+     * CPM power-gating, s2idle_aon_auto, and WFI_MODE=3 under nested EL2 */
+    reset_sleep_runtime();
+    chip_id = T6030;
+    mock_features.apple_sysregs_unlocked = true;
+    mock_nested_el2 = true;
+    mock_mcast_status_on = 0x2100;
+    reg_seed(0x350724000ULL, 0x00000001U);
+    reg_seed(0x350724060ULL, 0x00000002U);
+    reg_seed(0x3507240c0ULL, 0x00000001U);
+    reg_seed(0x3507240c8ULL, 0x00000002U);
+    for (int c = 0; c < 2; c++) {
+        u64 base = t6031_cpm_bases[c];
+        reg64_seed(base + T6031_CPM_CTL, 0xa800000000000000ULL);
+        reg64_seed(base + T6031_CPM_B63_0, 0x11ULL);
+        reg64_seed(base + T6031_CPM_B63_1, 0x22ULL);
+        reg64_seed(base + T6031_CPM_B63_2, 0x33ULL);
+        reg64_seed(base + T6031_CPM_B63_3, 0x44ULL);
+    }
+    for (int a = 0; a < 2; a++) {
+        u64 amcc = 0x220000000ULL + (u64)a * 0x2000000ULL;
+        for (int p = 0; p < 3; p++) {
+            reg_seed(amcc + (u64)p * 0x40000ULL + 0x1c00ULL, 1);
+            reg_seed(amcc + (u64)p * 0x40000ULL + 0x1c04ULL, 0x2100);
+        }
+        reg_seed(amcc + 0x1c1c00ULL, 1);
+        for (int ch = 0; ch < 6; ch++)
+            reg_seed(amcc + 0x400000ULL + (u64)ch * 0x200000ULL + 0x18ULL, 0x070a0100U);
+    }
+    reg_seed(0x350700110ULL, 0x000000ffU); /* AIC ON (safe passive boot_auto) */
+    reg_seed(0x350700238ULL, 0x000000ffU); /* SPI_P ON (safe passive boot_auto) */
+    reg_seed(0x350700170ULL, 0x000000ffU); /* SOC_DPE (must NOT be auto-gated live) */
+    reg_seed(0x3507004c8ULL, 0x000000ffU); /* PMP (must NOT be auto-gated live) */
+    reg_seed(0x3507004d0ULL, 0x000000ffU); /* PMS_SRAM (must NOT be auto-gated live) */
+    reg_seed(0x350700500ULL, 0x000000ffU); /* APCIE_GP (must NOT be auto-gated live) */
+    reg_seed(0x350700510ULL, 0x000000ffU); /* ANS (must NOT be auto-gated live) */
+    reg_seed(0x350700568ULL, 0x000000ffU); /* APCIE_ST (must NOT be auto-gated live) */
+    reg_seed(0x364280058ULL, 0x0f0f00ffU); /* NUB_SPMI0 (safe AON boot_auto) */
+    reg_seed(0x3642800a8ULL, 0x0f0f00ffU); /* NUB_SRAM (must NOT be auto-gated live) */
+    reg_seed(0x3642800d8ULL, 0x0f0f00ffU); /* ATC0_USB (must NOT be auto-gated live) */
+
+    hv_sleep_init();
+    for (int c = 0; c < 2; c++) {
+        u64 base = t6031_cpm_bases[c];
+        assert(read64(base + T6031_CPM_CTL) == T6031_CPM_CTL_DEFAULT);
+        assert(read64(base + T6031_CPM_ENA) == 1ULL);
+        assert(read64(base + T6031_CPM_B63_0) == (0x11ULL | T6031_CPM_B63));
+        assert(read64(base + T6031_CPM_TABLE) == 0x8a0fULL);
+        assert(read64(base + T6031_CPM_CFG + 8ULL * 6) == 0x6665ULL);
+        assert(read64(base + T6031_CPM_CFG) == T6031_CPM_CFG_ON);
+    }
+    for (int a = 0; a < 2; a++) {
+        u64 amcc = 0x220000000ULL + (u64)a * 0x2000000ULL;
+        for (int ch = 0; ch < 6; ch++)
+            assert(read32(amcc + 0x400000ULL + (u64)ch * 0x200000ULL + 0x18ULL) == 0x070a1100U);
+    }
+    assert(read32(0x350700110ULL) & BIT(28));
+    assert(read32(0x350700238ULL) & BIT(28));
+    assert(read32(0x364280058ULL) & BIT(28));
+    assert(reg_find(0x350700170ULL, false)->writes == 0);
+    assert(reg_find(0x3507004c8ULL, false)->writes == 0);
+    assert(reg_find(0x3507004d0ULL, false)->writes == 0);
+    assert(reg_find(0x350700500ULL, false)->writes == 0);
+    assert(reg_find(0x350700510ULL, false)->writes == 0);
+    assert(reg_find(0x350700568ULL, false)->writes == 0);
+    assert(reg_find(0x3642800a8ULL, false)->writes == 0);
+    assert(reg_find(0x3642800d8ULL, false)->writes == 0);
+
+    assert(hv_sleep_supported());
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_PREPARE) == 1);
+    assert(hv_sleep_is_prepared());
+    assert(read32(0x3507240c0ULL) == 0x80000001U);
+    assert(read32(0x3507240c8ULL) == 0x80000002U);
+    assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 32) & 0xffffffULL) == 1);
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_ENTER_IDLE) == 1);
+    hv_sleep_idle_standby();
+    assert(mock_deep_wfi_calls == 2 && mock_el2_wfi_calls == 0);
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
+    assert(!hv_sleep_is_prepared());
+    assert(read32(0x3507240c0ULL) == 0x00000001U);
+    assert(read32(0x3507240c8ULL) == 0x00000002U);
     assert(read32(0x220000000ULL + 0x1c1c00ULL) == 1);
 
     /* 9. T8142 (J813): DCS BIT(12) + PMGR boot_auto (strictly no_ps free) + live-S0 safety */
