@@ -393,6 +393,8 @@ struct sim_probe_ctx {
 	uint64_t expected_quiesced[16];
 	size_t expected_quiesced_cnt;
 	size_t probed;
+	int probed_411_nodes[4];
+	size_t probed_411_cnt;
 };
 
 static bool dart_has_non_pmgr_pd(const void *fdt, int node)
@@ -426,6 +428,23 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 
 	(void)size;
 	(void)dart_flags;
+	/* A disabled DART with no power-domains must never be probed. */
+	{
+		int slen = 0;
+		const char *st = fdt_getprop(fdt, node, "status", &slen);
+		bool enabled = !st ? (slen == -FDT_ERR_NOTFOUND) :
+			       ((slen == 5 && memcmp(st, "okay", 5) == 0) ||
+				(slen == 3 && memcmp(st, "ok", 3) == 0));
+		int pd_len = 0;
+		bool has_pd = fdt_getprop(fdt, node, "power-domains", &pd_len) && pd_len > 0;
+
+		assert(!(!enabled && !has_pd));
+	}
+	if (pa == 0x411000000ULL) {
+		assert(ctx->probed_411_cnt <
+		       sizeof(ctx->probed_411_nodes) / sizeof(ctx->probed_411_nodes[0]));
+		ctx->probed_411_nodes[ctx->probed_411_cnt++] = node;
+	}
 	/* Mirror gl2_ftpm_loader.c: non-PMGR power-domains return POWER_FAIL. */
 	if (dart_has_non_pmgr_pd(fdt, node)) {
 		assert(ctx->forced_cnt < sizeof(ctx->forced_unmed) / sizeof(ctx->forced_unmed[0]));
@@ -714,7 +733,6 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		};
 		struct exp_reg_ov j716c_exp[] = {
 			{ 0x2b0000000ULL, 0x4000000ULL, 0x2b2180000ULL, false },
-			{ 0x488000000ULL, 0x4000000ULL, 0x48a180000ULL, false },
 			{ 0x390000000ULL, 0x4000000ULL, 0x392180000ULL, false },
 			{ 0x300000000ULL, 0x4000000ULL, 0x302180000ULL, false },
 			{ 0x304000000ULL, 0x4000000ULL, 0x306180000ULL, false },
@@ -769,6 +787,154 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		bool is_j313 = strstr(base, "j313") != NULL;
 		bool is_j713 = strstr(base, "j713") != NULL;
 		bool is_j716c = strstr(base, "j716c") != NULL;
+		bool is_j716s = strstr(base, "j716s") != NULL;
+		bool is_k114c = strstr(base, "k114c") != NULL;
+
+		if (is_j313)
+			assert(inv_total == 33U && inv_total - inv_unmed == 28U && inv_unmed == 5U);
+		if (is_j713)
+			assert(inv_total == 40U && inv_total - inv_unmed == 21U && inv_unmed == 19U);
+		if (is_j716c) {
+			static const uint64_t j716c_dis_nopd[] = {
+				0x412000000ULL, 0x410000000ULL,
+				0x413000000ULL, 0x48a180000ULL,
+			};
+			assert(inv_total == 58U && inv_total - inv_unmed == 29U && inv_unmed == 29U);
+			for (size_t k = 0; k < sizeof(j716c_dis_nopd) / sizeof(j716c_dis_nopd[0]); k++) {
+				bool found = false;
+
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->pa_base != j716c_dis_nopd[k])
+						continue;
+					assert((r->state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U);
+					assert(r->reason == GL2_DMA_INV_REASON_UNMED_POWER_FAIL);
+					found = true;
+					break;
+				}
+				assert(found);
+			}
+		}
+		if (is_j716s || is_k114c) {
+			/*
+			 * Verify duplicate 0x411000000 DART pair (disabled placeholder with
+			 * no power-domains alongside real PD-bearing node): placeholder is
+			 * never probed, real node is probed once, and reversing their
+			 * power-domains (thus visit order) yields the identical entry.
+			 */
+			int real_off = -1, ph_off = -1;
+			int n = -1, d = 0;
+			while ((n = fdt_next_node(fdt, n, &d)) >= 0) {
+				const char *nn = fdt_get_name(fdt, n, NULL);
+				if (!nn || strcmp(nn, "iommu@411000000") != 0)
+					continue;
+				int plen = 0;
+				if (fdt_getprop(fdt, n, "power-domains", &plen) && plen > 0)
+					real_off = n;
+				else
+					ph_off = n;
+			}
+			assert(real_off >= 0 && ph_off >= 0);
+			assert(sctx.probed_411_cnt == 1U && sctx.probed_411_nodes[0] == real_off);
+			const struct gl2_pt_dma_mmio_range *orig_r = NULL;
+			for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+				if (pt->dma.mmio[i].pa_base == 0x411000000ULL) {
+					assert(!orig_r);
+					orig_r = &pt->dma.mmio[i];
+				}
+			}
+			assert(orig_r && !(orig_r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+			       orig_r->pd_count > 0U);
+
+			int pd_len = 0;
+			const void *pd_val = fdt_getprop(fdt, real_off, "power-domains", &pd_len);
+			assert(pd_val && pd_len > 0 && pd_len <= 64);
+			uint8_t pd_copy[64];
+			memcpy(pd_copy, pd_val, (size_t)pd_len);
+			size_t csz = (size_t)fdt_totalsize(fdt) + 1024U;
+			void *cfdt = malloc(csz);
+			assert(cfdt && fdt_open_into(fdt, cfdt, (int)csz) == 0);
+			/* Find both nodes in cfdt by order; swap power-domains */
+			int cnodes[2] = { -1, -1 };
+			size_t ccnt = 0;
+			n = -1; d = 0;
+			while ((n = fdt_next_node(cfdt, n, &d)) >= 0) {
+				const char *nn = fdt_get_name(cfdt, n, NULL);
+				if (nn && strcmp(nn, "iommu@411000000") == 0 && ccnt < 2U)
+					cnodes[ccnt++] = n;
+			}
+			assert(ccnt == 2U);
+			int c_plen = 0;
+			bool first_had_pd = fdt_getprop(cfdt, cnodes[0], "power-domains",
+							&c_plen) && c_plen > 0;
+			int st0_len = 0, st1_len = 0;
+			const char *st0 = fdt_getprop(cfdt, cnodes[0], "status", &st0_len);
+			const char *st1 = fdt_getprop(cfdt, cnodes[1], "status", &st1_len);
+			char st0_copy[32] = { 0 }, st1_copy[32] = { 0 };
+			bool has_st0 = st0 && st0_len > 0 && st0_len <= (int)sizeof(st0_copy);
+			bool has_st1 = st1 && st1_len > 0 && st1_len <= (int)sizeof(st1_copy);
+			if (has_st0)
+				memcpy(st0_copy, st0, (size_t)st0_len);
+			if (has_st1)
+				memcpy(st1_copy, st1, (size_t)st1_len);
+			/* Modify higher-offset node first so cnodes[0] stays valid */
+			if (has_st0)
+				assert(fdt_setprop(cfdt, cnodes[1], "status", st0_copy, st0_len) == 0);
+			else
+				fdt_delprop(cfdt, cnodes[1], "status");
+			if (first_had_pd)
+				assert(fdt_setprop(cfdt, cnodes[1], "power-domains",
+						   pd_copy, pd_len) == 0);
+			else
+				assert(fdt_delprop(cfdt, cnodes[1], "power-domains") == 0);
+			if (has_st1)
+				assert(fdt_setprop(cfdt, cnodes[0], "status", st1_copy, st1_len) == 0);
+			else
+				fdt_delprop(cfdt, cnodes[0], "status");
+			if (first_had_pd)
+				assert(fdt_delprop(cfdt, cnodes[0], "power-domains") == 0);
+			else
+				assert(fdt_setprop(cfdt, cnodes[0], "power-domains",
+						   pd_copy, pd_len) == 0);
+			assert(fdt_pack(cfdt) == 0);
+			int rev_real = -1;
+			n = -1; d = 0;
+			while ((n = fdt_next_node(cfdt, n, &d)) >= 0) {
+				const char *nn = fdt_get_name(cfdt, n, NULL);
+				if (!nn || strcmp(nn, "iommu@411000000") != 0)
+					continue;
+				c_plen = 0;
+				if (fdt_getprop(cfdt, n, "power-domains", &c_plen) && c_plen > 0)
+					rev_real = n;
+			}
+			assert(rev_real >= 0);
+
+			struct gl2_pt_state *rpt = calloc(1, sizeof(*rpt));
+			struct sim_probe_ctx rpctx;
+			memset(&rpctx, 0, sizeof(rpctx));
+			rpctx.mode = SIM_CLEAN;
+			size_t rtot = 0, runmed = 0;
+			assert(rpt);
+			assert(gl2_pt_init_boot(rpt, &boot) == GL2_PT_OK);
+			rpt->host_ops = &DTB_HOST_OPS;
+			assert(gl2_pt_dma_inventory_from_fdt(rpt, cfdt, sim_live_probe,
+							     &rpctx, &rtot, &runmed) == 0);
+			assert(rtot == inv_total && runmed == inv_unmed);
+			assert(rpctx.probed_411_cnt == 1U &&
+			       rpctx.probed_411_nodes[0] == rev_real);
+			const struct gl2_pt_dma_mmio_range *rev_r = NULL;
+			for (uint32_t i = 0; i < rpt->dma.mmio_count; i++) {
+				if (rpt->dma.mmio[i].pa_base == 0x411000000ULL)
+					rev_r = &rpt->dma.mmio[i];
+			}
+			assert(rev_r && !(rev_r->state & GL2_DMA_MMIO_S_UNMEDIATED) &&
+			       (rev_r->state & GL2_DMA_MMIO_S_BOOT_INV) != 0U &&
+			       rev_r->reason == orig_r->reason &&
+			       rev_r->pd_count == orig_r->pd_count);
+			free(rpt);
+			free(cfdt);
+		}
 		struct exp_reg_ov *exp_reg = is_j716c ? j716c_exp : NULL;
 		size_t exp_reg_cnt = is_j716c ? (sizeof(j716c_exp) / sizeof(j716c_exp[0])) : 0U;
 		size_t exp_leaf_pd_cnt = is_j713 ? 15U : 0U;
