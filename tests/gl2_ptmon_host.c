@@ -12860,10 +12860,6 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 						 GL2_PT_PAGE_SIZE) == -3);
 		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, menv.pt.boot.frame_table_pa,
 						 GL2_PT_PAGE_SIZE) == -3);
-		/* A devicetree monitor range (typed MONITOR) inside the region is refused */
-		menv.frames[pfn_mon] = gl2_fr_make(GL2_PT_FRAME_MONITOR, 0, 0, false, 0, 0, 0);
-		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(pfn_fwmem),
-						 3ULL * GL2_PT_PAGE_SIZE) == -3);
 		assert(menv.pt.dma.uat.fw_mem_count == 0U);
 		for (uint32_t k = 0; k < GL2_PT_MAX_DMA_UAT_FW_MEM; k++)
 			assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(600 + 2ULL * k),
@@ -12872,6 +12868,17 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 		/* Sealed or active state refuses any addition */
 		menv.pt.dma.inventory_sealed = 1U;
 		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(702), GL2_PT_PAGE_SIZE) == -1);
+		env_destroy(&menv);
+
+		/* Firmware memory that contains monitor memory fails GPU ADOPT closed */
+		env_init(&menv);
+		menv.pt.dma.inventory_sealed = 1U;
+		test_uat_inv_add(&menv.pt, pfn_pa(500), GL2_PT_PAGE_SIZE, GL2_PT_UAT_ROLE_FW_ROOT);
+		test_uat_fw_mem_add(&menv.pt, pfn_pa(pfn_fwmem), 3ULL * GL2_PT_PAGE_SIZE);
+		menv.frames[pfn_mon] = gl2_fr_make(GL2_PT_FRAME_MONITOR, 0, 0, false, 0, 0, 0);
+		assert(gl2_pt_dma_adopt_finalize(&menv.pt) == GL2_PT_ERR_ACCES);
+		assert(gl2_fr_type(menv.frames[500]) == GL2_PT_FRAME_ORDINARY);
+		assert(menv.pt.dma.uat.adopted == 0U);
 		env_destroy(&menv);
 	}
 

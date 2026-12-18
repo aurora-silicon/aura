@@ -667,17 +667,6 @@ int gl2_pt_dma_uat_fw_mem_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	    gl2_dt_ranges_overlap(pa_base, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
 	    gl2_dt_ranges_overlap(pa_base, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
 		return -3;
-	/* Monitor ranges taken from the devicetree are already typed MONITOR. */
-	if (pt->frame_table_va != 0ULL) {
-		const uint64_t *frames = (const uint64_t *)pt->frame_table_va;
-		uint64_t pfn = (pa_base - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT;
-
-		for (uint64_t i = 0; i < (size >> GL2_PT_PAGE_SHIFT); i++) {
-			if (gl2_fr_type(__atomic_load_n(&frames[pfn + i], __ATOMIC_RELAXED)) ==
-			    GL2_PT_FRAME_MONITOR)
-				return -3;
-		}
-	}
 
 	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
 	uint32_t cnt = u->fw_mem_count;

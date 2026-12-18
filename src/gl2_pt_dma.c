@@ -150,6 +150,10 @@
 					 GL2_TTBR_PIN_IDX_MASK | \
 					 GL2_TTBR_PIN_OFF_MASK)
 
+/* Packed uat.tlbi_pins[] bits */
+#define GL2_UAT_TLBI_PIN_AUX		(1U << 31)
+#define GL2_UAT_TLBI_PIN_PFN_MASK	0x3FFFFFFFU
+
 /* Packed tlbi_pins[].pfn_and_kind bits */
 #define GL2_TLBI_PIN_PFN_MASK		0x3FFFFFFFU
 #define GL2_TLBI_PIN_DART_PT		(1U << 30)
@@ -406,7 +410,8 @@ uint64_t gl2_pt_dma_busy_cause(const struct gl2_pt_state *pt, uint64_t pa)
 	for (uint32_t i = 0; i < ucnt; i++) {
 		uint32_t e = pt->dma.uat.tlbi_pins[i];
 
-		if (!(e & (1U << 31)) && (uint64_t)(e & 0x3FFFFFFFU) == pfn) {
+		if (!(e & GL2_UAT_TLBI_PIN_AUX) &&
+		    (uint64_t)(e & GL2_UAT_TLBI_PIN_PFN_MASK) == pfn) {
 			cause |= GL2_PT_BUSY_CAUSE_GPU_QUEUED;
 			break;
 		}
@@ -5648,8 +5653,6 @@ int64_t gl2_pt_dma_nvmmu_reset_ctrl(struct gl2_pt_state *pt, uint32_t cpu_id,
 #define GL2_UAT_AF_BIT			(1ULL << 10)
 #define GL2_UAT_TTB_PIN_VALID		(1ULL << 63)
 #define GL2_UAT_TTB_PIN_PFN_MASK	0x000000003FFFFFFFULL
-#define GL2_UAT_TLBI_PIN_AUX		(1U << 31)
-#define GL2_UAT_TLBI_PIN_PFN_MASK	0x3FFFFFFFU
 #define GL2_UAT_MAX_REG_PAGES		64ULL
 
 static inline uint32_t gl2_dma_uat_oas_bits(const struct gl2_pt_dma_uat_state *u)
@@ -6886,6 +6889,32 @@ static __attribute__((noinline)) int64_t gl2_dma_uat_adopt_finalize_locked(struc
 	uint64_t oas_mask = (eff_oas >= 64U) ? UINT64_MAX : ((1ULL << eff_oas) - 1ULL);
 
 	u->oas_mask = oas_mask;
+
+	/*
+	 * GPU firmware memory stays ordinary RAM that firmware leaves may name,
+	 * so it must not contain monitor memory. The loader cannot check this:
+	 * it has no usable frame-table mapping when it collects the regions.
+	 */
+	uint32_t fcnt = u->fw_mem_count;
+
+	if (fcnt > GL2_PT_MAX_DMA_UAT_FW_MEM)
+		fcnt = GL2_PT_MAX_DMA_UAT_FW_MEM;
+	for (uint32_t i = 0; i < fcnt; i++) {
+		const uint64_t *fr = gl2_dma_frames(pt);
+		uint64_t pfn = gl2_dma_pa_to_pfn(pt, u->fw_mem[i].pa_base);
+		uint64_t n = u->fw_mem[i].size >> GL2_PT_PAGE_SHIFT;
+
+		for (uint64_t k = 0; k < n; k++) {
+			if (gl2_fr_type(__atomic_load_n(&fr[pfn + k], __ATOMIC_RELAXED)) !=
+			    GL2_PT_FRAME_MONITOR)
+				continue;
+			if (err_out) {
+				err_out->code = GL2_DMA_ADOPT_ERR_UAT_ADOPT;
+				err_out->pa_base = u->fw_mem[i].pa_base + (k << GL2_PT_PAGE_SHIFT);
+			}
+			return GL2_PT_ERR_ACCES;
+		}
+	}
 	if (u->inv_count > GL2_PT_UAT_MAX_REGIONS) {
 		if (err_out) {
 			err_out->code = GL2_DMA_ADOPT_ERR_UAT_ADOPT;
