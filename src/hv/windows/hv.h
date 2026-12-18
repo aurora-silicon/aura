@@ -323,6 +323,7 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
 #define HV_AURA_CAP_SOC_SLEEP       BIT(2)
+#define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
@@ -334,6 +335,13 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
+
+/* Vendor HVC to notify Aura's USB2 CDC proxy of port plug/unplug/UFP-swap events. */
+#define HV_USB_PROXY_CTL_MAGIC              0x4155524155534250ULL /* "AURAUSBP" */
+#define HV_USB_PROXY_CTL_REATTACH           1ULL
+#define HV_USB_PROXY_CTL_REATTACH_IF_UNSEEN 2ULL
+#define HV_USB_PROXY_CTL_DETACH             3ULL
+#define HV_USB_PROXY_CTL_PAUSE              4ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */

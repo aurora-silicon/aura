@@ -1084,7 +1084,7 @@ int hv_init(void)
     }
     // Re-enable HPM interrupts for the guest on platforms where USB-C is handed off.
     if (caps->restore_hpm_irqs)
-        usb_hpm_restore_irqs(0);
+        usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     hv_windows_log_boot_ctxr();
     hv_sleep_init();
     if (smp_start_secondaries() < 0)
@@ -3394,6 +3394,7 @@ static void hv_sample_guest_pc(struct exc_info *ctx)
 
 static void hv_tick_host_io(struct exc_info *ctx)
 {
+    usb_proxy_ctl_service(uartproxy_iodev);
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {
         printf("HV: User interrupt\n");

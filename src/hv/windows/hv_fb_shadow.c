@@ -14,6 +14,7 @@
 #include "memory.h"
 #include "smp.h"
 #include "string.h"
+#include "usb.h"
 #include "utils.h"
 #include "xnuboot.h"
 
@@ -474,6 +475,8 @@ u64 hv_fb_shadow_ctl(u64 action)
             out_caps |= HV_AURA_CAP_STANDBY_WAKE;
         if (hv_sleep_supported())
             out_caps |= HV_AURA_CAP_SOC_SLEEP;
+        if (usb_proxy_phy_supported())
+            out_caps |= HV_AURA_CAP_USB_PROXY_CTL;
         return out_caps;
     }
     return prev;

@@ -2,6 +2,7 @@
 
 #include "hv_exc_internal.h"
 #include "hv_psci_suspend.h"
+#include "usb.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -1324,6 +1325,10 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         if (ctx->regs[1] == HV_SLEEP_CTL_ENTER_IDLE)
             hv_el2_cause(HV_EL2_WFI);
         ctx->regs[0] = hv_sleep_ctl(ctx->regs[1]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_USB_PROXY_CTL_MAGIC) {
+        ctx->regs[0] = usb_proxy_ctl_request(ctx->regs[1]);
         return true;
     }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {

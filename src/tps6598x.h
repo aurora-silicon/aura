@@ -18,6 +18,8 @@ int tps6598x_command(tps6598x_dev_t *dev, const char *cmd, const u8 *data_in, si
 int tps6598x_cold_reset(tps6598x_dev_t *dev);
 int tps6598x_wait_app(tps6598x_dev_t *dev, unsigned timeout_ms);
 int tps6598x_powerup(tps6598x_dev_t *dev);
+void tps6598x_keep_awake(tps6598x_dev_t *dev);
+int tps6598x_ensure_ufp(tps6598x_dev_t *dev);
 /* STATUS (plug) and DATA_STATUS (connection, data role) as little-endian words */
 int tps6598x_read_status(tps6598x_dev_t *dev, u32 *status, u32 *data_status);
 
@@ -50,7 +52,10 @@ int tps6598x_restore_irqs(tps6598x_dev_t *dev, tps6598x_irq_state_t *state);
 #define TPS6598X_REG_DATA_STATUS         0x5f
 #define TPS6598X_STATUS_PLUG_PRESENT     BIT(0)
 #define TPS6598X_STATUS_PLUG_UPSIDE_DOWN BIT(4)
+#define TPS6598X_STATUS_PORT_ROLE_SRC    BIT(5)
+#define TPS6598X_STATUS_DATA_ROLE_DFP    BIT(6)
 #define TPS6598X_DATA_CONNECTION         BIT(0)
+#define TPS6598X_DATA_USB2_CONNECTION    BIT(4)
 #define TPS6598X_DATA_USB3_CONNECTION    BIT(5)
 #define TPS6598X_DATA_ROLE_UFP           BIT(7)
 #define TPS6598X_DATA_DP_CONNECTION      BIT(8)
