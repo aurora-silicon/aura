@@ -466,7 +466,8 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
 	    pt->dma.inventory_sealed != 0U)
 		return -1;
-	if (kind != GL2_PT_DMA_MMIO_KIND_DART && kind != GL2_PT_DMA_MMIO_KIND_SART)
+	if (kind != GL2_PT_DMA_MMIO_KIND_DART && kind != GL2_PT_DMA_MMIO_KIND_SART &&
+	    kind != GL2_PT_DMA_MMIO_KIND_NVMMU)
 		return -1;
 	if (size == 0ULL || size > 0xFFFF0000ULL ||
 	    pa_base > UINT64_MAX - (size - 1ULL))
@@ -512,6 +513,253 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 					     GL2_DMA_INV_REASON_MEDIATED);
 	pt->dma.mmio_count = cnt + 1U;
 	return 0;
+}
+
+int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
+				uint64_t status_pa)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	if ((nvmmu_pa & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (status_pa & GL2_PT_PAGE_MASK) != 0ULL ||
+	    status_pa == 0ULL ||
+	    nvmmu_pa == status_pa)
+		return -1;
+	if (gl2_dt_ranges_overlap(status_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.ram_base, pt->boot.ram_size) ||
+	    gl2_dt_ranges_overlap(status_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(status_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(status_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return -1;
+
+	uint32_t cnt = pt->dma.nvmmu_status_count;
+
+	for (uint32_t i = 0; i < cnt && i < GL2_PT_MAX_DMA_NVMMU; i++) {
+		if (pt->dma.nvmmu_inv_status[i].nvmmu_pa == nvmmu_pa)
+			return (pt->dma.nvmmu_inv_status[i].status_pa == status_pa) ? 0 : -1;
+	}
+	if (cnt >= GL2_PT_MAX_DMA_NVMMU)
+		return -1;
+	pt->dma.nvmmu_inv_status[cnt].nvmmu_pa = nvmmu_pa;
+	pt->dma.nvmmu_inv_status[cnt].status_pa = status_pa;
+	pt->dma.nvmmu_inv_status[cnt].coherent = 0U;
+	pt->dma.nvmmu_status_count = cnt + 1U;
+	return 0;
+}
+
+int gl2_pt_dma_nvmmu_set_coherent(struct gl2_pt_state *pt, uint64_t nvmmu_pa)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	uint32_t cnt = pt->dma.nvmmu_status_count;
+
+	for (uint32_t i = 0; i < cnt && i < GL2_PT_MAX_DMA_NVMMU; i++) {
+		if (pt->dma.nvmmu_inv_status[i].nvmmu_pa == nvmmu_pa) {
+			pt->dma.nvmmu_inv_status[i].coherent = 1U;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+int gl2_pt_dma_uat_set_oas(struct gl2_pt_state *pt, uint8_t oas_bits)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	if (oas_bits < 36U || oas_bits > 48U)
+		return -1;
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+
+	if (u->inv_oas_bits != 0U && u->inv_oas_bits != oas_bits)
+		return -1;
+	u->inv_oas_bits = oas_bits;
+	return 0;
+}
+
+int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			    uint64_t size)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U || size == 0ULL)
+		return -1;
+
+	if ((pa_base & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (size & GL2_PT_PAGE_MASK) != 0ULL)
+		return -5;
+	if (pa_base > UINT64_MAX - size)
+		return -1;
+
+	uint64_t pstart = pa_base;
+	uint64_t pend = pa_base + size;
+	uint64_t psize = size;
+
+	if (gl2_dt_ranges_overlap(pstart, psize, pt->boot.ram_base, pt->boot.ram_size) ||
+	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return -3;
+	uint32_t mcnt = pt->dma.mmio_count;
+
+	if (mcnt > GL2_PT_MAX_DMA_MMIO)
+		mcnt = GL2_PT_MAX_DMA_MMIO;
+	for (uint32_t i = 0; i < mcnt; i++) {
+		if (pt->dma.mmio[i].kind != GL2_PT_DMA_MMIO_KIND_NONE &&
+		    gl2_dt_ranges_overlap(pstart, psize,
+					  pt->dma.mmio[i].pa_base, pt->dma.mmio[i].size))
+			return -4;
+	}
+
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+	uint32_t cnt = u->mmio_count;
+
+	if (cnt > GL2_PT_MAX_DMA_UAT_MMIO)
+		return -1;
+	/* Coalesce with all overlapping or adjacent entries */
+	uint32_t dst = 0U;
+	bool merged = false;
+
+	for (uint32_t i = 0; i < cnt; i++) {
+		uint64_t e0 = u->mmio[i].pa_base;
+		uint64_t e1 = e0 + u->mmio[i].size;
+
+		if (pstart <= e1 && e0 <= pend) {
+			if (e0 < pstart)
+				pstart = e0;
+			if (e1 > pend)
+				pend = e1;
+			merged = true;
+			continue;
+		}
+		if (dst != i)
+			u->mmio[dst] = u->mmio[i];
+		dst++;
+	}
+	if (!merged && dst >= GL2_PT_MAX_DMA_UAT_MMIO)
+		return -2;
+	u->mmio[dst].pa_base = pstart;
+	u->mmio[dst].size = pend - pstart;
+	u->mmio_count = dst + 1U;
+	return 0;
+}
+
+int gl2_pt_dma_uat_fw_mem_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			      uint64_t size)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U || size == 0ULL)
+		return -1;
+	if ((pa_base & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (size & GL2_PT_PAGE_MASK) != 0ULL)
+		return -5;
+	if (pa_base > UINT64_MAX - size)
+		return -1;
+	if (pa_base < pt->boot.ram_base ||
+	    (pa_base - pt->boot.ram_base) > pt->boot.ram_size ||
+	    size > pt->boot.ram_size - (pa_base - pt->boot.ram_base))
+		return -3;
+	if (gl2_dt_ranges_overlap(pa_base, size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return -3;
+
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+	uint32_t cnt = u->fw_mem_count;
+
+	if (cnt > GL2_PT_MAX_DMA_UAT_FW_MEM)
+		return -1;
+	uint64_t pstart = pa_base;
+	uint64_t pend = pa_base + size;
+	uint32_t dst = 0U;
+	bool merged = false;
+
+	for (uint32_t i = 0; i < cnt; i++) {
+		uint64_t e0 = u->fw_mem[i].pa_base;
+		uint64_t e1 = e0 + u->fw_mem[i].size;
+
+		if (pstart <= e1 && e0 <= pend) {
+			if (e0 < pstart)
+				pstart = e0;
+			if (e1 > pend)
+				pend = e1;
+			merged = true;
+			continue;
+		}
+		if (dst != i)
+			u->fw_mem[dst] = u->fw_mem[i];
+		dst++;
+	}
+	if (!merged && dst >= GL2_PT_MAX_DMA_UAT_FW_MEM)
+		return -2;
+	u->fw_mem[dst].pa_base = pstart;
+	u->fw_mem[dst].size = pend - pstart;
+	u->fw_mem_count = dst + 1U;
+	return 0;
+}
+
+int gl2_pt_dma_uat_inventory_add_ex(struct gl2_pt_state *pt, uint64_t pa_base,
+				    uint64_t size, uint8_t role, uint8_t sec_root)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	if (role != GL2_PT_UAT_ROLE_TTBAT &&
+	    role != GL2_PT_UAT_ROLE_FW_ROOT &&
+	    role != GL2_PT_UAT_ROLE_RES_TABLE)
+		return -1;
+	if (size == 0ULL || (pa_base & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (size & GL2_PT_PAGE_MASK) != 0ULL ||
+	    size > (64ULL * GL2_PT_PAGE_SIZE))
+		return -1;
+	if (role == GL2_PT_UAT_ROLE_TTBAT && size != GL2_PT_PAGE_SIZE)
+		return -1;
+	uint64_t pages = size >> GL2_PT_PAGE_SHIFT;
+
+	if (sec_root != 0U && (role != GL2_PT_UAT_ROLE_FW_ROOT || (uint64_t)sec_root >= pages))
+		return -1;
+	if (pa_base < pt->boot.ram_base ||
+	    (pa_base - pt->boot.ram_base) > pt->boot.ram_size ||
+	    size > (pt->boot.ram_size - (pa_base - pt->boot.ram_base)))
+		return -1;
+	if (gl2_dt_ranges_overlap(pa_base, size,
+				  pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size,
+				  pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size,
+				  pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return -1;
+
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+	uint32_t cnt = u->inv_count;
+
+	for (uint32_t i = 0; i < cnt && i < GL2_PT_UAT_MAX_REGIONS; i++) {
+		if (u->inv_base[i] == pa_base &&
+		    (uint64_t)u->inv_size[i] == size &&
+		    u->inv_role[i] == role &&
+		    u->inv_sec_root[i] == sec_root)
+			return 0;
+		if (gl2_dt_ranges_overlap(pa_base, size, u->inv_base[i], u->inv_size[i]))
+			return -1;
+	}
+	if (cnt >= GL2_PT_UAT_MAX_REGIONS)
+		return -1;
+	u->inv_base[cnt] = pa_base;
+	u->inv_size[cnt] = (uint32_t)size;
+	u->inv_role[cnt] = role;
+	u->inv_sec_root[cnt] = sec_root;
+	u->inv_count = (uint8_t)(cnt + 1U);
+	return 0;
+}
+
+int gl2_pt_dma_uat_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
+				 uint64_t size, uint8_t role)
+{
+	return gl2_pt_dma_uat_inventory_add_ex(pt, pa_base, size, role, 0U);
 }
 
 int gl2_pt_dma_leaf_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
@@ -573,9 +821,11 @@ static uint64_t gl2_dt_read_cells(const fdt32_t *p, int ncells)
 	return v;
 }
 
-static bool gl2_dt_read_reg0(const void *fdt, int node,
-			     uint64_t *pa_out, uint64_t *sz_out)
+static bool gl2_dt_read_reg_idx(const void *fdt, int node, int idx,
+				uint64_t *pa_out, uint64_t *sz_out)
 {
+	if (idx < 0)
+		return false;
 	int parent = fdt_parent_offset(fdt, node);
 
 	if (parent < 0)
@@ -588,12 +838,14 @@ static bool gl2_dt_read_reg0(const void *fdt, int node,
 
 	int len = 0;
 	const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &len);
+	int entry_cells = ac + sc;
 
-	if (!reg || len < (ac + sc) * 4)
+	if (!reg || len < (idx + 1) * entry_cells * 4)
 		return false;
 
-	uint64_t addr = gl2_dt_read_cells(reg, ac);
-	uint64_t size = gl2_dt_read_cells(reg + ac, sc);
+	const fdt32_t *e = reg + idx * entry_cells;
+	uint64_t addr = gl2_dt_read_cells(e, ac);
+	uint64_t size = gl2_dt_read_cells(e + ac, sc);
 
 	/* Translate iteratively through ancestor 'ranges' properties */
 	int cur = parent;
@@ -651,6 +903,44 @@ static bool gl2_dt_read_reg0(const void *fdt, int node,
 	*pa_out = addr;
 	*sz_out = size;
 	return true;
+}
+
+static bool gl2_dt_read_reg0(const void *fdt, int node,
+			     uint64_t *pa_out, uint64_t *sz_out)
+{
+	return gl2_dt_read_reg_idx(fdt, node, 0, pa_out, sz_out);
+}
+
+static int gl2_dt_find_string_idx(const void *fdt, int node, const char *prop,
+				  const char *target)
+{
+	int len = 0;
+	const char *list = fdt_getprop(fdt, node, prop, &len);
+
+	if (!list || len <= 0 || list[len - 1] != '\0')
+		return -1;
+	int pos = 0;
+	int idx = 0;
+
+	while (pos < len) {
+		const char *s = list + pos;
+
+		if (strcmp(s, target) == 0)
+			return idx;
+		pos += (int)strlen(s) + 1;
+		idx++;
+	}
+	return -1;
+}
+
+static bool gl2_dt_read_reg_byname(const void *fdt, int node, const char *name,
+				   uint64_t *pa_out, uint64_t *sz_out)
+{
+	int idx = gl2_dt_find_string_idx(fdt, node, "reg-names", name);
+
+	if (idx < 0)
+		return false;
+	return gl2_dt_read_reg_idx(fdt, node, idx, pa_out, sz_out);
 }
 
 static bool gl2_dt_node_is_exempt_consumer_self(const void *fdt, int node)
@@ -755,6 +1045,7 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 
 	bool saw_dart = false;
 	bool saw_sart = false;
+	bool saw_nvmmu = false;
 	bool saw_smmu = false;
 	bool force_unmed_other = false;
 	int pos = 0;
@@ -776,10 +1067,15 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 				saw_smmu = true;
 			if (gl2_dt_ends_with(c, "-sart"))
 				saw_sart = true;
+			if (strcmp(c, "apple,nvme-ans2") == 0 ||
+			    gl2_dt_ends_with(c, "-nvme-ans2") ||
+			    gl2_dt_ends_with(c, "-nvme-ans3"))
+				saw_nvmmu = true;
 			if (strcmp(c, "apple,t6000-display-dart") == 0 ||
 			    strcmp(c, "apple,t6050-isp-dart") == 0 ||
 			    strcmp(c, "apple,t8140-ane-dart") == 0 ||
 			    strcmp(c, "apple,t8142-ane-dart") == 0 ||
+			    strcmp(c, "apple,t8015-nvme-ans2") == 0 ||
 			    gl2_dt_ends_with(c, "-dart-gen3") ||
 			    (gl2_dt_starts_with(c, "apple,t8152-") && gl2_dt_ends_with(c, "-dart")))
 				force_unmed_other = true;
@@ -787,11 +1083,13 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 		pos += (int)strlen(c) + 1;
 	}
 
-	if (!saw_dart && !saw_sart)
+	if (!saw_dart && !saw_sart && !saw_nvmmu)
 		return false;
 
 	if (force_unmed_other || saw_smmu) {
-		*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART : GL2_PT_DMA_MMIO_KIND_SART;
+		*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART :
+			    saw_sart ? GL2_PT_DMA_MMIO_KIND_SART :
+				       GL2_PT_DMA_MMIO_KIND_NVMMU;
 		*flags_out = 0U;
 		*unmed_compat_out = true;
 		*is_smmu_out = saw_smmu && !force_unmed_other;
@@ -830,6 +1128,34 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 				*unmed_compat_out = false;
 				return true;
 			}
+		} else if (saw_nvmmu) {
+			if (strcmp(c, "apple,t8152-nvme-ans2") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_NVMMU;
+				*flags_out = (uint16_t)(GL2_PT_NVMMU_MMIO_F_SECURE_LSQ |
+							GL2_PT_NVMMU_MMIO_F_WRITEQ_32);
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t8132-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,t8140-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,t8142-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,t6041-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,t6050-nvme-ans2") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_NVMMU;
+				*flags_out = (uint16_t)GL2_PT_NVMMU_MMIO_F_WRITEQ_32;
+				*unmed_compat_out = false;
+				return true;
+			}
+			if (strcmp(c, "apple,t8103-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,t8122-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,t6030-nvme-ans3") == 0 ||
+			    strcmp(c, "apple,t6031-nvme-ans2") == 0 ||
+			    strcmp(c, "apple,nvme-ans2") == 0) {
+				*kind_out = GL2_PT_DMA_MMIO_KIND_NVMMU;
+				*flags_out = 0U;
+				*unmed_compat_out = false;
+				return true;
+			}
 		} else {
 			if (strcmp(c, "apple,t6050-sart") == 0 ||
 			    strcmp(c, "apple,t8152-sart") == 0) {
@@ -860,8 +1186,10 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 		pos += (int)strlen(c) + 1;
 	}
 
-	/* Unknown DART/SART variant: record as unmediated (unsupported layout) */
-	*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART : GL2_PT_DMA_MMIO_KIND_SART;
+	/* Unknown DART/SART/NVMMU variant: record as unmediated (unsupported layout) */
+	*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART :
+		    saw_sart ? GL2_PT_DMA_MMIO_KIND_SART :
+			       GL2_PT_DMA_MMIO_KIND_NVMMU;
 	*flags_out = 0U;
 	*unmed_compat_out = true;
 	return true;
@@ -1413,6 +1741,22 @@ static bool gl2_dt_has_probeable_sibling_dart(const void *fdt, int skip_node,
 	return false;
 }
 
+static const char *gl2_dt_uat_mmio_err_str(int rc)
+{
+	switch (rc) {
+	case -2:
+		return "allowlist full";
+	case -3:
+		return "overlaps RAM or monitor memory";
+	case -4:
+		return "overlaps inventoried IOMMU register range";
+	case -5:
+		return "unaligned address or size";
+	default:
+		return "invalid or overflow";
+	}
+}
+
 int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				  gl2_pt_dart_probe_fn probe_fn,
 				  void *opaque, size_t *total_out,
@@ -1440,10 +1784,42 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_COMPAT;
 
 		uint64_t pa = 0ULL, size = 0ULL;
+		uint64_t nvmmu_status_pa = 0ULL;
 
-		/* Fail closed if a DART/SART node has an untranslatable reg[0]. */
-		if (!gl2_dt_read_reg0(fdt, node, &pa, &size))
-			return -1;
+		if (kind == GL2_PT_DMA_MMIO_KIND_NVMMU) {
+			uint64_t base_pa = 0ULL, base_sz = 0ULL;
+			uint64_t st_pa = 0ULL, st_sz = 0ULL;
+
+			if (!gl2_dt_read_reg_byname(fdt, node, "nvmmu", &base_pa, &base_sz) &&
+			    !gl2_dt_read_reg_byname(fdt, node, "nvme", &base_pa, &base_sz) &&
+			    !gl2_dt_read_reg0(fdt, node, &base_pa, &base_sz))
+				return -1;
+			if ((gl2_dt_read_reg_byname(fdt, node, "nvme", &st_pa, &st_sz) ||
+			     gl2_dt_read_reg0(fdt, node, &st_pa, &st_sz)) &&
+			    st_sz >= GL2_PT_PAGE_SIZE && (st_pa & GL2_PT_PAGE_MASK) == 0ULL)
+				nvmmu_status_pa = st_pa;
+
+			const uint64_t nvmmu_off = 0x28000ULL;
+
+			if (!unmediated &&
+			    (base_sz < nvmmu_off + GL2_PT_PAGE_SIZE ||
+			     (base_pa & GL2_PT_PAGE_MASK) != 0ULL ||
+			     base_pa > UINT64_MAX - (nvmmu_off + GL2_PT_PAGE_SIZE - 1ULL))) {
+				unmediated = true;
+				reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_GEOMETRY;
+			}
+			if (unmediated) {
+				pa = base_pa;
+				size = (base_sz != 0ULL) ? base_sz : GL2_PT_PAGE_SIZE;
+			} else {
+				pa = base_pa + nvmmu_off;
+				size = GL2_PT_PAGE_SIZE;
+			}
+		} else {
+			/* Fail closed if a DART/SART node has an untranslatable reg[0]. */
+			if (!gl2_dt_read_reg0(fdt, node, &pa, &size))
+				return -1;
+		}
 
 		if (is_smmu && size >= GL2_PT_PAGE_SIZE &&
 		    (pa & GL2_PT_PAGE_MASK) == 0ULL && (size & GL2_PT_PAGE_MASK) == 0ULL) {
@@ -1559,6 +1935,18 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 							    "apple,resume-tunable");
 				if (gl2_dt_record_dart_pd_psregs(pt, fdt, node, before) != 0)
 					return -1;
+			} else if (kind == GL2_PT_DMA_MMIO_KIND_NVMMU && !unmediated &&
+				   nvmmu_status_pa != 0ULL) {
+				if (gl2_pt_dma_nvmmu_status_add(pt, pa, nvmmu_status_pa) != 0)
+					return -1;
+				for (int anc = node; anc >= 0; anc = fdt_parent_offset(fdt, anc)) {
+					if (fdt_getprop(fdt, anc, "dma-coherent", NULL) != NULL) {
+						gl2_pt_dma_nvmmu_set_coherent(pt, pa);
+						break;
+					}
+					if (anc == 0)
+						break;
+				}
 			}
 			total++;
 			if (unmediated)
@@ -1581,6 +1969,285 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 	if (gl2_dt_collect_leaf_mmio(pt, fdt) != 0)
 		return -1;
+
+	/*
+	 * Collect populated GPU UAT reserved-memory address ranges, OAS width,
+	 * optional secondary L1 root index, and allowed GPU MMIO address ranges
+	 * from enabled apple,agx-* nodes before sealing the inventory.
+	 */
+	for (int node = fdt_next_node(fdt, -1, NULL);
+	     node >= 0;
+	     node = fdt_next_node(fdt, node, NULL)) {
+		int clen = 0;
+		const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+		bool is_agx = false;
+
+		if (!compat || clen <= 0)
+			continue;
+		for (int off = 0; off < clen; ) {
+			const char *s = compat + off;
+			size_t slen = strnlen(s, (size_t)(clen - off));
+
+			if (gl2_dt_starts_with(s, "apple,agx-")) {
+				is_agx = true;
+				break;
+			}
+			off += (int)slen + 1;
+		}
+		if (!is_agx)
+			continue;
+		const char *status = fdt_getprop(fdt, node, "status", NULL);
+
+		if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
+			continue;
+		const char *gname = fdt_get_name(fdt, node, NULL);
+
+		if (!gname)
+			gname = "gpu";
+
+		int olen = 0;
+		const fdt32_t *op = fdt_getprop(fdt, node, "apple,uat-oas", &olen);
+
+		if (!op) {
+			printf("gl2_ptmon: GPU node '%s' missing apple,uat-oas; marking GPU UAT unmediated\n",
+			       gname);
+			pt->dma.uat.unmediated = 1U;
+			pt->dma.uat.unmed_reason = GL2_DMA_INV_REASON_UNMED_MISSING_OAS;
+			pt->dma.uat.inv_count = 0U;
+			pt->dma.uat.inv_oas_bits = 0U;
+			pt->dma.uat.mmio_count = 0U;
+			pt->dma.uat.fw_mem_count = 0U;
+			continue;
+		}
+		if (olen != 4) {
+			printf("gl2_ptmon: GPU node '%s' invalid apple,uat-oas length %d\n",
+			       gname, olen);
+			return -1;
+		}
+		uint32_t ov = fdt32_to_cpu(*op);
+
+		if (ov < 36U || ov > 48U) {
+			printf("gl2_ptmon: GPU node '%s' invalid apple,uat-oas value %u\n",
+			       gname, ov);
+			return -1;
+		}
+		if (gl2_pt_dma_uat_set_oas(pt, (uint8_t)ov) != 0) {
+			printf("gl2_ptmon: GPU node '%s' conflicting apple,uat-oas %u\n",
+			       gname, ov);
+			return -1;
+		}
+
+		uint8_t want_sec_root = 0U;
+		int slen_p = 0;
+		const fdt32_t *sp = fdt_getprop(fdt, node, "apple,uat-secondary-root-offset",
+						&slen_p);
+
+		if (sp) {
+			if (slen_p != 4) {
+				printf("gl2_ptmon: GPU node '%s' invalid apple,uat-secondary-root-offset length %d\n",
+				       gname, slen_p);
+				return -1;
+			}
+			uint32_t soff = fdt32_to_cpu(*sp);
+
+			if (soff == 0U || (soff & GL2_PT_PAGE_MASK) != 0U ||
+			    (soff >> GL2_PT_PAGE_SHIFT) >= 64U) {
+				printf("gl2_ptmon: GPU node '%s' invalid apple,uat-secondary-root-offset 0x%x\n",
+				       gname, soff);
+				return -1;
+			}
+			want_sec_root = (uint8_t)(soff >> GL2_PT_PAGE_SHIFT);
+		}
+
+		/* Allowlist GPU node's own reg address ranges (aligning sub-page reg outward) */
+		for (int ri = 0; ; ri++) {
+			uint64_t rpa = 0ULL, rsz = 0ULL;
+
+			if (!gl2_dt_read_reg_idx(fdt, node, ri, &rpa, &rsz))
+				break;
+			if (rsz == 0ULL)
+				continue;
+			uint64_t pstart = rpa & ~GL2_PT_PAGE_MASK;
+			uint64_t last = (rpa > UINT64_MAX - (rsz - 1ULL)) ?
+					UINT64_MAX : (rpa + (rsz - 1ULL));
+			if (last > UINT64_MAX - GL2_PT_PAGE_SIZE) {
+				printf("gl2_ptmon: GPU node '%s' reg[%d] 0x%lx+0x%lx refused: overflow\n",
+				       gname, ri, (unsigned long)rpa, (unsigned long)rsz);
+				return -1;
+			}
+			uint64_t pend = (last + GL2_PT_PAGE_SIZE) & ~GL2_PT_PAGE_MASK;
+			int mrc = gl2_pt_dma_uat_mmio_add(pt, pstart, pend - pstart);
+
+			if (mrc != 0) {
+				printf("gl2_ptmon: GPU node '%s' reg[%d] 0x%lx+0x%lx refused: %s\n",
+				       gname, ri, (unsigned long)rpa, (unsigned long)rsz,
+				       gl2_dt_uat_mmio_err_str(mrc));
+				return -1;
+			}
+		}
+
+		/*
+		 * Allowlist CPU physical MMIO address ranges from apple,fw-mmio-ranges
+		 * (address/size pairs using parent cell sizes; not translated through
+		 * narrow parent bus ranges). Refuse any overlap loudly at seal time.
+		 */
+		int flen = 0;
+		const fdt32_t *fp = fdt_getprop(fdt, node, "apple,fw-mmio-ranges", &flen);
+
+		if (fp && flen > 0) {
+			int parent = fdt_parent_offset(fdt, node);
+			int ac = (parent >= 0) ? fdt_address_cells(fdt, parent) : -1;
+			int sc = (parent >= 0) ? fdt_size_cells(fdt, parent) : -1;
+			int entry_cells = ac + sc;
+
+			if (ac < 1 || ac > 2 || sc < 1 || sc > 2 ||
+			    (flen % (entry_cells * 4)) != 0) {
+				printf("gl2_ptmon: GPU node '%s' malformed apple,fw-mmio-ranges (len=%d ac=%d sc=%d)\n",
+				       gname, flen, ac, sc);
+				return -1;
+			}
+			int nent = flen / (entry_cells * 4);
+
+			for (int fi = 0; fi < nent; fi++) {
+				const fdt32_t *fe = fp + fi * entry_cells;
+				uint64_t fpa = gl2_dt_read_cells(fe, ac);
+				uint64_t fsz = gl2_dt_read_cells(fe + ac, sc);
+
+				if (fsz == 0ULL)
+					continue;
+				int mrc = gl2_pt_dma_uat_mmio_add(pt, fpa, fsz);
+
+				if (mrc != 0) {
+					printf("gl2_ptmon: GPU node '%s' apple,fw-mmio-ranges[%d] 0x%lx+0x%lx refused: %s\n",
+					       gname, fi, (unsigned long)fpa, (unsigned long)fsz,
+					       gl2_dt_uat_mmio_err_str(mrc));
+					return -1;
+				}
+			}
+		}
+
+		/* Allowlist any /reserved-memory apple,asc-mmio targeting this GPU */
+		uint32_t gpu_ph = fdt_get_phandle(fdt, node);
+
+		if (gpu_ph != 0U) {
+			for (int rn = fdt_next_node(fdt, -1, NULL);
+			     rn >= 0;
+			     rn = fdt_next_node(fdt, rn, NULL)) {
+				if (fdt_node_check_compatible(fdt, rn, "apple,asc-mmio") != 0)
+					continue;
+				int alen = 0;
+				const uint8_t *ia = fdt_getprop(fdt, rn, "iommu-addresses", &alen);
+				uint64_t apa = 0ULL, asz = 0ULL;
+
+				if (!ia || alen < 20 || (alen % 20) != 0 ||
+				    !gl2_dt_read_reg0(fdt, rn, &apa, &asz) || asz == 0ULL)
+					continue;
+				for (int off = 0; off < alen; off += 20) {
+					fdt32_t raw_ph;
+
+					memcpy(&raw_ph, ia + off, sizeof(raw_ph));
+					if (fdt32_to_cpu(raw_ph) == gpu_ph) {
+						int mrc = gl2_pt_dma_uat_mmio_add(pt, apa, asz);
+
+						if (mrc != 0) {
+							printf("gl2_ptmon: GPU node '%s' apple,asc-mmio 0x%lx+0x%lx refused: %s\n",
+							       gname, (unsigned long)apa, (unsigned long)asz,
+							       gl2_dt_uat_mmio_err_str(mrc));
+							return -1;
+						}
+						break;
+					}
+				}
+			}
+		}
+
+		int mlen = 0;
+		const fdt32_t *mregs = fdt_getprop(fdt, node, "memory-region", &mlen);
+
+		if (!mregs || mlen <= 0 || (mlen & 3) != 0)
+			continue;
+		int nph = mlen / 4;
+		static const struct {
+			const char *name;
+			uint8_t role;
+		} uat_names[] = {
+			{ "ttbs", GL2_PT_UAT_ROLE_TTBAT },
+			{ "pagetables", GL2_PT_UAT_ROLE_FW_ROOT },
+			{ "l2-pagetables", GL2_PT_UAT_ROLE_RES_TABLE },
+			{ "shared-l2", GL2_PT_UAT_ROLE_RES_TABLE },
+			{ "pagetables-l2", GL2_PT_UAT_ROLE_RES_TABLE },
+		};
+
+		uint64_t uat_tbl_mask = 0ULL;
+
+		for (size_t k = 0; k < sizeof(uat_names) / sizeof(uat_names[0]); k++) {
+			int idx = gl2_dt_find_string_idx(fdt, node, "memory-region-names",
+							 uat_names[k].name);
+			uint64_t rpa = 0, rsz = 0;
+
+			if (idx < 0 || idx >= nph)
+				continue;
+			if (idx < 64)
+				uat_tbl_mask |= (1ULL << (unsigned)idx);
+			int tgt = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(mregs[idx]));
+
+			if (tgt < 0)
+				continue;
+			const char *tstat = fdt_getprop(fdt, tgt, "status", NULL);
+
+			if (tstat && strcmp(tstat, "okay") != 0 && strcmp(tstat, "ok") != 0)
+				continue;
+			if (!gl2_dt_read_reg0(fdt, tgt, &rpa, &rsz) || rsz == 0ULL)
+				continue;
+			if (rpa < pt->boot.ram_base ||
+			    (rpa - pt->boot.ram_base) >= pt->boot.ram_size ||
+			    (rpa & GL2_PT_PAGE_MASK) != 0ULL ||
+			    (rsz & GL2_PT_PAGE_MASK) != 0ULL)
+				continue;
+			uint8_t sroot = 0U;
+
+			if (uat_names[k].role == GL2_PT_UAT_ROLE_FW_ROOT &&
+			    want_sec_root != 0U &&
+			    rsz >= ((uint64_t)want_sec_root + 1ULL) * GL2_PT_PAGE_SIZE)
+				sroot = want_sec_root;
+			if (gl2_pt_dma_uat_inventory_add_ex(pt, rpa, rsz,
+							    uat_names[k].role, sroot) != 0)
+				return -1;
+		}
+
+		/*
+		 * Record every remaining enabled GPU memory-region inside RAM as
+		 * never-protectable GPU firmware memory (derived strictly from DT;
+		 * no chip lists).
+		 */
+		for (int mi = 0; mi < nph; mi++) {
+			if (mi < 64 && (uat_tbl_mask & (1ULL << (unsigned)mi)))
+				continue;
+			int tgt = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(mregs[mi]));
+
+			if (tgt < 0)
+				continue;
+			const char *tstat = fdt_getprop(fdt, tgt, "status", NULL);
+
+			if (tstat && strcmp(tstat, "okay") != 0 && strcmp(tstat, "ok") != 0)
+				continue;
+			uint64_t rpa = 0ULL, rsz = 0ULL;
+
+			if (!gl2_dt_read_reg0(fdt, tgt, &rpa, &rsz) || rsz == 0ULL)
+				continue;
+			if (rpa < pt->boot.ram_base ||
+			    (rpa - pt->boot.ram_base) >= pt->boot.ram_size)
+				continue;
+			int frc = gl2_pt_dma_uat_fw_mem_add(pt, rpa, rsz);
+
+			if (frc != 0) {
+				printf("gl2_ptmon: GPU node '%s' memory-region[%d] 0x%lx+0x%lx refused: %s\n",
+				       gname, mi, (unsigned long)rpa, (unsigned long)rsz,
+				       gl2_dt_uat_mmio_err_str(frc));
+				return -1;
+			}
+		}
+	}
 
 	pt->dma.inventory_sealed = 1U;
 	if (total_out)

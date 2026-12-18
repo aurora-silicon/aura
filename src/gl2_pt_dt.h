@@ -100,6 +100,29 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 			     bool unmediated);
 
 /*
+ * Record the expected 16 KiB-aligned NVMe controller status register page
+ * paired with a mediated NVMMU register page prior to ADOPT and sealing.
+ */
+int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
+				uint64_t status_pa);
+int gl2_pt_dma_nvmmu_set_coherent(struct gl2_pt_state *pt, uint64_t nvmmu_pa);
+
+/*
+ * Record one bootloader-reserved GPU UAT address range (TTBAT, FW_ROOT, or
+ * RES_TABLE), optional secondary L1 root page index, hardware OAS width, or
+ * allowed GPU MMIO address range prior to ADOPT and sealing.
+ */
+int gl2_pt_dma_uat_inventory_add_ex(struct gl2_pt_state *pt, uint64_t pa_base,
+				    uint64_t size, uint8_t role, uint8_t sec_root);
+int gl2_pt_dma_uat_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
+				 uint64_t size, uint8_t role);
+int gl2_pt_dma_uat_set_oas(struct gl2_pt_state *pt, uint8_t oas_bits);
+int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			    uint64_t size);
+int gl2_pt_dma_uat_fw_mem_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			      uint64_t size);
+
+/*
  * Add one 16 KiB-aligned non-RAM MMIO window to the sealed DART leaf allowlist
  * prior to ADOPT. Overlapping/adjacent ranges are merged. Returns 0 on success
  * (or when @pa_base+@size overlaps RAM, which is governed by ordinary-RAM

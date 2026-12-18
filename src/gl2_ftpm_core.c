@@ -33,7 +33,12 @@ _Static_assert(offsetof(struct gl2_pt_diag_view, cpus) == 64 &&
 	       sizeof(struct gl2_pt_cpu_reset_diag) == 16 &&
 	       offsetof(struct gl2_pt_diag_view, adopt_fail) == GL2_PT_DIAG_ADOPT_OFF &&
 	       sizeof(struct gl2_pt_adopt_diag) == 64 &&
-	       sizeof(struct gl2_pt_diag_view) == 10880,
+	       offsetof(struct gl2_pt_diag_view, uat_scan_fail) == GL2_PT_DIAG_UAT_SCAN_OFF &&
+	       sizeof(struct gl2_pt_uat_scan_diag) == 48 &&
+	       offsetof(struct gl2_pt_diag_view, uat_scan_log) == GL2_PT_DIAG_UAT_SCAN_LOG_OFF &&
+	       sizeof(struct gl2_pt_uat_scan_entry) == 32 &&
+	       sizeof(struct gl2_pt_uat_scan_log) == 336 &&
+	       sizeof(struct gl2_pt_diag_view) == 11264,
 	       "gl2_pt_diag_view offsets mismatch with entry assembly");
 _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF &&
 	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&
@@ -48,6 +53,7 @@ _Static_assert(GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_P
 _Static_assert(GL2_DMA_INV_KIND_NONE == GL2_PT_DMA_MMIO_KIND_NONE &&
 	       GL2_DMA_INV_KIND_DART == GL2_PT_DMA_MMIO_KIND_DART &&
 	       GL2_DMA_INV_KIND_SART == GL2_PT_DMA_MMIO_KIND_SART &&
+	       GL2_DMA_INV_KIND_NVMMU == GL2_PT_DMA_MMIO_KIND_NVMMU &&
 	       GL2_DMA_INV_S_SCANNING == GL2_DMA_MMIO_S_SCANNING &&
 	       GL2_DMA_INV_S_READY == GL2_DMA_MMIO_S_READY &&
 	       GL2_DMA_INV_S_UNMEDIATED == GL2_DMA_MMIO_S_UNMEDIATED &&
@@ -1696,6 +1702,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		switch (op) {
 		case GL2_PT_OP_RETYPE:
 			res.rc = gl2_pt_retype(pt, cpu_id, arg0, arg1, arg2, arg3);
+			if (res.rc == GL2_PT_ERR_BUSY)
+				res.val = gl2_pt_dma_busy_cause(pt, arg0 & ~GL2_PT_PAGE_MASK);
 			break;
 		case GL2_PT_OP_WRITE_ENTRY:
 			res.rc = gl2_pt_write_entry(pt, cpu_id, arg0, arg1, arg2, arg3);
@@ -1896,6 +1904,16 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 	case GL2_PT_OP_SART_REGISTER_MMIO:
 	case GL2_PT_OP_SART_WRITE_MMIO32:
 	case GL2_PT_OP_DMA_CHECK_PA:
+	case GL2_PT_OP_NVMMU_REGISTER_MMIO:
+	case GL2_PT_OP_NVMMU_CONFIG_QUEUE:
+	case GL2_PT_OP_NVMMU_SET_TCB:
+	case GL2_PT_OP_NVMMU_INVAL_TCB:
+	case GL2_PT_OP_NVMMU_RESET_CTRL:
+	case GL2_PT_OP_GPU_UAT_REGISTER:
+	case GL2_PT_OP_GPU_UAT_SET_TTB:
+	case GL2_PT_OP_GPU_UAT_WRITE_ENTRY:
+	case GL2_PT_OP_GPU_UAT_WRITE_RANGE:
+	case GL2_PT_OP_GPU_UAT_TLBI:
 		if (pt->mode == GL2_PT_MODE_REGS) {
 			res.rc = GL2_PT_ERR_OPNOTSUPP;
 			break;
@@ -1968,6 +1986,82 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				res.rc = GL2_PT_ERR_INVAL;
 			else
 				res.rc = gl2_pt_dma_check_pa(pt, arg0, arg1, arg2);
+			break;
+		case GL2_PT_OP_NVMMU_REGISTER_MMIO:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else {
+				res.rc = gl2_pt_dma_nvmmu_register_mmio_ex(pt, cpu_id,
+									   arg0, arg1, arg2,
+									   arg3, &res.val);
+				gl2_ftpm_sync_dma_inv(pt, base, arg0);
+			}
+			break;
+		case GL2_PT_OP_NVMMU_CONFIG_QUEUE:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_config_queue(pt, cpu_id,
+								       arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_NVMMU_SET_TCB:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_set_tcb(pt, cpu_id,
+								  arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_NVMMU_INVAL_TCB:
+			if (arg2 != 0 || arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_inval_tcb(pt, cpu_id,
+								    arg0, arg1, &res.val);
+			break;
+		case GL2_PT_OP_NVMMU_RESET_CTRL:
+			if (arg2 != 0 || arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_nvmmu_reset_ctrl(pt, cpu_id, arg0, arg1);
+			break;
+		case GL2_PT_OP_GPU_UAT_REGISTER:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_uat_register(pt, cpu_id,
+								 arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_GPU_UAT_SET_TTB:
+			res.rc = gl2_pt_dma_uat_set_ttb(pt, cpu_id,
+							arg0, arg1, arg2, arg3, arg4);
+			break;
+		case GL2_PT_OP_GPU_UAT_WRITE_ENTRY:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else {
+				bool queued = false;
+
+				res.rc = gl2_pt_dma_uat_write_entry_ex(pt, cpu_id,
+								       arg0, arg1, arg2, arg3,
+								       &queued);
+				res.val = queued ? 1ULL : 0ULL;
+			}
+			break;
+		case GL2_PT_OP_GPU_UAT_WRITE_RANGE:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_uat_write_range(pt, cpu_id,
+								    arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_GPU_UAT_TLBI:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else {
+				res.rc = gl2_pt_dma_uat_tlbi(pt, cpu_id, arg0, arg1, arg2);
+				if (res.rc < 0)
+					gl2_pt_dma_uat_diag_sync(pt, cpu_id, diag);
+			}
 			break;
 		}
 		break;

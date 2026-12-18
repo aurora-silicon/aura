@@ -947,7 +947,8 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		e->pre_ps = pre_ps_packed;
 		e->pd_count = pd_cnt;
 		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u pflags=0x%x%s\n",
-		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
+		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
+			  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" : "dart",
 		       (unsigned long)r->pa_base, r->size,
 		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 		       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",

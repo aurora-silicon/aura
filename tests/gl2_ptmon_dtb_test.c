@@ -521,6 +521,254 @@ static bool pa_in_list(uint64_t pa, const uint64_t *list, size_t cnt)
 	return false;
 }
 
+static bool uat_mmio_covers(const struct gl2_pt_state *pt, uint64_t pa, uint64_t sz)
+{
+	uint64_t p0 = pa & ~GL2_PT_PAGE_MASK;
+	uint64_t p1 = (pa + sz + GL2_PT_PAGE_MASK) & ~GL2_PT_PAGE_MASK;
+
+	for (uint32_t i = 0; i < pt->dma.uat.mmio_count; i++) {
+		uint64_t e0 = pt->dma.uat.mmio[i].pa_base;
+		uint64_t e1 = e0 + pt->dma.uat.mmio[i].size;
+
+		if (p0 >= e0 && p1 <= e1)
+			return true;
+	}
+	return false;
+}
+
+static uint64_t dtb_read_cells_be(const fdt32_t *p, int n)
+{
+	uint64_t v = fdt32_to_cpu(p[0]);
+
+	if (n == 2)
+		v = (v << 32) | fdt32_to_cpu(p[1]);
+	return v;
+}
+
+static int check_gpu_dt_ranges(const char *path, const void *fdt,
+			       const struct gl2_pt_state *pt,
+			       const struct gl2_pt_boot_info *boot,
+			       bool is_j313, bool is_j713, bool is_j716c)
+{
+	int failures = 0;
+	int gpu_node = -1;
+	bool gpu_has_oas = false;
+
+	for (int n = fdt_next_node(fdt, -1, NULL); n >= 0; n = fdt_next_node(fdt, n, NULL)) {
+		int clen = 0;
+		const char *compat = fdt_getprop(fdt, n, "compatible", &clen);
+		bool is_agx = false;
+
+		if (!compat || clen <= 0)
+			continue;
+		for (int off = 0; off < clen; ) {
+			const char *s = compat + off;
+			size_t slen = strnlen(s, (size_t)(clen - off));
+
+			if (strncmp(s, "apple,agx-", 10) == 0) {
+				is_agx = true;
+				break;
+			}
+			off += (int)slen + 1;
+		}
+		if (!is_agx)
+			continue;
+		int flen = 0;
+		const fdt32_t *fp = fdt_getprop(fdt, n, "apple,fw-mmio-ranges", &flen);
+
+		if (fp && flen > 0) {
+			int parent = fdt_parent_offset(fdt, n);
+			int ac = (parent >= 0) ? fdt_address_cells(fdt, parent) : -1;
+			int sc = (parent >= 0) ? fdt_size_cells(fdt, parent) : -1;
+			int ec = ac + sc;
+
+			if (ac < 1 || ac > 2 || sc < 1 || sc > 2 || (flen % (ec * 4)) != 0) {
+				fprintf(stderr, "FAIL: %s: malformed apple,fw-mmio-ranges\n", path);
+				return 1;
+			}
+			int nent = flen / (ec * 4);
+
+			for (int i = 0; i < nent; i++) {
+				uint64_t pa = dtb_read_cells_be(fp + i * ec, ac);
+				uint64_t sz = dtb_read_cells_be(fp + i * ec + ac, sc);
+				uint64_t p0 = pa & ~GL2_PT_PAGE_MASK;
+				uint64_t p1 = (pa + sz + GL2_PT_PAGE_MASK) & ~GL2_PT_PAGE_MASK;
+
+				if (sz == 0)
+					continue;
+				if (p0 < boot->ram_base + boot->ram_size && p1 > boot->ram_base) {
+					fprintf(stderr, "FAIL: %s: apple,fw-mmio-ranges[%d] 0x%lx+0x%lx overlaps RAM\n",
+						path, i, (unsigned long)pa, (unsigned long)sz);
+					failures++;
+				}
+				for (uint32_t m = 0; m < pt->dma.mmio_count; m++) {
+					uint64_t m0 = pt->dma.mmio[m].pa_base;
+					uint64_t m1 = m0 + pt->dma.mmio[m].size;
+
+					if (pt->dma.mmio[m].kind != GL2_PT_DMA_MMIO_KIND_NONE &&
+					    p0 < m1 && p1 > m0) {
+						fprintf(stderr, "FAIL: %s: apple,fw-mmio-ranges[%d] 0x%lx+0x%lx overlaps IOMMU 0x%lx+0x%lx\n",
+							path, i, (unsigned long)pa, (unsigned long)sz,
+							(unsigned long)m0, (unsigned long)(m1 - m0));
+						failures++;
+					}
+				}
+			}
+		}
+		if (fdt_getprop(fdt, n, "apple,uat-oas", NULL)) {
+			gpu_node = n;
+			gpu_has_oas = true;
+		}
+	}
+
+	if (!(is_j313 || is_j713 || is_j716c) || !gpu_has_oas)
+		return failures;
+
+	/* Clone FDT, enable GPU node, and verify sealed allowlist covers all driver-table ranges */
+	size_t fsz = fdt_totalsize(fdt) + 4096U;
+	void *cfdt = malloc(fsz);
+
+	assert(cfdt != NULL);
+	assert(fdt_open_into(fdt, cfdt, (int)fsz) == 0);
+	assert(fdt_setprop_string(cfdt, gpu_node, "status", "okay") == 0);
+	assert(fdt_pack(cfdt) == 0);
+
+	struct gl2_pt_state *gpt = calloc(1, sizeof(*gpt));
+	struct sim_probe_ctx gctx;
+
+	memset(&gctx, 0, sizeof(gctx));
+	gctx.mode = SIM_CLEAN;
+	assert(gpt != NULL);
+	assert(gl2_pt_init_boot(gpt, boot) == GL2_PT_OK);
+	gpt->host_ops = &DTB_HOST_OPS;
+	if (gl2_pt_dma_inventory_from_fdt(gpt, cfdt, sim_live_probe, &gctx, NULL, NULL) != 0) {
+		fprintf(stderr, "FAIL: %s: GPU-enabled gl2_pt_dma_inventory_from_fdt failed\n", path);
+		free(gpt);
+		free(cfdt);
+		return failures + 1;
+	}
+	assert(gpt->dma.uat.unmediated == 0U);
+
+	struct rng { uint64_t pa, sz; };
+	static const struct rng j313_req[] = {
+		{ 0x200000000ULL, 0xd6400ULL }, { 0x200004000ULL, 0x50000ULL },
+		{ 0x204000000ULL, 0x20000ULL }, { 0x204d00000ULL, 0x1c000ULL },
+		{ 0x204d61000ULL, 0x1000ULL },  { 0x204d80000ULL, 0x5000ULL },
+		{ 0x204e10000ULL, 0x1000ULL },  { 0x20e100000ULL, 0x4000ULL },
+		{ 0x23b104000ULL, 0x4000ULL },  { 0x23b2e8000ULL, 0x1000ULL },
+		{ 0x23b738000ULL, 0x1000ULL },  { 0x23bc00000ULL, 0x1000ULL },
+		{ 0x26b45c000ULL, 0x4000ULL },
+	};
+	static const struct rng j713_req[] = {
+		{ 0x2201c4000ULL, 0x18000ULL }, { 0x2221c4000ULL, 0x18000ULL },
+		{ 0x300000000ULL, 0x20000ULL }, { 0x300d04000ULL, 0x8000ULL },
+		{ 0x300d60000ULL, 0x8000ULL },  { 0x300e1f800ULL, 0x4000ULL },
+		{ 0x301000000ULL, 0x8000ULL },  { 0x380280000ULL, 0x8000ULL },
+		{ 0x3803c0000ULL, 0x2000ULL },  { 0x3803d0000ULL, 0x1000ULL },
+		{ 0x381014000ULL, 0x4000ULL },  { 0x38c840000ULL, 0x24000ULL },
+		{ 0x50165c000ULL, 0x4000ULL },
+	};
+	static const struct rng j716c_req[] = {
+		{ 0x280414000ULL, 0x4000ULL },   { 0x280468000ULL, 0x4000ULL },
+		{ 0x284240000ULL, 0x4000ULL },   { 0x284250000ULL, 0x4000ULL },
+		{ 0x284258000ULL, 0x4000ULL },   { 0x28cdc0000ULL, 0x24000ULL },
+		{ 0x50965c000ULL, 0x4000ULL },
+		{ 0x2220104000ULL, 0x18000ULL }, { 0x2222104000ULL, 0x18000ULL },
+		{ 0x2224104000ULL, 0x18000ULL }, { 0x2226104000ULL, 0x18000ULL },
+		{ 0x2228104000ULL, 0x18000ULL }, { 0x222a104000ULL, 0x18000ULL },
+		{ 0x222c104000ULL, 0x18000ULL }, { 0x222e104000ULL, 0x18000ULL },
+		{ 0x2300000000ULL, 0x21500ULL }, { 0x2300d04000ULL, 0x8000ULL },
+		{ 0x2300e73800ULL, 0x4000ULL },  { 0x2301000000ULL, 0x8000ULL },
+		{ 0x2303000000ULL, 0x40000ULL }, { 0x2303600000ULL, 0x40000ULL },
+		{ 0x2380300000ULL, 0x8000ULL },
+	};
+	const struct rng *req = is_j313 ? j313_req : (is_j713 ? j713_req : j716c_req);
+	size_t nreq = is_j313 ? (sizeof(j313_req) / sizeof(j313_req[0])) :
+		      (is_j713 ? (sizeof(j713_req) / sizeof(j713_req[0])) :
+				 (sizeof(j716c_req) / sizeof(j716c_req[0])));
+	uint8_t exp_oas = is_j313 ? 40U : 42U;
+
+	if (gpt->dma.uat.inv_oas_bits != exp_oas) {
+		fprintf(stderr, "FAIL: %s: GPU OAS %u != expected %u\n",
+			path, gpt->dma.uat.inv_oas_bits, exp_oas);
+		failures++;
+	}
+	for (size_t i = 0; i < nreq; i++) {
+		if (!uat_mmio_covers(gpt, req[i].pa, req[i].sz)) {
+			fprintf(stderr, "FAIL: %s: sealed GPU allowlist missing 0x%lx+0x%lx\n",
+				path, (unsigned long)req[i].pa, (unsigned long)req[i].sz);
+			failures++;
+		}
+	}
+	if (is_j716c) {
+		/* M5 Max SGX is at 0x23_0000_0000 (not J813's 0x5_8000_0000) */
+		if (uat_mmio_covers(gpt, 0x580000000ULL, 0x4000ULL)) {
+			fprintf(stderr, "FAIL: %s: J813 0x580000000 unexpectedly in J716c allowlist\n", path);
+			failures++;
+		}
+	}
+	/* Verify removing apple,uat-oas marks GPU UAT unmediated with UNMED_MISSING_OAS */
+	assert(fdt_open_into(fdt, cfdt, (int)fsz) == 0);
+	assert(fdt_setprop_string(cfdt, gpu_node, "status", "okay") == 0);
+	assert(fdt_delprop(cfdt, gpu_node, "apple,uat-oas") == 0);
+	assert(fdt_pack(cfdt) == 0);
+	memset(gpt, 0, sizeof(*gpt));
+	memset(&gctx, 0, sizeof(gctx));
+	gctx.mode = SIM_CLEAN;
+	assert(gl2_pt_init_boot(gpt, boot) == GL2_PT_OK);
+	gpt->host_ops = &DTB_HOST_OPS;
+	assert(gl2_pt_dma_inventory_from_fdt(gpt, cfdt, sim_live_probe, &gctx, NULL, NULL) == 0);
+	assert(gpt->dma.uat.unmediated == 1U &&
+	       gpt->dma.uat.unmed_reason == GL2_DMA_INV_REASON_UNMED_MISSING_OAS);
+	/* Verify GPU_UAT_REGISTER returns -EOPNOTSUPP when unmediated */
+	gpt->mode = GL2_PT_MODE_FULL;
+	gpt->active = 1U;
+	assert(gl2_pt_dma_uat_register(gpt, 0, boot->ram_base, GL2_PT_PAGE_SIZE,
+				       GL2_PT_UAT_ROLE_TTBAT, 0ULL) == GL2_PT_ERR_OPNOTSUPP);
+	/* Verify an apple,fw-mmio-ranges entry overlapping an IOMMU is refused at seal time */
+	if (pt->dma.mmio_count > 0) {
+		uint64_t bad_pa = pt->dma.mmio[0].pa_base;
+		fdt32_t bad_prop[4] = {
+			cpu_to_fdt32((uint32_t)(bad_pa >> 32)),
+			cpu_to_fdt32((uint32_t)(bad_pa & 0xffffffffU)),
+			cpu_to_fdt32(0U),
+			cpu_to_fdt32(0x4000U),
+		};
+		assert(fdt_open_into(fdt, cfdt, (int)fsz) == 0);
+		assert(fdt_setprop_string(cfdt, gpu_node, "status", "okay") == 0);
+		assert(fdt_setprop(cfdt, gpu_node, "apple,fw-mmio-ranges", bad_prop, sizeof(bad_prop)) == 0);
+		assert(fdt_pack(cfdt) == 0);
+		memset(gpt, 0, sizeof(*gpt));
+		memset(&gctx, 0, sizeof(gctx));
+		gctx.mode = SIM_CLEAN;
+		assert(gl2_pt_init_boot(gpt, boot) == GL2_PT_OK);
+		gpt->host_ops = &DTB_HOST_OPS;
+		assert(gl2_pt_dma_inventory_from_fdt(gpt, cfdt, sim_live_probe, &gctx, NULL, NULL) == -1);
+	}
+	/* Verify an unaligned apple,fw-mmio-ranges entry is refused at seal time */
+	{
+		fdt32_t unal_prop[4] = {
+			cpu_to_fdt32(0x23U),
+			cpu_to_fdt32(0x80301000U),
+			cpu_to_fdt32(0U),
+			cpu_to_fdt32(0x4000U),
+		};
+		assert(fdt_open_into(fdt, cfdt, (int)fsz) == 0);
+		assert(fdt_setprop_string(cfdt, gpu_node, "status", "okay") == 0);
+		assert(fdt_setprop(cfdt, gpu_node, "apple,fw-mmio-ranges", unal_prop, sizeof(unal_prop)) == 0);
+		assert(fdt_pack(cfdt) == 0);
+		memset(gpt, 0, sizeof(*gpt));
+		memset(&gctx, 0, sizeof(gctx));
+		gctx.mode = SIM_CLEAN;
+		assert(gl2_pt_init_boot(gpt, boot) == GL2_PT_OK);
+		gpt->host_ops = &DTB_HOST_OPS;
+		assert(gl2_pt_dma_inventory_from_fdt(gpt, cfdt, sim_live_probe, &gctx, NULL, NULL) == -1);
+	}
+	free(gpt);
+	free(cfdt);
+	return failures;
+}
+
 static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			  bool dump_list, bool audit_overlaps)
 {
@@ -572,7 +820,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		};
 
 		/* Pre-ADOPT: 16 mediated + 6 ro-sealed / 18 unmediated; deferred USB ranges are NOT RO. */
-		assert(inv_total == 40U && inv_total - inv_unmed == 22U && inv_unmed == 18U);
+		assert(inv_total == 41U && inv_total - inv_unmed == 23U && inv_unmed == 18U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(!gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
 		/* Run ADOPT: all 4 deferred USB DARTs promote -> 26 protected (20 mediated + 6 ro-sealed) / 14 unmediated. */
@@ -583,7 +831,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)
 				post_unmed++;
 		}
-		assert(post_unmed == 14U && inv_total - post_unmed == 26U);
+		assert(post_unmed == 14U && inv_total - post_unmed == 27U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
 		inv_unmed = post_unmed;
@@ -714,7 +962,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 	if (mode == SIM_OFF_J713) {
 		assert(sctx.expected_quiesced_cnt == 7U);
 		assert(sctx.forced_cnt == 1U);
-		assert(inv_total == 40U && inv_total - inv_unmed == 26U && inv_unmed == 14U);
+		assert(inv_total == 41U && inv_total - inv_unmed == 27U && inv_unmed == 14U);
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
@@ -780,15 +1028,15 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		bool is_k114c = strstr(base, "k114c") != NULL;
 
 		if (is_j313)
-			assert(inv_total == 33U && inv_total - inv_unmed == 28U && inv_unmed == 5U);
+			assert(inv_total == 34U && inv_total - inv_unmed == 29U && inv_unmed == 5U);
 		if (is_j713)
-			assert(inv_total == 40U && inv_total - inv_unmed == 27U && inv_unmed == 13U);
+			assert(inv_total == 41U && inv_total - inv_unmed == 28U && inv_unmed == 13U);
 		if (is_j716c) {
 			static const uint64_t j716c_dis_nopd[] = {
 				0x412000000ULL, 0x410000000ULL,
 				0x413000000ULL, 0x48a180000ULL,
 			};
-			assert(inv_total == 58U && inv_total - inv_unmed == 29U && inv_unmed == 29U);
+			assert(inv_total == 59U && inv_total - inv_unmed == 30U && inv_unmed == 29U);
 			for (size_t k = 0; k < sizeof(j716c_dis_nopd) / sizeof(j716c_dis_nopd[0]); k++) {
 				bool found = false;
 
@@ -952,7 +1200,11 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 						bool exact = (npa == r->pa_base && nsz == r->size);
 						bool contained = (npa >= r->pa_base &&
 								  npa + nsz <= r->pa_base + r->size);
-						if (!exact && !contained) {
+						bool is_nvmmu_slice = (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU &&
+								       strncmp(nm, "nvme@", 5) == 0 &&
+								       npa + 0x28000ULL == r->pa_base &&
+								       r->size == GL2_PT_PAGE_SIZE);
+						if (!exact && !contained && !is_nvmmu_slice) {
 							bool matched = false;
 
 							for (size_t e = 0; e < exp_reg_cnt; e++) {
@@ -1048,6 +1300,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 				failures++;
 			}
 		}
+		failures += check_gpu_dt_ranges(path, fdt, pt, &boot, is_j313, is_j713, is_j716c);
 	}
 	if (dump_list) {
 		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
@@ -1056,7 +1309,8 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			const char *nname = find_node_name_for_pa(fdt, r->pa_base, &okay);
 
 			printf("  [%02u] %-4s 0x%010lx+0x%-6x %-10s %-16s(%u) %-8s %s\n",
-			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
+			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
+				  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" : "dart",
 			       (unsigned long)r->pa_base, r->size,
 			       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 			       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
