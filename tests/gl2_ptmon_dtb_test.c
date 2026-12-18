@@ -1,0 +1,946 @@
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
+/*
+ * Host test that feeds compiled Linux device trees (.dtb) through Aura's
+ * gl2_pt_dma_inventory_from_fdt() and then performs every DART and SART
+ * REGISTER_MMIO claim that Linux's apple-dart and apple-sart drivers make for
+ * enabled nodes in that tree.
+ *
+ * Usage:
+ *   gl2-ptmon-dtb-test path/to/t8132-j713.dtb [path/to/t8103-j313.dtb ...]
+ */
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gl2_pt_core.h"
+#include "gl2_pt_dma.h"
+#include "gl2_pt_dt.h"
+#include "gl2_ptmon_abi.h"
+#include "libfdt/libfdt.h"
+
+#define DTB_RAM_BASE	0x10000000000ULL /* Above Apple SoC MMIO windows */
+#define DTB_RAM_PAGES	256ULL
+#define DTB_RAM_SIZE	(DTB_RAM_PAGES << GL2_PT_PAGE_SHIFT)
+
+static void dtb_tlbi_noop(void *opaque)
+{
+	(void)opaque;
+}
+
+static uint32_t dtb_mmio_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
+{
+	(void)mmio_va;
+	(void)pa;
+	(void)opaque;
+	return 0U;
+}
+
+static void dtb_mmio_write32(uint64_t mmio_va, uint64_t pa, uint32_t val, void *opaque)
+{
+	(void)mmio_va;
+	(void)pa;
+	(void)val;
+	(void)opaque;
+}
+
+static const struct gl2_pt_host_ops DTB_HOST_OPS = {
+	.tlbi_all = dtb_tlbi_noop,
+	.tlbi_local = dtb_tlbi_noop,
+	.mmio_read32 = dtb_mmio_read32,
+	.mmio_write32 = dtb_mmio_write32,
+};
+
+static bool node_okay(const void *fdt, int node)
+{
+	const char *st = fdt_getprop(fdt, node, "status", NULL);
+
+	return !st || strcmp(st, "okay") == 0 || strcmp(st, "ok") == 0;
+}
+
+static uint64_t read_cells(const fdt32_t *p, int ncells)
+{
+	uint64_t v = 0ULL;
+
+	for (int i = 0; i < ncells; i++)
+		v = (v << 32) | (uint64_t)fdt32_to_cpu(p[i]);
+	return v;
+}
+
+static bool read_reg_idx_translated(const void *fdt, int node, int idx,
+				    uint64_t *pa_out, uint64_t *sz_out)
+{
+	int parent = fdt_parent_offset(fdt, node);
+
+	if (parent < 0)
+		return false;
+	int ac = fdt_address_cells(fdt, parent);
+	int sc = fdt_size_cells(fdt, parent);
+
+	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
+		return false;
+
+	int len = 0;
+	const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &len);
+	int tuple = ac + sc;
+
+	if (!reg || idx < 0 || (idx + 1) * tuple * 4 > len)
+		return false;
+
+	uint64_t addr = read_cells(reg + idx * tuple, ac);
+	uint64_t size = read_cells(reg + idx * tuple + ac, sc);
+	int cur = parent;
+
+	while (cur > 0) {
+		int gp = fdt_parent_offset(fdt, cur);
+
+		if (gp < 0)
+			return false;
+		int pac = fdt_address_cells(fdt, gp);
+		int psc = fdt_size_cells(fdt, gp);
+
+		if (pac < 1 || pac > 2 || psc < 1 || psc > 2)
+			return false;
+		int rlen = 0;
+		const fdt32_t *ranges = fdt_getprop(fdt, cur, "ranges", &rlen);
+
+		if (!ranges || rlen < 0)
+			return false;
+		if (rlen > 0) {
+			int stride = ac + pac + sc;
+			int nwords = rlen / 4;
+			bool mapped = false;
+
+			for (int i = 0; i + stride <= nwords; i += stride) {
+				uint64_t cbase = read_cells(ranges + i, ac);
+				uint64_t pbase = read_cells(ranges + i + ac, pac);
+				uint64_t rsz = read_cells(ranges + i + ac + pac, sc);
+
+				if (addr >= cbase && (addr - cbase) < rsz &&
+				    size <= rsz - (addr - cbase)) {
+					addr = pbase + (addr - cbase);
+					mapped = true;
+					break;
+				}
+			}
+			if (!mapped)
+				return false;
+		}
+		ac = pac;
+		sc = psc;
+		cur = gp;
+	}
+	*pa_out = addr;
+	*sz_out = size;
+	return true;
+}
+
+static bool read_reg0_translated(const void *fdt, int node,
+				 uint64_t *pa_out, uint64_t *sz_out)
+{
+	return read_reg_idx_translated(fdt, node, 0, pa_out, sz_out);
+}
+
+/*
+ * Mirror Linux's apple_dart_of_match[] + apple_dart_probe() claim flags
+ * (drivers/iommu/apple-dart.c) and apple_sart_of_match[] (drivers/soc/apple/sart.c).
+ */
+struct linux_match {
+	const char *compat;
+	bool is_sart;
+	uint64_t flags;
+	bool gen3;
+};
+
+static const struct linux_match LINUX_MATCHES[] = {
+	{ "apple,t8152-dart-gen3", false, 0ULL, true },
+	{ "apple,t8152-avd-dart", false, 0ULL, true },
+	{ "apple,t8152-ave-dart", false, 0ULL, true },
+	{ "apple,t8152-jpeg-dart", false, 0ULL, true },
+	{ "apple,t8152-apr-dart", false, 0ULL, true },
+	{ "apple,t8152-ane-dart", false, 0ULL, true },
+	{ "apple,t8152-scaler-dart", false, 0ULL, true },
+	{ "apple,t8152-disp-isoc-dart", false, 0ULL, true },
+	{ "apple,t8152-sep-dart", false, 0ULL, true },
+	{ "apple,t8152-sio-dart", false, 0ULL, true },
+	{ "apple,t8152-acio-dart", false, 0ULL, true },
+	{ "apple,t8152-pciec-dart", false, 0ULL, true },
+	{ "apple,t8103-dart", false, 0ULL, false },
+	{ "apple,t8103-usb4-dart", false, GL2_PT_DART_MMIO_F_T8020_USB4, false },
+	{ "apple,t8110-dart", false,
+	  GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT, false },
+	{ "apple,t8132-dart", false,
+	  GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT, false },
+	{ "apple,t6000-dart", false, GL2_PT_DART_MMIO_F_DART2_FMT, false },
+	{ "apple,t6050-sart", true, GL2_PT_SART_MMIO_F_V4, false },
+	{ "apple,t8152-sart", true, GL2_PT_SART_MMIO_F_V4, false },
+	{ "apple,t6000-sart", true, GL2_PT_SART_MMIO_F_V3, false },
+	{ "apple,t8103-sart", true, GL2_PT_SART_MMIO_F_V2, false },
+	{ "apple,t8015-sart", true, 0ULL, false },
+};
+
+static const struct linux_match *linux_of_match(const void *fdt, int node)
+{
+	int clen = 0;
+	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+
+	if (!compat || clen <= 0 || compat[clen - 1] != '\0')
+		return NULL;
+	int pos = 0;
+
+	/* __of_match_node prefers the earliest compatible string in the DT node */
+	while (pos < clen) {
+		const char *c = compat + pos;
+
+		for (size_t i = 0; i < sizeof(LINUX_MATCHES) / sizeof(LINUX_MATCHES[0]); i++) {
+			if (strcmp(c, LINUX_MATCHES[i].compat) == 0)
+				return &LINUX_MATCHES[i];
+		}
+		pos += (int)strlen(c) + 1;
+	}
+	return NULL;
+}
+
+static bool str_ends_with(const char *s, const char *suf)
+{
+	size_t sl = strlen(s), fl = strlen(suf);
+
+	return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+}
+
+static bool has_compat(const void *fdt, int node, const char *want)
+{
+	return fdt_node_check_compatible(fdt, node, want) == 0;
+}
+
+static bool consumer_is_exempt(const void *fdt, int node)
+{
+	int clen = 0;
+	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+
+	if (compat && clen > 0 && compat[clen - 1] == '\0') {
+		int pos = 0;
+
+		while (pos < clen) {
+			const char *c = compat + pos;
+
+			if (strcmp(c, "apple,display-subsystem") == 0 ||
+			    strcmp(c, "apple,dcp") == 0 || strcmp(c, "apple,dcpext") == 0 ||
+			    str_ends_with(c, "-dcp") || str_ends_with(c, "-dcpext") ||
+			    strcmp(c, "apple,sep") == 0 || str_ends_with(c, "-sep") ||
+			    strcmp(c, "apple,mtp") == 0 || str_ends_with(c, "-mtp"))
+				return true;
+			pos += (int)strlen(c) + 1;
+		}
+	}
+	const char *h = fdt_getprop(fdt, node, "apple,rtkit-handoff", NULL);
+
+	return h && (strcmp(h, "mtp-live-v1") == 0 || strcmp(h, "dcp-live-v1") == 0);
+}
+
+static bool dart_expected_exempt(const void *fdt, int node,
+				 const struct linux_match *m, uint64_t size)
+{
+	if (m->gen3 || size < GL2_PT_PAGE_SIZE)
+		return true;
+	if (has_compat(fdt, node, "apple,t6000-display-dart") ||
+	    has_compat(fdt, node, "apple,t6050-isp-dart") ||
+	    has_compat(fdt, node, "apple,t8140-ane-dart") ||
+	    has_compat(fdt, node, "apple,t8142-ane-dart") ||
+	    has_compat(fdt, node, "apple,t8152-dart"))
+		return true;
+	if (fdt_getprop(fdt, node, "apple,bypass-sids", NULL) ||
+	    fdt_getprop(fdt, node, "apple,bypass-handoff-streams", NULL) ||
+	    fdt_getprop(fdt, node, "apple,retain-translation", NULL) ||
+	    fdt_getprop(fdt, node, "apple,managed-sids", NULL) ||
+	    fdt_getprop(fdt, node, "apple,clock-protection", NULL))
+		return true;
+
+	uint32_t ph = fdt_get_phandle(fdt, node);
+
+	if (ph == 0U || ph == UINT32_MAX)
+		return false;
+	int cnode = -1, depth = 0;
+
+	while ((cnode = fdt_next_node(fdt, cnode, &depth)) >= 0) {
+		int ilen = 0;
+		const fdt32_t *iommus = fdt_getprop(fdt, cnode, "iommus", &ilen);
+
+		if (!iommus || ilen < 4)
+			continue;
+		int par = fdt_parent_offset(fdt, cnode);
+
+		if (!consumer_is_exempt(fdt, cnode) &&
+		    !(par > 0 && consumer_is_exempt(fdt, par)))
+			continue;
+		int nwords = ilen / 4, i = 0;
+
+		while (i < nwords) {
+			uint32_t tph = fdt32_to_cpu(iommus[i++]);
+
+			if (tph == ph)
+				return true;
+			int tgt = fdt_node_offset_by_phandle(fdt, tph);
+			int cells = 1;
+
+			if (tgt >= 0) {
+				int clen = 0;
+				const fdt32_t *cp = fdt_getprop(fdt, tgt, "#iommu-cells", &clen);
+
+				if (cp && clen == 4)
+					cells = (int)fdt32_to_cpu(*cp);
+			}
+			if (cells < 0)
+				break;
+			i += cells;
+		}
+	}
+	return false;
+}
+
+static void *load_file(const char *path, size_t *sz_out)
+{
+	FILE *fp = fopen(path, "rb");
+
+	if (!fp) {
+		perror(path);
+		return NULL;
+	}
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	long len = ftell(fp);
+
+	if (len <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	void *buf = malloc((size_t)len);
+
+	if (!buf || fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+		free(buf);
+		fclose(fp);
+		return NULL;
+	}
+	fclose(fp);
+	*sz_out = (size_t)len;
+	return buf;
+}
+
+static const char *reason_name(uint8_t reason)
+{
+	switch (reason) {
+	case GL2_DMA_INV_REASON_MEDIATED:
+		return "mediated";
+	case GL2_DMA_INV_REASON_MEDIATED_QUIESCED:
+		return "quiesced";
+	case GL2_DMA_INV_REASON_UNMED_COMPAT:
+		return "compat";
+	case GL2_DMA_INV_REASON_UNMED_GEOMETRY:
+		return "geometry";
+	case GL2_DMA_INV_REASON_UNMED_DT_PROP:
+		return "dt-prop";
+	case GL2_DMA_INV_REASON_UNMED_CONSUMER:
+		return "exempt-consumer";
+	case GL2_DMA_INV_REASON_UNMED_LOCKED:
+		return "hw-locked";
+	case GL2_DMA_INV_REASON_UNMED_LIVE_USB:
+		return "live-usb";
+	case GL2_DMA_INV_REASON_UNMED_POWER_FAIL:
+		return "power-fail";
+	case GL2_DMA_INV_REASON_UNMED_FAULT:
+		return "fault";
+	case GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM:
+		return "hw-locked-claim";
+	default:
+		return "unknown";
+	}
+}
+
+static const char *find_node_name_for_pa(const void *fdt, uint64_t want_pa,
+					 bool *okay_out)
+{
+	int node = -1, depth = 0;
+
+	while ((node = fdt_next_node(fdt, node, &depth)) >= 0) {
+		uint64_t pa = 0, sz = 0;
+
+		if (read_reg0_translated(fdt, node, &pa, &sz) && pa == want_pa) {
+			if (okay_out)
+				*okay_out = node_okay(fdt, node);
+			return fdt_get_name(fdt, node, NULL);
+		}
+	}
+	if (okay_out)
+		*okay_out = false;
+	return "<unknown>";
+}
+
+enum sim_mode {
+	SIM_CLEAN = 0,
+	SIM_LIVE,
+	SIM_OFF_J713,
+};
+
+struct sim_probe_ctx {
+	enum sim_mode mode;
+	uint64_t forced_unmed[32];
+	size_t forced_cnt;
+	uint64_t expected_quiesced[16];
+	size_t expected_quiesced_cnt;
+	size_t probed;
+};
+
+static bool dart_has_non_pmgr_pd(const void *fdt, int node)
+{
+	int len = 0;
+	const fdt32_t *pd = fdt_getprop(fdt, node, "power-domains", &len);
+
+	if (!pd)
+		return false;
+	if (len <= 0 || (len % 4) != 0)
+		return true;
+	int nwords = len / 4;
+
+	for (int i = 0; i < nwords; i++) {
+		int ps = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(pd[i]));
+		int clen = 0;
+		const fdt32_t *cells = (ps < 0) ? NULL :
+				       fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
+		if (ps < 0 || (cells && (clen != 4 || fdt32_to_cpu(*cells) != 0U)) ||
+		    !gl2_dt_is_pmgr_pwrstate(fdt, ps))
+			return true;
+	}
+	return false;
+}
+
+static enum gl2_pt_dart_probe_result
+sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
+	       uint32_t dart_flags, bool may_inherit_live, void *opaque)
+{
+	struct sim_probe_ctx *ctx = (struct sim_probe_ctx *)opaque;
+
+	(void)size;
+	(void)dart_flags;
+	/* Mirror gl2_ftpm_loader.c: non-PMGR power-domains return POWER_FAIL. */
+	if (dart_has_non_pmgr_pd(fdt, node)) {
+		assert(ctx->forced_cnt < sizeof(ctx->forced_unmed) / sizeof(ctx->forced_unmed[0]));
+		ctx->forced_unmed[ctx->forced_cnt++] = pa;
+		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+	}
+	if (ctx->mode == SIM_CLEAN)
+		return GL2_DART_PROBE_MEDIATED;
+	if (ctx->mode == SIM_OFF_J713) {
+		/*
+		 * First-boot failing J713 DARTs:
+		 *  - ANE (501800000, 501840000), ISP (48e8c0000, 48e8e0000),
+		 *    AVE (4210a0000), SIO (3ad060000): off at install -> powered
+		 *    on by loader -> stale state quiesced -> restored off.
+		 *  - dwc3_{0,1}_dart_{0,1} (402f00000, 402f80000, 40af00000,
+		 *    40af80000): may_inherit_live, hardware keeps all four as
+		 *    unmediated live-usb (16 mediated / 24 unmediated total).
+		 *  - aop_dart (390f00000): unlocked, quiesced (hardware shows mediated).
+		 *  - pmp_dart (380300000): hardware-locked (hardware shows hw-locked).
+		 *  - mtp_dart (394800000): exempt-consumer (must not reach here).
+		 */
+		assert(pa != 0x394800000ULL);
+		switch (pa) {
+		case 0x501800000ULL:
+		case 0x501840000ULL:
+		case 0x48e8c0000ULL:
+		case 0x48e8e0000ULL:
+		case 0x4210a0000ULL:
+		case 0x3ad060000ULL:
+		case 0x390f00000ULL:
+			ctx->expected_quiesced[ctx->expected_quiesced_cnt++] = pa;
+			return GL2_DART_PROBE_MEDIATED_QUIESCED;
+		case 0x402f00000ULL:
+		case 0x402f80000ULL:
+		case 0x40af00000ULL:
+		case 0x40af80000ULL:
+			assert(may_inherit_live);
+			return GL2_DART_PROBE_DEFER_USB;
+		case 0x380300000ULL:
+			ctx->forced_unmed[ctx->forced_cnt++] = pa;
+			return GL2_DART_PROBE_UNMEDIATED_LOCKED;
+		default:
+			return GL2_DART_PROBE_MEDIATED;
+		}
+	}
+
+	size_t idx = ctx->probed++;
+
+	if (idx < 4U) {
+		ctx->forced_unmed[ctx->forced_cnt++] = pa;
+		if (idx == 0U)
+			return GL2_DART_PROBE_UNMEDIATED_LOCKED;
+		if (idx == 1U)
+			return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+		if (idx == 2U)
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		return GL2_DART_PROBE_UNMEDIATED_LIVE;
+	}
+	if (idx == 4U) {
+		ctx->expected_quiesced[ctx->expected_quiesced_cnt++] = pa;
+		return GL2_DART_PROBE_MEDIATED_QUIESCED;
+	}
+	return GL2_DART_PROBE_MEDIATED;
+}
+
+static bool pa_in_list(uint64_t pa, const uint64_t *list, size_t cnt)
+{
+	for (size_t i = 0; i < cnt; i++) {
+		if (list[i] == pa)
+			return true;
+	}
+	return false;
+}
+
+static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
+			  bool dump_list, bool audit_overlaps)
+{
+	struct gl2_pt_state *pt = calloc(1, sizeof(*pt));
+	size_t ft_bytes = (size_t)gl2_pt_frame_table_bytes(DTB_RAM_SIZE);
+	void *ram = NULL, *frames = NULL;
+
+	assert(pt != NULL);
+	assert(posix_memalign(&ram, GL2_PT_PAGE_SIZE, DTB_RAM_SIZE) == 0);
+	assert(posix_memalign(&frames, GL2_PT_PAGE_SIZE, ft_bytes) == 0);
+	memset(ram, 0, DTB_RAM_SIZE);
+	memset(frames, 0, ft_bytes);
+
+	struct gl2_pt_boot_info boot;
+
+	memset(&boot, 0, sizeof(boot));
+	boot.ram_base = DTB_RAM_BASE;
+	boot.ram_size = DTB_RAM_SIZE;
+	boot.carveout_pa = DTB_RAM_BASE;
+	boot.carveout_size = GL2_MON_WIN_TOTAL_SIZE;
+	boot.frame_table_pa = DTB_RAM_BASE + (100ULL << GL2_PT_PAGE_SHIFT);
+	boot.frame_table_size = ft_bytes;
+	boot.frame_count = DTB_RAM_PAGES;
+	boot.mon_ttbr0_pa = DTB_RAM_BASE + (120ULL << GL2_PT_PAGE_SHIFT);
+	boot.mon_ttbr0_size = 4ULL << GL2_PT_PAGE_SHIFT;
+	boot.mon_phys_va_base = (uint64_t)(uintptr_t)ram;
+	boot.mon_ft_va_base = (uint64_t)(uintptr_t)frames;
+
+	assert(gl2_pt_init_boot(pt, &boot) == GL2_PT_OK);
+	pt->host_ops = &DTB_HOST_OPS;
+
+	struct sim_probe_ctx sctx;
+	size_t inv_total = 0, inv_unmed = 0;
+
+	memset(&sctx, 0, sizeof(sctx));
+	sctx.mode = mode;
+	if (gl2_pt_dma_inventory_from_fdt(pt, fdt, sim_live_probe, &sctx,
+					  &inv_total, &inv_unmed) != 0) {
+		fprintf(stderr, "FAIL: %s: gl2_pt_dma_inventory_from_fdt failed\n", path);
+		free(frames);
+		free(ram);
+		free(pt);
+		return 1;
+	}
+	assert(pt->dma.tunable_overflow == 0U);
+	if (mode == SIM_OFF_J713) {
+		static const uint64_t usb_pas[4] = {
+			0x402f00000ULL, 0x402f80000ULL, 0x40af00000ULL, 0x40af80000ULL,
+		};
+
+		/* Pre-ADOPT: 16 mediated / 24 unmediated; deferred USB windows are NOT RO. */
+		assert(inv_total == 40U && inv_total - inv_unmed == 16U && inv_unmed == 24U);
+		for (size_t u = 0; u < 4U; u++)
+			assert(!gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
+		/* Run ADOPT: all 4 deferred USB DARTs promote -> 20 mediated / 20 unmediated. */
+		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
+		size_t post_unmed = 0U;
+
+		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)
+				post_unmed++;
+		}
+		assert(post_unmed == 20U && inv_total - post_unmed == 20U);
+		for (size_t u = 0; u < 4U; u++)
+			assert(gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
+		inv_unmed = post_unmed;
+	}
+	pt->active = 1U;
+
+	size_t claimed_ok = 0, claimed_unmed = 0, skipped_small = 0, sart_ok = 0;
+	int failures = 0;
+	int node = -1, depth = 0;
+
+	while ((node = fdt_next_node(fdt, node, &depth)) >= 0) {
+		if (!node_okay(fdt, node))
+			continue;
+		const struct linux_match *m = linux_of_match(fdt, node);
+
+		if (!m)
+			continue;
+		uint64_t pa = 0ULL, size = 0ULL;
+
+		if (!read_reg0_translated(fdt, node, &pa, &size))
+			continue;
+
+		const char *name = fdt_get_name(fdt, node, NULL);
+		uint64_t detail = 0ULL;
+		int64_t rc;
+
+		if (m->is_sart) {
+			rc = gl2_pt_dma_sart_register_mmio_ex(pt, 0, pa, size, m->flags, &detail);
+			if (rc != GL2_PT_OK) {
+				fprintf(stderr, "FAIL: %s: SART %s (%#lx+%#lx f=%#lx) rc=%ld detail=%#lx\n",
+					path, name, (unsigned long)pa, (unsigned long)size,
+					(unsigned long)m->flags, (long)rc, (unsigned long)detail);
+				failures++;
+			} else {
+				sart_ok++;
+			}
+			continue;
+		}
+
+		if (size < GL2_PT_PAGE_SIZE) {
+			skipped_small++;
+			continue;
+		}
+
+		bool expect_exempt = dart_expected_exempt(fdt, node, m, size) ||
+				     pa_in_list(pa, sctx.forced_unmed, sctx.forced_cnt);
+
+		rc = gl2_pt_dma_dart_register_mmio_ex(pt, 0, pa, size, m->flags, &detail);
+		if (expect_exempt) {
+			if (rc != GL2_PT_ERR_OPNOTSUPP) {
+				fprintf(stderr, "FAIL: %s: exempt DART %s (%#lx+%#lx f=%#lx) expected OPNOTSUPP, got rc=%ld detail=%#lx\n",
+					path, name, (unsigned long)pa, (unsigned long)size,
+					(unsigned long)m->flags, (long)rc, (unsigned long)detail);
+				failures++;
+			} else {
+				claimed_unmed++;
+			}
+		} else {
+			if (rc != GL2_PT_OK) {
+				fprintf(stderr, "FAIL: %s: mediated DART %s (%#lx+%#lx f=%#lx) expected OK, got rc=%ld detail=%#lx\n",
+					path, name, (unsigned long)pa, (unsigned long)size,
+					(unsigned long)m->flags, (long)rc, (unsigned long)detail);
+				failures++;
+			} else {
+				claimed_ok++;
+			}
+		}
+	}
+
+	for (size_t i = 0; i < sctx.expected_quiesced_cnt; i++) {
+		bool found = false;
+
+		for (uint32_t j = 0; j < pt->dma.mmio_count; j++) {
+			if (pt->dma.mmio[j].pa_base == sctx.expected_quiesced[i]) {
+				assert(pt->dma.mmio[j].reason ==
+				       GL2_DMA_INV_REASON_MEDIATED_QUIESCED);
+				found = true;
+				break;
+			}
+		}
+		assert(found);
+	}
+	/*
+	 * Verify the monitor's RO-protected overlap predicate covers
+	 * every byte of each mediated inventory window and NO neighboring page
+	 * outside an inventoried mediated DART/SART block (including 0x5018a4000,
+	 * ANE scratch inside the 32 MiB ane@500000000 MMIO window).
+	 */
+	for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if (r->state & GL2_DMA_MMIO_S_UNMEDIATED)
+			continue;
+		assert(gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+		uint64_t probes[2] = {
+			(r->pa_base >= 0x4000ULL) ? (r->pa_base - 0x4000ULL) : 0ULL,
+			r->pa_base + r->size,
+		};
+		for (int p = 0; p < 2; p++) {
+			uint64_t pg = probes[p];
+
+			if (!pg)
+				continue;
+			bool in_other = false;
+
+			for (uint32_t j = 0; j < pt->dma.mmio_count; j++) {
+				const struct gl2_pt_dma_mmio_range *rj = &pt->dma.mmio[j];
+
+				if (rj->state & GL2_DMA_MMIO_S_UNMEDIATED)
+					continue;
+				if (pg < rj->pa_base + rj->size && pg + 0x4000ULL > rj->pa_base) {
+					in_other = true;
+					break;
+				}
+			}
+			if (!in_other && gl2_pt_dma_mmio_overlaps(pt, pg, 0x4000ULL)) {
+				fprintf(stderr, "FAIL: %s: RO overlap leaked outside mediated window %#lx+%#x onto %#lx\n",
+					path, (unsigned long)r->pa_base, r->size, (unsigned long)pg);
+				failures++;
+			}
+		}
+	}
+	if (gl2_pt_dma_mmio_overlaps(pt, 0x5018a4000ULL, 0x4000ULL)) {
+		fprintf(stderr, "FAIL: %s: RO overlap covers non-IOMMU ANE page 0x5018a4000\n", path);
+		failures++;
+	}
+
+	if (mode == SIM_OFF_J713) {
+		assert(sctx.expected_quiesced_cnt == 7U);
+		assert(sctx.forced_cnt == 1U);
+		assert(inv_total == 40U && inv_total - inv_unmed == 20U && inv_unmed == 20U);
+	}
+
+	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
+			       (mode == SIM_LIVE) ? "sim-live" : "sim-off-j713";
+
+	printf("%s: %s [%s]: inv=%zu (med=%zu unmed=%zu tun=%u leaf=%u pd=%u) | enabled claims: dart_ok=%zu dart_unmed=%zu sart_ok=%zu small=%zu | failures=%d\n",
+	       failures ? "FAIL" : "PASS", path, mode_str,
+	       inv_total, inv_total - inv_unmed, inv_unmed, pt->dma.tunable_count,
+	       pt->dma.leaf_mmio_count, pt->dma.pd_psreg_count,
+	       claimed_ok, claimed_unmed, sart_ok, skipped_small, failures);
+	if (mode == SIM_CLEAN) {
+		/* Assert exact REG-OVERLAP and LEAF-PD-OVERLAP sets per tree. */
+		struct exp_reg_ov {
+			uint64_t npa;
+			uint64_t nsz;
+			uint64_t mpa;
+			bool seen;
+		};
+		struct exp_reg_ov j716c_exp[] = {
+			{ 0x2b0000000ULL, 0x4000000ULL, 0x2b2180000ULL, false },
+			{ 0x488000000ULL, 0x4000000ULL, 0x48a180000ULL, false },
+			{ 0x390000000ULL, 0x4000000ULL, 0x392180000ULL, false },
+			{ 0x300000000ULL, 0x4000000ULL, 0x302180000ULL, false },
+			{ 0x304000000ULL, 0x4000000ULL, 0x306180000ULL, false },
+		};
+		/*
+		 * Known enabled enclosing overlaps outside the three lab trees.
+		 * Every entry is explicitly justified; T8132 and T6040/T6041
+		 * split their ANE engine reg and must stay absent here.
+		 */
+		static const struct {
+			int reg_idx;
+			uint64_t npa;
+			uint64_t nsz;
+			uint64_t mpa;
+		} known_enabled_ov[] = {
+			/*
+			 * Unsplit 32 MiB ANE engine reg[0] on SoCs bound to the
+			 * ane_t6021 driver path (not yet split around DARTs):
+			 * T8112, T6020/T6021/T6022, T6030, T8122, T6031.
+			 */
+			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b800000ULL },
+			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b810000ULL },
+			{ 0, 0x26a000000ULL, 0x2000000ULL, 0x26b820000ULL },
+			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285800000ULL },
+			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285810000ULL },
+			{ 0, 0x284000000ULL, 0x2000000ULL, 0x285820000ULL },
+			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309800000ULL },
+			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309810000ULL },
+			{ 0, 0x308000000ULL, 0x2000000ULL, 0x309820000ULL },
+			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311800000ULL },
+			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311810000ULL },
+			{ 0, 0x310000000ULL, 0x2000000ULL, 0x311820000ULL },
+			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9800000ULL },
+			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9810000ULL },
+			{ 0, 0x3c8000000ULL, 0x2000000ULL, 0x3c9820000ULL },
+			/*
+			 * DCP disp-0 reg[1]: never ioremapped by dcp.c (which
+			 * maps reg[0] and named ps/pmgr/pmc windows only). Its
+			 * reachability through the unmediated display IOMMU is
+			 * covered by the residual-exposure section of
+			 * src/gl2_ptmon_abi.md.
+			 */
+			{ 1, 0x288000000ULL, 0x4000000ULL, 0x289300000ULL },
+			{ 1, 0x314000000ULL, 0x4000000ULL, 0x315300000ULL },
+			{ 1, 0x48c000000ULL, 0x4000000ULL, 0x48d300000ULL },
+			{ 1, 0x50c000000ULL, 0x4000000ULL, 0x50d300000ULL },
+			{ 1, 0x2288000000ULL, 0x4000000ULL, 0x2289300000ULL },
+		};
+		const char *base = strrchr(path, '/');
+
+		base = base ? base + 1 : path;
+		bool is_j313 = strstr(base, "j313") != NULL;
+		bool is_j713 = strstr(base, "j713") != NULL;
+		bool is_j716c = strstr(base, "j716c") != NULL;
+		struct exp_reg_ov *exp_reg = is_j716c ? j716c_exp : NULL;
+		size_t exp_reg_cnt = is_j716c ? (sizeof(j716c_exp) / sizeof(j716c_exp[0])) : 0U;
+		size_t exp_leaf_pd_cnt = is_j713 ? 15U : 0U;
+		size_t got_leaf_pd_cnt = 0U;
+		int off = -1, depth = 0;
+
+		while ((off = fdt_next_node(fdt, off, &depth)) >= 0) {
+			const char *nm = fdt_get_name(fdt, off, NULL);
+
+			if (!nm || strncmp(nm, "memory", 6) == 0 ||
+			    strncmp(nm, "reserved-memory", 15) == 0)
+				continue;
+			for (int ri = 0; ri < 32; ri++) {
+				uint64_t npa = 0, nsz = 0;
+
+				if (!read_reg_idx_translated(fdt, off, ri, &npa, &nsz))
+					break;
+				if (!nsz)
+					continue;
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->state & GL2_DMA_MMIO_S_UNMEDIATED)
+						continue;
+					if (npa < r->pa_base + r->size && npa + nsz > r->pa_base) {
+						bool exact = (npa == r->pa_base && nsz == r->size);
+						bool contained = (npa >= r->pa_base &&
+								  npa + nsz <= r->pa_base + r->size);
+						if (!exact && !contained) {
+							bool matched = false;
+
+							for (size_t e = 0; e < exp_reg_cnt; e++) {
+								if (!exp_reg[e].seen &&
+								    exp_reg[e].npa == npa &&
+								    exp_reg[e].nsz == nsz &&
+								    exp_reg[e].mpa == r->pa_base) {
+									exp_reg[e].seen = true;
+									matched = true;
+									break;
+								}
+							}
+							if (audit_overlaps)
+								printf("  REG-OVERLAP %s reg[%d]=0x%lx+0x%lx (%s) overlaps mediated[%u] 0x%lx+0x%x\n",
+								       nm, ri, (unsigned long)npa,
+								       (unsigned long)nsz,
+								       node_okay(fdt, off) ? "okay" : "disabled",
+								       i, (unsigned long)r->pa_base, r->size);
+							if (!matched && (is_j313 || is_j713 || is_j716c)) {
+								fprintf(stderr, "FAIL: %s: unexpected REG-OVERLAP %s reg[%d]=0x%lx+0x%lx -> mediated 0x%lx\n",
+									path, nm, ri, (unsigned long)npa,
+									(unsigned long)nsz,
+									(unsigned long)r->pa_base);
+								failures++;
+							} else if (!(is_j313 || is_j713 || is_j716c) &&
+								   node_okay(fdt, off)) {
+								bool known = false;
+
+								for (size_t e = 0; e < sizeof(known_enabled_ov) / sizeof(known_enabled_ov[0]); e++) {
+									if (known_enabled_ov[e].reg_idx == ri &&
+									    known_enabled_ov[e].npa == npa &&
+									    known_enabled_ov[e].nsz == nsz &&
+									    known_enabled_ov[e].mpa == r->pa_base) {
+										known = true;
+										break;
+									}
+								}
+								if (!known) {
+									fprintf(stderr, "FAIL: %s: unexpected enabled REG-OVERLAP %s reg[%d]=0x%lx+0x%lx -> mediated 0x%lx\n",
+										path, nm, ri, (unsigned long)npa,
+										(unsigned long)nsz,
+										(unsigned long)r->pa_base);
+									failures++;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for (size_t e = 0; e < exp_reg_cnt; e++) {
+			if (!exp_reg[e].seen) {
+				fprintf(stderr, "FAIL: %s: missing expected REG-OVERLAP 0x%lx+0x%lx -> 0x%lx\n",
+					path, (unsigned long)exp_reg[e].npa,
+					(unsigned long)exp_reg[e].nsz,
+					(unsigned long)exp_reg[e].mpa);
+				failures++;
+			}
+		}
+		for (uint32_t i = 0; i < pt->dma.leaf_mmio_count; i++) {
+			uint64_t lb = pt->dma.leaf_mmio[i].pa_base;
+			uint64_t ls = pt->dma.leaf_mmio[i].size;
+
+			for (uint32_t k = 0; k < pt->dma.pd_psreg_count; k++) {
+				uint64_t ps = pt->dma.pd_psregs[k];
+				uint64_t pg = ps & ~0x3FFFULL;
+
+				if (pg >= lb && pg - lb < ls) {
+					got_leaf_pd_cnt++;
+					if (audit_overlaps)
+						printf("  LEAF-PD-OVERLAP leaf[%u]=0x%lx+0x%lx overlaps pd_psreg[%u]=0x%lx\n",
+						       i, (unsigned long)lb, (unsigned long)ls,
+						       k, (unsigned long)ps);
+				}
+			}
+		}
+		if ((is_j313 || is_j713 || is_j716c) && got_leaf_pd_cnt != exp_leaf_pd_cnt) {
+			fprintf(stderr, "FAIL: %s: LEAF-PD-OVERLAP count %zu != expected %zu\n",
+				path, got_leaf_pd_cnt, exp_leaf_pd_cnt);
+			failures++;
+		}
+	}
+	if (dump_list) {
+		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+			const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+			bool okay = false;
+			const char *nname = find_node_name_for_pa(fdt, r->pa_base, &okay);
+
+			printf("  [%02u] %-4s 0x%010lx+0x%-6x %-10s %-16s(%u) %-8s %s\n",
+			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
+			       (unsigned long)r->pa_base, r->size,
+			       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" : "mediated",
+			       reason_name(r->reason), (unsigned int)r->reason,
+			       okay ? "okay" : "disabled", nname);
+		}
+	}
+
+	free(frames);
+	free(ram);
+	free(pt);
+	return failures ? 1 : 0;
+}
+
+static int check_dtb(const char *path, bool dump_list)
+{
+	size_t fdt_sz = 0;
+	void *fdt = load_file(path, &fdt_sz);
+
+	if (!fdt || fdt_check_header(fdt) != 0) {
+		fprintf(stderr, "FAIL: %s: invalid FDT\n", path);
+		free(fdt);
+		return 1;
+	}
+	const char *base = strrchr(path, '/');
+
+	base = base ? base + 1 : path;
+	bool is_j713 = strstr(base, "j713") != NULL;
+	int rc = check_dtb_pass(path, fdt, SIM_CLEAN, dump_list && !is_j713, dump_list) |
+		 check_dtb_pass(path, fdt, SIM_LIVE, false, false);
+
+	if (is_j713)
+		rc |= check_dtb_pass(path, fdt, SIM_OFF_J713, dump_list, false);
+
+	free(fdt);
+	return rc;
+}
+
+int main(int argc, char **argv)
+{
+	bool dump_list = false;
+	int first = 1;
+
+	if (argc >= 2 && strcmp(argv[1], "--dump") == 0) {
+		dump_list = true;
+		first = 2;
+	}
+	if (argc <= first) {
+		fprintf(stderr, "usage: %s [--dump] <dtb> [dtb ...]\n", argv[0]);
+		return 2;
+	}
+	int rc = 0;
+
+	for (int i = first; i < argc; i++)
+		rc |= check_dtb(argv[i], dump_list);
+	return rc;
+}

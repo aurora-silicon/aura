@@ -83,12 +83,10 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
-# The combined verifier and dual-monitor image crosses the next 16 KiB
-# alignment boundary without packing. Keep both resident images available.
+# The dual-monitor ESP Stage 2 image (with or without SECBOOT) crosses the next
+# 16 KiB alignment boundary without log packing. Keep both resident images.
 ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
-ifneq ($(filter audit enforce,$(SECBOOT)),)
 PACK_LOGS ?= 1
-endif
 endif
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS
@@ -530,15 +528,21 @@ build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_pt_dma.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
+build/gl2_pt_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_pt_dma.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_PTMON_OPT_CFLAGS) -fstack-usage -o $@ $<
+
+# Pass -mno-outline on Clang so gl2_pt_dma.o does not gain a cross-function OUTLINED_FUNCTION_* edge into fTPM SHA-256 on the static PT stack check.
+build/gl2_pt_dma.o: src/gl2_pt_dma.c src/gl2_pt_dma.h src/gl2_pt_core.h src/gl2_ptmon_abi.h Makefile
+	$(QUIET)echo "  CC    $@"
+	$(QUIET)mkdir -p build
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) $(if $(filter 1,$(USE_CLANG)),-mno-outline) -fstack-usage -o $@ $<
 
 build/gl2_pt_insn_scan.o: src/gl2_pt_insn_scan.c src/gl2_pt_insn_scan.h src/gl2_ptmon_abi.h Makefile
 	$(QUIET)echo "  CC    $@"
@@ -550,10 +554,10 @@ build/gl2_pt_loader_core.o: src/gl2_pt_core.c src/gl2_pt_core.h src/gl2_ptmon_ab
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(CFLAGS) -Oz -DGL2_PT_LOADER -o $@ $<
 
-build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o src/gl2_ftpm.ld tools/gl2_ptmon_stack_check.py
+build/gl2_ptmon_blob.elf: build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_dma.o build/gl2_pt_insn_scan.o src/gl2_ftpm.ld tools/gl2_ptmon_stack_check.py
 	$(QUIET)echo "  LD    $@"
-	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_insn_scan.o
-	$(QUIET)python3 tools/gl2_ptmon_stack_check.py --elf $@ --objdump $(OBJDUMP) --max-bytes $(GL2_PTMON_MAX_STACK) --max-pt-bytes $(GL2_PTMON_MAX_PT_STACK) build/gl2_ptmon_core.su build/gl2_pt_core.su build/gl2_pt_insn_scan.su
+	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ptmon_entry.o build/gl2_ptmon_core.o build/gl2_pt_core.o build/gl2_pt_dma.o build/gl2_pt_insn_scan.o
+	$(QUIET)python3 tools/gl2_ptmon_stack_check.py --elf $@ --objdump $(OBJDUMP) --max-bytes $(GL2_PTMON_MAX_STACK) --max-pt-bytes $(GL2_PTMON_MAX_PT_STACK) build/gl2_ptmon_core.su build/gl2_pt_core.su build/gl2_pt_dma.su build/gl2_pt_insn_scan.su
 
 build/gl2_ptmon_blob.bin: build/gl2_ptmon_blob.elf
 	$(QUIET)echo "  BIN   $@"

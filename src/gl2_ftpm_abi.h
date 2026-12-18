@@ -6,14 +6,14 @@
  * Shared ABI between Aura's resident GL2 fTPM monitor and the Linux
  * tpm_apple_gl2 driver.
  *
- * Contiguous 336 KiB (21 x 16 KiB) physical carveout, mapped by Linux into
+ * Contiguous 464 KiB (29 x 16 KiB) physical carveout, mapped by Linux into
  * one contiguous kernel VA window with per-region hardware SPRR permissions:
  *
- *   [0x00000, 0x10000)  CODE     64 KiB  SPRR slot 0  (G:RX, N:--)
- *   [0x10000, 0x20000)  STATE    64 KiB  SPRR slot 1  (G:RW, N:--)
- *   [0x20000, 0x30000)  RO_VIEW  64 KiB  SPRR slot 8  (G:RW, N:RO)
- *   [0x30000, 0x34000)  MAILBOX  16 KiB  SPRR slot 3  (G:RW, N:RW)
- *   [0x34000, 0x54000)  STACKS  128 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x00000, 0x20000)  CODE    128 KiB  SPRR slot 0  (G:RX, N:--)
+ *   [0x20000, 0x40000)  STATE   128 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x40000, 0x50000)  RO_VIEW  64 KiB  SPRR slot 8  (G:RW, N:RO)
+ *   [0x50000, 0x54000)  MAILBOX  16 KiB  SPRR slot 3  (G:RW, N:RW)
+ *   [0x54000, 0x74000)  STACKS  128 KiB  SPRR slot 1  (G:RW, N:--)
  */
 
 #ifdef __ASSEMBLER__
@@ -25,18 +25,18 @@
 #define GL2_FTPM_PAGE_SIZE	_GL2_U(0x4000)
 
 #define GL2_FTPM_CODE_OFF	_GL2_U(0x00000)
-#define GL2_FTPM_CODE_SIZE	_GL2_U(0x10000)
-#define GL2_FTPM_STATE_OFF	_GL2_U(0x10000)
-#define GL2_FTPM_STATE_SIZE	_GL2_U(0x10000)
+#define GL2_FTPM_CODE_SIZE	_GL2_U(0x20000)
+#define GL2_FTPM_STATE_OFF	_GL2_U(0x20000)
+#define GL2_FTPM_STATE_SIZE	_GL2_U(0x20000)
 #define GL2_PT_STATE_SUBOFF	_GL2_U(0x02800) /* sub-offset inside STATE for page-table monitor */
 #define GL2_PT_STATE_OFF	(GL2_FTPM_STATE_OFF + GL2_PT_STATE_SUBOFF)
-#define GL2_FTPM_RO_OFF		_GL2_U(0x20000)
+#define GL2_FTPM_RO_OFF		_GL2_U(0x40000)
 #define GL2_FTPM_RO_SIZE	_GL2_U(0x10000)
-#define GL2_FTPM_MBOX_OFF	_GL2_U(0x30000)
+#define GL2_FTPM_MBOX_OFF	_GL2_U(0x50000)
 #define GL2_FTPM_MBOX_SIZE	_GL2_U(0x04000)
-#define GL2_FTPM_STACKS_OFF	_GL2_U(0x34000)
+#define GL2_FTPM_STACKS_OFF	_GL2_U(0x54000)
 #define GL2_FTPM_STACKS_SIZE	_GL2_U(0x20000)
-#define GL2_FTPM_TOTAL_SIZE	_GL2_U(0x54000)
+#define GL2_FTPM_TOTAL_SIZE	_GL2_U(0x74000)
 
 #define GL2_FTPM_MAX_CPUS	_GL2_U(32)
 #define GL2_FTPM_CPU_STACK_SHIFT _GL2_U(12)
@@ -54,7 +54,7 @@
  * Pre-OS direct-call entry point (offset from CODE base).
  *
  * Discovery: advertised by a u32 "aurora,gl2-ftpm-preos-entry" property on the
- * /aura-gl2-ftpm DT node ("compatible = \"aurora,gl2-ftpm-v1\""). Older ABI v1
+ * /aura-gl2-ftpm DT node ("compatible = \"aurora,gl2-ftpm-v2\""). Older ABI v1
  * blobs omit this property and leave offset 0x0600 as zero padding, so callers
  * must check the property before branching to it. GL2_FTPM_ABI_VERSION stays 1.
  *

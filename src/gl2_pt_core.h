@@ -139,12 +139,12 @@
 #define GL2_PT_OFF_HOST_HCR_EL2		0x78U
 #define GL2_PT_OFF_HOST_VBAR_EL1	0x88U
 
-/* Monitor carveout sub-region offsets (standard 336 KiB layout) */
-#define GL2_MON_WIN_TOTAL_SIZE		0x54000ULL
-#define GL2_MON_WIN_CODE_END		0x10000ULL
-#define GL2_MON_WIN_STATE_END		0x20000ULL
-#define GL2_MON_WIN_RO_END		0x30000ULL
-#define GL2_MON_WIN_MBOX_END		0x34000ULL
+/* Monitor carveout sub-region offsets (v2 464 KiB layout) */
+#define GL2_MON_WIN_TOTAL_SIZE		0x74000ULL
+#define GL2_MON_WIN_CODE_END		0x20000ULL
+#define GL2_MON_WIN_STATE_END		0x40000ULL
+#define GL2_MON_WIN_RO_END		0x50000ULL
+#define GL2_MON_WIN_MBOX_END		0x54000ULL
 
 /* Maximum ancestor path slots (L0..L2) frozen for the monitor upper-half window */
 #define GL2_PT_MAX_FROZEN_PATH		8U
@@ -198,6 +198,7 @@
 #define GL2_FR_LEVEL_MASK		(0x3ULL << GL2_FR_LEVEL_SHIFT)
 #define GL2_FR_ROOT_KIND_BIT		(1ULL << 8)
 #define GL2_FR_64K_TAIL			(1ULL << 8)
+#define GL2_FR_DART2			(1ULL << 8)
 #define GL2_FR_IS_ROOT_BIT		(1ULL << 9)
 #define GL2_FR_FROZEN			(1ULL << 10)
 #define GL2_FR_REF_SHIFT		11U
@@ -335,6 +336,11 @@ static inline bool gl2_fr_is_pt_type(uint32_t type)
 	       type == GL2_PT_FRAME_USER_4K_PT || type == GL2_PT_FRAME_USER_64K_PT;
 }
 
+static inline bool gl2_fr_is_dart2(uint64_t fr)
+{
+	return (fr & GL2_FR_DART2) != 0;
+}
+
 static inline bool gl2_fr_is_dma_reserved_type(uint32_t type)
 {
 	return type == GL2_PT_FRAME_DART_PT ||
@@ -349,12 +355,14 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 	uint64_t v = ((uint64_t)type & GL2_FR_TYPE_MASK) << GL2_FR_TYPE_SHIFT;
 
 	if (type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT ||
-	    type == GL2_PT_FRAME_USER_64K_PT) {
+	    type == GL2_PT_FRAME_USER_64K_PT || type == GL2_PT_FRAME_DART_PT) {
 		v |= ((uint64_t)level & 0x3ULL) << GL2_FR_LEVEL_SHIFT;
 		if (type == GL2_PT_FRAME_PT && root_kind == GL2_PT_ROOT_KERNEL)
 			v |= GL2_FR_ROOT_KIND_BIT;
 		if (type == GL2_PT_FRAME_USER_64K_PT && root_kind != 0)
 			v |= GL2_FR_64K_TAIL;
+		if (type == GL2_PT_FRAME_DART_PT && root_kind != 0)
+			v |= GL2_FR_DART2;
 		if (is_root)
 			v |= GL2_FR_IS_ROOT_BIT;
 		v |= ((uint64_t)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT;
@@ -403,8 +411,128 @@ struct gl2_pt_host_ops {
 	void (*s2_tlbi_vtcr)(uint64_t vtcr, void *opaque);
 	uint64_t (*at_exec)(const struct gl2_pt_at_req *req, void *opaque);
 	void (*sync_icache)(const void *addr, size_t len, void *opaque);
+	int (*mmio_va_to_pa)(uint64_t mmio_va, uint64_t *pa_out,
+			     uint64_t *pte_out, void *opaque);
+	uint32_t (*mmio_read32)(uint64_t mmio_va, uint64_t pa, void *opaque);
+	void (*mmio_write32)(uint64_t mmio_va, uint64_t pa, uint32_t val, void *opaque);
 };
 #endif
+
+/* DMA MMIO mediation registry and active DART TTBR root pin tracker */
+#define GL2_PT_DMA_MMIO_KIND_NONE	0U
+#define GL2_PT_DMA_MMIO_KIND_DART	1U
+#define GL2_PT_DMA_MMIO_KIND_SART	2U
+
+/* Internal monitor state flags in gl2_pt_dma_mmio_range.state */
+#define GL2_DMA_MMIO_S_SCANNING		(1U << 0) /* Alias scan in progress; visible to overlap, not MMIO write */
+#define GL2_DMA_MMIO_S_READY		(1U << 1) /* Claimed and usable for WRITE_MMIO32 */
+#define GL2_DMA_MMIO_S_UNMEDIATED	(1U << 2) /* Exempt by loader inventory policy */
+#define GL2_DMA_MMIO_S_HAS_CTC		(1U << 3) /* T8110 PARAMS2.CTC bit 4 set */
+#define GL2_DMA_MMIO_S_BOOT_INV		(1U << 4) /* Populated by loader boot inventory */
+#define GL2_DMA_MMIO_S_MON_MAPPED	(1U << 5) /* Mapped into monitor mon_ttbr0 */
+#define GL2_DMA_MMIO_S_SART_SNAP	(1U << 6) /* SART boot entries snapshotted */
+#define GL2_DMA_MMIO_S_PROBED		(1U << 7) /* Probed unlocked at install/handoff */
+#define GL2_DMA_MMIO_S_DEFER_USB	(1U << 8) /* Live USB DART, decided at ADOPT */
+#define GL2_DMA_MMIO_S_ADOPTED		(1U << 9) /* DART processed and pinned by ADOPT finalize */
+#define GL2_DMA_MMIO_S_FAULTED		(1U << 10) /* Latched faulted after unrecoverable TTBR mismatch */
+
+struct gl2_pt_dma_mmio_range {
+	uint64_t pa_base;
+	uint64_t stream_select; /* Last T8020/T6000/USB4 STREAM_SELECT bitmap */
+	uint64_t remap_targets; /* SIDs targeted by REMAP_ENABLE (require all-SID flush) */
+	uint32_t size;
+	uint32_t mon_va_off;    /* Byte offset from GL2_PT_MON_MMIO_VA_BASE */
+	uint16_t kind;
+	uint16_t flags;
+	uint16_t tlbi_pending;  /* Queued tlbi_pins[] referencing this DART */
+	uint16_t state;         /* GL2_DMA_MMIO_S_* */
+	uint16_t tun_start;     /* First index in pt->dma.tunables[] */
+	uint16_t tun_count;     /* Number of loader-verified tunables for this DART */
+	uint8_t reason;         /* GL2_DMA_INV_REASON_* */
+	uint8_t pd_count;       /* Number of PMGR PS regs in pt->dma.pd_psregs[] */
+	uint16_t pd_start;      /* First index in pt->dma.pd_psregs[] */
+};
+
+/*
+ * Deferred DART IOTLB pin release record: keeps a DMA-derived refcount
+ * (ORDINARY leaf, child DART_PT link, or root TTBR aux_cnt) pinned until
+ * every active TTBR slot in need_pins[4] completes a verified DART TLB flush
+ * (and, for non-leaf pins on CTC-equipped DARTs, every DART in need_ctc[2]
+ * completes a verified CTC flush).
+ */
+struct gl2_pt_dma_tlbi_pin {
+	uint32_t pfn_and_kind; /* [29:0]=start_pfn, bit 30=is_dart_pt, bit 31=is_aux */
+	uint16_t count;        /* Number of contiguous PFNs (>= 1) */
+	uint16_t pad;
+	uint64_t seq;          /* Monotonic tlbi_seq assigned when queued */
+	uint64_t need_pins[4]; /* 256-bit mask matching ttbr_pins[0..255] */
+	uint64_t need_ctc[2];  /* 128-bit mask matching mmio[0..127] */
+};
+
+#define GL2_PT_MAX_DMA_SART_PINS	64U
+#define GL2_PT_MAX_DMA_TUNABLES		1024U
+#define GL2_PT_MAX_DMA_LEAF_MMIO	128U
+#define GL2_PT_MAX_DMA_DEFER_LEAF	16U
+#define GL2_PT_MAX_DMA_PD_REGS		128U
+
+struct gl2_pt_dma_tunable {
+	uint32_t offset;
+	uint32_t mask;
+	uint32_t value;
+};
+
+struct gl2_pt_dma_leaf_mmio {
+	uint64_t pa_base;
+	uint64_t size;
+};
+
+struct gl2_pt_dma_defer_leaf {
+	uint64_t pa_base;
+	uint64_t size;
+	uint32_t mmio_idx; /* Deferred USB DART that owns this conditional leaf range */
+	uint32_t pad;
+};
+
+#define GL2_SART_PIN_ACTIVE		(1U << 0)
+#define GL2_SART_PIN_BOOT		(1U << 1)
+
+struct gl2_pt_dma_sart_pin {
+	uint64_t pa_start;
+	uint64_t size;
+	uint16_t mmio_idx;
+	uint8_t entry_idx;
+	uint8_t flags;     /* GL2_SART_PIN_ACTIVE | GL2_SART_PIN_BOOT */
+	uint32_t boot_cfg; /* Exact hardware flags field when BOOT is set */
+};
+
+struct gl2_pt_dma_state {
+	uint32_t lock;
+	uint32_t reg_lock;
+	uint32_t mmio_count;
+	uint32_t ttbr_pin_count;
+	uint32_t tlbi_pin_count;
+	uint32_t mon_mmio_next_slot;
+	uint32_t sart_pin_count;
+	uint32_t inventory_sealed; /* 1 once loader finishes populating boot DMA inventory */
+	uint32_t tunable_count;    /* Used entries in tunables[] */
+	uint32_t tunable_overflow; /* 1 if FDT contained more tunables than fit */
+	uint32_t leaf_mmio_count;  /* Used entries in leaf_mmio[] */
+	uint32_t defer_leaf_count; /* Used entries in defer_leaf_mmio[] */
+	uint32_t pd_psreg_count;   /* Used entries in pd_psregs[] */
+	uint64_t mon_mmio_l3_pa;
+	uint64_t tlbi_seq;
+	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];
+	/* Packed TTBR pin: [63:32]=root_pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
+	uint64_t ttbr_pins[GL2_PT_MAX_DMA_TTBR_PINS];
+	struct gl2_pt_dma_tlbi_pin tlbi_pins[GL2_PT_MAX_DMA_TLBI_PINS];
+	struct gl2_pt_dma_sart_pin sart_pins[GL2_PT_MAX_DMA_SART_PINS];
+	struct gl2_pt_dma_tunable tunables[GL2_PT_MAX_DMA_TUNABLES];
+	struct gl2_pt_dma_leaf_mmio leaf_mmio[GL2_PT_MAX_DMA_LEAF_MMIO];
+	struct gl2_pt_dma_defer_leaf defer_leaf_mmio[GL2_PT_MAX_DMA_DEFER_LEAF];
+	uint64_t pd_psregs[GL2_PT_MAX_DMA_PD_REGS];
+	uint8_t mmio_probe_flags[GL2_PT_MAX_DMA_MMIO];
+	uint16_t mmio_version[GL2_PT_MAX_DMA_MMIO]; /* T8110 PARAMS3[15:0]; 0 = unknown */
+};
 
 struct gl2_pt_frozen_slot {
 	uint64_t table_pa;
@@ -504,6 +632,7 @@ struct gl2_pt_state {
 	void *host_opaque;
 #endif
 	struct gl2_pt_cpu_state cpus[GL2_PT_MAX_CPUS];
+	struct gl2_pt_dma_state dma;
 };
 
 _Static_assert(offsetof(struct gl2_pt_state, mon_ttbr0) == GL2_PT_OFF_MON_TTBR0,
@@ -718,8 +847,81 @@ void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,
 			       uint64_t orig_elr_gl1, uint64_t orig_spsr_gl1,
 			       uint64_t tcr_at_abort);
 
+/* Scan all typed PT/S2_PT/DART_PT tables for an alias overlapping [pa_base, +size) */
+bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t pa_base, uint64_t size);
+
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
+
+/*
+ * Insert [pa_base, pa_base + size) into a sorted, disjoint, coalesced array of
+ * leaf MMIO ranges without relying on libc memmove (shared by loader and blob).
+ * Returns 0 on success or -1 on invalid range or capacity overflow.
+ */
+static inline int gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
+					      uint32_t *cnt_io, uint32_t max_cnt,
+					      uint64_t pa_base, uint64_t size)
+{
+	if (!arr || !cnt_io || size == 0ULL || pa_base > UINT64_MAX - (size - 1ULL))
+		return -1;
+	uint32_t cnt = *cnt_io;
+
+	if (cnt > max_cnt)
+		return -1;
+	uint64_t new_start = pa_base;
+	uint64_t new_end = pa_base + (size - 1ULL);
+	uint32_t ins = 0U;
+	uint32_t merge_cnt = 0U;
+
+	while (ins < cnt) {
+		uint64_t e_end = arr[ins].pa_base + (arr[ins].size - 1ULL);
+
+		if (e_end < new_start && (new_start - e_end) > 1ULL)
+			ins++;
+		else
+			break;
+	}
+	uint32_t cur = ins;
+
+	while (cur < cnt) {
+		uint64_t e_start = arr[cur].pa_base;
+		uint64_t e_end = e_start + (arr[cur].size - 1ULL);
+
+		if (new_end < e_start && (e_start - new_end) > 1ULL)
+			break;
+		if (e_start < new_start)
+			new_start = e_start;
+		if (e_end > new_end)
+			new_end = e_end;
+		merge_cnt++;
+		cur++;
+	}
+	if ((new_end - new_start) == UINT64_MAX)
+		return -1;
+	uint64_t new_size = (new_end - new_start) + 1ULL;
+
+	if (merge_cnt == 0U) {
+		if (cnt >= max_cnt)
+			return -1;
+		for (uint32_t k = cnt; k > ins; k--)
+			arr[k] = arr[k - 1U];
+		arr[ins].pa_base = new_start;
+		arr[ins].size = new_size;
+		*cnt_io = cnt + 1U;
+	} else {
+		arr[ins].pa_base = new_start;
+		arr[ins].size = new_size;
+		if (merge_cnt > 1U) {
+			uint32_t drop = merge_cnt - 1U;
+
+			for (uint32_t k = ins + 1U; k + drop < cnt; k++)
+				arr[k] = arr[k + drop];
+			*cnt_io = cnt - drop;
+		}
+	}
+	return 0;
+}
 
 #ifdef GL2_PT_HOST
 /* Host-only test controls for differential fast-path vs full-path testing */

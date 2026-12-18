@@ -268,11 +268,19 @@ static int pmgr_validate_topology(void)
 }
 
 static int pmgr_set_mode_traced(u8 die, u16 id, const struct pmgr_device *device, u8 mode,
-                                bool trace)
+                                bool trace, bool skip_active)
 {
     uintptr_t addr = pmgr_device_get_addr(die, device);
     if (!addr)
         return -1;
+
+    if (skip_active && mode == PMGR_PS_ACTIVE) {
+        u32 reg = read32(addr);
+
+        if (FIELD_GET(PMGR_PS_TARGET, reg) == PMGR_PS_ACTIVE &&
+            FIELD_GET(PMGR_PS_ACTUAL, reg) == PMGR_PS_ACTIVE)
+            return 0;
+    }
 
     int ret = pmgr_set_mode(addr, mode);
     if (trace)
@@ -282,7 +290,7 @@ static int pmgr_set_mode_traced(u8 die, u16 id, const struct pmgr_device *device
 }
 
 static int pmgr_set_mode_recursive_inner(u8 die, u16 id, u8 target_mode, bool recurse, bool trace,
-                                         unsigned int depth)
+                                         bool skip_active, unsigned int depth)
 {
     if (!pmgr_initialized) {
         printf("pmgr: pmgr_set_mode_recursive() called before successful pmgr_init()\n");
@@ -298,7 +306,7 @@ static int pmgr_set_mode_recursive_inner(u8 die, u16 id, u8 target_mode, bool re
         return -1;
 
     if (target_mode == 0 && !(device->flags & PMGR_FLAG_VIRTUAL)) {
-        if (pmgr_set_mode_traced(die, id, device, target_mode, trace))
+        if (pmgr_set_mode_traced(die, id, device, target_mode, trace, skip_active))
             return -1;
     }
 
@@ -308,14 +316,14 @@ static int pmgr_set_mode_recursive_inner(u8 die, u16 id, u8 target_mode, bool re
             pmgr_adt_get_parents(device, parents);
             if (parents[i]) {
                 int ret = pmgr_set_mode_recursive_inner(die, parents[i], target_mode, true, trace,
-                                                        depth + 1);
+                                                        skip_active, depth + 1);
                 if (ret < 0)
                     return ret;
             }
         }
 
     if (target_mode != 0 && !(device->flags & PMGR_FLAG_VIRTUAL)) {
-        if (pmgr_set_mode_traced(die, id, device, target_mode, trace))
+        if (pmgr_set_mode_traced(die, id, device, target_mode, trace, skip_active))
             return -1;
     }
 
@@ -349,7 +357,7 @@ static int pmgr_device_is_off_recursive(u8 die, u16 id, unsigned int depth)
 
 static int pmgr_set_mode_recursive(u8 die, u16 id, u8 target_mode, bool recurse, bool trace)
 {
-    return pmgr_set_mode_recursive_inner(die, id, target_mode, recurse, trace, 0);
+    return pmgr_set_mode_recursive_inner(die, id, target_mode, recurse, trace, false, 0);
 }
 
 int pmgr_power_enable(u32 id)
@@ -454,6 +462,7 @@ static int pmgr_save_parents(u8 die, u16 id, struct pmgr_saved_modes *saved, siz
     saved->modes[saved->count++] = (struct pmgr_saved_mode){
         .addr = addr,
         .target = FIELD_GET(PMGR_PS_TARGET, reg),
+        .auto_enable = (reg & PMGR_AUTO_ENABLE) != 0,
     };
     return 0;
 }
@@ -463,11 +472,27 @@ void pmgr_restore_modes(struct pmgr_saved_modes *saved)
     while (saved->count) {
         struct pmgr_saved_mode *entry = &saved->modes[--saved->count];
         u32 reg = read32(entry->addr);
-        // The saved target is the firmware's requested steady state. Its actual
-        // mode may still have been moving when the snapshot was taken.
-        if ((FIELD_GET(PMGR_PS_ACTUAL, reg) != entry->target ||
-             FIELD_GET(PMGR_PS_TARGET, reg) != entry->target) &&
-            pmgr_set_mode(entry->addr, entry->target))
+        u32 want_auto = entry->auto_enable ? PMGR_AUTO_ENABLE : 0;
+        bool mode_diff = FIELD_GET(PMGR_PS_ACTUAL, reg) != entry->target ||
+                         FIELD_GET(PMGR_PS_TARGET, reg) != entry->target;
+        bool auto_diff = (reg & PMGR_AUTO_ENABLE) != want_auto;
+
+        if (!mode_diff && !auto_diff)
+            continue;
+        if (pmgr_protected_addr(entry->addr))
+            continue;
+        /*
+         * Restore TARGET and AUTO_ENABLE together while writing 0 to the
+         * write-1-to-clear WAS_CLKGATED and WAS_PWRGATED history bits so they
+         * are preserved (matching pmgr_set_mode). When AUTO_ENABLE is set,
+         * hardware drives ACTUAL.
+         */
+        mask32(entry->addr,
+               PMGR_AUTO_ENABLE | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED | PMGR_PS_TARGET,
+               want_auto | FIELD_PREP(PMGR_PS_TARGET, entry->target));
+        if (!entry->auto_enable && mode_diff &&
+            poll32(entry->addr, PMGR_PS_ACTUAL, FIELD_PREP(PMGR_PS_ACTUAL, entry->target),
+                   PMGR_POLL_TIMEOUT) < 0)
             printf("pmgr: failed to restore 0x%lx to its saved mode\n", entry->addr);
     }
 }
@@ -488,6 +513,29 @@ int pmgr_adt_power_enable_traced_saved(const char *path, struct pmgr_saved_modes
     if (!pmgr_adt_power_enable_traced(path))
         return 0;
     pmgr_restore_modes(saved);
+    return -1;
+}
+
+int pmgr_psreg_power_enable_saved(uintptr_t psreg_addr, struct pmgr_saved_modes *saved)
+{
+    if (!pmgr_initialized || !pmgr_devices || !psreg_addr || !saved)
+        return -1;
+    for (u8 die = 0; die < pmgr_dies; die++) {
+        for (size_t i = 0; i < pmgr_devices_len; i++) {
+            const struct pmgr_device *dev = &pmgr_devices[i];
+
+            if (dev->flags & PMGR_FLAG_VIRTUAL)
+                continue;
+            if (pmgr_device_get_addr(die, dev) != psreg_addr)
+                continue;
+            if (pmgr_protected_device(dev))
+                return -1;
+            u16 id = pmgr_adt_get_id(dev);
+            if (!id || pmgr_save_parents(die, id, saved, 0))
+                return -1;
+            return pmgr_set_mode_recursive_inner(die, id, PMGR_PS_ACTIVE, true, false, true, 0);
+        }
+    }
     return -1;
 }
 

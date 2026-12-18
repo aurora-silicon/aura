@@ -536,7 +536,7 @@ next_stage:
     exception_shutdown();
 #ifndef BRINGUP
     if (chip_id != T8152) {
-        usb_iodev_shutdown();
+        bool usb_stopped = usb_iodev_shutdown();
 #ifndef STAGE1
         /*
          * A controller that could not be stopped keeps its buffers: boot on with
@@ -545,6 +545,7 @@ next_stage:
         if (kboot_reserve_usb_dma())
             printf("USB: retained DMA not fully reserved; booting on\n");
 #endif
+        gl2_ptmon_note_usb_retained(usb_stopped);
         /* Its firmware may still use memory the next stage will reuse. */
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
             fb_set_active(true);
@@ -555,6 +556,8 @@ next_stage:
             uartproxy_run(NULL);
             panic("Display handoff failed\n");
         }
+    } else {
+        gl2_ptmon_note_usb_retained(false);
     }
 #ifdef USE_FB
     fb_shutdown(next_stage.restore_logo);
