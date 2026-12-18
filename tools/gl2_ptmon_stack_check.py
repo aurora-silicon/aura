@@ -197,13 +197,21 @@ def compute_worst_depth(start, frames, asm_frames, edges, memo, visiting):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--elf", required=True, help="Path to gl2_ptmon_blob.elf")
+    ap.add_argument("--elf", required=True, help="Path to resident ELF")
     ap.add_argument("--objdump", default="llvm-objdump", help="Disassembler binary")
     ap.add_argument("--max-bytes", type=int, default=3072, help="Global max stack depth")
     ap.add_argument("--max-pt-bytes", type=int, default=2048, help="Max PT-op stack depth")
     ap.add_argument("--report", action="store_true", help="Print full per-op breakdown")
     ap.add_argument("su_files", nargs="+", help=".su stack-usage files")
+    ap.add_argument("--standalone", action="store_true", help="Check the fTPM-only entry frames")
     args = ap.parse_args()
+
+    entries = ENTRY_FRAMES.copy()
+    if args.standalone:
+        del entries["gl2_ftpm_reset_dispatch"]
+        entries["gl2_ftpm_dispatch"] = ("gl2_ftpm_entry", 144)
+        entries["gl2_ftpm_abort_cleanup"] = ("gl2_ftpm_abort", 144)
+    dispatch_bytes = entries["gl2_ftpm_dispatch"][1]
 
     frames, dynamic = parse_su_files(args.su_files)
     if dynamic:
@@ -230,7 +238,7 @@ def main():
     pt_max = 0
     pt_chain = []
 
-    for root_fn, (entry_name, entry_bytes) in ENTRY_FRAMES.items():
+    for root_fn, (entry_name, entry_bytes) in entries.items():
         if root_fn not in edges:
             print(f"ERROR: entry symbol {root_fn} missing from {args.elf}", file=sys.stderr)
             return 1
@@ -250,16 +258,16 @@ def main():
         svc_own = frames.get("gl2_pt_dispatch_service", 0)
         for callee in edges.get("gl2_pt_dispatch_service", ()):
             d, c = compute_worst_depth(callee, frames, asm_frames, edges, memo, visiting)
-            total = 208 + disp_own + svc_own + d
-            per_op.append((total, callee, [("gl2_ftpm_entry", 208), ("gl2_ftpm_dispatch", disp_own), ("gl2_pt_dispatch_service", svc_own)] + c))
+            total = dispatch_bytes + disp_own + svc_own + d
+            per_op.append((total, callee, [("gl2_ftpm_entry", dispatch_bytes), ("gl2_ftpm_dispatch", disp_own), ("gl2_pt_dispatch_service", svc_own)] + c))
     for callee in sorted(op_sources):
         if callee == "gl2_pt_dispatch_service":
             continue
         if callee not in frames and callee not in asm_frames:
             continue
         d, c = compute_worst_depth(callee, frames, asm_frames, edges, memo, visiting)
-        total = 208 + disp_own + d
-        per_op.append((total, callee, [("gl2_ftpm_entry", 208), ("gl2_ftpm_dispatch", disp_own)] + c))
+        total = dispatch_bytes + disp_own + d
+        per_op.append((total, callee, [("gl2_ftpm_entry", dispatch_bytes), ("gl2_ftpm_dispatch", disp_own)] + c))
 
     per_op.sort(key=lambda x: (-x[0], x[1]))
     for total, callee, chain in per_op:
@@ -276,7 +284,9 @@ def main():
             if callee.startswith("gl2_pt_") or callee.startswith("ftpm_"):
                 print(f"  {total:4d} B  {callee:34s}  {fmt_chain(chain)}")
         for root_fn in ("gl2_ftpm_preos_dispatch", "gl2_ftpm_reset_dispatch", "gl2_ftpm_abort_cleanup"):
-            entry_name, entry_bytes = ENTRY_FRAMES[root_fn]
+            if root_fn not in entries:
+                continue
+            entry_name, entry_bytes = entries[root_fn]
             d, c = memo[root_fn]
             print(f"  {entry_bytes + d:4d} B  {root_fn:34s}  {fmt_chain([(entry_name, entry_bytes)] + c)}")
 
@@ -297,7 +307,7 @@ def main():
         return 1
 
     print(
-        f"  STACK build/gl2_ptmon_blob.elf: max {overall_max} B / 4096 B "
+        f"  STACK {args.elf}: max {overall_max} B / 4096 B "
         f"(PT max {pt_max} B, limit {args.max_bytes} B; 0 dynamic frames)"
     )
     return 0

@@ -80,14 +80,19 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 	-fno-stack-protector -mstrict-align -march=armv8.2-a \
 	$(EXTRA_CFLAGS) $(if $(filter 1,$(ESP_STAGE2)),-Oz)
 
-CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
-
 CFG :=
-# The dual-monitor ESP Stage 2 image (with or without SECBOOT) crosses the next
-# 16 KiB alignment boundary without log packing. Keep both resident images.
-ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
+# Recover one 16 KiB alignment step for a plain-log dual-monitor ESP image.
+# Omit loader frame pointers and fold identical functions whose addresses
+# are insignificant. Resident objects have separate compile and link flags.
+# Keep the existing build defaults for other toolchains and secure images.
+ifeq ($(ESP_STAGE2)$(GL2_PTMON)$(USE_CLANG)$(filter audit enforce,$(SECBOOT)),111)
+BASE_CFLAGS += -fomit-frame-pointer
+GL2_LOADER_LDFLAGS := --icf=safe
+else ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
 PACK_LOGS ?= 1
 endif
+CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
+
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS
 endif
@@ -279,7 +284,7 @@ endif
 
 LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
-	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
+	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie $(GL2_LOADER_LDFLAGS)
 
 MINILZLIB_OBJECTS := $(patsubst %,minilzlib/%, \
 	dictbuf.o inputbuf.o lzma2dec.o lzmadec.o rangedec.o xzstream.o)
@@ -504,14 +509,15 @@ build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_sso.h src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -o $@ $<
 
-build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld
+build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld tools/gl2_ptmon_stack_check.py
 	$(QUIET)echo "  LD    $@"
 	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o
+	$(QUIET)python3 tools/gl2_ptmon_stack_check.py --standalone --elf $@ --objdump $(OBJDUMP) --max-bytes $(GL2_PTMON_MAX_STACK) build/gl2_ftpm_core.su
 
 build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
 	$(QUIET)echo "  BIN   $@"
@@ -528,7 +534,7 @@ build/gl2_ptmon_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -DGL2_PTMON_BLOB -o $@ $<
 
-build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_pt_dma.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
+build/gl2_ptmon_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_sso.h src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h src/gl2_pt_core.h src/gl2_pt_dma.h src/gl2_ptmon_abi.h src/gl2_pt_insn_scan.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
 	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -DGL2_PTMON_BLOB -o $@ $<

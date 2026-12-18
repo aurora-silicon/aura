@@ -104,6 +104,9 @@ static inline void ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
 	h[5] += f;
 	h[6] += g;
 	h[7] += m;
+	/* The schedule can hold a complete HMAC key block. */
+	for (i = 0; i < 64; i++)
+		((volatile uint32_t *)w)[i] = 0;
 }
 
 static inline void ftpm_sha256_init(struct ftpm_sha256_ctx *ctx)
@@ -211,6 +214,8 @@ static inline void ftpm_hmac_sha256(const uint8_t key[32], const void *msg, size
 		((volatile uint8_t *)pad)[i] = 0;
 	for (i = 0; i < 32; i++)
 		((volatile uint8_t *)inner)[i] = 0;
+	for (size_t j = 0; j < sizeof(ctx); j++)
+		((volatile uint8_t *)&ctx)[j] = 0;
 }
 
 #endif /* __GL2_FTPM_SHA256_H__ */
