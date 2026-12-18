@@ -19,6 +19,7 @@
 /* Lock-free overlap checks used by Stage-1/Stage-2 leaf validators and RETYPE */
 bool gl2_pt_dma_mmio_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 bool gl2_pt_dma_sart_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
+bool gl2_pt_dma_is_gpu_fw_mem(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 
 /* Called from gl2_pt_retype() for GL2_PT_FRAME_DART_PT transitions */
 int64_t gl2_pt_dma_retype_to_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -119,6 +120,10 @@ int64_t gl2_pt_dma_uat_register(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_dma_uat_set_ttb(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t ttbat_pa, uint64_t slot,
 			       uint64_t ttb0, uint64_t ttb1, uint64_t flags);
+int64_t gl2_pt_dma_uat_write_entry_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+				      uint64_t table_pa, uint64_t index,
+				      uint64_t pte_val, uint64_t level_and_flags,
+				      bool *queued_out);
 int64_t gl2_pt_dma_uat_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 				   uint64_t table_pa, uint64_t index,
 				   uint64_t pte_val, uint64_t level_and_flags);

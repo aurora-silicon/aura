@@ -104,7 +104,7 @@
 #define GL2_PT_OP_GPU_UAT_BASE		_GL2_PT_ULL(0x0130) /* 0x0130..0x013F: GPU UAT tables & TTBAT */
 #define GL2_PT_OP_GPU_UAT_REGISTER	_GL2_PT_ULL(0x0130) /* x1=pa_base, x2=size, x3=role, x4=flags */
 #define GL2_PT_OP_GPU_UAT_SET_TTB	_GL2_PT_ULL(0x0131) /* x1=ttbat_pa, x2=slot, x3=ttb0, x4=ttb1, x5=flags */
-#define GL2_PT_OP_GPU_UAT_WRITE_ENTRY	_GL2_PT_ULL(0x0132) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl|flags */
+#define GL2_PT_OP_GPU_UAT_WRITE_ENTRY	_GL2_PT_ULL(0x0132) /* x1=tbl_pa, x2=idx, x3=pte, x4=lvl|flags -> x1=queued */
 #define GL2_PT_OP_GPU_UAT_WRITE_RANGE	_GL2_PT_ULL(0x0133) /* x1=tbl_pa, x2=idx|cnt<<16|flags<<32, x3=arg2, x4=arg3 */
 #define GL2_PT_OP_GPU_UAT_TLBI		_GL2_PT_ULL(0x0134) /* x1=op|flags, x2=arg1, x3=arg2 */
 #define GL2_PT_OP_GPU_UAT_END		_GL2_PT_ULL(0x013F)
@@ -243,6 +243,7 @@
 #define GL2_PT_DIAG_OP_SLOTS		_GL2_PT_U(32)         /* Opcodes 0x0100..0x011F */
 #define GL2_PT_DIAG_RESET_OFF		_GL2_PT_U(10304)      /* offsetof(gl2_pt_diag_view, cpu_reset) */
 #define GL2_PT_DIAG_ADOPT_OFF		_GL2_PT_U(10816)      /* offsetof(gl2_pt_diag_view, adopt_fail), ABI v1.12 */
+#define GL2_PT_DIAG_UAT_SCAN_OFF	_GL2_PT_U(10880)      /* offsetof(gl2_pt_diag_view, uat_scan_fail) */
 #define GL2_PT_BREADCRUMB_OP_MASK	_GL2_PT_ULL(0xFFFF)
 #define GL2_PT_BREADCRUMB_SEQ_SHIFT	_GL2_PT_U(16)
 
@@ -529,6 +530,7 @@
 #define GL2_PT_UAT_MAX_CTX		_GL2_PT_U(64)
 #define GL2_PT_UAT_MAX_REGIONS		_GL2_PT_U(4)
 #define GL2_PT_MAX_DMA_UAT_MMIO		_GL2_PT_U(64)
+#define GL2_PT_MAX_DMA_UAT_FW_MEM	_GL2_PT_U(16)
 #define GL2_PT_UAT_MAX_TLBI_PINS	_GL2_PT_U(256)
 
 /* GL2_PT_OP_RETYPE(GL2_PT_FRAME_GPU_UAT_PT) flags (x4) */
@@ -750,6 +752,49 @@ struct gl2_pt_adopt_diag {
 	uint64_t reserved; /* +0x38: Reserved (0), pads struct to 64 bytes */
 };
 
+/* GPU UAT firmware-table scan refusal reason codes */
+#define GL2_PT_UAT_SCAN_ERR_NONE		_GL2_PT_U(0)
+#define GL2_PT_UAT_SCAN_ERR_BAD_DESC		_GL2_PT_U(1)  /* non-zero invalid or block descriptor */
+#define GL2_PT_UAT_SCAN_ERR_BAD_HI_BITS		_GL2_PT_U(2)  /* bits set above OAS width ([51:oas]) */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_NOT_RAM	_GL2_PT_U(3)  /* child table PA outside RAM */
+#define GL2_PT_UAT_SCAN_ERR_ROOT_CYCLE		_GL2_PT_U(4)  /* child table points to a FW root page */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_TYPE		_GL2_PT_U(5)  /* child table frame is not GPU_UAT_PT */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNRES		_GL2_PT_U(6)  /* child table not reserved (during ADOPT) */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_LEVEL		_GL2_PT_U(7)  /* child table has wrong level */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNREF		_GL2_PT_U(8)  /* kernel-made child table has ref_cnt == 0 */
+#define GL2_PT_UAT_SCAN_ERR_ROLE_CONFLICT	_GL2_PT_U(9)  /* FW_ROOT page used as both L2 and L3 */
+#define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD	_GL2_PT_U(10) /* RAM leaf target not ORDINARY */
+#define GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN		_GL2_PT_U(11) /* RAM leaf target frame is frozen */
+#define GL2_PT_UAT_SCAN_ERR_LEAF_MMIO		_GL2_PT_U(12) /* MMIO leaf target not in allowlist */
+#define GL2_PT_UAT_SCAN_ERR_SEC_ROOT		_GL2_PT_U(13) /* secondary root offset out of bounds */
+#define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM	_GL2_PT_U(14) /* RAM leaf target outside GPU FW regions */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED	_GL2_PT_U(15) /* non-reserved child not in monitor bitmap */
+
+#define GL2_PT_UAT_SCAN_F_IN_ADOPT		(_GL2_PT_U(1) << 0)
+#define GL2_PT_UAT_SCAN_F_SEC_ROOT		(_GL2_PT_U(1) << 1)
+#define GL2_PT_UAT_SCAN_F_FROZEN		(_GL2_PT_U(1) << 2)
+#define GL2_PT_UAT_SCAN_F_TGT_LVL_SHIFT		_GL2_PT_U(4)
+#define GL2_PT_UAT_SCAN_F_TGT_LVL_MASK		_GL2_PT_U(0x30)
+
+/*
+ * Structured last GPU UAT firmware-table scan refusal (48 bytes, aligned).
+ * Appended to gl2_pt_diag_view at offset GL2_PT_DIAG_UAT_SCAN_OFF (10880).
+ */
+struct gl2_pt_uat_scan_diag {
+	uint64_t seq;         /* +0x00: Monotonic refusal sequence (0 if none) */
+	uint64_t pte;         /* +0x08: Raw offending descriptor */
+	uint64_t target_pa;   /* +0x10: Extracted child/leaf PA (0 if N/A) */
+	uint64_t table_pa;    /* +0x18: Physical address of scanned table page */
+	uint16_t entry_idx;   /* +0x20: Entry index inside table page (0..2047) */
+	uint8_t  region_role; /* +0x22: GL2_PT_UAT_ROLE_* */
+	uint8_t  page_idx;    /* +0x23: Page index inside region (0..63) */
+	uint8_t  level;       /* +0x24: Table level (2=L1 root, 1=L2, 0=L3) */
+	uint8_t  reason;      /* +0x25: GL2_PT_UAT_SCAN_ERR_* */
+	uint8_t  target_type; /* +0x26: GL2_PT_FRAME_* (0xFF if N/A) */
+	uint8_t  flags;       /* +0x27: GL2_PT_UAT_SCAN_F_* */
+	uint64_t reserved;    /* +0x28: Reserved (0), pads struct to 48 bytes */
+};
+
 struct gl2_pt_diag_view {
 	uint32_t magic;              /* GL2_PT_DIAG_MAGIC ("GL2D") */
 	uint32_t abi_version;        /* GL2_PT_ABI_VERSION */
@@ -761,6 +806,7 @@ struct gl2_pt_diag_view {
 	struct gl2_pt_cpu_diag cpus[GL2_PT_MAX_CPUS];
 	struct gl2_pt_cpu_reset_diag cpu_reset[GL2_PT_MAX_CPUS]; /* +10304 (0x2840), ABI v1.8 */
 	struct gl2_pt_adopt_diag adopt_fail;                     /* +10816 (0x2A40), ABI v1.12 */
+	struct gl2_pt_uat_scan_diag uat_scan_fail;               /* +10880 (0x2A80) */
 };
 
 /*

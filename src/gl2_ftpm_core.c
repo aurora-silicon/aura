@@ -33,7 +33,9 @@ _Static_assert(offsetof(struct gl2_pt_diag_view, cpus) == 64 &&
 	       sizeof(struct gl2_pt_cpu_reset_diag) == 16 &&
 	       offsetof(struct gl2_pt_diag_view, adopt_fail) == GL2_PT_DIAG_ADOPT_OFF &&
 	       sizeof(struct gl2_pt_adopt_diag) == 64 &&
-	       sizeof(struct gl2_pt_diag_view) == 10880,
+	       offsetof(struct gl2_pt_diag_view, uat_scan_fail) == GL2_PT_DIAG_UAT_SCAN_OFF &&
+	       sizeof(struct gl2_pt_uat_scan_diag) == 48 &&
+	       sizeof(struct gl2_pt_diag_view) == 10928,
 	       "gl2_pt_diag_view offsets mismatch with entry assembly");
 _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF &&
 	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&
@@ -1969,9 +1971,14 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_GPU_UAT_WRITE_ENTRY:
 			if (arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
-				res.rc = gl2_pt_dma_uat_write_entry(pt, cpu_id,
-								    arg0, arg1, arg2, arg3);
+			else {
+				bool queued = false;
+
+				res.rc = gl2_pt_dma_uat_write_entry_ex(pt, cpu_id,
+								       arg0, arg1, arg2, arg3,
+								       &queued);
+				res.val = queued ? 1ULL : 0ULL;
+			}
 			break;
 		case GL2_PT_OP_GPU_UAT_WRITE_RANGE:
 			if (arg4 != 0)
@@ -1983,8 +1990,11 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_GPU_UAT_TLBI:
 			if (arg3 != 0 || arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
+			else {
 				res.rc = gl2_pt_dma_uat_tlbi(pt, cpu_id, arg0, arg1, arg2);
+				if (res.rc < 0)
+					gl2_pt_diag_sync_uat_scan(pt, diag);
+			}
 			break;
 		}
 		break;

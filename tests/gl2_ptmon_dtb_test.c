@@ -745,6 +745,25 @@ static int check_gpu_dt_ranges(const char *path, const void *fdt,
 		gpt->host_ops = &DTB_HOST_OPS;
 		assert(gl2_pt_dma_inventory_from_fdt(gpt, cfdt, sim_live_probe, &gctx, NULL, NULL) == -1);
 	}
+	/* Verify an unaligned apple,fw-mmio-ranges entry is refused at seal time */
+	{
+		fdt32_t unal_prop[4] = {
+			cpu_to_fdt32(0x23U),
+			cpu_to_fdt32(0x80301000U),
+			cpu_to_fdt32(0U),
+			cpu_to_fdt32(0x4000U),
+		};
+		assert(fdt_open_into(fdt, cfdt, (int)fsz) == 0);
+		assert(fdt_setprop_string(cfdt, gpu_node, "status", "okay") == 0);
+		assert(fdt_setprop(cfdt, gpu_node, "apple,fw-mmio-ranges", unal_prop, sizeof(unal_prop)) == 0);
+		assert(fdt_pack(cfdt) == 0);
+		memset(gpt, 0, sizeof(*gpt));
+		memset(&gctx, 0, sizeof(gctx));
+		gctx.mode = SIM_CLEAN;
+		assert(gl2_pt_init_boot(gpt, boot) == GL2_PT_OK);
+		gpt->host_ops = &DTB_HOST_OPS;
+		assert(gl2_pt_dma_inventory_from_fdt(gpt, cfdt, sim_live_probe, &gctx, NULL, NULL) == -1);
+	}
 	free(gpt);
 	free(cfdt);
 	return failures;

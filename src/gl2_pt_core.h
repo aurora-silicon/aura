@@ -599,15 +599,15 @@ struct gl2_pt_dma_state {
 		uint32_t inv_size[GL2_PT_UAT_MAX_REGIONS];
 		uint8_t inv_role[GL2_PT_UAT_MAX_REGIONS];
 		uint8_t inv_sec_root[GL2_PT_UAT_MAX_REGIONS];
-		uint64_t pinned_l3[GL2_PT_UAT_MAX_REGIONS];
 		/* Scratch bitmaps for gl2_dma_uat_scan_fw_tables_locked (under dma.lock). */
 		uint64_t scan_walked_l2[GL2_PT_UAT_MAX_REGIONS];
 		uint64_t scan_walked_l3[GL2_PT_UAT_MAX_REGIONS];
 		uint64_t scan_seen_l2[GL2_PT_UAT_MAX_REGIONS];
 		uint64_t scan_seen_l3[GL2_PT_UAT_MAX_REGIONS];
-		uint64_t scan_newly_pinned[GL2_PT_UAT_MAX_REGIONS];
 		struct gl2_pt_dma_leaf_mmio mmio[GL2_PT_MAX_DMA_UAT_MMIO];
+		struct gl2_pt_dma_leaf_mmio fw_mem[GL2_PT_MAX_DMA_UAT_FW_MEM];
 		uint32_t mmio_count;
+		uint32_t fw_mem_count;
 		uint32_t tlbi_pin_count;
 		uint8_t inv_count;
 		uint8_t inv_oas_bits;
@@ -617,10 +617,15 @@ struct gl2_pt_dma_state {
 		uint8_t clean_poc;
 		uint8_t unmediated;
 		uint8_t unmed_reason; /* GL2_DMA_INV_REASON_* when unmediated != 0 */
+		uint8_t mon_bm_count;
+		/* 0 = no monitor-written entries on page; 1..16 = mon_bm slot + 1 */
+		uint8_t mon_bm_slot[GL2_PT_UAT_MAX_REGIONS][64];
+		uint64_t mon_bm[16][GL2_PT_ENTRIES_PER_PAGE / 64U];
 		/* Bit 63 = valid pin, [29:0] = pinned root PFN */
 		uint64_t ttbat_pins[GL2_PT_UAT_MAX_CTX][2];
 		/* Bit 31 = is_aux (root aux_cnt), [29:0] = PFN */
 		uint32_t tlbi_pins[GL2_PT_UAT_MAX_TLBI_PINS];
+		struct gl2_pt_uat_scan_diag scan_fail;
 	} uat;
 };
 
@@ -814,6 +819,8 @@ void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			uint64_t op, uint64_t arg0, uint64_t arg1, int64_t rc);
 void gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt,
 			    struct gl2_pt_diag_view *diag);
+void gl2_pt_diag_sync_uat_scan(const struct gl2_pt_state *pt,
+			       struct gl2_pt_diag_view *diag);
 void gl2_pt_record_adopt_precond_fail(struct gl2_pt_state *pt, int64_t err,
 				      uint64_t root_pa);
 

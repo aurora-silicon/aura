@@ -589,14 +589,15 @@ int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	    pt->dma.inventory_sealed != 0U || size == 0ULL)
 		return -1;
 
-	uint64_t pstart = pa_base & ~GL2_PT_PAGE_MASK;
-	uint64_t last = (pa_base > UINT64_MAX - (size - 1ULL)) ?
-			UINT64_MAX : (pa_base + (size - 1ULL));
-
-	if (last > UINT64_MAX - GL2_PT_PAGE_SIZE)
+	if ((pa_base & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (size & GL2_PT_PAGE_MASK) != 0ULL)
+		return -5;
+	if (pa_base > UINT64_MAX - size)
 		return -1;
-	uint64_t pend = (last + GL2_PT_PAGE_SIZE) & ~GL2_PT_PAGE_MASK;
-	uint64_t psize = pend - pstart;
+
+	uint64_t pstart = pa_base;
+	uint64_t pend = pa_base + size;
+	uint64_t psize = size;
 
 	if (gl2_dt_ranges_overlap(pstart, psize, pt->boot.ram_base, pt->boot.ram_size) ||
 	    gl2_dt_ranges_overlap(pstart, psize, pt->boot.carveout_pa, pt->boot.carveout_size) ||
@@ -644,6 +645,60 @@ int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	u->mmio[dst].pa_base = pstart;
 	u->mmio[dst].size = pend - pstart;
 	u->mmio_count = dst + 1U;
+	return 0;
+}
+
+int gl2_pt_dma_uat_fw_mem_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			      uint64_t size)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U || size == 0ULL)
+		return -1;
+	if ((pa_base & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (size & GL2_PT_PAGE_MASK) != 0ULL)
+		return -5;
+	if (pa_base > UINT64_MAX - size)
+		return -1;
+	if (pa_base < pt->boot.ram_base ||
+	    (pa_base - pt->boot.ram_base) > pt->boot.ram_size ||
+	    size > pt->boot.ram_size - (pa_base - pt->boot.ram_base))
+		return -3;
+	if (gl2_dt_ranges_overlap(pa_base, size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return -3;
+
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+	uint32_t cnt = u->fw_mem_count;
+
+	if (cnt > GL2_PT_MAX_DMA_UAT_FW_MEM)
+		return -1;
+	uint64_t pstart = pa_base;
+	uint64_t pend = pa_base + size;
+	uint32_t dst = 0U;
+	bool merged = false;
+
+	for (uint32_t i = 0; i < cnt; i++) {
+		uint64_t e0 = u->fw_mem[i].pa_base;
+		uint64_t e1 = e0 + u->fw_mem[i].size;
+
+		if (pstart <= e1 && e0 <= pend) {
+			if (e0 < pstart)
+				pstart = e0;
+			if (e1 > pend)
+				pend = e1;
+			merged = true;
+			continue;
+		}
+		if (dst != i)
+			u->fw_mem[dst] = u->fw_mem[i];
+		dst++;
+	}
+	if (!merged && dst >= GL2_PT_MAX_DMA_UAT_FW_MEM)
+		return -2;
+	u->fw_mem[dst].pa_base = pstart;
+	u->fw_mem[dst].size = pend - pstart;
+	u->fw_mem_count = dst + 1U;
 	return 0;
 }
 
@@ -1695,6 +1750,8 @@ static const char *gl2_dt_uat_mmio_err_str(int rc)
 		return "overlaps RAM or monitor memory";
 	case -4:
 		return "overlaps inventoried IOMMU register range";
+	case -5:
+		return "unaligned address or size";
 	default:
 		return "invalid or overflow";
 	}
@@ -1959,6 +2016,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			pt->dma.uat.inv_count = 0U;
 			pt->dma.uat.inv_oas_bits = 0U;
 			pt->dma.uat.mmio_count = 0U;
+			pt->dma.uat.fw_mem_count = 0U;
 			continue;
 		}
 		if (olen != 4) {
@@ -2001,7 +2059,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			want_sec_root = (uint8_t)(soff >> GL2_PT_PAGE_SHIFT);
 		}
 
-		/* Allowlist GPU node's own reg address ranges */
+		/* Allowlist GPU node's own reg address ranges (aligning sub-page reg outward) */
 		for (int ri = 0; ; ri++) {
 			uint64_t rpa = 0ULL, rsz = 0ULL;
 
@@ -2009,7 +2067,16 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				break;
 			if (rsz == 0ULL)
 				continue;
-			int mrc = gl2_pt_dma_uat_mmio_add(pt, rpa, rsz);
+			uint64_t pstart = rpa & ~GL2_PT_PAGE_MASK;
+			uint64_t last = (rpa > UINT64_MAX - (rsz - 1ULL)) ?
+					UINT64_MAX : (rpa + (rsz - 1ULL));
+			if (last > UINT64_MAX - GL2_PT_PAGE_SIZE) {
+				printf("gl2_ptmon: GPU node '%s' reg[%d] 0x%lx+0x%lx refused: overflow\n",
+				       gname, ri, (unsigned long)rpa, (unsigned long)rsz);
+				return -1;
+			}
+			uint64_t pend = (last + GL2_PT_PAGE_SIZE) & ~GL2_PT_PAGE_MASK;
+			int mrc = gl2_pt_dma_uat_mmio_add(pt, pstart, pend - pstart);
 
 			if (mrc != 0) {
 				printf("gl2_ptmon: GPU node '%s' reg[%d] 0x%lx+0x%lx refused: %s\n",
@@ -2111,6 +2178,8 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			{ "pagetables-l2", GL2_PT_UAT_ROLE_RES_TABLE },
 		};
 
+		uint64_t uat_tbl_mask = 0ULL;
+
 		for (size_t k = 0; k < sizeof(uat_names) / sizeof(uat_names[0]); k++) {
 			int idx = gl2_dt_find_string_idx(fdt, node, "memory-region-names",
 							 uat_names[k].name);
@@ -2118,6 +2187,8 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 			if (idx < 0 || idx >= nph)
 				continue;
+			if (idx < 64)
+				uat_tbl_mask |= (1ULL << (unsigned)idx);
 			int tgt = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(mregs[idx]));
 
 			if (tgt < 0)
@@ -2142,6 +2213,39 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			if (gl2_pt_dma_uat_inventory_add_ex(pt, rpa, rsz,
 							    uat_names[k].role, sroot) != 0)
 				return -1;
+		}
+
+		/*
+		 * Record every remaining enabled GPU memory-region inside RAM as
+		 * never-protectable GPU firmware memory (derived strictly from DT;
+		 * no chip lists).
+		 */
+		for (int mi = 0; mi < nph; mi++) {
+			if (mi < 64 && (uat_tbl_mask & (1ULL << (unsigned)mi)))
+				continue;
+			int tgt = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(mregs[mi]));
+
+			if (tgt < 0)
+				continue;
+			const char *tstat = fdt_getprop(fdt, tgt, "status", NULL);
+
+			if (tstat && strcmp(tstat, "okay") != 0 && strcmp(tstat, "ok") != 0)
+				continue;
+			uint64_t rpa = 0ULL, rsz = 0ULL;
+
+			if (!gl2_dt_read_reg0(fdt, tgt, &rpa, &rsz) || rsz == 0ULL)
+				continue;
+			if (rpa < pt->boot.ram_base ||
+			    (rpa - pt->boot.ram_base) >= pt->boot.ram_size)
+				continue;
+			int frc = gl2_pt_dma_uat_fw_mem_add(pt, rpa, rsz);
+
+			if (frc != 0) {
+				printf("gl2_ptmon: GPU node '%s' memory-region[%d] 0x%lx+0x%lx refused: %s\n",
+				       gname, mi, (unsigned long)rpa, (unsigned long)rsz,
+				       gl2_dt_uat_mmio_err_str(frc));
+				return -1;
+			}
 		}
 	}
 
