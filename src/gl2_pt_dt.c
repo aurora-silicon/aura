@@ -512,7 +512,8 @@ static bool gl2_dt_dart_has_exempt_consumer(const void *fdt, uint32_t dart_ph)
 }
 
 static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
-				 uint16_t *flags_out, bool *unmed_compat_out)
+				 uint16_t *flags_out, bool *unmed_compat_out,
+				 bool *is_smmu_out)
 {
 	int clen = 0;
 	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
@@ -522,17 +523,25 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 
 	bool saw_dart = false;
 	bool saw_sart = false;
-	bool force_unmed = false;
+	bool saw_smmu = false;
+	bool force_unmed_other = false;
 	int pos = 0;
+
+	*is_smmu_out = false;
 
 	/* First pass: inspect all compat strings for explicit exempt/specific tags */
 	while (pos < clen) {
 		const char *c = compat + pos;
 
 		if (gl2_dt_starts_with(c, "apple,")) {
+			bool is_smmu = strcmp(c, "apple,dart-smmu") == 0 ||
+				       gl2_dt_ends_with(c, "-dart-smmu");
+
 			if (gl2_dt_ends_with(c, "-dart") || gl2_dt_ends_with(c, "-dart-gen3") ||
-			    gl2_dt_ends_with(c, "-dart-smmu"))
+			    is_smmu)
 				saw_dart = true;
+			if (is_smmu)
+				saw_smmu = true;
 			if (gl2_dt_ends_with(c, "-sart"))
 				saw_sart = true;
 			if (strcmp(c, "apple,t6000-display-dart") == 0 ||
@@ -540,9 +549,8 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 			    strcmp(c, "apple,t8140-ane-dart") == 0 ||
 			    strcmp(c, "apple,t8142-ane-dart") == 0 ||
 			    gl2_dt_ends_with(c, "-dart-gen3") ||
-			    gl2_dt_ends_with(c, "-dart-smmu") ||
 			    (gl2_dt_starts_with(c, "apple,t8152-") && gl2_dt_ends_with(c, "-dart")))
-				force_unmed = true;
+				force_unmed_other = true;
 		}
 		pos += (int)strlen(c) + 1;
 	}
@@ -550,10 +558,11 @@ static bool gl2_dt_classify_node(const void *fdt, int node, uint16_t *kind_out,
 	if (!saw_dart && !saw_sart)
 		return false;
 
-	if (force_unmed) {
+	if (force_unmed_other || saw_smmu) {
 		*kind_out = saw_dart ? GL2_PT_DMA_MMIO_KIND_DART : GL2_PT_DMA_MMIO_KIND_SART;
 		*flags_out = 0U;
 		*unmed_compat_out = true;
+		*is_smmu_out = saw_smmu && !force_unmed_other;
 		return true;
 	}
 
@@ -891,7 +900,8 @@ static bool gl2_dt_is_mediated_dart_node(const struct gl2_pt_state *pt,
 		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 
 		if (r->kind == GL2_PT_DMA_MMIO_KIND_DART && r->pa_base == pa &&
-		    r->size == sz && !(r->state & GL2_DMA_MMIO_S_UNMEDIATED))
+		    r->size == sz &&
+		    !(r->state & (GL2_DMA_MMIO_S_UNMEDIATED | GL2_DMA_MMIO_S_RO_ONLY)))
 			return true;
 	}
 	return false;
@@ -1148,11 +1158,13 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 	while ((node = fdt_next_node(fdt, node, &depth)) >= 0) {
 		uint16_t kind = 0U, flags = 0U;
 		bool unmediated = false;
+		bool is_smmu = false;
+		bool ro_only = false;
 		bool probed = false;
 		bool defer_usb = false;
 		uint8_t reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED;
 
-		if (!gl2_dt_classify_node(fdt, node, &kind, &flags, &unmediated))
+		if (!gl2_dt_classify_node(fdt, node, &kind, &flags, &unmediated, &is_smmu))
 			continue;
 		if (unmediated)
 			reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_COMPAT;
@@ -1163,6 +1175,18 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 		if (!gl2_dt_read_reg0(fdt, node, &pa, &size))
 			return -1;
 
+		if (is_smmu && size >= GL2_PT_PAGE_SIZE &&
+		    (pa & GL2_PT_PAGE_MASK) == 0ULL && (size & GL2_PT_PAGE_MASK) == 0ULL) {
+			int slen = 0;
+			const char *st = fdt_getprop(fdt, node, "status", &slen);
+
+			if (st && slen > 0 && st[slen - 1] == '\0' && strcmp(st, "disabled") == 0) {
+				ro_only = true;
+				unmediated = false;
+				reason = (uint8_t)GL2_DMA_INV_REASON_RO_SEALED;
+			}
+		}
+
 		if (!unmediated &&
 		    (size < GL2_PT_PAGE_SIZE || (pa & GL2_PT_PAGE_MASK) != 0ULL ||
 		     (size & GL2_PT_PAGE_MASK) != 0ULL)) {
@@ -1170,7 +1194,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_GEOMETRY;
 		}
 
-		if (kind == GL2_PT_DMA_MMIO_KIND_DART && !unmediated) {
+		if (kind == GL2_PT_DMA_MMIO_KIND_DART && !unmediated && !ro_only) {
 			uint32_t ph = fdt_get_phandle(fdt, node);
 
 			if (fdt_getprop(fdt, node, "apple,bypass-sids", NULL) ||
@@ -1229,11 +1253,14 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			return -1;
 		if (pt->dma.mmio_count > before) {
 			pt->dma.mmio[before].reason = reason;
+			if (ro_only)
+				pt->dma.mmio[before].state |= GL2_DMA_MMIO_S_RO_ONLY;
 			if (probed)
 				pt->dma.mmio[before].state |= GL2_DMA_MMIO_S_PROBED;
 			if (defer_usb)
 				pt->dma.mmio[before].state |= GL2_DMA_MMIO_S_DEFER_USB;
-			if (kind == GL2_PT_DMA_MMIO_KIND_DART && (!unmediated || defer_usb)) {
+			if (kind == GL2_PT_DMA_MMIO_KIND_DART && !ro_only &&
+			    (!unmediated || defer_usb)) {
 				gl2_dt_record_dart_tunables(pt, fdt, node, before,
 							    "apple,tunable");
 				gl2_dt_record_dart_tunables(pt, fdt, node, before,
@@ -1244,6 +1271,19 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			total++;
 			if (unmediated)
 				unmed++;
+		} else {
+			/* Duplicate entry: fail closed if RO_ONLY disagrees. */
+			for (uint32_t i = 0; i < before; i++) {
+				const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+				if (r->pa_base == pa && r->size == size && r->kind == kind) {
+					bool r_ro = (r->state & GL2_DMA_MMIO_S_RO_ONLY) != 0U;
+
+					if (r_ro != ro_only)
+						return -1;
+					break;
+				}
+			}
 		}
 	}
 

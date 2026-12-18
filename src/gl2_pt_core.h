@@ -435,6 +435,7 @@ struct gl2_pt_host_ops {
 #define GL2_DMA_MMIO_S_DEFER_USB	(1U << 8) /* Live USB DART, decided at ADOPT */
 #define GL2_DMA_MMIO_S_ADOPTED		(1U << 9) /* DART processed and pinned by ADOPT finalize */
 #define GL2_DMA_MMIO_S_FAULTED		(1U << 10) /* Latched faulted after unrecoverable TTBR mismatch */
+#define GL2_DMA_MMIO_S_RO_ONLY		(1U << 11) /* Disabled compat sealed read-only; never claimed/probed */
 
 struct gl2_pt_dma_mmio_range {
 	uint64_t pa_base;

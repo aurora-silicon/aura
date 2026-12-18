@@ -10887,6 +10887,227 @@ static __attribute__((noinline)) void test_dma_t8110_tlb_cmd_version_gate(void)
 	}
 }
 
+struct ro_sealed_probe_ctx {
+	uint32_t probe_calls;
+	uint32_t mmio_reads;
+	uint32_t mmio_writes;
+	uint64_t ro_pa;
+	uint64_t ro_size;
+};
+
+static struct ro_sealed_probe_ctx *g_ro_ctx;
+
+static enum gl2_pt_dart_probe_result
+ro_sealed_probe_cb(const void *fdt, int node, uint64_t pa, uint64_t size,
+		   uint32_t dart_flags, bool may_inherit_live, void *opaque)
+{
+	struct ro_sealed_probe_ctx *c = (struct ro_sealed_probe_ctx *)opaque;
+
+	(void)fdt;
+	(void)node;
+	(void)pa;
+	(void)size;
+	(void)dart_flags;
+	(void)may_inherit_live;
+	c->probe_calls++;
+	return GL2_DART_PROBE_MEDIATED;
+}
+
+static uint32_t ro_sealed_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
+{
+	(void)mmio_va;
+	(void)opaque;
+	if (g_ro_ctx && pa >= g_ro_ctx->ro_pa && pa < g_ro_ctx->ro_pa + g_ro_ctx->ro_size)
+		g_ro_ctx->mmio_reads++;
+	return 0U;
+}
+
+static void ro_sealed_write32(uint64_t mmio_va, uint64_t pa, uint32_t val, void *opaque)
+{
+	(void)mmio_va;
+	(void)val;
+	(void)opaque;
+	if (g_ro_ctx && pa >= g_ro_ctx->ro_pa && pa < g_ro_ctx->ro_pa + g_ro_ctx->ro_size)
+		g_ro_ctx->mmio_writes++;
+}
+
+static void test_dma_ro_sealed(void)
+{
+	struct test_env *env = calloc(1, sizeof(*env));
+	void *fdt = calloc(1, 16384);
+	const uint64_t pa_dis1 = 0x390000000ULL;
+	const uint64_t pa_dis2 = 0x390010000ULL;
+	const uint64_t pa_en = 0x390020000ULL;
+	const uint64_t pa_small = 0x390030000ULL;
+	const uint64_t pa_dapf = 0x390040000ULL;
+	struct ro_sealed_probe_ctx ctx;
+	struct gl2_pt_host_ops hops;
+	struct gl2_pt_dma_adopt_err derr;
+	size_t total = 0, unmed = 0;
+
+	assert(env && fdt);
+	env_init_pre_activate(env);
+	assert(fdt_create_empty_tree(fdt, 16384) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#size-cells", 2) == 0);
+
+	/* 1. Disabled *-dart-smmu with page-aligned reg[0] -> RO_ONLY, no probe/tun/pd/leaf */
+	int n1 = fdt_add_subnode(fdt, 0, "iommu@390000000");
+
+	assert(n1 >= 0);
+	assert(fdt_setprop_string(fdt, n1, "compatible", "apple,t8132-dart-smmu") == 0);
+	assert(fdt_setprop_string(fdt, n1, "status", "disabled") == 0);
+	assert(fdt_setprop_u32(fdt, n1, "phandle", 101) == 0);
+	assert(fdt_setprop_u32(fdt, n1, "#iommu-cells", 1) == 0);
+	fdt64_t r1[2] = { cpu_to_fdt64(pa_dis1), cpu_to_fdt64(0x10000ULL) };
+	assert(fdt_setprop(fdt, n1, "reg", r1, sizeof(r1)) == 0);
+	/* Even with tunables & bad power-domains, RO_ONLY skips recording them. */
+	fdt32_t tun[3] = { cpu_to_fdt32(0x100), cpu_to_fdt32(0x1), cpu_to_fdt32(0x1) };
+	assert(fdt_setprop(fdt, n1, "apple,tunable", tun, sizeof(tun)) == 0);
+	assert(fdt_setprop_u32(fdt, n1, "power-domains", 9999) == 0);
+
+	/* Consumer referencing disabled dart-smmu must not add leaf_mmio[]. */
+	int dev = fdt_add_subnode(fdt, 0, "isp@0");
+
+	assert(dev >= 0);
+	fdt32_t iom[2] = { cpu_to_fdt32(101), cpu_to_fdt32(0) };
+	assert(fdt_setprop(fdt, dev, "iommus", iom, sizeof(iom)) == 0);
+	fdt64_t dapf[2] = { cpu_to_fdt64(pa_dapf), cpu_to_fdt64(0x4000ULL) };
+	assert(fdt_setprop(fdt, dev, "apple,dapf-ranges", dapf, sizeof(dapf)) == 0);
+
+	/* 2. Exact apple,dart-smmu disabled -> RO_ONLY */
+	int n2 = fdt_add_subnode(fdt, 0, "iommu@390010000");
+
+	assert(n2 >= 0);
+	assert(fdt_setprop_string(fdt, n2, "compatible", "apple,dart-smmu") == 0);
+	assert(fdt_setprop_string(fdt, n2, "status", "disabled") == 0);
+	fdt64_t r2[2] = { cpu_to_fdt64(pa_dis2), cpu_to_fdt64(0x4000ULL) };
+	assert(fdt_setprop(fdt, n2, "reg", r2, sizeof(r2)) == 0);
+
+	/* 3. Enabled *-dart-smmu -> stays UNMEDIATED (compat) */
+	int n3 = fdt_add_subnode(fdt, 0, "iommu@390020000");
+
+	assert(n3 >= 0);
+	assert(fdt_setprop_string(fdt, n3, "compatible", "apple,t8132-dart-smmu") == 0);
+	assert(fdt_setprop_string(fdt, n3, "status", "okay") == 0);
+	fdt64_t r3[2] = { cpu_to_fdt64(pa_en), cpu_to_fdt64(0x4000ULL) };
+	assert(fdt_setprop(fdt, n3, "reg", r3, sizeof(r3)) == 0);
+
+	/* 4. Disabled *-dart-smmu undersized (< 1 page) -> stays UNMEDIATED (compat) */
+	int n4 = fdt_add_subnode(fdt, 0, "iommu@390030000");
+
+	assert(n4 >= 0);
+	assert(fdt_setprop_string(fdt, n4, "compatible", "apple,t8132-dart-smmu") == 0);
+	assert(fdt_setprop_string(fdt, n4, "status", "disabled") == 0);
+	fdt64_t r4[2] = { cpu_to_fdt64(pa_small), cpu_to_fdt64(0x1000ULL) };
+	assert(fdt_setprop(fdt, n4, "reg", r4, sizeof(r4)) == 0);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.ro_pa = pa_dis1;
+	ctx.ro_size = 0x10000ULL;
+	assert(gl2_pt_dma_inventory_from_fdt(&env->pt, fdt, ro_sealed_probe_cb,
+					     &ctx, &total, &unmed) == 0);
+	assert(ctx.probe_calls == 0U);
+	assert(total == 4U && unmed == 2U);
+	assert(env->pt.dma.tunable_count == 0U);
+	assert(env->pt.dma.pd_psreg_count == 0U);
+	assert(env->pt.dma.leaf_mmio_count == 0U);
+
+	int idx_dis1 = -1, idx_dis2 = -1, idx_en = -1, idx_small = -1;
+
+	for (uint32_t i = 0; i < env->pt.dma.mmio_count; i++) {
+		if (env->pt.dma.mmio[i].pa_base == pa_dis1)
+			idx_dis1 = (int)i;
+		else if (env->pt.dma.mmio[i].pa_base == pa_dis2)
+			idx_dis2 = (int)i;
+		else if (env->pt.dma.mmio[i].pa_base == pa_en)
+			idx_en = (int)i;
+		else if (env->pt.dma.mmio[i].pa_base == pa_small)
+			idx_small = (int)i;
+	}
+	assert(idx_dis1 >= 0 && idx_dis2 >= 0 && idx_en >= 0 && idx_small >= 0);
+
+	assert((env->pt.dma.mmio[idx_dis1].state & GL2_DMA_MMIO_S_RO_ONLY) != 0U);
+	assert((env->pt.dma.mmio[idx_dis1].state & GL2_DMA_MMIO_S_UNMEDIATED) == 0U);
+	assert(env->pt.dma.mmio[idx_dis1].reason == GL2_DMA_INV_REASON_RO_SEALED);
+	assert((env->pt.dma.mmio[idx_dis2].state & GL2_DMA_MMIO_S_RO_ONLY) != 0U);
+	assert(env->pt.dma.mmio[idx_dis2].reason == GL2_DMA_INV_REASON_RO_SEALED);
+	assert((env->pt.dma.mmio[idx_en].state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U);
+	assert(env->pt.dma.mmio[idx_en].reason == GL2_DMA_INV_REASON_UNMED_COMPAT);
+	assert((env->pt.dma.mmio[idx_small].state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U);
+	assert(env->pt.dma.mmio[idx_small].reason == GL2_DMA_INV_REASON_UNMED_COMPAT);
+
+	/* 5. ADOPT skips RO_ONLY without touching MMIO; claim returns -EOPNOTSUPP unchanged */
+	hops = *env->pt.host_ops;
+	hops.mmio_read32 = ro_sealed_read32;
+	hops.mmio_write32 = ro_sealed_write32;
+	env->pt.host_ops = &hops;
+	g_ro_ctx = &ctx;
+
+	assert(gl2_pt_dma_adopt_finalize_ex(&env->pt, &derr) == GL2_PT_OK);
+	assert(ctx.mmio_reads == 0U && ctx.mmio_writes == 0U);
+	env->pt.sprr_perm_el1 = TEST_SPRR_EL1;
+	env->pt.layout_set = 1U;
+	env->pt.active = 1U;
+
+	uint16_t saved_st = env->pt.dma.mmio[idx_dis1].state;
+	uint8_t saved_rsn = env->pt.dma.mmio[idx_dis1].reason;
+
+	assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, pa_dis1, 0x10000ULL,
+					     0U) == GL2_PT_ERR_OPNOTSUPP);
+	assert(env->pt.dma.mmio[idx_dis1].state == saved_st);
+	assert(env->pt.dma.mmio[idx_dis1].reason == saved_rsn);
+
+	/* 6. Overlap checks protect RO_ONLY: S1 RW, S2, IOMMU leaf, leaf-allowlist refused; S1 RO allowed */
+	uint32_t pfn_l3 = 60U;
+	uint32_t pfn_s2 = 61U;
+	uint32_t pfn_dl3 = 62U;
+
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_l3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 0,
+				  mk_l3_pte(pa_dis1, PTE_SLOT3_KRW), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 0,
+				  mk_l3_pte(pa_dis1, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+
+	/* WRITE_MMIO32 via the valid Slot-11 VA is refused because entry is never READY */
+	env->pt.boot.kernel_root_level = 3U;
+	env->pt.kernel_root_pa = pfn_pa(pfn_l3);
+	assert(gl2_pt_dma_dart_write_mmio32(&env->pt, 0, 0xFFFF000000000000ULL,
+					    0x1234U, 0ULL) == GL2_PT_ERR_ACCES);
+	assert(ctx.mmio_reads == 0U && ctx.mmio_writes == 0U);
+
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 3,
+			     0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_s2), 0,
+				  mk_s2_l3_pte(pa_dis1, true, false, false), 3) == GL2_PT_ERR_ACCES);
+
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_dl3), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_dl3), 0,
+					   mk_dart2_pte(pa_dis1),
+					   3U | GL2_PT_DART_PTE_F_MMIO) == GL2_PT_ERR_ACCES);
+
+	assert(gl2_pt_dma_mmio_overlaps(&env->pt, pa_dis1, 0x4000ULL));
+	assert(gl2_pt_dma_leaf_mmio_add(&env->pt, pa_dis1, 0x4000ULL) != 0);
+
+	/* 7. Overlapping mediated DART with RO_ONLY fails inventory closed */
+	g_ro_ctx = NULL;
+	env_destroy(env);
+	env_init_pre_activate(env);
+	int n_ov = fdt_add_subnode(fdt, 0, "dart@390004000");
+
+	assert(n_ov >= 0);
+	assert(fdt_setprop_string(fdt, n_ov, "compatible", "apple,t8110-dart") == 0);
+	fdt64_t r_ov[2] = { cpu_to_fdt64(pa_dis1 + 0x4000ULL), cpu_to_fdt64(0x4000ULL) };
+	assert(fdt_setprop(fdt, n_ov, "reg", r_ov, sizeof(r_ov)) == 0);
+	assert(gl2_pt_dma_inventory_from_fdt(&env->pt, fdt, NULL, NULL, NULL, NULL) != 0);
+
+	env_destroy(env);
+	free(fdt);
+	free(env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -10946,6 +11167,7 @@ int main(void)
 	test_dma_deferred_usb_and_sart_v3_policy();
 	test_dma_slot_tlbi_and_atomic_leaf_merge();
 	test_dma_t8110_tlb_cmd_version_gate();
+	test_dma_ro_sealed();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.14)\n");
 	return 0;
 }

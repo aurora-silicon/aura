@@ -718,6 +718,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_S_DEFER_USB		(_GL2_PT_U(1) << 8) /* Deferred USB DART, decided at ADOPT */
 #define GL2_DMA_INV_S_ADOPTED		(_GL2_PT_U(1) << 9) /* Processed by ADOPT finalize */
 #define GL2_DMA_INV_S_FAULTED		(_GL2_PT_U(1) << 10) /* Latched faulted after TTBR mismatch */
+#define GL2_DMA_INV_S_RO_ONLY		(_GL2_PT_U(1) << 11) /* Sealed read-only (disabled; never claimed) */
 
 #define GL2_DMA_INV_REASON_MEDIATED		_GL2_PT_U(0)  /* Clean at install (or SART) */
 #define GL2_DMA_INV_REASON_MEDIATED_QUIESCED	_GL2_PT_U(1)  /* Unlocked; stale state quiesced */
@@ -730,6 +731,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_REASON_UNMED_POWER_FAIL	_GL2_PT_U(8)  /* Power domain missing/protected/fail */
 #define GL2_DMA_INV_REASON_UNMED_FAULT		_GL2_PT_U(9)  /* Guarded MMIO fault or stuck quiesce */
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	_GL2_PT_U(10) /* Hardware-locked discovered at claim */
+#define GL2_DMA_INV_REASON_RO_SEALED		_GL2_PT_U(11) /* Disabled range sealed read-only */
 
 #define GL2_DMA_PROBE_F_DID_POWER	(_GL2_PT_U(1) << 0) /* Powered on PD(s) at install probe */
 #define GL2_DMA_PROBE_F_DEFERRED	(_GL2_PT_U(1) << 1) /* USB DART deferred at install */
