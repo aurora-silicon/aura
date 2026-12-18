@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct gl2_pt_pa_range;
 struct gl2_pt_state;
 
 /*
@@ -72,6 +73,8 @@ static inline bool gl2_pt_serr_should_unmask(enum gl2_pt_serr_action act,
 {
 	return act == GL2_PT_SERR_FALLBACK_FTPM && !saved_daif_a;
 }
+
+#define GL2_PT_MAX_MONITOR_NOMAP 64U
 
 enum gl2_pt_dart_probe_result {
 	GL2_DART_PROBE_MEDIATED = 0,          /* Clean at install; keep mediated */
@@ -160,6 +163,40 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
  *
  * Returns 0 on success, -1 on failure.
  */
+/*
+ * Mark [@pa, @pa + @size) rounded outward to GL2_PT_PAGE_SIZE (and clamped to
+ * [@pt->boot.ram_base, @pt->boot.ram_base + @pt->boot.ram_size)) as
+ * monitor-owned in @pt's frame table, and insert the same clamped,
+ * page-aligned address range into @ranges (kept sorted, with overlapping and
+ * adjacent entries merged). Callers must pass the recorded list to
+ * gl2_pt_publish_dt_tx_ex() so monitor frame typing and no-map
+ * /reserved-memory publication cannot drift apart.
+ *
+ * Returns 0 on success (including an empty range or one entirely outside RAM),
+ * or -1 on invalid arguments, address overflow, list overflow, or frame-table
+ * marking failure.
+ */
+int gl2_pt_mark_and_record_monitor(struct gl2_pt_state *pt,
+				   struct gl2_pt_pa_range *ranges,
+				   size_t *count, size_t cap,
+				   uint64_t pa, uint64_t size);
+
+/*
+ * Like gl2_pt_publish_dt_tx(), and in GL2_PT_MODE_FULL additionally publishes
+ * a no-map /reserved-memory/aurora-gl2-ptmon-mon@<start> node for every
+ * uncovered page-aligned sub-range of @mon_ranges[0..@mon_range_cnt-1].
+ * Existing enabled no-map /reserved-memory nodes are subtracted so no
+ * duplicate or overlapping node is emitted; overlapping an existing enabled
+ * non-no-map node or a page-unaligned boundary inside a monitor address range
+ * fails closed without modifying @fdt. Ignored in GL2_PT_MODE_REGS.
+ */
+int gl2_pt_publish_dt_tx_ex(void *fdt, void *scratch, int fdt_bufsize,
+			    uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
+			    uint32_t mode,
+			    const struct gl2_pt_pa_range *mon_ranges,
+			    size_t mon_range_cnt, uint64_t *dt_mpidrs_out,
+			    size_t max_cpus, size_t *n_dt_cpus_out);
+
 int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 			 uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
 			 uint32_t mode, uint64_t *dt_mpidrs_out,

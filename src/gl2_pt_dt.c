@@ -49,13 +49,227 @@ static bool gl2_dt_read_u64_prop(const void *fdt, int node, const char *prop,
 	return false;
 }
 
-int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
-			 uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
-			 uint32_t mode, uint64_t *dt_mpidrs_out,
-			 size_t max_cpus, size_t *n_dt_cpus_out)
+static int gl2_pt_pa_range_insert(struct gl2_pt_pa_range *ranges, size_t *count,
+				  size_t cap, uint64_t start, uint64_t end)
+{
+	if (!ranges || !count || start >= end)
+		return -1;
+
+	size_t n = *count;
+	size_t pos = 0;
+
+	while (pos < n && ranges[pos].end < start)
+		pos++;
+
+	size_t merge = 0;
+
+	while (pos + merge < n && ranges[pos + merge].start <= end) {
+		if (ranges[pos + merge].start < start)
+			start = ranges[pos + merge].start;
+		if (ranges[pos + merge].end > end)
+			end = ranges[pos + merge].end;
+		merge++;
+	}
+
+	if (merge == 0) {
+		if (n >= cap)
+			return -1;
+		memmove(&ranges[pos + 1], &ranges[pos],
+			(n - pos) * sizeof(ranges[0]));
+		ranges[pos].start = start;
+		ranges[pos].end = end;
+		*count = n + 1;
+	} else {
+		ranges[pos].start = start;
+		ranges[pos].end = end;
+		if (merge > 1) {
+			memmove(&ranges[pos + 1], &ranges[pos + merge],
+				(n - pos - merge) * sizeof(ranges[0]));
+		}
+		*count = n - (merge - 1);
+	}
+	return 0;
+}
+
+int gl2_pt_mark_and_record_monitor(struct gl2_pt_state *pt,
+				   struct gl2_pt_pa_range *ranges,
+				   size_t *count, size_t cap,
+				   uint64_t pa, uint64_t size)
+{
+	if (!pt || !ranges || !count || pt->magic != GL2_PT_STATE_MAGIC)
+		return -1;
+	if (size == 0ULL)
+		return 0;
+	if (pa > UINT64_MAX - size)
+		return -1;
+
+	uint64_t raw_end = pa + size;
+
+	if (raw_end > UINT64_MAX - GL2_PT_PAGE_MASK)
+		return -1;
+
+	uint64_t start = pa & ~GL2_PT_PAGE_MASK;
+	uint64_t end = (raw_end + GL2_PT_PAGE_MASK) & ~GL2_PT_PAGE_MASK;
+	uint64_t ram_lo = pt->boot.ram_base;
+
+	if (ram_lo > UINT64_MAX - pt->boot.ram_size)
+		return -1;
+
+	uint64_t ram_hi = ram_lo + pt->boot.ram_size;
+
+	if (start < ram_lo)
+		start = ram_lo;
+	if (end > ram_hi)
+		end = ram_hi;
+	if (end <= start)
+		return 0;
+
+	if (gl2_pt_pa_range_insert(ranges, count, cap, start, end) != 0)
+		return -1;
+	if (gl2_pt_mark_monitor_range(pt, start, end - start) != GL2_PT_OK)
+		return -1;
+	return 0;
+}
+
+static int gl2_pt_publish_dt_nomap(void *scratch, int resv,
+				   const struct gl2_pt_pa_range *mon_ranges,
+				   size_t mon_range_cnt)
+{
+	struct gl2_pt_pa_range pending[GL2_PT_MAX_MONITOR_NOMAP * 2U];
+	const size_t pending_cap = sizeof(pending) / sizeof(pending[0]);
+	size_t pending_cnt = 0;
+
+	for (size_t i = 0; i < mon_range_cnt; i++) {
+		uint64_t s = mon_ranges[i].start;
+		uint64_t e = mon_ranges[i].end;
+
+		if (s >= e || (s & GL2_PT_PAGE_MASK) != 0ULL ||
+		    (e & GL2_PT_PAGE_MASK) != 0ULL)
+			return -1;
+		if (gl2_pt_pa_range_insert(pending, &pending_cnt, pending_cap,
+					   s, e) != 0)
+			return -1;
+	}
+
+	int rlen = 0;
+
+	if (fdt_address_cells(scratch, resv) != 2 ||
+	    fdt_size_cells(scratch, resv) != 2 ||
+	    !fdt_getprop(scratch, resv, "ranges", &rlen) || rlen != 0)
+		return -1;
+
+	int sub;
+
+	fdt_for_each_subnode(sub, scratch, resv) {
+		const char *status = fdt_getprop(scratch, sub, "status", NULL);
+
+		if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
+			continue;
+
+		int reg_len = 0;
+		const void *reg = fdt_getprop(scratch, sub, "reg", &reg_len);
+
+		if (!reg) {
+			if (reg_len == -FDT_ERR_NOTFOUND)
+				continue;
+			return -1;
+		}
+		if (reg_len < 16)
+			return -1;
+
+		fdt64_t raw[2];
+
+		memcpy(raw, reg, sizeof(raw));
+		uint64_t e_start = fdt64_to_cpu(raw[0]);
+		uint64_t e_sz = fdt64_to_cpu(raw[1]);
+
+		if (e_sz == 0ULL)
+			continue;
+		if (e_start > UINT64_MAX - e_sz)
+			return -1;
+
+		uint64_t e_end = e_start + e_sz;
+		bool has_nomap = fdt_getprop(scratch, sub, "no-map", NULL) != NULL;
+		size_t k = 0;
+
+		while (k < pending_cnt) {
+			uint64_t ps = pending[k].start;
+			uint64_t pe = pending[k].end;
+
+			if (e_end <= ps || e_start >= pe) {
+				k++;
+				continue;
+			}
+			if (!has_nomap)
+				return -1;
+			if ((e_start > ps && (e_start & GL2_PT_PAGE_MASK) != 0ULL) ||
+			    (e_end < pe && (e_end & GL2_PT_PAGE_MASK) != 0ULL))
+				return -1;
+
+			if (e_start <= ps && e_end >= pe) {
+				memmove(&pending[k], &pending[k + 1],
+					(pending_cnt - k - 1) * sizeof(pending[0]));
+				pending_cnt--;
+			} else if (e_start <= ps) {
+				pending[k].start = e_end;
+				k++;
+			} else if (e_end >= pe) {
+				pending[k].end = e_start;
+				k++;
+			} else {
+				if (pending_cnt >= pending_cap)
+					return -1;
+				memmove(&pending[k + 2], &pending[k + 1],
+					(pending_cnt - k - 1) * sizeof(pending[0]));
+				pending[k].end = e_start;
+				pending[k + 1].start = e_end;
+				pending[k + 1].end = pe;
+				pending_cnt++;
+				k += 2;
+			}
+		}
+	}
+	if (sub != -FDT_ERR_NOTFOUND)
+		return -1;
+
+	for (size_t k = 0; k < pending_cnt; k++) {
+		char name[64];
+
+		resv = fdt_path_offset(scratch, "/reserved-memory");
+		if (resv < 0)
+			return -1;
+		snprintf(name, sizeof(name), "aurora-gl2-ptmon-mon@%lx",
+			 (unsigned long)pending[k].start);
+		if (fdt_subnode_offset(scratch, resv, name) >= 0)
+			return -1;
+
+		int node = fdt_add_subnode(scratch, resv, name);
+
+		if (node < 0)
+			return -1;
+
+		fdt64_t reg[2] = {
+			cpu_to_fdt64(pending[k].start),
+			cpu_to_fdt64(pending[k].end - pending[k].start),
+		};
+
+		if (fdt_setprop(scratch, node, "reg", reg, sizeof(reg)) ||
+		    fdt_setprop_empty(scratch, node, "no-map"))
+			return -1;
+	}
+	return 0;
+}
+
+int gl2_pt_publish_dt_tx_ex(void *fdt, void *scratch, int fdt_bufsize,
+			    uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
+			    uint32_t mode,
+			    const struct gl2_pt_pa_range *mon_ranges,
+			    size_t mon_range_cnt, uint64_t *dt_mpidrs_out,
+			    size_t max_cpus, size_t *n_dt_cpus_out)
 {
 	if (!fdt || !scratch || fdt == scratch || fdt_bufsize <= 0 ||
 	    !dt_mpidrs_out || !n_dt_cpus_out || max_cpus == 0 ||
+	    (mon_range_cnt > 0 && !mon_ranges) ||
 	    (mode != GL2_PT_MODE_REGS && mode != GL2_PT_MODE_FULL))
 		return -1;
 	if (fdt_check_header(fdt) != 0)
@@ -112,6 +326,14 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 	    fdt_setprop(scratch, aux_rnode, "reg", aux_reg, sizeof(aux_reg)) ||
 	    fdt_setprop_empty(scratch, aux_rnode, "no-map"))
 		return -1;
+
+	if (!regs_only && mon_range_cnt > 0) {
+		resv = fdt_path_offset(scratch, "/reserved-memory");
+		if (resv < 0 ||
+		    gl2_pt_publish_dt_nomap(scratch, resv, mon_ranges,
+					    mon_range_cnt) != 0)
+			return -1;
+	}
 
 	int fw = fdt_path_offset(scratch, "/firmware");
 
@@ -212,6 +434,16 @@ int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
 		dt_mpidrs_out[i] = dt_mpidrs[i];
 	*n_dt_cpus_out = n_dt_cpus;
 	return 0;
+}
+
+int gl2_pt_publish_dt_tx(void *fdt, void *scratch, int fdt_bufsize,
+			 uint64_t mon_pa, uint64_t aux_pa, uint64_t aux_size,
+			 uint32_t mode, uint64_t *dt_mpidrs_out,
+			 size_t max_cpus, size_t *n_dt_cpus_out)
+{
+	return gl2_pt_publish_dt_tx_ex(fdt, scratch, fdt_bufsize, mon_pa,
+				       aux_pa, aux_size, mode, NULL, 0,
+				       dt_mpidrs_out, max_cpus, n_dt_cpus_out);
 }
 
 /* --- Boot-time DART/SART DMA MMIO inventory from handoff FDT --- */

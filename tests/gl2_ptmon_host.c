@@ -4406,6 +4406,283 @@ static void test_transactional_dt_publish_and_rollback(void)
 	assert(fdt_path_offset(fdt, "/reserved-memory/aurora-gl2-ptmon-ttbr0@810000000") >= 0);
 }
 
+static void add_test_resv_node(void *fdt, int resv, const char *name,
+			       uint64_t pa, uint64_t size, bool nomap,
+			       bool disabled)
+{
+	int n = fdt_add_subnode(fdt, resv, name);
+	assert(n >= 0);
+	fdt64_t reg[2] = { cpu_to_fdt64(pa), cpu_to_fdt64(size) };
+	assert(fdt_setprop(fdt, n, "reg", reg, sizeof(reg)) == 0);
+	if (nomap)
+		assert(fdt_setprop_empty(fdt, n, "no-map") == 0);
+	if (disabled)
+		assert(fdt_setprop_string(fdt, n, "status", "disabled") == 0);
+}
+
+static void assert_no_overlapping_enabled_resv(const void *fdt)
+{
+	struct gl2_pt_pa_range seen[128];
+	size_t nseen = 0;
+	int resv = fdt_path_offset(fdt, "/reserved-memory");
+	assert(resv >= 0);
+	int sub;
+	fdt_for_each_subnode(sub, fdt, resv) {
+		const char *status = fdt_getprop(fdt, sub, "status", NULL);
+		if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
+			continue;
+		int rlen = 0;
+		const void *reg = fdt_getprop(fdt, sub, "reg", &rlen);
+		if (!reg || rlen < 16)
+			continue;
+		fdt64_t raw[2];
+		memcpy(raw, reg, sizeof(raw));
+		uint64_t s = fdt64_to_cpu(raw[0]);
+		uint64_t sz = fdt64_to_cpu(raw[1]);
+		if (sz == 0ULL)
+			continue;
+		uint64_t e = s + sz;
+		for (size_t i = 0; i < nseen; i++)
+			assert(e <= seen[i].start || s >= seen[i].end);
+		assert(nseen < 128U);
+		seen[nseen].start = s;
+		seen[nseen].end = e;
+		nseen++;
+	}
+	assert(sub == -FDT_ERR_NOTFOUND);
+}
+
+static bool pa_covered_by_enabled_nomap(const void *fdt, uint64_t pa, uint64_t size)
+{
+	int resv = fdt_path_offset(fdt, "/reserved-memory");
+	assert(resv >= 0);
+	int sub;
+	fdt_for_each_subnode(sub, fdt, resv) {
+		const char *status = fdt_getprop(fdt, sub, "status", NULL);
+		if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
+			continue;
+		if (!fdt_getprop(fdt, sub, "no-map", NULL))
+			continue;
+		int rlen = 0;
+		const void *reg = fdt_getprop(fdt, sub, "reg", &rlen);
+		if (!reg || rlen < 16)
+			continue;
+		fdt64_t raw[2];
+		memcpy(raw, reg, sizeof(raw));
+		uint64_t s = fdt64_to_cpu(raw[0]);
+		uint64_t sz = fdt64_to_cpu(raw[1]);
+		if (sz > 0ULL && s <= pa && pa + size <= s + sz)
+			return true;
+	}
+	return false;
+}
+
+static void test_monitor_frames_published_nomap(void)
+{
+	struct test_env env;
+	struct gl2_pt_boot_info boot;
+
+	memset(&env, 0, sizeof(env));
+	env.ram = alloc_page_aligned(TEST_RAM_SIZE);
+	env.frames = alloc_page_aligned((size_t)gl2_pt_frame_table_bytes(TEST_RAM_SIZE));
+	make_standard_boot(&env, &boot);
+	assert(gl2_pt_init_boot(&env.pt, &boot) == GL2_PT_OK);
+
+	const uint64_t mon_pa = boot.carveout_pa;
+	const uint64_t aux_pa = TEST_RAM_BASE + (1000ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t aux_size = 8ULL << GL2_PT_PAGE_SHIFT;
+	const uint64_t img_pa = TEST_RAM_BASE + (200ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t split_pa = TEST_RAM_BASE + (300ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t relay_pa = TEST_RAM_BASE + (400ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t reloc_pa = TEST_RAM_BASE + (410ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t smp_blk_pa = TEST_RAM_BASE + (500ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t stack0_pa = TEST_RAM_BASE + (600ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t stack1_pa = TEST_RAM_BASE + (601ULL << GL2_PT_PAGE_SHIFT);
+	const uint64_t stack2_pa = TEST_RAM_BASE + (620ULL << GL2_PT_PAGE_SHIFT);
+
+	struct gl2_pt_pa_range ranges[GL2_PT_MAX_MONITOR_NOMAP];
+	size_t cnt = 0;
+
+	/* Overflow, empty, out-of-RAM, and capacity checks */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      UINT64_MAX - 0x100ULL, 0x200ULL) == -1);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      UINT64_MAX - 0x100ULL, 0x100ULL) == -1);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      img_pa, 0ULL) == 0 && cnt == 0U);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      TEST_RAM_BASE + TEST_RAM_SIZE,
+					      GL2_PT_PAGE_SIZE) == 0 && cnt == 0U);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 0U,
+					      img_pa, GL2_PT_PAGE_SIZE) == -1 && cnt == 0U);
+
+	/* 1. Carveout (CODE/STATE/RO/STACKS, leaving MAILBOX 0x50000..0x54000 unmarked) */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      mon_pa, 0x50000ULL) == 0);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      mon_pa + 0x54000ULL, 0x20000ULL) == 0);
+	/* 2. Frame table + mon_ttbr0 */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      aux_pa, aux_size) == 0);
+	/* 3. Unaligned resident image: rounds outward to [img_pa, img_pa + 3 pages) */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      img_pa + 0x123ULL,
+					      (2ULL << GL2_PT_PAGE_SHIFT) + 0x456ULL) == 0);
+	/* Range spanning 5 pages whose middle 2 pages are covered by aura-secondary-ro@ */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      split_pa, 5ULL << GL2_PT_PAGE_SHIFT) == 0);
+	/* 4. Relay (fully covered by existing no-map) + relocated_from (uncovered) */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      relay_pa, GL2_PT_PAGE_SIZE) == 0);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      reloc_pa, GL2_PT_PAGE_SIZE) == 0);
+	/* 5. Secondary block + two adjacent stacks (merged) + one stack over disabled node */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      smp_blk_pa, 2ULL << GL2_PT_PAGE_SHIFT) == 0);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      stack1_pa, GL2_PT_PAGE_SIZE) == 0);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      stack0_pa, GL2_PT_PAGE_SIZE) == 0);
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, 64U,
+					      stack2_pa, GL2_PT_PAGE_SIZE) == 0);
+
+	/* Verify list capacity overflow on disjoint range */
+	assert(gl2_pt_mark_and_record_monitor(&env.pt, ranges, &cnt, cnt,
+					      TEST_RAM_BASE + (700ULL << GL2_PT_PAGE_SHIFT),
+					      GL2_PT_PAGE_SIZE) == -1);
+
+	uint8_t fdt[16384], orig[16384], scratch[16384];
+	uint64_t mpidrs[GL2_PT_MAX_CPUS];
+	size_t n_cpus = 0;
+
+	build_test_handoff_fdt(fdt, sizeof(fdt), mon_pa, false, false);
+	assert(fdt_open_into(fdt, fdt, sizeof(fdt)) == 0);
+	int resv = fdt_path_offset(fdt, "/reserved-memory");
+	assert(resv >= 0);
+	/* Existing enabled no-map splitting split_pa[1..3) */
+	add_test_resv_node(fdt, resv, "aura-secondary-ro@mid",
+			   split_pa + (1ULL << GL2_PT_PAGE_SHIFT),
+			   2ULL << GL2_PT_PAGE_SHIFT, true, false);
+	/* Existing enabled no-map fully covering relay_pa */
+	add_test_resv_node(fdt, resv, "aura-secondary-ro@relay",
+			   relay_pa, GL2_PT_PAGE_SIZE, true, false);
+	/* Disabled no-map covering stack2_pa: must NOT suppress publication */
+	add_test_resv_node(fdt, resv, "disabled-nomap@stack2",
+			   stack2_pa, GL2_PT_PAGE_SIZE, true, true);
+	/* Zero-size placeholder and dynamic size-only node: ignored */
+	add_test_resv_node(fdt, resv, "placeholder@0", 0ULL, 0ULL, false, false);
+	assert(fdt_pack(fdt) == 0);
+	uint32_t orig_sz = fdt_totalsize(fdt);
+	memcpy(orig, fdt, orig_sz);
+
+	/* REGS mode leaves aurora-gl2-ptmon-mon@ nodes out */
+	assert(gl2_pt_publish_dt_tx_ex(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				       aux_pa, aux_size, GL2_PT_MODE_REGS,
+				       ranges, cnt, mpidrs, GL2_PT_MAX_CPUS,
+				       &n_cpus) == 0);
+	char path[96];
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)img_pa);
+	assert(fdt_path_offset(fdt, path) == -FDT_ERR_NOTFOUND);
+
+	/* FULL mode publishes every uncovered monitor-typed sub-range */
+	memcpy(fdt, orig, orig_sz);
+	assert(gl2_pt_publish_dt_tx_ex(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				       aux_pa, aux_size, GL2_PT_MODE_FULL,
+				       ranges, cnt, mpidrs, GL2_PT_MAX_CPUS,
+				       &n_cpus) == 0);
+	assert_no_overlapping_enabled_resv(fdt);
+
+	/* Every GL2_PT_FRAME_MONITOR frame is covered by an enabled no-map node */
+	for (uint64_t pfn = 0; pfn < TEST_RAM_PAGES; pfn++) {
+		if (gl2_fr_type(env.frames[pfn]) == GL2_PT_FRAME_MONITOR) {
+			assert(pa_covered_by_enabled_nomap(
+				fdt, pfn_pa(pfn), GL2_PT_PAGE_SIZE));
+		}
+	}
+
+	/* No duplicates for carveout, aux, or relay */
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)mon_pa);
+	assert(fdt_path_offset(fdt, path) == -FDT_ERR_NOTFOUND);
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)aux_pa);
+	assert(fdt_path_offset(fdt, path) == -FDT_ERR_NOTFOUND);
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)relay_pa);
+	assert(fdt_path_offset(fdt, path) == -FDT_ERR_NOTFOUND);
+
+	/* Adjacent stacks merged into one 2-page node */
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)stack0_pa);
+	int snode = fdt_path_offset(fdt, path);
+	assert(snode >= 0);
+	int slen = 0;
+	const void *sreg = fdt_getprop(fdt, snode, "reg", &slen);
+	assert(sreg && slen == 16);
+	fdt64_t sraw[2];
+	memcpy(sraw, sreg, sizeof(sraw));
+	assert(fdt64_to_cpu(sraw[0]) == stack0_pa &&
+	       fdt64_to_cpu(sraw[1]) == (2ULL << GL2_PT_PAGE_SHIFT));
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)stack1_pa);
+	assert(fdt_path_offset(fdt, path) == -FDT_ERR_NOTFOUND);
+
+	/* Split range emitted left [0..1) and right [3..5) */
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)split_pa);
+	assert(fdt_path_offset(fdt, path) >= 0);
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)(split_pa + (3ULL << GL2_PT_PAGE_SHIFT)));
+	assert(fdt_path_offset(fdt, path) >= 0);
+
+	/* Stack over disabled no-map node was published */
+	snprintf(path, sizeof(path), "/reserved-memory/aurora-gl2-ptmon-mon@%lx",
+		 (unsigned long)stack2_pa);
+	assert(fdt_path_offset(fdt, path) >= 0);
+
+	/* Overlapping enabled non-no-map node fails closed with FDT intact */
+	memcpy(fdt, orig, orig_sz);
+	assert(fdt_open_into(fdt, fdt, sizeof(fdt)) == 0);
+	resv = fdt_path_offset(fdt, "/reserved-memory");
+	add_test_resv_node(fdt, resv, "mapped-conflict@reloc",
+			   reloc_pa, GL2_PT_PAGE_SIZE, false, false);
+	assert(fdt_pack(fdt) == 0);
+	uint32_t bad_sz = fdt_totalsize(fdt);
+	uint8_t bad_orig[16384];
+	memcpy(bad_orig, fdt, bad_sz);
+	assert(gl2_pt_publish_dt_tx_ex(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				       aux_pa, aux_size, GL2_PT_MODE_FULL,
+				       ranges, cnt, mpidrs, GL2_PT_MAX_CPUS,
+				       &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, bad_orig, bad_sz);
+
+	/* Unaligned boundary of existing enabled no-map node inside range fails closed */
+	memcpy(fdt, orig, orig_sz);
+	assert(fdt_open_into(fdt, fdt, sizeof(fdt)) == 0);
+	resv = fdt_path_offset(fdt, "/reserved-memory");
+	add_test_resv_node(fdt, resv, "unaligned-nomap@img",
+			   img_pa + 0x1000ULL, 0x1000ULL, true, false);
+	assert(fdt_pack(fdt) == 0);
+	bad_sz = fdt_totalsize(fdt);
+	memcpy(bad_orig, fdt, bad_sz);
+	assert(gl2_pt_publish_dt_tx_ex(fdt, scratch, (int)sizeof(fdt), mon_pa,
+				       aux_pa, aux_size, GL2_PT_MODE_FULL,
+				       ranges, cnt, mpidrs, GL2_PT_MAX_CPUS,
+				       &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, bad_orig, bad_sz);
+
+	/* Out-of-space fails closed with FDT intact */
+	memcpy(fdt, orig, orig_sz);
+	assert(gl2_pt_publish_dt_tx_ex(fdt, scratch, (int)orig_sz + 16, mon_pa,
+				       aux_pa, aux_size, GL2_PT_MODE_FULL,
+				       ranges, cnt, mpidrs, GL2_PT_MAX_CPUS,
+				       &n_cpus) == -1);
+	assert_fdt_fallback_intact(fdt, orig, orig_sz);
+
+	env_destroy(&env);
+}
+
 static void test_set_tcr_granule_confusion_refused(void)
 {
 	struct test_env env;
@@ -11303,6 +11580,7 @@ int main(void)
 	test_el2_exc_park_predicate();
 	test_switch_user_root_preserves_4k_granule();
 	test_transactional_dt_publish_and_rollback();
+	test_monitor_frames_published_nomap();
 	test_set_tcr_granule_confusion_refused();
 	test_prepare_sleep_disables_walks_before_unpin();
 	test_sleep_abort_pre_sleep_wake_and_s2_tlbi_vtcr();

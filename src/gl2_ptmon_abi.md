@@ -917,6 +917,14 @@ check** (no chip-name table):
     `.bss.smp_shared`, `spin_table`, `s2r_mailbox`, `kernel_park`, and the
     16 KiB `gl2_ptmon_reset_trampoline` page), any locked-RVBAR relay page,
     `relocated_from`, and all secondary CPU reset stacks.
+  * In `full` mode, Stage 2 marks each monitor-owned address range and records
+    it through one helper (`gl2_pt_mark_and_record_monitor()`), rounding outward
+    to `GL2_PT_PAGE_SIZE`. `gl2_pt_publish_dt_tx_ex()` publishes a `no-map`
+    `/reserved-memory/aurora-gl2-ptmon-mon@<start>` node for every sub-range not
+    already covered by an existing enabled `no-map` `/reserved-memory` node
+    (such as `aura-gl2-ftpm@` or `aurora-gl2-ptmon-ft@`), failing closed if a
+    monitor-owned address range overlaps an existing enabled non-`no-map` node
+    so direct-boot kernels do not map monitor frames in the linear map.
 * **Removal of kernel-writable start addresses:** When `GL2_PTMON` is active,
   the loader strips `cpu-release-addr` from `/cpus/cpu@*` and deletes
   `/chosen/aurora,s2r-mailbox` from the handoff FDT before PCR 1 measurement.

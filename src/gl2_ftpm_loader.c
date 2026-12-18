@@ -680,30 +680,14 @@ static void gl2_pt_get_dram_bounds(u64 *base_out, u64 *size_out)
 	*size_out = hi - lo;
 }
 
-static void gl2_pt_mark_range_clamped(struct gl2_pt_state *pt, u64 pa, u64 size)
-{
-	if (!size || pa > UINT64_MAX - size)
-		return;
-
-	u64 start = ALIGN_DOWN(pa, GL2_PT_PAGE_SIZE);
-	u64 end = ALIGN_UP(pa + size, GL2_PT_PAGE_SIZE);
-	u64 ram_lo = pt->boot.ram_base;
-	u64 ram_hi = ram_lo + pt->boot.ram_size;
-
-	if (start < ram_lo)
-		start = ram_lo;
-	if (end > ram_hi)
-		end = ram_hi;
-	if (end > start)
-		gl2_pt_mark_monitor_range(pt, start, end - start);
-}
-
 static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
-			     u64 aux_pa, u64 aux_size, u32 mode, u64 usable_end)
+			     u64 aux_pa, u64 aux_size, u32 mode,
+			     const struct gl2_pt_pa_range *mon_ranges,
+			     size_t mon_range_cnt, u64 usable_end)
 {
 	/*
 	 * Aura's malloc panics on exhaustion. Borrow the unused heap tail
-	 * after the page-aligned tables instead. gl2_pt_publish_dt_tx() and
+	 * after the page-aligned tables instead. gl2_pt_publish_dt_tx_ex() and
 	 * libfdt allocate nothing and retain no references to this buffer.
 	 */
 	u64 start = heapblock_high_water();
@@ -713,9 +697,10 @@ static int gl2_pt_publish_dt(void *fdt, int fdt_bufsize, u64 mon_pa,
 	void *scratch = heapblock_alloc(0);
 	u64 dt_mpidrs[GL2_PT_MAX_CPUS];
 	size_t n_dt_cpus = 0;
-	int rc = gl2_pt_publish_dt_tx(fdt, scratch, fdt_bufsize, mon_pa,
-				      aux_pa, aux_size, mode,
-				      dt_mpidrs, GL2_PT_MAX_CPUS, &n_dt_cpus);
+	int rc = gl2_pt_publish_dt_tx_ex(fdt, scratch, fdt_bufsize, mon_pa,
+					 aux_pa, aux_size, mode, mon_ranges,
+					 mon_range_cnt, dt_mpidrs,
+					 GL2_PT_MAX_CPUS, &n_dt_cpus);
 	if (rc != 0)
 		return -1;
 
@@ -1528,43 +1513,61 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	if (gl2_pt_init_boot(pt, &boot) != GL2_PT_OK)
 		goto fail;
 
+	struct gl2_pt_pa_range mon_ranges[GL2_PT_MAX_MONITOR_NOMAP];
+	size_t mon_range_cnt = 0;
+
 	if (!regs_only) {
 		/* Temporarily point frame_table_va at identity-mapped ft_pa while marking frames */
 		pt->frame_table_va = (uintptr_t)ft_pa;
 
+		/*
+		 * Mark and record every monitor-owned address range through one
+		 * helper so frame-table typing and no-map /reserved-memory nodes
+		 * cannot drift apart on direct-boot (no EFI memory map) machines.
+		 */
+#define MARK_MON_RANGE(pa, sz)                                                                     \
+	do {                                                                                       \
+		if (gl2_pt_mark_and_record_monitor(pt, mon_ranges, &mon_range_cnt,                 \
+						   ARRAY_SIZE(mon_ranges), (pa), (sz)) != 0) {     \
+			printf("GL2-PTMon: failed to mark monitor address range 0x%lx +0x%lx\n",   \
+			       (unsigned long)(pa), (unsigned long)(sz));                          \
+			goto fail;                                                                 \
+		}                                                                                  \
+	} while (0)
+
 		/* 1. Monitor 336 KiB carveout (CODE, STATE, RO_VIEW, STACKS; MAILBOX stays ORDINARY) */
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STATE_OFF, GL2_FTPM_STATE_SIZE);
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_RO_OFF, GL2_FTPM_RO_SIZE);
-		gl2_pt_mark_range_clamped(pt, carveout_pa + GL2_FTPM_STACKS_OFF, GL2_FTPM_STACKS_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_STATE_OFF, GL2_FTPM_STATE_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_RO_OFF, GL2_FTPM_RO_SIZE);
+		MARK_MON_RANGE(carveout_pa + GL2_FTPM_STACKS_OFF, GL2_FTPM_STACKS_SIZE);
 
 		/* 2. Frame table + monitor-owned TTBR0 table pages */
-		gl2_pt_mark_range_clamped(pt, ft_pa, total_size);
+		MARK_MON_RANGE(ft_pa, total_size);
 
 		/* 3. Bootloader resident image (vectors, reset code, .bss.smp_shared, spin_table, s2r_mailbox) */
-		gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)_base,
-					  (u64)(uintptr_t)_end - (u64)(uintptr_t)_base);
+		MARK_MON_RANGE((u64)(uintptr_t)_base,
+			       (u64)(uintptr_t)_end - (u64)(uintptr_t)_base);
 
 		/* 4. Locked-RVBAR relay page and relocated old vector page */
 		u64 relay = smp_rvbar_relay();
 		if (relay)
-			gl2_pt_mark_range_clamped(pt, ALIGN_DOWN(relay, GL2_PT_PAGE_SIZE),
-						  GL2_PT_PAGE_SIZE);
+			MARK_MON_RANGE(ALIGN_DOWN(relay, GL2_PT_PAGE_SIZE), GL2_PT_PAGE_SIZE);
 		if (relocated_from)
-			gl2_pt_mark_range_clamped(pt, ALIGN_DOWN(relocated_from, GL2_PT_PAGE_SIZE),
-						  GL2_PT_PAGE_SIZE);
+			MARK_MON_RANGE(ALIGN_DOWN(relocated_from, GL2_PT_PAGE_SIZE),
+				       GL2_PT_PAGE_SIZE);
 
 		/* 5. Out-of-image secondary CPU stacks / spin-table block */
 		u64 smp_blk = 0, smp_blk_sz = 0;
 		if (smp_secondary_block(&smp_blk, &smp_blk_sz))
-			gl2_pt_mark_range_clamped(pt, smp_blk, smp_blk_sz);
+			MARK_MON_RANGE(smp_blk, smp_blk_sz);
 #ifdef SMP_HEAP_STACKS
 		for (int i = 0; i < SECONDARY_STACKS; i++) {
 			if (secondary_stacks[i])
-				gl2_pt_mark_range_clamped(pt, (u64)(uintptr_t)secondary_stacks[i],
-							  SECONDARY_STACK_SIZE);
+				MARK_MON_RANGE((u64)(uintptr_t)secondary_stacks[i],
+					       SECONDARY_STACK_SIZE);
 		}
 #endif
+#undef MARK_MON_RANGE
 
 		/* Restore GL2 runtime monitor-TTBR0 virtual address for frame table */
 		pt->frame_table_va = (uintptr_t)GL2_PT_MON_FT_VA_BASE;
@@ -1604,7 +1607,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	gl2_pt_diag_init(diag, abi_mode);
 
 	if (gl2_pt_publish_dt(fdt, fdt_bufsize, carveout_pa, aux_pa, total_size, abi_mode,
-			      usable_end)) {
+			      mon_ranges, mon_range_cnt, usable_end)) {
 		printf("GL2-PTMon: DT publish failed\n");
 		goto fail;
 	}
