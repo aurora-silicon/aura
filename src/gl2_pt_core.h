@@ -200,6 +200,7 @@
 #define GL2_FR_64K_TAIL			(1ULL << 8)
 #define GL2_FR_DART2			(1ULL << 8)
 #define GL2_FR_NVMMU_PRP		(1ULL << 8)
+#define GL2_FR_UAT_RESERVED		(1ULL << 8)
 #define GL2_FR_IS_ROOT_BIT		(1ULL << 9)
 #define GL2_FR_FROZEN			(1ULL << 10)
 #define GL2_FR_REF_SHIFT		11U
@@ -347,6 +348,11 @@ static inline bool gl2_fr_is_nvmmu_prp(uint64_t fr)
 	return (fr & GL2_FR_NVMMU_PRP) != 0;
 }
 
+static inline bool gl2_fr_is_uat_reserved(uint64_t fr)
+{
+	return (fr & GL2_FR_UAT_RESERVED) != 0;
+}
+
 static inline bool gl2_fr_is_dma_reserved_type(uint32_t type)
 {
 	return type == GL2_PT_FRAME_DART_PT ||
@@ -362,7 +368,7 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 
 	if (type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT ||
 	    type == GL2_PT_FRAME_USER_64K_PT || type == GL2_PT_FRAME_DART_PT ||
-	    type == GL2_PT_FRAME_NVMMU_TCB) {
+	    type == GL2_PT_FRAME_NVMMU_TCB || type == GL2_PT_FRAME_GPU_UAT_PT) {
 		v |= ((uint64_t)level & 0x3ULL) << GL2_FR_LEVEL_SHIFT;
 		if (type == GL2_PT_FRAME_PT && root_kind == GL2_PT_ROOT_KERNEL)
 			v |= GL2_FR_ROOT_KIND_BIT;
@@ -372,6 +378,8 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 			v |= GL2_FR_DART2;
 		if (type == GL2_PT_FRAME_NVMMU_TCB && root_kind != 0)
 			v |= GL2_FR_NVMMU_PRP;
+		if (type == GL2_PT_FRAME_GPU_UAT_PT && root_kind != 0)
+			v |= GL2_FR_UAT_RESERVED;
 		if (is_root)
 			v |= GL2_FR_IS_ROOT_BIT;
 		v |= ((uint64_t)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT;
@@ -571,6 +579,29 @@ struct gl2_pt_dma_state {
 	uint16_t mmio_version[GL2_PT_MAX_DMA_MMIO]; /* T8110 PARAMS3[15:0]; 0 = unknown */
 	struct gl2_pt_dma_nvmmu_status_inv nvmmu_inv_status[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_nvmmu_ctrl nvmmu[GL2_PT_MAX_DMA_NVMMU];
+	struct gl2_pt_dma_uat_state {
+		uint64_t ttbat_pa;
+		uint64_t oas_mask;
+		uint64_t res_base[GL2_PT_UAT_MAX_REGIONS];
+		uint32_t res_size[GL2_PT_UAT_MAX_REGIONS];
+		uint8_t res_role[GL2_PT_UAT_MAX_REGIONS];
+		uint8_t res_sec_root[GL2_PT_UAT_MAX_REGIONS];
+		uint64_t inv_base[GL2_PT_UAT_MAX_REGIONS];
+		uint32_t inv_size[GL2_PT_UAT_MAX_REGIONS];
+		uint8_t inv_role[GL2_PT_UAT_MAX_REGIONS];
+		uint8_t inv_count;
+		uint8_t res_count;
+		uint8_t res_pinned_mask;
+		uint8_t active;
+		uint8_t clean_poc;
+		uint8_t pad[3];
+		uint32_t tlbi_pin_count;
+		uint32_t pad2;
+		/* Bit 63 = valid pin, [29:0] = pinned root PFN */
+		uint64_t ttbat_pins[GL2_PT_UAT_MAX_CTX][2];
+		/* Bit 31 = is_aux (root aux_cnt), [29:0] = PFN */
+		uint32_t tlbi_pins[GL2_PT_UAT_MAX_TLBI_PINS];
+	} uat;
 };
 
 _Static_assert(sizeof(struct gl2_pt_nvmmu_tcb_req) == 128U,

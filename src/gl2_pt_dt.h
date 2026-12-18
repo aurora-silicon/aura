@@ -107,6 +107,14 @@ int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
 				uint64_t status_pa);
 
 /*
+ * Record one bootloader-reserved GPU UAT address range (TTBAT, FW_ROOT, or
+ * RES_TABLE) prior to ADOPT and sealing. GPU_UAT_REGISTER is claim-only
+ * against this list once pt->dma.inventory_sealed is set.
+ */
+int gl2_pt_dma_uat_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
+				 uint64_t size, uint8_t role);
+
+/*
  * Add one 16 KiB-aligned non-RAM MMIO window to the sealed DART leaf allowlist
  * prior to ADOPT. Overlapping/adjacent ranges are merged. Returns 0 on success
  * (or when @pa_base+@size overlaps RAM, which is governed by ordinary-RAM

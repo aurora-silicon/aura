@@ -550,6 +550,54 @@ int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
 	return 0;
 }
 
+int gl2_pt_dma_uat_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
+				 uint64_t size, uint8_t role)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	if (role != GL2_PT_UAT_ROLE_TTBAT &&
+	    role != GL2_PT_UAT_ROLE_FW_ROOT &&
+	    role != GL2_PT_UAT_ROLE_RES_TABLE)
+		return -1;
+	if (size == 0ULL || (pa_base & GL2_PT_PAGE_MASK) != 0ULL ||
+	    (size & GL2_PT_PAGE_MASK) != 0ULL ||
+	    size > (64ULL * GL2_PT_PAGE_SIZE))
+		return -1;
+	if (role == GL2_PT_UAT_ROLE_TTBAT && size != GL2_PT_PAGE_SIZE)
+		return -1;
+	if (pa_base < pt->boot.ram_base ||
+	    (pa_base - pt->boot.ram_base) > pt->boot.ram_size ||
+	    size > (pt->boot.ram_size - (pa_base - pt->boot.ram_base)))
+		return -1;
+	if (gl2_dt_ranges_overlap(pa_base, size,
+				  pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size,
+				  pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(pa_base, size,
+				  pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return -1;
+
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+	uint32_t cnt = u->inv_count;
+
+	for (uint32_t i = 0; i < cnt && i < GL2_PT_UAT_MAX_REGIONS; i++) {
+		if (u->inv_base[i] == pa_base &&
+		    (uint64_t)u->inv_size[i] == size &&
+		    u->inv_role[i] == role)
+			return 0;
+		if (gl2_dt_ranges_overlap(pa_base, size, u->inv_base[i], u->inv_size[i]))
+			return -1;
+	}
+	if (cnt >= GL2_PT_UAT_MAX_REGIONS)
+		return -1;
+	u->inv_base[cnt] = pa_base;
+	u->inv_size[cnt] = (uint32_t)size;
+	u->inv_role[cnt] = role;
+	u->inv_count = (uint8_t)(cnt + 1U);
+	return 0;
+}
+
 int gl2_pt_dma_leaf_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
 			     uint64_t size)
 {
@@ -1733,6 +1781,80 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 	if (gl2_dt_collect_leaf_mmio(pt, fdt) != 0)
 		return -1;
+
+	/*
+	 * Collect populated GPU UAT reserved-memory address ranges referenced by
+	 * enabled apple,agx-* nodes so GPU_UAT_REGISTER is claim-only after seal.
+	 */
+	for (int node = fdt_next_node(fdt, -1, NULL);
+	     node >= 0;
+	     node = fdt_next_node(fdt, node, NULL)) {
+		int clen = 0;
+		const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+		bool is_agx = false;
+
+		if (!compat || clen <= 0)
+			continue;
+		for (int off = 0; off < clen; ) {
+			const char *s = compat + off;
+			size_t slen = strnlen(s, (size_t)(clen - off));
+
+			if (gl2_dt_starts_with(s, "apple,agx-")) {
+				is_agx = true;
+				break;
+			}
+			off += (int)slen + 1;
+		}
+		if (!is_agx)
+			continue;
+		const char *status = fdt_getprop(fdt, node, "status", NULL);
+
+		if (status && strcmp(status, "okay") != 0 && strcmp(status, "ok") != 0)
+			continue;
+
+		int mlen = 0;
+		const fdt32_t *mregs = fdt_getprop(fdt, node, "memory-region", &mlen);
+
+		if (!mregs || mlen <= 0 || (mlen & 3) != 0)
+			continue;
+		int nph = mlen / 4;
+		static const struct {
+			const char *name;
+			uint8_t role;
+		} uat_names[] = {
+			{ "ttbs", GL2_PT_UAT_ROLE_TTBAT },
+			{ "pagetables", GL2_PT_UAT_ROLE_FW_ROOT },
+			{ "l2-pagetables", GL2_PT_UAT_ROLE_RES_TABLE },
+			{ "shared-l2", GL2_PT_UAT_ROLE_RES_TABLE },
+			{ "pagetables-l2", GL2_PT_UAT_ROLE_RES_TABLE },
+		};
+
+		for (size_t k = 0; k < sizeof(uat_names) / sizeof(uat_names[0]); k++) {
+			int idx = gl2_dt_find_string_idx(fdt, node, "memory-region-names",
+							 uat_names[k].name);
+			uint64_t rpa = 0, rsz = 0;
+
+			if (idx < 0 || idx >= nph)
+				continue;
+			int tgt = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(mregs[idx]));
+
+			if (tgt < 0)
+				continue;
+			const char *tstat = fdt_getprop(fdt, tgt, "status", NULL);
+
+			if (tstat && strcmp(tstat, "okay") != 0 && strcmp(tstat, "ok") != 0)
+				continue;
+			if (!gl2_dt_read_reg0(fdt, tgt, &rpa, &rsz) || rsz == 0ULL)
+				continue;
+			if (rpa < pt->boot.ram_base ||
+			    (rpa - pt->boot.ram_base) >= pt->boot.ram_size ||
+			    (rpa & GL2_PT_PAGE_MASK) != 0ULL ||
+			    (rsz & GL2_PT_PAGE_MASK) != 0ULL)
+				continue;
+			if (gl2_pt_dma_uat_inventory_add(pt, rpa, rsz, uat_names[k].role) != 0)
+				return -1;
+		}
+	}
 
 	pt->dma.inventory_sealed = 1U;
 	if (total_out)

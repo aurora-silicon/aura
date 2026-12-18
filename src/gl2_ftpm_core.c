@@ -1840,6 +1840,11 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 	case GL2_PT_OP_NVMMU_SET_TCB:
 	case GL2_PT_OP_NVMMU_INVAL_TCB:
 	case GL2_PT_OP_NVMMU_RESET_CTRL:
+	case GL2_PT_OP_GPU_UAT_REGISTER:
+	case GL2_PT_OP_GPU_UAT_SET_TTB:
+	case GL2_PT_OP_GPU_UAT_WRITE_ENTRY:
+	case GL2_PT_OP_GPU_UAT_WRITE_RANGE:
+	case GL2_PT_OP_GPU_UAT_TLBI:
 		if (pt->mode == GL2_PT_MODE_REGS) {
 			res.rc = GL2_PT_ERR_OPNOTSUPP;
 			break;
@@ -1949,6 +1954,37 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				res.rc = GL2_PT_ERR_INVAL;
 			else
 				res.rc = gl2_pt_dma_nvmmu_reset_ctrl(pt, cpu_id, arg0, arg1);
+			break;
+		case GL2_PT_OP_GPU_UAT_REGISTER:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_uat_register(pt, cpu_id,
+								 arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_GPU_UAT_SET_TTB:
+			res.rc = gl2_pt_dma_uat_set_ttb(pt, cpu_id,
+							arg0, arg1, arg2, arg3, arg4);
+			break;
+		case GL2_PT_OP_GPU_UAT_WRITE_ENTRY:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_uat_write_entry(pt, cpu_id,
+								    arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_GPU_UAT_WRITE_RANGE:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_uat_write_range(pt, cpu_id,
+								    arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_GPU_UAT_TLBI:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_uat_tlbi(pt, cpu_id, arg0, arg1, arg2);
 			break;
 		}
 		break;
