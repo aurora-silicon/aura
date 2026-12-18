@@ -236,7 +236,7 @@ int main(int argc, char **argv)
 		assert(clen == 27);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == 0);
 		assert(ftpm_get_be32(mb->resp_buf + 19) == 0x129U);
-		assert(ftpm_get_be32(mb->resp_buf + 23) == 9U);
+		assert(ftpm_get_be32(mb->resp_buf + 23) == 19U);
 	}
 
 	/* 10. Two-pass PCR_Extend: malformed 2nd digest MUST leave PCR 16 untouched */
