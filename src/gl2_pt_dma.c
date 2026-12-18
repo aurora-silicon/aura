@@ -2749,6 +2749,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 				    ((r->state & GL2_DMA_MMIO_S_DEFER_USB) != 0U);
 
 		if (!(r->state & GL2_DMA_MMIO_S_BOOT_INV) ||
+		    (r->state & GL2_DMA_MMIO_S_RO_ONLY) ||
 		    ((r->state & GL2_DMA_MMIO_S_UNMEDIATED) && !is_defer_usb))
 			continue;
 		if (is_defer_usb) {
@@ -3083,7 +3084,7 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 		if (!(r->state & GL2_DMA_MMIO_S_BOOT_INV))
 			continue;
 		if (r->pa_base == pa_base && r->size == size && r->kind == kind) {
-			if (r->state & GL2_DMA_MMIO_S_UNMEDIATED) {
+			if (r->state & (GL2_DMA_MMIO_S_UNMEDIATED | GL2_DMA_MMIO_S_RO_ONLY)) {
 				gl2_dma_lock_release(pt);
 				gl2_dma_reg_lock_release(pt);
 				return GL2_PT_ERR_OPNOTSUPP;

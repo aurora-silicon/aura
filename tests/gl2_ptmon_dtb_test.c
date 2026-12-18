@@ -356,6 +356,8 @@ static const char *reason_name(uint8_t reason)
 		return "fault";
 	case GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM:
 		return "hw-locked-claim";
+	case GL2_DMA_INV_REASON_RO_SEALED:
+		return "ro-sealed";
 	default:
 		return "unknown";
 	}
@@ -569,11 +571,11 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			0x402f00000ULL, 0x402f80000ULL, 0x40af00000ULL, 0x40af80000ULL,
 		};
 
-		/* Pre-ADOPT: 16 mediated / 24 unmediated; deferred USB windows are NOT RO. */
-		assert(inv_total == 40U && inv_total - inv_unmed == 16U && inv_unmed == 24U);
+		/* Pre-ADOPT: 16 mediated + 6 ro-sealed / 18 unmediated; deferred USB ranges are NOT RO. */
+		assert(inv_total == 40U && inv_total - inv_unmed == 22U && inv_unmed == 18U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(!gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
-		/* Run ADOPT: all 4 deferred USB DARTs promote -> 20 mediated / 20 unmediated. */
+		/* Run ADOPT: all 4 deferred USB DARTs promote -> 26 protected (20 mediated + 6 ro-sealed) / 14 unmediated. */
 		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
 		size_t post_unmed = 0U;
 
@@ -581,7 +583,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)
 				post_unmed++;
 		}
-		assert(post_unmed == 20U && inv_total - post_unmed == 20U);
+		assert(post_unmed == 14U && inv_total - post_unmed == 26U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
 		inv_unmed = post_unmed;
@@ -712,15 +714,21 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 	if (mode == SIM_OFF_J713) {
 		assert(sctx.expected_quiesced_cnt == 7U);
 		assert(sctx.forced_cnt == 1U);
-		assert(inv_total == 40U && inv_total - inv_unmed == 20U && inv_unmed == 20U);
+		assert(inv_total == 40U && inv_total - inv_unmed == 26U && inv_unmed == 14U);
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
 			       (mode == SIM_LIVE) ? "sim-live" : "sim-off-j713";
 
-	printf("%s: %s [%s]: inv=%zu (med=%zu unmed=%zu tun=%u leaf=%u pd=%u) | enabled claims: dart_ok=%zu dart_unmed=%zu sart_ok=%zu small=%zu | failures=%d\n",
+	size_t inv_ro = 0U;
+
+	for (uint32_t i = 0; i < pt->dma.mmio_count && i < GL2_PT_MAX_DMA_MMIO; i++) {
+		if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_RO_ONLY)
+			inv_ro++;
+	}
+	printf("%s: %s [%s]: inv=%zu (med=%zu ro_sealed=%zu unmed=%zu tun=%u leaf=%u pd=%u) | enabled claims: dart_ok=%zu dart_unmed=%zu sart_ok=%zu small=%zu | failures=%d\n",
 	       failures ? "FAIL" : "PASS", path, mode_str,
-	       inv_total, inv_total - inv_unmed, inv_unmed, pt->dma.tunable_count,
+	       inv_total, inv_total - inv_unmed - inv_ro, inv_ro, inv_unmed, pt->dma.tunable_count,
 	       pt->dma.leaf_mmio_count, pt->dma.pd_psreg_count,
 	       claimed_ok, claimed_unmed, sart_ok, skipped_small, failures);
 	if (mode == SIM_CLEAN) {
@@ -793,7 +801,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		if (is_j313)
 			assert(inv_total == 33U && inv_total - inv_unmed == 28U && inv_unmed == 5U);
 		if (is_j713)
-			assert(inv_total == 40U && inv_total - inv_unmed == 21U && inv_unmed == 19U);
+			assert(inv_total == 40U && inv_total - inv_unmed == 27U && inv_unmed == 13U);
 		if (is_j716c) {
 			static const uint64_t j716c_dis_nopd[] = {
 				0x412000000ULL, 0x410000000ULL,
@@ -1045,6 +1053,20 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 				path, got_leaf_pd_cnt, exp_leaf_pd_cnt);
 			failures++;
 		}
+		if (is_j313 || is_j713 || is_j716c) {
+			size_t got_ro_cnt = 0U;
+			size_t exp_ro_cnt = is_j713 ? 6U : 0U;
+
+			for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+				if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_RO_ONLY)
+					got_ro_cnt++;
+			}
+			if (got_ro_cnt != exp_ro_cnt) {
+				fprintf(stderr, "FAIL: %s: RO-SEALED count %zu != expected %zu\n",
+					path, got_ro_cnt, exp_ro_cnt);
+				failures++;
+			}
+		}
 	}
 	if (dump_list) {
 		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
@@ -1055,7 +1077,8 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			printf("  [%02u] %-4s 0x%010lx+0x%-6x %-10s %-16s(%u) %-8s %s\n",
 			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
 			       (unsigned long)r->pa_base, r->size,
-			       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" : "mediated",
+			       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
+			       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
 			       reason_name(r->reason), (unsigned int)r->reason,
 			       okay ? "okay" : "disabled", nname);
 		}

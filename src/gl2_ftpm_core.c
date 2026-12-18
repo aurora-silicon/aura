@@ -58,7 +58,8 @@ _Static_assert(GL2_DMA_INV_KIND_NONE == GL2_PT_DMA_MMIO_KIND_NONE &&
 	       GL2_DMA_INV_S_PROBED == GL2_DMA_MMIO_S_PROBED &&
 	       GL2_DMA_INV_S_DEFER_USB == GL2_DMA_MMIO_S_DEFER_USB &&
 	       GL2_DMA_INV_S_ADOPTED == GL2_DMA_MMIO_S_ADOPTED &&
-	       GL2_DMA_INV_S_FAULTED == GL2_DMA_MMIO_S_FAULTED,
+	       GL2_DMA_INV_S_FAULTED == GL2_DMA_MMIO_S_FAULTED &&
+	       GL2_DMA_INV_S_RO_ONLY == GL2_DMA_MMIO_S_RO_ONLY,
 	       "gl2_pt_dma_inv_view ABI constants mismatch internal DMA constants");
 _Static_assert(GL2_PT_DMA_INV_RO_OFF + sizeof(struct gl2_pt_dma_inv_view) <= GL2_PT_DMA_LEAF_RO_OFF &&
 	       GL2_PT_DMA_LEAF_RO_OFF + sizeof(struct gl2_pt_dma_leaf_view) <= GL2_FTPM_RO_SIZE &&

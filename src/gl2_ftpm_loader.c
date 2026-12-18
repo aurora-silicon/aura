@@ -801,6 +801,8 @@ static const char *gl2_pt_dma_reason_name(uint8_t reason)
 		return "fault";
 	case GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM:
 		return "hw-locked-claim";
+	case GL2_DMA_INV_REASON_RO_SEALED:
+		return "ro-sealed";
 	default:
 		return "unknown";
 	}
@@ -947,7 +949,8 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u pflags=0x%x%s\n",
 		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" : "dart",
 		       (unsigned long)r->pa_base, r->size,
-		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" : "mediated",
+		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
+		       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
 		       gl2_pt_dma_reason_name(r->reason), (unsigned int)r->reason,
 		       (unsigned int)r->tun_count, (unsigned int)pflags, ps_buf);
 	}
@@ -1594,8 +1597,14 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			gl2_pt_loader_record_dt_error(fdt, fdt_bufsize, "dma-inventory-failed");
 			goto fail;
 		}
-		printf("GL2-PTMon: DMA inventory %zu windows (%zu mediated, %zu unmediated, %u tunables%s, %u leaf_mmio, %u pd_psregs)\n",
-		       inv_total, inv_total - inv_unmed, inv_unmed,
+		size_t inv_ro = 0;
+
+		for (uint32_t i = 0; i < pt->dma.mmio_count && i < GL2_PT_MAX_DMA_MMIO; i++) {
+			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_RO_ONLY)
+				inv_ro++;
+		}
+		printf("GL2-PTMon: DMA inventory %zu address ranges (%zu mediated, %zu read-only sealed, %zu unmediated, %u tunables%s, %u leaf_mmio, %u pd_psregs)\n",
+		       inv_total, inv_total - inv_unmed - inv_ro, inv_ro, inv_unmed,
 		       pt->dma.tunable_count,
 		       pt->dma.tunable_overflow ? ", OVERFLOW" : "",
 		       pt->dma.leaf_mmio_count, pt->dma.pd_psreg_count);
