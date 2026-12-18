@@ -11013,7 +11013,7 @@ static __attribute__((noinline)) void test_dma_deferred_usb_and_sart_v3_policy(v
 		/* ADOPT must ALWAYS succeed regardless of USB downgrade */
 		assert(gl2_pt_dma_adopt_finalize(&env->pt) == GL2_PT_OK);
 		assert(!(env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_DEFER_USB));
-		assert((env->pt.dma.mmio_probe_flags[0] & GL2_DMA_PROBE_F_REPROBE_RAN) != 0U);
+		assert((env->pt.dma.mmio_probe_flags[0] & GL2_DMA_PROBE_F_ADOPT_RAN) != 0U);
 
 		if (tc == 0) {
 			/* Promoted active USB DART: quiesced, RO protected, leaf merged */
@@ -11021,12 +11021,12 @@ static __attribute__((noinline)) void test_dma_deferred_usb_and_sart_v3_policy(v
 			assert(env->pt.dma.mmio[0].reason == GL2_DMA_INV_REASON_MEDIATED_QUIESCED);
 			assert(mctx.sid0_tcr[0] == 0U && mctx.sid0_ttbr[0] == 0U);
 			assert((env->pt.dma.mmio_probe_flags[0] &
-				(GL2_DMA_PROBE_F_REPROBE_PROMOTED |
-				 GL2_DMA_PROBE_F_REPROBE_SAW_TCR |
-				 GL2_DMA_PROBE_F_REPROBE_SAW_TTBR)) ==
-			       (GL2_DMA_PROBE_F_REPROBE_PROMOTED |
-				GL2_DMA_PROBE_F_REPROBE_SAW_TCR |
-				GL2_DMA_PROBE_F_REPROBE_SAW_TTBR));
+				(GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				 GL2_DMA_PROBE_F_ADOPT_SAW_TCR |
+				 GL2_DMA_PROBE_F_ADOPT_SAW_TTBR)) ==
+			       (GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				GL2_DMA_PROBE_F_ADOPT_SAW_TCR |
+				GL2_DMA_PROBE_F_ADOPT_SAW_TTBR));
 			assert(gl2_pt_dma_mmio_overlaps(&env->pt, pa_d0, 0x4000ULL));
 			assert(env->pt.dma.leaf_mmio_count == 1U &&
 			       env->pt.dma.leaf_mmio[0].pa_base == pa_leaf);
@@ -11035,10 +11035,10 @@ static __attribute__((noinline)) void test_dma_deferred_usb_and_sart_v3_policy(v
 			assert(!(env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_UNMEDIATED));
 			assert(env->pt.dma.mmio[0].reason == GL2_DMA_INV_REASON_MEDIATED);
 			assert((env->pt.dma.mmio_probe_flags[0] &
-				(GL2_DMA_PROBE_F_REPROBE_PROMOTED |
-				 GL2_DMA_PROBE_F_REPROBE_POWERED)) ==
-			       (GL2_DMA_PROBE_F_REPROBE_PROMOTED |
-				GL2_DMA_PROBE_F_REPROBE_POWERED));
+				(GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				 GL2_DMA_PROBE_F_ADOPT_GATED)) ==
+			       (GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				GL2_DMA_PROBE_F_ADOPT_GATED));
 			assert(env->pt.dma.leaf_mmio_count == 1U);
 		} else {
 			/* Downgraded: stays unmediated, leaf NOT merged */
@@ -11046,7 +11046,7 @@ static __attribute__((noinline)) void test_dma_deferred_usb_and_sart_v3_policy(v
 			assert(!gl2_pt_dma_mmio_overlaps(&env->pt, pa_d0, 0x4000ULL));
 			assert(env->pt.dma.leaf_mmio_count == 0U);
 			assert(!(env->pt.dma.mmio_probe_flags[0] &
-				 GL2_DMA_PROBE_F_REPROBE_PROMOTED));
+				 GL2_DMA_PROBE_F_ADOPT_PROMOTED));
 			if (tc == 1)
 				assert(env->pt.dma.mmio[0].reason ==
 				       GL2_DMA_INV_REASON_UNMED_LIVE_USB);

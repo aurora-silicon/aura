@@ -735,12 +735,12 @@ struct gl2_pt_crash_record {
 
 #define GL2_DMA_PROBE_F_DID_POWER	(_GL2_PT_U(1) << 0) /* Powered on PD(s) at install probe */
 #define GL2_DMA_PROBE_F_DEFERRED	(_GL2_PT_U(1) << 1) /* USB DART deferred at install */
-#define GL2_DMA_PROBE_F_REPROBE_RAN	(_GL2_PT_U(1) << 2) /* ADOPT evaluated the deferred DART */
-#define GL2_DMA_PROBE_F_REPROBE_PROMOTED (_GL2_PT_U(1) << 3) /* Promoted to mediated at ADOPT */
-#define GL2_DMA_PROBE_F_REPROBE_POWERED	(_GL2_PT_U(1) << 4) /* Promoted while power-gated, untouched */
+#define GL2_DMA_PROBE_F_ADOPT_RAN	(_GL2_PT_U(1) << 2) /* ADOPT evaluated the deferred DART */
+#define GL2_DMA_PROBE_F_ADOPT_PROMOTED	(_GL2_PT_U(1) << 3) /* Promoted to mediated at ADOPT */
+#define GL2_DMA_PROBE_F_ADOPT_GATED	(_GL2_PT_U(1) << 4) /* Promoted while power-gated, untouched */
 #define GL2_DMA_PROBE_F_USB_RETAINED	(_GL2_PT_U(1) << 5) /* usb_iodev_shutdown() kept controller(s) */
-#define GL2_DMA_PROBE_F_REPROBE_SAW_TCR	(_GL2_PT_U(1) << 6) /* ADOPT saw active TCR translate */
-#define GL2_DMA_PROBE_F_REPROBE_SAW_TTBR (_GL2_PT_U(1) << 7) /* ADOPT saw valid TTBR */
+#define GL2_DMA_PROBE_F_ADOPT_SAW_TCR	(_GL2_PT_U(1) << 6) /* ADOPT saw active TCR translate */
+#define GL2_DMA_PROBE_F_ADOPT_SAW_TTBR	(_GL2_PT_U(1) << 7) /* ADOPT saw valid TTBR */
 #define GL2_DMA_PRE_PS_NONE		_GL2_PT_U(0x0F)     /* No PDs recorded/probed (min>max sentinel) */
 
 struct gl2_pt_dma_inv_entry {
