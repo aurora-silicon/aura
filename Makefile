@@ -509,14 +509,15 @@ build/gl2_ftpm_entry.o: src/gl2_ftpm_entry.S src/gl2_ftpm_abi.h
 	$(QUIET)mkdir -p build
 	$(QUIET)$(AS) -c $(GL2_FTPM_CFLAGS) -o $@ $<
 
-build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_sso.h src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h
+build/gl2_ftpm_core.o: src/gl2_ftpm_core.c src/gl2_ftpm_sso.h src/gl2_ftpm_abi.h src/gl2_ftpm_sha256.h src/gl2_ftpm_p256.h src/gl2_ftpm_ak.h Makefile
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p build
-	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -o $@ $<
+	$(QUIET)$(CC) -c $(GL2_FTPM_CFLAGS) -fstack-usage -o $@ $<
 
-build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld
+build/gl2_ftpm_blob.elf: build/gl2_ftpm_entry.o build/gl2_ftpm_core.o src/gl2_ftpm.ld tools/gl2_ptmon_stack_check.py
 	$(QUIET)echo "  LD    $@"
 	$(QUIET)$(LD) -EL -maarch64elf -T src/gl2_ftpm.ld --no-undefined -o $@ build/gl2_ftpm_entry.o build/gl2_ftpm_core.o
+	$(QUIET)python3 tools/gl2_ptmon_stack_check.py --standalone --elf $@ --objdump $(OBJDUMP) --max-bytes $(GL2_PTMON_MAX_STACK) build/gl2_ftpm_core.su
 
 build/gl2_ftpm_blob.bin: build/gl2_ftpm_blob.elf
 	$(QUIET)echo "  BIN   $@"
