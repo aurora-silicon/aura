@@ -520,13 +520,18 @@ struct gl2_pt_dma_nvmmu_ctrl {
 	uint8_t active;
 	uint8_t num_tcbs;
 	uint8_t has_status;
-	uint8_t pad[3];
+	uint8_t coherent;
+	uint8_t pad[2];
 	uint64_t slots[GL2_PT_NVMMU_MAX_TAGS];
+	uint64_t slot_prp1[GL2_PT_NVMMU_MAX_TAGS];
+	uint64_t slot_prp2[GL2_PT_NVMMU_MAX_TAGS];
 };
 
 struct gl2_pt_dma_nvmmu_status_inv {
 	uint64_t nvmmu_pa;
 	uint64_t status_pa;
+	uint8_t coherent;
+	uint8_t pad[7];
 };
 
 struct gl2_pt_dma_defer_leaf {
@@ -577,6 +582,10 @@ struct gl2_pt_dma_state {
 	uint64_t pd_psregs[GL2_PT_MAX_DMA_PD_REGS];
 	uint8_t mmio_probe_flags[GL2_PT_MAX_DMA_MMIO];
 	uint16_t mmio_version[GL2_PT_MAX_DMA_MMIO]; /* T8110 PARAMS3[15:0]; 0 = unknown */
+	/* Scratch rollback arrays for single-CPU gl2_pt_dma_adopt_finalize_ex(). */
+	uint16_t adopt_orig_state[GL2_PT_MAX_DMA_MMIO];
+	uint8_t adopt_orig_reason[GL2_PT_MAX_DMA_MMIO];
+	uint8_t adopt_orig_pflags[GL2_PT_MAX_DMA_MMIO];
 	struct gl2_pt_dma_nvmmu_status_inv nvmmu_inv_status[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_nvmmu_ctrl nvmmu[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_uat_state {
@@ -589,14 +598,24 @@ struct gl2_pt_dma_state {
 		uint64_t inv_base[GL2_PT_UAT_MAX_REGIONS];
 		uint32_t inv_size[GL2_PT_UAT_MAX_REGIONS];
 		uint8_t inv_role[GL2_PT_UAT_MAX_REGIONS];
+		uint8_t inv_sec_root[GL2_PT_UAT_MAX_REGIONS];
+		uint64_t pinned_l3[GL2_PT_UAT_MAX_REGIONS];
+		/* Scratch bitmaps for gl2_dma_uat_scan_fw_tables_locked (under dma.lock). */
+		uint64_t scan_walked_l2[GL2_PT_UAT_MAX_REGIONS];
+		uint64_t scan_walked_l3[GL2_PT_UAT_MAX_REGIONS];
+		uint64_t scan_seen_l2[GL2_PT_UAT_MAX_REGIONS];
+		uint64_t scan_seen_l3[GL2_PT_UAT_MAX_REGIONS];
+		uint64_t scan_newly_pinned[GL2_PT_UAT_MAX_REGIONS];
+		struct gl2_pt_dma_leaf_mmio mmio[GL2_PT_MAX_DMA_UAT_MMIO];
+		uint32_t mmio_count;
+		uint32_t tlbi_pin_count;
 		uint8_t inv_count;
+		uint8_t inv_oas_bits;
 		uint8_t res_count;
-		uint8_t res_pinned_mask;
+		uint8_t adopted;
 		uint8_t active;
 		uint8_t clean_poc;
-		uint8_t pad[3];
-		uint32_t tlbi_pin_count;
-		uint32_t pad2;
+		uint8_t pad[2];
 		/* Bit 63 = valid pin, [29:0] = pinned root PFN */
 		uint64_t ttbat_pins[GL2_PT_UAT_MAX_CTX][2];
 		/* Bit 31 = is_aux (root aux_cnt), [29:0] = PFN */

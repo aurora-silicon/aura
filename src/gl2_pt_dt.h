@@ -105,14 +105,20 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
  */
 int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
 				uint64_t status_pa);
+int gl2_pt_dma_nvmmu_set_coherent(struct gl2_pt_state *pt, uint64_t nvmmu_pa);
 
 /*
  * Record one bootloader-reserved GPU UAT address range (TTBAT, FW_ROOT, or
- * RES_TABLE) prior to ADOPT and sealing. GPU_UAT_REGISTER is claim-only
- * against this list once pt->dma.inventory_sealed is set.
+ * RES_TABLE), optional secondary L1 root page index, hardware OAS width, or
+ * allowed GPU MMIO address range prior to ADOPT and sealing.
  */
+int gl2_pt_dma_uat_inventory_add_ex(struct gl2_pt_state *pt, uint64_t pa_base,
+				    uint64_t size, uint8_t role, uint8_t sec_root);
 int gl2_pt_dma_uat_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 				 uint64_t size, uint8_t role);
+int gl2_pt_dma_uat_set_oas(struct gl2_pt_state *pt, uint8_t oas_bits);
+int gl2_pt_dma_uat_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
+			    uint64_t size);
 
 /*
  * Add one 16 KiB-aligned non-RAM MMIO window to the sealed DART leaf allowlist

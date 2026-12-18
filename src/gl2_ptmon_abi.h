@@ -327,6 +327,7 @@
 #define GL2_DMA_ADOPT_ERR_MON_MAP	_GL2_PT_U(6) /* mon_ttbr0 MMIO map failed */
 #define GL2_DMA_ADOPT_ERR_DART_LIVE	_GL2_PT_U(7) /* DART locked/stuck/overflow at ADOPT */
 #define GL2_DMA_ADOPT_ERR_SART_SNAP	_GL2_PT_U(8) /* SART boot-entry snapshot/pin failed */
+#define GL2_DMA_ADOPT_ERR_UAT_ADOPT	_GL2_PT_U(9) /* GPU UAT reserved-table adopt/scan failed */
 
 /* GL2_PT_OP_WRITE_RANGE modes (x5[15:8]) and accumulated return bits (x1) */
 #define GL2_PT_RANGE_SET		_GL2_PT_U(0) /* Write first_pte + i * pa_stride */
@@ -527,6 +528,7 @@
 #define GL2_PT_NVMMU_MAX_PRPS		_GL2_PT_U(2046) /* Fits in one 16 KiB shadow PRP page */
 #define GL2_PT_UAT_MAX_CTX		_GL2_PT_U(64)
 #define GL2_PT_UAT_MAX_REGIONS		_GL2_PT_U(4)
+#define GL2_PT_MAX_DMA_UAT_MMIO		_GL2_PT_U(32)
 #define GL2_PT_UAT_MAX_TLBI_PINS	_GL2_PT_U(256)
 
 /* GL2_PT_OP_RETYPE(GL2_PT_FRAME_GPU_UAT_PT) flags (x4) */
