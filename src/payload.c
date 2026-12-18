@@ -335,7 +335,7 @@ static const char *const config_names[] = {
     "tso=",       "aura.config-lost=", "m1n1.config-lost=",
     "hib=",       "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
-    "winmu=",     "winsleep=",
+    "winmu=",     "winsleep=",         "winhib=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -448,6 +448,9 @@ static bool check_var(u8 **p, size_t size)
     } else if (IS_VAR("winsleep=")) {
         /* winsleep=1 offers Windows Modern Standby (hv_windows_set_s0ix()); anything else, off. */
         hv_windows_set_s0ix(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
+    } else if (IS_VAR("winhib=")) {
+        /* winhib=1 prepares a Windows hibernation (S4) boot (hv_windows_set_hib()); else off. */
+        hv_windows_set_hib(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
 #endif
 #endif
 #ifdef SPTM_VIRT_ESP

@@ -1484,12 +1484,21 @@ bool nvme_guest_controller_shutdown(void)
     int adt_path[8];
     u64 base = 0, size = 0;
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
+    /*
+     * M1-M3 keep the NVMe registers in reg[3]; the split secure BAR (T8142) moves them to
+     * reg[9], as nvme_init() reads them.  T8152's secure register layout is not handled.
+     */
+    u32 secure_len = 0;
+    bool split = node >= 0 && adt_getprop(adt, node, "nvme-secure-bar", &secure_len);
 
-    if (node < 0 || adt_get_property(adt, node, "nvme-secure-bar") ||
-        adt_get_property(adt, node, "nvme-secure-reg-layout") ||
-        adt_get_reg(adt, adt_path, "reg", 3, &base, &size) < 0 || !base ||
+    if (split && (secure_len || !adt_is_compatible(adt, node, "iop,ascwrap-v6"))) {
+        printf("nvme: guest controller shutdown: invalid split secure BAR descriptor\n");
+        return false;
+    }
+    if (node < 0 || adt_get_property(adt, node, "nvme-secure-reg-layout") ||
+        adt_get_reg(adt, adt_path, "reg", split ? 9 : 3, &base, &size) < 0 || !base ||
         size < NVME_CSTS + sizeof(u32)) {
-        printf("nvme: guest controller shutdown: no M1-M3 ANS NVMe window in the ADT\n");
+        printf("nvme: guest controller shutdown: no ANS NVMe register window in the ADT\n");
         return false;
     }
     int powered = pmgr_adt_is_powered("/arm-io/ans");
