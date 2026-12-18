@@ -22,6 +22,7 @@
 #include "gl2_pt_core.h"
 
 #ifndef GL2_PT_LOADER
+#include "gl2_pt_dma.h"
 
 #include "gl2_pt_insn_scan.h"
 
@@ -1386,6 +1387,13 @@ static int gl2_pt_validate_and_acquire_leaf_gran(struct gl2_pt_state *pt,
 		}
 		return GL2_PT_ERR_ACCES;
 	}
+	if (perm.writable && gl2_pt_dma_mmio_overlaps(pt, pa, size)) {
+		if (fail_out) {
+			fail_out->reason = GL2_PT_ADOPT_REASON_LEAF_FRAME;
+			fail_out->frame_pa = pa;
+		}
+		return GL2_PT_ERR_ACCES;
+	}
 
 	return GL2_PT_OK;
 }
@@ -1588,7 +1596,8 @@ static int gl2_pt_s2_validate_and_acquire_leaf(struct gl2_pt_state *pt,
 		return GL2_PT_ERR_INVAL;
 	if (gl2_pt_ranges_overlap(pa, size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
 	    gl2_pt_ranges_overlap(pa, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
-	    gl2_pt_ranges_overlap(pa, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+	    gl2_pt_ranges_overlap(pa, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size) ||
+	    gl2_pt_dma_mmio_overlaps(pt, pa, size))
 		return GL2_PT_ERR_ACCES;
 
 	return GL2_PT_OK;
@@ -2608,6 +2617,7 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_WRITE_RANGE |
 		       GL2_PT_FEAT_AT_EXEC | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC |
+		       GL2_PT_FEAT_DMA_DART | GL2_PT_FEAT_DMA_SART |
 		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG |
 		       GL2_PT_FEAT_GUEST_VBAR;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
@@ -2705,11 +2715,23 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 	case GL2_PT_CAP_CRASH_RO_SIZE:
 		val = (uint64_t)sizeof(struct gl2_pt_crash_record);
 		break;
+	case GL2_PT_CAP_MAX_DMA_MMIO:
+		val = GL2_PT_MAX_DMA_MMIO;
+		break;
+	case GL2_PT_CAP_DMA_MMIO_COUNT:
+		val = __atomic_load_n(&pt->dma.mmio_count, __ATOMIC_ACQUIRE);
+		break;
+	case GL2_PT_CAP_MAX_DMA_TTBR_PINS:
+		val = GL2_PT_MAX_DMA_TTBR_PINS;
+		break;
 	case GL2_PT_CAP_MAX_PATCH_WORDS:
 		val = GL2_PT_MAX_PATCH_WORDS;
 		break;
 	case GL2_PT_CAP_GUEST_VBAR_SLOTS:
 		val = GL2_PT_MAX_GUEST_VBAR_SLOTS;
+		break;
+	case GL2_PT_CAP_MAX_DMA_TLBI_PINS:
+		val = GL2_PT_MAX_DMA_TLBI_PINS;
 		break;
 	default:
 		return GL2_PT_ERR_INVAL;
@@ -3345,6 +3367,8 @@ int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
 
+	if (new_type == GL2_PT_FRAME_DART_PT)
+		return gl2_pt_dma_retype_to_dart_pt(pt, cpu_id, page_pa, pt_level, pt_flags);
 	if (gl2_fr_is_dma_reserved_type((uint32_t)new_type))
 		return GL2_PT_ERR_NOSYS;
 	if (new_type == GL2_PT_FRAME_USER_4K_PT)
@@ -3442,6 +3466,9 @@ int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 		/* Only USER_4K_PT accepts a non-16 KiB-aligned sub-table address */
 		if (ptype != GL2_PT_FRAME_USER_4K_PT && (page_pa & GL2_PT_PAGE_MASK) != 0)
 			return GL2_PT_ERR_INVAL;
+
+		if (ptype == GL2_PT_FRAME_DART_PT)
+			return gl2_pt_dma_retype_from_dart_pt(pt, cpu_id, page_pa);
 
 		if (ptype == GL2_PT_FRAME_KERNEL_EXEC) {
 			uint64_t cur = gl2_pt_lock_type_frame(pt, pfn);
@@ -7137,6 +7164,7 @@ void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id)
 
 	if (__atomic_load_n(&pt->adopt_lock, __ATOMIC_RELAXED) == cpu_id + 1U)
 		gl2_pt_adopt_lock_release(pt);
+	gl2_pt_dma_abort_cleanup(pt, cpu_id);
 
 	/* Never allow a fault inside STAGE2_TLBI or AT_EXEC to leak TGE=0 or guest VBAR */
 	if (__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE) &&

@@ -15,6 +15,7 @@
 #include "gl2_ftpm_ak.h"
 #ifdef GL2_PTMON_BLOB
 #include "gl2_pt_core.h"
+#include "gl2_pt_dma.h"
 #include "gl2_pt_insn_scan.h"
 
 _Static_assert(GL2_PT_STATE_SUBOFF + sizeof(struct gl2_pt_state) <= GL2_FTPM_STATE_SIZE,
@@ -1721,6 +1722,81 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			res.rc = GL2_PT_ERR_INVAL;
 		else
 			res.rc = gl2_pt_patch_exec(pt, cpu_id, arg0, arg1, arg2, arg3, &res.val);
+		break;
+
+	case GL2_PT_OP_DART_REGISTER_MMIO:
+	case GL2_PT_OP_DART_WRITE_MMIO32:
+	case GL2_PT_OP_DART_WRITE_ENTRY:
+	case GL2_PT_OP_DART_CMPXCHG_ENTRY:
+	case GL2_PT_OP_DART_WRITE_RANGE:
+	case GL2_PT_OP_SART_REGISTER_MMIO:
+	case GL2_PT_OP_SART_WRITE_MMIO32:
+	case GL2_PT_OP_DMA_CHECK_PA:
+		if (pt->mode == GL2_PT_MODE_REGS) {
+			res.rc = GL2_PT_ERR_OPNOTSUPP;
+			break;
+		}
+		if (!ftpm_vhe_enabled()) {
+			res.rc = GL2_PT_ERR_PERM;
+			break;
+		}
+		if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_NOSYS;
+			break;
+		}
+		switch (op) {
+		case GL2_PT_OP_DART_REGISTER_MMIO:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_dart_register_mmio(pt, cpu_id,
+								       arg0, arg1, arg2);
+			break;
+		case GL2_PT_OP_DART_WRITE_MMIO32:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_dart_write_mmio32(pt, cpu_id,
+								      arg0, arg1, arg2);
+			break;
+		case GL2_PT_OP_DART_WRITE_ENTRY:
+			if (arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_dart_write_entry(pt, cpu_id,
+								     arg0, arg1, arg2, arg3);
+			break;
+		case GL2_PT_OP_DART_CMPXCHG_ENTRY:
+			res.rc = gl2_pt_dma_dart_cmpxchg_entry(pt, cpu_id,
+							       arg0, arg1, arg2, arg3,
+							       arg4, &res.val);
+			break;
+		case GL2_PT_OP_DART_WRITE_RANGE:
+			res.rc = gl2_pt_dma_dart_write_range(pt, cpu_id,
+							     arg0, arg1, arg2, arg3,
+							     arg4, &res.val);
+			break;
+		case GL2_PT_OP_SART_REGISTER_MMIO:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_sart_register_mmio(pt, cpu_id,
+								       arg0, arg1, arg2);
+			break;
+		case GL2_PT_OP_SART_WRITE_MMIO32:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_sart_write_mmio32(pt, cpu_id,
+								      arg0, arg1, arg2);
+			break;
+		case GL2_PT_OP_DMA_CHECK_PA:
+			if (arg3 != 0 || arg4 != 0)
+				res.rc = GL2_PT_ERR_INVAL;
+			else
+				res.rc = gl2_pt_dma_check_pa(pt, arg0, arg1, arg2);
+			break;
+		}
 		break;
 
 	case GL2_PT_OP_DEV_TLBI:

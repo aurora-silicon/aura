@@ -198,6 +198,7 @@
 #define GL2_FR_LEVEL_MASK		(0x3ULL << GL2_FR_LEVEL_SHIFT)
 #define GL2_FR_ROOT_KIND_BIT		(1ULL << 8)
 #define GL2_FR_64K_TAIL			(1ULL << 8)
+#define GL2_FR_DART2			(1ULL << 8)
 #define GL2_FR_IS_ROOT_BIT		(1ULL << 9)
 #define GL2_FR_FROZEN			(1ULL << 10)
 #define GL2_FR_REF_SHIFT		11U
@@ -335,6 +336,11 @@ static inline bool gl2_fr_is_pt_type(uint32_t type)
 	       type == GL2_PT_FRAME_USER_4K_PT || type == GL2_PT_FRAME_USER_64K_PT;
 }
 
+static inline bool gl2_fr_is_dart2(uint64_t fr)
+{
+	return (fr & GL2_FR_DART2) != 0;
+}
+
 static inline bool gl2_fr_is_dma_reserved_type(uint32_t type)
 {
 	return type == GL2_PT_FRAME_DART_PT ||
@@ -349,12 +355,14 @@ static inline uint64_t gl2_fr_make(uint32_t type, uint32_t level, uint32_t root_
 	uint64_t v = ((uint64_t)type & GL2_FR_TYPE_MASK) << GL2_FR_TYPE_SHIFT;
 
 	if (type == GL2_PT_FRAME_PT || type == GL2_PT_FRAME_S2_PT ||
-	    type == GL2_PT_FRAME_USER_64K_PT) {
+	    type == GL2_PT_FRAME_USER_64K_PT || type == GL2_PT_FRAME_DART_PT) {
 		v |= ((uint64_t)level & 0x3ULL) << GL2_FR_LEVEL_SHIFT;
 		if (type == GL2_PT_FRAME_PT && root_kind == GL2_PT_ROOT_KERNEL)
 			v |= GL2_FR_ROOT_KIND_BIT;
 		if (type == GL2_PT_FRAME_USER_64K_PT && root_kind != 0)
 			v |= GL2_FR_64K_TAIL;
+		if (type == GL2_PT_FRAME_DART_PT && root_kind != 0)
+			v |= GL2_FR_DART2;
 		if (is_root)
 			v |= GL2_FR_IS_ROOT_BIT;
 		v |= ((uint64_t)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT;
@@ -403,8 +411,47 @@ struct gl2_pt_host_ops {
 	void (*s2_tlbi_vtcr)(uint64_t vtcr, void *opaque);
 	uint64_t (*at_exec)(const struct gl2_pt_at_req *req, void *opaque);
 	void (*sync_icache)(const void *addr, size_t len, void *opaque);
+	int (*mmio_va_to_pa)(uint64_t mmio_va, uint64_t *pa_out,
+			     uint64_t *pte_out, void *opaque);
+	uint32_t (*mmio_read32)(uint64_t mmio_va, uint64_t pa, void *opaque);
+	void (*mmio_write32)(uint64_t mmio_va, uint64_t pa, uint32_t val, void *opaque);
 };
 #endif
+
+/* DMA MMIO mediation registry and active DART TTBR root pin tracker */
+#define GL2_PT_DMA_MMIO_KIND_NONE	0U
+#define GL2_PT_DMA_MMIO_KIND_DART	1U
+#define GL2_PT_DMA_MMIO_KIND_SART	2U
+
+struct gl2_pt_dma_mmio_range {
+	uint64_t pa_base;
+	uint64_t stream_select; /* Last T8020/T6000/USB4 STREAM_SELECT bitmap */
+	uint32_t size;
+	uint16_t kind;
+	uint16_t flags;
+};
+
+/*
+ * Deferred DART IOTLB pin release record: keeps a DMA-derived refcount
+ * (ORDINARY leaf, child DART_PT link, or root TTBR aux_cnt) pinned until
+ * every active TTBR slot in need_pins[4] completes a verified DART TLB flush.
+ */
+struct gl2_pt_dma_tlbi_pin {
+	uint32_t pfn_and_kind; /* [29:0]=pfn, bit 30=is_dart_pt, bit 31=is_aux */
+	uint32_t pad;
+	uint64_t need_pins[4]; /* 256-bit mask matching ttbr_pins[0..255] */
+};
+
+struct gl2_pt_dma_state {
+	uint32_t lock;
+	uint32_t mmio_count;
+	uint32_t ttbr_pin_count;
+	uint32_t tlbi_pin_count;
+	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];
+	/* Packed TTBR pin: [63:32]=root_pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
+	uint64_t ttbr_pins[GL2_PT_MAX_DMA_TTBR_PINS];
+	struct gl2_pt_dma_tlbi_pin tlbi_pins[GL2_PT_MAX_DMA_TLBI_PINS];
+};
 
 struct gl2_pt_frozen_slot {
 	uint64_t table_pa;
@@ -504,6 +551,7 @@ struct gl2_pt_state {
 	void *host_opaque;
 #endif
 	struct gl2_pt_cpu_state cpus[GL2_PT_MAX_CPUS];
+	struct gl2_pt_dma_state dma;
 };
 
 _Static_assert(offsetof(struct gl2_pt_state, mon_ttbr0) == GL2_PT_OFF_MON_TTBR0,
