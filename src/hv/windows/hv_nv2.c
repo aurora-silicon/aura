@@ -444,8 +444,8 @@ void hv_nv2_cpu_arm(void)
 
     u64 hcr;
     if (has_hw_nv2) {
-        hcr = (mrs(HCR_EL2) & ~(HCR_TGE | HCR_TTLB)) |
-              HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID3;
+        hcr = (mrs(HCR_EL2) & ~(HCR_TGE | HCR_TTLB)) | HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT |
+              HCR_TID3 | HCR_TWI;
     } else {
         /*
          * Software Virtual-EL2 (non-FEAT_NV2 ARMv8.4): do not set RES0 NV bits.
@@ -494,6 +494,8 @@ bool hv_nv2_cpu_disarm(void)
 
     u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID2 | HCR_TTLB |
                                HCR_VF | HCR_IMO);
+    if (cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_wfe_trap)
+        hcr &= ~HCR_TWI;
     hv_write_hcr(hcr);
     if (hv_nv2_has_hw_nv2()) {
         msr(NV2_VNCR_EL2, 0);

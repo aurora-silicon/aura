@@ -31,8 +31,8 @@
 #define HV_SLEEP_CTL_STATS      4ULL
 
 #define HV_SLEEP_MAX_CLUSTER_GATES 4
-#define HV_SLEEP_MAX_CPM_GATES     2
-#define HV_SLEEP_MAX_S2IDLE_WORDS  8
+#define HV_SLEEP_MAX_CPM_GATES     4
+#define HV_SLEEP_MAX_S2IDLE_WORDS  16
 
 enum hv_sleep_arch {
     HV_SLEEP_ARCH_NONE = 0,
@@ -70,19 +70,24 @@ struct hv_sleep_soc_desc {
     u8 slc_planes_per_amcc;
     u32 slc_status_on;
 
-    /* Verified s2idle PMGR AON auto-enable & non-wake domain offsets (no_ps excluded) */
+    /* Boot-time DCS dynamic power-gating (BIT(12)) geometry */
+    u64 dcs_base;
+    u64 dcs_amcc_stride;
+    u64 dcs_ch_stride;
+    u32 dcs_reg_off;
+    u8 dcs_amcc_count;
+    u8 dcs_ch_per_amcc;
+
+    /* Verified s2idle PMGR AON auto-enable offsets (no_ps excluded) */
     u32 s2idle_aon_auto[HV_SLEEP_MAX_S2IDLE_WORDS];
     u8 s2idle_aon_auto_count;
-    u32 s2idle_ps_off[HV_SLEEP_MAX_S2IDLE_WORDS];
-    u8 s2idle_ps_off_count;
-    u32 s2idle_aon_off[HV_SLEEP_MAX_S2IDLE_WORDS];
-    u8 s2idle_aon_off_count;
 
     /* S2RAM hardware register scaffolding */
     u64 commit_pa;
     u64 wdt_pa;
     u64 wake_pa;
     u64 ps_pa;
+    u64 ps1_pa;
     u64 ps_aon_pa;
     u32 sram_keep_off;
     u32 sram_keep_size;
@@ -91,9 +96,11 @@ struct hv_sleep_soc_desc {
 const struct hv_sleep_soc_desc *hv_sleep_soc_desc_lookup(u32 soc_chip_id);
 const struct hv_sleep_soc_desc *hv_sleep_soc_desc_get(void);
 bool hv_sleep_supported(void);
+bool hv_sleep_is_prepared(void);
 void hv_sleep_init(void);
 u64 hv_sleep_ctl(u64 op);
 void hv_deep_wfi_guest(void);
 void hv_el2_wfi_fp_safe(void);
+void hv_sleep_idle_standby(void);
 
 #endif /* HV_WINDOWS_SLEEP_H */

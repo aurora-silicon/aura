@@ -96,6 +96,7 @@ typedef int64_t s64;
 #define GENMASK(h, l) (((~0ULL) - (1ULL << (l)) + 1) & (~0ULL >> (63 - (h))))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define ALIGNED(x) __attribute__((aligned(x)))
+#define SZ_16K     (16U * 1024U)
 #define UNUSED(x) ((void)(x))
 #define FIELD_GET(mask, val) (((val) & (mask)) >> __builtin_ctzll(mask))
 #define FIELD_PREP(mask, val) (((u64)(val) << __builtin_ctzll(mask)) & (mask))
@@ -129,6 +130,7 @@ struct midr_part_features {
 };
 
 static u32 chip_id = T8142;
+static u32 board_id = 0x24;
 static struct midr_part_features mock_features = { .apple_sysregs_unlocked = false };
 static const struct midr_part_features *cpu_features = &mock_features;
 
@@ -170,28 +172,38 @@ static void udelay(u32 us) { mock_cntvct += (u64)us * (mock_cntfrq / 1000000ULL)
 
 #define HV_STANDBY_CLIENT_SLEEP BIT(1)
 
-/* Mock register bank */
+/* Mock 32-bit and 64-bit register banks */
 struct reg_entry {
     u64 addr;
     u32 val;
     u32 writes;
     u32 reads;
 };
-static struct reg_entry regs[256];
+struct reg64_entry {
+    u64 addr;
+    u64 val;
+    u32 writes;
+    u32 reads;
+};
+static struct reg_entry regs[512];
 static int nregs = 0;
+static struct reg64_entry regs64[256];
+static int nregs64 = 0;
 
 static bool mock_t8142_flush_timeout = false;
 static bool mock_t8142_ways_timeout = false;
 static bool mock_mcast_drain_timeout = false;
 static u32 mock_mcast_status_on = 0x18c0;
 static int mock_mmio_write_order_idx = 0;
-static u64 mock_write_log_addr[512];
-static u32 mock_write_log_val[512];
+static u64 mock_write_log_addr[1024];
+static u32 mock_write_log_val[1024];
 
 static void regs_reset(void)
 {
     memset(regs, 0, sizeof(regs));
     nregs = 0;
+    memset(regs64, 0, sizeof(regs64));
+    nregs64 = 0;
     mock_t8142_flush_timeout = false;
     mock_t8142_ways_timeout = false;
     mock_mcast_drain_timeout = false;
@@ -206,7 +218,7 @@ static struct reg_entry *reg_find(u64 addr, bool create)
     }
     if (!create)
         return NULL;
-    assert(nregs < 256);
+    assert(nregs < 512);
     regs[nregs].addr = addr;
     regs[nregs].val = 0;
     regs[nregs].writes = 0;
@@ -214,10 +226,46 @@ static struct reg_entry *reg_find(u64 addr, bool create)
     return &regs[nregs++];
 }
 
+static struct reg64_entry *reg64_find(u64 addr, bool create)
+{
+    for (int i = 0; i < nregs64; i++) {
+        if (regs64[i].addr == addr)
+            return &regs64[i];
+    }
+    if (!create)
+        return NULL;
+    assert(nregs64 < 256);
+    regs64[nregs64].addr = addr;
+    regs64[nregs64].val = 0;
+    regs64[nregs64].writes = 0;
+    regs64[nregs64].reads = 0;
+    return &regs64[nregs64++];
+}
+
 static void reg_seed(u64 addr, u32 val)
 {
     struct reg_entry *e = reg_find(addr, true);
     e->val = val;
+}
+
+static void reg64_seed(u64 addr, u64 val)
+{
+    struct reg64_entry *e = reg64_find(addr, true);
+    e->val = val;
+}
+
+static u64 read64(u64 addr)
+{
+    struct reg64_entry *e = reg64_find(addr, true);
+    e->reads++;
+    return e->val;
+}
+
+static void write64(u64 addr, u64 val)
+{
+    struct reg64_entry *e = reg64_find(addr, true);
+    e->val = val;
+    e->writes++;
 }
 
 static u32 read32(u64 addr)
@@ -232,7 +280,7 @@ static void write32(u64 addr, u32 val)
     struct reg_entry *e = reg_find(addr, true);
     e->val = val;
     e->writes++;
-    if (mock_mmio_write_order_idx < 512) {
+    if (mock_mmio_write_order_idx < 1024) {
         mock_write_log_addr[mock_mmio_write_order_idx] = addr;
         mock_write_log_val[mock_mmio_write_order_idx] = val;
         mock_mmio_write_order_idx++;
@@ -269,8 +317,10 @@ static void write32(u64 addr, u32 val)
             }
         }
     }
-    /* Simulate PMGR AON PS register ACTUAL tracking TARGET */
-    if ((addr & 0xffff0000ULL) == 0x88280000ULL) {
+    /* Simulate PMGR PS / PS1 / AON register ACTUAL tracking TARGET */
+    u64 hi = addr & 0xffff0000ULL;
+    if (hi == 0x88280000ULL || hi == 0x80700000ULL || hi == 0x92280000ULL ||
+        hi == 0x92800000ULL || hi == 0xa0280000ULL) {
         u32 target = val & 0xfU;
         e->val = (val & ~0xf0U) | (target << 4);
     }
@@ -301,7 +351,6 @@ static u64 mrs_mock(int r)
 static void hv_sleep_host_deep_wfi_hook(void)
 {
     assert(cpu_features->apple_sysregs_unlocked);
-    assert(!hv_windows_nested_el2_enabled());
     hv_arm_wfi_wake();
     mock_deep_wfi_calls++;
     mock_cntvct += mock_wfi_tick_step;
@@ -309,7 +358,7 @@ static void hv_sleep_host_deep_wfi_hook(void)
 
 static void hv_sleep_host_el2_wfi_hook(void)
 {
-    assert(!cpu_features->apple_sysregs_unlocked || hv_windows_nested_el2_enabled());
+    assert(!cpu_features->apple_sysregs_unlocked);
     assert(chip_id != T8152);
     hv_arm_wfi_wake();
     mock_el2_wfi_calls++;
@@ -412,9 +461,27 @@ int main(void)
     const struct hv_sleep_soc_desc *d6031 = hv_sleep_soc_desc_lookup(T6031);
     assert(d6031->cluster_pwrgate_count == 2 && d6031->cluster_pwrgate_addrs[0] == 0x292828000ULL &&
            d6031->cluster_pwrgate_addrs[1] == 0x292828040ULL);
+    assert(HV_SLEEP_MAX_CPM_GATES == 4);
+    assert(d6031->cpm_pwrgate_count == 3 && d6031->cpm_pwrgate_addrs[0] == 0x292828100ULL &&
+           d6031->cpm_pwrgate_addrs[1] == 0x292828108ULL &&
+           d6031->cpm_pwrgate_addrs[2] == 0x292828110ULL);
     assert(d6031->slc_mode == HV_SLC_RETAINED_MCAST && d6031->slc_amcc_count == 8 &&
            d6031->slc_amcc_stride == 0x2000000ULL && d6031->slc_planes_per_amcc == 4 &&
            d6031->slc_plane_stride == 0x40000ULL && d6031->slc_status_on == 0x18c0);
+    assert(d6031->dcs_base == 0x220200000ULL && d6031->dcs_amcc_count == 8 &&
+           d6031->dcs_ch_per_amcc == 4 && d6031->dcs_reg_off == 0x20);
+    assert(d6031->ps1_pa == 0x292800000ULL && d6031->s2idle_aon_auto_count == 12);
+    assert(d8142->dcs_base == 0x221000000ULL && d8142->dcs_amcc_count == 1 &&
+           d8142->dcs_ch_per_amcc == 8 && d8142->dcs_reg_off == 0x24);
+    assert(d8142->s2idle_aon_auto_count == 6);
+    /* Verify T8142 strictly excludes no_ps AON words and live-S0 AON/USB domains */
+    for (u8 i = 0; i < d8142->s2idle_aon_auto_count; i++)
+        assert(d8142->s2idle_aon_auto[i] != 0x0 && d8142->s2idle_aon_auto[i] != 0x80 &&
+               d8142->s2idle_aon_auto[i] != 0x88 && d8142->s2idle_aon_auto[i] != 0x98 &&
+               d8142->s2idle_aon_auto[i] != 0xa0 && d8142->s2idle_aon_auto[i] != 0xb0 &&
+               d8142->s2idle_aon_auto[i] != 0xb8 && d8142->s2idle_aon_auto[i] != 0xc0 &&
+               d8142->s2idle_aon_auto[i] != 0xc8 && d8142->s2idle_aon_auto[i] != 0xd0 &&
+               d8142->s2idle_aon_auto[i] != 0xd8 && d8142->s2idle_aon_auto[i] != 0xe0);
 
     const struct hv_sleep_soc_desc *d6030 = hv_sleep_soc_desc_lookup(T6030);
     assert(d6030->cluster_pwrgate_count == 2 && d6030->cluster_pwrgate_addrs[0] == 0x350724000ULL &&
@@ -635,27 +702,148 @@ int main(void)
     assert(hv_sleep_ctl(HV_SLEEP_CTL_ENTER_IDLE) == 0);
     assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
 
-    /* 8. T6031 under nested_el2=true (Hyper-V/VBS): PREPARE powers off SLC, ENTER_IDLE uses EL2 WFI (not CYC_OVRD WFI_MODE=3) */
+    /* 8. T6031 under nested_el2=true (Hyper-V/VBS): CPM boot init + 3-cluster CPM gates + DCS PG +
+     * PMGR boot_auto (incl NUB_SRAM MIN_STATE=0) + CYC_OVRD WFI_MODE=3 + hv_sleep_idle_standby() */
     reset_sleep_runtime();
     chip_id = T6031;
     mock_features.apple_sysregs_unlocked = true;
     mock_nested_el2 = true;
     mock_mcast_status_on = 0x18c0;
+    for (int c = 0; c < 3; c++) {
+        u64 base = t6031_cpm_bases[c];
+        reg64_seed(base + T6031_CPM_B63_0, 0x11ULL);
+        reg64_seed(base + T6031_CPM_B63_1, 0x22ULL);
+        reg64_seed(base + T6031_CPM_B63_2, 0x33ULL);
+        reg64_seed(base + T6031_CPM_B63_3, 0x44ULL);
+    }
+    reg_seed(0x292828100ULL, 0x00000001U);
+    reg_seed(0x292828108ULL, 0x00000002U);
+    reg_seed(0x292828110ULL, 0x00000003U);
     for (int a = 0; a < 8; a++) {
         u64 amcc = 0x220000000ULL + (u64)a * 0x2000000ULL;
         for (int p = 0; p < 4; p++) {
             u64 pl = amcc + (u64)p * 0x40000ULL;
             reg_seed(pl + 0x1c00ULL, 1);
             reg_seed(pl + 0x1c04ULL, 0x18c0);
+            reg_seed(amcc + 0x200000ULL + (u64)p * 0x200000ULL + 0x20ULL, 0x070a0100U);
         }
     }
+    reg_seed(0x292280278ULL, 0x000000ffU); /* SPI_P ON without AUTO_ENABLE */
+    reg_seed(0x292280108ULL, 0x000000ffU); /* APCIE_GP (must NOT be auto-gated live) */
+    reg_seed(0x292280110ULL, 0x000000ffU); /* APCIE_GE (must NOT be auto-gated live) */
+    reg_seed(0x292280118ULL, 0x000000ffU); /* APCIE_ST (must NOT be auto-gated live) */
+    reg_seed(0x292800100ULL, 0x000000ffU); /* AIC (PS1) ON without AUTO_ENABLE */
+    reg_seed(0x292800120ULL, 0x000000ffU); /* SOC_DPE (must NOT be auto-gated live) */
+    reg_seed(0x292800128ULL, 0x000000ffU); /* PMS_C1PPT (must NOT be auto-gated live) */
+    reg_seed(0x292800550ULL, 0x000000ffU); /* PMP (must NOT be auto-gated live) */
+    reg_seed(0x292800560ULL, 0x000000ffU); /* PMS_SRAM (must NOT be auto-gated live) */
+    reg_seed(0x2a0280120ULL, 0x0f0f00ffU); /* NUB_SRAM (must NOT be auto-gated live) */
+    reg_seed(0x29020c000ULL, 0x00006606U); /* perf-soc SoC: hi=6, actual=6, lo=6 */
+    reg_seed(0x29020c400ULL, 0x00009909U); /* perf-soc DCS: hi=9, actual=9, lo=9 */
+    reg_seed(0x292280218ULL, 0x000000ffU); /* FPWM0 ON (must NOT be force-lowered live) */
+    reg_seed(0x292800428ULL, 0x000000ffU); /* SCODEC ON (must NOT be force-lowered live) */
+
+    hv_sleep_init();
+    for (int c = 0; c < 3; c++) {
+        u64 base = t6031_cpm_bases[c];
+        assert(read64(base + T6031_CPM_CTL) == T6031_CPM_CTL_DEFAULT);
+        assert(read64(base + T6031_CPM_ENA) == 1ULL);
+        assert(read64(base + T6031_CPM_B63_0) == (0x11ULL | T6031_CPM_B63));
+        assert(read64(base + T6031_CPM_TABLE) == 0x8a0fULL);
+        assert(read64(base + T6031_CPM_CFG + 8ULL * 6) == 0x6665ULL);
+        assert(read64(base + T6031_CPM_CFG) == T6031_CPM_CFG_ON);
+    }
+    for (int a = 0; a < 8; a++) {
+        u64 amcc = 0x220000000ULL + (u64)a * 0x2000000ULL;
+        for (int ch = 0; ch < 4; ch++)
+            assert(read32(amcc + 0x200000ULL + (u64)ch * 0x200000ULL + 0x20ULL) == 0x070a1100U);
+    }
+    assert(read32(0x292280278ULL) & BIT(28));
+    assert(read32(0x292800100ULL) & BIT(28));
+    /* Live-S0 PCIe/PMP/PMS/NUB_SRAM domains stay untouched by boot_auto */
+    assert(reg_find(0x292280108ULL, false)->writes == 0);
+    assert(reg_find(0x292280110ULL, false)->writes == 0);
+    assert(reg_find(0x292280118ULL, false)->writes == 0);
+    assert(reg_find(0x292800120ULL, false)->writes == 0);
+    assert(reg_find(0x292800128ULL, false)->writes == 0);
+    assert(reg_find(0x292800550ULL, false)->writes == 0);
+    assert(reg_find(0x292800560ULL, false)->writes == 0);
+    assert(reg_find(0x2a0280120ULL, false)->writes == 0);
+
     assert(hv_sleep_supported());
     assert(hv_sleep_ctl(HV_SLEEP_CTL_PREPARE) == 1);
+    assert(hv_sleep_is_prepared());
+    assert(read32(0x292828100ULL) == 0x80000001U);
+    assert(read32(0x292828108ULL) == 0x80000002U);
+    assert(read32(0x292828110ULL) == 0x80000003U);
+    /* Active PMGR domains and PMP-owned perf-soc/DCS stay untouched in live-S0 prepare */
+    assert(reg_find(0x292280218ULL, false)->writes == 0);
+    assert(reg_find(0x292800428ULL, false)->writes == 0);
+    assert(reg_find(0x29020c000ULL, false)->writes == 0);
+    assert(reg_find(0x29020c400ULL, false)->writes == 0);
     assert(((hv_sleep_ctl(HV_SLEEP_CTL_QUERY) >> 32) & 0xffffffULL) == 1);
+    /* Under nested_el2=true on T6031, ENTER_IDLE and standby idle BOTH enter WFI_MODE=3! */
     assert(hv_sleep_ctl(HV_SLEEP_CTL_ENTER_IDLE) == 1);
-    assert(mock_deep_wfi_calls == 0 && mock_el2_wfi_calls == 1);
+    hv_sleep_idle_standby();
+    assert(mock_deep_wfi_calls == 2 && mock_el2_wfi_calls == 0);
+    assert(hv_sleep_wfi3_entries == 1);
     assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
+    assert(!hv_sleep_is_prepared());
+    assert(read32(0x292828100ULL) == 0x00000001U);
+    assert(read32(0x292828108ULL) == 0x00000002U);
+    assert(read32(0x292828110ULL) == 0x00000003U);
+    /* PMP-owned perf-soc/DCS stay untouched across resume too */
+    assert(reg_find(0x29020c000ULL, false)->writes == 0);
+    assert(reg_find(0x29020c400ULL, false)->writes == 0);
     assert(read32(0x220000000ULL + 0x1c1c00ULL) == 1);
+
+    /* 9. T8142 (J813): DCS BIT(12) + PMGR boot_auto (strictly no_ps free) + live-S0 safety */
+    reset_sleep_runtime();
+    chip_id = T8142;
+    board_id = 0x24; /* J813 Air */
+    mock_features.apple_sysregs_unlocked = false;
+    for (int ch = 0; ch < 8; ch++)
+        reg_seed(0x221000024ULL + (u64)ch * 0x200000ULL, 0x07000100U);
+    reg_seed(0x380700118ULL, 0x000000ffU); /* AIC ON (safe passive boot_auto) */
+    reg_seed(0x380700348ULL, 0x000000ffU); /* GPIO ON (safe passive boot_auto) */
+    reg_seed(0x380700290ULL, 0x000000ffU); /* DISP_SYS ON (live-S0: must NOT be auto-gated!) */
+    reg_seed(0x3807002f0ULL, 0x000000ffU); /* APCIE_GP ON (live-S0: must NOT be auto-gated!) */
+    reg_seed(0x380700300ULL, 0x000000ffU); /* ANS ON (live-S0: must NOT be auto-gated!) */
+    reg_seed(0x380700598ULL, 0x000000ffU); /* PMP ON (live-S0: must NOT be auto-gated!) */
+    reg_seed(0x3807005a0ULL, 0x000000ffU); /* PMS_SRAM ON (live-S0: must NOT be auto-gated!) */
+    reg_seed(0x3807001d8ULL, 0x000000ffU); /* DCS0 (no_ps: must NEVER be touched!) */
+    reg_seed(0x388280000ULL, 0x0f0000ffU); /* NUB_AON 0x0 (no_ps: must NEVER be touched!) */
+    reg_seed(0x388280080ULL, 0x0f0000ffU); /* NUB_OCLA 0x80 (no_ps: must NEVER be touched!) */
+    reg_seed(0x388280088ULL, 0x0f0000ffU); /* NUB_AON_NOGATE 0x88 (live-S0: must NOT be touched!) */
+    reg_seed(0x3882800c8ULL, 0x0f0000ffU); /* ATC0_USB 0xc8 (live-S0: must NOT be touched!) */
+    reg_seed(0x388280058ULL, 0x0f0000ffU); /* DEBUG_GATED AON boot_auto ON */
+    reg_seed(0x380700518ULL, 0x000000ffU); /* SYS_GP_OCLA ON (must NOT be force-lowered live) */
+    hv_sleep_init();
+    for (int ch = 0; ch < 8; ch++)
+        assert(read32(0x221000024ULL + (u64)ch * 0x200000ULL) == 0x07001100U);
+    assert((read32(0x380700118ULL) & (BIT(28) | 0xfU)) == (BIT(28) | 0xfU));
+    assert((read32(0x380700348ULL) & (BIT(28) | 0xfU)) == (BIT(28) | 0xfU));
+    assert(read32(0x388280058ULL) & BIT(28));
+    /* Live-S0 coprocessor/display/PCIe/NVMe/USB and no_ps words untouched by boot_auto */
+    assert(reg_find(0x380700290ULL, false)->writes == 0);
+    assert(reg_find(0x3807002f0ULL, false)->writes == 0);
+    assert(reg_find(0x380700300ULL, false)->writes == 0);
+    assert(reg_find(0x380700598ULL, false)->writes == 0);
+    assert(reg_find(0x3807005a0ULL, false)->writes == 0);
+    assert(reg_find(0x3807001d8ULL, false)->writes == 0);
+    assert(reg_find(0x388280000ULL, false)->writes == 0);
+    assert(reg_find(0x388280080ULL, false)->writes == 0);
+    assert(reg_find(0x388280088ULL, false)->writes == 0);
+    assert(reg_find(0x3882800c8ULL, false)->writes == 0);
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_PREPARE) == 1);
+    assert(reg_find(0x380700518ULL, false)->writes == 0);
+    /* Live-S0 and no_ps words untouched by prepare too */
+    assert(reg_find(0x3807001d8ULL, false)->writes == 0);
+    assert(reg_find(0x388280000ULL, false)->writes == 0);
+    assert(reg_find(0x388280080ULL, false)->writes == 0);
+    assert(reg_find(0x388280088ULL, false)->writes == 0);
+    assert(reg_find(0x3882800c8ULL, false)->writes == 0);
+    assert(hv_sleep_ctl(HV_SLEEP_CTL_RESUME) == 1);
 
     puts("ok");
     return 0;
@@ -762,7 +950,7 @@ def test_psci_cpu_suspend_m1_m3_deep_wfi_lockless_and_nv2_elr():
     susp = body(psci, "int hv_psci_suspend_cpu(uint64_t power_state")
     assert "hv_psci_suspend_is_powerdown(power_state)" in susp
     assert "apple_sysregs_unlocked" in susp
-    assert "!hv_windows_nested_el2_enabled()" in susp
+    assert "!hv_windows_nested_el2_enabled()" not in susp
     assert "hv_guest_deep_idle_wait();" in susp
 
     smc = body(psci, "bool hv_handle_psci_smc(struct exc_info *ctx)")
@@ -773,8 +961,12 @@ def test_psci_cpu_suspend_m1_m3_deep_wfi_lockless_and_nv2_elr():
     )
 
     exc = no_comments((WIN / "hv_exc.c").read_text())
+    idle_wait = body(exc, "void hv_guest_idle_wait(void)")
+    assert "hv_sleep_is_prepared()" in idle_wait
+    assert "hv_sleep_idle_standby();" in idle_wait
     deep_wait = body(exc, "void hv_guest_deep_idle_wait(void)")
     assert "hv_deep_wfi_guest();" in deep_wait
+    assert "hv_nv2_cpu_in_vm()" in deep_wait
     sync = body(exc, "void hv_exc_sync(struct exc_info *ctx)")
     handled_blk = body(sync, "if (handled)")
     # Every hv_nv2_child_exit_async(ctx, 1) in handled_blk must be followed by hv_set_elr(ctx->elr)
@@ -782,13 +974,37 @@ def test_psci_cpu_suspend_m1_m3_deep_wfi_lockless_and_nv2_elr():
         tail = handled_blk[m.end():m.end() + 80]
         assert "hv_set_elr(ctx->elr);" in tail
 
-    # hv_deep_wfi_guest must save/restore q0-q31, FPCR, FPSR, CYC_OVRD WFI_MODE=3, and arm wake timer
+    # hv_deep_wfi_guest must save/restore q0-q31, FPCR, FPSR, CYC_OVRD WFI_MODE=3, sync NV2 tick, and arm wake timer
     sleep_c = no_comments((WIN / "hv_sleep.c").read_text())
     dwfi = body(sleep_c, "void hv_deep_wfi_guest(void)")
     assert "CYC_OVRD_WFI_MODE(3)" in dwfi
     assert "hv_arm_wfi_wake();" in dwfi
+    assert "hv_nv2_child_sync_tick();" in dwfi
     assert "FPCR" in dwfi and "FPSR" in dwfi and "q30, q31" in dwfi
     assert "_deep_wfi_helper();" in dwfi
+
+    # Secondary-core EL2 standby pacing drops to 1 Hz while primary tick owner stays at 25 Hz
+    hv = no_comments((WIN / "hv.c").read_text())
+    assert "HV_STANDBY_SECONDARY_WFI_WAKE_RATE 1" in hv
+    arm_wfi = body(hv, "void hv_arm_wfi_wake(void)")
+    assert "hv_sleep_is_prepared()" in arm_wfi
+    assert "HV_STANDBY_SECONDARY_WFI_WAKE_RATE" in arm_wfi
+    assert "hv_tick_owner()" in arm_wfi
+
+    # NV2 L1 arms HCR_TWI so L1 WFI on T6031 traps into hv_guest_idle_wait() -> WFI_MODE=3
+    nv2 = no_comments((WIN / "hv_nv2.c").read_text())
+    arm_fn = body(nv2, "void hv_nv2_cpu_arm(void)")
+    assert "HCR_TWI" in arm_fn
+
+    # HV_AURA_CAP_DEEP_WFI & HV_DEEP_WFI_MAGIC unlocked under nested_el2=true
+    fb = no_comments((WIN / "hv_fb_shadow.c").read_text())
+    fb_ctl = body(fb, "u64 hv_fb_shadow_ctl(u64 action)")
+    assert "HV_AURA_CAP_DEEP_WFI" in fb_ctl
+    assert "!hv_windows_nested_el2_enabled()" not in fb_ctl
+    sysreg = no_comments((WIN / "hv_exc_sysreg.c").read_text())
+    aura_call = body(sysreg, "bool hv_handle_aura_call(struct exc_info *ctx)")
+    dwfi_blk = body(aura_call, "if (ctx->regs[0] == HV_DEEP_WFI_MAGIC)")
+    assert "!hv_windows_nested_el2_enabled()" not in dwfi_blk
 
 
 # ---- 7: Universal /chosen contract, nvstore_pa invariance, proxyclient flags -------------------
