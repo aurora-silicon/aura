@@ -12622,7 +12622,7 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	fww[0] = pfn_pa(pfn_unref) | 3ULL;
 	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
 	       GL2_PT_ERR_ACCES);
-	/* Referenced kernel L2 NOT in monitor bitmap must be rejected with CHILD_UNOWNED */
+	/* Referenced kernel L2 the monitor did not link must be rejected with CHILD_UNOWNED */
 	fww[0] = pfn_pa(pfn_kl2) | 3ULL;
 	env.frames[pfn_kl2] = gl2_fr_with_ref_cnt(env.frames[pfn_kl2], 1ULL);
 	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
@@ -12631,16 +12631,29 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	/* Referenced kernel L2 linked 2048x via monitor WRITE_ENTRY is NOT descended into */
 	fww[0] = 0ULL;
 	env.frames[pfn_kl2] = gl2_fr_with_ref_cnt(env.frames[pfn_kl2], 0ULL);
-	for (uint32_t i = 0; i < GL2_PT_ENTRIES_PER_PAGE; i++) {
+	for (uint32_t i = 0; i < GL2_PT_UAT_MAX_OWNED_SLOTS; i++) {
 		bool queued = true;
+		/* Descending index order exercises sorted insertion at the front */
+		uint32_t idx = GL2_PT_UAT_MAX_OWNED_SLOTS - 1U - i;
 
-		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_fw), i,
+		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_fw), idx,
 						     pfn_pa(pfn_kl2) | 3ULL, 2ULL,
 						     &queued) == GL2_PT_OK);
 		assert(!queued);
 	}
+	assert(env.pt.dma.uat.mon_slot_count == GL2_PT_UAT_MAX_OWNED_SLOTS);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_kl2]) == GL2_PT_UAT_MAX_OWNED_SLOTS);
+	/* One more owned entry than the record table holds is refused and changes nothing */
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_fw), GL2_PT_UAT_MAX_OWNED_SLOTS,
+					  pfn_pa(pfn_kl2) | 3ULL, 2ULL) == GL2_PT_ERR_OVERFLOW);
+	assert(fww[GL2_PT_UAT_MAX_OWNED_SLOTS] == 0ULL);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_kl2]) == GL2_PT_UAT_MAX_OWNED_SLOTS);
+	/* Rewriting an entry the monitor already owns still works when full */
+	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_fw), 3,
+					  pfn_pa(pfn_kl2) | 3ULL, 2ULL) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_kl2]) == GL2_PT_UAT_MAX_OWNED_SLOTS);
 	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) == GL2_PT_OK);
-	for (uint32_t i = 0; i < GL2_PT_ENTRIES_PER_PAGE; i++) {
+	for (uint32_t i = 0; i < GL2_PT_UAT_MAX_OWNED_SLOTS; i++) {
 		bool queued = false;
 
 		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_fw), i,
@@ -12649,6 +12662,7 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	}
 	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
 	assert(gl2_fr_ref_cnt(env.frames[pfn_kl2]) == 0ULL);
+	assert(env.pt.dma.uat.mon_slot_count == 0U);
 	env_destroy(&env);
 
 	/* 2. Reserved-table soundness attacks + scan diagnostics */
@@ -12730,7 +12744,7 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_ERR_BUSY);
 	((uint64_t *)pfn_va(&env, pfn_root + 2))[1] = 0ULL;
 
-	/* 2c. Clearing firmware-written L1 entry (not in mon_bm) does NOT steal child refcount */
+	/* 2c. Clearing a firmware-written L1 entry (not monitor-owned) does NOT steal child refcount */
 	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0,
 					  pfn_pa(pfn_kl2b) | 3ULL, 2ULL) == GL2_PT_OK);
 	assert(gl2_fr_ref_cnt(env.frames[pfn_kl2b]) == 1ULL);
@@ -12744,6 +12758,149 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	}
 	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
 	assert(gl2_fr_ref_cnt(env.frames[pfn_kl2b]) == 1ULL);
+
+	/*
+	 * 2c-i. Release redirection: the kernel owns root[7] -> K2a, GPU firmware
+	 * rewrites the word to K2b (linked from K1[0]). The rescan must refuse it
+	 * and clearing the entry must release K2a, never K2b.
+	 */
+	{
+		const uint64_t pfn_k2a = 566;
+		uint64_t *rootw = (uint64_t *)pfn_va(&env, pfn_root);
+		bool queued = false;
+
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_k2a), GL2_PT_FRAME_GPU_UAT_PT, 1, 0) ==
+		       GL2_PT_OK);
+		assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_root), 7,
+						  pfn_pa(pfn_k2a) | 3ULL, 2ULL) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_k2a]) == 1ULL);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		rootw[7] = pfn_pa(pfn_kl2b) | 3ULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED);
+		assert(env.pt.dma.uat.scan_fail.target_pa == pfn_pa(pfn_kl2b));
+		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_root), 7,
+						     0ULL, 2ULL, &queued) == GL2_PT_OK);
+		assert(queued);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_k2a]) == 0ULL);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_kl2b]) == 1ULL);
+		/* K2b is still linked from K1[0], so it cannot be untyped */
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2b), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+		       GL2_PT_ERR_BUSY);
+
+		/*
+		 * 2c-ii. Same-address reinstall after a firmware rewrite: the new
+		 * child gets its own reference and the recorded one is released.
+		 */
+		assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_root), 7,
+						  pfn_pa(pfn_k2a) | 3ULL, 2ULL) == GL2_PT_OK);
+		rootw[7] = pfn_pa(pfn_kl2b) | 3ULL;
+		queued = false;
+		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_root), 7,
+						     pfn_pa(pfn_kl2b) | 3ULL, 2ULL, &queued) ==
+		       GL2_PT_OK);
+		assert(queued);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_kl2b]) == 2ULL);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_k2a]) == 0ULL);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		/* A firmware-zeroed word does not lose the recorded reference */
+		rootw[7] = 0ULL;
+		queued = false;
+		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_root), 7,
+						     0ULL, 2ULL, &queued) == GL2_PT_OK);
+		assert(queued);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_kl2b]) == 1ULL);
+
+		/*
+		 * 2c-iii. The kernel may replace a firmware-written root entry (a
+		 * documented residual). The firmware's child is not released and
+		 * the entry becomes monitor-owned.
+		 */
+		rootw[8] = pfn_pa(pfn_kl2b) | 3ULL;
+		queued = true;
+		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_root), 8,
+						     pfn_pa(pfn_k2a) | 3ULL, 2ULL, &queued) ==
+		       GL2_PT_OK);
+		assert(!queued);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_kl2b]) == 1ULL);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_k2a]) == 1ULL);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_root), 8, 0ULL, 2ULL) ==
+		       GL2_PT_OK);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_k2a]) == 0ULL);
+		assert(env.pt.dma.uat.mon_slot_count == 0U);
+	}
+
+	/* 2c-iv. GPU firmware memory is refused as a Stage-2 or 64K user table */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_fwmem), GL2_PT_FRAME_S2_PT, 3, 0) != GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_fwmem & ~3ULL), GL2_PT_FRAME_USER_64K_PT, 0, 0) !=
+	       GL2_PT_OK);
+	assert(gl2_fr_type(env.frames[pfn_fwmem]) == GL2_PT_FRAME_ORDINARY);
+
+	/* 2c-v. Firmware memory registration refusal codes */
+	{
+		struct test_env menv;
+
+		env_init(&menv);
+		menv.pt.active = 0U;
+		menv.pt.dma.inventory_sealed = 0U;
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(pfn_fwmem) + 0x1000ULL,
+						 GL2_PT_PAGE_SIZE) == -5);
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(pfn_fwmem), 0x1000ULL) == -5);
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt,
+						 menv.pt.boot.ram_base + menv.pt.boot.ram_size,
+						 GL2_PT_PAGE_SIZE) == -3);
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, menv.pt.boot.frame_table_pa,
+						 GL2_PT_PAGE_SIZE) == -3);
+		/* A devicetree monitor range (typed MONITOR) inside the region is refused */
+		menv.frames[pfn_mon] = gl2_fr_make(GL2_PT_FRAME_MONITOR, 0, 0, false, 0, 0, 0);
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(pfn_fwmem),
+						 3ULL * GL2_PT_PAGE_SIZE) == -3);
+		assert(menv.pt.dma.uat.fw_mem_count == 0U);
+		for (uint32_t k = 0; k < GL2_PT_MAX_DMA_UAT_FW_MEM; k++)
+			assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(600 + 2ULL * k),
+							 GL2_PT_PAGE_SIZE) == 0);
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(700), GL2_PT_PAGE_SIZE) == -2);
+		/* Sealed or active state refuses any addition */
+		menv.pt.dma.inventory_sealed = 1U;
+		assert(gl2_pt_dma_uat_fw_mem_add(&menv.pt, pfn_pa(702), GL2_PT_PAGE_SIZE) == -1);
+		env_destroy(&menv);
+	}
+
+	/*
+	 * 2c-vi. A page unmapped from a GPU leaf stays busy until the GPU TLB
+	 * invalidation, and the refusal says why.
+	 */
+	{
+		bool queued = false;
+		uint64_t cause;
+
+		assert(gl2_pt_dma_uat_write_entry_ex(&env.pt, 0, pfn_pa(pfn_kl3b), 0,
+						     0ULL, 0ULL, &queued) == GL2_PT_OK);
+		assert(queued);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) ==
+		       GL2_PT_ERR_BUSY);
+		cause = gl2_pt_dma_busy_cause(&env.pt, pfn_pa(pfn_ord));
+		assert((cause & 0xFFFFULL) == 1ULL);
+		assert(((cause >> 16) & 0xFFULL) == GL2_PT_FRAME_ORDINARY);
+		assert((cause & GL2_PT_BUSY_CAUSE_GPU_QUEUED) != 0ULL);
+		assert((cause & (GL2_PT_BUSY_CAUSE_SART | GL2_PT_BUSY_CAUSE_GPU_FW_MEM |
+				 GL2_PT_BUSY_CAUSE_DART_QUEUED)) == 0ULL);
+		assert(((cause >> 32) & 0xFFFFULL) == 1ULL);
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_ALL, 0, 0) == GL2_PT_OK);
+		assert(gl2_pt_dma_busy_cause(&env.pt, pfn_pa(pfn_ord)) == 0ULL);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+		       GL2_PT_OK);
+	}
 
 	/* 2d. Linking a reserved page from a non-reserved parent is refused */
 	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 1,
@@ -12763,7 +12920,7 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	       env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_CHILD_LEVEL);
 	/* Even without seen_l2 (remove root[0]), ref_cnt == 1 blocks 1->0 latch */
 	((uint64_t *)pfn_va(&env, pfn_root))[0] = 0ULL;
-	((uint64_t *)pfn_va(&env, pfn_root))[6] = 0ULL; /* raw clear simulates FW leaving mon_bm */
+	((uint64_t *)pfn_va(&env, pfn_root))[6] = 0ULL; /* raw clear by FW; the monitor record stays */
 	assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
 	       GL2_PT_ERR_ACCES);
 	assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_CHILD_LEVEL);
@@ -12840,6 +12997,28 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 		assert(gl2_fr_ref_cnt(env.frames[pfn_fw_r]) == 0ULL);
 		assert(gl2_fr_ref_cnt(env.frames[pfn_rl2]) == 0ULL);
 		assert(gl2_fr_ref_cnt(env.frames[pfn_ttb]) == 0ULL);
+
+		/*
+		 * A self-map that grants GPU-side (shader) write is refused: AP 0
+		 * with UXN, and AP 2 with UXN != PXN.
+		 */
+		l3[2035] = pfn_pa(pfn_fw_r + 2) | 0x00e000000000040bULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		assert(env.pt.dma.uat.scan_fail.entry_idx == 2035U);
+		l3[2035] = pfn_pa(pfn_ttb) | 0x00c000000000048bULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		/* AP 0 without UXN (GPU read-only) and AP 1 are accepted */
+		l3[2035] = pfn_pa(pfn_fw_r + 2) | 0x00a000000000040bULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		l3[2035] = pfn_pa(pfn_fw_r + 2) | 0x00e000000000044bULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		l3[2035] = 0ULL;
 
 		/* Kernel-made GPU table refused */
 		l3[0] = pfn_pa(pfn_ku) | self_attr;

@@ -5940,47 +5940,105 @@ static bool gl2_dma_uat_is_any_fw_root_page(const struct gl2_pt_dma_uat_state *u
 	return false;
 }
 
-static bool gl2_dma_uat_mon_bm_test(const struct gl2_pt_dma_uat_state *u,
-				    uint32_t ri, uint32_t pi, uint32_t idx)
+static inline uint32_t gl2_dma_uat_slot_key(uint32_t ri, uint32_t pi, uint32_t idx)
 {
+	return (ri << 17) | (pi << 11) | idx;
+}
+
+/* Position of the record for key, or where it would be inserted. */
+static uint32_t gl2_dma_uat_slot_find(const struct gl2_pt_dma_uat_state *u,
+				      uint32_t key, bool *found)
+{
+	uint32_t lo = 0U;
+	uint32_t hi = u->mon_slot_count;
+
+	if (hi > GL2_PT_UAT_MAX_OWNED_SLOTS)
+		hi = GL2_PT_UAT_MAX_OWNED_SLOTS;
+	*found = false;
+	while (lo < hi) {
+		uint32_t mid = lo + ((hi - lo) >> 1);
+		uint32_t k = (uint32_t)(u->mon_slots[mid] >> 32);
+
+		if (k == key) {
+			*found = true;
+			return mid;
+		}
+		if (k < key)
+			lo = mid + 1U;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/*
+ * True if the monitor wrote the entry at (ri, pi, idx) of a firmware-reserved
+ * table. *pfn_out is the child frame that entry holds a reference on. The
+ * table word itself is never trusted for this: GPU firmware can rewrite it.
+ */
+static bool gl2_dma_uat_slot_get(const struct gl2_pt_dma_uat_state *u,
+				 uint32_t ri, uint32_t pi, uint32_t idx,
+				 uint64_t *pfn_out)
+{
+	bool found;
+
 	if (ri >= GL2_PT_UAT_MAX_REGIONS || pi >= 64U || idx >= GL2_PT_ENTRIES_PER_PAGE)
 		return false;
-	uint8_t s = u->mon_bm_slot[ri][pi];
+	uint32_t pos = gl2_dma_uat_slot_find(u, gl2_dma_uat_slot_key(ri, pi, idx), &found);
 
-	if (s == 0U || s > 16U)
-		return false;
-	return ((u->mon_bm[s - 1U][idx >> 6] >> (idx & 63U)) & 1ULL) != 0ULL;
+	if (found && pfn_out)
+		*pfn_out = u->mon_slots[pos] & 0xFFFFFFFFULL;
+	return found;
 }
 
-static bool gl2_dma_uat_mon_bm_has_slot(const struct gl2_pt_dma_uat_state *u,
-					uint32_t ri, uint32_t pi)
+static void gl2_dma_uat_slot_set(struct gl2_pt_dma_uat_state *u,
+				 uint32_t ri, uint32_t pi, uint32_t idx,
+				 uint64_t pfn)
 {
-	if (ri >= GL2_PT_UAT_MAX_REGIONS || pi >= 64U)
-		return false;
-	return u->mon_bm_slot[ri][pi] != 0U || u->mon_bm_count < 16U;
+	uint32_t key = gl2_dma_uat_slot_key(ri, pi, idx);
+	uint64_t rec = ((uint64_t)key << 32) | (pfn & 0xFFFFFFFFULL);
+	bool found;
+	uint32_t pos = gl2_dma_uat_slot_find(u, key, &found);
+
+	if (!found) {
+		uint32_t cnt = u->mon_slot_count;
+
+		if (cnt >= GL2_PT_UAT_MAX_OWNED_SLOTS)
+			return;
+		for (uint32_t i = cnt; i > pos; i--)
+			u->mon_slots[i] = u->mon_slots[i - 1U];
+		u->mon_slot_count = (uint16_t)(cnt + 1U);
+	}
+	u->mon_slots[pos] = rec;
 }
 
-static void gl2_dma_uat_mon_bm_set(struct gl2_pt_dma_uat_state *u,
+static void gl2_dma_uat_slot_clear(struct gl2_pt_dma_uat_state *u,
 				   uint32_t ri, uint32_t pi, uint32_t idx)
 {
-	uint8_t s = u->mon_bm_slot[ri][pi];
+	bool found;
+	uint32_t pos = gl2_dma_uat_slot_find(u, gl2_dma_uat_slot_key(ri, pi, idx), &found);
 
-	if (s == 0U) {
-		s = (uint8_t)(u->mon_bm_count + 1U);
-		u->mon_bm_count = s;
-		u->mon_bm_slot[ri][pi] = s;
-	}
-	u->mon_bm[s - 1U][idx >> 6] |= (1ULL << (idx & 63U));
+	if (!found)
+		return;
+	uint32_t cnt = u->mon_slot_count;
+
+	for (uint32_t i = pos; i + 1U < cnt; i++)
+		u->mon_slots[i] = u->mon_slots[i + 1U];
+	u->mon_slots[cnt - 1U] = 0ULL;
+	u->mon_slot_count = (uint16_t)(cnt - 1U);
 }
 
-static void gl2_dma_uat_mon_bm_clear(struct gl2_pt_dma_uat_state *u,
-				     uint32_t ri, uint32_t pi, uint32_t idx)
+/*
+ * GPU-side (shader) write permission of a leaf, in the driver's encoding:
+ * AP 0 grants it with UXN set, AP 2 when UXN and PXN differ.
+ */
+static inline bool gl2_dma_uat_leaf_gpu_writable(uint64_t pte)
 {
-	uint8_t s = u->mon_bm_slot[ri][pi];
+	uint32_t ap = (uint32_t)((pte >> 6) & 3ULL);
+	bool pxn = (pte & (1ULL << 53)) != 0ULL;
+	bool uxn = (pte & (1ULL << 54)) != 0ULL;
 
-	if (s == 0U || s > 16U)
-		return;
-	u->mon_bm[s - 1U][idx >> 6] &= ~(1ULL << (idx & 63U));
+	return (ap == 0U && uxn) || (ap == 2U && uxn != pxn);
 }
 
 static inline bool gl2_dma_uat_reserved_level_locked_busy(uint64_t fr, uint32_t want_level)
@@ -6056,13 +6114,15 @@ static inline uint32_t gl2_uat_scan_detail(uint8_t reason, uint8_t target_type,
  * (FW_ROOT, RES_TABLE, or TTBAT), is currently typed GPU_UAT_PT, carries the
  * reserved flag, and is not frozen.
  *
- * Admitting a self-map leaf to these frames inside a firmware-reserved leaf
- * table gives a hostile kernel nothing: kernel WRITE_ENTRY(level 0) and
- * WRITE_RANGE are refused on reserved pages, these frames are never
- * kernel-writable and cannot be untyped/retyped, they are never reference-
- * counted from reserved L3 leaves, and the GPU firmware already owns their
- * contents. See gl2_ptmon_abi.md for the GPU-side residual exposure (a
- * writable self-map lets GPU firmware rewrite reserved tables after a scan).
+ * A firmware self-map leaf to these frames is accepted by the scan only when
+ * it denies GPU-side (shader) write. The kernel cannot create or change such
+ * a leaf from the CPU: WRITE_ENTRY(level 0) and WRITE_RANGE are refused on
+ * reserved pages, these frames are never kernel-writable and cannot be
+ * untyped/retyped, and reserved L3 leaves are never reference-counted.
+ *
+ * This does not confine the GPU firmware processor. Code running there can
+ * rewrite reserved tables through the self-map, and after ADOPT the scan only
+ * detects that. See "residual exposure" in gl2_ptmon_abi.md.
  */
 static bool gl2_dma_uat_is_reserved_table_frame(const struct gl2_pt_dma_uat_state *u,
 						uint64_t pa, uint64_t fr)
@@ -6225,6 +6285,17 @@ void gl2_pt_diag_sync_uat_scan(const struct gl2_pt_state *pt,
 	__atomic_store_n(&dst->seq, seq, __ATOMIC_RELEASE);
 }
 
+/* As above, under dma.lock so a scan on another CPU cannot tear the copy. */
+void gl2_pt_dma_uat_diag_sync(struct gl2_pt_state *pt, uint32_t cpu_id,
+			      struct gl2_pt_diag_view *diag)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || cpu_id >= GL2_PT_MAX_CPUS)
+		return;
+	gl2_dma_lock_acquire(pt, cpu_id);
+	gl2_pt_diag_sync_uat_scan(pt, diag);
+	gl2_dma_lock_release(pt);
+}
+
 static void gl2_dma_uat_validate_l2_page_locked(
 	const struct gl2_pt_state *pt, struct gl2_pt_dma_uat_state *u,
 	uint64_t l2_pa, uint32_t tri2, uint32_t tpi2, bool in_adopt,
@@ -6304,8 +6375,10 @@ static void gl2_dma_uat_validate_l2_page_locked(
 			continue;
 		}
 		if (!gl2_dma_uat_reserved_page_idx(u, l3_pa, &tri3, &tpi3)) {
-			/* Do not descend into kernel-made L3 tables; require monitor bitmap + refcount. */
-			bool mon_owned = gl2_dma_uat_mon_bm_test(u, tri2, tpi2, l2_idx);
+			/* Do not descend into kernel-made L3 tables; require the monitor entry record + refcount. */
+			uint64_t own_pfn = 0ULL;
+			bool mon_owned = gl2_dma_uat_slot_get(u, tri2, tpi2, l2_idx, &own_pfn) &&
+					 own_pfn == gl2_dma_pa_to_pfn(pt, l3_pa);
 
 			if (in_adopt || !mon_owned || gl2_fr_level(l3_fr) != 0U ||
 			    gl2_fr_ref_cnt(l3_fr) == 0ULL) {
@@ -6392,7 +6465,8 @@ static void gl2_dma_uat_validate_l2_page_locked(
 					&frames[gl2_dma_pa_to_pfn(pt, leaf_pa)],
 					__ATOMIC_ACQUIRE);
 
-				if (gl2_dma_uat_is_reserved_table_frame(u, leaf_pa, lfr))
+				if (gl2_dma_uat_is_reserved_table_frame(u, leaf_pa, lfr) &&
+				    !gl2_dma_uat_leaf_gpu_writable(e3))
 					continue;
 				if (gl2_fr_type(lfr) != GL2_PT_FRAME_ORDINARY ||
 				    gl2_fr_is_frozen(lfr) ||
@@ -6547,7 +6621,9 @@ static int64_t gl2_dma_uat_scan_fw_tables_locked(struct gl2_pt_state *pt,
 					continue;
 				}
 				if (!gl2_dma_uat_reserved_page_idx(u, l2_pa, &tri2, &tpi2)) {
-					bool mon_owned = gl2_dma_uat_mon_bm_test(u, i, rpi, l1_idx);
+					uint64_t own_pfn = 0ULL;
+					bool mon_owned = gl2_dma_uat_slot_get(u, i, rpi, l1_idx, &own_pfn) &&
+							 own_pfn == gl2_dma_pa_to_pfn(pt, l2_pa);
 
 					if (in_adopt || !mon_owned || gl2_fr_level(l2_fr) != 1U ||
 					    gl2_fr_ref_cnt(l2_fr) == 0ULL) {
@@ -6944,11 +7020,9 @@ static __attribute__((noinline)) int64_t gl2_dma_uat_adopt_finalize_locked(struc
 				}
 			}
 		}
-		u->mon_bm_count = 0U;
-		for (uint32_t i = 0; i < rcnt; i++) {
-			for (uint32_t p = 0; p < 64U; p++)
-				u->mon_bm_slot[i][p] = 0U;
-		}
+		for (uint32_t i = 0; i < GL2_PT_UAT_MAX_OWNED_SLOTS; i++)
+			u->mon_slots[i] = 0ULL;
+		u->mon_slot_count = 0U;
 		uint64_t undone = 0ULL;
 
 		for (uint32_t i = 0; i < rcnt && undone < typed_total; i++) {
@@ -7195,18 +7269,27 @@ int64_t gl2_pt_dma_uat_write_entry_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	uint64_t *tbl = (uint64_t *)gl2_dma_pa_to_va(pt, table_pa);
 	uint64_t old_pte = __atomic_load_n(&tbl[index], __ATOMIC_ACQUIRE);
 	bool old_valid = (old_pte & GL2_UAT_PTE_TYPE_MASK) == GL2_UAT_PTE_VALID_LEAF_TABLE;
-	bool old_mon = tbl_reserved ? gl2_dma_uat_mon_bm_test(u, tri, tpi, (uint32_t)index) : old_valid;
+	uint64_t own_pfn = 0ULL;
+	bool old_mon = tbl_reserved ?
+		       gl2_dma_uat_slot_get(u, tri, tpi, (uint32_t)index, &own_pfn) : old_valid;
 	bool new_valid = (pte_val != 0ULL);
 	uint64_t old_pa = old_valid ? (old_pte & oas_mask & ~GL2_PT_PAGE_MASK) : 0ULL;
 	uint64_t new_pa = new_valid ? (pte_val & oas_mask & ~GL2_PT_PAGE_MASK) : 0ULL;
 
+	/*
+	 * On a reserved table the old child is the one the monitor recorded
+	 * when it wrote the entry, not whatever the table holds now.
+	 */
+	if (tbl_reserved)
+		old_pa = old_mon ? pt->boot.ram_base + (own_pfn << GL2_PT_PAGE_SHIFT) : 0ULL;
+
 	if (tbl_reserved && new_valid && !old_mon &&
-	    !gl2_dma_uat_mon_bm_has_slot(u, tri, tpi)) {
+	    u->mon_slot_count >= GL2_PT_UAT_MAX_OWNED_SLOTS) {
 		gl2_dma_lock_release(pt);
 		return GL2_PT_ERR_OVERFLOW;
 	}
 
-	if (new_valid && (!old_valid || !old_mon || new_pa != old_pa)) {
+	if (new_valid && (!old_mon || new_pa != old_pa)) {
 		if (level > 0U) {
 			if (!gl2_dma_pa_in_ram(pt, new_pa)) {
 				gl2_dma_lock_release(pt);
@@ -7235,9 +7318,10 @@ int64_t gl2_pt_dma_uat_write_entry_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	if (tbl_reserved) {
 		if (new_valid)
-			gl2_dma_uat_mon_bm_set(u, tri, tpi, (uint32_t)index);
+			gl2_dma_uat_slot_set(u, tri, tpi, (uint32_t)index,
+					     gl2_dma_pa_to_pfn(pt, new_pa));
 		else
-			gl2_dma_uat_mon_bm_clear(u, tri, tpi, (uint32_t)index);
+			gl2_dma_uat_slot_clear(u, tri, tpi, (uint32_t)index);
 	}
 
 	__atomic_store_n(&tbl[index], pte_val, __ATOMIC_RELEASE);
@@ -7251,7 +7335,7 @@ int64_t gl2_pt_dma_uat_write_entry_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 	else if (!new_valid && prev_cnt)
 		gl2_dma_uat_adjust_valid(pt, tbl_pfn, -1);
 
-	if (old_valid && old_mon && (!new_valid || new_pa != old_pa) &&
+	if (old_mon && (!new_valid || new_pa != old_pa) &&
 	    gl2_dma_pa_in_ram(pt, old_pa)) {
 		uint64_t old_pfn = gl2_dma_pa_to_pfn(pt, old_pa);
 		uint64_t old_fr = __atomic_load_n(&gl2_dma_frames(pt)[old_pfn], __ATOMIC_ACQUIRE);

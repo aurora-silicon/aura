@@ -533,6 +533,7 @@
 #define GL2_PT_MAX_DMA_UAT_MMIO		_GL2_PT_U(64)
 #define GL2_PT_MAX_DMA_UAT_FW_MEM	_GL2_PT_U(16)
 #define GL2_PT_UAT_MAX_TLBI_PINS	_GL2_PT_U(256)
+#define GL2_PT_UAT_MAX_OWNED_SLOTS	_GL2_PT_U(1024)
 
 /* GL2_PT_OP_RETYPE(GL2_PT_FRAME_GPU_UAT_PT) flags (x4) */
 #define GL2_PT_UAT_RETYPE_F_CLEAN_POC	(_GL2_PT_ULL(1) << 3) /* Clean zeroed page to PoC */
@@ -779,7 +780,7 @@ struct gl2_pt_adopt_diag {
 #define GL2_PT_UAT_SCAN_ERR_LEAF_MMIO		_GL2_PT_U(12) /* MMIO leaf target not in allowlist */
 #define GL2_PT_UAT_SCAN_ERR_SEC_ROOT		_GL2_PT_U(13) /* secondary root offset out of bounds */
 #define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM	_GL2_PT_U(14) /* RAM leaf target outside GPU FW regions */
-#define GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED	_GL2_PT_U(15) /* non-reserved child not in monitor bitmap */
+#define GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED	_GL2_PT_U(15) /* non-reserved child is not the one the monitor linked */
 #define GL2_PT_UAT_SCAN_ERR_COUNT		_GL2_PT_U(16)
 #define GL2_PT_UAT_SCAN_LOG_MAX			_GL2_PT_U(8)
 

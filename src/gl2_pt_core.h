@@ -617,10 +617,13 @@ struct gl2_pt_dma_state {
 		uint8_t clean_poc;
 		uint8_t unmediated;
 		uint8_t unmed_reason; /* GL2_DMA_INV_REASON_* when unmediated != 0 */
-		uint8_t mon_bm_count;
-		/* 0 = no monitor-written entries on page; 1..16 = mon_bm slot + 1 */
-		uint8_t mon_bm_slot[GL2_PT_UAT_MAX_REGIONS][64];
-		uint64_t mon_bm[16][GL2_PT_ENTRIES_PER_PAGE / 64U];
+		uint16_t mon_slot_count;
+		/*
+		 * Entries the monitor wrote into firmware-reserved tables, sorted by
+		 * key. [63:32] = (region << 17) | (page << 11) | index,
+		 * [31:0] = PFN of the child table the entry holds a reference on.
+		 */
+		uint64_t mon_slots[GL2_PT_UAT_MAX_OWNED_SLOTS];
 		/* Bit 63 = valid pin, [29:0] = pinned root PFN */
 		uint64_t ttbat_pins[GL2_PT_UAT_MAX_CTX][2];
 		/* Bit 31 = is_aux (root aux_cnt), [29:0] = PFN */
@@ -822,6 +825,8 @@ void gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt,
 			    struct gl2_pt_diag_view *diag);
 void gl2_pt_diag_sync_uat_scan(const struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag);
+void gl2_pt_dma_uat_diag_sync(struct gl2_pt_state *pt, uint32_t cpu_id,
+			      struct gl2_pt_diag_view *diag);
 void gl2_pt_record_adopt_precond_fail(struct gl2_pt_state *pt, int64_t err,
 				      uint64_t root_pa);
 

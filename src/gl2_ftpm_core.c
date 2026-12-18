@@ -2060,7 +2060,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			else {
 				res.rc = gl2_pt_dma_uat_tlbi(pt, cpu_id, arg0, arg1, arg2);
 				if (res.rc < 0)
-					gl2_pt_diag_sync_uat_scan(pt, diag);
+					gl2_pt_dma_uat_diag_sync(pt, cpu_id, diag);
 			}
 			break;
 		}
