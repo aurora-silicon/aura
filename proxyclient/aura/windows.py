@@ -4,7 +4,7 @@
 Importing this module never opens a device or loads the allocating proxy helpers.
 The ordinary Aura guest path is not selected by this launcher.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -83,6 +83,9 @@ CONFIG_T8152_FAST_IPI = 0x10000
 CONFIG_T8152_SOFT_GIC = 0x20000
 CONFIG_T8152_WFI = 0x40000  # real WFI at EL2, only after Phase 3 measurement (a)
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
+PSCI_SUSPEND_PROPERTY = "aura,windows-psci-suspend-v1"
+S0IX_PROPERTY = "aura,windows-s0ix-v1"
+HIBER_WRITE_PROPERTY = "aura,windows-hiber-write-v1"
 SECBOOT_PROPERTY = "aura,windows-secboot-v1"
 SECBOOT_HANDOFF_MAGIC = 0x31434553  # 'SEC1' LE
 SECBOOT_HANDOFF_VERSION = 1
@@ -350,6 +353,8 @@ class LaunchPlan:
     gic_cpuif: str = "carrier"
     wfi: str = "poll"
     nested_el2: bool = False
+    winsleep: bool = False
+    winhib: bool = False
 
 
 XFER_FIELDS = {"doorbell", "window_bytes", "serve_dir", "inbox", "compress"}
@@ -1278,6 +1283,8 @@ class HardwareSession:
         preflight.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
         preflight.windows_wfi = getattr(plan, "wfi", "poll")
         preflight.windows_nested_el2 = getattr(plan, "nested_el2", False)
+        preflight.windows_winsleep = getattr(plan, "winsleep", False)
+        preflight.windows_winhib = getattr(plan, "winhib", False)
         preflight.setup_adt()
         if guest_ram is not None:
             args = self._identity_bootargs
@@ -1336,6 +1343,8 @@ class HardwareSession:
         self.hv.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
         self.hv.windows_wfi = getattr(plan, "wfi", "poll")
         self.hv.windows_nested_el2 = getattr(plan, "nested_el2", False)
+        self.hv.windows_winsleep = getattr(plan, "winsleep", False)
+        self.hv.windows_winhib = getattr(plan, "winhib", False)
         prepare_j516c_pcie_power(self.hv)
         prepare_j316s_pcie_power(self.hv)
         self.hv.init()
@@ -1464,9 +1473,13 @@ def _record_xfer(report, session, plan):
         report["xfer"] = dict(xfer_plan_summary(plan.xfer), attached=False)
 
 
-def launch_profile(filename, device, output, session_factory=HardwareSession, guest_serial_device=None):
+def launch_profile(filename, device, output, session_factory=HardwareSession, guest_serial_device=None,
+                   winsleep=False, winhib=False):
     """Launch exactly the validated immutable image and preserve an honest receipt."""
     plan = plan_profile(filename)
+    if winsleep or winhib:
+        plan = replace(plan, winsleep=plan.winsleep or bool(winsleep),
+                       winhib=plan.winhib or bool(winhib))
     if plan.serial == "cdc":
         require(isinstance(guest_serial_device, str) and guest_serial_device,
                 "CDC logging requires an explicit guest serial device")
