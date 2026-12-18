@@ -17,3 +17,8 @@ for f in fdt fdt_ro fdt_rw fdt_wip fdt_sw fdt_empty_tree fdt_strerror fdt_check 
 done
 ${CC:-cc} $cflags tests/gl2_ptmon_host.c src/gl2_pt_core.c src/gl2_pt_dma.c src/gl2_pt_insn_scan.c src/gl2_pt_dt.c src/boot_options.c $libfdt_objs -o "$tmp/gl2-ptmon-host"
 "$tmp/gl2-ptmon-host"
+${CC:-cc} $cflags tests/gl2_ptmon_dtb_test.c src/gl2_pt_core.c src/gl2_pt_dma.c src/gl2_pt_insn_scan.c src/gl2_pt_dt.c src/boot_options.c $libfdt_objs -o "$tmp/gl2-ptmon-dtb-test"
+if [ -n "${GL2_PT_TEST_DTBS:-}" ]; then
+    # shellcheck disable=SC2086
+    "$tmp/gl2-ptmon-dtb-test" $GL2_PT_TEST_DTBS
+fi

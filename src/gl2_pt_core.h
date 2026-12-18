@@ -442,6 +442,10 @@ struct gl2_pt_dma_mmio_range {
 	uint16_t flags;
 	uint16_t tlbi_pending;  /* Queued tlbi_pins[] referencing this DART */
 	uint16_t state;         /* GL2_DMA_MMIO_S_* */
+	uint16_t tun_start;     /* First index in pt->dma.tunables[] */
+	uint16_t tun_count;     /* Number of loader-verified tunables for this DART */
+	uint8_t reason;         /* GL2_DMA_INV_REASON_* */
+	uint8_t tun_pad[3];
 };
 
 /*
@@ -461,6 +465,13 @@ struct gl2_pt_dma_tlbi_pin {
 };
 
 #define GL2_PT_MAX_DMA_SART_PINS	64U
+#define GL2_PT_MAX_DMA_TUNABLES		1024U
+
+struct gl2_pt_dma_tunable {
+	uint32_t offset;
+	uint32_t mask;
+	uint32_t value;
+};
 
 #define GL2_SART_PIN_ACTIVE		(1U << 0)
 #define GL2_SART_PIN_BOOT		(1U << 1)
@@ -483,6 +494,8 @@ struct gl2_pt_dma_state {
 	uint32_t mon_mmio_next_slot;
 	uint32_t sart_pin_count;
 	uint32_t inventory_sealed; /* 1 once loader finishes populating boot DMA inventory */
+	uint32_t tunable_count;    /* Used entries in tunables[] */
+	uint32_t tunable_overflow; /* 1 if FDT contained more tunables than fit */
 	uint64_t mon_mmio_l3_pa;
 	uint64_t tlbi_seq;
 	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];
@@ -490,6 +503,7 @@ struct gl2_pt_dma_state {
 	uint64_t ttbr_pins[GL2_PT_MAX_DMA_TTBR_PINS];
 	struct gl2_pt_dma_tlbi_pin tlbi_pins[GL2_PT_MAX_DMA_TLBI_PINS];
 	struct gl2_pt_dma_sart_pin sart_pins[GL2_PT_MAX_DMA_SART_PINS];
+	struct gl2_pt_dma_tunable tunables[GL2_PT_MAX_DMA_TUNABLES];
 };
 
 struct gl2_pt_frozen_slot {

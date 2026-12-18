@@ -39,6 +39,23 @@ _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CR
 	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&
 	       sizeof(struct gl2_pt_crash_record) == GL2_PT_CRASH_RO_SIZE,
 	       "gl2_pt_crash_record placement/size mismatch in RO_VIEW");
+_Static_assert(GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_PT_DMA_INV_RO_OFF &&
+	       GL2_PT_DMA_INV_RO_OFF + sizeof(struct gl2_pt_dma_inv_view) <= GL2_FTPM_RO_SIZE &&
+	       sizeof(struct gl2_pt_dma_inv_entry) == 24 &&
+	       sizeof(struct gl2_pt_dma_inv_view) == GL2_PT_DMA_INV_RO_SIZE &&
+	       GL2_PT_DMA_INV_MAX_ENTRIES == GL2_PT_MAX_DMA_MMIO,
+	       "gl2_pt_dma_inv_view placement/size mismatch in RO_VIEW");
+_Static_assert(GL2_DMA_INV_KIND_NONE == GL2_PT_DMA_MMIO_KIND_NONE &&
+	       GL2_DMA_INV_KIND_DART == GL2_PT_DMA_MMIO_KIND_DART &&
+	       GL2_DMA_INV_KIND_SART == GL2_PT_DMA_MMIO_KIND_SART &&
+	       GL2_DMA_INV_S_SCANNING == GL2_DMA_MMIO_S_SCANNING &&
+	       GL2_DMA_INV_S_READY == GL2_DMA_MMIO_S_READY &&
+	       GL2_DMA_INV_S_UNMEDIATED == GL2_DMA_MMIO_S_UNMEDIATED &&
+	       GL2_DMA_INV_S_HAS_CTC == GL2_DMA_MMIO_S_HAS_CTC &&
+	       GL2_DMA_INV_S_BOOT_INV == GL2_DMA_MMIO_S_BOOT_INV &&
+	       GL2_DMA_INV_S_MON_MAPPED == GL2_DMA_MMIO_S_MON_MAPPED &&
+	       GL2_DMA_INV_S_SART_SNAP == GL2_DMA_MMIO_S_SART_SNAP,
+	       "gl2_pt_dma_inv_view ABI constants mismatch internal DMA constants");
 _Static_assert(offsetof(struct gl2_pt_crash_record, magic) == 0x00 &&
 	       offsetof(struct gl2_pt_crash_record, version) == 0x04 &&
 	       offsetof(struct gl2_pt_crash_record, seq) == 0x08 &&
@@ -71,6 +88,32 @@ _Static_assert(offsetof(struct gl2_pt_cpu_start_req, kernel_root_pa) == 0 &&
 	       offsetof(struct gl2_pt_cpu_start_req, entry_va) == 40 &&
 	       offsetof(struct gl2_pt_cpu_start_req, context_arg) == 48,
 	       "gl2_pt_cpu_start_req field offsets mismatch with reset entry assembly");
+
+static void gl2_ftpm_sync_dma_inv(const struct gl2_pt_state *pt, uintptr_t base,
+				  uint64_t pa_base)
+{
+	struct gl2_pt_dma_inv_view *view =
+		(struct gl2_pt_dma_inv_view *)(base + GL2_FTPM_RO_OFF +
+					       GL2_PT_DMA_INV_RO_OFF);
+	if (__atomic_load_n(&view->magic, __ATOMIC_ACQUIRE) != GL2_PT_DMA_INV_MAGIC)
+		return;
+	uint32_t cnt = __atomic_load_n(&pt->dma.mmio_count, __ATOMIC_ACQUIRE);
+
+	if (cnt > GL2_PT_DMA_INV_MAX_ENTRIES)
+		cnt = GL2_PT_DMA_INV_MAX_ENTRIES;
+	if (cnt > view->count)
+		cnt = view->count;
+	for (uint32_t i = 0; i < cnt; i++) {
+		if (view->entries[i].pa_base == pa_base) {
+			uint16_t st = __atomic_load_n(&pt->dma.mmio[i].state, __ATOMIC_ACQUIRE);
+			uint8_t rsn = __atomic_load_n(&pt->dma.mmio[i].reason, __ATOMIC_ACQUIRE);
+
+			__atomic_store_n(&view->entries[i].reason, rsn, __ATOMIC_RELEASE);
+			__atomic_store_n(&view->entries[i].state, st, __ATOMIC_RELEASE);
+			break;
+		}
+	}
+}
 #endif
 
 /* TPM 2.0 constants */
@@ -1748,9 +1791,12 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_DART_REGISTER_MMIO:
 			if (arg3 != 0 || arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
-				res.rc = gl2_pt_dma_dart_register_mmio(pt, cpu_id,
-								       arg0, arg1, arg2);
+			else {
+				res.rc = gl2_pt_dma_dart_register_mmio_ex(pt, cpu_id,
+									  arg0, arg1, arg2,
+									  &res.val);
+				gl2_ftpm_sync_dma_inv(pt, base, arg0);
+			}
 			break;
 		case GL2_PT_OP_DART_WRITE_MMIO32:
 			if (arg3 != 0 || arg4 != 0)
@@ -1779,9 +1825,12 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		case GL2_PT_OP_SART_REGISTER_MMIO:
 			if (arg3 != 0 || arg4 != 0)
 				res.rc = GL2_PT_ERR_INVAL;
-			else
-				res.rc = gl2_pt_dma_sart_register_mmio(pt, cpu_id,
-								       arg0, arg1, arg2);
+			else {
+				res.rc = gl2_pt_dma_sart_register_mmio_ex(pt, cpu_id,
+									  arg0, arg1, arg2,
+									  &res.val);
+				gl2_ftpm_sync_dma_inv(pt, base, arg0);
+			}
 			break;
 		case GL2_PT_OP_SART_WRITE_MMIO32:
 			if (arg3 != 0 || arg4 != 0)

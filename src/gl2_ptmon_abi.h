@@ -168,6 +168,8 @@
 #define GL2_PT_CAP_MAX_PATCH_WORDS	_GL2_PT_ULL(25) /* Maximum 32-bit words per PATCH_EXEC call (64) */
 #define GL2_PT_CAP_GUEST_VBAR_SLOTS	_GL2_PT_ULL(26) /* Number of guest VBAR_EL1 registration slots (4) */
 #define GL2_PT_CAP_MAX_DMA_TLBI_PINS	_GL2_PT_ULL(27) /* Maximum deferred DART TLBI quarantine pins */
+#define GL2_PT_CAP_DMA_INV_RO_OFF	_GL2_PT_ULL(28) /* Offset of gl2_pt_dma_inv_view in RO_VIEW */
+#define GL2_PT_CAP_DMA_INV_RO_SIZE	_GL2_PT_ULL(29) /* Byte size of struct gl2_pt_dma_inv_view */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -674,6 +676,63 @@ struct gl2_pt_crash_record {
 	uint64_t orig_elr_gl1;  /* +0x68: Caller ELR_GL1 from live frame (0 if none) */
 	uint64_t orig_spsr_gl1; /* +0x70: Caller SPSR_GL1 from live frame (0 if none) */
 	uint64_t tcr_at_abort;  /* +0x78: TCR_EL1 at abort entry */
+};
+
+/*
+ * Sealed boot-time DART/SART DMA inventory published read-only in RO_VIEW
+ * (G:RW, N:RO) at offset GL2_PT_DMA_INV_RO_OFF (discoverable via
+ * GL2_PT_CAP_DMA_INV_RO_OFF / GL2_PT_CAP_DMA_INV_RO_SIZE). Entry state/reason
+ * fields are updated in place when a claim succeeds or discovers a locked DART.
+ */
+#define GL2_PT_DMA_INV_MAGIC		_GL2_PT_U(0x474c3249) /* "GL2I" */
+#define GL2_PT_DMA_INV_VERSION		_GL2_PT_U(1)
+#define GL2_PT_DMA_INV_RO_OFF		_GL2_PT_U(0xC000)     /* Sub-offset inside 64 KiB RO_VIEW */
+#define GL2_PT_DMA_INV_MAX_ENTRIES	_GL2_PT_U(128)
+#define GL2_PT_DMA_INV_RO_SIZE		_GL2_PT_U(3088)       /* 16 + 128 * 24 */
+
+#define GL2_DMA_INV_KIND_NONE		_GL2_PT_U(0)
+#define GL2_DMA_INV_KIND_DART		_GL2_PT_U(1)
+#define GL2_DMA_INV_KIND_SART		_GL2_PT_U(2)
+
+#define GL2_DMA_INV_S_SCANNING		(_GL2_PT_U(1) << 0)
+#define GL2_DMA_INV_S_READY		(_GL2_PT_U(1) << 1)
+#define GL2_DMA_INV_S_UNMEDIATED	(_GL2_PT_U(1) << 2)
+#define GL2_DMA_INV_S_HAS_CTC		(_GL2_PT_U(1) << 3)
+#define GL2_DMA_INV_S_BOOT_INV		(_GL2_PT_U(1) << 4)
+#define GL2_DMA_INV_S_MON_MAPPED	(_GL2_PT_U(1) << 5)
+#define GL2_DMA_INV_S_SART_SNAP		(_GL2_PT_U(1) << 6)
+
+#define GL2_DMA_INV_REASON_MEDIATED		_GL2_PT_U(0)  /* Clean at install (or SART) */
+#define GL2_DMA_INV_REASON_MEDIATED_QUIESCED	_GL2_PT_U(1)  /* Unlocked; stale state quiesced */
+#define GL2_DMA_INV_REASON_UNMED_COMPAT		_GL2_PT_U(2)  /* Unsupported/display/Gen3 compat */
+#define GL2_DMA_INV_REASON_UNMED_GEOMETRY	_GL2_PT_U(3)  /* Undersized (<16 KiB) or unaligned */
+#define GL2_DMA_INV_REASON_UNMED_DT_PROP	_GL2_PT_U(4)  /* bypass/retain/managed/clk-prot prop */
+#define GL2_DMA_INV_REASON_UNMED_CONSUMER	_GL2_PT_U(5)  /* display/DCP/SEP/MTP/rtkit consumer */
+#define GL2_DMA_INV_REASON_UNMED_LOCKED		_GL2_PT_U(6)  /* Hardware-locked at loader probe */
+#define GL2_DMA_INV_REASON_UNMED_LIVE_USB	_GL2_PT_U(7)  /* Active USB translation at install */
+#define GL2_DMA_INV_REASON_UNMED_POWER_FAIL	_GL2_PT_U(8)  /* Power domain missing/protected/fail */
+#define GL2_DMA_INV_REASON_UNMED_FAULT		_GL2_PT_U(9)  /* Guarded MMIO fault or stuck quiesce */
+#define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	_GL2_PT_U(10) /* Hardware-locked discovered at claim */
+
+struct gl2_pt_dma_inv_entry {
+	uint64_t pa_base;   /* +0x00: Physical base of reg[0] window */
+	uint32_t size;      /* +0x08: Byte size of reg[0] window */
+	uint16_t kind;      /* +0x0C: GL2_DMA_INV_KIND_* */
+	uint16_t flags;     /* +0x0E: GL2_PT_DART_MMIO_F_* or GL2_PT_SART_MMIO_F_* */
+	uint16_t state;     /* +0x10: Live state snapshot (GL2_DMA_INV_S_*) */
+	uint16_t tun_count; /* +0x12: Loader-verified tunable entries for this DART */
+	uint8_t reason;     /* +0x14: GL2_DMA_INV_REASON_* */
+	uint8_t pad[3];     /* +0x15: Reserved (0) */
+};
+
+struct gl2_pt_dma_inv_view {
+	uint32_t magic;            /* +0x00: GL2_PT_DMA_INV_MAGIC ("GL2I") */
+	uint32_t version;          /* +0x04: GL2_PT_DMA_INV_VERSION (1) */
+	uint32_t count;            /* +0x08: Number of valid entries (<= 128) */
+	uint16_t tunable_total;    /* +0x0C: Total loader-verified tunables */
+	uint8_t tunable_overflow;  /* +0x0E: Non-zero if tunable table overflowed */
+	uint8_t pad;               /* +0x0F: Reserved (0) */
+	struct gl2_pt_dma_inv_entry entries[GL2_PT_DMA_INV_MAX_ENTRIES]; /* +0x10 */
 };
 
 #endif /* !__ASSEMBLER__ */

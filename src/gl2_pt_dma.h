@@ -27,10 +27,33 @@ int64_t gl2_pt_dma_retype_to_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_dma_retype_from_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
 				       uint64_t page_pa);
 
+/* Packed diagnostic detail returned in x1 on REGISTER_MMIO failure */
+#define GL2_DMA_CLAIM_ERR_NOT_IN_INV	1U
+#define GL2_DMA_CLAIM_ERR_FLAGS		2U
+#define GL2_DMA_CLAIM_ERR_ALIAS		3U
+#define GL2_DMA_CLAIM_ERR_TCR_STUCK	4U
+#define GL2_DMA_CLAIM_ERR_TTBR_STUCK	5U
+#define GL2_DMA_CLAIM_ERR_TLBI_TMO	6U
+#define GL2_DMA_CLAIM_ERR_PIN_OVF	7U
+#define GL2_DMA_CLAIM_ERR_MON_MAP	8U
+#define GL2_DMA_CLAIM_ERR_SART_SNAP	9U
+
+static inline uint64_t gl2_dma_claim_detail(uint32_t reason, uint32_t sid,
+					    uint32_t off, uint32_t val)
+{
+	return ((uint64_t)(reason & 0xFFU) << 56) |
+	       ((uint64_t)(sid & 0xFFU) << 48) |
+	       ((uint64_t)(off & 0xFFFFU) << 32) |
+	       (uint64_t)val;
+}
+
 /* DART mediation operations (0x0120..0x0124) */
 int64_t gl2_pt_dma_dart_register_mmio(struct gl2_pt_state *pt, uint32_t cpu_id,
 				      uint64_t pa_base, uint64_t size,
 				      uint64_t flags);
+int64_t gl2_pt_dma_dart_register_mmio_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+					 uint64_t pa_base, uint64_t size,
+					 uint64_t flags, uint64_t *detail_out);
 int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 				     uint64_t mmio_va, uint64_t val64,
 				     uint64_t flags);
@@ -52,6 +75,9 @@ int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 int64_t gl2_pt_dma_sart_register_mmio(struct gl2_pt_state *pt, uint32_t cpu_id,
 				      uint64_t pa_base, uint64_t size,
 				      uint64_t flags);
+int64_t gl2_pt_dma_sart_register_mmio_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+					 uint64_t pa_base, uint64_t size,
+					 uint64_t flags, uint64_t *detail_out);
 int64_t gl2_pt_dma_sart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 				     uint64_t mmio_va, uint64_t val64,
 				     uint64_t flags);

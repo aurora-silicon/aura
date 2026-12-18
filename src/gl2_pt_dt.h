@@ -8,9 +8,18 @@
 
 struct gl2_pt_state;
 
-typedef bool (*gl2_pt_dart_locked_fn)(const void *fdt, int node, uint64_t pa,
-				      uint64_t size, uint32_t dart_flags,
-				      void *opaque);
+enum gl2_pt_dart_probe_result {
+	GL2_DART_PROBE_MEDIATED = 0,          /* Clean at install; keep mediated */
+	GL2_DART_PROBE_MEDIATED_QUIESCED,     /* Unlocked; stale state quiesced; keep mediated */
+	GL2_DART_PROBE_UNMEDIATED_LOCKED,     /* Hardware-locked by firmware */
+	GL2_DART_PROBE_UNMEDIATED_LIVE,       /* Live stream inherited by active consumer */
+	GL2_DART_PROBE_UNMEDIATED_POWER_FAIL, /* Power domain missing, protected, or failed on */
+	GL2_DART_PROBE_UNMEDIATED_FAULT,      /* Guarded MMIO fault or stuck quiesce */
+};
+
+typedef enum gl2_pt_dart_probe_result (*gl2_pt_dart_probe_fn)(
+	const void *fdt, int node, uint64_t pa, uint64_t size,
+	uint32_t dart_flags, bool may_inherit_live, void *opaque);
 
 /*
  * Add one DART or SART MMIO window to the boot-time monitor inventory prior to
@@ -22,14 +31,15 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 			     bool unmediated);
 
 /*
- * Walk the handoff FDT @fdt and record every DART and SART register window in
- * @pt->dma.mmio[], marking exempt classes (Gen3/unsupported, display/DCP,
- * firmware-locked, bypass/retained/managed, live RTKit, undersized) as
- * unmediated, then seal the inventory. Fails closed (-1) if any node overflows
- * GL2_PT_MAX_DMA_MMIO or conflicts with another window.
+ * Walk the handoff FDT @fdt and record reg[0] of every DART and SART node in
+ * @pt->dma.mmio[], marking exempt classes (Gen3/unsupported, display/DCP/SEP,
+ * firmware-locked, bypass/retained/managed, live RTKit/MTP, unreadable,
+ * undersized/unaligned) as unmediated, then seal the inventory. Fails closed
+ * (-1) if any node overflows GL2_PT_MAX_DMA_MMIO or conflicts with another
+ * window.
  */
 int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
-				  gl2_pt_dart_locked_fn is_locked_fn,
+				  gl2_pt_dart_probe_fn probe_fn,
 				  void *opaque, size_t *total_out,
 				  size_t *unmediated_out);
 
