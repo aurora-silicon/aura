@@ -244,6 +244,7 @@
 #define GL2_PT_DIAG_RESET_OFF		_GL2_PT_U(10304)      /* offsetof(gl2_pt_diag_view, cpu_reset) */
 #define GL2_PT_DIAG_ADOPT_OFF		_GL2_PT_U(10816)      /* offsetof(gl2_pt_diag_view, adopt_fail), ABI v1.12 */
 #define GL2_PT_DIAG_UAT_SCAN_OFF	_GL2_PT_U(10880)      /* offsetof(gl2_pt_diag_view, uat_scan_fail) */
+#define GL2_PT_DIAG_UAT_SCAN_LOG_OFF	_GL2_PT_U(10928)      /* offsetof(gl2_pt_diag_view, uat_scan_log) */
 #define GL2_PT_BREADCRUMB_OP_MASK	_GL2_PT_ULL(0xFFFF)
 #define GL2_PT_BREADCRUMB_SEQ_SHIFT	_GL2_PT_U(16)
 
@@ -769,6 +770,8 @@ struct gl2_pt_adopt_diag {
 #define GL2_PT_UAT_SCAN_ERR_SEC_ROOT		_GL2_PT_U(13) /* secondary root offset out of bounds */
 #define GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM	_GL2_PT_U(14) /* RAM leaf target outside GPU FW regions */
 #define GL2_PT_UAT_SCAN_ERR_CHILD_UNOWNED	_GL2_PT_U(15) /* non-reserved child not in monitor bitmap */
+#define GL2_PT_UAT_SCAN_ERR_COUNT		_GL2_PT_U(16)
+#define GL2_PT_UAT_SCAN_LOG_MAX			_GL2_PT_U(8)
 
 #define GL2_PT_UAT_SCAN_F_IN_ADOPT		(_GL2_PT_U(1) << 0)
 #define GL2_PT_UAT_SCAN_F_SEC_ROOT		(_GL2_PT_U(1) << 1)
@@ -795,6 +798,34 @@ struct gl2_pt_uat_scan_diag {
 	uint64_t reserved;    /* +0x28: Reserved (0), pads struct to 48 bytes */
 };
 
+/*
+ * Single recorded entry inside gl2_pt_uat_scan_log (32 bytes, aligned).
+ */
+struct gl2_pt_uat_scan_entry {
+	uint64_t pte;         /* +0x00: Raw offending descriptor */
+	uint64_t target_pa;   /* +0x08: Extracted child/leaf PA (0 if N/A) */
+	uint64_t table_pa;    /* +0x10: Physical address of scanned table page */
+	uint16_t entry_idx;   /* +0x18: Entry index inside table page (0..2047) */
+	uint8_t  region_role; /* +0x1A: GL2_PT_UAT_ROLE_* */
+	uint8_t  page_idx;    /* +0x1B: Page index inside region (0..63) */
+	uint8_t  level;       /* +0x1C: Table level (2=L1 root, 1=L2, 0=L3) */
+	uint8_t  reason;      /* +0x1D: GL2_PT_UAT_SCAN_ERR_* */
+	uint8_t  target_type; /* +0x1E: GL2_PT_FRAME_* (0xFF if N/A) */
+	uint8_t  flags;       /* +0x1F: GL2_PT_UAT_SCAN_F_* */
+};
+
+/*
+ * Multi-failure summary for the last failed GPU UAT firmware-table scan
+ * (336 bytes, aligned). Appended at GL2_PT_DIAG_UAT_SCAN_LOG_OFF (10928).
+ */
+struct gl2_pt_uat_scan_log {
+	uint64_t seq;                                      /* +0x00: Matches uat_scan_fail.seq */
+	uint32_t total_count;                              /* +0x08: Total refusals in scan */
+	uint32_t recorded;                                 /* +0x0C: Valid entries[] (0..8) */
+	uint32_t reason_counts[GL2_PT_UAT_SCAN_ERR_COUNT]; /* +0x10: Per-reason refusal counts */
+	struct gl2_pt_uat_scan_entry entries[GL2_PT_UAT_SCAN_LOG_MAX]; /* +0x50: Distinct entries */
+};
+
 struct gl2_pt_diag_view {
 	uint32_t magic;              /* GL2_PT_DIAG_MAGIC ("GL2D") */
 	uint32_t abi_version;        /* GL2_PT_ABI_VERSION */
@@ -807,6 +838,7 @@ struct gl2_pt_diag_view {
 	struct gl2_pt_cpu_reset_diag cpu_reset[GL2_PT_MAX_CPUS]; /* +10304 (0x2840), ABI v1.8 */
 	struct gl2_pt_adopt_diag adopt_fail;                     /* +10816 (0x2A40), ABI v1.12 */
 	struct gl2_pt_uat_scan_diag uat_scan_fail;               /* +10880 (0x2A80) */
+	struct gl2_pt_uat_scan_log uat_scan_log;                 /* +10928 (0x2AB0) */
 };
 
 /*

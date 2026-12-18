@@ -3980,7 +3980,7 @@ static void test_secondary_reset_diag_v18(void)
 	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
 	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
-	assert(sizeof(struct gl2_pt_diag_view) == 10928U);
+	assert(sizeof(struct gl2_pt_diag_view) == 11264U);
 	assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF);
 
 	/* Distinct secondary reset abort reason codes */
@@ -3997,12 +3997,12 @@ static void test_secondary_reset_diag_v18(void)
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_DIAG_RO_OFF, &val) == GL2_PT_OK &&
 	       val == GL2_PT_DIAG_RO_OFF);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_DIAG_RO_SIZE, &val) == GL2_PT_OK &&
-	       val == sizeof(struct gl2_pt_diag_view) && val == 10928ULL);
+	       val == sizeof(struct gl2_pt_diag_view) && val == 11264ULL);
 	env_destroy(&env);
 
 	env_init_regs(&env);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_DIAG_RO_SIZE, &val) == GL2_PT_OK &&
-	       val == 10928ULL);
+	       val == 11264ULL);
 
 	/* Verify cpu_reset[slot] milestone & failure bitfield encoding/decoding */
 	assert(GL2_PT_RESET_ST_NONE == 0U);
@@ -12792,6 +12792,136 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	       GL2_PT_ERR_ACCES);
 	assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_SEC_ROOT);
 	env_destroy(&env);
+
+	/* 2h. Firmware self-map admission & refusals, plus multi-failure diagnostic log */
+	{
+		env_init(&env);
+		const uint64_t pfn_fw_r = 600; /* 8 pages: 0=root, 1=l2, 2=l3, 3=unlatched_l2 */
+		const uint64_t pfn_rl2 = 610;  /* RES_TABLE */
+		const uint64_t pfn_ttb = 611;  /* TTBAT */
+		const uint64_t pfn_ku = 612;   /* kernel-made GPU_UAT_PT */
+		const uint64_t pfn_dart = 613; /* DART_PT */
+		const uint64_t pfn_cpt = 614;  /* CPU PT */
+		const uint64_t pfn_frz = 615;  /* frozen ORDINARY */
+		const uint64_t pfn_oth = 616;  /* reserved-flagged GPU_UAT_PT outside u->res_* */
+		const uint64_t pfn_bad0 = 620; /* ordinary RAM outside fw_mem (10 pages) */
+		const uint64_t self_attr = 0x00200000000004cbULL;
+
+		env.pt.dma.inventory_sealed = 1U;
+		test_uat_inv_add_ex(&env.pt, pfn_pa(pfn_fw_r), 8ULL * GL2_PT_PAGE_SIZE,
+				    GL2_PT_UAT_ROLE_FW_ROOT, 0U);
+		test_uat_inv_add_ex(&env.pt, pfn_pa(pfn_rl2), GL2_PT_PAGE_SIZE,
+				    GL2_PT_UAT_ROLE_RES_TABLE, 0U);
+		test_uat_inv_add_ex(&env.pt, pfn_pa(pfn_ttb), GL2_PT_PAGE_SIZE,
+				    GL2_PT_UAT_ROLE_TTBAT, 0U);
+		((uint64_t *)pfn_va(&env, pfn_fw_r))[0] = pfn_pa(pfn_fw_r + 1) | 3ULL;
+		((uint64_t *)pfn_va(&env, pfn_fw_r + 1))[0] = pfn_pa(pfn_fw_r + 2) | 3ULL;
+		assert(gl2_pt_dma_adopt_finalize(&env.pt) == GL2_PT_OK);
+
+		/* Prepare non-ordinary targets */
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ku),
+				     GL2_PT_FRAME_GPU_UAT_PT, 0, 0) == GL2_PT_OK);
+		env.frames[pfn_dart] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 0, 0, false, 0, 0, 0);
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_cpt),
+				     GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+		env.frames[pfn_frz] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, 0, 0, 0) |
+				      GL2_FR_FROZEN;
+		env.frames[pfn_oth] = gl2_fr_make(GL2_PT_FRAME_GPU_UAT_PT, 0, 0, false, 0, 0, 1) |
+				      GL2_FR_UAT_RESERVED;
+
+		uint64_t *l3 = (uint64_t *)pfn_va(&env, pfn_fw_r + 2);
+
+		/* Same-GPU reserved table self-maps (FW_ROOT, RES_TABLE, TTBAT) accepted, ref_cnt == 0 */
+		l3[2032] = pfn_pa(pfn_fw_r) | self_attr;
+		l3[2033] = pfn_pa(pfn_rl2) | self_attr;
+		l3[2034] = pfn_pa(pfn_ttb) | self_attr;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_fw_r]) == 0ULL);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_rl2]) == 0ULL);
+		assert(gl2_fr_ref_cnt(env.frames[pfn_ttb]) == 0ULL);
+
+		/* Kernel-made GPU table refused */
+		l3[0] = pfn_pa(pfn_ku) | self_attr;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		/* IOMMU (DART) table refused */
+		l3[0] = pfn_pa(pfn_dart) | self_attr;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		/* CPU page table refused */
+		l3[0] = pfn_pa(pfn_cpt) | self_attr;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		/* Reserved-flagged GPU table outside this GPU's sealed inventory refused */
+		l3[0] = pfn_pa(pfn_oth) | self_attr;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		/* Frozen ordinary frame refused */
+		l3[0] = pfn_pa(pfn_frz) | leaf_attr;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN);
+		/* Frozen reserved GPU table frame refused */
+		env.frames[pfn_ttb] |= GL2_FR_FROZEN;
+		l3[0] = 0ULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env.pt.dma.uat.scan_fail.reason == GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN);
+		env.frames[pfn_ttb] &= ~GL2_FR_FROZEN;
+
+		/* Multi-failure diagnostic: records up to 8 distinct failures + per-reason counts,
+		 * continues past first failure, and does NOT latch levels on a failed scan. */
+		((uint64_t *)pfn_va(&env, pfn_fw_r))[1] = pfn_pa(pfn_fw_r + 3) | 3ULL; /* candidate L2 */
+		l3[0] = 0x1ULL; /* BAD_DESC (1) */
+		l3[1] = 0x1ULL; /* duplicate BAD_DESC */
+		l3[2] = pfn_pa(pfn_ku) | self_attr; /* LEAF_NOT_ORD (1) */
+		l3[3] = pfn_pa(pfn_frz) | leaf_attr; /* LEAF_FROZEN (1) */
+		for (uint32_t k = 0; k < 7U; k++)
+			l3[10 + k] = pfn_pa(pfn_bad0 + k) | leaf_attr; /* 7 distinct LEAF_NOT_FW_MEM */
+		l3[20] = pfn_pa(pfn_bad0) | leaf_attr; /* duplicate LEAF_NOT_FW_MEM */
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_ERR_ACCES);
+		assert(gl2_fr_level(env.frames[pfn_fw_r + 3]) == 0U); /* no level latch on fail */
+		assert(env.pt.dma.uat.scan_log.seq == env.pt.dma.uat.scan_fail.seq);
+		assert(env.pt.dma.uat.scan_log.total_count == 12U);
+		assert(env.pt.dma.uat.scan_log.recorded == GL2_PT_UAT_SCAN_LOG_MAX);
+		assert(env.pt.dma.uat.scan_log.reason_counts[GL2_PT_UAT_SCAN_ERR_BAD_DESC] == 2U);
+		assert(env.pt.dma.uat.scan_log.reason_counts[GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD] == 1U);
+		assert(env.pt.dma.uat.scan_log.reason_counts[GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN] == 1U);
+		assert(env.pt.dma.uat.scan_log.reason_counts[GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM] == 8U);
+		assert(env.pt.dma.uat.scan_log.entries[0].reason == GL2_PT_UAT_SCAN_ERR_BAD_DESC);
+		assert(env.pt.dma.uat.scan_log.entries[1].reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_ORD);
+		assert(env.pt.dma.uat.scan_log.entries[2].reason == GL2_PT_UAT_SCAN_ERR_LEAF_FROZEN);
+		assert(env.pt.dma.uat.scan_log.entries[3].reason == GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM);
+
+		struct gl2_pt_diag_view mdiag;
+
+		memset(&mdiag, 0, sizeof(mdiag));
+		mdiag.magic = GL2_PT_DIAG_MAGIC;
+		gl2_pt_diag_sync_uat_scan(&env.pt, &mdiag);
+		assert(mdiag.uat_scan_log.seq == env.pt.dma.uat.scan_fail.seq);
+		assert(mdiag.uat_scan_log.total_count == 12U);
+		assert(mdiag.uat_scan_log.recorded == GL2_PT_UAT_SCAN_LOG_MAX);
+		assert(mdiag.uat_scan_log.reason_counts[GL2_PT_UAT_SCAN_ERR_LEAF_NOT_FW_MEM] == 8U);
+		assert(mdiag.uat_scan_log.entries[7].target_pa == pfn_pa(pfn_bad0 + 4));
+
+		/* Subsequent passing scan preserves last failure record and latches candidate L2 */
+		uint64_t prev_seq = env.pt.dma.uat.scan_fail.seq;
+
+		l3[0] = l3[1] = l3[2] = l3[3] = l3[20] = 0ULL;
+		for (uint32_t k = 0; k < 7U; k++)
+			l3[10 + k] = 0ULL;
+		assert(gl2_pt_dma_uat_tlbi(&env.pt, 0, GL2_PT_UAT_TLBI_INVAL_RESERVED, 0, 0) ==
+		       GL2_PT_OK);
+		assert(env.pt.dma.uat.scan_fail.seq == prev_seq);
+		assert(gl2_fr_level(env.frames[pfn_fw_r + 3]) == 1U);
+		env_destroy(&env);
+	}
 }
 
 int main(void)

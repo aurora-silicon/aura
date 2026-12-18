@@ -35,7 +35,10 @@ _Static_assert(offsetof(struct gl2_pt_diag_view, cpus) == 64 &&
 	       sizeof(struct gl2_pt_adopt_diag) == 64 &&
 	       offsetof(struct gl2_pt_diag_view, uat_scan_fail) == GL2_PT_DIAG_UAT_SCAN_OFF &&
 	       sizeof(struct gl2_pt_uat_scan_diag) == 48 &&
-	       sizeof(struct gl2_pt_diag_view) == 10928,
+	       offsetof(struct gl2_pt_diag_view, uat_scan_log) == GL2_PT_DIAG_UAT_SCAN_LOG_OFF &&
+	       sizeof(struct gl2_pt_uat_scan_entry) == 32 &&
+	       sizeof(struct gl2_pt_uat_scan_log) == 336 &&
+	       sizeof(struct gl2_pt_diag_view) == 11264,
 	       "gl2_pt_diag_view offsets mismatch with entry assembly");
 _Static_assert(GL2_PT_DIAG_RO_OFF + sizeof(struct gl2_pt_diag_view) <= GL2_PT_CRASH_RO_OFF &&
 	       GL2_PT_CRASH_RO_OFF + sizeof(struct gl2_pt_crash_record) <= GL2_FTPM_RO_SIZE &&

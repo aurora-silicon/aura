@@ -626,6 +626,7 @@ struct gl2_pt_dma_state {
 		/* Bit 31 = is_aux (root aux_cnt), [29:0] = PFN */
 		uint32_t tlbi_pins[GL2_PT_UAT_MAX_TLBI_PINS];
 		struct gl2_pt_uat_scan_diag scan_fail;
+		struct gl2_pt_uat_scan_log scan_log;
 	} uat;
 };
 
