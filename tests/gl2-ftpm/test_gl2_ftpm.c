@@ -95,6 +95,359 @@ size_t test_submit(const uint8_t *cmd, size_t n, uint8_t *reply)
 }
 #endif
 
+static size_t submit_wire(struct gl2_ftpm_mailbox *mb, const uint8_t *cmd, size_t len)
+{
+	size_t n;
+	submit_tpm2(mb, cmd, len, NULL, &n);
+	assert(n == ftpm_get_be32(mb->resp_buf + 2));
+	return n;
+}
+
+static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
+			 struct gl2_ftpm_mailbox *mb, uint8_t sign_pub[88], uint8_t signature[72])
+{
+	uint8_t cmd[2048];
+	uint32_t p;
+
+	/* Helper macro: append password session auth (RS_PW, empty pw) */
+#define APPEND_PW_AUTH(buf, pos) do { \
+		ftpm_put_be32((buf) + (pos), 9); (pos) += 4; \
+		ftpm_put_be32((buf) + (pos), TPM2_RS_PW); (pos) += 4; \
+		ftpm_put_be16((buf) + (pos), 0); (pos) += 2; \
+		(buf)[(pos)++] = 0; \
+		ftpm_put_be16((buf) + (pos), 0); (pos) += 2; \
+	} while (0)
+
+	/* CreatePrimary (SRK P-256 storage key under RH_OWNER) */
+	p = 10;
+	ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	/* inSensitive: empty */
+	ftpm_put_be16(cmd + p, 4); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	/* inPublic: ECC SHA256 restricted|decrypt|userWithAuth */
+	uint8_t srk_tmpl[26] = {0};
+	ftpm_put_be16(srk_tmpl + 0, TPM2_ALG_ECC);
+	ftpm_put_be16(srk_tmpl + 2, TPM2_ALG_SHA256);
+	ftpm_put_be32(srk_tmpl + 4, FTPM_PRIMARY);
+	ftpm_put_be16(srk_tmpl + 8, 0);
+	memcpy(srk_tmpl + 10, ftpm_storage_params, sizeof(ftpm_storage_params));
+	ftpm_put_be16(cmd + p, sizeof(srk_tmpl)); p += 2;
+	memcpy(cmd + p, srk_tmpl, sizeof(srk_tmpl)); p += sizeof(srk_tmpl);
+	memset(cmd + p, 0, 6); p += 6;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CREATE_PRIMARY);
+	int64_t rlen = submit_wire(mb, cmd, p);
+	assert(rlen > 30 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint32_t srk_h = ftpm_get_be32(mb->resp_buf + 10);
+	assert((srk_h & 0xFF000000U) == 0x80000000U && srk_h != GL2_FTPM_AK_HANDLE);
+
+	/* Create + Load child ECC P-256 signing key under SRK */
+	p = 10;
+	ftpm_put_be32(cmd + p, srk_h); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	ftpm_put_be16(cmd + p, 4); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	uint8_t sign_tmpl[24] = {0};
+	ftpm_put_be16(sign_tmpl + 0, TPM2_ALG_ECC);
+	ftpm_put_be16(sign_tmpl + 2, TPM2_ALG_SHA256);
+	ftpm_put_be32(sign_tmpl + 4, FTPM_SIGNING);
+	ftpm_put_be16(sign_tmpl + 8, 0);
+	memcpy(sign_tmpl + 10, ftpm_sign_params, sizeof(ftpm_sign_params));
+	ftpm_put_be16(cmd + p, sizeof(sign_tmpl)); p += 2;
+	memcpy(cmd + p, sign_tmpl, sizeof(sign_tmpl)); p += sizeof(sign_tmpl);
+	memset(cmd + p, 0, 6); p += 6;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CREATE);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen > 100 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint32_t roff = 14; /* skip hdr(10) + paramSize(4) */
+	uint16_t priv_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+	uint8_t child_priv[512];
+	assert(priv_len <= sizeof(child_priv));
+	memcpy(child_priv, mb->resp_buf + roff, priv_len); roff += priv_len;
+	uint16_t pub_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+	uint8_t child_pub[256];
+	assert(pub_len <= sizeof(child_pub));
+	memcpy(child_pub, mb->resp_buf + roff, pub_len);
+
+	/* Load child signing key */
+	p = 10;
+	ftpm_put_be32(cmd + p, srk_h); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	ftpm_put_be16(cmd + p, priv_len); p += 2;
+	memcpy(cmd + p, child_priv, priv_len); p += priv_len;
+	ftpm_put_be16(cmd + p, pub_len); p += 2;
+	memcpy(cmd + p, child_pub, pub_len); p += pub_len;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_LOAD);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen > 20 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint32_t sign_h = ftpm_get_be32(mb->resp_buf + 10);
+
+	/* Sign a 32B digest for independent verification */
+	uint8_t msg_digest[32];
+	ftpm_sha256_once((const uint8_t *)"sso-oidc-token-2026", 19, msg_digest);
+	p = 10;
+	ftpm_put_be32(cmd + p, sign_h); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	ftpm_put_be16(cmd + p, 32); p += 2;
+	memcpy(cmd + p, msg_digest, 32); p += 32;
+	ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+	ftpm_put_be16(cmd + p, 0x8024); p += 2;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_SIGN);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen == 91 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	memcpy(sign_pub, child_pub, 88);
+	memcpy(signature, mb->resp_buf + 14, 72);
+
+	/* Adversarial: Sign(AK 0x80000000) MUST be refused! */
+	ftpm_put_be32(cmd + 10, GL2_FTPM_AK_HANDLE);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen == 10 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_HANDLE);
+
+	/* ContextSave + FlushContext + ContextLoad (for Linux /dev/tpmrm0!) */
+	p = 10;
+	ftpm_put_be32(cmd + p, sign_h); p += 4;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_SAVE);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen > 60 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint8_t saved_ctx[1024];
+	uint32_t saved_ctx_len = (uint32_t)(rlen - 10);
+	assert(saved_ctx_len <= sizeof(saved_ctx));
+	memcpy(saved_ctx, mb->resp_buf + 10, saved_ctx_len);
+
+	/* Flush original transient object, verify ContextSave on missing -> TPM2_RC_REFERENCE_H0 */
+	ftpm_put_be32(cmd + 6, TPM2_CC_FLUSH_CONTEXT);
+	assert(submit_wire(mb, cmd, 14) == 10);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_SAVE);
+	assert(submit_wire(mb, cmd, 14) == 10);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_REFERENCE_H0);
+
+	/* Tampered ContextLoad MUST fail with TPM2_RC_INTEGRITY */
+	p = 10;
+	memcpy(cmd + p, saved_ctx, saved_ctx_len);
+	cmd[p + saved_ctx_len - 1] ^= 0x01;
+	p += saved_ctx_len;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_LOAD);
+	assert(submit_wire(mb, cmd, p) == 10);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_INTEGRITY);
+
+	/* Valid ContextLoad restores key */
+	cmd[10 + saved_ctx_len - 1] ^= 0x01;
+	assert(submit_wire(mb, cmd, p) == 14);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	assert(sign_h == ftpm_get_be32(mb->resp_buf + 10));
+
+	/* Trial PolicyPCR -> Create KEYEDHASH -> Load -> PolicyPCR Unseal (pass, then fail on extend) */
+	p = 10;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be16(cmd + p, 16); p += 2;
+	memset(cmd + p, 0x42, 16); p += 16; /* nonceCaller */
+	ftpm_put_be16(cmd + p, 0); p += 2;  /* encryptedSalt */
+	cmd[p++] = TPM2_SE_TRIAL;
+	ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen == 32 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint32_t trial_sh = ftpm_get_be32(mb->resp_buf + 10);
+
+	/* PolicyPCR on PCR 0 + PCR 10 */
+	p = 10;
+	ftpm_put_be32(cmd + p, trial_sh); p += 4;
+	ftpm_put_be16(cmd + p, 0); p += 2; /* empty expected digest -> use live PCRs */
+	ftpm_put_be32(cmd + p, 1); p += 4; /* 1 bank */
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	cmd[p++] = 3; cmd[p++] = 0x01; cmd[p++] = 0x04; cmd[p++] = 0x00; /* PCR 0 & 10 */
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_PCR);
+	assert(submit_wire(mb, cmd, p) == 10);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+	/* PolicyGetDigest */
+	p = 14;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_GET_DIGEST);
+	ftpm_put_be32(cmd + 10, trial_sh);
+	assert(submit_wire(mb, cmd, p) == 44);
+	uint8_t pcr_policy[32];
+	memcpy(pcr_policy, mb->resp_buf + 12, 32);
+
+	/* Create KEYEDHASH sealed secret bound to pcr_policy (NO userWithAuth!) */
+	const char *secret_str = "luks-root-passphrase-2026";
+	uint16_t secret_len = (uint16_t)strlen(secret_str);
+	p = 10;
+	ftpm_put_be32(cmd + p, srk_h); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	ftpm_put_be16(cmd + p, (uint16_t)(4 + secret_len)); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + p, secret_len); p += 2;
+	memcpy(cmd + p, secret_str, secret_len); p += secret_len;
+	ftpm_put_be16(cmd + p, 46); p += 2;
+	ftpm_put_be16(cmd + p, TPM2_ALG_KEYEDHASH); p += 2;
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	ftpm_put_be32(cmd + p, TPMA_OBJ_FIXED_TPM | TPMA_OBJ_FIXED_PARENT); p += 4;
+	ftpm_put_be16(cmd + p, 32); p += 2;
+	memcpy(cmd + p, pcr_policy, 32); p += 32;
+	ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+	memset(cmd + p, 0, 8); p += 8;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CREATE);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen > 100 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	roff = 14;
+	uint16_t kh_priv_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+	uint8_t kh_priv[512];
+	assert(kh_priv_len <= sizeof(kh_priv));
+	memcpy(kh_priv, mb->resp_buf + roff, kh_priv_len); roff += kh_priv_len;
+	uint16_t kh_pub_len = ftpm_get_be16(mb->resp_buf + roff); roff += 2;
+	uint8_t kh_pub[256];
+	assert(kh_pub_len <= sizeof(kh_pub));
+	memcpy(kh_pub, mb->resp_buf + roff, kh_pub_len);
+
+	/* Load KEYEDHASH */
+	p = 10;
+	ftpm_put_be32(cmd + p, srk_h); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	ftpm_put_be16(cmd + p, kh_priv_len); p += 2;
+	memcpy(cmd + p, kh_priv, kh_priv_len); p += kh_priv_len;
+	ftpm_put_be16(cmd + p, kh_pub_len); p += 2;
+	memcpy(cmd + p, kh_pub, kh_pub_len); p += kh_pub_len;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_LOAD);
+	assert(submit_wire(mb, cmd, p) > 20);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint32_t kh_h = ftpm_get_be32(mb->resp_buf + 10);
+
+	/* StartAuthSession(POLICY) + PolicyPCR + ContextSave/Load session + Unseal PASS */
+	p = 10;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be16(cmd + p, 16); p += 2;
+	memset(cmd + p, 0x43, 16); p += 16;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	cmd[p++] = TPM2_SE_POLICY;
+	ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
+	assert(submit_wire(mb, cmd, p) == 32);
+	uint32_t pol_sh = ftpm_get_be32(mb->resp_buf + 10);
+
+	p = 10;
+	ftpm_put_be32(cmd + p, pol_sh); p += 4;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be32(cmd + p, 1); p += 4;
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	cmd[p++] = 3; cmd[p++] = 0x01; cmd[p++] = 0x04; cmd[p++] = 0x00;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_PCR);
+	assert(submit_wire(mb, cmd, p) == 10);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+	/* Verify session ContextSave/Load preserves exact handle pol_sh */
+	p = 14;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_SAVE);
+	ftpm_put_be32(cmd + 10, pol_sh);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen == 60 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	uint32_t sctx_len = (uint32_t)(rlen - 10);
+	memcpy(saved_ctx, mb->resp_buf + 10, sctx_len);
+	p = 10 + sctx_len;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CONTEXT_LOAD);
+	memcpy(cmd + 10, saved_ctx, sctx_len);
+	assert(submit_wire(mb, cmd, p) == 14);
+	assert(ftpm_get_be32(mb->resp_buf + 10) == pol_sh);
+
+	/* Unseal with valid PolicyPCR session -> exact secret! */
+	p = 10;
+	ftpm_put_be32(cmd + p, kh_h); p += 4;
+	ftpm_put_be32(cmd + p, 9); p += 4;
+	ftpm_put_be32(cmd + p, pol_sh); p += 4;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	cmd[p++] = 0; /* auto-flush session */
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_UNSEAL);
+	rlen = submit_wire(mb, cmd, p);
+	assert(rlen == (int64_t)(10 + 4 + 2 + secret_len + 5 + 16));
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	assert(ftpm_get_be16(mb->resp_buf + 14) == secret_len);
+	assert(memcmp(mb->resp_buf + 16, secret_str, secret_len) == 0);
+
+	/* Mutate PCR 10 -> fresh PolicyPCR + Unseal MUST FAIL with TPM2_RC_POLICY_FAIL */
+	uint8_t mut[32];
+	memset(mut, 0xEE, 32);
+	ftpm_pcr_extend_locked(st, ro, 10, mut, GL2_FTPM_EV_RUNTIME_EXT, "pcr10-mutate");
+	p = 10;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	ftpm_put_be16(cmd + p, 16); p += 2;
+	memset(cmd + p, 0x44, 16); p += 16;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	cmd[p++] = TPM2_SE_POLICY;
+	ftpm_put_be16(cmd + p, TPM2_ALG_NULL); p += 2;
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
+	assert(submit_wire(mb, cmd, p) == 32);
+	uint32_t pol_sh2 = ftpm_get_be32(mb->resp_buf + 10);
+
+	p = 10;
+	ftpm_put_be32(cmd + p, pol_sh2); p += 4;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be32(cmd + p, 1); p += 4;
+	ftpm_put_be16(cmd + p, TPM2_ALG_SHA256); p += 2;
+	cmd[p++] = 3; cmd[p++] = 0x01; cmd[p++] = 0x04; cmd[p++] = 0x00;
+	ftpm_put_be16(cmd + 0, TPM2_ST_NO_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_POLICY_PCR);
+	assert(submit_wire(mb, cmd, p) == 10);
+
+	p = 10;
+	ftpm_put_be32(cmd + p, kh_h); p += 4;
+	ftpm_put_be32(cmd + p, 9); p += 4;
+	ftpm_put_be32(cmd + p, pol_sh2); p += 4;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	cmd[p++] = 0;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_UNSEAL);
+	assert(submit_wire(mb, cmd, p) == 10);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_POLICY_FAIL);
+#undef APPEND_PW_AUTH
+}
+
 int main(int argc, char **argv)
 {
 	struct gl2_ftpm_state *st;
@@ -367,9 +720,14 @@ int main(int argc, char **argv)
 	test_esys();
 #endif
 
+	uint8_t sign_pub[88], signature[72];
+	test_objects(st, ro, mb, sign_pub, signature);
+
 	/* Optional JSON dump for Python cryptography independent verification */
 	if (argc == 2 && strcmp(argv[1], "--json") == 0) {
-		printf("{\"log\":\""); hex_print(stdout, ro->tcg_log, ro->tcg_log_len);
+		printf("{\"sign_pub\":\""); hex_print(stdout, sign_pub, 88);
+		printf("\",\"signature\":\""); hex_print(stdout, signature, 72);
+		printf("\",\"log\":\""); hex_print(stdout, ro->tcg_log, ro->tcg_log_len);
 		printf("\",\"public\":\""); hex_print(stdout, rsp + 12, 88);
 		printf("\",\"nonce\":\""); hex_print(stdout, nonce, 32);
 		printf("\",\"ak_spki\":\""); hex_print(stdout, rep.ak_spki, sizeof(rep.ak_spki));
