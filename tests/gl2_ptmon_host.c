@@ -292,7 +292,8 @@ static uint32_t host_mmio_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 {
 	struct test_env *env = (struct test_env *)opaque;
 
-	(void)mmio_va;
+	assert(mmio_va >= GL2_PT_MON_MMIO_VA_BASE &&
+	       mmio_va < GL2_PT_MON_MMIO_VA_BASE + GL2_PT_MON_MMIO_SIZE);
 	for (uint32_t b = 0; b < 6U; b++) {
 		if (env->mmio_bank_base[b] != 0 &&
 		    pa >= env->mmio_bank_base[b] &&
@@ -307,7 +308,8 @@ static void host_mmio_write32(uint64_t mmio_va, uint64_t pa, uint32_t val, void 
 {
 	struct test_env *env = (struct test_env *)opaque;
 
-	(void)mmio_va;
+	assert(mmio_va >= GL2_PT_MON_MMIO_VA_BASE &&
+	       mmio_va < GL2_PT_MON_MMIO_VA_BASE + GL2_PT_MON_MMIO_SIZE);
 	env->mmio_writes++;
 	env->last_mmio_pa = pa;
 	env->last_mmio_val = val;
@@ -1846,7 +1848,7 @@ static void test_round4_mon_ttbr0_builder_and_frozen_siblings(void)
 		uint64_t mt_no_tramp = gl2_pt_mon_ttbr0_bytes(0x10000000000ULL, ram_sz, ft_sz, false);
 		uint64_t mt_tramp = gl2_pt_mon_ttbr0_bytes(0x10000000000ULL, ram_sz, ft_sz, true);
 
-		assert(mt_no_tramp >= 3ULL * GL2_PT_PAGE_SIZE && mt_no_tramp <= 8ULL * GL2_PT_PAGE_SIZE);
+		assert(mt_no_tramp >= 3ULL * GL2_PT_PAGE_SIZE && mt_no_tramp <= 10ULL * GL2_PT_PAGE_SIZE);
 		assert(mt_tramp == mt_no_tramp + 2ULL * GL2_PT_PAGE_SIZE);
 	}
 
@@ -7315,22 +7317,24 @@ static void test_dma_isolation_dart_and_sart(void)
 	for (uint64_t i = 0; i < 16; i++)
 		assert(gl2_fr_ref_cnt(env.frames[pfn_dma_buf + i]) == 0U);
 
-	/* DART1 (4 KiB step) branch link + leaf range SET/CLEAR + teardown */
+	/* DART1 (16 KiB step) branch link + leaf range SET/CLEAR + teardown */
 	assert(gl2_pt_dma_dart_cmpxchg_entry(&env.pt, 0, pfn_pa(pfn_d1_l2), 1, 0ULL,
 					     mk_dart1_pte(pfn_pa(pfn_d1_l3)), 2, &actual) == GL2_PT_OK);
 	assert((gl2_fr_ref_cnt(env.frames[pfn_d1_l3]) & 1U) == 1U);
 	assert(gl2_pt_dma_dart_write_range(&env.pt, 0, pfn_pa(pfn_d1_l3),
 					   (0ULL) | (4ULL << 32),
 					   mk_dart1_pte(pfn_pa(pfn_dma_buf)),
-					   GL2_PT_4K_SIZE, GL2_PT_DART_RANGE_SET,
+					   GL2_PT_PAGE_SIZE, GL2_PT_DART_RANGE_SET,
 					   &fail_idx) == GL2_PT_OK);
 	assert(gl2_fr_valid_cnt(env.frames[pfn_d1_l3]) == 4U);
-	assert(gl2_fr_ref_cnt(env.frames[pfn_dma_buf]) == 4U);
+	for (uint64_t i = 0; i < 4; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_dma_buf + i]) == 1U);
 	assert(gl2_pt_dma_dart_write_range(&env.pt, 0, pfn_pa(pfn_d1_l3),
 					   (0ULL) | (4ULL << 32), 0ULL, 0ULL,
 					   GL2_PT_DART_RANGE_CLEAR, &fail_idx) == GL2_PT_OK);
 	assert(gl2_fr_valid_cnt(env.frames[pfn_d1_l3]) == 0U);
-	assert(gl2_fr_ref_cnt(env.frames[pfn_dma_buf]) == 0U);
+	for (uint64_t i = 0; i < 4; i++)
+		assert(gl2_fr_ref_cnt(env.frames[pfn_dma_buf + i]) == 0U);
 	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d1_l2), 1, 0ULL, 2) == GL2_PT_OK);
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d1_l3), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
 
@@ -7401,33 +7405,29 @@ static void test_dma_isolation_dart_and_sart(void)
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 2,
 				  mk_l3_pte(sart4_pa, GL2_S2PTE_READ | GL2_S2PTE_WRITE), 3) == GL2_PT_ERR_ACCES);
 
-	/* Map DART2/DART1/SART4/SART2 at L3[0..3] with Slot 8 (G:RW, N:RO); L3[4] with Slot 11 (G:RO, N:RO) */
+	/* Slot 8 (G:RW, N:RO) is rejected on registered MMIO; map with Slot 11 (G:R, N:RO) */
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
-				  mk_l3_pte(dart2_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
-	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
-				  mk_l3_pte(dart1_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
-	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 2,
-				  mk_l3_pte(sart4_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
-	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 3,
-				  mk_l3_pte(sart2_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
-	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 4,
+				  mk_l3_pte(dart2_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
 				  mk_l3_pte(dart2_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(dart1_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 2,
+				  mk_l3_pte(sart4_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 3,
+				  mk_l3_pte(sart2_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 5,
-				  mk_l3_pte(dart_t6000_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
+				  mk_l3_pte(dart_t6000_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
 	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 6,
-				  mk_l3_pte(dart_usb4_pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
+				  mk_l3_pte(dart_usb4_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
 
 	uint64_t dart2_va = mmio_va_base + (0ULL << GL2_PT_PAGE_SHIFT);
 	uint64_t dart1_va = mmio_va_base + (1ULL << GL2_PT_PAGE_SHIFT);
 	uint64_t sart4_va = mmio_va_base + (2ULL << GL2_PT_PAGE_SHIFT);
 	uint64_t sart2_va = mmio_va_base + (3ULL << GL2_PT_PAGE_SHIFT);
-	uint64_t dart2_ro_va = mmio_va_base + (4ULL << GL2_PT_PAGE_SHIFT);
 	uint64_t dart_t6000_va = mmio_va_base + (5ULL << GL2_PT_PAGE_SHIFT);
 	uint64_t dart_usb4_va = mmio_va_base + (6ULL << GL2_PT_PAGE_SHIFT);
 
-	/* Slot 11 (G:RO, not G:RW) refused for mediated MMIO write */
-	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_ro_va + 0x1000ULL, 0x1U, 0) ==
-	       GL2_PT_ERR_ACCES);
 	/* Cross-kind (SART VA passed to DART write) refused */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, sart4_va + 0x0ULL, 0x0U, 0) ==
 	       GL2_PT_ERR_ACCES);
@@ -7435,6 +7435,10 @@ static void test_dma_isolation_dart_and_sart(void)
 	/* 6. DART2 MMIO policy: TCR bypass blocked, TTBR requires DART2 root & pins aux_cnt */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x2U, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x4U, 0) == GL2_PT_ERR_ACCES);
+	/* DART1 level-1 (4-level) root is rejected */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(349), GL2_PT_FRAME_DART_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_ERR_INVAL);
+	/* Enable 3-level translation first: 4-level root (pfn_d2_l1) must be rejected */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x1U, 0) == GL2_PT_OK);
 	assert(env.mmio_bank_regs[0][0x1000 >> 2] == 0x1U);
 
@@ -7448,9 +7452,17 @@ static void test_dma_isolation_dart_and_sart(void)
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, bad_ttbr_ord, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, bad_ttbr_leaf, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, bad_ttbr_d1, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2, 0) == GL2_PT_ERR_ACCES);
+
+	/* Switch TCR to 4-level (TRANSLATE_EN | FOUR_LEVEL = 0x9) before installing pfn_d2_l1 */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x9U, 0) == GL2_PT_OK);
+	/* 3-level root (pfn_d2_root2) is rejected while 4-level TCR is active */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2b, 0) == GL2_PT_ERR_ACCES);
 
 	/* Valid TTBR pins aux_cnt == 1; idempotent reprogram (S2R resume) keeps aux_cnt == 1 */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2, 0) == GL2_PT_OK);
+	/* Flipping FOUR_LEVEL off while 4-level root is active must be rejected */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x1U, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 1U);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2, 0) == GL2_PT_OK);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 1U);
@@ -7473,9 +7485,9 @@ static void test_dma_isolation_dart_and_sart(void)
 	assert(gl2_fr_ref_cnt(env.frames[pfn_victim]) == 1U);
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_victim), GL2_PT_FRAME_PT, 3,
 			     GL2_PT_RETYPE_KERNEL) == GL2_PT_ERR_BUSY);
-	/* Narrow range flush (BIT(14)) MUST NOT drain deferred pin */
+	/* Narrow range flush (BIT(14)) is not in allowlist -> ACCES, pin stays held */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x80ULL,
-					    (1U << 8) | (1U << 14) | 0U, 0) == GL2_PT_OK);
+					    (1U << 8) | (1U << 14) | 0U, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_victim), GL2_PT_FRAME_PT, 3,
 			     GL2_PT_RETYPE_KERNEL) == GL2_PT_ERR_BUSY);
 	/* Flushing a different SID (SID 1) MUST NOT drain SID 0's pin */
@@ -7509,24 +7521,72 @@ static void test_dma_isolation_dart_and_sart(void)
 					    (1U << 8) | 0U, 0) == GL2_PT_OK);
 	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_l3_tmp), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
 
-	/* Replacing TTBR pins new root and keeps old root pinned until SID 0 TLB flush */
-	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2b, 0) == GL2_PT_OK);
+	/* Clearing a leaf after TTBR clear (ZOMBIE slot) must keep victim pinned until flush */
+	const uint64_t pfn_victim_z = 347;
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d2_l3), 201,
+					   mk_dart2_pte(pfn_pa(pfn_victim_z)), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, 0U, 0) == GL2_PT_OK);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 1U);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 1U);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d2_l3), 201, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_victim_z]) == 1U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_victim_z), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_ERR_BUSY);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x80ULL,
 					    (1U << 8) | 0U, 0) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_victim_z]) == 0U);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 0U);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 1U);
+
+	/* Re-arm pfn_d2_l1, replace TTBR with another 4-level root (pfn_d2_l1b), then clear leaf on old tree */
+	const uint64_t pfn_d2_l1b = 349;
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_l1b), GL2_PT_FRAME_DART_PT, 1,
+			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	uint32_t good_ttbr_d2_l1b = 1U | ((uint32_t)(pfn_pa(pfn_d2_l1b) >> 14) << 2);
+
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d2_l3), 201,
+					   mk_dart2_pte(pfn_pa(pfn_victim_z)), 3) == GL2_PT_OK);
+	/* Replacing TTBR pins new root and keeps old root pinned until SID 0 TLB flush */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2_l1b, 0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1b]) == 1U);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d2_l3), 201, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_victim_z]) == 1U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_victim_z), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_victim_z]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1b]) == 1U);
+
+	/* Wide 53-bit ORDINARY ref_cnt: DART map/unmap preserves counts above 2^32 */
+	const uint64_t pfn_wide = 348;
+	const uint64_t wide_seed = 0x100000005ULL;
+	env.frames[pfn_wide] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, wide_seed, 0, 0);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d2_l3), 202,
+					   mk_dart2_pte(pfn_pa(pfn_wide)), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_wide]) == wide_seed + 1ULL);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_d2_l3), 202, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_wide]) == wide_seed);
+	env.frames[pfn_wide] = gl2_fr_make(GL2_PT_FRAME_ORDINARY, 0, 0, false, 0ULL, 0, 0);
 	/* Pinned root cannot be demoted back to ORDINARY */
-	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_root2), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_l1b), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
 	/* Clearing TTBR keeps root pinned until FLUSH_SID completes, then demotion succeeds */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, 0U, 0) == GL2_PT_OK);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 1U);
-	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_root2), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1b]) == 1U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_l1b), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x80ULL,
 					    (1U << 8) | 0U, 0) == GL2_PT_OK);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 0U);
-	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_root2), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1b]) == 0U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_l1b), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	/* Program TTBR while TCR.TRANSLATE_EN == 0, then verify TCR enables only matching depth */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, good_ttbr_d2b, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x9U, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1000ULL, 0x1U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x1400ULL, 0U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart2_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_OK);
 
 	/* DART1 TCR bypass blocked; TTBR accepts DART1 root, rejects DART2 root, drains via STREAM_CMD */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart1_va + 0x100ULL, 1U << 8, 0) == GL2_PT_ERR_ACCES);
@@ -7543,16 +7603,19 @@ static void test_dma_isolation_dart_and_sart(void)
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart1_va + 0x20ULL, 1U << 20, 0) == GL2_PT_OK);
 	assert(gl2_fr_aux_cnt(env.frames[pfn_d1_l2]) == 0U);
 
-	/* DART_T6000 (T8020 MMIO layout + DART2 PTE format): accepts DART2 root at 0x200, rejects DART1 */
+	/* DART_T6000 (T8020 MMIO layout + DART2 PTE format, 3-level only): rejects DART1 and level-1 DART2 */
+	uint32_t t6000_ttbr_l2 = (1U << 31) | (uint32_t)(pfn_pa(pfn_d2_root2) >> 12);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x100ULL, 1U << 8, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x200ULL, d1_ttbr_ok, 0) == GL2_PT_ERR_ACCES);
-	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x200ULL, d1_ttbr_bad, 0) == GL2_PT_OK);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 1U);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x200ULL, d1_ttbr_bad, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x200ULL, t6000_ttbr_l2, 0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 1U);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x200ULL, 0U, 0) == GL2_PT_OK);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 1U);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x34ULL, 1U, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_t6000_va + 0x20ULL, 1U << 20, 0) == GL2_PT_OK);
-	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_l1]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d2_root2]) == 0U);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d2_root2), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
 
 	/* T8103-USB4 (64-stream T8020 layout): TCR@0x1FC (SID 63) blocks bypass; TTBR@0x7F0 pins & drains via SEL1 */
 	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, dart_usb4_va + 0x1FCULL, 1U << 8, 0) == GL2_PT_ERR_ACCES);
@@ -7574,10 +7637,11 @@ static void test_dma_isolation_dart_and_sart(void)
 	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x60ULL, p_buf, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0xC0ULL, sz_4pages, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x00ULL, 0xFFU, 0) == GL2_PT_OK);
-	/* SARTv4 replay order on slot 1: CONFIG while SIZE==0 -> PADDR -> SIZE */
-	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x04ULL, 0xFFU, 0) == GL2_PT_OK);
+	/* SARTv4 replay order on slot 1: PADDR -> SIZE -> CONFIG (CONFIG while SIZE==0 refused) */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x04ULL, 0xFFU, 0) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x64ULL, p_buf, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0xC4ULL, sz_4pages, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x04ULL, 0xFFU, 0) == GL2_PT_OK);
 	/* Expanding SIZE to span into a non-ORDINARY page is rejected */
 	uint32_t p_before_mon = (uint32_t)(pfn_pa(pfn_mon - 1) >> 12);
 	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, sart4_va + 0x68ULL, p_before_mon, 0) == GL2_PT_OK);
@@ -7616,6 +7680,504 @@ static void test_dma_isolation_dart_and_sart(void)
 	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, dart2_pa, GL2_PT_PAGE_SIZE, 0) == GL2_PT_ERR_OPNOTSUPP);
 	assert(gl2_pt_dma_sart_register_mmio(&env.pt, 0, sart4_pa, GL2_PT_PAGE_SIZE, 0) == GL2_PT_ERR_OPNOTSUPP);
 	assert(gl2_pt_dma_check_pa(&env.pt, pfn_pa(pfn_dma_buf), GL2_PT_PAGE_SIZE, 0) == GL2_PT_ERR_OPNOTSUPP);
+	env_destroy(&env);
+}
+
+static void test_dma_b1_mon_ttbr0_and_slot8(void)
+{
+	struct test_env env;
+
+	env_init(&env);
+
+	/* Build a real mon_ttbr0 with pre-allocated DMA MMIO L2+L3 inside synthetic RAM */
+	const uint64_t pfn_mt = 5000;
+	uint64_t need = gl2_pt_mon_ttbr0_bytes(TEST_RAM_BASE, TEST_RAM_SIZE,
+					       gl2_pt_frame_table_bytes(TEST_RAM_SIZE),
+					       false);
+	assert(need <= (100ULL << GL2_PT_PAGE_SHIFT));
+	assert(gl2_pt_build_mon_ttbr0(pfn_va(&env, pfn_mt), pfn_pa(pfn_mt), need,
+				      TEST_RAM_BASE, TEST_RAM_SIZE,
+				      pfn_pa(6100), gl2_pt_frame_table_bytes(TEST_RAM_SIZE),
+				      GL2_PT_MON_PHYS_VA_BASE, GL2_PT_MON_FT_VA_BASE,
+				      0ULL) == GL2_PT_OK);
+	env.pt.boot.mon_ttbr0_pa = pfn_pa(pfn_mt);
+	env.pt.boot.mon_ttbr0_size = need;
+	/* Byte 3 = 0x00 (Device-nGnRnE), byte 0 = 0xFF (Normal WB) */
+	env.pt.host_mair_el1 = 0xFF044400BB0044FFULL;
+
+	const uint64_t pfn_kl0 = 300, pfn_kl1 = 301, pfn_kl2 = 302, pfn_kl3 = 303;
+	const uint64_t pfn_pt = 310, pfn_s2 = 311, pfn_dpt = 312, pfn_ord = 313, pfn_kex = 314;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kl0);
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_pt), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dpt), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	env.frames[pfn_kex] = gl2_fr_make(GL2_PT_FRAME_KERNEL_EXEC, 0, 0, false, 1, 0, 0);
+
+	/* Slot 8 (G:RW, N:RO) and Slot 1 (G:RW, N:--) must be rejected on PT, S2_PT, DART_PT, KERNEL_EXEC */
+	const uint64_t protected_pfns[] = { pfn_pt, pfn_s2, pfn_dpt, pfn_kex };
+
+	for (size_t i = 0; i < sizeof(protected_pfns) / sizeof(protected_pfns[0]); i++) {
+		uint64_t pa = pfn_pa(protected_pfns[i]);
+
+		assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 10,
+					  mk_l3_pte(pa, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 10,
+					  mk_l3_pte(pa, PTE_SLOT1_GL_RW), 3) == GL2_PT_ERR_ACCES);
+	}
+
+	/* Slot 8 on ORDINARY pins ref_cnt (blocking retype to PT) and releases on clear */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 11,
+				  mk_l3_pte(pfn_pa(pfn_ord), PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 1ULL);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ord), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 11, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_ord]) == 0ULL);
+
+	/* Fail closed if MAIR_EL1 has no Device-nGnRnE/nGnRE attribute */
+	const uint64_t dart_pa = 0x200000000ULL;
+
+	env.pt.host_mair_el1 = 0xFFFFFFFFFFFFFFFFULL;
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, dart_pa, 0x8000ULL,
+					     GL2_PT_DART_MMIO_F_T8110 |
+					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_ERR_IO);
+	assert(env.pt.dma.mmio_count == 0U && env.pt.dma.mon_mmio_next_slot == 0U);
+
+	/* Byte 2 = 0x00 (Device-nGnRnE), byte 4 = 0x00 -> selects lowest index 2 */
+	env.pt.host_mair_el1 = 0xFF0004000044BBFFULL;
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, dart_pa, 0x8000ULL,
+					     GL2_PT_DART_MMIO_F_T8110 |
+					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
+	assert(env.pt.dma.mon_mmio_l3_pa != 0ULL);
+	assert(env.pt.dma.mon_mmio_next_slot == 2U);
+
+	const uint64_t *l3 = (const uint64_t *)((uintptr_t)env.ram +
+						(env.pt.dma.mon_mmio_l3_pa - TEST_RAM_BASE));
+	for (uint32_t i = 0; i < 2U; i++) {
+		uint64_t pte = l3[i];
+
+		assert((pte & GL2_PTE_VALID) && (pte & GL2_PTE_TYPE_TABLE_PAGE));
+		assert((pte & GL2_PTE_OA_MASK) == dart_pa + ((uint64_t)i << GL2_PT_PAGE_SHIFT));
+		assert(((pte >> 2) & 7ULL) == 3ULL); /* byte 3 is first 0x00 in 0xFF0004000044BBFF */
+		assert(gl2_pt_sprr_slot(pte) == 1U); /* G:RW, N:-- */
+	}
+
+	/* Map with Slot 11 (N:RO, G:R) and verify host_mmio_write32 receives mon_va (not TTBR1 VA) */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(dart_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	env.mmio_bank_base[0] = dart_pa;
+	uint64_t caller_va = 0xFFFF000000000000ULL;
+
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, caller_va + 0x1000ULL, 0x1U, 0) == GL2_PT_OK);
+	assert(env.mmio_bank_regs[0][0x1000 >> 2] == 0x1U);
+
+	env_destroy(&env);
+}
+
+struct b3_poll_ctx {
+	struct test_env *env;
+	uint64_t l3_pa;
+	uint64_t d1_va;
+	uint32_t polls;
+	bool inject_dart2_late;
+	bool inject_dart1_sel;
+};
+
+static uint32_t b3_mmio_read32(uint64_t mon_va, uint64_t pa, void *opaque)
+{
+	struct b3_poll_ctx *ctx = (struct b3_poll_ctx *)opaque;
+
+	assert(mon_va >= GL2_PT_MON_MMIO_VA_BASE &&
+	       mon_va < GL2_PT_MON_MMIO_VA_BASE + GL2_PT_MON_MMIO_SIZE);
+	if (ctx->inject_dart2_late && (pa & 0x3FFFULL) == 0x80ULL && ctx->polls == 1U) {
+		/* During CPU 0's poll (after snap_seq + write), CPU 1 clears index 1 */
+		ctx->polls++;
+		assert(gl2_pt_dma_dart_write_entry(&ctx->env->pt, 1, ctx->l3_pa,
+						   1, 0ULL, 3) == GL2_PT_OK);
+		return 0U;
+	}
+	if (ctx->inject_dart1_sel && (pa & 0x3FFFULL) == 0x20ULL && ctx->polls == 1U) {
+		/* During CPU 0's poll, CPU 1 expands STREAM_SEL0 to include SID 1 */
+		ctx->polls++;
+		assert(gl2_pt_dma_dart_write_mmio32(&ctx->env->pt, 1,
+						    ctx->d1_va + 0x34ULL, 0x3U, 0) == GL2_PT_OK);
+		return 0U;
+	}
+	if ((ctx->inject_dart2_late && (pa & 0x3FFFULL) == 0x80ULL) ||
+	    (ctx->inject_dart1_sel && (pa & 0x3FFFULL) == 0x20ULL))
+		ctx->polls++;
+	return host_mmio_read32(mon_va, pa, ctx->env);
+}
+
+static void b3_mmio_write32(uint64_t mon_va, uint64_t pa, uint32_t val, void *opaque)
+{
+	struct b3_poll_ctx *ctx = (struct b3_poll_ctx *)opaque;
+
+	host_mmio_write32(mon_va, pa, val, ctx->env);
+}
+
+static void test_dma_b3_tlbi_seq_and_sel_snapshot(void)
+{
+	struct test_env env;
+	const uint64_t pfn_kl0 = 300, pfn_kl1 = 301, pfn_kl2 = 302, pfn_kl3 = 303;
+	const uint64_t pfn_r2 = 310, pfn_l3 = 311, pfn_early = 312, pfn_late = 313;
+	const uint64_t pfn_d1_r0 = 320, pfn_d1_r1 = 321;
+	const uint64_t d2_pa = 0x210000000ULL, d1_pa = 0x210010000ULL;
+	const uint64_t va_base = 0xFFFF000000000000ULL;
+
+	env_init(&env);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kl0);
+
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, d2_pa, 0x4000ULL,
+					     GL2_PT_DART_MMIO_F_T8110 |
+					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, d1_pa, 0x4000ULL, 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(d2_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(d1_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	env.mmio_bank_base[0] = d2_pa;
+	env.mmio_bank_base[1] = d1_pa;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_r2), GL2_PT_FRAME_DART_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_l3), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_r2), 0,
+					   mk_dart2_pte(pfn_pa(pfn_l3)), 2) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 0,
+					   mk_dart2_pte(pfn_pa(pfn_early)), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 1,
+					   mk_dart2_pte(pfn_pa(pfn_late)), 3) == GL2_PT_OK);
+
+	uint64_t d2_va = va_base, d1_va = va_base + GL2_PT_PAGE_SIZE;
+	uint32_t ttbr = 1U | ((uint32_t)(pfn_pa(pfn_r2) >> 14) << 2);
+
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x1000ULL, 0x1U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x1400ULL, ttbr, 0) == GL2_PT_OK);
+
+	/* Clear pfn_early BEFORE flush; BUSY=1 rejects overlapping flush with -EAGAIN */
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_l3), 0, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_early]) == 1ULL);
+	env.mmio_bank_regs[0][0x80 >> 2] = (1U << 31);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_ERR_AGAIN);
+	env.mmio_bank_regs[0][0x80 >> 2] = 0U;
+
+	struct gl2_pt_host_ops ops = TEST_HOST_OPS;
+	struct b3_poll_ctx ctx = {
+		.env = &env, .l3_pa = pfn_pa(pfn_l3), .d1_va = d1_va,
+		.inject_dart2_late = true,
+	};
+	ops.mmio_read32 = b3_mmio_read32;
+	ops.mmio_write32 = b3_mmio_write32;
+	env.pt.host_ops = &ops;
+	env.pt.host_opaque = &ctx;
+
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_OK);
+	/* pfn_early drained; pfn_late queued during poll MUST remain pinned */
+	assert(gl2_fr_ref_cnt(env.frames[pfn_early]) == 0ULL);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_late]) == 1ULL);
+	ctx.inject_dart2_late = false;
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d2_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env.frames[pfn_late]) == 0ULL);
+
+	/* T8020 STREAM_SELECT snapshot: changing SEL0 mid-poll does not drain SID 1 */
+	env.pt.host_ops = &TEST_HOST_OPS;
+	env.pt.host_opaque = &env;
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d1_r0), GL2_PT_FRAME_DART_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_d1_r1), GL2_PT_FRAME_DART_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d1_va + 0x200ULL,
+					    (1U << 31) | (uint32_t)(pfn_pa(pfn_d1_r0) >> 12), 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d1_va + 0x210ULL,
+					    (1U << 31) | (uint32_t)(pfn_pa(pfn_d1_r1) >> 12), 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d1_va + 0x200ULL, 0U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d1_va + 0x210ULL, 0U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d1_va + 0x34ULL, 0x1U, 0) == GL2_PT_OK);
+
+	ctx.polls = 0;
+	ctx.inject_dart1_sel = true;
+	env.pt.host_ops = &ops;
+	env.pt.host_opaque = &ctx;
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, d1_va + 0x20ULL, 1U << 20, 0) == GL2_PT_OK);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d1_r0]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_d1_r1]) == 1U);
+
+	env_destroy(&env);
+}
+
+static void test_dma_b5_sart_pinning_and_boot_replay(void)
+{
+	struct test_env env;
+	const uint64_t pfn_kl0 = 300, pfn_kl1 = 301, pfn_kl2 = 302, pfn_kl3 = 303;
+	const uint64_t pfn_buf = 400, pfn_pt = 402; /* pfn_buf..pfn_buf+1 ordinary, +2 PT */
+	const uint64_t s2_pa = 0x220000000ULL, s4_pa = 0x220010000ULL;
+	const uint64_t va_base = 0xFFFF000000000000ULL;
+
+	env_init(&env);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kl0);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_pt), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+
+	/* Pre-populate SARTv4 entry 0 with a non-RAM bootloader-owned window before registration */
+	const uint64_t boot_pa = 0x500000000ULL;
+	const uint32_t boot_sz_4k = 8U; /* 32 KiB */
+	env.mmio_bank_base[0] = s2_pa;
+	env.mmio_bank_base[1] = s4_pa;
+	env.mmio_bank_regs[1][0x00 >> 2] = 0xFFU;
+	env.mmio_bank_regs[1][0x60 >> 2] = (uint32_t)(boot_pa >> 12);
+	env.mmio_bank_regs[1][0xC0 >> 2] = boot_sz_4k;
+
+	assert(gl2_pt_dma_sart_register_mmio(&env.pt, 0, s2_pa, 0x4000ULL,
+					     GL2_PT_SART_MMIO_F_V2) == GL2_PT_OK);
+	assert(gl2_pt_dma_sart_register_mmio(&env.pt, 0, s4_pa, 0x4000ULL,
+					     GL2_PT_SART_MMIO_F_V4) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(s2_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(s4_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+
+	uint64_t s2_va = va_base, s4_va = va_base + GL2_PT_PAGE_SIZE;
+
+	/* SARTv2: enable 2-page window [pfn_buf, pfn_buf+2) -> pins against retype */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s2_va + 0x40ULL,
+					    (uint32_t)(pfn_pa(pfn_buf) >> 12), 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s2_va + 0x00ULL,
+					    (0xFFU << 24) | 8U, 0) == GL2_PT_OK); /* 8*4K = 32K */
+	/* Pinned frames cannot be retyped to PT or DART_PT */
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_buf), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_buf + 1), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_ERR_BUSY);
+
+	/* SARTv2: rewriting PADDR while CONFIG is enabled checks FULL 32 KiB (hits pfn_pt at +1) */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s2_va + 0x40ULL,
+					    (uint32_t)(pfn_pa(pfn_buf + 1) >> 12), 0) == GL2_PT_ERR_ACCES);
+	/* SARTv2: setting PADDR=0 while CONFIG is enabled must NOT skip validation */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s2_va + 0x40ULL, 0U, 0) == GL2_PT_ERR_ACCES);
+
+	/* Disable entry -> unpins and allows retype */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s2_va + 0x00ULL, 0U, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_buf), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_buf), GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+
+	/* SARTv4: exact boot-snapshot replay succeeds (CONFIG=0 -> PADDR -> SIZE -> CONFIG=0xFF) */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s4_va + 0x00ULL, 0U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s4_va + 0x60ULL,
+					    (uint32_t)(boot_pa >> 12), 0) == GL2_PT_OK);
+	/* Expanding boot entry size by 1 page must be refused immediately */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s4_va + 0xC0ULL,
+					    boot_sz_4k + 1U, 0) == GL2_PT_ERR_ACCES);
+	/* Exact size succeeds */
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s4_va + 0xC0ULL,
+					    boot_sz_4k, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_sart_write_mmio32(&env.pt, 0, s4_va + 0x00ULL, 0xFFU, 0) == GL2_PT_OK);
+
+	env_destroy(&env);
+}
+
+static void test_dma_b6_register_mmio_alias_scan(void)
+{
+	struct test_env env;
+	const uint64_t pfn_kl3 = 303, pfn_s2l3 = 306, pfn_dl3 = 312;
+	const uint64_t pa_pre = 0x230000000ULL;
+	const uint64_t pa_s1w = 0x230010000ULL;
+	const uint64_t pa_s1ro = 0x230020000ULL;
+	const uint64_t pa_s2 = 0x230030000ULL;
+	const uint64_t pa_dart = 0x230040000ULL;
+
+	/* Pre-ADOPT registration allowed once layout_set == 1 */
+	env_init_pre_activate(&env);
+	assert(gl2_pt_set_layout(&env.pt, 0, TEST_SPRR_EL1) == GL2_PT_OK);
+	assert(env.pt.active == 0U);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_pre, 0x4000ULL,
+					     GL2_PT_DART_MMIO_F_T8110 |
+					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
+	assert(env.pt.dma.mmio_count == 1U);
+	env_destroy(&env);
+
+	/* Post-ADOPT registration rejects existing writable S1, any S2, and any DART_PT alias */
+	env_init(&env);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2l3), GL2_PT_FRAME_S2_PT, 3, 0) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_dl3), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+
+	/* 1. Pre-existing Stage-1 writable (slot 3) -> BUSY + rollback */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(pa_s1w, PTE_SLOT3_KRW), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_s1w, 0x4000ULL, 0) == GL2_PT_ERR_BUSY);
+	assert(env.pt.dma.mmio_count == 0U && env.pt.dma.mon_mmio_next_slot == 0U);
+	/* Pre-existing Stage-1 slot 8 (G:RW, N:RO) -> BUSY + rollback */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(pa_s1w, PTE_SLOT8_KRO_GLRW), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_s1w, 0x4000ULL, 0) == GL2_PT_ERR_BUSY);
+	assert(env.pt.dma.mmio_count == 0U && env.pt.dma.mon_mmio_next_slot == 0U);
+	/* Clear writable alias -> registration now succeeds */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0, 0ULL, 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_s1w, 0x4000ULL, 0) == GL2_PT_OK);
+	assert(env.pt.dma.mmio_count == 1U);
+
+	/* 2. Pre-existing Stage-1 RO (slot 11) -> OK */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(pa_s1ro, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_s1ro, 0x4000ULL, 0) == GL2_PT_OK);
+	assert(env.pt.dma.mmio_count == 2U);
+
+	/* 3. Pre-existing Stage-2 RO leaf -> BUSY + rollback */
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_s2l3), 0,
+				  mk_l3_pte(pa_s2, GL2_S2PTE_READ), 3) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_s2, 0x4000ULL, 0) == GL2_PT_ERR_BUSY);
+	assert(env.pt.dma.mmio_count == 2U && env.pt.dma.mon_mmio_next_slot == 2U);
+
+	/* 4. Pre-existing DART_PT MMIO leaf -> BUSY + rollback */
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_dl3), 0,
+					   mk_dart2_pte(pa_dart),
+					   3 | GL2_PT_DART_PTE_F_MMIO) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, pa_dart, 0x4000ULL, 0) == GL2_PT_ERR_BUSY);
+	assert(env.pt.dma.mmio_count == 2U && env.pt.dma.mon_mmio_next_slot == 2U);
+
+	env_destroy(&env);
+}
+
+static void test_dma_b7_remap_and_per_dart_quarantine(void)
+{
+	struct test_env env;
+	const uint64_t pfn_kl0 = 300, pfn_kl1 = 301, pfn_kl2 = 302, pfn_kl3 = 303;
+	const uint64_t pfn_ra = 310, pfn_la = 311, pfn_rb = 312, pfn_lb = 313;
+	const uint64_t da_pa = 0x240000000ULL, db_pa = 0x240010000ULL;
+	const uint64_t va_base = 0xFFFF000000000000ULL;
+
+	env_init(&env);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl0), GL2_PT_FRAME_PT, 0,
+			     GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl1), GL2_PT_FRAME_PT, 1,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl2), GL2_PT_FRAME_PT, 2,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kl3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl0), 0, mk_table_pte(pfn_pa(pfn_kl1)), 0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl1), 0, mk_table_pte(pfn_pa(pfn_kl2)), 1) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl2), 0, mk_table_pte(pfn_pa(pfn_kl3)), 2) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kl0);
+
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, da_pa, 0x4000ULL,
+					     GL2_PT_DART_MMIO_F_T8110 |
+					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_register_mmio(&env.pt, 0, db_pa, 0x4000ULL,
+					     GL2_PT_DART_MMIO_F_T8110 |
+					     GL2_PT_DART_MMIO_F_DART2_FMT) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 0,
+				  mk_l3_pte(da_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env.pt, 0, pfn_pa(pfn_kl3), 1,
+				  mk_l3_pte(db_pa, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	env.mmio_bank_base[0] = da_pa;
+	env.mmio_bank_base[1] = db_pa;
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_ra), GL2_PT_FRAME_DART_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_la), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_rb), GL2_PT_FRAME_DART_PT, 2,
+			     GL2_PT_RETYPE_IS_ROOT | GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_lb), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_ra), 0,
+					   mk_dart2_pte(pfn_pa(pfn_la)), 2) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_rb), 0,
+					   mk_dart2_pte(pfn_pa(pfn_lb)), 2) == GL2_PT_OK);
+
+	uint64_t da_va = va_base, db_va = va_base + GL2_PT_PAGE_SIZE;
+
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, da_va + 0x1000ULL, 0x1U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, da_va + 0x1400ULL,
+					    1U | ((uint32_t)(pfn_pa(pfn_ra) >> 14) << 2), 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, db_va + 0x1000ULL, 0x1U, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, db_va + 0x1400ULL,
+					    1U | ((uint32_t)(pfn_pa(pfn_rb) >> 14) << 2), 0) == GL2_PT_OK);
+
+	/* 1. Fill DART A's per-DART cap (64 pins); 65th fails with -EAGAIN, DART B still succeeds */
+	uint64_t fail = 0;
+	uint32_t cap = GL2_PT_MAX_DMA_TLBI_PINS_PER_DART;
+
+	assert(gl2_pt_dma_dart_write_range(&env.pt, 0, pfn_pa(pfn_la),
+					   (((uint64_t)(cap + 1U)) << 32) | 0ULL,
+					   mk_dart2_pte(pfn_pa(500)), GL2_PT_PAGE_SIZE,
+					   GL2_PT_DART_RANGE_SET, &fail) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_range(&env.pt, 0, pfn_pa(pfn_lb),
+					   (4ULL << 32) | 0ULL,
+					   mk_dart2_pte(pfn_pa(700)), GL2_PT_PAGE_SIZE,
+					   GL2_PT_DART_RANGE_SET, &fail) == GL2_PT_OK);
+
+	assert(gl2_pt_dma_dart_write_range(&env.pt, 0, pfn_pa(pfn_la),
+					   (((uint64_t)cap) << 32) | 0ULL,
+					   0ULL, 0ULL, GL2_PT_DART_RANGE_CLEAR, &fail) == GL2_PT_OK);
+	assert(env.pt.dma.mmio[0].tlbi_pending == cap);
+	assert(gl2_pt_dma_dart_write_entry(&env.pt, 0, pfn_pa(pfn_la), cap,
+					   0ULL, 3) == GL2_PT_ERR_AGAIN);
+	/* DART B is unaffected by DART A hitting its per-DART cap */
+	assert(gl2_pt_dma_dart_write_range(&env.pt, 0, pfn_pa(pfn_lb),
+					   (4ULL << 32) | 0ULL,
+					   0ULL, 0ULL, GL2_PT_DART_RANGE_CLEAR, &fail) == GL2_PT_OK);
+	assert(env.pt.dma.mmio[1].tlbi_pending == 4U);
+
+	/* 2. REMAP_ENABLE on DART B SID 1 -> SID 0: FLUSH_SID(0) must NOT drain, FLUSH_ALL must */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, db_va + 0x1004ULL,
+					    (1U << 7) | (0U << 8), 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, db_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_OK); /* FLUSH_SID 0 */
+	assert(env.pt.dma.mmio[1].tlbi_pending == 4U);
+	assert(gl2_fr_ref_cnt(env.frames[700]) == 1ULL);
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, db_va + 0x80ULL,
+					    (0U << 8), 0) == GL2_PT_OK); /* FLUSH_ALL */
+	assert(env.pt.dma.mmio[1].tlbi_pending == 0U);
+	assert(gl2_fr_ref_cnt(env.frames[700]) == 0ULL);
+
+	/* Flush DART A and confirm tlbi_pending returns to 0 */
+	assert(gl2_pt_dma_dart_write_mmio32(&env.pt, 0, da_va + 0x80ULL,
+					    (1U << 8) | 0U, 0) == GL2_PT_OK);
+	assert(env.pt.dma.mmio[0].tlbi_pending == 0U);
+	assert(env.pt.dma.tlbi_pin_count == 0U);
+
 	env_destroy(&env);
 }
 
@@ -7664,6 +8226,11 @@ int main(void)
 	test_batch_range_chprot_and_abort_valid_cnt();
 	test_wide_ordinary_refcnt();
 	test_dma_isolation_dart_and_sart();
+	test_dma_b1_mon_ttbr0_and_slot8();
+	test_dma_b3_tlbi_seq_and_sel_snapshot();
+	test_dma_b5_sart_pinning_and_boot_replay();
+	test_dma_b6_register_mmio_alias_scan();
+	test_dma_b7_remap_and_per_dart_quarantine();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.14)\n");
 	return 0;
 }

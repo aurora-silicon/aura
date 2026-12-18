@@ -423,34 +423,71 @@ struct gl2_pt_host_ops {
 #define GL2_PT_DMA_MMIO_KIND_DART	1U
 #define GL2_PT_DMA_MMIO_KIND_SART	2U
 
+/* Internal monitor state flags in gl2_pt_dma_mmio_range.state */
+#define GL2_DMA_MMIO_S_SCANNING		(1U << 0) /* Alias scan in progress; visible to overlap, not MMIO write */
+#define GL2_DMA_MMIO_S_READY		(1U << 1) /* Claimed and usable for WRITE_MMIO32 */
+#define GL2_DMA_MMIO_S_UNMEDIATED	(1U << 2) /* Exempt by loader inventory policy */
+#define GL2_DMA_MMIO_S_HAS_CTC		(1U << 3) /* T8110 PARAMS2.CTC bit 4 set */
+#define GL2_DMA_MMIO_S_BOOT_INV		(1U << 4) /* Populated by loader boot inventory */
+#define GL2_DMA_MMIO_S_MON_MAPPED	(1U << 5) /* Mapped into monitor mon_ttbr0 */
+#define GL2_DMA_MMIO_S_SART_SNAP	(1U << 6) /* SART boot entries snapshotted */
+
 struct gl2_pt_dma_mmio_range {
 	uint64_t pa_base;
 	uint64_t stream_select; /* Last T8020/T6000/USB4 STREAM_SELECT bitmap */
+	uint64_t remap_targets; /* SIDs targeted by REMAP_ENABLE (require all-SID flush) */
 	uint32_t size;
+	uint32_t mon_va_off;    /* Byte offset from GL2_PT_MON_MMIO_VA_BASE */
 	uint16_t kind;
 	uint16_t flags;
+	uint16_t tlbi_pending;  /* Queued tlbi_pins[] referencing this DART */
+	uint16_t state;         /* GL2_DMA_MMIO_S_* */
 };
 
 /*
  * Deferred DART IOTLB pin release record: keeps a DMA-derived refcount
  * (ORDINARY leaf, child DART_PT link, or root TTBR aux_cnt) pinned until
- * every active TTBR slot in need_pins[4] completes a verified DART TLB flush.
+ * every active TTBR slot in need_pins[4] completes a verified DART TLB flush
+ * (and, for non-leaf pins on CTC-equipped DARTs, every DART in need_ctc[2]
+ * completes a verified CTC flush).
  */
 struct gl2_pt_dma_tlbi_pin {
 	uint32_t pfn_and_kind; /* [29:0]=pfn, bit 30=is_dart_pt, bit 31=is_aux */
 	uint32_t pad;
+	uint64_t seq;          /* Monotonic tlbi_seq assigned when queued */
 	uint64_t need_pins[4]; /* 256-bit mask matching ttbr_pins[0..255] */
+	uint64_t need_ctc[2];  /* 128-bit mask matching mmio[0..127] */
+};
+
+#define GL2_PT_MAX_DMA_SART_PINS	64U
+
+#define GL2_SART_PIN_ACTIVE		(1U << 0)
+#define GL2_SART_PIN_BOOT		(1U << 1)
+
+struct gl2_pt_dma_sart_pin {
+	uint64_t pa_start;
+	uint64_t size;
+	uint16_t mmio_idx;
+	uint8_t entry_idx;
+	uint8_t flags;     /* GL2_SART_PIN_ACTIVE | GL2_SART_PIN_BOOT */
+	uint32_t boot_cfg; /* Exact hardware flags field when BOOT is set */
 };
 
 struct gl2_pt_dma_state {
 	uint32_t lock;
+	uint32_t reg_lock;
 	uint32_t mmio_count;
 	uint32_t ttbr_pin_count;
 	uint32_t tlbi_pin_count;
+	uint32_t mon_mmio_next_slot;
+	uint32_t sart_pin_count;
+	uint64_t mon_mmio_l3_pa;
+	uint64_t tlbi_seq;
 	struct gl2_pt_dma_mmio_range mmio[GL2_PT_MAX_DMA_MMIO];
 	/* Packed TTBR pin: [63:32]=root_pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
 	uint64_t ttbr_pins[GL2_PT_MAX_DMA_TTBR_PINS];
 	struct gl2_pt_dma_tlbi_pin tlbi_pins[GL2_PT_MAX_DMA_TLBI_PINS];
+	struct gl2_pt_dma_sart_pin sart_pins[GL2_PT_MAX_DMA_SART_PINS];
 };
 
 struct gl2_pt_frozen_slot {
@@ -765,6 +802,10 @@ void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,
 			       uint64_t aspsr_gl1, uint64_t sp_at_abort,
 			       uint64_t orig_elr_gl1, uint64_t orig_spsr_gl1,
 			       uint64_t tcr_at_abort);
+
+/* Scan all typed PT/S2_PT/DART_PT tables for an alias overlapping [pa_base, +size) */
+bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
+				   uint64_t pa_base, uint64_t size);
 
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);

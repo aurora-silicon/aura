@@ -459,6 +459,9 @@
 /* Standard monitor-private TTBR0 lower-half VA bases (64 GiB aligned under L0[0]) */
 #define GL2_PT_MON_PHYS_VA_BASE		_GL2_PT_ULL(0x0000200000000000) /* 32 TiB: linear RAM */
 #define GL2_PT_MON_FT_VA_BASE		_GL2_PT_ULL(0x0000400000000000) /* 64 TiB: frame table */
+#define GL2_PT_MON_MMIO_VA_BASE		_GL2_PT_ULL(0x0000600000000000) /* 96 TiB: monitor-owned DMA MMIO */
+#define GL2_PT_MON_MMIO_SLOTS		_GL2_PT_U(2048)                 /* 1 L3 page = 32 MiB */
+#define GL2_PT_MON_MMIO_SIZE		(_GL2_PT_ULL(2048) << 14)       /* 32 MiB */
 
 /* Translation table root domains (TTBR0 vs TTBR1) */
 #define GL2_PT_ROOT_USER		_GL2_PT_U(0) /* Lower VA space (TTBR0) */
@@ -488,7 +491,8 @@
 /* DMA mediation constants (0x0120..0x0124, 0x0140..0x0142) */
 #define GL2_PT_MAX_DMA_MMIO		_GL2_PT_U(128)
 #define GL2_PT_MAX_DMA_TTBR_PINS	_GL2_PT_U(256)
-#define GL2_PT_MAX_DMA_TLBI_PINS	_GL2_PT_U(64)
+#define GL2_PT_MAX_DMA_TLBI_PINS	_GL2_PT_U(256)
+#define GL2_PT_MAX_DMA_TLBI_PINS_PER_DART _GL2_PT_U(64)
 
 /* GL2_PT_OP_DART_REGISTER_MMIO flags (x3) */
 #define GL2_PT_DART_MMIO_F_T8110	(_GL2_PT_ULL(1) << 0) /* T8110 MMIO layout (else T8020/T6000) */
