@@ -81,14 +81,16 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 	$(EXTRA_CFLAGS) $(if $(filter 1,$(ESP_STAGE2)),-Oz)
 
 CFG :=
-# Recover one 16 KiB alignment step for a plain-log dual-monitor ESP image.
-# Omit loader frame pointers and fold identical functions whose addresses
-# are insignificant. Resident objects have separate compile and link flags.
-# Keep the existing build defaults for other toolchains and secure images.
+# A dual-monitor ESP image does not fit below _file_limit with plain log
+# strings, so pack them by default. A Clang build without a secure-boot policy
+# also omits loader frame pointers and folds identical functions whose
+# addresses are insignificant. Resident objects have separate compile and link
+# flags. Keep the existing build defaults for other toolchains and secure images.
 ifeq ($(ESP_STAGE2)$(GL2_PTMON)$(USE_CLANG)$(filter audit enforce,$(SECBOOT)),111)
 BASE_CFLAGS += -fomit-frame-pointer
 GL2_LOADER_LDFLAGS := --icf=safe
-else ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
+endif
+ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
 PACK_LOGS ?= 1
 endif
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
