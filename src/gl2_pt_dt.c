@@ -1742,8 +1742,12 @@ static int gl2_dt_collect_leaf_mmio(struct gl2_pt_state *pt, const void *fdt)
 				uint64_t pstart = pa & ~GL2_PT_PAGE_MASK;
 				uint64_t pend = (end & ~GL2_PT_PAGE_MASK) + GL2_PT_PAGE_SIZE;
 
-				if (!gl2_dt_leaf_mmio_addable(pt, pstart, pend - pstart))
+				if (!gl2_dt_leaf_mmio_addable(pt, pstart, pend - pstart)) {
+					printf("gl2_ptmon: coprocessor window 0x%lx+0x%lx is protected, not a DMA target\n",
+					       (unsigned long)pstart,
+					       (unsigned long)(pend - pstart));
 					continue;
+				}
 				if (gl2_pt_dma_leaf_mmio_add(pt, pstart, pend - pstart) != 0)
 					return -1;
 			}
