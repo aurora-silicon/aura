@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Host source rules for the T6050 (J714s) Windows caps, MTP, and AIC alias tables."""
 
+import hashlib
+import json
 from pathlib import Path
 import re
+import sys
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "proxyclient"))
+from aura import windows  # noqa: E402
+
 PLATFORM = REPO / "src/hv/windows/hv_platform.c"
 MTP = REPO / "src/hv/windows/mtp_handoff.c"
 ALIAS = REPO / "src/hv/windows/hv_aic_alias.c"
@@ -69,3 +75,33 @@ def test_t6050_aic_aliases_cover_ans():
     pairs = {(int(a), int(b)) for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", m.group(1))}
     assert (996, 2338) in pairs, pairs
     assert "if (chip_id == T6050)" in text
+
+
+def test_j714s_profile_resolves_board_policies(tmp_path):
+    fd = tmp_path / "mu.fd"
+    fd.write_bytes(bytes(range(256)) * 64)
+    profile = {
+        "schema": "aura.windows.boot.v1",
+        "name": "j714s-fixture",
+        "target": {"chip_id": "0x6050", "model": "Mac17,9"},
+        "mu": {
+            "path": fd.name,
+            "sha256": hashlib.sha256(fd.read_bytes()).hexdigest(),
+            "entry_offset": "0x0",
+        },
+        "usb": "passthrough-adt",
+        "mtp": "rtkit-handoff",
+        "guest_compatibility": "absent-pmuv3-undef",
+        "framebuffer": "bgra-shadow",
+        "nested_el2": True,
+        "tso": True,
+    }
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile))
+    plan = windows.plan_profile(path)
+    assert plan.usb == "j714s-v1"
+    assert plan.mtp == "j714s-v1"
+    assert plan.guest_compatibility == "t8142-experimental"
+    assert plan.nested_el2 is True
+    assert any(r["name"] == "aura-mtp-handoff" and r["base"] == 0x10020000000
+               for r in plan.reserved_memory)

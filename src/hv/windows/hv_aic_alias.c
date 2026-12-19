@@ -491,14 +491,24 @@ static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
 
 /*
  * J714s (T6050) AIC3 aliases for lines above the Windows ARM64 PnP arbiter's
- * [32, 1024) ceiling. All published GSIVs in 996..999 are unused in the live
- * J714s ADT. dockchannel-mtp (660) sits below 1024 and needs no alias.
+ * [32, 1024) ceiling, plus < 1024 identity entries granting ownership in
+ * hv_aic_alias_is_owned(). All published GSIVs verified against the live
+ * J714s ADT.
  */
 static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
     {996, 2338}, /* ans: internal NVMe storage (interrupts[4]) */
     {997, 1419}, /* usb-drd0: xHCI host (interrupts[0]) */
     {998, 1451}, /* usb-drd1: xHCI host (interrupts[0]) */
     {999, 1483}, /* usb-drd2: xHCI host (interrupts[0]) */
+    {660, 660},  /* dockchannel-mtp: keyboard + trackpad */
+    {513, 513},  /* isp0: primary IPC mailbox */
+    {531, 531},  /* dart-isp0: ISP DART fault */
+    {954, 954},  /* ane0: primary IRQ */
+    {967, 967},  /* ane0: secondary IRQ */
+    {955, 955},  /* dart-ane0: ANE DART fault */
+    {579, 579},  /* aop: mailbox */
+    {616, 616},  /* dart-aop: AOP DART fault */
+    {397, 397},  /* pmp0: mailbox */
 };
 
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
