@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(16)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(17)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -119,6 +119,7 @@
 #define GL2_PT_OP_NVMMU_RESET_CTRL	_GL2_PT_ULL(0x0147) /* x1=nvmmu_page_pa, x2=flags */
 #define GL2_PT_OP_NVME_DMA_END		_GL2_PT_ULL(0x014F)
 #define GL2_PT_OP_SET_GUEST_VBAR	_GL2_PT_ULL(0x0150) /* x1=vbar_va, x2=slot(0..3), x3=flags(0) */
+#define GL2_PT_OP_PRE_ADOPT_WRITE	_GL2_PT_ULL(0x0151) /* x1=tbl_pa, x2=idx, x3=pte; refused once active */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -150,6 +151,7 @@
 #define GL2_PT_FEAT_GUEST_VBAR		(_GL2_PT_ULL(1) << 26) /* Pre-arming SET_GUEST_VBAR + atomic VBAR swap on guest ctx */
 #define GL2_PT_FEAT_DMA_NVMMU		(_GL2_PT_ULL(1) << 27) /* ANS2 NVMMU TCB/PRP ownership, shadow PRP & MMIO mediation */
 #define GL2_PT_FEAT_DMA_GPU_UAT		(_GL2_PT_ULL(1) << 28) /* GPU UAT page-table & TTBAT mediation */
+#define GL2_PT_FEAT_PRE_ADOPT_WRITE	(_GL2_PT_ULL(1) << 29) /* GL2_PT_OP_PRE_ADOPT_WRITE before activation */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */

@@ -2662,7 +2662,7 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_DMA_DART | GL2_PT_FEAT_DMA_SART |
 		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG |
 		       GL2_PT_FEAT_GUEST_VBAR | GL2_PT_FEAT_DMA_NVMMU |
-		       GL2_PT_FEAT_DMA_GPU_UAT;
+		       GL2_PT_FEAT_DMA_GPU_UAT | GL2_PT_FEAT_PRE_ADOPT_WRITE;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	}
@@ -6950,6 +6950,64 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 	gl2_pt_clean_poc(&pt->panic_entry_va,
 			 sizeof(pt->panic_entry_va) + sizeof(pt->panic_arg));
 	return GL2_PT_OK;
+}
+
+/* --- Operation 0x0151: PRE_ADOPT_WRITE (one table entry, before activation only) --- */
+
+/*
+ * The kernel makes every kernel-space mapping of its page tables read-only
+ * before it asks for ADOPT, and it holds the guarded-mode enable so that it
+ * cannot change its own translation registers. If ADOPT then refuses, the
+ * kernel has no writable mapping left to undo that with. This call writes one
+ * entry for it through the monitor's own mapping of RAM.
+ *
+ * It grants nothing: until activation the kernel owns its page tables and no
+ * rule is enforced. It is refused once the monitor is active, while ADOPT runs
+ * (same lock), and for any page the monitor owns or has already typed.
+ */
+int64_t gl2_pt_pre_adopt_write(struct gl2_pt_state *pt, uint32_t cpu_id,
+			       uint64_t tbl_pa, uint64_t idx, uint64_t pte)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
+		return GL2_PT_ERR_IO;
+	if (gl2_pt_is_regs_mode(pt))
+		return GL2_PT_ERR_OPNOTSUPP;
+	if (!gl2_pt_boot_ready(pt))
+		return GL2_PT_ERR_NOSYS;
+	if (cpu_id >= GL2_PT_MAX_CPUS || (tbl_pa & GL2_PT_PAGE_MASK) != 0 ||
+	    idx >= GL2_PT_ENTRIES_PER_PAGE)
+		return GL2_PT_ERR_INVAL;
+	if (!gl2_pt_pa_in_ram(pt, tbl_pa))
+		return GL2_PT_ERR_FAULT;
+	if (gl2_pt_ranges_overlap(tbl_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_pt_ranges_overlap(tbl_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_pt_ranges_overlap(tbl_pa, GL2_PT_PAGE_SIZE,
+				  pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return GL2_PT_ERR_ACCES;
+
+	gl2_pt_adopt_lock_acquire(pt, cpu_id);
+
+	int64_t rc = GL2_PT_OK;
+
+	if (__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) != 0) {
+		rc = GL2_PT_ERR_BUSY;
+	} else {
+		uint64_t fr = __atomic_load_n(&gl2_pt_frames(pt)[gl2_pt_pa_to_pfn(pt, tbl_pa)],
+					      __ATOMIC_ACQUIRE);
+
+		if (gl2_fr_type(fr) != GL2_PT_FRAME_ORDINARY) {
+			rc = GL2_PT_ERR_ACCES;
+		} else {
+			uint64_t *slot = (uint64_t *)gl2_pt_pa_to_va(pt, tbl_pa) + idx;
+
+			__atomic_store_n(slot, pte, __ATOMIC_RELEASE);
+		}
+	}
+
+	gl2_pt_adopt_lock_release(pt);
+	return rc;
 }
 
 /* --- Operation 0x0150: SET_GUEST_VBAR (pre-arming guest VBAR_EL1 registration) --- */

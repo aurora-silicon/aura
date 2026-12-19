@@ -937,6 +937,8 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t entry_va, uint64_t panic_arg);
 int64_t gl2_pt_set_guest_vbar(struct gl2_pt_state *pt, uint32_t cpu_id,
 			      uint64_t vbar_va, uint64_t slot, uint64_t flags);
+int64_t gl2_pt_pre_adopt_write(struct gl2_pt_state *pt, uint32_t cpu_id,
+			       uint64_t tbl_pa, uint64_t idx, uint64_t pte);
 int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t target_va, uint64_t insn_or_buf_pa,
 			  uint64_t word_count, uint64_t flags,

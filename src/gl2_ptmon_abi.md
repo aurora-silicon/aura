@@ -208,6 +208,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x0141` | `SART_WRITE_MMIO32` | `x1 = mmio_va`, `x2 = val32`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Walks `kernel_root_pa` to verify `mmio_va` is EL2-RO / GL2-RO (SPRR slot 11, `G:R, N:RO`) inside a claimed SART window, then accesses hardware strictly through `mon_ttbr0`. Allows only per-version `CONFIG`/`PADDR`/`SIZE` offsets, rejects unknown `CONFIG` bits and active zero-size entries (`flags != 0 && size == 0`), and validates/pins every enabled SARTv0/v2/v3/v4 region against `GL2_PT_FRAME_ORDINARY` RAM (or pre-existing non-RAM boot regions) |
 | `0x0142` | `DMA_CHECK_PA` | `x1 = pa`, `x2 = size`, `x3 = 0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Returns `0` iff `[pa, pa + size)` lies wholly in tracked non-frozen `GL2_PT_FRAME_ORDINARY` RAM |
 | `0x0150` | `SET_GUEST_VBAR` | `x1 = vbar_va`, `x2 = slot (0..3)`, `x3 = flags (0)` | `x0 = 0`, `x1 = 0` | Pre-arming write-once registration of canonical 2 KiB-aligned upper-half guest `VBAR_EL1` (`-EACCES` once any CPU is armed, `-EBUSY` if slot already set) | Same, plus walks `kernel_root_pa` to verify `KERNEL_EXEC` (`k_exec && !writable`) and pins the frame (`ref_cnt += 1`) against demotion |
+| `0x0151` | `PRE_ADOPT_WRITE` | `x1 = tbl_pa`, `x2 = idx (0..2047)`, `x3 = pte` | `x0 = 0`, `x1 = 0` | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Before `ADOPT` succeeds only: stores one entry in an `ORDINARY` page outside monitor memory so the kernel can undo its pre-`ADOPT` preparation after a refusal (`-EBUSY` once active) |
 
 ### Direct read-only diagnostics, liveness breadcrumbs, and crash record (`RO_VIEW`)
 
@@ -1994,6 +1995,33 @@ satisfy:
   switch: `ENTER_GUEST_CTX` atomically installs `VBAR_EL1 = guest_vbar_el1[slot]`
   alongside `HCR_EL2` (`TGE=0`), and `LEAVE_GUEST_CTX` / `SET_HCR(host)` /
   abort recovery unconditionally restore the CPU's validated `host_vbar_el1`.
+
+### `0x0151` — `GL2_PT_OP_PRE_ADOPT_WRITE` *(ABI v1.17, `GL2_PT_FEAT_PRE_ADOPT_WRITE`)*
+* **Arguments:** `x1 = tbl_pa` (16 KiB-aligned page in managed RAM), `x2 = idx`
+  (`0..2047`), `x3 = pte` (stored as given), `x4..x5 = 0`
+* **Returns:** `x0 = 0, x1 = 0` on success, or negative `GL2_PT_ERR_*`:
+  * `GL2_PT_ERR_IO (-5)`: monitor state not initialized.
+  * `GL2_PT_ERR_BUSY (-16)`: the monitor is active (`ADOPT` has succeeded).
+  * `GL2_PT_ERR_OPNOTSUPP (-95)`: `REGS` mode.
+  * `GL2_PT_ERR_NOSYS (-38)`: frame table not reserved.
+  * `GL2_PT_ERR_INVAL (-22)`: `tbl_pa` not page-aligned, `idx >= 2048`,
+    `x4 != 0` or `x5 != 0`.
+  * `GL2_PT_ERR_FAULT (-14)`: `tbl_pa` outside managed RAM.
+  * `GL2_PT_ERR_ACCES (-13)`: `tbl_pa` is inside the monitor carveout, the
+    frame table or the monitor's own translation tables, or the frame is not
+    `GL2_PT_FRAME_ORDINARY`.
+* **Purpose:** before `ADOPT`, the kernel makes every kernel-space mapping of
+  its page tables read-only and holds `GXF_CONFIG_EL1.EN`, which stops it from
+  writing its own translation registers. If `ADOPT` then refuses, the kernel
+  has no writable mapping of any table left and cannot switch to another root
+  to make one. This call stores one entry through the monitor's mapping of
+  RAM, which is enough for the kernel to restore one writable table mapping
+  and undo the rest itself. The kernel does its own TLB invalidation.
+* **Security rationale:** the call grants nothing. Until `ADOPT` succeeds no
+  rule is enforced and the kernel owns its page tables; the call is refused
+  from the moment the monitor is active, takes the same lock as `ADOPT`, and
+  never touches memory the monitor owns. A refused `ADOPT` returns every frame
+  it typed to its earlier type, so the call works after a refusal.
 
 ### `0x0120..0x014F` — Device DMA Mediation Opcodes & Frame Types (DART/SART Active in v1.14; NVMMU Active in v1.15; GPU UAT Active in v1.16)
 * **Frame types (4-bit `type` field in the existing 8-byte frame record; leaf validator treats them as kernel-RO / non-executable):**

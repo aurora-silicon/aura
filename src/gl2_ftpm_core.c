@@ -1655,6 +1655,13 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			res.rc = gl2_pt_set_guest_vbar(pt, cpu_id, arg0, arg1, arg2);
 		break;
 
+	case GL2_PT_OP_PRE_ADOPT_WRITE:
+		if (arg3 != 0 || arg4 != 0)
+			res.rc = GL2_PT_ERR_INVAL;
+		else
+			res.rc = gl2_pt_pre_adopt_write(pt, cpu_id, arg0, arg1, arg2);
+		break;
+
 	case GL2_PT_OP_SET_LAYOUT:
 		if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
 			res.rc = GL2_PT_ERR_INVAL;
