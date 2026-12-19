@@ -97,4 +97,16 @@ bool secboot_unrequested_proxy_allowed(void);
 /* Build /chosen/aurora,boot-security in the FDT handed to the next stage. */
 void secboot_export_fdt(void *dt);
 
+#ifdef AURA_WINDOWS
+/*
+ * Verify an optional AURSIGT1 Ed25519 trailer on a Windows Mu FD image, strip the trailer
+ * when present, enforce policy, and measure into both mlog and sep_csr as "u-boot".
+ */
+int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict *out_verdict);
+
+/* Summarize Aura Stage 1/2 policy, state, and flavour for the Windows secboot handoff. */
+void secboot_get_windows_summary(u8 *policy, u8 *state, u8 *s1_flav, u8 *s2_flav,
+                                 bool *enforcing);
+#endif
+
 #endif

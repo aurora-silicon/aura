@@ -42,6 +42,8 @@ const char *adt_getprop(void *adt, int node, const char *name, u32 *len);
 #pragma once
 struct kernel_header;
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt);
+void boot_storage_log_checkpoint(const char *tag);
+void boot_storage_clear_esp_log(void);
 """,
     "chainload.h": """
 #pragma once
@@ -285,6 +287,8 @@ bool nvme_post_m4_passed_off(void) { return false; }
 bool nvme_init(void) { return true; }
 int pmu_take_win_note(u8 *step) { (void)step; return -1; }
 bool nvme_shutdown(void) { return true; }
+void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
+void boot_storage_clear_esp_log(void) {}
 int payload_profile_rank(const void *f, bool is_26_6_2) { (void)f; (void)is_26_6_2; return 1; }
 int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 u8 *secboot_payload_next(u8 *p) { return p; }

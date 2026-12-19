@@ -54,6 +54,7 @@ struct hv_soc_caps {
     bool supports_t8142_ecpu_cfg;   /* Supports hv_windows_configure_ecpu() */
     bool supports_mtp_handoff;      /* Supports Windows MTP handoff */
     bool supports_deep_wfi_cap;     /* Advertises HV_AURA_CAP_DEEP_WFI */
+    bool supports_standby_wake;     /* Advertises HV_AURA_CAP_STANDBY_WAKE (real timers + Fast IPI) */
     bool supports_sysreg_fastpath;  /* Assembly PMCCNTR/MMFR0 fastpath in _v_hv_sync */
 
     /* Platform & peripheral handoff */
@@ -61,6 +62,9 @@ struct hv_soc_caps {
     bool release_non_proxy_usb;     /* Park non-proxy DWC3 controllers before guest entry */
     bool guest_owns_ans;            /* The guest drives ANS/NVMe itself: CC.SHN it before reset */
     bool restore_hpm_irqs;          /* Re-enable USB-C HPM IRQs for guest */
+    bool restore_proxy_hpm_irqs;    /* Also restore proxy port's HPM IRQs (shared with AppleTypeC) */
+    bool hide_notch;                /* Give the guest only the rows below the camera notch */
+    bool standalone_board_prep;     /* Standalone boot: power spi3, wake the USB-C HPMs (VBUS) */
     bool map_el2_adt_alias;         /* Map EL2 ADT alias for Mu */
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */
     bool init_t6031_dapf;           /* Program dart-aop and preloaded dart-ave0/1 DAPFs */

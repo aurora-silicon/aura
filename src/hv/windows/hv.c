@@ -30,6 +30,7 @@
 #include "hv_sw_vel2.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#include "hv_secboot.h"
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -76,6 +77,16 @@ extern u64 vuart_tx_overruns;
  */
 #define HV_WFI_WAKE_RATE 250
 
+/*
+ * The same bound while the guest is in a Modern Standby epoch (HV_STANDBY_CTL_ENTER).  Only
+ * advertised where a guest timer or device interrupt is a physical FIQ/IRQ that ends the EL2 wait
+ * by itself (hv_standby_wake_supported()), so this wake paces only the idle-path polling: the MTP
+ * mailbox and keyboard (hv_windows_mtp_poll(), hv_input_idle_poll()) and the shadow FB band.  At
+ * 25 Hz a key or touchpad event still reaches the guest within 40 ms.
+ */
+#define HV_STANDBY_WFI_WAKE_RATE           25
+#define HV_STANDBY_SECONDARY_WFI_WAKE_RATE 1
+
 DECLARE_SPINLOCK(bhl);
 
 void hv_enter_guest(u64 x0, u64 x1, u64 x2, u64 x3, void *entry);
@@ -85,7 +96,13 @@ extern char _hv_vectors_start[0];
 
 u64 hv_tick_interval;
 u64 hv_secondary_tick_interval;
-u64 hv_wfi_wake_interval;
+u64 hv_wfi_wake_interval; /* written under hv_standby_lock at run time; read it atomically */
+static DECLARE_SPINLOCK(hv_standby_lock);
+static u32 hv_standby_active;
+static u32 hv_standby_entries;
+static u32 hv_standby_clients;
+static u64 hv_standby_saved_tick_interval;
+static bool hv_standby_tick_lowered;
 
 /* A WFI wake uses CNTHP too, but must not reset or impersonate its periodic deadline. */
 static struct hv_tick_deadline hv_periodic_deadlines[MAX_CPUS];
@@ -306,7 +323,7 @@ void hv_kick_cpu(int cpu)
  * never follow writes that NVMe has not committed, so:
  *
  *  - on T8152 the stage-2 denylist keeps ANS and SART out of the guest;
- *  - where the guest does own ANS (J514s maps all of /arm-io, hv_soc_caps
+ *  - where the guest does own ANS (J514s and J613 map all of /arm-io, hv_soc_caps
  *    guest_owns_ans), flush_and_reboot() shuts that controller down through
  *    CC.SHN once the guest has been entered (hv_guest_nvme_reset_close());
  *    other boards that map all of /arm-io do not set the flag yet;
@@ -553,10 +570,18 @@ bool hv_windows_guest_entered(void)
     return hv_windows_entered;
 }
 
+static bool hv_windows_hib_requested;
+
 bool hv_guest_nvme_reset_close(void)
 {
-    /* Before guest entry the guest has written nothing: an early carrier failure resets. */
-    if (!hv_soc_caps_get()->guest_owns_ans || !hv_windows_entered)
+    /*
+     * Before guest entry the guest has written nothing: an early carrier failure resets.  Any
+     * non-T8152 M-series guest drives ANS itself, and a winhib=1 boot asks for the shutdown:
+     * hibernation ends in SYSTEM_OFF right after the image is written, and that image must reach
+     * the media.
+     */
+    bool owns = hv_soc_caps_get()->guest_owns_ans || (chip_id != T8152 && hv_windows_hib_requested);
+    if (!owns || !hv_windows_entered)
         return true;
     return nvme_guest_controller_shutdown();
 }
@@ -1009,6 +1034,14 @@ int hv_init(void)
     if (chip_id == T8103)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
+    /*
+     * T8142: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage
+     * that read its ESP (Stage 1 before a host chainload) powered ANS off; start it again and
+     * quiesce it for Mu. A failure is reported here and Mu reports its own storage bring-up.
+     */
+    if (chip_id == T8142 && nvme_prepare_wake_handoff())
+        printf("HV: T8142: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n");
+
     if (chip_id != T8103)
         pcie_shutdown();
 #if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
@@ -1052,8 +1085,9 @@ int hv_init(void)
     }
     // Re-enable HPM interrupts for the guest on platforms where USB-C is handed off.
     if (caps->restore_hpm_irqs)
-        usb_hpm_restore_irqs(0);
+        usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     hv_windows_log_boot_ctxr();
+    hv_sleep_init();
     if (smp_start_secondaries() < 0)
         return -1;
     if (!hv_windows_check_el2_ctxr()) {
@@ -1450,10 +1484,29 @@ static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unus
 {
     (void)unused;
     if (tps6598x_powerup(tps) < 0)
-        printf("HV: T8103 HPM %s: SSPS 0 (powerup) failed\n", hpm_path);
+        printf("HV: %s HPM %s: SSPS 0 (powerup) failed\n", hv_soc_caps_get()->name, hpm_path);
     else
-        printf("HV: T8103 HPM %s: awake in S0 active state (VBUS sourcing enabled)\n", hpm_path);
+        printf("HV: %s HPM %s: awake in S0 active state (VBUS sourcing enabled)\n",
+               hv_soc_caps_get()->name, hpm_path);
     return HPM_ACTION_CONTINUE;
+}
+
+/*
+ * A standalone boot has no host to prepare the board, and the ESP path never runs usb_init().
+ * Power the built-in keyboard/trackpad SPI controller and wake every USB-C port controller from
+ * iBoot's sleep into S0, so the ports source VBUS for the guest. A part that is missing or does
+ * not answer is logged and skipped.
+ */
+static void hv_standalone_prepare_board(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (!caps->standalone_board_prep)
+        return;
+    if (pmgr_adt_power_enable("/arm-io/spi3") < 0)
+        printf("HV: %s: /arm-io/spi3 not powered; no built-in keyboard or trackpad\n", caps->name);
+    if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL) != HPM_FOREACH_MATCH)
+        printf("HV: %s: no USB-C port controller to wake\n", caps->name);
 }
 
 static bool t8103_board_prepared = false;
@@ -1574,6 +1627,10 @@ static void hv_t8103_prepare_board(bool standalone)
 
 static void hv_windows_standalone_power_off(void)
 {
+    /* Windows blanks the display before SYSTEM_OFF, which can leave hv_sleep_prepared
+     * active (SLC off, s2idle_aon_auto set on NUB_SPMI0). Restore before NVMe/SMC/PMU. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
     bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
@@ -1627,6 +1684,8 @@ static void hv_windows_standalone_restart(void)
     printf("HV: standalone restart: watchdog %s\n",
            armed > 0 ? "armed" : armed == 0 ? "armed, not read back" : "not available");
 
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     pmu_prepare_shutdown(false);
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
     if (!smc)
@@ -1651,6 +1710,47 @@ static void hv_windows_standalone_restart(void)
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
+
+/*
+ * Sleep contract with Mu (all supported M-series chips). HV_WINDOWS_PSCI_SUSPEND_PROPERTY is
+ * always published: this aura answers PSCI CPU_SUSPEND (hv_psci_suspend_cpu()), so firmware may
+ * describe _LPI states that use it. HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=1:
+ * Mu then sets the FADT LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern Standby.
+ * Without it Windows has no sleep state, as before.
+ */
+#define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"
+#define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"
+
+static bool hv_windows_s0ix_requested;
+
+void hv_windows_set_s0ix(bool on)
+{
+    hv_windows_s0ix_requested = on;
+}
+
+/*
+ * Windows hibernation (S4), T8142, opt-in with winhib=1.  Three things change on such a boot:
+ *
+ *  - the guest RAM window starts at a fixed offset from the start of RAM
+ *    (HV_WINDOWS_HIB_GUEST_OFFSET) instead of just above aura's heap, so the memory map Windows
+ *    saved in the image is the one it finds at resume.  If aura's heap ever reaches that far the
+ *    window moves up as before and the boot says so: winresume then sees a different map and
+ *    discards the image rather than restoring it;
+ *  - HV_WINDOWS_HIBER_WRITE_PROPERTY tells Mu's NAND driver to let the Windows NTFS volume be
+ *    written through the firmware Block I/O, which winresume needs to mark the image used.
+ *    Without it every later boot resumes the same image again;
+ *  - SYSTEM_OFF and every reset shut the guest's NVMe controller down first
+ *    (hv_guest_nvme_reset_close()), so the image Windows just wrote is on the media.
+ *
+ * Without winhib=1 none of this happens and the guest layout is unchanged.
+ */
+#define HV_WINDOWS_HIBER_WRITE_PROPERTY "aura,windows-hiber-write-v1"
+#define HV_WINDOWS_HIB_GUEST_OFFSET     (512UL << 20)
+
+void hv_windows_set_hib(bool on)
+{
+    hv_windows_hib_requested = on;
+}
 #define HV_J313_GPU_REGION_COUNT            7
 #define HV_J313_GPU_TEXT_SIZE               0x50000ULL
 #define HV_J313_GPU_DATA_SIZE               0x9C000ULL
@@ -1828,6 +1928,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     }
 
+    hv_standalone_prepare_board();
+
     u64 flags = HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30 || chip_id == T8152)
         flags |= HV_WINDOWS_FB_SHADOW;
@@ -1835,6 +1937,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         flags |= HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_CPUFREQ;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    if (hv_windows_secboot_attach_sep() < 0) {
+        printf("HV: standalone secboot SEP attach failed\n");
         standalone_mu_active = false;
         return -1;
     }
@@ -1926,6 +2034,17 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             return -1;
         }
     }
+    if (chip_id != T8152 && hv_windows_hib_requested) {
+        u64 hib_base = cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET;
+        if (guest_phys_base <= hib_base)
+            guest_phys_base = hib_base;
+        else
+            printf("HV: winhib: aura's heap reaches past RAM base + 0x%lx; guest RAM moves to "
+                   "0x%lx and a saved hibernation image will not resume\n",
+                   HV_WINDOWS_HIB_GUEST_OFFSET, guest_phys_base);
+        printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
+               mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
+    }
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
@@ -1936,6 +2055,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     cursor += ALIGN_UP(mu_size, SZ_16K);
     struct boot_args *guest_ba = (struct boot_args *)cursor;
     cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
+    u64 nvstore_pa = 0;
+    u32 nvstore_size = 0;
+    bool has_nvstore = hv_windows_secboot_has_nvstore(&nvstore_size, NULL);
+    if (has_nvstore || hv_windows_hib_requested) {
+        u32 reserve_size = has_nvstore ? nvstore_size : AURA_AUTHVARS_STORE_SIZE;
+        cursor = ALIGN_UP(cursor, SZ_16K);
+        nvstore_pa = has_nvstore ? cursor : 0;
+        cursor += ALIGN_UP(reserve_size, SZ_16K);
+    }
 
     if (guest_phys_base >= mem_top || cursor >= mem_top) {
         printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
@@ -1974,6 +2102,28 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
+    {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_PSCI_SUSPEND_PROPERTY);
+        if (hv_windows_s0ix_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_S0IX_PROPERTY, &one, sizeof(one)))
+                printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
+        }
+        if (hv_windows_hib_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_HIBER_WRITE_PROPERTY, &one, sizeof(one)))
+                printf("HV: Windows hibernation writes allowed (winhib=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n",
+                       HV_WINDOWS_HIBER_WRITE_PROPERTY);
+        }
+    }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;
     if (chip_id == T8103 && board_id == 0x26 &&
@@ -1988,6 +2138,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("HV: standalone failed to insert /chosen/%s\n",
                    HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
         }
+    }
+    if (hv_windows_secboot_prepare(guest_adt, &guest_adt_size, adt_cap, mu_image, mu_size,
+                                   guest_phys_base, mem_top - guest_phys_base, nvstore_pa) < 0) {
+        printf("HV: standalone secboot handoff preparation failed\n");
+        standalone_mu_active = false;
+        return -1;
     }
     memcpy(mu_base, mu_image, mu_size);
 
@@ -2115,6 +2271,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #endif
     pmu_set_win_note(PMU_WIN_RUNNING);
     int ret = hv_start(mu_base, regs);
+    /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
+     * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
+     * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     if (ret == 2) {
 #ifdef ESP_STAGE2
         hv_logstrip_clean_exit();
@@ -2360,6 +2521,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
         printf("HV: T8142: audio setup failed (non-fatal)\n");
 #endif
+
+    hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
 
     /* T8152: wire Borealis (and any unified 4-tier direct pass-through) BEFORE verification. */
     if (caps->needs_t8152_preflight) {
@@ -3022,13 +3185,21 @@ void hv_set_elr(u64 val)
  */
 void hv_arm_wfi_wake(void)
 {
+    u64 wake = __atomic_load_n(&hv_wfi_wake_interval, __ATOMIC_RELAXED);
+    int primary = hv_pinned_cpu == -1 ? hv_tick_owner() : hv_pinned_cpu;
+    if (hv_sleep_is_prepared() && smp_id() != primary) {
+        u64 slow = mrs(CNTFRQ_EL0) / HV_STANDBY_SECONDARY_WFI_WAKE_RATE;
+        if (slow > wake)
+            wake = slow;
+    }
+
     if (hv_host_timer_uses_cnthp()) {
-        int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
-        u64 interval = smp_id() == primary ? hv_tick_interval : hv_secondary_tick_interval;
+        u64 interval = smp_id() == primary ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
+                                           : hv_secondary_tick_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
-        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, hv_wfi_wake_interval));
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, wake));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
         /* Never postpone an earlier armed host tick (e.g. T8152's 5 kHz scanout tick
@@ -3038,11 +3209,103 @@ void hv_arm_wfi_wake(void)
          * took short WFIs (< 1 ms), dropping guest vblank/scanout delivery to ~0.5 FPS. */
         u64 ctl = mrs(CNTP_CTL_EL0);
         s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
-        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)hv_wfi_wake_interval) {
-            hv_host_timer_write_tval(hv_wfi_wake_interval);
+        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)wake) {
+            hv_host_timer_write_tval(wake);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     }
+}
+
+/*
+ * The guest's Modern Standby epoch.  Offered only where guest timers are the real EL02 timers and
+ * cross-CPU kicks are Fast IPIs: there the WFI wake delivers no timer or IPI, it only paces the
+ * idle-path polling.  The polling-IPI carrier (no Fast IPI, hv_kick_cpu()) and nested EL2 depend
+ * on the full rate and never advertise it.
+ */
+bool hv_standby_wake_supported(void)
+{
+    return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
+           !hv_windows_nested_el2_enabled();
+}
+
+static void hv_standby_apply_enter_locked(u64 standby_interval)
+{
+    u64 cur_tick = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
+
+    __atomic_store_n(&hv_standby_active, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_wfi_wake_interval, standby_interval, __ATOMIC_RELEASE);
+    if (!hv_soc_caps_get()->slow_primary_tick && cur_tick < standby_interval) {
+        hv_standby_saved_tick_interval = cur_tick;
+        hv_standby_tick_lowered = true;
+        __atomic_store_n(&hv_tick_interval, standby_interval, __ATOMIC_RELEASE);
+    }
+}
+
+static void hv_standby_apply_exit_locked(u64 active_interval)
+{
+    __atomic_store_n(&hv_standby_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&hv_wfi_wake_interval, active_interval, __ATOMIC_RELEASE);
+    if (hv_standby_tick_lowered) {
+        __atomic_store_n(&hv_tick_interval, hv_standby_saved_tick_interval, __ATOMIC_RELEASE);
+        hv_standby_tick_lowered = false;
+    }
+}
+
+void hv_standby_pacing_enter(u32 client)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    spin_lock(&hv_standby_lock);
+    u32 prev = hv_standby_clients;
+    hv_standby_clients |= client;
+    if (!prev && hv_standby_clients)
+        hv_standby_apply_enter_locked(cntfrq / HV_STANDBY_WFI_WAKE_RATE);
+    spin_unlock(&hv_standby_lock);
+}
+
+void hv_standby_pacing_exit(u32 client)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    spin_lock(&hv_standby_lock);
+    u32 prev = hv_standby_clients;
+    hv_standby_clients &= ~client;
+    if (prev && !hv_standby_clients)
+        hv_standby_apply_exit_locked(cntfrq / HV_WFI_WAKE_RATE);
+    spin_unlock(&hv_standby_lock);
+}
+
+/* HV_STANDBY_CTL_*: see hv.h.  Reached from hv_handle_aura_call() on the unlocked fast path. */
+u64 hv_standby_ctl(u64 op)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    if (op == HV_STANDBY_CTL_QUERY)
+        return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
+               ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
+    if (op == HV_STANDBY_CTL_ENTER) {
+        if (!hv_standby_wake_supported())
+            return 0;
+        spin_lock(&hv_standby_lock);
+        u32 prev = hv_standby_clients;
+        hv_standby_clients |= HV_STANDBY_CLIENT_STBY;
+        if (!prev)
+            hv_standby_apply_enter_locked(cntfrq / HV_STANDBY_WFI_WAKE_RATE);
+        spin_unlock(&hv_standby_lock);
+        return 1;
+    }
+    if (op == HV_STANDBY_CTL_EXIT) {
+        /* Never refused, so the full rate always comes back. */
+        spin_lock(&hv_standby_lock);
+        u32 prev = hv_standby_clients;
+        hv_standby_clients &= ~HV_STANDBY_CLIENT_STBY;
+        if (prev && !hv_standby_clients)
+            hv_standby_apply_exit_locked(cntfrq / HV_WFI_WAKE_RATE);
+        spin_unlock(&hv_standby_lock);
+        return 1;
+    }
+    return 0;
 }
 
 void hv_arm_tick(bool secondary)
@@ -3185,6 +3448,7 @@ static void hv_sample_guest_pc(struct exc_info *ctx)
 
 static void hv_tick_host_io(struct exc_info *ctx)
 {
+    usb_proxy_ctl_service(uartproxy_iodev);
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {
         printf("HV: User interrupt\n");

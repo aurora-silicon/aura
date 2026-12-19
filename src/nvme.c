@@ -276,8 +276,19 @@ static u64 nvme_lsq_ctrl(void)
 
 static void nvme_log_entry_state(bool running)
 {
-    printf("nvme: entry RUN=%d BOOT_STATUS=0x%x saved SART entries=%d\n", running,
-           read32(nvme_base + NVME_BOOT_STATUS), nvme_sart_saved_cnt);
+    u32 boot_status = read32(nvme_base + NVME_BOOT_STATUS);
+    u32 csts = read32(nvme_base + NVME_CSTS);
+
+    printf("nvme: entry RUN=%d BOOT_STATUS=0x%x saved SART entries=%d\n", running, boot_status,
+           nvme_sart_saved_cnt);
+    /*
+     * aura#613: on a J773g, an earlier stage's idle that finished left BOOT_STATUS 0 and CSTS 0
+     * here (39 of 39 handoffs). The two that didn't (the firmware timed out or crashed in the idle,
+     * then was stopped anyway) left BOOT_STATUS OK or CSTS.CFS, and ANS didn't start from off.
+     */
+    if (chip_id == T8132 && !running && nvme_sart_saved_cnt &&
+        (boot_status == NVME_BOOT_STATUS_OK || (csts & NVME_CSTS_CFS)))
+        printf("nvme: entry: the earlier stage stopped ANS before its idle finished\n");
     printf("nvme: entry CC=0x%x CSTS=0x%x AQA=0x%x IOSQ=0x%lx IOCQ=0x%lx IOQA=0x%x\n",
            read32(nvme_base + NVME_CC), read32(nvme_base + NVME_CSTS), read32(nvme_qreg(NVME_AQA)),
            nvme_read64_lo_hi(nvme_qreg(NVME_IOQ_CMDS)), nvme_read64_lo_hi(nvme_qreg(NVME_IOQ_CQES)),
@@ -589,6 +600,45 @@ static bool nvme_will_hand_on_live(void)
 }
 
 /*
+ * The idle at the end of a stage, with time for a late acknowledgement. A firmware whose CPU was
+ * stopped before it acknowledged the idle doesn't start again from off: on a J773g both failed
+ * Stage 2 starts of aura#613 came right after an earlier stage's "ANS didn't acknowledge idle,
+ * stopping it anyway", and no warm or cold start, reset or power cycle brought ANS back before a
+ * reboot. An IDLE that was sent and missed its five seconds is waited for longer, without asking
+ * again. Every other failed idle (IDLE never sent, the firmware crashed, or the CPU didn't stop)
+ * takes the old path, so a normal handoff, whose IDLE is acknowledged in time, is unchanged.
+ *
+ * NVME_TEST_IDLE_NACK (test builds only) gives up on the first wait after 1 ms, while the
+ * firmware is still idling: 1 then waits for the late acknowledgement, 2 stops the CPU at once as
+ * before (the aura#613 handoff, on demand).
+ */
+#define NVME_ANS_IDLE_LATE_US (10 * USEC_PER_SEC)
+
+static bool nvme_ans_idle(void)
+{
+#ifdef NVME_TEST_IDLE_NACK
+    printf("nvme: test build: giving up on the idle after 1 ms\n");
+    if (rtkit_idle_timed(nvme_rtkit, 1000))
+        return true;
+#if NVME_TEST_IDLE_NACK == 2
+    return false;
+#endif
+#else
+    if (rtkit_idle(nvme_rtkit))
+        return true;
+#endif
+    if (!rtkit_idle_late(nvme_rtkit))
+        return false;
+    printf("nvme: ANS didn't acknowledge idle in time; waiting up to %d s more\n",
+           (int)(NVME_ANS_IDLE_LATE_US / USEC_PER_SEC));
+    u64 start = get_ticks();
+    if (!rtkit_idle_wait(nvme_rtkit, NVME_ANS_IDLE_LATE_US))
+        return false;
+    printf("nvme: ANS acknowledged idle %lu ms late\n", ticks_to_msecs(get_ticks() - start));
+    return true;
+}
+
+/*
  * Post-M4, done with ANS: stop the controller, idle the firmware as macOS does before a sleep,
  * keep the SART entries, then power ANS and the PCIe block it runs on off. Every later stage that
  * needs it starts it again with nvme_ans_power_on(). The firmware resumes from what it saves at
@@ -619,7 +669,7 @@ static bool nvme_ans_power_off(void)
     }
     nvme_sart_saved_cnt = sart_get_entries(nvme_sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
     u64 t_ctrl = get_ticks();
-    if (!rtkit_idle(nvme_rtkit)) {
+    if (!nvme_ans_idle()) {
         printf("nvme: ANS didn't acknowledge idle, stopping it anyway\n");
         asc_cpu_stop(nvme_asc);
     }
@@ -1434,15 +1484,28 @@ bool nvme_guest_controller_shutdown(void)
     int adt_path[8];
     u64 base = 0, size = 0;
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
+    /*
+     * M1-M3 keep the NVMe registers in reg[3]; the split secure BAR (T8142) moves them to
+     * reg[9], as nvme_init() reads them.  T8152's secure register layout is not handled.
+     */
+    u32 secure_len = 0;
+    bool split = node >= 0 && adt_getprop(adt, node, "nvme-secure-bar", &secure_len);
 
-    if (node < 0 || adt_get_property(adt, node, "nvme-secure-bar") ||
-        adt_get_property(adt, node, "nvme-secure-reg-layout") ||
-        adt_get_reg(adt, adt_path, "reg", 3, &base, &size) < 0 || !base ||
+    if (split && (secure_len || !adt_is_compatible(adt, node, "iop,ascwrap-v6"))) {
+        printf("nvme: guest controller shutdown: invalid split secure BAR descriptor\n");
+        return false;
+    }
+    if (node < 0 || adt_get_property(adt, node, "nvme-secure-reg-layout") ||
+        adt_get_reg(adt, adt_path, "reg", split ? 9 : 3, &base, &size) < 0 || !base ||
         size < NVME_CSTS + sizeof(u32)) {
-        printf("nvme: guest controller shutdown: no M1-M3 ANS NVMe window in the ADT\n");
+        printf("nvme: guest controller shutdown: no ANS NVMe register window in the ADT\n");
         return false;
     }
     int powered = pmgr_adt_is_powered("/arm-io/ans");
+    if (powered < 0)
+        powered = pmgr_name_is_powered(0, "ANS2");
+    if (powered < 0)
+        powered = pmgr_name_is_powered(0, "ANS");
     if (powered == 0) {
         printf("nvme: guest controller shutdown: ANS is powered off; nothing in flight\n");
         return true;
@@ -1484,6 +1547,26 @@ bool nvme_post_m4_passed_off(void)
     return !nvme_initialized && nvme_sart_saved_cnt && nvme_post_m4();
 }
 
+/*
+ * A proxy kboot (P_KBOOT_PREPARE_DT, then P_KBOOT_BOOT) hands Linux this stage's ANS session, as
+ * payload.c's boot= does. Key on the same controller state nvme_shutdown() acts on for boot=
+ * (NVME_T8132 with non-secure registers), so the two Linux entry points cannot drift apart: the
+ * tree describes ANS as running, and nvme_shutdown() verifies the controller and leaves it and
+ * RTKit to Linux, or refuses an unhealthy one and the stage returns to the proxy.
+ */
+bool nvme_keep_for_kboot(bool keep)
+{
+    nvme_keep_running_for_linux =
+        keep && nvme_initialized && nvme_type == NVME_T8132 && !nvme_secure_regs;
+    return nvme_keep_running_for_linux;
+}
+
+bool nvme_keeping_for_linux(void)
+{
+    return nvme_keep_running_for_linux && nvme_initialized && nvme_type == NVME_T8132 &&
+           !nvme_secure_regs;
+}
+
 bool nvme_shutdown(void)
 {
     if (nvme_reboot_required) {
@@ -1513,6 +1596,7 @@ bool nvme_shutdown(void)
             return false;
         }
         nvme_initialized = false;
+        nvme_keep_running_for_linux = false;
         printf("nvme: leaving controller and RTKit running for Linux adoption\n");
         return true;
     }
@@ -1713,6 +1797,107 @@ bool nvme_set_sart_var(const char *val)
                 .index = word[0] >> 8, .flags = word[0], .paddr = word[1], .size = word[2]};
     }
     return true;
+}
+
+/*
+ * T8142, for an OS loader that wakes ANS as iBoot hands it over: Mu's AppleNANDStorageDxe takes
+ * its WAKE path (INIT to a running CPU, then HELLO) when ANS's CPU runs, and its COLD path
+ * otherwise. Only WAKE has been seen to work on T8142 (the 2026-11-06 J813 run, iBoot's session).
+ *
+ * A host-launched resident does not get iBoot's session when an earlier aura stage used the
+ * drive: a 1.0.0b20 Stage 1 that read its ESP (aura-proxy, aura-try, Stage 2) powered ANS off
+ * after an RTKit idle (nvme_ans_power_off()) and kept the SART entries in its own memory, which
+ * a host chainload does not pass on. ANS then reaches Mu with its CPU stopped, the I2A mailbox
+ * disabled by the idle, ST0_AUS5/ST0_AUS5_AON off, and only ANS/APCIE_ST/APCIE_SYS_ST back on
+ * (pmgr_init() re-enables those as parents of APCIE_PHY_SW). Mu's cold start got no HELLO there.
+ *
+ * Start it again here the way an aura Stage 2 does after that power-off: the SART still holds
+ * the entries (read them back as nvme.sart= would have passed them), power the storage gates in
+ * order, warm-start the firmware (with nvme_ans_power_on()'s reset and cold fallbacks), bring the
+ * controller up, then hand it on as iBoot does: normal shutdown, disable, RTKit quiesced, CPU
+ * left running. A running ANS (iBoot's session) is left exactly as it is. Returns 0 when ANS's
+ * CPU runs for the next owner.
+ */
+/* 1: T8142's storage PHY gate ST0_AUS5 is not active (an earlier stage powered ANS off), 0: it
+ * is, -1: unknown. */
+static int nvme_t8142_storage_gate_off(void)
+{
+    int count = pmgr_device_count();
+
+    for (int i = 0; i < count; i++) {
+        struct pmgr_gate g;
+        if (pmgr_device_at(i, &g) || g.virt || !g.psreg || strncmp(g.name, "ST0_AUS5", 16))
+            continue;
+        return FIELD_GET(GENMASK(7, 4), read32(g.psreg)) != PMGR_PS_ACTIVE;
+    }
+    return -1;
+}
+
+int nvme_prepare_wake_handoff(void)
+{
+    if (chip_id != T8142 || !nvme_post_m4())
+        return 0;
+    if (nvme_reboot_required) {
+        printf("nvme: wake handoff: an earlier setup failure holds ANS; not touching it\n");
+        return -1;
+    }
+    if (nvme_initialized) {
+        nvme_quiesce_for_next = true;
+        nvme_request_normal_shutdown();
+        return nvme_shutdown() ? 0 : -1;
+    }
+
+    asc_dev_t *asc = asc_init("/arm-io/ans");
+    if (!asc)
+        return -1;
+    bool running = asc_cpu_running(asc);
+    u32 status = asc_cpu_status(asc);
+    asc_free(asc);
+    if (running) {
+        printf("nvme: wake handoff: ANS running (CPU status 0x%x); left as it is\n", status);
+        return 0;
+    }
+    /*
+     * Stopped with its storage power on: a stage handed it on reset for a cold start (the winmu
+     * ESP Stage 2's nvme_cold_handoff()). Its firmware isn't resuming a power-off; leave it.
+     */
+    int gate_off = nvme_t8142_storage_gate_off();
+    if (gate_off != 1) {
+        printf("nvme: wake handoff: ANS stopped (CPU status 0x%x), ST0_AUS5 %s; left for a cold "
+               "start\n",
+               status, gate_off ? "state unknown" : "on");
+        return 0;
+    }
+
+    sart_dev_t *sart = sart_init("/arm-io/sart-ans");
+    if (!sart)
+        return -1;
+    if (!nvme_sart_saved_cnt)
+        nvme_sart_saved_cnt =
+            sart_get_entries(sart, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
+    sart_release(sart);
+    printf("nvme: wake handoff: ANS stopped (CPU status 0x%x) and ST0_AUS5 off: an earlier stage "
+           "powered it off; starting it again with the %d SART entries it kept\n",
+           status, nvme_sart_saved_cnt);
+    if (!nvme_sart_saved_cnt) {
+        printf("nvme: wake handoff: no SART entries to start ANS with\n");
+        return -1;
+    }
+
+    nvme_quiesce_for_next = true;
+    if (!nvme_init()) {
+        printf("nvme: wake handoff: ANS didn't start\n");
+        return -1;
+    }
+    nvme_request_normal_shutdown();
+    if (!nvme_shutdown()) {
+        printf("nvme: wake handoff: ANS couldn't be quiesced\n");
+        return -1;
+    }
+    running = nvme_asc && asc_cpu_running(nvme_asc);
+    printf("nvme: wake handoff: ANS %s, RTKit quiesced, controller shut down and disabled\n",
+           running ? "running" : "NOT running");
+    return running ? 0 : -1;
 }
 
 bool nvme_flush(u32 nsid)

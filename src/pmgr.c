@@ -871,15 +871,41 @@ int pmgr_adt_reset(const char *path)
 }
 
 /* The real device named `name`: a virtual (no_ps) child may share its parent's name (T6050
- * APCIE_PHY_SW). */
+ * APCIE_PHY_SW), so prefer a non-virtual match. On PMGR2/ps-groups tables, real hardware domains
+ * such as T8152 DPTX_PHY also carry PMGR_FLAG_VIRTUAL while still having a non-zero PS register
+ * group/offset; fall back to such an entry when no non-virtual match exists, while keeping true
+ * virtual devices (group 0, offset 0) excluded. */
 static const struct pmgr_device *pmgr_find_device_by_name(const char *name)
 {
+    const struct pmgr_device *fallback = NULL;
+
     for (size_t i = 0; i < pmgr_devices_len; i++) {
         const struct pmgr_device *dev = &pmgr_devices[i];
-        if (!(dev->flags & PMGR_FLAG_VIRTUAL) && !strncmp(dev->name, name, sizeof(dev->name)))
+        if (strncmp(dev->name, name, sizeof(dev->name)))
+            continue;
+        if (!(dev->flags & PMGR_FLAG_VIRTUAL))
             return dev;
+        if (!fallback && pmgr_use_group_and_offset &&
+            (dev->group_and_offset.group || dev->group_and_offset.offset))
+            fallback = dev;
     }
-    return NULL;
+    return fallback;
+}
+
+int pmgr_name_is_powered(int die, const char *name)
+{
+    if (!pmgr_initialized || !name)
+        return -1;
+
+    const struct pmgr_device *dev = pmgr_find_device_by_name(name);
+    if (!dev)
+        return -1;
+
+    uintptr_t addr = pmgr_device_get_addr(die, dev);
+    if (!addr)
+        return -1;
+
+    return FIELD_GET(PMGR_PS_ACTUAL, read32(addr)) == PMGR_PS_ACTIVE ? 1 : 0;
 }
 
 int pmgr_reset(int die, const char *name)

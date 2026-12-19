@@ -318,14 +318,33 @@ def test_property_strings_are_not_pins():
         assert all(s[3] for s in gen.pin_sites(DCP[path])), path
 
 
-# Check 5: the two-image GPU table's text sizes, boot-filled ranges and digests.
+# Check 5: T6050 G17S/G17D derives fw-text/fw-data from ADT without a bootloader SHA-256 allowlist.
 GPU_SRC = (ROOT / gen.GPU_DIGEST_SOURCE).read_text()
 
 
-def test_gpu_digests_equal_facts():
+def _sample_gpu_src():
+    d = next(x for x in FACTS['gpu_digests'] if x['build'] == '26B123' and x['text_size'] == '0xa4000')
+    fills = gen.g17_fill(int(d['primary_size'], 16), [int(g, 16) for g in d['gkts']])
+    fill_str = ',\n       '.join(f'{{{hex(o)}, {hex(n) if n >= 16 else n}}}' for o, n in fills)
+    sha_bytes = ', '.join(f'0x{d["sha256"][i:i+2]}' for i in range(0, 64, 2))
+    return (
+        "#define T6050_GPU_TEXT   0xa4000\n"
+        "#define T6050_GPU_TEXT_D 0xa8000\n"
+        "static const struct {\n"
+        "    struct { u32 text, fill[8][2]; u8 sha[32]; char name[8], gpu; } build[1];\n"
+        "} t6050_gpu = {\n"
+        f"    {{{{T6050_GPU_TEXT,\n      {{{fill_str}}},\n      {{{sha_bytes}}},\n      \"{d['build']}\",\n      'S'}}}},\n"
+        "};\n"
+    )
+
+
+SAMPLE_GPU_SRC = _sample_gpu_src()
+
+
+def test_gpu_digests_absent_in_kboot_gpu():
     errors, rows = gen.gpu_digest_check(FACTS, GPU_SRC)
     assert not errors, errors
-    assert {b for _, b in rows} >= {'26A428', '26B8125', '26B123'} and len(rows) >= 5, rows
+    assert rows == [], f'unexpected hardcoded GPU digest allowlist rows in kboot_gpu.c: {rows}'
 
 
 def test_gpu_fill_rule_matches_every_fact():
@@ -335,44 +354,45 @@ def test_gpu_fill_rule_matches_every_fact():
         assert len(fill) == 8 and all(o + n <= int(d['text_size'], 16) for o, n in fill), d
 
 
-G17S_26B123 = '0x2b, 0x46, 0x13, 0xc6'
+def _flip_first_sha_byte(src):
+    return re.sub(r'0x([0-9a-f]{2})(, 0x[0-9a-f]{2}){31}',
+                  lambda m: f"0x{(int(m.group(1), 16) ^ 1):02x}" + m.group(0)[4:], src, count=1)
+
+
 GPU_MUTATIONS = {
-    'digest-byte': lambda t: t.replace(G17S_26B123, '0x2b, 0x46, 0x13, 0xc7'),
+    'digest-byte': _flip_first_sha_byte,
     'fill-range': lambda t: t.replace('{0x9d1ec, 0x740}', '{0x9d1f0, 0x740}', 1),
     'fill-size': lambda t: t.replace('{0x49ea4, 0x231}', '{0x49ea4, 0x230}', 1),
     'build-name': lambda t: t.replace('"26B123",\n      \'S\'', '"26B8125",\n      \'S\'', 1),
     'text-size': lambda t: re.sub(r'\{T6050_GPU_TEXT,(\s*\{\{0x224, 4\},\s*\{0x23c, 8\},\s*\{0x49764)',
                                   r'{T6050_GPU_TEXT_D,\1', t, count=1),
-    'unparsed-row': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125", \'S\', 0', 1),
-    'non-word-build': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B8125.1",\n      \'S\'', 1),
-    'build-with-space': lambda t: t.replace('"26B8125",\n      \'S\'', '"26B 8125",\n      \'S\'', 1),
+    'unparsed-row': lambda t: t.replace('"26B123",\n      \'S\'', '"26B123", \'S\', 0', 1),
+    'non-word-build': lambda t: t.replace('"26B123",\n      \'S\'', '"26B123.1",\n      \'S\'', 1),
+    'build-with-space': lambda t: t.replace('"26B123",\n      \'S\'', '"26B 123",\n      \'S\'', 1),
 }
 
 
 @pytest.mark.parametrize('name', sorted(GPU_MUTATIONS))
 def test_gpu_digest_mutation_is_caught(name):
-    source = GPU_MUTATIONS[name](GPU_SRC)
-    assert source != GPU_SRC, f'{name}: mutation did not apply'
-    errors, _ = gen.gpu_digest_check(FACTS, source)
+    source = GPU_MUTATIONS[name](SAMPLE_GPU_SRC)
+    assert source != SAMPLE_GPU_SRC, f'{name}: mutation did not apply'
+    errors, _ = gen.gpu_digest_check(FACTS, source, min_rows=1)
     assert errors, f'{name}: mutation survived'
 
 
 def test_gpu_digest_fact_mutation_is_caught():
     facts = copy.deepcopy(FACTS)
     for d in facts['gpu_digests']:
-        if d['build'] == '26A428':
+        if d['build'] == '26B123' and d['text_size'] == '0xa4000':
             d['gkts'][1] = hex(int(d['gkts'][1], 16) + 4)
-    assert gen.gpu_digest_check(facts, GPU_SRC)[0]
+    assert gen.gpu_digest_check(facts, SAMPLE_GPU_SRC, min_rows=1)[0]
 
 
 def test_gpu_digest_min_rows():
-    rows = len(gen.gpu_digest_check(FACTS, GPU_SRC)[1])
-    assert not gen.gpu_digest_check(FACTS, GPU_SRC, rows)[0]
-    assert gen.gpu_digest_check(FACTS, GPU_SRC, rows + 1)[0], 'a table below the floor passed'
-    m = re.search(r'(\bt6050_gpu\s*=\s*\{)', GPU_SRC)
-    end = GPU_SRC.index('};', m.end())
-    empty = GPU_SRC[:m.end()] + '\n' + GPU_SRC[end:]
-    errors, got = gen.gpu_digest_check(FACTS, empty)
+    rows = len(gen.gpu_digest_check(FACTS, SAMPLE_GPU_SRC, min_rows=1)[1])
+    assert not gen.gpu_digest_check(FACTS, SAMPLE_GPU_SRC, rows)[0]
+    assert gen.gpu_digest_check(FACTS, SAMPLE_GPU_SRC, rows + 1)[0], 'a table below the floor passed'
+    errors, got = gen.gpu_digest_check(FACTS, GPU_SRC, min_rows=1)
     assert not got and any('parsed build rows' in e for e in errors), errors
 
 

@@ -392,6 +392,26 @@ int hv_aic_alias_t8152_ane(u32 line, bool live)
 }
 
 /*
+ * T8122 / J613 (MacBook Air 13-inch, M3, AIC3, 1600 IRQs, m1n1 timer SWIRQs at
+ * [1552, 1600)).
+ *
+ * The >= 1020 entries are bit-identical to ntasi_aic3_t8122_aliases() in
+ * Glass/drivers/AppleAic/aic3_platform.c and Mu J613BoardPkg/AcpiTables/CSRT.aslc.
+ * J514s's published numbers are real device lines on J613, so do not reuse them.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t8122[] = {
+    {983, 1030}, /* usb-drd1: Type-C port 1 xHCI host */
+    {982, 1034}, /* dart-usb1: USB1 DART fault */
+    /* Identity-mapped < 1020 peripherals owned by Windows */
+    {972, 972}, /* usb-drd0: Type-C port 0 xHCI host (< 1020 identity) */
+    {976, 976}, /* dart-usb0: USB0 DART fault (< 1020 identity) */
+    {742, 742}, /* ans: internal NVMe storage (< 1020 identity) */
+    {757, 757}, /* uart0: serial console COM0 (< 1020 identity) */
+    {824, 824}, /* dockchannel-mtp: keyboard + trackpad (< 1020 identity) */
+    {822, 822}, /* dart-mtp: MTP DART fault (< 1020 identity) */
+};
+
+/*
  * T6030 / J514s (MacBook Pro 14-inch, M3 Pro, AIC3, 1920 IRQs, m1n1 timer
  * SWIRQs at [1792, 1920)).
  *
@@ -502,6 +522,11 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
     if (chip_id == T6030) {
         *count = ARRAY_SIZE(hv_aic_aliases_t6030);
         return hv_aic_aliases_t6030;
+    }
+
+    if (chip_id == T8122) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t8122);
+        return hv_aic_aliases_t8122;
     }
 
     if (chip_id == T6031 || chip_id == T6034) {

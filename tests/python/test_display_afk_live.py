@@ -222,7 +222,7 @@ HANDOFF_HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 typedef struct { const char *name; bool endpoint_fails; } dcp_dev_t;
-typedef struct { const char *name; bool power_fails; } dcp_iboot_if_t;
+typedef struct { const char *name; } dcp_iboot_if_t;
 static dcp_dev_t *dcp;
 static dcp_iboot_if_t *iboot;
 static struct { dcp_dev_t *dcp; dcp_iboot_if_t *iboot; } display_other;
@@ -233,12 +233,6 @@ static void call(const char *what, const char *name)
     strcat(calls, ":");
     strcat(calls, name);
     strcat(calls, " ");
-}
-static int dcp_ib_set_power(dcp_iboot_if_t *ib, bool power)
-{
-    assert(!power);
-    call("off", ib->name);
-    return ib->power_fails ? -1 : 0;
 }
 static int dcp_ib_shutdown(dcp_iboot_if_t *ib)
 {
@@ -266,41 +260,38 @@ HANDOFF_MAIN = r"""
 int main(void)
 {
     dcp_dev_t first = {"dcp", false}, second = {"dcpext0", false};
-    dcp_iboot_if_t ib1 = {"dcp", false}, ib2 = {"dcpext0", false};
+    dcp_iboot_if_t ib1 = {"dcp"}, ib2 = {"dcpext0"};
 
     /* A stage that only adopted the display: nothing of its own to hand over. */
     assert(display_handoff_t8152() == 0 && !calls[0]);
 
-    /* Both displays this stage started: each powered off, then its iBoot interface and the
-     * other endpoints stopped, the first display's state swapped back in afterwards. */
+    /* Both displays this stage started: left lit while each iBoot interface and the other
+     * endpoints are stopped, the first display's state swapped back in afterwards. */
     dcp = &first;
     iboot = &ib1;
     display_other.dcp = &second;
     display_other.iboot = &ib2;
     assert(display_handoff_t8152() == 0);
-    assert(!strcmp(calls, "off:dcp ib:dcp eps:dcp off:dcpext0 ib:dcpext0 eps:dcpext0 "));
+    assert(!strcmp(calls, "ib:dcp eps:dcp ib:dcpext0 eps:dcpext0 "));
     assert(dcp == &first && !iboot && display_other.dcp == &second && !display_other.iboot);
 
     /* Once is enough: the chainload and the Linux boundary may both ask. */
     calls[0] = 0;
     assert(display_handoff_t8152() == 0 && !calls[0]);
 
-    /* A display that does not power off is still stopped; an endpoint that does not stop
-     * fails the hand-off but not the other display's. */
+    /* An endpoint that does not stop fails the hand-off but not the other display's. */
     calls[0] = 0;
     iboot = &ib1;
     display_other.iboot = &ib2;
-    ib1.power_fails = true;
     second.endpoint_fails = true;
     assert(display_handoff_t8152() == -1);
-    assert(!strcmp(calls, "off:dcp ib:dcp eps:dcp off:dcpext0 ib:dcpext0 eps:dcpext0 "));
+    assert(!strcmp(calls, "ib:dcp eps:dcp ib:dcpext0 eps:dcpext0 "));
 
     /* Only the first display. */
     calls[0] = 0;
     iboot = &ib1;
-    ib1.power_fails = false;
     display_other.dcp = NULL;
-    assert(display_handoff_t8152() == 0 && !strcmp(calls, "off:dcp ib:dcp eps:dcp "));
+    assert(display_handoff_t8152() == 0 && !strcmp(calls, "ib:dcp eps:dcp "));
     puts("ok");
     return 0;
 }
@@ -317,7 +308,6 @@ def test_t8152_handoff_stops_what_this_stage_started(tmp_path):
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o",
                     str(exe)], input=source, text=True, check=True)
     out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
-    assert out.count("failed to power off the first display for the hand-off") == 1
     assert out.count("a second DCP endpoint did not stop") == 1
     assert out.endswith("ok\n")
 

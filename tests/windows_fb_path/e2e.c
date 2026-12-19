@@ -364,6 +364,32 @@ int main(int argc, char **argv)
     hv_fb_convert_slice(1);
     check(panel_shows(5, 0x00abcdef) && civac_calls == calls, "fallback converts without maintenance");
 
+    /* A notched panel: the guest gets the rows below it and the rest of the panel stays black. */
+    check(hv_fb_notch_height(2560, 1664) == 64 && hv_fb_notch_height(2880, 1864) == 64 &&
+              hv_fb_notch_height(3024, 1964) == 74 && hv_fb_notch_height(3456, 2234) == 74,
+          "notch rows of the notched MacBooks");
+    check(!hv_fb_notch_height(2560, 1600) && !hv_fb_notch_height(1920, 1080), "a 16:N panel hides nothing");
+    hidden_rows = 64;
+    hv_fb_shadow = NULL;
+    gba.video.base = (u64)scanout;
+    gba.video.depth = 30;
+    memset(scanout, 0xff, sizeof(scanout));
+    check(hv_fb_init(&gba) && gba.video.height == H - 64 && gba.video.base == (u64)mem &&
+              hv_fb_height == H - 64,
+          "the guest's screen is shorter by the notch rows");
+    guest_nc_write(0, 0x00abcdef);
+    guest_nc_write(H - 65, 0x00123456);
+    hv_fb_cursor = 0;
+    for (u32 i = 0; i < H - 64; i++)
+        hv_fb_convert_slice(1);
+    bool black = true;
+    for (size_t i = 0; i < 64 * STRIDE_PX; i++)
+        black &= scanout[i] == 0;
+    check(black, "the rows beside the notch are black");
+    check(scanout[64 * STRIDE_PX] == ((0xefu << 2) | (0xcdu << 12) | (0xabu << 22)) &&
+              scanout[(H - 1) * STRIDE_PX] == ((0x56u << 2) | (0x34u << 12) | (0x12u << 22)),
+          "the guest's first and last rows land below the notch and on the panel's last row");
+
     fprintf(stdout, "CHECKS %u\n", checks);
     return 0;
 }

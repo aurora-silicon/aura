@@ -9,6 +9,7 @@
 #include "hv_avd_j804.h"
 #include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
+#include "hv_secboot.h"
 #include "hv_sep_j804.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -2606,30 +2607,14 @@ static void hv_exc_exit(struct exc_info *ctx)
 }
 
 /*
- * Perform a guest WFI at EL2.  See the HCR_EL2.TWI comment in hv_init() for why
- * this CPU cannot be trusted to run the instruction itself: it can return with
- * the general-purpose register file cleared, and the guest keeps live values in
- * it across the wait.  Here the whole guest register set is already in the
- * exception frame and _hv_return reloads it, so the loss cannot reach EL1.
+ * The guest has nothing to run on this CPU: wait at EL2 for a physical wakeup, bounded by
+ * hv_arm_wfi_wake().  Shared by a trapped guest WFI and a PSCI CPU_SUSPEND (hv_psci.c), which
+ * both reach it from the unlocked fast path in hv_exc_sync() with the whole guest register set
+ * in the exception frame.
  */
-static bool hv_handle_wfx(struct exc_info *ctx)
+void hv_guest_idle_wait(void)
 {
-    /* ISS[1:0] "TI": 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET. */
-    if (FIELD_GET(ESR_ISS, ctx->esr) & 1) {
-        /*
-         * Only T8152 sets HCR_EL2.TWE (see hv_init()).  WFE and WFET may complete at any
-         * time (Arm ARM, wait for event), so finish it at once without sleeping: the guest
-         * loops and re-checks.  Elsewhere TWE is clear and this is never reached.
-         */
-        return chip_id == T8152;
-    }
-
-    wfi_trap_count[smp_id()]++;
     hv_el2_cause(HV_EL2_WFI);
-    if (!wfi_trap_logged) {
-        wfi_trap_logged = true;
-        printf("HV: first guest WFI held at EL2 on CPU %u, guest pc 0x%lx\n", smp_id(), ctx->elr);
-    }
 
     /*
      * Service the MTP IOP's mailbox here: still off the big hypervisor lock,
@@ -2653,7 +2638,9 @@ static bool hv_handle_wfx(struct exc_info *ctx)
     /* I1: the T8152 MTP keyboard, the same way (1 ms floor, one servicer, no SPI driven here). */
     hv_input_idle_poll();
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
-        return true;
+        return;
+    if (hv_nv2_cpu_armed() && !hv_nv2_cpu_in_vm() && hv_nv2_l1_has_pending_irq())
+        return;
     if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF))) {
         /*
          * Bound the wait.  A virtual interrupt does not end a WFI executed at
@@ -2679,11 +2666,63 @@ static bool hv_handle_wfx(struct exc_info *ctx)
         /* Unlocked idle path, same as the slice above: this is where most of
          * the change detection actually happens, because an idle guest exits
          * here constantly and a busy one does not need watching as closely. */
-        hv_arm_wfi_wake();
-        if (hv_nv2_cpu_in_vm())
-            hv_nv2_child_sync_tick();
-        cpu_wfi_stateless();
+        if (hv_sleep_is_prepared() && chip_id != T8152) {
+            hv_sleep_idle_standby();
+        } else {
+            hv_arm_wfi_wake();
+            if (hv_nv2_cpu_in_vm())
+                hv_nv2_child_sync_tick();
+            cpu_wfi_stateless();
+        }
     }
+}
+
+/*
+ * Deep-retention guest idle wait for PSCI CPU_SUSPEND StateType == 1 on M1-M3
+ * cores where CYC_OVRD is unlocked. Uses WFI_MODE=3 with full FP/SIMD
+ * save/restore, NV2 timer sync, and standby-aware wake timer arming.
+ */
+void hv_guest_deep_idle_wait(void)
+{
+    hv_el2_cause(HV_EL2_WFI);
+    hv_windows_mtp_poll();
+    hv_input_idle_poll();
+    if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
+        return;
+    if (hv_nv2_cpu_armed() && !hv_nv2_cpu_in_vm() && hv_nv2_l1_has_pending_irq())
+        return;
+    if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
+        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
+        hv_fb_convert_idle();
+        hv_deep_wfi_guest();
+    }
+}
+
+/*
+ * Perform a guest WFI at EL2.  See the HCR_EL2.TWI comment in hv_init() for why
+ * this CPU cannot be trusted to run the instruction itself: it can return with
+ * the general-purpose register file cleared, and the guest keeps live values in
+ * it across the wait.  Here the whole guest register set is already in the
+ * exception frame and _hv_return reloads it, so the loss cannot reach EL1.
+ */
+static bool hv_handle_wfx(struct exc_info *ctx)
+{
+    /* ISS[1:0] "TI": 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET. */
+    if (FIELD_GET(ESR_ISS, ctx->esr) & 1) {
+        /*
+         * Only T8152 sets HCR_EL2.TWE (see hv_init()).  WFE and WFET may complete at any
+         * time (Arm ARM, wait for event), so finish it at once without sleeping: the guest
+         * loops and re-checks.  Elsewhere TWE is clear and this is never reached.
+         */
+        return chip_id == T8152;
+    }
+
+    wfi_trap_count[smp_id()]++;
+    if (!wfi_trap_logged) {
+        wfi_trap_logged = true;
+        printf("HV: first guest WFI held at EL2 on CPU %u, guest pc 0x%lx\n", smp_id(), ctx->elr);
+    }
+    hv_guest_idle_wait();
 
     /*
      * Deliberately no hv_wdt_pet() here.  The watchdog timestamp is global, so
@@ -2959,7 +2998,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_AVE_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
-                 ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL))
+                 ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
+                 ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL))
                 break;
             handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
                       hv_handle_aura_call(ctx) || hv_nv2_handle_l1_hvc(ctx) ||
@@ -3000,7 +3040,9 @@ void hv_exc_sync(struct exc_info *ctx)
         if (ec != ESR_EC_HVC)
             ctx->elr += 4;
         hv_set_elr(ctx->elr);
-        if (hv_nv2_cpu_in_vm() && ec == ESR_EC_WFI &&
+        if (hv_nv2_cpu_in_vm() &&
+            (ec == ESR_EC_WFI || ec == ESR_EC_SMC ||
+             (ec == ESR_EC_IMPDEF && ctx->afsr1 == 0x1c00000)) &&
             (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq())) {
             hv_nv2_child_exit_async(ctx, 1);
             hv_set_elr(ctx->elr);
@@ -3030,8 +3072,10 @@ void hv_exc_sync(struct exc_info *ctx)
         msr(SP_EL0, ctx->sp[0]);
         msr(SP_EL1, ctx->sp[1]);
         if (hv_nv2_cpu_in_vm() &&
-            (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq()))
+            (hv_nv2_l1_has_pending_irq() || hv_nv2_child_check_timers_fiq())) {
             hv_nv2_child_exit_async(ctx, 1);
+            hv_set_elr(ctx->elr);
+        }
         /*
          * This return path is invisible to hv_rendezvous(): hv_cpus_in_guest is
          * cleared only by hv_exc_entry() below, which we are about to skip.  A
@@ -3075,7 +3119,7 @@ void hv_exc_sync(struct exc_info *ctx)
                        hv_ane_j804_tlbi_hvc(ctx->regs) ||
                        hv_borealis_j804_media_caps_hvc(ctx->regs) ||
                        hv_borealis_j804_disp_tlbi_hvc(ctx->regs) ||
-                       hv_sep_j804_xart_hvc(ctx->regs));
+                       hv_sep_j804_xart_hvc(ctx->regs) || hv_windows_secboot_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');
@@ -3526,6 +3570,21 @@ void hv_exc_fiq(struct exc_info *ctx)
     if (!tick && hv_mask_pending_tick()) {
         tick = true;
         hv_el2_cause(HV_EL2_TICK);
+    }
+
+    /*
+     * On non-NV2 unlocked-CYC_OVRD SoCs (M1-M3), trap guest WFI lazily while
+     * Modern Standby is prepared so every core enters WFI_MODE(3) retention in
+     * hv_guest_idle_wait(), then restore native zero-trap WFI on resume.
+     */
+    if (tick && cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_wfe_trap &&
+        !hv_nv2_cpu_armed()) {
+        u64 hcr = mrs(HCR_EL2);
+        bool want_twi = hv_sleep_is_prepared();
+        if (want_twi && !(hcr & HCR_TWI))
+            hv_write_hcr(hcr | HCR_TWI);
+        else if (!want_twi && (hcr & HCR_TWI))
+            hv_write_hcr(hcr & ~HCR_TWI);
     }
 
     int interruptible_cpu = hv_pinned_cpu;

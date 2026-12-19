@@ -67,7 +67,7 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8142 && chip_id != T8152 && chip_id != T6030 &&
+        (chip_id != T8142 && chip_id != T8152 && chip_id != T8122 && chip_id != T6030 &&
          chip_id != T6031 && chip_id != T6034))
         return;
 
@@ -2493,7 +2493,11 @@ void hv_vgicv3_init(void)
         case T6030:
         case T6031:
         case T6034:
-            /* Match T6030FamilyPkg / T6031FamilyPkg GICD/GICR PCDs (0xf00000000 / 0xf10000000). */
+        case T8122:
+            /*
+             * Match the GICD/GICR PCDs of Mu's T6030FamilyPkg, T6031FamilyPkg and
+             * T8122FamilyPkg (0xf00000000 / 0xf10000000).
+             */
             dist_base = DIST_BASE_36_BIT;
             redist_base = REDIST_BASE_36_BIT;
             its_base = ITS_BASE_36_BIT;
@@ -2505,7 +2509,6 @@ void hv_vgicv3_init(void)
         // case 0x6032:
         // case 0x6040:
         // case 0x6041:
-        // case T8122:
         //     dist_base = DIST_BASE_42_BIT;
         //     redist_base = REDIST_BASE_42_BIT;
         //     its_base = ITS_BASE_42_BIT;

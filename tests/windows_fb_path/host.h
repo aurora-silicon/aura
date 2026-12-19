@@ -104,6 +104,9 @@ static void mmu_add_mapping(u64 from, u64 to, size_t size, int attr, int perm)
     mapping_nc_calls++;
 }
 static int hv_map_hw(u64 from, u64 to, u64 size) { (void)from; (void)to; (void)size; hw_map_calls++; return 0; }
+/* Rows the board hides: the ADT and per-board policy are modeled, the arithmetic is production. */
+static u64 hidden_rows;
+static u64 hv_fb_hidden_rows(const struct boot_args *gba) { (void)gba; return hidden_rows; }
 static void fb_capture_set_shadow(u64 base, u32 w, u32 h, u64 s) { (void)base; (void)w; (void)h; (void)s; }
 
 /* The shadow's write-back alias: per-CPU cache views of the same DRAM. */
