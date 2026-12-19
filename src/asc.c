@@ -84,7 +84,8 @@ asc_dev_t *asc_init(const char *path)
     asc->cpu_base = base;
     asc->base = base + 0x8000;
 
-    if (adt_is_compatible(adt, node, "iop,ascwrap-v8")) {
+    if (adt_is_compatible(adt, node, "iop,ascwrap-v8") ||
+        adt_is_compatible(adt, node, "iop-sep,ascwrap-v8")) {
         u64 msgbox, size;
         u32 mailbox = 0;
         u32 mailbox_len;
