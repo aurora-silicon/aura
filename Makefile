@@ -90,7 +90,7 @@ ifeq ($(ESP_STAGE2)$(GL2_PTMON)$(USE_CLANG)$(filter audit enforce,$(SECBOOT)),11
 BASE_CFLAGS += -fomit-frame-pointer
 GL2_LOADER_LDFLAGS := --icf=safe
 endif
-ifeq ($(ESP_STAGE2)$(GL2_PTMON),11)
+ifeq ($(ESP_STAGE2),1)
 PACK_LOGS ?= 1
 endif
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
@@ -258,6 +258,9 @@ STAGE1_BUILD := 1
 CFG += STAGE1
 endif
 endif
+ifneq ($(STAGE1_BUILD),1)
+CARGO_FLAGS += --features esp_log
+endif
 endif
 
 # Stage 1 DCP/display bring-up (e.g. Mac mini / Mac Studio desktops where iBoot does not
@@ -424,6 +427,9 @@ OBJECTS += \
 	$(MINILZLIB_OBJECTS) $(LIBFDT_OBJECTS)
 endif
 
+ifeq ($(ESP_STAGE2),1)
+OBJECTS += sep_csr.o sep_xarm.o
+endif
 ifeq ($(SPTM_VIRT),1)
 OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o sptm_virt_sep.o s2r_dcp_pkt.o
 endif
