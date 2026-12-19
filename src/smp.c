@@ -714,6 +714,38 @@ int smp_reset_vector_regs(u64 *regs, u64 *vals, u64 *mask, int max)
 }
 
 /*
+ * The addresses outside this image that a core with a locked RVBAR enters at: a relay this image
+ * or an earlier stage wrote, or the vector table at the base this image moved from. Whoever can
+ * write the code there decides where a reset goes, so a monitor has to own those pages. Distinct
+ * addresses, up to @max. Returns the count, or -1 if there are more.
+ */
+int smp_locked_reset_entries(u64 *addrs, int max)
+{
+    u64 field = cpu_features->apple_sysregs_unlocked ? RVBAR_ADDR_UNLOCKED : RVBAR_ADDR;
+    int n = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        const struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        u64 rvbar = read64(cpu->impl_reg);
+        u64 addr = rvbar & field;
+        if (!(rvbar & RVBAR_LOCK) || (addr >= (u64)_base && addr < (u64)_end))
+            continue;
+        int j;
+        for (j = 0; j < n; j++)
+            if (addrs[j] == addr)
+                break;
+        if (j < n)
+            continue;
+        if (n >= max)
+            return -1;
+        addrs[n++] = addr;
+    }
+    return n;
+}
+
+/*
  * An OS at EL2 powers cores off and suspends itself, and the locked RVBAR brings every
  * core back here. A secondary needs only its spin table entry, which still holds the
  * OS's release target. The boot core takes resume_pa. Linux reads this layout in

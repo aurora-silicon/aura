@@ -62,6 +62,7 @@ bool smp_resets_return_here(void);
 bool smp_all_rvbars_locked(void);
 bool smp_reset_vectors_sealable(void);
 int smp_reset_vector_regs(u64 *regs, u64 *vals, u64 *mask, int max);
+int smp_locked_reset_entries(u64 *addrs, int max);
 const char *smp_s2r_why(void);
 u64 smp_s2r_publish(void);
 bool smp_s2r_published(void);
