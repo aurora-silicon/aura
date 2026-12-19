@@ -968,7 +968,9 @@ its choosing with the monitor's protections off. One of two things has to hold:
   * The resident Stage 2 bootloader image `[_base, _end)` (which includes
     `.bss.smp_shared`, `spin_table`, `s2r_mailbox`, `kernel_park`, and the
     16 KiB `gl2_ptmon_reset_trampoline` page), any locked-RVBAR relay page,
-    `relocated_from`, and all secondary CPU reset stacks.
+    `relocated_from`, the page at every other address a locked reset vector
+    enters at (a branch an earlier stage left there is accepted without Stage 2
+    writing a relay), and all secondary CPU reset stacks.
   * In `full` mode, Stage 2 marks each monitor-owned address range and records
     it through one helper (`gl2_pt_mark_and_record_monitor()`), rounding outward
     to `GL2_PT_PAGE_SIZE`. `gl2_pt_publish_dt_tx_ex()` publishes a `no-map`

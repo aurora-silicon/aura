@@ -1572,6 +1572,19 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		if (relocated_from)
 			MARK_MON_RANGE(ALIGN_DOWN(relocated_from, GL2_PT_PAGE_SIZE),
 				       GL2_PT_PAGE_SIZE);
+		/*
+		 * Every other address a locked reset vector enters at: a branch an
+		 * earlier stage left is accepted without this image installing a relay.
+		 */
+		u64 rv_entry[GL2_PT_MAX_CPUS];
+		int rv_entries = smp_locked_reset_entries(rv_entry, ARRAY_SIZE(rv_entry));
+		if (rv_entries < 0) {
+			printf("GL2-PTMon: too many locked reset-vector entry addresses\n");
+			goto fail;
+		}
+		for (int i = 0; i < rv_entries; i++)
+			MARK_MON_RANGE(ALIGN_DOWN(rv_entry[i], GL2_PT_PAGE_SIZE),
+				       GL2_PT_PAGE_SIZE);
 
 		/* 5. Out-of-image secondary CPU stacks / spin-table block */
 		u64 smp_blk = 0, smp_blk_sz = 0;
