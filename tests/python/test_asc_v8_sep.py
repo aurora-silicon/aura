@@ -190,6 +190,9 @@ def test_asc_init_matches_iop_sep_ascwrap_v8(tmp_path):
             "-Wall",
             "-Wextra",
             "-Werror",
+            # The truncated asc.c leaves some MMIO stubs unused; clang flags
+            # unused static inline functions in the main file, gcc does not.
+            "-Wno-unused-function",
             f"-I{inc}",
             str(harness),
             "-o",
