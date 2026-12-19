@@ -10457,7 +10457,7 @@ static void test_dma_fdt_ranges_leaf_and_adopt_gating(void)
 
 	/* 4. gl2_pt_dma_adopt_finalize PMGR gating & active quiesce */
 	struct r6_mmio_ctx mctx;
-	struct gl2_pt_host_ops hops = *env->pt.host_ops;
+	struct gl2_pt_host_ops hops = { 0 };
 
 	memset(&mctx, 0, sizeof(mctx));
 	mctx.ps_pa = pa_ps;
@@ -10580,11 +10580,16 @@ static void test_dma_fdt_ranges_leaf_and_adopt_gating(void)
 }
 
 struct dma_mmio_ctx {
-	uint64_t ps_pa[2];
-	uint32_t ps_val[2];
+	uint64_t ps_pa[GL2_PT_PROBE_MAX_PDS];
+	uint32_t ps_val[GL2_PT_PROBE_MAX_PDS];
 	uint64_t dart_pa[2];
 	uint32_t dart_reads[2];
+	uint32_t dart_writes[2];
 	uint32_t dart_version[2];
+	bool inject_param;
+	uint32_t param_off, param_val;
+	bool gate_after_streams;
+	uint64_t fail_probe_pa;
 	bool dart_locked[2];
 	bool ttbr_ro[2];
 	bool ttbr_partial_latch[2];
@@ -10626,9 +10631,10 @@ static uint32_t dma_host_mmio_read32(uint64_t mon_va, uint64_t pa, void *opaque)
 
 	if (c->use_tlb)
 		pa = host_mon_tlb_xlat(c->tlb_valid, c->tlb_pa, mon_va, pa);
-	for (int i = 0; i < 2; i++) {
+	for (unsigned int i = 0; i < GL2_PT_PROBE_MAX_PDS; i++)
 		if (c->ps_pa[i] && pa == c->ps_pa[i])
 			return c->ps_val[i];
+	for (int i = 0; i < 2; i++) {
 		if (c->dart_pa[i] && pa >= c->dart_pa[i] && pa < c->dart_pa[i] + 0x4000ULL) {
 			uint64_t off = pa - c->dart_pa[i];
 
@@ -10644,8 +10650,14 @@ static uint32_t dma_host_mmio_read32(uint64_t mon_va, uint64_t pa, void *opaque)
 					return c->dart1_ttbr0[(off - 0x200ULL) >> 2];
 				return 0U;
 			}
+			if (c->inject_param && c->param_off == off)
+				return c->param_val;
+			if (off == 0)
+				return 14U << 24;
 			if (off == 0x04ULL)
-				return c->has_ctc[i] ? (1U << 4) : 0U;
+				return (1U << 16) | (c->has_ctc[i] ? (1U << 4) : 0U);
+			if (off == 0x140c && c->gate_after_streams)
+				c->ps_val[0] = 0x300;
 			if (off == 0x08ULL)
 				return c->dart_version[i];
 			if (off == 0x0CULL)
@@ -10677,6 +10689,7 @@ static void dma_host_mmio_write32(uint64_t mon_va, uint64_t pa, uint32_t val, vo
 		if (c->dart_pa[i] && pa >= c->dart_pa[i] && pa < c->dart_pa[i] + 0x4000ULL) {
 			uint64_t off = pa - c->dart_pa[i];
 
+			c->dart_writes[i]++;
 			if (c->is_dart1[i]) {
 				if (off == 0x100ULL && !c->dart1_tcr0_ro)
 					c->dart1_tcr0 = val;
@@ -10715,6 +10728,481 @@ static void dma_host_mmio_write32(uint64_t mon_va, uint64_t pa, uint32_t val, vo
 			}
 		}
 	}
+}
+
+/* Supply synthetic guarded reads to the same power decision as Stage 2. */
+static enum gl2_pt_dart_probe_result
+usb_fabric_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
+		 uint32_t flags, bool usb, void *opaque)
+{
+	struct dma_mmio_ctx *ctx = opaque;
+	uint64_t regs[GL2_PT_PROBE_MAX_PDS];
+	const char *names[GL2_PT_PROBE_MAX_PDS];
+	struct gl2_usb_pd policy;
+	uint32_t count = gl2_dt_usb_fabric_psregs(fdt, node, regs, names, &policy);
+	uint32_t bad;
+
+	(void)size;
+	(void)flags;
+	assert(usb && (count == 3 || count == 5));
+	assert(policy.firmware == (count == 3 ? 4 : 0x18));
+	assert(policy.always_on == (count == 3 ? 0 : 4));
+	if (pa == ctx->fail_probe_pa)
+		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+	for (uint32_t i = 0; i < count; i++)
+		assert(regs[i] == ctx->ps_pa[i]);
+	switch (gl2_pt_usb_power(ctx->ps_val, count, policy, &bad)) {
+	case GL2_USB_UNSAFE:
+		assert(bad < count && !strcmp(names[bad], bad == 2 ? "aon" :
+					      bad == 1 ? "common" : "child"));
+		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+	case GL2_USB_GATED:
+		return GL2_DART_PROBE_DEFER_USB_GATED;
+	case GL2_USB_ACTIVE:
+		assert(!dma_host_mmio_read32(GL2_PT_MON_MMIO_VA_BASE, pa + 0x200, ctx));
+		dma_host_tlbi_all(ctx);
+		return GL2_DART_PROBE_DEFER_USB_IDLE;
+	}
+	abort();
+}
+
+static void test_usb_fabric_claim(struct gl2_pt_state *pt, struct dma_mmio_ctx *ctx,
+				  uint64_t va, bool locked, bool ctc)
+{
+	struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[0];
+	uint64_t detail;
+
+	/* Premature claim cannot read the lock or release RO protection. */
+	assert(gl2_pt_dma_dart_register_mmio(pt, 0, r->pa_base, r->size,
+					     r->flags) == GL2_PT_ERR_ACCES);
+	assert(!ctx->dart_reads[0] && !ctx->dart_writes[0]);
+	assert(gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+	ctx->ps_val[0] = ctx->ps_val[1] = 0xff;
+	if (!locked && !ctc) {
+		/* A logical vote need not mean an active register interface. */
+		for (uint32_t i = 0; i < 2; i++) {
+			ctx->ps_val[i] = 0x4f;
+			assert(gl2_pt_dma_dart_register_mmio_ex(pt, 0, r->pa_base, r->size,
+								r->flags, &detail) == GL2_PT_ERR_ACCES);
+			assert(detail == gl2_dma_claim_detail(GL2_DMA_CLAIM_ERR_USB_POWER, i,
+							      4 * i, ctx->ps_val[i]));
+			assert(!ctx->dart_reads[0] && !ctx->dart_writes[0]);
+			ctx->ps_val[i] = 0xff;
+		}
+		ctx->inject_param = true;
+		for (uint32_t i = 0; i < 8; i++) {
+			ctx->param_off = (i / 2) * 4;
+			ctx->param_val = i & 1U ? UINT32_MAX : 0U;
+			assert(gl2_pt_dma_dart_register_mmio_ex(pt, 0, r->pa_base, r->size,
+								r->flags, &detail) == GL2_PT_ERR_ACCES);
+			assert(detail == gl2_dma_claim_detail(GL2_DMA_CLAIM_ERR_USB_PARAMS, 0,
+							      ctx->param_off, ctx->param_val));
+			assert(!ctx->dart_writes[0] && !pt->dma.mmio_version[0]);
+			assert(r->state == GL2_DMA_MMIO_S_BOOT_INV);
+		}
+		ctx->inject_param = false;
+		ctx->gate_after_streams = true;
+		assert(gl2_pt_dma_dart_register_mmio_ex(pt, 0, r->pa_base, r->size,
+							r->flags, &detail) == GL2_PT_ERR_ACCES);
+		assert(detail == gl2_dma_claim_detail(GL2_DMA_CLAIM_ERR_USB_RECHECK, 0, 0, 0x300));
+		assert(r->state == GL2_DMA_MMIO_S_BOOT_INV && !pt->dma.mmio_version[0]);
+		assert(!ctx->dart_writes[0] && gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+		ctx->gate_after_streams = false;
+		ctx->ps_val[0] = 0xff;
+	}
+	ctx->dart_locked[0] = locked;
+	ctx->has_ctc[0] = ctc;
+	ctx->sid0_tcr[0] = 0;
+	if (ctc)
+		ctx->sid0_ttbr[0] = 1U; /* Invalid root must be cleared at first claim. */
+	int64_t rc = gl2_pt_dma_dart_register_mmio(pt, 0, r->pa_base, r->size, r->flags);
+
+	assert(ctx->dart_reads[0]);
+	if (locked) {
+		assert(rc == GL2_PT_ERR_ACCES);
+		assert(!(r->state & (GL2_DMA_MMIO_S_READY | GL2_DMA_MMIO_S_UNMEDIATED)));
+		assert(gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+		assert(!ctx->dart_writes[0]);
+		assert(r->reason == GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM);
+		return;
+	}
+	assert(rc == GL2_PT_OK && r->state == (GL2_DMA_MMIO_S_READY | GL2_DMA_MMIO_S_BOOT_INV |
+					       GL2_DMA_MMIO_S_MON_MAPPED |
+					       (ctc ? GL2_DMA_MMIO_S_HAS_CTC : 0U)));
+	assert(pt->dma.mmio_version[0] == 0x202);
+	if (ctc)
+		assert(!ctx->sid0_ttbr[0] && ctx->tlb_cmd_count[0] && ctx->ctc_flush_count[0]);
+	assert(gl2_pt_retype(pt, 0, pfn_pa(330), GL2_PT_FRAME_DART_PT, 2,
+			     GL2_PT_RETYPE_DART2 | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	uint32_t ttbr = (uint32_t)((pfn_pa(330) >> 12) | 1U);
+
+	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 0x1400, ttbr, 0) == GL2_PT_OK);
+	assert(ctx->sid0_ttbr[0] == ttbr && pt->dma.ttbr_pin_count == 1);
+	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 0x1000, 1, 0) == GL2_PT_OK);
+	assert(ctx->sid0_tcr[0] == 1);
+	for (int i = 0; i < 2; i++) {
+		ctx->ps_val[i] = 0;
+		ctx->dart_reads[0] = ctx->dart_writes[0] = 0;
+		assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 0x1400, 0, 0) == GL2_PT_ERR_ACCES);
+		assert(!ctx->dart_reads[0] && !ctx->dart_writes[0]);
+		assert(pt->dma.ttbr_pin_count == 1);
+		ctx->ps_val[i] = 0xff;
+	}
+}
+
+static void test_usb_fabric_pair(struct test_env *env, void *fdt, uint64_t dart_pa,
+				 uint64_t pmgr_pa)
+{
+	/* Put the second bank first in inventory, last in the consumer list. */
+	const uint64_t second = dart_pa + 0x80000;
+	int dn = fdt_add_subnode(fdt, 0, "second");
+	fdt32_t pair[] = { cpu_to_fdt32(4), 0, cpu_to_fdt32(5), cpu_to_fdt32(1) };
+
+	assert(dn >= 0);
+	assert(!fdt_setprop_string(fdt, dn, "compatible", "apple,t8110-dart"));
+	assert(!fdt_setprop_u32(fdt, dn, "phandle", 5));
+	assert(!fdt_setprop_u32(fdt, dn, "#iommu-cells", 1));
+	assert(!fdt_setprop_u32(fdt, dn, "power-domains", 1));
+	test_dma_fdt_add_reg64(fdt, dn, second, 0x4000ULL);
+	assert(!fdt_setprop(fdt, fdt_path_offset(fdt, "/usb"), "iommus", pair, sizeof(pair)));
+
+	fdt64_t dapf[] = { cpu_to_fdt64(0x340000000ULL), cpu_to_fdt64(0x340003fffULL) };
+	assert(!fdt_setprop(fdt, fdt_node_offset_by_phandle(fdt, 4), "apple,dapf-ranges",
+			    dapf, sizeof(dapf)));
+
+	const struct gl2_pt_host_ops hops = {
+		.mmio_read32 = dma_host_mmio_read32,
+		.mmio_write32 = dma_host_mmio_write32,
+		.tlbi_all = dma_host_tlbi_all,
+	};
+	for (unsigned int i = 0; i < 4; i++) {
+		struct dma_mmio_ctx ctx = {
+			.ps_pa = { pmgr_pa, pmgr_pa + 4, pmgr_pa + 8 },
+			.ps_val = { 0, 0, 0xff },
+			.dart_pa = { second, dart_pa }, .use_tlb = true,
+		};
+		env_init_pre_activate(env);
+		struct gl2_pt_state *pt = &env->pt;
+
+		if (i >= 2)
+			ctx.fail_probe_pa = ctx.dart_pa[i - 2];
+		assert(!gl2_pt_dma_inventory_from_fdt(pt, fdt, usb_fabric_probe, &ctx, NULL, NULL));
+		assert(pt->dma.mmio_count == 2);
+		if (i < 2) {
+			assert(pt->dma.usb_group[0] == 1 && pt->dma.usb_group[1] == 1);
+			assert(pt->dma.defer_leaf_count == 1 && !pt->dma.defer_leaf_mmio[0].mmio_idx);
+			/* Either bank can fail handoff, including after its peer passed. */
+			pt->dma.mmio_probe_flags[i] |= GL2_DMA_PROBE_F_USB_RETAINED;
+		} else {
+			assert(!pt->dma.usb_group[0] && !pt->dma.usb_group[1]);
+			assert(!pt->dma.defer_leaf_count);
+		}
+		pt->host_ops = &hops;
+		pt->host_opaque = &ctx;
+		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
+		assert(!pt->dma.leaf_mmio_count);
+		pt->active = 1;
+		for (unsigned int j = 0; j < 2; j++) {
+			struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[j];
+
+			assert(r->state == (GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_UNMEDIATED));
+			assert(!(pt->dma.mmio_probe_flags[j] & GL2_DMA_PROBE_F_ADOPT_PROMOTED));
+			assert(!gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+			assert(gl2_pt_dma_dart_register_mmio(pt, 0, r->pa_base, r->size,
+							     r->flags) == GL2_PT_ERR_OPNOTSUPP);
+			assert(!ctx.dart_reads[j] && !ctx.dart_writes[j]);
+		}
+		env_destroy(env);
+	}
+}
+
+/* Run the measured idle -> active sequence separately from failed claims. */
+static void test_usb_fabric_power_words(struct test_env *env, void *fdt, uint64_t dart_pa,
+					uint64_t pmgr_pa)
+{
+	const struct gl2_pt_host_ops hops = {
+		.mmio_read32 = dma_host_mmio_read32,
+		.mmio_write32 = dma_host_mmio_write32,
+		.tlbi_all = dma_host_tlbi_all,
+	};
+	const uint64_t second = dart_pa + 0x80000;
+
+	/* Add the always-on sibling and the second firmware-owned ancestor.
+	 * In breadth-first order these are USB, common, always-on, fabric,
+	 * and the fabric's parent. Exercise both banks of each controller.
+	 */
+	int pmgr = fdt_path_offset(fdt, "/pmgr");
+	fdt32_t parents[] = { cpu_to_fdt32(2), cpu_to_fdt32(6) };
+
+	for (unsigned int i = 0; i < 2; i++) {
+		int ps = fdt_add_subnode(fdt, pmgr, i ? "root" : "aon");
+		fdt32_t reg[] = { cpu_to_fdt32(i ? 16 : 8), cpu_to_fdt32(4) };
+
+		assert(!fdt_setprop_string(fdt, ps, "compatible", "apple,pmgr-pwrstate"));
+		assert(!fdt_setprop_u32(fdt, ps, "#power-domain-cells", 0));
+		assert(!fdt_setprop_u32(fdt, ps, "phandle", 6 + i));
+		assert(!fdt_setprop(fdt, ps, "reg", reg, sizeof(reg)));
+		assert(!fdt_setprop_empty(fdt, ps, i ? "apple,firmware-owned" : "apple,always-on"));
+	}
+	int fabric = fdt_node_offset_by_phandle(fdt, 3);
+	fdt32_t reg[] = { cpu_to_fdt32(12), cpu_to_fdt32(4) };
+
+	assert(!fdt_setprop(fdt, fabric, "reg", reg, sizeof(reg)));
+	assert(!fdt_setprop_u32(fdt, fabric, "power-domains", 7));
+	assert(!fdt_setprop(fdt, fdt_node_offset_by_phandle(fdt, 1), "power-domains",
+			    parents, sizeof(parents)));
+	/* Run the third controller again with premature and interrupted claims. */
+	for (unsigned int trial = 0; trial < 4; trial++) {
+		struct dma_mmio_ctx ctx = {
+			.ps_pa = { pmgr_pa, pmgr_pa + 4, pmgr_pa + 8, pmgr_pa + 12, pmgr_pa + 16 },
+			.ps_val = { 0x300, 0x300, 0x2ff, trial >= 2 ? 0x1000030f : 0x1f0003ff,
+				    0x1f0003ff },
+			.dart_pa = { second, dart_pa }, .dart_version = { 0x202, 0x202 },
+			.use_tlb = true,
+		};
+		struct gl2_pt_state *pt = &env->pt;
+
+		env_init_pre_activate(env);
+		assert(!gl2_pt_dma_inventory_from_fdt(pt, fdt, usb_fabric_probe, &ctx, NULL, NULL));
+		assert(pt->dma.mmio_count == 2 && pt->dma.pd_psreg_count == 10);
+		assert(gl2_pt_set_layout(pt, 0, TEST_SPRR_EL1) == GL2_PT_OK);
+		pfn_va(env, 40)[0] = mk_table_pte(pfn_pa(41));
+		pfn_va(env, 41)[0] = mk_table_pte(pfn_pa(42));
+		pfn_va(env, 42)[0] = mk_table_pte(pfn_pa(43));
+		map_valid_monitor_window(env, 43, 10);
+		const uint64_t va = 0xffff000000000000ULL;
+
+		for (unsigned int j = 0; j < 2; j++) {
+			assert(pt->dma.mmio[j].state == (GL2_DMA_MMIO_S_BOOT_INV |
+				GL2_DMA_MMIO_S_DEFER_USB | GL2_DMA_MMIO_S_UNMEDIATED));
+			assert(pt->dma.usb_group[j] == 1 && pt->dma.mmio[j].pd_count == 5);
+			pfn_va(env, 43)[j] = mk_l3_pte(ctx.dart_pa[j], PTE_SLOT11_KRO);
+		}
+		pt->host_ops = &hops;
+		pt->host_opaque = &ctx;
+		assert(gl2_pt_activate_and_adopt(pt, 0, pfn_pa(40),
+						 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+						 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
+						 va + (10ULL << GL2_PT_PAGE_SHIFT)) == GL2_PT_OK);
+		assert(pt->dma.leaf_mmio_count == 1);
+		for (unsigned int j = 0; j < 2; j++) {
+			struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[j];
+
+			assert(!ctx.dart_reads[j] && !ctx.dart_writes[j]);
+			assert(pt->dma.mmio_probe_flags[j] ==
+			       (GL2_DMA_PROBE_F_ADOPT_RAN | GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				GL2_DMA_PROBE_F_ADOPT_GATED));
+			assert(gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+			ctx.ps_val[1] = 0x3ff;
+			if (trial == 3) {
+				uint64_t detail;
+
+				assert(gl2_pt_dma_dart_register_mmio_ex(pt, 0, r->pa_base, r->size,
+									r->flags, &detail) == GL2_PT_ERR_ACCES);
+				assert(detail == gl2_dma_claim_detail(GL2_DMA_CLAIM_ERR_USB_POWER, 0, 0, 0x300));
+				assert(!ctx.dart_reads[j] && !ctx.dart_writes[j]);
+				ctx.ps_val[0] = 0x3ff;
+				ctx.gate_after_streams = true;
+				assert(gl2_pt_dma_dart_register_mmio_ex(pt, 0, r->pa_base, r->size,
+									r->flags, &detail) == GL2_PT_ERR_ACCES);
+				assert(detail == gl2_dma_claim_detail(GL2_DMA_CLAIM_ERR_USB_RECHECK, 0, 0, 0x300));
+				assert(r->state == GL2_DMA_MMIO_S_BOOT_INV && !pt->dma.mmio_version[j]);
+				assert(!ctx.dart_writes[j] && gl2_pt_dma_mmio_overlaps(pt, r->pa_base, r->size));
+				ctx.gate_after_streams = false;
+			}
+			ctx.ps_val[0] = 0x3ff;
+			assert(!gl2_pt_dma_dart_register_mmio(pt, 0, r->pa_base, r->size, r->flags));
+			assert(r->state == (GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_READY |
+					    GL2_DMA_MMIO_S_MON_MAPPED));
+			assert(!r->reason && !pt->dma.pd_mon_slot[r->pd_start + 3] &&
+			       !pt->dma.pd_mon_slot[r->pd_start + 4]);
+			uint64_t tcr = va + j * GL2_PT_PAGE_SIZE + 0x1000;
+
+			assert(!gl2_pt_dma_dart_write_mmio32(pt, 0, tcr, 0, 0));
+			assert(ctx.dart_writes[j] == 1);
+			ctx.ps_val[2] = 0x200;
+			assert(gl2_pt_dma_dart_write_mmio32(pt, 0, tcr, 0, 0) == GL2_PT_ERR_ACCES);
+			ctx.ps_val[2] = 0x2ff;
+			ctx.ps_val[0] = ctx.ps_val[1] = 0x300;
+			assert(gl2_pt_dma_dart_write_mmio32(pt, 0, tcr, 0, 0) == GL2_PT_ERR_ACCES);
+			assert(ctx.dart_writes[j] == 1);
+		}
+		env_destroy(env);
+	}
+}
+
+static __attribute__((noinline)) void test_dma_usb_fabric(void)
+{
+	struct test_env *env = calloc(1, sizeof(*env));
+	void *fdt = calloc(1, 8192);
+	const uint64_t pmgr_pa = 0x310000000ULL, dart_pa = 0x320000000ULL;
+	uint64_t regs[GL2_PT_PROBE_MAX_PDS];
+	struct gl2_usb_pd policy;
+
+	assert(env && fdt);
+	assert(fdt_create_empty_tree(fdt, 8192) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#size-cells", 2) == 0);
+	int pmgr = fdt_add_subnode(fdt, 0, "pmgr");
+
+	assert(fdt_setprop_string(fdt, pmgr, "compatible", "apple,pmgr") == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#address-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#size-cells", 1) == 0);
+	test_dma_fdt_add_reg64(fdt, pmgr, pmgr_pa, 0x4000ULL);
+	for (unsigned int i = 0; i < 3; i++) {
+		int ps = fdt_add_subnode(fdt, pmgr, i == 2 ? "parent" : i ? "common" : "child");
+		fdt32_t reg[] = { cpu_to_fdt32(4U * i), cpu_to_fdt32(4U) };
+
+		assert(fdt_setprop_string(fdt, ps, "compatible", "apple,pmgr-pwrstate") == 0);
+		assert(fdt_setprop_u32(fdt, ps, "#power-domain-cells", 0) == 0);
+		assert(fdt_setprop_u32(fdt, ps, "phandle", 1U + i) == 0);
+		assert(fdt_setprop(fdt, ps, "reg", reg, sizeof(reg)) == 0);
+		if (i < 2)
+			assert(fdt_setprop_u32(fdt, ps, "power-domains", i + 2) == 0);
+	}
+	int usb = fdt_add_subnode(fdt, 0, "usb");
+	fdt32_t iom[] = { cpu_to_fdt32(4), cpu_to_fdt32(0) };
+
+	assert(fdt_setprop_string(fdt, usb, "compatible", "snps,dwc3") == 0);
+	assert(fdt_setprop(fdt, usb, "iommus", iom, sizeof(iom)) == 0);
+	int dn = fdt_add_subnode(fdt, 0, "iommu");
+
+	assert(fdt_setprop_string(fdt, dn, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_u32(fdt, dn, "phandle", 4) == 0);
+	assert(fdt_setprop_u32(fdt, dn, "#iommu-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, dn, "power-domains", 1) == 0);
+	test_dma_fdt_add_reg64(fdt, dn, dart_pa, 0x4000ULL);
+	int parent = fdt_node_offset_by_phandle(fdt, 3);
+
+	assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+	assert(fdt_setprop_empty(fdt, parent, "apple,firmware-owned") == 0);
+	assert(gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy) == 3);
+	assert(policy.firmware == 4 && !policy.always_on && regs[0] == pmgr_pa && regs[2] == pmgr_pa + 8);
+	enum { GATED, COMMON_OFF, ACTIVE, WAKE, PROBED_THEN_GATED_LOCKED, BAD_CHILD, FABRIC_OFF,
+	       BAD_COMMON, FABRIC_AUTO, BUSY_CHILD, RESET_ADOPT, DISABLED_ADOPT, CLOCKED_OFF, ALIAS, LOCKED, RETAINED };
+	for (int tc = GATED; tc <= RETAINED; tc++) {
+		struct dma_mmio_ctx ctx = {
+			.ps_pa = { pmgr_pa, pmgr_pa + 4, pmgr_pa + 8 },
+			.ps_val = { 0, 0xff, 0xff },
+			.dart_pa = { dart_pa }, .dart_version = { 0x202 }, .use_tlb = true,
+		};
+		const struct gl2_pt_host_ops hops = {
+			.mmio_read32 = dma_host_mmio_read32,
+			.mmio_write32 = dma_host_mmio_write32,
+			.tlbi_all = dma_host_tlbi_all,
+		};
+		bool active = tc == ACTIVE || tc == PROBED_THEN_GATED_LOCKED || tc == BAD_COMMON;
+
+		env_init_pre_activate(env);
+		if (active)
+			ctx.ps_val[0] = 0xff;
+		if (tc == BAD_CHILD)
+			ctx.ps_val[0] = 0x44;
+		if (tc == FABRIC_OFF)
+			ctx.ps_val[2] = 0;
+		if (tc == FABRIC_AUTO)
+			ctx.ps_val[2] = 0x1000034f;
+		if (tc == BUSY_CHILD)
+			ctx.ps_val[0] |= GL2_USB_PS_BUSY;
+		if (tc == BAD_COMMON || tc == COMMON_OFF)
+			ctx.ps_val[1] = 0;
+		assert(!gl2_pt_dma_inventory_from_fdt(&env->pt, fdt, usb_fabric_probe,
+						       &ctx, NULL, NULL));
+		struct gl2_pt_dma_mmio_range *r = &env->pt.dma.mmio[0];
+
+		assert(!ctx.dart_writes[0]);
+		if (tc == BAD_CHILD || tc == BAD_COMMON || tc == BUSY_CHILD) {
+			assert(!ctx.dart_reads[0] && !r->pd_count);
+			assert(r->reason == GL2_DMA_INV_REASON_UNMED_POWER_FAIL);
+			assert(!(r->state & GL2_DMA_MMIO_S_DEFER_USB));
+			env_destroy(env);
+			continue;
+		}
+		assert(!!ctx.dart_reads[0] == active);
+		assert(!!(r->state & GL2_DMA_MMIO_S_PROBED) == active);
+		assert(r->pd_count == 3 && env->pt.dma.usb_pd[0].firmware == policy.firmware);
+		assert((r->state & GL2_DMA_MMIO_S_DEFER_USB) && !r->reason);
+		assert(!gl2_pt_dma_mmio_overlaps(&env->pt, dart_pa, r->size));
+
+		ctx.dart_reads[0] = 0;
+		ctx.ps_val[0] = tc == ACTIVE || tc == WAKE ? 0xff : 0;
+		if (tc == RESET_ADOPT)
+			ctx.ps_val[1] |= GL2_USB_PS_RESET;
+		if (tc == DISABLED_ADOPT)
+			ctx.ps_val[0] |= GL2_USB_PS_DISABLE;
+		if (tc == CLOCKED_OFF)
+			ctx.ps_val[1] = 0x44;
+		if (tc == RETAINED)
+			env->pt.dma.mmio_probe_flags[0] |= GL2_DMA_PROBE_F_USB_RETAINED;
+		ctx.sid0_tcr[0] = 1;
+		assert(gl2_pt_set_layout(&env->pt, 0, TEST_SPRR_EL1) == GL2_PT_OK);
+		pfn_va(env, 40)[0] = mk_table_pte(pfn_pa(41));
+		pfn_va(env, 41)[0] = mk_table_pte(pfn_pa(42));
+		pfn_va(env, 42)[0] = mk_table_pte(pfn_pa(43));
+		map_valid_monitor_window(env, 43, 10);
+		pfn_va(env, 43)[0] = mk_l3_pte(dart_pa, tc == ALIAS ? PTE_SLOT3_KRW : PTE_SLOT11_KRO);
+		const uint64_t va = 0xffff000000000000ULL;
+
+		env->pt.host_ops = &hops;
+		env->pt.host_opaque = &ctx;
+		assert(gl2_pt_activate_and_adopt(&env->pt, 0, pfn_pa(40),
+						 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+						 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
+						 va + (10ULL << GL2_PT_PAGE_SHIFT)) == GL2_PT_OK);
+		assert(!(r->state & GL2_DMA_MMIO_S_DEFER_USB));
+		if (tc == ACTIVE || tc == WAKE) {
+			assert(!(r->state & GL2_DMA_MMIO_S_UNMEDIATED));
+			assert(r->reason == GL2_DMA_INV_REASON_MEDIATED_QUIESCED);
+			assert(ctx.dart_reads[0] && !ctx.sid0_tcr[0]);
+		} else if (tc == DISABLED_ADOPT || tc == RESET_ADOPT || tc == CLOCKED_OFF ||
+			   tc == ALIAS || tc == RETAINED) {
+			assert(r->state & GL2_DMA_MMIO_S_UNMEDIATED);
+			assert(!gl2_pt_dma_mmio_overlaps(&env->pt, dart_pa, r->size));
+			assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, dart_pa, r->size,
+							     r->flags) == GL2_PT_ERR_OPNOTSUPP);
+			assert(r->reason == ((tc == ALIAS || tc == RETAINED) ?
+			       GL2_DMA_INV_REASON_UNMED_LIVE_USB : GL2_DMA_INV_REASON_UNMED_POWER_FAIL));
+			assert(!ctx.dart_reads[0] && !ctx.dart_writes[0]);
+		} else {
+			assert(!ctx.dart_reads[0] && !ctx.dart_writes[0] && !r->reason);
+			assert(gl2_pt_dma_mmio_overlaps(&env->pt, dart_pa, r->size));
+			assert(env->pt.dma.mmio_probe_flags[0] ==
+			       (GL2_DMA_PROBE_F_ADOPT_RAN | GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				GL2_DMA_PROBE_F_ADOPT_GATED));
+			test_usb_fabric_claim(&env->pt, &ctx, va, tc == LOCKED || tc == PROBED_THEN_GATED_LOCKED,
+					      tc == COMMON_OFF);
+		}
+		env_destroy(env);
+	}
+
+	assert(fdt_setprop_u32(fdt, parent, "power-domains", 1) == 0);
+	assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+	assert(fdt_delprop(fdt, parent, "power-domains") == 0);
+	assert(fdt_setprop_empty(fdt, parent, "apple,consumer-switched") == 0);
+	assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+	assert(fdt_delprop(fdt, parent, "apple,consumer-switched") == 0);
+	assert(!fdt_setprop_string(fdt, parent, "status", "disabled"));
+	assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+	assert(!fdt_delprop(fdt, parent, "status"));
+	const char *conflicts[] = { "apple,auto-pm", "apple,auto-managed", "apple,externally-clocked",
+				    "apple,always-on", "apple,inherited-on" };
+	for (size_t i = 0; i < sizeof(conflicts) / sizeof(conflicts[0]); i++) {
+		int child = fdt_node_offset_by_phandle(fdt, 1);
+
+		assert(!fdt_setprop_empty(fdt, child, conflicts[i]));
+		assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+		assert(!fdt_delprop(fdt, child, conflicts[i]));
+	}
+	assert(fdt_setprop_string(fdt, dn, "status", "disabled") == 0);
+	assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+	assert(fdt_delprop(fdt, dn, "status") == 0);
+	assert(fdt_setprop_u32(fdt, dn, "power-domains", 3) == 0);
+	assert(!gl2_dt_usb_fabric_psregs(fdt, dn, regs, NULL, &policy));
+	assert(!fdt_setprop_u32(fdt, dn, "power-domains", 1));
+	test_usb_fabric_pair(env, fdt, dart_pa, pmgr_pa);
+	test_usb_fabric_power_words(env, fdt, dart_pa, pmgr_pa);
+	free(fdt);
+	free(env);
 }
 
 static __attribute__((noinline)) void test_dma_adopt_pins_and_ttbr_readback(void)
@@ -13444,6 +13932,7 @@ int main(void)
 	test_dma_inventory_reasons_and_caps();
 	test_dma_probe_unpowered_and_serr_guard();
 	test_dma_fdt_ranges_leaf_and_adopt_gating();
+	test_dma_usb_fabric();
 	test_dma_adopt_pins_and_ttbr_readback();
 	test_dma_deferred_usb_and_sart_v3_policy();
 	test_dma_slot_tlbi_and_atomic_leaf_merge();

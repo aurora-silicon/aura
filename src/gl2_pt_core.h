@@ -453,10 +453,58 @@ struct gl2_pt_host_ops {
 #define GL2_DMA_MMIO_S_MON_MAPPED	(1U << 5) /* Mapped into monitor mon_ttbr0 */
 #define GL2_DMA_MMIO_S_SART_SNAP	(1U << 6) /* SART boot entries snapshotted */
 #define GL2_DMA_MMIO_S_PROBED		(1U << 7) /* Probed unlocked at install/handoff */
-#define GL2_DMA_MMIO_S_DEFER_USB	(1U << 8) /* Live USB DART, decided at ADOPT */
+#define GL2_DMA_MMIO_S_DEFER_USB	(1U << 8) /* Deferred USB DART, decided at ADOPT */
 #define GL2_DMA_MMIO_S_ADOPTED		(1U << 9) /* DART processed and pinned by ADOPT finalize */
 #define GL2_DMA_MMIO_S_FAULTED		(1U << 10) /* Latched faulted after unrecoverable TTBR mismatch */
 #define GL2_DMA_MMIO_S_RO_ONLY		(1U << 11) /* Disabled compat sealed read-only; never claimed/probed */
+
+/* One bit per PMGR word. Word zero is the sole direct domain. */
+#define GL2_PT_PROBE_MAX_PDS 8U
+
+enum gl2_usb_power {
+	GL2_USB_ACTIVE,
+	GL2_USB_GATED,
+	GL2_USB_UNSAFE,
+};
+
+struct gl2_usb_pd {
+	uint8_t firmware;  /* Recorded for topology and diagnostics only. */
+	uint8_t always_on; /* Must be active even when the direct domain is off. */
+};
+
+/* ACTUAL reports power on the driver-owned domains. Reject a transition,
+ * reset or disable even if the state field still reads ACTIVE.
+ */
+#define GL2_USB_PS_ACTUAL      (0xfU << 4)
+#define GL2_USB_PS_RESET       (1U << 31)
+#define GL2_USB_PS_RESET_REQ   (1U << 12)
+#define GL2_USB_PS_BUSY        (1U << 11)
+#define GL2_USB_PS_DISABLE     (1U << 10)
+#define GL2_USB_PS_UNSTABLE    (GL2_USB_PS_RESET | \
+				GL2_USB_PS_RESET_REQ | GL2_USB_PS_BUSY | GL2_USB_PS_DISABLE)
+
+static inline bool gl2_usb_ps_active(uint32_t word)
+{
+	return (word & (GL2_USB_PS_UNSTABLE | GL2_USB_PS_ACTUAL)) == GL2_USB_PS_ACTUAL;
+}
+
+/* Only PWRGATE on the direct domain guarantees loss of DART state. */
+static inline enum gl2_usb_power gl2_pt_usb_power(const uint32_t *words, uint32_t count,
+						  struct gl2_usb_pd policy, uint32_t *bad)
+{
+	bool gated = (words[0] & GL2_USB_PS_ACTUAL) == 0U;
+
+	for (uint32_t i = 0; i < count; i++) {
+		if ((policy.firmware & (1U << i)) || gl2_usb_ps_active(words[i]) ||
+		    (gated && !(policy.always_on & (1U << i)) &&
+		     !(words[i] & (GL2_USB_PS_UNSTABLE | GL2_USB_PS_ACTUAL))))
+			continue;
+		if (bad)
+			*bad = i;
+		return GL2_USB_UNSAFE;
+	}
+	return gated ? GL2_USB_GATED : GL2_USB_ACTIVE;
+}
 
 struct gl2_pt_dma_mmio_range {
 	uint64_t pa_base;
@@ -592,6 +640,12 @@ struct gl2_pt_dma_state {
 	struct gl2_pt_dma_leaf_mmio leaf_mmio[GL2_PT_MAX_DMA_LEAF_MMIO];
 	struct gl2_pt_dma_defer_leaf defer_leaf_mmio[GL2_PT_MAX_DMA_DEFER_LEAF];
 	uint64_t pd_psregs[GL2_PT_MAX_DMA_PD_REGS];
+	/* Nonzero only for a single USB domain under firmware-owned parents. */
+	struct gl2_usb_pd usb_pd[GL2_PT_MAX_DMA_MMIO];
+	/* First bank index + 1 for each USB fabric controller, zero otherwise. */
+	uint8_t usb_group[GL2_PT_MAX_DMA_MMIO];
+	/* Read-only PMGR mapping for claim and writes, slot + 1 (zero if absent). */
+	uint16_t pd_mon_slot[GL2_PT_MAX_DMA_PD_REGS];
 	uint8_t mmio_probe_flags[GL2_PT_MAX_DMA_MMIO];
 	uint16_t mmio_version[GL2_PT_MAX_DMA_MMIO]; /* T8110 PARAMS3[15:0]; 0 = unknown */
 	/* Scratch rollback arrays for single-CPU gl2_pt_dma_adopt_finalize_ex(). */

@@ -39,6 +39,9 @@ int64_t gl2_pt_dma_retype_from_dart_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
 #define GL2_DMA_CLAIM_ERR_PIN_OVF	7U
 #define GL2_DMA_CLAIM_ERR_MON_MAP	8U
 #define GL2_DMA_CLAIM_ERR_SART_SNAP	9U
+#define GL2_DMA_CLAIM_ERR_USB_POWER	10U
+#define GL2_DMA_CLAIM_ERR_USB_PARAMS	11U
+#define GL2_DMA_CLAIM_ERR_USB_RECHECK	12U
 
 static inline uint64_t gl2_dma_claim_detail(uint32_t reason, uint32_t sid,
 					    uint32_t off, uint32_t val)

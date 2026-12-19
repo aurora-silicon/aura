@@ -782,8 +782,6 @@ static bool gl2_pt_loader_poll_clear(u64 reg_pa, u32 mask, int faults)
 	return false;
 }
 
-#define GL2_PT_PROBE_MAX_PDS 8U
-
 static const char *gl2_pt_dma_reason_name(uint8_t reason)
 {
 	switch (reason) {
@@ -988,7 +986,9 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		       (unsigned long)r->pa_base, r->size,
 		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 		       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
-		       gl2_pt_dma_reason_name(r->reason), (unsigned int)r->reason,
+		       (r->state & GL2_DMA_MMIO_S_DEFER_USB) && !r->reason ?
+			       "deferred-usb" : gl2_pt_dma_reason_name(r->reason),
+		       (unsigned int)r->reason,
 		       (unsigned int)r->tun_count, (unsigned int)pflags, ps_buf);
 	}
 	__atomic_store_n(&view->magic, GL2_PT_DMA_INV_MAGIC, __ATOMIC_RELEASE);
@@ -1277,9 +1277,8 @@ void gl2_ptmon_note_usb_retained(bool usb_stopped)
  * power-domains is present and PMGR reports a domain not active (e.g. PWRGATE
  * or CLKGATE — note CLKGATE retains registers), temporarily power it on via
  * pmgr_psreg_power_enable_saved() (parents first), run the probe/quiesce, and
- * restore its prior target mode via pmgr_restore_modes(). Firmware-owned and
- * consumer-switched domains are never touched; inherited-on domains are read
- * only if already active.
+ * restore its prior target mode via pmgr_restore_modes(). Never transition
+ * firmware-owned, consumer-switched or inherited-on domains.
  */
 static enum gl2_pt_dart_probe_result
 gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
@@ -1300,9 +1299,13 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	const char *ps_names[GL2_PT_PROBE_MAX_PDS];
 	bool ps_inherited[GL2_PT_PROBE_MAX_PDS];
 	bool ps_needs_on[GL2_PT_PROBE_MAX_PDS];
-	u32 n_pds = 0;
+	struct gl2_usb_pd policy = { 0 };
+	u32 words[GL2_PT_PROBE_MAX_PDS];
+	u32 n_pds = may_inherit_live ?
+		gl2_dt_usb_fabric_psregs(fdt, node, ps_addrs, ps_names, &policy) : 0U;
+	bool usb_fabric = n_pds != 0U;
 
-	if (pd) {
+	if (!usb_fabric && pd) {
 		if (len <= 0 || (len % 4) != 0) {
 			printf("GL2-PTMon: DART %s (0x%lx) malformed power-domains; marking unmediated\n",
 			       node_name, (unsigned long)pa);
@@ -1374,8 +1377,9 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 				       (unsigned long)ps_addrs[i]);
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 			}
+			words[i] = pwr;
 			pre_ps[i] = (u8)((pwr >> 4) & 0xFU);
-			if (pre_ps[i] != 0xFU) {
+			if (!usb_fabric && pre_ps[i] != 0xFU) {
 				if (ps_inherited[i]) {
 					gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
 					printf("GL2-PTMon: DART %s (0x%lx) inherited-on domain %s is off (0x%x); marking unmediated\n",
@@ -1397,6 +1401,22 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		pe->n_pds = (u8)n_pds;
 		pe->did_power = need_power;
 		memcpy(pe->pre_ps, pre_ps, sizeof(pre_ps));
+	} else if (usb_fabric) {
+		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+	}
+
+	if (usb_fabric) {
+		u32 bad;
+		enum gl2_usb_power power = gl2_pt_usb_power(words, n_pds, policy, &bad);
+
+		if (power == GL2_USB_UNSAFE) {
+			printf("GL2-PTMon: DART %s (0x%lx) domain %s (0x%lx) PMGR=0x%x; marking unmediated\n",
+			       node_name, (unsigned long)pa, ps_names[bad],
+			       (unsigned long)ps_addrs[bad], words[bad]);
+			return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+		}
+		if (power == GL2_USB_GATED)
+			return GL2_DART_PROBE_DEFER_USB_GATED;
 	}
 
 	struct pmgr_saved_modes saved;
@@ -1433,6 +1453,10 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	}
 	if (did_power)
 		pmgr_restore_modes(&saved);
+	/* Even an idle bank must pass the USB handoff and power checks at ADOPT. */
+	if (usb_fabric && (res == GL2_DART_PROBE_MEDIATED ||
+			   res == GL2_DART_PROBE_MEDIATED_QUIESCED))
+		return GL2_DART_PROBE_DEFER_USB_IDLE;
 	return res;
 }
 
