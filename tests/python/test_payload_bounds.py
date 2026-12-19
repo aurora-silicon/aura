@@ -114,6 +114,11 @@ bool nvme_post_m4_passed_off(void);
 bool nvme_init(void);
 bool nvme_shutdown(void);
 """,
+    "pmu_counter.h": """
+#pragma once
+#include "types.h"
+int pmu_take_win_note(u8 *step);
+""",
     "payload.h": """
 #pragma once
 #include "types.h"
@@ -280,6 +285,7 @@ int mitigations_perform(void) { return 0; }
 bool nvme_set_sart_var(const char *v) { (void)v; return false; }
 bool nvme_post_m4_passed_off(void) { return false; }
 bool nvme_init(void) { return true; }
+int pmu_take_win_note(u8 *step) { (void)step; return -1; }
 bool nvme_shutdown(void) { return true; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 void boot_storage_clear_esp_log(void) {}

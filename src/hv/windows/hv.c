@@ -1620,6 +1620,16 @@ static void hv_t8103_prepare_board(bool standalone)
 #define SMC_MBSE_OFFW 0x6f666677U /* offw */
 #define SMC_MBSE_OFF1 0x6f666631U /* off1 */
 #define SMC_MBSE_REST 0x72657374U /* rest */
+#define SMC_MBSE_PHRA 0x70687261U /* phra */
+
+/*
+ * The watchdog that bounds a restart. Outside the NVMe close every step is short (2 s SMC waits).
+ * The close of a session aura itself owns is not: 12 s for the controller lock, 30 s for the flush,
+ * 2 s for the queues and up to 10 s of CC.SHN, then 5 s for a guest's own controller. A reset in
+ * the middle of it would drop the writes it waits for, so it gets a budget of its own.
+ */
+#define HV_WINDOWS_RESTART_BACKSTOP_S 20
+#define HV_WINDOWS_RESTART_NVME_S     90
 
 static void hv_windows_standalone_power_off(void)
 {
@@ -1629,14 +1639,17 @@ static void hv_windows_standalone_power_off(void)
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+    pmu_set_win_note(PMU_WIN_OFF);
     bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
     if (!nvme_down) {
+        pmu_set_win_note(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
         return;
     }
     /* Adopt the SMC session the guest's SMC driver left running, with bounded 2 s waits. */
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
     if (!smc) {
+        pmu_set_win_note(PMU_WIN_OFF_NO_SMC);
         printf("HV: standalone power-off skipped: SMC unavailable\n");
         return;
     }
@@ -1648,30 +1661,67 @@ static void hv_windows_standalone_power_off(void)
 #ifdef ESP_STAGE2
     hv_fb_logstrip_refresh();
 #endif
+    pmu_set_win_note(PMU_WIN_OFF1);
     if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1)) {
         printf("HV: standalone power-off: MBSE = off1 failed\n");
     } else {
         /* Give SMC up to 2 s to cut rails before assuming power-off did not take. */
         mdelay(2000);
     }
+    pmu_set_win_note(PMU_WIN_OFF_FAILED);
     printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
     pmu_prepare_shutdown(false);
+    /* The SMC must stay awake for the reset that follows, see hv_windows_standalone_restart(). */
     smc_detach(smc);
 }
 
-static void hv_windows_standalone_prepare_restart(void)
+/*
+ * PSCI SYSTEM_RESET, in the order of Linux's macsmc-reboot and apple_wdt: MBSE = rest, the PMU
+ * flags, then, with the disk closed, MBSE = phra, which makes the SMC restart the Mac; the
+ * watchdog (flush_and_reboot()) only if it does not. The SMC's RTKit session is never shut down on
+ * this path: on the simple-reconfig machines the watchdog's bark goes through the SMC, and one
+ * put to sleep first left the Mac neither running nor restarted, with a black panel (J815).
+ *
+ * Windows has closed its disks before this call, so from the first line a watchdog bounds the
+ * rest, and a fault here goes on to the reset instead of parking. The one exception is a guest
+ * that drives ANS itself (J514s): MBSE = phra waits for its controller's shutdown. Without it,
+ * flush_and_reboot() parks with the same warning as before, until the backstop resets the Mac.
+ */
+static void hv_windows_standalone_restart(void)
 {
+    int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
+    reboot_set_guest_restart();
+    pmu_set_win_note(PMU_WIN_RESET);
+    printf("HV: standalone restart: watchdog %s\n",
+           armed > 0 ? "armed" : armed == 0 ? "armed, not read back" : "not available");
+
     if (hv_sleep_is_prepared())
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
-    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart.
-     * Keep SMC awake (smc_detach) so watchdog / SMC reset paths never hang. */
     pmu_prepare_shutdown(false);
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
-    if (smc) {
-        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
-            printf("HV: standalone restart: MBSE = rest failed\n");
+    if (!smc)
+        printf("HV: standalone restart: SMC unavailable\n");
+    else if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+        printf("HV: standalone restart: MBSE = rest failed\n");
+
+    /* A guest that drives ANS itself (J514s): no MBSE = phra before its controller's CC.SHN. */
+    wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
+    bool guest_nvme_down = hv_guest_nvme_reset_close();
+    bool own_nvme_down = hv_ahci_nvme_reset_close();
+    bool nvme_down = own_nvme_down && guest_nvme_down;
+    pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
+    /* flush_and_reboot() tries a close of aura's own session that failed once more. */
+    wdt_arm_backstop(own_nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
+
+    if (smc && guest_nvme_down) {
+        pmu_set_win_note(PMU_WIN_PHRA);
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
+            printf("HV: standalone restart: MBSE = phra failed\n");
+        else
+            mdelay(1000);
         smc_detach(smc);
     }
+    pmu_set_win_note(PMU_WIN_WDT);
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
@@ -2234,6 +2284,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #ifdef ESP_STAGE2
     hv_logstrip_start();
 #endif
+    pmu_set_win_note(PMU_WIN_RUNNING);
     int ret = hv_start(mu_base, regs);
     /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
      * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
@@ -2245,7 +2296,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         hv_logstrip_clean_exit();
 #endif
         printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
-        hv_windows_standalone_prepare_restart();
+        hv_windows_standalone_restart();
         flush_and_reboot();
         return ret;
     }
@@ -2867,6 +2918,10 @@ void hv_windows_abort_guest(void)
  * the physical host remains in the proxy for an explicit subsequent boot. */
 void hv_windows_system_exit(bool reset)
 {
+    /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
+     * never asked for one. Not with the sleep state armed: the PMU's SPMI bus may be off. */
+    if (standalone_mu_active && !hv_sleep_is_prepared())
+        pmu_set_win_note(reset ? PMU_WIN_RESET_CALL : PMU_WIN_OFF_CALL);
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2

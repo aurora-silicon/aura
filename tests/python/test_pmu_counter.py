@@ -78,9 +78,11 @@ HARNESS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "pmu_counter.h"
+#include "soc.h"
 #include "spmi.h"
 
 const void *adt;
+u32 chip_id;
 static u32 adt_size;
 u32 adt_get_size(void) { return adt_size; }
 
@@ -152,7 +154,19 @@ int main(int argc, char **argv)
 
     int ret;
     u8 counts = 0xee, stage = 0xee;
-    if (!strcmp(op, "clear")) {
+    if (!strncmp(op, "win", 3)) {
+        /* The Windows exit note: argv[5] is the tag found at 0x8308, the step there is 0x47. */
+        chip_id = strstr(op, "-t8142") ? T8142 : T8152;
+        regs[0x8308] = strtoul(argv[5], NULL, 0);
+        regs[0x8309] = 0x47;
+        if (!strncmp(op, "winset", 6)) {
+            ret = pmu_set_win_note(0x44);
+        } else {
+            ret = pmu_take_win_note(&stage);
+            if (ret)
+                assert(stage == 0xee);
+        }
+    } else if (!strcmp(op, "clear")) {
         ret = pmu_clear_panic_counter();
     } else {
         ret = pmu_read_boot_record(&counts, &stage);
@@ -161,8 +175,8 @@ int main(int argc, char **argv)
     }
     /* every bus that was opened is closed again */
     assert(inits == shutdowns);
-    fprintf(stdout, "ret=%d path=%s counts=%02x stage=%02x after=%02x log=%s\n", ret, opened, counts, stage,
-           regs[(scrpad + 2) & 0xffff], log_buf);
+    fprintf(stdout, "ret=%d path=%s counts=%02x stage=%02x after=%02x note=%02x%02x log=%s\n", ret,
+            opened, counts, stage, regs[(scrpad + 2) & 0xffff], regs[0x8308], regs[0x8309], log_buf);
     return 0;
 }
 '''
@@ -173,6 +187,7 @@ UTILS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "types.h"
+extern u32 chip_id;
 int debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define printf(...) debug_printf(__VA_ARGS__)
 '''
@@ -285,3 +300,44 @@ def test_read_boot_record(host):
     assert (r["counts"], r["stage"]) == ("21", "5c")
     assert r["log"] == "R0f@9f02/2;"
     assert r["after"] == "21"
+
+
+def test_win_note_set_on_t8142(host):
+    r = run(host, "default", "winset-t8142", counts=0)
+    assert r["ret"] == "0"
+    # tag 0xb7 then the step, in one two-byte write at 0x8308 on the primary PMU
+    assert r["log"] == "W0f@8308/2=b7;"
+    assert r["note"] == "b744"
+
+
+def test_win_note_take_reads_and_clears(host):
+    r = run(host, "default", "wintake-t8142", counts=0xb7)
+    assert r["ret"] == "0"
+    assert r["stage"] == "47"
+    # read, then both bytes cleared so the next boot does not report this session again
+    assert r["log"] == "R0f@8308/2;W0f@8308/2=00;"
+    assert r["note"] == "0000"
+
+
+def test_win_note_take_ignores_another_tag(host):
+    r = run(host, "default", "wintake-t8142", counts=0xa5)
+    assert r["ret"] == "-1"
+    assert r["log"] == "R0f@8308/2;"
+    assert r["note"] == "a547"
+
+
+@pytest.mark.parametrize("op", ["winset", "wintake"])
+def test_win_note_only_on_t8142(host, op):
+    r = run(host, "default", op, counts=0xb7)
+    assert r["ret"] == "-1"
+    assert r["path"] == ""
+    assert r["log"] == ""
+    assert r["note"] == "b747"
+
+
+def test_win_note_bus_failures(host):
+    assert run(host, "default", "winset-t8142", fail="init")["ret"] == "-1"
+    assert run(host, "default", "wintake-t8142", fail="read", counts=0xb7)["ret"] == "-1"
+    r = run(host, "default", "winset-t8142", fail="write", counts=0)
+    assert r["ret"] == "-1"
+    assert r["note"] == "0047"

@@ -3,12 +3,14 @@ from pathlib import Path
 import subprocess
 
 
-def test_wdt_arm_seconds(tmp_path):
+def run(tmp_path, main, defines=''):
+    """Build the real wdt.c against a register model, with `main` as the test body, and run it."""
     repo = Path(__file__).resolve().parents[2]
     source = (repo / 'src/wdt.c').read_text()
     body = source[source.index('#define WDT_COUNT'):]
-    harness = r'''
+    harness = defines + r'''
 #include <assert.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +35,11 @@ static u64 primary = 0x1000, primary_size = 0x4000, secondary_size = 4, reconfig
 static bool has_simple_reconfig, has_reg3 = true;
 static unsigned writes, irq_status_clears, cache_cleans;
 static bool bad_readback, bad_reconfig_readback;
+/* Each delay of wdt_reboot_retry()'s loop: the state the hardware was left in; the last one ends it. */
+static jmp_buf out;
+static unsigned delays, stop_after;
+static struct { u32 wd1, wd1_alarm, wd2, bark, reconfig; } seen[32];
+static void mdelay(u32 ms);
 static int adt_dummy;
 static void *adt = &adt_dummy;
 static void dc_cvac_range(const void *p, size_t n)
@@ -93,9 +100,28 @@ static void write32(u64 addr, u32 value)
     regs[(addr - primary) / 4] = value;
     writes++;
 }
-''' + body + r'''
-int main(void)
+static void mdelay(u32 ms)
 {
+    (void)ms;
+    assert(delays < 32);
+    seen[delays].wd1 = regs[0x1c / 4];
+    seen[delays].wd1_alarm = regs[0x14 / 4];
+    seen[delays].wd2 = regs[0x2c / 4];
+    seen[delays].bark = regs[0x28 / 4];
+    seen[delays].reconfig = reconfig_value;
+    if (++delays == stop_after)
+        longjmp(out, 1);
+}
+''' + body + '\nint main(void)\n{\n    (void)mdelay; (void)seen; (void)out; (void)stop_after;\n' + \
+        main + '\n    return 0;\n}\n'
+    binary = tmp_path / 'wdt-arm'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+                    '-x', 'c', '-', '-o', str(binary)], input=harness, text=True, check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_wdt_arm_seconds(tmp_path):
+    run(tmp_path, r'''
     /* wdt-version 2: WD1 RESET_EN path unchanged */
     assert(wdt_arm_seconds(30) == 0);
     assert(regs[WDT_ALARM/4] == 720000000);
@@ -230,13 +256,81 @@ int main(void)
     wdt_base = 0;
     wdt_reboot();
     assert(regs[WDT_ALARM/4] == 0x100000u && regs[WDT_CTL/4] == 4);
-    return 0;
-}
-'''
-    binary = tmp_path / 'wdt-arm'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
-                    '-x', 'c', '-', '-o', str(binary)], input=harness, text=True, check=True)
-    subprocess.run([str(binary)], check=True)
+''')
+
+
+def test_stage2_disarm_leaves_no_reset_route(tmp_path):
+    """ESP Stage 2's wdt_disable() on simple-reconfig: WD2 off, parked and routed nowhere."""
+    run(tmp_path, r'''
+    adt_version = 3;
+    has_simple_reconfig = true;
+    reconfig_value = 0x000000a5u;
+    assert(wdt_arm_seconds(30) == 0 && reconfig_value == 0x95u);
+    wdt_disable();
+    assert(reconfig_value == 0x85u);   /* bits 5:4 clear, the firmware's other bits kept */
+    assert(regs[WDT_WD2_BARK/4] == 0xffffffffu && regs[WDT_WD2_BITE/4] == 0xffffffffu);
+    assert(!(regs[WDT_WD2_CTL/4] & WDT_CTL_IRQ_EN) && regs[WDT_WD2_COUNT/4] == 0);
+    /* and a later arm or reboot routes it again */
+    assert(wdt_arm_seconds(30) == 0 && (reconfig_value & 0x30u) == 0x10u);
+    wdt_disable();
+    wdt_reboot();
+    assert((reconfig_value & 0x30u) == 0x10u && regs[WDT_WD2_CTL/4] == 1);
+''', '#define ESP_STAGE2 1\n')
+
+
+def test_restart_backstop(tmp_path):
+    """The restart's dead-man arms where wdt_arm() refuses, and says so."""
+    run(tmp_path, r'''
+    adt_version = 3;
+    has_simple_reconfig = true;
+    secondary_value = 1;              /* wdt_arm() alone refuses on this */
+    assert(wdt_arm_seconds(20) == -1);
+    assert(wdt_arm_backstop(20) == 1);
+    assert(secondary_value == 0 && regs[WDT_WD2_CTL/4] == 1);
+    assert(regs[WDT_WD2_BARK/4] == 480000000u && (reconfig_value & 0x30u) == 0x10u);
+    /* a readback that differs: still armed */
+    bad_readback = true;
+    regs[WDT_WD2_CTL/4] = 0;
+    assert(wdt_arm_backstop(20) == 0);
+    assert(regs[WDT_WD2_CTL/4] == 1 && regs[WDT_WD2_BARK/4] == 480000000u);
+    bad_readback = false;
+    /* no simple-reconfig and not version 2: nothing to arm */
+    has_simple_reconfig = false;
+    assert(wdt_arm_backstop(20) == -1);
+    assert(wdt_arm_backstop(0) == -1 && wdt_arm_backstop(179) == -1);
+    adt_version = 2;
+    assert(wdt_arm_backstop(20) == 1 && regs[WDT_CTL/4] == 4);
+''')
+
+
+def test_restart_retries_every_route(tmp_path):
+    """wdt_reboot_retry(): WD2 as wdt_reboot() arms it, then Linux's low byte, then WD1 last."""
+    run(tmp_path, r'''
+    adt_version = 3;
+    has_simple_reconfig = true;
+    reconfig_value = 0x40000011u;      /* halt-on-expiration set by someone */
+    stop_after = 10;
+    if (!setjmp(out))
+        wdt_reboot_retry();
+    assert(delays == 10);
+    assert(seen[0].wd2 == 1 && seen[0].bark == 0x100000u && seen[0].reconfig == 0x40000011u);
+    assert(seen[1].wd2 == 1 && seen[1].bark == 0x100000u && seen[1].reconfig == 0x40000018u);
+    /* WD1's RESET_EN, which can stall this layout, only after WD2 had every try */
+    for (unsigned i = 0; i < 8; i++)
+        assert(seen[i].wd1 == 0 && seen[i].wd2 == 1);
+    assert(seen[8].wd1 == WDT_CTL_RESET_EN && seen[8].wd1_alarm == 0);
+
+    /* version 2: WD1 as wdt_reboot() does it, then an immediate bite */
+    adt_version = 2;
+    has_simple_reconfig = false;
+    wdt_base = wdt_reconfig = 0;
+    delays = 0;
+    stop_after = 2;
+    if (!setjmp(out))
+        wdt_reboot_retry();
+    assert(seen[0].wd1 == 4 && seen[0].wd1_alarm == 0x100000u);
+    assert(seen[1].wd1 == 4 && seen[1].wd1_alarm == 0);
+''')
 
 
 def test_dt_set_wdt_reconfig(tmp_path):

@@ -31,6 +31,7 @@
 #include "kboot.h"
 #include "mitigations.h"
 #include "payload_profile.h"
+#include "pmu_counter.h"
 
 #include "libfdt/libfdt.h"
 #include "minilzlib/minlzma.h"
@@ -808,6 +809,10 @@ int payload_run(void)
         enum secboot_verdict mu_verdict = SECBOOT_UNSIGNED;
         next_stage.entry = NULL;
         printf("Payload: winmu=%s\n", winmu_spec);
+        u8 last_exit;
+        if (!pmu_take_win_note(&last_exit))
+            printf("Payload: winmu: the last Windows session's exit reached step 0x%x\n",
+                   last_exit);
         if (!nvme_init()) {
             printf("Payload: winmu NVMe init failed\n");
             return -1;
