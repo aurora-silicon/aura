@@ -509,6 +509,8 @@ static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
     {579, 579},  /* aop: mailbox */
     {616, 616},  /* dart-aop: AOP DART fault */
     {397, 397},  /* pmp0: mailbox */
+    {761, 761},  /* nub-spmi-a0: Ace3 SPMI bus 0 (hpm0, hpm1, hpm5 MagSafe) */
+    {763, 763},  /* nub-spmi-a1: Ace3 SPMI bus 1 (hpm2) */
 };
 
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
