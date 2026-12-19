@@ -71,7 +71,11 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define USEC_PER_SEC 1000000
+#define NVME_CC 0x14
+#define NVME_CSTS 0x1c
+#define NVME_CSTS_CFS BIT(1)
 #define NVME_BOOT_STATUS 0x1300
 #define NVME_BOOT_STATUS_OK 0xde71ce55
 typedef int asc_dev_t;
@@ -89,6 +93,7 @@ static struct sart_entry nvme_sart_saved[16];
 static int nvme_sart_saved_cnt = 9;
 static u64 nvme_base, nvme_boot_ticks;
 static u8 nvme_die;
+static void *adt;
 static int stale = @STALE@, drained, boots, resets, cycles;
 static int warm_fails = @HS@, poll_fails = @BS@, cold_fails = @CS@, warm_late = @HH@, cold_late = @CH@;
 static int warm_no_report = @WNR@, cold_no_report = @CNR@;
@@ -96,6 +101,11 @@ static bool no_hello, no_report, late_message = @LATE@;
 static const char *why = "";
 static u64 get_ticks(void) { return 1; }
 static u32 read32(u64 a) { return 0; }
+static int adt_path_offset(void *a, const char *p) { return 1; }
+static bool adt_is_compatible(void *a, int n, const char *c) { return false; }
+static const void *payload_fdt(void) { return NULL; }
+static int fdt_node_offset_by_compatible(const void *f, int s, const char *c) { return -1; }
+static bool asc_cpu_running(asc_dev_t *a) { return false; }
 static u32 asc_cpu_status(asc_dev_t *a) { return 0x6a; }
 static void asc_i2a_enable(asc_dev_t *a, bool on) {}
 static bool asc_recv(asc_dev_t *a, struct asc_message *m)
