@@ -1,9 +1,9 @@
 # SPRR and GL2 host checks
 
 Run `sh tests/run-gl2-lean.sh` from the Aura root with Lean 4.37.1 (including
-CaDiCaL), a host C compiler, curl and sha256sum. Elan can select the toolchain
-from this directory. Lean uses only its standard library. Build products live
-in a temporary directory.
+CaDiCaL), a Linux host C compiler with POSIX threads and barriers, curl and
+sha256sum. Elan can select the toolchain from this directory. Lean uses
+only its standard library. Build products live in a temporary directory.
 
 By default the script downloads just the Linux SPRR header at
 `a0eb3957533040655a301da61d3b9896b6d1b7a1` and verifies its SHA-256.
@@ -51,10 +51,32 @@ LINUX_SPRR_HEADER="$linux/arch/arm64/include/asm/apple_sprr.h" sh tests/run-gl2-
   check. An active walk cannot contain both writable and kernel-executable
   aliases of one data frame.
 
+## Concurrent operations
+
+* **FrameCAS** models one iteration of a packed frame-word compare-exchange
+  loop. A stale CAS cannot overwrite a newer word. Releases can still
+  decrement a locked count. Unlock on refusal preserves those decrements.
+* **ConcurrentRefs** counts reserved, installed and retiring writable
+  references over arbitrary finite interleavings on one ordinary frame.
+  A zero count captured by TYPE_LOCK excludes all three until unlock.
+* **Translations** keeps pending walks, cached writable translations and
+  outstanding stores separate from reference counts. The `drain_boundary`
+  example reaches zero references with a pending store. Under the global
+  invalidation contract below, the frame stays clear of these accesses from
+  synchronization through inspection and successful publication. Aborting
+  and unlocking requires a fresh synchronization for the next attempt.
+* **RootPins** tracks active, pending and retiring 16 KiB user roots across
+  CPUs, including exact-root reuse and rejection after pin acquisition.
+  Each CPU's held roots stay pinned through any steps of other CPUs.
+* **Ordering** connects these invariants to packed counts and the RETYPE
+  decision. For the two-call race below, `serializable` proves that every
+  completed schedule yields one of the two serial results. `both_orders`
+  exhibits a schedule for each. Scheduling and CAS retries need not be fair.
+
 ## What is tested
 
-[Vectors.lean](Vectors.lean) and [LifecycleVectors.lean](LifecycleVectors.lean)
-supply inputs and expected outputs to
+[Vectors.lean](Vectors.lean), [LifecycleVectors.lean](LifecycleVectors.lean)
+and [OrderingVectors.lean](OrderingVectors.lean) supply inputs and expected outputs to
 [compare.c](compare.c). The host build includes the monitor source directly
 to exercise its static functions. The Linux header supplies the actual
 constants and sanitizer. The adapter stubs the unrelated system register
@@ -66,7 +88,7 @@ The first 2,677 rows cover Linux defaults, 512 register cases, 512 leaf cases
 The last trace checks old descriptors, counts for both data frames and
 reuse decisions after each exchange.
 
-The remaining 6,419 rows call the C entry points directly.
+The next 6,419 rows call the C entry points directly.
 
 * 1,230 RETYPE cases compare status, packed frame state and lock cleanup.
   They vary levels, flags, count and metadata bits, a nonzero final page
@@ -78,6 +100,20 @@ The remaining 6,419 rows call the C entry points directly.
   a forced late refusal. An oversized synthetic power-domain inventory
   requests that refusal during DMA finalization. Earlier leaf conflicts
   still stop the walk first. The fixture has no monitor window or devices.
+
+The last 267 rows use [ordering.h](ordering.h).
+
+* 216 root switches across two logical CPUs check counts at the TTBR0 write
+  callback and after return, including reuse, invalid roots and invalid T0SZ.
+* Six releases exercise a live type lock. Twelve promotions check the
+  locked frame at global invalidation. For a dirty case the callback makes
+  a write visible to the subsequent zero-page scan.
+* 32 three-frame APPROVE_EXEC cases check lock coverage, global invalidation,
+  scanner order, failure index and cleanup. The scanner is a test callback.
+* One row gives both allowed outcomes for 512 two-thread trials. CPU 0
+  installs a writable mapping while CPU 1 tries to promote the same initially
+  zero frame to a user L3 table. The test checks both return values, the PTE
+  and the frame word. The scheduler need not exercise both orders.
 
 Run `sh tests/run-gl2-ptmon.sh` for the separate monitor host suite.
 
@@ -91,15 +127,26 @@ The leaf and sequential accounting proofs use ordinary kernel reduction and
 proof terms.
 
 The proofs assume the specified register encodings and masking behavior,
-a stable privileged table, validated descriptor geometry and exclusive
-access during each modeled operation. Exchange traces assume stable frame
-types and complete initial alias accounting. RETYPE assumes a valid CPU,
+a stable privileged table and validated descriptor geometry. The sequential
+models assume exclusive access during each operation. Exchange traces assume
+stable frame types and complete initial alias accounting. RETYPE assumes a valid CPU,
 aligned RAM and stable page and DMA observations. ADOPT assumes stable walks,
 disjoint table and data targets, a successful scan for promoted code, and
 progress recorded at acquisition boundaries. Table metadata additions and
 the final validation outcome are inputs. Rollback covers the projected frame
 records and activation state, excluding diagnostic and device state.
 
-Concurrency, hardware exceptions inside an operation, TLB ordering, DMA
-enforcement, KVM, Stage-2 translations, alternate-granule retyping, the
-monitor window, reset and sleep are outside the proofs.
+The interleaving models assume atomic frame-word updates and program order
+at the indicated points, table serialization, and ownership of references
+and locks. The identification of a packed counter with its abstract value
+is a premise. Root publication means updating the logical context. The
+assembly path that restores the caller's translation registers is outside
+this model.
+
+The translation proof assumes that global invalidation completes all prior
+walks and accesses, removes stale translations on every relevant CPU and
+orders subsequent walks after the PTE removal. The host callbacks check
+software ordering only. They cannot establish the AArch64 weak-memory or
+TLB semantics. Hardware exceptions, DMA enforcement, KVM, Stage-2 translation
+behavior, alternate-granule retyping, the monitor window, reset and sleep
+also remain outside the proofs.

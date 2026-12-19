@@ -177,6 +177,8 @@ static void adopt(uint64_t busy, uint64_t pin)
 	}
 }
 
+#include "ordering.h"
+
 int main(void)
 {
 	char tag;
@@ -195,6 +197,19 @@ int main(void)
 		if (scanf("%" SCNu64 " %" SCNu64, &a, &b) != 2)
 			return 1;
 		switch (tag) {
+		case 'U':
+			switch_root(a, b);
+			break;
+		case 'D':
+			release_locked(a, b);
+			break;
+		case 'P':
+		case 'E':
+			promote(tag == 'E', a, b);
+			break;
+		case 'M':
+			race(a, b);
+			break;
 		case 'Y':
 			retype(a, b);
 			break;
@@ -238,7 +253,7 @@ int main(void)
 			return 1;
 		}
 	}
-	if (ferror(stdin) || row != 9096) {
+	if (ferror(stdin) || row != 9363) {
 		fprintf(stderr, "Incomplete input, read %u vectors\n", row);
 		return 1;
 	}

@@ -8,7 +8,8 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 export LEAN_PATH="$tmp"
 lean --version
 for mod in Registers Leaves Protection Frames RefCounts Reuse Retype \
-    AdoptTables AdoptLeaves Lifecycle LifecycleVectors; do
+    AdoptTables AdoptLeaves Lifecycle LifecycleVectors \
+    ConcurrentRefs Translations RootPins FrameCAS Ordering OrderingVectors; do
     echo "Checking $mod"
     lean -DwarningAsError=true -o "$tmp/$mod.olean" "$mod.lean"
 done
@@ -26,6 +27,6 @@ else
     echo "b474048b20883f187a66a1fb2c8d852a7e83ad4a91fc901e8c069cf14d9db71c  $tmp/apple_sprr.h" | sha256sum -c -
 fi
 src=../../src
-"${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -DGL2_PT_HOST -I"$tmp" -I"$src" \
+"${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DGL2_PT_HOST -I"$tmp" -I"$src" \
     compare.c "$src/gl2_pt_dma.c" "$src/gl2_pt_insn_scan.c" -o "$tmp/compare"
 "$tmp/compare" < "$tmp/vectors"
