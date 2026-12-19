@@ -11830,6 +11830,10 @@ static bool adt_pmp_ave_soc_level_valid(u32 level)
     return level && level < states;
 }
 
+/* Report entries this pass enabled, by phandle: a later encoder may share one. */
+static fdt32_t pmp_ave_routed[4];
+static u32 pmp_ave_routed_count;
+
 static int dt_set_pmp_ave_dvfs(int *ave)
 {
     static const char link[] = "apple,pmp-perf-domain";
@@ -11839,7 +11843,8 @@ static int dt_set_pmp_ave_dvfs(int *ave)
     fdt32_t handle, value[2], old_perf;
     int len, report, perf, count;
     const char *status;
-    bool has_old_perf = false;
+    char path[128];
+    bool has_old_perf = false, shared = false;
 
     prop = fdt_getprop(dt, *ave, link, &len);
     if (!prop || len != sizeof(*prop))
@@ -11848,22 +11853,23 @@ static int dt_set_pmp_ave_dvfs(int *ave)
     status = fdt_getprop(dt, *ave, "status", &len);
     if (status && (len != sizeof("okay") || memcmp(status, "okay", len)))
         return 0;
-    /* Each report bit has one consumer and must not replace an active provider. */
-    if (fdt_node_offset_by_prop_value(dt, -1, link, &handle, sizeof(handle)) != *ave ||
-        fdt_node_offset_by_prop_value(dt, *ave, link, &handle, sizeof(handle)) >= 0)
-        return 0;
+    for (u32 i = 0; i < pmp_ave_routed_count; i++)
+        shared |= pmp_ave_routed[i] == handle;
     report = fdt_node_offset_by_phandle(dt, fdt32_to_cpu(handle));
     if (report < 0)
         return 0;
-    status = fdt_getprop(dt, report, "status", &len);
-    if (!status || len != sizeof("disabled") || memcmp(status, "disabled", len) ||
-        fdt_getprop(dt, report, "apple,dvfs", NULL) ||
-        fdt_getprop(dt, report, "apple,dvfs-request-class", NULL) ||
-        fdt_getprop(dt, report, "apple,dvfs-request-levels", NULL))
-        return 0;
-    prop = fdt_getprop(dt, report, "#power-domain-cells", &len);
-    if (!prop || len != sizeof(*prop) || fdt32_ld(prop))
-        return 0;
+    if (!shared) {
+        /* The first encoder routed to an entry enables it; it must not replace an active provider. */
+        status = fdt_getprop(dt, report, "status", &len);
+        if (!status || len != sizeof("disabled") || memcmp(status, "disabled", len) ||
+            fdt_getprop(dt, report, "apple,dvfs", NULL) ||
+            fdt_getprop(dt, report, "apple,dvfs-request-class", NULL) ||
+            fdt_getprop(dt, report, "apple,dvfs-request-levels", NULL))
+            return 0;
+        prop = fdt_getprop(dt, report, "#power-domain-cells", &len);
+        if (!prop || len != sizeof(*prop) || fdt32_ld(prop))
+            return 0;
+    }
 
     perf = fdt_stringlist_search(dt, *ave, "power-domain-names", "perf");
     count = fdt_stringlist_count(dt, *ave, "power-domain-names");
@@ -11879,6 +11885,14 @@ static int dt_set_pmp_ave_dvfs(int *ave)
         has_old_perf |= prop[i] == old_perf;
     if (!has_old_perf)
         return 0;
+    /*
+     * An entry this pass already enabled is on while any of its encoders is:
+     * a later encoder only takes it in place of its own perf domain.
+     */
+    if (shared)
+        return fdt_setprop_inplace_namelen_partial(dt, *ave, power_domains,
+                                                  sizeof(power_domains) - 1,
+                                                  perf * sizeof(handle), &handle, sizeof(handle));
 
     prop = fdt_getprop(dt, report, "reg", &len);
     if (!prop || len != sizeof(*prop) || fdt32_ld(prop) >= 64)
@@ -11886,7 +11900,8 @@ static int dt_set_pmp_ave_dvfs(int *ave)
     u32 device_id = fdt32_ld(prop) + 1;
     if (adt_pmp_dvfs_entry(device_id, &dvfs, true) ||
         adt_pmp_dvfs_levels(device_id, &pmp_ave_soc_policy, &dvfs) ||
-        !adt_pmp_ave_soc_level_valid(dvfs.main_level))
+        !adt_pmp_ave_soc_level_valid(dvfs.main_level) ||
+        fdt_get_path(dt, *ave, path, sizeof(path)))
         return 0;
 
     value[0] = cpu_to_fdt32(dvfs.entry);
@@ -11895,9 +11910,13 @@ static int dt_set_pmp_ave_dvfs(int *ave)
         fdt_setprop(dt, report, "apple,no-ack", NULL, 0) ||
         fdt_setprop_string(dt, report, "status", "okay"))
         return -1;
+    if (pmp_ave_routed_count < ARRAY_SIZE(pmp_ave_routed))
+        pmp_ave_routed[pmp_ave_routed_count++] = handle;
 
     /* Report properties can shift the encoder node; resolve it again before rewiring. */
-    *ave = fdt_node_offset_by_prop_value(dt, -1, link, &handle, sizeof(handle));
+    *ave = fdt_path_offset(dt, path);
+    if (*ave < 0)
+        return -1;
     return fdt_setprop_inplace_namelen_partial(dt, *ave, power_domains, sizeof(power_domains) - 1,
                                               perf * sizeof(handle), &handle, sizeof(handle));
 }
@@ -11914,6 +11933,7 @@ static int dt_set_pmp_device_dvfs(void)
                 bail("FDT: failed to publish ADT PMP DVFS data for %s\n", policy->label);
     }
     int ave = -1;
+    pmp_ave_routed_count = 0;
     while ((ave = fdt_node_offset_by_compatible(dt, ave, "apple,ave")) >= 0)
         if (dt_set_pmp_ave_dvfs(&ave))
             bail("FDT: failed to route AVE PMP SOC performance domain\n");

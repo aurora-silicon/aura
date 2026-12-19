@@ -194,6 +194,57 @@ static void ave_handoff(unsigned int failure)
     assert(!strcmp(fdt_getprop(dt, venc, "status", NULL), "okay"));
 }
 
+/*
+ * Two encoders naming one report entry: the first enables it, both take it
+ * in place of their own perf domain. An encoder whose perf domain is not a
+ * parent of the entry is left alone; so are both if the entry is not enabled.
+ */
+static void ave_shared(unsigned int failure)
+{
+    world();
+    const fdt32_t parents[] = {cpu_to_fdt32(12), cpu_to_fdt32(13)};
+    const fdt32_t second[] = {cpu_to_fdt32(14), cpu_to_fdt32(failure == 1 ? 15 : 13)};
+    const char names[] = "core\0perf";
+    const char *const node[] = {"ave", "ave1"};
+
+    for (unsigned int i = 0; i < 2; i++) {
+        int ave = fdt_add_subnode(dt, 0, node[i]);
+
+        assert(ave >= 0 && !fdt_setprop_string(dt, ave, "compatible", "apple,ave"));
+        assert(!fdt_setprop(dt, ave, "power-domain-names", names, sizeof(names)));
+        assert(!fdt_setprop(dt, ave, "power-domains", i ? second : parents, sizeof(parents)));
+        assert(!fdt_setprop_u32(dt, ave, "apple,pmp-perf-domain", 31));
+    }
+    int venc = add_report("report@1c", 0x1c, "pmp-venc-sys");
+    assert(!fdt_delprop(dt, venc, "apple,adt-dvfs"));
+    assert(!fdt_delprop(dt, venc, "apple,dvfs-request-class"));
+    assert(!fdt_setprop_string(dt, venc, "status", "disabled"));
+    assert(!fdt_setprop_u32(dt, venc, "#power-domain-cells", 0));
+    assert(!fdt_setprop_u32(dt, venc, "phandle", 31));
+    assert(!fdt_setprop(dt, venc, "power-domains", parents, sizeof(parents)));
+
+    add_perf(0, 0x12, 2, 0, 0x1d, "VENC-SOC-VMAX");
+    put32(soc + 0x7c * 28 + 8, 1);
+    put32(domains + 4, 3);
+    memcpy(domains + 12, "SOC0", sizeof("SOC0"));
+    domains_len = failure == 2 ? 0 : sizeof(domains);
+
+    u8 before[sizeof(tree)];
+    memcpy(before, tree, sizeof(tree));
+    assert(!dt_set_pmp_device_dvfs());
+    if (failure == 2) {
+        assert(!memcmp(before, tree, sizeof(tree)));
+        return;
+    }
+    venc = fdt_path_offset(dt, "/report/report@1c");
+    cells(fdt_path_offset(dt, "/ave"), "power-domains", (u32[]){12, 31}, 2);
+    cells(fdt_path_offset(dt, "/ave1"), "power-domains", failure ? (u32[]){14, 15} : (u32[]){14, 31}, 2);
+    cells(venc, "power-domains", (u32[]){12, 13}, 2);
+    cells(venc, "apple,dvfs", (u32[]){0x51, 2}, 2);
+    assert(fdt_getprop(dt, venc, "apple,no-ack", NULL));
+    assert(!strcmp(fdt_getprop(dt, venc, "status", NULL), "okay"));
+}
+
 int main(void)
 {
     world();
@@ -267,6 +318,8 @@ int main(void)
     }
     for (unsigned int failure = 0; failure <= 8; failure++)
         ave_handoff(failure);
+    for (unsigned int failure = 0; failure <= 2; failure++)
+        ave_shared(failure);
     puts("PASS ADT-derived PMP media DVFS entries, named levels, classes and fail-soft handoff");
     return 0;
 }

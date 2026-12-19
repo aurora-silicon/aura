@@ -35,6 +35,13 @@ substitutes it for the encoder's `perf` domain. The report must retain the
 original `perf` domain as a parent. If the data or graph does not match, neither
 is changed. This handoff does not request a fabric level.
 
+Two encoders may name the same report entry. The first enables it; each takes it
+in place of its own `perf` domain, so the request is held while either encoder
+is active. T6021's second encoder shares the first's entry: it is limited by the
+same SOC level, and its own request, device ID 34 in record 31 of 33, is not one
+this handoff accepts. Enabling that entry by its ID (request bit 33, past the
+last record) crashed the PMP firmware on J414c.
+
 Run
 
 ```sh
