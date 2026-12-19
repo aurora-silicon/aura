@@ -134,3 +134,10 @@ def test_j714s_profile_resolves_board_policies(tmp_path):
         plan, _Args(), adt, 0x1001794c000, 0x10006cec000, 0x10017948000, 0x4000, 0x10017800000)
     assert any(r["name"] == "aura-mtp-handoff" and r["base"] == 0x10100000000
                and not r.get("below_guest") for r in guard["reservations"])
+
+
+def test_hv_init_allows_t6050_software_gic_and_gpu_fw():
+    assert 0x6050 in windows.NV2_CHIPS
+    hv_init = (REPO / "proxyclient/aura/hv/__init__.py").read_text()
+    assert 'self.adt["/chosen"].chip_id not in NV2_CHIPS' in hv_init
+    assert "if chosen.chip_id not in (0x8142, 0x6050):" in hv_init
