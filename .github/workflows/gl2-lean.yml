@@ -1,0 +1,39 @@
+name: GL2 permission proofs
+
+on:
+  pull_request:
+    branches: [ sprr-wip, main ]
+    paths:
+      - '.github/workflows/gl2-lean.yml'
+      - 'src/gl2_pt*'
+      - 'tests/lean/**'
+      - 'tests/run-gl2-lean.sh'
+  push:
+    branches: [ sprr-wip ]
+    paths:
+      - '.github/workflows/gl2-lean.yml'
+      - 'src/gl2_pt*'
+      - 'tests/lean/**'
+      - 'tests/run-gl2-lean.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned Lean and compare proofs with host code
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          ver=$(cut -d: -f2 tests/lean/lean-toolchain)
+          curl -fsSL --retry 2 "https://github.com/leanprover/lean4/releases/download/$ver/lean-${ver#v}-linux.tar.zst" -o "$tmp/lean.tar.zst"
+          echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $tmp/lean.tar.zst" | sha256sum -c -
+          tar --strip-components=1 -xf "$tmp/lean.tar.zst" -C "$tmp"
+          PATH="$tmp/bin:$PATH" sh tests/run-gl2-lean.sh
