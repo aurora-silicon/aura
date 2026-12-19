@@ -14,6 +14,7 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_secboot.h"
+#include "hv/windows/hv_sep_j804.h"
 #endif
 #include "nvme.h"
 #include "secboot.h"
@@ -886,6 +887,11 @@ int payload_run(void)
                 rust_free_image(best_img, best_alloc_size);
             }
         }
+
+#ifdef WINDOWS_TOUCHID
+        if (hv_sep_j804_board_supported() && hv_sep_j804_snapshot_xart_nvme() < 0)
+            printf("Payload: Touch ID xART snapshot unavailable (non-fatal)\n");
+#endif
 
         if (!nvme_shutdown()) {
             rust_free_image(mu_img, mu_alloc_size);

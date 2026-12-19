@@ -467,12 +467,16 @@ int hv_windows_secboot_attach_sep(void)
     win_load_lpol_from_adt();
 
     /*
-     * On J804 (T8152 board 0x22), AppleMesaBio owns SEP's one-shot warm mailbox
-     * registration. Never touch SEP mailbox/DART/xART here.
+     * On boards where AppleMesaBio owns SEP's one-shot warm mailbox registration,
+     * never touch SEP mailbox/DART/xART here.
      */
-    if (hv_sep_j804_ready() || (chip_id == T8152 && board_id == 0x22)) {
+    if (hv_sep_j804_ready() ||
+#ifdef WINDOWS_TOUCHID
+        hv_sep_j804_board_supported() ||
+#endif
+        (chip_id == T8152 && board_id == 0x22)) {
         win_sep_deferred_j804 = true;
-        printf("HV secboot: J804 SEP owned by AppleMesaBio; deferring EL2 SEP attach\n");
+        printf("HV secboot: SEP owned by AppleMesaBio; deferring EL2 SEP attach\n");
         return 0;
     }
 
