@@ -11,7 +11,7 @@ lean=${LEAN:-lean}
 for mod in Registers Leaves Protection Frames RefCounts Reuse Retype \
     AdoptTables AdoptLeaves Lifecycle LifecycleVectors \
     ConcurrentRefs Translations RootPins FrameCAS Ordering OrderingVectors \
-    Handoff Invalidation Barriers Completion; do
+    Handoff Invalidation Barriers Completion TranslationOrder ReleaseOrder; do
     echo "Checking $mod"
     "$lean" -DwarningAsError=true -o "$tmp/$mod.olean" "$mod.lean"
 done

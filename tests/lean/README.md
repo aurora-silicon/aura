@@ -116,7 +116,7 @@ does not establish operand identity, control flow or which sites execute.
 The second command requires [herdtools7 7.59](https://github.com/herd/herdtools7/tree/7.59)
 (`opam install herdtools7.7.59`). It uses the bundled
 [Arm application memory model](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/aarch64.cat).
-The [litmus tests](litmus) ask whether an ordinary load can still read
+The first three [litmus tests](litmus) ask whether an ordinary load can still read
 the old PTE after a successful handoff. The frame starts with one reference
 (bit 11). CASL drops it and CASA acquires the type lock (bit 5).
 
@@ -127,8 +127,59 @@ the old PTE after a successful handoff. The frame starts with one reference
   the APPROVE_EXEC lock. The final load is an observation probe.
 
 All three unmodified tests require the stale observation to be forbidden.
-These are bounded instruction fragments. They exclude translation walks,
-TLBI effects and stores already issued through an old writable mapping.
+These ordinary-memory probes use no translation events.
+
+### Translation ordering
+
+The other three tests enable [VMSA simulation](https://diy.inria.fr/vmsa/description.html)
+with fatal synchronous faults. Each runs with an unmap and with a change
+from writable to read-only. The inspection alias `z` maps the same physical
+page as `x` and stays read-only. Each filter must leave witnesses.
+
+* `inspect` removes write permission, issues the two broadcast TLBIs between
+  full barriers, then reads through `z`. When a remote store through `x`
+  takes effect, the inspection must see it.
+* `remote` splits removal and inspection across CPUs. The displacing CPU
+  exchanges the PTE and releases the last reference. The inspecting CPU
+  acquires the type lock and invalidates. A third CPU stores through `x`.
+  Both CAS operations and the store must succeed for the case to count.
+* `walk` publishes a flag after invalidation. A remote CPU observes it,
+  executes DSB and ISB, then attempts a store through `x`. The store must
+  take a translation fault after unmapping or a permission fault after
+  write protection.
+
+Each local-TLBI control leaves the barriers in place and must admit the
+previously forbidden outcome. Removing either DSB in the two-CPU unmap
+inspection must also admit it. These 14 checks plus the five ordinary
+memory checks give 19 observations. The model flags the shareability
+argument of DMB ISH in the exchange and remote tests as deprecated.
+They retain the instruction emitted by the monitor.
+
+[TranslationOrder.lean](TranslationOrder.lean) formalizes the relevant
+[TLBI pair enumeration](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/enumerations.cat)
+and [ordered-before rules](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/aarch64.cat).
+If an implicit descriptor read uses a write older than the PTE removal,
+putting the covered TLBI first in the pair would form a cycle. The other
+orientation orders the translated remote store before the subsequent
+inspection or flag publication. Reading a coherence predecessor of that
+store would also form a cycle. A later overwrite can have the same data
+bits, so the proof distinguishes write events by their identity.
+
+[ReleaseOrder.lean](ReleaseOrder.lean) derives the removal-to-TLBI order
+through a CASL, zero or more successful intervening read-modify-write
+operations and a CASA followed by a full DSB. Every reads-from hop in
+this proof crosses CPUs. The graph, including the actual reads-from
+edges, translation scope and program order, is an input. The proofs
+assume the model's external visibility condition. The subset of rules
+was transcribed by hand. The tests run the published model separately.
+
+Herdtools7 7.59 uses [one translation context](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/aarch64util.cat)
+and [matches both all-address operations to every symbolic PTE](https://github.com/herd/herdtools7/blob/7.59/herd/machAction.ml#L594-L623).
+It [groups ISH and NSH full barriers together](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/aarch64fences.cat).
+The tests distinguish broadcast from local TLBI. They cannot check which
+EL1 or EL2 entries a VHE system covers, actual shareability domains,
+multilevel walks, or combined guest Stage 1 and Stage 2 translation.
+The binary check independently requires both broadcast instructions.
 
 ## What is tested
 
@@ -207,8 +258,10 @@ broadcast must reach all relevant CPUs and translation regimes, settle
 old walks and racing fills, and complete outstanding stores through those
 translations before inspection. Later walks must see the removals. The
 completion milestones describe required effects and can coincide. They
-do not represent software messages. Neither the host callbacks nor the
-ordinary-memory tests establish those architectural guarantees.
+do not represent software messages. The VMSA proofs exclude particular
+stale observations for covered remote accesses. They do not establish
+physical completion of every walk or store, local CPU behavior, or the
+full `Completion.Implements` premise on hardware.
 
 Hardware exceptions, DMA enforcement, KVM, Stage-2 translation
 behavior, alternate-granule retyping, the monitor window, reset and sleep

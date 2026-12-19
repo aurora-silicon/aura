@@ -1,0 +1,20 @@
+AArch64 GL2Inspect
+Variant=vmsa,fatal
+(* After x is unmapped, inspect its backing page through the stable alias z.
+   Keep only executions where the remote store through x took effect. *)
+{
+ int x=0;
+ [PTE(z)]=(oa:PA(x), db:0, dbm:0);
+ 0:X0=PTE(x); pteval_t 0:X1=(oa:PA(x), valid:0); 0:X2=z;
+ 1:X1=x;
+}
+ P0              | P1          ;
+ STR X1,[X0]     | MOV W0,#1   ;
+ DSB ISH         | STR W0,[X1] ;
+ TLBI ALLE2IS    |             ;
+ TLBI ALLE1IS    |             ;
+ DSB ISH         |             ;
+ ISB             |             ;
+ LDR W3,[X2]     |             ;
+filter ([x]=1)
+exists (0:X3=0)
