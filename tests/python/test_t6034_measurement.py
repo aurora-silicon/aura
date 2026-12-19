@@ -149,6 +149,11 @@ static __attribute__((unused)) struct t8122_powered_identity g15_g15c_id;
 static __attribute__((unused)) const struct fw_version_info *g15_g15c_fw;
 static const struct { const char *optin; } g15_soc_t6034={"aurora,t6034-gpu"};
 static void g15_disable(void *d) { disables++; }
+enum { V27_2 };
+struct fw_version_info { int version; };
+static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *fw) { assert(0); return -1; }
+static bool kboot_config_lost(void) { return false; }
+static const struct fw_version_info *firmware_gfx_version(int chip) { return NULL; }
 static int dt_measure_gpu_t6034(void *d) { probes++; return 0; }
 static int dt_set_gpu_g15(void *d,const void *soc) { assert(soc==&g15_soc_t6034);setups++;return 0; }
 ''' + pick(boards, 'bool t6034_tree(') + pick(gpu, 'static bool g15_optin(') + definition(gpu, 'dt_set_gpu_t6034') + r'''

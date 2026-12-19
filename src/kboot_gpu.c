@@ -3005,8 +3005,7 @@ static int dt_measure_gpu_t6034(void *dt)
     if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6034"))
         return 0;
     /*
-     * The caller, dt_set_gpu_t6034(), has already required chosen.aurora,t6034-gpu=1 (g15_optin();
-     * after a lost config line dt_set_m3_defaults() has dropped every aurora,t6034- line).
+     * The caller has already checked the image policy and any owner opt-out.
      * The probe reads the GPU at the ADT's own /arm-io/sgx window (no other chip's base), and
      * only when the device tree's gpu "sgx" reg is that same window, before anything is powered.
      */
@@ -3054,12 +3053,32 @@ static int dt_set_gpu_t6034(void *dt)
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6034_tree(dt))
         return 0;
-    if (!g15_optin(dt, g15_soc_t6034.optin)) {
-        g15_disable(dt);
-        return 0;
-    }
+    /* The ADT supplies power data for the identified 27.2 image. Older images
+     * still require an explicit request for the stand-in setup. */
+    int chosen = fdt_path_offset(dt, "/chosen");
+    const char *name = g15_soc_t6034.optin;
+    if (kboot_config_lost() || chosen < 0)
+        goto disabled;
+
+    bool requested = fdt_getprop(dt, chosen, name, NULL) != NULL;
+    if (!requested)
+        name = "aurora,m3-defaults";
+    if (fdt_getprop(dt, chosen, name, NULL) && !g15_optin(dt, name))
+        goto disabled;
+
+    const struct fw_version_info *image = firmware_gfx_version(chip_id);
+    bool native = image && image->version == V27_2;
+    if (!native && !requested)
+        goto disabled;
+
     dt_measure_gpu_t6034(dt);
+    if (native)
+        return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6034);
+
+disabled:
+    g15_disable(dt);
+    return 0;
 }
 
 /*
