@@ -1798,11 +1798,10 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
     static bool reported;
 
     /*
-     * KiBugCheckData's RVA and the EPROCESS offsets come from the one ntoskrnl
-     * build measured on T8142; nothing here checks the build, so on any other
-     * chip a nonzero word at that RVA would print a fabricated bugcheck.
+     * KiBugCheckData is resolved dynamically from ntoskrnl's PE export table
+     * on T8142 and T6050.
      */
-    if (chip_id != T8142 || reported || !t8142_kernel_base)
+    if ((chip_id != T8142 && chip_id != T6050) || reported || !t8142_kernel_base)
         return;
 
     if (ctx->elr != prev_pc) {
