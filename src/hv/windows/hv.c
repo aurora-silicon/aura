@@ -24,6 +24,7 @@
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
+#include "hv_pmp_t8142.h"
 #include "hv_cppc.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
@@ -1958,6 +1959,46 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #endif
 
     /*
+     * T8142 PMP (hv_pmp_t8142.c): start the Power Management Processor at EL2 before the guest
+     * RAM window is placed (its 8 MiB pool comes from Aura's heap), then fence its ASC and
+     * mailbox, its SRAM and its DART from the guest. The camera ISP needs a live PMP.
+     */
+    if (chip_id == T8142) {
+        int pmp_rc = hv_pmp_t8142_prepare();
+        printf("HV: standalone T8142 PMP %s (rc=%d)\n",
+               hv_pmp_t8142_running() ? "running at EL2" : "NOT running", pmp_rc);
+        static const struct {
+            const char *path;
+            int idx;
+        } pmp_fences[] = {
+            {"/arm-io/pmp", 0},
+            {"/arm-io/dart-pmp", 0},
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(pmp_fences); i++) {
+            int trace[8];
+            u64 addr = 0, size = 0;
+            if (adt_path_offset_trace(adt, pmp_fences[i].path, trace) >= 0 &&
+                adt_get_reg(adt, trace, "reg", pmp_fences[i].idx, &addr, &size) == 0 && size) {
+                u64 start = ALIGN_DOWN(addr, SZ_16K);
+                u64 end = ALIGN_UP(addr + size, SZ_16K);
+                printf("HV: standalone fence-unmap %s reg[%d] 0x%lx..0x%lx\n", pmp_fences[i].path,
+                       pmp_fences[i].idx, start, end);
+                hv_unmap(start, end - start);
+            }
+        }
+        /* The SRAM is the region the ADT's iop-pmp-nub names (region-base/region-size). */
+        u64 sram = 0, sram_size = 0;
+        if (hv_pmp_t8142_sram(&sram, &sram_size)) {
+            u64 start = ALIGN_DOWN(sram, SZ_16K);
+            u64 end = ALIGN_UP(sram + sram_size, SZ_16K);
+            printf("HV: standalone fence-unmap PMP SRAM 0x%lx..0x%lx\n", start, end);
+            hv_unmap(start, end - start);
+        } else {
+            printf("HV: standalone T8142 PMP SRAM not named by the ADT; not fenced\n");
+        }
+    }
+
+    /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
      * stacks, and Stage-2 page tables) strictly below the guest RAM window,
      * mirroring proxyclient/aura/hv/__init__.py.
@@ -2046,6 +2087,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                                           HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
             printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
         }
+        u32 pmp_one = 1;
+        if (hv_pmp_t8142_running() &&
+            !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-pmp-v1", &pmp_one, sizeof(pmp_one)))
+            printf("HV: standalone failed to insert /chosen/aura,windows-pmp-v1\n");
     } else if (chip_id == T8152) {
         u32 one = 1;
         struct windows_gpu_fw gpu_fw;
@@ -3559,6 +3605,8 @@ void hv_tick(struct exc_info *ctx)
     hv_input_poll();
     hv_power_poll();
     hv_pmp_j804_poll();
+    hv_pmp_t8142_poll();
+    hv_pmp_t8142_report();
     hv_fatal_stage(HV_FATAL_STAGE_DONE);
     if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());

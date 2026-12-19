@@ -11,6 +11,7 @@
 #include "hv_isp_j804.h"
 #include "hv_secboot.h"
 #include "hv_sep_j804.h"
+#include "hv_pmp_t8142.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
@@ -2637,6 +2638,7 @@ void hv_guest_idle_wait(void)
     hv_windows_mtp_poll();
     /* I1: the T8152 MTP keyboard, the same way (1 ms floor, one servicer, no SPI driven here). */
     hv_input_idle_poll();
+    hv_pmp_t8142_idle_poll();
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
         return;
     if (hv_nv2_cpu_armed() && !hv_nv2_cpu_in_vm() && hv_nv2_l1_has_pending_irq())
@@ -2999,6 +3001,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_PMP_STATUS_CALL ||
+                 ctx->regs[0] == HV_WINDOWS_PMP_DIAG_CALL ||
                  ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL))
                 break;
             handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
@@ -3119,7 +3123,8 @@ void hv_exc_sync(struct exc_info *ctx)
                        hv_ane_j804_tlbi_hvc(ctx->regs) ||
                        hv_borealis_j804_media_caps_hvc(ctx->regs) ||
                        hv_borealis_j804_disp_tlbi_hvc(ctx->regs) ||
-                       hv_sep_j804_xart_hvc(ctx->regs) || hv_windows_secboot_hvc(ctx->regs));
+                       hv_sep_j804_xart_hvc(ctx->regs) || hv_windows_secboot_hvc(ctx->regs) ||
+                       hv_pmp_t8142_status_hvc(ctx->regs) || hv_pmp_t8142_diag_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');
