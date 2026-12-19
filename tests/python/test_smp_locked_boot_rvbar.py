@@ -14,7 +14,8 @@ from test_locked_dart_tables import function
 def test_locked_rvbar_is_never_written(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
-        "smp_write_veneer", "smp_forward_rvbar", "smp_relay_locked_rvbar",
+        "smp_veneer_matches", "smp_write_veneer", "smp_forward_rvbar",
+        "smp_rvbar_branch", "smp_relay_locked_rvbar",
         "smp_rvbar_reaches_here", "smp_point_rvbar_here"))
     harness = r'''
 #include <assert.h>
@@ -220,7 +221,7 @@ def test_stage1_build_never_installs_unreserved_s2r_relay(tmp_path):
     smp_point_rvbar_here() must not install a relay in that build."""
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
-        "smp_rvbar_reaches_here", "smp_point_rvbar_here"))
+        "smp_rvbar_branch", "smp_rvbar_reaches_here", "smp_point_rvbar_here"))
     harness = r'''
 #define CHAINLOADING 1
 #include <assert.h>

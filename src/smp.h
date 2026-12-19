@@ -58,8 +58,11 @@ u64 smp_get_kernel_release_addr(int cpu);
 int smp_park_for_kernel(void);
 /* Let an OS at EL2 that powers cores off come back through this image: the mailbox, in smp.c. */
 bool smp_resets_return_here(void);
-/* True iff every valid CPU's RVBAR register has RVBAR_LOCK set and resets return here. */
+/* The lock bits alone say nothing about where the cores reset. */
 bool smp_all_rvbars_locked(void);
+#ifdef GL2_PTMON
+bool smp_verify_locked_reset_entries(u64 ram_base, u64 ram_size);
+#endif
 bool smp_reset_vectors_sealable(void);
 int smp_reset_vector_regs(u64 *regs, u64 *vals, u64 *mask, int max);
 int smp_locked_reset_entries(u64 *addrs, int max);

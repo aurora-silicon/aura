@@ -846,8 +846,14 @@ loader's image and nowhere else, or the kernel could restart a core at code of
 its choosing with the monitor's protections off. One of two things has to hold:
 
 * **Hardware lock.** Every valid CPU's `RVBAR_LOCK` bit (bit 0 of
-  `cpu->impl_reg`) was set by earlier boot stages and the locked vector reaches
-  this image (`smp_all_rvbars_locked()`). Both modes accept this.
+  `cpu->impl_reg`) was set by earlier boot stages (`smp_all_rvbars_locked()`).
+  `regs` retains the sleep path's reset check. In `full` mode the loader checks
+  each CPU separately, including cores that share a relay. The address must
+  be this image's `_vectors_start` or contain an exact direct branch or
+  absolute veneer (`ldr x16`, `br x16`, target literal) to that entry. The
+  loader checks RAM bounds and a readable identity mapping before reading
+  relay bytes, including those at a previous image base. A bad entry names
+  the CPU and address and selects the `rvbar` fallback without trying a seal.
 * **Monitor seal (`full` mode only).** Where earlier boot stages leave any
   core's `RVBAR` unlocked, the lock bit cannot be set from EL2 in a way that
   holds (a later write clears it), so the monitor takes the lock's place with a

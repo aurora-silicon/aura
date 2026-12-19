@@ -10,7 +10,7 @@ from test_locked_dart_tables import function
 def test_load_base_rvbar_is_forwarded_once(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     current = "\n".join(function(source, name) for name in (
-        "smp_relay_locked_rvbar", "smp_prepare_rvbar"))
+        "smp_rvbar_branch", "smp_relay_locked_rvbar", "smp_prepare_rvbar"))
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
