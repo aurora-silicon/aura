@@ -1,0 +1,14 @@
+AArch64 GL2Exchange
+(* XCHG_ENTRY's PTE exchange and APPROVE_EXEC's type lock and fence.
+   The final load is a probe of ordinary memory, not a page-table walk. *)
+{
+uint64_t pte=1; uint64_t frame=2048;
+0:X1=pte; 0:X2=frame; 1:X1=pte; 1:X2=frame;
+}
+ P0                  | P1                 ;
+ MOV X0,#0           | MOV X3,#0          ;
+ MOV X3,#2048        | MOV X4,#32         ;
+ SWPAL X0,X6,[X1]    | CASA X3,X4,[X2]    ;
+ CASL X3,X0,[X2]     | DMB ISH            ;
+                     | LDR X5,[X1]        ;
+exists (0:X6=1 /\ 0:X3=2048 /\ 1:X3=0 /\ 1:X5=1)

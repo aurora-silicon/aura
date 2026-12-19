@@ -3,7 +3,9 @@
 Run `sh tests/run-gl2-lean.sh` from the Aura root with Lean 4.37.1 (including
 CaDiCaL), a Linux host C compiler with POSIX threads and barriers, curl and
 sha256sum. Elan can select the toolchain from this directory. Lean uses
-only its standard library. Build products live in a temporary directory.
+only its standard library. The default run keeps build products in a
+temporary directory. Set `LEAN` to an absolute Lean executable path if the
+toolchain bundles a Clang that would shadow the system compiler.
 
 By default the script downloads just the Linux SPRR header at
 `a0eb3957533040655a301da61d3b9896b6d1b7a1` and verifies its SHA-256.
@@ -65,6 +67,22 @@ LINUX_SPRR_HEADER="$linux/arch/arm64/include/asm/apple_sprr.h" sh tests/run-gl2-
   invalidation contract below, the frame stays clear of these accesses from
   synchronization through inspection and successful publication. Aborting
   and unlocking requires a fresh synchronization for the next attempt.
+* **Handoff** tracks each removed PTE by its position in coherence order.
+  A successful release decrement publishes the preceding store. An acquiring
+  lock imports that lower bound across any number of intervening atomic
+  read-modify-write operations on the same frame word. A plain store of the
+  same bits need not preserve the bound. These are release-sequence and
+  ordinary coherence rules assumed by the model.
+* **Invalidation** replaces the single global synchronization step with
+  per-CPU histories. A racing walk can refill a translation after delivery
+  of an invalidation. Settling that walk still leaves stores to drain.
+  `run_refines` proves that the completion and coverage obligations suffice
+  for the earlier trace theorem, including failed attempts and retries.
+* **Barriers** proves the decoder accepts exactly the required instruction
+  words in order and distinguishes local from broadcast scope.
+  **Completion** combines the broadcast classifier, one handoff per removed
+  PTE and the hardware contract. With a zero count under the lock,
+  `drained` establishes the precondition for inspecting the frame.
 * **RootPins** tracks active, pending and retiring 16 KiB user roots across
   CPUs, including exact-root reuse and rejection after pin acquisition.
   Each CPU's held roots stay pinned through any steps of other CPUs.
@@ -72,6 +90,45 @@ LINUX_SPRR_HEADER="$linux/arch/arm64/include/asm/apple_sprr.h" sh tests/run-gl2-
   decision. For the two-call race below, `serializable` proves that every
   completed schedule yields one of the two serial results. `both_orders`
   exhibits a schedule for each. Scheduling and CAS retries need not be fair.
+
+## AArch64 checks
+
+Run these independently from the Aura root. CI runs both.
+
+```sh
+sh tests/run-gl2-lean.sh --monitor
+sh tests/run-gl2-herd.sh
+```
+
+The first command adds a forced rebuild of `build/gl2_ptmon_blob.bin` with
+the Makefile's Clang settings. It requires Clang, LLVM, LLD and Python 3.
+[Blob.lean](Blob.lean) uses the zero-based linker layout and symbol bounds
+from `llvm-nm` to read instruction words directly from the linked image.
+It checks all TLBI windows in nine named functions, including RETYPE and
+APPROVE_EXEC. The broadcast form requires `DSB ISH`, `TLBI ALLE2IS`,
+`TLBI ALLE1IS`, `DSB ISH`, `ISB`. The local form requires `DSB NSH`,
+`TLBI ALLE2`, `DSB NSH`, `ISB`. The four-site minimum in RETYPE is a
+regression check for Clang 18 and 23. Recheck the call paths if a compiler
+merges sites or outlines a helper. The checker also looks for the expected
+64-bit LSE operations and DMB ISH in selected functions. Opcode presence
+does not establish operand identity, control flow or which sites execute.
+
+The second command requires [herdtools7 7.59](https://github.com/herd/herdtools7/tree/7.59)
+(`opam install herdtools7.7.59`). It uses the bundled
+[Arm application memory model](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/aarch64.cat).
+The [litmus tests](litmus) ask whether an ordinary load can still read
+the old PTE after a successful handoff. The frame starts with one reference
+(bit 11). CASL drops it and CASA acquires the type lock (bit 5).
+
+* `direct` isolates the release/acquire pair. The runner also relaxes each
+  operation separately and requires a stale observation to become possible.
+* `relay` inserts a relaxed CAS on another bit of the same frame word.
+* `exchange` includes the SWPAL used by XCHG_ENTRY and the DMB ISH after
+  the APPROVE_EXEC lock. The final load is an observation probe.
+
+All three unmodified tests require the stale observation to be forbidden.
+These are bounded instruction fragments. They exclude translation walks,
+TLBI effects and stores already issued through an old writable mapping.
 
 ## What is tested
 
@@ -143,10 +200,16 @@ is a premise. Root publication means updating the logical context. The
 assembly path that restores the caller's translation registers is outside
 this model.
 
-The translation proof assumes that global invalidation completes all prior
-walks and accesses, removes stale translations on every relevant CPU and
-orders subsequent walks after the PTE removal. The host callbacks check
-software ordering only. They cannot establish the AArch64 weak-memory or
-TLB semantics. Hardware exceptions, DMA enforcement, KVM, Stage-2 translation
+The caller must identify every displaced writable PTE and supply histories
+that end at the same lock acquisition. `Completion.Implements` is the
+remaining hardware premise. With the preceding removals ordered, the
+broadcast must reach all relevant CPUs and translation regimes, settle
+old walks and racing fills, and complete outstanding stores through those
+translations before inspection. Later walks must see the removals. The
+completion milestones describe required effects and can coincide. They
+do not represent software messages. Neither the host callbacks nor the
+ordinary-memory tests establish those architectural guarantees.
+
+Hardware exceptions, DMA enforcement, KVM, Stage-2 translation
 behavior, alternate-granule retyping, the monitor window, reset and sleep
 also remain outside the proofs.

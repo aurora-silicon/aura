@@ -1,0 +1,12 @@
+AArch64 GL2Relay
+(* An intervening relaxed RMW changes another bit of the frame word. *)
+{
+uint64_t pte=1; uint64_t frame=2048;
+0:X1=pte; 0:X2=frame; 1:X2=frame; 2:X1=pte; 2:X2=frame;
+}
+ P0                  | P1                 | P2                 ;
+ MOV X0,#0           | MOV X3,#0          | MOV X3,#16         ;
+ MOV X3,#2048        | MOV X4,#16         | MOV X4,#48         ;
+ STR X0,[X1]         | CAS X3,X4,[X2]     | CASA X3,X4,[X2]    ;
+ CASL X3,X0,[X2]     |                    | LDR X5,[X1]        ;
+exists (0:X3=2048 /\ 1:X3=0 /\ 2:X3=16 /\ 2:X5=1)

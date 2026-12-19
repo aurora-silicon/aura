@@ -5,14 +5,22 @@ on:
     branches: [ sprr-wip, main ]
     paths:
       - '.github/workflows/gl2-lean.yml'
+      - 'Makefile'
       - 'src/gl2_pt*'
+      - 'src/gl2_ftpm*'
+      - 'tools/gl2_ptmon_stack_check.py'
+      - 'tests/run-gl2-herd.sh'
       - 'tests/lean/**'
       - 'tests/run-gl2-lean.sh'
   push:
     branches: [ sprr-wip ]
     paths:
       - '.github/workflows/gl2-lean.yml'
+      - 'Makefile'
       - 'src/gl2_pt*'
+      - 'src/gl2_ftpm*'
+      - 'tools/gl2_ptmon_stack_check.py'
+      - 'tests/run-gl2-herd.sh'
       - 'tests/lean/**'
       - 'tests/run-gl2-lean.sh'
   workflow_dispatch:
@@ -28,7 +36,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install pinned Lean and compare proofs with host code
+      - name: Install monitor toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld
+      - name: Check proofs, linked monitor and host code
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -36,4 +48,19 @@ jobs:
           curl -fsSL --retry 2 "https://github.com/leanprover/lean4/releases/download/$ver/lean-${ver#v}-linux.tar.zst" -o "$tmp/lean.tar.zst"
           echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $tmp/lean.tar.zst" | sha256sum -c -
           tar --strip-components=1 -xf "$tmp/lean.tar.zst" -C "$tmp"
-          PATH="$tmp/bin:$PATH" sh tests/run-gl2-lean.sh
+          LEAN="$tmp/bin/lean" sh tests/run-gl2-lean.sh --monitor
+
+  handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3.9.1
+        with:
+          ocaml-compiler: '5.3.0'
+      - name: Check ordinary memory ordering with the Arm application model
+        run: |
+          opam install -y herdtools7.7.59
+          opam exec -- sh tests/run-gl2-herd.sh

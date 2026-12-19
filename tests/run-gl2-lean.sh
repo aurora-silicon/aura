@@ -6,14 +6,25 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 export LEAN_PATH="$tmp"
-lean --version
+lean=${LEAN:-lean}
+"$lean" --version
 for mod in Registers Leaves Protection Frames RefCounts Reuse Retype \
     AdoptTables AdoptLeaves Lifecycle LifecycleVectors \
-    ConcurrentRefs Translations RootPins FrameCAS Ordering OrderingVectors; do
+    ConcurrentRefs Translations RootPins FrameCAS Ordering OrderingVectors \
+    Handoff Invalidation Barriers Completion; do
     echo "Checking $mod"
-    lean -DwarningAsError=true -o "$tmp/$mod.olean" "$mod.lean"
+    "$lean" -DwarningAsError=true -o "$tmp/$mod.olean" "$mod.lean"
 done
-lean -DwarningAsError=true --run Vectors.lean > "$tmp/vectors"
+case "$*" in
+    --monitor)
+        make -C ../.. -B USE_CLANG=1 GL2_PTMON=1 build/gl2_ptmon_blob.bin
+        llvm-nm --radix=d --print-size --defined-only ../../build/gl2_ptmon_blob.elf > "$tmp/symbols"
+        "$lean" -DwarningAsError=true --run Blob.lean ../../build/gl2_ptmon_blob.bin "$tmp/symbols"
+        ;;
+    "") ;;
+    *) echo "usage: $0 [--monitor]" >&2; exit 2 ;;
+esac
+"$lean" -DwarningAsError=true --run Vectors.lean > "$tmp/vectors"
 
 # Use the exact Linux SPRR definitions without requiring a configured kernel.
 mkdir "$tmp/asm"
