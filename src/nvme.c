@@ -878,6 +878,8 @@ static bool nvme_ans_power_on(void)
         return false;
     }
     nvme_boot_ticks = get_ticks();
+    /* ANS is running now; only a power-off retains a SART snapshot. */
+    nvme_sart_saved_cnt = 0;
     printf("nvme: ANS started from off\n");
     return true;
 }
@@ -1157,8 +1159,9 @@ bool nvme_init(void)
          * iBoot leaves its session running before the one-time RTKit handshake, with none of the
          * queue setup an aura stage leaves. An older aura stage passed its session on running.
          */
-        earlier = running && (nvme_read64_lo_hi(nvmmu_base + NVMMU_ASQ_BASE) ||
-                              read32(nvme_qreg(NVME_MAX_PEND_CMDS_CTRL)));
+        earlier = running && (read32(nvme_base + NVME_CC) & NVME_CC_EN) &&
+                  (nvme_read64_lo_hi(nvmmu_base + NVMMU_ASQ_BASE) ||
+                   read32(nvme_qreg(NVME_MAX_PEND_CMDS_CTRL)));
         /*
          * T6050: adopt a healthy session as it is. Left 16 s (an ESP Stage 2 behind its host
          * window), its firmware no longer acknowledged the idle, and ANS didn't start from off.

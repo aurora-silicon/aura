@@ -153,3 +153,14 @@ def test_nvme_wake_handoff_powers_ans_before_probing_asc():
     gate_capture = fn.index("nvme_t8142_storage_gate_off()")
     assert gate_capture < power_on < asc_probe
     assert power_check < power_on < asc_probe
+
+
+def test_nvme_does_not_adopt_quiesced_ans_or_keep_stale_sart_snapshot():
+    text = (REPO / "src/nvme.c").read_text()
+    power_on = text[text.index("static bool nvme_ans_power_on(void)"):]
+    power_on = power_on[:power_on.index("\nstatic bool nvme_exec_io_write(")]
+    assert "nvme_sart_saved_cnt = 0;" in power_on
+
+    init_fn = text[text.index("bool nvme_init(void)"):]
+    init_fn = init_fn[:init_fn.index("\nsetup_controller:")]
+    assert "earlier = running && (read32(nvme_base + NVME_CC) & NVME_CC_EN)" in init_fn
