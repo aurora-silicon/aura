@@ -278,6 +278,12 @@ void smp_shared_init(void)
 #define SMP_VENEER_LDR 0x58000050u
 #define SMP_VENEER_BR  0xd61f0200u
 
+static bool smp_veneer_matches(u64 locked, u64 target)
+{
+    return read64(locked + 8) == target && read32(locked + 4) == SMP_VENEER_BR &&
+           read32(locked) == SMP_VENEER_LDR;
+}
+
 /* Write the absolute relay over the 16 bytes at a locked RVBAR and read it back. */
 static int smp_write_veneer(u64 locked, u64 target)
 {
@@ -294,8 +300,7 @@ static int smp_write_veneer(u64 locked, u64 target)
     sysop("isb");
     if (mmu_active())
         mmu_add_mapping(page, page, get_page_size(), MAIR_IDX_NORMAL, PERM_RX);
-    if (read64(locked + 8) != target || read32(locked + 4) != SMP_VENEER_BR ||
-        read32(locked) != SMP_VENEER_LDR) {
+    if (!smp_veneer_matches(locked, target)) {
         printf("SMP: RVBAR veneer read-back failed at 0x%lx\n", locked);
         return -1;
     }
@@ -375,10 +380,7 @@ static int smp_forward_rvbar(u64 locked, u64 target)
     u64 ro_start = UINT64_MAX, ro_end, start, end;
 
     if (installed_relay)
-        return installed_relay == locked && read64(locked + 8) == target &&
-                       read32(locked + 4) == SMP_VENEER_BR && read32(locked) == SMP_VENEER_LDR
-                   ? 0
-                   : -1;
+        return installed_relay == locked && smp_veneer_matches(locked, target) ? 0 : -1;
     int ro_status = memory_fw_ro_range(&ro_start, &ro_end);
     if (!in_el2() || ro_status < 0 || !ram_size || ram > UINT64_MAX - ram_size || locked < ram ||
         locked >= ram + ram_size || locked >= cur_boot_args.top_of_kernel_data ||
@@ -396,6 +398,15 @@ static int smp_forward_rvbar(u64 locked, u64 target)
 }
 #endif
 
+/* AArch64 B has a signed 26-bit displacement in units of four bytes. */
+static bool smp_rvbar_branch(int64_t distance, u32 *branch)
+{
+    if ((distance & 3) || distance < -0x8000000 || distance > 0x7fffffc)
+        return false;
+    *branch = 0x14000000 | ((distance / 4) & 0x03ffffff);
+    return true;
+}
+
 static int smp_relay_locked_rvbar(u64 locked, bool allow_unverified_forward)
 {
     u64 target = (u64)_vectors_start;
@@ -409,13 +420,13 @@ static int smp_relay_locked_rvbar(u64 locked, bool allow_unverified_forward)
      * load base), or the vector table of an earlier aura image.
      */
     int64_t distance = (int64_t)target - (int64_t)locked;
-    if ((distance & 3) || distance < -0x8000000 || distance > 0x7fffffc) {
+    u32 branch;
+    if (!smp_rvbar_branch(distance, &branch)) {
         if (!allow_unverified_forward && !smp_old_vector_owned(locked))
             return -1;
         return smp_forward_rvbar(locked, target);
     }
 
-    u32 branch = 0x14000000 | ((distance / 4) & 0x03ffffff);
     /* The boot object's header starts with MH_MAGIC_64, 64K below the raw image. */
     bool header = allow_unverified_forward && distance == 0x10000;
     /* An earlier stage at this base may have forwarded the header already. */
@@ -541,8 +552,8 @@ static bool smp_rvbar_reaches_here(u64 locked)
     if (relocated_from && locked == old_vectors_start())
         return true;
     /* A branch here an earlier stage left, or smp_prepare_rvbar() accepted. */
-    return !(distance & 3) && distance >= -0x8000000 && distance <= 0x7fffffc &&
-           read32(locked) == (0x14000000 | ((distance / 4) & 0x03ffffff));
+    u32 branch;
+    return smp_rvbar_branch(distance, &branch) && read32(locked) == branch;
 }
 
 /*
@@ -637,11 +648,7 @@ bool smp_resets_return_here(void)
     return (rvbar & RVBAR_LOCK) && smp_rvbar_reaches_here(rvbar & RVBAR_ADDR);
 }
 
-/*
- * Hardware-property check (no chip-name list): returns true iff every valid
- * CPU's RVBAR register has RVBAR_LOCK (bit 0) latched by earlier boot stages
- * and resets return into this image.
- */
+/* Test only the locks. A bad locked entry must not qualify for the seal path. */
 bool smp_all_rvbars_locked(void)
 {
     if (!smp_initialized || boot_cpu_idx < 0)
@@ -656,8 +663,58 @@ bool smp_all_rvbars_locked(void)
             return false;
         found++;
     }
-    return found > 0 && smp_resets_return_here();
+    return found > 0;
 }
+
+#ifdef GL2_PTMON
+/*
+ * The loader runs at EL2. RAM can contain unmapped carveouts and a stack guard.
+ * RVBAR is 4 KiB aligned, so even the 16-byte veneer fits in one translation.
+ */
+static bool smp_rvbar_readable(u64 addr)
+{
+    u64 saved = mrs(PAR_EL1);
+    asm volatile("at s1e2r, %0\n\tisb" : : "r"(addr) : "memory");
+    u64 par = mrs(PAR_EL1);
+    msr(PAR_EL1, saved);
+    return (par & (PAR_F | PAR_PA)) == addr;
+}
+
+/* Recheck the actual bytes even at installed_relay and the pre-relocation vectors. */
+bool smp_verify_locked_reset_entries(u64 ram_base, u64 ram_size)
+{
+    u64 field = cpu_features->apple_sysregs_unlocked ? RVBAR_ADDR_UNLOCKED : RVBAR_ADDR;
+    u64 target = (u64)_vectors_start;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!cpu_info[i].valid)
+            continue;
+        u64 rvbar = read64(cpu_info[i].impl_reg);
+        u64 addr = rvbar & field;
+        const char *why = "does not reach this image";
+
+        if (!(rvbar & RVBAR_LOCK)) {
+            why = "is unlocked";
+        } else if (ram_size < 16 || ram_size > UINT64_MAX - ram_base || addr < ram_base ||
+                   addr - ram_base > ram_size - 16) {
+            why = "is outside RAM";
+        } else if (addr == target && addr >= (u64)_base && addr < (u64)_end) {
+            continue;
+        } else if (!smp_rvbar_readable(addr)) {
+            why = "is unmapped";
+        } else {
+            u32 first = read32(addr), branch;
+            if (smp_rvbar_branch((int64_t)target - (int64_t)addr, &branch) && first == branch)
+                continue;
+            if (first == SMP_VENEER_LDR && smp_veneer_matches(addr, target))
+                continue;
+        }
+        printf("GL2-PTMon: CPU %d RVBAR 0x%lx %s; using fTPM-only monitor\n", i, addr, why);
+        return false;
+    }
+    return true;
+}
+#endif
 
 /*
  * Where earlier boot stages leave a core's RVBAR unlocked, a monitor can stand in for the lock

@@ -883,6 +883,29 @@ static struct gl2_pt_probe_log gl2_pt_loader_probe_log;
 /* Set when no hardware lock holds the reset vectors and the monitor must seal them. */
 static bool gl2_pt_loader_seal_reset_vectors;
 
+static bool gl2_pt_check_reset_vectors(enum aura_ptmon_mode mode)
+{
+	gl2_pt_loader_seal_reset_vectors = false;
+	if (mode == AURA_PTMON_OFF)
+		return false;
+
+	if (smp_all_rvbars_locked()) {
+		if (mode == AURA_PTMON_FULL) {
+			u64 base, size;
+			gl2_pt_get_dram_bounds(&base, &size);
+			/* A failed check already names the CPU. Sealing cannot fix its entry. */
+			return smp_verify_locked_reset_entries(base, size);
+		}
+		if (smp_resets_return_here())
+			return true;
+	} else if (mode == AURA_PTMON_FULL && smp_reset_vectors_sealable()) {
+		gl2_pt_loader_seal_reset_vectors = true;
+		return true;
+	}
+	printf("GL2-PTMon: refused (RVBAR unlocked); using fTPM-only monitor\n");
+	return false;
+}
+
 static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 				   struct gl2_pt_dma_inv_view *view,
 				   const struct gl2_pt_probe_log *plog)
@@ -1835,13 +1858,10 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	 * boot stages locked every core's reset vector, or the monitor seals the
 	 * registers itself. Only full mode can: the seal is a page-table rule.
 	 */
-	bool rv_locked = ptmon_req && smp_all_rvbars_locked();
-
-	gl2_pt_loader_seal_reset_vectors =
-		req_mode == AURA_PTMON_FULL && !rv_locked && smp_reset_vectors_sealable();
+	bool rv_ok = gl2_pt_check_reset_vectors(req_mode);
 	enum gl2_ptmon_blob_choice choice = gl2_ptmon_stage_and_verify(
 		ptmon_req,
-		rv_locked || gl2_pt_loader_seal_reset_vectors,
+		rv_ok,
 		base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE,
 		gl2_ptmon_blob_start, ptmon_len,
 		gl2_ptmon_blob_sha256, GL2_PTMON_BLOB_SIZE, NULL);
@@ -1910,7 +1930,6 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 			}
 		}
 	} else if (choice == GL2_PTMON_BLOB_FALLBACK_RVBAR) {
-		printf("GL2-PTMon: refused (RVBAR unlocked); using fTPM-only monitor\n");
 		fallback_desc = gl2_ptmon_fallback_event_desc(choice);
 	} else if (choice == GL2_PTMON_BLOB_FALLBACK_HASH) {
 		printf("GL2-PTMon: non-vital blob hash mismatch; using fTPM-only monitor\n");

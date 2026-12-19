@@ -10,7 +10,7 @@ from test_locked_dart_tables import function
 def test_legacy_rvbar_lock_does_not_prune_cpus(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
-        "smp_relay_locked_rvbar", "smp_prepare_rvbar", "smp_start_cpu",
+        "smp_rvbar_branch", "smp_relay_locked_rvbar", "smp_prepare_rvbar", "smp_start_cpu",
         "smp_start_secondaries"))
     harness = r'''
 #include <assert.h>
@@ -204,7 +204,7 @@ int main(void) {
 
 def test_t8140_owned_relay_and_m3_relocation_keep_existing_behavior(tmp_path):
     source = (REPO / "src/smp.c").read_text()
-    relay = function(source, "smp_relay_locked_rvbar")
+    relay = function(source, "smp_rvbar_branch") + "\n" + function(source, "smp_relay_locked_rvbar")
     current = function(source, "smp_prepare_rvbar")
     # Reconstruct just the old admission expression to compare both production
     # tails under identical inputs, without requiring git history in CI.
