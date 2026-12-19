@@ -11904,6 +11904,167 @@ static void test_dma_ro_sealed(void)
 	free(env);
 }
 
+/* CPU reset-vector registers the loader seals where no hardware lock holds them */
+static uint64_t g_rv_regs[3];
+static uint64_t g_rv_vals[3];
+static uint32_t g_rv_writes;
+
+static uint32_t reset_vec_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
+{
+	(void)mmio_va;
+	(void)opaque;
+	for (int i = 0; i < 3; i++) {
+		if (pa == g_rv_regs[i])
+			return (uint32_t)g_rv_vals[i];
+		if (pa == g_rv_regs[i] + 4ULL)
+			return (uint32_t)(g_rv_vals[i] >> 32);
+	}
+	return 0U;
+}
+
+static void reset_vec_write32(uint64_t mmio_va, uint64_t pa, uint32_t val, void *opaque)
+{
+	(void)mmio_va;
+	(void)pa;
+	(void)val;
+	(void)opaque;
+	g_rv_writes++;
+}
+
+static void test_dma_reset_vector_seal(void)
+{
+	struct test_env *env = calloc(1, sizeof(*env));
+	const uint64_t pg0 = 0x210050000ULL;
+	const uint64_t pg1 = 0x210150000ULL;
+	const uint64_t mask = 0x0000FFFFFFFFF001ULL;
+	const uint64_t vec = 0x0000000808F0C000ULL;
+	struct gl2_pt_host_ops hops;
+	struct gl2_pt_dma_adopt_err derr;
+	int idx0 = -1, idx1 = -1;
+
+	assert(env);
+	env_init_pre_activate(env);
+
+	/* 1. The kind is read-only by construction; no flags, never unmediated */
+	assert(gl2_pt_dma_inventory_add(&env->pt, pg0, 0x4000ULL,
+					GL2_PT_DMA_MMIO_KIND_CPU_RESET, 0U, true) != 0);
+	assert(gl2_pt_dma_inventory_add(&env->pt, pg0, 0x4000ULL,
+					GL2_PT_DMA_MMIO_KIND_CPU_RESET, 1U, false) != 0);
+	assert(env->pt.dma.mmio_count == 0U);
+
+	/* 2. Bad register descriptions are refused and leave nothing behind */
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg0 + 4ULL, mask, vec) != 0);
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg0, 0ULL, 0ULL) != 0);
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg0, mask, vec | 2ULL) != 0);
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pfn_pa(40), mask, vec) != 0);
+	assert(env->pt.dma.mmio_count == 0U && env->pt.dma.reset_vec_count == 0U);
+
+	/* 3. Two cores in one page share a range; a repeated register is refused */
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg0, mask, vec | 1ULL) == 0);
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg0 + 0x100ULL, mask, vec) == 0);
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg0, mask, vec) != 0);
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg1, mask, vec) == 0);
+	assert(env->pt.dma.mmio_count == 2U && env->pt.dma.reset_vec_count == 3U);
+	for (uint32_t i = 0; i < env->pt.dma.mmio_count; i++) {
+		const struct gl2_pt_dma_mmio_range *r = &env->pt.dma.mmio[i];
+
+		assert(r->kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET);
+		assert(r->state == (GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_RO_ONLY));
+		assert(r->reason == GL2_DMA_INV_REASON_RESET_VECTOR);
+		if (r->pa_base == pg0)
+			idx0 = (int)i;
+		if (r->pa_base == pg1)
+			idx1 = (int)i;
+	}
+	assert(idx0 >= 0 && idx1 >= 0);
+
+	/* 4. A mediated range over a sealed page fails; nothing is added once sealed */
+	assert(gl2_pt_dma_inventory_add(&env->pt, pg1, 0x4000ULL,
+					GL2_PT_DMA_MMIO_KIND_DART, 0U, false) != 0);
+	env->pt.dma.inventory_sealed = 1U;
+	assert(gl2_pt_dma_reset_vector_add(&env->pt, pg1 + 0x4000ULL, mask, vec) != 0);
+
+	hops = *env->pt.host_ops;
+	hops.mmio_read32 = reset_vec_read32;
+	hops.mmio_write32 = reset_vec_write32;
+	env->pt.host_ops = &hops;
+	g_rv_regs[0] = pg0;
+	g_rv_regs[1] = pg1;
+	g_rv_regs[2] = pg0 + 0x100ULL;
+	g_rv_vals[2] = vec;
+	g_rv_writes = 0U;
+
+	/* 5. ADOPT refuses a vector that moved, naming the register and what it holds */
+	g_rv_vals[0] = 0x0110000000000000ULL | vec | 1ULL;
+	g_rv_vals[1] = 0x0110000000000000ULL | (vec + 0x4000ULL);
+	uint32_t slot0 = env->pt.dma.mon_mmio_next_slot;
+
+	memset(&derr, 0, sizeof(derr));
+	assert(gl2_pt_dma_adopt_finalize_ex(&env->pt, &derr) == GL2_PT_ERR_ACCES);
+	assert(derr.code == GL2_DMA_ADOPT_ERR_RESET_VECTOR);
+	assert(derr.pa_base == pg1 && derr.detail == g_rv_vals[1]);
+	assert(!(env->pt.dma.mmio[idx0].state & GL2_DMA_MMIO_S_MON_MAPPED));
+	assert(!(env->pt.dma.mmio[idx1].state & GL2_DMA_MMIO_S_MON_MAPPED));
+	assert(env->pt.dma.mon_mmio_next_slot == slot0);
+
+	/* A lock bit that went away is a change too */
+	g_rv_vals[0] = vec;
+	g_rv_vals[1] = vec;
+	memset(&derr, 0, sizeof(derr));
+	assert(gl2_pt_dma_adopt_finalize_ex(&env->pt, &derr) == GL2_PT_ERR_ACCES);
+	assert(derr.code == GL2_DMA_ADOPT_ERR_RESET_VECTOR && derr.pa_base == pg0);
+	assert(env->pt.dma.mon_mmio_next_slot == slot0);
+
+	/* 6. Bits outside the mask do not matter; ADOPT passes without a write */
+	g_rv_vals[0] = 0x0100000000000000ULL | vec | 1ULL;
+	g_rv_vals[1] = 0x0110000000000000ULL | vec | 0x10ULL;
+	assert(gl2_pt_dma_adopt_finalize_ex(&env->pt, &derr) == GL2_PT_OK);
+	assert(g_rv_writes == 0U);
+	assert(env->pt.dma.mmio[idx0].state & GL2_DMA_MMIO_S_RO_ONLY);
+	env->pt.sprr_perm_el1 = TEST_SPRR_EL1;
+	env->pt.layout_set = 1U;
+	env->pt.active = 1U;
+
+	/* 7. The kernel can read the page, never write it, never hand it to a guest or a device */
+	uint32_t pfn_l3 = 60U;
+	uint32_t pfn_s2 = 61U;
+	uint32_t pfn_dl3 = 62U;
+
+	assert(gl2_pt_dma_dart_register_mmio(&env->pt, 0, pg1, 0x4000ULL,
+					     0U) != GL2_PT_OK);
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_l3), GL2_PT_FRAME_PT, 3,
+			     GL2_PT_RETYPE_KERNEL) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 0,
+				  mk_l3_pte(pg1, PTE_SLOT3_KRW), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 0,
+				  mk_l3_pte(pg1, PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	/* Read-only to EL0 still counts as writable */
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_l3), 1,
+				  mk_l3_pte(pg1, PTE_SLOT11_KRO | GL2_PTE_AP_EL0),
+				  3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_s2), GL2_PT_FRAME_S2_PT, 3,
+			     0) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(pfn_s2), 0,
+				  mk_s2_l3_pte(pg1, true, false, false), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(pfn_dl3), GL2_PT_FRAME_DART_PT, 3,
+			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
+	assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(pfn_dl3), 0,
+					   mk_dart2_pte(pg1),
+					   3U | GL2_PT_DART_PTE_F_MMIO) == GL2_PT_ERR_ACCES);
+	assert(g_rv_writes == 0U);
+
+	/* 8. A sealed page with no register recorded for it fails ADOPT closed */
+	env_destroy(env);
+	env_init_pre_activate(env);
+	test_inv_add(&env->pt, pg0, 0x4000ULL, GL2_PT_DMA_MMIO_KIND_CPU_RESET, 0U, false);
+	memset(&derr, 0, sizeof(derr));
+	assert(gl2_pt_dma_adopt_finalize_ex(&env->pt, &derr) == GL2_PT_ERR_ACCES);
+	assert(derr.code == GL2_DMA_ADOPT_ERR_RESET_VECTOR && derr.pa_base == pg0);
+
+	env_destroy(env);
+	free(env);
+}
+
 static void test_dma_nvmmu_tcb_and_shadow_prp(void)
 {
 	struct test_env env;
@@ -13252,6 +13413,7 @@ int main(void)
 	test_dma_slot_tlbi_and_atomic_leaf_merge();
 	test_dma_t8110_tlb_cmd_version_gate();
 	test_dma_ro_sealed();
+	test_dma_reset_vector_seal();
 	test_dma_nvmmu_tcb_and_shadow_prp();
 	test_dma_gpu_uat();
 	test_dma_nvmmu_and_uat_review_attacks();

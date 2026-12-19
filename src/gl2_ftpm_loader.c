@@ -811,6 +811,8 @@ static const char *gl2_pt_dma_reason_name(uint8_t reason)
 		return "hw-locked-claim";
 	case GL2_DMA_INV_REASON_RO_SEALED:
 		return "ro-sealed";
+	case GL2_DMA_INV_REASON_RESET_VECTOR:
+		return "reset-vector";
 	default:
 		return "unknown";
 	}
@@ -878,6 +880,8 @@ static bool gl2_pt_probe_guard_end(enum exc_guard_t prev, bool saved_a, int faul
 }
 
 static struct gl2_pt_probe_log gl2_pt_loader_probe_log;
+/* Set when no hardware lock holds the reset vectors and the monitor must seal them. */
+static bool gl2_pt_loader_seal_reset_vectors;
 
 static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 				   struct gl2_pt_dma_inv_view *view,
@@ -956,7 +960,8 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		e->pd_count = pd_cnt;
 		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u pflags=0x%x%s\n",
 		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
-			  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" : "dart",
+			  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" :
+			  (r->kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET) ? "cpu-reset" : "dart",
 		       (unsigned long)r->pa_base, r->size,
 		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 		       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
@@ -1587,6 +1592,37 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		/* Populate sealed boot-time DART/SART DMA MMIO inventory from handoff FDT */
 		size_t inv_total = 0, inv_unmed = 0;
 
+		int rv_cnt = 0;
+
+		if (gl2_pt_loader_seal_reset_vectors) {
+			/*
+			 * No hardware lock holds these cores' reset vectors, so keep the
+			 * kernel from mapping the registers writable instead. They go in
+			 * first: the device-tree pass below closes the inventory.
+			 */
+			u64 rv_regs[GL2_PT_MAX_CPUS], rv_vals[GL2_PT_MAX_CPUS], rv_mask = 0;
+
+			rv_cnt = smp_reset_vector_regs(rv_regs, rv_vals, &rv_mask,
+						       GL2_PT_MAX_CPUS);
+
+			for (int i = 0; i < rv_cnt; i++) {
+				if (gl2_pt_dma_reset_vector_add(pt, rv_regs[i], rv_mask,
+								rv_vals[i]) != 0) {
+					rv_cnt = -1;
+					break;
+				}
+			}
+			if (rv_cnt <= 0) {
+				printf("GL2-PTMon: could not seal the CPU reset-vector registers\n");
+				gl2_pt_loader_record_dt_error(fdt, fdt_bufsize,
+							      "reset-vector-seal-failed");
+				goto fail;
+			}
+			printf("GL2-PTMon: sealed %d CPU reset-vector registers read-only\n",
+			       rv_cnt);
+			/* Pages, not registers, are what the inventory counts. */
+			rv_cnt = (int)pt->dma.mmio_count;
+		}
 		memset(&gl2_pt_loader_probe_log, 0, sizeof(gl2_pt_loader_probe_log));
 		int inv_rc = gl2_pt_dma_inventory_from_fdt(pt, fdt, gl2_pt_loader_probe_dart,
 							   &gl2_pt_loader_probe_log,
@@ -1606,6 +1642,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			gl2_pt_loader_record_dt_error(fdt, fdt_bufsize, "dma-inventory-failed");
 			goto fail;
 		}
+		inv_total += (size_t)rv_cnt;
 		size_t inv_ro = 0;
 
 		for (uint32_t i = 0; i < pt->dma.mmio_count && i < GL2_PT_MAX_DMA_MMIO; i++) {
@@ -1757,6 +1794,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	bool use_ptmon = false;
 	const char *mode_desc = NULL;
 	const char *fallback_desc = NULL;
+	const char *rv_desc = NULL;
 	size_t blob_size = 0;
 
 #ifdef GL2_PTMON
@@ -1772,9 +1810,18 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		mode_desc = "aura:gl2-ptmon-mode:full";
 
 	size_t ptmon_len = (size_t)(gl2_ptmon_blob_end - gl2_ptmon_blob_start);
+	/*
+	 * Resets must come back into this image and nowhere else. Either earlier
+	 * boot stages locked every core's reset vector, or the monitor seals the
+	 * registers itself. Only full mode can: the seal is a page-table rule.
+	 */
+	bool rv_locked = ptmon_req && smp_all_rvbars_locked();
+
+	gl2_pt_loader_seal_reset_vectors =
+		req_mode == AURA_PTMON_FULL && !rv_locked && smp_reset_vectors_sealable();
 	enum gl2_ptmon_blob_choice choice = gl2_ptmon_stage_and_verify(
 		ptmon_req,
-		ptmon_req && smp_all_rvbars_locked(),
+		rv_locked || gl2_pt_loader_seal_reset_vectors,
 		base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE,
 		gl2_ptmon_blob_start, ptmon_len,
 		gl2_ptmon_blob_sha256, GL2_PTMON_BLOB_SIZE, NULL);
@@ -1797,6 +1844,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 			/* Verified bytes are already staged in CODE; no second copy. */
 			blob_size = GL2_PTMON_BLOB_SIZE;
 			use_ptmon = true;
+			/* A verifier can tell this from a boot with hardware-locked vectors. */
+			if (gl2_pt_loader_seal_reset_vectors)
+				rv_desc = "aura:gl2-ptmon-reset-vector:sealed";
 		} else {
 			gl2_ptmon_wipe_code(base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
 			switch (gl2_pt_serr_decide(gl2_pt_loader_probe_log.serr_latched,
@@ -1872,6 +1922,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	if (mode_desc)
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
 				     mode_desc, strlen(mode_desc), mode_desc);
+	if (rv_desc)
+		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+				     rv_desc, strlen(rv_desc), rv_desc);
 	if (fallback_desc)
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
 				     fallback_desc, strlen(fallback_desc), fallback_desc);

@@ -324,8 +324,12 @@ speed without making `genter` calls:
    (`GL2_DMA_INV_REASON_*`): `0 = mediated`, `1 = quiesced`, `2 = compat`,
    `3 = geometry`, `4 = dt-prop`, `5 = exempt-consumer`, `6 = hw-locked`,
    `7 = live-usb`, `8 = power-fail`, `9 = fault`, `10 = hw-locked-claim`,
-   `11 = ro-sealed` (additive in v1.14; no ABI version bump because existing
-   kernels already map every non-`UNMEDIATED` entry read-only via SPRR slot 11). On
+   `11 = ro-sealed`, `12 = missing-oas`, `13 = reset-vector` (additive; no ABI
+   version bump because existing kernels already map every non-`UNMEDIATED`
+   entry read-only via SPRR slot 11). Kind `GL2_DMA_INV_KIND_CPU_RESET = 4`
+   with reason `13` is a CPU reset-vector register page sealed in place of a
+   missing hardware lock (see the reset-vector check below); it is always
+   `RO_ONLY`, and after `ADOPT` also `MON_MAPPED`. On
    `ACTIVATE_AND_ADOPT` success, `DART_REGISTER_MMIO`, `SART_REGISTER_MMIO`, and
    `DART_WRITE_MMIO32` `-EACCES`, the monitor updates the matching entry's
    `state`, `reason`, and `probe_flags` in place with a release store.
@@ -836,13 +840,48 @@ Before powering off a core or entering deep sleep:
 
 For the arming order to hold against a hostile kernel, Aura gates page-table
 monitor activation behind BOTH a build-time flag (`GL2_PTMON=1`, default OFF)
-and a runtime boot option (`aura-ptmon`, default OFF), plus a **hardware lock
-check** (no chip-name table):
+and a runtime boot option (`aura-ptmon`, default OFF), plus a **reset-vector
+check** (no chip-name table). A core that resets must come back into the
+loader's image and nowhere else, or the kernel could restart a core at code of
+its choosing with the monitor's protections off. One of two things has to hold:
 
-* Every valid CPU's hardware `RVBAR_LOCK` bit (bit 0 of `cpu->impl_reg`) must
-  already be set by earlier boot stages (`smp_all_rvbars_locked()`). If any
-  CPU's `RVBAR` is unlocked, the loader refuses to enable page-table features
-  with an explicit diagnostic and leaves only the fTPM active.
+* **Hardware lock.** Every valid CPU's `RVBAR_LOCK` bit (bit 0 of
+  `cpu->impl_reg`) was set by earlier boot stages and the locked vector reaches
+  this image (`smp_all_rvbars_locked()`). Both modes accept this.
+* **Monitor seal (`full` mode only).** Where earlier boot stages leave any
+  core's `RVBAR` unlocked, the lock bit cannot be set from EL2 in a way that
+  holds (a later write clears it), so the monitor takes the lock's place with a
+  page-table rule. This needs every valid core running in the loader and
+  already resetting into this image (`smp_reset_vectors_sealable()`). The
+  loader then records each core's register address and the value it holds,
+  under the mask `bits [47:12] | bit 0`
+  (`gl2_pt_dma_reset_vector_add()`), and puts each register's 16 KiB page in
+  the sealed DMA MMIO inventory as kind `GL2_DMA_INV_KIND_CPU_RESET = 4`,
+  state `BOOT_INV | RO_ONLY`, reason `GL2_DMA_INV_REASON_RESET_VECTOR = 13`.
+  Such a range gets every protection of a read-only sealed range: writable
+  stage-1 mappings (any mapping EL0 can reach counts as writable), all
+  stage-2 mappings, and leaves of mediated IOMMU and GPU tables that point at
+  it are refused, it cannot be claimed, and the leaf allowlist
+  never contains it. A read-only stage-1 mapping is allowed. Because the kernel
+  could write the registers until `ADOPT`, `ADOPT` reads each one back through
+  a monitor mapping and fails with `GL2_PT_ADOPT_REASON_DMA`, subcode
+  `GL2_DMA_ADOPT_ERR_RESET_VECTOR = 10` (`fail_pa` = the register) if a masked
+  value differs from the loader's, or if a sealed page has no register
+  recorded. This is the last step of `ADOPT`: the stage-1 scan has already
+  refused any writable mapping of the pages and the mediated IOMMU and GPU
+  tables are settled, so the kernel cannot change the values afterwards. A
+  sealed boot extends PCR 0 with `aura:gl2-ptmon-reset-vector:sealed` after
+  the mode event, so a verifier can tell it from a boot with hardware-locked
+  vectors. The event is recorded when the loader sets the seal up; unlike a
+  hardware lock, the seal is in force only once `ADOPT` has succeeded. The seal says
+  nothing about a register's value across a power state that loses it: the OS
+  sleeps only where the loader's wake path was tested to bring every core back
+  through this image.
+
+  `regs` mode has no page-table rule to seal with. There, and in `full` mode
+  when the conditions above do not hold, the loader refuses to enable
+  page-table features with an explicit diagnostic and leaves only the fTPM
+  active (fallback event `rvbar`).
 * **Dual-blob Stage 2 image layout and SHA-256 verification:**
   * The Stage 2 linker script (`aura-raw.ld`) keeps the `_file_limit = 0x120000`
     vital ceiling unchanged (protecting vital code/data from the panel DCP
@@ -857,8 +896,9 @@ check** (no chip-name table):
     32-byte SHA-256 digest and exact byte length are generated at build time
     (`build/gl2_ptmon_blob_hash.h`) and kept inside vital `.rodata`.
   * **Stage-then-verify (verify what will execute):** On machines where
-    `aura-ptmon` / `ptmon=` is requested and all CPUs have hardware-locked
-    `RVBAR`, the loader copies the candidate bytes from `.nonvital.ptmon` into
+    `aura-ptmon` / `ptmon=` is requested and the reset-vector check passes
+    (hardware-locked `RVBAR` on all CPUs, or the `full`-mode seal), the loader
+    copies the candidate bytes from `.nonvital.ptmon` into
     the monitor `CODE` region first, zeroes any trailing bytes in `CODE`, and
     verifies the exact length (`<= GL2_FTPM_CODE_SIZE`) and SHA-256 digest over
     the **staged `CODE` copy** in constant time (`gl2_ptmon_stage_and_verify()`
@@ -890,7 +930,7 @@ check** (no chip-name table):
   | --- | --- | --- | --- |
   | Default (`off` or `GL2_PTMON=0`) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version` | FDT without `/firmware/gl2-ptmon` | Next-stage image / bootargs / initrd |
   | `regs` (verified; via `aura-ptmon=regs` or `ptmon=regs`) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:regs` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "regs"` | Same (PCR 8 reflects `/chosen/bootargs` only) |
-  | `full` (verified; via `aura-ptmon=on`/`full` or `ptmon=on`/`full`) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:full` | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "full"` | Same (PCR 8 reflects `/chosen/bootargs` only) |
+  | `full` (verified; via `aura-ptmon=on`/`full` or `ptmon=on`/`full`) | 1. `aura:gl2-ptmon-code` (verified ptmon blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:full`<br>4. `aura:gl2-ptmon-reset-vector:sealed` (only when the monitor seals unlocked reset vectors) | FDT with `/firmware/gl2-ptmon`, `aurora,mode = "full"` | Same (PCR 8 reflects `/chosen/bootargs` only) |
   | Fallback (`regs`/`full` requested, refused or failed) | 1. `aura:gl2-ftpm-code` (vital fTPM-only blob)<br>2. `aura:version`<br>3. `aura:gl2-ptmon-mode:<regs\|full>`<br>4. `aura:gl2-ptmon-fallback:<reason>` (`hash`, `rvbar`, `init`, or `dma-serror`) | FDT without `/firmware/gl2-ptmon` | Same |
 
   * **Default-boot identity preserved:** When the effective mode is `off`

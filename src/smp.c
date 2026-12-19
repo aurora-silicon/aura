@@ -660,6 +660,60 @@ bool smp_all_rvbars_locked(void)
 }
 
 /*
+ * Where earlier boot stages leave a core's RVBAR unlocked, a monitor can stand in for the lock
+ * by keeping the OS from mapping the register writable. That only helps if every core already
+ * resets into this image: each valid core must be running (so its register can be read and was
+ * pointed here), and smp_resets_return_here() must accept or repoint them all.
+ */
+bool smp_reset_vectors_sealable(void)
+{
+    if (!smp_initialized || boot_cpu_idx < 0)
+        return false;
+
+    int found = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!cpu_info[i].valid)
+            continue;
+        if (i != boot_cpu_idx && !smp_is_alive(i))
+            return false;
+        found++;
+    }
+    if (!found || !smp_resets_return_here())
+        return false;
+    /* smp_resets_return_here() can stop at one core. A seal has to hold for each. */
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!cpu_info[i].valid)
+            continue;
+        u64 rvbar = read64(cpu_info[i].impl_reg);
+        u64 addr = rvbar & RVBAR_ADDR_UNLOCKED;
+        if (rvbar & RVBAR_LOCK ? !smp_rvbar_reaches_here(addr) : addr != (u64)_vectors_start)
+            return false;
+    }
+    return true;
+}
+
+/*
+ * Each valid core's RVBAR address and the value it holds now, limited to @mask (the lock bit
+ * and the vector address). Returns the count, or -1 if there are more than @max.
+ */
+int smp_reset_vector_regs(u64 *regs, u64 *vals, u64 *mask, int max)
+{
+    int n = 0;
+
+    *mask = RVBAR_ADDR | RVBAR_LOCK;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        const struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (n >= max)
+            return -1;
+        regs[n] = cpu->impl_reg;
+        vals[n++] = read64(cpu->impl_reg) & *mask;
+    }
+    return n;
+}
+
+/*
  * An OS at EL2 powers cores off and suspends itself, and the locked RVBAR brings every
  * core back here. A secondary needs only its spin table entry, which still holds the
  * OS's release target. The boot core takes resume_pa. Linux reads this layout in

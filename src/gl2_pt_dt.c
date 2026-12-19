@@ -467,7 +467,9 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	    pt->dma.inventory_sealed != 0U)
 		return -1;
 	if (kind != GL2_PT_DMA_MMIO_KIND_DART && kind != GL2_PT_DMA_MMIO_KIND_SART &&
-	    kind != GL2_PT_DMA_MMIO_KIND_NVMMU)
+	    kind != GL2_PT_DMA_MMIO_KIND_NVMMU && kind != GL2_PT_DMA_MMIO_KIND_CPU_RESET)
+		return -1;
+	if (kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET && (unmediated || flags != 0U))
 		return -1;
 	if (size == 0ULL || size > 0xFFFF0000ULL ||
 	    pa_base > UINT64_MAX - (size - 1ULL))
@@ -511,7 +513,40 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	dst->state = GL2_DMA_MMIO_S_BOOT_INV | (unmediated ? GL2_DMA_MMIO_S_UNMEDIATED : 0U);
 	dst->reason = (uint8_t)(unmediated ? GL2_DMA_INV_REASON_UNMED_DT_PROP :
 					     GL2_DMA_INV_REASON_MEDIATED);
+	if (kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET) {
+		dst->state |= GL2_DMA_MMIO_S_RO_ONLY;
+		dst->reason = (uint8_t)GL2_DMA_INV_REASON_RESET_VECTOR;
+	}
 	pt->dma.mmio_count = cnt + 1U;
+	return 0;
+}
+
+int gl2_pt_dma_reset_vector_add(struct gl2_pt_state *pt, uint64_t reg_pa,
+				uint64_t mask, uint64_t value)
+{
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || pt->active != 0U ||
+	    pt->dma.inventory_sealed != 0U)
+		return -1;
+	if ((reg_pa & 7ULL) != 0ULL || mask == 0ULL || (value & ~mask) != 0ULL)
+		return -1;
+
+	uint32_t cnt = pt->dma.reset_vec_count;
+
+	if (cnt >= GL2_PT_MAX_CPUS)
+		return -1;
+	for (uint32_t i = 0; i < cnt; i++) {
+		if (pt->dma.reset_vecs[i].reg_pa == reg_pa)
+			return -1;
+	}
+	/* Cores can share a page: an exact repeat of the range is accepted. */
+	if (gl2_pt_dma_inventory_add(pt, reg_pa & ~(uint64_t)GL2_PT_PAGE_MASK,
+				     GL2_PT_PAGE_SIZE, GL2_PT_DMA_MMIO_KIND_CPU_RESET,
+				     0U, false) != 0)
+		return -1;
+	pt->dma.reset_vecs[cnt].reg_pa = reg_pa;
+	pt->dma.reset_vecs[cnt].mask = mask;
+	pt->dma.reset_vecs[cnt].value = value;
+	pt->dma.reset_vec_count = cnt + 1U;
 	return 0;
 }
 
