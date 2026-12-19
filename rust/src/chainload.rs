@@ -70,7 +70,70 @@ impl From<gpt::Error<nvme::Error>> for Error {
 type Root<'a> =
     fatfs::Dir<'a, nvme::NVMEStorage, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
 
+fn read_pinned(
+    pin: &[u8],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    use sha2::{Digest, Sha256};
+    if pin.len() != 32 {
+        return Err(Error::InvalidFile);
+    }
+    for name in ["m1n1/boot-ctxr.bin", "m1n1/boot-ctxr.bin.prev"] {
+        match read(name) {
+            Ok(image) if Sha256::digest(&image)[..] == *pin => return Ok(image),
+            // A torn primary can be empty or oversized. Only a digest match can boot.
+            Ok(_) | Err(Error::FileNotFound | Error::InvalidFile | Error::UnexpectedEof) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::InvalidFile)
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::{read_pinned, Error};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn damaged_primary_uses_matching_backup() {
+        let pin = Sha256::digest(b"saved");
+        for primary in [
+            Err(Error::InvalidFile),
+            Err(Error::FileNotFound),
+            Err(Error::UnexpectedEof),
+            Ok(b"corrupt".to_vec()),
+        ] {
+            let mut first = Some(primary);
+            let image = read_pinned(&pin, |name| match name {
+                "m1n1/boot-ctxr.bin" => first.take().unwrap(),
+                "m1n1/boot-ctxr.bin.prev" => Ok(b"saved".to_vec()),
+                _ => panic!("unexpected path"),
+            });
+            assert!(first.is_none());
+            assert_eq!(image.unwrap(), b"saved");
+        }
+    }
+
+    #[test]
+    fn refuse_wrong_digest_or_ambiguous_file() {
+        let pin = Sha256::digest(b"saved");
+        assert!(matches!(
+            read_pinned(&pin, |_| Ok(b"other".to_vec())),
+            Err(Error::InvalidFile)
+        ));
+        assert!(read_pinned(&pin[..31], |_| panic!("invalid pin")).is_err());
+        assert!(matches!(
+            read_pinned(&pin, |_| Err(Error::AmbiguousFile)),
+            Err(Error::AmbiguousFile)
+        ));
+    }
+}
+
 fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
+    read_bounded(root, path, 256 * 1024 * 1024)
+}
+
+fn read_bounded(root: &Root, path: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let (parent, file_name) = path.rsplit_once('/').unwrap_or(("", path));
     let dir = if parent.is_empty() {
         root.clone()
@@ -92,7 +155,7 @@ fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
         return Err(Error::InvalidFile);
     }
     let size = entry.len() as usize;
-    if size == 0 || size > 256 * 1024 * 1024 {
+    if size == 0 || size > limit {
         return Err(Error::InvalidFile);
     }
     let mut file = entry.to_file();
@@ -232,6 +295,21 @@ fn load_image(
             let entry = result?;
             if entry.is_file() && entry.eq_name("aura-proxy") {
                 *marker = true;
+            }
+        }
+    }
+
+    // The writer installs this digest before touching either CTXR name.
+    // A pending publication takes priority over any trial or proxy reread.
+    if path == "m1n1/boot-ctxr.bin" {
+        match read_bounded(&root, "m1n1/ctxr.pin", 32) {
+            Err(Error::FileNotFound) => (),
+            Err(e) => return Err(e),
+            Ok(pin) => {
+                if let Some(buf) = trial {
+                    buf[0] = 0;
+                }
+                return read_pinned(&pin, |name| read_bounded(&root, name, 16 * 1024 * 1024));
             }
         }
     }
