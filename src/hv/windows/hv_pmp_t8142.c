@@ -869,6 +869,41 @@ static bool pmp_resources(u32 *sid, u64 *vm_base)
     return true;
 }
 
+/*
+ * The pool the PMP reads and writes becomes Normal-NC in every alias of EL2's map.
+ * mmu_add_mapping() only invalidates EL1&0 translations, and this runs after hv_init() (E2H=1,
+ * TGE=0): EL2's own entries are invalidated here, and every page is then checked to translate as
+ * Normal-NC (prepare_area() in hv_mtp_t8152.c does the same for the MTP's rings).
+ */
+#define PMP_ATTR_NORMAL_NC     0x44
+#define PMP_ATTR_NORMAL_NC_XS0 0x40 /* the same memory type as FEAT_XS reports it */
+
+static bool pmp_pool_uncached(void)
+{
+    u64 pool = (u64)pmp_pool;
+    dc_civac_range(pmp_pool, PMP_POOL_SZ);
+    sysop("dsb sy");
+    mmu_add_mapping(pool, pool, PMP_POOL_SZ, MAIR_IDX_NORMAL_NC, PERM_RW);
+    mmu_add_mapping(pool | REGION_RWX_EL0, pool, PMP_POOL_SZ, MAIR_IDX_NORMAL_NC, PERM_RW_EL0);
+    mmu_add_mapping(pool | REGION_RW_EL0, pool, PMP_POOL_SZ, MAIR_IDX_NORMAL_NC, PERM_RW_EL0);
+    mmu_add_mapping(pool | REGION_RX_EL1, pool, PMP_POOL_SZ, MAIR_IDX_NORMAL_NC, PERM_RW_EL0);
+    mmu_flush_own_tlb();
+    for (u64 off = 0; off < PMP_POOL_SZ; off += SZ_16K) {
+        int attr = mmu_probe_attr(pool + off);
+        if (attr != PMP_ATTR_NORMAL_NC && attr != PMP_ATTR_NORMAL_NC_XS0) {
+            printf("HV: T8142 PMP: pool page 0x%lx translates with attribute %d, not Normal-NC\n",
+                   pool + off, attr);
+            return false;
+        }
+    }
+    /* Lines a speculative fill brought in through the old cacheable translation go too. */
+    dc_civac_range(pmp_pool, PMP_POOL_SZ);
+    sysop("dsb sy");
+    memset(pmp_pool, 0, PMP_POOL_SZ);
+    sysop("dsb sy");
+    return true;
+}
+
 int hv_pmp_t8142_prepare(void)
 {
     if (chip_id != T8142)
@@ -920,11 +955,8 @@ int hv_pmp_t8142_prepare(void)
         printf("HV: T8142 PMP: out of EL2 memory\n");
         return -1;
     }
-    dc_civac_range(pmp_pool, PMP_POOL_SZ);
-    sysop("dsb sy");
-    mmu_add_mapping((u64)pmp_pool, (u64)pmp_pool, PMP_POOL_SZ, MAIR_IDX_NORMAL_NC, PERM_RW);
-    memset(pmp_pool, 0, PMP_POOL_SZ);
-    sysop("dsb sy");
+    if (!pmp_pool_uncached())
+        return -1;
 
     pmp_stage = PMP_STAGE_DART;
     if (dart_adt_locked(PMP_DART_PATH, 0)) {
@@ -953,6 +985,15 @@ int hv_pmp_t8142_prepare(void)
     }
     pmp_dva_base = vm_base;
     pmp_stage = PMP_STAGE_POOL_MAP;
+    /* The bits the stream's tables walk: 42, or 36 in an inherited two-table stream (J815), where
+     * the ones above are a tag. The pool must not run over their end. */
+    u64 walked = dart_iova_mask(pmp_dart);
+    if ((pmp_dva_base & walked) > walked + 1 - PMP_POOL_SZ) {
+        pmp_dart_bits |= PMP_DART_MAP_FAIL;
+        printf("HV: T8142 PMP: pool at DVA 0x%lx runs over the stream's 0x%lx\n", pmp_dva_base,
+               walked);
+        return -1;
+    }
     if (dart_map(pmp_dart, pmp_dva_base, pmp_pool, PMP_POOL_SZ) < 0 ||
         dart_translate_silent(pmp_dart, pmp_dva_base) != (void *)pmp_pool ||
         dart_translate_silent(pmp_dart, pmp_dva_base + PMP_POOL_SZ - SZ_16K) !=
@@ -961,8 +1002,9 @@ int hv_pmp_t8142_prepare(void)
         printf("HV: T8142 PMP: pool map at DVA 0x%lx failed\n", pmp_dva_base);
         return -1;
     }
-    printf("HV: T8142 PMP: SRAM 0x%lx/0x%lx, SID %u three-table, pool %p at DVA 0x%lx\n",
-           pmp_sram_base, pmp_sram_size, sid, pmp_pool, pmp_dva_base);
+    printf("HV: T8142 PMP: SRAM 0x%lx/0x%lx, SID %u %s-table%s, pool %p at DVA 0x%lx\n",
+           pmp_sram_base, pmp_sram_size, sid, walked > GENMASK(35, 0) ? "three" : "two",
+           (pmp_dart_bits & PMP_DART_LOCKED) ? " (locked)" : "", pmp_pool, pmp_dva_base);
 
     pmp_stage = PMP_STAGE_RTKIT;
     /* Release the CPU, wake RTKit (IOP power INIT), and run the polled v12 boot. */
@@ -973,7 +1015,7 @@ int hv_pmp_t8142_prepare(void)
     u64 deadline = timeout_calculate(3000000);
     bool ep20_started = false;
     u64 ep20_idle_until = 0;
-    u32 rx_cnt = 0;
+    u32 rx_cnt = 0, ep20_rx = 0;
     u32 rx_eps[16];
     u64 rx_msgs[16];
 
@@ -986,10 +1028,14 @@ int hv_pmp_t8142_prepare(void)
                 rx_msgs[rx_cnt] = msg;
             }
             rx_cnt++;
+            if (ep20_started && ep == PMP_ENDPOINT)
+                ep20_rx++;
             pmp_handle_msg(ep, msg);
             if (pmp_iop_ready && pmp_ap_ready && !ep20_started) {
-                pmp_send(RTKIT_EP_MGMT, FIELD_PREP(MGMT_TYPE, MGMT_MSG_START_EP) | BIT(1) |
-                                            FIELD_PREP(GENMASK(39, 32), PMP_ENDPOINT));
+                if (!(pmp_ep_bitmap & BIT(PMP_ENDPOINT)) ||
+                    !pmp_send(RTKIT_EP_MGMT, FIELD_PREP(MGMT_TYPE, MGMT_MSG_START_EP) | BIT(1) |
+                                                 FIELD_PREP(GENMASK(39, 32), PMP_ENDPOINT)))
+                    break;
                 ep20_started = true;
                 ep20_idle_until = timeout_calculate(250000);
             } else if (ep20_started && ep == PMP_ENDPOINT &&
@@ -1006,11 +1052,13 @@ int hv_pmp_t8142_prepare(void)
     }
 
     pmp_boot_rx = rx_cnt;
-    if (!ep20_started || pmp_crashed) {
-        printf("HV: T8142 PMP: RTKit boot failed (rx=%u iop=%d ap=%d epbm=0x%lx crashed=%d "
-               "ctrl=0x%x sts=0x%x)\n",
-               rx_cnt, pmp_iop_ready, pmp_ap_ready, pmp_ep_bitmap, pmp_crashed,
-               read32(pmp_asc_cpu + ASC_CPU_CONTROL), read32(pmp_asc_cpu + ASC_CPU_STATUS));
+    /* A start request says nothing yet: the endpoint has to have answered it. */
+    if (!ep20_started || (!ep20_rx && !pmp_started_seen) || pmp_crashed) {
+        printf("HV: T8142 PMP: RTKit boot failed (rx=%u ep20=%d/%u iop=%d ap=%d epbm=0x%lx "
+               "crashed=%d ctrl=0x%x sts=0x%x)\n",
+               rx_cnt, ep20_started, ep20_rx, pmp_iop_ready, pmp_ap_ready, pmp_ep_bitmap,
+               pmp_crashed, read32(pmp_asc_cpu + ASC_CPU_CONTROL),
+               read32(pmp_asc_cpu + ASC_CPU_STATUS));
         for (u32 i = 0; i < rx_cnt && i < 16; i++)
             printf("HV: T8142 PMP:   rx[%u] ep=0x%02x msg=0x%016lx\n", i, rx_eps[i], rx_msgs[i]);
         /*
