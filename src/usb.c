@@ -929,6 +929,16 @@ static int usb_hpm_fresh_attach_one(char *hpm_path, tps6598x_dev_t *tps, void *u
     (void)unused;
     int idx = hpm_idx(hpm_path);
 
+#ifdef SPTM_VIRT
+    /* MagSafe can share a port-number with USB-C. Only a USB-C controller needs a
+     * fresh attach, but usb_init() saved and masked interrupts on both kinds. */
+    const u32 usb_c = 2; /* ADT port-type, as on the USB-C PHY */
+    u32 type;
+    int node = adt_path_offset(adt, hpm_path);
+    if (node < 0 || ADT_GETPROP(adt, node, "port-type", &type) != sizeof(type) || type != usb_c)
+        return usb_hpm_restore_irqs_one(hpm_path, tps, unused);
+#endif
+
     if (tps6598x_cold_reset(tps) || tps6598x_wait_app(tps, 2000)) {
         printf("usb: %s did not come back from a cold reset\n", hpm_path);
         return 0;
