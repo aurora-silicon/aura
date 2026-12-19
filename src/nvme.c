@@ -1848,6 +1848,24 @@ int nvme_prepare_wake_handoff(void)
         return nvme_shutdown() ? 0 : -1;
     }
 
+    /*
+     * Capture the storage PHY gate state before touching ANS power. On T6050, pmgr_init() can
+     * leave ANS itself powered off after Stage 1's pcie_ans_power_off(), and reading ASC status
+     * on an unpowered ANS aborts at EL2h.
+     */
+    int gate_off = nvme_t8142_storage_gate_off();
+    int ans_powered = pmgr_name_is_powered(0, "ANS");
+    if (ans_powered < 0)
+        ans_powered = pmgr_name_is_powered(0, "ANS2");
+    if (ans_powered == 0) {
+        printf("nvme: wake handoff: ANS power domain is off; powering storage gates on\n");
+        if (pcie_ans_power_on()) {
+            printf("nvme: wake handoff: couldn't power ANS back on\n");
+            return -1;
+        }
+        gate_off = 1;
+    }
+
     asc_dev_t *asc = asc_init("/arm-io/ans");
     if (!asc)
         return -1;
@@ -1862,7 +1880,6 @@ int nvme_prepare_wake_handoff(void)
      * Stopped with its storage power on: a stage handed it on reset for a cold start (the winmu
      * ESP Stage 2's nvme_cold_handoff()). Its firmware isn't resuming a power-off; leave it.
      */
-    int gate_off = nvme_t8142_storage_gate_off();
     if (gate_off != 1) {
         printf("nvme: wake handoff: ANS stopped (CPU status 0x%x), ST0_AUS5 %s; left for a cold "
                "start\n",

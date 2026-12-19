@@ -141,3 +141,15 @@ def test_hv_init_allows_t6050_software_gic_and_gpu_fw():
     hv_init = (REPO / "proxyclient/aura/hv/__init__.py").read_text()
     assert 'self.adt["/chosen"].chip_id not in NV2_CHIPS' in hv_init
     assert "if chosen.chip_id not in (0x8142, 0x6050):" in hv_init
+
+
+def test_nvme_wake_handoff_powers_ans_before_probing_asc():
+    text = (REPO / "src/nvme.c").read_text()
+    fn = text[text.index("int nvme_prepare_wake_handoff(void)"):]
+    fn = fn[:fn.index("\nbool nvme_flush(")]
+    power_check = fn.index('pmgr_name_is_powered(0, "ANS")')
+    power_on = fn.index("pcie_ans_power_on()")
+    asc_probe = fn.index("asc_cpu_running(")
+    gate_capture = fn.index("nvme_t8142_storage_gate_off()")
+    assert gate_capture < power_on < asc_probe
+    assert power_check < power_on < asc_probe
