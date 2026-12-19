@@ -1582,9 +1582,16 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			printf("GL2-PTMon: too many locked reset-vector entry addresses\n");
 			goto fail;
 		}
-		for (int i = 0; i < rv_entries; i++)
-			MARK_MON_RANGE(ALIGN_DOWN(rv_entry[i], GL2_PT_PAGE_SIZE),
-				       GL2_PT_PAGE_SIZE);
+		for (int i = 0; i < rv_entries; i++) {
+			u64 pg = ALIGN_DOWN(rv_entry[i], GL2_PT_PAGE_SIZE);
+
+			/* Marking clamps to RAM; say so instead of skipping silently. */
+			if (pg < pt->boot.ram_base || pg - pt->boot.ram_base >= pt->boot.ram_size)
+				printf("GL2-PTMon: locked reset-vector entry 0x%lx is outside RAM, "
+				       "not owned\n",
+				       (unsigned long)pg);
+			MARK_MON_RANGE(pg, GL2_PT_PAGE_SIZE);
+		}
 
 		/* 5. Out-of-image secondary CPU stacks / spin-table block */
 		u64 smp_blk = 0, smp_blk_sz = 0;
