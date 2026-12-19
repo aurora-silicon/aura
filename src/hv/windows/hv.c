@@ -1039,8 +1039,9 @@ int hv_init(void)
      * that read its ESP (Stage 1 before a host chainload) powered ANS off; start it again and
      * quiesce it for Mu. A failure is reported here and Mu reports its own storage bring-up.
      */
-    if (chip_id == T8142 && nvme_prepare_wake_handoff())
-        printf("HV: T8142: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n");
+    if ((chip_id == T8142 || chip_id == T6050) && nvme_prepare_wake_handoff())
+        printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
+               chip_id);
 
     if (chip_id != T8103)
         pcie_shutdown();
@@ -2039,7 +2040,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 
     memset(guest_adt, 0, adt_cap);
     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
-    if (chip_id == T8142) {
+    if (chip_id == T8142 || chip_id == T6050) {
         struct windows_gpu_fw gpu_fw;
         if (hv_windows_gpu_fw_measure(&gpu_fw) &&
             !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",

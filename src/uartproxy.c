@@ -110,6 +110,8 @@ enum stage1_proxy_result uartproxy_wait_stage1(unsigned int timeout_ms)
          * (usb_cdc_link_start()) refuses while it does. Window boots without that carrier keep
          * the generic gadget. The carrier check exists in DEBUGUSB_PROXY builds only.
          */
+    } else if (usb_cdc_deferred_usb2() && dockchannel_uart_host_seen()) {
+        /* Keep the inherited DockChannel (KIS) carrier on T6050 when a DebugUSB host is seen. */
 #endif
     } else {
         usb_init();
