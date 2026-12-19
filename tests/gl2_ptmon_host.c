@@ -3274,6 +3274,7 @@ static void env_init_regs(struct test_env *env)
 static void test_oneway_register_policies_v16(void)
 {
 	const uint64_t bit_span = 1ULL << 23;  /* SCTLR_EL1.SPAN (clear-only 1->0) */
+	const uint64_t bit_uct = 1ULL << 15;   /* SCTLR_EL1.UCT (clear-only 1->0) */
 	const uint64_t bit_ha = 1ULL << 39;    /* TCR_EL1.HA (immutable from baseline) */
 	const uint64_t bit_hd = 1ULL << 40;    /* TCR_EL1.HD (set-only 0->1, REGS only) */
 	const uint64_t bit_e0pd1 = 1ULL << 56; /* TCR_EL1.E0PD1 (set-only 0->1, FULL & REGS) */
@@ -3292,7 +3293,7 @@ static void test_oneway_register_policies_v16(void)
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
 	       cap == 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
-	       cap == GL2_PT_SCTLR_CLR_ONLY_MASK && cap == bit_span);
+	       cap == GL2_PT_SCTLR_CLR_ONLY_MASK && cap == (bit_span | bit_uct));
 	assert((GL2_PT_TCR_MUTABLE_MASK & GL2_PT_TCR_SET_ONLY_REGS) == 0ULL);
 	assert((GL2_PT_SCTLR_MUTABLE_MASK & GL2_PT_SCTLR_CLR_ONLY_MASK) == 0ULL);
 
@@ -3436,11 +3437,18 @@ static void test_oneway_register_policies_v16(void)
 	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
 	setup_test_vbars(&env, pfn_kroot, false);
 	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
-	base.sctlr_el1 &= ~bit_span;
+	base.sctlr_el1 = (base.sctlr_el1 & ~bit_span) | bit_uct;
 	base.tcr_el1 |= bit_e0pd1;
 	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
 	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | bit_span) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~bit_e0pd1, NULL) == GL2_PT_ERR_ACCES);
+
+	/* UCT: 1 -> 0 accepted; once latched, 0 -> 1 refused; SPAN stays latched */
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_uct) == GL2_PT_OK);
+	assert((env.last_sctlr & bit_uct) == 0ULL);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, (base.sctlr_el1 & ~bit_uct) | bit_span) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_uct) == GL2_PT_OK);
 	env_destroy(&env);
 
 	/* --- Part 3: REGS mode (HD 0->1 allowed one-way in addition to SPAN & E0PD1) --- */
@@ -3452,7 +3460,7 @@ static void test_oneway_register_policies_v16(void)
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
 	       cap == 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
-	       cap == bit_span);
+	       cap == (bit_span | bit_uct));
 
 	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
 	base.sctlr_el1 |= bit_span;

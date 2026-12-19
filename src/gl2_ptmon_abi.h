@@ -473,6 +473,7 @@
  *                      MSCEn[59] | EnTP2[60] | TIDCP[63]
  *   SCTLR_EL1 set-only: none (0)
  *   SCTLR_EL1 clr-only: SPAN[23] (1->0 enables automatic PAN on exception entry)
+ *                       UCT[15] (1->0 traps EL0 reads of CTR_EL0)
  *   HCR_EL2 guest    : MUST_SET = VM[0] | SWIO[1] | TIDCP[20] | E2H[34]
  *                      MUST_CLR = TGE[27]
  *                      (TACR[21] cleared on purpose for guests on this hardware;
@@ -486,7 +487,7 @@
 #define GL2_PT_TCR_CLR_ONLY_MASK	_GL2_PT_ULL(0x0000000000000000)
 #define GL2_PT_SCTLR_MUTABLE_MASK	_GL2_PT_ULL(0x980417D8C8002000)
 #define GL2_PT_SCTLR_SET_ONLY_MASK	_GL2_PT_ULL(0x0000000000000000)
-#define GL2_PT_SCTLR_CLR_ONLY_MASK	_GL2_PT_ULL(0x0000000000800000) /* SPAN[23] */
+#define GL2_PT_SCTLR_CLR_ONLY_MASK	_GL2_PT_ULL(0x0000000000808000) /* UCT[15] | SPAN[23] */
 #define GL2_PT_HCR_GUEST_MUST_SET	_GL2_PT_ULL(0x0000000400100003)
 #define GL2_PT_HCR_GUEST_MUST_CLR	_GL2_PT_ULL(0x0000000008000000)
 

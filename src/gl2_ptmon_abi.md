@@ -169,7 +169,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
 | `0x0100` | `VERSION` | `0..0` | `x0 = 0x0001000E`, `x1 = features` | Sets `REGS_MODE`, `DIAG`, `CRASH_REC`, `READY`, `REG_OPS`, `ARM_GXF`, `STAGE2`, `CPU_LIFECYCLE`, `HCRX`, `ALT_GRANULES`, `AT_EXEC`, `MON_TTBR0`, `GUEST_VBAR` (PT/scanner/DMA bits clear) | All supported feature bits including `EXEC_APPROVE`, `DMA_DART` (bit 22), `DMA_SART` (bit 23), `PATCH_EXEC` (bit 24), `ADOPT_DIAG` (bit 25), and `GUEST_VBAR` (bit 26) (`REGS_MODE = 0`) |
-| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..31)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 11264`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `DMA_INV_RO_OFF (28) = 0xC000`, `DMA_INV_RO_SIZE (29) = 3088`, `DMA_LEAF_RO_OFF (30) = 0xD000`, `DMA_LEAF_RO_SIZE (31) = 2064`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23) = 0`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 256` (64 per DART; coalesced range records), `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 11264`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `DMA_INV_RO_OFF (28) = 0xC000`, `DMA_INV_RO_SIZE (29) = 3088`, `DMA_LEAF_RO_OFF (30) = 0xD000`, `DMA_LEAF_RO_SIZE (31) = 2064`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23)`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 256` (64 per DART; coalesced range records), `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = SPAN` |
+| `0x0101` | `GET_CAPS` | `x1 = cap_id (0..31)` | `x0 = 0`, `x1 = val` | `CAP_MODE = 1`, `FT_PA/SIZE = 0`, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 11264`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `DMA_INV_RO_OFF (28) = 0xC000`, `DMA_INV_RO_SIZE (29) = 3088`, `DMA_LEAF_RO_OFF (30) = 0xD000`, `DMA_LEAF_RO_SIZE (31) = 2064`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23) = 0`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 256` (64 per DART; coalesced range records), `TCR_SET_ONLY = HD\|E0PD1`, `SCTLR_CLR_ONLY = UCT\|SPAN`, masks & RAM bounds | `CAP_MODE = 2`, `FT_PA/SIZE` populated, `DIAG_RO_OFF = 0x4000`, `DIAG_RO_SIZE = 11264`, `CRASH_RO_OFF = 0x8000`, `CRASH_RO_SIZE = 128`, `DMA_INV_RO_OFF (28) = 0xC000`, `DMA_INV_RO_SIZE (29) = 3088`, `DMA_LEAF_RO_OFF (30) = 0xD000`, `DMA_LEAF_RO_SIZE (31) = 2064`, `MAX_DMA_MMIO (22) = 128`, `DMA_MMIO_COUNT (23)`, `MAX_DMA_TTBR_PINS (24) = 256`, `MAX_PATCH_WORDS (25) = 64`, `GUEST_VBAR_SLOTS (26) = 4`, `MAX_DMA_TLBI_PINS (27) = 256` (64 per DART; coalesced range records), `TCR_SET_ONLY = E0PD1` (`HD` refused), `SCTLR_CLR_ONLY = UCT\|SPAN` |
 | `0x0102` | `SET_LAYOUT` | `x1 = layout_flags` (`user_lvl[1:0] \| kern_lvl[3:2] \| ASID_IN_TTBR1[4]`) | `x0 = 0`, `x1 = 0` | Latches layout, `monitor_va_base`, `SPRR_PERM_EL1`; sets `active = 1` (no `ADOPT`) | Latches layout + `SPRR_PERM_EL1`; awaits `ADOPT` |
 | `0x0103` | `ADOPT` | `x1 = root_pa`, `x2 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | One-shot activation walk, monitor-window freeze, and initial kernel-text scan + promotion (`ORDINARY -> KERNEL_EXEC`) |
 | `0x0104` | `RETYPE` | `x1 = pa`, `x2 = type`, `x3 = lvl`, `x4 = flags` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Frame type transitions + TLBI |
@@ -182,7 +182,7 @@ per-op counter in `RO_VIEW + 0x4000`; every negative return (except
 | `0x010B` | `PARK` | `0..0` | `x0 = -95` (`REGS`) / `0` (`FULL`) | **Returns `GL2_PT_ERR_OPNOTSUPP (-95)`** | Secondary-CPU barrier during `ADOPT` |
 | `0x010C` | `ARM_CPU` | `x1 = arm_flags` (`0` = initial, `BIT(0)` = rearm) | `x0 = 0`, `x1 = 0` | Verifies VHE + SPRR EL1/EL0 locks + `SPRR_PERM_EL0` kernel slots zero + `TCR` invariants + `ASID != mon_asid` + canonical 2 KiB-aligned upper-half `VBAR_EL1`; captures `kernel_root_pa`, `host_vbar_el1`, & baseline (no `TTBR0` pin); arms GXF bit 3 | Same, plus verifies `TTBR1 == adopted kernel_root_pa`, verifies & pins `VBAR_EL1` as `KERNEL_EXEC`, and pins active `TTBR0` root |
 | `0x010D` | `SET_TCR` | `x1 = tcr_el1` | `x0 = 0`, `x1 = 0` | Structural check: mutable `T0SZ[5:0] \| EPD0[7] \| TG0[15:14]` + one-way `0->1` `HD[40] \| E0PD1[56]` (latched per CPU, never cleared); `TG0 != 11`; `T0SZ` in `16..48` | Same, except `HD[40]` is **refused** (`E0PD1[56]` only), plus `TG0`/`T0SZ` must match active pinned user root when `EPD0 == 0` |
-| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Mutable `GL2_PT_SCTLR_MUTABLE_MASK` (`0x980417D8C8002000`) + one-way `1->0` `SPAN[23]` (latched per CPU, never reverted to `1`) | Identical |
+| `0x010E` | `SET_SCTLR` | `x1 = sctlr_el1` | `x0 = 0`, `x1 = 0` | Mutable `GL2_PT_SCTLR_MUTABLE_MASK` (`0x980417D8C8002000`) + one-way `1->0` `UCT[15]` and `SPAN[23]` (latched per CPU, never reverted to `1`) | Identical |
 | `0x010F` | `SET_MAIR` | `x1 = mair_el1` | `x0 = 0`, `x1 = 0` | Must equal `host_mair_el1` baseline | Identical |
 | `0x0110` | `SET_HCR` | `x1 = hcr_el2` | `x0 = 0`, `x1 = 0` | Exact `host_hcr_el2` (restores `host_vbar_el1` if guest VBAR active), or guest class (`E2H\|VM\|SWIO\|TIDCP` set, `TGE` clear) with `active_s2_root_pa != 0` (installs slot-0 guest `VBAR_EL1` if registered) | Same, plus fails closed (`-EACCES`) on guest class if slot-0 guest `VBAR_EL1` was not registered before arming |
 | `0x0111` | `SET_STAGE2` | `x1 = s2_root_pa` (`0` = clear), `x2 = vttbr_meta`, `x3 = vtcr_el2` | `x0 = 0`, `x1 = 0` | Validates `vttbr_meta` and `vtcr_el2` (`TG0=16K, DS=0, SL2=0, PS<=48b`, concatenated `N` in `{1,2,4,8,16}`); accepts **any** `N * 16 KiB`-aligned `s2_root_pa` | Same, plus pins all `N` contiguous typed `S2_PT` root pages matching `VTCR.SL0` |
@@ -1182,11 +1182,12 @@ baseline captured when the boot CPU runs `GL2_PT_OP_ARM_CPU`. For one-way bits:
 All other bits (`TG1`, `T1SZ`, `A1`, `EPD1`, `IRGN*`/`ORGN*`/`SH*`, `IPS`,
 `AS`, `TBI*`, `HA`, `HPD*`, `DS`, etc.) are **immutable** after arming.
 
-### 5.2 `SCTLR_EL1` (`MUTABLE = 0x980417D8C8002000`, `SET_ONLY = 0`, `CLR_ONLY = 0x0000000000800000`)
+### 5.2 `SCTLR_EL1` (`MUTABLE = 0x980417D8C8002000`, `SET_ONLY = 0`, `CLR_ONLY = 0x0000000000808000`)
 
 | Bits | Field | Policy | Why allowed on a VHE host |
 | --- | --- | --- | --- |
 | `[13]` | `EnDB` | Mutable | Per-task Pointer Authentication (data key B) |
+| `[15]` | `UCT` | **Clear-only (`1 -> 0`)** | CPU feature and erratum handling (`cpu_enable_trap_ctr_access()`): clearing `UCT` traps EL0 reads of `CTR_EL0` so the kernel can return one value on machines whose core types report different cache types (only removes an EL0 privilege; never reverted to `1`). |
 | `[23]` | `SPAN` | **Clear-only (`1 -> 0`)** | Late enable (`cpu_enable_pan()`): clearing `SPAN` enables automatic `PSTATE.PAN = 1` on exception entry to EL2 (strictly strengthens kernel privilege separation; never reverted to `1`). |
 | `[27]` | `EnDA` | Mutable | Per-task Pointer Authentication (data key A) |
 | `[30]` | `EnIB` | Mutable | Per-task Pointer Authentication (instruction key B) |
@@ -1590,7 +1591,7 @@ satisfy:
 * **Returns:** `x0 = 0` or negative error, `x1 = 0`
 * **Preconditions:** `active`, `cpu->armed == 1`.
 * **Semantics:** Enforces `sctlr_mutable_mask`, `sctlr_set_only_mask`,
-  `sctlr_clr_only_mask` (`SPAN` `1 -> 0`), and per-CPU latched one-way state
+  `sctlr_clr_only_mask` (`UCT`, `SPAN` `1 -> 0`), and per-CPU latched one-way state
   (§5.2). Writes `SCTLR_EL1` + `isb` and latches any newly transitioned one-way
   bits on this CPU.
 
