@@ -10375,6 +10375,28 @@ static void test_dma_fdt_ranges_leaf_and_adopt_gating(void)
 		};
 		assert(fdt_setprop(fdt, isp, "apple,dapf-ranges", idapf, sizeof(idapf)) == 0);
 
+		/*
+		 * A PMP coprocessor behind the mediated DART: its plain window is
+		 * allowlisted, the one over the mediated DART is left out, and a
+		 * disabled or unmediated one adds nothing.
+		 */
+		int pmp = fdt_add_subnode(fdt, 0, "coprocessor@2a0000000");
+		assert(fdt_setprop_string(fdt, pmp, "compatible", "apple,pmp") == 0);
+		assert(fdt_setprop(fdt, pmp, "iommus", aiom, sizeof(aiom)) == 0);
+		fdt64_t preg2[4] = {
+			cpu_to_fdt64(0x2a0000000ULL), cpu_to_fdt64(0x4000ULL),
+			cpu_to_fdt64(pa_dart), cpu_to_fdt64(0x4000ULL),
+		};
+		assert(fdt_setprop(fdt, pmp, "reg", preg2, sizeof(preg2)) == 0);
+		int pmp_off = fdt_add_subnode(fdt, 0, "coprocessor@2a1000000");
+		assert(fdt_setprop_string(fdt, pmp_off, "compatible", "apple,pmp") == 0);
+		assert(fdt_setprop_string(fdt, pmp_off, "status", "disabled") == 0);
+		assert(fdt_setprop(fdt, pmp_off, "iommus", aiom, sizeof(aiom)) == 0);
+		test_dma_fdt_add_reg64(fdt, pmp_off, 0x2a1000000ULL, 0x4000ULL);
+		int pmp_un = fdt_add_subnode(fdt, 0, "coprocessor@2a2000000");
+		assert(fdt_setprop_string(fdt, pmp_un, "compatible", "apple,pmp") == 0);
+		test_dma_fdt_add_reg64(fdt, pmp_un, 0x2a2000000ULL, 0x4000ULL);
+
 		int resv = fdt_add_subnode(fdt, 0, "reserved-memory");
 		assert(fdt_setprop_u32(fdt, resv, "#address-cells", 2) == 0);
 		assert(fdt_setprop_u32(fdt, resv, "#size-cells", 2) == 0);
@@ -10397,7 +10419,21 @@ static void test_dma_fdt_ranges_leaf_and_adopt_gating(void)
 	assert(gl2_pt_dma_inventory_from_fdt(&env->pt, fdt, r6_defer_usb_probe,
 					     NULL, &total, &unmed) == 0);
 	assert(total == 3U && unmed == 2U);
-	assert(env->pt.dma.leaf_mmio_count == 2U);
+	assert(env->pt.dma.leaf_mmio_count == 3U);
+	{
+		bool saw_pmp = false;
+
+		for (uint32_t i = 0; i < env->pt.dma.leaf_mmio_count; i++) {
+			uint64_t lb = env->pt.dma.leaf_mmio[i].pa_base;
+			uint64_t ls = env->pt.dma.leaf_mmio[i].size;
+
+			assert(!(pa_dart >= lb && pa_dart - lb < ls));
+			assert(lb != 0x2a1000000ULL && lb != 0x2a2000000ULL);
+			if (lb == 0x2a0000000ULL && ls == GL2_PT_PAGE_SIZE)
+				saw_pmp = true;
+		}
+		assert(saw_pmp);
+	}
 
 	/* Verify DEFER_USB recorded tunable and pd_psreg */
 	bool saw_usb = false, saw_med = false;

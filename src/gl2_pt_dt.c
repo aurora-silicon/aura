@@ -1638,6 +1638,31 @@ static bool gl2_dt_node_targets_mediated_dart(const struct gl2_pt_state *pt,
 
 #define GL2_DT_ISP_DAPF_CTRL_MMIO	0x31U
 
+static bool gl2_dt_node_enabled(const void *fdt, int node);
+
+/* Whether leaf_mmio[] may hold [@pa, @pa + @size): not monitor memory, not a mediated window. */
+static bool gl2_dt_leaf_mmio_addable(const struct gl2_pt_state *pt, uint64_t pa,
+				     uint64_t size)
+{
+	uint32_t mcnt = pt->dma.mmio_count;
+
+	if (gl2_dt_ranges_overlap(pa, size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
+	    gl2_dt_ranges_overlap(pa, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
+	    gl2_dt_ranges_overlap(pa, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size))
+		return false;
+	if (mcnt > GL2_PT_MAX_DMA_MMIO)
+		mcnt = GL2_PT_MAX_DMA_MMIO;
+	for (uint32_t i = 0; i < mcnt; i++) {
+		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if ((!(r->state & GL2_DMA_MMIO_S_UNMEDIATED) ||
+		     (r->state & GL2_DMA_MMIO_S_DEFER_USB)) &&
+		    gl2_dt_ranges_overlap(pa, size, r->pa_base, r->size))
+			return false;
+	}
+	return true;
+}
+
 static int gl2_dt_collect_leaf_mmio(struct gl2_pt_state *pt, const void *fdt)
 {
 	int node = -1;
@@ -1693,7 +1718,38 @@ static int gl2_dt_collect_leaf_mmio(struct gl2_pt_state *pt, const void *fdt)
 			}
 		}
 
-		/* 2. apple,dapf-ranges on mediated DARTs or their consumer devices */
+		/*
+		 * 2. Register windows of a power-management coprocessor behind a
+		 * mediated DART. Its firmware reaches the blocks it manages by
+		 * DMA, and the device tree lists them as the node's own windows.
+		 * A window the monitor protects is left out, so mapping it stays
+		 * refused, instead of failing the inventory.
+		 */
+		if (fdt_node_check_compatible(fdt, node, "apple,pmp") == 0 &&
+		    gl2_dt_node_enabled(fdt, node) &&
+		    gl2_dt_node_targets_mediated_dart(pt, fdt, node)) {
+			uint64_t pa = 0ULL, sz = 0ULL;
+
+			for (int idx = 0; gl2_dt_read_reg_idx(fdt, node, idx, &pa, &sz); idx++) {
+				if (sz == 0ULL)
+					continue;
+				if (pa > UINT64_MAX - (sz - 1ULL))
+					return -1;
+				uint64_t end = pa + (sz - 1ULL);
+
+				if (end > UINT64_MAX - GL2_PT_PAGE_SIZE)
+					return -1;
+				uint64_t pstart = pa & ~GL2_PT_PAGE_MASK;
+				uint64_t pend = (end & ~GL2_PT_PAGE_MASK) + GL2_PT_PAGE_SIZE;
+
+				if (!gl2_dt_leaf_mmio_addable(pt, pstart, pend - pstart))
+					continue;
+				if (gl2_pt_dma_leaf_mmio_add(pt, pstart, pend - pstart) != 0)
+					return -1;
+			}
+		}
+
+		/* 3. apple,dapf-ranges on mediated DARTs or their consumer devices */
 		int dlen = 0;
 		const fdt32_t *dapf = fdt_getprop(fdt, node, "apple,dapf-ranges", &dlen);
 
