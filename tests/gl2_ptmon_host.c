@@ -10986,6 +10986,12 @@ static void test_usb_fabric_power_words(struct test_env *env, void *fdt, uint64_
 						 va + (10ULL << GL2_PT_PAGE_SHIFT)) == GL2_PT_OK);
 		assert(pt->dma.leaf_mmio_count == 1);
 		for (unsigned int j = 0; j < 2; j++) {
+			const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[j];
+
+			assert(!memcmp(&pt->dma.usb_adopt_ps[r->pd_start], ctx.ps_val,
+				       r->pd_count * sizeof(*ctx.ps_val)));
+		}
+		for (unsigned int j = 0; j < 2; j++) {
 			struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[j];
 
 			assert(!ctx.dart_reads[j] && !ctx.dart_writes[j]);

@@ -3070,7 +3070,6 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 		 * For ordinary lists, mixed PWRGATE/ACTIVE still fails ADOPT.
 		 */
 		bool usb_fabric = is_defer_usb && pt->dma.usb_pd[i].firmware;
-		uint32_t usb_words[GL2_PT_PROBE_MAX_PDS];
 
 		if (is_defer_usb && (!r->pd_count ||
 				     (usb_fabric && r->pd_count > GL2_PT_PROBE_MAX_PDS))) {
@@ -3121,7 +3120,7 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 			if (k < 8U)
 				packed_pd |= ((uint64_t)actual) << (4U * k);
 			if (usb_fabric) {
-				usb_words[k] = pwr;
+				pt->dma.usb_adopt_ps[r->pd_start + k] = pwr;
 				continue;
 			}
 			if (actual == 0U)
@@ -3132,7 +3131,8 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 		enum gl2_usb_power power = GL2_USB_ACTIVE;
 
 		if (usb_fabric && !pd_read_err)
-			power = gl2_pt_usb_power(usb_words, r->pd_count, pt->dma.usb_pd[i], NULL);
+			power = gl2_pt_usb_power(&pt->dma.usb_adopt_ps[r->pd_start],
+						 r->pd_count, pt->dma.usb_pd[i], NULL);
 		if (pd_read_err || any_nonactive || power == GL2_USB_UNSAFE) {
 			if (is_defer_usb) {
 				r->state = (uint16_t)((r->state & ~GL2_DMA_MMIO_S_DEFER_USB) |

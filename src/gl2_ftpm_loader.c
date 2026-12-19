@@ -818,6 +818,8 @@ static const char *gl2_pt_dma_reason_name(uint8_t reason)
 
 struct gl2_pt_probe_log_entry {
 	u64 pa_base;
+	u32 usb_words[GL2_PT_PROBE_MAX_PDS];
+	bool usb_fabric;
 	u8 pre_ps[GL2_PT_PROBE_MAX_PDS];
 	u8 n_pds;
 	bool did_power;
@@ -990,6 +992,19 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 			       "deferred-usb" : gl2_pt_dma_reason_name(r->reason),
 		       (unsigned int)r->reason,
 		       (unsigned int)r->tun_count, (unsigned int)pflags, ps_buf);
+	}
+	/* Print after the inventory so the samples stay together in the
+	 * circular Stage 2 console log. Never delay an active probe to log.
+	 */
+	for (size_t k = 0; plog && k < plog->count; k++) {
+		const struct gl2_pt_probe_log_entry *pe = &plog->entries[k];
+
+		if (!pe->usb_fabric)
+			continue;
+		printf("GL2-PTMon: DART 0x%09lx install PMGR", (unsigned long)pe->pa_base);
+		for (u8 n = 0; n < pe->n_pds; n++)
+			printf(" %08x", pe->usb_words[n]);
+		printf("\n");
 	}
 	__atomic_store_n(&view->magic, GL2_PT_DMA_INV_MAGIC, __ATOMIC_RELEASE);
 }
@@ -1401,6 +1416,9 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		pe->n_pds = (u8)n_pds;
 		pe->did_power = need_power;
 		memcpy(pe->pre_ps, pre_ps, sizeof(pre_ps));
+		pe->usb_fabric = usb_fabric;
+		if (usb_fabric)
+			memcpy(pe->usb_words, words, n_pds * sizeof(*words));
 	} else if (usb_fabric) {
 		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 	}

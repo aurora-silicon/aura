@@ -640,6 +640,8 @@ struct gl2_pt_dma_state {
 	struct gl2_pt_dma_leaf_mmio leaf_mmio[GL2_PT_MAX_DMA_LEAF_MMIO];
 	struct gl2_pt_dma_defer_leaf defer_leaf_mmio[GL2_PT_MAX_DMA_DEFER_LEAF];
 	uint64_t pd_psregs[GL2_PT_MAX_DMA_PD_REGS];
+	/* Monitor-private ADOPT samples in the same order as pd_psregs. */
+	uint32_t usb_adopt_ps[GL2_PT_MAX_DMA_PD_REGS];
 	/* Nonzero only for a single USB domain under firmware-owned parents. */
 	struct gl2_usb_pd usb_pd[GL2_PT_MAX_DMA_MMIO];
 	/* First bank index + 1 for each USB fabric controller, zero otherwise. */

@@ -2130,6 +2130,12 @@ satisfy:
   return invalid data. There is no independent fabric liveness signal
   available to GL2, and a test read would itself be an unsafe access.
 
+  The Stage 2 console log prints the full install words for each bank
+  in dependency order. GL2 retains the corresponding `ADOPT` samples in
+  private state. The inventory exposes only the install ACTUAL minimum
+  and maximum, the word count and the handoff flags. GL2 has no console
+  or inventory field for the full samples.
+
   At install, idle and gated banks carry `DEFER_USB | UNMEDIATED` with
   reason zero (pending handoff). Only a live translation gets `live-usb`.
   `PROBED` records a successful unlocked probe. A gated bank at `ADOPT`
