@@ -892,6 +892,22 @@ static const struct pmgr_device *pmgr_find_device_by_name(const char *name)
     return fallback;
 }
 
+int pmgr_name_is_powered(int die, const char *name)
+{
+    if (!pmgr_initialized || !name)
+        return -1;
+
+    const struct pmgr_device *dev = pmgr_find_device_by_name(name);
+    if (!dev)
+        return -1;
+
+    uintptr_t addr = pmgr_device_get_addr(die, dev);
+    if (!addr)
+        return -1;
+
+    return FIELD_GET(PMGR_PS_ACTUAL, read32(addr)) == PMGR_PS_ACTIVE ? 1 : 0;
+}
+
 int pmgr_reset(int die, const char *name)
 {
     const struct pmgr_device *dev = pmgr_find_device_by_name(name);
