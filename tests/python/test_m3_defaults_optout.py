@@ -120,6 +120,12 @@ enum secboot_verdict { SECBOOT_MEASURED = 6 };
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v) {}
 static int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 static u8 *secboot_payload_next(u8 *p) { return p; }
+static enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{
+    (void)src;
+    (void)len;
+    return SECBOOT_MEASURED;
+}
 static void secboot_note_chosen(const char *line) {}
 
 /* heapblock: one bump allocator */
@@ -311,6 +317,8 @@ typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
 static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
 static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
+static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
+static void boot_storage_clear_esp_log(void) {}
 /* A stage 1 configured with its target (stage1_config.c), or not (NULL) */
 static const char *stage1_target;
 static __attribute__((unused)) const char *stage1_config_target(void) { return stage1_target; }

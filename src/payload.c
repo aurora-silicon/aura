@@ -71,6 +71,10 @@ static char expect_compatible[256];
 static struct kernel_header *kernel = NULL;
 static void *fdt = NULL;
 static int fdt_rank;
+static enum secboot_verdict fdt_verdict = SECBOOT_MEASURED;
+static enum secboot_verdict kernel_verdict = SECBOOT_MEASURED;
+static enum secboot_verdict stream_verdict = SECBOOT_MEASURED;
+static unsigned int decompress_depth = 0;
 static char *boot_spec = NULL;
 #endif
 static char *chainload_spec = NULL;
@@ -103,14 +107,28 @@ static size_t payload_record(const u8 *p, const u8 *tag, size_t tag_len)
 }
 
 #ifndef STAGE1
-static void finalize_uncompression(void *dest, size_t dest_len)
+static enum secboot_verdict payload_source_verdict(const void *p, size_t len)
+{
+    if (decompress_depth)
+        return stream_verdict;
+    return secboot_payload_verdict(p, len);
+}
+
+static void finalize_uncompression(void *dest, size_t dest_len, enum secboot_verdict verdict)
 {
     // Actually reserve the space. malloc is safe after this, but...
     assert(dest == heapblock_alloc_aligned(dest_len, KERNEL_ALIGN));
 
+    enum secboot_verdict prev_verdict = stream_verdict;
+    stream_verdict = verdict;
+    decompress_depth++;
+
     void *end = ((u8 *)dest) + dest_len;
     void *next = load_one_payload(dest, dest_len);
     assert(!next || next >= dest);
+
+    decompress_depth--;
+    stream_verdict = prev_verdict;
 
     // If the payload needs padding, we need to reserve more, so it better have not used
     // malloc either.
@@ -149,7 +167,7 @@ static void *decompress_gz(void *p, size_t size)
 
     printf("%d bytes uncompressed to %d bytes\n", source_len, dest_len);
 
-    finalize_uncompression(dest, dest_len);
+    finalize_uncompression(dest, dest_len, payload_source_verdict(p, source_len));
 
     return ((u8 *)p) + source_len;
 }
@@ -177,7 +195,7 @@ static void *decompress_xz(void *p, size_t size)
 
     printf("%d bytes uncompressed to %d bytes\n", source_len, dest_len);
 
-    finalize_uncompression(dest, dest_len);
+    finalize_uncompression(dest, dest_len, payload_source_verdict(p, source_len));
 
     return ((u8 *)p) + source_len;
 }
@@ -210,6 +228,7 @@ static void *load_fdt(void *p, size_t size)
             printf("Found a devicetree for %s at %p\n", expect_compatible, p);
             fdt = p;
             fdt_rank = rank;
+            fdt_verdict = payload_source_verdict(p, fdt_totalsize(p));
         }
     }
     return ((u8 *)p) + fdt_totalsize(p);
@@ -223,6 +242,9 @@ static void *load_cpio(void *p, size_t size)
         return NULL;
     }
 
+#ifdef ESP_STAGE2
+    secboot_measure("initramfs", p, size, payload_source_verdict(p, size));
+#endif
     kboot_set_initrd(p, size);
     return ((u8 *)p) + size;
 }
@@ -249,6 +271,7 @@ static void *load_kernel(void *p, size_t size)
 
     kernel = hdr;
     kernel_payload_size = size ? size : kernel->image_size;
+    kernel_verdict = payload_source_verdict(p, kernel_payload_size);
 
     // If this is an in-line kernel, it's probably not aligned, so we need to make a copy
     if (((u64)kernel) & (KERNEL_ALIGN - 1)) {
@@ -855,10 +878,14 @@ int payload_run(void)
             printf("SMP: refusing payload handoff with missing CPUs\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("after_smp_start_secondaries");
         if (mitigations_perform()) {
             printf("Mitigations: refusing payload handoff with incomplete CPU initialization\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("after_mitigations");
         if (enable_tso) {
             kboot_delete_chosen("apple,tso");
             do_enable_tso();
@@ -887,8 +914,8 @@ int payload_run(void)
         if (config_lost)
             kboot_set_config_lost();
         if (!boot_spec) {
-            secboot_measure("dtb", fdt, fdt_totalsize(fdt), SECBOOT_MEASURED);
-            secboot_measure("kernel", kernel, kernel_payload_size, SECBOOT_MEASURED);
+            secboot_measure("dtb", fdt, fdt_totalsize(fdt), fdt_verdict);
+            secboot_measure("kernel", kernel, kernel_payload_size, kernel_verdict);
         }
 #ifdef SPTM_VIRT
         /*
@@ -907,6 +934,8 @@ int payload_run(void)
             printf("Failed to prepare FDT!\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("before_kernel_jump");
 
         if (kboot_boot(kernel))
             goto boot_failed;
@@ -919,6 +948,8 @@ int payload_run(void)
             kboot_set_initrd(NULL, 0);
         if (nvme_keep_running_for_linux) {
             nvme_keep_running_for_linux = false;
+            boot_storage_log_checkpoint("payload_boot_failed");
+            boot_storage_clear_esp_log();
             nvme_shutdown();
         }
         return -1;

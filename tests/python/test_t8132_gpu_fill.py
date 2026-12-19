@@ -144,8 +144,23 @@ static void tree(const char *board)
     memset(blob, 0, sizeof(blob));
     assert(!fdt_create_empty_tree(dt, sizeof(blob)));
     assert(!fdt_setprop_string(dt, 0, "compatible", board));
+    int mbox = fdt_add_subnode(dt, 0, "mailbox");
+    assert(mbox >= 0 && !fdt_setprop_u32(dt, mbox, "phandle", 1));
+    fdt32_t dt_irqs[12] = {
+        cpu_to_fdt32(0), cpu_to_fdt32(993), cpu_to_fdt32(4),
+        cpu_to_fdt32(0), cpu_to_fdt32(994), cpu_to_fdt32(4),
+        cpu_to_fdt32(0), cpu_to_fdt32(995), cpu_to_fdt32(4),
+        cpu_to_fdt32(0), cpu_to_fdt32(996), cpu_to_fdt32(4),
+    };
+    assert(!fdt_setprop(dt, mbox, "interrupts", dt_irqs, sizeof(dt_irqs)));
     int gpu = fdt_add_subnode(dt, 0, "gpu");
     assert(gpu >= 0 && !fdt_setprop_string(dt, gpu, "compatible", "apple,agx-t8132"));
+    fdt64_t dt_reg[4];
+    fdt64_st(&dt_reg[0], 0x302600000ULL); fdt64_st(&dt_reg[1], 0x4000ULL);
+    fdt64_st(&dt_reg[2], 0x300000000ULL); fdt64_st(&dt_reg[3], 0x4000000ULL);
+    assert(!fdt_setprop(dt, gpu, "reg", dt_reg, sizeof(dt_reg)));
+    assert(!fdt_setprop(dt, gpu, "reg-names", "asc\0sgx\0", 8));
+    assert(!fdt_setprop_u32(dt, gpu, "mboxes", 1));
     int aliases = fdt_add_subnode(dt, 0, "aliases");
     assert(aliases >= 0 && !fdt_setprop_string(dt, aliases, "gpu", "/gpu"));
     int fb = fdt_add_subnode(dt, 0, "framebuffer");

@@ -45,6 +45,10 @@
 #include "sart.h"
 #include "secboot.h"
 #include "sep.h"
+#ifdef ESP_STAGE2
+#include "sep_csr.h"
+#include "sep_xarm.h"
+#endif
 #include "sio.h"
 #include "smp.h"
 #include "tunables.h"
@@ -90,6 +94,7 @@ static void *dt = NULL;
 static int dt_bufsize = 0;
 static bool dt_ready;
 static bool dt_retained_live_dcp;
+static bool dt_retained_live_ans; /* the tree says ANS stays running for Linux to adopt */
 static void *initrd_start = NULL;
 static size_t initrd_size = 0;
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
@@ -4398,7 +4403,10 @@ static int dt_copy_pciec_tunables(const char *adt_path, const char *dt_alias)
 err:
     for (size_t i = 0; i < sizeof(pciec_tunables) / sizeof(*pciec_tunables); ++i)
         fdt_delprop(dt, fdt_node, pciec_tunables[i].fdt_name);
-    fdt_delprop(dt, fdt_port_node, pciec_port_tunable.fdt_name);
+    /* Editing the parent's properties moved its port node: find it again. */
+    fdt_port_node = fdt_first_subnode(dt, fdt_node);
+    if (fdt_port_node >= 0)
+        fdt_delprop(dt, fdt_port_node, pciec_port_tunable.fdt_name);
 
     return -1;
 }
@@ -16122,6 +16130,52 @@ static void dt_set_isp_adt_t8152(void)
         printf("FDT: T8152 ISP: CIL configuration copied from the ADT\n");
 }
 
+#ifdef ESP_STAGE2
+static u64 dt_retained_heap_end;
+
+/*
+ * Reserve heap and SART ranges added when Stage 2 SEP xART reading starts a
+ * post-M4 ANS late (after kboot_prepare_dt()'s initial heap/SART snapshot).
+ */
+static int dt_reserve_late_post_m4_ans(void)
+{
+    u64 late_hi = sep_xarm_nvme_retained_hi();
+    if (!late_hi)
+        return 0;
+
+    u64 ram_start = cur_boot_args.phys_base;
+    u64 ram_end = ram_start + cur_boot_args.mem_size;
+    if (late_hi > ram_end || late_hi > UINT64_MAX - (SZ_16K - 1))
+        bail("FDT: invalid late ANS retained heap extent\n");
+
+    u64 heap_end = ALIGN_UP(late_hi, SZ_16K);
+    if (heap_end > dt_retained_heap_end) {
+        u64 heap_start = ALIGN_DOWN(dt_retained_heap_end, SZ_16K);
+        int heap_rsv = fdt_num_mem_rsv(dt);
+        if (heap_end > ram_end || dt_reserve_retained_span(heap_start, heap_end))
+            bail("FDT: couldn't reserve late ANS retained heap\n");
+        if (heap_rsv >= 0)
+            dt_record_retained_rsv(heap_rsv);
+        dt_retained_heap_end = heap_end;
+        printf("FDT: late ANS retained heap [0x%lx, 0x%lx)\n", heap_start, heap_end);
+    }
+
+    struct sart_entry sart[16];
+    bool ans_off;
+    int sart_cnt = nvme_sart_entries(sart, ARRAY_SIZE(sart), &ans_off);
+    for (int i = 0; i < sart_cnt; i++) {
+        if (sart[i].paddr < ram_start || sart[i].paddr >= ram_end)
+            continue;
+        u64 lim = sart[i].size > ram_end - sart[i].paddr ? ram_end : sart[i].paddr + sart[i].size;
+        u64 start = ALIGN_DOWN(sart[i].paddr, SZ_16K);
+        u64 end = ALIGN_UP(lim, SZ_16K);
+        if (dt_reserve_retained_span(start, end))
+            bail("FDT: couldn't reserve late ANS SART buffer\n");
+    }
+    return 0;
+}
+#endif
+
 static int dt_prepare_t8152(void)
 {
     if (dt_set_speaker_safety())
@@ -16202,6 +16256,11 @@ static int dt_prepare_t8152(void)
      */
     if (dt_setup_sio())
         return -1;
+#ifdef ESP_STAGE2
+    sep_csr_stage2_reserve(dt);
+    if (sep_csr_stage2_finish(dt) || dt_reserve_late_post_m4_ans())
+        return -1;
+#endif
     /*
      * After dt_set_memory() so MTE tag storage has been carved out and /memory carries the
      * resulting RAM bounds. No-map log nodes do not alter /memory.
@@ -16336,6 +16395,7 @@ int kboot_prepare_dt(void *fdt)
     }
 
     dt_retained_live_dcp = false;
+    dt_retained_live_ans = false;
     retained_rsv_count = 0;
 
     if (!ctxr_exec_os_may_start())
@@ -16450,6 +16510,9 @@ int kboot_prepare_dt(void *fdt)
     /* The loader-allocated buffers of a DCP handed on running must lie in what is kept. */
     live_rtkit_lo = image_start;
     live_rtkit_hi = max(live_rtkit_hi, image_end);
+#ifdef ESP_STAGE2
+    dt_retained_heap_end = live_rtkit_hi;
+#endif
     int img_rsv = fdt_num_mem_rsv(dt);
     if (dt_reserve_retained_span(image_start, image_end))
         bail("FDT: couldn't add reservation for aura and inherited high-water\n");
@@ -16638,6 +16701,9 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_sep())
         return -1;
+#ifdef ESP_STAGE2
+    sep_csr_stage2_reserve(dt);
+#endif
     if (dt_set_pmp())
         return -1;
     if (dt_set_pmp_device_dvfs())
@@ -16764,6 +16830,12 @@ int kboot_prepare_dt(void *fdt)
     if (dt_split_sep_reservations())
         bail("FDT: could not split the warm SEP reservation\n");
 
+#ifdef ESP_STAGE2
+    /* Splitting may remove sepfw. Append live SEP buffers only after it finishes. */
+    if (sep_csr_stage2_finish(dt) || dt_reserve_late_post_m4_ans())
+        return -1;
+#endif
+
     /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
     if (j813_n1_prepare(dt))
         bail("FDT: J813 N1 preparation failed\n");
@@ -16786,6 +16858,7 @@ int kboot_prepare_dt(void *fdt)
         return -1;
 
     dt_retained_live_dcp = local_dcp || inherited_dcp;
+    dt_retained_live_ans = nvme_keeping_for_linux();
     dt_ready = true;
     printf("FDT prepared at %p\n", dt);
 
@@ -16929,6 +17002,14 @@ int kboot_boot(void *kernel)
         (display_needs_live_receiver() && !dt_retained_live_dcp)) {
         next_stage.entry = NULL;
         bail("kboot: display handoff changed; prepare the device tree again\n");
+    }
+    /*
+     * A tree that leaves ANS running is only good while nvme_shutdown() will do so. The proxy drops
+     * that request when it refuses a boot, and when it starts or stops NVMe, after the preparation.
+     */
+    if (dt_retained_live_ans && !nvme_keeping_for_linux()) {
+        next_stage.entry = NULL;
+        bail("kboot: ANS handoff changed; prepare the device tree again\n");
     }
 
     int ret = mcc_enable_cache();

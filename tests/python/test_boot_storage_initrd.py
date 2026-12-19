@@ -49,6 +49,19 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
     return 0;
 }
 static void rust_free_image(void *data, size_t size) { (void)data; (void)size; }
+static int rust_dump_esp_log(const char *uuid, const void *data, size_t len)
+{
+    (void)uuid;
+    (void)data;
+    (void)len;
+    return -1;
+}
+static size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    (void)dst;
+    (void)max_len;
+    return 0;
+}
 /* secboot.c: not enforcing, ESP files only measured */
 enum secboot_verdict { SECBOOT_UNSIGNED = 5 };
 static bool secboot_allow_unverified(const char *what) { (void)what; return true; }
