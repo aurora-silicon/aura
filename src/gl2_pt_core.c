@@ -5808,6 +5808,7 @@ int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		pt->host_mair_el1 = cur_regs->mair_el1;
 		pt->host_hcr_el2 = cur_regs->hcr_el2;
 		pt->host_hcrx_el2 = cur_regs->hcrx_el2;
+		pt->host_hacr_el2 = cur_regs->hacr_el2;
 		pt->host_vbar_el1 = cur_regs->vbar_el1;
 		pt->host_sprr_perm_el0 = cur_regs->sprr_perm_el0;
 		pt->host_sprr_umask0 = cur_regs->sprr_umask0;

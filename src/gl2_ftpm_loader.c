@@ -586,6 +586,7 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 	u64 mair = pt->host_mair_el1;
 	u64 hcr = pt->host_hcr_el2;
 	u64 hcrx = pt->host_hcrx_el2;
+	u64 hacr = pt->host_hacr_el2;
 	u64 sctlr = pt->host_sctlr_el1;
 	u64 sprr_el1 = pt->sprr_perm_el1;
 	u64 sprr_el0 = pt->host_sprr_perm_el0;
@@ -601,6 +602,13 @@ void gl2_ptmon_reset_wait_and_enter(int adt_cpu_id, bool is_wake)
 	asm volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr) : "memory");
 	if (((mrs(ID_AA64MMFR1_EL1) >> 40) & 0xFULL) != 0)
 		asm volatile("msr s3_4_c1_c2_2, %0\n\tisb" :: "r"(hcrx) : "memory");
+	/*
+	 * HACR_EL2 cannot be written once this CPU is armed. Carry over what
+	 * the kernel chose on the boot CPU; leave the register alone when it
+	 * already matches, which is every CPU where the kernel left it at reset.
+	 */
+	if (mrs(HACR_EL2) != hacr)
+		asm volatile("msr s3_4_c1_c1_7, %0\n\tisb" :: "r"(hacr) : "memory");
 
 	/* Match Linux init_el2_state architectural reset defaults for VHE EL2 */
 	asm volatile("msr cntvoff_el2, xzr" ::: "memory");

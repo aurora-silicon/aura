@@ -400,6 +400,7 @@ static struct gl2_pt_arm_regs make_valid_host_regs(uint64_t kernel_root_pa, bool
 	r.mair_el1 = 0x000000BB0400FF44ULL;
 	r.hcr_el2 = GL2_HCR_E2H | GL2_HCR_TGE | (1ULL << 31); /* E2H|TGE|RW */
 	r.hcrx_el2 = 0x0000000000000003ULL; /* sample host HCRX baseline */
+	r.hacr_el2 = 1ULL << 56;             /* sample host HACR baseline */
 	r.vbar_el1 = TEST_HOST_VBAR_VA;
 	r.ttbr0_el1 = 0ULL;
 	r.ttbr1_el1 = kernel_root_pa;
@@ -6487,6 +6488,8 @@ static void test_guest_vbar_and_full_stage2(void)
 	assert(gl2_fr_ref_cnt(env.frames[6133]) == hv_ref_before + 1U);
 	assert(env.pt.host_vbar_el1 == TEST_HOST_VBAR_VA);
 	assert(env.pt.cpus[0].host_vbar_el1 == TEST_HOST_VBAR_VA);
+	/* Boot-CPU HACR_EL2 is recorded for the reset path to replay */
+	assert(env.pt.host_hacr_el2 == base.hacr_el2 && base.hacr_el2 == (1ULL << 56));
 
 	/* Post-arming SET_GUEST_VBAR strictly refused */
 	assert(gl2_pt_set_guest_vbar(&env.pt, 0, TEST_GUEST_VBAR_VA, 0, 0) == GL2_PT_ERR_ACCES);

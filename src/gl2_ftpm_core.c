@@ -322,6 +322,7 @@ static inline uint64_t ftpm_sprr_perm_el1(void) { return 0; }
 static inline uint64_t ftpm_sprr_umask0(void) { return 0; }
 static inline uint64_t ftpm_hcr_el2(void) { return 0; }
 static inline uint64_t ftpm_hcrx_el2(void) { return 0; }
+static inline uint64_t ftpm_hacr_el2(void) { return 0; }
 static inline uint64_t ftpm_tcr_el1(void) { return 0; }
 static inline uint64_t ftpm_sctlr_el1(void) { return 0; }
 static inline uint64_t ftpm_mair_el1(void) { return 0; }
@@ -359,6 +360,14 @@ static inline uint64_t ftpm_hcr_el2(void)
 	uint64_t v;
 
 	asm volatile("mrs %0, hcr_el2" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t ftpm_hacr_el2(void)
+{
+	uint64_t v;
+
+	asm volatile("mrs %0, s3_4_c1_c1_7" : "=r"(v));
 	return v;
 }
 
@@ -1785,6 +1794,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				.mair_el1 = ftpm_mair_el1(),
 				.hcr_el2 = ftpm_hcr_el2(),
 				.hcrx_el2 = ftpm_hcrx_el2(),
+				.hacr_el2 = ftpm_hacr_el2(),
 				.vbar_el1 = ftpm_vbar_el1(),
 				.ttbr0_el1 = mon_sw ? caller_ctx[0] : ftpm_ttbr0_el1(),
 				.ttbr1_el1 = mon_sw ? caller_ctx[2] : ftpm_ttbr1_el1(),
