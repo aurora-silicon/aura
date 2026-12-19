@@ -400,6 +400,7 @@ static struct gl2_pt_arm_regs make_valid_host_regs(uint64_t kernel_root_pa, bool
 	r.mair_el1 = 0x000000BB0400FF44ULL;
 	r.hcr_el2 = GL2_HCR_E2H | GL2_HCR_TGE | (1ULL << 31); /* E2H|TGE|RW */
 	r.hcrx_el2 = 0x0000000000000003ULL; /* sample host HCRX baseline */
+	r.hacr_el2 = 1ULL << 56;             /* sample host HACR baseline */
 	r.vbar_el1 = TEST_HOST_VBAR_VA;
 	r.ttbr0_el1 = 0ULL;
 	r.ttbr1_el1 = kernel_root_pa;
@@ -705,7 +706,57 @@ static void test_finding1_frozen_window_and_finding3_parking(void)
 					 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
 					 mon_va) == GL2_PT_ERR_ACCES);
 	assert(env.pt.active == 0 && env.frames[pfn_l0] == 0);
-	pfn_va(&env, pfn_l3_mon)[18] = mk_l3_pte(pfn_pa(8), PTE_SLOT1_GL_RW);
+
+	/*
+	 * PRE_ADOPT_WRITE: after a refused ADOPT the kernel has no writable
+	 * mapping of its tables left; the monitor writes one entry for it.
+	 */
+	assert((feat & GL2_PT_FEAT_PRE_ADOPT_WRITE) != 0);
+	{
+		uint64_t good = mk_l3_pte(pfn_pa(8), PTE_SLOT1_GL_RW);
+		uint64_t bad = pfn_va(&env, pfn_l3_mon)[18];
+		uint64_t n17 = pfn_va(&env, pfn_l3_mon)[17];
+		uint64_t n19 = pfn_va(&env, pfn_l3_mon)[19];
+
+		/* Misaligned table, index past the page, address outside RAM */
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_mon) + 8ULL, 18, good) ==
+		       GL2_PT_ERR_INVAL);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_mon),
+					      GL2_PT_ENTRIES_PER_PAGE, good) == GL2_PT_ERR_INVAL);
+		assert(gl2_pt_pre_adopt_write(&env.pt, GL2_PT_MAX_CPUS, pfn_pa(pfn_l3_mon), 18,
+					      good) == GL2_PT_ERR_INVAL);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, TEST_RAM_BASE - GL2_PT_PAGE_SIZE, 18,
+					      good) == GL2_PT_ERR_FAULT);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, TEST_RAM_BASE + TEST_RAM_SIZE, 18,
+					      good) == GL2_PT_ERR_FAULT);
+		/* Monitor memory: code, state, mailbox, stacks, frame table, monitor tables */
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(0), 0, good) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(8), 0, good) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(20), 0, good) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(28), 0, good) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(6100), 0, good) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(6107), 0, good) == GL2_PT_ERR_ACCES);
+		assert(pfn_va(&env, 0)[0] == 0 && pfn_va(&env, 8)[0] == 0 &&
+		       pfn_va(&env, 20)[0] == 0 && pfn_va(&env, 28)[0] == 0 &&
+		       pfn_va(&env, 6100)[0] == 0 && pfn_va(&env, 6107)[0] == 0);
+		/* A page outside those ranges that is not ordinary is refused by its type */
+		{
+			uint64_t saved = env.frames[pfn_ord];
+
+			env.frames[pfn_ord] = gl2_fr_make(GL2_PT_FRAME_KERNEL_EXEC, 0, 0, false,
+							  0, 0, 0);
+			assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_ord), 0, good) ==
+			       GL2_PT_ERR_ACCES);
+			env.frames[pfn_ord] = saved;
+			assert(pfn_va(&env, pfn_ord)[0] == 0);
+		}
+		/* Nothing above changed the entry; the real write restores it */
+		assert(pfn_va(&env, pfn_l3_mon)[18] == bad);
+		assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_mon), 18, good) ==
+		       GL2_PT_OK);
+		assert(pfn_va(&env, pfn_l3_mon)[18] == good);
+		assert(pfn_va(&env, pfn_l3_mon)[17] == n17 && pfn_va(&env, pfn_l3_mon)[19] == n19);
+	}
 
 	/* Finding 3: Register CPU 0 and CPU 1; activation MUST fail (-EBUSY) while CPU 1 is unparked */
 	gl2_pt_register_cpu(&env.pt, 0);
@@ -730,6 +781,17 @@ static void test_finding1_frozen_window_and_finding3_parking(void)
 	assert(pa.rc == GL2_PT_ERR_AGAIN);
 	assert(env.frames[pfn_l0] == 0);
 
+	/*
+	 * That refusal came after every table was typed and leaves were counted.
+	 * All of it is rolled back, so PRE_ADOPT_WRITE reaches a table of the tree.
+	 */
+	assert(env.frames[pfn_l3_mon] == 0);
+	assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_mon), 200, 0x5a5aULL) ==
+	       GL2_PT_OK);
+	assert(pfn_va(&env, pfn_l3_mon)[200] == 0x5a5aULL);
+	assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_mon), 200, 0) == GL2_PT_OK);
+	assert(pfn_va(&env, pfn_l3_mon)[200] == 0);
+
 	/* Park CPU 1 again, succeed activation -> CPU 1 wakes with GL2_PT_OK */
 	pa.rc = -999;
 	assert(pthread_create(&thr, NULL, park_worker, &pa) == 0);
@@ -748,6 +810,14 @@ static void test_finding1_frozen_window_and_finding3_parking(void)
 					 GL2_PT_ADOPT_KERNEL, mon_va) == GL2_PT_ERR_BUSY);
 	assert(gl2_pt_park(&env.pt, 1) == GL2_PT_ERR_BUSY);
 	assert(gl2_pt_set_layout(&env.pt, 0, TEST_SPRR_EL1) == GL2_PT_ERR_BUSY);
+
+	/* PRE_ADOPT_WRITE is refused once active, for page tables and ordinary pages alike */
+	assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_sib), 0, 0) == GL2_PT_ERR_BUSY);
+	assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_ord), 0, 0x1234ULL) ==
+	       GL2_PT_ERR_BUSY);
+	assert(gl2_pt_pre_adopt_write(&env.pt, 0, pfn_pa(pfn_l3_mon), 18, 0) == GL2_PT_ERR_BUSY);
+	assert(pfn_va(&env, pfn_ord)[0] == 0 &&
+	       pfn_va(&env, pfn_l3_mon)[18] == mk_l3_pte(pfn_pa(8), PTE_SLOT1_GL_RW));
 
 	/* Finding 1b: L3 page mapping monitor window is GL2_FR_FROZEN; no slot in it can be edited */
 	assert(gl2_fr_is_frozen(env.frames[pfn_l3_mon]));
@@ -2911,7 +2981,7 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	/* Version is v1.7 (>= v1.4), and GET_CAPS exposes the updated SCTLR mask */
 	uint64_t feat = 0, sctlr_mask = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010010LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010011LL);
 	assert(gl2_pt_version(&env.pt, 0, &feat) >= 0x00010004LL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_MUTABLE_MASK, &sctlr_mask) == GL2_PT_OK);
 	assert(sctlr_mask == GL2_PT_SCTLR_MUTABLE_MASK);
@@ -3204,6 +3274,7 @@ static void env_init_regs(struct test_env *env)
 static void test_oneway_register_policies_v16(void)
 {
 	const uint64_t bit_span = 1ULL << 23;  /* SCTLR_EL1.SPAN (clear-only 1->0) */
+	const uint64_t bit_uct = 1ULL << 15;   /* SCTLR_EL1.UCT (clear-only 1->0) */
 	const uint64_t bit_ha = 1ULL << 39;    /* TCR_EL1.HA (immutable from baseline) */
 	const uint64_t bit_hd = 1ULL << 40;    /* TCR_EL1.HD (set-only 0->1, REGS only) */
 	const uint64_t bit_e0pd1 = 1ULL << 56; /* TCR_EL1.E0PD1 (set-only 0->1, FULL & REGS) */
@@ -3222,7 +3293,7 @@ static void test_oneway_register_policies_v16(void)
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
 	       cap == 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
-	       cap == GL2_PT_SCTLR_CLR_ONLY_MASK && cap == bit_span);
+	       cap == GL2_PT_SCTLR_CLR_ONLY_MASK && cap == (bit_span | bit_uct));
 	assert((GL2_PT_TCR_MUTABLE_MASK & GL2_PT_TCR_SET_ONLY_REGS) == 0ULL);
 	assert((GL2_PT_SCTLR_MUTABLE_MASK & GL2_PT_SCTLR_CLR_ONLY_MASK) == 0ULL);
 
@@ -3366,11 +3437,18 @@ static void test_oneway_register_policies_v16(void)
 	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
 	setup_test_vbars(&env, pfn_kroot, false);
 	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
-	base.sctlr_el1 &= ~bit_span;
+	base.sctlr_el1 = (base.sctlr_el1 & ~bit_span) | bit_uct;
 	base.tcr_el1 |= bit_e0pd1;
 	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
 	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 | bit_span) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_set_tcr(&env.pt, 0, base.tcr_el1 & ~bit_e0pd1, NULL) == GL2_PT_ERR_ACCES);
+
+	/* UCT: 1 -> 0 accepted; once latched, 0 -> 1 refused; SPAN stays latched */
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_uct) == GL2_PT_OK);
+	assert((env.last_sctlr & bit_uct) == 0ULL);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, (base.sctlr_el1 & ~bit_uct) | bit_span) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_set_sctlr(&env.pt, 0, base.sctlr_el1 & ~bit_uct) == GL2_PT_OK);
 	env_destroy(&env);
 
 	/* --- Part 3: REGS mode (HD 0->1 allowed one-way in addition to SPAN & E0PD1) --- */
@@ -3382,7 +3460,7 @@ static void test_oneway_register_policies_v16(void)
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_SET_ONLY_MASK, &cap) == GL2_PT_OK &&
 	       cap == 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_SCTLR_CLR_ONLY_MASK, &cap) == GL2_PT_OK &&
-	       cap == bit_span);
+	       cap == (bit_span | bit_uct));
 
 	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
 	base.sctlr_el1 |= bit_span;
@@ -3658,7 +3736,7 @@ static void test_crash_record_panic_entry_and_breadcrumbs(void)
 
 	uint64_t feat = 0, cap = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010010LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010011LL);
 	assert((feat & GL2_PT_FEAT_CRASH_REC) != 0ULL);
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_CRASH_RO_OFF, &cap) == GL2_PT_OK &&
 	       cap == GL2_PT_CRASH_RO_OFF && cap == 0x8000ULL);
@@ -3976,7 +4054,7 @@ static void test_stage2_16k_sl0_linux_ipa_modes(void)
 static void test_secondary_reset_diag_v18(void)
 {
 	/* ABI v1.8..v1.11 diag layout preserves all v1.4..v1.10 offsets and appends cpu_reset[32] + adopt_fail. */
-	assert(GL2_PT_ABI_VERSION == 0x00010010ULL);
+	assert(GL2_PT_ABI_VERSION == 0x00010011ULL);
 	assert(sizeof(struct gl2_pt_cpu_reset_diag) == 16U);
 	assert(offsetof(struct gl2_pt_diag_view, cpu_reset) == GL2_PT_DIAG_RESET_OFF);
 	assert(GL2_PT_DIAG_RESET_OFF == 10304U);
@@ -6097,7 +6175,7 @@ static void test_adopt_refusal_diag_and_zero_partial_state(void)
 
 	uint64_t feat = 0;
 
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010010LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010011LL);
 	assert((feat & GL2_PT_FEAT_ADOPT_DIAG) != 0ULL);
 
 	/* Snapshot entire frame table before any ADOPT attempts */
@@ -6369,7 +6447,7 @@ static void test_guest_vbar_and_full_stage2(void)
 
 	/* --- Part 1: Pre-active refusal, version/caps, fail-closed FULL mode without registration --- */
 	env_init_pre_activate(&env);
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010010LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010011LL);
 	assert((feat & (GL2_PT_FEAT_DMA_DART | GL2_PT_FEAT_DMA_SART)) ==
 	       (GL2_PT_FEAT_DMA_DART | GL2_PT_FEAT_DMA_SART));
 	assert(gl2_pt_get_caps(&env.pt, GL2_PT_CAP_MAX_DMA_MMIO, &cap) == GL2_PT_OK &&
@@ -6418,6 +6496,8 @@ static void test_guest_vbar_and_full_stage2(void)
 	assert(gl2_fr_ref_cnt(env.frames[6133]) == hv_ref_before + 1U);
 	assert(env.pt.host_vbar_el1 == TEST_HOST_VBAR_VA);
 	assert(env.pt.cpus[0].host_vbar_el1 == TEST_HOST_VBAR_VA);
+	/* Boot-CPU HACR_EL2 is recorded for the reset path to replay */
+	assert(env.pt.host_hacr_el2 == base.hacr_el2 && base.hacr_el2 == (1ULL << 56));
 
 	/* Post-arming SET_GUEST_VBAR strictly refused */
 	assert(gl2_pt_set_guest_vbar(&env.pt, 0, TEST_GUEST_VBAR_VA, 0, 0) == GL2_PT_ERR_ACCES);
@@ -6656,7 +6736,7 @@ static void test_guest_vbar_and_full_stage2(void)
 
 	/* --- Part 4: REGS mode guest VBAR backward-compat + opt-in registration --- */
 	env_init_regs(&env);
-	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010010LL);
+	assert(gl2_pt_version(&env.pt, 0, &feat) == 0x00010011LL);
 	assert((feat & GL2_PT_FEAT_GUEST_VBAR) != 0ULL);
 	base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
 	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
@@ -13175,6 +13255,6 @@ int main(void)
 	test_dma_nvmmu_tcb_and_shadow_prp();
 	test_dma_gpu_uat();
 	test_dma_nvmmu_and_uat_review_attacks();
-	printf("PASS: GL2 page-table monitor validation core host tests (v1.16)\n");
+	printf("PASS: GL2 page-table monitor validation core host tests (v1.17)\n");
 	return 0;
 }

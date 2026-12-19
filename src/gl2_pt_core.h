@@ -398,6 +398,7 @@ struct gl2_pt_arm_regs {
 	uint64_t mair_el1;
 	uint64_t hcr_el2;
 	uint64_t hcrx_el2;
+	uint64_t hacr_el2;
 	uint64_t vbar_el1;
 	uint64_t ttbr0_el1;
 	uint64_t ttbr1_el1;
@@ -725,6 +726,7 @@ struct gl2_pt_state {
 	uintptr_t phys_map_va_base;/* monitor-owned VA for ram_base (from boot.mon_phys_va_base) */
 	uintptr_t frame_table_va;  /* monitor-owned VA for frame_table (from boot.mon_ft_va_base) */
 	uint64_t sprr_perm_el1;    /* latched hardware-locked SPRR_PERM_EL1 */
+	uint64_t host_hacr_el2;    /* boot-CPU HACR_EL2 at ARM_CPU(0), replayed on reset */
 	uint32_t frozen_path_count;
 	uint32_t hw_has_hcx;       /* 0=unprobed, 1=absent, 2=FEAT_HCX present (cached ID_AA64MMFR1) */
 	struct gl2_pt_frozen_slot frozen_path[GL2_PT_MAX_FROZEN_PATH];
@@ -937,6 +939,8 @@ int64_t gl2_pt_set_panic_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t entry_va, uint64_t panic_arg);
 int64_t gl2_pt_set_guest_vbar(struct gl2_pt_state *pt, uint32_t cpu_id,
 			      uint64_t vbar_va, uint64_t slot, uint64_t flags);
+int64_t gl2_pt_pre_adopt_write(struct gl2_pt_state *pt, uint32_t cpu_id,
+			       uint64_t tbl_pa, uint64_t idx, uint64_t pte);
 int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t target_va, uint64_t insn_or_buf_pa,
 			  uint64_t word_count, uint64_t flags,
