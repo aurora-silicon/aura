@@ -100,7 +100,7 @@ MTP_PROFILES = {
     "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
     "j804-v1": {"chip_id": 0x8152, "model": "Mac18,1", "reserved_base": MTP_RESERVED_BASE,
                 "reserved_size": MTP_RESERVED_SIZE_J804},
-    "j714s-v1": {"chip_id": 0x6050, "model": "Mac17,9", "reserved_base": MTP_RESERVED_BASE},
+    "j714s-v1": {"chip_id": 0x6050, "model": "Mac17,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j613-v1": {"chip_id": 0x8122, "model": "Mac15,12", "reserved_base": MTP_RESERVED_BASE_J516C},

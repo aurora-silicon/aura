@@ -103,5 +103,34 @@ def test_j714s_profile_resolves_board_policies(tmp_path):
     assert plan.mtp == "j714s-v1"
     assert plan.guest_compatibility == "t8142-experimental"
     assert plan.nested_el2 is True
-    assert any(r["name"] == "aura-mtp-handoff" and r["base"] == 0x10020000000
+    assert any(r["name"] == "aura-mtp-handoff" and r["base"] == 0x10100000000
                for r in plan.reserved_memory)
+
+    table = MTP.read_text()
+    table = table[table.index("static const struct mtp_board_profile mtp_boards[]"):]
+    j714s_rows = [r for r in caps_rows(table) if field(r, "name") == '"J714s"']
+    assert len(j714s_rows) == 1
+    assert int(field(j714s_rows[0], "stage_pa").rstrip("ULL"), 16) == \
+        windows.MTP_PROFILES["j714s-v1"]["reserved_base"] == 0x10100000000
+
+    class _Video:
+        base = 0x105d310c000
+        stride = 0x2f40
+        height = 1964
+
+    class _Args:
+        phys_base = 0x10003b64000
+        mem_size = 0x5c6a94000
+        devtree_size = 0xb8000
+        video = _Video()
+
+    class _MemMap:
+        SEPFW = (0x100171c0000, 0x5bc000)
+        TrustCache = (0x100178d4000, 0x74000)
+        preoslog = (0x1001778c000, 0x40000)
+
+    adt = {"/chosen/memory-map": _MemMap()}
+    guard = windows.memory_reservation_preflight(
+        plan, _Args(), adt, 0x1001794c000, 0x10006cec000, 0x10017948000, 0x4000, 0x10017800000)
+    assert any(r["name"] == "aura-mtp-handoff" and r["base"] == 0x10100000000
+               and not r.get("below_guest") for r in guard["reservations"])
