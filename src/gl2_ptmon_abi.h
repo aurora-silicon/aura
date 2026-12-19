@@ -332,6 +332,7 @@
 #define GL2_DMA_ADOPT_ERR_DART_LIVE	_GL2_PT_U(7) /* DART locked/stuck/overflow at ADOPT */
 #define GL2_DMA_ADOPT_ERR_SART_SNAP	_GL2_PT_U(8) /* SART boot-entry snapshot/pin failed */
 #define GL2_DMA_ADOPT_ERR_UAT_ADOPT	_GL2_PT_U(9) /* GPU UAT reserved-table adopt/scan failed */
+#define GL2_DMA_ADOPT_ERR_RESET_VECTOR	_GL2_PT_U(10) /* Sealed CPU reset vector changed (fail_pa=register) */
 
 /* GL2_PT_OP_WRITE_RANGE modes (x5[15:8]) and accumulated return bits (x1) */
 #define GL2_PT_RANGE_SET		_GL2_PT_U(0) /* Write first_pte + i * pa_stride */
@@ -898,6 +899,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_KIND_DART		_GL2_PT_U(1)
 #define GL2_DMA_INV_KIND_SART		_GL2_PT_U(2)
 #define GL2_DMA_INV_KIND_NVMMU		_GL2_PT_U(3)
+#define GL2_DMA_INV_KIND_CPU_RESET	_GL2_PT_U(4)
 
 #define GL2_DMA_INV_S_SCANNING		(_GL2_PT_U(1) << 0)
 #define GL2_DMA_INV_S_READY		(_GL2_PT_U(1) << 1)
@@ -925,6 +927,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM	_GL2_PT_U(10) /* Hardware-locked discovered at claim */
 #define GL2_DMA_INV_REASON_RO_SEALED		_GL2_PT_U(11) /* Disabled range sealed read-only */
 #define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	_GL2_PT_U(12) /* GPU node missing apple,uat-oas */
+#define GL2_DMA_INV_REASON_RESET_VECTOR		_GL2_PT_U(13) /* CPU reset-vector register sealed read-only */
 
 #define GL2_DMA_PROBE_F_DID_POWER	(_GL2_PT_U(1) << 0) /* Powered on PD(s) at install probe */
 #define GL2_DMA_PROBE_F_DEFERRED	(_GL2_PT_U(1) << 1) /* USB DART deferred at install */

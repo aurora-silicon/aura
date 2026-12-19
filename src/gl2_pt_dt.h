@@ -103,6 +103,12 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
  * Record the expected 16 KiB-aligned NVMe controller status register page
  * paired with a mediated NVMMU register page prior to ADOPT and sealing.
  */
+/*
+ * Seal one CPU reset-vector register: its page becomes a read-only inventory
+ * range and ADOPT refuses unless (register & mask) == value.
+ */
+int gl2_pt_dma_reset_vector_add(struct gl2_pt_state *pt, uint64_t reg_pa,
+				uint64_t mask, uint64_t value);
 int gl2_pt_dma_nvmmu_status_add(struct gl2_pt_state *pt, uint64_t nvmmu_pa,
 				uint64_t status_pa);
 int gl2_pt_dma_nvmmu_set_coherent(struct gl2_pt_state *pt, uint64_t nvmmu_pa);

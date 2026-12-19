@@ -442,6 +442,7 @@ struct gl2_pt_host_ops {
 #define GL2_PT_DMA_MMIO_KIND_DART	1U
 #define GL2_PT_DMA_MMIO_KIND_SART	2U
 #define GL2_PT_DMA_MMIO_KIND_NVMMU	3U
+#define GL2_PT_DMA_MMIO_KIND_CPU_RESET	4U /* CPU reset-vector register page; always RO_ONLY */
 
 /* Internal monitor state flags in gl2_pt_dma_mmio_range.state */
 #define GL2_DMA_MMIO_S_SCANNING		(1U << 0) /* Alias scan in progress; visible to overlap, not MMIO write */
@@ -495,6 +496,16 @@ struct gl2_pt_dma_tlbi_pin {
 #define GL2_PT_MAX_DMA_LEAF_MMIO	128U
 #define GL2_PT_MAX_DMA_DEFER_LEAF	16U
 #define GL2_PT_MAX_DMA_PD_REGS		128U
+
+/*
+ * A CPU reset-vector register the loader found without a hardware lock. Its page
+ * is in mmio[] as GL2_PT_DMA_MMIO_KIND_CPU_RESET; ADOPT checks the value.
+ */
+struct gl2_pt_dma_reset_vec {
+	uint64_t reg_pa;
+	uint64_t mask;  /* Bits that decide where the core resets to */
+	uint64_t value; /* What the loader left there, under mask */
+};
 
 struct gl2_pt_dma_tunable {
 	uint32_t offset;
@@ -587,6 +598,8 @@ struct gl2_pt_dma_state {
 	uint16_t adopt_orig_state[GL2_PT_MAX_DMA_MMIO];
 	uint8_t adopt_orig_reason[GL2_PT_MAX_DMA_MMIO];
 	uint8_t adopt_orig_pflags[GL2_PT_MAX_DMA_MMIO];
+	uint32_t reset_vec_count;
+	struct gl2_pt_dma_reset_vec reset_vecs[GL2_PT_MAX_CPUS];
 	struct gl2_pt_dma_nvmmu_status_inv nvmmu_inv_status[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_nvmmu_ctrl nvmmu[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_uat_state {

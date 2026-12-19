@@ -2189,6 +2189,22 @@ static inline uint32_t gl2_dma_hw_read32(const struct gl2_pt_state *pt,
 #endif
 }
 
+static inline uint64_t gl2_dma_hw_read64(const struct gl2_pt_state *pt,
+					 uint64_t mon_va, uint64_t pa)
+{
+#ifdef GL2_PT_HOST
+	return (uint64_t)gl2_dma_hw_read32(pt, mon_va, pa) |
+	       ((uint64_t)gl2_dma_hw_read32(pt, mon_va + 4ULL, pa + 4ULL) << 32);
+#else
+	(void)pt;
+	(void)pa;
+	uint64_t val = *(const volatile uint64_t *)(uintptr_t)mon_va;
+
+	__asm__ volatile("dsb sy" ::: "memory");
+	return val;
+#endif
+}
+
 static inline void gl2_dma_hw_write32(struct gl2_pt_state *pt,
 				      uint64_t mon_va, uint64_t pa,
 				      uint32_t val)
@@ -2952,6 +2968,9 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 		bool is_defer_usb = (r->kind == GL2_PT_DMA_MMIO_KIND_DART) &&
 				    ((r->state & GL2_DMA_MMIO_S_DEFER_USB) != 0U);
 
+		/* Checked last, below, once nothing else in this call can fail. */
+		if (r->kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET)
+			continue;
 		if (!(r->state & GL2_DMA_MMIO_S_BOOT_INV) ||
 		    (r->state & GL2_DMA_MMIO_S_RO_ONLY) ||
 		    ((r->state & GL2_DMA_MMIO_S_UNMEDIATED) && !is_defer_usb))
@@ -3214,6 +3233,67 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 
 	if (gl2_dma_uat_adopt_finalize_locked(pt, err_out) != GL2_PT_OK)
 		goto fail;
+
+	/*
+	 * No hardware lock holds the sealed CPU reset-vector registers, and until
+	 * this call the kernel could write them. The stage-1 scan has refused any
+	 * writable mapping and every mediated IOMMU and GPU table is settled above,
+	 * so one check of the values the loader left is enough.
+	 */
+	for (uint32_t i = 0; i < cnt; i++) {
+		struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if (r->kind != GL2_PT_DMA_MMIO_KIND_CPU_RESET)
+			continue;
+		uint32_t rv_cnt = pt->dma.reset_vec_count;
+		uint32_t rv_seen = 0U;
+
+		if (rv_cnt > GL2_PT_MAX_CPUS)
+			rv_cnt = GL2_PT_MAX_CPUS;
+		if (!(r->state & GL2_DMA_MMIO_S_MON_MAPPED)) {
+			uint32_t mon_va_off = 0U;
+
+			if (gl2_dma_map_mon_mmio_ex_locked(pt, r->pa_base, r->size,
+							   true, &mon_va_off) != GL2_PT_OK) {
+				if (err_out) {
+					err_out->pa_base = r->pa_base;
+					err_out->code = GL2_DMA_ADOPT_ERR_MON_MAP;
+				}
+				goto fail;
+			}
+			r->mon_va_off = mon_va_off;
+			r->state |= GL2_DMA_MMIO_S_MON_MAPPED;
+			mapped_here[i >> 6] |= (1ULL << (i & 63U));
+		}
+		for (uint32_t k = 0; k < rv_cnt; k++) {
+			const struct gl2_pt_dma_reset_vec *rv = &pt->dma.reset_vecs[k];
+
+			if (rv->reg_pa < r->pa_base ||
+			    rv->reg_pa - r->pa_base > (uint64_t)r->size - 8ULL)
+				continue;
+			rv_seen++;
+
+			uint64_t off = rv->reg_pa - r->pa_base;
+			uint64_t cur = gl2_dma_hw_read64(pt, gl2_dma_range_mon_va(r, off),
+							 rv->reg_pa);
+
+			if ((cur & rv->mask) != rv->value) {
+				if (err_out) {
+					err_out->pa_base = rv->reg_pa;
+					err_out->detail = cur;
+					err_out->code = GL2_DMA_ADOPT_ERR_RESET_VECTOR;
+				}
+				goto fail;
+			}
+		}
+		if (rv_seen == 0U) {
+			if (err_out) {
+				err_out->pa_base = r->pa_base;
+				err_out->code = GL2_DMA_ADOPT_ERR_RESET_VECTOR;
+			}
+			goto fail;
+		}
+	}
 	return GL2_PT_OK;
 fail:
 	for (uint32_t j = 0; j < cnt; j++) {

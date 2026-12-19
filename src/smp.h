@@ -60,6 +60,8 @@ int smp_park_for_kernel(void);
 bool smp_resets_return_here(void);
 /* True iff every valid CPU's RVBAR register has RVBAR_LOCK set and resets return here. */
 bool smp_all_rvbars_locked(void);
+bool smp_reset_vectors_sealable(void);
+int smp_reset_vector_regs(u64 *regs, u64 *vals, u64 *mask, int max);
 const char *smp_s2r_why(void);
 u64 smp_s2r_publish(void);
 bool smp_s2r_published(void);
