@@ -153,7 +153,11 @@ int pmu_prepare_shutdown(bool off)
     return 0;
 }
 
-/* Linux's apple-sleep keeps its own notes here under tag 0xa5. */
+/*
+ * Shared with Linux's apple-sleep, which keeps its own note in these two bytes under tag 0xa5. The
+ * tag tells whose note it is, but there is room for one: a Windows boot overwrites the note of a
+ * Linux sleep, and the other way round. Read either before the other system runs.
+ */
 #define PMU_WIN_NOTE     0x8308
 #define PMU_WIN_NOTE_TAG 0xb7
 
