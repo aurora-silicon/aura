@@ -34,7 +34,7 @@ typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
 """,
-    "soc.h": "#pragma once\n#define T8142 0x8142\n#define T8152 0x8152\n",
+    "soc.h": "#pragma once\n#define T6030 0x6030\n#define T8142 0x8142\n#define T8152 0x8152\n",
     "string.h": "#pragma once\n#include <string.h>\n",
     "malloc.h": """
 #pragma once
@@ -55,6 +55,7 @@ static inline void *memalign(size_t align, size_t size)
 #define PERM_RW 0
 static inline void dc_cvac_range(void *p, size_t sz) { (void)p; (void)sz; }
 static inline void dc_civac_range(void *p, size_t sz) { (void)p; (void)sz; }
+static inline void mmu_flush_own_tlb(void) {}
 static inline void mmu_add_mapping(u64 from, u64 to, u64 sz, int mair, int perm)
 { (void)from; (void)to; (void)sz; (void)mair; (void)perm; }
 """,
@@ -111,15 +112,34 @@ bool hv_ahci_nvme_xart_write(u64 lba, const void *buf);
 #include "types.h"
 void nvme_set_xart_fence(u32 nsid, u64 first, u64 last, bool writable);
 void nvme_xart_set_writable(bool writable);
+void nvme_clear_fence(void);
+bool nvme_identify_ns(u32 nsid, void *buf);
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buf, u32 count);
+bool nvme_xart_read_block(u64 lba, void *buf);
+""",
+    "dart.h": """
+#pragma once
+#include "types.h"
+typedef struct dart_dev dart_dev_t;
+enum dart_type_t { DART_T8020, DART_T6000, DART_T8110, DART_GEN3 };
+dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type);
+int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len);
+""",
+    "pmgr.h": """
+#pragma once
+static inline int pmgr_adt_power_enable(const char *path) { (void)path; return 0; }
 """,
     "utils.h": """
 #pragma once
 #include <stdio.h>
 #include "types.h"
 #define BIT(n) (1ULL << (n))
+#define GENMASK(h, l) (((~0ULL) - (1ULL << (l)) + 1ULL) & (~0ULL >> (63 - (h))))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define SZ_4K  0x1000UL
 #define SZ_16K 0x4000UL
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+#define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 #define UNUSED(x) ((void)(x))
 extern u32 chip_id, board_id;
 static inline void sysop(const char *op) { (void)op; }
@@ -135,6 +155,7 @@ SEP_HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include "adt.h"
+#include "dart.h"
 #include "exception.h"
 #include "hv.h"
 #include "hv_ahci_nvme.h"
@@ -289,6 +310,15 @@ int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
 { (void)name; mmio_spi_base = base; mmio_spi_size = size; return 0; }
 int hv_map_hw(u64 from, u64 to, u64 size) { (void)from; (void)to; (void)size; return 0; }
 int hv_map_hw_ro(u64 from, u64 to, u64 size) { (void)from; (void)to; (void)size; return 0; }
+void nvme_clear_fence(void) {}
+bool nvme_identify_ns(u32 nsid, void *buf) { (void)nsid; (void)buf; return false; }
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buf, u32 count)
+{ (void)nsid; (void)lba; (void)buf; (void)count; return false; }
+bool nvme_xart_read_block(u64 lba, void *buf) { (void)lba; (void)buf; return false; }
+dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type)
+{ (void)base; (void)device; (void)keep_pts; (void)type; return NULL; }
+int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
+{ (void)dart; (void)iova; (void)bfr; (void)len; return -1; }
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size)
 {
     assert(hooks_n < 8);

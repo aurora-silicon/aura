@@ -6,20 +6,20 @@
 #include "types.h"
 
 /*
- * J804 (T8152, board_id 0x22) Touch ID (SEP + Mesa V3 fingerprint sensor,
- * AppleMesaBio / ACPI\NTAS00B0) EL2 Stage-2 pass-through, owned-SID0
- * dart-sep arena mapping, RO handoff region, and APFS-verified xART HVC.
+ * Touch ID (SEP + Mesa fingerprint sensor, AppleMesaBio / ACPI\NTAS00B0) EL2
+ * Stage-2 pass-through, owned-SID0 dart-sep arena mapping, RO handoff region,
+ * and APFS-verified xART HVC.
  *
  * Synthetic IPAs exposed to Windows:
- *   - 0xF70014000 (64 KiB, hooked RO): struct j804_mesa_handoff + lpol + ibot
- *   - 0xF70024000 (16 KiB, hooked RW): SEP post-office mailbox alias (+0x00..+0x7F -> 0x28A710080)
+ *   - 0xF70014000 (64 KiB, hooked RO): struct j804_mesa_handoff + lpol + ibot [+ XARTWIN1 at +0xFC00]
+ *   - 0xF70024000 (16 KiB, hooked RW): SEP post-office mailbox alias
  *   - 0xF70028000 (16 KiB, hooked RW): Mesa GPIO/PMGR alias:
- *       +0x00 (RW 32-bit): NUB GPIO 37 (0x3081F0094) - Mesa sensor power
- *       +0x04 (RO 32-bit): AP GPIO 164 (0x31A000290) - Mesa sensor data-ready
- *       +0x08 (RW 32-bit): PMGR G0 ps_spi_p (0x300700D40)
- *       +0x0C (RW 32-bit): PMGR G0 ps_spi2  (0x3007010C0)
+ *       +0x00 (RW 32-bit): NUB GPIO power pin
+ *       +0x04 (RO 32-bit): AP GPIO data-ready pin
+ *       +0x08 (RW 32-bit): PMGR ps_spi_p
+ *       +0x0C (RW 32-bit): PMGR ps_spi2
  *   - 0xF81000000 (4 MiB, HW NC RW):  SEP DMA arena mapped in dart-sep SID 0 at 0x100_0000_4000
- *   - 0x331108000 (16 KiB, HW RW):    SPI2 controller (spi-1,spimc)
+ *   - board SPI2 base (16 KiB, RW):   SPI2 controller (spi-1,spimc)
  */
 
 #define HV_MESA_HANDOFF_BASE    0xF70014000UL
@@ -40,16 +40,46 @@
 #define HV_SEP_XART_OP_WRITE_BLOCK 2ULL
 #define HV_SEP_XART_OP_ARM_WRITES  3ULL
 #define HV_SEP_XART_ARM_MAGIC      0x57494E5841525431ULL /* "WINXART1" */
+/*
+ * Native write window (host or standalone boot where Windows' AppleNvme owns the SSD): the
+ * guest writes xART blocks itself through its disk stack, only inside the window published in
+ * the handoff (struct j804_mesa_xart_window); EL2 never writes the SSD. A driver that knows this
+ * arms with ARM_NATIVE_MAGIC, and WRITE_BLOCK then only updates EL2's copy, so the SEP's reads
+ * stay coherent. Older drivers never see WRITE_OK on such a boot and stay read-only.
+ */
+#define HV_SEP_XART_ARM_NATIVE_MAGIC   0x57494E5841525432ULL /* "WINXART2" */
+#define HV_SEP_XART_INFO_NATIVE_WINDOW (1ULL << 4)
 
 #define J804_MESA_HANDOFF_MAGIC   0x4D4553414A383034ULL /* "MESAJ804" */
 #define J804_MESA_HANDOFF_VERSION 1U
 
-#define J804_MESA_FLAG_LPOL_VALID    (1U << 0)
-#define J804_MESA_FLAG_IBOT_VALID    (1U << 1)
-#define J804_MESA_FLAG_OS_UUID_VALID (1U << 2)
-#define J804_MESA_FLAG_DART_MAPPED   (1U << 3)
-#define J804_MESA_FLAG_XART_FOUND    (1U << 4)
-#define J804_MESA_FLAG_XART_WRITE_OK (1U << 5)
+#define J804_MESA_FLAG_LPOL_VALID         (1U << 0)
+#define J804_MESA_FLAG_IBOT_VALID         (1U << 1)
+#define J804_MESA_FLAG_OS_UUID_VALID      (1U << 2)
+#define J804_MESA_FLAG_DART_MAPPED        (1U << 3)
+#define J804_MESA_FLAG_XART_FOUND         (1U << 4)
+#define J804_MESA_FLAG_XART_WRITE_OK      (1U << 5)
+#define J804_MESA_FLAG_XART_NATIVE_WINDOW (1U << 6)
+#define J804_MESA_FLAG_SENSOR_R3          (1U << 7)
+
+/* At this offset in the 64 KiB handoff region (past the largest lpol + ibot) when flag bit 6. */
+#define J804_MESA_XART_WINDOW_OFFSET  0xFC00U
+#define J804_MESA_XART_WINDOW_MAGIC   0x314E495754524158ULL /* "XARTWIN1" */
+#define J804_MESA_XART_WINDOW_VERSION 1U
+
+struct j804_mesa_xart_window {
+    u64 magic;
+    u32 version;
+    u32 block_size;     /* 4096: one xART block is one disk LBA */
+    u64 first_lba;      /* disk LBA of .gl block 0 */
+    u32 blocks;         /* 1536 */
+    u32 reserved0;
+    u8 disk_guid[16];   /* GPT header DiskGUID of the SSD */
+    u64 disk_blocks;    /* namespace size in LBAs */
+    u8 part_guid[16];   /* unique GUID of the iBoot System Container partition */
+    u64 part_first_lba; /* its GPT range; the window lies inside it */
+    u64 part_last_lba;
+};
 
 struct j804_mesa_handoff {
     u64 magic;
@@ -79,7 +109,7 @@ struct j804_mesa_handoff {
     u32 sid0_tcr_after;
     u32 sid0_ttbr_after;
     u32 dart_enable_after;
-    u32 board_tag; /* 4 lowercase ASCII bytes from ADT target-type (e.g. "j815"), 0 = j804 */
+    u32 board_tag; /* 4 lowercase ASCII bytes from ADT target-type (e.g. "j514", "j815"), 0 = j804 */
 };
 
 typedef bool (*j804_sep_block_read_fn)(void *opaque, u64 lba, u32 count, void *buf);
@@ -88,6 +118,12 @@ typedef bool (*j804_sep_block_read_fn)(void *opaque, u64 lba, u32 count, void *b
 void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque, u64 nsze,
                                     u8 *scratch_4k);
 
+/*
+ * Native NVMe boot (winmu=): locate the xART .gl store and copy it while Aura still owns NVMe.
+ * Call before nvme_shutdown() and before hv_sep_j804_prepare(). 0 when copied.
+ */
+int hv_sep_j804_snapshot_xart_nvme(void);
+bool hv_sep_j804_board_supported(void);
 int hv_sep_j804_prepare(void);
 bool hv_sep_j804_ready(void);
 bool hv_sep_j804_xart_hvc(u64 regs[4]);

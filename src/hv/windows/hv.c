@@ -21,6 +21,7 @@
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_audio_j813.h"
+#include "hv_sep_j804.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
@@ -1955,6 +1956,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
     if (hv_audio_j813_prepare() < 0)
         printf("HV: standalone audio setup failed (non-fatal)\n");
+#endif
+#ifdef WINDOWS_TOUCHID
+    /* Touch ID (hv_sep_j804.c): SEP mailbox/GPIO aliases, RO handoff, and dart-sep SID 0 arena. */
+    if (chip_id != T8152 && hv_sep_j804_board_supported() && hv_sep_j804_prepare() < 0)
+        printf("HV: standalone Touch ID setup failed (non-fatal)\n");
 #endif
 
     /*
