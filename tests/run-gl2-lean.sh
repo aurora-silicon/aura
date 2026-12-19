@@ -7,7 +7,8 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 export LEAN_PATH="$tmp"
 lean --version
-for mod in Registers Leaves Protection Frames RefCounts Reuse; do
+for mod in Registers Leaves Protection Frames RefCounts Reuse Retype \
+    AdoptTables AdoptLeaves Lifecycle LifecycleVectors; do
     echo "Checking $mod"
     lean -DwarningAsError=true -o "$tmp/$mod.olean" "$mod.lean"
 done

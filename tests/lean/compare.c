@@ -77,6 +77,106 @@ static void exchange(uint64_t index, uint64_t pte)
 	CHECK(gl2_pt_host_wref_reuse_hits - hits);
 }
 
+static uint64_t input(void)
+{
+	uint64_t n;
+
+	if (scanf("%" SCNu64, &n) != 1) {
+		fprintf(stderr, "Missing input on vector %u\n", row);
+		exit(1);
+	}
+	return n;
+}
+
+/* One unlocked 16 KiB frame. Exercise the last word of the zero check. */
+static void retype(uint64_t frame, uint64_t target)
+{
+	static uint64_t page[GL2_PT_ENTRIES_PER_PAGE];
+	static struct gl2_pt_state state;
+	uint64_t level = input(), flags = input();
+	uint64_t nonzero = input(), sart = input(), gpu = input();
+	const uint64_t pa = GL2_PT_PAGE_SIZE;
+
+	state.magic = GL2_PT_STATE_MAGIC;
+	state.active = 1;
+	state.mode = GL2_PT_MODE_FULL;
+	state.boot.ram_base = pa;
+	state.boot.ram_size = sizeof(page);
+	state.boot.user_root_level = 1;
+	state.boot.kernel_root_level = 2;
+	state.phys_map_va_base = (uintptr_t)page;
+	state.frame_table_va = (uintptr_t)&frame;
+	page[GL2_PT_ENTRIES_PER_PAGE - 1] = nonzero;
+	state.dma.sart_pin_count = sart;
+	state.dma.sart_pins[0].flags = sart ? GL2_SART_PIN_ACTIVE : 0;
+	state.dma.sart_pins[0].pa_start = pa;
+	state.dma.sart_pins[0].size = sizeof(page);
+	state.dma.uat.fw_mem_count = gpu;
+	state.dma.uat.fw_mem[0].pa_base = pa;
+	state.dma.uat.fw_mem[0].size = sizeof(page);
+
+	CHECK(-gl2_pt_retype(&state, 0, pa, target, level, flags));
+	CHECK(frame);
+	CHECK(state.cpus[0].held_lock_count);
+	state.frame_table_va = 0;
+}
+
+/*
+ * PFNs 1 -> 2 -> 3 -> {4,5} are a four-level kernel tree. Two leaves per
+ * L3 table point to PFNs 6 and 7. PFN 8 stores the frame table itself.
+ * No monitor window or devices are mapped in this synthetic RAM.
+ */
+static void adopt(uint64_t busy, uint64_t pin)
+{
+	static _Alignas(GL2_PT_PAGE_SIZE) uint64_t ram[9][GL2_PT_ENTRIES_PER_PAGE];
+	static struct gl2_pt_state state;
+	uint64_t *frames = ram[8];
+	uint64_t late = input();
+	struct gl2_pt_boot_info boot = {
+		.mode = GL2_PT_MODE_FULL,
+		.ram_size = sizeof(ram),
+		.frame_count = 9,
+		.frame_table_pa = 8 * GL2_PT_PAGE_SIZE,
+		.frame_table_size = sizeof(ram[8]),
+		.mon_phys_va_base = (uintptr_t)ram,
+		.mon_ft_va_base = (uintptr_t)frames,
+	};
+	uint64_t flags = GL2_PT_ADOPT_KERNEL | (pin ? GL2_PT_ADOPT_PIN_ROOT : 0);
+
+	if (busy > 5 || gl2_pt_init_boot(&state, &boot) != GL2_PT_OK ||
+	    gl2_pt_set_layout(&state, 0, APPLE_SPRR_KERNEL) != GL2_PT_OK) {
+		fprintf(stderr, "Invalid ADOPT fixture on vector %u\n", row);
+		exit(1);
+	}
+	gl2_pt_register_cpu(&state, 0);
+	for (unsigned int i = 0; i < 9; i++)
+		frames[i] = 0;
+	frames[8] = GL2_PT_FRAME_MONITOR;
+	if (busy)
+		frames[busy] = 1ULL << GL2_FR_REF_SHIFT;
+	for (unsigned int i = 1; i <= 3; i++)
+		ram[i][0] = (i + 1) * GL2_PT_PAGE_SIZE | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+	ram[3][1] = 5 * GL2_PT_PAGE_SIZE | GL2_PTE_VALID | GL2_PTE_TYPE_TABLE_PAGE;
+	for (unsigned int i = 0; i < 4; i++)
+		ram[4 + i / 2][i % 2] = input();
+	for (unsigned int i = 0; i < GL2_PT_ENTRIES_PER_PAGE; i++)
+		ram[6][i] = ram[7][i] = 0xd503201fd503201fULL; /* two AArch64 NOPs */
+
+	/* Exercise the final refusal path after every leaf has been acquired. */
+	if (late)
+		state.dma.pd_psreg_count = GL2_PT_MAX_DMA_PD_REGS + 1;
+	CHECK(-gl2_pt_activate_and_adopt(&state, 0, GL2_PT_PAGE_SIZE, flags, 0));
+	CHECK(state.active);
+	CHECK(state.kernel_root_pa);
+	CHECK(state.cpus[0].adopt_in_progress);
+	for (unsigned int i = 1; i <= 7; i++)
+		CHECK(frames[i]);
+	if (frames[0] || frames[8] != GL2_PT_FRAME_MONITOR) {
+		fprintf(stderr, "Unrelated frame changed on vector %u\n", row);
+		exit(1);
+	}
+}
+
 int main(void)
 {
 	char tag;
@@ -95,6 +195,12 @@ int main(void)
 		if (scanf("%" SCNu64 " %" SCNu64, &a, &b) != 2)
 			return 1;
 		switch (tag) {
+		case 'Y':
+			retype(a, b);
+			break;
+		case 'A':
+			adopt(a, b);
+			break;
 		case 'R':
 			pt.sprr_perm_el1 = a;
 			CHECK(gl2_pt_sprr_el0_valid(&pt, b));
@@ -132,7 +238,7 @@ int main(void)
 			return 1;
 		}
 	}
-	if (ferror(stdin) || row != 2677) {
+	if (ferror(stdin) || row != 9096) {
 		fprintf(stderr, "Incomplete input, read %u vectors\n", row);
 		return 1;
 	}

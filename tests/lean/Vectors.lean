@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: GPL-2.0-only
 import Registers
 import Reuse
+import LifecycleVectors
 
 /-! Each row contains a tag, two inputs and the expected results.
     The host adapter checks the results against the monitor compiled as C. -/
@@ -62,3 +63,5 @@ def main : IO Unit := do
         state := next
         table := table.set! idx pte
         IO.println s!"T {idx} {pte.toNat} {old.toNat} {state.refs 1} {state.refs 2} {reuse.toNat}"
+  LifecycleVectors.retypes
+  LifecycleVectors.adoptions
