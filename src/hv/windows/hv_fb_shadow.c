@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv.h"
+#include "adt.h"
 #include "cpu_regs.h"
 #include "exception.h"
 #include "fb_capture.h"
@@ -13,6 +14,7 @@
 #include "memory.h"
 #include "smp.h"
 #include "string.h"
+#include "usb.h"
 #include "utils.h"
 #include "xnuboot.h"
 
@@ -330,6 +332,28 @@ verdict:;
     return !t.hung;
 }
 
+/*
+ * Rows beside the camera notch: the panel below them is 16:N, N a whole number (as
+ * fb_notch_height() in kboot.c, which Windows builds do not link). 0 if there are none.
+ */
+static u64 hv_fb_notch_height(u64 width, u64 height)
+{
+    u64 below = width * (height * 16 / width) / 16;
+
+    return below && below < height ? height - below : 0;
+}
+
+static u64 hv_fb_hidden_rows(const struct boot_args *gba)
+{
+    int product = adt_path_offset(adt, "/product");
+    u32 notch = 0;
+
+    if (!hv_soc_caps_get()->hide_notch || product < 0 ||
+        ADT_GETPROP(adt, product, "partially-occluded-display", &notch) < 0 || !notch)
+        return 0;
+    return hv_fb_notch_height(gba->video.width, gba->video.height);
+}
+
 bool hv_fb_init(struct boot_args *gba)
 {
     if (!(hv_windows_flags & HV_WINDOWS_FB_SHADOW))
@@ -348,7 +372,10 @@ bool hv_fb_init(struct boot_args *gba)
         return false;
     }
 
-    u64 size = ALIGN_UP((u64)gba->video.stride * gba->video.height, SZ_16K);
+    /* The guest's screen starts below the notch; the rows beside it stay black. */
+    u64 hidden = hv_fb_hidden_rows(gba);
+    u64 height = gba->video.height - hidden;
+    u64 size = ALIGN_UP((u64)gba->video.stride * height, SZ_16K);
     hv_fb_shadow = memalign(SZ_16K, size);
     if (!hv_fb_shadow) {
         printf("HV: cannot allocate BGRA shadow\n");
@@ -366,9 +393,9 @@ bool hv_fb_init(struct boot_args *gba)
         return false;
     }
 
-    hv_fb_scanout = (u32 *)gba->video.base;
     hv_fb_stride_px = gba->video.stride / 4;
-    hv_fb_height = gba->video.height;
+    hv_fb_scanout = (u32 *)gba->video.base + hidden * hv_fb_stride_px;
+    hv_fb_height = height;
     hv_fb_source = hv_fb_cached_alias(hv_fb_shadow);
     hv_fb_source_cached = hv_fb_source != NULL;
     if (!hv_fb_source_cached)
@@ -380,7 +407,12 @@ bool hv_fb_init(struct boot_args *gba)
         return false;
     }
     hv_fb_epoch = hv_host_counter();
+    if (hidden) {
+        memset((void *)gba->video.base, 0, hidden * gba->video.stride);
+        printf("HV: %lu rows beside the notch hidden from the guest\n", hidden);
+    }
     gba->video.base = (u64)hv_fb_shadow;
+    gba->video.height = height;
     gba->video.depth = (gba->video.depth & ~0xffUL) | 32;
     fb_capture_set_shadow((u64)hv_fb_shadow, gba->video.width, gba->video.height,
                           gba->video.stride);
@@ -436,9 +468,14 @@ u64 hv_fb_shadow_ctl(u64 action)
         }
     } else if (action == HV_FB_SHADOW_CTL_QUERY_CAPS) {
         u64 out_caps = HV_AURA_CAP_VALID;
-        if (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked &&
-            !hv_windows_nested_el2_enabled())
+        if (caps->supports_deep_wfi_cap && cpu_features->apple_sysregs_unlocked)
             out_caps |= HV_AURA_CAP_DEEP_WFI;
+        if (hv_standby_wake_supported())
+            out_caps |= HV_AURA_CAP_STANDBY_WAKE;
+        if (hv_sleep_supported())
+            out_caps |= HV_AURA_CAP_SOC_SLEEP;
+        if (usb_proxy_phy_supported())
+            out_caps |= HV_AURA_CAP_USB_PROXY_CTL;
         return out_caps;
     }
     return prev;

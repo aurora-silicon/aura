@@ -68,6 +68,12 @@ void usb_dwc3_vuart_poll(dwc3_dev_t *dev);
  */
 size_t usb_dwc3_console_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf,
                               size_t count);
+
+#define USB_DWC3_PROXY_CTL_REATTACH           1ULL
+#define USB_DWC3_PROXY_CTL_REATTACH_IF_UNSEEN 2ULL
+#define USB_DWC3_PROXY_CTL_DETACH             3ULL
+#define USB_DWC3_PROXY_CTL_PAUSE              4ULL
+void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action);
 #endif
 
 #endif

@@ -94,6 +94,11 @@ endif
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
+ifeq ($(ESP_STAGE2),1)
+ifneq ($(WINDOWS),1)
+PACK_LOGS ?= 1
+endif
+endif
 ifeq ($(PACK_LOGS),1)
 CFG += PACK_LOGS
 endif
@@ -135,6 +140,8 @@ endif
 
 ifeq ($(CHAINLOADING),1)
 CFG += CHAINLOADING
+CARGO_FLAGS += --features chainload
+else ifeq ($(WINDOWS),1)
 CARGO_FLAGS += --features chainload
 endif
 
@@ -269,6 +276,9 @@ CFG += STAGE1
 endif
 endif
 endif
+ifneq ($(STAGE1_BUILD),1)
+CARGO_FLAGS += --features esp_log
+endif
 endif
 
 # Stage 1 DCP/display bring-up (e.g. Mac mini / Mac Studio desktops where iBoot does not
@@ -351,7 +361,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
-	hv.o hv_platform.o hv_fb_shadow.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
+	hv.o hv_platform.o hv_sleep.o hv_fb_shadow.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
 	windows_n1.o hv_xfer.o \
 	hv_aic_alias.o hv_t8152.o hv_gic_cpuif.o hv_shadow_s2.o hv_sw_vel2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o hv_serror.o hv_status.o hv_fatal_apl.o \
 	ahci_model.o hv_ahci.o hv_vdev_spi.o hv_fatal.o hv_usb.o hv_usb_dart.o \
@@ -359,7 +369,7 @@ HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	gpu_t8152_admit.o gpu_t8152_power.o gpu_t8152_power_recipe.o gpu_t8152_probe.o \
 	gpu_t8152_g2.o gpu_t8152_g2_recipe.o gpu_t8152_uat.o hv_gpu.o \
 	input_model.o hv_input.o scanout_model.o hv_scanout.o \
-	hv_cppc.o hv_power.o hv_borealis_j804.o hv_audio_j804.o hv_audio_j813.o hv_pmp_j804.o hv_pmp_t8142.o hv_isp_j804.o hv_sep_j804.o hv_sdxc_j804.o hv_avd_j804.o hv_ave_j804.o hv_ane_j804.o j804_n1.o \
+	hv_cppc.o hv_power.o hv_borealis_j804.o hv_audio_j804.o hv_audio_j813.o hv_pmp_j804.o hv_pmp_t8142.o hv_isp_j804.o hv_sep_j804.o hv_secboot.o hv_sdxc_j804.o hv_avd_j804.o hv_ave_j804.o hv_ane_j804.o j804_n1.o \
 	hv_logstrip.o windows_gpu_fw.o \
 	mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o input_ptp.o input_haptics.o mtp_bringup.o hv_mtp_t8152.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
@@ -454,6 +464,9 @@ OBJECTS += \
 	$(MINILZLIB_OBJECTS) $(LIBFDT_OBJECTS)
 endif
 
+ifneq ($(filter 1,$(ESP_STAGE2) $(WINDOWS)),)
+OBJECTS += sep_csr.o sep_xarm.o
+endif
 ifeq ($(SPTM_VIRT),1)
 OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o sptm_virt_sep.o s2r_dcp_pkt.o
 endif

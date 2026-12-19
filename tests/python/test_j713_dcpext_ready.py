@@ -154,7 +154,12 @@ static int set_u32(void *tree, int node, const char *name, uint32_t value)
 struct pmgr_device {
     const char name[0x10];
     u8 flags;
+    struct {
+        u32 offset : 24;
+        u32 group : 8;
+    } group_and_offset;
 };
+static bool pmgr_use_group_and_offset;
 static const struct pmgr_device devices[] = {
     {.name = "DISPEXT0_SYS"}, {.name = "DISPEXT0_FE"}, {.name = "DISPEXT0_CPU"},
     {.name = "DISP0_SYS"}, {.name = "DISPEXT1_SYS"}, {.name = "DISPEXT1_FE"},

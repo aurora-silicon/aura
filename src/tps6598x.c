@@ -33,6 +33,7 @@ struct tps6598x_dev {
     spmi_dev_t *spmi;
     u8 addr;
     bool resetting;
+    bool keep_awake;
     bool command_active;
     u64 command_start;
 };
@@ -95,9 +96,15 @@ err_free:
     return NULL;
 }
 
+void tps6598x_keep_awake(tps6598x_dev_t *dev)
+{
+    if (dev)
+        dev->keep_awake = true;
+}
+
 void tps6598x_shutdown(tps6598x_dev_t *dev)
 {
-    if (dev->spmi && !dev->resetting)
+    if (dev->spmi && !dev->resetting && !dev->keep_awake)
         spmi_send_shutdown(dev->spmi, dev->addr);
     free(dev);
 }
@@ -357,6 +364,41 @@ int tps6598x_powerup(tps6598x_dev_t *dev)
         return -1;
 
     return 0;
+}
+
+int tps6598x_ensure_ufp(tps6598x_dev_t *dev)
+{
+    u32 status = 0, data_status = 0;
+
+    if (tps6598x_read_status(dev, &status, &data_status) < 0)
+        return -1;
+    if (!(status & TPS6598X_STATUS_PLUG_PRESENT))
+        return 0;
+    if (!(status & TPS6598X_STATUS_DATA_ROLE_DFP))
+        return 0;
+    if (!(data_status & TPS6598X_DATA_USB2_CONNECTION))
+        return 0;
+    if (data_status & (TPS6598X_DATA_USB4_CONNECTION | TPS6598X_DATA_TBT_CONNECTION))
+        return 0;
+
+    u8 out = 0;
+    int ret = tps6598x_command(dev, "SWUF", NULL, 0, &out, 1);
+    if (ret == 0 && (out & 0x0f) == 0)
+        return 0;
+
+    if (status & TPS6598X_STATUS_PORT_ROLE_SRC) {
+        u8 pr_out = 0;
+        if (tps6598x_command(dev, "SWSk", NULL, 0, &pr_out, 1) == 0 && (pr_out & 0x0f) == 0) {
+            mdelay(150);
+            if (tps6598x_read_status(dev, &status, &data_status) == 0 &&
+                (status & TPS6598X_STATUS_DATA_ROLE_DFP)) {
+                (void)tps6598x_command(dev, "SWUF", NULL, 0, &out, 1);
+            }
+            return 0;
+        }
+    }
+
+    return ret;
 }
 
 /*

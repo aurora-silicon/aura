@@ -23,6 +23,7 @@ size_t usb_dwc3_hs_vuart_write(dwc3_hs_dev_t *dev, const void *buf, size_t count
 void usb_dwc3_hs_vuart_poll(dwc3_hs_dev_t *dev);
 size_t usb_dwc3_hs_console_write(dwc3_hs_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf,
                                     size_t count);
+void usb_dwc3_hs_proxy_ctl(dwc3_hs_dev_t *dev, u64 action);
 #endif
 typedef struct dwc3_ss_dev dwc3_ss_dev_t;
 dwc3_ss_dev_t *usb_dwc3_ss_init(uintptr_t regs, dart_dev_t *dart);
@@ -86,6 +87,13 @@ void usb_dwc3_vuart_poll(dwc3_dev_t *dev)
         usb_dwc3_ss_vuart_poll(dev->engine.ss);
     else
         usb_dwc3_hs_vuart_poll(dev->engine.hs);
+}
+
+void usb_dwc3_proxy_ctl(dwc3_dev_t *dev, u64 action)
+{
+    if (!dev || dev->superspeed)
+        return;
+    usb_dwc3_hs_proxy_ctl(dev->engine.hs, action);
 }
 #endif
 

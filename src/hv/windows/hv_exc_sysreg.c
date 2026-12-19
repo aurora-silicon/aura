@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_exc_internal.h"
+#include "hv_psci_suspend.h"
+#include "usb.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -1310,106 +1312,28 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     return false;
 }
 
-extern void _deep_wfi_helper(void);
-
-/*
- * Guest deep-retention idle (WFI_MODE=3 with CYC_OVRD_DISABLE_WFI_RET clear).
- * On T6031 (M3 Max), hardware clamps a P-cluster to 3576 MHz (P15) while all 6
- * cores stay in clock-gate-only WFI_MODE=2; letting idle cores sleep in
- * retention WFI_MODE=3 unlocks single/few-core turbo up to 4056 MHz (P21) and
- * E-cluster 2568 MHz (E6).  _hv_entry already preserves guest x0-x30/SP/ELR/
- * SPSR, _deep_wfi_helper preserves EL2 x18-x30 across WFI, and here we also
- * preserve guest FP/SIMD (q0-q31, FPCR, FPSR) in case retention sleep drops
- * vector state.
- */
-static void hv_deep_wfi_guest(void)
-{
-    u64 cptr = mrs(SYS_CPTR_EL2);
-    bool enable_fp = (cptr & CPTR_E2H_FPEN) != CPTR_E2H_FPEN;
-    if (enable_fp) {
-        msr(SYS_CPTR_EL2, cptr | CPTR_E2H_FPEN);
-        sysop("isb");
-    }
-
-    u64 fpcr = mrs(FPCR);
-    u64 fpsr = mrs(FPSR);
-    __uint128_t qregs[32];
-    __asm__ volatile(
-        ".arch_extension fp\n\t"
-        "stp q0,  q1,  [%0, #(0*16)]\n\t"
-        "stp q2,  q3,  [%0, #(2*16)]\n\t"
-        "stp q4,  q5,  [%0, #(4*16)]\n\t"
-        "stp q6,  q7,  [%0, #(6*16)]\n\t"
-        "stp q8,  q9,  [%0, #(8*16)]\n\t"
-        "stp q10, q11, [%0, #(10*16)]\n\t"
-        "stp q12, q13, [%0, #(12*16)]\n\t"
-        "stp q14, q15, [%0, #(14*16)]\n\t"
-        "stp q16, q17, [%0, #(16*16)]\n\t"
-        "stp q18, q19, [%0, #(18*16)]\n\t"
-        "stp q20, q21, [%0, #(20*16)]\n\t"
-        "stp q22, q23, [%0, #(22*16)]\n\t"
-        "stp q24, q25, [%0, #(24*16)]\n\t"
-        "stp q26, q27, [%0, #(26*16)]\n\t"
-        "stp q28, q29, [%0, #(28*16)]\n\t"
-        "stp q30, q31, [%0, #(30*16)]\n\t"
-        :
-        : "r"(qregs)
-        : "memory");
-
-    u64 cyc = mrs(SYS_IMP_APL_CYC_OVRD);
-    u64 deep_cyc = (cyc & ~(CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET)) |
-                   CYC_OVRD_WFI_MODE(3);
-    msr(SYS_IMP_APL_CYC_OVRD, deep_cyc);
-    sysop("dsb sy");
-    sysop("isb");
-
-    if (mrs(ISR_EL1) == 0 && __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0)
-        _deep_wfi_helper();
-
-    msr(SYS_IMP_APL_CYC_OVRD, cyc);
-    sysop("isb");
-
-    __asm__ volatile(
-        ".arch_extension fp\n\t"
-        "ldp q0,  q1,  [%0, #(0*16)]\n\t"
-        "ldp q2,  q3,  [%0, #(2*16)]\n\t"
-        "ldp q4,  q5,  [%0, #(4*16)]\n\t"
-        "ldp q6,  q7,  [%0, #(6*16)]\n\t"
-        "ldp q8,  q9,  [%0, #(8*16)]\n\t"
-        "ldp q10, q11, [%0, #(10*16)]\n\t"
-        "ldp q12, q13, [%0, #(12*16)]\n\t"
-        "ldp q14, q15, [%0, #(14*16)]\n\t"
-        "ldp q16, q17, [%0, #(16*16)]\n\t"
-        "ldp q18, q19, [%0, #(18*16)]\n\t"
-        "ldp q20, q21, [%0, #(20*16)]\n\t"
-        "ldp q22, q23, [%0, #(22*16)]\n\t"
-        "ldp q24, q25, [%0, #(24*16)]\n\t"
-        "ldp q26, q27, [%0, #(26*16)]\n\t"
-        "ldp q28, q29, [%0, #(28*16)]\n\t"
-        "ldp q30, q31, [%0, #(30*16)]\n\t"
-        :
-        : "r"(qregs)
-        : "memory");
-    msr(FPCR, fpcr);
-    msr(FPSR, fpsr);
-
-    if (enable_fp) {
-        msr(SYS_CPTR_EL2, cptr);
-        sysop("isb");
-    }
-}
-
 bool hv_handle_aura_call(struct exc_info *ctx) {
     if (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
     }
+    if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
+        ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_SLEEP_CTL_MAGIC) {
+        if (ctx->regs[1] == HV_SLEEP_CTL_ENTER_IDLE)
+            hv_el2_cause(HV_EL2_WFI);
+        ctx->regs[0] = hv_sleep_ctl(ctx->regs[1]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_USB_PROXY_CTL_MAGIC) {
+        ctx->regs[0] = usb_proxy_ctl_request(ctx->regs[1]);
+        return true;
+    }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {
-        if (ctx->regs[1] == HV_DEEP_WFI_ENTER &&
-            (chip_id == T6031 ||
-             (chip_id == T6030 && hv_soc_caps_get()->supports_deep_wfi_cap)) &&
-            cpu_features->apple_sysregs_unlocked &&
-            !hv_windows_nested_el2_enabled()) {
+        if (ctx->regs[1] == HV_DEEP_WFI_ENTER && hv_soc_caps_get()->supports_deep_wfi_cap &&
+            cpu_features->apple_sysregs_unlocked) {
             if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
                 __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
                 hv_el2_cause(HV_EL2_WFI);
@@ -1555,7 +1479,9 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
 bool hv_handle_smc(struct exc_info *ctx) {
     if (hv_handle_aura_call(ctx))
         return true;
-    printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
+    /* CPU_SUSPEND is the guest's idle path: logging each call would flood the console. */
+    if (!hv_psci_is_cpu_suspend(ctx->regs[0]))
+        printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
     bool handled_smc = hv_handle_psci_smc(ctx);
     return handled_smc;
 }

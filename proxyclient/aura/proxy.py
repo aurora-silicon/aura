@@ -812,6 +812,7 @@ class AuraProxy(Reloadable):
     P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86  # 0xc85: capture-kit EXIT_SNAPSHOT
     # Windows-only HvXfer bulk channel (src/hv/windows/hv_xfer.c); same opcode as m1n1 j813.
     P_HV_MAP_XFER = 0x1700
+    P_HV_WINDOWS_SECBOOT_PREPARE = 0x1701
     P_HV_WINDOWS_GUEST_RAM = 0xc8c
     P_HV_WINDOWS_CAPS2 = 0xc8d
     P_HV_WINDOWS_AHCI = 0xc8e
@@ -1366,6 +1367,12 @@ class AuraProxy(Reloadable):
         `win`/`win_size` (16 KiB aligned, from the proxy heap). Returns 0 or a
         negative refusal; nothing is mapped on refusal."""
         return self.request(self.P_HV_MAP_XFER, base, win, win_size, signed=True)
+
+    def hv_windows_secboot_prepare(self, mu_pa, mu_size, nvstore_pa=0, nvstore_size=0):
+        """Attach SEP (when applicable) and stage the Windows secboot handoff blob.
+        Returns the physical address of the 368-byte handoff blob, or 0 on error."""
+        return self.request(self.P_HV_WINDOWS_SECBOOT_PREPARE, mu_pa, mu_size,
+                            nvstore_pa, nvstore_size)
 
     def hv_windows_guest_ram(self, base, size, host_top):
         # host_top: top of this launcher's heap (ProxyUtils.heap_top), above aura's heap limit.

@@ -501,7 +501,7 @@ static bool prepare_area(void)
     sysop("dsb sy");
     printf("HV: input: MTP rings [0x%lx, 0x%lx) Normal-NC in the carrier's EL2 map (%lu pages "
            "checked)\n",
-           rings, rings + size, size / MTP_DART_PAGE);
+           rings, rings + size, (unsigned long)(size / MTP_DART_PAGE));
     return true;
 }
 

@@ -27,6 +27,7 @@ struct usb_drd_regs {
     uintptr_t drd_regs;
     uintptr_t drd_regs_unk3;
     uintptr_t atc;
+    uintptr_t atc_evt;
 };
 
 #if USB_IODEV_COUNT > 100
@@ -74,6 +75,14 @@ static bool usb_is_initialized = false;
 #define USB2PHY_MISCTUNE                 0x1c
 #define USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
 #define USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
+
+#define USB2PHY_EVT_CTL        0x00
+#define USB2PHY_EVT_CTL_EVT_EN BIT(0)
+#define USB2PHY_EVT_CTL_LOAD   BIT(3)
+
+#define USB2PHY_SIG_VBUS                                                                           \
+    (USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |                                \
+     USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN)
 
 #define PIPEHANDLER_MUX_CTRL             0x0c
 #define PIPEHANDLER_MUX_CTRL_USB3        0x08
@@ -539,6 +548,8 @@ static int usb_drd_get_regs(u32 idx, struct usb_drd_regs *regs)
         printf("usb: Error getting reg with index 0 for %s.\n", phy_path);
         return -1;
     }
+    regs->atc_evt = 0;
+    (void)adt_get_reg(adt, adt_phy_path, "reg", 1, &regs->atc_evt, NULL);
     if (adt_get_reg(adt, adt_drd_path, "reg", 0, &regs->drd_regs, NULL) < 0) {
         printf("usb: Error getting reg with index 0 for %s.\n", drd_path);
         return -1;
@@ -550,6 +561,124 @@ static int usb_drd_get_regs(u32 idx, struct usb_drd_regs *regs)
 
     return 0;
 }
+
+/*
+ * J514s (Mac15,6: T6030, board 0x04, hv_platform.c's caps entry) runs USB2 through eUSB2
+ * repeaters, and a Windows build hands ports 1 and 2 to the guest. The M1 MISCTUNE/SIG constants
+ * usb_phy_bringup() writes are wrong for them, and atc-phy,t8122 has no tunable_USB2PHY_DFLT to
+ * put the PHY back, so a Windows build on J514s brings up and serves the proxy on USB0 only.
+ * Every other board, J516s and other T6030 boards included, keeps all ports.
+ */
+static inline bool usb_j514s_windows_ports(void)
+{
+#ifdef AURA_WINDOWS
+    return chip_id == T6030 && board_id == 0x04;
+#else
+    return false;
+#endif
+}
+
+#ifdef AURA_WINDOWS
+static uintptr_t usb0_proxy_phy_base;
+static uintptr_t usb0_proxy_evt_base;
+static bool usb0_proxy_eusb2;
+static u32 usb_proxy_pending_ctl;
+
+static void usb_usb2phy_power_off_regs(uintptr_t atc)
+{
+    set32(atc + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    udelay(10);
+    set32(atc + USB2PHY_CTL, USB2PHY_CTL_RESET);
+    udelay(10);
+    clear32(atc + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+    udelay(10);
+    set32(atc + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+    udelay(10);
+    set32(atc + USB2PHY_MISCTUNE,
+          USB2PHY_MISCTUNE_APBCLK_GATE_OFF | USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+    udelay(10);
+    clear32(atc + USB2PHY_SIG, USB2PHY_SIG_VBUS);
+    udelay(10);
+    mask32(atc + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_ISOLATION);
+    udelay(10);
+}
+
+static void usb_usb2phy_power_on_device_begin_regs(uintptr_t atc, uintptr_t atc_evt)
+{
+    mask32(atc + USB2PHY_SIG, USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS, USB2PHY_SIG_VBUS);
+    udelay(10);
+    clear32(atc + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+    udelay(10);
+    clear32(atc + USB2PHY_CTL, USB2PHY_CTL_RESET);
+    udelay(10);
+    clear32(atc + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    udelay(10);
+    if (atc_evt) {
+        set32(atc_evt + USB2PHY_EVT_CTL, USB2PHY_EVT_CTL_EVT_EN | USB2PHY_EVT_CTL_LOAD);
+        udelay(10);
+    }
+    set32(atc + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+    udelay(10);
+    clear32(atc + USB2PHY_MISCTUNE,
+            USB2PHY_MISCTUNE_APBCLK_GATE_OFF | USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+}
+
+static void usb_usb2phy_power_on_device_finish_regs(uintptr_t atc)
+{
+    mask32(atc + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_RUN);
+}
+
+bool usb_proxy_phy_supported(void)
+{
+    return usb0_proxy_eusb2 && usb0_proxy_phy_base != 0;
+}
+
+void usb_proxy_phy_power_off(void)
+{
+    if (!usb_proxy_phy_supported())
+        return;
+    usb_usb2phy_power_off_regs(usb0_proxy_phy_base);
+}
+
+void usb_proxy_phy_power_on_begin(void)
+{
+    if (!usb_proxy_phy_supported())
+        return;
+    usb_usb2phy_power_on_device_begin_regs(usb0_proxy_phy_base, usb0_proxy_evt_base);
+}
+
+void usb_proxy_phy_power_on_finish(void)
+{
+    if (!usb_proxy_phy_supported())
+        return;
+    usb_usb2phy_power_on_device_finish_regs(usb0_proxy_phy_base);
+}
+
+u64 usb_proxy_ctl_request(u64 action)
+{
+    if (!usb_proxy_phy_supported())
+        return 0;
+    if (action < USB_DWC3_PROXY_CTL_REATTACH || action > USB_DWC3_PROXY_CTL_PAUSE)
+        return 0;
+    __atomic_store_n(&usb_proxy_pending_ctl, (u32)action, __ATOMIC_RELEASE);
+    return 1;
+}
+
+void usb_proxy_ctl_service(iodev_id_t iodev)
+{
+    if (!usb_proxy_phy_supported())
+        return;
+    u32 action = __atomic_exchange_n(&usb_proxy_pending_ctl, 0, __ATOMIC_ACQ_REL);
+    if (!action)
+        return;
+    if (iodev < IODEV_USB0 || iodev >= IODEV_USB0 + USB_IODEV_COUNT)
+        return;
+    dwc3_dev_t *dev = iodev_get_opaque(iodev);
+    if (!dev)
+        return;
+    usb_dwc3_proxy_ctl(dev, action);
+}
+#endif
 
 int usb_phy_bringup(u32 idx)
 {
@@ -584,6 +713,31 @@ int usb_phy_bringup(u32 idx)
 
     if (chip_id == T8140 && idx == 0)
         return usb_cdc_atc_power_on(usb_regs.drd_regs_unk3);
+
+#ifdef AURA_WINDOWS
+    if (usb_j514s_windows_ports() && idx == 0) {
+        usb0_proxy_phy_base = usb_regs.atc;
+        usb0_proxy_evt_base = usb_regs.atc_evt;
+        usb0_proxy_eusb2 = true;
+
+        /*
+         * J514s runs Port 0 USB2 through an eUSB2 repeater. Isolate/reset the
+         * USB2 PHY first, release DWC3 on DUMMY PIPE, then execute the T8122
+         * device-mode power-on sequence (including USB2 event block and
+         * APB_RESET_N) so the PHY and repeater synchronize cleanly on both
+         * tethered and hot-plugged boots.
+         */
+        usb_usb2phy_power_off_regs(usb_regs.atc);
+        write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DUMMY);
+        write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_NONSELECTED_OVERRIDE, 0x9332);
+        write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+        udelay(1000);
+        usb_usb2phy_power_on_device_begin_regs(usb_regs.atc, usb_regs.atc_evt);
+        udelay(5000);
+        usb_usb2phy_power_on_device_finish_regs(usb_regs.atc);
+        return 0;
+    }
+#endif
 
     write32(usb_regs.atc + USB2PHY_SIG, 0x01c1000f);
     write32(usb_regs.atc + USB2PHY_CTL, USB2PHY_CTL_RESET | USB2PHY_CTL_PORT_RESET);
@@ -890,6 +1044,13 @@ static int usb_init_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
     if (tps6598x_disable_irqs(tps, &tps6598x_irq_state[idx]))
         printf("usb: unable to disable IRQ masks for %s.\n", hpm_path);
 
+    if (usb_j514s_windows_ports() && idx == 0) {
+        /* Keep the DFU proxy port controller awake for USB2 hot-plug and prefer UFP data role. */
+        tps6598x_keep_awake(tps);
+        if (tps6598x_ensure_ufp(tps) < 0)
+            printf("usb: SWUF on %s failed (non-fatal)\n", hpm_path);
+    }
+
     return 0;
 }
 
@@ -899,11 +1060,14 @@ static int usb_init_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
  * MISCTUNE/SIG constants usb_phy_bringup() writes are wrong for them, and atc-phy,t8122 has no
  * tunable_USB2PHY_DFLT to put the PHY back, so a Windows build on J514s brings up and serves the
  * proxy on USB0 only. Every other board, J516s and other T6030 boards included, keeps all ports.
+ *
+ * J613 (Mac15,12: T8122, board 0x30) has the same atc-phy,t8122 without tunable_USB2PHY_DFLT, so
+ * its port 1 needs the same PMGR reset before the guest gets it.
  */
-static inline bool usb_j514s_windows_ports(void)
+static inline bool usb_windows_proxy_usb0_only(void)
 {
 #ifdef AURA_WINDOWS
-    return chip_id == T6030 && board_id == 0x04;
+    return (chip_id == T6030 && board_id == 0x04) || (chip_id == T8122 && board_id == 0x30);
 #else
     return false;
 #endif
@@ -944,7 +1108,7 @@ void usb_init(void)
     tps6598x_foreach_hpm(usb_init_match, usb_init_one, NULL);
 
     for (int idx = 0; idx < USB_IODEV_COUNT; ++idx) {
-        if (usb_j514s_windows_ports() && idx != 0)
+        if (usb_windows_proxy_usb0_only() && idx != 0)
             continue;
         usb_phy_bringup(idx); /* Fails on missing devices, just continue */
     }
@@ -975,6 +1139,9 @@ static int usb_hpm_restore_irqs_one(char *hpm_path, tps6598x_dev_t *tps, void *u
 
     if (tps6598x_restore_irqs(tps, &tps6598x_irq_state[idx]))
         printf("usb: unable to restore IRQ masks for %s\n", hpm_path);
+
+    if (usb_j514s_windows_ports() && idx == 0)
+        tps6598x_keep_awake(tps);
 
     return 0;
 }
@@ -1037,7 +1204,7 @@ void usb_iodev_init(void)
         return;
 
     for (int i = FIRST_USB_IODEV; i < USB_IODEV_COUNT; i++) {
-        if (usb_j514s_windows_ports() && i != 0)
+        if (usb_windows_proxy_usb0_only() && i != 0)
             continue;
         dwc3_dev_t *opaque;
         struct iodev *usb_iodev;
@@ -1129,7 +1296,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         u64 pipe = regs.drd_regs_unk3;
         u64 usb2 = regs.atc;
 
-        if (usb_j514s_windows_ports())
+        if (usb_windows_proxy_usb0_only())
             printf("USB%u: pre-release (AON_GEN=0x%x MUX=0x%x NSO=0x%x USBCTL=0x%x CTL=0x%x "
                    "SIG=0x%x MISCTUNE=0x%x)\n",
                    idx, read32(pipe + PIPEHANDLER_AON_GEN), read32(pipe + PIPEHANDLER_MUX_CTRL),
@@ -1155,7 +1322,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
             udelay(10);
             clear32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, BIT(16)); /* BOOT_HOLD */
             set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
-        } else if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034) {
+        } else if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8122) {
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x38, 0);
             udelay(10);
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x7, 2);
@@ -1169,7 +1336,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
             set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
         }
 
-        /* On J514s, Stage 1 aura-stage1.macho already ran usb_phy_bringup() with M1
+        /* On J514s and J613, Stage 1 aura-stage1.macho already ran usb_phy_bringup() with M1
          * constants (MISCTUNE=0x008c0813, SIG=0x01c1000f) before chainloading us, and
          * atc-phy,t8122 has no tunable_USB2PHY_DFLT to restore them. Both clock-gates
          * on /arm-io/atc-phyN are virtual wrappers, so reset the dedicated real PMGR
@@ -1177,7 +1344,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
          * defaults before configuring HOST role. pmgr_reset() looks each name up in the
          * ADT's PMGR device table. A port whose reset or re-power fails stays clamped
          * and parked on the dummy PHY and is not configured for the guest. */
-        if (usb_j514s_windows_ports() && idx != 0) {
+        if (usb_windows_proxy_usb0_only() && idx != 0) {
             char dev_usb[24], dev_aon[24];
             snprintf(dev_usb, sizeof(dev_usb), "ATC%u_USB", idx);
             snprintf(dev_aon, sizeof(dev_aon), "ATC%u_USB_AON", idx);

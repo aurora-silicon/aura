@@ -134,6 +134,8 @@ class HV(Reloadable):
         self.windows_ecpu_boot_state = 0
         self.windows_unified_display = "disabled"
         self.windows_tso = False
+        self.windows_winsleep = False
+        self.windows_winhib = False
         self.windows_mtp_ready = False
         self.windows_mtp_attempted = False
         self.windows_initialized = False
@@ -2443,6 +2445,7 @@ class HV(Reloadable):
                 self._hide_windows_t8152_nodes()
                 self._windows_t8152_ahci_property()
             from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY, MTP_PROFILES,
+                                   PSCI_SUSPEND_PROPERTY, S0IX_PROPERTY, HIBER_WRITE_PROPERTY,
                                    CPUFREQ_PROPERTY, cpufreq_handoff_marker,
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
@@ -2480,6 +2483,19 @@ class HV(Reloadable):
                     raise ValueError(f"MTP handoff profile {self.windows_mtp!r} does not match target")
             chosen._properties[MTP_DISABLED_PROPERTY] = 1
             chosen._types[MTP_DISABLED_PROPERTY] = (Int32ul, False)
+            # Unified sleep & hibernation contract (matches hv_boot_windows_mu_standalone).
+            chosen._properties[PSCI_SUSPEND_PROPERTY] = 1
+            chosen._types[PSCI_SUSPEND_PROPERTY] = (Int32ul, False)
+            chosen._properties.pop(S0IX_PROPERTY, None)
+            chosen._types.pop(S0IX_PROPERTY, None)
+            if getattr(self, "windows_winsleep", False):
+                chosen._properties[S0IX_PROPERTY] = 1
+                chosen._types[S0IX_PROPERTY] = (Int32ul, False)
+            chosen._properties.pop(HIBER_WRITE_PROPERTY, None)
+            chosen._types.pop(HIBER_WRITE_PROPERTY, None)
+            if getattr(self, "windows_winhib", False):
+                chosen._properties[HIBER_WRITE_PROPERTY] = 1
+                chosen._types[HIBER_WRITE_PROPERTY] = (Int32ul, False)
             if self.windows_n1 in ("j813-v1", "j813-acquire-v1"):
                 if chosen.chip_id != 0x8142 or self.adt.model != "Mac17,3":
                     raise ValueError("N1 handoff requires the J813 target")
@@ -2636,6 +2652,14 @@ class HV(Reloadable):
         self.bootargs_off = image_size
         bootargs_size = 0x4000
         image_size += bootargs_size
+        self.windows_nvstore_pa = 0
+        self.windows_nvstore_size = 0
+        nvstore_off = 0
+        nvstore_size = 0
+        if self.windows:
+            nvstore_off = align_up(image_size, 0x10000)
+            nvstore_size = 0x80000
+            image_size = nvstore_off + nvstore_size
 
         print(f"Total region size: 0x{image_size:x} bytes")
 
@@ -2659,6 +2683,9 @@ class HV(Reloadable):
             # Arm UEFI runtime regions require 64-KiB alignment.
             guest_base = align_up(guest_base, 0x10000)
         self.guest_base = guest_base
+        if self.windows and nvstore_size:
+            self.windows_nvstore_pa = guest_base + nvstore_off
+            self.windows_nvstore_size = nvstore_size
         mem_top = ram_hi if t8152 else self.u.ba.phys_base + self.u.ba.mem_size
         mem_size = mem_top - phys_base
         if self.windows and (entryoffset < 0 or entryoffset >= len(image) or entryoffset % 4 or

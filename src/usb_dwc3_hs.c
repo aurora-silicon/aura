@@ -17,4 +17,5 @@
 #define usb_dwc3_vuart_write    usb_dwc3_hs_vuart_write
 #define usb_dwc3_vuart_poll     usb_dwc3_hs_vuart_poll
 #define usb_dwc3_console_write  usb_dwc3_hs_console_write
+#define usb_dwc3_proxy_ctl      usb_dwc3_hs_proxy_ctl
 #include "usb_dwc3_impl.inc"

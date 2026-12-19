@@ -714,6 +714,17 @@ bool rtkit_idle(struct rtkit_dev *r)
     (void)r;
     return true;
 }
+bool rtkit_idle_late(struct rtkit_dev *r)
+{
+    (void)r;
+    return true;
+}
+bool rtkit_idle_wait(struct rtkit_dev *r, u32 timeout_usec)
+{
+    (void)r;
+    (void)timeout_usec;
+    return true;
+}
 int rtkit_probe_hello(struct asc_dev *asc)
 {
     (void)asc;

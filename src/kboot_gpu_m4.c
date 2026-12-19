@@ -57,6 +57,37 @@ static int reserve_range(void *dt, struct gpu_m4_range range)
     return fdt_add_mem_rsv(dt, range.base, range.size);
 }
 
+static int dt_read_named_reg(const void *dt, int node, const char *name, u64 *base, u64 *size)
+{
+    int idx = fdt_stringlist_search(dt, node, "reg-names", name);
+    if (idx < 0)
+        return -1;
+    int len;
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+    if (!reg || len <= 0 || (len % 16) != 0 || (idx + 1) * 16 > len)
+        return -1;
+    *base = fdt64_ld(&reg[idx * 2]);
+    *size = fdt64_ld(&reg[idx * 2 + 1]);
+    return *size ? 0 : -1;
+}
+
+static int dt_read_mbox_irqs(const void *dt, int gpu, u32 dt_irq[4])
+{
+    int len;
+    const fdt32_t *mb = fdt_getprop(dt, gpu, "mboxes", &len);
+    if (!mb || len < (int)sizeof(fdt32_t))
+        return -1;
+    int mbox = fdt_node_offset_by_phandle(dt, fdt32_ld(&mb[0]));
+    if (mbox < 0)
+        return -1;
+    const fdt32_t *irqs = fdt_getprop(dt, mbox, "interrupts", &len);
+    if (!irqs || len != 12 * (int)sizeof(fdt32_t))
+        return -1;
+    for (unsigned i = 0; i < 4; i++)
+        dt_irq[i] = fdt32_ld(&irqs[i * 3 + 1]);
+    return 0;
+}
+
 static int publish_gpu_m4(void *dt)
 {
     int gpu = fdt_path_offset(dt, "gpu");
@@ -74,21 +105,34 @@ static int publish_gpu_m4(void *dt)
     int ret = fdt_delprop(dt, gpu, "apple,g16-handoff-version");
     if (ret && ret != -FDT_ERR_NOTFOUND)
         return ret;
+    ret = fdt_delprop(dt, gpu, "apple,gpu-handoff-version");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return ret;
 
     int sgx_path[8], asc_path[8];
     int sgx = adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path);
     int asc = adt_path_offset_trace(adt, "/arm-io/gfx-asc", asc_path);
     if (sgx < 0 || asc < 0)
         return -1;
-    u64 base, size;
-    if (adt_get_reg(adt, sgx_path, "reg", 0, &base, &size) < 0 || base != 0x300000000 ||
-        size != 0x4000000 || adt_get_reg(adt, asc_path, "reg", 0, &base, &size) < 0 ||
-        base != 0x302600000 || size != 0x88000)
+
+    u64 dt_sgx_base, dt_sgx_size, dt_asc_base, dt_asc_size;
+    u32 dt_irq[4];
+    if (dt_read_named_reg(dt, gpu, "sgx", &dt_sgx_base, &dt_sgx_size) ||
+        dt_read_named_reg(dt, gpu, "asc", &dt_asc_base, &dt_asc_size) ||
+        dt_read_mbox_irqs(dt, gpu, dt_irq))
         return -1;
 
+    u64 base, size;
+    if (adt_get_reg(adt, sgx_path, "reg", 0, &base, &size) < 0 || base != dt_sgx_base ||
+        size != dt_sgx_size || adt_get_reg(adt, asc_path, "reg", 0, &base, &size) < 0 ||
+        base != dt_asc_base || size < dt_asc_size)
+        return -1;
+
+    /* ADT gfx-asc lists {send-not-empty, send-empty, recv-not-empty, recv-empty};
+     * DT agx_mbox lists {send-empty, send-not-empty, recv-empty, recv-not-empty}. */
     u32 irq[4];
-    if (read_exact(asc, "interrupts", irq, sizeof(irq)) || irq[0] != 994 || irq[1] != 993 ||
-        irq[2] != 996 || irq[3] != 995)
+    if (read_exact(asc, "interrupts", irq, sizeof(irq)) || irq[0] != dt_irq[1] ||
+        irq[1] != dt_irq[0] || irq[2] != dt_irq[3] || irq[3] != dt_irq[2])
         return -1;
 
     const char *properties[] = {
@@ -125,7 +169,10 @@ static int publish_gpu_m4(void *dt)
 
     fdt64_t vas[3];
     fdt32_t flags[3];
-    u64 va = 0xfffffc0000000000;
+    /* Firmware segments live at contiguous 16 KiB-aligned kernel-half UAT VAs. */
+    u64 va = fw.seg[0].iova;
+    if (va < 0xffff800000000000ULL || (va & (SZ_16K - 1)))
+        return -1;
     for (unsigned i = 0; i < fw.count; i++) {
         const struct adt_segment_ranges *seg = &fw.seg[i];
         if (!valid_range((struct gpu_m4_range){seg->phys, seg->size}) || seg->remap != seg->phys ||
@@ -168,7 +215,8 @@ static int publish_gpu_m4(void *dt)
     gpu = fdt_path_offset(dt, "gpu");
     if (fdt_setprop(dt, gpu, "apple,firmware-segment-vas", vas, fw.count * sizeof(vas[0])) ||
         fdt_setprop(dt, gpu, "apple,firmware-segment-flags", flags, fw.count * sizeof(flags[0])) ||
-        fdt_setprop_u32(dt, gpu, "apple,g16-handoff-version", shape + 1))
+        fdt_setprop_u32(dt, gpu, "apple,g16-handoff-version", shape + 1) ||
+        fdt_setprop_u32(dt, gpu, "apple,gpu-handoff-version", shape + 1))
         return -1;
     printf("FDT: GPU: published M4 G16 memory resources (%u firmware segments) without starting "
            "the GPU\n",
@@ -189,8 +237,8 @@ int dt_set_gpu_m4(void *dt)
     /* Native graphics is optional. Never admit a partially refreshed epoch,
      * but keep the firmware framebuffer and unrelated boot devices usable.
      * Reservations already published are conservative and may remain. */
-    const char *properties[] = {"apple,g16-handoff-version", "apple,firmware-segment-vas",
-                                "apple,firmware-segment-flags"};
+    const char *properties[] = {"apple,g16-handoff-version", "apple,gpu-handoff-version",
+                                "apple,firmware-segment-vas", "apple,firmware-segment-flags"};
     gpu = fdt_path_offset(dt, "gpu");
     for (unsigned i = 0; i < sizeof(properties) / sizeof(properties[0]); i++) {
         int ret = fdt_delprop(dt, gpu, properties[i]);
