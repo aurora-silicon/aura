@@ -15,7 +15,9 @@ extern u8 *secondary_stacks[SECONDARY_STACKS];
 extern u8 *secondary_stacks_el3[MAX_EL3_CPUS];
 #else
 extern u8 secondary_stacks[SECONDARY_STACKS][SECONDARY_STACK_SIZE];
+#if !defined(ESP_STAGE2) || !defined(TPM_GUEST)
 extern u8 secondary_stacks_el3[MAX_EL3_CPUS][SECONDARY_STACK_SIZE];
+#endif
 #endif
 
 void smp_secondary_entry(void);

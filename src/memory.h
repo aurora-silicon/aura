@@ -79,6 +79,9 @@ int memory_fw_ro_range(u64 *start, u64 *end);
 int mmu_init_secondary(int cpu);
 void mmu_init_secondary_local(void);
 void mmu_publish_secondary(void);
+#ifdef TPM_GUEST
+int mmu_relocate_pagetables(void);
+#endif
 void mmu_shutdown(void);
 void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perms);
 void mmu_map_uncached(u64 base, u64 size);

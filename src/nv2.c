@@ -11,6 +11,8 @@
 #include "smp.h"
 #include "sptm_virt.h"
 #include "string.h"
+#include "tpm_guest.h"
+#include "tpm_guest_vel2.h"
 #include "utils.h"
 
 /*
@@ -192,6 +194,9 @@ struct nv2_cpu {
     /* Set once this CPU has run a guest hypervisor (see nv2_child_enter). */
     bool nested_mode;
     u64 vcptr; /* L1's CPTR_EL2 as written, all bits, in nested mode */
+#ifdef TPM_GUEST
+    u64 tcr_el2; /* L1's TCR_EL2 as written (its non-VHE layout when it cleared E2H) */
+#endif
 
     /* EL2 registers that trap under NV2 and are held here for L1. */
     u64 cnthctl, mdcr, hacr, actlr, hpfar, sre, cntkctl12, spsr32[4];
@@ -677,6 +682,12 @@ static u64 nv2_child_hcr(u64 vhcr)
     u64 hcr = (vhcr & CHILD_HCR_PASS) | HCR_RW | HCR_E2H;
     if (vhcr & HCR_VM)
         hcr |= HCR_TSC | HCR_TWI; /* SMC has no EL3 here; WFI wipes registers */
+#ifdef TPM_GUEST
+    /* A child that L1 runs without a stage 2 of its own still runs under aura's (installed:
+     * nv2_child_enter changes VTTBR only for a child with HCR.VM). */
+    else if (nv2_l1_vttbr)
+        hcr |= HCR_VM | HCR_TSC;
+#endif
     return hcr;
 }
 
@@ -727,22 +738,37 @@ static bool nv2_child_enter(struct nv2_cpu *c, u64 spsr, u64 elr)
 
     /* Under SPTM the host (SPTM/TXM/XNU) and this EL1 guest also differ in Apple's per-level
      * registers: switch them around the EL1 file swap, as for cL4 (sptm_virt_cl4.c). */
+#ifdef SPTM_VIRT
     if (nv2_guarded)
         sptm_virt_world_child_pre_enter();
+#endif
     nv2_bank_save(c->parent);
     c->parent_sp1 = mrs(SP_EL1);
     c->parent_cntkctl = mrs(SYS_CNTKCTL_EL12);
     nv2_bank_load(c->vncr);
     msr(SP_EL1, VN(c, V_SP_EL1));
     msr(SYS_CNTKCTL_EL12, c->cntkctl12);
+#ifdef SPTM_VIRT
     if (nv2_guarded)
         sptm_virt_world_child_post_enter();
+#endif
 
     /* L1's CPACR_EL1 is its VHE CPTR_EL2: it is the child's trap control. */
     msr(SYS_CPTR_EL2, (c->nested_mode ? c->vcptr : c->parent[V_CPACR / 8]) & CPTR_GUEST_MASK);
     msr(SYS_HFGITR_EL2, VN(c, V_HFGITR)); /* not L1's VMALLE1 traps */
 
     if (vm) {
+#ifdef TPM_GUEST
+        /* P1 gap (docs/tpm-guest.md): L1's stage 2 for its guest replaces aura's instead of being
+         * composed with it, so a guest of L1 reaches every PA L1's tables name. */
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            printf("TPMG: cpu%d runs a guest of the OS on the OS's own stage 2 (not composed with "
+                   "aura's: P1 isolation gap)\n",
+                   smp_id());
+        }
+#endif
         msr(VTTBR_EL2, VN(c, V_VTTBR));
         msr(VTCR_EL2, VN(c, V_VTCR));
         msr(VPIDR_EL2, VN(c, V_VPIDR));
@@ -779,6 +805,14 @@ static bool nv2_child_enter(struct nv2_cpu *c, u64 spsr, u64 elr)
     c->child = true;
     c->vm = vm;
     c->n_entry++;
+#ifdef TPMG_LINUX_DIAG
+    {
+        static u32 child_n;
+        if (child_n++ < 8)
+            printf("NV2-CHILD #%u c%d elr=0x%lx spsr=0x%lx vhcr=0x%lx vm=%d\n", child_n, smp_id(),
+                   elr, spsr, vhcr, vm);
+    }
+#endif
     nv2_trace(NV2_T_ENTER, elr, spsr, vhcr, VN(c, V_VTTBR), VN(c, V_VTCR), VN(c, V_ICH_HCR));
     return true;
 }
@@ -841,16 +875,20 @@ static void nv2_child_exit(struct nv2_cpu *c, int kind, u64 esr)
         msr(AVNCR_EL2, (u64)c->avncr);
         c->nested = false;
     }
+#ifdef SPTM_VIRT
     if (nv2_guarded)
         sptm_virt_world_child_pre_exit();
+#endif
     nv2_bank_save(c->vncr);
     VN(c, V_SP_EL1) = mrs(SP_EL1);
     c->cntkctl12 = mrs(SYS_CNTKCTL_EL12);
     nv2_bank_load(c->parent);
     msr(SP_EL1, c->parent_sp1);
     msr(SYS_CNTKCTL_EL12, c->parent_cntkctl);
+#ifdef SPTM_VIRT
     if (nv2_guarded)
         sptm_virt_world_child_post_exit();
+#endif
     msr(SYS_HFGITR_EL2, c->l1_hfgitr);
     msr(HCR_EL2, c->hcr);
 
@@ -1094,6 +1132,14 @@ static void nv2_note_unknown(struct nv2_cpu *c, u64 key, bool read)
 {
     c->n_unknown++;
     c->last_unknown = key | ((u64)read << 63);
+#ifdef TPMG_LINUX_DIAG
+    {
+        static u32 unk_n;
+        if (unk_n++ < 24)
+            printf("NV2-UNK #%u c%d key=0x%lx %s pc=0x%lx\n", unk_n, smp_id(), key,
+                   read ? "R" : "W", mrs(ELR_EL2));
+    }
+#endif
     nv2_trace(NV2_T_UNKNOWN, key, read, mrs(ELR_EL2), 0, 0, 0);
 }
 
@@ -1283,6 +1329,11 @@ static bool nv2_sysreg_do(struct nv2_cpu *c, u64 *regs, u64 esr)
                 value = c->nested_mode ? c->vcptr : mrs(SYS_CPACR_EL12);
             } else {
                 c->vcptr = value;
+#ifdef TPM_GUEST
+                /* A guest that cleared E2H in its HCR_EL2 view writes the non-VHE layout. */
+                if (key == KEY(3, 4, 1, 1, 2) && !c->nested_mode)
+                    value = tpmg_vel2_cptr(value, VN(c, V_HCR) & HCR_E2H);
+#endif
                 msr(SYS_CPACR_EL12, value);
             }
             break;
@@ -1311,10 +1362,22 @@ static bool nv2_sysreg_do(struct nv2_cpu *c, u64 *regs, u64 esr)
                 msr(SYS_TTBR1_EL12, value);
             break;
         case KEY(3, 4, 2, 0, 2):
+#ifdef TPM_GUEST
+            /* TCR_EL2: with E2H the TCR_EL1 layout, as is; without, the non-VHE layout (PS at
+             * [18:16]), converted, and read back as written. */
+            if (read) {
+                value = (VN(c, V_HCR) & HCR_E2H) ? mrs(SYS_TCR_EL12) : c->tcr_el2;
+            } else {
+                c->tcr_el2 = value;
+                msr(SYS_TCR_EL12,
+                    tpmg_vel2_tcr(value, VN(c, V_HCR) & HCR_E2H, mrs(ID_AA64MMFR0_EL1) & 0xf));
+            }
+#else
             if (read)
                 value = mrs(SYS_TCR_EL12);
             else
                 msr(SYS_TCR_EL12, value);
+#endif
             break;
         case KEY(3, 4, 5, 1, 0):
             if (read)
@@ -1457,10 +1520,15 @@ static bool nv2_sysreg_do(struct nv2_cpu *c, u64 *regs, u64 esr)
             slot = &c->agt_hp_ctl;
             break;
         case KEY(3, 4, 15, 4, 7): /* AMX_CTL_EL2: the guest hypervisor's AMX policy, applied */
+#ifdef SPTM_VIRT
             if (read)
                 value = nv2_guarded ? sptm_virt_amx_ctl_el2_read() : 0;
             else if (nv2_guarded)
                 sptm_virt_amx_ctl_el2_write(value);
+#else
+            if (read)
+                value = 0;
+#endif
             break;
         case KEY(3, 1, 15, 7, 4):
             /* ACNTHV_CTL_EL2: XNU's kernel timer runs at EL2 on bare metal, and L1's hyp timers
@@ -1477,7 +1545,13 @@ static bool nv2_sysreg_do(struct nv2_cpu *c, u64 *regs, u64 esr)
                 nv2_note_unknown(c, key, read);
                 value = 0;
             } else {
+#ifdef TPM_GUEST
+                /* Not a register a Linux or U-Boot guest uses, and not known to exist at EL2 on
+                 * every SoC: an access that UNDEFs here would be aura's own fault. */
+                nv2_note_unknown(c, key, read);
+#else
                 msr(sys_reg(3, 1, 15, 7, 4), value);
+#endif
             }
             break;
         case KEY(3, 5, 15, 1, 6):
@@ -1507,8 +1581,10 @@ static bool nv2_sysreg_do(struct nv2_cpu *c, u64 *regs, u64 esr)
         default:
             /* Under SPTM the host's _EL12 view of a per-level register is the store the world
              * switch loads into its EL1 child. */
+#ifdef SPTM_VIRT
             if (nv2_guarded && op0 == 3 && (slot = sptm_virt_vel1_slot(op1, crn, crm, op2)))
                 break;
+#endif
             nv2_note_unknown(c, key, read);
             value = 0;
             break;
@@ -1584,6 +1660,17 @@ static void nv2_inject_self(u64 esr)
     msr(SPSR_EL2, nv2_entry_pstate(spsr));
 }
 
+#ifdef TPM_GUEST
+/* tpm_guest.c: deliver a synchronous exception to the OS at its virtual EL2 vector, as one taken
+ * from where it was (FAR set for an abort). */
+void nv2_inject_guest(u64 esr, u64 far)
+{
+    msr(SYS_FAR_EL12, far);
+    nv2_inject_self(esr);
+}
+#endif
+
+#ifndef TPM_GUEST
 /*
  * An exception the guest took at virtual EL2, forwarded by aura's own EL1 vector table: each of
  * its sixteen slots is an `hvc 0x10 + slot`, so the slot says which vector the hardware picked.
@@ -1614,6 +1701,7 @@ static bool nv2_inject_forwarded(struct nv2_cpu *c, unsigned slot)
     sysop("isb");
     return true;
 }
+#endif
 
 bool nv2_handle_sync(u64 *regs)
 {
@@ -1649,9 +1737,23 @@ bool nv2_handle_sync(u64 *regs)
     }
 
     switch (ec) {
+#ifdef TPM_GUEST
+        case ESR_EC_DABORT_LOWER:
+        case ESR_EC_IABORT_LOWER:
+            /* A stage-2 fault: a trapped page (the TIS window, a CPU entry register) or aura's
+             * own memory (tpm_guest.c). */
+            return nv2_l1_vttbr && tpmg_s2_abort(regs, ec == ESR_EC_IABORT_LOWER);
+        case ESR_EC_SMC:
+            /* HCR.TSC: the OS's PSCI calls (tpm_guest.c). */
+            return tpmg_psci_smc(regs);
+        case ESR_EC_WFI:
+            /* HCR.TWI: intercept WFI so guest CYC_OVRD deep power-down cannot wipe EL2. */
+            return !(esr & 1) && tpmg_handle_wfi();
+#else
         case ESR_EC_DABORT_LOWER:
             /* A stage-2 fault on one of the pages aura traps (sptm_virt_s2.c). */
             return nv2_l1_vttbr && sptm_virt_s2_dabort(regs);
+#endif
         case 0x1a:
             return nv2_eret(c);
         case ESR_EC_MSR:
@@ -1662,9 +1764,11 @@ bool nv2_handle_sync(u64 *regs)
              * return path. */
             if ((esr & 0xffff) == 1 && nv2_probe_active)
                 return false;
+#ifndef TPM_GUEST
             /* 0x10..0x1f: aura's EL1 vector table forwarding an exception of the guest's own. */
             if (((esr & 0xffff) - 0x10) < 16)
                 return nv2_inject_forwarded(c, (esr & 0xffff) - 0x10);
+#endif
 #ifdef AURACTL
             if (sptm_virt_ctl_hvc(regs, esr)) /* auractl (src/sptm_virt_ctl.c) */
                 return true;
@@ -1809,6 +1913,14 @@ static void nv2_el2_setup(void)
     sysop("isb");
 }
 
+#ifdef TPM_GUEST
+/* tpm_guest.c's smoke run: the same EL2 state the guest entry sets up, before a probe call. */
+void nv2_tpmg_el2_setup(void)
+{
+    nv2_el2_setup();
+}
+#endif
+
 /*
  * Enter the OS at virtual EL2. On top of nv2_el2_setup's passthrough, NV|NV2
  * redirect the OS's EL2 register accesses to this CPU's VNCR/AVNCR pages and
@@ -1834,9 +1946,30 @@ void nv2_enter_os(u64 entry, u64 a0, u64 a1, u64 a2)
      * rewrite the Linux guest needs. The NV|NV2 redirection and ERET gate stay. */
     u64 hcr = (mrs(HCR_EL2) & ~(HCR_TGE | HCR_NV1 | HCR_TTLB)) | HCR_NV | HCR_NV2 | HCR_AT |
               (nv2_guarded ? 0 : HCR_TID3);
+#ifdef SPTM_VIRT
     /* A guarded guest on an MTE SoC tags its memory: let EL1 reach the allocation tags. */
     if (nv2_guarded && sptm_virt_mte())
         hcr |= HCR_ATA;
+#endif
+#ifdef TPM_GUEST
+    /*
+     * The monitor's guest (tpm_guest.c): its SMCs (PSCI) trap here, and aura's stage 2 covers it
+     * from its first instruction. It enters as from reset, MMU off: the hardware EL1 registers are
+     * its virtual EL2 ones, and after a PSCI CPU_OFF they still hold what it left there.
+     */
+    hcr |= HCR_TSC | tpmg_guest_hcr_extra;
+    if (nv2_l1_vttbr) {
+        msr(VTCR_EL2, nv2_l1_vtcr);
+        msr(VTTBR_EL2, nv2_l1_vttbr);
+        hcr |= HCR_VM;
+    }
+    msr(SYS_SCTLR_EL12, TPMG_SCTLR_EL1_MMU_OFF);
+    /* Its virtual EL2 vector base is the hardware VBAR_EL1, which still points at aura's EL1
+     * forwarding table (exception_initialize). That table's HVCs mean something only to an SPTM
+     * guest; a Linux or U-Boot guest that faults before it sets its own vectors should fault at
+     * an address of nobody's, as from reset, not loop through aura. */
+    msr(SYS_VBAR_EL12, 0);
+#endif
     nv2_cpu_arm(&nv2_cpus[cpu], vncr, avncr, hcr);
     nv2_cpus[cpu].scratch = (u64 *)(vncr + 2 * SZ_4K);
 
@@ -1847,10 +1980,25 @@ void nv2_enter_os(u64 entry, u64 a0, u64 a1, u64 a2)
     msr(CNTP_CTL_EL0, 0);
     msr(HCR_EL2, hcr);
     sysop("isb");
+#ifdef TPM_GUEST
+    __asm__ volatile("tlbi vmalls12e1" ::: "memory");
+    sysop("dsb nsh");
+    sysop("isb");
+    /* TPMG_SAMPLE: aura's EL2 timer for this entry, armed after the CNTP_CTL_EL0 clear above
+     * (which used to switch the sampler off before the guest's first instruction). */
+    if (tpmg_guest_timer_cval) {
+        msr(CNTP_CVAL_EL0, tpmg_guest_timer_cval);
+        msr(CNTP_CTL_EL0, 1);
+        tpmg_guest_timer_cval = 0;
+        sysop("isb");
+    }
+#endif
 
+#ifdef SPTM_VIRT
     /* The virtualized SPTM: its per-core state, the last thing before the ERET. */
     if (nv2_guarded)
         sptm_virt_cpu_arm();
+#endif
 
     nv2_enter_el1h(entry, a0, a1, a2);
 }
