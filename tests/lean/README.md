@@ -195,9 +195,9 @@ Isla executes the instructions against the Sail Armv9.4-A specification,
 including the full four-level walk, and checks the candidate executions
 against `aarch64_mmu_strong_ETS.cat`.
 
-Each [test](isla) runs both CPUs at EL2. CPU 0 clears one descriptor,
-issues the monitor's broadcast window and then publishes a flag. CPU 1
-reads the flag, executes DSB and ISB, and loads through the removed
+In each [test](isla) CPU 0 runs at EL2, clears one descriptor, issues
+the monitor's broadcast window and then publishes a flag. CPU 1 runs at
+EL2, or at EL1 in the guest test. It reads the flag, executes DSB and ISB, and loads through the removed
 mapping. Reading the old data after seeing the flag must be forbidden.
 
 * `host` clears the level-3 descriptor with HCR_EL2.E2H and TGE set, so
@@ -236,8 +236,8 @@ descriptions instead.
   the access flag, does not count.
 * **Regimes** states which cached entries each decoded TLBI must cover in
   the VHE host and guest regimes. With E2H set, the broadcast window covers
-  every entry in the issuing CPU's shareable domain and security state,
-  for any ASID, VMID or level and either TGE value. Each entry is matched
+  every entry in the issuing CPU's shareable domain and security state.
+  The stated scope does not select by ASID, VMID, level or TGE. Each entry is matched
   by exactly one of the two instructions, so dropping either loses the
   host or the guest entries. The local window covers only host entries on
   the issuing CPU.
@@ -247,7 +247,8 @@ descriptions instead.
   stays set in the current register value after any sequence of these
   events, including the temporary values, and each internal window
   restores the saved value.
-* **Revocation** combines these with the ordering proofs. Take a remote
+* **Revocation** combines these with the ordering proofs for host
+  Stage-1 walks. Guest walks are not covered. Take a remote
   store that used a writable walk the post-revocation image no longer
   permits. For each differing descriptor, the caller supplies the removing
   write, ordered before the leading DSB directly or through the frame-word
@@ -284,7 +285,7 @@ The next 6,419 rows call the C entry points directly.
   requests that refusal during DMA finalization. Earlier leaf conflicts
   still stop the walk first. The fixture has no monitor window or devices.
 
-The last 267 rows use [ordering.h](ordering.h).
+The next 267 rows use [ordering.h](ordering.h).
 
 * 216 root switches across two logical CPUs check counts at the TTBR0 write
   callback and after return, including reuse, invalid roots and invalid T0SZ.
@@ -301,7 +302,10 @@ The last 267 rows use [ordering.h](ordering.h).
 The final 96 rows check the HCR gates. Each row calls `gl2_pt_set_hcr`
 and `gl2_pt_at_exec` with two words and compares acceptance with the Lean
 predicates. The fixture checks that only an accepted call reaches the
-register or translation callback and that the host value is restored.
+register or translation callback and that SET_HCR back to the host
+baseline is accepted. The save and restore around the maintenance and
+AT_EXEC windows is assembly that the host build does not compile, so
+these rows do not exercise it.
 The words cover all combinations of the five policy bits on two
 backgrounds, then every single-bit change to the sparsest and densest
 accepted guest values.

@@ -44,6 +44,7 @@ check_scope() {
 # The latter must produce a permission fault on a synchronized store.
 for test in inspect remote walk; do
     check_scope "$test.litmus"
+    grep -q 'valid:0' "$test.litmus" || { echo "$test.litmus: no descriptor to protect" >&2; exit 1; }
     sed '1s/$/Protect/; s/valid:0/valid:1, db:0, dbm:0/; s/MMU:Translation/MMU:Permission/' \
         "$test.litmus" > "$tmp/protect.litmus"
     check_scope "$tmp/protect.litmus"
