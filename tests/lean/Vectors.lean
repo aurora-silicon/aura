@@ -3,6 +3,7 @@ import Registers
 import Reuse
 import LifecycleVectors
 import OrderingVectors
+import HCR
 
 /-! Each row contains a tag, two inputs and the expected results.
     The host adapter checks the results against the monitor compiled as C. -/
@@ -68,3 +69,4 @@ def main : IO Unit := do
   LifecycleVectors.adoptions
   OrderingVectors.switches
   OrderingVectors.frames
+  HCR.vectors

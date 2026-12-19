@@ -179,6 +179,83 @@ static void adopt(uint64_t busy, uint64_t pin)
 
 #include "ordering.h"
 
+/* The two HCR gates share the same armed CPU, captured host baseline
+ * and active Stage-2 root. The callbacks never issue hardware operations. */
+struct hcr_fixture {
+	struct gl2_pt_state state;
+	struct gl2_pt_at_req req;
+	uint64_t frame;
+	uint64_t last;
+	unsigned int writes, translations;
+};
+
+static void hcr_write(uint64_t hcr, void *opaque)
+{
+	struct hcr_fixture *f = opaque;
+
+	f->writes++;
+	f->last = hcr;
+}
+
+static uint64_t hcr_at(const struct gl2_pt_at_req *req, void *opaque)
+{
+	struct hcr_fixture *f = opaque;
+
+	f->translations++;
+	return req->hcr_el2;
+}
+
+static bool hcr_allowed(uint64_t hcr, bool at)
+{
+	static const struct gl2_pt_host_ops ops = { .write_hcr = hcr_write, .at_exec = hcr_at };
+	static struct hcr_fixture f;
+	struct gl2_pt_state *s = &f.state;
+	struct gl2_pt_cpu_state *cpu = &s->cpus[0];
+
+	if (!s->active) {
+		s->mode = GL2_PT_MODE_FULL;
+		s->active = s->host_baseline_captured = 1;
+		s->boot.ram_size = sizeof(f.req);
+		s->phys_map_va_base = (uintptr_t)&f.req;
+		s->frame_table_va = (uintptr_t)&f.frame;
+		s->host_ops = &ops;
+		s->host_opaque = &f;
+		s->host_hcr_el2 = GL2_HCR_E2H | GL2_HCR_TGE;
+		s->guest_vbar_el1[0] = 0xffff800000002000ULL;
+		cpu->host_vbar_el1 = 0xffff800000004000ULL;
+		cpu->cpu_state = GL2_PT_CPU_ARMED;
+		cpu->active_s2_root_pa = GL2_PT_PAGE_SIZE;
+		gl2_pt_init_policy_masks(s);
+	}
+	f.writes = f.translations = 0;
+	f.req.hcr_el2 = hcr;
+	uint64_t par;
+	int64_t rc = at ? gl2_pt_at_exec(s, 0, 0, 0, &par) : gl2_pt_set_hcr(s, 0, hcr);
+	bool ok = rc == GL2_PT_OK;
+
+	if ((!ok && rc != GL2_PT_ERR_ACCES) ||
+	    f.writes != (!at && ok) || f.translations != (at && ok) ||
+	    (ok && (at ? par : f.last) != hcr))
+		goto fail;
+	if (at)
+		return ok;
+
+	/* SET_HCR admits the exact host even though it is not a guest. */
+	bool guest = gl2_pt_hcr_guest_valid(s, hcr);
+
+	if (ok != (guest || hcr == s->host_hcr_el2) || cpu->in_guest_ctx != guest)
+		goto fail;
+	if (gl2_pt_set_hcr(s, 0, s->host_hcr_el2) != GL2_PT_OK ||
+	    f.writes != (unsigned int)ok + 1 || f.last != s->host_hcr_el2 ||
+	    cpu->in_guest_ctx || cpu->guest_vbar_active)
+		goto fail;
+	return guest;
+fail:
+	fprintf(stderr, "Unexpected HCR dispatch on vector %u (%#" PRIx64 ", AT=%d)\n",
+		row, hcr, at);
+	exit(1);
+}
+
 int main(void)
 {
 	char tag;
@@ -197,6 +274,12 @@ int main(void)
 		if (scanf("%" SCNu64 " %" SCNu64, &a, &b) != 2)
 			return 1;
 		switch (tag) {
+		case 'H':
+			CHECK(hcr_allowed(a, false));
+			CHECK(hcr_allowed(b, false));
+			CHECK(hcr_allowed(a, true));
+			CHECK(hcr_allowed(b, true));
+			break;
 		case 'U':
 			switch_root(a, b);
 			break;
@@ -253,7 +336,7 @@ int main(void)
 			return 1;
 		}
 	}
-	if (ferror(stdin) || row != 9363) {
+	if (ferror(stdin) || row != 9459) {
 		fprintf(stderr, "Incomplete input, read %u vectors\n", row);
 		return 1;
 	}

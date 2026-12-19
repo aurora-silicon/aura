@@ -93,11 +93,12 @@ LINUX_SPRR_HEADER="$linux/arch/arm64/include/asm/apple_sprr.h" sh tests/run-gl2-
 
 ## AArch64 checks
 
-Run these independently from the Aura root. CI runs both.
+Run these independently from the Aura root. CI runs all three.
 
 ```sh
 sh tests/run-gl2-lean.sh --monitor
 sh tests/run-gl2-herd.sh
+sh tests/run-gl2-isla.sh
 ```
 
 The first command adds a forced rebuild of `build/gl2_ptmon_blob.bin` with
@@ -181,6 +182,80 @@ EL1 or EL2 entries a VHE system covers, actual shareability domains,
 multilevel walks, or combined guest Stage 1 and Stage 2 translation.
 The binary check independently requires both broadcast instructions.
 
+### Multilevel walks and VHE
+
+The third command requires [Isla](https://github.com/rems-project/isla) at
+`e9b5d945`, Z3 4.12.6, the `armv9p4.ir`
+[snapshot](https://github.com/rems-project/isla-snapshots/tree/d8b31014643035a3b11071e56ef30001de3f52ab)
+and the [Arm system models](https://github.com/rems-project/system-semantics-arm-axiomatic-models)
+at `b8832959`. Set `ISLA_DIR`, `ISLA_IR` and `ISLA_MODELS` to these, and
+`ISLA` to the `isla-axiomatic` binary if it is not on `PATH`. The
+[workflow](../../.github/workflows/gl2-lean.yml) lists the exact steps.
+Isla executes the instructions against the Sail Armv9.4-A specification,
+including the full four-level walk, and checks the candidate executions
+against `aarch64_mmu_strong_ETS.cat`.
+
+Each [test](isla) runs both CPUs at EL2. CPU 0 clears one descriptor,
+issues the monitor's broadcast window and then publishes a flag. CPU 1
+reads the flag, executes DSB and ISB, and loads through the removed
+mapping. Reading the old data after seeing the flag must be forbidden.
+
+* `host` clears the level-3 descriptor with HCR_EL2.E2H and TGE set, so
+  the walk uses the VHE host regime.
+* `parent` clears the level-2 table descriptor instead and leaves the old
+  level-3 descriptor in memory. The solver chooses addresses that keep the
+  flag in a different 2 MiB region.
+* `guest` runs CPU 1 at EL1 with E2H and VM set and clears the level-3
+  Stage-2 descriptor. It takes several minutes and runs only with
+  `--guest`, without controls. In one manual run the local-TLBI control
+  admitted the stale read after 28 minutes. The fault control did not
+  finish in that time, so reachability of the guest fault is unchecked.
+
+For the other two tests the runner derives three controls. A local TLBI and no TLBI
+must each admit the stale read. With the broadcast in place, the load must
+be able to reach the fault handler, which shows the forbidden verdict is
+not vacuous. The runner fails on an error, a missing verdict or a timeout.
+
+Isla supports only a 4 KiB granule, so these tests use a different walk
+geometry from the monitor. [Walk.lean](Walk.lean) covers the 16 KiB
+geometry separately. The model records the regime of each TLBI but its
+ordering rules do not use it. With ALLE2IS removed and ALLE1IS kept, the
+host test is still forbidden. These tests therefore cannot show that
+either instruction alone is needed or sufficient for a regime.
+[Regimes.lean](Regimes.lean) states that scope from the Arm register
+descriptions instead.
+
+### Walks, regimes and HCR_EL2
+
+* **Walk** models the standard 16 KiB Stage-1 walk, including the
+  two-entry L0, table checks, L3 pages and 32 MiB L2 blocks. A walk is a
+  list of descriptor reads that need not come from one memory state. If a
+  walk reached a writable frame and the descriptor image after revocation
+  no longer maps it, at least one descriptor the walk read differs from
+  the image in its translation effect. A change to another bit, such as
+  the access flag, does not count.
+* **Regimes** states which cached entries each decoded TLBI must cover in
+  the VHE host and guest regimes. With E2H set, the broadcast window covers
+  every entry in the issuing CPU's shareable domain and security state,
+  for any ASID, VMID or level and either TGE value. Each entry is matched
+  by exactly one of the two instructions, so dropping either loses the
+  host or the guest entries. The local window covers only host entries on
+  the issuing CPU.
+* **HCR** models the monitor's HCR_EL2 policy for one CPU: the host
+  baseline captured by ARM_CPU, SET_HCR, guest entry and exit, the
+  Stage-2 maintenance window and AT_EXEC. From an accepted baseline, E2H
+  stays set in the current register value after any sequence of these
+  events, including the temporary values, and each internal window
+  restores the saved value.
+* **Revocation** combines these with the ordering proofs. Take a remote
+  store that used a writable walk the post-revocation image no longer
+  permits. For each differing descriptor, the caller supplies the removing
+  write, ordered before the leading DSB directly or through the frame-word
+  handoff, and an executed broadcast TLBI whose scope includes the walk's
+  read. Then the inspection after the trailing DSB cannot read a value
+  older than that store. The E2H premise comes from the HCR schedule and
+  the choice of instruction from the regime proof.
+
 ## What is tested
 
 [Vectors.lean](Vectors.lean), [LifecycleVectors.lean](LifecycleVectors.lean)
@@ -223,6 +298,14 @@ The last 267 rows use [ordering.h](ordering.h).
   zero frame to a user L3 table. The test checks both return values, the PTE
   and the frame word. The scheduler need not exercise both orders.
 
+The final 96 rows check the HCR gates. Each row calls `gl2_pt_set_hcr`
+and `gl2_pt_at_exec` with two words and compares acceptance with the Lean
+predicates. The fixture checks that only an accepted call reaches the
+register or translation callback and that the host value is restored.
+The words cover all combinations of the five policy bits on two
+backgrounds, then every single-bit change to the sparsest and densest
+accepted guest values.
+
 Run `sh tests/run-gl2-ptmon.sh` for the separate monitor host suite.
 
 ## Limits
@@ -263,6 +346,13 @@ stale observations for covered remote accesses. They do not establish
 physical completion of every walk or store, local CPU behavior, or the
 full `Completion.Implements` premise on hardware.
 
-Hardware exceptions, DMA enforcement, KVM, Stage-2 translation
-behavior, alternate-granule retyping, the monitor window, reset and sleep
-also remain outside the proofs.
+The walk and regime proofs take the trace of descriptor reads, the
+translation tags, the shareable domain map and delivery of each executed
+broadcast as inputs. No executable model here checks 16 KiB walks or
+separates the EL2 and EL1 invalidation regimes. The HCR model assumes the
+configured masks, accurate register access and no other writer. It does
+not cover entry assembly, traps or abort handling.
+
+Hardware exceptions, DMA enforcement, KVM, Stage-2 table management,
+alternate-granule retyping, the monitor window, reset and sleep also
+remain outside the proofs.
