@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host source rules for the T6050 (J714s) Windows caps, MTP, and AIC alias tables."""
+
+from pathlib import Path
+import re
+
+REPO = Path(__file__).resolve().parents[2]
+PLATFORM = REPO / "src/hv/windows/hv_platform.c"
+MTP = REPO / "src/hv/windows/mtp_handoff.c"
+ALIAS = REPO / "src/hv/windows/hv_aic_alias.c"
+
+
+def caps_rows(text):
+    rows = []
+    depth = 0
+    start = None
+    table = text[text.index("{", text.index("=")):]
+    for i, ch in enumerate(table):
+        if ch == "{":
+            depth += 1
+            if depth == 2:
+                start = i
+        elif ch == "}":
+            if depth == 2:
+                rows.append(table[start:i + 1])
+            depth -= 1
+            if depth == 0:
+                break
+    return rows
+
+
+def field(row, name):
+    m = re.search(rf"\.{name}\s*=\s*([^,]+),", row)
+    return m.group(1).strip() if m else None
+
+
+def test_every_t6050_row_names_the_timer_ppis():
+    rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "chip_id") == "T6050"]
+    boards = sorted(field(r, "board_id") for r in rows)
+    assert "0" in boards and "0x08" in boards, boards
+    for row in rows:
+        board = field(row, "board_id")
+        assert field(row, "gic_timer_p_ppi") == "17", f"T6050 board {board}"
+        assert field(row, "gic_timer_v_ppi") == "18", f"T6050 board {board}"
+
+
+def test_t6050_board_rows_precede_the_chip_default():
+    rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "chip_id") == "T6050"]
+    assert field(rows[-1], "board_id") == "0"
+    assert field(rows[0], "board_id") == "0x08"
+
+
+def test_every_t6050_mtp_board_gets_the_handoff():
+    rows = {field(r, "board_id"): r for r in caps_rows(PLATFORM.read_text())
+            if field(r, "chip_id") == "T6050"}
+    table = MTP.read_text()
+    table = table[table.index("static const struct mtp_board_profile mtp_boards[]"):]
+    boards = [field(r, "board_id") for r in caps_rows(table) if field(r, "chip_id") == "T6050"]
+    assert "0x08" in boards
+    for board in boards:
+        assert field(rows.get(board, rows["0"]), "supports_mtp_handoff") == "true", board
+
+
+def test_t6050_aic_aliases_cover_ans():
+    text = ALIAS.read_text()
+    m = re.search(r"static const struct hv_aic_alias hv_aic_aliases_t6050\[\] = \{(.*?)\};",
+                  text, re.S)
+    assert m, "missing hv_aic_aliases_t6050[]"
+    pairs = {(int(a), int(b)) for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", m.group(1))}
+    assert (996, 2338) in pairs, pairs
+    assert "if (chip_id == T6050)" in text

@@ -9,7 +9,10 @@
  */
 const char *hv_absent_pmu_chip(void)
 {
-    return chip_id == T8152 ? "T8152" : chip_id == T8122 ? "T8122" : "T8142";
+    return chip_id == T8152   ? "T8152"
+           : chip_id == T8122 ? "T8122"
+           : chip_id == T6050 ? "T6050"
+                              : "T8142";
 }
 
 /*

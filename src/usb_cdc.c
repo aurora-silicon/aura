@@ -33,6 +33,10 @@ static int cdc_usb2_route(char *path, tps6598x_dev_t *hpm, void *unused)
 {
     (void)path;
     (void)unused;
+    /* Keep HPM0 awake so tps6598x_shutdown() does not drop USB2 on a normal boot. */
+    tps6598x_keep_awake(hpm);
+    if (tps6598x_powerup(hpm) < 0)
+        printf("CDC USB2: hpm0 powerup failed (continuing)\n");
     /* The command may retire KIS even when its reply is lost. */
     carrier_owned = true;
     return tps6598x_route_ap_usb2(hpm) ? HPM_ACTION_ERROR : HPM_ACTION_STOP;

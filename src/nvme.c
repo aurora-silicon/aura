@@ -1826,7 +1826,8 @@ static int nvme_t8142_storage_gate_off(void)
 
     for (int i = 0; i < count; i++) {
         struct pmgr_gate g;
-        if (pmgr_device_at(i, &g) || g.virt || !g.psreg || strncmp(g.name, "ST0_AUS5", 16))
+        if (pmgr_device_at(i, &g) || g.virt || !g.psreg ||
+            (strncmp(g.name, "ST0_AUS5", 16) && strncmp(g.name, "APHY_ST0_AUS5", 16)))
             continue;
         return FIELD_GET(GENMASK(7, 4), read32(g.psreg)) != PMGR_PS_ACTIVE;
     }
@@ -1835,7 +1836,7 @@ static int nvme_t8142_storage_gate_off(void)
 
 int nvme_prepare_wake_handoff(void)
 {
-    if (chip_id != T8142 || !nvme_post_m4())
+    if ((chip_id != T8142 && chip_id != T6050) || !nvme_post_m4())
         return 0;
     if (nvme_reboot_required) {
         printf("nvme: wake handoff: an earlier setup failure holds ANS; not touching it\n");
