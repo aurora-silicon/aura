@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 /* One image carries both USB protocol engines; the PHY selects one at runtime. */
 #include "../build/build_cfg.h"
+
 #include "usb_dwc3.h"
 #include "malloc.h"
 
