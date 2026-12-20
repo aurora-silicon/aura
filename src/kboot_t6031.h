@@ -6,14 +6,13 @@
 #include "types.h"
 
 /*
- * The T6031 handoff (M3 Max with the 16-core CPU and 40-core GPU) runs only on a J514C or J516C:
- * chip T6031 and a device tree whose root is apple,t6031 and apple,j514c or apple,j516c. A T6034
- * (J514M/J516M, apple,t6034 device trees) is not one: every T6034 tree gets the T6034 profile
+ * The T6031 handoff (M3 Max with the 16-core CPU and 40-core GPU) runs on any T6031 system:
+ * chip T6031 and a device tree whose root is apple,t6031, with every handoff validated directly
+ * against the ADT (no board list). A T6034 (apple,t6034 device trees) gets the T6034 profile
  * (t6034_tree()), admitted by what its ADT says, under the aurora,t6034-* names.
  *
- * The T6032 (M3 Ultra, J575D) reuses only the firmware image UUID list: its 27.0.1 ADT has the
- * same iop nubs (see dt_t6031_fw_uuids), but no /arm-io/pmp, no dart-pmp and no disp0, so the PMP
- * values and the facts handoffs stay T6031-boards-only.
+ * The T6032 (M3 Ultra) reuses only the firmware image UUID list: its ADT iop nubs are probed
+ * directly (see dt_t6031_fw_uuids), and owners without a processor in the ADT come out "absent".
  */
 bool t6031_board(const void *dt);
 bool t6032_board(const void *dt);
