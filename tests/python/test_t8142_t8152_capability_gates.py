@@ -54,22 +54,28 @@ def test_usb_cdc_t8142_t8152_adt_selection(tmp_path):
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint32_t u32;
 #define T8142 0x8142
 #define T8152 0x8152
+#define ADT_GETPROP(a, node, name, val) adt_getprop_copy(a, node, name, (val), sizeof(*(val)))
 
 static void *adt = (void *)1;
 static u32 chip_id;
 static const char *phy_compat;
 static const char *drd_compat;
 static bool has_phy, has_drd, has_hpm, drd_disabled;
+static bool has_phy_port, has_drd_port, has_hpm_port, has_port_type;
+static u32 phy_port_val, drd_port_val, hpm_port_val, port_type_val;
+static unsigned adt_walks;
 
 enum { NODE_PHY = 1, NODE_DRD = 2, NODE_HPM = 3 };
 
 static int adt_path_offset(void *a, const char *p)
 {
+    adt_walks++;
     if (!a)
         return -1;
     if (!strcmp(p, "/arm-io/atc-phy0"))
@@ -99,6 +105,33 @@ static const void *adt_get_property(void *a, int node, const char *name)
     return NULL;
 }
 
+static int adt_getprop_copy(void *a, int node, const char *name, void *out, size_t len)
+{
+    (void)a;
+    if (len != sizeof(u32))
+        return -1;
+    if (!strcmp(name, "port-number")) {
+        if (node == NODE_PHY && has_phy_port) {
+            memcpy(out, &phy_port_val, sizeof(u32));
+            return (int)sizeof(u32);
+        }
+        if (node == NODE_DRD && has_drd_port) {
+            memcpy(out, &drd_port_val, sizeof(u32));
+            return (int)sizeof(u32);
+        }
+        if (node == NODE_HPM && has_hpm_port) {
+            memcpy(out, &hpm_port_val, sizeof(u32));
+            return (int)sizeof(u32);
+        }
+        return -1;
+    }
+    if (node == NODE_PHY && !strcmp(name, "port-type") && has_port_type) {
+        memcpy(out, &port_type_val, sizeof(u32));
+        return (int)sizeof(u32);
+    }
+    return -1;
+}
+
 static bool usb_cdc_deferred_usb2(void) { return false; }
 static bool usb_cdc_t6040_usb2(void) { return false; }
 """ + "".join((
@@ -115,36 +148,107 @@ static void reset(u32 chip, const char *pc, const char *dc)
     drd_compat = dc;
     has_phy = has_drd = has_hpm = true;
     drd_disabled = false;
+    has_phy_port = has_drd_port = has_hpm_port = has_port_type = true;
+    phy_port_val = drd_port_val = hpm_port_val = 1;
+    port_type_val = 2;
 }
 
-int main(void)
+static void check_predicate(const char *pc, const char *dc)
 {
-    /* T8142: selects by atc-phy,t8142 + usb-drd0 + hpm0, fails closed on gaps. */
-    reset(T8142, "atc-phy,t8142", NULL);
-    assert(usb_cdc_t8142_usb2() && !usb_cdc_t8152_usb2() && usb2_target());
+    assert(usb_atc0_usb2_capable(pc, dc));
+
+    /* Mismatched, zero, or missing port-number on any node must refuse before HPM route. */
+    hpm_port_val = 2;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    hpm_port_val = 1;
+    drd_port_val = 3;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    drd_port_val = 1;
+    phy_port_val = 0;
+    drd_port_val = 0;
+    hpm_port_val = 0;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    phy_port_val = drd_port_val = hpm_port_val = 1;
+    has_hpm_port = false;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    has_hpm_port = true;
+    has_drd_port = false;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    has_drd_port = true;
+    has_phy_port = false;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    has_phy_port = true;
+
+    /* Non-Type-C port-type or missing port-type must fail closed. */
+    port_type_val = 6;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    has_port_type = false;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    has_port_type = true;
+    port_type_val = 2;
+
+    /* Disabled DRD, missing nodes, wrong compat, or NULL ADT must fail closed. */
     drd_disabled = true;
-    assert(!usb_cdc_t8142_usb2() && !usb2_target());
+    assert(!usb_atc0_usb2_capable(pc, dc));
     drd_disabled = false;
     has_hpm = false;
-    assert(!usb_cdc_t8142_usb2() && !usb2_target());
+    assert(!usb_atc0_usb2_capable(pc, dc));
     has_hpm = true;
-    phy_compat = "atc-phy,t8152";
-    assert(!usb_cdc_t8142_usb2() && !usb2_target());
-
-    /* T8152: requires atc-phy,t8152 + usb-drd,t8152 + hpm0 and no usb-device-disable. */
-    reset(T8152, "atc-phy,t8152", "usb-drd,t8152");
-    assert(usb_cdc_t8152_usb2() && !usb_cdc_t8142_usb2() && usb2_target());
-    drd_compat = "usb-drd,t8142";
-    assert(!usb_cdc_t8152_usb2() && !usb2_target());
-    drd_compat = "usb-drd,t8152";
-    drd_disabled = true;
-    assert(!usb_cdc_t8152_usb2() && !usb2_target());
-    drd_disabled = false;
     has_drd = false;
-    assert(!usb_cdc_t8152_usb2() && !usb2_target());
+    assert(!usb_atc0_usb2_capable(pc, dc));
     has_drd = true;
+    has_phy = false;
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    has_phy = true;
+    drd_compat = "usb-drd,wrong";
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    drd_compat = dc;
+    phy_compat = "atc-phy,wrong";
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    phy_compat = pc;
     adt = NULL;
-    assert(!usb_cdc_t8152_usb2() && !usb2_target());
+    assert(!usb_atc0_usb2_capable(pc, dc));
+    adt = (void *)1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "t8142")) {
+        reset(T8142, "atc-phy,t8142", "usb-drd,t8142");
+        adt = NULL;
+        assert(!usb2_target());
+        adt = (void *)1;
+        adt_walks = 0;
+        assert(usb_cdc_t8142_usb2() && !usb_cdc_t8152_usb2() && usb2_target());
+        unsigned first_walks = adt_walks;
+        assert(first_walks > 0);
+        /* Subsequent proxy polls must use the cached result without walking the ADT. */
+        assert(usb_cdc_t8142_usb2() && !usb_cdc_t8152_usb2() && usb2_target());
+        assert(adt_walks == first_walks);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "t8152")) {
+        reset(T8152, "atc-phy,t8152", "usb-drd,t8152");
+        adt_walks = 0;
+        assert(usb_cdc_t8152_usb2() && !usb_cdc_t8142_usb2() && usb2_target());
+        unsigned first_walks = adt_walks;
+        assert(first_walks > 0);
+        assert(usb_cdc_t8152_usb2() && !usb_cdc_t8142_usb2() && usb2_target());
+        assert(adt_walks == first_walks);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "mismatch")) {
+        reset(T8142, "atc-phy,t8142", "usb-drd,t8142");
+        hpm_port_val = 2;
+        assert(!usb_cdc_t8142_usb2() && !usb2_target());
+        return 0;
+    }
+
+    reset(T8142, "atc-phy,t8142", "usb-drd,t8142");
+    check_predicate("atc-phy,t8142", "usb-drd,t8142");
+
+    reset(T8152, "atc-phy,t8152", "usb-drd,t8152");
+    check_predicate("atc-phy,t8152", "usb-drd,t8152");
     return 0;
 }
 """
@@ -152,7 +256,8 @@ int main(void)
     exe = tmp_path / "usb_cdc_gate"
     cfile.write_text(source)
     subprocess.run([*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(cfile), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    for mode in ([], ["t8142"], ["t8152"], ["mismatch"]):
+        subprocess.run([str(exe), *mode], check=True)
 
 
 def test_atc_phy_find_port_skips_non_matching_adt_ports(tmp_path):
@@ -196,11 +301,22 @@ static bool pmgr_ok = true;
 static u32 enabled_ports_mask;
 static u32 probed_hpm_mask;
 static u32 dp_connected_mask;
+static u32 reg_fail_mask;
+static u64 port_reg_base[4];
+static u64 port_reg_size[4];
 
 static u64 timeout_calculate(u32 us) { (void)us; return 1; }
 static bool timeout_expired(u64 d) { (void)d; return true; }
 static void mdelay(u32 ms) { (void)ms; }
 """ + decls + r"""
+static void reset_port_regs(void)
+{
+    reg_fail_mask = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(atc_ports); i++) {
+        port_reg_base[atc_ports[i].index] = atc_ports[i].base;
+        port_reg_size[atc_ports[i].index] = 0x84000;
+    }
+}
 static int adt_path_offset(void *a, const char *p)
 {
     if (!a)
@@ -211,12 +327,13 @@ static int adt_path_offset(void *a, const char *p)
 }
 static int adt_path_offset_trace(void *a, const char *p, int *trace)
 {
-    (void)trace;
     if (!a)
         return -1;
     for (size_t i = 0; i < ARRAY_SIZE(atc_ports); i++)
-        if (!strcmp(p, atc_ports[i].phy_path) && (enabled_ports_mask & BIT(atc_ports[i].index)))
+        if (!strcmp(p, atc_ports[i].phy_path) && (enabled_ports_mask & BIT(atc_ports[i].index))) {
+            trace[0] = (int)atc_ports[i].index;
             return (int)(100 + atc_ports[i].index);
+        }
     return -1;
 }
 static bool adt_is_compatible(void *a, int node, const char *c)
@@ -230,8 +347,15 @@ static bool adt_is_compatible(void *a, int node, const char *c)
 }
 static int adt_get_reg(void *a, int *trace, const char *prop, int idx, u64 *base, u64 *size)
 {
-    (void)a; (void)trace; (void)prop; (void)idx; (void)base; (void)size;
-    return -1;
+    (void)a;
+    if (!trace || strcmp(prop, "reg") || idx != 2)
+        return -1;
+    int port = trace[0];
+    if (port < 0 || port >= 4 || (reg_fail_mask & BIT(port)))
+        return -1;
+    *base = port_reg_base[port];
+    *size = port_reg_size[port];
+    return 0;
 }
 static const void *adt_getprop(void *a, int node, const char *name, u32 *len)
 {
@@ -284,19 +408,13 @@ static int ace3_read(spmi_dev_t *s, u32 addr, u32 reg, u8 *buf, size_t len)
     }
     return -1;
 }
-""" + function(atc, "static bool atc_data_is_dp_sink(") + r"""
-static int fake_get_reg(const struct atc_port_desc *desc, u64 *base, u64 *size)
-{
-    *base = desc->base;
-    *size = 0x84000;
-    return 0;
-}
-""" + function(atc, "static bool atc_port_matches_adt(").replace(
-        'adt_get_reg(adt, trace, "reg", 2, &base, &size)',
-        'fake_get_reg(desc, &base, &size)'
+""" + function(atc, "static bool atc_data_is_dp_sink(") + function(
+        atc, "static bool atc_port_matches_adt("
     ) + function(atc, "const char *atc_phy_find_port(") + r"""
 int main(void)
 {
+    reset_port_regs();
+
     /* Wrong chip_id or missing pmgr2,t8152: fails closed without probing any HPM. */
     chip_id = T8142;
     enabled_ports_mask = BIT(0) | BIT(1) | BIT(3);
@@ -317,7 +435,29 @@ int main(void)
     assert(found && !strcmp(found, "/arm-io/atc-phy1"));
     assert(probed_hpm_mask == (BIT(0) | BIT(1)));
 
+    /* Wrong ATC register base: skips ATC1 without probing HPM1. */
+    reset_port_regs();
+    port_reg_base[1] ^= 0x10000ULL;
+    probed_hpm_mask = 0;
+    assert(atc_phy_find_port() == NULL);
+    assert(probed_hpm_mask == BIT(0));
+
+    /* Wrong ATC register size: skips ATC1 without probing HPM1. */
+    reset_port_regs();
+    port_reg_size[1] = 0x80000;
+    probed_hpm_mask = 0;
+    assert(atc_phy_find_port() == NULL);
+    assert(probed_hpm_mask == BIT(0));
+
+    /* Missing reg[2] entry: skips ATC1 without probing HPM1. */
+    reset_port_regs();
+    reg_fail_mask = BIT(1);
+    probed_hpm_mask = 0;
+    assert(atc_phy_find_port() == NULL);
+    assert(probed_hpm_mask == BIT(0));
+
     /* No matching ADT ports: fails closed without probing any HPM. */
+    reset_port_regs();
     enabled_ports_mask = 0;
     probed_hpm_mask = 0;
     assert(atc_phy_find_port() == NULL && probed_hpm_mask == 0);
