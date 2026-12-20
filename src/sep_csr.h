@@ -45,14 +45,14 @@
 #define SEP_CSR_MAX_IMAGE_LEN       256u
 
 /* Cold SEP (left loaded but not started by the firmware): boot endpoint handshake. */
-#define SEP_CSR_EP_BOOT              0xffu
-#define SEP_CSR_BOOT_TZ0             0x05u
-#define SEP_CSR_BOOT_IMG4            0x06u
-#define SEP_CSR_SET_SHMEM            0x18u
-#define SEP_CSR_BOOT_TZ0_ACK1        0x69u
-#define SEP_CSR_BOOT_TZ0_ACK2        0xd2u
-#define SEP_CSR_BOOT_IMG4_ACK        0x6au
-#define SEP_CSR_BOOT_TIMEOUT_US      5000000u
+#define SEP_CSR_EP_BOOT         0xffu
+#define SEP_CSR_BOOT_TZ0        0x05u
+#define SEP_CSR_BOOT_IMG4       0x06u
+#define SEP_CSR_SET_SHMEM       0x18u
+#define SEP_CSR_BOOT_TZ0_ACK1   0x69u
+#define SEP_CSR_BOOT_TZ0_ACK2   0xd2u
+#define SEP_CSR_BOOT_IMG4_ACK   0x6au
+#define SEP_CSR_BOOT_TIMEOUT_US 5000000u
 
 /* /chosen/aurora,sep-handoff contract constants */
 #define SEP_HANDOFF_VERSION            1u
