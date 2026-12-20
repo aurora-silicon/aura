@@ -135,6 +135,17 @@ void spmi_shutdown(spmi_dev_t *dev)
     free(dev);
 }
 
+static int wait_tx_fifo(spmi_dev_t *dev)
+{
+    for (size_t i = 0; i < 1000; i++) {
+        if (read32(dev->base + dev->regs->status_offset) & dev->regs->status_tx_empty_mask)
+            return 0;
+        udelay(10);
+    }
+    printf("spmi: Timeout waiting for TX FIFO empty\n");
+    return -1;
+}
+
 static int wait_rx_fifo(spmi_dev_t *dev)
 {
     for (size_t i = 0; i < 1000; i++) {
@@ -143,6 +154,19 @@ static int wait_rx_fifo(spmi_dev_t *dev)
         udelay(10);
     }
     printf("spmi: Timeout waiting for RX data\n");
+    return -1;
+}
+
+static int drain_rx_fifo(spmi_dev_t *dev)
+{
+    for (size_t i = 0; i < 16; i++) {
+        if (read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask)
+            return 0;
+        (void)read32(dev->base + dev->regs->reply_offset);
+    }
+    if (read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask)
+        return 0;
+    printf("spmi: RX FIFO has unexpected replies\n");
     return -1;
 }
 
@@ -161,15 +185,11 @@ static int raw_command(spmi_dev_t *dev, u8 addr, u8 opc, u16 extra, const u8 *da
     }
 
     // ensure FIFOs are in the correct state
-    if (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_tx_empty_mask)) {
-        printf("spmi: TX FIFO has unsent commands\n");
+    if (wait_tx_fifo(dev) < 0)
         return -SPMI_ERR_UNKNOWN;
-    }
 
-    if (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask)) {
-        printf("spmi: RX FIFO has unexpected replies\n");
+    if (drain_rx_fifo(dev) < 0)
         return -SPMI_ERR_UNKNOWN;
-    }
 
     // write command
     write32(dev->base + dev->regs->cmd_offset, FIELD_PREP(dev->regs->cmd_extra_mask, extra) |
@@ -196,7 +216,7 @@ static int raw_command(spmi_dev_t *dev, u8 addr, u8 opc, u16 extra, const u8 *da
     }
 
     for (size_t i = 0; i < len_out;) {
-        if (read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask) {
+        if (wait_rx_fifo(dev) < 0) {
             printf("spmi: Reply was shorter than expected\n");
             return -SPMI_ERR_UNKNOWN;
         }

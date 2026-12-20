@@ -30,5 +30,10 @@ int pmu_prepare_shutdown(bool off);
 #define PMU_WIN_OFF_FAILED  0x4c /* still running after that: restart */
 int pmu_set_win_note(u8 step);
 int pmu_take_win_note(u8 *step);
+/* Probe and cache the primary SPMI PMU RTC descriptor + handle before SMP guest entry. */
+int pmu_rtc_init(void);
+/* Read / update UTC epoch seconds backed by the primary SPMI PMU RTC counter + offset. */
+int pmu_read_rtc_epoch(u64 *out_epoch);
+int pmu_write_rtc_epoch(u64 target_epoch);
 
 #endif

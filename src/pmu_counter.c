@@ -197,3 +197,262 @@ int pmu_take_win_note(u8 *step)
         printf("pmu: Windows exit note not cleared\n");
     return 0;
 }
+
+#define PMU_RTC_MIN_EPOCH 1577836800ULL /* 2020-01-01 00:00:00 UTC */
+#define PMU_RTC_MAX_EPOCH 4102444800ULL /* 2100-01-01 00:00:00 UTC */
+
+static DECLARE_SPINLOCK(pmu_rtc_lock);
+static bool pmu_rtc_probed;
+static bool pmu_rtc_ready;
+static spmi_dev_t *pmu_rtc_spmi;
+static char pmu_rtc_path[64];
+static u8 pmu_rtc_addr;
+static u16 pmu_rtc_cnt_reg;
+static u16 pmu_rtc_off_reg;
+static u8 pmu_rtc_off_len;
+
+static u64 pmu_read_le48(const u8 b[6])
+{
+    return ((u64)b[0]) | ((u64)b[1] << 8) | ((u64)b[2] << 16) | ((u64)b[3] << 24) |
+           ((u64)b[4] << 32) | ((u64)b[5] << 40);
+}
+
+static u64 pmu_read_le64(const u8 b[8])
+{
+    return ((u64)b[0]) | ((u64)b[1] << 8) | ((u64)b[2] << 16) | ((u64)b[3] << 24) |
+           ((u64)b[4] << 32) | ((u64)b[5] << 40) | ((u64)b[6] << 48) | ((u64)b[7] << 56);
+}
+
+static void pmu_write_le48(u64 val, u8 b[6])
+{
+    b[0] = (u8)(val & 0xff);
+    b[1] = (u8)((val >> 8) & 0xff);
+    b[2] = (u8)((val >> 16) & 0xff);
+    b[3] = (u8)((val >> 24) & 0xff);
+    b[4] = (u8)((val >> 32) & 0xff);
+    b[5] = (u8)((val >> 40) & 0xff);
+}
+
+static void pmu_write_le64(u64 val, u8 b[8])
+{
+    b[0] = (u8)(val & 0xff);
+    b[1] = (u8)((val >> 8) & 0xff);
+    b[2] = (u8)((val >> 16) & 0xff);
+    b[3] = (u8)((val >> 24) & 0xff);
+    b[4] = (u8)((val >> 32) & 0xff);
+    b[5] = (u8)((val >> 40) & 0xff);
+    b[6] = (u8)((val >> 48) & 0xff);
+    b[7] = (u8)((val >> 56) & 0xff);
+}
+
+static int pmu_find_rtc(char *path, size_t path_len, u8 *addr, u16 *rtc_reg, u16 *off_reg,
+                        u8 *off_len)
+{
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    if (arm_io < 0)
+        return -1;
+
+    bool have_fallback = false;
+    char fb_path[64] = {0};
+    u8 fb_addr = 0, fb_off_len = 0;
+    u16 fb_rtc_reg = 0, fb_off_reg = 0;
+
+    int bnode = arm_io;
+    ADT_FOREACH_CHILD(adt, bnode)
+    {
+        const char *bus = adt_get_name(adt, bnode);
+        if (!bus || (strncmp(bus, "nub-spmi", 8) && strncmp(bus, "spmi", 4)))
+            continue;
+
+        int node = bnode;
+        ADT_FOREACH_CHILD(adt, node)
+        {
+            u32 reg_len = 0, off_prop_len = 0, rtc_base = 0, primary = 0;
+            const u32 *reg = adt_getprop(adt, node, "reg", &reg_len);
+            const u32 *offp = adt_getprop(adt, node, "info-clock_offset", &off_prop_len);
+            if (!reg || reg_len < 4 || reg[0] > 0x0f || !offp || off_prop_len < 4)
+                continue;
+            if (ADT_GETPROP(adt, node, "info-rtc", &rtc_base) != sizeof(rtc_base) ||
+                rtc_base == 0 || rtc_base > 0x10000 - 6)
+                continue;
+
+            u32 obase = offp[0];
+            u32 olen = (off_prop_len >= 8) ? offp[1] : 6;
+            if ((olen != 6 && olen != 8) || obase == 0 || obase > 0x10000 - olen)
+                continue;
+
+            bool is_primary =
+                (ADT_GETPROP(adt, node, "is-primary", &primary) == sizeof(primary) && primary == 1);
+            if (is_primary) {
+                snprintf(path, path_len, "/arm-io/%s", bus);
+                *addr = reg[0] & 0x0f;
+                *rtc_reg = (u16)rtc_base;
+                *off_reg = (u16)obase;
+                *off_len = (u8)olen;
+                return 0;
+            }
+            if (!have_fallback) {
+                snprintf(fb_path, sizeof(fb_path), "/arm-io/%s", bus);
+                fb_addr = reg[0] & 0x0f;
+                fb_rtc_reg = (u16)rtc_base;
+                fb_off_reg = (u16)obase;
+                fb_off_len = (u8)olen;
+                have_fallback = true;
+            }
+        }
+    }
+
+    if (have_fallback) {
+        snprintf(path, path_len, "%s", fb_path);
+        *addr = fb_addr;
+        *rtc_reg = fb_rtc_reg;
+        *off_reg = fb_off_reg;
+        *off_len = fb_off_len;
+        return 0;
+    }
+
+    printf("pmu: no SPMI PMU RTC node found\n");
+    return -1;
+}
+
+/*
+ * Probe once on the boot CPU before SMP guest entry so runtime EL2 HVC / MMIO
+ * RTC reads and writes perform zero heap allocations and zero ADT walks.
+ */
+static int pmu_rtc_ensure_ready_locked(void)
+{
+    if (pmu_rtc_probed)
+        return pmu_rtc_ready ? 0 : -1;
+
+    pmu_rtc_probed = true;
+    pmu_rtc_ready = false;
+
+    if (pmu_find_rtc(pmu_rtc_path, sizeof(pmu_rtc_path), &pmu_rtc_addr, &pmu_rtc_cnt_reg,
+                     &pmu_rtc_off_reg, &pmu_rtc_off_len) < 0)
+        return -1;
+
+    pmu_rtc_spmi = spmi_init(pmu_rtc_path);
+    if (!pmu_rtc_spmi)
+        return -1;
+
+    pmu_rtc_ready = true;
+    return 0;
+}
+
+int pmu_rtc_init(void)
+{
+    spin_lock(&pmu_rtc_lock);
+    int ret = pmu_rtc_ensure_ready_locked();
+    spin_unlock(&pmu_rtc_lock);
+    return ret;
+}
+
+int pmu_read_rtc_epoch(u64 *out_epoch)
+{
+    if (!out_epoch)
+        return -1;
+
+    u8 cnt_buf[6] = {0};
+    u8 off_buf[8] = {0};
+    u8 off_len = 0;
+    int ret;
+
+    spin_lock(&pmu_rtc_lock);
+    if (pmu_rtc_ensure_ready_locked() < 0) {
+        spin_unlock(&pmu_rtc_lock);
+        return -1;
+    }
+
+    off_len = pmu_rtc_off_len;
+    ret = spmi_ext_read_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_cnt_reg, cnt_buf, sizeof(cnt_buf));
+    if (!ret)
+        ret = spmi_ext_read_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_off_reg, off_buf, off_len);
+    spin_unlock(&pmu_rtc_lock);
+
+    if (ret) {
+        printf("pmu: failed to read RTC at %s:%02x (rtc=0x%x off=0x%x/%u)\n", pmu_rtc_path,
+               pmu_rtc_addr, pmu_rtc_cnt_reg, pmu_rtc_off_reg, off_len);
+        return -1;
+    }
+
+    u64 cnt48 = pmu_read_le48(cnt_buf);
+    u64 epoch = 0;
+    if (off_len == 6) {
+        u64 raw_off = pmu_read_le48(off_buf);
+        s64 off32k = (raw_off & (1ULL << 47)) ? (s64)(raw_off | ~0xffffffffffffULL) : (s64)raw_off;
+        s64 ticks65536 = (s64)cnt48 + (off32k * 2LL);
+        if (ticks65536 < 0)
+            return -1;
+        epoch = ((u64)ticks65536) >> 16;
+    } else {
+        u64 raw_off = pmu_read_le64(off_buf);
+        u64 cnt_sec = cnt48 >> 16;
+        if (!raw_off)
+            return -1;
+        s64 off_sec = (s64)raw_off;
+        if (off_sec > (s64)(0x7fffffffffffffffULL - cnt_sec))
+            return -1;
+        s64 combined = off_sec + (s64)cnt_sec;
+        if (combined < 0)
+            return -1;
+        epoch = (u64)combined;
+    }
+
+    if (epoch < PMU_RTC_MIN_EPOCH || epoch > PMU_RTC_MAX_EPOCH) {
+        printf("pmu: RTC epoch %lu out of range (cnt=0x%lx off_len=%u)\n", (unsigned long)epoch,
+               (unsigned long)cnt48, off_len);
+        return -1;
+    }
+
+    *out_epoch = epoch;
+    return 0;
+}
+
+int pmu_write_rtc_epoch(u64 target_epoch)
+{
+    if (target_epoch < PMU_RTC_MIN_EPOCH || target_epoch > PMU_RTC_MAX_EPOCH)
+        return -1;
+
+    u8 cnt_buf[6] = {0};
+    u8 off_buf[8] = {0};
+    u8 off_len = 0;
+    int ret;
+
+    spin_lock(&pmu_rtc_lock);
+    if (pmu_rtc_ensure_ready_locked() < 0) {
+        spin_unlock(&pmu_rtc_lock);
+        return -1;
+    }
+
+    off_len = pmu_rtc_off_len;
+    ret = spmi_ext_read_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_cnt_reg, cnt_buf, sizeof(cnt_buf));
+    if (!ret) {
+        u64 cnt48 = pmu_read_le48(cnt_buf);
+        if (off_len == 6) {
+            s64 target32k = (s64)(target_epoch << 15);
+            s64 cnt32k = (s64)(cnt48 >> 1);
+            s64 off32k = target32k - cnt32k;
+            if (off32k < -(1LL << 47) || off32k > ((1LL << 47) - 1LL)) {
+                spin_unlock(&pmu_rtc_lock);
+                return -1;
+            }
+            pmu_write_le48((u64)off32k & 0xffffffffffffULL, off_buf);
+        } else {
+            u64 rounded_sec = (cnt48 + 0x8000ULL) >> 16;
+            s64 off_sec = (s64)target_epoch - (s64)rounded_sec;
+            pmu_write_le64((u64)off_sec, off_buf);
+        }
+        ret = spmi_ext_write_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_off_reg, off_buf, off_len);
+    }
+    spin_unlock(&pmu_rtc_lock);
+
+    if (ret) {
+        printf("pmu: failed to write RTC offset at %s:%02x (off=0x%x/%u ret=%d)\n", pmu_rtc_path,
+               pmu_rtc_addr, pmu_rtc_off_reg, off_len, ret);
+        return -1;
+    }
+
+    printf("pmu: RTC offset updated (epoch=%lu %s:%02x off=0x%x/%u)\n", (unsigned long)target_epoch,
+           pmu_rtc_path, pmu_rtc_addr, pmu_rtc_off_reg, off_len);
+    return 0;
+}
