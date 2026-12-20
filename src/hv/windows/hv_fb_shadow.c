@@ -3,6 +3,7 @@
 #include "hv.h"
 #include "adt.h"
 #include "cpu_regs.h"
+#include "dart.h"
 #include "exception.h"
 #include "fb_capture.h"
 #include "guest_diag.h"
@@ -11,7 +12,9 @@
 #include "hv_platform.h"
 #include "hv_scanout.h"
 #include "malloc.h"
+#include "mcc.h"
 #include "memory.h"
+#include "pmgr.h"
 #include "smp.h"
 #include "string.h"
 #include "usb.h"
@@ -354,8 +357,85 @@ static u64 hv_fb_hidden_rows(const struct boot_args *gba)
     return hv_fb_notch_height(gba->video.width, gba->video.height);
 }
 
+/* Standalone Mu omits RAM above the guest top. AppleDisplay needs the inherited
+ * DCP, scanout and PIODMA tables there, including writable takeover slots in
+ * the roots. Validate the whole set before creating any stage-2 mappings. */
+static bool hv_fb_map_display_tables(const struct boot_args *gba)
+{
+    struct {
+        const char *path;
+        u32 sid;
+        u64 region[2], roots, l2;
+    } streams[] = {
+        {.path = "/arm-io/dart-dcp", .sid = 0},
+        {.path = "/arm-io/dart-disp0", .sid = 0},
+        {.path = "/arm-io/dart-disp0", .sid = 4},
+    };
+
+    if (!hv_standalone_mu_active() || !gba || !gba->video.base || !ram_base ||
+        ram_base > UINT64_MAX - mem_size_actual || gba->phys_base < ram_base ||
+        gba->phys_base > UINT64_MAX - gba->mem_size)
+        return true;
+
+    u64 top = gba->phys_base + gba->mem_size;
+    for (size_t i = 0; i < ARRAY_SIZE(streams); i++) {
+        int trace[8];
+        int node = adt_path_offset_trace(adt, streams[i].path, trace);
+        if (node < 0 || !adt_is_compatible(adt, node, "dart,t6000"))
+            return true;
+
+        char prop[24];
+        snprintf(prop, sizeof(prop), "pt-region-%u", streams[i].sid);
+        u64 base, size;
+        if (ADT_GETPROP_ARRAY(adt, node, prop, streams[i].region) != sizeof(streams[i].region) ||
+            adt_get_reg(adt, trace, "reg", 0, &base, &size) < 0)
+            return true;
+
+        u64 lo = streams[i].region[0], hi = streams[i].region[1];
+        if (lo < top || hi <= lo || hi > ram_base + mem_size_actual)
+            goto invalid;
+        for (size_t j = 0; j < mcc_carveout_count; j++) {
+            u64 start = mcc_carveouts[j].base, len = mcc_carveouts[j].size;
+            if (len && start < hi && (start >= lo || len > lo - start))
+                goto invalid;
+        }
+        for (size_t j = 0; j < i; j++)
+            if (lo < streams[j].region[1] && hi > streams[j].region[0])
+                goto invalid;
+
+        if (i == 0 &&
+            (pmgr_adt_is_powered("/arm-io/dcp") != 1 || pmgr_adt_is_powered("/arm-io/disp0") != 1))
+            return true;
+        if (dart_collect_t6000_tables(base, size, streams[i].sid, lo, hi, &streams[i].roots,
+                                      &streams[i].l2))
+            goto invalid;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(streams); i++) {
+        u64 pages = streams[i].roots | streams[i].l2;
+        while (pages) {
+            unsigned int index = __builtin_ctzll(pages);
+            u64 pa = streams[i].region[0] + index * SZ_16K;
+            bool root = streams[i].roots & BIT(index);
+            if ((root ? hv_map_hw(pa, pa, SZ_16K) : hv_map_hw_ro(pa, pa, SZ_16K)) < 0)
+                return false;
+            pages &= pages - 1;
+        }
+    }
+    return true;
+
+invalid:
+    printf("HV: invalid inherited display DART tables, leaving them unmapped\n");
+    return true;
+}
+
 bool hv_fb_init(struct boot_args *gba)
 {
+    if (!hv_fb_map_display_tables(gba)) {
+        printf("HV: cannot map display DART tables; guest entry refused\n");
+        return false;
+    }
+
     if (!(hv_windows_flags & HV_WINDOWS_FB_SHADOW))
         return true;
 
@@ -454,8 +534,8 @@ u64 hv_fb_shadow_ctl(u64 action)
             if (caps->lower_tick_when_fb_paused) {
                 u64 slow = mrs(CNTFRQ_EL0) / HV_WINDOWS_IDLE_TICK_RATE;
                 __atomic_store_n(&hv_tick_interval, slow, __ATOMIC_RELEASE);
-                printf("HV: %s: primary host tick lowered to %u Hz\n",
-                       caps->name, HV_WINDOWS_IDLE_TICK_RATE);
+                printf("HV: %s: primary host tick lowered to %u Hz\n", caps->name,
+                       HV_WINDOWS_IDLE_TICK_RATE);
             }
         }
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
@@ -628,9 +708,10 @@ void hv_fb_report(void)
         }
         u64 dm = maint - last_maint, dc = copy - last_copy, dl = done - last_lines;
         u64 freq = mrs(CNTFRQ_EL0) ? mrs(CNTFRQ_EL0) : 1;
-        printf("HV: fb cost: read=%s lines=%lu maint_us=%lu copy_us=%lu ns_per_line=%lu paced=%lu\n",
-               hv_fb_source_cached ? "wb" : "nc", dl, dm * 1000000 / freq, dc * 1000000 / freq,
-               dl ? (dm + dc) / dl * 1000000000 / freq : 0, paced - last_paced);
+        printf(
+            "HV: fb cost: read=%s lines=%lu maint_us=%lu copy_us=%lu ns_per_line=%lu paced=%lu\n",
+            hv_fb_source_cached ? "wb" : "nc", dl, dm * 1000000 / freq, dc * 1000000 / freq,
+            dl ? (dm + dc) / dl * 1000000000 / freq : 0, paced - last_paced);
         last_maint = maint;
         last_copy = copy;
         last_lines = done;

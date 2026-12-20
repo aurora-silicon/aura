@@ -1077,6 +1077,47 @@ static bool dart_table_in_dram(u64 page, u64 base, u64 size)
            page >= base && page - base <= size - SZ_16K;
 }
 
+/* Read the inherited two-level tables without adopting the DART or invalidating its TLB.
+ * Bit n denotes the nth 16 KiB page in this stream's ADT pt-region (at most 1 MiB).
+ * Only roots are dereferenced. L2 entries describe buffers, not additional tables. */
+int dart_collect_t6000_tables(u64 base, u64 size, u32 sid, u64 lo, u64 hi, u64 *roots, u64 *l2)
+{
+    const u32 stride = 4 * dart_t6000.ttbr_count;
+    if (!roots || !l2 || !base || (base & 3) || sid >= (u32)dart_t6000.sid_count ||
+        size < DART_T8020_TTBR_OFF + (sid + 1) * stride || base > UINT64_MAX - size || !lo ||
+        hi <= lo || hi - lo > SZ_1M || ((lo | hi) & (SZ_16K - 1)))
+        return -1;
+
+    *roots = *l2 = 0;
+    if (!(read32(base + DART_T8020_ENABLED_STREAMS) & BIT(sid)))
+        return 0;
+    u32 tcr = read32(base + DART_T8020_TCR_OFF + 4 * sid);
+    if (!(tcr & DART_T8020_TCR_TRANSLATE_ENABLE) || (tcr & DART_T8020_TCR_BYPASS_DART))
+        return 0;
+
+    for (int i = 0; i < dart_t6000.ttbr_count; i++) {
+        u32 ttbr = read32(base + DART_T8020_TTBR_OFF + stride * sid + 4 * i);
+        if (!(ttbr & DART_T8020_TTBR_VALID))
+            continue;
+        u64 root = FIELD_GET(DART_T8020_TTBR_ADDR, ttbr) << DART_T8020_TTBR_SHIFT;
+        if (!dart_table_in_dram(root, lo, hi - lo))
+            return -1;
+        *roots |= BIT((root - lo) / SZ_16K);
+        const u64 *entries = (const u64 *)root;
+        for (size_t j = 0; j < SZ_16K / sizeof(*entries); j++) {
+            u64 pte = entries[j];
+            if (!(pte & DART_PTE_VALID))
+                continue;
+            u64 page = FIELD_GET(DART_T6000_PTE_OFFSET, pte) << DART_PTE_OFFSET_SHIFT;
+            if ((pte & ~(DART_T6000_PTE_OFFSET | DART_PTE_VALID)) ||
+                !dart_table_in_dram(page, lo, hi - lo))
+                return -1;
+            *l2 |= BIT((page - lo) / SZ_16K);
+        }
+    }
+    return (*roots & *l2) ? -1 : 0;
+}
+
 /*
  * The register window of a T8110 DART node: its translated base and the size of
  * its first reg entry. The parent must use two address and two size cells.
