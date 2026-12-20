@@ -772,7 +772,32 @@ static void no_converter_is_left_alone(void)
 }
 #endif
 
+static void fractional_refresh(void)
+{
+    dcp_timing_mode_t want, best;
+    struct display_options opts = {0};
+    mode(0, 1920, 1080);
+    mode(1, 1920, 1080);
+    modes[1].fps = (59 << 16) + (94 << 16) / 100;
+    assert(display_parse_mode("1920x1080@59.940,retina", &want, &opts));
+    display_choose_timing_mode(modes, 2, &best, &want);
+    assert(best.fps == modes[1].fps && opts.retina);
+    assert(display_parse_mode("1920x1080@59.94", &want, NULL));
+    assert(want.fps == modes[1].fps);
+    assert(display_parse_mode("1920x1080@59.5", &want, NULL));
+    assert(want.fps == (59 << 16) + (1 << 15));
+    assert(display_parse_mode("1920x1080@23.976", &want, NULL));
+    assert(want.fps == (23 << 16) + (976 << 16) / 1000);
+    assert(display_parse_mode("1920x1080@60", &want, NULL));
+    assert(want.fps == 60 << 16);
+    assert(display_parse_mode("1920x1080@65535.99999999999999999999", &want, NULL));
+    assert(want.fps == UINT32_MAX);
+    assert(!display_parse_mode("1920x1080@65536", &want, NULL));
+    assert(!want.valid);
+}
+
 static const struct { const char *name; void (*run)(void); } cases[] = {
+    {"fractional-refresh", fractional_refresh},
     {"t8152-growth-remaps", t8152_growth_remaps},
     {"t8152-no-room-on-disp", t8152_no_room_on_disp},
     {"t8152-no-room-on-dcp", t8152_no_room_on_dcp},
@@ -815,8 +840,8 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-dcp",
-              "other-chip-no-room", "other-chip-growth-remaps",
+CASES_LIST = ("fractional-refresh", "t8152-growth-remaps", "t8152-no-room-on-disp",
+              "t8152-no-room-on-dcp", "other-chip-no-room", "other-chip-growth-remaps",
               "second-display-failure-restores-first", "second-display-identity",
               "t8152-failed-start-state", "t8152-dcpext0-state",
               "t8152-hpd-pin-decides",
