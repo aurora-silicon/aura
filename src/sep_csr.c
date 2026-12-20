@@ -887,7 +887,7 @@ SEP_CSR_EXPORT int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct 
         return -1;
 #endif
     const u64 fw = h->cold_fw_iova, shm = h->shmem_iova;
-    const u32 budget = h->cold_timeout_us;
+    const u32 budget = h->boot_timeout_us;
     if (!fw || !shm || !budget || h->flags || ((fw | shm) & 0xfffu) || (fw >> 12) > 0xffffffffULL ||
         (shm >> 12) > 0xffffffffULL)
         return -1;
@@ -938,8 +938,17 @@ SEP_CSR_EXPORT int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct 
     return -1;
 }
 
+/* Same property and default as Linux (apple,sep-boot-timeout-ms, 5 s). */
+SEP_CSR_EXPORT u32 sep_csr_boot_timeout_us(const void *dt, int sep_node)
+{
+    int len;
+    const fdt32_t *ms = fdt_getprop(dt, sep_node, "apple,sep-boot-timeout-ms", &len);
+    u32 v = ms && len == 4 ? fdt32_ld(ms) : 0;
+    return v && v <= 60000 ? v * 1000u : SEP_CSR_BOOT_TIMEOUT_US;
+}
+
 SEP_CSR_EXPORT int sep_csr_register_shmem(const struct sep_csr_transport *tp,
-                                          struct sep_csr_handoff *h, u32 settle_timeout_us)
+                                          struct sep_csr_handoff *h)
 {
 #ifdef SEP_CSR_HOST
     if (!tp || !tp->send_msg || !tp->recv_msg || !tp->now_us || !h || !h->shmem_size)
@@ -953,15 +962,18 @@ SEP_CSR_EXPORT int sep_csr_register_shmem(const struct sep_csr_transport *tp,
         /* The cold handshake hands over the table itself; discovery starts after it. */
         if (sep_csr_cold_boot(tp, h))
             return -1;
-        return wait_for_endpoint(tp, h, SEP_CSR_EP_XARM, h->cold_timeout_us);
+    } else {
+        u64 reg = sep_csr_encode_shmem_reg(h->shmem_iova, h->shmem_size);
+        if (TP_SEND(tp, reg, 0) != 0)
+            return -1;
+        h->flags |= SEP_HANDOFF_FLAG_SHMEM_LIVE;
     }
 
-    u64 reg = sep_csr_encode_shmem_reg(h->shmem_iova, h->shmem_size);
-    if (TP_SEND(tp, reg, 0) != 0)
+    if (wait_for_endpoint(tp, h, SEP_CSR_EP_XARM, h->boot_timeout_us)) {
+        printf("SEP CSR: xARM discovery failed (budget %u ms)\n", h->boot_timeout_us / 1000u);
         return -1;
-    h->flags |= SEP_HANDOFF_FLAG_SHMEM_LIVE;
-
-    return wait_for_endpoint(tp, h, SEP_CSR_EP_XARM, settle_timeout_us);
+    }
+    return 0;
 }
 
 static int send_control_op(const struct sep_csr_transport *tp, struct sep_csr_handoff *h, u8 ty,
@@ -1144,7 +1156,7 @@ SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
 #endif
 
     u8 tag = 1;
-    if (sep_csr_register_shmem(tp, h, 2000000) ||
+    if (sep_csr_register_shmem(tp, h) ||
         sep_csr_register_ool(tp, h, SEP_CSR_EP_XARM, h->xarm_in_iova, h->xarm_size,
                              h->xarm_out_iova, h->xarm_size, &tag))
         return -1;
@@ -1188,6 +1200,7 @@ SEP_CSR_EXPORT void sep_csr_layout_region(struct sep_csr_handoff *h, u64 region_
     }
     *pair = region_pa + off; /* mbl_pa */
 
+    h->boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
     h->version = SEP_HANDOFF_VERSION;
     h->region_pa = region_pa;
     h->region_size = off + SEP_HANDOFF_MBL_CAP;
@@ -1642,15 +1655,6 @@ static bool stage2_cold_sep_loaded(u64 fw[2])
  */
 static bool stage2_cold_sep_started;
 
-/* Same property and default as Linux (apple,sep-boot-timeout-ms, 5 s). */
-static u32 stage2_cold_timeout_us(const void *dt, int sep_node)
-{
-    int len;
-    const fdt32_t *ms = fdt_getprop(dt, sep_node, "apple,sep-boot-timeout-ms", &len);
-    u32 v = ms && len == 4 ? fdt32_ld(ms) : 0;
-    return v && v <= 60000 ? v * 1000u : SEP_CSR_COLD_BOOT_TIMEOUT_US;
-}
-
 int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
                     size_t trial_capacity);
 void rust_free_image(void *image, size_t size);
@@ -1793,10 +1797,10 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         .xarm_ctx = &xarm_ctx,
     };
 
+    h->boot_timeout_us = sep_csr_boot_timeout_us(dt, sep_node_offset(dt));
     if (fw_iova) {
         stage2_cold_sep_started = true;
         h->cold_fw_iova = fw_iova;
-        h->cold_timeout_us = stage2_cold_timeout_us(dt, sep_node_offset(dt));
         printf("SEP CSR: cold SEP, starting it (firmware 0x%llx+0x%llx at IOVA 0x%llx)\n",
                (unsigned long long)fw_pa, (unsigned long long)fw_size, (unsigned long long)fw_iova);
     }
@@ -1808,6 +1812,8 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
                h->discovered_endpoint_count);
     else if (fw_iova)
         printf("SEP CSR: cold SEP start or attach failed, stopping (no retry this boot)\n");
+    else
+        printf("SEP CSR: warm SEP attach failed, stopping\n");
     if (xarm_ctx.refused)
         printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
     if (sep_csr_export_xarm_log(dt, &xarm_ctx))
