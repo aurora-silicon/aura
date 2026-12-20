@@ -1994,7 +1994,8 @@ class HV(Reloadable):
             print("Enabling GXF...")
             self.u.msr(GXF_CONFIG_EL1, 1)
 
-        print(f"Jumping to entrypoint at 0x{self.entry:x}")
+        # Flush redirected stdout before hv_start waits for the guest.
+        print(f"Jumping to entrypoint at 0x{self.entry:x}", flush=True)
 
         self.iface.dev.timeout = None
         self.default_sigint = signal.signal(signal.SIGINT, self._handle_sigint)

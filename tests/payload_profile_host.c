@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <assert.h>
 #include "payload_profile.h"
 #include "t8122_25g83.h"
@@ -21,6 +22,17 @@ int main(void)
     assert(payload_profile_rank(profile, false) == 0);
     assert(payload_profile_rank(legacy, true) == 1);
     assert(payload_profile_rank(profile, true) == 2);
+    /* Packed payloads put the next DTB immediately after the previous one.
+     * Exercise the read-only scan and the copy into the aligned working DT. */
+    _Alignas(8) char archive[sizeof(profile) + 7], work[sizeof(profile)];
+    for (int offset = 0; offset < 8; offset++) {
+        const void *tree = memcpy(archive + offset, profile, sizeof(profile));
+        assert(!fdt_check_header(tree));
+        assert(payload_profile_rank_fw(tree, true, false) == 2);
+        assert(payload_profile_rank_fw(tree, false, true) == 0);
+        assert(!fdt_open_into(tree, work, sizeof(work)));
+        assert(payload_profile_rank(work, true) == 2);
+    }
     /* Exact profile wins both archive orders, while legacy remains fallback. */
     for (int order = 0; order < 2; order++) {
         const void *trees[] = {order ? profile : legacy, order ? legacy : profile};
@@ -44,7 +56,7 @@ int main(void)
     assert(payload_profile_rank(profile, false) == 0);
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j504"));
     assert(payload_profile_rank(profile, true) == 0);
-    /* Handoffs: a J613, or a J615 only with chosen.asahi,j615-25g83-experimental=1. */
+    /* Handoffs: a J613, or a J615 only with chosen.aurora,j615-25g83-experimental=1. */
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j613"));
     assert(t8122_25g83_board(profile));
     static const char ambiguous[] = "apple,j613\0apple,j615\0";
@@ -112,5 +124,28 @@ int main(void)
     assert(fmtp >= 0 && !fdt_setprop_string(j413_fw27, fmtp, "compatible", "apple,t8122-mtp"));
     assert(payload_profile_rank_fw(j413_fw27, false, false) == 1);
     assert(payload_profile_rank_fw(j413_fw27, false, true) == 1);
+    /* Malformed root compatible: no compare may read past the property, terminator included. */
+    const char unterminated[] = "apple,j516c"; /* the NUL just past listlen must not count */
+    assert(!fdt_stringlist_contains(unterminated, sizeof(unterminated) - 1, "apple,j516c"));
+    assert(fdt_stringlist_contains(unterminated, sizeof(unterminated), "apple,j516c"));
+    assert(!fdt_stringlist_contains(unterminated, 0, ""));
+    char bad[2048];
+    assert(!fdt_create_empty_tree(bad, sizeof(bad)));
+    assert(fdt_node_check_compatible(bad, 0, "apple,j516c") == -FDT_ERR_NOTFOUND); /* missing */
+    assert(!fdt_setprop(bad, 0, "compatible", "", 0));
+    assert(fdt_node_check_compatible(bad, 0, "apple,j516c") == 1); /* empty */
+    assert(!fdt_setprop(bad, 0, "compatible", unterminated, sizeof(unterminated) - 1));
+    int blen;
+    char *bp = fdt_getprop_w(bad, 0, "compatible", &blen);
+    assert(bp && blen == 11);
+    bp[blen] = '\0'; /* tag padding past the property, as a NUL that the old loop accepted */
+    assert(fdt_node_check_compatible(bad, 0, "apple,j516c") == 1);
+    /* A terminated first entry still matches; an unterminated last one never does. */
+    assert(!fdt_setprop(bad, 0, "compatible", "apple,j516c\0apple,t603", 22));
+    bp = fdt_getprop_w(bad, 0, "compatible", &blen);
+    assert(bp && blen == 22);
+    bp[blen] = '\0';
+    assert(fdt_node_check_compatible(bad, 0, "apple,j516c") == 0);
+    assert(fdt_node_check_compatible(bad, 0, "apple,t603") == 1);
     return 0;
 }

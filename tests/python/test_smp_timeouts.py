@@ -40,6 +40,7 @@ typedef uint32_t u32;
 static struct spin_table spin_table[MAX_CPUS];
 static int boot_cpu_idx;
 static bool wfe_mode = true;
+static bool mmu_coherent(void) { return true; }
 static u64 ticks;
 static bool complete;
 static u64 complete_after;
@@ -348,7 +349,8 @@ static struct cpu_info cpu_info[MAX_CPUS];
 static u64 cpu_start_base;
 static int boot_cpu_idx, chip_id, calls[MAX_CPUS], writes, pending_failure = -1;
 static int ack_failure = -1, shutdown_failure = -1;
-static bool smp_initialized = true;
+static bool smp_initialized = true, coherent = true;
+static bool mmu_coherent(void) { return coherent; }
 static void cpu_sleep(bool deep) {}
 static void smp_set_wfe_mode(bool mode) {}
 static void udelay(unsigned delay) {}
@@ -382,6 +384,7 @@ static int smp_call4(int cpu, void *fn, u64 a, u64 b, u64 c, u64 d)
 static void reset(void)
 {
     writes = 0;
+    coherent = true;
     pending_failure = ack_failure = shutdown_failure = -1;
     memset(calls, 0, sizeof(calls));
     memset(cpu_stop_state, 0, sizeof(cpu_stop_state));
@@ -420,6 +423,21 @@ int main(void)
     assert(cpu_stop_state[1].pending && spin_table[1].target == (u64)cpu_sleep);
     shutdown_failure = -1;
     assert(smp_stop_cpu(1, &cpu_info[1], false) == 0 && calls[1] == 1);
+
+    /* With the MMU off smp_call1() would refuse: no CPU gets the PMGR stop write. */
+    reset(); coherent = false;
+    assert(smp_stop_secondaries(false) == -1);
+    assert(writes == 0 && !calls[1] && !calls[2] && !calls[3]);
+    for (int i = 1; i < MAX_CPUS; i++)
+        assert(!cpu_stop_state[i].pending && spin_table[i].flag == 1 && !spin_table[i].target);
+
+    /* An already-queued stop is still observed (no new write or call) with the MMU off. */
+    reset(); ack_failure = 1;
+    assert(smp_stop_cpu(1, &cpu_info[1], false) == SMP_TIMEOUT && writes == 1);
+    coherent = false;
+    spin_table[1].flag++;
+    assert(smp_stop_cpu(1, &cpu_info[1], false) == 0);
+    assert(calls[1] == 1 && writes == 1 && !cpu_stop_state[1].pending);
     return 0;
 }
 '''
@@ -502,6 +520,7 @@ static int barriers;
 static struct spin_table spin_table[MAX_CPUS];
 static int boot_cpu_idx;
 static bool wfe_mode = true;
+static bool mmu_coherent(void) { return true; }
 static u64 ticks;
 static void smp_send_ipi(int cpu) {}
 static u64 get_ticks(void) { return ticks += 1000; }
@@ -614,6 +633,7 @@ typedef uint32_t u32;
 static struct spin_table spin_table[MAX_CPUS];
 static int boot_cpu_idx;
 static bool wfe_mode = true;
+static bool mmu_coherent(void) { return true; }
 static u64 ticks, acknowledge_at, complete_at;
 static bool acknowledged;
 static void smp_send_ipi(int cpu) {}
@@ -684,3 +704,227 @@ int main(void)
 }
 '''
     compile_and_run(tmp_path, "smp-setup-join-margin", harness)
+
+
+def test_mmu_off_proxy_keeps_secondaries_out(tmp_path):
+    """Watchdog/MMU-off overlap: ADT proxy counters fall back to plain RMW only alone."""
+    smp = (REPO / "src/smp.c").read_text()
+    table = smp[smp.index("struct spin_table {"):smp.index("void *_reset_stack")]
+    functions = smp[smp.index("int smp_call4("):smp.index("void smp_set_wfe_mode(")]
+    proxy = (REPO / "src/proxy.c").read_text()
+    cases = proxy[proxy.index("        case P_MMU_SHUTDOWN:"):proxy.index("        case P_MMU_INIT:")]
+    restore = proxy[proxy.index("        case P_MMU_RESTORE:"):proxy.index("        case P_MMU_INIT_SECONDARY:")]
+    memory = (REPO / "src/memory.h").read_text()
+    predicate = memory[memory.index("static inline bool sctlr_coherent("):memory.index("#endif", memory.index("mmu_coherent(void)"))]
+    utils = (REPO / "src/utils.h").read_text()
+    boot_cpu = utils[utils.index("static inline int is_boot_cpu("):utils.index("static inline size_t get_page_size(")]
+    watchdog = (REPO / "src/hv/hv_wdt.c").read_text()
+    bark = watchdog[watchdog.index("void hv_wdt_bark(void)"):watchdog.index("void hv_wdt_main(void)")]
+    uart = (REPO / "src/uartproxy.c").read_text()
+    entry = uart.index("int uartproxy_run(struct uartproxy_msg_start *start)")
+    # The session gate, up to and including the first ADT counter access.
+    entry = uart[entry:uart.index("    bool use_presynced", entry)] + "    return 0;\n}\n"
+    status_definitions = "\n".join(
+        line for line in (REPO / "src/proxy.h").read_text().splitlines()
+        if line.startswith("#define S_")
+    )
+    harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+typedef uint64_t u64;
+typedef uint32_t u32;
+#define MAX_CPUS 4
+#define SMP_TIMEOUT -2
+#define SCTLR_M (1 << 0)
+#define SCTLR_C (1 << 2)
+#define START_HV 1
+#define HV_WDT_BARK 2
+#define sysop(op) ((void)0)
+/* Each fake CPU has its own SCTLR; `current` is the CPU executing. */
+static int current, boot_cpu_idx = -1;
+static u64 sctlr[MAX_CPUS], boot_cpu_mpidr;
+#define mrs(reg) mrs_##reg()
+static u64 mrs_SCTLR_EL1(void) { return sctlr[current]; }
+static u64 mrs_MPIDR_EL1(void) { return 0x100 + current; }
+enum { P_MMU_SHUTDOWN, P_MMU_DISABLE, P_MMU_RESTORE };
+""" + status_definitions + "\n" + table + predicate + boot_cpu + r"""
+struct request { int opcode; u64 args[6]; };
+struct reply { int status; u64 retval; };
+struct uartproxy_msg_start { int reason, code; };
+static struct spin_table spin_table[MAX_CPUS];
+static bool wfe_mode = true;
+static u64 ticks, hv_wdt_breadcrumbs[MAX_CPUS];
+static int disables, shutdowns, local_inits, enters, reboots, printfs;
+static int mem_res, cache_res;
+static bool cache_dirty;
+static int count_printf(const char *fmt, ...) { (void)fmt; return ++printfs; }
+#define printf count_printf
+static void cache_clean_invalidate(void)
+{
+    if (cache_dirty) {
+        mem_res = cache_res;
+        cache_dirty = false;
+    }
+}
+static void reserve_dispatch(void)
+{
+    if (mmu_coherent()) {
+        if (!cache_dirty)
+            cache_res = mem_res;
+        cache_res++;
+        cache_dirty = true;
+    } else {
+        mem_res++;
+    }
+}
+static void release_dispatch(void)
+{
+    if (mmu_coherent()) {
+        if (!cache_dirty)
+            cache_res = mem_res;
+        assert(cache_res > 0);
+        cache_res--;
+        cache_dirty = true;
+    } else {
+        assert(mem_res > 0);
+        mem_res--;
+    }
+}
+static u64 mmu_disable(void) { disables++; u64 old = sctlr[current]; cache_clean_invalidate(); sctlr[current] = 0; return old; }
+static void mmu_shutdown(void) { shutdowns++; cache_clean_invalidate(); sctlr[current] = 0; }
+static void mmu_restore(u64 state) { sctlr[current] = state; }
+static void mmu_init_secondary_local(void) { local_inits++; sctlr[current] = 5; }
+bool smp_has_pending_calls(void);
+static int smp_id(void) { return current; }
+/* rust/src/adt.rs update(): a plain RMW unless M and C are set, so exclusive only on the
+ * boot CPU while no secondary runs a call. */
+static bool adt_index_proxy_enter(void)
+{
+    assert(mmu_coherent() || (is_boot_cpu() && !smp_has_pending_calls()));
+    enters++;
+    return true;
+}
+static void smp_send_ipi(int cpu) {}
+static bool smp_is_alive(int cpu) { return true; }
+static void uart_puts(const char *s) {}
+static void uart_printf(const char *fmt, ...) {}
+static void uart_putchar(char c) {}
+static void reboot(void) { reboots++; }
+/* The secondary acknowledges and keeps running the callback (a live watchdog). */
+static u64 get_ticks(void)
+{
+    if (spin_table[1].target)
+        spin_table[1].flag++;
+    return ticks += 1000;
+}
+static u64 ticks_to_msecs(u64 value) { return value; }
+static void hv_wdt_main(void) {}
+int uartproxy_run(struct uartproxy_msg_start *start);
+""" + functions + entry + bark + r"""
+static struct reply process(int opcode, u64 arg)
+{
+    struct request request_storage = {.opcode = opcode, .args = {arg}}, *request = &request_storage;
+    struct reply reply_storage = {0}, *reply = &reply_storage;
+    reserve_dispatch();
+    switch (opcode) {
+""" + cases + restore + r"""
+    }
+    release_dispatch();
+    return reply_storage;
+}
+/* The watchdog CPU barks with its own MMU state while the boot CPU keeps its own. */
+static void bark_on(int cpu, u64 state)
+{
+    sctlr[cpu] = state;
+    local_inits = enters = reboots = 0;
+    current = cpu;
+    hv_wdt_bark();
+    current = boot_cpu_idx;
+    assert(enters == 1 && reboots == 1 && local_inits == (state != 5));
+    assert(sctlr[cpu] == 5 && sctlr[boot_cpu_idx] == 5);
+}
+int main(void)
+{
+    /* Before SMP starts, the lone CPU may use the MMU-off fallback. */
+    current = 0;
+    assert(uartproxy_run(NULL) == 0 && enters == 1);
+
+    boot_cpu_idx = 0;
+    boot_cpu_mpidr = mrs(MPIDR_EL1);
+    sctlr[0] = 5;
+    spin_table[1].flag = 1;
+    for (int op = P_MMU_SHUTDOWN; op <= P_MMU_DISABLE; op++) {
+        /* A running watchdog can bark into uartproxy_run(): keep the MMU on. */
+        assert(smp_call4(1, hv_wdt_main, 0, 0, 0, 0) == 0);
+        struct reply reply = process(op, 0);
+        assert(reply.status == S_ERROR && sctlr[0] == 5 && !disables && !shutdowns);
+
+        /* Restoring any state without both M and C is refused the same way. */
+        u64 states[] = {0, SCTLR_M, SCTLR_C, 4 | 0x1000};
+        for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+            reply = process(P_MMU_RESTORE, states[i]);
+            assert(reply.status == S_ERROR && sctlr[0] == 5);
+        }
+        reply = process(P_MMU_RESTORE, 5 | 0x1000);
+        assert(reply.status == 0 && sctlr[0] == (5 | 0x1000));
+        sctlr[0] = 5;
+
+        /* The T6031 watchdog CPU comes out of reset with its own MMU off: it enables
+         * it before the proxy's first counter access, whatever the boot CPU's state. */
+        bark_on(1, 0);
+        bark_on(1, SCTLR_M);
+        bark_on(1, 5);
+
+        /* Once the watchdog is joined, an idle boot CPU with M+C still refuses
+         * P_MMU_RESTORE out of M+C so a cached dispatch reservation cannot be
+         * orphaned dirty and resurrect after uncached release. */
+        spin_table[1].target = 0;
+        for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+            reply = process(P_MMU_RESTORE, states[i]);
+            assert(reply.status == S_ERROR && sctlr[0] == 5);
+            cache_clean_invalidate();
+            assert(mem_res == 0);
+        }
+        reply = process(op, 0);
+        assert(reply.status == 0 && sctlr[0] == 0);
+        assert(!cache_dirty && mem_res == 0);
+        assert(op == P_MMU_SHUTDOWN ? shutdowns == 1 : disables == 1 && reply.retval == 5);
+        assert(uartproxy_run(NULL) == 0);
+
+        /* ... and no secondary can be given work until it is back on. */
+        u64 flag = spin_table[1].flag;
+        assert(smp_call4(1, hv_wdt_main, 0, 0, 0, 0) == -1);
+        assert(!spin_table[1].target && spin_table[1].flag == flag && !smp_has_pending_calls());
+
+        /* M without C still uses the plain-RMW fallback: no peer work either. */
+        reply = process(P_MMU_RESTORE, SCTLR_M);
+        assert(reply.status == 0 && sctlr[0] == SCTLR_M && mem_res == 0);
+        assert(smp_call4(1, hv_wdt_main, 0, 0, 0, 0) == -1);
+        assert(!spin_table[1].target && spin_table[1].flag == flag);
+
+        /* A secondary that reaches the proxy with its MMU off is refused directly
+         * before its first counter access and without calling printf/console_lock. */
+        sctlr[1] = SCTLR_M;
+        current = 1;
+        enters = 0;
+        printfs = 0;
+        assert(uartproxy_run(NULL) == -1 && !enters && !printfs);
+        current = 0;
+
+        reply = process(P_MMU_RESTORE, 5);
+        assert(reply.status == 0 && sctlr[0] == 5);
+        cache_clean_invalidate();
+        assert(mem_res == 0);
+        assert(smp_call4(1, hv_wdt_main, 0, 0, 0, 0) == 0);
+        spin_table[1].target = 0;
+        disables = shutdowns = 0;
+    }
+    return 0;
+}
+"""
+    compile_and_run(tmp_path, "mmu-off-proxy-exclusion", harness)

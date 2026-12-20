@@ -157,7 +157,7 @@ enum { V14_8_3, V27_2 };
 struct fw_version_info { int version; };
 static const struct fw_version_info *g15_g15c_fw, *image;
 static __attribute__((unused)) struct t8122_powered_identity g15_g15c_id;
-static const struct { const char *optin; } g15_soc_t6031 = {"asahi,t6031-gpu"};
+static const struct { const char *optin; } g15_soc_t6031 = {"aurora,t6031-gpu"};
 static int board = 1, reads, probes, setups, handoffs, disabled;
 static bool t6031_board(void *dt) { return board; }
 static void g15_disable(void *dt) { disabled++; }
@@ -178,14 +178,14 @@ int main(void)
     assert(!reads && !probes && !setups && disabled == 1);
     const char *refused[] = {"0", "", "true", "01", "1x"};
     for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
-        assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-gpu", refused[i]));
+        assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", refused[i]));
         assert(!dt_set_gpu_t6031(dt));
         assert(!reads && !probes && !setups);
     }
     char malformed[] = {'1'};
-    assert(!fdt_setprop(dt, chosen, "asahi,t6031-gpu", malformed, sizeof(malformed)));
+    assert(!fdt_setprop(dt, chosen, "aurora,t6031-gpu", malformed, sizeof(malformed)));
     assert(!dt_set_gpu_t6031(dt) && !reads && !probes);
-    assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-gpu", "1"));
+    assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", "1"));
     assert(!dt_set_gpu_t6031(dt));
     assert(reads == 1 && probes == 1 && setups == 1 && !handoffs);
     /* A 14.8.3 image goes to the 14.x setup, a 27.2 one to the 27.2 handoff, after the probe */
@@ -196,10 +196,10 @@ int main(void)
     image = &v27;
     assert(!dt_set_gpu_t6031(dt));
     assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);
-    assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-gpu", "0"));
+    assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", "0"));
     assert(!dt_set_gpu_t6031(dt));
     assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);
-    assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-gpu", "1"));
+    assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-gpu", "1"));
     board = 0;
     assert(!dt_set_gpu_t6031(dt));
     assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);

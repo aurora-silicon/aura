@@ -16,10 +16,14 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from host_compiler import host_cc
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def harness(main_body):
+def harness(main_body, extra_source=''):
     source = (ROOT / 'src/wdt.c').read_text()
     body = source[source.index('#define WDT_COUNT'):]
     # Replace wdt_disable with a counting wrapper by renaming the real one.
@@ -108,13 +112,14 @@ static void write32(u64 addr, u32 value)
     regs[(addr - primary) / 4] = value;
     writes++;
 }
-''' + body + '\nint main(void)\n{\n' + main_body + '\n    return 0;\n}\n'
+''' + body + extra_source + '\nint main(void)\n{\n' + main_body + '\n    return 0;\n}\n'
 
 
-def run(tmp_path, body):
+def run(tmp_path, body, extra_source='', flags=()):
     binary = tmp_path / 'wdt-boot'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
-                    '-x', 'c', '-', '-o', str(binary)], input=harness(body), text=True,
+    subprocess.run(host_cc() + ['-std=c11', '-Wall', '-Wextra', '-fsanitize=address,undefined',
+                    *flags, '-x', 'c', '-', '-o', str(binary)],
+                   input=harness(body, extra_source), text=True,
                    check=True)
     subprocess.run([str(binary)], check=True)
 
@@ -197,28 +202,152 @@ def function_body(source, signature):
     raise AssertionError(signature)
 
 
+@pytest.mark.parametrize('flags', [
+    (), ('CHAINLOADING', 'STAGE1'), ('CHAINLOADING', 'ESP_STAGE2'),
+    ('BRINGUP',), ('CHAINLOADING', 'STAGE1', 'BRINGUP'),
+    ('CHAINLOADING', 'ESP_STAGE2', 'BRINGUP'),
+])
+def test_boot_paths_keep_the_watchdog_until_handoff(tmp_path, flags):
+    """Run main's real T8152 and generic paths, including proxy attach and trial handoff."""
+    source = (ROOT / 'src/main.c').read_text()
+    stubs = r'''
+#include <setjmp.h>
+#define T8152 0x8152
+#define mrs(reg) 4UL
+#define panic(...) assert(!"panic")
+static const char *aura_version = "test";
+static u32 board_id;
+static bool trial, debug, proxy;
+static bool aura_trial_enabled(void) { return trial; }
+static bool aura_debug_enabled(void) { return debug; }
+static bool aura_proxy_enabled(void) { return proxy; }
+static bool secboot_host_proxy_allowed(void) { return true; }
+static bool secboot_unrequested_proxy_allowed(void) { return true; }
+static bool kboot_hibernate_resume_boot(void) { return false; }
+static bool supports_gxf(void) { return false; }
+static bool smp_has_pending_calls(void) { return false; }
+static int mcc_init(void) { return 0; }
+static int smp_init(void) { return 0; }
+static int pmgr_init(void) { return 0; }
+static bool nvme_shutdown(void) { return true; }
+static int kboot_reserve_usb_dma(void) { return 0; }
+#define DCP_SLEEP_IF_EXTERNAL 0
+static int display_shutdown(int mode) { (void)mode; return 0; }
+static void fb_set_active(bool active) { (void)active; }
+static bool proxy_fallback(const char *why) { (void)why; return false; }
+static void mdelay(int ms) { (void)ms; }
+static bool aic_init(void) { return true; }
+#define NOOP(name) static void name(void) {}
+NOOP(firmware_init) NOOP(heapblock_init) NOOP(mmu_init) NOOP(mmu_shutdown)
+NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
+NOOP(j873_usb_prep) NOOP(j873_usb_wake_hpms) NOOP(j873_n1_power)
+NOOP(j873_sdreader_power) NOOP(j873_pcie_prep) NOOP(tps6598x_enable_debugusb)
+NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
+NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
+NOOP(stage1_log_flush)
+
+static struct {
+    void (*entry)(u64, u64, u64, u64, u64);
+    u64 args[5];
+} next_stage;
+static jmp_buf handoff;
+static bool boot_expected;
+static unsigned payloads, proxies;
+static int payload_run(void)
+{
+    payloads++;
+    assert(wdt_boot_watchdog_armed() == boot_expected);
+    assert(regs[WDT_CTL/4] == (trial || boot_expected ? 4u : 0u));
+    if (trial || boot_expected)
+        assert(regs[WDT_ALARM/4] == 4272000000U);
+    return 0;
+}
+static int uartproxy_run(void *start)
+{
+    (void)start;
+    proxies++;
+    assert(wdt_boot_watchdog_armed() == boot_expected);
+    wdt_host_attached();
+    assert(!wdt_boot_watchdog_armed());
+    assert(regs[WDT_CTL/4] == (trial ? 4u : 0u));
+    return 0;
+}
+static void run_actions(void)
+{
+    if (proxy)
+        uartproxy_run(NULL);
+    else
+        payload_run();
+}
+static void flush_and_reboot(void) { assert(!"unexpected reboot"); }
+static void entered(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    bool expected = trial;
+#if !defined(CHAINLOADING) || !defined(ESP_STAGE2)
+    expected |= boot_expected && !proxy;
+#endif
+    assert(regs[WDT_CTL/4] == (expected ? 4u : 0u));
+    longjmp(handoff, 1);
+}
+'''
+    functions = '\n'.join(function_body(source, signature) for signature in (
+        'static void watchdog_init(void)', 'static void j873g_debugport_check(void)',
+        'static void j873g_run_proxy(void)', 'void aura_main(void)',
+    ))
+    run(tmp_path, r'''
+    for (unsigned chip = 0; chip < 2; chip++)
+    for (unsigned mode = 0; mode < 8; mode++) {
+        chip_id = chip ? T8152 : 0x8112;
+        trial = mode & 1;
+        debug = mode & 2;
+        proxy = mode & 4;
+        boot_expected = false;
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+        boot_expected = !trial;
+#elif defined(CHAINLOADING) && !defined(BRINGUP)
+        boot_expected = !trial && !debug;
+#endif
+        /* Firmware left both watchdogs running. */
+        regs[WDT_CTL/4] = 4;
+        secondary_value = 1;
+        payloads = proxies = 0;
+        next_stage.entry = entered;
+        if (!setjmp(handoff))
+            aura_main();
+        assert(payloads == !proxy && proxies == proxy);
+        assert(secondary_value == 0);
+    }
+''', stubs + functions, ['-D' + flag for flag in flags])
+
+
 def test_stage1_arms_it_after_disarming_iboot():
-    body = function_body((ROOT / 'src/main.c').read_text(), 'void aura_main(void)')
+    source = (ROOT / 'src/main.c').read_text()
+    body = function_body(source, 'static void watchdog_init(void)')
+    main = function_body(source, 'void aura_main(void)')
+    assert main.index('watchdog_init();') < main.index('run_actions();')
     disable = body.index('wdt_disable();')
     arm = body.index('wdt_arm_boot()')
-    assert disable < arm < body.index('run_actions();')
+    assert disable < arm
     guard = body.rindex('#if', 0, arm)
     assert re.match(r'#if defined\(CHAINLOADING\) && !defined\(ESP_STAGE2\)', body[guard:])
     assert body.index('#elif', guard) > arm
 
 
 def test_esp_stage2_runs_it_until_the_hand_off_only():
-    body = function_body((ROOT / 'src/main.c').read_text(), 'void aura_main(void)')
-    first = body.index('wdt_arm_boot()')
-    arm = body.index('wdt_arm_boot()', first + 1)
-    assert body.count('wdt_arm_boot()') == 2
+    source = (ROOT / 'src/main.c').read_text()
+    init = function_body(source, 'static void watchdog_init(void)')
+    body = function_body(source, 'void aura_main(void)')
+    first = init.index('wdt_arm_boot()')
+    arm = init.index('wdt_arm_boot()', first + 1)
+    assert init.count('wdt_arm_boot()') == 2
     # the second arm: ESP Stage 2, not BRINGUP, not a trial or a debug boot, before any device work
-    guard = body.rindex('#elif', 0, arm)
-    assert body[guard:body.index('\n', guard)] == '#elif defined(CHAINLOADING) && !defined(BRINGUP)'
-    assert body.index('#if defined(CHAINLOADING) && !defined(ESP_STAGE2)') < guard
-    line = body[body.rindex('\n', 0, arm):arm]
+    guard = init.rindex('#elif', 0, arm)
+    assert init[guard:init.index('\n', guard)] == '#elif defined(CHAINLOADING) && !defined(BRINGUP)'
+    assert init.index('#if defined(CHAINLOADING) && !defined(ESP_STAGE2)') < guard
+    line = init[init.rindex('\n', 0, arm):arm]
     assert '!aura_trial_enabled() && !aura_debug_enabled()' in line
-    assert arm < body.index('pmgr_init()') < body.index('run_actions();')
+    assert body.index('watchdog_init();') < body.index('pmgr_init()') < body.index('run_actions();')
     # the hand-off disarms only the boot watchdog, in ESP Stage 2 builds, before vectoring
     disarm = body.index('wdt_disarm_boot();')
     assert body.count('wdt_disarm_boot();') == 1

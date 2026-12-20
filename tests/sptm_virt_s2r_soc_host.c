@@ -102,12 +102,38 @@ int main(int argc, char **argv)
     BLK(clkgen);
     BLK(soc_misc);
     BLK(aon_pst);
+    BLK(aon_win[0]);
+    BLK(aon_win[1]);
+    BLK(aon_win[2]);
     printf("pms_pmc 0x%llx 0x%llx\n", (unsigned long long)s.pms_pmc[0],
            (unsigned long long)s.pms_pmc[1]);
     printf("nub_wake_status 0x%llx\n", (unsigned long long)s.nub_wake_status);
+    printf("nub_wake_words %u\n", s.nub_wake_words);
     printf("amcc 0x%llx %u\n", (unsigned long long)s.amcc, s.amcc_planes);
+    for (int i = 0; i < s.n_amcc_win; i++)
+        printf("amcc_win %d 0x%llx 0x%llx\n", i, (unsigned long long)s.amcc_win[i].base,
+               (unsigned long long)s.amcc_win[i].size);
     printf("timer_only %d 0x%llx %d %u\n", s.timer_only, (unsigned long long)s.stop_timer,
            s.n_trace, s.trace_pages);
+    printf("passive %d\n", s.passive);
+    for (int i = 0; i < s.n_trace; i++)
+        printf("trace %s 0x%llx 0x%llx\n", s.trace[i].what, (unsigned long long)s.trace[i].base,
+               (unsigned long long)s.trace[i].size);
+
+    /* The commit register (the timer-only sleep's start, or aon_pst's S2R_TIMER_OFF page) never
+     * shares a page with the watchdog the reset guard owns. */
+    int path[8], wdt_hits = 0;
+    u64 wa, ws;
+    bool have_wdt = adt_path_offset_trace(adt, "/arm-io/wdt", path) >= 0;
+    for (int i = 0; have_wdt && adt_get_reg(adt, path, "reg", i, &wa, &ws) >= 0; i++) {
+        u64 page = wa & ~0x3fffULL;
+        bool timer = s.stop_timer && (s.stop_timer & ~0x3fffULL) == page;
+        bool pst = s.aon_pst.base && (page & 0x7fff) == S2R_TIMER_OFF && page >= s.aon_pst.base &&
+                   page < s.aon_pst.base + s.aon_pst.size;
+        wdt_hits += timer || pst;
+        printf("wdt %d 0x%llx commit-collision %d\n", i, (unsigned long long)wa, timer || pst);
+    }
+    printf("wdt_collisions %d\n", wdt_hits);
     for (int i = 0; i < s.n_link; i++)
         printf("link %s\n", s.link_paths[i]);
     for (int i = 0; i < s.n_skipped; i++)

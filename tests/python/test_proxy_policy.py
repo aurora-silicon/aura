@@ -38,12 +38,13 @@ static const char *adt_getprop(void *a, int node, const char *name, u32 *len)
 }
 #define panic(...) assert(!"panic")
 static void mmu_init(void) {}
-static void wdt_disable(void) {}
+static void watchdog_init(void) {}
 static int smp_init(void) { return 0; }
 static void debugport_powerup(void) {}
 static int pmgr_init(void) { return 0; }
 static void j873_usb_prep(void) {}
 static void j873_n1_power(void) {}
+static void j873_sdreader_power(void) {}
 static void j873_pcie_prep(void) {}
 static void debugport_check(void) {}
 static void j873_usb_wake_hpms(void) {}

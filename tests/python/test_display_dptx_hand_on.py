@@ -47,6 +47,7 @@ static bool running, handed_on;
 static char calls[256];
 static void call(const char *what) { strcat(calls, what); strcat(calls, " "); }
 static bool display_hands_on_live(void) { return chip_id == T8140 || chip_id == T8132 || chip_id == T8152; }
+static int display_handoff_one_t8152(const char *what) { (void)what; call("t8152-one"); return 0; }
 static int display_handoff_t8152(void) { call("t8152"); return 0; }
 static bool dcp_dptx_is_afkv2(const dcp_dptx_if_t *ep) { return ep && ep->afkv2; }
 static bool dcp_ib_is_afkv2(const dcp_iboot_if_t *ib) { return ib && ib->afkv2; }
@@ -126,6 +127,11 @@ int main(void)
     reset(&stuck, &ib_v2, true, true, true);
     assert(display_shutdown(DCP_SLEEP_IF_EXTERNAL) == -1 && !strcmp(calls, "ib hand-on "));
     assert(display_shutdown(DCP_SLEEP_IF_EXTERNAL) == -1);
+
+    /* T8152 DCP_QUIESCED (failed bring-up cleanup) stops the current DCP's endpoints. */
+    reset(&d2, &ib_v2, true, true, true);
+    chip_id = T8152;
+    assert(display_shutdown(DCP_QUIESCED) == 0 && !strcmp(calls, "t8152-one "));
     puts("ok");
     return 0;
 }

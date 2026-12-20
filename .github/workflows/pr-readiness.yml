@@ -47,7 +47,12 @@ jobs:
     # current state anyway.
     concurrency:
       group: pr-readiness-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || 'sweep' }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ (github.event.pull_request.number || github.event.issue.number || inputs.pr) && true || false }}
     uses: aurora-silicon/.github/.github/workflows/pr-readiness.yml@main
     with:
       pr: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pr || '') }}
+      # Buildbox runners for the events whose workflow file is the default
+      # branch's (same-repository pull_request_target, schedule, dispatch,
+      # member comments); the rest stay hosted. Off switch: repository
+      # variable AURORA_READINESS_RUNNER=hosted.
+      self-hosted: true

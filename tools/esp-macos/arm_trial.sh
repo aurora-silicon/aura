@@ -26,10 +26,18 @@ if [ "$DISARM" = 1 ]; then
     echo "marker removed: the next boot takes the configured Stage 2"
     exit 0
 fi
-[ -f "$ESP/m1n1/stage2-macos.bin" ] && [ -f "$ESP/aurora/macos/manifest.txt" ] || {
+if [ -f "$ESP/aurora/stage2-macos.bin" ]; then
+    STAGE2=aurora/stage2-macos.bin
+elif [ -f "$ESP/m1n1/stage2-macos.bin" ]; then
+    # LEGACY-ASAHI(2027-02-28): support ESPs staged before the aurora/ path rename.
+    STAGE2=m1n1/stage2-macos.bin
+else
+    STAGE2=
+fi
+[ -n "$STAGE2" ] && [ -f "$ESP/aurora/macos/manifest.txt" ] || {
     echo "no macOS bundle on $ESP: run install_esp.sh first" >&2
     exit 1
 }
-printf 'armed\nm1n1/stage2-macos.bin\n' > "$ESP/aura-try"
+printf 'armed\n%s\n' "$STAGE2" > "$ESP/aura-try"
 sync
 echo "armed: the next boot, and only that one, starts macOS under aura"

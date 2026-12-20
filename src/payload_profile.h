@@ -9,7 +9,7 @@
  * never selected on other firmware (rank 0):
  * - J613/J615 25G83 (os_26_6_2): apple,j613-25g83-profile + 26.6.2 compat.
  *   Selecting J615 hands nothing over by itself; the display and GPU handoffs
- *   also need chosen.asahi,j615-25g83-experimental=1 (t8122_25g83.h), which
+ *   also need chosen.aurora,j615-25g83-experimental=1 (t8122_25g83.h), which
  *   aura.conf supplies only after the device trees have been ranked.
  * - T8112 macOS 27+ (os_27): apple,t8112-mtp with apple,rtkit-keep-running
  *   (e.g. t8112-j413-fw27.dtb vs t8112-j413.dtb).

@@ -9,6 +9,10 @@ the firmware quirks, the debug port and the boot plan, and then the sleep path's
 
 The J700 on 25G83 must plan byte for byte as it did with its old per-chip tables, and T8140 and
 T8132 must find the sleep-path blocks their old table named.
+
+T6031_ADT=<file> (a live T6031 ADT, as aura's proxy dumps it) checks the T6031 passive trace
+profile: its blocks at the reg entries the ADT gives, its S2R timer at reg[55] + 0x4000, its 9 wake
+status words at nub_ap + 0x30, and no commit register on the watchdog.
 """
 
 import importlib.util
@@ -23,6 +27,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SETS = os.environ.get("SPTM_VIRT_IMAGE_SETS")
+T6031_ADT = os.environ.get("T6031_ADT")
 
 sys.path.insert(0, str(REPO / "proxyclient"))
 from aura import sptm_patch  # noqa: E402
@@ -32,7 +37,7 @@ spec = importlib.util.spec_from_file_location("rgs", REPO / "proxyclient/tools/r
 rgs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rgs)
 
-pytestmark = pytest.mark.skipif(not SETS, reason="real image sets not given (SPTM_VIRT_IMAGE_SETS)")
+needs_sets = pytest.mark.skipif(not SETS, reason="real image sets not given (SPTM_VIRT_IMAGE_SETS)")
 
 NOP = 0xD503201F
 # What the J700 (25G83) used before: its debug-port nodes and SPTM patches (offset from entry,
@@ -91,6 +96,7 @@ def same(a, b):
            (b.boot_args, b.adt, b.regions, [(x.what, x.pa, x.size, x.total) for x in b.loads])
 
 
+@needs_sets
 def test_plan_per_image_set():
     rows = []
     for d in image_sets():
@@ -118,6 +124,9 @@ def build(tmp):
     rs, src = tmp / "rs", tmp / "src"
     rs.mkdir()
     src.mkdir()
+    # pmgr.c includes ../build/build_cfg.h, which a fresh checkout does not have.
+    (tmp / "build").mkdir()
+    (tmp / "build/build_cfg.h").touch()
     adt_rs = (REPO / "rust/src/adt.rs").read_text()
     # As tests/run-t6031-handoff.sh: c_char is signed on the host.
     adt_rs = adt_rs.replace(
@@ -186,15 +195,16 @@ def s2r(host, tmp, d, port=None):
     return res
 
 
-def pmgr_regs(adt):
+def pmgr_regs(adt, node="arm-io/pmgr"):
     root, _ = plan_mod.adt_parse(adt)
     io = dict((k, v) for k, v, _f in plan_mod.adt_find(root, "arm-io").props)["ranges"]
     child, parent, _ = struct.unpack_from("<QQQ", io, 0)
-    reg = dict((k, v) for k, v, _f in plan_mod.adt_find(root, "arm-io/pmgr").props)["reg"]
+    reg = dict((k, v) for k, v, _f in plan_mod.adt_find(root, node).props)["reg"]
     return [(a + parent - child, s) for a, s in (struct.unpack_from("<QQ", reg, 16 * i)
                                                  for i in range(len(reg) // 16))]
 
 
+@needs_sets
 def test_s2r_soc_per_image_set(tmp_path):
     host = build(tmp_path)
     rows = []
@@ -217,3 +227,60 @@ def test_s2r_soc_per_image_set(tmp_path):
             want = list(old[k]) if isinstance(old[k], list) else old[k]
             assert res[k] == want, k
     print("\n" + "\n".join(rows))
+
+
+# T6031 (J516C, 27.2): pmgr reg index of each block, and the mcc reg entries of AMCC0..7.
+T6031_BLOCKS = dict(soc_ps=37, cluster_ctl=44, pwrgate=38, nub_ap=5, aon=1, clkgen=3, soc_misc=40,
+                    aon_pst=55)
+T6031_AON_WIN = (45, 46, 47)
+T6031_PS_GROUPS = (0, 1, 2, 54)
+
+
+@pytest.mark.skipif(not T6031_ADT, reason="no live T6031 ADT (T6031_ADT)")
+def test_s2r_soc_t6031_passive(tmp_path):
+    host = build(tmp_path)
+    adt = Path(T6031_ADT).read_bytes()
+    phys, _port = rgs.debug_port(adt)
+    out = subprocess.run([str(host), T6031_ADT] + [hex(ph) for ph in phys[:2]], check=True,
+                         capture_output=True, text=True).stdout
+    print("\n" + out)
+    lines = [l.split() for l in out.splitlines()]
+    blk = {f[0]: (int(f[1], 16), int(f[2], 16)) for f in lines
+           if f[0] in BLOCKS or f[0].startswith("aon_win")}
+    val = {f[0]: f[1:] for f in lines}
+    regs, mcc = pmgr_regs(adt), pmgr_regs(adt, "arm-io/mcc")
+
+    assert val["rc"] == ["0", "missing", "-"]
+    assert val["passive"] == ["1"]
+    for b, idx in T6031_BLOCKS.items():
+        assert blk[b] == regs[idx], b
+    for i, idx in enumerate(T6031_AON_WIN):
+        assert blk[f"aon_win[{i}]"] == regs[idx]
+    assert [(int(f[2], 16), int(f[3], 16)) for f in lines if f[0] == "amcc_win"] == mcc[3:11]
+    traced = [(int(f[2], 16), int(f[3], 16)) for f in lines if f[0] == "trace"]
+    assert traced[:4] == [regs[i] for i in T6031_PS_GROUPS]
+    # The S2R timer: reg[55] + 0x4000, traced as its own page to stop before; still passive, not
+    # timer-only. T6030's aon + 0x54000 is the watchdog.
+    stop = regs[55][0] + 0x4000
+    assert stop == 0x2A05C4000
+    assert val["timer_only"] == ["0", hex(stop), str(len(traced)), val["timer_only"][3]]
+    assert ["trace", "s2r-timer", hex(stop), "0x4000"] in lines
+    assert int(val["timer_only"][3]) <= 512
+    assert val["nub_wake_status"] == [hex(regs[5][0] + 0x30)] == ["0x2a0004030"]
+    assert val["nub_wake_words"] == ["9"] and 0x30 + 4 * 9 == regs[5][1]
+    assert blk["cllt"] == (0, 0) and val["amcc"] == ["0x0", "0"]
+    assert sum(f[0] == "link" for f in lines) == 6
+    wdt = pmgr_regs(adt, "arm-io/wdt")
+    assert wdt[0][0] == regs[1][0] + 0x54000
+    assert any(base <= wdt[0][0] < base + size for base, size in traced)
+    assert val["wdt_collisions"] == ["0"]
+    # The ADT's own placement of the cluster words, the cores' start words and a power gate.
+    pm = dict((k, v) for k, v, _f in plan_mod.adt_find(plan_mod.adt_parse(adt)[0],
+                                                        "arm-io/pmgr").props)
+    ps = regs[0][0]
+    assert blk["cluster_ctl"][0] == ps + struct.unpack("<I", pm["cluster-ctl-offset"])[0]
+    cores = ps + struct.unpack("<I", pm["misc-cores-offset"])[0]
+    assert blk["soc_misc"][0] <= cores < blk["soc_misc"][0] + blk["soc_misc"][1]
+    gates = [struct.unpack_from("<II", pm["pwrgate-regs"], o) for o in
+             range(0, len(pm["pwrgate-regs"]), 16)]
+    assert any(r == 0 and blk["pwrgate"][0] <= ps + off < sum(blk["pwrgate"]) for r, off in gates)

@@ -803,7 +803,8 @@ int fdt_stringlist_contains(const char *strlist, int listlen, const char *str)
 	int len = strlen(str);
 	const char *p;
 
-	while (listlen >= len) {
+	/* Strictly greater: the len+1 byte compare, terminator included, must stay inside the list. */
+	while (listlen > len) {
 		if (memcmp(str, strlist, len+1) == 0)
 			return 1;
 		p = memchr(strlist, '\0', listlen);

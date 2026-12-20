@@ -10,6 +10,7 @@
 #undef main
 
 static const char J575C[] = "apple,j575c\0apple,t6041\0apple,arm-platform";
+static const char J773S[] = "apple,j773s\0apple,t6040\0apple,arm-platform";
 
 #define DUMMY_VRAM      (TB + 0x2c0000000ULL)
 #define DUMMY_VRAM_SIZE 0x20000ULL
@@ -56,6 +57,21 @@ static void world_headless(bool with_disp_heap, bool bad_disp_pa, bool zero_vram
     poke32(DART_DCP + 0x1400 + 4 * SID_DCP, ttbr_of(pd.lo));
     poke32(DART_DISP0 + 0x1400 + 4 * SID_DISP, ttbr_of(p0.lo));
     poke32(DART_DISP0 + 0x1400 + 4 * SID_PIODMA, ttbr_of(pp.lo));
+}
+
+/*
+ * A panel-less M4 Pro (J773s): the live ADT has no internal display processor and no display
+ * pipe at all, only the external processors, loaded and running.
+ */
+static void world_dcpext_only(void)
+{
+    world_headless(false, false, false);
+    chip_id = T6040;
+    node_drop("/arm-io/dcp/iop-dcp-nub");
+    node_drop("/arm-io/dcp");
+    node_drop("/arm-io/disp0");
+    node_drop("/arm-io/dart-dcp");
+    node_drop("/arm-io/dart-disp0");
 }
 
 static void check_ext_published(const void *dt, int which)
@@ -129,9 +145,19 @@ int main(int argc, char **argv)
     bool with_disp_heap = is(s, "j575c-sleep-host-heap");
     bool bad_disp_pa = is(s, "j575c-sleep-host-bad-disp-pa");
     bool zero_vram = is(s, "j575c-sleep-host-zero-vram");
-    world_headless(with_disp_heap, bad_disp_pa, zero_vram);
+    bool dcpext_only = is(s, "j773s-dcpext-only") || is(s, "j773s-dcpext-only-repeat");
+    if (dcpext_only)
+        world_dcpext_only();
+    else
+        world_headless(with_disp_heap, bad_disp_pa, zero_vram);
 
-    if (is(s, "j616c-no-vram")) {
+    if (dcpext_only) {
+        build_dt(dt, J773S, sizeof(J773S));
+        build_ext(dt, 0);
+        build_ext(dt, 1);
+        world_ext(0);
+        world_ext(1);
+    } else if (is(s, "j616c-no-vram")) {
         build_dt(dt, J616C, sizeof(J616C));
     } else {
         build_dt(dt, J575C, sizeof(J575C));
@@ -179,6 +205,30 @@ int main(int argc, char **argv)
               "external-only/fallback: display subsystem has framebuffer memory-region");
         check_ext_published(dt, 0);
         check_ext_published(dt, 1);
+    } else if (dcpext_only) {
+        int dcp = alias_node(dt, "dcp");
+        int disp = alias_node(dt, "disp0");
+        int dart_disp = fdt_path_offset(dt, "/soc/iommu@402300000");
+        check(!marker_set(dt, dcp) && !marker_set(dt, disp),
+              "dcpext-only: no internal handoff marker set");
+        check(mmio_writes == 0, "dcpext-only: no MMIO written");
+        check(status_is(dt, dcp, "disabled"), "dcpext-only: the internal processor stays disabled");
+        check(status_is(dt, disp, "okay"),
+              "dcpext-only: display subsystem enabled for the external processors");
+        check(status_is(dt, dart_disp, "disabled"),
+              "dcpext-only: the display DART the ADT does not have stays disabled");
+        int fb_idx = fdt_stringlist_search(dt, disp, "memory-region-names", "framebuffer");
+        check(fb_idx >= 0 && region_at(dt, disp, fb_idx) >= 0,
+              "dcpext-only: display subsystem has framebuffer memory-region");
+        check_ext_published(dt, 0);
+        check_ext_published(dt, 1);
+        if (is(s, "j773s-dcpext-only-repeat")) {
+            static u8 first[DT_SIZE];
+            memcpy(first, dt, fdt_totalsize(dt));
+            check(dt_set_display_handoff(dt) == 0 && fdt_totalsize(dt) == fdt_totalsize(first) &&
+                      !memcmp(first, dt, fdt_totalsize(first)) && mmio_writes == 0,
+                  "dcpext-only: repeat call leaves FDT identical and writes no MMIO");
+        }
     } else if (is(s, "j616c-no-vram")) {
         refusal_check(in, dt, true);
     } else {

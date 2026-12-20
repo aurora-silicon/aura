@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT AND GPL-2.0-only */
 
+#include "../build/build_cfg.h"
+
 #include "dapf.h"
 #include "adt.h"
 #include "asc.h"
@@ -330,19 +332,20 @@ static int dapf_program_t8132(const char *path, u64 base, int node, u32 instance
 }
 
 /*
- * Validate the typed instance metadata of a T8132 DART and the bank selected
+ * Validate the typed instance metadata of a T8110-style DART and the bank selected
  * by index: 1 for a genuine DAPF bank, its instance number in *instance; 0 for
  * a selected GAPF bank with no DAPF instance, whose state is preserved; -1
  * otherwise.
  */
-static int dapf_select_t8132(const char *path, int index, int node, int *dart_path, u32 *instance)
+static int dapf_select_instance(const char *path, int index, int node, int *dart_path,
+                                u32 *instance)
 {
     u32 length;
     const struct dapf_instance *instances = adt_getprop(adt, node, "instance", &length);
 
     if (!instances || !length || length % sizeof(*instances) || index < 0 ||
         (u32)index >= length / sizeof(*instances)) {
-        printf("dapf: Invalid T8132 instance metadata for %s\n", path);
+        printf("dapf: Invalid instance metadata for %s\n", path);
         return -1;
     }
 
@@ -360,13 +363,13 @@ static int dapf_select_t8132(const char *path, int index, int node, int *dart_pa
             case DAPF_INSTANCE_SMMU: /* the ISP DART's stream MMU banks */
                 break;
             default:
-                printf("dapf: Unknown T8132 instance type for %s\n", path);
+                printf("dapf: Unknown instance type for %s\n", path);
                 return -1;
         }
         for (u32 j = 0; j < i; j++) {
             if (instances[i].type == instances[j].type &&
                 instances[i].instance == instances[j].instance) {
-                printf("dapf: Duplicate T8132 instance for %s\n", path);
+                printf("dapf: Duplicate instance for %s\n", path);
                 return -1;
             }
         }
@@ -374,24 +377,24 @@ static int dapf_select_t8132(const char *path, int index, int node, int *dart_pa
         if (adt_get_reg(adt, dart_path, "reg", i, &base, &size) < 0 || !size ||
             base + size < base ||
             (instances[i].type != DAPF_INSTANCE_DART && ((base & 0x3fff) || size != 0x4000))) {
-            printf("dapf: Invalid T8132 instance resource for %s\n", path);
+            printf("dapf: Invalid instance resource for %s\n", path);
             return -1;
         }
     }
 
     if (!has_dart) {
-        printf("dapf: Missing T8132 DART instance for %s\n", path);
+        printf("dapf: Missing DART instance for %s\n", path);
         return -1;
     }
 
     if (!has_dapf && instances[index].type == DAPF_INSTANCE_GAPF) {
         /* Native PMP has GAPF only; its DAPF property does not create an APF. */
-        printf("dapf: No T8132 DAPF instance for %s; preserving filter state\n", path);
+        printf("dapf: No DAPF instance for %s; preserving filter state\n", path);
         return 0;
     }
 
     if (instances[index].type != DAPF_INSTANCE_DAPF) {
-        printf("dapf: Selected T8132 resource is not DAPF for %s\n", path);
+        printf("dapf: Selected resource is not DAPF for %s\n", path);
         return -1;
     }
 
@@ -414,7 +417,7 @@ int dapf_init_t8132_halted(const char *path, int index)
         printf("dapf: No T8132 DAPF %s\n", path);
         return -1;
     }
-    if (dapf_select_t8132(path, index, node, dart_path, &instance) != 1)
+    if (dapf_select_instance(path, index, node, dart_path, &instance) != 1)
         return -1;
     if (adt_get_reg(adt, dart_path, "reg", index, &base, NULL) < 0) {
         printf("dapf: Error getting DAPF %s base address.\n", path);
@@ -435,7 +438,7 @@ int dapf_t8132_windows(const char *path, int index, struct dapf_window *out, int
     u32 instance, count;
 
     if (chip_id != T8132 || node < 0 || max <= 0 ||
-        dapf_select_t8132(path, index, node, dart_path, &instance) != 1)
+        dapf_select_instance(path, index, node, dart_path, &instance) != 1)
         return -1;
 
     const struct dapf_t8110_config *config = dapf_t8110_slices(path, node, instance, &count);
@@ -480,7 +483,7 @@ int dapf_t8132_windows(const char *path, int index, struct dapf_window *out, int
  * The index of a T8132 DART's one genuine DAPF bank in its instance metadata, found by type.
  * A DART with none, or with more than one, has no bank to pick: -1.
  */
-static int dapf_t8132_dapf_index(const char *path, int node)
+static int dapf_instance_index(const char *path, int node)
 {
     u32 length;
     const struct dapf_instance *instances = adt_getprop(adt, node, "instance", &length);
@@ -516,8 +519,8 @@ int dapf_t8132_ranges(const char *path, u32 r0, u32 r4, u32 r20, u64 *ranges, in
 
     if (chip_id != T8132 || node < 0 || max <= 0)
         return -1;
-    int index = dapf_t8132_dapf_index(path, node);
-    if (index < 0 || dapf_select_t8132(path, index, node, dart_path, &instance) != 1)
+    int index = dapf_instance_index(path, node);
+    if (index < 0 || dapf_select_instance(path, index, node, dart_path, &instance) != 1)
         return -1;
 
     const struct dapf_t8110_config *config = dapf_t8110_slices(path, node, instance, &count);
@@ -563,6 +566,41 @@ int dapf_t8110_ranges(const char *path, u32 instance, struct dapf_window *out, i
     return (int)count;
 }
 
+#ifdef ESP_STAGE2
+/* Export the exact filter for a kernel DART that can replay it after power loss. */
+int dapf_t8110_replay_ranges(const char *path, u64 base, u64 size, struct dapf_window *ranges,
+                             u32 *ctrl, u32 *r20, unsigned int max)
+{
+    int trace[8];
+    u32 instance, count;
+    u64 adt_base, adt_size;
+    int adt_node = adt_path_offset_trace(adt, path, trace);
+    if (adt_node < 0 || !adt_is_compatible(adt, adt_node, "dart,t8110"))
+        return -1;
+    int index = dapf_instance_index(path, adt_node);
+    if (index < 0 || dapf_select_instance(path, index, adt_node, trace, &instance) != 1 ||
+        adt_get_reg(adt, trace, "reg", index, &adt_base, &adt_size) < 0 || adt_base != base ||
+        adt_size != size)
+        return -1;
+
+    const struct dapf_t8110_config *config = dapf_t8110_slices(path, adt_node, instance, &count);
+    if (!config || count > max)
+        return -1;
+    for (u32 i = 0; i < count; i++) {
+        struct dapf_t8110_config entry;
+        memcpy(&entry, &config[i], sizeof(entry));
+        /* The kernel replay path writes zero for the secondary control word. */
+        if (entry.r4 || entry.r0_hi > 0xf || entry.r0_lo > 0xf)
+            return -1;
+        ranges[i] = (struct dapf_window){.start = entry.start, .end = entry.end};
+        ctrl[i] = (entry.r0_hi << 4) | entry.r0_lo;
+        r20[i] = entry.r20;
+    }
+
+    return (int)count;
+}
+#endif
+
 static bool dapf_is_j614s(void)
 {
     return chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP");
@@ -593,7 +631,7 @@ int dapf_init(const char *path, int index)
 
     if (chip_id == T8132) {
         u32 instance;
-        int ret = dapf_select_t8132(path, index, node, dart_path, &instance);
+        int ret = dapf_select_instance(path, index, node, dart_path, &instance);
 
         if (ret <= 0)
             return ret;
