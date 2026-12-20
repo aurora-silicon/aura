@@ -16,9 +16,9 @@ def run_host(tmp_path, code):
 
 def test_partial_drop_note(tmp_path):
     source = (SRC / "iodev.c").read_text()
-    state = source[source.index("struct console_drop {"):source.index("void iodev_register_device(")]
+    state = source[source.index("struct console_drop {"):source.index("#endif", source.index("struct console_drop {"))]
     report = source[source.index("static bool console_report_drops("):
-                    source.index("void iodev_console_write(")]
+                    source.index("#endif", source.index("static bool console_report_drops("))]
     run_host(tmp_path, r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -75,7 +75,7 @@ def test_cdc_nonblocking_and_event_reentry(tmp_path):
     events = source[source.index("static inline bool usb_dwc3_in_events("):
                     source.index("static void usb_dwc3_handle_events_once(dwc3_dev_t *dev)\n{")]
     queue = source[source.index("size_t usb_dwc3_queue_nonblocking("):
-                   source.index("size_t usb_dwc3_write(")]
+                   source.index("#endif", source.index("size_t usb_dwc3_queue_nonblocking("))]
     run_host(tmp_path, r"""
 #include <assert.h>
 #include <stdbool.h>

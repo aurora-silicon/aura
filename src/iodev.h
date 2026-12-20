@@ -61,8 +61,11 @@ void iodev_lock(iodev_id_t id);
 void iodev_unlock(iodev_id_t id);
 
 void iodev_console_write(const void *buf, size_t length);
+#ifndef STAGE1
+size_t iodev_console_snapshot(char *dst, size_t max_len);
 void iodev_console_enter_nolock(void);
 void iodev_console_leave_nolock(void);
+#endif
 void iodev_console_rewind(iodev_id_t id);
 void iodev_console_kick(void);
 void iodev_console_flush(void);

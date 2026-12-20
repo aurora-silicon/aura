@@ -12,7 +12,9 @@
 
 #include "adt.h"
 #include "dart.h"
+#ifndef STAGE1
 #include "iodev.h"
+#endif
 #include "malloc.h"
 #include "memory.h"
 #include "ringbuffer.h"
@@ -152,6 +154,7 @@ typedef struct dwc3_dev {
     void *scratchpad;
     void *xferbuffer;
     struct dwc3_trb *trbs;
+#ifndef STAGE1
     /*
      * Starting a bulk-in transfer, from several CPUs: the console and the proxy (console lock),
      * an HV's vuart TX (its own lock, from stage-2 traps on any CPU) and the event handler's
@@ -159,6 +162,7 @@ typedef struct dwc3_dev {
      * twice.
      */
     spinlock_t bulk_in_lock;
+#endif
 
     struct {
         bool xfer_in_progress;
@@ -1336,6 +1340,7 @@ static void usb_dwc3_cdc_start_bulk_out_xfer(dwc3_dev_t *dev, u8 endpoint_number
 #endif
 }
 
+#ifndef STAGE1
 /* An endpoint command can log a timeout. Avoid taking the console lock
  * under the TX lock: another CPU printing to the console takes them in
  * the opposite order. Like the spinlock, the per-CPU guard nests. */
@@ -1357,6 +1362,9 @@ static void usb_dwc3_tx_unlock(dwc3_dev_t *dev, bool locked)
 }
 
 static void usb_dwc3_cdc_start_bulk_in_xfer_locked(dwc3_dev_t *dev, u8 endpoint_number)
+#else
+static void usb_dwc3_cdc_start_bulk_in_xfer(dwc3_dev_t *dev, u8 endpoint_number)
+#endif
 {
     if (!usb_dwc3_trb_available(dev, endpoint_number))
         return;
@@ -1389,12 +1397,14 @@ static void usb_dwc3_cdc_start_bulk_in_xfer_locked(dwc3_dev_t *dev, u8 endpoint_
 #endif
 }
 
+#ifndef STAGE1
 static void usb_dwc3_cdc_start_bulk_in_xfer(dwc3_dev_t *dev, u8 endpoint_number)
 {
     bool locked = usb_dwc3_tx_lock(dev);
     usb_dwc3_cdc_start_bulk_in_xfer_locked(dev, endpoint_number);
     usb_dwc3_tx_unlock(dev, locked);
 }
+#endif
 
 static bool usb_dwc3_cdc_copy_bulk_out_progress(dwc3_dev_t *dev, u8 ep)
 {
@@ -1897,6 +1907,7 @@ void usb_dwc3_handle_events(dwc3_dev_t *dev)
 
     if (!dev || dev->failed)
         return;
+#ifndef STAGE1
     /* The MMU-off proxy is single threaded but can still re-enter from a print.
      * Keep the owner marker without issuing an exclusive access to Device memory. */
     if (!mmu_active()) {
@@ -1907,14 +1918,19 @@ void usb_dwc3_handle_events(dwc3_dev_t *dev)
         dev->events_owner = 0;
         return;
     }
+#endif
     if (!__atomic_compare_exchange_n(&dev->events_owner, &none, (int)smp_id() + 1, false,
                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return;
+#ifndef STAGE1
     /* Reset and close also discard queued TX bytes. Exclude writers while
      * consuming this batch, without holding the lock between polls. */
     bool locked = usb_dwc3_tx_lock(dev);
     usb_dwc3_handle_events_once(dev);
     usb_dwc3_tx_unlock(dev, locked);
+#else
+    usb_dwc3_handle_events_once(dev);
+#endif
     __atomic_store_n(&dev->events_owner, 0, __ATOMIC_RELEASE);
 }
 
@@ -1989,12 +2005,18 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
         return NULL;
     }
 
+#ifndef STAGE1
     dwc3_dev_t *dev = memalign(SPINLOCK_ALIGN, sizeof(*dev));
+#else
+    dwc3_dev_t *dev = calloc(1, sizeof(*dev));
+#endif
     if (!dev)
         return NULL;
 
     memset(dev, 0, sizeof(*dev));
+#ifndef STAGE1
     spin_init(&dev->bulk_in_lock);
+#endif
     for (int i = 0; i < CDC_ACM_PIPE_MAX; i++)
         memcpy(dev->pipe[i].cdc_line_coding, cdc_default_line_coding,
                sizeof(cdc_default_line_coding));
@@ -2297,6 +2319,7 @@ u8 usb_dwc3_getbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
     return c;
 }
 
+#ifndef STAGE1
 static size_t usb_dwc3_write_tx_ring(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf,
                                      size_t count, bool kick)
 {
@@ -2316,6 +2339,27 @@ void usb_dwc3_putbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte)
 {
     usb_dwc3_queue(dev, pipe, &byte, 1);
 }
+#else
+void usb_dwc3_putbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte)
+{
+    ringbuffer_t *device2host = dev->pipe[pipe].device2host;
+    if (!device2host)
+        return;
+
+    u8 ep = dev->pipe[pipe].ep_in;
+
+    while (ringbuffer_write(&byte, 1, device2host) < 1) {
+        if (usb_dwc3_in_events(dev))
+            return;
+#if USB_DWC3_SUPERSPEED
+        if (!dev->pipe[pipe].ready)
+            return;
+#endif
+        usb_dwc3_handle_events(dev);
+        usb_dwc3_cdc_start_bulk_in_xfer(dev, ep);
+    }
+}
+#endif
 
 size_t usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
 {
@@ -2335,7 +2379,11 @@ size_t usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, 
 #endif
 
     while (count && CDC_LOOP_READY(dev, pipe)) {
+#ifndef STAGE1
         wrote = usb_dwc3_write_tx_ring(dev, pipe, p, count, false);
+#else
+        wrote = ringbuffer_write(p, count, device2host);
+#endif
         if (wrote) {
 #if USB_DWC3_SUPERSPEED
             last_progress = get_ticks();
@@ -2359,6 +2407,7 @@ size_t usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, 
     return sent;
 }
 
+#ifndef STAGE1
 /*
  * Queue what fits and start the IN transfer, never waiting for the host. For the console and an
  * HV's vuart: on a high-speed link usb_dwc3_queue() has no timeout, and a pipe the host stopped
@@ -2371,6 +2420,7 @@ size_t usb_dwc3_queue_nonblocking(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const
     /* Only the caller pumps events. Kick the endpoint even if the ring was full. */
     return dev ? usb_dwc3_write_tx_ring(dev, pipe, buf, count, true) : 0;
 }
+#endif
 
 size_t usb_dwc3_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
 {

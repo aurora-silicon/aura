@@ -6,7 +6,9 @@
 
 #include "iodev.h"
 #include "memory.h"
+#ifndef STAGE1
 #include "smp.h"
+#endif
 #include "string.h"
 #include "utils.h"
 
@@ -23,7 +25,9 @@
 extern struct iodev iodev_uart;
 extern struct iodev iodev_dockchannel_uart;
 extern struct iodev iodev_fb;
+#ifndef STAGE1
 extern struct iodev iodev_log;
+#endif
 extern struct iodev iodev_usb_vuart;
 
 /* clang-format off */
@@ -32,7 +36,9 @@ struct iodev *iodevs[IODEV_NUM] = {
     [IODEV_DOCKCHANNEL_UART] = &iodev_dockchannel_uart,
     [IODEV_FB] = &iodev_fb,
     [IODEV_USB_VUART] = &iodev_usb_vuart,
+#ifndef STAGE1
     [IODEV_LOG] = &iodev_log,
+#endif
 };
 /* clang-format on */
 
@@ -40,6 +46,7 @@ char con_buf[CONSOLE_BUFFER_SIZE];
 size_t con_wp;
 size_t con_rp[IODEV_NUM];
 
+#ifndef STAGE1
 struct console_drop {
     size_t pending;
     size_t reporting;
@@ -47,6 +54,7 @@ struct console_drop {
 };
 
 static struct console_drop con_dropped[IODEV_NUM];
+#endif
 
 void iodev_register_device(iodev_id_t id, struct iodev *dev)
 {
@@ -194,6 +202,7 @@ void iodev_unlock(iodev_id_t id)
 int in_iodev = 0;
 
 static DECLARE_SPINLOCK(console_lock);
+#ifndef STAGE1
 static int console_nolock[MAX_CPUS];
 
 void iodev_console_enter_nolock(void)
@@ -211,6 +220,7 @@ void iodev_console_leave_nolock(void)
     if (cpu >= 0 && cpu < MAX_CPUS && console_nolock[cpu] > 0)
         console_nolock[cpu]--;
 }
+#endif
 
 static void _iodev_console_write_helper(iodev_id_t iod, char prefix, const void *buf, size_t length)
 {
@@ -226,6 +236,7 @@ static void _iodev_console_write_helper(iodev_id_t iod, char prefix, const void 
         write(iodevs[iod]->opaque, buf, length);
 }
 
+#ifndef STAGE1
 /* Freeze the count once a prefix has reached the device. Further overruns
  * belong to the next note, even when the device accepts one byte per call. */
 static bool console_report_drops(iodev_id_t id)
@@ -253,6 +264,7 @@ static bool console_report_drops(iodev_id_t id)
     }
     return true;
 }
+#endif
 
 void iodev_console_write(const void *buf, size_t length)
 {
@@ -265,12 +277,14 @@ void iodev_console_write(const void *buf, size_t length)
     }
 
     if (do_lock) {
+#ifndef STAGE1
         int cpu = smp_id();
         if (cpu >= 0 && cpu < MAX_CPUS && console_nolock[cpu]) {
             _iodev_console_write_helper(IODEV_UART, '+', buf, length);
             _iodev_console_write_helper(IODEV_DOCKCHANNEL_UART, '+', buf, length);
             return;
         }
+#endif
         spin_lock(&console_lock);
     }
 
@@ -292,13 +306,16 @@ void iodev_console_write(const void *buf, size_t length)
         if (!(iodevs[id]->usage & USAGE_CONSOLE)) {
             /* Drop buffer */
             con_rp[id] = con_wp + length;
+#ifndef STAGE1
             con_dropped[id] = (struct console_drop){0};
+#endif
             continue;
         }
 
         if (!iodev_can_write(id))
             continue;
 
+#ifndef STAGE1
         if (con_wp > CONSOLE_BUFFER_SIZE) {
             size_t min_rp = con_wp - CONSOLE_BUFFER_SIZE;
             if (min_rp > con_rp[id]) {
@@ -309,6 +326,10 @@ void iodev_console_write(const void *buf, size_t length)
 
         if (!console_report_drops(id))
             goto next_dev;
+#else
+        if (con_wp > CONSOLE_BUFFER_SIZE)
+            con_rp[id] = max(con_wp - CONSOLE_BUFFER_SIZE, con_rp[id]);
+#endif
 
         dprintf("  rp=%d\n", con_rp[id]);
         // Flush existing buffer to device if possible
@@ -453,3 +474,32 @@ void *iodev_get_opaque(iodev_id_t id)
 
     return iodevs[id]->opaque;
 }
+
+#ifndef STAGE1
+size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    if (!dst || max_len == 0)
+        return 0;
+
+    bool do_lock = mmu_active();
+    if (do_lock)
+        spin_lock(&console_lock);
+
+    size_t avail = con_wp > CONSOLE_BUFFER_SIZE ? CONSOLE_BUFFER_SIZE : con_wp;
+    size_t copy = avail < max_len ? avail : max_len;
+    size_t start = con_wp - copy;
+    size_t done = 0;
+
+    while (done < copy) {
+        size_t pos = (start + done) % CONSOLE_BUFFER_SIZE;
+        size_t chunk = min(copy - done, CONSOLE_BUFFER_SIZE - pos);
+        memcpy(dst + done, &con_buf[pos], chunk);
+        done += chunk;
+    }
+
+    if (do_lock)
+        spin_unlock(&console_lock);
+
+    return copy;
+}
+#endif

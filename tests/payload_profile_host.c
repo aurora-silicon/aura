@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <assert.h>
 #include "payload_profile.h"
 #include "t8122_25g83.h"
@@ -21,6 +22,17 @@ int main(void)
     assert(payload_profile_rank(profile, false) == 0);
     assert(payload_profile_rank(legacy, true) == 1);
     assert(payload_profile_rank(profile, true) == 2);
+    /* Packed payloads put the next DTB immediately after the previous one.
+     * Exercise the read-only scan and the copy into the aligned working DT. */
+    _Alignas(8) char archive[sizeof(profile) + 7], work[sizeof(profile)];
+    for (int offset = 0; offset < 8; offset++) {
+        const void *tree = memcpy(archive + offset, profile, sizeof(profile));
+        assert(!fdt_check_header(tree));
+        assert(payload_profile_rank_fw(tree, true, false) == 2);
+        assert(payload_profile_rank_fw(tree, false, true) == 0);
+        assert(!fdt_open_into(tree, work, sizeof(work)));
+        assert(payload_profile_rank(work, true) == 2);
+    }
     /* Exact profile wins both archive orders, while legacy remains fallback. */
     for (int order = 0; order < 2; order++) {
         const void *trees[] = {order ? profile : legacy, order ? legacy : profile};

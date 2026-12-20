@@ -53,8 +53,16 @@ void heapblock_init(void)
 
 void heapblock_set_limit(void *limit)
 {
+    uintptr_t base = (uintptr_t)heap_base;
+    uintptr_t lim = (uintptr_t)limit;
+
     heap_limit = limit;
-    printf("Heap limit: %p (%ld MiB)\n", limit, ((u8 *)limit - (u8 *)heap_base) >> 20);
+    if (!limit)
+        printf("Heap limit: none\n");
+    else if (lim >= base)
+        printf("Heap limit: %p (%lu MiB)\n", limit, (unsigned long)((lim - base) >> 20));
+    else
+        printf("Heap limit: %p (below heap base %p)\n", limit, heap_base);
 }
 
 uintptr_t heapblock_limit(void)
@@ -64,11 +72,14 @@ uintptr_t heapblock_limit(void)
 
 /*
  * Move the next allocation up to at least @base. Allocations already made stay where they are.
- * Fails, and moves nothing, when the heap has already passed @base.
+ * Fails, and moves nothing, when the heap is uninitialized, has already passed @base, or @base
+ * would exceed the configured limit.
  */
 bool heapblock_raise_base(uintptr_t base)
 {
-    if ((uintptr_t)heap_base > base)
+    if (!heap_base || (uintptr_t)heap_base > base)
+        return false;
+    if (heap_limit && base > (uintptr_t)heap_limit)
         return false;
     heap_base = (void *)base;
     return true;
@@ -110,13 +121,25 @@ void *heapblock_alloc(size_t size)
 
 void *heapblock_alloc_aligned(size_t size, size_t align)
 {
-    assert((align & (align - 1)) == 0);
+    assert(align && (align & (align - 1)) == 0);
     assert(heap_base);
 
-    uintptr_t block = (((uintptr_t)heap_base) + align - 1) & ~(align - 1);
+    uintptr_t base = (uintptr_t)heap_base;
+    uintptr_t mask = align - 1;
 
-    if (heap_limit && block + size > (uintptr_t)heap_limit)
-        panic("heapblock: out of memory (%zu bytes at 0x%lx, limit %p)\n", size, block, heap_limit);
+    if (mask > UINTPTR_MAX - base)
+        panic("heapblock: alignment overflow (%zu bytes, align 0x%zx at 0x%lx)\n", size, align,
+              (unsigned long)base);
+
+    uintptr_t block = (base + mask) & ~mask;
+
+    if (size > UINTPTR_MAX - block)
+        panic("heapblock: size overflow (%zu bytes at 0x%lx, limit %p)\n", size,
+              (unsigned long)block, heap_limit);
+
+    if (heap_limit && (block > (uintptr_t)heap_limit || size > (uintptr_t)heap_limit - block))
+        panic("heapblock: out of memory (%zu bytes at 0x%lx, limit %p)\n", size,
+              (unsigned long)block, heap_limit);
 
     heap_base = (void *)(block + size);
 

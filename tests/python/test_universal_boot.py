@@ -58,6 +58,7 @@ def test_runtime_usb_engine_dispatch(tmp_path):
     # Compile the production dispatcher with fake hardware engines. Exercise
     # independent HS and SS devices together, including failed initialization.
     code = (ROOT / 'src/usb_dwc3.c').read_text()
+    code = code.replace('#include "../build/build_cfg.h"', '')
     code = code.replace('#include "usb_dwc3.h"', '').replace('#include "malloc.h"', '')
     pre = r'''
 #include <assert.h>

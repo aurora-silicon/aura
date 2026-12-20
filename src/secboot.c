@@ -17,6 +17,9 @@
 
 #include "secboot.h"
 #include "adt.h"
+#ifdef ESP_STAGE2
+#include "sep_csr.h"
+#endif
 #include "string.h"
 #include "types.h"
 #include "utils.h"
@@ -84,8 +87,10 @@ static size_t log_cnt;
 static bool all_verified = true;
 static bool any_verified = false;
 #ifdef SECBOOT_CHECKS
-/* The end of the bytes a verified aura_sig record covers. */
+/* The bytes a verified (or test-key) aura_sig record covers, and its verdict. */
+static const u8 *covered_start;
 static const u8 *covered_end;
+static enum secboot_verdict covered_verdict = SECBOOT_MEASURED;
 #endif
 
 static const char *verdict_name(enum secboot_verdict v)
@@ -123,7 +128,17 @@ static void hex(char *out, const u8 *in, size_t len)
 
 static struct measurement *add(const char *component, enum secboot_verdict verdict)
 {
+#ifdef ESP_STAGE2
+    if (!component || strlen(component) >= sizeof(mlog[0].component)) {
+        sep_csr_record_failed();
+        all_verified = false;
+        return NULL;
+    }
+#endif
     if (log_cnt >= MAX_MEASUREMENTS) {
+#ifdef ESP_STAGE2
+        sep_csr_record_failed();
+#endif
         printf("secboot: measurement log full, %s not recorded\n", component);
         all_verified = false;
         return NULL;
@@ -138,6 +153,14 @@ static struct measurement *add(const char *component, enum secboot_verdict verdi
 void secboot_measure(const char *component, const void *data, size_t size,
                      enum secboot_verdict verdict)
 {
+#ifdef ESP_STAGE2
+    /* Reject oversized inputs before either hash implementation reads the bytes. */
+    if (sep_csr_record(sep_csr_event_type_for_component(component), (u32)verdict, component, data,
+                       size)) {
+        all_verified = false;
+        return;
+    }
+#endif
     struct measurement *m = add(component, verdict);
     if (!m)
         return;
@@ -309,6 +332,11 @@ static int settle(struct measurement *m, const char *what)
 int secboot_check_payloads(u8 *p, u8 **next)
 {
     *next = p;
+#ifdef SECBOOT_CHECKS
+    covered_start = NULL;
+    covered_end = NULL;
+    covered_verdict = SECBOOT_MEASURED;
+#endif
     bool is_sig = !memcmp(p, SIG_TAG, SIG_TAG_LEN) || !memcmp(p, "m1n1_sig", SIG_TAG_LEN);
     if (!is_sig) {
 #ifdef SECBOOT_CHECKS
@@ -331,14 +359,37 @@ int secboot_check_payloads(u8 *p, u8 **next)
     if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY)
         memcpy(&covered_len, p + SIG_TAG_LEN + 4 + 24, 8);
     /* Bounded by what an ESP Stage 2 can be; the hash runs over this many bytes from *next. */
-    if (covered_len && covered_len <= 0x40000000UL)
+    if (covered_len && covered_len <= 0x40000000UL &&
+        (uintptr_t)*next <= UINTPTR_MAX - (size_t)covered_len)
         m->verdict = check_record(p, record_size, *next, covered_len, SIG_FORM_PAYLOADS, m);
-    if (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)
+    int ret = settle(m, "payloads");
+    if (!ret && (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)) {
+        covered_start = *next;
         covered_end = *next + covered_len;
-    return settle(m, "payloads");
+        covered_verdict = m->verdict;
+    }
+    return ret;
 #else
     printf("secboot: payload signature present, not checked (policy off)\n");
     return 0;
+#endif
+}
+
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{
+#ifdef SECBOOT_CHECKS
+    const u8 *p = src;
+    if (!covered_start || !covered_end || !p || !len)
+        return SECBOOT_MEASURED;
+    if ((uintptr_t)p < (uintptr_t)covered_start || (uintptr_t)p >= (uintptr_t)covered_end)
+        return SECBOOT_MEASURED;
+    if (len > (size_t)((uintptr_t)covered_end - (uintptr_t)p))
+        return SECBOOT_MEASURED;
+    return covered_verdict;
+#else
+    UNUSED(src);
+    UNUSED(len);
+    return SECBOOT_MEASURED;
 #endif
 }
 
@@ -597,17 +648,48 @@ static bool unhex(const char *s, size_t len, u8 *out)
     return true;
 }
 
+#ifdef ESP_STAGE2
+static bool parse_security_version(const char *s, u32 *version)
+{
+    if (!*s)
+        return false;
+    u32 value = 0;
+    for (; *s; s++) {
+        unsigned int digit = *s - '0';
+        if (digit > 9 || value > (UINT32_MAX - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+    }
+    *version = value;
+    return true;
+}
+#endif
+
 /* chosen/aurora,measure-N = stage;policy;component;verdict;key-id;security-version;sha256 */
 static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_verified)
 {
+#ifdef ESP_STAGE2
+    char nm[32];
+#else
     char nm[24];
+#endif
     int found = 0;
     for (int n = 0; n < 10; n++) {
         snprintf(nm, sizeof(nm), "aurora,measure-%d", n);
         int len;
         const char *s = fdt_getprop(dt, chosen, nm, &len);
+#ifdef ESP_STAGE2
+        if (!s)
+            continue;
+        if (len <= 0 || len > 200 || memchr(s, 0, len) != s + len - 1 || n != found) {
+            sep_csr_record_failed();
+            *prev_verified = false;
+            continue;
+        }
+#else
         if (!s || len <= 0 || len > 200)
             break;
+#endif
         char buf[200], *f[7];
         memcpy(buf, s, len);
         buf[len - 1] = 0;
@@ -619,6 +701,30 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
             if (c)
                 *c++ = 0;
         }
+#ifdef ESP_STAGE2
+        struct measurement m = {0};
+        unsigned int verdict = 0;
+        if (k == 7)
+            while (verdict <= SECBOOT_TEST_KEY && strcmp(f[3], verdict_name(verdict)))
+                verdict++;
+        if (k != 7 || c || !*f[0] || !*f[1] || strcmp(f[2], "next-stage") ||
+            verdict > SECBOOT_TEST_KEY || strlen(f[4]) != 16 || !unhex(f[4], 8, m.key_id) ||
+            !parse_security_version(f[5], &m.security_version) || strlen(f[6]) != 64 ||
+            !unhex(f[6], 32, m.sha256)) {
+            sep_csr_record_failed();
+            *prev_verified = false;
+            continue;
+        }
+        strcpy(m.component, f[2]);
+        m.verdict = verdict;
+        m.signed_record = m.verdict != SECBOOT_UNSIGNED && m.verdict != SECBOOT_MEASURED;
+
+        /* Stage 1 passed a SHA-256 measurement, not the covered image. Bind its exact
+         * serialized evidence, excluding the DT string terminator, before deleting it. */
+        char label[24];
+        snprintf(label, sizeof(label), "prev-stage-%d", n);
+        sep_csr_record(AURORA_MBL_EVENT_STAGE2, m.verdict, label, s, len - 1);
+#else
         if (k != 7 || strlen(f[6]) != 64)
             continue;
         struct measurement m = {0};
@@ -631,10 +737,16 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
         if (strlen(f[4]) == 16 && unhex(f[4], 8, m.key_id) && strcmp(f[3], "unsigned"))
             m.signed_record = true;
         m.security_version = atol(f[5]);
+#endif
         /* Only an enforcing stage's "verified" means the next one could not have run otherwise. */
         if (m.verdict != SECBOOT_VERIFIED || strcmp(f[1], "enforce"))
             *prev_verified = false;
+#ifdef ESP_STAGE2
+        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0)
+            sep_csr_record_failed();
+#else
         add_entry(dt, node, (*idx)++, f[0], f[1], &m);
+#endif
         fdt_delprop(dt, chosen, nm);
         found++;
         chosen = fdt_path_offset(dt, "/chosen");
@@ -646,10 +758,17 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
 void secboot_export_fdt(void *dt)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
-    if (chosen < 0)
+    if (chosen < 0) {
+#ifdef ESP_STAGE2
+        sep_csr_record_failed();
+#endif
         return;
+    }
     int node = fdt_add_subnode(dt, chosen, "aurora,boot-security");
     if (node < 0) {
+#ifdef ESP_STAGE2
+        sep_csr_record_failed();
+#endif
         printf("secboot: couldn't add /chosen/aurora,boot-security (%d)\n", node);
         return;
     }
@@ -667,8 +786,12 @@ void secboot_export_fdt(void *dt)
     chosen = fdt_path_offset(dt, "/chosen");
     node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
     for (size_t i = 0; i < log_cnt; i++) {
-        if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0)
+        if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0) {
+#ifdef ESP_STAGE2
+            sep_csr_record_failed();
+#endif
             break;
+        }
         chosen = fdt_path_offset(dt, "/chosen");
         node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
     }
@@ -701,4 +824,33 @@ void secboot_export_fdt(void *dt)
     fdt_setprop_string(dt, node, "flavour", flavour_name);
     printf("secboot: hand-off record: %d measurements, state %s, policy %s, flavour %s\n", idx,
            state, policy_name(), flavour_name);
+#ifdef ESP_STAGE2
+    {
+        int tlen = 0;
+        const void *tbpm = fdt_getprop(dt, node, "apple,trusted-boot-policy-measurement", &tlen);
+        if (tbpm && tlen > 0) {
+            sep_csr_record(AURORA_MBL_EVENT_STAGE1_INFO,
+                           prev_verified ? SECBOOT_VERIFIED : SECBOOT_MEASURED, "stage1-info", tbpm,
+                           (size_t)tlen);
+        }
+        char pol[128];
+        int plen = snprintf(pol, sizeof(pol), "stage=%s;policy=%s;state=%s;flavour=%s", stage_name,
+                            policy_name(), state, flavour_name);
+        if (plen > 0 && (size_t)plen < sizeof(pol)) {
+            sep_csr_record(AURORA_MBL_EVENT_SECBOOT_POLICY,
+                           (mine && prev_verified) ? SECBOOT_VERIFIED : SECBOOT_MEASURED,
+                           "secboot-policy", pol, plen);
+        } else {
+            sep_csr_record_failed();
+        }
+        int clen = 0;
+        const char *bootargs = fdt_getprop(dt, chosen, "bootargs", &clen);
+        if (bootargs && clen > 0) {
+            size_t n = (size_t)clen;
+            if (bootargs[n - 1] == '\0')
+                n--;
+            sep_csr_record(AURORA_MBL_EVENT_CMDLINE, SECBOOT_MEASURED, "cmdline", bootargs, n);
+        }
+    }
+#endif
 }

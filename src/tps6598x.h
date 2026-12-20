@@ -54,6 +54,8 @@ int tps6598x_restore_irqs(tps6598x_dev_t *dev, tps6598x_irq_state_t *state);
 #define TPS6598X_DATA_USB3_CONNECTION    BIT(5)
 #define TPS6598X_DATA_ROLE_UFP           BIT(7)
 #define TPS6598X_DATA_DP_CONNECTION      BIT(8)
+#define TPS6598X_DATA_DP_SINK            BIT(9)
+#define TPS6598X_DATA_HPD_LEVEL          BIT(15)
 #define TPS6598X_DATA_TBT_CONNECTION     BIT(16)
 #define TPS6598X_DATA_USB4_CONNECTION    BIT(23)
 

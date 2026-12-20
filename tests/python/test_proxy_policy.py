@@ -38,7 +38,7 @@ static const char *adt_getprop(void *a, int node, const char *name, u32 *len)
 }
 #define panic(...) assert(!"panic")
 static void mmu_init(void) {}
-static void wdt_disable(void) {}
+static void watchdog_init(void) {}
 static int smp_init(void) { return 0; }
 static void debugport_powerup(void) {}
 static int pmgr_init(void) { return 0; }

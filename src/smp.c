@@ -58,8 +58,22 @@ void *_reset_stack SMP_SHARED;
 void *_reset_stack_el1 SMP_SHARED;
 
 #define DUMMY_STACK_SIZE 0x1000
-u8 dummy_stack[DUMMY_STACK_SIZE];     // Highest EL
-u8 dummy_stack_el1[DUMMY_STACK_SIZE]; // EL1 stack if EL3 exists
+#if defined(ESP_STAGE2) && defined(PACK_LOGS)
+/* cpu_reset loads these tops directly into SP if the per-CPU lookup misses.
+ * Packed images have a different layout. Do not rely on incidental padding. */
+#define RESET_STACK_ALIGN ALIGNED(16)
+#else
+#define RESET_STACK_ALIGN
+#endif
+u8 dummy_stack[DUMMY_STACK_SIZE] RESET_STACK_ALIGN;     // Highest EL
+u8 dummy_stack_el1[DUMMY_STACK_SIZE] RESET_STACK_ALIGN; // EL1 stack if EL3 exists
+
+#if defined(ESP_STAGE2) && defined(PACK_LOGS)
+_Static_assert(__alignof__(dummy_stack) >= 16 && sizeof(dummy_stack) % 16 == 0,
+               "unaligned reset stack top");
+_Static_assert(__alignof__(dummy_stack_el1) >= 16 && sizeof(dummy_stack_el1) % 16 == 0,
+               "unaligned EL1 reset stack top");
+#endif
 
 #ifdef SMP_HEAP_STACKS
 /*
@@ -113,6 +127,7 @@ struct cpu_info {
     u8 core;
     u32 reg;
     u64 impl_reg;
+    u32 start_mask;
 };
 
 static bool smp_initialized = false;
@@ -698,6 +713,9 @@ static void smp_s2r_pcie_reinit(void)
     wdt_s2r_guard_exit(&guard);
 }
 
+/* The EL2 handoff state the OS gets back on S2R wake, with the MMU and caches off. */
+#define S2R_OS_HCR (HCR_API | HCR_APK | HCR_E2H | HCR_RW)
+
 /*
  * The boot core back from a sleep, with the OS live: nothing here may rerun the boot
  * flow. The OS gets EL2h with the MMU and caches off and interrupts masked, as at
@@ -753,7 +771,7 @@ void smp_s2r_return_to_os(void)
     /* Restore MMU+caches-off and clean EL2 handoff state (API|APK|E2H|RW) for the OS. */
     if (in_el2()) {
         msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
-        msr(HCR_EL2, BIT(41) | BIT(40) | BIT(34) | BIT(31));
+        msr(HCR_EL2, S2R_OS_HCR);
     } else {
         msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
     }
@@ -763,10 +781,38 @@ void smp_s2r_return_to_os(void)
     reboot();
 }
 
+/* Separate from the callback slots: these remain usable with the MMU off. */
+struct kernel_park_slot {
+    u64 release, ready, sctlr;
+    u8 padding[128 - 3 * sizeof(u64)];
+} ALIGNED(128);
+static struct kernel_park_slot kernel_park[MAX_CPUS] SMP_SHARED;
+
+void smp_kernel_park_wait(struct kernel_park_slot *slot) __attribute__((noreturn));
+
 void smp_secondary_entry(void)
 {
     u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
     int index = chip_id == T8152 ? smp_id() : target_cpu;
+
+    /*
+     * On T8152 S2R wake, secondaries parked for Linux via smp_park_for_kernel()
+     * have spin_table[].target cleared while Linux holds their wake address in
+     * kernel_park[].release (which expects EL2h with MMU/caches off). Re-enter
+     * the MMU-off wait loop directly instead of enabling aura's MMU and spinning
+     * forever on spin_table[].target.
+     */
+    if (smp_s2r_published() && index >= 0 && index < MAX_CPUS && kernel_park[index].ready == 1) {
+        msr(DAIF, 0xf << 6);
+        if (in_el2()) {
+            msr(SCTLR_EL2, mrs(SCTLR_EL2) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+            msr(HCR_EL2, S2R_OS_HCR);
+        } else {
+            msr(SCTLR_EL1, mrs(SCTLR_EL1) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+        }
+        sysop("isb");
+        smp_kernel_park_wait(&kernel_park[index]);
+    }
 
     if (chip_id == T8152)
         mmu_init_secondary_local();
@@ -838,8 +884,90 @@ void smp_secondary_prep_el3(void)
     return;
 }
 
+/*
+ * A single-die pmgr1,t6031 describes physical banks in "clusters": first bit
+ * in the high half, number of cores in the low half. Fused cores leave holes,
+ * so use the bank and core from reg, never CPU order.
+ */
+static bool smp_init_cpu_start_bits(int arm_io, int pmgr, int cpus)
+{
+    /* The controller selects the layout even if the parent binding is absent. */
+    bool banked = adt_is_compatible_at(adt, pmgr, "pmgr1,t6031", 0);
+    bool check_dies = banked || adt_is_compatible_at(adt, arm_io, "arm-io,t6031", 0);
+
+    /* J575D shares the bus and omits die-count. Check the CPU dies even then. */
+    u32 dies = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+
+        u32 die = FIELD_GET(CPU_REG_DIE, cpu->reg);
+        u32 len;
+        const u32 *id = adt_getprop(adt, cpu_nodes[i], "die-id", &len);
+        if (check_dies) {
+            /* Compare all 32 bits with the four-bit field before caching the die. */
+            if (id && (len != sizeof(*id) || *id != die))
+                return false;
+            dies |= BIT(die);
+        }
+        /* T6050 Ultra encodes die 1 at bit 12 of reg. Prefer its explicit die-id. */
+        cpu->die = id && len == sizeof(*id) ? *id : die;
+    }
+    if (!check_dies)
+        return true;
+    if (!dies || (dies & (dies + 1)))
+        return false;
+    if (adt_getprop(adt, arm_io, "die-count", NULL)) {
+        u32 count;
+        if (ADT_GETPROP(adt, arm_io, "die-count", &count) < 0 ||
+            count > FIELD_GET(CPU_REG_DIE, CPU_REG_DIE) + 1 || dies != MASK(count))
+            return false;
+    }
+    if (dies != 1)
+        return true;
+
+    /* A fallback compatible cannot establish the layout. The old stride aliases P cores. */
+    if (!banked)
+        return false;
+
+    u32 banks, len;
+    const u32 *clusters = adt_getprop(adt, pmgr, "clusters", &len);
+    if (!clusters || ADT_GETPROP(adt, cpus, "cpu-cluster-count", &banks) < 0 || !banks ||
+        banks > FIELD_GET(CPU_REG_CLUSTER, CPU_REG_CLUSTER) + 1 || len != banks * sizeof(*clusters))
+        return false;
+
+    u32 next = 0;
+    for (u32 i = 0; i < banks; i++) {
+        u32 first = clusters[i] >> 16, count = clusters[i] & 0xffff;
+        if (first != next || !count || count > 32 - next)
+            return false;
+        next += count;
+    }
+
+    u32 used = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (cpu->cluster >= banks)
+            return false;
+        u32 bank = clusters[cpu->cluster];
+        if (cpu->core >= (bank & 0xffff))
+            return false;
+        cpu->start_mask = BIT((bank >> 16) + cpu->core);
+        if (used & cpu->start_mask)
+            return false;
+        used |= cpu->start_mask;
+    }
+    return true;
+}
+
 static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
 {
+    if (cpu->start_mask)
+        return cpu->start_mask;
+
     /* T8142 has six E cores followed by four P cores, not four-core banks. */
     if (chip_id == T8142)
         return BIT(index);
@@ -931,7 +1059,7 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     write32(start_base + 0x4, cpu_start_bit(index, cpu));
 
     // Actually start the core
-    write32(start_base + 0x8 + 4 * cpu->cluster, 1 << cpu->core);
+    write32(start_base + 0x8 + 4 * cpu->cluster, 1u << cpu->core);
 
     for (i = 0; i < 2000; i++) {
         sysop("dmb ld");
@@ -1119,7 +1247,8 @@ int smp_init(void)
     u64 pmgr_reg;
     u64 cpu_start_off;
 
-    if (pmgr_adt_path_offset_trace(adt, pmgr_path) < 0) {
+    int pmgr = pmgr_adt_path_offset_trace(adt, pmgr_path);
+    if (pmgr < 0) {
         printf("Error getting %s node\n", pmgr_name);
         return -1;
     }
@@ -1134,8 +1263,8 @@ int smp_init(void)
         return -1;
     }
 
-    int node = adt_path_offset(adt, "/cpus");
-    if (node < 0) {
+    int cpus_node = adt_path_offset(adt, "/cpus");
+    if (cpus_node < 0) {
         printf("Error getting /cpus node\n");
         return -1;
     }
@@ -1193,6 +1322,7 @@ int smp_init(void)
             return -1;
     }
 
+    int node = cpus_node;
     ADT_FOREACH_CHILD(adt, node)
     {
         u32 cpu_id;
@@ -1280,12 +1410,6 @@ int smp_init(void)
         cpu_info[i].core = FIELD_GET(CPU_REG_CORE, reg);
         cpu_info[i].cluster = FIELD_GET(CPU_REG_CLUSTER, reg);
         cpu_info[i].reg = reg;
-        /* T6050 Ultra's reg puts the die at bit 12 (die 1 = 0x1000); use die-id where given. */
-        u32 die_id;
-        if (ADT_GETPROP(adt, cpu_node, "die-id", &die_id) == sizeof(die_id))
-            cpu_info[i].die = die_id;
-        else
-            cpu_info[i].die = FIELD_GET(CPU_REG_DIE, reg);
         cpu_info[i].impl_reg = cpu_impl_reg[0];
 
         /* Publish a permanent stack before the first reset, including late entries. */
@@ -1294,6 +1418,12 @@ int smp_init(void)
             smp_reset_stacks[i].mpidr = (reg & 0xFFFFFF) | (cpu_info[i].cluster ? BIT(16) : 0);
             smp_reset_stacks[i].stack = secondary_stack_top(i);
         }
+    }
+
+    /* Both start and stop require smp_initialized. Reject the entire map before either. */
+    if (!smp_init_cpu_start_bits(arm_io_node, pmgr, cpus_node)) {
+        printf("SMP: invalid PMGR CPU start bits\n");
+        return -1;
     }
 
     if (chip_id == T8142)
@@ -1338,6 +1468,15 @@ static void smp_start_t8152(void)
         sysop("dsb sy");
         sysop("sev");
         unsigned int waited;
+#ifdef ESP_STAGE2
+        for (waited = 0; waited < 100000; waited++) {
+            sysop("dmb sy");
+            if (spin_table[i].flag)
+                break;
+            udelay(10);
+        }
+        if (waited == 100000) {
+#else
         for (waited = 0; waited < 1000; waited++) {
             sysop("dmb sy");
             if (spin_table[i].flag)
@@ -1345,6 +1484,7 @@ static void smp_start_t8152(void)
             udelay(1000);
         }
         if (waited == 1000) {
+#endif
             smp_start_fail_mask |= BIT(i);
             break;
         }
@@ -1599,13 +1739,6 @@ u64 smp_get_release_addr(int cpu)
     target->args[3] = 0;
     return (u64)&target->target;
 }
-
-/* Separate from the callback slots: these remain usable with the MMU off. */
-struct kernel_park_slot {
-    u64 release, ready, sctlr;
-    u8 padding[128 - 3 * sizeof(u64)];
-} ALIGNED(128);
-static struct kernel_park_slot kernel_park[MAX_CPUS] SMP_SHARED;
 
 u64 smp_get_kernel_release_addr(int cpu)
 {

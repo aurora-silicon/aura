@@ -222,7 +222,7 @@ HANDOFF_HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 typedef struct { const char *name; bool endpoint_fails; } dcp_dev_t;
-typedef struct { const char *name; bool power_fails; } dcp_iboot_if_t;
+typedef struct { const char *name; } dcp_iboot_if_t;
 static dcp_dev_t *dcp;
 static dcp_iboot_if_t *iboot;
 static struct { dcp_dev_t *dcp; dcp_iboot_if_t *iboot; } display_other;
@@ -233,12 +233,6 @@ static void call(const char *what, const char *name)
     strcat(calls, ":");
     strcat(calls, name);
     strcat(calls, " ");
-}
-static int dcp_ib_set_power(dcp_iboot_if_t *ib, bool power)
-{
-    assert(!power);
-    call("off", ib->name);
-    return ib->power_fails ? -1 : 0;
 }
 static int dcp_ib_shutdown(dcp_iboot_if_t *ib)
 {
@@ -266,41 +260,38 @@ HANDOFF_MAIN = r"""
 int main(void)
 {
     dcp_dev_t first = {"dcp", false}, second = {"dcpext0", false};
-    dcp_iboot_if_t ib1 = {"dcp", false}, ib2 = {"dcpext0", false};
+    dcp_iboot_if_t ib1 = {"dcp"}, ib2 = {"dcpext0"};
 
     /* A stage that only adopted the display: nothing of its own to hand over. */
     assert(display_handoff_t8152() == 0 && !calls[0]);
 
-    /* Both displays this stage started: each powered off, then its iBoot interface and the
-     * other endpoints stopped, the first display's state swapped back in afterwards. */
+    /* Both displays this stage started: left lit while each iBoot interface and the other
+     * endpoints are stopped, the first display's state swapped back in afterwards. */
     dcp = &first;
     iboot = &ib1;
     display_other.dcp = &second;
     display_other.iboot = &ib2;
     assert(display_handoff_t8152() == 0);
-    assert(!strcmp(calls, "off:dcp ib:dcp eps:dcp off:dcpext0 ib:dcpext0 eps:dcpext0 "));
+    assert(!strcmp(calls, "ib:dcp eps:dcp ib:dcpext0 eps:dcpext0 "));
     assert(dcp == &first && !iboot && display_other.dcp == &second && !display_other.iboot);
 
     /* Once is enough: the chainload and the Linux boundary may both ask. */
     calls[0] = 0;
     assert(display_handoff_t8152() == 0 && !calls[0]);
 
-    /* A display that does not power off is still stopped; an endpoint that does not stop
-     * fails the hand-off but not the other display's. */
+    /* An endpoint that does not stop fails the hand-off but not the other display's. */
     calls[0] = 0;
     iboot = &ib1;
     display_other.iboot = &ib2;
-    ib1.power_fails = true;
     second.endpoint_fails = true;
     assert(display_handoff_t8152() == -1);
-    assert(!strcmp(calls, "off:dcp ib:dcp eps:dcp off:dcpext0 ib:dcpext0 eps:dcpext0 "));
+    assert(!strcmp(calls, "ib:dcp eps:dcp ib:dcpext0 eps:dcpext0 "));
 
     /* Only the first display. */
     calls[0] = 0;
     iboot = &ib1;
-    ib1.power_fails = false;
     display_other.dcp = NULL;
-    assert(display_handoff_t8152() == 0 && !strcmp(calls, "off:dcp ib:dcp eps:dcp "));
+    assert(display_handoff_t8152() == 0 && !strcmp(calls, "ib:dcp eps:dcp "));
     puts("ok");
     return 0;
 }
@@ -317,7 +308,6 @@ def test_t8152_handoff_stops_what_this_stage_started(tmp_path):
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o",
                     str(exe)], input=source, text=True, check=True)
     out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
-    assert out.count("failed to power off the first display for the hand-off") == 1
     assert out.count("a second DCP endpoint did not stop") == 1
     assert out.endswith("ok\n")
 
@@ -428,3 +418,173 @@ def test_dcp_handoff_leaves_no_freed_afk_context(tmp_path):
                     "-o", str(exe)], input=source, text=True, check=True)
     assert subprocess.run([str(exe)], capture_output=True, text=True,
                           check=True).stdout == "ok\n"
+
+
+FALLBACK_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define BIT(n) (1u << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define T8140 0x8140
+#define T8132 0x8132
+#define T8152 0x8152
+typedef enum { DCP_QUIESCED, DCP_HANDOFF } dcp_shutdown_mode;
+static u32 chip_id = T8152;
+typedef struct { u32 live; } afk_epic_t;
+typedef struct { int unused; } dptx_phy_t, dcp_dptx_if_t, dcp_dpav_if_t, dcp_iboot_if_t;
+typedef struct {
+    afk_epic_t *afk;
+    dptx_phy_t *phy;
+    dcp_dpav_if_t *dpav_ep;
+    dcp_dptx_if_t *dptx_ep;
+} dcp_dev_t;
+typedef struct { const char *dcp; } display_config_t;
+static const display_config_t display_config_m1 = {"/arm-io/dcp"};
+static const display_config_t display_config_j873_hdmi = {"/arm-io/dcp"};
+static const display_config_t display_config_j873_hdmi_ext = {"/arm-io/dcpext0"};
+/* Model the target LP64 ABI even on hosts where uint64_t is unsigned long long. */
+_Static_assert(sizeof(unsigned long) == sizeof(u64), "expected LP64");
+static struct { struct { u64 base; unsigned long width, height; } video; } cur_boot_args;
+static dcp_dev_t *dcp;
+static dcp_iboot_if_t *iboot;
+static const display_config_t *t8152_config = &display_config_m1;
+static struct { dcp_dev_t *dcp; const display_config_t *cfg; } display_other;
+
+static u32 afk_epic_live_endpoints(const afk_epic_t *afk) { return afk ? afk->live : 0; }
+
+static afk_epic_t base_afk, hdmi_afk;
+static dcp_dev_t base_dcp, hdmi_dcp;
+static dptx_phy_t fake_phy;
+static dcp_dpav_if_t fake_dpav;
+static dcp_dptx_if_t fake_dptx;
+static dcp_iboot_if_t fake_iboot;
+static bool handoff_fail;
+static int phy_shutdown_calls, hdmi_configure_calls;
+static int hdmi_configure_ret = 1;
+static const char *hdmi_started_dcp;
+
+static const char *atc_phy_find_port(void) { return "/arm-io/atc-phy1"; }
+static dptx_phy_t *dptx_phy_init(const char *p, u32 idx) { (void)p; (void)idx; return &fake_phy; }
+static void dptx_phy_shutdown(dptx_phy_t *p) { assert(p == &fake_phy); phy_shutdown_calls++; }
+static int display_start_dcp(void)
+{
+    base_dcp = (dcp_dev_t){.afk = &base_afk};
+    dcp = &base_dcp;
+    iboot = &fake_iboot;
+    return 0;
+}
+static dcp_dpav_if_t *dcp_dpav_init(dcp_dev_t *d) { (void)d; return &fake_dpav; }
+static dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *d, int n) { (void)d; (void)n; return &fake_dptx; }
+static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; return 0; }
+static int dcp_dptx_hpd(dcp_dptx_if_t *e, u32 p, bool c) { (void)e; (void)p; (void)c; return 0; }
+static int dcp_dptx_disconnect(dcp_dptx_if_t *e, u32 p) { (void)e; (void)p; return 0; }
+static int display_service_dcp(u64 us) { (void)us; return -1; }
+static int dcp_ib_get_hpd(dcp_iboot_if_t *i, int *t, int *c) { (void)i; *t = 0; *c = 0; return 0; }
+static int dcp_ib_set_power(dcp_iboot_if_t *i, bool on) { (void)i; (void)on; return 0; }
+static int dcp_ib_shutdown(dcp_iboot_if_t *i) { (void)i; return 0; }
+static int display_configure_second(const char *cfg) { (void)cfg; return 0; }
+static int display_configure(const char *cfg)
+{
+    (void)cfg;
+    hdmi_configure_calls++;
+    hdmi_started_dcp = t8152_config->dcp;
+    hdmi_dcp = (dcp_dev_t){.afk = &hdmi_afk};
+    dcp = &hdmi_dcp;
+    iboot = &fake_iboot;
+    return hdmi_configure_ret;
+}
+static int dcp_handoff(dcp_dev_t *d)
+{
+    if (handoff_fail)
+        return -1;
+    d->afk->live = 0;
+    d->afk = NULL;
+    return 0;
+}
+static int display_handoff_one_t8152(const char *what);
+static int display_shutdown(dcp_shutdown_mode mode)
+{
+    assert(mode == DCP_QUIESCED);
+    return display_handoff_one_t8152("failed");
+}
+"""
+
+FALLBACK_MAIN = r"""
+int main(void)
+{
+    cur_boot_args.video.base = 0x1000;
+    cur_boot_args.video.width = 640;
+    cur_boot_args.video.height = 1136;
+
+    /* 1. Stop timeout on /arm-io/dcp: retain dcp + phy, keep live mask visible, never start dcpext0. */
+    base_afk.live = 0x0400;
+    handoff_fail = true;
+    phy_shutdown_calls = 0;
+    hdmi_configure_calls = 0;
+    hdmi_started_dcp = NULL;
+    t8152_config = &display_config_m1;
+    dcp = NULL;
+    iboot = NULL;
+    assert(display_init_t8152() == -1);
+    assert(dcp == &base_dcp && dcp->phy == &fake_phy);
+    assert(phy_shutdown_calls == 0);
+    assert(hdmi_configure_calls == 0 && !hdmi_started_dcp);
+    assert(display_live_endpoints("/arm-io/dcp") == 0x0400);
+    assert(!strcmp(display_afk_var(), "dcp.afk-live=0400,0000"));
+
+    /* 2. Clean teardown on /arm-io/dcp: detach + release phy and start dcpext0 exactly once. */
+    base_afk.live = 0x0400;
+    handoff_fail = false;
+    hdmi_configure_ret = 1;
+    phy_shutdown_calls = 0;
+    hdmi_configure_calls = 0;
+    hdmi_started_dcp = NULL;
+    t8152_config = &display_config_m1;
+    dcp = NULL;
+    iboot = NULL;
+    assert(display_init_t8152() == 1);
+    assert(phy_shutdown_calls == 1);
+    assert(!base_dcp.phy);
+    assert(hdmi_configure_calls == 1 && !strcmp(hdmi_started_dcp, "/arm-io/dcpext0"));
+
+    /* 3. HDMI bring-up fails and its cleanup times out: retain dcp + config for live mask reporting. */
+    hdmi_afk.live = 0x0010;
+    handoff_fail = true;
+    hdmi_configure_ret = 0;
+    dcp = NULL;
+    iboot = NULL;
+    assert(display_init_t8152_hdmi(&display_config_j873_hdmi_ext) == -1);
+    assert(dcp == &hdmi_dcp && t8152_config == &display_config_j873_hdmi_ext);
+    assert(display_live_endpoints("/arm-io/dcpext0") == 0x0010);
+    assert(!strcmp(display_afk_var(), "dcp.afk-live=0000,0010"));
+
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_t8152_fallback_gates_dcpext0_on_endpoint_shutdown(tmp_path):
+    disp = (SOURCE / "src/display.c").read_text()
+    state = disp[disp.index("/* The controllers whose live AFK endpoints"):
+                 disp.index("/* This stage starts a session of its own")]
+    source = FALLBACK_HARNESS + function(disp, "static bool display_hands_on_live(") + state + "".join(
+        function(disp, signature) for signature in (
+            "static int display_init_t8152_hdmi(",
+            "u32 display_live_endpoints(",
+            "char *display_afk_var(",
+            "static int display_init_t8152(",
+            "static int display_handoff_one_t8152(",
+        )) + FALLBACK_MAIN
+    exe = tmp_path / "t8152_fallback"
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-x", "c", "-",
+                    "-o", str(exe)], input=source, text=True, check=True)
+    assert subprocess.run([str(exe)], capture_output=True, text=True,
+                          check=True).stdout.endswith("ok\n")
