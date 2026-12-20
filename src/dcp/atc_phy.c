@@ -359,9 +359,37 @@ static bool atc_data_is_dp_sink(u32 data_status)
                             TPS6598X_DATA_DP_SINK));
 }
 
+static bool atc_port_matches_adt(const struct atc_port_desc *desc, int pmgr, int *node_out,
+                                 u64 *base_out, u64 *dp_clock_out)
+{
+    int trace[8];
+    int node = adt_path_offset_trace(adt, desc->phy_path, trace);
+    u64 base, size;
+    u32 len = 0;
+
+    if (node < 0 || !adt_is_compatible(adt, node, "atc-phy,t8152") ||
+        adt_get_reg(adt, trace, "reg", 2, &base, &size) || base != desc->base || size != 0x84000)
+        return false;
+    if (!adt_getprop(adt, node, "service-gates", &len) || len != 4 * sizeof(u32))
+        return false;
+    u64 dp_clock = atc_dp_clock(pmgr, desc->index);
+    if (!dp_clock || !atc_crossbar_check(desc))
+        return false;
+    if (node_out)
+        *node_out = node;
+    if (base_out)
+        *base_out = base;
+    if (dp_clock_out)
+        *dp_clock_out = dp_clock;
+    return true;
+}
+
 const char *atc_phy_find_port(void)
 {
-    if (chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP"))
+    if (chip_id != T8152 || !adt)
+        return NULL;
+    int pmgr = adt_path_offset(adt, "/arm-io/pmgr-child");
+    if (pmgr < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152"))
         return NULL;
 
     spmi_dev_t *spmi_buses[2] = {NULL, NULL};
@@ -373,6 +401,8 @@ const char *atc_phy_find_port(void)
 
     for (size_t i = 0; i < ARRAY_SIZE(atc_ports); i++) {
         char bus[32], hpm_path[48];
+        if (!atc_port_matches_adt(&atc_ports[i], pmgr, NULL, NULL, NULL))
+            continue;
         if (!atc_hpm_find(atc_ports[i].index, bus, sizeof(bus), hpm_path, sizeof(hpm_path),
                           &spmi_addr[i]))
             continue;
@@ -447,18 +477,11 @@ const char *atc_phy_find_port(void)
 atc_phy_t *atc_phy_init(const char *path)
 {
     const struct atc_port_desc *desc = atc_port_by_path(path);
-    int trace[8];
-    int node = desc ? adt_path_offset_trace(adt, path, trace) : -1;
-    int pmgr = adt_path_offset(adt, "/arm-io/pmgr-child");
-    u64 base, size;
-    u32 len = 0;
-    if (!desc || chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP") ||
-        node < 0 || pmgr < 0 || !adt_is_compatible(adt, node, "atc-phy,t8152") ||
-        !adt_is_compatible(adt, pmgr, "pmgr2,t8152") ||
-        adt_get_reg(adt, trace, "reg", 2, &base, &size) || base != desc->base || size != 0x84000)
-        return NULL;
-    const void *gates = adt_getprop(adt, node, "service-gates", &len);
-    if (!gates || len != 4 * sizeof(u32))
+    int pmgr = adt ? adt_path_offset(adt, "/arm-io/pmgr-child") : -1;
+    int node = -1;
+    u64 base = 0, dp_clock = 0;
+    if (!desc || chip_id != T8152 || pmgr < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152") ||
+        !atc_port_matches_adt(desc, pmgr, &node, &base, &dp_clock))
         return NULL;
 
     char bus[32], hpm_path[48];
@@ -524,11 +547,7 @@ atc_phy_t *atc_phy_init(const char *path)
     phy->base = base;
     phy->swap = !!(status[0] & TPS6598X_STATUS_PLUG_UPSIDE_DOWN);
     phy->lanes = (data_status & TPS6598X_DATA_USB3_CONNECTION) ? 2 : 4;
-    phy->dp_clock = atc_dp_clock(pmgr, desc->index);
-    if (!phy->dp_clock || !atc_crossbar_check(desc)) {
-        free(phy);
-        return NULL;
-    }
+    phy->dp_clock = dp_clock;
     for (unsigned int i = 0; i < ARRAY_SIZE(tunables); i++) {
         if (atc_tunable_check(phy, i, false)) {
             printf("ATC%u: unsupported tuning table %s\n", desc->index, tunables[i].name);
