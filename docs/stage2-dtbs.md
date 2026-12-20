@@ -66,3 +66,18 @@ selected tree, rather than inferring success from installed DTB files.
 The direct `boot=` route described in the J700 installation guide instead
 loads the DTB named in the boot specification. Refresh that named
 file together with its kernel and modules; it is a different packaging route.
+
+## Identifying the boot Apple Device Tree from Linux
+
+The MTD named `adt` in `/proc/mtd` maps the Apple Device Tree (ADT) in RAM
+that Stage 2 received for this boot. Its MTD number can vary. The OS paired
+with this boot can supply an older ADT than a separate macOS installation
+on the same Mac. Updating the system firmware or replacing an embedded
+Linux DTB alone does not establish which ADT was used.
+
+On systems with the U-Boot SMBIOS firmware inventory, run
+`sudo dmidecode --type 45` and compare the **Apple Boot Device Tree**
+version with the root `device-tree-tag` in the capture. Record it alongside
+**Apple OS Firmware** and **Apple System Firmware** when comparing boots.
+If the entry is absent, check the tag in the capture itself. Treat trees
+with different tags as different generations even on the same hardware.
