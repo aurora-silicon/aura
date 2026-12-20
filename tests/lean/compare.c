@@ -18,12 +18,19 @@ _Static_assert(offsetof(struct gl2_pt_state, hcr_guest_must_clr) == 0x100, "BinV
 _Static_assert(offsetof(struct gl2_pt_state, sprr_perm_el1) == 0x180, "BinVerify sprr_perm_el1 offset");
 /* In GL2_PT_HOST builds, host_ops and host_opaque (2 pointers) precede cpus[]. */
 _Static_assert(offsetof(struct gl2_pt_state, cpus) == 0x258 + 2 * sizeof(void *), "BinVerify cpus offset");
-_Static_assert(sizeof(struct gl2_pt_cpu_state) == 0x5e8, "BinVerify cpu_state stride");
+_Static_assert(sizeof(struct gl2_pt_cpu_state) == 0x618, "BinVerify cpu_state stride");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, active_s2_root_pa) == 0x8, "BinVerify active_s2 offset");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, cpu_state) == 0x2a, "BinVerify cpu_state offset");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, in_guest_ctx) == 0x2b, "BinVerify in_guest_ctx offset");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, guest_vbar_active) == 0x33, "BinVerify guest_vbar_active offset");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, host_vbar_el1) == 0x38, "BinVerify host_vbar_el1 offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, saved_hcr) == 0x5e8, "BinVerify saved_hcr offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, saved_vttbr) == 0x5f0, "BinVerify saved_vttbr offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, saved_vtcr) == 0x5f8, "BinVerify saved_vtcr offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, saved_pan) == 0x600, "BinVerify saved_pan offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, temp_s2_root_pa) == 0x608, "BinVerify temp_s2_root_pa offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, temp_s2_root_pages) == 0x610, "BinVerify temp_s2_root_pages offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, temp_reg_restore_mask) == 0x614, "BinVerify temp_reg_restore_mask offset");
 _Static_assert(offsetof(struct gl2_pt_at_req, vtcr_el2) == 0x10, "BinVerify at_req.vtcr_el2 offset");
 _Static_assert(offsetof(struct gl2_pt_at_req, hcr_el2) == 0x18, "BinVerify at_req.hcr_el2 offset");
 _Static_assert(offsetof(struct gl2_pt_at_req, vaddr) == 0x20, "BinVerify at_req.vaddr offset");

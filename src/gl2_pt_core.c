@@ -317,15 +317,94 @@ static inline void gl2_pt_write_vtcr(struct gl2_pt_state *pt, uint64_t vtcr)
 #endif
 }
 
-static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
+static inline void gl2_pt_write_pan(struct gl2_pt_state *pt, uint64_t pan)
+{
+#ifdef GL2_PT_HOST
+	if (pt->host_ops && pt->host_ops->write_pan)
+		pt->host_ops->write_pan(pan, pt->host_opaque);
+#else
+	(void)pt;
+	__asm__ volatile("msr s3_0_c4_c2_3, %0\n\tisb\n\t" :: "r"(pan) : "memory");
+#endif
+}
+
+static inline void gl2_pt_temp_reg_save(struct gl2_pt_cpu_state *cpu,
+					uint32_t bit, uint64_t *slot,
+					uint64_t val)
+{
+	__atomic_store_n(slot, val, __ATOMIC_RELAXED);
+	__atomic_signal_fence(__ATOMIC_RELEASE);
+	uint32_t mask = __atomic_load_n(&cpu->temp_reg_restore_mask, __ATOMIC_RELAXED);
+
+	__atomic_store_n(&cpu->temp_reg_restore_mask, mask | bit, __ATOMIC_RELAXED);
+	__atomic_signal_fence(__ATOMIC_RELEASE);
+}
+
+static inline void gl2_pt_temp_reg_clear(struct gl2_pt_cpu_state *cpu,
+					 uint32_t bit)
+{
+	__atomic_signal_fence(__ATOMIC_ACQ_REL);
+	uint32_t mask = __atomic_load_n(&cpu->temp_reg_restore_mask, __ATOMIC_RELAXED);
+
+	__atomic_store_n(&cpu->temp_reg_restore_mask, mask & ~bit, __ATOMIC_RELAXED);
+	__atomic_signal_fence(__ATOMIC_RELEASE);
+}
+
+static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt,
+			      struct gl2_pt_cpu_state *cpu,
+			      uint64_t vttbr,
 			      bool has_vtcr, uint64_t vtcr_el2,
 			      uint64_t tlbi_op, uint64_t arg0, uint64_t arg1)
 {
 #ifdef GL2_PT_HOST
-	if (has_vtcr && pt->host_ops && pt->host_ops->s2_tlbi_vtcr)
-		pt->host_ops->s2_tlbi_vtcr(vtcr_el2, pt->host_opaque);
+	uint64_t saved_vtcr = 0, saved_vttbr = 0, saved_hcr = 0;
+	bool sw_vtcr = false, sw_vttbr = false, sw_hcr = false;
+
+	if (has_vtcr) {
+		if (pt->host_ops && pt->host_ops->read_vtcr) {
+			saved_vtcr = pt->host_ops->read_vtcr(pt->host_opaque);
+			if (saved_vtcr != vtcr_el2) {
+				gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTCR,
+						     &cpu->saved_vtcr, saved_vtcr);
+				gl2_pt_write_vtcr(pt, vtcr_el2);
+				sw_vtcr = true;
+			}
+		}
+		if (pt->host_ops && pt->host_ops->s2_tlbi_vtcr)
+			pt->host_ops->s2_tlbi_vtcr(vtcr_el2, pt->host_opaque);
+	}
+	if (vttbr != 0 && pt->host_ops && pt->host_ops->read_vttbr) {
+		saved_vttbr = pt->host_ops->read_vttbr(pt->host_opaque);
+		if (saved_vttbr != vttbr) {
+			gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTTBR,
+					     &cpu->saved_vttbr, saved_vttbr);
+			gl2_pt_write_vttbr(pt, vttbr);
+			sw_vttbr = true;
+		}
+	}
+	if (pt->host_ops && pt->host_ops->read_hcr) {
+		saved_hcr = pt->host_ops->read_hcr(pt->host_opaque);
+		if (saved_hcr & GL2_HCR_TGE) {
+			gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_HCR,
+					     &cpu->saved_hcr, saved_hcr);
+			gl2_pt_write_hcr(pt, saved_hcr & ~GL2_HCR_TGE);
+			sw_hcr = true;
+		}
+	}
 	if (pt->host_ops && pt->host_ops->s2_tlbi)
 		pt->host_ops->s2_tlbi(vttbr, tlbi_op, arg0, arg1, pt->host_opaque);
+	if (sw_hcr) {
+		gl2_pt_write_hcr(pt, saved_hcr);
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_HCR);
+	}
+	if (sw_vttbr) {
+		gl2_pt_write_vttbr(pt, saved_vttbr);
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTTBR);
+	}
+	if (sw_vtcr) {
+		gl2_pt_write_vtcr(pt, saved_vtcr);
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTCR);
+	}
 #else
 	uint64_t saved_vtcr = 0;
 	uint64_t saved_vttbr = 0;
@@ -333,24 +412,32 @@ static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
 
 	if (has_vtcr) {
 		__asm__ volatile("mrs %0, vtcr_el2" : "=r"(saved_vtcr));
-		if (saved_vtcr != vtcr_el2)
+		if (saved_vtcr != vtcr_el2) {
+			gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTCR,
+					     &cpu->saved_vtcr, saved_vtcr);
 			__asm__ volatile("msr vtcr_el2, %0\n\tisb\n\t" :: "r"(vtcr_el2) : "memory");
+		}
 	}
 	if (vttbr != 0) {
 		__asm__ volatile("mrs %0, vttbr_el2" : "=r"(saved_vttbr));
-		if (saved_vttbr != vttbr)
+		if (saved_vttbr != vttbr) {
+			gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTTBR,
+					     &cpu->saved_vttbr, saved_vttbr);
 			__asm__ volatile("msr vttbr_el2, %0\n\tisb\n\t" :: "r"(vttbr) : "memory");
+		}
 	}
 
 	/*
 	 * Enter the monitor-internal TLB maintenance window (TGE=0, VM=0,
-	 * TIDCP=0): never returned to EL2; host_hcr_el2 is unconditionally
-	 * restored before exit (and on synchronous abort).
+	 * TIDCP=0): never returned to EL2; saved_hcr is unconditionally
+	 * restored before exit (and on synchronous abort, even in guest ctx).
 	 */
 	__asm__ volatile("mrs %0, hcr_el2" : "=r"(saved_hcr));
 	if (saved_hcr & GL2_HCR_TGE) {
 		uint64_t notge = saved_hcr & ~GL2_HCR_TGE;
 
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_HCR,
+				     &cpu->saved_hcr, saved_hcr);
 		__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(notge) : "memory");
 	}
 
@@ -450,25 +537,73 @@ static void gl2_pt_do_s2_tlbi(struct gl2_pt_state *pt, uint64_t vttbr,
 		break;
 	}
 
-	if (saved_hcr & GL2_HCR_TGE)
+	if (saved_hcr & GL2_HCR_TGE) {
 		__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(saved_hcr) : "memory");
-	if (vttbr != 0 && saved_vttbr != vttbr)
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_HCR);
+	}
+	if (vttbr != 0 && saved_vttbr != vttbr) {
 		__asm__ volatile("msr vttbr_el2, %0\n\tisb\n\t" :: "r"(saved_vttbr) : "memory");
-	if (has_vtcr && saved_vtcr != vtcr_el2)
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTTBR);
+	}
+	if (has_vtcr && saved_vtcr != vtcr_el2) {
 		__asm__ volatile("msr vtcr_el2, %0\n\tisb\n\t" :: "r"(saved_vtcr) : "memory");
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTCR);
+	}
 	(void)pt;
 #endif
 }
 
 static uint64_t gl2_pt_do_at_exec(struct gl2_pt_state *pt,
+				  struct gl2_pt_cpu_state *cpu,
 				  const struct gl2_pt_at_req *req,
 				  uint64_t vttbr)
 {
 #ifdef GL2_PT_HOST
-	(void)vttbr;
+	uint64_t saved_vttbr = 0, saved_vtcr = 0, saved_hcr = 0, saved_pan = 0;
+	bool sw_s2 = false, sw_hcr = false, sw_pan = false;
+	uint64_t par = 1ULL;
+
+	if ((req->flags & GL2_PT_AT_F_SWITCH_S2) && pt->host_ops &&
+	    pt->host_ops->read_vttbr && pt->host_ops->read_vtcr) {
+		saved_vttbr = pt->host_ops->read_vttbr(pt->host_opaque);
+		saved_vtcr = pt->host_ops->read_vtcr(pt->host_opaque);
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTCR, &cpu->saved_vtcr, saved_vtcr);
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTTBR, &cpu->saved_vttbr, saved_vttbr);
+		gl2_pt_write_vtcr(pt, req->vtcr_el2);
+		gl2_pt_write_vttbr(pt, vttbr);
+		sw_s2 = true;
+	}
+	if (pt->host_ops && pt->host_ops->read_hcr) {
+		saved_hcr = pt->host_ops->read_hcr(pt->host_opaque);
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_HCR, &cpu->saved_hcr, saved_hcr);
+		gl2_pt_write_hcr(pt, req->hcr_el2);
+		sw_hcr = true;
+	}
+	if ((req->at_op == GL2_PT_AT_S1E1RP || req->at_op == GL2_PT_AT_S1E1WP) &&
+	    pt->host_ops && pt->host_ops->read_pan) {
+		uint64_t guest_pan = (req->flags & GL2_PT_AT_F_PAN) ? (1ULL << 22) : 0ULL;
+
+		saved_pan = pt->host_ops->read_pan(pt->host_opaque);
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_PAN, &cpu->saved_pan, saved_pan);
+		gl2_pt_write_pan(pt, guest_pan);
+		sw_pan = true;
+	}
 	if (pt->host_ops && pt->host_ops->at_exec)
-		return pt->host_ops->at_exec(req, pt->host_opaque);
-	return 1ULL;
+		par = pt->host_ops->at_exec(req, pt->host_opaque);
+	if (sw_pan) {
+		gl2_pt_write_pan(pt, saved_pan);
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_PAN);
+	}
+	if (sw_hcr) {
+		gl2_pt_write_hcr(pt, saved_hcr);
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_HCR);
+	}
+	if (sw_s2) {
+		gl2_pt_write_vttbr(pt, saved_vttbr);
+		gl2_pt_write_vtcr(pt, saved_vtcr);
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTTBR | GL2_PT_RESTORE_VTCR);
+	}
+	return par;
 #else
 	uint64_t saved_vttbr = 0, saved_vtcr = 0;
 	uint64_t saved_hcr;
@@ -477,11 +612,17 @@ static uint64_t gl2_pt_do_at_exec(struct gl2_pt_state *pt,
 	if (req->flags & GL2_PT_AT_F_SWITCH_S2) {
 		__asm__ volatile("mrs %0, vttbr_el2" : "=r"(saved_vttbr));
 		__asm__ volatile("mrs %0, vtcr_el2" : "=r"(saved_vtcr));
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTCR,
+				     &cpu->saved_vtcr, saved_vtcr);
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_VTTBR,
+				     &cpu->saved_vttbr, saved_vttbr);
 		__asm__ volatile("msr vtcr_el2, %0\n\tmsr vttbr_el2, %1\n\tisb\n\t"
 				 :: "r"(req->vtcr_el2), "r"(vttbr) : "memory");
 	}
 
 	__asm__ volatile("mrs %0, hcr_el2" : "=r"(saved_hcr));
+	gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_HCR,
+			     &cpu->saved_hcr, saved_hcr);
 	__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(req->hcr_el2) : "memory");
 
 	if (req->at_op == GL2_PT_AT_S1E1RP || req->at_op == GL2_PT_AT_S1E1WP) {
@@ -489,6 +630,8 @@ static uint64_t gl2_pt_do_at_exec(struct gl2_pt_state *pt,
 		uint64_t guest_pan = (req->flags & GL2_PT_AT_F_PAN) ? (1ULL << 22) : 0ULL;
 
 		__asm__ volatile("mrs %0, s3_0_c4_c2_3" : "=r"(saved_pan));
+		gl2_pt_temp_reg_save(cpu, GL2_PT_RESTORE_PAN,
+				     &cpu->saved_pan, saved_pan);
 		__asm__ volatile("msr s3_0_c4_c2_3, %0\n\tisb\n\t" :: "r"(guest_pan) : "memory");
 		if (req->at_op == GL2_PT_AT_S1E1RP)
 			__asm__ volatile("sys #0, c7, c9, #0, %0\n\tisb\n\t"
@@ -498,6 +641,7 @@ static uint64_t gl2_pt_do_at_exec(struct gl2_pt_state *pt,
 					 :: "r"(req->vaddr) : "memory");
 		__asm__ volatile("mrs %0, par_el1" : "=r"(par));
 		__asm__ volatile("msr s3_0_c4_c2_3, %0\n\tisb\n\t" :: "r"(saved_pan) : "memory");
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_PAN);
 	} else {
 		switch (req->at_op) {
 		case GL2_PT_AT_S1E1R:
@@ -523,9 +667,11 @@ static uint64_t gl2_pt_do_at_exec(struct gl2_pt_state *pt,
 	}
 
 	__asm__ volatile("msr hcr_el2, %0\n\tisb\n\t" :: "r"(saved_hcr) : "memory");
+	gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_HCR);
 	if (req->flags & GL2_PT_AT_F_SWITCH_S2) {
 		__asm__ volatile("msr vttbr_el2, %0\n\tmsr vtcr_el2, %1\n\tisb\n\t"
 				 :: "r"(saved_vttbr), "r"(saved_vtcr) : "memory");
+		gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTTBR | GL2_PT_RESTORE_VTCR);
 	}
 	(void)pt;
 	return par;
@@ -5066,6 +5212,33 @@ static void gl2_pt_unpin_s2_root_pages(struct gl2_pt_state *pt,
 		gl2_pt_unpin_root(pt, s2_root_pa + ((uint64_t)i << GL2_PT_PAGE_SHIFT));
 }
 
+static inline void gl2_pt_temp_s2_pin_set(struct gl2_pt_cpu_state *cpu,
+					  uint64_t s2_root_pa,
+					  uint32_t root_pages)
+{
+	__atomic_store_n(&cpu->temp_s2_root_pa, s2_root_pa, __ATOMIC_RELAXED);
+	__atomic_signal_fence(__ATOMIC_RELEASE);
+	__atomic_store_n(&cpu->temp_s2_root_pages, root_pages, __ATOMIC_RELAXED);
+	__atomic_signal_fence(__ATOMIC_RELEASE);
+}
+
+static inline void gl2_pt_temp_s2_unpin(struct gl2_pt_state *pt,
+					struct gl2_pt_cpu_state *cpu)
+{
+	uint32_t pages = __atomic_load_n(&cpu->temp_s2_root_pages, __ATOMIC_RELAXED);
+
+	if (pages != 0U) {
+		__atomic_signal_fence(__ATOMIC_ACQUIRE);
+		uint64_t pa = __atomic_load_n(&cpu->temp_s2_root_pa, __ATOMIC_RELAXED);
+
+		__atomic_store_n(&cpu->temp_s2_root_pages, 0U, __ATOMIC_RELAXED);
+		__atomic_store_n(&cpu->temp_s2_root_pa, 0ULL, __ATOMIC_RELAXED);
+		__atomic_signal_fence(__ATOMIC_RELEASE);
+		if (pa != 0ULL)
+			gl2_pt_unpin_s2_root_pages(pt, pa, pages);
+	}
+}
+
 static bool gl2_pt_s2_root_span_valid(uint64_t s2_root_pa, uint32_t root_pages)
 {
 	if (root_pages == 0 || root_pages > 16U || (root_pages & (root_pages - 1U)) != 0)
@@ -6306,6 +6479,7 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	uint64_t vttbr = 0;
 	uint32_t tlbi_pages = 0;
+	bool pinned = false;
 
 	if (s2_root_pa != 0) {
 		uint32_t req_level = 0;
@@ -6339,14 +6513,16 @@ int64_t gl2_pt_stage2_tlbi(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 			if (rc != GL2_PT_OK)
 				return rc;
+			gl2_pt_temp_s2_pin_set(cpu, s2_root_pa, tlbi_pages);
+			pinned = true;
 		}
 		vttbr = (vttbr_meta & GL2_VTTBR_META_MASK) |
 			(s2_root_pa & GL2_PTE_OA_MASK);
 	}
 
-	gl2_pt_do_s2_tlbi(pt, vttbr, has_vtcr, vtcr_el2, op, arg0, arg1);
-	if (s2_root_pa != 0)
-		gl2_pt_unpin_s2_root_pages(pt, s2_root_pa, tlbi_pages);
+	gl2_pt_do_s2_tlbi(pt, cpu, vttbr, has_vtcr, vtcr_el2, op, arg0, arg1);
+	if (pinned)
+		gl2_pt_temp_s2_unpin(pt, cpu);
 	return GL2_PT_OK;
 }
 
@@ -6408,6 +6584,7 @@ int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	uint64_t vttbr = 0;
 	uint32_t at_s2_pages = 0;
+	bool pinned = false;
 
 	if (req.flags & GL2_PT_AT_F_SWITCH_S2) {
 		if (req.s2_root_pa == 0 || (req.vttbr_meta & ~GL2_VTTBR_META_MASK) != 0)
@@ -6425,6 +6602,8 @@ int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 						      true, req_level);
 			if (rc != GL2_PT_OK)
 				return rc;
+			gl2_pt_temp_s2_pin_set(cpu, req.s2_root_pa, at_s2_pages);
+			pinned = true;
 		}
 		vttbr = (req.vttbr_meta & GL2_VTTBR_META_MASK) |
 			(req.s2_root_pa & GL2_PTE_OA_MASK);
@@ -6435,10 +6614,10 @@ int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			return GL2_PT_ERR_ACCES;
 	}
 
-	uint64_t par = gl2_pt_do_at_exec(pt, &req, vttbr);
+	uint64_t par = gl2_pt_do_at_exec(pt, cpu, &req, vttbr);
 
-	if (req.flags & GL2_PT_AT_F_SWITCH_S2)
-		gl2_pt_unpin_s2_root_pages(pt, req.s2_root_pa, at_s2_pages);
+	if (pinned)
+		gl2_pt_temp_s2_unpin(pt, cpu);
 	if (par_out)
 		*par_out = par;
 	return GL2_PT_OK;
@@ -6865,6 +7044,7 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 	cpu->active_user_t0sz = (uint8_t)(req.tcr_el1 & GL2_TCR_T0SZ_MASK);
 	cpu->active_s2_root_pa = 0;
 	cpu->active_s2_root_pages = 0;
+	cpu->temp_reg_restore_mask = 0;
 	cpu->in_guest_ctx = 0;
 	cpu->host_vbar_el1 = req.vbar_el1;
 	cpu->guest_vbar_active = 0;
@@ -6878,6 +7058,7 @@ int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 			 __ATOMIC_RELEASE);
 	__atomic_fetch_or(&pt->armed_cpu_mask, 1U << cpu_id, __ATOMIC_RELEASE);
 
+	gl2_pt_temp_s2_unpin(pt, cpu);
 	gl2_pt_unpin_root(pt, prev_user);
 	gl2_pt_unpin_s2_root_pages(pt, prev_s2, prev_s2_pages);
 	gl2_pt_clean_poc(&pt->cpus[cpu_id], sizeof(pt->cpus[cpu_id]));
@@ -7464,6 +7645,41 @@ void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id)
 		return;
 
 	__atomic_fetch_and(&pt->parked_cpu_mask, ~(1U << cpu_id), __ATOMIC_RELEASE);
+
+	/*
+	 * Restore any registers temporarily swapped inside AT_EXEC or
+	 * STAGE2_TLBI first (regardless of in_guest_ctx) so a secondary fault
+	 * during frame-table or DMA cleanup cannot leak them. Restore VTCR_EL2
+	 * before VTTBR_EL2 with a single ISB so guest VM=1 never runs with a
+	 * mismatched VTCR/VTTBR pair, then unpin any temporary Stage-2 root.
+	 */
+	uint32_t rmask = __atomic_load_n(&cpu->temp_reg_restore_mask, __ATOMIC_RELAXED);
+
+	if (rmask != 0U) {
+		__atomic_signal_fence(__ATOMIC_ACQUIRE);
+		if (rmask & GL2_PT_RESTORE_PAN) {
+			gl2_pt_write_pan(pt, __atomic_load_n(&cpu->saved_pan, __ATOMIC_RELAXED));
+			gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_PAN);
+		}
+		if (rmask & GL2_PT_RESTORE_HCR) {
+			gl2_pt_write_hcr(pt, __atomic_load_n(&cpu->saved_hcr, __ATOMIC_RELAXED));
+			gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_HCR);
+		}
+		if (rmask & GL2_PT_RESTORE_VTCR) {
+			gl2_pt_write_vtcr(pt, __atomic_load_n(&cpu->saved_vtcr, __ATOMIC_RELAXED));
+			gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTCR);
+		}
+		if (rmask & GL2_PT_RESTORE_VTTBR) {
+			gl2_pt_write_vttbr_nosync(pt, __atomic_load_n(&cpu->saved_vttbr, __ATOMIC_RELAXED));
+			gl2_pt_temp_reg_clear(cpu, GL2_PT_RESTORE_VTTBR);
+		}
+#ifndef GL2_PT_HOST
+		/* Synchronize HCR_EL2/VTCR_EL2/VTTBR_EL2 restores before unpinning or GEXIT */
+		__asm__ volatile("isb" ::: "memory");
+#endif
+	}
+
+	gl2_pt_temp_s2_unpin(pt, cpu);
 
 	if (pt->frame_table_va != 0) {
 		/* Roll back an in-progress ADOPT completely (Pass 2 leaves + Pass 1 tables) */
