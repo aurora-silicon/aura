@@ -1,12 +1,14 @@
 -- SPDX-License-Identifier: GPL-2.0-only
 import Barriers
+import BinVerify
 
 /-!
 Check the linked little-endian monitor at the symbol offsets reported by
 llvm-nm. gl2_ftpm.ld starts the flat image at zero. No disassembly text or
-source-level instruction names are used. This is a static check of selected
-functions, not a control-flow proof. In particular, functions can have
-multiple return paths and multiple inlined copies of a sequence.
+source-level instruction names are used. The first pass checks TLBI windows
+and LSE handoff opcodes statically across selected functions; the second
+calls `BinVerify.verifyMonitor` to run AArch64 symbolic path checks and
+concrete binary execution on the critical stubs and pure gate functions.
 -/
 open Sprr.Barriers
 
@@ -71,3 +73,4 @@ def main (args : List String) : IO Unit := do
   unless atom (← get "gl2_pt_release_frame_ref") 0xc8a0fc00 16 do
     throw (IO.userError "gl2_pt_release_frame_ref: expected CASL X")
   IO.println s!"Monitor: {globalCount} broadcast and {localCount} local TLBI windows, LSE handoff opcodes present"
+  Sprr.BinVerify.verifyMonitor image symbols

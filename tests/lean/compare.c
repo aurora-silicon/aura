@@ -1,10 +1,34 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Read Vectors.lean output and exercise the actual static monitor helpers. */
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "gl2_pt_core.c"
+
+/* Keep struct offsets assumed by BinVerify.lean locked to the C definitions. */
+_Static_assert(offsetof(struct gl2_pt_state, active) == 0x4, "BinVerify active offset");
+_Static_assert(offsetof(struct gl2_pt_state, host_baseline_captured) == 0x5c, "BinVerify baseline offset");
+_Static_assert(offsetof(struct gl2_pt_state, host_hcr_el2) == 0x78, "BinVerify host_hcr_el2 offset");
+_Static_assert(offsetof(struct gl2_pt_state, guest_vbar_el1) == 0x90, "BinVerify guest_vbar_el1 offset");
+_Static_assert(offsetof(struct gl2_pt_state, mode) == 0xc0, "BinVerify mode offset");
+_Static_assert(offsetof(struct gl2_pt_state, hcr_guest_must_set) == 0xf8, "BinVerify must_set offset");
+_Static_assert(offsetof(struct gl2_pt_state, hcr_guest_must_clr) == 0x100, "BinVerify must_clr offset");
+_Static_assert(offsetof(struct gl2_pt_state, sprr_perm_el1) == 0x180, "BinVerify sprr_perm_el1 offset");
+/* In GL2_PT_HOST builds, host_ops and host_opaque (2 pointers) precede cpus[]. */
+_Static_assert(offsetof(struct gl2_pt_state, cpus) == 0x258 + 2 * sizeof(void *), "BinVerify cpus offset");
+_Static_assert(sizeof(struct gl2_pt_cpu_state) == 0x5e8, "BinVerify cpu_state stride");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, active_s2_root_pa) == 0x8, "BinVerify active_s2 offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, cpu_state) == 0x2a, "BinVerify cpu_state offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, in_guest_ctx) == 0x2b, "BinVerify in_guest_ctx offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, guest_vbar_active) == 0x33, "BinVerify guest_vbar_active offset");
+_Static_assert(offsetof(struct gl2_pt_cpu_state, host_vbar_el1) == 0x38, "BinVerify host_vbar_el1 offset");
+_Static_assert(offsetof(struct gl2_pt_at_req, vtcr_el2) == 0x10, "BinVerify at_req.vtcr_el2 offset");
+_Static_assert(offsetof(struct gl2_pt_at_req, hcr_el2) == 0x18, "BinVerify at_req.hcr_el2 offset");
+_Static_assert(offsetof(struct gl2_pt_at_req, vaddr) == 0x20, "BinVerify at_req.vaddr offset");
+_Static_assert(offsetof(struct gl2_pt_at_req, at_op) == 0x28, "BinVerify at_req.at_op offset");
+_Static_assert(offsetof(struct gl2_pt_at_req, flags) == 0x2c, "BinVerify at_req.flags offset");
 
 /* Only the SPRR constants and the pure sanitizer need Linux definitions. */
 typedef uint64_t u64;
@@ -256,6 +280,94 @@ fail:
 	exit(1);
 }
 
+static void check_vtcr(void)
+{
+	uint64_t vtcr = input();
+	uint32_t level = 0, pages = 0;
+	int rc = gl2_pt_validate_vtcr(vtcr, &level, &pages);
+	bool ok = rc == GL2_PT_OK;
+
+	if (!ok && rc != GL2_PT_ERR_INVAL) {
+		fprintf(stderr, "Unexpected VTCR status %d on vector %u\n", rc, row);
+		exit(1);
+	}
+	CHECK(ok);
+	CHECK(ok ? level : 0);
+	CHECK(ok ? pages : 0);
+}
+
+static void check_t0sz(uint64_t granule, uint64_t level)
+{
+	uint64_t t0sz = input();
+	bool valid = gl2_pt_t0sz_valid_for_granule((uint32_t)granule, (uint32_t)level,
+						   (uint32_t)t0sz);
+
+	if (granule == GL2_PT_GRANULE_16K &&
+	    valid != gl2_pt_t0sz_valid_for_level((uint32_t)level, (uint32_t)t0sz)) {
+		fprintf(stderr, "16K T0SZ mismatch on vector %u\n", row);
+		exit(1);
+	}
+	CHECK(valid);
+}
+
+static void check_leaf_geom(uint64_t table_type, uint64_t level)
+{
+	uint64_t pte = input();
+	uint64_t pa = 0, size = 0, nframes = 0;
+	int rc = gl2_pt_decode_leaf_geom((uint32_t)table_type, (uint32_t)level,
+					 pte, &pa, &size, &nframes);
+	bool ok = rc == GL2_PT_OK;
+
+	if (!ok && rc != GL2_PT_ERR_INVAL) {
+		fprintf(stderr, "Unexpected leaf geom status %d on vector %u\n", rc, row);
+		exit(1);
+	}
+	CHECK(ok);
+	CHECK(ok ? pa : 0);
+	CHECK(ok ? size : 0);
+	CHECK(ok ? nframes : 0);
+}
+
+static void check_tcr_gate(uint64_t pinned, uint64_t active)
+{
+	static struct gl2_pt_state s;
+	uint64_t level = input(), has_root = input(), tcr = input();
+	struct gl2_pt_cpu_state *cpu = &s.cpus[0];
+
+	if (!s.active) {
+		s.mode = GL2_PT_MODE_FULL;
+		s.active = s.host_baseline_captured = 1;
+		s.host_tcr_el1 = GL2_TCR_TG1_16K | GL2_TCR_TG0_16K;
+		cpu->cpu_state = GL2_PT_CPU_ARMED;
+		gl2_pt_init_policy_masks(&s);
+	}
+	cpu->pinned_user_root_granule = (uint8_t)pinned;
+	cpu->active_user_granule = (uint8_t)active;
+	cpu->active_user_root_level = (uint8_t)level;
+	cpu->active_user_root_pa = has_root ? 0x40000ULL : 0ULL;
+	cpu->active_user_t0sz = 0x7f;
+	cpu->tcr_oneway_latched = 0;
+
+	uint64_t req_tcr = GL2_TCR_TG1_16K | tcr;
+	uint64_t slot = 0xdeadbeefULL;
+	int64_t rc = gl2_pt_set_tcr(&s, 0, req_tcr, &slot);
+	bool ok = rc == GL2_PT_OK;
+	uint32_t exp_gran = 0;
+	bool valid_tg0 = gl2_pt_granule_from_tg0(req_tcr & GL2_TCR_TG0_MASK, &exp_gran);
+
+	if (cpu->pinned_user_root_granule != (uint8_t)pinned ||
+	    (!ok && (rc != GL2_PT_ERR_ACCES && rc != GL2_PT_ERR_INVAL)) ||
+	    (!ok && (slot != 0xdeadbeefULL || cpu->active_user_granule != (uint8_t)active ||
+		     cpu->active_user_t0sz != 0x7f)) ||
+	    (ok && (!valid_tg0 || slot != req_tcr ||
+		    cpu->active_user_granule != (uint8_t)exp_gran ||
+		    cpu->active_user_t0sz != (uint8_t)(tcr & 0x3f)))) {
+		fprintf(stderr, "Unexpected SET_TCR result %" PRId64 " on vector %u\n", rc, row);
+		exit(1);
+	}
+	CHECK(ok);
+}
+
 int main(void)
 {
 	char tag;
@@ -269,6 +381,10 @@ int main(void)
 			CHECK(APPLE_SPRR_USER_RW);
 			CHECK(APPLE_SPRR_USER_RX);
 			CHECK(APPLE_SPRR_JIT_UMASK);
+			continue;
+		}
+		if (tag == 'V') {
+			check_vtcr();
 			continue;
 		}
 		if (scanf("%" SCNu64 " %" SCNu64, &a, &b) != 2)
@@ -326,6 +442,15 @@ int main(void)
 		case 'T':
 			exchange(a, b);
 			break;
+		case 'G':
+			check_t0sz(a, b);
+			break;
+		case 'B':
+			check_leaf_geom(a, b);
+			break;
+		case 'C':
+			check_tcr_gate(a, b);
+			break;
 		case 'F':
 			CHECK(gl2_fr_ref_max(gl2_fr_type(a)));
 			CHECK(gl2_fr_ref_cnt(a));
@@ -336,7 +461,7 @@ int main(void)
 			return 1;
 		}
 	}
-	if (ferror(stdin) || row != 9459) {
+	if (ferror(stdin) || row != 43297) {
 		fprintf(stderr, "Incomplete input, read %u vectors\n", row);
 		return 1;
 	}
