@@ -23,6 +23,7 @@ def test_refused_j514s_handoff_records_its_result(tmp_path):
     run_c(tmp_path, "j514s-result", r'''
 #include <assert.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,7 +60,7 @@ static int dt_set_t6030_dcpext(unsigned int n)
 #define malloc checked_malloc
 ''' + function("dt_display_transaction") + r'''
 #undef malloc
-''' + function("dt_t6030_panel") + function("dt_set_j514s_native", "static void ") + r'''
+''' + function("dt_t6030_native_requested", "static bool ") + function("dt_t6030_panel") + function("dt_set_j514s_native", "static void ") + r'''
 static void world(int which)
 {
     outcome = which;
@@ -83,6 +84,21 @@ static const char *dcp_status(void)
 }
 int main(void)
 {
+    world(0);
+    int aliases = fdt_add_subnode(dt, 0, "aliases");
+    assert(aliases >= 0 && !fdt_setprop_string(dt, aliases, "dcp", "/soc/dcp"));
+    assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t6030"));
+    int dcp = fdt_path_offset(dt, "dcp");
+    assert(dcp >= 0 && !fdt_setprop_string(dt, dcp, "compatible", "apple,t6030-dcp"));
+    assert(!dt_t6030_native_requested());
+    assert(!fdt_setprop_empty(dt, dcp, "apple,j514s-native-piodma"));
+    assert(dt_t6030_native_requested());
+    assert(!fdt_setprop_string(dt, dcp, "compatible", "apple,other-dcp"));
+    assert(!dt_t6030_native_requested());
+    assert(!fdt_setprop_string(dt, dcp, "compatible", "apple,t6030-dcp"));
+    assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t6031"));
+    assert(!dt_t6030_native_requested());
+
     world(0);
     dt_set_j514s_native();
     assert(!strcmp(result(), "PIODMA enabled") && !strcmp(dcp_status(), "okay"));
