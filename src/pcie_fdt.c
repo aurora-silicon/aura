@@ -9,22 +9,8 @@
 
 #include "libfdt/libfdt.h"
 
-/* J713 /amfm/function-reg_on pKW4 template. Its firmware bit meaning is opaque. */
-#define SMC_J713_RADIO_REG_ON_TEMPLATE BIT(23)
-
-/*
- * Boards with the J713's radio port: /amfm/function-reg_on is the same
- * pKW4("gP13", 0x800000) action and the radio is the only enabled endpoint
- * behind the built-in controller. The J715 shares the J713's board; the J604
- * ADT matches; its SD card reader is an ordinary port (pcie_fdt_ordinary_port()).
- * The J773g is left out: its Ethernet shares the controller.
- */
-bool pcie_radio_board_fdt(void *dt)
-{
-    return !fdt_node_check_compatible(dt, 0, "apple,j713") ||
-           !fdt_node_check_compatible(dt, 0, "apple,j715") ||
-           !fdt_node_check_compatible(dt, 0, "apple,j604");
-}
+/* /amfm/function-reg_on pKW4 template. Its firmware bit meaning is opaque. */
+#define SMC_RADIO_REG_ON_TEMPLATE BIT(23)
 
 static bool pcie_fdt_node_enabled(void *dt, int node)
 {
@@ -39,6 +25,71 @@ static bool pcie_fdt_node_populated(void *dt, int node)
     while (node >= 0 && pcie_fdt_node_enabled(dt, node))
         node = fdt_parent_offset(dt, node);
     return node == -FDT_ERR_NOTFOUND;
+}
+
+/*
+ * A failed handoff disables the whole built-in host. Check what is physically
+ * attached even if the OS tree omits a port or marks it disabled. The radio
+ * occupies one bridge, optionally alongside a separate SD reader. In
+ * particular, never claim a host shared with Ethernet.
+ */
+bool pcie_radio_board_fdt(void *dt)
+{
+    int host = fdt_node_offset_by_compatible(dt, -1, "apple,t8132-pcie");
+    if (host < 0 || !pcie_fdt_node_populated(dt, host) ||
+        fdt_node_offset_by_compatible(dt, host, "apple,t8132-pcie") != -FDT_ERR_NOTFOUND)
+        return false;
+
+    int apcie = adt_path_offset(adt, "/arm-io/apcie");
+    int bridge = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
+    if (apcie < 0 || bridge < 0 || adt_get_child_count(adt, bridge) != 2 ||
+        adt_path_offset(adt, "/arm-io/apcie/pci-bridge0/wlan") < 0 ||
+        adt_path_offset(adt, "/arm-io/apcie/pci-bridge0/bluetooth-pcie") < 0)
+        return false;
+
+    int ports = adt_get_child_count(adt, apcie);
+    if (ports == 2) {
+        int sd = adt_path_offset(adt, "/arm-io/apcie/pci-bridge2");
+        if (sd < 0 || adt_get_child_count(adt, sd) != 1 ||
+            adt_path_offset(adt, "/arm-io/apcie/pci-bridge2/pcie-sdreader") < 0)
+            return false;
+    } else if (ports != 1) {
+        return false;
+    }
+
+    /* Qualify the topology separately from the rail and stream checks below:
+     * a broken mapping on an optional host must still take the failure path. */
+    bool radio = false, reader = false;
+    int port;
+    fdt_for_each_subnode(port, dt, host)
+    {
+        if (!pcie_fdt_node_enabled(dt, port))
+            continue;
+        bool wifi = false, bt = false, sd = false;
+        int ep;
+        fdt_for_each_subnode(ep, dt, port)
+        {
+            if (!pcie_fdt_node_enabled(dt, ep))
+                continue;
+            if (!wifi && !fdt_node_check_compatible(dt, ep, "pci14e4,4434"))
+                wifi = true;
+            else if (!bt && !fdt_node_check_compatible(dt, ep, "pci14e4,5f72"))
+                bt = true;
+            else if (!sd && !fdt_node_check_compatible(dt, ep, "pci17a0,9755"))
+                sd = true;
+            else
+                return false;
+        }
+        if (ep != -FDT_ERR_NOTFOUND)
+            return false;
+        if (sd && !wifi && !bt && !reader && ports == 2)
+            reader = true;
+        else if ((wifi || bt) && !sd && !radio)
+            radio = true;
+        else
+            return false;
+    }
+    return port == -FDT_ERR_NOTFOUND && radio;
 }
 
 static int pcie_fdt_endpoint_rid(void *dt, int port, u32 *rid)
@@ -216,9 +267,8 @@ static int pcie_fdt_enable_pwren(void *dt, int port)
     if (gpio < 0)
         return -1;
 
-    /* Only these boards' upper-case gP13 action has a qualified template.
-     * A generic GPIO output command is not known to be equivalent. */
-    if (!pcie_radio_board_fdt(dt) || fdt_node_check_compatible(dt, gpio, "apple,smc-gpio"))
+    /* Only the upper-case gP13 action has a qualified template. */
+    if (fdt_node_check_compatible(dt, gpio, "apple,smc-gpio"))
         return -1;
     u32 key = 0x67500000; /* gP00 */
 
@@ -234,7 +284,7 @@ static int pcie_fdt_enable_pwren(void *dt, int port)
     if (!smc)
         return -1;
 
-    int ret = smc_write_u32(smc, key, SMC_J713_RADIO_REG_ON_TEMPLATE | 1);
+    int ret = smc_write_u32(smc, key, SMC_RADIO_REG_ON_TEMPLATE | 1);
     smc_shutdown(smc);
     /* Firmware refusal is positive; do not count it as a prepared rail. */
     if (ret)
@@ -324,11 +374,6 @@ int pcie_handoff_fdt(void *dt)
     return prepared;
 }
 
-/* The qualified radio boards have only their radio endpoint enabled behind
- * this controller. No native PCIe device driver may adopt a partially prepared
- * rail/link/DART. ANS storage is independent. Never change another board's
- * topology here.
- */
 /* The ADT's local tunable format. */
 struct pcie_adt_tunable {
     u32 offset;
