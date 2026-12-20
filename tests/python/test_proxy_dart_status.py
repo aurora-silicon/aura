@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_dart_failures_are_protocol_errors(tmp_path):
     source = (ROOT / "src/proxy.c").read_text()
     cases = source[source.index("        case P_DART_INIT:"):
-                   source.index("        case P_HV_INIT:")]
+                   source.index("        case P_HV_INIT:")].split("\n#ifndef STAGE1", 1)[0]
     # proxy.h without its includes: the host libc provides the base types.
     header = "\n".join(line for line in (ROOT / "src/proxy.h").read_text().splitlines()
                        if not line.startswith("#include"))

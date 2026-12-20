@@ -15,7 +15,10 @@ enum ctxr_range {
 };
 
 /*
- * An armed range as [start, end), or false if it reads as empty, or can't be read here.
+ * An armed range as [start, end), or false if its bounds read as empty or invalid, cannot be read
+ * here, or (for CTXR_A to CTXR_D) its cluster control register ACC_CTXR_*_CTL_EL2 reads with no
+ * policy bits set below lock bits [63:62]. If reading ACC_CTXR_*_CTL_EL2 faults after valid bounds
+ * were read, the range fails safe as armed.
  * Kept out of line: inlined copies cost Stage 1 room it doesn't have.
  */
 __attribute__((noinline)) bool ctxr_range(enum ctxr_range range, u64 *start, u64 *end);

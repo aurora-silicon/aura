@@ -24,6 +24,8 @@
 #define PAGE_SIZE       get_page_size()
 #define CACHE_LINE_SIZE 64
 
+/* Keep the original boot-stage implementation outside the ESP image. */
+#ifndef ESP_STAGE2
 #define CACHE_RANGE_OP(func, op)                                                                   \
     void func(void *addr, size_t length)                                                           \
     {                                                                                              \
@@ -49,6 +51,69 @@ CACHE_RANGE_OP(dc_zva_range, "dc zva")
 CACHE_RANGE_OP(dc_cvac_range, "dc cvac")
 CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
 CACHE_RANGE_OP(dc_civac_range, "dc civac")
+#else
+#define CACHE_RANGE_OP(func, op)                                                                   \
+    void func(void *addr, size_t length)                                                           \
+    {                                                                                              \
+        if (!length)                                                                               \
+            return;                                                                                \
+        if (func == dc_civac_range && cpu_features->workaround_cyclone_cache) {                    \
+            reg_clr(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
+            sysop("isb");                                                                          \
+        }                                                                                          \
+        u64 start = (u64)addr;                                                                     \
+        u64 last =                                                                                 \
+            (start > UINT64_MAX - (u64)(length - 1)) ? UINT64_MAX : start + (u64)(length - 1);     \
+        u64 p = ALIGN_DOWN(start, (u64)CACHE_LINE_SIZE);                                           \
+        u64 last_line = ALIGN_DOWN(last, (u64)CACHE_LINE_SIZE);                                    \
+        for (;;) {                                                                                 \
+            cacheop(op, p);                                                                        \
+            if (p == last_line)                                                                    \
+                break;                                                                             \
+            p += CACHE_LINE_SIZE;                                                                  \
+        }                                                                                          \
+        if (func == dc_civac_range && cpu_features->workaround_cyclone_cache) {                    \
+            reg_set(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
+            sysop("isb");                                                                          \
+        }                                                                                          \
+    }
+
+CACHE_RANGE_OP(ic_ivau_range, "ic ivau")
+CACHE_RANGE_OP(dc_ivac_range, "dc ivac")
+CACHE_RANGE_OP(dc_cvac_range, "dc cvac")
+CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
+CACHE_RANGE_OP(dc_civac_range, "dc civac")
+
+/*
+ * DC ZVA zeroes a whole 64-byte line; never widen past [addr, addr + length).
+ * Only zero full 64-byte-aligned lines wholly contained within the range.
+ */
+void dc_zva_range(void *addr, size_t length)
+{
+    if (length < CACHE_LINE_SIZE)
+        return;
+
+    u64 start = (u64)addr;
+    u64 last = (start > UINT64_MAX - (u64)(length - 1)) ? UINT64_MAX : start + (u64)(length - 1);
+    u64 rem = start & ((u64)CACHE_LINE_SIZE - 1);
+    if (rem) {
+        u64 skip = (u64)CACHE_LINE_SIZE - rem;
+        if (start > UINT64_MAX - skip)
+            return;
+        start += skip;
+    }
+
+    if (start > last || last - start < (u64)CACHE_LINE_SIZE - 1)
+        return;
+
+    u64 last_line = ALIGN_DOWN(last - ((u64)CACHE_LINE_SIZE - 1), (u64)CACHE_LINE_SIZE);
+    for (u64 p = start;; p += CACHE_LINE_SIZE) {
+        cacheop("dc zva", p);
+        if (p == last_line)
+            break;
+    }
+}
+#endif
 
 extern u8 _stack_top[];
 

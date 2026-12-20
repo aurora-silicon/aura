@@ -17,11 +17,21 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#ifndef NO_DISPLAY
+#include "dcp/atc_phy.h"
+#endif
 #include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
+#ifndef NO_DISPLAY
+
+#ifdef ESP_STAGE2
+#define DISPLAY_STATUS_DELAY         20
+#define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 500 : 100)
+#else
 #define DISPLAY_STATUS_DELAY         100
 #define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 100 : 20)
+#endif
 
 #define COMPARE(a, b)                                                                              \
     if ((a) > (b)) {                                                                               \
@@ -453,7 +463,16 @@ static void display_note_scanout(void)
 
 const char *display_scanout_dcp(void)
 {
-    return display_scanout;
+    if (display_scanout)
+        return display_scanout;
+
+    const char *alias = NULL;
+    if (display_inherited_live_rtkit_state(&alias) && alias) {
+        const display_config_t *conf = display_get_config();
+        if (conf && !strcmp(alias, conf->dcp_alias))
+            return conf->dcp;
+    }
+    return NULL;
 }
 
 /*
@@ -975,17 +994,17 @@ int display_configure(const char *config)
     return 1;
 }
 
-static int display_init_t8152_hdmi(void)
+static int display_init_t8152_hdmi(const display_config_t *cfg)
 {
-    printf("display: trying HDMI (dptx-phy)\n");
-    t8152_config = &display_config_j873_hdmi;
+    printf("display: trying HDMI (dptx-phy via %s)\n", cfg->dcp);
+    t8152_config = cfg;
 
     int ret = display_configure(NULL);
 
     if (ret <= 0) {
         printf("display: HDMI initialization failed\n");
-        if (dcp)
-            display_shutdown(DCP_QUIESCED);
+        if (dcp && display_shutdown(DCP_QUIESCED) < 0)
+            return -1;
         dcp = NULL;
         iboot = NULL;
         t8152_config = &display_config_m1;
@@ -1158,12 +1177,13 @@ static int display_init_t8152(void)
     return 0;
 #endif
 
-    /* This read-only probe checks J873g's ADT, ACE3 connection, lane mode and
-     * routing before any PHY writes. Other ports and USB4 docks stay untouched. */
-    dptx_phy_t *phy = dptx_phy_init("/arm-io/atc-phy3", 0);
+    /* Probe J873g's rear USB-C ports (ATC3, ATC1, ATC0) before any PHY writes.
+     * USB4/Thunderbolt docks stay untouched. */
+    const char *usbc_port = atc_phy_find_port();
+    dptx_phy_t *phy = usbc_port ? dptx_phy_init(usbc_port, 0) : NULL;
     if (!phy) {
         printf("display: No supported USB-C display connected\n");
-        return display_init_t8152_hdmi();
+        return display_init_t8152_hdmi(&display_config_j873_hdmi);
     }
 
     if (display_start_dcp() < 0) {
@@ -1183,8 +1203,8 @@ static int display_init_t8152(void)
     if (dcp_connect_dptx(dcp) || dcp_dptx_hpd(dcp->dptx_ep, 0, true))
         goto fail;
 
-    /* Service firmware continuously while the qualified direct-DP route
-     * trains. Host round trips and idle delays interrupt this exchange. */
+    /* Service firmware continuously while the USB-C DP route trains. Host round
+     * trips and idle delays interrupt this exchange. */
     if (display_service_dcp(8000000) < 0)
         goto fail;
     int timing_cnt = 0, color_cnt = 0;
@@ -1193,9 +1213,7 @@ static int display_init_t8152(void)
     if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
         goto fail;
 
-    /* Start with the mode qualified for this route. Subsequent modesets use
-     * the common display path and retain the normal framebuffer console. */
-    if (display_configure("1280x720@60") > 0) {
+    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0) {
         printf("display: trying HDMI as second display (DCPEXT0)\n");
         if (display_configure_second("max") <= 0)
             printf("display: no second display\n");
@@ -1203,16 +1221,18 @@ static int display_init_t8152(void)
     }
 
 fail:
-    printf("display: USB-C initialization failed\n");
+    printf("display: USB-C initialization failed, trying HDMI\n");
     if (dcp->dptx_ep)
         dcp_dptx_disconnect(dcp->dptx_ep, 0);
-    /* Stop a failed route, but leave successful scanout running when the
-     * normal next-stage shutdown quiesces DCP. */
+    /* Stop the failed USB-C route on /arm-io/dcp before releasing the PHY and
+     * falling back to built-in HDMI on /arm-io/dcpext0. If any endpoint stays
+     * live, retain dcp and phy so display_live_endpoints() still reports it. */
+    if (display_shutdown(DCP_QUIESCED) < 0)
+        return -1;
     dcp->phy = NULL;
-    display_shutdown(DCP_QUIESCED);
     dptx_phy_shutdown(phy);
     dcp = NULL;
-    return -1;
+    return display_init_t8152_hdmi(&display_config_j873_hdmi_ext);
 }
 
 /*
@@ -1399,22 +1419,21 @@ int display_init(void)
 }
 
 /*
- * Hand one T8152 display controller over as iBoot would: display powered off, AFK endpoints
- * stopped, RTKit running. The next owner, an aura stage or Linux, starts its own session on the
- * running core. A session handed on live fails there: the firmware asks the new owner for a
- * buffer it never mapped and crashes before any endpoint can be stopped (aura#419). A stage
- * that only adopted the display has nothing to hand over here (iboot is NULL); the stage that
- * started the session ran this at its own boundary.
+ * Hand one T8152 display controller over with its AFK endpoints stopped and RTKit running, while
+ * leaving the display pipe lit so U-Boot and GRUB keep showing the framebuffer. The next owner,
+ * an aura stage or Linux, starts its own session on the running core; Linux powers the pipe off
+ * before attaching its scanout DART (aurora-silicon/linux#6685). A session handed on with live
+ * endpoints fails there: the firmware asks the new owner for a buffer it never mapped and crashes
+ * before any endpoint can be stopped (aura#419). A stage that only adopted the display has
+ * nothing to hand over here (iboot is NULL); the stage that started the session ran this at its
+ * own boundary.
  */
 static int display_handoff_one_t8152(const char *what)
 {
     if (!iboot)
         return 0;
-    /* The next owner starts a new iBoot session, which drops the surface: a pipe still
-     * running then fetches from a null base and the DCP takes an NMI. Power it off first. */
-    if (dcp_ib_set_power(iboot, false) < 0)
-        printf("display: failed to power off the %s display for the hand-off\n", what);
-    /* An endpoint that does not stop stays registered and is reported as live. */
+    /* Keep the display lit across U-Boot/GRUB while stopping the iBoot and AFK endpoints.
+     * An endpoint that does not stop stays registered and is reported as live. */
     dcp_ib_shutdown(iboot);
     iboot = NULL;
     printf("display: stopping the %s DCP's endpoints, RTKit stays on\n", what);
@@ -1583,6 +1602,8 @@ int display_shutdown(dcp_shutdown_mode mode)
 {
     if (chip_id == T8152 && mode == DCP_HANDOFF)
         return display_handoff_t8152();
+    if (chip_id == T8152 && mode == DCP_QUIESCED)
+        return display_handoff_one_t8152("failed");
 
     /* Linux owns the live J700/J713 controllers, and T8152's outside DCP_HANDOFF. Keep the
      * inherited ASC session and scanout intact at both the Stage 1 and Linux boundaries. */
@@ -1629,3 +1650,140 @@ int display_shutdown(dcp_shutdown_mode mode)
      * keeps them on purpose. */
     return dcp_left_running() && !dcp_handed_on_live() ? -1 : 0;
 }
+
+#else /* NO_DISPLAY */
+
+bool display_is_external = false;
+struct boot_video display_second_video;
+
+bool display_inherited_live_heap(u64 *start)
+{
+    int chosen = adt_path_offset(adt, "/chosen");
+    u64 base;
+    if (chosen < 0 || ADT_GETPROP(adt, chosen, DISPLAY_LIVE_ADT_PROP, &base) != sizeof(base))
+        return false;
+    if (start)
+        *start = base;
+    return true;
+}
+
+int display_init(void)
+{
+    int node = adt_path_offset(adt, "/arm-io/disp0");
+    if (node < 0)
+        node = adt_path_offset(adt, "/arm-io/dispext4");
+
+    display_is_external = node >= 0 && adt_getprop(adt, node, "external", NULL) != NULL;
+
+    printf("display: NO_DISPLAY, keeping firmware framebuffer (%ldx%ld)\n",
+           cur_boot_args.video.width, cur_boot_args.video.height);
+    return 0;
+}
+
+int display_start_dcp(void)
+{
+    printf("display: NO_DISPLAY!\n");
+    return 0;
+}
+
+int display_configure(const char *config)
+{
+    UNUSED(config);
+    printf("display: skip configuration (NO_DISPLAY)\n");
+    return 0;
+}
+
+int display_configure_second(const char *config)
+{
+    UNUSED(config);
+    return 0;
+}
+
+bool display_second_attempted(void)
+{
+    return false;
+}
+
+int display_dcp_handoff_state(void)
+{
+    return -1;
+}
+
+u32 display_live_endpoints(const char *adt_path)
+{
+    UNUSED(adt_path);
+    return 0;
+}
+
+bool display_set_afk_live(const char *val)
+{
+    UNUSED(val);
+    return true;
+}
+
+char *display_afk_var(void)
+{
+    return NULL;
+}
+
+int display_shutdown(dcp_shutdown_mode mode)
+{
+    UNUSED(mode);
+    return 0;
+}
+
+const display_config_t *display_get_config(void)
+{
+    return NULL;
+}
+
+const char *display_scanout_dcp(void)
+{
+    return NULL;
+}
+
+bool display_dart_tables_inherited(void)
+{
+    return false;
+}
+
+bool display_needs_live_receiver(void)
+{
+    return display_inherited_live_heap(NULL);
+}
+
+int display_prepare_live_handoff(void)
+{
+    return 0;
+}
+
+bool display_handed_on_live(void)
+{
+    return false;
+}
+
+int display_live_rtkit_record(struct display_live_rtkit_record *rec)
+{
+    UNUSED(rec);
+    return -1;
+}
+
+const struct rtkit_live_state *display_local_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+const struct rtkit_live_state *display_inherited_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+const struct rtkit_live_state *display_live_rtkit_state(const char **alias)
+{
+    UNUSED(alias);
+    return NULL;
+}
+
+#endif /* NO_DISPLAY */

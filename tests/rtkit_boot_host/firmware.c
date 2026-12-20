@@ -27,6 +27,7 @@ u32 chip_id = 0x6050;
 #define EPMAP_DONE    BIT(51)
 #define PWR_ON        0x20
 #define PWR_QUIESCED  0x10
+#define PWR_IDLE      0x201
 #define EP_OSLOG      8
 #define EP_CRASHLOG   1
 #define BUFFER_REQ    1
@@ -91,7 +92,15 @@ static void fw_receive(const struct asc_message *m)
 
     switch (MSG_TYPE(m->msg0)) {
         case IOP_PWR:
-            if ((m->msg0 & 0xffff) == 0x220)
+            if ((m->msg0 & 0xffff) == PWR_IDLE) {
+                fw.idle_asks++;
+                if (fw.mode & FW_IDLE_LATE)
+                    fw.idle_ack_at = now_us + 3000000;
+                else if (!(fw.mode & FW_IDLE_NEVER)) {
+                    fw.idle_acked = true;
+                    fw_post(0, TYPE(IOP_PWR_ACK) | PWR_IDLE);
+                }
+            } else if ((m->msg0 & 0xffff) == 0x220)
                 fw_post(0, TYPE(HELLO) | (12UL << 16) | 11);
             else
                 fw_post(0, TYPE(IOP_PWR_ACK) | (m->msg0 & 0xffff));
@@ -121,6 +130,8 @@ static void fw_receive(const struct asc_message *m)
         }
         case AP_PWR: {
             u32 state = m->msg0 & 0xffff;
+            if (state == PWR_IDLE && (fw.mode & FW_AP_IDLE_NEVER))
+                break;
             if (state == PWR_ON && (fw.mode & FW_OSLOG_COUNTER)) {
                 /* One cumulative channel-zero log counter, as a DCP sends after its start. */
                 fw.oslog_counter_msg = (2UL << 56) | 0x1234;
@@ -153,6 +164,11 @@ bool asc_recv(asc_dev_t *asc, struct asc_message *msg)
 {
     (void)asc;
     tick();
+    if (fw.idle_ack_at && now_us >= fw.idle_ack_at) {
+        fw.idle_ack_at = 0;
+        fw.idle_acked = true;
+        fw_post(0, TYPE(IOP_PWR_ACK) | PWR_IDLE);
+    }
     if (q_head == q_tail)
         return false;
     *msg = queue[q_head++ % 64];
@@ -171,6 +187,9 @@ bool asc_recv_timeout(asc_dev_t *asc, struct asc_message *msg, u32 delay_usec)
 bool asc_send(asc_dev_t *asc, const struct asc_message *msg)
 {
     (void)asc;
+    if ((fw.mode & FW_IDLE_SEND_FULL) && msg->msg1 == 0 && MSG_TYPE(msg->msg0) == IOP_PWR &&
+        (msg->msg0 & 0xffff) == PWR_IDLE)
+        return false;
     fw_receive(msg);
     return true;
 }
@@ -207,7 +226,7 @@ bool asc_cpu_running(asc_dev_t *asc)
 bool asc_cpu_idle(asc_dev_t *asc)
 {
     (void)asc;
-    return false;
+    return fw.idle_acked && !(fw.mode & FW_IDLE_CPU_BUSY);
 }
 void asc_i2a_enable(asc_dev_t *asc, bool on)
 {

@@ -19,10 +19,21 @@ import subprocess
 
 def test_t8132_usb3_calibration_follows_the_adt_bundle(tmp_path):
     repo = Path(__file__).resolve().parents[2]
+    fuses_h = "\n".join(
+        line for line in (repo / "src/atc_fuses.h").read_text().splitlines()
+        if not line.startswith("#include")
+    )
+    fuses_c = "\n".join(
+        line for line in (repo / "src/atc_fuses_t8103.c").read_text().splitlines()
+        if not line.startswith("#include")
+    )
     source = (repo / "src/kboot_atc.c").read_text()
     # Everything dt_copy_atc_tunables() is built from, as it stands in the tree.
-    production = source[source.index("#define MAX_ATC_DEVS"):
-                        source.index("/* T6040 uses separate register resources")]
+    production = (
+        fuses_h + "\n" + fuses_c + "\n"
+        + source[source.index("#define MAX_ATC_DEVS"):
+                 source.index("/* T6040 uses separate register resources")]
+    )
     fixture = json.loads((repo / "tests/data/j773g-atc-usb3.json").read_text())
     assert len(fixture["ports"]) == 4
 

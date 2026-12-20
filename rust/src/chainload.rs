@@ -428,3 +428,187 @@ pub unsafe extern "C" fn rust_free_image(image: *mut c_void, size: c_size_t) {
         drop(unsafe { Box::from_raw(slice) });
     }
 }
+
+#[cfg(feature = "esp_log")]
+const ESP_LOG_PATH: &str = "headless/aura.log";
+#[cfg(feature = "esp_log")]
+const ESP_LOG_MAX_BYTES: usize = 64 * 1024;
+
+#[cfg(feature = "esp_log")]
+fn write_extents_padded(
+    dev: &mut impl crate::trial::Blocks,
+    base_lba: u64,
+    part_sectors: u64,
+    extents: &[(u64, u64)],
+    data: &[u8],
+) -> Result<(), ()> {
+    use crate::nvme::SECTOR_SIZE;
+    if extents.is_empty() {
+        return Err(());
+    }
+    let mut total_blocks: usize = 0;
+    for &(off, size) in extents {
+        if off % SECTOR_SIZE as u64 != 0 || size < SECTOR_SIZE as u64 {
+            return Err(());
+        }
+        let start_rel = off / SECTOR_SIZE as u64;
+        let blocks = size / SECTOR_SIZE as u64;
+        if start_rel
+            .checked_add(blocks)
+            .is_none_or(|end| end > part_sectors)
+        {
+            return Err(());
+        }
+        total_blocks = total_blocks.saturating_add(blocks as usize);
+    }
+    let max_blocks = (ESP_LOG_MAX_BYTES / SECTOR_SIZE).min(total_blocks);
+    if max_blocks == 0 {
+        return Err(());
+    }
+    let max_bytes = max_blocks * SECTOR_SIZE;
+    let payload = if data.len() > max_bytes {
+        &data[data.len() - max_bytes..]
+    } else {
+        data
+    };
+
+    let mut written = 0usize;
+    let mut emitted_blocks = 0usize;
+    let mut buf = crate::nvme::alloc_sector_buf();
+    'outer: for &(off, size) in extents {
+        let start_lba = base_lba.checked_add(off / SECTOR_SIZE as u64).ok_or(())?;
+        let blocks = size / SECTOR_SIZE as u64;
+        for blk in 0..blocks {
+            if emitted_blocks >= max_blocks {
+                break 'outer;
+            }
+            buf.0.fill(0);
+            if written < payload.len() {
+                let n = (payload.len() - written).min(SECTOR_SIZE);
+                buf.0[..n].copy_from_slice(&payload[written..written + n]);
+                written += n;
+            }
+            if !dev.write(start_lba + blk, &buf) {
+                return Err(());
+            }
+            emitted_blocks += 1;
+        }
+    }
+    if !dev.flush() {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Best-effort pre-handoff console checkpoint to an existing preallocated `headless/aura.log` on the
+/// ESP `raw_uuid` while NVMe is running. Silent no-op (`-1`) if the file is absent.
+#[cfg(feature = "esp_log")]
+#[no_mangle]
+pub unsafe extern "C" fn rust_dump_esp_log(
+    raw_uuid: *const c_char,
+    data: *const u8,
+    len: c_size_t,
+) -> c_int {
+    if raw_uuid.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    let Some(uuid) = (unsafe { CStr::from_ptr(raw_uuid).to_str() })
+        .ok()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return -1;
+    };
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    let Ok((fs, offset, sectors)) = open_esp(uuid) else {
+        return -1;
+    };
+    let Ok(mut file) = fs.root_dir().open_file(ESP_LOG_PATH) else {
+        return -1;
+    };
+    let mut extents = alloc::vec::Vec::new();
+    for ext in file.extents() {
+        let Ok(ext) = ext else {
+            return -1;
+        };
+        if ext.size > 0 {
+            extents.push((ext.offset, ext.size as u64));
+        }
+    }
+    drop(file);
+    drop(fs);
+    if write_extents_padded(&mut crate::trial::Nvme(1), offset, sectors, &extents, slice).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+#[cfg(all(test, feature = "esp_log"))]
+mod esp_log_tests {
+    use super::*;
+    use crate::nvme::{SectorBuffer, SECTOR_SIZE};
+    use crate::trial::Blocks;
+
+    struct MemDisk {
+        sectors: Vec<[u8; SECTOR_SIZE]>,
+        fail_write: bool,
+    }
+
+    impl MemDisk {
+        fn new(n: usize) -> Self {
+            Self {
+                sectors: vec![[0xaa; SECTOR_SIZE]; n],
+                fail_write: false,
+            }
+        }
+    }
+
+    impl Blocks for MemDisk {
+        fn read(&mut self, lba: u64, buf: &mut SectorBuffer) -> bool {
+            if let Some(s) = self.sectors.get(lba as usize) {
+                buf.0.copy_from_slice(s);
+                true
+            } else {
+                false
+            }
+        }
+        fn write(&mut self, lba: u64, buf: &SectorBuffer) -> bool {
+            if self.fail_write || lba as usize >= self.sectors.len() {
+                return false;
+            }
+            self.sectors[lba as usize].copy_from_slice(&buf.0);
+            true
+        }
+        fn flush(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn write_extents_zero_pads_and_keeps_tail_when_oversized() {
+        let mut disk = MemDisk::new(8);
+        let exts = [(SECTOR_SIZE as u64, (2 * SECTOR_SIZE) as u64)];
+        let msg = b"boot-log: ok\n";
+        assert!(write_extents_padded(&mut disk, 2, 6, &exts, msg).is_ok());
+        // LBA = 2 + 1 = 3 and 4
+        assert!(disk.sectors[3].starts_with(msg));
+        assert!(disk.sectors[3][msg.len()..].iter().all(|&b| b == 0));
+        assert!(disk.sectors[4].iter().all(|&b| b == 0));
+        assert!(disk.sectors[2].iter().all(|&b| b == 0xaa));
+
+        // Oversized input keeps the trailing bytes that fit in 2 sectors.
+        let mut big = vec![b'A'; 3 * SECTOR_SIZE];
+        big[2 * SECTOR_SIZE..].fill(b'Z');
+        assert!(write_extents_padded(&mut disk, 2, 6, &exts, &big).is_ok());
+        assert!(disk.sectors[3].iter().all(|&b| b == b'A'));
+        assert!(disk.sectors[4].iter().all(|&b| b == b'Z'));
+    }
+
+    #[test]
+    fn write_extents_rejects_unaligned_or_out_of_bounds() {
+        let mut disk = MemDisk::new(8);
+        assert!(write_extents_padded(&mut disk, 2, 6, &[], b"hi").is_err());
+        assert!(write_extents_padded(&mut disk, 2, 6, &[(512, 4096)], b"hi").is_err());
+        assert!(write_extents_padded(&mut disk, 2, 2, &[(4096, 8192)], b"hi").is_err());
+    }
+}

@@ -80,15 +80,44 @@ void get_device_info(void)
 
 #ifdef ESP_STAGE2
     /*
-     * A production ESP Stage 2 boot must publish the layout so Linux can
-     * hibernate, without a test payload line. hib=0 in the payload turns it
-     * off. The layout is still refused later if this chip or this placement
-     * cannot have it. Stage 1 keeps its policy: no layout unless asked.
+     * A production ESP Stage 2 boot publishes the layout by default on chips
+     * where default-on hibernation is enabled (currently T6040 and T8142), and
+     * on T8103 when the target device tree declares hibernation support
+     * (apple,wd1-hibernation-backstop on an enabled watchdog node), so Linux
+     * can hibernate without a test payload line; hib=0 in the payload always
+     * turns it off. Opt-in chips (such as T6041) require hib=1 in the payload.
+     * The layout is still refused later if this chip or this placement cannot
+     * have it. Stage 1 keeps its policy: no layout unless asked.
      */
-    kboot_request_hibernate_layout(true);
+    kboot_request_hibernate_layout_default();
 #endif
 
     printf("\n");
+}
+
+static void watchdog_init(void)
+{
+    wdt_disable();
+    if (aura_trial_enabled() && wdt_arm_trial())
+        printf("WDT: could not arm the trial watchdog\n");
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    else if (!aura_trial_enabled() && wdt_arm_boot())
+        printf("WDT: could not arm the boot watchdog\n");
+    else if (!aura_trial_enabled())
+        printf("WDT: boot watchdog armed (%u s)\n", WDT_BOOT_SECONDS);
+#elif defined(CHAINLOADING) && !defined(BRINGUP)
+    /*
+     * Stage 2 on a plain boot takes Stage 1's boot watchdog over with a fresh period: a stop
+     * anywhere before the hand-off (storage that never answers, a display or payload step that
+     * never returns) would otherwise wait for the power button. The hand-off disarms it again
+     * (U-Boot and GRUB menus may wait for a person; U-Boot runs its own watchdog), and so does
+     * the first host request. A debug boot has someone at the Mac.
+     */
+    else if (!aura_trial_enabled() && !aura_debug_enabled() && wdt_arm_boot())
+        printf("WDT: could not arm the boot watchdog\n");
+    else if (!aura_trial_enabled() && !aura_debug_enabled())
+        printf("WDT: boot watchdog armed until the hand-off (%u s)\n", WDT_BOOT_SECONDS);
+#endif
 }
 
 /* Stage 1 runs at most one proxy window per boot: from its config or an aura-proxy request. */
@@ -338,7 +367,9 @@ void run_actions(void)
 static void j873g_debugport_check(void)
 {
     debugport_check();
+#ifndef STAGE1
     j873_usb_wake_hpms();
+#endif
 }
 
 static void j873g_run_proxy(void)
@@ -347,7 +378,7 @@ static void j873g_run_proxy(void)
      * may be initialized here; secondary CPUs remain parked for the proxy. */
     printf("T8152: bring-up with native SMP (board 0x%x)\n", board_id);
     mmu_init();
-    wdt_disable();
+    watchdog_init();
     if (smp_init() < 0)
         panic("Unsupported T8152 CPU topology\n");
     /* Its SPMI port controllers need time in S0 before j873g_debugport_check() reads them. */
@@ -362,11 +393,13 @@ static void j873g_run_proxy(void)
     fb_display_logo();
     fb_set_active(true);
 #endif
+#ifndef STAGE1
     /* What the T8152 Linux device trees expect the loader to have done. */
     j873_usb_prep();
     j873_n1_power();
     j873_sdreader_power();
     j873_pcie_prep();
+#endif
     printf("Initialization complete.\n");
 
     /*
@@ -412,8 +445,10 @@ void aura_main(void)
     }
 
 #ifndef BRINGUP
+#ifndef STAGE1
     if (supports_gxf())
         gxf_init();
+#endif
     /*
      * This runs before the trial watchdog is armed, so a failure here resets the Mac with no
      * trial fallback. No MCC driver fails on what the ADT says: an unknown revision, an ADT that
@@ -426,30 +461,11 @@ void aura_main(void)
     if (mcc_init() < 0)
         panic("MCC initialization failed\n");
     mmu_init();
-    aic_init();
+    if (aic_init())
+        sysop("msr daifclr, 2"); // IRQ, masked since exception_initialize()
     smp_init();
 #endif
-    wdt_disable();
-    if (aura_trial_enabled() && wdt_arm_trial())
-        printf("WDT: could not arm the trial watchdog\n");
-#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
-    else if (!aura_trial_enabled() && wdt_arm_boot())
-        printf("WDT: could not arm the boot watchdog\n");
-    else if (!aura_trial_enabled())
-        printf("WDT: boot watchdog armed (%u s)\n", WDT_BOOT_SECONDS);
-#elif defined(CHAINLOADING) && !defined(BRINGUP)
-    /*
-     * Stage 2 on a plain boot takes Stage 1's boot watchdog over with a fresh period: a stop
-     * anywhere before the hand-off (storage that never answers, a display or payload step that
-     * never returns) would otherwise wait for the power button. The hand-off disarms it again
-     * (U-Boot and GRUB menus may wait for a person; U-Boot runs its own watchdog), and so does
-     * the first host request. A debug boot has someone at the Mac.
-     */
-    else if (!aura_trial_enabled() && !aura_debug_enabled() && wdt_arm_boot())
-        printf("WDT: could not arm the boot watchdog\n");
-    else if (!aura_trial_enabled() && !aura_debug_enabled())
-        printf("WDT: boot watchdog armed until the hand-off (%u s)\n", WDT_BOOT_SECONDS);
-#endif
+    watchdog_init();
 #ifndef BRINGUP
     if (pmgr_init() && chip_id == T8140)
         panic("T8140 PMGR initialization failed\n");
@@ -474,7 +490,9 @@ void aura_main(void)
 #endif
 #endif
 
+#ifndef STAGE1
     cpufreq_fixup();
+#endif
 #endif
 
 #if defined(CHAINLOADING) && !defined(ESP_STAGE2)
@@ -519,12 +537,14 @@ next_stage:
 #ifndef BRINGUP
     if (chip_id != T8152) {
         usb_iodev_shutdown();
+#ifndef STAGE1
         /*
          * A controller that could not be stopped keeps its buffers: boot on with
          * them reserved, so the kernel never hands out memory it may still write.
          */
         if (kboot_reserve_usb_dma())
             printf("USB: retained DMA not fully reserved; booting on\n");
+#endif
         /* Its firmware may still use memory the next stage will reuse. */
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
             fb_set_active(true);

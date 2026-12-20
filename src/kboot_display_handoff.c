@@ -2330,12 +2330,26 @@ static int dcp6_alias_path(void *dt, const char *name, char *path, size_t len)
 }
 
 /*
+ * The live ADT of a panel-less M4 Pro (J773s) has no /arm-io/dcp and no /arm-io/disp0 at all,
+ * unlike the restore image's: only the external processors, loaded and running.
+ */
+static bool t6041_dcpext_only(void)
+{
+    return (dcp6.soc == &dcp_soc_t6041 || dcp6.soc == &dcp_soc_t6041_max) &&
+           adt_path_offset(adt, "/arm-io/dcp") < 0 && adt_path_offset(adt, "/arm-io/disp0") < 0 &&
+           (adt_path_offset(adt, "/arm-io/dcpext0/iop-dcpext0-nub") >= 0 ||
+            adt_path_offset(adt, "/arm-io/dcpext1/iop-dcpext1-nub") >= 0);
+}
+
+/*
  * A chip_gate SoC has no board list: a board is eligible when its ADT describes the display block
  * the handoff reads (the DCP, its firmware nub and the display pipe). Every address, segment,
  * stream and power state is then read from the ADT and checked by dcp6_check_hw() and the rest.
  */
 static bool dcp6_adt_describes(void)
 {
+    if (t6041_dcpext_only())
+        return true;
     return adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
            adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub") >= 0 &&
            adt_path_offset(adt, "/arm-io/disp0") >= 0;
@@ -3469,6 +3483,8 @@ static const struct t6041_ext t6041_exts[] = {
 static bool t6041_headless(void *dt)
 {
     (void)dt;
+    if (t6041_dcpext_only())
+        return true;
     int disp = adt_path_offset(adt, "/arm-io/disp0");
     return (dcp6.soc == &dcp_soc_t6041 || dcp6.soc == &dcp_soc_t6041_max) && disp >= 0 &&
            adt_getprop(adt, disp, "external", NULL);
@@ -3752,7 +3768,7 @@ DCPEXT_ENTRY static int dcp6_headless_display_fb(void *dt, const char *compat, b
     int dart = fdt_node_offset_by_phandle(dt, fdt32_ld(iommu));
     if (dart < 0 || fdt_node_check_compatible(dt, dart, "apple,t8110-dart") ||
         dcp6_status_disabled(dt, dart, "display subsystem DART") ||
-        (enable && fdt_setprop_string(dt, dart, "status", "okay")))
+        (enable && !t6041_dcpext_only() && fdt_setprop_string(dt, dart, "status", "okay")))
         return -1;
     if (!enable && fdt_stringlist_search(dt, display, "memory-region-names", "framebuffer") >= 0)
         return 0;
@@ -3826,9 +3842,10 @@ DCPEXT_ENTRY static void t6041_ext_handoffs(void *dt)
                                                        "stay disabled");
         free(scratch);
     } else if (!dcp6_commit(dt, scratch)) {
-        dlog("%s\n", panel_handoff ? "no panel: display subsystem framebuffer added"
-                                   : "display subsystem and its DART enabled for the external "
-                                     "processors");
+        dlog("%s\n", panel_handoff         ? "no panel: display subsystem framebuffer added"
+                     : t6041_dcpext_only() ? "display subsystem enabled for the external processors"
+                                           : "display subsystem and its DART enabled for the "
+                                             "external processors");
     }
 }
 
@@ -5334,10 +5351,15 @@ static const struct {
     {V27_0, "64863924-B56B-3E32-87FE-038677F52709", true},
     /* K116s (16" M5 Pro, OLED), 26B8125 */
     {V27_2, "3D6C8857-E6F1-3D2E-9DFF-587028AE0C6E", true},
+    /* The same boards on 27.2.1 (26B8132), computed from that restore image */
+    {V27_2, "F8CA9020-69FB-3D3B-89CA-FBE1DF7B0753", true},
     /* J775c (Mac Studio M5 Max) on 27.2 (26B123): its own DCP image, measured on that
      * machine; the image id is not shared across T6050 boards, so the rows pair with the
      * image the ADT reports below. The J775D's (M5 Ultra) dcpext engines run it too */
     {V27_2, "C51FB0C8-C45D-39B0-85BC-520E600FC950", true},
+    /* 27.2.1 (26B131), which the T6050 boards of the 27.2 restore image also run: its image id,
+     * computed from that restore image */
+    {V27_2, "F7A23EEA-1630-3E78-BD25-D1EF87595FD5", true},
 #ifdef ESP_STAGE2
     /* J714c (14" M5 Max) on 27.3 beta 1 (26C5035, mBoot-20457.60.65.0.1) */
     {V27_3B, "58CB3FFC-B2BA-352E-B20B-71A91B15FA9F", true, &t6050_fw_27_3},
@@ -6168,23 +6190,53 @@ static T6050_TEXT int t6050_publish(void *dt)
  * dcpext1): the PHY with its power domains, the crossbar if the engine names one, and the GPIO
  * controllers of the converter's hotplug input and power enables.
  * The walk finds the first of them still disabled, or with `all` checks the whole route.
+ * `fixed` walks only the fixed route of a hybrid engine (J714s dcpext0: the HDMI port beside
+ * typec-routes), whose PHY and crossbar output come first, named dp-phy and dp-xbar.
  */
 enum { T6050_ROUTE_DONE = DCP_TYPEC_ROUTE_DONE, T6050_ROUTE_BAD = DCP_TYPEC_ROUTE_BAD };
 
-static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
+/*
+ * The first entry of `prop`, if `names` starts with `name` and the entry holds its provider's
+ * `cells` arguments; with neither property, done
+ */
+static T6050_TEXT int t6050_route_first(void *dt, int node, const char *prop, const char *names,
+                                        const char *name, const char *cells, bool all)
+{
+    int vlen, nlen;
+    const fdt32_t *v = fdt_getprop(dt, node, prop, &vlen);
+    const char *n = fdt_getprop(dt, node, names, &nlen);
+
+    if (!v && !n)
+        return T6050_ROUTE_DONE;
+    /* One without the other, named otherwise or cut short: no target, which the walk refuses */
+    int target = -1;
+    if (v && n && vlen >= 4 && strnlen(n, nlen) < (size_t)nlen && !strcmp(n, name)) {
+        target = fdt_node_offset_by_phandle(dt, fdt32_ld(v));
+        int clen;
+        const fdt32_t *c = target < 0 ? NULL : fdt_getprop(dt, target, cells, &clen);
+        if (!c || clen != 4 || fdt32_ld(c) > (u32)(vlen / 4 - 1))
+            target = -1;
+    }
+    return dcp_typec_route_node(dt, target, 0, all);
+}
+
+static T6050_TEXT int t6050_route_next(void *dt, int node, bool all, bool fixed)
 {
     static const char *const gpios[] = {"hdmi-hpd-gpios", "hdmi-pwren-gpios",
                                         "dp2hdmi-pwren-gpios"};
-    int len, r = T6050_ROUTE_DONE, ep = fdt_subnode_offset(dt, node, "typec-routes");
+    int len, r = T6050_ROUTE_DONE, ep = fixed ? -1 : fdt_subnode_offset(dt, node, "typec-routes");
     const fdt32_t *phys = fdt_getprop(dt, node, "phys", &len);
 
     if (!phys)
         return T6050_ROUTE_DONE;
-    r = dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
+    r = fixed ? t6050_route_first(dt, node, "phys", "phy-names", "dp-phy", "#phy-cells", all)
+              : dcp_typec_route_refs(dt, node, "phys", "#phy-cells", 0, all);
     for (size_t i = 0; ep < 0 && r == T6050_ROUTE_DONE && i < ARRAY_SIZE(gpios); i++)
         r = dcp_typec_route_refs(dt, node, gpios[i], "#gpio-cells", 0, all);
     if (r == T6050_ROUTE_DONE)
-        r = dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
+        r = fixed ? t6050_route_first(dt, node, "mux-controls", "mux-control-names", "dp-xbar",
+                                      "#mux-control-cells", all)
+                  : dcp_typec_route_refs(dt, node, "mux-controls", "#mux-control-cells", 0, all);
     if (ep < 0 || r != T6050_ROUTE_DONE)
         return r;
     for (int i = 0; r == T6050_ROUTE_DONE && i < len / 4; i++) {
@@ -6226,16 +6278,16 @@ static T6050_TEXT int t6050_route_next(void *dt, int node, bool all)
  * described are left disabled. Each step enables one disabled node, so the tree's node count
  * bounds the walk.
  */
-static T6050_TEXT int t6050_route(void *dt, const char *path, int n)
+static T6050_TEXT int t6050_route(void *dt, const char *path, int n, bool fixed)
 {
-    int count = 0, nodes = 0, r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), true);
+    int count = 0, nodes = 0, r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), true, fixed);
     if (r == T6050_ROUTE_BAD) {
         dlog("dcpext%d: its route is not fully described: handed off without it\n", n);
         return 0;
     }
     for (int o = fdt_next_node(dt, -1, NULL); o >= 0; o = fdt_next_node(dt, o, NULL))
         nodes++;
-    while ((r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), false)) >= 0 &&
+    while ((r = t6050_route_next(dt, kboot_fdt_path_exact(dt, path), false, fixed)) >= 0 &&
            count < nodes) {
         if (fdt_setprop_string(dt, r, "status", "okay"))
             return -1;
@@ -6390,11 +6442,17 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     int routes = kboot_dcp_typec_routes(dt, path[0], a);
     if (routes < 0)
         return -1;
-    /* The HDMI port's fixed route (its converter's hotplug input, no typec-routes) */
+    /*
+     * The HDMI port's fixed route (its converter's hotplug input). An engine with typec-routes
+     * too (J714s dcpext0) gets its fixed route on its own: its Type-C routes, which the tree may
+     * describe and enable itself or leave to an atc-handoff group, do not hold it back.
+     */
     int self = kboot_fdt_path_exact(dt, path[0]);
-    bool fixed = fdt_getprop(dt, self, "hdmi-hpd-gpios", NULL) &&
-                 fdt_subnode_offset(dt, self, "typec-routes") < 0;
-    if ((t6050.headless || routes || fixed) && t6050_route(dt, path[0], n))
+    bool hdmi = fdt_getprop(dt, self, "hdmi-hpd-gpios", NULL);
+    bool typec = fdt_subnode_offset(dt, self, "typec-routes") >= 0;
+    if ((t6050.headless || routes || (hdmi && !typec)) && t6050_route(dt, path[0], n, false))
+        return -1;
+    if (hdmi && typec && t6050_route(dt, path[0], n, true))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
@@ -6860,38 +6918,86 @@ static T6050_TEXT void t6050_handoff(void *dt, bool prewired)
 }
 
 /*
- * A board without a panel (the J775D, Mac Studio, M5 Ultra): its device tree has no dcp or disp0
- * alias, and its display subsystem scans out through one external engine's display DART (the
- * J775D's dcpext0: rear USB-C port 3). iBoot leaves the external engines running (on the J775D,
- * dcpext0..3 on die 0, dcpext4..7 on die 1). The scanout engine is handed off as t6050_ext_one()
- * hands off an engine beside a panel, in one transaction with the subsystem, and /vram, which holds
- * the boot framebuffer, becomes their "framebuffer". Only then is each other engine the device
- * tree describes handed off, on its own (the J775D's dcpext4 on die 1: the HDMI port). Each keeps
- * the bandwidth scratch its node names, in its own die's PMC metadata. The table row is the one of
+ * The external engine named by the active boot simple-framebuffer's `display` property:
+ *   >= 0  unique apple,t6050-dcpext engine matching ADT dcpextN
+ *   -2    no active boot simple-framebuffer, or it has no `display` property
+ *   -1    `display` property is present but malformed or does not resolve to a unique dcpextN
+ */
+static T6050_TEXT int t6050_simplefb_engine(void *dt)
+{
+    char path[48];
+    int len = 0;
+
+    snprintf(path, sizeof(path), "/chosen/framebuffer@%lx", kboot_fb_base());
+    int fb = kboot_fdt_path_exact(dt, path);
+    if (fb < 0 || fdt_node_check_compatible(dt, fb, "simple-framebuffer") ||
+        !t6050_available(dt, fb))
+        return -2;
+    const fdt32_t *ph = fdt_getprop(dt, fb, "display", &len);
+    if (!ph)
+        return -2;
+    if (len != 4)
+        return -1;
+    int node = fdt_node_offset_by_phandle(dt, fdt32_ld(ph));
+    if (node < 0 || fdt_node_check_compatible(dt, node, "apple,t6050-dcpext"))
+        return -1;
+    bool unique;
+    int n = t6050_ext_index(dt, node, &unique);
+    return n >= 0 && unique ? n : -1;
+}
+
+/*
+ * A board without a panel (Mac Studio: J775D, J775c): its device tree has no dcp or disp0 alias,
+ * and its display subsystem scans out through external engines' display DARTs. iBoot leaves the
+ * external engines running (on the J775D, dcpext0..3 on die 0, dcpext4..7 on die 1). The scanout
+ * engine is handed off as t6050_ext_one() hands off an engine beside a panel, in one transaction
+ * with the subsystem, and /vram, which holds the boot framebuffer, becomes their "framebuffer".
+ * Only then is each other engine the device tree describes handed off, on its own. Each keeps the
+ * bandwidth scratch its node names, in its own die's PMC metadata. The table row is the one of
  * this OS firmware and the image the scanout engine runs; every other engine handed off must run
  * that image too.
  *
- * The board is chosen by that property, not by name: this returns the engine whose display DART
- * (by the ADT's dart-dispextN) is the display subsystem's only one, or -1. An engine this stage
- * scanned out on itself comes first (t6050_scanout_engine()).
+ * The board is chosen by that property, not by name:
+ * - An engine whose live scanout aura owns or inherited comes first (t6050_scanout_engine()).
+ * - When the display subsystem lists a single display DART (stream 0), that engine is selected
+ *   unless an active boot simple-framebuffer's `display` property disagrees or is malformed.
+ * - When the display subsystem lists multiple display DARTs, an active boot simple-framebuffer's
+ *   `display` property must unambiguously name one unique apple,t6050-dcpext engine whose display
+ *   DART appears in `iommus` with stream 0; otherwise refuse (-1) without guessing.
  */
 static T6050_TEXT int t6050_headless_engine(void *dt)
 {
-    u32 len = 0;
+    int len = 0;
     char a[40];
 
     int disp = fdt_node_offset_by_compatible(dt, -1, "apple,display-subsystem");
-    const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", (int *)&len);
-    int dart =
-        io && len == 8 && !fdt32_ld(&io[1]) ? fdt_node_offset_by_phandle(dt, fdt32_ld(io)) : -1;
-    const fdt64_t *reg = dart < 0 ? NULL : fdt_getprop(dt, dart, "reg", (int *)&len);
-    if (!reg || len < 16)
+    const fdt32_t *io = disp < 0 ? NULL : fdt_getprop(dt, disp, "iommus", &len);
+    if (!io || len < 8 || (len % 8))
         return -1;
-    for (int n = 0; n < T6050_ENGINES; n++) {
-        u64 base;
-        snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", n);
-        if (!t6050_adt_reg(a, 0, &base, NULL) && base == fdt64_ld(&reg[0]))
-            return n;
+    int fb_engine = t6050_simplefb_engine(dt);
+    if (fb_engine == -1)
+        return -1;
+    if (len == 8) {
+        if (fdt32_ld(&io[1]))
+            return -1;
+        u32 ph = fdt32_ld(&io[0]);
+        for (int n = 0; n < T6050_ENGINES; n++) {
+            u64 base;
+            snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", n);
+            if (!t6050_adt_reg(a, 0, &base, NULL) && t6050_dart_at(dt, ph, base))
+                return fb_engine == -2 || fb_engine == n ? n : -1;
+        }
+        return -1;
+    }
+    if (fb_engine < 0)
+        return -1;
+    u64 base;
+    snprintf(a, sizeof(a), "/arm-io/dart-dispext%d", fb_engine);
+    if (t6050_adt_reg(a, 0, &base, NULL))
+        return -1;
+    for (int i = 0; i < len / 4; i += 2) {
+        if (!fdt32_ld(&io[i + 1]) && t6050_dart_at(dt, fdt32_ld(&io[i]), base))
+            return fb_engine;
     }
     return -1;
 }

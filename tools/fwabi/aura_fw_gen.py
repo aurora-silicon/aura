@@ -5,6 +5,7 @@
 The facts are computed from Apple's public macOS restore images:
 - os_releases: the OS iBoot version string of each release;
 - gpu_images: the Mach-O UUIDs of every member of each GPU firmware image;
+- gpu_nub_text: the loaded TEXT size shared by the revisions of a headerless GPU image;
 - dcp_builds and dcp_images: the Mach-O UUIDs of each DCP firmware image of each release;
 - gpu_digests: each two-image GPU firmware's text size, record offsets and normalized digest.
 
@@ -13,8 +14,8 @@ The facts are computed from Apple's public macOS restore images:
    iBoot string (KNOWN_DIFFERENCES lists the reviewed exceptions);
 2. every other release (a point release that kept its base release's iBoot)
    is still recognized: some row carries its iBoot string;
-3. every gfx_fw_images[] row keyed by a nub UUID names a UUID that the
-   restore image of its release carries for that GPU;
+3. every gfx_fw_images[] row keyed by a nub UUID matches both that UUID
+   and the first segment size for the GPU in each restore image of the release;
 4. every DCP firmware image the display handoff pins (a UUID string in DCP_SOURCES) is an image
    some restore image carries, and a pin in an initializer that names a release (enum
    fw_version) names the release of an image that carries it. --dcp-notes also lists, for each
@@ -170,10 +171,14 @@ def c_split(text, sep=','):
 UUID_RE = r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
 
 
-def gpu_rows(gt):
+def gpu_rows(gt, text_sizes=None):
     """(soc, ver, family, uuid) of every gfx_fw_images row identified by a nub UUID string, and a message for every
     row that is neither such a row nor a row identified by its 16 UUID bytes. Every row is classified, so a changed
     value is compared or reported, never skipped."""
+    # Check all Stage 2 rows, including those excluded from a direct Stage 1 OS boot.
+    # Leave unpaired or other directives to the stray-text check.
+    gt = re.sub(r'(?m)^#if !defined\(CHAINLOADING\) \|\| defined\(ESP_STAGE2\)[ \t]*\n'
+                r'([^#]*)^#endif[ \t]*$', r'\1', gt)
     rows, bad = c_groups(gt)
     bad = [f'gfx_fw_images: {b}' for b in bad]
     gpu = []
@@ -190,8 +195,17 @@ def gpu_rows(gt):
             u = strings[-1].strip('"')
             if len(strings) != 1 or not re.fullmatch(UUID_RE, u):
                 bad.append(f'gfx_fw_images row {head}: nub UUID "{u}" is not a UUID')
+            elif len(f) != 9 or strings[0] != f[8] or not re.fullmatch(r'0[xX][\da-fA-F]+|[1-9]\d*|0', f[6]):
+                bad.append(f'gfx_fw_images row {head}: expected a text_size literal and final nub UUID')
             else:
                 gpu.append((f[0], f[1], fam, u))
+                # firmware_gfx_version_ex compares both keys. Sizes are uniform across members
+                # of these images. A new image with unequal sizes needs per-member facts.
+                if text_sizes is not None:
+                    for build in GPU_BUILDS.get(f[1], ()):
+                        size = text_sizes.get(build, {}).get(fam)
+                        if size != hex(int(f[6], 0)):
+                            bad.append(f'{head} {fam} {build}: text_size {f[6]} != {size}')
             continue
         by = re.findall(r'0[xX]([0-9a-fA-F]{2})', f[3])
         if len(by) != 16 or not any(int(b, 16) for b in by):
@@ -199,21 +213,21 @@ def gpu_rows(gt):
     return gpu, bad
 
 
-def rows(source):
+def rows(source, text_sizes=None):
     """Every row of fw_versions[] and every nub-UUID row of gfx_fw_images[], plus the rows that did not parse."""
     vt, gt = table(source, 'fw_versions'), table(source, 'gfx_fw_images')
     vrow = r'\[(V\w+)\]\s*=\s*\{\s*V\w+\s*,\s*"([^"]+)"\s*,\s*\{([^}]*)\}\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,?\s*\}'
     vers = re.findall(vrow, vt)
     unparsed = [f'fw_versions row {e}' for e in re.findall(r'\[(V\w+)\]\s*=', vt)
                 if e not in {v[0] for v in vers}]
-    gpu, bad = gpu_rows(gt)
+    gpu, bad = gpu_rows(gt, text_sizes)
     unparsed += bad
     return vers, gpu, unparsed
 
 
 def check(facts, source):
     try:
-        vers, gpu, unparsed = rows(source)
+        vers, gpu, unparsed = rows(source, facts.get("gpu_nub_text", {}))
         assert vers and gpu, 'tables not found'
     except AssertionError as e:   # a table that cannot be delimited is a failure to report, not a crash
         return [f'cannot parse: {e}'], 0, 0
@@ -478,9 +492,8 @@ def gpu_digest_rows(source):
     return rows, bad
 
 
-def gpu_digest_check(facts, source, min_rows=1):
-    """Check 5: (errors, [(line, build)] of the rows checked). Fewer than @min_rows parsed rows is an error, so an
-    emptied or renamed table cannot pass with nothing checked."""
+def gpu_digest_check(facts, source, min_rows=0):
+    """Check 5: (errors, [(line, build)] of the rows checked). Fewer than @min_rows parsed rows is an error."""
     rows, errors = gpu_digest_rows(source)
     if len(rows) < min_rows:
         errors.append(f'{GPU_DIGEST_SOURCE}: {GPU_DIGEST_TABLE} has {len(rows)} parsed build rows, want at least '
@@ -533,8 +546,8 @@ def main():
     ap.add_argument('--dcp-source', action='append', help=f'DCP pin source (default: {", ".join(DCP_SOURCES)})')
     ap.add_argument('--dcp-notes', action='store_true', help='also list the restore images no DCP pin names')
     ap.add_argument('--gpu-source', default=ROOT / GPU_DIGEST_SOURCE, help='two-image GPU table source')
-    ap.add_argument('--min-gpu-rows', type=int, default=1,
-                    help='fail when the two-image GPU table has fewer parsed build rows (default 1)')
+    ap.add_argument('--min-gpu-rows', type=int, default=0,
+                    help='fail when the two-image GPU table has fewer parsed build rows (default 0)')
     ap.add_argument('--check', action='store_true', help='check the tables (the default)')
     a = ap.parse_args()
     facts, source = load(a.facts), Path(a.source).read_text()

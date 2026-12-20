@@ -279,7 +279,7 @@ def test_a_tree_without_the_request_is_untouched(tmp_path):
 
 WALK = r'''
     assert(kboot_dcp_typec_routes(dt, "%(e0)s", "/arm-io/dcpext0") == 3);
-    assert(t6050_route(dt, "%(e0)s", 0) == 0);
+    assert(t6050_route(dt, "%(e0)s", 0, false) == 0);
     const char *on[] = {"/soc/phy@383000000", "/soc/mux@2ab24c000", "/soc/mux@38324c000",
                         "/soc/mux@38b24c000", "%(hpm)susb-pd@8"};
     for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++)
@@ -287,7 +287,7 @@ WALK = r'''
     /* Port 1 has no route: its PD controller and crossbar stay as they were */
     assert(!strcmp(fdt_getprop(dt, node("%(hpm)susb-pd@c"), "status", NULL), "disabled"));
     assert(!strcmp(fdt_getprop(dt, node("/soc/mux@2a324c000"), "status", NULL), "disabled"));
-    assert(t6050_route_next(dt, node("%(e0)s"), false) == T6050_ROUTE_DONE);
+    assert(t6050_route_next(dt, node("%(e0)s"), false, false) == T6050_ROUTE_DONE);
     puts("WALKED");
 ''' % {"e0": E0, "hpm": HPM}
 
@@ -385,7 +385,7 @@ def test_partially_activated_atc_handoff_fails_closed(tmp_path):
 def test_activated_atc_handoff_routes_port(tmp_path):
     out = run(tmp_path, adt_nodes(), r'''
     assert(kboot_dcp_typec_routes(dt, "%(e0)s", "/arm-io/dcpext0") == 4);
-    assert(t6050_route(dt, "%(e0)s", 0) == 0);
+    assert(t6050_route(dt, "%(e0)s", 0, false) == 0);
     assert(fdt_subnode_offset(dt, node("%(hpm)susb-pd@c/connector/ports"), "port@2") >= 0);
     assert(cell("%(e0)s", "apple,typec-dptx-phys", 0, 4) == 0);
     puts("ACTIVATED_ROUTED");
@@ -400,8 +400,8 @@ def test_static_route_into_unactivated_atc_handoff_refused_by_walk(tmp_path):
     fdt32_t mux[2] = {cpu_to_fdt32(0x902), cpu_to_fdt32(0)};
     fdt_setprop(dt, node("%(e0)s"), "phys", phys, sizeof(phys));
     fdt_setprop(dt, node("%(e0)s"), "mux-controls", mux, sizeof(mux));
-    assert(t6050_route_next(dt, node("%(e0)s"), true) == T6050_ROUTE_BAD);
-    assert(t6050_route(dt, "%(e0)s", 0) == 0);
+    assert(t6050_route_next(dt, node("%(e0)s"), true, false) == T6050_ROUTE_BAD);
+    assert(t6050_route(dt, "%(e0)s", 0, false) == 0);
     assert(!strcmp(fdt_getprop(dt, node("/soc/phy@2a3000000"), "status", NULL), "disabled"));
     assert(!strcmp(fdt_getprop(dt, node("/soc/mux@2a324c000"), "status", NULL), "disabled"));
     assert(!strcmp(fdt_getprop(dt, node("/soc/power-domain@atc0"), "status", NULL), "disabled"));
@@ -429,7 +429,7 @@ def test_pending_transitive_dependency_skips_only_that_port(tmp_path):
 '''
     out = run(tmp_path, adt_nodes(), r'''
     assert(kboot_dcp_typec_routes(dt, "%(e0)s", "/arm-io/dcpext0") == 2);
-    assert(t6050_route(dt, "%(e0)s", 0) == 0);
+    assert(t6050_route(dt, "%(e0)s", 0, false) == 0);
     /* Port 2 skipped and its mailbox left disabled; ports 3 and 4 routed and enabled */
     assert(!strcmp(fdt_getprop(dt, node("/soc/mailbox@2ab008000"), "status", NULL), "disabled"));
     assert(fdt_subnode_offset(dt, node("%(hpm)susb-pd@a/connector/ports"), "port@2") < 0);

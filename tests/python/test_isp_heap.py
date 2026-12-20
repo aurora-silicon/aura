@@ -294,6 +294,24 @@ int main(void)
     assert(iova == 0xe94000 && size == 0x6c000);
     assert(disabled == 1 && gated == 1 && dapf_calls == 0);
 
+    /* Preserve the existing heap ceiling on both Pro families. */
+    for (int i = 0; i < 2; i++) {
+        reset();
+        chip_id = i ? T6020 : T6000;
+        revision = i ? ISP_VER_T6020 : ISP_VER_T6000;
+        os_firmware.version = V27_2;
+        segments[1].iova = 0xe00000;
+        segments[1].size = 0x40000;
+#ifdef ESP_STAGE2
+        assert(isp_init() == 0);
+        assert(isp_get_heap(&phys, &iova, &size) == 0);
+        assert(iova == isp_iova_base() + 0xe94000 && size == 0x6c000);
+#else
+        assert(isp_init() != 0);
+        assert(isp_get_heap(&phys, &iova, &size) != 0);
+#endif
+    }
+
     /* 27.0 splits the T8142 firmware differently but ends where 26.6 does. */
     reset(); chip_id = T8142;
     os_firmware.version = V27_0; os_firmware.string = "27.0";
@@ -309,9 +327,22 @@ int main(void)
     os_firmware.version = V27_0; os_firmware.string = "26.7";
     os_firmware.iboot = "mBoot-18000.161.10.701.1";
     success();
-    /* Unmatched train (e.g. 27.2 without 18000.161.10. prefix) still fails closed. */
+    /* Only ESP Stage 2 admits the matching 27.2 layout. */
     reset(); chip_id = T8140; revision = ISP_VER_T8140;
     os_firmware.version = V27_2; os_firmware.string = "27.2";
+    os_firmware.iboot = "mBoot-19000.0.0";
+#ifdef ESP_STAGE2
+    success();
+    reset();
+    os_firmware.version = V27_2;
+    segments[1].size -= 0x4000;
+    failure();
+#else
+    failure();
+#endif
+    /* Unmatched train (e.g. 27.0 without 18000.161.10. prefix) still fails closed. */
+    reset(); chip_id = T8140; revision = ISP_VER_T8140;
+    os_firmware.version = V27_0; os_firmware.string = "27.0";
     os_firmware.iboot = "mBoot-19000.0.0";
     failure();
 
@@ -329,13 +360,24 @@ int main(void)
 
 
 def test_isp_init_synthetic_adt(tmp_path):
+    (tmp_path / "build").mkdir()
+    (tmp_path / "src").mkdir()
+    for config in ("", "#define ESP_STAGE2\n"):
+        (tmp_path / "build/build_cfg.h").write_text(config)
+        run_isp_init(tmp_path)
+
+
+def run_isp_init(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/isp.c").read_text()
+    # Aura defines ESP_STAGE2 through the generated header, not the compiler flags.
+    config_include = next(line for line in source.splitlines(keepends=True)
+                          if line == '#include "../build/build_cfg.h"\n')
     source = source[source.index("#define ISP_ASC_VERSION"):]
-    harness = HARNESS + source + TESTS
+    harness = config_include + HARNESS + source + TESTS
     program = tmp_path / "isp-heap"
     subprocess.run(
-        [*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
+        [*host_cc(), "-I", str(tmp_path / "src"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format",
          "-fsanitize=address,undefined", "-x", "c", "-", "-o", str(program)],
         input=harness, text=True, check=True,
     )

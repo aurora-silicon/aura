@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "../build/build_cfg.h"
+
 #include "adt.h"
 #include "pcie.h"
+#include "pcie_port.h"
 #include "pmgr.h"
 #include "smc.h"
 #include "string.h"
@@ -66,14 +69,9 @@ static const struct t6050_port {
 #define REG_COUNT         (16 + 6 * T6050_GP_PORTS)
 
 /* Port registers */
-#define PORT_LTSSMCTL   0x080
 #define PORT_CLKRST     0x0a8
-#define PORT_MSICFG     0x124
 #define PORT_LINKSTS    0x208
-#define PORT_APPCLK     0x800
 #define PORT_STATUS     0x804
-#define PORT_INT_RESET  0x82c
-#define PORT_RID2SID    0x3000
 #define PORT_RID2SID_EN BIT(31)
 
 /* Root port DBI */
@@ -445,6 +443,7 @@ static int stage_s(void)
 /* B: the port-local reset table; port interrupts masked, RID and MSI tables untouched */
 static int stage_b(const struct port_regs *pp)
 {
+#ifndef ESP_STAGE2
     static const u32 table[][2] = {
         {0x088, 0x110},   {0x100, 0xffffffff}, {0x148, 0xffffffff}, {0x210, 0xffffffff},
         {0x080, 0},       {0x084, 0},          {0x104, 0xffffffff}, {0x124, 0x100},
@@ -452,6 +451,7 @@ static int stage_b(const struct port_regs *pp)
         {0x82c, 0x10000}, {0x130, 0x03020000}, {0x140, 0x10},       {0x144, 0x253770},
         {0x21c, 0},       {0x834, 0},          {0x83c, 0},
     };
+#endif
     u64 p2 = pp->ctl;
 
     if (read32(p2 + PORT_LINKSTS) & BIT(0) || read32(p2 + PORT_LTSSMCTL) & BIT(0))
@@ -461,8 +461,12 @@ static int stage_b(const struct port_regs *pp)
         FAIL("shared GP init not in place\n");
     /* Command and W1C registers among these do not read back as written: the predicates below are
      * what the sequence requires. */
+#ifdef ESP_STAGE2
+    pcie_reset_port(p2, PCIE_PORT_GP_GEN5);
+#else
     for (size_t i = 0; i < ARRAY_SIZE(table); i++)
         write32(p2 + table[i][0], table[i][1]);
+#endif
     if (read32(p2 + PORT_LTSSMCTL) & BIT(0) || read32(p2 + PORT_MSICFG) & BIT(0) ||
         read32(p2 + PORT_APPCLK) & BIT(0) || !(read32(p2 + PORT_INT_RESET) & BIT(16)) ||
         read32(p2 + PORT_INT_RESET) & BIT(0))

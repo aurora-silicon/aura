@@ -345,6 +345,8 @@ int main(void)
     assert(mw && len == 4 && fdt32_ld(mw) > 0);
     const fdt32_t *version = fdt_getprop(dt, gpu, "apple,t6040-handoff-version", &len);
     assert(version && len == 4 && fdt32_ld(version) == 2);
+    const fdt32_t *gversion = fdt_getprop(dt, gpu, "apple,gpu-handoff-version", &len);
+    assert(gversion && len == 4 && fdt32_ld(gversion) == 2);
     const fdt32_t *mask = fdt_getprop(dt, gpu, "apple,core-mask", &len);
     assert(mask && len == 4 && fdt32_ld(mask) == 0xfffff);
     puts("PASS accepted");
