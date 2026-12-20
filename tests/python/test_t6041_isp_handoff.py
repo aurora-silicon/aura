@@ -96,9 +96,7 @@ typedef uint8_t u8;
 #define T8132 0x8132
 #define T8140 0x8140
 #define T8142 0x8142
-#define V13_5 0
-#define V13_6_1 1
-#define V26_6_2 2
+enum fw_version { V13_5, V13_6_1, V26_6_2, V27_2 };
 #define SZ_16K 0x4000
 #define SZ_1M 0x100000
 #define ISP_FW_WINDOW_MAX (64 * SZ_1M)
@@ -109,7 +107,8 @@ static char log_buf[8192];
 #define printf(...) snprintf(log_buf + strlen(log_buf), sizeof(log_buf) - strlen(log_buf), __VA_ARGS__)
 #define bail(...) do { printf(__VA_ARGS__); return -1; } while (0)
 struct fw_version_info { int version; };
-static struct fw_version_info os_firmware = {V26_6_2}, fw_versions[3];
+static struct fw_version_info os_firmware = {V26_6_2};
+static struct fw_version_info fw_versions[] = {{V13_5}, {V13_6_1}, {V26_6_2}, {V27_2}};
 static int firmware_os_components(void) { return os_firmware.version; }
 static void *dt, *adt;
 static u32 chip_id = T6041, board_id = 6;
@@ -124,7 +123,7 @@ static bool adt_is_compatible(const void *tree, int node, const char *compat)
 { (void)tree; (void)node; (void)compat; return false; }
 static int firmware_set_fdt(void *tree, int node, const char *name,
                             const struct fw_version_info *version)
-{ (void)version; return fdt_setprop_u32(tree, node, name, 27); }
+{ return fdt_setprop_u32(tree, node, name, version->version); }
 static u64 isp_iova_base(void) { return 0x10000000000ULL; }
 static int isp_get_heap(u64 *p, u64 *i, u64 *s) { (void)p; (void)i; (void)s; return -1; }
 static int dt_t6050_isp_transaction(void) { abort(); }
@@ -281,14 +280,35 @@ int main(void)
     reg = fdt_getprop(dt, fdt_subnode_offset(dt, resv, "isp-firmware-text"), "reg", &len);
     assert(reg && len == 16 && fdt64_ld(reg) == 0x10000c44000ULL);
 
-    /* 4. J614s disabled-at-boot flow shares dt_fill_isp_placeholders() and enables ISP + 3 DARTs. */
-    setup(6);
-    chip_id = T6040;
-    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "isp"), "status", "disabled"));
-    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/soc/iommu@5828c0000"), "status", "disabled"));
-    assert(dt_finish_j614s_isp(true) == 0);
-    assert(!strcmp(fdt_getprop(dt, fdt_path_offset(dt, "isp"), "status", NULL), "okay"));
-    assert(!strcmp(fdt_getprop(dt, fdt_path_offset(dt, "/soc/iommu@5828c0000"), "status", NULL), "okay"));
+    /* J614s starts with the ISP and all three DARTs disabled and no isp alias. */
+    const char *nodes[] = {"/soc/isp@580000000", "/soc/iommu@5828c0000",
+                           "/soc/iommu@5828e0000", "/soc/iommu@582900000"};
+    const int versions[] = {V27_2, V26_6_2};
+    for (size_t v = 0; v < ARRAY_SIZE(versions); v++) {
+        setup(6);
+        chip_id = T6040;
+        assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "isp"));
+        for (size_t n = 0; n < ARRAY_SIZE(nodes); n++)
+            assert(!fdt_setprop_string(dt, fdt_path_offset(dt, nodes[n]), "status", "disabled"));
+
+        os_firmware.version = V13_5;
+        assert(dt_finish_j614s_isp(true) < 0);
+        os_firmware.version = versions[v];
+        assert(dt_finish_j614s_isp(false) < 0);
+        u64 data_phys = segments[1].phys;
+        segments[1].phys = segments[0].phys;
+        assert(dt_finish_j614s_isp(true) < 0);
+        for (size_t n = 0; n < ARRAY_SIZE(nodes); n++)
+            assert(!strcmp(fdt_getprop(dt, fdt_path_offset(dt, nodes[n]), "status", NULL), "disabled"));
+
+        segments[1].phys = data_phys;
+        assert(dt_finish_j614s_isp(true) == 0);
+        for (size_t n = 0; n < ARRAY_SIZE(nodes); n++)
+            assert(!strcmp(fdt_getprop(dt, fdt_path_offset(dt, nodes[n]), "status", NULL), "okay"));
+        isp = fdt_path_offset(dt, nodes[0]);
+        const fdt32_t *compat = fdt_getprop(dt, isp, "apple,firmware-compat", &len);
+        assert(compat && len == 4 && fdt32_ld(compat) == (u32)versions[v]);
+    }
 
     /* 5. Malformed dapf-instance-0 logs an error and fails closed (disables ISP + placeholders). */
     setup(8);
