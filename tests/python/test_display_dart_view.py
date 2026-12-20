@@ -6,6 +6,9 @@ covers TTBR/TCR, and the view maps into the inherited tables. The fixtures are
 the T8103 (J293) DCP DART where this was first found, the same layout under
 other chip IDs and the DISP path, and a T6000-format DCP DART (M1 Pro/Max).
 
+Standalone Windows cases also exercise the display mapping helper from hv_fb_shadow.c
+with stubbed power and stage-2 mapping calls.
+
 The C unit is compiled from the production sources named by DART_DISPLAY_SOURCE
 (default the repository containing this test): src/types.h, the chip IDs of src/soc.h,
 the ALIGN_UP/min macros of src/utils.h, src/adt.h (property layout and
@@ -23,7 +26,7 @@ Only these are host models:
   unit runs without AddressSanitizer (its shadow occupies that range); it is
   built with UndefinedBehaviorSanitizer and -Wall -Wextra -Werror.
 - dart_gen3_tlbi() is aarch64 inline asm. The unit replaces only that
-  body with a stub that aborts, so any Gen3 invalidation fails the test, except
+  function and its arm64-only broadcast helper with a stub that aborts, except
   in the T8152 cases, which allow and count it.
 
 Setup-region validation and dcp_init() early cleanup are deliberately not
@@ -91,7 +94,8 @@ def production_unit():
             "    /* Host limit: the production body is aarch64 inline asm. */\n"
             "    (void)dart, (void)op, (void)hi;\n    assert(gen3_tlbi_allowed && \"Gen3 TLBI reached\");\n"
             "    gen3_tlbis++;\n}")
-    dart = dart[:marker.start()] + stub + dart[block(dart, marker.start()):]
+    broadcast = dart.index("static inline void dart_gen3_tlbi_broadcast(")
+    dart = dart[:broadcast] + stub + dart[block(dart, marker.start()):]
     assert "dart_dev_t *dart_init_adt_display(" in dart, "source has no display view"
     return "\n".join((without_includes(read("types.h")), soc, utils, without_includes(read("adt.h")),
                       without_includes(read("dart.h")), MOCK_DECLARATIONS, dart))
@@ -837,6 +841,128 @@ static void t6000_locked_dcp(void)
     dart_shutdown(dart);
     assert(!live_objects && !heap_frees && legacy_l2_count == 1);
 }
+/* ---- Standalone display handoff: synthetic DCP, DISP0 and PIODMA ---- */
+static bool standalone, powered, map_error;
+static u64 rw, ro;
+static u64 ram_base = MEM_BASE, mem_size_actual = MEM_PAGES * SZ_16K;
+static struct boot_args {
+    u64 phys_base, mem_size;
+    struct { u64 base; } video;
+} gba = {MEM_BASE, 16 * SZ_16K, {PAGE(80)}};
+static bool hv_standalone_mu_active(void) { return standalone; }
+static int pmgr_adt_is_powered(const char *path) { (void)path; return powered; }
+static int hv_map_hw(u64 ipa, u64 pa, u64 size)
+{
+    assert(ipa == pa && size == SZ_16K && pa >= PAGE(16) && pa < PAGE(64));
+    rw |= BIT((pa - MEM_BASE) / SZ_16K);
+    return map_error ? -1 : 0;
+}
+static int hv_map_hw_ro(u64 ipa, u64 pa, u64 size)
+{
+    assert(ipa == pa && size == SZ_16K && pa >= PAGE(16) && pa < PAGE(64));
+    ro |= BIT((pa - MEM_BASE) / SZ_16K);
+    return map_error ? -1 : 0;
+}
+
+@DISPLAY_TABLES@
+struct mcc_carveout mcc_carveouts[1];
+size_t mcc_carveout_count;
+
+static void display_stream(int node, unsigned int sid, unsigned int root, unsigned int count)
+{
+    nodes[node].compat = "dart,t6000";
+    u64 base = nodes[node].reg;
+    u64 region[] = {PAGE(root), PAGE(root + 8)};
+    char name[24];
+    snprintf(name, sizeof(name), "pt-region-%u", sid);
+    put_prop(node, name, region, sizeof(region));
+    *reg(base + DART_T8020_ENABLED_STREAMS) |= BIT(sid);
+    *reg(base + DART_T8020_TCR_OFF + 4 * sid) = DART_T8020_TCR_TRANSLATE_ENABLE;
+    *reg(base + DART_T8020_TTBR_OFF + 16 * sid) =
+        DART_T8020_TTBR_VALID | (PAGE(root) >> DART_T8020_TTBR_SHIFT);
+    for (unsigned int i = 1; i <= count; i++) {
+        at(root)[i + 7] = table6(root + i);
+        at(root + i)[0] = leaf6(80); /* Never map this buffer. */
+    }
+    at(root)[2047] = table6(root + 1); /* Repeated L2. */
+}
+
+static void display_setup(void)
+{
+    reset(false, 0, 0, false);
+    nodes[DISP_NODE].reg = REGS + 0x4000;
+    nodes[DISP_NODE].size = 0x1000;
+    display_stream(DART_NODE, 0, 16, 5);
+    display_stream(DISP_NODE, 0, 24, 4);
+    display_stream(DISP_NODE, 4, 32, 2);
+    standalone = powered = true;
+}
+
+static void display_handoff(void)
+{
+    display_setup();
+    take_snapshot();
+    assert(hv_fb_map_display_tables(&gba));
+    assert(rw == (BIT(16) | BIT(24) | BIT(32)));
+    assert(ro == (GENMASK(21, 17) | GENMASK(28, 25) | GENMASK(34, 33)));
+    assert(!nwrites && memory_unchanged());
+    map_error = true;
+    assert(!hv_fb_map_display_tables(&gba));
+}
+
+static void display_skip(void)
+{
+    display_setup();
+    standalone = false;
+    assert(hv_fb_map_display_tables(&gba) && !reg_reads);
+    standalone = true;
+    powered = false;
+    assert(hv_fb_map_display_tables(&gba) && !reg_reads);
+    powered = true;
+    nodes[DART_NODE].compat = "dart,t8020";
+    assert(hv_fb_map_display_tables(&gba) && !reg_reads);
+    nodes[DART_NODE].compat = "dart,t6000";
+    *reg(REGS + DART_T8020_ENABLED_STREAMS) = 0;
+    *reg(nodes[DISP_NODE].reg + DART_T8020_TCR_OFF) |= DART_T8020_TCR_BYPASS_DART;
+    assert(hv_fb_map_display_tables(&gba));
+    assert(rw == BIT(32) && ro == GENMASK(34, 33) && !nwrites);
+}
+
+static void display_high_root(void)
+{
+    /* The failing J316c access was at offset 0x40 in a root above 1 TiB. */
+    u64 base = 0x10ffff04000UL, roots, l2;
+    u64 *root = mmap((void *)base, SZ_16K, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    assert(root == (void *)base);
+    root[8] = FIELD_PREP(DART_T6000_PTE_OFFSET, (base + SZ_16K) >> 14) | DART_PTE_VALID;
+    *reg(REGS + DART_T8020_ENABLED_STREAMS) = BIT(0);
+    *reg(REGS + DART_T8020_TCR_OFF) = DART_T8020_TCR_TRANSLATE_ENABLE;
+    *reg(REGS + DART_T8020_TTBR_OFF + 12) = DART_T8020_TTBR_VALID | (base >> 12);
+    assert(!dart_collect_t6000_tables(REGS, 0x4000, 0, base, base + 2 * SZ_16K, &roots, &l2));
+    assert(roots == 1 && l2 == 2 && !nwrites);
+    assert(!munmap(root, SZ_16K));
+}
+
+static void display_reject(void)
+{
+    display_setup();
+    mcc_carveout_count = 1;
+    mcc_carveouts[0] = (struct mcc_carveout){PAGE(17), SZ_16K};
+    assert(hv_fb_map_display_tables(&gba) && !reg_reads && !rw && !ro);
+    mcc_carveout_count = 0;
+    gba.mem_size += SZ_16K;
+    assert(hv_fb_map_display_tables(&gba) && !reg_reads && !rw && !ro);
+    gba.mem_size -= SZ_16K;
+    at(32)[8] = table6(40); /* Beyond the PIODMA region; no partial mappings. */
+    assert(hv_fb_map_display_tables(&gba) && !rw && !ro);
+    at(32)[8] = table6(32); /* A root cannot also be an L2. */
+    assert(hv_fb_map_display_tables(&gba) && !rw && !ro);
+    at(32)[8] = table6(33);
+    *reg(REGS + DART_T8020_TTBR_OFF) = DART_T8020_TTBR_VALID | (FAR_PAGE >> 12);
+    assert(hv_fb_map_display_tables(&gba) && !rw && !ro && !nwrites);
+}
+
 /* ---- T8110-format display DART: locked by firmware with only the DAPF stage bypassed ---- */
 static void t8110_view(u32 tcr)
 {
@@ -995,6 +1121,10 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"other-chip-same-rule", other_chip_same_rule},
     {"gen3-unchanged", gen3_unchanged},
     {"disp-path-same-rule", disp_path_same_rule},
+    {"display-handoff", display_handoff},
+    {"display-skip", display_skip},
+    {"display-high-root", display_high_root},
+    {"display-reject", display_reject},
     {"t6000-locked-dcp", t6000_locked_dcp},
     {"t6000-locked-refusals", t6000_locked_refusals},
     {"t6000-device-range", t6000_device_range},
@@ -1060,7 +1190,8 @@ PRELUDE = r'''
 CASES = (
     "admit-locked-translating", "refuse-device-range", "refuse-disabled-stream",
     "refuse-untranslated-stream", "stock-unlocked-view", "other-chip-same-rule",
-    "gen3-unchanged", "disp-path-same-rule", "t6000-locked-dcp", "t6000-locked-refusals",
+    "gen3-unchanged", "disp-path-same-rule", "display-handoff", "display-skip",
+    "display-high-root", "display-reject", "t6000-locked-dcp", "t6000-locked-refusals",
     "t6000-device-range", "t8110-dapf-bypass-translates", "t8110-untranslated-refused",
     "generic-locked-immutable", "fdt-locked-immutable",
     "map-selected-root", "unmap-selected-root", "unmap-absent-allocates-nothing",
@@ -1075,7 +1206,10 @@ CASES = (
 def binary(tmp_path_factory):
     work = tmp_path_factory.mktemp("display-dart-view")
     code = work / "display-dart-view.c"
-    code.write_text(PRELUDE + production_unit() + HARNESS)
+    fb = read("hv/windows/hv_fb_shadow.c")
+    start = fb.index("static bool hv_fb_map_display_tables(")
+    display = without_includes(read("mcc.h")) + "\n" + fb[start:block(fb, start)]
+    code.write_text(PRELUDE + production_unit() + HARNESS.replace("@DISPLAY_TABLES@", display))
     program = work / "display-dart-view"
     command = [os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                "-fsanitize=undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
