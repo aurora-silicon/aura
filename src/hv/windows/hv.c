@@ -23,6 +23,7 @@
 #include "hv_el2_acct.h"
 #include "hv_exit_record.h"
 #include "hv_hib_layout.h"
+#include "hv_sdxc_t6050.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_s2r.h"
@@ -1395,6 +1396,10 @@ int hv_start(void *entry, u64 regs[4])
 #ifdef AURA_CSM_SMC
     hv_csm_power_close();
 #endif
+    const char *why = ret == 1 ? "guest SYSTEM_OFF" :
+                      ret == 2 ? "guest SYSTEM_RESET" :
+                                 "guest session failed or refused";
+    hv_sdxc_t6050_teardown(why);
     return ret;
 }
 
@@ -3154,6 +3159,13 @@ static int hv_start_session(void *entry, u64 regs[4])
             printf("HV: Touch ID setup failed (non-fatal)\n");
     }
 #endif
+
+    if (chip_id == T6050 && board_id == 0x08) {
+        const struct boot_args *gba = (const struct boot_args *)regs[0];
+        if (gba && gba->mem_size > 0 &&
+            hv_sdxc_t6050_prepare(gba->phys_base, gba->mem_size) < 0)
+            printf("HV: T6050: SDXC setup failed (non-fatal)\n");
+    }
 
     hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
 

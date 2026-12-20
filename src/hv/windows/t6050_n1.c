@@ -220,9 +220,58 @@ static int t6050_wait_clear_or_set(const char *what, u64 addr, u32 mask, u32 wan
     }
 }
 
+static int t6050_resolve_shared(void);
+static int t6050_n1_shared_prep(void);
+
+int hv_t6050_apcie0_shared_prep(void)
+{
+    if (chip_id != T6050 || board_id != T6050_BOARD_J714S)
+        return -1;
+    if (t6050_resolve_shared() < 0)
+        return -1;
+    if (tunables_validate_local(T6050_APCIE, "apcie-axi2af-tunables", shared.axi2af_span) ||
+        tunables_validate_local(T6050_APCIE, "apcie-phy-tunables", shared.phy_span))
+        return -1;
+    return t6050_n1_shared_prep();
+}
+
 bool hv_t6050_n1_prepared(void)
 {
     return t6050_n1_prepared;
+}
+
+static bool t6050_shared_resolved;
+
+static int t6050_resolve_shared(void)
+{
+    if (t6050_shared_resolved)
+        return 0;
+    int apcie_nodes[8];
+    if (adt_path_offset_trace(adt, T6050_APCIE, apcie_nodes) < 0)
+        return -1;
+    u64 unused;
+    struct {
+        u64 *dst, *span;
+        int idx;
+        u64 min_span;
+    } regs[] = {
+        {&shared.rc, &unused, 1, 0x60},
+        {&shared.phy, &shared.phy_span, 2, 0x4004},
+        {&shared.phy_ctl, &unused, 3, 0xc},
+        {&shared.axi2af, &shared.axi2af_span, 5, 0x444},
+        {&shared.aus5_top, &unused, 10, 0x98},
+        {&shared.aus5_aon, &unused, 11, 0x60},
+        {&shared.i2axi, &unused, 19, 0x84},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(regs); i++) {
+        if (adt_get_reg(adt, apcie_nodes, "reg", regs[i].idx, regs[i].dst, regs[i].span) ||
+            !*regs[i].dst || *regs[i].span < regs[i].min_span) {
+            printf("Windows N1 (T6050): apcie0 reg[%d] missing or short\n", regs[i].idx);
+            return -1;
+        }
+    }
+    t6050_shared_resolved = true;
+    return 0;
 }
 
 static int t6050_n1_identity(void)
@@ -230,9 +279,8 @@ static int t6050_n1_identity(void)
     if (chip_id != T6050 || board_id != T6050_BOARD_J714S)
         return -1;
 
-    int apcie_nodes[8];
     int chosen = adt_path_offset(adt, "/chosen");
-    int apcie = adt_path_offset_trace(adt, T6050_APCIE, apcie_nodes);
+    int apcie = adt_path_offset(adt, T6050_APCIE);
     int bridge = adt_path_offset(adt, T6050_APCIE_PORT);
     int dart = adt_path_offset(adt, T6050_DART_PATH);
     int gpio = adt_path_offset(adt, "/arm-io/gpio0");
@@ -266,27 +314,8 @@ static int t6050_n1_identity(void)
         return -1;
     }
 
-    u64 unused;
-    struct {
-        u64 *dst, *span;
-        int idx;
-        u64 min_span;
-    } regs[] = {
-        {&shared.rc, &unused, 1, 0x60},
-        {&shared.phy, &shared.phy_span, 2, 0x4004},
-        {&shared.phy_ctl, &unused, 3, 0xc},
-        {&shared.axi2af, &shared.axi2af_span, 5, 0x444},
-        {&shared.aus5_top, &unused, 10, 0x98},
-        {&shared.aus5_aon, &unused, 11, 0x60},
-        {&shared.i2axi, &unused, 19, 0x84},
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(regs); i++) {
-        if (adt_get_reg(adt, apcie_nodes, "reg", regs[i].idx, regs[i].dst, regs[i].span) ||
-            !*regs[i].dst || *regs[i].span < regs[i].min_span) {
-            printf("Windows N1 (T6050): apcie0 reg[%d] missing or short\n", regs[i].idx);
-            return -1;
-        }
-    }
+    if (t6050_resolve_shared() < 0)
+        return -1;
 
     u32 fn[4], phandle;
     if (t6050_prop_u32(gpio, "AAPL,phandle", &phandle, 1) ||
@@ -354,6 +383,8 @@ static int t6050_n1_gpio_hold(void)
 
 static int t6050_n1_shared_prep(void)
 {
+    if (t6050_resolve_shared() < 0)
+        return -1;
     static const char *const keep[] = {"GPIO", "APCIE_GP", "FAB6_SOC", "APHY_GP_AUS5_A"};
     static const char *const raise[] = {"APCIE_SYS_GP", "APCIE_PHY_SW", "APHY_GP_AUS5"};
 

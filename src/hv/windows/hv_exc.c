@@ -7,6 +7,7 @@
 #include "hv_platform.h"
 #include "hv_s2r.h"
 #include "hv_s2r_cpu.h"
+#include "hv_sdxc_t6050.h"
 #include "hv_secboot.h"
 #include "hv_sep_j804.h"
 #include "hv_sleep.h"
@@ -2653,6 +2654,8 @@ static bool hv_windows_media_caps_hvc(u64 regs[4])
     if (hv_sep_j804_ready())
         caps |= BIT(2);
 #endif
+    if (hv_sdxc_t6050_ready())
+        caps |= BIT(3);
 
     regs[0] = HV_WINDOWS_J804_MEDIA_CAPS_ACK;
     regs[1] = caps;
