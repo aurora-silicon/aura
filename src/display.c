@@ -1111,11 +1111,27 @@ char *display_afk_var(void)
     return display_afk_line;
 }
 
+/* Second display (HDMI on DCPEXT0 alongside USB-C on DCP) applies to external-display
+ * T8152 systems whose ADT exposes the DCPEXT0 + DP-to-HDMI converter route. */
+static bool display_t8152_has_second_route(void)
+{
+    const display_config_t *cfg = &display_config_j873_hdmi_ext;
+    if (chip_id != T8152 || !adt)
+        return false;
+    int disp = adt_path_offset(adt, "/arm-io/disp0");
+    int phy = adt_path_offset(adt, cfg->dptx_phy);
+    return disp >= 0 && adt_getprop(adt, disp, "external", NULL) &&
+           adt_path_offset(adt, cfg->dcp) >= 0 && adt_path_offset(adt, cfg->dcp_dart) >= 0 &&
+           adt_path_offset(adt, cfg->disp_dart) >= 0 &&
+           adt_path_offset(adt, cfg->dp2hdmi_gpio) >= 0 && phy >= 0 &&
+           adt_is_compatible(adt, phy, "dptx-phy,t8152");
+}
+
 /* Configure the second display: bring it up on first use with its own
  * framebuffer, or modeset it later (the loader calls this by symbol). */
 int display_configure_second(const char *config)
 {
-    if (chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP")) {
+    if (!display_t8152_has_second_route()) {
         printf("display: no second display on this machine\n");
         return -1;
     }
