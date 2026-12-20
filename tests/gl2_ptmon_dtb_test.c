@@ -33,9 +33,32 @@ static void dtb_tlbi_noop(void *opaque)
 
 static uint32_t dtb_mmio_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 {
+	const struct gl2_pt_state *pt = opaque;
+
 	(void)mmio_va;
-	(void)pa;
-	(void)opaque;
+	if (pt) {
+		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+			const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+			struct gl2_usb_pd policy = pt->dma.usb_pd[i];
+
+			if (!policy.firmware)
+				continue;
+			for (uint32_t k = 0; k < r->pd_count; k++)
+				if (pa == pt->dma.pd_psregs[r->pd_start + k])
+					return (policy.firmware & (1U << k)) ? 0x1000030f :
+					       (policy.always_on & (1U << k)) ? 0x2ff :
+					       pt->active ? 0x3ff : 0x300;
+			if (pa >= r->pa_base && pa - r->pa_base < r->size) {
+				assert(pt->active);
+				switch (pa - r->pa_base) {
+				case 0: return 14U << 24;
+				case 4: return 1U << 16;
+				case 8: return 0x202;
+				case 12: return 4;
+				}
+			}
+		}
+	}
 	return 0U;
 }
 
@@ -386,6 +409,7 @@ enum sim_mode {
 	SIM_CLEAN = 0,
 	SIM_LIVE,
 	SIM_OFF_J713,
+	SIM_USB_GATED,
 };
 
 struct sim_probe_ctx {
@@ -452,6 +476,14 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 		assert(ctx->forced_cnt < sizeof(ctx->forced_unmed) / sizeof(ctx->forced_unmed[0]));
 		ctx->forced_unmed[ctx->forced_cnt++] = pa;
 		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+	}
+	if (ctx->mode == SIM_USB_GATED) {
+		uint64_t regs[GL2_PT_PROBE_MAX_PDS];
+		struct gl2_usb_pd policy;
+
+		if (may_inherit_live && gl2_dt_usb_fabric_psregs(fdt, node, regs, NULL, &policy))
+			return GL2_DART_PROBE_DEFER_USB_GATED;
+		return GL2_DART_PROBE_MEDIATED;
 	}
 	if (ctx->mode == SIM_CLEAN)
 		return GL2_DART_PROBE_MEDIATED;
@@ -814,6 +846,23 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		return 1;
 	}
 	assert(pt->dma.tunable_overflow == 0U);
+	if (mode == SIM_USB_GATED) {
+		pt->host_opaque = pt;
+		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
+		size_t promoted = 0;
+
+		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+			if (!pt->dma.usb_pd[i].firmware)
+				continue;
+			assert(pt->dma.mmio[i].state == GL2_DMA_MMIO_S_BOOT_INV);
+			assert(pt->dma.mmio_probe_flags[i] ==
+			       (GL2_DMA_PROBE_F_ADOPT_RAN | GL2_DMA_PROBE_F_ADOPT_PROMOTED |
+				GL2_DMA_PROBE_F_ADOPT_GATED));
+			promoted++;
+		}
+		printf("  USB banks promoted while gated: %zu\n", promoted);
+		inv_unmed -= promoted;
+	}
 	if (mode == SIM_OFF_J713) {
 		static const uint64_t usb_pas[4] = {
 			0x402f00000ULL, 0x402f80000ULL, 0x40af00000ULL, 0x40af80000ULL,
@@ -966,7 +1015,8 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
-			       (mode == SIM_LIVE) ? "sim-live" : "sim-off-j713";
+			       (mode == SIM_LIVE) ? "sim-live" :
+			       (mode == SIM_USB_GATED) ? "sim-usb-gated" : "sim-off-j713";
 
 	size_t inv_ro = 0U;
 
@@ -1340,7 +1390,8 @@ static int check_dtb(const char *path, bool dump_list)
 	base = base ? base + 1 : path;
 	bool is_j713 = strstr(base, "j713") != NULL;
 	int rc = check_dtb_pass(path, fdt, SIM_CLEAN, dump_list && !is_j713, dump_list) |
-		 check_dtb_pass(path, fdt, SIM_LIVE, false, false);
+		 check_dtb_pass(path, fdt, SIM_LIVE, false, false) |
+		 check_dtb_pass(path, fdt, SIM_USB_GATED, false, false);
 
 	if (is_j713)
 		rc |= check_dtb_pass(path, fdt, SIM_OFF_J713, dump_list, false);

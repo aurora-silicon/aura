@@ -60,6 +60,7 @@
 #define GL2_DART1_USB4_TTBR_END		0x800ULL
 #define GL2_DART1_TTBR_VALID		(1U << 31)
 
+#define GL2_DART2_PARAMS1		0x00ULL
 #define GL2_DART2_PARAMS2		0x04ULL
 #define GL2_DART2_PARAMS2_CTC		(1U << 4)
 #define GL2_DART2_PARAMS3		0x08ULL
@@ -2410,6 +2411,15 @@ static inline int64_t gl2_dma_dart2_flush_ctc(struct gl2_pt_state *pt,
 	return prc;
 }
 
+static bool gl2_dma_usb_param_valid(uint32_t val, uint32_t off, uint64_t *detail_out)
+{
+	if (val != 0U && val != UINT32_MAX)
+		return true;
+	if (detail_out)
+		*detail_out = gl2_dma_claim_detail(GL2_DMA_CLAIM_ERR_USB_PARAMS, 0U, off, val);
+	return false;
+}
+
 static int gl2_dma_dart_adopt_live_ex(struct gl2_pt_state *pt, uint32_t mmio_idx,
 				      bool force_quiesce, bool *hw_locked_out,
 				      bool *saw_tcr_out, bool *saw_ttbr_out,
@@ -2451,10 +2461,21 @@ static int gl2_dma_dart_adopt_live_ex(struct gl2_pt_state *pt, uint32_t mmio_idx
 				return GL2_PT_ERR_OPNOTSUPP;
 			}
 		}
+		bool usb = pt->dma.usb_pd[mmio_idx].firmware != 0U;
+
+		if (usb) {
+			uint32_t p1 = gl2_dma_hw_read32(pt, gl2_dma_range_mon_va(r, GL2_DART2_PARAMS1),
+							r->pa_base + GL2_DART2_PARAMS1);
+
+			if (!gl2_dma_usb_param_valid(p1, GL2_DART2_PARAMS1, detail_out))
+				return GL2_PT_ERR_ACCES;
+		}
 		if (r->size >= 8ULL) {
 			uint32_t p2 = gl2_dma_hw_read32(pt,
 							gl2_dma_range_mon_va(r, GL2_DART2_PARAMS2),
 							r->pa_base + GL2_DART2_PARAMS2);
+			if (usb && !gl2_dma_usb_param_valid(p2, GL2_DART2_PARAMS2, detail_out))
+				return GL2_PT_ERR_ACCES;
 			if (p2 & GL2_DART2_PARAMS2_CTC)
 				r->state |= GL2_DMA_MMIO_S_HAS_CTC;
 		}
@@ -2462,6 +2483,8 @@ static int gl2_dma_dart_adopt_live_ex(struct gl2_pt_state *pt, uint32_t mmio_idx
 			uint32_t p3 = gl2_dma_hw_read32(pt,
 							gl2_dma_range_mon_va(r, GL2_DART2_PARAMS3),
 							r->pa_base + GL2_DART2_PARAMS3);
+			if (usb && !gl2_dma_usb_param_valid(p3, GL2_DART2_PARAMS3, detail_out))
+				return GL2_PT_ERR_ACCES;
 			uint16_t ver = (p3 != 0xFFFFFFFFU) ?
 				       (uint16_t)(p3 & GL2_DART2_PARAMS3_VER_MASK) : 0U;
 			uint16_t prev = __atomic_load_n(&pt->dma.mmio_version[mmio_idx],
@@ -2481,6 +2504,8 @@ static int gl2_dma_dart_adopt_live_ex(struct gl2_pt_state *pt, uint32_t mmio_idx
 			uint32_t p4 = gl2_dma_hw_read32(pt,
 							gl2_dma_range_mon_va(r, GL2_DART2_PARAMS4),
 							r->pa_base + GL2_DART2_PARAMS4);
+			if (usb && !gl2_dma_usb_param_valid(p4, GL2_DART2_PARAMS4, detail_out))
+				return GL2_PT_ERR_ACCES;
 			uint32_t n = p4 & GL2_DART2_PARAMS4_NUM_SIDS_MASK;
 
 			if (n > 0U && n <= 256U)
@@ -2840,7 +2865,7 @@ gl2_dma_adopt_merge_defer_leaves_locked(struct gl2_pt_state *pt, uint32_t cnt,
 
 	if (dcnt > GL2_PT_MAX_DMA_DEFER_LEAF)
 		dcnt = GL2_PT_MAX_DMA_DEFER_LEAF;
-	for (uint32_t i = 0; dcnt > 0U && i < cnt; i++) {
+	for (uint32_t i = 0; i < cnt; i++) {
 		if ((defer_seen[i >> 6] & (1ULL << (i & 63U))) == 0ULL)
 			continue;
 		struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
@@ -2851,8 +2876,24 @@ gl2_dma_adopt_merge_defer_leaves_locked(struct gl2_pt_state *pt, uint32_t cnt,
 		uint32_t done_mask = 0U;
 		uint32_t tcnt = 0U;
 		bool bad = false;
+		uint8_t reason = GL2_DMA_INV_REASON_UNMED_FAULT;
+		uint8_t group = pt->dma.usb_group[i];
 
-		for (uint32_t k = 0; k < dcnt; k++) {
+		/* The first bank owns all conditional leaves for this controller.
+		 * Check every bank before adding them. A failed merge at the
+		 * first bank is visible to all later members of the group.
+		 */
+		if (group) {
+			for (uint32_t j = 0; j < cnt; j++) {
+				if (pt->dma.usb_group[j] == group &&
+				    (pt->dma.mmio[j].state & GL2_DMA_MMIO_S_UNMEDIATED)) {
+					bad = true;
+					reason = pt->dma.mmio[j].reason;
+					break;
+				}
+			}
+		}
+		for (uint32_t k = 0; !bad && k < dcnt; k++) {
 			const struct gl2_pt_dma_defer_leaf *dl = &pt->dma.defer_leaf_mmio[k];
 
 			if (dl->mmio_idx != i)
@@ -2910,7 +2951,7 @@ gl2_dma_adopt_merge_defer_leaves_locked(struct gl2_pt_state *pt, uint32_t cnt,
 				 * If a later entry was mapped above this one,
 				 * mon_mmio_next_slot cannot rewind past it; its
 				 * L3 PTEs are cleared and flushed, bounding any
-				 * unrecycled VA gap to the deferred-USB windows
+				 * unrecycled VA gap to the deferred USB address ranges
 				 * (<= ~12 of 2048 slots on current SoCs).
 				 */
 				gl2_dma_unmap_mon_mmio_locked(pt, r->mon_va_off, r->size);
@@ -2923,7 +2964,7 @@ gl2_dma_adopt_merge_defer_leaves_locked(struct gl2_pt_state *pt, uint32_t cnt,
 							    GL2_DMA_MMIO_S_ADOPTED |
 							    GL2_DMA_MMIO_S_HAS_CTC)) |
 					      GL2_DMA_MMIO_S_UNMEDIATED);
-			r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_FAULT;
+			r->reason = reason;
 			pt->dma.mmio_probe_flags[i] &=
 				(uint8_t)~GL2_DMA_PROBE_F_ADOPT_PROMOTED;
 			__atomic_store_n(&pt->dma.mmio_version[i], 0U, __ATOMIC_RELEASE);
@@ -3024,10 +3065,14 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 		 * Check loader-recorded PMGR power-state registers read-only before
 		 * touching a mediated DART at ADOPT (closes the window between loader
 		 * install and kernel ADOPT, including intermediate stages such as U-Boot).
-		 * PWRGATE (0x0) on ALL domains discards register state and is skipped;
-		 * CLKGATE (0x4), transitional, or mixed PWRGATE/ACTIVE fails ADOPT.
+		 * PWRGATE (0x0) on ALL ordinary domains discards register state.
+		 * A USB tree with a sole direct domain has its own power check below.
+		 * For ordinary lists, mixed PWRGATE/ACTIVE still fails ADOPT.
 		 */
-		if (is_defer_usb && r->pd_count == 0U) {
+		bool usb_fabric = is_defer_usb && pt->dma.usb_pd[i].firmware;
+
+		if (is_defer_usb && (!r->pd_count ||
+				     (usb_fabric && r->pd_count > GL2_PT_PROBE_MAX_PDS))) {
 			r->state = (uint16_t)((r->state & ~GL2_DMA_MMIO_S_DEFER_USB) |
 					      GL2_DMA_MMIO_S_UNMEDIATED);
 			r->reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_POWER_FAIL;
@@ -3074,12 +3119,21 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 
 			if (k < 8U)
 				packed_pd |= ((uint64_t)actual) << (4U * k);
+			if (usb_fabric) {
+				pt->dma.usb_adopt_ps[r->pd_start + k] = pwr;
+				continue;
+			}
 			if (actual == 0U)
 				n_pwrgate++;
 			else if (actual != 0xFU)
 				any_nonactive = true;
 		}
-		if (pd_read_err || any_nonactive) {
+		enum gl2_usb_power power = GL2_USB_ACTIVE;
+
+		if (usb_fabric && !pd_read_err)
+			power = gl2_pt_usb_power(&pt->dma.usb_adopt_ps[r->pd_start],
+						 r->pd_count, pt->dma.usb_pd[i], NULL);
+		if (pd_read_err || any_nonactive || power == GL2_USB_UNSAFE) {
 			if (is_defer_usb) {
 				r->state = (uint16_t)((r->state & ~GL2_DMA_MMIO_S_DEFER_USB) |
 						      GL2_DMA_MMIO_S_UNMEDIATED);
@@ -3093,7 +3147,8 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 			}
 			goto fail;
 		}
-		if (r->pd_count > 0U && n_pwrgate == (uint32_t)r->pd_count) {
+		if (power == GL2_USB_GATED ||
+		    (r->pd_count > 0U && n_pwrgate == (uint32_t)r->pd_count)) {
 			if (is_defer_usb) {
 				if (gl2_pt_scan_pt_for_mmio_alias(pt, 0U, r->pa_base, r->size)) {
 					r->state = (uint16_t)((r->state & ~GL2_DMA_MMIO_S_DEFER_USB) |
@@ -3223,12 +3278,10 @@ int64_t gl2_pt_dma_adopt_finalize_ex(struct gl2_pt_state *pt,
 	}
 
 	/*
-	 * Merge conditional leaf_mmio ranges belonging to each promoted deferred
-	 * USB DART atomically per entry: if a later leaf of an entry would
-	 * overflow leaf_mmio[], none of that entry's leaves are committed and
-	 * only that USB DART is downgraded to UNMEDIATED (never failing ADOPT).
+	 * Finish USB groups even without conditional leaves. A failed bank
+	 * or leaf merge leaves the controller unmediated before publication.
 	 */
-	if (pt->dma.defer_leaf_count != 0U)
+	if (defer_seen[0] || defer_seen[1])
 		gl2_dma_adopt_merge_defer_leaves_locked(pt, cnt, defer_seen, mapped_here);
 
 	if (gl2_dma_uat_adopt_finalize_locked(pt, err_out) != GL2_PT_OK)
@@ -3330,6 +3383,61 @@ int64_t gl2_pt_dma_adopt_finalize(struct gl2_pt_state *pt)
 	return gl2_pt_dma_adopt_finalize_ex(pt, NULL);
 }
 
+/*
+ * Map only the USB dependencies used to gate register access. These mappings
+ * live for the inventory lifetime, including across failed claim retries.
+ * Publish them before READY so writes need no mapping changes or TLBI.
+ */
+static int gl2_dma_map_usb_pd_locked(struct gl2_pt_state *pt, uint32_t mmio_idx)
+{
+	const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[mmio_idx];
+
+	for (uint32_t k = 0; k < r->pd_count; k++) {
+		uint32_t idx = r->pd_start + k;
+		uint64_t pa = pt->dma.pd_psregs[idx];
+		uint32_t off;
+
+		if ((pt->dma.usb_pd[mmio_idx].firmware & (1U << k)) || pt->dma.pd_mon_slot[idx])
+			continue;
+		int rc = gl2_dma_map_mon_mmio_ex_locked(pt, pa & ~GL2_PT_PAGE_MASK,
+							GL2_PT_PAGE_SIZE, true, &off);
+
+		if (rc != GL2_PT_OK)
+			return rc;
+		pt->dma.pd_mon_slot[idx] = (uint16_t)((off >> GL2_PT_PAGE_SHIFT) + 1U);
+	}
+	return GL2_PT_OK;
+}
+
+static bool gl2_dma_usb_active(const struct gl2_pt_state *pt, uint32_t mmio_idx,
+			       uint32_t reason, uint64_t *detail_out)
+{
+	const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[mmio_idx];
+
+	/* Check the direct domain last, closest to the register access. */
+	for (uint32_t k = r->pd_count; k-- > 0U;) {
+		if (pt->dma.usb_pd[mmio_idx].firmware & (1U << k))
+			continue;
+		uint32_t idx = r->pd_start + k;
+		uint64_t pa = pt->dma.pd_psregs[idx];
+		uint32_t slot = pt->dma.pd_mon_slot[idx];
+
+		if (!slot)
+			return false;
+		uint64_t va = GL2_PT_MON_MMIO_VA_BASE + ((slot - 1U) << GL2_PT_PAGE_SHIFT) +
+			      (pa & GL2_PT_PAGE_MASK);
+		uint32_t word = gl2_dma_hw_read32(pt, va, pa);
+
+		if (!gl2_usb_ps_active(word)) {
+			if (detail_out)
+				*detail_out = gl2_dma_claim_detail(reason, k, pa & GL2_PT_PAGE_MASK,
+								   word);
+			return false;
+		}
+	}
+	return true;
+}
+
 static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cpu_id,
 					    uint64_t pa_base, uint64_t size,
 					    uint32_t kind, uint32_t flags,
@@ -3408,6 +3516,18 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 		return GL2_PT_OK;
 	}
 
+	bool usb_fabric = pt->dma.usb_pd[idx].firmware != 0U;
+
+	if (usb_fabric) {
+		int rc = gl2_dma_map_usb_pd_locked(pt, idx);
+
+		if (rc != GL2_PT_OK) {
+			gl2_dma_lock_release(pt);
+			gl2_dma_reg_lock_release(pt);
+			return rc;
+		}
+	}
+
 	bool had_adopted = (r->state & GL2_DMA_MMIO_S_ADOPTED) != 0U;
 	bool mapped_here = false;
 	uint32_t mon_va_off = r->mon_va_off;
@@ -3456,7 +3576,15 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 	gl2_dma_lock_acquire(pt, cpu_id);
 	if (fail_rc == GL2_PT_OK) {
 		if (kind == GL2_PT_DMA_MMIO_KIND_DART) {
-			fail_rc = gl2_dma_dart_adopt_live_locked(pt, idx, &hw_locked, detail_out);
+			if (usb_fabric && !gl2_dma_usb_active(pt, idx, GL2_DMA_CLAIM_ERR_USB_POWER,
+							    detail_out)) {
+				fail_rc = GL2_PT_ERR_ACCES;
+			} else {
+				fail_rc = gl2_dma_dart_adopt_live_locked(pt, idx, &hw_locked, detail_out);
+				if (usb_fabric && !gl2_dma_usb_active(pt, idx, GL2_DMA_CLAIM_ERR_USB_RECHECK,
+								    detail_out))
+					fail_rc = GL2_PT_ERR_ACCES;
+			}
 		} else if (kind == GL2_PT_DMA_MMIO_KIND_SART && !had_sart_snap) {
 			fail_rc = gl2_dma_sart_snapshot_boot_locked(pt, idx);
 			if (fail_rc != GL2_PT_OK && detail_out)
@@ -3465,7 +3593,7 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 		}
 	}
 	if (fail_rc != GL2_PT_OK) {
-		bool downgraded_unmed = hw_locked && !(r->state & GL2_DMA_MMIO_S_PROBED);
+		bool downgraded_unmed = hw_locked && !usb_fabric && !(r->state & GL2_DMA_MMIO_S_PROBED);
 
 		if ((kind == GL2_PT_DMA_MMIO_KIND_SART && had_sart_snap) ||
 		    (kind == GL2_PT_DMA_MMIO_KIND_DART && !downgraded_unmed)) {
@@ -3497,10 +3625,8 @@ static int64_t gl2_dma_register_mmio_common(struct gl2_pt_state *pt, uint32_t cp
 		uint16_t fail_st = (uint16_t)(r->state & ~clr_mask);
 		if (hw_locked) {
 			/*
-			 * Only downgrade to UNMEDIATED if the loader never probed this
-			 * DART unlocked. A lock that appears after probing stays
-			 * read-only to the kernel and returns -EACCES so Linux does
-			 * not treat it as unmediated.
+			 * USB fabric entries stay protected even if gated at both
+			 * handoffs. Only an ordinary, unprobed DART can downgrade.
 			 */
 			if (downgraded_unmed)
 				fail_st |= GL2_DMA_MMIO_S_UNMEDIATED;
@@ -3950,6 +4076,9 @@ int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, uint32_t cpu_id,
 		gl2_dma_find_mmio(pt, pa, 4ULL, GL2_PT_DMA_MMIO_KIND_DART, &mmio_idx);
 
 	if (!r || (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) & GL2_DMA_MMIO_S_FAULTED) != 0U)
+		return GL2_PT_ERR_ACCES;
+
+	if (pt->dma.usb_pd[mmio_idx].firmware && !gl2_dma_usb_active(pt, mmio_idx, 0U, NULL))
 		return GL2_PT_ERR_ACCES;
 
 	uint64_t off = pa - r->pa_base;

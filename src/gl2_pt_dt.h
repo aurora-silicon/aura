@@ -8,6 +8,7 @@
 
 struct gl2_pt_pa_range;
 struct gl2_pt_state;
+struct gl2_usb_pd;
 
 /*
  * Maximum consecutive SErrors taken at the same return address (ELR) while a
@@ -84,6 +85,8 @@ enum gl2_pt_dart_probe_result {
 	GL2_DART_PROBE_UNMEDIATED_POWER_FAIL, /* Power domain missing, protected, or failed on */
 	GL2_DART_PROBE_UNMEDIATED_FAULT,      /* Guarded MMIO fault or stuck quiesce */
 	GL2_DART_PROBE_DEFER_USB,             /* Live USB stream; decided at ADOPT */
+	GL2_DART_PROBE_DEFER_USB_IDLE,        /* Probed unlocked, pending handoff */
+	GL2_DART_PROBE_DEFER_USB_GATED,       /* No DART access until ACTIVE */
 };
 
 typedef enum gl2_pt_dart_probe_result (*gl2_pt_dart_probe_fn)(
@@ -148,6 +151,14 @@ int gl2_pt_dma_leaf_mmio_add(struct gl2_pt_state *pt, uint64_t pa_base,
  */
 bool gl2_dt_pmgr_domain_is_protected(const void *fdt, int ps_node,
 				     bool *inherited_out);
+
+/* For a USB DART behind a firmware-owned fabric, return the full set of
+ * PMGR status words to check without changing power, or zero if ineligible.
+ * @regs and optional @names hold GL2_PT_PROBE_MAX_PDS entries. @policy
+ * distinguishes fixed dependencies from driver-owned switchable domains.
+ */
+uint32_t gl2_dt_usb_fabric_psregs(const void *fdt, int node,
+				  uint64_t *regs, const char **names, struct gl2_usb_pd *policy);
 
 /*
  * Return true if @ps_node is compatible with either apple,t8103-pmgr-pwrstate

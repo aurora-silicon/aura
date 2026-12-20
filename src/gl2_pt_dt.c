@@ -1327,10 +1327,10 @@ static bool gl2_dt_node_is_usb_self(const void *fdt, int node)
 	return false;
 }
 
-static bool gl2_dt_dart_has_usb_consumer(const void *fdt, uint32_t dart_ph)
+static int gl2_dt_dart_usb_consumer(const void *fdt, uint32_t dart_ph)
 {
 	if (dart_ph == 0U || dart_ph == UINT32_MAX)
-		return false;
+		return 0;
 
 	int node = -1;
 	int depth = 0;
@@ -1348,7 +1348,7 @@ static bool gl2_dt_dart_has_usb_consumer(const void *fdt, uint32_t dart_ph)
 			uint32_t ph = fdt32_to_cpu(iommus[i++]);
 
 			if (ph == dart_ph)
-				return true;
+				return node;
 			int tgt = fdt_node_offset_by_phandle(fdt, ph);
 			int cells = 1;
 
@@ -1364,7 +1364,7 @@ static bool gl2_dt_dart_has_usb_consumer(const void *fdt, uint32_t dart_ph)
 			i += cells;
 		}
 	}
-	return false;
+	return 0;
 }
 
 static bool gl2_dt_pmgr_domain_is_protected_rec(const void *fdt, int ps_node,
@@ -1442,6 +1442,82 @@ bool gl2_dt_read_pmgr_psreg(const void *fdt, int ps_node, uint64_t *ps_pa_out)
 	return true;
 }
 
+static bool gl2_dt_node_enabled(const void *fdt, int node);
+
+/*
+ * A firmware-owned parent prevents recursive power-on, but need not own
+ * the USB controller's domain. Collect the entire dependency tree for
+ * read-only checks at both probe and ADOPT. Bound the walk including
+ * repeated parents so a cycle or an oversized tree cannot be truncated.
+ */
+uint32_t gl2_dt_usb_fabric_psregs(const void *fdt, int node,
+				  uint64_t *regs, const char **names, struct gl2_usb_pd *policy)
+{
+	int len, nodes[GL2_PT_PROBE_MAX_PDS];
+	const fdt32_t *pd = fdt_getprop(fdt, node, "power-domains", &len);
+	struct gl2_usb_pd masks = { 0 };
+	uint32_t direct_parents = 0U;
+	bool common = false;
+	uint32_t count = 1U;
+
+	if (!pd || len != 4 || !gl2_dt_node_enabled(fdt, node))
+		return 0;
+	nodes[0] = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(*pd));
+	for (uint32_t i = 0; i < count; i++) {
+		int ps = nodes[i];
+
+		if (ps < 0 || !gl2_dt_node_enabled(fdt, ps) || !gl2_dt_is_pmgr_pwrstate(fdt, ps) ||
+		    fdt_getprop(fdt, ps, "apple,consumer-switched", NULL) ||
+		    fdt_getprop(fdt, ps, "apple,auto-managed", NULL) ||
+		    fdt_getprop(fdt, ps, "apple,auto-pm", NULL) ||
+		    fdt_getprop(fdt, ps, "apple,externally-clocked", NULL))
+			return 0;
+		/* Only the direct domain and its common parent are switchable.
+		 * Keep every other ancestor in the inventory, even when its
+		 * status word cannot indicate whether the child is powered.
+		 */
+		bool firmware = fdt_getprop(fdt, ps, "apple,firmware-owned", NULL);
+		bool always_on = fdt_getprop(fdt, ps, "apple,always-on", NULL);
+
+		if (fdt_getprop(fdt, ps, "apple,inherited-on", NULL) ||
+		    (firmware && always_on) || (!i && (firmware || always_on)))
+			return 0;
+		if (firmware)
+			masks.firmware |= 1U << i;
+		else if (always_on)
+			masks.always_on |= 1U << i;
+		else if (i) {
+			if (i > direct_parents || common)
+				return 0;
+			common = true;
+		}
+		if (names) {
+			names[i] = fdt_get_name(fdt, ps, NULL);
+			if (!names[i])
+				return 0;
+		}
+		const fdt32_t *cells = fdt_getprop(fdt, ps, "#power-domain-cells", &len);
+
+		if (!cells || len != 4 || fdt32_to_cpu(*cells) != 0U ||
+		    !gl2_dt_read_pmgr_psreg(fdt, ps, &regs[i]))
+			return 0;
+		pd = fdt_getprop(fdt, ps, "power-domains", &len);
+		if (!pd && len == -FDT_ERR_NOTFOUND)
+			continue;
+		if (!pd || len <= 0 || len % 4 ||
+		    (uint32_t)(len / 4) > GL2_PT_PROBE_MAX_PDS - count)
+			return 0;
+		if (i == 0U)
+			direct_parents = len / 4;
+		for (int k = 0; k < len / 4; k++)
+			nodes[count++] = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(pd[k]));
+	}
+	if (!masks.firmware || !common)
+		return 0;
+	*policy = masks;
+	return count;
+}
+
 static int gl2_dt_record_dart_pd_psregs(struct gl2_pt_state *pt, const void *fdt,
 					int node, uint32_t mmio_idx)
 {
@@ -1458,6 +1534,24 @@ static int gl2_dt_record_dart_pd_psregs(struct gl2_pt_state *pt, const void *fdt
 
 	r->pd_start = (uint16_t)pt->dma.pd_psreg_count;
 	r->pd_count = 0U;
+
+	if (r->state & GL2_DMA_MMIO_S_DEFER_USB) {
+		uint64_t regs[GL2_PT_PROBE_MAX_PDS];
+		uint32_t count = gl2_dt_usb_fabric_psregs(fdt, node, regs, NULL,
+							      &pt->dma.usb_pd[mmio_idx]);
+
+		if (count) {
+			if (count > GL2_PT_MAX_DMA_PD_REGS - pt->dma.pd_psreg_count)
+				return -1;
+			memcpy(&pt->dma.pd_psregs[r->pd_start], regs, count * sizeof(*regs));
+			pt->dma.pd_psreg_count += count;
+			r->pd_count = (uint8_t)count;
+			/* A live translation was also observed on an unlocked bank. */
+			if (r->reason == GL2_DMA_INV_REASON_UNMED_LIVE_USB)
+				r->state |= GL2_DMA_MMIO_S_PROBED;
+			return 0;
+		}
+	}
 
 	for (int i = 0; i < nwords; i++) {
 		int ps = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(pd[i]));
@@ -1518,8 +1612,11 @@ static int gl2_dt_find_defer_usb_dart_node(const struct gl2_pt_state *pt,
 		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 
 		if (r->kind == GL2_PT_DMA_MMIO_KIND_DART && r->pa_base == pa &&
-		    r->size == sz && (r->state & GL2_DMA_MMIO_S_DEFER_USB))
-			return (int)i;
+		    r->size == sz && (r->state & GL2_DMA_MMIO_S_DEFER_USB)) {
+			uint8_t group = pt->dma.usb_group[i];
+
+			return group ? (int)group - 1 : (int)i;
+		}
 	}
 	return -1;
 }
@@ -1637,8 +1734,6 @@ static bool gl2_dt_node_targets_mediated_dart(const struct gl2_pt_state *pt,
 }
 
 #define GL2_DT_ISP_DAPF_CTRL_MMIO	0x31U
-
-static bool gl2_dt_node_enabled(const void *fdt, int node);
 
 /* Whether leaf_mmio[] may hold [@pa, @pa + @size): not monitor memory, not a mediated window. */
 static bool gl2_dt_leaf_mmio_addable(const struct gl2_pt_state *pt, uint64_t pa,
@@ -1860,6 +1955,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 	if (!pt || !fdt || fdt_check_header(fdt) != 0)
 		return -1;
 
+	int usb_nodes[GL2_PT_MAX_DMA_MMIO] = { 0 };
 	size_t total = 0, unmed = 0;
 	int node = -1;
 	int depth = 0;
@@ -1871,6 +1967,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 		bool ro_only = false;
 		bool probed = false;
 		bool defer_usb = false;
+		int usb_node = 0;
 		uint8_t reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED;
 
 		if (!gl2_dt_classify_node(fdt, node, &kind, &flags, &unmediated, &is_smmu))
@@ -1938,6 +2035,8 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 		if (kind == GL2_PT_DMA_MMIO_KIND_DART && !unmediated && !ro_only) {
 			uint32_t ph = fdt_get_phandle(fdt, node);
 
+			if (probe_fn)
+				usb_node = gl2_dt_dart_usb_consumer(fdt, ph);
 			if (fdt_getprop(fdt, node, "apple,bypass-sids", NULL) ||
 			    fdt_getprop(fdt, node, "apple,bypass-handoff-streams", NULL) ||
 			    fdt_getprop(fdt, node, "apple,retain-translation", NULL) ||
@@ -1969,9 +2068,8 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 					unmediated = true;
 					reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_POWER_FAIL;
 				} else if (probe_fn) {
-					bool may_inherit = gl2_dt_dart_has_usb_consumer(fdt, ph);
 					enum gl2_pt_dart_probe_result pr =
-						probe_fn(fdt, node, pa, size, flags, may_inherit,
+						probe_fn(fdt, node, pa, size, flags, usb_node != 0,
 							 opaque);
 
 					switch (pr) {
@@ -1982,6 +2080,14 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 					case GL2_DART_PROBE_MEDIATED_QUIESCED:
 						probed = true;
 						reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED_QUIESCED;
+						break;
+					case GL2_DART_PROBE_DEFER_USB_IDLE:
+					case GL2_DART_PROBE_DEFER_USB_GATED:
+						probed = pr == GL2_DART_PROBE_DEFER_USB_IDLE;
+						unmediated = true;
+						defer_usb = true;
+						/* No failure or live translation to report. */
+						reason = (uint8_t)GL2_DMA_INV_REASON_MEDIATED;
 						break;
 					case GL2_DART_PROBE_DEFER_USB:
 						unmediated = true;
@@ -2015,6 +2121,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 		if (gl2_pt_dma_inventory_add(pt, pa, size, kind, flags, unmediated) != 0)
 			return -1;
 		if (pt->dma.mmio_count > before) {
+			usb_nodes[before] = usb_node;
 			pt->dma.mmio[before].reason = reason;
 			if (ro_only)
 				pt->dma.mmio[before].state |= GL2_DMA_MMIO_S_RO_ONLY;
@@ -2060,6 +2167,35 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				}
 			}
 		}
+	}
+
+	/* Linux cannot share a DMA domain between mediated and unmediated
+	 * banks. Keep the whole USB fabric group out if one failed at install.
+	 * Otherwise give its conditional leaves a single owner at ADOPT.
+	 */
+	for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+		struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+		if (!usb_nodes[i] || !pt->dma.usb_pd[i].firmware)
+			continue;
+		uint32_t first = i;
+
+		for (uint32_t j = 0; j < pt->dma.mmio_count; j++) {
+			const struct gl2_pt_dma_mmio_range *other = &pt->dma.mmio[j];
+
+			if (usb_nodes[j] != usb_nodes[i])
+				continue;
+			if (!(other->state & GL2_DMA_MMIO_S_DEFER_USB) &&
+			    (other->state & GL2_DMA_MMIO_S_UNMEDIATED)) {
+				r->state &= ~GL2_DMA_MMIO_S_DEFER_USB;
+				r->reason = other->reason;
+				break;
+			}
+			if (j < first && pt->dma.usb_pd[j].firmware)
+				first = j;
+		}
+		if (r->state & GL2_DMA_MMIO_S_DEFER_USB)
+			pt->dma.usb_group[i] = (uint8_t)(first + 1U);
 	}
 
 	if (gl2_dt_collect_leaf_mmio(pt, fdt) != 0)
