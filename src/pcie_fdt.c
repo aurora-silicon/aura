@@ -254,7 +254,7 @@ int pcie_prepare_fdt(void *dt)
         return 0;
 
     while ((host = fdt_node_offset_by_compatible(dt, host, "apple,t8132-pcie")) >= 0) {
-        if (!pcie_fdt_node_enabled(dt, host))
+        if (!pcie_fdt_node_populated(dt, host))
             continue;
 
         int port;
@@ -292,7 +292,7 @@ int pcie_handoff_fdt(void *dt)
         return 0;
 
     while ((host = fdt_node_offset_by_compatible(dt, host, "apple,t8132-pcie")) >= 0) {
-        if (!pcie_fdt_node_enabled(dt, host))
+        if (!pcie_fdt_node_populated(dt, host))
             continue;
 
         int port;
