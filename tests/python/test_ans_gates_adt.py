@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Which gates pmgr_adt_power_disable_under() powers off for ANS, on real ADTs.
+"""Which gates pmgr_adt_power_disable_under() powers off for ANS, on synthetic and real ADTs.
 
 The real pmgr.c runs on the PMGR table and APCIe power-gates of each ADT text dump in
 AURA_ADT_DUMPS (proxyclient's format, as in GravityLinux/adt-collection). Skipped without it.
@@ -69,7 +69,8 @@ typedef uint64_t u64;
 #define PACKED __attribute__((packed))
 #define COLD_TEXT
 #define T8140 0x8140
-#define ADT_GETPROP(a, n, p, v) (-1)
+#define ADT_GETPROP(a, n, p, v) (!strcmp(p, "die-count") ? (*(v) = die_count, 0) : -1)
+static int die_count = 1;
 static int chip_id;
 static void *adt = (void *)1;
 static const void *devices_prop;
@@ -122,6 +123,49 @@ static void udelay(u32 us) {}
 """
 
 
+def run_gates(tmp_path, fixture):
+    strip = lambda t: "\n".join(l for l in t.splitlines() if not l.startswith("#include"))
+    program = HARNESS + strip((REPO / "src/pmgr.h").read_text()) + strip((REPO / "src/pmgr.c").read_text())
+    program += fixture
+    binary = tmp_path / "ans-gates"
+    cc = os.environ.get("CC", "cc")
+    subprocess.run([cc, "-std=gnu11", "-w", "-x", "c", "-", "-o", str(binary)],
+                   input=program, text=True, check=True)
+    return subprocess.run([str(binary)], capture_output=True, text=True, check=True, timeout=10).stdout
+
+
+def test_ans_gates_per_die(tmp_path):
+    out = run_gates(tmp_path, r"""
+const u32 ps_regs[] = {0, 0, 0};
+const u32 ps_regs_len = sizeof(ps_regs);
+const bool ps_groups = false;
+#define DIE1(id) (FIELD_PREP(PMGR_DIE_ID, 1) | (id))
+/* Repeat the child through a virtual gate, and include an unrelated gate. */
+const u32 gates[] = {1, DIE1(1), DIE1(3), 2, DIE1(2), 3, DIE1(4)};
+const u32 gates_len = sizeof(gates);
+static struct pmgr_device table[] = {
+    {.id2 = 1, .name = "ANS"},
+    {.id2 = 2, .u16id.parent = {1}, .addr_offset = 1, .name = "CHILD"},
+    {.id2 = 3, .u16id.parent = {2}, .flags = PMGR_FLAG_VIRTUAL, .name = "VIRTUAL"},
+    {.id2 = 4, .addr_offset = 2, .name = "OTHER"},
+};
+
+int main(void)
+{
+    die_count = 2;
+    devices_prop = table;
+    devices_len = sizeof(table);
+    assert(pmgr_init() == 0);
+    assert(pmgr_adt_power_disable_under("/arm-io/apcie", "ANS") == 0);
+    return 0;
+}
+""")
+    lowered = [int(line.split()[1], 16) for line in out.splitlines() if line.startswith("LOWER ")]
+    assert len(lowered) == 4
+    for base in (0x2d0000000, 0x2d0000000 + 0x2000000000):
+        assert lowered.index(base + 8) < lowered.index(base)
+
+
 @pytest.mark.skipif(not DUMPS, reason="set AURA_ADT_DUMPS to a directory of ADT text dumps")
 @pytest.mark.parametrize("dump", DUMPS, ids=lambda p: p.stem)
 def test_ans_gates(tmp_path, dump):
@@ -134,7 +178,6 @@ def test_ans_gates(tmp_path, dump):
         pytest.skip(f"{dump.stem}: no apcie or apcie0 node with power-gates")
     gates = power_gates(text, node)
 
-    strip = lambda t: "\n".join(l for l in t.splitlines() if not l.startswith("#include"))
     # Newer PMGRs place each power word by group and offset (ps-groups), older ones by register
     # and index (ps-regs).
     groups = any(d.get("offset") for d in devices.values())
@@ -148,8 +191,7 @@ def test_ans_gates(tmp_path, dump):
         for d in devices.values())
     addr = (lambda d: 0x2d0000000 + reg(d) * 0x10000 +
             (d.get("offset", 0) if groups else d.get("psidx", 0) * 8))
-    program = HARNESS + strip((REPO / "src/pmgr.h").read_text()) + strip((REPO / "src/pmgr.c").read_text())
-    program += "const u32 ps_regs[] = {%s};\nconst u32 ps_regs_len = sizeof(ps_regs);\n" % ", ".join(
+    program = "const u32 ps_regs[] = {%s};\nconst u32 ps_regs_len = sizeof(ps_regs);\n" % ", ".join(
         "0, %d, 0" % (r * 0x10000) for r in range(nregs))
     program += "const u32 gates[] = {%s};\nconst u32 gates_len = sizeof(gates);\n" % ", ".join(map(str, gates))
     program += "const bool ps_groups = %d;\n" % groups
@@ -165,10 +207,7 @@ int main(void)
     return 0;
 }
 """.replace("%s", node)
-    binary = tmp_path / "ans-gates"
-    subprocess.run(["cc", "-std=gnu11", "-w", "-x", "c", "-", "-o", str(binary)], input=program,
-                   text=True, check=True)
-    out = subprocess.run([str(binary)], capture_output=True, text=True, check=True).stdout
+    out = run_gates(tmp_path, program)
 
     by_addr = {addr(d): d["name"] for d in devices.values() if not d.get("no_ps")}
     lowered = [by_addr[int(l.split()[1], 16)] for l in out.splitlines() if l.startswith("LOWER ")]
