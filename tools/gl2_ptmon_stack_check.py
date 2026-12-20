@@ -63,11 +63,11 @@ def parse_call_graph(objdump_bin, elf_path):
         text=True,
         stderr=subprocess.STDOUT,
     )
-    func_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+    func_re = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:")
     # Match direct calls (`bl`) and cross-function tail jumps (`b`, `b.<cc>`,
-    # `cbz`, `cbnz`, `tbz`, `tbnz`) targeting `<sym>` with no `+0x...` offset.
+    # `cbz`, `cbnz`, `tbz`, `tbnz`) with exact target address and `<sym>`.
     call_re = re.compile(
-        r"\t(?:bl|b(?:\.[a-z]{2})?|cbn?z|tbn?z)\t.*<([^>+]+)>$"
+        r"\t(?:bl|b(?:\.[a-z]{2})?|cbn?z|tbn?z)\t.*?\b(?:0x)?([0-9a-fA-F]+)\s+<([^>+]+)>$"
     )
     # Match any indirect call or branch (including pointer-authenticated forms).
     indirect_re = re.compile(r"\t(blr|br)(?:a[ab]z?)?\t([xw]\d+|lr|xzr)\b")
@@ -85,7 +85,23 @@ def parse_call_graph(objdump_bin, elf_path):
     add_sp_re = re.compile(r"\tadd\tsp,\s*sp,\s*#(0x[0-9a-fA-F]+|\d+)")
     post_sp_re = re.compile(r"\t(?:ldp|ldr[bh]?)\t.*\[sp\],\s*#(0x[0-9a-fA-F]+|\d+)")
 
+    lines = out.splitlines()
+    # Disambiguate local symbols that share a name across TUs (for example
+    # Clang's per-object OUTLINED_FUNCTION_* stubs) by keying them by address.
+    name_addrs = {}
+    for line in lines:
+        m = func_re.match(line)
+        if m:
+            addr = int(m.group(1), 16)
+            name = m.group(2)
+            name_addrs.setdefault(name, set()).add(addr)
+    dup_names = {name for name, addrs in name_addrs.items() if len(addrs) > 1}
+
+    def sym_key(addr, name):
+        return f"{name}@0x{addr:x}" if name in dup_names else name
+
     cur = None
+    cur_name = None
     edges = {}
     asm_frames = {}
     unknown_indirect = []
@@ -93,10 +109,11 @@ def parse_call_graph(objdump_bin, elf_path):
     adr_regs = set()
     jt_regs = set()
 
-    for line in out.splitlines():
+    for line in lines:
         m = func_re.match(line)
         if m:
-            cur = m.group(1)
+            cur_name = m.group(2)
+            cur = sym_key(int(m.group(1), 16), cur_name)
             edges.setdefault(cur, set())
             asm_frames.setdefault(cur, 0)
             sp_depth = 0
@@ -138,7 +155,7 @@ def parse_call_graph(objdump_bin, elf_path):
 
         # Update intra-function jump-table register tracking.
         am_jt = adr_jt_re.search(line)
-        if am_jt and am_jt.group(2) == cur:
+        if am_jt and am_jt.group(2) == cur_name:
             adr_regs.add(am_jt.group(1))
             jt_regs.discard(am_jt.group(1))
         else:
@@ -154,11 +171,13 @@ def parse_call_graph(objdump_bin, elf_path):
 
         cm = call_re.search(line)
         if cm:
-            tgt = cm.group(1)
+            tgt_addr = int(cm.group(1), 16)
+            tgt_name = cm.group(2)
+            tgt = sym_key(tgt_addr, tgt_name)
             if "\tbl\t" in line:
                 adr_regs.clear()
                 jt_regs.clear()
-            if tgt != cur and not tgt.startswith(".L"):
+            if tgt != cur and not tgt_name.startswith(".L"):
                 edges[cur].add(tgt)
 
     for src, tgts in KNOWN_INDIRECT_EDGES.items():

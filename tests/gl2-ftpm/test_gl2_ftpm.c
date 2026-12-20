@@ -147,9 +147,9 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 	uint8_t cap[22] = { 0x80, 1, 0, 0, 0, 22, 0, 0, 1, 0x7a, 0, 0, 0, 2 };
 	ftpm_put_be32(cap + 18, UINT32_MAX);
 	assert(!submit_tpm2(mb, cap, sizeof(cap), NULL, NULL));
-	assert(ftpm_get_be32(mb->resp_buf + 15) == 19);
+	assert(ftpm_get_be32(mb->resp_buf + 15) == 31);
 	uint32_t last = 0;
-	for (unsigned i = 0; i < 19; i++) {
+	for (unsigned i = 0; i < 31; i++) {
 		uint32_t attr = ftpm_get_be32(mb->resp_buf + 19 + i * 4);
 		uint32_t cc = attr & 0xffff;
 		assert(cc > last);
@@ -157,7 +157,8 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 		assert(!!(attr & (1U << 28)) == (cc == TPM2_CC_CREATE_PRIMARY ||
 			cc == TPM2_CC_LOAD || cc == TPM2_CC_START_AUTH_SESSION ||
 			cc == TPM2_CC_CONTEXT_LOAD));
-		if (cc == TPM2_CC_START_AUTH_SESSION)
+		if (cc == TPM2_CC_START_AUTH_SESSION || cc == TPM2_CC_CERTIFY ||
+		    cc == TPM2_CC_OBJECT_CHANGE_AUTH)
 			assert(((attr >> 25) & 7) == 2);
 		for (unsigned j = 0; j < sizeof(refused) / sizeof(refused[0]); j++)
 			assert(cc != refused[j]);
@@ -480,7 +481,16 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	assert(submit_wire(mb, cmd, p) > 20);
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
 	uint32_t kh_h = ftpm_get_be32(mb->resp_buf + 10);
-	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_OBJECT_MEMORY);
+	/* Fill remaining transient object slots and verify OBJECT_MEMORY when full. */
+	uint32_t extra_objs[GL2_FTPM_MAX_OBJECTS];
+	uint32_t extra_obj_cnt = 0;
+	while (submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SUCCESS) {
+		assert(extra_obj_cnt < GL2_FTPM_MAX_OBJECTS);
+		extra_objs[extra_obj_cnt++] = ftpm_get_be32(mb->resp_buf + 10);
+	}
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_OBJECT_MEMORY);
+	for (uint32_t i = 0; i < extra_obj_cnt; i++)
+		assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, extra_objs[i]));
 	cmd[p - 1] ^= 1;
 	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_INTEGRITY);
 	cmd[p - 1] ^= 1;
@@ -515,10 +525,15 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
 	assert(submit_wire(mb, cmd, p) == 32);
 	uint32_t pol_sh = ftpm_get_be32(mb->resp_buf + 10);
-	assert(!submit_tpm2(mb, cmd, p, NULL, NULL));
-	uint32_t spare = ftpm_get_be32(mb->resp_buf + 10);
-	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SESSION_MEMORY);
-	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, spare));
+	uint32_t spares[GL2_FTPM_MAX_SESSIONS];
+	uint32_t spare_cnt = 0;
+	while (submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SUCCESS) {
+		assert(spare_cnt < GL2_FTPM_MAX_SESSIONS);
+		spares[spare_cnt++] = ftpm_get_be32(mb->resp_buf + 10);
+	}
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SESSION_MEMORY);
+	for (uint32_t i = 0; i < spare_cnt; i++)
+		assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, spares[i]));
 	ftpm_put_be16(cmd + 18, UINT16_MAX);
 	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SIZE);
 
@@ -834,7 +849,7 @@ int main(int argc, char **argv)
 		assert(clen == 27);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == 0);
 		assert(ftpm_get_be32(mb->resp_buf + 19) == 0x129U);
-		assert(ftpm_get_be32(mb->resp_buf + 23) == 19U);
+		assert(ftpm_get_be32(mb->resp_buf + 23) == 31U);
 	}
 
 	/* 10. Two-pass PCR_Extend: malformed 2nd digest MUST leave PCR 16 untouched */

@@ -52,8 +52,8 @@ are relative to the base of that reservation. The end is exclusive.
 | Range | Owner and use |
 | --- | --- |
 | `0x00000–0x20000` | One resident image, selected at boot |
-| `0x20000–0x22800` | Private fTPM state, including command scratch |
-| `0x22800–0x40000` | Private page-table monitor state |
+| `0x20000–0x23400` | Private fTPM state, including command scratch |
+| `0x23400–0x40000` | Private page-table monitor state |
 | `0x40000–0x44000` | Read-only fTPM view and event log |
 | `0x44000–0x48000` | Monitor diagnostics and reset milestones |
 | `0x48000–0x4C000` | 128-byte crash record followed by reserved space |

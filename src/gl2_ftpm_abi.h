@@ -28,7 +28,7 @@
 #define GL2_FTPM_CODE_SIZE	_GL2_U(0x20000)
 #define GL2_FTPM_STATE_OFF	_GL2_U(0x20000)
 #define GL2_FTPM_STATE_SIZE	_GL2_U(0x20000)
-#define GL2_PT_STATE_SUBOFF	_GL2_U(0x02800) /* sub-offset inside STATE for page-table monitor */
+#define GL2_PT_STATE_SUBOFF	_GL2_U(0x03400) /* sub-offset inside STATE for page-table monitor */
 #define GL2_PT_STATE_OFF	(GL2_FTPM_STATE_OFF + GL2_PT_STATE_SUBOFF)
 #define GL2_FTPM_RO_OFF		_GL2_U(0x40000)
 #define GL2_FTPM_RO_SIZE	_GL2_U(0x10000)
@@ -166,26 +166,33 @@ struct gl2_ftpm_ro_view {
 };
 
 /* Private bookkeeping only. A zero public length or session type means free. */
-#define GL2_FTPM_MAX_OBJECTS	3U
-#define GL2_FTPM_MAX_SESSIONS	3U
+#define GL2_FTPM_MAX_OBJECTS	4U
+#define GL2_FTPM_MAX_SESSIONS	4U
 #define GL2_FTPM_SECRET_MAX	48U
+#define GL2_FTPM_AUTH_MAX	32U
+#define GL2_FTPM_PUB_MAX	128U
 
 struct gl2_ftpm_obj {
 	uint8_t pub_len;
 	uint8_t secret_len;
-	uint8_t pub[90]; /* largest supported TPMT_PUBLIC is the storage primary */
+	uint8_t auth_len;
+	uint8_t kind;
+	uint8_t pub[GL2_FTPM_PUB_MAX];
 	uint8_t secret[GL2_FTPM_SECRET_MAX];
+	uint8_t auth[GL2_FTPM_AUTH_MAX];
 	uint8_t parent_qn[34];
 };
 
 struct gl2_ftpm_session {
 	uint64_t saved; /* nonzero while a one-use context is outstanding */
 	uint32_t pcr_gen;
-	uint8_t type;
-	uint8_t bound;
+	uint32_t cmd_code; /* 0 = unrestricted; otherwise required TPM2_CC_* */
+	uint8_t type; /* 0 = free; 1 = HMAC, 2 = POLICY, 3 = TRIAL */
+	uint8_t bound; /* policy/auth requirement flags */
 	uint8_t stale;
 	uint8_t nonce_len;
 	uint8_t digest[32];
+	uint8_t nonce_tpm[32];
 };
 
 /* Lives in STATE (G:RW, N:--): completely unreadable and unwritable by normal EL2. */

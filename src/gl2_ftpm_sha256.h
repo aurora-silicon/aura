@@ -17,13 +17,13 @@ static inline uint32_t ftpm_ror32(uint32_t x, uint32_t n)
 	return (x >> n) | (x << (32 - n));
 }
 
-static inline uint32_t ftpm_get_be32(const uint8_t *p)
+static __attribute__((noinline, unused)) uint32_t ftpm_get_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static inline void ftpm_put_be32(uint8_t *p, uint32_t v)
+static __attribute__((noinline, unused)) void ftpm_put_be32(uint8_t *p, uint32_t v)
 {
 	p[0] = (uint8_t)(v >> 24);
 	p[1] = (uint8_t)(v >> 16);
@@ -31,12 +31,12 @@ static inline void ftpm_put_be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)v;
 }
 
-static inline uint16_t ftpm_get_be16(const uint8_t *p)
+static __attribute__((noinline, unused)) uint16_t ftpm_get_be16(const uint8_t *p)
 {
 	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
-static inline void ftpm_put_be16(uint8_t *p, uint16_t v)
+static __attribute__((noinline, unused)) void ftpm_put_be16(uint8_t *p, uint16_t v)
 {
 	p[0] = (uint8_t)(v >> 8);
 	p[1] = (uint8_t)v;
@@ -109,21 +109,21 @@ static inline void ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
 		((volatile uint32_t *)w)[i] = 0;
 }
 
-static inline void ftpm_sha256_init(struct ftpm_sha256_ctx *ctx)
+static __attribute__((noinline, unused)) void ftpm_sha256_init(struct ftpm_sha256_ctx *ctx)
 {
-	ctx->h[0] = 0x6a09e667U;
-	ctx->h[1] = 0xbb67ae85U;
-	ctx->h[2] = 0x3c6ef372U;
-	ctx->h[3] = 0xa54ff53aU;
-	ctx->h[4] = 0x510e527fU;
-	ctx->h[5] = 0x9b05688cU;
-	ctx->h[6] = 0x1f83d9abU;
-	ctx->h[7] = 0x5be0cd19U;
+	static const uint32_t iv[8] = {
+		0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+		0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+	};
+
+	for (int i = 0; i < 8; i++)
+		ctx->h[i] = iv[i];
 	ctx->total_len = 0;
 	ctx->buf_len = 0;
 }
 
-static inline void ftpm_sha256_update(struct ftpm_sha256_ctx *ctx, const void *data, size_t len)
+static __attribute__((noinline, unused)) void
+ftpm_sha256_update(struct ftpm_sha256_ctx *ctx, const void *data, size_t len)
 {
 	const uint8_t *p = (const uint8_t *)data;
 
@@ -150,7 +150,8 @@ static inline void ftpm_sha256_update(struct ftpm_sha256_ctx *ctx, const void *d
 		ctx->buf[ctx->buf_len++] = *p++;
 }
 
-static inline void ftpm_sha256_final(struct ftpm_sha256_ctx *ctx, uint8_t out[32])
+static __attribute__((noinline, unused)) void
+ftpm_sha256_final(struct ftpm_sha256_ctx *ctx, uint8_t out[32])
 {
 	uint64_t bits = ctx->total_len * 8ULL;
 	uint32_t i;
@@ -173,7 +174,8 @@ static inline void ftpm_sha256_final(struct ftpm_sha256_ctx *ctx, uint8_t out[32
 		ftpm_put_be32(out + 4 * i, ctx->h[i]);
 }
 
-static inline void ftpm_sha256_once(const void *data, size_t len, uint8_t out[32])
+static __attribute__((noinline, unused)) void
+ftpm_sha256_once(const void *data, size_t len, uint8_t out[32])
 {
 	struct ftpm_sha256_ctx ctx;
 
@@ -182,29 +184,35 @@ static inline void ftpm_sha256_once(const void *data, size_t len, uint8_t out[32
 	ftpm_sha256_final(&ctx, out);
 }
 
-static inline void ftpm_hmac_sha256(const uint8_t key[32], const void *msg, size_t msg_len,
-				    uint8_t out[32])
+static __attribute__((noinline)) void
+ftpm_hmac_sha256_var(const uint8_t *key, size_t key_len,
+		     const void *msg, size_t msg_len,
+		     uint8_t out[32])
 {
 	struct ftpm_sha256_ctx ctx;
 	uint8_t pad[64];
 	uint8_t inner[32];
-	int i;
+	size_t i;
 
-	for (i = 0; i < 32; i++)
-		pad[i] = key[i] ^ 0x36;
-	for (i = 32; i < 64; i++)
-		pad[i] = 0x36;
+	for (i = 0; i < 64; i++)
+		pad[i] = 0;
+	if (key_len > 64) {
+		ftpm_sha256_once(key, key_len, pad);
+	} else {
+		for (i = 0; i < key_len; i++)
+			pad[i] = key[i];
+	}
 
+	for (i = 0; i < 64; i++)
+		pad[i] ^= 0x36;
 	ftpm_sha256_init(&ctx);
 	ftpm_sha256_update(&ctx, pad, 64);
 	ftpm_sha256_update(&ctx, msg, msg_len);
 	ftpm_sha256_final(&ctx, inner);
 
-	for (i = 0; i < 32; i++)
-		pad[i] = key[i] ^ 0x5c;
-	for (i = 32; i < 64; i++)
-		pad[i] = 0x5c;
-
+	/* 0x36 ^ 0x5c == 0x6a flips ipad into opad in place. */
+	for (i = 0; i < 64; i++)
+		pad[i] ^= 0x6a;
 	ftpm_sha256_init(&ctx);
 	ftpm_sha256_update(&ctx, pad, 64);
 	ftpm_sha256_update(&ctx, inner, 32);
@@ -214,8 +222,14 @@ static inline void ftpm_hmac_sha256(const uint8_t key[32], const void *msg, size
 		((volatile uint8_t *)pad)[i] = 0;
 	for (i = 0; i < 32; i++)
 		((volatile uint8_t *)inner)[i] = 0;
-	for (size_t j = 0; j < sizeof(ctx); j++)
-		((volatile uint8_t *)&ctx)[j] = 0;
+	for (i = 0; i < sizeof(ctx); i++)
+		((volatile uint8_t *)&ctx)[i] = 0;
+}
+
+static inline void ftpm_hmac_sha256(const uint8_t key[32], const void *msg, size_t msg_len,
+				    uint8_t out[32])
+{
+	ftpm_hmac_sha256_var(key, 32, msg, msg_len, out);
 }
 
 #endif /* __GL2_FTPM_SHA256_H__ */
