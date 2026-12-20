@@ -14033,9 +14033,11 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (strncmp(name, dt_prefix, dt_prefix_len))
                 continue;
 
-            /* Disabled descriptions may share live PHYs/DARTs with a DRD. */
-            const char *status = fdt_getprop(dt, node, "status", NULL);
-            if (status && !strcmp(status, "disabled"))
+            /* Unavailable descriptions may share live PHYs/DARTs with a DRD. */
+            int len;
+            const char *status = fdt_getprop(dt, node, "status", &len);
+            if (status && !(len == sizeof("okay") && !memcmp(status, "okay", len)) &&
+                !(len == sizeof("ok") && !memcmp(status, "ok", len)))
                 continue;
 
             u64 addr;
@@ -14078,13 +14080,9 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
                 }
             }
 
-            status = fdt_getprop(dt, node, "status", NULL);
-            if (!status || strcmp(status, "disabled")) {
-                printf("FDT: Disabling missing device %s/%s\n", path, name);
-
-                if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
-                    bail_cleanup("FDT: failed to set status property of %s/%s\n", path, name);
-            }
+            printf("FDT: Disabling missing device %s/%s\n", path, name);
+            if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
+                bail_cleanup("FDT: failed to set status property of %s/%s\n", path, name);
 
             // disable child devices
             int child;
