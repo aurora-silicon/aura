@@ -742,7 +742,9 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             int result = request->opcode == P_HV_WINDOWS_N1_ACQUIRE
                              ? hv_windows_n1_acquire((void *)request->args[0], request->args[1])
                              : hv_windows_n1_prepare((void *)request->args[0], request->args[1]);
-            if (result)
+            /* On J714s (T6050), -1 means N1 failed cleanly with PERST held so
+             * Windows can continue booting without N1; only -2 (unproved drain) quarantines. */
+            if (result && (chip_id != T6050 || result == -2))
                 hv_windows_quarantine();
             reply->retval = result;
         }

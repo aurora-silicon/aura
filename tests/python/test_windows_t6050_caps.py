@@ -166,3 +166,43 @@ def test_nvme_does_not_adopt_quiesced_ans_or_keep_stale_sart_snapshot():
     init_fn = text[text.index("bool nvme_init(void)"):]
     init_fn = init_fn[:init_fn.index("\nsetup_controller:")]
     assert "earlier = running && (read32(nvme_base + NVME_CC) & NVME_CC_EN)" in init_fn
+
+
+def test_j714s_n1_profile_and_descriptor(tmp_path):
+    import struct
+    fd = tmp_path / "mu.fd"
+    fd.write_bytes(bytes(range(256)) * 64)
+    profile = {
+        "schema": "aura.windows.boot.v1",
+        "name": "j714s-n1-fixture",
+        "target": {"chip_id": "0x6050", "model": "Mac17,9"},
+        "mu": {
+            "path": fd.name,
+            "sha256": hashlib.sha256(fd.read_bytes()).hexdigest(),
+            "entry_offset": "0x0",
+        },
+        "usb": "passthrough-adt",
+        "mtp": "rtkit-handoff",
+        "n1": "j714s-v1",
+        "guest_compatibility": "absent-pmuv3-undef",
+        "framebuffer": "bgra-shadow",
+        "nested_el2": True,
+        "tso": True,
+    }
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile))
+    plan = windows.plan_profile(path)
+    assert plan.n1 == "j714s-v1"
+
+    desc = bytearray(windows.N1_BYTES)
+    struct.pack_into("<IHHIIII4H", desc, 0,
+                     0x4831574e, 1, windows.N1_BYTES, 7, 0x6050, 0x08, 0x32354776,
+                     0x100, 0x101, 0x102, 0)
+    for i, (base, size) in enumerate(windows.N1_RESOURCES_J714S):
+        struct.pack_into("<QQ", desc, 32 + i * 16, base, size)
+    receipt = windows.validate_n1_descriptor(bytes(desc))
+    assert receipt["profile"] == "j714s-v1"
+    assert len(receipt["resources"]) == 6
+
+    hv_init = (REPO / "proxyclient/aura/hv/__init__.py").read_text()
+    assert 'elif self.windows_n1 == "j714s-v1":' in hv_init

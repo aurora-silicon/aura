@@ -2235,6 +2235,11 @@ class HV(Reloadable):
                     raise ValueError(f"N1 handoff profile {self.windows_n1} requires a T8152 target")
                 chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
                 chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
+            elif self.windows_n1 == "j714s-v1":
+                if chosen.chip_id != 0x6050 or getattr(chosen, "board_id", None) != 0x08:
+                    raise ValueError("N1 handoff profile j714s-v1 requires the J714s target")
+                chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
+                chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
             elif self.windows_n1 in ("j815-v1", "j815-acquire-v1"):
                 if chosen.chip_id != 0x8142 or self.adt.model != "Mac17,4":
                     raise ValueError("N1 handoff requires the J815 target")
