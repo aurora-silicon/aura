@@ -423,7 +423,12 @@ struct gl2_pt_host_ops {
 	void (*write_vbar)(uint64_t vbar, void *opaque);
 	void (*write_vttbr)(uint64_t vttbr, void *opaque);
 	void (*write_vtcr)(uint64_t vtcr, void *opaque);
+	void (*write_pan)(uint64_t pan, void *opaque);
 	void (*write_sprr_el0)(uint64_t sprr_perm_el0, void *opaque);
+	uint64_t (*read_hcr)(void *opaque);
+	uint64_t (*read_vttbr)(void *opaque);
+	uint64_t (*read_vtcr)(void *opaque);
+	uint64_t (*read_pan)(void *opaque);
 	void (*s2_tlbi)(uint64_t vttbr, uint64_t tlbi_op,
 			uint64_t arg0, uint64_t arg1, void *opaque);
 	void (*s2_tlbi_vtcr)(uint64_t vtcr, void *opaque);
@@ -666,6 +671,11 @@ static inline bool gl2_pt_cpu_state_is_armed(uint32_t st)
 	return st == GL2_PT_CPU_ARMED || st == GL2_PT_CPU_REARMED;
 }
 
+#define GL2_PT_RESTORE_HCR	(1U << 0)
+#define GL2_PT_RESTORE_VTTBR	(1U << 1)
+#define GL2_PT_RESTORE_VTCR	(1U << 2)
+#define GL2_PT_RESTORE_PAN	(1U << 3)
+
 struct gl2_pt_cpu_state {
 	uint64_t active_user_root_pa;
 	uint64_t active_s2_root_pa;
@@ -696,6 +706,14 @@ struct gl2_pt_cpu_state {
 	int16_t held_valid_deltas[GL2_PT_MAX_BATCH]; /* Deferred PT valid_cnt deltas for abort cleanup */
 	struct gl2_pt_batch_entry batch_entries[GL2_PT_MAX_BATCH];
 	uint64_t batch_old_ptes[GL2_PT_MAX_BATCH];
+	/* Per-CPU temporary register & S2-root pin rollback state for AT_EXEC / STAGE2_TLBI */
+	uint64_t saved_hcr;
+	uint64_t saved_vttbr;
+	uint64_t saved_vtcr;
+	uint64_t saved_pan;
+	uint64_t temp_s2_root_pa;
+	uint32_t temp_s2_root_pages;
+	uint32_t temp_reg_restore_mask; /* GL2_PT_RESTORE_* */
 };
 
 struct gl2_pt_state {

@@ -428,18 +428,22 @@ def memOf (e : Env) : Stores → (W → BitVec 8)
 
 /-- Abstract load: forward a matching 8-byte store, skip stores proved or
     assumed disjoint, and otherwise read the initial memory. -/
+def disjMatch (A : Sym) (n : Nat) (B : Sym) (m : Nat) (d : Disj) : Bool :=
+  linEq d.a A && d.n == n && linEq d.b B && d.m == m
+
 def loadFrom (ctx : Ctx) (A : Sym) (n : Nat) : Stores → Option Sym
   | [] => some (.load n A)
   | (B, m, V) :: rest =>
     if linEq A B && m == n && n == 8 then some V
-    else if disjointLin A n B m || ctx.disj.contains ⟨A, n, B, m⟩ then loadFrom ctx A n rest
+    else if linEq A B && m == n && n == 4 then some (mov32 V)
+    else if disjointLin A n B m || ctx.disj.any (disjMatch A n B m) then loadFrom ctx A n rest
     else none
 
 /-- Disjointness facts a load would need; reported as assumptions to confirm. -/
 def needDisj (A : Sym) (n : Nat) : Stores → List Disj
   | [] => []
   | (B, m, _) :: rest =>
-    if linEq A B && m == n && n == 8 then []
+    if linEq A B && m == n && (n == 8 || n == 4) then []
     else if disjointLin A n B m then needDisj A n rest
     else ⟨A, n, B, m⟩ :: needDisj A n rest
 
@@ -958,7 +962,7 @@ def checkLeaf (img : Image) : Except String Nat := do
 /-! ### SET_USER_PERM and SET_HCR -/
 
 def ptBase : Nat := ramBase
-def cpuOff (cpu : Nat) : Nat := 0x258 + cpu * 0x5e8
+def cpuOff (cpu : Nat) : Nat := 0x258 + cpu * 0x618
 
 /-- Monitor state fields (struct gl2_pt_state and gl2_pt_cpu_state offsets). -/
 structure PtCfg where
@@ -1095,18 +1099,22 @@ def checkSetHcr (img : Image) : Except String Nat := do
 def checkAtExec (img : Image) : Except String Nat := do
   let (f, _) ← img.lookup "gl2_pt_do_at_exec"
   let req := ramBase + 0x400
+  let cpu := ramBase + 0x1000
   let sys0 := fun (r : Nat) => toW (0x7000 + r) <<< 16
   let vttbr : W := 0x0001000080004000
   let run1 (args : List W) (op fl : Nat) : Except String State :=
     call img f args [(req + 0x10, 8, 0x80023558), (req + 0x18, 8, 0x40008003f),
-                     (req + 0x20, 8, 0xffff800012345000), (req + 0x28, 4, op), (req + 0x2c, 4, fl)] sys0
+                     (req + 0x20, 8, 0xffff800012345000), (req + 0x28, 4, op), (req + 0x2c, 4, fl),
+                     (cpu + 0x5e8, 8, 0), (cpu + 0x5f0, 8, 0), (cpu + 0x5f8, 8, 0),
+                     (cpu + 0x600, 8, 0), (cpu + 0x614, 4, 0)] sys0
   let mut n := 0
   for op in [0:8] do
     for fl in [0:4] do
       -- The static function's arguments after clang's argument pruning:
-      -- (req, vttbr), or the C prototype (pt, req, vttbr).
+      -- (cpu, req, vttbr), or the C prototype (pt, cpu, req, vttbr).
       let ok (s : State) : Bool :=
         let restored := [hcrEl2, vttbrEl2, vtcrEl2, pan].all fun r => s.sys r == sys0 r
+        let maskCleared := rd s (cpu + 0x614) 4 == 0
         let atOk := if op < 7 then
           match s.atLog with
           | [a] =>
@@ -1119,9 +1127,9 @@ def checkAtExec (img : Image) : Except String Nat := do
             s.read (xr 0) == 0x0bad_0000_0000
           | _ => false
           else s.atLog.isEmpty && s.read (xr 0) == sys0 parEl1
-        restored && atOk && s.dirty.isEmpty
-      let a := (run1 [toW req, vttbr] op fl).toOption
-      let b := (run1 [0, toW req, vttbr] op fl).toOption
+        restored && maskCleared && atOk && s.dirty.isEmpty
+      let a := (run1 [toW cpu, toW req, vttbr] op fl).toOption
+      let b := (run1 [0, toW cpu, toW req, vttbr] op fl).toOption
       expect (a.any ok || b.any ok) s!"gl2_pt_do_at_exec at_op {op} flags {fl}"
       n := n + 1
   return n
@@ -1168,7 +1176,7 @@ def gateSpecValue (reg : Nat) (others : List Nat) : Spec where
 def ptByte (off : Nat) (mask val : Nat) : KBByte := ⟨offK (.reg (x 0)) off, mask, val⟩
 
 def cpuStateAddr (off : Nat) : Sym :=
-  offK (.app (.maddl true false (x 0) (x 0) (x 1) (x 2)) 0 (.reg (x 1)) (.const 1512) (.reg (x 0))
+  offK (.app (.maddl true false (x 0) (x 0) (x 1) (x 2)) 0 (.reg (x 1)) (.const 1560) (.reg (x 0))
     c0 0) (0x258 + off)
 
 /-- Contexts in which the guarded MSR must be unreachable. -/
@@ -1228,9 +1236,23 @@ def atOpsPresent (img : Image) (f len : Nat) : List AtOp :=
     | some (.at op _) => some op
     | _ => none
 
+/-- Caller precondition for gl2_pt_do_at_exec: `req` is a local stack copy in
+    gl2_pt_at_exec and does not alias `cpu`'s per-CPU temp-restore slots. -/
+def atExecDisj (cpuReg reqReg : Rg) : List Disj :=
+  let cpuSlots : List (Int × Nat) :=
+    [(0x5e8, 8), (0x5f0, 8), (0x5f8, 8), (0x600, 8), (0x614, 4)]
+  let reqSlots : List (Int × Nat) :=
+    [(0x10, 8), (0x18, 8), (0x20, 8), (0x28, 4), (0x2c, 1), (0x2c, 4)]
+  reqSlots.flatMap fun (ro, rn) =>
+    cpuSlots.map fun (co, cn) =>
+      ⟨offK (.reg reqReg) ro, rn, offK (.reg cpuReg) co, cn⟩
+
 def checkAtExecSym (img : Image) : Except String Unit := do
   let (f, len) ← img.lookup "gl2_pt_do_at_exec"
-  let ds ← runSpec img "gl2_pt_do_at_exec" f {} atExecSpec
+  let r1 := runSpec img "gl2_pt_do_at_exec" f { disj := atExecDisj (x 0) (x 1) } atExecSpec
+  let ds ← match r1 with
+    | .ok ds => .ok ds
+    | .error _ => runSpec img "gl2_pt_do_at_exec" f { disj := atExecDisj (x 1) (x 2) } atExecSpec
   unless ds.isEmpty do throw s!"gl2_pt_do_at_exec: unexpected aliasing assumptions ({ds.length})"
   let ops := atOpsPresent img f len
   for op in [AtOp.s1e1r, .s1e1w, .s1e0r, .s1e0w, .s1e1rp, .s1e1wp, .s1e1a] do
@@ -1645,25 +1667,31 @@ theorem mod_byte_split (x n : Nat) :
     have hi : (i - 8 < 8 * n) ↔ (i < 8 * (n + 1)) := by omega
     simp [h, show i ≥ 8 by omega, e, hi]
 
-theorem readN_writeN_self_gen (mem : W → BitVec 8) (B : W) (v : Nat) :
-    ∀ (n k : Nat), k + n ≤ 8 →
-      readN (writeN mem B 8 v) (B + toW k) n = (v >>> (8 * k)) % 2 ^ (8 * n)
+theorem readN_writeN_self_gen (mem : W → BitVec 8) (B : W) (m v : Nat) (hm : m ≤ 8) :
+    ∀ (n k : Nat), k + n ≤ m →
+      readN (writeN mem B m v) (B + toW k) n = (v >>> (8 * k)) % 2 ^ (8 * n)
   | 0, _, _ => by simp [readN, Nat.mod_one]
   | n + 1, k, h => by
     simp only [readN]
     have hk : (B + toW k - B).toNat = k := by
       rw [show B + toW k - B = toW k by grind]; simp only [toW, BitVec.toNat_ofNat]; omega
-    have hb : (writeN mem B 8 v (B + toW k)).toNat = (v >>> (8 * k)) % 256 := by
-      simp only [writeN, hk, show k < 8 by omega, ↓reduceIte, BitVec.toNat_ofNat]
+    have hb : (writeN mem B m v (B + toW k)).toNat = (v >>> (8 * k)) % 256 := by
+      simp only [writeN, hk, show k < m by omega, ↓reduceIte, BitVec.toNat_ofNat]
     rw [hb, show B + toW k + 1 = B + toW (k + 1) by rw [toW_succ]; grind,
-      readN_writeN_self_gen mem B v n (k + 1) (by omega),
+      readN_writeN_self_gen mem B m v hm n (k + 1) (by omega),
       show 8 * (k + 1) = 8 * k + 8 by omega, Nat.shiftRight_add, mod_byte_split]
 
 theorem readN_writeN_self (mem : W → BitVec 8) (B : W) (v : W) :
     toW (readN (writeN mem B 8 v.toNat) B 8) = v := by
-  have h := readN_writeN_self_gen mem B v.toNat 8 0 (by omega)
+  have h := readN_writeN_self_gen mem B 8 v.toNat (by omega) 8 0 (by omega)
   simp only [toW, BitVec.add_zero, Nat.mul_zero, Nat.shiftRight_zero] at h
   rw [h, Nat.mod_eq_of_lt v.isLt]; exact toW_toNat v
+
+theorem readN_writeN_self4 (mem : W → BitVec 8) (B : W) (v : W) :
+    toW (readN (writeN mem B 4 v.toNat) B 4) = toW (trunc 32 v.toNat) := by
+  have h := readN_writeN_self_gen mem B 4 v.toNat (by omega) 4 0 (by omega)
+  simp only [toW, BitVec.add_zero, Nat.mul_zero, Nat.shiftRight_zero] at h
+  rw [h]; rfl
 
 theorem loadFrom_sound (ctx : Ctx) (e : Env) (hc : ctx.holds e) (A : Sym) (n : Nat) :
     ∀ (l : Stores) (V : Sym), loadFrom ctx A n l = some V →
@@ -1679,15 +1707,25 @@ theorem loadFrom_sound (ctx : Ctx) (e : Env) (hc : ctx.holds e) (A : Sym) (n : N
       simp only [Option.some.injEq] at h; subst h
       simp only [memOf, linEq_sound e A B hab, readN_writeN_self]
     · split at h
-      · rename_i hd
-        simp only [memOf]
-        rw [readN_writeN_disjoint _ _ _ _ _ _ ?_]
-        · exact loadFrom_sound ctx e hc A n rest V h
-        · simp only [Bool.or_eq_true, List.contains_iff_mem] at hd
-          rcases hd with hd | hd
-          · exact disjointLin_sound e A n B m hd
-          · exact hc.2.2.2 _ hd
-      · exact absurd h (by simp)
+      · rename_i hf
+        simp only [Bool.and_eq_true, beq_iff_eq] at hf
+        obtain ⟨⟨hab, rfl⟩, rfl⟩ := hf
+        simp only [Option.some.injEq] at h; subst h
+        simp only [memOf, linEq_sound e A B hab, readN_writeN_self4, mov32_eval]
+      · split at h
+        · rename_i hd
+          simp only [memOf]
+          rw [readN_writeN_disjoint _ _ _ _ _ _ ?_]
+          · exact loadFrom_sound ctx e hc A n rest V h
+          · simp only [Bool.or_eq_true] at hd
+            rcases hd with hd | hd
+            · exact disjointLin_sound e A n B m hd
+            · obtain ⟨d, hmem, hmatch⟩ := List.any_eq_true.mp hd
+              simp only [disjMatch, Bool.and_eq_true, beq_iff_eq] at hmatch
+              obtain ⟨⟨⟨ha, rfl⟩, hb⟩, rfl⟩ := hmatch
+              rw [← linEq_sound e d.a A ha, ← linEq_sound e d.b B hb]
+              exact hc.2.2.2 d hmem
+        · exact absurd h (by simp)
 
 
 theorem decF_encF (f : NZCV) : decF (encF f) = f := by

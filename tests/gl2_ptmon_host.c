@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13387,6 +13388,310 @@ static void test_dma_nvmmu_and_uat_review_attacks(void)
 	}
 }
 
+struct abort_reg_ctx {
+	struct test_env *env;
+	jmp_buf jmp;
+	uint64_t hcr;
+	uint64_t vttbr;
+	uint64_t vtcr;
+	uint64_t pan;
+	uint64_t vbar;
+	uint64_t seen_hcr;
+	uint64_t seen_vttbr;
+	uint64_t seen_vtcr;
+	uint64_t seen_pan;
+	uint64_t hcr_writes;
+	uint64_t vttbr_writes;
+	uint64_t vtcr_writes;
+	uint64_t pan_writes;
+	uint64_t vbar_writes;
+	uint64_t watch_pfn;
+	uint32_t pin_at_last_vttbr_write;
+	bool abort_on_at;
+	bool abort_on_tlbi;
+};
+
+static uint64_t abort_read_hcr(void *opaque) { return ((struct abort_reg_ctx *)opaque)->hcr; }
+static uint64_t abort_read_vttbr(void *opaque) { return ((struct abort_reg_ctx *)opaque)->vttbr; }
+static uint64_t abort_read_vtcr(void *opaque) { return ((struct abort_reg_ctx *)opaque)->vtcr; }
+static uint64_t abort_read_pan(void *opaque) { return ((struct abort_reg_ctx *)opaque)->pan; }
+
+static void abort_write_hcr(uint64_t v, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	c->hcr = v;
+	c->hcr_writes++;
+}
+
+static void abort_write_vttbr(uint64_t v, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	c->vttbr = v;
+	c->vttbr_writes++;
+	if (c->watch_pfn != 0ULL)
+		c->pin_at_last_vttbr_write =
+			gl2_fr_aux_cnt(c->env->frames[c->watch_pfn]);
+}
+
+static void abort_write_vtcr(uint64_t v, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	c->vtcr = v;
+	c->vtcr_writes++;
+}
+
+static void abort_write_pan(uint64_t v, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	c->pan = v;
+	c->pan_writes++;
+}
+
+static void abort_write_vbar(uint64_t v, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	c->vbar = v;
+	c->vbar_writes++;
+}
+
+static uint64_t abort_at_exec(const struct gl2_pt_at_req *req, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	(void)req;
+	c->seen_hcr = c->hcr;
+	c->seen_vttbr = c->vttbr;
+	c->seen_vtcr = c->vtcr;
+	c->seen_pan = c->pan;
+	if (c->abort_on_at)
+		longjmp(c->jmp, 1);
+	return 0x12340000ULL;
+}
+
+static void abort_s2_tlbi(uint64_t vttbr, uint64_t tlbi_op,
+			  uint64_t arg0, uint64_t arg1, void *opaque)
+{
+	struct abort_reg_ctx *c = (struct abort_reg_ctx *)opaque;
+
+	(void)vttbr;
+	(void)tlbi_op;
+	(void)arg0;
+	(void)arg1;
+	c->seen_hcr = c->hcr;
+	c->seen_vttbr = c->vttbr;
+	c->seen_vtcr = c->vtcr;
+	if (c->abort_on_tlbi)
+		longjmp(c->jmp, 2);
+}
+
+static void test_abort_cleanup_at_exec_and_s2_tlbi(void)
+{
+	static struct test_env env;
+	static struct abort_reg_ctx ctx;
+
+	env_init(&env);
+	const uint64_t pfn_kroot = 50;
+	const uint64_t pfn_s2_active = 60;
+	const uint64_t pfn_s2_temp = 61;
+	const uint64_t pfn_req = 62;
+	uint64_t vtcr_active = mk_valid_vtcr(1, 20);
+	uint64_t vtcr_temp = mk_valid_vtcr(1, 22);
+	uint64_t vmid_active = (3ULL << 48);
+	uint64_t vmid_temp = (9ULL << 48);
+	uint64_t vttbr_active = vmid_active | pfn_pa(pfn_s2_active);
+	uint64_t vttbr_temp = vmid_temp | pfn_pa(pfn_s2_temp);
+	uint64_t guest_hcr = GL2_PT_HCR_GUEST_MUST_SET | (1ULL << 42); /* NV */
+	uint64_t req_hcr = GL2_HCR_E2H | GL2_HCR_VM; /* TIDCP=0, TGE=0 */
+	uint64_t guest_pan = (1ULL << 22);
+
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_kroot), GL2_PT_FRAME_PT,
+			     0, GL2_PT_RETYPE_KERNEL | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	env.pt.kernel_root_pa = pfn_pa(pfn_kroot);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_active), GL2_PT_FRAME_S2_PT,
+			     1, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_temp), GL2_PT_FRAME_S2_PT,
+			     1, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+
+	setup_test_vbars(&env, pfn_kroot, true);
+	struct gl2_pt_arm_regs base = make_valid_host_regs(pfn_pa(pfn_kroot), false);
+
+	assert(gl2_pt_arm_cpu(&env.pt, 0, 0, &base, host_arm_hw, &env) == GL2_PT_OK);
+
+	struct gl2_pt_host_ops abort_ops = TEST_HOST_OPS;
+
+	abort_ops.read_hcr = abort_read_hcr;
+	abort_ops.read_vttbr = abort_read_vttbr;
+	abort_ops.read_vtcr = abort_read_vtcr;
+	abort_ops.read_pan = abort_read_pan;
+	abort_ops.write_hcr = abort_write_hcr;
+	abort_ops.write_vttbr = abort_write_vttbr;
+	abort_ops.write_vtcr = abort_write_vtcr;
+	abort_ops.write_pan = abort_write_pan;
+	abort_ops.write_vbar = abort_write_vbar;
+	abort_ops.at_exec = abort_at_exec;
+	abort_ops.s2_tlbi = abort_s2_tlbi;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.env = &env;
+	ctx.watch_pfn = pfn_s2_temp;
+	ctx.hcr = base.hcr_el2;
+	ctx.vbar = base.vbar_el1;
+	ctx.pan = 0ULL;
+
+	env.pt.host_ops = &abort_ops;
+	env.pt.host_opaque = &ctx;
+
+	/* Load active Stage-2 root on CPU 0 */
+	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_active),
+				 vmid_active, vtcr_active) == GL2_PT_OK);
+	assert(ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_active]) == 1U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+
+	struct gl2_pt_at_req *at = (struct gl2_pt_at_req *)pfn_va(&env, pfn_req);
+
+	memset(at, 0, sizeof(*at));
+	at->s2_root_pa = pfn_pa(pfn_s2_temp);
+	at->vttbr_meta = vmid_temp;
+	at->vtcr_el2 = vtcr_temp;
+	at->hcr_el2 = req_hcr;
+	at->vaddr = 0x40000ULL;
+	at->at_op = GL2_PT_AT_S1E1RP;
+	at->flags = GL2_PT_AT_F_SWITCH_S2; /* guest_pan = 0 while saved pan = BIT(22) */
+
+	/* 1. Mid-AT_EXEC(SWITCH_S2, S1E1RP) abort while in guest context */
+	assert(gl2_pt_enter_guest_ctx(&env.pt, 0, 0, 0, 0, guest_hcr, 0) == GL2_PT_OK);
+	env.pt.cpus[0].guest_vbar_active = 1U;
+	ctx.vbar = TEST_GUEST_VBAR_VA;
+	ctx.pan = guest_pan;
+	ctx.abort_on_at = true;
+	uint64_t par = 0;
+
+	if (setjmp(ctx.jmp) == 0) {
+		(void)gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_req), 0, &par);
+		assert(0 && "expected simulated abort in AT_EXEC");
+	}
+	assert(ctx.seen_hcr == req_hcr);
+	assert(ctx.seen_vttbr == vttbr_temp);
+	assert(ctx.seen_vtcr == vtcr_temp);
+	assert(ctx.seen_pan == 0ULL);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 1U);
+	assert(env.pt.cpus[0].temp_reg_restore_mask ==
+	       (GL2_PT_RESTORE_VTCR | GL2_PT_RESTORE_VTTBR |
+		GL2_PT_RESTORE_HCR | GL2_PT_RESTORE_PAN));
+	assert(env.pt.cpus[0].temp_s2_root_pa == pfn_pa(pfn_s2_temp) &&
+	       env.pt.cpus[0].temp_s2_root_pages == 1U);
+
+	uint64_t vbar_w0 = ctx.vbar_writes;
+
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert(ctx.pan == guest_pan);
+	assert(ctx.hcr == guest_hcr);
+	assert(ctx.vttbr == vttbr_active);
+	assert(ctx.vtcr == vtcr_active);
+	assert(ctx.pin_at_last_vttbr_write == 1U); /* VTTBR restored before temp pin dropped */
+	assert(ctx.vbar == TEST_GUEST_VBAR_VA && ctx.vbar_writes == vbar_w0);
+	assert(env.pt.cpus[0].in_guest_ctx == 1U && env.pt.cpus[0].guest_vbar_active == 1U);
+	assert(env.pt.cpus[0].temp_reg_restore_mask == 0U);
+	assert(env.pt.cpus[0].temp_s2_root_pa == 0ULL &&
+	       env.pt.cpus[0].temp_s2_root_pages == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_active]) == 1U);
+
+	/* Second abort cleanup call is idempotent (no double-unpin) */
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_active]) == 1U);
+	assert(ctx.hcr == guest_hcr && ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+
+	/* 2. Mid-STAGE2_TLBI(HAS_VTCR) abort while in guest context */
+	uint64_t tlbi_vtcr_op = GL2_PT_S2_TLBI_VMALLS12 | GL2_PT_S2_TLBI_OP_HAS_VTCR |
+				((vtcr_temp & 0xFFFFFFFFULL) << 32);
+
+	ctx.abort_on_at = false;
+	ctx.abort_on_tlbi = true;
+	if (setjmp(ctx.jmp) == 0) {
+		(void)gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_temp), vmid_temp,
+					 tlbi_vtcr_op, 0, 0);
+		assert(0 && "expected simulated abort in STAGE2_TLBI (guest)");
+	}
+	assert(ctx.seen_hcr == guest_hcr); /* TGE already 0 in guest ctx */
+	assert(ctx.seen_vttbr == vttbr_temp && ctx.seen_vtcr == vtcr_temp);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 1U);
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert(ctx.hcr == guest_hcr);
+	assert(ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+	assert(ctx.pin_at_last_vttbr_write == 1U); /* VTTBR restored before temp pin dropped */
+	assert(env.pt.cpus[0].temp_reg_restore_mask == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+
+	/* 3. Mid-AT_EXEC(SWITCH_S2, S1E1WP) abort in host context */
+	env.pt.cpus[0].guest_vbar_active = 0U;
+	assert(gl2_pt_leave_guest_ctx(&env.pt, 0, 0) == GL2_PT_OK);
+	ctx.vbar = base.vbar_el1;
+	ctx.pan = 0ULL;
+	at->at_op = GL2_PT_AT_S1E1WP;
+	at->flags = GL2_PT_AT_F_SWITCH_S2 | GL2_PT_AT_F_PAN;
+	ctx.abort_on_tlbi = false;
+	ctx.abort_on_at = true;
+	if (setjmp(ctx.jmp) == 0) {
+		(void)gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_req), 0, &par);
+		assert(0 && "expected simulated abort in AT_EXEC (host)");
+	}
+	assert(ctx.seen_hcr == req_hcr && ctx.seen_pan == (1ULL << 22));
+	assert(ctx.seen_vttbr == vttbr_temp && ctx.seen_vtcr == vtcr_temp);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 1U);
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert(ctx.pan == 0ULL);
+	assert(ctx.hcr == base.hcr_el2);
+	assert(ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+	assert(env.pt.cpus[0].temp_reg_restore_mask == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+
+	/* 4. Mid-STAGE2_TLBI(HAS_VTCR) abort in host context (TGE cleared temporarily) */
+	ctx.abort_on_at = false;
+	ctx.abort_on_tlbi = true;
+	if (setjmp(ctx.jmp) == 0) {
+		(void)gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_temp), vmid_temp,
+					 tlbi_vtcr_op, 0, 0);
+		assert(0 && "expected simulated abort in STAGE2_TLBI (host)");
+	}
+	assert((ctx.seen_hcr & GL2_HCR_TGE) == 0ULL);
+	assert(ctx.seen_vttbr == vttbr_temp && ctx.seen_vtcr == vtcr_temp);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 1U);
+	gl2_pt_abort_cleanup(&env.pt, 0);
+	assert(ctx.hcr == base.hcr_el2);
+	assert(ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+	assert(env.pt.cpus[0].temp_reg_restore_mask == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+
+	/* 5. Normal AT_EXEC and STAGE2_TLBI restore regs and clear mask/pin cleanly */
+	ctx.abort_on_at = false;
+	ctx.abort_on_tlbi = false;
+	assert(gl2_pt_at_exec(&env.pt, 0, pfn_pa(pfn_req), 0, &par) == GL2_PT_OK);
+	assert(par == 0x12340000ULL && ctx.pan == 0ULL && ctx.hcr == base.hcr_el2 &&
+	       ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+	assert(env.pt.cpus[0].temp_reg_restore_mask == 0U &&
+	       env.pt.cpus[0].temp_s2_root_pages == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+
+	assert(gl2_pt_stage2_tlbi(&env.pt, 0, pfn_pa(pfn_s2_temp), vmid_temp,
+				  tlbi_vtcr_op, 0, 0) == GL2_PT_OK);
+	assert(ctx.hcr == base.hcr_el2 && ctx.vttbr == vttbr_active && ctx.vtcr == vtcr_active);
+	assert(env.pt.cpus[0].temp_reg_restore_mask == 0U &&
+	       env.pt.cpus[0].temp_s2_root_pages == 0U);
+	assert(gl2_fr_aux_cnt(env.frames[pfn_s2_temp]) == 0U);
+
+	env.pt.host_ops = &TEST_HOST_OPS;
+	env.pt.host_opaque = &env;
+	env_destroy(&env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -13453,6 +13758,7 @@ int main(void)
 	test_dma_nvmmu_tcb_and_shadow_prp();
 	test_dma_gpu_uat();
 	test_dma_nvmmu_and_uat_review_attacks();
+	test_abort_cleanup_at_exec_and_s2_tlbi();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.17)\n");
 	return 0;
 }
