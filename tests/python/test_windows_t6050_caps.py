@@ -206,3 +206,17 @@ def test_j714s_n1_profile_and_descriptor(tmp_path):
 
     hv_init = (REPO / "proxyclient/aura/hv/__init__.py").read_text()
     assert 'elif self.windows_n1 == "j714s-v1":' in hv_init
+
+
+def test_j714s_unified_display_and_gpu_dcp_aliases():
+    import pytest
+    assert windows.unified_display_marker("j714s-v1", 0x6050, 0x08, "Mac17,9") == b"\x01\x00\x00\x00"
+    with pytest.raises(ValueError):
+        windows.unified_display_marker("j714s-v1", 0x8142, 0x24, "Mac17,3")
+    text = ALIAS.read_text()
+    m = re.search(r"static const struct hv_aic_alias hv_aic_aliases_t6050\[\] = \{(.*?)\};",
+                  text, re.S)
+    assert m, "missing hv_aic_aliases_t6050[]"
+    pairs = {(int(a), int(b)) for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", m.group(1))}
+    for pair in ((968, 2798), (969, 2802), (975, 1044)):
+        assert pair in pairs, pair

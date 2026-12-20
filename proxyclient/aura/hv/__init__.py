@@ -2369,6 +2369,42 @@ class HV(Reloadable):
             self.del_tracer(irange(base, size), "RAM-HIGH")
             carveout_p += 16
 
+    def _map_t6050_gpu_carveouts(self, phys_base, mem_top):
+        """Map T6050 iBoot /arm-io/sgx GPU carveouts that lie outside [phys_base, mem_top)."""
+        if self.windows_unified_display == "disabled" or self.adt["/chosen"].chip_id != 0x6050:
+            return
+        if "/arm-io/sgx" not in self.adt:
+            print("HV: T6050 GPU: /arm-io/sgx missing; skipping carveout mapping")
+            return
+        sgx = self.adt["/arm-io/sgx"]
+        names = (
+            "gfx-handoff",
+            "gpu-region",
+            "gfx-shared-region",
+            "gfx-shared-l2-region",
+            "gfx-data",
+            "gfx1-data",
+        )
+        mapped = []
+        for name in names:
+            base = getattr(sgx, f"{name}-base".replace("-", "_"), None)
+            size = getattr(sgx, f"{name}-size".replace("-", "_"), None)
+            if base is None:
+                base = sgx._properties.get(f"{name}-base")
+            if size is None:
+                size = sgx._properties.get(f"{name}-size")
+            if not isinstance(base, int) or not isinstance(size, int) or size <= 0:
+                print(f"HV: T6050 GPU: missing or invalid {name} range; skipping carveout mapping")
+                return
+            if (base | size) & 0x3FFF or base + size > (1 << 42):
+                print(f"HV: T6050 GPU: misaligned/out-of-range {name} {base:#x}+{size:#x}")
+                return
+            if base < phys_base or base + size > mem_top:
+                self.map_hw(base, base, size)
+                mapped.append(f"{name}={base:#x}+{size:#x}")
+        if mapped:
+            print("HV: T6050 GPU: mapped Stage-2 carveouts: " + ", ".join(mapped))
+
     def enable_time_stealing(self):
         self.p.hv_set_time_stealing(True)
 
@@ -2473,6 +2509,7 @@ class HV(Reloadable):
         self.add_tracer(irange(self.ram_base, self.u.ba.phys_base - self.ram_base), "RAM-LOW", TraceMode.OFF)
         self.add_tracer(irange(phys_base, self.u.ba.mem_size_actual - phys_base + self.ram_base), "RAM-HIGH", TraceMode.OFF)
         self.unmap_carveouts()
+        self._map_t6050_gpu_carveouts(phys_base, mem_top)
 
         print(f"Loading kernel image (0x{len(image):x} bytes)...")
         if self.windows:

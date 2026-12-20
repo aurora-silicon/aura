@@ -399,6 +399,10 @@ static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
     {974, 1470}, /* dart-apciec2: TBT PCIe2 DART fault */
     {978, 1656}, /* acio2: USB4/TBT NHI RX ring 1 */
     {979, 1644}, /* acio2: USB4/TBT NHI TX ring 1 */
+    /* Unified GPU + internal DCP ASCWrap v6 mailbox recv-not-empty IRQs */
+    {968, 2798}, /* gfx-asc: primary GPU ASCWrap v6 mailbox recv-not-empty */
+    {969, 2802}, /* gfx1-asc: secondary GPU ASCWrap v6 mailbox recv-not-empty */
+    {975, 1044}, /* dcp: internal DCP ASCWrap v6 mailbox recv-not-empty */
 };
 
 /*

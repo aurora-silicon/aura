@@ -2829,6 +2829,39 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         standalone_mu_active = false;
         return -1;
     }
+    if (chip_id == T6050 && board_id == 0x08) {
+        int gchosen = adt_path_offset(guest_adt, "/chosen");
+        u32 uval = 0;
+        if (gchosen >= 0 &&
+            ADT_GETPROP(guest_adt, gchosen, HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &uval) ==
+                sizeof(uval) &&
+            uval == 1) {
+            static const char *const sgx_regions[] = {
+                "gfx-handoff",   "gpu-region", "gfx-shared-region", "gfx-shared-l2-region",
+                "gfx-data",      "gfx1-data",
+            };
+            int sgx = adt_path_offset(adt, "/arm-io/sgx");
+            if (sgx >= 0) {
+                for (size_t i = 0; i < ARRAY_SIZE(sgx_regions); i++) {
+                    char pname[40];
+                    u64 rbase = 0, rsize = 0;
+                    snprintf(pname, sizeof(pname), "%s-base", sgx_regions[i]);
+                    if (ADT_GETPROP(adt, sgx, pname, &rbase) != sizeof(rbase))
+                        continue;
+                    snprintf(pname, sizeof(pname), "%s-size", sgx_regions[i]);
+                    if (ADT_GETPROP(adt, sgx, pname, &rsize) != sizeof(rsize) || !rsize)
+                        continue;
+                    if (((rbase | rsize) & (SZ_16K - 1)) || rbase + rsize > (1ULL << 42))
+                        continue;
+                    if (rbase < guest_phys_base || rbase + rsize > mem_top) {
+                        if (hv_map_hw(rbase, rbase, rsize) < 0)
+                            printf("HV: T6050 GPU: failed to map %s 0x%lx+0x%lx\n",
+                                   sgx_regions[i], rbase, rsize);
+                    }
+                }
+            }
+        }
+    }
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
          * (specifically the four top-of-RAM UAT regions above mem_top) into Stage-2. */
