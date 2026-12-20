@@ -114,6 +114,39 @@ merges sites or outlines a helper. The checker also looks for the expected
 64-bit LSE operations and DMB ISH in selected functions. Opcode presence
 does not establish operand identity, control flow or which sites execute.
 
+[Blob.lean](Blob.lean) then calls [BinVerify.lean](BinVerify.lean), which
+decodes and runs the linked AArch64 instructions directly under the
+semantics in [AArch64.lean](AArch64.lean), independent of compiler
+register allocation or instruction scheduling:
+
+* **`gl2_pt_do_at_exec`** (assembly not compiled in the host build):
+  all-paths symbolic exploration plus 32 concrete runs check that every
+  `MSR` to `VTCR_EL2`, `VTTBR_EL2`, `HCR_EL2` and `PAN` is followed by
+  `ISB` before any `AT`, every `AT` is followed by `ISB` before reading
+  `PAR_EL1`, and every return path restores `HCR_EL2`, `PAN`, `VTTBR_EL2`
+  and `VTCR_EL2` to their entry values with a trailing `ISB`.
+* **`gl2_pt_set_user_perm` and `gl2_pt_set_hcr`**: symbolic path checks
+  (314 guard and policy negations for `SET_USER_PERM`; 264 guard and
+  guest-policy negations for `SET_HCR`, forbidding both `HCR_EL2` and
+  `VBAR_EL1` writes on every rejected path, plus positive value runs
+  checking that `SPRR_PERM_EL0` and `HCR_EL2` write `x2`) and concrete
+  binary runs (852 and 4,276, including `VBAR_EL1` value and guest-VBAR
+  checks).
+* **`gl2_pt_t0sz_valid_for_level`, `gl2_pt_t0sz_valid_for_granule`,
+  `gl2_pt_validate_vtcr` and `gl2_pt_decode_leaf_geom`**: concrete AArch64
+  execution of the linked machine code (including `.rodata` table loads
+  for VTCR) checks 3,250 T0SZ, 16,576 VTCR and 15,925 leaf-geometry inputs
+  against the proved specifications in [TCR.lean](TCR.lean) and
+  [VTCR.lean](VTCR.lean).
+* **Entry, return and abort stubs (`gl2_ftpm_entry`, `gl2_ftpm_abort` and
+  the exit path)**: all-paths symbolic exploration verifies `DAIFSet #0xf`
+  first on entry, frame-live sentinel setup and clearing (`[sp, #8] = 0`),
+  GL1 exception register save/restore, scrubbing of scratch registers
+  `x2`–`x18` on normal return (`x1` is the auxiliary return value) and
+  `x1`–`x18` on abort return, `ISB` before `GEXIT`, and stack-bounds checks
+  on abort. It also scans every sized C function in the image (all sized
+  text symbols in `llvm-nm`) for unexpected writes to GL1 return registers.
+
 The second command requires [herdtools7 7.59](https://github.com/herd/herdtools7/tree/7.59)
 (`opam install herdtools7.7.59`). It uses the bundled
 [Arm application memory model](https://github.com/herd/herdtools7/blob/7.59/herd/libdir/aarch64.cat).
@@ -257,10 +290,37 @@ descriptions instead.
   older than that store. The E2H premise comes from the HCR schedule and
   the choice of instruction from the regime proof.
 
+### 16 KiB translation controls and multi-level walks
+
+* **VTCR** models `gl2_pt_validate_vtcr` for the 16 KiB Stage-2 granule
+  (`TG0 = 0b10`, `PS ≤ 48`-bit, `SL0 ≠ 0b11`, `T0SZ ∈ [16, 48]`). It proves
+  the exact acceptance conditions, the complete `(SL0, T0SZ) → (level, pages)`
+  table (`pages ∈ {1, 2, 4, 8, 16}` at L1–L3, never L0), and that the
+  validated concatenated root span covers the full `2^(64 - T0SZ)` IPA space.
+* **TCR** models `TG0` granule encoding/decoding, `gl2_pt_t0sz_valid_for_level`
+  and `gl2_pt_t0sz_valid_for_granule` across 16 KiB, 4 KiB and 64 KiB user
+  tables, `gl2_pt_decode_leaf_geom`, and the FULL-mode `gl2_pt_set_tcr`
+  granule/EPD0 gate. It proves unique start-level partitioning (including
+  16 KiB L0 2-entry walks at `T0SZ = 16` and 3-level L1 walks at
+  `T0SZ ∈ [17, 27]`), unconditional rejection of `GL2_PTE_CONT` (bit 52),
+  high OA bits `[49:48]` and L0/L1 leaves (including L1 1 GiB blocks),
+  16 KiB output alignment and frame counts, and that in the model clearing
+  `EPD0` always matches the pinned user root's granule even after an
+  intervening `EPD0 = 1` update changes the live `TG0` (the model leaves
+  the pinned granule and root unchanged across calls).
+* **MultiWalk** extends 16 KiB Stage-1 walks to variable start levels
+  `0..3` (covering 3-level 47-bit Apple Silicon walks as well as 4-level
+  walks) and models 16 KiB Stage-2 concatenated-root walks (`1..16` root
+  pages at L1–L3). It proves root index bounds stay inside the pinned
+  concatenated span for every in-range IPA, excludes L0/L1 blocks and
+  bit-52 leaves, and proves the descriptor-change lemma for both Stage-1
+  variable-start walks and Stage-2 walks.
+
 ## What is tested
 
-[Vectors.lean](Vectors.lean), [LifecycleVectors.lean](LifecycleVectors.lean)
-and [OrderingVectors.lean](OrderingVectors.lean) supply inputs and expected outputs to
+[Vectors.lean](Vectors.lean), [LifecycleVectors.lean](LifecycleVectors.lean),
+[OrderingVectors.lean](OrderingVectors.lean) and [GranuleVectors.lean](GranuleVectors.lean)
+supply inputs and expected outputs to
 [compare.c](compare.c). The host build includes the monitor source directly
 to exercise its static functions. The Linux header supplies the actual
 constants and sanitizer. The adapter stubs the unrelated system register
@@ -299,27 +359,57 @@ The next 267 rows use [ordering.h](ordering.h).
   zero frame to a user L3 table. The test checks both return values, the PTE
   and the frame word. The scheduler need not exercise both orders.
 
-The final 96 rows check the HCR gates. Each row calls `gl2_pt_set_hcr`
+The next 96 rows check the HCR gates. Each row calls `gl2_pt_set_hcr`
 and `gl2_pt_at_exec` with two words and compares acceptance with the Lean
 predicates. The fixture checks that only an accepted call reaches the
 register or translation callback and that SET_HCR back to the host
 baseline is accepted. The save and restore around the maintenance and
 AT_EXEC windows is assembly that the host build does not compile, so
-these rows do not exercise it.
+these rows do not exercise it (that save/restore is checked directly on
+the linked AArch64 image by [BinVerify.lean](BinVerify.lean)).
 The words cover all combinations of the five policy bits on two
 backgrounds, then every single-bit change to the sparsest and densest
 accepted guest values.
+
+The final 33,838 rows from [GranuleVectors.lean](GranuleVectors.lean) check
+the 16 KiB and alternate-granule helpers directly against compiled C:
+
+* 8,448 `V` rows check `gl2_pt_validate_vtcr` across all 8,192
+  `SL0 × T0SZ × TG0 × PS` combinations plus single-bit flips across four
+  accepted values.
+* 1,300 `G` rows check `gl2_pt_t0sz_valid_for_granule` (and
+  `gl2_pt_t0sz_valid_for_level` for 16 KiB) across granules 0–3, levels
+  0–4 and `T0SZ` 0–64.
+* 5,850 `B` rows check `gl2_pt_decode_leaf_geom` across 16 KiB, 4 KiB and
+  64 KiB table types, levels 0–4, six base leaves and every single-bit flip.
+* 18,240 `C` rows call `gl2_pt_set_tcr` in FULL mode across pinned and live
+  granules, root levels, root presence, `EPD0`, all four `TG0` values and
+  `T0SZ` boundaries.
 
 Run `sh tests/run-gl2-ptmon.sh` for the separate monitor host suite.
 
 ## Limits
 
 The Lean definitions model selected C operations. Differential tests check
-their correspondence on specific inputs. No proof connects arbitrary C
-execution or the compiled monitor to the model. The bit-vector proofs using
-`bv_decide` rely on Lean's native evaluation of the LRAT certificate checker.
-The leaf and sequential accounting proofs use ordinary kernel reduction and
-proof terms.
+their correspondence on specific inputs, and [BinVerify.lean](BinVerify.lean)
+checks the linked AArch64 machine code of seven selected functions and the
+entry/return/abort stubs directly. No proof connects arbitrary C execution or the rest of the compiled
+monitor to the models. The AArch64 decoder and operational semantics in
+[AArch64.lean](AArch64.lean) are trusted code spot-checked by 22 theorems,
+not a proved-complete Arm ISA model. Within [BinVerify.lean](BinVerify.lean),
+Lean proves soundness of address/aliasing primitives, constant folding,
+abstract loads, comparison relations and postcondition checks
+(`Check.ok_sound`), but does not prove single-step abstract-to-concrete
+preservation or soundness of the branch decider, so the symbolic explorer
+is not end-to-end verified. Its binary checks also assume standard calling
+conventions across `gl2_ftpm_dispatch` and `gl2_ftpm_abort_cleanup`, link
+address zero, non-aliasing between the GL2 entry frame and non-stack stores
+in the entry stub (gate and `AT_EXEC` checks require zero aliasing
+assumptions), and a flat memory model without hardware exceptions or
+concurrent observers. The bit-vector proofs using `bv_decide` rely on
+Lean's native evaluation of the LRAT certificate checker. The leaf,
+sequential accounting, VTCR, TCR, MultiWalk, AArch64 and BinVerify proofs
+use only Lean's standard axioms.
 
 The proofs assume the specified register encodings and masking behavior,
 a stable privileged table and validated descriptor geometry. The sequential

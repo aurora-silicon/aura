@@ -12,7 +12,8 @@ for mod in Registers Leaves Protection Frames RefCounts Reuse Retype \
     AdoptTables AdoptLeaves Lifecycle LifecycleVectors \
     ConcurrentRefs Translations RootPins FrameCAS Ordering OrderingVectors \
     Handoff Invalidation Barriers Completion TranslationOrder ReleaseOrder \
-    HCR Regimes Walk Revocation; do
+    HCR Regimes Walk Revocation VTCR TCR MultiWalk GranuleVectors \
+    AArch64 BinVerify; do
     echo "Checking $mod"
     "$lean" -DwarningAsError=true -o "$tmp/$mod.olean" "$mod.lean"
 done
