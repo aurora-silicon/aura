@@ -30,6 +30,7 @@ def _make_packaged_dist(tmp_path, monkeypatch, version="1.0.0b21", *, variant="s
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"payload:{name}\n")
     (root / "build/build_tag.h").write_text(f'#define BUILD_TAG "{version}"\n')
+    (root / "build/aura.bin").write_bytes(f"payload:build/aura.bin\n##aura_ver##{version}\0".encode())
     cfg = "#define RELEASE\n#define CHAINLOADING\n"
     if variant == "stage2":
         cfg += "#define ESP_STAGE2\n"

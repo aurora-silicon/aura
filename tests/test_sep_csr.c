@@ -514,6 +514,8 @@ struct mock_sep {
     bool serviced;
     bool reject_xarm;
     bool empty_reply;
+    bool query_early;
+    u32 ready_calls;
     bool timeout;
     size_t extra_configs;
     u8 sks_in[SEP_HANDOFF_SKS_SIZE];
@@ -528,7 +530,28 @@ struct mock_sep {
     struct sep_sha384_ctx ratchet_ctx;
     u8 latched_digest[48];
     bool locked;
+    /* Cold SEP: answer TZ0 and SET_SHMEM as a SEP the boot loader did not start. */
+    bool cold;
+    int cold_fault;
 };
+
+enum {
+    COLD_OK,
+    COLD_STRAY_BEFORE_HANDOFF, /* accepted, as in Linux */
+    COLD_NO_ACK2,
+    COLD_UNKNOWN_BOOT_TYPE,
+    COLD_IMG4_ACK_EARLY,
+    COLD_ACK2_REPEATED,
+    COLD_ACK1_AFTER_HANDOFF,
+    COLD_SET_SHMEM_SEND_FAILS,
+    COLD_FAULTS,
+};
+#define COLD_FIRST_FAULT COLD_NO_ACK2
+
+static u64 boot_msg(u8 type)
+{
+    return (u64)SEP_CSR_EP_BOOT | ((u64)type << 16);
+}
 
 static void mock_push_rx(struct mock_sep *m, u64 msg0)
 {
@@ -544,15 +567,48 @@ static int mock_send(void *ctx, u64 msg0, u32 msg1)
     m->sent_msgs[m->sent_cnt++] = msg0;
 
     u8 ep = (u8)(msg0 & 0xffu);
+    if (ep == SEP_CSR_EP_BOOT) {
+        assert(m->cold);
+        if ((u8)(msg0 >> 16) != SEP_CSR_BOOT_TZ0)
+            return 0; /* IMG4: acknowledged after SET_SHMEM */
+        if (m->cold_fault == COLD_IMG4_ACK_EARLY) {
+            mock_push_rx(m, boot_msg(SEP_CSR_BOOT_IMG4_ACK));
+            return 0;
+        }
+        mock_push_rx(m, boot_msg(SEP_CSR_BOOT_TZ0_ACK1));
+        if (m->cold_fault == COLD_STRAY_BEFORE_HANDOFF)
+            mock_push_rx(m, discovery(0, 0));
+        if (m->cold_fault == COLD_UNKNOWN_BOOT_TYPE)
+            mock_push_rx(m, boot_msg(0x77));
+        if (m->cold_fault != COLD_NO_ACK2)
+            mock_push_rx(m, boot_msg(SEP_CSR_BOOT_TZ0_ACK2));
+        return 0;
+    }
     if (ep == SEP_CSR_EP_SHMEM) {
+        if (m->cold) {
+            assert((u8)(msg0 >> 16) == SEP_CSR_SET_SHMEM);
+            /* A late ack is followed by the real one, so only rejecting it at once fails. */
+            if (m->cold_fault == COLD_ACK2_REPEATED)
+                mock_push_rx(m, boot_msg(SEP_CSR_BOOT_TZ0_ACK2));
+            if (m->cold_fault == COLD_ACK1_AFTER_HANDOFF)
+                mock_push_rx(m, boot_msg(SEP_CSR_BOOT_TZ0_ACK1));
+            mock_push_rx(m, boot_msg(SEP_CSR_BOOT_IMG4_ACK));
+        }
         for (size_t i = 0; i < m->extra_configs; i++)
             mock_push_rx(m, discovery(0, 1));
         for (size_t i = 0; i < sizeof(initial_eps); i++) {
             mock_push_rx(m, discovery(initial_eps[i], 0));
             mock_push_rx(m, discovery(initial_eps[i], 1));
         }
-        return 0;
+        /* The SEP can ask about protected data before its xARM buffers are registered. */
+        if (m->query_early)
+            mock_push_rx(m, (u64)SEP_CSR_EP_XARM | (0x41ULL << 8) |
+                                ((u64)SEP_XARM_OP_QUERY_PROTECTED << 16));
+        /* An ambiguous failure: the SEP got the table but the send reported an error. */
+        return m->cold && m->cold_fault == COLD_SET_SHMEM_SEND_FAILS ? -1 : 0;
     }
+    if (ep == SEP_CSR_EP_XARM)
+        return 0;
     if (ep == SEP_CSR_EP_CONTROL) {
         u8 tag = (u8)((msg0 >> 8) & 0xffu);
         mock_push_rx(m, (u64)SEP_CSR_EP_CONTROL | ((u64)tag << 8) | (0x01ULL << 16));
@@ -643,6 +699,14 @@ static int mock_xarm(const struct sep_csr_transport *tp, const struct sep_csr_ha
     return m->reject_xarm ? -1 : 0;
 }
 
+static int mock_xarm_ready(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h)
+{
+    struct mock_sep *m = tp->ctx;
+    assert(h->flags == (SEP_HANDOFF_FLAG_SHMEM_LIVE | SEP_HANDOFF_FLAG_XARM_OOL_LIVE));
+    m->ready_calls++;
+    return 0;
+}
+
 #define SEP_PATH     "/soc/sep@3aa600000"
 #define HANDOFF_PATH "/chosen/aurora,sep-handoff"
 
@@ -678,6 +742,7 @@ static void build_fixture(void *dt, int size, bool neo)
     assert(!fdt_property_u32(dt, "memory-region", 1));
     assert(!fdt_property_string(dt, "memory-region-names", "sepfw"));
     assert(!fdt_property(dt, "iommus", iommus, sizeof(iommus)));
+    assert(!fdt_property_u32(dt, "aurora,sep-handoff-version", 1));
     if (!neo)
         assert(!fdt_property(dt, "apple,dma-range", range, sizeof(range)));
     assert(!fdt_end_node(dt));
@@ -741,6 +806,118 @@ static void test_secboot_import(void)
         secboot_measure(name, "x", 1, SECBOOT_MEASURED);
     }
     check(sep_csr_get_log()->record_failed, "boot-security log overflow prevents sealing");
+    /* Policy-off build always yields SECBOOT_MEASURED; verified vs measured differ in CSR. */
+    check(secboot_payload_verdict(prior, sizeof(prior) - 1) == SECBOOT_MEASURED,
+          "policy-off secboot_payload_verdict returns SECBOOT_MEASURED");
+    struct sep_csr_log log_v, log_m;
+    u8 wire_v[AURORA_MBL_HEADER_SIZE + 2 * AURORA_MBL_ENTRY_SIZE];
+    u8 wire_m[AURORA_MBL_HEADER_SIZE + 2 * AURORA_MBL_ENTRY_SIZE];
+    size_t len_v = 0, len_m = 0;
+    sep_csr_log_init(&log_v);
+    sep_csr_log_init(&log_m);
+    check(!sep_csr_record_to(&log_v, AURORA_MBL_EVENT_DTB, SECBOOT_VERIFIED, "dtb", "fdt", 3) &&
+              !sep_csr_record_to(&log_v, AURORA_MBL_EVENT_KERNEL, SECBOOT_VERIFIED, "kernel",
+                                 "uboot", 5) &&
+              !sep_csr_finalize_log(&log_v, SEP_CSR_FLAG_RACHET_LOCK, wire_v, sizeof(wire_v),
+                                    &len_v),
+          "verified payload log finalizes cleanly");
+    check(!sep_csr_record_to(&log_m, AURORA_MBL_EVENT_DTB, SECBOOT_MEASURED, "dtb", "fdt", 3) &&
+              !sep_csr_record_to(&log_m, AURORA_MBL_EVENT_KERNEL, SECBOOT_MEASURED, "kernel",
+                                 "uboot", 5) &&
+              !sep_csr_finalize_log(&log_m, SEP_CSR_FLAG_RACHET_LOCK, wire_m, sizeof(wire_m),
+                                    &len_m),
+          "measured payload log finalizes cleanly");
+    check(rd_le32(wire_v + AURORA_MBL_HEADER_SIZE + 8) == SECBOOT_VERIFIED &&
+              rd_le32(wire_v + AURORA_MBL_HEADER_SIZE + AURORA_MBL_ENTRY_SIZE + 8) ==
+                  SECBOOT_VERIFIED &&
+              rd_le32(wire_m + AURORA_MBL_HEADER_SIZE + 8) == SECBOOT_MEASURED &&
+              memcmp(log_v.final_digest, log_m.final_digest, SEP_CSR_DIGEST_LEN) != 0,
+          "SEP log binds VERIFIED (0) distinctly from MEASURED (6) into final CSR digest");
+}
+
+static void test_os_identity_file(void)
+{
+    static const char good[] = "01234567-89ab-cdef-0123-456789abcdef";
+    static const u8 want[16] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    u8 uuid[16];
+    bool found = true;
+
+    memset(uuid, 0xee, sizeof(uuid));
+    check(!sep_csr_os_identity_file(NULL, 0, uuid, &found) && !found, "no ESP identity file");
+    check(uuid[0] == 0xee, "no file leaves the identity alone");
+
+    check(!sep_csr_os_identity_file(good, 36, uuid, &found) && found && !memcmp(uuid, want, 16),
+          "ESP identity without a newline");
+    char nl[37];
+    memcpy(nl, good, 36);
+    nl[36] = '\n';
+    found = false;
+    check(!sep_csr_os_identity_file(nl, 37, uuid, &found) && found && !memcmp(uuid, want, 16),
+          "ESP identity with one newline");
+
+    char bad[40];
+    static const size_t lens[] = {0, 1, 35, 38};
+    for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+        memset(bad, 'a', sizeof(bad));
+        memcpy(bad, good, lens[i] < 36 ? lens[i] : 36);
+        if (lens[i] > 36)
+            bad[36] = '\n', bad[37] = '\n';
+        found = true;
+        check(sep_csr_os_identity_file(bad, lens[i], uuid, &found) == -1 && !found,
+              "ESP identity of the wrong length is malformed");
+    }
+    memcpy(bad, good, 36);
+    bad[36] = '\r';
+    bad[37] = '\n';
+    check(sep_csr_os_identity_file(bad, 38, uuid, &found) == -1, "CRLF is malformed");
+    memcpy(bad, good, 36);
+    bad[8] = 'x';
+    check(sep_csr_os_identity_file(bad, 36, uuid, &found) == -1, "non-hex is malformed");
+    memcpy(bad, good, 36);
+    bad[8] = '0';
+    check(sep_csr_os_identity_file(bad, 36, uuid, &found) == -1, "missing dash is malformed");
+    memcpy(bad, good, 36);
+    bad[20] = '\0';
+    check(sep_csr_os_identity_file(bad, 36, uuid, &found) == -1, "embedded NUL is malformed");
+}
+
+static void test_attach_kernel_gate(void)
+{
+    u8 dt[16384] ALIGNED(8);
+    build_fixture(dt, sizeof(dt), false);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    int sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep");
+    assert(sep >= 0 && !fdt_delprop(dt, sep, "aurora,sep-handoff-version"));
+    sep_csr_reset();
+    assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
+    assert(fdt_add_subnode(dt, chosen, "aurora,sep-handoff") >= 0);
+    check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
+          "pre-handoff kernel DT: no attach, boot continues, stale handoff removed");
+    sep_csr_record_failed();
+    check(!sep_csr_stage2_finish(dt),
+          "pre-handoff kernel DT: no seal, so an incomplete log does not block boot");
+    assert(!fdt_setprop_empty(dt, chosen, "aurora,sep-csr-required"));
+    check(sep_csr_stage2_finish(dt),
+          "required policy fails closed when the kernel cannot take the handoff");
+    assert(!fdt_delprop(dt, chosen, "aurora,sep-csr-required"));
+    /* Stage 2 configuration in /chosen cannot stand in for the kernel's own declaration. */
+    assert(!fdt_setprop_u32(dt, chosen, "aurora,sep-handoff-version", 1));
+    assert(!fdt_setprop_string(dt, chosen, "aurora,sep-csr-attach", "ro"));
+    sep_csr_reset();
+    assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
+    sep_csr_record_failed();
+    check(!sep_csr_stage2_finish(dt), "/chosen cannot assert kernel handoff support");
+    sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
+    assert(!fdt_setprop_u32(dt, sep, "aurora,sep-handoff-version", 0));
+    check(!sep_csr_stage2_finish(dt), "handoff version 0 is not support");
+    sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
+    assert(!fdt_setprop_empty(dt, sep, "aurora,sep-handoff-version"));
+    check(!sep_csr_stage2_finish(dt), "malformed handoff version is not support");
+    sep = fdt_node_offset_by_compatible(dt, -1, "apple,sep"); /* offsets move on writes */
+    assert(!fdt_setprop_u32(dt, sep, "aurora,sep-handoff-version", 2));
+    check(sep_csr_stage2_finish(dt), "newer kernel version still takes the v1 handoff path (fails "
+                                     "closed here on the incomplete log)");
 }
 
 static void test_attach_policy(void)
@@ -752,6 +929,10 @@ static void test_attach_policy(void)
     assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
     check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
           "default boot omits SEP handoff");
+    assert(fdt_add_subnode(dt, chosen, "aurora,sep-csr-xarm") >= 0);
+    check(!sep_csr_stage2_finish(dt) &&
+              fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm") == -FDT_ERR_NOTFOUND,
+          "a supplied xART log is removed");
     assert(fdt_add_subnode(dt, chosen, "aurora,sep-handoff") >= 0);
     assert(!fdt_setprop_string(dt, chosen, "aurora,sep-csr-attach", "ro"));
     check(!sep_csr_stage2_finish(dt) && fdt_path_offset(dt, HANDOFF_PATH) == -FDT_ERR_NOTFOUND,
@@ -988,6 +1169,7 @@ static void test_shmem_and_mock_attach(void)
               !h.flags,
           "missing xART provider refuses before SET_SHMEM");
     tp.xarm_service = mock_xarm;
+    tp.xarm_ready = mock_xarm_ready;
     for (int mode = 0; mode < 3; mode++) {
         struct sep_csr_handoff failed = h;
         memset(mock, 0, sizeof(*mock));
@@ -1002,7 +1184,8 @@ static void test_shmem_and_mock_attach(void)
     memset(mock, 0, sizeof(*mock));
     sep_sha384_init(&mock->ratchet_ctx);
     check(!sep_csr_attach_and_lock(&tp, &h, &log, mock->sks_in, mock->sks_out) && mock->serviced &&
-              mock->now_us == 1770000 && h.flags == SEP_HANDOFF_LIVE_FLAGS,
+              mock->now_us == 1770000 && h.flags == SEP_HANDOFF_LIVE_FLAGS &&
+              mock->ready_calls == 1,
           "Probe D2 xARM service precedes delayed SKS discovery and lock");
     check(h.discovered_endpoint_count == 8 && h.discovered_endpoints[7] == 0x12 &&
               h.discovered_message_count == 16,
@@ -1053,6 +1236,51 @@ static void test_shmem_and_mock_attach(void)
     check(mock->sks_calls == 1 && mock->seen_flags[0] == 0x00 && mock->locked &&
               memcmp(mock->latched_digest, ro_log.final_digest, 48) == 0,
           "mock single-shot RO latched exact digest with flags=0x00");
+
+    /* The real xARM service holds an early protected-data query until the buffers are live. */
+    memset(mock, 0, sizeof(*mock));
+    sep_sha384_init(&mock->ratchet_ctx);
+    mock->query_early = true;
+    mock->serviced = true;
+    static u8 e2e_in[SEP_HANDOFF_XARM_SIZE], e2e_out[SEP_HANDOFF_XARM_SIZE];
+    memset(e2e_out, SEP_XARM_POISON_OUT, sizeof(e2e_out));
+    struct sep_xarm_ctx e2e_xc = {
+        .xarm_in = e2e_in, .xarm_out = e2e_out, .os_uuid = {1, 2, 3}, .has_os_uuid = true};
+    struct sep_csr_transport real_tp = tp;
+    real_tp.xarm_ctx = &e2e_xc;
+    real_tp.xarm_service = sep_xarm_service;
+    real_tp.xarm_ready = sep_xarm_release_query;
+    struct sep_csr_handoff h_e2e;
+    sep_csr_layout_region(&h_e2e, 0x8a0000000ULL, SEP_HANDOFF_DEFAULT_IOVA_BASE,
+                          SEP_HANDOFF_SHMEM_SIZE_DEFAULT);
+    h_e2e.mbl_size = mbl_len;
+    check(!sep_csr_attach_and_lock(&real_tp, &h_e2e, &ro_log, mock->sks_in, mock->sks_out),
+          "attach with the real xARM service locks");
+    size_t reg = SIZE_MAX, query = SIZE_MAX, uuid = SIZE_MAX;
+    for (size_t i = 0; i < mock->sent_cnt; i++) {
+        u64 m0 = mock->sent_msgs[i];
+        if ((u8)m0 == SEP_CSR_EP_CONTROL && (u8)(m0 >> 24) == SEP_CSR_EP_XARM &&
+            (u8)(m0 >> 16) == 3)
+            reg = i;
+        if ((u8)m0 == SEP_CSR_EP_XARM && (u8)(m0 >> 8) == 0x41)
+            query = i;
+        if ((u8)m0 == SEP_CSR_EP_XARM && (u8)(m0 >> 8) == 0x42)
+            uuid = i;
+    }
+    check(reg != SIZE_MAX && query != SIZE_MAX && query > reg &&
+              (u8)(mock->sent_msgs[query] >> 16) == SEP_XARM_STATUS_OK &&
+              (u8)(mock->sent_msgs[query] >> 40) == 1,
+          "early QUERY_PROTECTED is answered only after the xARM buffers are registered");
+    check(uuid != SIZE_MAX && uuid > query &&
+              (u8)(mock->sent_msgs[uuid] >> 16) == SEP_XARM_STATUS_OK &&
+              !memcmp(e2e_in, e2e_xc.os_uuid, 16),
+          "GET_OS_UUID after registration is served, not refused");
+    check(!e2e_xc.query_deferred && e2e_xc.log_count == 2 && !e2e_xc.refused &&
+              e2e_xc.log[0][0] == ((u64)SEP_CSR_EP_XARM | (0x41ULL << 8) |
+                                   ((u64)SEP_XARM_OP_QUERY_PROTECTED << 16)) &&
+              e2e_xc.log[0][1] == mock->sent_msgs[query] &&
+              e2e_xc.log[1][1] == mock->sent_msgs[uuid],
+          "xART log records both requests with their replies and no refusals");
     free(mock);
 
     /* The warm firmware split removes both sepfw properties before handoff. */
@@ -1071,6 +1299,217 @@ static void test_shmem_and_mock_attach(void)
     check(flags && len == 4 && !fdt32_ld(flags) && fdt_get_phandle(dt, sep) &&
               fdt_getprop(dt, sep, "memory-region", &len) && len == 20,
           "RO handoff after firmware split assigns SEP phandle and five DMA references");
+}
+
+/* ---- Cold SEP: Stage 2 starts a SEP the boot loader left loaded but not running ---- */
+
+static void test_cold_sep_boot(void)
+{
+    struct sep_csr_log log;
+    sep_csr_log_init(&log);
+    check(!sep_csr_record_to(&log, AURORA_MBL_EVENT_KERNEL, 0, "kernel", "cold-k", 6) &&
+              !sep_csr_record_to(&log, AURORA_MBL_EVENT_CMDLINE, 6, "cmdline", "quiet", 5),
+          "cold: record kernel and cmdline");
+    u8 mbl_bin[1024];
+    size_t mbl_len = 0;
+    check(!sep_csr_finalize_log(&log, SEP_CSR_FLAG_RACHET_LOCK, mbl_bin, sizeof(mbl_bin), &mbl_len),
+          "cold: finalize ratchet log");
+
+    struct mock_sep *mock = calloc(1, sizeof(*mock));
+    assert(mock != NULL);
+    struct sep_csr_transport tp = {
+        .ctx = mock,
+        .send_msg = mock_send,
+        .recv_msg = mock_recv,
+        .now_us = mock_now_us,
+        .xarm_service = mock_xarm,
+        .xarm_ready = mock_xarm_ready,
+    };
+    const u64 base = SEP_HANDOFF_DEFAULT_IOVA_BASE;
+    const u64 fw_iova = base + SEP_HANDOFF_TOTAL_SIZE - SEP_HANDOFF_MBL_CAP;
+    struct sep_csr_handoff h;
+    sep_csr_layout_region(&h, 0x880000000ULL, base, SEP_HANDOFF_SHMEM_SIZE_M1);
+    h.mbl_size = (u32)mbl_len;
+
+    /* Every argument is checked before TZ0: nothing reaches the SEP if one is wrong. */
+    const u64 bad_iova[] = {fw_iova + 0x800, 1ULL << 45, fw_iova};
+    const u32 bad_budget[] = {SEP_CSR_COLD_BOOT_TIMEOUT_US, SEP_CSR_COLD_BOOT_TIMEOUT_US, 0};
+    for (size_t i = 0; i < 3; i++) {
+        memset(mock, 0, sizeof(*mock));
+        sep_sha384_init(&mock->ratchet_ctx);
+        mock->cold = true;
+        struct sep_csr_handoff bad = h;
+        bad.cold_fw_iova = bad_iova[i];
+        bad.cold_timeout_us = bad_budget[i];
+        check(sep_csr_attach_and_lock(&tp, &bad, &log, mock->sks_in, mock->sks_out) &&
+                  !mock->sent_cnt && !bad.flags,
+              "cold: unaligned or out-of-range firmware IOVA, or no budget, refused before TZ0");
+    }
+
+    memset(mock, 0, sizeof(*mock));
+    sep_sha384_init(&mock->ratchet_ctx);
+    mock->cold = true;
+    struct sep_csr_handoff ok = h;
+    ok.cold_fw_iova = fw_iova;
+    ok.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    check(!sep_csr_attach_and_lock(&tp, &ok, &log, mock->sks_in, mock->sks_out) &&
+              ok.flags == SEP_HANDOFF_LIVE_FLAGS && mock->locked &&
+              !memcmp(mock->latched_digest, log.final_digest, 48),
+          "cold: TZ0 handshake then the same attach locks the exact digest");
+    check(mock->sent_cnt >= 3 && mock->sent_msgs[0] == boot_msg(SEP_CSR_BOOT_TZ0) &&
+              mock->sent_msgs[1] == (boot_msg(SEP_CSR_BOOT_IMG4) | ((fw_iova >> 12) << 32)) &&
+              mock->sent_msgs[2] ==
+                  ((u64)SEP_CSR_EP_SHMEM | ((u64)SEP_CSR_SET_SHMEM << 16) | ((base >> 12) << 32)),
+          "cold: TZ0, IMG4 with the firmware IOVA, SET_SHMEM with the table IOVA, in order");
+    size_t shmem_msgs = 0;
+    for (size_t i = 0; i < mock->sent_cnt; i++)
+        shmem_msgs += (u8)mock->sent_msgs[i] == SEP_CSR_EP_SHMEM;
+    check(shmem_msgs == 1 && ok.discovered_endpoint_count == 8,
+          "cold: no warm registration on top, discovery retained");
+
+    memset(mock, 0, sizeof(*mock));
+    sep_sha384_init(&mock->ratchet_ctx);
+    mock->cold = true;
+    mock->cold_fault = COLD_STRAY_BEFORE_HANDOFF;
+    struct sep_csr_handoff stray = h;
+    stray.cold_fw_iova = fw_iova;
+    stray.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    check(!sep_csr_attach_and_lock(&tp, &stray, &log, mock->sks_in, mock->sks_out) &&
+              mock->locked && stray.discovered_message_count == 17,
+          "cold: a discovery message before the handoff is kept, as Linux does");
+
+    for (int fault = COLD_FIRST_FAULT; fault < COLD_FAULTS; fault++) {
+        memset(mock, 0, sizeof(*mock));
+        sep_sha384_init(&mock->ratchet_ctx);
+        mock->cold = true;
+        mock->cold_fault = fault;
+        struct sep_csr_handoff failed = h;
+        failed.cold_fw_iova = fw_iova;
+        failed.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+        bool img4_sent = false;
+        int ret = sep_csr_attach_and_lock(&tp, &failed, &log, mock->sks_in, mock->sks_out);
+        for (size_t i = 0; i < mock->sent_cnt; i++)
+            img4_sent |=
+                mock->sent_msgs[i] == (boot_msg(SEP_CSR_BOOT_IMG4) | ((fw_iova >> 12) << 32));
+        bool handed = fault >= COLD_ACK2_REPEATED;
+        check(ret && !mock->locked && !(failed.flags & SEP_HANDOFF_FLAG_CSR_LOCKED) &&
+                  img4_sent == handed,
+              "cold: missing ack, unknown boot message, early IMG4 ack, repeated or late ack, or "
+              "a failed SET_SHMEM send fails closed without a lock");
+    }
+    /* The handshake itself fails at the faulty message, with at most one IMG4 sent. */
+    for (int fault = COLD_FIRST_FAULT; fault < COLD_FAULTS; fault++) {
+        memset(mock, 0, sizeof(*mock));
+        mock->cold = true;
+        mock->cold_fault = fault;
+        struct sep_csr_handoff hs = h;
+        hs.cold_fw_iova = fw_iova;
+        hs.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+        size_t img4 = 0;
+        int ret = sep_csr_cold_boot(&tp, &hs);
+        for (size_t i = 0; i < mock->sent_cnt; i++)
+            img4 += (u8)mock->sent_msgs[i] == SEP_CSR_EP_BOOT &&
+                    (u8)(mock->sent_msgs[i] >> 16) == SEP_CSR_BOOT_IMG4;
+        bool handed = fault >= COLD_ACK2_REPEATED;
+        check(ret && img4 == handed && !!(hs.flags & SEP_HANDOFF_FLAG_SHMEM_LIVE) == handed,
+              "cold: the handshake rejects the faulty message itself");
+    }
+
+    /* IOVAs travel as 32-bit page numbers: 2^44 is the first address that cannot. */
+    const u64 edge[] = {1ULL << 44, (1ULL << 44) - 0x1000};
+    for (size_t i = 0; i < 2; i++) {
+        for (int which = 0; which < 2; which++) {
+            memset(mock, 0, sizeof(*mock));
+            mock->cold = true;
+            mock->cold_fault = COLD_NO_ACK2;
+            struct sep_csr_handoff e = h;
+            e.cold_fw_iova = which ? fw_iova : edge[i];
+            e.shmem_iova = which ? edge[i] : base;
+            e.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+            check(sep_csr_cold_boot(&tp, &e) && (mock->sent_cnt == 0) == (i == 0),
+                  "cold: a firmware or table IOVA at 2^44 is refused before TZ0, below it is sent");
+        }
+    }
+
+    /* The decision itself: only no sepfw-booted at all plus a usable SEPFW range is cold. */
+    const u64 fwr[2] = {0x9f0000000ULL, 0x5b0000}, zero_base[2] = {0, 0x5b0000},
+              zero_len[2] = {0x9f0000000ULL, 0}, wrap[2] = {UINT64_MAX - 0x1000, 0x2000};
+    check(sep_csr_sep_is_cold(false, 16, fwr) && !sep_csr_sep_is_cold(true, 16, fwr) &&
+              !sep_csr_sep_is_cold(false, 8, fwr) && !sep_csr_sep_is_cold(false, -1, fwr) &&
+              !sep_csr_sep_is_cold(false, 16, zero_base) &&
+              !sep_csr_sep_is_cold(false, 16, zero_len) && !sep_csr_sep_is_cold(false, 16, wrap),
+          "cold: decided by sepfw-booted absence and a valid SEPFW range only");
+    memset(mock, 0, sizeof(*mock));
+    mock->cold = true;
+    struct sep_csr_handoff hs = h;
+    hs.cold_fw_iova = fw_iova;
+    hs.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    check(!sep_csr_cold_boot(&tp, &hs) && hs.flags == SEP_HANDOFF_FLAG_SHMEM_LIVE &&
+              mock->sent_cnt == 3 && !hs.discovered_message_count,
+          "cold: the handshake ends at the IMG4 acknowledgement");
+    free(mock);
+
+    /* The firmware region comes from the SEP's sepfw memory-region, as Linux reads it. */
+    u8 dt[16384] ALIGNED(8);
+    build_fixture(dt, sizeof(dt), false);
+    u64 pa = 0, size = 0, iova = 0;
+    check(sep_csr_cold_fw_region(dt, &pa, &size), "cold: sepfw without reg refused");
+    fdt64_t reg[] = {cpu_to_fdt64(0x9f0000000ULL), cpu_to_fdt64(0x5b0000)};
+    int fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
+    assert(!fdt_setprop(dt, fw, "reg", reg, sizeof(reg)));
+    check(!sep_csr_cold_fw_region(dt, &pa, &size) && pa == 0x9f0000000ULL && size == 0x5b0000,
+          "cold: sepfw region read");
+    check(!sep_csr_cold_fw_iova(dt, size, &iova) && iova == fw_iova,
+          "cold: firmware IOVA follows the handoff buffers");
+    check(!sep_csr_reserve_cold_fw(dt, iova, size), "cold: firmware IOVA reserved");
+    int len;
+    fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
+    const fdt32_t *ia = fdt_getprop(dt, fw, "iommu-addresses", &len);
+    check(ia && len == 20 && fdt32_ld(&ia[0]) == 2 && fdt32_ld(&ia[1]) == (u32)(fw_iova >> 32) &&
+              fdt32_ld(&ia[2]) == (u32)fw_iova && !fdt32_ld(&ia[3]) && fdt32_ld(&ia[4]) == 0x5b0000,
+          "cold: iommu-addresses names the SEP, the IOVA and the mapped size");
+
+    int sep = fdt_path_offset(dt, SEP_PATH);
+    fdt64_t small[] = {cpu_to_fdt64(base), cpu_to_fdt64(0x100000)};
+    assert(!fdt_setprop(dt, sep, "apple,dma-range", small, sizeof(small)));
+    u64 wb, wo;
+    check(!sep_csr_dma_window(dt, &wb, &wo) && sep_csr_cold_fw_iova(dt, size, &iova),
+          "cold: a DMA window too small for the firmware refuses only the cold path");
+
+    /* No declared window on a later DART: the BIT(40) default, as before. */
+    assert(!fdt_delprop(dt, sep, "apple,dma-range"));
+    int dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6020-dart"));
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_DEFAULT_IOVA_BASE,
+          "cold: a later DART with no declared window keeps the BIT(40) default");
+    /* A first-generation DART that declares no window (M1 family): 32-bit IOVAs from 16 KiB. */
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6000-dart"));
+    sep = fdt_path_offset(dt, SEP_PATH);
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_NO_WINDOW_IOVA_BASE && !wo &&
+              !sep_csr_cold_fw_iova(dt, size, &iova) &&
+              iova ==
+                  SEP_HANDOFF_NO_WINDOW_IOVA_BASE + SEP_HANDOFF_TOTAL_SIZE - SEP_HANDOFF_MBL_CAP,
+          "cold: no declared window gives a 32-bit window at 16 KiB, firmware after the buffers");
+    check(sep_csr_cold_fw_iova(dt, (1ULL << 32) - 0x10000, &iova),
+          "cold: a firmware image that would cross 4 GiB without a declared window is refused");
+    /* The M1 (t8103) SEP DART is first-generation too. */
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t8103-dart"));
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_NO_WINDOW_IOVA_BASE && !wo,
+          "cold: a t8103 DART with no declared window gets the 32-bit window too");
+    sep = fdt_path_offset(dt, SEP_PATH);
+    fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
+
+    reg[0] = cpu_to_fdt64(0x9f0002000ULL);
+    assert(!fdt_setprop(dt, fw, "reg", reg, sizeof(reg)));
+    check(sep_csr_cold_fw_region(dt, &pa, &size), "cold: unaligned firmware region refused");
+    reg[0] = cpu_to_fdt64(0x9f0000000ULL);
+    assert(!fdt_setprop(dt, fw, "reg", reg, sizeof(reg)));
+    sep = fdt_path_offset(dt, SEP_PATH);
+    assert(!fdt_setprop_string(dt, sep, "memory-region-names", "other"));
+    check(sep_csr_cold_fw_region(dt, &pa, &size) && sep_csr_reserve_cold_fw(dt, fw_iova, size),
+          "cold: no region named sepfw, no cold path");
 }
 
 /* ---- 9. Stage 2 read-only GPT/APFS xART loader & EP_XARM service ---- */
@@ -1383,17 +1822,86 @@ static void test_xarm_apfs_and_service(void)
               xarm_out[0] == SEP_XARM_POISON_OUT,
           "xarm SESSION_READ serves live record and re-poisons outbound buffer");
 
-    /* Writes and deletes are strictly refused (RO) */
+    /* Writes are refused (RO) */
     u64 wr =
         SEP_CSR_EP_XARM | (11ULL << 8) | ((u64)SEP_XARM_OP_SESSION_WRITE << 16) | (32ULL << 24);
     check(!sep_xarm_service(&tp, &h, wr, 0) && ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED,
           "xarm SESSION_WRITE refused with STATUS_FAILED (read-only)");
+
+    /* Deleting a record that is not stored succeeds, as in Linux: there is nothing to remove. */
+    const u8 gone_uuid[16] = {0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    memcpy(xarm_out, gone_uuid, 16);
+    u64 del = SEP_CSR_EP_XARM | (13ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) |
+              (16ULL << 24) | (1ULL << 40);
+    check(!sep_xarm_service(&tp, &h, del, 0) && ((cap.msg0 >> 16) & 0xff) == 0 &&
+              ((cap.msg0 >> 24) & 0xffff) == 0 && ((cap.msg0 >> 8) & 0xff) == 13 &&
+              xarm_out[0] == SEP_XARM_POISON_OUT,
+          "xarm SESSION_DELETE of an absent record replies OK and re-poisons");
+
+    /* Same UUID in the other session family (kind 3) is also absent. */
+    memcpy(xarm_out, sess_uuid, 16);
+    u64 del3 =
+        SEP_CSR_EP_XARM | (14ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) | (16ULL << 24);
+    check(!sep_xarm_service(&tp, &h, del3, 0) && ((cap.msg0 >> 16) & 0xff) == 0,
+          "xarm SESSION_DELETE picks the session family from arg0");
+
+    /* Deleting a stored record would change xART, so it is refused. */
+    memcpy(xarm_out, sess_uuid, 16);
+    u64 del4 = SEP_CSR_EP_XARM | (15ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) |
+               (16ULL << 24) | (1ULL << 40);
+    check(!sep_xarm_service(&tp, &h, del4, 0) &&
+              ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED &&
+              xarm_out[0] == SEP_XARM_POISON_OUT,
+          "xarm SESSION_DELETE of a stored record is refused");
+
+    u64 short_del =
+        SEP_CSR_EP_XARM | (16ULL << 8) | ((u64)SEP_XARM_OP_SESSION_DELETE << 16) | (8ULL << 24);
+    check(!sep_xarm_service(&tp, &h, short_del, 0) &&
+              ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED,
+          "xarm SESSION_DELETE shorter than a UUID is refused");
 
     /* Silent notify sends no reply */
     int before = cap.sent;
     u64 nf = SEP_CSR_EP_XARM | (12ULL << 8) | ((u64)SEP_XARM_OP_NOTIFY_FIRST << 16);
     check(!sep_xarm_service(&tp, &h, nf, 0) && cap.sent == before,
           "xarm silent notify sends no reply");
+
+    /* Every reply is logged; refusals are counted. */
+    check(xc.log_count == 9 && xc.refused == 3 && xc.log[7][0] == del4 &&
+              (u8)(xc.log[7][1] >> 16) == SEP_XARM_STATUS_FAILED && xc.log[5][0] == del,
+          "xarm log holds each request and reply and counts refusals");
+
+    u8 dt[4096] ALIGNED(8);
+    assert(!fdt_create(dt, sizeof(dt)) && !fdt_finish_reservemap(dt) && !fdt_begin_node(dt, "") &&
+           !fdt_begin_node(dt, "chosen") && !fdt_end_node(dt) && !fdt_end_node(dt) &&
+           !fdt_finish(dt) && !fdt_open_into(dt, dt, sizeof(dt)));
+    check(!sep_csr_export_xarm_log(dt, &xc), "xarm log exports to the DT");
+    int node = fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm"), len;
+    const fdt32_t *p32 = fdt_getprop(dt, node, "requests", &len);
+    bool ok = p32 && len == 4 && fdt32_ld(p32) == 9;
+    p32 = fdt_getprop(dt, node, "refused", &len);
+    ok = ok && p32 && len == 4 && fdt32_ld(p32) == 3;
+    const fdt64_t *p64 = fdt_getprop(dt, node, "log", &len);
+    ok = ok && p64 && len == 9 * 16 && fdt64_ld(&p64[14]) == del4 &&
+         fdt64_ld(&p64[15]) == xc.log[7][1];
+    check(ok, "DT xarm log carries request count, refusals and request/reply pairs");
+
+    /* Before the buffers are registered, only the protected-data query waits; reads fail. */
+    struct sep_xarm_ctx early = {.store = &store, .xarm_in = xarm_in, .xarm_out = xarm_out};
+    tp.xarm_ctx = &early;
+    struct sep_csr_handoff cold = {.xarm_size = 512};
+    before = cap.sent;
+    check(!sep_xarm_service(&tp, &cold, q, 0) && cap.sent == before && early.query_deferred,
+          "xarm QUERY_PROTECTED waits while the buffers are not registered");
+    check(!sep_xarm_service(&tp, &cold, rr, 0) && cap.sent == before + 1 &&
+              ((cap.msg0 >> 16) & 0xff) == SEP_XARM_STATUS_FAILED,
+          "xarm reads before the buffers are registered are refused");
+    check(!sep_xarm_release_query(&tp, &h) && cap.sent == before + 2 &&
+              ((cap.msg0 >> 8) & 0xff) == 7 && ((cap.msg0 >> 16) & 0xff) == 0 &&
+              ((cap.msg0 >> 40) & 0xff) == 1 && !early.query_deferred,
+          "held QUERY_PROTECTED is answered once the buffers are registered");
+    check(!sep_xarm_release_query(&tp, &h) && cap.sent == before + 2,
+          "nothing more is sent when no query is held");
 
     sep_xarm_free(&store);
     free(img);
@@ -1411,6 +1919,10 @@ struct mock_xarm_nvme_state {
     int init_calls;
     int shutdown_calls;
     bool keep_running_at_shutdown;
+    int load_calls;
+    int while_up_calls;
+    bool while_up_saw_nvme_up;
+    bool while_up_before_load;
 };
 
 static struct mock_xarm_nvme_state g_nvme_mock;
@@ -1443,6 +1955,7 @@ static u64 mock_nvme_high_water(void)
 
 static int mock_nvme_load(struct sep_xarm_store *store)
 {
+    g_nvme_mock.load_calls++;
     memset(store, 0, sizeof(*store));
     /* Simulate transient xART scan allocation past nvme_init() high water. */
     g_nvme_mock.hw_current += 0x100000ULL;
@@ -1453,6 +1966,15 @@ static int mock_nvme_load(struct sep_xarm_store *store)
         store->count = 1;
     }
     return g_nvme_mock.load_ret;
+}
+
+static void mock_nvme_while_up(void *arg)
+{
+    (void)arg;
+    g_nvme_mock.while_up_calls++;
+    g_nvme_mock.while_up_saw_nvme_up =
+        *g_nvme_mock.keep_running_ptr || g_nvme_mock.init_calls > g_nvme_mock.shutdown_calls;
+    g_nvme_mock.while_up_before_load = g_nvme_mock.load_calls == 0;
 }
 
 static void test_xarm_nvme_handoff_policy(void)
@@ -1554,6 +2076,103 @@ static void test_xarm_nvme_handoff_policy(void)
               store.count == 0 && g_nvme_mock.shutdown_calls == 1 && keep &&
               retained_hi == 0x802600000ULL,
           "nvme_shutdown failure frees loaded xART store and returns -1");
+
+    /* 6. The while_up hook (ESP OS identity read) runs inside the NVMe window, before the load. */
+    struct sep_xarm_nvme_ops hooked = ops;
+    hooked.while_up = mock_nvme_while_up;
+    keep = false;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = false,
+        .init_ok = true,
+        .shutdown_ok = true,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == 0 &&
+              g_nvme_mock.while_up_calls == 1 && g_nvme_mock.while_up_saw_nvme_up &&
+              g_nvme_mock.while_up_before_load && g_nvme_mock.shutdown_calls == 1,
+          "M1-M3: while_up runs once after nvme_init, before the xART load and the shutdown");
+    keep = false;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = false,
+        .init_ok = false,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == -1 &&
+              g_nvme_mock.while_up_calls == 0,
+          "while_up does not run when nvme_init fails");
+    keep = true;
+    g_nvme_mock = (struct mock_xarm_nvme_state){
+        .post_m4 = true,
+        .init_ok = true,
+        .shutdown_ok = true,
+        .keep_running_ptr = &keep,
+    };
+    check(sep_xarm_load_nvme_with_ops(&hooked, &keep, &retained_hi, &store) == 0 &&
+              g_nvme_mock.while_up_calls == 1 && g_nvme_mock.init_calls == 0,
+          "already-live NVMe: while_up still runs, without a second init");
+}
+
+/*
+ * Builds a DT whose root children are /reserved-memory (when resv_first is set), /chosen with an
+ * APFS preboot UUID, then /reserved-memory (when resv_last is set).
+ */
+static void build_uuid_fixture(void *dt, int size, bool resv_first, bool resv_last)
+{
+    static const char uuid[] = "01234567-89ab-cdef-0123-456789abcdef";
+    assert(!fdt_create(dt, size));
+    assert(!fdt_finish_reservemap(dt));
+    assert(!fdt_begin_node(dt, ""));
+    for (int pass = 0; pass < 3; pass++) {
+        if ((pass == 0 && resv_first) || (pass == 2 && resv_last)) {
+            assert(!fdt_begin_node(dt, "reserved-memory"));
+            assert(!fdt_property_u32(dt, "#address-cells", 2));
+            assert(!fdt_property_u32(dt, "#size-cells", 2));
+            assert(!fdt_property(dt, "ranges", "", 0));
+            assert(!fdt_end_node(dt));
+        } else if (pass == 1) {
+            assert(!fdt_begin_node(dt, "chosen"));
+            assert(!fdt_property(dt, "apfs-preboot-uuid", uuid, sizeof(uuid)));
+            assert(!fdt_end_node(dt));
+        }
+    }
+    assert(!fdt_end_node(dt));
+    assert(!fdt_finish(dt));
+    assert(!fdt_open_into(dt, dt, size));
+}
+
+/* J713 and J413 put /reserved-memory before /chosen: reserving the DART tables moves /chosen. */
+static void test_dart_reservation_keeps_os_uuid(void)
+{
+    static const u8 want[16] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    static const char *const layouts[] = {"/reserved-memory before /chosen",
+                                          "/reserved-memory after /chosen",
+                                          "no /reserved-memory yet"};
+    const u64 pages[3] = {0x9f0000000ULL, 0x9f0004000ULL, 0x9f0008000ULL};
+    for (int layout = 0; layout < 3; layout++) {
+        u8 dt[16384] ALIGNED(8);
+        build_uuid_fixture(dt, sizeof(dt), layout == 0, layout == 1);
+        int before = fdt_path_offset(dt, "/chosen");
+        struct sep_xarm_ctx xc = {0};
+        int ret = sep_csr_reserve_dart_read_uuid(dt, pages, 3, &xc);
+        int resv = fdt_path_offset(dt, "/reserved-memory");
+        char msg[96];
+        snprintf(msg, sizeof(msg), "DART tables reserved and OS UUID still read (%s)",
+                 layouts[layout]);
+        check(!ret && xc.has_os_uuid && !memcmp(xc.os_uuid, want, 16) && resv >= 0 &&
+                  fdt_subnode_offset(dt, resv, "aurora-sep-dart@9f0004000") >= 0,
+              msg);
+        if (layout != 1)
+            check(fdt_path_offset(dt, "/chosen") != before, "the reservations moved /chosen");
+    }
+
+    u8 dt[16384] ALIGNED(8);
+    build_uuid_fixture(dt, sizeof(dt), true, false);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    assert(!fdt_delprop(dt, chosen, "apfs-preboot-uuid"));
+    struct sep_xarm_ctx xc = {.has_os_uuid = true};
+    check(!sep_csr_reserve_dart_read_uuid(dt, pages, 0, &xc) && !xc.has_os_uuid,
+          "no preboot UUID leaves the OS UUID unavailable");
 }
 
 int main(int argc, char **argv)
@@ -1570,7 +2189,11 @@ int main(int argc, char **argv)
     test_sks_wire_encoding();
     test_secboot_import();
     test_attach_policy();
+    test_attach_kernel_gate();
+    test_os_identity_file();
+    test_dart_reservation_keeps_os_uuid();
     test_shmem_and_mock_attach();
+    test_cold_sep_boot();
     test_xarm_apfs_and_service();
     test_xarm_nvme_handoff_policy();
 

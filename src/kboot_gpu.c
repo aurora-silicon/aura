@@ -3327,7 +3327,8 @@ static int dt_set_gpu_t8122(void *dt)
 
     printf("FDT: GPU: T8122 UAT and firmware reservations supplied from ADT; "
            "GPU and ASC remain disabled\n");
-    int ret = t8122_read_powered_identity(dt, gpu);
+    /* The reservations above move every node after /reserved-memory: find the GPU again. */
+    int ret = t8122_read_powered_identity(dt, fdt_path_offset(dt, gpu_path));
     if (ret)
         return ret;
     t8122_admit_image_metadata(dt, &image);

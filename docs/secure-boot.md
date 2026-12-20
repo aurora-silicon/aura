@@ -185,9 +185,13 @@ verified can write anything here.
 
 ## Stage 2 SEP measured boot
 
-Stage 2 records component bytes in AURMBL01 using SHA-384. The embedded
-`initramfs` event covers the bytes passed to the kernel. The `stage1-info`
-event covers iBoot's trusted boot policy measurement when present.
+Stage 2 records component bytes in AURMBL01 using SHA-384. Embedded payload
+components (`dtb`, `kernel` / U-Boot, and `initramfs`) carry the verdict of
+the covering `aura_sig` payload record when their source bytes lie wholly
+within it (`verified` / `0` for a trusted key, `test-key` / `7` for the
+published test key, and `measured` / `6` otherwise). The embedded `initramfs`
+event covers the bytes passed to the kernel. The `stage1-info` event covers
+iBoot's trusted boot policy measurement when present.
 Each imported `aurora,measure-N` becomes a type 2 event named `prev-stage-N`
 with the original verdict. Its input is the exact seven-field property
 value, including the loading stage, policy, `next-stage`, verdict, key ID,

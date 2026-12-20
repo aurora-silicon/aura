@@ -129,9 +129,10 @@ int payload_profile_rank(const void *fdt, bool is_26_6_2);
     "secboot.h": """
 #pragma once
 #include "types.h"
-enum secboot_verdict { SECBOOT_MEASURED = 6 };
+enum secboot_verdict { SECBOOT_VERIFIED = 0, SECBOOT_MEASURED = 6, SECBOOT_TEST_KEY = 7 };
 int secboot_check_payloads(u8 *p, u8 **next);
 u8 *secboot_payload_next(u8 *p);
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len);
 void secboot_note_chosen(const char *line);
 void secboot_measure(const char *comp, const void *data, size_t len, enum secboot_verdict v);
 """,
@@ -286,6 +287,8 @@ void boot_storage_clear_esp_log(void) {}
 int payload_profile_rank(const void *f, bool is_26_6_2) { (void)f; (void)is_26_6_2; return 1; }
 int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 u8 *secboot_payload_next(u8 *p) { return p; }
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{ (void)src; (void)len; return SECBOOT_MEASURED; }
 void secboot_note_chosen(const char *l) { (void)l; }
 void secboot_measure(const char *c, const void *d, size_t l, enum secboot_verdict v)
 { (void)c; (void)d; (void)l; (void)v; }
@@ -343,6 +346,10 @@ static void reset_state(void)
     kernel_payload_size = 0;
     fdt = NULL;
     fdt_rank = 0;
+    fdt_verdict = SECBOOT_MEASURED;
+    kernel_verdict = SECBOOT_MEASURED;
+    stream_verdict = SECBOOT_MEASURED;
+    decompress_depth = 0;
     config_lost = false;
     config_seen = false;
     gz_calls = 0;

@@ -96,8 +96,10 @@ static size_t log_cnt;
 static bool all_verified = true;
 static bool any_verified = false;
 #ifdef SECBOOT_CHECKS
-/* The end of the bytes a verified aura_sig record covers. */
+/* The bytes a verified (or test-key) aura_sig record covers, and its verdict. */
+static const u8 *covered_start;
 static const u8 *covered_end;
+static enum secboot_verdict covered_verdict = SECBOOT_MEASURED;
 #endif
 
 static const char *verdict_name(enum secboot_verdict v)
@@ -449,6 +451,11 @@ static int settle(struct measurement *m, const char *what)
 int secboot_check_payloads(u8 *p, u8 **next)
 {
     *next = p;
+#ifdef SECBOOT_CHECKS
+    covered_start = NULL;
+    covered_end = NULL;
+    covered_verdict = SECBOOT_MEASURED;
+#endif
     bool is_sig = !memcmp(p, SIG_TAG, SIG_TAG_LEN) || !memcmp(p, "m1n1_sig", SIG_TAG_LEN);
     if (!is_sig) {
 #ifdef SECBOOT_CHECKS
@@ -471,14 +478,37 @@ int secboot_check_payloads(u8 *p, u8 **next)
     if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY)
         memcpy(&covered_len, p + SIG_TAG_LEN + 4 + 24, 8);
     /* Bounded by what an ESP Stage 2 can be; the hash runs over this many bytes from *next. */
-    if (covered_len && covered_len <= 0x40000000UL)
+    if (covered_len && covered_len <= 0x40000000UL &&
+        (uintptr_t)*next <= UINTPTR_MAX - (size_t)covered_len)
         m->verdict = check_record(p, record_size, *next, covered_len, SIG_FORM_PAYLOADS, m);
-    if (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)
+    int ret = settle(m, "payloads");
+    if (!ret && (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)) {
+        covered_start = *next;
         covered_end = *next + covered_len;
-    return settle(m, "payloads");
+        covered_verdict = m->verdict;
+    }
+    return ret;
 #else
     printf("secboot: payload signature present, not checked (policy off)\n");
     return 0;
+#endif
+}
+
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{
+#ifdef SECBOOT_CHECKS
+    const u8 *p = src;
+    if (!covered_start || !covered_end || !p || !len)
+        return SECBOOT_MEASURED;
+    if ((uintptr_t)p < (uintptr_t)covered_start || (uintptr_t)p >= (uintptr_t)covered_end)
+        return SECBOOT_MEASURED;
+    if (len > (size_t)((uintptr_t)covered_end - (uintptr_t)p))
+        return SECBOOT_MEASURED;
+    return covered_verdict;
+#else
+    UNUSED(src);
+    UNUSED(len);
+    return SECBOOT_MEASURED;
 #endif
 }
 
