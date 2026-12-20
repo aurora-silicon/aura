@@ -16880,7 +16880,10 @@ static int dt_finish_j614s_isp(bool ready)
     u32 darts[3];
     int bytes, isp;
 
-    if (!ready || firmware_os_components() != V26_6_2)
+    /* Linux uses the 26.6.2 command layout for 27.2 as well. Keep unknown
+     * layouts disabled even if their firmware segments fit the window. */
+    enum fw_version components = firmware_os_components();
+    if (!ready || (components != V26_6_2 && components != V27_2))
         return -1;
     isp = fdt_node_offset_by_compatible(dt, -1, "apple,t6041-isp");
     if (isp < 0)
@@ -16896,6 +16899,9 @@ static int dt_finish_j614s_isp(bool ready)
 
     isp = fdt_node_offset_by_compatible(dt, -1, "apple,t6041-isp");
     if (isp < 0 || firmware_set_fdt(dt, isp, "apple,firmware-version", &os_firmware) < 0)
+        return -1;
+    isp = fdt_node_offset_by_compatible(dt, -1, "apple,t6041-isp");
+    if (isp < 0 || firmware_set_fdt(dt, isp, "apple,firmware-compat", &fw_versions[components]) < 0)
         return -1;
     isp = fdt_node_offset_by_compatible(dt, -1, "apple,t6041-isp");
     if (isp < 0 || fdt_setprop_string(dt, isp, "status", "okay"))
