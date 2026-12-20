@@ -483,6 +483,10 @@ static int t6050_n1_port_train(bool *port_ready)
     /* Stage B: port-local reset table */
     for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
         write32(T6050_N1_PORT + port_reset[i][0], port_reset[i][1]);
+    for (unsigned i = 0; i < 64; i++)
+        write32(T6050_N1_PORT + PORT_RID2SID + 4u * i, 0);
+    for (unsigned i = 0; i < 3; i++)
+        write32(T6050_N1_PORT + PORT_RID2SID + 4u * i, BIT(31) | (0x0100u + i));
     if ((read32(T6050_N1_PORT + PORT_LTSSMCTL) & BIT(0)) ||
         (read32(T6050_N1_PORT + PORT_MSICFG) & BIT(0)) ||
         (read32(T6050_N1_PORT + PORT_APPCLK) & BIT(0)) ||
