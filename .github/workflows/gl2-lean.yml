@@ -1,0 +1,105 @@
+name: GL2 permission proofs
+
+on:
+  pull_request:
+    branches: [ sprr-wip, main ]
+    paths:
+      - '.github/workflows/gl2-lean.yml'
+      - 'Makefile'
+      - 'src/gl2_pt*'
+      - 'src/gl2_ftpm*'
+      - 'tools/gl2_ptmon_stack_check.py'
+      - 'tests/run-gl2-herd.sh'
+      - 'tests/run-gl2-isla.sh'
+      - 'tests/lean/**'
+      - 'tests/run-gl2-lean.sh'
+  push:
+    branches: [ sprr-wip ]
+    paths:
+      - '.github/workflows/gl2-lean.yml'
+      - 'Makefile'
+      - 'src/gl2_pt*'
+      - 'src/gl2_ftpm*'
+      - 'tools/gl2_ptmon_stack_check.py'
+      - 'tests/run-gl2-herd.sh'
+      - 'tests/run-gl2-isla.sh'
+      - 'tests/lean/**'
+      - 'tests/run-gl2-lean.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install monitor toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld
+      - name: Check proofs, linked monitor and host code
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          ver=$(cut -d: -f2 tests/lean/lean-toolchain)
+          curl -fsSL --retry 2 "https://github.com/leanprover/lean4/releases/download/$ver/lean-${ver#v}-linux.tar.zst" -o "$tmp/lean.tar.zst"
+          echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $tmp/lean.tar.zst" | sha256sum -c -
+          tar --strip-components=1 -xf "$tmp/lean.tar.zst" -C "$tmp"
+          LEAN="$tmp/bin/lean" sh tests/run-gl2-lean.sh --monitor
+
+  handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3.9.1
+        with:
+          ocaml-compiler: '5.3.0'
+      - name: Check AArch64 memory and translation ordering
+        run: |
+          opam install -y herdtools7.7.59
+          opam exec -- sh tests/run-gl2-herd.sh
+
+  walks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install AArch64 binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu unzip
+      - name: Check multilevel walks and VHE invalidation
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          fetch() {
+            git init -q "$tmp/$1"
+            git -C "$tmp/$1" fetch -q --depth 1 "https://github.com/rems-project/$1" "$2"
+            git -C "$tmp/$1" checkout -q FETCH_HEAD
+          }
+          fetch isla e9b5d945394277656593a0d429466d7fa0a2b4b3
+          fetch system-semantics-arm-axiomatic-models b8832959603a0312ab08b33910abb92e652da549
+          curl -fsSL --retry 2 https://github.com/Z3Prover/z3/releases/download/z3-4.12.6/z3-4.12.6-x64-glibc-2.35.zip -o "$tmp/z3.zip"
+          curl -fsSL --retry 2 https://raw.githubusercontent.com/rems-project/isla-snapshots/d8b31014643035a3b11071e56ef30001de3f52ab/armv9p4.ir.gz -o "$tmp/armv9p4.ir.gz"
+          sha256sum -c - <<SUMS
+          6719feaa729c321a73db870d7f7ebc111c6e0919ba4e0b34942976e3788d4a6d  $tmp/z3.zip
+          d8c547eefd125a8bd01a827d2733fc9eddbc415839e8d278310e527c7721a3db  $tmp/armv9p4.ir.gz
+          SUMS
+          unzip -q "$tmp/z3.zip" -d "$tmp"
+          gzip -d "$tmp/armv9p4.ir.gz"
+          z3="$tmp/z3-4.12.6-x64-glibc-2.35/bin"
+          cp "$z3/libz3.so" "$tmp/isla/"
+          (cd "$tmp/isla" && cargo build --release --locked --bin isla-axiomatic)
+          PATH="$z3:$PATH" LD_LIBRARY_PATH="$z3" ISLA="$tmp/isla/target/release/isla-axiomatic" \
+            ISLA_DIR="$tmp/isla" ISLA_IR="$tmp/armv9p4.ir" \
+            ISLA_MODELS="$tmp/system-semantics-arm-axiomatic-models/models" sh tests/run-gl2-isla.sh

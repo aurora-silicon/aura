@@ -654,7 +654,9 @@ the boot CPU:
    * `SPRR_CONFIG_EL1` has `EN | LOCK_CONFIG | LOCK_KERNEL_PERM | LOCK_USER_PERM`
      (bits 0, 2, 4, 5) permanently locked.
    * `SPRR_PERM_EL1 == pt->sprr_perm_el1` and
-     `(SPRR_PERM_EL0 & 0x0000FFFF0000FFFF) == 0` (all `AP[1]==0` slots `EL0:---`).
+     `(SPRR_PERM_EL0 & 0x0000FF0F0000FFFF) == 0`. As in §4.1, EL0 slot 9
+     must be zero or execute-only (`9`). Execute-only requires EL1 slot 9
+     to be zero.
    * `TTBR1_EL1[47:14] == kernel_root_pa`, `SCTLR_EL1.M == 1`, `HCR_EL2` has
      `E2H=1, TGE=1, VM=0`, `TCR_EL1` has 16 KiB `TG0`/`TG1`, `EPD1=0`, `DS=0`,
      `A1 == asid_in_ttbr1`, valid `T0SZ`/`T1SZ`, and (if `EPD0 == 0`)
@@ -1061,7 +1063,7 @@ The validator decodes privileged permissions **solely from hardware-locked
 Architectural `DBM` (PTE bit 51) and user slots (`AP[1] == 1`) are always
 treated as potentially writable:
 
-* `writable = (k_rwx & W) || (pte & PTE_AP_EL0) || (pte & PTE_DBM)`
+* `writable = (k_rwx & W) || (g_rwx & W) || (pte & PTE_AP_EL0) || (pte & PTE_DBM)`
 * `k_exec   = (k_rwx & X)`
 * `g_exec   = (g_rwx & X)`
 

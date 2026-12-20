@@ -1,0 +1,56 @@
+arch = "AArch64"
+name = "GL2Parent"
+symbolic = []
+page_table_setup = """
+    virtual alias signal notice;
+    physical page flag;
+    assert alias[47 .. 21] != signal[47 .. 21];
+    assert alias[47 .. 21] != notice[47 .. 21];
+    alias |-> page;
+    alias ?-> invalid at level 2;
+    signal |-> flag;
+    notice |-> flag;
+    identity 0x2000 with code;
+    *page = 42;
+    *flag = 0;
+"""
+[thread.0]
+code = """
+    STR XZR, [X1]
+    DSB ISH
+    TLBI ALLE2IS
+    TLBI ALLE1IS
+    DSB ISH
+    ISB
+    MOV X0,#1
+    STR X0, [X2]
+"""
+[thread.0.reset]
+"PSTATE.EL" = "0b10"
+R1 = "pte2(alias, page_table_base)"
+R2 = "signal"
+
+[thread.1]
+code = """
+    LDR X0, [X1]
+    DSB ISH
+    ISB
+    MOV X2,#0
+    LDR X2, [X3]
+"""
+[thread.1.reset]
+"PSTATE.EL" = "0b10"
+R1 = "notice"
+R3 = "alias"
+VBAR_EL2 = "extz(0x2000, 64)"
+[section.fault]
+address = "0x2000"
+code = """
+    MOV X2,#99
+    MRS X4, ELR_EL2
+    ADD X4, X4,#4
+    MSR ELR_EL2, X4
+    ERET
+"""
+[final]
+assertion = "1:X0=1 & 1:X2=42"

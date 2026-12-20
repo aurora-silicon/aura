@@ -1,0 +1,20 @@
+AArch64 GL2Walk
+Variant=vmsa,fatal
+(* P1 sees publication after the invalidation and synchronizes before
+   attempting to store through the removed mapping. Require a translation fault. *)
+{
+ int x=0; int ready=0;
+ 0:X0=PTE(x); pteval_t 0:X1=(oa:PA(x), valid:0); 0:X2=ready;
+ 1:X1=x; 1:X2=ready;
+}
+ P0              | P1               ;
+ STR X1,[X0]     | LDR W0,[X2]      ;
+ DSB ISH         | DSB ISH          ;
+ TLBI ALLE2IS    | ISB              ;
+ TLBI ALLE1IS    | MOV W3,#1        ;
+ DSB ISH         | L: STR W3,[X1]   ;
+ ISB             |                  ;
+ MOV W3,#1       |                  ;
+ STR W3,[X2]     |                  ;
+filter (1:X0=1)
+exists (not (fault(P1:L,MMU:Translation)))
