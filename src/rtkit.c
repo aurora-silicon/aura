@@ -1554,6 +1554,30 @@ bool rtkit_boot_or_adopt_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted
     return true;
 }
 
+/*
+ * Direct adoption for callers that know a guest OS (Windows) was actively driving
+ * the IOP: an already-running IOP may have pending async notifications or syslog
+ * traffic in its outbox, which would break a fresh HELLO/EPMAP attempt. Drain up to
+ * 64 stale outbox entries and adopt directly; the caller still confirms liveness on
+ * its own endpoint (e.g., SMC_INITIALIZE). Normal boots stay on rtkit_boot_or_adopt_timed().
+ */
+bool rtkit_adopt_running_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted)
+{
+    *adopted = false;
+    if (asc_cpu_running(rtk->asc)) {
+        struct asc_message dummy;
+        for (unsigned int i = 0; i < 64 && asc_can_recv(rtk->asc); i++)
+            asc_recv(rtk->asc, &dummy);
+        rtk->timeout_usec = timeout_usec;
+        rtk->iop_power = RTKIT_POWER_ON;
+        rtk->ap_power = RTKIT_POWER_ON;
+        rtkit_printf("adopting live guest IOP session directly\n");
+        *adopted = true;
+        return true;
+    }
+    return rtkit_boot_or_adopt_timed(rtk, timeout_usec, adopted);
+}
+
 bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
 {
     if (!timeout_usec) {

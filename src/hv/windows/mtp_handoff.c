@@ -390,6 +390,8 @@ bool hv_windows_mtp_stop(void)
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
     asc_cpu_stop(mtp.asc);
+    for (int i = 0; i < 100 && asc_cpu_running(mtp.asc); i++)
+        udelay(10);
     write32(mtp.dart_base + DART_TCR + 4 * sid, 0);
     write32(mtp.dart_base + DART_DISABLE, (u32)BIT(sid));
     write32(mtp.dart_base + DART_TLBI, (1U << 8) | sid);
