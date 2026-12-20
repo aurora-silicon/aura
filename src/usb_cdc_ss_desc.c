@@ -10,9 +10,9 @@ static const u8 cdc_ss_bos[CDC_SS_BOS_BYTES] = {
     2,  0,    0,
     0, /* USB 2.0 extension: LPM */
     10, 0x10, 3,
-    0,  0x0f, 0,
+    0,  0x0e, 0,
     3,  10,   0,
-    2, /* SS: LS/FS/HS/5G */
+    2, /* SS: FS/HS/5G (CDC bulk requires at least full speed) */
 };
 
 const u8 *usb_cdc_ss_bos(size_t *length)
