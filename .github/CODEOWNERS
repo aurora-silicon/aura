@@ -1,7 +1,5 @@
-# Reviews go to the teams that review and merge here: Core, Omarchy Mac or Aurora
-# Maintainers. Any one approval from a listed owner satisfies code-owner review
-# (https://github.com/aurora-silicon/agent-guidelines/blob/main/policy/access-tiers.md).
-* @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
+# One approval from any owner listed on the last matching line satisfies code-owner review.
+* @aurora-silicon/core @aurora-silicon/maintainers
 
-# Workflows and repository configuration need an Owner's review.
-/.github/ @RyanTheTide @DjDeveloperr
+# Workflows, signing keys and release configuration (and this file) need Core or an Owner.
+/.github/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
