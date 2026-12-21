@@ -53,13 +53,24 @@ static void mdelay(int ms) {}
 /* The boot under test */
 static bool proxy_arg, allowed, unrequested_allowed, payload_ok;
 static int payloads, proxies, reboots;
+static bool trial, host;
+static unsigned waited;
+static bool aura_trial_enabled(void) { return trial; }
+static bool aura_debug_enabled(void) { return false; }
+static bool wdt_boot_watchdog_armed(void) { return !trial; }
+static bool wdt_host_was_attached(void) { return false; }
+static int wdt_arm_boot(void) { assert(0); return -1; }
+static int wdt_arm_trial(void) { assert(0); return -1; }
+static bool uartproxy_wait_host(unsigned ms) { waited = ms; return host; }
+#define WDT_BOOT_SECONDS 178
+#define WDT_TRIAL_SECONDS 178
 static jmp_buf out;
 static bool aura_proxy_enabled(void) { return proxy_arg; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
 static int uartproxy_run(void *start) { proxies++; longjmp(out, 1); }
-static void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
+static _Noreturn void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
 '''
 
 
@@ -69,13 +80,19 @@ def j873g_source():
 
 
 def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):
-    harness = J873G_STUBS + j873g_source() + r'''
+    header = (ROOT / "src/proxy_fallback.h").read_text()
+    window = next(line for line in header.splitlines()
+                  if line.startswith("#define PROXY_FALLBACK_HOST_MS"))
+    fallback = (ROOT / "src/proxy_fallback.c").read_text()
+    fallback = fallback[fallback.index("bool proxy_fallback("):]
+    stubs = J873G_STUBS + "#define ESP_STAGE2 1\n" + window + "\n"
+    harness = stubs + fallback + j873g_source() + r'''
 static void boot(bool arg, bool may, bool ok)
 {
     proxy_arg = arg;
     allowed = unrequested_allowed = may;
     payload_ok = ok;
-    payloads = proxies = reboots = 0;
+    payloads = proxies = reboots = waited = 0;
     if (!setjmp(out))
         j873g_run_proxy();
 }
@@ -98,6 +115,20 @@ int main(void)
     assert(payloads == 1 && proxies == 1 && !reboots);
     boot(false, true, true);
     assert(payloads == 1 && !proxies && !reboots);
+    /* An unattended failed trial reboots at the host deadline, before WD2 fires. */
+    trial = true;
+    boot(false, true, false);
+    assert(payloads == 1 && !proxies && reboots == 1 && waited == PROXY_FALLBACK_HOST_MS);
+    host = true;
+    boot(false, true, false);
+    assert(payloads == 1 && proxies == 1 && !reboots && waited == PROXY_FALLBACK_HOST_MS);
+    /* No fallback window on a requested proxy, a secure refusal or a successful trial. */
+    boot(true, true, false);
+    assert(!payloads && proxies == 1 && !reboots && !waited);
+    boot(false, false, false);
+    assert(payloads == 1 && !proxies && reboots == 1 && !waited);
+    boot(false, true, true);
+    assert(payloads == 1 && !proxies && !reboots && !waited);
     return 0;
 }
 '''
