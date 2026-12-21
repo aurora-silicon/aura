@@ -11593,7 +11593,9 @@ struct pmp_device_dvfs {
 
 /* Policy names, never numeric levels: all numeric data below comes from this boot's ADT. */
 static const struct pmp_device_dvfs_policy pmp_device_dvfs_policies[] = {
-    {.label = "pmp-venc-sys", .source = "VENC-SOC-VMAX", .alternate_source = "VENC-AVE-VMAX",
+    {.label = "pmp-venc-sys",
+     .source = "VENC-SOC-VMAX",
+     .alternate_source = "VENC-AVE-VMAX",
      .main_source = "VENC-SOC-VMAX"},
     {.label = "pmp-avd-sys", .source = "AVD-SOC-VMAX"},
     {.label = "pmp-jpg", .source = "JPG-SOC-VNOM", .alternate_source = "JPG1-SOC-VNOM"},
@@ -11695,10 +11697,9 @@ static int adt_pmp_dvfs_entry(u32 device_id, struct pmp_device_dvfs *dvfs, bool 
              * Only use an unacknowledged bit where the ID and record-order
              * interpretations agree; the DVFS slot itself is in record order.
              */
-            if (unacked_ordered &&
-                (off / ADT_PMP_SOC_DEVICE_SIZE + 1 != id ||
-                 (adt_pmp_u32(record + ADT_PMP_SOC_DEVICE_FLAGS) &
-                  (ADT_PMP_PS_REQUEST | ADT_PMP_PS_ACK)) != ADT_PMP_PS_REQUEST))
+            if (unacked_ordered && (off / ADT_PMP_SOC_DEVICE_SIZE + 1 != id ||
+                                    (adt_pmp_u32(record + ADT_PMP_SOC_DEVICE_FLAGS) &
+                                     (ADT_PMP_PS_REQUEST | ADT_PMP_PS_ACK)) != ADT_PMP_PS_REQUEST))
                 return -1;
             found_device = true;
             dvfs->entry = base + ordinal;
@@ -11859,7 +11860,8 @@ static int dt_set_pmp_ave_dvfs(int *ave)
     if (report < 0)
         return 0;
     if (!shared) {
-        /* The first encoder routed to an entry enables it; it must not replace an active provider. */
+        /* The first encoder routed to an entry enables it; it must not replace an active provider.
+         */
         status = fdt_getprop(dt, report, "status", &len);
         if (!status || len != sizeof("disabled") || memcmp(status, "disabled", len) ||
             fdt_getprop(dt, report, "apple,dvfs", NULL) ||
@@ -11891,8 +11893,8 @@ static int dt_set_pmp_ave_dvfs(int *ave)
      */
     if (shared)
         return fdt_setprop_inplace_namelen_partial(dt, *ave, power_domains,
-                                                  sizeof(power_domains) - 1,
-                                                  perf * sizeof(handle), &handle, sizeof(handle));
+                                                   sizeof(power_domains) - 1, perf * sizeof(handle),
+                                                   &handle, sizeof(handle));
 
     prop = fdt_getprop(dt, report, "reg", &len);
     if (!prop || len != sizeof(*prop) || fdt32_ld(prop) >= 64)
@@ -11900,8 +11902,7 @@ static int dt_set_pmp_ave_dvfs(int *ave)
     u32 device_id = fdt32_ld(prop) + 1;
     if (adt_pmp_dvfs_entry(device_id, &dvfs, true) ||
         adt_pmp_dvfs_levels(device_id, &pmp_ave_soc_policy, &dvfs) ||
-        !adt_pmp_ave_soc_level_valid(dvfs.main_level) ||
-        fdt_get_path(dt, *ave, path, sizeof(path)))
+        !adt_pmp_ave_soc_level_valid(dvfs.main_level) || fdt_get_path(dt, *ave, path, sizeof(path)))
         return 0;
 
     value[0] = cpu_to_fdt32(dvfs.entry);
@@ -11918,7 +11919,7 @@ static int dt_set_pmp_ave_dvfs(int *ave)
     if (*ave < 0)
         return -1;
     return fdt_setprop_inplace_namelen_partial(dt, *ave, power_domains, sizeof(power_domains) - 1,
-                                              perf * sizeof(handle), &handle, sizeof(handle));
+                                               perf * sizeof(handle), &handle, sizeof(handle));
 }
 
 static int dt_set_pmp_device_dvfs(void)
@@ -11940,7 +11941,7 @@ static int dt_set_pmp_device_dvfs(void)
     return 0;
 }
 
- /* PMP DEVICE DVFS END */
+/* PMP DEVICE DVFS END */
 
 static const char *excluded_pmp_props[] = {
     "compatible",    "AAPL,phandle",    "region-base", "region-size",
