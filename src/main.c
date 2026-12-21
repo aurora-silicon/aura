@@ -423,6 +423,9 @@ static void j873g_run_proxy(void)
         flush_and_reboot();
     }
     j873g_debugport_check();
+    /* A failed trial with no host should return to the configured image before WD2 fires. */
+    if (!proxy_request && aura_trial_enabled())
+        proxy_fallback("no payload could be started");
     printf("Running proxy...\n");
     uartproxy_run(NULL);
 }
