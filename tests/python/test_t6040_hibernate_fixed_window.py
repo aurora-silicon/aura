@@ -34,6 +34,7 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6041 0x6041
 #define T6050 0x6050
 #define T8103 0x8103
+#define T8112 0x8112
 #define T8132 0x8132
 #define T8142 0x8142
 #define SZ_4K  0x1000UL
@@ -607,12 +608,14 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
     assert "#ifdef ESP_STAGE2" in uses_ctxr
     assert "if (chip_id == T6041)" in uses_ctxr
     assert "return chip_id == T6040 || chip_id == T8142;" in uses_ctxr
+    target_gated = body("static bool hib_chip_target_dt_gated(void)\n{")
+    assert "return chip_id == T8103 || chip_id == T8112;" in target_gated
     supported = body("static bool hib_chip_supported(void)\n{")
-    assert "return hib_chip_uses_ctxr_window() || chip_id == T8103;" in supported
+    assert "return hib_chip_uses_ctxr_window() || hib_chip_target_dt_gated();" in supported
     default_on = body("static bool hib_chip_default_on(void)\n{")
     assert "return chip_id == T6040 || chip_id == T8142;" in default_on
     request_default = body("void kboot_request_hibernate_layout_default(void)\n{")
-    assert "if (hib_chip_default_on() || chip_id == T8103)" in request_default
+    assert "if (hib_chip_default_on() || hib_chip_target_dt_gated())" in request_default
     assert "kboot_request_hibernate_layout(true);" in request_default
     assert "hib_explicit = false;" in request_default
     request = body("void kboot_request_hibernate_layout(bool on)\n{")
@@ -620,8 +623,8 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
     refused = body("static const char *hib_layout_refused(")
     assert "if (!hib_chip_supported())" in refused
     assert "#ifdef ESP_STAGE2" in refused
-    assert "only known for T6040, T6041, T8103, and T8142" in refused
-    assert "only known for T6040, T8103, and T8142" in refused
+    assert "only known for T6040, T6041, T8103, T8112, and T8142" in refused
+    assert "only known for T6040, T8103, T8112, and T8142" in refused
     assert refused.index("ctxr_exec_window(&win, &win_size)") < \
         refused.index("!ctxr_exec_window_is_fixed()")
     ctxr = (REPO / "src/ctxr_exec.c").read_text()
