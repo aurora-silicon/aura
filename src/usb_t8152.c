@@ -142,7 +142,7 @@ static int phy_tuning(int node, const char *name, bool apply)
 dwc3_dev_t *usb_t8152_init(void (*set_step)(unsigned step))
 {
     int phy = adt_path_offset(adt, "/arm-io/atc-phy0");
-    if (chip_id != T8152 || board_id != 0x24 ||
+    if (!usb_cdc_t8152_usb2() || phy < 0 ||
         !reg_is("/arm-io/usb-drd0", "usb-drd,t8152", 0, USB0_DWC, 0x11800) ||
         !reg_is("/arm-io/usb-drd0", "usb-drd,t8152", 3, USB0_PIPE, 0x4000) ||
         !reg_is("/arm-io/atc-phy0", "atc-phy,t8152", 0, USB0_PHY, 0x4000) ||

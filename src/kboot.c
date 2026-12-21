@@ -404,8 +404,8 @@ static int dt_set_fb(void)
  * still counts. chosen.aurora,t8122-dcpext gets no default here (dt_t8122_dcpext_armed() decides).
  * Every T8122 board gets this recipe (the J504, the 14" M3 MacBook Pro, runs the Airs' 14.x and
  * 27.2 DCP and GPU images; its ADT describes the same sgx and gfx-asc values).
- * The Pro switches are its display handoff and GPU; its external display handoffs (t6030-dcpext,
- * t6030-dispext) keep their own lines.
+ * Every T6030 uses the same defaults. The DCP and GPU handoffs check the device nodes and
+ * firmware independently. External displays (t6030-dcpext, t6030-dispext) keep their own lines.
  *
  * The J516C switches are its display handoff and GPU, each on its own as on the Pro: an owner's
  * chosen.aurora,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
@@ -434,7 +434,6 @@ struct m3_default_board {
 static const char *const m3_air_switches[] = {"aurora,t8122-dcp", "aurora,t8122-gpu",
                                               "aurora,t8122-gpu-power-standin",
                                               "aurora,t8122-gpu-fuse-leakage", NULL};
-static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
 static const char *const m3_pro_switches[] = {"aurora,t6030-dcp", "aurora,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
 static const char *const m3_max_switches[] = {"aurora,t6031-dcp", "aurora,t6031-gpu", NULL};
@@ -450,7 +449,7 @@ static const char *const m3_max14_graphics[] = {"aurora,t6034-", NULL};
 
 static const struct m3_default_board m3_default_boards[] = {
     {"apple,t8122", NULL, m3_air_switches, true, m3_air_graphics},
-    {"apple,t6030", m3_pro_boards, m3_pro_switches, false, m3_pro_graphics},
+    {"apple,t6030", NULL, m3_pro_switches, false, m3_pro_graphics},
     {"apple,t6031", m3_max_boards, m3_max_switches, false, m3_max_graphics},
     {"apple,t6031", NULL, m3_max_display_switches, false, m3_max_graphics},
     {"apple,t6034", NULL, m3_max14_switches, false, m3_max14_graphics},
@@ -3284,32 +3283,75 @@ static int dt_set_bluetooth(void)
     return 0;
 }
 
+/* Match an SPI peripheral's parent by its CPU address. A broken register description
+ * cannot prove that the bus is absent. */
+static int dt_adt_spi_bus(int controller)
+{
+    u64 base = dt_get_address(dt, controller);
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    if (arm_io < 0)
+        return -FDT_ERR_BADPATH;
+    if (!base)
+        return -FDT_ERR_BADVALUE;
+
+    int count = adt_get_child_count(adt, arm_io);
+    if (count <= 0)
+        return -FDT_ERR_BADVALUE;
+    int match = -FDT_ERR_NOTFOUND;
+    for (int bus = adt_first_child_offset(adt, arm_io); count > 0;
+         count--, bus = adt_next_sibling_offset(adt, bus)) {
+        const char *name = bus < 0 ? NULL : adt_get_name(adt, bus);
+        if (!name)
+            return -FDT_ERR_BADVALUE;
+        if (strncmp(name, "spi", 3) || name[3] < '0' || name[3] > '9')
+            continue;
+
+        int path[] = {arm_io, bus, 0};
+        u64 addr;
+        if (adt_get_reg(adt, path, "reg", 0, &addr, NULL) < 0 || !addr) {
+            if (match < 0)
+                match = -FDT_ERR_BADVALUE;
+            continue;
+        }
+        if (addr != base)
+            continue;
+        if (match >= 0)
+            return -FDT_ERR_BADVALUE;
+        match = bus;
+    }
+    return match;
+}
+
 static int dt_set_multitouch(void)
 {
     const char *path = fdt_get_alias(dt, "touchbar0");
-    if (path == NULL)
+    if (!path)
         return 0;
 
     int node = fdt_path_offset(dt, path);
     if (node < 0)
         bail("FDT: alias points at nonexistent node\n");
 
-    const char *adt_touchbar;
-    if (fdt_node_check_compatible(dt, 0, "apple,j293") == 0)
-        adt_touchbar = "/arm-io/spi0/multi-touch";
-    else if (fdt_node_check_compatible(dt, 0, "apple,j493") == 0)
-        adt_touchbar = "/arm-io/spi3/touch-bar";
-    else
+    int controller = fdt_parent_offset(dt, node);
+    u64 cs;
+    if (!dt_reg_address(dt, controller, node, &cs) || cs)
         return 0;
 
-    int anode = adt_path_offset(adt, adt_touchbar);
-    if (anode < 0)
-        bail("ADT: touchbar node %s not found\n", adt_touchbar);
+    int bus = dt_adt_spi_bus(controller);
+    if (bus < 0)
+        return 0;
+
+    /* iBoot uses either name for the device on chip select zero. */
+    int touch = adt_subnode_offset(adt, bus, "multi-touch");
+    int bar = adt_subnode_offset(adt, bus, "touch-bar");
+    if ((touch >= 0) == (bar >= 0))
+        return 0;
 
     u32 len;
-    const u8 *cal_blob = adt_getprop(adt, anode, "multi-touch-calibration", &len);
+    const u8 *cal_blob =
+        adt_getprop(adt, touch >= 0 ? touch : bar, "multi-touch-calibration", &len);
     if (!cal_blob || !len) {
-        printf("ADT: Failed to get multi-touch-calibration from %s\n", adt_touchbar);
+        printf("ADT: no Touch Bar calibration on %s\n", adt_get_name(adt, bus));
         return 0;
     }
 
@@ -9765,8 +9807,7 @@ static int dt_set_t6030_dcp_handoff(void)
     int dcp = fdt_path_offset(dt, "dcp");
     if (dcp < 0)
         return -1; /* no display coprocessor described: boot framebuffer only */
-    if (chip_id != T6030 || fdt_node_check_compatible(dt, 0, "apple,j514s") ||
-        fdt_node_check_compatible(dt, dcp, "apple,t6030-dcp"))
+    if (chip_id != T6030 || fdt_node_check_compatible(dt, dcp, "apple,t6030-dcp"))
         bail("FDT: unsupported T6030 DCP handoff target\n");
 
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
@@ -10091,7 +10132,17 @@ static int dt_t6030_panel(unsigned int unused)
     return dt_set_t6030_dcp_handoff();
 }
 
-/* The native path of the matched J514S development DT: the panel, then each external controller. */
+/* The development DT requests native consumers separately from the legacy handoff. */
+static bool dt_t6030_native_requested(void)
+{
+    if (fdt_node_check_compatible(dt, 0, "apple,t6030"))
+        return false;
+    int dcp = fdt_path_offset(dt, "dcp");
+    return dcp >= 0 && !fdt_node_check_compatible(dt, dcp, "apple,t6030-dcp") &&
+           fdt_getprop(dt, dcp, "apple,j514s-native-piodma", NULL);
+}
+
+/* The native path of the matched development DT: the panel, then each external controller. */
 static void dt_set_j514s_native(void)
 {
     /* The panel step replaces this as it starts. */
@@ -11423,16 +11474,6 @@ static int dt_set_display(void)
             return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6022")) {
         /* noop */
-    } else if (!fdt_node_check_compatible(dt, 0, "apple,t6030") &&
-               !fdt_node_check_compatible(dt, 0, "apple,j514s")) {
-        /* Keep unconditional live-log reservations and the legacy handoff.
-         * Only the matched development DT asks for native consumer enablement. */
-        dt_set_display_handoff(dt);
-        int dcp = fdt_path_offset(dt, "dcp");
-        if (dcp < 0 || !fdt_getprop(dt, dcp, "apple,j514s-native-piodma", NULL))
-            return 0;
-        dt_set_j514s_native();
-        return 0;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6030") ||
                !fdt_node_check_compatible(dt, 0, "apple,t8122") ||
                !fdt_node_check_compatible(dt, 0, "apple,t6031") || t6034_tree(dt)) {
@@ -11447,6 +11488,10 @@ static int dt_set_display(void)
          * profile, chosen.aurora,t6034-dcp, admitted by the ADT.
          */
         ret = dt_set_display_handoff(dt);
+        if (dt_t6030_native_requested()) {
+            dt_set_j514s_native();
+            return ret;
+        }
         /* An ADT without an internal DCP (dcpext only) has no handoff to share an image with. */
         if (adt_dcpext_only())
             dt_reserve_dcpext_only();
@@ -13920,31 +13965,39 @@ static void dt_set_t8152_isp(void)
         printf("FDT: T8152 ISP could not be disabled\n");
 }
 
-/* J700 is sold both with and without a built-in Touch ID sensor.  A paired
- * external keyboard is not evidence of the SPI sensor: iBoot omits spi2 from
- * the ADT on the sensorless variant.  Leave every other machine unchanged. */
-static int dt_disable_missing_j700_touch_id(void)
+/* On machines sold without the built-in sensor, iBoot omits its entire SPI bus.
+ * A paired external keyboard says nothing about the built-in sensor. */
+static int dt_disable_missing_touch_id(void)
 {
-    if (fdt_node_check_compatible(dt, 0, "apple,j700") != 0)
-        return 0;
-    if (adt_path_offset(adt, "/arm-io") < 0)
-        return -1;
-    if (adt_path_offset(adt, "/arm-io/spi2") >= 0)
-        return 0;
-
     int sensor = fdt_node_offset_by_compatible(dt, -1, "apple,mesa-fingerprint");
     if (sensor == -FDT_ERR_NOTFOUND)
         return 0;
     if (sensor < 0)
         return -1;
-    int controller = fdt_parent_offset(dt, sensor);
-    if (controller < 0 || fdt_node_check_compatible(dt, controller, "apple,t8140-spi") != 0)
-        return -1;
 
-    /* The parent gate prevents probing either the absent controller or child. */
+    int controller = fdt_parent_offset(dt, sensor);
+    if (controller < 0)
+        return -1;
+    const char *name = fdt_get_name(dt, controller, NULL);
+    if (!name || strncmp(name, "spi@", 4))
+        return 0;
+
+    /* Only a dedicated, available controller may be disabled here. */
+    if (fdt_first_subnode(dt, controller) != sensor ||
+        fdt_next_subnode(dt, sensor) != -FDT_ERR_NOTFOUND)
+        return 0;
+    int len;
+    const char *status = fdt_getprop(dt, controller, "status", &len);
+    if (status && !(len == sizeof("okay") && !memcmp(status, "okay", len)) &&
+        !(len == sizeof("ok") && !memcmp(status, "ok", len)))
+        return 0;
+
+    int bus = dt_adt_spi_bus(controller);
+    if (bus != -FDT_ERR_NOTFOUND)
+        return bus == -FDT_ERR_BADPATH ? -1 : 0;
     if (fdt_setprop_string(dt, controller, "status", "disabled") < 0)
         return -1;
-    printf("FDT: disabled J700 Touch ID controller absent from ADT\n");
+    printf("FDT: disabled Touch ID controller absent from ADT\n");
     return 0;
 }
 
@@ -16718,7 +16771,7 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_disable_missing_devs("i2c", "i2c@", 16, 0)) /* T6050 has nine */
         return -1;
-    if (dt_disable_missing_j700_touch_id())
+    if (dt_disable_missing_touch_id())
         return -1;
     if (dt_setup_sio())
         return -1;

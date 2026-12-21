@@ -74,6 +74,7 @@ def unit():
         function(disp, "static int display_service_dcp("),
         function(disp, "int display_configure("),
         function(disp, "static void display_swap_state("),
+        function(disp, "static bool display_t8152_has_second_route("),
         function(disp, "int display_configure_second("),
     ))
     return PREFIX + types + config + display + CASES
@@ -103,7 +104,13 @@ _Static_assert(sizeof(u64) == 8 && sizeof(s64) == 8, "target LP64 integer sizes"
 #define FB_DEPTH_MASK 0xff
 #define FB_DEPTH_FLAG_RETINA 0x10000
 static u32 chip_id = T8152, board_id = 0x24;
-static bool is_j873g = true;
+static bool adt_disp0_external = true;
+static bool adt_has_dcpext0 = true;
+static bool adt_has_dart_dcpext0 = true;
+static bool adt_has_dart_dispext0 = true;
+static bool adt_has_dp2hdmi_gpio0 = true;
+static bool adt_has_dptx_phy = true;
+static bool adt_dptx_phy_t8152 = true;
 
 /* A DART that records mappings. */
 struct mapping { u64 dva, pa, size; bool live; };
@@ -121,7 +128,7 @@ LEAVES = r'''
 /* ---- host models ---- */
 static u8 boot_args_copy[sizeof(cur_boot_args)];
 static u64 boot_args_addr = (u64)boot_args_copy;
-static void *adt;
+static void *adt = (void *)1;
 #define BOOT_DVA 0x10004000UL
 static u64 vram_pa, vram_size;
 static int dcps_started, shutdowns, fb_reinits, allocations, hpd_pokes;
@@ -298,9 +305,49 @@ static bool display_mirroring_vram;
 static dart_dev_t *dart_init_adt(const char *p, int i, int d, bool k)
 { (void)p; (void)i; (void)d; (void)k; return NULL; }
 static void dart_shutdown(dart_dev_t *d) { (void)d; }
-static int adt_path_offset(void *a, const char *p) { (void)a; (void)p; return -1; }
+enum {
+    ADT_DISP0 = 1,
+    ADT_DCPEXT0,
+    ADT_DART_DCPEXT0,
+    ADT_DART_DISPEXT0,
+    ADT_DP2HDMI_GPIO0,
+    ADT_DPTX_PHY,
+};
+static int adt_path_offset(void *a, const char *p)
+{
+    if (!a)
+        return -1;
+    if (!strcmp(p, "/arm-io/disp0"))
+        return ADT_DISP0;
+    if (!strcmp(p, "/arm-io/dcpext0"))
+        return adt_has_dcpext0 ? ADT_DCPEXT0 : -1;
+    if (!strcmp(p, "/arm-io/dart-dcpext0"))
+        return adt_has_dart_dcpext0 ? ADT_DART_DCPEXT0 : -1;
+    if (!strcmp(p, "/arm-io/dart-dispext0"))
+        return adt_has_dart_dispext0 ? ADT_DART_DISPEXT0 : -1;
+    if (!strcmp(p, "/arm-io/dp2hdmi-gpio0"))
+        return adt_has_dp2hdmi_gpio0 ? ADT_DP2HDMI_GPIO0 : -1;
+    if (!strcmp(p, "/arm-io/dptx-phy"))
+        return adt_has_dptx_phy ? ADT_DPTX_PHY : -1;
+    return -1;
+}
+static const void *adt_getprop(void *a, int n, const char *p, u32 *len)
+{
+    (void)a;
+    if (len)
+        *len = 0;
+    if (n == ADT_DISP0 && !strcmp(p, "external") && adt_disp0_external)
+        return (const void *)1;
+    return NULL;
+}
 static int adt_setprop(void *a, int n, const char *p, void *v, size_t s) { (void)a; (void)n; (void)p; (void)v; (void)s; assert(0); return -1; }
-static bool adt_is_compatible(void *a, int n, const char *c) { (void)a; assert(!n && !strcmp(c, "J873gAP")); return is_j873g; }
+static bool adt_is_compatible(void *a, int n, const char *c)
+{
+    (void)a;
+    if (n == ADT_DPTX_PHY && !strcmp(c, "dptx-phy,t8152"))
+        return adt_dptx_phy_t8152;
+    return false;
+}
 static void fb_reinit(void) { fb_reinits++; }
 static u64 top_of_memory_alloc(size_t s)
 {
@@ -460,15 +507,30 @@ static void second_display_failure_restores_first(void)
 static void second_display_identity(void)
 {
     boot(T8152);
-    is_j873g = false;
+    /* Internal-panel T8152 machine (disp0 lacks "external") refuses cleanly. */
+    adt_disp0_external = false;
     assert(display_configure_second("max") == -1);
-    is_j873g = true;
-    board_id = 0x23;
+    adt_disp0_external = true;
+    /* Missing HDMI route nodes or incompatible PHY refuse cleanly. */
+    adt_has_dp2hdmi_gpio0 = false;
     assert(display_configure_second("max") == -1);
-    board_id = 0x24;
+    adt_has_dp2hdmi_gpio0 = true;
+    adt_has_dcpext0 = false;
+    assert(display_configure_second("max") == -1);
+    adt_has_dcpext0 = true;
+    adt_dptx_phy_t8152 = false;
+    assert(display_configure_second("max") == -1);
+    adt_dptx_phy_t8152 = true;
+    /* Non-T8152 chip refuses cleanly. */
     chip_id = T8103;
     assert(display_configure_second("max") == -1);
+    chip_id = T8152;
     assert(!allocations && !dcps_started && !fb_reinits && !display_other.video.base);
+
+    /* Any T8152 board_id whose ADT advertises the external HDMI route works. */
+    board_id = 0x99;
+    assert(display_configure_second("max") == 1);
+    assert(allocations == 1 && display_second_video.width == 1920);
 }
 
 static void t8152_failed_start_state(void)
