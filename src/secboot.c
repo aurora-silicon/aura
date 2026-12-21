@@ -34,7 +34,7 @@
 #if defined(SECBOOT_ENFORCE) || defined(SECBOOT_AUDIT)
 #include "../build/secboot_key.h" /* secboot_pubkey[32], from SECBOOT_PUBKEY */
 #define SECBOOT_CHECKS 1
-#if defined(ESP_STAGE2) && defined(SECBOOT_ENFORCE) && defined(SECBOOT_SECURE_FLAVOUR) && \
+#if defined(ESP_STAGE2) && defined(SECBOOT_ENFORCE) && defined(SECBOOT_SECURE_FLAVOUR) &&          \
     !defined(SECBOOT_ALLOW_TEST_KEY)
 /*
  * Let the owner signer find the policy in an authenticated build. Use this very
@@ -649,15 +649,13 @@ static int add_entry(void *dt, int node, int idx, const char *stage, const char 
     if (e < 0)
         return e;
     /* Publish a verdict only after its complete measurement fits in the tree. */
-    if (fdt_setprop_u32(dt, e, "reg", idx) < 0 ||
-        fdt_setprop_string(dt, e, "stage", stage) < 0 ||
+    if (fdt_setprop_u32(dt, e, "reg", idx) < 0 || fdt_setprop_string(dt, e, "stage", stage) < 0 ||
         fdt_setprop_string(dt, e, "policy", policy) < 0 ||
         fdt_setprop_string(dt, e, "component", m->component) < 0 ||
         fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256)) < 0)
         return -1;
-    if (m->signed_record &&
-        (fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id)) < 0 ||
-         fdt_setprop_u32(dt, e, "security-version", m->security_version) < 0))
+    if (m->signed_record && (fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id)) < 0 ||
+                             fdt_setprop_u32(dt, e, "security-version", m->security_version) < 0))
         return -1;
     return fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
 }
