@@ -2149,6 +2149,12 @@ static int gl2_dma_map_mon_mmio_locked(struct gl2_pt_state *pt, uint64_t pa_base
 	return gl2_dma_map_mon_mmio_ex_locked(pt, pa_base, size, false, mon_va_off_out);
 }
 
+GL2_UNITY_HELPER int gl2_pt_dma_hib_map_mmio(struct gl2_pt_state *pt, uint64_t pa_base,
+					     uint64_t size, bool ro, uint32_t *mon_va_off_out)
+{
+	return gl2_dma_map_mon_mmio_ex_locked(pt, pa_base, size, ro, mon_va_off_out);
+}
+
 static void gl2_dma_unmap_mon_mmio_locked(struct gl2_pt_state *pt,
 					  uint32_t mon_va_off, uint64_t size)
 {

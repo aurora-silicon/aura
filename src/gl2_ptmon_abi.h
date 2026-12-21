@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(17)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(18)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -120,6 +120,10 @@
 #define GL2_PT_OP_NVME_DMA_END		_GL2_PT_ULL(0x014F)
 #define GL2_PT_OP_SET_GUEST_VBAR	_GL2_PT_ULL(0x0150) /* x1=vbar_va, x2=slot(0..3), x3=flags(0) */
 #define GL2_PT_OP_PRE_ADOPT_WRITE	_GL2_PT_ULL(0x0151) /* x1=tbl_pa, x2=idx, x3=pte; refused once active */
+#define GL2_PT_OP_HIBERNATE_BEGIN	_GL2_PT_ULL(0x0152) /* x1=begin_req_pa, x2=flags(0) -> x1=snap_bytes */
+#define GL2_PT_OP_HIBERNATE_HASH	_GL2_PT_ULL(0x0153) /* x1=hash_desc_pa, x2=count -> x1=total_pages */
+#define GL2_PT_OP_HIBERNATE_FINALIZE	_GL2_PT_ULL(0x0154) /* x1=hib_hdr_pa, x2=flags(0) */
+#define GL2_PT_OP_HIBERNATE_RESTORE	_GL2_PT_ULL(0x0155) /* x1=restore_req_pa, x2=flags(0) -> GEXIT to reenter_va */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -152,6 +156,7 @@
 #define GL2_PT_FEAT_DMA_NVMMU		(_GL2_PT_ULL(1) << 27) /* ANS2 NVMMU TCB/PRP ownership, shadow PRP & MMIO mediation */
 #define GL2_PT_FEAT_DMA_GPU_UAT		(_GL2_PT_ULL(1) << 28) /* GPU UAT page-table & TTBAT mediation */
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	(_GL2_PT_ULL(1) << 29) /* GL2_PT_OP_PRE_ADOPT_WRITE before activation */
+#define GL2_PT_FEAT_HIBERNATE		(_GL2_PT_ULL(1) << 30) /* GL2-mediated authenticated S4 hibernation */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -188,6 +193,8 @@
 #define GL2_PT_CAP_DMA_LEAF_RO_SIZE	_GL2_PT_ULL(31) /* Byte size of struct gl2_pt_dma_leaf_view */
 #define GL2_PT_CAP_MAX_DMA_NVMMU	_GL2_PT_ULL(32) /* Maximum registered ANS2 NVMMU controllers */
 #define GL2_PT_CAP_MAX_DMA_UAT		_GL2_PT_ULL(33) /* Maximum GPU UAT contexts (64) */
+#define GL2_PT_CAP_HW_ROOT_FLAGS	_GL2_PT_ULL(34) /* Hardware-rooted secret status flags */
+#define GL2_PT_CAP_HIB_SNAP_MAX_PAGES	_GL2_PT_ULL(35) /* Maximum snapshot pages for HIBERNATE_BEGIN */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -726,6 +733,8 @@ struct gl2_pt_boot_info {
 	uint64_t mon_ft_va_base;     /* Lower-half VA mapping frame_table_pa inside mon_ttbr0 */
 	uint32_t mon_asid;           /* Reserved 16-bit ASID for mon_ttbr0 (never OS-assigned) */
 	uint32_t mode;               /* GL2_PT_MODE_OFF / REGS / FULL (0=FULL if ft!=0 else OFF) */
+	uint64_t mon_hib_ttbr1_pa;   /* 4 x 16 KiB monitor-only TTBR1 scratch tables for hib copy */
+	uint64_t hmac_mmio_pa;       /* Monitor-private hardware HMAC MMIO page PA (0 if absent) */
 };
 
 /*
@@ -984,6 +993,93 @@ struct gl2_pt_dma_leaf_view {
 	uint32_t count;   /* +0x08: Number of valid merged entries (<= 128) */
 	uint32_t pad;     /* +0x0C: Reserved (0) */
 	struct gl2_pt_dma_leaf_entry entries[GL2_PT_DMA_LEAF_MAX_ENTRIES]; /* +0x10 */
+};
+
+/*
+ * GL2-mediated authenticated S4 hibernation ABI (v1.18).
+ *
+ * Suspend path (single boot CPU, IRQs masked, quiescent RAM):
+ *   1. GL2_PT_OP_HIBERNATE_BEGIN: RLE-encodes ft[] + DMA state into
+ *      caller-supplied snap_pages[] (part of the saved image) and starts
+ *      the ascending-PFN image SHA-256 accumulator.
+ *   2. GL2_PT_OP_HIBERNATE_HASH: streams batches of (orig_pa, data_pa)
+ *      descriptors in strictly ascending orig_pa order (data_pa == 0 denotes
+ *      a 16 KiB zero page).
+ *   3. GL2_PT_OP_HIBERNATE_FINALIZE: computes HMAC-SHA256 over the header,
+ *      image digest, and snapshot digest using the monitor-private hib_key.
+ *
+ * Resume path (single boot CPU, all secondaries powered off, IRQs masked):
+ *   GL2_PT_OP_HIBERNATE_RESTORE validates the HMAC tag, all sorted PBEs,
+ *   all saved ranges, the full image digest, and the snapshot payload
+ *   strictly BEFORE writing a single byte of boot kernel memory. Only after
+ *   verification succeeds does it switch TTBR1_EL1 to the monitor-owned
+ *   mon_hib_ttbr1 scratch tables, copy all PBEs with PoC cache cleaning,
+ *   restore ft[] (preserving monitor frames) and DMA state, re-freeze the
+ *   monitor window in target_ttbr1, install target_ttbr1, and GEXIT directly
+ *   to the verified KERNEL_EXEC reenter_va.
+ */
+#define GL2_PT_HIB_MAGIC		_GL2_PT_U(0x474c3248) /* "GL2H" */
+#define GL2_PT_HIB_VERSION		_GL2_PT_U(1)
+#define GL2_PT_HIB_MAX_SNAP_PAGES	_GL2_PT_U(128)        /* 2 MiB max RLE ft[] + DMA snap */
+#define GL2_PT_HIB_MAX_HASH_BATCH	_GL2_PT_U(2048)       /* Max entries per HIBERNATE_HASH */
+#define GL2_PT_HIB_MAX_PBE_PAGES	_GL2_PT_U(704)        /* Up to 720,896 PBEs (11 GiB copy) */
+#define GL2_PT_HIB_MAX_RANGE_PAGES	_GL2_PT_U(64)         /* Up to 65,536 PFN ranges */
+#define GL2_PT_HIB_TTBR1_PAGES		_GL2_PT_U(4)          /* L0..L3 scratch tables (64 KiB) */
+#define GL2_PT_HIB_TTBR1_BYTES		(GL2_PT_HIB_TTBR1_PAGES * GL2_PT_PAGE_SIZE)
+
+struct gl2_pt_hib_begin_req {
+	uint32_t snap_page_count;
+	uint32_t reserved;
+	uint64_t snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+};
+
+struct gl2_pt_hib_hash_entry {
+	uint64_t orig_pa; /* 16 KiB-aligned destination frame PA (strictly ascending) */
+	uint64_t data_pa; /* 16 KiB-aligned source copy PA, or 0 for all-zero page */
+};
+
+struct gl2_pt_hib_header {
+	uint32_t magic;
+	uint32_t version;
+	uint64_t target_ttbr1;
+	uint64_t reenter_va;
+	uint64_t reserved_ttbr0;
+	uint64_t monitor_va_base;
+	uint64_t carveout_pa;
+	uint64_t ram_base;
+	uint64_t ram_size;
+	uint64_t boot_layout;
+	uint64_t page_count;
+	uint64_t snap_bytes;
+	uint64_t ft_runs;
+	uint32_t snap_page_count;
+	uint32_t flags;
+	uint64_t snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+	uint8_t pages_sha[32];
+	uint8_t snap_sha[32];
+	uint8_t nonce[16];
+	/* Everything before tag[] is covered by HMAC-SHA256(hib_key, ...). */
+	uint8_t tag[32];
+};
+
+struct gl2_pt_hib_pbe {
+	uint64_t dst_pa; /* 16 KiB-aligned target frame PA (strictly ascending) */
+	uint64_t src_pa; /* 16 KiB-aligned safe copy frame PA */
+};
+
+struct gl2_pt_hib_range {
+	uint64_t start_pa; /* 16 KiB-aligned start PA of saved run */
+	uint64_t nr_pages; /* Number of contiguous 16 KiB saved pages (>= 1) */
+};
+
+struct gl2_pt_hib_restore_req {
+	struct gl2_pt_hib_header hdr;
+	uint64_t pbe_pages_pa;    /* PA of uint64_t[pbe_page_count] page PA array */
+	uint32_t pbe_page_count;
+	uint32_t pbe_count;
+	uint64_t range_pages_pa;  /* PA of uint64_t[range_page_count] page PA array */
+	uint32_t range_page_count;
+	uint32_t range_count;
 };
 
 #endif /* !__ASSEMBLER__ */

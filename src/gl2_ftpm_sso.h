@@ -3,6 +3,7 @@
 #define __GL2_FTPM_SSO_H__
 
 /* TPM 2.0 command codes implemented in the SSO layer */
+#define TPM2_CC_EVICT_CONTROL		0x00000120U
 #define TPM2_CC_CREATE_PRIMARY		0x00000131U
 #define TPM2_CC_CERTIFY			0x00000148U
 #define TPM2_CC_OBJECT_CHANGE_AUTH	0x00000150U
@@ -47,6 +48,8 @@
 #define TPM2_RC_SIGNATURE		0x000001DBU
 #define TPM2_RC_PCR_CHANGED		0x00000128U
 #define TPM2_RC_POLICY_CC		0x00000144U
+#define TPM2_RC_NV_SPACE		0x0000014BU
+#define TPM2_RC_NV_DEFINED		0x0000014CU
 #define TPM2_RC_OBJECT_MEMORY		0x00000902U
 #define TPM2_RC_SESSION_MEMORY		0x00000903U
 #define TPM2_RC_REFERENCE_H0		0x00000910U
@@ -134,11 +137,32 @@ struct ftpm_auth_req {
 	uint8_t auth_len;
 };
 
-static struct gl2_ftpm_obj *ftpm_find_obj(struct gl2_ftpm_state *st, uint32_t h)
+static struct gl2_ftpm_obj *ftpm_find_transient_obj(struct gl2_ftpm_state *st, uint32_t h)
 {
 	uint32_t i = h - TPM2_OBJECT_BASE;
 
 	return i < GL2_FTPM_MAX_OBJECTS && st->objects[i].pub_len ? &st->objects[i] : NULL;
+}
+
+static struct gl2_ftpm_persist *ftpm_find_persist(struct gl2_ftpm_state *st, uint32_t h)
+{
+	if ((h & 0xff000000U) != GL2_FTPM_PERSIST_BASE)
+		return NULL;
+	for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
+		if (st->persist[i].used && st->persist[i].handle == h)
+			return &st->persist[i];
+	}
+	return NULL;
+}
+
+static struct gl2_ftpm_obj *ftpm_find_obj(struct gl2_ftpm_state *st, uint32_t h)
+{
+	if ((h & 0xff000000U) == GL2_FTPM_PERSIST_BASE) {
+		struct gl2_ftpm_persist *p = ftpm_find_persist(st, h);
+
+		return p && p->obj.pub_len ? &p->obj : NULL;
+	}
+	return ftpm_find_transient_obj(st, h);
 }
 
 static struct gl2_ftpm_session *ftpm_find_session(struct gl2_ftpm_state *st, uint32_t h)
@@ -1673,9 +1697,65 @@ ftpm_context_load(struct gl2_ftpm_state *st, const uint8_t *ctx, uint32_t len, u
 	return ftpm_reply_nosess(resp, 14);
 }
 
+static __attribute__((noinline)) int
+ftpm_tpm2_evict_control(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
+			uint32_t auth_h, uint32_t obj_h,
+			struct ftpm_reader r, uint8_t *resp)
+{
+	if (auth_h != TPM2_RH_OWNER)
+		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+
+	struct gl2_ftpm_obj *src_obj = ftpm_find_obj(st, obj_h);
+
+	if (!ftpm_kind(src_obj))
+		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+
+	uint8_t obj_name[34];
+
+	ftpm_compute_name(src_obj->pub, src_obj->pub_len, obj_name);
+	struct ftpm_auth_req auth;
+	uint32_t arc = ftpm_auth_single(st, ro, TPM2_CC_EVICT_CONTROL, NULL,
+					obj_name, 0, &r, &auth);
+
+	if (arc)
+		return ftpm_tpm2_err(resp, arc);
+	if (r.left != 4)
+		return ftpm_tpm2_err(resp, TPM2_RC_SIZE);
+
+	uint32_t ph = ftpm_get_be32(r.p);
+
+	if ((ph & 0xff000000U) != GL2_FTPM_PERSIST_BASE || ph >= 0x81800000U)
+		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+
+	struct gl2_ftpm_persist *slot = ftpm_find_persist(st, ph);
+
+	if ((obj_h & 0xff000000U) == GL2_FTPM_PERSIST_BASE) {
+		if (obj_h != ph || !slot)
+			return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
+		ftpm_zero(slot, sizeof(*slot));
+	} else {
+		if (slot)
+			return ftpm_tpm2_err(resp, TPM2_RC_NV_DEFINED);
+		for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
+			if (!st->persist[i].used) {
+				slot = &st->persist[i];
+				break;
+			}
+		}
+		if (!slot)
+			return ftpm_tpm2_err(resp, TPM2_RC_NV_SPACE);
+		slot->handle = ph;
+		slot->used = 1U;
+		ftpm_memcpy(&slot->obj, src_obj, sizeof(slot->obj));
+	}
+
+	return ftpm_finish_sess_reply(st, resp, TPM2_CC_EVICT_CONTROL, 14, 14, &auth, NULL);
+}
+
 static int ftpm_flush(struct gl2_ftpm_state *st, uint32_t h, uint8_t *resp)
 {
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, h);
+	/* FlushContext only operates on transient objects (0x80xxxxxx) and sessions. */
+	struct gl2_ftpm_obj *obj = ftpm_find_transient_obj(st, h);
 	struct gl2_ftpm_session *s = ftpm_find_session(st, h);
 
 	/* A saved policy session may also be flushed by the 0x02 handle GetCapability lists. */

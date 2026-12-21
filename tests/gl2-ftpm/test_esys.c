@@ -87,7 +87,7 @@ static void exercise_capabilities(ESYS_CONTEXT *ctx)
 
 	CHECK(Esys_GetCapability(ctx, NONE, NONE, NONE, TPM2_CAP_COMMANDS,
 				 0, 64, &more, &cap));
-	assert(cap->data.command.count == 31);
+	assert(cap->data.command.count == 32);
 	Esys_Free(cap);
 
 	CHECK(Esys_GetCapability(ctx, NONE, NONE, NONE, TPM2_CAP_ECC_CURVES,

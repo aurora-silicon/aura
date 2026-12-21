@@ -1545,6 +1545,14 @@ static int gl2_pt_validate_and_acquire_leaf_gran(struct gl2_pt_state *pt,
 		}
 		return GL2_PT_ERR_ACCES;
 	}
+	if (pt->boot.hmac_mmio_pa &&
+	    gl2_pt_ranges_overlap(pa, size, pt->boot.hmac_mmio_pa, GL2_PT_PAGE_SIZE)) {
+		if (fail_out) {
+			fail_out->reason = GL2_PT_ADOPT_REASON_LEAF_FRAME;
+			fail_out->frame_pa = pa;
+		}
+		return GL2_PT_ERR_ACCES;
+	}
 
 	return GL2_PT_OK;
 }
@@ -1748,6 +1756,8 @@ static int gl2_pt_s2_validate_and_acquire_leaf(struct gl2_pt_state *pt,
 	if (gl2_pt_ranges_overlap(pa, size, pt->boot.carveout_pa, pt->boot.carveout_size) ||
 	    gl2_pt_ranges_overlap(pa, size, pt->boot.frame_table_pa, pt->boot.frame_table_size) ||
 	    gl2_pt_ranges_overlap(pa, size, pt->boot.mon_ttbr0_pa, pt->boot.mon_ttbr0_size) ||
+	    (pt->boot.hmac_mmio_pa &&
+	     gl2_pt_ranges_overlap(pa, size, pt->boot.hmac_mmio_pa, GL2_PT_PAGE_SIZE)) ||
 	    gl2_pt_dma_mmio_overlaps(pt, pa, size))
 		return GL2_PT_ERR_ACCES;
 
@@ -2785,6 +2795,23 @@ static int gl2_pt_process_monitor_window(struct gl2_pt_state *pt,
 
 /* --- Operations 0x0100..0x0102: VERSION, GET_CAPS, SET_LAYOUT --- */
 
+static int gl2_pt_verify_kernel_exec_va(const struct gl2_pt_state *pt, uint64_t va);
+
+GL2_UNITY_HELPER int gl2_pt_hib_refreeze_monitor_window(struct gl2_pt_state *pt,
+							uint64_t root_pa,
+							uint64_t monitor_va_base)
+{
+	return gl2_pt_process_monitor_window(pt, root_pa, pt->boot.kernel_root_level,
+					     monitor_va_base, true, NULL);
+}
+
+GL2_UNITY_HELPER bool gl2_pt_hib_va_is_kernel_exec(const struct gl2_pt_state *pt,
+						   uint64_t root_pa, uint64_t va)
+{
+	return pt && root_pa == pt->kernel_root_pa &&
+	       gl2_pt_verify_kernel_exec_va(pt, va) == GL2_PT_OK;
+}
+
 int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       uint64_t *features_out)
 {
@@ -2809,6 +2836,8 @@ int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t hw_features,
 		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG |
 		       GL2_PT_FEAT_GUEST_VBAR | GL2_PT_FEAT_DMA_NVMMU |
 		       GL2_PT_FEAT_DMA_GPU_UAT | GL2_PT_FEAT_PRE_ADOPT_WRITE;
+		if (pt && pt->magic == GL2_PT_STATE_MAGIC && pt->boot.mon_hib_ttbr1_pa != 0ULL)
+			feat |= GL2_PT_FEAT_HIBERNATE;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	}
@@ -2939,6 +2968,9 @@ int64_t gl2_pt_get_caps(const struct gl2_pt_state *pt, uint64_t cap_id,
 		break;
 	case GL2_PT_CAP_MAX_DMA_UAT:
 		val = GL2_PT_UAT_MAX_CTX;
+		break;
+	case GL2_PT_CAP_HIB_SNAP_MAX_PAGES:
+		val = GL2_PT_HIB_MAX_SNAP_PAGES;
 		break;
 	default:
 		return GL2_PT_ERR_INVAL;

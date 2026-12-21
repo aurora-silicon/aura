@@ -181,6 +181,205 @@ out:
 	return ret;
 }
 
+static bool gl2_adt_read_u64_or_u32(int node, const char *prop, u64 *out)
+{
+	u32 len = 0;
+	const void *p = adt_getprop(adt, node, prop, &len);
+
+	if (!p)
+		return false;
+	if (len == 8) {
+		u64 v = 0;
+
+		memcpy(&v, p, 8);
+		*out = v;
+		return true;
+	}
+	if (len == 4) {
+		u32 v = 0;
+
+		memcpy(&v, p, 4);
+		*out = v;
+		return true;
+	}
+	return false;
+}
+
+static bool gl2_hw_hmac_run(u64 base, u32 cfg, const u32 *words, u32 nwords, u8 out[48])
+{
+	if (!base || !nwords || nwords > 32)
+		return false;
+
+	if ((read32(base + 0x14) & 0x3ffU) >= 4U)
+		return false;
+
+	write32(base + 0x08, cfg);
+	write32(base + 0x1c, nwords * 4U);
+	write32(base + 0x08, cfg | 2U);
+
+	if (poll32(base + 0x0c, 1U, 0U, 20000U) < 0)
+		return false;
+	for (u32 i = 0; i < nwords; i++)
+		write32(base + 0x200U + 4U * i, words[i]);
+	write32(base + 0x0c, 1U);
+
+	if (poll32(base + 0x08, 2U, 0U, 20000U) < 0)
+		return false;
+
+	u32 st = read32(base + 0x14);
+
+	if (st >= 4U || !(st & 2U))
+		return false;
+
+	for (u32 i = 0; i < 12U; i++) {
+		u32 w = read32(base + 0x100U + 4U * i);
+
+		memcpy(out + 4U * i, &w, 4U);
+	}
+	return true;
+}
+
+/*
+ * Probe the SoC hardware HMAC engine described in the firmware device tree,
+ * derive a hardware-bound root key in GL2 STATE, and latch the one-way slot 1
+ * disable register before handing off to EL2/Linux. Returns the HMAC MMIO
+ * base PA when found so the page-table monitor can isolate it from EL2.
+ */
+static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st)
+{
+	if (!adt)
+		return 0ULL;
+
+	int hnode = adt_path_offset(adt, "/hibernate");
+	if (hnode < 0)
+		return 0ULL;
+
+	u64 hmac_pa = 0, pmgr_base = 0, pmgr_aes_off = 0;
+	if (!gl2_adt_read_u64_or_u32(hnode, "hmac-reg-base", &hmac_pa) || !hmac_pa)
+		return 0ULL;
+
+	gl2_adt_read_u64_or_u32(hnode, "pmgr-reg-base", &pmgr_base);
+	gl2_adt_read_u64_or_u32(hnode, "pmgr-aes-offset", &pmgr_aes_off);
+
+	u64 dis_reg_pa = 0, dis_mask = 0;
+	int inode = adt_path_offset(adt, "/arm-io/sep/iop-sep-nub/InvalidateHmac");
+	if (inode >= 0) {
+		u64 rb[2] = { 0, 0 };
+		u64 off = 0, mask = 0;
+		u32 rblen = 0;
+		const void *rbp = adt_getprop(adt, inode, "reg-block", &rblen);
+
+		if (rbp && rblen >= 16) {
+			memcpy(rb, rbp, sizeof(rb));
+			if (gl2_adt_read_u64_or_u32(inode, "sio-hmac1-offset", &off) &&
+			    gl2_adt_read_u64_or_u32(inode, "sio-hmac1-disable-mask", &mask) &&
+			    rb[0] && off < rb[1] && mask) {
+				dis_reg_pa = rb[0] + off;
+				dis_mask = mask;
+			}
+		}
+	}
+
+	enum exc_guard_t prev_guard = exc_guard;
+	int prev_exc = exc_count;
+	u32 cap = 0;
+	u32 dis_before = 0, dis_after = 0;
+	bool s1_ok = false, s0_ok = false;
+	u8 d1[48], d0[48];
+	static const u32 tag1[8] = {
+		0x4175726fU, 0x7261474cU, 0x32487752U, 0x6f6f7453U,
+		0x6c6f7431U, 0x2f763100U, 0x484d4143U, 0x00000001U,
+	};
+	static const u32 tag0[8] = {
+		0x4175726fU, 0x7261474cU, 0x32487752U, 0x6f6f7453U,
+		0x6c6f7430U, 0x2f763100U, 0x484d4143U, 0x00000000U,
+	};
+
+	memset(d1, 0, sizeof(d1));
+	memset(d0, 0, sizeof(d0));
+
+	exc_guard = GUARD_MARK | GUARD_SILENT;
+	sysop("dsb sy");
+	sysop("isb");
+
+	if (pmgr_base && pmgr_aes_off) {
+		u64 ps_addr = pmgr_base + pmgr_aes_off;
+		u32 ps = read32(ps_addr);
+
+		/* Clear AUTO_ENABLE / WAS_CLKGATED / WAS_PWRGATED / TARGET, then request active (0xf). */
+		write32(ps_addr, (ps & ~((1U << 28) | (1U << 9) | (1U << 8) | 0xfU)) | 0xfU);
+		for (u32 t = 0; t < 20000U; t++) {
+			u32 cur = read32(ps_addr);
+
+			if (((cur >> 4) & 0xfU) == 0xfU && ((cur ^ (cur >> 4)) & 0xfU) == 0U)
+				break;
+			udelay(1);
+		}
+	}
+
+	if (exc_count == prev_exc) {
+		cap = read32(hmac_pa + 0x34U);
+		if (exc_count == prev_exc && (cap & (1U << 9))) {
+			if (cap & (1U << 13))
+				s1_ok = gl2_hw_hmac_run(hmac_pa, 0x445U, tag1, 8U, d1);
+			if (cap & (1U << 12))
+				s0_ok = gl2_hw_hmac_run(hmac_pa, 0x045U, tag0, 8U, d0);
+		}
+	}
+
+	if (exc_count == prev_exc && dis_reg_pa && dis_mask) {
+		dis_before = read32(dis_reg_pa);
+		if (s1_ok) {
+			write32(dis_reg_pa, dis_before | (u32)dis_mask);
+			sysop("dsb sy");
+		}
+		dis_after = read32(dis_reg_pa);
+	}
+
+	sysop("dsb sy");
+	sysop("isb");
+	bool faulted = (exc_count != prev_exc);
+	exc_guard = prev_guard;
+
+	u32 flags = 0;
+	u64 fp = 0;
+
+	if (!faulted && (s1_ok || s0_ok)) {
+		struct ftpm_sha256_ctx ctx;
+		u8 fp_digest[32];
+
+		ftpm_sha256_init(&ctx);
+		ftpm_sha256_update(&ctx, "Aurora/GL2/HwRoot/v1", 20);
+		if (s1_ok)
+			ftpm_sha256_update(&ctx, d1, sizeof(d1));
+		if (s0_ok)
+			ftpm_sha256_update(&ctx, d0, sizeof(d0));
+		ftpm_sha256_final(&ctx, st->hw_root_key);
+
+		ftpm_hmac_sha256(st->hw_root_key, "HIBERNATE-v1", 12, st->hib_key);
+		ftpm_hmac_sha256(st->hw_root_key, "FP-PUBLIC-v1", 12, fp_digest);
+		memcpy(&fp, fp_digest, sizeof(fp));
+
+		if (s1_ok && (!dis_reg_pa || (dis_after & (u32)dis_mask)))
+			flags |= GL2_FTPM_HW_FLAG_SLOT1_LOCKED;
+		if (s0_ok)
+			flags |= GL2_FTPM_HW_FLAG_SLOT0_ACTIVE;
+		st->hw_root_flags = flags;
+
+		p256_wipe(&ctx, sizeof(ctx));
+		p256_wipe(fp_digest, sizeof(fp_digest));
+	}
+
+	p256_wipe(d1, sizeof(d1));
+	p256_wipe(d0, sizeof(d0));
+
+	printf("GL2-fTPM: hw-hmac @0x%lx fault=%d cap=0x%x s1=%d s0=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
+	       (unsigned long)hmac_pa, faulted ? 1 : 0, cap, s1_ok ? 1 : 0, s0_ok ? 1 : 0,
+	       dis_before, dis_after, flags, (unsigned long)fp);
+
+	return faulted ? 0ULL : (hmac_pa & ~(u64)0x3fffULL);
+}
+
 static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			       struct gl2_ftpm_ro_view *ro,
 			       const u8 entropy[32],
@@ -211,13 +410,20 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	ftpm_sha256_init(&ctx);
 	ftpm_sha256_update(&ctx, "Aurora/GL2-fTPM/MasterSeed/v1", 30);
 	ftpm_sha256_update(&ctx, entropy, 32);
+	if (st->hw_root_flags)
+		ftpm_sha256_update(&ctx, st->hw_root_key, 32);
 	ftpm_sha256_update(&ctx, vals, sizeof(vals));
 	if (aura_version)
 		ftpm_sha256_update(&ctx, aura_version, strlen(aura_version));
 	ftpm_sha256_final(&ctx, master);
 
 	/* Derive isolated private keys kept strictly in G:RW, N:-- STATE */
-	ftpm_hmac_sha256(master, "SK", 2, st->sk);
+	if (st->hw_root_flags) {
+		ftpm_hmac_sha256(st->hw_root_key, "SK-PERSIST-v1", 13, st->sk);
+	} else {
+		ftpm_hmac_sha256(master, "SK", 2, st->sk);
+		ftpm_hmac_sha256(st->sk, "HIBERNATE-v1", 12, st->hib_key);
+	}
 	ftpm_hmac_sha256(master, "DRBG", 4, st->drbg_key);
 
 	u8 ak_seed[32];
@@ -1497,7 +1703,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag,
 			       struct gl2_pt_dma_inv_view *inv_view,
 			       struct gl2_pt_dma_leaf_view *leaf_view,
-			       u64 carveout_pa,
+			       u64 carveout_pa, u64 hmac_mmio_pa,
 			       void *fdt, int fdt_bufsize, u64 tramp_pa,
 			       enum aura_ptmon_mode req_mode)
 {
@@ -1528,7 +1734,9 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	u64 mon_ttbr0_size = gl2_pt_mon_ttbr0_bytes_ex(dram_base, dram_size, ft_size,
 						       tramp_pa != 0,
 						       no_block, no_block_cnt);
-	u64 total_size = ft_size + mon_ttbr0_size;
+	u64 mon_hib_ttbr1_size = regs_only ? 0ULL :
+				 ((u64)GL2_PT_HIB_TTBR1_PAGES << GL2_PT_PAGE_SHIFT);
+	u64 total_size = ft_size + mon_ttbr0_size + mon_hib_ttbr1_size;
 
 	if ((!regs_only && !ft_size) || !mon_ttbr0_size || total_size < ft_size) {
 		printf("GL2-PTMon: bad RAM geometry 0x%lx +0x%lx\n", dram_base, dram_size);
@@ -1558,10 +1766,12 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	u64 aux_pa = (u64)(uintptr_t)region;
 	u64 ft_pa = regs_only ? 0ULL : aux_pa;
 	u64 mon_ttbr0_pa = aux_pa + ft_size;
+	u64 mon_hib_ttbr1_pa = regs_only ? 0ULL : (mon_ttbr0_pa + mon_ttbr0_size);
 
 	if (!regs_only) {
-		/* Zero frame table: all RAM frames start as GL2_PT_FRAME_ORDINARY */
+		/* Zero frame table and hibernation scratch TTBR1 pages */
 		memset(region, 0, ft_size);
+		memset(region + ft_size + mon_ttbr0_size, 0, mon_hib_ttbr1_size);
 	}
 
 	int rc = gl2_pt_build_mon_ttbr0_ex(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
@@ -1591,6 +1801,8 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	boot.mon_ft_va_base = regs_only ? 0ULL : GL2_PT_MON_FT_VA_BASE;
 	boot.mon_asid = 0xFFFFU;
 	boot.mode = abi_mode;
+	boot.mon_hib_ttbr1_pa = mon_hib_ttbr1_pa;
+	boot.hmac_mmio_pa = regs_only ? 0ULL : hmac_mmio_pa;
 
 	if (gl2_pt_init_boot(pt, &boot) != GL2_PT_OK)
 		goto fail;
@@ -1860,6 +2072,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
 
+	u64 hmac_mmio_pa = gl2_ftpm_probe_hw_hmac(st);
+
 	int key_rc = gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
 	for (int i = 0; i < 32; i++)
 		((volatile u8 *)entropy)[i] = 0;
@@ -1921,8 +2135,10 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		u64 tramp_pa = ALIGN_DOWN((u64)(uintptr_t)gl2_ptmon_reset_trampoline,
 					  GL2_PT_PAGE_SIZE);
 
-		if (gl2_pt_loader_init(pt, diag, inv_view, leaf_view, phys, fdt, fdt_bufsize,
-				       tramp_pa, req_mode)) {
+		if (gl2_pt_loader_init(pt, diag, inv_view, leaf_view, phys, hmac_mmio_pa,
+				       fdt, fdt_bufsize, tramp_pa, req_mode)) {
+			if (hmac_mmio_pa && req_mode == AURA_PTMON_FULL)
+				st->hw_root_flags |= GL2_FTPM_HW_FLAG_HMAC_ISOLATED;
 			/* Verified bytes are already staged in CODE; no second copy. */
 			blob_size = GL2_PTMON_BLOB_SIZE;
 			use_ptmon = true;

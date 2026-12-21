@@ -772,6 +772,41 @@ struct gl2_pt_cpu_state {
 	uint32_t temp_reg_restore_mask; /* GL2_PT_RESTORE_* */
 };
 
+struct gl2_pt_hib_sha_state {
+	uint32_t state[8];
+	uint64_t count;
+	uint8_t buf[64];
+	uint32_t buf_len;
+	uint32_t pad;
+};
+
+struct gl2_pt_hib_state {
+	uint32_t in_progress;
+	uint32_t has_last_orig;
+	uint64_t last_orig_pa;
+	uint64_t page_count;
+	uint64_t snap_bytes;
+	uint64_t ft_runs;
+	uint32_t snap_page_count;
+	uint32_t pad;
+	struct gl2_pt_hib_sha_state sha;
+	/*
+	 * Suspend-only and restore-only scratch buffers live in STATE (never
+	 * on the 4 KiB GL2 stack) and are mutually exclusive across S4 phases.
+	 */
+	union {
+		struct {
+			uint64_t snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
+			uint8_t snap_sha[32];
+		} s;
+		struct {
+			struct gl2_pt_hib_header restore_hdr;
+			uint64_t pbe_pages[GL2_PT_HIB_MAX_PBE_PAGES];
+			uint64_t range_pages[GL2_PT_HIB_MAX_RANGE_PAGES];
+		} r;
+	} u;
+};
+
 struct gl2_pt_state {
 	uint32_t magic;            /* +0x00 */
 	uint32_t active;           /* +0x04 */
@@ -824,6 +859,7 @@ struct gl2_pt_state {
 #endif
 	struct gl2_pt_cpu_state cpus[GL2_PT_MAX_CPUS];
 	struct gl2_pt_dma_state dma;
+	struct gl2_pt_hib_state hib;
 };
 
 _Static_assert(offsetof(struct gl2_pt_state, mon_ttbr0) == GL2_PT_OFF_MON_TTBR0,
@@ -1051,6 +1087,37 @@ bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
 
+#ifdef GL2_PTMON_UNITY
+#define GL2_UNITY_LOCAL static __attribute__((noinline))
+#define GL2_UNITY_HELPER static
+#else
+#define GL2_UNITY_LOCAL
+#define GL2_UNITY_HELPER
+#endif
+
+/* Helpers shared with gl2_pt_hib.c */
+GL2_UNITY_HELPER int gl2_pt_hib_refreeze_monitor_window(struct gl2_pt_state *pt,
+							uint64_t root_pa,
+							uint64_t monitor_va_base);
+GL2_UNITY_HELPER bool gl2_pt_hib_va_is_kernel_exec(const struct gl2_pt_state *pt,
+						   uint64_t root_pa, uint64_t va);
+
+/* GL2-mediated authenticated S4 hibernation (gl2_pt_hib.c) */
+GL2_UNITY_LOCAL int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_id,
+					 uint64_t req_pa, uint64_t flags,
+					 uint64_t *snap_bytes_out);
+GL2_UNITY_LOCAL int64_t gl2_pt_hib_hash(struct gl2_pt_state *pt, uint32_t cpu_id,
+					uint64_t desc_pa, uint64_t count,
+					uint64_t *total_pages_out);
+GL2_UNITY_LOCAL int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t cpu_id,
+					    uint64_t hdr_pa, uint64_t flags,
+					    const uint8_t hib_key[32],
+					    const uint8_t nonce[16]);
+GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu_id,
+					   uint64_t req_pa, uint64_t flags,
+					   const uint8_t hib_key[32],
+					   uint64_t *caller_ctx);
+
 /*
  * Insert [pa_base, pa_base + size) into a sorted, disjoint, coalesced array of
  * leaf MMIO ranges without relying on libc memmove (shared by loader and blob).
@@ -1119,6 +1186,22 @@ static inline int gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
 	}
 	return 0;
 }
+
+GL2_UNITY_HELPER int gl2_pt_dma_hib_map_mmio(struct gl2_pt_state *pt, uint64_t pa_base,
+					     uint64_t size, bool ro, uint32_t *mon_va_off_out);
+
+void gl2_hib_sha256_init(struct gl2_pt_hib_sha_state *ctx);
+void gl2_hib_sha256_update(struct gl2_pt_hib_sha_state *ctx, const void *data, size_t len);
+void gl2_hib_sha256_final(struct gl2_pt_hib_sha_state *ctx, uint8_t out[32]);
+void gl2_hib_hmac_sha256(const uint8_t key[32], const void *data, size_t len, uint8_t out[32]);
+#if (defined(GL2_PTMON_BLOB) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)) || \
+    defined(GL2_HIB_HOST_HW_SHA256)
+#define GL2_HIB_USE_HW_ASM 1
+void gl2_hib_sha256_hw_blocks(uint32_t state[8], const uint8_t *data,
+			      uint64_t blocks, const uint32_t k[64],
+			      uint64_t advance_stride);
+void gl2_hib_copy_page_64(void *dst, const void *src);
+#endif
 
 #ifdef GL2_PT_HOST
 /* Host-only test controls for differential fast-path vs full-path testing */

@@ -28,7 +28,7 @@
 #define GL2_FTPM_CODE_SIZE	_GL2_U(0x20000)
 #define GL2_FTPM_STATE_OFF	_GL2_U(0x20000)
 #define GL2_FTPM_STATE_SIZE	_GL2_U(0x20000)
-#define GL2_PT_STATE_SUBOFF	_GL2_U(0x03400) /* sub-offset inside STATE for page-table monitor */
+#define GL2_PT_STATE_SUBOFF	_GL2_U(0x03000) /* sub-offset inside STATE for page-table monitor */
 #define GL2_PT_STATE_OFF	(GL2_FTPM_STATE_OFF + GL2_PT_STATE_SUBOFF)
 #define GL2_FTPM_RO_OFF		_GL2_U(0x40000)
 #define GL2_FTPM_RO_SIZE	_GL2_U(0x10000)
@@ -167,10 +167,17 @@ struct gl2_ftpm_ro_view {
 
 /* Private bookkeeping only. A zero public length or session type means free. */
 #define GL2_FTPM_MAX_OBJECTS	4U
+#define GL2_FTPM_MAX_PERSIST	4U
+#define GL2_FTPM_PERSIST_BASE	0x81000000U
 #define GL2_FTPM_MAX_SESSIONS	4U
 #define GL2_FTPM_SECRET_MAX	48U
 #define GL2_FTPM_AUTH_MAX	32U
 #define GL2_FTPM_PUB_MAX	128U
+
+/* Hardware-rooted secret availability flags in gl2_ftpm_state.hw_root_flags */
+#define GL2_FTPM_HW_FLAG_SLOT1_LOCKED	(1U << 0)
+#define GL2_FTPM_HW_FLAG_SLOT0_ACTIVE	(1U << 1)
+#define GL2_FTPM_HW_FLAG_HMAC_ISOLATED	(1U << 2)
 
 struct gl2_ftpm_obj {
 	uint8_t pub_len;
@@ -181,6 +188,13 @@ struct gl2_ftpm_obj {
 	uint8_t secret[GL2_FTPM_SECRET_MAX];
 	uint8_t auth[GL2_FTPM_AUTH_MAX];
 	uint8_t parent_qn[34];
+};
+
+struct gl2_ftpm_persist {
+	uint32_t handle;
+	uint8_t used;
+	uint8_t pad[3];
+	struct gl2_ftpm_obj obj;
 };
 
 struct gl2_ftpm_session {
@@ -221,6 +235,11 @@ struct gl2_ftpm_state {
 	struct gl2_ftpm_obj objects[GL2_FTPM_MAX_OBJECTS];
 	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
 	uint64_t context_seq;
+	uint32_t hw_root_flags;
+	uint32_t hw_reserved;
+	uint8_t hw_root_key[GL2_FTPM_SHA256_SIZE];
+	uint8_t hib_key[GL2_FTPM_SHA256_SIZE];
+	struct gl2_ftpm_persist persist[GL2_FTPM_MAX_PERSIST];
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */
