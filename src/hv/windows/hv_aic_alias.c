@@ -509,6 +509,27 @@ static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
     {579, 579},  /* aop: mailbox */
     {616, 616},  /* dart-aop: AOP DART fault */
     {397, 397},  /* pmp0: mailbox */
+    {761, 761},  /* nub-spmi-a0: Ace3 SPMI bus 0 (hpm0, hpm1, hpm5 MagSafe) */
+    {763, 763},  /* nub-spmi-a1: Ace3 SPMI bus 1 (hpm2) */
+    /* USB4 / ACIO / TBT PCIe (Port 1 & Port 2; all published GSIVs verified free in live J714s ADT) */
+    {850, 850},  /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {849, 849},  /* acio-cpu1: ACIO1 RTKit mailbox recv-empty (< 1020 identity) */
+    {991, 1623}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {992, 1611}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {993, 1638}, /* dart-acio1: ACIO1 DART fault */
+    {994, 1437}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {995, 1438}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {976, 1624}, /* acio1: USB4/TBT NHI RX ring 1 */
+    {977, 1612}, /* acio1: USB4/TBT NHI TX ring 1 */
+    {860, 860},  /* acio-cpu2: ACIO2 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {859, 859},  /* acio-cpu2: ACIO2 RTKit mailbox recv-empty (< 1020 identity) */
+    {970, 1655}, /* acio2: USB4/TBT NHI RX ring 0 */
+    {971, 1643}, /* acio2: USB4/TBT NHI TX ring 0 */
+    {972, 1670}, /* dart-acio2: ACIO2 DART fault */
+    {973, 1469}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {974, 1470}, /* dart-apciec2: TBT PCIe2 DART fault */
+    {978, 1656}, /* acio2: USB4/TBT NHI RX ring 1 */
+    {979, 1644}, /* acio2: USB4/TBT NHI TX ring 1 */
 };
 
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
