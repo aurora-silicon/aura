@@ -1261,3 +1261,48 @@ def test_payload_run_records_verified_verdicts_in_sep_log(tmp_path):
         b_off, _make_sig_record(len(signed_body)) + signed_body, "verified")
     assert ret.startswith("ret=0 ") and mbl["dtb"] == 6 and mbl["kernel"] == 6, (mbl, out)
 
+
+
+def test_owner_descriptor_and_measurement_coverage(tmp_path):
+    key = tmp_path / "own.pub"
+    key.write_bytes(bytes(range(32)))
+    defines = ["CHAINLOADING", "ESP_STAGE2", "SECBOOT_ENFORCE", "SECBOOT_SECURE_FLAVOUR"]
+    marker = b"AURORA-S2-ENF01\0" + key.read_bytes() + bytes(4)
+    test = r"""
+int main(void)
+{
+    u8 child[4] = {1};
+    secboot_measure("dtb", child, sizeof(child), SECBOOT_VERIFIED);
+    assert(all_verified);
+    secboot_measure("kernel", child, sizeof(child), SECBOOT_MEASURED);
+    assert(!all_verified);
+    return 0;
+}
+"""
+    owner = build(tmp_path, "owner", defines, test, key=key, one_unit=True)
+    run(owner)
+    assert owner.read_bytes().count(marker) == 1
+    for name, other in (("dev", defines[:-1]), ("test", defines + ["SECBOOT_ALLOW_TEST_KEY"]),
+                        ("audit", defines[:2] + ["SECBOOT_AUDIT", "SECBOOT_SECURE_FLAVOUR"])):
+        binary = build(tmp_path, name, other, test, key=key, one_unit=True)
+        assert marker[:16] not in binary.read_bytes()
+
+
+def test_unprovisioned_owner_template_refuses_before_signature_check(tmp_path):
+    key = tmp_path / "empty.pub"
+    key.write_bytes(bytes(32))
+    defines = ["CHAINLOADING", "ESP_STAGE2", "SECBOOT_ENFORCE", "SECBOOT_SECURE_FLAVOUR"]
+    test = r"""
+int main(void)
+{
+    u8 record[116] = {0}, body[32] = {0};
+    struct measurement m = {0};
+    verify_verdict = SECBOOT_VERIFIED;
+    assert(check_record(record, sizeof(record), body, sizeof(body), SIG_FORM_PAYLOADS, &m) ==
+           SECBOOT_UNKNOWN_KEY);
+    assert(!verify_form);
+    assert(secboot_enforcing());
+    return 0;
+}
+"""
+    run(build(tmp_path, "blank", defines, test, key=key, one_unit=True))
