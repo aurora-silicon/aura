@@ -62,6 +62,22 @@ and ignored.
 - `--enforce`: an `audit` Stage 1 then refuses what it cannot verify, as an
   `enforce` build does. Without it the Stage 1 checks, records and boots.
 
+### Hybrid Ed25519 + ML-DSA-65 (`AURORA-S1-KEY02` / `AURSIG02`)
+
+Stage 1 builds with `SECBOOT=audit` or `enforce` also carry an
+`AURORA-S1-KEY02` hybrid key block (up to four `(Ed25519[32], ML-DSA-65[1952])`
+slots, `min_security_version`, `KEY_FLAG_ENFORCE`, `KEY_FLAG_REQUIRE_PQ`, and
+CRC32):
+`secboot_sign.py fill-keys --pub ed.pub --pq-pub pq.mldsa65.pub --min-secver N [--enforce] [--require-pq] in out`.
+Hybrid signatures use `AURSIG02` (`version = 2`, `alg = 2`, domain
+`AURA-SIG-V2`, hybrid key ID `SHA-256("AURA-KEY-V2\0" || ed25519_pk || mldsa65_pk)[..8]`)
+and fit in the same 4 KiB `aura_sig` record slot (`40 + 64 + 3309 = 3413` B).
+Both Ed25519 and FIPS 204 ML-DSA-65 (`ctx = ""`) must verify. During rollout
+without `--require-pq`, Stage 1 continues to accept `AURSIG01` records signed
+with an enrolled Ed25519 key while applying the highest configured
+`min_security_version`; setting `--require-pq` refuses classical-only `AURSIG01`
+records.
+
 The record carries the policy that was in force (`policy`), the Stage 1
 flavour (`stage1-flavour`, passed on as `chosen.aurora,stage1-flavour`) and
 this stage's own (`flavour`).

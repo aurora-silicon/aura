@@ -216,3 +216,112 @@ def test_make_record_writes_no_record_without_a_form(tmp_path):
         assert r.returncode == 0 and f"{form}: verified" in r.stdout, r.stdout
     with pytest.raises(TypeError):
         tool.make_record(seed, data, 2, form=tool.FORM_IMAGE, flags=tool.FORM_IMAGE)
+
+
+def test_hybrid_aursig02_roundtrip_tamper_and_rollback(tmp_path):
+    """Hybrid Ed25519 + ML-DSA-65 (AURSIG02) verifies and rejects any tamper or rollback."""
+    pq_key = ROOT / "data/secboot/test-mldsa65.key"
+    pq_pub = ROOT / "data/secboot/test-mldsa65.pub"
+    src = tmp_path / "stage2.bin"
+    src.write_bytes(bytes(range(256)) * 64 + b"\xd0\x0d\xfe\xed" + b"tail" * 1000)
+
+    # Image trailer (AURSIG02)
+    signed = tmp_path / "hybrid.bin"
+    r = run("sign-image", "--key", KEY, "--pq-key", pq_key, "--secver", 5, src, signed)
+    assert r.returncode == 0, r.stderr
+    ok = run("verify", "--pub", PUB, "--pq-pub", pq_pub, "--min-secver", 5, signed)
+    assert ok.returncode == 0 and "verified" in ok.stdout and "secver 5" in ok.stdout
+
+    # Rollback floor rejects security_version < min_secver.
+    rb = run("verify", "--pub", PUB, "--pq-pub", pq_pub, "--min-secver", 6, signed)
+    assert rb.returncode != 0 and "rollback" in rb.stdout
+
+    # Missing PQ pubkey rejects as unknown-key.
+    uk = run("verify", "--pub", PUB, signed)
+    assert uk.returncode != 0 and "unknown-key" in uk.stdout
+
+    # Corrupt Ed25519 sig (offset +52), ML-DSA-65 c_tilde (+116), z (+600), hints (+3424), and body.
+    base_off = src.stat().st_size
+    for off in (10, base_off + 52, base_off + 116, base_off + 600, base_off + 3424):
+        bad = tmp_path / f"bad-{off}.bin"
+        buf = bytearray(signed.read_bytes())
+        buf[off] ^= 1
+        bad.write_bytes(bytes(buf))
+        res = run("verify", "--pub", PUB, "--pq-pub", pq_pub, bad)
+        assert res.returncode != 0 and "bad-signature" in res.stdout, (off, res.stdout)
+
+    # Payload record (AURSIG02)
+    psigned = tmp_path / "hybrid-payloads.bin"
+    r = run("sign-payloads", "--key", KEY, "--pq-key", pq_key, "--head-len", "0x4000", "--secver", 4, src, psigned)
+    assert r.returncode == 0, r.stderr
+    ok = run("verify", "--pub", PUB, "--pq-pub", pq_pub, "--head-len", "0x4000", "--min-secver", 4, psigned)
+    assert ok.returncode == 0 and "payload record: verified" in ok.stdout
+
+
+def test_fill_keys_pq_block_and_keygen_pq(tmp_path):
+    """fill-keys with --pq-pub fills AURORA-S1-KEY02 (up to 4 slots, enforce + require-pq)."""
+    import struct
+    import zlib
+
+    prefix = tmp_path / "owner"
+    r = run("keygen", "--pq", prefix)
+    assert r.returncode == 0 and "hybrid key id" in r.stdout, r.stderr
+    ed_pub = (tmp_path / "owner.pub").read_bytes()
+    pq_pub = (tmp_path / "owner.mldsa65.pub").read_bytes()
+    assert len(ed_pub) == 32 and len(pq_pub) == 1952
+
+    block = b"AURORA-S1-KEY02\0" + struct.pack("<IIII", 2, 0, 0, 0) + bytes(4 * (32 + 1952)) + bytes(4)
+    src = tmp_path / "s1.bin"
+    src.write_bytes(b"head" + block + b"STACKBOT")
+    out = tmp_path / "s1-pq.bin"
+    r = run(
+        "fill-keys", "--pub", tmp_path / "owner.pub", "--pq-pub", tmp_path / "owner.mldsa65.pub",
+        "--min-secver", 9, "--enforce", "--require-pq", src, out,
+    )
+    assert r.returncode == 0 and "require-pq" in r.stdout, r.stderr
+    d = out.read_bytes()
+    assert len(d) == src.stat().st_size and d.endswith(b"STACKBOT")
+    body = d[4 + 16 : 4 + 16 + 16 + 4 * (32 + 1952)]
+    assert struct.unpack_from("<IIII", body) == (2, 1, 9, 3)
+    assert body[16 : 16 + 32] == ed_pub
+    assert body[16 + 32 : 16 + 32 + 1952] == pq_pub
+    assert struct.unpack_from("<I", d, 4 + 16 + len(body))[0] == zlib.crc32(body)
+
+    # Published test Ed25519 key under --enforce still requires --test-key.
+    r = run("fill-keys", "--pub", PUB, "--pq-pub", ROOT / "data/secboot/test-mldsa65.pub", "--enforce", src, tmp_path / "bad.bin")
+    assert r.returncode != 0 and "test key" in r.stderr
+
+
+def test_mldsa65_openssl_interop(tmp_path):
+    """Cross-verify secboot_sign.py ML-DSA-65 against OpenSSL when OpenSSL 3.5+ ML-DSA-65 is present."""
+    import importlib.util
+    import pytest
+
+    algs = subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True)
+    if algs.returncode != 0 or "ML-DSA-65" not in algs.stdout:
+        pytest.skip("OpenSSL without ML-DSA-65")
+
+    spec = importlib.util.spec_from_file_location("secboot_sign", ROOT / "tools/secboot_sign.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    spki_prefix = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+    xi = (ROOT / "data/secboot/test-mldsa65.key").read_bytes()
+    pk = (ROOT / "data/secboot/test-mldsa65.pub").read_bytes()
+    msg = b"aurora-fips204-openssl-cross-check"
+    sig = tool.mldsa65_sign(xi, msg)
+    (tmp_path / "pk.der").write_bytes(spki_prefix + pk)
+    (tmp_path / "msg.bin").write_bytes(msg)
+    (tmp_path / "sig.bin").write_bytes(sig)
+    r = subprocess.run(
+        ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(tmp_path / "pk.der"),
+         "-keyform", "DER", "-in", str(tmp_path / "msg.bin"), "-sigfile", str(tmp_path / "sig.bin")],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+
+    # Reverse direction: OpenSSL signs, secboot_sign.py verifies.
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ML-DSA-65", "-out", str(tmp_path / "sk.pem")], check=True)
+    subprocess.run(["openssl", "pkey", "-in", str(tmp_path / "sk.pem"), "-pubout", "-outform", "DER", "-out", str(tmp_path / "opk.der")], check=True)
+    subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(tmp_path / "sk.pem"), "-in", str(tmp_path / "msg.bin"), "-out", str(tmp_path / "osig.bin")], check=True)
+    assert tool.mldsa65_verify((tmp_path / "opk.der").read_bytes()[-1952:], msg, (tmp_path / "osig.bin").read_bytes())

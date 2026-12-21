@@ -55,20 +55,29 @@ static const char stage_name[] = "aura";
 #define SECBOOT_MIN_SECURITY_VERSION 0
 #endif
 
-#define KEY_FLAG_ENFORCE 1u /* key block flags: the installer chose enforce for this Stage 1 */
+#define KEY_FLAG_ENFORCE    1u /* key block flags: the installer chose enforce for this Stage 1 */
+#define KEY_FLAG_REQUIRE_PQ 2u /* key block flags: reject classical-only AURSIG01 records */
 
 u32 aura_secboot_verify(const u8 *body, size_t body_len, const u8 *covered, size_t covered_len,
                         const u8 *pubkey, u32 min_security_version, u32 form, u8 *digest,
                         u32 *security_version, u8 *key_id);
+u32 aura_secboot_verify_hybrid(const u8 *body, size_t body_len, const u8 *covered,
+                               size_t covered_len, const u8 *ed25519_pk, const u8 *mldsa65_pk,
+                               u32 min_security_version, u32 form, u8 *digest,
+                               u32 *security_version, u8 *key_id);
+void aura_secboot_hybrid_key_id(const u8 *ed25519_pk, const u8 *mldsa65_pk, u8 out[8]);
 /* What a record signs, in its signed flags word (rust/src/secboot.rs FORM_*) */
 #define SIG_FORM_PAYLOADS 1
 #define SIG_FORM_IMAGE    2
 void aura_sha256(const void *data, size_t size, u8 digest[32]);
 
-#define SIG_TAG       "aura_sig"
-#define SIG_TAG_LEN   8
-#define SIG_BODY      104 /* header 40 + signature 64 */
-#define TRAILER_MAGIC "AURSIGT1"
+#define SIG_TAG         "aura_sig"
+#define SIG_TAG_LEN     8
+#define SIG_BODY        104  /* header 40 + Ed25519 signature 64 */
+#define SIG_HYBRID_BODY 3413 /* header 40 + Ed25519 signature 64 + ML-DSA-65 signature 3309 */
+#define MLDSA65_PK_LEN  1952
+#define SIG_MAGIC_V2    "AURSIG02"
+#define TRAILER_MAGIC   "AURSIGT1"
 
 #define MAX_MEASUREMENTS 12
 
@@ -210,9 +219,49 @@ static bool key_block_valid(void)
     return valid;
 }
 
+struct secboot_pq_slot {
+    u8 ed25519[32];
+    u8 mldsa65[MLDSA65_PK_LEN];
+};
+
+struct secboot_pq_key_block {
+    char magic[16];
+    u32 version;
+    u32 count;
+    u32 min_security_version;
+    u32 flags;
+    struct secboot_pq_slot slots[KEY_BLOCK_KEYS];
+    u32 crc32;
+};
+_Static_assert(sizeof(struct secboot_pq_key_block) == 7972, "secboot PQ key block layout changed");
+
+static struct secboot_pq_key_block pq_key_block
+    __attribute__((section(".data.stage1_config"), used)) = {
+        .magic = "AURORA-S1-KEY02",
+        .version = 2,
+};
+
+static bool pq_key_block_valid(void)
+{
+    static int valid = -1;
+    if (valid < 0) {
+        u32 crc =
+            tinf_crc32(&pq_key_block.version, offsetof(struct secboot_pq_key_block, crc32) -
+                                                  offsetof(struct secboot_pq_key_block, version));
+        valid = pq_key_block.version == 2 && pq_key_block.count >= 1 &&
+                pq_key_block.count <= KEY_BLOCK_KEYS &&
+                !(pq_key_block.flags & ~(KEY_FLAG_ENFORCE | KEY_FLAG_REQUIRE_PQ)) &&
+                crc == pq_key_block.crc32;
+        if (pq_key_block.count && !valid)
+            printf("secboot: the Stage 1 PQ key block is damaged; ignoring it\n");
+    }
+    return valid;
+}
+
 static bool block_enforces(void)
 {
-    return key_block_valid() && (key_block.flags & KEY_FLAG_ENFORCE);
+    return (key_block_valid() && (key_block.flags & KEY_FLAG_ENFORCE)) ||
+           (pq_key_block_valid() && (pq_key_block.flags & KEY_FLAG_ENFORCE));
 }
 #else
 static bool block_enforces(void)
@@ -246,14 +295,33 @@ static const char *policy_name(void)
 }
 
 #ifdef SECBOOT_CHECKS
-/* The trusted key whose id the record names, and the floor for its security version. */
+/* The highest configured rollback floor across compile-time and Stage 1 key blocks. */
+static u32 min_security_version_floor(void)
+{
+    u32 min_secver = SECBOOT_MIN_SECURITY_VERSION;
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    if (key_block_valid() && key_block.min_security_version > min_secver)
+        min_secver = key_block.min_security_version;
+    if (pq_key_block_valid() && pq_key_block.min_security_version > min_secver)
+        min_secver = pq_key_block.min_security_version;
+#endif
+    return min_secver;
+}
+
+/* The trusted Ed25519 key whose id the AURSIG01 record names, and the rollback floor. */
 static const u8 *trusted_key(const u8 *record, u32 *min_secver)
 {
-    *min_secver = SECBOOT_MIN_SECURITY_VERSION;
+    *min_secver = min_security_version_floor();
 #if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    if (pq_key_block_valid()) {
+        for (u32 i = 0; i < pq_key_block.count; i++) {
+            u8 id[32];
+            aura_sha256(pq_key_block.slots[i].ed25519, 32, id);
+            if (!memcmp(id, record + SIG_TAG_LEN + 4 + 32, 8))
+                return pq_key_block.slots[i].ed25519;
+        }
+    }
     if (key_block_valid()) {
-        if (key_block.min_security_version > *min_secver)
-            *min_secver = key_block.min_security_version;
         for (u32 i = 0; i < key_block.count; i++) {
             u8 id[32];
             aura_sha256(key_block.keys[i], 32, id);
@@ -262,6 +330,8 @@ static const u8 *trusted_key(const u8 *record, u32 *min_secver)
         }
         return key_block.keys[0]; /* reported as unknown-key */
     }
+    if (pq_key_block_valid())
+        return pq_key_block.slots[0].ed25519; /* reported as unknown-key */
 #else
     UNUSED(record);
 #endif
@@ -273,11 +343,60 @@ static enum secboot_verdict check_record(const u8 *record, size_t record_size, c
 {
     if (record_size < SIG_TAG_LEN + 4 + SIG_BODY)
         return SECBOOT_BAD_FORMAT;
+    const u8 *body = record + SIG_TAG_LEN + 4;
+    size_t body_len = record_size - SIG_TAG_LEN - 4;
+    if (!memcmp(body, SIG_MAGIC_V2, 8)) {
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+        if (body_len < SIG_HYBRID_BODY)
+            return SECBOOT_BAD_FORMAT;
+        m->signed_record = true;
+        if (!pq_key_block_valid()) {
+            aura_sha256(covered, covered_len, m->sha256);
+            memcpy(m->key_id, body + 32, 8);
+            memcpy(&m->security_version, body + 16, 4);
+            return SECBOOT_UNKNOWN_KEY;
+        }
+        const struct secboot_pq_slot *slot = &pq_key_block.slots[0];
+        for (u32 i = 0; i < pq_key_block.count; i++) {
+            u8 id[8];
+            aura_secboot_hybrid_key_id(pq_key_block.slots[i].ed25519, pq_key_block.slots[i].mldsa65,
+                                       id);
+            if (!memcmp(id, body + 32, 8)) {
+                slot = &pq_key_block.slots[i];
+                break;
+            }
+        }
+        u32 v = aura_secboot_verify_hybrid(body, body_len, covered, covered_len, slot->ed25519,
+                                           slot->mldsa65, min_security_version_floor(), form,
+                                           m->sha256, &m->security_version, m->key_id);
+        if (v > SECBOOT_ROLLBACK)
+            return SECBOOT_BAD_FORMAT;
+#ifdef SECBOOT_HAVE_TEST_KEY_ID
+        if (v == SECBOOT_VERIFIED) {
+            u8 ed_id[32];
+            aura_sha256(slot->ed25519, 32, ed_id);
+            if (!memcmp(ed_id, secboot_test_key_id, 8))
+                return SECBOOT_TEST_KEY;
+        }
+#endif
+        return (enum secboot_verdict)v;
+#else
+        return SECBOOT_BAD_FORMAT;
+#endif
+    }
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    if (pq_key_block_valid() && (pq_key_block.flags & KEY_FLAG_REQUIRE_PQ)) {
+        m->signed_record = true;
+        aura_sha256(covered, covered_len, m->sha256);
+        memcpy(m->key_id, body + 32, 8);
+        memcpy(&m->security_version, body + 16, 4);
+        return SECBOOT_BAD_FORMAT;
+    }
+#endif
     u32 min_secver;
     const u8 *key = trusted_key(record, &min_secver);
-    u32 v = aura_secboot_verify(record + SIG_TAG_LEN + 4, record_size - SIG_TAG_LEN - 4, covered,
-                                covered_len, key, min_secver, form, m->sha256, &m->security_version,
-                                m->key_id);
+    u32 v = aura_secboot_verify(body, body_len, covered, covered_len, key, min_secver, form,
+                                m->sha256, &m->security_version, m->key_id);
     m->signed_record = true;
     if (v > SECBOOT_ROLLBACK)
         return SECBOOT_BAD_FORMAT;
