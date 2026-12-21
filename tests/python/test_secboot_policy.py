@@ -55,12 +55,24 @@ const void *adt_getprop(const void *adt, int node, const char *name, u32 *len);
     "libfdt/libfdt.h": r'''
 #pragma once
 #include "types.h"
+#include <string.h>
+/* Pass a verdict flag as dt only for the failed measurement export test. */
 static inline int fdt_path_offset(void *dt, const char *p) { return -1; }
-static inline int fdt_add_subnode(void *dt, int n, const char *p) { return -1; }
+static inline int fdt_add_subnode(void *dt, int n, const char *p)
+{
+    return dt ? 1 : -1;
+}
 static inline int fdt_subnode_offset(void *dt, int n, const char *p) { return -1; }
-static inline int fdt_setprop(void *dt, int n, const char *p, const void *v, int l) { return 0; }
+static inline int fdt_setprop(void *dt, int n, const char *p, const void *v, int l)
+{
+    return dt && !strcmp(p, "sha256") ? -1 : 0;
+}
 static inline int fdt_setprop_u32(void *dt, int n, const char *p, u32 v) { return 0; }
-static inline int fdt_setprop_string(void *dt, int n, const char *p, const char *v) { return 0; }
+static inline int fdt_setprop_string(void *dt, int n, const char *p, const char *v)
+{
+    if (dt && !strcmp(p, "verdict")) *(bool *)dt = true;
+    return 0;
+}
 static inline const void *fdt_getprop(void *dt, int n, const char *p, int *l) { return NULL; }
 static inline int fdt_delprop(void *dt, int n, const char *p) { return 0; }
 ''',
@@ -1306,3 +1318,18 @@ int main(void)
 }
 """
     run(build(tmp_path, "blank", defines, test, key=key, one_unit=True))
+
+
+def test_incomplete_fdt_entry_has_no_verdict(tmp_path):
+    test = r"""
+int main(void)
+{
+    struct measurement m = {.verdict = SECBOOT_VERIFIED};
+    bool verdict_written = false;
+    /* The fake FDT can hold the node but rejects the digest. */
+    assert(add_entry(&verdict_written, 0, 0, "stage2", "enforce", &m) < 0);
+    assert(!verdict_written);
+    return 0;
+}
+"""
+    run(build(tmp_path, "incomplete", ["ESP_STAGE2", "SECBOOT_ENFORCE"], test, one_unit=True))

@@ -648,17 +648,18 @@ static int add_entry(void *dt, int node, int idx, const char *stage, const char 
     int e = fdt_add_subnode(dt, node, nm);
     if (e < 0)
         return e;
-    fdt_setprop_u32(dt, e, "reg", idx);
-    fdt_setprop_string(dt, e, "stage", stage);
-    fdt_setprop_string(dt, e, "policy", policy);
-    fdt_setprop_string(dt, e, "component", m->component);
-    fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
-    fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256));
-    if (m->signed_record) {
-        fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id));
-        fdt_setprop_u32(dt, e, "security-version", m->security_version);
-    }
-    return 0;
+    /* Publish a verdict only after its complete measurement fits in the tree. */
+    if (fdt_setprop_u32(dt, e, "reg", idx) < 0 ||
+        fdt_setprop_string(dt, e, "stage", stage) < 0 ||
+        fdt_setprop_string(dt, e, "policy", policy) < 0 ||
+        fdt_setprop_string(dt, e, "component", m->component) < 0 ||
+        fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256)) < 0)
+        return -1;
+    if (m->signed_record &&
+        (fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id)) < 0 ||
+         fdt_setprop_u32(dt, e, "security-version", m->security_version) < 0))
+        return -1;
+    return fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
 }
 
 static bool unhex(const char *s, size_t len, u8 *out)
