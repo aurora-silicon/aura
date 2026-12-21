@@ -100,6 +100,7 @@ MTP_PROFILES = {
     "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
     "j804-v1": {"chip_id": 0x8152, "model": "Mac18,1", "reserved_base": MTP_RESERVED_BASE,
                 "reserved_size": MTP_RESERVED_SIZE_J804},
+    "j714s-v1": {"chip_id": 0x6050, "model": "Mac17,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j613-v1": {"chip_id": 0x8122, "model": "Mac15,12", "reserved_base": MTP_RESERVED_BASE_J516C},
@@ -112,6 +113,7 @@ USB_ADT_PROFILES = {
     "j815-v1": (0x8142, "Mac17,4"),
     "j704-v1": (0x8142, "Mac17,2"),
     "j804-v1": (0x8152, "Mac18,1"),
+    "j714s-v1": (0x6050, "Mac17,9"),
     "j516c-v1": (0x6031, "Mac15,9"),
     "j514s-v1": (0x6030, "Mac15,6"),
     "j613-v1": (0x8122, "Mac15,12"),
@@ -205,6 +207,7 @@ UNIFIED_DISPLAY_PROFILES = {
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
     "j804-v1": {"chip_id": 0x8152, "board_id": 0x22, "model": "Mac18,1"},
+    "j714s-v1": {"chip_id": 0x6050, "board_id": 0x08, "model": "Mac17,9"},
     "j514s-v1": {"chip_id": 0x6030, "board_id": 0x04, "model": "Mac15,6"},
 }
 T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
@@ -524,11 +527,11 @@ def plan_profile(filename):
     require(framebuffer in ("native", "bgra-shadow"), "unsupported framebuffer policy")
     compatibility = profile.get("guest_compatibility", "none")
     if compatibility == "absent-pmuv3-undef":
-        compatibility = "t8142-experimental" if chip == 0x8142 else (
+        compatibility = "t8142-experimental" if chip in (0x8142, 0x6050) else (
             T8152_PMU_UNDEF if chip == T8152_CHIP else compatibility)
     require(compatibility in GUEST_COMPATIBILITY, "unsupported guest compatibility policy")
-    require(compatibility != "t8142-experimental" or chip == 0x8142,
-            "t8142-experimental compatibility requires chip 0x8142")
+    require(compatibility != "t8142-experimental" or chip in (0x8142, 0x6050),
+            "t8142-experimental compatibility requires chip 0x8142 or 0x6050")
     require(compatibility != T8152_PMU_UNDEF or chip == T8152_CHIP,
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
@@ -656,7 +659,7 @@ def plan_profile(filename):
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
     require(not nested_el2 or chip in NV2_CHIPS,
-            "nested_el2 requires a supported FEAT_NV2 chip (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034)")
+            "nested_el2 requires a supported FEAT_NV2 chip (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034, 0x6050)")
     if nested_el2:
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
@@ -680,7 +683,7 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034)
+NV2_CHIPS = (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034, 0x6050)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)

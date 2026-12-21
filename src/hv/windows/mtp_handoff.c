@@ -45,6 +45,9 @@
 #ifndef T6031
 #define T6031 0x6031
 #endif
+#ifndef T6050
+#define T6050 0x6050
+#endif
 
 struct mtp_board_profile {
     const char *name;
@@ -126,6 +129,26 @@ static const struct mtp_board_profile mtp_boards[] = {
         .dapf_base = 0x394810000ULL,
         .dapf_size = 0x4000,
         .mtp_base = 0x394600000ULL,
+        .mtp_size = 0x88000,
+    },
+    {
+        .name = "J714s",
+        .model = "Mac17,9",
+        .model_len = sizeof("Mac17,9"),
+        .chip_id = T6050,
+        .board_id = 0x08,
+        .dart_sid = 0,
+        .stage_pa = 0x10100000000ULL,
+        .sram_base = 0x294c00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x294b14000ULL,
+        .dock_cfg = 0x294b30000ULL,
+        .dock_data = 0x294b34000ULL,
+        .dart_base = 0x294800000ULL,
+        .dart_size = 0xc000,
+        .dapf_base = 0x294810000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x294600000ULL,
         .mtp_size = 0x88000,
     },
     {

@@ -84,6 +84,7 @@ static u32 pstate_reg_to_pstate(u64 val)
         case T8152:
         case T6040:
         case T6041:
+        case T6050:
             return FIELD_GET(CLUSTER_PSTATE_DESIRED1, val);
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
@@ -125,6 +126,7 @@ static bool requests_checked(void)
         case T8152:
         case T6040:
         case T6041:
+        case T6050:
             return true;
         default:
             return false;
@@ -187,6 +189,7 @@ static int set_pstate_ps2(const struct cluster_t *cluster, uint32_t pstate, uint
             case T8152:
             case T6040:
             case T6041:
+            case T6050:
                 val &= ~CLUSTER_PSTATE_DESIRED1;
                 val |= CLUSTER_PSTATE_SET | FIELD_PREP(CLUSTER_PSTATE_DESIRED1, pstate);
                 break;
@@ -260,6 +263,7 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
         case T8152:
         case T6040:
         case T6041:
+        case T6050:
             /* Do nothing */
             break;
         case T8103:
@@ -502,6 +506,14 @@ static const struct cluster_t t8152_clusters[] = {
     {},
 };
 
+/* J714s (T6050 / M5 Pro): MCPU0/MCPU1 (voltage-states22/23-sram), PCPU0 (voltage-states5-sram). */
+static const struct cluster_t t6050_clusters[] = {
+    {"MCPU0", 0x210e00000, false, 0, 0, 0, "voltage-states22-sram"},
+    {"MCPU1", 0x211e00000, false, 0, 0, 0, "voltage-states23-sram"},
+    {"PCPU0", 0x212e00000, true, 0, 0, 0, "voltage-states5-sram"},
+    {},
+};
+
 static const struct cluster_t *chip_clusters(void)
 {
     switch (chip_id) {
@@ -555,6 +567,8 @@ static const struct cluster_t *chip_clusters(void)
             return t6040_clusters;
         case T8152:
             return t8152_clusters;
+        case T6050:
+            return t6050_clusters;
         default:
             return NULL;
     }
@@ -686,6 +700,7 @@ const struct feat_t *cpufreq_get_features(void)
         case T8152:
         case T6040:
         case T6041:
+        case T6050:
             return firmware_features;
         case T6020:
         case T6021:

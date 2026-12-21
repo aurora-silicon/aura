@@ -1759,7 +1759,7 @@ class HV(Reloadable):
                                    MTP_PROFILES, ecpu_boot_state_khz,
                                    mtp_reserved_base, mtp_reserved_size, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
                                    CONFIG_T8152_WFI, T8152_CHIP, T8152_CPUS, T8152_PMU_UNDEF,
-                                   USB_ADT_PROFILES, WindowsLaunchRefused,
+                                   USB_ADT_PROFILES, NV2_CHIPS, WindowsLaunchRefused,
                                    validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
             if self.windows_nested_el2:
@@ -1777,7 +1777,7 @@ class HV(Reloadable):
                 raise ValueError("t8152-pmu-undef is a T8152 guest compatibility")
             elif (self.windows_guest_ram is not None or self.windows_ipi != "poll" or
                   (self.windows_gic_cpuif != "carrier" and
-                   self.adt["/chosen"].chip_id not in (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034)) or
+                   self.adt["/chosen"].chip_id not in NV2_CHIPS) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
                   self.windows_usb not in ("disabled", *USB_ADT_PROFILES) or
@@ -2411,7 +2411,7 @@ class HV(Reloadable):
         chosen._properties.pop(GPU_FW_PROPERTY, None)
         chosen._types.pop(GPU_FW_PROPERTY, None)
         self.windows_gpu_fw = None
-        if chosen.chip_id != 0x8142:
+        if chosen.chip_id not in (0x8142, 0x6050):
             return
         readmem = getattr(self.iface, "readmem", None)
         if not callable(readmem):

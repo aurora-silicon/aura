@@ -68,7 +68,7 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
         (chip_id != T8142 && chip_id != T8152 && chip_id != T8122 && chip_id != T6030 &&
-         chip_id != T6031 && chip_id != T6034))
+         chip_id != T6031 && chip_id != T6034 && chip_id != T6050))
         return;
 
     hv_vgic_aic_armed = true;
@@ -2393,10 +2393,15 @@ void hv_vgicv3_init(void)
             num_cpus = 8;
             break;
         case T6050:
+            /* M5 Pro/Max ships in multiple core-count bins (e.g. 15/16/18 cores), so size the
+             * carrier to the live CPUs rather than hardcoding 18. */
             dist_base = DIST_BASE_42_BIT;
             redist_base = REDIST_BASE_42_BIT;
             its_base = ITS_BASE_42_BIT;
-            num_cpus = 18;
+            num_cpus = hv_vgic_live_cpu_count();
+            if (num_cpus != (u16)smp_cpu_count())
+                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
+                       smp_cpu_count());
             break;
         case T6020:
             // M2 Pro ships in two bins (10-core: 6P+4E, or 12-core: 8P+4E) --

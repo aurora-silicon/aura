@@ -159,7 +159,8 @@ static bool usb_atc0_phy_is_t6040(void)
     if (!adt)
         return false;
     int node = adt_path_offset(adt, "/arm-io/atc-phy0");
-    return node >= 0 && adt_is_compatible(adt, node, "atc-phy,t6040");
+    return node >= 0 && adt_is_compatible(adt, node, "atc-phy,t6040") &&
+           !adt_is_compatible(adt, node, "atc-phy,t6050");
 }
 
 bool usb_cdc_t6040_usb2(void)
@@ -1078,8 +1079,15 @@ void usb_init(void)
     /* Preserve the debug carrier; normal USB initialization can retire it. */
     if (aura_debug_enabled())
         return;
-    if (usb_cdc_deferred_usb2())
+    if (usb_cdc_deferred_usb2()) {
+        if (!usb_is_initialized && !usb_cdc_ready() && !usb_cdc_owns_carrier()) {
+            if (usb_cdc_schedule(1000, 0, 0))
+                printf("usb: unable to schedule T6050 USB2 proxy transport\n");
+            else
+                usb_is_initialized = true;
+        }
         return;
+    }
     if (usb_is_initialized)
         return;
 
@@ -1311,9 +1319,9 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         udelay(10);
 
         /* Park PIPEHANDLER on DUMMY:
-         * - T8142: CLK[6:4]=4, DATA[1:0]=2 -> 0x42, clear BOOT_HOLD, set DUMMY_PHY_EN
+         * - T8142/T6050: CLK[6:4]=4, DATA[1:0]=2 -> 0x42, clear BOOT_HOLD, set DUMMY_PHY_EN
          * - T6031/T6034 (T8122): CLK[5:3]=4, DATA[2:0]=2 -> 0x22, set DUMMY_PHY_EN */
-        if (chip_id == T8142) {
+        if (chip_id == T8142 || chip_id == T6050) {
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0);
             udelay(10);
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x3, 2);
@@ -1455,12 +1463,12 @@ int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
         if (!device)
             return -1;
         dwc3_dev_t *dwc;
-        if (t6040)
-            dwc = usb_t6040_init(set_step);
-        else if (!usb_cdc_deferred_usb2())
-            dwc = usb_t8152_init(set_step);
-        else
+        if (usb_cdc_deferred_usb2())
             dwc = usb_t6050_init(set_step);
+        else if (t6040)
+            dwc = usb_t6040_init(set_step);
+        else
+            dwc = usb_t8152_init(set_step);
         if (!dwc) {
             free(device);
             return -1;
