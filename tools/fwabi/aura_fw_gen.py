@@ -46,7 +46,7 @@ KNOWN_DIFFERENCES = {
 GPU_BUILDS = {'V27_2': ('26B123', '26B131')}
 
 # The files whose UUID strings are DCP firmware image pins (every one of them is checked).
-DCP_SOURCES = ('src/kboot.c', 'src/kboot_display_handoff.c')
+DCP_SOURCES = ('src/kboot.c', 'src/kboot_ext26.inc', 'src/kboot_display_handoff.c')
 
 # release: (the fw_versions[] row aura detects it as, why). Only for releases whose iBoot string is not in the facts
 # (an encrypted image) and that have no row of their own.
