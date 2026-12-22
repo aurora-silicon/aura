@@ -33,6 +33,7 @@ static int rtkit_alloc_count;
 static int rtkit_free_count;
 static int rtkit_live_bufs;
 static void *rtkit_tracked_bufs[16];
+static struct epic_cmd *reuse_reply_on_ack;
 
 static void cleanup_retained_bufs(void)
 {
@@ -54,6 +55,7 @@ static void reset_mocks(void)
     rtkit_free_count = 0;
     rtkit_live_bufs = 0;
     fail_calloc_after = -1;
+    reuse_reply_on_ack = NULL;
 }
 
 static void push_rtkit_msg(u8 ep, u64 msg)
@@ -187,6 +189,14 @@ u64 ticks_to_usecs(u64 ticks)
     return ticks;
 }
 
+/* Once a command is sent, the next dma_mb() is the one afk_epic_rx_ack() issues to order its
+ * reads of the entry before the rptr update. Model an IOP that reuses the entry right after. */
+void dma_mb(void)
+{
+    if (reuse_reply_on_ack && rtkit_send_count > 0)
+        reuse_reply_on_ack->retcode = 0;
+}
+
 void dc_cvac_range(void *addr, size_t size)
 {
     (void)addr;
@@ -283,6 +293,7 @@ static void enqueue_rx_qe(struct fake_ep_env *env, u32 channel, u32 type, const 
 }
 
 static bool std_service_called;
+static u32 std_service_channel;
 static u32 rptr_during_std_service;
 static u32 expected_rptr_during_std_service;
 
@@ -295,6 +306,7 @@ static int mock_std_service_call(afk_epic_service_t *service, u32 idx, const voi
     (void)reply;
     (void)reply_size;
     std_service_called = true;
+    std_service_channel = service->channel;
     rptr_during_std_service = *service->epic->rx.rptr;
     return 0;
 }
@@ -451,6 +463,92 @@ static void test_command_short_messages_and_rx_ack_order(void)
     assert(env.rx_rptr == env.rx_wptr);
 }
 
+static void test_command_error_survives_entry_reuse(void)
+{
+    struct fake_ep_env env;
+    u8 tx[16] = {0};
+    struct {
+        struct epic_hdr hdr;
+        struct epic_sub_hdr sub;
+        struct epic_cmd cmd;
+    } PACKED reply;
+
+    reset_mocks();
+    init_fake_ep(&env);
+    memset(&reply, 0, sizeof(reply));
+    reply.hdr.version = 2;
+    reply.sub.category = CAT_REPLY;
+    reply.sub.type = 0x10;
+    reply.cmd.retcode = 0xe00002bc; /* kIOReturnError */
+    enqueue_rx_qe(&env, 1, TYPE_REPLY, &reply, sizeof(reply));
+
+    struct afk_qe *qe = (void *)env.rx_ring;
+    reuse_reply_on_ack = (void *)(qe->data + sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr));
+
+    int ret = afk_epic_command(&env.epic, 1, 0x10, tx, sizeof(tx), NULL, NULL);
+    assert(reuse_reply_on_ack->retcode == 0);
+    if (ret != (int)0xe00002bc) {
+        fprintf(stderr, "FAIL: afk_epic_command read retcode after the ack (returned %#x)\n", ret);
+        exit(1);
+    }
+    assert(env.rx_rptr == env.rx_wptr);
+}
+
+static void test_command_routes_std_service_by_message_channel(void)
+{
+    struct fake_ep_env env;
+    u8 tx[16] = {0};
+    struct {
+        struct epic_hdr hdr;
+        struct epic_sub_hdr sub;
+        struct epic_std_service_ap_call call;
+        u8 body[8];
+    } PACKED notify;
+    struct {
+        struct epic_hdr hdr;
+        struct epic_sub_hdr sub;
+        struct epic_cmd cmd;
+    } PACKED reply;
+
+    reset_mocks();
+    init_fake_ep(&env);
+    env.epic.num_channels = 2;
+    for (u32 i = 0; i < 2; i++) {
+        env.epic.services[i].enabled = true;
+        env.epic.services[i].channel = i + 1;
+        env.epic.services[i].ops = &mock_service_ops;
+        env.epic.services[i].epic = &env.epic;
+    }
+
+    /* A call for channel 2 arrives while a command on channel 1 waits for its reply. */
+    memset(&notify, 0, sizeof(notify));
+    notify.hdr.version = 2;
+    notify.sub.category = CAT_NOTIFY;
+    notify.sub.type = SUBTYPE_STD_SERVICE;
+    notify.call.len = sizeof(notify.body);
+    enqueue_rx_qe(&env, 2, TYPE_NOTIFY, &notify, sizeof(notify));
+
+    memset(&reply, 0, sizeof(reply));
+    reply.hdr.version = 2;
+    reply.sub.category = CAT_REPLY;
+    reply.sub.type = 0x10;
+    enqueue_rx_qe(&env, 1, TYPE_REPLY, &reply, sizeof(reply));
+
+    std_service_channel = 0;
+    assert(afk_epic_command(&env.epic, 1, 0x10, tx, sizeof(tx), NULL, NULL) == 0);
+
+    struct afk_qe *cmd_qe = (void *)env.tx_ring;
+    struct afk_qe *ack_qe =
+        (void *)(env.tx_ring + ALIGN_UP(sizeof(*cmd_qe) + cmd_qe->size, env.epic.tx.block_size));
+    assert(ack_qe->magic == QE_MAGIC && ack_qe->type == TYPE_NOTIFY_ACK);
+    if (std_service_channel != 2 || ack_qe->channel != 2) {
+        fprintf(stderr,
+                "FAIL: std service call for channel 2 went to service %u, ack to channel %u\n",
+                std_service_channel, ack_qe->channel);
+        exit(1);
+    }
+}
+
 static void test_std_service_oom_no_crash_or_leak(void)
 {
     struct fake_ep_env env;
@@ -595,6 +693,8 @@ int main(void)
 {
     test_short_notify_message();
     test_command_short_messages_and_rx_ack_order();
+    test_command_error_survives_entry_reuse();
+    test_command_routes_std_service_by_message_channel();
     test_std_service_oom_no_crash_or_leak();
     test_tx_ring_bounds();
     test_start_ep_bounds_and_getbuf_lifecycle();
