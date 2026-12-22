@@ -28,8 +28,10 @@
 #include "adt.h"
 #include "cpu_regs.h"
 #include "ctxr_exec.h"
+#include "dart.h"
 #include "exception.h"
 #include "heapblock.h"
+#include "malloc.h"
 #include "memory.h"
 #include "pmgr.h"
 #include "smp.h"
@@ -239,13 +241,267 @@ static bool gl2_hw_hmac_run(u64 base, u32 cfg, const u32 *words, u32 nwords, u8 
 	return true;
 }
 
+#define SIO_AES_REG_CONTROL		0x08U
+#define SIO_AES_CTRL_START		BIT(0)
+#define SIO_AES_CTRL_STOP		BIT(1)
+#define SIO_AES_CTRL_CLEAR_FIFO		BIT(2)
+#define SIO_AES_CTRL_RESET		BIT(3)
+#define SIO_AES_REG_READINESS		0x0cU
+#define SIO_AES_REG_IRQ_STATUS		0x18U
+#define SIO_AES_REG_IRQ_ENABLE		0x1cU
+#define SIO_AES_IRQ_FLAG		BIT(5)
+#define SIO_AES_IRQ_ERR_MASK		(BIT(1) | BIT(2) | BIT(7) | BIT(11) | BIT(13) | BIT(17))
+#define SIO_AES_REG_FIFO_STATUS		0x24U
+#define SIO_AES_FIFO_FULL		BIT(2)
+#define SIO_AES_REG_CMD_FIFO		0x200U
+
+/* SET_KEY: slot 0, hardware UID1 (select=1), 256-bit (len=2), encrypt=1, ECB (mode=0). */
+#define SIO_AES_CMD_SET_KEY_UID1_ENC	0x11900000U
+/* CRYPT: slot 0, iv 0, 32 bytes (2 blocks). */
+#define SIO_AES_CMD_CRYPT_32B		0x50000020U
+/* BARRIER with IRQ flag set. */
+#define SIO_AES_CMD_BARRIER_IRQ		0x88000000U
+
+#define SIO_AES_DIS_ENABLED_MAGIC	0xa050c030U
+#define SIO_AES_DIS_LOCK_MAGIC		0xa55ac33cU
+#define SIO_AES_STAGE2_IOVA		0x40000ULL
+
+static bool gl2_sio_aes_push(u64 base, u32 word)
+{
+	if (poll32(base + SIO_AES_REG_FIFO_STATUS, SIO_AES_FIFO_FULL, 0U, 20000U) < 0)
+		return false;
+	write32(base + SIO_AES_REG_CMD_FIFO, word);
+	return true;
+}
+
+/*
+ * Derive a cold-boot-persistent hardware root key from the SoC AES engine's
+ * fused unique device key (UID1), then immediately latch its one-way hardware
+ * key-disable register before handing off to EL2/Linux. Restores the AES DART
+ * stream and PMGR state cleanly so the OS driver sees power-on defaults.
+ */
+static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st)
+{
+	if (!adt)
+		return false;
+
+	int aes_path[8];
+	int aes_node = adt_path_offset_trace(adt, "/arm-io/aes", aes_path);
+	if (aes_node < 0)
+		return false;
+
+	u64 aes_pa = 0, aes_sz = 0, dis_pa = 0, dis_sz = 0;
+	if (adt_get_reg(adt, aes_path, "reg", 0, &aes_pa, &aes_sz) < 0 || !aes_pa || aes_sz < 0x400U)
+		return false;
+	if (adt_get_reg(adt, aes_path, "reg", 1, &dis_pa, &dis_sz) < 0 || !dis_pa || dis_sz < 0x10U)
+		return false;
+
+	u64 uid1_off = 0, aes_ver = 0;
+	bool split_dis = gl2_adt_read_u64_or_u32(aes_node, "sioaesdisableuid1-offset", &uid1_off);
+	if (!split_dis && !gl2_adt_read_u64_or_u32(aes_node, "sioaesdisable-offset", &uid1_off))
+		return false;
+	if (uid1_off + 4ULL > dis_sz)
+		return false;
+	gl2_adt_read_u64_or_u32(aes_node, "aes-version", &aes_ver);
+
+	int dart_path[8];
+	int dart_node = adt_path_offset_trace(adt, "/arm-io/dart-sio", dart_path);
+	if (dart_node < 0)
+		return false;
+
+	u64 dart_base = 0;
+	if (adt_get_reg(adt, dart_path, "reg", 0, &dart_base, NULL) < 0 || !dart_base)
+		return false;
+
+	bool is_t8110 = adt_is_compatible(adt, dart_node, "dart,t8110");
+	if (!is_t8110 && !adt_is_compatible(adt, dart_node, "dart,t8020") &&
+	    !adt_is_compatible(adt, dart_node, "dart,t6000"))
+		return false;
+
+	u64 sid = 1ULL;
+	int mapper = adt_path_offset(adt, "/arm-io/dart-sio/mapper-aes");
+	if (mapper >= 0)
+		gl2_adt_read_u64_or_u32(mapper, "reg", &sid);
+	if (sid >= 16ULL)
+		return false;
+
+	struct pmgr_saved_modes saved_pmgr;
+	memset(&saved_pmgr, 0, sizeof(saved_pmgr));
+	pmgr_adt_power_enable_traced_saved("/arm-io/dart-sio", &saved_pmgr);
+	pmgr_adt_power_enable_traced_saved("/arm-io/aes", &saved_pmgr);
+
+	static const u8 uid1_tag[32] = {
+		'A', 'u', 'r', 'o', 'r', 'a', '/', 'G',
+		'L', '2', '/', 'H', 'w', 'R', 'o', 'o',
+		't', '/', 'U', 'I', 'D', '1', '/', 'v',
+		'1', 0,   0,   0,   0,   0,   0,   1,
+	};
+	u8 ct[32];
+	memset(ct, 0, sizeof(ct));
+
+	u8 *dma_buf = memalign(SZ_16K, SZ_16K);
+	if (!dma_buf) {
+		pmgr_restore_modes(&saved_pmgr);
+		return false;
+	}
+	memset(dma_buf, 0, SZ_16K);
+	memcpy(dma_buf, uid1_tag, sizeof(uid1_tag));
+	dc_cvac_range(dma_buf, SZ_16K);
+
+	enum exc_guard_t prev_guard = exc_guard;
+	int prev_exc = exc_count;
+	u32 readiness = 0, irq = 0, dart_err = 0;
+	u32 dis_before = 0, dis_after = 0;
+	bool aes_ok = false, locked = false;
+	dart_dev_t *dart = NULL;
+	bool mapped = false;
+
+	exc_guard = GUARD_MARK | GUARD_SILENT;
+	sysop("dsb sy");
+	sysop("isb");
+
+	dis_before = read32(dis_pa + uid1_off);
+	readiness = read32(aes_pa + SIO_AES_REG_READINESS);
+	u32 ready_req = (aes_ver <= 2ULL) ? 0x180U : 0x3f80U;
+	bool key_enabled = split_dis ? (dis_before == SIO_AES_DIS_ENABLED_MAGIC)
+				     : ((dis_before & 1U) == 0U);
+	bool dart_unlocked = !is_t8110 || !(read32(dart_base + 0x200U) & 1U);
+
+	if (exc_count == prev_exc && key_enabled && dart_unlocked &&
+	    (readiness & ready_req) == ready_req) {
+		dart = dart_init_adt("/arm-io/dart-sio", 0, (int)sid, false);
+		if (dart && !dart_is_locked(dart) &&
+		    dart_map(dart, SIO_AES_STAGE2_IOVA, dma_buf, SZ_16K) == 0) {
+			mapped = true;
+			write32(aes_pa + SIO_AES_REG_IRQ_ENABLE, 0U);
+			write32(aes_pa + SIO_AES_REG_IRQ_STATUS, ~0U);
+			set32(aes_pa + SIO_AES_REG_CONTROL, SIO_AES_CTRL_CLEAR_FIFO);
+			set32(aes_pa + SIO_AES_REG_CONTROL, SIO_AES_CTRL_RESET);
+			set32(aes_pa + SIO_AES_REG_CONTROL, SIO_AES_CTRL_START);
+
+			bool pushed = gl2_sio_aes_push(aes_pa, SIO_AES_CMD_SET_KEY_UID1_ENC) &&
+				      gl2_sio_aes_push(aes_pa, SIO_AES_CMD_CRYPT_32B) &&
+				      gl2_sio_aes_push(aes_pa, 0U) &&
+				      gl2_sio_aes_push(aes_pa, (u32)SIO_AES_STAGE2_IOVA) &&
+				      gl2_sio_aes_push(aes_pa, (u32)SIO_AES_STAGE2_IOVA) &&
+				      gl2_sio_aes_push(aes_pa, SIO_AES_CMD_BARRIER_IRQ);
+
+			if (pushed) {
+				for (u32 t = 0; t < 50000U; t++) {
+					irq = read32(aes_pa + SIO_AES_REG_IRQ_STATUS);
+					if (irq & (SIO_AES_IRQ_FLAG | SIO_AES_IRQ_ERR_MASK))
+						break;
+					udelay(1);
+				}
+			}
+
+			set32(aes_pa + SIO_AES_REG_CONTROL, SIO_AES_CTRL_STOP);
+			set32(aes_pa + SIO_AES_REG_CONTROL,
+			      SIO_AES_CTRL_CLEAR_FIFO | SIO_AES_CTRL_RESET);
+			write32(aes_pa + SIO_AES_REG_IRQ_STATUS, ~0U);
+
+			if (is_t8110) {
+				dart_err = read32(dart_base + 0x100U);
+				if (dart_err)
+					write32(dart_base + 0x100U, dart_err);
+			}
+
+			dc_civac_range(dma_buf, SZ_16K);
+			memcpy(ct, dma_buf, sizeof(ct));
+
+			u8 nz = 0;
+			for (size_t i = 0; i < sizeof(ct); i++)
+				nz |= ct[i];
+			if (pushed && (irq & SIO_AES_IRQ_FLAG) &&
+			    !(irq & SIO_AES_IRQ_ERR_MASK) && !dart_err &&
+			    nz != 0U && memcmp(ct, uid1_tag, sizeof(ct)) != 0)
+				aes_ok = true;
+		}
+	}
+
+	if (exc_count == prev_exc && aes_ok) {
+		if (split_dis)
+			write32(dis_pa + uid1_off, SIO_AES_DIS_LOCK_MAGIC);
+		else
+			write32(dis_pa + uid1_off, dis_before | 1U);
+		sysop("dsb sy");
+		dis_after = read32(dis_pa + uid1_off);
+		locked = split_dis ? (dis_after != SIO_AES_DIS_ENABLED_MAGIC)
+				   : ((dis_after & 1U) != 0U);
+	} else if (exc_count == prev_exc) {
+		dis_after = read32(dis_pa + uid1_off);
+	}
+
+	p256_wipe(dma_buf, 64);
+	dc_cvac_range(dma_buf, 64);
+	if (dart) {
+		if (mapped)
+			dart_unmap_checked(dart, SIO_AES_STAGE2_IOVA, SZ_16K);
+		bool shut_ok = dart_shutdown_checked(dart);
+		if (shut_ok && exc_count == prev_exc) {
+			/*
+			 * dart_shutdown() leaves TCR in bypass mode; restore
+			 * translation-off with stream disabled so the page-table
+			 * monitor and OS IOMMU driver see a clean power-on stream.
+			 */
+			if (is_t8110) {
+				write32(dart_base + 0x1000U + 4U * (u32)sid, 0U);
+				write32(dart_base + 0xc20U + 4U * (u32)(sid >> 5),
+					BIT(sid & 31U));
+				write32(dart_base + 0x80U, (1U << 8) | (u32)(sid & 0xffU));
+				(void)poll32(dart_base + 0x80U, BIT(31), 0U, 20000U);
+			} else {
+				write32(dart_base + 0x100U + 4U * (u32)sid, 0U);
+			}
+		}
+	}
+
+	sysop("dsb sy");
+	sysop("isb");
+	bool faulted = (exc_count != prev_exc);
+	exc_guard = prev_guard;
+
+	free(dma_buf);
+	pmgr_restore_modes(&saved_pmgr);
+
+	u64 fp = 0;
+	bool ok = !faulted && aes_ok && locked;
+	if (ok) {
+		struct ftpm_sha256_ctx ctx;
+		u8 fp_digest[32];
+
+		ftpm_sha256_init(&ctx);
+		ftpm_sha256_update(&ctx, "Aurora/GL2/HwRoot/UID1/v1", 25);
+		ftpm_sha256_update(&ctx, ct, sizeof(ct));
+		ftpm_sha256_final(&ctx, st->hw_root_key);
+
+		ftpm_hmac_sha256(st->hw_root_key, "HIBERNATE-v1", 12, st->hib_key);
+		ftpm_hmac_sha256(st->hw_root_key, "FP-PUBLIC-v1", 12, fp_digest);
+		memcpy(&fp, fp_digest, sizeof(fp));
+
+		st->hw_root_flags |= GL2_FTPM_HW_FLAG_UID1_LOCKED;
+		p256_wipe(&ctx, sizeof(ctx));
+		p256_wipe(fp_digest, sizeof(fp_digest));
+	}
+	p256_wipe(ct, sizeof(ct));
+
+	printf("GL2-fTPM: hw-uid1 @0x%lx fault=%d ready=0x%x irq=0x%x derr=0x%x ok=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
+	       (unsigned long)aes_pa, faulted ? 1 : 0, readiness, irq, dart_err,
+	       ok ? 1 : 0, dis_before, dis_after, st->hw_root_flags, (unsigned long)fp);
+
+	return ok;
+}
+
 /*
  * Probe the SoC hardware HMAC engine described in the firmware device tree,
- * derive a hardware-bound root key in GL2 STATE, and latch the one-way slot 1
- * disable register before handing off to EL2/Linux. Returns the HMAC MMIO
- * base PA when found so the page-table monitor can isolate it from EL2.
+ * latch the one-way slot 1 disable register before handing off to EL2/Linux,
+ * and return the HMAC MMIO base PA so the page-table monitor can isolate it.
+ * When a cold-boot-persistent UID1 root key is already established, export the
+ * per-boot HMAC output strictly as session entropy without replacing the
+ * persistent root key.
  */
-static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st)
+static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
+				  u8 session_hmac[48], bool *have_session_hmac)
 {
 	if (!adt)
 		return 0ULL;
@@ -348,31 +604,39 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st)
 
 	u32 flags = 0;
 	u64 fp = 0;
+	bool have_uid1 = (st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED) != 0U;
 
 	if (!faulted && (s1_ok || s0_ok)) {
-		struct ftpm_sha256_ctx ctx;
-		u8 fp_digest[32];
-
-		ftpm_sha256_init(&ctx);
-		ftpm_sha256_update(&ctx, "Aurora/GL2/HwRoot/v1", 20);
-		if (s1_ok)
-			ftpm_sha256_update(&ctx, d1, sizeof(d1));
-		if (s0_ok)
-			ftpm_sha256_update(&ctx, d0, sizeof(d0));
-		ftpm_sha256_final(&ctx, st->hw_root_key);
-
-		ftpm_hmac_sha256(st->hw_root_key, "HIBERNATE-v1", 12, st->hib_key);
-		ftpm_hmac_sha256(st->hw_root_key, "FP-PUBLIC-v1", 12, fp_digest);
-		memcpy(&fp, fp_digest, sizeof(fp));
-
 		if (s1_ok && (!dis_reg_pa || (dis_after & (u32)dis_mask)))
 			flags |= GL2_FTPM_HW_FLAG_SLOT1_LOCKED;
 		if (s0_ok)
 			flags |= GL2_FTPM_HW_FLAG_SLOT0_ACTIVE;
-		st->hw_root_flags = flags;
+		st->hw_root_flags |= flags;
 
-		p256_wipe(&ctx, sizeof(ctx));
-		p256_wipe(fp_digest, sizeof(fp_digest));
+		if (have_uid1) {
+			if (s1_ok && session_hmac && have_session_hmac) {
+				memcpy(session_hmac, d1, sizeof(d1));
+				*have_session_hmac = true;
+			}
+		} else {
+			struct ftpm_sha256_ctx ctx;
+			u8 fp_digest[32];
+
+			ftpm_sha256_init(&ctx);
+			ftpm_sha256_update(&ctx, "Aurora/GL2/HwRoot/v1", 20);
+			if (s1_ok)
+				ftpm_sha256_update(&ctx, d1, sizeof(d1));
+			if (s0_ok)
+				ftpm_sha256_update(&ctx, d0, sizeof(d0));
+			ftpm_sha256_final(&ctx, st->hw_root_key);
+
+			ftpm_hmac_sha256(st->hw_root_key, "HIBERNATE-v1", 12, st->hib_key);
+			ftpm_hmac_sha256(st->hw_root_key, "FP-PUBLIC-v1", 12, fp_digest);
+			memcpy(&fp, fp_digest, sizeof(fp));
+
+			p256_wipe(&ctx, sizeof(ctx));
+			p256_wipe(fp_digest, sizeof(fp_digest));
+		}
 	}
 
 	p256_wipe(d1, sizeof(d1));
@@ -380,7 +644,7 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st)
 
 	printf("GL2-fTPM: hw-hmac @0x%lx fault=%d cap=0x%x s1=%d s0=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
 	       (unsigned long)hmac_pa, faulted ? 1 : 0, cap, s1_ok ? 1 : 0, s0_ok ? 1 : 0,
-	       dis_before, dis_after, flags, (unsigned long)fp);
+	       dis_before, dis_after, st->hw_root_flags, (unsigned long)fp);
 
 	return faulted ? 0ULL : (hmac_pa & ~(u64)0x3fffULL);
 }
@@ -388,6 +652,7 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st)
 static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			       struct gl2_ftpm_ro_view *ro,
 			       const u8 entropy[32],
+			       const u8 *session_hmac, bool have_session_hmac,
 			       u64 carveout_pa, const void *fdt,
 			       const void *kernel)
 {
@@ -417,6 +682,8 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	ftpm_sha256_update(&ctx, entropy, 32);
 	if (st->hw_root_flags)
 		ftpm_sha256_update(&ctx, st->hw_root_key, 32);
+	if (have_session_hmac && session_hmac)
+		ftpm_sha256_update(&ctx, session_hmac, 48);
 	ftpm_sha256_update(&ctx, vals, sizeof(vals));
 	if (aura_version)
 		ftpm_sha256_update(&ctx, aura_version, strlen(aura_version));
@@ -2131,9 +2398,17 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	ro->version = GL2_FTPM_ABI_VERSION;
 	ro->pcr_count = GL2_FTPM_PCR_COUNT;
 
-	u64 hmac_mmio_pa = gl2_ftpm_probe_hw_hmac(st);
+	u8 session_hmac[48];
+	bool have_session_hmac = false;
 
-	int key_rc = gl2_ftpm_seed_keys(st, ro, entropy, phys, fdt, kernel);
+	memset(session_hmac, 0, sizeof(session_hmac));
+	(void)gl2_ftpm_probe_hw_uid1(st);
+	u64 hmac_mmio_pa = gl2_ftpm_probe_hw_hmac(st, session_hmac, &have_session_hmac);
+
+	int key_rc = gl2_ftpm_seed_keys(st, ro, entropy,
+					session_hmac, have_session_hmac,
+					phys, fdt, kernel);
+	p256_wipe(session_hmac, sizeof(session_hmac));
 	for (int i = 0; i < 32; i++)
 		((volatile u8 *)entropy)[i] = 0;
 
