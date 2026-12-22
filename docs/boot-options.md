@@ -174,7 +174,10 @@ On the J713, iBoot starts both external display coprocessors, dcpext0 and
 dcpext1, and leaves them quiesced with their DARTs set up. A kernel that drives
 external displays adopts them as they are. kboot hands each controller over by
 default, on any T8132 machine, when it passes the checks below; the board is not
-checked (`chosen.aurora,j713-dcpext=0` in the aura configuration turns that off).
+checked (`chosen.aurora,t8132-dcpext=0` in the aura configuration turns that off;
+the option's older name, `aurora,j713-dcpext`, still works where the new one is not
+set). The option is for firmware older than 27. With firmware 27 the controllers are
+handed over another way, which does not read it, so `=0` changes nothing there.
 On a T8132 other than the J713, the internal display handoff it needs is itself
 limited (firmware 26.6.2 and an internal panel). To hand a controller over, kboot
 reserves its firmware memory (the OS log segment by physical address, as for the
