@@ -70,8 +70,8 @@ int tps6598x_restore_irqs(tps6598x_dev_t *dev, tps6598x_irq_state_t *state);
 
 /* A DisplayPort monitor that asserts hot plug, alone on the cable or next to USB3, and not behind
  * USB4 or Thunderbolt: the partner the T8152 USB-C boot display route takes
- * (atc_data_is_dp_sink() in dcp/atc_phy.c; tests/python/test_bringup_t8152_adt_keyed.py holds the two to
- * the same answer). */
+ * (atc_data_is_dp_sink() in dcp/atc_phy.c; tests/python/test_bringup_t8152_adt_keyed.py holds the
+ * two to the same answer). */
 static inline bool tps6598x_dp_display(u32 data_status)
 {
     return (data_status & TPS6598X_DATA_DP_CONNECTION) && (data_status & TPS6598X_DATA_HPD_LEVEL) &&
