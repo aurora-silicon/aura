@@ -511,6 +511,7 @@ static u64 discovery(u8 id, u8 type)
 
 struct mock_sep {
     u64 now_us;
+    u32 discovery_delay_us;
     bool serviced;
     bool reject_xarm;
     bool empty_reply;
@@ -669,8 +670,13 @@ static int mock_send(void *ctx, u64 msg0, u32 msg1)
 static int mock_recv(void *ctx, u64 *msg0, u32 *msg1, u32 timeout_us)
 {
     struct mock_sep *m = ctx;
-    if (m->rx_head == m->rx_tail && m->serviced && !m->now_us && !m->timeout &&
-        timeout_us >= 1770000) {
+    if (!m->rx_head && m->discovery_delay_us) {
+        if (timeout_us < m->discovery_delay_us)
+            return -1;
+        m->now_us += m->discovery_delay_us;
+    }
+    if (m->rx_head == m->rx_tail && m->serviced && m->now_us == m->discovery_delay_us &&
+        !m->timeout && timeout_us >= 1770000) {
         m->now_us += 1770000;
         mock_push_rx(m, discovery(SEP_CSR_EP_SKS, 0));
         mock_push_rx(m, discovery(SEP_CSR_EP_SKS, 1));
@@ -1170,6 +1176,36 @@ static void test_shmem_and_mock_attach(void)
           "missing xART provider refuses before SET_SHMEM");
     tp.xarm_service = mock_xarm;
     tp.xarm_ready = mock_xarm_ready;
+    /* Warm discovery can exceed two seconds. The DT budget can shorten or extend it. */
+    u64 timeout_dt[512];
+    build_fixture(timeout_dt, sizeof(timeout_dt), false);
+    int sep_node = fdt_path_offset(timeout_dt, SEP_PATH);
+    const struct {
+        u32 budget_ms, delay_us;
+        bool expires;
+    } cases[] = {
+        {0, 3000000, false}, /* property absent */
+        {2500, 3000000, true},
+        {6000, 5500000, false},
+        {60001, 5500000, true}, /* invalid override falls back to five seconds */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct sep_csr_handoff warm = h;
+        if (cases[i].budget_ms)
+            assert(!fdt_setprop_u32(timeout_dt, sep_node, "apple,sep-boot-timeout-ms",
+                                    cases[i].budget_ms));
+        warm.boot_timeout_us = sep_csr_boot_timeout_us(timeout_dt, sep_node);
+        memset(mock, 0, sizeof(*mock));
+        sep_sha384_init(&mock->ratchet_ctx);
+        mock->discovery_delay_us = cases[i].delay_us;
+        int ret = sep_csr_attach_and_lock(&tp, &warm, &log, mock->sks_in, mock->sks_out);
+        if (cases[i].expires)
+            check(ret && warm.flags == SEP_HANDOFF_FLAG_SHMEM_LIVE && !mock->sks_calls,
+                  "warm discovery stops before lock when the boot budget expires");
+        else
+            check(!ret && warm.flags == SEP_HANDOFF_LIVE_FLAGS && mock->locked,
+                  "warm discovery uses the full SEP boot budget");
+    }
     for (int mode = 0; mode < 3; mode++) {
         struct sep_csr_handoff failed = h;
         memset(mock, 0, sizeof(*mock));
@@ -1333,14 +1369,14 @@ static void test_cold_sep_boot(void)
 
     /* Every argument is checked before TZ0: nothing reaches the SEP if one is wrong. */
     const u64 bad_iova[] = {fw_iova + 0x800, 1ULL << 45, fw_iova};
-    const u32 bad_budget[] = {SEP_CSR_COLD_BOOT_TIMEOUT_US, SEP_CSR_COLD_BOOT_TIMEOUT_US, 0};
+    const u32 bad_budget[] = {SEP_CSR_BOOT_TIMEOUT_US, SEP_CSR_BOOT_TIMEOUT_US, 0};
     for (size_t i = 0; i < 3; i++) {
         memset(mock, 0, sizeof(*mock));
         sep_sha384_init(&mock->ratchet_ctx);
         mock->cold = true;
         struct sep_csr_handoff bad = h;
         bad.cold_fw_iova = bad_iova[i];
-        bad.cold_timeout_us = bad_budget[i];
+        bad.boot_timeout_us = bad_budget[i];
         check(sep_csr_attach_and_lock(&tp, &bad, &log, mock->sks_in, mock->sks_out) &&
                   !mock->sent_cnt && !bad.flags,
               "cold: unaligned or out-of-range firmware IOVA, or no budget, refused before TZ0");
@@ -1351,7 +1387,7 @@ static void test_cold_sep_boot(void)
     mock->cold = true;
     struct sep_csr_handoff ok = h;
     ok.cold_fw_iova = fw_iova;
-    ok.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    ok.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
     check(!sep_csr_attach_and_lock(&tp, &ok, &log, mock->sks_in, mock->sks_out) &&
               ok.flags == SEP_HANDOFF_LIVE_FLAGS && mock->locked &&
               !memcmp(mock->latched_digest, log.final_digest, 48),
@@ -1373,7 +1409,7 @@ static void test_cold_sep_boot(void)
     mock->cold_fault = COLD_STRAY_BEFORE_HANDOFF;
     struct sep_csr_handoff stray = h;
     stray.cold_fw_iova = fw_iova;
-    stray.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    stray.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
     check(!sep_csr_attach_and_lock(&tp, &stray, &log, mock->sks_in, mock->sks_out) &&
               mock->locked && stray.discovered_message_count == 17,
           "cold: a discovery message before the handoff is kept, as Linux does");
@@ -1385,7 +1421,7 @@ static void test_cold_sep_boot(void)
         mock->cold_fault = fault;
         struct sep_csr_handoff failed = h;
         failed.cold_fw_iova = fw_iova;
-        failed.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+        failed.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
         bool img4_sent = false;
         int ret = sep_csr_attach_and_lock(&tp, &failed, &log, mock->sks_in, mock->sks_out);
         for (size_t i = 0; i < mock->sent_cnt; i++)
@@ -1404,7 +1440,7 @@ static void test_cold_sep_boot(void)
         mock->cold_fault = fault;
         struct sep_csr_handoff hs = h;
         hs.cold_fw_iova = fw_iova;
-        hs.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+        hs.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
         size_t img4 = 0;
         int ret = sep_csr_cold_boot(&tp, &hs);
         for (size_t i = 0; i < mock->sent_cnt; i++)
@@ -1425,7 +1461,7 @@ static void test_cold_sep_boot(void)
             struct sep_csr_handoff e = h;
             e.cold_fw_iova = which ? fw_iova : edge[i];
             e.shmem_iova = which ? edge[i] : base;
-            e.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+            e.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
             check(sep_csr_cold_boot(&tp, &e) && (mock->sent_cnt == 0) == (i == 0),
                   "cold: a firmware or table IOVA at 2^44 is refused before TZ0, below it is sent");
         }
@@ -1443,7 +1479,7 @@ static void test_cold_sep_boot(void)
     mock->cold = true;
     struct sep_csr_handoff hs = h;
     hs.cold_fw_iova = fw_iova;
-    hs.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
+    hs.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
     check(!sep_csr_cold_boot(&tp, &hs) && hs.flags == SEP_HANDOFF_FLAG_SHMEM_LIVE &&
               mock->sent_cnt == 3 && !hs.discovered_message_count,
           "cold: the handshake ends at the IMG4 acknowledgement");
