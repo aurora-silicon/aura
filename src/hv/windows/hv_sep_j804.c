@@ -465,7 +465,7 @@ static bool apfs_locate_xart(struct apfs_ctx *ctx, u64 *gl_paddr_out, bool *writ
         goto out;
     u64 desc_count = desc_count_raw;
     u64 desc_base = rd64(base, 112);
-    if (!desc_count || desc_count > 1024 || desc_base + desc_count > blocks)
+    if (!desc_count || desc_count > 1024 || desc_base > blocks || desc_count > blocks - desc_base)
         goto out;
 
     bool have_best = false;
@@ -575,7 +575,7 @@ static bool apfs_locate_xart(struct apfs_ctx *ctx, u64 *gl_paddr_out, bool *writ
             if (vl < 24U || rd64(k, 8) != 0 || rd64(v, 0) != APFS_GL_FILE_SIZE || rd64(v, 16) != 0)
                 goto out;
             u64 ep = rd64(v, 8);
-            if (ep + APFS_GL_BLOCKS > blocks || have_ext)
+            if (ep > blocks || APFS_GL_BLOCKS > blocks - ep || have_ext)
                 goto out;
             have_ext = true;
             ext_paddr = ep;
@@ -635,7 +635,7 @@ void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque
 
     u32 per_blk = APFS_BLOCK / ent_size;
     u32 nblks = (ent_count + per_blk - 1U) / per_blk;
-    if (ent_lba + nblks > nsze)
+    if (ent_lba > nsze || nblks > nsze - ent_lba)
         return;
 
     bool found_isc = false;
@@ -1094,6 +1094,7 @@ static int sep_map_t8110_sid0(const struct sep_hw *hw, u64 arena_pa, struct j804
     if (dart_map(dart, HV_MESA_DVA_BASE & GENMASK(35, 0), (void *)arena_pa, HV_MESA_ARENA_SIZE) <
         0) {
         printf("HV: %s SEP: cannot map the arena in dart-sep\n", hw->name);
+        dart_shutdown(dart);
         return -1;
     }
 
@@ -1106,8 +1107,10 @@ static int sep_map_t8110_sid0(const struct sep_hw *hw, u64 arena_pa, struct j804
     (void)safe_read32(base + J804_SEP_DART_TTBR(2), &h->sid2_ttbr_after);
     if (h->sid1_tcr_after != tcr[1] || h->sid1_ttbr_after != ttbr[1] ||
         h->sid2_tcr_after != tcr[2] || h->sid2_ttbr_after != ttbr[2] ||
-        !(h->dart_enable_after & 1U)) {
-        printf("HV: %s SEP: dart-sep post-check failed\n", hw->name);
+        !(h->dart_enable_after & 1U) || !(h->sid0_ttbr_after & 1U) || h->sid0_tcr_after != 1U) {
+        printf("HV: %s SEP: dart-sep post-check failed (en=0x%x s0_tcr=0x%x s0_ttbr=0x%x)\n",
+               hw->name, h->dart_enable_after, h->sid0_tcr_after, h->sid0_ttbr_after);
+        dart_shutdown(dart);
         return -1;
     }
     printf("HV: %s SEP: dart-sep SID 0 mapped 4 MiB arena PA 0x%lx -> IOVA 0x%llx (TTBR0=0x%x)\n",
@@ -1155,7 +1158,7 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
         case HV_SEP_XART_OP_READ_BLOCK: {
             if (!xart_discovered || arg0 >= APFS_GL_BLOCKS)
                 return true;
-            if ((arg1 & (APFS_BLOCK - 1)) || arg1 + APFS_BLOCK > HV_MESA_ARENA_SIZE)
+            if ((arg1 & (APFS_BLOCK - 1)) || arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
                 return true;
             if (xart_snapshot)
                 memcpy(sep_xart_bounce, xart_snapshot + arg0 * APFS_BLOCK, APFS_BLOCK);
@@ -1173,7 +1176,7 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
                  * the SSD. Keep EL2's copy coherent for the SEP's next read. Never touch NVMe.
                  */
                 if (!xart_discovered || !xart_native_armed || arg0 >= APFS_GL_BLOCKS ||
-                    (arg1 & (APFS_BLOCK - 1)) || arg1 + APFS_BLOCK > HV_MESA_ARENA_SIZE)
+                    (arg1 & (APFS_BLOCK - 1)) || arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
                     return true;
                 memcpy(xart_snapshot + arg0 * APFS_BLOCK, sep_arena_buf + arg1, APFS_BLOCK);
                 regs[1] = 0;
@@ -1182,7 +1185,7 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
             if (!xart_discovered || !xart_write_ok || !xart_writes_armed ||
                 arg0 >= APFS_GL_BLOCKS)
                 return true;
-            if ((arg1 & (APFS_BLOCK - 1)) || arg1 + APFS_BLOCK > HV_MESA_ARENA_SIZE)
+            if ((arg1 & (APFS_BLOCK - 1)) || arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
                 return true;
             memcpy(sep_xart_bounce, sep_arena_buf + arg1, APFS_BLOCK);
             if (!hv_ahci_nvme_xart_write(xart_gl_first_lba + arg0, sep_xart_bounce))
@@ -1415,6 +1418,14 @@ int hv_sep_j804_prepare(void)
         /* Ensure parent SIO/SPI_P/SPI2 and NUB GPIO PMGR domains are awake for Windows. */
         (void)pmgr_adt_power_enable("/arm-io/spi2");
         (void)pmgr_adt_power_enable("/arm-io/nub-gpio");
+    }
+
+    if (hw->t8110_dart) {
+        if (hv_unmap(ALIGN_DOWN(hw->t8110_dart, SZ_16K), SZ_16K) < 0 ||
+            (hw->asc_mbox && hv_unmap(ALIGN_DOWN(hw->asc_mbox, SZ_16K), SZ_16K) < 0)) {
+            printf("HV: %s SEP: failed to unmap dart-sep/asc_mbox from stage 2\n", hw->name);
+            return -1;
+        }
     }
 
     if ((hw->t8110_dart ? sep_map_t8110_sid0(hw, (u64)sep_arena_buf, h)
