@@ -14370,6 +14370,118 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	free(env);
 }
 
+static __attribute__((noinline)) void test_dma_usb4_acio_exempt_and_ancestor_pds(void)
+{
+	struct test_env *env = calloc(1, sizeof(*env));
+	uint8_t *fdt = calloc(1, 16384);
+	const uint64_t pa_pmgr = 0x502800000ULL;
+	const uint64_t pa_acio_dart = 0x381a80000ULL;
+	const uint64_t pa_usb_dart = 0x382f00000ULL;
+
+	assert(env && fdt);
+	env_init_pre_activate(env);
+
+	assert(fdt_create_empty_tree(fdt, 16384) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#address-cells", 2) == 0);
+	assert(fdt_setprop_u32(fdt, 0, "#size-cells", 2) == 0);
+
+	/* PMGR with always-on fab -> non-always-on atc0_common -> atc0_usb */
+	int pmgr = fdt_add_subnode(fdt, 0, "power-management@502800000");
+	assert(pmgr >= 0);
+	assert(fdt_setprop_string(fdt, pmgr, "compatible", "apple,pmgr") == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#address-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#size-cells", 1) == 0);
+	test_dma_fdt_add_reg64(fdt, pmgr, pa_pmgr, 0x4000ULL);
+
+	int ps_fab = fdt_add_subnode(fdt, pmgr, "power-controller@100");
+	assert(ps_fab >= 0);
+	assert(fdt_setprop_string(fdt, ps_fab, "compatible", "apple,pmgr-pwrstate") == 0);
+	assert(fdt_setprop_u32(fdt, ps_fab, "phandle", 0x301U) == 0);
+	assert(fdt_setprop_u32(fdt, ps_fab, "#power-domain-cells", 0) == 0);
+	assert(fdt_setprop_empty(fdt, ps_fab, "apple,always-on") == 0);
+	{
+		fdt32_t r[2] = { cpu_to_fdt32(0x100U), cpu_to_fdt32(4U) };
+		assert(fdt_setprop(fdt, ps_fab, "reg", r, sizeof(r)) == 0);
+	}
+
+	int ps_common = fdt_add_subnode(fdt, pmgr, "power-controller@200");
+	assert(ps_common >= 0);
+	assert(fdt_setprop_string(fdt, ps_common, "compatible", "apple,pmgr-pwrstate") == 0);
+	assert(fdt_setprop_u32(fdt, ps_common, "phandle", 0x302U) == 0);
+	assert(fdt_setprop_u32(fdt, ps_common, "#power-domain-cells", 0) == 0);
+	assert(fdt_setprop_u32(fdt, ps_common, "power-domains", 0x301U) == 0);
+	{
+		fdt32_t r[2] = { cpu_to_fdt32(0x200U), cpu_to_fdt32(4U) };
+		assert(fdt_setprop(fdt, ps_common, "reg", r, sizeof(r)) == 0);
+	}
+
+	int ps_usb = fdt_add_subnode(fdt, pmgr, "power-controller@240");
+	assert(ps_usb >= 0);
+	assert(fdt_setprop_string(fdt, ps_usb, "compatible", "apple,pmgr-pwrstate") == 0);
+	assert(fdt_setprop_u32(fdt, ps_usb, "phandle", 0x303U) == 0);
+	assert(fdt_setprop_u32(fdt, ps_usb, "#power-domain-cells", 0) == 0);
+	assert(fdt_setprop_u32(fdt, ps_usb, "power-domains", 0x302U) == 0);
+	{
+		fdt32_t r[2] = { cpu_to_fdt32(0x240U), cpu_to_fdt32(4U) };
+		assert(fdt_setprop(fdt, ps_usb, "reg", r, sizeof(r)) == 0);
+	}
+
+	/* USB4 ACIO parent holding an internal DART -> must be UNMED_CONSUMER */
+	int cio = fdt_add_subnode(fdt, 0, "cio@381ac0000");
+	assert(cio >= 0);
+	assert(fdt_setprop_string(fdt, cio, "compatible", "apple,t6040-usb4-acio") == 0);
+	assert(fdt_setprop_u32(fdt, cio, "#address-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, cio, "#size-cells", 1) == 0);
+	{
+		fdt32_t rng[4] = {
+			cpu_to_fdt32(0U), cpu_to_fdt32(0x3U), cpu_to_fdt32(0x80000000U),
+			cpu_to_fdt32(0x4000000U)
+		};
+		assert(fdt_setprop(fdt, cio, "ranges", rng, sizeof(rng)) == 0);
+	}
+	int cio_dart = fdt_add_subnode(fdt, cio, "iommu@1a80000");
+	assert(cio_dart >= 0);
+	assert(fdt_setprop_string(fdt, cio_dart, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_u32(fdt, cio_dart, "phandle", 0x310U) == 0);
+	assert(fdt_setprop_u32(fdt, cio_dart, "#iommu-cells", 1) == 0);
+	{
+		fdt32_t r[2] = { cpu_to_fdt32(0x1a80000U), cpu_to_fdt32(0xc000U) };
+		assert(fdt_setprop(fdt, cio_dart, "reg", r, sizeof(r)) == 0);
+	}
+
+	/* Mediated DART under atc0_usb -> must record atc0_common before atc0_usb */
+	int usb_dart = fdt_add_subnode(fdt, 0, "iommu@382f00000");
+	assert(usb_dart >= 0);
+	assert(fdt_setprop_string(fdt, usb_dart, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_u32(fdt, usb_dart, "phandle", 0x311U) == 0);
+	assert(fdt_setprop_u32(fdt, usb_dart, "#iommu-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, usb_dart, "power-domains", 0x303U) == 0);
+	test_dma_fdt_add_reg64(fdt, usb_dart, pa_usb_dart, 0xc000ULL);
+
+	assert(fdt_pack(fdt) == 0);
+	size_t total = 0, unmed = 0;
+	assert(gl2_pt_dma_inventory_from_fdt(&env->pt, fdt, NULL, NULL, &total, &unmed) == 0);
+	assert(total == 2U && unmed == 1U);
+
+	const struct gl2_pt_dma_mmio_range *r_acio = NULL, *r_usb = NULL;
+	for (uint32_t i = 0; i < env->pt.dma.mmio_count; i++) {
+		if (env->pt.dma.mmio[i].pa_base == pa_acio_dart)
+			r_acio = &env->pt.dma.mmio[i];
+		if (env->pt.dma.mmio[i].pa_base == pa_usb_dart)
+			r_usb = &env->pt.dma.mmio[i];
+	}
+	assert(r_acio && (r_acio->state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U &&
+	       r_acio->reason == GL2_DMA_INV_REASON_UNMED_CONSUMER);
+	assert(r_usb && (r_usb->state & GL2_DMA_MMIO_S_UNMEDIATED) == 0U &&
+	       r_usb->pd_count == 2U);
+	assert(env->pt.dma.pd_psregs[r_usb->pd_start] == pa_pmgr + 0x200ULL);
+	assert(env->pt.dma.pd_psregs[r_usb->pd_start + 1U] == pa_pmgr + 0x240ULL);
+
+	free(fdt);
+	env_destroy(env);
+	free(env);
+}
+
 int main(void)
 {
 	test_finding1_frozen_window_and_finding3_parking();
@@ -14438,6 +14550,7 @@ int main(void)
 	test_dma_gpu_uat();
 	test_dma_nvmmu_and_uat_review_attacks();
 	test_abort_cleanup_at_exec_and_s2_tlbi();
+	test_dma_usb4_acio_exempt_and_ancestor_pds();
 	test_gl2_hibernate_authenticated_restore();
 	printf("PASS: GL2 page-table monitor validation core host tests (v1.18)\n");
 	return 0;

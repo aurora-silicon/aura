@@ -254,11 +254,15 @@ static bool consumer_is_exempt(const void *fdt, int node)
 			    strcmp(c, "apple,dcp") == 0 || strcmp(c, "apple,dcpext") == 0 ||
 			    str_ends_with(c, "-dcp") || str_ends_with(c, "-dcpext") ||
 			    strcmp(c, "apple,sep") == 0 || str_ends_with(c, "-sep") ||
-			    strcmp(c, "apple,mtp") == 0 || str_ends_with(c, "-mtp"))
+			    strcmp(c, "apple,mtp") == 0 || str_ends_with(c, "-mtp") ||
+			    str_ends_with(c, "-usb4-nhi") ||
+			    str_ends_with(c, "-usb4-acio"))
 				return true;
 			pos += (int)strlen(c) + 1;
 		}
 	}
+	if (fdt_getprop(fdt, node, "thunderbolt-switch", NULL))
+		return true;
 	const char *h = fdt_getprop(fdt, node, "apple,rtkit-handoff", NULL);
 
 	return h && (strcmp(h, "mtp-live-v1") == 0 || strcmp(h, "dcp-live-v1") == 0);
@@ -280,6 +284,11 @@ static bool dart_expected_exempt(const void *fdt, int node,
 	    fdt_getprop(fdt, node, "apple,retain-translation", NULL) ||
 	    fdt_getprop(fdt, node, "apple,managed-sids", NULL) ||
 	    fdt_getprop(fdt, node, "apple,clock-protection", NULL))
+		return true;
+
+	int dart_par = fdt_parent_offset(fdt, node);
+
+	if (dart_par > 0 && consumer_is_exempt(fdt, dart_par))
 		return true;
 
 	uint32_t ph = fdt_get_phandle(fdt, node);
@@ -1072,13 +1081,55 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 
 		base = base ? base + 1 : path;
 		bool is_j313 = strstr(base, "j313") != NULL;
+		bool is_j616s = strstr(base, "j616s") != NULL;
 		bool is_j713 = strstr(base, "j713") != NULL;
 		bool is_j716c = strstr(base, "j716c") != NULL;
 		bool is_j716s = strstr(base, "j716s") != NULL;
 		bool is_k114c = strstr(base, "k114c") != NULL;
 
 		if (is_j313)
-			assert(inv_total == 34U && inv_total - inv_unmed == 29U && inv_unmed == 5U);
+			assert(inv_total == 34U && inv_total - inv_unmed == 27U && inv_unmed == 7U);
+		if (is_j616s) {
+			static const uint64_t j616s_usb_darts[] = {
+				0x382f00000ULL, 0x382f80000ULL,
+				0x38af00000ULL, 0x38af80000ULL,
+				0x392f00000ULL, 0x392f80000ULL,
+			};
+			static const uint64_t j616s_usb4_darts[] = {
+				0x381a80000ULL, 0x389a80000ULL, 0x391a80000ULL,
+			};
+			assert(inv_total == 40U && inv_total - inv_unmed == 26U && inv_unmed == 14U);
+			for (size_t k = 0; k < sizeof(j616s_usb_darts) / sizeof(j616s_usb_darts[0]); k++) {
+				bool found = false;
+
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->pa_base != j616s_usb_darts[k])
+						continue;
+					assert(!(r->state & GL2_DMA_MMIO_S_UNMEDIATED));
+					assert(r->pd_count == 2U);
+					found = true;
+					break;
+				}
+				assert(found);
+			}
+			for (size_t k = 0; k < sizeof(j616s_usb4_darts) / sizeof(j616s_usb4_darts[0]); k++) {
+				bool found = false;
+
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->pa_base != j616s_usb4_darts[k])
+						continue;
+					assert((r->state & GL2_DMA_MMIO_S_UNMEDIATED) != 0U);
+					assert(r->reason == GL2_DMA_INV_REASON_UNMED_CONSUMER);
+					found = true;
+					break;
+				}
+				assert(found);
+			}
+		}
 		if (is_j713)
 			assert(inv_total == 41U && inv_total - inv_unmed == 28U && inv_unmed == 13U);
 		if (is_j716c) {
@@ -1224,7 +1275,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		}
 		struct exp_reg_ov *exp_reg = is_j716c ? j716c_exp : NULL;
 		size_t exp_reg_cnt = is_j716c ? (sizeof(j716c_exp) / sizeof(j716c_exp[0])) : 0U;
-		size_t exp_leaf_pd_cnt = is_j713 ? 15U : 0U;
+		size_t exp_leaf_pd_cnt = is_j713 ? 19U : 0U;
 		size_t got_leaf_pd_cnt = 0U;
 		int off = -1, depth = 0;
 

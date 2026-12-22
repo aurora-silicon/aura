@@ -262,20 +262,25 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st)
 	gl2_adt_read_u64_or_u32(hnode, "pmgr-aes-offset", &pmgr_aes_off);
 
 	u64 dis_reg_pa = 0, dis_mask = 0;
-	int inode = adt_path_offset(adt, "/arm-io/sep/iop-sep-nub/InvalidateHmac");
-	if (inode >= 0) {
-		u64 rb[2] = { 0, 0 };
-		u64 off = 0, mask = 0;
-		u32 rblen = 0;
-		const void *rbp = adt_getprop(adt, inode, "reg-block", &rblen);
+	int sep_nub = adt_path_offset(adt, "/arm-io/sep/iop-sep-nub");
+	if (sep_nub >= 0) {
+		int child = sep_nub;
 
-		if (rbp && rblen >= 16) {
+		ADT_FOREACH_CHILD(adt, child) {
+			u64 rb[2] = { 0, 0 };
+			u64 off = 0, mask = 0;
+			u32 rblen = 0;
+			const void *rbp = adt_getprop(adt, child, "reg-block", &rblen);
+
+			if (!rbp || rblen < 16)
+				continue;
 			memcpy(rb, rbp, sizeof(rb));
-			if (gl2_adt_read_u64_or_u32(inode, "sio-hmac1-offset", &off) &&
-			    gl2_adt_read_u64_or_u32(inode, "sio-hmac1-disable-mask", &mask) &&
+			if (gl2_adt_read_u64_or_u32(child, "sio-hmac1-offset", &off) &&
+			    gl2_adt_read_u64_or_u32(child, "sio-hmac1-disable-mask", &mask) &&
 			    rb[0] && off < rb[1] && mask) {
 				dis_reg_pa = rb[0] + off;
 				dis_mask = mask;
+				break;
 			}
 		}
 	}
@@ -1501,6 +1506,88 @@ void gl2_ptmon_note_usb_retained(bool usb_stopped)
  * restore its prior target mode via pmgr_restore_modes(). Never transition
  * firmware-owned, consumer-switched or inherited-on domains.
  */
+static int gl2_pt_loader_collect_pd(const void *fdt, const char *node_name,
+				    uint64_t pa, int ps, bool is_ancestor,
+				    unsigned int depth, u64 *ps_addrs,
+				    const char **ps_names, bool *ps_inherited,
+				    bool *ps_needs_on, u32 *n_pds)
+{
+	if (ps < 0 || depth > 16U) {
+		printf("GL2-PTMon: DART %s (0x%lx) unsupported power-domain; marking unmediated\n",
+		       node_name, (unsigned long)pa);
+		return -1;
+	}
+	if (is_ancestor && fdt_getprop(fdt, ps, "apple,always-on", NULL))
+		return 0;
+
+	int clen = 0;
+	const fdt32_t *cells = fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
+
+	if ((cells && (clen != 4 || fdt32_ld(cells) != 0U)) ||
+	    !gl2_dt_is_pmgr_pwrstate(fdt, ps)) {
+		printf("GL2-PTMon: DART %s (0x%lx) unsupported power-domain; marking unmediated\n",
+		       node_name, (unsigned long)pa);
+		return -1;
+	}
+
+	const char *pname = fdt_get_name(fdt, ps, NULL);
+
+	if (!pname)
+		pname = "<unnamed>";
+
+	bool inherited = false;
+
+	if (gl2_dt_pmgr_domain_is_protected(fdt, ps, &inherited)) {
+		printf("GL2-PTMon: DART %s (0x%lx) power-domain %s (or ancestor) is firmware/consumer-owned; marking unmediated\n",
+		       node_name, (unsigned long)pa, pname);
+		return -1;
+	}
+
+	uint64_t ps_pa = 0ULL;
+
+	if (!gl2_dt_read_pmgr_psreg(fdt, ps, &ps_pa)) {
+		printf("GL2-PTMon: DART %s (0x%lx) invalid power-domain %s reg; marking unmediated\n",
+		       node_name, (unsigned long)pa, pname);
+		return -1;
+	}
+
+	/* Collect non-always-on ancestors before children so parents enable first. */
+	int plen = 0;
+	const fdt32_t *ppd = fdt_getprop(fdt, ps, "power-domains", &plen);
+
+	if (ppd) {
+		if (plen <= 0 || (plen % 4) != 0)
+			return -1;
+		int pnwords = plen / 4;
+
+		for (int i = 0; i < pnwords; i++) {
+			int par = fdt_node_offset_by_phandle(fdt, fdt32_ld(&ppd[i]));
+
+			if (gl2_pt_loader_collect_pd(fdt, node_name, pa, par,
+						     true, depth + 1U, ps_addrs,
+						     ps_names, ps_inherited,
+						     ps_needs_on, n_pds) != 0)
+				return -1;
+		}
+	}
+
+	for (u32 k = 0; k < *n_pds; k++) {
+		if (ps_addrs[k] == ps_pa)
+			return 0;
+	}
+	if (*n_pds >= GL2_PT_PROBE_MAX_PDS) {
+		printf("GL2-PTMon: DART %s (0x%lx) has >%u power-domains; marking unmediated\n",
+		       node_name, (unsigned long)pa, GL2_PT_PROBE_MAX_PDS);
+		return -1;
+	}
+	ps_addrs[*n_pds] = ps_pa;
+	ps_names[*n_pds] = pname;
+	ps_inherited[*n_pds] = inherited;
+	ps_needs_on[*n_pds] = false;
+	(*n_pds)++;
+	return 0;
+}
+
 static enum gl2_pt_dart_probe_result
 gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			 uint64_t size, uint32_t dart_flags,
@@ -1535,41 +1622,13 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		int nwords = len / 4;
 
 		for (int i = 0; i < nwords; i++) {
-			if (n_pds >= GL2_PT_PROBE_MAX_PDS) {
-				printf("GL2-PTMon: DART %s (0x%lx) has >%u power-domains; marking unmediated\n",
-				       node_name, (unsigned long)pa, GL2_PT_PROBE_MAX_PDS);
-				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
-			}
 			int ps = fdt_node_offset_by_phandle(fdt, fdt32_ld(&pd[i]));
-			int clen = 0;
-			const fdt32_t *cells = (ps < 0) ? NULL :
-					       fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
-			if (ps < 0 || (cells && (clen != 4 || fdt32_ld(cells) != 0U)) ||
-			    !gl2_dt_is_pmgr_pwrstate(fdt, ps)) {
-				printf("GL2-PTMon: DART %s (0x%lx) unsupported power-domain; marking unmediated\n",
-				       node_name, (unsigned long)pa);
-				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
-			}
-			const char *pname = fdt_get_name(fdt, ps, NULL);
 
-			if (!pname)
-				pname = "<unnamed>";
-			if (gl2_dt_pmgr_domain_is_protected(fdt, ps, &ps_inherited[n_pds])) {
-				printf("GL2-PTMon: DART %s (0x%lx) power-domain %s (or ancestor) is firmware/consumer-owned; marking unmediated\n",
-				       node_name, (unsigned long)pa, pname);
+			if (gl2_pt_loader_collect_pd(fdt, node_name, pa, ps,
+						     false, 0U, ps_addrs,
+						     ps_names, ps_inherited,
+						     ps_needs_on, &n_pds) != 0)
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
-			}
-			uint64_t ps_pa = 0ULL;
-
-			if (!gl2_dt_read_pmgr_psreg(fdt, ps, &ps_pa)) {
-				printf("GL2-PTMon: DART %s (0x%lx) invalid power-domain %s reg; marking unmediated\n",
-				       node_name, (unsigned long)pa, pname);
-				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
-			}
-			ps_addrs[n_pds] = ps_pa;
-			ps_names[n_pds] = pname;
-			ps_needs_on[n_pds] = false;
-			n_pds++;
 		}
 	}
 
