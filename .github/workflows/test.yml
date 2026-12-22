@@ -57,13 +57,13 @@ jobs:
         if: matrix.compiler == 'gcc'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu device-tree-compiler
 
       - name: Install Clang
         if: matrix.compiler == 'llvm'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm lld
+          sudo apt-get install -y clang llvm lld device-tree-compiler
 
       - name: Test PMP boot data fixups
         run: sh tests/run-pmp-boot-data.sh
