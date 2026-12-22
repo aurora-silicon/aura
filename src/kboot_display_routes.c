@@ -181,14 +181,17 @@ ROUTES_TEXT int dcp_typec_facts_from_adt(const char *adt_engine, struct dcp_type
 static ROUTES_TEXT int dt_node_at(void *dt, const u64 *addr, u32 n, const char *need)
 {
     for (int node = fdt_next_node(dt, -1, NULL); node >= 0; node = fdt_next_node(dt, node, NULL)) {
-        int len, parent = fdt_parent_offset(dt, node);
+        int len;
         const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-        if (!reg || len < 8 || parent < 0 || fdt_address_cells(dt, parent) != 2 ||
-            (need && !fdt_getprop(dt, node, need, NULL)))
+        bool match = false;
+        for (u32 i = 0; reg && len >= 8 && i < n; i++)
+            match |= fdt64_ld(&reg[0]) == addr[i];
+        if (!match || (need && !fdt_getprop(dt, node, need, NULL)))
             continue;
-        for (u32 i = 0; i < n; i++)
-            if (fdt64_ld(&reg[0]) == addr[i])
-                return node;
+        /* Last: finding a parent scans the tree from its start, too slow to do for every node */
+        int parent = fdt_parent_offset(dt, node);
+        if (parent >= 0 && fdt_address_cells(dt, parent) == 2)
+            return node;
     }
     return -1;
 }
