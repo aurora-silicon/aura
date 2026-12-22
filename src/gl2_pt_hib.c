@@ -335,8 +335,9 @@ static __attribute__((noinline)) void hib_dma_fixed_io(struct hib_snap_stream *s
 	(void)hib_snap_io(s, hs, sizeof(*hs));
 }
 
-static inline bool hib_hw_sha256_avail(void)
+static inline bool hib_hw_sha256_avail(uint64_t *saved_cpacr_out)
 {
+	*saved_cpacr_out = 0ULL;
 #if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_FTPM_HOST_TEST) && !defined(GL2_PT_HOST)
 	uint64_t isar0, cpacr;
 
@@ -344,11 +345,26 @@ static inline bool hib_hw_sha256_avail(void)
 	if (((isar0 >> 12) & 0xFULL) < 1ULL)
 		return false;
 	asm volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
-	return (cpacr & (1ULL << 20)) != 0ULL;
+	*saved_cpacr_out = cpacr;
+	if (!(cpacr & (1ULL << 20))) {
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr | (1ULL << 20)));
+	}
+	return true;
 #elif defined(GL2_HIB_HOST_HW_SHA256)
 	return true;
 #else
 	return false;
+#endif
+}
+
+static inline void hib_hw_sha256_finish(uint64_t saved_cpacr)
+{
+#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_FTPM_HOST_TEST) && !defined(GL2_PT_HOST)
+	if (!(saved_cpacr & (1ULL << 20))) {
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved_cpacr));
+	}
+#else
+	(void)saved_cpacr;
 #endif
 }
 
@@ -359,7 +375,9 @@ static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state
 	const uint8_t *p = (const uint8_t *)data;
 
 #ifdef GL2_HIB_USE_HW_ASM
-	if (len >= 64U && hib_hw_sha256_avail()) {
+	uint64_t saved_cpacr = 0ULL;
+
+	if (len >= 64U && hib_hw_sha256_avail(&saved_cpacr)) {
 		if (sha->buf_len) {
 			size_t fill = 64U - sha->buf_len;
 
@@ -377,6 +395,7 @@ static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state
 				p += blocks << 6;
 			len &= 63U;
 		}
+		hib_hw_sha256_finish(saved_cpacr);
 		if (len)
 			hib_sha_update(sha, p, len);
 		return;

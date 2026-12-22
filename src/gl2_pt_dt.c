@@ -997,11 +997,16 @@ static bool gl2_dt_node_is_exempt_consumer_self(const void *fdt, int node)
 			    strcmp(c, "apple,sep") == 0 ||
 			    gl2_dt_ends_with(c, "-sep") ||
 			    strcmp(c, "apple,mtp") == 0 ||
-			    gl2_dt_ends_with(c, "-mtp"))
+			    gl2_dt_ends_with(c, "-mtp") ||
+			    gl2_dt_ends_with(c, "-usb4-nhi") ||
+			    gl2_dt_ends_with(c, "-usb4-acio"))
 				return true;
 			pos += (int)strlen(c) + 1;
 		}
 	}
+
+	if (fdt_getprop(fdt, node, "thunderbolt-switch", NULL))
+		return true;
 
 	const char *handoff = fdt_getprop(fdt, node, "apple,rtkit-handoff", NULL);
 
@@ -1518,6 +1523,56 @@ uint32_t gl2_dt_usb_fabric_psregs(const void *fdt, int node,
 	return count;
 }
 
+static int gl2_dt_append_dart_pd_psreg(struct gl2_pt_state *pt, const void *fdt,
+				       int ps, uint16_t pd_start,
+				       uint8_t *pd_count, bool is_ancestor,
+				       unsigned int depth)
+{
+	if (ps < 0 || depth > 16U)
+		return -1;
+	if (is_ancestor && fdt_getprop(fdt, ps, "apple,always-on", NULL))
+		return 0;
+
+	int clen = 0;
+	const fdt32_t *cells = fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
+	uint64_t ps_pa = 0ULL;
+
+	if ((cells && (clen != 4 || fdt32_to_cpu(*cells) != 0U)) ||
+	    !gl2_dt_is_pmgr_pwrstate(fdt, ps) ||
+	    !gl2_dt_read_pmgr_psreg(fdt, ps, &ps_pa))
+		return -1;
+
+	/* Record non-always-on parent domains before their children. */
+	int plen = 0;
+	const fdt32_t *ppd = fdt_getprop(fdt, ps, "power-domains", &plen);
+
+	if (ppd) {
+		if (plen <= 0 || (plen % 4) != 0)
+			return -1;
+		int pnwords = plen / 4;
+
+		for (int i = 0; i < pnwords; i++) {
+			int par = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(ppd[i]));
+
+			if (gl2_dt_append_dart_pd_psreg(pt, fdt, par, pd_start,
+							pd_count, true,
+							depth + 1U) != 0)
+				return -1;
+		}
+	}
+
+	for (uint32_t k = 0; k < *pd_count; k++) {
+		if (pt->dma.pd_psregs[(uint32_t)pd_start + k] == ps_pa)
+			return 0;
+	}
+	if (pt->dma.pd_psreg_count >= GL2_PT_MAX_DMA_PD_REGS ||
+	    *pd_count == UINT8_MAX)
+		return -1;
+	pt->dma.pd_psregs[pt->dma.pd_psreg_count++] = ps_pa;
+	(*pd_count)++;
+	return 0;
+}
+
 static int gl2_dt_record_dart_pd_psregs(struct gl2_pt_state *pt, const void *fdt,
 					int node, uint32_t mmio_idx)
 {
@@ -1555,20 +1610,10 @@ static int gl2_dt_record_dart_pd_psregs(struct gl2_pt_state *pt, const void *fdt
 
 	for (int i = 0; i < nwords; i++) {
 		int ps = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(pd[i]));
-		int clen = 0;
-		const fdt32_t *cells = (ps < 0) ? NULL :
-				       fdt_getprop(fdt, ps, "#power-domain-cells", &clen);
-		uint64_t ps_pa = 0ULL;
 
-		if (ps < 0 || (cells && (clen != 4 || fdt32_to_cpu(*cells) != 0U)) ||
-		    !gl2_dt_is_pmgr_pwrstate(fdt, ps) ||
-		    !gl2_dt_read_pmgr_psreg(fdt, ps, &ps_pa))
+		if (gl2_dt_append_dart_pd_psreg(pt, fdt, ps, r->pd_start,
+						&r->pd_count, false, 0U) != 0)
 			return -1;
-		if (pt->dma.pd_psreg_count >= GL2_PT_MAX_DMA_PD_REGS ||
-		    r->pd_count == UINT8_MAX)
-			return -1;
-		pt->dma.pd_psregs[pt->dma.pd_psreg_count++] = ps_pa;
-		r->pd_count++;
 	}
 	return 0;
 }
@@ -2034,6 +2079,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 		if (kind == GL2_PT_DMA_MMIO_KIND_DART && !unmediated && !ro_only) {
 			uint32_t ph = fdt_get_phandle(fdt, node);
+			int dart_par = fdt_parent_offset(fdt, node);
 
 			if (probe_fn)
 				usb_node = gl2_dt_dart_usb_consumer(fdt, ph);
@@ -2044,7 +2090,9 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			    fdt_getprop(fdt, node, "apple,clock-protection", NULL)) {
 				unmediated = true;
 				reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_DT_PROP;
-			} else if (gl2_dt_dart_has_exempt_consumer(fdt, ph)) {
+			} else if ((dart_par > 0 &&
+				    gl2_dt_node_is_exempt_consumer_self(fdt, dart_par)) ||
+				   gl2_dt_dart_has_exempt_consumer(fdt, ph)) {
 				unmediated = true;
 				reason = (uint8_t)GL2_DMA_INV_REASON_UNMED_CONSUMER;
 			} else {
