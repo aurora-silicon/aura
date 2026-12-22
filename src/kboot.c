@@ -15212,7 +15212,9 @@ static int dt_setup_mtd_phram(void)
 /*
  * The second display (J873g HDMI on DCPEXT0 next to USB-C) becomes a second
  * simple-framebuffer at the root: Linux creates a device only for the first
- * simple-framebuffer child of /chosen.
+ * simple-framebuffer child of /chosen. U-Boot scans the root first and would
+ * put its console and the boot menu on the second display alone, so name the
+ * main one.
  */
 static int dt_set_fb2_t8152(void)
 {
@@ -15239,6 +15241,12 @@ static int dt_set_fb2_t8152(void)
         fdt_setprop_u32(dt, node, "stride", v->stride) ||
         fdt_setprop_string(dt, node, "format", "x8r8g8b8"))
         bail("FDT: couldn't describe %s\n", name);
+
+    char main_fb[48];
+    snprintf(main_fb, sizeof(main_fb), "/chosen/framebuffer@%lx", cur_boot_args.video.base);
+    int aliases = fdt_path_offset(dt, "/aliases");
+    if (aliases < 0 || fdt_setprop_string(dt, aliases, "video0", main_fb))
+        printf("FDT: couldn't name %s the main display\n", main_fb);
 
     printf("FDT: %s %lux%lu\n", name, v->width, v->height);
     return 0;
