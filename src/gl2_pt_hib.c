@@ -346,8 +346,8 @@ static inline bool hib_hw_sha256_avail(uint64_t *saved_cpacr_out)
 		return false;
 	asm volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
 	*saved_cpacr_out = cpacr;
-	if (!(cpacr & (1ULL << 20))) {
-		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr | (1ULL << 20)));
+	if ((cpacr & (3ULL << 20)) != (3ULL << 20)) {
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr | (3ULL << 20)));
 	}
 	return true;
 #elif defined(GL2_HIB_HOST_HW_SHA256)
@@ -360,7 +360,7 @@ static inline bool hib_hw_sha256_avail(uint64_t *saved_cpacr_out)
 static inline void hib_hw_sha256_finish(uint64_t saved_cpacr)
 {
 #if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_FTPM_HOST_TEST) && !defined(GL2_PT_HOST)
-	if (!(saved_cpacr & (1ULL << 20))) {
+	if ((saved_cpacr & (3ULL << 20)) != (3ULL << 20)) {
 		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved_cpacr));
 	}
 #else
@@ -413,6 +413,14 @@ static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state
 	}
 }
 
+static bool hib_sha_verify(struct gl2_pt_hib_sha_state *sha, const uint8_t expect[32])
+{
+	uint8_t got[32];
+
+	hib_sha_final(sha, got);
+	return hib_ct_eq(got, expect, 32U);
+}
+
 static __attribute__((noinline)) void hib_sha_page(struct gl2_pt_hib_sha_state *sha,
 						   const struct gl2_pt_state *pt,
 						   uint64_t orig_pa, uint64_t data_pa)
@@ -439,7 +447,7 @@ static bool hib_no_active_guests(const struct gl2_pt_state *pt)
 static bool hib_secondaries_powered_off(const struct gl2_pt_state *pt)
 {
 	for (uint32_t c = 1; c < GL2_PT_MAX_CPUS; c++) {
-		uint8_t st = pt->cpus[c].cpu_state;
+		uint8_t st = __atomic_load_n(&pt->cpus[c].cpu_state, __ATOMIC_ACQUIRE);
 
 		if (st != GL2_PT_CPU_NEVER_STARTED && st != GL2_PT_CPU_PARKED_SLEEP)
 			return false;
@@ -767,6 +775,17 @@ static __attribute__((noinline)) int hib_build_mon_hib_ttbr1(const struct gl2_pt
 	return GL2_PT_OK;
 }
 
+GL2_UNITY_HELPER int gl2_pt_hib_prepare_ttbr1(struct gl2_pt_state *pt)
+{
+	if (!pt || !pt->boot.mon_hib_ttbr1_pa)
+		return GL2_PT_OK;
+	int rc = hib_build_mon_hib_ttbr1(pt);
+
+	if (rc == GL2_PT_OK)
+		__atomic_store_n(&pt->hib.mon_hib_ttbr1_ready, 1U, __ATOMIC_RELEASE);
+	return rc;
+}
+
 static __attribute__((noinline)) uint16_t hib_find_mmio_idx(const struct gl2_pt_dma_state *d,
 							    uint64_t pa)
 {
@@ -1029,11 +1048,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 		}
 	}
 
-	uint8_t got_sha[32];
-
-	hib_sha_final(sha, got_sha);
 	if (pbe_idx != pbe_count || total_pages != hdr->page_count ||
-	    !hib_ct_eq(got_sha, hdr->pages_sha, 32U))
+	    !hib_sha_verify(sha, hdr->pages_sha))
 		return GL2_PT_ERR_ACCES;
 
 	/* Verify phase 1 snapshot hash and RLE + DMA header strictly read-only */
@@ -1049,8 +1065,7 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 		hib_sha_stream(sha, hib_pa_to_va(pt, pa), chunk, 64ULL);
 		rem -= chunk;
 	}
-	hib_sha_final(sha, got_sha);
-	if (!hib_ct_eq(got_sha, hdr->snap_sha, 32U))
+	if (!hib_sha_verify(sha, hdr->snap_sha))
 		return GL2_PT_ERR_ACCES;
 
 	struct hib_snap_stream sr = {
@@ -1072,9 +1087,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 	    dma_hdr[1] != GL2_PT_HIB_DMA_VERSION)
 		return GL2_PT_ERR_INVAL;
 
-	rc = hib_build_mon_hib_ttbr1(pt);
-	if (rc != GL2_PT_OK)
-		return rc;
+	if (!__atomic_load_n(&pt->hib.mon_hib_ttbr1_ready, __ATOMIC_ACQUIRE))
+		return GL2_PT_ERR_OPNOTSUPP;
 
 	/* ================= PHASE 2: ATOMIC COMMIT (NO FAILURE RETURN) ================= */
 	uint64_t mon_asid_bits = ((uint64_t)pt->boot.mon_asid & 0xFFFFULL) << 48;
@@ -1127,15 +1141,15 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 	for (uint32_t c = 0; c < GL2_PT_MAX_CPUS; c++) {
 		struct gl2_pt_cpu_state *cs = &pt->cpus[c];
 
-		cs->start_req_valid = 0U;
+		__atomic_store_n(&cs->start_req_valid, 0U, __ATOMIC_RELEASE);
 		cs->active_user_root_pa = 0ULL;
 		cs->active_s2_root_pa = 0ULL;
 		cs->in_guest_ctx = 0U;
 		cs->guest_vbar_active = 0U;
 		if (pt->setup_cpu_mask & (1U << c))
-			cs->cpu_state = GL2_PT_CPU_PARKED_SLEEP;
+			__atomic_store_n(&cs->cpu_state, GL2_PT_CPU_PARKED_SLEEP, __ATOMIC_RELEASE);
 	}
-	pt->cpus[0].cpu_state = GL2_PT_CPU_ARMED;
+	__atomic_store_n(&pt->cpus[0].cpu_state, GL2_PT_CPU_ARMED, __ATOMIC_RELEASE);
 	pt->cpus[0].host_vbar_el1 = pt->host_vbar_el1;
 	pt->cpus[0].active_user_root_pa = hs.cpu0_user_root_pa;
 	pt->cpus[0].active_user_granule = hs.cpu0_user_granule;

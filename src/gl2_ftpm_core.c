@@ -1670,7 +1670,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		OP_FULL_ACT = OP_F_VALID | OP_F_FULL | OP_F_VHE | OP_F_ACTIVE,
 		OP_VHE_ACT  = OP_F_VALID | OP_F_VHE | OP_F_ACTIVE,
 	};
-	static const uint8_t op_meta[0x56] = {
+	static const uint8_t op_meta[0x57] = {
 		[0x00] = OP_F_VALID | 5U,	/* VERSION */
 		[0x01] = OP_F_VALID | 5U,	/* GET_CAPS */
 		[0x02] = OP_F_VALID | 1U,	/* SET_LAYOUT */
@@ -1725,6 +1725,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		[0x53] = OP_FULL_ACT | 2U,	/* HIBERNATE_HASH */
 		[0x54] = OP_FULL_ACT | 2U,	/* HIBERNATE_FINALIZE */
 		[0x55] = OP_FULL_ACT | 2U,	/* HIBERNATE_RESTORE */
+		[0x56] = OP_FULL_ACT | 1U,	/* HIBERNATE_PARK */
 	};
 	struct gl2_dispatch_ret res = { GL2_PT_ERR_NOSYS, 0ULL };
 	uint64_t idx = op - GL2_PT_OP_BASE;
@@ -1872,6 +1873,18 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			gl2_ftpm_sync_dma_leaf(pt, base);
 		}
 		break;
+
+	case GL2_PT_OP_HIBERNATE_PARK: {
+		uint64_t ctx_arg = 0ULL;
+
+		res.rc = gl2_pt_hib_park(pt, cpu_id, arg0, caller_ctx, &ctx_arg);
+		gl2_pt_diag_record(diag, cpu_id, op, arg0, arg1, res.rc);
+		if (res.rc == GL2_PT_OK) {
+			res.rc = (int64_t)ctx_arg;
+			res.val = 0ULL;
+		}
+		return res;
+	}
 
 	case GL2_PT_OP_SWITCH_USER_ROOT: {
 		bool mon_sw = (caller_ctx[3] & 1ULL) != 0;

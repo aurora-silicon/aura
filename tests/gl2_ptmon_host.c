@@ -14186,6 +14186,22 @@ static void test_abort_cleanup_at_exec_and_s2_tlbi(void)
 	env_destroy(&env);
 }
 
+struct hib_park_worker_arg {
+	struct gl2_pt_state *pt;
+	uint32_t cpu_id;
+	uint64_t caller_ctx[6];
+	uint64_t ctx_arg;
+	int64_t rc;
+};
+
+static void *hib_park_worker(void *opaque)
+{
+	struct hib_park_worker_arg *a = (struct hib_park_worker_arg *)opaque;
+
+	a->rc = gl2_pt_hib_park(a->pt, a->cpu_id, 0ULL, a->caller_ctx, &a->ctx_arg);
+	return NULL;
+}
+
 static void test_gl2_hibernate_authenticated_restore(void)
 {
 	struct test_env *env = calloc(1, sizeof(*env));
@@ -14332,8 +14348,32 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	       GL2_PT_ERR_BUSY);
 	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEE);
 
-	/* Power off secondary CPU 1 (PARKED_SLEEP) */
-	env->pt.cpus[1].cpu_state = GL2_PT_CPU_PARKED_SLEEP;
+	/* Verify mon_hib_ttbr1 prepared at ADOPT and HIBERNATE_PARK rejects CPU 0 / bad flags */
+	assert(env->pt.hib.mon_hib_ttbr1_ready == 1U);
+	{
+		uint64_t dummy_ctx[6] = { 0 }, dummy_arg = 0;
+
+		assert(gl2_pt_hib_park(&env->pt, 0, 0ULL, dummy_ctx, &dummy_arg) == GL2_PT_ERR_INVAL);
+		assert(gl2_pt_hib_park(&env->pt, 1, 1ULL, dummy_ctx, &dummy_arg) == GL2_PT_ERR_INVAL);
+	}
+
+	/* Park secondary CPU 1 concurrently inside GL2 HIBERNATE_PARK */
+	struct hib_park_worker_arg hp = {
+		.pt = &env->pt,
+		.cpu_id = 1U,
+		.rc = -999,
+	};
+	pthread_t hib_thr;
+
+	assert(pthread_create(&hib_thr, NULL, hib_park_worker, &hp) == 0);
+	for (;;) {
+		uint64_t pmask = 0;
+
+		assert(gl2_pt_get_caps(&env->pt, GL2_PT_CAP_HIB_PARKED_MASK, &pmask) == GL2_PT_OK);
+		if (pmask == (1ULL << 1))
+			break;
+		sched_yield();
+	}
 
 	/* Negative 2: Wrong HMAC key -> -EACCES, destination untouched */
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, wrong_key, caller_ctx) ==
@@ -14353,7 +14393,7 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	       GL2_PT_ERR_ACCES);
 	pbes[1].src_pa = pfn_pa(copy_data0_pfn);
 
-	/* Positive: Full authenticated restore succeeds! */
+	/* Positive: Full authenticated restore succeeds while CPU 1 stays in HIBERNATE_PARK! */
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx) ==
 	       GL2_PT_OK);
 	assert(caller_ctx[0] == pfn_pa(250));
@@ -14365,6 +14405,34 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	assert(gl2_fr_type(env->frames[6108]) == GL2_PT_FRAME_MONITOR);
 	assert(gl2_fr_type(env->frames[kexec_pfn]) == GL2_PT_FRAME_KERNEL_EXEC);
 	assert(env->pt.frozen_path_count > 0U);
+
+	/* Wake CPU 1 from HIBERNATE_PARK via SET_CPU_START and verify clean re-arm */
+	{
+		uint64_t pmask = 0;
+		struct gl2_pt_cpu_start_req *sreq =
+			(struct gl2_pt_cpu_start_req *)pfn_va(env, 260);
+
+		assert(gl2_pt_get_caps(&env->pt, GL2_PT_CAP_HIB_PARKED_MASK, &pmask) == GL2_PT_OK);
+		assert(pmask == (1ULL << 1));
+		memset(sreq, 0, sizeof(*sreq));
+		sreq->kernel_root_pa = pfn_pa(l0);
+		sreq->tcr_el1 = hregs.tcr_el1 | GL2_TCR_EPD0;
+		sreq->mair_el1 = hregs.mair_el1;
+		sreq->sctlr_el1 = hregs.sctlr_el1;
+		sreq->vbar_el1 = kexec_va;
+		sreq->entry_va = kexec_va;
+		sreq->context_arg = 0xCAFEBABE12345678ULL;
+		assert(gl2_pt_set_cpu_start(&env->pt, 0, 1, pfn_pa(260), 0ULL) == GL2_PT_OK);
+		assert(pthread_join(hib_thr, NULL) == 0);
+		assert(hp.rc == GL2_PT_OK);
+		assert(hp.ctx_arg == 0xCAFEBABE12345678ULL);
+		assert(hp.caller_ctx[0] == 0ULL);
+		assert(hp.caller_ctx[2] == pfn_pa(l0));
+		assert(hp.caller_ctx[5] == kexec_va);
+		assert(env->pt.cpus[1].cpu_state == GL2_PT_CPU_REARMED);
+		assert(gl2_pt_get_caps(&env->pt, GL2_PT_CAP_HIB_PARKED_MASK, &pmask) == GL2_PT_OK);
+		assert(pmask == 0ULL);
+	}
 
 	env_destroy(env);
 	free(env);

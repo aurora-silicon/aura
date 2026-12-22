@@ -124,6 +124,7 @@
 #define GL2_PT_OP_HIBERNATE_HASH	_GL2_PT_ULL(0x0153) /* x1=hash_desc_pa, x2=count -> x1=total_pages */
 #define GL2_PT_OP_HIBERNATE_FINALIZE	_GL2_PT_ULL(0x0154) /* x1=hib_hdr_pa, x2=flags(0) */
 #define GL2_PT_OP_HIBERNATE_RESTORE	_GL2_PT_ULL(0x0155) /* x1=restore_req_pa, x2=flags(0) -> GEXIT to reenter_va */
+#define GL2_PT_OP_HIBERNATE_PARK	_GL2_PT_ULL(0x0156) /* x1=flags(0) -> park secondary on mon_hib_ttbr1 until SET_CPU_START */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -195,6 +196,7 @@
 #define GL2_PT_CAP_MAX_DMA_UAT		_GL2_PT_ULL(33) /* Maximum GPU UAT contexts (64) */
 #define GL2_PT_CAP_HW_ROOT_FLAGS	_GL2_PT_ULL(34) /* Hardware-rooted secret status flags */
 #define GL2_PT_CAP_HIB_SNAP_MAX_PAGES	_GL2_PT_ULL(35) /* Maximum snapshot pages for HIBERNATE_BEGIN */
+#define GL2_PT_CAP_HIB_PARKED_MASK	_GL2_PT_ULL(36) /* Bitmask of secondaries parked in HIBERNATE_PARK */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
