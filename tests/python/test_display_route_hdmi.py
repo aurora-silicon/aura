@@ -20,7 +20,9 @@ run the same lookup against a real machine's tree as well.
 
 import os
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -31,9 +33,10 @@ from host_compiler import host_cc
 
 
 XBAR, GPIO = 275, 665
+BLOCK = 0x10000000  # the register space of one display subsystem and its engine
 INPUTS = strs(*[f"dispext{n}" for n in range(8)], "scodec0")
 
-# PMGR model: id -> (name, virtual, first parent). Ids are the ones the J775c ADT uses.
+# PMGR model: id -> (name, virtual, first parent[, second parent]). Ids are the ones the J775c ADT uses.
 PMGR = {
     606: ("DISP_CPU_V", True, 153), 153: ("DISP0_CPU", False, 0),
     229: ("DPTX_PHY", False, 0),
@@ -44,10 +47,20 @@ for n, (gate, cpu) in enumerate(((610, 69), (611, 82), (612, 76), (613, 79))):
     PMGR[cpu] = (f"DISPEXT{n}_CPU", False, 0)
 
 
+def reg(*ranges):
+    return b"".join(struct.pack("<QQ", base, size) for base, size in ranges)
+
+
+def subsystem_reg(block):
+    """A display subsystem's windows: its own registers, then the one that holds its engine."""
+    return reg((block, 0x4000000), (block + 0x5800000, 0x800000))
+
+
 def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, twin=None,
-          domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050"):
+          domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050", windows=True):
     arm_io = []
-    disp0 = {"compatible": strs("disp0,t605x")}
+    disp0 = {"compatible": strs("disp0,t605x"), "device_type": strs("display-subsystem"),
+             "reg": subsystem_reg(BLOCK), "iommu-parent": u32(724 + 13)}
     if external:
         disp0["external"] = u32(1)
     arm_io.append({"name": "disp0", "props": disp0})
@@ -69,14 +82,19 @@ def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, 
     # A PHY without a converter (a Type-C one) is not the HDMI output
     arm_io.append({"name": "atc0-dpphy", "props": {
         "dp-switch-parent": u32(XBAR), "dp-switch-dfp-endpoint": u32(0)}})
+    arm_io.append({"name": "dart-disp0", "props": {"AAPL,phandle": u32(724 + 12)},
+                   "children": [{"name": "mapper-disp0",
+                                 "props": {"AAPL,phandle": u32(724 + 13)}}]})
     engines = [("dcp", dcp_ep, 606, 724, None, 0)] + [
-        (f"dcpext{n}", n, 610 + n, 737 + 15 * n, f"dispext{n}", domains[n])
+        (f"dcpext{n}", n, 610 + n, 750 + 15 * n, f"dispext{n}", domains[n])
         for n in range(first, 4)]
     if twin is not None:
         engines.append(("dcpext9", twin, 611, 900, None, 0))
-    for name, ep, gate, ph, disp, domain in engines:
+    for i, (name, ep, gate, ph, disp, domain) in enumerate(engines):
+        block = BLOCK * (i + 1)
         arm_io.append({"name": name, "props": {
             "AAPL,phandle": u32(ph), "device_type": strs("dcp"),
+            "reg": reg((block + 0x5c00000, 0x6c000), (block + 0x5850000, 0x4000)),
             "compatible": strs("iop,ascwrap-v6"), "dp-switch-parent": u32(XBAR),
             "dp-switch-ufp-endpoint": u32(ep), "dp-switch-ufp-port": u32(0),
             "dp-switch-ufp-domain": u32(domain), "power-gates": u32(gate), "clock-gates": u32(gate),
@@ -88,7 +106,10 @@ def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, 
                                     {"name": f"mapper-{name}-exclave",
                                      "props": {"AAPL,phandle": u32(ph + 4)}}]})
         if disp:
-            dprops = {"AAPL,phandle": u32(ph + 10), "external": u32(2)}
+            dprops = {"AAPL,phandle": u32(ph + 10), "external": u32(2),
+                      "device_type": strs("ext-display-subsystem")}
+            if windows:
+                dprops["reg"] = subsystem_reg(block)
             if disp_dart:
                 dprops["iommu-parent"] = u32(ph + 13, ph + 14)
             arm_io.append({"name": disp, "props": dprops})
@@ -96,7 +117,8 @@ def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, 
                            "children": [{"name": f"mapper-{disp}",
                                          "props": {"AAPL,phandle": u32(ph + 13)}}]})
     return {"name": "device-tree", "props": {"compatible": strs("J775cAP", "AppleARM")},
-            "children": [{"name": "arm-io", "children": arm_io}]}
+            "children": [{"name": "arm-io", "children": arm_io, "props": {
+                "#address-cells": u32(2), "#size-cells": u32(2)}}]}
 
 
 HARNESS = r'''
@@ -116,7 +138,7 @@ u32 adt_get_size(void)
     return adt_size;
 }
 
-struct dev { unsigned id; const char *name; int virt; unsigned parent; };
+struct dev { unsigned id; const char *name; int virt; unsigned parent[2]; };
 static const struct dev devs[] = { PMGR_DEVS };
 static const char *on[] = { POWERED NULL };
 
@@ -130,7 +152,8 @@ static void fill(unsigned die, unsigned id, struct pmgr_gate *g)
             g->found = true;
             g->virt = devs[i].virt;
             g->name = devs[i].name;
-            g->parent[0] = devs[i].parent;
+            g->parent[0] = devs[i].parent[0];
+            g->parent[1] = devs[i].parent[1];
         }
 }
 
@@ -156,8 +179,11 @@ int pmgr_device_gate(u8 die, u16 id, struct pmgr_gate *g)
 /* The PHYs dptx_phy_init() drives, by compatible, and nothing else of it */
 bool dptx_phy_drives(int node)
 {
-    return adt_is_compatible(adt, node, "dptx-phy,t6050") ||
-           adt_is_compatible(adt, node, "dptx-phy,t602x");
+    static const char *const phys[] = { DPTX_PHYS };
+    for (size_t i = 0; i < sizeof(phys) / sizeof(phys[0]); i++)
+        if (adt_is_compatible(adt, node, phys[i]))
+            return true;
+    return false;
 }
 
 int pmgr_power_is_on(int die, const char *name)
@@ -189,6 +215,15 @@ int main(int argc, char **argv)
 '''
 
 
+def driven_phys():
+    """The compatibles dptx_phy_type() accepts, from its source."""
+    source = (ROOT / "src/dcp/dptx_phy.c").read_text()
+    body = source.split("static int dptx_phy_type(", 1)[1].split("\n}\n", 1)[0]
+    phys = re.findall(r'adt_is_compatible\(adt, node, "([^"]+)"\)', body)
+    assert "dptx-phy,t8112" in phys and "dptx-phy,t6050" in phys, phys
+    return phys
+
+
 def build(tmp_path, pmgr, powered):
     src = tmp_path / "src"
     src.mkdir(exist_ok=True)
@@ -201,10 +236,12 @@ def build(tmp_path, pmgr, powered):
     shim.mkdir(exist_ok=True)
     (shim / "string.h").write_text("#include_next <string.h>\n")
     (shim / "utils.h").write_text("#include <stdio.h>\n")
-    devs = ",".join('{%d,"%s",%d,%d}' % (i, name, virt, parent)
-                    for i, (name, virt, parent) in pmgr.items())
+    devs = ",".join('{%d,"%s",%d,{%s}}' % (i, name, virt, ",".join(map(str, parents)))
+                    for i, (name, virt, *parents) in pmgr.items())
     on = "".join('"%s",' % p for p in powered)
-    program = HARNESS.replace("PMGR_DEVS", devs).replace("POWERED", on)
+    phys = ",".join('"%s"' % p for p in driven_phys())
+    program = (HARNESS.replace("PMGR_DEVS", devs).replace("POWERED", on)
+               .replace("DPTX_PHYS", phys))
     (src / "main.c").write_text(program)
     lib = adt_library(tmp_path)
     exe = tmp_path / "route"
@@ -242,6 +279,29 @@ def test_the_lowest_engine_the_crossbar_routes_to_the_phy(tmp_path):
     # crossbar input 0, plus the PHY's source-select-offset of 1
     assert r["source"] == "1"
     assert r["die"] == "0"
+
+
+def test_the_internal_engine_on_the_lowest_input(tmp_path):
+    """The T8112 mini's port: the internal DCP is on input 0, which the crossbar names dispext0."""
+    out, r = route(tmp_path, model(dcp_ep=0, first=1, phy_compat="dptx-phy,t8112"))
+    assert r["result"] == "0", out
+    assert r["dcp"] == "/arm-io/dcp" and r["dcp_dart"] == "/arm-io/dart-dcp", out
+    assert r["disp_dart"] == "/arm-io/dart-disp0", out
+    assert r["pmgr"] == "DISP0_CPU" and r["alias"] == "dcp", out
+
+
+def test_the_processor_is_not_the_first_parent(tmp_path):
+    """The M2 Pro mini's macOS 13.2 ADT: the front end first, then the engine's processor."""
+    pmgr = {**PMGR, 610: ("DISPEXT0_CPU0-V", True, 72, 69), 72: ("DISPEXT0_FE", False, 0),
+            69: ("DISPEXT0_CPU0", False, 0)}
+    out, r = route(tmp_path, model(), pmgr=pmgr)
+    assert r["result"] == "0", out
+    assert r["pmgr"] == "DISPEXT0_CPU0", out
+
+
+def test_engine_in_no_display_subsystem(tmp_path):
+    out, r = route(tmp_path, model(windows=False))
+    assert r["result"] == "-2", out
 
 
 def test_engines_left_off(tmp_path):
