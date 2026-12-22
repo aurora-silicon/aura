@@ -34,7 +34,10 @@ typedef long s64;
 #define BIT(n) (1UL << (n))
 #define DART_IS_ERR(val) ((val) & DART_PTR_ERR)
 typedef struct dart_dev dart_dev_t;
-struct params { void (*tlb_invalidate)(dart_dev_t *); };
+struct params {
+    void (*tlb_invalidate)(dart_dev_t *);
+    void (*tlb_invalidate_range)(dart_dev_t *, uintptr_t, size_t);
+};
 struct dart_dev { bool failed, locked, legacy_mutable; int id; const struct params *params; };
 static dart_dev_t disp, domain;
 static struct { dart_dev_t *dart_disp, *dart_dcp; } device;
@@ -78,6 +81,7 @@ static void reset(void)
     uncertain_map = false;
 }
 '''
+    harness += function(dart, "static void dart_tlb_invalidate_range(")
     harness += function(dart, "bool dart_unmap_checked(")
     harness += function(source, "static bool display_unmap_fb(")
     harness += function(source, "static uintptr_t display_map_fb(")

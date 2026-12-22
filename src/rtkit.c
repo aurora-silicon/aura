@@ -324,7 +324,8 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
         return true;
     } else if (rtk->dart) {
         dva &= ~rtk->dva_base;
-        if (!dart_unmap_checked(rtk->dart, dva & rtkit_iova_mask(rtk), sz))
+        /* The address as rtkit_map() mapped it: a flush needs all of it. */
+        if (!dart_unmap_checked(rtk->dart, dva, sz))
             return false;
         iova_free(rtk->dart_iovad, dva, sz);
         return true;
