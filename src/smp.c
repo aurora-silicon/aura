@@ -1646,6 +1646,8 @@ int smp_wait_timed(int cpu, u64 *retval, u32 timeout_ms)
         }
     }
 
+    /* Read the result after seeing the call complete, not before. */
+    sysop("dmb sy");
     *retval = target->retval;
     return 0;
 }
