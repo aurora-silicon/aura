@@ -224,7 +224,7 @@ def driven_phys():
     return phys
 
 
-def build(tmp_path, pmgr, powered):
+def build(tmp_path, pmgr, powered, harness=HARNESS):
     src = tmp_path / "src"
     src.mkdir(exist_ok=True)
     for f in ("adt.h", "types.h", "pmgr.h", "display_route.c", "display_route.h",
@@ -240,7 +240,7 @@ def build(tmp_path, pmgr, powered):
                     for i, (name, virt, *parents) in pmgr.items())
     on = "".join('"%s",' % p for p in powered)
     phys = ",".join('"%s"' % p for p in driven_phys())
-    program = (HARNESS.replace("PMGR_DEVS", devs).replace("POWERED", on)
+    program = (harness.replace("PMGR_DEVS", devs).replace("POWERED", on)
                .replace("DPTX_PHYS", phys))
     (src / "main.c").write_text(program)
     lib = adt_library(tmp_path)
@@ -263,6 +263,90 @@ def route(tmp_path, tree, powered=ALL_ON, pmgr=PMGR, raw=None):
     lines = dict(kv.split("=", 1) for line in out.splitlines() for kv in line.split(" ")
                  if "=" in kv and not line.startswith("display:"))
     return out, lines
+
+
+SETUP = r'''
+    chip_id = strtoul(argv[2], NULL, 0);
+    const display_config_t *c = display_get_config();
+    if (c)
+        printf("dcp=%s dcp_dart=%s disp_dart=%s phy=%s gpio=%s pmgr=%s alias=%s source=%u die=%u "
+               "ports=%u\n",
+               c->dcp, c->dcp_dart, c->disp_dart, c->dptx_phy, c->dp2hdmi_gpio, c->pmgr_dev,
+               c->dcp_alias, c->dcp_index, c->die, c->num_dptxports);
+    return 0;
+}
+'''
+
+
+def setup_harness():
+    """HARNESS, but it prints display_get_config(): display.c's own choice, with its own tables."""
+    display = (ROOT / "src/display.c").read_text()
+    chips = re.findall(r"^#define T\d{4}\s+0x[0-9a-f]+$", (ROOT / "src/soc.h").read_text(), re.M)
+    config = re.search(r"^typedef struct \{[^}]*\} display_config_t;$",
+                       (ROOT / "src/dcp.h").read_text(), re.M)[0]
+    chosen = re.findall(r"^static const display_config_t \*\w+ = [^;]+;$", display, re.M)
+    for name in ("static const display_config_t *display_hdmi_route_config(void)",
+                 "const display_config_t *display_get_config(void)"):
+        chosen.append(re.search("^" + re.escape(name) + r"\n\{.*?^\}$", display, re.M | re.S)[0])
+    tables = [re.search(rf"^static const display_config_t {name} = \{{.*?^\}};$", display,
+                        re.M | re.S)[0]
+              for name in sorted(set(re.findall(r"&(display_config_\w+)", "\n".join(chosen))))]
+    head = HARNESS.split("    struct display_route r;\n")[0]
+    parts = [*chips, config, "static u32 chip_id;", "static bool has_dcp;", *tables, *chosen]
+    return head.replace("int main(", "\n".join(parts) + "\n\nint main(") + SETUP
+
+
+@pytest.fixture(scope="module")
+def setup(tmp_path_factory):
+    """The display setup of a tree on a chip, as display_get_config() gives it; {} for none."""
+    tmp = tmp_path_factory.mktemp("setup")
+    exe = build(tmp, PMGR, ALL_ON, setup_harness())
+
+    def run(tree, chip):
+        (tmp / "adt.bin").write_bytes(adt_blob(tree))
+        out = subprocess.run([str(exe), str(tmp / "adt.bin"), hex(chip)], check=True,
+                             capture_output=True, text=True).stdout
+        return dict(kv.split("=", 1) for line in out.splitlines() for kv in line.split(" ")
+                    if "=" in kv and not line.startswith("display:"))
+    return run
+
+
+def m2_ultra():
+    """A Mac Pro or M2 Ultra Mac Studio: only external engines, no disp0 and no dcp."""
+    tree = model(first=4)
+    arm_io = tree["children"][0]["children"]
+    arm_io[:] = [n for n in arm_io if n["name"] not in ("disp0", "dcp")]
+    arm_io.append({"name": "dcpext4", "props": {"device_type": strs("dcp")}})
+    return tree
+
+
+def test_the_m2_ultra_gets_the_port_of_die_1(setup):
+    """The route cannot tell that these two have no panel, so display.c goes by the chip."""
+    assert setup(m2_ultra(), 0x6022) == {
+        "dcp": "/arm-io/dcpext4", "dcp_dart": "/arm-io/dart-dcpext4",
+        "disp_dart": "/arm-io/dart-dispext4", "phy": "/arm-io/lpdptx-phy1",
+        "gpio": "/arm-io/dp2hdmi-gpio1", "pmgr": "DISPEXT0_CPU0", "alias": "dcpext4",
+        "source": "1", "die": "1", "ports": "2"}
+
+
+def test_a_desktop_without_an_internal_engine_gets_no_setup(setup):
+    """The same tree on another chip, as the M3 Ultra Mac Studio (J575d) has it."""
+    assert setup(m2_ultra(), 0x6032) == {}
+
+
+def test_a_routed_desktop_gets_what_the_route_says(setup):
+    assert setup(model(), 0x6021) == {
+        "dcp": "/arm-io/dcpext0", "dcp_dart": "/arm-io/dart-dcpext0",
+        "disp_dart": "/arm-io/dart-dispext0", "phy": "/arm-io/lpdptx-phy0",
+        "gpio": "/arm-io/dp2hdmi-gpio0", "pmgr": "DISPEXT0_CPU", "alias": "dcpext0",
+        "source": "1", "die": "0", "ports": "2"}
+
+
+def test_a_laptop_gets_the_internal_engine(setup):
+    assert setup(model(external=False), 0x6021) == {
+        "dcp": "/arm-io/dcp", "dcp_dart": "/arm-io/dart-dcp", "disp_dart": "/arm-io/dart-disp0",
+        "phy": "", "gpio": "", "pmgr": "DISP0_CPU0", "alias": "dcp",
+        "source": "0", "die": "0", "ports": "0"}
 
 
 def test_the_lowest_engine_the_crossbar_routes_to_the_phy(tmp_path):
