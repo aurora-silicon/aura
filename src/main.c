@@ -362,7 +362,7 @@ void run_actions(void)
 
 /*
  * Late, on the way out: loading a payload covers the port controllers' settle time. The check
- * leaves every port controller asleep, so wake the USB hosts' ones again, as j873_usb_prep() did.
+ * leaves every port controller asleep, so wake the USB hosts' ones again, as t8152_usb_prep() did.
  */
 static void t8152_debugport_check(void)
 {
@@ -381,7 +381,7 @@ static void t8152_run_proxy(void)
     watchdog_init();
     if (smp_init() < 0)
         panic("Unsupported T8152 CPU topology\n");
-    /* Its SPMI port controllers need time in S0 before j873g_debugport_check() reads them. */
+    /* Its SPMI port controllers need time in S0 before t8152_debugport_check() reads them. */
     debugport_powerup();
     /* The DCPEXT0/DPTX_PHY power gates are PMGR2 devices; without this the
      * HDMI phy stays gated and the first register access aborts. */

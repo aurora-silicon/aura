@@ -14967,7 +14967,7 @@ undo:
  * T8142 (M5 MacBook Air) suspend-to-RAM: the kernel's sleep controller (apple,t8142-sleep)
  * brings ANS's half of the shared APCIe block back after a real sleep, and trains the radio's
  * port 0 again, through the windows of its "apple,apcie" node (pcie-shared in the DT). The
- * tables for both are iBoot's, on /arm-io/apcie and its pci-bridge0, the same ones j813_n1.c
+ * tables for both are iBoot's, on /arm-io/apcie and its pci-bridge0, the same ones pcie_t8142.c
  * applies at boot. Publish them on that node, bounded by its windows. Refusal-safe: with any
  * table absent or malformed nothing is published, and the driver refuses a real sleep with
  * ANS stopped (and one with the radio's host bound) instead of driving the block blind.
@@ -16064,7 +16064,7 @@ static int dt_reserve_t8152_dcp_segments(const char *path, u64 dram, u64 size)
 
 /*
  * The J873g (T8152) device trees come with their own loader contract (Linux
- * tools/aurora/j873/loader): the machine is brought up in j873g_run_proxy(),
+ * tools/aurora/j873/loader): the machine is brought up in t8152_run_proxy(),
  * and beyond /chosen only the CPUs, MAC addresses, the second framebuffer and
  * the memory map are filled in here.
  */
@@ -16558,7 +16558,7 @@ static void dt_add_legacy_aliases(void)
         printf("FDT: fdt_pack() after the legacy aliases failed\n");
 }
 
-/* T8152 has no clock, USB, PCIe or DAPF setup here: j873g_run_proxy() did
+/* T8152 has no clock, USB, PCIe or DAPF setup here: t8152_run_proxy() did
  * what the device tree expects, and Linux owns the rest. */
 static int kboot_boot_t8152(void *kernel)
 {
@@ -17060,9 +17060,9 @@ int kboot_prepare_dt(void *fdt)
         return -1;
 #endif
 
-    /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
+    /* T8142: train the Wi-Fi/Bluetooth link, or disable its ECAM host. */
     if (t8142_radio_prepare(dt))
-        bail("FDT: J813 N1 preparation failed\n");
+        bail("FDT: T8142 radio preparation failed\n");
 
     /* Fail-soft: one malformed or unmatched ADT table must not stop boot. */
     dt_copy_dart_tunables(NULL);

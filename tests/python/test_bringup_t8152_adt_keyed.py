@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""src/j873.c runs on what the ADT describes, not on a board id.
+"""src/bringup_t8152.c runs on what the ADT describes, not on a board id.
 
-src/j873.c is built on the host against stub headers (a sparse MMIO model and a table-driven ADT)
-and run against four ADTs: the J873g's, a sibling T8152 board with fewer ports and no hub, another
-chip's, and an active-high hub reset pin.
+src/bringup_t8152.c is built on the host against stub headers (a sparse MMIO model and a
+table-driven ADT) and run against four ADTs: the J873g's, a sibling T8152 board with fewer ports
+and no hub, another chip's, and an active-high hub reset pin.
 """
 
 from pathlib import Path
@@ -228,7 +228,7 @@ int tunables_apply_local(const char *path, const char *prop, u32 idx)
     return 0;
 }
 
-/* Controller i's register blocks (the j873.c table) and iBoot's cold state for them. */
+/* Controller i's register blocks (the bringup_t8152.c table) and iBoot's cold state for them. */
 static const u64 aon[] = {0x308290100, 0x308290140, 0x308290180, 0x3082901c0};
 static const u64 bank[] = {0x303a14700, 0x303a14800, 0x303a14900, 0x303a14a00};
 static const u64 gate[] = {0x308290120, 0x308290160, 0x3082901a0, 0x3082901e0};

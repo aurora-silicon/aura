@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /*
- * J873g (Mac mini M6) hardware that iBoot leaves half set up and that Linux
- * cannot finish yet (no T8152 PMGR, eUSB2 PHY or Type-C driver).
+ * T8152 (M6) hardware that iBoot leaves half set up and that Linux cannot
+ * finish yet (no T8152 PMGR, eUSB2 PHY or Type-C driver). The port positions
+ * below are those of the J873g (Mac mini M6).
  *
  * USB: usb-drd1 (back-left USB-C, HPM hpm1), usb-drd2 (VL822 hub behind
  * the front USB-C ports) and usb-drd3 (back-right USB-C, HPM hpm3) are powered
@@ -41,7 +42,7 @@ struct t8152_usb {
 /*
  * usb-drd0 (back-middle) is also the USB CDC console port if the proxy runs,
  * so it is left cold here and only brought up in host mode on Linux handoff
- * (j873_usb_prep_host0()).
+ * (t8152_usb_prep_host0()).
  */
 static const struct t8152_usb t8152_usb0 = {
     .id = 0,
@@ -142,7 +143,7 @@ static int expect(u64 addr, u32 want, u32 mask, const char *what)
     u32 val = read32(addr);
     if ((val & mask) == want)
         return 0;
-    printf("j873: USB %s: 0x%lx = 0x%x, expected 0x%x (mask 0x%x)\n", what, addr, val, want, mask);
+    printf("t8152: USB %s: 0x%lx = 0x%x, expected 0x%x (mask 0x%x)\n", what, addr, val, want, mask);
     return -1;
 }
 
@@ -150,7 +151,7 @@ static int wait32(u64 addr, u32 mask, u32 want, const char *what)
 {
     if (!poll32(addr, mask, want, POLL_US))
         return 0;
-    printf("j873: USB %s: timed out at 0x%lx = 0x%x\n", what, addr, read32(addr));
+    printf("t8152: USB %s: timed out at 0x%lx = 0x%x\n", what, addr, read32(addr));
     return -1;
 }
 
@@ -171,7 +172,7 @@ static int t8152_hpm_wake(const struct t8152_usb *u)
     free(tps);
     spmi_shutdown(spmi);
     if (ret)
-        printf("j873: %s: SSPS 0 failed\n", path);
+        printf("t8152: %s: SSPS 0 failed\n", path);
     return ret;
 }
 
@@ -185,7 +186,7 @@ static int t8152_usb_power(const struct t8152_usb *u)
      * while still requiring PSD and gate to be cold.
      */
     if ((aon != 768 && aon != 1023) || (psd & 7) != 6 || gate != 768) {
-        printf("j873: USB power state 0x%x 0x%x 0x%x is not iBoot's, not touching it\n", aon, psd,
+        printf("t8152: USB power state 0x%x 0x%x 0x%x is not iBoot's, not touching it\n", aon, psd,
                gate);
         return -1;
     }
@@ -237,7 +238,7 @@ static int t8152_usb_phy_host(const struct t8152_usb *u)
     mask32(u->phy + 0x1c, 0x40000000, 0);
     udelay(1000);
     if (!read32(u->evt + 0x20)) {
-        printf("j873: USB: no UTMI clock events, PHY did not start\n");
+        printf("t8152: USB: no UTMI clock events, PHY did not start\n");
         return -1;
     }
     mdelay(5);
@@ -260,13 +261,13 @@ static int t8152_usb_prep_one(const struct t8152_usb *u)
     int ret = 0;
 
     if (t8152_usb_is_up(u)) {
-        printf("j873: usb-drd%u already in host mode\n", u->id);
+        printf("t8152: usb-drd%u already in host mode\n", u->id);
         return 0;
     }
     if (t8152_hpm_wake(u))
         ret = -1;
     if (t8152_usb_power(u) || t8152_usb_phy_host(u)) {
-        printf("j873: usb-drd%u setup failed\n", u->id);
+        printf("t8152: usb-drd%u setup failed\n", u->id);
         return -1;
     }
     int hub = u->hub ? adt_path_offset(adt, u->hub) : -1;
@@ -274,7 +275,7 @@ static int t8152_usb_prep_one(const struct t8152_usb *u)
         struct adt_gpio_pin rst;
         int found = adt_gpio_function_pin(adt, hub, "function-usb3hub_rst", &rst);
         if (found < 0) {
-            printf("j873: usb-drd%u: hub reset pin not usable\n", u->id);
+            printf("t8152: usb-drd%u: hub reset pin not usable\n", u->id);
             return -1;
         }
         if (!found) {
@@ -286,7 +287,7 @@ static int t8152_usb_prep_one(const struct t8152_usb *u)
             mask32(rst.reg, ADT_GPIO_PIN_DATA, rst.active_high ? 0 : ADT_GPIO_PIN_DATA);
         }
     }
-    printf("j873: usb-drd%u in host mode\n", u->id);
+    printf("t8152: usb-drd%u in host mode\n", u->id);
     return ret;
 }
 
@@ -336,11 +337,11 @@ static int t8152_apcie_described(u64 *rc, u64 *phy, u64 *phyphy, u32 *lane_cfg)
         adt_get_reg(adt, path, "reg", 2, phy, &size) < 0 ||
         adt_get_reg(adt, path, "reg", 3, phyphy, &size) < 0 ||
         ADT_GETPROP(adt, node, "lane-cfg", lane_cfg) < 0) {
-        printf("j873: apcie: ADT node incomplete\n");
+        printf("t8152: apcie: ADT node incomplete\n");
         return -1;
     }
     if (*rc != 0x38c000000 || *phy != 0x38f000000 || *phyphy != 0x38f020000) {
-        printf("j873: apcie: unexpected layout\n");
+        printf("t8152: apcie: unexpected layout\n");
         return -1;
     }
     return 0;
@@ -362,22 +363,22 @@ int t8152_pcie_prep(void)
     if (t8152_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
         return -1;
     if (!(read32(rc + 0x50) & 1)) {
-        printf("j873: apcie: root complex not enabled by iBoot, not touching it\n");
+        printf("t8152: apcie: root complex not enabled by iBoot, not touching it\n");
         return -1;
     }
     if (read32(rc + 4) == lane_cfg && !(read32(phyphy + 4) & 0x20)) {
-        printf("j873: apcie: PHY already up, lane-cfg 0x%x\n", lane_cfg);
+        printf("t8152: apcie: PHY already up, lane-cfg 0x%x\n", lane_cfg);
         return 0;
     }
 
     if (tunables_apply_local("/arm-io/apcie", "apcie-phy-tunables", 2) < 0) {
-        printf("j873: apcie: PHY tunables failed\n");
+        printf("t8152: apcie: PHY tunables failed\n");
         return -1;
     }
     if (read32(phyphy + 4) & 0x20) {
         set32(phyphy + 4, 0x10);
         if (poll32(phyphy + 8, 0x10, 0x10, POLL_US)) {
-            printf("j873: apcie: AUS5 PHY did not report ready\n");
+            printf("t8152: apcie: AUS5 PHY did not report ready\n");
             return -1;
         }
         clear32(phyphy + 4, 0x20);
@@ -388,10 +389,10 @@ int t8152_pcie_prep(void)
 
     if (t8152_apcie_dart_tunables("/arm-io/dart-apcie0") < 0 ||
         t8152_apcie_dart_tunables("/arm-io/dart-apcie2") < 0) {
-        printf("j873: apcie: DART tunables failed\n");
+        printf("t8152: apcie: DART tunables failed\n");
         return -1;
     }
-    printf("j873: apcie: PHY up, lane-cfg 0x%x\n", lane_cfg);
+    printf("t8152: apcie: PHY up, lane-cfg 0x%x\n", lane_cfg);
     return 0;
 }
 
@@ -411,7 +412,7 @@ int t8152_n1_power(void)
 
     int ret = smc_adt_function_reset("/arm-io/apcie/pci-bridge0", 10);
     if (ret > 0)
-        printf("j873: N1: no SMC function-reset in the ADT\n");
+        printf("t8152: N1: no SMC function-reset in the ADT\n");
     return ret ? -1 : 0;
 }
 
@@ -446,7 +447,7 @@ int t8152_sdreader_power(void)
     int ret = smc_adt_function_write(smc, &fn, 1);
     mdelay(10);
     smc_shutdown(smc);
-    printf("j873: SD reader: %s function-sd_pwr_en %c%c%c%c enabled: %d\n", found, fn.key >> 24,
+    printf("t8152: SD reader: %s function-sd_pwr_en %c%c%c%c enabled: %d\n", found, fn.key >> 24,
            fn.key >> 16, fn.key >> 8, fn.key, ret);
     return ret ? -1 : 0;
 }

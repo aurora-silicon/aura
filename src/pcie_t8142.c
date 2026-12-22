@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /*
- * J813 (T8142, MacBook Air M5): train the PCIe link to the N1 Wi-Fi/Bluetooth
- * module on apcie port 0, so Linux can use the root port as a generic ECAM
- * host. The sequence follows macOS 25G76 AppleT8142PCIe / APCIECoreRCGen4:
- * AUS5 PHY power-up, root complex, N1 reset, port reset, refclk buffer,
- * PERST, root complex init and LTSSM.
+ * T8142 (M5): train the PCIe link to the Wi-Fi/Bluetooth module on apcie port 0
+ * (Apple's N1 on J813/J815, a BCM4388 on J704), so Linux can use the root port
+ * as a generic ECAM host. The sequence follows macOS 25G76 AppleT8142PCIe /
+ * APCIECoreRCGen4: AUS5 PHY power-up, root complex, radio reset, port reset,
+ * refclk buffer, PERST, root complex init and LTSSM.
  *
  * ADT /arm-io/apcie reg map: 0 config (ECAM),
  * 1 APCIe common (RC), 2 PHY (common block at +0x4000), 3 PHY-PHY, 4 PHY IP,
@@ -50,7 +50,7 @@ struct t8142_pcie_endpoint {
 static int t8142_pcie_reg(int *path, int idx, u64 *addr)
 {
     if (adt_get_reg(adt, path, "reg", idx, addr, NULL) < 0) {
-        printf("j813-n1: missing %s reg[%d]\n", APCIE, idx);
+        printf("pcie-t8142: missing %s reg[%d]\n", APCIE, idx);
         return -1;
     }
     return 0;
@@ -59,7 +59,7 @@ static int t8142_pcie_reg(int *path, int idx, u64 *addr)
 static int t8142_pcie_wait(u64 addr, u32 mask, u32 target, u32 timeout_us, const char *what)
 {
     if (poll32(addr, mask, target, timeout_us)) {
-        printf("j813-n1: timeout waiting for %s (0x%x)\n", what, read32(addr));
+        printf("pcie-t8142: timeout waiting for %s (0x%x)\n", what, read32(addr));
         return -1;
     }
     return 0;
@@ -68,7 +68,7 @@ static int t8142_pcie_wait(u64 addr, u32 mask, u32 target, u32 timeout_us, const
 static int t8142_pcie_tunables(const char *path, const char *prop, u64 base)
 {
     if (tunables_apply_local_addr(path, prop, base)) {
-        printf("j813-n1: applying %s failed\n", prop);
+        printf("pcie-t8142: applying %s failed\n", prop);
         return -1;
     }
     return 0;
@@ -91,11 +91,11 @@ static int t8142_pcie_perst(const char *bridge, u64 *addr)
         perst.fourcc != GPIO_FOURCC_GPIO || ADT_GETPROP(adt, gpio, "AAPL,phandle", &phandle) < 0 ||
         phandle != perst.phandle || adt_get_reg(adt, path, "reg", 0, &base, &span) ||
         span < 4 * ((u64)perst.pin + 1)) {
-        printf("j813-n1: cannot resolve %s function-perst\n", bridge);
+        printf("pcie-t8142: cannot resolve %s function-perst\n", bridge);
         return -1;
     }
     *addr = base + 4 * perst.pin;
-    printf("j813-n1: %s PERST# GPIO %u (flags 0x%x)\n", bridge, perst.pin, perst.flags);
+    printf("pcie-t8142: %s PERST# GPIO %u (flags 0x%x)\n", bridge, perst.pin, perst.flags);
     return 0;
 }
 
@@ -119,11 +119,11 @@ static int t8142_pcie_port0_endpoint(struct t8142_pcie_endpoint *ep)
         prop = "function-reg_on";
         ret = smc_adt_function_get(path, prop, &ep->reset);
         if (ret > 0)
-            printf("j813-n1: no SMC %s function-reset or /amfm function-reg_on\n", APCIE_PORT);
+            printf("pcie-t8142: no SMC %s function-reset or /amfm function-reg_on\n", APCIE_PORT);
         if (ret)
             return -1;
     }
-    printf("j813-n1: radio reset %s %s = %c%c%c%c 0x%x\n", path, prop, ep->reset.key >> 24,
+    printf("pcie-t8142: radio reset %s %s = %c%c%c%c 0x%x\n", path, prop, ep->reset.key >> 24,
            ep->reset.key >> 16, ep->reset.key >> 8, ep->reset.key, ep->reset.lo);
     return t8142_pcie_perst(APCIE_PORT, &ep->perst);
 }
@@ -200,7 +200,7 @@ static int t8142_radio_link(void)
         return -1;
 
     if (t8142_pcie_endpoint_reset(&ep)) {
-        printf("j813-n1: SMC radio reset release failed\n");
+        printf("pcie-t8142: SMC radio reset release failed\n");
         return -1;
     }
     mdelay(100);
@@ -261,7 +261,7 @@ static int t8142_radio_link(void)
     u32 linksts = read32(port + PORT_LINKSTS);
     u32 ident = read32(ecam + 0x100000);
     u16 vendor = ident & 0xffff;
-    printf("j813-n1: link up (0x%x), endpoint %04x:%04x\n", linksts, vendor, ident >> 16);
+    printf("pcie-t8142: link up (0x%x), endpoint %04x:%04x\n", linksts, vendor, ident >> 16);
     return ((linksts & BIT(0)) && vendor != 0xffff && vendor != 0x0000) ? 0 : -1;
 }
 
@@ -283,6 +283,6 @@ int t8142_radio_prepare(void *dt)
         return 0;
 
     /* An untrained link would hang Linux's first config access. */
-    printf("j813-n1: radio PCIe bring-up failed; disabling the ECAM host\n");
+    printf("pcie-t8142: radio PCIe bring-up failed; disabling the ECAM host\n");
     return fdt_setprop_string(dt, node, "status", "disabled") ? -1 : 0;
 }
