@@ -46,7 +46,32 @@
 #define FORBID	GL2_PT_INSN_RULE_FORBID
 #define REPORT	GL2_PT_INSN_RULE_REPORT
 
+#ifdef GL2_PTMON_UNITY
+/*
+ * Compact 4-byte packed rule encoding for the resident GL2 blob:
+ *   bits [17:0]  : (value >> 5) & 0x3FFFF (covers MSR/MSRR/SYS bits [22:5])
+ *   bits [23:22] : rule flags (FORBID / REPORT)
+ *   bits [31:24] : rule id (0..255)
+ * Every rule uses mask GL2_PT_INSN_SYS_MASK (0xFFFFFFE0) and base 0xD5000000.
+ */
+#define GL2_IR_PACK(rid, rflags, enc)					\
+	((((uint32_t)(enc) >> 5) & 0x3FFFFU) |				\
+	 (((uint32_t)(rflags) & 0x3U) << 22) |				\
+	 (((uint32_t)(rid) & 0xFFU) << 24))
+#undef GL2_IR_MSR
+#undef GL2_IR_MSRR
+#undef GL2_IR_SYS
+#define GL2_IR_MSR(rid, rflags, op0, op1, crn, crm, op2)		\
+	GL2_IR_PACK(rid, rflags, GL2_PT_ENC_MSR(op0, op1, crn, crm, op2))
+#define GL2_IR_MSRR(rid, rflags, op0, op1, crn, crm, op2)		\
+	GL2_IR_PACK(rid, rflags, GL2_PT_ENC_MSRR(op0, op1, crn, crm, op2))
+#define GL2_IR_SYS(rid, rflags, op1, crn, crm, op2)			\
+	GL2_IR_PACK(rid, rflags, GL2_PT_ENC_SYS(op1, crn, crm, op2))
+
+static const uint32_t gl2_pt_policy_packed[] = {
+#else
 static const struct gl2_pt_insn_rule gl2_pt_policy_table[] = {
+#endif
 	/* SPRR, GXF, and GL-banked control registers (op0=3, op1=6/4, CRn=15) */
 	GL2_IR_MSR(GL2_IR_APPLE_SPRR_CONFIG,      REPORT, 3, 6, 15,  1, 0),
 	GL2_IR_MSR(GL2_IR_APPLE_GXF_CONFIG,       FORBID, 3, 6, 15,  1, 2),
@@ -153,6 +178,46 @@ static const struct gl2_pt_insn_rule gl2_pt_policy_table[] = {
 #undef FORBID
 #undef REPORT
 
+#ifdef GL2_PTMON_UNITY
+#define GL2_PT_POLICY_COUNT	(sizeof(gl2_pt_policy_packed) / sizeof(gl2_pt_policy_packed[0]))
+
+bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
+			    size_t *fail_idx_out, struct gl2_pt_insn_hit *hit_out)
+{
+	uint32_t fmask = ((uint32_t)(flag_mask & 0x3U)) << 22;
+
+	if (!words || !fmask)
+		return false;
+
+	for (size_t i = 0; i < count; i++) {
+		uint32_t insn = words[i];
+
+		if ((insn & GL2_PT_INSN_FAST_MASK) != GL2_PT_INSN_FAST_VALUE)
+			continue;
+		uint32_t key = (insn >> 5) & 0x3FFFFU;
+
+		if ((insn & 0xFF800000U) != 0xD5000000U)
+			continue;
+
+		for (size_t r = 0; r < GL2_PT_POLICY_COUNT; r++) {
+			uint32_t p = gl2_pt_policy_packed[r];
+
+			if ((p & fmask) && (p & 0x3FFFFU) == key) {
+				if (fail_idx_out)
+					*fail_idx_out = i;
+				if (hit_out) {
+					hit_out->offset = i * 4U;
+					hit_out->insn = insn;
+					hit_out->rule_id = (uint16_t)(p >> 24);
+					hit_out->flags = (uint16_t)((p >> 22) & 0x3U);
+				}
+				return true;
+			}
+		}
+	}
+	return false;
+}
+#else
 #define GL2_PT_POLICY_COUNT	(sizeof(gl2_pt_policy_table) / sizeof(gl2_pt_policy_table[0]))
 
 static inline uint32_t gl2_pt_read_le32(const uint8_t *p)
@@ -245,6 +310,7 @@ bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_m
 	}
 	return false;
 }
+#endif
 
 int gl2_pt_scan_exec_page(uint64_t pa, const void *page_va, void *opaque)
 {
