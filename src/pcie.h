@@ -5,7 +5,7 @@
 
 #include "types.h"
 
-/* The J713 and the boards whose radio port matches it (J715, J604). */
+/* True when the ADT and DT describe the optional built-in radio topology. */
 bool pcie_radio_board_fdt(void *dt);
 int pcie_prepare_fdt(void *dt);
 int pcie_handoff_fdt(void *dt);

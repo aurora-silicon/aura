@@ -735,16 +735,9 @@ static int gpu26_publish_segments(void *dt, const struct t8122_gpu_fw *fw)
     return 0;
 }
 
-static int t8122_gpu_publish(void *dt, void *arg)
+/* The M3 MacBook Air on macOS 26.6.2 firmware (t8122_25g83.h). */
+static int t8122_gpu_publish_26(void *dt, const struct t8122_gpu_fw *fw)
 {
-    const struct t8122_gpu_fw *fw = arg;
-
-    if (gpu26_publish_regions(dt, fw) || gpu26_publish_segments(dt, fw))
-        return -1;
-
-    if (os_firmware.version == V27_2)
-        return t8122_gpu_publish_27(dt, fw);
-
     int chosen = fdt_path_offset(dt, "/chosen"), len;
     int dcp = fdt_path_offset(dt, "dcp");
     const fdt32_t *profile =
@@ -759,13 +752,11 @@ static int t8122_gpu_publish(void *dt, void *arg)
     bool board = t8122_25g83_board(dt);
     bool enable = board && os_firmware.version == V26_6_2 && intent && len == 2 &&
                   intent[0] == '1' && intent[1] == 0;
-    if (!board && !fdt_node_check_compatible(dt, 0, "apple,j615"))
-        printf("FDT: GPU: J615 25G83 is experimental: no handoff without "
+    if (!board)
+        printf("FDT: GPU: 25G83 is experimental on this Mac: no handoff without "
                "chosen." T8122_25G83_J615_OPT_IN "=1\n");
     if (os_firmware.version != V26_6_2 || !board)
         return -1;
-    if (fdt_node_check_compatible(dt, 0, "apple,j615") == 0)
-        printf("FDT: GPU: J615 25G83 handoff (EXPERIMENTAL, J613 firmware profile)\n");
     int gpu = t8122_gpu_node(dt);
     int mailbox = -1;
     if (enable) {
@@ -789,6 +780,18 @@ static int t8122_gpu_publish(void *dt, void *arg)
 
     t8122_gpu_log(fw, enable ? "enabled (" T8122_GPU_OPT_IN ")" : "left disabled");
     return 0;
+}
+
+static int t8122_gpu_publish(void *dt, void *arg)
+{
+    const struct t8122_gpu_fw *fw = arg;
+
+    if (gpu26_publish_regions(dt, fw) || gpu26_publish_segments(dt, fw))
+        return -1;
+
+    if (os_firmware.version == V27_2)
+        return t8122_gpu_publish_27(dt, fw);
+    return t8122_gpu_publish_26(dt, fw);
 }
 
 struct t8122_gpu_range {

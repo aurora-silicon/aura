@@ -377,15 +377,12 @@ static const struct dcp_soc dcp_soc_t8122 = {
     .pmgr_disp_cpu = 0x2d0710000UL,
 };
 
-/* Both Air models use the exact 25G83 DCP profile; J615 also requires its opt-in. */
-static const char *const dcp_boards_j613[] = {"apple,j613", "apple,j615", NULL};
-
+/* The exact 25G83 DCP profile. dcp6_check_dt() asks t8122_25g83_board() which Macs may use it. */
 static const struct dcp_soc dcp_soc_j613_25g83 = {
     .name = "J613-25G83",
     .chip = T8122,
     .compat = "apple,t8122",
-    .boards = dcp_boards_j613,
-    .boards_desc = "J613/J615",
+    .boards_desc = "T8122",
     .dcp_compat = "apple,t8122-dcp",
     .disp_compat = "apple,t8122-display-subsystem",
     .marker = "apple,j613-25g83-mapping-handoff",
@@ -2374,9 +2371,8 @@ static int dcp6_check_dt(void *dt, struct dcp6_dt *n)
     if ((!dcp6.fw || dcp6.fw->os_fw != V27_2) && !dcp6_board_ok(dt))
         bail("not a %s device tree\n", soc->boards_desc);
     if (soc->fw25 && !t8122_25g83_board(dt))
-        bail(
-            "J615 25G83 is experimental: no display handoff without chosen." T8122_25G83_J615_OPT_IN
-            "=1\n");
+        bail("25G83 is experimental on this Mac: no display handoff without "
+             "chosen." T8122_25G83_J615_OPT_IN "=1\n");
 
     char p1[sizeof(n->piodma)], p2[sizeof(n->piodma)];
     int dcp = dcp6_alias_path(dt, "dcp", n->dcp, sizeof(n->dcp));

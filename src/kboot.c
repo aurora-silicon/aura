@@ -9,6 +9,7 @@
 #include "asc.h"
 #include "assert.h"
 #include "boot_options.h"
+#include "bringup_t8152.h"
 #include "clk.h"
 #include "ctxr_exec.h"
 #include "dapf.h"
@@ -22,8 +23,6 @@
 #include "heapblock.h"
 #include "iodev.h"
 #include "isp.h"
-#include "j813_n1.h"
-#include "j873.h"
 #include "kboot_atc.h"
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
@@ -39,6 +38,7 @@
 #include "memory.h"
 #include "nvme.h"
 #include "pcie.h"
+#include "pcie_t8142.h"
 #include "pmgr.h"
 #include "rtkit.h"
 #include "sart.h"
@@ -6553,259 +6553,12 @@ static int dt_display_transaction(int (*apply)(unsigned int), unsigned int index
 #define T8132_DCPEXT_READY "apple,t8132-dcpext-firmware-ready"
 #define T8132_DCP_READY    "apple,t8132-dcp-firmware-ready"
 
-/* Native26 validates the inherited stream using the public locked-DART walker. */
-static const char *ext26_step = "not-started";
-static char ext26_detail[256];
-
-static void dt_ext26_step(const char *step)
-{
-    ext26_step = step;
-    ext26_detail[0] = 0;
-    printf("FDT: J613 ext26 step=%s\n", step);
-}
-
-/* This receipt is written to the original tree after commit/rollback. */
-static void dt_ext26_result(int error)
-{
-    char result[512];
-    snprintf(result, sizeof(result), "step=%s error=%d%s%s", ext26_step, error,
-             ext26_detail[0] ? " " : "", ext26_detail);
-    printf("FDT: J613 ext26 result: %s\n", result);
-    int chosen = fdt_path_offset(dt, "/chosen");
-    int ret = chosen < 0
-                  ? chosen
-                  : fdt_setprop_string(dt, chosen, "aurora,j613-25g83-dcpext-result", result);
-    if (ret)
-        printf("FDT: J613 ext26 result publication failed: %d\n", ret);
-}
-
-struct dt_ext26_pages {
-    const struct adt_segment_ranges *segments;
-    u64 seen[4];
-};
-
-static int dt_ext26_page(u64 iova, u64 physical, void *cookie)
-{
-    struct dt_ext26_pages *p = cookie;
-    for (unsigned int index = 0; index < 4; index++) {
-        const struct adt_segment_ranges *s = p->segments + index;
-        u64 bytes = ALIGN_UP((u64)s->size, SZ_16K);
-        u64 start = s->remap & ((1UL << 36) - 1);
-        if (index == 2 || iova < start || iova - start >= bytes)
-            continue;
-        if (physical != s->phys + iova - start)
-            return -1;
-        p->seen[index] += SZ_16K;
-        return 0;
-    }
-    return -1;
-}
-
-/* No power or DART writes: an unlocked inherited stream is refused. */
-static int dt_ext26_power(const struct pmgr_gate *gate, unsigned int depth)
-{
-    if (!gate->found || depth == 16)
-        return -1;
-    if (!gate->virt) {
-        if (!gate->psreg)
-            return -1;
-        u32 state = read32(gate->psreg);
-        printf("FDT: J613 ext26 power gate=%u address=%lx state=%x\n", gate->id, gate->psreg,
-               state);
-        if (((state >> 4) & 15) != 15 && !((state & BIT(28)) && (state & 15) == 15))
-            return -1;
-    }
-    for (unsigned int parent = 0; parent < 2; parent++) {
-        struct pmgr_gate ancestor;
-        u16 id = gate->parent[parent];
-        if (!id || id == gate->id)
-            continue;
-        if (pmgr_device_gate(gate->die, id, &ancestor) || dt_ext26_power(&ancestor, depth + 1))
-            return -1;
-    }
-    return 0;
-}
-
-/* Hold the inherited CPU carrier before Linux's power-domain provider probes. */
-static int dt_ext26_retain_cpu(const char *alias)
-{
-    int ext = fdt_path_offset(dt, alias), len;
-    const fdt32_t *pd = ext < 0 ? NULL : fdt_getprop(dt, ext, "power-domains", &len);
-    if (!pd || len != sizeof(*pd))
-        return -1;
-    int cpu = fdt_node_offset_by_phandle(dt, fdt32_ld(pd));
-    const char *label = cpu < 0 ? NULL : fdt_getprop(dt, cpu, "label", &len);
-    if (!label || len != sizeof("dispext_cpu") || memcmp(label, "dispext_cpu", len) ||
-        fdt_node_check_compatible(dt, cpu, "apple,t8122-pmgr-pwrstate"))
-        return -1;
-    const fdt32_t *reg = fdt_getprop(dt, cpu, "reg", &len);
-    if (!reg || len != 8 || fdt32_ld(reg) != 0x488 || fdt32_ld(reg + 1) != 4)
-        return -1;
-    if (fdt_setprop(dt, cpu, "apple,firmware-owned", NULL, 0))
-        return -1;
-    printf("FDT: J613 ext26 CPU domain retained before Linux PMGR probe; no power/reset write\n");
-    return 0;
-}
-
-static int dt_ext26_publish(const char *alias, const u32 state[4], const char *uuid)
-{
-    int node = fdt_path_offset(dt, alias);
-    const fdt32_t compat[] = {cpu_to_fdt32(26), cpu_to_fdt32(6), cpu_to_fdt32(2)};
-    if (node < 0 || fdt_setprop(dt, node, "apple,firmware-compat", compat, sizeof(compat)) ||
-        fdt_setprop(dt, node, "apple,j613-25g83-dcpext-boot-state", state, 4 * sizeof(*state)) ||
-        fdt_setprop_string(dt, node, "apple,firmware-uuid", uuid))
-        return -1;
-    node = fdt_path_offset(dt, alias);
-    return node < 0 ? -1 : fdt_setprop_u32(dt, node, "apple,j613-25g83-dcpext-handoff", 1);
-}
-
-static int dt_ext26_snapshot_inner(const char *alias)
-{
-    int panel = fdt_path_offset(dt, "dcp"), ext = fdt_path_offset(dt, alias), length;
-    dt_ext26_step("internal-mapping-handoff");
-    if (panel < 0 || !fdt_getprop(dt, panel, "apple,j613-25g83-mapping-handoff", NULL))
-        return os_firmware.version == V26_6_2 ? -1
-                                              : 0; /* The unchanged classic reservation path. */
-    dt_ext26_step("board-firmware-alias");
-    if (ext < 0 || chip_id != T8122 || os_firmware.version != V26_6_2 ||
-        fdt_node_check_compatible(dt, 0, "apple,j613") || strcmp(alias, "dcpext"))
-        return -1;
-    dt_ext26_step("ADT-external-nub");
-    int nub = adt_path_offset(adt, "/arm-io/dcpext/iop-dcpext-nub");
-    u32 bytes, loaded;
-    if (nub < 0)
-        return -1;
-    dt_ext26_step("ADT-segments-UUID-preloaded");
-    const struct adt_segment_ranges *segments = adt_getprop(adt, nub, "segment-ranges", &bytes);
-    const char *uuid = adt_getprop(adt, nub, "uuid", &loaded);
-    if (!segments || bytes != 4 * sizeof(*segments) || !uuid ||
-        loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FDD") ||
-        memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD", loaded) ||
-        ADT_GETPROP(adt, nub, "pre-loaded", &loaded) != sizeof(loaded) || loaded != 1)
-        return -1;
-    dt_ext26_step("segment-flags");
-    const u32 flags[] = {1, 0, 10, 2};
-    for (unsigned int i = 0; i < 4; i++)
-        if (segments[i].unk != flags[i])
-            return -1;
-    /* Require the complete power ancestry before reading processor MMIO. */
-    dt_ext26_step("power-ancestry");
-    struct pmgr_gate gate;
-    unsigned int gates = 0;
-    while (!pmgr_adt_gate("/arm-io/dcpext", "clock-gates", gates, &gate)) {
-        if (gates++ == 16 || dt_ext26_power(&gate, 0))
-            return -1;
-    }
-    if (!gates)
-        return -1;
-    dt_ext26_step("ADT-register-resources");
-    u64 coproc, span, iommu;
-    int path[8];
-    if (adt_path_offset_trace(adt, "/arm-io/dcpext", path) < 0 ||
-        adt_get_reg(adt, path, "reg", 0, &coproc, &span) ||
-        adt_path_offset_trace(adt, "/arm-io/dart-dcpext", path) < 0 ||
-        adt_get_reg(adt, path, "reg", 0, &iommu, &span))
-        return -1;
-    dt_ext26_step("DT-coproc-register");
-    const fdt64_t *reg = fdt_getprop(dt, ext, "reg", &length);
-    if (!reg || length < 16 || fdt64_ld(reg) != coproc)
-        return -1;
-    dt_ext26_step("DT-firmware-DART-register");
-    int provider = dt_get_iommu_node(ext, 0);
-    reg = provider < 0 ? NULL : fdt_getprop(dt, provider, "reg", &length);
-    if (!reg || length < 16 || fdt64_ld(reg) != iommu)
-        return -1;
-    dt_ext26_step("ADT-DART-window");
-    u64 window, window_size;
-    int adart = adt_path_offset(adt, "/arm-io/dart-dcpext");
-    if (adart < 0 || !adt_is_compatible(adt, adart, "dart,t8110"))
-        return -1;
-    if (ADT_GETPROP(adt, adart, "vm-base", &window) != sizeof(window) ||
-        ADT_GETPROP(adt, adart, "vm-size", &window_size) != sizeof(window_size))
-        return -1;
-    dt_ext26_step("DT-DART-window");
-    const fdt64_t *range = fdt_getprop(dt, provider, "apple,dma-range", &length);
-    if (!range || length != 16 || fdt64_ld(range) != window || fdt64_ld(range + 1) != window_size)
-        return -1;
-    dt_ext26_step("hardware-boot-state");
-    u32 state[4] = {1, read32(coproc + 0x44), read32(coproc + 0x48), read32(iommu + 0x200)};
-    printf("FDT: J613 ext26 power=%u control=%x status=%x protect=%x\n", state[0], state[1],
-           state[2], state[3]);
-    if (!(state[3] & 1))
-        return -1;
-    dt_ext26_step("ADT-DRAM");
-    int chosen = adt_path_offset(adt, "/chosen");
-    u64 dram, size;
-    if (chosen < 0 || ADT_GETPROP(adt, chosen, "dram-base", &dram) != sizeof(dram) ||
-        ADT_GETPROP(adt, chosen, "dram-size", &size) != sizeof(size))
-        return -1;
-    dt_ext26_step("locked-stream5-pages");
-    struct dt_ext26_pages maps = {.segments = segments};
-    if (dart_walk_locked_t8110(iommu, min(span, fdt64_ld(reg + 1)), 5, dram, size, dt_ext26_page,
-                               &maps))
-        return -1;
-    dt_ext26_step("segment-page-coverage");
-    for (unsigned int i = 0; i < 4; i++)
-        if (i != 2 && maps.seen[i] != ALIGN_UP((u64)segments[i].size, SZ_16K))
-            return -1;
-    /* Reserve every inherited root/leaf page, retaining the public DART view. */
-    dt_ext26_step("locked-table-collection");
-    u64 *tables = malloc(2049 * sizeof(*tables));
-    size_t count = 0;
-    int result = -1;
-    if (!tables) {
-        snprintf(ext26_detail, sizeof(ext26_detail),
-                 "substep=allocation expected-bytes=%zu actual=null", 2049 * sizeof(*tables));
-        result = -12;
-        goto done;
-    }
-    result = dart_collect_native_t8110(iommu, 5, dram, size, tables, 2049, &count, ext26_detail,
-                                       sizeof(ext26_detail));
-    if (result)
-        goto done;
-    result = -1;
-    dt_ext26_step("table-reservations");
-    for (size_t i = 0; i < count; i++) {
-        char name[64];
-        snprintf(name, sizeof(name), "dcpext26-tables@%lx", tables[i]);
-        if (dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, tables[i], SZ_16K) < 0)
-            goto done;
-    }
-    for (unsigned int i = 0; i < 4; i++)
-        state[i] = cpu_to_fdt32(state[i]);
-    dt_ext26_step("identity-state-publication");
-    result = dt_ext26_publish(alias, state, uuid);
-done:
-    free(tables);
-    return result;
-}
-
-static int dt_ext26_snapshot(const char *alias)
-{
-    int previous = exc_guard;
-    int faults = exc_count;
-    exc_guard = GUARD_MARK | GUARD_SILENT;
-    int result = dt_ext26_snapshot_inner(alias);
-    sysop("dsb sy");
-    sysop("isb");
-    exc_guard = previous;
-    if (exc_count != faults) {
-        char prior_detail[sizeof(ext26_detail)];
-        memcpy(prior_detail, ext26_detail, sizeof(prior_detail));
-        snprintf(ext26_detail, sizeof(ext26_detail), "substep=guard-fault prior=%.190s",
-                 prior_detail);
-        printf("FDT: J613 ext26 MMIO fault during %s\n", ext26_step);
-        return -1;
-    }
-    return result;
-}
-
 /*
- * Find an existing reservation for a native26 segment. Only an exact no-map
+ * Find an existing reservation for a segment of an external DCP. Only an exact no-map
  * match of a segment the internal DCP shares may be reused; any other overlap
  * is refused with -FDT_ERR_INTERNAL. No overlap returns -FDT_ERR_NOTFOUND.
  */
-static int dt_ext26_existing_reservation(u64 physical, u64 bytes, bool shared)
+static int dt_dcpext_existing_reservation(u64 physical, u64 bytes, bool shared)
 {
     int parent = fdt_path_offset(dt, "/reserved-memory"), node, found = -FDT_ERR_NOTFOUND;
     fdt_for_each_subnode(node, dt, parent)
@@ -6825,44 +6578,7 @@ static int dt_ext26_existing_reservation(u64 physical, u64 bytes, bool shared)
     return found;
 }
 
-static int dt_ext26_reserve(const char *alias)
-{
-    int nub = adt_path_offset(adt, "/arm-io/dcpext/iop-dcpext-nub");
-    u32 length;
-    const struct adt_segment_ranges *segments = adt_getprop(adt, nub, "segment-ranges", &length);
-    int owner = fdt_path_offset(dt, alias);
-    u32 phandle = fdt_get_phandle(dt, owner);
-    if (!phandle &&
-        (fdt_generate_phandle(dt, &phandle) || fdt_setprop_u32(dt, owner, "phandle", phandle)))
-        return -1;
-    const char *names[] = {"asc-firmware", "dcp_data", "os_log", "heap"};
-    for (unsigned int i = 0; i < 4; i++) {
-        u64 physical = segments[i].phys;
-        u64 bytes = ALIGN_UP((u64)segments[i].size, SZ_16K);
-        /* Only firmware text and the log buffer are shared with the internal DCP. */
-        int found = dt_ext26_existing_reservation(physical, bytes, i == 0 || i == 2);
-        if (found == -FDT_ERR_INTERNAL)
-            return -1;
-        if (found < 0) {
-            char name[64];
-            snprintf(name, sizeof(name), "ext26-%s@%lx", names[i], physical);
-            found = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, physical, bytes);
-        }
-        if (found < 0)
-            return -1;
-        u32 mem = fdt_get_phandle(dt, found);
-        if (!mem)
-            return -1;
-        if (i != 2 &&
-            dt_device_set_reserved_mem(found, names[i], phandle, segments[i].remap, bytes))
-            return -1;
-        if (i == 2 && fdt_getprop(dt, found, "iommu-addresses", NULL))
-            return -1;
-        if (dt_device_add_mem_region(alias, mem, names[i]))
-            return -1;
-    }
-    return dt_set_dcp_firmware(alias);
-}
+#include "kboot_ext26.inc"
 
 /*
  * Power of a DT node's first power domain (an apple,t8103-pmgr-pwrstate register): 1 when it is
@@ -6992,7 +6708,7 @@ static int dt_t8122_dcpext_reserve(const char *nub_path, const char *alias)
         u64 bytes = ALIGN_UP((u64)seg[i].size, SZ_16K);
         bool log = seg[i].unk == 0xa;
         int found =
-            dt_ext26_existing_reservation(seg[i].phys, bytes, !i || log /* text, __OS_LOG */);
+            dt_dcpext_existing_reservation(seg[i].phys, bytes, !i || log /* text, __OS_LOG */);
         if (found == -FDT_ERR_INTERNAL) {
             printf("FDT: '%s' segment %u at %lx overlaps another reservation\n", alias, i,
                    seg[i].phys);
@@ -7121,11 +6837,12 @@ static bool dt_j713_dcpext_powered(const char *alias)
 }
 
 /*
- * J713: iBoot starts both external DCPs and leaves them quiesced, as it does the internal one,
+ * T8132: iBoot starts both external DCPs and leaves them quiesced, as it does the internal one,
  * with their DARTs set up. Reserve their firmware memory and mark each
  * apple,t8132-dcpext node ready for the kernel to adopt the running controller. On by default
  * wherever the tree describes the controller, unless a config line was lost; the boot.bin config
- * line chosen.aurora,j713-dcpext=0 turns it off (any value other than 1 does). Only after the
+ * line chosen.aurora,t8132-dcpext=0 turns it off (any value other than 1 does), as does the
+ * option's older name, aurora,j713-dcpext, where the new one is not set. Only after the
  * internal DCP was handed over (an external DCP must never cost the panel), only for an
  * apple,t8132-dcpext node, and only for a controller iBoot left powered. Those are the hardware's
  * conditions, so the board is not checked.
@@ -7134,7 +6851,9 @@ static void dt_reserve_j713_dcpext(void)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,j713-dcpext", &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t8132-dcpext", &len);
+    if (chosen >= 0 && !opt)
+        opt = fdt_getprop(dt, chosen, "aurora,j713-dcpext", &len);
     int dcp = fdt_path_offset(dt, "dcp");
     /*
      * Without a config line the external displays are handed over, unless a line was lost (an
@@ -7156,7 +6875,7 @@ static void dt_reserve_j713_dcpext(void)
             continue;
         }
         if (!armed) {
-            printf("FDT: '%s' firmware not reserved (off by chosen.aurora,j713-dcpext, a lost "
+            printf("FDT: '%s' firmware not reserved (off by chosen.aurora,t8132-dcpext, a lost "
                    "config line, or no internal display handoff); kernel gate remains closed\n",
                    alias);
             continue;
@@ -7313,8 +7032,10 @@ static int dt_reserve_dcpext_firmware(bool enable)
             int ret = fdt_delprop(dt, dcpext_node, ready_prop);
             if (ret && ret != -FDT_ERR_NOTFOUND)
                 return ret;
-            bool native26 = is_t8122 && os_firmware.version == V26_6_2 &&
-                            !fdt_node_check_compatible(dt, 0, "apple,j613");
+            /* The kernel reads the result only after the native26 panel handoff. */
+            int panel = fdt_path_offset(dt, "dcp");
+            bool native26 = is_t8122 && panel >= 0 &&
+                            fdt_getprop(dt, panel, "apple,j613-25g83-mapping-handoff", NULL);
             if (native26)
                 dt_ext26_step("native-switch-and-internal-handoff");
             bool armed = is_t6031 ? dt_t6031_dcpext_armed(dcpext_alias)
@@ -10308,22 +10029,21 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
     if (dart < 0 || fdt_setprop_string(dt, dart, "status", "okay"))
         return -1;
     piodma = fdt_path_offset(dt, piodma_alias);
+    /* The kernel refuses a frontend device without this marker. */
     if (fdt_setprop_empty(dt, piodma, "apple,j713-inherited-mappings"))
         return -1;
     if (fdt_setprop_string(dt, piodma, "status", "okay"))
         return -1;
     printf("FDT: M4 DISP0 SID0/SID16 mappings preserved; PIODMA enabled\n");
-    int dcp = fdt_path_offset(dt, "dcp");
-    if (dcp >= 0 && fdt_getprop(dt, dcp, "apple,j713-native-scanout", NULL)) {
-        int display = fdt_path_offset(dt, "disp0");
-        if (display < 0 ||
-            (fdt_node_check_compatible(dt, display, "apple,t8132-display-diagnostics") &&
-             fdt_node_check_compatible(dt, display, "apple,t8132-display-subsystem")))
-            return -1;
+    /* Scanout follows the tree's display device, as PIODMA does. */
+    int display = fdt_path_offset(dt, "disp0");
+    if (display >= 0 &&
+        (!fdt_node_check_compatible(dt, display, "apple,t8132-display-diagnostics") ||
+         !fdt_node_check_compatible(dt, display, "apple,t8132-display-subsystem"))) {
         if (fdt_setprop_empty(dt, display, "apple,j713-inherited-mappings") ||
             fdt_setprop_string(dt, display, "status", "okay"))
             return -1;
-        printf("FDT: M4 native scanout diagnostic enabled with preserved SID0 mappings\n");
+        printf("FDT: M4 native scanout enabled with preserved SID0 mappings\n");
     }
     return 0;
 }
@@ -14967,7 +14687,7 @@ undo:
  * T8142 (M5 MacBook Air) suspend-to-RAM: the kernel's sleep controller (apple,t8142-sleep)
  * brings ANS's half of the shared APCIe block back after a real sleep, and trains the radio's
  * port 0 again, through the windows of its "apple,apcie" node (pcie-shared in the DT). The
- * tables for both are iBoot's, on /arm-io/apcie and its pci-bridge0, the same ones j813_n1.c
+ * tables for both are iBoot's, on /arm-io/apcie and its pci-bridge0, the same ones pcie_t8142.c
  * applies at boot. Publish them on that node, bounded by its windows. Refusal-safe: with any
  * table absent or malformed nothing is published, and the driver refuses a real sleep with
  * ANS stopped (and one with the radio's host bound) instead of driving the block blind.
@@ -16064,7 +15784,7 @@ static int dt_reserve_t8152_dcp_segments(const char *path, u64 dram, u64 size)
 
 /*
  * The J873g (T8152) device trees come with their own loader contract (Linux
- * tools/aurora/j873/loader): the machine is brought up in j873g_run_proxy(),
+ * tools/aurora/j873/loader): the machine is brought up in t8152_run_proxy(),
  * and beyond /chosen only the CPUs, MAC addresses, the second framebuffer and
  * the memory map are filled in here.
  */
@@ -16558,7 +16278,7 @@ static void dt_add_legacy_aliases(void)
         printf("FDT: fdt_pack() after the legacy aliases failed\n");
 }
 
-/* T8152 has no clock, USB, PCIe or DAPF setup here: j873g_run_proxy() did
+/* T8152 has no clock, USB, PCIe or DAPF setup here: t8152_run_proxy() did
  * what the device tree expects, and Linux owns the rest. */
 static int kboot_boot_t8152(void *kernel)
 {
@@ -16578,7 +16298,7 @@ static int kboot_boot_t8152(void *kernel)
     }
     if (kboot_move_to_exec_window(&kernel))
         return -1;
-    j873_usb_prep_host0();
+    t8152_usb_prep_host0();
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;
@@ -17060,9 +16780,9 @@ int kboot_prepare_dt(void *fdt)
         return -1;
 #endif
 
-    /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
-    if (j813_n1_prepare(dt))
-        bail("FDT: J813 N1 preparation failed\n");
+    /* T8142: train the Wi-Fi/Bluetooth link, or disable its ECAM host. */
+    if (t8142_radio_prepare(dt))
+        bail("FDT: T8142 radio preparation failed\n");
 
     /* Fail-soft: one malformed or unmatched ADT table must not stop boot. */
     dt_copy_dart_tunables(NULL);

@@ -44,6 +44,7 @@ typedef int smc_dev_t;
 static void *adt;
 static int adt_apcie = 1;
 static u64 adt_rc = 0x591000000;
+static int adt_get_child_count(const void *a, int node) { return -1; }
 static int adt_path_offset(const void *a, const char *path)
 {
     return adt_apcie && !strcmp(path, "/arm-io/apcie") ? 1 : -1;

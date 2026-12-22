@@ -1211,7 +1211,7 @@ static const char *pcie_ans_path(void)
 /*
  * Controllers whose storage half is cycled through PMGR gates (pcie_ans_ps())
  * and whose GP/radio bring-up and sleep tables live on dedicated paths
- * (j813_n1_prepare(), dt_set_t8142_sleep_apcie()) do not use the generic
+ * (t8142_radio_prepare(), dt_set_t8142_sleep_apcie()) do not use the generic
  * whole-block pcie_init_controller() sequence.
  */
 static bool pcie_block_skips_generic_init(const char *path)

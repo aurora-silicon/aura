@@ -184,8 +184,9 @@ int main(int argc, char **argv)
     size_t n = fread(in, 1, sizeof(in), f);
     fclose(f);
     (void)n;
-    dt = malloc(1 << 20);
-    if (fdt_open_into(in, dt, 1 << 20))
+    /* The local and chained DTBs are compared byte for byte, including unused space. */
+    dt = calloc(1, 1 << 20);
+    if (!dt || fdt_open_into(in, dt, 1 << 20))
         return 2;
     if (strcmp(argv[5], "-")) /* move the syslog buffer */
         session.buffers[1].phys = strtoull(argv[5], NULL, 0);
