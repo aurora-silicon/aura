@@ -15,6 +15,7 @@
 #include "hv_sep_j804.h"
 #include "hv_shadow_s2.h"
 #include "hv_sw_vel2.h"
+#include "hv_undef_trap.h"
 #include "hv_vgic.h"
 #include "windows_n1.h"
 #include "malloc.h"
@@ -1523,7 +1524,7 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
         case ESR_EC_HVC: {
             u32 imm = (u32)(esr & 0xffff);
             /* Aura's own absent-PMU trampoline / vendor HVCs stay in L0. */
-            if (imm == 0x4d31 || imm >= 0x4e00)
+            if (hv_undef_trap_is_ours(imm))
                 return HV_NV2_NOT_HANDLED;
             if (imm == 0 && (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC ||
                              ctx->regs[0] == HV_STANDBY_CTL_MAGIC ||

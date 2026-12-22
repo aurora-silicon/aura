@@ -24,6 +24,7 @@
 #include "hv_vdev_spi.h"
 #include "hv_input.h"
 #include "hv_scanout.h"
+#include "hv_undef_trap.h"
 #include "hv_vgic.h"
 #include "mtp_handoff.h"
 #include "smp.h"
@@ -334,14 +335,6 @@ struct hv_gic_cpuif {
 
 
 #define GIC_SPURIOUS_INTID 1023
-
-#define HV_T8142_UNDEF_HVC_IMM  0x4d31
-#define HV_T8142_UNDEF_HVC_INSN (0xd4000002U | (HV_T8142_UNDEF_HVC_IMM << 5))
-
-
-#define HV_T8142_SITE_HVC_IMM_BASE  0x4e00
-#define HV_T8142_SITE_HVC_INSN(idx) (0xd4000002U | ((HV_T8142_SITE_HVC_IMM_BASE + (u32)(idx)) << 5))
-
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*

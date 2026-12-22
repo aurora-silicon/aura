@@ -104,7 +104,6 @@ def test_t8152_recovery_stays_inside_the_guest_ram_window():
         "static bool hv_emulate_t8142_pending_undef(",
         "static bool hv_patch_t8142_undef_vector(u64 slot)",
         "void hv_verify_t8142_undef_vectors(void)",
-        "static bool hv_unpatch_t8142_undef_vector(u64 va)",
         "static bool hv_read_guest32(u64 va, u32 *out)",
         "static void hv_report_t8142_dead_process(u64 code, u64 param1)",
         "static void hv_report_t8142_bugcheck(struct exc_info *ctx)",
