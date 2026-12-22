@@ -246,9 +246,9 @@ static void world(void)
     assert(node >= 0 && !fdt_setprop_string(dt, node, "dcp", "/soc/dcp"));
     assert(!fdt_setprop_string(dt, node, "dcpext0", "/soc/dcpext0"));
     assert(!fdt_setprop_string(dt, node, "dcpext1", "/soc/dcpext1"));
-    /* Armed: chosen.aurora,j713-dcpext=1. */
+    /* Armed: chosen.aurora,t8132-dcpext=1. */
     node = fdt_add_subnode(dt, 0, "chosen");
-    assert(node >= 0 && !fdt_setprop_string(dt, node, "aurora,j713-dcpext", "1"));
+    assert(node >= 0 && !fdt_setprop_string(dt, node, "aurora,t8132-dcpext", "1"));
 }
 static int ext(int n) { return fdt_path_offset(dt, n ? "dcpext1" : "dcpext0"); }
 static int reserved(int n, int segment)
@@ -354,7 +354,7 @@ int main(void)
             if (boards[b])
                 assert(!fdt_setprop_string(dt, 0, "compatible", boards[b]));
             if (mode == 0)
-                assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
+                assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext"));
             else
                 assert(!fdt_del_node(dt, fdt_path_offset(dt, "/chosen")));
             dt_reserve_j713_dcpext();
@@ -364,25 +364,40 @@ int main(void)
         }
     }
     /* A lost config line may have been the owner's =0: no default. */
-    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext"));
     chosen_lost = true;
     unarmed();
     /* Only after the internal DCP was handed over. */
     world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,firmware-uuid"));
-    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
+    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext"));
     unarmed();
     /* With the line, any value but "1" keeps it off. */
     const char *values[] = {"0", "", "11", "yes"};
     for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
         world();
-        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext",
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext",
                                    values[i]));
         unarmed();
     }
-    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", "1", 1));
+    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext", "1", 1));
     unarmed(); /* "1" without its NUL */
-    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", NULL, 0));
+    world(); assert(!fdt_setprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext", NULL, 0));
     unarmed(); /* present but empty */
+    /* The option's older name still turns it off or on; the new one wins over it. */
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", "0"));
+    unarmed();
+    world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", "1"));
+    chosen_lost = true; /* an explicit line still counts */
+    dt_reserve_j713_dcpext(); published(0); published(1);
+    world();
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", "0"));
+    dt_reserve_j713_dcpext(); published(0); published(1);
+    world();
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext", "0"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext", "1"));
+    unarmed();
     world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,firmware-uuid"));
     unarmed();
     world(); assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "dcp"));
@@ -420,7 +435,7 @@ int main(void)
                 if (mode == 1) { fault = 9; victims = 2; }
                 /* Without the line: the default, the same as "1". */
                 if (mode == 2)
-                    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,j713-dcpext"));
+                    assert(!fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,t8132-dcpext"));
                 dt_reserve_j713_dcpext();
                 published(0);
                 if (mode == 1) untouched(1); else published(1);

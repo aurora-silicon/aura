@@ -7121,11 +7121,12 @@ static bool dt_j713_dcpext_powered(const char *alias)
 }
 
 /*
- * J713: iBoot starts both external DCPs and leaves them quiesced, as it does the internal one,
+ * T8132: iBoot starts both external DCPs and leaves them quiesced, as it does the internal one,
  * with their DARTs set up. Reserve their firmware memory and mark each
  * apple,t8132-dcpext node ready for the kernel to adopt the running controller. On by default
  * wherever the tree describes the controller, unless a config line was lost; the boot.bin config
- * line chosen.aurora,j713-dcpext=0 turns it off (any value other than 1 does). Only after the
+ * line chosen.aurora,t8132-dcpext=0 turns it off (any value other than 1 does), as does the
+ * option's older name, aurora,j713-dcpext, where the new one is not set. Only after the
  * internal DCP was handed over (an external DCP must never cost the panel), only for an
  * apple,t8132-dcpext node, and only for a controller iBoot left powered. Those are the hardware's
  * conditions, so the board is not checked.
@@ -7134,7 +7135,9 @@ static void dt_reserve_j713_dcpext(void)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,j713-dcpext", &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t8132-dcpext", &len);
+    if (chosen >= 0 && !opt)
+        opt = fdt_getprop(dt, chosen, "aurora,j713-dcpext", &len);
     int dcp = fdt_path_offset(dt, "dcp");
     /*
      * Without a config line the external displays are handed over, unless a line was lost (an
@@ -7156,7 +7159,7 @@ static void dt_reserve_j713_dcpext(void)
             continue;
         }
         if (!armed) {
-            printf("FDT: '%s' firmware not reserved (off by chosen.aurora,j713-dcpext, a lost "
+            printf("FDT: '%s' firmware not reserved (off by chosen.aurora,t8132-dcpext, a lost "
                    "config line, or no internal display handoff); kernel gate remains closed\n",
                    alias);
             continue;
@@ -10308,22 +10311,21 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
     if (dart < 0 || fdt_setprop_string(dt, dart, "status", "okay"))
         return -1;
     piodma = fdt_path_offset(dt, piodma_alias);
+    /* The kernel refuses a frontend device without this marker. */
     if (fdt_setprop_empty(dt, piodma, "apple,j713-inherited-mappings"))
         return -1;
     if (fdt_setprop_string(dt, piodma, "status", "okay"))
         return -1;
     printf("FDT: M4 DISP0 SID0/SID16 mappings preserved; PIODMA enabled\n");
-    int dcp = fdt_path_offset(dt, "dcp");
-    if (dcp >= 0 && fdt_getprop(dt, dcp, "apple,j713-native-scanout", NULL)) {
-        int display = fdt_path_offset(dt, "disp0");
-        if (display < 0 ||
-            (fdt_node_check_compatible(dt, display, "apple,t8132-display-diagnostics") &&
-             fdt_node_check_compatible(dt, display, "apple,t8132-display-subsystem")))
-            return -1;
+    /* Scanout follows the tree's display device, as PIODMA does. */
+    int display = fdt_path_offset(dt, "disp0");
+    if (display >= 0 &&
+        (!fdt_node_check_compatible(dt, display, "apple,t8132-display-diagnostics") ||
+         !fdt_node_check_compatible(dt, display, "apple,t8132-display-subsystem"))) {
         if (fdt_setprop_empty(dt, display, "apple,j713-inherited-mappings") ||
             fdt_setprop_string(dt, display, "status", "okay"))
             return -1;
-        printf("FDT: M4 native scanout diagnostic enabled with preserved SID0 mappings\n");
+        printf("FDT: M4 native scanout enabled with preserved SID0 mappings\n");
     }
     return 0;
 }
