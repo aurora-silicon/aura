@@ -1328,15 +1328,16 @@ static void t8122_powered_identity_counts2_fault(void)
 }
 
 /*
- * A J613 G15G match: the reservation diagnostic and powered identity probe
- * opted in, the root marked apple,j613, the SGX registers reading this J613's
- * exact identity, and the owner-supplied image metadata strings in /chosen.
+ * A T8122 G15G match: the reservation diagnostic and powered identity probe
+ * opted in, the root carrying apple,t8122, the SGX registers reading a valid
+ * G15G C0 identity, and the owner-supplied image metadata strings in /chosen.
  */
 #define J613_UUID "0cbb17af783d367b9cedd5910944731e"
 static void prepare_j613(void)
 {
+    static const char compat[] = "apple,j613\0apple,t8122";
     prepare_powered_identity();
-    CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,j613"));
+    CHK(fdt_setprop(dtbuf, 0, "compatible", compat, sizeof(compat)));
     mmio_set(SGX_BASE + 0xd04010, 0x0011010a, 0);
     mmio_set(SGX_BASE + 0xe01500, 0x37e, 0);
     int chosen = fdt_path_offset(dtbuf, "/chosen");
@@ -1347,14 +1348,14 @@ static void prepare_j613(void)
 
 static void t8122_j613_image_admitted(void)
 {
-    /* Image admission publishes apple,firmware-compat but enables nothing */
+    /* Image admission publishes apple,firmware-compat for any valid 8- or 10-core T8122 */
     prepare_j613();
     run();
     assert(identity_u32("probe-result") == T8122_ID_PASS);
     assert(identity_u32("id-counts-1") == 0x0011010a);
     assert(identity_u32("id-counts-2") == 0x00040404);
     assert(identity_u32("core-mask-0") == 0x37e);
-    assert(log_has("J613 exact image metadata admitted"));
+    assert(log_has("T8122 exact image metadata admitted"));
     int gpu = fdt_path_offset(dtbuf, "/soc/gpu@292400000"), len = 0;
     const fdt32_t *compat = fdt_getprop(dtbuf, gpu, "apple,firmware-compat", &len);
     assert(compat && len == 12 && fdt32_to_cpu(compat[0]) == 14 && fdt32_to_cpu(compat[1]) == 8 &&
@@ -1362,6 +1363,25 @@ static void t8122_j613_image_admitted(void)
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
     assert(unguarded_faults == 0);
+
+    /* 10-core T8122 sibling (e.g. J615) is also admitted; invalid core count is refused */
+    static const char j615_compat[] = "apple,j615\0apple,t8122";
+    prepare_j613();
+    CHK(fdt_setprop(dtbuf, 0, "compatible", j615_compat, sizeof(j615_compat)));
+    mmio_set(SGX_BASE + 0xe01500, 0x3ff, 0);
+    run();
+    assert(log_has("T8122 exact image metadata admitted"));
+    compat = fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"),
+                         "apple,firmware-compat", &len);
+    assert(compat && len == 12 && fdt32_to_cpu(compat[0]) == 14);
+
+    prepare_j613();
+    mmio_set(SGX_BASE + 0xe01500, 0x1ff, 0); /* 9 cores: unsupported */
+    run();
+    assert(!log_has("T8122 exact image metadata admitted"));
+    compat = fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"),
+                         "apple,firmware-compat", &len);
+    assert(!compat || (len == 12 && fdt32_to_cpu(compat[0]) == 0));
 }
 
 static void t8122_asc_preflight_enables(void)
@@ -1371,7 +1391,7 @@ static void t8122_asc_preflight_enables(void)
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
                            "aurora,t8122-gpu-asc-preflight", "1"));
     run();
-    assert(log_has("J613 exact image metadata admitted"));
+    assert(log_has("T8122 exact image metadata admitted"));
     assert(log_has("one-boot ASC register preflight enabled"));
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
     assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
@@ -1386,7 +1406,7 @@ static void t8122_asc_preflight_full_optin_noop(void)
      */
     prepare_j613();
     run(); /* admits image metadata, sets apple,firmware-compat; nodes stay disabled */
-    assert(log_has("J613 exact image metadata admitted"));
+    assert(log_has("T8122 exact image metadata admitted"));
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     int chosen = fdt_path_offset(dtbuf, "/chosen");
     CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu", "1"));
