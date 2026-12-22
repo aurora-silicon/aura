@@ -238,7 +238,9 @@ static struct copy_rule copy_rules_t6041[] = {
  *   0x30000, below them, in the earlier layout;
  * - from the M4 generation on (T6040/T6041, T8140, T6050; the T8132 and T8152 ADTs too) they sit
  *   at 1 TiB (remap 0x10000000000), where 0x30000 is outside the space, so the tables go on the
- *   first 16K page past the segments, in the T6041 layout.
+ *   first 16K page past the segments, in the T6041 layout;
+ * - on M2 Pro/Max/Ultra (T602x) they sit at 1 TiB as well, but the firmware reports protocol 9 like
+ *   the M2's on 13.5: the tables go past the segments, in the earlier layout.
  * Returns 1 for segments above 4 GiB, 0 for low or no segments and -1 for a malformed property,
  * with the end of the highest segment in *end.
  */
@@ -443,7 +445,11 @@ struct sio_data *sio_setup_fwdata(const char *adt_path)
         rules = copy_rules_v10;
         nrules = ARRAY_SIZE(copy_rules_v10);
         layout = "T6030";
-    } else if (high) {
+    } else if (high && chip_id != T6020 && chip_id != T6021 && chip_id != T6022) {
+        /*
+         * T602x keeps the earlier layout in the high window: its protocol-9 firmware crashes at
+         * its first DMA channel configuration when given T6041's shim records and device types.
+         */
         rules = copy_rules_t6041;
         nrules = ARRAY_SIZE(copy_rules_t6041);
         layout = "high-window";
