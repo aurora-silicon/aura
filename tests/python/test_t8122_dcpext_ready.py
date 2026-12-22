@@ -48,8 +48,6 @@ typedef uint32_t u32;
 static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
 static void *dt, *adt;
 static u32 chip_id = T8122;
-#define V26_6_2 2662
-static const struct { int version; } os_firmware = {147};
 static bool chosen_lost;
 static int dt_ext26_retain_cpu(const char *alias) { (void)alias; assert(0 && "native CPU lease on classic path"); return -1; }
 static void dt_ext26_step(const char *step) { (void)step; }

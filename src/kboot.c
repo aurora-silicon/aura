@@ -7032,8 +7032,10 @@ static int dt_reserve_dcpext_firmware(bool enable)
             int ret = fdt_delprop(dt, dcpext_node, ready_prop);
             if (ret && ret != -FDT_ERR_NOTFOUND)
                 return ret;
-            bool native26 = is_t8122 && os_firmware.version == V26_6_2 &&
-                            !fdt_node_check_compatible(dt, 0, "apple,j613");
+            /* The kernel reads the result only after the native26 panel handoff. */
+            int panel = fdt_path_offset(dt, "dcp");
+            bool native26 = is_t8122 && panel >= 0 &&
+                            fdt_getprop(dt, panel, "apple,j613-25g83-mapping-handoff", NULL);
             if (native26)
                 dt_ext26_step("native-switch-and-internal-handoff");
             bool armed = is_t6031 ? dt_t6031_dcpext_armed(dcpext_alias)

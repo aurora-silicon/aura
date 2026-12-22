@@ -752,13 +752,11 @@ static int t8122_gpu_publish_26(void *dt, const struct t8122_gpu_fw *fw)
     bool board = t8122_25g83_board(dt);
     bool enable = board && os_firmware.version == V26_6_2 && intent && len == 2 &&
                   intent[0] == '1' && intent[1] == 0;
-    if (!board && !fdt_node_check_compatible(dt, 0, "apple,j615"))
-        printf("FDT: GPU: J615 25G83 is experimental: no handoff without "
+    if (!board)
+        printf("FDT: GPU: 25G83 is experimental on this Mac: no handoff without "
                "chosen." T8122_25G83_J615_OPT_IN "=1\n");
     if (os_firmware.version != V26_6_2 || !board)
         return -1;
-    if (fdt_node_check_compatible(dt, 0, "apple,j615") == 0)
-        printf("FDT: GPU: J615 25G83 handoff (EXPERIMENTAL, J613 firmware profile)\n");
     int gpu = t8122_gpu_node(dt);
     int mailbox = -1;
     if (enable) {

@@ -2452,10 +2452,7 @@ int dt_gpu_t8122_26_calibrate(void *dt)
     if (ret)
         return ret;
     int gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-power-model", 1))
-        return -1;
-    return fdt_setprop_string(dt, gpu, "apple,j613-gpu-power-model",
-                              "g15s-fuse-scaled-experimental");
+    return gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-power-model", 1) ? -1 : 0;
 }
 
 /* Whether /chosen has `name` = "1" */
