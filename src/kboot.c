@@ -2831,6 +2831,17 @@ static int dt_set_smbios_firmware(void)
             return -1;
     }
 
+    /*
+     * The "adt" MTD maps the boot tree in RAM. Its generation can differ from
+     * the system firmware's. Keep the full tag within U-Boot's SMBIOS_STR_MAX
+     * (64 bytes including the terminator). Add this diagnostic last so a full
+     * inventory cannot cost an existing entry or stop the boot.
+     */
+    int root = adt_path_offset(adt, "/");
+    const char *tag = root >= 0 ? adt_string(root, "device-tree-tag") : NULL;
+    if (tag && strlen(tag) < 64)
+        dt_smbios_firmware(&inv, "boot-adt", "Apple Boot Device Tree", tag, manuf, 0);
+
     return 0;
 }
 
