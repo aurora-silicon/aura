@@ -66,7 +66,7 @@ cat > "$tmp/inc/memory.h" <<'EOF'
 #include "types.h"
 static inline void dma_rmb(void) {}
 static inline void dma_wmb(void) {}
-static inline void dma_mb(void) {}
+void dma_mb(void);
 void dc_cvac_range(void *addr, size_t size);
 void dc_ivac_range(void *addr, size_t size);
 #endif

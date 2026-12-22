@@ -996,7 +996,7 @@ int afk_epic_command(afk_epic_ep_t *epic, int channel, u16 sub_type, void *txbuf
         if (sub->category == CAT_NOTIFY && sub->type == SUBTYPE_STD_SERVICE) {
             void *payload = rmsg->data + sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr);
             size_t payload_size = rmsg_size - sizeof(struct epic_hdr) - sizeof(struct epic_sub_hdr);
-            afk_epic_handle_std_service(epic, channel, sub->category, sub->seq, payload,
+            afk_epic_handle_std_service(epic, rmsg->channel, sub->category, sub->seq, payload,
                                         payload_size);
             afk_epic_rx_ack(epic);
             continue;
@@ -1018,10 +1018,12 @@ int afk_epic_command(afk_epic_ep_t *epic, int channel, u16 sub_type, void *txbuf
         break;
     }
 
-    if (rcmd->retcode != 0) {
-        printf("EPIC: IOP returned 0x%x\n", rcmd->retcode);
+    /* The IOP may reuse the entry once it is acked */
+    u32 retcode = rcmd->retcode;
+    if (retcode != 0) {
+        printf("EPIC: IOP returned 0x%x\n", retcode);
         afk_epic_rx_ack(epic);
-        return rcmd->retcode; // should be negative already
+        return retcode; // should be negative already
     }
 
     if (rxsize) {
