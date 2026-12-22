@@ -268,8 +268,11 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
         if (want && want->valid) {
             COMPARE(modes[i].width == want->width && modes[i].height == want->height,
                     best->width == want->width && best->height == want->height);
-            COMPARE(-abs((long)modes[i].fps - (long)want->fps),
-                    -abs((long)best->fps - (long)want->fps));
+            /* Without a wanted rate, the rules below choose it. */
+            if (want->fps) {
+                COMPARE(-abs((long)modes[i].fps - (long)want->fps),
+                        -abs((long)best->fps - (long)want->fps));
+            }
         } else if (!display_mode_max) {
             COMPARE(display_mode_fb_size(&modes[i]) <= fb_size,
                     display_mode_fb_size(best) <= fb_size);
