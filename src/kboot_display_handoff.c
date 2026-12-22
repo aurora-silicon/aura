@@ -296,8 +296,6 @@ struct dcp_soc {
     int nnubs;
 };
 
-static const char *const dcp_boards_t6030[] = {"apple,j516s", "apple,j514s", NULL};
-
 /* T6030 (M3 Pro J514s/J516s) DCP images by OS: the 14.7 native image and the 27.2 image. */
 static const struct dcp_fw dcp_fws_t6030[] = {
     {.os_fw = V14_7, .os_fw_name = "14.7", .uuid = DCP6_UUID},
@@ -311,8 +309,7 @@ static const struct dcp_soc dcp_soc_t6030 = {
     .name = "T6030",
     .chip = T6030,
     .compat = "apple,t6030",
-    .boards = dcp_boards_t6030,
-    .boards_desc = "J516S/J514S",
+    .boards_desc = "T6030",
     .dcp_compat = "apple,t6030-dcp",
     .disp_compat = "apple,t6030-display-subsystem",
     .marker = "apple,t6030-handoff",
