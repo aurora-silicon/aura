@@ -14274,14 +14274,67 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	memset(pfn_va(env, data0_pfn), 0xA5, GL2_PT_PAGE_SIZE);
 	memset(pfn_va(env, data1_pfn), 0x00, GL2_PT_PAGE_SIZE);
 
-	/* Step 1: HIBERNATE_BEGIN */
+	/* Seed Boot A DMA state: USB DART + SART boot/driver pins + NVMMU status mapping */
+	env->pt.dma.mmio_count = 3U;
+	env->pt.dma.mmio[0].pa_base = 0x382f00000ULL;
+	env->pt.dma.mmio[0].size = GL2_PT_PAGE_SIZE;
+	env->pt.dma.mmio[0].kind = GL2_PT_DMA_MMIO_KIND_DART;
+	env->pt.dma.mmio[0].state = GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_READY |
+				    GL2_DMA_MMIO_S_MON_MAPPED;
+	env->pt.dma.mmio[0].stream_select = 0x5ULL;
+	env->pt.dma.mmio[0].remap_targets = 0x3ULL;
+	env->pt.dma.mmio[0].pd_start = 0U;
+	env->pt.dma.mmio[0].pd_count = 2U;
+	env->pt.dma.mmio_version[0] = 0x0202U;
+	env->pt.dma.usb_pd[0].firmware = 0x1U;
+	env->pt.dma.pd_psreg_count = 2U;
+	env->pt.dma.pd_psregs[0] = 0x502800200ULL;
+	env->pt.dma.pd_psregs[1] = 0x502800208ULL;
+	env->pt.dma.mmio[1].pa_base = 0x44dcc4000ULL;
+	env->pt.dma.mmio[1].size = GL2_PT_PAGE_SIZE;
+	env->pt.dma.mmio[1].kind = GL2_PT_DMA_MMIO_KIND_SART;
+	env->pt.dma.mmio[1].state = GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_READY |
+				    GL2_DMA_MMIO_S_SART_SNAP | GL2_DMA_MMIO_S_MON_MAPPED;
+	env->pt.dma.mmio[2].pa_base = 0x40dce8000ULL;
+	env->pt.dma.mmio[2].size = GL2_PT_PAGE_SIZE;
+	env->pt.dma.mmio[2].kind = GL2_PT_DMA_MMIO_KIND_NVMMU;
+	env->pt.dma.mmio[2].state = GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_READY |
+				    GL2_DMA_MMIO_S_MON_MAPPED;
+	env->pt.dma.nvmmu_status_count = 1U;
+	env->pt.dma.nvmmu_inv_status[0].nvmmu_pa = 0x40dce8000ULL;
+	env->pt.dma.nvmmu_inv_status[0].status_pa = 0x44dcc0000ULL;
+	env->pt.dma.nvmmu_count = 1U;
+	env->pt.dma.nvmmu[0].mmio_idx = 2U;
+	env->pt.dma.nvmmu[0].active = 1U;
+	env->pt.dma.nvmmu[0].num_tcbs = 64U;
+	env->pt.dma.nvmmu[0].has_status = 1U;
+	env->pt.dma.nvmmu[0].status_pa = 0x44dcc0000ULL;
+	env->pt.dma.nvmmu[0].status_mon_va_off = 0x8000U;
+	env->pt.dma.sart_pins[0] = (struct gl2_pt_dma_sart_pin){
+		.pa_start = pfn_pa(280), .size = GL2_PT_PAGE_SIZE,
+		.mmio_idx = 1U, .entry_idx = 0U,
+		.flags = GL2_SART_PIN_BOOT | GL2_SART_PIN_ACTIVE, .boot_cfg = 0xFFU,
+	};
+	env->pt.dma.sart_pins[1] = (struct gl2_pt_dma_sart_pin){
+		.pa_start = pfn_pa(281), .size = GL2_PT_PAGE_SIZE,
+		.mmio_idx = 1U, .entry_idx = 1U,
+		.flags = GL2_SART_PIN_ACTIVE, .boot_cfg = 0U,
+	};
+	env->pt.dma.sart_pin_count = 2U;
+
+	/* Step 1: HIBERNATE_BEGIN with authenticated extension payload */
+	uint8_t ext_in[64], ext_out[64];
+	for (size_t i = 0; i < sizeof(ext_in); i++)
+		ext_in[i] = (uint8_t)(0x5AU ^ i);
+	memset(ext_out, 0, sizeof(ext_out));
 	struct gl2_pt_hib_begin_req *breq = (struct gl2_pt_hib_begin_req *)pfn_va(env, req_pfn);
 	memset(breq, 0, sizeof(*breq));
 	breq->snap_page_count = 2U;
 	breq->snap_pages[0] = pfn_pa(snap0_pfn);
 	breq->snap_pages[1] = pfn_pa(snap1_pfn);
 	uint64_t snap_bytes = 0;
-	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL, &snap_bytes) == GL2_PT_OK);
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_OK);
 	assert(snap_bytes > 0ULL && snap_bytes <= 2ULL * GL2_PT_PAGE_SIZE);
 
 	/* Step 2: HIBERNATE_HASH all saved Boot A pages in ascending PA order */
@@ -14342,9 +14395,27 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	rreq->range_count = 3U;
 
 	uint64_t caller_ctx[6] = { 0 };
+	uint32_t ext_out_len = 0U;
+
+	/* Simulate Boot B cold-boot DMA state before restore:
+	 * different live SART boot entry, unprobed USB DART (pd_mon_slot=0,
+	 * version/stream_select/remap_targets cleared), existing NVMMU status slot.
+	 */
+	env->pt.dma.sart_pins[0].pa_start = pfn_pa(290);
+	env->pt.dma.sart_pins[1].flags = 0U;
+	env->pt.dma.sart_pin_count = 1U;
+	env->pt.dma.mmio[0].state = GL2_DMA_MMIO_S_BOOT_INV;
+	env->pt.dma.mmio[0].stream_select = 0ULL;
+	env->pt.dma.mmio[0].remap_targets = 0ULL;
+	env->pt.dma.mmio_version[0] = 0U;
+	env->pt.dma.pd_mon_slot[0] = 0U;
+	env->pt.dma.pd_mon_slot[1] = 0U;
+	env->pt.dma.mon_mmio_next_slot = 10U;
+	env->pt.dma.nvmmu[0].status_mon_va_off = 0x8000U;
 
 	/* Negative 1: Secondary CPU 1 still ARMED -> -EBUSY, destination untouched */
-	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx) ==
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  ext_out, sizeof(ext_out), &ext_out_len) ==
 	       GL2_PT_ERR_BUSY);
 	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEE);
 
@@ -14376,26 +14447,58 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	}
 
 	/* Negative 2: Wrong HMAC key -> -EACCES, destination untouched */
-	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, wrong_key, caller_ctx) ==
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, wrong_key, caller_ctx,
+				  ext_out, sizeof(ext_out), &ext_out_len) ==
 	       GL2_PT_ERR_ACCES);
 	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEE);
 
 	/* Negative 3: Single-bit tamper in PBE source page -> -EACCES, destination untouched */
 	((uint8_t *)pfn_va(env, copy_data0_pfn))[77] ^= 0x01;
-	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx) ==
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  ext_out, sizeof(ext_out), &ext_out_len) ==
 	       GL2_PT_ERR_ACCES);
 	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEE);
 	((uint8_t *)pfn_va(env, copy_data0_pfn))[77] ^= 0x01;
 
 	/* Negative 4: PBE src_pa inside ranges[] -> -EACCES */
 	pbes[1].src_pa = pfn_pa(data1_pfn);
-	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx) ==
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  ext_out, sizeof(ext_out), &ext_out_len) ==
 	       GL2_PT_ERR_ACCES);
 	pbes[1].src_pa = pfn_pa(copy_data0_pfn);
 
 	/* Positive: Full authenticated restore succeeds while CPU 1 stays in HIBERNATE_PARK! */
-	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx) ==
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  ext_out, sizeof(ext_out), &ext_out_len) ==
 	       GL2_PT_OK);
+	assert(ext_out_len == sizeof(ext_in));
+	assert(memcmp(ext_out, ext_in, sizeof(ext_in)) == 0);
+	/* Verify cold-boot DMA preservation: Boot B SART boot pin kept, driver pin restored */
+	assert(env->pt.dma.sart_pin_count == 2U);
+	{
+		bool found_boot_b = false, found_drv = false;
+
+		for (uint32_t i = 0; i < GL2_PT_MAX_DMA_SART_PINS; i++) {
+			if ((env->pt.dma.sart_pins[i].flags & GL2_SART_PIN_BOOT) &&
+			    env->pt.dma.sart_pins[i].pa_start == pfn_pa(290))
+				found_boot_b = true;
+			if (env->pt.dma.sart_pins[i].flags == GL2_SART_PIN_ACTIVE &&
+			    env->pt.dma.sart_pins[i].pa_start == pfn_pa(281))
+				found_drv = true;
+			assert(env->pt.dma.sart_pins[i].pa_start != pfn_pa(280));
+		}
+		assert(found_boot_b && found_drv);
+	}
+	/* Verify NVMMU status slot reused (no L3 leak) and USB DART version/PD restored */
+	assert(env->pt.dma.nvmmu_count == 1U);
+	assert(env->pt.dma.nvmmu[0].has_status == 1U);
+	assert(env->pt.dma.nvmmu[0].status_mon_va_off == 0x8000U);
+	assert(env->pt.dma.mmio_version[0] == 0x0202U);
+	assert(env->pt.dma.mmio[0].stream_select == 0x5ULL);
+	assert(env->pt.dma.mmio[0].remap_targets == 0x3ULL);
+	assert(env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_MON_MAPPED);
+	assert(env->pt.dma.pd_mon_slot[0] == 0U);
+	assert(env->pt.dma.pd_mon_slot[1] != 0U);
 	assert(caller_ctx[0] == pfn_pa(250));
 	assert(caller_ctx[2] == pfn_pa(l0));
 	assert(caller_ctx[5] == kexec_va);

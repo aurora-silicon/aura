@@ -15780,16 +15780,6 @@ static u64 parse_hex_u64(const char *s)
 static int dt_setup_mtd_phram(void)
 {
     char node_name[64];
-    snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)adt);
-
-    int node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)adt,
-                                          ALIGN_UP(cur_boot_args.devtree_size, SZ_16K));
-
-    if (node > 0) {
-        int ret = fdt_setprop_string(dt, node, "label", "adt");
-        if (ret)
-            bail("FDT: failed to setup ADT MTD phram label\n");
-    }
 
     // init memory backed iodev for console log
     logbuf.buffer = (void *)top_of_memory_alloc(LOGBUF_SIZE);
@@ -15797,12 +15787,42 @@ static int dt_setup_mtd_phram(void)
         bail("FDT: failed to allocate aura log buffer\n");
 
     snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)logbuf.buffer);
-    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, SZ_16K);
+    int node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, SZ_16K);
 
     if (node > 0) {
         int ret = fdt_setprop_string(dt, node, "label", "aura_stage2.log");
         if (ret)
             bail("FDT: failed to setup aura log MTD phram label\n");
+    }
+
+    u64 adt_pa = (u64)adt;
+    size_t adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
+
+    /*
+     * Under a fixed hibernation layout, the boot firmware's device tree moves
+     * inside the excluded low-RAM window across cold boots. Copy it to a fixed
+     * top-of-memory allocation so phram never holds a persistent mapping inside
+     * the moving window across hibernation restore.
+     */
+    if (hib_heap_end && adt_pa >= cur_boot_args.phys_base && adt_pa < hib_heap_end) {
+        u64 copy_pa = top_of_memory_alloc(adt_size);
+        if (!copy_pa)
+            bail("FDT: failed to allocate fixed device tree copy buffer\n");
+        memcpy((void *)copy_pa, adt, cur_boot_args.devtree_size);
+        if (adt_size > cur_boot_args.devtree_size)
+            memset((u8 *)copy_pa + cur_boot_args.devtree_size, 0,
+                   adt_size - cur_boot_args.devtree_size);
+        dc_cvac_range((void *)copy_pa, adt_size);
+        adt_pa = copy_pa;
+    }
+
+    snprintf(node_name, sizeof(node_name), "flash@%lx", adt_pa);
+    node = dt_get_or_add_reserved_mem(node_name, "phram", false, adt_pa, adt_size);
+
+    if (node > 0) {
+        int ret = fdt_setprop_string(dt, node, "label", "adt");
+        if (ret)
+            bail("FDT: failed to setup ADT MTD phram label\n");
     }
 
     /* Stage 1 left its console in a page it took off the top of RAM. */
@@ -16882,6 +16902,22 @@ int kboot_prepare_dt(void *fdt)
 
     if (dt_split_sep_reservations())
         bail("FDT: could not split the warm SEP reservation\n");
+
+    if (hib_heap_end) {
+        int fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");
+        if (fw >= 0 && !fdt_getprop(dt, fw, "no-map", NULL)) {
+            int len = 0;
+            const fdt64_t *reg = fdt_getprop(dt, fw, "reg", &len);
+            if (reg && len == 2 * (int)sizeof(*reg)) {
+                u64 s = fdt64_ld(&reg[0]), e = s + fdt64_ld(&reg[1]);
+                bool in_win = hib_window_end > hib_window_base &&
+                              s < hib_window_end && e > hib_window_base;
+                if (s >= cur_boot_args.phys_base && e <= hib_heap_end && !in_win &&
+                    fdt_setprop_empty(dt, fw, "no-map"))
+                    bail("FDT: couldn't mark sep-firmware no-map for fixed hibernation layout\n");
+            }
+        }
+    }
 
 #ifdef ESP_STAGE2
     /* Splitting may remove sepfw. Append live SEP buffers only after it finishes. */
