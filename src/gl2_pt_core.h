@@ -1111,6 +1111,7 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_park(struct gl2_pt_state *pt, uint32_t cpu_id
 					uint64_t *ctx_arg_out);
 GL2_UNITY_LOCAL int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_id,
 					 uint64_t req_pa, uint64_t flags,
+					 const void *ext_buf, uint32_t ext_len,
 					 uint64_t *snap_bytes_out);
 GL2_UNITY_LOCAL int64_t gl2_pt_hib_hash(struct gl2_pt_state *pt, uint32_t cpu_id,
 					uint64_t desc_pa, uint64_t count,
@@ -1122,7 +1123,9 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t cp
 GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu_id,
 					   uint64_t req_pa, uint64_t flags,
 					   const uint8_t hib_key[32],
-					   uint64_t *caller_ctx);
+					   uint64_t *caller_ctx,
+					   void *ext_buf, uint32_t ext_cap,
+					   uint32_t *ext_len_out);
 
 /*
  * Insert [pa_base, pa_base + size) into a sorted, disjoint, coalesced array of
@@ -1195,6 +1198,7 @@ static inline int gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
 
 GL2_UNITY_HELPER int gl2_pt_dma_hib_map_mmio(struct gl2_pt_state *pt, uint64_t pa_base,
 					     uint64_t size, bool ro, uint32_t *mon_va_off_out);
+GL2_UNITY_HELPER int gl2_pt_dma_hib_map_usb_pd(struct gl2_pt_state *pt, uint32_t mmio_idx);
 
 void gl2_hib_sha256_init(struct gl2_pt_hib_sha_state *ctx);
 void gl2_hib_sha256_update(struct gl2_pt_hib_sha_state *ctx, const void *data, size_t len);

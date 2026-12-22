@@ -3415,6 +3415,11 @@ static int gl2_dma_map_usb_pd_locked(struct gl2_pt_state *pt, uint32_t mmio_idx)
 	return GL2_PT_OK;
 }
 
+GL2_UNITY_HELPER int gl2_pt_dma_hib_map_usb_pd(struct gl2_pt_state *pt, uint32_t mmio_idx)
+{
+	return gl2_dma_map_usb_pd_locked(pt, mmio_idx);
+}
+
 static bool gl2_dma_usb_active(const struct gl2_pt_state *pt, uint32_t mmio_idx,
 			       uint32_t reason, uint64_t *detail_out)
 {

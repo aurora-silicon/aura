@@ -235,12 +235,12 @@ struct gl2_ftpm_state {
 	uint8_t ak_name[GL2_FTPM_AK_NAME_LEN];
 	struct gl2_ftpm_obj objects[GL2_FTPM_MAX_OBJECTS];
 	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
+	struct gl2_ftpm_persist persist[GL2_FTPM_MAX_PERSIST];
 	uint64_t context_seq;
 	uint32_t hw_root_flags;
 	uint32_t hw_reserved;
 	uint8_t hw_root_key[GL2_FTPM_SHA256_SIZE];
 	uint8_t hib_key[GL2_FTPM_SHA256_SIZE];
-	struct gl2_ftpm_persist persist[GL2_FTPM_MAX_PERSIST];
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */
