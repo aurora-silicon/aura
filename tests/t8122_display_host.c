@@ -14,7 +14,8 @@
  *
  * Scenarios: unarmed, publish, repeat, wrong-image, not-running, outside-segment, power-off,
  * contract-selftest. Each runs dt_set_display_handoff() on <in.dtb>, prints what it checked and
- * exits 0 if every check passed. tests/run-t8122-display-handoff.sh runs them all.
+ * exits 0 if every check passed. tests/run-t8122-display-handoff.sh runs them all. refused-board
+ * is for tests/python/test_t8122_25g83_display_board.py: the root is a Mac 25G83 is not for.
  *
  * What "the contract" is (contract_check() below), read from the Aurora kernel:
  *  - the display enable gate (drivers/soc/apple/t6030-display-gate.c, gate_resolve()): exactly one
@@ -1106,7 +1107,7 @@ int main(int argc, char **argv)
         o.armed = o.power_off = true;
         publish = false;
     } else if (!strcmp(sc, "missing-clock") || !strcmp(sc, "wrong-os") ||
-               !strcmp(sc, "missing-profile")) {
+               !strcmp(sc, "missing-profile") || !strcmp(sc, "refused-board")) {
         o.armed = true;
         publish = false;
     } else {

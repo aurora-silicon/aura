@@ -2452,10 +2452,7 @@ int dt_gpu_t8122_26_calibrate(void *dt)
     if (ret)
         return ret;
     int gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-power-model", 1))
-        return -1;
-    return fdt_setprop_string(dt, gpu, "apple,j613-gpu-power-model",
-                              "g15s-fuse-scaled-experimental");
+    return gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-power-model", 1) ? -1 : 0;
 }
 
 /* Whether /chosen has `name` = "1" */
@@ -3130,17 +3127,16 @@ int t8122_read_powered_identity(void *dt, int gpu)
     return identity.result == T8122_ID_POWER_OFF_FAILED ? GPU26_ERR_FATAL : 0;
 }
 
-static bool t8122_identity_matches_j613(void *dt)
+static bool t8122_identity_matches_g15g(void *dt)
 {
     int node = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
     static const struct {
         const char *name;
         u32 value;
     } expected[] = {
-        {"schema-version", 1},       {"probe-result", T8122_ID_PASS},
-        {"id-version", 0x07022000},  {"id-counts-1", 0x0011010a},
-        {"id-counts-2", 0x00040404}, {"core-mask-0", 0x37e},
-        {"core-mask-1", 0},          {"core-mask-2", 0},
+        {"schema-version", 1},       {"probe-result", T8122_ID_PASS}, {"id-version", 0x07022000},
+        {"id-counts-1", 0x0011010a}, {"id-counts-2", 0x00040404},     {"core-mask-1", 0},
+        {"core-mask-2", 0},
     };
     if (node < 0)
         return false;
@@ -3150,18 +3146,24 @@ static bool t8122_identity_matches_j613(void *dt)
         if (!raw || len != sizeof(*raw) || fdt32_ld(raw) != expected[i].value)
             return false;
     }
-    return true;
+    int len = 0;
+    const fdt32_t *raw_mask = fdt_getprop(dt, node, "core-mask-0", &len);
+    if (!raw_mask || len != sizeof(*raw_mask))
+        return false;
+    u32 mask = fdt32_ld(raw_mask);
+    int cores = __builtin_popcount(mask);
+    return (mask & ~0x3ffU) == 0 && (cores == 8 || cores == 10);
 }
 
 /* Publish an ABI claim only for this boot's exact owner-approved image and
- * measured J613 identity. GPU and mailbox status remain disabled.
+ * measured T8122 G15G identity. GPU and mailbox status remain disabled.
  */
 static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info *image)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int gpu = fdt_path_offset(dt, "/soc/gpu@292400000");
-    if (chosen < 0 || gpu < 0 || fdt_node_check_compatible(dt, 0, "apple,j613") ||
-        !t8122_identity_matches_j613(dt))
+    if (chosen < 0 || gpu < 0 || fdt_node_check_compatible(dt, 0, "apple,t8122") ||
+        !t8122_identity_matches_g15g(dt))
         return;
 
     int len = 0;
@@ -3185,11 +3187,11 @@ static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info 
         printf("FDT: GPU: T8122 exact image metadata matched but ABI property could not be set\n");
         return;
     }
-    printf("FDT: GPU: T8122 J613 exact image metadata admitted; GPU and ASC remain disabled\n");
+    printf("FDT: GPU: T8122 exact image metadata admitted; GPU and ASC remain disabled\n");
 }
 
 /* Separate one-boot ASC register preflight. Publish both status changes only
- * after all J613 identity, image, reservation and opt-in checks have passed.
+ * after all T8122 identity, image, reservation and opt-in checks have passed.
  * Linux's diagnostic driver still returns ENODEV without RTKit or DRM setup.
  */
 static void t8122_enable_asc_preflight(void *dt)
@@ -3208,7 +3210,7 @@ static void t8122_enable_asc_preflight(void *dt)
     int chosen = fdt_path_offset(dt, "/chosen");
     int gpu = fdt_path_offset(dt, "/soc/gpu@292400000");
     int mailbox = fdt_path_offset(dt, "/soc/mbox@292408000");
-    if (chosen < 0 || gpu < 0 || mailbox < 0 || !t8122_identity_matches_j613(dt))
+    if (chosen < 0 || gpu < 0 || mailbox < 0 || !t8122_identity_matches_g15g(dt))
         return;
     int len = 0;
     const char *optin = fdt_getprop(dt, chosen, "aurora,t8122-gpu-asc-preflight", &len);

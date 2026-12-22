@@ -65,7 +65,7 @@ def test_isp_placeholder_handoff_dapf_sync_and_fdt_power_gate(tmp_path):
     dapf_slices = dapf_src[dapf_src.index("static const struct dapf_t8110_config *dapf_t8110_slices("):
                            dapf_src.index("/*\n * Program a genuine T8132")]
     dapf_ranges = dapf_src[dapf_src.index("int dapf_t8110_ranges("):
-                           dapf_src.index("static bool dapf_is_j614s(")]
+                           dapf_src.index("int dapf_init(")]
     window_def = dapf_hdr[dapf_hdr.index("struct dapf_window {"):dapf_hdr.index("#endif")]
 
     header = (ROOT / "src/adt.h").read_text()

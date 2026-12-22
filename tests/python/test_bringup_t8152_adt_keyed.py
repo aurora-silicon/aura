@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""src/j873.c runs on what the ADT describes, not on a board id.
+"""src/bringup_t8152.c runs on what the ADT describes, not on a board id.
 
-src/j873.c is built on the host against stub headers (a sparse MMIO model and a table-driven ADT)
-and run against four ADTs: the J873g's, a sibling T8152 board with fewer ports and no hub, another
-chip's, and an active-high hub reset pin.
+src/bringup_t8152.c is built on the host against stub headers (a sparse MMIO model and a
+table-driven ADT) and run against four ADTs: the J873g's, a sibling T8152 board with fewer ports
+and no hub, another chip's, and an active-high hub reset pin.
 """
 
 from pathlib import Path
@@ -77,7 +77,7 @@ HARNESS = r'''
 #include <string.h>
 #include "adt.h"
 #include "adt_gpio.h"
-#include "j873.h"
+#include "bringup_t8152.h"
 #include "smc.h"
 #include "spmi.h"
 #include "tps6598x.h"
@@ -228,7 +228,7 @@ int tunables_apply_local(const char *path, const char *prop, u32 idx)
     return 0;
 }
 
-/* Controller i's register blocks (the j873.c table) and iBoot's cold state for them. */
+/* Controller i's register blocks (the bringup_t8152.c table) and iBoot's cold state for them. */
 static const u64 aon[] = {0x308290100, 0x308290140, 0x308290180, 0x3082901c0};
 static const u64 bank[] = {0x303a14700, 0x303a14800, 0x303a14900, 0x303a14a00};
 static const u64 gate[] = {0x308290120, 0x308290160, 0x3082901a0, 0x3082901e0};
@@ -298,16 +298,16 @@ int main(void)
     hub(false);
     apcie(0x38c000000);
     add("/arm-io/dart-apcie2", NULL, 0, 0, 0, 0);
-    assert(!j873_usb_prep());
+    assert(!t8152_usb_prep());
     assert(!host(0) && host(1) && host(2) && host(3));
     assert(hpm_wakes == 2 && peek(HUB_PIN) == 3);
-    assert(!j873_usb_prep_host0() && host(0) && hpm_wakes == 3);
+    assert(!t8152_usb_prep_host0() && host(0) && hpm_wakes == 3);
     hpm_wakes = 0;
-    j873_usb_wake_hpms();
+    t8152_usb_wake_hpms();
     assert(hpm_wakes == 3);
-    assert(!j873_n1_power() && smc_resets == 1);
-    assert(!j873_sdreader_power() && smc_writes == 0);
-    assert(!j873_pcie_prep() && tunables == 3 && peek(0x38c000000 + 4) == 0x101);
+    assert(!t8152_n1_power() && smc_resets == 1);
+    assert(!t8152_sdreader_power() && smc_writes == 0);
+    assert(!t8152_pcie_prep() && tunables == 3 && peek(0x38c000000 + 4) == 0x101);
     assert(!strcmp(tunable_paths[2], "/arm-io/dart-apcie2"));
 
     /* A sibling T8152 board: no usb-drd1, no hub, hpm3 on nub-spmi-a1, SD reader SMC gate. */
@@ -319,15 +319,15 @@ int main(void)
     add("/arm-io/nub-spmi-a1/hpm3", NULL, 0, 0, 0, 0);
     add("/pcie-sdreader-helper", NULL, 0, 0, 0, 0);
     apcie(0x38c000000);
-    assert(!j873_usb_prep());
+    assert(!t8152_usb_prep());
     assert(!host(1) && host(2) && host(3) && hpm_wakes == 1);
     assert(peek(aon[1]) == 0x300 && peek(HUB_PIN) == 2);
-    assert(!j873_usb_prep_host0() && host(0) && hpm_wakes == 2);
+    assert(!t8152_usb_prep_host0() && host(0) && hpm_wakes == 2);
     hpm_wakes = 0;
-    j873_usb_wake_hpms();
+    t8152_usb_wake_hpms();
     assert(hpm_wakes == 2);
-    assert(!j873_sdreader_power() && smc_writes == 1);
-    assert(!j873_pcie_prep() && tunables == 2);
+    assert(!t8152_sdreader_power() && smc_writes == 1);
+    assert(!t8152_pcie_prep() && tunables == 2);
 
     /* Another chip: its DRDs and apcie are not these blocks. Nothing is touched. */
     world();
@@ -338,29 +338,29 @@ int main(void)
     add("/arm-io/nub-spmi-a0/hpm0", NULL, 0, 0, 0, 0);
     hub(false);
     apcie(0x690000000);
-    assert(!j873_usb_prep());
-    assert(j873_usb_prep_host0() == -1);
-    j873_usb_wake_hpms();
-    assert(j873_n1_power() == -1 && j873_pcie_prep() == -1);
-    assert(!j873_sdreader_power());
+    assert(!t8152_usb_prep());
+    assert(t8152_usb_prep_host0() == -1);
+    t8152_usb_wake_hpms();
+    assert(t8152_n1_power() == -1 && t8152_pcie_prep() == -1);
+    assert(!t8152_sdreader_power());
     assert(!accesses && !hpm_wakes && !smc_resets && !smc_writes && !tunables);
     /* A T8152 compatible at another address is not this controller either. */
     world();
     add("/arm-io/usb-drd0", "usb-drd,t8152", DWC(0) + 0x100000, 1, 1, PIPE(0));
-    assert(j873_usb_prep_host0() == -1 && !accesses);
+    assert(t8152_usb_prep_host0() == -1 && !accesses);
 
     /* An active-high reset pin: asserted = data 1, released by clearing it. */
     world();
     drd(2, "usb-drd,t8152");
     hub(true);
     poke(HUB_PIN, 3);
-    assert(!j873_usb_prep() && host(2) && peek(HUB_PIN) == 2);
+    assert(!t8152_usb_prep() && host(2) && peek(HUB_PIN) == 2);
     /* A pin left in another state is not touched. */
     world();
     drd(2, "usb-drd,t8152");
     hub(false);
     poke(HUB_PIN, 0xe);
-    assert(j873_usb_prep() == -1 && peek(HUB_PIN) == 0xe);
+    assert(t8152_usb_prep() == -1 && peek(HUB_PIN) == 0xe);
 
     printf("ok\n");
     return 0;
@@ -368,16 +368,16 @@ int main(void)
 '''
 
 
-def test_j873_follows_the_adt(tmp_path):
+def test_t8152_bringup_follows_the_adt(tmp_path):
     for name, text in STUBS.items():
         (tmp_path / name).write_text(text)
-    for name in ("j873.c", "j873.h", "adt_gpio.h"):
+    for name in ("bringup_t8152.c", "bringup_t8152.h", "adt_gpio.h"):
         shutil.copy(REPO / "src" / name, tmp_path / name)
     (tmp_path / "harness.c").write_text(HARNESS)
-    exe = tmp_path / "j873_host"
+    exe = tmp_path / "t8152_host"
     subprocess.run(host_cc() + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                                 "-fsanitize=address,undefined", "-I", str(tmp_path),
-                                str(tmp_path / "j873.c"), str(tmp_path / "harness.c"), "-o",
-                                str(exe)], check=True)
+                                str(tmp_path / "bringup_t8152.c"), str(tmp_path / "harness.c"),
+                                "-o", str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
     assert out.stdout.strip().endswith("ok")

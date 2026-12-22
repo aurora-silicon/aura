@@ -173,8 +173,8 @@ u64 dt_get_address(void *dt, int node)
                 const char *bus_name = fdt_get_name(dt, bus, NULL);
                 (void)node_name;
                 (void)bus_name;
-                printf("FDT: %s: 0x%lx is outside the ranges of %s\n",
-                       node_name ? node_name : "<unknown>", addr,
+                printf("FDT: %s: 0x%llx is outside the ranges of %s\n",
+                       node_name ? node_name : "<unknown>", (unsigned long long)addr,
                        bus_name ? bus_name : "<unknown>");
             }
         }

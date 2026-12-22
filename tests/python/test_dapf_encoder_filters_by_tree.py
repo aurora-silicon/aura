@@ -32,8 +32,6 @@ static const void *adt_getprop(void *dt, int n, const char *p, void *len)
 static int fdt_path_offset(const void *dt, const char *p) { (void)dt; (void)p; return -1; }
 static const void *fdt_getprop(const void *dt, int n, const char *p, void *len)
 { (void)dt; (void)n; (void)p; (void)len; return NULL; }
-static bool dapf_is_j614s(void) { return false; }
-static bool j614s_aop_ready, j614s_isp_ready;
 static int dapf_init_j713(void *dt) { (void)dt; assert(0); return -1; }
 static int dapf_init(const char *path, int index)
 {
@@ -50,6 +48,7 @@ int main(void)
     assert(!strstr(programmed, "dart-ave0") && !strstr(programmed, "dart-ave1"));
     assert(strstr(programmed, "/arm-io/dart-mtp ") && strstr(programmed, "/arm-io/dart-isp0 "));
     assert(!dapf_programmed("/arm-io/dart-ave1") && !dapf_failed("/arm-io/dart-ave1"));
+    assert(dapf_j614s_aop_ready() && dapf_j614s_isp_ready());
 
     programmed[0] = 0;
     assert(dapf_init_all() == 8);
