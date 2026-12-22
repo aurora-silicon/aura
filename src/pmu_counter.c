@@ -252,10 +252,10 @@ static int pmu_find_rtc(char *path, size_t path_len, u8 *addr, u16 *rtc_reg, u16
     if (arm_io < 0)
         return -1;
 
-    bool have_fallback = false;
-    char fb_path[64] = {0};
-    u8 fb_addr = 0, fb_off_len = 0;
-    u16 fb_rtc_reg = 0, fb_off_reg = 0;
+    bool found = false;
+    char found_path[64] = {0};
+    u8 found_addr = 0, found_off_len = 0;
+    u16 found_rtc_reg = 0, found_off_reg = 0;
 
     int bnode = arm_io;
     ADT_FOREACH_CHILD(adt, bnode)
@@ -267,52 +267,68 @@ static int pmu_find_rtc(char *path, size_t path_len, u8 *addr, u16 *rtc_reg, u16
         int node = bnode;
         ADT_FOREACH_CHILD(adt, node)
         {
-            u32 reg_len = 0, off_prop_len = 0, rtc_base = 0, primary = 0;
+            u32 primary = 0;
+            if (!adt_is_compatible(adt, node, "pmu,spmi") ||
+                ADT_GETPROP(adt, node, "is-primary", &primary) != sizeof(primary) || primary != 1)
+                continue;
+
+            if (found) {
+                printf("pmu: multiple primary SPMI PMU nodes found; refusing RTC\n");
+                return -1;
+            }
+
+            u32 reg_len = 0, off_prop_len = 0, rtc_base = 0;
             const u32 *reg = adt_getprop(adt, node, "reg", &reg_len);
             const u32 *offp = adt_getprop(adt, node, "info-clock_offset", &off_prop_len);
-            if (!reg || reg_len < 4 || reg[0] > 0x0f || !offp || off_prop_len < 4)
-                continue;
+            if (!reg || reg_len < 4 || (reg_len % 4) != 0 || reg[0] > 0x0f) {
+                printf("pmu: %s/%s has invalid reg for RTC\n", bus, adt_get_name(adt, node));
+                return -1;
+            }
             if (ADT_GETPROP(adt, node, "info-rtc", &rtc_base) != sizeof(rtc_base) ||
-                rtc_base == 0 || rtc_base > 0x10000 - 6)
-                continue;
+                rtc_base == 0 || rtc_base > 0x10000 - 6) {
+                printf("pmu: %s/%s has invalid info-rtc\n", bus, adt_get_name(adt, node));
+                return -1;
+            }
+            if (!offp || (off_prop_len != 4 && off_prop_len != 8)) {
+                printf("pmu: %s/%s has invalid info-clock_offset length %u\n", bus,
+                       adt_get_name(adt, node), off_prop_len);
+                return -1;
+            }
 
             u32 obase = offp[0];
-            u32 olen = (off_prop_len >= 8) ? offp[1] : 6;
-            if ((olen != 6 && olen != 8) || obase == 0 || obase > 0x10000 - olen)
-                continue;
+            u32 olen = (off_prop_len == 8) ? offp[1] : 6;
+            if ((olen != 6 && olen != 8) || obase == 0 || obase > 0x10000 - olen ||
+                (rtc_base < obase + olen && obase < rtc_base + 6)) {
+                printf("pmu: %s/%s has invalid RTC offset range (rtc=0x%x off=0x%x/%u)\n", bus,
+                       adt_get_name(adt, node), rtc_base, obase, olen);
+                return -1;
+            }
 
-            bool is_primary =
-                (ADT_GETPROP(adt, node, "is-primary", &primary) == sizeof(primary) && primary == 1);
-            if (is_primary) {
-                snprintf(path, path_len, "/arm-io/%s", bus);
-                *addr = reg[0] & 0x0f;
-                *rtc_reg = (u16)rtc_base;
-                *off_reg = (u16)obase;
-                *off_len = (u8)olen;
-                return 0;
+            int n = snprintf(found_path, sizeof(found_path), "/arm-io/%s", bus);
+            if (n < 0 || (size_t)n >= sizeof(found_path) || (size_t)n >= path_len) {
+                printf("pmu: %s path too long for RTC\n", bus);
+                return -1;
             }
-            if (!have_fallback) {
-                snprintf(fb_path, sizeof(fb_path), "/arm-io/%s", bus);
-                fb_addr = reg[0] & 0x0f;
-                fb_rtc_reg = (u16)rtc_base;
-                fb_off_reg = (u16)obase;
-                fb_off_len = (u8)olen;
-                have_fallback = true;
-            }
+
+            found_addr = (u8)reg[0];
+            found_rtc_reg = (u16)rtc_base;
+            found_off_reg = (u16)obase;
+            found_off_len = (u8)olen;
+            found = true;
         }
     }
 
-    if (have_fallback) {
-        snprintf(path, path_len, "%s", fb_path);
-        *addr = fb_addr;
-        *rtc_reg = fb_rtc_reg;
-        *off_reg = fb_off_reg;
-        *off_len = fb_off_len;
-        return 0;
+    if (!found) {
+        printf("pmu: no primary SPMI PMU RTC node found\n");
+        return -1;
     }
 
-    printf("pmu: no SPMI PMU RTC node found\n");
-    return -1;
+    snprintf(path, path_len, "%s", found_path);
+    *addr = found_addr;
+    *rtc_reg = found_rtc_reg;
+    *off_reg = found_off_reg;
+    *off_len = found_off_len;
+    return 0;
 }
 
 /*
@@ -387,8 +403,6 @@ int pmu_read_rtc_epoch(u64 *out_epoch)
     } else {
         u64 raw_off = pmu_read_le64(off_buf);
         u64 cnt_sec = cnt48 >> 16;
-        if (!raw_off)
-            return -1;
         s64 off_sec = (s64)raw_off;
         if (off_sec > (s64)(0x7fffffffffffffffULL - cnt_sec))
             return -1;
@@ -438,8 +452,8 @@ int pmu_write_rtc_epoch(u64 target_epoch)
             }
             pmu_write_le48((u64)off32k & 0xffffffffffffULL, off_buf);
         } else {
-            u64 rounded_sec = (cnt48 + 0x8000ULL) >> 16;
-            s64 off_sec = (s64)target_epoch - (s64)rounded_sec;
+            u64 cnt_sec = cnt48 >> 16;
+            s64 off_sec = (s64)target_epoch - (s64)cnt_sec;
             pmu_write_le64((u64)off_sec, off_buf);
         }
         ret = spmi_ext_write_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_off_reg, off_buf, off_len);

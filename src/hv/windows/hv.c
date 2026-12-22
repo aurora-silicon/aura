@@ -1006,6 +1006,8 @@ static void hv_trap_smc_chicken(void)
     sysop("isb");
 }
 
+static void hv_rtc_reset_hook(void);
+
 int hv_init(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -1105,6 +1107,7 @@ int hv_init(void)
     hv_wdt_init();
 
     hv_pt_init();
+    hv_rtc_reset_hook();
     hv_nv2_init();
     if (hv_map_hook(0, handle_zero_page_read, 0x4000) < 0) {
         printf("HV: failed to map Windows zero-page probe hook\n");
@@ -1961,10 +1964,17 @@ static bool hv_rtc_mmio(struct exc_info *ctx, u64 addr, u64 *val, bool write, in
     return true;
 }
 
-void hv_rtc_guest_entered(void)
+static void hv_rtc_reset_hook(void)
+{
+    spin_lock(&hv_rtc_lock);
+    hv_rtc_hooked = false;
+    spin_unlock(&hv_rtc_lock);
+}
+
+static bool hv_rtc_ensure_hooked(void)
 {
     if (pmu_rtc_init() < 0)
-        return;
+        return false;
 
     spin_lock(&hv_rtc_lock);
     if (!hv_rtc_hooked) {
@@ -1973,7 +1983,14 @@ void hv_rtc_guest_entered(void)
         else
             printf("HV: RTC: failed to hook ACPI000E MMIO page 0x%lx\n", HV_RTC_BASE);
     }
+    bool hooked = hv_rtc_hooked;
     spin_unlock(&hv_rtc_lock);
+    return hooked;
+}
+
+void hv_rtc_guest_entered(void)
+{
+    (void)hv_rtc_ensure_hooked();
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
@@ -2404,9 +2421,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                               "aura,rtc-hvc-v1", &one, sizeof(one)))
                 printf("HV: standalone failed to insert /chosen/aura,rtc-hvc-v1\n");
-            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                              "aura,rtc-tad-v1", &one, sizeof(one)))
-                printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");
+            if (!(HV_RTC_BASE < mem_top && guest_phys_base < HV_RTC_BASE + HV_RTC_SIZE) &&
+                hv_rtc_ensure_hooked()) {
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  "aura,rtc-tad-v1", &one, sizeof(one)))
+                    printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");
+            }
         }
     }
     struct hv_j313_gpu_regions j313_gpu;
