@@ -2,7 +2,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::*;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::c_size_t;
 
@@ -456,77 +456,10 @@ impl ADTNode {
         unsafe { &*self.node }.named_prop(name)
     }
 
-    // GPU initialization retains the string after the root handle drops.
-    pub fn compatible(&self, index: usize) -> Option<&'static str> {
-        intern_compatible(unsafe { &*self.node }.compatible(index)?)
+    // As with named_prop, the node's read lease protects the borrowed bytes.
+    pub fn compatible(&self, index: usize) -> Option<&str> {
+        unsafe { &*self.node }.compatible(index)
     }
-}
-
-// A length byte followed by UTF-8 bytes. ADT strings cannot contain NUL.
-// Each byte changes from zero to its final value at most once. Contenders
-// can finish a matching prefix even if its first writer was interrupted.
-static COMPAT_BYTES: [AtomicU8; 384] = [const { AtomicU8::new(0) }; 384];
-
-fn claim_byte(cell: &AtomicU8, byte: u8) -> u8 {
-    if !mmu_enabled() {
-        let old = cell.load(Ordering::Relaxed);
-        if old == 0 {
-            cell.store(byte, Ordering::Relaxed);
-            byte
-        } else {
-            old
-        }
-    } else {
-        match cell.load(Ordering::Acquire) {
-            0 => cell
-                .compare_exchange(0, byte, Ordering::AcqRel, Ordering::Acquire)
-                .map_or_else(|existing| existing, |_| byte),
-            old => old,
-        }
-    }
-}
-
-fn intern_compatible(value: &str) -> Option<&'static str> {
-    // These models select GPU quirks. They must remain available even after
-    // repeated host replacements have filled the boot-lifetime string space.
-    match value {
-        "" => return Some(""),
-        "J274AP" => return Some("J274AP"),
-        "J474sAP" => return Some("J474sAP"),
-        "J375cAP" => return Some("J375cAP"),
-        "J475cAP" => return Some("J475cAP"),
-        _ => {}
-    }
-    let len = u8::try_from(value.len()).ok()?;
-    let mut remaining = &COMPAT_BYTES[..];
-    while let Some((header, tail)) = remaining.split_first() {
-        // Never reserve a record that extends beyond the array. An existing
-        // shorter record still has to be skipped to find an earlier match.
-        let recorded = header.load(Ordering::Acquire);
-        let recorded = if recorded == 0 {
-            if tail.len() < value.len() {
-                return None;
-            }
-            claim_byte(header, len)
-        } else {
-            recorded
-        };
-        let (bytes, rest) = tail.split_at(recorded as usize);
-        if recorded == len
-            && bytes
-                .iter()
-                .zip(value.bytes())
-                .all(|(cell, b)| claim_byte(cell, b) == b)
-        {
-            // SAFETY: every byte now equals the input UTF-8 and will only be
-            // read from here on. AtomicU8 has the size and alignment of u8.
-            let immutable =
-                unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
-            return Some(unsafe { core::str::from_utf8_unchecked(immutable) });
-        }
-        remaining = rest;
-    }
-    None
 }
 
 pub fn get_reg_container(
