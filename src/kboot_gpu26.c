@@ -735,16 +735,9 @@ static int gpu26_publish_segments(void *dt, const struct t8122_gpu_fw *fw)
     return 0;
 }
 
-static int t8122_gpu_publish(void *dt, void *arg)
+/* The M3 MacBook Air on macOS 26.6.2 firmware (t8122_25g83.h). */
+static int t8122_gpu_publish_26(void *dt, const struct t8122_gpu_fw *fw)
 {
-    const struct t8122_gpu_fw *fw = arg;
-
-    if (gpu26_publish_regions(dt, fw) || gpu26_publish_segments(dt, fw))
-        return -1;
-
-    if (os_firmware.version == V27_2)
-        return t8122_gpu_publish_27(dt, fw);
-
     int chosen = fdt_path_offset(dt, "/chosen"), len;
     int dcp = fdt_path_offset(dt, "dcp");
     const fdt32_t *profile =
@@ -789,6 +782,18 @@ static int t8122_gpu_publish(void *dt, void *arg)
 
     t8122_gpu_log(fw, enable ? "enabled (" T8122_GPU_OPT_IN ")" : "left disabled");
     return 0;
+}
+
+static int t8122_gpu_publish(void *dt, void *arg)
+{
+    const struct t8122_gpu_fw *fw = arg;
+
+    if (gpu26_publish_regions(dt, fw) || gpu26_publish_segments(dt, fw))
+        return -1;
+
+    if (os_firmware.version == V27_2)
+        return t8122_gpu_publish_27(dt, fw);
+    return t8122_gpu_publish_26(dt, fw);
 }
 
 struct t8122_gpu_range {
