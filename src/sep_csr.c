@@ -1280,7 +1280,8 @@ static int dma_window_span(const void *dt, u64 *base, u64 *offset, u64 bytes)
     /*
      * No declared window: the first-generation DARTs (apple,t8103-dart and apple,t6000-dart, the
      * M1-family SEP DARTs) take plain 32-bit IOVAs, as Linux maps them with a 32-bit DMA mask, so
-     * the window is one 16 KiB page above 0 up to 4 GiB. Later DARTs keep the BIT(40) default.
+     * the window is one 16 KiB page above 0 up to 4 GiB. Later DARTs keep the BIT(40) default,
+     * except on T602x: that SEP takes only 32-bit addresses, so it is left to Linux.
      */
     bool v1 = dart >= 0 && (!fdt_node_check_compatible(dt, dart, "apple,t8103-dart") ||
                             !fdt_node_check_compatible(dt, dart, "apple,t6000-dart"));
@@ -1291,6 +1292,9 @@ static int dma_window_span(const void *dt, u64 *base, u64 *offset, u64 bytes)
     } else if (v1) {
         *base = SEP_HANDOFF_NO_WINDOW_IOVA_BASE;
         rlen = SEP_HANDOFF_NO_WINDOW_IOVA_END - SEP_HANDOFF_NO_WINDOW_IOVA_BASE;
+    } else if (dart >= 0 && !fdt_node_check_compatible(dt, dart, "apple,t6020-dart")) {
+        printf("SEP CSR: payload DT declares no DMA window for the T602x SEP DART\n");
+        return -1;
     } else {
         *base = SEP_HANDOFF_DEFAULT_IOVA_BASE;
         rlen = UINT64_MAX;

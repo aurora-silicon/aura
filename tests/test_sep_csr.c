@@ -1515,9 +1515,28 @@ static void test_cold_sep_boot(void)
     /* No declared window on a later DART: the BIT(40) default, as before. */
     assert(!fdt_delprop(dt, sep, "apple,dma-range"));
     int dart_node = fdt_node_offset_by_phandle(dt, 3);
-    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6020-dart"));
+    assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6031-dart"));
     check(!sep_csr_dma_window(dt, &wb, &wo) && wb == SEP_HANDOFF_DEFAULT_IOVA_BASE,
           "cold: a later DART with no declared window keeps the BIT(40) default");
+    /* T602x: the SEP cannot use that default, so no declared window means no takeover. */
+    static const char t602x[] = "apple,t6020-dart\0apple,t8110-dart";
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop(dt, dart_node, "compatible", t602x, sizeof(t602x)));
+    check(sep_csr_dma_window(dt, &wb, &wo) == -1 && sep_csr_cold_fw_iova(dt, size, &iova) == -1,
+          "T602x SEP DART with no declared window is refused, warm and cold");
+    /* The window the T602x device tree declares: 32-bit IOVAs, translated at 1 TiB. */
+    fdt64_t low[] = {cpu_to_fdt64(0x4000), cpu_to_fdt64(0xffff0000)};
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop(dt, dart_node, "apple,dma-range", low, sizeof(low)));
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_u64(dt, dart_node, "apple,dma-offset", 1ULL << 40));
+    check(!sep_csr_dma_window(dt, &wb, &wo) && wb == 0x4000 && wo == 1ULL << 40 &&
+              !sep_csr_cold_fw_iova(dt, size, &iova) && iova + size <= 1ULL << 32,
+          "T602x SEP DART with its declared window keeps every IOVA below 4 GiB");
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_delprop(dt, dart_node, "apple,dma-range"));
+    dart_node = fdt_node_offset_by_phandle(dt, 3);
+    assert(!fdt_setprop_u64(dt, dart_node, "apple,dma-offset", 0));
     /* A first-generation DART that declares no window (M1 family): 32-bit IOVAs from 16 KiB. */
     dart_node = fdt_node_offset_by_phandle(dt, 3);
     assert(!fdt_setprop_string(dt, dart_node, "compatible", "apple,t6000-dart"));
