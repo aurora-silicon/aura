@@ -9,6 +9,7 @@
 #include "asc.h"
 #include "assert.h"
 #include "boot_options.h"
+#include "bringup_t8152.h"
 #include "clk.h"
 #include "ctxr_exec.h"
 #include "dapf.h"
@@ -22,8 +23,6 @@
 #include "heapblock.h"
 #include "iodev.h"
 #include "isp.h"
-#include "j813_n1.h"
-#include "j873.h"
 #include "kboot_atc.h"
 #include "kboot_audio.h"
 #include "kboot_display_facts.h"
@@ -39,6 +38,7 @@
 #include "memory.h"
 #include "nvme.h"
 #include "pcie.h"
+#include "pcie_t8142.h"
 #include "pmgr.h"
 #include "rtkit.h"
 #include "sart.h"
@@ -16578,7 +16578,7 @@ static int kboot_boot_t8152(void *kernel)
     }
     if (kboot_move_to_exec_window(&kernel))
         return -1;
-    j873_usb_prep_host0();
+    t8152_usb_prep_host0();
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;
@@ -17061,7 +17061,7 @@ int kboot_prepare_dt(void *fdt)
 #endif
 
     /* J813: train the N1 Wi-Fi/Bluetooth link, or disable its ECAM host. */
-    if (j813_n1_prepare(dt))
+    if (t8142_radio_prepare(dt))
         bail("FDT: J813 N1 preparation failed\n");
 
     /* Fail-soft: one malformed or unmatched ADT table must not stop boot. */

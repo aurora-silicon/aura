@@ -42,12 +42,12 @@ static void watchdog_init(void) {}
 static int smp_init(void) { return 0; }
 static void debugport_powerup(void) {}
 static int pmgr_init(void) { return 0; }
-static void j873_usb_prep(void) {}
-static void j873_n1_power(void) {}
-static void j873_sdreader_power(void) {}
-static void j873_pcie_prep(void) {}
+static void t8152_usb_prep(void) {}
+static void t8152_n1_power(void) {}
+static void t8152_sdreader_power(void) {}
+static void t8152_pcie_prep(void) {}
 static void debugport_check(void) {}
-static void j873_usb_wake_hpms(void) {}
+static void t8152_usb_wake_hpms(void) {}
 static void mdelay(int ms) {}
 
 /* The boot under test */
@@ -74,8 +74,8 @@ static _Noreturn void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
 '''
 
 
-def j873g_source():
-    start = MAIN.index("static void j873g_debugport_check(void)")
+def t8152_source():
+    start = MAIN.index("static void t8152_debugport_check(void)")
     return MAIN[start:MAIN.index("void aura_main(void)", start)]
 
 
@@ -86,7 +86,7 @@ def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):
     fallback = (ROOT / "src/proxy_fallback.c").read_text()
     fallback = fallback[fallback.index("bool proxy_fallback("):]
     stubs = J873G_STUBS + "#define ESP_STAGE2 1\n" + window + "\n"
-    harness = stubs + fallback + j873g_source() + r'''
+    harness = stubs + fallback + t8152_source() + r'''
 static void boot(bool arg, bool may, bool ok)
 {
     proxy_arg = arg;
@@ -94,7 +94,7 @@ static void boot(bool arg, bool may, bool ok)
     payload_ok = ok;
     payloads = proxies = reboots = waited = 0;
     if (!setjmp(out))
-        j873g_run_proxy();
+        t8152_run_proxy();
 }
 
 int main(void)
@@ -200,7 +200,7 @@ static int payload_run(void) { payloads++; return -1; }
 
 def stage1_source():
     start = MAIN.index("/* Stage 1 runs at most one proxy window per boot")
-    return MAIN[start:MAIN.index("static void j873g_debugport_check(void)", start)]
+    return MAIN[start:MAIN.index("static void t8152_debugport_check(void)", start)]
 
 
 def test_release_stage1_gives_no_host_an_unrequested_proxy(tmp_path):

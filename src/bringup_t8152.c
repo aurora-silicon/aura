@@ -18,7 +18,7 @@
  * and anything else is left alone.
  */
 
-#include "j873.h"
+#include "bringup_t8152.h"
 #include "adt.h"
 #include "adt_gpio.h"
 #include "malloc.h"
@@ -31,7 +31,7 @@
 
 #define POLL_US 1000000
 
-struct j873_usb {
+struct t8152_usb {
     unsigned id;
     u64 aon, bank, gate, dart0, dart1, pipe, phy, evt, dwc;
     bool has_hpm;
@@ -43,7 +43,7 @@ struct j873_usb {
  * so it is left cold here and only brought up in host mode on Linux handoff
  * (j873_usb_prep_host0()).
  */
-static const struct j873_usb j873_usb0 = {
+static const struct t8152_usb t8152_usb0 = {
     .id = 0,
     .aon = 0x308290100,
     .bank = 0x303a14700,
@@ -57,7 +57,7 @@ static const struct j873_usb j873_usb0 = {
     .has_hpm = true,
 };
 
-static const struct j873_usb j873_usb[] = {
+static const struct t8152_usb t8152_usb[] = {
     {
         .id = 1,
         .aon = 0x308290140,
@@ -106,7 +106,7 @@ static const struct j873_usb j873_usb[] = {
  * DWC3 and PIPE handler registers are at the addresses below. The power, DART and PHY registers
  * are the same block's on this chip.
  */
-static bool j873_usb_described(const struct j873_usb *u)
+static bool t8152_usb_described(const struct t8152_usb *u)
 {
     char path[24];
     int trace[8];
@@ -120,8 +120,8 @@ static bool j873_usb_described(const struct j873_usb *u)
 }
 
 /* Locate the port controller under whichever SPMI bus the board's ADT wires it to. */
-static bool j873_hpm_find(const struct j873_usb *u, char *bus, size_t bus_len, char *path,
-                          size_t path_len)
+static bool t8152_hpm_find(const struct t8152_usb *u, char *bus, size_t bus_len, char *path,
+                           size_t path_len)
 {
     static const char *const buses[] = {"/arm-io/nub-spmi-a0", "/arm-io/nub-spmi-a1"};
 
@@ -156,11 +156,11 @@ static int wait32(u64 addr, u32 mask, u32 want, const char *what)
 
 /* iBoot leaves the port controller in power state 7, where it does not
  * detect a plug; wake it the way usb_init() does on other machines. */
-static int j873_hpm_wake(const struct j873_usb *u)
+static int t8152_hpm_wake(const struct t8152_usb *u)
 {
     char bus[32], path[48];
 
-    if (!j873_hpm_find(u, bus, sizeof(bus), path, sizeof(path)))
+    if (!t8152_hpm_find(u, bus, sizeof(bus), path, sizeof(path)))
         return 0;
     spmi_dev_t *spmi = spmi_init(bus);
     if (!spmi)
@@ -175,7 +175,7 @@ static int j873_hpm_wake(const struct j873_usb *u)
     return ret;
 }
 
-static int j873_usb_power(const struct j873_usb *u)
+static int t8152_usb_power(const struct t8152_usb *u)
 {
     u32 aon = read32(u->aon), psd = read32(u->bank + 0x80), gate = read32(u->gate);
 
@@ -201,7 +201,7 @@ static int j873_usb_power(const struct j873_usb *u)
     return wait32(u->gate, 0xf0, 0xf0, "gate");
 }
 
-static int j873_usb_phy_host(const struct j873_usb *u)
+static int t8152_usb_phy_host(const struct t8152_usb *u)
 {
     if (expect(u->aon, 1023, ~0, "AON") || expect(u->bank + 0x80, 0, 7, "PSD") ||
         expect(u->gate, 1023, ~0, "gate") || expect(u->dart0 + 0xc00, 0, ~0, "DART0") ||
@@ -249,23 +249,23 @@ static int j873_usb_phy_host(const struct j873_usb *u)
     return 0;
 }
 
-static bool j873_usb_is_up(const struct j873_usb *u)
+static bool t8152_usb_is_up(const struct t8152_usb *u)
 {
     return read32(u->aon) == 1023 && !(read32(u->bank + 0x80) & 7) && read32(u->gate) == 1023 &&
            (read32(u->dwc + 0xc110) & 0x3000) == 0x1000;
 }
 
-static int j873_usb_prep_one(const struct j873_usb *u)
+static int t8152_usb_prep_one(const struct t8152_usb *u)
 {
     int ret = 0;
 
-    if (j873_usb_is_up(u)) {
+    if (t8152_usb_is_up(u)) {
         printf("j873: usb-drd%u already in host mode\n", u->id);
         return 0;
     }
-    if (j873_hpm_wake(u))
+    if (t8152_hpm_wake(u))
         ret = -1;
-    if (j873_usb_power(u) || j873_usb_phy_host(u)) {
+    if (t8152_usb_power(u) || t8152_usb_phy_host(u)) {
         printf("j873: usb-drd%u setup failed\n", u->id);
         return -1;
     }
@@ -290,31 +290,31 @@ static int j873_usb_prep_one(const struct j873_usb *u)
     return ret;
 }
 
-int j873_usb_prep(void)
+int t8152_usb_prep(void)
 {
     int ret = 0;
 
-    for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
-        if (j873_usb_described(&j873_usb[i]) && j873_usb_prep_one(&j873_usb[i]))
+    for (size_t i = 0; i < ARRAY_SIZE(t8152_usb); i++)
+        if (t8152_usb_described(&t8152_usb[i]) && t8152_usb_prep_one(&t8152_usb[i]))
             ret = -1;
     return ret;
 }
 
-int j873_usb_prep_host0(void)
+int t8152_usb_prep_host0(void)
 {
-    if (!j873_usb_described(&j873_usb0))
+    if (!t8152_usb_described(&t8152_usb0))
         return -1;
-    return j873_usb_prep_one(&j873_usb0);
+    return t8152_usb_prep_one(&t8152_usb0);
 }
 
 /* Wake the USB hosts' port controllers again after something sent them back to sleep. */
-void j873_usb_wake_hpms(void)
+void t8152_usb_wake_hpms(void)
 {
-    if (j873_usb_described(&j873_usb0) && j873_usb_is_up(&j873_usb0))
-        j873_hpm_wake(&j873_usb0);
-    for (size_t i = 0; i < ARRAY_SIZE(j873_usb); i++)
-        if (j873_usb_described(&j873_usb[i]))
-            j873_hpm_wake(&j873_usb[i]);
+    if (t8152_usb_described(&t8152_usb0) && t8152_usb_is_up(&t8152_usb0))
+        t8152_hpm_wake(&t8152_usb0);
+    for (size_t i = 0; i < ARRAY_SIZE(t8152_usb); i++)
+        if (t8152_usb_described(&t8152_usb[i]))
+            t8152_hpm_wake(&t8152_usb[i]);
 }
 
 /*
@@ -326,7 +326,7 @@ void j873_usb_wake_hpms(void)
  * faults the DART). Port bring-up is left to Linux pcie-apple.
  */
 /* The ADT's apcie, when it is the T8152 block at the addresses this file programs. */
-static int j873_apcie_described(u64 *rc, u64 *phy, u64 *phyphy, u32 *lane_cfg)
+static int t8152_apcie_described(u64 *rc, u64 *phy, u64 *phyphy, u32 *lane_cfg)
 {
     int path[8];
     u64 size;
@@ -347,19 +347,19 @@ static int j873_apcie_described(u64 *rc, u64 *phy, u64 *phyphy, u32 *lane_cfg)
 }
 
 /* A port's DART tunables, where the ADT has that port's DART. */
-static int j873_apcie_dart_tunables(const char *dart)
+static int t8152_apcie_dart_tunables(const char *dart)
 {
     if (adt_path_offset(adt, dart) < 0)
         return 0;
     return tunables_apply_local(dart, "dart-tunables-instance-0", 0);
 }
 
-int j873_pcie_prep(void)
+int t8152_pcie_prep(void)
 {
     u64 rc, phy, phyphy;
     u32 lane_cfg;
 
-    if (j873_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
+    if (t8152_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
         return -1;
     if (!(read32(rc + 0x50) & 1)) {
         printf("j873: apcie: root complex not enabled by iBoot, not touching it\n");
@@ -386,8 +386,8 @@ int j873_pcie_prep(void)
     set32(phy + 0x4000, 1);
     write32(rc + 4, lane_cfg);
 
-    if (j873_apcie_dart_tunables("/arm-io/dart-apcie0") < 0 ||
-        j873_apcie_dart_tunables("/arm-io/dart-apcie2") < 0) {
+    if (t8152_apcie_dart_tunables("/arm-io/dart-apcie0") < 0 ||
+        t8152_apcie_dart_tunables("/arm-io/dart-apcie2") < 0) {
         printf("j873: apcie: DART tunables failed\n");
         return -1;
     }
@@ -401,12 +401,12 @@ int j873_pcie_prep(void)
  * level 0, then 1; without it the port 0 link stays in detect. Only on the
  * apcie this file brings up; the reset itself is whatever the ADT names.
  */
-int j873_n1_power(void)
+int t8152_n1_power(void)
 {
     u64 rc, phy, phyphy;
     u32 lane_cfg;
 
-    if (j873_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
+    if (t8152_apcie_described(&rc, &phy, &phyphy, &lane_cfg))
         return -1;
 
     int ret = smc_adt_function_reset("/arm-io/apcie/pci-bridge0", 10);
@@ -419,7 +419,7 @@ int j873_n1_power(void)
  * Power the PCIe SD card reader on T8152 boards whose ADT describes an SMC
  * function-sd_pwr_en gate (e.g. J804). Boards without one are left alone.
  */
-int j873_sdreader_power(void)
+int t8152_sdreader_power(void)
 {
     static const char *const paths[] = {
         "/pcie-sdreader-helper",

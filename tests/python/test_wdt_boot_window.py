@@ -240,8 +240,8 @@ static bool aic_init(void) { return true; }
 #define NOOP(name) static void name(void) {}
 NOOP(firmware_init) NOOP(heapblock_init) NOOP(mmu_init) NOOP(mmu_shutdown)
 NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
-NOOP(j873_usb_prep) NOOP(j873_usb_wake_hpms) NOOP(j873_n1_power)
-NOOP(j873_sdreader_power) NOOP(j873_pcie_prep) NOOP(tps6598x_enable_debugusb)
+NOOP(t8152_usb_prep) NOOP(t8152_usb_wake_hpms) NOOP(t8152_n1_power)
+NOOP(t8152_sdreader_power) NOOP(t8152_pcie_prep) NOOP(tps6598x_enable_debugusb)
 NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
 NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
 NOOP(stage1_log_flush)
@@ -292,8 +292,8 @@ static void entered(u64 a, u64 b, u64 c, u64 d, u64 e)
 }
 '''
     functions = '\n'.join(function_body(source, signature) for signature in (
-        'static void watchdog_init(void)', 'static void j873g_debugport_check(void)',
-        'static void j873g_run_proxy(void)', 'void aura_main(void)',
+        'static void watchdog_init(void)', 'static void t8152_debugport_check(void)',
+        'static void t8152_run_proxy(void)', 'void aura_main(void)',
     ))
     run(tmp_path, r'''
     for (unsigned chip = 0; chip < 2; chip++)
