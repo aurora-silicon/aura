@@ -208,7 +208,10 @@ def function_body(source, signature):
     ('CHAINLOADING', 'ESP_STAGE2', 'BRINGUP'),
 ])
 def test_boot_paths_keep_the_watchdog_until_handoff(tmp_path, flags):
-    """Run main's real T8152 and generic paths, including proxy attach and trial handoff."""
+    """Run main's real T8152 and generic paths, including proxy attach and trial handoff.
+
+    Both must clear iBoot's failed-boot count once, before a payload or the proxy can stop them.
+    """
     source = (ROOT / 'src/main.c').read_text()
     stubs = r'''
 #include <setjmp.h>
@@ -242,7 +245,7 @@ NOOP(firmware_init) NOOP(heapblock_init) NOOP(mmu_init) NOOP(mmu_shutdown)
 NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
 NOOP(t8152_usb_prep) NOOP(t8152_usb_wake_hpms) NOOP(t8152_n1_power)
 NOOP(t8152_sdreader_power) NOOP(t8152_pcie_prep) NOOP(tps6598x_enable_debugusb)
-NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
+NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record)
 NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
 NOOP(stage1_log_flush)
 
@@ -252,10 +255,12 @@ static struct {
 } next_stage;
 static jmp_buf handoff;
 static bool boot_expected;
-static unsigned payloads, proxies;
+static unsigned payloads, proxies, clears;
+static int pmu_clear_panic_counter(void) { clears++; return 0; }
 static int payload_run(void)
 {
     payloads++;
+    assert(clears == 1);
     assert(wdt_boot_watchdog_armed() == boot_expected);
     assert(regs[WDT_CTL/4] == (trial || boot_expected ? 4u : 0u));
     if (trial || boot_expected)
@@ -266,6 +271,7 @@ static int uartproxy_run(void *start)
 {
     (void)start;
     proxies++;
+    assert(clears == 1);
     assert(wdt_boot_watchdog_armed() == boot_expected);
     wdt_host_attached();
     assert(!wdt_boot_watchdog_armed());
@@ -311,7 +317,7 @@ static void entered(u64 a, u64 b, u64 c, u64 d, u64 e)
         /* Firmware left both watchdogs running. */
         regs[WDT_CTL/4] = 4;
         secondary_value = 1;
-        payloads = proxies = 0;
+        payloads = proxies = clears = 0;
         next_stage.entry = entered;
         if (!setjmp(handoff))
             aura_main();

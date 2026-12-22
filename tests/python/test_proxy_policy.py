@@ -46,6 +46,7 @@ static void t8152_usb_prep(void) {}
 static void t8152_n1_power(void) {}
 static void t8152_sdreader_power(void) {}
 static void t8152_pcie_prep(void) {}
+static int pmu_clear_panic_counter(void) { return 0; }
 static void debugport_check(void) {}
 static void t8152_usb_wake_hpms(void) {}
 static void mdelay(int ms) {}
