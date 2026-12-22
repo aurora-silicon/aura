@@ -494,7 +494,7 @@ static void run_case(const char *name)
         build_t6040(dt, sizeof(dt), "apple,j614s", false, false);
         assert(!kboot_setup_atc(dt));
         expect_j614s(dt);
-        assert(kboot_j614s_hdmi_ready());
+        assert(!kboot_hdmi_tuning_failed());
         return;
     }
 

@@ -1314,13 +1314,13 @@ static const struct j614s_atc_tunable j614s_atc_tunables[] = {
     {"tunable_LINK_REGS_DEFAULT", "apple,tunable-link", "dwc3-apple", 0, 0x300, 0x800, true, true},
 };
 
-static bool j614s_hdmi_ready;
+static bool hdmi_tuning_failed;
 static const char *const j614s_phys[] = {"/phy@382a90000", "/phy@38aa90000", "/phy@392a90000",
                                          "/phy@39aa90000"};
 
-bool kboot_j614s_hdmi_ready(void)
+bool kboot_hdmi_tuning_failed(void)
 {
-    return j614s_hdmi_ready;
+    return hdmi_tuning_failed;
 }
 static const char *const j614s_controllers[] = {"/usb@382280000", "/usb@38a280000",
                                                 "/usb@392280000"};
@@ -1713,18 +1713,43 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
     }
 }
 
+/* A list of the tree's own. The USB2 device pair does not count: the export replaces it. */
+static bool t6041_phy_is_tuned(const void *dt, int phy)
+{
+    int prop;
+
+    fdt_for_each_property_offset(prop, dt, phy)
+    {
+        const char *name;
+
+        if (fdt_getprop_by_offset(dt, prop, &name, NULL) && !strncmp(name, "apple,tunable-", 14) &&
+            strcmp(name, "apple,tunable-usb2-default") && strcmp(name, "apple,tunable-usb2-device"))
+            return true;
+    }
+    return false;
+}
+
 /*
- * The M4 Max laptops (T6041 J614c and J616c) have the J614s's ATC: atc-phy,t6040
- * PHYs with the same tunable names on usb-drd0..2 and atc-phy0..3. Export the
- * USB ports' tunables the same way. Their HDMI PHY (port 3) keeps the tunables its
+ * T6041 has the J614s's ATC: atc-phy,t6040 PHYs with the same tunable names on usb-drd0..2 and
+ * atc-phy0..3. The Mac Studio's device tree carries tunables on every USB PHY and keeps them.
+ * The M4 Max laptops' trees leave them to the ADT, and older ones carry them on two of the three
+ * ports only: with one of the PHYs of ports 0..2 untuned, export all three the same way as the
+ * J614s's. PHYs the tree disables count too, since the export enables the ports. One list on each
+ * of the three stops the export, so a tree must carry all of its lists or leave a PHY without any.
+ * Port 3, the laptops' HDMI PHY and the Mac Studio's fourth USB-C port, keeps the tunables its
  * device tree describes, so it is left alone.
  */
-static bool t6041_max_atc(void *dt)
+static bool t6041_atc_from_adt(const void *dt)
 {
-    return chip_id == T6041 && ((adt_is_compatible(adt, 0, "J614cAP") &&
-                                 !fdt_node_check_compatible(dt, 0, "apple,j614c")) ||
-                                (adt_is_compatible(adt, 0, "J616cAP") &&
-                                 !fdt_node_check_compatible(dt, 0, "apple,j616c")));
+    if (chip_id != T6041)
+        return false;
+    for (int port = 0; port < 3; port++) {
+        int phy = fdt_path_offset(dt, j614s_phys[port]);
+
+        if (phy >= 0 && !t6041_phy_is_tuned(dt, phy))
+            return true;
+    }
+    return false;
 }
 
 /* T8142 DP uses two banks outside the core; missing DP tuning leaves USB usable. */
@@ -1777,8 +1802,9 @@ int kboot_setup_atc(void *dt)
 {
     char adt_path[32];
     char fdt_alias[32];
-    bool t6041_max = t6041_max_atc(dt);
+    bool t6041_adt = t6041_atc_from_adt(dt);
 
+    hdmi_tuning_failed = false;
     if (fdt_node_offset_by_compatible(dt, -1, "apple,t6050-combo-phy") >= 0) {
         t6050_setup_atc(dt);
         return 0;
@@ -1786,22 +1812,21 @@ int kboot_setup_atc(void *dt)
 
     if ((chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP") &&
          !fdt_node_check_compatible(dt, 0, "apple,j614s")) ||
-        t6041_max) {
+        t6041_adt) {
         int capacity = fdt_totalsize(dt);
         void *scratch = malloc(capacity);
-        j614s_hdmi_ready = false;
         for (size_t i = 0; i < ARRAY_SIZE(j614s_phys); i++) {
-            if (t6041_max && i == 3)
+            if (t6041_adt && i == 3)
                 break;
             int ret = scratch ? fdt_open_into(dt, scratch, capacity) : -1;
             if (!ret)
                 ret = j614s_export_atc(scratch, i);
             if (!ret) {
                 memcpy(dt, scratch, capacity);
-                if (i == 3)
-                    j614s_hdmi_ready = true;
             } else {
-                printf("FDT: %s ATC%zu tuning unavailable\n", t6041_max ? "T6041" : "J614s", i);
+                printf("FDT: %s ATC%zu tuning unavailable\n", t6041_adt ? "T6041" : "J614s", i);
+                if (i == 3)
+                    hdmi_tuning_failed = true;
                 int node = fdt_path_offset(dt, j614s_phys[i]);
                 if (node >= 0 && fdt_setprop_string(dt, node, "status", "disabled")) {
                     free(scratch);

@@ -6,6 +6,7 @@
 #include "types.h"
 
 int kboot_setup_atc(void *dt);
-bool kboot_j614s_hdmi_ready(void);
+/* The HDMI port's PHY was to get its tunables from the ADT, and did not. */
+bool kboot_hdmi_tuning_failed(void);
 
 #endif
