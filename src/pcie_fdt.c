@@ -408,10 +408,15 @@ static const struct {
     {"pcie-rc-gen4-shadow-tunables", "apple,tunable-rc-gen4", 0, true},
 };
 
-/* Adding to the host moves its port, so the port is looked up each time. */
-static int pcie_apcie_table_node(void *dt, int host, size_t i)
+/* Adding to the host moves its ports, so a port is looked up each time. */
+static int pcie_apcie_table_node(void *dt, int host, size_t i, u32 port)
 {
-    return pcie_apcie_tables[i].port ? fdt_subnode_offset(dt, host, "pci@0,0") : host;
+    char name[16];
+
+    if (!pcie_apcie_tables[i].port)
+        return host;
+    snprintf(name, sizeof(name), "pci@%u,0", port);
+    return fdt_subnode_offset(dt, host, name);
 }
 
 /* One ADT table onto a DT node as <offset mask value> records, whole or not at all. */
@@ -454,11 +459,22 @@ static int pcie_adt_table_fdt(void *dt, int node, int adt_node, int *path, const
     return n;
 }
 
-static int pcie_apcie_table_fdt(void *dt, int host, int adt_node, int *path, size_t i)
+/*
+ * One table, whole or not at all. A port's own window follows the host's
+ * windows, one stride of reg entries per port: reg[7] is port 0's.
+ */
+static int pcie_apcie_table_fdt(void *dt, int host, int adt_node, int *path, size_t i, u32 port,
+                                u32 stride)
 {
-    return pcie_adt_table_fdt(dt, pcie_apcie_table_node(dt, host, i), adt_node, path,
-                              pcie_apcie_tables[i].adt, pcie_apcie_tables[i].fdt,
-                              pcie_apcie_tables[i].reg);
+    int node = pcie_apcie_table_node(dt, host, i, port);
+    int reg = pcie_apcie_tables[i].reg;
+
+    if (node < 0)
+        return -1;
+    if (pcie_apcie_tables[i].port && reg)
+        reg += port * stride;
+    return pcie_adt_table_fdt(dt, node, adt_node, path, pcie_apcie_tables[i].adt,
+                              pcie_apcie_tables[i].fdt, reg);
 }
 
 /* The DT PCIe host whose "rc" window is the ADT controller's reg[1]. */
@@ -517,8 +533,62 @@ bool pcie_os_restores_host_fdt(void *dt, const char *path)
     return false;
 }
 
+/* The reg entries per port after the host's seven, from the controller's #ports, or 0. */
+static u32 pcie_apcie_port_stride(int adt_node, u32 *nports)
+{
+    const u32 *ports;
+    u32 len, entries;
+
+    *nports = 0;
+    ports = adt_getprop(adt, adt_node, "#ports", &len);
+    if (!ports || len != sizeof(*ports) || !*ports || *ports > 8 ||
+        !adt_getprop(adt, adt_node, "reg", &len) || len % 16)
+        return 0;
+    entries = len / 16;
+    if (entries < 7 + 3 * *ports || (entries - 7) % *ports)
+        return 0;
+    *nports = *ports;
+    return (entries - 7) / *ports;
+}
+
+/*
+ * Another root port's own four tables, from its pci-bridgeN to the DT's pci@N,0: all four or
+ * none. A port the ADT or the DT doesn't have publishes nothing; one that fails takes nothing
+ * from port 0 or the host.
+ */
+static int pcie_apcie_port_publish(void *dt, int host, const char *apcie, int *path, u32 port,
+                                   u32 stride, u32 nports)
+{
+    char bridge[32], name[16];
+    int adt_bridge, records = 0;
+
+    snprintf(bridge, sizeof(bridge), "%s/pci-bridge%u", apcie, port);
+    snprintf(name, sizeof(name), "pci@%u,0", port);
+    adt_bridge = adt_path_offset(adt, bridge);
+    if (adt_bridge < 0 || fdt_subnode_offset(dt, host, name) < 0)
+        return 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(pcie_apcie_tables); i++) {
+        if (!pcie_apcie_tables[i].port)
+            continue;
+        int n = (stride && port < nports)
+                    ? pcie_apcie_table_fdt(dt, host, adt_bridge, path, i, port, stride)
+                    : -1;
+        if (n < 0) {
+            for (size_t j = 0; j < i; j++)
+                if (pcie_apcie_tables[j].port)
+                    fdt_delprop(dt, pcie_apcie_table_node(dt, host, j, port),
+                                pcie_apcie_tables[j].fdt);
+            printf("FDT: %s port %u tables left out\n", apcie, port);
+            return -1;
+        }
+        records += n;
+    }
+    return records;
+}
+
 /* 0 on a Mac whose ANS doesn't run on the APCIe block: nothing to publish. */
-static int pcie_apcie_tables_publish(void *dt, const char *apcie)
+static int pcie_apcie_tables_publish(void *dt, const char *apcie, u32 *ports)
 {
     char bridge[32];
     int path[8], bridge_path[8];
@@ -536,10 +606,22 @@ static int pcie_apcie_tables_publish(void *dt, const char *apcie)
     /* Properties added to the host or its port leave the host's offset as it is. */
     for (size_t i = 0; i < ARRAY_SIZE(pcie_apcie_tables); i++) {
         int from = pcie_apcie_tables[i].port ? adt_bridge : adt_node;
-        int n = pcie_apcie_table_fdt(dt, host, from, path, i);
+        int n = pcie_apcie_table_fdt(dt, host, from, path, i, 0, 0);
         if (n < 0)
             return -1;
         records += n;
+    }
+    *ports = BIT(0);
+
+    /* Other root ports on the block (e.g. J604's SD reader on port 2) restart after it too. */
+    u32 nports;
+    u32 stride = pcie_apcie_port_stride(adt_node, &nports);
+    for (u32 port = 1; port < 8; port++) {
+        int n = pcie_apcie_port_publish(dt, host, apcie, path, port, stride, nports);
+        if (n > 0) {
+            records += n;
+            *ports |= BIT(port);
+        }
     }
 
     return records;
@@ -715,15 +797,17 @@ int pcie_apcie_tables_fdt(void *dt, int capacity)
         return -1;
     const char *apcie =
         adt_path_offset(adt, "/arm-io/apcie") >= 0 ? "/arm-io/apcie" : "/arm-io/apcie0";
+    u32 ports = 0;
     int ret = fdt_open_into(dt, staged, capacity);
     if (!ret)
-        ret = pcie_apcie_tables_publish(staged, apcie);
+        ret = pcie_apcie_tables_publish(staged, apcie, &ports);
     if (ret >= 0) {
         if (fdt_pack(staged))
             ret = -1;
         else {
             memcpy(dt, staged, fdt_totalsize(staged));
             printf("FDT: %s tables published, %d records\n", apcie, ret);
+            printf("FDT: %s port tables published for ports 0x%x\n", apcie, ports);
         }
     }
     free(staged);
