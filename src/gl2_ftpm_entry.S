@@ -70,7 +70,7 @@
  * All data/state/ro/mailbox/stack addresses are derived PC-relatively from
  * gl2_ftpm_code_base so the monitor works at any kernel virtual address.
  */
-.section .entry, "ax"
+.section .entry.head, "ax"
 .balign 0x4000
 
 .globl gl2_ftpm_code_base
@@ -162,10 +162,13 @@ gl2_ftpm_setup:
 	/* Point VBAR_GL1, GXF_ABORT_EL1, and GXF_ENTER_EL1 at fixed GL2 handlers */
 	add	x10, x9, #GL2_FTPM_VECTORS_OFF
 	msr	s3_6_c15_c10_2, x10	/* VBAR_GL1 */
+	mrs	x11, s3_6_c15_c1_2	/* GXF_CONFIG_EL1 */
+	tbnz	x11, #5, 3f		/* LOCK_STICKY already active */
 	add	x10, x9, #GL2_FTPM_ABORT_OFF
 	msr	s3_6_c15_c8_2, x10	/* GXF_ABORT_EL1 */
 	add	x10, x9, #GL2_FTPM_ENTRY_OFF
 	msr	s3_6_c15_c8_1, x10	/* GXF_ENTER_EL1 */
+3:
 
 	/*
 	 * Optionally lock SPRR_CONFIG:
@@ -331,8 +334,11 @@ gl2_ptmon_reset_body:
 	/* Arm GL2 exception vectors immediately upon entering GL2 */
 	add	x10, x19, #GL2_FTPM_VECTORS_OFF
 	msr	s3_6_c15_c10_2, x10	/* VBAR_GL1 */
+	mrs	x11, s3_6_c15_c1_2	/* GXF_CONFIG_EL1 */
+	tbnz	x11, #5, 1f		/* LOCK_STICKY already active */
 	add	x10, x19, #GL2_FTPM_ABORT_OFF
 	msr	s3_6_c15_c8_2, x10	/* GXF_ABORT_EL1 */
+1:
 	isb
 
 	mov	x20, x0
@@ -513,7 +519,7 @@ gl2_ptmon_reset_body:
  *   MMU on (TTBR1 = kernel_root_pa, TTBR0 = mon_ttbr0), SPRR locked (all),
  *   GXF_CONFIG_EL1 = EN.
  */
-.org GL2_FTPM_RESET_OFF
+.section .entry.reset, "ax"
 .globl gl2_ftpm_reset_entry
 gl2_ftpm_reset_entry:
 	b	.Lgl2_reset_body
@@ -712,7 +718,7 @@ gl2_ftpm_abort:
  * Calling convention:
  *   int64_t fn(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2)
  */
-.org GL2_FTPM_PREOS_OFF
+.section .entry.preos, "ax"
 .globl gl2_ftpm_preos_entry
 gl2_ftpm_preos_entry:
 	cmp	x0, #GL2_FTPM_OP_INFO
@@ -882,16 +888,29 @@ gl2_ptmon_return_epilogue:
 
 /*
  * Offset 0x0800: 2 KiB-aligned GL2 vector table for VBAR_GL1.
+ * The remaining 120 bytes in each 128-byte slot are linker-checked caves
+ * (.text.vcave0 .. .text.vcave15) inside the same 128 KiB RX CODE window.
  */
-.org GL2_FTPM_VECTORS_OFF
-.globl gl2_ftpm_vectors
-gl2_ftpm_vectors:
 #ifdef GL2_PTMON_BLOB
 	.macro gl2_vec slot
+	.section .entry.vec\slot, "ax"
+	.if \slot == 0
+	.globl gl2_ftpm_vectors
+gl2_ftpm_vectors:
+	.endif
 	mov	x15, #\slot
 	b	.Lgl2_abort_common
-	.balign 0x80
 	.endm
+#else
+	.macro gl2_vec slot
+	.section .entry.vec\slot, "ax"
+	.if \slot == 0
+	.globl gl2_ftpm_vectors
+gl2_ftpm_vectors:
+	.endif
+	b	gl2_ftpm_abort
+	.endm
+#endif
 	gl2_vec 0
 	gl2_vec 1
 	gl2_vec 2
@@ -909,6 +928,7 @@ gl2_ftpm_vectors:
 	gl2_vec 14
 	gl2_vec 15
 
+#ifdef GL2_PTMON_BLOB
 /*
  * Monitor entry prologue, exit epilogue, register-only crash recorder, and
  * non-silent abort/reset recovery live in .text (starts at 0x1000 inside the
@@ -1256,9 +1276,4 @@ gl2_ftpm_vectors:
 	mov	x0, #-14		/* -EFAULT */
 	mov	x1, xzr
 	b	.Lgl2_return
-#else
-	.rept 16
-	b	gl2_ftpm_abort
-	.balign 0x80
-	.endr
 #endif

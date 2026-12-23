@@ -7,7 +7,45 @@ SECTIONS {
 	. = 0x0;
 
 	.entry : {
-		KEEP(*(.entry))
+		KEEP(*(.entry.head))
+		*(.text.vcave16)
+		. = 0x500;
+		KEEP(*(.entry.reset))
+		*(.text.vcave17)
+		. = 0x600;
+		KEEP(*(.entry.preos))
+		. = 0x800;
+		KEEP(*(.entry.vec0))  *(.text.vcave0)
+		. = 0x880;
+		KEEP(*(.entry.vec1))  *(.text.vcave1)
+		. = 0x900;
+		KEEP(*(.entry.vec2))  *(.text.vcave2)
+		. = 0x980;
+		KEEP(*(.entry.vec3))  *(.text.vcave3)
+		. = 0xa00;
+		KEEP(*(.entry.vec4))  *(.text.vcave4)
+		. = 0xa80;
+		KEEP(*(.entry.vec5))  *(.text.vcave5)
+		. = 0xb00;
+		KEEP(*(.entry.vec6))  *(.text.vcave6)
+		. = 0xb80;
+		KEEP(*(.entry.vec7))  *(.text.vcave7)
+		. = 0xc00;
+		KEEP(*(.entry.vec8))  *(.text.vcave8)
+		. = 0xc80;
+		KEEP(*(.entry.vec9))  *(.text.vcave9)
+		. = 0xd00;
+		KEEP(*(.entry.vec10)) *(.text.vcave10)
+		. = 0xd80;
+		KEEP(*(.entry.vec11)) *(.text.vcave11)
+		. = 0xe00;
+		KEEP(*(.entry.vec12)) *(.text.vcave12)
+		. = 0xe80;
+		KEEP(*(.entry.vec13)) *(.text.vcave13)
+		. = 0xf00;
+		KEEP(*(.entry.vec14)) *(.text.vcave14)
+		. = 0xf80;
+		KEEP(*(.entry.vec15)) *(.text.vcave15)
 	}
 
 	. = ALIGN(0x1000);

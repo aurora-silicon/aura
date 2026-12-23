@@ -129,8 +129,8 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 
 	memset(pt, 0x5c, 64);
 	memset(mb->cmd_buf, 0xa5, sizeof(mb->cmd_buf));
-	/* No key-bearing export or import, including repeated or modified blobs. */
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 7, 0, 0, 0) == -38);
+	/* Standalone monitor (non-FULL) refuses NV export (-EOPNOTSUPP) and unknown ops (-ENOSYS). */
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV, 0, 0, 0) == -95);
 	for (int i = 0; i < 3; i++) {
 		mb->cmd_buf[64] ^= i == 2;
 		assert(gl2_ftpm_dispatch((uintptr_t)carveout, 8, 688, 0, 0) == -38);
@@ -318,6 +318,13 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 		/* Duplicate persist to occupied slot must fail with NV_DEFINED */
 		rlen = submit_wire(mb, cmd, p);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_NV_DEFINED);
+
+		/* Persistent handle outside 0x81000000..0x81000003 must fail with TPM2_RC_HANDLE */
+		ftpm_put_be32(cmd + p - 4, 0x81000004U);
+		assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(cmd + p - 4, 0x81FFFFFFU);
+		assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(cmd + p - 4, ph);
 
 		/* FlushContext on persistent handle must fail (not transient) */
 		uint8_t flush_ph[14];

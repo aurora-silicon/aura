@@ -5,6 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef GL2_VCAVE
+#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+#define GL2_VCAVE(n) __attribute__((noinline, section(".text.vcave" #n)))
+#else
+#define GL2_VCAVE(n) __attribute__((noinline))
+#endif
+#endif
+
 struct ftpm_sha256_ctx {
 	uint32_t h[8];
 	uint64_t total_len;
@@ -17,13 +25,13 @@ static inline uint32_t ftpm_ror32(uint32_t x, uint32_t n)
 	return (x >> n) | (x << (32 - n));
 }
 
-static __attribute__((noinline, unused)) uint32_t ftpm_get_be32(const uint8_t *p)
+static __attribute__((unused)) GL2_VCAVE(14) uint32_t ftpm_get_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static __attribute__((noinline, unused)) void ftpm_put_be32(uint8_t *p, uint32_t v)
+static __attribute__((unused)) GL2_VCAVE(13) void ftpm_put_be32(uint8_t *p, uint32_t v)
 {
 	p[0] = (uint8_t)(v >> 24);
 	p[1] = (uint8_t)(v >> 16);
@@ -31,12 +39,12 @@ static __attribute__((noinline, unused)) void ftpm_put_be32(uint8_t *p, uint32_t
 	p[3] = (uint8_t)v;
 }
 
-static __attribute__((noinline, unused)) uint16_t ftpm_get_be16(const uint8_t *p)
+static __attribute__((unused)) GL2_VCAVE(11) uint16_t ftpm_get_be16(const uint8_t *p)
 {
 	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
-static __attribute__((noinline, unused)) void ftpm_put_be16(uint8_t *p, uint16_t v)
+static __attribute__((unused)) GL2_VCAVE(10) void ftpm_put_be16(uint8_t *p, uint16_t v)
 {
 	p[0] = (uint8_t)(v >> 8);
 	p[1] = (uint8_t)v;
@@ -61,6 +69,31 @@ static const uint32_t ftpm_sha256_k[64] = {
 	0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
 };
 
+#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+void gl2_hib_sha256_hw_blocks(uint32_t state[8], const uint8_t *data,
+			      uint64_t blocks, const uint32_t k[64],
+			      uint64_t advance_stride);
+
+static GL2_VCAVE(8) void
+ftpm_sha256_hw_blocks(uint32_t h[8], const void *data, uint64_t blocks, uint64_t stride)
+{
+	uint64_t cpacr;
+
+	if (!blocks)
+		return;
+	asm volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
+	if ((cpacr & (3ULL << 20)) != (3ULL << 20))
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr | (3ULL << 20)));
+	gl2_hib_sha256_hw_blocks(h, (const uint8_t *)data, blocks, ftpm_sha256_k, stride);
+	if ((cpacr & (3ULL << 20)) != (3ULL << 20))
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr));
+}
+
+static inline void ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
+{
+	ftpm_sha256_hw_blocks(h, block, 1ULL, 64ULL);
+}
+#else
 static __attribute__((noinline)) void
 ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
 {
@@ -110,6 +143,7 @@ ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
 	for (i = 0; i < 64; i++)
 		((volatile uint32_t *)w)[i] = 0;
 }
+#endif
 
 static __attribute__((noinline, unused)) void ftpm_sha256_init(struct ftpm_sha256_ctx *ctx)
 {
@@ -130,6 +164,25 @@ ftpm_sha256_update(struct ftpm_sha256_ctx *ctx, const void *data, size_t len)
 	const uint8_t *p = (const uint8_t *)data;
 
 	ctx->total_len += len;
+#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+	if (ctx->buf_len && ctx->buf_len + len >= 64U) {
+		while (ctx->buf_len < 64U) {
+			ctx->buf[ctx->buf_len++] = *p++;
+			len--;
+		}
+		ftpm_sha256_hw_blocks(ctx->h, ctx->buf, 1ULL, 64ULL);
+		ctx->buf_len = 0;
+	}
+	if (!ctx->buf_len && len >= 64U) {
+		uint64_t blocks = (uint64_t)(len >> 6);
+
+		ftpm_sha256_hw_blocks(ctx->h, p, blocks, 64ULL);
+		p += blocks << 6;
+		len &= 63U;
+	}
+	while (len--)
+		ctx->buf[ctx->buf_len++] = *p++;
+#else
 	while (len) {
 		if (!ctx->buf_len && len >= 64) {
 			ftpm_sha256_compress(ctx->h, p);
@@ -144,6 +197,7 @@ ftpm_sha256_update(struct ftpm_sha256_ctx *ctx, const void *data, size_t len)
 			}
 		}
 	}
+#endif
 }
 
 static __attribute__((noinline, unused)) void

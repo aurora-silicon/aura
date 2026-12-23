@@ -110,6 +110,13 @@
 #define GL2_FTPM_OP_UNSEAL	5ULL /* x1 = blob_len; sealed blob in cmd_buf */
 
 #define GL2_FTPM_OP_ATTEST_QUOTE 6ULL /* x1 = 0, 32-byte challenge in cmd_buf */
+#define GL2_FTPM_OP_EXPORT_NV 7ULL /* x1 = sep_xart_rev_floor -> resp_buf = struct gl2_ftpm_nv_blob (1120 B) */
+
+/* UID1-sealed fTPM persistent-handle NV export/load wire constants (ABI v1.19) */
+#define GL2_FTPM_NV_MAGIC	0x474c324eU /* "GL2N" */
+#define GL2_FTPM_NV_VERSION	1U
+#define GL2_FTPM_NV_FLAG_FULL_UID1 (1U << 0)
+#define GL2_FTPM_NV_BLOB_SIZE	1120U
 
 /* Event types */
 #define GL2_FTPM_EV_AURA_CODE	1U
@@ -237,10 +244,16 @@ struct gl2_ftpm_state {
 	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
 	struct gl2_ftpm_persist persist[GL2_FTPM_MAX_PERSIST];
 	uint64_t context_seq;
+	uint64_t nv_seq;
+	uint64_t sep_rev_floor;
+	uint8_t os_uuid[16];
 	uint32_t hw_root_flags;
 	uint32_t hw_reserved;
 	uint8_t hw_root_key[GL2_FTPM_SHA256_SIZE];
 	uint8_t hib_key[GL2_FTPM_SHA256_SIZE];
+	uint8_t attest_binding_digest[GL2_FTPM_SHA256_SIZE];
+	uint8_t attest_digest_valid;
+	uint8_t attest_pad[7];
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */
@@ -286,6 +299,22 @@ struct gl2_ftpm_sealed_hdr {
 	uint8_t salt[16];
 	uint8_t mac[GL2_FTPM_SHA256_SIZE];
 };
+
+struct gl2_ftpm_nv_blob {
+	uint32_t magic;              /* +0x000: GL2_FTPM_NV_MAGIC */
+	uint32_t version;            /* +0x004: 1 */
+	uint32_t flags;              /* +0x008: GL2_FTPM_NV_FLAG_FULL_UID1 */
+	uint32_t persist_bitmap;     /* +0x00c: bits 0..3 occupied mask */
+	uint64_t nv_seq;             /* +0x010: monotonic fTPM EvictControl counter */
+	uint64_t sep_xart_rev_floor; /* +0x018: SEP xART .gl verified revision at seal time */
+	uint8_t  os_uuid[16];        /* +0x020: bound SEP OS identity UUID */
+	uint8_t  iv[16];             /* +0x030: 16-byte DRBG IV */
+	uint8_t  ciphertext[1024];   /* +0x040: encrypted struct gl2_ftpm_persist[4] */
+	uint8_t  tag[32];            /* +0x440: HMAC-SHA256(nv_mac_key, bytes[0x000..0x440)) */
+};
+_Static_assert(sizeof(struct gl2_ftpm_nv_blob) == GL2_FTPM_NV_BLOB_SIZE, "nv blob size");
+_Static_assert(sizeof(struct gl2_ftpm_persist) * GL2_FTPM_MAX_PERSIST == 1024U,
+	       "persist array must match nv ciphertext size");
 
 #endif /* !__ASSEMBLER__ */
 #endif /* __GL2_FTPM_ABI_H__ */

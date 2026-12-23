@@ -13,11 +13,17 @@
 #include "gl2_ftpm_abi.h"
 #include "gl2_ftpm_ak.h"
 #include "gl2_ftpm_log.h"
+#include "gl2_ftpm_nv_load.h"
 #include "secboot.h"
+#ifdef ESP_STAGE2
+#include "sep_csr.h"
+#include "sep_xarm.h"
+#endif
 #ifdef GL2_PTMON
 #include "boot_options.h"
 #include "fb.h"
 #include "gl2_pt_core.h"
+#include "gl2_pt_dma.h"
 #include "gl2_pt_dt.h"
 #include "gl2_ptmon_select.h"
 #include "proxy_fallback.h"
@@ -1288,6 +1294,8 @@ static const char *gl2_pt_dma_reason_name(uint8_t reason)
 		return "ro-sealed";
 	case GL2_DMA_INV_REASON_RESET_VECTOR:
 		return "reset-vector";
+	case GL2_DMA_INV_REASON_SEP_MBOX:
+		return "sep-mbox";
 	default:
 		return "unknown";
 	}
@@ -1461,7 +1469,8 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u pflags=0x%x%s\n",
 		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
 			  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" :
-			  (r->kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET) ? "cpu-reset" : "dart",
+			  (r->kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET) ? "cpu-reset" :
+			  (r->kind == GL2_PT_DMA_MMIO_KIND_SEP_MBOX) ? "sep-mbox" : "dart",
 		       (unsigned long)r->pa_base, r->size,
 		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 		       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
@@ -1744,7 +1753,8 @@ void gl2_ptmon_note_usb_retained(bool usb_stopped)
 		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 
 		if (r->kind != GL2_PT_DMA_MMIO_KIND_DART ||
-		    !(r->state & GL2_DMA_MMIO_S_DEFER_USB))
+		    !(r->state & GL2_DMA_MMIO_S_DEFER_USB) ||
+		    pt->dma.usb_pd[i].cio_gated)
 			continue;
 		pt->dma.mmio_probe_flags[i] |= (uint8_t)GL2_DMA_PROBE_F_USB_RETAINED;
 		if (inv_view->magic == GL2_PT_DMA_INV_MAGIC && i < inv_view->count)
@@ -1867,6 +1877,76 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	if (!node_name)
 		node_name = "<unnamed>";
 
+	/*
+	 * SEP's DART often ships disabled without its own power-domains while
+	 * apple,sep owns an always-on or firmware-owned SEP PMGR domain that
+	 * Stage 2 must never toggle. Check SEP's PMGR domain read-only first,
+	 * and when Stage 2 SEP handoff is live, never quiesce dart-sep streams.
+	 */
+	{
+		uint32_t dph = fdt_get_phandle(fdt, node);
+		int snode = (dph != 0U && dph != UINT32_MAX) ?
+			    fdt_node_offset_by_compatible(fdt, -1, "apple,sep") : -1;
+
+		for (; snode >= 0;
+		     snode = fdt_node_offset_by_compatible(fdt, snode, "apple,sep")) {
+			int ilen = 0;
+			const fdt32_t *iom = fdt_getprop(fdt, snode, "iommus", &ilen);
+
+			if (!iom || ilen < 8 || fdt32_ld(&iom[0]) != dph)
+				continue;
+			int splen = 0;
+			const fdt32_t *spd = fdt_getprop(fdt, snode, "power-domains", &splen);
+
+			if (spd && splen >= 4) {
+				int sps = fdt_node_offset_by_phandle(fdt, fdt32_ld(&spd[0]));
+				uint64_t sps_pa = 0ULL;
+
+				if (sps < 0 || !gl2_dt_is_pmgr_pwrstate(fdt, sps) ||
+				    !gl2_dt_read_pmgr_psreg(fdt, sps, &sps_pa))
+					return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+				enum exc_guard_t pprev = GUARD_OFF;
+				bool psaved_a = false;
+				int pfaults = gl2_pt_probe_guard_begin(&pprev, &psaved_a);
+				u32 pwr = exc_guard_serr_latched ? 0U : read32(sps_pa);
+
+				if (gl2_pt_probe_guard_end(pprev, psaved_a, pfaults, plog, pa))
+					return GL2_DART_PROBE_UNMEDIATED_FAULT;
+				if ((pwr & 0xF0U) == 0U)
+					return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
+			}
+			break;
+		}
+	}
+
+#ifdef ESP_STAGE2
+	const struct sep_stage2_gl2_info *sep_info = sep_csr_stage2_gl2_info(NULL, NULL);
+
+	if (sep_info && sep_info->sks_ool_live && sep_info->sep_dart_pa != 0ULL &&
+	    pa == sep_info->sep_dart_pa) {
+		enum exc_guard_t sprev = GUARD_OFF;
+		bool ssaved_a = false;
+		int sfaults = gl2_pt_probe_guard_begin(&sprev, &ssaved_a);
+		bool locked = false;
+
+		if (!exc_guard_serr_latched) {
+			if (dart_flags & GL2_PT_DART_MMIO_F_T8110) {
+				u32 prot = read32(pa + 0x200ULL);
+				u32 plock = read32(pa + 0x208ULL);
+
+				locked = (prot & plock & 1U) != 0U;
+			} else {
+				u32 cfg = read32(pa + 0x60ULL);
+
+				locked = (cfg & (1U << 15)) != 0U;
+			}
+		}
+		if (gl2_pt_probe_guard_end(sprev, ssaved_a, sfaults, plog, pa))
+			return GL2_DART_PROBE_UNMEDIATED_FAULT;
+		return locked ? GL2_DART_PROBE_UNMEDIATED_LOCKED : GL2_DART_PROBE_MEDIATED;
+	}
+#endif
+
 	int len = 0;
 	const fdt32_t *pd = fdt_getprop(fdt, node, "power-domains", &len);
 	u64 ps_addrs[GL2_PT_PROBE_MAX_PDS];
@@ -1966,6 +2046,8 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		}
 		if (power == GL2_USB_GATED)
 			return GL2_DART_PROBE_DEFER_USB_GATED;
+		if (policy.cio_gated)
+			return GL2_DART_PROBE_DEFER_USB;
 	}
 
 	struct pmgr_saved_modes saved;
@@ -2023,6 +2105,149 @@ static void gl2_pt_loader_record_dt_error(void *fdt, int fdt_bufsize, const char
 		(void)fdt_setprop_string(fdt, chosen, "aurora,gl2-ptmon-error", reason);
 	(void)fdt_pack(fdt);
 }
+
+#ifdef ESP_STAGE2
+static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frames,
+					u64 tbl_pa, u32 lvl, bool is_dart2,
+					bool is_root, u64 parent_pfn,
+					u64 iova_base)
+{
+	if ((tbl_pa & GL2_PT_PAGE_MASK) != 0ULL ||
+	    tbl_pa < pt->boot.ram_base ||
+	    tbl_pa - pt->boot.ram_base >= pt->boot.ram_size)
+		return false;
+
+	u64 pfn = (tbl_pa - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT;
+	u64 cur = frames[pfn];
+
+	if (gl2_fr_type(cur) == GL2_PT_FRAME_DART_PT) {
+		/* Root tables may be shared only across TTBR slots; children have 1 parent. */
+		return is_root && gl2_fr_is_root(cur) &&
+		       gl2_fr_level(cur) == lvl &&
+		       gl2_fr_is_dart2(cur) == is_dart2;
+	}
+	if (gl2_fr_type(cur) != GL2_PT_FRAME_ORDINARY || gl2_fr_ref_cnt(cur) != 0ULL)
+		return false;
+
+	u32 enc_ref = is_root ? 0U : (1U | (u32)((parent_pfn & 0xFFFFFFULL) << 1));
+	u32 enc_aux = is_root ? 0U : (u32)((parent_pfn >> 24) & 0x3ULL);
+
+	if (!is_root && parent_pfn >= (1ULL << 26))
+		return false;
+
+	frames[pfn] = gl2_fr_make(GL2_PT_FRAME_DART_PT, lvl, is_dart2 ? 1U : 0U,
+				  is_root, enc_ref, 0U, enc_aux);
+
+	const u64 *entries = (const u64 *)(uintptr_t)tbl_pa;
+	u32 valid_cnt = 0U;
+	u32 shift = (lvl == 1U) ? 36U : ((lvl == 2U) ? 25U : 14U);
+
+	for (u32 i = 0U; i < GL2_PT_ENTRIES_PER_PAGE; i++) {
+		u64 pte = entries[i];
+		u64 slot_iova = iova_base + ((u64)i << shift);
+
+		if (!(pte & GL2_DART_PTE_VALID)) {
+			if (pte != 0ULL)
+				return false;
+			continue;
+		}
+		valid_cnt++;
+		u64 tpa = is_dart2 ? ((pte & GL2_DART2_PADDR_MASK) << GL2_DART2_PADDR_SHIFT) :
+				     (pte & GL2_DART1_PADDR_MASK);
+		if ((tpa & GL2_PT_PAGE_MASK) != 0ULL)
+			return false;
+		if (lvl < 3U) {
+			if (!gl2_pt_pretype_sep_dart_tbl(pt, frames, tpa, lvl + 1U,
+							 is_dart2, false, pfn,
+							 slot_iova))
+				return false;
+		} else if (slot_iova == pt->dma.sep_sks_in_iova ||
+			   slot_iova == pt->dma.sep_sks_in_iova + GL2_PT_PAGE_SIZE) {
+			u64 exp_pa = pt->dma.sep_sks_hw_in_pa +
+				     (slot_iova - pt->dma.sep_sks_in_iova);
+			if (tpa != exp_pa)
+				return false;
+		} else if (tpa == pt->dma.sep_sks_hw_in_pa ||
+			   tpa == pt->dma.sep_sks_hw_in_pa + GL2_PT_PAGE_SIZE) {
+			return false;
+		} else {
+			if (tpa < pt->boot.ram_base ||
+			    tpa - pt->boot.ram_base >= pt->boot.ram_size)
+				return false;
+			u64 lpfn = (tpa - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT;
+			u64 lfr = frames[lpfn];
+
+			if (gl2_fr_type(lfr) != GL2_PT_FRAME_ORDINARY)
+				return false;
+			frames[lpfn] = gl2_fr_with_ref_cnt(lfr, gl2_fr_ref_cnt(lfr) + 1ULL);
+		}
+	}
+
+	frames[pfn] = (frames[pfn] & ~GL2_FR_VALID_MASK) |
+		      (((u64)valid_cnt & GL2_FR_VALID_MAX) << GL2_FR_VALID_SHIFT);
+	return true;
+}
+
+static bool gl2_pt_pretype_live_sep_dart(struct gl2_pt_state *pt, uint64_t *frames,
+					 const struct gl2_pt_dma_mmio_range *r)
+{
+	u64 pa = r->pa_base;
+	bool is_t8110 = (r->flags & GL2_PT_DART_MMIO_F_T8110) != 0U;
+	bool is_dart2 = is_t8110 || ((r->flags & GL2_PT_DART_MMIO_F_DART2_FMT) != 0U);
+	bool saw_any = false;
+
+	if (is_t8110) {
+		u32 num_sids = read32(pa + 0x0CULL) & 0x1FFU;
+
+		if (num_sids == 0U || num_sids > 256U)
+			num_sids = 256U;
+		for (u32 sid = 0U; sid < num_sids; sid++) {
+			u32 tcr = read32(pa + 0x1000ULL + ((u64)sid << 2));
+			u32 ttbr = read32(pa + 0x1400ULL + ((u64)sid << 2));
+
+			if (tcr == 0U && !(ttbr & 1U))
+				continue;
+			if (!(tcr & 1U) || !(ttbr & 1U) ||
+			    (tcr & ~GL2_DART2_TCR_ALLOWED_MASK) != 0U ||
+			    (tcr & GL2_DART2_TCR_REMAP_EN) != 0U)
+				return false;
+			u32 root_lvl = (tcr & GL2_DART2_TCR_FOUR_LEVEL) ? 1U : 2U;
+			u64 root_pa = ((u64)(ttbr >> 2)) << 14;
+
+			if (!gl2_pt_pretype_sep_dart_tbl(pt, frames, root_pa, root_lvl,
+							 true, true, 0ULL, 0ULL))
+				return false;
+			saw_any = true;
+		}
+		return saw_any;
+	}
+
+	for (u32 sid = 0U; sid < 16U; sid++) {
+		u32 tcr = read32(pa + 0x100ULL + ((u64)sid << 2));
+		bool sid_has_ttbr = false;
+
+		for (u32 idx = 0U; idx < 4U; idx++) {
+			u32 ttbr = read32(pa + 0x200ULL + ((u64)sid << 4) + ((u64)idx << 2));
+
+			if (!(ttbr & (1U << 31)))
+				continue;
+			if (!(tcr & (1U << 7)) || (tcr & ~GL2_DART1_TCR_ALLOWED_MASK) != 0U)
+				return false;
+			u64 root_pa = ((u64)(ttbr & 0x7FFFFFFFU)) << 12;
+
+			if (!gl2_pt_pretype_sep_dart_tbl(pt, frames, root_pa, 2U,
+							 is_dart2, true, 0ULL,
+							 ((u64)idx) << 36))
+				return false;
+			sid_has_ttbr = true;
+			saw_any = true;
+		}
+		if (!sid_has_ttbr && tcr != 0U)
+			return false;
+	}
+	return saw_any;
+}
+#endif
 
 static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			       struct gl2_pt_diag_view *diag,
@@ -2206,6 +2431,24 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 					       SECONDARY_STACK_SIZE);
 		}
 #endif
+#ifdef ESP_STAGE2
+		/* 6. Monitor-isolated SEP SKS hardware input DMA buffer (2 x 16 KiB) */
+		const struct sep_stage2_gl2_info *sep_info = sep_csr_stage2_gl2_info(NULL, NULL);
+
+		if (sep_info && sep_info->sks_ool_live && sep_info->sks_hw_in_pa &&
+		    sep_info->sep_dart_pa) {
+			if (sep_csr_stage2_remap_sks_hw_in(fdt, fdt_bufsize) != 0) {
+				printf("GL2-PTMon: failed to remap SEP SKS hw-in DMA buffer\n");
+				goto fail;
+			}
+			MARK_MON_RANGE(sep_info->sks_hw_in_pa, SEP_HANDOFF_SKS_SIZE);
+			pt->dma.sep_flags |= GL2_SEP_F_SKS_OOL_LIVE;
+			pt->dma.sep_dart_pa = sep_info->sep_dart_pa;
+			pt->dma.sep_sks_stage_pa = sep_info->sks_stage_pa;
+			pt->dma.sep_sks_hw_in_pa = sep_info->sks_hw_in_pa;
+			pt->dma.sep_sks_in_iova = sep_info->sks_in_dart_iova;
+		}
+#endif
 #undef MARK_MON_RANGE
 
 		/* Restore GL2 runtime monitor-TTBR0 virtual address for frame table */
@@ -2264,6 +2507,27 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			gl2_pt_loader_record_dt_error(fdt, fdt_bufsize, "dma-inventory-failed");
 			goto fail;
 		}
+#ifdef ESP_STAGE2
+		if (pt->dma.sep_flags & GL2_SEP_F_SKS_OOL_LIVE) {
+			const struct gl2_pt_dma_mmio_range *sep_r = NULL;
+
+			for (uint32_t i = 0; i < pt->dma.mmio_count && i < GL2_PT_MAX_DMA_MMIO; i++) {
+				if (pt->dma.mmio[i].kind == GL2_PT_DMA_MMIO_KIND_DART &&
+				    pt->dma.mmio[i].pa_base == pt->dma.sep_dart_pa &&
+				    !(pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)) {
+					sep_r = &pt->dma.mmio[i];
+					break;
+				}
+			}
+			if (!sep_r ||
+			    !gl2_pt_pretype_live_sep_dart(pt, (uint64_t *)(uintptr_t)ft_pa, sep_r)) {
+				printf("GL2-PTMon: failed to pre-type live dart-sep tables\n");
+				gl2_pt_loader_record_dt_error(fdt, fdt_bufsize,
+							      "sep-dart-pretype-failed");
+				goto fail;
+			}
+		}
+#endif
 		inv_total += (size_t)rv_cnt;
 		size_t inv_ro = 0;
 
@@ -2326,11 +2590,18 @@ fail:
 
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 {
-	if (!cpu_supports_gl2_ftpm())
+	if (!cpu_supports_gl2_ftpm()) {
+#ifdef ESP_STAGE2
+		sep_csr_stage2_wipe_nv_blob();
+#endif
 		return 0;
+	}
 
 	size_t gz_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
 	if (gz_size == 0 || gz_size > GL2_FTPM_CODE_SIZE) {
+#ifdef ESP_STAGE2
+		sep_csr_stage2_wipe_nv_blob();
+#endif
 		printf("GL2-fTPM: invalid compressed resident blob size %zu\n", gz_size);
 		return -1;
 	}
@@ -2341,6 +2612,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	u8 entropy[32];
 
 	if (gl2_ftpm_take_boot_entropy(fdt, entropy)) {
+#ifdef ESP_STAGE2
+		sep_csr_stage2_wipe_nv_blob();
+#endif
 		printf("GL2-fTPM: no usable /chosen/rng-seed to key the monitor from\n");
 		return -1;
 	}
@@ -2377,6 +2651,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 			    kstart + img_sz > phys) {
 				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
 				       kstart, img_sz, phys);
+#ifdef ESP_STAGE2
+				sep_csr_stage2_wipe_nv_blob();
+#endif
 				for (int i = 0; i < 32; i++)
 					((volatile u8 *)entropy)[i] = 0;
 				return -1;
@@ -2404,6 +2681,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	u64 hmac_mmio_pa = gl2_ftpm_probe_hw_hmac(st, session_hmac, &have_session_hmac);
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
+#ifdef ESP_STAGE2
+		sep_csr_stage2_wipe_nv_blob();
+#endif
 		p256_wipe(session_hmac, sizeof(session_hmac));
 		for (int i = 0; i < 32; i++)
 			((volatile u8 *)entropy)[i] = 0;
@@ -2527,6 +2807,9 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		if (tinf_gzip_uncompress(base + GL2_FTPM_CODE_OFF, &dec_size,
 					 gl2_ftpm_blob_start, &src_len) != TINF_OK ||
 		    dec_size == 0 || dec_size > GL2_FTPM_CODE_SIZE) {
+#ifdef ESP_STAGE2
+			sep_csr_stage2_wipe_nv_blob();
+#endif
 			p256_wipe(session_hmac, sizeof(session_hmac));
 			for (int i = 0; i < 32; i++)
 				((volatile u8 *)entropy)[i] = 0;
@@ -2549,10 +2832,53 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	for (int i = 0; i < 32; i++)
 		((volatile u8 *)entropy)[i] = 0;
 	if (key_rc) {
+#ifdef ESP_STAGE2
+		sep_csr_stage2_wipe_nv_blob();
+#endif
 		p256_wipe(st, sizeof(*st));
 		printf("GL2-fTPM: could not initialize attestation key\n");
 		return -1;
 	}
+
+#ifdef ESP_STAGE2
+	{
+		const u8 *nv_raw = NULL;
+		size_t nv_len = 0U;
+		const struct sep_stage2_gl2_info *sinfo =
+			sep_csr_stage2_gl2_info(&nv_raw, &nv_len);
+		u8 os_uuid[16] = { 0 };
+
+		if (sinfo && sinfo->has_os_uuid) {
+			memcpy(os_uuid, sinfo->os_uuid, sizeof(os_uuid));
+		} else {
+			int ulen = 0;
+			const char *ustr = fdt_getprop(fdt, fdt_path_offset(fdt, "/chosen"),
+						       "apfs-preboot-uuid", &ulen);
+			if (ustr)
+				(void)sep_xarm_parse_uuid(ustr, ulen, os_uuid);
+		}
+		int nv_rc = gl2_ftpm_nv_try_load(st, eff_mode,
+						 sinfo ? sinfo->xart_kind1_rev : 0ULL,
+						 os_uuid,
+						 sinfo ? sinfo->xart_refused : false,
+						 nv_raw, nv_len);
+		sep_csr_stage2_wipe_nv_blob();
+		if (nv_rc > 0)
+			printf("GL2-fTPM: loaded NV state (nv_seq=%lu sep_rev_floor=%lu)\n",
+			       (unsigned long)st->nv_seq, (unsigned long)st->sep_rev_floor);
+		else if (nv_rc < 0)
+			printf("GL2-fTPM: rejected NV state (%d); starting empty at sep_rev_floor=%lu\n",
+			       nv_rc, (unsigned long)st->sep_rev_floor);
+#ifdef GL2_PTMON
+		if (use_ptmon) {
+			struct gl2_pt_state *pt =
+				(struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
+			pt->nv_seq_floor = st->nv_seq;
+			pt->sep_rev_floor = st->sep_rev_floor;
+		}
+#endif
+	}
+#endif
 
 	/* PCR 0: Aura resident GL2 monitor code + Aura build version */
 	gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,

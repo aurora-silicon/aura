@@ -467,9 +467,12 @@ int gl2_pt_dma_inventory_add(struct gl2_pt_state *pt, uint64_t pa_base,
 	    pt->dma.inventory_sealed != 0U)
 		return -1;
 	if (kind != GL2_PT_DMA_MMIO_KIND_DART && kind != GL2_PT_DMA_MMIO_KIND_SART &&
-	    kind != GL2_PT_DMA_MMIO_KIND_NVMMU && kind != GL2_PT_DMA_MMIO_KIND_CPU_RESET)
+	    kind != GL2_PT_DMA_MMIO_KIND_NVMMU && kind != GL2_PT_DMA_MMIO_KIND_CPU_RESET &&
+	    kind != GL2_PT_DMA_MMIO_KIND_SEP_MBOX)
 		return -1;
-	if (kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET && (unmediated || flags != 0U))
+	if ((kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET ||
+	     kind == GL2_PT_DMA_MMIO_KIND_SEP_MBOX) &&
+	    (unmediated || flags != 0U))
 		return -1;
 	if (size == 0ULL || size > 0xFFFF0000ULL ||
 	    pa_base > UINT64_MAX - (size - 1ULL))
@@ -994,19 +997,12 @@ static bool gl2_dt_node_is_exempt_consumer_self(const void *fdt, int node)
 			    gl2_dt_ends_with(c, "-dcpext") ||
 			    strcmp(c, "apple,dcp") == 0 ||
 			    strcmp(c, "apple,dcpext") == 0 ||
-			    strcmp(c, "apple,sep") == 0 ||
-			    gl2_dt_ends_with(c, "-sep") ||
 			    strcmp(c, "apple,mtp") == 0 ||
-			    gl2_dt_ends_with(c, "-mtp") ||
-			    gl2_dt_ends_with(c, "-usb4-nhi") ||
-			    gl2_dt_ends_with(c, "-usb4-acio"))
+			    gl2_dt_ends_with(c, "-mtp"))
 				return true;
 			pos += (int)strlen(c) + 1;
 		}
 	}
-
-	if (fdt_getprop(fdt, node, "thunderbolt-switch", NULL))
-		return true;
 
 	const char *handoff = fdt_getprop(fdt, node, "apple,rtkit-handoff", NULL);
 
@@ -1312,8 +1308,33 @@ static void gl2_dt_record_dart_tunables(struct gl2_pt_state *pt, const void *fdt
 	}
 }
 
+static bool gl2_dt_node_is_usb4_cio_self(const void *fdt, int node)
+{
+	if (node <= 0)
+		return false;
+	if (fdt_getprop(fdt, node, "thunderbolt-switch", NULL))
+		return true;
+
+	int clen = 0;
+	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
+
+	if (!compat || clen <= 0 || compat[clen - 1] != '\0')
+		return false;
+	for (int pos = 0; pos < clen; pos += (int)strlen(compat + pos) + 1) {
+		const char *c = compat + pos;
+
+		if (gl2_dt_ends_with(c, "-usb4-nhi") ||
+		    gl2_dt_ends_with(c, "-usb4-acio"))
+			return true;
+	}
+	return false;
+}
+
 static bool gl2_dt_node_is_usb_self(const void *fdt, int node)
 {
+	if (gl2_dt_node_is_usb4_cio_self(fdt, node))
+		return true;
+
 	int clen = 0;
 	const char *compat = fdt_getprop(fdt, node, "compatible", &clen);
 
@@ -1332,8 +1353,20 @@ static bool gl2_dt_node_is_usb_self(const void *fdt, int node)
 	return false;
 }
 
-static int gl2_dt_dart_usb_consumer(const void *fdt, uint32_t dart_ph)
+static int gl2_dt_dart_usb_consumer_ex(const void *fdt, int dart_node,
+				       uint32_t dart_ph, bool *is_cio_out)
 {
+	if (is_cio_out)
+		*is_cio_out = false;
+	if (dart_node > 0) {
+		int par = fdt_parent_offset(fdt, dart_node);
+
+		if (par > 0 && gl2_dt_node_is_usb4_cio_self(fdt, par)) {
+			if (is_cio_out)
+				*is_cio_out = true;
+			return par;
+		}
+	}
 	if (dart_ph == 0U || dart_ph == UINT32_MAX)
 		return 0;
 
@@ -1352,8 +1385,16 @@ static int gl2_dt_dart_usb_consumer(const void *fdt, uint32_t dart_ph)
 		while (i < nwords) {
 			uint32_t ph = fdt32_to_cpu(iommus[i++]);
 
-			if (ph == dart_ph)
+			if (ph == dart_ph) {
+				if (is_cio_out) {
+					int par = fdt_parent_offset(fdt, node);
+
+					*is_cio_out = gl2_dt_node_is_usb4_cio_self(fdt, node) ||
+						      (par > 0 &&
+						       gl2_dt_node_is_usb4_cio_self(fdt, par));
+				}
 				return node;
+			}
 			int tgt = fdt_node_offset_by_phandle(fdt, ph);
 			int cells = 1;
 
@@ -1463,17 +1504,21 @@ uint32_t gl2_dt_usb_fabric_psregs(const void *fdt, int node,
 	struct gl2_usb_pd masks = { 0 };
 	uint32_t direct_parents = 0U;
 	bool common = false;
+	bool is_cio = false;
 	uint32_t count = 1U;
 
 	if (!pd || len != 4 || !gl2_dt_node_enabled(fdt, node))
 		return 0;
+	(void)gl2_dt_dart_usb_consumer_ex(fdt, node, fdt_get_phandle(fdt, node), &is_cio);
 	nodes[0] = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(*pd));
 	for (uint32_t i = 0; i < count; i++) {
 		int ps = nodes[i];
+		bool always_on = (ps >= 0) &&
+				 (fdt_getprop(fdt, ps, "apple,always-on", NULL) != NULL);
 
 		if (ps < 0 || !gl2_dt_node_enabled(fdt, ps) || !gl2_dt_is_pmgr_pwrstate(fdt, ps) ||
 		    fdt_getprop(fdt, ps, "apple,consumer-switched", NULL) ||
-		    fdt_getprop(fdt, ps, "apple,auto-managed", NULL) ||
+		    (!(i > 0U && always_on) && fdt_getprop(fdt, ps, "apple,auto-managed", NULL)) ||
 		    fdt_getprop(fdt, ps, "apple,auto-pm", NULL) ||
 		    fdt_getprop(fdt, ps, "apple,externally-clocked", NULL))
 			return 0;
@@ -1482,7 +1527,6 @@ uint32_t gl2_dt_usb_fabric_psregs(const void *fdt, int node,
 		 * status word cannot indicate whether the child is powered.
 		 */
 		bool firmware = fdt_getprop(fdt, ps, "apple,firmware-owned", NULL);
-		bool always_on = fdt_getprop(fdt, ps, "apple,always-on", NULL);
 
 		if (fdt_getprop(fdt, ps, "apple,inherited-on", NULL) ||
 		    (firmware && always_on) || (!i && (firmware || always_on)))
@@ -1517,7 +1561,11 @@ uint32_t gl2_dt_usb_fabric_psregs(const void *fdt, int node,
 		for (int k = 0; k < len / 4; k++)
 			nodes[count++] = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(pd[k]));
 	}
-	if (!masks.firmware || !common)
+	if (!common)
+		return 0;
+	if (is_cio)
+		masks.cio_gated = 1U;
+	else if (!masks.firmware)
 		return 0;
 	*policy = masks;
 	return count;
@@ -1590,10 +1638,13 @@ static int gl2_dt_record_dart_pd_psregs(struct gl2_pt_state *pt, const void *fdt
 	r->pd_start = (uint16_t)pt->dma.pd_psreg_count;
 	r->pd_count = 0U;
 
-	if (r->state & GL2_DMA_MMIO_S_DEFER_USB) {
+	bool is_cio = false;
+
+	(void)gl2_dt_dart_usb_consumer_ex(fdt, node, fdt_get_phandle(fdt, node), &is_cio);
+	if ((r->state & GL2_DMA_MMIO_S_DEFER_USB) || is_cio) {
 		uint64_t regs[GL2_PT_PROBE_MAX_PDS];
 		uint32_t count = gl2_dt_usb_fabric_psregs(fdt, node, regs, NULL,
-							      &pt->dma.usb_pd[mmio_idx]);
+							  &pt->dma.usb_pd[mmio_idx]);
 
 		if (count) {
 			if (count > GL2_PT_MAX_DMA_PD_REGS - pt->dma.pd_psreg_count)
@@ -2002,6 +2053,48 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 
 	int usb_nodes[GL2_PT_MAX_DMA_MMIO] = { 0 };
 	size_t total = 0, unmed = 0;
+	int sep_snode = -1;
+	uint64_t sep_mbox_pa = 0ULL;
+	bool sep_has_pd = false;
+
+	for (int snode = fdt_next_node(fdt, -1, NULL);
+	     snode >= 0;
+	     snode = fdt_next_node(fdt, snode, NULL)) {
+		if (fdt_node_check_compatible(fdt, snode, "apple,sep") != 0)
+			continue;
+		int mlen = 0;
+		const fdt32_t *mboxes = fdt_getprop(fdt, snode, "mboxes", &mlen);
+
+		if (!mboxes || mlen < 4)
+			continue;
+		int mnode = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(mboxes[0]));
+		uint64_t mpa = 0ULL, msz = 0ULL;
+
+		if (mnode < 0 || !gl2_dt_node_enabled(fdt, mnode) ||
+		    fdt_node_check_compatible(fdt, mnode, "apple,asc-mailbox-v4") != 0 ||
+		    !gl2_dt_read_reg0(fdt, mnode, &mpa, &msz) ||
+		    msz != GL2_PT_PAGE_SIZE || (mpa & GL2_PT_PAGE_MASK) != 0ULL)
+			continue;
+
+		sep_snode = snode;
+		sep_mbox_pa = mpa;
+		int splen = 0;
+
+		sep_has_pd = gl2_dt_node_enabled(fdt, snode) ||
+			     (fdt_getprop(fdt, snode, "power-domains", &splen) && splen > 0);
+		int ilen = 0;
+		const fdt32_t *iommus = fdt_getprop(fdt, snode, "iommus", &ilen);
+
+		if (iommus && ilen >= 8) {
+			int dnode = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(iommus[0]));
+			uint64_t dpa = 0ULL, dsz = 0ULL;
+
+			if (dnode >= 0 && gl2_dt_read_reg0(fdt, dnode, &dpa, &dsz))
+				pt->dma.sep_dart_pa = dpa;
+		}
+		break;
+	}
+
 	int node = -1;
 	int depth = 0;
 
@@ -2081,8 +2174,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			uint32_t ph = fdt_get_phandle(fdt, node);
 			int dart_par = fdt_parent_offset(fdt, node);
 
-			if (probe_fn)
-				usb_node = gl2_dt_dart_usb_consumer(fdt, ph);
+			usb_node = gl2_dt_dart_usb_consumer_ex(fdt, node, ph, NULL);
 			if (fdt_getprop(fdt, node, "apple,bypass-sids", NULL) ||
 			    fdt_getprop(fdt, node, "apple,bypass-handoff-streams", NULL) ||
 			    fdt_getprop(fdt, node, "apple,retain-translation", NULL) ||
@@ -2098,8 +2190,10 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 			} else {
 				bool is_disabled = !gl2_dt_node_enabled(fdt, node);
 				int pd_len = 0;
-				bool has_pd = fdt_getprop(fdt, node, "power-domains", &pd_len) &&
-					      pd_len > 0;
+				bool has_pd = (fdt_getprop(fdt, node, "power-domains", &pd_len) &&
+					       pd_len > 0) ||
+					      (pt->dma.sep_dart_pa != 0ULL &&
+					       pa == pt->dma.sep_dart_pa && sep_has_pd);
 
 				if (is_disabled && !has_pd) {
 					/*
@@ -2224,7 +2318,7 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 	for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
 		struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 
-		if (!usb_nodes[i] || !pt->dma.usb_pd[i].firmware)
+		if (!usb_nodes[i] || !gl2_usb_pd_tracked(&pt->dma.usb_pd[i]))
 			continue;
 		uint32_t first = i;
 
@@ -2239,11 +2333,82 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 				r->reason = other->reason;
 				break;
 			}
-			if (j < first && pt->dma.usb_pd[j].firmware)
+			if (j < first && gl2_usb_pd_tracked(&pt->dma.usb_pd[j]))
 				first = j;
 		}
 		if (r->state & GL2_DMA_MMIO_S_DEFER_USB)
 			pt->dma.usb_group[i] = (uint8_t)(first + 1U);
+	}
+
+	/*
+	 * Register pre-discovered SEP ASC mailbox (apple,sep mboxes -> enabled
+	 * apple,asc-mailbox-v4) for GL2_PT_OP_SEP_MBOX_SEND TX mediation and
+	 * seal any adjacent, page-aligned disjoint apple,sep wrapper MMIO
+	 * slices read-only.
+	 */
+	if (sep_snode >= 0 && sep_mbox_pa != 0ULL) {
+		uint64_t mpa = sep_mbox_pa;
+		uint64_t msz = GL2_PT_PAGE_SIZE;
+		uint32_t mb_idx = pt->dma.mmio_count;
+
+		if (gl2_pt_dma_inventory_add(pt, mpa, msz,
+					     GL2_PT_DMA_MMIO_KIND_SEP_MBOX,
+					     0U, false) != 0)
+			return -1;
+		if (pt->dma.mmio_count > mb_idx) {
+			pt->dma.mmio[mb_idx].reason =
+				(uint8_t)GL2_DMA_INV_REASON_SEP_MBOX;
+			total++;
+		}
+		pt->dma.sep_mbox_pa = mpa;
+		pt->dma.sep_flags |= GL2_SEP_F_MBOX_PRESENT;
+
+		uint64_t spa = 0ULL, ssz = 0ULL;
+
+		if (gl2_dt_read_reg0(fdt, sep_snode, &spa, &ssz) && ssz != 0ULL &&
+		    (spa & GL2_PT_PAGE_MASK) == 0ULL &&
+		    (ssz & GL2_PT_PAGE_MASK) == 0ULL &&
+		    spa <= UINT64_MAX - ssz) {
+			uint64_t send = spa + ssz;
+			uint64_t mend = mpa + msz;
+			struct {
+				uint64_t base;
+				uint64_t size;
+			} ro_slices[2] = { { 0ULL, 0ULL }, { 0ULL, 0ULL } };
+			size_t n_ro = 0U;
+
+			if (send <= mpa || spa >= mend) {
+				ro_slices[n_ro].base = spa;
+				ro_slices[n_ro].size = ssz;
+				n_ro++;
+			} else if (spa <= mpa && send >= mend) {
+				if (mpa > spa) {
+					ro_slices[n_ro].base = spa;
+					ro_slices[n_ro].size = mpa - spa;
+					n_ro++;
+				}
+				if (send > mend) {
+					ro_slices[n_ro].base = mend;
+					ro_slices[n_ro].size = send - mend;
+					n_ro++;
+				}
+			}
+			for (size_t k = 0U; k < n_ro; k++) {
+				uint32_t ridx = pt->dma.mmio_count;
+
+				if (gl2_pt_dma_inventory_add(pt, ro_slices[k].base,
+							     ro_slices[k].size,
+							     GL2_PT_DMA_MMIO_KIND_SEP_MBOX,
+							     0U, false) != 0)
+					return -1;
+				if (pt->dma.mmio_count > ridx) {
+					pt->dma.mmio[ridx].state |= GL2_DMA_MMIO_S_RO_ONLY;
+					pt->dma.mmio[ridx].reason =
+						(uint8_t)GL2_DMA_INV_REASON_RO_SEALED;
+					total++;
+				}
+			}
+		}
 	}
 
 	if (gl2_dt_collect_leaf_mmio(pt, fdt) != 0)

@@ -11,6 +11,9 @@
 #include <string.h>
 
 #include "../../src/gl2_ftpm_core.c"
+#ifdef GL2_PTMON_BLOB
+#include "../../src/gl2_ftpm_nv_load.h"
+#endif
 
 static uint8_t carveout[GL2_FTPM_TOTAL_SIZE] __attribute__((aligned(16384)));
 
@@ -126,11 +129,191 @@ int main(void)
 			assert(hr.rc == GL2_PT_ERR_OPNOTSUPP);
 		}
 
-		/* With GL2_FTPM_HW_FLAG_UID1_LOCKED set, VERSION advertises GL2_PT_FEAT_HIBERNATE */
+		/* With GL2_FTPM_HW_FLAG_UID1_LOCKED set, VERSION advertises GL2_PT_FEAT_HIBERNATE and GL2_PT_FEAT_FTPM_NV */
 		st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED;
 		vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
 				       0, 0, 0, 0, 0, ctx);
 		assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_HIBERNATE) != 0ULL);
+		assert((vr.val & GL2_PT_FEAT_FTPM_NV) != 0ULL);
+		assert((vr.val & GL2_PT_FEAT_GXF_STICKY_LOCK) != 0ULL);
+
+		/* Phase 2.1: GL2_FTPM_OP_EXPORT_NV + Stage 2 cold-boot gl2_ftpm_nv_try_load + anti-rollback */
+		{
+			uint8_t create_srk[67] = {
+				0x80, 0x02, 0x00, 0x00, 0x00, 0x43,
+				0x00, 0x00, 0x01, 0x31, 0x40, 0x00, 0x00, 0x01,
+				0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09,
+				0x00, 0x00, 0x00, 0x00, 0x00,
+				0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+				0x00, 0x1a, 0x00, 0x23, 0x00, 0x0b,
+			};
+			ftpm_put_be32(create_srk + 39, FTPM_PRIMARY);
+			ftpm_put_be16(create_srk + 43, 0);
+			memcpy(create_srk + 45, ftpm_storage_params, sizeof(ftpm_storage_params));
+			uint8_t evict_cmd[35] = {
+				0x80, 0x02, 0x00, 0x00, 0x00, 0x23,
+				0x00, 0x00, 0x01, 0x20,
+				0x40, 0x00, 0x00, 0x01, /* TPM2_RH_OWNER */
+				0x80, 0x00, 0x00, 0x01, /* transient handle */
+				0x00, 0x00, 0x00, 0x09, 0x40, 0x00, 0x00, 0x09,
+				0x00, 0x00, 0x00, 0x00, 0x00,
+				0x81, 0x00, 0x00, 0x00, /* persistent handle */
+			};
+			uint8_t read_pub[14] = {
+				0x80, 0x01, 0x00, 0x00, 0x00, 0x0e,
+				0x00, 0x00, 0x01, 0x73,
+				0x81, 0x00, 0x00, 0x00,
+			};
+
+			for (size_t i = 0; i < 32; i++) {
+				st->hw_root_key[i] = (uint8_t)(0x91U ^ (i * 19U));
+				st->sk[i] = (uint8_t)(0x44U ^ (i * 7U));
+				st->drbg_key[i] = (uint8_t)(0x73U ^ (i * 11U));
+			}
+			for (size_t i = 0; i < 16; i++)
+				st->os_uuid[i] = (uint8_t)(0x10U + i);
+			st->nv_seq = 0ULL;
+			st->sep_rev_floor = 40ULL;
+			pt->nv_seq_floor = 0ULL;
+			pt->sep_rev_floor = 40ULL;
+
+			/* Gate checks: UID1 unlocked or REGS mode must refuse EXPORT_NV (-EOPNOTSUPP) */
+			st->hw_root_flags = 0U;
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 40ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
+			st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED;
+			pt->mode = GL2_PT_MODE_REGS;
+			vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+					       0, 0, 0, 0, 0, ctx);
+			assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_FTPM_NV) == 0ULL);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 40ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
+			pt->mode = GL2_PT_MODE_FULL;
+
+			/* Create primary SRK and persist to 0x81000000 and 0x81000003 */
+			memcpy(mb->cmd_buf, create_srk, sizeof(create_srk));
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+						 sizeof(create_srk), 0, 0, 0, 0, ctx).rc > 14);
+			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
+			uint32_t srk_h = ftpm_get_be32(mb->resp_buf + 10);
+			ftpm_put_be32(evict_cmd + 14, srk_h);
+
+			/* Out-of-range 0x81000004 rejected */
+			ftpm_put_be32(evict_cmd + 31, 0x81000004U);
+			memcpy(mb->cmd_buf, evict_cmd, sizeof(evict_cmd));
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+						 sizeof(evict_cmd), 0, 0, 0, 0, ctx).rc == 10);
+			assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_HANDLE);
+
+			/* Persist to 0x81000000 and 0x81000003 */
+			ftpm_put_be32(evict_cmd + 31, 0x81000000U);
+			memcpy(mb->cmd_buf, evict_cmd, sizeof(evict_cmd));
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+						 sizeof(evict_cmd), 0, 0, 0, 0, ctx).rc >= 19);
+			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
+
+			ftpm_put_be32(evict_cmd + 31, 0x81000003U);
+			memcpy(mb->cmd_buf, evict_cmd, sizeof(evict_cmd));
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+						 sizeof(evict_cmd), 0, 0, 0, 0, ctx).rc >= 19);
+			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
+
+			/* Anti-rollback on export: x1 < st->sep_rev_floor (39 < 40) rejected */
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 39ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(st->nv_seq == 0ULL);
+
+			/* Valid export at sep_xart_rev_floor = 42 */
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 42ULL, 0, 0, 0, 0, ctx).rc == 0);
+			assert(mb->resp_len == GL2_FTPM_NV_BLOB_SIZE);
+			assert(st->nv_seq == 1ULL && pt->nv_seq_floor == 1ULL);
+			assert(st->sep_rev_floor == 42ULL && pt->sep_rev_floor == 42ULL);
+
+			struct gl2_dispatch_ret cap_seq =
+				gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_GET_CAPS,
+						  GL2_PT_CAP_FTPM_NV_SEQ, 0, 0, 0, 0, ctx);
+			struct gl2_dispatch_ret cap_rev =
+				gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_GET_CAPS,
+						  GL2_PT_CAP_SEP_REV_FLOOR, 0, 0, 0, 0, ctx);
+			assert(cap_seq.rc == 0 && cap_seq.val == 1ULL);
+			assert(cap_rev.rc == 0 && cap_rev.val == 42ULL);
+
+			/* Export at 41 < 42 now fails; export at 45 succeeds (nv_seq == 2) */
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
+			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
+
+			struct gl2_ftpm_nv_blob saved_blob;
+			memcpy(&saved_blob, mb->resp_buf, sizeof(saved_blob));
+			assert(saved_blob.magic == GL2_FTPM_NV_MAGIC);
+			assert(saved_blob.version == GL2_FTPM_NV_VERSION);
+			assert(saved_blob.flags == GL2_FTPM_NV_FLAG_FULL_UID1);
+			assert(saved_blob.persist_bitmap == 0x9U);
+			assert(saved_blob.nv_seq == 2ULL);
+			assert(saved_blob.sep_xart_rev_floor == 45ULL);
+
+			/* Negative cold-boot checks before valid load */
+			uint8_t expect_uuid[16];
+			memcpy(expect_uuid, st->os_uuid, 16);
+			memset(st->persist, 0, sizeof(st->persist));
+
+			/* 1) Tampered HMAC tag */
+			struct gl2_ftpm_nv_blob bad = saved_blob;
+			bad.tag[0] ^= 0x01U;
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+						    false, &bad, sizeof(bad)) == -13);
+			assert(st->persist[0].used == 0U && st->nv_seq == 0ULL);
+
+			/* 2) Tampered ciphertext */
+			bad = saved_blob;
+			bad.ciphertext[17] ^= 0x80U;
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+						    false, &bad, sizeof(bad)) == -13);
+
+			/* 3) Wrong os_uuid */
+			uint8_t wrong_uuid[16];
+			memcpy(wrong_uuid, expect_uuid, 16);
+			wrong_uuid[15] ^= 0xffU;
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, wrong_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -13);
+
+			/* 4) SEP xART live revision advanced past replayed NV blob (46 > 45) */
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 46ULL, expect_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -13);
+
+			/* 5) SEP xART attach refused */
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+						    true, &saved_blob, sizeof(saved_blob)) == -13);
+
+			/* 6) Non-FULL mode or UID1 unlocked */
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_REGS, 45ULL, expect_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -95);
+
+			/* 7) Valid cold-boot decrypt & load (live_xart = 42 <= blob 45) */
+			memset(st->objects, 0, sizeof(st->objects));
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 42ULL, expect_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == 1);
+			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
+			assert(st->persist[0].used == 1U && st->persist[0].handle == 0x81000000U);
+			assert(st->persist[1].used == 0U && st->persist[2].used == 0U);
+			assert(st->persist[3].used == 1U && st->persist[3].handle == 0x81000003U);
+
+			/* Verify TPM2_ReadPublic succeeds on restored 0x81000000 and 0x81000003 */
+			ftpm_put_be32(read_pub + 10, 0x81000000U);
+			memcpy(mb->cmd_buf, read_pub, sizeof(read_pub));
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+						 sizeof(read_pub), 0, 0, 0, 0, ctx).rc > 14);
+			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
+
+			ftpm_put_be32(read_pub + 10, 0x81000003U);
+			memcpy(mb->cmd_buf, read_pub, sizeof(read_pub));
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
+						 sizeof(read_pub), 0, 0, 0, 0, ctx).rc > 14);
+			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
+		}
 	}
 	printf("GL2 pre-OS host tests passed (ptmon build)\n");
 #else

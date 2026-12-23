@@ -102,7 +102,7 @@ static inline void p256_wipe(volatile void *p, size_t n)
 		*b++ = 0;
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(11) __attribute__((unused)) void
 p256_from_be(struct p256_fe *out, const uint8_t in[32])
 {
 	for (int i = 0; i < 4; i++) {
@@ -148,7 +148,7 @@ static inline void p256_cmov(struct p256_fe *dst, const struct p256_fe *src,
 		dst->v[i] ^= mask & (dst->v[i] ^ src->v[i]);
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(0) __attribute__((unused)) void
 p256_pt_cmov(struct p256_pt *dst, const struct p256_pt *src, uint64_t cond)
 {
 	p256_cmov(&dst->x, &src->x, cond);
@@ -185,7 +185,7 @@ static inline uint64_t p256_add_raw(uint64_t out[4], const uint64_t a[4],
 }
 
 /* Constant-time (a + b) mod mod->m for a, b in [0, m). */
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(9) __attribute__((unused)) void
 p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
 	     const struct p256_fe *b, const struct p256_mod *mod)
 {
@@ -198,7 +198,7 @@ p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
 }
 
 /* Constant-time (a - b) mod mod->m for a, b in [0, m). */
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(10) __attribute__((unused)) void
 p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
 	     const struct p256_fe *b, const struct p256_mod *mod)
 {

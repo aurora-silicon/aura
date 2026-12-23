@@ -197,7 +197,7 @@ static __attribute__((noinline)) bool hib_pa_non_monitor(const struct gl2_pt_sta
 	       GL2_PT_FRAME_MONITOR;
 }
 
-static __attribute__((noinline)) bool hib_range_in_ram(const struct gl2_pt_state *pt, uint64_t pa, size_t len)
+static GL2_VCAVE(6) bool hib_range_in_ram(const struct gl2_pt_state *pt, uint64_t pa, size_t len)
 {
 	if (len == 0U || pa < pt->boot.ram_base)
 		return false;
@@ -336,49 +336,37 @@ static __attribute__((noinline)) void hib_dma_fixed_io(struct hib_snap_stream *s
 	(void)hib_snap_io(s, hs, sizeof(*hs));
 }
 
-static inline bool hib_hw_sha256_avail(uint64_t *saved_cpacr_out)
-{
-	*saved_cpacr_out = 0ULL;
-#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_FTPM_HOST_TEST) && !defined(GL2_PT_HOST)
-	uint64_t isar0, cpacr;
-
-	asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
-	if (((isar0 >> 12) & 0xFULL) < 1ULL)
-		return false;
-	asm volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
-	*saved_cpacr_out = cpacr;
-	if ((cpacr & (3ULL << 20)) != (3ULL << 20)) {
-		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr | (3ULL << 20)));
-	}
-	return true;
-#elif defined(GL2_HIB_HOST_HW_SHA256)
-	return true;
-#else
-	return false;
-#endif
-}
-
-static inline void hib_hw_sha256_finish(uint64_t saved_cpacr)
-{
-#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_FTPM_HOST_TEST) && !defined(GL2_PT_HOST)
-	if ((saved_cpacr & (3ULL << 20)) != (3ULL << 20)) {
-		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved_cpacr));
-	}
-#else
-	(void)saved_cpacr;
-#endif
-}
-
 static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state *sha,
 						     const void *data, size_t len,
 						     uint64_t stride)
 {
 	const uint8_t *p = (const uint8_t *)data;
 
-#ifdef GL2_HIB_USE_HW_ASM
-	uint64_t saved_cpacr = 0ULL;
+#if defined(GL2_PTMON_UNITY) && defined(GL2_HIB_USE_HW_ASM)
+	if (stride) {
+		hib_sha_update(sha, p, len);
+		return;
+	}
+	if (len >= 64U) {
+		if (sha->buf_len) {
+			size_t fill = 64U - sha->buf_len;
 
-	if (len >= 64U && hib_hw_sha256_avail(&saved_cpacr)) {
+			hib_sha_update(sha, p, fill);
+			len -= fill;
+		}
+		uint64_t blocks = (uint64_t)(len >> 6);
+
+		if (blocks) {
+			sha->count += blocks << 6;
+			ftpm_sha256_hw_blocks(sha->state, p, blocks, 0ULL);
+			len &= 63U;
+		}
+	}
+	if (len)
+		hib_sha_update(sha, p, len);
+#else
+#ifdef GL2_HIB_USE_HW_ASM
+	if (len >= 64U) {
 		if (sha->buf_len) {
 			size_t fill = 64U - sha->buf_len;
 
@@ -396,7 +384,6 @@ static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state
 				p += blocks << 6;
 			len &= 63U;
 		}
-		hib_hw_sha256_finish(saved_cpacr);
 		if (len)
 			hib_sha_update(sha, p, len);
 		return;
@@ -412,6 +399,7 @@ static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state
 			len -= chunk;
 		}
 	}
+#endif
 }
 
 static bool hib_sha_verify(struct gl2_pt_hib_sha_state *sha, const uint8_t expect[32])
@@ -596,7 +584,7 @@ static __attribute__((noinline)) void hib_clean_inval_poc(void *va, size_t len)
 }
 #endif
 
-static __attribute__((noinline)) int hib_check_ready(const struct gl2_pt_state *pt, uint32_t cpu_id,
+static GL2_VCAVE(5) int hib_check_ready(const struct gl2_pt_state *pt, uint32_t cpu_id,
 						     uint64_t flags, uint64_t req_pa, size_t req_len)
 {
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || !pt->active ||
@@ -609,7 +597,7 @@ static __attribute__((noinline)) int hib_check_ready(const struct gl2_pt_state *
 	return GL2_PT_OK;
 }
 
-static uint64_t hib_ft_norm_snap(const struct gl2_pt_state *pt,
+static GL2_VCAVE(4) uint64_t hib_ft_norm_snap(const struct gl2_pt_state *pt,
 				 const uint64_t *snap_pages, uint32_t npages,
 				 uint64_t idx, uint64_t raw)
 {
@@ -785,6 +773,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_i
 	pt->hib.page_count = 0ULL;
 	pt->hib.last_orig_pa = 0ULL;
 	pt->hib.has_last_orig = 0U;
+	pt->hib.u.s.build_hdr.nv_seq_floor = pt->nv_seq_floor;
+	pt->hib.u.s.build_hdr.sep_rev_floor = pt->sep_rev_floor;
 	hib_sha_init(&pt->hib.sha);
 	__atomic_store_n(&pt->hib.in_progress, 1U, __ATOMIC_RELEASE);
 
@@ -913,6 +903,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t cp
 	hib_memcpy(hdr->pages_sha, pages_sha, 32U);
 	hib_memcpy(hdr->snap_sha, pt->hib.u.s.snap_sha, 32U);
 	hib_memcpy(hdr->nonce, nonce, 16U);
+	hdr->nv_seq_floor = pt->nv_seq_floor;
+	hdr->sep_rev_floor = pt->sep_rev_floor;
 
 	hib_hmac(hib_key, hdr, offsetof(struct gl2_pt_hib_header, tag), hdr->tag);
 	hib_memcpy(hib_pa_to_va(pt, hdr_pa), hdr, sizeof(*hdr));
@@ -1084,7 +1076,7 @@ static __attribute__((noinline)) void hib_restore_dma_from_snap(struct gl2_pt_st
 			}
 			if (r->kind == GL2_PT_DMA_MMIO_KIND_DART &&
 			    (ms.state & GL2_DMA_MMIO_S_READY) &&
-			    d->usb_pd[j].firmware != 0U)
+			    gl2_usb_pd_tracked(&d->usb_pd[j]))
 				(void)gl2_pt_dma_hib_map_usb_pd(pt, j);
 			r->state = (uint16_t)((ms.state & ~GL2_DMA_MMIO_S_MON_MAPPED) | mapped);
 			r->flags = ms.flags;
@@ -1254,7 +1246,9 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 	uint8_t expect_tag[32];
 
 	hib_hmac(hib_key, hdr, offsetof(struct gl2_pt_hib_header, tag), expect_tag);
-	if (!hib_ct_eq(expect_tag, hdr->tag, 32U)) {
+	if (!hib_ct_eq(expect_tag, hdr->tag, 32U) ||
+	    hdr->nv_seq_floor < pt->nv_seq_floor ||
+	    hdr->sep_rev_floor < pt->sep_rev_floor) {
 		rc = GL2_PT_ERR_ACCES;
 		goto out_unlock;
 	}
@@ -1477,6 +1471,10 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 	pt->kernel_root_pa = hdr->target_ttbr1;
 	if (hs.host_vbar_el1)
 		pt->host_vbar_el1 = hs.host_vbar_el1;
+	if (hdr->nv_seq_floor > pt->nv_seq_floor)
+		pt->nv_seq_floor = hdr->nv_seq_floor;
+	if (hdr->sep_rev_floor > pt->sep_rev_floor)
+		pt->sep_rev_floor = hdr->sep_rev_floor;
 	pt->panic_entry_va = hs.panic_entry_va;
 	pt->panic_arg = hs.panic_arg;
 	hib_memcpy(pt->guest_vbar_el1, hs.guest_vbar_el1, sizeof(pt->guest_vbar_el1));
