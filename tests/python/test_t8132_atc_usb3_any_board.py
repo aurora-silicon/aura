@@ -133,7 +133,7 @@ static const char *const phy_path[] = {"/soc/phy@402a90000", "/soc/phy@40aa90000
 static void world(u32 chip, const char *board)
 {
     chip_id = chip; adt_phy = "atc-phy,t8132"; hide_port = -1; hide_name = NULL;
-    tree_phy = other_node ? "apple,t6030-atcphy-dp" : "apple,t8132-atcphy";
+    tree_phy = other_node ? "apple,t8122-atcphy" : "apple,t8132-atcphy";
     assert(!fdt_create_empty_tree(dt, sizeof(dt)));
     char compat[64];
     int n = snprintf(compat, sizeof(compat), "%s%capple,t8132%capple,arm-platform", board, 0, 0);

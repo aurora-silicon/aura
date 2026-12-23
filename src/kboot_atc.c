@@ -186,18 +186,6 @@ static const struct adt_tunable_info atc_tunables_t8130[] = {
 };
 
 /*
- * A T6030 ATC PHY wired as a fixed DisplayPort transmitter (the J514S HDMI
- * port's): the calibration its power-up applies, in this order, in one list.
- */
-static const struct adt_tunable_info atc_tunables_t6030_dp[] = {
-    {"tunable_AUSCMN_DIG", "apple,tunable-dp-calibration", 0x800, 0x200, true},
-    {"tunable_AUSPLL_CORE", "apple,tunable-dp-calibration", 0x2200, 0x4000, true},
-    {"tunable_AUX_TOP", "apple,tunable-dp-calibration", 0x16000, 0x4000, true},
-    {"tunable_AUSCMN_SHM", "apple,tunable-dp-calibration", 0xa00, 0x200, true},
-    {"tunable_CLKMON_CFG", "apple,tunable-dp-calibration", 0x2600, 0x100, true},
-};
-
-/*
  * T8152 (J873g): the ADT's groups by name, at the PHY window offsets they apply to, in the order
  * the Linux PHY applies each list. A port that runs only USB3 on lane 0 (apple,fixed-usb3: the
  * front hub's) takes the USBC0 groups and lane 0's USB list; every other port runs both CIO
@@ -809,23 +797,6 @@ static void dt_export_j700_atc(void *dt, int adt_node, int fdt_node)
         free(output[i].data);
 }
 
-/* Only the DP calibration: this PHY has no USB, USB4 or Type-C side. */
-static void dt_copy_atc_t6030_dp_tunables(void *dt, int adt_node, int fdt_node,
-                                          const char *adt_path)
-{
-    const char *name = atc_tunables_t6030_dp[0].fdt_name;
-
-    fdt_delprop(dt, fdt_node, name);
-    for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t6030_dp); ++i) {
-        if (dt_append_atc_tunable(dt, adt_node, fdt_node, &atc_tunables_t6030_dp[i])) {
-            fdt_delprop(dt, fdt_node, name);
-            printf("FDT: Unable to copy the DP calibration for %s\n", adt_path);
-            return;
-        }
-    }
-    printf("FDT: Copied the DP calibration for %s\n", adt_path);
-}
-
 /*
  * T8152 Type-C ports run both CIO and USB3 (either lane by plug orientation). Publish both USB3
  * lane lists together from the shared T8152 USB3 group table so missing or malformed USB3
@@ -1150,12 +1121,6 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
         adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0)) {
         dt_copy_t8132_usb3_tunables(dt, adt_node, fdt_node);
         dt_copy_drd_default_tunables(dt, port, dt_alias);
-        return;
-    }
-
-    if (!fdt_node_check_compatible(dt, fdt_node, "apple,t6030-atcphy-dp")) {
-        if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8122", 0))
-            dt_copy_atc_t6030_dp_tunables(dt, adt_node, fdt_node, adt_path);
         return;
     }
 
