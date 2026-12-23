@@ -2952,6 +2952,13 @@ static AURA_XTEXT void t6031_gpu_probe(void *dt)
            g15_g15c_id.core_mask[2]);
 }
 
+/* The GPU stays off: from macOS 26 on, its firmware is loaded where the kernel would use the RAM */
+static int g15c_gpu_off(void *dt)
+{
+    g15_disable(dt);
+    return os_firmware.num[0] >= 26 ? dt_keep_gpu_off_g15c_27(dt) : 0;
+}
+
 /*
  * T6031 (J514C/J516C): the firmware image facts, the bounded powered identity read, then the GPU
  * setup (which itself touches no GPU hardware). Each part is fail-soft; all three
@@ -2966,15 +2973,17 @@ static int dt_set_gpu_t6031(void *dt)
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6031_board(dt)) {
         printf("FDT: GPU: T6031: not a J514C/J516C device tree, nothing done\n");
-        return 0;
+        return g15c_gpu_off(dt);
     }
     if (!g15_optin(dt, g15_soc_t6031.optin)) {
-        g15_disable(dt);
         printf("FDT: GPU: T6031: requires chosen.%s=1: no identity read, no GPU handoff\n",
                g15_soc_t6031.optin);
-        return 0;
+        return g15c_gpu_off(dt);
     }
     g15_g15c_fw = dt_t6031_gpu_image(dt);
+    /* An image of a later macOS that is not known here has no setup: do not power the GPU */
+    if (!g15_g15c_fw && os_firmware.num[0] >= 26)
+        return g15c_gpu_off(dt);
     t6031_gpu_probe(dt);
     /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
     if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
@@ -3054,10 +3063,9 @@ static int dt_set_gpu_t6034(void *dt)
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6034_tree(dt))
         return 0;
-    if (!g15_optin(dt, g15_soc_t6034.optin)) {
-        g15_disable(dt);
-        return 0;
-    }
+    /* There is no setup for the T6034 on a macOS later than 14.x, an owner's =1 included */
+    if (!g15_optin(dt, g15_soc_t6034.optin) || os_firmware.num[0] >= 26)
+        return g15c_gpu_off(dt);
     dt_measure_gpu_t6034(dt);
     return dt_set_gpu_g15(dt, &g15_soc_t6034);
 }
@@ -5595,7 +5603,7 @@ int dt_set_gpu(void *dt)
                    "OS firmware %s exists yet; add its identity to gfx_fw_images and a T6032 GPU "
                    "setup, then opt in\n",
                    os_firmware.string);
-            return 0;
+            return g15c_gpu_off(dt);
         case T8122: {
             int dcp = fdt_path_offset(dt, "dcp"), len;
             const fdt32_t *profile =
