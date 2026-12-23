@@ -23,6 +23,7 @@ bool aura_ptmon_parse_value(const char *val, size_t len, enum aura_ptmon_mode *o
 void boot_options_init_ptmon(const char *line, size_t capacity);
 bool boot_options_set_ptmon_var(const char *val);
 bool aura_ptmon_cmdline_invalid(void);
+enum aura_ptmon_mode aura_ptmon_default_mode(void);
 enum aura_ptmon_mode aura_ptmon_mode(void);
 bool aura_ptmon_enabled(void);
 /* Add a whole-word option to a NUL-terminated line of capacity bytes; false if it does not fit */

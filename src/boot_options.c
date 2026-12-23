@@ -194,13 +194,28 @@ void boot_options_set_trial(bool trial)
 }
 
 #if defined(GL2_PTMON) || defined(GL2_PT_HOST)
+#if defined(GL2_PTMON_DEFAULT_FULL) && defined(GL2_PTMON_DEFAULT_REGS)
+#error "GL2_PTMON_DEFAULT_FULL and GL2_PTMON_DEFAULT_REGS are mutually exclusive"
+#endif
+
+enum aura_ptmon_mode aura_ptmon_default_mode(void)
+{
+#if defined(GL2_PTMON_DEFAULT_FULL)
+    return AURA_PTMON_FULL;
+#elif defined(GL2_PTMON_DEFAULT_REGS)
+    return AURA_PTMON_REGS;
+#else
+    return AURA_PTMON_OFF;
+#endif
+}
+
 enum aura_ptmon_mode aura_ptmon_mode(void)
 {
     if (ptmon_cmdline_set)
         return ptmon_cmdline_mode;
     if (ptmon_var_set)
         return ptmon_var_mode;
-    return AURA_PTMON_OFF;
+    return aura_ptmon_default_mode();
 }
 
 bool aura_ptmon_enabled(void)
