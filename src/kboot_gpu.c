@@ -5217,6 +5217,32 @@ static AURA_XTEXT int t6050_g17c_hold(void *dt, int gpu)
     return fdt_del_node(dt, gpu) ? -1 : 1;
 }
 
+/*
+ * The memory controllers this part has, one bit each. Smaller parts lack some; without the
+ * property the driver assumes all T6050_G17C_MCC_ALL. So it is optional, and the fill's last write:
+ * a mask that is missing, implausible or does not fit leaves the tree without one, never the GPU
+ * disabled. A mask the input tree carries was not read from this part and always goes. Returns
+ * non-zero only when that removal fails.
+ */
+#define T6050_G17C_MCC_ALL 0xffu
+static AURA_XTEXT int t6050_g17c_mcc(void *dt, int gpu, int sgx)
+{
+    static const char prop[] = "apple,active-mcc-bit-vector";
+    u32 mask = 0;
+    int del = fdt_delprop(dt, gpu, prop);
+    if (del && del != -FDT_ERR_NOTFOUND)
+        return -1;
+    if (ADT_GETPROP(adt, sgx, "active-mcc-bit-vector", &mask) != sizeof(mask) || !mask ||
+        (mask & ~T6050_G17C_MCC_ALL))
+        printf("FDT: GPU: T6050 no usable active-mcc-bit-vector (%#x); the driver's default\n",
+               mask);
+    else if (fdt_setprop_u32(dt, gpu, prop, mask))
+        printf("FDT: GPU: T6050 no room for %s; the driver's default\n", prop);
+    else
+        printf("FDT: GPU: T6050 active memory controllers %#x\n", mask);
+    return 0;
+}
+
 static AURA_XTEXT int dt_set_gpu_g17c(void *dt)
 {
     int gpu = t6050_g17c_node(dt);
@@ -5463,7 +5489,7 @@ static AURA_XTEXT int dt_set_gpu_g17c(void *dt)
             goto unwind;
     }
     gpu = t6050_g17c_node(dt);
-    if (gpu < 0 || fdt_setprop_string(dt, gpu, "status", "okay"))
+    if (gpu < 0 || fdt_setprop_string(dt, gpu, "status", "okay") || t6050_g17c_mcc(dt, gpu, sgx))
         goto unwind;
     memcpy(live, dt, dt_size);
     free(dt);
