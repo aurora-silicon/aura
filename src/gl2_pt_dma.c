@@ -1360,16 +1360,15 @@ gl2_dma_sep_root_ok_sim(const struct gl2_pt_state *pt, uint32_t mmio_idx,
 		if (!gl2_dma_pa_in_ram(pt, l2_pa))
 			return false;
 	} else if (root_lvl == 2U) {
-		uint32_t ttbr_idx = 0U;
-
 		if (!(r->flags & GL2_PT_DART_MMIO_F_T8110)) {
+			uint32_t ttbr_idx = 0U;
 			uint64_t base = (r->flags & GL2_PT_DART_MMIO_F_T8020_USB4) ?
 					GL2_DART1_USB4_TTBR_BASE : GL2_DART1_TTBR_BASE;
 			if (reg_off >= base)
 				ttbr_idx = (uint32_t)(((reg_off - base) >> 2) & 3U);
+			if (ttbr_idx != (top & 3U))
+				return true;
 		}
-		if (ttbr_idx != top)
-			return true;
 	} else {
 		return false;
 	}
@@ -2665,6 +2664,21 @@ static int gl2_dma_dart_adopt_live_ex(struct gl2_pt_state *pt, uint32_t mmio_idx
 
 			if (n > 0U && n <= 256U)
 				num_sids = n;
+		}
+		if (r->tun_count > 0U &&
+		    (uint32_t)r->tun_start <= pt->dma.tunable_count &&
+		    (uint32_t)r->tun_count <= pt->dma.tunable_count - (uint32_t)r->tun_start) {
+			for (uint32_t ti = 0U; ti < (uint32_t)r->tun_count; ti++) {
+				struct gl2_pt_dma_tunable *t =
+					&pt->dma.tunables[(uint32_t)r->tun_start + ti];
+
+				if (t->mask == 0U && (uint64_t)t->offset + 4ULL <= r->size) {
+					t->value = gl2_dma_hw_read32(
+						pt, gl2_dma_range_mon_va(r, t->offset),
+						r->pa_base + t->offset);
+					t->mask = 0xFFFFFFFFU;
+				}
+			}
 		}
 		for (uint32_t sid = 0; sid < num_sids; sid++) {
 			uint64_t tcr_off = GL2_DART2_TCR_BASE + ((uint64_t)sid << 2);
@@ -4449,10 +4463,10 @@ GL2_UNITY_HELPER int64_t gl2_pt_dma_dart_write_mmio32(struct gl2_pt_state *pt, u
 				if (!is_v2)
 					return GL2_PT_ERR_ACCES;
 				is_drain = true;
-			} else if (val == 0x2000U) {
+			} else if (val == 0x2000U || (val & ~0xFFU) == 0x2100U) {
 				if (!ver_known || is_v2)
 					return GL2_PT_ERR_ACCES;
-			} else if (val == 0xA000U) {
+			} else if (val == 0xA000U || (val & ~0xFFU) == 0xA100U) {
 				if (!is_v2)
 					return GL2_PT_ERR_ACCES;
 			} else if (val == (GL2_DART2_TLB_CMD_OP_UNLOCK <<

@@ -14943,6 +14943,7 @@ struct sep_test_mmio {
 	uint32_t send_writes;
 	uint32_t dart_tcr;
 	uint32_t dart_ttbr;
+	uint32_t dart_cfg20c;
 	uint32_t other_tcr;
 	uint32_t other_ttbr;
 };
@@ -14956,6 +14957,7 @@ static uint32_t sep_test_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 		uint64_t off = pa - m->dart_pa;
 		if (off == 0x08ULL) return 0x0202U;
 		if (off == 0x0CULL) return 4U;
+		if (off == 0x20CULL) return m->dart_cfg20c;
 		if (off == 0x1000ULL) return m->dart_tcr;
 		if (off == 0x1400ULL) return m->dart_ttbr;
 		return 0U;
@@ -14978,7 +14980,8 @@ static void sep_test_write32(uint64_t mmio_va, uint64_t pa, uint32_t val, void *
 	(void)mmio_va;
 	if (pa >= m->dart_pa && pa - m->dart_pa < 0x4000ULL) {
 		uint64_t off = pa - m->dart_pa;
-		if (off == 0x1000ULL) m->dart_tcr = val;
+		if (off == 0x20CULL) m->dart_cfg20c = val;
+		else if (off == 0x1000ULL) m->dart_tcr = val;
 		else if (off == 0x1400ULL) m->dart_ttbr = val;
 	} else if (pa >= m->other_dart_pa && pa - m->other_dart_pa < 0x4000ULL) {
 		uint64_t off = pa - m->other_dart_pa;
@@ -15089,7 +15092,7 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	const uint64_t sep_mbox_pa = 0x395004000ULL;
 	const uint64_t sep_dart_pa = 0x395008000ULL;
 	const uint64_t oth_dart_pa = 0x396000000ULL;
-	const uint64_t sks_iova = 0x24000ULL; /* L3 slots 9 and 10 */
+	const uint64_t sks_iova = 0x10000054000ULL; /* BIT(40) 1 TiB + L3 slots 21 and 22 */
 
 	assert(env && fdt);
 	assert(fdt_create_empty_tree(fdt, 16384) == 0);
@@ -15107,6 +15110,12 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	assert(fdt_setprop_u32(fdt, d_sep, "phandle", 0x501U) == 0);
 	assert(fdt_setprop_u32(fdt, d_sep, "#iommu-cells", 1) == 0);
 	test_dma_fdt_add_reg64(fdt, d_sep, sep_dart_pa, 0x4000ULL);
+	{
+		fdt32_t sprep[2] = { cpu_to_fdt32(0x80U), cpu_to_fdt32(0xa102U) };
+		fdt32_t srest[2] = { cpu_to_fdt32(0x20cU), cpu_to_fdt32(0x800005f5U) };
+		assert(fdt_setprop(fdt, d_sep, "apple,sleep-prepare", sprep, sizeof(sprep)) == 0);
+		assert(fdt_setprop(fdt, d_sep, "apple,sleep-restore", srest, sizeof(srest)) == 0);
+	}
 
 	int mbox = fdt_add_subnode(fdt, 0, "mbox@395004000");
 	assert(mbox >= 0);
@@ -15167,6 +15176,7 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 		.other_dart_pa = oth_dart_pa,
 		.dart_tcr = 1U,
 		.dart_ttbr = 1U | ((uint32_t)(pfn_pa(350) >> 14) << 2),
+		.dart_cfg20c = 0x800005f7U,
 	};
 	const struct gl2_pt_host_ops shops = {
 		.tlbi_all = host_tlbi_all,
@@ -15233,6 +15243,16 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 					    ttbr_352, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot,
 					   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+
+	/* Verify sleep-prepare STT|FLUSH_SID (0xa102) and sleep-restore kept boot config (0x800005f7) */
+	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + GL2_PT_PAGE_SIZE + 0x80ULL,
+					    0xa102U, 0) == GL2_PT_OK);
+	smmio.dart_cfg20c = 0U;
+	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + GL2_PT_PAGE_SIZE + 0x20cULL,
+					    0xdeadbeefU, 0) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + GL2_PT_PAGE_SIZE + 0x20cULL,
+					    0x800005f7U, 0) == GL2_PT_OK);
+	assert(smmio.dart_cfg20c == 0x800005f7U);
 
 	/* 2. SEP_MBOX_SEND MMIO VA & EP_CONTROL OOL_IN lock verification */
 	const uint64_t mbox_send0_va = va + 0x800ULL;

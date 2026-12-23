@@ -2110,7 +2110,7 @@ static void gl2_pt_loader_record_dt_error(void *fdt, int fdt_bufsize, const char
 static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frames,
 					u64 tbl_pa, u32 lvl, bool is_dart2,
 					bool is_root, u64 parent_pfn,
-					u64 iova_base)
+					u64 iova_base, u64 sks_iova)
 {
 	if ((tbl_pa & GL2_PT_PAGE_MASK) != 0ULL ||
 	    tbl_pa < pt->boot.ram_base ||
@@ -2159,12 +2159,12 @@ static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frame
 		if (lvl < 3U) {
 			if (!gl2_pt_pretype_sep_dart_tbl(pt, frames, tpa, lvl + 1U,
 							 is_dart2, false, pfn,
-							 slot_iova))
+							 slot_iova, sks_iova))
 				return false;
-		} else if (slot_iova == pt->dma.sep_sks_in_iova ||
-			   slot_iova == pt->dma.sep_sks_in_iova + GL2_PT_PAGE_SIZE) {
+		} else if (slot_iova == sks_iova ||
+			   slot_iova == sks_iova + GL2_PT_PAGE_SIZE) {
 			u64 exp_pa = pt->dma.sep_sks_hw_in_pa +
-				     (slot_iova - pt->dma.sep_sks_in_iova);
+				     (slot_iova - sks_iova);
 			if (tpa != exp_pa)
 				return false;
 		} else if (tpa == pt->dma.sep_sks_hw_in_pa ||
@@ -2202,28 +2202,47 @@ static bool gl2_pt_pretype_live_sep_dart(struct gl2_pt_state *pt, uint64_t *fram
 		if (num_sids == 0U || num_sids > 256U)
 			num_sids = 256U;
 		for (u32 sid = 0U; sid < num_sids; sid++) {
-			u32 tcr = read32(pa + 0x1000ULL + ((u64)sid << 2));
+			u64 tcr_pa = pa + 0x1000ULL + ((u64)sid << 2);
+			u32 tcr = read32(tcr_pa);
 			u32 ttbr = read32(pa + 0x1400ULL + ((u64)sid << 2));
+			u32 en = read32(pa + 0xC00ULL + ((u64)(sid >> 5) << 2));
+			bool stream_en = (en & (1U << (sid & 31U))) != 0U;
 
-			if (tcr == 0U && !(ttbr & 1U))
+			if (!(ttbr & 1U)) {
+				if (stream_en && tcr != 0U)
+					return false;
+				if ((tcr & ~GL2_DART2_TCR_TRANSLATE_EN) != 0U) {
+					write32(tcr_pa, 0U);
+					sysop("dsb sy");
+					if ((read32(tcr_pa) & ~GL2_DART2_TCR_TRANSLATE_EN) != 0U)
+						return false;
+				}
 				continue;
-			if (!(tcr & 1U) || !(ttbr & 1U) ||
+			}
+			if (!stream_en || !(tcr & 1U) ||
 			    (tcr & ~GL2_DART2_TCR_ALLOWED_MASK) != 0U ||
 			    (tcr & GL2_DART2_TCR_REMAP_EN) != 0U)
 				return false;
 			u32 root_lvl = (tcr & GL2_DART2_TCR_FOUR_LEVEL) ? 1U : 2U;
 			u64 root_pa = ((u64)(ttbr >> 2)) << 14;
+			u64 sks_iova = (root_lvl == 1U) ?
+				       pt->dma.sep_sks_in_iova :
+				       (pt->dma.sep_sks_in_iova & ((1ULL << 36) - 1ULL));
 
 			if (!gl2_pt_pretype_sep_dart_tbl(pt, frames, root_pa, root_lvl,
-							 true, true, 0ULL, 0ULL))
+							 true, true, 0ULL, 0ULL, sks_iova))
 				return false;
 			saw_any = true;
 		}
 		return saw_any;
 	}
 
+	u32 en_mask = read32(pa + 0xFCULL);
+	u64 sks_iova = pt->dma.sep_sks_in_iova & ((1ULL << 38) - 1ULL);
+
 	for (u32 sid = 0U; sid < 16U; sid++) {
-		u32 tcr = read32(pa + 0x100ULL + ((u64)sid << 2));
+		u64 tcr_pa = pa + 0x100ULL + ((u64)sid << 2);
+		u32 tcr = read32(tcr_pa);
 		bool sid_has_ttbr = false;
 
 		for (u32 idx = 0U; idx < 4U; idx++) {
@@ -2231,19 +2250,26 @@ static bool gl2_pt_pretype_live_sep_dart(struct gl2_pt_state *pt, uint64_t *fram
 
 			if (!(ttbr & (1U << 31)))
 				continue;
-			if (!(tcr & (1U << 7)) || (tcr & ~GL2_DART1_TCR_ALLOWED_MASK) != 0U)
+			if (!(en_mask & (1U << sid)) || !(tcr & (1U << 7)) ||
+			    (tcr & ~GL2_DART1_TCR_ALLOWED_MASK) != 0U)
 				return false;
 			u64 root_pa = ((u64)(ttbr & 0x7FFFFFFFU)) << 12;
 
 			if (!gl2_pt_pretype_sep_dart_tbl(pt, frames, root_pa, 2U,
 							 is_dart2, true, 0ULL,
-							 ((u64)idx) << 36))
+							 ((u64)idx) << 36, sks_iova))
 				return false;
 			sid_has_ttbr = true;
 			saw_any = true;
 		}
-		if (!sid_has_ttbr && tcr != 0U)
-			return false;
+		if (!sid_has_ttbr && tcr != 0U) {
+			if (en_mask & (1U << sid))
+				return false;
+			write32(tcr_pa, 0U);
+			sysop("dsb sy");
+			if (read32(tcr_pa) != 0U)
+				return false;
+		}
 	}
 	return saw_any;
 }
