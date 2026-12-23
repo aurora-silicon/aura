@@ -102,7 +102,7 @@ static void set32(u64 addr, u32 bits)
 #define mmu_publish_secondary() ((void)0)
 #define dc_cvac_range(p, n) ((void)(p), (void)(n))
 #define dc_civac_range(p, n) ((void)(p), (void)(n))
-#define smp_prepare_rvbar_t8152(cpu) (-1)
+static int smp_prepare_rvbar_t8152(const struct cpu_info *cpu) { return cpu ? -1 : 0; }
 ''' + production + r'''
 int main(int argc, char **argv)
 {
