@@ -1971,8 +1971,18 @@ static void hv_rtc_reset_hook(void)
     spin_unlock(&hv_rtc_lock);
 }
 
-static bool hv_rtc_ensure_hooked(void)
+static bool hv_rtc_overlaps_ram(u64 ram_base, u64 ram_size)
 {
+    if (!ram_size)
+        return false;
+    u64 ram_top = ram_size > ~0ULL - ram_base ? ~0ULL : ram_base + ram_size;
+    return HV_RTC_BASE < ram_top && ram_base < HV_RTC_BASE + HV_RTC_SIZE;
+}
+
+static bool hv_rtc_ensure_hooked(u64 ram_base, u64 ram_size)
+{
+    if (hv_rtc_overlaps_ram(ram_base, ram_size))
+        return false;
     if (pmu_rtc_init() < 0)
         return false;
 
@@ -1990,7 +2000,7 @@ static bool hv_rtc_ensure_hooked(void)
 
 void hv_rtc_guest_entered(void)
 {
-    (void)hv_rtc_ensure_hooked();
+    (void)hv_rtc_ensure_hooked(cur_boot_args.phys_base, cur_boot_args.mem_size);
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
@@ -2421,8 +2431,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                               "aura,rtc-hvc-v1", &one, sizeof(one)))
                 printf("HV: standalone failed to insert /chosen/aura,rtc-hvc-v1\n");
-            if (!(HV_RTC_BASE < mem_top && guest_phys_base < HV_RTC_BASE + HV_RTC_SIZE) &&
-                hv_rtc_ensure_hooked()) {
+            if (hv_rtc_ensure_hooked(guest_phys_base, mem_top - guest_phys_base)) {
                 if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                                   "aura,rtc-tad-v1", &one, sizeof(one)))
                     printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");

@@ -562,13 +562,18 @@ def test_rtc_8byte_rejects_uninitialized_and_overflow(host):
 
 def test_rtc_tad_marker_gated_on_hook():
     hv = (ROOT / "src/hv/windows/hv.c").read_text()
-    hook_fn = hv[hv.index("static bool hv_rtc_ensure_hooked(void)"):]
+    hook_fn = hv[hv.index("static bool hv_rtc_ensure_hooked(u64 ram_base, u64 ram_size)"):]
     hook_fn = hook_fn[:hook_fn.index("\n}\n")]
+    assert "hv_rtc_overlaps_ram(ram_base, ram_size)" in hook_fn
     assert "hv_map_hook(HV_RTC_BASE, hv_rtc_mmio, HV_RTC_SIZE) == 0" in hook_fn
+
+    entered_fn = hv[hv.index("void hv_rtc_guest_entered(void)"):]
+    entered_fn = entered_fn[:entered_fn.index("\n}\n")]
+    assert "hv_rtc_ensure_hooked(cur_boot_args.phys_base, cur_boot_args.mem_size)" in entered_fn
 
     boot_fn = hv[hv.index("int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)"):]
     boot_fn = boot_fn[:boot_fn.index("\n}\n")]
-    ensure_pos = boot_fn.index("hv_rtc_ensure_hooked()")
+    ensure_pos = boot_fn.index("hv_rtc_ensure_hooked(guest_phys_base, mem_top - guest_phys_base)")
     tad_pos = boot_fn.index('"aura,rtc-tad-v1"')
     assert ensure_pos < tad_pos
     gate_block = boot_fn[ensure_pos:tad_pos]
