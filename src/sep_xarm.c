@@ -526,6 +526,14 @@ fail:
     return -1;
 }
 
+u64 sep_xarm_kind1_revision(const struct sep_xarm_store *store)
+{
+    if (!store)
+        return 0;
+    int idx = find_record_idx(store, 1, zero_uuid);
+    return idx >= 0 ? store->records[idx].revision : 0;
+}
+
 /* ---- Layer 4: Read-only EP_XARM (0x13) mailbox service ---- */
 
 static bool ool_await_written(const struct sep_csr_transport *tp, void *buf, size_t len)

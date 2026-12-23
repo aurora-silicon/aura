@@ -1897,6 +1897,21 @@ int dart_collect_tables(dart_dev_t *dart, u64 *pages, size_t capacity, size_t *c
             if (used == capacity)
                 return -1;
             pages[used++] = (u64)l2;
+            if (dart->three_tables) {
+                const u64 *l2_tbl = (const u64 *)l2;
+                for (int j = 0; j < SZ_16K / 8; ++j) {
+                    u64 e2 = l2_tbl[j];
+                    if (!(e2 & DART_PTE_VALID))
+                        continue;
+                    void *l3 = (void *)(FIELD_GET(dart->params->offset_mask, e2)
+                                        << DART_PTE_OFFSET_SHIFT);
+                    if (!is_heap(l3))
+                        continue;
+                    if (used == capacity)
+                        return -1;
+                    pages[used++] = (u64)l3;
+                }
+            }
         }
     }
     *count = used;

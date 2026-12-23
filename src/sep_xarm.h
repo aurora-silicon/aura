@@ -77,6 +77,7 @@ int sep_xarm_parse_uuid(const char *text, int len, u8 out[16]);
 int sep_xarm_load(sep_xarm_read_fn read_blocks, void *read_ctx, struct sep_xarm_store *store);
 #endif
 void sep_xarm_free(struct sep_xarm_store *store);
+u64 sep_xarm_kind1_revision(const struct sep_xarm_store *store);
 int sep_xarm_service(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h, u64 msg0,
                      u32 msg1);
 int sep_xarm_release_query(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h);

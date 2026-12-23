@@ -1655,6 +1655,58 @@ int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_re
                     size_t trial_capacity);
 void rust_free_image(void *image, size_t size);
 
+#define Stage2FtpmNvBlobSize 1120u
+static u8 stage2_ftpm_nv_buf[Stage2FtpmNvBlobSize];
+static struct sep_stage2_gl2_info stage2_gl2_info;
+static dart_dev_t *stage2_sep_dart;
+static u64 stage2_sks_hw_in_pa;
+
+void sep_csr_stage2_wipe_nv_blob(void)
+{
+    volatile u8 *p = stage2_ftpm_nv_buf;
+    for (size_t i = 0; i < sizeof(stage2_ftpm_nv_buf); i++)
+        p[i] = 0;
+    stage2_gl2_info.nv_blob_present = false;
+}
+
+const struct sep_stage2_gl2_info *sep_csr_stage2_gl2_info(const u8 **nv_blob_out,
+                                                          size_t *nv_len_out)
+{
+    if (nv_blob_out)
+        *nv_blob_out = stage2_gl2_info.nv_blob_present ? stage2_ftpm_nv_buf : NULL;
+    if (nv_len_out)
+        *nv_len_out = stage2_gl2_info.nv_blob_present ? sizeof(stage2_ftpm_nv_buf) : 0;
+    return &stage2_gl2_info;
+}
+
+static void stage2_esp_try_load_ftpm_nv(const void *dt)
+{
+    int esp_len = 0;
+    const char *esp =
+        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,efi-system-partition", &esp_len);
+    char spec[64];
+    void *data = NULL;
+    size_t size = 0;
+
+    sep_csr_stage2_wipe_nv_blob();
+    if (!esp || esp_len != 37 || esp[36] ||
+        snprintf(spec, sizeof(spec), "%s;aurora/gl2-ftpm-nv.bin", esp) >= (int)sizeof(spec))
+        return;
+    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data)
+        return;
+    if (size == sizeof(stage2_ftpm_nv_buf)) {
+        memcpy(stage2_ftpm_nv_buf, data, sizeof(stage2_ftpm_nv_buf));
+        stage2_gl2_info.nv_blob_present = true;
+        printf("SEP CSR: staged fTPM NV blob from ESP (%zu B)\n", size);
+    } else {
+        printf("SEP CSR: ignoring malformed ESP fTPM NV blob (%zu B)\n", size);
+    }
+    volatile u8 *vp = data;
+    for (size_t i = 0; i < size; i++)
+        vp[i] = 0;
+    rust_free_image(data, size);
+}
+
 /* The ESP is the one Stage 1 names in /chosen; Stage 2 has no Stage 1 config block of its own. */
 static int stage2_esp_os_identity(const void *dt, u8 uuid[16], bool *found)
 {
@@ -1697,6 +1749,7 @@ static void stage2_esp_os_identity_while_up(void *arg)
 {
     struct stage2_esp_os_identity_req *req = arg;
     req->ret = stage2_esp_os_identity(req->dt, req->uuid, &req->found);
+    stage2_esp_try_load_ftpm_nv(req->dt);
 }
 
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
@@ -1738,12 +1791,25 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
             sep_xarm_free(&xarm_store);
         return 1;
     }
+    if (esp_id.found) {
+        memcpy(stage2_gl2_info.os_uuid, esp_id.uuid, sizeof(stage2_gl2_info.os_uuid));
+        stage2_gl2_info.has_os_uuid = true;
+    } else {
+        int ulen = 0;
+        const char *uuid_str =
+            fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "apfs-preboot-uuid", &ulen);
+        if (uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, stage2_gl2_info.os_uuid))
+            stage2_gl2_info.has_os_uuid = true;
+    }
     if (xart_ret) {
         printf("SEP CSR: xART unavailable\n");
         return 1;
     }
     const u8 *esp_os_uuid = esp_id.uuid;
     bool esp_os_uuid_found = esp_id.found;
+
+    stage2_gl2_info.xart_attached = true;
+    stage2_gl2_info.xart_kind1_rev = sep_xarm_kind1_revision(&xarm_store);
 
     int ret = 1;
     if (sep_csr_build_shmem((void *)h->shmem_pa, h->shmem_size, is_m1_sep() ? "CNIP" : "CINP", opla,
@@ -1756,6 +1822,7 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         dart = dart_gen3_init_adt_cold("/arm-io/dart-sep", 0, dart_sid);
     if (!dart)
         goto out;
+    stage2_sep_dart = dart;
 
     ret = -1;
     /* All five DMA buffers are 16 KiB-aligned and contiguous up to mbl_pa. */
@@ -1775,6 +1842,9 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         memcpy(xarm_ctx.os_uuid, esp_os_uuid, sizeof(xarm_ctx.os_uuid));
         xarm_ctx.has_os_uuid = true;
     }
+    stage2_gl2_info.has_os_uuid = xarm_ctx.has_os_uuid;
+    if (xarm_ctx.has_os_uuid)
+        memcpy(stage2_gl2_info.os_uuid, xarm_ctx.os_uuid, sizeof(stage2_gl2_info.os_uuid));
 
     memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
     dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
@@ -1810,6 +1880,19 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         printf("SEP CSR: cold SEP start or attach failed, stopping (no retry this boot)\n");
     if (xarm_ctx.refused)
         printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
+    stage2_gl2_info.xart_refused = xarm_ctx.refused != 0;
+    if (!ret && (h->flags & SEP_HANDOFF_FLAG_SKS_OOL_LIVE)) {
+        int dpath[8];
+        u64 dpa = 0, dsz = 0;
+        if (adt_path_offset_trace(adt, "/arm-io/dart-sep", dpath) >= 0 &&
+            adt_get_reg(adt, dpath, "reg", 0, &dpa, &dsz) >= 0)
+            stage2_gl2_info.sep_dart_pa = dpa;
+        stage2_gl2_info.sks_ool_live = true;
+        stage2_gl2_info.sks_stage_pa = h->sks_in_pa;
+        stage2_gl2_info.sks_hw_in_pa = stage2_sks_hw_in_pa;
+        stage2_gl2_info.sks_in_dart_iova = h->sks_in_iova + offset;
+        stage2_gl2_info.sks_in_bus_iova = h->sks_in_iova;
+    }
     if (sep_csr_export_xarm_log(dt, &xarm_ctx))
         printf("SEP CSR: xART log not exported\n");
     /* Which identity the enclave got (never the value), so a row can tell the sources apart. */
@@ -1867,10 +1950,67 @@ static u64 stage2_region;
 void sep_csr_stage2_reserve(const void *dt)
 {
     stage2_region = 0;
+    stage2_sks_hw_in_pa = 0;
+    stage2_sep_dart = NULL;
+    memset(&stage2_gl2_info, 0, sizeof(stage2_gl2_info));
+    sep_csr_stage2_wipe_nv_blob();
     u64 fw[2];
     if ((stage2_warm_sep_present() || stage2_cold_sep_loaded(fw)) && dt &&
-        fdt_path_offset(dt, "/chosen") >= 0 && payload_takes_sep_handoff(dt))
+        fdt_path_offset(dt, "/chosen") >= 0 && payload_takes_sep_handoff(dt)) {
         stage2_region = top_of_memory_alloc(SEP_HANDOFF_TOTAL_SIZE);
+#ifdef GL2_PTMON
+        if (stage2_region)
+            stage2_sks_hw_in_pa = top_of_memory_alloc(SEP_HANDOFF_SKS_SIZE);
+#endif
+    }
+}
+
+int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize)
+{
+    if (!dt || dt_bufsize <= 0 || !stage2_gl2_info.sks_ool_live || !stage2_sep_dart ||
+        !stage2_gl2_info.sks_hw_in_pa || !stage2_gl2_info.sks_stage_pa)
+        return -1;
+
+    u64 hw_pa = stage2_gl2_info.sks_hw_in_pa;
+    u64 stg_pa = stage2_gl2_info.sks_stage_pa;
+    u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
+
+    memset((void *)hw_pa, 0, SEP_HANDOFF_SKS_SIZE);
+    dc_cvac_range((void *)hw_pa, SEP_HANDOFF_SKS_SIZE);
+
+    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
+    if (dart_has_failed(stage2_sep_dart) ||
+        dart_map(stage2_sep_dart, dart_iova, (void *)hw_pa, SEP_HANDOFF_SKS_SIZE))
+        return -1;
+
+    if (fdt_open_into(dt, dt, dt_bufsize))
+        return -1;
+    int resv = fdt_path_offset(dt, "/reserved-memory");
+    if (resv < 0)
+        return -1;
+
+    int sks_node = -1;
+    for (int sub = fdt_first_subnode(dt, resv); sub >= 0; sub = fdt_next_subnode(dt, sub)) {
+        int rlen = 0;
+        const fdt64_t *reg = fdt_getprop(dt, sub, "reg", &rlen);
+        if (reg && rlen == 16 && get_be64((const u8 *)&reg[0]) == stg_pa &&
+            get_be64((const u8 *)&reg[1]) == SEP_HANDOFF_SKS_SIZE &&
+            fdt_getprop(dt, sub, "iommu-addresses", NULL) != NULL) {
+            sks_node = sub;
+            break;
+        }
+    }
+    if (sks_node < 0)
+        return -1;
+
+    fdt64_t hw_reg[2] = {cpu_to_fdt64(hw_pa), cpu_to_fdt64(SEP_HANDOFF_SKS_SIZE)};
+    if (fdt_setprop(dt, sks_node, "reg", hw_reg, sizeof(hw_reg)))
+        return -1;
+    if (add_nomap_resv(dt, resv, "sks-stage", stg_pa, SEP_HANDOFF_SKS_SIZE) < 0)
+        return -1;
+    if (fdt_pack(dt))
+        return -1;
+    return 0;
 }
 #endif
 
