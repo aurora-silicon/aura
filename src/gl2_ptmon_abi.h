@@ -27,7 +27,7 @@
 
 /* ABI version (returned in x0 as (MAJOR << 16) | MINOR by GL2_PT_OP_VERSION) */
 #define GL2_PT_ABI_MAJOR		_GL2_PT_U(1)
-#define GL2_PT_ABI_MINOR		_GL2_PT_U(18)
+#define GL2_PT_ABI_MINOR		_GL2_PT_U(19)
 #define GL2_PT_ABI_VERSION		((GL2_PT_ABI_MAJOR << 16) | GL2_PT_ABI_MINOR)
 
 /* Architectural granule and static monitor limits */
@@ -125,6 +125,7 @@
 #define GL2_PT_OP_HIBERNATE_FINALIZE	_GL2_PT_ULL(0x0154) /* x1=hib_hdr_pa, x2=flags(0) */
 #define GL2_PT_OP_HIBERNATE_RESTORE	_GL2_PT_ULL(0x0155) /* x1=restore_req_pa, x2=flags(0) -> GEXIT to reenter_va */
 #define GL2_PT_OP_HIBERNATE_PARK	_GL2_PT_ULL(0x0156) /* x1=flags(0) -> park secondary on mon_hib_ttbr1 until SET_CPU_START */
+#define GL2_PT_OP_SEP_MBOX_SEND		_GL2_PT_ULL(0x0157) /* x1=mmio_va, x2=msg0, x3=msg1 */
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -158,6 +159,9 @@
 #define GL2_PT_FEAT_DMA_GPU_UAT		(_GL2_PT_ULL(1) << 28) /* GPU UAT page-table & TTBAT mediation */
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	(_GL2_PT_ULL(1) << 29) /* GL2_PT_OP_PRE_ADOPT_WRITE before activation */
 #define GL2_PT_FEAT_HIBERNATE		(_GL2_PT_ULL(1) << 30) /* GL2-mediated authenticated S4 hibernation */
+#define GL2_PT_FEAT_GXF_STICKY_LOCK	(_GL2_PT_ULL(1) << 31) /* Sticky GXF lock (0x29) armed unconditionally */
+#define GL2_PT_FEAT_SEP_MBOX		(_GL2_PT_ULL(1) << 32) /* Mediated SEP ASC mailbox TX (GL2_PT_OP_SEP_MBOX_SEND) */
+#define GL2_PT_FEAT_FTPM_NV		(_GL2_PT_ULL(1) << 33) /* UID1-sealed fTPM persistent-handle NV export/load */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
@@ -197,6 +201,8 @@
 #define GL2_PT_CAP_HW_ROOT_FLAGS	_GL2_PT_ULL(34) /* Hardware-rooted secret status flags */
 #define GL2_PT_CAP_HIB_SNAP_MAX_PAGES	_GL2_PT_ULL(35) /* Maximum snapshot pages for HIBERNATE_BEGIN */
 #define GL2_PT_CAP_HIB_PARKED_MASK	_GL2_PT_ULL(36) /* Bitmask of secondaries parked in HIBERNATE_PARK */
+#define GL2_PT_CAP_FTPM_NV_SEQ		_GL2_PT_ULL(37) /* Monotonic fTPM EvictControl NV sequence floor */
+#define GL2_PT_CAP_SEP_REV_FLOOR	_GL2_PT_ULL(38) /* Monotonic SEP xART revision anti-rollback floor */
 
 /* Monitor enforcement modes (returned by GL2_PT_OP_GET_CAPS(GL2_PT_CAP_MODE)) */
 #define GL2_PT_MODE_OFF			_GL2_PT_U(0) /* Disabled (fTPM only) */
@@ -911,6 +917,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_KIND_SART		_GL2_PT_U(2)
 #define GL2_DMA_INV_KIND_NVMMU		_GL2_PT_U(3)
 #define GL2_DMA_INV_KIND_CPU_RESET	_GL2_PT_U(4)
+#define GL2_DMA_INV_KIND_SEP_MBOX	_GL2_PT_U(5)
 
 #define GL2_DMA_INV_S_SCANNING		(_GL2_PT_U(1) << 0)
 #define GL2_DMA_INV_S_READY		(_GL2_PT_U(1) << 1)
@@ -939,6 +946,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_REASON_RO_SEALED		_GL2_PT_U(11) /* Disabled range sealed read-only */
 #define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	_GL2_PT_U(12) /* GPU node missing apple,uat-oas */
 #define GL2_DMA_INV_REASON_RESET_VECTOR		_GL2_PT_U(13) /* CPU reset-vector register sealed read-only */
+#define GL2_DMA_INV_REASON_SEP_MBOX		_GL2_PT_U(14) /* SEP ASC mailbox TX mediated via SEP_MBOX_SEND */
 
 #define GL2_DMA_PROBE_F_DID_POWER	(_GL2_PT_U(1) << 0) /* Powered on PD(s) at install probe */
 #define GL2_DMA_PROBE_F_DEFERRED	(_GL2_PT_U(1) << 1) /* USB DART deferred at install */
@@ -1060,6 +1068,8 @@ struct gl2_pt_hib_header {
 	uint8_t pages_sha[32];
 	uint8_t snap_sha[32];
 	uint8_t nonce[16];
+	uint64_t nv_seq_floor;
+	uint64_t sep_rev_floor;
 	/* Everything before tag[] is covered by HMAC-SHA256(hib_key, ...). */
 	uint8_t tag[32];
 };

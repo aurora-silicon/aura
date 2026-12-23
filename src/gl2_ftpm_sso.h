@@ -146,13 +146,11 @@ static struct gl2_ftpm_obj *ftpm_find_transient_obj(struct gl2_ftpm_state *st, u
 
 static struct gl2_ftpm_persist *ftpm_find_persist(struct gl2_ftpm_state *st, uint32_t h)
 {
-	if ((h & 0xff000000U) != GL2_FTPM_PERSIST_BASE)
+	uint32_t i = h - GL2_FTPM_PERSIST_BASE;
+
+	if (i >= GL2_FTPM_MAX_PERSIST)
 		return NULL;
-	for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
-		if (st->persist[i].used && st->persist[i].handle == h)
-			return &st->persist[i];
-	}
-	return NULL;
+	return (st->persist[i].used && st->persist[i].handle == h) ? &st->persist[i] : NULL;
 }
 
 static struct gl2_ftpm_obj *ftpm_find_obj(struct gl2_ftpm_state *st, uint32_t h)
@@ -220,7 +218,7 @@ static int ftpm_pad_be32(const uint8_t *in, uint16_t len, uint8_t out[32])
 	return 1;
 }
 
-static void ftpm_compute_name(const uint8_t *pub, size_t pub_len, uint8_t name_out[34])
+static GL2_VCAVE(12) void ftpm_compute_name(const uint8_t *pub, size_t pub_len, uint8_t name_out[34])
 {
 	name_out[0] = 0x00;
 	name_out[1] = 0x0b; /* TPM2_ALG_SHA256 */
@@ -356,7 +354,7 @@ static uint8_t ftpm_kind(const struct gl2_ftpm_obj *obj)
 	return info.kind;
 }
 
-static void ftpm_qualified_name(const struct gl2_ftpm_obj *obj, uint8_t qn[34])
+static GL2_VCAVE(15) void ftpm_qualified_name(const struct gl2_ftpm_obj *obj, uint8_t qn[34])
 {
 	uint8_t input[68];
 	uint32_t len = obj->kind == FTPM_KIND_PRIMARY ? 4 : 34;
@@ -1669,7 +1667,7 @@ ftpm_tpm2_unseal(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
  * reference, never a serialized policy digest or PCR generation. Object
  * contexts can be reloaded repeatedly but confer no policy authorization.
  */
-static void ftpm_session_mac(struct gl2_ftpm_state *st, const uint8_t *header, uint8_t mac[32])
+static GL2_VCAVE(7) void ftpm_session_mac(struct gl2_ftpm_state *st, const uint8_t *header, uint8_t mac[32])
 {
 	ftpm_ticket_mac(st, "GL2-SESSION-1", 13, header, FTPM_CTX_HEADER, mac);
 }
@@ -1761,32 +1759,23 @@ ftpm_tpm2_evict_control(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view
 
 	uint32_t ph = ftpm_get_be32(r.p);
 
-	if ((ph & 0xff000000U) != GL2_FTPM_PERSIST_BASE || ph >= 0x81800000U) {
+	if (ph < GL2_FTPM_PERSIST_BASE ||
+	    ph >= GL2_FTPM_PERSIST_BASE + GL2_FTPM_MAX_PERSIST) {
 		erc = TPM2_RC_HANDLE;
 		goto err;
 	}
 
-	struct gl2_ftpm_persist *slot = ftpm_find_persist(st, ph);
+	struct gl2_ftpm_persist *slot = &st->persist[ph - GL2_FTPM_PERSIST_BASE];
 
 	if ((obj_h & 0xff000000U) == GL2_FTPM_PERSIST_BASE) {
-		if (obj_h != ph || !slot) {
+		if (obj_h != ph || !slot->used || slot->handle != ph) {
 			erc = TPM2_RC_HANDLE;
 			goto err;
 		}
 		ftpm_zero(slot, sizeof(*slot));
 	} else {
-		if (slot) {
+		if (slot->used) {
 			erc = TPM2_RC_NV_DEFINED;
-			goto err;
-		}
-		for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
-			if (!st->persist[i].used) {
-				slot = &st->persist[i];
-				break;
-			}
-		}
-		if (!slot) {
-			erc = TPM2_RC_NV_SPACE;
 			goto err;
 		}
 		slot->handle = ph;

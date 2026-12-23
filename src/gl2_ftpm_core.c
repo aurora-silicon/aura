@@ -8,6 +8,7 @@
  *   - MAILBOX at base + 0x50000 (SPRR slot 3: G:RW, N:RW)
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -204,7 +205,11 @@ gl2_ftpm_sync_dma_leaf(const struct gl2_pt_state *pt, uintptr_t base)
 
 #ifndef GL2_FTPM_HOST_TEST
 /* Provide freestanding libcalls and reuse them directly inside the blob. */
+#ifdef GL2_PTMON_BLOB
+GL2_VCAVE(1) void *memcpy(void *dst, const void *src, size_t n)
+#else
 void *memcpy(void *dst, const void *src, size_t n)
+#endif
 {
 	uint8_t *d = (uint8_t *)dst;
 	const uint8_t *s = (const uint8_t *)src;
@@ -214,7 +219,11 @@ void *memcpy(void *dst, const void *src, size_t n)
 	return dst;
 }
 
+#ifdef GL2_PTMON_BLOB
+GL2_VCAVE(6) void *memset(void *dst, int c, size_t n)
+#else
 void *memset(void *dst, int c, size_t n)
+#endif
 {
 	uint8_t *d = (uint8_t *)dst;
 
@@ -243,7 +252,7 @@ static void ftpm_memset(void *dst, uint8_t v, size_t n)
 }
 #endif
 
-static void ftpm_zero(volatile void *dst, size_t n)
+static GL2_VCAVE(2) void ftpm_zero(volatile void *dst, size_t n)
 {
 	volatile uint8_t *d = (volatile uint8_t *)dst;
 
@@ -251,7 +260,7 @@ static void ftpm_zero(volatile void *dst, size_t n)
 		*d++ = 0;
 }
 
-static int ftpm_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
+static GL2_VCAVE(0) int ftpm_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
 {
 	uint8_t diff = 0;
 
@@ -260,7 +269,7 @@ static int ftpm_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
 	return diff == 0;
 }
 
-static int ftpm_is_all_zero(const uint8_t *p, size_t n)
+static GL2_VCAVE(14) int ftpm_is_all_zero(const uint8_t *p, size_t n)
 {
 	uint8_t acc = 0;
 
@@ -489,7 +498,7 @@ static inline void ftpm_spin_unlock(volatile uint32_t *lock)
 
 #endif
 
-static void ftpm_put_be64(uint8_t *p, uint64_t v)
+static GL2_VCAVE(14) void ftpm_put_be64(uint8_t *p, uint64_t v)
 {
 	ftpm_put_be32(p, (uint32_t)(v >> 32));
 	ftpm_put_be32(p + 4, (uint32_t)v);
@@ -558,7 +567,7 @@ static void ftpm_pcr_extend_locked(struct gl2_ftpm_state *st,
 	ftpm_zero(buf, sizeof(buf));
 }
 
-static int ftpm_tpm2_err(uint8_t *resp, uint32_t rc)
+static GL2_VCAVE(13) int ftpm_tpm2_err(uint8_t *resp, uint32_t rc)
 {
 	ftpm_put_be16(resp + 0, TPM2_ST_NO_SESSIONS);
 	ftpm_put_be32(resp + 2, 10);
@@ -715,25 +724,16 @@ ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		uint32_t base = prop & 0xff000000U;
 
 		if (base == GL2_FTPM_PERSIST_BASE) {
-			uint32_t cur = prop;
+			for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
+				uint32_t h = st->persist[i].handle;
 
-			for (;;) {
-				uint32_t best = 0xFFFFFFFFU;
-
-				for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
-					uint32_t h = st->persist[i].handle;
-
-					if (st->persist[i].used && h >= cur && h < best)
-						best = h;
-				}
-				if (best == 0xFFFFFFFFU)
-					break;
+				if (!st->persist[i].used || h < prop)
+					continue;
 				if (n >= max_cnt) {
 					more = 1;
 					break;
 				}
-				ftpm_put_be32(resp + pos + 4 + 4 * n++, best);
-				cur = best + 1U;
+				ftpm_put_be32(resp + pos + 4 + 4 * n++, h);
 			}
 		} else {
 			int sessions = base == TPM2_SAVED_BASE || base == TPM2_POLICY_BASE;
@@ -1289,6 +1289,9 @@ ftpm_op_attest_quote(struct gl2_ftpm_state *st,
 	int64_t rc = ftpm_sign_ecdsa_out(st, st->ak_priv, q.tpms_hash, rep->sig) ?
 		     -5 : (int64_t)sizeof(*rep);
 	if (rc > 0) {
+		ftpm_memcpy(st->attest_binding_digest, rep->binding_digest,
+			    GL2_FTPM_SHA256_SIZE);
+		st->attest_digest_valid = 1U;
 		ftpm_memcpy(mb->resp_buf, rep, sizeof(*rep));
 		mb->resp_len = (uint32_t)sizeof(*rep);
 	}
@@ -1465,26 +1468,73 @@ static int64_t ftpm_op_submit_tpm2(struct gl2_ftpm_state *st,
 	return ret;
 }
 
-/*
- * Pre-OS direct-call dispatch (invoked only from gl2_ftpm_preos_entry at
- * GL2_FTPM_PREOS_OFF). Kept strictly separate from gl2_ftpm_dispatch() so the
- * hot GL2 path never reads SPRR_CONFIG_EL1 and always requires hardware GL2.
- * Refuses unless SPRR_CONFIG_EL1 == 0 and permits only PING, INFO, and
- * SUBMIT_TPM2 (never SEAL, UNSEAL, ATTEST_QUOTE, or ptmon opcodes).
- */
-int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0);
-int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0)
+static __attribute__((noinline)) int64_t
+ftpm_op_export_nv(struct gl2_ftpm_state *st, struct gl2_ftpm_mailbox *mb,
+		  bool full_mode, uint64_t sep_xart_rev_floor,
+		  uint64_t *pt_nv_seq, uint64_t *pt_sep_rev)
+{
+	uint8_t enc_in[30] = {
+		'N', 'V', '-', 'E', 'N', 'C', '-', 'F', 'U', 'L', 'L', '-', 'v', '1'
+	};
+	uint8_t keys[2][32];
+
+	if (!full_mode || !(st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED))
+		return -95; /* GL2_PT_ERR_OPNOTSUPP */
+	if (sep_xart_rev_floor < st->sep_rev_floor)
+		return -13; /* GL2_PT_ERR_ACCES */
+
+	struct gl2_ftpm_nv_blob *blob = (struct gl2_ftpm_nv_blob *)st->scratch_resp;
+	uint32_t bmap = 0U;
+
+	for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
+		if (st->persist[i].used)
+			bmap |= (1U << i);
+	}
+
+	st->sep_rev_floor = sep_xart_rev_floor;
+	st->nv_seq++;
+	if (pt_nv_seq)
+		__atomic_store_n(pt_nv_seq, st->nv_seq, __ATOMIC_RELEASE);
+	if (pt_sep_rev)
+		__atomic_store_n(pt_sep_rev, st->sep_rev_floor, __ATOMIC_RELEASE);
+
+	ftpm_memset(blob, 0, sizeof(*blob));
+	blob->magic = GL2_FTPM_NV_MAGIC;
+	blob->version = GL2_FTPM_NV_VERSION;
+	blob->flags = GL2_FTPM_NV_FLAG_FULL_UID1;
+	blob->persist_bitmap = bmap;
+	blob->nv_seq = st->nv_seq;
+	blob->sep_xart_rev_floor = st->sep_rev_floor;
+	ftpm_memcpy(blob->os_uuid, st->os_uuid, sizeof(blob->os_uuid));
+	ftpm_drbg_bytes(st, blob->iv, sizeof(blob->iv));
+
+	ftpm_memcpy(enc_in + 14, blob->iv, 16);
+	ftpm_hmac_sha256(st->hw_root_key, enc_in, sizeof(enc_in), keys[0]);
+	ftpm_xor_stream(keys[0], (const uint8_t *)st->persist,
+			blob->ciphertext, sizeof(blob->ciphertext));
+
+	ftpm_hmac_sha256(st->hw_root_key, "NV-MAC-FULL-v1", 14, keys[1]);
+	ftpm_hmac_sha256(keys[1], blob, offsetof(struct gl2_ftpm_nv_blob, tag),
+			 blob->tag);
+
+	ftpm_memcpy(mb->resp_buf, blob, GL2_FTPM_NV_BLOB_SIZE);
+	mb->resp_len = GL2_FTPM_NV_BLOB_SIZE;
+
+	ftpm_zero(keys, sizeof(keys));
+	ftpm_zero(enc_in, sizeof(enc_in));
+	ftpm_zero(blob, sizeof(*blob));
+	return 0;
+}
+
+static __attribute__((noinline)) int64_t
+ftpm_dispatch_common(uintptr_t base, uint64_t op, uint64_t arg0, uint64_t arg1,
+		     bool full_mode, uint64_t *pt_nv_seq, uint64_t *pt_sep_rev)
 {
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
 	struct gl2_ftpm_mailbox *mb = (struct gl2_ftpm_mailbox *)(base + GL2_FTPM_MBOX_OFF);
-
-	if (ftpm_sprr_config() != 0ULL)
-		return -1; /* -EPERM */
-
-	if (op != GL2_FTPM_OP_PING && op != GL2_FTPM_OP_INFO &&
-	    op != GL2_FTPM_OP_SUBMIT_TPM2)
-		return -1; /* -EPERM */
+	uint32_t token = ftpm_cpu_token();
+	int64_t ret;
 
 	if (st->magic != GL2_FTPM_STATE_MAGIC || ro->magic != GL2_FTPM_RO_MAGIC)
 		return -5; /* -EIO */
@@ -1495,10 +1545,44 @@ int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0)
 	case GL2_FTPM_OP_INFO:
 		return ftpm_op_info(ro);
 	case GL2_FTPM_OP_SUBMIT_TPM2:
-		return ftpm_op_submit_tpm2(st, ro, mb, ftpm_cpu_token(), arg0);
+		return ftpm_op_submit_tpm2(st, ro, mb, token, arg0);
+	case GL2_FTPM_OP_ATTEST_QUOTE:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_attest_quote(st, mb, arg0);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+	case GL2_FTPM_OP_SEAL:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_seal(st, mb, (uint32_t)arg0, arg1);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+	case GL2_FTPM_OP_UNSEAL:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_unseal(st, mb, arg0);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
+	case GL2_FTPM_OP_EXPORT_NV:
+		ftpm_spin_lock(&st->lock, token);
+		ret = ftpm_op_export_nv(st, mb, full_mode, arg0,
+					pt_nv_seq, pt_sep_rev);
+		ftpm_spin_unlock(&st->lock);
+		return ret;
 	default:
-		return -1;
+		return -38; /* -ENOSYS */
 	}
+}
+
+/*
+ * Pre-OS direct-call dispatch (invoked only from gl2_ftpm_preos_entry at
+ * GL2_FTPM_PREOS_OFF). Refuses unless SPRR_CONFIG_EL1 == 0 and permits only
+ * PING, INFO, and SUBMIT_TPM2 (op <= GL2_FTPM_OP_INFO).
+ */
+int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0);
+int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0)
+{
+	if (ftpm_sprr_config() != 0ULL || op > GL2_FTPM_OP_INFO)
+		return -1; /* -EPERM */
+	return ftpm_dispatch_common(base, op, arg0, 0ULL, false, NULL, NULL);
 }
 
 #ifdef GL2_PTMON_BLOB
@@ -1528,18 +1612,32 @@ static inline bool ftpm_vhe_enabled(void)
 }
 
 /*
- * Default GXF_CONFIG_EL1 lock bit: bit 3 (GL2_GXF_CONFIG_LOCK_EL2) traps EL2
- * writes to GXF_ENTER/GXF_ABORT/GXF_CONFIG while leaving GL2 writable.
- * Opt-in build flag GL2_PT_USE_STICKY_GXF_LOCK selects bit 5 (sticky lock,
- * which also locks out subsequent GL2 writes to GXF_CONFIG_EL1).
+ * Unconditional sticky GXF lock mask (0x29): EN (bit 0) | LOCK_EL2 (bit 3) |
+ * LOCK_STICKY (bit 5). Once armed, traps both EL2 and subsequent GL2 writes to
+ * GXF_ENTER_EL1, GXF_ABORT_EL1, and GXF_CONFIG_EL1 until core reset.
  */
-#ifdef GL2_PT_USE_STICKY_GXF_LOCK
-#define GL2_PT_GXF_LOCK_BIT		GL2_GXF_CONFIG_LOCK_STICKY
-#else
-#define GL2_PT_GXF_LOCK_BIT		GL2_GXF_CONFIG_LOCK_EL2
-#endif
+#define GL2_PT_GXF_LOCK_MASK \
+	(GL2_GXF_CONFIG_EN | GL2_GXF_CONFIG_LOCK_EL2 | GL2_GXF_CONFIG_LOCK_STICKY)
 
-static void ftpm_arm_gxf_hw(void *opaque)
+static bool ftpm_sticky_gxf_vectors_ok(uintptr_t base)
+{
+#ifdef GL2_FTPM_HOST_TEST
+	(void)base;
+	return true;
+#else
+	uint64_t cur_cfg, cur_enter, cur_abort;
+
+	asm volatile("mrs %0, s3_6_c15_c1_2" : "=r"(cur_cfg));
+	if (!(cur_cfg & GL2_GXF_CONFIG_LOCK_STICKY))
+		return true;
+	asm volatile("mrs %0, s3_6_c15_c8_1\n\tmrs %1, s3_6_c15_c8_2"
+		     : "=r"(cur_enter), "=r"(cur_abort));
+	return cur_enter == (uint64_t)(base + GL2_FTPM_ENTRY_OFF) &&
+	       cur_abort == (uint64_t)(base + GL2_FTPM_ABORT_OFF);
+#endif
+}
+
+static GL2_VCAVE(7) void ftpm_arm_gxf_hw(void *opaque)
 {
 #ifdef GL2_FTPM_HOST_TEST
 	(void)opaque;
@@ -1548,14 +1646,25 @@ static void ftpm_arm_gxf_hw(void *opaque)
 	uint64_t vbar = (uint64_t)(base + GL2_FTPM_VECTORS_OFF);
 	uint64_t abort_v = (uint64_t)(base + GL2_FTPM_ABORT_OFF);
 	uint64_t enter_v = (uint64_t)(base + GL2_FTPM_ENTRY_OFF);
-	uint64_t gxf_cfg;
+	uint64_t cur_cfg;
 
 	asm volatile("msr s3_6_c15_c10_2, %0" :: "r"(vbar) : "memory");
-	asm volatile("msr s3_6_c15_c8_2, %0"  :: "r"(abort_v) : "memory");
-	asm volatile("msr s3_6_c15_c8_1, %0"  :: "r"(enter_v) : "memory");
-	asm volatile("mrs %0, s3_6_c15_c1_2"  : "=r"(gxf_cfg));
-	gxf_cfg |= GL2_GXF_CONFIG_EN | GL2_PT_GXF_LOCK_BIT;
-	asm volatile("msr s3_6_c15_c1_2, %0\n\tisb" :: "r"(gxf_cfg) : "memory");
+	asm volatile("mrs %0, s3_6_c15_c1_2"  : "=r"(cur_cfg));
+	if (!(cur_cfg & GL2_GXF_CONFIG_LOCK_STICKY)) {
+		asm volatile("msr s3_6_c15_c8_2, %0"  :: "r"(abort_v) : "memory");
+		asm volatile("msr s3_6_c15_c8_1, %0"  :: "r"(enter_v) : "memory");
+		cur_cfg |= GL2_PT_GXF_LOCK_MASK;
+		asm volatile("msr s3_6_c15_c1_2, %0\n\tisb" :: "r"(cur_cfg) : "memory");
+	} else {
+		uint64_t cur_enter, cur_abort;
+
+		asm volatile("mrs %0, s3_6_c15_c8_1\n\tmrs %1, s3_6_c15_c8_2\n\tisb"
+			     : "=r"(cur_enter), "=r"(cur_abort));
+		if (cur_enter != enter_v || cur_abort != abort_v) {
+			for (;;)
+				asm volatile("wfe" ::: "memory");
+		}
+	}
 #endif
 }
 
@@ -1640,6 +1749,34 @@ static int64_t gl2_pt_dispatch_adopt(struct gl2_ftpm_state *st,
 	return rc;
 }
 
+static __attribute__((noinline)) int64_t
+gl2_pt_dispatch_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
+			uint64_t arg0, uintptr_t base, uint64_t *caller_ctx)
+{
+	if (!ftpm_sticky_gxf_vectors_ok(base))
+		return GL2_PT_ERR_PERM;
+	bool mon_sw = (caller_ctx[3] & 1ULL) != 0;
+	struct gl2_pt_arm_regs cur_regs = {
+		.tcr_el1 = mon_sw ? caller_ctx[1] : ftpm_tcr_el1(),
+		.sctlr_el1 = ftpm_sctlr_el1(),
+		.mair_el1 = ftpm_mair_el1(),
+		.hcr_el2 = ftpm_hcr_el2(),
+		.hcrx_el2 = ftpm_hcrx_el2(),
+		.hacr_el2 = ftpm_hacr_el2(),
+		.vbar_el1 = ftpm_vbar_el1(),
+		.ttbr0_el1 = mon_sw ? caller_ctx[0] : ftpm_ttbr0_el1(),
+		.ttbr1_el1 = mon_sw ? caller_ctx[2] : ftpm_ttbr1_el1(),
+		.sprr_perm_el1 = ftpm_sprr_perm_el1(),
+		.sprr_perm_el0 = ftpm_sprr_perm_el0(),
+		.sprr_umask0 = ftpm_sprr_umask0(),
+		.sprr_el1_locked = ftpm_sprr_el1_locked() ? 1U : 0U,
+		.sprr_el0_locked = ftpm_sprr_el0_locked() ? 1U : 0U,
+	};
+
+	return gl2_pt_arm_cpu(pt, cpu_id, arg0, &cur_regs,
+			      ftpm_arm_gxf_hw, (void *)base);
+}
+
 static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 						       struct gl2_ftpm_state *st,
 						       struct gl2_pt_state *pt,
@@ -1659,7 +1796,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		OP_FULL_ACT = OP_F_VALID | OP_F_FULL | OP_F_VHE | OP_F_ACTIVE,
 		OP_VHE_ACT  = OP_F_VALID | OP_F_VHE | OP_F_ACTIVE,
 	};
-	static const uint8_t op_meta[0x57] = {
+	static const uint8_t op_meta[0x58] = {
 		[0x00] = OP_F_VALID | 5U,	/* VERSION */
 		[0x01] = OP_F_VALID | 5U,	/* GET_CAPS */
 		[0x02] = OP_F_VALID | 1U,	/* SET_LAYOUT */
@@ -1715,6 +1852,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		[0x54] = OP_FULL_ACT | 2U,	/* HIBERNATE_FINALIZE */
 		[0x55] = OP_FULL_ACT | 2U,	/* HIBERNATE_RESTORE */
 		[0x56] = OP_FULL_ACT | 1U,	/* HIBERNATE_PARK */
+		[0x57] = OP_FULL_ACT | 3U,	/* SEP_MBOX_SEND */
 	};
 	struct gl2_dispatch_ret res = { GL2_PT_ERR_NOSYS, 0ULL };
 	uint64_t idx = op - GL2_PT_OP_BASE;
@@ -1755,7 +1893,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 				   (ftpm_sprr_el1_locked() ? GL2_PT_FEAT_LOCKED_EL1 : 0ULL) |
 				   (ftpm_sprr_el0_locked() ? GL2_PT_FEAT_LOCKED_EL0 : 0ULL) |
 				   ((st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED) ?
-				    GL2_PT_FEAT_HIBERNATE : 0ULL);
+				    (GL2_PT_FEAT_HIBERNATE | GL2_PT_FEAT_FTPM_NV) : 0ULL);
 
 		res.rc = gl2_pt_version(pt, hw_feat, &res.val);
 		break;
@@ -1765,6 +1903,12 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		if (arg0 == GL2_PT_CAP_HW_ROOT_FLAGS) {
 			res.rc = GL2_PT_OK;
 			res.val = (uint64_t)st->hw_root_flags;
+		} else if (arg0 == GL2_PT_CAP_FTPM_NV_SEQ) {
+			res.rc = GL2_PT_OK;
+			res.val = __atomic_load_n(&st->nv_seq, __ATOMIC_ACQUIRE);
+		} else if (arg0 == GL2_PT_CAP_SEP_REV_FLOOR) {
+			res.rc = GL2_PT_OK;
+			res.val = __atomic_load_n(&st->sep_rev_floor, __ATOMIC_ACQUIRE);
 		} else {
 			res.rc = gl2_pt_get_caps(pt, arg0, &res.val);
 		}
@@ -1854,6 +1998,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			break;
 		}
 		ftpm_spin_lock(&st->lock, ftpm_cpu_token());
+		pt->nv_seq_floor = st->nv_seq;
+		pt->sep_rev_floor = st->sep_rev_floor;
 		if (op == GL2_PT_OP_HIBERNATE_BEGIN) {
 			ftpm_hib_state_crypt(st, false);
 			res.rc = gl2_pt_hib_begin(pt, cpu_id, arg0, arg1,
@@ -1876,6 +2022,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			}
 		} else {
 			uint32_t ext_len = 0U;
+			uint64_t boot_nv_seq = st->nv_seq;
+			uint64_t boot_sep_rev = st->sep_rev_floor;
 
 			res.rc = gl2_pt_hib_restore(pt, cpu_id, arg0, arg1, st->hib_key,
 						    caller_ctx, st->scratch_resp,
@@ -1883,6 +2031,15 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			if (res.rc == GL2_PT_OK) {
 				if (ext_len == FTPM_HIB_EXT_LEN)
 					ftpm_hib_state_crypt(st, true);
+				if (boot_nv_seq > st->nv_seq)
+					st->nv_seq = boot_nv_seq;
+				if (boot_sep_rev > st->sep_rev_floor)
+					st->sep_rev_floor = boot_sep_rev;
+				pt->nv_seq_floor = st->nv_seq;
+				pt->sep_rev_floor = st->sep_rev_floor;
+				st->attest_digest_valid = 0U;
+				ftpm_zero(st->attest_binding_digest,
+					  sizeof(st->attest_binding_digest));
 				gl2_ftpm_sync_dma_inv_all(pt, base);
 				gl2_ftpm_sync_dma_leaf(pt, base);
 			}
@@ -1919,29 +2076,9 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		break;
 	}
 
-	case GL2_PT_OP_ARM_CPU: {
-		bool mon_sw = (caller_ctx[3] & 1ULL) != 0;
-		struct gl2_pt_arm_regs cur_regs = {
-			.tcr_el1 = mon_sw ? caller_ctx[1] : ftpm_tcr_el1(),
-			.sctlr_el1 = ftpm_sctlr_el1(),
-			.mair_el1 = ftpm_mair_el1(),
-			.hcr_el2 = ftpm_hcr_el2(),
-			.hcrx_el2 = ftpm_hcrx_el2(),
-			.hacr_el2 = ftpm_hacr_el2(),
-			.vbar_el1 = ftpm_vbar_el1(),
-			.ttbr0_el1 = mon_sw ? caller_ctx[0] : ftpm_ttbr0_el1(),
-			.ttbr1_el1 = mon_sw ? caller_ctx[2] : ftpm_ttbr1_el1(),
-			.sprr_perm_el1 = ftpm_sprr_perm_el1(),
-			.sprr_perm_el0 = ftpm_sprr_perm_el0(),
-			.sprr_umask0 = ftpm_sprr_umask0(),
-			.sprr_el1_locked = ftpm_sprr_el1_locked() ? 1U : 0U,
-			.sprr_el0_locked = ftpm_sprr_el0_locked() ? 1U : 0U,
-		};
-
-		res.rc = gl2_pt_arm_cpu(pt, cpu_id, arg0, &cur_regs,
-					ftpm_arm_gxf_hw, (void *)base);
+	case GL2_PT_OP_ARM_CPU:
+		res.rc = gl2_pt_dispatch_arm_cpu(pt, cpu_id, arg0, base, caller_ctx);
 		break;
-	}
 
 	case GL2_PT_OP_SET_TCR:
 		res.rc = gl2_pt_set_tcr(pt, cpu_id, arg0,
@@ -2096,6 +2233,14 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		if (res.rc < 0)
 			gl2_pt_dma_uat_diag_sync(pt, cpu_id, diag);
 		break;
+
+	case GL2_PT_OP_SEP_MBOX_SEND:
+		ftpm_spin_lock(&st->lock, ftpm_cpu_token());
+		res.rc = gl2_pt_dma_sep_mbox_send(pt, cpu_id, arg0, arg1, arg2,
+						  st->attest_binding_digest,
+						  &st->attest_digest_valid);
+		ftpm_spin_unlock(&st->lock);
+		break;
 	}
 
 out_record:
@@ -2138,43 +2283,12 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
 					       caller_ctx);
 	}
 
-	uint32_t token = ftpm_cpu_token();
-
-	switch (op) {
-	case GL2_FTPM_OP_PING:
-		res.rc = (int64_t)GL2_FTPM_PING_MAGIC;
-		return res;
-
-	case GL2_FTPM_OP_INFO:
-		res.rc = ftpm_op_info(ro);
-		return res;
-
-	case GL2_FTPM_OP_SUBMIT_TPM2:
-		res.rc = ftpm_op_submit_tpm2(st, ro, mb, token, arg0);
-		return res;
-
-	case GL2_FTPM_OP_ATTEST_QUOTE:
-		ftpm_spin_lock(&st->lock, token);
-		res.rc = ftpm_op_attest_quote(st, mb, arg0);
-		ftpm_spin_unlock(&st->lock);
-		return res;
-
-	case GL2_FTPM_OP_SEAL:
-		ftpm_spin_lock(&st->lock, token);
-		res.rc = ftpm_op_seal(st, mb, (uint32_t)arg0, arg1);
-		ftpm_spin_unlock(&st->lock);
-		return res;
-
-	case GL2_FTPM_OP_UNSEAL:
-		ftpm_spin_lock(&st->lock, token);
-		res.rc = ftpm_op_unseal(st, mb, arg0);
-		ftpm_spin_unlock(&st->lock);
-		return res;
-
-	default:
-		res.rc = GL2_PT_ERR_NOSYS;
-		return res;
-	}
+	(void)mb;
+	res.rc = ftpm_dispatch_common(base, op, arg0, arg1,
+				      pt->magic == GL2_PT_STATE_MAGIC &&
+				      pt->mode == GL2_PT_MODE_FULL,
+				      &pt->nv_seq_floor, &pt->sep_rev_floor);
+	return res;
 }
 
 /*
@@ -2182,7 +2296,7 @@ struct gl2_dispatch_ret gl2_ftpm_dispatch(uintptr_t base, uint64_t op,
  * CPU start or deep-sleep wake. Verifies GL2 + VHE + full SPRR lock, validates
  * the stored per-CPU start request via gl2_pt_cpu_reset_enter(), switches
  * GXF_ENTER_EL1 to the normal opcode switchboard, and sets GXF_CONFIG_EL1
- * bit 3 (lock) before returning to assembly for GEXIT into kernel text.
+ * sticky lock (0x29) before returning to assembly for GEXIT into kernel text.
  */
 int64_t gl2_ftpm_reset_dispatch(uintptr_t base, uint32_t cpu_id,
 				struct gl2_pt_cpu_start_req *req_out)
@@ -2190,7 +2304,8 @@ int64_t gl2_ftpm_reset_dispatch(uintptr_t base, uint32_t cpu_id,
 	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
 	struct gl2_pt_state *pt = (struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
 
-	if (!(ftpm_gxf_status() & 1ULL) || !ftpm_vhe_enabled() || !ftpm_sprr_el0_locked())
+	if (!(ftpm_gxf_status() & 1ULL) || !ftpm_vhe_enabled() ||
+	    !ftpm_sprr_el0_locked() || !ftpm_sticky_gxf_vectors_ok(base))
 		return GL2_PT_ERR_PERM;
 	if (st->magic != GL2_FTPM_STATE_MAGIC)
 		return GL2_PT_ERR_IO;
@@ -2246,52 +2361,10 @@ void gl2_ftpm_abort_cleanup(uintptr_t base)
 int64_t gl2_ftpm_dispatch(uintptr_t base, uint64_t op, uint64_t arg0,
 			  uint64_t arg1, uint64_t arg2)
 {
-	struct gl2_ftpm_state *st = (struct gl2_ftpm_state *)(base + GL2_FTPM_STATE_OFF);
-	struct gl2_ftpm_ro_view *ro = (struct gl2_ftpm_ro_view *)(base + GL2_FTPM_RO_OFF);
-	struct gl2_ftpm_mailbox *mb = (struct gl2_ftpm_mailbox *)(base + GL2_FTPM_MBOX_OFF);
-	uint32_t token = ftpm_cpu_token();
-	int64_t ret = -38; /* -ENOSYS */
-
 	(void)arg2;
-
-	/* Verify we are genuinely executing inside hardware Guarded Mode (GL2) */
 	if (!(ftpm_gxf_status() & 1ULL))
 		return -1;
-
-	if (st->magic != GL2_FTPM_STATE_MAGIC || ro->magic != GL2_FTPM_RO_MAGIC)
-		return -5; /* -EIO */
-
-	switch (op) {
-	case GL2_FTPM_OP_PING:
-		return (int64_t)GL2_FTPM_PING_MAGIC;
-
-	case GL2_FTPM_OP_INFO:
-		return ftpm_op_info(ro);
-
-	case GL2_FTPM_OP_SUBMIT_TPM2:
-		return ftpm_op_submit_tpm2(st, ro, mb, token, arg0);
-
-	case GL2_FTPM_OP_ATTEST_QUOTE:
-		ftpm_spin_lock(&st->lock, token);
-		ret = ftpm_op_attest_quote(st, mb, arg0);
-		ftpm_spin_unlock(&st->lock);
-		return ret;
-
-	case GL2_FTPM_OP_SEAL:
-		ftpm_spin_lock(&st->lock, token);
-		ret = ftpm_op_seal(st, mb, (uint32_t)arg0, arg1);
-		ftpm_spin_unlock(&st->lock);
-		return ret;
-
-	case GL2_FTPM_OP_UNSEAL:
-		ftpm_spin_lock(&st->lock, token);
-		ret = ftpm_op_unseal(st, mb, arg0);
-		ftpm_spin_unlock(&st->lock);
-		return ret;
-
-	default:
-		return -38; /* -ENOSYS */
-	}
+	return ftpm_dispatch_common(base, op, arg0, arg1, false, NULL, NULL);
 }
 
 /*

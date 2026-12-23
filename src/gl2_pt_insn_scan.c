@@ -181,7 +181,7 @@ static const struct gl2_pt_insn_rule gl2_pt_policy_table[] = {
 #ifdef GL2_PTMON_UNITY
 #define GL2_PT_POLICY_COUNT	(sizeof(gl2_pt_policy_packed) / sizeof(gl2_pt_policy_packed[0]))
 
-bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
+GL2_INSN_UNITY bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
 			    size_t *fail_idx_out, struct gl2_pt_insn_hit *hit_out)
 {
 	uint32_t fmask = ((uint32_t)(flag_mask & 0x3U)) << 22;
@@ -282,7 +282,7 @@ bool gl2_pt_insn_scan_buf(const void *buf, size_t len, uint16_t flag_mask,
 	return false;
 }
 
-bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
+GL2_INSN_UNITY bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
 			    size_t *fail_idx_out, struct gl2_pt_insn_hit *hit_out)
 {
 	if (!words || !flag_mask)
@@ -312,7 +312,7 @@ bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_m
 }
 #endif
 
-int gl2_pt_scan_exec_page(uint64_t pa, const void *page_va, void *opaque)
+GL2_INSN_UNITY int gl2_pt_scan_exec_page(uint64_t pa, const void *page_va, void *opaque)
 {
 	(void)pa;
 	(void)opaque;
