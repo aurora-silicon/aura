@@ -15344,10 +15344,31 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
 
-	/* oska: allowed iff skt==9 (DAK) && skg==2 (COMMITTED) && attest_valid && salt==attest_digest, ONE-SHOT */
+	/* oska: skt==2 (UIK) allowed without consuming attest_digest; skt==1 denied;
+	 * skt==9 (DAK) allowed iff skg==2 (COMMITTED) && attest_valid && salt==attest_digest, ONE-SHOT
+	 */
 	uint8_t digest32[32];
 	for (size_t i = 0; i < 32; i++)
 		digest32[i] = (uint8_t)(0xA0U + i);
+	memcpy(attest_digest, digest32, 32U);
+	attest_valid = 1U;
+
+	kp = sep_der_put_kv_str(kvs, "o", "oska");
+	kp += sep_der_put_kv_u8(kvs + kp, "skt", 1U);
+	kp += sep_der_put_kv_u8(kvs + kp, "skg", 1U);
+	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+
+	kp = sep_der_put_kv_str(kvs, "o", "oska");
+	kp += sep_der_put_kv_u8(kvs + kp, "skt", 2U);
+	kp += sep_der_put_kv_u8(kvs + kp, "skg", 2U);
+	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+					0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
+	assert(attest_valid == 1U);
+	assert(memcmp(attest_digest, digest32, 32U) == 0);
+
 	kp = sep_der_put_kv_str(kvs, "o", "oska");
 	kp += sep_der_put_kv_u8(kvs + kp, "skt", 9U);
 	kp += sep_der_put_kv_u8(kvs + kp, "skg", 2U);

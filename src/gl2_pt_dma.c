@@ -8373,6 +8373,8 @@ gl2_sep_inspect_sks_perform(const uint8_t *img, uint32_t len,
 	if (gl2_sep_str_in(op_bytes, op_len, "oskc\0oskc2\0"))
 		return seen_skt && skt_val == 2U;
 	if (gl2_sep_str_in(op_bytes, op_len, "oska\0")) {
+		if (seen_skt && skt_val == 2U)
+			return true;
 		if (!seen_skt || skt_val != 9U ||
 		    !seen_skg || skg_val != 2U ||
 		    !seen_salt || salt_len != 32U ||
