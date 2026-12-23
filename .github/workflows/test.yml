@@ -102,3 +102,17 @@ jobs:
         env:
           CC: ${{ matrix.compiler == 'llvm' && 'clang' || 'gcc' }}
         run: tests/run-t8122-gpu26-identity.sh
+
+      - name: Run the other host tests
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CC: ${{ matrix.compiler == 'llvm' && 'clang' || 'gcc' }}
+        run: |
+          failed=
+          for t in afk-bounds kboot-gpu-g15 logo rtkit-bounds secboot-bounds sep-csr \
+                   t6030-display t8122-air-pmp t8122-full-start t8122-gpu-diagnostics; do
+            echo "::group::run-$t.sh"
+            sh "tests/run-$t.sh" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
