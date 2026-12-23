@@ -3127,115 +3127,6 @@ int t8122_read_powered_identity(void *dt, int gpu)
     return identity.result == T8122_ID_POWER_OFF_FAILED ? GPU26_ERR_FATAL : 0;
 }
 
-static bool t8122_identity_matches_g15g(void *dt)
-{
-    int node = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
-    static const struct {
-        const char *name;
-        u32 value;
-    } expected[] = {
-        {"schema-version", 1},       {"probe-result", T8122_ID_PASS}, {"id-version", 0x07022000},
-        {"id-counts-1", 0x0011010a}, {"id-counts-2", 0x00040404},     {"core-mask-1", 0},
-        {"core-mask-2", 0},
-    };
-    if (node < 0)
-        return false;
-    for (u32 i = 0; i < ARRAY_SIZE(expected); i++) {
-        int len = 0;
-        const fdt32_t *raw = fdt_getprop(dt, node, expected[i].name, &len);
-        if (!raw || len != sizeof(*raw) || fdt32_ld(raw) != expected[i].value)
-            return false;
-    }
-    int len = 0;
-    const fdt32_t *raw_mask = fdt_getprop(dt, node, "core-mask-0", &len);
-    if (!raw_mask || len != sizeof(*raw_mask))
-        return false;
-    u32 mask = fdt32_ld(raw_mask);
-    int cores = __builtin_popcount(mask);
-    return (mask & ~0x3ffU) == 0 && (cores == 8 || cores == 10);
-}
-
-/* Publish an ABI claim only for this boot's exact owner-approved image and
- * measured T8122 G15G identity. GPU and mailbox status remain disabled.
- */
-static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info *image)
-{
-    int chosen = fdt_path_offset(dt, "/chosen");
-    int gpu = fdt_path_offset(dt, "/soc/gpu@292400000");
-    if (chosen < 0 || gpu < 0 || fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-        !t8122_identity_matches_g15g(dt))
-        return;
-
-    int len = 0;
-    const char *ack = fdt_getprop(dt, chosen, "aurora,t8122-gpu-abi-ack", &len);
-    if (!ack || len != sizeof("14.8.3") || memcmp(ack, "14.8.3", sizeof("14.8.3")))
-        return;
-    const char *uuid_text = fdt_getprop(dt, chosen, "aurora,t8122-gpu-expected-uuid", &len);
-    u8 expected_uuid[16];
-    if (!gfx_fw_parse_uuid_hex(uuid_text, len, expected_uuid) ||
-        memcmp(expected_uuid, image->uuid, sizeof(expected_uuid)))
-        return;
-    const char *expected_rtkit = fdt_getprop(dt, chosen, "aurora,t8122-gpu-expected-rtkit", &len);
-    char observed_rtkit[GFX_FW_VERSION_MAX];
-    if (!expected_rtkit || len < 8 || len > GFX_FW_VERSION_MAX || expected_rtkit[len - 1] != '\0' ||
-        strlen(expected_rtkit) + 1 != (size_t)len || !firmware_gfx_rtkit_version(observed_rtkit) ||
-        strcmp(expected_rtkit, observed_rtkit))
-        return;
-
-    const fdt32_t compat[] = {cpu_to_fdt32(14), cpu_to_fdt32(8), cpu_to_fdt32(3)};
-    if (fdt_setprop(dt, gpu, "apple,firmware-compat", compat, sizeof(compat))) {
-        printf("FDT: GPU: T8122 exact image metadata matched but ABI property could not be set\n");
-        return;
-    }
-    printf("FDT: GPU: T8122 exact image metadata admitted; GPU and ASC remain disabled\n");
-}
-
-/* Separate one-boot ASC register preflight. Publish both status changes only
- * after all T8122 identity, image, reservation and opt-in checks have passed.
- * Linux's diagnostic driver still returns ENODEV without RTKit or DRM setup.
- */
-static void t8122_enable_asc_preflight(void *dt)
-{
-    /* When the full GPU setup is opted in (chosen.aurora,t8122-gpu=1) it owns the
-     * gpu and mailbox enable; the lighter preflight must not also touch them.
-     * The reservation-only diagnostic that hosts this preflight does not run
-     * under that opt-in, so this is defence in depth, logged when it fires.
-     */
-    if (g15_optin(dt, "aurora,t8122-gpu")) {
-        printf("FDT: GPU: T8122 ASC preflight skipped: chosen.aurora,t8122-gpu=1 owns the "
-               "node enable\n");
-        return;
-    }
-
-    int chosen = fdt_path_offset(dt, "/chosen");
-    int gpu = fdt_path_offset(dt, "/soc/gpu@292400000");
-    int mailbox = fdt_path_offset(dt, "/soc/mbox@292408000");
-    if (chosen < 0 || gpu < 0 || mailbox < 0 || !t8122_identity_matches_g15g(dt))
-        return;
-    int len = 0;
-    const char *optin = fdt_getprop(dt, chosen, "aurora,t8122-gpu-asc-preflight", &len);
-    if (!optin || len != sizeof("1") || memcmp(optin, "1", sizeof("1")))
-        return;
-    const fdt32_t *compat = fdt_getprop(dt, gpu, "apple,firmware-compat", &len);
-    if (!compat || len != 3 * sizeof(*compat) || fdt32_ld(&compat[0]) != 14 ||
-        fdt32_ld(&compat[1]) != 8 || fdt32_ld(&compat[2]) != 3)
-        return;
-
-    size_t size = fdt_totalsize(dt);
-    void *copy = malloc(size);
-    if (!copy)
-        return;
-    memcpy(copy, dt, size);
-    if (!g15_set_status(copy, "/soc/mbox@292408000", "okay") &&
-        !g15_set_status(copy, "/soc/gpu@292400000", "okay")) {
-        memcpy(dt, copy, size);
-        printf("FDT: GPU: T8122 J613 one-boot ASC register preflight enabled\n");
-    } else {
-        printf("FDT: GPU: T8122 ASC preflight status change failed; GPU and ASC stay disabled\n");
-    }
-    free(copy);
-}
-
 /*
  * Export the four T8122 UAT carveouts from this boot's ADT. Their physical
  * addresses depend on the installed RAM size: a J615's fixed addresses are
@@ -3330,12 +3221,7 @@ static int dt_set_gpu_t8122(void *dt)
     printf("FDT: GPU: T8122 UAT and firmware reservations supplied from ADT; "
            "GPU and ASC remain disabled\n");
     /* The reservations above move every node after /reserved-memory: find the GPU again. */
-    int ret = t8122_read_powered_identity(dt, fdt_path_offset(dt, gpu_path));
-    if (ret)
-        return ret;
-    t8122_admit_image_metadata(dt, &image);
-    t8122_enable_asc_preflight(dt);
-    return 0;
+    return t8122_read_powered_identity(dt, fdt_path_offset(dt, gpu_path));
 }
 
 /*
