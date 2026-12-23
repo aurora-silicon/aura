@@ -49,7 +49,7 @@ static void *test_calloc(size_t n, size_t size)
 #define T6031 0x6031
 static int chip_id = T6031;
 static bool adt_handoff;
-static unsigned image_checks;
+static unsigned image_checks __attribute__((unused));
 static bool t6031_gpu_uses_adt(void) { image_checks++; return adt_handoff; }
 void kboot_delete_chosen(const char *name);
 ''' + board + setter + "\n" + deleter + "\n" + tables + lookup + "\n" + drop + "\n" + drop_graphics + "\n" +
