@@ -1421,3 +1421,120 @@ int main(void)
 }
 '''
     run(tmp_path, "ext-version", code, "PASS dcpext version 27 cases")
+
+
+def hdmi_phy_cal_source():
+    source = (REPO / "src/kboot_display_handoff.c").read_text()
+    return PRELUDE + r'''
+#define T6050_TEXT
+#define T6050_PATH 128
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#define dlog(...) printf(__VA_ARGS__)
+/* The ADT: /arm-io/lpdptx-phy1 only exists on the two-die chips */
+static u64 adt_dptx = 0x29c240000UL, adt_core = 0x29c200000UL;
+static void *const adt = NULL;
+static struct { const char *name; u32 val; } cal_words[6];
+static int adt_path_offset(const void *a, const char *path)
+{
+    (void)a;
+    return strcmp(path, "/arm-io/lpdptx-phy0") ? -1 : 1;
+}
+static int t6050_adt_reg(const char *path, int idx, u64 *addr, u64 *size)
+{
+    assert(!size && idx < 2);
+    if (adt_path_offset(adt, path) < 0)
+        return -1;
+    *addr = idx ? adt_core : adt_dptx;
+    return 0;
+}
+static int dcp6_adt_u32(int node, const char *name, u32 *val)
+{
+    assert(node == 1);
+    for (size_t i = 0; i < ARRAY_SIZE(cal_words); i++)
+        if (cal_words[i].name && !strcmp(cal_words[i].name, name)) {
+            *val = cal_words[i].val;
+            return 0;
+        }
+    return -1;
+}
+''' + definition((REPO / "src/kboot.c").read_text(), "int kboot_fdt_path_exact(") + \
+        definition(source, "static T6050_TEXT int t6050_hdmi_phy_cal(")
+
+
+def test_t6050_hdmi_phy_calibration_comes_from_the_adt(tmp_path):
+    code = hdmi_phy_cal_source() + r'''
+#define PHY "/phy@29c200000"
+static void build(const char *compatible)
+{
+    fresh();
+    int phy = node_at("/", "phy@29c200000");
+    assert(!fdt_setprop_string(tree, phy, "compatible", compatible));
+    assert(!fdt_setprop_u32(tree, phy, "phandle", 7));
+    const u64 r[4] = {0x29c200000UL, 0x4000, 0x29c240000UL, 0x10000};
+    fdt64_t v[4];
+    for (int i = 0; i < 4; i++)
+        v[i] = cpu_to_fdt64(r[i]);
+    assert(!fdt_setprop(tree, phy, "reg", v, sizeof(v)));
+    int dcp = node_at("/", "dcp");
+    assert(!fdt_setprop_u32(tree, dcp, "phys", 7));
+}
+static int words(void)
+{
+    int n = 0, p, phy = fdt_path_offset(tree, PHY);
+    fdt_for_each_property_offset(p, tree, phy)
+    {
+        const char *name;
+        fdt_getprop_by_offset(tree, p, &name, NULL);
+        n += !strncmp(name, "apple,pll-", 10);
+    }
+    return n;
+}
+static u32 word(const char *name)
+{
+    int len;
+    const fdt32_t *v = fdt_getprop(tree, fdt_path_offset(tree, PHY), name, &len);
+    assert(v && len == 4);
+    return fdt32_ld(v);
+}
+int main(void)
+{
+    int cases = 0;
+    cal_words[0].name = "DCOCFG", cal_words[0].val = 5;
+    cal_words[1].name = "DTCVREG", cal_words[1].val = 14;
+    cal_words[2].name = "DTCCAL", cal_words[2].val = 1;
+    cal_words[3].name = "DCDADJ", cal_words[3].val = 17;
+    cal_words[4].name = "DLFCFG", cal_words[4].val = 2;
+    cal_words[5].name = "RODCOROLEAKCOMP", cal_words[5].val = ~0U;
+    /* None in the tree: every word the ADT has, and not the one it leaves unset */
+    build("apple,t6050-dptx-phy");
+    assert(!t6050_hdmi_phy_cal(tree, "/dcp") && words() == 5);
+    assert(word("apple,pll-dcocfg") == 5 && word("apple,pll-dtcvreg") == 14 &&
+           word("apple,pll-dtccal") == 1 && word("apple,pll-dcdadj") == 17 &&
+           word("apple,pll-dlfcfg") == 2); cases++;
+    /* The tree's own calibration stays as it is */
+    build("apple,t6050-dptx-phy");
+    assert(!fdt_setprop_u32(tree, fdt_path_offset(tree, PHY), "apple,pll-dcocfg", 3));
+    assert(!t6050_hdmi_phy_cal(tree, "/dcp") && words() == 1 && word("apple,pll-dcocfg") == 3);
+    cases++;
+    /* Another PHY, and an engine without one */
+    build("apple,t6041-dptx-phy");
+    assert(!t6050_hdmi_phy_cal(tree, "/dcp") && !words()); cases++;
+    build("apple,t6050-dptx-phy");
+    assert(!fdt_delprop(tree, fdt_path_offset(tree, "/dcp"), "phys"));
+    assert(!t6050_hdmi_phy_cal(tree, "/dcp") && !words()); cases++;
+    /* The ADT describes a PHY elsewhere */
+    build("apple,t6050-dptx-phy");
+    adt_core += 0x1000000;
+    assert(!t6050_hdmi_phy_cal(tree, "/dcp") && !words()); cases++;
+    adt_core -= 0x1000000;
+    /* No room: an error, so that the caller drops its scratch tree */
+    build("apple,t6050-dptx-phy");
+    assert(!fdt_pack(tree));
+    assert(t6050_hdmi_phy_cal(tree, "/dcp") < 0); cases++;
+    printf("PASS hdmi phy calibration %d cases\n", cases);
+    return 0;
+}
+'''
+    run(tmp_path, "hdmi-phy-cal", code, "PASS hdmi phy calibration 6 cases")
