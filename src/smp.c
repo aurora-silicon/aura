@@ -194,7 +194,7 @@ static u8 *cpu_stack(int index)
     return secondary_stacks[stack_slot[index]];
 }
 
-/* In cpu-id order, so T8152's slots are its cpu-ids, as its cpu_reset assumes (start.S). */
+/* In cpu-id order. Not for T8152: smp_init_t8152() sets the slots its cpu_reset assumes. */
 static void smp_assign_stacks(void)
 {
     int slot = 0;
@@ -1214,9 +1214,12 @@ static int smp_init_t8152(void)
         };
     }
     int boot_cpu = t8152_cpu_index(mrs(MPIDR_EL1));
-    if (present != 0xfff || boot_cpu < 0)
+    /* iBoot leaves out the cores a smaller part does not have. The others keep their numbers. */
+    if (boot_cpu < 0 || !(present & BIT(boot_cpu)))
         return -1;
-    smp_assign_stacks();
+    /* cpu_reset picks the stack by cpu-id (start.S), also when a lower one is absent. */
+    for (int i = 0; i < 12; i++)
+        stack_slot[i] = i;
 
     boot_cpu_idx = boot_cpu;
     boot_cpu_mpidr = mrs(MPIDR_EL1);
@@ -1226,7 +1229,7 @@ static int smp_init_t8152(void)
     cpu_start_base = base + 0x4000;
     wfe_mode = true;
     smp_initialized = true;
-    printf("SMP: T8152, 12 CPUs, boot CPU %d, WFE/SEV dispatch\n", boot_cpu_idx);
+    printf("SMP: T8152, CPUs 0x%lx, boot CPU %d, WFE/SEV dispatch\n", present, boot_cpu_idx);
     return 0;
 }
 
@@ -1449,9 +1452,9 @@ static void smp_start_t8152(void)
     mmu_publish_secondary();
 
     for (int i = 0; i < 12; i++) {
-        if (i == boot_cpu_idx || spin_table[i].flag)
-            continue;
         const struct cpu_info *cpu = &cpu_info[i];
+        if (i == boot_cpu_idx || !cpu->valid || spin_table[i].flag)
+            continue;
         u64 rvbar = read64(cpu->impl_reg);
         if ((rvbar & RVBAR_LOCK) && (rvbar & RVBAR_ADDR) != (u64)_vectors_start &&
             smp_prepare_rvbar_t8152(cpu)) {
