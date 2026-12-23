@@ -2794,15 +2794,19 @@ static void m3max_27_off_reserves(void)
         {T6032, "apple,j575d", "apple,t6032", "apple,agx-t6032", "gpu,t6032", "aurora,t6032-gpu"},
     };
     static const char *const switches[] = {NULL, "0", "1"};
+    /* Every switch with 27.2, then with a version that is not in the table */
     for (size_t m = 0; m < ARRAY_SIZE(macs); m++)
-        for (size_t k = 0; k < ARRAY_SIZE(switches); k++) {
+        for (size_t k = 0; k < 2 * ARRAY_SIZE(switches); k++) {
+            const char *value = switches[k % ARRAY_SIZE(switches)];
             prepare_t6031_27(t6031_27_b000);
+            if (k >= ARRAY_SIZE(switches))
+                os_firmware = fw_versions[V_UNKNOWN];
             char compat[64];
             int len = snprintf(compat, sizeof(compat), "%s%c%s", macs[m].board, 0, macs[m].soc) + 1;
             int chosen = fdt_path_offset(dtbuf, "/chosen");
             CHK(fdt_delprop(dtbuf, chosen, "aurora,t6031-gpu"));
-            if (switches[k])
-                CHK(fdt_setprop_string(dtbuf, chosen, macs[m].optin, switches[k]));
+            if (value)
+                CHK(fdt_setprop_string(dtbuf, chosen, macs[m].optin, value));
             CHK(fdt_setprop(dtbuf, 0, "compatible", compat, len));
             CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible",
                                    macs[m].gpu));

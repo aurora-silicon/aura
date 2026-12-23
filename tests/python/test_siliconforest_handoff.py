@@ -145,6 +145,8 @@ def test_max_probe_requires_exact_opt_in(tmp_path):
     function = definition(source, "dt_set_gpu_t6031")
     start = source.index("static bool g15_optin(")
     optin = source[start:source.index("\n}", start) + 2]
+    start = source.index("static bool g15c_new_firmware(")
+    optin += "\n" + source[start:source.index("\n}", start) + 2]
     optin += "\n" + definition(source, "g15c_gpu_off")
     run_c(tmp_path, "max-intent", r'''
 #include <assert.h>
@@ -164,7 +166,7 @@ static bool t6031_board(void *dt) { return board; }
 static void g15_disable(void *dt) { disabled++; }
 static const struct fw_version_info *dt_t6031_gpu_image(void *dt)
 { reads++; return image; }
-static struct { unsigned num[4]; } os_firmware;
+static struct { unsigned num[4]; } os_firmware = {{14}};
 static int kept_off;
 static int dt_keep_gpu_off_g15c_27(void *d) { kept_off++; return 0; }
 static void t6031_gpu_probe(void *dt) { probes++; }
@@ -214,6 +216,10 @@ int main(void)
     board = 1;
     image = NULL;
     assert(!dt_set_gpu_t6031(dt) && kept_off == 2);
+    /* So does a version that is not in the table (0) */
+    os_firmware.num[0] = 0;
+    reads--;
+    assert(!dt_set_gpu_t6031(dt) && kept_off == 3);
     assert(reads == 4 && probes == 3 && setups == 2 && handoffs == 1);
     return 0;
 }
