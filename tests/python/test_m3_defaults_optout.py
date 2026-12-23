@@ -216,7 +216,7 @@ static const struct fw_version_info *dt_t6031_gpu_image_named(void *d, const cha
 {
     return NULL;
 }
-static struct { unsigned num[4]; } os_firmware; /* 14.x: nothing to keep from Linux */
+static struct { unsigned num[4]; } os_firmware = {{14}}; /* 14.x: nothing to keep from Linux */
 static int dt_keep_gpu_off_g15c_27(void *d) { return 0; }
 static int dt_measure_gpu_t6034(void *d)
 {
@@ -229,6 +229,7 @@ static int dt_measure_gpu_t6034(void *d)
         function(gpu, "static int dt_set_gpu_t8122_select(void *dt)\n{") + \
         function(gpu, "static bool g15c_display_handed_over(void *dt)\n{") + \
         function(gpu, "static bool g15c_gpu_wanted(void *dt, const char *name)\n{") + \
+        function(gpu, "static bool g15c_new_firmware(void)\n{") + \
         function(gpu, "static int g15c_gpu_off(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6031(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6034(void *dt)\n{") + r'''

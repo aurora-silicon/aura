@@ -156,12 +156,12 @@ static const struct fw_version_info *image;
 static int handoffs;
 static const struct fw_version_info *dt_t6031_gpu_image_named(void *d, const char *n) { return image; }
 static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *fw) { handoffs++; return 0; }
-static struct { unsigned num[4]; } os_firmware;
+static struct { unsigned num[4]; } os_firmware = {{14}};
 static int kept_off;
 static __attribute__((unused)) int dt_keep_gpu_off_g15c_27(void *d) { kept_off++; return 0; }
 static bool kboot_config_lost(void) { return false; }
 ''' + pick(boards, 'bool t6034_tree(') + pick(gpu, 'static bool g15_optin(') + \
-        ''.join(pick(gpu, s) for s in ('static bool g15c_display_handed_over(', 'static bool g15c_gpu_wanted(', 'static int g15c_gpu_off(')) + definition(gpu, 'dt_set_gpu_t6034') + r'''
+        ''.join(pick(gpu, s) for s in ('static bool g15c_display_handed_over(', 'static bool g15c_gpu_wanted(', 'static bool g15c_new_firmware(', 'static int g15c_gpu_off(')) + definition(gpu, 'dt_set_gpu_t6034') + r'''
 int main(void)
 {
  unsigned char d[2048];assert(!fdt_create_empty_tree(d,sizeof(d)));
@@ -179,6 +179,10 @@ int main(void)
  /* On 27.x an image no table names is not measured, even for an owner; a known one is handed over */
  os_firmware.num[0]=27;
  assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && !handoffs && kept_off==1);
+ /* Nor on a version that is not in the table (0) */
+ os_firmware.num[0]=0;
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && !handoffs && kept_off==2);
+ kept_off=1;
  const struct fw_version_info v27={V27_2};image=&v27;
  assert(!dt_set_gpu_t6034(d));assert(probes==2 && setups==1 && handoffs==1 && kept_off==1);
  probes=1;

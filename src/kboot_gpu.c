@@ -2980,11 +2980,17 @@ static bool g15c_gpu_wanted(void *dt, const char *name)
     return image && image->version == V27_2;
 }
 
+/* macOS 26 or later. A version not in the table reads 0 and counts as later. */
+static bool g15c_new_firmware(void)
+{
+    return !os_firmware.num[0] || os_firmware.num[0] >= 26;
+}
+
 /* The GPU stays off: from macOS 26 on, its firmware is loaded where the kernel would use the RAM */
 static int g15c_gpu_off(void *dt)
 {
     g15_disable(dt);
-    return os_firmware.num[0] >= 26 ? dt_keep_gpu_off_g15c_27(dt) : 0;
+    return g15c_new_firmware() ? dt_keep_gpu_off_g15c_27(dt) : 0;
 }
 
 /*
@@ -3011,7 +3017,7 @@ static int dt_set_gpu_t6031(void *dt)
     g15_g15c_fw = dt_t6031_gpu_image(dt);
     bool image_27 = g15_g15c_fw && g15_g15c_fw->version == V27_2;
     /* An image of a later macOS that is not known here has no setup: do not power the GPU */
-    if (!image_27 && os_firmware.num[0] >= 26)
+    if (!image_27 && g15c_new_firmware())
         return g15c_gpu_off(dt);
     t6031_gpu_probe(dt);
     /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
@@ -3098,7 +3104,7 @@ static int dt_set_gpu_t6034(void *dt)
         return g15c_gpu_off(dt);
     const struct fw_version_info *image = dt_t6031_gpu_image_named(NULL, NULL);
     bool image_27 = image && image->version == V27_2;
-    if (!image_27 && os_firmware.num[0] >= 26)
+    if (!image_27 && g15c_new_firmware())
         return g15c_gpu_off(dt);
     dt_measure_gpu_t6034(dt);
     if (image_27)
