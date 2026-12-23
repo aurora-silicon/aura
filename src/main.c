@@ -361,15 +361,14 @@ void run_actions(void)
 }
 
 /*
- * Late, on the way out: loading a payload covers the port controllers' settle time. The check
- * leaves every port controller asleep, so wake the USB hosts' ones again, as t8152_usb_prep() did.
+ * Only on the way into the proxy, which a host reaches through the debug port alone. The check
+ * takes every port controller out of its boot power state, and a kernel expects to find them in
+ * it (t8152_usb_handoff()), so a boot that goes straight to a payload does not run it.
  */
 static void t8152_debugport_check(void)
 {
+    debugport_powerup();
     debugport_check();
-#ifndef STAGE1
-    t8152_usb_wake_hpms();
-#endif
 }
 
 static void t8152_run_proxy(void)
@@ -381,8 +380,6 @@ static void t8152_run_proxy(void)
     watchdog_init();
     if (smp_init() < 0)
         panic("Unsupported T8152 CPU topology\n");
-    /* Its SPMI port controllers need time in S0 before t8152_debugport_check() reads them. */
-    debugport_powerup();
     /* The DCPEXT0/DPTX_PHY power gates are PMGR2 devices; without this the
      * HDMI phy stays gated and the first register access aborts. */
     pmgr_init();
@@ -411,7 +408,6 @@ static void t8152_run_proxy(void)
         printf("Checking for payloads...\n");
         if (payload_run() == 0) {
             printf("Valid payload found\n");
-            t8152_debugport_check();
             return;
         }
         printf("No valid payload found\n");
@@ -531,6 +527,10 @@ next_stage:
         printf("NVMe handoff failed; returning to proxy\n");
         if (!secboot_unrequested_proxy_allowed())
             flush_and_reboot();
+        /* The T8152 handoff has put the port controllers back in their boot power state, where
+         * the debug port takes no host: wake them for the proxy, as on the way into it above. */
+        if (chip_id == T8152)
+            t8152_debugport_check();
         proxy_fallback("NVMe handoff failed");
         uartproxy_run(NULL);
         panic("NVMe handoff failed\n");

@@ -15810,7 +15810,8 @@ static int kboot_boot_t8152(void *kernel)
     }
     if (kboot_move_to_exec_window(&kernel))
         return -1;
-    t8152_usb_prep_host0();
+    if (t8152_usb_handoff(dt))
+        printf("t8152: USB handoff incomplete, see above; booting on\n");
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;

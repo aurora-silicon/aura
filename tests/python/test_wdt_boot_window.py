@@ -240,7 +240,7 @@ static bool aic_init(void) { return true; }
 #define NOOP(name) static void name(void) {}
 NOOP(firmware_init) NOOP(heapblock_init) NOOP(mmu_init) NOOP(mmu_shutdown)
 NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
-NOOP(t8152_usb_prep) NOOP(t8152_usb_wake_hpms) NOOP(t8152_n1_power)
+NOOP(t8152_usb_prep) NOOP(t8152_n1_power)
 NOOP(t8152_sdreader_power) NOOP(t8152_pcie_prep) NOOP(tps6598x_enable_debugusb)
 NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
 NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)

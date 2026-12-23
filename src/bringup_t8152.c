@@ -2,7 +2,7 @@
 
 /*
  * T8152 (M6) hardware that iBoot leaves half set up and that Linux cannot
- * finish yet (no T8152 PMGR, eUSB2 PHY or Type-C driver). The port positions
+ * finish yet (no T8152 PMGR or eUSB2 PHY bring-up). The port positions
  * below are those of the J873g (Mac mini M6).
  *
  * USB: usb-drd1 (back-left USB-C, HPM hpm1), usb-drd2 (VL822 hub behind
@@ -12,6 +12,12 @@
  * handoff so the USB CDC proxy still gets it cold if entered. Linux describes
  * them as plain DWC3 hosts. Every step checks its precondition first, so a
  * controller is either left as iBoot left it or fully set up.
+ *
+ * The port controllers belong to whoever runs the ports' USB hosts: iBoot leaves them in their
+ * boot power state, where a port's partner gets no power, and the kernel's driver takes each to
+ * S0 when the port's host is about to run (tipd_boot_power_on() in Linux, which holds the macOS
+ * trace it follows). Nothing here wakes one for a kernel that drives it, and one that something
+ * else in the boot chain woke goes back to that state at the handoff (t8152_usb_handoff()).
  *
  * Nothing here is keyed on the board: each step runs only where the ADT describes the hardware it
  * drives (a T8152 usb-drd node at the controller's address, the port controller's node, the hub's
@@ -30,6 +36,8 @@
 #include "tunables.h"
 #include "utils.h"
 
+#include "libfdt/libfdt.h"
+
 #define POLL_US 1000000
 
 struct t8152_usb {
@@ -42,7 +50,7 @@ struct t8152_usb {
 /*
  * usb-drd0 (back-middle) is also the USB CDC console port if the proxy runs,
  * so it is left cold here and only brought up in host mode on Linux handoff
- * (t8152_usb_prep_host0()).
+ * (t8152_usb_handoff()).
  */
 static const struct t8152_usb t8152_usb0 = {
     .id = 0,
@@ -155,14 +163,12 @@ static int wait32(u64 addr, u32 mask, u32 want, const char *what)
     return -1;
 }
 
-/* iBoot leaves the port controller in power state 7, where it does not
- * detect a plug; wake it the way usb_init() does on other machines. */
-static int t8152_hpm_wake(const struct t8152_usb *u)
+/*
+ * For a device tree that gives the port controller no driver: iBoot leaves it in power state 7,
+ * where it does not detect a plug, so wake it the way usb_init() does on other machines.
+ */
+static int t8152_hpm_wake(const char *bus, const char *path)
 {
-    char bus[32], path[48];
-
-    if (!t8152_hpm_find(u, bus, sizeof(bus), path, sizeof(path)))
-        return 0;
     spmi_dev_t *spmi = spmi_init(bus);
     if (!spmi)
         return -1;
@@ -174,6 +180,215 @@ static int t8152_hpm_wake(const struct t8152_usb *u)
     if (ret)
         printf("t8152: %s: SSPS 0 failed\n", path);
     return ret;
+}
+
+static bool t8152_fdt_enabled(const void *fdt, int node)
+{
+    const char *status = fdt_getprop(fdt, node, "status", NULL);
+
+    return !status || !strcmp(status, "okay") || !strcmp(status, "ok");
+}
+
+/*
+ * Whether the device tree gives the port controller a driver: an enabled apple,sn201202x node
+ * with the controller's SPMI address, below the enabled bus at the ADT bus's address (two address
+ * cells, as every Apple SoC bus has).
+ */
+static bool t8152_hpm_has_driver(const void *fdt, const char *bus, const char *path)
+{
+    int trace[8], len;
+    u32 adt_len;
+    u64 base;
+    int hpm = adt_path_offset(adt, path);
+    const u32 *addr = hpm < 0 ? NULL : adt_getprop(adt, hpm, "reg", &adt_len);
+
+    if (!fdt || !addr || adt_len < sizeof(*addr) || adt_path_offset_trace(adt, bus, trace) < 0 ||
+        adt_get_reg(adt, trace, "reg", 0, &base, NULL))
+        return false;
+
+    int node = -1;
+    while ((node = fdt_node_offset_by_compatible(fdt, node, "apple,sn201202x")) >= 0) {
+        const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &len);
+        if (!reg || len < 4 || fdt32_to_cpu(reg[0]) != *addr || !t8152_fdt_enabled(fdt, node))
+            continue;
+        int parent = fdt_parent_offset(fdt, node);
+        if (parent < 0 || !t8152_fdt_enabled(fdt, parent))
+            continue;
+        reg = fdt_getprop(fdt, parent, "reg", &len);
+        if (reg && len >= 8 && (((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1])) == base)
+            return true;
+    }
+    return false;
+}
+
+#define HPM_RESET_US    3000000
+#define HPM_READ_TRIES  6
+#define HPM_CMD_IDLE_MS 100
+
+enum hpm_handoff {
+    HPM_FAILED = -1,
+    HPM_DONE,  /* nothing more to do */
+    HPM_RESET, /* cold reset sent: wait for it with t8152_hpm_reset_wait() */
+};
+
+/*
+ * A partner the reset would take something from: left attached, with the reason for the log. The
+ * boot display can be on any of these ports, over the partner that display_init() takes for it
+ * (atc_phy_find_port()), and the reset would end its DisplayPort mode.
+ */
+static const char *t8152_hpm_partner_kept(u32 status, u32 data_status)
+{
+    if (!(status & TPS6598X_STATUS_PLUG_PRESENT))
+        return NULL;
+    if (!(status & TPS6598X_STATUS_PORT_ROLE_SOURCE))
+        return "its partner supplies power";
+    if ((data_status & TPS6598X_DATA_CONNECTION) && (data_status & TPS6598X_DATA_ROLE_UFP))
+        return "its partner is a USB host";
+    if (tps6598x_dp_display(data_status))
+        return "the boot display may be on it";
+    return NULL;
+}
+
+struct hpm_state {
+    u32 status, data_status;
+    u8 power, mode[4];
+};
+
+static bool t8152_hpm_read(tps6598x_dev_t *tps, struct hpm_state *s)
+{
+    memset(s, 0, sizeof(*s));
+    if (tps6598x_power_state(tps, &s->power))
+        return false;
+    /* Outside S0 nothing else decides anything. */
+    return s->power || (!tps6598x_read_mode(tps, s->mode) &&
+                        !tps6598x_read_status(tps, &s->status, &s->data_status));
+}
+
+/*
+ * The state as two readings in a row give it. One reading can fail, or catch a partner halfway
+ * through attaching, and every answer but "in S0 with a device this port powers" leaves the
+ * controller as it is.
+ */
+static bool t8152_hpm_read_settled(tps6598x_dev_t *tps, struct hpm_state *s)
+{
+    struct hpm_state prev;
+    bool have_prev = false;
+
+    for (int i = 0; i < HPM_READ_TRIES; i++) {
+        if (i)
+            mdelay(5);
+        if (!t8152_hpm_read(tps, s)) {
+            have_prev = false;
+            continue;
+        }
+        if (have_prev && !memcmp(&prev, s, sizeof(prev)))
+            return true;
+        /* With its padding: t8152_hpm_read() clears all of *s, and memcmp() compares all of it. */
+        memcpy(&prev, s, sizeof(prev));
+        have_prev = true;
+    }
+    return false;
+}
+
+/* No command is running: a cold reset is not written over one. */
+static bool t8152_hpm_cmd_idle(tps6598x_dev_t *tps)
+{
+    u64 deadline = timeout_calculate(HPM_CMD_IDLE_MS * 1000);
+
+    for (;;) {
+        int busy = tps6598x_command_busy(tps);
+        if (busy <= 0)
+            return !busy;
+        if (timeout_expired(deadline))
+            return false;
+        mdelay(5);
+    }
+}
+
+/*
+ * Hand a port controller to a kernel that has a driver for it. iBoot leaves the controller in its
+ * boot power state, where the port's partner is not attached and gets no power. The driver keeps
+ * that state until the port's USB host is about to run and only then asks for S0, as it records
+ * macOS doing: the partner is powered and attaches with a host there to enumerate it.
+ *
+ * A controller that this boot chain took to S0 (the USB-C display probe, which looks for a monitor
+ * on every one of these ports in each stage; the debug port check; an older Stage 1 that woke every
+ * USB host's controller) has powered its partner since then, long before any host: on a J873g
+ * from about 4.6 s after power-on, with U-Boot's host starting at 18.9 s and the kernel's at 28 s.
+ * A device that waits only so long for a host gives up. A split keyboard there (QMK firmware,
+ * which gives a host SPLIT_USB_TIMEOUT, 2 s, to configure it) was off the bus when either host
+ * started and stayed off it until its power was cycled, and the kernel's driver records a
+ * monitor's USB3 hub that came back late or, on some boots, not at all. A cold reset puts the
+ * controller back in its boot power state, which takes the partner's power away, so the partner
+ * starts again under a running host.
+ *
+ * Left as they are: a controller already in its boot power state; one that is not running its
+ * application firmware in the plain mode (a debug mode belongs to whoever set it); and one whose
+ * partner supplies this machine's power, is a USB host (the debug link), or is a monitor the boot
+ * display may be on.
+ */
+static enum hpm_handoff t8152_hpm_to_boot_state(const char *bus, const char *path)
+{
+    enum hpm_handoff ret = HPM_FAILED;
+    struct hpm_state s;
+    const char *kept;
+
+    spmi_dev_t *spmi = spmi_init(bus);
+    if (!spmi)
+        return HPM_FAILED;
+    tps6598x_dev_t *tps = tps6598x_init_spmi(path, spmi);
+    if (!tps || !t8152_hpm_read_settled(tps, &s)) {
+        printf("t8152: %s: state unreadable or changing, left as it is\n", path);
+    } else if (s.power) {
+        printf("t8152: %s: in boot power state %u for the kernel\n", path, s.power);
+        ret = HPM_DONE;
+    } else if (memcmp(s.mode, "APP ", sizeof(s.mode))) {
+        printf("t8152: %s: in mode %.4s, left in S0\n", path, (const char *)s.mode);
+        ret = HPM_DONE;
+    } else if ((kept = t8152_hpm_partner_kept(s.status, s.data_status))) {
+        printf("t8152: %s: %s (status 0x%x, data status 0x%x), left in S0\n", path, kept, s.status,
+               s.data_status);
+        ret = HPM_DONE;
+    } else if (!t8152_hpm_cmd_idle(tps)) {
+        printf("t8152: %s: a command is still running, left in S0\n", path);
+    } else if (tps6598x_cold_reset(tps)) {
+        printf("t8152: %s: cold reset failed\n", path);
+    } else {
+        ret = HPM_RESET;
+    }
+    /* A controller left as it is gets the SPMI sleep that iBoot hands it over in. One that is
+     * resetting gets no SPMI command while it starts (tps6598x_shutdown() frees it only). */
+    if (tps)
+        tps6598x_shutdown(tps);
+    spmi_shutdown(spmi);
+    return ret;
+}
+
+/* After a cold reset: the application firmware runs again, in a power state other than S0. */
+static int t8152_hpm_reset_wait(const char *bus, const char *path, u64 deadline)
+{
+    for (;;) {
+        u8 state = 0;
+        spmi_dev_t *spmi = spmi_init(bus);
+        tps6598x_dev_t *tps = spmi ? tps6598x_init_spmi(path, spmi) : NULL;
+        bool done =
+            tps && !tps6598x_wait_app(tps, 0) && !tps6598x_power_state(tps, &state) && state;
+
+        /* No tps6598x_shutdown(): a controller that has just started is not sent to SPMI sleep;
+         * the kernel's driver wakes it on the bus either way. */
+        free(tps);
+        if (spmi)
+            spmi_shutdown(spmi);
+        if (done) {
+            printf("t8152: %s: cold reset, in boot power state %u for the kernel\n", path, state);
+            return 0;
+        }
+        if (timeout_expired(deadline)) {
+            printf("t8152: %s: not back in its boot power state after a cold reset\n", path);
+            return -1;
+        }
+        mdelay(20);
+    }
 }
 
 static int t8152_usb_power(const struct t8152_usb *u)
@@ -258,14 +473,10 @@ static bool t8152_usb_is_up(const struct t8152_usb *u)
 
 static int t8152_usb_prep_one(const struct t8152_usb *u)
 {
-    int ret = 0;
-
     if (t8152_usb_is_up(u)) {
         printf("t8152: usb-drd%u already in host mode\n", u->id);
         return 0;
     }
-    if (t8152_hpm_wake(u))
-        ret = -1;
     if (t8152_usb_power(u) || t8152_usb_phy_host(u)) {
         printf("t8152: usb-drd%u setup failed\n", u->id);
         return -1;
@@ -288,7 +499,7 @@ static int t8152_usb_prep_one(const struct t8152_usb *u)
         }
     }
     printf("t8152: usb-drd%u in host mode\n", u->id);
-    return ret;
+    return 0;
 }
 
 int t8152_usb_prep(void)
@@ -301,21 +512,48 @@ int t8152_usb_prep(void)
     return ret;
 }
 
-int t8152_usb_prep_host0(void)
+/*
+ * On the way to the kernel, with its device tree: bring up usb-drd0, then hand over the USB
+ * hosts' port controllers. A device tree with a driver for a controller gets it in its boot
+ * power state (t8152_hpm_to_boot_state()); one without gets it awake in S0, as before.
+ */
+int t8152_usb_handoff(const void *fdt)
 {
-    if (!t8152_usb_described(&t8152_usb0))
-        return -1;
-    return t8152_usb_prep_one(&t8152_usb0);
-}
+    const struct t8152_usb *ports[1 + ARRAY_SIZE(t8152_usb)] = {&t8152_usb0};
+    char bus[ARRAY_SIZE(ports)][32], path[ARRAY_SIZE(ports)][48];
+    bool reset[ARRAY_SIZE(ports)] = {false};
+    int ret = 0;
 
-/* Wake the USB hosts' port controllers again after something sent them back to sleep. */
-void t8152_usb_wake_hpms(void)
-{
-    if (t8152_usb_described(&t8152_usb0) && t8152_usb_is_up(&t8152_usb0))
-        t8152_hpm_wake(&t8152_usb0);
+    if (t8152_usb_described(&t8152_usb0))
+        ret = t8152_usb_prep_one(&t8152_usb0);
     for (size_t i = 0; i < ARRAY_SIZE(t8152_usb); i++)
-        if (t8152_usb_described(&t8152_usb[i]))
-            t8152_hpm_wake(&t8152_usb[i]);
+        ports[1 + i] = &t8152_usb[i];
+
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (!t8152_usb_described(ports[i]) ||
+            !t8152_hpm_find(ports[i], bus[i], sizeof(bus[i]), path[i], sizeof(path[i])))
+            continue;
+        if (!t8152_hpm_has_driver(fdt, bus[i], path[i])) {
+            if (!t8152_usb_is_up(ports[i]))
+                printf("t8152: %s: no driver in the device tree, host not up: left as it is\n",
+                       path[i]);
+            else if (t8152_hpm_wake(bus[i], path[i]))
+                ret = -1;
+            else
+                printf("t8152: %s: no driver in the device tree, woken to S0\n", path[i]);
+            continue;
+        }
+        enum hpm_handoff state = t8152_hpm_to_boot_state(bus[i], path[i]);
+        if (state == HPM_FAILED)
+            ret = -1;
+        reset[i] = state == HPM_RESET;
+    }
+    /* The resets run side by side; one wait covers them. */
+    u64 deadline = timeout_calculate(HPM_RESET_US);
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++)
+        if (reset[i] && t8152_hpm_reset_wait(bus[i], path[i], deadline))
+            ret = -1;
+    return ret;
 }
 
 /*
