@@ -721,12 +721,21 @@ static int pcie_init_controller(int controller, const char *path, bool ans_off, 
         printf("pcie: T8140 clock tunables applied\n");
     }
 
-    /* ??? */
     if (state->pcie_regs->type == APCIE_T8140)
         printf("pcie: T8140 RC reg[1] setup\n");
-    /* On the way back from a sleep, read first: written only if the sleep left it set. */
-    if (controller == APCIE && (!wake || read32(state->rc_base + 0x4)))
-        write32(state->rc_base + 0x4, 0);
+    /*
+     * How the lanes are shared out between the ports: 2 on the M3 and M4 iMacs, whose Ethernet
+     * port needs it, 0 or absent elsewhere. On the way back from a sleep, read first: written
+     * only if the sleep changed it.
+     */
+    if (controller == APCIE) {
+        u32 lane_cfg = 0;
+
+        if (ADT_GETPROP(adt, adt_offset, "lane-cfg", &lane_cfg) < 0)
+            lane_cfg = 0;
+        if (!wake || read32(state->rc_base + 0x4) != lane_cfg)
+            write32(state->rc_base + 0x4, lane_cfg);
+    }
 
     if (!adt_getprop(adt, adt_offset, "apcie-common-tunables", NULL)) {
         printf("pcie: No common tunables\n");
