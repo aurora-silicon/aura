@@ -126,8 +126,8 @@ static u64 display_fb_override_size;
  * boot-console preference for modes up to 1920x1200 or for ones that fit the
  * current framebuffer. */
 static bool display_mode_max;
-/* fb_dva came from iova_alloc() (a T8152 framebuffer that grew) and goes back
- * to the allocator when it is replaced. */
+/* fb_dva came from iova_alloc() (a framebuffer that did not fit at its old DVA)
+ * and goes back to the allocator when it is replaced. */
 static bool fb_dva_allocated;
 
 #define USE_DCPEXT 1
@@ -331,6 +331,17 @@ static bool display_unmap_fb(uintptr_t iova, size_t size)
     if (!dart_unmap_checked(dcp->dart_disp, iova, size))
         return false;
     return dart_unmap_checked(dcp->dart_dcp, iova, size);
+}
+
+/* Whether the pages from old_size up to size are free behind a framebuffer mapping,
+ * on both DARTs. The firmware has mappings of its own there. */
+static bool display_fb_has_room(uintptr_t iova, size_t old_size, size_t size)
+{
+    for (size_t offset = old_size; offset < size; offset += SZ_16K)
+        if (dart_translate_silent(dcp->dart_disp, iova + offset) ||
+            dart_translate_silent(dcp->dart_dcp, iova + offset))
+            return false;
+    return true;
 }
 
 static uintptr_t display_map_fb(uintptr_t iova, u64 paddr, u64 size)
@@ -887,11 +898,14 @@ int display_configure(const char *config)
             return -1;
         }
 
-        if (chip_id == T8152) {
-            /* The DCP already scans out the new framebuffer at tmp_dva; a
-             * second swap after moving it back to fb_dva times out here.
-             * tmp_dva becomes the framebuffer DVA, so it is no longer
-             * temporary: the cleanup below must not unmap or free it. */
+        if (fb_dva_allocated || !display_fb_has_room(fb_dva, fb_size, size)) {
+            /* The larger framebuffer does not fit at the old DVA. On a J873g
+             * there are 19936 KiB, and 3840x2160 needs 32400. The DCP already
+             * scans out from tmp_dva, so that becomes the framebuffer DVA. It
+             * is no longer temporary: the cleanup below must not unmap or free
+             * it. A DVA from iova_alloc() does not grow past its allocation. */
+            printf("display: no room for the framebuffer at %lx, staying at %lx\n", fb_dva,
+                   tmp_dva);
             if (fb_dva_allocated)
                 iova_free(dcp->iovad_dcp, fb_dva, fb_size);
             fb_dva = tmp_dva;
