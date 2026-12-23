@@ -100,6 +100,38 @@ int main(void)
 	assert(call_normal(GL2_FTPM_OP_INFO, 0) >> 48 == 1);
 	assert(call_normal(3ULL, 0) == -38);
 #ifdef GL2_PTMON_BLOB
+	{
+		struct gl2_pt_state *pt =
+			(struct gl2_pt_state *)(carveout + GL2_PT_STATE_OFF);
+		uint64_t ctx[4] = { 0 };
+
+		pt->magic = GL2_PT_STATE_MAGIC;
+		pt->mode = GL2_PT_MODE_FULL;
+		pt->active = 1U;
+		pt->boot.mon_hib_ttbr1_pa = 0x810000000ULL;
+		pt->hib.mon_hib_ttbr1_ready = 1U;
+		ftpm_host_hcr_el2 = (1ULL << 34); /* HCR_EL2.E2H = 1 */
+
+		/* Without GL2_FTPM_HW_FLAG_UID1_LOCKED, VERSION clears HIBERNATE and 0x0152..0x0156 return -EOPNOTSUPP (-95) */
+		st->hw_root_flags = 0U;
+		struct gl2_dispatch_ret vr =
+			gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+					  0, 0, 0, 0, 0, ctx);
+		assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_HIBERNATE) == 0ULL);
+		for (uint64_t hop = GL2_PT_OP_HIBERNATE_BEGIN;
+		     hop <= GL2_PT_OP_HIBERNATE_PARK; hop++) {
+			struct gl2_dispatch_ret hr =
+				gl2_ftpm_dispatch((uintptr_t)carveout, hop,
+						  0, 0, 0, 0, 0, ctx);
+			assert(hr.rc == GL2_PT_ERR_OPNOTSUPP);
+		}
+
+		/* With GL2_FTPM_HW_FLAG_UID1_LOCKED set, VERSION advertises GL2_PT_FEAT_HIBERNATE */
+		st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED;
+		vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+				       0, 0, 0, 0, 0, ctx);
+		assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_HIBERNATE) != 0ULL);
+	}
 	printf("GL2 pre-OS host tests passed (ptmon build)\n");
 #else
 	printf("GL2 pre-OS host tests passed (standalone build)\n");

@@ -52,8 +52,8 @@ are relative to the base of that reservation. The end is exclusive.
 | Range | Owner and use |
 | --- | --- |
 | `0x00000–0x20000` | One resident image, selected at boot |
-| `0x20000–0x23400` | Private fTPM state, including command scratch |
-| `0x23400–0x40000` | Private page-table monitor state |
+| `0x20000–0x23000` | Private fTPM state, including command scratch |
+| `0x23000–0x40000` | Private page-table monitor state |
 | `0x40000–0x44000` | Read-only fTPM view and event log |
 | `0x44000–0x48000` | Monitor diagnostics and reset milestones |
 | `0x48000–0x4C000` | 128-byte crash record followed by reserved space |
@@ -2166,7 +2166,7 @@ satisfy:
   offset within its 16 KiB page and bits 31:0 the observed word.
   For invalid parameters (11) the index is zero and the offset is
   relative to the DART base.
-* **Unmediated DART boundary (residual exposure):** An `UNMEDIATED` DART (display/DCP, firmware-locked, bypass-stream, retained-translation, managed-SID, clock-protected, live coprocessor, Gen3/SMMU, ANE/unrecognized layout, or undersized/unaligned window) is **not** tracked by the monitor. Its `io-pgtable-dart` page-table frames remain plain kernel memory (never typed as `GL2_PT_FRAME_DART_PT`, never written through `DART_WRITE_*`, and never added to `leaf_mmio[]`), and its MMIO registers remain outside mediation. Because an unmediated DART's `TCR`/`TTBR` registers are unmediated, a compromised kernel can point it at arbitrary RAM tables or enable bypass, and keeping its tables out of the monitor avoids widening the monitor-wide `leaf_mmio[]` allowlist. Accordingly, a device behind an unmediated DART (or a compromised kernel programming that DART's tables or registers) can map any RAM or MMIO reachable on its fabric — including protected monitor/kernel frames, a mediated DART's page-table frames, or a mediated DART's register window — while mediated DARTs remain isolated from unmediated DARTs' `leaf_mmio[]` ranges and cannot share an IOMMU domain with an unmediated DART. Similarly, Gen3 TLBI (`0x0117..0x0118`) and PCIe `PORT_RID2SID` / DAPF / GAPF / PMGR power-domain control are not yet mediated.
+* **Unmediated DART boundary (residual exposure):** An `UNMEDIATED` DART (display/DCP, USB4 NHI/ACIO internal DARTs, firmware-locked, bypass-stream, retained-translation, managed-SID, clock-protected, live coprocessor, Gen3/SMMU, ANE/unrecognized layout, or undersized/unaligned window) is **not** tracked by the monitor. Its `io-pgtable-dart` page-table frames remain plain kernel memory (never typed as `GL2_PT_FRAME_DART_PT`, never written through `DART_WRITE_*`, and never added to `leaf_mmio[]`), and its MMIO registers remain outside mediation. Because an unmediated DART's `TCR`/`TTBR` registers are unmediated, a compromised kernel can point it at arbitrary RAM tables or enable bypass, and keeping its tables out of the monitor avoids widening the monitor-wide `leaf_mmio[]` allowlist. Accordingly, a device behind an unmediated DART (or a compromised kernel programming that DART's tables or registers) can map any RAM or MMIO reachable on its fabric — including protected monitor/kernel frames, a mediated DART's page-table frames, or a mediated DART's register window — while mediated DARTs remain isolated from unmediated DARTs' `leaf_mmio[]` ranges and cannot share an IOMMU domain with an unmediated DART. Similarly, Gen3 TLBI (`0x0117..0x0118`) and PCIe `PORT_RID2SID` / DAPF / GAPF / PMGR power-domain control are not yet mediated.
 * **GPU UAT and NVMMU residual exposure & assumptions (v1.16):** GPU UAT mediation in this version protects the CPU side only: a hostile kernel cannot write any GPU page table, TTBAT entry, or kernel-made table link from the CPU except through the checked calls above, and cannot drop a reference the monitor holds for the GPU. It does **not** yet confine the GPU firmware processor, and a hostile kernel must be assumed to control that processor:
   * After ADOPT the reserved-table scan (`INVAL_RESERVED`) only detects. A refusal returns `-EACCES` and fills the scan diagnostics; it changes no frame state and stops nothing. A hostile kernel can also simply not request the scan.
   * GPU firmware text and data (the declared never-protectable firmware memory regions) are ordinary kernel-writable RAM. The kernel can map them writable and change them, and the firmware start control (`CPU_CONTROL`) is not mediated.
@@ -2231,3 +2231,50 @@ firmware (such as U-Boot) running before the OS enables SPRR/GXF.
   a pre-OS call. If a call faults (for example, while `SUBMIT_TPM2` holds
   `st->lock`), the lock remains held and later OS calls that acquire it will
   hang permanently.
+
+---
+
+## 8. Authenticated S4 Hibernation (`0x0152..0x0156`, ABI v1.18)
+
+Advertised via `GL2_PT_FEAT_HIBERNATE` (bit 30) and enabled **only** in `FULL`
+mode when a hardware-locked UID1 root key (`GL2_FTPM_HW_FLAG_UID1_LOCKED` in
+`GL2_PT_CAP_HW_ROOT_FLAGS`, cap `34`) and the 4-page monitor scratch `TTBR1`
+table (`mon_hib_ttbr1`) are both ready. Without `GL2_FTPM_HW_FLAG_UID1_LOCKED`,
+`GL2_PT_FEAT_HIBERNATE` is cleared and `0x0152..0x0156` return
+`GL2_PT_ERR_OPNOTSUPP` (`-95`).
+
+* `GL2_PT_OP_HIBERNATE_BEGIN` (`0x0152`, `x1 = begin_req_pa, x2 = 0 -> x1 = snap_bytes`):
+  CPU 0 only, serialized under `st->lock`. Pins caller-supplied `snap_pages[]`
+  (`1..128`, cap `35` `GL2_PT_CAP_HIB_SNAP_MAX_PAGES`) as unlocked
+  `GL2_PT_FRAME_ORDINARY` frames so they cannot be retyped while owned by the
+  snapshot, RLE-encodes the frame table and mediated DMA state plus encrypted
+  fTPM state into `snap_pages[]`, counts expected monitor-tracked RAM frames,
+  and freezes page-table/frame-table/DMA state until all tracked frames are
+  hashed (permitting only CPU 0's single temporary read-only non-executable
+  kernel L3 fixmap copy slot).
+* `GL2_PT_OP_HIBERNATE_HASH` (`0x0153`, `x1 = hash_desc_pa, x2 = count -> x1 = total_pages`):
+  CPU 0 only, serialized under `st->lock`. Streams ascending-PA `(orig_pa, data_pa)`
+  batches (`<= 2048`). For monitor-tracked RAM frames, verifies `data_pa`
+  matches the immutable live frame at `orig_pa` (or zero page) and hashes
+  `orig_pa` directly.
+* `GL2_PT_OP_HIBERNATE_FINALIZE` (`0x0154`, `x1 = hib_hdr_pa, x2 = 0`):
+  CPU 0 only, serialized under `st->lock`. Verifies all expected tracked frames
+  were hashed, builds and HMAC-SHA256-tags `struct gl2_pt_hib_header` inside
+  monitor-private `STATE` under the mode-separated `hib_key`, copies the
+  completed header to an unlocked `GL2_PT_FRAME_ORDINARY` frame at `hib_hdr_pa`,
+  and unpins `snap_pages[]`.
+* `GL2_PT_OP_HIBERNATE_PARK` (`0x0156`, `x1 = 0`):
+  Secondary CPUs (`cpu_id > 0`) only. Switches the calling secondary CPU onto
+  `mon_hib_ttbr1`, unpins user/Stage-2 roots, sets its bit in
+  `GL2_PT_CAP_HIB_PARKED_MASK` (cap `36`), and parks inside GL2 WFE until
+  `GL2_PT_OP_SET_CPU_START` releases it under `adopt_lock`.
+* `GL2_PT_OP_HIBERNATE_RESTORE` (`0x0155`, `x1 = restore_req_pa, x2 = 0`):
+  CPU 0 only, holding both `st->lock` and `adopt_lock`. Requires every started
+  secondary CPU to be inside `GL2_PT_OP_HIBERNATE_PARK` (not merely
+  `PARKED_SLEEP`), verifies the header HMAC, quiesces all live mediated DART
+  TTBRs/TCRs, non-boot SART entries, active NVMMU controllers, and kernel GPU
+  UAT contexts, and verifies all sorted PBEs, saved ranges, image digest, and
+  snapshot RLE (including coverage of every restored tracked RAM frame) read-only
+  before Phase 2 switches to `mon_hib_ttbr1`, re-validates and copies PBEs,
+  restores frame-table/DMA/fTPM state, re-freezes the monitor window (halting
+  closed on any Phase 2 invariant failure), and `gexit`s to `reenter_va`.

@@ -153,6 +153,9 @@ int64_t gl2_pt_dma_adopt_finalize(struct gl2_pt_state *pt);
 /* Called from gl2_pt_prepare_sleep_ex() when the last CPU parks for sleep */
 void gl2_pt_dma_prepare_sleep(struct gl2_pt_state *pt);
 
+/* Quiesce live mediated DART, non-boot SART, and NVMMU DMA before S4 restore */
+GL2_UNITY_HELPER int gl2_pt_dma_hib_quiesce(struct gl2_pt_state *pt);
+
 /* Abort cleanup hook: release pt->dma.lock if held by the faulting CPU */
 void gl2_pt_dma_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
 

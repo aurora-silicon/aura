@@ -102,7 +102,8 @@ static inline void p256_wipe(volatile void *p, size_t n)
 		*b++ = 0;
 }
 
-static inline void p256_from_be(struct p256_fe *out, const uint8_t in[32])
+static __attribute__((noinline, unused)) void
+p256_from_be(struct p256_fe *out, const uint8_t in[32])
 {
 	for (int i = 0; i < 4; i++) {
 		const uint8_t *p = in + (3 - i) * 8;
@@ -113,7 +114,8 @@ static inline void p256_from_be(struct p256_fe *out, const uint8_t in[32])
 	}
 }
 
-static inline void p256_to_be(uint8_t out[32], const struct p256_fe *in)
+static __attribute__((noinline, unused)) void
+p256_to_be(uint8_t out[32], const struct p256_fe *in)
 {
 	for (int i = 0; i < 4; i++) {
 		uint64_t w = in->v[3 - i];
@@ -146,8 +148,8 @@ static inline void p256_cmov(struct p256_fe *dst, const struct p256_fe *src,
 		dst->v[i] ^= mask & (dst->v[i] ^ src->v[i]);
 }
 
-static inline void p256_pt_cmov(struct p256_pt *dst, const struct p256_pt *src,
-				uint64_t cond)
+static __attribute__((noinline, unused)) void
+p256_pt_cmov(struct p256_pt *dst, const struct p256_pt *src, uint64_t cond)
 {
 	p256_cmov(&dst->x, &src->x, cond);
 	p256_cmov(&dst->y, &src->y, cond);
@@ -183,9 +185,9 @@ static inline uint64_t p256_add_raw(uint64_t out[4], const uint64_t a[4],
 }
 
 /* Constant-time (a + b) mod mod->m for a, b in [0, m). */
-static inline void p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
-				const struct p256_fe *b,
-				const struct p256_mod *mod)
+static __attribute__((noinline, unused)) void
+p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
+	     const struct p256_fe *b, const struct p256_mod *mod)
 {
 	struct p256_fe sum, red;
 	uint64_t carry = p256_add_raw(sum.v, a->v, b->v);
@@ -196,9 +198,9 @@ static inline void p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
 }
 
 /* Constant-time (a - b) mod mod->m for a, b in [0, m). */
-static inline void p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
-				const struct p256_fe *b,
-				const struct p256_mod *mod)
+static __attribute__((noinline, unused)) void
+p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
+	     const struct p256_fe *b, const struct p256_mod *mod)
 {
 	struct p256_fe diff, fixed;
 	uint64_t borrow = p256_sub_raw(diff.v, a->v, b->v);

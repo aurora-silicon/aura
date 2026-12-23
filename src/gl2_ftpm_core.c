@@ -315,10 +315,11 @@ static inline uint64_t ftpm_sprr_config(void)
 #ifdef GL2_PTMON_BLOB
 
 #ifdef GL2_FTPM_HOST_TEST
+static uint64_t ftpm_host_hcr_el2;
 static inline uint64_t ftpm_sprr_perm_el0(void) { return 0; }
 static inline uint64_t ftpm_sprr_perm_el1(void) { return 0; }
 static inline uint64_t ftpm_sprr_umask0(void) { return 0; }
-static inline uint64_t ftpm_hcr_el2(void) { return 0; }
+static inline uint64_t ftpm_hcr_el2(void) { return ftpm_host_hcr_el2; }
 static inline uint64_t ftpm_hcrx_el2(void) { return 0; }
 static inline uint64_t ftpm_hacr_el2(void) { return 0; }
 static inline uint64_t ftpm_tcr_el1(void) { return 0; }
@@ -1752,7 +1753,9 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 	case GL2_PT_OP_VERSION: {
 		uint64_t hw_feat = GL2_PT_FEAT_EXEC_APPROVE |
 				   (ftpm_sprr_el1_locked() ? GL2_PT_FEAT_LOCKED_EL1 : 0ULL) |
-				   (ftpm_sprr_el0_locked() ? GL2_PT_FEAT_LOCKED_EL0 : 0ULL);
+				   (ftpm_sprr_el0_locked() ? GL2_PT_FEAT_LOCKED_EL0 : 0ULL) |
+				   ((st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED) ?
+				    GL2_PT_FEAT_HIBERNATE : 0ULL);
 
 		res.rc = gl2_pt_version(pt, hw_feat, &res.val);
 		break;
@@ -1838,44 +1841,65 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		break;
 
 	case GL2_PT_OP_HIBERNATE_BEGIN:
-		ftpm_hib_state_crypt(st, false);
-		res.rc = gl2_pt_hib_begin(pt, cpu_id, arg0, arg1,
-					  st->scratch_resp, FTPM_HIB_EXT_LEN,
-					  &res.val);
-		ftpm_zero(st->scratch_resp, FTPM_HIB_EXT_LEN);
-		break;
-
 	case GL2_PT_OP_HIBERNATE_HASH:
-		res.rc = gl2_pt_hib_hash(pt, cpu_id, arg0, arg1, &res.val);
-		break;
-
-	case GL2_PT_OP_HIBERNATE_FINALIZE: {
-		uint8_t nonce[16];
-
-		ftpm_drbg_bytes(st, nonce, sizeof(nonce));
-		res.rc = gl2_pt_hib_finalize(pt, cpu_id, arg0, arg1, st->hib_key, nonce);
-		ftpm_zero(nonce, sizeof(nonce));
-		break;
-	}
-
-	case GL2_PT_OP_HIBERNATE_RESTORE: {
-		uint32_t ext_len = 0U;
-
-		res.rc = gl2_pt_hib_restore(pt, cpu_id, arg0, arg1, st->hib_key, caller_ctx,
-					    st->scratch_resp, FTPM_HIB_EXT_LEN, &ext_len);
-		if (res.rc == GL2_PT_OK) {
-			if (ext_len == FTPM_HIB_EXT_LEN)
-				ftpm_hib_state_crypt(st, true);
-			gl2_ftpm_sync_dma_inv_all(pt, base);
-			gl2_ftpm_sync_dma_leaf(pt, base);
+	case GL2_PT_OP_HIBERNATE_FINALIZE:
+	case GL2_PT_OP_HIBERNATE_RESTORE:
+		if (!(st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED) ||
+		    !__atomic_load_n(&pt->hib.mon_hib_ttbr1_ready, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_OPNOTSUPP;
+			break;
 		}
-		ftpm_zero(st->scratch_resp, FTPM_HIB_EXT_LEN);
+		if (cpu_id != 0U) {
+			res.rc = GL2_PT_ERR_INVAL;
+			break;
+		}
+		ftpm_spin_lock(&st->lock, ftpm_cpu_token());
+		if (op == GL2_PT_OP_HIBERNATE_BEGIN) {
+			ftpm_hib_state_crypt(st, false);
+			res.rc = gl2_pt_hib_begin(pt, cpu_id, arg0, arg1,
+						  st->scratch_resp, FTPM_HIB_EXT_LEN,
+						  &res.val);
+			ftpm_zero(st->scratch_resp, FTPM_HIB_EXT_LEN);
+		} else if (op == GL2_PT_OP_HIBERNATE_HASH) {
+			res.rc = gl2_pt_hib_hash(pt, cpu_id, arg0, arg1, &res.val);
+		} else if (op == GL2_PT_OP_HIBERNATE_FINALIZE) {
+			if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) == 0U ||
+			    arg1 != 0ULL) {
+				res.rc = GL2_PT_ERR_INVAL;
+			} else {
+				uint8_t nonce[16];
+
+				ftpm_drbg_bytes(st, nonce, sizeof(nonce));
+				res.rc = gl2_pt_hib_finalize(pt, cpu_id, arg0, arg1,
+							     st->hib_key, nonce);
+				ftpm_zero(nonce, sizeof(nonce));
+			}
+		} else {
+			uint32_t ext_len = 0U;
+
+			res.rc = gl2_pt_hib_restore(pt, cpu_id, arg0, arg1, st->hib_key,
+						    caller_ctx, st->scratch_resp,
+						    FTPM_HIB_EXT_LEN, &ext_len);
+			if (res.rc == GL2_PT_OK) {
+				if (ext_len == FTPM_HIB_EXT_LEN)
+					ftpm_hib_state_crypt(st, true);
+				gl2_ftpm_sync_dma_inv_all(pt, base);
+				gl2_ftpm_sync_dma_leaf(pt, base);
+			}
+			ftpm_zero(st->scratch_resp, FTPM_HIB_EXT_LEN);
+		}
+		ftpm_spin_unlock(&st->lock);
 		break;
-	}
 
 	case GL2_PT_OP_HIBERNATE_PARK: {
 		uint64_t ctx_arg = 0ULL;
 
+		if (!(st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED) ||
+		    !__atomic_load_n(&pt->hib.mon_hib_ttbr1_ready, __ATOMIC_ACQUIRE)) {
+			res.rc = GL2_PT_ERR_OPNOTSUPP;
+			gl2_pt_diag_record(diag, cpu_id, op, arg0, arg1, res.rc);
+			return res;
+		}
 		res.rc = gl2_pt_hib_park(pt, cpu_id, arg0, caller_ctx, &ctx_arg);
 		gl2_pt_diag_record(diag, cpu_id, op, arg0, arg1, res.rc);
 		if (res.rc == GL2_PT_OK) {

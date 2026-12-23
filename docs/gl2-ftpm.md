@@ -2,31 +2,35 @@
 
 Use TPM2_GetCapability over SUBMIT_TPM2 to discover commands. The v1
 mailbox and RO view stay unchanged. The private state ends before the
-page-table monitor at STATE + 0x3400. Neither monitor borrows the other's
+page-table monitor at STATE + 0x3000. Neither monitor borrows the other's
 stack or state.
 
-The loader consumes boot entropy before handing the OS replacement seeds.
-It derives a fresh SK, DRBG and attestation key on each boot. Object and
-context keys must stay inside GL2, separate from each other, the existing
-seal protocol and the attestation key. This assumes trusted pre-OS code,
-fresh entropy and effective isolation of the resident state, including
-against remapping and DMA. The mailbox is public. A compromised OS sees
-data submitted for sealing and any successful unseal response. A PCR
-policy cannot detect a compromise that leaves its measurements unchanged.
+The loader consumes boot entropy before handing the OS replacement seeds
+and unconditionally latches the SoC AES engine's one-way hardware UID1
+disable register before OS handoff. In `off`, `regs` and fallback modes it
+derives a fresh per-boot SK, DRBG and attestation key and holds no durable
+root key. When `full` GL2 page-table and DMA isolation is active and the
+UID1 disable readback succeeded (`GL2_FTPM_HW_FLAG_UID1_LOCKED`), the
+loader derives mode-separated `sk` and `hib_key` values from UID1 inside
+GL2 `STATE`, while still deriving a fresh DRBG and attestation key per
+boot. Object and context keys stay inside GL2, separate from each other,
+the existing seal protocol and the attestation key. This assumes trusted
+pre-OS code, fresh entropy and effective isolation of the resident state,
+including against remapping and DMA. The mailbox is public. A compromised
+OS sees data submitted for sealing and any successful unseal response. A
+PCR policy cannot detect a compromise that leaves its measurements
+unchanged.
 
-There is no durable owner seed. Aura's SEP interface provides randomness.
-The OS trusted-key interface can return an unwrapped key to the kernel,
-so it cannot protect this state from the kernel. Do not accept a mailbox
-wrap key or expose import, export, NV indices or persistent handles. A
-reboot, reinstall or loader update loses all objects and invalidates all
-blobs. Do not use this TPM for disk enrollment.
-
-Durable storage needs a device-bound secret released only into protected
-memory by trusted boot code or an authenticated GL2-only SEP channel.
-It also needs rollback-resistant storage for an authenticated generation
-and snapshot digest, with atomic commit and recovery across power loss.
-A disk file and a MAC alone cannot detect replay of an older valid file.
-Specify enrollment, update and recovery policy before enabling persistence.
+Four in-RAM persistent handle slots (`0x81000000..0x81000003`) are
+supported via `TPM2_EvictControl` (`TPM2_RH_OWNER`) and are encrypted and
+authenticated inside the GL2 hibernation extension payload across
+GL2-mediated S4 hibernation (`GL2_PT_OP_HIBERNATE_BEGIN` / `RESTORE`). A
+cold reboot without S4 hibernation starts with empty persistent handle
+slots while retaining the same `full`-mode UID1-derived `sk`, so private
+object blobs created under the deterministic storage primary can be
+reloaded by userspace across cold boots in `full` mode. NV indices, import
+and export are not exposed, and there is no hardware rollback counter yet:
+an older valid hibernation image can restore an earlier in-RAM TPM state.
 
 ## Supported templates and test
 
