@@ -151,7 +151,11 @@ static const struct { const char *optin; } g15_soc_t6034={"aurora,t6034-gpu"};
 static void g15_disable(void *d) { disables++; }
 static int dt_measure_gpu_t6034(void *d) { probes++; return 0; }
 static int dt_set_gpu_g15(void *d,const void *soc) { assert(soc==&g15_soc_t6034);setups++;return 0; }
-''' + pick(boards, 'bool t6034_tree(') + pick(gpu, 'static bool g15_optin(') + definition(gpu, 'dt_set_gpu_t6034') + r'''
+static struct { unsigned num[4]; } os_firmware={{14}};
+static int kept_off;
+static int dt_keep_gpu_off_g15c_27(void *d) { kept_off++; return 0; }
+''' + pick(boards, 'bool t6034_tree(') + pick(gpu, 'static bool g15_optin(') + \
+        pick(gpu, 'static bool g15c_new_firmware(') + definition(gpu, 'g15c_gpu_off') + definition(gpu, 'dt_set_gpu_t6034') + r'''
 int main(void)
 {
  unsigned char d[2048];assert(!fdt_create_empty_tree(d,sizeof(d)));
@@ -165,7 +169,13 @@ int main(void)
   assert(!dt_set_gpu_t6034(d));assert(!probes && !setups);
  }
  assert(!fdt_setprop_string(d,n,"aurora,t6034-gpu","1"));
- assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1);
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && !kept_off);
+ /* No setup on 27.x: not measured, even for an owner */
+ os_firmware.num[0]=27;
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && kept_off==1);
+ /* Nor on a version that is not in the table (0) */
+ os_firmware.num[0]=0;
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && kept_off==2);
  chip_id=0x6031;assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1);
  /* No board list: any T6034 tree is admitted; a tree of another SoC is not */
  chip_id=T6034;const char wrong[]="apple,j514m\0apple,t6031";

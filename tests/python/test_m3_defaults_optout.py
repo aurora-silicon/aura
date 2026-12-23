@@ -211,6 +211,8 @@ static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *image)
     selected = "t6031-27";
     return 0;
 }
+static struct { unsigned num[4]; } os_firmware = {{14}}; /* 14.x: nothing to keep from Linux */
+static int dt_keep_gpu_off_g15c_27(void *d) { return 0; }
 static int dt_measure_gpu_t6034(void *d)
 {
     printf("PROBE t6034-identity\n");
@@ -220,6 +222,8 @@ static int dt_measure_gpu_t6034(void *d)
         function(t6031, "bool t6034_tree(const void *dt)\n{") + \
         function(gpu, "static bool g15_optin(") + \
         function(gpu, "static int dt_set_gpu_t8122_select(void *dt)\n{") + \
+        function(gpu, "static bool g15c_new_firmware(void)\n{") + \
+        function(gpu, "static int g15c_gpu_off(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6031(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6034(void *dt)\n{") + r'''
 /* kboot's handoff: /chosen as dt_set_chosen() writes it, then what the GPU code would see */

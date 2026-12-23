@@ -62,6 +62,7 @@ int gpu_fw_layout(int sgx, struct gpu_fw_layout *fw);
 struct fw_version_info;
 int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image);
 int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image);
+int dt_keep_gpu_off_g15c_27(void *dt);
 int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image);
 int kboot_prepare_dt(void *fdt);
 int kboot_boot(void *kernel);
