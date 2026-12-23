@@ -2962,7 +2962,7 @@ static int dt_set_gpu_t6031(void *dt)
     g15_g15c_fw = NULL;
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6031_board(dt)) {
-        printf("FDT: GPU: T6031: not a J514C/J516C device tree, nothing done\n");
+        printf("FDT: GPU: T6031: not a T6031 device tree, nothing done\n");
         return 0;
     }
     if (!g15_optin(dt, g15_soc_t6031.optin)) {

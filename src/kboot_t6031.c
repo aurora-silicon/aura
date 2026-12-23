@@ -11,11 +11,15 @@
 #define FW_UUIDS_PROP "aurora,t6031-fw-uuids"
 #define UUID_LEN      36
 
+/*
+ * T6031 (M3 Max with the 16-core CPU and 40-core GPU): chip T6031 by the ADT and an apple,t6031
+ * device tree. No board list: every handoff behind this validates directly against the ADT (the
+ * iop nub UUIDs, disp0/mcc facts, PMP interrupts and DART, and the GPU /arm-io/sgx window and
+ * power closure).
+ */
 bool t6031_board(const void *dt)
 {
-    return chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031") &&
-           (!fdt_node_check_compatible(dt, 0, "apple,j514c") ||
-            !fdt_node_check_compatible(dt, 0, "apple,j516c"));
+    return chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031");
 }
 
 /*
@@ -30,14 +34,13 @@ bool t6034_tree(const void *dt)
 }
 
 /*
- * T6032 (M3 Ultra, Mac Studio J575D): only the firmware image UUID list runs here. The 27.0.1
- * (26A434) ADT has the same iop nubs as T6031's for every owner the list keeps, and the owners
- * whose processor the ADT does not describe (dcp, pmp) come out "absent", as designed.
+ * T6032 (M3 Ultra): only the firmware image UUID list runs here. The ADT's iop nubs are checked
+ * directly for every owner the list keeps, and owners whose processor the ADT does not describe
+ * (dcp, pmp) come out "absent", as designed. No board list.
  */
 bool t6032_board(const void *dt)
 {
-    return chip_id == T6032 && !fdt_node_check_compatible(dt, 0, "apple,t6032") &&
-           !fdt_node_check_compatible(dt, 0, "apple,j575d");
+    return chip_id == T6032 && !fdt_node_check_compatible(dt, 0, "apple,t6032");
 }
 
 /* The ADT's uuid string: 8-4-4-4-12 hexadecimal digits and a NUL, exactly */

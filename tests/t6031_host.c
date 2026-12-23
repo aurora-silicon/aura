@@ -1025,8 +1025,8 @@ static void sc_t6034(void *dt)
 }
 
 /*
- * No display board list: another T6031 board whose ADT describes the display block gets the same
- * display handoff as the J516C. The GPU keeps its own board list (t6031_board()): not read.
+ * No board list: another T6031 board whose ADT describes the display and GPU blocks gets the
+ * same ADT-validated handoff.
  */
 static void sc_other_board(void *dt)
 {
@@ -1036,8 +1036,11 @@ static void sc_other_board(void *dt)
     run(dt);
     check_oslogs(dt, true);
     check_display_published(dt);
-    check(!gpu_reads && strcmp(status_of(dt, GPU), "okay"),
-          "another T6031 board: no GPU register read, the gpu node is not enabled");
+    check_identity(dt, T8122_ID_PASS, true);
+    check_gpu_published(dt);
+    expect_power_restored();
+    check(gpu_reads == 6, "another T6031 board: exactly the 6 identity registers were read (%d)",
+          gpu_reads);
 }
 
 /* Only chosen.aurora,t6031-dcp=1 arms the display handoff; __OS_LOG is reserved regardless */
