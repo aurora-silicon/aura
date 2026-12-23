@@ -787,6 +787,11 @@ struct gl2_pt_hib_state {
 	uint64_t page_count;
 	uint64_t snap_bytes;
 	uint64_t ft_runs;
+	uint64_t tracked_expect;
+	uint64_t tracked_hashed;
+	uint64_t fixmap_pa;
+	uint32_t fixmap_idx;
+	uint32_t fixmap_slot_active;
 	uint32_t snap_page_count;
 	uint32_t mon_hib_ttbr1_ready;
 	uint32_t parked_cpu_mask;
@@ -800,6 +805,7 @@ struct gl2_pt_hib_state {
 		struct {
 			uint64_t snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
 			uint8_t snap_sha[32];
+			struct gl2_pt_hib_header build_hdr;
 		} s;
 		struct {
 			struct gl2_pt_hib_header restore_hdr;
@@ -1104,6 +1110,12 @@ GL2_UNITY_HELPER int gl2_pt_hib_refreeze_monitor_window(struct gl2_pt_state *pt,
 GL2_UNITY_HELPER bool gl2_pt_hib_va_is_kernel_exec(const struct gl2_pt_state *pt,
 						   uint64_t root_pa, uint64_t va);
 GL2_UNITY_HELPER int gl2_pt_hib_prepare_ttbr1(struct gl2_pt_state *pt);
+GL2_UNITY_HELPER void gl2_pt_hib_adopt_lock(struct gl2_pt_state *pt, uint32_t cpu_id);
+GL2_UNITY_HELPER void gl2_pt_hib_adopt_unlock(struct gl2_pt_state *pt);
+GL2_UNITY_HELPER int gl2_pt_hib_lock_ordinary(struct gl2_pt_state *pt, uint64_t pa);
+GL2_UNITY_HELPER void gl2_pt_hib_unlock_ordinary(struct gl2_pt_state *pt, uint64_t pa);
+GL2_UNITY_HELPER void gl2_pt_hib_abort(struct gl2_pt_state *pt);
+GL2_UNITY_HELPER void gl2_pt_hib_on_mutation(struct gl2_pt_state *pt);
 
 /* GL2-mediated authenticated S4 hibernation (gl2_pt_hib.c + gl2_pt_core.c) */
 GL2_UNITY_LOCAL int64_t gl2_pt_hib_park(struct gl2_pt_state *pt, uint32_t cpu_id,

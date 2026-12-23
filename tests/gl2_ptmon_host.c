@@ -14221,8 +14221,8 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	gl2_pt_register_cpu(&env->pt, 1);
 	assert(gl2_pt_set_layout(&env->pt, 0ULL, TEST_SPRR_EL1) == GL2_PT_OK);
 
-	/* Build minimal 4-level kernel root (L0=100, L1=101, L2=102, L3=103) */
-	uint64_t l0 = 100, l1 = 101, l2 = 102, l3 = 103;
+	/* Build minimal 4-level kernel root (L0=100, L1=101, L2=102, L3=103, non-frozen fixmap L3=104) */
+	uint64_t l0 = 100, l1 = 101, l2 = 102, l3 = 103, fix_l3 = 104;
 	uint64_t kexec_pfn = 200;
 	uint64_t data0_pfn = 201, data1_pfn = 202;
 	uint64_t snap0_pfn = 210, snap1_pfn = 211;
@@ -14235,10 +14235,11 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	uint64_t mon_va = 0xFFFF000000000000ULL;
 	uint64_t kexec_va = mon_va + (64ULL << GL2_PT_PAGE_SHIFT);
 
-	/* Populate L0 -> L1 -> L2 -> L3 */
+	/* Populate L0 -> L1 -> L2 -> {L3 (monitor window), fix_l3 (mutable kernel L3)} */
 	pfn_va(env, l0)[0] = mk_table_pte(pfn_pa(l1));
 	pfn_va(env, l1)[0] = mk_table_pte(pfn_pa(l2));
 	pfn_va(env, l2)[0] = mk_table_pte(pfn_pa(l3));
+	pfn_va(env, l2)[1] = mk_table_pte(pfn_pa(fix_l3));
 
 	/* Map 29-page monitor carveout (PFN 0..28) with exact SPRR slots */
 	map_valid_monitor_window(env, l3, 0);
@@ -14263,11 +14264,13 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	assert(gl2_pt_arm_cpu(&env->pt, 0, 0ULL, &hregs, host_arm_hw, env) == GL2_PT_OK);
 	assert(gl2_pt_arm_cpu(&env->pt, 1, 0ULL, &hregs, host_arm_hw, env) == GL2_PT_OK);
 
-	/* Verify GL2_PT_FEAT_HIBERNATE and hmac_mmio_pa isolation */
+	/* Verify GL2_PT_FEAT_HIBERNATE requires durable UID1 hardware flag */
 	uint64_t feat = 0;
 	assert(gl2_pt_version(&env->pt, 0ULL, &feat) > 0);
+	assert((feat & GL2_PT_FEAT_HIBERNATE) == 0ULL);
+	assert(gl2_pt_version(&env->pt, GL2_PT_FEAT_HIBERNATE, &feat) > 0);
 	assert((feat & GL2_PT_FEAT_HIBERNATE) != 0ULL);
-	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(l3), 70,
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(fix_l3), 0,
 				  mk_l3_pte(hmac_pa, PTE_SLOT3_KRW), 3) == GL2_PT_ERR_ACCES);
 
 	/* Fill Boot A data pages: data0=0xA5, data1=all-zero (exercises data_pa==0 zero-page fastpath!) */
@@ -14322,7 +14325,7 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	};
 	env->pt.dma.sart_pin_count = 2U;
 
-	/* Step 1: HIBERNATE_BEGIN with authenticated extension payload */
+	/* Step 1: HIBERNATE_BEGIN rejects non-ORDINARY frames in snap_pages[] */
 	uint8_t ext_in[64], ext_out[64];
 	for (size_t i = 0; i < sizeof(ext_in); i++)
 		ext_in[i] = (uint8_t)(0x5AU ^ i);
@@ -14330,15 +14333,58 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	struct gl2_pt_hib_begin_req *breq = (struct gl2_pt_hib_begin_req *)pfn_va(env, req_pfn);
 	memset(breq, 0, sizeof(*breq));
 	breq->snap_page_count = 2U;
-	breq->snap_pages[0] = pfn_pa(snap0_pfn);
+	breq->snap_pages[0] = pfn_pa(l3); /* PT frame -> must reject! */
 	breq->snap_pages[1] = pfn_pa(snap1_pfn);
 	uint64_t snap_bytes = 0;
 	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_ERR_ACCES);
+	breq->snap_pages[0] = pfn_pa(kexec_pfn); /* KERNEL_EXEC frame -> must reject! */
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_ERR_ACCES);
+
+	/* Valid ORDINARY snap_pages[]: verify they are pinned against RETYPE while active */
+	breq->snap_pages[0] = pfn_pa(snap0_pfn);
+	breq->snap_pages[1] = pfn_pa(snap1_pfn);
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
 				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_OK);
 	assert(snap_bytes > 0ULL && snap_bytes <= 2ULL * GL2_PT_PAGE_SIZE);
+	memset(pfn_va(env, 255), 0, GL2_PT_PAGE_SIZE);
+	/* Retype of snap_pages[0] must fail with -EBUSY because snapshot holds +1 ref */
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(snap0_pfn), GL2_PT_FRAME_PT, 3, 0) ==
+	       GL2_PT_ERR_BUSY);
+	assert(env->pt.hib.in_progress == 1U);
+	/* Any successful RETYPE on another frame before HASH completes aborts in_progress */
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(255), GL2_PT_FRAME_PT, 3, 0) ==
+	       GL2_PT_OK);
+	assert(env->pt.hib.in_progress == 0U);
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(255), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_OK);
+
+	/* Restart HIBERNATE_BEGIN and verify forged tracked PT data_pa is rejected in HASH */
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_OK);
+	{
+		struct gl2_pt_hib_hash_entry *fdesc =
+			(struct gl2_pt_hib_hash_entry *)pfn_va(env, desc_pfn);
+		memset(pfn_va(env, 255), 0x41, GL2_PT_PAGE_SIZE);
+		fdesc[0].orig_pa = pfn_pa(l0);
+		fdesc[0].data_pa = pfn_pa(255); /* Forged PT image != live l0 */
+		uint64_t th = 0;
+		assert(gl2_pt_hib_hash(&env->pt, 0, pfn_pa(desc_pfn), 1ULL, &th) ==
+		       GL2_PT_ERR_ACCES);
+		assert(env->pt.hib.in_progress == 0U);
+	}
+
+	/* Restart HIBERNATE_BEGIN and verify temporary RO kernel L3 fixmap copy slot is allowed */
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(fix_l3), 80,
+				  mk_l3_pte(pfn_pa(kexec_pfn), PTE_SLOT11_KRO), 3) == GL2_PT_OK);
+	assert(gl2_pt_write_entry(&env->pt, 0, pfn_pa(fix_l3), 80, 0ULL, 3) == GL2_PT_OK);
+	assert(env->pt.hib.in_progress == 1U && env->pt.hib.fixmap_slot_active == 0U);
 
 	/* Step 2: HIBERNATE_HASH all saved Boot A pages in ascending PA order */
-	uint64_t saved_pfns[] = { l0, l1, l2, l3, kexec_pfn, data0_pfn, data1_pfn, snap0_pfn, snap1_pfn };
+	uint64_t saved_pfns[] = { l0, l1, l2, l3, fix_l3, kexec_pfn, data0_pfn, data1_pfn, snap0_pfn, snap1_pfn };
 	size_t n_saved = sizeof(saved_pfns) / sizeof(saved_pfns[0]);
 	struct gl2_pt_hib_hash_entry *hdesc = (struct gl2_pt_hib_hash_entry *)pfn_va(env, desc_pfn);
 	for (size_t i = 0; i < n_saved; i++) {
@@ -14349,11 +14395,13 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	assert(gl2_pt_hib_hash(&env->pt, 0, pfn_pa(desc_pfn), n_saved, &total_hashed) == GL2_PT_OK);
 	assert(total_hashed == n_saved);
 
-	/* Step 3: HIBERNATE_FINALIZE */
+	/* Step 3: HIBERNATE_FINALIZE rejects non-ORDINARY hdr_pa and builds header privately */
 	uint8_t hib_key[32], wrong_key[32], nonce[16];
 	memset(hib_key, 0x3C, sizeof(hib_key));
 	memset(wrong_key, 0xC3, sizeof(wrong_key));
 	memset(nonce, 0x77, sizeof(nonce));
+	assert(gl2_pt_hib_finalize(&env->pt, 0, pfn_pa(l3), 0ULL, hib_key, nonce) ==
+	       GL2_PT_ERR_ACCES);
 	struct gl2_pt_hib_header *hdr = (struct gl2_pt_hib_header *)pfn_va(env, hdr_pfn);
 	memset(hdr, 0, sizeof(*hdr));
 	hdr->target_ttbr1 = pfn_pa(l0);
@@ -14361,6 +14409,8 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	hdr->reserved_ttbr0 = pfn_pa(250);
 	hdr->boot_layout = 0x123456789ABCDEF0ULL;
 	assert(gl2_pt_hib_finalize(&env->pt, 0, pfn_pa(hdr_pfn), 0ULL, hib_key, nonce) == GL2_PT_OK);
+	assert(gl2_fr_ref_cnt(env->frames[snap0_pfn]) == 0ULL);
+	assert(gl2_fr_ref_cnt(env->frames[snap1_pfn]) == 0ULL);
 
 	/* Simulate Boot B: relocate data0, snap0, l3 into PBE copy pages and corrupt live destinations */
 	memcpy(pfn_va(env, copy_l3_pfn), pfn_va(env, l3), GL2_PT_PAGE_SIZE);
@@ -14378,7 +14428,7 @@ static void test_gl2_hibernate_authenticated_restore(void)
 
 	/* Build sorted contiguous range list covering saved_pfns[] */
 	struct gl2_pt_hib_range *rgs = (struct gl2_pt_hib_range *)pfn_va(env, rng_pg_pfn);
-	rgs[0] = (struct gl2_pt_hib_range){ pfn_pa(l0), 4ULL };        /* 100..103 */
+	rgs[0] = (struct gl2_pt_hib_range){ pfn_pa(l0), 5ULL };        /* 100..104 */
 	rgs[1] = (struct gl2_pt_hib_range){ pfn_pa(kexec_pfn), 3ULL }; /* 200..202 */
 	rgs[2] = (struct gl2_pt_hib_range){ pfn_pa(snap0_pfn), 2ULL }; /* 210..211 */
 	pfn_va(env, rng_list_pfn)[0] = pfn_pa(rng_pg_pfn);
@@ -14413,11 +14463,20 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	env->pt.dma.mon_mmio_next_slot = 10U;
 	env->pt.dma.nvmmu[0].status_mon_va_off = 0x8000U;
 
-	/* Negative 1: Secondary CPU 1 still ARMED -> -EBUSY, destination untouched */
+	/* Negative 1a: Secondary CPU 1 still ARMED -> -EBUSY, destination untouched */
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
 				  ext_out, sizeof(ext_out), &ext_out_len) ==
 	       GL2_PT_ERR_BUSY);
 	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEE);
+
+	/* Negative 1b: Secondary CPU 1 in PARKED_SLEEP (PREPARE_SLEEP) without HIBERNATE_PARK -> -EBUSY! */
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, 0ULL) == GL2_PT_OK);
+	assert(env->pt.cpus[1].cpu_state == GL2_PT_CPU_PARKED_SLEEP);
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  ext_out, sizeof(ext_out), &ext_out_len) ==
+	       GL2_PT_ERR_BUSY);
+	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEE);
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, GL2_PT_SLEEP_F_ABORT) == GL2_PT_OK);
 
 	/* Verify mon_hib_ttbr1 prepared at ADOPT and HIBERNATE_PARK rejects CPU 0 / bad flags */
 	assert(env->pt.hib.mon_hib_ttbr1_ready == 1U);

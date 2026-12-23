@@ -61,7 +61,8 @@ static const uint32_t ftpm_sha256_k[64] = {
 	0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
 };
 
-static inline void ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
+static __attribute__((noinline)) void
+ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
 {
 	uint32_t w[64];
 	int i;
