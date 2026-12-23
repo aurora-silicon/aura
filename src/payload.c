@@ -949,6 +949,15 @@ int payload_run(void)
         printf("ERROR: Kernel found but no devicetree for %s available.\n", expect_compatible);
     } else if (!kernel && fdt) {
         printf("ERROR: Devicetree found but no kernel.\n");
+#ifdef ESP_STAGE2
+        const char esp_prefix[] = "chosen.aurora,efi-system-partition=";
+        for (size_t i = 0; i < chosen_cnt; i++) {
+            if (!strncmp(chosen[i], esp_prefix, sizeof(esp_prefix) - 1)) {
+                boot_storage_log_payload_rejection(chosen[i] + sizeof(esp_prefix) - 1);
+                break;
+            }
+        }
+#endif
     }
 #endif
 
