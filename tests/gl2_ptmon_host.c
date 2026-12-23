@@ -14946,6 +14946,8 @@ struct sep_test_mmio {
 	uint32_t dart_cfg20c;
 	uint32_t other_tcr;
 	uint32_t other_ttbr;
+	uint32_t a2i_ctrl;
+	uint32_t i2a_ctrl;
 };
 
 static uint32_t sep_test_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
@@ -14953,6 +14955,10 @@ static uint32_t sep_test_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 	struct sep_test_mmio *m = opaque;
 
 	(void)mmio_va;
+	if (pa == m->mbox_pa + 0x110ULL)
+		return m->a2i_ctrl;
+	if (pa == m->mbox_pa + 0x114ULL)
+		return m->i2a_ctrl;
 	if (pa >= m->dart_pa && pa - m->dart_pa < 0x4000ULL) {
 		uint64_t off = pa - m->dart_pa;
 		if (off == 0x08ULL) return 0x0202U;
@@ -14978,6 +14984,14 @@ static void sep_test_write32(uint64_t mmio_va, uint64_t pa, uint32_t val, void *
 	struct sep_test_mmio *m = opaque;
 
 	(void)mmio_va;
+	if (pa == m->mbox_pa + 0x110ULL) {
+		m->a2i_ctrl = val;
+		return;
+	}
+	if (pa == m->mbox_pa + 0x114ULL) {
+		m->i2a_ctrl = val;
+		return;
+	}
 	if (pa >= m->dart_pa && pa - m->dart_pa < 0x4000ULL) {
 		uint64_t off = pa - m->dart_pa;
 		if (off == 0x20CULL) m->dart_cfg20c = val;
@@ -15265,6 +15279,19 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + GL2_PT_PAGE_SIZE + 0x800ULL, 0ULL, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+
+	/* Mediated A2I_CONTROL (+0x110) and I2A_CONTROL (+0x114) bit-0 toggle only */
+	smmio.i2a_ctrl = 0x00020001U;
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 2ULL, 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 0ULL, 1ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 0ULL, 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_OK);
+	assert(smmio.i2a_ctrl == 0x00020000U);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 1ULL, 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_OK);
+	assert(smmio.i2a_ctrl == 0x00020001U);
 
 	/* EP_CONTROL (ep=0x00): OOL_IN_ADDR (ty=2) and OOL_IN_SIZE (ty=4) for param=0x12 (EP_SKS) denied */
 	uint64_t ctrl_in_addr_sks = (0x02ULL << 16) | (0x12ULL << 24);
