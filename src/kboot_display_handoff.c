@@ -77,9 +77,9 @@
  *
  * T6034 (M3 Max with the 30-core GPU, every board: J514M, J516M): the T6031 handoff with every
  * address, DVA window and segment from the ADT, no board list, armed by chosen.aurora,t6034-dcp=1
- * (a dt_set_m3_defaults() default) and published with marker apple,t6034-handoff on
- * apple,t6034-dcp / apple,t6034-display-subsystem nodes. The 14.7 row pins the DCP image measured
- * on a J514M; 27.2 has no measured image yet, so there it is a dry run with dart-dcp unlocked.
+ * (a dt_set_m3_defaults() default). On 27.2 the image is the T6031's, and so are the marker and the
+ * device tree nodes. The 14.7 row pins the DCP image measured on a J514M and publishes with marker
+ * apple,t6034-handoff on apple,t6034-dcp / apple,t6034-display-subsystem nodes.
  *
  * T6041 display block of the M4 Pro (chip T6040) and of the M4 Max (chip T6041, the same block at
  * the same addresses), with the desktop 26.6.2 DCP firmware: the T6031 handoff with T6041 values.
@@ -450,10 +450,9 @@ static const struct dcp_soc dcp_soc_t6031 = {
  * from the ADT, both DARTs' DVA windows from their ADT vm-base/vm-size, the segments from the
  * iop-dcp-nub and the display power state from /arm-io/dcp's clock-gates. A board is admitted by
  * its ADT's DCP image: on 14.7 it must be the image measured on a J514M (F493F03E-..., the J516C
- * image). No T6034 27.2 image has been measured yet, so 27.2 has no row: there the handoff is a
- * dry run that leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses
- * the image could not undo it), until a measured 27.2 uuid is pinned. Armed by
- * chosen.aurora,t6034-dcp=1
+ * image). 27.2 has its own profile, dcp_soc_t6034_27. An image no row names gets a dry run that
+ * leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses the image could
+ * not undo it). Armed by chosen.aurora,t6034-dcp=1
  * (dt_set_m3_defaults() sets it unless a config line set it); marker apple,t6034-handoff, and
  * the kernel device tree must use apple,t6034-dcp and apple,t6034-display-subsystem.
  */
@@ -477,6 +476,35 @@ static const struct dcp_soc dcp_soc_t6034 = {
     .fws = dcp_fws_t6034,
     .nfws = ARRAY_SIZE(dcp_fws_t6034),
     .ext = true, /* dcpext0/1, opt-in by aurora,t6034-dcpext / -dispext */
+};
+
+/*
+ * T6034 on 27.2 (26B123). Its image is the T6031's: the 26B123 build manifest gives J514M and
+ * J516M the same t603xdcp file, digest for digest, as J514C and J516C, and the device trees in
+ * that build describe dcp, dart-dcp, disp0 and dart-disp0 with the same bytes. So the kernel
+ * drives it as it drives a T6031's: the T6034 device trees describe the block with the T6031
+ * nodes, and the marker is the T6031's. Addresses still come from the ADT, as above. The switch
+ * stays aurora,t6034-dcp. No external displays.
+ */
+static const struct dcp_fw dcp_fws_t6034_27[] = {
+    {.os_fw = V27_2, .os_fw_name = "27.2", .uuid = "0C885956-0484-36CA-97D6-0255FA2D4F9E"},
+};
+
+static const struct dcp_soc dcp_soc_t6034_27 = {
+    .name = "T6034",
+    .chip = T6034,
+    .compat = "apple,t6034",
+    .boards_desc = "T6034",
+    .dcp_compat = "apple,t6031-dcp",
+    .disp_compat = "apple,t6031-display-subsystem",
+    .marker = "apple,t6031-handoff",
+    .optin = "aurora,t6034-dcp",
+    .oslog_always = true,
+    .adt_psreg = true,
+    .chip_gate = true,
+    .log_streams = true,
+    .fws = dcp_fws_t6034_27,
+    .nfws = ARRAY_SIZE(dcp_fws_t6034_27),
 };
 
 /*
@@ -7161,6 +7189,8 @@ int dt_set_display_handoff(void *dt)
 
     if (dcp6.soc->chip == T8122 && dcp25_selected(dt))
         dcp6.soc = &dcp_soc_j613_25g83;
+    if (dcp6.soc == &dcp_soc_t6034 && firmware_os_components() == V27_2)
+        dcp6.soc = &dcp_soc_t6034_27;
 
     if (dcp6.soc->t6050) {
         if (chip_id != T6050)
