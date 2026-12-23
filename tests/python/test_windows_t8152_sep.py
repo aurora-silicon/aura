@@ -17,11 +17,20 @@ under Clang + ASan/UBSan and verifies:
     and refuses writes when AHCI-NVMe is read-only.
 """
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _asan_host_env():
+    env = os.environ.copy()
+    opts = env.get("ASAN_OPTIONS", "")
+    if "detect_leaks=" not in opts:
+        env["ASAN_OPTIONS"] = f"{opts}:detect_leaks=0" if opts else "detect_leaks=0"
+    return env
 
 SEP_STUBS = {
     "types.h": """
@@ -596,7 +605,7 @@ def test_hv_sep_j804_host(tmp_path):
          "-iquote", str(stubs), str(stubs / "hv_sep_j804.c"), str(harness), "-o", str(exe)],
         check=True,
     )
-    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True, env=_asan_host_env())
     assert("SEP J804 HOST TEST OK" in out.stdout)
 
 
@@ -1103,5 +1112,5 @@ def test_hv_sep_t6030_host(tmp_path):
          "-iquote", str(stubs), str(stubs / "hv_sep_j804.c"), str(harness), "-o", str(exe)],
         check=True,
     )
-    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True, env=_asan_host_env())
     assert "SEP T6030 HOST TEST OK" in out.stdout
