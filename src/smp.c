@@ -885,10 +885,50 @@ void smp_secondary_prep_el3(void)
 }
 
 /*
- * A single-die pmgr1,t6031 describes physical banks in "clusters": first bit
- * in the high half, number of cores in the low half. Fused cores leave holes,
- * so use the bank and core from reg, never CPU order.
+ * A pmgr1,t6031 describes physical banks in "clusters": first bit in the high
+ * half, number of cores in the low half. Every die has its own start registers
+ * with the same banks. Fused cores leave holes, so use the bank and core from
+ * reg, never CPU order.
  */
+static bool smp_decode_cpu_banks(int pmgr, int cpus, u32 dies)
+{
+    u32 count, len;
+    const u32 *clusters = adt_getprop(adt, pmgr, "clusters", &len);
+    if (!clusters || !len || len % sizeof(*clusters))
+        return false;
+    u32 banks = len / sizeof(*clusters);
+    if (banks > FIELD_GET(CPU_REG_CLUSTER, CPU_REG_CLUSTER) + 1)
+        return false;
+    /* Whether a multi-die count covers one die or all of them is not known */
+    if (dies == 1 && (ADT_GETPROP(adt, cpus, "cpu-cluster-count", &count) < 0 || count != banks))
+        return false;
+
+    u32 next = 0;
+    for (u32 i = 0; i < banks; i++) {
+        u32 first = clusters[i] >> 16, cores = clusters[i] & 0xffff;
+        if (first != next || !cores || cores > 32 - next)
+            return false;
+        next += cores;
+    }
+
+    u32 used[FIELD_GET(CPU_REG_DIE, CPU_REG_DIE) + 1] = {0};
+    for (int i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (cpu->cluster >= banks)
+            return false;
+        u32 bank = clusters[cpu->cluster];
+        if (cpu->core >= (bank & 0xffff))
+            return false;
+        cpu->start_mask = BIT((bank >> 16) + cpu->core);
+        if (used[cpu->die] & cpu->start_mask)
+            return false;
+        used[cpu->die] |= cpu->start_mask;
+    }
+    return true;
+}
+
 static bool smp_init_cpu_start_bits(int arm_io, int pmgr, int cpus)
 {
     /* The controller selects the layout even if the parent binding is absent. */
@@ -924,42 +964,16 @@ static bool smp_init_cpu_start_bits(int arm_io, int pmgr, int cpus)
             count > FIELD_GET(CPU_REG_DIE, CPU_REG_DIE) + 1 || dies != MASK(count))
             return false;
     }
-    if (dies != 1)
-        return true;
-
     /* A fallback compatible cannot establish the layout. The old stride aliases P cores. */
-    if (!banked)
+    if (banked && smp_decode_cpu_banks(pmgr, cpus, dies))
+        return true;
+    if (dies == 1)
         return false;
 
-    u32 banks, len;
-    const u32 *clusters = adt_getprop(adt, pmgr, "clusters", &len);
-    if (!clusters || ADT_GETPROP(adt, cpus, "cpu-cluster-count", &banks) < 0 || !banks ||
-        banks > FIELD_GET(CPU_REG_CLUSTER, CPU_REG_CLUSTER) + 1 || len != banks * sizeof(*clusters))
-        return false;
-
-    u32 next = 0;
-    for (u32 i = 0; i < banks; i++) {
-        u32 first = clusters[i] >> 16, count = clusters[i] & 0xffff;
-        if (first != next || !count || count > 32 - next)
-            return false;
-        next += count;
-    }
-
-    u32 used = 0;
-    for (int i = 0; i < MAX_CPUS; i++) {
-        struct cpu_info *cpu = &cpu_info[i];
-        if (!cpu->valid)
-            continue;
-        if (cpu->cluster >= banks)
-            return false;
-        u32 bank = clusters[cpu->cluster];
-        if (cpu->core >= (bank & 0xffff))
-            return false;
-        cpu->start_mask = BIT((bank >> 16) + cpu->core);
-        if (used & cpu->start_mask)
-            return false;
-        used |= cpu->start_mask;
-    }
+    /* Better some cores with the wrong bit, as before, than only the boot core */
+    printf("SMP: the PMGR clusters do not describe the banks of each die, using the old packing\n");
+    for (int i = 0; i < MAX_CPUS; i++)
+        cpu_info[i].start_mask = 0;
     return true;
 }
 
