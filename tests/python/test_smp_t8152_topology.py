@@ -121,7 +121,7 @@ int main(int argc, char **argv)
         return 0;
     }
     smp_start_t8152();
-    assert(started == smp_started_mask && !smp_start_fail_mask);
+    assert(wfe_mode && started == smp_started_mask && !smp_start_fail_mask);
     printf("started %lx\n", started | BIT(boot_cpu_idx));
     return 0;
 }
