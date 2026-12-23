@@ -104,7 +104,18 @@ static int smp_alloc_stacks(void)
 }
 #else
 u8 secondary_stacks[SECONDARY_STACKS][SECONDARY_STACK_SIZE] ALIGNED(0x4000);
+#if defined(ESP_STAGE2) && defined(TPM_GUEST)
+/*
+ * The EL3 path already caps CPU indices at MAX_EL3_CPUS. Its EL1 stacks use
+ * the first slots (assigned in CPU ID order). Use the last slots for EL3.
+ * Without EL3 all SECONDARY_STACKS remain available, including on sparse IDs.
+ */
+_Static_assert(SECONDARY_STACKS >= 2 * MAX_EL3_CPUS, "EL1 and EL3 stacks must be disjoint");
+static u8 (*const secondary_stacks_el3)[SECONDARY_STACK_SIZE] =
+    &secondary_stacks[SECONDARY_STACKS - MAX_EL3_CPUS];
+#else
 u8 secondary_stacks_el3[MAX_EL3_CPUS][SECONDARY_STACK_SIZE] ALIGNED(0x4000);
+#endif
 
 static int smp_alloc_stacks(void)
 {
@@ -195,6 +206,17 @@ static u8 *cpu_stack(int index)
 }
 
 /* In cpu-id order, so T8152's slots are its cpu-ids, as its cpu_reset assumes (start.S). */
+#if defined(ESP_STAGE2) && defined(TPM_GUEST)
+static bool smp_stack_layout_valid(void)
+{
+    if (has_el3())
+        for (int i = MAX_EL3_CPUS; i < MAX_CPUS; i++)
+            if (cpu_nodes[i])
+                return false;
+    return true;
+}
+#endif
+
 static void smp_assign_stacks(void)
 {
     int slot = 0;
@@ -1216,6 +1238,12 @@ static int smp_init_t8152(void)
     int boot_cpu = t8152_cpu_index(mrs(MPIDR_EL1));
     if (present != 0xfff || boot_cpu < 0)
         return -1;
+#if defined(ESP_STAGE2) && defined(TPM_GUEST)
+    if (!smp_stack_layout_valid()) {
+        printf("SMP: unsupported EL3 CPU index\n");
+        return -1;
+    }
+#endif
     smp_assign_stacks();
 
     boot_cpu_idx = boot_cpu;
@@ -1338,6 +1366,12 @@ int smp_init(void)
 
         cpu_nodes[cpu_id] = node;
     }
+#if defined(ESP_STAGE2) && defined(TPM_GUEST)
+    if (!smp_stack_layout_valid()) {
+        printf("SMP: unsupported EL3 CPU index\n");
+        return -1;
+    }
+#endif
     smp_assign_stacks();
 
     int running_cpu = -1;
