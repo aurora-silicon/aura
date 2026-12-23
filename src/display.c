@@ -641,13 +641,27 @@ int display_parse_mode(const char *config, dcp_timing_mode_t *mode, struct displ
     }
 
     if (s_fps) {
-        mode->fps = atol(s_fps + 1) << 16;
-
-        const char *s_fps_frac = strchr(s_fps + 1, '.');
-        if (s_fps_frac) {
-            // Assumes two decimals...
-            mode->fps += (atol(s_fps_frac + 1) << 16) / 100;
+        const char *p = s_fps + 1;
+        u32 hz = 0;
+        while (*p >= '0' && *p <= '9') {
+            hz = hz * 10 + (*p++ - '0');
+            if (hz > 0xffff) {
+                mode->valid = false;
+                return 0;
+            }
         }
+
+        /* Convert decimal digits from right to left in 16.16. Each step prepends
+         * one digit to a fraction below one, regardless of the input precision. */
+        u32 fraction = 0;
+        if (*p == '.') {
+            const char *start = ++p;
+            while (*p >= '0' && *p <= '9')
+                p++;
+            while (p > start)
+                fraction = (((*--p - '0') << 16) + fraction) / 10;
+        }
+        mode->fps = (hz << 16) + fraction;
     }
 
     const char *option = config;
