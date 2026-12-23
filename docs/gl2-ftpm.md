@@ -21,16 +21,18 @@ OS sees data submitted for sealing and any successful unseal response. A
 PCR policy cannot detect a compromise that leaves its measurements
 unchanged.
 
-Four in-RAM persistent handle slots (`0x81000000..0x81000003`) are
-supported via `TPM2_EvictControl` (`TPM2_RH_OWNER`) and are encrypted and
-authenticated inside the GL2 hibernation extension payload across
-GL2-mediated S4 hibernation (`GL2_PT_OP_HIBERNATE_BEGIN` / `RESTORE`). A
-cold reboot without S4 hibernation starts with empty persistent handle
-slots while retaining the same `full`-mode UID1-derived `sk`, so private
-object blobs created under the deterministic storage primary can be
-reloaded by userspace across cold boots in `full` mode. NV indices, import
-and export are not exposed, and there is no hardware rollback counter yet:
-an older valid hibernation image can restore an earlier in-RAM TPM state.
+Four persistent handle slots (`0x81000000..0x81000003`) are supported via
+`TPM2_EvictControl` (`TPM2_RH_OWNER`). Across GL2-mediated S4 hibernation
+(`GL2_PT_OP_HIBERNATE_BEGIN` / `RESTORE`) they are encrypted and
+authenticated inside the GL2 hibernation extension payload (while volatile
+TPM sessions are scrubbed on restore because resuming boots carry fresh PCR
+measurements). Across cold boots in `full` mode with locked UID1,
+`GL2_FTPM_OP_EXPORT_NV` exports an encrypted, HMAC-authenticated
+`aurora/gl2-ftpm-nv.bin` snapshot bound to the monotonic `nv_seq` counter,
+the Stage 2 SEP xART revision floor, and the OS identity UUID; Stage 2
+verifies and reloads the four persistent slots before OS handoff, and both
+`nv_seq_floor` and `sep_rev_floor` are enforced across S4 hibernation
+restore. Arbitrary TPM NV indices and object import remain unexposed.
 
 ## Supported templates and test
 
@@ -45,10 +47,17 @@ ECDH_KeyGen and ECDH_ZGen. A KEYEDHASH child supports either sealed data
 with SHA-256).
 
 Objects accept a 0 to 32-byte userAuth (rotatable via ObjectChangeAuth)
-and an optional 32-byte authPolicy. Authorization accepts password
+and an optional 32-byte authPolicy. The GL2 fTPM has no persistent
+dictionary-attack lockout counter, so objects with `noDA` clear are
+accepted for TSS compatibility without rate-limiting failed password
+attempts; callers relying on `userAuth` must use high-entropy secrets
+rather than short PINs. Authorization accepts password
 sessions, unsalted unbound SHA-256 HMAC sessions (TPM2_SE_HMAC), and
 policy sessions combining PolicyPCR, PolicyAuthValue, PolicyPassword,
-PolicyCommandCode and PolicyOR (2 to 8 branches). Certify signs a
+PolicyCommandCode and PolicyOR (2 to 8 branches); policy-authorized
+`ObjectChangeAuth` and `Certify` (on the certified `objectHandle`) require
+`PolicyCommandCode` in the evaluated policy session, and `Certify` refuses
+reusing the same policy session on both handles. Certify signs a
 TPM2_ST_ATTEST_CERTIFY structure over any loaded SSO object under either
 the resident AK (0x80000000) or a loaded signing key; VerifySignature,
 Hash, HMAC and GetTestResult are also supported. The four transient

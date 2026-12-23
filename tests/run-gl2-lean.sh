@@ -41,5 +41,5 @@ else
 fi
 src=../../src
 "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -DGL2_PT_HOST -I"$tmp" -I"$src" \
-    compare.c "$src/gl2_pt_dma.c" "$src/gl2_pt_insn_scan.c" -o "$tmp/compare"
+    compare.c "$src/gl2_pt_dma.c" "$src/gl2_pt_hib.c" "$src/gl2_pt_insn_scan.c" -o "$tmp/compare"
 "$tmp/compare" < "$tmp/vectors"

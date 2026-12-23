@@ -224,7 +224,7 @@ ftpm_sha256_final(struct ftpm_sha256_ctx *ctx, uint8_t out[32])
 		ftpm_put_be32(out + 4 * i, ctx->h[i]);
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(17) __attribute__((unused)) void
 ftpm_sha256_once(const void *data, size_t len, uint8_t out[32])
 {
 	struct ftpm_sha256_ctx ctx;

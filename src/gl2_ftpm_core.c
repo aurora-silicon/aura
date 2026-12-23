@@ -1585,6 +1585,40 @@ int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0)
 	return ftpm_dispatch_common(base, op, arg0, 0ULL, false, NULL, NULL);
 }
 
+#if defined(GL2_PTMON_BLOB) || defined(GL2_FTPM_HOST_TEST)
+/*
+ * Encrypt/decrypt persistent & volatile TPM SSO state (objects, persistent
+ * handles, context_seq) into the HMAC-authenticated hibernation snapshot using
+ * st->hib_key + a fresh 16-byte DRBG IV in GL2 private scratch. Volatile
+ * sessions[] are scrubbed on restore because resuming boots have fresh PCRs.
+ */
+#define FTPM_HIB_RAW_OFF offsetof(struct gl2_ftpm_state, objects)
+#define FTPM_HIB_RAW_LEN \
+	(offsetof(struct gl2_ftpm_state, hw_root_flags) - FTPM_HIB_RAW_OFF)
+#define FTPM_HIB_EXT_LEN (16U + (uint32_t)FTPM_HIB_RAW_LEN)
+_Static_assert(FTPM_HIB_EXT_LEN <= GL2_FTPM_MAX_TPM_BUF,
+	       "fTPM hibernation blob must fit private scratch buffer");
+
+static __attribute__((noinline, unused)) void
+ftpm_hib_state_crypt(struct gl2_ftpm_state *st, bool restore)
+{
+	uint8_t label[24] = { 'G', 'L', '2', 'H', 'F', 'T', 'P', 'M' };
+	uint8_t key[32];
+	uint8_t *ext = st->scratch_resp;
+	uint8_t *state = (uint8_t *)st + FTPM_HIB_RAW_OFF;
+
+	if (!restore)
+		ftpm_drbg_bytes(st, ext, 16);
+	ftpm_memcpy(label + 8, ext, 16);
+	ftpm_hmac_sha256(st->hib_key, label, sizeof(label), key);
+	ftpm_xor_stream(key, restore ? (ext + 16) : state,
+			restore ? state : (ext + 16), (uint32_t)FTPM_HIB_RAW_LEN);
+	if (restore)
+		ftpm_zero(st->sessions, sizeof(st->sessions));
+	ftpm_zero(key, sizeof(key));
+}
+#endif
+
 #ifdef GL2_PTMON_BLOB
 struct gl2_dispatch_ret {
 	int64_t rc;
@@ -1672,35 +1706,6 @@ static GL2_VCAVE(7) void ftpm_arm_gxf_hw(void *opaque)
 static int ftpm_scan_exec_page(uint64_t pa, const void *page_va, void *opaque)
 {
 	return gl2_pt_scan_exec_page(pa, page_va, opaque);
-}
-
-/*
- * Encrypt/decrypt persistent & volatile TPM SSO state (objects, sessions,
- * persistent handles, context_seq) into the HMAC-authenticated hibernation
- * snapshot using st->hib_key + a fresh 16-byte DRBG IV in GL2 private scratch.
- */
-#define FTPM_HIB_RAW_OFF offsetof(struct gl2_ftpm_state, objects)
-#define FTPM_HIB_RAW_LEN \
-	(offsetof(struct gl2_ftpm_state, hw_root_flags) - FTPM_HIB_RAW_OFF)
-#define FTPM_HIB_EXT_LEN (16U + (uint32_t)FTPM_HIB_RAW_LEN)
-_Static_assert(FTPM_HIB_EXT_LEN <= GL2_FTPM_MAX_TPM_BUF,
-	       "fTPM hibernation blob must fit private scratch buffer");
-
-static __attribute__((noinline)) void
-ftpm_hib_state_crypt(struct gl2_ftpm_state *st, bool restore)
-{
-	uint8_t label[24] = { 'G', 'L', '2', 'H', 'F', 'T', 'P', 'M' };
-	uint8_t key[32];
-	uint8_t *ext = st->scratch_resp;
-	uint8_t *state = (uint8_t *)st + FTPM_HIB_RAW_OFF;
-
-	if (!restore)
-		ftpm_drbg_bytes(st, ext, 16);
-	ftpm_memcpy(label + 8, ext, 16);
-	ftpm_hmac_sha256(st->hib_key, label, sizeof(label), key);
-	ftpm_xor_stream(key, restore ? (ext + 16) : state,
-			restore ? state : (ext + 16), (uint32_t)FTPM_HIB_RAW_LEN);
-	ftpm_zero(key, sizeof(key));
 }
 
 static int64_t gl2_pt_dispatch_set_layout(struct gl2_ftpm_state *st,

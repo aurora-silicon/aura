@@ -808,14 +808,14 @@ def parseSyms (lines : List String) : List (String × Nat × Nat) :=
       | _, _ => none
     | _ => none
 
-/-- Address ranges of code symbols (`t`/`T`) in the same `llvm-nm` output. -/
-def codeRanges (lines : List String) : List (Nat × Nat) :=
+/-- Named address ranges of code symbols (`t`/`T`) in the same `llvm-nm` output. -/
+def codeRanges (lines : List String) : List (String × Nat × Nat) :=
   lines.filterMap fun line =>
     match (line.splitOn " ").filter (· ≠ "") with
-    | [addr, size, ty, _] =>
+    | [addr, size, ty, name] =>
       if ty == "t" || ty == "T" then
         match addr.toNat?, size.toNat? with
-        | some a, some z => some (a, z)
+        | some a, some z => some (name, a, z)
         | _, _ => none
       else none
     | _ => none
@@ -962,7 +962,7 @@ def checkLeaf (img : Image) : Except String Nat := do
 /-! ### SET_USER_PERM and SET_HCR -/
 
 def ptBase : Nat := ramBase
-def cpuOff (cpu : Nat) : Nat := 0x258 + cpu * 0x618
+def cpuOff (cpu : Nat) : Nat := 0x278 + cpu * 0x618
 
 /-- Monitor state fields (struct gl2_pt_state and gl2_pt_cpu_state offsets). -/
 structure PtCfg where
@@ -986,7 +986,7 @@ def PtCfg.fields (c : PtCfg) : Fields :=
   [(ptBase + 4, 4, c.active), (ptBase + 0x5c, 4, c.baseline), (ptBase + 0x78, 8, c.hostHcr),
    (ptBase + 0x90, 8, c.guestVbar), (ptBase + 0xc0, 4, c.mode),
    (ptBase + 0xf8, 8, Sprr.HCR.mustSet.toNat), (ptBase + 0x100, 8, Sprr.HCR.mustClear.toNat),
-   (ptBase + 0x180, 8, c.el1), (cb + 8, 8, c.activeS2), (cb + 0x2a, 1, c.cpuState),
+   (ptBase + 0x190, 8, c.el1), (cb + 8, 8, c.activeS2), (cb + 0x2a, 1, c.cpuState),
    (cb + 0x2b, 1, c.inGuest), (cb + 0x33, 1, c.gva), (cb + 0x38, 8, c.hostVbar)]
 
 def PtCfg.ptArg (c : PtCfg) : W := if c.null then 0 else toW ptBase
@@ -1177,7 +1177,7 @@ def ptByte (off : Nat) (mask val : Nat) : KBByte := ⟨offK (.reg (x 0)) off, ma
 
 def cpuStateAddr (off : Nat) : Sym :=
   offK (.app (.maddl true false (x 0) (x 0) (x 1) (x 2)) 0 (.reg (x 1)) (.const 1560) (.reg (x 0))
-    c0 0) (0x258 + off)
+    c0 0) (0x278 + off)
 
 /-- Contexts in which the guarded MSR must be unreachable. -/
 def guardNegations (extra : List (String × Ctx)) : List (String × Ctx) :=
@@ -1197,7 +1197,7 @@ def policyNegations : List (String × Ctx) :=
     (s!"x2 slot 9 = {v}", { regs := [⟨x 2, 0xf <<< 36, v <<< 36⟩] })) ++
   ((List.range 16).filter (· != 0)).map (fun e =>
     (s!"x2 slot 9 = 9, EL1 slot 9 = {e}",
-     { regs := [⟨x 2, 0xf <<< 36, 9 <<< 36⟩], bytes := [ptByte 0x184 0xf0 (e <<< 4)] }))
+     { regs := [⟨x 2, 0xf <<< 36, 9 <<< 36⟩], bytes := [ptByte 0x194 0xf0 (e <<< 4)] }))
 
 /-- Guest-policy negations for gl2_pt_set_hcr under any valid host baseline
     (host_hcr_el2.TGE == 1, VM == 0, and configured mustSet/mustClear masks):
@@ -1344,17 +1344,86 @@ def checkEntry (img : Image) : Except String (List Disj) := do
   let d4 ← runSpec img "abort return" (callC + 4) {} ar
   return d1 ++ d2 ++ d3 ++ d4
 
-/-- No sized code symbol outside the entry stubs writes the GL1 return registers:
-    the stubs' saved values are the only ones GEXIT can use. Assembly stubs in
-    `gl2_ftpm_entry.S` have size 0 in llvm-nm and are verified separately above. -/
-def checkGl1Writers (img : Image) (code : List (Nat × Nat)) : Except String Nat := do
+private def relBranchTarget (pc : Nat) : Insn → Option Int
+  | .b off | .bl off | .bcond _ off | .cbz _ _ _ off | .tbz _ _ _ off =>
+    some ((pc : Int) + off)
+  | _ => none
+
+private def checkGl1ReentryWindow (img : Image) (name : String) (lo hi k : Nat) :
+    Except String Unit := do
+  if k == lo || k + 3 ≥ hi then
+    throw s!"{name}: truncated GL1 re-entry window at {4 * k}"
+  let (rElr, rSpsr) ← match img.prog (toW (4 * (k - 1))),
+      img.prog (toW (4 * k)), img.prog (toW (4 * (k + 1))),
+      img.prog (toW (4 * (k + 2))), img.prog (toW (4 * (k + 3))) with
+    | some .isb, some (.msr r0 re), some (.msr r1 rs), some (.msr r2 .zr), some .isb =>
+      if r0 == elrGl1 && r1 == spsrGl1 && r2 == aspsrGl1 && re != .zr && rs != .zr then
+        pure (re, rs)
+      else
+        throw s!"{name}: malformed GL1 re-entry MSR triple at {4 * k}"
+    | _, _, _, _, _ =>
+      throw s!"{name}: GL1 write at {4 * k} outside ISB-bracketed ELR/SPSR/ASPSR sequence"
+  let _ := rElr
+  let mut defIdx : Option Nat := none
+  let mut cur := k - 1
+  while cur > lo && defIdx.isNone do
+    cur := cur - 1
+    match img.prog (toW (4 * cur)) with
+    | none => throw s!"{name}: undecoded instruction at {4 * cur}"
+    | some i =>
+      if isBranch i then
+        throw s!"{name}: branch at {4 * cur} before SPSR_GL1 constant load"
+      if (dsts i).contains rSpsr then
+        match i with
+        | .movWide _ .movz d 0x3c9 0 =>
+          if d == rSpsr then defIdx := some cur
+          else throw s!"{name}: unexpected SPSR_GL1 writer at {4 * cur}"
+        | _ => throw s!"{name}: SPSR_GL1 source at {4 * cur} is not movz #0x3c9"
+  let some j := defIdx
+    | throw s!"{name}: missing movz #0x3c9 load for SPSR_GL1 before {4 * k}"
+  for m in [lo : hi] do
+    match img.prog (toW (4 * m)) with
+    | some (.br _) | some (.blr _) =>
+      throw s!"{name}: indirect branch at {4 * m}"
+    | some i =>
+      if let some tgt := relBranchTarget (4 * m) i then
+        if (4 * j : Int) < tgt && tgt ≤ (4 * (k + 3) : Int) then
+          throw s!"{name}: branch at {4 * m} jumps into GL1 re-entry sequence"
+    | none => pure ()
+
+/-- No sized code symbol outside the entry stubs writes the GL1 return registers,
+    except the single ISB-bracketed normal-world EL2h (`SPSR_GL1 = 0x3c9`,
+    `ASPSR_GL1 = 0`) re-entry window in `gl2_pt_hib_restore` and `gl2_pt_hib_park`.
+    Assembly stubs in `gl2_ftpm_entry.S` have size 0 in llvm-nm and are verified
+    separately above. -/
+def checkGl1Writers (img : Image) (code : List (String × Nat × Nat)) : Except String Nat := do
   let mut n := 0
-  for (a, z) in code do
-    n := n + 1
-    for k in [a / 4 : (a + z + 3) / 4] do
+  for (name, a, z) in code do
+    let lo := a / 4
+    let hi := (a + z + 3) / 4
+    let allowReentry := name == "gl2_pt_hib_restore" || name == "gl2_pt_hib_park"
+    let mut windows := 0
+    for k in [lo : hi] do
       if let some (.msr r _) := img.prog (toW (4 * k)) then
         if [elrGl1, spsrGl1, aspsrGl1].contains r then
-          throw s!"GL1 return register written at {4 * k}, inside a C function"
+          if !allowReentry then
+            throw s!"GL1 return register written at {4 * k}, inside C function {name}"
+          if r == elrGl1 then
+            checkGl1ReentryWindow img name lo hi k
+            windows := windows + 1
+          else if r == spsrGl1 then
+            if k == lo || (match img.prog (toW (4 * (k - 1))) with
+                | some (.msr r0 _) => r0 != elrGl1 | _ => true) then
+              throw s!"{name}: standalone SPSR_GL1 write at {4 * k}"
+          else
+            if k < lo + 2 || (match img.prog (toW (4 * (k - 2))) with
+                | some (.msr r0 _) => r0 != elrGl1 | _ => true) then
+              throw s!"{name}: standalone ASPSR_GL1 write at {4 * k}"
+    if allowReentry then
+      if windows != 1 then
+        throw s!"{name}: expected 1 GL1 re-entry window, found {windows}"
+    else
+      n := n + 1
   if n == 0 then throw "no C monitor code symbols"
   return n
 
@@ -2030,7 +2099,7 @@ def verifyMonitor (image : ByteArray) (symbols : List String) : IO Unit := do
   let ds ← step "entry stubs" (checkEntry img)
   let nf ← step "GL1 writers" (checkGl1Writers img (codeRanges symbols))
   IO.println s!"Monitor: AT_EXEC all paths + {n1} runs; SET_USER_PERM {g1} negations + {n2} runs; SET_HCR {g2} negations + {n3} runs"
-  IO.println s!"Monitor: T0SZ {n4}, VTCR {n5}, leaf geometry {n6} runs; entry/return/abort stubs on all paths; {nf} C functions free of GL1 return-register writes"
+  IO.println s!"Monitor: T0SZ {n4}, VTCR {n5}, leaf geometry {n6} runs; entry/return/abort stubs on all paths; {nf} C functions free of GL1 return-register writes (+ 2 verified hibernation re-entry windows)"
   IO.println s!"Monitor: entry stub assumed {ds.length} non-stack stores do not alias the GL2 frame (0 in gate/AT_EXEC checks)"
 
 def main (args : List String) : IO Unit := do

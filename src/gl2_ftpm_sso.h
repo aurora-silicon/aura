@@ -185,7 +185,7 @@ static uint32_t ftpm_session_live_handle(const struct gl2_ftpm_state *st, uint32
 		TPM2_HMAC_BASE : TPM2_POLICY_BASE) + idx;
 }
 
-static int ftpm_reply_nosess(uint8_t *resp, uint32_t end)
+static GL2_VCAVE(1) int ftpm_reply_nosess(uint8_t *resp, uint32_t end)
 {
 	ftpm_put_be16(resp, TPM2_ST_NO_SESSIONS);
 	ftpm_put_be32(resp + 2, end);
@@ -239,6 +239,12 @@ static int ftpm_parse_pub(const uint8_t *pub, uint16_t len, int populated,
 
 	uint16_t type = ftpm_get_be16(pub);
 	uint32_t raw_attrs = ftpm_get_be32(pub + 4);
+	/*
+	 * Note: GL2 fTPM has no persistent dictionary-attack lockout counter,
+	 * so TPMA_OBJ_NO_DA is accepted for template compatibility without
+	 * rate-limiting failed password guesses; callers requiring brute-force
+	 * resistance must use high-entropy auth values or PCR/policy binding.
+	 */
 	uint32_t attrs = raw_attrs & ~TPMA_OBJ_NO_DA;
 	uint16_t ap_len = ftpm_get_be16(pub + 8);
 
@@ -512,7 +518,7 @@ ftpm_ticket_mac(const struct gl2_ftpm_state *st, const char *label, size_t label
 	ftpm_zero(proof, sizeof(proof));
 }
 
-static __attribute__((noinline)) uint32_t
+static GL2_VCAVE(16) uint32_t
 ftpm_put_2b(uint8_t *dst, const void *src, uint16_t len)
 {
 	ftpm_put_be16(dst, len);
@@ -545,7 +551,7 @@ ftpm_put_attest_hdr(const struct gl2_ftpm_state *st, uint8_t *t, uint16_t type,
 	return pos;
 }
 
-static __attribute__((noinline)) uint32_t
+static GL2_VCAVE(6) uint32_t
 ftpm_put_ecc_point(uint8_t *dst, const uint8_t x[32], const uint8_t y[32])
 {
 	ftpm_put_be16(dst, 68);
@@ -603,7 +609,8 @@ ftpm_verify_auth(struct gl2_ftpm_state *st,
 		 struct ftpm_auth_req *req,
 		 uint32_t cc,
 		 const uint8_t cphash[32],
-		 const struct gl2_ftpm_obj *obj)
+		 const struct gl2_ftpm_obj *obj,
+		 int require_cc)
 {
 	struct ftpm_pub_info info;
 	int user_with_auth = 1;
@@ -652,6 +659,8 @@ ftpm_verify_auth(struct gl2_ftpm_state *st,
 				return TPM2_RC_PCR_CHANGED;
 			if (!obj || info.policy_len != 32 ||
 			    !ftpm_ct_eq(s->digest, info.policy, 32))
+				return TPM2_RC_POLICY_FAIL;
+			if (require_cc && !s->cmd_code)
 				return TPM2_RC_POLICY_FAIL;
 			if (s->cmd_code && s->cmd_code != cc)
 				return TPM2_RC_POLICY_CC;
@@ -733,7 +742,8 @@ ftpm_auth_single(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	}
 	ftpm_compute_cphash(cc, hname, hname_len, name1, name1 ? 34 : 0,
 			    r->p, r->left, cphash);
-	return ftpm_verify_auth(st, ro, auth, cc, cphash, obj);
+	return ftpm_verify_auth(st, ro, auth, cc, cphash, obj,
+				cc == TPM2_CC_OBJECT_CHANGE_AUTH);
 }
 
 static __attribute__((noinline)) int
@@ -1343,9 +1353,14 @@ ftpm_tpm2_certify(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	ftpm_compute_cphash(TPM2_CC_CERTIFY, oname, 34, sname, 34,
 			    r.p, r.left, cphash);
 
-	if ((erc = ftpm_verify_auth(st, ro, &auth_obj, TPM2_CC_CERTIFY, cphash, obj)) ||
-	    (erc = ftpm_verify_auth(st, ro, &auth_sign, TPM2_CC_CERTIFY, cphash, signer)))
+	if ((erc = ftpm_verify_auth(st, ro, &auth_obj, TPM2_CC_CERTIFY, cphash, obj, 1)) ||
+	    (erc = ftpm_verify_auth(st, ro, &auth_sign, TPM2_CC_CERTIFY, cphash, signer, 0)))
 		goto err;
+	if (auth_obj.sess && auth_obj.sess == auth_sign.sess &&
+	    auth_obj.sess->type == FTPM_SESS_POLICY) {
+		erc = TPM2_RC_POLICY_FAIL;
+		goto err;
+	}
 
 	uint16_t qlen;
 	const uint8_t *qdata = ftpm_take_2b(&r, &qlen);

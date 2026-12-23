@@ -14277,6 +14277,13 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	memset(pfn_va(env, data0_pfn), 0xA5, GL2_PT_PAGE_SIZE);
 	memset(pfn_va(env, data1_pfn), 0x00, GL2_PT_PAGE_SIZE);
 
+	/* Exercise PREPARE_SLEEP + ABORT on CPU 0 so active_user_root_pa == 0 before DMA seeding */
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, 0ULL) == GL2_PT_OK);
+	assert(gl2_pt_prepare_sleep(&env->pt, 0, 0ULL) == GL2_PT_OK);
+	assert(gl2_pt_prepare_sleep(&env->pt, 0, GL2_PT_SLEEP_F_ABORT) == GL2_PT_OK);
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, GL2_PT_SLEEP_F_ABORT) == GL2_PT_OK);
+	assert(env->pt.cpus[0].active_user_root_pa == 0ULL);
+
 	/* Seed Boot A DMA state: USB DART + SART boot/driver pins + NVMMU status mapping */
 	env->pt.dma.mmio_count = 3U;
 	env->pt.dma.mmio[0].pa_base = 0x382f00000ULL;
@@ -14333,7 +14340,7 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(270), 0, 0ULL, 1U) ==
 	       GL2_PT_ERR_ACCES);
 
-	/* Step 1: HIBERNATE_BEGIN rejects non-ORDINARY frames in snap_pages[] */
+	/* Step 1: HIBERNATE_BEGIN rejects while secondary CPU 1 is ARMED, and rejects non-ORDINARY snap_pages[] */
 	uint8_t ext_in[64], ext_out[64];
 	for (size_t i = 0; i < sizeof(ext_in); i++)
 		ext_in[i] = (uint8_t)(0x5AU ^ i);
@@ -14341,9 +14348,20 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	struct gl2_pt_hib_begin_req *breq = (struct gl2_pt_hib_begin_req *)pfn_va(env, req_pfn);
 	memset(breq, 0, sizeof(*breq));
 	breq->snap_page_count = 2U;
+	uint64_t snap_bytes = 0;
+
+	/* Valid ORDINARY snap_pages[]: must reject with -EBUSY while secondary CPU 1 is ARMED */
+	breq->snap_pages[0] = pfn_pa(snap0_pfn);
+	breq->snap_pages[1] = pfn_pa(snap1_pfn);
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_ERR_BUSY);
+
+	/* Park secondary CPU 1 before HIBERNATE_BEGIN */
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, 0ULL) == GL2_PT_OK);
+	assert(env->pt.cpus[0].active_user_root_pa == 0ULL);
+
 	breq->snap_pages[0] = pfn_pa(l3); /* PT frame -> must reject! */
 	breq->snap_pages[1] = pfn_pa(snap1_pfn);
-	uint64_t snap_bytes = 0;
 	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
 				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_ERR_ACCES);
 	breq->snap_pages[0] = pfn_pa(kexec_pfn); /* KERNEL_EXEC frame -> must reject! */
@@ -14356,6 +14374,12 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
 				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_OK);
 	assert(snap_bytes > 0ULL && snap_bytes <= 2ULL * GL2_PT_PAGE_SIZE);
+	/* Waking secondary CPU 1 after HIBERNATE_BEGIN immediately aborts in_progress */
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, GL2_PT_SLEEP_F_ABORT) == GL2_PT_OK);
+	assert(env->pt.hib.in_progress == 0U);
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, 0ULL) == GL2_PT_OK);
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL,
+				ext_in, sizeof(ext_in), &snap_bytes) == GL2_PT_OK);
 	memset(pfn_va(env, 255), 0, GL2_PT_PAGE_SIZE);
 	/* Retype of snap_pages[0] must fail with -EBUSY because snapshot holds +1 ref */
 	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(snap0_pfn), GL2_PT_FRAME_PT, 3, 0) ==
@@ -14471,6 +14495,9 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	env->pt.dma.mon_mmio_next_slot = 10U;
 	env->pt.dma.nvmmu[0].status_mon_va_off = 0x8000U;
 
+	/* Simulate Boot B: secondary CPU 1 starts ARMED again on the resuming boot */
+	assert(gl2_pt_prepare_sleep(&env->pt, 1, GL2_PT_SLEEP_F_ABORT) == GL2_PT_OK);
+
 	/* Negative 1a: Secondary CPU 1 still ARMED -> -EBUSY, destination untouched */
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
 				  ext_out, sizeof(ext_out), &ext_out_len) ==
@@ -14566,7 +14593,9 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	assert(env->pt.dma.mmio[0].state & GL2_DMA_MMIO_S_MON_MAPPED);
 	assert(env->pt.dma.pd_mon_slot[0] == 0U);
 	assert(env->pt.dma.pd_mon_slot[1] != 0U);
-	assert(caller_ctx[0] == pfn_pa(250));
+	/* Untyped hdr->reserved_ttbr0 must never be restored when cpu0_user_root_pa == 0 */
+	assert(caller_ctx[0] == 0ULL);
+	assert((caller_ctx[1] & GL2_TCR_EPD0) != 0ULL);
 	assert(caller_ctx[2] == pfn_pa(l0));
 	assert(caller_ctx[5] == kexec_va);
 	assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xA5);
