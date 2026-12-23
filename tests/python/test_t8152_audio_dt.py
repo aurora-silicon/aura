@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""The T8152 DT path runs speaker safety, amp configuration, and speaker ID before fdt_pack().
+"""The T8152 DT path runs amp configuration and speaker ID before fdt_pack().
 
-Extracts the real dt_set_speaker_safety() and dt_prepare_t8152() from src/kboot.c
-and runs them against the in-tree libfdt covering:
-- both loader modes (with and without aurora,minimal-boot);
-- no CPMS background values in ADT /product/audio (stale node scrubbed, boot continues);
-- a complete CPMS profile in ADT /product/audio (node published with all fields);
-- a partial CPMS profile in ADT /product/audio (dt_prepare_t8152 fails closed);
-- amp configuration and speaker ID running before fdt_pack() while the tree still has room;
-- missing /chosen failing closed.
+Extracts the real dt_prepare_t8152() from src/kboot.c and runs it against the in-tree
+libfdt in both loader modes (with and without aurora,minimal-boot), checking that both
+steps run while the tree still has room.
 """
 from fdt_harness import PRELUDE, REPO, definition, run
 
@@ -20,67 +15,6 @@ static bool dt_ready;
 static char calls[512];
 static int amp_written;
 static int speaker_id_called;
-
-enum cpms_mode {
-    CPMS_NONE,
-    CPMS_COMPLETE,
-    CPMS_PARTIAL_MISSING_LONG,
-    CPMS_PARTIAL_MISSING_ACOUSTIC_ID,
-};
-static enum cpms_mode cpms_mode;
-
-static int adt_path_offset(const void *tree, const char *path)
-{
-    assert(tree == adt);
-    assert(!strcmp(path, "/product/audio"));
-    return 1;
-}
-
-static const void *adt_getprop(const void *tree, int node, const char *name, u32 *len)
-{
-    static const u32 acoustic_id = 48;
-    static const u32 word_val = 0x1234;
-    static const u64 long_val = 0x1122334455667788ULL;
-
-    assert(tree == adt && node == 1);
-    if (!strcmp(name, "acoustic-id")) {
-        if (cpms_mode == CPMS_PARTIAL_MISSING_ACOUSTIC_ID)
-            return NULL;
-        if (len)
-            *len = sizeof(acoustic_id);
-        return &acoustic_id;
-    }
-    if (!strcmp(name, "enabledChannels") || !strcmp(name, "historyChannels") ||
-        !strcmp(name, "supportedChannels") || !strcmp(name, "safety-offset-seed-us")) {
-        if (len)
-            *len = sizeof(word_val);
-        return &word_val;
-    }
-    if (!strcmp(name, "speaker-cpms-bgd_100ms") || !strcmp(name, "speaker-cpms-bgd_1s")) {
-        if (cpms_mode == CPMS_NONE)
-            return NULL;
-        if (len)
-            *len = sizeof(long_val);
-        return &long_val;
-    }
-    if (!strcmp(name, "speaker-cpms-bgd_inst")) {
-        if (cpms_mode == CPMS_NONE || cpms_mode == CPMS_PARTIAL_MISSING_LONG)
-            return NULL;
-        if (len)
-            *len = sizeof(long_val);
-        return &long_val;
-    }
-    return NULL;
-}
-
-#define ADT_GETPROP(tree, node, name, out)                                                        \
-    ({                                                                                            \
-        u32 _l = 0;                                                                               \
-        const void *_p = adt_getprop((tree), (node), (name), &_l);                                \
-        if (_p && _l >= sizeof(*(out)))                                                           \
-            memcpy((out), _p, sizeof(*(out)));                                                    \
-        _p ? (int)_l : -1;                                                                        \
-    })
 
 static int leaf(const char *name)
 {
@@ -150,7 +84,7 @@ static int kboot_audio_speaker_id(void *tree, const void *from)
 
 @BODY@
 
-static void build_tree(bool minimal, bool with_chosen, bool with_stale_safety)
+static void build_tree(bool minimal)
 {
     static const char aic_compat[] = "apple,t8152-aic3\0apple,t8122-aic3";
     fdt32_t reg38 = cpu_to_fdt32(0x38);
@@ -163,15 +97,6 @@ static void build_tree(bool minimal, bool with_chosen, bool with_stale_safety)
 
     if (minimal)
         assert(!fdt_setprop(dt, 0, "aurora,minimal-boot", NULL, 0));
-
-    if (with_chosen) {
-        int chosen = node_at("/", "chosen");
-        if (with_stale_safety) {
-            int stale = fdt_add_subnode(dt, chosen, "aurora-speaker-safety");
-            assert(stale >= 0);
-            assert(!fdt_setprop_u32(dt, stale, "aurora,adt-acoustic-id", 99));
-        }
-    }
 
     int soc = node_at("/", "soc");
     int aic = fdt_add_subnode(dt, soc, "interrupt-controller@301000000");
@@ -188,14 +113,12 @@ static void build_tree(bool minimal, bool with_chosen, bool with_stale_safety)
 
 int main(void)
 {
-    /* 1. No CPMS profile (J873g 27.x ADT), minimal-boot mode: stale safety scrubbed, amp set. */
-    cpms_mode = CPMS_NONE;
-    build_tree(true, true, true);
+    /* 1. Minimal-boot mode: amp set, speaker ID called. */
+    build_tree(true);
     assert(dt_prepare_t8152() == 0);
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
     int amp = fdt_node_offset_by_compatible(dt, -1, "ti,sn012776");
     int len = 0;
     const u8 *cfg = fdt_getprop(dt, amp, "apple,speaker-config", &len);
@@ -204,45 +127,13 @@ int main(void)
                    "amp speaker_id serial display afk gpu dcpext dcp_state cpus mac "
                    "atc acio pcie dart fb2 legacy memory logs "));
 
-    /* 2. No CPMS profile, non-minimal mode: same audio setup, skips minimal-only steps. */
-    cpms_mode = CPMS_NONE;
-    build_tree(false, true, true);
+    /* 2. Non-minimal mode: same audio setup, skips minimal-only steps. */
+    build_tree(false);
     assert(dt_prepare_t8152() == 0);
     assert(dt_ready);
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
-    assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
     assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 legacy memory logs "));
-
-    /* 3. Complete CPMS profile: replaces stale node and publishes all profile properties. */
-    cpms_mode = CPMS_COMPLETE;
-    build_tree(true, true, true);
-    assert(dt_prepare_t8152() == 0);
-    assert(dt_ready);
-    assert(amp_written == 1);
-    assert(speaker_id_called == 1);
-    int safety = fdt_path_offset(dt, "/chosen/aurora-speaker-safety");
-    assert(safety >= 0);
-    const fdt32_t *aid = fdt_getprop(dt, safety, "aurora,adt-acoustic-id", &len);
-    assert(aid && len == 4 && fdt32_to_cpu(*aid) == 48);
-    assert(fdt_getprop(dt, safety, "aurora,adt-speaker-cpms-instant-raw", &len) && len == 8);
-
-    /* 4. Partial CPMS profiles: fail closed before touching amps or marking dt_ready. */
-    cpms_mode = CPMS_PARTIAL_MISSING_LONG;
-    build_tree(true, true, false);
-    assert(dt_prepare_t8152() == -1);
-    assert(!dt_ready && amp_written == 0 && speaker_id_called == 0);
-
-    cpms_mode = CPMS_PARTIAL_MISSING_ACOUSTIC_ID;
-    build_tree(false, true, false);
-    assert(dt_prepare_t8152() == -1);
-    assert(!dt_ready && amp_written == 0 && speaker_id_called == 0);
-
-    /* 5. Missing /chosen: fails closed. */
-    cpms_mode = CPMS_NONE;
-    build_tree(true, false, false);
-    assert(dt_prepare_t8152() == -1);
-    assert(!dt_ready && amp_written == 0 && speaker_id_called == 0);
 
     puts("t8152-audio-dt ok");
     return 0;
@@ -252,8 +143,5 @@ int main(void)
 
 def test_t8152_audio_dt(tmp_path):
     source = (REPO / "src/kboot.c").read_text()
-    body = "\n".join((
-        definition(source, "static int dt_set_speaker_safety(void)"),
-        definition(source, "static int dt_prepare_t8152(void)"),
-    ))
+    body = definition(source, "static int dt_prepare_t8152(void)")
     run(tmp_path, "t8152_audio_dt", HARNESS.replace("@BODY@", body), "t8152-audio-dt ok")

@@ -1833,93 +1833,6 @@ static int dt_set_chosen(void)
     return 0;
 }
 
-static int dt_set_speaker_safety(void)
-{
-    int chosen = fdt_path_offset(dt, "/chosen");
-    if (chosen < 0)
-        return -1;
-
-    for (int node = fdt_first_subnode(dt, chosen); node >= 0;) {
-        int next = fdt_next_subnode(dt, node);
-        const char *name = fdt_get_name(dt, node, NULL);
-        if ((!strncmp(name, "aurora-speaker-safety", 21) && (name[21] == 0 || name[21] == '@')) ||
-            (!strncmp(name, "asahi-speaker-safety", 20) && (name[20] == 0 || name[20] == '@')))
-            fdt_nop_node(dt, node);
-        node = next;
-    }
-
-    static const struct {
-        const char *adt_name;
-        const char *dt_name;
-    } words[] =
-        {
-            {"enabledChannels", "aurora,adt-enabled-channels"},
-            {"historyChannels", "aurora,adt-history-channels"},
-            {"supportedChannels", "aurora,adt-supported-channels"},
-            {"safety-offset-seed-us", "aurora,adt-safety-offset-seed-us"},
-        },
-      longs[] = {
-          {"speaker-cpms-bgd_100ms", "aurora,adt-speaker-cpms-bgd-100ms-raw"},
-          {"speaker-cpms-bgd_1s", "aurora,adt-speaker-cpms-bgd-1s-raw"},
-          {"speaker-cpms-bgd_inst", "aurora,adt-speaker-cpms-instant-raw"},
-      };
-
-    /*
-     * The profile is published wherever /product/audio carries the speaker CPMS background
-     * values (speaker-cpms-bgd_*), whatever the SoC or board. Without them the ADT describes no
-     * such profile and none is published. With any of them, the acoustic ID and the whole set
-     * above must be there: a partial profile stops the boot rather than publish half of it.
-     */
-    int audio = adt_path_offset(adt, "/product/audio");
-    if (audio < 0)
-        return 0;
-    bool described = false;
-    for (size_t i = 0; i < ARRAY_SIZE(longs); i++)
-        described |= adt_getprop(adt, audio, longs[i].adt_name, NULL) != NULL;
-    if (!described)
-        return 0;
-
-    u32 acoustic_id;
-    if (ADT_GETPROP(adt, audio, "acoustic-id", &acoustic_id) != sizeof(acoustic_id))
-        bail("ADT: incomplete speaker safety profile\n");
-    u32 word_values[ARRAY_SIZE(words)];
-    u64 long_values[ARRAY_SIZE(longs)];
-    for (size_t i = 0; i < ARRAY_SIZE(words); i++)
-        if (ADT_GETPROP(adt, audio, words[i].adt_name, &word_values[i]) != sizeof(u32))
-            bail("ADT: incomplete speaker safety profile\n");
-    for (size_t i = 0; i < ARRAY_SIZE(longs); i++)
-        if (ADT_GETPROP(adt, audio, longs[i].adt_name, &long_values[i]) != sizeof(u64))
-            bail("ADT: incomplete speaker safety profile\n");
-
-    /*
-     * J700 (acoustic ID 44) keeps the board compatible its binding names first; every
-     * profile also carries the board-independent one.
-     */
-    static const char j700_compatible[] = "aurora,j700-speaker-safety\0aurora,adt-speaker-safety";
-    static const char adt_compatible[] = "aurora,adt-speaker-safety";
-    int node = fdt_add_subnode(dt, chosen, "aurora-speaker-safety");
-    if (node < 0 ||
-        (acoustic_id == 44
-             ? fdt_setprop(dt, node, "compatible", j700_compatible, sizeof(j700_compatible))
-             : fdt_setprop(dt, node, "compatible", adt_compatible, sizeof(adt_compatible))) ||
-        fdt_setprop_u32(dt, node, "aurora,schema-version", 1) ||
-        fdt_setprop_string(dt, node, "aurora,speaker-output-policy", "forbidden") ||
-        fdt_setprop_string(dt, node, "aurora,cpms-value-encoding", "opaque-adt-u64") ||
-        fdt_setprop_string(dt, node, "aurora,calibration-data-status", "not-provided") ||
-        fdt_setprop_string(dt, node, "aurora,source", "adt:/product/audio") ||
-        fdt_setprop_u32(dt, node, "aurora,adt-acoustic-id", acoustic_id))
-        bail("FDT: could not create speaker safety profile\n");
-
-    for (size_t i = 0; i < ARRAY_SIZE(words); i++)
-        if (fdt_setprop_u32(dt, node, words[i].dt_name, word_values[i]))
-            bail("FDT: could not set speaker safety profile\n");
-    for (size_t i = 0; i < ARRAY_SIZE(longs); i++)
-        if (fdt_setprop_u64(dt, node, longs[i].dt_name, long_values[i]))
-            bail("FDT: could not set speaker safety profile\n");
-
-    return 0;
-}
-
 static int dt_set_uboot_config(void)
 {
     // return without modifying dt if no params are set
@@ -15573,8 +15486,6 @@ static int dt_reserve_late_post_m4_ans(void)
 
 static int dt_prepare_t8152(void)
 {
-    if (dt_set_speaker_safety())
-        return -1;
     kboot_audio_amp_config(dt, adt);
     kboot_audio_speaker_id(dt, adt);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {
@@ -16030,8 +15941,6 @@ int kboot_prepare_dt(void *fdt)
     secboot_export_fdt(dt);
     if (chip_id == T8152)
         return dt_prepare_t8152();
-    if (dt_set_speaker_safety())
-        return -1;
     kboot_audio_amp_config(dt, adt);
     kboot_audio_speaker_id(dt, adt);
     if (dt_set_uboot_config())
