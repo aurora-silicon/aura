@@ -104,6 +104,7 @@ static int dt_set_gpu_perf_states_t8152(void *tree) { assert(tree == dt); return
 static int dt_set_clpc_low_power(void) { return 0; }
 static int dt_set_cpus(void) { return leaf("cpus"); }
 static int dt_set_mac_addresses(void) { return leaf("mac"); }
+static int dt_set_nvram(void) { return 0; }
 static int kboot_setup_atc(void *tree) { assert(tree == dt); return leaf("atc"); }
 static int dt_set_acio_tunables(void) { return leaf("acio"); }
 static int dt_set_pcie_tunables(void) { return leaf("pcie"); }
