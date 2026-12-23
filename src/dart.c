@@ -103,6 +103,8 @@
 
 /* Low word of the 128-bit TLBI aperture payload. */
 #define DART_GEN3_TLBI_OP_SID     BIT(60)
+#define DART_GEN3_TLBI_OP_RANGE   (BIT(60) | BIT(61))
+#define DART_GEN3_TLBI_ADDR       GENMASK(41, 14)
 #define DART_GEN3_TLBI_ROUTE      GENMASK(59, 56)
 #define DART_GEN3_TLBI_SID        GENMASK(55, 48)
 #define DART_GEN3_TLBI_TIMEOUT_US 1000
@@ -128,6 +130,8 @@ struct dart_params {
     int ttbr_count;
 
     void (*tlb_invalidate)(dart_dev_t *dart);
+    /* Optional: only what [iova, iova + len) translates to. */
+    void (*tlb_invalidate_range)(dart_dev_t *dart, uintptr_t iova, size_t len);
 };
 
 struct dart_dev {
@@ -287,7 +291,7 @@ static void dart_t8110_tlb_invalidate(dart_dev_t *dart)
     }
 }
 
-/* A 128-bit aperture write, followed by VALE1OS, broadcasts a SID
+/* A 128-bit aperture write, followed by VALE1OS, broadcasts a SID or a range
  * invalidation. The old +0x80 command register is used for translation
  * queries, not this invalidation path. DCP SID 23 accepted this sequence on
  * J873g without an exception. */
@@ -308,7 +312,7 @@ static inline void dart_gen3_tlbi_broadcast(uintptr_t aperture, u64 lo, u64 hi)
  * a busy bit that does not clear marks a T8020/T8110 domain. The bound is ten
  * times their 100 us poll, to leave room for the broadcast to reach every
  * cluster. */
-static void dart_gen3_tlb_invalidate(dart_dev_t *dart)
+static void dart_gen3_tlbi(dart_dev_t *dart, u64 op, u64 hi)
 {
     if (dart->failed)
         return;
@@ -318,17 +322,50 @@ static void dart_gen3_tlb_invalidate(dart_dev_t *dart)
         return;
     }
 
-    u64 lo = DART_GEN3_TLBI_OP_SID | FIELD_PREP(DART_GEN3_TLBI_ROUTE, dart->tlbi_route) |
+    u64 lo = op | FIELD_PREP(DART_GEN3_TLBI_ROUTE, dart->tlbi_route) |
              FIELD_PREP(DART_GEN3_TLBI_SID, dart->device);
     /* ensure that the DART can see the updated pagetables before invalidating */
     dma_wmb();
     u64 start = get_ticks();
-    dart_gen3_tlbi_broadcast(dart->tlbi_aperture, lo, 0);
+    dart_gen3_tlbi_broadcast(dart->tlbi_aperture, lo, hi);
     u64 us = ticks_to_usecs(get_ticks() - start);
     if (us > DART_GEN3_TLBI_TIMEOUT_US) {
         printf("dart: Gen3 TLBI for SID %u took %lu us.\n", dart->device, (unsigned long)us);
         dart->failed = true;
     }
+}
+
+static void dart_gen3_tlb_invalidate(dart_dev_t *dart)
+{
+    dart_gen3_tlbi(dart, DART_GEN3_TLBI_OP_SID, 0);
+}
+
+/* The first and the last page are both part of the range. The DART compares the
+ * whole address, with the window tag of vm_base that a table walk ignores. An
+ * address that the command has no bits for needs the whole stream. */
+static void dart_gen3_tlb_invalidate_range(dart_dev_t *dart, uintptr_t iova, size_t len)
+{
+    u64 last = iova + len - 1;
+
+    if (last < iova || last >= BIT(42)) {
+        dart_gen3_tlb_invalidate(dart);
+        return;
+    }
+    dart_gen3_tlbi(dart, DART_GEN3_TLBI_OP_RANGE | (iova & DART_GEN3_TLBI_ADDR),
+                   last & DART_GEN3_TLBI_ADDR);
+}
+
+/* After a change to the pages of [iova, iova + len). The other translations of
+ * the stream can be in use: on T8152, dropping those of a framebuffer that is
+ * being scanned out faults the scanout, and the display firmware then stops. */
+static void dart_tlb_invalidate_range(dart_dev_t *dart, uintptr_t iova, size_t len)
+{
+    if (!len)
+        return;
+    if (dart->params->tlb_invalidate_range)
+        dart->params->tlb_invalidate_range(dart, iova, len);
+    else
+        dart->params->tlb_invalidate(dart);
 }
 
 const struct dart_params dart_t8020 = {
@@ -395,6 +432,7 @@ static const struct dart_params dart_gen3 = {
     .ttbr_off = DART_T8110_TTBR_OFF,
     .ttbr_count = 1,
     .tlb_invalidate = dart_gen3_tlb_invalidate,
+    .tlb_invalidate_range = dart_gen3_tlb_invalidate_range,
 };
 
 static dart_dev_t *dart_gen3_adopt_adt(int node, uintptr_t base, int device, bool keep_pts)
@@ -1371,7 +1409,7 @@ int dart_map_flags(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len, u32 
         offset += SZ_16K;
     }
 
-    dart->params->tlb_invalidate(dart);
+    dart_tlb_invalidate_range(dart, iova, len);
     /* The pages may already be visible to the device: the caller keeps them. */
     return dart->failed ? -1 : 0;
 }
@@ -1414,14 +1452,10 @@ bool dart_unmap_checked(dart_dev_t *dart, uintptr_t iova, size_t len)
     if (iova % SZ_16K)
         return false;
 
-    while (len) {
-        dart_unmap_page(dart, iova);
+    for (size_t offset = 0; offset < len; offset += SZ_16K)
+        dart_unmap_page(dart, iova + offset);
 
-        len -= SZ_16K;
-        iova += SZ_16K;
-    }
-
-    dart->params->tlb_invalidate(dart);
+    dart_tlb_invalidate_range(dart, iova, len);
     return !dart->failed;
 }
 
@@ -1467,6 +1501,13 @@ void dart_free_l2(dart_dev_t *dart, uintptr_t iova)
     if (dart->locked && !is_heap(l2))
         return;
     l1[l1_index] = 0;
+    /* The unmaps flushed no more than their pages. The table must be out of the
+     * DART's walks as well before its memory is used for anything else. */
+    if (dart->params->tlb_invalidate_range) {
+        dart->params->tlb_invalidate_range(dart, iova, SZ_32M);
+        if (dart->failed)
+            return;
+    }
     dart_untrack_legacy_l2(l2);
     free(l2);
 }

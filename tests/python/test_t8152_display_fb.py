@@ -65,6 +65,7 @@ def unit():
         function(disp, "static void display_choose_color_mode("),
         function(disp, "static bool display_t6030_hands_off("),
         function(disp, "static bool display_unmap_fb("),
+        function(disp, "static bool display_fb_has_room("),
         function(disp, "static uintptr_t display_map_fb("),
         function(disp, "static void display_stop_failed_dcp("),
         function(disp, "int display_start_dcp("),
@@ -177,6 +178,15 @@ static bool dart_unmap_checked(dart_dev_t *d, u64 iova, size_t size)
     return true;
 }
 static bool dart_has_failed(dart_dev_t *d) { return !d; }
+static void *dart_translate_silent(dart_dev_t *d, u64 iova)
+{
+    for (int i = 0; i < 16; i++) {
+        struct mapping *m = &d->maps[i];
+        if (m->live && iova >= m->dva && iova < m->dva + m->size)
+            return (void *)(m->pa + (iova - m->dva));
+    }
+    return NULL;
+}
 static u64 dart_vm_base(dart_dev_t *d) { (void)d; return 0x10000000; }
 static u64 dart_find_iova(dart_dev_t *d, s64 start, size_t size)
 {
@@ -254,6 +264,9 @@ static void display_afk_restart(const char *path) { (void)path; }
 static const display_config_t *display_get_config(void) { has_dcp = true; return t8152_config; }
 static void display_note_scanout(void) {}
 static bool fail_dcp_init, dcp_init_leaves_running;
+/* A page of the firmware's own, that far behind the start of the boot framebuffer, on one DART. */
+static u64 neighbour_at;
+static bool neighbour_on_dcp;
 static dcp_dev_t *dcp_init(const display_config_t *cfg)
 {
     (void)cfg;
@@ -270,6 +283,9 @@ static dcp_dev_t *dcp_init(const display_config_t *cfg)
     if (!dcps_started) {
         add_map(d->dart_disp, BOOT_DVA, vram_pa, vram_size);
         add_map(d->dart_dcp, BOOT_DVA, vram_pa, vram_size);
+        if (neighbour_at)
+            add_map(neighbour_on_dcp ? d->dart_dcp : d->dart_disp, BOOT_DVA + neighbour_at,
+                    0x5550000000UL, SZ_16K);
     }
     dcps_started++;
     return d;
@@ -421,12 +437,21 @@ static void assert_scanout_owned(int maps)
     assert(scanout == fb_dva && scanout_dcp == dcp);
     assert(find_map(dcp->dart_disp, fb_dva) && find_map(dcp->dart_dcp, fb_dva));
     assert(find_map(dcp->dart_disp, fb_dva)->size == fb_size);
-    assert(live_maps(dcp->dart_disp) == maps && live_maps(dcp->dart_dcp) == maps);
+    assert(live_maps(dcp->dart_disp) == maps + (neighbour_at && !neighbour_on_dcp));
+    assert(live_maps(dcp->dart_dcp) == maps + (neighbour_at && neighbour_on_dcp));
 }
 
-static void t8152_growth_keeps_scanout(void)
+/* The size of a reallocated framebuffer: see display_configure(). */
+#define GROWN(w, h) ALIGN_UP((w) * (h) * 4 + 24 * SZ_16K, SZ_16K)
+
+/* No room at the old DVA: its last page is taken. */
+static void no_room_keeps_scanout(u32 chip, bool on_dcp)
 {
-    boot(T8152);
+    boot(chip);
+    if (chip != T8152)
+        t8152_config = &display_config_j873_hdmi;
+    neighbour_at = GROWN(1280, 720) - SZ_16K;
+    neighbour_on_dcp = on_dcp;
     assert(display_configure("1280x720@60") == 1);
     /* The new framebuffer took over its temporary DVA: still mapped and
      * allocated; the boot framebuffer's DVA is gone. */
@@ -434,8 +459,6 @@ static void t8152_growth_keeps_scanout(void)
     assert(!find_map(dcp->dart_disp, BOOT_DVA) && !find_map(dcp->dart_dcp, BOOT_DVA));
     assert(cur_boot_args.video.base != vram_pa && cur_boot_args.video.width == 1280);
     assert_scanout_owned(1);
-    /* The internal DCP is running at the hand-off. */
-    assert(display_dcp_handoff_state() == 1);
     u64 grown = fb_dva;
 
     /* A later modeset that fits swaps the same framebuffer again. */
@@ -444,7 +467,8 @@ static void t8152_growth_keeps_scanout(void)
     assert(fb_dva == grown && live_iovas() == 1);
     assert_scanout_owned(1);
 
-    /* Growing again releases the previous allocated DVA. */
+    /* Growing again releases the previous allocated DVA. Whatever is free behind
+     * it belongs to the allocator, so it does not grow in place. */
     assert(display_configure("1920x1080@60") == 1);
     assert(fb_dva != grown && !iova_live(grown) && iova_live(fb_dva) && live_iovas() == 1);
     assert(!find_map(dcp->dart_disp, grown) && !find_map(dcp->dart_dcp, grown));
@@ -452,10 +476,34 @@ static void t8152_growth_keeps_scanout(void)
     assert_scanout_owned(1);
 }
 
+static void t8152_no_room_on_disp(void) { no_room_keeps_scanout(T8152, false); }
+static void t8152_no_room_on_dcp(void) { no_room_keeps_scanout(T8152, true); }
+static void other_chip_no_room(void) { no_room_keeps_scanout(T8103, false); }
+
+static void t8152_growth_remaps(void)
+{
+    /* With room for it, the framebuffer moves back to its original DVA and the
+     * temporary one is released. The first page behind it is taken. */
+    boot(T8152);
+    neighbour_at = GROWN(1920, 1080);
+    assert(display_configure("1280x720@60") == 1);
+    assert(fb_dva == BOOT_DVA && !live_iovas());
+    assert(cur_boot_args.video.base != vram_pa && cur_boot_args.video.width == 1280);
+    assert_scanout_owned(1);
+    /* The internal DCP is running at the hand-off. */
+    assert(display_dcp_handoff_state() == 1);
+
+    static u64 grown; /* static: top_of_memory_alloc() is never undone, which is no leak */
+    grown = cur_boot_args.video.base;
+    assert(display_configure("1920x1080@60") == 1);
+    assert(fb_dva == BOOT_DVA && cur_boot_args.video.base != grown && !live_iovas());
+    assert(cur_boot_args.video.width == 1920);
+    assert_scanout_owned(1);
+}
+
 static void other_chip_growth_remaps(void)
 {
-    /* Elsewhere the framebuffer moves back to its original DVA and the
-     * temporary one is released, as before. */
+    /* The same elsewhere. */
     boot(T8103);
     t8152_config = &display_config_j873_hdmi;
     assert(display_configure("1280x720@60") == 1);
@@ -548,6 +596,26 @@ static void t8152_failed_start_state(void)
     assert(!dcps_started && !allocations);
 }
 
+static void t8152_dcpext0_state(void)
+{
+    /* HDMI in place of a failed USB-C display runs on DCPEXT0 as the first display. */
+    boot(T8152);
+    assert(display_dcpext0_handoff_state() == -1);
+    t8152_config = &display_config_j873_hdmi_ext;
+    /* No sink: DCPEXT0 runs all the same, and the internal DCP was not started. */
+    hpd_pin = 0;
+    assert(display_configure("1280x720@60") == 0);
+    assert(display_dcpext0_handoff_state() == 1 && display_dcp_handoff_state() == -1);
+
+    /* HDMI as the second display, also one that fails. */
+    display_dcp_state = display_dcpext0_state = -1;
+    dcp = NULL;
+    iboot = NULL;
+    t8152_config = &display_config_m1;
+    assert(display_configure_second("max") <= 0);
+    assert(display_dcpext0_handoff_state() == 1 && display_dcp_handoff_state() == -1);
+}
+
 static void t8152_hpd_pin_decides(void)
 {
     /* An unreadable pin keeps the asserted report and the status wait. */
@@ -573,11 +641,15 @@ static void t8152_hpd_low_skips_status_wait(void)
 }
 
 static const struct { const char *name; void (*run)(void); } cases[] = {
-    {"t8152-growth-keeps-scanout", t8152_growth_keeps_scanout},
+    {"t8152-growth-remaps", t8152_growth_remaps},
+    {"t8152-no-room-on-disp", t8152_no_room_on_disp},
+    {"t8152-no-room-on-dcp", t8152_no_room_on_dcp},
+    {"other-chip-no-room", other_chip_no_room},
     {"other-chip-growth-remaps", other_chip_growth_remaps},
     {"second-display-failure-restores-first", second_display_failure_restores_first},
     {"second-display-identity", second_display_identity},
     {"t8152-failed-start-state", t8152_failed_start_state},
+    {"t8152-dcpext0-state", t8152_dcpext0_state},
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
 };
@@ -602,9 +674,11 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES_LIST = ("t8152-growth-keeps-scanout", "other-chip-growth-remaps",
+CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-dcp",
+              "other-chip-no-room", "other-chip-growth-remaps",
               "second-display-failure-restores-first", "second-display-identity",
-              "t8152-failed-start-state", "t8152-hpd-pin-decides",
+              "t8152-failed-start-state", "t8152-dcpext0-state",
+              "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait")
 
 

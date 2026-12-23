@@ -45,6 +45,7 @@ enum dart_type_t { DART_T8020, DART_T8110, DART_T6000, DART_GEN3 };
 #define FIELD_PREP(m, v) (((u64)(v) << __builtin_ctzll(m)) & (m))
 #define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctzll(m))
 #define SZ_16K 0x4000
+#define SZ_32M (1 << 25)
 #define T8152 0x8152
 #define dma_wmb() ((void)0)
 static int chip_id = T8152;
@@ -166,15 +167,54 @@ int main(void)
 {
     dart_dev_t *dart;
 
-    /* A prompt broadcast: one aperture write with the SID and route, the domain stays usable. */
+    /* A prompt broadcast: one aperture write with the SID, the route and only the changed pages,
+     * first and last included. The domain stays usable. */
     reset();
     dart = gen3();
     delay = 3;
     assert(dart_map_flags(dart, 0x4000, pool[8], SZ_16K, 0) == 0 && !dart_has_failed(dart));
-    assert(broadcasts == 1 && last_aperture == 0x2f0000040 && last_hi == 0);
-    assert(last_lo == ((1ULL << 60) | (3ULL << 56) | (23ULL << 48)));
+    assert(broadcasts == 1 && last_aperture == 0x2f0000040 && last_hi == 0x4000);
+    assert(last_lo == ((3ULL << 60) | (3ULL << 56) | (23ULL << 48) | 0x4000));
     assert(pool[4][1] & DART_PTE_VALID);
     assert(dart_unmap_checked(dart, 0x4000, SZ_16K) && broadcasts == 2 && !pool[4][1]);
+    assert(last_lo == ((3ULL << 60) | (3ULL << 56) | (23ULL << 48) | 0x4000) && last_hi == 0x4000);
+    assert(dart_map_flags(dart, 0x8000, pool[8], 3 * SZ_16K, 0) == 0 && broadcasts == 3);
+    assert(last_lo == ((3ULL << 60) | (3ULL << 56) | (23ULL << 48) | 0x8000) && last_hi == 0x10000);
+
+    /* The whole address, with a window tag like that of the display DARTs' vm_base. */
+    pool[0][8] = table(&dart_gen3, pool[4]);
+    assert(dart_map_flags(dart, 0x10010004000, pool[8], SZ_16K, 0) == 0);
+    assert(last_lo == ((3ULL << 60) | (3ULL << 56) | (23ULL << 48) | 0x10010004000));
+    assert(last_hi == 0x10010004000);
+    last_lo = last_hi = 0;
+    assert(dart_unmap_checked(dart, 0x10010004000, SZ_16K));
+    assert(last_lo == ((3ULL << 60) | (3ULL << 56) | (23ULL << 48) | 0x10010004000));
+    assert(last_hi == 0x10010004000);
+
+    /* Nothing changed, nothing to flush. */
+    int before = broadcasts;
+    assert(dart_unmap_checked(dart, 0x4000, 0) && broadcasts == before);
+
+    /* A table is out of the walks before it is freed, and kept if that is not certain. */
+    reset();
+    dart = gen3();
+    dart_free_l2(dart, 0);
+    assert(broadcasts == 1 && frees == 1 && freed[0] == pool[4] && !pool[0][0]);
+    assert(last_lo == ((3ULL << 60) | (3ULL << 56) | (23ULL << 48)) && last_hi == (1ULL << 25) - SZ_16K);
+    reset();
+    dart = gen3();
+    delay = 5000;
+    dart_free_l2(dart, 0);
+    assert(broadcasts == 1 && !frees && dart_has_failed(dart));
+    reset();
+    dart = gen3();
+
+    /* The whole stream without a range, and where the command has no bits for the address. */
+    dart->params->tlb_invalidate(dart);
+    assert(last_lo == ((1ULL << 60) | (3ULL << 56) | (23ULL << 48)) && last_hi == 0);
+    last_lo = 0;
+    dart->params->tlb_invalidate_range(dart, (1ULL << 42) - SZ_16K, 2 * SZ_16K);
+    assert(last_lo == ((1ULL << 60) | (3ULL << 56) | (23ULL << 48)) && last_hi == 0);
 
     /* Exactly at the bound still counts as complete. */
     reset();
