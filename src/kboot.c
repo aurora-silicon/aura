@@ -15321,13 +15321,13 @@ static int dt_set_display_t8152(void)
 
     /*
      * Publish apple,afk-active-endpoints = <0> on the main DCP (and on dcpext0
-     * when aura drove a second display) so apple_dcpib knows this loader ran
+     * when aura left it running) so apple_dcpib knows this loader ran
      * the T8152 AFK hand-off; dt_set_live_afk_t8152() overwrites it if any
      * endpoint stayed running.
      */
     static const char *const handoff_paths[] = {"/arm-io/dcp", "/arm-io/dcpext0"};
     for (size_t i = 0; i < ARRAY_SIZE(handoff_paths); i++) {
-        if (i == 1 && !display_second_attempted())
+        if (i == 1 && display_dcpext0_handoff_state() != 1)
             continue;
         u64 coproc;
         if (adt_path_offset_trace(adt, handoff_paths[i], trace) < 0 ||
@@ -15403,13 +15403,14 @@ static int dt_set_dcpext_t8152_one(unsigned int n)
 }
 
 /*
- * J873g DCPEXT0 and DCPEXT1 that aura did not start: iBoot loaded their firmware
- * and left the coprocessor running, waiting for the RTKit wake, with no AFK
- * endpoint started. apple_dcpib wakes such a controller for a USB-C display
- * once its firmware is reserved and the node carries apple,rtkit-wake and
- * apple,afk-active-endpoints. Only a controller found in that state gets them;
- * a promise left in the tree is withdrawn first. Read only: the coprocessor is
- * read only after its PSD service reads powered, as a read while gated hangs.
+ * J873g DCPEXT0 and DCPEXT1 that aura did not start, or quiesced after a failed
+ * start: iBoot loaded their firmware and left the coprocessor running. It waits
+ * for the RTKit wake, with no AFK endpoint started. apple_dcpib wakes such a
+ * controller for a USB-C display once its firmware is reserved and the node
+ * carries apple,rtkit-wake and apple,afk-active-endpoints. Only a controller
+ * found in that state gets them; a promise left in the tree is withdrawn first.
+ * Read only: the coprocessor is read only after its PSD service reads powered,
+ * as a read while gated hangs.
  */
 static void dt_set_dcpext_t8152(void)
 {
@@ -15438,7 +15439,7 @@ static void dt_set_dcpext_t8152(void)
          * endpoints. Publishing or withdrawing it is the display hand-off's
          * job (dt_set_display_t8152() runs first), so it is not touched here.
          */
-        if (n == 0 && display_second_attempted()) {
+        if (n == 0 && display_dcpext0_handoff_state() == 1) {
             printf("FDT: dcpext0 was started by aura; no RTKit wake handoff\n");
             continue;
         }

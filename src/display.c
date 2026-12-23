@@ -105,19 +105,31 @@ static struct {
 } display_other;
 struct boot_video display_second_video;
 
-/* T8152: the internal DCP's RTKit at the hand-off, for apple,dcp-rtkit-running: -1 aura
- * never started it, 1 running, 0 quiesced after a failed start. Only the internal DCP's
- * own state, not the second display's while that one is swapped in. */
-static int display_dcp_state = -1;
+/* T8152: the RTKit of the internal DCP and of DCPEXT0 at the hand-off: -1 aura never
+ * started it, 1 running, 0 quiesced after a failed start. HDMI uses DCPEXT0 both as the
+ * second display and in place of a USB-C display that failed. */
+static int display_dcp_state = -1, display_dcpext0_state = -1;
 
-static bool display_internal_active(void)
+/* The state of the DCP that the current configuration uses. */
+static int *display_active_state(void)
 {
-    return chip_id == T8152 && !strcmp(t8152_config->dcp, "/arm-io/dcp");
+    if (chip_id != T8152)
+        return NULL;
+    if (!strcmp(t8152_config->dcp, "/arm-io/dcp"))
+        return &display_dcp_state;
+    if (!strcmp(t8152_config->dcp, "/arm-io/dcpext0"))
+        return &display_dcpext0_state;
+    return NULL;
 }
 
 int display_dcp_handoff_state(void)
 {
     return display_dcp_state;
+}
+
+int display_dcpext0_handoff_state(void)
+{
+    return display_dcpext0_state;
 }
 /* Framebuffer size display_start_dcp maps instead of /vram (the first
  * display's memory) when bringing up the second display. */
@@ -514,13 +526,14 @@ static bool display_t6030_hands_off(const char *what)
     return true;
 }
 
-/* Stop a DCP that did not come up, and record the internal DCP's state. */
+/* Stop a DCP that did not come up, and record its state. */
 static void display_stop_failed_dcp(void)
 {
     bool stopped = !dcp_shutdown(dcp, false);
+    int *state = display_active_state();
 
-    if (display_internal_active())
-        display_dcp_state = !stopped;
+    if (state)
+        *state = !stopped;
 }
 
 bool display_inherited_live_heap(u64 *start)
@@ -562,21 +575,23 @@ int display_start_dcp(void)
     display_is_dptx = !!disp_cfg->dptx_phy[0];
     display_external_lit = false;
 
+    int *state = display_active_state();
+
     display_afk_restart(disp_cfg->dcp);
     dcp = dcp_init(disp_cfg);
     if (!dcp) {
         /* dcp_init() leaves a DCP it booted quiesced, or running if that failed. */
-        if (display_internal_active()) {
+        if (state) {
             if (dcp_left_running())
-                display_dcp_state = 1;
+                *state = 1;
             else if (dcp_init_left_quiesced())
-                display_dcp_state = 0;
+                *state = 0;
         }
         printf("display: failed to initialize DCP\n");
         return -1;
     }
-    if (display_internal_active())
-        display_dcp_state = 1;
+    if (state)
+        *state = 1;
 
     // determine frame buffer PA and size from "/vram"
     u64 pa, size;
@@ -1045,12 +1060,6 @@ static void display_swap_state(void)
     SWAP(t8152_config, display_other.cfg);
     SWAP(cur_boot_args.video, display_other.video);
 #undef SWAP
-}
-
-/* Whether aura ever started DCPEXT0 for the second display, successfully or not. */
-bool display_second_attempted(void)
-{
-    return display_other.cfg;
 }
 
 /*
@@ -1729,9 +1738,9 @@ int display_configure_second(const char *config)
     return 0;
 }
 
-bool display_second_attempted(void)
+int display_dcpext0_handoff_state(void)
 {
-    return false;
+    return -1;
 }
 
 int display_dcp_handoff_state(void)

@@ -596,6 +596,26 @@ static void t8152_failed_start_state(void)
     assert(!dcps_started && !allocations);
 }
 
+static void t8152_dcpext0_state(void)
+{
+    /* HDMI in place of a failed USB-C display runs on DCPEXT0 as the first display. */
+    boot(T8152);
+    assert(display_dcpext0_handoff_state() == -1);
+    t8152_config = &display_config_j873_hdmi_ext;
+    /* No sink: DCPEXT0 runs all the same, and the internal DCP was not started. */
+    hpd_pin = 0;
+    assert(display_configure("1280x720@60") == 0);
+    assert(display_dcpext0_handoff_state() == 1 && display_dcp_handoff_state() == -1);
+
+    /* HDMI as the second display, also one that fails. */
+    display_dcp_state = display_dcpext0_state = -1;
+    dcp = NULL;
+    iboot = NULL;
+    t8152_config = &display_config_m1;
+    assert(display_configure_second("max") <= 0);
+    assert(display_dcpext0_handoff_state() == 1 && display_dcp_handoff_state() == -1);
+}
+
 static void t8152_hpd_pin_decides(void)
 {
     /* An unreadable pin keeps the asserted report and the status wait. */
@@ -629,6 +649,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"second-display-failure-restores-first", second_display_failure_restores_first},
     {"second-display-identity", second_display_identity},
     {"t8152-failed-start-state", t8152_failed_start_state},
+    {"t8152-dcpext0-state", t8152_dcpext0_state},
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
 };
@@ -656,7 +677,8 @@ int main(int argc, char **argv)
 CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-dcp",
               "other-chip-no-room", "other-chip-growth-remaps",
               "second-display-failure-restores-first", "second-display-identity",
-              "t8152-failed-start-state", "t8152-hpd-pin-decides",
+              "t8152-failed-start-state", "t8152-dcpext0-state",
+              "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait")
 
 
