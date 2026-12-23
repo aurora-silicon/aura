@@ -644,7 +644,7 @@ def test_the_j516c_defaults_are_the_switches_the_t6031_entries_read():
     soc = between(gpu, "static const struct g15_soc g15_soc_t6031 = {", "};")
     assert '.optin = "aurora,t6031-gpu",' in soc
     entry = definition(gpu, "dt_set_gpu_t6031")
-    order = ["t6031_board(dt)", "g15_optin(dt, g15_soc_t6031.optin)", "dt_t6031_gpu_image(dt)",
+    order = ["t6031_board(dt)", "g15c_gpu_wanted(dt, g15_soc_t6031.optin)", "dt_t6031_gpu_image(dt)",
              "t6031_gpu_probe(dt)", "dt_set_gpu_g15(dt, &g15_soc_t6031)"]
     assert [entry.index(s) for s in order] == sorted(entry.index(s) for s in order)
 

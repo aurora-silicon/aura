@@ -148,6 +148,18 @@ static const struct gpu26_target t6031_target = {
     .calibrate = dt_gpu_t6031_27_check,
 };
 
+/* The M3 Max with six memory channels: the same GPU, mailbox and firmware */
+static const struct gpu26_target t6034_target = {
+    .tag = "T6034",
+    .sgx_compat = "gpu,t6034",
+    .gpu_compat = "apple,agx-t6034",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .fw_va = T8122_GPU_FW_VA,
+    .mbox_compat = "apple,t6031-agx-asc-mailbox",
+    .handoff_version = "apple,g16-handoff-version",
+    .calibrate = dt_gpu_t6031_27_check,
+};
+
 struct t8122_gpu_fw {
     const struct gpu26_target *t;
     u64 base[T8122_GPU_REGIONS], size[T8122_GPU_REGIONS];
@@ -964,27 +976,38 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * T6031 on a known 27.2 image: the T6030 publication. Nothing is enabled or powered unless all of
- * it succeeds, and no failure stops the boot: the GPU node then stays disabled and, as on T6030
- * and T8122, the preloaded firmware and UAT pages the ADT describes stay out of System RAM.
+ * The M3 Max without its GPU on 27.2: the node stays disabled, and the preloaded firmware and UAT
+ * pages the ADT describes stay out of System RAM. It never stops the boot.
+ */
+AURA_XTEXT int dt_keep_gpu_off_g15c_27(void *dt)
+{
+    const struct gpu26_target *t = chip_id == T6034 ? &t6034_target : &t6031_target;
+
+    printf("FDT: GPU: %s 27.2 handoff not published, GPU left disabled; reserving the GPU "
+           "firmware memory only\n",
+           t->tag);
+    if (t8122_fdt_transaction(dt, gpu26_disable, (void *)t))
+        printf("FDT: GPU: %s cannot mark the GPU node disabled\n", t->tag);
+    if (gpu26_reserve_all(dt, t))
+        printf("FDT: GPU: %s could not reserve all of the GPU firmware memory\n", t->tag);
+    return 0;
+}
+
+/*
+ * The M3 Max (T6031, T6034) on a known 27.2 image: the T6030 publication. Nothing is enabled or
+ * powered unless all of it succeeds, and no failure stops the boot (dt_keep_gpu_off_g15c_27()).
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
+    const struct gpu26_target *t = chip_id == T6034 ? &t6034_target : &t6031_target;
     struct t6030_handoff h = {.image = image};
 
-    if (image && image->version == V27_2 && !gpu26_read_adt(&t6031_target, &h.fw) &&
-        h.fw.segments == 3 && !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
-        printf("FDT: GPU: T6031 firmware %s handoff published, GPU enabled\n", image->string);
+    if (image && image->version == V27_2 && !gpu26_read_adt(t, &h.fw) && h.fw.segments == 3 &&
+        !t8122_fdt_transaction(dt, t6030_gpu_publish_27, &h)) {
+        printf("FDT: GPU: %s firmware %s handoff published, GPU enabled\n", t->tag, image->string);
         return 0;
     }
-
-    printf("FDT: GPU: T6031 27.2 handoff not published, GPU left disabled; reserving the GPU "
-           "firmware memory only\n");
-    if (t8122_fdt_transaction(dt, gpu26_disable, (void *)&t6031_target))
-        printf("FDT: GPU: T6031 cannot mark the GPU node disabled\n");
-    if (gpu26_reserve_all(dt, &t6031_target))
-        printf("FDT: GPU: T6031 could not reserve all of the GPU firmware memory\n");
-    return 0;
+    return dt_keep_gpu_off_g15c_27(dt);
 }
 
 /*
