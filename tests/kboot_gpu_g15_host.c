@@ -2774,6 +2774,247 @@ static void t6031_27_not_armed(void)
     check_t6031_27_refused();
     assert(!pmgr_enables && !trace_len);
     assert(fdt_path_offset(dtbuf, "/chosen/aurora,t6031-gpu-image") < 0);
+    check_t6031_27_reserved_all();
+}
+
+/*
+ * The default of the M3 Max boards without a switch of their own (J514C, J514M, J516M): the GPU
+ * for a known 27.2 image beside a display that was handed over. In every other case the Mac starts
+ * as it did without the default: dt_set_gpu() returns 0, the GPU and its mailbox are disabled, no
+ * GPU register is read, the display nodes are what the display handoff left, and the GPU
+ * firmware's memory is kept from Linux.
+ */
+static const char m3max_dcp[] = "/soc/dcp@386c00000";
+static char *m3max_display;
+
+static void prepare_m3max_default(u32 chip, const char *board)
+{
+    char compat[64];
+    const char *soc = chip == T6034 ? "apple,t6034" : "apple,t6031";
+    prepare_t6031_27(t6031_27_b000);
+    int len = snprintf(compat, sizeof(compat), "%s%c%s", board, 0, soc) + 1;
+    CHK(fdt_setprop(dtbuf, 0, "compatible", compat, len));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6031-gpu"));
+    if (chip == T6034) {
+        chip_id = T6034;
+        fx.chip = T6034;
+        CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible",
+                               "apple,agx-t6034"));
+        hset("/arm-io/sgx", "compatible", "gpu,t6034", sizeof("gpu,t6034"));
+        mmio_set(T31_SGX + 0xe01500, 0x5ed7f5fd, 0); /* 30 of 40 cores */
+        mmio_set(T31_SGX + 0xe01504, 0x7b, 0);
+    }
+    /* As kboot_display_handoff.c leaves it: marked, still disabled for the kernel's gate */
+    int dcp = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "dcp@386c00000");
+    CHK(dcp);
+    CHK(fdt_setprop_string(dtbuf, dcp, "status", "disabled"));
+    CHK(fdt_setprop_u32(dtbuf, dcp, "apple,t6031-handoff", 1));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp", m3max_dcp));
+}
+
+static void m3max_run(void)
+{
+    m3max_display = dump_path(dtbuf, m3max_dcp);
+    t31_run();
+    assert(!strcmp(m3max_display, dump_path(dtbuf, m3max_dcp)));
+}
+
+static void m3max_starts_as_before(bool powered)
+{
+    m3max_run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,g16-handoff-version") < 0);
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,firmware-segment-vas") < 0);
+    assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+    assert(!log_has("could not reserve all"));
+    for (size_t i = 0; i < ARRAY_SIZE(t31_seg); i++) {
+        char path[80];
+        int len;
+        snprintf(path, sizeof(path), "/reserved-memory/asc-firmware@%llx",
+                 (unsigned long long)t31_seg[i].phys);
+        int node = fdt_path_offset(dtbuf, path);
+        CHK(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+    }
+    assert(powered == !!pmgr_enables);
+}
+
+static const struct {
+    u32 chip;
+    const char *board, *gpu_switch, *dcp_switch;
+} m3max_boards[] = {
+    {T6031, "apple,j514c", "aurora,t6031-gpu", "aurora,t6031-dcp"},
+    {T6034, "apple,j514m", "aurora,t6034-gpu", "aurora,t6034-dcp"},
+    {T6034, "apple,j516m", "aurora,t6034-gpu", "aurora,t6034-dcp"},
+};
+
+#define FOR_M3MAX(i)                                                                               \
+    for (size_t i = 0; i < ARRAY_SIZE(m3max_boards) &&                                             \
+                       (prepare_m3max_default(m3max_boards[i].chip, m3max_boards[i].board), 1);    \
+         i++)
+
+static void m3max_chosen(const char *name, const char *value)
+{
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), name, value));
+}
+
+static void m3max_27_default(void)
+{
+    FOR_M3MAX(i) {
+        m3max_run();
+        assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+        assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+        assert(gpu_u32("apple,g16-handoff-version") == 2);
+        assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,m3-handoff-version") < 0);
+        assert(log_has(m3max_boards[i].chip == T6034
+                           ? "T6034 firmware 27.2 handoff published, GPU enabled"
+                           : "T6031 firmware 27.2 handoff published, GPU enabled"));
+    }
+}
+
+/* The native display was not handed over, by any of the ways its marker can be missing */
+static void m3max_27_no_display(void)
+{
+    FOR_M3MAX(i) {
+        CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, m3max_dcp), "apple,t6031-handoff"));
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        CHK(fdt_setprop_u32(dtbuf, fdt_path_offset(dtbuf, m3max_dcp), "apple,t6031-handoff", 2));
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp"));
+        m3max_starts_as_before(false);
+    }
+}
+
+static void m3max_27_owner_off(void)
+{
+    FOR_M3MAX(i) {
+        m3max_chosen(m3max_boards[i].gpu_switch, "0");
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        m3max_chosen("aurora,m3-defaults", "0");
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        mock_config_lost = true;
+        m3max_starts_as_before(false);
+        mock_config_lost = false;
+    }
+}
+
+/* The image iBoot loaded is not one this chip is known to run */
+static void m3max_27_other_image(void)
+{
+    FOR_M3MAX(i) {
+        hset(T31_NUB, "uuid", t6030_27_b000, strlen(t6030_27_b000) + 1);
+        t31_set_header(t6030_27_b000);
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        t31_set_header(t6031_27_a000); /* the ADT names b000 */
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        fw_hdr[0] = 0xd503201f; /* no image header */
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        /* and the owner's own switch does not get the GPU of an unknown image powered either */
+        m3max_chosen(m3max_boards[i].gpu_switch, "1");
+        t31_set_header(t6031_27_a000);
+        m3max_starts_as_before(false);
+    }
+}
+
+/* The hardware is not the GPU this chip has, or does not answer */
+static void m3max_27_other_gpu(void)
+{
+    FOR_M3MAX(i) {
+        mmio_set(T31_SGX + 0xd04000, 0x07031100, 0); /* another GPU variant */
+        m3max_starts_as_before(true);
+    }
+    FOR_M3MAX(i) {
+        mmio_set(T31_SGX + 0xd04000, 0, 1); /* the read faults */
+        m3max_starts_as_before(true);
+    }
+}
+
+/* The ADT does not describe the GPU's memory as the handoff needs it */
+static void m3max_27_adt_mismatch(void)
+{
+    FOR_M3MAX(i) {
+        t31_seg[2].size = 0x4000; /* not what it was, still three segments */
+        t31_seg[2].iova += 0x4000;
+        t31_set_segments(3);
+        m3max_starts_as_before(true);
+    }
+    FOR_M3MAX(i) {
+        CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                               "apple,asc-mailbox-v4"));
+        m3max_starts_as_before(true);
+    }
+}
+
+/*
+ * However the GPU of an M3 Max or M3 Ultra stays off on 27.2, its firmware's memory is kept from
+ * Linux and nothing is powered: no switch, the owner's =0, and an owner's =1 for an image that is
+ * not known (the T6032 has no 27.2 setup at all).
+ */
+static void m3max_27_off_reserves(void)
+{
+    static const struct {
+        u32 chip;
+        const char *board, *soc, *gpu, *sgx, *optin;
+    } macs[] = {
+        {T6031, "apple,j514c", "apple,t6031", "apple,agx-t6031", "gpu,t6031", "aurora,t6031-gpu"},
+        {T6034, "apple,j514m", "apple,t6034", "apple,agx-t6034", "gpu,t6034", "aurora,t6034-gpu"},
+        {T6034, "apple,j516m", "apple,t6034", "apple,agx-t6034", "gpu,t6034", "aurora,t6034-gpu"},
+        {T6032, "apple,j575d", "apple,t6032", "apple,agx-t6032", "gpu,t6032", "aurora,t6032-gpu"},
+    };
+    static const char *const switches[] = {NULL, "0", "1"};
+    /* Every switch with 27.2, then with a version that is not in the table */
+    for (size_t m = 0; m < ARRAY_SIZE(macs); m++)
+        for (size_t k = 0; k < 2 * ARRAY_SIZE(switches); k++) {
+            const char *value = switches[k % ARRAY_SIZE(switches)];
+            prepare_t6031_27(t6031_27_b000);
+            if (k >= ARRAY_SIZE(switches))
+                os_firmware = fw_versions[V_UNKNOWN];
+            char compat[64];
+            int len = snprintf(compat, sizeof(compat), "%s%c%s", macs[m].board, 0, macs[m].soc) + 1;
+            int chosen = fdt_path_offset(dtbuf, "/chosen");
+            CHK(fdt_delprop(dtbuf, chosen, "aurora,t6031-gpu"));
+            if (value)
+                CHK(fdt_setprop_string(dtbuf, chosen, macs[m].optin, value));
+            CHK(fdt_setprop(dtbuf, 0, "compatible", compat, len));
+            CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible",
+                                   macs[m].gpu));
+            hset("/arm-io/sgx", "compatible", macs[m].sgx, strlen(macs[m].sgx) + 1);
+            t31_set_header(t6031_27_a000); /* the ADT names b000 */
+            chip_id = fx.chip = macs[m].chip;
+            t31_run();
+            assert(!pmgr_enables);
+            assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+            assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+            assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,firmware-segment-vas") < 0);
+            assert(!log_has("could not reserve all of the GPU firmware memory"));
+            for (size_t i = 0; i < ARRAY_SIZE(t31_seg) + 4; i++) {
+                char path[80];
+                if (i < 4)
+                    snprintf(path, sizeof(path), "/reserved-memory/%s", t6030_27_ranges[i].node);
+                else
+                    snprintf(path, sizeof(path), "/reserved-memory/asc-firmware@%llx",
+                             (unsigned long long)t31_seg[i - 4].phys);
+                int node = fdt_path_offset(dtbuf, path);
+                CHK(node);
+                assert_node_available(node);
+                assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+            }
+        }
 }
 
 /* A handoff that does not fit in the device tree leaves it as it was, and boots */
@@ -4653,6 +4894,13 @@ static const struct {
     {"t6031-27-other-mailbox", t6031_27_other_mailbox},
     {"t6031-27-dt-window", t6031_27_dt_window},
     {"t6031-27-not-armed", t6031_27_not_armed},
+    {"m3max-27-off-reserves", m3max_27_off_reserves},
+    {"m3max-27-default", m3max_27_default},
+    {"m3max-27-no-display", m3max_27_no_display},
+    {"m3max-27-owner-off", m3max_27_owner_off},
+    {"m3max-27-other-image", m3max_27_other_image},
+    {"m3max-27-other-gpu", m3max_27_other_gpu},
+    {"m3max-27-adt-mismatch", m3max_27_adt_mismatch},
     {"t6031-27-small-dt", t6031_27_small_dt},
     {"t6031-27-refused-reserves-all", t6031_27_refused_reserves_all},
     {"t6031-27-refused-reserve-failure", t6031_27_refused_reserve_failure},

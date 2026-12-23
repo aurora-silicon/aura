@@ -19,7 +19,7 @@ QSPI = "/arm-io/qspi/spinor/anvram"
     ((SPI1,), 0x700000, 0x100000, True),          # t600x/t602x/t603x: unchanged
     ((QSPI,), 0x700000, 0xc0000, True),           # T6050: the partition under the QSPI controller
     ((SPI1, QSPI), 0x700000, 0x100000, True),     # spi1 is looked up first
-    ((), 0x700000, 0xc0000, False),               # neither: the DT is left alone
+    ((), 0x700000, 0xc0000, False),               # neither: nothing may write
     ((QSPI,), 0x600000, 0xc0000, False),          # an unexpected start is still refused
     ((QSPI,), 0x700000, 0, False),                # no partition extent
     ((QSPI,), 0x700000, 0x200000, False),         # as is a partition over 1 MiB
@@ -34,11 +34,13 @@ def test_nvram_partition_from_spi1_or_qspi(tmp_path, present, start, size, fille
     helper = "\n".join((
         definition("#define NVRAM_START", "\n\n"),
         definition("static const char *const nvram_adt_paths[]", ";\n"),
+        definition("static bool dt_nvram_from_adt(void)", "\n}"),
         definition("static int dt_set_nvram(void)", "\n}"),
     ))
     paths = ", ".join(f'"{p}"' for p in present) or "NULL"
     harness = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,7 +52,8 @@ static void *adt, *dt;
 static const char *present[] = {''' + paths + r''', NULL};
 static const char *found;
 static fdt32_t set_reg[2];
-static int reg_set, enabled;
+static int reg_set, enabled, locked;
+static void dt_nvram_lock(void) { locked++; }
 static int adt_path_offset_trace(const void *tree, const char *path, int *offsets)
 {
     (void)tree;
@@ -80,6 +83,13 @@ static int dt_nvram_follow_adt(u64 base) { followed = base; return 7; }
 #endif
 int fdt_path_offset(const void *tree, const char *path)
 { (void)tree; assert(!strcmp(path, "nvram")); return 7; }
+static const void *fdt_getprop(const void *tree, int node, const char *name, int *len)
+{
+    static const fdt32_t usual[2] = {0x700000, 0x100000};
+    (void)tree; assert(node == 7 && !strcmp(name, "reg"));
+    *len = sizeof(usual); return usual;
+}
+static uint32_t fdt32_ld(const fdt32_t *p) { return *p; }
 static void fdt32_st(fdt32_t *p, uint32_t v) { *p = v; }
 static int fdt_setprop(void *tree, int node, const char *name, const void *val, int len)
 {
@@ -99,14 +109,14 @@ int main(void)
     assert(dt_set_nvram() == 0);
     if (FILLED) {
         assert(!strcmp(found, present[0]));
-        assert(reg_set && enabled && set_reg[0] == START && set_reg[1] == SIZE);
+        assert(reg_set && enabled && !locked && set_reg[0] == START && set_reg[1] == SIZE);
 #ifdef ESP_STAGE2
         assert(followed == CTRL);
 #else
         assert(!followed);
 #endif
     } else {
-        assert(!reg_set && !enabled && !followed);
+        assert(!reg_set && !enabled && locked == 1);
     }
     return 0;
 }

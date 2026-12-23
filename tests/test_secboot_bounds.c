@@ -2,7 +2,6 @@
 /* Host ASan+UBSan regression tests for src/secboot.c bounds and chain-enforcement paths. */
 
 #include <assert.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,7 +85,6 @@ int sep_csr_record(u32 type, u32 verdict, const char *name, const void *data, si
 static const void *fake_flavour_prop;
 static int fake_flavour_len;
 static char exported_stage1_flavour[32];
-static bool exported_stage1_flavour_set;
 
 int fdt_path_offset(const void *fdt, const char *path)
 {
@@ -137,7 +135,6 @@ int fdt_setprop_string(void *fdt, int nodeoffset, const char *name, const char *
         size_t n = strlen(val);
         assert(n < sizeof(exported_stage1_flavour));
         memcpy(exported_stage1_flavour, val, n + 1);
-        exported_stage1_flavour_set = true;
     }
     return 0;
 }
@@ -225,18 +222,17 @@ static void test_export_fdt_unterminated_flavour(void)
     memcpy(valid, "secure", 7);
 
     /* Non-NUL-terminated property must not read past flen or export stage1-flavour. */
-    exported_stage1_flavour_set = false;
+    strcpy(exported_stage1_flavour, "unset");
     fake_flavour_prop = unterminated;
     fake_flavour_len = 3;
     secboot_export_fdt(dummy_dt);
-    assert(!exported_stage1_flavour_set);
+    assert(!strcmp(exported_stage1_flavour, "unset"));
 
     /* Valid NUL-terminated property must be exported cleanly. */
-    exported_stage1_flavour_set = false;
+    strcpy(exported_stage1_flavour, "unset");
     fake_flavour_prop = valid;
     fake_flavour_len = 7;
     secboot_export_fdt(dummy_dt);
-    assert(exported_stage1_flavour_set);
     assert(!strcmp(exported_stage1_flavour, "secure"));
 
     fake_flavour_prop = NULL;

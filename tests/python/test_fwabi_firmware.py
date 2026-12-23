@@ -294,7 +294,8 @@ MALFORMED = {
                     'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDX"'),
     'code-short': (EXT26, 'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FDD")',
                    'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FD")'),
-    'list-short': (KBOOT, '    "DDF38191-93B3-324A-BC8F-643006F5AC82",\n};', '    "DDF38191-93B3-324A-BC8F-643006F5AC8",\n};'),
+    'list-short': (KBOOT, '    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9E"},\n};',
+                   '    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9"},\n};'),
 }
 
 
