@@ -695,7 +695,8 @@ int fdt_parent_offset(const void *fdt, int nodeoffset)
 	     (offset >= 0) && (offset <= nodeoffset);
 	     offset = fdt_next_node(fdt, offset, &depth)) {
 		if (offset == nodeoffset) {
-			if (depth == 0)
+			/* a node after the root's end has a negative depth */
+			if (depth <= 0)
 				return -FDT_ERR_NOTFOUND;
 			if (depth <= (int)(sizeof(parents) / sizeof(parents[0])))
 				return parents[depth - 1];
