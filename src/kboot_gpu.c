@@ -2952,11 +2952,17 @@ static AURA_XTEXT void t6031_gpu_probe(void *dt)
            g15_g15c_id.core_mask[2]);
 }
 
+/* macOS 26 or later. A version not in the table reads 0 and counts as later. */
+static bool g15c_new_firmware(void)
+{
+    return !os_firmware.num[0] || os_firmware.num[0] >= 26;
+}
+
 /* The GPU stays off: from macOS 26 on, its firmware is loaded where the kernel would use the RAM */
 static int g15c_gpu_off(void *dt)
 {
     g15_disable(dt);
-    return os_firmware.num[0] >= 26 ? dt_keep_gpu_off_g15c_27(dt) : 0;
+    return g15c_new_firmware() ? dt_keep_gpu_off_g15c_27(dt) : 0;
 }
 
 /*
@@ -2982,7 +2988,7 @@ static int dt_set_gpu_t6031(void *dt)
     }
     g15_g15c_fw = dt_t6031_gpu_image(dt);
     /* An image of a later macOS that is not known here has no setup: do not power the GPU */
-    if (!g15_g15c_fw && os_firmware.num[0] >= 26)
+    if (!g15_g15c_fw && g15c_new_firmware())
         return g15c_gpu_off(dt);
     t6031_gpu_probe(dt);
     /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
@@ -3064,7 +3070,7 @@ static int dt_set_gpu_t6034(void *dt)
     if (!t6034_tree(dt))
         return 0;
     /* There is no setup for the T6034 on a macOS later than 14.x, an owner's =1 included */
-    if (!g15_optin(dt, g15_soc_t6034.optin) || os_firmware.num[0] >= 26)
+    if (!g15_optin(dt, g15_soc_t6034.optin) || g15c_new_firmware())
         return g15c_gpu_off(dt);
     dt_measure_gpu_t6034(dt);
     return dt_set_gpu_g15(dt, &g15_soc_t6034);
