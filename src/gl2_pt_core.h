@@ -14,11 +14,19 @@
 
 #include "gl2_ptmon_abi.h"
 
+#if defined(__clang__) && __has_attribute(no_outline)
+#define GL2_LEAN_NOOUTLINE __attribute__((no_outline))
+#else
+#define GL2_LEAN_NOOUTLINE
+#endif
+
 #ifdef GL2_PTMON_UNITY
 #define GL2_UNITY_LOCAL static __attribute__((noinline, unused))
+#define GL2_LEAN_LOCAL static __attribute__((noinline, unused)) GL2_LEAN_NOOUTLINE
 #define GL2_UNITY_HELPER static __attribute__((unused))
 #else
 #define GL2_UNITY_LOCAL
+#define GL2_LEAN_LOCAL GL2_LEAN_NOOUTLINE
 #define GL2_UNITY_HELPER
 #endif
 
@@ -921,6 +929,12 @@ _Static_assert(offsetof(struct gl2_pt_state, host_hcr_el2) == GL2_PT_OFF_HOST_HC
 	       "host_hcr_el2 offset mismatch with abort assembly");
 _Static_assert(offsetof(struct gl2_pt_state, host_vbar_el1) == GL2_PT_OFF_HOST_VBAR_EL1,
 	       "host_vbar_el1 offset mismatch with abort assembly");
+#ifndef GL2_PT_HOST
+_Static_assert(offsetof(struct gl2_pt_state, sprr_perm_el1) == 0x190,
+	       "sprr_perm_el1 offset mismatch with BinVerify.lean");
+_Static_assert(offsetof(struct gl2_pt_state, cpus) == 0x278,
+	       "cpus offset mismatch with BinVerify.lean");
+#endif
 
 static inline uint64_t gl2_pt_frame_table_bytes(uint64_t ram_size)
 {
@@ -1010,7 +1024,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_set_layout(struct gl2_pt_state *pt, uint64_t lay
 GL2_UNITY_LOCAL int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint32_t cpu_id,
 				  uint64_t root_pa, uint64_t flags,
 				  uint64_t monitor_va_base);
-GL2_UNITY_HELPER int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 		      uint64_t page_pa, uint64_t new_type,
 		      uint64_t pt_level, uint64_t pt_flags);
 GL2_UNITY_HELPER int64_t gl2_pt_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -1019,7 +1033,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_write_entry(struct gl2_pt_state *pt, uint32_t cp
 GL2_UNITY_LOCAL int64_t gl2_pt_write_batch(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t batch_pa, uint64_t count,
 			   uint64_t flags, uint64_t *failed_idx_out);
-GL2_UNITY_HELPER int64_t gl2_pt_xchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_xchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t table_pa, uint64_t index,
 			  uint64_t new_pte, uint64_t expected_level,
 			  uint64_t *old_pte_out);
@@ -1027,7 +1041,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_cmpxchg_entry(struct gl2_pt_state *pt, uint32_t 
 			     uint64_t table_pa, uint64_t index,
 			     uint64_t expected_old_pte, uint64_t new_pte,
 			     uint64_t expected_level, uint64_t *actual_old_out);
-GL2_UNITY_HELPER int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_switch_user_root_ctx(struct gl2_pt_state *pt, uint32_t cpu_id,
 				    uint64_t root_pa, uint64_t asid_and_flags,
 				    uint64_t arg2, uint64_t arg3,
 				    uint64_t *caller_ttbr0_slot,
@@ -1047,14 +1061,14 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 			   uint64_t table_pa, uint64_t start_and_count,
 			   uint64_t arg0, uint64_t arg1,
 			   uint64_t level_and_mode, uint64_t *aux_out);
-GL2_UNITY_HELPER int64_t gl2_pt_approve_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_LEAN_LOCAL int64_t gl2_pt_approve_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			    uint64_t start_pa, uint64_t page_count,
 			    uint64_t flags, gl2_pt_exec_scan_fn scan_fn,
 			    void *scan_opaque, uint64_t *failed_idx_out);
 GL2_UNITY_HELPER int64_t gl2_pt_park(struct gl2_pt_state *pt, uint32_t cpu_id);
 
 /* Per-CPU arming, mediated register writes, and Stage-2 world switch (0x010C..0x0114) */
-GL2_UNITY_HELPER int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		       uint64_t arm_flags, const struct gl2_pt_arm_regs *cur_regs,
 		       gl2_pt_arm_hw_fn arm_hw_fn, void *arm_hw_opaque);
 GL2_UNITY_HELPER int64_t gl2_pt_set_tcr(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -1063,7 +1077,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_set_sctlr(struct gl2_pt_state *pt, uint32_t cpu_
 			 uint64_t sctlr_el1);
 GL2_UNITY_HELPER int64_t gl2_pt_set_mair(struct gl2_pt_state *pt, uint32_t cpu_id,
 			uint64_t mair_el1);
-GL2_UNITY_HELPER int64_t gl2_pt_set_hcr(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_LEAN_LOCAL int64_t gl2_pt_set_hcr(struct gl2_pt_state *pt, uint32_t cpu_id,
 		       uint64_t hcr_el2);
 GL2_UNITY_HELPER int64_t gl2_pt_set_stage2(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t s2_root_pa, uint64_t vttbr_meta,
@@ -1082,15 +1096,15 @@ GL2_UNITY_HELPER int64_t gl2_pt_at_exec(struct gl2_pt_state *pt, uint32_t cpu_id
 GL2_UNITY_HELPER int64_t gl2_pt_set_cpu_start(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t target_cpu_id, uint64_t req_pa,
 			     uint64_t flags);
-GL2_UNITY_HELPER int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_t cpu_id,
 				uint64_t flags, uint64_t *caller_ttbr0_slot,
 				uint64_t *caller_tcr_slot,
 				const void *stack_base, size_t stack_size);
 GL2_UNITY_HELPER int64_t gl2_pt_prepare_sleep(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t flags);
-GL2_UNITY_HELPER int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_LEAN_LOCAL int64_t gl2_pt_set_user_perm(struct gl2_pt_state *pt, uint32_t cpu_id,
 			     uint64_t sprr_perm_el0);
-GL2_UNITY_HELPER int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_cpu_reset_enter(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       gl2_pt_arm_hw_fn arm_hw_fn, void *arm_hw_opaque,
 			       struct gl2_pt_cpu_start_req *req_out);
 GL2_UNITY_HELPER int64_t gl2_pt_get_stats(const struct gl2_pt_state *pt,

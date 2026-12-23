@@ -496,14 +496,14 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-GL2_FTPM_CFLAGS := -Oz -fno-jump-tables -ffunction-sections -fdata-sections -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
+GL2_FTPM_CFLAGS := -Oz -fomit-frame-pointer -fno-jump-tables -ffunction-sections -fdata-sections -Wall -Wundef -Werror=strict-prototypes -fno-common -fPIC \
 	-ffreestanding -fno-builtin -fno-stack-protector -mstrict-align -march=armv8.2-a \
 	-mgeneral-regs-only -nostdinc -isystem $(shell $(CC) -print-file-name=include) \
 	-isystem sysinc -Isrc
 
 GL2_FTPM_OUTLINE_FLAGS := $(if $(filter 1,$(USE_CLANG)),-fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -mllvm -machine-outliner-reruns=8 -mllvm -inline-threshold=0)
-GL2_PTMON_OPT_CFLAGS := $(filter-out -fno-jump-tables,$(GL2_FTPM_CFLAGS)) \
-	$(if $(filter 1,$(USE_CLANG)),$(GL2_FTPM_OUTLINE_FLAGS),-fno-jump-tables)
+GL2_PTMON_OPT_CFLAGS := $(GL2_FTPM_CFLAGS) \
+	$(if $(filter 1,$(USE_CLANG)),$(GL2_FTPM_OUTLINE_FLAGS))
 GL2_PTMON_MAX_STACK ?= 3072
 GL2_PTMON_MAX_PT_STACK ?= 2048
 

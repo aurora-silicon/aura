@@ -11,6 +11,7 @@
 
 #include "gl2_ftpm_loader.h"
 #include "gl2_ftpm_abi.h"
+#include "gl2_ptmon_abi.h"
 #include "gl2_ftpm_ak.h"
 #include "gl2_ftpm_log.h"
 #include "gl2_ftpm_nv_load.h"
@@ -2705,6 +2706,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 	memset(session_hmac, 0, sizeof(session_hmac));
 	u64 hmac_mmio_pa = gl2_ftpm_probe_hw_hmac(st, session_hmac, &have_session_hmac);
+	(void)hmac_mmio_pa;
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
 #ifdef ESP_STAGE2

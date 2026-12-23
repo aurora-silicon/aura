@@ -94,6 +94,13 @@ static const uint64_t ftpm_p256_n_half[4] = {
 	0x7fffffffffffffffULL, 0x7fffffff80000000ULL,
 };
 
+#ifdef GL2_PTMON_BLOB
+static GL2_VCAVE(2) void ftpm_zero(volatile void *dst, size_t n);
+void *memcpy(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+#define p256_wipe(p, n) ftpm_zero((p), (n))
+#define p256_copy32(d, s) ((void)memcpy((d), (s), 32U))
+#else
 static inline void p256_wipe(volatile void *p, size_t n)
 {
 	volatile uint8_t *b = (volatile uint8_t *)p;
@@ -101,6 +108,7 @@ static inline void p256_wipe(volatile void *p, size_t n)
 	while (n--)
 		*b++ = 0;
 }
+#endif
 
 static GL2_VCAVE(11) __attribute__((unused)) void
 p256_from_be(struct p256_fe *out, const uint8_t in[32])
@@ -439,12 +447,14 @@ static __attribute__((noinline, unused)) void p256_reduce_n_once(struct p256_fe 
 	p256_cmov(a, &red, borrow ^ 1ULL);
 }
 
+#ifndef GL2_PTMON_BLOB
 static __attribute__((noinline, unused)) void
 p256_copy32(uint8_t *dst, const uint8_t *src)
 {
 	for (int i = 0; i < 32; i++)
 		dst[i] = src[i];
 }
+#endif
 
 /*
  * Derive a valid NIST P-256 private scalar d in [1, n-1] from 32-byte seed and

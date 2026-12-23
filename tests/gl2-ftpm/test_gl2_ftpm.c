@@ -1054,6 +1054,50 @@ int main(int argc, char **argv)
 		ftpm_host_sprr_config = 1ULL;
 	}
 
+	/*
+	 * 14. Hibernation state save/restore clears volatile sessions[] while
+	 *     preserving loaded and persistent TPM objects across cold S4 resume.
+	 */
+	{
+		uint8_t saved_ext[FTPM_HIB_EXT_LEN];
+		struct gl2_ftpm_obj expect_obj0;
+		struct gl2_ftpm_persist expect_p0;
+
+		memset(st->hib_key, 0x73, sizeof(st->hib_key));
+		st->objects[0].kind = FTPM_KIND_SEALED;
+		st->objects[0].secret_len = 16;
+		memset(st->objects[0].secret, 0x42, 16);
+		st->persist[0].used = 1U;
+		st->persist[0].handle = GL2_FTPM_PERSIST_BASE;
+		st->persist[0].obj = st->objects[0];
+		expect_obj0 = st->objects[0];
+		expect_p0 = st->persist[0];
+
+		st->sessions[0].type = FTPM_SESS_POLICY;
+		st->sessions[0].bound = FTPM_POL_ACTIVE | FTPM_POL_PCR;
+		st->sessions[0].pcr_gen = ro->pcr_gen;
+		memset(st->sessions[0].digest, 0xAB, 32);
+
+		ftpm_hib_state_crypt(st, false);
+		memcpy(saved_ext, st->scratch_resp, FTPM_HIB_EXT_LEN);
+
+		/* Simulate resuming boot with fresh empty objects/persist and changed PCRs */
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
+		ro->pcr_gen += 5U;
+		memcpy(st->scratch_resp, saved_ext, FTPM_HIB_EXT_LEN);
+		ftpm_hib_state_crypt(st, true);
+
+		for (size_t i = 0; i < GL2_FTPM_MAX_SESSIONS; i++) {
+			assert(st->sessions[i].type == 0);
+			assert(st->sessions[i].bound == 0);
+		}
+		assert(memcmp(&st->objects[0], &expect_obj0, sizeof(expect_obj0)) == 0);
+		assert(memcmp(&st->persist[0], &expect_p0, sizeof(expect_p0)) == 0);
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
+	}
+
 #ifdef HAVE_TSS2
 	test_esys();
 #endif

@@ -177,7 +177,7 @@ static inline void gl2_dma_cpu_relax(void)
 }
 
 #ifdef GL2_PTMON_UNITY
-#define gl2_dma_tlbi_all        gl2_pt_tlbi_all
+#define gl2_dma_tlbi_all        gl2_pt_tlbi_all_cave
 #define gl2_dma_clean_poc       gl2_pt_clean_poc
 #define gl2_dma_clean_inval_poc gl2_pt_clean_inval_poc
 #define GL2_DMA_NOINLINE        static __attribute__((noinline))
@@ -309,7 +309,7 @@ GL2_DMA_NOINLINE bool gl2_dma_full_active(struct gl2_pt_state *pt)
 {
 	if (!gl2_dma_full_active_ro(pt))
 		return false;
-	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) == 1U)
+	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
 		gl2_pt_hib_on_mutation(pt);
 	return true;
 }
@@ -591,7 +591,7 @@ static inline void gl2_dma_adjust_valid_cnt(struct gl2_pt_state *pt, uint64_t pf
 		__atomic_fetch_sub(&frames[pfn], 1ULL << GL2_FR_VALID_SHIFT, __ATOMIC_RELAXED);
 }
 
-static void gl2_dma_release_frame_ref(struct gl2_pt_state *pt, uint64_t pfn)
+static __attribute__((noinline)) void gl2_dma_release_frame_ref(struct gl2_pt_state *pt, uint64_t pfn)
 {
 	uint64_t *frames = gl2_dma_frames(pt);
 
@@ -5098,7 +5098,7 @@ static int gl2_dma_pin_nvmmu_aux(struct gl2_pt_state *pt, uint64_t pfn, bool wan
 	}
 }
 
-static GL2_VCAVE(17) void gl2_dma_unpin_nvmmu_aux(struct gl2_pt_state *pt, uint64_t pfn)
+static __attribute__((noinline)) void gl2_dma_unpin_nvmmu_aux(struct gl2_pt_state *pt, uint64_t pfn)
 {
 	uint64_t *frames = gl2_dma_frames(pt);
 
@@ -5240,7 +5240,7 @@ static GL2_VCAVE(13) void gl2_dma_release_ordinary_ref(struct gl2_pt_state *pt, 
 		gl2_dma_release_frame_ref(pt, pfn);
 }
 
-static void gl2_dma_unpin_nvmmu_prps(struct gl2_pt_state *pt, uint64_t prp1,
+GL2_DMA_NOINLINE void gl2_dma_unpin_nvmmu_prps(struct gl2_pt_state *pt, uint64_t prp1,
 				     uint64_t prp2, uint64_t shadow_prp_pa,
 				     uint32_t written_prps, uint32_t total_prps)
 {
@@ -5290,7 +5290,7 @@ static void gl2_dma_unpin_nvmmu_prps(struct gl2_pt_state *pt, uint64_t prp1,
 	}
 }
 
-static void gl2_dma_zero_shadow_prp(struct gl2_pt_state *pt, uint64_t shadow_prp_pa,
+GL2_DMA_NOINLINE void gl2_dma_zero_shadow_prp(struct gl2_pt_state *pt, uint64_t shadow_prp_pa,
 				    uint32_t written_prps, uint32_t total_prps,
 				    bool coherent)
 {
@@ -6400,7 +6400,7 @@ static inline uint32_t gl2_dma_uat_slot_key(uint32_t ri, uint32_t pi, uint32_t i
 }
 
 /* Position of the record for key, or where it would be inserted. */
-static GL2_VCAVE(1) uint32_t gl2_dma_uat_slot_find(const struct gl2_pt_dma_uat_state *u,
+static __attribute__((noinline)) uint32_t gl2_dma_uat_slot_find(const struct gl2_pt_dma_uat_state *u,
 				      uint32_t key, bool *found)
 {
 	uint32_t lo = 0U;
@@ -7109,7 +7109,7 @@ static int64_t gl2_dma_uat_validate_ttbr_val(const struct gl2_pt_state *pt,
 	return GL2_PT_OK;
 }
 
-GL2_UNITY_HELPER int64_t gl2_pt_dma_retype_to_uat_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_dma_retype_to_uat_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
 				    uint64_t page_pa, uint64_t level,
 				    uint64_t flags)
 {
@@ -7135,7 +7135,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_dma_retype_to_uat_pt(struct gl2_pt_state *pt, ui
 					     GL2_PT_ERR_ACCES, clean_poc);
 }
 
-GL2_UNITY_HELPER int64_t gl2_pt_dma_retype_from_uat_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_LOCAL int64_t gl2_pt_dma_retype_from_uat_pt(struct gl2_pt_state *pt, uint32_t cpu_id,
 				      uint64_t page_pa)
 {
 	struct gl2_pt_cpu_state *cpu = gl2_dma_cpu(pt, cpu_id);
@@ -8178,12 +8178,16 @@ out_unlock:
 #define GL2_DER_TAG_SEQ			0x30U
 #define GL2_DER_TAG_SET			0x31U
 
-static GL2_VCAVE(3) uint32_t gl2_sep_le32(const uint8_t *p)
+static inline uint32_t gl2_sep_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+#ifdef GL2_PTMON_UNITY
+static int ftpm_ct_eq(const uint8_t *a, const uint8_t *b, size_t len);
+#define gl2_sep_ct_eq32(a, b) ftpm_ct_eq((a), (b), 32U)
+#else
 static bool gl2_sep_ct_eq32(const uint8_t *a, const uint8_t *b)
 {
 	uint8_t diff = 0U;
@@ -8192,8 +8196,9 @@ static bool gl2_sep_ct_eq32(const uint8_t *a, const uint8_t *b)
 		diff |= (uint8_t)(a[i] ^ b[i]);
 	return diff == 0U;
 }
+#endif
 
-static GL2_VCAVE(16) bool gl2_sep_str_in(const uint8_t *s, size_t len, const char *list)
+static __attribute__((noinline)) bool gl2_sep_str_in(const uint8_t *s, size_t len, const char *list)
 {
 	while (*list != '\0') {
 		size_t i = 0U;

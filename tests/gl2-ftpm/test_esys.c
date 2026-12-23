@@ -209,6 +209,69 @@ static void exercise_sso_signing_certify(ESYS_CONTEXT *ctx, ESYS_TR primary,
 	Esys_Free(cert_sig);
 	CHECK(Esys_FlushContext(ctx, cert_key));
 
+	/* Policy-session Certify checks:
+	 * 1. objectHandle policy session without PolicyCommandCode must fail (TPM2_RC_POLICY_FAIL).
+	 * 2. objectHandle policy session WITH PolicyCommandCode(TPM2_CC_Certify) succeeds, while
+	 *    signHandle may use a PCR-only policy session (signHandle is exempt).
+	 * 3. Reusing the exact same policy session handle for both handles must fail.
+	 */
+	{
+		ESYS_TR t_nocc = start_pcr_policy(ctx, TPM2_SE_TRIAL);
+		ESYS_TR t_cc = start_pcr_policy(ctx, TPM2_SE_TRIAL);
+		TPM2B_DIGEST *d_nocc = NULL, *d_cc = NULL;
+
+		CHECK(Esys_PolicyGetDigest(ctx, t_nocc, NONE, NONE, NONE, &d_nocc));
+		CHECK(Esys_FlushContext(ctx, t_nocc));
+		CHECK(Esys_PolicyCommandCode(ctx, t_cc, NONE, NONE, NONE, TPM2_CC_Certify));
+		CHECK(Esys_PolicyGetDigest(ctx, t_cc, NONE, NONE, NONE, &d_cc));
+		CHECK(Esys_FlushContext(ctx, t_cc));
+
+		TPM2B_PUBLIC pub_nocc = tmpl, pub_cc = tmpl;
+		TPM2B_SENSITIVE_CREATE empty_sens = {0};
+		ESYS_TR obj_nocc = NONE, obj_cc = NONE;
+
+		pub_nocc.publicArea.authPolicy = *d_nocc;
+		pub_cc.publicArea.authPolicy = *d_cc;
+		Esys_Free(d_nocc);
+		Esys_Free(d_cc);
+
+		CHECK(Esys_Create(ctx, primary, PW, &empty_sens, &pub_nocc, &outside, &sel,
+				  &priv, &pub, NULL, NULL, NULL));
+		CHECK(Esys_Load(ctx, primary, PW, priv, pub, &obj_nocc));
+		Esys_Free(priv);
+		Esys_Free(pub);
+
+		CHECK(Esys_Create(ctx, primary, PW, &empty_sens, &pub_cc, &outside, &sel,
+				  &priv, &pub, NULL, NULL, NULL));
+		CHECK(Esys_Load(ctx, primary, PW, priv, pub, &obj_cc));
+		Esys_Free(priv);
+		Esys_Free(pub);
+
+		ESYS_TR ps_obj_nocc = start_pcr_policy(ctx, TPM2_SE_POLICY);
+
+		assert(Esys_Certify(ctx, obj_nocc, sign_key, ps_obj_nocc,
+				    ESYS_TR_PASSWORD, NONE, &qdata, &null_scheme,
+				    &cert_info, &cert_sig) != 0);
+		CHECK(Esys_FlushContext(ctx, ps_obj_nocc));
+
+		ESYS_TR ps_same = start_pcr_policy(ctx, TPM2_SE_POLICY);
+
+		CHECK(Esys_PolicyCommandCode(ctx, ps_same, NONE, NONE, NONE, TPM2_CC_Certify));
+		assert(Esys_Certify(ctx, obj_cc, obj_cc, ps_same, ps_same, NONE,
+				    &qdata, &null_scheme, &cert_info, &cert_sig) != 0);
+
+		ESYS_TR ps_signer = start_pcr_policy(ctx, TPM2_SE_POLICY);
+
+		CHECK(Esys_Certify(ctx, obj_cc, obj_nocc, ps_same, ps_signer, NONE,
+				   &qdata, &null_scheme, &cert_info, &cert_sig));
+		Esys_Free(cert_info);
+		Esys_Free(cert_sig);
+		CHECK(Esys_FlushContext(ctx, ps_same));
+		CHECK(Esys_FlushContext(ctx, ps_signer));
+		CHECK(Esys_FlushContext(ctx, obj_nocc));
+		CHECK(Esys_FlushContext(ctx, obj_cc));
+	}
+
 	/* On direct transport (host harness or /dev/tpm0), also certify under the
 	 * resident GL2 AK (0x80000000); Linux's /dev/tpmrm0 virtualizes transient
 	 * handles and rejects pre-existing 0x80xxxxxx handles.
@@ -422,6 +485,57 @@ static void exercise_sso_composite_policy_and_reauth(ESYS_CONTEXT *ctx, ESYS_TR 
 	Esys_Free(out);
 	CHECK(Esys_FlushContext(ctx, ps2));
 	CHECK(Esys_FlushContext(ctx, child));
+
+	/* Policy-authorized ObjectChangeAuth requires PolicyCommandCode(TPM2_CC_ObjectChangeAuth) */
+	{
+		ESYS_TR t_nocc = start_pcr_policy(ctx, TPM2_SE_TRIAL);
+		ESYS_TR t_cc = start_pcr_policy(ctx, TPM2_SE_TRIAL);
+		TPM2B_DIGEST *d_nocc = NULL, *d_cc = NULL;
+
+		CHECK(Esys_PolicyGetDigest(ctx, t_nocc, NONE, NONE, NONE, &d_nocc));
+		CHECK(Esys_FlushContext(ctx, t_nocc));
+		CHECK(Esys_PolicyCommandCode(ctx, t_cc, NONE, NONE, NONE,
+					     TPM2_CC_ObjectChangeAuth));
+		CHECK(Esys_PolicyGetDigest(ctx, t_cc, NONE, NONE, NONE, &d_cc));
+		CHECK(Esys_FlushContext(ctx, t_cc));
+
+		TPM2B_PUBLIC s_nocc = sealed, s_cc = sealed;
+		ESYS_TR c_nocc = NONE, c_cc = NONE;
+
+		s_nocc.publicArea.authPolicy = *d_nocc;
+		s_cc.publicArea.authPolicy = *d_cc;
+		Esys_Free(d_nocc);
+		Esys_Free(d_cc);
+
+		CHECK(Esys_Create(ctx, primary, PW, &sens, &s_nocc, &outside, &sel,
+				  &priv, &pub, NULL, NULL, NULL));
+		CHECK(Esys_Load(ctx, primary, PW, priv, pub, &c_nocc));
+		Esys_Free(priv);
+		Esys_Free(pub);
+
+		CHECK(Esys_Create(ctx, primary, PW, &sens, &s_cc, &outside, &sel,
+				  &priv, &pub, NULL, NULL, NULL));
+		CHECK(Esys_Load(ctx, primary, PW, priv, pub, &c_cc));
+		Esys_Free(priv);
+		Esys_Free(pub);
+
+		ESYS_TR ps_nocc = start_pcr_policy(ctx, TPM2_SE_POLICY);
+
+		assert(Esys_ObjectChangeAuth(ctx, c_nocc, primary, ps_nocc, NONE, NONE,
+					     &new_pin, &new_priv) != 0);
+		CHECK(Esys_FlushContext(ctx, ps_nocc));
+
+		ESYS_TR ps_cc = start_pcr_policy(ctx, TPM2_SE_POLICY);
+
+		CHECK(Esys_PolicyCommandCode(ctx, ps_cc, NONE, NONE, NONE,
+					     TPM2_CC_ObjectChangeAuth));
+		CHECK(Esys_ObjectChangeAuth(ctx, c_cc, primary, ps_cc, NONE, NONE,
+					    &new_pin, &new_priv));
+		Esys_Free(new_priv);
+		CHECK(Esys_FlushContext(ctx, ps_cc));
+		CHECK(Esys_FlushContext(ctx, c_nocc));
+		CHECK(Esys_FlushContext(ctx, c_cc));
+	}
 }
 
 static void exercise_esys(TSS2_TCTI_CONTEXT *transport, int use_resident_ak)
