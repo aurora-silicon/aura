@@ -5644,7 +5644,7 @@ int dt_set_gpu(void *dt)
                    "OS firmware %s exists yet; add its identity to gfx_fw_images and a T6032 GPU "
                    "setup, then opt in\n",
                    os_firmware.string);
-            return 0;
+            return g15c_gpu_off(dt);
         case T8122: {
             int dcp = fdt_path_offset(dt, "dcp"), len;
             const fdt32_t *profile =

@@ -160,6 +160,17 @@ static const struct gpu26_target t6034_target = {
     .calibrate = dt_gpu_t6031_27_check,
 };
 
+/* The M3 Ultra has no handoff here: this only names its GPU to keep its memory out of Linux */
+static const struct gpu26_target t6032_target = {
+    .tag = "T6032",
+    .sgx_compat = "gpu,t6032",
+    .gpu_compat = "apple,agx-t6032",
+    .nub_path = "/arm-io/gfx-asc/iop-gfx-nub0",
+    .fw_va = T8122_GPU_FW_VA,
+    .mbox_compat = "apple,t6031-agx-asc-mailbox",
+    .handoff_version = "apple,g16-handoff-version",
+};
+
 struct t8122_gpu_fw {
     const struct gpu26_target *t;
     u64 base[T8122_GPU_REGIONS], size[T8122_GPU_REGIONS];
@@ -976,12 +987,14 @@ int dt_set_gpu_t6030_27(void *dt, const struct fw_version_info *image)
 }
 
 /*
- * The M3 Max without its GPU on 27.2: the node stays disabled, and the preloaded firmware and UAT
- * pages the ADT describes stay out of System RAM. It never stops the boot.
+ * An M3 Max or M3 Ultra without its GPU on 27.2: the node stays disabled, and the preloaded
+ * firmware and UAT pages the ADT describes stay out of System RAM. It never stops the boot.
  */
 AURA_XTEXT int dt_keep_gpu_off_g15c_27(void *dt)
 {
-    const struct gpu26_target *t = chip_id == T6034 ? &t6034_target : &t6031_target;
+    const struct gpu26_target *t = chip_id == T6034   ? &t6034_target
+                                   : chip_id == T6032 ? &t6032_target
+                                                      : &t6031_target;
 
     printf("FDT: GPU: %s 27.2 handoff not published, GPU left disabled; reserving the GPU "
            "firmware memory only\n",
