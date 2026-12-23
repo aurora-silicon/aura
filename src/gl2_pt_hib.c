@@ -429,7 +429,8 @@ static bool hib_frame_is_tracked_ram(uint64_t fr)
 	uint32_t t = gl2_fr_type(fr);
 
 	return t != GL2_PT_FRAME_ORDINARY && t != GL2_PT_FRAME_MONITOR &&
-	       !(t == GL2_PT_FRAME_GPU_UAT_PT && gl2_fr_is_uat_reserved(fr));
+	       !(t == GL2_PT_FRAME_GPU_UAT_PT && gl2_fr_is_uat_reserved(fr)) &&
+	       !(t == GL2_PT_FRAME_DART_PT && gl2_fr_is_frozen(fr));
 }
 
 static __attribute__((noinline)) bool hib_memeq(const void *a, const void *b, size_t n)

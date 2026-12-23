@@ -1493,6 +1493,7 @@ static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint64_t parent_p
 				continue;
 			}
 			if (gl2_fr_type(cur) != GL2_PT_FRAME_DART_PT ||
+			    gl2_fr_is_frozen(cur) ||
 			    gl2_fr_is_root(cur) ||
 			    gl2_fr_level(cur) != level + 1U ||
 			    gl2_fr_is_dart2(cur) != is_dart2)

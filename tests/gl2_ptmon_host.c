@@ -14325,6 +14325,14 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	};
 	env->pt.dma.sart_pin_count = 2U;
 
+	/* Loader-pretyped no-map SEP DART_PT (GL2_FR_FROZEN): immutable and nosave across S4 */
+	env->frames[270] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 1U, 1U, true, 0U, 0U, 0U) |
+			   GL2_FR_FROZEN;
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(270), GL2_PT_FRAME_ORDINARY, 0, 0) ==
+	       GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_dart_write_entry(&env->pt, 0, pfn_pa(270), 0, 0ULL, 1U) ==
+	       GL2_PT_ERR_ACCES);
+
 	/* Step 1: HIBERNATE_BEGIN rejects non-ORDINARY frames in snap_pages[] */
 	uint8_t ext_in[64], ext_out[64];
 	for (size_t i = 0; i < sizeof(ext_in); i++)
