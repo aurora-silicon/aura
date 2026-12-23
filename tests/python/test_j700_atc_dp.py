@@ -65,7 +65,9 @@ def adt_model():
 #include "libfdt.h"
 typedef uint8_t u8;
 typedef uint32_t u32;
-typedef uint64_t u64;
+/* Match aura's aarch64 target, not the host libc's uint64_t alias. */
+typedef unsigned long u64;
+_Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define T8140 0x8140
 u32 chip_id = T8140;
