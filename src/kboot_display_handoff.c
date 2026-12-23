@@ -6300,6 +6300,56 @@ static T6050_TEXT int t6050_route(void *dt, const char *path, int n, bool fixed)
     return 0;
 }
 
+/*
+ * The PLL calibration of the DPTX PHY behind an engine's HDMI port. It belongs to the machine and
+ * only its live ADT has it, so a tree that carries none gets the ADT's; one with any of its own
+ * keeps that. A word the ADT lacks (or has as ~0) is left out: Linux then leaves its field alone.
+ */
+static T6050_TEXT int t6050_hdmi_phy_cal(void *dt, const char *path)
+{
+    static const char *const cal[][2] = {
+        {"DCOCFG", "apple,pll-dcocfg"}, {"DTCVREG", "apple,pll-dtcvreg"},
+        {"DTCCAL", "apple,pll-dtccal"}, {"DCDADJ", "apple,pll-dcdadj"},
+        {"DLFCFG", "apple,pll-dlfcfg"}, {"RODCOROLEAKCOMP", "apple,pll-rodcoroleakcomp"},
+    };
+    int len, node = -1, count = 0;
+    char a[32], phy_path[T6050_PATH];
+
+    const fdt32_t *phys = fdt_getprop(dt, kboot_fdt_path_exact(dt, path), "phys", &len);
+    int phy = phys && len >= 4 ? fdt_node_offset_by_phandle(dt, fdt32_ld(phys)) : -1;
+    if (phy < 0 || fdt_node_check_compatible(dt, phy, "apple,t6050-dptx-phy"))
+        return 0;
+    for (size_t i = 0; i < ARRAY_SIZE(cal); i++)
+        if (fdt_getprop(dt, phy, cal[i][1], NULL))
+            return 0;
+
+    /* The ADT's node for it: the same windows, which the ADT lists as dptx, core */
+    const fdt64_t *reg = fdt_getprop(dt, phy, "reg", &len);
+    for (int i = 0; reg && len == 32 && node < 0 && i < 2; i++) {
+        u64 dptx, core;
+        snprintf(a, sizeof(a), "/arm-io/lpdptx-phy%d", i);
+        if (!t6050_adt_reg(a, 0, &dptx, NULL) && !t6050_adt_reg(a, 1, &core, NULL) &&
+            core == fdt64_ld(&reg[0]) && dptx == fdt64_ld(&reg[2]))
+            node = adt_path_offset(adt, a);
+    }
+    if (node < 0) {
+        dlog("%s: no ADT node for its HDMI PHY: no PLL calibration\n", path);
+        return 0;
+    }
+    if (fdt_get_path(dt, phy, phy_path, sizeof(phy_path)))
+        return -1;
+    for (size_t i = 0; i < ARRAY_SIZE(cal); i++) {
+        u32 val;
+        if (dcp6_adt_u32(node, cal[i][0], &val) || val == ~0U)
+            continue;
+        if (fdt_setprop_u32(dt, kboot_fdt_path_exact(dt, phy_path), cal[i][1], val))
+            return -1;
+        count++;
+    }
+    dlog("%s: %d PLL calibration word(s) from %s\n", phy_path, count, a);
+    return 0;
+}
+
 /* The apple,t6050-dcpext node whose coprocessor is at `coproc`, or -1 */
 static T6050_TEXT int t6050_ext_node(void *dt, u64 coproc)
 {
@@ -6453,6 +6503,8 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     if ((t6050.headless || routes || (hdmi && !typec)) && t6050_route(dt, path[0], n, false))
         return -1;
     if (hdmi && typec && t6050_route(dt, path[0], n, true))
+        return -1;
+    if (hdmi && t6050_hdmi_phy_cal(dt, path[0]))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
