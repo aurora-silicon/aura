@@ -1253,6 +1253,35 @@ static bool gl2_dt_tunable_offset_safe(uint64_t off, uint16_t flags, uint64_t si
 	return true;
 }
 
+static void gl2_dt_push_dart_tunable(struct gl2_pt_state *pt,
+				     struct gl2_pt_dma_mmio_range *r,
+				     uint32_t off, uint32_t mask, uint32_t val)
+{
+	if (!gl2_dt_tunable_offset_safe(off, r->flags, r->size))
+		return;
+	if (r->tun_count == 0U)
+		r->tun_start = (uint16_t)pt->dma.tunable_count;
+
+	for (uint32_t j = 0; j < r->tun_count; j++) {
+		const struct gl2_pt_dma_tunable *t =
+			&pt->dma.tunables[(uint32_t)r->tun_start + j];
+		if (t->offset == off && t->mask == mask && t->value == val)
+			return;
+	}
+	if (pt->dma.tunable_count >= GL2_PT_MAX_DMA_TUNABLES ||
+	    r->tun_count == UINT16_MAX) {
+		pt->dma.tunable_overflow = 1U;
+		return;
+	}
+
+	struct gl2_pt_dma_tunable *dst = &pt->dma.tunables[pt->dma.tunable_count++];
+
+	dst->offset = off;
+	dst->mask = mask;
+	dst->value = val;
+	r->tun_count++;
+}
+
 static void gl2_dt_record_dart_tunables(struct gl2_pt_state *pt, const void *fdt,
 					int node, uint32_t mmio_idx,
 					const char *prop_name)
@@ -1266,9 +1295,6 @@ static void gl2_dt_record_dart_tunables(struct gl2_pt_state *pt, const void *fdt
 	struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[mmio_idx];
 	uint32_t nrows = (uint32_t)(len / 12);
 
-	if (r->tun_count == 0U)
-		r->tun_start = (uint16_t)pt->dma.tunable_count;
-
 	for (uint32_t i = 0; i < nrows; i++) {
 		uint32_t off = fdt32_to_cpu(cells[3U * i]);
 		uint32_t mask = fdt32_to_cpu(cells[3U * i + 1U]);
@@ -1276,35 +1302,32 @@ static void gl2_dt_record_dart_tunables(struct gl2_pt_state *pt, const void *fdt
 
 		if (mask == 0U || (val & ~mask) != 0U)
 			continue;
-		if (!gl2_dt_tunable_offset_safe(off, r->flags, r->size))
-			continue;
+		gl2_dt_push_dart_tunable(pt, r, off, mask, val);
+	}
+}
 
-		/* Deduplicate identical rows (e.g. shared between tunable and resume-tunable) */
-		bool dup = false;
+static void gl2_dt_record_dart_sleep_list(struct gl2_pt_state *pt, const void *fdt,
+					  int node, uint32_t mmio_idx,
+					  const char *prop_name, bool keep_boot_cfg)
+{
+	int len = 0;
+	const fdt32_t *cells = fdt_getprop(fdt, node, prop_name, &len);
 
-		for (uint32_t j = 0; j < r->tun_count; j++) {
-			const struct gl2_pt_dma_tunable *t =
-				&pt->dma.tunables[(uint32_t)r->tun_start + j];
-			if (t->offset == off && t->mask == mask && t->value == val) {
-				dup = true;
-				break;
-			}
-		}
-		if (dup)
-			continue;
+	if (!cells || len <= 0 || (len % 8) != 0)
+		return;
 
-		if (pt->dma.tunable_count >= GL2_PT_MAX_DMA_TUNABLES ||
-		    r->tun_count == UINT16_MAX) {
-			pt->dma.tunable_overflow = 1U;
-			return;
-		}
+	struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[mmio_idx];
+	uint32_t npairs = (uint32_t)(len / 8);
 
-		struct gl2_pt_dma_tunable *dst = &pt->dma.tunables[pt->dma.tunable_count++];
+	for (uint32_t i = 0; i < npairs; i++) {
+		uint32_t off = fdt32_to_cpu(cells[2U * i]);
+		uint32_t val = fdt32_to_cpu(cells[2U * i + 1U]);
 
-		dst->offset = off;
-		dst->mask = mask;
-		dst->value = val;
-		r->tun_count++;
+		gl2_dt_push_dart_tunable(pt, r, off, 0xFFFFFFFFU, val);
+		if (keep_boot_cfg && (r->flags & GL2_PT_DART_MMIO_F_T8110) &&
+		    ((off >= 0x200U && off <= 0x22CU) ||
+		     (off >= 0x300U && off <= 0x31CU)))
+			gl2_dt_push_dart_tunable(pt, r, off, 0U, 0U);
 	}
 }
 
@@ -2277,6 +2300,12 @@ int gl2_pt_dma_inventory_from_fdt(struct gl2_pt_state *pt, const void *fdt,
 							    "apple,tunable");
 				gl2_dt_record_dart_tunables(pt, fdt, node, before,
 							    "apple,resume-tunable");
+				gl2_dt_record_dart_sleep_list(pt, fdt, node, before,
+							      "apple,sleep-prepare", false);
+				gl2_dt_record_dart_sleep_list(pt, fdt, node, before,
+							      "apple,sleep-restore", true);
+				gl2_dt_record_dart_sleep_list(pt, fdt, node, before,
+							      "apple,sleep-restore-late", true);
 				if (gl2_dt_record_dart_pd_psregs(pt, fdt, node, before) != 0)
 					return -1;
 			} else if (kind == GL2_PT_DMA_MMIO_KIND_NVMMU && !unmediated &&
