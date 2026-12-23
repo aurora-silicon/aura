@@ -2122,7 +2122,7 @@ static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frame
 
 	if (gl2_fr_type(cur) == GL2_PT_FRAME_DART_PT) {
 		/* Root tables may be shared only across TTBR slots; children have 1 parent. */
-		return is_root && gl2_fr_is_root(cur) &&
+		return is_root && gl2_fr_is_root(cur) && gl2_fr_is_frozen(cur) &&
 		       gl2_fr_level(cur) == lvl &&
 		       gl2_fr_is_dart2(cur) == is_dart2;
 	}
@@ -2136,7 +2136,7 @@ static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frame
 		return false;
 
 	frames[pfn] = gl2_fr_make(GL2_PT_FRAME_DART_PT, lvl, is_dart2 ? 1U : 0U,
-				  is_root, enc_ref, 0U, enc_aux);
+				  is_root, enc_ref, 0U, enc_aux) | GL2_FR_FROZEN;
 
 	const u64 *entries = (const u64 *)(uintptr_t)tbl_pa;
 	u32 valid_cnt = 0U;
