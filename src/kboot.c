@@ -1209,7 +1209,7 @@ static int dt_check_trial_esp(void)
 
 /*
  * Hibernation layout (T6040 and T8142 default in ESP Stage 2; T8103 and T8112 target-DT gated in
- * ESP Stage 2; T6041 opt-in in ESP Stage 2 via config line hib=1).
+ * ESP Stage 2; T6041 and T8132 opt-in in ESP Stage 2 via config line hib=1).
  *
  * A hibernation image restores every page Linux saved to the frame it came from, so the boot that
  * resumes it must give Linux the same RAM and keep the same ranges from it. Without hib=1 they
@@ -1237,6 +1237,11 @@ static int dt_check_trial_esp(void)
  * the staged Stage 2, then this stage's heap, follow: on the J616s EL2 boots this stage's heap was
  * 241 MiB above the object when the tree was allocated, so at most 289 MiB above the start for the
  * highest object. The T6040 slot leaves 31 MiB above that.
+ *
+ * T8132 uses the T6040 slot and span. On the J713 (24 GiB) RAM starts at 0x10002780000, so lo is
+ * 0x10004000000 as on the J616s. ADT carveout region-id-45 spans [lo, lo + 512 MiB) and
+ * region-id-46 starts at its end, 64 MiB above the kept range. It stays opt-in until an image has
+ * been restored on one.
  *
  * On T8103 (M1) and T8112 (M2), there is no CTXR execute window or padded Stage 1: iBoot's low
  * carveouts end below phys_base (~0x802078000 on T8103, ~0x801fbc000 on T8112), and Stage 1, SEPFW,
@@ -1286,7 +1291,7 @@ static u64 hib_window_base, hib_window_end;
 static bool hib_chip_uses_ctxr_window(void)
 {
 #ifdef ESP_STAGE2
-    if (chip_id == T6041)
+    if (chip_id == T6041 || chip_id == T8132)
         return true;
 #endif
     return chip_id == T6040 || chip_id == T8142;
@@ -1307,9 +1312,9 @@ void kboot_request_hibernate_layout(bool on)
     hib_requested = on;
     hib_explicit = true;
     /*
-     * Only CTXR-confined chips with a known fixed layout (T6040 and T8142, plus opt-in T6041 in
-     * ESP Stage 2) ask ctxr_exec.c for the fixed window; T8103 and T8112 have no CTXR exec window
-     * and other chips keep the window they always had.
+     * Only CTXR-confined chips with a known fixed layout (T6040 and T8142, plus opt-in T6041
+     * and T8132 in ESP Stage 2) ask ctxr_exec.c for the fixed window; T8103 and T8112 have no CTXR
+     * exec window and other chips keep the window they always had.
      */
     ctxr_exec_request_fixed_window(on && hib_chip_uses_ctxr_window());
 }
@@ -1529,7 +1534,7 @@ static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *win
 
     if (!hib_chip_supported())
 #ifdef ESP_STAGE2
-        return "the fixed layout is only known for T6040, T6041, T8103, T8112, and T8142";
+        return "the fixed layout is only known for T6040, T6041, T8103, T8112, T8132, and T8142";
 #else
         return "the fixed layout is only known for T6040, T8103, T8112, and T8142";
 #endif

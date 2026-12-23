@@ -51,6 +51,7 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T8103 0x8103
 #define T8112 0x8112
 #define T8132 0x8132
+#define T8140 0x8140
 #define T8142 0x8142
 #define SZ_16K 0x4000UL
 #define SZ_1M  0x100000UL
@@ -179,6 +180,12 @@ static void *dt = blob;
 #define J616C_TOP_OFF 0xc8d8000UL
 #define J616C_LOAD    0x10006b30000UL
 
+/* J713 (T8132, Mac16,12): from the ADT of a live 24 GiB J713; its iBoot loaded the object here */
+#define J713_RAM      0x10002780000UL
+#define J713_RAM_SIZE 0x5daa18000UL
+#define J713_BELOW    0xd4000UL
+#define J713_LOAD     0x100051b0000UL
+
 static _Alignas(8) unsigned char input[1 << 16];
 static _Alignas(8) unsigned char input_t8103_hib[1 << 16];
 static _Alignas(8) unsigned char input_t8103_disabled_wdt[1 << 16];
@@ -283,6 +290,34 @@ static void boot_j616c(u64 load, u64 ram_size, u64 heap_off)
     boot_args_addr = load + 0xc8d4000UL;
     map_move(1, "BootArgs", boot_args_addr, SZ_16K);
     cur_boot_args.top_of_kernel_data = load + J616C_TOP_OFF;
+}
+
+/* J713 (T8132, Mac16,12) boot: RAM and the carveouts from the ADT of a live 24 GiB J713. */
+static void boot_j713(u64 load, u64 heap_off)
+{
+    boot_at(load, TOP_OFF, heap_off);
+    chip_id = T8132;
+    cur_boot_args.phys_base = J713_RAM;
+    cur_boot_args.mem_size = J713_RAM_SIZE;
+    map_count[2] = 0;
+    map_entry(2, "region-id-1", 0x10000000000UL, 0x4000);
+    map_entry(2, "region-id-25", 0x10001cd8000UL, 0xaa8000);
+    map_entry(2, "region-id-24", J713_RAM, J713_RAM_SIZE);
+    map_entry(2, "region-id-45", LO, 512 * SZ_1M);
+    map_entry(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+    map_entry(2, "region-id-48", 0x10042100000UL, 0x20000000);
+    map_entry(2, "region-id-167", 0x100b4004000UL, 0x9c00000);
+    map_entry(2, "region-id-4", 0x105dd198000UL, 0x2070000);
+    map_entry(2, "region-id-14", 0x105e1be8000UL, 0x3f70000);
+    map_entry(2, "region-id-2", 0x105e6da4000UL, 0x19000000);
+    armed[CTXR_RANGE_D][0] = load - J713_BELOW;
+    map_move(1, "DeviceTree", load - J713_BELOW, 0x74000);
+    map_move(1, "TrustCache", load - J713_BELOW + 0x74000, 0x60000);
+    map_move(1, "SEPFW", load + 0xcd90000UL, 0x5d0000);
+    map_move(1, "preoslog", load + 0xd360000UL, 0x40000);
+    boot_args_addr = load + 0xd3a0000UL;
+    map_move(1, "BootArgs", boot_args_addr, SZ_16K);
+    cur_boot_args.top_of_kernel_data = load + 0xd3a4000UL;
 }
 
 static bool meets(u64 a, u64 b, u64 c, u64 d) { return a < d && c < b; }
@@ -532,7 +567,7 @@ int main(int argc, char **argv)
     assert(!memcmp(props[0], props[1], 24) && !memcmp(props[0], props[2], 24) &&
            !memcmp(props[0], props[3], 24));
     /* Another chip doesn't ask ctxr_exec.c for the fixed window. */
-    static const int unsupported_chips[] = {T8132, T6050};
+    static const int unsupported_chips[] = {T8140, T6050};
     for (size_t i = 0; i < ARRAY_SIZE(unsupported_chips); i++) {
         boot(loads[0], afters[0]);
         chip_id = unsupported_chips[i];
@@ -603,6 +638,29 @@ int main(int argc, char **argv)
     boot_j616c(J616C_LOAD, j616c_ram_sizes[0], HEAP_OFF);
     kboot_request_hibernate_layout(true);
     assert(unchanged(run(false)) && !strstr(log_text, "hib:"));
+    /* T8132 (J713): opt-in as T6041 is. Off after the default hook, on with hib=1. */
+    boot_j713(loads[0], HEAP_OFF);
+    capture_reference();
+    boot_j713(loads[0], HEAP_OFF);
+    kboot_request_hibernate_layout_default();
+    assert(!kboot_hibernate_layout_requested() && !fixed_asked);
+    assert(unchanged(run_current()) && !strstr(log_text, "hib:"));
+    boot_j713(loads[0], HEAP_OFF);
+    kboot_request_hibernate_layout(true);
+    assert(unchanged(run(false)) && !strstr(log_text, "hib:"));
+    boot_j713(loads[0], HEAP_OFF);
+    check_t6041_accept(J713_RAM, SLOT, END, NULL);
+    boot_j713(J713_LOAD, HEAP_OFF);
+    check_t6041_accept(J713_RAM, SLOT, END, NULL);
+    boot_j713(LO + 0x3000000UL, HEAP_OFF);
+    check_t6041_accept(J713_RAM, SLOT, END, NULL);
+    boot_j713(LO + 0x3000000UL, 0x11800000UL);
+    refused("the heap reaches the fixed slot");
+    /* A firmware carveout in the fixed range refuses it. */
+    boot_j713(loads[0], HEAP_OFF);
+    map_move(2, "region-id-46", END - SZ_16K, 0x1e000000);
+    refused("meets ADT /chosen/carveout-memory-map/region-id-46");
+
     /* T6041 with direct boot= pushing heap past SLOT: cleanly refused. */
     boot_j616c(LO + 0x3000000UL, j616c_ram_sizes[0], 0x11800000UL);
     refused("the heap reaches the fixed slot");
@@ -645,8 +703,8 @@ int main(int argc, char **argv)
 
     /* Refused: nothing changes, and the tree is the one without hib=1. */
     struct { const char *why; int what; } cases[] = {
-        {"only known for T6040, T6041, T8103, T8112, and T8142", 0},
-        {"only known for T6040, T6041, T8103, T8112, and T8142", 18},
+        {"only known for T6040, T6041, T8103, T8112, T8132, and T8142", 0},
+        {"only known for T6040, T6041, T8103, T8112, T8132, and T8142", 18},
         {"invalid RAM extent", 1},
         {"invalid RAM extent", 2},
         {"too little RAM", 3},
@@ -670,7 +728,7 @@ int main(int argc, char **argv)
         run_reference(load, after);
         boot(load, after);
         switch (cases[i].what) {
-        case 0: chip_id = T8132; break;
+        case 0: chip_id = T8140; break;
         case 18: chip_id = T6050; break;
         case 1: cur_boot_args.mem_size = 0; break;
         case 2: cur_boot_args.phys_base = ~0UL - SZ_16K; break;
@@ -697,7 +755,7 @@ int main(int argc, char **argv)
             continue; /* the model's later steps need valid RAM */
         boot(load, after);
         switch (cases[i].what) { /* again, through the whole flow */
-        case 0: chip_id = T8132; break;
+        case 0: chip_id = T8140; break;
         case 18: chip_id = T6050; break;
         case 4: window_base = SLOT - 64 * SZ_1M; break;
         case 5: window_base = RAM; break;
@@ -817,14 +875,14 @@ int main(int argc, char **argv)
         kboot_decide_hibernate_layout(input);
         assert(!hib_heap_end && strstr(log_text, "the heap reaches the fixed slot"));
 
-        /* Negative control: T8132 is refused. */
+        /* Negative control: T8140 is refused. */
         boot_at(loads[0], TOP_OFF, HEAP_OFF);
-        chip_id = T8132;
+        chip_id = T8140;
         kboot_request_hibernate_layout(true);
         assert(!fixed_asked);
         kboot_decide_hibernate_layout(input);
         assert(!hib_heap_end &&
-               strstr(log_text, "only known for T6040, T6041, T8103, T8112, and T8142"));
+               strstr(log_text, "only known for T6040, T6041, T8103, T8112, T8132, and T8142"));
     }
     puts("T8142 hibernation layout PASS");
 
@@ -1279,6 +1337,7 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8132 0x8132
 #define T8103 0x8103
 #define T8112 0x8112
 #define T8142 0x8142
@@ -1324,6 +1383,15 @@ int main(void)
     cur_boot_args.mem_size = 0x8c70fc000UL;
 
     chip_id = T6041;
+    fixed_asked = false;
+    hib_requested = hib_explicit = hib_decided = false;
+    log_text[0] = 0;
+    kboot_request_hibernate_layout(true);
+    assert(!fixed_asked);
+    kboot_decide_hibernate_layout(NULL);
+    assert(!hib_heap_end && strstr(log_text, "only known for T6040, T8103, T8112, and T8142"));
+
+    chip_id = T8132;
     fixed_asked = false;
     hib_requested = hib_explicit = hib_decided = false;
     log_text[0] = 0;
