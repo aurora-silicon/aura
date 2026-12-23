@@ -36,6 +36,7 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T8103 0x8103
 #define T8112 0x8112
 #define T8132 0x8132
+#define T8140 0x8140
 #define T8142 0x8142
 #define SZ_4K  0x1000UL
 #define SZ_16K 0x4000UL
@@ -410,7 +411,7 @@ int main(void)
            strstr(log_text, "did not arm a large enough window"));
 
     /* Another chip doesn't get the fixed window; its hib=1 is refused as before. */
-    static const int unsupported_chips[] = {T8132, T6050};
+    static const int unsupported_chips[] = {T8140, T6050};
     for (size_t i = 0; i < ARRAY_SIZE(unsupported_chips); i++) {
         boot(0x10005904000UL);
         chip_id = unsupported_chips[i];
@@ -467,6 +468,50 @@ int main(void)
         assert(fdt_totalsize(dt) == j616c_len && !memcmp(first, dt, j616c_len));
     }
     assert(j616c_n == 2048);
+
+    /*
+     * T8132 (J713): the moving window without hib=1, and with it the same window and layout on
+     * every placement. RAM and the carveouts are those of a live 24 GiB J713's ADT.
+     */
+    {
+        const u64 j713_ram = 0x10002780000UL, j713_size = 0x5daa18000UL;
+        unsigned int n = 0;
+
+        for (u64 load = LOAD_MIN; load <= LOAD_MAX; load += SZ_16K, n++) {
+            for (int hib = 0; hib < 2; hib++) {
+                u64 jl[2], js;
+
+                boot(load);
+                chip_id = T8132;
+                cur_boot_args.phys_base = j713_ram;
+                cur_boot_args.mem_size = j713_size;
+                map_count[2] = 0;
+                map_entry(2, "region-id-1", 0x10000000000UL, 0x4000);
+                map_entry(2, "region-id-25", 0x10001cd8000UL, 0xaa8000);
+                map_entry(2, "region-id-24", j713_ram, j713_size);
+                map_entry(2, "region-id-45", LO, 512 * SZ_1M);
+                map_entry(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+                map_entry(2, "region-id-48", 0x10042100000UL, 0x20000000);
+                map_entry(2, "region-id-167", 0x100b4004000UL, 0x9c00000);
+                map_entry(2, "region-id-4", 0x105dd198000UL, 0x2070000);
+                map_entry(2, "region-id-14", 0x105e1be8000UL, 0x3f70000);
+                map_entry(2, "region-id-2", 0x105e6da4000UL, 0x19000000);
+                kboot_request_hibernate_layout_default();
+                if (!hib) {
+                    moving(load, &s, &e);
+                    assert(window(&base, &size) && base == s && !ctxr_exec_window_is_fixed());
+                    continue;
+                }
+                kboot_request_hibernate_layout(true);
+                assert(!prepare_dt() && window(&base, &size) && base == FIXED &&
+                       base + size == FIXED_END && ctxr_exec_window_is_fixed());
+                chosen_u64s("aura,hibernate-layout", jl, 2);
+                chosen_u64s("aura,hibernate-dt", &js, 1);
+                assert(jl[0] == j713_ram && jl[1] == END && js == SLOT);
+            }
+        }
+        assert(n >= 1980);
+    }
 
     /* Asked for once the window was looked up: too late, and no layout on that boot. */
     boot(0x10005904000UL);
@@ -606,7 +651,7 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
 
     uses_ctxr = body("static bool hib_chip_uses_ctxr_window(void)\n{")
     assert "#ifdef ESP_STAGE2" in uses_ctxr
-    assert "if (chip_id == T6041)" in uses_ctxr
+    assert "if (chip_id == T6041 || chip_id == T8132)" in uses_ctxr
     assert "return chip_id == T6040 || chip_id == T8142;" in uses_ctxr
     target_gated = body("static bool hib_chip_target_dt_gated(void)\n{")
     assert "return chip_id == T8103 || chip_id == T8112;" in target_gated
@@ -623,7 +668,7 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
     refused = body("static const char *hib_layout_refused(")
     assert "if (!hib_chip_supported())" in refused
     assert "#ifdef ESP_STAGE2" in refused
-    assert "only known for T6040, T6041, T8103, T8112, and T8142" in refused
+    assert "only known for T6040, T6041, T8103, T8112, T8132, and T8142" in refused
     assert "only known for T6040, T8103, T8112, and T8142" in refused
     assert refused.index("ctxr_exec_window(&win, &win_size)") < \
         refused.index("!ctxr_exec_window_is_fixed()")

@@ -85,7 +85,7 @@ void get_device_info(void)
      * on T8103 and T8112 when the target device tree declares hibernation
      * support (apple,wd1-hibernation-backstop on an enabled watchdog node), so
      * Linux can hibernate without a test payload line; hib=0 in the payload
-     * always turns it off. Opt-in chips (such as T6041) require hib=1 in the
+     * always turns it off. Opt-in chips (T6041 and T8132) require hib=1 in the
      * payload. The layout is still refused later if this chip or this placement
      * cannot have it. Stage 1 keeps its policy: no layout unless asked.
      */
