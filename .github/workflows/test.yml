@@ -53,13 +53,13 @@ jobs:
           pip install -r requirements.txt
           pip install pytest==9.1.1
 
-      - name: Install arm64 GCC cross-compiler
+      - name: Install arm64 GCC cross-compiler and dtc
         if: matrix.compiler == 'gcc'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu device-tree-compiler
 
-      - name: Install Clang
+      - name: Install Clang and dtc
         if: matrix.compiler == 'llvm'
         run: |
           sudo apt-get update

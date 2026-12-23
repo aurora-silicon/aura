@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Exercise property-driven ISP power-up skip, placeholder segment fill, and DAPF sync."""
 
-import shutil
 import subprocess
 from pathlib import Path
 
-import pytest
+from host_compiler import require_dtc
 from test_siliconforest_handoff import run_c
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,8 +50,7 @@ TREE = r'''/dts-v1/;
 
 
 def test_isp_placeholder_handoff_dapf_sync_and_fdt_power_gate(tmp_path):
-    if not shutil.which("dtc"):
-        pytest.skip("needs dtc")
+    require_dtc()
     kboot = (ROOT / "src/kboot.c").read_text()
     isp_src = (ROOT / "src/isp.c").read_text()
     dapf_src = (ROOT / "src/dapf.c").read_text()
