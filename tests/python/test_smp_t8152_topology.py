@@ -128,8 +128,9 @@ int main(int argc, char **argv)
 '''
     exe, source = tmp / "start", tmp / "start.c"
     source.write_text(code)
+    # aura prints u64 as long. On macOS the host's uint64_t is long long: same size, other name.
     subprocess.run([*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-unused-function", "-fsanitize=address,undefined",
+                    "-Wno-unused-function", "-Wno-format", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", str(source), str(adt_library(tmp)),
                     "-o", str(exe)], check=True)
 
