@@ -1279,11 +1279,11 @@ cleanup:
 
 /* T6040 uses separate register resources for these tables. */
 /*
- * The J614s, J614c and J616c keep this node-path table: besides the PHY lists (the first nine of
- * t6040_phy_lists and its pipehandler and USB2 host lists, on the same windows, but all required
- * here) it carries the usb-drdN controller lists, the USB2 device pair, the ports' status and the
- * J614s HDMI PHY, and exports no CIO lists. Their device trees have no atcphyN aliases, so the
- * by-data path never sees them.
+ * The T6040 and T6041 Macs keep this node-path table: besides the PHY lists (the first nine of
+ * t6040_phy_lists and its pipehandler and USB2 host lists, on the same windows) it carries the
+ * usb-drdN controller lists, and exports no CIO lists. Which of them the ADT must have follows from
+ * the device tree, see j614s_export_atc(). The trees have no atcphyN aliases, so the by-data path
+ * never sees them.
  */
 struct j614s_atc_tunable {
     char adt_name[31], fdt_name[27], resource[12];
@@ -1323,7 +1323,7 @@ bool kboot_hdmi_tuning_failed(void)
     return hdmi_tuning_failed;
 }
 static const char *const j614s_controllers[] = {"/usb@382280000", "/usb@38a280000",
-                                                "/usb@392280000"};
+                                                "/usb@392280000", "/usb@39a280000"};
 
 static int j614s_resource_size(void *dt, int node, const char *name, u64 *size)
 {
@@ -1337,94 +1337,44 @@ static int j614s_resource_size(void *dt, int node, const char *name, u64 *size)
     return *size ? 0 : -1;
 }
 
-/*
- * Optional USB2 device mode pair (Linux phy-apple-t6040-usb2): export both lists on bank0 or
- * neither, clearing any stale properties. Missing or invalid ADT lists omit the pair without
- * disabling the port so USB2 host and USB3 stay usable; only an FDT write error fails the port.
- */
-static int j614s_export_usb2_device_pair(void *dt, int port, int src, const char *phy_path)
+/* PHY lists of the tree's own. The USB2 device pair, which only Aura adds, does not count. */
+static bool j614s_phy_has_lists(const void *dt, int phy)
 {
-    static const char names[][2][27] = {
-        {"tunable_USB2PHY_DFLT", "apple,tunable-usb2-default"},
-        {"tunable_USB2PHY_DEV", "apple,tunable-usb2-device"},
-    };
-    int phy = fdt_path_offset(dt, phy_path);
-    u64 size;
-    if (phy < 0 || j614s_resource_size(dt, phy, "bank0", &size))
-        return -1;
-
-    for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
-        int ret = fdt_delprop(dt, phy, names[i][1]);
-        if (ret && ret != -FDT_ERR_NOTFOUND)
-            return -1;
-    }
-
-    const char *missing = NULL, *invalid = NULL;
-    for (size_t i = 0; i < ARRAY_SIZE(names) && !missing && !invalid; i++) {
-        u32 plen;
-        const struct atc_tunable *list = adt_getprop(adt, src, names[i][0], &plen);
-        if (!list || !plen)
-            missing = names[i][0];
-        else if (plen % sizeof(*list))
-            invalid = names[i][0];
-        /* Keep in step with dt_append_atc_tunable()'s size, alignment, and bounds checks. */
-        for (u32 j = 0; !missing && !invalid && j < plen / sizeof(*list); j++)
-            if (list[j].size != 32 || list[j].offset % 4 || (u64)list[j].offset + 4 > size)
-                invalid = names[i][0];
-    }
-    if (missing || invalid) {
-        printf("FDT: ATC%d: %s %s, USB2 device tunables omitted\n", port,
-               missing ? "no" : "invalid", missing ? missing : invalid);
-        return 0;
-    }
-
-    for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
-        struct adt_tunable_info info = {
-            .reg_offset = 0,
-            .reg_size = size > 0xffffffffu ? 0xffffffffu : (u32)size,
-            .required = true,
-        };
-        strncpy(info.adt_name, names[i][0], sizeof(info.adt_name) - 1);
-        strncpy(info.fdt_name, names[i][1], sizeof(info.fdt_name) - 1);
-        phy = fdt_path_offset(dt, phy_path);
-        if (phy < 0 || dt_append_atc_tunable(dt, src, phy, &info))
-            return -1;
-    }
-    return 0;
+    for (size_t i = 0; i < ARRAY_SIZE(j614s_atc_tunables); i++)
+        if (!j614s_atc_tunables[i].controller_target &&
+            fdt_getprop(dt, phy, j614s_atc_tunables[i].fdt_name, NULL))
+            return true;
+    return false;
 }
 
-static int j614s_export_atc(void *dt, int port)
+static int j614s_export_atc(void *dt, int port, bool usb, bool tuned)
 {
     char adt_path[32];
-    const char *phy_path = j614s_phys[port];
-    const char *usb_path = port < 3 ? j614s_controllers[port] : NULL;
-    int phy, usb = -1, source, usb_source = -1;
 
-    phy = fdt_path_offset(dt, phy_path);
     snprintf(adt_path, sizeof(adt_path), "/arm-io/atc-phy%d", port);
-    source = adt_path_offset(adt, adt_path);
-    if (phy < 0 || source < 0 || fdt_node_check_compatible(dt, phy, "apple,t6040-atcphy"))
+    int source = adt_path_offset(adt, adt_path);
+    snprintf(adt_path, sizeof(adt_path), "/arm-io/usb-drd%d", port);
+    int usb_source = adt_path_offset(adt, adt_path);
+    int controller = fdt_path_offset(dt, j614s_controllers[port]);
+    if (source < 0 || (usb && (usb_source < 0 || controller < 0 ||
+                               fdt_node_check_compatible(dt, controller, "apple,t6040-dwc3"))))
         return -1;
-    if (port == 3) {
-        int len;
-        const char *status = fdt_getprop(dt, phy, "status", &len);
-        if (!status || len != sizeof("disabled") || memcmp(status, "disabled", len))
-            return -1;
-    } else {
-        usb = fdt_path_offset(dt, usb_path);
-        snprintf(adt_path, sizeof(adt_path), "/arm-io/usb-drd%d", port);
-        usb_source = adt_path_offset(adt, adt_path);
-        if (usb < 0 || usb_source < 0 || fdt_node_check_compatible(dt, usb, "apple,t6040-dwc3"))
-            return -1;
-    }
-    size_t count = port == 3 ? 9 : ARRAY_SIZE(j614s_atc_tunables);
+    size_t count = usb ? ARRAY_SIZE(j614s_atc_tunables) : 9;
     for (size_t i = 0; i < count; i++) {
         const struct j614s_atc_tunable *item = &j614s_atc_tunables[i];
-        const char *target_path = item->controller_target ? usb_path : phy_path;
-        int target = fdt_path_offset(dt, target_path);
+        int target = fdt_path_offset(dt, item->controller_target ? j614s_controllers[port]
+                                                                 : j614s_phys[port]);
         int src = item->controller_source ? usb_source : source;
         u64 size;
         u32 len;
+        /*
+         * Linux starts USB3 on a PHY with a complete set, and then waits for the PHY's mailbox,
+         * which some trees disable. So a tree that has lists does not get more of them. Its
+         * controller lists stay as they are: they hold no trims, and they also set
+         * GCTL.PWRDNSCALE, which macOS does outside of the ADT's lists.
+         */
+        if (tuned && (item->controller_target || !fdt_getprop(dt, target, item->fdt_name, NULL)))
+            continue;
         if (target < 0 || j614s_resource_size(dt, target, item->resource, &size) ||
             item->window > size || (item->limit && item->limit > size - item->window) ||
             item->bias >= (item->limit ? item->limit : size - item->window) ||
@@ -1442,20 +1392,54 @@ static int j614s_export_atc(void *dt, int port)
         if ((ret && ret != -FDT_ERR_NOTFOUND) || dt_append_atc_tunable(dt, src, target, &info))
             return -1;
     }
-    if (port == 3)
-        return 0; /* The PMP-aware display gate owns PHY power. */
-    if (j614s_export_usb2_device_pair(dt, port, source, phy_path))
-        return -1;
-    phy = fdt_path_offset(dt, phy_path);
-    if (phy < 0 || fdt_setprop_string(dt, phy, "status", "okay"))
-        return -1;
-    usb = fdt_path_offset(dt, usb_path);
-    return usb < 0 ? -1 : fdt_setprop_string(dt, usb, "status", "okay");
+    return 0;
 }
 
 /*
- * The other T6040 laptops (J616s) keep the ATC tunables their device tree describes, but the
- * USB2 default and device lists that Linux needs to run a port as a USB device exist only in
+ * The PHY lists hold PLL trims that differ between the ports of a Mac and between Macs, so the
+ * ADT's replace the ones a device tree carries: all that it has or, if the ADT lacks one of them,
+ * none. A PHY without lists in the tree gets the complete set and is enabled, or is disabled if
+ * the ADT does not have it.
+ */
+static int j614s_setup_atc(void *dt)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(j614s_phys); i++) {
+        int phy = fdt_path_offset(dt, j614s_phys[i]);
+        if (phy < 0 || fdt_node_check_compatible(dt, phy, "apple,t6040-atcphy"))
+            continue;
+
+        /* The laptops' port 3 is HDMI: its PHY has no PIPE handler, and the ADT no usb-drd3. */
+        bool usb = fdt_stringlist_search(dt, phy, "reg-names", "pipehandler") >= 0;
+        bool tuned = j614s_phy_has_lists(dt, phy);
+        int capacity = fdt_totalsize(dt);
+        void *scratch = malloc(capacity);
+        bool ok = scratch && !fdt_open_into(dt, scratch, capacity) &&
+                  !j614s_export_atc(scratch, i, usb, tuned);
+        if (ok)
+            memcpy(dt, scratch, capacity);
+        free(scratch);
+        printf("FDT: ATC%zu tuning %s\n", i,
+               ok ? "from the ADT" : (tuned ? "from the device tree" : "unavailable"));
+        if (tuned)
+            continue;
+        if (!usb) {
+            hdmi_tuning_failed = !ok;
+            if (ok)
+                continue; /* The PMP-aware display gate owns PHY power. */
+        }
+
+        const char *const nodes[] = {j614s_phys[i], j614s_controllers[i]};
+        for (size_t j = 0; j < ARRAY_SIZE(nodes); j++) {
+            int node = fdt_path_offset(dt, nodes[j]);
+            if (node >= 0 && fdt_setprop_string(dt, node, "status", ok ? "okay" : "disabled"))
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * The USB2 default and device lists that Linux needs to run a port as a USB device exist only in
  * the ADT. Add those two lists, and nothing else, to each USB PHY whose bank0 is a register
  * window of the matching ADT atc-phyN. A port that does not match, or lacks a list, keeps its
  * device tree as it is and still runs as a host.
@@ -1713,45 +1697,6 @@ static T6050_ATC_INIT void t6050_setup_atc(void *dt)
     }
 }
 
-/* A list of the tree's own. The USB2 device pair does not count: the export replaces it. */
-static bool t6041_phy_is_tuned(const void *dt, int phy)
-{
-    int prop;
-
-    fdt_for_each_property_offset(prop, dt, phy)
-    {
-        const char *name;
-
-        if (fdt_getprop_by_offset(dt, prop, &name, NULL) && !strncmp(name, "apple,tunable-", 14) &&
-            strcmp(name, "apple,tunable-usb2-default") && strcmp(name, "apple,tunable-usb2-device"))
-            return true;
-    }
-    return false;
-}
-
-/*
- * T6041 has the J614s's ATC: atc-phy,t6040 PHYs with the same tunable names on usb-drd0..2 and
- * atc-phy0..3. The Mac Studio's device tree carries tunables on every USB PHY and keeps them.
- * The M4 Max laptops' trees leave them to the ADT, and older ones carry them on two of the three
- * ports only: with one of the PHYs of ports 0..2 untuned, export all three the same way as the
- * J614s's. PHYs the tree disables count too, since the export enables the ports. One list on each
- * of the three stops the export, so a tree must carry all of its lists or leave a PHY without any.
- * Port 3, the laptops' HDMI PHY and the Mac Studio's fourth USB-C port, keeps the tunables its
- * device tree describes, so it is left alone.
- */
-static bool t6041_atc_from_adt(const void *dt)
-{
-    if (chip_id != T6041)
-        return false;
-    for (int port = 0; port < 3; port++) {
-        int phy = fdt_path_offset(dt, j614s_phys[port]);
-
-        if (phy >= 0 && !t6041_phy_is_tuned(dt, phy))
-            return true;
-    }
-    return false;
-}
-
 /* T8142 DP uses two banks outside the core; missing DP tuning leaves USB usable. */
 static void dt_copy_t8142_dp_banks(void *dt, const char *adt_path, const char *alias)
 {
@@ -1802,7 +1747,6 @@ int kboot_setup_atc(void *dt)
 {
     char adt_path[32];
     char fdt_alias[32];
-    bool t6041_adt = t6041_atc_from_adt(dt);
 
     hdmi_tuning_failed = false;
     if (fdt_node_offset_by_compatible(dt, -1, "apple,t6050-combo-phy") >= 0) {
@@ -1810,38 +1754,8 @@ int kboot_setup_atc(void *dt)
         return 0;
     }
 
-    if ((chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP") &&
-         !fdt_node_check_compatible(dt, 0, "apple,j614s")) ||
-        t6041_adt) {
-        int capacity = fdt_totalsize(dt);
-        void *scratch = malloc(capacity);
-        for (size_t i = 0; i < ARRAY_SIZE(j614s_phys); i++) {
-            if (t6041_adt && i == 3)
-                break;
-            int ret = scratch ? fdt_open_into(dt, scratch, capacity) : -1;
-            if (!ret)
-                ret = j614s_export_atc(scratch, i);
-            if (!ret) {
-                memcpy(dt, scratch, capacity);
-            } else {
-                printf("FDT: %s ATC%zu tuning unavailable\n", t6041_adt ? "T6041" : "J614s", i);
-                if (i == 3)
-                    hdmi_tuning_failed = true;
-                int node = fdt_path_offset(dt, j614s_phys[i]);
-                if (node >= 0 && fdt_setprop_string(dt, node, "status", "disabled")) {
-                    free(scratch);
-                    return -1;
-                }
-                node = i < 3 ? fdt_path_offset(dt, j614s_controllers[i]) : -1;
-                if (node >= 0 && fdt_setprop_string(dt, node, "status", "disabled")) {
-                    free(scratch);
-                    return -1;
-                }
-            }
-        }
-        free(scratch);
-        return 0;
-    }
+    if (j614s_setup_atc(dt))
+        return -1;
     t6040_export_usb2_device_tunables(dt);
 
     for (int i = 0; i < MAX_ATC_DEVS; ++i) {

@@ -12,8 +12,8 @@ Failure model recorded before changing src/kboot_atc.c:
 - The pipehandler list (usb-drdN tunable_PIPE_HANDLER_DEFAULT) and the USB2 host list
   (atc-phyN tunable_USB2PHY_HOST) are optional on that path: exported when present on a
   described window, otherwise one log line each and the other lists still go.
-- The J614s (and J614c/J616c) node-path export must stay as it was: same properties, no CIO
-  lists. The J616s keeps the tunables its static DT carries (it has no atcphyN aliases).
+- The T6040 and T6041 trees have no atcphyN aliases. Their node-path export writes no CIO lists,
+  and replaces the PHY lists that a static DT carries (J616s).
 - Synthetic tunable values only; any MMIO read/write aborts the test.
 """
 
@@ -167,15 +167,15 @@ bool adt_is_compatible_at(const void *tree, int nodeoffset, const char *compat, 
            !strcmp(compat, chip_id == T6032 ? "atc-phy,t6032" : "atc-phy,t6040");
 }
 
+/* The first window of atc-phyN is the USB2 PHY's bank0. */
 int adt_get_reg(const void *tree, int *path, const char *prop, int idx, u64 *addr, u64 *size)
 {
     (void)tree;
-    (void)path;
-    (void)prop;
-    (void)idx;
-    (void)addr;
-    (void)size;
-    return -1;
+    if (path[0] < 10 || path[0] >= 10 + PORTS || strcmp(prop, "reg") || idx)
+        return -1;
+    *addr = 0x382a90000ULL + 0x8000000ULL * (path[0] - 10);
+    *size = 0x4000;
+    return 0;
 }
 
 const void *adt_getprop(const void *tree, int node, const char *name, u32 *len)
@@ -368,7 +368,7 @@ static int node_at(const void *dt, const char *name)
 static void build_t6040(void *dt, size_t cap, const char *board, bool aliases, bool statics)
 {
     static const char phy_names[] =
-        "bank0\0pipehandler\0core\0axi2af\0axi2af-lioa\0fabric\0common-cfg";
+        "bank0\0core\0axi2af\0axi2af-lioa\0fabric\0common-cfg\0pipehandler";
     static const char usb_names[] = "dwc3-core\0dwc3-apple\0drd-cfg";
 
     root(dt, cap, board);
@@ -378,16 +378,25 @@ static void build_t6040(void *dt, size_t cap, const char *board, bool aliases, b
         assert(phy >= 0);
         assert(!fdt_setprop_string(dt, phy, "compatible", "apple,t6040-atcphy"));
         assert(!fdt_setprop_string(dt, phy, "status", "disabled"));
-        assert(!fdt_setprop(dt, phy, "reg-names", phy_names, sizeof(phy_names)));
+        /* Port 3 is HDMI: no pipehandler window. */
+        assert(!fdt_setprop(dt, phy, "reg-names", phy_names,
+                            sizeof(phy_names) - (i == 3 ? sizeof("pipehandler") : 0)));
         add_reg(dt, phy, base, 0x4000);              /* bank0 */
-        add_reg(dt, phy, base - 0xc000, 0x4000);     /* pipehandler */
         add_reg(dt, phy, base + 0x570000, 0x30000);  /* core */
         add_reg(dt, phy, base - 0x2a90000, 0x8000);  /* axi2af */
         add_reg(dt, phy, base - 0x2a70000, 0x4000);  /* axi2af-lioa */
         add_reg(dt, phy, base + 0x7b4000, 0x4000);   /* fabric */
         add_reg(dt, phy, base + 0x7c0000, 0x4000);   /* common-cfg */
+        if (i < 3)
+            add_reg(dt, phy, base - 0xc000, 0x4000); /* pipehandler */
         if (statics)
-            assert(!fdt_setprop_u32(dt, phy, "apple,tunable-axi2af", 0xdeadbeef));
+            for (size_t l = 0; l < ARRAY_SIZE(usb3_lists) + (i < 3 ? 2 : 0); l++)
+                assert(!fdt_setprop_u32(dt, phy,
+                                        l < ARRAY_SIZE(usb3_lists) ? usb3_lists[l].prop
+                                        : l == ARRAY_SIZE(usb3_lists)
+                                            ? "apple,tunable-usb2-host"
+                                            : "apple,tunable-pipehandler",
+                                        0xdeadbeef));
         if (aliases) {
             char alias[16], path[32];
             snprintf(alias, sizeof(alias), "atcphy%d", i);
@@ -416,8 +425,11 @@ static void expect_drd(const void *dt, int node, const char *prop)
            fdt32_ld(v + 2) == 5);
 }
 
-/* What the J614s node-path export has always written: no CIO lists, the USB2 and drd lists. */
-static void expect_j614s(const void *dt)
+/*
+ * What the J614s node-path export has always written: no CIO lists, the USB2 and drd lists. The
+ * latter only with @controllers, else the controllers have no list.
+ */
+static void expect_j614s(const void *dt, bool controllers)
 {
     static const struct want usb2[] = {
         {"tunable_USB2PHY_HOST", "apple,tunable-usb2-host", 0},
@@ -442,9 +454,9 @@ static void expect_j614s(const void *dt)
         assert(tunable_props(dt, phy) == 13);
         assert(!strcmp(fdt_getprop(dt, phy, "status", NULL), "okay"));
         int usb = node_at(dt, t6040_usbs[p]);
-        for (size_t i = 0; i < ARRAY_SIZE(drd); i++)
+        for (size_t i = 0; controllers && i < ARRAY_SIZE(drd); i++)
             expect_drd(dt, usb, drd[i]);
-        assert(tunable_props(dt, usb) == 5);
+        assert(tunable_props(dt, usb) == (controllers ? 5 : 0));
         assert(!strcmp(fdt_getprop(dt, usb, "status", NULL), "okay"));
     }
 }
@@ -493,23 +505,23 @@ static void run_case(const char *name)
         adt_root_compat = "J614sAP";
         build_t6040(dt, sizeof(dt), "apple,j614s", false, false);
         assert(!kboot_setup_atc(dt));
-        expect_j614s(dt);
+        expect_j614s(dt, true);
         assert(!kboot_hdmi_tuning_failed());
         return;
     }
 
-    if (!strcmp(name, "j616s-static-dt-kept")) {
+    if (!strcmp(name, "j616s-static-dt-replaced")) {
+        /* The PHYs' lists as on a J614s. The controllers' lists and the status are the tree's. */
         chip_id = T6040;
-        board_id = 2;
+        board_id = 6;
         adt_root_compat = "J616sAP";
         build_t6040(dt, sizeof(dt), "apple,j616s", false, true);
-        assert(!kboot_setup_atc(dt));
-        for (int p = 0; p < 4; p++) {
-            int phy = node_at(dt, t6040_phys[p]), len = 0;
-            const fdt32_t *v = fdt_getprop(dt, phy, "apple,tunable-axi2af", &len);
-            assert(v && len == 4 && fdt32_ld(v) == 0xdeadbeef);
-            assert(tunable_props(dt, phy) == 1);
+        for (int p = 0; p < 3; p++) {
+            assert(!fdt_setprop_string(dt, node_at(dt, t6040_phys[p]), "status", "okay"));
+            assert(!fdt_setprop_string(dt, node_at(dt, t6040_usbs[p]), "status", "okay"));
         }
+        assert(!kboot_setup_atc(dt));
+        expect_j614s(dt, false);
         return;
     }
 
@@ -522,7 +534,7 @@ static void run_case(const char *name)
         assert(!kboot_setup_atc(ref));
 
         chip_id = T6040;
-        board_id = 2;
+        board_id = 6;
         adt_root_compat = "J616sAP";
         build_t6040(dt, sizeof(dt), "apple,j616s", true, true);
         assert(!kboot_setup_atc(dt));
@@ -532,7 +544,7 @@ static void run_case(const char *name)
             size_t n = 0;
             for (size_t i = 0; i < ARRAY_SIZE(usb3_lists); i++)
                 same[n++] = usb3_lists[i].prop;
-            /* The J614s path exports these two on ports 0..2 only. */
+            /* The node-path export has these two on ports 0..2 only. */
             if (p < 3) {
                 same[n++] = "apple,tunable-pipehandler";
                 same[n++] = "apple,tunable-usb2-host";
@@ -545,7 +557,8 @@ static void run_case(const char *name)
             }
             for (size_t i = 0; i < ARRAY_SIZE(cio_lists); i++)
                 expect_list(dt, b, p, &cio_lists[i]);
-            assert(tunable_props(dt, b) == 16);
+            /* HDMI: no pipehandler list, and not the USB2 device pair */
+            assert(tunable_props(dt, b) == (p < 3 ? 18 : 15));
         }
         return;
     }
@@ -568,7 +581,7 @@ CASES = [
     "t6032-optional-absent",
     "t6032-described-window-required",
     "j614s-unchanged",
-    "j616s-static-dt-kept",
+    "j616s-static-dt-replaced",
     "t6040-by-data-matches-j614s",
 ]
 
@@ -656,5 +669,5 @@ def test_t6040_atc_export_by_data(host_atc, case):
     if case == "t6032-described-window-required":
         assert res.stdout.count("USB3/Thunderbolt will not work") == 4, res.stdout
         assert "no axi2af-lioa window, tunable_ATC0AXI2AF_LIOA skipped" in res.stdout, res.stdout
-    if case in ("j614s-unchanged", "j616s-static-dt-kept"):
+    if case in ("j614s-unchanged", "j616s-static-dt-replaced"):
         assert "T6040-type PHY" not in res.stdout, res.stdout

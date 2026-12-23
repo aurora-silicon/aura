@@ -6,7 +6,7 @@
 #include "types.h"
 
 int kboot_setup_atc(void *dt);
-/* The HDMI port's PHY was to get its tunables from the ADT, and did not. */
+/* The HDMI port's PHY has no tunables: neither the ADT's nor any of its device tree. */
 bool kboot_hdmi_tuning_failed(void);
 
 #endif
