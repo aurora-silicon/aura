@@ -379,10 +379,11 @@ static int dt_set_fb(void)
  * M1 and M2 Macs do. Every other T6031 and T6034 board (the 14-inch M3 Max with the 40-core GPU
  * J514C, the T6034 Maxes J514M and J516M, and any other board of those chips) gets the display
  * default only, with no board list: whether the display is handed over is decided by the handoff
- * from the ADT (the running DCP image and its segments, kboot_display_handoff.c). Their GPU power
- * inputs would be stand-ins taken from other machines, not read from this one, so the GPU stays
- * off unless the owner turns it on with their own line. The J516C recipe keeps its board list for
- * that reason only: the stand-in GPU power model was run on that board. On T8122 the power inputs
+ * from the ADT (the running DCP image and its segments, kboot_display_handoff.c). They get no GPU
+ * switch here because on 14.x the GPU power inputs would be stand-ins taken from other machines.
+ * On a known 27.2 image the kernel starts the GPU from this Mac's own ADT, and kboot_gpu.c
+ * (g15c_gpu_wanted()) hands it over beside a display that was. The J516C recipe keeps its board
+ * list because the stand-in GPU power model was run on that board. On T8122 the power inputs
  * that matter are this Mac's own (its ADT perf states and power values, its leakage fuse, its
  * powered identity), the same on every T8122 board, so T8122 has no board list. Each switch below
  * is put in /chosen as "1" unless a config line set it
@@ -410,8 +411,9 @@ static int dt_set_fb(void)
  * chosen.aurora,t6031-gpu=0 keeps the GPU off and the display default still goes in, and
  * chosen.aurora,t6031-dcp=0 the other way round. The kernel decides whether it takes the display
  * over; one that does not leaves it on the boot framebuffer. Any other T6031 board (the J514C)
- * and every T6034 board get the display default only; T6034 external displays get no handoff.
- * There an owner's chosen.aurora,t6031-gpu=1 or chosen.aurora,t6034-gpu=1 still turns the GPU on.
+ * and every T6034 board get the display switch only, and the GPU from kboot_gpu.c on 27.2;
+ * an owner's chosen.aurora,t6031-gpu= or chosen.aurora,t6034-gpu= line decides there too. T6034
+ * external displays get no handoff.
  */
 struct m3_default_board {
     const char *soc;
@@ -437,9 +439,9 @@ static const char *const m3_pro_boards[] = {"apple,j514s", "apple,j516s", NULL};
 static const char *const m3_pro_switches[] = {"aurora,t6030-dcp", "aurora,t6030-gpu", NULL};
 static const char *const m3_max_boards[] = {"apple,j516c", NULL};
 static const char *const m3_max_switches[] = {"aurora,t6031-dcp", "aurora,t6031-gpu", NULL};
-/* Any other T6031 (the J514C): the display default only; its GPU power inputs are stand-ins */
+/* Any other T6031 (the J514C): the display; kboot_gpu.c decides about the GPU (27.2 only) */
 static const char *const m3_max_display_switches[] = {"aurora,t6031-dcp", NULL};
-/* Every T6034 (J514M, J516M): the display default only; its GPU power inputs are stand-ins */
+/* Every T6034 (J514M, J516M): the same */
 static const char *const m3_max14_switches[] = {"aurora,t6034-dcp", NULL};
 static const char *const m3_air_graphics[] = {"aurora,t8122-", "aurora,j613-", "aurora,j615-",
                                               NULL};

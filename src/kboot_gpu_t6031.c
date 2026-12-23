@@ -344,6 +344,9 @@ AURA_XTEXT const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, cons
         why = "not the 14.8.3 stub's iBoot";
     if (!v27)
         ver = &fw_versions[V14_8_3];
+    /* A caller that only asks which image is loaded publishes nothing */
+    if (!dt)
+        return why ? NULL : ver;
     const char *family = why ? "unknown" : v27 ? "27.2" : "14.8.3";
 
     if (have_image) {
