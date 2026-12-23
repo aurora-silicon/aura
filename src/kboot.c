@@ -3553,7 +3553,36 @@ static int dt_nvram_follow_adt(u64 ctrl_base)
 }
 #endif /* ESP_STAGE2 */
 
-static int dt_set_nvram(void)
+/*
+ * Nothing may write an NVRAM partition whose place the ADT did not confirm: the kernel takes it
+ * from the device tree, and Apple's firmware and calibration data lie right next to it.
+ */
+static void dt_nvram_lock(void)
+{
+    int node = -1;
+
+    if (fdt_check_full(dt, fdt_totalsize(dt)))
+        return;
+
+    /* The edits below change the node itself, so its own offset stays valid. */
+    while ((node = fdt_next_node(dt, node, NULL)) >= 0) {
+        int len;
+        const char *label = fdt_getprop(dt, node, "label", &len);
+        if (!label || len != sizeof("nvram") || memcmp(label, "nvram", sizeof("nvram")))
+            continue;
+        if (!fdt_setprop_empty(dt, node, "read-only"))
+            continue;
+        /* Without room for the mark, take the whole flash away. */
+        if (fdt_disable_node(dt, fdt_parent_offset(dt, fdt_parent_offset(dt, node))))
+            printf("FDT: couldn't lock an nvram partition\n");
+        /* That can remove this node too: then look again from the start. */
+        else if (!fdt_get_name(dt, node, NULL))
+            node = -1;
+    }
+    printf("DT: nvram is read-only\n");
+}
+
+static bool dt_nvram_from_adt(void)
 {
     int adt_path[8];
     u64 start, size;
@@ -3563,18 +3592,13 @@ static int dt_set_nvram(void)
         anode = adt_path_offset_trace(adt, nvram_adt_paths[i], adt_path);
     if (anode < 0) {
         printf("ADT: nvram partition not found\n");
-        return 0;
+        return false;
     }
 
     int ret = adt_get_reg(adt, adt_path, "reg", 0, &start, &size);
     if (ret < 0) {
         printf("ADT: could not read nvram partition start/size\n");
-        return 0;
-    }
-
-    if (start != NVRAM_START || !size || size > NVRAM_MAX_SIZE) {
-        printf("ADT: unexpected nvram partition start (0x%lx) size (0x%lx)\n", start, size);
-        return 0;
+        return false;
     }
 
 #ifdef ESP_STAGE2
@@ -3583,7 +3607,7 @@ static int dt_set_nvram(void)
     u64 ctrl_base;
     /* Never copy the ADT extent onto a stale alias if controller selection failed. */
     if (adt_get_reg(adt, adt_path, "reg", 0, &ctrl_base, NULL) < 0 || !ctrl_base)
-        return 0;
+        return false;
 
     int node = dt_nvram_follow_adt(ctrl_base);
 #else
@@ -3591,7 +3615,18 @@ static int dt_set_nvram(void)
 #endif
     if (node < 0) {
         printf("DT: could not select nvram partition\n");
-        return 0;
+        return false;
+    }
+
+    if (start != NVRAM_START || !size || size > NVRAM_MAX_SIZE) {
+        /* The smaller boot NORs (T8140, T8152) have it elsewhere: both must name the same range. */
+        int len;
+        const fdt32_t *want = fdt_getprop(dt, node, "reg", &len);
+        if (!size || !want || len != 2 * (int)sizeof(*want) || fdt32_ld(want) != start ||
+            fdt32_ld(want + 1) != size) {
+            printf("ADT: unexpected nvram partition start (0x%lx) size (0x%lx)\n", start, size);
+            return false;
+        }
     }
 
     fdt32_t reg[2];
@@ -3599,11 +3634,19 @@ static int dt_set_nvram(void)
     fdt32_st(reg + 1, size);
     if (fdt_setprop(dt, node, "reg", reg, sizeof(reg))) {
         printf("FDT: couldn't set nvram.reg\n");
-        return 0;
+        return false;
     }
 
     if (fdt_setprop_string(dt, node, "status", "okay") < 0)
         printf("FDT: failed to enable nvram partition node\n");
+
+    return true;
+}
+
+static int dt_set_nvram(void)
+{
+    if (!dt_nvram_from_adt())
+        dt_nvram_lock();
 
     return 0;
 }
@@ -15611,6 +15654,8 @@ static int dt_prepare_t8152(void)
     if (dt_set_cpus())
         return -1;
     if (dt_set_mac_addresses())
+        return -1;
+    if (dt_set_nvram())
         return -1;
     /*
      * USB-C: the ATC PHYs', USB4 routers', PCIe-C and their DARTs' tunables and the routers'
