@@ -388,7 +388,12 @@ static void t8152_run_proxy(void)
         printf("display: initialization failed, continuing with firmware framebuffer\n");
     fb_init(false);
     fb_display_logo();
+#ifdef FB_SILENT_MODE
+    /* Drawing a line takes 5.5 ms at 4K. A failure below brings the log to the screen. */
+    fb_set_active(!cur_boot_args.video.display);
+#else
     fb_set_active(true);
+#endif
 #endif
 #ifndef STAGE1
     /* What the T8152 Linux device trees expect the loader to have done. */
@@ -412,6 +417,8 @@ static void t8152_run_proxy(void)
         }
         printf("No valid payload found\n");
     }
+    /* No return to the boot from here on: show the log, also what it holds already. */
+    fb_set_active(true);
     if (!proxy_request && !secboot_unrequested_proxy_allowed()) {
         printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
                "  Rebooting in 10 s.\n");
