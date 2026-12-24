@@ -319,9 +319,9 @@ void boot_storage_log_checkpoint(const char *tag)
 #endif
 }
 
+#ifdef ESP_STAGE2
 void boot_storage_log_payload_rejection(const char *uuid)
 {
-#ifdef ESP_STAGE2
     if (strlen(uuid) != 36 || !nvme_init())
         return;
 
@@ -329,10 +329,8 @@ void boot_storage_log_payload_rejection(const char *uuid)
     boot_storage_log_checkpoint("embedded_payload_rejected");
     boot_storage_clear_esp_log();
     nvme_shutdown();
-#else
-    UNUSED(uuid);
-#endif
 }
+#endif
 
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt)
 {

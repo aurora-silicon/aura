@@ -44,6 +44,7 @@ struct kernel_header;
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt);
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
+void boot_storage_log_payload_rejection(const char *uuid);
 """,
     "chainload.h": """
 #pragma once
@@ -284,6 +285,7 @@ bool nvme_init(void) { return true; }
 bool nvme_shutdown(void) { return true; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 void boot_storage_clear_esp_log(void) {}
+void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
 int payload_profile_rank(const void *f, bool is_26_6_2) { (void)f; (void)is_26_6_2; return 1; }
 int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 u8 *secboot_payload_next(u8 *p) { return p; }

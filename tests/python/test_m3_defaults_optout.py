@@ -330,6 +330,9 @@ static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
 static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 static void boot_storage_clear_esp_log(void) {}
+#ifdef ESP_STAGE2
+static void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
+#endif
 /* A stage 1 configured with its target (stage1_config.c), or not (NULL) */
 static const char *stage1_target;
 static __attribute__((unused)) const char *stage1_config_target(void) { return stage1_target; }
