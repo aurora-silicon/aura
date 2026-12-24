@@ -1175,7 +1175,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             if (is_read)
                 regs[rt] = hv_guest_actlr_read();
             else
-                hv_guest_actlr_write(regs[rt]);
+                hv_guest_actlr_write_sync(regs[rt]);
             return true;
 
         case SYSREG_ISS(SYS_IMP_APL_IPI_SR_EL1):

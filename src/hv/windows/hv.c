@@ -283,6 +283,12 @@ void hv_guest_actlr_write(u64 value)
         msr(SYS_IMP_APL_ACTLR_EL12, value);
 }
 
+void hv_guest_actlr_write_sync(u64 value)
+{
+    hv_guest_actlr_write(value);
+    __atomic_store_n(&hv_secondary_info.actlr_el1, value, __ATOMIC_RELEASE);
+}
+
 /*
  * The software GIC CPU interface (trapped ICC_* accesses, no list registers).
  * T8142 uses its own model (hv_handle_t8142_gic_cpuif).  T8152 always uses
@@ -2645,7 +2651,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
         msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
     }
     msr(ACTLR_EL2, info->actlr_el2);
-    hv_guest_actlr_write(info->actlr_el1);
+    hv_guest_actlr_write(__atomic_load_n(&info->actlr_el1, __ATOMIC_ACQUIRE));
     if (cpu_features->apple_sysregs_unlocked) {
         msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
         if (info->sprr_config & SPRR_CONFIG_EN)
