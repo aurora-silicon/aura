@@ -1513,6 +1513,46 @@ out_preserve:
     return false;
 }
 
+static int nvme_ans_die(void)
+{
+    int adt_path[8];
+    int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
+    if (node < 0)
+        return -1;
+
+    u32 len = 0;
+    const u32 *cg = adt_getprop(adt, node, "clock-gates", &len);
+    if (cg && len >= sizeof(*cg) && (len % sizeof(*cg)) == 0) {
+        u32 val;
+        memcpy(&val, cg, sizeof(val));
+        return FIELD_GET(PMGR_DIE_ID, val);
+    }
+
+    u64 base = 0;
+    if (adt_get_reg(adt, adt_path, "reg", 3, &base, NULL) >= 0 && base)
+        return (base >> 37) & 3;
+    if (adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) >= 0 && base)
+        return (base >> 37) & 3;
+
+    return 0;
+}
+
+/*
+ * Check whether ANS's PMGR power domain is active before touching /arm-io/sart-ans:
+ * reading SART registers while ANS is power-gated faults the bus.
+ */
+static bool nvme_ans_is_powered(void)
+{
+    int die = nvme_ans_die();
+    if (die < 0)
+        return false;
+
+    int on = pmgr_power_is_on(die, "ANS");
+    if (on < 0)
+        on = pmgr_power_is_on(die, "ANS2");
+    return on > 0;
+}
+
 /*
  * ANS's SART entries for the next stage, and whether ANS will be off when it starts: this
  * stage's own session unless Linux adopts it, else what an earlier stage powered off with, else
@@ -1539,6 +1579,8 @@ int nvme_sart_entries(struct sart_entry *entries, int max, bool *off)
         return min(max, nvme_sart_saved_cnt);
     }
     if (!nvme_post_m4())
+        return 0;
+    if (!nvme_ans_is_powered())
         return 0;
     sart_dev_t *sart = sart_init("/arm-io/sart-ans");
     int count = sart ? sart_get_entries(sart, entries, max) : 0;
