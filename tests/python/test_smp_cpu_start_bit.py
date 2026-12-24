@@ -318,3 +318,17 @@ def test_t6050_six_core_banks_unchanged(start_bit):
 def test_t8142_by_index_unchanged(start_bit):
     cpus = [(0, 0, c) for c in range(6)] + [(0, 1, c) for c in range(4)]
     assert start_bit(0x8142, cpus) == [1 << i for i in range(10)]
+
+
+def test_t8132_by_index_no_pcore_alias(start_bit):
+    # 6 E cores (cluster 0, cores 0..5) + 4 P cores (cluster 1, cores 0..3):
+    # 4 * cluster + core would alias P0/P1 onto E4/E5 (bits 4..5) and miss bits 8..9.
+    cpus = [(0, 0, c) for c in range(6)] + [(0, 1, c) for c in range(4)]
+    bits = start_bit(0x8132, cpus, clusters=None, banks=None)
+    assert bits == [1 << i for i in range(10)]
+    assert len(set(bits)) == 10
+    assert sum(bits) == 0x3FF
+
+    # 8-core T8132 (4E + 4P): dense bits 0..7 remain unchanged.
+    binned = [(0, 0, c) for c in range(4)] + [(0, 1, c) for c in range(4)]
+    assert start_bit(0x8132, binned, clusters=None, banks=None) == [1 << i for i in range(8)]
