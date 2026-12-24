@@ -67,6 +67,29 @@ The direct `boot=` route described in the J700 installation guide instead
 loads the DTB named in the boot specification. Refresh that named
 file together with its kernel and modules; it is a different packaging route.
 
+## Linux in place of U-Boot
+
+A Stage 2 can carry Linux itself. It then starts without U-Boot, an EFI boot
+manager or files beside it, and one signature (see
+[secure-boot.md](secure-boot.md#signature-forms)) covers all of it:
+
+```sh
+printf '%s\n' 'chosen.bootargs=<kernel command line>' > variables.txt
+python3 tools/compose_stage2.py \
+  --aura aura-stage2.bin \
+  --kernel-commit "$kernel_commit" \
+  --dtb "$kernel_out/arch/arm64/boot/dts/apple/t8152-j873g.dtb" \
+  --kernel "$kernel_out/arch/arm64/boot/Image" \
+  --initramfs initramfs.img \
+  --variables variables.txt \
+  --output linux-stage2.bin
+```
+
+The initramfs may be gzip, zstd or newc cpio. Linux gets it as it is. There is
+no boot menu and no EFI runtime. Keep the U-Boot Stage 2 at the configured path,
+and start this one from an `aura-try` marker, so that the next start after a
+failed one has the menu again.
+
 ## Identifying the boot Apple Device Tree from Linux
 
 The MTD named `adt` in `/proc/mtd` maps the Apple Device Tree (ADT) in RAM
