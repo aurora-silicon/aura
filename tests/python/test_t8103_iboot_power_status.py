@@ -98,7 +98,7 @@ _Static_assert(sizeof(u64) == 8 && sizeof(s64) == 8, "target LP64 integer sizes"
 #define FB_DEPTH_MASK 0xff
 #define FB_DEPTH_FLAG_RETINA 0x10000
 static u32 chip_id = T8103;
-typedef struct { void *dart_disp, *dart_dcp, *iovad_dcp, *dptx_ep; } dcp_dev_t;
+typedef struct { void *dart_disp, *dart_dcp, *iovad_dcp, *dptx_ep; bool dp2hdmi; } dcp_dev_t;
 typedef void afk_epic_ep_t;
 typedef struct dcp_iboot_if dcp_iboot_if_t;
 '''
@@ -177,8 +177,10 @@ static unsigned delays;
 static int display_start_dcp(void) { return 0; }
 static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
 static int dcp_dptx_hpd(void *dptx, u32 port, bool hpd) { (void)dptx; (void)port; (void)hpd; assert(!"no DPTX on the internal panel"); return -1; }
+static int dcp_dptx_sink_irq(void *dptx, u32 port) { (void)dptx; (void)port; assert(!"no DPTX on the internal panel"); return -1; }
 static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return false; }
-static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
+static bool display_second;
+static int dcp_hdmi_hpd_level(dcp_dev_t *d, bool needed) { (void)d; (void)needed; assert(!"no DPTX on the internal panel"); return -1; }
 static u64 current_tick;
 static int dcp_work(dcp_dev_t *d) {
     (void)d;

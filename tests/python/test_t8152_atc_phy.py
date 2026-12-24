@@ -238,6 +238,37 @@ static void run_two_lane_case(const char *path, u32 expected_idx, bool swap)
     assert((mmio_phy[ATC_CLKSW_ENABLE / 4] & ATC_CLKSW_PCLK1_EN) == 0);
 }
 
+/* Stage 1 leaves USB_AON on for the USB of ATC1 and ATC3. */
+static void run_usb_aon_case(const char *path)
+{
+    const struct atc_port_desc *desc = atc_port_by_path(path);
+    atc_phy_t phy = {.desc = desc, .base = desc->base, .lanes = 4};
+
+    memset(mmio_phy, 0, sizeof(mmio_phy));
+    mmio_phy[ATC_CFG / 4] = 4;
+    active_base = desc->base;
+    memcpy(active_gates, desc->gates, sizeof(active_gates));
+    memcpy(mmio_gates, gate_idle, sizeof(mmio_gates));
+    /* On before: shared, and still on afterwards. The rest is switched as usual. */
+    mmio_gates[0] = 0x3ff;
+    assert(atc_phy_activate(&phy) == 0);
+    assert(mmio_gates[0] == 0x3ff && !mmio_gates[1] && (mmio_gates[2] & 0xf0) == 0xf0);
+    assert(atc_phy_deactivate(&phy) == 0);
+    assert(mmio_gates[0] == 0x3ff && mmio_gates[1] == 6 && mmio_gates[2] == 0x244);
+    /* Off before: off again. */
+    mmio_gates[0] = 0x300;
+    assert(atc_phy_activate(&phy) == 0);
+    assert((mmio_gates[0] & 0xf0) == 0xf0);
+    assert(atc_phy_deactivate(&phy) == 0);
+    assert(!(mmio_gates[0] & 0xf0));
+    /* Any other state of it, and a display part that is on, belong to someone else. */
+    mmio_gates[0] = 0x344;
+    assert(atc_phy_activate(&phy) == -1 && mmio_gates[0] == 0x344);
+    mmio_gates[0] = 0x3ff;
+    mmio_gates[1] = 0;
+    assert(atc_phy_activate(&phy) == -1 && mmio_gates[0] == 0x3ff && !mmio_gates[1]);
+}
+
 int main(void)
 {
     /* Port descriptors. */
@@ -265,6 +296,8 @@ int main(void)
     run_two_lane_case("/arm-io/atc-phy1", 1, true);
     run_two_lane_case("/arm-io/atc-phy0", 0, false);
     run_two_lane_case("/arm-io/atc-phy3", 3, true);
+    run_usb_aon_case("/arm-io/atc-phy1");
+    run_usb_aon_case("/arm-io/atc-phy3");
 
     puts("ok");
     return 0;
