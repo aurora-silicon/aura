@@ -117,7 +117,7 @@ static bool adt_dptx_phy_t8152 = true;
 struct mapping { u64 dva, pa, size; bool live; };
 struct fake_dart { struct mapping maps[16]; };
 typedef struct fake_dart dart_dev_t;
-typedef struct { dart_dev_t *dart_disp, *dart_dcp; void *iovad_dcp, *dptx_ep; } dcp_dev_t;
+typedef struct { dart_dev_t *dart_disp, *dart_dcp; void *iovad_dcp, *dptx_ep; bool dp2hdmi; } dcp_dev_t;
 typedef void afk_epic_ep_t;
 typedef struct { int id; } dcp_iboot_if_t;
 struct boot_video { u64 base, display, stride, width, height, depth; };
@@ -269,7 +269,6 @@ static u64 neighbour_at;
 static bool neighbour_on_dcp;
 static dcp_dev_t *dcp_init(const display_config_t *cfg)
 {
-    (void)cfg;
     if (fail_dcp_init) {
         /* A failed init that could not quiesce the RTKit it booted. */
         has_dcp_left_running = dcp_init_leaves_running;
@@ -277,6 +276,7 @@ static dcp_dev_t *dcp_init(const display_config_t *cfg)
     }
     assert(dcps_started < 4);
     dcp_dev_t *d = &dcps[dcps_started];
+    d->dp2hdmi = cfg->dp2hdmi_gpio[0];
     d->dart_disp = &darts[2 * dcps_started];
     d->dart_dcp = &darts[2 * dcps_started + 1];
     /* iBoot maps the boot framebuffer for the first DCP only. */
@@ -307,6 +307,9 @@ static int hpd_pin = -1, hpd_queries;
 static bool hpd_reported;
 static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; return hpd_pin; }
 static int dcp_dptx_hpd(void *ep, u32 port, bool hpd) { (void)ep; (void)port; hpd_reported = hpd; hpd_pokes++; return 0; }
+/* The converter's modes appear once it was serviced irqs_needed times. */
+static int sink_irqs, irqs_needed;
+static int dcp_dptx_sink_irq(void *ep, u32 port) { (void)ep; assert(!port); sink_irqs++; return 0; }
 /* The J873g ADT gives dp2hdmi-gpio0 function-hdmi_hpd and its dptx-port speaks AFKv2. */
 static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; return chip_id == T8152; }
 static u64 current_tick;
@@ -384,6 +387,10 @@ static int dcp_ib_get_hpd(dcp_iboot_if_t *ib, int *timing_cnt, int *color_cnt)
 {
     (void)ib;
     hpd_queries++;
+    if (sink_irqs < irqs_needed) {
+        *timing_cnt = *color_cnt = 0;
+        return 0;
+    }
     *timing_cnt = nmodes;
     *color_cnt = 1;
     return 1;
@@ -640,6 +647,33 @@ static void t8152_hpd_low_skips_status_wait(void)
     assert(hpd_pokes == 2 && hpd_reported && hpd_queries == 1);
 }
 
+#ifdef ESP_STAGE2
+static void t8152_hdmi_converter_is_serviced(void)
+{
+    /* The converter gets no FRL link without the firmware's help: it is serviced every 100 ms
+     * until the modes are there, and no longer. */
+    boot(T8152);
+    t8152_config = &display_config_j873_hdmi;
+    irqs_needed = 3;
+    assert(display_configure("1280x720@60") == 1);
+    assert(sink_irqs == 3 && hpd_queries == 3 * 5 + 1);
+}
+
+static void no_converter_is_left_alone(void)
+{
+    /* A route without the converter, as USB-C has it. */
+    boot(T8152);
+    irqs_needed = 1;
+    assert(display_configure("1280x720@60") == 0);
+    assert(!sink_irqs && hpd_queries == DISPLAY_STATUS_RETRIES(display_is_dptx));
+    /* The converter of another chip */
+    boot(T8103);
+    t8152_config = &display_config_j873_hdmi;
+    assert(display_configure("1280x720@60") == 0);
+    assert(!sink_irqs);
+}
+#endif
+
 static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-growth-remaps", t8152_growth_remaps},
     {"t8152-no-room-on-disp", t8152_no_room_on_disp},
@@ -652,6 +686,10 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-dcpext0-state", t8152_dcpext0_state},
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
+#ifdef ESP_STAGE2
+    {"t8152-hdmi-converter-is-serviced", t8152_hdmi_converter_is_serviced},
+    {"no-converter-is-left-alone", no_converter_is_left_alone},
+#endif
 };
 
 int main(int argc, char **argv)
@@ -680,26 +718,46 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "t8152-failed-start-state", "t8152-dcpext0-state",
               "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait")
+# Only Stage 2 keeps the firmware serviced during the status wait.
+STAGE2_CASES = CASES_LIST + ("t8152-hdmi-converter-is-serviced", "no-converter-is-left-alone")
 
 
-@pytest.fixture(scope="module")
-def binary(tmp_path_factory):
+def build(tmp_path_factory, flags, cases):
     work = tmp_path_factory.mktemp("t8152-display-fb")
     code = work / "unit.c"
     code.write_text(unit())
     program = work / "unit"
     result = subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra",
                              "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
-                             "-fno-sanitize-recover=undefined", str(code), "-o", str(program)],
+                             "-fno-sanitize-recover=undefined", *flags, str(code), "-o", str(program)],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr[-6000:]
     listed = subprocess.run([str(program), "--list"], capture_output=True, text=True, check=True)
-    assert tuple(listed.stdout.split()) == CASES_LIST
+    assert tuple(listed.stdout.split()) == cases
     return program
+
+
+@pytest.fixture(scope="module")
+def binary(tmp_path_factory):
+    return build(tmp_path_factory, (), CASES_LIST)
+
+
+@pytest.fixture(scope="module")
+def stage2(tmp_path_factory):
+    return build(tmp_path_factory, ("-DESP_STAGE2",), STAGE2_CASES)
 
 
 @pytest.mark.parametrize("case", CASES_LIST)
 def test_case(binary, case):
+    run(binary, case)
+
+
+@pytest.mark.parametrize("case", STAGE2_CASES)
+def test_stage2_case(stage2, case):
+    run(stage2, case)
+
+
+def run(binary, case):
     result = subprocess.run([str(binary), case], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and ("PASS " + case) in result.stdout, \
         result.stdout[-3000:] + result.stderr[-3000:]

@@ -805,6 +805,12 @@ int display_configure(const char *config)
             printf("display: failed to service DCP during status wait\n");
             return 0;
         }
+        /* The M6's HDMI converter needs the firmware's help while it trains an FRL link
+         * (HDMI 2.1), and its requests do not show on the HPD line. Without them every training
+         * fails, and the modes come only after 6 s, for TMDS. */
+        if (chip_id == T8152 && display_is_dptx && dcp->dp2hdmi &&
+            !(retries % (100 / DISPLAY_STATUS_DELAY)))
+            dcp_dptx_sink_irq(dcp->dptx_ep, 0);
 #else
         if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
             mdelay(DISPLAY_STATUS_DELAY);
