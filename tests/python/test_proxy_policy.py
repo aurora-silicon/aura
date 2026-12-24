@@ -54,6 +54,8 @@ static bool proxy_arg, allowed, unrequested_allowed, payload_ok;
 static int payloads, proxies, reboots;
 static bool trial, host;
 static unsigned waited;
+static bool shown; /* the log is on the screen */
+static void fb_set_active(bool on) { shown = on; }
 static bool aura_trial_enabled(void) { return trial; }
 static bool aura_debug_enabled(void) { return false; }
 static bool wdt_boot_watchdog_armed(void) { return !trial; }
@@ -68,8 +70,8 @@ static bool aura_proxy_enabled(void) { return proxy_arg; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
-static int uartproxy_run(void *start) { proxies++; longjmp(out, 1); }
-static _Noreturn void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
+static int uartproxy_run(void *start) { assert(shown); proxies++; longjmp(out, 1); }
+static _Noreturn void flush_and_reboot(void) { assert(shown); reboots++; longjmp(out, 1); }
 '''
 
 
@@ -92,6 +94,7 @@ static void boot(bool arg, bool may, bool ok)
     allowed = unrequested_allowed = may;
     payload_ok = ok;
     payloads = proxies = reboots = waited = 0;
+    shown = false;
     if (!setjmp(out))
         t8152_run_proxy();
 }
@@ -101,6 +104,8 @@ int main(void)
     /* Enforcing (or secure): aura-proxy does not skip the payloads ... */
     boot(true, false, true);
     assert(payloads == 1 && !proxies && !reboots);
+    /* The log comes to the screen only on a failure (checked in the stubs above). */
+    assert(!shown);
     /* ... and a payload that fails reboots instead of falling back to the proxy. */
     boot(true, false, false);
     assert(payloads == 1 && !proxies && reboots == 1);
