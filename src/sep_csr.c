@@ -24,6 +24,7 @@
 #include "asc.h"
 #include "dart.h"
 #include "memory.h"
+#include "smp.h"
 #include "soc.h"
 #include "string.h"
 #include "utils.h"
@@ -1931,8 +1932,159 @@ static void stage2_attach_policy(const void *dt, int chosen, bool *required, u32
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
 static u64 stage2_region;
 
+/* The session sep_csr_stage2_start() opened. stage2_sep is the secondary CPU's until the wait. */
+static struct {
+    bool started; /* the SEP or its DART was touched: this session or no boot */
+    bool failed;
+    int cpu; /* running stage2_attach_worker(), or -1 */
+    u64 begin, ready;
+    struct stage2_sep_inputs in;
+    char esp[37];
+} stage2_early = {.cpu = -1};
+
+/* As dt_set_sep() publishes it for the kernel later. */
+static const void *stage2_adt_manifest(const char *name, int *len)
+{
+    const u64 ram_end = ram_base + mem_size_actual;
+    int node = adt_path_offset(adt, "/chosen/boot-object-manifests");
+    u64 range[2];
+
+    if (node < 0 || ADT_GETPROP_ARRAY(adt, node, name, range) != (int)sizeof(range) ||
+        range[0] < ram_base || range[0] >= ram_end || !range[1] || range[1] > ram_end - range[0] ||
+        range[1] > SEP_HANDOFF_SHMEM_SIZE_DEFAULT)
+        return NULL;
+    *len = (int)range[1];
+    return (const void *)range[0];
+}
+
+/* As dt_set_chosen() publishes it for the kernel later. */
+static bool stage2_adt_os_uuid(u8 uuid[16])
+{
+    static const u8 none[16];
+    int node = adt_path_offset(adt, "/chosen");
+    u32 len = 0;
+    const void *prop = node < 0 ? NULL : adt_getprop(adt, node, "apfs-preboot-uuid", &len);
+
+    if (node >= 0 && !prop)
+        prop = adt_getprop(adt, node, "boot-uuid", &len);
+    if (!prop)
+        return false;
+    if (len == 36 || len == 37)
+        return !sep_xarm_parse_uuid(prop, (int)len, uuid);
+    if (len != 16)
+        return false;
+    memcpy(uuid, prop, 16);
+    return memcmp(uuid, none, 16) != 0;
+}
+
+static u64 stage2_attach_worker(void)
+{
+    int ret = sep_csr_attach(&stage2_sep.tp, &stage2_sep.h);
+
+    stage2_early.ready = get_ticks();
+    return ret ? 1 : 0;
+}
+
+/*
+ * A T8152 SEP takes about 0.77 s to read its key store. It only needs its requests answered in
+ * that time, from RAM, so a secondary CPU does that while this one reads and hashes the boot=
+ * files. Nothing is sealed here: sep_csr_stage2_finish() writes and locks the log where it always
+ * did, and refuses a session whose inputs are not those of the final device tree. Whatever is
+ * missing here leaves the SEP alone, and the whole step to sep_csr_stage2_finish().
+ */
+void sep_csr_stage2_start(const void *fdt, const char *esp)
+{
+    struct stage2_sep_inputs *in = &stage2_early.in;
+    struct sep_csr_handoff *h = &stage2_sep.h;
+    u8 uuid[16];
+    int cpu = 0;
+
+    if (chip_id != T8152 || stage2_early.started || !esp || strlen(esp) != 36 ||
+        !stage2_warm_sep_present() || !payload_takes_sep_handoff(fdt) || stage2_tree_dma(fdt, in))
+        return;
+    in->opla = stage2_adt_manifest("lpol", &in->opla_len);
+    in->ipis = stage2_adt_manifest("ibot", &in->ipis_len);
+    if (!in->opla || !in->ipis || smp_start_secondaries())
+        return;
+    while (cpu < MAX_CPUS && (cpu == boot_cpu_idx || !smp_is_alive(cpu)))
+        cpu++;
+    if (cpu == MAX_CPUS || stage2_esp_os_identity(esp, uuid, &stage2_sep.esp_os_uuid) ||
+        (!stage2_sep.esp_os_uuid && !stage2_adt_os_uuid(uuid)) ||
+        sep_xarm_load_default(&stage2_sep.store))
+        return;
+
+    stage2_region = top_of_memory_alloc(SEP_HANDOFF_TOTAL_SIZE);
+    memset((void *)stage2_region, 0, SEP_HANDOFF_TOTAL_SIZE);
+    sep_csr_layout_region(h, stage2_region, in->base, SEP_HANDOFF_SHMEM_SIZE_DEFAULT);
+    dc_cvac_range((void *)h->region_pa, h->region_size);
+    int ret = stage2_setup_sep(in, 0, 0, 0);
+    if (ret > 0) {
+        sep_xarm_free(&stage2_sep.store);
+        return;
+    }
+    stage2_early.started = true;
+    strcpy(stage2_early.esp, esp);
+    memcpy(stage2_sep.xarm.os_uuid, uuid, sizeof(uuid));
+    stage2_sep.xarm.has_os_uuid = true;
+    h->boot_timeout_us = sep_csr_boot_timeout_us(fdt, sep_node_offset(fdt));
+    /* What was cleaned above has to be in memory before another CPU tells the SEP. */
+    sysop("dsb sy");
+    stage2_early.begin = get_ticks();
+    /* A call that was not acknowledged in time may still run: the wait finds out. */
+    if (ret || smp_call0(cpu, stage2_attach_worker) == -1)
+        stage2_early.failed = true;
+    else
+        stage2_early.cpu = cpu;
+}
+
+void sep_csr_stage2_wait(void)
+{
+    u64 failed = 1, begin = get_ticks();
+
+    if (stage2_early.cpu < 0)
+        return;
+    /* Well above the sum of sep_csr_attach()'s own time-outs. */
+    if (!smp_wait_timed(stage2_early.cpu, &failed, stage2_sep.h.boot_timeout_us / 1000 + 60000))
+        printf("SEP CSR: early attach %s after %lu ms, waited %lu ms for it\n",
+               failed ? "failed" : "done", ticks_to_msecs(stage2_early.ready - stage2_early.begin),
+               ticks_to_msecs(get_ticks() - begin));
+    stage2_early.failed = failed;
+    stage2_early.cpu = -1;
+}
+
+/* Seals the session sep_csr_stage2_start() opened, if it is the one this tree describes. */
+static int stage2_seal_early(void *dt, const struct stage2_sep_inputs *in,
+                             const struct sep_csr_log *log)
+{
+    const struct stage2_sep_inputs *was = &stage2_early.in;
+    struct sep_csr_handoff *h = &stage2_sep.h;
+    const char *esp = stage2_esp(dt);
+    struct sep_xarm_ctx tree = {0};
+    int ret = -1;
+
+    bool same = in->base == was->base && in->offset == was->offset && in->sid == was->sid &&
+                in->opla_len == was->opla_len && !memcmp(in->opla, was->opla, was->opla_len) &&
+                in->ipis_len == was->ipis_len && !memcmp(in->ipis, was->ipis, was->ipis_len) &&
+                esp && !strcmp(esp, stage2_early.esp);
+    if (sep_csr_reserve_dart_read_uuid(dt, stage2_sep.dart_pages, stage2_sep.dart_page_cnt, &tree))
+        same = false;
+    if (!stage2_sep.esp_os_uuid &&
+        (!tree.has_os_uuid || memcmp(tree.os_uuid, stage2_sep.xarm.os_uuid, sizeof(tree.os_uuid))))
+        same = false;
+    if (!same)
+        printf("SEP CSR: this is not the device tree the SEP was started for\n");
+    else if (!stage2_early.failed)
+        ret = sep_csr_ratchet_and_lock(&stage2_sep.tp, h, log, (void *)h->sks_in_pa,
+                                       (void *)h->sks_out_pa, log->slot_flags);
+    stage2_report_sep(dt, log, ret, false);
+    sep_xarm_free(&stage2_sep.store);
+    return ret;
+}
+
 void sep_csr_stage2_reserve(const void *dt)
 {
+    if (stage2_early.started)
+        return;
     stage2_region = 0;
     u64 fw[2];
     if ((stage2_warm_sep_present() || stage2_cold_sep_loaded(fw)) && dt &&
@@ -1960,8 +2112,13 @@ int sep_csr_stage2_finish(void *dt)
     bool required;
     u32 flags;
     stage2_attach_policy(dt, chosen, &required, &flags);
+#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
+    /* Attached already: the SEP can no longer be left to the kernel. */
+    required |= stage2_early.started;
+#endif
     if (!payload_takes_sep_handoff(dt)) {
-        printf("SEP CSR: payload DT has no SEP handoff support; SEP left to the kernel\n");
+        printf("SEP CSR: payload DT has no SEP handoff support%s\n",
+               required ? "" : "; SEP left to the kernel");
         return required ? -1 : 0;
     }
     if (g_csr_log.record_failed) {
@@ -1979,9 +2136,11 @@ int sep_csr_stage2_finish(void *dt)
     if (!stage2_region || stage2_tree_inputs(dt, &in))
         return required ? -1 : 0;
 
-    u32 size = is_m1_sep() ? SEP_HANDOFF_SHMEM_SIZE_M1 : SEP_HANDOFF_SHMEM_SIZE_DEFAULT;
-    memset((void *)stage2_region, 0, SEP_HANDOFF_TOTAL_SIZE);
-    sep_csr_layout_region(h, stage2_region, in.base, size);
+    if (!stage2_early.started) {
+        u32 size = is_m1_sep() ? SEP_HANDOFF_SHMEM_SIZE_M1 : SEP_HANDOFF_SHMEM_SIZE_DEFAULT;
+        memset((void *)stage2_region, 0, SEP_HANDOFF_TOTAL_SIZE);
+        sep_csr_layout_region(h, stage2_region, in.base, size);
+    }
     size_t len;
     if (sep_csr_finalize_log(&g_csr_log, flags, (void *)h->mbl_pa, SEP_HANDOFF_MBL_CAP, &len))
         return -1;
@@ -1989,7 +2148,8 @@ int sep_csr_stage2_finish(void *dt)
     dc_cvac_range((void *)h->region_pa, h->region_size);
 
     /* Once we take ownership, Linux cannot safely retry a partial attach. */
-    int ret = stage2_try_attach_sep(dt, &in, &g_csr_log);
+    int ret = stage2_early.started ? stage2_seal_early(dt, &in, &g_csr_log)
+                                   : stage2_try_attach_sep(dt, &in, &g_csr_log);
     if (ret > 0)
         return required ? -1 : 0;
     if (ret < 0)

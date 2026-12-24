@@ -300,6 +300,13 @@ int sep_csr_record(u32 event_type, u32 verdict, const char *component, const voi
 /* Reserve before dt_set_memory(), finish after the warm firmware split. */
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
 void sep_csr_stage2_reserve(const void *dt);
+/*
+ * T8152: attach the SEP on a secondary CPU while the boot CPU loads boot= files. fdt is the checked
+ * payload tree, esp the ESP's PARTUUID as the next stage will see it; NVMe must be up. Every start
+ * is followed by a wait before the secondaries are used again.
+ */
+void sep_csr_stage2_start(const void *fdt, const char *esp);
+void sep_csr_stage2_wait(void);
 #endif
 #if defined(ESP_STAGE2) || defined(SEP_CSR_HOST)
 int sep_csr_stage2_finish(void *dt);

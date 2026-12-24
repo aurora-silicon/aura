@@ -726,6 +726,22 @@ bool payload_logo(void **custom_128, void **custom_256)
     return false;
 }
 
+#ifdef ESP_STAGE2
+const char *payload_esp(void)
+{
+    /* LEGACY-ASAHI(2027-02-28): kboot_set_chosen() reads both names as one property. */
+    static const char *const lines[] = {"chosen.aurora,efi-system-partition=",
+                                        "chosen.asahi,efi-system-partition="};
+
+    /* As there, the last line counts. */
+    for (size_t i = chosen_cnt; i-- > 0;)
+        for (size_t j = 0; j < ARRAY_SIZE(lines); j++)
+            if (!strncmp(chosen[i], lines[j], strlen(lines[j])))
+                return chosen[i] + strlen(lines[j]);
+    return NULL;
+}
+#endif
+
 int payload_run(void)
 {
 #ifndef STAGE1
