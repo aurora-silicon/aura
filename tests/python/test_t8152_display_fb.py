@@ -75,6 +75,7 @@ def unit():
         function(disp, "static int display_service_dcp("),
         function(disp, "static bool display_wait_sink("),
         function(disp, "int display_configure("),
+        function(disp, "static int display_init_t8152_hdmi("),
         function(disp, "static void display_swap_state("),
         function(disp, "static bool display_t8152_has_second_route("),
         function(disp, "int display_configure_second("),
@@ -654,6 +655,44 @@ static void t8152_hpd_low_skips_status_wait(void)
     assert(hpd_pokes == 2 && hpd_reported && hpd_queries == 1);
 }
 
+/* The modes of a 4K TV: 1920x1080 is there only as one that the converter adds. */
+static void tv_modes(void)
+{
+    nmodes = 3;
+    mode(0, 1920, 1080);
+    modes[0].pad[0] = 0x40;
+    mode(1, 640, 480);
+    mode(2, 3840, 2160);
+}
+
+static void t8152_hdmi_alone_takes_the_largest_mode(void)
+{
+    boot(T8152);
+    tv_modes();
+    assert(display_init_t8152_hdmi(&display_config_j873_hdmi) == 1);
+    assert(cur_boot_args.video.width == 3840 && cur_boot_args.video.height == 2160);
+    assert(!shutdowns && dcps_started == 1);
+}
+
+static void t8152_hdmi_alone_falls_back(void)
+{
+    /* Both SET_MODE attempts fail: the default choice on the same DCP. */
+    boot(T8152);
+    tv_modes();
+    set_mode_failures = 2;
+    assert(display_init_t8152_hdmi(&display_config_j873_hdmi) == 1);
+    assert(cur_boot_args.video.width == 640 && !shutdowns && dcps_started == 1);
+}
+
+static void t8152_hdmi_alone_no_dcp(void)
+{
+    /* A DCP that does not start is not started again. */
+    boot(T8152);
+    fail_dcp_init = true;
+    assert(display_init_t8152_hdmi(&display_config_j873_hdmi) < 0);
+    assert(!dcps_started && !dcp && t8152_config == &display_config_m1);
+}
+
 static void usbc_sink_wait(void)
 {
     /* The wait for a USB-C display ends with its modes, not after a fixed time. */
@@ -712,6 +751,9 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
     {"usbc-sink-wait", usbc_sink_wait},
+    {"t8152-hdmi-alone-takes-the-largest-mode", t8152_hdmi_alone_takes_the_largest_mode},
+    {"t8152-hdmi-alone-falls-back", t8152_hdmi_alone_falls_back},
+    {"t8152-hdmi-alone-no-dcp", t8152_hdmi_alone_no_dcp},
 #ifdef ESP_STAGE2
     {"t8152-hdmi-converter-is-serviced", t8152_hdmi_converter_is_serviced},
     {"no-converter-is-left-alone", no_converter_is_left_alone},
@@ -743,7 +785,9 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "second-display-failure-restores-first", "second-display-identity",
               "t8152-failed-start-state", "t8152-dcpext0-state",
               "t8152-hpd-pin-decides",
-              "t8152-hpd-low-skips-status-wait", "usbc-sink-wait")
+              "t8152-hpd-low-skips-status-wait", "usbc-sink-wait",
+              "t8152-hdmi-alone-takes-the-largest-mode", "t8152-hdmi-alone-falls-back",
+              "t8152-hdmi-alone-no-dcp")
 # Only Stage 2 keeps the firmware serviced during the status wait.
 STAGE2_CASES = CASES_LIST + ("t8152-hdmi-converter-is-serviced", "no-converter-is-left-alone")
 
