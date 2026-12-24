@@ -14,14 +14,15 @@ struct stage {
     bool (*init)(void), (*shutdown)(void), (*passed_off)(void);
     bool (*read)(u32, u64, void *, u32), (*write)(u32, u64, const void *), (*flush)(u32);
     int (*sart_entries)(struct sart_entry *, int, bool *);
-    bool *keep;
+    bool *keep, *next_takes_over, *previous_boot_ok;
 };
 #define STAGE(p)                                                                                   \
     bool p##_nvme_init(void), p##_nvme_shutdown(void), p##_nvme_post_m4_passed_off(void);          \
     bool p##_nvme_read_blocks(u32, u64, void *, u32), p##_nvme_write(u32, u64, const void *);      \
     bool p##_nvme_flush(u32);                                                                      \
     int p##_nvme_sart_entries(struct sart_entry *, int, bool *);                                   \
-    extern bool p##_nvme_keep_running_for_linux;
+    extern bool p##_nvme_keep_running_for_linux, p##_nvme_next_takes_over,                         \
+        p##_nvme_previous_boot_ok;
 #define STAGE_ENTRY(p)                                                                             \
     {#p,                                                                                           \
      p##_nvme_init,                                                                                \
@@ -31,7 +32,9 @@ struct stage {
      p##_nvme_write,                                                                               \
      p##_nvme_flush,                                                                               \
      p##_nvme_sart_entries,                                                                        \
-     &p##_nvme_keep_running_for_linux}
+     &p##_nvme_keep_running_for_linux,                                                             \
+     &p##_nvme_next_takes_over,                                                                    \
+     &p##_nvme_previous_boot_ok}
 STAGE(stage1)
 STAGE(stage2)
 STAGE(syslog)
@@ -115,6 +118,10 @@ int main(int argc, char **argv)
             result = describe(s);
         } else if (IS("keep")) { /* =1: on the way to a kernel, =0: that failed */
             *s->keep = n;
+        } else if (IS("iboot-count")) { /* t8152_run_proxy() in Stage 1: the boots that failed */
+            *s->previous_boot_ok = !n;
+        } else if (IS("takes-over")) { /* chainload_image(): the next image says it can */
+            *s->next_takes_over = true;
         } else if (IS("jump")) { /* the next stage is known */
             next_stage.entry = &next_stage;
         } else if (IS("close")) {
@@ -127,10 +134,10 @@ int main(int argc, char **argv)
             ans_log(n);
         } else if (IS("fw-crash")) {
             ans_crash();
-        } else if (IS("fw-slow-start")) {
-            ans.start = n * 1000;
         } else if (IS("fw-work")) {
             ans.work = n * 1000;
+        } else if (IS("fw-recovers")) {
+            ans_recover();
         } else if (IS("fw-slow-disable")) {
             ans.disable = n * 1000;
         } else if (IS("fw-no-quiesce")) {

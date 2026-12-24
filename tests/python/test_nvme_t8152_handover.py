@@ -260,3 +260,102 @@ def test_other_images_cannot_use_a_running_session(run):
     """Why Stage 1 has to know which image it starts."""
     r = run(LEFT + "other open")
     assert r.ok("open") == [True, False] and "did not receive HELLO" in r.out
+
+
+# Stage 1 after a boot that went well, with an image that takes ANS over
+S1 = "stage1 iboot-count=0 open read takes-over close ms=54 "
+S1_TRIAL = "stage1 iboot-count=0 open read write flush takes-over close ms=54 "
+S2 = "stage2 open read keep=1 ms=1300 jump close"
+
+
+def boots(run, *each):
+    """The Mac boots once per argument. Nothing outlasts the reset in between but the flash, and
+    there the firmware finds whether a normal shutdown ended the boot before. Three boots of a
+    J873g after one without took 1.2, 1.5 and about 3 s to start the controller, all others 4 ms."""
+    done, before = [], ""
+    for words in each:
+        done.append(run(before + words))
+        before = "" if done[-1].end["shut-down"] else "fw-recovers "
+    return done
+
+
+def left_running(r):
+    return "handing the live ANS session on" in r.out
+
+
+@pytest.mark.parametrize("stage1", [S1, S1_TRIAL])
+def test_stage1_leaves_ans_running_for_an_image_that_takes_it_over(run, stage1):
+    """Nobody waits: not for the firmware's start-up work, and not for a normal shutdown after an
+    aura-try marker that is on flash already."""
+    r = run(stage1 + S2)
+    assert all(r.ok("open") + r.ok("read") + r.ok("close")), r.out
+    assert max(r.ms("close")) < 20
+    assert r.end["marker"] == (stage1 == S1_TRIAL)
+    assert handshakes(r) == 1 and r.end["sart"] == 4 + 3 and r.end["hello"]
+
+
+@pytest.mark.parametrize("write", ["write", "write fw-flush-fails flush", "write flush write"])
+def test_a_write_that_was_not_flushed_gets_the_full_close(run, write):
+    r = run(S1_TRIAL.replace("write flush", write) + S2)
+    assert "shutdown+disable" in r.out and not left_running(r)
+    assert r.end["marker"] and r.end["hello"], r.out
+
+
+@pytest.mark.parametrize("trouble", ["fw-never-ready", "fw-refuses=5", "fw-refuses=1"])
+def test_trouble_with_running_sessions_does_not_repeat(run, trouble):
+    """A firmware that cannot go on with Stage 2 in the same session does so in every boot."""
+    first, second = boots(run, S1 + trouble + " stage2 open close", S1 + trouble + " " + S2)
+    assert left_running(first) and first.ok("open") == [True, False], first.out
+    assert not left_running(second) and all(second.ok("open") + second.ok("close")), second.out
+
+
+@pytest.mark.parametrize("failure", [
+    "",                                         # Stage 2 hangs before it opens ANS
+    "fw-crash stage2 open close",
+    "fw-slow-disable=20000 stage2 open close",  # the controller does not stop
+    "stage2 open read keep=1",                  # Stage 2 hangs with ANS open
+    STAGE2_UBOOT,                               # U-Boot hangs, or Linux before it uses ANS
+    S2,                                         # Linux starts and finds no SSD
+])
+def test_after_any_failed_boot_ans_is_closed(run, failure):
+    """None of them ends in a normal shutdown, however the reset comes. iBoot's count is not needed
+    for that, and it misses the last one: a kernel had started."""
+    first, second = boots(run, S1 + failure, S1 + S2)
+    assert left_running(first) and not left_running(second), second.out
+    assert "slow start 1" in second.out
+    assert all(second.ok("open") + second.ok("read") + second.ok("close")), second.out
+
+
+@pytest.mark.parametrize("count", ["iboot-count=1 ", ""])
+def test_iboots_count_is_enough_too(run, count):
+    """Stage 2 wrote a log and shut ANS down for that, then the boot failed. Or Stage 1 cannot
+    read iBoot's record."""
+    first, second = boots(run, S1 + "stage2 open read write flush keep=1 jump close",
+                          S1.replace("iboot-count=0 ", count) + S2)
+    assert left_running(first) and first.end["shut-down"], first.out
+    assert not left_running(second) and "slow start 0" in second.out, second.out
+    assert all(second.ok("open") + second.ok("close"))
+
+
+def test_a_slow_start_counts_for_the_whole_stage(run):
+    """chainload_load() starts ANS again after an I/O error, and the firmware has recovered then."""
+    r = boots(run, S1, "stage1 iboot-count=0 open close open read takes-over close ms=54 " + S2)[1]
+    assert r.ms("open")[0] > 1000 > 100 > r.ms("open")[1]
+    assert not left_running(r) and all(r.ok("open") + r.ok("close")), r.out
+
+
+def test_other_images_get_ans_closed(run):
+    r = run("stage1 iboot-count=0 open read close ms=54 other open read jump close")
+    assert not left_running(r) and r.end["hello"], r.out
+
+
+def test_a_failed_hand_over_stops_the_jump(run):
+    """Deleting the I/O queues is the last thing Stage 1 asks of ANS."""
+    r = run(S1.replace("close", "fw-crash close"))
+    assert r.ok("close") == [False], r.out
+
+
+def test_a_firmware_that_never_quiesces_stops_stage2_not_stage1(run):
+    """aura#1043: Stage 1 gave up on this wait. It no longer asks; Stage 2 still has to."""
+    r = run(S1.replace("read", "read fw-no-quiesce") + S2)
+    assert all(r.ok("open") + r.ok("read")) and r.ok("close") == [True, False], r.out

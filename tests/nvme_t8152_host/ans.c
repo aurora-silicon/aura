@@ -386,7 +386,8 @@ static void write_cc(u32 val)
         ctrl.was_ready = false;
         ctrl.tail[0] = 0;
         ctrl.phase[0] = 1;
-        ctrl.ready_at = ans.never_ready && ctrl.starts > 1 ? 0 : now + ans.start;
+        ctrl.ready_at = ans.never_ready && ctrl.starts > 1 ? 0 : now + ans.start + ans.recovery;
+        ans.recovery = 0;
     } else if (was && !(val & EN)) {
         ctrl.was_ready = ctrl.ready_at && now >= ctrl.ready_at;
         ctrl.stopped_at = now + ans.disable;
@@ -522,6 +523,12 @@ bool ans_answers_hello(void)
 unsigned ans_broken_rules(void)
 {
     return broken;
+}
+void ans_recover(void)
+{
+    /* A J873g's log of such a boot: ready after 1183 ms, quiesced 2.87 s after the handshake */
+    ans.recovery = 1180000;
+    ans.work = 2870000;
 }
 
 void ans_reset(void)

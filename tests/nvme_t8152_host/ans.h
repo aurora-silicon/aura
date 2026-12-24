@@ -7,6 +7,7 @@
 /* How the model's firmware behaves. Times in us; ans_reset() sets what a J873g logged. */
 struct ans_behaviour {
     u64 start;       /* CC.EN set to CSTS.RDY set */
+    u64 recovery;    /* how much longer the first start takes, see ans_recover() */
     u64 work;        /* its own work in a start that follows a normal shutdown */
     u64 disable;     /* CC.EN clear to CSTS.RDY clear */
     bool no_quiesce; /* never acknowledges the quiesce */
@@ -22,6 +23,8 @@ void ans_wait(u64 usec);
 /* The firmware logs @count records, and waits for each to be acknowledged. */
 void ans_log(unsigned count);
 void ans_crash(void);
+/* The Mac's last boot ended with no normal shutdown of the controller, as one that failed does. */
+void ans_recover(void);
 /* What the ADT says of ANS: BIT(0) nvme-secure-reg-layout (T8152), BIT(1) nvme-secure-bar (M4) */
 extern u32 ans_adt;
 /* A stage that leaves its session running deletes its I/O queues and nothing else. */

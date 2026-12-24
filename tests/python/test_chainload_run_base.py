@@ -246,6 +246,7 @@ static const struct rtkit_live_state *dcp_live_rtkit_state(void)
 static int display_prepare_live_handoff(void) { return 0; }
 static bool display_handed_on_live(void) { return handed_on; }
 static bool display_needs_live_receiver(void) { return handed_on || inherited_dcp; }
+static bool nvme_next_takes_over;
 static bool display_inherited_live_heap(u64 *start)
 {
     if (inherited_dcp)
@@ -880,6 +881,29 @@ static void carries_live_display_in_chosen(void)
     assert(!memcmp(adt_buf + TEST_SEPFW_OFF, sepfw, sizeof(sepfw)));
 }
 
+/* nvme_shutdown() leaves T8152's ANS running only for an image that says it takes it over. */
+static void ans_is_left_running_for_an_image_that_takes_it(void)
+{
+    const u32 old = CHAINLOAD_HDR_F_RUN_BASE | CHAINLOAD_HDR_F_LIVE_DCP |
+                    CHAINLOAD_HDR_F_LIVE_RTKIT;
+    const u32 flags[] = {old | CHAINLOAD_HDR_F_LIVE_ANS, old};
+
+    for (unsigned i = 0; i < 2; i++) {
+        setup(T6000, HEAP_USED);
+        nvme_next_takes_over = i; /* left by an image placed before */
+        u8 *image = make_image(FOOTPRINT + 1, CHAINLOAD_HDR_MAGIC, CHAINLOAD_HDR_VERSION, flags[i],
+                               FOOTPRINT);
+        assert(chainload_image(image, FOOTPRINT + 1, vars, NVARS) == 0);
+        assert(nvme_next_takes_over == !i);
+        /* One that cannot be placed leaves nothing behind, whatever its header says. */
+        nvme_next_takes_over = true;
+        alloc_fail = true;
+        assert(chainload_image(image, FOOTPRINT + 1, vars, NVARS) == -1);
+        assert(!nvme_next_takes_over);
+        free(image);
+    }
+}
+
 /* A stage that inherited a running DCP passes its tree on as is: the next one needs both bits */
 static void inherited_dcp_needs_a_record_receiver(void)
 {
@@ -1129,6 +1153,7 @@ int main(void)
     t6000_stage1_before_larger_stage2(0x430000, 0x808000, 0x430000, false); /* aura 1.0.0b1 */
     carries_live_display_in_chosen();
     inherited_dcp_needs_a_record_receiver();
+    ans_is_left_running_for_an_image_that_takes_it();
     composed_image_is_placed();
     m3_live_logs_are_never_written(T8122);
     m3_live_logs_are_never_written(T6030);

@@ -87,6 +87,50 @@ def t8152_source():
     return MAIN[start:MAIN.index("void aura_main(void)", start)]
 
 
+def test_j873g_stage1_asks_iboot_whether_the_last_boot_failed(tmp_path):
+    """Stage 1 may leave the SSD running only after a boot that did not fail (nvme.c). The answer
+    has to come before a payload, and opens no recovery window as it does on other chips."""
+    harness = J873G_STUBS + r'''
+#define CHAINLOADING 1
+#define STAGE1 1
+typedef unsigned char u8;
+static bool proxy_fallback(const char *why) { (void)why; return false; }
+static bool stage1_boot_record_valid; /* what opens the recovery window */
+static bool nvme_previous_boot_ok;
+static int unreadable, record;
+static int pmu_read_boot_record(u8 *counts, u8 *stage)
+{
+    assert(!payloads);
+    *counts = record;
+    *stage = record >> 8;
+    return unreadable;
+}
+''' + t8152_source() + r'''
+static bool ok_after(int result, int counts_and_stage)
+{
+    unreadable = result;
+    record = counts_and_stage;
+    payloads = 0;
+    payload_ok = nvme_previous_boot_ok = true;
+    t8152_run_proxy();
+    assert(payloads == 1 && !stage1_boot_record_valid);
+    return nvme_previous_boot_ok;
+}
+
+int main(void)
+{
+    assert(ok_after(0, 0));
+    /* One failed boot, or three. The stage it had reached does not matter. */
+    assert(!ok_after(0, 0x1001) && !ok_after(0, 0x3001) && !ok_after(0, 3));
+    /* A panic of a kernel that ran is no reason: the high digit counts those. */
+    assert(ok_after(0, 0x3010));
+    assert(!ok_after(-1, 0));
+    return 0;
+}
+'''
+    build_and_run(tmp_path, "j873g-boot-record", harness)
+
+
 def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):
     header = (ROOT / "src/proxy_fallback.h").read_text()
     window = next(line for line in header.splitlines()
