@@ -1279,12 +1279,10 @@ static int display_init_t8152(void)
     if (!display_wait_sink() || dcp_ib_set_power(iboot, true) < 0 || !display_wait_sink())
         goto fail;
 
-    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0) {
-        printf("display: trying HDMI as second display (DCPEXT0)\n");
-        if (display_configure_second("max") <= 0)
-            printf("display: no second display\n");
+    /* One display is enough for the boot menu: the OS lights HDMI beside it. A TV in standby
+     * would keep this one waiting for 6.5 s. display2= still asks for both. */
+    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0)
         return 1;
-    }
 
 fail:
     printf("display: USB-C initialization failed, trying HDMI\n");
