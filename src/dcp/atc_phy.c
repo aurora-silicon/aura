@@ -25,8 +25,8 @@
 #define ATC_TIMEOUT          10000
 #define ATC_ALT_MODE_TIMEOUT 2000000
 /* From waking the port controllers to a plug in their status: it took 244 ms on the J873g. */
-#define ATC_PLUG_TIMEOUT     500000
-#define ATC_SAVED_MAX        192
+#define ATC_PLUG_TIMEOUT 500000
+#define ATC_SAVED_MAX    192
 
 struct atc_port_desc {
     u32 index;
