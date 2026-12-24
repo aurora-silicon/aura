@@ -24,6 +24,8 @@
 #define ATC_CLKSW_PCLK1_EN   BIT(1)
 #define ATC_TIMEOUT          10000
 #define ATC_ALT_MODE_TIMEOUT 2000000
+/* From waking the port controllers to a plug in their status: it took 244 ms on the J873g. */
+#define ATC_PLUG_TIMEOUT     500000
 #define ATC_SAVED_MAX        192
 
 struct atc_port_desc {
@@ -434,12 +436,14 @@ const char *atc_phy_find_port(void)
 
     int found = -1;
     u64 deadline = timeout_calculate(ATC_ALT_MODE_TIMEOUT);
+    u64 plug_deadline = timeout_calculate(ATC_PLUG_TIMEOUT);
     for (;;) {
         bool any_active = false;
+        /* Taken before the status is read, so that every port is read once after it. */
+        bool plugs_known = timeout_expired(plug_deadline);
         for (size_t i = 0; i < ARRAY_SIZE(atc_ports); i++) {
             if (!active[i])
                 continue;
-            any_active = true;
             u8 mode[4], status[8], data[8];
             memset(status, 0, sizeof(status));
             memset(data, 0, sizeof(data));
@@ -454,6 +458,10 @@ const char *atc_phy_find_port(void)
                 active[i] = false;
                 continue;
             }
+            if (!(status[0] & TPS6598X_STATUS_PLUG_PRESENT) && plugs_known) {
+                active[i] = false;
+                continue;
+            }
             if ((status[0] & TPS6598X_STATUS_PLUG_PRESENT) && atc_data_is_dp_sink(data_status)) {
                 found = (int)i;
                 break;
@@ -463,6 +471,7 @@ const char *atc_phy_find_port(void)
                                 TPS6598X_DATA_DP_SINK))) {
                 active[i] = false;
             }
+            any_active |= active[i];
         }
         if (found >= 0 || !any_active || timeout_expired(deadline))
             break;
