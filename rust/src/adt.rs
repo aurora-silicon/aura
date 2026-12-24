@@ -971,13 +971,45 @@ impl NodeHeader {
     /// Searches the node for a property with the given name, and returns it if
     /// found.
     pub fn named_prop(&self, name: &str) -> Result<&'static ADTProperty, AdtError> {
-        for p in self.properties() {
-            let p = p?;
-            if p.name() == name {
-                return Ok(p);
+        /*
+         * As next_sibling_walk(): two loads for each property that does not begin like the name,
+         * instead of a copy and a check of its whole 32-byte name. The first word holds the
+         * name's first four bytes, or all of a shorter name with its NUL.
+         */
+        let start = unsafe { adt } as usize;
+        let end = start
+            .checked_add(unsafe { adt_get_size() } as usize)
+            .ok_or(AdtError::BadOffset)?;
+        let mut head = [0u8; 4];
+        for (h, b) in head.iter_mut().zip(name.bytes()) {
+            *h = b;
+        }
+        let head = u32::from_le_bytes(head);
+        let mask = u32::MAX >> (8 * (4 - core::cmp::min(name.len() + 1, 4)));
+        let mut p = self.first_property()?.as_ptr() as usize;
+        let mut left = self.property_count;
+
+        loop {
+            // SAFETY: from_ptr() or the checks below cover this property's header
+            let (first, size) = unsafe { (*(p as *const u32), *((p + 32) as *const u32) as usize) };
+            if first & mask == head {
+                let prop = ADTProperty::from_ptr(p)?;
+                if prop.name() == name {
+                    return Ok(prop);
+                }
+            }
+            left -= 1;
+            if left == 0 {
+                return Err(AdtError::NotFound);
+            }
+            if size > 0xfffff || size > end - 36 - p {
+                return Err(AdtError::BadOffset);
+            }
+            p += 36 + ((size + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1));
+            if p > end - 36 {
+                return Err(AdtError::BadOffset);
             }
         }
-        Err(AdtError::NotFound)
     }
 
     pub fn name(&self) -> Result<&str, AdtError> {
@@ -1010,18 +1042,47 @@ impl NodeHeader {
         Err(AdtError::NotFound)
     }
 
-    /// Recursive fallback walk to the current node's next sibling.
+    /// Fallback walk to the current node's next sibling: skip this node and all below it.
+    ///
+    /// It runs before mmu_init(), when every load and store, the stack's included, is an uncached
+    /// access. So it is one loop that keeps its state in registers and reads one word per property
+    /// and two per node; the checks are those of NodeHeader::check() and ADTProperty::check_span().
     fn next_sibling_walk(&self) -> Result<&'static NodeHeader, AdtError> {
-        if self.child_count < 1 {
-            return self.next_node();
-        }
+        let start = unsafe { adt } as usize;
+        let end = start
+            .checked_add(unsafe { adt_get_size() } as usize)
+            .ok_or(AdtError::BadOffset)?;
+        let mut p = self.as_ptr() as usize;
+        let mut left = 1usize;
 
-        let mut c = self.first_child()?;
-
-        for _ in 0..self.child_count {
-            c = c.next_sibling_walk()?;
+        if p < start || p % ADT_ALIGN != 0 {
+            return Err(AdtError::BadOffset);
         }
-        Ok(c)
+        while left != 0 {
+            if end < 8 || p > end - 8 {
+                return Err(AdtError::BadOffset);
+            }
+            // SAFETY: p is aligned and the header lies inside the tree
+            let (props, children) =
+                unsafe { (*(p as *const u32), *((p + 4) as *const u32) as usize) };
+            if props == 0 || props > 2048 || children > 2048 {
+                return Err(AdtError::BadOffset);
+            }
+            p += 8;
+            for _ in 0..props {
+                if end < 36 || p > end - 36 {
+                    return Err(AdtError::BadOffset);
+                }
+                // SAFETY: as above, for the property's size field
+                let size = unsafe { *((p + 32) as *const u32) } as usize;
+                if size > 0xfffff || size > end - 36 - p {
+                    return Err(AdtError::BadOffset);
+                }
+                p += 36 + ((size + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1));
+            }
+            left = left - 1 + children;
+        }
+        NodeHeader::from_ptr(p as *const NodeHeader)
     }
 
     /// Returns a reference to the current node's closest sibling
