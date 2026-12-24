@@ -13,12 +13,14 @@ struct stage {
     const char *name;
     bool (*init)(void), (*shutdown)(void), (*passed_off)(void);
     bool (*read)(u32, u64, void *, u32), (*write)(u32, u64, const void *), (*flush)(u32);
+    int (*sart_entries)(struct sart_entry *, int, bool *);
     bool *keep;
 };
 #define STAGE(p)                                                                                   \
     bool p##_nvme_init(void), p##_nvme_shutdown(void), p##_nvme_post_m4_passed_off(void);          \
     bool p##_nvme_read_blocks(u32, u64, void *, u32), p##_nvme_write(u32, u64, const void *);      \
     bool p##_nvme_flush(u32);                                                                      \
+    int p##_nvme_sart_entries(struct sart_entry *, int, bool *);                                   \
     extern bool p##_nvme_keep_running_for_linux;
 #define STAGE_ENTRY(p)                                                                             \
     {#p,                                                                                           \
@@ -28,10 +30,14 @@ struct stage {
      p##_nvme_read_blocks,                                                                         \
      p##_nvme_write,                                                                               \
      p##_nvme_flush,                                                                               \
+     p##_nvme_sart_entries,                                                                        \
      &p##_nvme_keep_running_for_linux}
 STAGE(stage1)
 STAGE(stage2)
-static const struct stage stages[] = {STAGE_ENTRY(stage1), STAGE_ENTRY(stage2)};
+STAGE(syslog)
+STAGE(other)
+static const struct stage stages[] = {STAGE_ENTRY(stage1), STAGE_ENTRY(stage2), STAGE_ENTRY(syslog),
+                                      STAGE_ENTRY(other)};
 
 /* 64 blocks with one command, as aura loads files */
 static bool read_back(const struct stage *s)
@@ -64,6 +70,15 @@ static bool sep_step(const struct stage *s)
     return s->shutdown() && ok;
 }
 
+/* kboot_prepare_dt(): the device tree tells Linux that ANS is on, and what it may write to */
+static bool describe(const struct stage *s)
+{
+    struct sart_entry entries[16];
+    bool off;
+
+    return s->sart_entries(entries, 16, &off) == (int)ans_sart_used() && !off;
+}
+
 #define MARKER     200 /* the block an aura-try marker is spent in */
 #define MARKER_NEW 0xa11c0de
 
@@ -78,7 +93,7 @@ int main(int argc, char **argv)
         int result = -1;
 
 #define IS(name) (!strncmp(word, name, strlen(name)) && strchr("=", word[strlen(name)]))
-        if (IS("stage1") || IS("stage2")) {
+        if (IS("stage1") || IS("stage2") || IS("syslog") || IS("other")) {
             for (s = stages; strcmp(s->name, word);)
                 s++;
             next_stage.entry = NULL;
@@ -96,6 +111,8 @@ int main(int argc, char **argv)
             result = run_payload(s);
         } else if (IS("sep")) {
             result = sep_step(s);
+        } else if (IS("tree")) {
+            result = describe(s);
         } else if (IS("keep")) { /* =1: on the way to a kernel, =0: that failed */
             *s->keep = n;
         } else if (IS("jump")) { /* the next stage is known */
@@ -122,8 +139,12 @@ int main(int argc, char **argv)
             ans.crash_in_quiesce = true;
         } else if (IS("fw-never-ready")) {
             ans.never_ready = true;
+        } else if (IS("fw-refuses")) {
+            ans.refuses = n;
         } else if (IS("fw-flush-fails")) {
             ans.flush_fails = true;
+        } else if (IS("adt")) {
+            ans_adt = n;
         } else {
             fprintf(stderr, "unknown word %s\n", word);
             return 2;
@@ -133,8 +154,8 @@ int main(int argc, char **argv)
             printf(" ok=%d", result);
         printf(" ms=%lu\n", (get_ticks() - start) / 1000);
     }
-    printf("end hello=%d sart=%u unanswered=%u marker=%d broken=%u\n", ans_answers_hello(),
-           ans_sart_used(), ans_unanswered(), ans_on_flash(MARKER) == MARKER_NEW,
-           ans_broken_rules());
+    printf("end hello=%d sart=%u unanswered=%u marker=%d shut-down=%d broken=%u\n",
+           ans_answers_hello(), ans_sart_used(), ans_unanswered(),
+           ans_on_flash(MARKER) == MARKER_NEW, ans_shut_down(), ans_broken_rules());
     return 0;
 }

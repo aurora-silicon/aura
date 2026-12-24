@@ -525,6 +525,55 @@ static bool nvme_post_m4_hands_on_live(void)
 }
 
 /*
+ * T8152: the stage before left its session running for this one, which announced that it takes it
+ * over (CHAINLOAD_HDR_F_LIVE_ANS). iBoot and every other stage leave the controller disabled.
+ */
+static bool nvme_left_running(void)
+{
+#ifdef ESP_STAGE2
+    int path[8];
+    u64 base;
+    int node = adt_path_offset_trace(adt, "/arm-io/ans", path);
+
+    /* nvme_init() tells the layouts apart in this order too. */
+    return node >= 0 && !adt_get_property(adt, node, "nvme-secure-bar") &&
+           adt_get_property(adt, node, "nvme-secure-reg-layout") &&
+           adt_get_reg(adt, path, "reg", 3, &base, NULL) >= 0 &&
+           (read32(base + NVME_CC) & NVME_CC_EN);
+#else
+    return false;
+#endif
+}
+
+/*
+ * Go on in that session: a second HELLO never comes. The controller starts again as it does for
+ * Linux after every s2idle, disabled before a queue register changes. The firmware logs each start
+ * and stops taking commands with its log unread, so this stage needs an RTKit instance of its own.
+ */
+static bool nvme_take_over(void)
+{
+    u64 start = get_ticks();
+    u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+    bool disabled = false;
+
+    rtkit_inherit(nvme_rtkit);
+    nvme_poll_syslog(); /* what came since that stage left, a crash too */
+    u32 csts = read32(nvme_base + NVME_CSTS);
+    u32 boot_status = read32(nvme_base + NVME_BOOT_STATUS);
+    /* One try waits for 1 s, and the firmware may still be busy with its own start. */
+    if (boot_status == NVME_BOOT_STATUS_OK && !(csts & NVME_CSTS_CFS)) {
+        do {
+            disabled = nvme_ctrl_disable();
+        } while (!disabled && !timeout_expired(timeout));
+    }
+    printf("nvme: adopting the live ANS session: CSTS=0x%x BOOT_STATUS=0x%x, controller %s after "
+           "%lu ms\n",
+           csts, boot_status, disabled ? "disabled" : "NOT disabled",
+           ticks_to_msecs(get_ticks() - start));
+    return disabled;
+}
+
+/*
  * nvme_shutdown() will hand this stage's session on running to the next aura stage. Asked before
  * the handoff too: chainload_load() builds nvme.sart= after nvme_init() and before nvme_shutdown(),
  * and a session that goes on live must not be reported off there either.
@@ -1106,13 +1155,15 @@ bool nvme_init(void)
             printf("nvme: ANS is off and no earlier stage passed its SART entries\n");
             goto out_asc;
         }
+    } else if (nvme_secure_regs) {
+        adopted = nvme_left_running();
     }
 
     nvme_sart = sart_init("/arm-io/sart-ans");
     if (!nvme_sart)
         goto out_asc;
 
-    if (adopted) {
+    if (adopted && !nvme_secure_regs) {
         printf("nvme: adopting the live post-M4 ANS session\n");
         goto setup_controller;
     }
@@ -1121,7 +1172,10 @@ bool nvme_init(void)
     if (!nvme_rtkit)
         goto out_sart;
 
-    if (from_off) {
+    if (adopted) {
+        if (!nvme_take_over())
+            goto out_preserve;
+    } else if (from_off) {
         /* An older stage's running session is shut down first, as that stage should have. */
         if ((earlier && !nvme_ans_power_off()) || !nvme_ans_power_on())
             goto out_preserve;
@@ -1247,7 +1301,12 @@ out_delete_cq:
     if (!nvme_exec_command(&adminq, &cmd, NULL))
         printf("nvme: delete cq command failed\n");
 out_disable_ctrl:
-    nvme_ctrl_shutdown();
+    /*
+     * No normal shutdown after a failed take-over: the firmware then has to recover in the next
+     * start, which tells the next Stage 1 that this one failed.
+     */
+    if (!(nvme_secure_regs && adopted))
+        nvme_ctrl_shutdown();
     nvme_ctrl_disable();
     nvme_poll_syslog();
 out_shutdown:
@@ -1340,11 +1399,11 @@ fail:
 
 /*
  * Post-M4: an earlier stage powered ANS off and passed its SART entries on (nvme.sart=), and this
- * stage hasn't started it again.
+ * stage hasn't started it again. Or, on T8152, it left ANS running for this stage alone.
  */
 bool nvme_post_m4_passed_off(void)
 {
-    return !nvme_initialized && nvme_sart_saved_cnt && nvme_post_m4();
+    return !nvme_initialized && ((nvme_sart_saved_cnt && nvme_post_m4()) || nvme_left_running());
 }
 
 /*
@@ -1390,7 +1449,11 @@ bool nvme_shutdown(void)
     }
     if (!nvme_initialized) {
         // nvme_ensure_shutdown();
-        return true;
+        if (!nvme_left_running())
+            return true;
+        /* This stage did not need the session it was left: take it over to close it. */
+        if (!nvme_init())
+            return false;
     }
     /*
      * T8152: the firmware may have work of its own for up to 0.7 s after its start, and quiesces

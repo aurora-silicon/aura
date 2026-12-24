@@ -70,7 +70,14 @@ static bool aura_proxy_enabled(void) { return proxy_arg; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
-static int uartproxy_run(void *start) { assert(shown); proxies++; longjmp(out, 1); }
+static bool ans_running; /* left so by Stage 1, for this stage */
+static bool nvme_shutdown(void) { ans_running = false; return true; }
+static int uartproxy_run(void *start)
+{
+    assert(shown && !ans_running);
+    proxies++;
+    longjmp(out, 1);
+}
 static _Noreturn void flush_and_reboot(void) { assert(shown); reboots++; longjmp(out, 1); }
 '''
 
@@ -95,6 +102,7 @@ static void boot(bool arg, bool may, bool ok)
     payload_ok = ok;
     payloads = proxies = reboots = waited = 0;
     shown = false;
+    ans_running = true;
     if (!setjmp(out))
         t8152_run_proxy();
 }

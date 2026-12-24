@@ -60,6 +60,7 @@ bool rtkit_idle_late(rtkit_dev_t *rtk);
 bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec);
 int rtkit_probe_hello(asc_dev_t *asc);
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask);
+void rtkit_inherit(rtkit_dev_t *rtk);
 void rtkit_stop(rtkit_dev_t *rtk);
 void rtkit_free(rtkit_dev_t *rtk);
 bool rtkit_has_owned_buffers(const rtkit_dev_t *rtk);

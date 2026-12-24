@@ -21,7 +21,10 @@ HOST = ROOT / "tests/nvme_t8152_host"
 
 HEADERS = ("adt.h", "asc.h", "assert.h", "dart.h", "iova.h", "malloc.h", "memory.h", "pcie.h",
            "pmgr.h", "sart.h", "soc.h", "string.h", "types.h", "utils.h", "xnuboot.h")
-STAGES = {"stage1": "", "stage2": "#define ESP_STAGE2\n"}
+# syslog: a debug Stage 2 that prints the firmware's log. other: an image that does not take a
+# session over, such as an older Stage 2.
+STAGES = {"stage1": "", "stage2": "#define ESP_STAGE2\n",
+          "syslog": "#define ESP_STAGE2\n#define RTKIT_SYSLOG\n", "other": ""}
 
 
 @pytest.fixture(scope="module")
@@ -168,3 +171,92 @@ def test_no_jump_when_ans_does_not_quiesce(run, trouble, says):
 def test_log_records_during_the_close_are_acknowledged(run):
     r = run(STAGE1_TRIAL + "stage2 payload sep fw-log=7 ms=100 jump close")
     assert all(r.ok("close")) and r.end["hello"] and not r.end["unanswered"]
+
+
+# A stage that leaves its session to Stage 2 while the firmware is still busy with its start
+LEFT = "stage1 open read leave ms=54 "
+
+
+def handshakes(r):
+    return r.out.count("booting with version")
+
+
+def test_stage2_takes_over_a_running_session(run):
+    """No second handshake and no new buffers, and ANS closes as always for the next owner."""
+    r = run(LEFT + "stage2 open read keep=1 ms=1300 jump close")
+    assert all(r.ok("open") + r.ok("read") + r.ok("close")), r.out
+    assert r.ms("open")[1] < 10 and r.ms("close")[0] < 20
+    assert handshakes(r) == 1 and r.end["sart"] == 4 + 3
+    assert r.end["hello"] and not r.end["unanswered"]
+
+
+def test_stage2_closes_a_running_session_it_did_not_use(run):
+    r = run(LEFT + "stage2 ms=1000 jump close")
+    assert r.ok("close") == [True] and r.end["hello"] and handshakes(r) == 1
+
+
+def test_stage2_to_uboot_keeps_the_running_session_for_the_sep(run):
+    r = run(LEFT + STAGE2_UBOOT)
+    assert r.ok("payload") + r.ok("sep") + r.ok("close") == [True, True, True], r.out
+    assert max(r.ms("payload") + r.ms("sep") + r.ms("close")) < 20
+    assert r.end["hello"] and handshakes(r) == 1 and r.end["sart"] == 4 + 3
+
+
+def test_a_closed_session_gets_the_usual_handshake(run):
+    r = run(STAGE1 + "stage2 open read close")
+    assert "adopting" not in r.out and handshakes(r) == 2 and r.end["hello"]
+
+
+def test_log_records_between_the_stages_are_acknowledged(run):
+    """The firmware takes no command once its log of 8 is unread; a start alone fills 7."""
+    r = run(LEFT + "fw-log=7 stage2 open read jump close")
+    assert all(r.ok("open") + r.ok("read") + r.ok("close")), r.out
+    assert r.end["hello"] and not r.end["unanswered"]
+
+
+def test_a_debug_stage2_does_not_look_for_the_log_it_did_not_grant(run):
+    r = run(LEFT + "syslog open read close open read close")
+    assert all(r.ok("open") + r.ok("read") + r.ok("close")), r.out
+    # The second session is its own, and so is that one's log.
+    assert r.out.count("syslog: [model]record") == 7 and not r.end["unanswered"]
+
+
+def test_a_busy_firmware_is_waited_for(run):
+    r = run(LEFT + "fw-slow-disable=1600 stage2 open fw-slow-disable=0 read jump close")
+    assert all(r.ok("open") + r.ok("read") + r.ok("close")), r.out
+
+
+@pytest.mark.parametrize("trouble, says", [
+    ("fw-crash", "model ANS panic"),
+    ("fw-slow-disable=20000", "NOT disabled"),
+    ("fw-never-ready", "timeout while waiting for CSTS.RDY to be set"),
+    ("fw-refuses=5", "create cq command failed"),
+    ("fw-refuses=1", "create sq command failed"),
+])
+def test_no_jump_when_the_session_cannot_be_taken_over(run, trouble, says):
+    """And no normal shutdown, which would hide from the next start that this one failed."""
+    r = run(LEFT + trouble + " stage2 open close jump close")
+    assert r.ok("open") == [True, False] and r.ok("close") == [False, False], r.out
+    assert says in r.out and not r.end["shut-down"]
+    assert trouble != "fw-crash" or r.ms("open")[1] < 10, r.out
+
+
+@pytest.mark.parametrize("left", [STAGE1, LEFT])
+def test_linux_is_told_that_ans_is_on(run, left):
+    """The device tree is written while Stage 2 has the session open."""
+    r = run(left + "stage2 payload sep tree jump close")
+    assert r.ok("tree") == [True] and all(r.ok("close")), r.out
+
+
+@pytest.mark.parametrize("adt", [0, 2, 3])
+def test_another_mac_is_not_asked_for_a_running_session(run, adt):
+    """M1 to M3 have no nvme-secure- property, M4 has nvme-secure-bar, which nvme_init() asks for
+    first. The registers are elsewhere there; the model counts each access as a broken rule."""
+    r = run(f"adt={adt} stage2 payload close")
+    assert r.ok("payload") + r.ok("close") == [True, True] and r.ms("payload") == [0], r.out
+
+
+def test_other_images_cannot_use_a_running_session(run):
+    """Why Stage 1 has to know which image it starts."""
+    r = run(LEFT + "other open")
+    assert r.ok("open") == [True, False] and "did not receive HELLO" in r.out

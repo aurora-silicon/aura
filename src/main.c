@@ -437,6 +437,8 @@ static void t8152_run_proxy(void)
         }
         printf("No valid payload found\n");
     }
+    /* A host, or a guest it starts, wakes ANS itself: close what Stage 1 may have left running. */
+    nvme_shutdown();
     /* No return to the boot from here on: show the log, also what it holds already. */
     fb_set_active(true);
 #if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
