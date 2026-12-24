@@ -273,6 +273,7 @@ int sep_csr_send_sealed_hash(const struct sep_csr_transport *tp, struct sep_csr_
 int sep_csr_ratchet_and_lock(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                              const struct sep_csr_log *log, void *sks_in_buf, void *sks_out_buf,
                              u32 target_flags);
+int sep_csr_attach(const struct sep_csr_transport *tp, struct sep_csr_handoff *h);
 int sep_csr_attach_and_lock(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                             const struct sep_csr_log *log, void *sks_in_buf, void *sks_out_buf);
 

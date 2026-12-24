@@ -1142,16 +1142,16 @@ SEP_CSR_EXPORT int sep_csr_ratchet_and_lock(const struct sep_csr_transport *tp,
     return 0;
 }
 
-SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
-                                           struct sep_csr_handoff *h, const struct sep_csr_log *log,
-                                           void *sks_in_buf, void *sks_out_buf)
+/*
+ * Everything before the lock: the SEP gets its shared memory, reads xART and offers its key store.
+ * No measurement goes in, so the event log may still grow until sep_csr_ratchet_and_lock().
+ */
+SEP_CSR_EXPORT int sep_csr_attach(const struct sep_csr_transport *tp, struct sep_csr_handoff *h)
 {
     /* Probe D2: xARM reads xART before SEP advertises SKS, about 1.77 s later. */
 #ifdef SEP_CSR_HOST
     if (!tp || !tp->xarm_service || !h || h->flags || h->discovered_endpoint_count ||
-        h->discovered_message_count || !log || !log->finalized || !log->count ||
-        log->count > AURORA_MBL_MAX_ENTRIES || log->record_failed ||
-        !valid_slot_flags(log->slot_flags) || !sks_in_buf || !sks_out_buf)
+        h->discovered_message_count)
         return -1;
 #endif
 
@@ -1167,6 +1167,20 @@ SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
                              SEP_HANDOFF_SKS_OUT_DECLARED, &tag))
         return -1;
     h->flags |= SEP_HANDOFF_FLAG_SKS_OOL_LIVE;
+    return 0;
+}
+
+SEP_CSR_EXPORT int sep_csr_attach_and_lock(const struct sep_csr_transport *tp,
+                                           struct sep_csr_handoff *h, const struct sep_csr_log *log,
+                                           void *sks_in_buf, void *sks_out_buf)
+{
+#ifdef SEP_CSR_HOST
+    if (!log || !log->finalized || !log->count || log->count > AURORA_MBL_MAX_ENTRIES ||
+        log->record_failed || !valid_slot_flags(log->slot_flags) || !sks_in_buf || !sks_out_buf)
+        return -1;
+#endif
+    if (sep_csr_attach(tp, h))
+        return -1;
     return sep_csr_ratchet_and_lock(tp, h, log, sks_in_buf, sks_out_buf, log->slot_flags);
 }
 
@@ -1660,17 +1674,23 @@ int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_re
 void rust_free_image(void *image, size_t size);
 
 /* The ESP is the one Stage 1 names in /chosen; Stage 2 has no Stage 1 config block of its own. */
-static int stage2_esp_os_identity(const void *dt, u8 uuid[16], bool *found)
+static const char *stage2_esp(const void *dt)
 {
-    int esp_len = 0;
+    int len = 0;
     const char *esp =
-        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,efi-system-partition", &esp_len);
+        fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,efi-system-partition", &len);
+
+    return esp && len == 37 && !esp[36] ? esp : NULL;
+}
+
+static int stage2_esp_os_identity(const char *esp, u8 uuid[16], bool *found)
+{
     char spec[64];
     void *data = NULL;
     size_t size = 0;
 
     *found = false;
-    if (!esp || esp_len != 37 || esp[36] ||
+    if (!esp ||
         snprintf(spec, sizeof(spec), "%s;aurora/sep-os-identity", esp) >= (int)sizeof(spec)) {
         printf("SEP CSR: no Stage 1 ESP in /chosen; OS identity from apfs-preboot-uuid\n");
         return 0;
@@ -1687,7 +1707,7 @@ static int stage2_esp_os_identity(const void *dt, u8 uuid[16], bool *found)
 }
 
 struct stage2_esp_os_identity_req {
-    const void *dt;
+    const char *esp;
     u8 uuid[16];
     bool found;
     int ret;
@@ -1700,23 +1720,118 @@ struct stage2_esp_os_identity_req {
 static void stage2_esp_os_identity_while_up(void *arg)
 {
     struct stage2_esp_os_identity_req *req = arg;
-    req->ret = stage2_esp_os_identity(req->dt, req->uuid, &req->found);
+    req->ret = stage2_esp_os_identity(req->esp, req->uuid, &req->found);
+}
+
+/* What the SEP gets from the device trees, besides the OS identity. */
+struct stage2_sep_inputs {
+    u64 base, offset; /* DMA window */
+    u32 sid;          /* DART stream */
+    int opla_len, ipis_len;
+    const void *opla, *ipis; /* iBoot's manifests */
+};
+
+/* The one SEP session of this stage. */
+static struct {
+    struct sep_csr_handoff h;
+    struct sep_csr_transport tp;
+    struct sep_xarm_store store;
+    struct sep_xarm_ctx xarm;
+    bool esp_os_uuid; /* the OS identity is the ESP's */
+    u64 dart_pages[16];
+    size_t dart_page_cnt;
+} stage2_sep;
+
+static int stage2_tree_dma(const void *dt, struct stage2_sep_inputs *in)
+{
+    int len = 0;
+    const fdt32_t *iommus = fdt_getprop(dt, sep_node_offset(dt), "iommus", &len);
+    if (!iommus || len < 8 || sep_csr_dma_window(dt, &in->base, &in->offset))
+        return -1;
+    in->sid = fdt32_ld(&iommus[1]);
+    return 0;
+}
+
+static int stage2_tree_inputs(const void *dt, struct stage2_sep_inputs *in)
+{
+    if (stage2_tree_dma(dt, in))
+        return -1;
+    int sep = sep_node_offset(dt);
+    in->opla = fdt_getprop(dt, sep, "local-policy-manifest", &in->opla_len);
+    in->ipis = fdt_getprop(dt, sep, "iboot-manifest", &in->ipis_len);
+    return in->opla && in->opla_len > 0 && in->ipis && in->ipis_len > 0 ? 0 : -1;
+}
+
+/*
+ * Shared memory, DART and mailbox: everything up to the first message. Returns 1 if unavailable
+ * before touching SEP/DART, 0 on success, -1 on fatal error.
+ */
+static int stage2_setup_sep(const struct stage2_sep_inputs *in, u64 fw_pa, u64 fw_size, u64 fw_iova)
+{
+    const struct sep_csr_handoff *h = &stage2_sep.h;
+
+    if (sep_csr_build_shmem((void *)h->shmem_pa, h->shmem_size, is_m1_sep() ? "CNIP" : "CINP",
+                            in->opla, (size_t)in->opla_len, in->ipis, (size_t)in->ipis_len))
+        return 1;
+
+    dart_dev_t *dart = dart_init_adt("/arm-io/dart-sep", 0, (int)in->sid, false);
+    if (!dart)
+        dart = dart_gen3_init_adt_cold("/arm-io/dart-sep", 0, (int)in->sid);
+    if (!dart)
+        return 1;
+
+    /* All five DMA buffers are 16 KiB-aligned and contiguous up to mbl_pa. */
+    if (dart_map(dart, h->shmem_iova + in->offset, (void *)h->shmem_pa, h->mbl_pa - h->shmem_pa) ||
+        (fw_iova &&
+         dart_map(dart, fw_iova + in->offset, (void *)fw_pa, align_up_sz(fw_size, SZ_16K))) ||
+        dart_collect_tables(dart, stage2_sep.dart_pages, ARRAY_SIZE(stage2_sep.dart_pages),
+                            &stage2_sep.dart_page_cnt))
+        return -1;
+
+    memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
+    dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
+    dc_cvac_range((void *)h->xarm_out_pa, h->xarm_size);
+
+    memset(&stage2_sep.xarm, 0, sizeof(stage2_sep.xarm));
+    stage2_sep.xarm.store = &stage2_sep.store;
+    stage2_sep.xarm.xarm_in = (void *)h->xarm_in_pa;
+    stage2_sep.xarm.xarm_out = (void *)h->xarm_out_pa;
+    stage2_sep.tp.xarm_ctx = &stage2_sep.xarm;
+    stage2_sep.tp.ctx = asc_init("/arm-io/sep");
+    return stage2_sep.tp.ctx ? 0 : -1;
+}
+
+/* Says how it went, and tells the tree what the SEP asked for: also when the boot stops here. */
+static void stage2_report_sep(void *dt, const struct sep_csr_log *log, int ret, bool cold)
+{
+    const struct sep_csr_handoff *h = &stage2_sep.h;
+    const struct sep_xarm_ctx *xarm = &stage2_sep.xarm;
+
+    if (!ret)
+        printf("SEP CSR: locked flags=0x%x (%u ev, %u eps)\n", h->csr_slot_flags, log->count,
+               h->discovered_endpoint_count);
+    else if (cold)
+        printf("SEP CSR: cold SEP start or attach failed, stopping (no retry this boot)\n");
+    else
+        printf("SEP CSR: warm SEP attach failed, stopping\n");
+    if (xarm->refused)
+        printf("SEP CSR: xART refused %u of %u\n", xarm->refused, xarm->log_count);
+    if (sep_csr_export_xarm_log(dt, xarm))
+        printf("SEP CSR: xART log not exported\n");
+    /* Which identity the enclave got (never the value), so a row can tell the sources apart. */
+    int xarm_node = fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm");
+    if (xarm_node >= 0 && fdt_setprop_string(dt, xarm_node, "os-identity-source",
+                                             stage2_sep.esp_os_uuid ? "esp"
+                                             : xarm->has_os_uuid    ? "chosen"
+                                                                    : "none"))
+        printf("SEP CSR: OS identity source not exported\n");
 }
 
 /* Returns 1 if unavailable before touching SEP/DART, 0 on success, -1 on fatal error. */
-static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const struct sep_csr_log *log,
-                                 u64 offset)
+static int stage2_try_attach_sep(void *dt, const struct stage2_sep_inputs *in,
+                                 const struct sep_csr_log *log)
 {
-    int sep_node = sep_node_offset(dt);
-    if (sep_node < 0)
-        return 1;
-
-    int opla_len = 0, ipis_len = 0, ilen = 0;
-    const void *opla = fdt_getprop(dt, sep_node, "local-policy-manifest", &opla_len);
-    const void *ipis = fdt_getprop(dt, sep_node, "iboot-manifest", &ipis_len);
-    const fdt32_t *iommus = fdt_getprop(dt, sep_node, "iommus", &ilen);
-    if (!opla || opla_len <= 0 || !ipis || ipis_len <= 0 || !iommus || ilen < 8)
-        return 1;
+    struct sep_csr_handoff *h = &stage2_sep.h;
 
     /* Cold SEP: check the firmware image now, while the SEP can still be left to Linux. */
     u64 fw_pa = 0, fw_size = 0, fw_iova = 0;
@@ -1734,68 +1849,30 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         }
     }
 
-    struct stage2_esp_os_identity_req esp_id = {.dt = dt};
-    static struct sep_xarm_store xarm_store;
-    int xart_ret = sep_xarm_load_nvme(&xarm_store, stage2_esp_os_identity_while_up, &esp_id);
+    struct stage2_esp_os_identity_req esp_id = {.esp = stage2_esp(dt)};
+    int xart_ret = sep_xarm_load_nvme(&stage2_sep.store, stage2_esp_os_identity_while_up, &esp_id);
     if (esp_id.ret) {
         if (!xart_ret)
-            sep_xarm_free(&xarm_store);
+            sep_xarm_free(&stage2_sep.store);
         return 1;
     }
     if (xart_ret) {
         printf("SEP CSR: xART unavailable\n");
         return 1;
     }
-    const u8 *esp_os_uuid = esp_id.uuid;
-    bool esp_os_uuid_found = esp_id.found;
 
-    int ret = 1;
-    if (sep_csr_build_shmem((void *)h->shmem_pa, h->shmem_size, is_m1_sep() ? "CNIP" : "CINP", opla,
-                            (size_t)opla_len, ipis, (size_t)ipis_len))
+    int ret = stage2_setup_sep(in, fw_pa, fw_size, fw_iova);
+    if (ret)
         goto out;
-
-    int dart_sid = (int)fdt32_ld(&iommus[1]);
-    dart_dev_t *dart = dart_init_adt("/arm-io/dart-sep", 0, dart_sid, false);
-    if (!dart)
-        dart = dart_gen3_init_adt_cold("/arm-io/dart-sep", 0, dart_sid);
-    if (!dart)
-        goto out;
-
     ret = -1;
-    /* All five DMA buffers are 16 KiB-aligned and contiguous up to mbl_pa. */
-    if (dart_map(dart, h->shmem_iova + offset, (void *)h->shmem_pa, h->mbl_pa - h->shmem_pa))
+    if (sep_csr_reserve_dart_read_uuid(dt, stage2_sep.dart_pages, stage2_sep.dart_page_cnt,
+                                       &stage2_sep.xarm))
         goto out;
-    if (fw_iova && dart_map(dart, fw_iova + offset, (void *)fw_pa, align_up_sz(fw_size, SZ_16K)))
-        goto out;
-
-    u64 dart_pages[16];
-    size_t dart_page_cnt = 0;
-    static struct sep_xarm_ctx xarm_ctx;
-    memset(&xarm_ctx, 0, sizeof(xarm_ctx));
-    if (dart_collect_tables(dart, dart_pages, ARRAY_SIZE(dart_pages), &dart_page_cnt) ||
-        sep_csr_reserve_dart_read_uuid(dt, dart_pages, dart_page_cnt, &xarm_ctx))
-        goto out;
-    if (esp_os_uuid_found) {
-        memcpy(xarm_ctx.os_uuid, esp_os_uuid, sizeof(xarm_ctx.os_uuid));
-        xarm_ctx.has_os_uuid = true;
+    stage2_sep.esp_os_uuid = esp_id.found;
+    if (esp_id.found) {
+        memcpy(stage2_sep.xarm.os_uuid, esp_id.uuid, sizeof(stage2_sep.xarm.os_uuid));
+        stage2_sep.xarm.has_os_uuid = true;
     }
-
-    memset((void *)h->xarm_out_pa, SEP_XARM_POISON_OUT, h->xarm_size);
-    dc_cvac_range((void *)h->shmem_pa, h->shmem_size);
-    dc_cvac_range((void *)h->xarm_out_pa, h->xarm_size);
-
-    asc_dev_t *asc = asc_init("/arm-io/sep");
-    if (!asc)
-        goto out;
-
-    xarm_ctx.store = &xarm_store;
-    xarm_ctx.xarm_in = (void *)h->xarm_in_pa;
-    xarm_ctx.xarm_out = (void *)h->xarm_out_pa;
-
-    struct sep_csr_transport tp = {
-        .ctx = asc,
-        .xarm_ctx = &xarm_ctx,
-    };
 
     h->boot_timeout_us = sep_csr_boot_timeout_us(dt, sep_node_offset(dt));
     if (fw_iova) {
@@ -1804,29 +1881,13 @@ static int stage2_try_attach_sep(void *dt, struct sep_csr_handoff *h, const stru
         printf("SEP CSR: cold SEP, starting it (firmware 0x%llx+0x%llx at IOVA 0x%llx)\n",
                (unsigned long long)fw_pa, (unsigned long long)fw_size, (unsigned long long)fw_iova);
     }
-    ret = sep_csr_attach_and_lock(&tp, h, log, (void *)h->sks_in_pa, (void *)h->sks_out_pa);
+    ret = sep_csr_attach_and_lock(&stage2_sep.tp, h, log, (void *)h->sks_in_pa,
+                                  (void *)h->sks_out_pa);
     if (!ret && fw_iova && sep_csr_reserve_cold_fw(dt, fw_iova, fw_size))
         ret = -1;
-    if (!ret)
-        printf("SEP CSR: locked flags=0x%x (%u ev, %u eps)\n", h->csr_slot_flags, log->count,
-               h->discovered_endpoint_count);
-    else if (fw_iova)
-        printf("SEP CSR: cold SEP start or attach failed, stopping (no retry this boot)\n");
-    else
-        printf("SEP CSR: warm SEP attach failed, stopping\n");
-    if (xarm_ctx.refused)
-        printf("SEP CSR: xART refused %u of %u\n", xarm_ctx.refused, xarm_ctx.log_count);
-    if (sep_csr_export_xarm_log(dt, &xarm_ctx))
-        printf("SEP CSR: xART log not exported\n");
-    /* Which identity the enclave got (never the value), so a row can tell the sources apart. */
-    int xarm_node = fdt_path_offset(dt, "/chosen/aurora,sep-csr-xarm");
-    if (xarm_node >= 0 && fdt_setprop_string(dt, xarm_node, "os-identity-source",
-                                             esp_os_uuid_found      ? "esp"
-                                             : xarm_ctx.has_os_uuid ? "chosen"
-                                                                    : "none"))
-        printf("SEP CSR: OS identity source not exported\n");
+    stage2_report_sep(dt, log, ret, fw_iova != 0);
 out:
-    sep_xarm_free(&xarm_store);
+    sep_xarm_free(&stage2_sep.store);
     return ret;
 }
 #endif
@@ -1913,27 +1974,27 @@ int sep_csr_stage2_finish(void *dt)
     }
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
-    static struct sep_csr_handoff h;
-    u64 base, offset;
-    if (!stage2_region || sep_csr_dma_window(dt, &base, &offset))
+    struct sep_csr_handoff *h = &stage2_sep.h;
+    struct stage2_sep_inputs in;
+    if (!stage2_region || stage2_tree_inputs(dt, &in))
         return required ? -1 : 0;
 
     u32 size = is_m1_sep() ? SEP_HANDOFF_SHMEM_SIZE_M1 : SEP_HANDOFF_SHMEM_SIZE_DEFAULT;
     memset((void *)stage2_region, 0, SEP_HANDOFF_TOTAL_SIZE);
-    sep_csr_layout_region(&h, stage2_region, base, size);
+    sep_csr_layout_region(h, stage2_region, in.base, size);
     size_t len;
-    if (sep_csr_finalize_log(&g_csr_log, flags, (void *)h.mbl_pa, SEP_HANDOFF_MBL_CAP, &len))
+    if (sep_csr_finalize_log(&g_csr_log, flags, (void *)h->mbl_pa, SEP_HANDOFF_MBL_CAP, &len))
         return -1;
-    h.mbl_size = len;
-    dc_cvac_range((void *)h.region_pa, h.region_size);
+    h->mbl_size = len;
+    dc_cvac_range((void *)h->region_pa, h->region_size);
 
     /* Once we take ownership, Linux cannot safely retry a partial attach. */
-    int ret = stage2_try_attach_sep(dt, &h, &g_csr_log, offset);
+    int ret = stage2_try_attach_sep(dt, &in, &g_csr_log);
     if (ret > 0)
         return required ? -1 : 0;
     if (ret < 0)
         return -1;
-    return sep_csr_export_fdt(dt, &h);
+    return sep_csr_export_fdt(dt, h);
 #else
     return required ? -1 : 0;
 #endif
