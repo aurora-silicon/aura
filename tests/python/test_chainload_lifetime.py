@@ -8,7 +8,8 @@ import subprocess
 def test_chainload_releases_loaded_image(tmp_path):
     source = (Path(__file__).resolve().parents[2] / "src/chainload.c").read_text()
     start = source.index("int chainload_load(")
-    source = source[start:source.index("#else", start)]
+    end = source.index("#else", start)
+    source = source[source.index("#ifndef ESP_STAGE2\n/* rust_load_image():"):end]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -75,6 +76,8 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
     *size = sizeof(image);
     return load_error;
 }
+/* The images here are good ones: test_stage1_spare.py has the others. */
+static bool chainload_is_whole(const void *data, size_t size) { return true; }
 static int chainload_image(void *data, size_t size, char **vars, size_t count)
 {
     assert(data == image && size == sizeof(image) && freed == loads - 1 - failed_loads);

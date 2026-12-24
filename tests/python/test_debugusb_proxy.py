@@ -337,7 +337,8 @@ def test_window_once_per_chain_and_logged(tmp_path):
 def test_stage1_tells_the_next_stage_about_its_window(tmp_path):
     source = (ROOT / "src/chainload.c").read_text()
     start = source.index("int chainload_load(")
-    source = source[start:source.index("#else", start)]
+    end = source.index("#else", start)
+    source = source[source.index("#ifndef ESP_STAGE2\n/* rust_load_image():"):end]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -387,6 +388,8 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
     *size = sizeof(image);
     return 0;
 }
+/* The images here are good ones: test_stage1_spare.py has the others. */
+static bool chainload_is_whole(const void *data, size_t size) { return true; }
 static int chainload_image(void *data, size_t size, char **vars, size_t count)
 {
     seen_count = count;

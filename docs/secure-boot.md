@@ -103,8 +103,15 @@ Both are made and checked with `tools/secboot_sign.py`.
 - Image trailer, for the stage that chainloads the image: an `aura_sig`
   record and a 16-byte footer (`u64` record offset, `AURSIGT1`) at the end of
   the image cover every byte before the record. The loading stage checks it,
-  cuts it off and starts the rest. An aura-try trial image is checked the
-  same way. `secboot_sign.py sign-image --key K in out`
+  cuts it off and starts the rest. An aura-try trial image and the
+  [spare](boot-options.md#which-stage-2-boots) are checked the same way.
+  `secboot_sign.py sign-image --key K in out`
+
+A signature that does not verify never leads to the spare. The spare is an older
+image, but it opens no new way back to one: whoever can write the ESP can put an
+older signed image under the configured name just as well. Only the rollback floor
+refuses it. The record has the digest of what booted, and
+`chosen.aurora,stage2-spare` tells that it was the spare.
 
 The record body is `AURSIG01`, version, algorithm (1 = Ed25519), security
 version, flags, covered length and an 8-byte key id (SHA-256 of the public

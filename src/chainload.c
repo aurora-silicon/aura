@@ -617,6 +617,95 @@ static bool chainload_start_trial(char **vars, size_t *var_cnt, size_t var_capac
     return true;
 }
 
+#ifndef ESP_STAGE2
+/*
+ * Whether a file can be a whole aura image, by signs that no good one lacks. Later images have to
+ * pass here too, so this knows no more of them than their load header says: a raw image reaches
+ * its footprint, where the payload starts. Before that header, every m1n1 and aura since 2021
+ * starts with the same instruction. A cut in the payload and wrong bytes elsewhere go unnoticed.
+ */
+static bool chainload_is_whole(const void *image, size_t size)
+{
+    struct chainload_header hdr;
+    u64 split, entry;
+    u32 first;
+
+    if (size < CHAINLOAD_HDR_OFFSET + sizeof(hdr))
+        return false;
+    memcpy(&first, image, sizeof(first));
+    if (first == MH_MAGIC_64)
+        return chainload_macho(image, size, &split, &entry);
+    memcpy(&hdr, (const u8 *)image + CHAINLOAD_HDR_OFFSET, sizeof(hdr));
+    if (hdr.magic == CHAINLOAD_HDR_MAGIC)
+        return hdr.version != CHAINLOAD_HDR_VERSION || hdr.footprint <= size;
+    return first == 0xd2800609; /* mov x9, '0' (_vectors_start) */
+}
+#endif
+
+#ifndef ESP_STAGE2
+/* rust_load_image(): the SSD works, but the file holds no image (chainload.rs: NO_IMAGE) */
+#define LOAD_NO_IMAGE (-2)
+
+/* chosen.aurora,stage2-spare=<path>.prev, or empty if that file was not needed */
+static char spare_var[256];
+#endif
+
+/*
+ * Read the image to boot. If the configured file has none, Stage 1 takes the spare, <path>.prev,
+ * where updaters keep the image from before the last update (docs/boot-options.md has the whole
+ * order). An SSD error, a name that fits two files and a bad signature are no reason to: the
+ * right image may well be there, and the owner has to know.
+ */
+static int chainload_read(const char *spec, void **image, size_t *size, bool *proxy_request,
+                          char *trial, size_t trial_capacity)
+{
+    int ret = rust_load_image(spec, image, size, proxy_request, trial, trial_capacity);
+#ifndef ESP_STAGE2
+    char spare_spec[256];
+    void *spare;
+    size_t spare_size;
+
+    spare_var[0] = 0;
+    if (ret != 0 && ret != LOAD_NO_IMAGE)
+        return ret;
+    if (ret == 0 && ((trial && trial[0]) || chainload_is_whole(*image, *size)))
+        return 0;
+    const char *path = strchr(spec, ';');
+    if (!path ||
+        snprintf(spare_spec, sizeof(spare_spec), "%s.prev", spec) >= (int)sizeof(spare_spec))
+        return ret;
+    path = spare_spec + (path + 1 - spec);
+    printf("chainload: no whole image in the configured file, trying %s\n", path);
+    if (rust_load_image(spare_spec, &spare, &spare_size, NULL, NULL, 0))
+        return ret;
+    if (!chainload_is_whole(spare, spare_size)) {
+        printf("chainload: no whole image there either\n");
+        rust_free_image(spare, spare_size);
+        return ret;
+    }
+    if (ret == 0)
+        rust_free_image(*image, *size);
+    *image = spare;
+    *size = spare_size;
+    snprintf(spare_var, sizeof(spare_var), "chosen.aurora,stage2-spare=%s", path);
+    ret = 0;
+#endif
+    return ret;
+}
+
+/* Tell the next stage and Linux that the spare is running: the configured file needs a repair. */
+static void stage1_spare(char **vars, size_t *var_cnt, size_t capacity)
+{
+#ifndef ESP_STAGE2
+    if (spare_var[0] && *var_cnt < capacity)
+        vars[(*var_cnt)++] = spare_var;
+#else
+    (void)vars;
+    (void)var_cnt;
+    (void)capacity;
+#endif
+}
+
 int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_capacity)
 {
 #if defined(DEBUGUSB_PROXY) && !defined(ESP_STAGE2)
@@ -656,8 +745,8 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
     /* Only the first aura stage of a boot takes a trial: later ones already run in it. */
     bool may_trial = !aura_trial_enabled();
     trial_path[0] = 0;
-    ret = rust_load_image(spec, &image, &size, &proxy_request, may_trial ? trial_path : NULL,
-                          sizeof(trial_path));
+    ret = chainload_read(spec, &image, &size, &proxy_request, may_trial ? trial_path : NULL,
+                         sizeof(trial_path));
     /*
      * A command that timed out fails every later one of this NVMe session, so one failure
      * (spending an aura-try marker writes and flushes the ESP) also lost the configured image.
@@ -668,7 +757,7 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
         may_trial = false;
         trial_path[0] = 0;
         if (nvme_shutdown() && nvme_init())
-            ret = rust_load_image(spec, &image, &size, NULL, NULL, 0);
+            ret = chainload_read(spec, &image, &size, NULL, NULL, 0);
     }
 #ifndef ESP_STAGE2
     /*
@@ -689,8 +778,8 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
             return -1;
         }
         /* The trial, if any, is spent already: the image it named is read again directly. */
-        ret = rust_load_image(spec, &image, &size, NULL, may_trial ? trial_path : NULL,
-                              sizeof(trial_path));
+        ret = chainload_read(spec, &image, &size, NULL, may_trial ? trial_path : NULL,
+                             sizeof(trial_path));
     }
 #ifdef DEBUGUSB_PROXY
     /* The next aura stage skips its debugusb window when this one offered a window already. */
@@ -738,14 +827,16 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
         trial = chainload_start_trial(vars, var_cnt, var_capacity);
         if (!trial) {
             rust_free_image(image, size);
-            ret = rust_load_image(spec, &image, &size, NULL, NULL, 0);
+            ret = chainload_read(spec, &image, &size, NULL, NULL, 0);
         }
     }
     if (ret == 0) {
         size_t run_size = size;
         ret = secboot_check_chainload(image, &run_size, vars, var_cnt, var_capacity);
-        if (ret == 0)
+        if (ret == 0) {
+            stage1_spare(vars, var_cnt, var_capacity);
             ret = chainload_image(image, run_size, vars, *var_cnt);
+        }
         rust_free_image(image, size);
     }
     if (ret && trial) {
@@ -754,12 +845,14 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
         *var_cnt = saved_vars;
         boot_options_set_trial(false);
         printf("chainload: trial image failed, loading the configured one\n");
-        ret = rust_load_image(spec, &image, &size, NULL, NULL, 0);
+        ret = chainload_read(spec, &image, &size, NULL, NULL, 0);
         if (ret == 0) {
             size_t run_size = size;
             ret = secboot_check_chainload(image, &run_size, vars, var_cnt, var_capacity);
-            if (ret == 0)
+            if (ret == 0) {
+                stage1_spare(vars, var_cnt, var_capacity);
                 ret = chainload_image(image, run_size, vars, *var_cnt);
+            }
             rust_free_image(image, size);
         }
     }

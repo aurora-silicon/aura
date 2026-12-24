@@ -27,6 +27,38 @@ a boot that stopped before an OS (see `docs/secure-boot.md`).
 
 The `tso=` payload setting controls the Mach-O handoff's TSO setup.
 
+## Which Stage 2 boots
+
+Stage 1 looks for its Stage 2 in one session with the SSD. `aura-try`, at the root of the
+ESP, names an image to boot once, and is marked as spent before that image is read. If it is
+armed and its image can be read, Stage 1 boots that image. Otherwise it reads the configured
+file.
+
+Unless that was a trial, the spare comes next: `<configured path>.prev`, where updaters
+keep the image from before the last update.
+
+| the file read | the spare | what boots |
+|---|---|---|
+| has an image | not read | this file |
+| has no image | has an image | the spare |
+| is missing, empty, over 256 MiB or ends early | has no image | nothing |
+| is damaged in another way | has no image | this file, as it is |
+| SSD error, or two files fit the name | not read | nothing |
+
+A file has an image if it starts like one of aura or m1n1 and is not shorter than the
+footprint in its load header. A Mach-O has to be well-formed. Stage 1 cannot see more than
+that: wrong bytes in the middle go unnoticed, and so does a cut in the device trees or the
+U-Boot behind the image. A trial image is not judged, since the next boot is a normal one.
+
+After an SSD timeout, Stage 1 restarts the SSD once and reads again, without a trial. On M4
+and later it cannot do that: nothing boots, and the Mac restarts after 10 s. What it has read
+must then pass the signature check, if there is one, and fit into memory. If a trial image
+does not, the table applies. Any other image is not replaced: nothing boots.
+
+When the spare boots, `/chosen/aurora,stage2-spare` holds its path, and Stage 1's log says
+`no whole image in the configured file`. Stage 1 repairs nothing: put a good image back
+under the configured name.
+
 ## CTXR execute window
 
 There is no option for this. On a machine whose secondaries are confined, aura

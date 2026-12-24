@@ -324,6 +324,8 @@ pub(crate) mod tests {
         sectors: u64,
         reads: Vec<(u64, u32)>,
         fail: bool,
+        /// a block that cannot be read
+        bad: Option<u64>,
         uncertain: bool,
         destination: usize,
         /// the blocks from `offset` on, if set; otherwise block n holds the byte n
@@ -354,6 +356,7 @@ pub(crate) mod tests {
         sectors: 0,
         reads: Vec::new(),
         fail: false,
+        bad: None,
         uncertain: false,
         destination: 0,
         image: Vec::new(),
@@ -365,6 +368,7 @@ pub(crate) mod tests {
             sectors,
             reads: Vec::new(),
             fail: false,
+            bad: None,
             uncertain: false,
             destination: 0,
             image: Vec::new(),
@@ -379,6 +383,11 @@ pub(crate) mod tests {
         f()
     }
 
+    /// Inside with_image(): no read of this block succeeds.
+    pub(crate) fn set_bad_block(lba: u64) {
+        MOCK.lock().unwrap().bad = Some(lba);
+    }
+
     #[no_mangle]
     extern "C" fn iodev_console_write(_buffer: *const c_void, _len: u64) {}
 
@@ -391,7 +400,10 @@ pub(crate) mod tests {
         assert!(count > 0 && count as u64 <= mock.sectors - relative);
         mock.reads.push((lba, count));
         mock.destination = buffer as usize;
-        if mock.fail {
+        let bad = mock
+            .bad
+            .is_some_and(|bad| (lba..lba + count as u64).contains(&bad));
+        if mock.fail || bad {
             return false;
         }
         for i in 0..count as usize {
