@@ -85,6 +85,8 @@ def run(host):
 # A Stage 1 that spent an aura-try marker closes with a normal shutdown.
 STAGE1_TRIAL = "stage1 open read write flush close ms=54 "
 STAGE1 = "stage1 open read close ms=54 "
+# Stage 2 to U-Boot needs ANS for the SEP step alone, 0.8 s before the jump.
+STAGE2_UBOOT = "stage2 payload sep ms=800 jump close"
 
 
 def test_the_model_waits_as_the_mac_did(run):
@@ -125,3 +127,44 @@ def test_an_ssd_that_never_quiesces_is_given_up(run):
     assert r.ok("close") == [False]
     assert 59000 < r.ms("close")[0] < 62000
     assert re.search(r"RTKit quiesce FAILED 6\d{4} ms; ANS up 6\d{4} ms", r.out), r.out
+
+
+def test_stage2_leaves_ans_open_until_the_jump(run):
+    """The SEP step's session has the 0.8 s of the SEP's own wait to finish the firmware's work."""
+    r = run(STAGE1_TRIAL + STAGE2_UBOOT)
+    assert r.ok("payload") + r.ok("sep") == [True, True] and all(r.ok("close")), r.out
+    assert r.ms("sep")[0] < 10 and r.ms("close")[1] < 20, r.out
+    assert r.end["hello"] and r.end["sart"] == 4 + 3 + 3
+
+
+def test_a_jump_before_the_firmware_is_done_waits_for_it(run):
+    """Closing late never costs more than closing early did."""
+    r = run(STAGE1_TRIAL + "stage2 payload sep ms=200 jump close")
+    assert 400 < r.ms("close")[-1] < 500
+    assert r.end["hello"]
+
+
+def test_ans_stays_usable_until_the_jump(run):
+    r = run(STAGE1 + "stage2 payload sep read jump close")
+    assert r.ok("read") == [True, True] and r.end["hello"]
+
+
+def test_a_failed_boot_closes_ans_for_the_proxy(run):
+    """payload.c: boot_failed drops nvme_keep_running_for_linux and closes, with no next stage."""
+    r = run(STAGE1_TRIAL + "stage2 payload sep keep=0 close")
+    assert all(r.ok("close")) and r.end["hello"]
+
+
+@pytest.mark.parametrize("trouble, says", [
+    ("fw-no-quiesce", "IOP power transition timed out"),
+    ("fw-crash-in-quiesce", "model ANS panic"),
+])
+def test_no_jump_when_ans_does_not_quiesce(run, trouble, says):
+    r = run(STAGE1_TRIAL + "stage2 payload sep ms=800 " + trouble + " jump close close")
+    assert r.ok("sep") == [True] and r.ok("close") == [True, False, False], r.out
+    assert says in r.out and "retaining DMA resources until reboot" in r.out
+
+
+def test_log_records_during_the_close_are_acknowledged(run):
+    r = run(STAGE1_TRIAL + "stage2 payload sep fw-log=7 ms=100 jump close")
+    assert all(r.ok("close")) and r.end["hello"] and not r.end["unanswered"]

@@ -1392,6 +1392,13 @@ bool nvme_shutdown(void)
         // nvme_ensure_shutdown();
         return true;
     }
+    /*
+     * T8152: the firmware may have work of its own for up to 0.7 s after its start, and quiesces
+     * only then (below). A stage on its way to a kernel has other things to do meanwhile:
+     * aura_main() calls here again right before the jump, with next_stage set.
+     */
+    if (nvme_secure_regs && nvme_keep_running_for_linux && !next_stage.entry)
+        return true;
     if (nvme_multi_fallback_reads)
         printf("nvme: %u multi-block reads were served one block per command\n",
                nvme_multi_fallback_reads);
@@ -1478,7 +1485,9 @@ bool nvme_shutdown(void)
      * The M1-M3 firmware finishes its GC bitmap rebuild and saves its context before it stops,
      * for a normal shutdown or, without one, inside the RTKit sleep below. Skipping the shutdown
      * saves nothing there; it only moves that work (0.15 to 0.55 s, varying by boot) under the
-     * sleep handshake. T8152 keeps its session running, so only a stage that wrote pays there.
+     * sleep handshake. On T8152 it would also cost the next start: the firmware then works for up
+     * to 0.7 s before it quiesces, against 10 ms after a mere disable (J873g). So only a stage that
+     * wrote pays there.
      */
     bool normal_shutdown = nvme_wrote || nvme_type != NVME_T8132;
     if (normal_shutdown && !nvme_ctrl_shutdown()) {

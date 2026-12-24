@@ -160,6 +160,8 @@ static int pcie_ans_power_off(void)
 static bool rtkit_idle(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_late(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_wait(rtkit_dev_t *r, u32 timeout_usec) { return true; }
+/* T8152 is test_nvme_t8152_handover.py's. */
+static struct { void *entry; } next_stage;
 static bool rtkit_boot_warm(rtkit_dev_t *r, u32 mask)
 {
     assert(r);
