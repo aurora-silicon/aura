@@ -109,3 +109,19 @@ def test_the_close_says_what_it_waited_for(run):
     total, queues, disable, quiesce, up = map(int, line.groups())
     assert queues == disable == 0 and quiesce > 600 and quiesce <= total <= up
     assert "shutdown+disable" in run(STAGE1_TRIAL).out
+
+
+@pytest.mark.parametrize("busy_ms", (4000, 7000, 50000))
+def test_a_busy_ssd_is_waited_for(run, busy_ms):
+    """To give up resets the Mac without a shutdown, and the next start finds the SSD busy again."""
+    r = run(f"fw-work={busy_ms} " + STAGE1)
+    assert r.ok("close") == [True] and r.end["hello"], r.out
+    assert busy_ms - 200 < r.ms("close")[0] < busy_ms + 200
+
+
+def test_an_ssd_that_never_quiesces_is_given_up(run):
+    """Within the watchdog's 178 s, and the log says what it waited for."""
+    r = run("fw-no-quiesce " + STAGE1)
+    assert r.ok("close") == [False]
+    assert 59000 < r.ms("close")[0] < 62000
+    assert re.search(r"RTKit quiesce FAILED 6\d{4} ms; ANS up 6\d{4} ms", r.out), r.out

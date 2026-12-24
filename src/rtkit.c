@@ -1286,9 +1286,14 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
     return rtkit_wait_iop_power(rtk, target, timeout_usec);
 }
 
+bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, timeout_usec);
+}
+
 bool rtkit_quiesce(rtkit_dev_t *rtk)
 {
-    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, 0);
+    return rtkit_quiesce_timed(rtk, 0);
 }
 
 /* An IDLE the IOP acknowledged: the CPU stopped in its idle loop. */

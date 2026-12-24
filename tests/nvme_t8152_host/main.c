@@ -112,6 +112,8 @@ int main(int argc, char **argv)
             ans_crash();
         } else if (IS("fw-slow-start")) {
             ans.start = n * 1000;
+        } else if (IS("fw-work")) {
+            ans.work = n * 1000;
         } else if (IS("fw-slow-disable")) {
             ans.disable = n * 1000;
         } else if (IS("fw-no-quiesce")) {
