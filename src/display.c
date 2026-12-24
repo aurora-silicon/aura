@@ -1054,7 +1054,11 @@ static int display_init_t8152_hdmi(const display_config_t *cfg)
     printf("display: trying HDMI (dptx-phy via %s)\n", cfg->dcp);
     t8152_config = cfg;
 
-    int ret = display_configure(NULL);
+    /* The sink's largest mode, as with a USB-C monitor. The default prefers modes up to 1920x1200,
+     * and of its own a 4K TV may list only 640x480 there. */
+    int ret = display_configure("max");
+    if (ret < 0 && dcp)
+        ret = display_configure(NULL);
 
     if (ret <= 0) {
         printf("display: HDMI initialization failed\n");
