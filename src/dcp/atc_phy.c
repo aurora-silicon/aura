@@ -93,6 +93,7 @@ struct atc_phy {
     u32 saved_clock;
     u32 link_rate;
     unsigned int gates;
+    bool usb_aon_on; /* gate 0 was on already, for the USB of this port */
     unsigned int saved_count;
     struct atc_saved saved[ATC_SAVED_MAX];
 };
@@ -115,6 +116,7 @@ static const struct atc_tunable tunables[] = {
 };
 
 static const u32 gate_idle[] = {0x300, 6, 0x244, 0x244};
+#define GATE_ON 0x3ff
 
 static int atc_tunable_check(atc_phy_t *phy, unsigned int index, bool apply);
 static int atc_dp_stop(atc_phy_t *phy);
@@ -298,6 +300,8 @@ static int atc_gates_restore(atc_phy_t *phy)
     const u64 *gate_addr = phy->desc->gates;
     while (phy->gates) {
         unsigned int i = --phy->gates;
+        if (!i && phy->usb_aon_on)
+            continue;
         if (i == 1) {
             write32(gate_addr[1] + 0x90, gate_idle[i]);
             if (atc_psd_wait(gate_addr[1], gate_idle[i])) {
@@ -326,9 +330,14 @@ static int atc_gates_restore(atc_phy_t *phy)
 static int atc_gates_enable(atc_phy_t *phy)
 {
     const u64 *gate_addr = phy->desc->gates;
+    /* Stage 1 brings up USB on this port, for a keyboard, and leaves USB_AON on for Stage 2.
+     * The display shares it then, and does not switch it off. */
+    phy->usb_aon_on = read32(gate_addr[0]) == GATE_ON;
     /* Qualified cold state only. Never take ownership of an active port. */
     for (unsigned int i = 0; i < 4; i++) {
         u32 value = i == 1 ? read32(gate_addr[1] + 0x80) & 7 : read32(gate_addr[i]);
+        if (!i && phy->usb_aon_on)
+            continue;
         if (value != gate_idle[i]) {
             printf("ATC%u: power dependency %u is not idle (%#x)\n", phy->desc->index, i, value);
             return -1;
@@ -336,6 +345,8 @@ static int atc_gates_enable(atc_phy_t *phy)
     }
     for (unsigned int i = 0; i < 4; i++) {
         phy->gates++;
+        if (!i && phy->usb_aon_on)
+            continue;
         if (i == 1) {
             write32(gate_addr[1] + 0x90, 0);
             if (atc_psd_wait(gate_addr[1], 0))
