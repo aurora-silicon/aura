@@ -371,6 +371,26 @@ static void t8152_debugport_check(void)
     debugport_check();
 }
 
+#if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
+/*
+ * No next stage started: light a display to show why. Its bring-up logs more than a screen holds,
+ * so repeat what was printed before it.
+ */
+static void t8152_show_failure(void)
+{
+    static char text[1024];
+    size_t len = iodev_console_snapshot(text, sizeof(text)), start = 0;
+
+    if (display_init_last_stage() < 0)
+        printf("display: initialization failed, continuing with firmware framebuffer\n");
+    /* From the first whole line on */
+    while (start < len && text[start++] != '\n')
+        ;
+    printf("\nBefore the display came up:\n");
+    iodev_console_write(text + start, len - start);
+}
+#endif
+
 static void t8152_run_proxy(void)
 {
     /* Adopt firmware power and USB state. Only the qualified display route
@@ -419,6 +439,9 @@ static void t8152_run_proxy(void)
     }
     /* No return to the boot from here on: show the log, also what it holds already. */
     fb_set_active(true);
+#if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
+    t8152_show_failure();
+#endif
     if (!proxy_request && !secboot_unrequested_proxy_allowed()) {
         printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
                "  Rebooting in 10 s.\n");

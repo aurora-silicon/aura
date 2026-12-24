@@ -569,20 +569,58 @@ int main(void)
 """
 
 
+STAGE1_MAIN = r"""
+int main(void)
+{
+    cur_boot_args.video.base = 0x1000;
+    cur_boot_args.video.width = 640;
+    cur_boot_args.video.height = 1136;
+    t8152_config = &display_config_m1;
+
+    /* Stage 1 leaves every display to the next stage ... */
+    hdmi_configure_ret = 1;
+    assert(display_init_t8152() == 0);
+    assert(!dcp && !iboot && !hdmi_configure_calls && !hdmi_started_dcp && !phy_shutdown_calls);
+    assert(!display_afk_var());
+    /* ... also a lit firmware framebuffer, which it only draws on ... */
+    cur_boot_args.video.width = 3024;
+    cur_boot_args.video.height = 1964;
+    assert(display_init_t8152() == 0 && !hdmi_configure_calls);
+    /* ... and brings one up only when there is none. */
+    cur_boot_args.video.width = 640;
+    cur_boot_args.video.height = 1136;
+    display_last_stage = true;
+    assert(display_init_t8152() == 1 && hdmi_configure_calls == 1);
+
+    puts("ok");
+    return 0;
+}
+"""
+
+
 def test_t8152_fallback_gates_dcpext0_on_endpoint_shutdown(tmp_path):
+    run_t8152_init(tmp_path, FALLBACK_MAIN)
+
+
+def test_t8152_stage1_leaves_the_displays_to_the_next_stage(tmp_path):
+    run_t8152_init(tmp_path, STAGE1_MAIN, "-DSTAGE1")
+
+
+def run_t8152_init(tmp_path, main, *flags):
     disp = (SOURCE / "src/display.c").read_text()
     state = disp[disp.index("/* The controllers whose live AFK endpoints"):
                  disp.index("/* This stage starts a session of its own")]
-    source = FALLBACK_HARNESS + function(disp, "static bool display_hands_on_live(") + state + "".join(
+    source = FALLBACK_HARNESS + "static bool __attribute__((unused)) display_last_stage;\n" + function(
+        disp, "static bool display_hands_on_live(") + state + "".join(
         function(disp, signature) for signature in (
             "static int display_init_t8152_hdmi(",
             "u32 display_live_endpoints(",
             "char *display_afk_var(",
             "static int display_init_t8152(",
             "static int display_handoff_one_t8152(",
-        )) + FALLBACK_MAIN
+        )) + main
     exe = tmp_path / "t8152_fallback"
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g",
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g", *flags,
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-x", "c", "-",
                     "-o", str(exe)], input=source, text=True, check=True)
     assert subprocess.run([str(exe)], capture_output=True, text=True,
