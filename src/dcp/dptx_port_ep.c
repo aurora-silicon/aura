@@ -875,10 +875,12 @@ int dcp_dptx_disconnect(dcp_dptx_if_t *dptx, u32 port)
 {
     if (port > 1 || !dptx->port[port].service)
         return -1;
-    int ret = dptxport_release_display(dptx->port[port].service);
+    /* HPD first, as Linux does: released first, the firmware ends the link with the sink still
+     * reported as there. */
+    int ret = dptxport_set_hpd(dptx->port[port].service, false);
     if (ret)
         return ret;
-    return dptxport_set_hpd(dptx->port[port].service, false);
+    return dptxport_release_display(dptx->port[port].service);
 }
 
 bool dcp_dptx_is_afkv2(const dcp_dptx_if_t *dptx)
