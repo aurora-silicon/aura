@@ -98,3 +98,14 @@ def test_the_model_waits_as_the_mac_did(run):
     assert 550 < r.ms("close")[0] < 650
     assert 600 < r.ms("close")[1] < 700
     assert r.end["marker"] and r.end["hello"]
+
+
+def test_the_close_says_what_it_waited_for(run):
+    r = run(STAGE1)
+    line = re.search(r"nvme: shutdown (\d+) ms: queues (\d+) ms, disable (\d+) ms, "
+                     r"RTKit quiesce (\d+) ms; ANS up (\d+) ms\n.*nvme: controller disabled, "
+                     r"RTKit quiesced", r.out)
+    assert line, r.out
+    total, queues, disable, quiesce, up = map(int, line.groups())
+    assert queues == disable == 0 and quiesce > 600 and quiesce <= total <= up
+    assert "shutdown+disable" in run(STAGE1_TRIAL).out
