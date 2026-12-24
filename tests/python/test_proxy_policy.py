@@ -164,7 +164,6 @@ static void iodev_console_write(const void *buf, size_t length)
 }
 static void fb_init(bool clear) { (void)clear; }
 static void fb_display_logo(void) {}
-static void fb_set_active(bool active) { (void)active; }
 static bool proxy_fallback(const char *why) { (void)why; return false; }
 '''
     harness = stubs + t8152_source() + r'''
