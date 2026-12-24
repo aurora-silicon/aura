@@ -73,6 +73,7 @@ def unit():
         function(disp, "int display_parse_mode("),
         function(disp, "static int display_swap("),
         function(disp, "static int display_service_dcp("),
+        function(disp, "static bool display_wait_sink("),
         function(disp, "int display_configure("),
         function(disp, "static void display_swap_state("),
         function(disp, "static bool display_t8152_has_second_route("),
@@ -308,12 +309,13 @@ static bool hpd_reported;
 static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; return hpd_pin; }
 static int dcp_dptx_hpd(void *ep, u32 port, bool hpd) { (void)ep; (void)port; hpd_reported = hpd; hpd_pokes++; return 0; }
 /* The converter's modes appear once it was serviced irqs_needed times. */
-static int sink_irqs, irqs_needed;
+static int sink_irqs, irqs_needed, queries_needed;
+static bool dcp_work_fails;
 static int dcp_dptx_sink_irq(void *ep, u32 port) { (void)ep; assert(!port); sink_irqs++; return 0; }
 /* The J873g ADT gives dp2hdmi-gpio0 function-hdmi_hpd and its dptx-port speaks AFKv2. */
 static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; return chip_id == T8152; }
 static u64 current_tick;
-static int dcp_work(dcp_dev_t *d) { (void)d; current_tick += 1000; return 0; }
+static int dcp_work(dcp_dev_t *d) { (void)d; current_tick += 1000; return dcp_work_fails ? -1 : 0; }
 static u64 timeout_calculate(u32 usec) { return current_tick + usec; }
 static void mdelay(unsigned ms) { (void)ms; }
 static u64 get_ticks(void) { return current_tick; }
@@ -387,7 +389,7 @@ static int dcp_ib_get_hpd(dcp_iboot_if_t *ib, int *timing_cnt, int *color_cnt)
 {
     (void)ib;
     hpd_queries++;
-    if (sink_irqs < irqs_needed) {
+    if (sink_irqs < irqs_needed || hpd_queries < queries_needed) {
         *timing_cnt = *color_cnt = 0;
         return 0;
     }
@@ -647,6 +649,24 @@ static void t8152_hpd_low_skips_status_wait(void)
     assert(hpd_pokes == 2 && hpd_reported && hpd_queries == 1);
 }
 
+static void usbc_sink_wait(void)
+{
+    /* The wait for a USB-C display ends with its modes, not after a fixed time. */
+    boot(T8152);
+    iboot = &iboots[0];
+    queries_needed = 3;
+    u64 start = current_tick;
+    assert(display_wait_sink() && hpd_queries == 3);
+    assert(current_tick - start == 300000);
+    /* Without a sink it gives up after 8 s, and with a dead mailbox at once. */
+    queries_needed = 1000;
+    start = current_tick;
+    assert(!display_wait_sink() && current_tick - start == 8000000);
+    queries_needed = hpd_queries = 0;
+    dcp_work_fails = true;
+    assert(!display_wait_sink() && !hpd_queries);
+}
+
 #ifdef ESP_STAGE2
 static void t8152_hdmi_converter_is_serviced(void)
 {
@@ -686,6 +706,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-dcpext0-state", t8152_dcpext0_state},
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
+    {"usbc-sink-wait", usbc_sink_wait},
 #ifdef ESP_STAGE2
     {"t8152-hdmi-converter-is-serviced", t8152_hdmi_converter_is_serviced},
     {"no-converter-is-left-alone", no_converter_is_left_alone},
@@ -717,7 +738,7 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "second-display-failure-restores-first", "second-display-identity",
               "t8152-failed-start-state", "t8152-dcpext0-state",
               "t8152-hpd-pin-decides",
-              "t8152-hpd-low-skips-status-wait")
+              "t8152-hpd-low-skips-status-wait", "usbc-sink-wait")
 # Only Stage 2 keeps the firmware serviced during the status wait.
 STAGE2_CASES = CASES_LIST + ("t8152-hdmi-converter-is-serviced", "no-converter-is-left-alone")
 

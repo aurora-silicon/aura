@@ -484,8 +484,7 @@ static dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *d, int n) { (void)d; (void)n; ret
 static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; return 0; }
 static int dcp_dptx_hpd(dcp_dptx_if_t *e, u32 p, bool c) { (void)e; (void)p; (void)c; return 0; }
 static int dcp_dptx_disconnect(dcp_dptx_if_t *e, u32 p) { (void)e; (void)p; return 0; }
-static int display_service_dcp(u64 us) { (void)us; return -1; }
-static int dcp_ib_get_hpd(dcp_iboot_if_t *i, int *t, int *c) { (void)i; *t = 0; *c = 0; return 0; }
+static bool display_wait_sink(void) { return false; }
 static int dcp_ib_set_power(dcp_iboot_if_t *i, bool on) { (void)i; (void)on; return 0; }
 static int dcp_ib_shutdown(dcp_iboot_if_t *i) { (void)i; return 0; }
 static int display_configure_second(const char *cfg) { (void)cfg; return 0; }

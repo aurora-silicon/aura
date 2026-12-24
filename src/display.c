@@ -726,6 +726,24 @@ static int display_service_dcp(u32 usec)
     return 0;
 }
 
+/* Service the firmware until it reports a sink with modes: false if there is none after 8 s. */
+static bool display_wait_sink(void)
+{
+    int timing_cnt = 0, color_cnt = 0;
+    u64 start = get_ticks(), deadline = timeout_calculate(8000000);
+
+    do {
+        /* Not more often: a query's round trip interrupts the link training. */
+        if (display_service_dcp(100000) < 0)
+            return false;
+        if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) == 1 && timing_cnt && color_cnt) {
+            printf("display: sink after %ld ms\n", ticks_to_msecs(get_ticks() - start));
+            return true;
+        }
+    } while (get_ticks() < deadline);
+    return false;
+}
+
 int display_configure(const char *config)
 {
     dcp_timing_mode_t want;
@@ -1248,14 +1266,9 @@ static int display_init_t8152(void)
     if (dcp_connect_dptx(dcp) || dcp_dptx_hpd(dcp->dptx_ep, 0, true))
         goto fail;
 
-    /* Service firmware continuously while the USB-C DP route trains. Host round
-     * trips and idle delays interrupt this exchange. */
-    if (display_service_dcp(8000000) < 0)
-        goto fail;
-    int timing_cnt = 0, color_cnt = 0;
-    if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) != 1 || !timing_cnt || !color_cnt)
-        goto fail;
-    if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
+    /* Service firmware continuously while the USB-C DP route trains. Idle delays
+     * interrupt this exchange. */
+    if (!display_wait_sink() || dcp_ib_set_power(iboot, true) < 0 || !display_wait_sink())
         goto fail;
 
     if (display_configure("max") > 0 || display_configure("1280x720@60") > 0) {
