@@ -78,6 +78,13 @@ const void *adt_getprop(const void *adt, int nodeoffset, const char *name, u32 *
 int adt_setprop(void *adt, int nodeoffset, const char *name, void *value, size_t len);
 int adt_getprop_copy(const void *adt, int nodeoffset, const char *name, void *out, size_t len);
 
+#define ADT_SYNTHETIC_PROP "aurora,synthetic"
+
+static inline bool adt_is_synthetic(const void *dt)
+{
+    return adt_getprop(dt, 0, ADT_SYNTHETIC_PROP, NULL) != NULL;
+}
+
 #define ADT_GETPROP(adt, nodeoffset, name, val)                                                    \
     adt_getprop_copy(adt, nodeoffset, name, (val), sizeof(*(val)))
 

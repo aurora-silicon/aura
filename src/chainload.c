@@ -261,6 +261,11 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
         return -1;
     image_size = ALIGN_UP(image_size + 4, SZ_16K);
 
+    if (adt_is_synthetic(adt)) {
+        printf("chainload: refusing synthetic ADT (" ADT_SYNTHETIC_PROP ")\n");
+        return -1;
+    }
+
     int anode = adt_path_offset(adt, "/chosen/memory-map");
     if (anode < 0)
         return -1;
