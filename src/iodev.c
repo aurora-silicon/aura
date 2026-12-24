@@ -6,10 +6,11 @@
 
 #include "iodev.h"
 #include "memory.h"
-#ifdef SPTM_VIRT
+#ifndef STAGE1
 #include "smp.h"
 #endif
 #include "string.h"
+#include "utils.h"
 
 #ifdef DEBUG_IODEV
 #define dprintf printf
@@ -44,6 +45,16 @@ struct iodev *iodevs[IODEV_NUM] = {
 char con_buf[CONSOLE_BUFFER_SIZE];
 size_t con_wp;
 size_t con_rp[IODEV_NUM];
+
+#ifndef STAGE1
+struct console_drop {
+    size_t pending;
+    size_t reporting;
+    size_t sent;
+};
+
+static struct console_drop con_dropped[IODEV_NUM];
+#endif
 
 void iodev_register_device(iodev_id_t id, struct iodev *dev)
 {
@@ -191,7 +202,7 @@ void iodev_unlock(iodev_id_t id)
 int in_iodev = 0;
 
 static DECLARE_SPINLOCK(console_lock);
-#ifdef SPTM_VIRT
+#ifndef STAGE1
 static int console_nolock[MAX_CPUS];
 
 void iodev_console_enter_nolock(void)
@@ -225,6 +236,36 @@ static void _iodev_console_write_helper(iodev_id_t iod, char prefix, const void 
         write(iodevs[iod]->opaque, buf, length);
 }
 
+#ifndef STAGE1
+/* Freeze the count once a prefix has reached the device. Further overruns
+ * belong to the next note, even when the device accepts one byte per call. */
+static bool console_report_drops(iodev_id_t id)
+{
+    struct console_drop *drop = &con_dropped[id];
+
+    while (drop->pending || drop->reporting) {
+        if (!drop->sent) {
+            drop->reporting += drop->pending;
+            drop->pending = 0;
+        }
+        char note[64];
+        int n = snprintf(note, sizeof(note), "\n[console: dropped %zu bytes]\n", drop->reporting);
+        if (n <= 0 || (size_t)n >= sizeof(note))
+            return false;
+
+        ssize_t ret = iodev_write_nonblocking(id, note + drop->sent, n - drop->sent);
+        if (ret <= 0)
+            return false;
+        drop->sent += ret;
+        if (drop->sent < (size_t)n)
+            return false;
+        drop->sent = 0;
+        drop->reporting = 0;
+    }
+    return true;
+}
+#endif
+
 void iodev_console_write(const void *buf, size_t length)
 {
     bool do_lock = mmu_active();
@@ -236,7 +277,7 @@ void iodev_console_write(const void *buf, size_t length)
     }
 
     if (do_lock) {
-#ifdef SPTM_VIRT
+#ifndef STAGE1
         int cpu = smp_id();
         if (cpu >= 0 && cpu < MAX_CPUS && console_nolock[cpu]) {
             _iodev_console_write_helper(IODEV_UART, '+', buf, length);
@@ -265,14 +306,30 @@ void iodev_console_write(const void *buf, size_t length)
         if (!(iodevs[id]->usage & USAGE_CONSOLE)) {
             /* Drop buffer */
             con_rp[id] = con_wp + length;
+#ifndef STAGE1
+            con_dropped[id] = (struct console_drop){0};
+#endif
             continue;
         }
 
         if (!iodev_can_write(id))
             continue;
 
+#ifndef STAGE1
+        if (con_wp > CONSOLE_BUFFER_SIZE) {
+            size_t min_rp = con_wp - CONSOLE_BUFFER_SIZE;
+            if (min_rp > con_rp[id]) {
+                con_dropped[id].pending += min_rp - con_rp[id];
+                con_rp[id] = min_rp;
+            }
+        }
+
+        if (!console_report_drops(id))
+            goto next_dev;
+#else
         if (con_wp > CONSOLE_BUFFER_SIZE)
             con_rp[id] = max(con_wp - CONSOLE_BUFFER_SIZE, con_rp[id]);
+#endif
 
         dprintf("  rp=%d\n", con_rp[id]);
         // Flush existing buffer to device if possible

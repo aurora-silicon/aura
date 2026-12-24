@@ -731,6 +731,15 @@ static ssize_t usb_pipe_queue(void *dev, cdc_acm_pipe_id_t pipe, const void *buf
     return r;
 }
 
+static ssize_t usb_pipe_write_nonblocking(void *dev, cdc_acm_pipe_id_t pipe, const void *buf,
+                                          size_t count)
+{
+    bool lk = usb_dwc3_lock_enter();
+    ssize_t r = usb_dwc3_queue_nonblocking(dev, pipe, buf, count);
+    usb_dwc3_lock_leave(lk);
+    return r;
+}
+
 static void usb_pipe_handle_events(void *dev)
 {
     bool lk = usb_dwc3_lock_enter();
@@ -769,6 +778,11 @@ static void usb_pipe_flush(void *dev, cdc_acm_pipe_id_t pipe)
     static ssize_t usb_##name##_queue(void *dev, const void *buf, size_t count)                    \
     {                                                                                              \
         return usb_pipe_queue(dev, pipe, buf, count);                                              \
+    }                                                                                              \
+                                                                                                   \
+    static ssize_t usb_##name##_write_nonblocking(void *dev, const void *buf, size_t count)        \
+    {                                                                                              \
+        return usb_pipe_write_nonblocking(dev, pipe, buf, count);                                  \
     }                                                                                              \
                                                                                                    \
     static void usb_##name##_handle_events(void *dev)                                              \
@@ -821,12 +835,25 @@ static void usb_pipe_flush(void *dev, cdc_acm_pipe_id_t pipe)
 USB_IODEV_WRAPPER(0, CDC_ACM_PIPE_0)
 USB_IODEV_WRAPPER(1, CDC_ACM_PIPE_1)
 
+#if !defined(STAGE1) && !defined(SPTM_VIRT)
+#define USB_NONBLOCKING_WRAPPER(name, pipe)                                                        \
+    static ssize_t usb_##name##_write_nonblocking(void *dev, const void *buf, size_t count)        \
+    {                                                                                              \
+        return usb_dwc3_queue_nonblocking(dev, pipe, buf, count);                                  \
+    }
+USB_NONBLOCKING_WRAPPER(0, CDC_ACM_PIPE_0)
+USB_NONBLOCKING_WRAPPER(1, CDC_ACM_PIPE_1)
+#endif
+
 struct iodev_ops iodev_usb_ops = {
     .can_read = usb_0_can_read,
     .can_write = usb_0_can_write,
     .read = usb_0_read,
     .write = usb_0_write,
     .queue = usb_0_queue,
+#ifndef STAGE1
+    .write_nonblocking = usb_0_write_nonblocking,
+#endif
     .flush = usb_0_flush,
     .handle_events = usb_0_handle_events,
 };
@@ -837,6 +864,9 @@ static struct iodev_ops iodev_usb_sec_ops = {
     .read = usb_1_read,
     .write = usb_1_write,
     .queue = usb_1_queue,
+#ifndef STAGE1
+    .write_nonblocking = usb_1_write_nonblocking,
+#endif
     .flush = usb_1_flush,
     .handle_events = usb_1_handle_events,
 };
