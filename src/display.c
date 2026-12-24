@@ -134,6 +134,8 @@ int display_dcpext0_handoff_state(void)
 /* Framebuffer size display_start_dcp maps instead of /vram (the first
  * display's memory) when bringing up the second display. */
 static u64 display_fb_override_size;
+/* display_configure() runs for the second display, with the first one lit. */
+static bool display_second;
 /* "max" mode config: the largest of the sink's own modes, without the
  * boot-console preference for modes up to 1920x1200 or for ones that fit the
  * current framebuffer. */
@@ -775,7 +777,7 @@ int display_configure(const char *config)
              * the connector's 5 V was on before this stage), the firmware will not find a
              * display however long it is asked, so tell it the truth and skip the status wait.
              * A pin that cannot tell yet keeps the old report (HPD asserted) and the wait. */
-            int level = dcp_hdmi_hpd_level(dcp);
+            int level = dcp_hdmi_hpd_level(dcp, !display_second);
 
             if (dcp_dptx_hpd(dcp->dptx_ep, 0, level != 0))
                 printf("display: telling the dptx-port about HPD failed\n");
@@ -1201,7 +1203,9 @@ int display_configure_second(const char *config)
         display_fb_override_size = size;
     }
     display_swap_state();
+    display_second = true;
     int ret = display_configure(config);
+    display_second = false;
     display_fb_override_size = 0;
     if (ret > 0) {
         display_second_video = cur_boot_args.video;

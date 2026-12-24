@@ -306,7 +306,8 @@ static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; return 0; }
  * reported to the dptx-port. */
 static int hpd_pin = -1, hpd_queries;
 static bool hpd_reported;
-static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; return hpd_pin; }
+static bool hpd_needed;
+static int dcp_hdmi_hpd_level(dcp_dev_t *d, bool needed) { (void)d; hpd_needed = needed; return hpd_pin; }
 static int dcp_dptx_hpd(void *ep, u32 port, bool hpd) { (void)ep; (void)port; hpd_reported = hpd; hpd_pokes++; return 0; }
 /* The converter's modes appear once it was serviced irqs_needed times. */
 static int sink_irqs, irqs_needed, queries_needed;
@@ -588,6 +589,10 @@ static void second_display_identity(void)
     board_id = 0x99;
     assert(display_configure_second("max") == 1);
     assert(allocations == 1 && display_second_video.width == 1920);
+    /* It is not waited for; a first display is, also after it. */
+    assert(!hpd_needed);
+    t8152_config = &display_config_j873_hdmi;
+    assert(display_configure("1280x720@60") == 1 && hpd_needed);
 }
 
 static void t8152_failed_start_state(void)

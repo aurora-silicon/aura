@@ -179,7 +179,8 @@ static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the int
 static int dcp_dptx_hpd(void *dptx, u32 port, bool hpd) { (void)dptx; (void)port; (void)hpd; assert(!"no DPTX on the internal panel"); return -1; }
 static int dcp_dptx_sink_irq(void *dptx, u32 port) { (void)dptx; (void)port; assert(!"no DPTX on the internal panel"); return -1; }
 static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return false; }
-static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
+static bool display_second;
+static int dcp_hdmi_hpd_level(dcp_dev_t *d, bool needed) { (void)d; (void)needed; assert(!"no DPTX on the internal panel"); return -1; }
 static u64 current_tick;
 static int dcp_work(dcp_dev_t *d) {
     (void)d;
