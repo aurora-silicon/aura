@@ -103,8 +103,10 @@ static int smp_alloc_stacks(void)
     return 0;
 }
 #else
-u8 secondary_stacks[SECONDARY_STACKS][SECONDARY_STACK_SIZE] ALIGNED(0x4000);
-u8 secondary_stacks_el3[MAX_EL3_CPUS][SECONDARY_STACK_SIZE] ALIGNED(0x4000);
+/* Not cleared at the start, see .bss.secondary_stacks in the linker scripts */
+#define STACK_BSS __attribute__((section(".bss.secondary_stacks")))
+u8 secondary_stacks[SECONDARY_STACKS][SECONDARY_STACK_SIZE] STACK_BSS ALIGNED(0x4000);
+u8 secondary_stacks_el3[MAX_EL3_CPUS][SECONDARY_STACK_SIZE] STACK_BSS ALIGNED(0x4000);
 
 static int smp_alloc_stacks(void)
 {
