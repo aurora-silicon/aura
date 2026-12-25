@@ -484,10 +484,12 @@ static dcp_dptx_if_t *dcp_dptx_init(dcp_dev_t *d, int n) { (void)d; (void)n; ret
 static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; return 0; }
 static int dcp_dptx_hpd(dcp_dptx_if_t *e, u32 p, bool c) { (void)e; (void)p; (void)c; return 0; }
 static int dcp_dptx_disconnect(dcp_dptx_if_t *e, u32 p) { (void)e; (void)p; return 0; }
-static bool display_wait_sink(void) { return false; }
+static bool usbc_sink;
+static bool display_wait_sink(void) { return usbc_sink; }
 static int dcp_ib_set_power(dcp_iboot_if_t *i, bool on) { (void)i; (void)on; return 0; }
 static int dcp_ib_shutdown(dcp_iboot_if_t *i) { (void)i; return 0; }
-static int display_configure_second(const char *cfg) { (void)cfg; return 0; }
+/* One display is lit without being asked: display2= is the only way to a second. */
+__attribute__((unused)) static int display_configure_second(const char *cfg) { (void)cfg; abort(); }
 static int display_configure(const char *cfg)
 {
     (void)cfg;
@@ -562,6 +564,18 @@ int main(void)
     assert(dcp == &hdmi_dcp && t8152_config == &display_config_j873_hdmi_ext);
     assert(display_live_endpoints("/arm-io/dcpext0") == 0x0010);
     assert(!strcmp(display_afk_var(), "dcp.afk-live=0000,0010"));
+
+    /* 4. The USB-C monitor comes up: HDMI is left to the OS (display_configure_second() aborts). */
+    usbc_sink = true;
+    hdmi_configure_ret = 1;
+    phy_shutdown_calls = 0;
+    hdmi_configure_calls = 0;
+    t8152_config = &display_config_m1;
+    dcp = NULL;
+    iboot = NULL;
+    assert(display_init_t8152() == 1);
+    assert(phy_shutdown_calls == 0 && hdmi_configure_calls == 1);
+    assert(!strcmp(hdmi_started_dcp, "/arm-io/dcp"));
 
     puts("ok");
     return 0;
