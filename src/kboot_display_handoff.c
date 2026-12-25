@@ -671,6 +671,24 @@ static struct {
     char uuid[40];          /* the DCP image the handoff publishes, once checked */
 } dcp6;
 
+static bool t6041_dcpext_only(void);
+static const struct dcp_fw *t6041_ext_select_fw(const struct dcp_soc *soc, u32 cur);
+
+static const struct dcp_fw *dcp6_match_fw(const struct dcp_soc *soc, u32 cur, const char *uuid,
+                                          u32 len)
+{
+    if (!uuid)
+        return NULL;
+    for (int i = 0; i < soc->nfws; i++) {
+        const struct dcp_fw *fw = &soc->fws[i];
+        if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur || !fw->uuid)
+            continue;
+        if (len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
+            return fw;
+    }
+    return NULL;
+}
+
 static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
 {
     u32 cur = firmware_os_components();
@@ -678,17 +696,22 @@ static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
         return NULL;
     if (soc->fws) {
         const struct dcp_fw *fallback = NULL;
-        int nub = adt_path_offset(adt, DCP6_NUB);
-        u32 len = 0;
-        const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
         for (int i = 0; i < soc->nfws; i++) {
-            const struct dcp_fw *fw = &soc->fws[i];
-            if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur)
-                continue;
-            if (!fallback)
-                fallback = fw;
-            if (fw->uuid && uuid && len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
-                return fw;
+            if (soc->fws[i].os_fw != V_UNKNOWN && soc->fws[i].os_fw == cur) {
+                fallback = &soc->fws[i];
+                break;
+            }
+        }
+        int nub = adt_path_offset(adt, DCP6_NUB);
+        if (nub >= 0) {
+            u32 len = 0;
+            const char *uuid = adt_getprop(adt, nub, "uuid", &len);
+            const struct dcp_fw *fw = dcp6_match_fw(soc, cur, uuid, len);
+            return fw ? fw : fallback;
+        }
+        if (t6041_dcpext_only()) {
+            const struct dcp_fw *fw = t6041_ext_select_fw(soc, cur);
+            return fw ? fw : fallback;
         }
         return fallback;
     }
@@ -3493,6 +3516,21 @@ static const struct t6041_ext t6041_exts[] = {
      "/arm-io/dart-dcpext3", 0x306e00000UL, 0x306340000UL},
 };
 
+static const struct dcp_fw *t6041_ext_select_fw(const struct dcp_soc *soc, u32 cur)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(t6041_exts); i++) {
+        int nub = adt_path_offset(adt, t6041_exts[i].nub_path);
+        if (nub < 0)
+            continue;
+        u32 len = 0;
+        const char *uuid = adt_getprop(adt, nub, "uuid", &len);
+        const struct dcp_fw *fw = dcp6_match_fw(soc, cur, uuid, len);
+        if (fw)
+            return fw;
+    }
+    return NULL;
+}
+
 /*
  * No panel (J575c Mac Studio; any T6040/T6041 board whose ADT /arm-io/disp0 is "external", as on
  * every desktop and no laptop). The internal DCP is never handed over: an older Stage 1 starts it,
@@ -3517,7 +3555,7 @@ static bool t6041_headless(void *dt)
  */
 static bool t6041_headless_sleep_host(void *dt)
 {
-    if (!t6041_headless(dt))
+    if (t6041_dcpext_only() || !t6041_headless(dt))
         return false;
     int dcp = fdt_path_offset(dt, "dcp");
     return dcp >= 0 && fdt_getprop(dt, dcp, "apple,sleep-host-stop", NULL);
@@ -7289,7 +7327,7 @@ int dt_set_display_handoff(void *dt)
         return 0;
     }
 
-    if (dcp6.fw && dcp6.fw->disp0_clocks && !dcp6_disp0_profile_ok())
+    if (dcp6.fw && dcp6.fw->disp0_clocks && !t6041_dcpext_only() && !dcp6_disp0_profile_ok())
         return 0;
 
     bool armed = dcp6_armed(dt);
