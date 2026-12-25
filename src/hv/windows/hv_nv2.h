@@ -34,8 +34,9 @@ bool hv_nv2_cpu_disarm(void);
 bool hv_nv2_was_disarmed(void);
 u64 hv_nv2_query_caps(void);
 
-/* State queries for current CPU. */
+/* State queries for current CPU / global NV2 arm state. */
 bool hv_nv2_cpu_armed(void);
+bool hv_nv2_any_armed(void);
 bool hv_nv2_cpu_in_child(void);
 bool hv_nv2_cpu_in_vm(void);
 bool hv_nv2_cpu_in_vel2(void);

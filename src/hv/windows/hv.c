@@ -1400,6 +1400,7 @@ int hv_start(void *entry, u64 regs[4])
                       ret == 2 ? "guest SYSTEM_RESET" :
                                  "guest session failed or refused";
     hv_sdxc_t6050_teardown(why);
+    hv_tbt_t6050_teardown();
     return ret;
 }
 
@@ -3198,6 +3199,8 @@ static int hv_start_session(void *entry, u64 regs[4])
         if (gba && gba->mem_size > 0 &&
             hv_sdxc_t6050_prepare(gba->phys_base, gba->mem_size) < 0)
             printf("HV: T6050: SDXC setup failed (non-fatal)\n");
+        if (hv_tbt_t6050_prepare() < 0)
+            printf("HV: T6050: TBT1 apciec1 ECAM hook failed (non-fatal)\n");
     }
 
     hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
@@ -3238,6 +3241,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      */
     hv_arm_tick(false);
     sysop("isb");
+    hv_sync_cntvoff();
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     __atomic_store_n(&hv_sysreg_fastpath_flags, 0, __ATOMIC_RELEASE);
     memset(hv_cntpct_fastpath_cpu, 0, sizeof(hv_cntpct_fastpath_cpu));
@@ -3341,6 +3345,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     else if (hv_sw_vel2_active())
         hv_sw_vel2_enter_nonvm_child();
     hv_refresh_cntpct_fastpath_cpu();
+    hv_sync_cntvoff();
 }
 
 /*
@@ -3405,6 +3410,7 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
         sysop("isb");
     }
 
+    hv_sync_cntvoff();
     if (stack) {
         /*
          * The trampoline moves SP with DAIF fully masked and restores DAIF before

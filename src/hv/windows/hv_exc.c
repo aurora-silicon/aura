@@ -418,9 +418,21 @@ static u64 exc_entry_time;
 
 void hv_reset_stolen_time(void)
 {
-    stolen_time = 0;
+    __atomic_store_n(&stolen_time, 0, __ATOMIC_RELEASE);
     exc_entry_time = hv_host_counter();
     msr(CNTVOFF_EL2, 0);
+    sysop("isb");
+}
+
+void hv_sync_cntvoff(void)
+{
+    if (!hv_nv2_cpu_armed()) {
+        u64 st = __atomic_load_n(&stolen_time, __ATOMIC_ACQUIRE);
+        if (mrs(CNTVOFF_EL2) != st) {
+            msr(CNTVOFF_EL2, st);
+            sysop("isb");
+        }
+    }
 }
 extern u64 hv_cpus_in_guest;
 extern u64 hv_cpus_idle_el2;
@@ -1082,9 +1094,16 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
     switch (ret) {
         case EXC_RET_HANDLED:
             hv_wdt_breadcrumb('p');
-            if (time_stealing) {
+            /*
+             * When any CPU is armed in NV2 (including BSP running a non-VM EL1
+             * child while secondaries start in plain EL1), armed CPUs hold
+             * CNTVOFF_EL2 == 0. Charging stolen_time here would shift only the
+             * non-armed CPUs behind CPU 0, breaking KeQueryPerformanceCounter()
+             * monotonicity across cores.
+             */
+            if (time_stealing && !hv_nv2_any_armed()) {
                 u64 lost = hv_host_counter() - entry_time;
-                stolen_time += lost;
+                __atomic_store_n(&stolen_time, stolen_time + lost, __ATOMIC_RELEASE);
             }
             break;
         case EXC_EXIT_GUEST:
@@ -1150,12 +1169,12 @@ void hv_set_time_stealing(bool enabled, bool reset)
 {
     time_stealing = enabled;
     if (reset)
-        stolen_time = 0;
+        __atomic_store_n(&stolen_time, 0, __ATOMIC_RELEASE);
 }
 
 void hv_add_time(s64 time)
 {
-    stolen_time -= (u64)time;
+    __atomic_store_n(&stolen_time, stolen_time - (u64)time, __ATOMIC_RELEASE);
 }
 
 static void hv_windows_update_carrier_readiness(struct exc_info *ctx)
@@ -2426,10 +2445,9 @@ static inline bool hv_rendezvous_requested(void)
  * relies on, and the reason a waiter is released while this CPU queues on the
  * lock rather than deadlocking against it.
  *
- * The cost of not using the full round trip is that this CPU does not pick up
- * the new CNTVOFF_EL2/stolen_time here.  That self-corrects at its next real
- * hv_exc_exit(); a transient timebase skew is a far smaller problem than the
- * one being fixed.
+ * Update CNTVOFF_EL2 from stolen_time under bhl before returning so CPUs that
+ * answer a proxy/hv_xfer rendezvous from hv_exc_irq() never re-enter the guest
+ * with a skewed virtual counter (CNTVCT_EL0 / KeQueryPerformanceCounter).
  */
 static void hv_rendezvous_quiesce(void)
 {
@@ -2442,6 +2460,7 @@ static void hv_rendezvous_quiesce(void)
     hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
+    hv_sync_cntvoff();
     hv_el2_lock_released();
     spin_unlock(&bhl);
     hv_maybe_exit();
@@ -2490,7 +2509,7 @@ static void hv_exc_exit(struct exc_info *ctx)
      * storm ICC_DIR until CNTVCT caught up.
      */
     if (!hv_nv2_cpu_armed())
-        msr(CNTVOFF_EL2, stolen_time);
+        msr(CNTVOFF_EL2, __atomic_load_n(&stolen_time, __ATOMIC_ACQUIRE));
     hv_el2_lock_released();
     spin_unlock(&bhl);
     hv_maybe_exit();
@@ -2656,6 +2675,8 @@ static bool hv_windows_media_caps_hvc(u64 regs[4])
 #endif
     if (hv_sdxc_t6050_ready())
         caps |= BIT(3);
+    if (hv_tbt_t6050_ready())
+        caps |= BIT(7);
 
     regs[0] = HV_WINDOWS_J804_MEDIA_CAPS_ACK;
     regs[1] = caps;
@@ -3230,7 +3251,9 @@ void hv_exc_irq(struct exc_info *ctx)
             return;
         }
         if (type == AIC_EVENT_TYPE_HW) {
-            u32 guest_irq = hv_aic_alias_to_published(irq);
+            u32 guest_irq;
+            if (!hv_t6050_pcie_msi_to_guest_spi(irq, &guest_irq))
+                guest_irq = hv_aic_alias_to_published(irq);
             if (!hv_vgic3_spi_enabled(guest_irq)) {
                 aic_set_mask(irq, true);
                 return;
@@ -3250,7 +3273,9 @@ void hv_exc_irq(struct exc_info *ctx)
      */
     if (hv_t8152_gic_owned()) {
         if (type == AIC_EVENT_TYPE_HW) {
-            u32 guest_irq = hv_aic_alias_to_published(irq);
+            u32 guest_irq;
+            if (!hv_t6050_pcie_msi_to_guest_spi(irq, &guest_irq))
+                guest_irq = hv_aic_alias_to_published(irq);
             if (!hv_vgic3_spi_enabled(guest_irq)) {
                 aic_set_mask(irq, true);
                 return;
@@ -3464,6 +3489,7 @@ void hv_exc_fiq(struct exc_info *ctx)
             hv_arm_tick(true);
             hv_nv2_child_sync_tick();
         }
+        hv_sync_cntvoff();
         return;
     }
 

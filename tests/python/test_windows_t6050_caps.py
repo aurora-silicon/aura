@@ -218,5 +218,5 @@ def test_j714s_unified_display_and_gpu_dcp_aliases():
                   text, re.S)
     assert m, "missing hv_aic_aliases_t6050[]"
     pairs = {(int(a), int(b)) for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", m.group(1))}
-    for pair in ((968, 2798), (969, 2802), (975, 1044)):
+    for pair in ((968, 2800), (969, 2804), (975, 1046)):
         assert pair in pairs, pair

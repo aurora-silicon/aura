@@ -25,6 +25,7 @@
 #include "t6050_n1.h"
 #include "tunables.h"
 #include "utils.h"
+#include "windows_compat.h"
 
 #define T6050_BOARD_J714S 0x08
 
@@ -66,15 +67,18 @@
 
 /* T8110 DART registers */
 #define DART_PARAMS1         0x000
+#define DART_PARAMS2         0x004
 #define DART_PARAMS3         0x008
 #define DART_PARAMS4         0x00c
 #define DART_TLB_CMD         0x080
 #define DART_ERROR           0x100
 #define DART_PROTECT         0x200
+#define DART_CTC_FLUSH       0x600
 #define DART_ENABLE_STREAMS  0xc00
 #define DART_DISABLE_STREAMS 0xc20
 #define DART_TCR(sid)        (0x1000 + 4u * (sid))
 #define DART_TTBR(sid)       (0x1400 + 4u * (sid))
+#define DART_TCR_BYPASS      (BIT(1) | BIT(2))
 #define DART_EXCEPTION       0x4000
 
 /* Up to 1024 16 KiB tables (16 MiB arena): covers 32 GiB RAM (24 GiB uses ~722 tables). */
@@ -364,12 +368,43 @@ static int sdxc_train_port1(void)
     write32(sdxc_port_base + PORT_RID2SID, r2s);
     u32 r2s_rb = read32(sdxc_port_base + PORT_RID2SID);
 
+    /* Arm apcie0 port 1 MSI bridge for FEAT_NV2 GICv2m (SPIs 208..239)
+     * and bare-metal EL1 native AIC3 (MessageData 0..31).
+     * On T6050 apcie0 (GP PCIe), PORT_MSIADDR is 32-bit at 0x16C (0x168 is RO-0). */
+    write32(sdxc_port_base + PORT_MSICFG, 0u);
+    write32(sdxc_port_base + PORT_MSIMAP + 4u * 255u, 0xffffffffu);
+    u32 msimap255_mask = read32(sdxc_port_base + PORT_MSIMAP + 4u * 255u);
+    write32(sdxc_port_base + PORT_MSIMAP + 4u * 255u, 0u);
+    write32(sdxc_port_base + PORT_MSICFG, 0xfffffffeu);
+    u32 msicfg_mask = read32(sdxc_port_base + PORT_MSICFG);
+    write32(sdxc_port_base + PORT_MSICFG, 0u);
+
+    u32 msi_addr = hv_windows_nested_el2_enabled() ? 0xfffff040u : 0xfffff000u;
+    write32(sdxc_port_base + PORT_MSIADDR, msi_addr);
+    /* apcie0 port 1 ADT msi-vector-base = 32 (AIC3 1824 + 32 = 1856..1887). */
+    for (u32 vec = 0; vec < 32u; vec++)
+        write32(sdxc_port_base + PORT_MSIMAP + 4u * vec, BIT(31) | (32u + vec));
+    for (u32 vec = 0; vec < 32u; vec++)
+        write32(sdxc_port_base + PORT_MSIMAP + 4u * (208u + vec), BIT(31) | (32u + vec));
+    write32(sdxc_port_base + PORT_MSICFG, 0x1u);
+    write32(sdxc_port_base + PORT_INTSTAT, 0xC0000u);
+
     sysop("dsb sy");
     sysop("isb");
     if (exc_count == before && (linksts & BIT(0)) && r2s_rb == r2s) {
         printf("HV: T6050 SDXC: link up (0x%x) GL9755 %04x:%04x BAR0_MASK=%08x/%08x "
                "RID2SID=%08x\n",
                linksts, ep_id & 0xffff, ep_id >> 16, bar0_mask, bar1_mask, r2s_rb);
+        printf("HV: T6050 SDXC MSI: addr16c=%08x addr168=%08x cfg=%08x cfgMask=%08x map255Mask=%08x "
+               "13c=%08x i2a(00=%08x 40=%08x 84=%08x)\n",
+               read32(sdxc_port_base + PORT_MSIADDR),
+               read32(sdxc_port_base + 0x168u),
+               read32(sdxc_port_base + PORT_MSICFG), msicfg_mask, msimap255_mask,
+               read32(sdxc_port_base + 0x13cu), read32(sdxc_i2axi_base + 0x00u),
+               read32(sdxc_i2axi_base + 0x40u), read32(sdxc_i2axi_base + 0x84u));
+        printf("HV: T6050 AIC3 cfg: ans2338=0x%x usb1451=0x%x msi1824=0x%x msi1856=0x%x msi1984=0x%x\n",
+               aic_irq_config(2338), aic_irq_config(1451), aic_irq_config(1824),
+               aic_irq_config(1856), aic_irq_config(1984));
         ret = 0;
     }
 out:
@@ -379,6 +414,13 @@ out:
 
 static int sdxc_t8110_tlbi(u32 sid)
 {
+    u32 p2 = read32(sdxc_dart_base + DART_PARAMS2);
+    if (p2 & BIT(4)) {
+        write32(sdxc_dart_base + DART_CTC_FLUSH, 1u);
+        sysop("dsb sy");
+        if (poll32(sdxc_dart_base + DART_CTC_FLUSH, 1u, 0, 100000))
+            return -1;
+    }
     u32 cmd = 0x100u | (sid & 0xffu) | (sdxc_dart_ver >= 0x202u ? 0x8000u : 0u);
     if (poll32(sdxc_dart_base + DART_TLB_CMD, BIT(31), 0, 100000))
         return -1;
@@ -483,6 +525,15 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
     write32(sdxc_dart_base + DART_DISABLE_STREAMS, 0xffffffffu);
     write32(sdxc_dart_base + DART_TTBR(SDXC_SID), ttbr);
     write32(sdxc_dart_base + DART_TCR(SDXC_SID), USB_DART_TCR_ON);
+    u32 en_mask = BIT(SDXC_SID);
+    /* T6050 dart-apcie1 ADT requires bypass-16 and bypass-18 for Intr2Axi MSI writes. */
+    if (sids > 18u) {
+        write32(sdxc_dart_base + DART_TTBR(16u), 0);
+        write32(sdxc_dart_base + DART_TCR(16u), DART_TCR_BYPASS);
+        write32(sdxc_dart_base + DART_TTBR(18u), 0);
+        write32(sdxc_dart_base + DART_TCR(18u), DART_TCR_BYPASS);
+        en_mask |= BIT(16u) | BIT(18u);
+    }
     sysop("dsb sy");
     if (sdxc_t8110_tlbi(SDXC_SID) < 0) {
         printf("HV: T6050 SDXC: dart-apcie1 TLBI failed\n");
@@ -491,7 +542,11 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
         free(arena);
         return -1;
     }
-    write32(sdxc_dart_base + DART_ENABLE_STREAMS, BIT(SDXC_SID));
+    if (sids > 18u) {
+        (void)sdxc_t8110_tlbi(16u);
+        (void)sdxc_t8110_tlbi(18u);
+    }
+    write32(sdxc_dart_base + DART_ENABLE_STREAMS, en_mask);
     sysop("dsb sy");
 
     u32 en = read32(sdxc_dart_base + DART_ENABLE_STREAMS);
@@ -645,15 +700,296 @@ void hv_sdxc_t6050_teardown(const char *why)
         sysop("dsb sy");
         exc_guard = saved;
     }
-    if (sdxc_port_base)
+    if (sdxc_port_base) {
+        write32(sdxc_port_base + PORT_MSICFG, 0x100u);
+        write32(sdxc_port_base + PORT_MSIADDR, 0u);
         write32(sdxc_port_base + PORT_RID2SID, 0);
+    }
     if (sdxc_dart_active && sdxc_dart_base) {
         u32 exc = read32(sdxc_dart_base + DART_EXCEPTION);
-        write32(sdxc_dart_base + DART_DISABLE_STREAMS, BIT(SDXC_SID));
+        u32 sids = read32(sdxc_dart_base + DART_PARAMS4) & 0x1ffu;
+        u32 dis_mask = BIT(SDXC_SID) | ((sids > 18u) ? (BIT(16u) | BIT(18u)) : 0u);
+        write32(sdxc_dart_base + DART_DISABLE_STREAMS, dis_mask);
         write32(sdxc_dart_base + DART_TCR(SDXC_SID), 0);
         write32(sdxc_dart_base + DART_TTBR(SDXC_SID), 0);
+        if (sids > 18u) {
+            write32(sdxc_dart_base + DART_TCR(16u), 0);
+            write32(sdxc_dart_base + DART_TTBR(16u), 0);
+            write32(sdxc_dart_base + DART_TCR(18u), 0);
+            write32(sdxc_dart_base + DART_TTBR(18u), 0);
+        }
         (void)sdxc_t8110_tlbi(SDXC_SID);
         sdxc_dart_active = false;
         printf("HV: T6050 SDXC: torn down (%s), dart-apcie1 exc=0x%x\n", why ? why : "exit", exc);
     }
+}
+
+/*
+ * J714s (T6050) /arm-io/apciec1 (Thunderbolt / USB4 Port 1 PCIe-C) guarded ECAM hook
+ * so Windows pci.sys can safely bind \_SB.PCI1 (PNP0A08, _SEG=1) from early boot
+ * before AppleUsb4.sys powers on ATC1_PCIE and trains the tunneled PCIe link.
+ */
+#define T6050_APCIE_C1_PATH     "/arm-io/apciec1"
+#define T6050_PMGR_ATC1_PCIE_PA 0x0000000280600298UL
+
+#define TBT1_TRACE_RING 64u
+
+struct tbt1_trace_entry {
+    u32 off;
+    u32 val;
+    u8 write;
+    u8 width;
+    u8 flags; /* bit0=fault, bit1=gated */
+};
+
+static bool tbt1_ready;
+static bool tbt1_attempted;
+static u64 tbt1_ecam_base;
+static u64 tbt1_port0_base;
+static struct tbt1_trace_entry tbt1_trace[TBT1_TRACE_RING];
+static u32 tbt1_trace_idx;
+
+static void tbt1_trace_push(u32 off, u32 val, bool write, int width, u8 flags)
+{
+    u32 slot = tbt1_trace_idx++ & (TBT1_TRACE_RING - 1u);
+    tbt1_trace[slot].off = off;
+    tbt1_trace[slot].val = val;
+    tbt1_trace[slot].write = write ? 1u : 0u;
+    tbt1_trace[slot].width = (u8)width;
+    tbt1_trace[slot].flags = flags;
+}
+
+static bool tbt1_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    u64 off = addr - HV_TBT1_T6050_ECAM_BASE;
+    if (!tbt1_ready || off >= HV_TBT1_T6050_ECAM_SIZE) {
+        if (!write) {
+            val[0] = ~0ULL;
+            if (width > 3)
+                val[1] = ~0ULL;
+        }
+        return true;
+    }
+
+    u32 bus = (u32)((off >> 20) & 0xffu);
+    u32 dev = (u32)((off >> 15) & 0x1fu);
+    u32 fn = (u32)((off >> 12) & 0x7u);
+
+    /* Apple apciec1 exposes only Root Port 00:00.0 on bus 0. */
+    if (bus == 0u && (dev != 0u || fn != 0u)) {
+        if (!write) {
+            val[0] = ~0ULL;
+            if (width > 3)
+                val[1] = ~0ULL;
+        }
+        return true;
+    }
+
+    /* Check PMGR PS_ATC1_PCIE active before touching any apciec1 MMIO/ECAM. */
+    u32 ps = 0;
+    if (sdxc_guarded_read32(T6050_PMGR_ATC1_PCIE_PA, &ps) < 0 || (ps & 0xffu) != 0xffu) {
+        if (!write) {
+            val[0] = ~0ULL;
+            if (width > 3)
+                val[1] = ~0ULL;
+        }
+        return true;
+    }
+
+    u32 sts = 0;
+    if (sdxc_guarded_read32(tbt1_port0_base + PORT_STATUS, &sts) < 0 || (sts & BIT(0)) == 0u) {
+        if (!write) {
+            val[0] = ~0ULL;
+            if (width > 3)
+                val[1] = ~0ULL;
+        }
+        return true;
+    }
+
+    if (bus != 0u) {
+        u32 linksts = 0;
+        if (sdxc_guarded_read32(tbt1_port0_base + PORT_LINKSTS, &linksts) < 0 ||
+            (linksts & BIT(0)) == 0u) {
+            if (!write) {
+                val[0] = ~0ULL;
+                if (width > 3)
+                    val[1] = ~0ULL;
+            }
+            return true;
+        }
+    }
+
+    u64 pa = tbt1_ecam_base + off;
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+
+    if (write) {
+        switch (width) {
+            case 0:
+                write8(pa, (u8)val[0]);
+                break;
+            case 1:
+                write16(pa, (u16)val[0]);
+                break;
+            case 2:
+                write32(pa, (u32)val[0]);
+                break;
+            case 3:
+                write32(pa, (u32)val[0]);
+                if ((off & 0xfffUL) + 4UL < 0x1000UL)
+                    write32(pa + 4UL, (u32)(val[0] >> 32));
+                break;
+            default:
+                break;
+        }
+        sysop("dsb sy");
+        sysop("isb");
+        u8 fl = (exc_count != before) ? 1u : 0u;
+        tbt1_trace_push((u32)off, (u32)val[0], true, width, fl);
+        if (fl)
+            printf("HV: T6050 TBT1: ECAM W FAULT %02x:%02x.%u+%03x w=%d v=0x%x\n", bus, dev, fn,
+                   (u32)(off & 0xfffu), width, (u32)val[0]);
+    } else {
+        switch (width) {
+            case 0:
+                val[0] = read8(pa);
+                break;
+            case 1:
+                val[0] = read16(pa);
+                break;
+            case 2:
+                val[0] = read32(pa);
+                break;
+            case 3: {
+                u64 lo = read32(pa);
+                u64 hi = ((off & 0xfffUL) + 4UL < 0x1000UL) ? read32(pa + 4UL) : 0xffffffffULL;
+                val[0] = lo | (hi << 32);
+                break;
+            }
+            default:
+                val[0] = ~0ULL;
+                break;
+        }
+        sysop("dsb sy");
+        sysop("isb");
+        u8 fl = (exc_count != before) ? 1u : 0u;
+        if (fl) {
+            val[0] = ~0ULL;
+            if (width > 3)
+                val[1] = ~0ULL;
+            printf("HV: T6050 TBT1: ECAM R FAULT %02x:%02x.%u+%03x w=%d\n", bus, dev, fn,
+                   (u32)(off & 0xfffu), width);
+        }
+        tbt1_trace_push((u32)off, (u32)val[0], false, width, fl);
+    }
+
+    exc_guard = saved;
+    return true;
+}
+
+int hv_tbt_t6050_prepare(void)
+{
+    if (chip_id != T6050 || board_id != T6050_BOARD_J714S)
+        return 0;
+    if (tbt1_ready || tbt1_attempted)
+        return 0;
+    tbt1_attempted = true;
+
+    int node = adt_path_offset(adt, T6050_APCIE_C1_PATH);
+    if (node < 0 || !adt_is_compatible(adt, node, "apciec,t6050")) {
+        printf("HV: T6050 TBT1: /arm-io/apciec1 missing; skipping\n");
+        return 0;
+    }
+
+    u64 ecam_sz = 0, port0_sz = 0;
+    if (sdxc_adt_get_reg(T6050_APCIE_C1_PATH, 0, &tbt1_ecam_base, &ecam_sz) < 0 ||
+        sdxc_adt_get_reg(T6050_APCIE_C1_PATH, 2, &tbt1_port0_base, &port0_sz) < 0 ||
+        tbt1_ecam_base != HV_TBT1_T6050_ECAM_BASE || ecam_sz < HV_TBT1_T6050_ECAM_SIZE ||
+        port0_sz < 0x8000UL) {
+        printf("HV: T6050 TBT1: unexpected apciec1 reg layout (ecam=0x%lx port0=0x%lx)\n",
+               tbt1_ecam_base, tbt1_port0_base);
+        return 0;
+    }
+
+    /* Match Apple pmap-io-ranges (Device-nGnRE) for apciec1 ECAM (EL2 S1) and BAR windows (S2). */
+    mmu_add_mapping(HV_TBT1_T6050_ECAM_BASE, HV_TBT1_T6050_ECAM_BASE, HV_TBT1_T6050_ECAM_SIZE,
+                    MAIR_IDX_DEVICE_nGnRE, PERM_RW_EL0);
+    mmu_flush_own_tlb();
+
+    if (hv_map_hw_ngnre(HV_TBT1_T6050_BAR64_CPU, HV_TBT1_T6050_BAR64_CPU,
+                        HV_TBT1_T6050_BAR64_SIZE) < 0 ||
+        hv_map_hw_ngnre(HV_TBT1_T6050_BAR32_CPU, HV_TBT1_T6050_BAR32_CPU,
+                        HV_TBT1_T6050_BAR32_SIZE) < 0) {
+        printf("HV: T6050 TBT1: BAR stage-2 nGnRE map failed\n");
+        return -1;
+    }
+    if (hv_map_hook(HV_TBT1_T6050_ECAM_BASE, tbt1_ecam_hook, HV_TBT1_T6050_ECAM_SIZE) < 0) {
+        printf("HV: T6050 TBT1: ECAM hook failed\n");
+        return -1;
+    }
+
+    tbt1_ready = true;
+    printf("HV: T6050 TBT1: ready (guarded nGnRE ECAM 0x%lx +0x%lx, BAR64/32 nGnRE, port0 0x%lx)\n",
+           tbt1_ecam_base, HV_TBT1_T6050_ECAM_SIZE, tbt1_port0_base);
+    return 0;
+}
+
+bool hv_tbt_t6050_ready(void)
+{
+    return tbt1_ready;
+}
+
+void hv_tbt_t6050_teardown(void)
+{
+    if (tbt1_trace_idx > 0u) {
+        u32 total = tbt1_trace_idx;
+        u32 count = total < 32u ? total : 32u;
+        u32 start = total - count;
+        printf("HV: T6050 TBT1: last %u/%u ECAM ops before exit:\n", count, total);
+        for (u32 i = 0u; i < count; i++) {
+            const struct tbt1_trace_entry *e = &tbt1_trace[(start + i) & (TBT1_TRACE_RING - 1u)];
+            printf("  TBT1[%u] %c%u %02x:%02x.%u+%03x = 0x%08x%s\n", start + i,
+                   e->write ? 'W' : 'R', 1u << e->width, (e->off >> 20) & 0xffu,
+                   (e->off >> 15) & 0x1fu, (e->off >> 12) & 0x7u, e->off & 0xfffu, e->val,
+                   (e->flags & 1u) ? " FAULT" : "");
+        }
+    }
+    tbt1_ready = false;
+}
+
+/*
+ * T6050 shares the 32-SPI GICv2m window (208..239) across all five PCIe
+ * MSI domains:
+ *   apcie0 port 0 (N1 Wi-Fi/BT):  AIC3 1824..1855 (primary hv_aic_alias table)
+ *   apcie0 port 1 (GL9755 SDXC):  AIC3 1856..1887 (offset +32)
+ *   apciec0 (Thunderbolt port 0): AIC3 1952..1983 (offset +128)
+ *   apciec1 (Thunderbolt port 1): AIC3 1984..2015 (offset +160)
+ *   apciec2 (Thunderbolt port 2): AIC3 2016..2047 (offset +192)
+ */
+static const u32 t6050_pcie_msi_companion_bases[] = { 1856u, 1952u, 1984u, 2016u };
+
+void hv_t6050_pcie_msi_set_mask(u32 guest_spi, bool mask)
+{
+    if (chip_id != T6050 || guest_spi < 208u || guest_spi >= 240u)
+        return;
+    u32 off = guest_spi - 208u;
+    for (size_t i = 0; i < ARRAY_SIZE(t6050_pcie_msi_companion_bases); i++) {
+        aic_set_mask((int)(t6050_pcie_msi_companion_bases[i] + off), mask);
+    }
+}
+
+bool hv_t6050_pcie_msi_to_guest_spi(u32 phys_irq, u32 *guest_spi)
+{
+    if (chip_id != T6050 || !guest_spi)
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(t6050_pcie_msi_companion_bases); i++) {
+        u32 base = t6050_pcie_msi_companion_bases[i];
+        if (phys_irq >= base && phys_irq < base + 32u) {
+            *guest_spi = 208u + (phys_irq - base);
+            return true;
+        }
+    }
+    return false;
 }
