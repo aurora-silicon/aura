@@ -59,11 +59,13 @@ bool isp_fdt_needs_init(const void *fdt)
 static const struct {
     const char *name;
     u32 offset;
+    bool absent_on_t8142;
 } isp_t8140_domains[] = {
-    {"ISP_CPU", 0x4000},
-    {"ISP_CPU_CORE0", 0x4008},
-    {"ISP_CPU_CORE1", 0x4010},
-    {"ISP_FE", 0x4018},
+    {"ISP_CPU", 0x4000, false},
+    {"ISP_CPU_CORE0", 0x4008, false},
+    /* T8142 drops writes to this slot and logs each one as a PMGR error. */
+    {"ISP_CPU_CORE1", 0x4010, true},
+    {"ISP_FE", 0x4018, false},
 };
 
 // Candidate heap limit; requires hardware validation.
@@ -78,8 +80,6 @@ static const struct {
  */
 #define ISP_T8142_HEAP_TOP 0x1800000
 #define ISP_T8142_SEG_END  0x16ec000
-
-#define PMGR_PS_TARGET GENMASK(3, 0)
 
 // PMGR offset to enable to get the version info to work
 #define ISP_PMGR_T8103 0x4018
@@ -229,6 +229,8 @@ int isp_init(void)
         for (unsigned int i = 0; i < ARRAY_SIZE(isp_t8140_domains); i++) {
             reason = "global ISP PMGR power failed";
             global_attempted++;
+            if (t8142 && isp_t8140_domains[i].absent_on_t8142)
+                continue;
             uintptr_t addr = global_base + isp_t8140_domains[i].offset;
             u32 original = read32(addr);
             global_actual[i] = (original >> 4) & 0xf;
@@ -236,16 +238,6 @@ int isp_init(void)
             int ret = pmgr_set_mode(addr, PMGR_PS_ACTIVE);
             printf("isp: %s power on at 0x%lx: 0x%x%s\n", isp_t8140_domains[i].name, addr,
                    read32(addr), ret ? " failed" : "");
-            /*
-             * J813: the ISP_CPU_CORE1 slot ignores writes, its target reads
-             * back 0 whatever is written, also from the OS. Boot without it.
-             */
-            if (ret && t8142 && isp_t8140_domains[i].offset == 0x4010 &&
-                !(read32(addr) & PMGR_PS_TARGET)) {
-                printf("isp: %s ignores power requests on T8142, skipping it\n",
-                       isp_t8140_domains[i].name);
-                continue;
-            }
             if (ret)
                 goto out;
         }
@@ -460,6 +452,8 @@ out:
                os_firmware.string[0] ? os_firmware.string : "unknown", selected_iova, reason);
     while (global_attempted) {
         unsigned int i = --global_attempted;
+        if (t8142 && isp_t8140_domains[i].absent_on_t8142)
+            continue;
         uintptr_t addr = global_base + isp_t8140_domains[i].offset;
         int ret = pmgr_set_mode(addr, global_target[i]);
         printf("isp: %s restore at 0x%lx from %x/%x: 0x%x%s\n", isp_t8140_domains[i].name, addr,
