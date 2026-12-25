@@ -1825,6 +1825,18 @@ bool nvme_set_sart_var(const char *val)
  * is, -1: unknown. */
 static int nvme_t8142_storage_gate_off(void)
 {
+    if (chip_id == T8132) {
+        if (nvme_sart_saved_cnt)
+            return 1;
+        int st = pmgr_name_is_powered(0, "APCIE_ST");
+        int sys_st = pmgr_name_is_powered(0, "APCIE_SYS_ST");
+        if (st == 0 || sys_st == 0)
+            return 1;
+        if (st == 1 && sys_st == 1)
+            return 0;
+        return -1;
+    }
+
     int count = pmgr_device_count();
 
     for (int i = 0; i < count; i++) {
@@ -1839,7 +1851,7 @@ static int nvme_t8142_storage_gate_off(void)
 
 int nvme_prepare_wake_handoff(void)
 {
-    if ((chip_id != T8142 && chip_id != T6050) || !nvme_post_m4())
+    if ((chip_id != T8132 && chip_id != T8142 && chip_id != T6050) || !nvme_post_m4())
         return 0;
     if (nvme_reboot_required) {
         printf("nvme: wake handoff: an earlier setup failure holds ANS; not touching it\n");

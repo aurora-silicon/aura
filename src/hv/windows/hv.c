@@ -522,16 +522,29 @@ void hv_windows_disable_nested_el2(void)
     hv_windows_soft_gic_auto = false;
 
     /*
-     * On T6031/T6034, FEAT_NV2 GICv2m arms apcie0 PORT_T602X_MSIADDR (+0x16c) to
-     * 0xfffff040 (GICv2m MSI_SETSPI_NS). When AuroraBios disarms Virtualization
-     * back to bare-metal EL1, restore 0xfffff000 so HalExtAppleInterruptController's
-     * native AIC3 V2m bank receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     * On T603x and M4 (T8132/T6040/T6041), FEAT_NV2 GICv2m arms apcie/apcie0
+     * PORT_T602X_MSIADDR (+0x16c) to 0xfffff040 (GICv2m MSI_SETSPI_NS). When
+     * AuroraBios disarms Virtualization back to bare-metal EL1, restore
+     * 0xfffff000 so HalExtAppleInterruptController's native AIC3 V2m bank
+     * receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     *
+     * Per-chip ADT reg geometry:
+     *   T6030:       /arm-io/apcie,  7 shared + 4/port -> ports 0,1 at reg[7], reg[11]
+     *   T6031/T6034: /arm-io/apcie0, 8 shared + 5/port -> ports 0,1 at reg[8], reg[13]
+     *   T8132:       /arm-io/apcie,  7 shared + 8/port -> ports 0,1 at reg[7], reg[15]
+     *   T6040/T6041: /arm-io/apcie0, 7 shared + 7/port -> ports 0,1 at reg[7], reg[14]
      */
-    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034) && adt) {
-        const char *apcie_path = (chip_id == T6030) ? "/arm-io/apcie" : "/arm-io/apcie0";
+    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
+         chip_id == T6040 || chip_id == T6041) &&
+        adt) {
+        const char *apcie_path =
+            (chip_id == T6030 || chip_id == T8132) ? "/arm-io/apcie" : "/arm-io/apcie0";
         const int port_reg_idx[2] = {
-            (chip_id == T6030) ? 7 : 8,
-            (chip_id == T6030) ? 11 : 13,
+            (chip_id == T6031 || chip_id == T6034) ? 8 : 7,
+            (chip_id == T6030) ? 11
+            : (chip_id == T6031 || chip_id == T6034) ? 13
+            : (chip_id == T8132) ? 15
+                                 : 14,
         };
         int path[8];
         if (adt_path_offset_trace(adt, apcie_path, path) >= 0) {
@@ -1044,11 +1057,14 @@ int hv_init(void)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
     /*
-     * T8142: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage
-     * that read its ESP (Stage 1 before a host chainload) powered ANS off; start it again and
-     * quiesce it for Mu. A failure is reported here and Mu reports its own storage bring-up.
+     * T8132/T8142/T6050: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier
+     * aura stage that read its ESP (Stage 1 before a host chainload) powered ANS off; start it
+     * again and quiesce it for Mu. T6040/T6041 are intentionally omitted here because
+     * nvme_post_m4_keeps_live() keeps ANS running across stages on M4 Pro/Max without powering
+     * it off (and RTKit quiesce times out there). A failure is reported here and Mu reports its
+     * own storage bring-up.
      */
-    if ((chip_id == T8142 || chip_id == T6050) && nvme_prepare_wake_handoff())
+    if ((chip_id == T8132 || chip_id == T8142 || chip_id == T6050) && nvme_prepare_wake_handoff())
         printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
                chip_id);
 

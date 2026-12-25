@@ -969,8 +969,14 @@ static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
     if (cpu->start_mask)
         return cpu->start_mask;
 
-    /* T8142 has six E cores followed by four P cores, not four-core banks. */
-    if (chip_id == T8142)
+    /*
+     * T8132 and T8142 have six E cores followed by four P cores, not four-core
+     * banks, and their global PMGR start/stop mask uses the dense ADT CPU index
+     * (docs/t8142-smp.md for T8142). With six E cores in cluster 0 and four P
+     * cores in cluster 1, 4 * cluster + core aliases P0/P1 onto E4/E5 and never
+     * reaches bits 8 and 9.
+     */
+    if (chip_id == T8132 || chip_id == T8142)
         return BIT(index);
 
     /* T6050 has three six-core clusters; XNU's stop bits are 6 * cluster + core (MEAS). */
