@@ -40,8 +40,11 @@ const char *adt_getprop(void *adt, int node, const char *name, u32 *len);
     "boot_options.h": "",
     "boot_storage.h": """
 #pragma once
+#include "types.h"
 struct kernel_header;
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt);
+int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, void **fdt,
+                             bool *used_esp_dtb, const char **cmdline_out);
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
 """,
@@ -111,6 +114,7 @@ int mitigations_perform(void);
 extern bool nvme_keep_running_for_linux;
 bool nvme_set_sart_var(const char *val);
 bool nvme_post_m4_passed_off(void);
+bool nvme_keep_for_kboot(bool keep);
 bool nvme_init(void);
 bool nvme_shutdown(void);
 """,
@@ -254,6 +258,9 @@ const char *adt_getprop(void *a, int node, const char *name, u32 *len)
 { (void)a; (void)node; (void)name; (void)len; return NULL; }
 int boot_storage_load(const char *s, struct kernel_header **k, void **f)
 { (void)s; (void)k; (void)f; return -1; }
+int boot_storage_load_direct(const char *s, struct kernel_header **k, void **f, bool *u,
+                             const char **c)
+{ (void)s; (void)k; (void)f; (void)u; (void)c; return -1; }
 int chainload_load(const char *s, char **v, size_t *c, size_t cap)
 { (void)s; (void)v; (void)c; (void)cap; return -1; }
 void cpufreq_init(void) {}
@@ -280,6 +287,7 @@ void mitigations_configure(const char *c) { (void)c; }
 int mitigations_perform(void) { return 0; }
 bool nvme_set_sart_var(const char *v) { (void)v; return false; }
 bool nvme_post_m4_passed_off(void) { return false; }
+bool nvme_keep_for_kboot(bool keep) { (void)keep; return false; }
 bool nvme_init(void) { return true; }
 bool nvme_shutdown(void) { return true; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }

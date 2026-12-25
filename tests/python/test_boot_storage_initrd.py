@@ -18,10 +18,11 @@ def test_optional_initramfs(tmp_path):
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t u8;
+typedef uint64_t u64;
 #define CHAINLOADING 1
 #define T8140 0x8140
 #include "boot_spec.c"
-struct kernel_header { int unused; };
+struct kernel_header { u64 text_offset, image_size; };
 static struct kernel_header image;
 static char tree, trial_tree, archive[] = "070701", fw[] = "070701fw";
 static int loaded, shutdowns, trial_wdt_arms;
@@ -64,11 +65,22 @@ static size_t iodev_console_snapshot(char *dst, size_t max_len)
 }
 /* secboot.c: not enforcing, ESP files only measured */
 enum secboot_verdict { SECBOOT_UNSIGNED = 5 };
+static bool secboot_refuses_unverified(void) { return false; }
 static bool secboot_allow_unverified(const char *what) { (void)what; return true; }
+static int rust_direct_prepare(const char *uuid, const char *skip_path, const char *once_path,
+                               char *once_buf, size_t once_capacity)
+{
+    (void)uuid; (void)skip_path; (void)once_path; (void)once_buf; (void)once_capacity;
+    return -1;
+}
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v)
 {
     (void)c; (void)d; (void)s; (void)v;
 }
+static int fdt_path_offset(const void *fdt, const char *path)
+{ (void)fdt; (void)path; return 0; }
+static bool kboot_hibernate_layout_requested(void) { return false; }
+static u64 ctxr_exec_max_kernel_span(bool fixed_wanted) { (void)fixed_wanted; return 0; }
 static int boot_check_dtb(const void *data, size_t size)
 { return (data == &tree || data == &trial_tree) && size == 1 ? 0 : -1; }
 static struct kernel_header *boot_prepare_image(const void *data, size_t size)

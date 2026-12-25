@@ -38,5 +38,11 @@ bool ctxr_exec_request_fixed_window(bool on);
 bool ctxr_exec_window_is_fixed(void);
 /* False on a confined machine with no window, or with a probe still pending, having said why. */
 bool ctxr_exec_os_may_start(void);
+/*
+ * Stateless pre-check: maximum kernel span (text_offset + image_size) the armed CTXR_D window
+ * can hold, or 0 if no CTXR_D window is armed/usable. Does not latch window_checked or probe
+ * secondary CPUs, so callers may invoke it before smp_start_secondaries() and hibernate setup.
+ */
+u64 ctxr_exec_max_kernel_span(bool fixed_wanted);
 
 #endif
