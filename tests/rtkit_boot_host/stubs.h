@@ -28,6 +28,7 @@ typedef uint64_t uintptr64_t;
 #define min(a, b)        ((a) < (b) ? (a) : (b))
 #define dma_wmb()        ((void)0)
 #define dma_rmb()        ((void)0)
+#define sysop(x)         ((void)0)
 
 int debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define printf(...) debug_printf(__VA_ARGS__)
@@ -62,6 +63,7 @@ void asc_cpu_start(asc_dev_t *asc);
 void asc_cpu_stop(asc_dev_t *asc);
 bool asc_cpu_running(asc_dev_t *asc);
 bool asc_cpu_idle(asc_dev_t *asc);
+u32 asc_cpu_status(asc_dev_t *asc);
 void asc_i2a_enable(asc_dev_t *asc, bool on);
 bool asc_can_recv(asc_dev_t *asc);
 bool asc_recv(asc_dev_t *asc, struct asc_message *msg);

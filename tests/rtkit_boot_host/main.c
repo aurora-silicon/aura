@@ -99,6 +99,28 @@ static bool warm(u32 mode)
     return ok;
 }
 
+/* The IOP put to idle for good, as before its power goes: how it ended, and its CPU after it. */
+static bool idle_stop(u32 mode)
+{
+    struct rtkit_message m;
+
+    fw_reset();
+    fw.mode = mode | FW_OSLOG_REQUEST;
+    fw.epmap = DCP_EPMAP;
+    fw.cpu_running = true;
+    rtkit_dev_t *rtk = rtkit_init("dcp", asc, dart, iovad, NULL, false);
+    if (!rtkit_boot(rtk))
+        return false;
+    while (rtkit_recv(rtk, &m) > 0)
+        ;
+    u64 begin = fw_now_us();
+    bool ok = rtkit_idle_served(rtk);
+    report("idle_stop", ok);
+    printf("running=%d idle=%d recv_off=%d took=%lu\n", fw.cpu_running, asc_cpu_idle(asc),
+           fw.recv_off, (unsigned long)(fw_now_us() - begin));
+    return ok;
+}
+
 /*
  * The idle at the end of a stage (aura#613): asked once, with a 1 s wait, then up to 10 s more
  * for the same IDLE (rtkit_idle_wait()) if the first wait missed it. waited_ms is the second wait.
@@ -132,6 +154,8 @@ int main(int argc, char **argv)
     u32 mode = (u32)strtoul(argv[2], NULL, 0);
     if (!strcmp(argv[1], "warm"))
         return warm(mode) ? 0 : 1;
+    if (!strcmp(argv[1], "idle_stop"))
+        return idle_stop(mode) ? 0 : 1;
     if (!strcmp(argv[1], "idle"))
         return idle(mode) ? 0 : 1;
     return start(argv[1], mode) ? 0 : 1;

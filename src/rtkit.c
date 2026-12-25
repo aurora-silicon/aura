@@ -82,6 +82,8 @@
 
 #define MGMT_MSG_AP_PWR_STATE     0xb
 #define MGMT_MSG_AP_PWR_STATE_ACK 0xb
+/* Sent by some coprocessors once idle, argument 0; Linux only logs it. */
+#define MGMT_MSG_IDLE_NOTIFY 0xc
 
 #define MGMT_MSG_START_EP      5
 #define MGMT_MSG_START_EP_IDX  GENMASK(39, 32)
@@ -158,6 +160,7 @@ struct rtkit_dev {
     size_t pool_size, pool_used;
     struct rtkit_rejection rejection;
     struct rtkit_notification_counts notifications;
+    u32 ap_power_answers; /* AP power answers taken by the service (rtkit_get_ap_power()) */
 #endif
 };
 
@@ -486,6 +489,10 @@ bool rtkit_alloc_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr, size_t sz)
     }
 
     memset(bfr->bfr, 0, alloc_sz);
+    /* A coprocessor that does not see the caches must find zeroes, and later lose none of what it
+     * wrote to them. */
+    dc_cvac_range(bfr->bfr, alloc_sz);
+    sysop("dsb sy");
     bfr->sz = alloc_sz;
     bfr->owned = true;
 #ifdef AURA_WINDOWS
@@ -768,12 +775,18 @@ static bool rtkit_windows_message(rtkit_dev_t *rtk, const struct asc_message *wi
     u32 type = FIELD_GET(MGMT_TYPE, msg.msg);
     switch (msg.ep) {
         case RTKIT_EP_MGMT:
-            if (type == MGMT_MSG_IOP_PWR_STATE_ACK)
+            if (type == MGMT_MSG_IOP_PWR_STATE_ACK) {
                 rtk->iop_power = FIELD_GET(MGMT_PWR_STATE, msg.msg);
-            else if (type == MGMT_MSG_AP_PWR_STATE_ACK)
+            } else if (type == MGMT_MSG_AP_PWR_STATE_ACK) {
                 rtk->ap_power = FIELD_GET(MGMT_PWR_STATE, msg.msg);
-            else
+                __atomic_add_fetch(&rtk->ap_power_answers, 1, __ATOMIC_RELEASE);
+            } else if (type == MGMT_MSG_IDLE_NOTIFY) {
+                /* After an AP idle (hv_s2r_mtp.h, 7): counted, never answered. */
+                if (rtk->notifications.idle_notify != UINT64_MAX)
+                    rtk->notifications.idle_notify++;
+            } else {
                 return false;
+            }
             return true;
         case RTKIT_EP_SYSLOG:
             if (type == MSG_BUFFER_REQUEST)
@@ -809,10 +822,14 @@ static bool rtkit_windows_message(rtkit_dev_t *rtk, const struct asc_message *wi
         case RTKIT_EP_OSLOG:
             if (FIELD_GET(OSLOG_TYPE, msg.msg) == OSLOG_TYPE_BUFFER_REQUEST)
                 return rtkit_handle_oslog_request(rtk, &msg);
-            /* Public Aura/Linux ignore every non-buffer OSLog message without
-             * replying. The payload is opaque; never interpret it as a grant. */
+            /* Never a grant: the payload is not read. */
             if (rtk->notifications.oslog_notifications != UINT64_MAX)
                 rtk->notifications.oslog_notifications++;
+            /* The cumulative count of log writes is echoed as in rtkit_recv(): with one
+             * outstanding the MTP leaves the next AP power notice unanswered, and the SoC
+             * can't sleep (hv_s2r_mtp.h, 1). Every other message is only counted. */
+            if (FIELD_GET(OSLOG_TYPE, msg.msg) == OSLOG_TYPE_LOG && !(msg.msg & OSLOG_LOG_RESERVED))
+                return asc_send(rtk->asc, wire);
             return true;
         default:
             return rtkit_windows_reject(rtk, wire, RTKIT_REJECT_SYSTEM_ENDPOINT);
@@ -854,6 +871,19 @@ bool rtkit_send_quiet(rtkit_dev_t *rtk, u8 ep, u64 msg)
         return false;
     struct asc_message m = {.msg0 = msg, .msg1 = ep};
     return asc_send(rtk->asc, &m);
+}
+
+bool rtkit_send_ap_power_quiet(rtkit_dev_t *rtk, bool on)
+{
+    return rtkit_send_quiet(rtk, RTKIT_EP_MGMT,
+                            FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
+                                FIELD_PREP(MGMT_PWR_STATE, on ? RTKIT_POWER_ON : RTKIT_POWER_IDLE));
+}
+
+void rtkit_get_ap_power(const rtkit_dev_t *rtk, u32 *answers, u32 *state)
+{
+    *answers = __atomic_load_n(&rtk->ap_power_answers, __ATOMIC_ACQUIRE);
+    *state = rtk->ap_power;
 }
 
 static bool rtkit_windows_send(rtkit_dev_t *rtk, const struct asc_message *msg, u64 deadline)
@@ -970,6 +1000,11 @@ static void rtkit_crashed(rtkit_dev_t *rtk)
     if (rtk->crashlog_bfr.sz < sizeof(hdr)) {
         rtkit_printf("crashlog buffer too small (%#zx)\n", rtk->crashlog_bfr.sz);
         return;
+    }
+    /* Behind a DART the log is in RAM, and may not have gone through the caches. */
+    if (rtk->dart) {
+        dc_civac_range(rtk->crashlog_bfr.bfr, rtk->crashlog_bfr.sz);
+        sysop("dsb sy");
     }
     memcpy(&hdr, base, sizeof(hdr));
     if (hdr.type != 'CLHE') {
@@ -1814,6 +1849,38 @@ bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec)
     return rtkit_idle_stop(rtk);
 }
 
+/*
+ * As Linux's apple_rtkit_sleep_stop(), for an IOP that loses its power next: rtkit_idle(), with the
+ * mailbox served until the CPU shows that it stopped. The IOP acknowledges the idle first and
+ * finishes on its own, with a message still to come perhaps. Both idles were acknowledged, so a
+ * CPU that doesn't show it within 5 ms is stopped all the same.
+ */
+bool rtkit_idle_served(rtkit_dev_t *rtk)
+{
+    struct rtkit_message msg;
+
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_IDLE, RTKIT_POWER_IDLE, 0))
+        return false;
+
+    u64 timeout = timeout_calculate(5000);
+    while (!asc_cpu_idle(rtk->asc)) {
+        if (timeout_expired(timeout)) {
+            rtkit_printf("idle, but not stopped: CPU status 0x%x\n", asc_cpu_status(rtk->asc));
+            break;
+        }
+        int ret = rtkit_recv(rtk, &msg);
+
+        if (ret < 0)
+            return false;
+        if (ret > 0)
+            rtkit_printf("message for endpoint 0x%02x after the idle: %lx\n", msg.ep, msg.msg);
+    }
+    asc_i2a_enable(rtk->asc, false);
+    asc_cpu_stop(rtk->asc);
+    asc_cpu_stop(rtk->asc);
+    return true;
+}
+
 bool rtkit_sleep(rtkit_dev_t *rtk)
 {
     if (!rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_SLEEP, 0))
@@ -1878,4 +1945,11 @@ void rtkit_stop(rtkit_dev_t *rtk)
     udelay(1000);
     rtkit_drain(rtk);
     rtk->crashed = true;
+}
+
+void rtkit_clean(rtkit_dev_t *rtk)
+{
+    if (!rtk)
+        return;
+    dc_cvac_range(rtk, sizeof(*rtk));
 }

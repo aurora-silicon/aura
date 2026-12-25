@@ -104,6 +104,11 @@ static void fw_receive(const struct asc_message *m)
                 fw_post(0, TYPE(HELLO) | (12UL << 16) | 11);
             else
                 fw_post(0, TYPE(IOP_PWR_ACK) | (m->msg0 & 0xffff));
+            if ((m->msg0 & 0xffff) == PWR_IDLE) {
+                assert(fw.ap_state == PWR_IDLE);
+                fw.iop_idle = true;
+                fw.counter_echoed = !(fw.mode & FW_IDLE_COUNTER);
+            }
             break;
         case HELLO_ACK:
             fw_post(0, TYPE(EPMAP) | EPMAP_DONE | fw.epmap);
@@ -172,6 +177,12 @@ bool asc_recv(asc_dev_t *asc, struct asc_message *msg)
     if (q_head == q_tail)
         return false;
     *msg = queue[q_head++ % 64];
+    /* Its last word follows the acknowledged idle: it goes out only with the mailbox open. */
+    if (fw.iop_idle && !fw.counter_echoed && !fw.recv_off && q_head == q_tail &&
+        !fw.oslog_counter_msg) {
+        fw.oslog_counter_msg = (2UL << 56) | 0x99;
+        fw_post(EP_OSLOG, fw.oslog_counter_msg);
+    }
     return true;
 }
 
@@ -226,12 +237,17 @@ bool asc_cpu_running(asc_dev_t *asc)
 bool asc_cpu_idle(asc_dev_t *asc)
 {
     (void)asc;
-    return fw.idle_acked && !(fw.mode & FW_IDLE_CPU_BUSY);
+    return fw.idle_acked && fw.counter_echoed &&
+           !(fw.mode & (FW_IDLE_NOT_SHOWN | FW_IDLE_CPU_BUSY));
+}
+u32 asc_cpu_status(asc_dev_t *asc)
+{
+    return asc_cpu_idle(asc) ? 0x6e : 0x4c;
 }
 void asc_i2a_enable(asc_dev_t *asc, bool on)
 {
     (void)asc;
-    (void)on;
+    fw.recv_off = !on;
 }
 int asc_get_iop_node(asc_dev_t *asc)
 {

@@ -19,6 +19,8 @@ enum {
     FW_IDLE_SEND_FULL = BIT(10),       /* the mailbox stays full for the IOP IDLE: it isn't sent */
     FW_AP_IDLE_NEVER = BIT(11),        /* never acknowledges the AP's IDLE: IOP IDLE isn't sent */
     FW_IDLE_CPU_BUSY = BIT(12),        /* acknowledges IDLE, but its CPU never reaches the idle loop */
+    FW_IDLE_COUNTER = BIT(13),         /* sends a log counter after its idle, stops once echoed */
+    FW_IDLE_NOT_SHOWN = BIT(14),      /* acknowledges the idle, never shows that it stopped */
 };
 
 struct fw_sent {
@@ -30,7 +32,7 @@ struct fw {
     u32 mode;
     u32 epmap;
     u32 started_eps;
-    bool cpu_running, iop_on, oslog_answered, counter_echoed;
+    bool cpu_running, iop_on, oslog_answered, counter_echoed, iop_idle, recv_off;
     u32 ap_state;
     u64 oslog_counter_msg;
     struct fw_sent sent[FW_MAX_LOG];
