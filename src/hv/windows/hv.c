@@ -2791,10 +2791,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (caps->slow_primary_tick) {
         hv_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
         printf("HV: %s: arming safe primary EL2 liveness tick\n", caps->name);
-        hv_arm_tick(false);
     } else {
         printf("HV: Arming primary host tick\n");
-        hv_arm_tick(false);
     }
     hv_pinned_cpu = -1;
     hv_want_cpu = -1;
@@ -2930,9 +2928,15 @@ static int hv_start_session(void *entry, u64 regs[4])
                 msr(SYS_IMP_APL_L2C_ERR_STS, sts);
         }
         fb_set_active(false);
-        hv_arm_tick(false);
-        sysop("isb");
     }
+    /*
+     * Arm the primary host tick immediately before guest entry (after all ADT,
+     * SPMI/RTC, NV2, and console printf setup) so a >200 us EL2h setup step
+     * cannot fire the 5 kHz tick in EL2h and get permanently masked by
+     * exc_fiq() ("PHYS timer IRQ, masking") before ERET.
+     */
+    hv_arm_tick(false);
+    sysop("isb");
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     hv_pmccntr_fastpath_enabled = 0;
 
@@ -3039,8 +3043,6 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     if (hv_soc_caps_get()->defer_secondary_tick)
         printf("HV: %s: deferring secondary EL2 host tick during Mu/NVMe bring-up\n",
                hv_soc_caps_get()->name);
-    else
-        hv_arm_tick(true);
     if (arm_nv2)
         hv_nv2_cpu_arm();
     else if (hv_sw_vel2_active())
@@ -3096,6 +3098,11 @@ static void hv_prepare_secondary_stack(int cpu)
 static void hv_enter_secondary(void *entry, u64 regs[4])
 {
     u8 *stack = hv_secondary_stacks[smp_id()];
+
+    if (!hv_soc_caps_get()->defer_secondary_tick) {
+        hv_arm_tick(true);
+        sysop("isb");
+    }
 
     if (stack) {
         /*
